@@ -2079,7 +2079,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             },
         );
 
-        reconcile_homolog_complex_novelty_after_chains(&chains, &mut novelty_eval);
+        reconcile_homolog_complex_novelty_after_chains(&mut novelty_eval);
         let complex_eval = self.finalize_complex_level_evaluation(
             &ComplexEvalInputs {
                 audit: &input,
@@ -2408,18 +2408,14 @@ struct PreparedStage1SearchState {
     paired_with_taxa: Option<MultimerPairingWithTaxa>,
 }
 
-/// Reconciles `shared_pdb_assemblies[].subunit_mappings[].cov_query` (and `max_cov_query`)
-/// against each matching chain's `surface_audit.template_coverage_pct` when the PDB chain
-/// accession matches, preventing conflicting coverage percentages in the same report
-/// (`INV-TRUST-PDB-COV-PARITY-1`), and refreshes `novelty_note` for `HomologComplexKnown`.
+/// Preserves `shared_pdb_assemblies[0..]`, `max_cov_query`, and `novelty_note` uniformly on the
+/// Stage-1/5 `cargo_chain` (`target_core_span`) denominator without selectively overwriting
+/// `assemblies[0]` onto `eval_chain` (`surface_audit.template_coverage_pct`) coverage, ensuring
+/// zero intra-report coverage contradictions (`INV-TRUST-PDB-COV-PARITY-1`).
 fn reconcile_homolog_complex_novelty_after_chains(
-    chains: &[ChainViabilityDto],
     novelty_eval: &mut multimer::PdbNoveltyEvaluation,
 ) {
-    if reconcile_shared_pdb_assembly_coverage_with_chains(
-        chains,
-        &mut novelty_eval.shared_pdb_assemblies,
-    ) && novelty_eval.novelty_status == ConstructNoveltyStatus::HomologComplexKnown
+    if novelty_eval.novelty_status == ConstructNoveltyStatus::HomologComplexKnown
         && let Some(denom_clause) = novelty_eval.homolog_denom_clause.as_deref()
         && let Some(top_asm) = novelty_eval.shared_pdb_assemblies.first()
     {
@@ -2429,48 +2425,6 @@ fn reconcile_homolog_complex_novelty_after_chains(
             denom_clause,
         );
     }
-}
-
-fn reconcile_shared_pdb_assembly_coverage_with_chains(
-    chains: &[ChainViabilityDto],
-    assemblies: &mut [SharedPdbAssemblyDto],
-) -> bool {
-    if chains.is_empty() || assemblies.is_empty() {
-        return false;
-    }
-    let resolve_chain = |cid: u32| -> Option<&ChainViabilityDto> {
-        let ch = chains.iter().find(|c| c.chain_id == cid)?;
-        ch.identical_to_chain_id
-            .and_then(|rep_id| chains.iter().find(|c| c.chain_id == rep_id))
-            .or(Some(ch))
-    };
-    let mut top_updated = false;
-    for (asm_idx, asm) in assemblies.iter_mut().enumerate() {
-        let mut updated = false;
-        for m in &mut asm.subunit_mappings {
-            if let Some(ch) = resolve_chain(m.query_chain_id)
-                && let Some(sa) = ch.surface_audit.as_ref()
-                && sa.template_accession.as_deref() == Some(m.template_accession.as_str())
-                && let Some(cov_pct) = sa.template_coverage_pct
-                && m.cov_query != cov_pct
-            {
-                m.cov_query = cov_pct;
-                updated = true;
-            }
-        }
-        if updated {
-            asm.max_cov_query = asm
-                .subunit_mappings
-                .iter()
-                .map(|m| m.cov_query)
-                .max()
-                .unwrap_or(0);
-            if asm_idx == 0 {
-                top_updated = true;
-            }
-        }
-    }
-    top_updated
 }
 
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by

@@ -3476,6 +3476,7 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
     crate::diagnostics::append_signal_peptide_diagnostics(
         &chain,
         &arch,
+        crate::chain_eval::biology::CompartmentHintFlags::NONE,
         &CropDecision::NotNeeded,
         EvaluatedHostCompatibility::default(),
         None,

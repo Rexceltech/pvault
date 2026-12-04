@@ -2820,6 +2820,7 @@ impl crate::chain_eval::SurfaceCysEval {
                 low_plddt_exposed_cys_1based: &[],
                 ig_constant_spans: &[],
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
+                truncated_native_disulfide_cys_1based: &[],
             },
         )
     }

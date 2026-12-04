@@ -455,6 +455,9 @@ fn format_cys_list_prefix(positions: &[ConstructPos1]) -> String {
 fn describe_monomeric_cys_guard_reasons(
     protected: &[ProtectedMonomericSecretedCys],
 ) -> &'static str {
+    let has_trunc = protected
+        .iter()
+        .any(|p| p.reason == MonomericSecretedCysGuardReason::TruncatedNativeDisulfidePartner);
     let has_ig = protected.iter().any(|p| {
         matches!(
             p.reason,
@@ -465,12 +468,56 @@ fn describe_monomeric_cys_guard_reasons(
     let has_low_plddt = protected
         .iter()
         .any(|p| p.reason == MonomericSecretedCysGuardReason::LowPlddtLoopMonomeric);
-    match (has_ig, has_low_plddt) {
-        (true, true) => "Ig-constant/hinge and low-pLDDT (< 70) loop",
-        (true, false) => "Ig-constant/hinge",
-        (false, true) => "low-pLDDT (< 70) loop",
-        (false, false) => "monomeric-template",
+    match (has_trunc, has_ig, has_low_plddt) {
+        (true, true, true) => {
+            "severed native template disulfide, Ig-constant/hinge, and low-pLDDT (< 70) loop"
+        }
+        (true, true, false) => "severed native template disulfide and Ig-constant/hinge",
+        (true, false, true) => "severed native template disulfide and low-pLDDT (< 70) loop",
+        (true, false, false) => "severed native template disulfide",
+        (false, true, true) => "Ig-constant/hinge and low-pLDDT (< 70) loop",
+        (false, true, false) => "Ig-constant/hinge",
+        (false, false, true) => "low-pLDDT (< 70) loop",
+        (false, false, false) => "monomeric-template",
     }
+}
+
+/// Enforces the monotonic severity lattice for protected-only `EXPOSED_FREE_CYSTEINE_3D`:
+/// any `TruncatedNativeDisulfidePartner` or `IgGCoreHingeSingleCopy` retains `Warning` under
+/// `Secreted` intent even when co-occurring with weaker `IgConstantOrHingeMonomeric` or
+/// `LowPlddtLoopMonomeric` entries.
+#[inline]
+fn protected_only_exposed_cys_severity(
+    protected: &[ProtectedMonomericSecretedCys],
+    intent: ConstructCompartmentIntent,
+) -> AuditIssueSeverity {
+    let has_warning_class_reason = protected.iter().any(|p| {
+        matches!(
+            p.reason,
+            MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy
+                | MonomericSecretedCysGuardReason::TruncatedNativeDisulfidePartner
+        )
+    });
+    if has_warning_class_reason && intent == ConstructCompartmentIntent::Secreted {
+        AuditIssueSeverity::Warning
+    } else {
+        AuditIssueSeverity::Info
+    }
+}
+
+fn split_truncated_and_other_protected_cys(
+    protected: &[ProtectedMonomericSecretedCys],
+) -> (Vec<ConstructPos1>, Vec<ProtectedMonomericSecretedCys>) {
+    let mut trunc_positions = Vec::new();
+    let mut other = Vec::new();
+    for &entry in protected {
+        if entry.reason == MonomericSecretedCysGuardReason::TruncatedNativeDisulfidePartner {
+            trunc_positions.push(entry.pos);
+        } else {
+            other.push(entry);
+        }
+    }
+    (trunc_positions, other)
 }
 
 struct ExposedCysCopyCtx<'a> {
@@ -513,15 +560,49 @@ fn format_protected_only_exposed_cys_copy(
     } else {
         String::new()
     };
+    let sev = protected_only_exposed_cys_severity(protected, ctx.intent);
+    let (trunc_positions, other_protected) = split_truncated_and_other_protected_cys(protected);
+    if !trunc_positions.is_empty() && other_protected.is_empty() {
+        let rem = if ctx.intent == ConstructCompartmentIntent::Secreted {
+            format!(
+                "Extend the construct boundaries to restore the missing native disulfide partner cysteine(s) from the intact template rather than mutating [{protected_preview}] to Ser/Ala."
+            )
+        } else {
+            format!(
+                "Extend the construct boundaries to restore the missing native disulfide partner cysteine(s) if native fold stability is required, or maintain 1-5 mM TCEP/DTT reducing buffer hygiene rather than mutating [{protected_preview}] to Ser/Ala."
+            )
+        };
+        return (
+            sev,
+            format!(
+                "{} unpaired solvent-exposed cysteine(s) detected {template_scope} [{protected_preview}]{overflow_note} (HSE-up <= 12; {stats_tail}); these residue(s) formed covalent intrachain disulfide bond(s) in the intact 3D template whose partner cysteine(s) were excised by construct truncation.",
+                counts.exposed_free_total
+            ),
+            rem,
+        );
+    }
+    if !trunc_positions.is_empty() {
+        let trunc_preview = format_cys_list_prefix(&trunc_positions);
+        let other_positions: Vec<ConstructPos1> = other_protected.iter().map(|p| p.pos).collect();
+        let other_preview = format_cys_list_prefix(&other_positions);
+        let other_reason = describe_monomeric_cys_guard_reasons(&other_protected);
+        return (
+            sev,
+            format!(
+                "{} solvent-exposed protected cysteine(s) detected {template_scope} [{protected_preview}]{overflow_note} (HSE-up <= 12; {} severed native template disulfide Cys [{trunc_preview}] with excised partner(s) plus {} monomeric {other_reason} Cys [{other_preview}]; {stats_tail}).",
+                counts.exposed_free_total,
+                trunc_positions.len(),
+                other_positions.len(),
+            ),
+            format!(
+                "Extend the construct boundaries to restore the excised native disulfide partner(s) for [{trunc_preview}] and verify native quaternary/loop pairing for [{other_preview}] rather than mutating protected cysteines to Ser/Ala."
+            ),
+        );
+    }
     let all_single_copy_hinge = protected
         .iter()
         .all(|p| p.reason == MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy);
     if all_single_copy_hinge {
-        let sev = if ctx.intent == ConstructCompartmentIntent::Secreted {
-            AuditIssueSeverity::Warning
-        } else {
-            AuditIssueSeverity::Info
-        };
         return (
             sev,
             format!(
@@ -533,7 +614,7 @@ fn format_protected_only_exposed_cys_copy(
     }
     let reason_desc = describe_monomeric_cys_guard_reasons(protected);
     (
-        AuditIssueSeverity::Info,
+        sev,
         format!(
             "{} solvent-exposed {reason_desc} cysteine(s) detected {template_scope} on a monomeric 3D template [{protected_preview}]{overflow_note} (HSE-up <= 12; {stats_tail}); interchain disulfide partners or flexible loop conformations are unmodeled on a single-chain template.",
             counts.exposed_free_total
@@ -570,6 +651,47 @@ fn format_mixed_exposed_cys_copy(
     } else {
         AuditIssueSeverity::Info
     };
+    let non_prot_action = if intent == ConstructCompartmentIntent::Secreted {
+        format!(
+            "mutate only the {non_protected_count} verified non-protected free Cys ({non_protected_preview}) to Ser/Ala to prevent intermolecular disulfide scrambling"
+        )
+    } else {
+        format!(
+            "maintain 1-5 mM TCEP/DTT reducing buffer hygiene for the {non_protected_count} verified non-protected free Cys ({non_protected_preview})"
+        )
+    };
+    let (trunc_positions, other_protected) = split_truncated_and_other_protected_cys(protected);
+    if !trunc_positions.is_empty() && other_protected.is_empty() {
+        return (
+            sev,
+            format!(
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected {template_scope}{preview_clause} (HSE-up <= 12; {} severed native template disulfide Cys [{protected_preview}] with excised partner(s) plus {non_protected_count} verified non-protected free Cys; {stats_tail}).",
+                counts.exposed_free_total,
+                protected_positions.len(),
+            ),
+            format!(
+                "Extend the construct boundaries to restore the excised native disulfide partner(s) for [{protected_preview}] (do not mutate severed native disulfide Cys to Ser/Ala), and {non_prot_action}."
+            ),
+        );
+    }
+    if !trunc_positions.is_empty() {
+        let trunc_preview = format_cys_list_prefix(&trunc_positions);
+        let other_positions: Vec<ConstructPos1> = other_protected.iter().map(|p| p.pos).collect();
+        let other_preview = format_cys_list_prefix(&other_positions);
+        let other_reason = describe_monomeric_cys_guard_reasons(&other_protected);
+        return (
+            sev,
+            format!(
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected {template_scope}{preview_clause} (HSE-up <= 12; {} severed native template disulfide Cys [{trunc_preview}], {} protected monomeric {other_reason} Cys [{other_preview}], plus {non_protected_count} verified non-protected free Cys; {stats_tail}).",
+                counts.exposed_free_total,
+                trunc_positions.len(),
+                other_positions.len(),
+            ),
+            format!(
+                "Extend the construct boundaries to restore the excised native disulfide partner(s) for [{trunc_preview}], retain protected monomeric {other_reason} cysteine(s) [{other_preview}] (verify quaternary pairing rather than mutating), and {non_prot_action}."
+            ),
+        );
+    }
     let all_single_copy_hinge = protected
         .iter()
         .all(|p| p.reason == MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy);
@@ -596,15 +718,6 @@ fn format_mixed_exposed_cys_copy(
         );
     }
     let reason_desc = describe_monomeric_cys_guard_reasons(protected);
-    let non_prot_action = if intent == ConstructCompartmentIntent::Secreted {
-        format!(
-            "mutate only the {non_protected_count} verified non-protected free Cys ({non_protected_preview}) to Ser/Ala to prevent intermolecular disulfide scrambling"
-        )
-    } else {
-        format!(
-            "maintain 1-5 mM TCEP/DTT reducing buffer hygiene for the {non_protected_count} verified non-protected free Cys ({non_protected_preview})"
-        )
-    };
     (
         sev,
         format!(

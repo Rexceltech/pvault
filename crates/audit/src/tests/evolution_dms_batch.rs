@@ -7442,3 +7442,156 @@ fn lane7_audit_end_to_end_reuse_parity_monomer_mutant_heterodimer_and_flags() {
         assert_coherent(&rep_reused, label);
     }
 }
+
+fn run_issue_2_2_cytosolic_sp_and_policy_case(
+    hints: &[&str],
+    tm_helices: u8,
+    croppable_tm: bool,
+    canonical_leader: Option<pvault_core::biophysics::ExpressionLeaderKind>,
+) -> (String, DisulfideCytosolicActionPolicy) {
+    use crate::chain_eval::biology::{CompartmentHintFlags, ResolvedSignalPeptide};
+    use crate::diagnostics::{AuditIssueCode, append_signal_peptide_diagnostics};
+    use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
+    use pvault_core::biophysics::{
+        CleavageMatureProfileDto, ConstructCompartmentIntent, EffectiveExpressionHost,
+        ExpressionHost, TopologySpanDto, TopologySpanKind,
+    };
+
+    let mut chain = test_stub_chain(1, "GPX4_LIKE", 197);
+    chain.compartment_hints = hints.iter().map(|s| (*s).to_owned()).collect();
+    chain.tm_helices = tm_helices;
+    chain.has_signal_peptide = true;
+    chain.cleavage_profile = Some(CleavageMatureProfileDto {
+        canonical_leader,
+        ..CleavageMatureProfileDto::default()
+    });
+    let crop_span = cspan(28, 165);
+    if croppable_tm {
+        let mut crop_dto = empty_crop_dto();
+        crop_dto.crop_applied = true;
+        crop_dto.recommended_span = Some(crop_span);
+        crop_dto.topology_spans = vec![TopologySpanDto {
+            kind: TopologySpanKind::TransmembraneHelix,
+            span: cspan(170, 192),
+            peak_score: 2.2,
+            oligomer_state: None,
+            heptad_stutters: None,
+            provenance: None,
+        }];
+        chain.soluble_core_crop = Some(crop_dto);
+    }
+    let crop_decision = if croppable_tm {
+        crate::chain_eval::CropDecision::Recommended {
+            span: crop_span,
+            reason: crate::chain_eval::CropReason::TransmembraneAnchor,
+            preserve_native_sp_in_variant: false,
+            emit_variant: true,
+        }
+    } else {
+        crate::chain_eval::CropDecision::NotNeeded
+    };
+    let term_arch = TerminalArchitecture {
+        slice_kind: crate::chain_eval::SliceKind::FullConstruct,
+        policy: crate::dto::AuditPolicyContext {
+            intent: ConstructCompartmentIntent::Cytosolic,
+            host: ExpressionHost::Auto,
+            effective_host: EffectiveExpressionHost::EColi,
+            include_rescue: false,
+            include_epistasis: false,
+        },
+        topology: ChainTopologyClass::Globular,
+        detected_tags: &[],
+        blocked_protease_sites: &[],
+        signal_peptide: SignalPeptideOrderStatus::NativeLeading { span: cspan(1, 27) },
+    };
+    let comp_flags = CompartmentHintFlags::from_hint_strings(&chain.compartment_hints);
+    let mut sink = crate::diagnostics::DiagnosticSink::default();
+    append_signal_peptide_diagnostics(
+        &chain,
+        &term_arch,
+        comp_flags,
+        &crop_decision,
+        crate::chain_eval::EvaluatedHostCompatibility::default(),
+        None,
+        &mut sink,
+    );
+    let flat = flatten_check_emissions(&sink.into_emissions(), std::slice::from_ref(&chain));
+    let issue = find_code(&flat, AuditIssueCode::SignalPeptideInCytosolic)
+        .expect("1D SignalP warning must still emit under INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2");
+    let mut bio = test_bio_class(ChainTopologyClass::Globular);
+    bio.signal_peptide = ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(27)));
+    bio.compartment_flags = comp_flags;
+    (
+        issue.remediation.clone().unwrap_or_default(),
+        DisulfideCytosolicActionPolicy::classify(&chain, bio),
+    )
+}
+
+#[test]
+fn issue_2_2_gpx4_organelle_and_pure_cytoplasmic_sp_remediation_and_disulfide_policy() {
+    use crate::chain_eval::outcomes::CytosolicSpCompartmentGuidance;
+    use pvault_core::biophysics::ExpressionLeaderKind;
+
+    // 1. GPX4-like cytosolic + mitochondrial hints with 1D SignalP false positive on mTP:
+    let (gpx4_rem, gpx4_pol) =
+        run_issue_2_2_cytosolic_sp_and_policy_case(&["cytoplasm", "mitochondrion"], 0, false, None);
+    assert!(
+        !gpx4_rem.contains("Secreted"),
+        "GPX4 organelle precursor must NOT advise switching to Secreted: {gpx4_rem}"
+    );
+    assert!(
+        gpx4_rem.contains("transit peptide") && gpx4_rem.contains("mTP/cTP"),
+        "GPX4 remediation must advise verifying mitochondrial/organelle transit peptide: {gpx4_rem}"
+    );
+    assert_eq!(
+        gpx4_pol,
+        DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority
+    );
+
+    // 2. Mitochondrial-only precursor & 3. Pure cytoplasmic hints (no canonical leader):
+    let (mito_rem, mito_pol) =
+        run_issue_2_2_cytosolic_sp_and_policy_case(&["mitochondrion"], 0, false, None);
+    assert!(!mito_rem.contains("Secreted") && mito_rem.contains("transit peptide"));
+    assert_eq!(
+        mito_pol,
+        DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority
+    );
+
+    let (cyto_rem, cyto_pol) =
+        run_issue_2_2_cytosolic_sp_and_policy_case(&["cytoplasm"], 0, false, None);
+    assert!(!cyto_rem.contains("Secreted"));
+    assert_eq!(
+        cyto_pol,
+        DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority
+    );
+
+    // 4. Croppable single-pass mitochondrial inner-membrane protein (tm_helices == 1 + TM-free crop):
+    let (mito_tm_rem, _) = run_issue_2_2_cytosolic_sp_and_policy_case(
+        &["mitochondrion", "mitochondrion inner membrane"],
+        1,
+        true,
+        None,
+    );
+    assert!(
+        !mito_tm_rem.contains("Secreted")
+            && mito_tm_rem.contains("transit peptide")
+            && mito_tm_rem.contains("28..=165"),
+        "Croppable single-pass mitochondrial membrane protein must NOT advise Secreted: {mito_tm_rem}"
+    );
+
+    // 5. True secreted / unannotated controls & 6. Canonical recombinant leader (PelB) on cytosolic:
+    for (hints, leader) in [
+        (&["secreted"][..], None),
+        (&[][..], None),
+        (&["cytoplasm"][..], Some(ExpressionLeaderKind::PelB)),
+    ] {
+        let (rem, pol) = run_issue_2_2_cytosolic_sp_and_policy_case(hints, 0, false, leader);
+        assert!(
+            rem.contains("switch compartment intent to Secreted"),
+            "{rem}"
+        );
+        assert_eq!(pol, DisulfideCytosolicActionPolicy::SwitchToSecreted);
+    }
+
+    assert_eq!(core::mem::size_of::<CytosolicSpCompartmentGuidance>(), 1);
+}

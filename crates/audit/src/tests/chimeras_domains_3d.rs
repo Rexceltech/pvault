@@ -7437,3 +7437,186 @@ fn ki11a_stage5_and_phase_c_preserve_physiological_holo_over_apo_monomer() {
         "Phase-C must keep physiological organic holo 5HOL_A over apo monomer 1XPB_A"
     );
 }
+
+#[test]
+fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_folded_core() {
+    let seq_str = format!(
+        "{}{}",
+        "GSGQSGSQSG".repeat(5),
+        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAK"
+    );
+    let seq = parse_res(&seq_str);
+    let poly = PolypeptideSlice::full_length(&seq);
+    let base_crop = compute_soluble_core_crop(poly);
+    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions::default(),
+    );
+
+    // 20-aa annotated predicted template fails Stage-3.1 surface coverage (`surface_eligible: false`).
+    let p3d_short = build_synthetic_p3d(
+        &seq[50..70],
+        vec![90u8; 20],
+        StructureSource::AlphaFold3,
+        "AF-SHORT-F1",
+    );
+    let proj_short = AtomConstructProjection::build(&p3d_short, &seq);
+    assert!(
+        !proj_short.has_sufficient_surface_3d_coverage(&p3d_short, &seq),
+        "20-aa template must fail surface_eligible on 125-aa construct"
+    );
+    let mut spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
+    spine.pre_resolved_3d = Some(Arc::clone(&p3d_short));
+    spine.core = PrecomputedChainSpineCore::build(poly, Some(p3d_short.as_ref()));
+
+    let mk_ineligible = || AdmittedDomainTemplate {
+        topology: DomainTopologySpan::Contiguous(cspan(1, u16::try_from(seq.len()).expect("u16"))),
+        residue_map: DomainResidueMap::identity(seq.len()),
+        p3d: Arc::clone(&p3d_short),
+        afdb_disorder_track: None,
+        proj: proj_short.clone(),
+        provenance_segments: Vec::new(),
+        evo: None,
+        holo: None,
+        from_primary_spine: true,
+        surface_eligible: false,
+    };
+
+    let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
+        construct_slice: poly,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        requested_host: ExpressionHost::Auto,
+        taxonomic_kingdom: crate::chain_eval::TaxonomicKingdom::Unknown,
+        topology_class: ChainTopologyClass::Globular,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        has_signal_peptide: false,
+        base_crop: base_crop.clone(),
+        pre_abstention_reason: None,
+        spine: &spine,
+        admitted_domains: &[mk_ineligible()],
+        clade_profile: None,
+        aligned_query_cols: None,
+        cargo_cleavage_profile: &cleavage,
+    });
+    assert!(out.fold_authority.is_none());
+    let (kind, msg) = out
+        .abstention
+        .as_ref()
+        .expect("terminal IDR with unadmitted 3D must abstain");
+    assert_eq!(
+        *kind,
+        crate::chain_eval::outcomes::CropAbstentionKind::NoLinked3d,
+        "Unadmitted surface_eligible==false template must emit NoLinked3d, not LacksFoldedCore30 (got: {msg})"
+    );
+    assert!(
+        !msg.contains("3D model lacks a >= 30 aa structured folded core"),
+        "Abstention wording must not claim a 3D model was loaded: {msg}"
+    );
+
+    // Stage 3.3 confirms surface_audit == None & primary_template == None (SURFACE_3D_SKIPPED).
+    let h = open_sto_vault(&format!(
+        "# STOCKHOLM 1.0\n#=GF ID Short\nSHORT/1-{} {seq_str}\n//\n",
+        seq_str.len()
+    ));
+    let audit = AuditSvc(&h.service);
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let unified = audit.evaluate_chain_domains_surface_and_rescue(
+        vec![mk_ineligible()],
+        &UnifiedDomain3dEvalInput {
+            construct_slice: poly,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            include_rescue: false,
+            vault_name: None,
+            rescue_caps: (8, 4),
+            spine: &spine,
+            cargo_cleavage_profile: &cleavage,
+            cleavage_opts: CleavageEvalOptions::default(),
+            active_crop: &out.crop,
+            has_signal_peptide: false,
+            antibody_ig_v: false,
+            topology_class: ChainTopologyClass::Globular,
+            labeled_domains: &[],
+            pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
+            resolved_3d_mask: FrameMask::falses(seq.len()),
+            single_track_fold_authority: out.fold_authority,
+            suite: crate::chain_eval::AuditSuiteRequest::StandardOnly,
+        },
+        &mut mpnn_cache,
+    );
+    assert!(unified.structural_model.surface_audit.is_none());
+    assert!(unified.structural_model.domains.is_empty());
+}
+
+#[test]
+fn issue_1_8d_small_tag_already_solved_coverage_denominator_parity() {
+    const CARGO_120: &str = concat!(
+        "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVD",
+        "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
+    );
+    const SMALL_TAG_PREFIX: &str = "MGSSHHHHHHENLYFQS";
+    let tagged_seq = format!("{SMALL_TAG_PREFIX}{CARGO_120}");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_seq, _p3d_reader, h) = build_ki11a_lockstep_vault(
+        tmp.path(),
+        CARGO_120,
+        Ki11aFixtureProfile::HoloCrossSpeciesVsApoMonomer,
+    );
+    let svc = &h.service;
+    let hits = vec![
+        stage5_hit(
+            svc,
+            "1XPB_A",
+            "wwpdb",
+            Some(1.90),
+            (100, 100),
+            (1, 120),
+            120,
+        ),
+        stage5_hit(
+            svc,
+            "5HOL_A",
+            "wwpdb",
+            Some(1.85),
+            (100, 100),
+            (1, 120),
+            120,
+        ),
+    ];
+    let mut csr = ChainStructuralHitCsr::with_chain_capacity(1);
+    csr.push_chain_hits(hits);
+    let rep = run_core_audit_with_hits(svc, &format!(">His6_TEV_Cargo\n{tagged_seq}\n"), &csr);
+
+    assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    assert!(
+        rep.shared_pdb_assemblies.len() >= 2,
+        "Expected >= 2 shared PDB hits, got {}",
+        rep.shared_pdb_assemblies.len()
+    );
+    assert_eq!(
+        rep.shared_pdb_assemblies[0].max_cov_query, 100,
+        "assemblies[0] must remain on cargo_chain denominator (100%), not overwritten to eval_chain"
+    );
+    assert_eq!(rep.shared_pdb_assemblies[1].max_cov_query, 100);
+    let novelty_issue = rep
+        .issues
+        .iter()
+        .find(|i| i.code == AuditIssueCode::PdbAlreadySolved)
+        .expect("AlreadySolved novelty diagnostic must be emitted");
+    assert!(
+        novelty_issue.message.contains("100% query coverage"),
+        "novelty_note must agree with assemblies[0..]: {}",
+        novelty_issue.message
+    );
+    let surf_cov = rep.chains[0]
+        .surface_audit
+        .as_ref()
+        .and_then(|s| s.template_coverage_pct)
+        .expect("surface_audit template_coverage_pct");
+    assert!(
+        surf_cov < 100,
+        "small-tag eval_chain surface_audit coverage ({surf_cov}%) must be < 100% to verify non-overwrite"
+    );
+    assert_coherent(&rep, "issue_1_8d_small_tag_already_solved");
+}

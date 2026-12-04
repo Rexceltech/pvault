@@ -2251,6 +2251,7 @@ fn evaluate_surface_cys_for_slice(ctx: &MonomericSecretedCysSliceCtx<'_>) -> Sur
             low_plddt_exposed_cys_1based: &monomeric.low_plddt_exposed_cys_1based,
             ig_constant_spans: &monomeric.ig_constant_spans,
             unmodeled_secreted_cys_guard: monomeric.unmodeled_secreted_cys_guard,
+            truncated_native_disulfide_cys_1based: &model.truncated_native_disulfide_cys_1based,
         },
     )
 }

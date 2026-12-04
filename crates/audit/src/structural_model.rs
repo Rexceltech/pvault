@@ -711,6 +711,10 @@ pub(crate) struct ChainStructuralModel {
     /// fabricated into `surface_audit.disulfide_pairs` or `non_titratable_cys_masked`.
     pub(crate) putative_lowres_conserved_disulfides:
         Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
+    /// Sorted, deduplicated 1-based construct coordinates of retained solvent-exposed cysteines
+    /// that formed covalent SG–SG intrachain disulfides in the intact 3D template whose partner
+    /// cysteine was excised/unmapped by construct truncation.
+    pub(crate) truncated_native_disulfide_cys_1based: Vec<ConstructPos1>,
     /// `true` iff the authoritative 3D structural model provides full (`>= 70%`) experimental PDB
     /// coverage without requiring `resolution_angstroms.is_some()` (preserving NMR parity).
     pub(crate) has_full_cov_exp_pdb: bool,
@@ -926,6 +930,12 @@ impl ChainStructuralModel {
             .collect();
         self.redox_occupied_cys_1based = self
             .redox_occupied_cys_1based
+            .iter()
+            .copied()
+            .filter_map(|p| shift_pos1(p, offset0, max_len))
+            .collect();
+        self.truncated_native_disulfide_cys_1based = self
+            .truncated_native_disulfide_cys_1based
             .iter()
             .copied()
             .filter_map(|p| shift_pos1(p, offset0, max_len))

@@ -217,6 +217,10 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
+    /// Chain-wide intact-template covalent SG–SG disulfide atom mask computed once in Step 2
+    /// (`topology_exclude_mask: None`), persisted for zero-recompute detection of native
+    /// disulfide Cys whose partner was excised/unmapped by construct truncation.
+    pub(crate) intact_sg_disulfide_cys_mask: Vec<bool>,
     pub(crate) refuted_3d_metal_spans: Vec<(&'static str, ConstructSpan1)>,
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
@@ -227,6 +231,7 @@ pub(crate) struct PrecomputedChainSpineCore {
 struct SpineMetalDisulfidePrep {
     motif_metal_ligand_mask: Vec<bool>,
     motif_binuclear_ligand_mask: Vec<bool>,
+    sg_disulfide_cys_mask: Vec<bool>,
     refuted_3d_metal_spans: Vec<(&'static str, ConstructSpan1)>,
     anchors: Vec<ProtectedCoreAnchor>,
 }
@@ -336,6 +341,7 @@ fn detect_spine_sg_disulfides_and_corroborate_apo_metals(
             },
         );
     }
+    prep.sg_disulfide_cys_mask = sg_disulfide_cys_mask;
 }
 
 fn collect_3d_spine_metal_and_disulfide_masks(
@@ -345,6 +351,7 @@ fn collect_3d_spine_metal_and_disulfide_masks(
     let mut prep = SpineMetalDisulfidePrep {
         motif_metal_ligand_mask: vec![false; atoms0.len()],
         motif_binuclear_ligand_mask: vec![false; atoms0.len()],
+        sg_disulfide_cys_mask: Vec::new(),
         refuted_3d_metal_spans: Vec::new(),
         anchors: Vec::with_capacity(inp.metal_spans.len() + 4),
     };
@@ -428,6 +435,7 @@ impl PrecomputedChainSpineCore {
             owned_atom_seq: None,
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
+            intact_sg_disulfide_cys_mask: Vec::new(),
             refuted_3d_metal_spans: Vec::new(),
             anchors: Vec::new(),
             soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(
@@ -460,6 +468,7 @@ impl PrecomputedChainSpineCore {
             owned_atom_seq: None,
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
+            intact_sg_disulfide_cys_mask: Vec::new(),
             refuted_3d_metal_spans: Vec::new(),
             anchors,
             soluble_core_crop,
@@ -501,6 +510,7 @@ impl PrecomputedChainSpineCore {
         let SpineMetalDisulfidePrep {
             motif_metal_ligand_mask,
             motif_binuclear_ligand_mask,
+            sg_disulfide_cys_mask: intact_sg_disulfide_cys_mask,
             refuted_3d_metal_spans,
             anchors,
         } = collect_3d_spine_metal_and_disulfide_masks(&SpineMetalDisulfideInput {
@@ -560,6 +570,7 @@ impl PrecomputedChainSpineCore {
             owned_atom_seq,
             motif_metal_ligand_mask,
             motif_binuclear_ligand_mask,
+            intact_sg_disulfide_cys_mask,
             refuted_3d_metal_spans,
             anchors,
             soluble_core_crop,
@@ -573,6 +584,7 @@ struct Window3dMetalMasksAndSeq {
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
+    pub(crate) intact_sg_disulfide_cys_mask: Vec<bool>,
 }
 
 /// Cohesive input bundle for [`build_window_3d_metal_masks_and_atom_seq`] (`INV-COF-SSOT-1`).
@@ -618,6 +630,7 @@ fn build_window_3d_metal_masks_and_atom_seq(
         owned_atom_seq,
         motif_metal_ligand_mask: prep.motif_metal_ligand_mask,
         motif_binuclear_ligand_mask: prep.motif_binuclear_ligand_mask,
+        intact_sg_disulfide_cys_mask: prep.sg_disulfide_cys_mask,
     }
 }
 
@@ -1953,6 +1966,7 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
     pub(crate) putative_lowres_conserved_disulfides: Vec<PutativeConservedDisulfidePair>,
+    pub(crate) truncated_native_disulfide_cys_1based: Vec<ConstructPos1>,
 }
 
 impl Domain3dEvalAccumulators {
@@ -2204,6 +2218,9 @@ struct WindowHseOutput {
     atom_topo_mask: FrameMask<ModelAtom>,
     atom_iface_mask: FrameMask<ModelAtom>,
     disulfide_untrusted_mask: Option<Vec<bool>>,
+    /// Composite-window intact-template covalent SG–SG disulfide atom mask (`None` on primary
+    /// spine domains, which borrow `shared.spine.core.intact_sg_disulfide_cys_mask` directly).
+    intact_sg_disulfide_cys_mask: Option<Vec<bool>>,
 }
 
 fn project_window_atom_masks(
@@ -2260,7 +2277,8 @@ fn run_domain_window_hse_sap(
         win_slice,
         (!dom.from_primary_spine).then_some(&dom.residue_map),
     );
-    let owned_metal_prep;
+    let mut window_intact_sg_disulfide_mask: Option<Vec<bool>> = None;
+    let mut owned_metal_prep;
     let (seq_for_audit, motif_metal_mask, motif_binuclear_mask): (
         &[Residue],
         Option<&[bool]>,
@@ -2284,6 +2302,9 @@ fn run_domain_window_hse_sap(
             direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
         });
+        window_intact_sg_disulfide_mask =
+            (!owned_metal_prep.intact_sg_disulfide_cys_mask.is_empty())
+                .then(|| std::mem::take(&mut owned_metal_prep.intact_sg_disulfide_cys_mask));
         (
             owned_metal_prep
                 .owned_atom_seq
@@ -2346,6 +2367,7 @@ fn run_domain_window_hse_sap(
         atom_topo_mask,
         atom_iface_mask,
         disulfide_untrusted_mask,
+        intact_sg_disulfide_cys_mask: window_intact_sg_disulfide_mask,
     }
 }
 
@@ -2441,6 +2463,80 @@ pub(crate) struct EvaluatedDomainStep<'evo> {
     pub(crate) single_meta: Option<(Arc<PrecomputedCluster3d>, Option<u8>)>,
 }
 
+/// Projects retained solvent-exposed free cysteines that formed covalent SG–SG intrachain
+/// disulfides in the intact 3D template (`intact_sg_disulfide_cys_mask`) with an excised/unmapped
+/// template partner (`Cα–Cα <= DISULFIDE_SG_CA_MAX_A`) onto 1-based construct coordinates.
+fn collect_truncated_native_disulfide_cys_with_map(
+    dom: &AdmittedDomainTemplate<'_>,
+    local_residues: &[Residue],
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+    intact_sg_disulfide_cys_mask: &[bool],
+    out: &mut Vec<ConstructPos1>,
+) {
+    let atoms0 = &dom.p3d.atoms0;
+    let proj = &dom.proj;
+    let residue_map = (!dom.from_primary_spine).then_some(&dom.residue_map);
+    let atom_limit = atoms0.len().min(intact_sg_disulfide_cys_mask.len());
+    if atom_limit < 2 {
+        return;
+    }
+    let mut unmapped_ss_atoms: Vec<usize> = Vec::new();
+    for (b_idx, &is_ss) in intact_sg_disulfide_cys_mask
+        .iter()
+        .enumerate()
+        .take(atom_limit)
+    {
+        if is_ss
+            && proj.atom_to_construct_usize(b_idx).is_none()
+            && pvault_3d::math::is_finite_xyz(atoms0[b_idx].ca)
+        {
+            unmapped_ss_atoms.push(b_idx);
+        }
+    }
+    if unmapped_ss_atoms.is_empty() {
+        return;
+    }
+    let ca_max_sq = pvault_3d::hse::DISULFIDE_SG_CA_MAX_A * pvault_3d::hse::DISULFIDE_SG_CA_MAX_A;
+    for (local_q, &res) in local_residues.iter().enumerate() {
+        if res != Residue::C {
+            continue;
+        }
+        let Some(a_idx) = proj.construct_to_atom_usize(local_q) else {
+            continue;
+        };
+        if a_idx >= atom_limit || !intact_sg_disulfide_cys_mask[a_idx] {
+            continue;
+        }
+        if per_res.get(a_idx).and_then(|s| s.cys_redox_state)
+            != Some(pvault_3d::CysRedoxState::ExposedFreeThiol)
+        {
+            continue;
+        }
+        let ca_a = atoms0[a_idx].ca;
+        if !pvault_3d::math::is_finite_xyz(ca_a) {
+            continue;
+        }
+        let has_excised_partner = unmapped_ss_atoms.iter().any(|&b_idx| {
+            if b_idx == a_idx {
+                return false;
+            }
+            let ca_b = atoms0[b_idx].ca;
+            let dx = ca_a[0] - ca_b[0];
+            let dy = ca_a[1] - ca_b[1];
+            let dz = ca_a[2] - ca_b[2];
+            dx * dx + dy * dy + dz * dz <= ca_max_sq
+        });
+        if has_excised_partner
+            && let Some(pos1) = residue_map.map_or_else(
+                || ConstructPos1::try_from_usize(local_q.saturating_add(1)),
+                |rm| rm.local_to_construct1(local_q),
+            )
+        {
+            out.push(pos1);
+        }
+    }
+}
+
 fn record_domain_cys_and_disulfides(
     dom: &AdmittedDomainTemplate<'_>,
     win_slice: &[Residue],
@@ -2511,6 +2607,18 @@ fn record_domain_cys_and_disulfides(
         opt_map,
         &mut acc.disulfide_bonded_cys_1based,
         &mut acc.redox_occupied_cys_1based,
+    );
+    let intact_sg_mask = if dom.from_primary_spine {
+        shared.spine.core.intact_sg_disulfide_cys_mask.as_slice()
+    } else {
+        hse.intact_sg_disulfide_cys_mask.as_deref().unwrap_or(&[])
+    };
+    collect_truncated_native_disulfide_cys_with_map(
+        dom,
+        win_slice,
+        &hse.per_res,
+        intact_sg_mask,
+        &mut acc.truncated_native_disulfide_cys_1based,
     );
 }
 
@@ -2764,6 +2872,8 @@ fn finalize_domain_accumulators(
     acc.disulfide_bonded_cys_1based.dedup();
     acc.redox_occupied_cys_1based.sort_unstable();
     acc.redox_occupied_cys_1based.dedup();
+    acc.truncated_native_disulfide_cys_1based.sort_unstable();
+    acc.truncated_native_disulfide_cys_1based.dedup();
     dedup_putative_lowres_conserved_disulfides(&mut acc.putative_lowres_conserved_disulfides);
 }
 
@@ -3052,6 +3162,7 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
             disulfide_bonded_cys_1based,
             redox_occupied_cys_1based,
             putative_lowres_conserved_disulfides: Vec::new(),
+            truncated_native_disulfide_cys_1based: Vec::new(),
             has_full_cov_exp_pdb,
             has_full_cov_resolved_exp_pdb,
             domain_completeness: inp.pdom.completeness,
@@ -3128,6 +3239,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         disulfide_bonded_cys_1based: acc.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
         putative_lowres_conserved_disulfides: acc.putative_lowres_conserved_disulfides,
+        truncated_native_disulfide_cys_1based: acc.truncated_native_disulfide_cys_1based,
         has_full_cov_exp_pdb,
         has_full_cov_resolved_exp_pdb,
         domain_completeness: acc.domain_completeness,

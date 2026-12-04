@@ -4408,6 +4408,7 @@ fn pr4_req1_full_ig_heavy_h1l1_hinge_stoichiometry_vs_genuine_free_cys_and_h2l2(
                 low_plddt_exposed_cys_1based: &[],
                 ig_constant_spans: &[],
                 unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+                truncated_native_disulfide_cys_1based: &[],
             },
         );
         run_surface_diag_fixture(&chain, Intent::Secreted, bio, &sc)
@@ -4625,6 +4626,7 @@ fn eval_cytosolic_surface_cys_diags(
             low_plddt_exposed_cys_1based: &[],
             ig_constant_spans: &[],
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+            truncated_native_disulfide_cys_1based: &[],
         },
     );
     run_surface_diag_fixture(&ch, Intent::Cytosolic, ChainBiologyClass::default(), &sc)
@@ -5209,6 +5211,7 @@ fn w2b_inv1_rw1_monomeric_hinge_and_low_plddt_truncation_guards() {
             low_plddt_exposed_cys_1based: &[],
             ig_constant_spans: &[c1_span],
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop,
+            truncated_native_disulfide_cys_1based: &[],
         },
     );
     let mut ch = make_minimal_chain_dto(&seq);
@@ -5253,6 +5256,7 @@ fn w2b_inv1_rw1_monomeric_hinge_and_low_plddt_truncation_guards() {
             low_plddt_exposed_cys_1based: &preview_pos,
             ig_constant_spans: &[],
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+            truncated_native_disulfide_cys_1based: &[],
         },
     );
     ch.surface_audit = Some(surf_tr);
@@ -5298,6 +5302,7 @@ fn w2b_inv1_rw1_mixed_protected_and_genuine_free_cys_scrubbed_parity() {
             low_plddt_exposed_cys_1based: &[],
             ig_constant_spans: &[c1_span],
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+            truncated_native_disulfide_cys_1based: &[],
         },
     );
     let SurfaceCysEval::Audited {
@@ -6190,6 +6195,7 @@ fn wave2_pr4_req2_lowres_conserved_disulfide_rebase_diags_and_truncation() {
                 low_plddt_exposed_cys_1based: &[],
                 ig_constant_spans: &[],
                 unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+                truncated_native_disulfide_cys_1based: &[],
             },
         )
     };
@@ -6269,6 +6275,7 @@ fn wave2_pr4_req2_lowres_conserved_disulfide_dto_truncation_safety() {
             low_plddt_exposed_cys_1based: &[],
             ig_constant_spans: &[],
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+            truncated_native_disulfide_cys_1based: &[],
         },
     );
     let trunc_diags = w2b_diag_spec(&trunc_chain, Intent::Secreted)
@@ -7471,5 +7478,316 @@ fn audit_ki01_membrane_intent_retires_cys_scrubbed_while_preserving_wt_cropped_c
     assert!(
         cyto_panel.iter().any(|v| v.variant_id == "cys_scrubbed"),
         "Cytosolic control must still emit cys_scrubbed"
+    );
+}
+
+fn emit_truncated_cys_diag_for_test(
+    seq: &[Residue],
+    exposed: &[ConstructPos1],
+    truncated_ss: &[ConstructPos1],
+    monomeric_exposed: &[ConstructPos1],
+    low_plddt: &[ConstructPos1],
+) -> TestDiagnosticItem {
+    let surf = ChainSurfaceAuditDto {
+        template_accession: Some("1LZ1_A".to_owned()),
+        exposed_free_cysteines: exposed.iter().copied().map(mk_exposed).collect(),
+        exposed_free_cysteines_total_count: u16::try_from(exposed.len()).expect("u16"),
+        ..default_surface_audit()
+    };
+    let eval = SurfaceCysEval::from_surface_audit_with_context(
+        Some(&surf),
+        &SurfaceCysEvalContext {
+            intent: Intent::Secreted,
+            cofactors: &[],
+            interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
+            ig_class: IgBiologyClass::None,
+            copy_stoichiometry: ChainCopyStoichiometry::SingleCopy,
+            expressed_residues: seq,
+            putative_lowres_conserved_disulfides: &[],
+            active_slice_span: None,
+            monomeric_exposed_cys_1based: monomeric_exposed,
+            low_plddt_exposed_cys_1based: low_plddt,
+            ig_constant_spans: &[],
+            unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+            truncated_native_disulfide_cys_1based: truncated_ss,
+        },
+    );
+    let mut ch = make_minimal_chain_dto(seq);
+    ch.surface_audit = Some(surf);
+    let diags = w2b_diag_spec(&ch, Intent::Secreted)
+        .surface_cys(eval)
+        .emit();
+    find_code(&diags, AuditIssueCode::ExposedFreeCysteine3d)
+        .expect("EXPOSED_FREE_CYSTEINE_3D emitted")
+        .clone()
+}
+
+fn build_synthetic_intact_disulfide_p3d(
+    full_seq: &[Residue],
+    cys_a: usize,
+    cys_b: usize,
+    free_cys: usize,
+) -> Arc<pvault_query::service::discovery::PrecomputedCluster3d> {
+    let mut atoms: Vec<BackboneResidueAtoms> = (0..full_seq.len())
+        .map(|i| place_atom_with_cb([(i as f32) * 4.5, 0.0, 25.0]))
+        .collect();
+    let a_atom = place_atom_with_cb([12.0, 0.0, 0.0]);
+    let rot180_x = |p: [f32; 3]| [p[0], 3.5 - p[1], -p[2]];
+    let b_atom = BackboneResidueAtoms {
+        n: rot180_x(a_atom.n),
+        ca: rot180_x(a_atom.ca),
+        c: rot180_x(a_atom.c),
+        o: rot180_x(a_atom.o),
+        cb: rot180_x(a_atom.cb),
+    };
+    atoms[cys_a] = a_atom;
+    atoms[cys_b] = b_atom;
+    atoms[free_cys] = place_atom_with_cb([180.0, 20.0, 0.0]);
+
+    let mut best_chis = (0.0f32, 0.0f32);
+    let mut best_d2 = f32::INFINITY;
+    for a in 0..36 {
+        let ca = -core::f32::consts::PI + (a as f32) * (core::f32::consts::TAU / 36.0);
+        let Some(sg_a) = pvault_3d::sidechain::reconstruct_cys_sg(&atoms[cys_a], ca) else {
+            continue;
+        };
+        for b in 0..36 {
+            let cb = -core::f32::consts::PI + (b as f32) * (core::f32::consts::TAU / 36.0);
+            let Some(sg_b) = pvault_3d::sidechain::reconstruct_cys_sg(&atoms[cys_b], cb) else {
+                continue;
+            };
+            let d2 = (sg_a[0] - sg_b[0]).powi(2)
+                + (sg_a[1] - sg_b[1]).powi(2)
+                + (sg_a[2] - sg_b[2]).powi(2);
+            if (d2 - 2.03f32 * 2.03).abs() < (best_d2 - 2.03f32 * 2.03).abs() {
+                best_d2 = d2;
+                best_chis = (ca, cb);
+            }
+        }
+    }
+    assert!(
+        (1.40..=2.55).contains(&best_d2.sqrt()),
+        "synthetic Cys-Cys SG distance must be covalent disulfide, got {:.2} A",
+        best_d2.sqrt()
+    );
+    let mut chis = vec![[f32::NAN; 4]; full_seq.len()];
+    chis[cys_a][0] = best_chis.0;
+    chis[cys_b][0] = best_chis.1;
+    chis[free_cys][0] = -core::f32::consts::FRAC_PI_3;
+
+    let mut intact_p3d = build_synthetic_precomputed_3d(full_seq, atoms.clone(), None);
+    let mut frame_with_chi =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(full_seq, &atoms, Some(&chis))
+            .expect("valid cartesian frame with authentic chi1");
+    frame_with_chi.quality_q = vec![88u8; full_seq.len()];
+    intact_p3d.resolved_3d.ensemble.state0 = frame_with_chi;
+    intact_p3d.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+    intact_p3d.resolved_3d.primary_accession = Some("1LZ1_A".to_owned());
+    Arc::new(intact_p3d)
+}
+
+#[test]
+fn issue_2_4_truncated_lysozyme_persists_intact_disulfide_mask_projects_and_rebases() {
+    use crate::chain_eval::PrecomputedChainSpine;
+    use crate::surface_and_rescue::PrecomputedChainSpineCore;
+    use pvault_core::biophysics::CleavageEvalOptions;
+
+    // Non-repetitive 80-aa lysozyme-like secreted sequence:
+    // - Covalent intrachain disulfide Cys10 (idx 9) <-> Cys74 (idx 73) (SG–SG ~2.03 Å)
+    // - Genuine non-disulfide exposed free Cys35 (idx 34) far from all other Cys
+    const BASE_80: &str =
+        "KVFERAELAATLKRLGMDGYRGISLANWMALAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWANDGKTPGAVNAAHLS";
+    let mut full_seq = parse_res(BASE_80);
+    assert_eq!(full_seq.len(), 80);
+    full_seq[9] = Residue::C;
+    full_seq[34] = Residue::C;
+    full_seq[73] = Residue::C;
+    let intact_p3d = build_synthetic_intact_disulfide_p3d(&full_seq, 9, 73, 34);
+
+    let trunc_seq = full_seq[..60].to_vec();
+    let trunc_poly = PolypeptideSlice::full_length(&trunc_seq);
+    let spine_core = PrecomputedChainSpineCore::build(trunc_poly, Some(intact_p3d.as_ref()));
+    assert!(
+        spine_core.intact_sg_disulfide_cys_mask.get(9) == Some(&true)
+            && spine_core.intact_sg_disulfide_cys_mask.get(73) == Some(&true)
+            && spine_core.intact_sg_disulfide_cys_mask.get(34) == Some(&false),
+        "Persisted Step-2 intact_sg_disulfide_cys_mask must mark Cys10-Cys74 only"
+    );
+
+    let proj = spine_core.projection.clone().expect("truncated projection");
+    let mut spine = PrecomputedChainSpine::empty_short_circuit(trunc_seq.len());
+    spine.pre_resolved_3d = Some(Arc::clone(&intact_p3d));
+    spine.core = spine_core;
+
+    let full_str: String = full_seq.iter().map(|r| r.to_char()).collect();
+    let h = open_sto_vault(&format!(
+        "# STOCKHOLM 1.0\n#=GF ID Lyz\nLYZ_INTACT/1-{} {full_str}\n//\n",
+        full_str.len()
+    ));
+    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
+        trunc_poly,
+        Intent::Secreted,
+        CleavageEvalOptions::default(),
+    );
+    let crop = compute_soluble_core_crop(trunc_poly);
+    let admitted = vec![crate::structural_model::AdmittedDomainTemplate {
+        topology: crate::structural_model::DomainTopologySpan::Contiguous(cspan(1, 60)),
+        residue_map: crate::structural_model::DomainResidueMap::identity(60),
+        p3d: Arc::clone(&intact_p3d),
+        afdb_disorder_track: None,
+        proj,
+        provenance_segments: Vec::new(),
+        evo: None,
+        holo: None,
+        from_primary_spine: true,
+        surface_eligible: true,
+    }];
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut unified = AuditSvc(&h.service).evaluate_chain_domains_surface_and_rescue(
+        admitted,
+        &crate::surface_and_rescue::UnifiedDomain3dEvalInput {
+            construct_slice: trunc_poly,
+            intent: Intent::Secreted,
+            include_rescue: false,
+            vault_name: None,
+            rescue_caps: (8, 4),
+            spine: &spine,
+            cargo_cleavage_profile: &cleavage,
+            cleavage_opts: CleavageEvalOptions::default(),
+            active_crop: &crop,
+            has_signal_peptide: false,
+            antibody_ig_v: false,
+            topology_class: ChainTopologyClass::Globular,
+            labeled_domains: &[],
+            pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
+            resolved_3d_mask: FrameMask::from_vec(vec![true; trunc_seq.len()]),
+            single_track_fold_authority: None,
+            suite: crate::chain_eval::AuditSuiteRequest::StandardOnly,
+        },
+        &mut mpnn_cache,
+    );
+    assert_eq!(
+        unified
+            .structural_model
+            .truncated_native_disulfide_cys_1based,
+        vec![cpos(10)],
+        "Only severed native disulfide Cys10 (not genuine free Cys35) must be projected"
+    );
+
+    unified.structural_model.rebase_construct_positions(20, 100);
+    assert_eq!(
+        unified
+            .structural_model
+            .truncated_native_disulfide_cys_1based,
+        vec![cpos(30)]
+    );
+}
+
+#[test]
+fn issue_2_4_truncated_native_disulfide_remediation_cys_scrubbed_and_severity_monotonicity() {
+    let mut trunc_seq = vec![Residue::A; 60];
+    trunc_seq[9] = Residue::C;
+    trunc_seq[34] = Residue::C;
+    trunc_seq[49] = Residue::C;
+
+    // 1. Severed-only (Cys10) under Secreted intent -> Warning + restore-partner guidance.
+    let d_sev = emit_truncated_cys_diag_for_test(&trunc_seq, &[cpos(10)], &[cpos(10)], &[], &[]);
+    assert_eq!(d_sev.severity, Sev::Warning);
+    let rem_sev = d_sev.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem_sev.contains("Extend the construct")
+            && rem_sev.contains("native disulfide partner")
+            && !rem_sev.contains("Mutate exposed unpaired free Cys to Ser/Ala"),
+        "Severed native disulfide remediation must advise restoring partner: {rem_sev}"
+    );
+
+    // 2. Mixed severed (Cys10) + genuine free (Cys35) -> protects Cys10, targets ONLY Cys35.
+    let d_mix =
+        emit_truncated_cys_diag_for_test(&trunc_seq, &[cpos(10), cpos(35)], &[cpos(10)], &[], &[]);
+    assert_eq!(d_mix.severity, Sev::Warning);
+    let rem_mix = d_mix.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem_mix.contains("Cys10")
+            && rem_mix.contains("restore the excised native disulfide partner")
+            && rem_mix.contains("Cys35"),
+        "Mixed remediation must protect Cys10 and target only Cys35: {rem_mix}"
+    );
+
+    // 3. `variants.rs` cys_scrubbed excludes Cys10 while still scrubbing unconserved Cys35.
+    let surf_mixed = ChainSurfaceAuditDto {
+        template_accession: Some("1LZ1_A".to_owned()),
+        exposed_free_cysteines: vec![mk_exposed(cpos(10)), mk_exposed(cpos(35))],
+        exposed_free_cysteines_total_count: 2,
+        ..default_surface_audit()
+    };
+    let crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&trunc_seq));
+    let (clade, aligned_cols) = make_unconserved_cys_clade(&trunc_seq);
+    let panel = synthesize_variant_panel(&VariantSynthesisContext {
+        raw_residues: &trunc_seq,
+        raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        intent: Intent::Secreted,
+        soluble_core_crop: &crop,
+        crop_decision: &crate::chain_eval::CropDecision::NotNeeded,
+        surface_audit: Some(&surf_mixed),
+        construct_rescue: None,
+        clade_profile: Some(&clade),
+        aligned_query_cols: Some(&aligned_cols),
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        cofactor_pocket_mask: FrameMaskRef::empty(),
+        include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
+        protected_cys: VariantProtectedCys {
+            ig_class: IgBiologyClass::None,
+            putative_lowres_conserved_disulfides: &[],
+            monomeric_secreted_protected_cys: &[cpos(10)],
+        },
+    });
+    let scrub = panel
+        .iter()
+        .find(|v| v.variant_id == "cys_scrubbed")
+        .expect("genuine Cys35 must still synthesize cys_scrubbed");
+    assert_eq!(
+        scrub
+            .mutations_applied
+            .iter()
+            .map(|m| m.expressed_pos)
+            .collect::<Vec<_>>(),
+        vec![cpos(35)],
+        "cys_scrubbed must exclude severed native disulfide Cys10 and mutate only Cys35"
+    );
+
+    // 4. Protected-only severity monotonicity: TruncatedNativeDisulfidePartner (Cys10) +
+    //    LowPlddtLoopMonomeric (Cys50) with zero non-protected Cys retains Warning under Secreted.
+    let d_mono = emit_truncated_cys_diag_for_test(
+        &trunc_seq,
+        &[cpos(10), cpos(50)],
+        &[cpos(10)],
+        &[cpos(10), cpos(50)],
+        &[cpos(50)],
+    );
+    assert_eq!(
+        d_mono.severity,
+        Sev::Warning,
+        "Co-occurring low-pLDDT Cys must NOT downgrade severed native disulfide Warning to Info"
+    );
+    assert!(
+        d_mono
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("restore the excised native disulfide partner")
+    );
+
+    // 5. Control: genuine non-disulfide free Cys only still gets standard Secreted remediation.
+    let d_ctrl = emit_truncated_cys_diag_for_test(&trunc_seq, &[cpos(35)], &[], &[], &[]);
+    assert!(
+        d_ctrl
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("Mutate exposed unpaired free Cys to Ser/Ala")
     );
 }

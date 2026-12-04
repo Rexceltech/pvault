@@ -8104,30 +8104,37 @@ fn chainsaw_items_15_16_17_18_9c_rollup_post_crop_provenance_and_pdb_cov() {
         pvault_core::biophysics::DisorderSpanProvenance::Fallback1d
     );
 
-    // 7. Item 9c: reconcile_shared_pdb_assembly_coverage_with_chains reconciles cov_query
-    let mut ch_cov = make_minimal_chain_dto(&seq60);
-    ch_cov.surface_audit = Some(ChainSurfaceAuditDto {
-        template_accession: Some("4CFF_A".to_owned()),
-        template_coverage_pct: Some(81),
-        ..default_surface_audit()
-    });
-    let mut asms = vec![SharedPdbAssemblyDto {
-        pdb_id: "4CFF".to_owned(),
+    // 7. Issue 1.8d: reconcile_homolog_complex_novelty_after_chains keeps shared_pdb_assemblies
+    //    and novelty_note uniformly on the cargo_chain denominator without overwriting assemblies[0].
+    let mk_asm = |pdb: &str, acc: &str| SharedPdbAssemblyDto {
+        pdb_id: pdb.to_owned(),
         subunit_mappings: vec![PdbSubunitMappingDto {
             query_chain_id: 1,
             pdb_chain: "A".to_owned(),
-            template_accession: "4CFF_A".to_owned(),
-            pct_id_1d: 99,
-            cov_query: 51,
-            tm_score: 0.92,
+            template_accession: acc.to_owned(),
+            pct_id_1d: 100,
+            cov_query: 100,
+            tm_score: 0.99,
         }],
-        max_pct_id_1d: 99,
-        max_cov_query: 51,
-        max_tm_score: 0.92,
-    }];
-    crate::reconcile_shared_pdb_assembly_coverage_with_chains(&[ch_cov], &mut asms);
-    assert_eq!(asms[0].subunit_mappings[0].cov_query, 81);
-    assert_eq!(asms[0].max_cov_query, 81);
+        max_pct_id_1d: 100,
+        max_cov_query: 100,
+        max_tm_score: 0.99,
+    };
+    let mut nov_eval = crate::multimer::PdbNoveltyEvaluation {
+        novelty_status: ConstructNoveltyStatus::AlreadySolved,
+        novelty_note:
+            "Experimental PDB structure 1GFL already covers monomer at 100% sequence identity (100% query coverage)."
+                .to_owned(),
+        homolog_denom_clause: None,
+        shared_pdb_assemblies: vec![mk_asm("1GFL", "1GFL_A"), mk_asm("1EMA", "1EMA_A")],
+        resolved_assembly_chains: std::collections::BTreeMap::new(),
+        paralog_competitions: Vec::new(),
+        monomer_assembly_outcome: crate::multimer::MonomerAssemblyOutcome::None,
+    };
+    crate::reconcile_homolog_complex_novelty_after_chains(&mut nov_eval);
+    assert_eq!(nov_eval.shared_pdb_assemblies[0].max_cov_query, 100);
+    assert_eq!(nov_eval.shared_pdb_assemblies[1].max_cov_query, 100);
+    assert!(nov_eval.novelty_note.contains("100% query coverage"));
 }
 
 #[test]

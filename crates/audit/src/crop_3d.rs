@@ -1270,9 +1270,12 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     let full_poly = input.construct_slice;
     let residues = full_poly.residues();
     let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
-    let is_composite = AdmittedDomainTemplate::is_composite_admitted(input.admitted_domains);
+    let has_eligible_3d = input.admitted_domains.is_empty()
+        || input.admitted_domains.iter().any(|d| d.surface_eligible);
+    let is_composite =
+        has_eligible_3d && AdmittedDomainTemplate::is_composite_admitted(input.admitted_domains);
     let mut fallback_proj = None;
-    let single_track_opt = (!is_composite)
+    let single_track_opt = (has_eligible_3d && !is_composite)
         .then(|| resolve_spine_disorder_track(input.spine, &mut fallback_proj, residues))
         .flatten();
     let prepared = if is_composite {
@@ -1328,7 +1331,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         reset_sp_only_non_crop_for_secretory_intent(&mut crop, seq_len_u16);
     }
 
-    let guard_anchors: &[ProtectedCoreAnchor] = if is_composite {
+    let guard_anchors: &[ProtectedCoreAnchor] = if is_composite || !has_eligible_3d {
         &[]
     } else {
         &input.spine.core.anchors

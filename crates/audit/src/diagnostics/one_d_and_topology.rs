@@ -3,7 +3,8 @@
 
 use super::sink::DiagnosticSink;
 use super::{AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, format_capped_preview};
-use crate::chain_eval::outcomes::TagCassetteOutcome;
+use crate::chain_eval::biology::CompartmentHintFlags;
+use crate::chain_eval::outcomes::{CytosolicSpCompartmentGuidance, TagCassetteOutcome};
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, ClassifiedNglycSite, ComplexOptOutCollapseMask,
     ComplexStoichiometryKind, CropDecision, EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS,
@@ -1030,39 +1031,62 @@ pub(crate) fn append_chain_boundary_cap_diagnostic(
 fn build_cytosolic_sp_remediation(
     chain: &ChainViabilityDto,
     topology: ChainTopologyClass,
+    compartment_flags: CompartmentHintFlags,
     crop_decision: &CropDecision,
-    next_start: u16,
-    end_pos: u16,
+    (next_start, end_pos): (u16, u16),
 ) -> String {
+    let sp_end = next_start.saturating_sub(1);
     // INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7: reconcile SP remediation with
     // `OMP_BETA_BARREL_IN_CYTOSOLIC` / uncroppable `TM_IN_CYTOSOLIC` by advising "Membrane"
     // rather than contradicting with "Secreted".
     if topology.is_outer_membrane_beta_barrel() {
         return format!(
-            "If native outer-membrane β-barrel translocation is intended, consider switching compartment intent to Membrane (or stripping signal peptide 1..={} to {next_start}..={end_pos} for inclusion-body refolding in detergent/liposomes).",
-            next_start.saturating_sub(1),
+            "If native outer-membrane β-barrel translocation is intended, consider switching compartment intent to Membrane (or stripping signal peptide 1..={sp_end} to {next_start}..={end_pos} for inclusion-body refolding in detergent/liposomes)."
         );
     }
-    if let CropDecision::Recommended { span: rec, .. } = *crop_decision
-        && chain.tm_helices > 0
-        && chain
-            .soluble_core_crop
-            .as_ref()
-            .is_some_and(|crop| !crop.contains_transmembrane_helix())
-    {
-        format!(
+    let croppable_tm_span = match *crop_decision {
+        CropDecision::Recommended { span: rec, .. }
+            if chain.tm_helices > 0
+                && chain
+                    .soluble_core_crop
+                    .as_ref()
+                    .is_some_and(|crop| !crop.contains_transmembrane_helix()) =>
+        {
+            Some(rec)
+        }
+        _ => None,
+    };
+    if chain.tm_helices > 0 && croppable_tm_span.is_none() {
+        return format!(
+            "Consider switching compartment intent to Membrane for native membrane translocation (or stripping the signal peptide to {next_start}..={end_pos} alongside transmembrane removal if a soluble ectodomain is intended)."
+        );
+    }
+    let guidance = CytosolicSpCompartmentGuidance::classify(chain, compartment_flags);
+    match (guidance, croppable_tm_span) {
+        (CytosolicSpCompartmentGuidance::OrganelleTransitPeptideCandidate, Some(rec)) => format!(
+            "Verify whether the N-terminal hydrophobic segment (1..={sp_end}) is a native mitochondrial/chloroplast organelle transit peptide (mTP/cTP) rather than a secretory signal peptide; if targeting cytosolic expression, crop the presequence to {next_start}..={end_pos} (downstream transmembrane anchor(s) also suggest soluble core crop {}..={}), or switch compartment intent to Membrane if native organelle-membrane insertion is intended.",
+            rec.start_1based(),
+            rec.end_1based(),
+        ),
+        (CytosolicSpCompartmentGuidance::OrganelleTransitPeptideCandidate, None) => format!(
+            "Verify whether the N-terminal hydrophobic segment (1..={sp_end}) is a native mitochondrial/chloroplast organelle transit peptide (mTP/cTP) rather than a secretory signal peptide; if targeting cytosolic expression, consider cropping the presequence to {next_start}..={end_pos}."
+        ),
+        (CytosolicSpCompartmentGuidance::PureCytoplasmicHint, Some(rec)) => format!(
+            "Verify whether the N-terminal hydrophobic segment (1..={sp_end}) is an unannotated hydrophobic N-terminal leader or organelle transit peptide (mTP/cTP) rather than a secretory signal peptide; for cytosolic retention, consider cropping to {next_start}..={end_pos} (downstream transmembrane anchor(s) also suggest soluble core crop {}..={}), or switch compartment intent to Membrane if membrane expression is intended.",
+            rec.start_1based(),
+            rec.end_1based(),
+        ),
+        (CytosolicSpCompartmentGuidance::PureCytoplasmicHint, None) => format!(
+            "Verify whether the N-terminal hydrophobic segment (1..={sp_end}) is an unannotated hydrophobic N-terminal leader or organelle transit peptide (mTP/cTP) rather than a secretory signal peptide; for cytosolic retention, consider cropping the presequence to {next_start}..={end_pos}."
+        ),
+        (CytosolicSpCompartmentGuidance::SecretoryOrUnannotated, Some(rec)) => format!(
             "If cytosolic retention is intended, consider stripping the signal peptide (crop to {next_start}..={end_pos}; downstream transmembrane anchor(s) also suggest soluble core crop {}..={}), or switch compartment intent to Secreted.",
             rec.start_1based(),
             rec.end_1based(),
-        )
-    } else if chain.tm_helices > 0 {
-        format!(
-            "Consider switching compartment intent to Membrane for native membrane translocation (or stripping the signal peptide to {next_start}..={end_pos} alongside transmembrane removal if a soluble ectodomain is intended)."
-        )
-    } else {
-        format!(
+        ),
+        (CytosolicSpCompartmentGuidance::SecretoryOrUnannotated, None) => format!(
             "If cytosolic retention is intended, consider stripping the signal peptide (crop to {next_start}..={end_pos}); otherwise switch compartment intent to Secreted."
-        )
+        ),
     }
 }
 
@@ -1189,21 +1213,19 @@ fn emit_host_compatibility_diagnostic(
 
 fn emit_cytosolic_sp_warning(
     chain: &ChainViabilityDto,
-    term_arch: &TerminalArchitecture<'_>,
-    crop_decision: &CropDecision,
+    ctx: &PresentSpRenderCtx<'_>,
     sp_span: ConstructSpan1,
     message: String,
-    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
     out: &mut DiagnosticSink,
 ) {
     let next_start = sp_span.end_1based().saturating_add(1);
     let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
     let remediation = build_cytosolic_sp_remediation(
         chain,
-        term_arch.topology,
-        crop_decision,
-        next_start,
-        end_pos,
+        ctx.term_arch.topology,
+        ctx.compartment_flags,
+        ctx.crop_decision,
+        (next_start, end_pos),
     );
     out.emit_issue(
         AuditIssueDto::for_chain(
@@ -1218,7 +1240,7 @@ fn emit_cytosolic_sp_warning(
             ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
         )
         .with_opt_calibrated_evidence(
-            sp_posterior
+            ctx.sp_posterior
                 .map(|p| pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)),
         ),
     );
@@ -1228,6 +1250,7 @@ fn emit_cytosolic_sp_warning(
 /// `MisorderedBehindTag`), unifying the shared `Cytosolic` vs `Secreted | Membrane` dispatch.
 struct PresentSpRenderCtx<'a> {
     term_arch: &'a TerminalArchitecture<'a>,
+    compartment_flags: CompartmentHintFlags,
     crop_decision: &'a CropDecision,
     host_compatibility: EvaluatedHostCompatibility,
     sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
@@ -1253,15 +1276,7 @@ fn emit_present_sp_diagnostic(
                     tag_span.end_1based()
                 ),
             };
-            emit_cytosolic_sp_warning(
-                chain,
-                ctx.term_arch,
-                ctx.crop_decision,
-                sp_span,
-                message,
-                ctx.sp_posterior,
-                out,
-            );
+            emit_cytosolic_sp_warning(chain, ctx, sp_span, message, out);
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
             if let Some(tag_span) = leading_tag_span {
@@ -1374,6 +1389,7 @@ fn maybe_emit_missing_sp_in_secreted(
 pub(crate) fn append_signal_peptide_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
+    compartment_flags: CompartmentHintFlags,
     crop_decision: &CropDecision,
     host_compatibility: EvaluatedHostCompatibility,
     sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
@@ -1381,11 +1397,12 @@ pub(crate) fn append_signal_peptide_diagnostics(
 ) {
     let ctx = PresentSpRenderCtx {
         term_arch,
+        compartment_flags,
         crop_decision,
         host_compatibility,
         sp_posterior,
     };
-    match term_arch.signal_peptide {
+    match ctx.term_arch.signal_peptide {
         SignalPeptideOrderStatus::NativeLeading { span } => {
             emit_present_sp_diagnostic(chain, None, span, &ctx, out);
         }
@@ -1396,8 +1413,14 @@ pub(crate) fn append_signal_peptide_diagnostics(
             emit_present_sp_diagnostic(chain, Some(leading_tag_span), sp_span, &ctx, out);
         }
         SignalPeptideOrderStatus::Absent => {
-            maybe_emit_missing_sp_in_secreted(chain, term_arch, crop_decision, sp_posterior, out);
-            let _ = emit_host_compatibility_diagnostic(chain, host_compatibility, out);
+            maybe_emit_missing_sp_in_secreted(
+                chain,
+                ctx.term_arch,
+                ctx.crop_decision,
+                ctx.sp_posterior,
+                out,
+            );
+            let _ = emit_host_compatibility_diagnostic(chain, ctx.host_compatibility, out);
         }
     }
 }
@@ -1415,6 +1438,7 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     append_signal_peptide_diagnostics(
         chain,
         term_arch,
+        biology.compartment_flags,
         crop_decision,
         slice.host_compatibility,
         bayesian_evidence.sp_vs_tm1.as_ref(),

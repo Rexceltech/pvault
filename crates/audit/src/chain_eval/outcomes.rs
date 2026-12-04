@@ -1701,6 +1701,11 @@ pub(crate) enum MonomericSecretedCysGuardReason {
     /// `Secreted`-intent cysteine on a monomeric predicted template whose modeled residue has
     /// decoded `pLDDT < 70` (low-confidence flexible/interchain loop).
     LowPlddtLoopMonomeric = 3,
+    /// Retained solvent-exposed cysteine whose native covalent intrachain disulfide partner in
+    /// the intact 3D template was excised/unmapped by construct truncation (stoichiometry-
+    /// independent across all non-`Membrane` intents; advises extending construct boundaries to
+    /// restore the excised native disulfide partner rather than mutating to `Ser/Ala`).
+    TruncatedNativeDisulfidePartner = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<MonomericSecretedCysGuardReason>() == 1);
@@ -1757,6 +1762,10 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) ig_constant_spans: &'a [ConstructSpan1],
     /// Monomeric-template unmodeled-loop/Ig-constant guard for `ODD_CYSTEINE_COUNT_SECRETED` (`RW-1`).
     pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
+    /// Sorted 1-based expressed positions of retained solvent-exposed cysteines that formed
+    /// covalent SG–SG intrachain disulfides in the intact 3D template with an excised/unmapped
+    /// partner cysteine (`TruncatedNativeDisulfidePartner`).
+    pub(crate) truncated_native_disulfide_cys_1based: &'a [ConstructPos1],
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
@@ -1844,6 +1853,17 @@ fn collect_protected_monomeric_secreted_cys(
     let mut protected = Vec::new();
     for c in actionable_exposed_free_cys {
         let pos = c.residue_1based;
+        if ctx
+            .truncated_native_disulfide_cys_1based
+            .binary_search(&pos)
+            .is_ok()
+        {
+            protected.push(ProtectedMonomericSecretedCys {
+                pos,
+                reason: MonomericSecretedCysGuardReason::TruncatedNativeDisulfidePartner,
+            });
+            continue;
+        }
         if single_copy_full_hc
             && crate::linkers_orthologs::is_igg_core_hinge_cys(ctx.expressed_residues, pos)
         {
@@ -2759,6 +2779,67 @@ pub(crate) fn evaluate_protein_sol_audit_outcome(
     }
 }
 
+/// Closed 1-byte compartment-hint authority governing `SIGNAL_PEPTIDE_IN_CYTOSOLIC` remediation
+/// and `DISULFIDE_IN_CYTOSOLIC` cytosolic-authority retention (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`,
+/// `INV-S3A-CYTO-SS-ACTION-7`).
+///
+/// Preserves de novo 1D `signalp_hmm` predictions untouched while preventing curated organelle
+/// (mitochondrial/chloroplast transit peptide mTP/cTP) or pure-cytoplasmic hints — absent
+/// oxidizing/secretory hints and absent engineered canonical recombinant leaders — from advising
+/// switching compartment intent to `Secreted`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CytosolicSpCompartmentGuidance {
+    OrganelleTransitPeptideCandidate = 1,
+    PureCytoplasmicHint = 2,
+    SecretoryOrUnannotated = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CytosolicSpCompartmentGuidance>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CytosolicSpCompartmentGuidance>>() == 1);
+
+impl CytosolicSpCompartmentGuidance {
+    #[must_use]
+    pub(crate) fn classify(
+        chain: &crate::dto::ChainViabilityDto,
+        preparsed_flags: super::biology::CompartmentHintFlags,
+    ) -> Self {
+        let has_canonical_secretory_leader = chain
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.canonical_leader)
+            .is_some();
+        if has_canonical_secretory_leader {
+            return Self::SecretoryOrUnannotated;
+        }
+        let flags = if preparsed_flags.is_non_empty() {
+            preparsed_flags
+        } else {
+            super::biology::CompartmentHintFlags::from_hint_strings(&chain.compartment_hints)
+        };
+        if !flags.is_non_empty() || flags.has_oxidizing_or_secretory_hint() {
+            return Self::SecretoryOrUnannotated;
+        }
+        if flags.has_explicit_organelle_hint() {
+            Self::OrganelleTransitPeptideCandidate
+        } else {
+            let is_pure_cyto = if preparsed_flags.is_non_empty() {
+                crate::linkers_orthologs::CompartmentHintClass::from_flags(preparsed_flags)
+                    == crate::linkers_orthologs::CompartmentHintClass::PureCytoplasmic
+            } else {
+                crate::linkers_orthologs::is_pure_cytoplasm_compartment_hint(
+                    &chain.compartment_hints,
+                )
+            };
+            if is_pure_cyto {
+                Self::PureCytoplasmicHint
+            } else {
+                Self::SecretoryOrUnannotated
+            }
+        }
+    }
+}
+
 /// Closed 1-byte one-click action policy for `DISULFIDE_IN_CYTOSOLIC` (`INV-S3A-CYTO-SS-ACTION-7`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2784,13 +2865,18 @@ impl DisulfideCytosolicActionPolicy {
         if chain.tm_helices == 1 || biology.topology.is_outer_membrane_beta_barrel() {
             return Self::SuppressActionMembraneOrOmp;
         }
-        let has_cytosolic_only_authority = !biology.signal_peptide.is_active()
-            && (crate::linkers_orthologs::is_pure_cytoplasm_compartment_hint(
-                &chain.compartment_hints,
-            ) || matches!(
-                crate::multimer::classify_chain_conflict_compartment(chain),
-                crate::multimer::ChainConflictCompartment::PureIntracellular
-            ));
+        let has_cytosolic_only_authority =
+            match CytosolicSpCompartmentGuidance::classify(chain, biology.compartment_flags) {
+                CytosolicSpCompartmentGuidance::OrganelleTransitPeptideCandidate
+                | CytosolicSpCompartmentGuidance::PureCytoplasmicHint => true,
+                CytosolicSpCompartmentGuidance::SecretoryOrUnannotated => {
+                    !biology.signal_peptide.is_active()
+                        && matches!(
+                            crate::multimer::classify_chain_conflict_compartment(chain),
+                            crate::multimer::ChainConflictCompartment::PureIntracellular
+                        )
+                }
+            };
         if has_cytosolic_only_authority {
             Self::SuppressActionCytosolicAuthority
         } else {
