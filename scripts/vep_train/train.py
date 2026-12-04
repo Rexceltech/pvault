@@ -606,8 +606,23 @@ def train_vep_model(
             for k, v in ckpt["model_state_dict"].items()
         }
         unwrap_model(model).load_state_dict(clean_sd, strict=True)
-        if ema is not None and ckpt.get("ema_meta") is not None:
-            ema.load_state_dict(ckpt["ema_meta"], device=device)
+        if ema is not None:
+            if ckpt.get("ema_meta") is not None:
+                ema.load_state_dict(ckpt["ema_meta"], device=device)
+            elif ckpt.get("ema_state_dict") is not None:
+                ema_sd = {
+                    (k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k): v
+                    for k, v in ckpt["ema_state_dict"].items()
+                }
+                for name, sp in ema.shadow.items():
+                    if name in ema_sd:
+                        sp.copy_(ema_sd[name].to(dtype=torch.float32, device=device))
+            else:
+                # Sync EMA shadow from loaded model weights so untrained random init never leaks into EMA
+                for name, param in unwrap_model(model).named_parameters():
+                    sp = ema.shadow.get(name)
+                    if sp is not None:
+                        sp.copy_(param.detach().to(dtype=torch.float32, device=device))
         if ckpt.get("optimizer_state_dict") is not None:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if ckpt.get("scheduler_state_dict") is not None:
@@ -657,6 +672,11 @@ def train_vep_model(
             ep_skipped_nonfinite = 0
 
             for batch_cpu in loader:
+                active_h_slots = tuple(
+                    h_slot
+                    for h_slot in range(int(batch_cpu["homolog_valid"].shape[1]))
+                    if bool(batch_cpu["homolog_valid"][:, h_slot].any().item())
+                )
                 batch = {
                     k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
                     for k, v in batch_cpu.items()
@@ -665,7 +685,12 @@ def train_vep_model(
 
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                     outputs = model(batch, return_aux=use_aux)
-                breakdown = compute_vep_losses(outputs, batch, train_cfg.loss_weights)
+                breakdown = compute_vep_losses(
+                    outputs,
+                    batch,
+                    train_cfg.loss_weights,
+                    active_homolog_slots=active_h_slots,
+                )
 
                 # Guard 1: forward loss finiteness BEFORE backward
                 if not bool(torch.isfinite(breakdown.total).item()):

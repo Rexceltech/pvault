@@ -837,12 +837,8 @@ def build_compact_sample_numpy(
         homolog_valid[:n_h] = True
 
     aux_site_flags = np.array(sample.aux_site_flags_u16[sl], dtype=np.uint16, copy=True)
-    aux_cont = np.nan_to_num(
-        sample.aux_cont_f16[sl].astype(np.float32),
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    )
+    # Preserve non-finite sentinels so `losses.py` `torch.isfinite(...)` masks remain authoritative (`INV-VEP-AUX-MASK-1`).
+    aux_cont = sample.aux_cont_f16[sl].astype(np.float32)
     if sample.deep_aa_target_f16 is not None:
         deep_aa = np.nan_to_num(sample.deep_aa_target_f16[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         deep_aa = np.clip(deep_aa, 0.0, 1.0)
@@ -867,7 +863,7 @@ def build_compact_sample_numpy(
         pvtopo = np.zeros((crop_len, NUM_PVTOPO_STATES), dtype=np.float32)
 
     if sample.phylo_kingdom_rate_f16 is not None:
-        krate = np.nan_to_num(sample.phylo_kingdom_rate_f16[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        krate = sample.phylo_kingdom_rate_f16[sl].astype(np.float32)
     else:
         krate = np.zeros((crop_len, NUM_KINGDOM_RATE_CHANNELS), dtype=np.float32)
 

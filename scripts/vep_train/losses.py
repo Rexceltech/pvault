@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Exact fp32 multi-homolog Potts pseudolikelihood, clade-balanced deep-MSA KL,
 indel tolerance loss, J_ij L2 regularization, and strictly masked 5-head privileged aux losses.
+
+All reductions are strictly branchless on-device tensor ops (zero `.item()` CUDA pipeline stalls)
+and sanitize masked targets via `torch.where(mask, target, 0.0)` before loss evaluation so
+mixed valid/NaN batches never suffer IEEE-754 `NaN * 0.0 == NaN` gradient corruption.
 """
 
 from __future__ import annotations
@@ -16,7 +20,6 @@ import torch.nn.functional as F
 from .constants import (
     AuxPresenceFlags,
     NUM_AA_CHANNELS,
-    NUM_PVTOPO_STATES,
     ResidueAuxBits,
 )
 from .model import VepPottsOutputs, potts_conditional_logits
@@ -80,19 +83,35 @@ class VepLossBreakdown:
     aux_phylo_rate: Tensor
 
     def as_float_dict(self) -> dict[str, float]:
-        return {
-            "total": float(self.total.detach().item()),
-            "potts_wt_nll": float(self.potts_wt_nll.detach().item()),
-            "potts_homolog_nll": float(self.potts_homolog_nll.detach().item()),
-            "deep_kl": float(self.deep_kl.detach().item()),
-            "indel_bce": float(self.indel_bce.detach().item()),
-            "j_l2": float(self.j_l2.detach().item()),
-            "aux_interface": float(self.aux_interface.detach().item()),
-            "aux_func_sites": float(self.aux_func_sites.detach().item()),
-            "aux_dynamics": float(self.aux_dynamics.detach().item()),
-            "aux_pvtopo": float(self.aux_pvtopo.detach().item()),
-            "aux_phylo_rate": float(self.aux_phylo_rate.detach().item()),
-        }
+        vals = torch.stack(
+            [
+                self.total.detach(),
+                self.potts_wt_nll.detach(),
+                self.potts_homolog_nll.detach(),
+                self.deep_kl.detach(),
+                self.indel_bce.detach(),
+                self.j_l2.detach(),
+                self.aux_interface.detach(),
+                self.aux_func_sites.detach(),
+                self.aux_dynamics.detach(),
+                self.aux_pvtopo.detach(),
+                self.aux_phylo_rate.detach(),
+            ]
+        ).cpu().tolist()
+        keys = (
+            "total",
+            "potts_wt_nll",
+            "potts_homolog_nll",
+            "deep_kl",
+            "indel_bce",
+            "j_l2",
+            "aux_interface",
+            "aux_func_sites",
+            "aux_dynamics",
+            "aux_pvtopo",
+            "aux_phylo_rate",
+        )
+        return {k: float(v) for k, v in zip(keys, vals)}
 
 
 def _zero_like_grad(ref: Tensor) -> Tensor:
@@ -104,10 +123,8 @@ def _masked_potts_nll(
     seq_aa: Tensor,  # [B, L] long
     res_mask: Tensor,  # [B, L] bool
 ) -> tuple[Tensor, Tensor]:
-    """Returns `(nll_sum, valid_count)` in strict fp32."""
+    """Branchless exact fp32 `(nll_sum, valid_count)` with zero host-device sync."""
     valid = res_mask & (seq_aa >= 0) & (seq_aa < NUM_AA_CHANNELS)
-    if not bool(valid.any().item()):
-        return _zero_like_grad(cond_logits), cond_logits.new_tensor(0.0)
     safe_target = torch.where(valid, seq_aa.to(torch.long), torch.zeros_like(seq_aa, dtype=torch.long))
     log_probs = F.log_softmax(cond_logits.to(torch.float32), dim=-1)
     nll = -torch.gather(log_probs, dim=-1, index=safe_target.unsqueeze(-1)).squeeze(-1)
@@ -119,8 +136,14 @@ def compute_vep_losses(
     outputs: VepPottsOutputs,
     batch: dict[str, Any],
     weights: VepLossWeights,
+    *,
+    active_homolog_slots: tuple[int, ...] | None = None,
 ) -> VepLossBreakdown:
-    """Computes exact fp32 multi-homolog Potts pseudolikelihood + deep-MSA KL + indel + 5 masked aux losses."""
+    """Computes exact fp32 multi-homolog Potts pseudolikelihood + deep-MSA KL + indel + 5 masked aux losses.
+
+    Zero blocking `.item()` calls inside loss construction; `active_homolog_slots` can be
+    precomputed on CPU from `batch_cpu["homolog_valid"]` to skip empty homolog slots cleanly.
+    """
     device = outputs.h_i.device
     with torch.amp.autocast(device_type=device.type, enabled=False):
         h_i = outputs.h_i.to(torch.float32)
@@ -141,60 +164,66 @@ def compute_vep_losses(
         wt_nll_sum, wt_cnt = _masked_potts_nll(wt_cond, aa_u8, res_mask)
         potts_wt_nll = wt_nll_sum / wt_cnt.clamp_min(1.0)
 
-        # 2. Multi-Homolog Potts Pseudolikelihood (sequential over <= 8 homolog rows to keep peak VRAM O(B*L*K*20))
+        # 2. Multi-Homolog Potts Pseudolikelihood (sequential over <= 8 slots; zero GPU syncs)
         homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)  # [B, H, L]
         homolog_valid = batch["homolog_valid"].to(device=device, dtype=torch.bool)  # [B, H]
         hom_loss_sum = _zero_like_grad(h_i)
         hom_cnt_sum = h_i.new_tensor(0.0)
-        if weights.w_potts_homolog > 0.0 and bool(homolog_valid.any().item()):
-            max_h = int(homolog_aa.shape[1])
-            for h_slot in range(max_h):
+        if weights.w_potts_homolog > 0.0:
+            slots = (
+                active_homolog_slots
+                if active_homolog_slots is not None
+                else tuple(range(int(homolog_aa.shape[1])))
+            )
+            for h_slot in slots:
                 row_valid = homolog_valid[:, h_slot]
-                if not bool(row_valid.any().item()):
-                    continue
                 h_seq = homolog_aa[:, h_slot, :]
                 h_mask = res_mask & row_valid.unsqueeze(1)
                 h_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, h_seq)
                 nll_s, cnt_s = _masked_potts_nll(h_cond, h_seq, h_mask)
                 hom_loss_sum = hom_loss_sum + nll_s
                 hom_cnt_sum = hom_cnt_sum + cnt_s
-        potts_homolog_nll = (
-            hom_loss_sum / hom_cnt_sum.clamp_min(1.0)
-            if float(hom_cnt_sum.item()) > 0.0
-            else _zero_like_grad(h_i)
-        )
+        potts_homolog_nll = hom_loss_sum / hom_cnt_sum.clamp_min(1.0)
 
         # 3. Clade-Balanced Deep-MSA KL Divergence (`KL(q_phylo || P_potts(. | x_{-i}))`)
-        deep_aa = batch["deep_aa_target"].to(device=device, dtype=torch.float32)  # [B, L, 20]
-        deep_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool) & res_mask
-        if weights.w_deep_kl > 0.0 and bool(deep_valid.any().item()):
+        deep_aa_raw = batch["deep_aa_target"].to(device=device, dtype=torch.float32)  # [B, L, 20]
+        deep_finite = torch.all(torch.isfinite(deep_aa_raw), dim=-1)
+        deep_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool) & res_mask & deep_finite
+        if weights.w_deep_kl > 0.0:
+            safe_q = torch.where(deep_valid.unsqueeze(-1), deep_aa_raw.clamp(0.0, 1.0), torch.zeros_like(deep_aa_raw))
             log_p = F.log_softmax(wt_cond, dim=-1)
-            q_clamped = deep_aa.clamp_min(_KL_EPS)
-            # KL(q || p) = sum_a q_a * (log q_a - log p_a), ignoring q == 0 terms cleanly
-            kl_per_site = torch.where(deep_aa > 0.0, deep_aa * (torch.log(q_clamped) - log_p), torch.zeros_like(log_p)).sum(dim=-1)
+            q_clamped = safe_q.clamp_min(_KL_EPS)
+            kl_per_site = torch.where(
+                safe_q > 0.0,
+                safe_q * (torch.log(q_clamped) - log_p),
+                torch.zeros_like(log_p),
+            ).sum(dim=-1)
             dv_f = deep_valid.to(torch.float32)
             deep_kl = (kl_per_site * dv_f).sum() / dv_f.sum().clamp_min(1.0)
         else:
             deep_kl = _zero_like_grad(wt_cond)
 
-        # 4. Clade-Balanced Indel Tolerance BCE (deep_del_prob, deep_ins_prob)
+        # 4. Clade-Balanced Indel Tolerance BCE (deep_del_prob, deep_ins_prob; NaN-safe!)
+        indel_raw = aux_cont[:, :, 2:4]
         indel_valid = (
             res_mask
             & ((aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0).unsqueeze(1)
             & ((aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0)
+            & torch.all(torch.isfinite(indel_raw), dim=-1)
         )
-        if weights.w_indel > 0.0 and bool(indel_valid.any().item()):
-            indel_target = aux_cont[:, :, 2:4].clamp(0.0, 1.0)
-            bce = F.binary_cross_entropy_with_logits(indel_logits, indel_target, reduction="none")  # [B, L, 2]
-            iv_f = indel_valid.unsqueeze(-1).to(torch.float32)
+        if weights.w_indel > 0.0:
+            iv_m = indel_valid.unsqueeze(-1)
+            safe_indel_tgt = torch.where(iv_m, indel_raw, torch.zeros_like(indel_raw)).clamp(0.0, 1.0)
+            bce = F.binary_cross_entropy_with_logits(indel_logits, safe_indel_tgt, reduction="none")
+            iv_f = iv_m.to(torch.float32)
             indel_bce = (bce * iv_f).sum() / (iv_f.sum() * 2.0).clamp_min(1.0)
         else:
             indel_bce = _zero_like_grad(indel_logits)
 
         # 5. Mild Pairwise Coupling J_ij L2 Penalty (strictly over reciprocal edges)
         recip_mask = (rev_edge_slot >= 0) & edge_mask
-        recip_cnt = recip_mask.to(torch.float32).sum()
-        if weights.w_j_l2 > 0.0 and float(recip_cnt.item()) > 0.0:
+        if weights.w_j_l2 > 0.0:
+            recip_cnt = recip_mask.to(torch.float32).sum()
             j_l2 = (j_ij * j_ij).sum() / (recip_cnt * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)).clamp_min(1.0)
         else:
             j_l2 = _zero_like_grad(j_ij)
@@ -208,23 +237,17 @@ def compute_vep_losses(
 
         if outputs.aux is not None:
             aux = outputs.aux
-            coord_mask = batch["coord_mask"].to(device=device, dtype=torch.bool)
+
             # Aux 1: BioAssembly 1 oligomer interface (positive-weighted BCE)
             if weights.w_aux_interface > 0.0:
-                m_iface = (
-                    res_mask
-                    & ((aux_flags & int(AuxPresenceFlags.BIOASSEMBLY_INTERFACE)) != 0).unsqueeze(1)
+                m_iface = res_mask & ((aux_flags & int(AuxPresenceFlags.BIOASSEMBLY_INTERFACE)) != 0).unsqueeze(1)
+                y_iface = ((aux_site_flags & int(ResidueAuxBits.BIOASSEMBLY_INTERFACE)) != 0).to(torch.float32)
+                pw = aux.interface_logits.new_tensor(weights.interface_pos_weight)
+                loss_map = F.binary_cross_entropy_with_logits(
+                    aux.interface_logits.to(torch.float32), y_iface, pos_weight=pw, reduction="none"
                 )
-                if bool(m_iface.any().item()):
-                    y_iface = ((aux_site_flags & int(ResidueAuxBits.BIOASSEMBLY_INTERFACE)) != 0).to(torch.float32)
-                    pw = aux.interface_logits.new_tensor(weights.interface_pos_weight)
-                    loss_map = F.binary_cross_entropy_with_logits(
-                        aux.interface_logits.to(torch.float32), y_iface, pos_weight=pw, reduction="none"
-                    )
-                    mf = m_iface.to(torch.float32)
-                    aux_interface = (loss_map * mf).sum() / mf.sum().clamp_min(1.0)
-                else:
-                    aux_interface = _zero_like_grad(aux.interface_logits)
+                mf = m_iface.to(torch.float32)
+                aux_interface = (loss_map * mf).sum() / mf.sum().clamp_min(1.0)
 
             # Aux 2: BioLiP2 (ch 0..1) + Swiss-Prot ACT_SITE/BINDING/DISULFID/PTM/NUCLEIC_BIND (ch 2..6)
             if weights.w_aux_func_sites > 0.0:
@@ -233,89 +256,88 @@ def compute_vep_losses(
                 func_mask = torch.stack(
                     [m_biolip, m_biolip, m_sprot, m_sprot, m_sprot, m_sprot, m_sprot],
                     dim=-1,
-                )  # [B, L, 7]
-                if bool(func_mask.any().item()):
-                    bits = (
-                        int(ResidueAuxBits.BIOLIP2_LIGAND),
-                        int(ResidueAuxBits.BIOLIP2_METAL),
-                        int(ResidueAuxBits.SPROT_ACT_SITE),
-                        int(ResidueAuxBits.SPROT_BINDING),
-                        int(ResidueAuxBits.SPROT_DISULFID),
-                        int(ResidueAuxBits.SPROT_PTM),
-                        int(ResidueAuxBits.SPROT_NUCLEIC_BIND),
-                    )
-                    y_func = torch.stack(
-                        [((aux_site_flags & b) != 0).to(torch.float32) for b in bits],
-                        dim=-1,
-                    )
-                    pw = aux.func_site_logits.new_tensor(weights.func_site_pos_weight)
-                    loss_map = F.binary_cross_entropy_with_logits(
-                        aux.func_site_logits.to(torch.float32), y_func, pos_weight=pw, reduction="none"
-                    )
-                    mf = func_mask.to(torch.float32)
-                    aux_func_sites = (loss_map * mf).sum() / mf.sum().clamp_min(1.0)
-                else:
-                    aux_func_sites = _zero_like_grad(aux.func_site_logits)
+                )
+                bits = (
+                    int(ResidueAuxBits.BIOLIP2_LIGAND),
+                    int(ResidueAuxBits.BIOLIP2_METAL),
+                    int(ResidueAuxBits.SPROT_ACT_SITE),
+                    int(ResidueAuxBits.SPROT_BINDING),
+                    int(ResidueAuxBits.SPROT_DISULFID),
+                    int(ResidueAuxBits.SPROT_PTM),
+                    int(ResidueAuxBits.SPROT_NUCLEIC_BIND),
+                )
+                y_func = torch.stack(
+                    [((aux_site_flags & b) != 0).to(torch.float32) for b in bits],
+                    dim=-1,
+                )
+                pw = aux.func_site_logits.new_tensor(weights.func_site_pos_weight)
+                loss_map = F.binary_cross_entropy_with_logits(
+                    aux.func_site_logits.to(torch.float32), y_func, pos_weight=pw, reduction="none"
+                )
+                mf = func_mask.to(torch.float32)
+                aux_func_sites = (loss_map * mf).sum() / mf.sum().clamp_min(1.0)
 
-            # Aux 3: Conformer RMSF (ch 0) + Experimental z-scored B-factor (ch 1)
+            # Aux 3: Conformer RMSF (ch 0) + Experimental z-scored B-factor (ch 1) — NaN-safe!
             if weights.w_aux_dynamics > 0.0:
+                dyn_raw = aux_cont[:, :, 0:2]
                 m_rmsf = (
                     res_mask
                     & ((aux_flags & int(AuxPresenceFlags.CONFORMER_RMSF)) != 0).unsqueeze(1)
                     & ((aux_site_flags & int(ResidueAuxBits.RMSF_VALID)) != 0)
-                    & torch.isfinite(aux_cont[:, :, 0])
+                    & torch.isfinite(dyn_raw[:, :, 0])
                 )
                 m_bfac = (
                     res_mask
                     & ((aux_flags & int(AuxPresenceFlags.NORM_BFACTOR)) != 0).unsqueeze(1)
                     & ((aux_site_flags & int(ResidueAuxBits.BFACTOR_VALID)) != 0)
-                    & torch.isfinite(aux_cont[:, :, 1])
+                    & torch.isfinite(dyn_raw[:, :, 1])
                 )
                 dyn_mask = torch.stack([m_rmsf, m_bfac], dim=-1)
-                if bool(dyn_mask.any().item()):
-                    y_dyn = aux_cont[:, :, 0:2].clamp(-10.0, 20.0)
-                    loss_map = F.smooth_l1_loss(
-                        aux.dynamics_pred.to(torch.float32), y_dyn, beta=0.5, reduction="none"
-                    )
-                    mf = dyn_mask.to(torch.float32)
-                    aux_dynamics = (loss_map * mf).sum() / mf.sum().clamp_min(1.0)
-                else:
-                    aux_dynamics = _zero_like_grad(aux.dynamics_pred)
+                safe_dyn = torch.where(dyn_mask, dyn_raw, torch.zeros_like(dyn_raw)).clamp(-10.0, 20.0)
+                loss_map = F.smooth_l1_loss(
+                    aux.dynamics_pred.to(torch.float32), safe_dyn, beta=0.5, reduction="none"
+                )
+                mf = dyn_mask.to(torch.float32)
+                aux_dynamics = (loss_map * mf).sum() / mf.sum().clamp_min(1.0)
 
             # Aux 4: PVTOPO01 v2 13-state marginal posterior KL (strictly training-only target!)
             if weights.w_aux_pvtopo > 0.0:
-                pv_target = batch["pvtopo_target"].to(device=device, dtype=torch.float32)
+                pv_raw = batch["pvtopo_target"].to(device=device, dtype=torch.float32)
+                pv_finite = torch.all(torch.isfinite(pv_raw), dim=-1)
+                safe_pv_pre = torch.where(pv_finite.unsqueeze(-1), pv_raw, torch.zeros_like(pv_raw))
                 m_pv = (
                     res_mask
                     & ((aux_flags & int(AuxPresenceFlags.PVTOPO_V2)) != 0).unsqueeze(1)
-                    & (pv_target.sum(dim=-1) > 0.5)
+                    & pv_finite
+                    & (safe_pv_pre.sum(dim=-1) > 0.5)
                 )
-                if bool(m_pv.any().item()):
-                    log_p = F.log_softmax(aux.pvtopo_logits.to(torch.float32), dim=-1)
-                    q_c = pv_target.clamp_min(_KL_EPS)
-                    kl = torch.where(pv_target > 0.0, pv_target * (torch.log(q_c) - log_p), torch.zeros_like(log_p)).sum(dim=-1)
-                    mf = m_pv.to(torch.float32)
-                    aux_pvtopo = (kl * mf).sum() / mf.sum().clamp_min(1.0)
-                else:
-                    aux_pvtopo = _zero_like_grad(aux.pvtopo_logits)
+                safe_pv = torch.where(m_pv.unsqueeze(-1), safe_pv_pre.clamp(0.0, 1.0), torch.zeros_like(pv_raw))
+                log_p = F.log_softmax(aux.pvtopo_logits.to(torch.float32), dim=-1)
+                q_c = safe_pv.clamp_min(_KL_EPS)
+                kl = torch.where(
+                    safe_pv > 0.0,
+                    safe_pv * (torch.log(q_c) - log_p),
+                    torch.zeros_like(log_p),
+                ).sum(dim=-1)
+                mf = m_pv.to(torch.float32)
+                aux_pvtopo = (kl * mf).sum() / mf.sum().clamp_min(1.0)
 
-            # Aux 5: tax.pvtax cross-kingdom conservation & phylogenetic evolutionary rate
+            # Aux 5: tax.pvtax cross-kingdom conservation & phylogenetic evolutionary rate — NaN-safe!
             if weights.w_aux_phylo_rate > 0.0:
-                krate = batch["phylo_kingdom_rate"].to(device=device, dtype=torch.float32)
+                krate_raw = batch["phylo_kingdom_rate"].to(device=device, dtype=torch.float32)
                 m_kr = (
                     res_mask
                     & ((aux_flags & int(AuxPresenceFlags.PHYLO_KINGDOM_RATE)) != 0).unsqueeze(1)
                     & ((aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0)
-                    & torch.all(torch.isfinite(krate), dim=-1)
+                    & torch.all(torch.isfinite(krate_raw), dim=-1)
                 )
-                if bool(m_kr.any().item()):
-                    loss_map = F.smooth_l1_loss(
-                        aux.phylo_rate_pred.to(torch.float32), krate.clamp(-10.0, 10.0), beta=0.5, reduction="none"
-                    )
-                    mf = m_kr.unsqueeze(-1).to(torch.float32)
-                    aux_phylo_rate = (loss_map * mf).sum() / (mf.sum() * 2.0).clamp_min(1.0)
-                else:
-                    aux_phylo_rate = _zero_like_grad(aux.phylo_rate_pred)
+                kr_mask = m_kr.unsqueeze(-1)
+                safe_kr = torch.where(kr_mask, krate_raw, torch.zeros_like(krate_raw)).clamp(-10.0, 10.0)
+                loss_map = F.smooth_l1_loss(
+                    aux.phylo_rate_pred.to(torch.float32), safe_kr, beta=0.5, reduction="none"
+                )
+                mf = kr_mask.to(torch.float32)
+                aux_phylo_rate = (loss_map * mf).sum() / (mf.sum() * 2.0).clamp_min(1.0)
 
         total = (
             weights.w_potts_wt * potts_wt_nll

@@ -44,7 +44,7 @@ _STRATUM_NAMES: dict[int, str] = {
 
 
 def compute_auroc_numpy(scores: np.ndarray, labels: np.ndarray) -> float | None:
-    """Exact Mann-Whitney U AUROC in pure NumPy (zero sklearn dependency)."""
+    """Vectorized exact Mann-Whitney U AUROC in pure NumPy (zero Python loops, zero sklearn)."""
     y = np.asarray(labels, dtype=np.bool_)
     s = np.asarray(scores, dtype=np.float64)
     valid = np.isfinite(s)
@@ -57,17 +57,10 @@ def compute_auroc_numpy(scores: np.ndarray, labels: np.ndarray) -> float | None:
     order = np.argsort(s, kind="mergesort")
     s_sorted = s[order]
     y_sorted = y[order]
-    # Average ranks for ties
-    n = s_sorted.size
-    ranks = np.empty(n, dtype=np.float64)
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and s_sorted[j] == s_sorted[i]:
-            j += 1
-        avg_rank = 0.5 * (i + j - 1) + 1.0
-        ranks[i:j] = avg_rank
-        i = j
+    # Vectorized average ranks for tied scores
+    edges = np.flatnonzero(np.concatenate(([True], s_sorted[1:] != s_sorted[:-1], [True])))
+    avg_ranks = 0.5 * (edges[:-1] + edges[1:] - 1) + 1.0
+    ranks = np.repeat(avg_ranks, np.diff(edges))
     pos_rank_sum = float(ranks[y_sorted].sum())
     auc = (pos_rank_sum - 0.5 * n_pos * (n_pos + 1)) / float(n_pos * n_neg)
     return float(auc)
@@ -213,7 +206,9 @@ def evaluate_cohort_regime(
     was_training = model.training
     model.eval()
     auroc_cap = 200_000
-    auroc_seen = 0
+    del_seen = 0
+    iface_seen = 0
+    func_seen = 0
     try:
         for batch_cpu in loader:
             batch = _move_batch(batch_cpu, device)
@@ -229,104 +224,124 @@ def evaluate_cohort_regime(
             nbr_idx = batch["nbr_idx"]
             edge_mask = batch["edge_mask"]
             aa_u8 = batch["aa_u8"]
-            strata = batch["strata"]
             aux_flags = batch["aux_flags"]
             aux_site_flags = batch["aux_site_flags"]
             aux_cont = batch["aux_cont"]
+            strata_cpu = batch_cpu["strata"].tolist()
+            active_h_slots = [
+                h_slot
+                for h_slot in range(int(batch_cpu["homolog_valid"].shape[1]))
+                if bool(batch_cpu["homolog_valid"][:, h_slot].any().item())
+            ]
 
             acc.num_proteins += int(res_mask.shape[0])
 
-            # WT conditional Potts NLL + native AA recovery
+            # WT conditional Potts NLL + native AA recovery (vectorized per-sample transfer: 1 sync/batch)
             wt_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
             wt_valid = res_mask & (aa_u8 >= 0) & (aa_u8 < NUM_AA_CHANNELS)
-            if bool(wt_valid.any().item()):
-                safe_aa = torch.where(wt_valid, aa_u8, torch.zeros_like(aa_u8))
-                log_p = F.log_softmax(wt_cond, dim=-1)
-                nll_tok = -torch.gather(log_p, dim=-1, index=safe_aa.unsqueeze(-1)).squeeze(-1)
-                pred_aa = wt_cond.argmax(dim=-1)
-                correct_tok = (pred_aa == safe_aa) & wt_valid
+            safe_aa = torch.where(wt_valid, aa_u8, torch.zeros_like(aa_u8))
+            log_p = F.log_softmax(wt_cond, dim=-1)
+            nll_tok = -torch.gather(log_p, dim=-1, index=safe_aa.unsqueeze(-1)).squeeze(-1)
+            pred_aa = wt_cond.argmax(dim=-1)
+            correct_tok = ((pred_aa == safe_aa) & wt_valid).to(torch.float32)
+            vf = wt_valid.to(torch.float32)
 
-                vf = wt_valid.to(torch.float32)
-                acc.wt_nll_sum += float((nll_tok * vf).sum().item())
-                acc.wt_correct += float(correct_tok.to(torch.float32).sum().item())
-                acc.wt_count += float(vf.sum().item())
+            per_sample_stats = torch.stack(
+                [vf.sum(dim=1), (nll_tok * vf).sum(dim=1), correct_tok.sum(dim=1)],
+                dim=-1,
+            ).cpu().tolist()
+            for s_id, (cnt_b, nll_b, cor_b) in zip(strata_cpu, per_sample_stats):
+                if cnt_b > 0.0:
+                    acc.wt_count += cnt_b
+                    acc.wt_nll_sum += nll_b
+                    acc.wt_correct += cor_b
+                    s_name = _STRATUM_NAMES.get(int(s_id), "other")
+                    acc.stratum_nll[s_name] = acc.stratum_nll.get(s_name, 0.0) + nll_b
+                    acc.stratum_correct[s_name] = acc.stratum_correct.get(s_name, 0.0) + cor_b
+                    acc.stratum_count[s_name] = acc.stratum_count.get(s_name, 0.0) + cnt_b
 
-                # Per-stratum breakdown
-                for b_idx in range(res_mask.shape[0]):
-                    s_name = _STRATUM_NAMES.get(int(strata[b_idx].item()), "other")
-                    vb = vf[b_idx]
-                    cnt_b = float(vb.sum().item())
-                    if cnt_b > 0.0:
-                        acc.stratum_nll[s_name] = acc.stratum_nll.get(s_name, 0.0) + float((nll_tok[b_idx] * vb).sum().item())
-                        acc.stratum_correct[s_name] = acc.stratum_correct.get(s_name, 0.0) + float(correct_tok[b_idx].to(torch.float32).sum().item())
-                        acc.stratum_count[s_name] = acc.stratum_count.get(s_name, 0.0) + cnt_b
-
-            # Multi-homolog Potts NLL
+            # Multi-homolog Potts NLL (CPU-filtered slots, single scalar reduction)
             homolog_aa = batch["homolog_aa_u8"]
             homolog_valid = batch["homolog_valid"]
-            if bool(homolog_valid.any().item()):
-                for h_slot in range(int(homolog_aa.shape[1])):
+            if active_h_slots:
+                hom_nll_acc = h_i.new_tensor(0.0)
+                hom_cnt_acc = h_i.new_tensor(0.0)
+                for h_slot in active_h_slots:
                     rv = homolog_valid[:, h_slot]
-                    if not bool(rv.any().item()):
-                        continue
                     h_seq = homolog_aa[:, h_slot, :]
                     h_valid = res_mask & rv.unsqueeze(1) & (h_seq >= 0) & (h_seq < NUM_AA_CHANNELS)
-                    if not bool(h_valid.any().item()):
-                        continue
                     safe_h = torch.where(h_valid, h_seq, torch.zeros_like(h_seq))
                     h_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, h_seq)
                     h_lp = F.log_softmax(h_cond, dim=-1)
                     h_nll = -torch.gather(h_lp, dim=-1, index=safe_h.unsqueeze(-1)).squeeze(-1)
                     hf = h_valid.to(torch.float32)
-                    acc.hom_nll_sum += float((h_nll * hf).sum().item())
-                    acc.hom_count += float(hf.sum().item())
+                    hom_nll_acc = hom_nll_acc + (h_nll * hf).sum()
+                    hom_cnt_acc = hom_cnt_acc + hf.sum()
+                hn_v, hc_v = torch.stack([hom_nll_acc, hom_cnt_acc]).cpu().tolist()
+                acc.hom_nll_sum += hn_v
+                acc.hom_count += hc_v
 
-            # Deep-MSA KL
+            # Deep-MSA KL + Indel BCE (single combined scalar transfer)
             deep_aa = batch["deep_aa_target"]
-            deep_valid = batch["deep_msa_valid"] & res_mask
-            if bool(deep_valid.any().item()):
-                log_p = F.log_softmax(wt_cond, dim=-1)
-                q_c = deep_aa.clamp_min(1.0e-7)
-                kl = torch.where(deep_aa > 0.0, deep_aa * (torch.log(q_c) - log_p), torch.zeros_like(log_p)).sum(dim=-1)
-                df = deep_valid.to(torch.float32)
-                acc.deep_kl_sum += float((kl * df).sum().item())
-                acc.deep_count += float(df.sum().item())
+            deep_finite = torch.all(torch.isfinite(deep_aa), dim=-1)
+            deep_valid = batch["deep_msa_valid"] & res_mask & deep_finite
+            safe_q = torch.where(deep_valid.unsqueeze(-1), deep_aa.clamp(0.0, 1.0), torch.zeros_like(deep_aa))
+            q_c = safe_q.clamp_min(1.0e-7)
+            kl = torch.where(safe_q > 0.0, safe_q * (torch.log(q_c) - log_p), torch.zeros_like(log_p)).sum(dim=-1)
+            df = deep_valid.to(torch.float32)
 
-            # Indel BCE & Deletion AUROC
+            indel_raw = aux_cont[:, :, 2:4]
             indel_valid = (
                 res_mask
                 & ((aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0).unsqueeze(1)
                 & ((aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0)
+                & torch.all(torch.isfinite(indel_raw), dim=-1)
             )
-            if bool(indel_valid.any().item()):
-                ind_tgt = aux_cont[:, :, 2:4].clamp(0.0, 1.0)
-                bce = F.binary_cross_entropy_with_logits(indel_logits, ind_tgt, reduction="none")
-                ivf = indel_valid.unsqueeze(-1).to(torch.float32)
-                acc.indel_bce_sum += float((bce * ivf).sum().item())
-                acc.indel_count += float(ivf.sum().item()) * 2.0
-                if auroc_seen < auroc_cap:
-                    del_s = indel_logits[:, :, 0][indel_valid].detach().cpu().numpy()
-                    del_y = (ind_tgt[:, :, 0][indel_valid] >= 0.10).detach().cpu().numpy()
+            iv_m = indel_valid.unsqueeze(-1)
+            safe_ind_tgt = torch.where(iv_m, indel_raw, torch.zeros_like(indel_raw)).clamp(0.0, 1.0)
+            bce = F.binary_cross_entropy_with_logits(indel_logits, safe_ind_tgt, reduction="none")
+            ivf = iv_m.to(torch.float32)
+
+            dk_s, dk_c, ib_s, ib_c = torch.stack(
+                [(kl * df).sum(), df.sum(), (bce * ivf).sum(), ivf.sum() * 2.0]
+            ).cpu().tolist()
+            acc.deep_kl_sum += dk_s
+            acc.deep_count += dk_c
+            acc.indel_bce_sum += ib_s
+            acc.indel_count += ib_c
+
+            # Strictly bounded independent per-metric AUROC reservoirs (each <= 200k sites)
+            if del_seen < auroc_cap and ib_c > 0.0:
+                rem = auroc_cap - del_seen
+                del_s = indel_logits[:, :, 0][indel_valid][:rem].detach().cpu().numpy()
+                del_y = (safe_ind_tgt[:, :, 0][indel_valid][:rem] >= 0.10).detach().cpu().numpy()
+                if del_s.size > 0:
                     acc.del_scores.append(del_s)
                     acc.del_labels.append(del_y)
-                    auroc_seen += int(del_s.size)
+                    del_seen += int(del_s.size)
 
-            # Aux AUROCs (bounded sample count)
-            if compute_aux_metrics and outputs.aux is not None and auroc_seen < auroc_cap * 2:
-                m_iface = res_mask & ((aux_flags & int(AuxPresenceFlags.BIOASSEMBLY_INTERFACE)) != 0).unsqueeze(1)
-                if bool(m_iface.any().item()):
-                    acc.iface_scores.append(outputs.aux.interface_logits[m_iface].detach().cpu().numpy())
-                    y_if = ((aux_site_flags & int(ResidueAuxBits.BIOASSEMBLY_INTERFACE)) != 0)[m_iface]
-                    acc.iface_labels.append(y_if.detach().cpu().numpy())
-                m_sprot = res_mask & ((aux_flags & int(AuxPresenceFlags.SPROT_ACTIVE_SITE)) != 0).unsqueeze(1)
-                if bool(m_sprot.any().item()):
-                    # Aggregate Swiss-Prot active/binding score (max over ch 2..3)
-                    sc_sp = outputs.aux.func_site_logits[:, :, 2:4].max(dim=-1).values[m_sprot]
-                    y_sp = (
-                        ((aux_site_flags & int(ResidueAuxBits.SPROT_ACT_SITE | ResidueAuxBits.SPROT_BINDING)) != 0)[m_sprot]
-                    )
-                    acc.func_scores.append(sc_sp.detach().cpu().numpy())
-                    acc.func_labels.append(y_sp.detach().cpu().numpy())
+            if compute_aux_metrics and outputs.aux is not None:
+                if iface_seen < auroc_cap:
+                    m_iface = res_mask & ((aux_flags & int(AuxPresenceFlags.BIOASSEMBLY_INTERFACE)) != 0).unsqueeze(1)
+                    rem = auroc_cap - iface_seen
+                    sc_if = outputs.aux.interface_logits[m_iface][:rem].detach().cpu().numpy()
+                    if sc_if.size > 0:
+                        y_if = ((aux_site_flags & int(ResidueAuxBits.BIOASSEMBLY_INTERFACE)) != 0)[m_iface][:rem].detach().cpu().numpy()
+                        acc.iface_scores.append(sc_if)
+                        acc.iface_labels.append(y_if)
+                        iface_seen += int(sc_if.size)
+                if func_seen < auroc_cap:
+                    m_sprot = res_mask & ((aux_flags & int(AuxPresenceFlags.SPROT_ACTIVE_SITE)) != 0).unsqueeze(1)
+                    rem = auroc_cap - func_seen
+                    sc_sp = outputs.aux.func_site_logits[:, :, 2:4].max(dim=-1).values[m_sprot][:rem].detach().cpu().numpy()
+                    if sc_sp.size > 0:
+                        y_sp = (
+                            ((aux_site_flags & int(ResidueAuxBits.SPROT_ACT_SITE | ResidueAuxBits.SPROT_BINDING)) != 0)[m_sprot][:rem]
+                            .detach().cpu().numpy()
+                        )
+                        acc.func_scores.append(sc_sp)
+                        acc.func_labels.append(y_sp)
+                        func_seen += int(sc_sp.size)
     finally:
         ds.close()
         if was_training:

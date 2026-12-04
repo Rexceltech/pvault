@@ -1191,9 +1191,16 @@ def _cli() -> None:
     if args.shards_dir is not None:
         from .dataset import PvvshdCorpus
 
+        first_cfg, _ = load_checkpoint_weights_for_export(args.checkpoints[0], use_raw_weights=args.use_raw_weights)
+        gcfg = DualGraphConfig.for_k(
+            k_neighbors=int(first_cfg["k_neighbors"]),
+            num_rbf=int(first_cfg["num_rbf"]),
+            max_rel_pos=int(first_cfg["max_rel_pos"]),
+        )
         with PvvshdCorpus(args.shards_dir, folds={args.val_fold}) as corpus:
-            # Find first bimodal protein (short <= 128 if available) and test all 3 regimes
+            # Find first bimodal protein (short <= 256 if available) and test all 3 regimes
             chosen = None
+            s = None
             for i in range(min(len(corpus), 256)):
                 s = corpus[i]
                 if s.coord_n_ca_c_o_f32 is not None and s.deep_aa_target_f16 is not None:
@@ -1209,7 +1216,7 @@ def _cli() -> None:
                             chosen,
                             is_training=False,
                             forced_regime=reg,
-                            graph_cfg=DualGraphConfig(),
+                            graph_cfg=gcfg,
                         )
                     )
             del chosen, s

@@ -390,6 +390,42 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
                 for name, p in model.named_parameters():
                     if p.grad is not None:
                         self.assertTrue(bool(torch.all(torch.isfinite(p.grad)).item()), f"Non-finite grad on {name}")
+
+                # Mixed valid + NaN batch test (`NaN * 0.0 == NaN` regression guard for INV-VEP-AUX-MASK-1)
+                model.zero_grad(set_to_none=True)
+                b_mixed = collate_vep_batch([c_short])
+                b_mixed["aux_flags"].fill_(
+                    int(
+                        AuxPresenceFlags.HAS_MSA
+                        | AuxPresenceFlags.CONFORMER_RMSF
+                        | AuxPresenceFlags.NORM_BFACTOR
+                        | AuxPresenceFlags.PHYLO_KINGDOM_RATE
+                        | AuxPresenceFlags.PVTOPO_V2
+                    )
+                )
+                b_mixed["aux_site_flags"].fill_(
+                    int(ResidueAuxBits.HAS_MSA_COL | ResidueAuxBits.RMSF_VALID | ResidueAuxBits.BFACTOR_VALID)
+                )
+                # Put valid values on half the residues/channels and NaN on the other half!
+                b_mixed["aux_cont"][:, :10, 0] = 0.5
+                b_mixed["aux_cont"][:, 10:, 0] = float("nan")
+                b_mixed["aux_cont"][:, :, 1] = float("nan")
+                b_mixed["aux_cont"][:, :10, 2:4] = 0.2
+                b_mixed["aux_cont"][:, 10:, 2:4] = float("nan")
+                b_mixed["phylo_kingdom_rate"][:, :10, :] = 0.3
+                b_mixed["phylo_kingdom_rate"][:, 10:, :] = float("nan")
+                b_mixed["pvtopo_target"][:, 10:, :] = float("nan")
+
+                out_mix = model(b_mixed, return_aux=True)
+                loss_mix = compute_vep_losses(out_mix, b_mixed, VepLossWeights())
+                self.assertTrue(bool(torch.isfinite(loss_mix.total).item()))
+                self.assertGreater(float(loss_mix.aux_dynamics.item()), 0.0)
+                self.assertGreater(float(loss_mix.aux_phylo_rate.item()), 0.0)
+                self.assertGreater(float(loss_mix.indel_bce.item()), 0.0)
+                loss_mix.total.backward()
+                for name, p in model.named_parameters():
+                    if p.grad is not None:
+                        self.assertTrue(bool(torch.all(torch.isfinite(p.grad)).item()), f"Non-finite mixed grad on {name}")
                 del s0
 
     def test_inv_vep_resume_atomic_and_fail_closed_mismatch(self) -> None:
@@ -445,6 +481,27 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
                     shards_dir=shard_dir, out_dir=out_dir, model_cfg=bad_mcfg, train_cfg=tcfg2,
                     device=torch.device("cpu"), resume_path=out_dir / "last.pt",
                 )
+
+            # Resuming from best.pt (which lacks ema_meta) MUST preserve EMA weights rather than random init!
+            tcfg3 = VepTrainConfig(
+                val_fold=1, epochs=3, lr=1e-3, lr_min=1e-4, warmup_steps=2,
+                ema_decay=0.9, amp="none", num_workers=0, seed=999,
+                batch=TokenBatchConfig(max_tokens=256, max_batch_size=4, eval_max_tokens=256),
+            )
+            res3 = train_vep_model(
+                shards_dir=shard_dir, out_dir=out_dir, model_cfg=mcfg, train_cfg=tcfg3,
+                device=torch.device("cpu"), resume_path=out_dir / "best.pt",
+            )
+            self.assertEqual(res3["epochs_completed"], 3)
+            self.assertTrue(np.isfinite(res3["best_val_nll"]))
+
+    def test_vectorized_auroc_with_ties(self) -> None:
+        from vep_train.evaluate import compute_auroc_numpy
+
+        self.assertAlmostEqual(compute_auroc_numpy(np.array([0.1, 0.2, 0.8, 0.9]), np.array([0, 0, 1, 1])), 1.0, places=6)
+        self.assertAlmostEqual(compute_auroc_numpy(np.array([0.5, 0.5, 0.5, 0.5]), np.array([0, 1, 0, 1])), 0.5, places=6)
+        # Tied middle values: scores [0.1, 0.5, 0.5, 0.9], labels [0, 1, 0, 1] -> pos ranks = [2.5, 4] = 6.5 -> (6.5 - 3)/4 = 0.875
+        self.assertAlmostEqual(compute_auroc_numpy(np.array([0.1, 0.5, 0.5, 0.9]), np.array([0, 1, 0, 1])), 0.875, places=6)
 
 
 if __name__ == "__main__":
