@@ -210,13 +210,32 @@ class MaskedGlobalContextGate(nn.Module):
             return out.to(orig_dtype)
 
 
-def _gather_node_neighbors(node_feat: Tensor, nbr_idx: Tensor) -> Tensor:
-    """Gathers `[B, L, C]` along neighbor indices `[B, L, K]` -> `[B, L, K, C]`."""
-    bsz, seq_len, k = nbr_idx.shape
-    c = node_feat.shape[-1]
-    flat_idx = nbr_idx.reshape(bsz, seq_len * k).unsqueeze(-1).expand(bsz, seq_len * k, c)
-    gathered = torch.gather(node_feat, dim=1, index=flat_idx)
-    return gathered.reshape(bsz, seq_len, k, c)
+def _build_flat_edge_idx(nbr_idx: Tensor, edge_mask: Tensor) -> Tensor:
+    """Precomputes flattened `[B, L, K]` node indices in `[0, B*L)` for `F.embedding` neighbor gather.
+
+    Valid edges map to `b * L + nbr_idx[b, i, k]`; invalid/padded edges map to their own
+    residue slot `b * L + i` rather than funneling onto index `0`. This eliminates global
+    row-0 atomic contention in backward while staying strictly in-bounds even if `nbr_idx`
+    holds arbitrary values on masked slots. Downstream `EdgeGatedMpnnLayer` multiplies every
+    edge output by `edge_mask_f`, so invalid edges contribute exact `0.0` in forward & backward.
+    """
+    bsz, seq_len, _ = nbr_idx.shape
+    device = nbr_idx.device
+    batch_offsets = (torch.arange(bsz, device=device, dtype=torch.long) * seq_len)[:, None, None]
+    self_idx = batch_offsets + torch.arange(seq_len, device=device, dtype=torch.long)[None, :, None]
+    return torch.where(edge_mask, batch_offsets + nbr_idx.to(torch.long), self_idx)
+
+
+def _gather_node_neighbors(node_feat: Tensor, flat_edge_idx: Tensor) -> Tensor:
+    """Gathers `[B, L, C]` along precomputed flat `[B, L, K]` indices -> `[B, L, K, C]`.
+
+    Lowering via `F.embedding` instead of `torch.gather(..., dim=1)` emits
+    `aten.embedding_dense_backward`, which Inductor promotes to `fp32` hardware
+    `atomic_add` on SM80 (A100) rather than falling back to slow `bf16`
+    `aten::scatter_reduce_` CAS loops.
+    """
+    bsz, seq_len, c = node_feat.shape
+    return F.embedding(flat_edge_idx, node_feat.reshape(bsz * seq_len, c))
 
 
 class EdgeGatedMpnnLayer(nn.Module):
@@ -263,16 +282,18 @@ class EdgeGatedMpnnLayer(nn.Module):
         nbr_idx: Tensor,  # [B, L, K] long
         res_mask: Tensor,  # [B, L] bool
         edge_mask: Tensor,  # [B, L, K] bool
+        flat_edge_idx: Tensor | None = None,  # optional precomputed [B, L, K] long in [0, B*L)
     ) -> tuple[Tensor, Tensor]:
         res_mask_f = res_mask.unsqueeze(-1).to(h.dtype)
         edge_mask_f = edge_mask.unsqueeze(-1).to(e.dtype)
-        safe_nbr = torch.where(edge_mask, nbr_idx, torch.zeros_like(nbr_idx))
+        if flat_edge_idx is None:
+            flat_edge_idx = _build_flat_edge_idx(nbr_idx, edge_mask)
 
         # 1. Factored edge-gated node message
         h_n = self.norm_node(h)
         e_n = self.norm_edge(e)
         m_self = self.w1_self(h_n).unsqueeze(2)
-        m_nbr = _gather_node_neighbors(self.w1_nbr(h_n), safe_nbr)
+        m_nbr = _gather_node_neighbors(self.w1_nbr(h_n), flat_edge_idx)
         m_edge = self.w1_edge(e_n)
         m_mid = F.gelu(self.w2(F.gelu(m_self + m_nbr + m_edge)))
         m_val = self.w3(m_mid)
@@ -292,7 +313,7 @@ class EdgeGatedMpnnLayer(nn.Module):
         # 4. Factored edge update (using refreshed h)
         h_en = self.norm_edge_node(h)
         e_self = self.e1_self(h_en).unsqueeze(2)
-        e_nbr = _gather_node_neighbors(self.e1_nbr(h_en), safe_nbr)
+        e_nbr = _gather_node_neighbors(self.e1_nbr(h_en), flat_edge_idx)
         de = self.e2(F.gelu(e_self + e_nbr + self.e1_edge(e_n)))
         e = (e + self.drop(de)) * edge_mask_f
         return h, e
@@ -419,8 +440,9 @@ class VepPottsGnn(nn.Module):
         h = self.node_ln(self.node_proj(node_in) + mod_emb) * res_mask_f.to(mod_emb.dtype)
         e = self.edge_ln(self.edge_proj(edge_in)) * edge_mask_f.to(mod_emb.dtype)
 
+        flat_edge_idx = _build_flat_edge_idx(nbr_idx, edge_mask)
         for layer in self.layers:
-            h, e = layer(h, e, nbr_idx, res_mask, edge_mask)
+            h, e = layer(h, e, nbr_idx, res_mask, edge_mask, flat_edge_idx=flat_edge_idx)
 
         h_out = self.out_node_ln(h) * res_mask.unsqueeze(-1).to(h.dtype)
         e_out = self.out_edge_ln(e) * edge_mask.unsqueeze(-1).to(e.dtype)

@@ -916,6 +916,219 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
             # Zero leftover .tmp_* files
             self.assertEqual([p.name for p in out_dir.iterdir() if p.name.startswith(".tmp_")], [])
 
+    def test_embedding_neighbor_gather_parity_and_compiled_backward(self) -> None:
+        """INV-VEP-GATHER-BW-1: F.embedding neighbor gather matches reference torch.gather (<1e-6 fp32, <1e-3 bf16)
+        and lowers compiled backward to embedding_dense_backward / fp32 atomic_add with 0 scatter_reduce_ & 0 recompiles."""
+        import copy
+
+        from vep_train.model import (
+            EdgeGatedMpnnLayer,
+            VepModelConfig,
+            VepPottsGnn,
+            _build_flat_edge_idx,
+        )
+
+        def _ref_gather(node_feat: torch.Tensor, nbr_idx: torch.Tensor, edge_mask: torch.Tensor) -> torch.Tensor:
+            bsz, seq_len, k = nbr_idx.shape
+            c = node_feat.shape[-1]
+            safe_nbr = torch.where(edge_mask, nbr_idx.to(torch.long), torch.zeros_like(nbr_idx, dtype=torch.long))
+            flat_idx = safe_nbr.reshape(bsz, seq_len * k).unsqueeze(-1).expand(bsz, seq_len * k, c)
+            return torch.gather(node_feat, dim=1, index=flat_idx).reshape(bsz, seq_len, k, c)
+
+        def _ref_layer_forward(
+            layer: EdgeGatedMpnnLayer,
+            h: torch.Tensor,
+            e: torch.Tensor,
+            nbr_idx: torch.Tensor,
+            res_mask: torch.Tensor,
+            edge_mask: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            res_mask_f = res_mask.unsqueeze(-1).to(h.dtype)
+            edge_mask_f = edge_mask.unsqueeze(-1).to(e.dtype)
+            h_n = layer.norm_node(h)
+            e_n = layer.norm_edge(e)
+            m_self = layer.w1_self(h_n).unsqueeze(2)
+            m_nbr = _ref_gather(layer.w1_nbr(h_n), nbr_idx, edge_mask)
+            m_edge = layer.w1_edge(e_n)
+            m_mid = torch.nn.functional.gelu(layer.w2(torch.nn.functional.gelu(m_self + m_nbr + m_edge)))
+            m_val = layer.w3(m_mid)
+            m_gate = torch.sigmoid(layer.w_gate(m_mid))
+            deg = edge_mask_f.sum(dim=2).clamp_min(1.0)
+            dh = ((m_gate * m_val) * edge_mask_f).sum(dim=2) / deg
+            h = (h + layer.drop(dh)) * res_mask_f
+            h = layer.global_ctx(h, res_mask)
+            h_ffn = layer.ffn2(layer.drop(torch.nn.functional.gelu(layer.ffn1(layer.norm_ffn(h)))))
+            h = (h + layer.drop(h_ffn)) * res_mask_f
+            h_en = layer.norm_edge_node(h)
+            e_self = layer.e1_self(h_en).unsqueeze(2)
+            e_nbr = _ref_gather(layer.e1_nbr(h_en), nbr_idx, edge_mask)
+            de = layer.e2(torch.nn.functional.gelu(e_self + e_nbr + layer.e1_edge(e_n)))
+            e = (e + layer.drop(de)) * edge_mask_f
+            return h, e
+
+        # Part 1: Exact forward & backward parity vs reference torch.gather on padded + masked-edge batches
+        torch.manual_seed(73)
+        cfg = VepModelConfig.for_hidden_dim(32, num_layers=2, k_neighbors=16, dropout=0.0)
+        layer_ref = EdgeGatedMpnnLayer(cfg)
+        layer_new = EdgeGatedMpnnLayer(cfg)
+        layer_new.load_state_dict(copy.deepcopy(layer_ref.state_dict()))
+
+        bsz, seq_len, k, dim = 3, 24, 16, cfg.hidden_dim
+        res_mask = torch.ones(bsz, seq_len, dtype=torch.bool)
+        res_mask[1, 14:] = False
+        res_mask[2, 19:] = False
+        edge_mask = torch.ones(bsz, seq_len, k, dtype=torch.bool)
+        edge_mask[1, 14:, :] = False
+        edge_mask[2, 19:, :] = False
+        edge_mask[0, :, k - 4 :] = False  # partial invalid edges on valid residues
+        nbr_idx = torch.randint(0, seq_len, (bsz, seq_len, k), dtype=torch.long)
+        nbr_idx[~edge_mask] = -1  # intentionally out-of-bounds on invalid edges
+
+        for use_bf16, fwd_tol, grad_tol in ((False, 1.0e-6, 1.0e-6), (True, 1.0e-3, 1.0e-3)):
+            layer_ref.zero_grad(set_to_none=True)
+            layer_new.zero_grad(set_to_none=True)
+            h_base = torch.randn(bsz, seq_len, dim) * res_mask.unsqueeze(-1).float()
+            e_base = torch.randn(bsz, seq_len, k, dim) * edge_mask.unsqueeze(-1).float()
+            h1 = h_base.clone().requires_grad_(True)
+            e1 = e_base.clone().requires_grad_(True)
+            h2 = h_base.clone().requires_grad_(True)
+            e2 = e_base.clone().requires_grad_(True)
+
+            with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=use_bf16):
+                ho1, eo1 = _ref_layer_forward(layer_ref, h1, e1, nbr_idx, res_mask, edge_mask)
+                ho2, eo2 = layer_new(h2, e2, nbr_idx, res_mask, edge_mask)
+                # Also verify precomputed flat_edge_idx matches standalone call bit-for-bit
+                flat_idx = _build_flat_edge_idx(nbr_idx, edge_mask)
+                ho3, eo3 = layer_new(h2.detach(), e2.detach(), nbr_idx, res_mask, edge_mask, flat_edge_idx=flat_idx)
+
+            self.assertEqual(float((ho2.detach() - ho3).abs().max().item()), 0.0)
+            self.assertEqual(float((eo2.detach() - eo3).abs().max().item()), 0.0)
+            self.assertLessEqual(float((ho1 - ho2).abs().max().item()), fwd_tol)
+            self.assertLessEqual(float((eo1 - eo2).abs().max().item()), fwd_tol)
+
+            loss1 = (ho1.float() ** 2).mean() + (eo1.float() ** 2).mean()
+            loss2 = (ho2.float() ** 2).mean() + (eo2.float() ** 2).mean()
+            loss1.backward()
+            loss2.backward()
+
+            assert h1.grad is not None and h2.grad is not None
+            assert e1.grad is not None and e2.grad is not None
+            self.assertLessEqual(float((h1.grad - h2.grad).abs().max().item()), grad_tol)
+            self.assertLessEqual(float((e1.grad - e2.grad).abs().max().item()), grad_tol)
+            for (n1, p1), (n2, p2) in zip(layer_ref.named_parameters(), layer_new.named_parameters()):
+                self.assertEqual(n1, n2)
+                if p1.grad is not None:
+                    assert p2.grad is not None
+                    self.assertLessEqual(
+                        float((p1.grad - p2.grad).abs().max().item()),
+                        grad_tol,
+                        msg=f"grad mismatch on {n1} (bf16={use_bf16})",
+                    )
+
+        # Part 2: Verify compiled backward emits embedding_dense_backward (0 scatter_reduce_, 0 bf16 scatter, 0 recompiles)
+        if not hasattr(torch, "compile"):
+            return
+
+        from functorch.compile import make_boxed_func
+        from torch._functorch.aot_autograd import aot_module_simplified
+        from torch._inductor.decomposition import select_decomp_table
+
+        def _make_batch(b: int, l: int, seed: int) -> dict[str, torch.Tensor]:
+            gen = torch.Generator().manual_seed(seed)
+            rm = torch.ones(b, l, dtype=torch.bool)
+            em = torch.ones(b, l, 16, dtype=torch.bool)
+            ni = torch.randint(0, l, (b, l, 16), generator=gen)
+            rm[1, l // 2 :] = False
+            em[1, l // 2 :, :] = False
+            ni[1, l // 2 :, :] = -1
+            return {
+                "base_node_feat": torch.randn(b, l, 117, generator=gen),
+                "coord_n_ca_c_o": torch.randn(b, l, 4, 3, generator=gen) * 5.0,
+                "coord_mask": rm.clone(),
+                "regimes": torch.randint(0, 3, (b,), generator=gen),
+                "nbr_idx": ni,
+                "res_mask": rm,
+                "edge_mask": em,
+                "has_3d_edge": em.clone(),
+                "rev_edge_slot": torch.full((b, l, 16), -1, dtype=torch.long),
+                "apc_mi_val": torch.rand(b, l, 16, generator=gen),
+            }
+
+        model = VepPottsGnn(cfg)
+        model.train()
+        torch._dynamo.reset()
+
+        raw_bw_ops: list[tuple[str, torch.dtype | None]] = []
+        compile_calls = 0
+
+        def _raw_aot_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> object:
+            nonlocal compile_calls
+            compile_calls += 1
+
+            def _fw(fw_gm: torch.fx.GraphModule, _in: list[torch.Tensor]) -> object:
+                return make_boxed_func(fw_gm.forward)
+
+            def _bw(bw_gm: torch.fx.GraphModule, _in: list[torch.Tensor]) -> object:
+                for node in bw_gm.graph.nodes:
+                    if node.op == "call_function":
+                        target_s = str(node.target)
+                        if any(tok in target_s for tok in ("scatter", "index_put", "embedding_dense_backward")):
+                            meta = node.meta.get("val", None)
+                            raw_bw_ops.append((target_s, getattr(meta, "dtype", None)))
+                return make_boxed_func(bw_gm.forward)
+
+            return aot_module_simplified(gm, example_inputs, fw_compiler=_fw, bw_compiler=_bw)
+
+        compiled = torch.compile(model, dynamic=True, backend=_raw_aot_backend)
+        shapes = ((2, 20), (3, 24), (4, 28))
+        compile_after_first = 0
+        for step_idx, (b, l) in enumerate(shapes):
+            model.zero_grad(set_to_none=True)
+            batch = _make_batch(b, l, seed=100 + step_idx)
+            with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+                out = compiled(batch, return_aux=False)
+            (out.h_i.sum() + out.J_ij.sum() + out.indel_logits.sum()).backward()
+            if step_idx == 0:
+                compile_after_first = compile_calls
+
+        # Zero recompiles across shapes 2 & 3!
+        self.assertEqual(compile_calls, compile_after_first)
+        # Neighbor gathers emit embedding_dense_backward (2 * num_layers = 4) + 1 modality_emb, 0 scatter_add/scatter_reduce!
+        emb_bw_count = sum(1 for op, _ in raw_bw_ops if "embedding_dense_backward" in op)
+        bad_scatter_count = sum(1 for op, _ in raw_bw_ops if "scatter_add" in op or "scatter_reduce" in op)
+        self.assertEqual(emb_bw_count, 2 * cfg.num_layers + 1)
+        self.assertEqual(bad_scatter_count, 0)
+
+        # Also verify Inductor decomposition promotes ALL bf16 embedding_dense_backward ops to fp32 (zero bf16 scatters)
+        torch._dynamo.reset()
+        decomps = select_decomp_table()
+        ind_bw_ops: list[tuple[str, torch.dtype | None]] = []
+
+        def _ind_decomp_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> object:
+            def _fw(fw_gm: torch.fx.GraphModule, _in: list[torch.Tensor]) -> object:
+                return make_boxed_func(fw_gm.forward)
+
+            def _bw(bw_gm: torch.fx.GraphModule, _in: list[torch.Tensor]) -> object:
+                for node in bw_gm.graph.nodes:
+                    if node.op == "call_function":
+                        target_s = str(node.target)
+                        if any(tok in target_s for tok in ("scatter", "index_put", "embedding_dense_backward")):
+                            meta = node.meta.get("val", None)
+                            ind_bw_ops.append((target_s, getattr(meta, "dtype", None)))
+                return make_boxed_func(bw_gm.forward)
+
+            return aot_module_simplified(
+                gm, example_inputs, fw_compiler=_fw, bw_compiler=_bw, decompositions=decomps
+            )
+
+        compiled_ind = torch.compile(model, dynamic=True, backend=_ind_decomp_backend)
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out_ind = compiled_ind(_make_batch(2, 20, seed=200), return_aux=False)
+        (out_ind.h_i.sum() + out_ind.J_ij.sum() + out_ind.indel_logits.sum()).backward()
+        bf16_scatters = [op for op, dt in ind_bw_ops if dt == torch.bfloat16]
+        self.assertEqual(bf16_scatters, [], msg=f"Unexpected bf16 scatter/index ops after Inductor decomp: {ind_bw_ops}")
+
 
 if __name__ == "__main__":
     unittest.main()
