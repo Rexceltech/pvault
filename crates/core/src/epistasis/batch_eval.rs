@@ -1697,8 +1697,14 @@ impl HoistedClusterEpistasisTable {
             ctx,
             &mut explicit_pairs_owned,
         );
+        let initiator_norm_enabled = if has_explicit_pairs {
+            ctx.parent_stripped.is_some_and(|ps| ps.stripped_n_cassette)
+                && explicit_pairs_owned.first().is_some_and(|&(_, p)| p == 0)
+        } else {
+            stripped.stripped_n_cassette
+        };
         let initiator_norm = InitiatorMetNormalization {
-            enabled: stripped.stripped_n_cassette,
+            enabled: initiator_norm_enabled,
             initiator_col: ctx.initiator_col,
             ref_initiator_aa: ctx.ref_initiator_aa,
         };

@@ -3362,6 +3362,17 @@ fn score_explicit_mpnn_batch_entry(
             rebased.cand_end0..raw_residues.len(),
             &mut cassette_diff,
         );
+    } else {
+        if rebased.cand_start0 > 0 {
+            push_explicit_cassette_ins(0, rebased.cand_start0, &mut cassette_diff);
+        }
+        if rebased.cand_end0 < raw_residues.len() {
+            push_explicit_cassette_ins(
+                ref_residues.len(),
+                raw_residues.len() - rebased.cand_end0,
+                &mut cassette_diff,
+            );
+        }
     }
     let entry_ctx = Mpnn3dScoringContext {
         exempt_initiator_met: false,

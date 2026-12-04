@@ -584,3 +584,118 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::EvolutionarilyIntolerant
     );
 }
+
+#[test]
+fn bug_1_6_explicit_edits_preserve_cargo_met1_del_and_precleaved_cargo_parity() {
+    let tag_str = "MGSSHHHHHHSSGENLYFQG"; // 20 aa
+    let full_cargo_str = "MCDEFGHIKLMNPQRSTVWYACDEHSSQWEKLMNDSSVWYACDEFGHIKLMNPQRSTVWY";
+    let full_cargo = parse_seq(full_cargo_str);
+    let table = build_uniform_test_table(&full_cargo, 100.0, -2.5, -0.5);
+
+    // (a) Tagged construct whose cargo starts with M (pos 21): explicit del21 MUST NOT be erased
+    //     by InitiatorMetNormalization when Global deletion scope penalizes col 0.
+    let expressed_with_m = parse_seq(&format!("{tag_str}{full_cargo_str}"));
+    let specs_a = vec!["DEL_M21=del21".to_owned()];
+    let mat_a = materialize_mutation_specs_with_edits(&specs_a, &expressed_with_m).expect("mat_a");
+    let res_a = table
+        .evaluate_construct_batch_with_options(
+            &mat_a.records,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&expressed_with_m),
+                explicit_edits: Some(&mat_a.alignments),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("res_a");
+    let del_m21 = &res_a.entries[0];
+    assert_eq!(del_m21.mutated_sites, 1);
+    assert!(
+        del_m21.msa_delta_e.expect("msa") < 0.0,
+        "explicit cargo Met1 deletion must not be silently erased by initiator_norm, got {:?}",
+        del_m21.msa_delta_e
+    );
+
+    // (b) Pre-cleaved cargo lacking native Met1 (`cargo_no_m1`) wrapped in His6-TEV tag:
+    //     cargo substitution must keep `cand.at_col[0] == parent.at_col[0] == None` (no phantom M1).
+    let cargo_no_m1_str = &full_cargo_str[1..];
+    let cargo_no_m1 = parse_seq(cargo_no_m1_str);
+    let expressed_no_m1 = parse_seq(&format!("{tag_str}{cargo_no_m1_str}"));
+    let specs_b = vec!["WT_CTRL=C21C".to_owned(), "SUB_D22A=D22A".to_owned()];
+    let mat_b = materialize_mutation_specs_with_edits(&specs_b, &expressed_no_m1).expect("mat_b");
+    let res_b = table
+        .evaluate_construct_batch_with_options(
+            &mat_b.records,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&cargo_no_m1),
+                expressed_parent_residues: Some(&expressed_no_m1),
+                explicit_edits: Some(&mat_b.alignments),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("res_b");
+    let wt_b = res_b
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "WT_CTRL")
+        .expect("WT_CTRL");
+    let sub_b = res_b
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "SUB_D22A")
+        .expect("SUB_D22A");
+    assert_eq!(
+        wt_b.msa_delta_e,
+        Some(0.0),
+        "pre-cleaved cargo WT control must not gain phantom Met1 credit"
+    );
+    let (exp_indep, _) = table.site_delta_e_parts(2, Residue::A);
+    assert!(
+        (sub_b.msa_delta_e.expect("sub msa") - exp_indep).abs() < 1e-4,
+        "pre-cleaved cargo substitution must match exact site_delta_e without phantom Met1 bias (got {:?}, expected {exp_indep})",
+        sub_b.msa_delta_e
+    );
+}
+
+#[test]
+fn bug_1_6_untagged_orphan_mpnn_preserves_terminal_insertions() {
+    let wt = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEHSSQWEKLMNDSSVWYACDEFGHIKLMNPQRSTVWY");
+    let ref_to_atom: Vec<Option<usize>> = (0..wt.len()).map(Some).collect();
+    let ddg = build_synthetic_mpnn_ddg(wt.len(), 0.0);
+    let specs = vec![
+        "N_EXT=ins0GGG".to_owned(),
+        format!("C_EXT=ins{}GGG", wt.len()),
+    ];
+    let mat = materialize_mutation_specs_with_edits(&specs, &wt).expect("mat");
+    let res = evaluate_mpnn_3d_only_batch_with_3d_options(
+        &wt,
+        &ref_to_atom,
+        &ddg,
+        &mat.records,
+        Mpnn3dOnlyOptions {
+            explicit_edits: Some(&mat.alignments),
+            ..Mpnn3dOnlyOptions::default()
+        },
+    )
+    .expect("mpnn batch");
+    for lbl in ["N_EXT", "C_EXT"] {
+        let entry = res
+            .entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl);
+        assert_eq!(
+            entry.status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{lbl} pure terminal insertion must report UnscoredOutsideCoverage"
+        );
+        assert_eq!(
+            entry.mutated_sites, 3,
+            "{lbl} must preserve all 3 inserted residues"
+        );
+        assert_ne!(
+            entry.top_defect.as_deref(),
+            Some("WT"),
+            "{lbl} must never be misreported as WT"
+        );
+    }
+}
