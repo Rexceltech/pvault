@@ -16,7 +16,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 import weakref
 
 import numpy as np
@@ -199,7 +199,7 @@ class TokenBatchConfig:
 
     max_tokens: int = 16_384
     max_batch_size: int = 32
-    eval_max_tokens: int = 8_192
+    eval_max_tokens: int = 16_384
     bucket_jitter: float = 0.05
 
     def __post_init__(self) -> None:
@@ -1264,6 +1264,18 @@ def _close_shards_dict(shards: dict[int, PvvshdShard]) -> None:
     shards.clear()
 
 
+class EpochSampleIndex(NamedTuple):
+    """Immutable sampler-to-worker request carrying `(sample_idx, epoch, forced_regime)`.
+
+    Eliminates stale-epoch bugs under `DataLoader(..., persistent_workers=True)` without
+    shared-memory FDs or cross-process races, while staying 100% stdlib/zero-PyTorch.
+    """
+
+    sample_idx: int
+    epoch: int
+    forced_regime: int | None = None
+
+
 class TokenBudgetBatchSampler:
     """Length-bucketed dynamic batch sampler enforcing strict padded `B * L_max <= max_tokens`."""
 
@@ -1278,6 +1290,8 @@ class TokenBudgetBatchSampler:
         shuffle: bool = True,
         seed: int = 42,
         bucket_jitter: float = 0.05,
+        include_epoch: bool = False,
+        forced_regime: ModalityRegime | None = None,
     ) -> None:
         self.metas = metas
         self.max_tokens = int(max_tokens)
@@ -1287,10 +1301,15 @@ class TokenBudgetBatchSampler:
         self.shuffle = shuffle
         self.seed = int(seed)
         self.bucket_jitter = float(bucket_jitter)
+        self.include_epoch = bool(include_epoch)
+        self._forced_regime: ModalityRegime | None = forced_regime
         self._epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
+
+    def set_forced_regime(self, regime: ModalityRegime | None) -> None:
+        self._forced_regime = regime
 
     def _effective_len(self, meta: SampleIndexMeta) -> int:
         if self.max_effective_len is not None:
@@ -1342,8 +1361,15 @@ class TokenBudgetBatchSampler:
             batches = [batches[int(i)] for i in perm]
         return batches
 
-    def __iter__(self) -> Iterator[list[int]]:
-        yield from self.build_batches()
+    def __iter__(self) -> Iterator[list[Any]]:
+        batches = self.build_batches()
+        if self.include_epoch or self._forced_regime is not None:
+            ep = self._epoch
+            reg_val = int(self._forced_regime) if self._forced_regime is not None else None
+            for batch in batches:
+                yield [EpochSampleIndex(idx, ep, reg_val) for idx in batch]
+        else:
+            yield from batches
 
     def __len__(self) -> int:
         return len(self.build_batches())
@@ -1396,15 +1422,32 @@ class VepShardTorchDataset:
     def __len__(self) -> int:
         return len(self.metas)
 
-    def __getitem__(self, idx: int) -> CompactSampleRecord:
+    def __getitem__(self, item: int | EpochSampleIndex | tuple[int, ...]) -> CompactSampleRecord:
+        if isinstance(item, EpochSampleIndex):
+            idx = item.sample_idx
+            epoch = item.epoch
+            forced_regime = ModalityRegime(item.forced_regime) if item.forced_regime is not None else self.forced_regime
+        elif isinstance(item, tuple):
+            idx = int(item[0])
+            epoch = int(item[1]) if len(item) >= 2 else self.epoch
+            forced_regime = (
+                ModalityRegime(int(item[2]))
+                if (len(item) >= 3 and item[2] is not None)
+                else self.forced_regime
+            )
+        else:
+            idx = int(item)
+            epoch = self.epoch
+            forced_regime = self.forced_regime
+
         meta = self.metas[idx]
         shard = self._get_cache().get_shard(meta.shard_idx)
         sample = shard.sample(meta.record_idx)
-        rng = make_sample_rng(self.base_seed, self.epoch, idx) if self.is_training else None
+        rng = make_sample_rng(self.base_seed, epoch, idx) if self.is_training else None
         return build_compact_sample_numpy(
             sample,
             is_training=self.is_training,
-            forced_regime=self.forced_regime,
+            forced_regime=forced_regime,
             graph_cfg=self.graph_cfg,
             dropout_cfg=self.dropout_cfg,
             rng=rng,

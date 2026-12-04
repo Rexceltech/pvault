@@ -68,7 +68,7 @@ class TestFeaturesAndDualGraphNoTorch(unittest.TestCase):
         code = (
             "import sys; "
             "import vep_train, vep_train.dataset, vep_train.features, "
-            "vep_train.verify_shards, vep_train.export_pvvep; "
+            "vep_train.verify_shards, vep_train.export_pvvep, vep_train.eval_disjoint_dev; "
             "assert 'torch' not in sys.modules, f'Unexpected torch import: {sys.modules.get(\"torch\")}'"
         )
         proc = subprocess.run(
@@ -517,6 +517,384 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
         self.assertAlmostEqual(compute_auroc_numpy(np.array([0.5, 0.5, 0.5, 0.5]), np.array([0, 1, 0, 1])), 0.5, places=6)
         # Tied middle values: scores [0.1, 0.5, 0.5, 0.9], labels [0, 1, 0, 1] -> pos ranks = [2.5, 4] = 6.5 -> (6.5 - 3)/4 = 0.875
         self.assertAlmostEqual(compute_auroc_numpy(np.array([0.1, 0.5, 0.5, 0.9]), np.array([0, 1, 0, 1])), 0.875, places=6)
+
+    def test_model_ema_foreach_matches_scalar_loop(self) -> None:
+        """INV-VEP-EMA-FOREACH-1: batched _foreach_lerp_ ModelEma matches scalar loop (< 1e-6)."""
+        from vep_train.model import VepModelConfig, VepPottsGnn
+        from vep_train.train import ModelEma
+
+        torch.manual_seed(17)
+        cfg = VepModelConfig.for_hidden_dim(32, num_layers=2, k_neighbors=16)
+        model = VepPottsGnn(cfg)
+        ema_fast = ModelEma(model, decay=0.999)
+        self.assertTrue(ema_fast._can_foreach)
+
+        # Reference scalar EMA shadow dictionary
+        ref_shadow = {
+            name: p.detach().to(torch.float32).clone()
+            for name, p in model.named_parameters()
+            if p.requires_grad
+        }
+        # Test both early warmup steps (1..10) and steady-state high-decay steps (10000..10005)
+        for step_idx in list(range(1, 11)) + [10_000, 10_001, 10_002]:
+            if step_idx == 10_000:
+                ema_fast.num_updates = 9_999
+            with torch.no_grad():
+                for p in model.parameters():
+                    p.add_(torch.randn_like(p) * 0.05)
+            ema_fast.update(model)
+            d_eff = ema_fast.effective_decay(step_idx)
+            one_minus_d = 1.0 - d_eff
+            with torch.no_grad():
+                for name, p in model.named_parameters():
+                    if name in ref_shadow:
+                        ref_shadow[name].mul_(d_eff).add_(p.detach().to(torch.float32), alpha=one_minus_d)
+
+        max_diff = 0.0
+        for name, ref_t in ref_shadow.items():
+            diff = float((ema_fast.shadow[name] - ref_t).abs().max().item())
+            max_diff = max(max_diff, diff)
+        self.assertLess(max_diff, 1.0e-6)
+
+    def test_persistent_workers_advance_epoch_rng(self) -> None:
+        """INV-VEP-PERSIST-EPOCH-1: persistent_workers=True (num_workers=2) advances epoch & RNG across Epochs 1->2->3."""
+        import multiprocessing as mp
+        from torch.utils.data import DataLoader
+
+        from vep_train.evaluate import shutdown_dataloader_workers
+        from vep_train.features import (
+            VepShardTorchDataset,
+            collate_vep_batch,
+            scan_corpus_metadata,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            shard_dir = self._build_synthetic_corpus_dir(Path(td) / "shards", [0] * 12)
+            shard_files, metas = scan_corpus_metadata(shard_dir, folds={0})
+            gcfg = DualGraphConfig.for_k(k_neighbors=16)
+            dcfg = ModalityDropoutConfig(coord_noise_min_angstrom=0.05, coord_noise_max_angstrom=0.25)
+
+            ds = VepShardTorchDataset(
+                shard_dir=shard_dir,
+                shard_files=shard_files,
+                metas=metas,
+                is_training=True,
+                graph_cfg=gcfg,
+                dropout_cfg=dcfg,
+                base_seed=101,
+            )
+            sampler = TokenBudgetBatchSampler(
+                metas=metas,
+                max_tokens=256,
+                max_batch_size=4,
+                max_effective_len=512,
+                shuffle=True,
+                seed=101,
+                include_epoch=True,
+            )
+            mp_ctx = mp.get_context("forkserver") if "forkserver" in mp.get_all_start_methods() else None
+            loader = DataLoader(
+                ds,
+                batch_sampler=sampler,
+                num_workers=2,
+                collate_fn=collate_vep_batch,
+                persistent_workers=True,
+                multiprocessing_context=mp_ctx,
+            )
+            per_epoch_by_acc: dict[int, dict[str, tuple[int, np.ndarray]]] = {}
+            try:
+                for ep in (1, 2, 3):
+                    sampler.set_epoch(ep)
+                    seen: dict[str, tuple[int, np.ndarray]] = {}
+                    for batch in loader:
+                        for b_idx, acc in enumerate(batch["accessions"]):
+                            seen[acc] = (
+                                int(batch["regimes"][b_idx].item()),
+                                batch["coord_n_ca_c_o"][b_idx].numpy().copy(),
+                            )
+                    self.assertEqual(len(seen), 12)
+                    per_epoch_by_acc[ep] = seen
+            finally:
+                shutdown_dataloader_workers(loader)
+                ds.close()
+
+            # Verify worker-observed RNG genuinely advanced across epochs (not frozen at Epoch 1)
+            diff_12 = sum(
+                1
+                for acc in per_epoch_by_acc[1]
+                if per_epoch_by_acc[1][acc][0] != per_epoch_by_acc[2][acc][0]
+                or not np.allclose(per_epoch_by_acc[1][acc][1], per_epoch_by_acc[2][acc][1])
+            )
+            diff_23 = sum(
+                1
+                for acc in per_epoch_by_acc[2]
+                if per_epoch_by_acc[2][acc][0] != per_epoch_by_acc[3][acc][0]
+                or not np.allclose(per_epoch_by_acc[2][acc][1], per_epoch_by_acc[3][acc][1])
+            )
+            self.assertGreater(diff_12, 0)
+            self.assertGreater(diff_23, 0)
+
+            # Verify exact bit-for-bit match against deterministic in-process Epoch 2 sample
+            ref_ds = VepShardTorchDataset(
+                shard_dir=shard_dir,
+                shard_files=shard_files,
+                metas=metas,
+                is_training=True,
+                graph_cfg=gcfg,
+                dropout_cfg=dcfg,
+                base_seed=101,
+            )
+            try:
+                ref_ds.set_epoch(2)
+                for idx in range(len(metas)):
+                    rec = ref_ds[idx]
+                    w_reg, w_coord = per_epoch_by_acc[2][rec.accession]
+                    self.assertEqual(w_reg, int(rec.regime))
+                    np.testing.assert_array_equal(w_coord, rec.coord_n_ca_c_o)
+            finally:
+                ref_ds.close()
+
+    def test_eval_every_schedule_and_metrics_schema(self) -> None:
+        """INV-VEP-EVAL-MODE-1: --eval-every 3 runs full on ep 1, 3, final(5) and fast_dual_only on ep 2, 4."""
+        from vep_train.evaluate import EvalMode
+        from vep_train.model import VepModelConfig
+        from vep_train.train import VepTrainConfig, load_validated_metrics_jsonl, train_vep_model
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard_dir = self._build_synthetic_corpus_dir(root / "shards", [0, 0, 0, 0, 1, 1])
+            out_dir = root / "run_eval_every"
+
+            mcfg = VepModelConfig.for_hidden_dim(32, num_layers=1, k_neighbors=16)
+            tcfg = VepTrainConfig(
+                val_fold=1, epochs=5, lr=1e-3, lr_min=1e-4, warmup_steps=2,
+                ema_decay=0.9, amp="none", num_workers=0, seed=13, eval_every=3,
+                batch=TokenBatchConfig(max_tokens=256, max_batch_size=4, eval_max_tokens=256),
+            )
+            res = train_vep_model(
+                shards_dir=shard_dir, out_dir=out_dir, model_cfg=mcfg, train_cfg=tcfg, device=torch.device("cpu")
+            )
+            self.assertEqual(res["epochs_completed"], 5)
+            self.assertTrue((out_dir / "best.pt").is_file())
+            rows = load_validated_metrics_jsonl(out_dir / "metrics.jsonl")
+            self.assertEqual([r["epoch"] for r in rows], [1, 2, 3, 4, 5])
+
+            expected_modes = [
+                EvalMode.FULL_3_REGIME.value,  # ep 1 (first)
+                EvalMode.FAST_DUAL_ONLY.value,  # ep 2 (off)
+                EvalMode.FULL_3_REGIME.value,  # ep 3 (3 % 3 == 0)
+                EvalMode.FAST_DUAL_ONLY.value,  # ep 4 (off)
+                EvalMode.FULL_3_REGIME.value,  # ep 5 (final)
+            ]
+            self.assertEqual([r["eval_mode"] for r in rows], expected_modes)
+
+            for row in rows:
+                self.assertGreaterEqual(float(row["train_secs"]), 0.0)
+                self.assertGreaterEqual(float(row["eval_secs"]), 0.0)
+                self.assertGreater(float(row["train_tokens_per_sec"]), 0.0)
+                self.assertTrue(np.isfinite(float(row["val_metric_nll"])))
+                gate = row["eval"]["monotonicity_gate"]
+                if row["eval_mode"] == EvalMode.FULL_3_REGIME.value:
+                    self.assertTrue(gate["checked_this_epoch"])
+                    self.assertIsInstance(gate["passed"], bool)
+                    self.assertIsNotNone(row["eval"]["bimodal_regimes"]["3d_only"])
+                    self.assertIsNotNone(row["eval"]["bimodal_regimes"]["msa_only"])
+                else:
+                    self.assertFalse(gate["checked_this_epoch"])
+                    self.assertIsNone(gate["passed"])
+                    self.assertIsNone(row["eval"]["bimodal_regimes"]["3d_only"])
+                    self.assertIsNone(row["eval"]["bimodal_regimes"]["msa_only"])
+
+            self.assertEqual(rows[1]["eval"]["monotonicity_gate"]["last_checked_epoch"], 1)
+            self.assertEqual(rows[3]["eval"]["monotonicity_gate"]["last_checked_epoch"], 3)
+
+    def test_cross_checkpoint_unfused_to_fused_and_eval_every_resume(self) -> None:
+        """INV-VEP-OPT-RESUME-1: unfused AdamW / eval_every=1 legacy last.pt resumes cleanly into fused + eval_every=5."""
+        import copy
+
+        from vep_train.evaluate import EvalMode
+        from vep_train.model import VepModelConfig, VepPottsGnn
+        from vep_train.train import (
+            VepTrainConfig,
+            build_optimizer,
+            load_optimizer_state_dict_compat,
+            load_validated_metrics_jsonl,
+            train_vep_model,
+        )
+
+        # Part 1: Direct optimizer state_dict migration unfused -> fused preserves fused=True & exact step parity
+        torch.manual_seed(23)
+        mcfg = VepModelConfig.for_hidden_dim(32, num_layers=1, k_neighbors=16)
+        m_unfused = VepPottsGnn(mcfg)
+        opt_u = build_optimizer(m_unfused, lr=1e-3, weight_decay=1e-2, fused=False)
+        for p in m_unfused.parameters():
+            p.grad = torch.randn_like(p) * 0.1
+        opt_u.step()
+        saved_unfused_sd = copy.deepcopy(opt_u.state_dict())
+
+        m_fused = VepPottsGnn(mcfg)
+        m_fused.load_state_dict(m_unfused.state_dict())
+        opt_f = build_optimizer(m_fused, lr=1e-3, weight_decay=1e-2, fused=True)
+        load_optimizer_state_dict_compat(opt_f, saved_unfused_sd)
+        if opt_f.param_groups[0].get("fused") is not None:
+            # On PyTorch builds supporting CPU fused AdamW, verify fused=True was preserved!
+            self.assertTrue(bool(opt_f.param_groups[0]["fused"]))
+
+        grads = [torch.randn_like(p) * 0.1 for p in m_unfused.parameters()]
+        for p_u, p_f, g in zip(m_unfused.parameters(), m_fused.parameters(), grads):
+            p_u.grad = g.clone()
+            p_f.grad = g.clone()
+        opt_u.step()
+        opt_f.step()
+        for p_u, p_f in zip(m_unfused.parameters(), m_fused.parameters()):
+            self.assertLess(float((p_u - p_f).abs().max().item()), 1.0e-6)
+
+        # Part 2: End-to-end legacy last.pt (without eval_every/profile_steps, unfused AdamW) -> resume with eval_every=5
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard_dir = self._build_synthetic_corpus_dir(root / "shards", [0, 0, 0, 0, 1, 1])
+            out_dir = root / "run_compat"
+
+            tcfg1 = VepTrainConfig(
+                val_fold=1, epochs=1, lr=1e-3, lr_min=1e-4, warmup_steps=2,
+                ema_decay=0.9, amp="none", num_workers=0, seed=31, eval_every=1,
+                batch=TokenBatchConfig(max_tokens=256, max_batch_size=4, eval_max_tokens=256),
+            )
+            res1 = train_vep_model(
+                shards_dir=shard_dir, out_dir=out_dir, model_cfg=mcfg, train_cfg=tcfg1, device=torch.device("cpu")
+            )
+            # Strip new keys from last.pt & metrics.jsonl to mimic pre-Phase-2C live A100 checkpoint
+            last_p = out_dir / "last.pt"
+            ckpt = torch.load(last_p, map_location="cpu", weights_only=False)
+            ckpt["train_config"].pop("eval_every", None)
+            ckpt["train_config"].pop("profile_steps", None)
+            for pg in ckpt["optimizer_state_dict"]["param_groups"]:
+                pg["fused"] = None
+            torch.save(ckpt, last_p)
+
+            rows1 = load_validated_metrics_jsonl(out_dir / "metrics.jsonl")
+            rows1[0].pop("eval_mode", None)
+            rows1[0]["eval"]["monotonicity_gate"].pop("checked_this_epoch", None)
+            (out_dir / "metrics.jsonl").write_text(json.dumps(rows1[0]) + "\n", encoding="utf-8")
+
+            tcfg2 = VepTrainConfig(
+                val_fold=1, epochs=3, lr=1e-3, lr_min=1e-4, warmup_steps=2,
+                ema_decay=0.9, amp="none", num_workers=0, seed=31, eval_every=5,
+                batch=TokenBatchConfig(max_tokens=256, max_batch_size=4, eval_max_tokens=256),
+            )
+            res2 = train_vep_model(
+                shards_dir=shard_dir, out_dir=out_dir, model_cfg=mcfg, train_cfg=tcfg2,
+                device=torch.device("cpu"), resume_path=last_p,
+            )
+            self.assertEqual(res2["epochs_completed"], 3)
+            self.assertGreater(res2["global_step"], res1["global_step"])
+            rows2 = load_validated_metrics_jsonl(out_dir / "metrics.jsonl")
+            self.assertEqual([r["epoch"] for r in rows2], [1, 2, 3])
+            self.assertEqual(rows2[1]["eval_mode"], EvalMode.FAST_DUAL_ONLY.value)
+            self.assertEqual(rows2[1]["eval"]["monotonicity_gate"]["last_checked_epoch"], 1)
+            self.assertEqual(rows2[2]["eval_mode"], EvalMode.FULL_3_REGIME.value)
+            last2 = torch.load(last_p, map_location="cpu", weights_only=False)
+            self.assertEqual(int(last2["ema_meta"]["num_updates"]), int(res2["global_step"]))
+
+    def test_compiled_eval_observes_inplace_ema_weights(self) -> None:
+        """INV-VEP-COMPILE-EVAL-1: compiled eval evaluates in-place swapped EMA weights (not stale raw weights)."""
+        if not hasattr(torch, "compile"):
+            self.skipTest("torch.compile not available")
+
+        from vep_train.evaluate import evaluate_cohort_regime
+        from vep_train.features import scan_corpus_metadata
+        from vep_train.model import VepModelConfig, VepPottsGnn
+        from vep_train.train import ModelEma, unwrap_model
+
+        torch.manual_seed(41)
+        mcfg = VepModelConfig.for_hidden_dim(32, num_layers=1, k_neighbors=16)
+        gcfg = DualGraphConfig.for_k(k_neighbors=16)
+        raw_model = VepPottsGnn(mcfg)
+        ema = ModelEma(raw_model, decay=0.9)
+        compiled = torch.compile(raw_model, dynamic=True, backend="aot_eager")
+
+        with tempfile.TemporaryDirectory() as td:
+            shard_dir = self._build_synthetic_corpus_dir(Path(td) / "shards", [1, 1, 1])
+            shard_files, val_metas = scan_corpus_metadata(shard_dir, folds={1})
+
+            # Warm up compiled eval with raw weights, then perturb raw weights away from EMA
+            raw_before = evaluate_cohort_regime(
+                compiled, shard_dir, shard_files, val_metas,
+                regime=ModalityRegime.DUAL_3D_MSA, device=torch.device("cpu"),
+                graph_cfg=gcfg, eval_max_tokens=256, max_batch_size=4,
+            )
+            with torch.no_grad():
+                for p in unwrap_model(compiled).parameters():
+                    p.add_(0.4)
+
+            raw_shifted = evaluate_cohort_regime(
+                compiled, shard_dir, shard_files, val_metas,
+                regime=ModalityRegime.DUAL_3D_MSA, device=torch.device("cpu"),
+                graph_cfg=gcfg, eval_max_tokens=256, max_batch_size=4,
+            )
+            with ema.apply_to(compiled):
+                ema_compiled = evaluate_cohort_regime(
+                    compiled, shard_dir, shard_files, val_metas,
+                    regime=ModalityRegime.DUAL_3D_MSA, device=torch.device("cpu"),
+                    graph_cfg=gcfg, eval_max_tokens=256, max_batch_size=4,
+                )
+                ema_eager = evaluate_cohort_regime(
+                    unwrap_model(compiled), shard_dir, shard_files, val_metas,
+                    regime=ModalityRegime.DUAL_3D_MSA, device=torch.device("cpu"),
+                    graph_cfg=gcfg, eval_max_tokens=256, max_batch_size=4,
+                )
+            raw_restored = evaluate_cohort_regime(
+                compiled, shard_dir, shard_files, val_metas,
+                regime=ModalityRegime.DUAL_3D_MSA, device=torch.device("cpu"),
+                graph_cfg=gcfg, eval_max_tokens=256, max_batch_size=4,
+            )
+
+            self.assertAlmostEqual(float(ema_compiled["wt_nll"]), float(ema_eager["wt_nll"]), places=5)
+            self.assertAlmostEqual(float(ema_compiled["wt_nll"]), float(raw_before["wt_nll"]), places=5)
+            self.assertGreater(abs(float(raw_shifted["wt_nll"]) - float(ema_compiled["wt_nll"])), 1.0e-3)
+            self.assertAlmostEqual(float(raw_restored["wt_nll"]), float(raw_shifted["wt_nll"]), places=5)
+
+    def test_profile_steps_exports_trace_and_summary(self) -> None:
+        """INV-VEP-PROFILE-1: --profile-steps 2 writes atomic profile_trace.json.gz + profile_summary.txt cleanly."""
+        import gzip
+
+        from vep_train.model import VepModelConfig
+        from vep_train.train import VepTrainConfig, train_vep_model
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard_dir = self._build_synthetic_corpus_dir(root / "shards", [0, 0, 0, 0, 0, 0, 1, 1])
+            out_dir = root / "run_prof"
+
+            mcfg = VepModelConfig.for_hidden_dim(32, num_layers=1, k_neighbors=16)
+            tcfg = VepTrainConfig(
+                val_fold=1, epochs=2, lr=1e-3, lr_min=1e-4, warmup_steps=2,
+                ema_decay=0.9, amp="none", num_workers=0, seed=55, profile_steps=2,
+                batch=TokenBatchConfig(max_tokens=128, max_batch_size=2, eval_max_tokens=256),
+            )
+            res = train_vep_model(
+                shards_dir=shard_dir, out_dir=out_dir, model_cfg=mcfg, train_cfg=tcfg, device=torch.device("cpu")
+            )
+            self.assertEqual(res["epochs_completed"], 2)
+
+            trace_gz = out_dir / "profile_trace.json.gz"
+            summary_txt = out_dir / "profile_summary.txt"
+            self.assertTrue(trace_gz.is_file())
+            self.assertTrue(summary_txt.is_file())
+
+            trace_obj = json.loads(gzip.decompress(trace_gz.read_bytes()).decode("utf-8"))
+            self.assertIn("traceEvents", trace_obj)
+            event_names = {ev.get("name", "") for ev in trace_obj["traceEvents"] if isinstance(ev, dict)}
+            self.assertIn("forward", event_names)
+            self.assertIn("backward", event_names)
+            self.assertIn("optim_and_ema", event_names)
+
+            summary_str = summary_txt.read_text(encoding="utf-8")
+            self.assertIn("self_cpu_time_total", summary_str)
+            self.assertIn("cpu_time_total", summary_str)
+            self.assertGreater(len(summary_str), 200)
+            # Zero leftover .tmp_* files
+            self.assertEqual([p.name for p in out_dir.iterdir() if p.name.startswith(".tmp_")], [])
 
 
 if __name__ == "__main__":

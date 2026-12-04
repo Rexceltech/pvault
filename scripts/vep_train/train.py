@@ -3,10 +3,11 @@
 
 Features:
 - Default `--val-fold 1` (16,811 val / 92,296 train) with natural cluster-uniform stratum weights
-- Strict padded token-budget batching (`B * L_max <= max_tokens`) + lazy per-worker shard mmaps
-- `--amp bf16|none` with exact fp32 geometry, LayerNorm, Potts gauge/losses, and fp32 ModelEma
-- Optional `--compile` (`torch.compile(..., dynamic=True)`) with canonical unwrapped checkpoints
-- Forward & post-backward finiteness guard skipping optimizer/EMA/scheduler/step on any NaN/Inf
+- Strict padded token-budget batching (`B * L_max <= max_tokens`) + persistent workers with immutable `EpochSampleIndex`
+- `--amp bf16|none` with exact fp32 geometry, LayerNorm, Potts gauge/losses, CUDA fused AdamW, and vectorized foreach fp32 ModelEma
+- Optional `--compile` (`torch.compile(..., dynamic=True)`) used for both training & EMA validation with canonical unwrapped checkpoints
+- Single-sync post-backward finiteness guard skipping optimizer/EMA/scheduler/step on any NaN/Inf + on-device epoch loss accumulation
+- Configurable `--eval-every N` (full 5-pass 3-regime on Epoch 1 / N-th / final; fast bimodal `3D+MSA` on off-epochs) & opt-in `--profile-steps N`
 - Atomic crash-resumable `last.pt`, `best.pt`, `metrics.jsonl` (with dir fsync & orphan `.tmp_*` sweep)
 - Optional single-flight snapshot-isolated `--hf-checkpoint-repo` sync with SIGTERM/exit flush
 """
@@ -17,6 +18,8 @@ import argparse
 from collections.abc import Iterator
 import contextlib
 from dataclasses import asdict, dataclass
+import gzip
+import inspect
 import json
 import math
 import os
@@ -34,7 +37,12 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
 from .constants import NUM_CV_FOLDS
-from .evaluate import evaluate_three_regimes
+from .evaluate import (
+    EvalMode,
+    evaluate_fast_dual_only,
+    evaluate_three_regimes,
+    shutdown_dataloader_workers,
+)
 from .features import (
     DualGraphConfig,
     ModalityDropoutConfig,
@@ -45,7 +53,7 @@ from .features import (
     collate_vep_batch,
     scan_corpus_metadata,
 )
-from .losses import VepLossWeights, compute_vep_losses
+from .losses import LOSS_TERM_KEYS, VepLossWeights, compute_vep_losses
 from .model import VepModelConfig, VepPottsGnn, count_parameters
 
 
@@ -82,6 +90,31 @@ class ModelEma:
             for name, param in unwrapped.named_parameters()
             if param.requires_grad
         }
+        self._bound_model_id: int = -1
+        self._shadow_list: list[Tensor] = []
+        self._param_list: list[Tensor] = []
+        self._can_foreach: bool = False
+        self._bind_model(unwrapped)
+
+    def _bind_model(self, unwrapped: nn.Module) -> None:
+        shadows: list[Tensor] = []
+        params: list[Tensor] = []
+        for name, param in unwrapped.named_parameters():
+            sp = self.shadow.get(name)
+            if sp is not None:
+                shadows.append(sp)
+                params.append(param.detach())
+        self._bound_model_id = id(unwrapped)
+        self._shadow_list = shadows
+        self._param_list = params
+        self._can_foreach = (
+            bool(shadows)
+            and hasattr(torch, "_foreach_lerp_")
+            and all(
+                sp.device == p.device and sp.dtype == torch.float32 and p.dtype == torch.float32
+                for sp, p in zip(shadows, params)
+            )
+        )
 
     def effective_decay(self, step: int) -> float:
         return min(self.decay, float(1 + step) / float(10 + step))
@@ -92,9 +125,20 @@ class ModelEma:
         d_eff = self.effective_decay(self.num_updates)
         one_minus_d = 1.0 - d_eff
         unwrapped = unwrap_model(model)
-        for name, param in unwrapped.named_parameters():
-            sp = self.shadow.get(name)
-            if sp is not None:
+        if id(unwrapped) != self._bound_model_id or (
+            self._can_foreach
+            and self._shadow_list
+            and (
+                self._shadow_list[0].device != self._param_list[0].device
+                or self._shadow_list[0].dtype != self._param_list[0].dtype
+            )
+        ):
+            self._bind_model(unwrapped)
+        if self._can_foreach:
+            # Batched multi-tensor lerp: shadow = shadow + (1 - d_eff) * (param - shadow) = d_eff * shadow + (1 - d_eff) * param
+            torch._foreach_lerp_(self._shadow_list, self._param_list, one_minus_d)
+        else:
+            for sp, param in zip(self._shadow_list, self._param_list):
                 sp.mul_(d_eff).add_(
                     param.detach().to(dtype=torch.float32, device=sp.device),
                     alpha=one_minus_d,
@@ -111,9 +155,17 @@ class ModelEma:
         self.decay = float(data["decay"])
         self.num_updates = int(data["num_updates"])
         loaded = data["shadow"]
-        for k, sp in self.shadow.items():
+        device_changed = False
+        for k, sp in list(self.shadow.items()):
             if k in loaded:
-                sp.copy_(loaded[k].to(dtype=torch.float32, device=device))
+                src = loaded[k].to(dtype=torch.float32, device=device)
+                if sp.device == device and sp.dtype == torch.float32:
+                    sp.copy_(src)
+                else:
+                    self.shadow[k] = src.clone()
+                    device_changed = True
+        if device_changed:
+            self._bound_model_id = -1
 
     def full_model_state_dict(self, model: nn.Module) -> dict[str, Tensor]:
         """Builds a complete canonical state_dict replacing trainable params with fp32 EMA shadows."""
@@ -196,11 +248,10 @@ def atomic_save_checkpoint(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def atomic_write_metrics_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    """Atomically rewrites `metrics.jsonl` from validated epoch rows (zero torn lines)."""
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Atomically writes raw bytes via `.tmp_<name>.<pid>` + fsync + os.replace + dir fsync."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".tmp_{path.name}.{os.getpid()}")
-    content = "".join(json.dumps(r, sort_keys=False) + "\n" for r in rows).encode("utf-8")
     try:
         with open(tmp_path, "wb") as fh:
             fh.write(content)
@@ -211,6 +262,12 @@ def atomic_write_metrics_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def atomic_write_metrics_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Atomically rewrites `metrics.jsonl` from validated epoch rows (zero torn lines)."""
+    content = "".join(json.dumps(r, sort_keys=False) + "\n" for r in rows).encode("utf-8")
+    _atomic_write_bytes(path, content)
 
 
 def load_validated_metrics_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -377,6 +434,8 @@ class VepTrainConfig:
     seed: int = 42
     num_workers: int = 8
     max_nonfinite_steps: int = 5
+    eval_every: int = 1
+    profile_steps: int = 0
     max_train_samples: int | None = None
     max_val_samples: int | None = None
     batch: TokenBatchConfig = TokenBatchConfig()
@@ -397,6 +456,10 @@ class VepTrainConfig:
             raise ValueError(f"Invalid LR bounds lr={self.lr}, lr_min={self.lr_min}")
         if self.max_nonfinite_steps < 1:
             raise ValueError("max_nonfinite_steps must be >= 1")
+        if self.eval_every < 1:
+            raise ValueError(f"eval_every must be >= 1, got {self.eval_every}")
+        if self.profile_steps < 0:
+            raise ValueError(f"profile_steps must be >= 0, got {self.profile_steps}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -413,6 +476,8 @@ class VepTrainConfig:
             "seed": self.seed,
             "num_workers": self.num_workers,
             "max_nonfinite_steps": self.max_nonfinite_steps,
+            "eval_every": self.eval_every,
+            "profile_steps": self.profile_steps,
             "max_train_samples": self.max_train_samples,
             "max_val_samples": self.max_val_samples,
             "batch": asdict(self.batch),
@@ -455,7 +520,20 @@ def restore_rng_state(state: dict[str, Any]) -> None:
             pass
 
 
-def build_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.AdamW:
+def _adamw_supports_fused() -> bool:
+    try:
+        return "fused" in inspect.signature(torch.optim.AdamW).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def build_optimizer(
+    model: nn.Module,
+    lr: float,
+    weight_decay: float,
+    *,
+    fused: bool | None = None,
+) -> torch.optim.AdamW:
     decay_params: list[nn.Parameter] = []
     no_decay_params: list[nn.Parameter] = []
     for name, param in unwrap_model(model).named_parameters():
@@ -465,15 +543,113 @@ def build_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.o
             no_decay_params.append(param)
         else:
             decay_params.append(param)
+    all_params = decay_params + no_decay_params
+    param_groups = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    if fused is None:
+        use_fused = _adamw_supports_fused() and bool(all_params) and all(p.is_cuda for p in all_params)
+    else:
+        use_fused = bool(fused) and _adamw_supports_fused()
+
+    if use_fused:
+        try:
+            return torch.optim.AdamW(
+                param_groups,
+                lr=lr,
+                betas=(0.9, 0.98),
+                eps=1.0e-8,
+                fused=True,
+            )
+        except (RuntimeError, ValueError, TypeError):
+            pass
+
     return torch.optim.AdamW(
-        [
-            {"params": decay_params, "weight_decay": weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ],
+        param_groups,
         lr=lr,
         betas=(0.9, 0.98),
         eps=1.0e-8,
     )
+
+
+def load_optimizer_state_dict_compat(
+    optimizer: torch.optim.Optimizer,
+    saved_state_dict: dict[str, Any],
+) -> None:
+    """Loads an AdamW state_dict across unfused <-> fused backends cleanly (`INV-VEP-OPT-RESUME-1`).
+
+    Reconciles each saved param_group's execution-backend flags (`fused`, `foreach`) to the live
+    target optimizer BEFORE `load_state_dict`, so PyTorch's parameter policy automatically places
+    `state[p]["step"]` on the parameter's device when `fused=True` and never silently disables
+    CUDA fused kernels when resuming an unfused checkpoint.
+    """
+    saved_groups = saved_state_dict.get("param_groups", [])
+    live_groups = optimizer.param_groups
+    if len(saved_groups) == len(live_groups):
+        reconciled_groups: list[dict[str, Any]] = []
+        for live_g, saved_g in zip(live_groups, saved_groups):
+            ng = dict(saved_g)
+            for flag_key in ("fused", "foreach"):
+                if flag_key in live_g:
+                    ng[flag_key] = live_g[flag_key]
+            reconciled_groups.append(ng)
+        adapted_sd = dict(saved_state_dict)
+        adapted_sd["param_groups"] = reconciled_groups
+        optimizer.load_state_dict(adapted_sd)
+    else:
+        optimizer.load_state_dict(saved_state_dict)
+
+
+def _compute_profile_schedule(profile_steps: int, steps_in_epoch: int) -> tuple[int, int, int]:
+    """Returns `(wait, warmup, active)` for single-window profiling (`repeat=1`)."""
+    n_act = max(int(profile_steps), 1)
+    total = max(int(steps_in_epoch), 1)
+    if total >= 10 + n_act:
+        return (5, 5, n_act)
+    if total >= 2 + n_act:
+        rem = total - n_act
+        warmup = min(5, max(1, rem // 2))
+        wait = rem - warmup
+        return (wait, warmup, n_act)
+    if total >= 2:
+        return (0, 1, max(1, min(n_act, total - 1)))
+    return (0, 0, 1)
+
+
+def _export_profiler_artifacts(prof: Any, out_dir: Path, device: torch.device) -> None:
+    """Atomically writes `<out_dir>/profile_trace.json.gz` and `<out_dir>/profile_summary.txt`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    tmp_json = out_dir / f".tmp_profile_trace.json.{pid}"
+    tmp_gz = out_dir / f".tmp_profile_trace.json.gz.{pid}"
+    trace_gz = out_dir / "profile_trace.json.gz"
+    try:
+        prof.export_chrome_trace(str(tmp_json))
+        with open(tmp_json, "rb") as src_fh, open(tmp_gz, "wb") as raw_gz_fh:
+            with gzip.GzipFile(filename="profile_trace.json", mode="wb", fileobj=raw_gz_fh, compresslevel=6) as gz_fh:
+                shutil.copyfileobj(src_fh, gz_fh, length=1 << 20)
+            raw_gz_fh.flush()
+            os.fsync(raw_gz_fh.fileno())
+        os.replace(tmp_gz, trace_gz)
+        _fsync_parent_dir(trace_gz)
+    except BaseException:
+        tmp_gz.unlink(missing_ok=True)
+        raise
+    finally:
+        tmp_json.unlink(missing_ok=True)
+
+    avgs = prof.key_averages()
+    sections: list[str] = []
+    if device.type == "cuda":
+        sections.append("=== Top-25 Operators by self_cuda_time_total ===")
+        sections.append(avgs.table(sort_by="self_cuda_time_total", row_limit=25))
+    sections.append("=== Top-25 Operators by self_cpu_time_total ===")
+    sections.append(avgs.table(sort_by="self_cpu_time_total", row_limit=25))
+    sections.append("=== Top-25 Operators by cpu_time_total ===")
+    sections.append(avgs.table(sort_by="cpu_time_total", row_limit=25))
+    summary_text = "\n\n".join(sections) + "\n"
+    _atomic_write_bytes(out_dir / "profile_summary.txt", summary_text.encode("utf-8"))
 
 
 def build_cosine_scheduler(
@@ -583,6 +759,7 @@ def train_vep_model(
         shuffle=True,
         seed=train_cfg.seed,
         bucket_jitter=train_cfg.batch.bucket_jitter,
+        include_epoch=True,
     )
 
     model: nn.Module = VepPottsGnn(model_cfg).to(device)
@@ -640,7 +817,7 @@ def train_vep_model(
                         sp.copy_(param.detach().to(dtype=torch.float32, device=device))
                 ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
         if ckpt.get("optimizer_state_dict") is not None:
-            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            load_optimizer_state_dict_compat(optimizer, ckpt["optimizer_state_dict"])
         if ckpt.get("scheduler_state_dict") is not None:
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         if ckpt.get("rng_state") is not None:
@@ -649,6 +826,15 @@ def train_vep_model(
         global_step = int(ckpt.get("global_step", 0))
         best_val_nll = float(ckpt.get("best_val_nll", float("inf")))
         metrics_rows = [r for r in load_validated_metrics_jsonl(metrics_path) if int(r.get("epoch", 0)) < start_epoch]
+
+    last_mono_epoch: int | None = None
+    last_mono_passed: bool | None = None
+    for prev_row in reversed(metrics_rows):
+        gate = prev_row.get("eval", {}).get("monotonicity_gate", {})
+        if gate.get("checked_this_epoch", True) and isinstance(gate.get("passed"), bool):
+            last_mono_epoch = int(prev_row["epoch"])
+            last_mono_passed = bool(gate["passed"])
+            break
 
     hf_syncer = SingleFlightHfSyncer(hf_checkpoint_repo, out_p, subdir=hf_subdir)
     stop_requested = False
@@ -665,117 +851,207 @@ def train_vep_model(
     use_aux = train_cfg.loss_weights.any_aux_enabled()
     consecutive_nonfinite = 0
     last_eval: dict[str, Any] = {}
+    trainable_params = tuple(p for p in unwrap_model(model).parameters() if p.requires_grad)
+    train_loader: DataLoader | None = DataLoader(
+        train_ds,
+        batch_sampler=train_sampler,
+        num_workers=train_cfg.num_workers,
+        collate_fn=collate_vep_batch,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(train_cfg.num_workers > 0),
+        multiprocessing_context=(mp_ctx if train_cfg.num_workers > 0 else None),
+    )
+    active_profiler: Any = None
+    _null_ctx = contextlib.nullcontext()
+    _record_fn = torch.profiler.record_function if train_cfg.profile_steps > 0 else None
 
     try:
         for epoch in range(start_epoch, train_cfg.epochs + 1):
             t_ep0 = time.perf_counter()
             train_ds.set_epoch(epoch)
             train_sampler.set_epoch(epoch)
-            loader = DataLoader(
-                train_ds,
-                batch_sampler=train_sampler,
-                num_workers=train_cfg.num_workers,
-                collate_fn=collate_vep_batch,
-                pin_memory=(device.type == "cuda"),
-                persistent_workers=False,
-                multiprocessing_context=(mp_ctx if train_cfg.num_workers > 0 else None),
-            )
+
+            profile_done = False
+            trace_written = False
+            if train_cfg.profile_steps > 0 and epoch == start_epoch:
+                p_wait, p_warmup, p_active = _compute_profile_schedule(
+                    train_cfg.profile_steps,
+                    len(train_sampler),
+                )
+                activities = [torch.profiler.ProfilerActivity.CPU]
+                if device.type == "cuda":
+                    activities.append(torch.profiler.ProfilerActivity.CUDA)
+
+                def _on_trace_ready(prof: Any) -> None:
+                    nonlocal profile_done, trace_written
+                    if trace_written:
+                        return
+                    trace_written = True
+                    _export_profiler_artifacts(prof, out_p, device)
+                    profile_done = True
+
+                active_profiler = torch.profiler.profile(
+                    activities=activities,
+                    schedule=torch.profiler.schedule(wait=p_wait, warmup=p_warmup, active=p_active, repeat=1),
+                    on_trace_ready=_on_trace_ready,
+                    record_shapes=True,
+                    profile_memory=True,
+                    with_stack=False,
+                )
+                active_profiler.__enter__()
 
             model.train()
-            ep_loss_sum = 0.0
-            ep_terms_sum: dict[str, float] = {}
+            t_train0 = time.perf_counter()
+            ep_terms_acc = torch.zeros(len(LOSS_TERM_KEYS), device=device, dtype=torch.float64)
             ep_steps = 0
             ep_tokens = 0
             ep_skipped_nonfinite = 0
 
-            for batch_cpu in loader:
-                active_h_slots = tuple(
-                    h_slot
-                    for h_slot in range(int(batch_cpu["homolog_valid"].shape[1]))
-                    if bool(batch_cpu["homolog_valid"][:, h_slot].any().item())
-                )
-                batch = {
-                    k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
-                    for k, v in batch_cpu.items()
-                }
-                optimizer.zero_grad(set_to_none=True)
-
-                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                    outputs = model(batch, return_aux=use_aux)
-                breakdown = compute_vep_losses(
-                    outputs,
-                    batch,
-                    train_cfg.loss_weights,
-                    active_homolog_slots=active_h_slots,
-                )
-
-                # Guard 1: forward loss finiteness BEFORE backward
-                if not bool(torch.isfinite(breakdown.total).item()):
-                    consecutive_nonfinite += 1
-                    ep_skipped_nonfinite += 1
-                    print(
-                        f"[nonfinite-forward] ep={epoch} step={global_step} consecutive={consecutive_nonfinite} "
-                        f"accs={batch_cpu['accessions'][:4]} lens={batch_cpu['lengths'][:4].tolist()} "
-                        f"terms={breakdown.as_float_dict()}",
-                        flush=True,
+            try:
+                for batch_cpu in train_loader:
+                    prof_active = active_profiler is not None
+                    active_h_slots = tuple(
+                        h_slot
+                        for h_slot in range(int(batch_cpu["homolog_valid"].shape[1]))
+                        if bool(batch_cpu["homolog_valid"][:, h_slot].any().item())
                     )
+                    with (_record_fn("h2d") if (prof_active and _record_fn is not None) else _null_ctx):
+                        batch = {
+                            k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                            for k, v in batch_cpu.items()
+                        }
                     optimizer.zero_grad(set_to_none=True)
-                    if consecutive_nonfinite >= train_cfg.max_nonfinite_steps:
-                        raise RuntimeError(f"Aborted after {consecutive_nonfinite} consecutive non-finite steps")
-                    continue
 
-                breakdown.total.backward()
+                    with (_record_fn("forward") if (prof_active and _record_fn is not None) else _null_ctx):
+                        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                            outputs = model(batch, return_aux=use_aux)
 
-                # Guard 2: post-backward clipped gradient finiteness BEFORE optimizer/EMA/scheduler/step!
-                grad_norm_t = torch.nn.utils.clip_grad_norm_(
-                    unwrap_model(model).parameters(),
-                    max_norm=train_cfg.grad_clip_norm,
+                    with (_record_fn("loss") if (prof_active and _record_fn is not None) else _null_ctx):
+                        breakdown = compute_vep_losses(
+                            outputs,
+                            batch,
+                            train_cfg.loss_weights,
+                            active_homolog_slots=active_h_slots,
+                        )
+
+                    with (_record_fn("backward") if (prof_active and _record_fn is not None) else _null_ctx):
+                        breakdown.total.backward()
+
+                    # Single-sync strict 1-step fail-closed finiteness guard (`INV-VEP-SYNC-1`):
+                    # backward() mutates only .grad buffers; on any non-finite loss or grad norm,
+                    # zero_grad(set_to_none=True) discards all grads before optimizer/EMA/scheduler!
+                    with (_record_fn("grad_clip_sync") if (prof_active and _record_fn is not None) else _null_ctx):
+                        grad_norm_t = torch.nn.utils.clip_grad_norm_(
+                            trainable_params,
+                            max_norm=train_cfg.grad_clip_norm,
+                        )
+                        step_finite = bool((torch.isfinite(breakdown.total) & torch.isfinite(grad_norm_t)).item())
+
+                    if not step_finite:
+                        optimizer.zero_grad(set_to_none=True)
+                        consecutive_nonfinite += 1
+                        ep_skipped_nonfinite += 1
+                        loss_finite = bool(torch.isfinite(breakdown.total).item())
+                        grad_norm_val = float(grad_norm_t.detach().item())
+                        tag = "nonfinite-grad" if loss_finite else "nonfinite-forward"
+                        print(
+                            f"[{tag}] ep={epoch} step={global_step} consecutive={consecutive_nonfinite} "
+                            f"grad_norm={grad_norm_val} accs={batch_cpu['accessions'][:4]} "
+                            f"lens={batch_cpu['lengths'][:4].tolist()} terms={breakdown.as_float_dict()}",
+                            flush=True,
+                        )
+                        if active_profiler is not None:
+                            active_profiler.step()
+                            if profile_done:
+                                active_profiler.__exit__(None, None, None)
+                                active_profiler = None
+                        if consecutive_nonfinite >= train_cfg.max_nonfinite_steps:
+                            raise RuntimeError(f"Aborted after {consecutive_nonfinite} consecutive non-finite steps")
+                        continue
+
+                    with (_record_fn("optim_and_ema") if (prof_active and _record_fn is not None) else _null_ctx):
+                        consecutive_nonfinite = 0
+                        optimizer.step()
+                        if ema is not None:
+                            ema.update(model)
+                        scheduler.step()
+                        global_step += 1
+
+                        ep_steps += 1
+                        ep_tokens += int(batch_cpu["lengths"].sum().item())
+                        ep_terms_acc.add_(breakdown.as_detached_tensor().to(torch.float64))
+
+                    if active_profiler is not None:
+                        active_profiler.step()
+                        if profile_done:
+                            active_profiler.__exit__(None, None, None)
+                            active_profiler = None
+            finally:
+                if active_profiler is not None:
+                    active_profiler.__exit__(None, None, None)
+                    active_profiler = None
+
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            train_elapsed = time.perf_counter() - t_train0
+
+            # Single once-per-epoch host transfer for all 11 loss telemetry terms
+            ep_terms_host = ep_terms_acc.cpu().tolist()
+            mean_terms = {
+                k: float(v) / max(ep_steps, 1)
+                for k, v in zip(LOSS_TERM_KEYS, ep_terms_host)
+            }
+            ep_loss_mean = mean_terms["total"]
+
+            # Authoritative validation using EMA weights & compiled model when enabled
+            eval_mode = (
+                EvalMode.FULL_3_REGIME
+                if (
+                    train_cfg.eval_every <= 1
+                    or epoch == 1
+                    or epoch == train_cfg.epochs
+                    or (epoch % train_cfg.eval_every) == 0
                 )
-                grad_norm = float(grad_norm_t.detach().item())
-                if not math.isfinite(grad_norm):
-                    consecutive_nonfinite += 1
-                    ep_skipped_nonfinite += 1
-                    print(
-                        f"[nonfinite-grad] ep={epoch} step={global_step} consecutive={consecutive_nonfinite} "
-                        f"grad_norm={grad_norm} accs={batch_cpu['accessions'][:4]} "
-                        f"lens={batch_cpu['lengths'][:4].tolist()} terms={breakdown.as_float_dict()}",
-                        flush=True,
-                    )
-                    optimizer.zero_grad(set_to_none=True)
-                    if consecutive_nonfinite >= train_cfg.max_nonfinite_steps:
-                        raise RuntimeError(f"Aborted after {consecutive_nonfinite} consecutive non-finite steps")
-                    continue
-
-                consecutive_nonfinite = 0
-                optimizer.step()
-                if ema is not None:
-                    ema.update(model)
-                scheduler.step()
-                global_step += 1
-
-                ep_steps += 1
-                ep_tokens += int(batch_cpu["lengths"].sum().item())
-                term_dict = breakdown.as_float_dict()
-                ep_loss_sum += term_dict["total"]
-                for tk, tv in term_dict.items():
-                    ep_terms_sum[tk] = ep_terms_sum.get(tk, 0.0) + tv
-
-            # Authoritative 3-regime validation using EMA weights (if enabled)
+                else EvalMode.FAST_DUAL_ONLY
+            )
+            t_eval0 = time.perf_counter()
             val_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
             with val_ctx:
-                last_eval = evaluate_three_regimes(
-                    model=unwrap_model(model),  # type: ignore[arg-type]
-                    shard_dir=shards_dir,
-                    shard_files=shard_files,
-                    val_metas=val_metas,
-                    device=device,
-                    graph_cfg=graph_cfg,
-                    eval_max_tokens=train_cfg.batch.eval_max_tokens,
-                    max_batch_size=train_cfg.batch.max_batch_size,
-                    num_workers=train_cfg.num_workers,
-                    use_bf16=amp_enabled,
-                    multiprocessing_context=mp_ctx,
-                )
+                if eval_mode is EvalMode.FULL_3_REGIME:
+                    last_eval = evaluate_three_regimes(
+                        model=model,
+                        shard_dir=shards_dir,
+                        shard_files=shard_files,
+                        val_metas=val_metas,
+                        device=device,
+                        graph_cfg=graph_cfg,
+                        eval_max_tokens=train_cfg.batch.eval_max_tokens,
+                        max_batch_size=train_cfg.batch.max_batch_size,
+                        num_workers=train_cfg.num_workers,
+                        use_bf16=amp_enabled,
+                        multiprocessing_context=mp_ctx,
+                    )
+                    last_mono_epoch = epoch
+                    last_mono_passed = bool(last_eval["monotonicity_gate"]["passed"])
+                else:
+                    last_eval = evaluate_fast_dual_only(
+                        model=model,
+                        shard_dir=shards_dir,
+                        shard_files=shard_files,
+                        val_metas=val_metas,
+                        device=device,
+                        graph_cfg=graph_cfg,
+                        eval_max_tokens=train_cfg.batch.eval_max_tokens,
+                        max_batch_size=train_cfg.batch.max_batch_size,
+                        num_workers=train_cfg.num_workers,
+                        use_bf16=amp_enabled,
+                        multiprocessing_context=mp_ctx,
+                        last_checked_epoch=last_mono_epoch,
+                        last_checked_passed=last_mono_passed,
+                    )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            eval_elapsed = time.perf_counter() - t_eval0
 
             dual_nll = float(last_eval["bimodal_regimes"]["3d_plus_msa"]["wt_nll"])
             # Primary selection metric: bimodal 3D+MSA WT NLL (fallback to unimodal MSA if val slice has 0 bimodal)
@@ -790,7 +1066,6 @@ def train_vep_model(
                 best_val_nll = val_metric
 
             ep_elapsed = time.perf_counter() - t_ep0
-            mean_terms = {k: v / max(ep_steps, 1) for k, v in ep_terms_sum.items()}
             row = {
                 "epoch": epoch,
                 "global_step": global_step,
@@ -798,13 +1073,17 @@ def train_vep_model(
                 "train_steps": ep_steps,
                 "train_tokens": ep_tokens,
                 "skipped_nonfinite": ep_skipped_nonfinite,
-                "train_loss": ep_loss_sum / max(ep_steps, 1),
+                "train_loss": ep_loss_mean,
                 "train_terms": mean_terms,
                 "val_metric_nll": val_metric,
                 "best_val_nll": best_val_nll,
                 "is_best": is_best,
+                "eval_mode": eval_mode.value,
                 "eval": last_eval,
+                "train_secs": round(train_elapsed, 3),
+                "eval_secs": round(eval_elapsed, 3),
                 "elapsed_secs": round(ep_elapsed, 3),
+                "train_tokens_per_sec": round(ep_tokens / max(train_elapsed, 1.0e-6), 1),
                 "tokens_per_sec": round(ep_tokens / max(ep_elapsed, 1.0e-6), 1),
             }
             metrics_rows.append(row)
@@ -847,17 +1126,35 @@ def train_vep_model(
             atomic_write_metrics_jsonl(metrics_path, metrics_rows)
             hf_syncer.enqueue_epoch_snapshot(epoch, ("last.pt", "best.pt", "metrics.jsonl"))
 
+            if eval_mode is EvalMode.FULL_3_REGIME:
+                mono_str = str(last_eval["monotonicity_gate"]["passed"])
+                mode_tag = "full"
+            else:
+                mono_str = (
+                    f"skip(last={last_mono_passed}@ep{last_mono_epoch})"
+                    if last_mono_epoch is not None
+                    else "skip"
+                )
+                mode_tag = "fast"
+
             print(
                 f"[epoch {epoch}/{train_cfg.epochs}] step={global_step} train_loss={row['train_loss']:.4f} "
                 f"val_3d_msa_nll={val_metric:.4f} best={best_val_nll:.4f} "
-                f"mono={last_eval['monotonicity_gate']['passed']} "
-                f"tok/s={row['tokens_per_sec']:.0f} ({ep_elapsed:.1f}s)",
+                f"eval_mode={mode_tag} mono={mono_str} "
+                f"tok/s={row['tokens_per_sec']:.0f} (train={train_elapsed:.1f}s eval={eval_elapsed:.1f}s total={ep_elapsed:.1f}s)",
                 flush=True,
             )
             if stop_requested:
                 print("[train] SIGTERM received; exiting cleanly after atomic epoch checkpoint.", flush=True)
                 break
     finally:
+        if active_profiler is not None:
+            try:
+                active_profiler.__exit__(None, None, None)
+            except Exception:
+                pass
+            active_profiler = None
+        shutdown_dataloader_workers(train_loader)
         train_ds.close()
         hf_syncer.flush_and_close(timeout_secs=30.0)
         if threading.current_thread() is threading.main_thread():
@@ -884,8 +1181,10 @@ def _cli() -> None:
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--max-tokens", type=int, default=16_384, help="Strict padded B * L_max training token budget")
-    parser.add_argument("--eval-max-tokens", type=int, default=8_192, help="Strict padded B * L_max val token budget")
+    parser.add_argument("--eval-max-tokens", type=int, default=16_384, help="Strict padded B * L_max val token budget")
     parser.add_argument("--max-batch-size", type=int, default=32)
+    parser.add_argument("--eval-every", type=int, default=1, help="Run full 5-pass 3-regime eval every N epochs (1 = every epoch; off-epochs run fast bimodal 3D+MSA)")
+    parser.add_argument("--profile-steps", type=int, default=0, help="Opt-in single-window PyTorch profiler active steps in first epoch (0 = disabled, 0%% overhead)")
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--lr-min", type=float, default=2.0e-5)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -954,6 +1253,8 @@ def _cli() -> None:
         compile_model=args.compile,
         seed=args.seed,
         num_workers=args.num_workers,
+        eval_every=args.eval_every,
+        profile_steps=args.profile_steps,
         max_train_samples=args.max_train_samples,
         max_val_samples=args.max_val_samples,
         batch=TokenBatchConfig(

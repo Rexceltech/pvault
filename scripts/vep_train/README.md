@@ -11,7 +11,7 @@ Clean-room OSS (`AGPL-3.0-or-later`) PyTorch GPU training suite, 3-regime unseen
   - `MSA-only`: `12` local sequence neighbors (`|i - j| <= 6`) + `top-20` highest APC-MI edges.
 - **Exact Reciprocal-Edge Zero-Sum Symmetric Potts GNN (`INV-VEP-POTTS-GAUGE-1`)**: 1-pass encoder-only Edge-Gated Factored MPNN (`d = 128` default, `d % 16 == 0`, configurable `--hidden-dim 160`, `4` layers) + padding-isolated `MaskedGlobalContextGate`, emitting zero-sum site fields $h_i \in \mathbb{R}^{20}$, double-centered reciprocal-symmetric $20 \times 20$ couplings $J_{ij}$ in $O(L \cdot k)$, native 2-channel indel logits (`del_logit`, `ins_logit`), and 5 training-only privileged auxiliary heads (dropped at export: `0` runtime bytes / `0` runtime FLOPs).
 - **Anti-Shortcut 3-Regime Training (`INV-VEP-ANTI-SHORTCUT-1`)**: Bimodal training samples (`has_3d && has_msa`) draw `35%` `3D-only`, `25%` `MSA-only`, `40%` `3D+MSA` (nested `Shallow/Mid/Full` depth tiers + `15%` column masking + $\sigma \sim \text{LogUniform}(0.02\text{ Å}, 0.30\text{ Å})$ backbone noise + random conformer draws). Unimodal `msa_only` and orphan-3D strata clamp strictly to their native regime.
-- **Strict Padded Token-Budget Batching & Lazy Worker Mmaps**: Enforces `B * L_max <= max_tokens` (`16,384` train / `8,192` uncropped val) with compact CPU-to-GPU IPC (on-device `fp32` 25-pair Gaussian RBFs & SE(3) frames) and deterministic per-`(seed, epoch, sample_idx)` RNG.
+- **Strict Padded Token-Budget Batching, Persistent Workers & Low-Overhead Inner Loop**: Enforces `B * L_max <= max_tokens` (`16,384` train / `16,384` uncropped val default, up to `24,576` on 40/80GB A100 with headroom) with compact CPU-to-GPU IPC (on-device `fp32` 25-pair Gaussian RBFs & SE(3) frames), persistent `forkserver` workers carrying immutable `EpochSampleIndex` tuples (zero stale-epoch RNG bugs), CUDA `fused=True` `AdamW` with unfused↔fused `--resume` parity, vectorized `torch._foreach_lerp_` `ModelEma`, single-sync post-backward finiteness guard + once-per-epoch on-device loss accumulation, compiled validation (`--eval-every N` full 3-regime vs. fast bimodal `3D+MSA` off-epochs), separate `train_secs`/`eval_secs` telemetry, and opt-in single-window `--profile-steps N` Chrome trace + op-summary export.
 - **Zero-Copy 64B-Aligned `PVVEP01` Exporter (`INV-VEP-PVVEP01-FORMAT-1`)**: `export_pvvep.py` keeps zero top-level PyTorch imports, packs `1..=5` members to `pvault_core::simd::blis_gemm::PackedWeights` (`[N/16, K, 16]` panels + unpadded `[N%16, K]` tail + 64B slab padding), verifies Castagnoli CRC-32C + `payload_sha256` + pure-NumPy parity (`max |Δ| < 1e-4`), and emits a golden parity JSON fixture for Phase 3 Rust.
 
 ## Usage
@@ -62,7 +62,8 @@ PYTHONPATH=scripts python3 -m vep_train.train \
   --num-layers 4 \
   --epochs 100 \
   --max-tokens 16384 \
-  --eval-max-tokens 8192 \
+  --eval-max-tokens 16384 \
+  --eval-every 5 \
   --max-batch-size 32 \
   --lr 1e-3 \
   --lr-min 2e-5 \
@@ -75,21 +76,22 @@ PYTHONPATH=scripts python3 -m vep_train.train \
   --afdb-weight 1.0 \
   --msa-only-weight 1.0
 
-# Resume crash-atomically after spot preemption (with optional HF checkpoint sync)
+# Resume crash-atomically after spot preemption (compatible with unfused/eval-every=1 checkpoints;
+# use --eval-max-tokens 24576 on 40/80GB A100 when headroom allows, and optional --profile-steps 10)
 PYTHONPATH=scripts python3 -m vep_train.train \
   --shards-dir ./data/vep-train \
   --out-dir ./runs/pvvep_d128_fold1 \
   --resume ./runs/pvvep_d128_fold1/last.pt \
   --hf-checkpoint-repo <org/pvvep01-checkpoints> \
   --val-fold 1 --hidden-dim 128 --num-layers 4 --epochs 100 \
-  --max-tokens 16384 --eval-max-tokens 8192 --amp bf16 --compile --num-workers 8
+  --max-tokens 16384 --eval-max-tokens 24576 --eval-every 5 --amp bf16 --compile --num-workers 8
 
 # Capacity scaling run (d=160) or aux-head ablation (--disable-all-aux)
 PYTHONPATH=scripts python3 -m vep_train.train \
   --shards-dir ./data/vep-train \
   --out-dir ./runs/pvvep_d160_fold1 \
   --val-fold 1 --hidden-dim 160 --num-layers 4 --epochs 100 \
-  --max-tokens 16384 --eval-max-tokens 8192 --amp bf16 --compile --num-workers 8
+  --max-tokens 16384 --eval-max-tokens 16384 --eval-every 5 --amp bf16 --compile --num-workers 8
 ```
 
 ### 4. Standalone 3-Regime Evaluation & `PVVEP01` BLIS Export

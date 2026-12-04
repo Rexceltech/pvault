@@ -26,6 +26,20 @@ from .model import VepPottsOutputs, potts_conditional_logits
 
 _KL_EPS: float = 1.0e-7
 
+LOSS_TERM_KEYS: tuple[str, ...] = (
+    "total",
+    "potts_wt_nll",
+    "potts_homolog_nll",
+    "deep_kl",
+    "indel_bce",
+    "j_l2",
+    "aux_interface",
+    "aux_func_sites",
+    "aux_dynamics",
+    "aux_pvtopo",
+    "aux_phylo_rate",
+)
+
 
 @dataclass(frozen=True)
 class VepLossWeights:
@@ -82,8 +96,9 @@ class VepLossBreakdown:
     aux_pvtopo: Tensor
     aux_phylo_rate: Tensor
 
-    def as_float_dict(self) -> dict[str, float]:
-        vals = torch.stack(
+    def as_detached_tensor(self) -> Tensor:
+        """Stacks all 11 detached fp32 loss scalars on-device in `LOSS_TERM_KEYS` order (zero host sync)."""
+        return torch.stack(
             [
                 self.total.detach(),
                 self.potts_wt_nll.detach(),
@@ -97,25 +112,28 @@ class VepLossBreakdown:
                 self.aux_pvtopo.detach(),
                 self.aux_phylo_rate.detach(),
             ]
-        ).cpu().tolist()
-        keys = (
-            "total",
-            "potts_wt_nll",
-            "potts_homolog_nll",
-            "deep_kl",
-            "indel_bce",
-            "j_l2",
-            "aux_interface",
-            "aux_func_sites",
-            "aux_dynamics",
-            "aux_pvtopo",
-            "aux_phylo_rate",
-        )
-        return {k: float(v) for k, v in zip(keys, vals)}
+        ).to(torch.float32)
+
+    def as_float_dict(self) -> dict[str, float]:
+        vals = self.as_detached_tensor().cpu().tolist()
+        return {k: float(v) for k, v in zip(LOSS_TERM_KEYS, vals)}
 
 
 def _zero_like_grad(ref: Tensor) -> Tensor:
     return ref.sum() * 0.0
+
+
+def _masked_potts_nll_from_log_probs(
+    log_probs: Tensor,  # [B, L, 20] fp32
+    seq_aa: Tensor,  # [B, L] long
+    res_mask: Tensor,  # [B, L] bool
+) -> tuple[Tensor, Tensor]:
+    """Branchless exact fp32 `(nll_sum, valid_count)` from precomputed log-probabilities."""
+    valid = res_mask & (seq_aa >= 0) & (seq_aa < NUM_AA_CHANNELS)
+    safe_target = torch.where(valid, seq_aa.to(torch.long), torch.zeros_like(seq_aa, dtype=torch.long))
+    nll = -torch.gather(log_probs, dim=-1, index=safe_target.unsqueeze(-1)).squeeze(-1)
+    valid_f = valid.to(torch.float32)
+    return (nll * valid_f).sum(), valid_f.sum()
 
 
 def _masked_potts_nll(
@@ -124,12 +142,8 @@ def _masked_potts_nll(
     res_mask: Tensor,  # [B, L] bool
 ) -> tuple[Tensor, Tensor]:
     """Branchless exact fp32 `(nll_sum, valid_count)` with zero host-device sync."""
-    valid = res_mask & (seq_aa >= 0) & (seq_aa < NUM_AA_CHANNELS)
-    safe_target = torch.where(valid, seq_aa.to(torch.long), torch.zeros_like(seq_aa, dtype=torch.long))
     log_probs = F.log_softmax(cond_logits.to(torch.float32), dim=-1)
-    nll = -torch.gather(log_probs, dim=-1, index=safe_target.unsqueeze(-1)).squeeze(-1)
-    valid_f = valid.to(torch.float32)
-    return (nll * valid_f).sum(), valid_f.sum()
+    return _masked_potts_nll_from_log_probs(log_probs, seq_aa, res_mask)
 
 
 def compute_vep_losses(
@@ -141,8 +155,9 @@ def compute_vep_losses(
 ) -> VepLossBreakdown:
     """Computes exact fp32 multi-homolog Potts pseudolikelihood + deep-MSA KL + indel + 5 masked aux losses.
 
-    Zero blocking `.item()` calls inside loss construction; `active_homolog_slots` can be
-    precomputed on CPU from `batch_cpu["homolog_valid"]` to skip empty homolog slots cleanly.
+    Intentionally kept eager (not `torch.compile`'d) because `active_homolog_slots` varies in length
+    `0..8` per batch and would cause TorchDynamo tuple-guard recompilations; all internal ops are
+    vectorized fp32 tensor reductions with zero blocking `.item()` calls.
     """
     device = outputs.h_i.device
     with torch.amp.autocast(device_type=device.type, enabled=False):
@@ -159,9 +174,10 @@ def compute_vep_losses(
         aux_site_flags = batch["aux_site_flags"].to(device=device, dtype=torch.long)
         aux_cont = batch["aux_cont"].to(device=device, dtype=torch.float32)
 
-        # 1. WT Potts Pseudolikelihood (`log P(x_i | x_{-i})`)
+        # 1. WT Potts Pseudolikelihood (`log P(x_i | x_{-i})`) — compute log_softmax once and reuse in Deep-MSA KL
         wt_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
-        wt_nll_sum, wt_cnt = _masked_potts_nll(wt_cond, aa_u8, res_mask)
+        wt_log_p = F.log_softmax(wt_cond, dim=-1)
+        wt_nll_sum, wt_cnt = _masked_potts_nll_from_log_probs(wt_log_p, aa_u8, res_mask)
         potts_wt_nll = wt_nll_sum / wt_cnt.clamp_min(1.0)
 
         # 2. Multi-Homolog Potts Pseudolikelihood (sequential over <= 8 slots; zero GPU syncs)
@@ -191,12 +207,11 @@ def compute_vep_losses(
         deep_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool) & res_mask & deep_finite
         if weights.w_deep_kl > 0.0:
             safe_q = torch.where(deep_valid.unsqueeze(-1), deep_aa_raw.clamp(0.0, 1.0), torch.zeros_like(deep_aa_raw))
-            log_p = F.log_softmax(wt_cond, dim=-1)
             q_clamped = safe_q.clamp_min(_KL_EPS)
             kl_per_site = torch.where(
                 safe_q > 0.0,
-                safe_q * (torch.log(q_clamped) - log_p),
-                torch.zeros_like(log_p),
+                safe_q * (torch.log(q_clamped) - wt_log_p),
+                torch.zeros_like(wt_log_p),
             ).sum(dim=-1)
             dv_f = deep_valid.to(torch.float32)
             deep_kl = (kl_per_site * dv_f).sum() / dv_f.sum().clamp_min(1.0)

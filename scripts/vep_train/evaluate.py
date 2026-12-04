@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from enum import Enum
 import json
 import math
 import os
@@ -14,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch import nn
 from torch.utils.data import DataLoader
 import torch.nn.functional as F
 
@@ -41,6 +43,31 @@ _STRATUM_NAMES: dict[int, str] = {
     int(VepCorpusStratum.AFDB_SWISSPROT): "afdb_swissprot",
     int(VepCorpusStratum.MSA_ONLY): "msa_only",
 }
+
+
+class EvalMode(str, Enum):
+    """Explicit validation mode distinguishing full 3-regime passes from fast off-epoch checks."""
+
+    FULL_3_REGIME = "full_3_regime"
+    FAST_DUAL_ONLY = "fast_dual_only"
+
+
+def shutdown_dataloader_workers(loader: DataLoader | None) -> None:
+    """Deterministically shuts down any active persistent worker pool on a PyTorch DataLoader."""
+    if loader is None:
+        return
+    it = getattr(loader, "_iterator", None)
+    if it is not None:
+        shutdown = getattr(it, "_shutdown_workers", None)
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:
+                pass
+        try:
+            loader._iterator = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
 
 def compute_auroc_numpy(scores: np.ndarray, labels: np.ndarray) -> float | None:
@@ -158,7 +185,7 @@ class _RegimeAccumulator:
 
 @torch.no_grad()
 def evaluate_cohort_regime(
-    model: VepPottsGnn,
+    model: nn.Module,
     shard_dir: str | Path,
     shard_files: tuple[str, ...],
     metas: list[SampleIndexMeta],
@@ -166,44 +193,49 @@ def evaluate_cohort_regime(
     regime: ModalityRegime,
     device: torch.device,
     graph_cfg: DualGraphConfig,
-    eval_max_tokens: int = 8_192,
+    eval_max_tokens: int = 16_384,
     max_batch_size: int = 32,
     num_workers: int = 0,
     use_bf16: bool = False,
     compute_aux_metrics: bool = True,
     multiprocessing_context: Any = None,
+    loader: DataLoader | None = None,
 ) -> dict[str, Any]:
-    """Evaluates `model` on a cohort under a fixed `ModalityRegime` with uncropped `<= 2048` chains."""
+    """Evaluates `model` (compiled or unwrapped) on a cohort under a fixed `ModalityRegime` (`<= 2048` uncropped)."""
     acc = _RegimeAccumulator()
     if not metas:
         return acc.finalize()
 
-    ds = VepShardTorchDataset(
-        shard_dir=shard_dir,
-        shard_files=shard_files,
-        metas=metas,
-        is_training=False,
-        forced_regime=regime,
-        graph_cfg=graph_cfg,
-        dropout_cfg=ModalityDropoutConfig(),
-    )
-    sampler = TokenBudgetBatchSampler(
-        metas=metas,
-        max_tokens=eval_max_tokens,
-        max_batch_size=max_batch_size,
-        max_effective_len=None,  # Uncropped <= 2048 in validation!
-        stratum_weights=None,
-        shuffle=False,
-        bucket_jitter=0.0,
-    )
-    loader = DataLoader(
-        ds,
-        batch_sampler=sampler,
-        num_workers=num_workers,
-        collate_fn=collate_vep_batch,
-        pin_memory=(device.type == "cuda"),
-        multiprocessing_context=(multiprocessing_context if num_workers > 0 else None),
-    )
+    owned_ds: VepShardTorchDataset | None = None
+    if loader is None:
+        owned_ds = VepShardTorchDataset(
+            shard_dir=shard_dir,
+            shard_files=shard_files,
+            metas=metas,
+            is_training=False,
+            forced_regime=regime,
+            graph_cfg=graph_cfg,
+            dropout_cfg=ModalityDropoutConfig(),
+        )
+        sampler = TokenBudgetBatchSampler(
+            metas=metas,
+            max_tokens=eval_max_tokens,
+            max_batch_size=max_batch_size,
+            max_effective_len=None,  # Uncropped <= 2048 in validation!
+            stratum_weights=None,
+            shuffle=False,
+            bucket_jitter=0.0,
+        )
+        active_loader: DataLoader = DataLoader(
+            owned_ds,
+            batch_sampler=sampler,
+            num_workers=num_workers,
+            collate_fn=collate_vep_batch,
+            pin_memory=(device.type == "cuda"),
+            multiprocessing_context=(multiprocessing_context if num_workers > 0 else None),
+        )
+    else:
+        active_loader = loader
 
     was_training = model.training
     model.eval()
@@ -212,7 +244,7 @@ def evaluate_cohort_regime(
     iface_seen = 0
     func_seen = 0
     try:
-        for batch_cpu in loader:
+        for batch_cpu in active_loader:
             batch = _move_batch(batch_cpu, device)
             amp_enabled = use_bf16 and device.type == "cuda"
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
@@ -345,7 +377,8 @@ def evaluate_cohort_regime(
                         acc.func_labels.append(y_sp)
                         func_seen += int(sc_sp.size)
     finally:
-        ds.close()
+        if owned_ds is not None:
+            owned_ds.close()
         if was_training:
             model.train()
 
@@ -353,14 +386,14 @@ def evaluate_cohort_regime(
 
 
 def evaluate_three_regimes(
-    model: VepPottsGnn,
+    model: nn.Module,
     shard_dir: str | Path,
     shard_files: tuple[str, ...],
     val_metas: list[SampleIndexMeta],
     *,
     device: torch.device,
     graph_cfg: DualGraphConfig,
-    eval_max_tokens: int = 8_192,
+    eval_max_tokens: int = 16_384,
     max_batch_size: int = 32,
     num_workers: int = 0,
     use_bf16: bool = False,
@@ -371,27 +404,86 @@ def evaluate_three_regimes(
     msa_only_cohort = [m for m in val_metas if (not m.has_3d) and m.has_msa]
     orphan_3d_cohort = [m for m in val_metas if m.has_3d and (not m.has_msa)]
 
-    res_dual = evaluate_cohort_regime(
-        model, shard_dir, shard_files, bimodal,
-        regime=ModalityRegime.DUAL_3D_MSA, device=device, graph_cfg=graph_cfg,
-        eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
-        num_workers=num_workers, use_bf16=use_bf16,
-        multiprocessing_context=multiprocessing_context,
-    )
-    res_3d = evaluate_cohort_regime(
-        model, shard_dir, shard_files, bimodal,
-        regime=ModalityRegime.STRUCT_3D_ONLY, device=device, graph_cfg=graph_cfg,
-        eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
-        num_workers=num_workers, use_bf16=use_bf16,
-        multiprocessing_context=multiprocessing_context,
-    )
-    res_msa = evaluate_cohort_regime(
-        model, shard_dir, shard_files, bimodal,
-        regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
-        eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
-        num_workers=num_workers, use_bf16=use_bf16,
-        multiprocessing_context=multiprocessing_context,
-    )
+    if bimodal and num_workers > 0:
+        # Share one transient persistent worker pool across all 3 bimodal regime passes (eliminates 2 pool respawns).
+        bimodal_ds = VepShardTorchDataset(
+            shard_dir=shard_dir,
+            shard_files=shard_files,
+            metas=bimodal,
+            is_training=False,
+            forced_regime=ModalityRegime.DUAL_3D_MSA,
+            graph_cfg=graph_cfg,
+            dropout_cfg=ModalityDropoutConfig(),
+        )
+        bimodal_sampler = TokenBudgetBatchSampler(
+            metas=bimodal,
+            max_tokens=eval_max_tokens,
+            max_batch_size=max_batch_size,
+            max_effective_len=None,
+            stratum_weights=None,
+            shuffle=False,
+            bucket_jitter=0.0,
+            forced_regime=ModalityRegime.DUAL_3D_MSA,
+        )
+        bimodal_loader = DataLoader(
+            bimodal_ds,
+            batch_sampler=bimodal_sampler,
+            num_workers=num_workers,
+            collate_fn=collate_vep_batch,
+            pin_memory=(device.type == "cuda"),
+            persistent_workers=True,
+            multiprocessing_context=multiprocessing_context,
+        )
+        try:
+            bimodal_sampler.set_forced_regime(ModalityRegime.DUAL_3D_MSA)
+            res_dual = evaluate_cohort_regime(
+                model, shard_dir, shard_files, bimodal,
+                regime=ModalityRegime.DUAL_3D_MSA, device=device, graph_cfg=graph_cfg,
+                eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+                num_workers=num_workers, use_bf16=use_bf16,
+                multiprocessing_context=multiprocessing_context, loader=bimodal_loader,
+            )
+            bimodal_sampler.set_forced_regime(ModalityRegime.STRUCT_3D_ONLY)
+            res_3d = evaluate_cohort_regime(
+                model, shard_dir, shard_files, bimodal,
+                regime=ModalityRegime.STRUCT_3D_ONLY, device=device, graph_cfg=graph_cfg,
+                eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+                num_workers=num_workers, use_bf16=use_bf16,
+                multiprocessing_context=multiprocessing_context, loader=bimodal_loader,
+            )
+            bimodal_sampler.set_forced_regime(ModalityRegime.MSA_ONLY)
+            res_msa = evaluate_cohort_regime(
+                model, shard_dir, shard_files, bimodal,
+                regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
+                eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+                num_workers=num_workers, use_bf16=use_bf16,
+                multiprocessing_context=multiprocessing_context, loader=bimodal_loader,
+            )
+        finally:
+            shutdown_dataloader_workers(bimodal_loader)
+            bimodal_ds.close()
+    else:
+        res_dual = evaluate_cohort_regime(
+            model, shard_dir, shard_files, bimodal,
+            regime=ModalityRegime.DUAL_3D_MSA, device=device, graph_cfg=graph_cfg,
+            eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+            num_workers=num_workers, use_bf16=use_bf16,
+            multiprocessing_context=multiprocessing_context,
+        )
+        res_3d = evaluate_cohort_regime(
+            model, shard_dir, shard_files, bimodal,
+            regime=ModalityRegime.STRUCT_3D_ONLY, device=device, graph_cfg=graph_cfg,
+            eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+            num_workers=num_workers, use_bf16=use_bf16,
+            multiprocessing_context=multiprocessing_context,
+        )
+        res_msa = evaluate_cohort_regime(
+            model, shard_dir, shard_files, bimodal,
+            regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
+            eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+            num_workers=num_workers, use_bf16=use_bf16,
+            multiprocessing_context=multiprocessing_context,
+        )
 
     unimodal: dict[str, Any] = {}
     if msa_only_cohort:
@@ -424,6 +516,7 @@ def evaluate_three_regimes(
     )
 
     return {
+        "eval_mode": EvalMode.FULL_3_REGIME.value,
         "cohort_counts": {
             "total_val": len(val_metas),
             "bimodal_3d_and_msa": len(bimodal),
@@ -438,12 +531,85 @@ def evaluate_three_regimes(
         "unimodal_strata": unimodal,
         "monotonicity_gate": {
             "cohort": "bimodal_3d_and_msa",
+            "checked_this_epoch": True,
             "dual_wt_nll": dual_nll,
             "struct3d_wt_nll": nll_3d,
             "msa_only_wt_nll": nll_msa,
             "dual_beats_3d": dual_nll < nll_3d,
             "dual_beats_msa": dual_nll < nll_msa,
             "passed": monotonic,
+        },
+    }
+
+
+def evaluate_fast_dual_only(
+    model: nn.Module,
+    shard_dir: str | Path,
+    shard_files: tuple[str, ...],
+    val_metas: list[SampleIndexMeta],
+    *,
+    device: torch.device,
+    graph_cfg: DualGraphConfig,
+    eval_max_tokens: int = 16_384,
+    max_batch_size: int = 32,
+    num_workers: int = 0,
+    use_bf16: bool = False,
+    multiprocessing_context: Any = None,
+    last_checked_epoch: int | None = None,
+    last_checked_passed: bool | None = None,
+) -> dict[str, Any]:
+    """Fast off-epoch validation running only bimodal `3D+MSA` (for per-epoch `best.pt` tracking).
+
+    Falls back to `msa_only_native` when the validation slice contains zero bimodal records so
+    primary checkpoint selection remains consistent.
+    """
+    bimodal = [m for m in val_metas if m.has_3d and m.has_msa]
+    msa_only_cohort = [m for m in val_metas if (not m.has_3d) and m.has_msa]
+    orphan_3d_cohort = [m for m in val_metas if m.has_3d and (not m.has_msa)]
+
+    res_dual = evaluate_cohort_regime(
+        model, shard_dir, shard_files, bimodal,
+        regime=ModalityRegime.DUAL_3D_MSA, device=device, graph_cfg=graph_cfg,
+        eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+        num_workers=num_workers, use_bf16=use_bf16,
+        multiprocessing_context=multiprocessing_context,
+    )
+    unimodal: dict[str, Any] = {}
+    if not bimodal and msa_only_cohort:
+        unimodal["msa_only_native"] = evaluate_cohort_regime(
+            model, shard_dir, shard_files, msa_only_cohort,
+            regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
+            eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+            num_workers=num_workers, use_bf16=use_bf16,
+            multiprocessing_context=multiprocessing_context,
+        )
+
+    dual_nll = float(res_dual["wt_nll"])
+    return {
+        "eval_mode": EvalMode.FAST_DUAL_ONLY.value,
+        "cohort_counts": {
+            "total_val": len(val_metas),
+            "bimodal_3d_and_msa": len(bimodal),
+            "unimodal_msa_only": len(msa_only_cohort),
+            "unimodal_orphan_3d": len(orphan_3d_cohort),
+        },
+        "bimodal_regimes": {
+            "3d_plus_msa": res_dual,
+            "3d_only": None,
+            "msa_only": None,
+        },
+        "unimodal_strata": unimodal,
+        "monotonicity_gate": {
+            "cohort": "bimodal_3d_and_msa",
+            "checked_this_epoch": False,
+            "dual_wt_nll": dual_nll,
+            "struct3d_wt_nll": None,
+            "msa_only_wt_nll": None,
+            "dual_beats_3d": None,
+            "dual_beats_msa": None,
+            "passed": None,
+            "last_checked_epoch": last_checked_epoch,
+            "last_checked_passed": last_checked_passed,
         },
     }
 
@@ -476,7 +642,7 @@ def load_model_from_checkpoint(
 
 @torch.no_grad()
 def benchmark_single_chain_latency(
-    model: VepPottsGnn,
+    model: nn.Module,
     device: torch.device,
     seq_len: int = 256,
     iters: int = 5,
@@ -484,7 +650,7 @@ def benchmark_single_chain_latency(
     """Measures single-chain 1-pass forward latency (ms/protein) for `L=seq_len`."""
     from .constants import VEP_BASE_NODE_DIM
 
-    k = model.cfg.k_neighbors
+    k = getattr(model, "_orig_mod", model).cfg.k_neighbors
     batch = {
         "res_mask": torch.ones((1, seq_len), dtype=torch.bool, device=device),
         "base_node_feat": torch.zeros((1, seq_len, VEP_BASE_NODE_DIM), dtype=torch.float32, device=device),
@@ -522,7 +688,7 @@ def _cli() -> None:
     parser.add_argument("--shards-dir", required=True, help="PVVSHD01 shards directory")
     parser.add_argument("--val-fold", type=int, default=1, help="Held-out fold to evaluate (default: 1)")
     parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap for fast smoke evaluation")
-    parser.add_argument("--eval-max-tokens", type=int, default=8_192, help="Strict padded B * L_max token budget")
+    parser.add_argument("--eval-max-tokens", type=int, default=16_384, help="Strict padded B * L_max token budget")
     parser.add_argument("--max-batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
