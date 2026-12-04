@@ -15,13 +15,14 @@ use pvault_3d_train::cath::{
 };
 use pvault_core::biophysics::pvtopo::CoarseTaxonomy;
 use pvault_core::types::{
-    ClusterId, P3dChainId, Residue, SeqHash64, SeqId, StructureSource, TaxId,
+    ClusterId, FamilyId, P3dChainId, Residue, SeqHash64, SeqId, StructureSource, TaxId,
 };
 use pvault_query::p3d_join::{
     P3dJoinEntriesView, P3dJoinEntry, P3dJoinIndex, P3dJoinParentStamp, p3djoin_companion_path,
     try_load_p3djoin_sidecar,
 };
 use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::format::dom_sidecar_companion_path;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::pdom::DomainSidecarView;
@@ -31,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::num::NonZeroU32;
 use std::path::Path;
 
 /// Maximum experimental resolution in hundredths of an Angstrom (`3.50 Å`).
@@ -672,7 +674,7 @@ fn select_msa_only_stratum(
     if num_clusters > 0 {
         let stride = choose_coprime_stride(num_clusters);
         let mut cursor = 0usize;
-        let max_probes = (total_budget.saturating_mul(64)).min(num_clusters);
+        let max_probes = (total_budget.saturating_mul(512)).min(num_clusters);
 
         for _ in 0..max_probes {
             if viral_out.len() >= viral_quota
@@ -769,7 +771,20 @@ fn try_admit_msa_only_cluster(
     let acc = inp.u30_reader.metadata().get_accession(cent_sid).ok()?;
     let stem = normalize_uniprot_ac_for_exclusion(&acc);
     let sprot_hit = stem.as_deref().and_then(|st| {
-        let sid = inp.sprot_reader.metadata().lookup_accession(st)?;
+        let sid = inp
+            .sprot_reader
+            .metadata()
+            .lookup_accession(st)
+            .or_else(|| {
+                NonZeroU32::new(1).and_then(|lim| {
+                    inp.sprot_reader
+                        .metadata()
+                        .lookup_accession_stem_fast(st, lim)
+                        .into_iter()
+                        .next()
+                        .map(|(s, _)| s)
+                })
+            })?;
         let cid = inp.sprot_reader.index_view().cluster_id_for_seq(sid)?.get();
         Some((sid, cid))
     });
@@ -953,13 +968,17 @@ fn enrich_cath_superfamilies(
         for b in &mut pdb4 {
             *b = b.to_ascii_uppercase();
         }
-        // Extract chain identifier after `_` (e.g. `1abc_A` -> `b'A'`).
-        let chain_byte = cand
+        // Extract exact 1-byte chain identifier after `_` (e.g. `1abc_A` -> `b'A'`).
+        // Reject multi-character mmCIF chain IDs (e.g. `6ABC_AA`) to match `cath.rs:553`.
+        let Some(chain_byte) = cand
             .accession
             .split('_')
             .nth(1)
+            .filter(|s| s.len() == 1)
             .and_then(|s| s.as_bytes().first().copied())
-            .unwrap_or(0);
+        else {
+            continue;
+        };
         if let Some(&(_, h_key)) = best_by_chain.get(&(pdb4, chain_byte)) {
             cand.cath_h_key = h_key;
             annotated += 1;
@@ -1041,6 +1060,28 @@ fn enrich_pfam_1_to_n(
                 pdom_path.display()
             );
         }
+        let expected_companion = dom_sidecar_companion_path(pfam_vault_path);
+        let supplied_canon = std::fs::canonicalize(pdom_path).with_context(|| {
+            format!(
+                "Failed to canonicalize --pfam-pdom path {}",
+                pdom_path.display()
+            )
+        })?;
+        let expected_canon = std::fs::canonicalize(&expected_companion).with_context(|| {
+            format!(
+                "Companion .pdom path {} for {} does not exist",
+                expected_companion.display(),
+                pfam_vault_path.display()
+            )
+        })?;
+        if supplied_canon != expected_canon {
+            bail!(
+                "Supplied --pfam-pdom {} does not match validated companion sidecar {} for {}",
+                pdom_path.display(),
+                expected_companion.display(),
+                pfam_vault_path.display()
+            );
+        }
         if pdom_view.is_none() {
             bail!(
                 "Supplied --pfam-pdom {} could not be validated as companion sidecar for {}",
@@ -1080,6 +1121,12 @@ fn build_pfam_cluster_to_fam_lut(pfam_reader: &VaultReader<LocalMmapStorage>) ->
         let Some(cid) = ClusterId::new(raw_cid) else {
             continue;
         };
+        if let Some((_, fam_name)) = pfam_reader.family_for_cluster(cid)
+            && let Some(fam) = extract_pfam_fam_from_vault_acc(fam_name.as_ref())
+        {
+            *slot = fam;
+            continue;
+        }
         let Some(meta) = pfam_view.cluster_meta(cid) else {
             continue;
         };
@@ -1159,6 +1206,9 @@ fn probe_pfam_pdom_fallback(
     best_dom: &mut [(u16, u32, Option<u32>)],
 ) {
     let pfam_view = pfam_reader.index_view();
+    let Some(stem_limit) = NonZeroU32::new(8) else {
+        return;
+    };
     for (idx, cand) in selected.iter().enumerate() {
         if best_dom[idx].1 != 0 {
             continue;
@@ -1166,34 +1216,70 @@ fn probe_pfam_pdom_fallback(
         let Some(ref stem) = cand.uniprot_stem else {
             continue;
         };
-        let Some(seed_sid) = pfam_reader.metadata().lookup_accession(stem) else {
+        let mut seed_sids: Vec<SeqId> = Vec::new();
+        if let Some(exact) = pfam_reader.metadata().lookup_accession(stem) {
+            seed_sids.push(exact);
+        } else {
+            for (sid, _) in pfam_reader
+                .metadata()
+                .lookup_accession_stem_fast(stem, stem_limit)
+            {
+                seed_sids.push(sid);
+            }
+        }
+        if seed_sids.is_empty() {
             continue;
-        };
-        if let Some(dv) = pdom_view
-            && let Some(prot_id) = dv.protein_id_for_seq(seed_sid)
-        {
-            for locus in dv.protein_loci(prot_id) {
-                let fam_cid = locus.family_id;
-                let fam = cid_to_fam.get(fam_cid as usize).copied().unwrap_or(0);
-                if fam == 0 {
+        }
+        let mut found_via_pdom = false;
+        if let Some(dv) = pdom_view {
+            for &seed_sid in &seed_sids {
+                let Some(prot_id) = dv.protein_id_for_seq(seed_sid) else {
                     continue;
+                };
+                for locus in dv.protein_loci(prot_id) {
+                    let rep_cid = SeqId::new(locus.rep_seq_id)
+                        .and_then(|sid| pfam_view.cluster_id_for_seq(sid))
+                        .map(ClusterId::get);
+                    let fam = FamilyId::new(locus.family_id)
+                        .and_then(|fid| pfam_reader.metadata().family_name(fid))
+                        .and_then(extract_pfam_fam_from_vault_acc)
+                        .or_else(|| rep_cid.and_then(|rc| cid_to_fam.get(rc as usize).copied()))
+                        .unwrap_or(0);
+                    if fam == 0 {
+                        continue;
+                    }
+                    let span_len = locus
+                        .canonical_end_1based
+                        .saturating_sub(locus.canonical_start_1based)
+                        .saturating_add(1);
+                    let cur = &mut best_dom[idx];
+                    if span_len > cur.0 || (span_len == cur.0 && (cur.1 == 0 || fam < cur.1)) {
+                        *cur = (span_len, fam, rep_cid);
+                    }
+                    found_via_pdom = true;
                 }
-                let span_len = locus
-                    .canonical_end_1based
-                    .saturating_sub(locus.canonical_start_1based)
-                    .saturating_add(1);
-                let cur = &mut best_dom[idx];
-                if span_len > cur.0 || (span_len == cur.0 && (cur.1 == 0 || fam < cur.1)) {
-                    *cur = (span_len, fam, Some(fam_cid));
+                if found_via_pdom {
+                    break;
                 }
             }
-        } else if let Some(pfam_cid) = pfam_view.cluster_id_for_seq(seed_sid) {
-            let fam = cid_to_fam
-                .get(pfam_cid.get() as usize)
-                .copied()
-                .unwrap_or(0);
-            if fam != 0 {
-                best_dom[idx] = (cand.seq_len, fam, Some(pfam_cid.get()));
+        }
+        if !found_via_pdom {
+            for &seed_sid in &seed_sids {
+                let Some(pfam_cid) = pfam_view.cluster_id_for_seq(seed_sid) else {
+                    continue;
+                };
+                let fam = cid_to_fam
+                    .get(pfam_cid.get() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if fam != 0 {
+                    let cur = &mut best_dom[idx];
+                    if cand.seq_len > cur.0
+                        || (cand.seq_len == cur.0 && (cur.1 == 0 || fam < cur.1))
+                    {
+                        *cur = (cand.seq_len, fam, Some(pfam_cid.get()));
+                    }
+                }
             }
         }
     }
@@ -1241,6 +1327,7 @@ fn enrich_sprot_active_and_binding_sites(
     let mut act_sites: Vec<u16> = Vec::new();
     let mut bind_sites: Vec<u16> = Vec::new();
     let mut dr_pfam_first: u32 = 0;
+    let mut canonical_len: u16 = 0;
     let mut annotated = 0usize;
 
     loop {
@@ -1261,6 +1348,7 @@ fn enrich_sprot_active_and_binding_sites(
                     let cand = &mut selected[idx];
                     if cand.sprot_sites.is_none() {
                         cand.sprot_sites = Some(SwissProtSiteMask {
+                            canonical_len,
                             act_site_pos0: act_sites.clone(),
                             binding_pos0: bind_sites.clone(),
                         });
@@ -1276,6 +1364,7 @@ fn enrich_sprot_active_and_binding_sites(
             act_sites.clear();
             bind_sites.clear();
             dr_pfam_first = 0;
+            canonical_len = 0;
             continue;
         }
         if let Some(ac_rest) = line.strip_prefix("AC   ") {
@@ -1304,6 +1393,11 @@ fn enrich_sprot_active_and_binding_sites(
             && let Some(fam_id) = parse_pfam_fam_id(pf_tok)
         {
             dr_pfam_first = fam_id;
+        } else if let Some(rest) = line.strip_prefix("SQ   SEQUENCE")
+            && let Some(len_tok) = rest.split_whitespace().next()
+            && let Ok(parsed) = len_tok.parse::<u16>()
+        {
+            canonical_len = parsed;
         }
     }
     Ok(annotated)

@@ -1106,8 +1106,9 @@ fn compute_pairwise_damped_mi_matrix(scratch: &mut BitmaskMiScratch) -> f64 {
         }
     }
 
-    if pair_count > 0 {
-        total_mi / (pair_count as f64)
+    let total_pairs = m.saturating_mul(m.saturating_sub(1)) / 2;
+    if pair_count > 0 && total_pairs > 0 {
+        total_mi / (total_pairs as f64)
     } else {
         0.0
     }

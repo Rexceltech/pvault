@@ -19,9 +19,9 @@ use pvault_core::biophysics::pvtopo::{
     PvTopoScratch, PvTopoWeightsView, infer_pvtopo,
 };
 use pvault_core::types::{
-    ASM_OP_BIOMT_ASSEMBLY1, CofactorClass, Construct, ConstructPos0, FrameProjection, P3dChainId,
-    RawAssemblyOp, Residue, SecondaryStructure, StructureSource, canonicalize_polymer_gap_runs,
-    classify_cofactor_hint,
+    ASM_OP_BIOMT_ASSEMBLY1, Construct, ConstructPos0, FrameProjection, P3dChainId, RawAssemblyOp,
+    RefSegmentTarget, Residue, SecondaryStructure, StructureSource, canonicalize_polymer_gap_runs,
+    translate_canonical_pos_1based_with_segments,
 };
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::format::ResolvedP3dChain;
@@ -63,9 +63,11 @@ pub struct ExtractedStructAndAux {
     pub aux_flags: AuxPresenceFlags,
 }
 
-/// Swiss-Prot reviewed functional site bitmasks aligned to the anchor sequence.
+/// Swiss-Prot reviewed functional site bitmasks in canonical `UniProt` 0-based coordinates.
 #[derive(Clone, Debug, Default)]
 pub struct SwissProtSiteMask {
+    /// Canonical full-length `UniProt` sequence length (`SQ SEQUENCE N AA`), `0` if absent.
+    pub canonical_len: u16,
     pub act_site_pos0: Vec<u16>,
     pub binding_pos0: Vec<u16>,
 }
@@ -91,11 +93,19 @@ pub struct StructAuxInputs<'a> {
     pub anchor_cid: Option<P3dChainId>,
     pub secondary_cids: &'a [P3dChainId],
     pub p3d_reader: &'a StructureVaultReader<LocalP3dMmapStorage>,
+    pub uniprot_stem: Option<&'a str>,
     pub sprot_sites: Option<&'a SwissProtSiteMask>,
+    pub sprot_canonical_seq: Option<&'a [Residue]>,
     pub coarse_tax: CoarseTaxonomy,
     pub msa_profile_f32: &'a [f32],
     pub has_msa_col: &'a [bool],
     pub pvtopo_weights: Option<&'a PvTopoWeightsView<'a>>,
+}
+
+struct AnchorChainContext {
+    chain: ResolvedP3dChain,
+    atoms: Vec<BackboneResidueAtoms>,
+    chain_to_anchor: Vec<Option<usize>>,
 }
 
 /// Extracts all 3D coordinates, secondary Kabsch-aligned experimental conformers + Cα RMSF,
@@ -114,8 +124,12 @@ pub fn extract_struct_and_aux(
         ..ExtractedStructAndAux::default()
     };
 
-    apply_sprot_site_annotations(inputs.sprot_sites, &mut out);
-    let afdb_chain_for_pvtopo = extract_anchor_3d_and_exp_aux(inputs, &mut out);
+    let anchor_ctx = extract_anchor_3d_and_exp_aux(inputs, &mut out);
+    apply_sprot_site_annotations(inputs, anchor_ctx.as_ref(), &mut out);
+
+    let afdb_chain_for_pvtopo = anchor_ctx
+        .filter(|ctx| out.modality == StructureModality::AlphaFold && ctx.chain.residues.len() == l)
+        .map(|ctx| (ctx.chain, ctx.atoms));
 
     // Aux Target 4: PVTOPO01 v2 13-state marginal posteriors.
     if let Some(weights) = inputs.pvtopo_weights {
@@ -131,23 +145,132 @@ pub fn extract_struct_and_aux(
     out
 }
 
+/// Maps canonical 0-based `UniProt` positions onto `anchor_seq` indices (`INV-VEP-PRIVILEGED-MASK-1`).
+///
+/// Uses verified correspondence only:
+/// 1. Decoded canonical Swiss-Prot sequence (`sprot_canonical_seq`) via exact identity or
+///    `FrameProjection` (`>= 70%` anchor coverage and `>= 85%` sequence identity).
+/// 2. `PV3DREF1` `chain_ref_segments` piecewise-affine translation on the 3D anchor chain.
+/// 3. Full-length un-gapped AFDB chain matching `canonical_len` starting at residue `0`.
+///
+/// Returns `None` when correspondence cannot be verified (fail-closed: `SPROT_ACTIVE_SITE` stays unset).
+fn resolve_canonical_to_anchor_map(
+    inputs: &StructAuxInputs<'_>,
+    anchor_ctx: Option<&AnchorChainContext>,
+    sp_sites: &SwissProtSiteMask,
+) -> Option<Vec<Option<usize>>> {
+    let anchor_len = inputs.anchor_seq.len();
+    if let Some(canon_seq) = inputs.sprot_canonical_seq
+        && !canon_seq.is_empty()
+        && (sp_sites.canonical_len == 0 || canon_seq.len() == usize::from(sp_sites.canonical_len))
+    {
+        if canon_seq == inputs.anchor_seq {
+            return Some((0..canon_seq.len()).map(Some).collect());
+        }
+        let proj = project_chain_to_anchor(inputs.anchor_seq, canon_seq);
+        let mut aligned = 0usize;
+        let mut identical = 0usize;
+        for (c_idx, &q_opt) in proj.iter().enumerate() {
+            if let Some(q_idx) = q_opt {
+                aligned += 1;
+                if canon_seq[c_idx] == inputs.anchor_seq[q_idx] {
+                    identical += 1;
+                }
+            }
+        }
+        if aligned * 100 >= anchor_len * 70 && aligned > 0 && identical * 100 >= aligned * 85 {
+            return Some(proj);
+        }
+    }
+
+    if let (Some(cid), Some(ctx), Some(stem)) = (inputs.anchor_cid, anchor_ctx, inputs.uniprot_stem)
+    {
+        let ref_segs = inputs.p3d_reader.chain_ref_segments(cid);
+        let gap_runs = canonicalize_polymer_gap_runs(
+            &ctx.chain.ensemble.state0.gap_runs,
+            ctx.chain.residues.len(),
+        );
+        if !ref_segs.is_empty()
+            && ref_segs
+                .iter()
+                .any(|seg| seg.ref_accession_str().eq_ignore_ascii_case(stem))
+        {
+            let max_ref1 = ref_segs
+                .iter()
+                .filter(|seg| seg.ref_accession_str().eq_ignore_ascii_case(stem))
+                .map(|seg| seg.ref_end_1based)
+                .max()
+                .unwrap_or(0);
+            let canon_len = usize::from(sp_sites.canonical_len.max(max_ref1));
+            let mut map = vec![None; canon_len];
+            let mut mapped_any = false;
+            for pos1 in 1..=u16::try_from(canon_len).unwrap_or(u16::MAX) {
+                if let Ok(atom_idx) = translate_canonical_pos_1based_with_segments(
+                    ctx.chain.span.start().get(),
+                    ctx.chain.residues.len(),
+                    &gap_runs,
+                    ref_segs,
+                    RefSegmentTarget::ExactAccession(stem),
+                    pos1,
+                ) && let Some(Some(q_idx)) = ctx.chain_to_anchor.get(atom_idx)
+                {
+                    map[usize::from(pos1 - 1)] = Some(*q_idx);
+                    mapped_any = true;
+                }
+            }
+            if mapped_any {
+                return Some(map);
+            }
+        } else if matches!(
+            ctx.chain.source,
+            StructureSource::AfdbSwissProt | StructureSource::AfdbProteome
+        ) && sp_sites.canonical_len != 0
+            && usize::from(sp_sites.canonical_len) == anchor_len
+            && ctx.chain.residues.len() == anchor_len
+            && ctx.chain.span.start().get() == 0
+            && gap_runs.is_empty()
+        {
+            return Some((0..anchor_len).map(Some).collect());
+        }
+    }
+
+    None
+}
+
 fn apply_sprot_site_annotations(
-    sprot_sites: Option<&SwissProtSiteMask>,
+    inputs: &StructAuxInputs<'_>,
+    anchor_ctx: Option<&AnchorChainContext>,
     out: &mut ExtractedStructAndAux,
 ) {
-    let Some(sp_sites) = sprot_sites else {
+    let Some(sp_sites) = inputs.sprot_sites else {
         return;
     };
+    let Some(canon_to_anchor) = resolve_canonical_to_anchor_map(inputs, anchor_ctx, sp_sites)
+    else {
+        return;
+    };
+    stamp_sprot_sites_mapped(sp_sites, &canon_to_anchor, out);
+}
+
+fn stamp_sprot_sites_mapped(
+    sp_sites: &SwissProtSiteMask,
+    canon_to_anchor: &[Option<usize>],
+    out: &mut ExtractedStructAndAux,
+) {
     out.aux_flags.insert(AuxPresenceFlags::SPROT_ACTIVE_SITE);
     let mut any_pos = false;
     for &p in &sp_sites.act_site_pos0 {
-        if let Some(slot) = out.aux_site_flags_u8.get_mut(usize::from(p)) {
+        if let Some(Some(q_idx)) = canon_to_anchor.get(usize::from(p))
+            && let Some(slot) = out.aux_site_flags_u8.get_mut(*q_idx)
+        {
             *slot |= residue_aux_bits::SPROT_ACT_SITE;
             any_pos = true;
         }
     }
     for &p in &sp_sites.binding_pos0 {
-        if let Some(slot) = out.aux_site_flags_u8.get_mut(usize::from(p)) {
+        if let Some(Some(q_idx)) = canon_to_anchor.get(usize::from(p))
+            && let Some(slot) = out.aux_site_flags_u8.get_mut(*q_idx)
+        {
             *slot |= residue_aux_bits::SPROT_BINDING;
             any_pos = true;
         }
@@ -161,7 +284,7 @@ fn apply_sprot_site_annotations(
 fn extract_anchor_3d_and_exp_aux(
     inputs: &StructAuxInputs<'_>,
     out: &mut ExtractedStructAndAux,
-) -> Option<(ResolvedP3dChain, Vec<BackboneResidueAtoms>)> {
+) -> Option<AnchorChainContext> {
     let anchor_cid = inputs.anchor_cid?;
     let chain = inputs.p3d_reader.load_chain(anchor_cid).ok()?;
     let atoms = chain
@@ -202,12 +325,12 @@ fn extract_anchor_3d_and_exp_aux(
             inputs.secondary_cids,
             out,
         );
-        None
-    } else if modality == StructureModality::AlphaFold && chain.residues.len() == l {
-        Some((chain, atoms))
-    } else {
-        None
     }
+    Some(AnchorChainContext {
+        chain,
+        atoms,
+        chain_to_anchor: map,
+    })
 }
 
 fn populate_anchor_coords_and_quality(
@@ -484,18 +607,24 @@ fn extract_biolip2_ligand_metal(
     out: &mut ExtractedStructAndAux,
 ) {
     // Experimental PDB100 chains are always evaluated for BioLiP2 contacts; mark presence flag
-    // explicitly when ligand entries exist (or for every PDB100 chain evaluated against PV3DCOF2).
+    // explicitly for every PDB100 chain evaluated against PV3DCOF2.
     out.aux_flags.insert(AuxPresenceFlags::BIOLIP2_LIGAND_METAL);
     let mut any_pos = false;
     for entry in p3d_reader.chain_ligand_entries_iter(anchor_cid) {
-        let code_str = entry.code.as_str();
-        let is_metal = entry.chemistry.is_qualifying_biological_metal()
-            || is_metal_ccd_code(code_str)
-            || matches!(
-                classify_cofactor_hint(code_str),
-                CofactorClass::ProstheticMetalOrRedox
-            );
-        let bit = if is_metal {
+        if entry.code.is_non_biological_hetatm() {
+            continue;
+        }
+        let is_porphyrin_or_cluster =
+            entry.code.is_porphyrin_heme() || entry.code.is_polynuclear_fe_s_cluster();
+        let is_simple_metal = !is_porphyrin_or_cluster
+            && (entry.code.is_non_porphyrin_metal_or_cluster()
+                || is_metal_ccd_code(entry.code.as_str()));
+        let bit = if is_porphyrin_or_cluster {
+            residue_aux_bits::BIOLIP2_METAL
+        } else if is_simple_metal {
+            if !entry.chemistry.is_qualifying_biological_metal() {
+                continue;
+            }
             residue_aux_bits::BIOLIP2_METAL
         } else {
             residue_aux_bits::BIOLIP2_LIGAND
@@ -663,7 +792,8 @@ fn append_one_secondary_conformer(
         return false;
     }
 
-    let tm = compute_kabsch_tm_score(&aligned_sec_bb, &aligned_anchor_bb);
+    // `compute_kabsch_tm_score(ref_a, target_b)` fits `(R, t)` mapping `target_b` -> `ref_a`.
+    let tm = compute_kabsch_tm_score(&aligned_anchor_bb, &aligned_sec_bb);
     let r_mat = tm.rotation.to_rotation_matrix();
     let rot_flat = [
         r_mat[0][0],
@@ -767,8 +897,8 @@ fn run_pvtopo_posteriors(
                     scratch.s3d_feat_f32[base + 2] = 1.0;
                 }
             }
-            let h_up = f32::from(hse_up.get(i).copied().unwrap_or(0));
-            scratch.s3d_feat_f32[base + 3] = (h_up / 25.0).clamp(0.0, 1.0);
+            let h_up = f32::from(hse_up.get(i).copied().unwrap_or(0).min(32));
+            scratch.s3d_feat_f32[base + 3] = h_up / 32.0;
             let p_norm = plddt
                 .and_then(|q| q.get(i).copied())
                 .map_or(0.0, |v| (f32::from(v) / 100.0).clamp(0.0, 1.0));
@@ -807,17 +937,17 @@ mod tests {
             aux_site_flags_u8: vec![0u8; 10],
             ..ExtractedStructAndAux::default()
         };
-        // Unreviewed (None) must leave SPROT_ACTIVE_SITE unset.
-        apply_sprot_site_annotations(None, &mut out);
-        assert!(!out.aux_flags.contains(AuxPresenceFlags::SPROT_ACTIVE_SITE));
-        assert!(out.aux_site_flags_u8.iter().all(|&b| b == 0));
-
-        // Reviewed entry with active site @ 2, binding @ 5 & out-of-bounds 99.
+        // Reviewed entry with active site @ canonical 12 (mapped to anchor 2) & binding @ 15 (anchor 5).
         let mask = SwissProtSiteMask {
-            act_site_pos0: vec![2],
-            binding_pos0: vec![5, 99],
+            canonical_len: 20,
+            act_site_pos0: vec![12],
+            binding_pos0: vec![15, 99],
         };
-        apply_sprot_site_annotations(Some(&mask), &mut out);
+        let mut canon_to_anchor = vec![None; 20];
+        for i in 0..10 {
+            canon_to_anchor[10 + i] = Some(i);
+        }
+        stamp_sprot_sites_mapped(&mask, &canon_to_anchor, &mut out);
         assert!(out.aux_flags.contains(AuxPresenceFlags::SPROT_ACTIVE_SITE));
         assert!(
             out.aux_flags
@@ -826,6 +956,69 @@ mod tests {
         assert_eq!(out.aux_site_flags_u8[2], residue_aux_bits::SPROT_ACT_SITE);
         assert_eq!(out.aux_site_flags_u8[5], residue_aux_bits::SPROT_BINDING);
         assert_eq!(out.aux_site_flags_u8[0], 0);
+    }
+
+    #[test]
+    fn kabsch_superposition_maps_rigidly_rotated_secondary_onto_anchor_with_zero_rmsf() {
+        let mut anchor_bb = Vec::with_capacity(20);
+        for i in 0..20 {
+            #[expect(clippy::cast_precision_loss, reason = "small test index")]
+            let t = (i as f32) * 0.9;
+            let ca = [2.3 * t.cos(), 2.3 * t.sin(), 1.5 * t];
+            anchor_bb.push(BackboneResidueAtoms {
+                n: [ca[0] - 0.5, ca[1], ca[2] - 0.5],
+                ca,
+                c: [ca[0] + 0.5, ca[1], ca[2] + 0.5],
+                o: [ca[0] + 0.5, ca[1] + 0.8, ca[2] + 0.5],
+                cb: [ca[0], ca[1] + 1.0, ca[2]],
+            });
+        }
+        let sec_bb: Vec<BackboneResidueAtoms> = anchor_bb
+            .iter()
+            .map(|b| {
+                let xform = |p: [f32; 3]| [-p[1] + 12.0, p[0] - 7.0, p[2] + 5.0];
+                BackboneResidueAtoms {
+                    n: xform(b.n),
+                    ca: xform(b.ca),
+                    c: xform(b.c),
+                    o: xform(b.o),
+                    cb: xform(b.cb),
+                }
+            })
+            .collect();
+
+        let tm = compute_kabsch_tm_score(&anchor_bb, &sec_bb);
+        let r_mat = tm.rotation.to_rotation_matrix();
+        let rot_flat = [
+            r_mat[0][0],
+            r_mat[0][1],
+            r_mat[0][2],
+            r_mat[1][0],
+            r_mat[1][1],
+            r_mat[1][2],
+            r_mat[2][0],
+            r_mat[2][1],
+            r_mat[2][2],
+        ];
+        let mask = vec![1u8; anchor_bb.len()];
+        let mut acc = ConformerRmsfAcc::from_anchor(&anchor_bb, &mask);
+        for (i, b) in sec_bb.iter().enumerate() {
+            let ca_tr = apply_se3_point(&rot_flat, &tm.translation, b.ca);
+            acc.push_ca(i, ca_tr);
+        }
+        let mut out = ExtractedStructAndAux {
+            conformer_rmsf_f16: vec![0u16; anchor_bb.len()],
+            aux_site_flags_u8: vec![0u8; anchor_bb.len()],
+            ..ExtractedStructAndAux::default()
+        };
+        acc.finalize_into(&mut out);
+        for &bits in &out.conformer_rmsf_f16 {
+            assert!(
+                f16_bits_to_f32(bits) < 1e-2,
+                "rigidly rotated conformer must superpose to ~0 RMSF, got {}",
+                f16_bits_to_f32(bits)
+            );
+        }
     }
 
     #[test]

@@ -165,7 +165,10 @@ def _verify_open_shard(
             if int(rec["apc_row_offset"]) != NO_OFFSET:
                 csr = sample.apc_mi_csr(MsaDepthTier.FULL)
                 assert csr is not None
-                assert not csr[0].flags.owndata
+                assert not csr.row_offsets.flags.owndata
+                assert not csr.edge_dst.flags.owndata
+                assert not csr.edge_val_f16.flags.owndata
+                assert csr.base_offset == int(csr.row_offsets[0])
 
     return len(shard), int(shard.total_residues)
 

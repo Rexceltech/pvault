@@ -259,8 +259,8 @@ fn run_phase_b_extraction(
             match outcome {
                 WaveItemOutcome::Ready(item) => {
                     let apc_edges = item.apc_edge_dst_u16.len() as u64;
-                    builder.push(&item)?;
-                    coverage.observe_record(&item.record, apc_edges);
+                    let pushed_rec = builder.push(&item)?;
+                    coverage.observe_record(&pushed_rec, apc_edges);
                     if builder.estimated_bytes() >= max_shard_bytes && builder.num_records() > 0 {
                         let entry = staging.stage_shard(&builder)?;
                         shard_manifests.push(entry);
@@ -483,6 +483,15 @@ fn extract_one_candidate(
         msa_scratch,
     );
 
+    // Decode canonical Swiss-Prot sequence only when reviewed FT sites are present so
+    // `struct_aux` can project canonical UniProt coordinates onto the anchor frame without bias.
+    let sprot_canon_seq = if cand.sprot_sites.is_some() {
+        cand.sprot_seq_id
+            .and_then(|sid| vaults.sprot_reader.decode_sequence(sid).ok())
+    } else {
+        None
+    };
+
     // 2. 3D coordinates, secondary conformers + RMSF, B-factors, BioAssembly 1, BioLiP2, Swiss-Prot, PVTOPO01.
     let mut s_aux = extract_struct_and_aux(
         &StructAuxInputs {
@@ -490,7 +499,9 @@ fn extract_one_candidate(
             anchor_cid: cand.anchor_cid,
             secondary_cids: &cand.secondary_cids,
             p3d_reader: &vaults.p3d_reader,
+            uniprot_stem: cand.uniprot_stem.as_deref(),
             sprot_sites: cand.sprot_sites.as_ref(),
+            sprot_canonical_seq: sprot_canon_seq.as_deref(),
             coarse_tax: cand.coarse_tax,
             msa_profile_f32: &msa.pvtopo_msa_profile_f32,
             has_msa_col: &msa.has_msa_col,

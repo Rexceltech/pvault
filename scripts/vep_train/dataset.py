@@ -37,6 +37,22 @@ from .constants import (
 
 
 @dataclass(frozen=True)
+class ApcMiCsrView:
+    """Zero-copy APC-MI CSR view with explicit `base_offset` to index `edge_dst`/`edge_val_f16`."""
+
+    row_offsets: np.ndarray
+    edge_dst: np.ndarray
+    edge_val_f16: np.ndarray
+    base_offset: int
+
+    def neighbors(self, col: int) -> tuple[np.ndarray, np.ndarray]:
+        """Returns zero-copy `(dst_u16, val_f16)` slices for anchor residue `col`."""
+        s = int(self.row_offsets[col]) - self.base_offset
+        e = int(self.row_offsets[col + 1]) - self.base_offset
+        return self.edge_dst[s:e], self.edge_val_f16[s:e]
+
+
+@dataclass(frozen=True)
 class PvvshdSampleView:
     """Zero-copy per-protein view (`owndata == False` on every numpy slice)."""
 
@@ -85,8 +101,8 @@ class PvvshdSampleView:
         base = int(rec["tier_scalar_offset"]) + dt * l_len
         return self._shard.phylo_tier_scalars_f16[base : base + l_len]
 
-    def apc_mi_csr(self, tier: MsaDepthTier | int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        """Returns zero-copy `(row_offsets[L+1], edge_dst[E], edge_val_f16[E])` for `tier`."""
+    def apc_mi_csr(self, tier: MsaDepthTier | int) -> ApcMiCsrView | None:
+        """Returns zero-copy `ApcMiCsrView` (`row_offsets[L+1]`, `edge_dst[E]`, `edge_val_f16[E]`, `base_offset`)."""
         rec = self.record
         if int(rec["apc_row_offset"]) == NO_OFFSET:
             return None
@@ -98,10 +114,11 @@ class PvvshdSampleView:
         row_offsets = self._shard.apc_mi_row_offsets_u32[r_base : r_base + l_len + 1]
         e_start = int(row_offsets[0])
         e_end = int(row_offsets[-1])
-        return (
-            row_offsets,
-            self._shard.apc_mi_edge_dst_u16[e_start:e_end],
-            self._shard.apc_mi_edge_val_f16[e_start:e_end],
+        return ApcMiCsrView(
+            row_offsets=row_offsets,
+            edge_dst=self._shard.apc_mi_edge_dst_u16[e_start:e_end],
+            edge_val_f16=self._shard.apc_mi_edge_val_f16[e_start:e_end],
+            base_offset=e_start,
         )
 
 

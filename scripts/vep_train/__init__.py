@@ -20,10 +20,17 @@ from .constants import (
     VepCorpusStratum,
     crc32c,
 )
-from .dataset import PvvshdCorpus, PvvshdSampleView, PvvshdShard, PvvshdTorchDataset
+from .dataset import (
+    ApcMiCsrView,
+    PvvshdCorpus,
+    PvvshdSampleView,
+    PvvshdShard,
+    PvvshdTorchDataset,
+)
 from .verify_shards import ShardVerificationSummary, verify_pvvshd_corpus
 
 __all__ = [
+    "ApcMiCsrView",
     "AuxPresenceFlags",
     "MsaDepthTier",
     "MsaSourceKind",

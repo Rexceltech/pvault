@@ -245,8 +245,23 @@ class TestPvvshdDatasetAndVerifier(unittest.TestCase):
                 self.assertEqual(int(shell[0].sum()), 255)
                 csr = s0.apc_mi_csr(MsaDepthTier.FULL)
                 self.assertIsNotNone(csr)
-                self.assertEqual(list(csr[1]), [15])
-                del csr, shell, s0
+                self.assertEqual(csr.base_offset, 0)
+                self.assertEqual(list(csr.edge_dst), [15])
+                nbrs0, vals0 = csr.neighbors(2)
+                self.assertEqual(list(nbrs0), [15])
+                self.assertFalse(nbrs0.flags.owndata)
+                self.assertFalse(vals0.flags.owndata)
+
+                # Verify record index > 0 where shard-global e_start > 0!
+                s1 = corpus[1]
+                self.assertEqual(s1.accession, "SYNTH_002")
+                csr1 = s1.apc_mi_csr(MsaDepthTier.FULL)
+                self.assertIsNotNone(csr1)
+                self.assertGreater(csr1.base_offset, 0)
+                nbrs1, vals1 = csr1.neighbors(2)
+                self.assertEqual(list(nbrs1), [15])
+                self.assertFalse(nbrs1.flags.owndata)
+                del nbrs1, vals1, csr1, s1, nbrs0, vals0, csr, shell, s0
 
     def test_crc32c_known_vector_and_corruption_detection(self) -> None:
         self.assertEqual(crc32c(b"123456789"), 0xE3069283)

@@ -150,8 +150,8 @@ impl PvvshdShardBuilder {
     }
 
     /// Validates tensor shapes/finiteness and appends one extracted protein record into the flat
-    /// 1D CSR arrays.
-    pub fn push(&mut self, item: &ExtractedVepItem) -> Result<()> {
+    /// 1D CSR arrays, returning the populated `RawVepRecord` with assigned offsets.
+    pub fn push(&mut self, item: &ExtractedVepItem) -> Result<RawVepRecord> {
         let l = usize::from(item.record.seq_len);
         validate_item_base_and_finiteness(item, l)?;
 
@@ -171,7 +171,7 @@ impl PvvshdShardBuilder {
         self.aux_site_flags_u8
             .extend_from_slice(&item.aux_site_flags_u8);
         self.aux_cont_f16.extend_from_slice(&item.aux_cont_f16);
-        Ok(())
+        Ok(rec)
     }
 
     fn push_3d_sections(
@@ -713,11 +713,13 @@ impl StagedVepShardSet {
                 final_manifest.display()
             )
         })?;
+        // Manifest swap is the atomic commit point: disarm RAII rollback immediately before
+        // syncing directory metadata so a post-commit sync error can never unlink live shards.
         self.tmp_manifest_path = None;
+        self.committed = true;
         sync_dir_strict(&self.out_dir)?;
 
-        // Step 3: Commit succeeded — disarm RAII rollback, prune superseded generation shards.
-        self.committed = true;
+        // Step 3: Prune superseded generation shards.
         let active_names: HashSet<&str> = manifest
             .shards
             .iter()
@@ -937,9 +939,29 @@ fn verify_one_record_tensors(
     let apc_dst: &[u16] = bytemuck::cast_slice(sec[17]);
     let pvtopo_f16: &[u16] = bytemuck::cast_slice(sec[19]);
 
+    ensure!(
+        res_off
+            .checked_add(l)
+            .is_some_and(|e| e <= aux_site_flags.len()),
+        "Staged shard {} record {r_idx} res_offset={res_off} + len={l} exceeds aux_site_flags",
+        path.display()
+    );
+
     if rec.shell_block_offset != NO_OFFSET {
         let pop_shells = rec.shell_present_mask.count_ones() as usize;
-        let base = usize::try_from(rec.shell_block_offset)? * NUM_AA_CHANNELS;
+        let base = usize::try_from(rec.shell_block_offset)?
+            .checked_mul(NUM_AA_CHANNELS)
+            .context("shell_block_offset overflow")?;
+        let total_bytes = pop_shells
+            .checked_mul(l)
+            .and_then(|v| v.checked_mul(NUM_AA_CHANNELS))
+            .context("shell block byte length overflow")?;
+        ensure!(
+            base.checked_add(total_bytes)
+                .is_some_and(|e| e <= shells_u8.len()),
+            "Staged shard {} record {r_idx} shell block out of bounds",
+            path.display()
+        );
         for blk in 0..pop_shells {
             for c in 0..l {
                 let pos = base + (blk * l + c) * NUM_AA_CHANNELS;
@@ -958,6 +980,15 @@ fn verify_one_record_tensors(
 
     if rec.msa_res_offset != NO_OFFSET {
         let m_off = usize::try_from(rec.msa_res_offset)?;
+        let m_end = m_off
+            .checked_add(l)
+            .and_then(|v| v.checked_mul(NUM_AA_CHANNELS))
+            .context("msa_res_offset overflow")?;
+        ensure!(
+            m_end <= deep_aa_f16.len(),
+            "Staged shard {} record {r_idx} deep_aa_target_f16 out of bounds",
+            path.display()
+        );
         for c in 0..l {
             if (aux_site_flags[res_off + c] & residue_aux_bits::HAS_MSA_COL) != 0 {
                 let base = (m_off + c) * NUM_AA_CHANNELS;
@@ -972,9 +1003,30 @@ fn verify_one_record_tensors(
         }
     }
 
+    verify_record_apc_and_pvtopo(path, r_idx, rec, l, apc_rows, apc_dst, pvtopo_f16)
+}
+
+fn verify_record_apc_and_pvtopo(
+    path: &Path,
+    r_idx: usize,
+    rec: &RawVepRecord,
+    l: usize,
+    apc_rows: &[u32],
+    apc_dst: &[u16],
+    pvtopo_f16: &[u16],
+) -> Result<()> {
     if rec.apc_row_offset != NO_OFFSET {
         let dt = usize::from(rec.num_distinct_tiers);
         let r_base = usize::try_from(rec.apc_row_offset)?;
+        let r_end = dt
+            .checked_mul(l + 1)
+            .and_then(|v| r_base.checked_add(v))
+            .context("apc_row_offset overflow")?;
+        ensure!(
+            r_end <= apc_rows.len(),
+            "Staged shard {} record {r_idx} apc_row_offset out of bounds",
+            path.display()
+        );
         for t in 0..dt {
             let t_off = r_base + t * (l + 1);
             for c in 0..l {
@@ -998,6 +1050,15 @@ fn verify_one_record_tensors(
 
     if rec.pvtopo_offset != NO_OFFSET {
         let p_off = usize::try_from(rec.pvtopo_offset)?;
+        let p_end = p_off
+            .checked_add(l)
+            .and_then(|v| v.checked_mul(NUM_PVTOPO_STATES))
+            .context("pvtopo_offset overflow")?;
+        ensure!(
+            p_end <= pvtopo_f16.len(),
+            "Staged shard {} record {r_idx} pvtopo_posteriors_f16 out of bounds",
+            path.display()
+        );
         for c in 0..l {
             let base = (p_off + c) * NUM_PVTOPO_STATES;
             verify_f16_prob_row(
