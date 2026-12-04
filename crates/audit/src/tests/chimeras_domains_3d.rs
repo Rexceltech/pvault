@@ -1474,6 +1474,7 @@ fn run_core_audit(
             resolved_parents: &[],
             seeded_from_parent: false,
             invalid_entry_indices: &[],
+            explicit_batch_edits: None,
         })
         .expect("audit core")
 }
@@ -4399,6 +4400,7 @@ fn run_core_audit_with_hits(
             resolved_parents: &[],
             seeded_from_parent: false,
             invalid_entry_indices: &[],
+            explicit_batch_edits: None,
         })
         .expect("core report")
 }

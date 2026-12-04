@@ -25,6 +25,7 @@ use super::msa_mi::{
 use super::parent_projection::{
     ParentCentroidProjection, ParentMediatedProjectionMode, ParentMediatedProjectionOutcome,
     ParentMediatedProjectionRequest, project_candidate_via_parent_to_centroid_pairs_into,
+    project_explicit_cand_parent_pairs_to_centroid_into,
 };
 use super::potts::{
     MAX_POTTS_ACTIVE_COLS, PottsColumnScope, PottsDirectCouplingModel, PottsDirectCouplingPair,
@@ -233,6 +234,7 @@ pub(super) struct MutatedSitesScan {
     pub(super) exact_matches: u16,
     pub(super) delta_e_indep: f32,
     pub(super) delta_e_epistatic: f32,
+    pub(super) indel_delta_e: f32,
     pub(super) ultraconserved_violations: u16,
     pub(super) worst_single: Option<ProjectedMutatedSite>,
     pub(super) worst_indel: Option<ProjectedIndelDefect>,
@@ -283,6 +285,7 @@ pub(super) struct ScratchMutationScanParams<'a> {
     pub(super) parent_at_col: Option<&'a [Option<Residue>]>,
     pub(super) indel_3d_context: Option<Indel3dContext<'a>>,
     pub(super) use_self_as_parent_ref: bool,
+    pub(super) explicit_cand_parent_pairs: Option<&'a [(u16, u16)]>,
 }
 
 /// Cohesive indel-scoring context threading construct residues, parent reference residues,
@@ -1320,19 +1323,7 @@ impl HoistedClusterEpistasisTable {
             return ConstructFitnessSummary::default();
         }
         if construct_residues == parent_residues {
-            return ConstructFitnessSummary {
-                mutated_positions: 0,
-                delta_e_indep: 0.0,
-                delta_e_epistatic: 0.0,
-                delta_e_total: 0.0,
-                effect_class: Some(MutationalEffectClass::NearlyNeutral),
-                reference_accession: None,
-                reference_pct_id: 100.0,
-                mpnn_3d_delta_e: None,
-                fitness_source: Some(FitnessSource::MsaOnly),
-                fitness_scope: None,
-                unscored_out_of_domain_positions: Vec::new(),
-            };
+            return Self::zero_mutation_msa_summary(100.0);
         }
         let pair_id =
             compute_pairwise_indel_consistent_identity(construct_residues, parent_residues);
@@ -1343,19 +1334,7 @@ impl HoistedClusterEpistasisTable {
         let min_len = construct_residues.len().min(parent_residues.len());
         if pair_id.total_mutated_positions == 0 && usize::from(pair_id.aligned_positions) == min_len
         {
-            return ConstructFitnessSummary {
-                mutated_positions: 0,
-                delta_e_indep: 0.0,
-                delta_e_epistatic: 0.0,
-                delta_e_total: 0.0,
-                effect_class: Some(MutationalEffectClass::NearlyNeutral),
-                reference_accession: None,
-                reference_pct_id,
-                mpnn_3d_delta_e: None,
-                fitness_source: Some(FitnessSource::MsaOnly),
-                fitness_scope: None,
-                unscored_out_of_domain_positions: Vec::new(),
-            };
+            return Self::zero_mutation_msa_summary(reference_pct_id);
         }
         let parent_proj = FrameProjection::<Construct, CentroidCol>::build(
             parent_residues,
@@ -1376,15 +1355,29 @@ impl HoistedClusterEpistasisTable {
                 indel_3d,
             },
         );
-        let mut_scan = self.scan_construct_mutations_with_3d(
+        let mut_proj = FrameProjection::<Construct, CentroidCol>::build(
             construct_residues,
-            DeletionFrameScope::SelfGlocal,
-            0,
-            Some(parent_at_col),
-            indel_3d,
+            &self.centroid_residues,
         );
-        let delta_e_indep = mut_scan.delta_e_indep - parent_scan.delta_e_indep;
-        let delta_e_epistatic = mut_scan.delta_e_epistatic - parent_scan.delta_e_epistatic;
+        let mut_projected =
+            extract_projected_columns_and_insertions(&mut_proj, construct_residues, c_len, 0);
+        let mut_at_col = mut_projected.residues_at_col.as_slice();
+        let mut_scan = self.collect_mutated_sites_with_context(
+            mut_at_col,
+            Some(&mut_projected.construct_pos_at_col),
+            &mut_projected.insertions,
+            IndelScanContext {
+                construct_residues,
+                parent_at_col: Some(parent_at_col),
+                scope: DeletionFrameScope::SelfGlocal,
+                deletion_policy: BatchDeletionPolicy::default(),
+                indel_3d,
+            },
+        );
+        let (parent_kept_indep, parent_kept_epi) =
+            self.kept_column_parent_msa_baseline(parent_at_col, mut_at_col, &parent_scan);
+        let delta_e_indep = mut_scan.delta_e_indep - parent_kept_indep;
+        let delta_e_epistatic = mut_scan.delta_e_epistatic - parent_kept_epi;
         let delta_e_total = delta_e_indep + delta_e_epistatic;
         ConstructFitnessSummary {
             mutated_positions: pair_id.total_mutated_positions,
@@ -1400,6 +1393,48 @@ impl HoistedClusterEpistasisTable {
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn zero_mutation_msa_summary(reference_pct_id: f32) -> ConstructFitnessSummary {
+        ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession: None,
+            reference_pct_id,
+            mpnn_3d_delta_e: None,
+            fitness_source: Some(FitnessSource::MsaOnly),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+        }
+    }
+
+    fn kept_column_parent_msa_baseline(
+        &self,
+        parent_at_col: &[Option<Residue>],
+        mut_at_col: &[Option<Residue>],
+        parent_scan: &MutatedSitesScan,
+    ) -> (f32, f32) {
+        let has_parent_deletions = parent_at_col
+            .iter()
+            .zip(mut_at_col.iter())
+            .any(|(p, q)| p.is_some() && q.is_none());
+        if !has_parent_deletions {
+            return (parent_scan.delta_e_indep, parent_scan.delta_e_epistatic);
+        }
+        let mut kept_indep = parent_scan.indel_delta_e;
+        let mut kept_epi = 0.0_f32;
+        for (col_idx, (p_opt, q_opt)) in parent_at_col.iter().zip(mut_at_col.iter()).enumerate() {
+            if let (Some(p_aa), Some(_)) = (*p_opt, *q_opt) {
+                let (pi, pe) = self.site_delta_e_parts(col_idx, p_aa);
+                kept_indep += pi;
+                kept_epi += pe;
+            }
+        }
+        (kept_indep, kept_epi)
     }
 
     fn finalize_construct_fitness_summary(scan: &MutatedSitesScan) -> ConstructFitnessSummary {
@@ -1606,6 +1641,7 @@ impl HoistedClusterEpistasisTable {
             exact_matches: exact_len,
             delta_e_indep: 0.0,
             delta_e_epistatic: 0.0,
+            indel_delta_e: 0.0,
             ultraconserved_violations: 0,
             worst_single: None,
             worst_indel: None,
@@ -1672,17 +1708,26 @@ impl HoistedClusterEpistasisTable {
         let c_len = self.centroid_residues.len();
         let mut projected_via_parent = false;
         if let Some(parent_proj) = params.parent_projection {
-            match project_candidate_via_parent_to_centroid_pairs_into(
-                ParentMediatedProjectionRequest {
-                    cand_slice: construct_residues,
-                    parent: parent_proj,
-                    mode: params.projection_mode,
-                    min_aligned_cols: params.min_aligned_cols,
-                },
-                &mut scratch.aligner,
-                &mut scratch.cand_parent_pairs_buf,
-                &mut scratch.pairs_buf,
-            ) {
+            let outcome = if let Some(explicit_pairs) = params.explicit_cand_parent_pairs {
+                project_explicit_cand_parent_pairs_to_centroid_into(
+                    parent_proj,
+                    explicit_pairs,
+                    &mut scratch.pairs_buf,
+                )
+            } else {
+                project_candidate_via_parent_to_centroid_pairs_into(
+                    ParentMediatedProjectionRequest {
+                        cand_slice: construct_residues,
+                        parent: parent_proj,
+                        mode: params.projection_mode,
+                        min_aligned_cols: params.min_aligned_cols,
+                    },
+                    &mut scratch.aligner,
+                    &mut scratch.cand_parent_pairs_buf,
+                    &mut scratch.pairs_buf,
+                )
+            };
+            match outcome {
                 ParentMediatedProjectionOutcome::ProjectedOneToOneToCentroid => {
                     Self::fill_one_to_one_at_col(
                         construct_residues,
@@ -1768,19 +1813,7 @@ impl HoistedClusterEpistasisTable {
             &self.centroid_residues,
         );
         if proj.is_exact_sequence_identity() {
-            let exact_len = u16::try_from(self.centroid_residues.len()).unwrap_or(u16::MAX);
-            return MutatedSitesScan {
-                sites: Vec::new(),
-                total_mutated_positions: 0,
-                internal_indel_positions: 0,
-                aligned_positions: exact_len,
-                exact_matches: exact_len,
-                delta_e_indep: 0.0,
-                delta_e_epistatic: 0.0,
-                ultraconserved_violations: 0,
-                worst_single: None,
-                worst_indel: None,
-            };
+            return Self::exact_identity_scan(self.centroid_residues.len());
         }
         if proj.is_one_to_one() {
             self.scan_one_to_one_substitutions(construct_residues, construct_offset_0based)
@@ -1876,6 +1909,7 @@ impl HoistedClusterEpistasisTable {
             exact_matches,
             delta_e_indep,
             delta_e_epistatic,
+            indel_delta_e: 0.0,
             ultraconserved_violations,
             worst_single,
             worst_indel: None,
@@ -1992,6 +2026,7 @@ impl HoistedClusterEpistasisTable {
             exact_matches,
             delta_e_indep,
             delta_e_epistatic,
+            indel_delta_e: 0.0,
             ultraconserved_violations,
             worst_single,
             worst_indel: None,
@@ -2090,6 +2125,7 @@ impl HoistedClusterEpistasisTable {
         scan: &mut MutatedSitesScan,
     ) {
         scan.delta_e_indep += penalty;
+        scan.indel_delta_e += penalty;
         if let Some((first, last)) = aligned_span
             && scored_start > first
             && scored_end < last
@@ -2157,6 +2193,7 @@ impl HoistedClusterEpistasisTable {
                 indel_3d: indel_ctx.indel_3d,
             });
             scan.delta_e_indep += penalty;
+            scan.indel_delta_e += penalty;
             scan.internal_indel_positions = scan
                 .internal_indel_positions
                 .saturating_add(span.inserted_len);
@@ -2702,8 +2739,8 @@ mod wave_d2_glocal_tests {
                     );
                     assert_eq!(
                         entry
-                            .epistatic_penalty
-                            .expect("epistatic_penalty")
+                            .delta_e_epistatic
+                            .expect("delta_e_epistatic")
                             .to_bits(),
                         expected_epi.to_bits()
                     );

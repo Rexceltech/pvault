@@ -339,10 +339,23 @@ pub(crate) fn pre_reduce_multidomain_cluster_plans(
 pub(crate) struct MultiDomainFitnessAccumulator {
     pub(crate) summary: ConstructFitnessSummary,
     worst_mutated_tier: Option<MutationalEffectClass>,
+    msa_total_acc: Option<f32>,
 }
 
 impl MultiDomainFitnessAccumulator {
+    #[cfg(test)]
     pub(crate) fn push(&mut self, win_fit: &ConstructFitnessSummary) {
+        let unblended_msa = (win_fit.fitness_source
+            != Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly))
+        .then_some(win_fit.delta_e_total);
+        self.push_with_msa(win_fit, unblended_msa);
+    }
+
+    pub(crate) fn push_with_msa(
+        &mut self,
+        win_fit: &ConstructFitnessSummary,
+        unblended_msa_total: Option<f32>,
+    ) {
         self.summary.mutated_positions = self
             .summary
             .mutated_positions
@@ -350,6 +363,9 @@ impl MultiDomainFitnessAccumulator {
         self.summary.delta_e_indep += win_fit.delta_e_indep;
         self.summary.delta_e_epistatic += win_fit.delta_e_epistatic;
         self.summary.delta_e_total += win_fit.delta_e_total;
+        if let Some(msa_val) = unblended_msa_total.filter(|v| v.is_finite()) {
+            self.msa_total_acc = Some(self.msa_total_acc.unwrap_or(0.0) + msa_val);
+        }
         if let Some(mpnn_val) = win_fit.mpnn_3d_delta_e {
             self.summary.mpnn_3d_delta_e =
                 Some(self.summary.mpnn_3d_delta_e.unwrap_or(0.0) + mpnn_val);
@@ -366,13 +382,21 @@ impl MultiDomainFitnessAccumulator {
         {
             self.worst_mutated_tier = Some(self.worst_mutated_tier.map_or(ec, |prev| prev.min(ec)));
         }
-        let is_mpnn_only =
-            self.summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
-        let global_tier = MutationalEffectClass::from_delta_e_and_mpnn(
-            self.summary.delta_e_total,
-            self.summary.mpnn_3d_delta_e,
-            is_mpnn_only,
-        );
+        let fitness_source = self
+            .summary
+            .fitness_source
+            .unwrap_or(pvault_core::epistasis::FitnessSource::MsaOnly);
+        let global_tier =
+            MutationalEffectClass::classify(pvault_core::epistasis::MutationalEffectClassInput {
+                composite_score: self.summary.delta_e_total,
+                msa_total_delta_e: (fitness_source
+                    != pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+                    .then_some(self.msa_total_acc)
+                    .flatten(),
+                mpnn_3d_delta_e: self.summary.mpnn_3d_delta_e,
+                fitness_source,
+                guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+            });
         self.summary.effect_class = Some(
             self.worst_mutated_tier
                 .map_or(global_tier, |worst| global_tier.min(worst)),
@@ -904,10 +928,15 @@ fn maybe_apply_msa_plus_mpnn(
     )
 }
 
+struct WindowMsaMpnnEvalOutcome {
+    summary: ConstructFitnessSummary,
+    unblended_msa_total: Option<f32>,
+}
+
 fn evaluate_window_msa_and_mpnn_fitness(
     spec: &WindowMsaMpnnEvalSpec<'_>,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> ConstructFitnessSummary {
+) -> WindowMsaMpnnEvalOutcome {
     let (parent_opt, ref_residues) = match spec.ref_mode {
         WindowFitnessRefMode::Centroid => (None, spec.hoisted.centroid_residues.as_slice()),
         WindowFitnessRefMode::Parent(parent) => (Some(parent), parent),
@@ -950,6 +979,7 @@ fn evaluate_window_msa_and_mpnn_fitness(
             )
         }
     };
+    let raw_msa_total = fit.delta_e_indep + fit.delta_e_epistatic;
     if let Some(ens) = maybe_apply_msa_plus_mpnn(
         &MsaPlusMpnnAttempt {
             table: spec.hoisted,
@@ -963,7 +993,14 @@ fn evaluate_window_msa_and_mpnn_fitness(
     ) {
         fit = ens;
     }
-    fit
+    let unblended_msa_total = (fit.fitness_source
+        != Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+        && raw_msa_total.is_finite())
+    .then_some(raw_msa_total);
+    WindowMsaMpnnEvalOutcome {
+        summary: fit,
+        unblended_msa_total,
+    }
 }
 
 fn resolve_exact_member_fitness_outcome(
@@ -1167,7 +1204,8 @@ fn evaluate_and_finalize_non_exact_single_fitness(
             mpnn_models: inp.mpnn_models,
         },
         mpnn_cache,
-    );
+    )
+    .summary;
     fit.reference_accession = pref.ref_acc;
     let scope_inp = ParentDomainScopeInput {
         mature_residues: mature.residues(),
@@ -1263,7 +1301,8 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
             mpnn_models: inp.mpnn_models,
         },
         mpnn_cache,
-    );
+    )
+    .summary;
     fit.reference_accession = Some(parent.label.clone());
     let scope_inp = ParentDomainScopeInput {
         mature_residues: mature.residues(),
@@ -1420,7 +1459,7 @@ fn accumulate_window_explicit_parent_fitness(
         aln.q_hi.saturating_add(1),
         aln.initiator_m1_exemption.is_exempt(),
     );
-    let win_fit = evaluate_window_msa_and_mpnn_fitness(
+    let win_eval = evaluate_window_msa_and_mpnn_fitness(
         &WindowMsaMpnnEvalSpec {
             hoisted: args.hoisted,
             query_residues: mature_win_sub,
@@ -1431,7 +1470,9 @@ fn accumulate_window_explicit_parent_fitness(
         },
         mpnn_cache,
     );
-    state.acc_fitness.push(&win_fit);
+    state
+        .acc_fitness
+        .push_with_msa(&win_eval.summary, win_eval.unblended_msa_total);
     let pair_id = compute_pairwise_indel_consistent_identity(mature_win_sub, parent_mature_win);
     state.parent_exact = state
         .parent_exact
@@ -1526,7 +1567,7 @@ fn process_window_mature_fitness_or_coverage(
         } else {
             None
         };
-        let win_fit = evaluate_window_msa_and_mpnn_fitness(
+        let win_eval = evaluate_window_msa_and_mpnn_fitness(
             &WindowMsaMpnnEvalSpec {
                 hoisted: args.hoisted,
                 query_residues: eval_win,
@@ -1537,7 +1578,9 @@ fn process_window_mature_fitness_or_coverage(
             },
             mpnn_cache,
         );
-        state.acc_fitness.push(&win_fit);
+        state
+            .acc_fitness
+            .push_with_msa(&win_eval.summary, win_eval.unblended_msa_total);
     }
     let (win_mat_cols, win_mat_span) = compute_mature_scored_span_and_count_with_map(
         win_cols_opt,
@@ -2054,6 +2097,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             has_explicit_reference_parent: input.query.cluster_selector.is_some(),
         };
         if stage1.domain_arch.segments().len() >= 2 && input.query.cluster_selector.is_none() {
+            let is_empty_where = input
+                .query
+                .candidate_seqs
+                .is_some_and(roaring::RoaringBitmap::is_empty);
+            if !is_empty_where
+                && let Some(primary_cid) = stage1.domain_arch.primary_cluster_id()
+                && stage1.domain_arch.segments().iter().all(|seg| {
+                    crate::chain_eval::biology::ClusterEvolutionaryProvenance::classify_primary_with_homologous_hits(
+                        self.reader(),
+                        seg.hit.cluster_id,
+                        input.cluster_hits,
+                    ) == crate::chain_eval::biology::ClusterEvolutionaryProvenance::SyntheticOrEngineered
+                })
+            {
+                return self.build_synthetic_cluster_stage2(
+                    &ctx,
+                    stage1_meta,
+                    primary_cid,
+                    self.mpnn_models(),
+                    mpnn_cache,
+                );
+            }
             let mature_len = target_core.map_or(0, TargetCoreView::len);
             // `INV-W3B-SINGLE-CLUSTER-MULTIDOMAIN-3`: natural multi-domain proteins whose full
             // sequence matches an in-cluster parent inside a `>= 75%`-covering centroid cluster
@@ -2519,6 +2584,123 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         })
     }
 
+    fn build_synthetic_cluster_stage2(
+        self,
+        ctx: &Stage2WindowCtx<'_>,
+        stage1_meta: Stage1ClusterMetadata,
+        primary_cid: ClusterId,
+        mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
+        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    ) -> ChainHomologyStage2 {
+        let input = ctx.input;
+        let cluster_homologs = self
+            .reader()
+            .index_view()
+            .cluster_seq_id_range(primary_cid)
+            .len();
+        let aligned_pct_id = input
+            .cluster_hits
+            .iter()
+            .find(|h| h.cluster_id == primary_cid)
+            .map_or(100.0, |h| f32::from(h.pct_id_to_query));
+        let clade_outcome = CladeEvalOutcome::ShallowClade {
+            cluster_homologs,
+            neff: 1.0,
+            aligned_pct_id,
+            reason: ShallowCladeReason::SyntheticOrEngineeredCluster,
+        };
+        let raw_fitness = FitnessEvalOutcome::AbstainedShallowClade {
+            neff: 1.0,
+            aligned_pct_id,
+            reason: ShallowCladeReason::SyntheticOrEngineeredCluster,
+        };
+        let fitness_outcome = apply_mpnn_3d_fallback(
+            raw_fitness,
+            false,
+            false,
+            &Mpnn3dFallbackArgs {
+                target_core: ctx.target_core,
+                p3d_opt: input.spine.pre_resolved_3d.as_deref(),
+                mpnn_models,
+                explicit_parent: input.explicit_parent,
+            },
+            mpnn_cache,
+        );
+        ChainHomologyStage2 {
+            anchor: ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
+                annotations: stage1_meta.annotations,
+                raw_cofactor_hints: stage1_meta.raw_cofactor_hints,
+                clade_outcome,
+                clade_profile: None,
+                aligned_query_cols: None,
+                hoisted_tuple: None,
+                is_explicitly_anchored: is_explicitly_anchored_input(input),
+            }),
+            fitness_outcome,
+            domain_evo_cache: Vec::new(),
+        }
+    }
+
+    fn synthetic_primary_cluster_short_circuit(
+        self,
+        is_empty_where: bool,
+        ctx: &Stage2WindowCtx<'_>,
+    ) -> Option<ClusterId> {
+        if is_empty_where {
+            return None;
+        }
+        let primary_cid = ctx.stage1.domain_arch.primary_cluster_id()?;
+        let prov =
+            crate::chain_eval::biology::ClusterEvolutionaryProvenance::classify_primary_with_homologous_hits(
+                self.reader(),
+                primary_cid,
+                ctx.input.cluster_hits,
+            );
+        (prov == crate::chain_eval::biology::ClusterEvolutionaryProvenance::SyntheticOrEngineered)
+            .then_some(primary_cid)
+    }
+
+    fn load_single_primary_cluster_epistasis(
+        self,
+        ctx: &Stage2WindowCtx<'_>,
+        stage1_meta: &Stage1ClusterMetadata,
+        pre_resolved_parent: Option<ClusterParentMatch>,
+    ) -> Option<(
+        ClusterId,
+        CladeConservationProfile,
+        HoistedClusterEpistasisTable,
+        Option<ClusterParentMatch>,
+    )> {
+        let input = ctx.input;
+        let query = input.query;
+        let cid = ctx.stage1.domain_arch.primary_cluster_id()?;
+        let parent_match = pre_resolved_parent.or_else(|| {
+            self.resolve_primary_cluster_parent_match(ctx, stage1_meta, cid)
+                .map(|(pm, _)| pm)
+        });
+        let pinned_seq_id = self.resolve_single_cluster_pinned_seq_id(
+            input,
+            stage1_meta,
+            cid,
+            parent_match.as_ref(),
+        );
+        self.build_hoisted_epistasis_table_with_options(
+            cid,
+            HoistedEpistasisBuildOptions {
+                filtered_seqs: query.candidate_seqs,
+                pinned_seq_id,
+                max_active_cols: query.max_active_cols.clamp(2, 64),
+                top_k: query.top_k.clamp(1, 32),
+                precomputed_3d: input.spine.pre_resolved_3d.as_deref(),
+                potts_policy: initial_potts_solve_policy(query, true),
+                pass2_policy: initial_primary_pool_pass2_policy(query, input.explicit_parent),
+                precomputed_primary_hits: self.build_precomputed_primary_hits(input),
+            },
+        )
+        .ok()
+        .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted, parent_match))
+    }
+
     fn evaluate_single_or_orphan_homology_stage2(
         self,
         ctx: &Stage2WindowCtx<'_>,
@@ -2527,46 +2709,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
-        let query = input.query;
-        let pre_resolved_3d = input.spine.pre_resolved_3d.as_deref();
         let mpnn_models = self.mpnn_models();
-        let is_empty_where = query
+        let is_empty_where = input
+            .query
             .candidate_seqs
             .is_some_and(roaring::RoaringBitmap::is_empty);
-        let potts_policy = initial_potts_solve_policy(query, true);
-        let pass2_policy = initial_primary_pool_pass2_policy(query, input.explicit_parent);
-        let precomputed_primary_hits = self.build_precomputed_primary_hits(input);
-        let loaded = ctx.stage1.domain_arch.primary_cluster_id().and_then(|cid| {
-            // Resolve parent BEFORE building the hoisted MSA table (`INV-W3B-MSA-PINNED-SEQID-5`)
-            // so blind-header mutants deterministically pin their resolved parent `SeqId` inside
-            // the 1,024-row `SampledRowBitmask`/Potts/GEMME slice without duplicate parent scans.
-            let parent_match = pre_resolved_parent.or_else(|| {
-                self.resolve_primary_cluster_parent_match(ctx, &stage1_meta, cid)
-                    .map(|(pm, _)| pm)
-            });
-            let pinned_seq_id = self.resolve_single_cluster_pinned_seq_id(
-                input,
-                &stage1_meta,
-                cid,
-                parent_match.as_ref(),
+        if let Some(primary_cid) = self.synthetic_primary_cluster_short_circuit(is_empty_where, ctx)
+        {
+            return self.build_synthetic_cluster_stage2(
+                ctx,
+                stage1_meta,
+                primary_cid,
+                mpnn_models,
+                mpnn_cache,
             );
-            self.build_hoisted_epistasis_table_with_options(
-                cid,
-                HoistedEpistasisBuildOptions {
-                    filtered_seqs: query.candidate_seqs,
-                    pinned_seq_id,
-                    max_active_cols: query.max_active_cols.clamp(2, 64),
-                    top_k: query.top_k.clamp(1, 32),
-                    precomputed_3d: pre_resolved_3d,
-                    potts_policy,
-                    pass2_policy,
-                    precomputed_primary_hits,
-                },
-            )
-            .ok()
-            .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted, parent_match))
-        });
-        let Some((cid, clade_profile, hoisted, parent_opt)) = loaded else {
+        }
+        let Some((cid, clade_profile, hoisted, parent_opt)) =
+            self.load_single_primary_cluster_epistasis(ctx, &stage1_meta, pre_resolved_parent)
+        else {
             return Self::build_no_cluster_stage2(
                 ctx,
                 stage1_meta,

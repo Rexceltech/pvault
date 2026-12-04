@@ -273,8 +273,10 @@ pub use self::mpnn_ensemble::{
 };
 pub use self::msa_mi::*;
 pub use self::mutation_spec::{
-    MAX_MUTATION_LABEL_BYTES, MutationEditOp, MutationSpecError, ParsedMutationSpec,
-    apply_mutation_edits, materialize_mutation_specs, parse_mutation_spec,
+    ExplicitParentEditAlignment, MAX_MUTATION_LABEL_BYTES, MaterializedMutationBatch,
+    MutationEditOp, MutationSpecError, ParsedMutationSpec, RebasedExplicitCandWindow,
+    apply_mutation_edits, materialize_mutation_specs, materialize_mutation_specs_with_edits,
+    parse_mutation_spec,
 };
 pub use self::parent_projection::*;
 pub use self::parsers::*;
@@ -298,3 +300,5 @@ mod proptest_indel_and_wire;
 mod proptest_mutation_spec;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_variant_epistasis;

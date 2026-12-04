@@ -2268,7 +2268,7 @@ mod tests {
                 "mutation_code": format!("A{pos}V"),
                 "composite_score": 2.5 - (idx as f64) * 0.01,
                 "msa_delta_e": 1.2,
-                "epistatic_penalty": 0.3,
+                "delta_e_epistatic": 0.3,
                 "mpnn_3d_delta_e": 1.0,
                 "ultraconserved": false
             }));

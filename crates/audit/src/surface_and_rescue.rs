@@ -2148,12 +2148,105 @@ fn apply_1d_topology_and_disulfide_flags(
 /// Kabsch–Sander DSSP, vetted `PV3DCOF2` `cof:<CCD>`, `PV3DASM2` `iface:<partner>@<d:.1>A`,
 /// disulfides, verified metal ligands, and Stage-1 `TM`/`SP`/`idr`).
 struct SiteTrackInputs<'a> {
-    construct_len: usize,
+    construct_residues: &'a [Residue],
     topology_spans: &'a [TopologySpanDto],
+    labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     domains: &'a [ProjectedDomain3d],
     verified_3d_cofactors: &'a [CofactorCode],
     disulfide_bonded_cys_1based: &'a [ConstructPos1],
     metal_coordinated_residues_1based: &'a [ConstructPos1],
+}
+
+fn is_gfp_chromophore_family_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("PF01353")
+        || trimmed.eq_ignore_ascii_case("GFP")
+        || trimmed.to_ascii_lowercase().contains("pf01353")
+}
+
+/// Detects runtime experimental 3-residue covalent chromophore backbone gaps (`[STG]YG` dropped
+/// as `CRO` in PDB coordinates) corroborated by `PF01353`/GFP family identity or GFP-like
+/// $\beta$-barrel DSSP fold (`modeled_len >= 150`, $\beta$-sheet fraction `>= 0.35`) and sets
+/// [`Site1dFlags::COVALENT_PTM_CHROMOPHORE`] on the 3 gap positions (`INV-5`, `Gap 2.2`).
+pub(crate) fn apply_covalent_ptm_chromophore_gap_flags(
+    dom: &ProjectedDomain3d,
+    construct_residues: &[Residue],
+    labeled_domains: &[crate::linkers_orthologs::LabeledDomainSpan],
+    track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
+) {
+    use pvault_core::epistasis::Site1dFlags;
+    use pvault_core::types::{SecondaryStructure, StructureSource};
+
+    if !dom
+        .template
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental)
+    {
+        return;
+    }
+    let has_gfp_family = labeled_domains.iter().any(|ld| {
+        ld.family_name
+            .as_deref()
+            .is_some_and(is_gfp_chromophore_family_label)
+    });
+    if !has_gfp_family {
+        let states = &dom.template.dssp().states;
+        let modeled_len = states.len();
+        let sheet_count = states
+            .iter()
+            .filter(|&&ss| ss == SecondaryStructure::Sheet)
+            .count();
+        if modeled_len < 150 || sheet_count.saturating_mul(100) < modeled_len.saturating_mul(35) {
+            return;
+        }
+    }
+    let construct_len = construct_residues.len().min(track.entries.len());
+    for seg in dom.residue_map.segments() {
+        if seg.len < 5 {
+            continue;
+        }
+        for offset in 1..seg.len.saturating_sub(3) {
+            let local_q = seg.local_start0 + offset;
+            let c_q = seg.construct_start0 + offset;
+            if c_q + 3 >= construct_len {
+                break;
+            }
+            let is_exact_3aa_gap = dom
+                .projection
+                .construct_to_atom_usize(local_q - 1)
+                .is_some()
+                && dom.projection.construct_to_atom_usize(local_q).is_none()
+                && dom
+                    .projection
+                    .construct_to_atom_usize(local_q + 1)
+                    .is_none()
+                && dom
+                    .projection
+                    .construct_to_atom_usize(local_q + 2)
+                    .is_none()
+                && dom
+                    .projection
+                    .construct_to_atom_usize(local_q + 3)
+                    .is_some();
+            if !is_exact_3aa_gap {
+                continue;
+            }
+            if matches!(
+                construct_residues[c_q],
+                Residue::S | Residue::T | Residue::G
+            ) && construct_residues[c_q + 1] == Residue::Y
+                && construct_residues[c_q + 2] == Residue::G
+            {
+                for k in 0..3 {
+                    track.entries[c_q + k]
+                        .flags
+                        .set(Site1dFlags::COVALENT_PTM_CHROMOPHORE);
+                }
+            }
+        }
+    }
 }
 
 fn build_per_residue_3d_site_track<S: VaultStorage>(
@@ -2166,7 +2259,7 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
     };
     use pvault_core::types::LigandSiteRankKey;
 
-    let construct_len = inp.construct_len;
+    let construct_len = inp.construct_residues.len();
     let domains = inp.domains;
     let verified_3d_cofactors = inp.verified_3d_cofactors;
     let mut track = PerResidue3dSiteTrack::empty(construct_len);
@@ -2214,6 +2307,13 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
                 }
             }
         }
+
+        apply_covalent_ptm_chromophore_gap_flags(
+            dom,
+            inp.construct_residues,
+            inp.labeled_domains,
+            &mut track,
+        );
 
         if let Some(reader) = p3d_reader {
             apply_vetted_cofactor_pocket_tags(
@@ -2388,8 +2488,9 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         build_per_residue_3d_site_track(
             p3d_reader,
             &SiteTrackInputs {
-                construct_len,
+                construct_residues: inp.construct_slice.residues(),
                 topology_spans: inp.topology_spans,
+                labeled_domains: inp.labeled_domains,
                 domains: &domains,
                 verified_3d_cofactors: &acc.verified_3d_cofactors,
                 disulfide_bonded_cys_1based: &acc.disulfide_bonded_cys_1based,

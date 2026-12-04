@@ -221,16 +221,20 @@ impl BatchMultiMutantMode {
 }
 
 /// 3D `ProteinMPNN` backbone coverage status on an individual batch leaderboard entry
-/// (`INV-TRUST-BATCH-UNMODELED-3D-1`, `1 byte`, non-zero niche).
+/// (`INV-TRUST-BATCH-UNMODELED-3D-1`, `Gap 2.2`, `1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BatchMpnn3dStatus {
-    /// At least one mutated site lies on an unmodeled 3D backbone gap (e.g., missing crystal loop
-    /// or `HETATM` modified chromophore such as `CRO` in `avGFP`), so 3D `ProteinMPNN` abstained
-    /// at the positions listed in `unmodeled_3d_sites`.
+    /// At least one mutated site lies on a general unmodeled 3D backbone gap (e.g., missing
+    /// crystal loop or unmodeled terminal tail), so 3D `ProteinMPNN` abstained at the positions
+    /// listed in `unmodeled_3d_sites`.
     UnmodeledBackboneGap = 1,
+    /// At least one mutated site hits a covalent post-translational modification / chromophore
+    /// backbone gap (e.g., GFP-family `[STG]YG` triad cyclized into `HETATM CRO`), where rigid
+    /// canonical-residue 3D scoring cannot model covalent chemistry.
+    CovalentPtmGap = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<BatchMpnn3dStatus>() == 1);
@@ -243,6 +247,7 @@ impl BatchMpnn3dStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UnmodeledBackboneGap => "unmodeled_backbone_gap",
+            Self::CovalentPtmGap => "covalent_ptm_gap",
         }
     }
 }
@@ -406,6 +411,7 @@ impl Site1dFlags {
     pub const SP: Self = Self(1 << 2);
     pub const IDR: Self = Self(1 << 3);
     pub const METAL_LIGAND: Self = Self(1 << 4);
+    pub const COVALENT_PTM_CHROMOPHORE: Self = Self(1 << 5);
 
     #[inline]
     pub fn set(&mut self, bit: Self) {
@@ -502,6 +508,10 @@ impl Residue3dSiteEntry {
         if self.flags.contains(Site1dFlags::METAL_LIGAND) {
             push_sep(out);
             out.push_str("metal");
+        }
+        if self.flags.contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE) {
+            push_sep(out);
+            out.push_str("ptm:chromophore");
         }
         if self.flags.contains(Site1dFlags::TM) {
             push_sep(out);
@@ -700,6 +710,34 @@ pub(super) fn format_bounded_site_context_aligned(
     }
 }
 
+/// Returns `true` iff any substitution or deletion in `events` touches a site carrying `flag` in
+/// `track`. Insertions adjacent to a site do not trigger the flag. Fails closed (`false`) on any
+/// frame length mismatch.
+#[must_use]
+pub(super) fn events_hit_site_flag_aligned(
+    track: &PerResidue3dSiteTrack,
+    events: &[ConstructMutationEvent],
+    parent_raw_len: usize,
+    cargo_offset0: usize,
+    cargo_len: usize,
+    flag: Site1dFlags,
+) -> bool {
+    let offset0 = if track.entries.len() == parent_raw_len {
+        0
+    } else if cargo_offset0 > 0 && track.entries.len() == cargo_len {
+        cargo_offset0
+    } else {
+        return false;
+    };
+    events.iter().any(|&ev| match ev {
+        ConstructMutationEvent::Sub { .. } | ConstructMutationEvent::DelSpan { .. } => {
+            lookup_event_site_entry(track, ev, offset0)
+                .is_some_and(|entry| entry.flags.contains(flag))
+        }
+        ConstructMutationEvent::InsJunction { .. } => false,
+    })
+}
+
 /// Returns `true` iff any substitution or deletion in `events` mutates away or deletes a verified
 /// 3D disulfide-bonded cysteine (`Site1dFlags::DISULFIDE`) in `track`
 /// (`INV-TRUST-DISULFIDE-LOCK-1`). Insertions adjacent to a disulfide cysteine do not break it.
@@ -712,20 +750,14 @@ pub(super) fn events_break_3d_disulfide_aligned(
     cargo_offset0: usize,
     cargo_len: usize,
 ) -> bool {
-    let offset0 = if track.entries.len() == parent_raw_len {
-        0
-    } else if cargo_offset0 > 0 && track.entries.len() == cargo_len {
-        cargo_offset0
-    } else {
-        return false;
-    };
-    events.iter().any(|&ev| match ev {
-        ConstructMutationEvent::Sub { .. } | ConstructMutationEvent::DelSpan { .. } => {
-            lookup_event_site_entry(track, ev, offset0)
-                .is_some_and(|entry| entry.flags.contains(Site1dFlags::DISULFIDE))
-        }
-        ConstructMutationEvent::InsJunction { .. } => false,
-    })
+    events_hit_site_flag_aligned(
+        track,
+        events,
+        parent_raw_len,
+        cargo_offset0,
+        cargo_len,
+        Site1dFlags::DISULFIDE,
+    )
 }
 
 fn lookup_event_site_entry(

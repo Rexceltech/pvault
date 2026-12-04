@@ -559,6 +559,7 @@ pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) site_track: Option<&'a PerResidue3dSiteTrack>,
     pub(crate) invalid_entry_indices: &'a [usize],
     pub(crate) explicit_pin_mismatch: Option<&'a crate::search_seed::ExplicitClusterPinMismatch>,
+    pub(crate) explicit_edits: Option<&'a [pvault_core::epistasis::ExplicitParentEditAlignment]>,
 }
 
 fn peel_large_n_fusion_tag_hit(
@@ -2662,6 +2663,38 @@ fn build_batch_dms_skipped_outcomes(
     outcomes
 }
 
+fn evaluate_optional_hoisted_batch(
+    h_table: &HoistedClusterEpistasisTable,
+    residues: BatchDmsResidues<'_>,
+    query: &ConstructAuditQuery<'_>,
+    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'_>>,
+    indel_3d_ctx: Option<pvault_core::epistasis::Indel3dContext<'_>>,
+) -> anyhow::Result<(
+    Option<BatchLeaderboardMeta>,
+    Option<Vec<ConstructBatchRankEntry>>,
+)> {
+    let Some(seqs) = query.batch_construct_seqs.filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    let anchor_origin = BatchParentAnchorOrigin::from_query(query);
+    let pairwise_epistasis = if query.include_epistasis {
+        pvault_core::epistasis::BatchPairwiseEpistasisMode::PottsPairwise
+    } else {
+        pvault_core::epistasis::BatchPairwiseEpistasisMode::Disabled
+    };
+    let batch_opts = build_batch_eval_options(
+        h_table,
+        residues,
+        anchor_origin,
+        pairwise_epistasis,
+        mpnn_ctx,
+        indel_3d_ctx,
+    );
+    let BatchEvalResult { meta, entries } =
+        h_table.evaluate_construct_batch_with_options(seqs, batch_opts)?;
+    Ok((Some(meta), Some(entries)))
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn evaluate_optional_batch_and_dms_with_cofactor_locks(
         residues: BatchDmsResidues<'_>,
@@ -2731,27 +2764,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .map(mpnn::PreparedIndel3dBundle::as_context)
             });
 
-        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3 & RW-3 & INV-INDEL-3D-PHYSICS-1 & RM-171
-        // & NEW-02: pass `ForcedVariantParent` whenever the caller explicitly supplied `parent`
-        // (or `mutations`), keeping large engineered deletions in `BatchRankingMode::ParentAnchored`,
-        // while retaining `ContextualParent` for unanchored primary+batch panels so divergent
-        // ortholog batches still downgrade cleanly to `DivergentOrtholog`.
-        let anchor_origin = BatchParentAnchorOrigin::from_query(query);
-        let (batch_leaderboard_meta, batch_leaderboard) = match query.batch_construct_seqs {
-            Some(seqs) if !seqs.is_empty() => {
-                let batch_opts = build_batch_eval_options(
-                    h_table,
-                    residues,
-                    anchor_origin,
-                    mpnn_ctx,
-                    indel_3d_ctx,
-                );
-                let BatchEvalResult { meta, entries } =
-                    h_table.evaluate_construct_batch_with_options(seqs, batch_opts)?;
-                (Some(meta), Some(entries))
-            }
-            _ => (None, None),
-        };
+        let (batch_leaderboard_meta, batch_leaderboard) =
+            evaluate_optional_hoisted_batch(h_table, residues, query, mpnn_ctx, indel_3d_ctx)?;
         // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `run_windowed_dms_in_frame` aligns strictly
         // the tag-masked mature cargo slice against the centroid while accepting and reporting
         // coordinates in the submitted expressed-construct frame (`1..=L_exp`), recording
@@ -2939,6 +2953,7 @@ fn build_batch_eval_options<'a>(
     h_table: &HoistedClusterEpistasisTable,
     residues: BatchDmsResidues<'a>,
     anchor_origin: BatchParentAnchorOrigin,
+    pairwise_epistasis: pvault_core::epistasis::BatchPairwiseEpistasisMode,
     mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
     indel_3d_ctx: Option<pvault_core::epistasis::Indel3dContext<'a>>,
 ) -> BatchEvalOptions<'a> {
@@ -2963,6 +2978,8 @@ fn build_batch_eval_options<'a>(
                 site_track: residues.site_track,
                 expressed_parent_residues: residues.expressed_batch_ref,
                 invalid_entry_indices: residues.invalid_entry_indices,
+                pairwise_epistasis,
+                explicit_edits: residues.explicit_edits,
             }
         }
         None => BatchEvalOptions {
@@ -2971,6 +2988,8 @@ fn build_batch_eval_options<'a>(
             site_track: residues.site_track,
             expressed_parent_residues: residues.expressed_batch_ref,
             invalid_entry_indices: residues.invalid_entry_indices,
+            pairwise_epistasis,
+            explicit_edits: residues.explicit_edits,
             ..BatchEvalOptions::default()
         },
     }
@@ -3020,6 +3039,7 @@ fn eval_orphan_mpnn_batch_leaderboard(
                     .then_some(cofactor_blind_mask),
                 redox_regime: pvault_core::epistasis::CompartmentRedoxRegime::ReducingCytosol,
             },
+            explicit_edits: residues.explicit_edits,
         },
     )?;
     res.meta.mpnn_model = Some(mpnn_model.to_owned());

@@ -177,6 +177,9 @@ pub(crate) enum ShallowCladeReason {
     /// Low-identity twilight-zone hit (`aligned_pct_id < 40.0%`; Rost 1999 / Sander & Schneider 1991)
     /// lacking uniform deep clade support (`aligned_neff < 5.0 || aligned_homologs < 5`).
     TwilightZoneShallowClade = 1,
+    /// Engineered / synthetic construct cluster (`TaxId 32630`/`32644`/`28384` or `.pvtax`
+    /// synthetic descendants) lacking natural homologous clades (`INV-4`, `Gap 2.5`).
+    SyntheticOrEngineeredCluster = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<ShallowCladeReason>() == 1);

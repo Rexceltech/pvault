@@ -9,6 +9,7 @@ mod scope_cut_invariants;
 mod surface_cys_cofactors;
 mod tags_cleavage_degron;
 mod topology_crop_idr;
+mod variant_epistasis_honesty;
 
 use crate::diagnostics::CheckEmission;
 use crate::{

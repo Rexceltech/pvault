@@ -3,6 +3,7 @@
 
 use super::evaluator::HoistedClusterEpistasisTable;
 use super::mpnn_ensemble::{BatchMpnnContext, MpnnRelativeDdg, mpnn_relative_ddg};
+use super::mutation_spec::ExplicitParentEditAlignment;
 use super::site_context::ConstructMutationEvent;
 use super::types::TerminalCassetteStripResult;
 use crate::types::{Construct, ConstructPos1, FrameProjection, Residue};
@@ -95,6 +96,7 @@ pub(super) struct CandFrameSlices<'a> {
     pub(super) stripped_c: bool,
     pub(super) scan_indel_penalty: Option<f32>,
     pub(super) rel_msa_indep_delta: f32,
+    pub(super) explicit_alignment: Option<&'a ExplicitParentEditAlignment>,
 }
 
 /// Exact construct-frame mutation breakdown returned by [`analyze_parent_anchored_construct_diff`].
@@ -1168,9 +1170,115 @@ pub(super) fn partition_cand_relative_to_parent_cassettes<'a>(
     }
 }
 
+fn analyze_explicit_parent_edit_diff(
+    table: &HoistedClusterEpistasisTable,
+    cand: CandFrameSlices<'_>,
+    frame: &ParentConstructFrame<'_>,
+    edit_align: &ExplicitParentEditAlignment,
+    mpnn_context: Option<BatchMpnnContext<'_>>,
+) -> ConstructDiffOutcome {
+    let rel_indel_hint = (cand.rel_msa_indep_delta.is_finite() && cand.rel_msa_indep_delta < -1e-4)
+        .then_some(cand.rel_msa_indep_delta)
+        .or(cand.scan_indel_penalty);
+    let mut acc = DiffAccumulator::default();
+    let mut prev: Option<(usize, usize)> = None;
+    let mut extrema = AlignedExtrema {
+        first_r: None,
+        last_r: None,
+        first_q: None,
+        last_q: None,
+    };
+
+    for &(q_u16, r_u16) in &edit_align.cand_to_parent_pairs {
+        let q_idx = usize::from(q_u16);
+        let r_idx = usize::from(r_u16);
+        let (Some(&cand_aa), Some(&ref_aa)) = (cand.raw.get(q_idx), frame.raw.get(r_idx)) else {
+            continue;
+        };
+        extrema.first_r.get_or_insert(r_idx);
+        extrema.last_r = Some(r_idx);
+        extrema.first_q.get_or_insert(q_idx);
+        extrema.last_q = Some(q_idx);
+
+        if let Some((prev_q, prev_r)) = prev {
+            if r_idx > prev_r + 1 {
+                let after1 = u16::try_from(prev_q + 1).ok();
+                let before1 = u16::try_from(q_idx + 1).ok();
+                acc.record_deletion_span(
+                    frame,
+                    (prev_r + 1)..r_idx,
+                    (after1, before1),
+                    rel_indel_hint,
+                    mpnn_context,
+                );
+            }
+            if q_idx > prev_q + 1 {
+                let q_after1 = u16::try_from(prev_q + 1).unwrap_or(u16::MAX);
+                acc.record_insertion_span(
+                    frame,
+                    InsDiffSite {
+                        left_r: prev_r,
+                        right_r: r_idx,
+                        q_after1,
+                        inserted_len: q_idx - (prev_q + 1),
+                    },
+                    rel_indel_hint,
+                );
+            }
+        }
+        prev = Some((q_idx, r_idx));
+        if cand_aa != ref_aa {
+            acc.record_substitution(
+                table,
+                frame,
+                SubDiffSite {
+                    r_idx,
+                    q_pos1_disp: q_idx + 1,
+                    ref_aa,
+                    cand_aa,
+                },
+                mpnn_context,
+            );
+        }
+    }
+
+    if let Some(f_r) = extrema.first_r
+        && f_r > 0
+    {
+        let before1 = extrema.first_q.and_then(|fq| u16::try_from(fq + 1).ok());
+        acc.record_deletion_span(frame, 0..f_r, (None, before1), rel_indel_hint, mpnn_context);
+    }
+    if let Some(l_r) = extrema.last_r
+        && l_r + 1 < frame.raw.len()
+    {
+        let after1 = extrema.last_q.and_then(|lq| u16::try_from(lq + 1).ok());
+        acc.record_deletion_span(
+            frame,
+            (l_r + 1)..frame.raw.len(),
+            (after1, None),
+            rel_indel_hint,
+            mpnn_context,
+        );
+    }
+    if let Some(f_q) = extrema.first_q
+        && f_q > 0
+    {
+        let after_pos1 = u16::try_from(extrema.first_r.unwrap_or(0)).unwrap_or(0);
+        acc.record_terminal_insertion(after_pos1, f_q);
+    }
+    if let Some(l_q) = extrema.last_q
+        && l_q + 1 < cand.raw.len()
+    {
+        let end_r1 = extrema.last_r.unwrap_or(frame.raw.len().saturating_sub(1)) + 1;
+        let after_pos1 = u16::try_from(end_r1).unwrap_or(u16::MAX);
+        acc.record_terminal_insertion(after_pos1, cand.raw.len() - (l_q + 1));
+    }
+    acc.into_outcome()
+}
+
 /// Computes exact construct-frame differences, 3D-only overhang contributions, unscored position
 /// accounting, and construct-frame `top_defect` / `events` between a candidate and its
-/// `ParentAnchored` parent (`INV-AUDIT-STAGE-SSOT-3`, `INV-AUDIT-ADT-TRUST-5`).
+/// `ParentAnchored` parent (`INV-AUDIT-STAGE-SSOT-3`, `INV-AUDIT-ADT-TRUST-5`, `Bug 1.6`).
 pub(super) fn analyze_parent_anchored_construct_diff(
     table: &HoistedClusterEpistasisTable,
     cand: CandFrameSlices<'_>,
@@ -1182,6 +1290,11 @@ pub(super) fn analyze_parent_anchored_construct_diff(
             top_defect: Some("WT".to_owned()),
             ..ConstructDiffOutcome::default()
         };
+    }
+    if let Some(edit_align) = cand.explicit_alignment
+        && edit_align.matches_lengths(frame.raw.len(), cand.raw.len())
+    {
+        return analyze_explicit_parent_edit_diff(table, cand, frame, edit_align, mpnn_context);
     }
 
     let partitioned = partition_cand_relative_to_parent_cassettes(

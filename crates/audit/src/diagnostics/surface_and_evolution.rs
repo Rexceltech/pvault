@@ -605,6 +605,9 @@ fn append_shallow_clade_fitness_skipped(
         ShallowCladeReason::TwilightZoneShallowClade => format!(
             "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {CLADE_MIN_NEFF:.1})."
         ),
+        ShallowCladeReason::SyntheticOrEngineeredCluster => {
+            "Mutational ΔE evolutionary MSA scoring abstained: matched cluster consists predominantly of synthetic/engineered constructs lacking natural evolutionary clade diversity; routing to 3D ProteinMPNN scoring where available.".to_owned()
+        }
     };
     out.emit_skipped_chain(
         chain.chain_id,

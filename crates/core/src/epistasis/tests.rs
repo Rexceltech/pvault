@@ -1330,7 +1330,7 @@ fn test_wave3a_mutant_background_zero_marginal_support_and_mi_apc_gate() {
         dms_rep
             .top_single_mutants
             .iter()
-            .all(|m| m.epistatic_penalty.unwrap_or(0.0).abs() < 1e-6),
+            .all(|m| m.delta_e_epistatic.unwrap_or(0.0).abs() < 1e-6),
         "Unseen mutant background S3A must not fabricate single-mutant epistatic penalties: {:?}",
         dms_rep.top_single_mutants
     );
@@ -1733,7 +1733,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
         (
             lb_tag.entries[0].composite_score,
             lb_tag.entries[0].msa_delta_e,
-            lb_tag.entries[0].epistatic_penalty
+            lb_tag.entries[0].delta_e_epistatic
         ),
         (Some(0.0), Some(0.0), Some(0.0))
     );
@@ -2016,7 +2016,7 @@ fn test_s3a_retired_additive_pmi_zero_epistatic_delta_e_on_unobserved_lethal_mut
         .scan_windowed_dms(Some(&lethal_double), 1, 10, 16)
         .expect("windowed dms");
     assert!(dms_rep.top_single_mutants.iter().all(|m| {
-        m.epistatic_penalty == Some(0.0)
+        m.delta_e_epistatic == Some(0.0)
             && m.composite_score.to_bits() == m.msa_delta_e.expect("msa").to_bits()
     }));
 }
@@ -3821,7 +3821,7 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
         assert!((r_wt.composite_score.expect("wt") - 0.0).abs() < 1e-6);
         assert!((r_tag.composite_score.expect("tag") - 0.0).abs() < 1e-6);
         assert_eq!(r_tag.msa_delta_e, r_wt.msa_delta_e);
-        assert_eq!(r_tag.epistatic_penalty, r_wt.epistatic_penalty);
+        assert_eq!(r_tag.delta_e_epistatic, r_wt.delta_e_epistatic);
         assert_eq!(
             r_tag.ultraconserved_violations,
             r_wt.ultraconserved_violations
@@ -7467,9 +7467,9 @@ fn assert_ki08_five_way_parity_site(
         Some(0.0),
         "[{label}] WT must score 0.0"
     );
-    assert_eq!(wt_row.epistatic_penalty, Some(0.0));
+    assert_eq!(wt_row.delta_e_epistatic, Some(0.0));
     if col_to_atom[pos0].is_none() {
-        assert_eq!(cand_row.epistatic_penalty, Some(0.0));
+        assert_eq!(cand_row.delta_e_epistatic, Some(0.0));
         assert_eq!(cand_row.mpnn_3d_delta_e, None);
     }
 
@@ -7746,7 +7746,7 @@ fn audit_ki14_pure_3d_overhang_mutation_classifies_destabilizing_3d_across_singl
         .iter()
         .find(|e| e.construct_idx == 1)
         .expect("L11D");
-    assert_eq!((entry.msa_delta_e, entry.epistatic_penalty), (None, None));
+    assert_eq!((entry.msa_delta_e, entry.delta_e_epistatic), (None, None));
     assert!(entry.composite_score.is_some_and(|s| s < -1.0));
     assert_eq!(
         entry.effect_class,
@@ -7882,12 +7882,12 @@ fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_pari
 
     let e_idr = by("idr_mut");
     let idr_comp = e_idr.composite_score.expect("idr comp");
-    assert_eq!(e_idr.epistatic_penalty, Some(0.0));
+    assert_eq!(e_idr.delta_e_epistatic, Some(0.0));
     assert!((parse_defect(e_idr.top_defect.as_deref().expect("td")) - idr_comp).abs() < 0.015);
 
     let e_low = by("low_plddt_mut");
     let low_comp = e_low.composite_score.expect("low comp");
-    assert_eq!(e_low.epistatic_penalty, Some(0.0));
+    assert_eq!(e_low.delta_e_epistatic, Some(0.0));
     assert!((parse_defect(e_low.top_defect.as_deref().expect("td")) - low_comp).abs() < 0.015);
 
     let e_core = by("core_mut");
@@ -7896,7 +7896,7 @@ fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_pari
 
     assert!(
         by("core_double")
-            .epistatic_penalty
+            .delta_e_epistatic
             .is_some_and(|e| e.abs() > 1e-4)
     );
     let expected_core_code = format!("{}6{}", fx.wt[5].to_char(), alt2.to_char());
@@ -7923,13 +7923,13 @@ fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_pari
         .iter()
         .find(|e| e.mutation_code == format!("{}3{}", fx.wt[2].to_char(), alt0.to_char()))
         .expect("dms idr");
-    assert_eq!(dms_idr.epistatic_penalty, Some(0.0));
+    assert_eq!(dms_idr.delta_e_epistatic, Some(0.0));
     assert!((dms_idr.composite_score - idr_comp).abs() < 1e-4);
     let dms_low = dms_raw
         .iter()
         .find(|e| e.mutation_code == format!("{}4{}", fx.wt[3].to_char(), alt1.to_char()))
         .expect("dms low");
-    assert_eq!(dms_low.epistatic_penalty, Some(0.0));
+    assert_eq!(dms_low.delta_e_epistatic, Some(0.0));
     assert!((dms_low.composite_score - low_comp).abs() < 1e-4);
 }
 
@@ -8034,9 +8034,12 @@ fn issue_2_1_evaluate_construct_batch_tem1_c75a_disulfide_and_mpnn_guardrail() {
         c75a.effect_class,
         Some(MutationalEffectClass::Destabilizing3d)
     );
+    // Without `site_track` disulfide lock, favorable MSA (+2.0) vs borderline negative rigid-backbone
+    // MPNN (-1.075) classifies as `DiscordantMsa3d` (Direction A); `with_track`'s `DISULFIDE` lock
+    // overrides discordance to `Destabilizing3d`.
     assert_eq!(
         batch_entry_by_label(&without_track, "C75A_like").effect_class,
-        Some(MutationalEffectClass::Destabilizing3d)
+        Some(MutationalEffectClass::DiscordantMsa3d)
     );
     let ordered: Vec<&str> = with_track
         .entries

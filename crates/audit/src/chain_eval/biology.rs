@@ -478,6 +478,134 @@ impl TaxonomicKingdom {
     }
 }
 
+/// Closed 1-byte evolutionary provenance classifier guarding against engineered / synthetic
+/// construct clusters (e.g., *de novo* Top7 `1QYS` with `TaxId 32630`/`32644`) where MSA
+/// diversity reflects artificial constructs rather than natural evolution (`INV-4`, `Gap 2.5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ClusterEvolutionaryProvenance {
+    /// Natural evolutionary clade or unannotated vault cluster (e.g., taxonomy-free Pfam-A,
+    /// viral clades under `INV-GEMME-VIRAL-ACTIVATION-10`).
+    #[default]
+    NaturalOrUnannotated = 1,
+    /// Cluster dominated by NCBI synthetic/vector/unidentified constructs (`TaxId 32630`,
+    /// `32644`, `28384`, or their `.pvtax` descendants) with negligible natural taxon diversity.
+    SyntheticOrEngineered = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ClusterEvolutionaryProvenance>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ClusterEvolutionaryProvenance>>() == 1);
+
+impl ClusterEvolutionaryProvenance {
+    /// Classifies a single cluster range over at most `64` evenly strided members using zero-copy
+    /// `mmap` metadata lookups and stack-only counters (zero heap allocation, `INV-4`).
+    ///
+    /// Unannotated clusters (`annotated == 0`) and natural/viral clades (`synthetic_count == 0`)
+    /// always return [`Self::NaturalOrUnannotated`].
+    #[must_use]
+    pub(crate) fn classify_cluster(
+        meta: &pvault_storage::metadata::MetadataIndex,
+        pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+        cluster_range: core::ops::Range<u32>,
+    ) -> Self {
+        const MAX_SAMPLES: usize = 64;
+
+        let total_len = cluster_range.len();
+        if total_len == 0 {
+            return Self::NaturalOrUnannotated;
+        }
+        let step = total_len.div_ceil(MAX_SAMPLES).max(1);
+        let mut synthetic_count: u32 = 0;
+        let mut natural_count: u32 = 0;
+        let mut first_natural_tid: Option<u32> = None;
+        let mut distinct_natural_taxa: u8 = 0;
+
+        let mut offset = 0usize;
+        while offset < total_len {
+            let Ok(off_u32) = u32::try_from(offset) else {
+                break;
+            };
+            let raw_sid = cluster_range.start.saturating_add(off_u32);
+            if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
+                && let Some(tid) = meta
+                    .species_tax_id_for_seq(sid)
+                    .or_else(|| meta.seq_tax_id(sid))
+                && tid.get() > 1
+            {
+                if pvault_query::colabfold::is_synthetic_or_vector_tax_id(pvtax, tid) {
+                    synthetic_count += 1;
+                } else {
+                    natural_count += 1;
+                    match first_natural_tid {
+                        None => {
+                            first_natural_tid = Some(tid.get());
+                            distinct_natural_taxa = 1;
+                        }
+                        Some(first) if first != tid.get() => {
+                            distinct_natural_taxa = 2;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            offset = offset.saturating_add(step);
+        }
+
+        let annotated = synthetic_count + natural_count;
+        if annotated > 0
+            && synthetic_count > 0
+            && (natural_count == 0
+                || (u64::from(synthetic_count) * 4 >= u64::from(annotated) * 3
+                    && distinct_natural_taxa <= 1))
+        {
+            Self::SyntheticOrEngineered
+        } else {
+            Self::NaturalOrUnannotated
+        }
+    }
+
+    /// Classifies `primary_cid` together with up to top-8 homologous `cluster_hits`
+    /// (`pct_id_to_query >= 40`). Returns [`Self::SyntheticOrEngineered`] iff `primary_cid` is
+    /// synthetic/engineered AND zero homologous hits (`>= 40%` identity) belong to a natural clade
+    /// (`INV-4`, `Gap 2.5`).
+    #[must_use]
+    pub(crate) fn classify_primary_with_homologous_hits<
+        S: pvault_storage::backend::VaultStorage,
+    >(
+        reader: &pvault_query::reader::VaultReader<S>,
+        primary_cid: pvault_core::types::ClusterId,
+        cluster_hits: &[pvault_query::reader::search::TransitiveClusterHit],
+    ) -> Self {
+        const MAX_HOMOLOGOUS_HITS: usize = 8;
+        const MIN_HOMOLOGOUS_PCT_ID: u8 = 40;
+
+        let meta = reader.metadata();
+        let pvtax = meta.taxonomy().map(std::sync::Arc::as_ref);
+        let view = reader.index_view();
+        if Self::classify_cluster(meta, pvtax, view.cluster_seq_id_range(primary_cid))
+            == Self::NaturalOrUnannotated
+        {
+            return Self::NaturalOrUnannotated;
+        }
+        let mut checked = 0usize;
+        for hit in cluster_hits {
+            if hit.cluster_id == primary_cid || hit.pct_id_to_query < MIN_HOMOLOGOUS_PCT_ID {
+                continue;
+            }
+            checked += 1;
+            if Self::classify_cluster(meta, pvtax, view.cluster_seq_id_range(hit.cluster_id))
+                == Self::NaturalOrUnannotated
+            {
+                return Self::NaturalOrUnannotated;
+            }
+            if checked >= MAX_HOMOLOGOUS_HITS {
+                break;
+            }
+        }
+        Self::SyntheticOrEngineered
+    }
+}
+
 /// Closed Stage-1 sequence complexity classification (`INV-AUDIT-STAGE-SSOT-2`,
 /// `INV-AUDIT-STAGE-SSOT-4`), replacing downstream `LowComplexityEntropyEvidence::resolve`.
 ///

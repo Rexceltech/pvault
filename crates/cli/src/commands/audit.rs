@@ -898,7 +898,7 @@ fn append_batch_and_dms_audit_text(
                 row.construct_label,
                 fmt_opt(row.composite_score),
                 fmt_opt(row.msa_delta_e),
-                fmt_opt(row.epistatic_penalty),
+                fmt_opt(row.delta_e_epistatic),
                 row.mutated_sites,
                 row.ultraconserved_violations,
             );
@@ -1285,7 +1285,7 @@ fn append_dms_window_text(
                 m.mutation_code,
                 m.composite_score,
                 fmt_opt(m.msa_delta_e),
-                fmt_opt(m.epistatic_penalty),
+                fmt_opt(m.delta_e_epistatic),
                 m.ultraconserved,
             );
         }

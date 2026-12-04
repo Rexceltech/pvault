@@ -134,7 +134,7 @@ pub(crate) struct CompactBatchRankRowDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) msa_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) epistatic_penalty: Option<f32>,
+    pub(crate) delta_e_epistatic: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mpnn_3d_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -424,7 +424,7 @@ fn build_compact_leaderboard_rows(
             status: entry.status,
             composite_score: entry.composite_score,
             msa_delta_e: entry.msa_delta_e,
-            epistatic_penalty: entry.epistatic_penalty,
+            delta_e_epistatic: entry.delta_e_epistatic,
             mpnn_3d_delta_e: entry.mpnn_3d_delta_e,
             effect_class: entry.effect_class,
             ultraconserved_violations: entry.ultraconserved_violations,
@@ -1310,7 +1310,7 @@ mod tests {
                     mutated_sites: 1,
                     composite_score: Some(1.25 - (idx as f32) * 0.05),
                     msa_delta_e: Some(0.8),
-                    epistatic_penalty: Some(-0.1),
+                    delta_e_epistatic: Some(-0.1),
                     mpnn_3d_delta_e: Some(0.55),
                     ultraconserved_violations: 1,
                     effect_class: Some(MutationalEffectClass::Beneficial),
@@ -1426,7 +1426,7 @@ mod tests {
                     mutation_code: format!("A{p}V"),
                     composite_score: 2.0 - (i as f32) * 0.02,
                     msa_delta_e: Some(1.1),
-                    epistatic_penalty: Some(0.2),
+                    delta_e_epistatic: Some(0.2),
                     mpnn_3d_delta_e: Some(0.7),
                     ultraconserved: false,
                     redox_cys_warning: false,

@@ -705,6 +705,7 @@ fn evaluate_homomer_with_synthetic_mask(
         resolved_parents: &[],
         seeded_from_parent: false,
         invalid_entry_indices: &[],
+        explicit_batch_edits: None,
     };
     AuditSvc(svc).evaluate_all_audit_chains(
         &core_in,
@@ -2292,6 +2293,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
             invalid_entry_indices: &[],
             site_track: None,
             explicit_pin_mismatch: None,
+            explicit_edits: None,
         },
         Some(&sh_hoist),
         Some(&sh_ch),
@@ -2336,6 +2338,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
             invalid_entry_indices: &[],
             site_track: None,
             explicit_pin_mismatch: None,
+            explicit_edits: None,
         },
         Some(&sh_hoist),
         Some(&sh_ch),

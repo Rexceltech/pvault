@@ -308,6 +308,8 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) dna_translations: &'a [ChainDnaTranslationRecord],
     pub(crate) avoid_enzymes: &'a [pvault_core::dna::RestrictionSiteSpec],
     pub(crate) invalid_entry_indices: &'a [usize],
+    pub(crate) explicit_batch_edits:
+        Option<&'a [pvault_core::epistasis::ExplicitParentEditAlignment]>,
 }
 
 /// Applies fact-normalized detail projection and summary DNA compaction onto an existing
@@ -531,12 +533,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         raw_parents: &[ResolvedParentChain],
         parsed: &TolerantParsedChains,
         cluster_pin: ClusterPin,
-    ) -> anyhow::Result<Option<Vec<String>>> {
+    ) -> anyhow::Result<Option<pvault_core::epistasis::MaterializedMutationBatch>> {
         let Some(raw_muts) = query.mutations else {
             return Ok(None);
         };
         let wt_template = self.resolve_mutations_wt_template(raw_parents, parsed, cluster_pin)?;
-        pvault_core::epistasis::materialize_mutation_specs(raw_muts, &wt_template)
+        pvault_core::epistasis::materialize_mutation_specs_with_edits(raw_muts, &wt_template)
             .map(Some)
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
@@ -606,7 +608,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.materialize_query_mutations(query, &raw_parents, &parsed, cluster_pin)?;
         let mut pre_query = query.clone();
         if let Some(ref mat) = materialized_mutations {
-            pre_query.batch_construct_seqs = Some(mat.as_slice());
+            pre_query.batch_construct_seqs = Some(mat.records.as_slice());
         }
 
         let BatchValidationResult {
@@ -672,6 +674,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dna_translations: &parsed.dna_translations,
             avoid_enzymes: &avoid_enzymes,
             invalid_entry_indices: &invalid_entry_indices,
+            explicit_batch_edits: materialized_mutations
+                .as_ref()
+                .map(|m| m.alignments.as_slice()),
         })
     }
 
@@ -1048,6 +1053,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dna_translations: &[],
             avoid_enzymes: &[],
             invalid_entry_indices: &[],
+            explicit_batch_edits: None,
         })
         .unwrap_or_default()
     }
@@ -1818,6 +1824,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 site_track: batch_site_track.as_ref(),
                 invalid_entry_indices: input.invalid_entry_indices,
                 explicit_pin_mismatch: input.explicit_pin_mismatch,
+                explicit_edits: input.explicit_batch_edits,
             },
             cargo_cofactor_pocket_mask,
             primary_hoisted,

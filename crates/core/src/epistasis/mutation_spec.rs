@@ -795,12 +795,161 @@ pub fn apply_mutation_edits(
     Ok(out)
 }
 
+/// Exact deterministic `cand <-> parent` coordinate correspondence derived directly from validated
+/// disjoint [`MutationEditOp`]s in $O(L_{\text{wt}} + |\text{edits}|)$ without Gotoh re-alignment
+/// (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplicitParentEditAlignment {
+    /// Length of the expressed wild-type parent template (`wt_template`) against which edits were
+    /// materialized.
+    pub parent_len: u16,
+    /// Length of the materialized candidate residue sequence.
+    pub cand_len: u16,
+    /// Strictly ascending 0-based `(q_raw, p_raw)` correspondence for every surviving non-deleted
+    /// parent residue in expressed parent coordinates.
+    pub cand_to_parent_pairs: Vec<(u16, u16)>,
+}
+
+/// Candidate cargo window `[cand_start0..cand_end0)` produced by rebasing an
+/// [`ExplicitParentEditAlignment`] onto a parent cargo sub-window.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RebasedExplicitCandWindow {
+    pub cand_start0: usize,
+    pub cand_end0: usize,
+}
+
+impl ExplicitParentEditAlignment {
+    /// Builds an exact deterministic [`Self`] from validated, pairwise-disjoint `edits` applied to
+    /// a parent sequence of length `parent_len` producing a candidate of length `cand_len`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Construct lengths are bounded by MAX_CONSTRUCT_SEQ_LEN (16384) < u16::MAX"
+    )]
+    #[must_use]
+    pub fn from_validated_edits(
+        parent_len: usize,
+        cand_len: usize,
+        edits: &[MutationEditOp],
+    ) -> Self {
+        let mut del_spans: Vec<(usize, usize)> = Vec::new();
+        let mut ins_after: Vec<(usize, usize)> = Vec::new();
+        for edit in edits {
+            match edit {
+                MutationEditOp::Substitution { .. } => {}
+                MutationEditOp::Deletion {
+                    start_1based,
+                    end_1based,
+                    ..
+                } => {
+                    del_spans.push((usize::from(*start_1based) - 1, usize::from(*end_1based)));
+                }
+                MutationEditOp::Insertion {
+                    after_pos_1based,
+                    inserted,
+                    ..
+                } => {
+                    ins_after.push((usize::from(*after_pos_1based), inserted.len()));
+                }
+            }
+        }
+        del_spans.sort_unstable_by_key(|&(s, _)| s);
+        ins_after.sort_unstable_by_key(|&(pos, _)| pos);
+
+        let mut cand_to_parent_pairs = Vec::with_capacity(parent_len.min(cand_len));
+        let mut del_cursor = 0usize;
+        let mut ins_cursor = 0usize;
+        let mut q = 0usize;
+
+        while ins_cursor < ins_after.len() && ins_after[ins_cursor].0 == 0 {
+            q = q.saturating_add(ins_after[ins_cursor].1);
+            ins_cursor += 1;
+        }
+        for p in 0..parent_len {
+            while del_cursor < del_spans.len() && del_spans[del_cursor].1 <= p {
+                del_cursor += 1;
+            }
+            let is_deleted = del_cursor < del_spans.len()
+                && p >= del_spans[del_cursor].0
+                && p < del_spans[del_cursor].1;
+            if !is_deleted {
+                if q < cand_len {
+                    cand_to_parent_pairs.push((q as u16, p as u16));
+                }
+                q = q.saturating_add(1);
+            }
+            let p1 = p + 1;
+            while ins_cursor < ins_after.len() && ins_after[ins_cursor].0 == p1 {
+                q = q.saturating_add(ins_after[ins_cursor].1);
+                ins_cursor += 1;
+            }
+        }
+        Self {
+            parent_len: parent_len as u16,
+            cand_len: cand_len as u16,
+            cand_to_parent_pairs,
+        }
+    }
+
+    /// Returns `true` iff `self` matches the expressed parent length and candidate raw length.
+    #[inline]
+    #[must_use]
+    pub const fn matches_lengths(&self, expressed_parent_len: usize, cand_raw_len: usize) -> bool {
+        self.parent_len as usize == expressed_parent_len && self.cand_len as usize == cand_raw_len
+    }
+
+    /// Projects raw `(q_raw, p_raw)` pairs for surviving parent positions inside
+    /// `parent_start0..parent_end0` into `out_pairs` as `(q_local, p_local)` relative to the
+    /// returned [`RebasedExplicitCandWindow`] and `parent_start0`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Rebased offsets <= MAX_CONSTRUCT_SEQ_LEN (16384) < u16::MAX"
+    )]
+    pub fn rebase_for_parent_window(
+        &self,
+        parent_window: core::ops::Range<usize>,
+        out_pairs: &mut Vec<(u16, u16)>,
+    ) -> Option<RebasedExplicitCandWindow> {
+        out_pairs.clear();
+        let parent_start0 = parent_window.start;
+        let parent_end0 = parent_window.end;
+        let mut first_q: Option<usize> = None;
+        let mut last_q = 0usize;
+        for &(q_u16, p_u16) in &self.cand_to_parent_pairs {
+            let p = usize::from(p_u16);
+            if p < parent_start0 {
+                continue;
+            }
+            if p >= parent_end0 {
+                break;
+            }
+            let q = usize::from(q_u16);
+            let q0 = *first_q.get_or_insert(q);
+            last_q = q;
+            out_pairs.push(((q - q0) as u16, (p - parent_start0) as u16));
+        }
+        let cand_start0 = first_q?;
+        Some(RebasedExplicitCandWindow {
+            cand_start0,
+            cand_end0: last_q.saturating_add(1),
+        })
+    }
+}
+
+/// Materialized batch of FASTA records paired 1:1 with exact deterministic
+/// [`ExplicitParentEditAlignment`] coordinate maps (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializedMutationBatch {
+    pub records: Vec<String>,
+    pub alignments: Vec<ExplicitParentEditAlignment>,
+}
+
 /// Materializes `1..=128` parent-relative mutation specs against `wt` into labeled FASTA records
-/// (`">{label}\n{materialized_aa}"`) ready for `PreparedBatchEvaluator` (`INV-MUTATION-SPEC-SSOT-3`).
-pub fn materialize_mutation_specs(
+/// paired 1:1 with exact [`ExplicitParentEditAlignment`] provenance so downstream evaluators
+/// bypass Gotoh DP re-alignment (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
+pub fn materialize_mutation_specs_with_edits(
     specs: &[String],
     wt: &[Residue],
-) -> Result<Vec<String>, MutationSpecError> {
+) -> Result<MaterializedMutationBatch, MutationSpecError> {
     if specs.is_empty() {
         return Err(MutationSpecError::EmptyBatch);
     }
@@ -811,7 +960,8 @@ pub fn materialize_mutation_specs(
         });
     }
 
-    let mut materialized = Vec::with_capacity(specs.len());
+    let mut records = Vec::with_capacity(specs.len());
+    let mut alignments = Vec::with_capacity(specs.len());
     let mut seen_labels: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(specs.len());
     for (idx, raw) in specs.iter().enumerate() {
@@ -825,6 +975,11 @@ pub fn materialize_mutation_specs(
         }
         seen_labels.insert(parsed.label.clone(), idx);
         let mutated = apply_mutation_edits(&parsed.edits, wt, idx)?;
+        let alignment = ExplicitParentEditAlignment::from_validated_edits(
+            wt.len(),
+            mutated.len(),
+            &parsed.edits,
+        );
         let mut record = String::with_capacity(parsed.label.len() + mutated.len() + 2);
         record.push('>');
         record.push_str(&parsed.label);
@@ -832,9 +987,22 @@ pub fn materialize_mutation_specs(
         for r in mutated {
             record.push(char::from(r.to_ascii_upper()));
         }
-        materialized.push(record);
+        records.push(record);
+        alignments.push(alignment);
     }
-    Ok(materialized)
+    Ok(MaterializedMutationBatch {
+        records,
+        alignments,
+    })
+}
+
+/// Materializes `1..=128` parent-relative mutation specs against `wt` into labeled FASTA records
+/// (`">{label}\n{materialized_aa}"`) ready for `PreparedBatchEvaluator` (`INV-MUTATION-SPEC-SSOT-3`).
+pub fn materialize_mutation_specs(
+    specs: &[String],
+    wt: &[Residue],
+) -> Result<Vec<String>, MutationSpecError> {
+    materialize_mutation_specs_with_edits(specs, wt).map(|batch| batch.records)
 }
 
 #[cfg(test)]

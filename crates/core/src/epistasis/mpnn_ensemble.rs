@@ -22,6 +22,7 @@ use super::evaluator::{HoistedClusterEpistasisTable, HoistedWtEpistasisContext};
 use super::indel_3d::{
     Indel3dAtomSite, Mpnn3dDeletionRequest, score_mpnn_3d_deletion_run, score_mpnn_3d_insertion_run,
 };
+use super::mutation_spec::ExplicitParentEditAlignment;
 use super::parsers::parse_labeled_construct_sequence_tolerant;
 use super::site_context::{
     BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
@@ -29,8 +30,8 @@ use super::site_context::{
 };
 use super::types::{
     BatchRankingMode, ConstructBatchRankEntry, ConstructFitnessSummary, DmsSingleMutantEntry,
-    DmsWindowTarget, MutationalEffectClass, WindowedDmsReport,
-    compute_pairwise_indel_consistent_identity,
+    DmsWindowTarget, EffectClassStructuralGuards, MutationalEffectClass,
+    MutationalEffectClassInput, WindowedDmsReport, compute_pairwise_indel_consistent_identity,
 };
 use super::{
     EpistaticFitnessModel, FitnessSource, MIN_BATCH_PARENT_IDENTITY_PCT, canonical_aa_index,
@@ -2196,11 +2197,17 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
     out.delta_e_total = out.delta_e_indep + out.delta_e_epistatic;
     out.mpnn_3d_delta_e = Some(acc.raw_mpnn_nats);
     if out.effect_class.is_some() {
-        let is_mpnn_3d_only = out.fitness_source == Some(FitnessSource::Mpnn3dOnly);
-        out.effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
-            out.delta_e_total,
-            out.mpnn_3d_delta_e,
-            is_mpnn_3d_only,
+        let fitness_source = out.fitness_source.unwrap_or(FitnessSource::MsaPlusMpnn3d);
+        let msa_total_delta_e = (fitness_source != FitnessSource::Mpnn3dOnly)
+            .then_some(msa_summary.delta_e_indep + msa_summary.delta_e_epistatic);
+        out.effect_class = Some(MutationalEffectClass::classify(
+            MutationalEffectClassInput {
+                composite_score: out.delta_e_total,
+                msa_total_delta_e,
+                mpnn_3d_delta_e: out.mpnn_3d_delta_e,
+                fitness_source,
+                guards: EffectClassStructuralGuards::EMPTY,
+            },
         ));
     }
     out
@@ -2231,6 +2238,9 @@ pub struct Mpnn3dOnlyOptions<'a> {
     pub model_label: Option<&'a str>,
     pub invalid_entry_indices: &'a [usize],
     pub site_safety: EpistasisSiteSafetyContext<'a>,
+    /// Optional explicit parent-edit alignments (`Bug 1.6`, `INV-1`), 1:1 indexed with
+    /// `construct_seqs`, bypassing Gotoh DP re-alignment when lengths match the expressed parent.
+    pub explicit_edits: Option<&'a [ExplicitParentEditAlignment]>,
 }
 
 /// Evaluates `query_residues` directly against `ref_residues` using pure Dutton (2024)
@@ -2311,7 +2321,7 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
     let scored = score_aligned_candidate_mpnn_3d_only(
         query_residues,
         ref_residues,
-        &proj,
+        CandToRefAlignment::Projected(&proj),
         Mpnn3dScoringContext {
             ref_to_mpnn_atom,
             modeled_r_bounds: modeled_envelope_bounds(ref_to_mpnn_atom),
@@ -2327,6 +2337,20 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
     );
     let delta_e_indep = mpnn_nats_to_bits(scored.scored_mpnn_nats) + scored.indel_bits;
     let delta_e_total = delta_e_indep;
+    let site_annotation = resolve_batch_site_annotation(
+        opts.site_track,
+        &scored.events,
+        pair_id.total_mutated_positions,
+        SiteTrackFrameSpan {
+            raw_parent_len: ref_residues.len(),
+            cargo_offset0: 0,
+            cargo_len: ref_residues.len(),
+        },
+    );
+    let mut guards = site_annotation.guards;
+    if !scored.unmodeled_3d_sites.is_empty() {
+        guards = guards.with_unmodeled_3d_gap();
+    }
     Mpnn3dSingleConstructResult {
         summary: ConstructFitnessSummary {
             mutated_positions: pair_id.total_mutated_positions,
@@ -2336,7 +2360,13 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
             effect_class: (pair_id.alignment_denominator() > 0).then(|| {
                 let mpnn_opt = (scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
                     .then_some(scored.raw_mpnn_nats);
-                MutationalEffectClass::from_delta_e_and_mpnn(delta_e_total, mpnn_opt, true)
+                MutationalEffectClass::classify(MutationalEffectClassInput {
+                    composite_score: delta_e_total,
+                    msa_total_delta_e: None,
+                    mpnn_3d_delta_e: mpnn_opt,
+                    fitness_source: FitnessSource::Mpnn3dOnly,
+                    guards,
+                })
             }),
             reference_accession,
             reference_pct_id,
@@ -2819,10 +2849,18 @@ impl Mpnn3dSubAccum {
     }
 }
 
+/// Closed alignment input for [`score_aligned_candidate_mpnn_3d_only`] (`INV-1`, `Bug 1.6`):
+/// either a Gotoh/fast-path [`FrameProjection`] or validated explicit `(cand_idx, ref_idx)` pairs.
+#[derive(Copy, Clone)]
+enum CandToRefAlignment<'a> {
+    Projected(&'a FrameProjection<Construct, Construct>),
+    ExplicitPairs(&'a [(u16, u16)]),
+}
+
 fn score_aligned_candidate_mpnn_3d_only(
     cand_residues: &[Residue],
     ref_residues: &[Residue],
-    proj: &FrameProjection<Construct, Construct>,
+    alignment: CandToRefAlignment<'_>,
     ctx: Mpnn3dScoringContext<'_>,
 ) -> Mpnn3dCandidateScore {
     let mut indel_bits = 0.0_f32;
@@ -2831,13 +2869,10 @@ fn score_aligned_candidate_mpnn_3d_only(
     let (mut first_q, mut last_q) = (None, None);
     let mut acc = Mpnn3dSubAccum::new();
 
-    for (r_idx, &ref_aa) in ref_residues.iter().enumerate() {
-        let Some(q_pos0) = proj.project_back_raw_0based(r_idx) else {
-            continue;
-        };
-        let q_idx = q_pos0.as_usize();
-        let Some(&q_aa) = cand_residues.get(q_idx) else {
-            continue;
+    let mut visit_pair = |q_idx: usize, r_idx: usize| {
+        let (Some(&q_aa), Some(&ref_aa)) = (cand_residues.get(q_idx), ref_residues.get(r_idx))
+        else {
+            return;
         };
         first_r.get_or_insert(r_idx);
         last_r = Some(r_idx);
@@ -2859,6 +2894,21 @@ fn score_aligned_candidate_mpnn_3d_only(
 
         if q_aa != ref_aa {
             acc.record_sub(r_idx, ref_aa, q_aa, ctx);
+        }
+    };
+
+    match alignment {
+        CandToRefAlignment::Projected(proj) => {
+            for r_idx in 0..ref_residues.len() {
+                if let Some(q_pos0) = proj.project_back_raw_0based(r_idx) {
+                    visit_pair(q_pos0.as_usize(), r_idx);
+                }
+            }
+        }
+        CandToRefAlignment::ExplicitPairs(pairs) => {
+            for &(q_u16, r_u16) in pairs {
+                visit_pair(usize::from(q_u16), usize::from(r_u16));
+            }
         }
     }
 
@@ -3115,7 +3165,7 @@ fn build_raw_mpnn_scored_cand(
             pct_id_to_ref,
             unscored_positions: scored.unscored_positions,
             unmodeled_3d_sites: scored.unmodeled_3d_sites,
-            events: Vec::new(),
+            events: scored.events,
             top_defect: None,
         };
     }
@@ -3144,6 +3194,199 @@ fn build_raw_mpnn_scored_cand(
     }
 }
 
+fn push_explicit_cassette_del(
+    p_start: usize,
+    p_end: usize,
+    out: &mut super::batch_frame::CassetteDiffSummary,
+) {
+    if p_end <= p_start {
+        return;
+    }
+    let len = u16::try_from(p_end - p_start).unwrap_or(u16::MAX);
+    out.mutated_sites = out.mutated_sites.saturating_add(len);
+    if let (Ok(s1), Ok(e1)) = (u16::try_from(p_start + 1), u16::try_from(p_end)) {
+        out.events.push(ConstructMutationEvent::DelSpan {
+            start1: s1,
+            end1: e1,
+        });
+    }
+    for p in p_start..p_end {
+        if let Some(pos1) = u16::try_from(p + 1).ok().and_then(ConstructPos1::new) {
+            out.unscored_positions.push(pos1);
+        }
+    }
+}
+
+fn push_explicit_cassette_ins(
+    after_pos1: usize,
+    ins_len: usize,
+    out: &mut super::batch_frame::CassetteDiffSummary,
+) {
+    if ins_len == 0 {
+        return;
+    }
+    let len = u16::try_from(ins_len).unwrap_or(u16::MAX);
+    let a1 = u16::try_from(after_pos1).unwrap_or(u16::MAX);
+    out.mutated_sites = out.mutated_sites.saturating_add(len);
+    out.events.push(ConstructMutationEvent::InsJunction {
+        after_pos1: a1,
+        inserted_len: len,
+    });
+    if let Some(pos1) = ConstructPos1::new(a1.max(1)) {
+        out.unscored_positions.push(pos1);
+    }
+}
+
+fn extract_explicit_cassette_region(
+    cand_raw: &[Residue],
+    parent_raw: &[Residue],
+    pairs: &[(u16, u16)],
+    p_range: core::ops::Range<usize>,
+    q_range: core::ops::Range<usize>,
+    out: &mut super::batch_frame::CassetteDiffSummary,
+) {
+    if p_range.is_empty() && q_range.is_empty() {
+        return;
+    }
+    let mut prev_p = p_range.start;
+    let mut prev_q = q_range.start;
+    for &(q_u16, p_u16) in pairs {
+        let p = usize::from(p_u16);
+        if p < p_range.start {
+            continue;
+        }
+        if p >= p_range.end {
+            break;
+        }
+        let q = usize::from(q_u16);
+        if p > prev_p {
+            push_explicit_cassette_del(prev_p, p, out);
+        }
+        if q > prev_q {
+            push_explicit_cassette_ins(prev_p, q - prev_q, out);
+        }
+        if cand_raw.get(q) != parent_raw.get(p) {
+            out.mutated_sites = out.mutated_sites.saturating_add(1);
+            if let Some(pos1) = u16::try_from(p + 1).ok().and_then(ConstructPos1::new) {
+                out.events.push(ConstructMutationEvent::Sub { pos1 });
+                out.unscored_positions.push(pos1);
+            }
+        }
+        prev_p = p + 1;
+        prev_q = q + 1;
+    }
+    if prev_p < p_range.end {
+        push_explicit_cassette_del(prev_p, p_range.end, out);
+    }
+    if prev_q < q_range.end {
+        push_explicit_cassette_ins(p_range.end, q_range.end - prev_q, out);
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Batch size <= 128 fits in u16 and alignment counts <= 16384 fit cleanly in f32"
+)]
+fn score_explicit_mpnn_batch_entry(
+    idx: usize,
+    label: String,
+    raw_residues: &[Residue],
+    raw_mono_da: Option<f64>,
+    parent_frame: MpnnBatchParentFrame<'_>,
+    base_ctx: Mpnn3dScoringContext<'_>,
+    edit_align: &ExplicitParentEditAlignment,
+) -> RawMpnnBatchCand {
+    let ref_residues = parent_frame.cargo_ref;
+    let mut cargo_pairs = Vec::with_capacity(ref_residues.len());
+    let win_start0 = parent_frame.cargo_pos_offset0;
+    let win_end0 = win_start0.saturating_add(ref_residues.len());
+    let Some(rebased) = edit_align.rebase_for_parent_window(win_start0..win_end0, &mut cargo_pairs)
+    else {
+        let mut_est = u16::try_from(ref_residues.len()).unwrap_or(u16::MAX);
+        return mpnn_outlier_cand(
+            idx as u16,
+            label,
+            BatchOutlierKind::UnalignedOutlier,
+            mut_est,
+            0.0,
+        );
+    };
+    let cand_cargo = raw_residues
+        .get(rebased.cand_start0..rebased.cand_end0)
+        .unwrap_or(&[]);
+    let aligned_positions = cargo_pairs.len();
+    let exact_matches = cargo_pairs
+        .iter()
+        .filter(|&&(q, r)| cand_cargo.get(usize::from(q)) == ref_residues.get(usize::from(r)))
+        .count();
+    let max_len = ref_residues.len().max(cand_cargo.len());
+    let pct_id = if aligned_positions == 0 {
+        0.0
+    } else {
+        (exact_matches as f32) * 100.0 / (aligned_positions as f32)
+    };
+    let cov_pct = if max_len == 0 {
+        0.0
+    } else {
+        (aligned_positions as f32) * 100.0 / (max_len as f32)
+    };
+    if pct_id < MPNN_3D_BATCH_MIN_ID_AND_COV_PCT || cov_pct < MPNN_3D_BATCH_MIN_ID_AND_COV_PCT {
+        let mut_est = u16::try_from(max_len.saturating_sub(exact_matches)).unwrap_or(u16::MAX);
+        return mpnn_outlier_cand(
+            idx as u16,
+            label,
+            BatchOutlierKind::UnalignedOutlier,
+            mut_est,
+            pct_id,
+        );
+    }
+
+    let mut cassette_diff = super::batch_frame::CassetteDiffSummary::default();
+    if let Some(spec) = parent_frame.cassette_spec {
+        let cargo_end = parent_frame
+            .cargo_pos_offset0
+            .saturating_add(ref_residues.len());
+        extract_explicit_cassette_region(
+            raw_residues,
+            spec.raw,
+            &edit_align.cand_to_parent_pairs,
+            0..parent_frame.cargo_pos_offset0,
+            0..rebased.cand_start0,
+            &mut cassette_diff,
+        );
+        extract_explicit_cassette_region(
+            raw_residues,
+            spec.raw,
+            &edit_align.cand_to_parent_pairs,
+            cargo_end..spec.raw.len(),
+            rebased.cand_end0..raw_residues.len(),
+            &mut cassette_diff,
+        );
+    }
+    let entry_ctx = Mpnn3dScoringContext {
+        exempt_initiator_met: false,
+        ..base_ctx
+    };
+    let mut scored = score_aligned_candidate_mpnn_3d_only(
+        cand_cargo,
+        ref_residues,
+        CandToRefAlignment::ExplicitPairs(&cargo_pairs),
+        entry_ctx,
+    );
+    let mutated_sites = scored
+        .mutated_sites
+        .saturating_add(cassette_diff.mutated_sites);
+    merge_mpnn_cassette_diff(&mut scored, cassette_diff);
+    build_raw_mpnn_scored_cand(
+        idx as u16,
+        label,
+        mutated_sites,
+        raw_mono_da,
+        pct_id,
+        scored,
+    )
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Batch size <= 128 fits in u16 and alignment counts <= 16384 fit cleanly in f32"
@@ -3154,6 +3397,7 @@ fn score_single_mpnn_batch_entry(
     parent_frame: MpnnBatchParentFrame<'_>,
     base_ctx: Mpnn3dScoringContext<'_>,
     invalid_entry_indices: &[usize],
+    explicit_edit: Option<&ExplicitParentEditAlignment>,
 ) -> anyhow::Result<RawMpnnBatchCand> {
     let ref_residues = parent_frame.cargo_ref;
     let (label, raw_residues) = parse_labeled_construct_sequence_tolerant(raw_entry, idx)?;
@@ -3185,6 +3429,22 @@ fn score_single_mpnn_batch_entry(
         ));
     }
     let raw_mono_da = monoisotopic_mass_da_for_residues(&raw_residues);
+    let parent_expressed_len = parent_frame
+        .cassette_spec
+        .map_or(ref_residues.len(), |s| s.raw.len());
+    if let Some(edit_align) =
+        explicit_edit.filter(|e| e.matches_lengths(parent_expressed_len, raw_residues.len()))
+    {
+        return Ok(score_explicit_mpnn_batch_entry(
+            idx,
+            label,
+            &raw_residues,
+            raw_mono_da,
+            parent_frame,
+            base_ctx,
+            edit_align,
+        ));
+    }
     let (residues, eff_stripped_n, cassette_diff) =
         partition_mpnn_cand_cargo(&raw_residues, parent_frame);
     let pair_id = compute_pairwise_indel_consistent_identity(residues, ref_residues);
@@ -3207,7 +3467,12 @@ fn score_single_mpnn_batch_entry(
             && (residues.first() != Some(&Residue::M) || ref_residues.get(1) == Some(&Residue::M)),
         ..base_ctx
     };
-    let mut scored = score_aligned_candidate_mpnn_3d_only(residues, ref_residues, &proj, entry_ctx);
+    let mut scored = score_aligned_candidate_mpnn_3d_only(
+        residues,
+        ref_residues,
+        CandToRefAlignment::Projected(&proj),
+        entry_ctx,
+    );
     let mutated_sites = scored
         .mutated_sites
         .max(pair_id.total_mutated_positions)
@@ -3332,30 +3597,10 @@ fn finalize_mpnn_batch_entry(
     let delta_mass_da = (is_parent_anchored && !status.is_outlier())
         .then(|| compute_delta_mass_da_from_mono(c.raw_mono_da, expressed_parent_mono_da))
         .flatten();
-    if status != BatchVariantStatus::Scored {
-        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
-            construct_idx: c.construct_idx,
-            construct_label: c.construct_label,
-            status,
-            mutated_sites: c.mutated_sites,
-            ultraconserved_violations: 0,
-            unscored_positions: c.unscored_positions,
-            delta_mass_da,
-            unmodeled_3d_sites: c.unmodeled_3d_sites,
-        });
-    }
-    let mpnn_3d_delta_e = subtract_finite_mpnn_nats(c.raw_mpnn_nats, anchor.mpnn_nats_anchor);
-    let effect_class = is_parent_anchored
-        .then(|| {
-            composite_score.map(|score| {
-                MutationalEffectClass::from_delta_e_and_mpnn(score, mpnn_3d_delta_e, true)
-            })
-        })
-        .flatten();
     let raw_parent_len = parent_frame
         .cassette_spec
         .map_or(parent_frame.cargo_ref.len(), |s| s.raw.len());
-    let site_annotation = if is_parent_anchored {
+    let site_annotation = if is_parent_anchored && !status.is_outlier() {
         resolve_batch_site_annotation(
             site_track,
             &c.events,
@@ -3369,13 +3614,44 @@ fn finalize_mpnn_batch_entry(
     } else {
         BatchSiteAnnotation::default()
     };
+    if status != BatchVariantStatus::Scored {
+        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+            construct_idx: c.construct_idx,
+            construct_label: c.construct_label,
+            status,
+            mutated_sites: c.mutated_sites,
+            ultraconserved_violations: 0,
+            unscored_positions: c.unscored_positions,
+            delta_mass_da,
+            unmodeled_3d_sites: c.unmodeled_3d_sites,
+            site_annotation,
+        });
+    }
+    let mpnn_3d_delta_e = subtract_finite_mpnn_nats(c.raw_mpnn_nats, anchor.mpnn_nats_anchor);
+    let mut guards = site_annotation.guards;
+    if !c.unmodeled_3d_sites.is_empty() {
+        guards = guards.with_unmodeled_3d_gap();
+    }
+    let effect_class = is_parent_anchored
+        .then(|| {
+            composite_score.map(|score| {
+                MutationalEffectClass::classify(MutationalEffectClassInput {
+                    composite_score: score,
+                    msa_total_delta_e: None,
+                    mpnn_3d_delta_e,
+                    fitness_source: FitnessSource::Mpnn3dOnly,
+                    guards,
+                })
+            })
+        })
+        .flatten();
     scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: c.construct_idx,
         construct_label: c.construct_label,
         mutated_sites: c.mutated_sites,
         scores: ParentAnchoredAxisScores {
             msa_delta_e: None,
-            epistatic_penalty: None,
+            delta_e_epistatic: None,
             mpnn_3d_delta_e,
             composite_score,
         },
@@ -3403,6 +3679,9 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
         );
     }
 
+    let aligned_explicit_edits = opts
+        .explicit_edits
+        .filter(|edits| edits.len() == construct_seqs.len());
     let parent_frame = resolve_mpnn_batch_parent_frame(ref_residues, ref_to_mpnn_atom, opts);
     let base_ctx = Mpnn3dScoringContext {
         ref_to_mpnn_atom: parent_frame.cargo_ref_to_atom,
@@ -3424,6 +3703,7 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
             parent_frame,
             base_ctx,
             opts.invalid_entry_indices,
+            aligned_explicit_edits.and_then(|edits| edits.get(idx)),
         )?);
     }
 
@@ -3455,7 +3735,7 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
             fitness_source: FitnessSource::Mpnn3dOnly,
             neff: None,
             mpnn_model: opts.model_label.map(str::to_owned),
-            multi_mutant_mode: detect_batch_multi_mutant_mode(&entries),
+            multi_mutant_mode: detect_batch_multi_mutant_mode(&entries, false),
         },
         entries,
     })
@@ -3539,7 +3819,7 @@ fn push_mpnn_3d_only_dms_site_singles(
             mutation_code: format!("{ref_char}{pos1_raw}{mut_char}"),
             composite_score: mpnn_nats_to_bits(eff_ddg),
             msa_delta_e: None,
-            epistatic_penalty: None,
+            delta_e_epistatic: None,
             mpnn_3d_delta_e: Some(ddg),
             ultraconserved: false,
             redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),

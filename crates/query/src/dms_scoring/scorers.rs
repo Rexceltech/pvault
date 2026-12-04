@@ -325,6 +325,7 @@ pub fn score_indel_sequences(
         site_track: None,
         invalid_entry_indices: &[],
         expressed_parent_residues: Some(wt),
+        ..BatchEvalOptions::default()
     });
     score_indel_sequences_with_evaluator(&eval, wt.len(), mut_seqs)
 }

@@ -255,6 +255,37 @@ fn compose_cand_parent_pairs_onto_centroid(
     }
 }
 
+/// Composes explicit deterministic `(q_local, p_local)` candidate-to-parent pairs directly onto
+/// `parent`'s fixed `parent -> centroid` column map with zero Gotoh DP (`Bug 1.6`).
+///
+/// Always returns [`ParentMediatedProjectionOutcome::ProjectedIntoPairs`] (leaving `out_pairs`
+/// with only the exact surviving centroid-mapped pairs, even if fewer than `min_aligned_cols`,
+/// so extreme deletions fail closed as `UnalignedOutlier` rather than triggering Gotoh fallback).
+pub fn project_explicit_cand_parent_pairs_to_centroid_into(
+    parent: &ParentCentroidProjection,
+    explicit_cand_parent_pairs: &[(u16, u16)],
+    out_pairs: &mut Vec<(u16, u16)>,
+) -> ParentMediatedProjectionOutcome {
+    let mapped_to_centroid = explicit_cand_parent_pairs
+        .iter()
+        .filter(|&&(_, p_u16)| {
+            parent
+                .parent_to_col
+                .get(usize::from(p_u16))
+                .copied()
+                .flatten()
+                .is_some()
+        })
+        .count();
+    let _ = compose_cand_parent_pairs_onto_centroid(
+        &parent.parent_to_col,
+        explicit_cand_parent_pairs,
+        mapped_to_centroid,
+        out_pairs,
+    );
+    ParentMediatedProjectionOutcome::ProjectedIntoPairs
+}
+
 /// Projects `req.cand_slice` onto the cluster centroid strictly through `req.parent`'s fixed
 /// `parent -> centroid` map using the dual-path kernel (`INV-3`):
 /// 1. `O(L)` zero-DP fast-path for BLOSUM62-certified `ExactIdentity` / `UngappedSubstitutions`

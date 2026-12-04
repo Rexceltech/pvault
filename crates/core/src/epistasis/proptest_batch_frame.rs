@@ -146,7 +146,7 @@ fn assert_entry_universal_invariants(
                 cs.is_some_and(f32::is_finite),
                 "{ctx_label}: Scored row missing/non-finite composite_score: {row:?}"
             );
-            for v in [row.msa_delta_e, row.epistatic_penalty, row.mpnn_3d_delta_e]
+            for v in [row.msa_delta_e, row.delta_e_epistatic, row.mpnn_3d_delta_e]
                 .into_iter()
                 .flatten()
             {
@@ -188,7 +188,7 @@ fn assert_entry_universal_invariants(
         BatchVariantStatus::UnscoredOutsideCoverage => {
             prop_assert!(row.composite_score.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.msa_delta_e.is_none(), "{ctx_label}: {row:?}");
-            prop_assert!(row.epistatic_penalty.is_none(), "{ctx_label}: {row:?}");
+            prop_assert!(row.delta_e_epistatic.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.mpnn_3d_delta_e.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.effect_class.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.top_defect.is_none(), "{ctx_label}: {row:?}");
@@ -203,7 +203,7 @@ fn assert_entry_universal_invariants(
         BatchVariantStatus::Outlier(_) => {
             prop_assert!(row.composite_score.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.msa_delta_e.is_none(), "{ctx_label}: {row:?}");
-            prop_assert!(row.epistatic_penalty.is_none(), "{ctx_label}: {row:?}");
+            prop_assert!(row.delta_e_epistatic.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.mpnn_3d_delta_e.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.effect_class.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.top_defect.is_none(), "{ctx_label}: {row:?}");

@@ -583,6 +583,7 @@ fn canary_batch_wt_mpnn_direct_evaluator_and_orphan_3d_anchoring() {
                 site_track: None,
                 invalid_entry_indices: &[],
                 expressed_parent_residues: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("direct batch");
@@ -681,6 +682,7 @@ fn canary_batch_mpnn_non_finite_fails_closed_to_none() {
                 site_track: None,
                 invalid_entry_indices: &[],
                 expressed_parent_residues: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("nan evaluator batch");
@@ -1169,10 +1171,10 @@ fn canary_ki08_p53_unmodeled_idr_p72r_ranks_above_folded_dbd_hotspots_and_zero_e
         "Unmodeled N-IDR P72R must have no MPNN 3D delta"
     );
     assert_eq!(
-        e_p72r.epistatic_penalty,
+        e_p72r.delta_e_epistatic,
         Some(0.0),
-        "Unmodeled N-IDR P72R must incur 0.0 phantom epistatic_penalty under Contact3dGated, got {:?}",
-        e_p72r.epistatic_penalty
+        "Unmodeled N-IDR P72R must incur 0.0 phantom delta_e_epistatic under Contact3dGated, got {:?}",
+        e_p72r.delta_e_epistatic
     );
     let p72r_score = e_p72r.composite_score.expect("P72R score");
     for hotspot in [e_r273h, e_r248q, e_c176f, e_r175h] {

@@ -2230,6 +2230,7 @@ fn eval_mpnn_3d_only_prepared(
                     .then_some(&site_safety_mask),
                 redox_regime: CompartmentRedoxRegime::ReducingCytosol,
             },
+            ..Mpnn3dOnlyOptions::default()
         },
         spec.reference_accession.clone(),
     ))

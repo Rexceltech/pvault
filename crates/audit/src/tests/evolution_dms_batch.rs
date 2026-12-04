@@ -2114,6 +2114,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
             invalid_entry_indices: &[],
             site_track: None,
             explicit_pin_mismatch: None,
+            explicit_edits: None,
         },
         None,
         None,
@@ -2230,6 +2231,7 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
             invalid_entry_indices: &[],
             site_track: None,
             explicit_pin_mismatch: None,
+            explicit_edits: None,
         },
         Some(&hoisted_1row),
         None,
@@ -2335,6 +2337,7 @@ fn rm158_audit_batch_with_3d_indel() {
         invalid_entry_indices: &[],
         site_track: None,
         explicit_pin_mismatch: None,
+        explicit_edits: None,
     };
     let score_of = |lb: &[pvault_core::epistasis::ConstructBatchRankEntry], label: &str| {
         lb.iter()
@@ -5998,6 +6001,7 @@ fn lane7_audit_end_to_end_reuse_parity_monomer_mutant_heterodimer_and_flags() {
                     dna_translations: &[],
                     avoid_enzymes: &[],
                     invalid_entry_indices: &[],
+                    explicit_batch_edits: None,
                 })
                 .expect("audit core")
         };

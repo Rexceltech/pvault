@@ -273,6 +273,7 @@ proptest! {
                 stripped_c: false,
                 rel_msa_indep_delta: 0.0,
                 scan_indel_penalty: None,
+                explicit_alignment: None,
             },
             &frame,
             None,
