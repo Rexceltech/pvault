@@ -31,9 +31,65 @@ NUM_HSE_CHANNELS: int = 2
 STATE3DI_UNMODELED_CODE: int = 21
 BACKBONE_COORD_FLOATS: int = 12
 NUM_CV_FOLDS: int = 5
+UNKNOWN_OR_GAP_AA_U8: int = 20
 UNMAPPED_CLUSTER_ID: int = 0xFFFF_FFFF
 NO_OFFSET: int = 0xFFFF_FFFF_FFFF_FFFF
 NO_TIER_SLOT: int = 0xFF
+
+# ---------------------------------------------------------------------------
+# Phase 2 Trainer & PVVEP01 Zero-Copy BLIS Binary Weight Format Constants
+# ---------------------------------------------------------------------------
+
+PVVEP_MAGIC: bytes = b"PVVEP01\x00"
+PVVEP_VERSION: int = 1
+PVVEP_ALIGN: int = 64
+PVVEP_HEADER_BYTES: int = 256
+PVVEP_MAX_MEMBERS: int = 5
+PVVEP_DEFAULT_LN_EPS: float = 1.0e-5
+PVVEP_ENSEMBLE_MEAN_POTTS: int = 0
+
+VEP_DEFAULT_K_NEIGHBORS: int = 32
+VEP_DUAL_3D_NEIGHBORS: int = 24
+VEP_DUAL_APCMI_NEIGHBORS: int = 8
+VEP_MSA_LOCAL_NEIGHBORS: int = 12
+VEP_MSA_APCMI_NEIGHBORS: int = 20
+VEP_DEFAULT_NUM_RBF: int = 16
+VEP_DEFAULT_MAX_REL_POS: int = 32
+VEP_RBF_D_MIN: float = 2.0
+VEP_RBF_D_MAX: float = 22.0
+VEP_NUM_PAIR_ATOMS: int = 25
+VEP_SE3_EDGE_DIM: int = 15
+VEP_EDGE_SCALAR_DIM: int = 4
+
+# Strict zero-WT-leakage / zero-target-leakage encoder channel layout:
+# Base (CPU-emitted): 35 (3D local geom + AFDB-only pLDDT) + 73 (MSA phylo) + 9 (1D pos + regime) = 117
+# On-device backbone torsions: 9 (sin/cos phi,psi,omega + 3 valid masks) -> Total node_in_dim = 126.
+VEP_BASE_NODE_DIM: int = 117
+VEP_TORSION_DIM: int = 9
+VEP_NODE_IN_DIM: int = VEP_BASE_NODE_DIM + VEP_TORSION_DIM
+VEP_NUM_FUNC_SITE_CHANNELS: int = 7
+VEP_NUM_INDEL_CHANNELS: int = 2
+
+
+class ModalityRegime(IntEnum):
+    """Closed 3-regime inference & modality-dropout domain discriminant."""
+
+    DUAL_3D_MSA = 0
+    STRUCT_3D_ONLY = 1
+    MSA_ONLY = 2
+
+
+def compute_vep_edge_in_dim(
+    num_rbf: int = VEP_DEFAULT_NUM_RBF,
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> int:
+    """Computes exact on-device edge feature width for `(num_rbf, max_rel_pos)`."""
+    return (
+        VEP_NUM_PAIR_ATOMS * int(num_rbf)
+        + VEP_SE3_EDGE_DIM
+        + (2 * int(max_rel_pos) + 1)
+        + VEP_EDGE_SCALAR_DIM
+    )
 
 HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIIIQQQQ32s28sI")
 SECTION_DESC_STRUCT = struct.Struct("<QQII")

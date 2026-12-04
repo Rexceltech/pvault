@@ -1,0 +1,557 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""3-regime unseen-fold evaluator & bimodal monotonicity gate for PVVEP01 checkpoints."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+import torch.nn.functional as F
+
+from .constants import (
+    AuxPresenceFlags,
+    ModalityRegime,
+    NUM_AA_CHANNELS,
+    ResidueAuxBits,
+    VepCorpusStratum,
+)
+from .features import (
+    DualGraphConfig,
+    ModalityDropoutConfig,
+    SampleIndexMeta,
+    TokenBudgetBatchSampler,
+    VepShardTorchDataset,
+    collate_vep_batch,
+    scan_corpus_metadata,
+)
+from .losses import VepLossWeights, compute_vep_losses
+from .model import VepModelConfig, VepPottsGnn, potts_conditional_logits
+
+_STRATUM_NAMES: dict[int, str] = {
+    int(VepCorpusStratum.PDB100): "pdb100",
+    int(VepCorpusStratum.AFDB_SWISSPROT): "afdb_swissprot",
+    int(VepCorpusStratum.MSA_ONLY): "msa_only",
+}
+
+
+def compute_auroc_numpy(scores: np.ndarray, labels: np.ndarray) -> float | None:
+    """Exact Mann-Whitney U AUROC in pure NumPy (zero sklearn dependency)."""
+    y = np.asarray(labels, dtype=np.bool_)
+    s = np.asarray(scores, dtype=np.float64)
+    valid = np.isfinite(s)
+    y = y[valid]
+    s = s[valid]
+    n_pos = int(y.sum())
+    n_neg = int(y.size - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        return None
+    order = np.argsort(s, kind="mergesort")
+    s_sorted = s[order]
+    y_sorted = y[order]
+    # Average ranks for ties
+    n = s_sorted.size
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and s_sorted[j] == s_sorted[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j - 1) + 1.0
+        ranks[i:j] = avg_rank
+        i = j
+    pos_rank_sum = float(ranks[y_sorted].sum())
+    auc = (pos_rank_sum - 0.5 * n_pos * (n_pos + 1)) / float(n_pos * n_neg)
+    return float(auc)
+
+
+def _move_batch(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    return {k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+
+
+@dataclass
+class _RegimeAccumulator:
+    wt_nll_sum: float = 0.0
+    wt_correct: float = 0.0
+    wt_count: float = 0.0
+    hom_nll_sum: float = 0.0
+    hom_count: float = 0.0
+    deep_kl_sum: float = 0.0
+    deep_count: float = 0.0
+    indel_bce_sum: float = 0.0
+    indel_count: float = 0.0
+    num_proteins: int = 0
+    # Per-stratum WT NLL / accuracy
+    stratum_nll: dict[str, float] = None  # type: ignore[assignment]
+    stratum_correct: dict[str, float] = None  # type: ignore[assignment]
+    stratum_count: dict[str, float] = None  # type: ignore[assignment]
+    # Bounded reservoirs for AUROC metrics (up to 200k sites)
+    del_scores: list[np.ndarray] = None  # type: ignore[assignment]
+    del_labels: list[np.ndarray] = None  # type: ignore[assignment]
+    iface_scores: list[np.ndarray] = None  # type: ignore[assignment]
+    iface_labels: list[np.ndarray] = None  # type: ignore[assignment]
+    func_scores: list[np.ndarray] = None  # type: ignore[assignment]
+    func_labels: list[np.ndarray] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        self.stratum_nll = {}
+        self.stratum_correct = {}
+        self.stratum_count = {}
+        self.del_scores = []
+        self.del_labels = []
+        self.iface_scores = []
+        self.iface_labels = []
+        self.func_scores = []
+        self.func_labels = []
+
+    def finalize(self) -> dict[str, Any]:
+        wt_nll = self.wt_nll_sum / max(self.wt_count, 1.0)
+        wt_ppl = math.exp(min(wt_nll, 20.0)) if self.wt_count > 0.0 else float("nan")
+        wt_acc = self.wt_correct / max(self.wt_count, 1.0)
+        hom_nll = self.hom_nll_sum / max(self.hom_count, 1.0) if self.hom_count > 0.0 else None
+        deep_kl = self.deep_kl_sum / max(self.deep_count, 1.0) if self.deep_count > 0.0 else None
+        indel_bce = self.indel_bce_sum / max(self.indel_count, 1.0) if self.indel_count > 0.0 else None
+
+        del_auroc = (
+            compute_auroc_numpy(np.concatenate(self.del_scores), np.concatenate(self.del_labels))
+            if self.del_scores
+            else None
+        )
+        iface_auroc = (
+            compute_auroc_numpy(np.concatenate(self.iface_scores), np.concatenate(self.iface_labels))
+            if self.iface_scores
+            else None
+        )
+        func_auroc = (
+            compute_auroc_numpy(np.concatenate(self.func_scores), np.concatenate(self.func_labels))
+            if self.func_scores
+            else None
+        )
+
+        by_stratum: dict[str, dict[str, float]] = {}
+        for s_name, cnt in self.stratum_count.items():
+            if cnt > 0.0:
+                snll = self.stratum_nll[s_name] / cnt
+                by_stratum[s_name] = {
+                    "wt_nll": snll,
+                    "wt_perplexity": math.exp(min(snll, 20.0)),
+                    "wt_recovery": self.stratum_correct[s_name] / cnt,
+                    "residues": cnt,
+                }
+
+        return {
+            "num_proteins": self.num_proteins,
+            "num_residues": int(self.wt_count),
+            "wt_nll": wt_nll,
+            "wt_perplexity": wt_ppl,
+            "wt_recovery": wt_acc,
+            "homolog_nll": hom_nll,
+            "deep_msa_kl": deep_kl,
+            "indel_bce": indel_bce,
+            "del_auroc": del_auroc,
+            "aux_interface_auroc": iface_auroc,
+            "aux_func_site_auroc": func_auroc,
+            "by_stratum": by_stratum,
+        }
+
+
+@torch.no_grad()
+def evaluate_cohort_regime(
+    model: VepPottsGnn,
+    shard_dir: str | Path,
+    shard_files: tuple[str, ...],
+    metas: list[SampleIndexMeta],
+    *,
+    regime: ModalityRegime,
+    device: torch.device,
+    graph_cfg: DualGraphConfig,
+    eval_max_tokens: int = 8_192,
+    max_batch_size: int = 32,
+    num_workers: int = 0,
+    use_bf16: bool = False,
+    compute_aux_metrics: bool = True,
+) -> dict[str, Any]:
+    """Evaluates `model` on a cohort under a fixed `ModalityRegime` with uncropped `<= 2048` chains."""
+    acc = _RegimeAccumulator()
+    if not metas:
+        return acc.finalize()
+
+    ds = VepShardTorchDataset(
+        shard_dir=shard_dir,
+        shard_files=shard_files,
+        metas=metas,
+        is_training=False,
+        forced_regime=regime,
+        graph_cfg=graph_cfg,
+        dropout_cfg=ModalityDropoutConfig(),
+    )
+    sampler = TokenBudgetBatchSampler(
+        metas=metas,
+        max_tokens=eval_max_tokens,
+        max_batch_size=max_batch_size,
+        max_effective_len=None,  # Uncropped <= 2048 in validation!
+        stratum_weights=None,
+        shuffle=False,
+        bucket_jitter=0.0,
+    )
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        collate_fn=collate_vep_batch,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    was_training = model.training
+    model.eval()
+    auroc_cap = 200_000
+    auroc_seen = 0
+    try:
+        for batch_cpu in loader:
+            batch = _move_batch(batch_cpu, device)
+            amp_enabled = use_bf16 and device.type == "cuda"
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                outputs = model(batch, return_aux=compute_aux_metrics)
+
+            h_i = outputs.h_i.to(torch.float32)
+            j_ij = outputs.J_ij.to(torch.float32)
+            indel_logits = outputs.indel_logits.to(torch.float32)
+
+            res_mask = batch["res_mask"]
+            nbr_idx = batch["nbr_idx"]
+            edge_mask = batch["edge_mask"]
+            aa_u8 = batch["aa_u8"]
+            strata = batch["strata"]
+            aux_flags = batch["aux_flags"]
+            aux_site_flags = batch["aux_site_flags"]
+            aux_cont = batch["aux_cont"]
+
+            acc.num_proteins += int(res_mask.shape[0])
+
+            # WT conditional Potts NLL + native AA recovery
+            wt_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
+            wt_valid = res_mask & (aa_u8 >= 0) & (aa_u8 < NUM_AA_CHANNELS)
+            if bool(wt_valid.any().item()):
+                safe_aa = torch.where(wt_valid, aa_u8, torch.zeros_like(aa_u8))
+                log_p = F.log_softmax(wt_cond, dim=-1)
+                nll_tok = -torch.gather(log_p, dim=-1, index=safe_aa.unsqueeze(-1)).squeeze(-1)
+                pred_aa = wt_cond.argmax(dim=-1)
+                correct_tok = (pred_aa == safe_aa) & wt_valid
+
+                vf = wt_valid.to(torch.float32)
+                acc.wt_nll_sum += float((nll_tok * vf).sum().item())
+                acc.wt_correct += float(correct_tok.to(torch.float32).sum().item())
+                acc.wt_count += float(vf.sum().item())
+
+                # Per-stratum breakdown
+                for b_idx in range(res_mask.shape[0]):
+                    s_name = _STRATUM_NAMES.get(int(strata[b_idx].item()), "other")
+                    vb = vf[b_idx]
+                    cnt_b = float(vb.sum().item())
+                    if cnt_b > 0.0:
+                        acc.stratum_nll[s_name] = acc.stratum_nll.get(s_name, 0.0) + float((nll_tok[b_idx] * vb).sum().item())
+                        acc.stratum_correct[s_name] = acc.stratum_correct.get(s_name, 0.0) + float(correct_tok[b_idx].to(torch.float32).sum().item())
+                        acc.stratum_count[s_name] = acc.stratum_count.get(s_name, 0.0) + cnt_b
+
+            # Multi-homolog Potts NLL
+            homolog_aa = batch["homolog_aa_u8"]
+            homolog_valid = batch["homolog_valid"]
+            if bool(homolog_valid.any().item()):
+                for h_slot in range(int(homolog_aa.shape[1])):
+                    rv = homolog_valid[:, h_slot]
+                    if not bool(rv.any().item()):
+                        continue
+                    h_seq = homolog_aa[:, h_slot, :]
+                    h_valid = res_mask & rv.unsqueeze(1) & (h_seq >= 0) & (h_seq < NUM_AA_CHANNELS)
+                    if not bool(h_valid.any().item()):
+                        continue
+                    safe_h = torch.where(h_valid, h_seq, torch.zeros_like(h_seq))
+                    h_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, h_seq)
+                    h_lp = F.log_softmax(h_cond, dim=-1)
+                    h_nll = -torch.gather(h_lp, dim=-1, index=safe_h.unsqueeze(-1)).squeeze(-1)
+                    hf = h_valid.to(torch.float32)
+                    acc.hom_nll_sum += float((h_nll * hf).sum().item())
+                    acc.hom_count += float(hf.sum().item())
+
+            # Deep-MSA KL
+            deep_aa = batch["deep_aa_target"]
+            deep_valid = batch["deep_msa_valid"] & res_mask
+            if bool(deep_valid.any().item()):
+                log_p = F.log_softmax(wt_cond, dim=-1)
+                q_c = deep_aa.clamp_min(1.0e-7)
+                kl = torch.where(deep_aa > 0.0, deep_aa * (torch.log(q_c) - log_p), torch.zeros_like(log_p)).sum(dim=-1)
+                df = deep_valid.to(torch.float32)
+                acc.deep_kl_sum += float((kl * df).sum().item())
+                acc.deep_count += float(df.sum().item())
+
+            # Indel BCE & Deletion AUROC
+            indel_valid = (
+                res_mask
+                & ((aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0).unsqueeze(1)
+                & ((aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0)
+            )
+            if bool(indel_valid.any().item()):
+                ind_tgt = aux_cont[:, :, 2:4].clamp(0.0, 1.0)
+                bce = F.binary_cross_entropy_with_logits(indel_logits, ind_tgt, reduction="none")
+                ivf = indel_valid.unsqueeze(-1).to(torch.float32)
+                acc.indel_bce_sum += float((bce * ivf).sum().item())
+                acc.indel_count += float(ivf.sum().item()) * 2.0
+                if auroc_seen < auroc_cap:
+                    del_s = indel_logits[:, :, 0][indel_valid].detach().cpu().numpy()
+                    del_y = (ind_tgt[:, :, 0][indel_valid] >= 0.10).detach().cpu().numpy()
+                    acc.del_scores.append(del_s)
+                    acc.del_labels.append(del_y)
+                    auroc_seen += int(del_s.size)
+
+            # Aux AUROCs (bounded sample count)
+            if compute_aux_metrics and outputs.aux is not None and auroc_seen < auroc_cap * 2:
+                m_iface = res_mask & ((aux_flags & int(AuxPresenceFlags.BIOASSEMBLY_INTERFACE)) != 0).unsqueeze(1)
+                if bool(m_iface.any().item()):
+                    acc.iface_scores.append(outputs.aux.interface_logits[m_iface].detach().cpu().numpy())
+                    y_if = ((aux_site_flags & int(ResidueAuxBits.BIOASSEMBLY_INTERFACE)) != 0)[m_iface]
+                    acc.iface_labels.append(y_if.detach().cpu().numpy())
+                m_sprot = res_mask & ((aux_flags & int(AuxPresenceFlags.SPROT_ACTIVE_SITE)) != 0).unsqueeze(1)
+                if bool(m_sprot.any().item()):
+                    # Aggregate Swiss-Prot active/binding score (max over ch 2..3)
+                    sc_sp = outputs.aux.func_site_logits[:, :, 2:4].max(dim=-1).values[m_sprot]
+                    y_sp = (
+                        ((aux_site_flags & int(ResidueAuxBits.SPROT_ACT_SITE | ResidueAuxBits.SPROT_BINDING)) != 0)[m_sprot]
+                    )
+                    acc.func_scores.append(sc_sp.detach().cpu().numpy())
+                    acc.func_labels.append(y_sp.detach().cpu().numpy())
+    finally:
+        ds.close()
+        if was_training:
+            model.train()
+
+    return acc.finalize()
+
+
+def evaluate_three_regimes(
+    model: VepPottsGnn,
+    shard_dir: str | Path,
+    shard_files: tuple[str, ...],
+    val_metas: list[SampleIndexMeta],
+    *,
+    device: torch.device,
+    graph_cfg: DualGraphConfig,
+    eval_max_tokens: int = 8_192,
+    max_batch_size: int = 32,
+    num_workers: int = 0,
+    use_bf16: bool = False,
+) -> dict[str, Any]:
+    """Runs 3-regime evaluation isolating bimodal monotonicity cohort from unimodal strata."""
+    bimodal = [m for m in val_metas if m.has_3d and m.has_msa]
+    msa_only_cohort = [m for m in val_metas if (not m.has_3d) and m.has_msa]
+    orphan_3d_cohort = [m for m in val_metas if m.has_3d and (not m.has_msa)]
+
+    res_dual = evaluate_cohort_regime(
+        model, shard_dir, shard_files, bimodal,
+        regime=ModalityRegime.DUAL_3D_MSA, device=device, graph_cfg=graph_cfg,
+        eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+        num_workers=num_workers, use_bf16=use_bf16,
+    )
+    res_3d = evaluate_cohort_regime(
+        model, shard_dir, shard_files, bimodal,
+        regime=ModalityRegime.STRUCT_3D_ONLY, device=device, graph_cfg=graph_cfg,
+        eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+        num_workers=num_workers, use_bf16=use_bf16,
+    )
+    res_msa = evaluate_cohort_regime(
+        model, shard_dir, shard_files, bimodal,
+        regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
+        eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+        num_workers=num_workers, use_bf16=use_bf16,
+    )
+
+    unimodal: dict[str, Any] = {}
+    if msa_only_cohort:
+        unimodal["msa_only_native"] = evaluate_cohort_regime(
+            model, shard_dir, shard_files, msa_only_cohort,
+            regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
+            eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+            num_workers=num_workers, use_bf16=use_bf16,
+        )
+    if orphan_3d_cohort:
+        unimodal["orphan_3d_native"] = evaluate_cohort_regime(
+            model, shard_dir, shard_files, orphan_3d_cohort,
+            regime=ModalityRegime.STRUCT_3D_ONLY, device=device, graph_cfg=graph_cfg,
+            eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
+            num_workers=num_workers, use_bf16=use_bf16,
+        )
+
+    dual_nll = float(res_dual["wt_nll"])
+    nll_3d = float(res_3d["wt_nll"])
+    nll_msa = float(res_msa["wt_nll"])
+    monotonic = (
+        len(bimodal) > 0
+        and math.isfinite(dual_nll)
+        and math.isfinite(nll_3d)
+        and math.isfinite(nll_msa)
+        and (dual_nll < nll_3d)
+        and (dual_nll < nll_msa)
+    )
+
+    return {
+        "cohort_counts": {
+            "total_val": len(val_metas),
+            "bimodal_3d_and_msa": len(bimodal),
+            "unimodal_msa_only": len(msa_only_cohort),
+            "unimodal_orphan_3d": len(orphan_3d_cohort),
+        },
+        "bimodal_regimes": {
+            "3d_plus_msa": res_dual,
+            "3d_only": res_3d,
+            "msa_only": res_msa,
+        },
+        "unimodal_strata": unimodal,
+        "monotonicity_gate": {
+            "cohort": "bimodal_3d_and_msa",
+            "dual_wt_nll": dual_nll,
+            "struct3d_wt_nll": nll_3d,
+            "msa_only_wt_nll": nll_msa,
+            "dual_beats_3d": dual_nll < nll_3d,
+            "dual_beats_msa": dual_nll < nll_msa,
+            "passed": monotonic,
+        },
+    }
+
+
+def load_model_from_checkpoint(
+    ckpt_path: str | Path,
+    *,
+    device: torch.device,
+    use_raw_weights: bool = False,
+) -> tuple[VepPottsGnn, dict[str, Any]]:
+    """Loads unwrapped VepPottsGnn using authoritative EMA weights unless `--use-raw-weights`."""
+    payload = torch.load(Path(ckpt_path), map_location="cpu", weights_only=False)
+    cfg = VepModelConfig.from_dict(payload["model_config"])
+    model = VepPottsGnn(cfg)
+    if not use_raw_weights and payload.get("ema_state_dict") is not None:
+        raw_sd = payload["ema_state_dict"]
+        weights_src = "ema"
+    else:
+        raw_sd = payload["model_state_dict"]
+        weights_src = payload.get("weights_source", "raw")
+    clean_sd = {
+        (k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k): v
+        for k, v in raw_sd.items()
+    }
+    model.load_state_dict(clean_sd, strict=True)
+    model.to(device)
+    model.eval()
+    return model, {"weights_source": weights_src, "epoch": payload.get("epoch"), "global_step": payload.get("global_step")}
+
+
+@torch.no_grad()
+def benchmark_single_chain_latency(
+    model: VepPottsGnn,
+    device: torch.device,
+    seq_len: int = 256,
+    iters: int = 5,
+) -> dict[str, float]:
+    """Measures single-chain 1-pass forward latency (ms/protein) for `L=seq_len`."""
+    from .constants import VEP_BASE_NODE_DIM
+
+    k = model.cfg.k_neighbors
+    batch = {
+        "res_mask": torch.ones((1, seq_len), dtype=torch.bool, device=device),
+        "base_node_feat": torch.zeros((1, seq_len, VEP_BASE_NODE_DIM), dtype=torch.float32, device=device),
+        "coord_n_ca_c_o": torch.randn((1, seq_len, 4, 3), dtype=torch.float32, device=device),
+        "coord_mask": torch.ones((1, seq_len), dtype=torch.bool, device=device),
+        "regimes": torch.zeros((1,), dtype=torch.long, device=device),
+        "nbr_idx": torch.randint(0, seq_len, (1, seq_len, k), dtype=torch.long, device=device),
+        "edge_mask": torch.ones((1, seq_len, k), dtype=torch.bool, device=device),
+        "has_3d_edge": torch.ones((1, seq_len, k), dtype=torch.bool, device=device),
+        "rev_edge_slot": torch.zeros((1, seq_len, k), dtype=torch.long, device=device),
+        "apc_mi_val": torch.zeros((1, seq_len, k), dtype=torch.float32, device=device),
+    }
+    model.eval()
+    # Warmup
+    _ = model(batch, return_aux=False)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    times: list[float] = []
+    for _ in range(max(iters, 1)):
+        t0 = time.perf_counter()
+        _ = model(batch, return_aux=False)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        times.append((time.perf_counter() - t0) * 1000.0)
+    return {
+        "seq_len": float(seq_len),
+        "median_ms": float(np.median(times)),
+        "mean_ms": float(np.mean(times)),
+    }
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(description="3-regime unseen-fold PVVEP01 evaluator & monotonicity gate.")
+    parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint (best.pt or last.pt)")
+    parser.add_argument("--shards-dir", required=True, help="PVVSHD01 shards directory")
+    parser.add_argument("--val-fold", type=int, default=1, help="Held-out fold to evaluate (default: 1)")
+    parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap for fast smoke evaluation")
+    parser.add_argument("--eval-max-tokens", type=int, default=8_192, help="Strict padded B * L_max token budget")
+    parser.add_argument("--max-batch-size", type=int, default=32)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    parser.add_argument("--amp", default="none", choices=("bf16", "none"))
+    parser.add_argument("--use-raw-weights", action="store_true", help="Evaluate raw weights instead of EMA")
+    parser.add_argument("--bench-latency", action="store_true", help="Include single-chain L=256 latency benchmark")
+    parser.add_argument("--out-json", default=None, help="Optional atomic output report JSON path")
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else ("cpu" if args.device == "auto" else args.device))
+    model, ckpt_meta = load_model_from_checkpoint(args.checkpoint, device=device, use_raw_weights=args.use_raw_weights)
+    shard_files, val_metas = scan_corpus_metadata(args.shards_dir, folds={args.val_fold}, max_samples=args.max_val_samples)
+
+    graph_cfg = DualGraphConfig.for_k(
+        k_neighbors=model.cfg.k_neighbors,
+        num_rbf=model.cfg.num_rbf,
+        max_rel_pos=model.cfg.max_rel_pos,
+    )
+    report = evaluate_three_regimes(
+        model=model,
+        shard_dir=args.shards_dir,
+        shard_files=shard_files,
+        val_metas=val_metas,
+        device=device,
+        graph_cfg=graph_cfg,
+        eval_max_tokens=args.eval_max_tokens,
+        max_batch_size=args.max_batch_size,
+        num_workers=args.num_workers,
+        use_bf16=(args.amp == "bf16"),
+    )
+    report["checkpoint"] = str(args.checkpoint)
+    report["checkpoint_meta"] = ckpt_meta
+    report["val_fold"] = args.val_fold
+    report["device"] = str(device)
+    if args.bench_latency:
+        report["latency_bench"] = benchmark_single_chain_latency(model, device=device, seq_len=256, iters=5)
+
+    if args.out_json is not None:
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.with_name(f".tmp_{out_p.name}.{os.getpid()}")
+        try:
+            with open(tmp_p, "wb") as fh:
+                fh.write((json.dumps(report, indent=2) + "\n").encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_p, out_p)
+        except BaseException:
+            tmp_p.unlink(missing_ok=True)
+            raise
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    _cli()
