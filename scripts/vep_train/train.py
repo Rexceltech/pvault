@@ -420,6 +420,51 @@ class SingleFlightHfSyncer:
 # ---------------------------------------------------------------------------
 
 
+SELECT_METRIC_CHOICES: tuple[str, ...] = ("dual_wt_nll", "homolog_plus_kl", "composite")
+
+
+def compute_selection_metric(eval_report: dict[str, Any], select_metric: str) -> float:
+    """Computes lower-is-better checkpoint selection scalar from `evaluate_three_regimes` or `evaluate_fast_dual_only`.
+
+    Uses bimodal `3d_plus_msa` (available on every epoch including `fast_dual_only`) with fallback
+    to `unimodal_strata.msa_only_native` when the validation slice contains zero bimodal records.
+    """
+    bimodal_cnt = int(eval_report.get("cohort_counts", {}).get("bimodal_3d_and_msa", 0))
+    reg: dict[str, Any] | None = (
+        eval_report.get("bimodal_regimes", {}).get("3d_plus_msa")
+        if bimodal_cnt > 0
+        else eval_report.get("unimodal_strata", {}).get("msa_only_native")
+    )
+    if reg is None:
+        return float("inf")
+
+    wt_raw = reg.get("wt_nll")
+    wt_val = float(wt_raw) if wt_raw is not None else float("inf")
+
+    if select_metric == "dual_wt_nll":
+        if not math.isfinite(wt_val) and bimodal_cnt > 0:
+            unim = eval_report.get("unimodal_strata", {}).get("msa_only_native")
+            return float(unim["wt_nll"]) if (unim is not None and unim.get("wt_nll") is not None) else float("inf")
+        return wt_val
+
+    hom_raw = reg.get("homolog_nll")
+    kl_raw = reg.get("deep_msa_kl")
+    if hom_raw is None or kl_raw is None:
+        return float("inf")
+    hom_val = float(hom_raw)
+    kl_val = float(kl_raw)
+    if not (math.isfinite(hom_val) and math.isfinite(kl_val)):
+        return float("inf")
+
+    if select_metric == "homolog_plus_kl":
+        return hom_val + kl_val
+    if select_metric == "composite":
+        if not math.isfinite(wt_val):
+            return float("inf")
+        return 0.5 * hom_val + 0.5 * kl_val + 0.25 * wt_val
+    raise ValueError(f"Unsupported select_metric={select_metric!r}; expected one of {SELECT_METRIC_CHOICES}")
+
+
 @dataclass(frozen=True)
 class VepTrainConfig:
     """Immutable training configuration persisted inside checkpoints."""
@@ -439,6 +484,7 @@ class VepTrainConfig:
     max_nonfinite_steps: int = 5
     eval_every: int = 1
     profile_steps: int = 0
+    select_metric: str = "dual_wt_nll"
     max_train_samples: int | None = None
     max_val_samples: int | None = None
     batch: TokenBatchConfig = TokenBatchConfig()
@@ -463,6 +509,8 @@ class VepTrainConfig:
             raise ValueError(f"eval_every must be >= 1, got {self.eval_every}")
         if self.profile_steps < 0:
             raise ValueError(f"profile_steps must be >= 0, got {self.profile_steps}")
+        if self.select_metric not in SELECT_METRIC_CHOICES:
+            raise ValueError(f"select_metric must be one of {SELECT_METRIC_CHOICES}, got {self.select_metric!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -481,6 +529,7 @@ class VepTrainConfig:
             "max_nonfinite_steps": self.max_nonfinite_steps,
             "eval_every": self.eval_every,
             "profile_steps": self.profile_steps,
+            "select_metric": self.select_metric,
             "max_train_samples": self.max_train_samples,
             "max_val_samples": self.max_val_samples,
             "batch": asdict(self.batch),
@@ -827,7 +876,11 @@ def train_vep_model(
             restore_rng_state(ckpt["rng_state"])
         start_epoch = int(ckpt["epoch"]) + 1
         global_step = int(ckpt.get("global_step", 0))
-        best_val_nll = float(ckpt.get("best_val_nll", float("inf")))
+        saved_select_metric = ckpt.get("select_metric_name", ckpt.get("train_config", {}).get("select_metric", "dual_wt_nll"))
+        if saved_select_metric == train_cfg.select_metric:
+            best_val_nll = float(ckpt.get("best_val_nll", float("inf")))
+        else:
+            best_val_nll = float("inf")
         metrics_rows = [r for r in load_validated_metrics_jsonl(metrics_path) if int(r.get("epoch", 0)) < start_epoch]
 
     last_mono_epoch: int | None = None
@@ -1056,13 +1109,7 @@ def train_vep_model(
                 torch.cuda.synchronize()
             eval_elapsed = time.perf_counter() - t_eval0
 
-            dual_nll = float(last_eval["bimodal_regimes"]["3d_plus_msa"]["wt_nll"])
-            # Primary selection metric: bimodal 3D+MSA WT NLL (fallback to unimodal MSA if val slice has 0 bimodal)
-            if not math.isfinite(dual_nll) or last_eval["cohort_counts"]["bimodal_3d_and_msa"] == 0:
-                unim = last_eval.get("unimodal_strata", {}).get("msa_only_native")
-                val_metric = float(unim["wt_nll"]) if unim is not None else float("inf")
-            else:
-                val_metric = dual_nll
+            val_metric = compute_selection_metric(last_eval, train_cfg.select_metric)
 
             is_best = math.isfinite(val_metric) and val_metric < best_val_nll
             if is_best:
@@ -1078,6 +1125,8 @@ def train_vep_model(
                 "skipped_nonfinite": ep_skipped_nonfinite,
                 "train_loss": ep_loss_mean,
                 "train_terms": mean_terms,
+                "select_metric_name": train_cfg.select_metric,
+                "val_metric_value": val_metric,
                 "val_metric_nll": val_metric,
                 "best_val_nll": best_val_nll,
                 "is_best": is_best,
@@ -1097,6 +1146,7 @@ def train_vep_model(
             last_payload: dict[str, Any] = {
                 "epoch": epoch,
                 "global_step": global_step,
+                "select_metric_name": train_cfg.select_metric,
                 "best_val_nll": best_val_nll,
                 "weights_source": "ema" if ema is not None else "raw",
                 "model_config": model_cfg.to_dict(),
@@ -1115,6 +1165,7 @@ def train_vep_model(
                 best_payload: dict[str, Any] = {
                     "epoch": epoch,
                     "global_step": global_step,
+                    "select_metric_name": train_cfg.select_metric,
                     "best_val_nll": best_val_nll,
                     "weights_source": "ema" if ema is not None else "raw",
                     "model_config": model_cfg.to_dict(),
@@ -1140,9 +1191,10 @@ def train_vep_model(
                 )
                 mode_tag = "fast"
 
+            metric_label = "val_3d_msa_nll" if train_cfg.select_metric == "dual_wt_nll" else f"val_{train_cfg.select_metric}"
             print(
                 f"[epoch {epoch}/{train_cfg.epochs}] step={global_step} train_loss={row['train_loss']:.4f} "
-                f"val_3d_msa_nll={val_metric:.4f} best={best_val_nll:.4f} "
+                f"{metric_label}={val_metric:.4f} best={best_val_nll:.4f} "
                 f"eval_mode={mode_tag} mono={mono_str} "
                 f"tok/s={row['tokens_per_sec']:.0f} (train={train_elapsed:.1f}s eval={eval_elapsed:.1f}s total={ep_elapsed:.1f}s)",
                 flush=True,
@@ -1168,6 +1220,7 @@ def train_vep_model(
         "param_counts": param_counts,
         "epochs_completed": len(metrics_rows),
         "global_step": global_step,
+        "select_metric_name": train_cfg.select_metric,
         "best_val_nll": best_val_nll,
         "last_eval": last_eval,
     }
@@ -1188,6 +1241,12 @@ def _cli() -> None:
     parser.add_argument("--max-batch-size", type=int, default=32)
     parser.add_argument("--eval-every", type=int, default=1, help="Run full 5-pass 3-regime eval every N epochs (1 = every epoch; off-epochs run fast bimodal 3D+MSA)")
     parser.add_argument("--profile-steps", type=int, default=0, help="Opt-in single-window PyTorch profiler active steps in first epoch (0 = disabled, 0%% overhead)")
+    parser.add_argument(
+        "--select-metric",
+        default="dual_wt_nll",
+        choices=SELECT_METRIC_CHOICES,
+        help="Best-checkpoint selection metric on bimodal 3D+MSA validation (default: dual_wt_nll)",
+    )
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--lr-min", type=float, default=2.0e-5)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -1208,8 +1267,22 @@ def _cli() -> None:
     parser.add_argument("--pdb100-weight", type=float, default=1.2)
     parser.add_argument("--afdb-weight", type=float, default=1.0)
     parser.add_argument("--msa-only-weight", type=float, default=1.0)
+    # MSA anti-shortcut augmentation knobs
+    parser.add_argument("--msa-col-mask-prob", type=float, default=0.15, help="Per-column MSA masking probability during training (default: 0.15)")
+    parser.add_argument(
+        "--shallow-shell-drop-prob",
+        type=float,
+        default=0.0,
+        help="Training-only probability of dropping shallowest shell 0 (id > 70%% + anchor row 0) while preserving deeper shells & APC-MI (default: 0.0)",
+    )
     # Individually toggleable loss weights (enables 1-flag baseline vs. aux ablations)
     parser.add_argument("--w-potts-wt", type=float, default=1.0)
+    parser.add_argument(
+        "--w-potts-wt-with-msa",
+        type=float,
+        default=None,
+        help="Optional WT NLL loss multiplier for MSA-active samples (DUAL_3D_MSA/MSA_ONLY); defaults to --w-potts-wt when omitted",
+    )
     parser.add_argument("--w-potts-homolog", type=float, default=0.5)
     parser.add_argument("--w-deep-kl", type=float, default=0.5)
     parser.add_argument("--w-indel", type=float, default=0.25)
@@ -1233,6 +1306,7 @@ def _cli() -> None:
     )
     loss_weights = VepLossWeights(
         w_potts_wt=args.w_potts_wt,
+        w_potts_wt_with_msa=args.w_potts_wt_with_msa,
         w_potts_homolog=args.w_potts_homolog,
         w_deep_kl=args.w_deep_kl,
         w_indel=args.w_indel,
@@ -1258,6 +1332,7 @@ def _cli() -> None:
         num_workers=args.num_workers,
         eval_every=args.eval_every,
         profile_steps=args.profile_steps,
+        select_metric=args.select_metric,
         max_train_samples=args.max_train_samples,
         max_val_samples=args.max_val_samples,
         batch=TokenBatchConfig(
@@ -1269,6 +1344,10 @@ def _cli() -> None:
             pdb100=args.pdb100_weight,
             afdb_swissprot=args.afdb_weight,
             msa_only=args.msa_only_weight,
+        ),
+        dropout_cfg=ModalityDropoutConfig(
+            msa_col_mask_prob=args.msa_col_mask_prob,
+            shallow_shell_drop_prob=args.shallow_shell_drop_prob,
         ),
         loss_weights=loss_weights,
     )

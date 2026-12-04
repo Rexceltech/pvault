@@ -205,6 +205,131 @@ class TestFeaturesAndDualGraphNoTorch(unittest.TestCase):
                 self.assertAlmostEqual(float(c_dedup.base_node_feat[0, 100]), 1.2 / 6.0, places=3)
                 del s0, s_msa_only, s_3d_only, s_dedup, rec_no3d, rec_nomsa, rec_dedup
 
+    def test_shallow_shell_drop_only_zeroes_shell_0_and_preserves_deeper_shells(self) -> None:
+        """v1.1 shallow-shell dropout zeroes strictly shell 0 (id>70% + anchor row 0), preserving shells 1 & 2, APC-MI & INV-VEP-NO-WT-LEAK-1."""
+        from dataclasses import replace
+
+        from vep_train.constants import SHALLOWEST_PHYLO_SHELL_IDX
+
+        self.assertEqual(SHALLOWEST_PHYLO_SHELL_IDX, 0)
+        with self.assertRaises(ValueError):
+            ModalityDropoutConfig(shallow_shell_drop_prob=-0.01)
+        with self.assertRaises(ValueError):
+            ModalityDropoutConfig(shallow_shell_drop_prob=1.01)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entry = _write_synthetic_shard(root, "shard_000.pvvshd", [0])
+            manifest = {"format_magic": "PVVSHD01", "format_version": 1, "hub_cap": {}, "shards": [entry]}
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with PvvshdCorpus(root) as corpus:
+                s0 = corpus[0]
+                seq_len = int(s0.record["seq_len"])
+
+                # Build 3 distinct non-zero shells (shell 0, shell 1, shell 2) by overriding the shard's phylo_shells_u8 view
+                rec3 = s0.record.copy()
+                rec3["shell_present_mask"] = 0b111  # shells 0, 1, 2 all populated for distinct tier 0
+                rec3["shell_block_offset"] = 0
+                rec3["shell_log1p_neff_f16"] = np.array([3.6, 2.4, 1.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float16)
+
+                shells_3 = np.zeros((3 * seq_len, 20), dtype=np.uint8)
+                shells_3[0:seq_len, 0] = 255  # shell 0 -> AA 0
+                shells_3[seq_len : 2 * seq_len, 5] = 255  # shell 1 -> AA 5
+                shells_3[2 * seq_len : 3 * seq_len, 12] = 255  # shell 2 -> AA 12
+
+                class _FakeShard:
+                    def __init__(self, orig_shard: object, phylo_shells: np.ndarray) -> None:
+                        self._orig = orig_shard
+                        self.phylo_shells_u8 = phylo_shells
+
+                    def __getattr__(self, name: str) -> object:
+                        return getattr(self._orig, name)
+
+                s3 = replace(s0, record=rec3, _shard=_FakeShard(s0._shard, shells_3))
+
+                # 1. Default shallow_shell_drop_prob=0.0 matches explicit 0.0 bit-for-bit (exact RNG stream parity)
+                cfg_default = ModalityDropoutConfig()
+                cfg_zero = ModalityDropoutConfig(shallow_shell_drop_prob=0.0)
+                c_def = build_compact_sample_numpy(
+                    s3, is_training=True, forced_regime=ModalityRegime.DUAL_3D_MSA,
+                    dropout_cfg=cfg_default, rng=make_sample_rng(77, 3, 0),
+                )
+                c_zero = build_compact_sample_numpy(
+                    s3, is_training=True, forced_regime=ModalityRegime.DUAL_3D_MSA,
+                    dropout_cfg=cfg_zero, rng=make_sample_rng(77, 3, 0),
+                )
+                np.testing.assert_array_equal(c_def.base_node_feat, c_zero.base_node_feat)
+                np.testing.assert_array_equal(c_def.coord_n_ca_c_o, c_zero.coord_n_ca_c_o)
+                np.testing.assert_array_equal(c_def.apc_mi_val, c_zero.apc_mi_val)
+
+                # 2. shallow_shell_drop_prob=1.0 during training zeroes ONLY shell 0 (channels 35:55, 95, 98)
+                cfg_nodrop = ModalityDropoutConfig(
+                    msa_col_mask_prob=0.0, shallow_shell_drop_prob=0.0,
+                    coord_noise_min_angstrom=0.0, coord_noise_max_angstrom=0.0,
+                )
+                cfg_drop = ModalityDropoutConfig(
+                    msa_col_mask_prob=0.0, shallow_shell_drop_prob=1.0,
+                    coord_noise_min_angstrom=0.0, coord_noise_max_angstrom=0.0,
+                )
+                for reg in (ModalityRegime.DUAL_3D_MSA, ModalityRegime.MSA_ONLY):
+                    c_keep = build_compact_sample_numpy(
+                        s3, is_training=True, forced_regime=reg,
+                        dropout_cfg=cfg_nodrop, rng=make_sample_rng(91, 1, 0),
+                    )
+                    c_drop = build_compact_sample_numpy(
+                        s3, is_training=True, forced_regime=reg,
+                        dropout_cfg=cfg_drop, rng=make_sample_rng(91, 1, 0),
+                    )
+                    # Baseline sanity: shell 0 was populated before drop
+                    self.assertGreater(float(c_keep.base_node_feat[:, 35:55].sum()), 0.0)
+                    self.assertGreater(float(c_keep.base_node_feat[:, 95].sum()), 0.0)
+                    self.assertAlmostEqual(float(c_keep.base_node_feat[0, 98]), 3.6 / 6.0, places=3)
+
+                    # Shell 0 frequency (35..55), presence (95), and log1p_neff (98) MUST be strictly 0.0
+                    self.assertEqual(float(np.abs(c_drop.base_node_feat[:, 35:55]).max()), 0.0)
+                    self.assertEqual(float(np.abs(c_drop.base_node_feat[:, 95]).max()), 0.0)
+                    self.assertEqual(float(np.abs(c_drop.base_node_feat[:, 98]).max()), 0.0)
+
+                    # Deeper shells 1 & 2 (55..95), presence (96..98), log1p_neff (99..101), tier scalars & flags (101..108),
+                    # 3D block (0..35), positional block (108..117), and APC-MI edges MUST be preserved bit-for-bit!
+                    np.testing.assert_array_equal(c_drop.base_node_feat[:, 0:35], c_keep.base_node_feat[:, 0:35])
+                    np.testing.assert_array_equal(c_drop.base_node_feat[:, 55:95], c_keep.base_node_feat[:, 55:95])
+                    np.testing.assert_array_equal(c_drop.base_node_feat[:, 96:98], c_keep.base_node_feat[:, 96:98])
+                    np.testing.assert_array_equal(c_drop.base_node_feat[:, 99:117], c_keep.base_node_feat[:, 99:117])
+                    np.testing.assert_array_equal(c_drop.apc_mi_val, c_keep.apc_mi_val)
+                    self.assertGreater(float(c_drop.base_node_feat[:, 55:75].sum()), 0.0)
+                    self.assertGreater(float(c_drop.base_node_feat[:, 75:95].sum()), 0.0)
+                    self.assertAlmostEqual(float(c_drop.base_node_feat[0, 99]), 2.4 / 6.0, places=3)
+                    self.assertAlmostEqual(float(c_drop.base_node_feat[0, 100]), 1.2 / 6.0, places=3)
+
+                # 3. Eval mode (is_training=False) MUST ignore shallow_shell_drop_prob=1.0
+                c_eval = build_compact_sample_numpy(
+                    s3, is_training=False, forced_regime=ModalityRegime.DUAL_3D_MSA,
+                    dropout_cfg=cfg_drop, rng=make_sample_rng(91, 1, 0),
+                )
+                self.assertGreater(float(c_eval.base_node_feat[:, 35:55].sum()), 0.0)
+                self.assertGreater(float(c_eval.base_node_feat[:, 95].sum()), 0.0)
+                self.assertAlmostEqual(float(c_eval.base_node_feat[0, 98]), 3.6 / 6.0, places=3)
+
+                # 4. INV-VEP-NO-WT-LEAK-1 under shallow_shell_drop_prob=1.0
+                s3_mut = replace(
+                    s3,
+                    aa_u8=((s3.aa_u8 + 9) % 20).astype(np.uint8),
+                    homolog_aa_u8=((s3.homolog_aa_u8 + 3) % 20).astype(np.uint8),
+                    pvtopo_posteriors_f16=np.eye(13, dtype=np.float16)[np.arange(seq_len) % 13],
+                    coord_qual_f16=np.full(seq_len, 4.2, dtype=np.float16),
+                )
+                c_leak_a = build_compact_sample_numpy(
+                    s3, is_training=True, forced_regime=ModalityRegime.DUAL_3D_MSA,
+                    dropout_cfg=cfg_drop, rng=make_sample_rng(99, 2, 0),
+                )
+                c_leak_b = build_compact_sample_numpy(
+                    s3_mut, is_training=True, forced_regime=ModalityRegime.DUAL_3D_MSA,
+                    dropout_cfg=cfg_drop, rng=make_sample_rng(99, 2, 0),
+                )
+                np.testing.assert_array_equal(c_leak_a.base_node_feat, c_leak_b.base_node_feat)
+                del s0, s3, s3_mut, rec3
+
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch not installed")
 class TestModelLossesAndResumeTorch(unittest.TestCase):
@@ -1128,6 +1253,245 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
         (out_ind.h_i.sum() + out_ind.J_ij.sum() + out_ind.indel_logits.sum()).backward()
         bf16_scatters = [op for op, dt in ind_bw_ops if dt == torch.bfloat16]
         self.assertEqual(bf16_scatters, [], msg=f"Unexpected bf16 scatter/index ops after Inductor decomp: {ind_bw_ops}")
+
+    def test_regime_aware_w_potts_wt_with_msa_mixed_batch_and_parity(self) -> None:
+        """v1.1 regime-aware WT loss weighting applies exact per-sample weights in mixed batches and matches None bit-for-bit."""
+        from dataclasses import replace
+
+        from vep_train.features import collate_vep_batch
+        from vep_train.losses import VepLossWeights, compute_vep_losses
+        from vep_train.model import VepModelConfig, VepPottsGnn, potts_conditional_logits
+
+        with self.assertRaises(ValueError):
+            VepLossWeights(w_potts_wt_with_msa=-0.1)
+        with self.assertRaises(ValueError):
+            VepLossWeights(w_potts_wt_with_msa=float("nan"))
+
+        torch.manual_seed(2026)
+        cfg = VepModelConfig.for_hidden_dim(32, num_layers=1, k_neighbors=16, dropout=0.0)
+        gcfg = DualGraphConfig.for_k(k_neighbors=16)
+        model = VepPottsGnn(cfg)
+        model.eval()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build_synthetic_corpus_dir(Path(td), [0, 0, 0])
+            with PvvshdCorpus(root) as corpus:
+                s0 = replace(corpus[0], coord_n_ca_c_o_f32=_make_helix_coords(36, seed=1))
+                s1 = replace(corpus[1], coord_n_ca_c_o_f32=_make_helix_coords(36, seed=2))
+                s2 = replace(corpus[2], coord_n_ca_c_o_f32=_make_helix_coords(36, seed=3))
+
+                c_dual = build_compact_sample_numpy(s0, is_training=False, forced_regime=ModalityRegime.DUAL_3D_MSA, graph_cfg=gcfg)
+                c_3d = build_compact_sample_numpy(s1, is_training=False, forced_regime=ModalityRegime.STRUCT_3D_ONLY, graph_cfg=gcfg)
+                c_msa = build_compact_sample_numpy(s2, is_training=False, forced_regime=ModalityRegime.MSA_ONLY, graph_cfg=gcfg)
+                # Make c_3d shorter (24 residues) to exercise padding alongside 36-aa samples
+                c_3d_short = replace(
+                    c_3d,
+                    seq_len=24,
+                    base_node_feat=c_3d.base_node_feat[:24],
+                    coord_n_ca_c_o=c_3d.coord_n_ca_c_o[:24],
+                    coord_mask=c_3d.coord_mask[:24],
+                    nbr_idx=np.minimum(c_3d.nbr_idx[:24], 23),
+                    edge_mask=(c_3d.edge_mask[:24] & (c_3d.nbr_idx[:24] < 24)),
+                    has_3d_edge=(c_3d.has_3d_edge[:24] & (c_3d.nbr_idx[:24] < 24)),
+                    rev_edge_slot=compute_reciprocal_edge_slots(
+                        np.minimum(c_3d.nbr_idx[:24], 23),
+                        (c_3d.edge_mask[:24] & (c_3d.nbr_idx[:24] < 24)),
+                    ),
+                    apc_mi_val=c_3d.apc_mi_val[:24],
+                    aa_u8=c_3d.aa_u8[:24],
+                    homolog_aa_u8=c_3d.homolog_aa_u8[:, :24],
+                    deep_aa_target=c_3d.deep_aa_target[:24],
+                    deep_msa_valid=c_3d.deep_msa_valid[:24],
+                    aux_site_flags=c_3d.aux_site_flags[:24],
+                    aux_cont=c_3d.aux_cont[:24],
+                    pvtopo_target=c_3d.pvtopo_target[:24],
+                    phylo_kingdom_rate=c_3d.phylo_kingdom_rate[:24],
+                )
+                batch = collate_vep_batch([c_dual, c_3d_short, c_msa])
+                del s0, s1, s2
+
+        # 1. Bit-for-bit parity when w_potts_wt_with_msa is None vs equal to w_potts_wt
+        outputs = model(batch, return_aux=True)
+        w_default = VepLossWeights()
+        w_eq = VepLossWeights(w_potts_wt=1.0, w_potts_wt_with_msa=1.0)
+        b_def = compute_vep_losses(outputs, batch, w_default)
+        b_eq = compute_vep_losses(outputs, batch, w_eq)
+        self.assertEqual(float(b_def.total.item()), float(b_eq.total.item()))
+        self.assertEqual(float(b_def.potts_wt_nll.item()), float(b_eq.potts_wt_nll.item()))
+
+        # 2. Exact analytical per-sample weighting in mixed (DUAL + 3D-only + MSA-only) batch
+        w_wt_only_base = VepLossWeights(
+            w_potts_wt=1.0, w_potts_wt_with_msa=None,
+            w_potts_homolog=0.0, w_deep_kl=0.0, w_indel=0.0, w_j_l2=0.0,
+            w_aux_interface=0.0, w_aux_func_sites=0.0, w_aux_dynamics=0.0,
+            w_aux_pvtopo=0.0, w_aux_phylo_rate=0.0,
+        )
+        w_wt_only_msa = VepLossWeights(
+            w_potts_wt=1.0, w_potts_wt_with_msa=0.25,
+            w_potts_homolog=0.0, w_deep_kl=0.0, w_indel=0.0, w_j_l2=0.0,
+            w_aux_interface=0.0, w_aux_func_sites=0.0, w_aux_dynamics=0.0,
+            w_aux_pvtopo=0.0, w_aux_phylo_rate=0.0,
+        )
+        b_base = compute_vep_losses(outputs, batch, w_wt_only_base)
+        b_msa = compute_vep_losses(outputs, batch, w_wt_only_msa)
+
+        # Unweighted logged potts_wt_nll MUST remain identical for metrics.jsonl comparability
+        self.assertEqual(float(b_base.potts_wt_nll.item()), float(b_msa.potts_wt_nll.item()))
+
+        # Reference hand calculation per sample
+        wt_cond = potts_conditional_logits(outputs.h_i, outputs.J_ij, batch["nbr_idx"], batch["edge_mask"], batch["aa_u8"])
+        log_p = torch.nn.functional.log_softmax(wt_cond, dim=-1)
+        valid = batch["res_mask"] & (batch["aa_u8"] >= 0) & (batch["aa_u8"] < NUM_AA_CHANNELS)
+        safe_aa = torch.where(valid, batch["aa_u8"], torch.zeros_like(batch["aa_u8"]))
+        nll = -torch.gather(log_p, dim=-1, index=safe_aa.unsqueeze(-1)).squeeze(-1) * valid.float()
+        per_sample_nll_sum = nll.sum(dim=1)  # [3]: dual, 3d_only, msa_only
+        total_cnt = float(valid.float().sum().item())
+        expected_weighted = float(
+            (0.25 * per_sample_nll_sum[0] + 1.0 * per_sample_nll_sum[1] + 0.25 * per_sample_nll_sum[2]).item()
+        ) / total_cnt
+        self.assertAlmostEqual(float(b_msa.total.item()), expected_weighted, places=6)
+        self.assertLess(float(b_msa.total.item()), float(b_base.total.item()))
+
+        # 3. w_potts_wt_with_msa=0.0 zeroes WT gradients on DUAL & MSA_ONLY while preserving STRUCT_3D_ONLY grads
+        h_leaf = outputs.h_i.detach().clone().requires_grad_(True)
+        j_leaf = outputs.J_ij.detach().clone().requires_grad_(True)
+        out_leaf = replace(outputs, h_i=h_leaf, J_ij=j_leaf)
+        w_zero_msa = VepLossWeights(
+            w_potts_wt=1.0, w_potts_wt_with_msa=0.0,
+            w_potts_homolog=0.0, w_deep_kl=0.0, w_indel=0.0, w_j_l2=0.0,
+            w_aux_interface=0.0, w_aux_func_sites=0.0, w_aux_dynamics=0.0,
+            w_aux_pvtopo=0.0, w_aux_phylo_rate=0.0,
+        )
+        b_z = compute_vep_losses(out_leaf, batch, w_zero_msa)
+        b_z.total.backward()
+        assert h_leaf.grad is not None
+        self.assertEqual(float(h_leaf.grad[0].abs().max().item()), 0.0)  # DUAL_3D_MSA -> 0 grad
+        self.assertGreater(float(h_leaf.grad[1, :24].abs().max().item()), 0.0)  # STRUCT_3D_ONLY -> non-zero grad
+        self.assertEqual(float(h_leaf.grad[2].abs().max().item()), 0.0)  # MSA_ONLY -> 0 grad
+
+    def test_select_metric_homolog_plus_kl_and_composite_with_eval_every(self) -> None:
+        """v1.1 --select-metric (homolog_plus_kl & composite) works across --eval-every 2 and selects best.pt cleanly."""
+        from vep_train.evaluate import EvalMode
+        from vep_train.losses import VepLossWeights
+        from vep_train.model import VepModelConfig
+        from vep_train.train import (
+            VepTrainConfig,
+            compute_selection_metric,
+            load_validated_metrics_jsonl,
+            train_vep_model,
+        )
+
+        # Pure helper formula verification
+        fake_eval = {
+            "cohort_counts": {"bimodal_3d_and_msa": 2},
+            "bimodal_regimes": {
+                "3d_plus_msa": {"wt_nll": 1.2, "homolog_nll": 2.0, "deep_msa_kl": 0.8},
+                "3d_only": None,
+                "msa_only": None,
+            },
+            "unimodal_strata": {},
+        }
+        self.assertAlmostEqual(compute_selection_metric(fake_eval, "dual_wt_nll"), 1.2, places=6)
+        self.assertAlmostEqual(compute_selection_metric(fake_eval, "homolog_plus_kl"), 2.8, places=6)
+        self.assertAlmostEqual(compute_selection_metric(fake_eval, "composite"), 0.5 * 2.0 + 0.5 * 0.8 + 0.25 * 1.2, places=6)
+        with self.assertRaises(ValueError):
+            VepTrainConfig(select_metric="invalid_metric")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard_dir = self._build_synthetic_corpus_dir(root / "shards", [0, 0, 0, 0, 1, 1])
+            mcfg = VepModelConfig.for_hidden_dim(32, num_layers=1, k_neighbors=16)
+
+            for metric_name in ("homolog_plus_kl", "composite"):
+                out_dir = root / f"run_{metric_name}"
+                tcfg = VepTrainConfig(
+                    val_fold=1,
+                    epochs=4,
+                    lr=1e-3,
+                    lr_min=1e-4,
+                    warmup_steps=2,
+                    ema_decay=0.9,
+                    amp="none",
+                    num_workers=0,
+                    seed=61,
+                    eval_every=2,  # ep 1=full, ep 2=full (2%2==0), ep 3=fast_dual_only, ep 4=full (final)
+                    select_metric=metric_name,
+                    batch=TokenBatchConfig(max_tokens=256, max_batch_size=4, eval_max_tokens=256),
+                    dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.25, shallow_shell_drop_prob=0.5),
+                    loss_weights=VepLossWeights(w_potts_wt=1.0, w_potts_wt_with_msa=0.25),
+                )
+                res = train_vep_model(
+                    shards_dir=shard_dir,
+                    out_dir=out_dir,
+                    model_cfg=mcfg,
+                    train_cfg=tcfg,
+                    device=torch.device("cpu"),
+                )
+                self.assertEqual(res["epochs_completed"], 4)
+                self.assertEqual(res["select_metric_name"], metric_name)
+                self.assertTrue((out_dir / "best.pt").is_file())
+                rows = load_validated_metrics_jsonl(out_dir / "metrics.jsonl")
+                self.assertEqual(
+                    [r["eval_mode"] for r in rows],
+                    [
+                        EvalMode.FULL_3_REGIME.value,
+                        EvalMode.FULL_3_REGIME.value,
+                        EvalMode.FAST_DUAL_ONLY.value,
+                        EvalMode.FULL_3_REGIME.value,
+                    ],
+                )
+
+                running_best = float("inf")
+                best_ep = -1
+                for row in rows:
+                    self.assertEqual(row["select_metric_name"], metric_name)
+                    dual = row["eval"]["bimodal_regimes"]["3d_plus_msa"]
+                    if metric_name == "homolog_plus_kl":
+                        expected_v = float(dual["homolog_nll"]) + float(dual["deep_msa_kl"])
+                    else:
+                        expected_v = 0.5 * float(dual["homolog_nll"]) + 0.5 * float(dual["deep_msa_kl"]) + 0.25 * float(dual["wt_nll"])
+                    self.assertAlmostEqual(float(row["val_metric_value"]), expected_v, places=6)
+                    self.assertAlmostEqual(float(row["val_metric_nll"]), expected_v, places=6)
+                    if expected_v < running_best:
+                        running_best = expected_v
+                        best_ep = int(row["epoch"])
+                        self.assertTrue(bool(row["is_best"]))
+                    else:
+                        self.assertFalse(bool(row["is_best"]))
+                    self.assertAlmostEqual(float(row["best_val_nll"]), running_best, places=6)
+
+                best_ckpt = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+                self.assertEqual(int(best_ckpt["epoch"]), best_ep)
+                self.assertEqual(best_ckpt["select_metric_name"], metric_name)
+                self.assertAlmostEqual(float(best_ckpt["best_val_nll"]), running_best, places=6)
+
+            # Verify resuming into a different select_metric resets best_val_nll cleanly
+            tcfg_switch = VepTrainConfig(
+                val_fold=1,
+                epochs=5,
+                lr=1e-3,
+                lr_min=1e-4,
+                warmup_steps=2,
+                ema_decay=0.9,
+                amp="none",
+                num_workers=0,
+                seed=61,
+                eval_every=2,
+                select_metric="dual_wt_nll",
+                batch=TokenBatchConfig(max_tokens=256, max_batch_size=4, eval_max_tokens=256),
+            )
+            res_sw = train_vep_model(
+                shards_dir=shard_dir,
+                out_dir=root / "run_composite",
+                model_cfg=mcfg,
+                train_cfg=tcfg_switch,
+                device=torch.device("cpu"),
+                resume_path=root / "run_composite" / "last.pt",
+            )
+            self.assertEqual(res_sw["epochs_completed"], 5)
+            rows_sw = load_validated_metrics_jsonl(root / "run_composite" / "metrics.jsonl")
+            self.assertEqual(rows_sw[-1]["select_metric_name"], "dual_wt_nll")
+            self.assertTrue(bool(rows_sw[-1]["is_best"]))
 
 
 if __name__ == "__main__":

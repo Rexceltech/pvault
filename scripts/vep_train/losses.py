@@ -19,6 +19,7 @@ import torch.nn.functional as F
 
 from .constants import (
     AuxPresenceFlags,
+    ModalityRegime,
     NUM_AA_CHANNELS,
     ResidueAuxBits,
 )
@@ -46,6 +47,9 @@ class VepLossWeights:
     """Individually toggleable loss multipliers for primary Potts/indel and all 5 privileged aux heads."""
 
     w_potts_wt: float = 1.0
+    # Optional regime-aware WT NLL multiplier for MSA-bearing samples (`DUAL_3D_MSA` / `MSA_ONLY`);
+    # `None` defaults to `w_potts_wt` for bit-for-bit backward compatibility.
+    w_potts_wt_with_msa: float | None = None
     w_potts_homolog: float = 0.5
     w_deep_kl: float = 0.5
     w_indel: float = 0.25
@@ -62,10 +66,15 @@ class VepLossWeights:
 
     def __post_init__(self) -> None:
         for k, v in asdict(self).items():
-            if not math.isfinite(v) or v < 0.0:
+            if k == "w_potts_wt_with_msa" and v is None:
+                continue
+            if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0.0:
                 raise ValueError(f"Loss weight {k} must be finite >= 0.0, got {v!r}")
         if self.interface_pos_weight <= 0.0 or self.func_site_pos_weight <= 0.0:
             raise ValueError("pos_weight values must be > 0.0")
+
+    def effective_w_potts_wt_with_msa(self) -> float:
+        return self.w_potts_wt if self.w_potts_wt_with_msa is None else float(self.w_potts_wt_with_msa)
 
     def any_aux_enabled(self) -> bool:
         return (
@@ -76,7 +85,7 @@ class VepLossWeights:
             or self.w_aux_phylo_rate > 0.0
         )
 
-    def to_dict(self) -> dict[str, float]:
+    def to_dict(self) -> dict[str, float | None]:
         return asdict(self)
 
 
@@ -174,11 +183,30 @@ def compute_vep_losses(
         aux_site_flags = batch["aux_site_flags"].to(device=device, dtype=torch.long)
         aux_cont = batch["aux_cont"].to(device=device, dtype=torch.float32)
 
-        # 1. WT Potts Pseudolikelihood (`log P(x_i | x_{-i})`) — compute log_softmax once and reuse in Deep-MSA KL
+        # 1. WT Potts Pseudolikelihood (`log P(x_i | x_{-i})`) — compute log_softmax once and reuse in Deep-MSA KL.
+        # Keep `potts_wt_nll` logged as the unweighted mean NLL; optionally apply regime-aware
+        # `w_potts_wt_with_msa` to MSA-active samples (`regimes != STRUCT_3D_ONLY`) with zero host syncs.
         wt_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
         wt_log_p = F.log_softmax(wt_cond, dim=-1)
-        wt_nll_sum, wt_cnt = _masked_potts_nll_from_log_probs(wt_log_p, aa_u8, res_mask)
-        potts_wt_nll = wt_nll_sum / wt_cnt.clamp_min(1.0)
+        wt_valid = res_mask & (aa_u8 >= 0) & (aa_u8 < NUM_AA_CHANNELS)
+        safe_wt = torch.where(wt_valid, aa_u8, torch.zeros_like(aa_u8))
+        wt_nll_tok = -torch.gather(wt_log_p, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+        wt_valid_f = wt_valid.to(torch.float32)
+        wt_cnt_clamped = wt_valid_f.sum().clamp_min(1.0)
+        potts_wt_nll = (wt_nll_tok * wt_valid_f).sum() / wt_cnt_clamped
+
+        w_wt_msa = weights.effective_w_potts_wt_with_msa()
+        if w_wt_msa == weights.w_potts_wt:
+            weighted_potts_wt = weights.w_potts_wt * potts_wt_nll
+        else:
+            regimes = batch["regimes"].to(device=device, dtype=torch.long)
+            has_msa_regime = regimes != int(ModalityRegime.STRUCT_3D_ONLY)
+            sample_wt_w = torch.where(
+                has_msa_regime,
+                h_i.new_tensor(w_wt_msa),
+                h_i.new_tensor(weights.w_potts_wt),
+            )
+            weighted_potts_wt = (wt_nll_tok * wt_valid_f * sample_wt_w.unsqueeze(1)).sum() / wt_cnt_clamped
 
         # 2. Multi-Homolog Potts Pseudolikelihood (sequential over <= 8 slots; zero GPU syncs)
         homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)  # [B, H, L]
@@ -355,7 +383,7 @@ def compute_vep_losses(
                 aux_phylo_rate = (loss_map * mf).sum() / (mf.sum() * 2.0).clamp_min(1.0)
 
         total = (
-            weights.w_potts_wt * potts_wt_nll
+            weighted_potts_wt
             + weights.w_potts_homolog * potts_homolog_nll
             + weights.w_deep_kl * deep_kl
             + weights.w_indel * indel_bce

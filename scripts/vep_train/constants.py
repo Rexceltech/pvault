@@ -22,6 +22,11 @@ MAX_HOMOLOGS: int = 8
 TOP_K_APCMI: int = 32
 NUM_DEPTH_TIERS: int = 3
 NUM_PHYLO_SHELLS: int = 3
+# Exact shell identity ordering verified in `pvault/crates/vep-train/src/phylo_msa.rs:append_tier_phylo_shells`:
+#   shell 0 (SHALLOWEST): id > 0.70 homologs + anchor row 0 (populated if rows.len() >= 2)
+#   shell 1 (MID):        0.40 <= id <= 0.70 homologs only
+#   shell 2 (DEEPEST):    id < 0.40 homologs only
+SHALLOWEST_PHYLO_SHELL_IDX: int = 0
 NUM_AA_CHANNELS: int = 20
 AA_ALPHABET: str = "ACDEFGHIKLMNPQRSTVWY"
 NUM_AUX_CONT_CHANNELS: int = 4

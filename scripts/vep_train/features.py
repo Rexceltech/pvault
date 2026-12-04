@@ -36,6 +36,7 @@ from .constants import (
     NUM_PVTOPO_STATES,
     NUM_TIER_SCALAR_CHANNELS,
     ResidueAuxBits,
+    SHALLOWEST_PHYLO_SHELL_IDX,
     STATE3DI_UNMODELED_CODE,
     StructureModality,
     UNKNOWN_OR_GAP_AA_U8,
@@ -151,6 +152,9 @@ class ModalityDropoutConfig:
     p_msa_only: float = 0.25
     p_dual: float = 0.40
     msa_col_mask_prob: float = 0.15
+    # Training-only probability of dropping the shallowest MSA identity shell (`shell 0`: id > 70% + anchor row 0),
+    # leaving deeper shells (`shell 1`: 40-70%, `shell 2`: <40%) and APC-MI intact (`0.0` = bit-for-bit disabled).
+    shallow_shell_drop_prob: float = 0.0
     coord_noise_min_angstrom: float = 0.02
     coord_noise_max_angstrom: float = 0.30
     tier_probs: tuple[float, float, float] = (0.25, 0.35, 0.40)  # Shallow, Mid, Full
@@ -165,6 +169,8 @@ class ModalityDropoutConfig:
             raise ValueError("Modality dropout probabilities must be >= 0.0")
         if not (0.0 <= self.msa_col_mask_prob < 1.0):
             raise ValueError(f"msa_col_mask_prob must be in [0, 1), got {self.msa_col_mask_prob}")
+        if not (0.0 <= self.shallow_shell_drop_prob <= 1.0):
+            raise ValueError(f"shallow_shell_drop_prob must be in [0, 1], got {self.shallow_shell_drop_prob}")
         if self.coord_noise_min_angstrom < 0.0 or self.coord_noise_max_angstrom < self.coord_noise_min_angstrom:
             raise ValueError("Invalid coord noise bounds")
         if len(self.tier_probs) != 3 or not math.isclose(sum(self.tier_probs), 1.0, abs_tol=1.0e-6):
@@ -759,6 +765,13 @@ def build_compact_sample_numpy(
         else:
             col_active = col_valid
         col_f = col_active.astype(np.float32)
+        # Only draw from RNG when `shallow_shell_drop_prob > 0.0` so default `0.0` preserves exact RNG stream parity.
+        drop_shallow_shell = (
+            is_training
+            and rng is not None
+            and dropout_cfg.shallow_shell_drop_prob > 0.0
+            and float(rng.random()) < dropout_cfg.shallow_shell_drop_prob
+        )
 
         t_idx = int(msa_tier)
         shell_log1p_all = np.nan_to_num(
@@ -772,12 +785,13 @@ def build_compact_sample_numpy(
 
         shell_present_base = off + NUM_PHYLO_SHELLS * NUM_AA_CHANNELS
         for sh in range(NUM_PHYLO_SHELLS):
-            sh_prof = sample.shell_profile_u8(msa_tier, sh)
-            if sh_prof is not None:
-                prof_f = sh_prof[sl].astype(np.float32) * (1.0 / 255.0)
-                base_node[:, off : off + NUM_AA_CHANNELS] = prof_f * col_f[:, None]
-                sh_has = (sh_prof[sl].sum(axis=1) > 0) & col_active
-                base_node[:, shell_present_base + sh] = sh_has.astype(np.float32)
+            if not (drop_shallow_shell and sh == SHALLOWEST_PHYLO_SHELL_IDX):
+                sh_prof = sample.shell_profile_u8(msa_tier, sh)
+                if sh_prof is not None:
+                    prof_f = sh_prof[sl].astype(np.float32) * (1.0 / 255.0)
+                    base_node[:, off : off + NUM_AA_CHANNELS] = prof_f * col_f[:, None]
+                    sh_has = (sh_prof[sl].sum(axis=1) > 0) & col_active
+                    base_node[:, shell_present_base + sh] = sh_has.astype(np.float32)
             off += NUM_AA_CHANNELS
         # Advance past shell_present (3) which was written at shell_present_base
         off += NUM_PHYLO_SHELLS
@@ -785,6 +799,8 @@ def build_compact_sample_numpy(
         dt_idx = int(rec["tier_dedup_map"][t_idx])
         if dt_idx != NO_TIER_SLOT and 0 <= dt_idx < NUM_DEPTH_TIERS:
             for sh in range(NUM_PHYLO_SHELLS):
+                if drop_shallow_shell and sh == SHALLOWEST_PHYLO_SHELL_IDX:
+                    continue
                 val = float(shell_log1p_all[dt_idx * NUM_PHYLO_SHELLS + sh])
                 base_node[:, off + sh] = min(max(val, 0.0) / 6.0, 2.0) * col_f
         off += NUM_PHYLO_SHELLS
