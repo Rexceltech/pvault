@@ -2,7 +2,8 @@
 
 use super::super::VaultService;
 use super::template_resolver::{
-    SeqHashProbePolicy, UniqueSeqCandidateBuffer, extend_buf_with_seq_hash_candidates,
+    PdbTemplateId, SeqHashProbePolicy, UniqueSeqCandidateBuffer,
+    extend_buf_with_seq_hash_candidates,
 };
 use super::{
     ChainStructuralHitCsr, ChainTemplateArtifacts, MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN,
@@ -1811,6 +1812,16 @@ impl<S: VaultStorage> VaultService<S> {
         let raw_id_src = hit_raw_accession_source(hit);
         let (template_id, pdb_chain_id) =
             split_colabfold_template_and_chain(raw_id_src, hit.chain_id);
+        if state.template_mode == ColabFoldTemplateMode::M8Only
+            && !is_wire_valid_pdb70_template_target(
+                raw_id_src,
+                &template_id,
+                &pdb_chain_id,
+                &hit.source,
+            )
+        {
+            return false;
+        }
 
         if let Some(&bound_cid) = state
             .bundle
@@ -2204,9 +2215,43 @@ pub fn normalize_colabfold_template_id(raw_id_src: &str, fallback_chain_id: u32)
     }
 }
 
-/// Splits a `.p3d` chain accession (e.g. `"1GLA_B"`, `"2LZM:C"`, or `"P0A6F5"`) into its lowercase
-/// `ColabFold` `<template_id>` stem (`"1gla"`, `"2lzm"`, `"p0a6f5"`) and uppercase `<pdb_chain_id>` (`"B"`, `"C"`, `"A"`),
-/// defaulting to `"A"` when no `<pdb>_<chain>` suffix is present (`INV-CF-QUATERNARY-EXP-5`).
+/// Validates that a `pdb70.m8` target emitted under [`ColabFoldTemplateMode::M8Only`] is an
+/// experimental 4-character wwPDB ID whose `{template_id}_{pdb_chain_id}` token is accepted
+/// verbatim by [`PdbTemplateId::parse_wire_id`] (`GET /template/{ids}`), filtering out >4-char
+/// AFDB/UniProt fallback stems and synthetic `p3d<N>` fallback IDs.
+#[must_use]
+fn is_wire_valid_pdb70_template_target(
+    raw_id_src: &str,
+    template_id: &str,
+    pdb_chain_id: &str,
+    source_label: &str,
+) -> bool {
+    if !StructureSource::is_experimental_label(source_label) {
+        return false;
+    }
+    let raw_base = raw_id_src.split(['_', ':']).next().unwrap_or("");
+    if raw_base.len() != 4 || !raw_base.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let mut wire_buf = [0u8; 9];
+    let t_bytes = template_id.as_bytes();
+    let c_bytes = pdb_chain_id.as_bytes();
+    if t_bytes.len() != 4 || c_bytes.is_empty() || c_bytes.len() > 4 {
+        return false;
+    }
+    wire_buf[..4].copy_from_slice(t_bytes);
+    wire_buf[4] = b'_';
+    wire_buf[5..5 + c_bytes.len()].copy_from_slice(c_bytes);
+    let Ok(wire_str) = core::str::from_utf8(&wire_buf[..5 + c_bytes.len()]) else {
+        return false;
+    };
+    PdbTemplateId::parse_wire_id(wire_str).is_some()
+}
+
+/// Splits a `.p3d` chain accession (e.g. `"1GLA_B"`, `"2LZM:c"`, or `"P0A6F5"`) into its lowercase
+/// `ColabFold` `<template_id>` stem (`"1gla"`, `"2lzm"`, `"p0a6f5"`) and case-preserved
+/// `<pdb_chain_id>` (`"B"`, `"c"`, `"A"`), defaulting to `"A"` when no `<pdb>_<chain>` suffix is
+/// present (`INV-CF-QUATERNARY-EXP-5`).
 #[must_use]
 pub fn split_colabfold_template_and_chain(
     raw_id_src: &str,
@@ -2222,8 +2267,7 @@ pub fn split_colabfold_template_and_chain(
             .take_while(|c| !matches!(c, '_' | ':' | ' ' | '\t' | '|'))
             .filter(char::is_ascii_alphanumeric)
             .take(4)
-            .collect::<String>()
-            .to_ascii_uppercase();
+            .collect();
         if cleaned.is_empty() {
             "A".to_owned()
         } else {

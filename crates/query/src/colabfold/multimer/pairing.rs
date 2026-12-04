@@ -18,8 +18,9 @@ use pvault_storage::backend::VaultStorage;
 use std::collections::HashMap;
 
 /// Default maximum chromosomal accession serial gap (`<= 20`, Ovchinnikov et al. 2014, *eLife* 3:e02030)
-/// used when evaluating prokaryotic operon proximity under `ParalogPairingStrategy::BestIdentity`.
-pub(super) const DEFAULT_OPERON_MAX_RANK_DELTA: u32 = 20;
+/// used when evaluating prokaryotic operon proximity under `ParalogPairingStrategy::BestIdentity`
+/// and as the cross-surface default for `ParalogPairingStrategy::OperonProximity`.
+pub const DEFAULT_OPERON_MAX_RANK_DELTA: u32 = 20;
 
 /// Upper bound (`2^45 = 35,184,372,088,832`) on raw serial values inside `AccessionSerial`.
 /// Strictly exceeds `UniProt10Trembl`'s maximum (`26,114,669,568,000`) and accommodates up to 13

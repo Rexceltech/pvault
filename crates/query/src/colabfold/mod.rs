@@ -44,14 +44,14 @@ pub use fasta::{
 pub(crate) use multimer::synthesize_paired_msa_with_precomputed;
 pub use multimer::{
     ChainTaxonCladeProfile, CladeCountEntry, CladeProjectionCache, CrossChainDiscordanceMatrix,
-    MAX_DISCORDANT_OUTLIER_CLADE_SPECIES, MAX_ISOLATED_OUTLIER_CLADE_SPECIES,
-    MIN_CLADE_PROFILE_SPECIES, MajorCladeAnchor, MultimerChainTaxInput, MultimerPairingSummary,
-    MultimerPairingWithTaxa, OUTLIER_CLADE_FRACTION_INV, TAX_ID_OTHER_SEQUENCES_ROOT,
-    TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED, TarArchiveEntry, TaxonCladeSupport,
-    build_colabfold_tar_gz, collect_paired_species_summary_and_taxa_from_hits,
-    count_paired_species_and_operons_from_hits, extract_accession_numeric_id,
-    is_scalar_synthetic_or_unidentified_tax_id, is_sub_order_lca_tax_id,
-    is_synthetic_or_vector_tax_id, resolve_operon_numeric_id,
+    DEFAULT_OPERON_MAX_RANK_DELTA, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES,
+    MAX_ISOLATED_OUTLIER_CLADE_SPECIES, MIN_CLADE_PROFILE_SPECIES, MajorCladeAnchor,
+    MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa,
+    OUTLIER_CLADE_FRACTION_INV, TAX_ID_OTHER_SEQUENCES_ROOT, TAX_ID_SYNTHETIC_CONSTRUCT,
+    TAX_ID_UNIDENTIFIED, TarArchiveEntry, TaxonCladeSupport, build_colabfold_tar_gz,
+    collect_paired_species_summary_and_taxa_from_hits, count_paired_species_and_operons_from_hits,
+    extract_accession_numeric_id, is_scalar_synthetic_or_unidentified_tax_id,
+    is_sub_order_lca_tax_id, is_synthetic_or_vector_tax_id, resolve_operon_numeric_id,
 };
 pub use projection::filter_and_stratify_projected_rows;
 pub(crate) use projection::{
@@ -233,6 +233,10 @@ pub enum ColabFoldWireMode {
     Unpaired = 9,
     Paired = 10,
     UnpairedAndPaired = 11,
+    PairGreedyNoFilter = 12,
+    PairCompleteNoFilter = 13,
+    PairGreedyEnvNoFilter = 14,
+    PairCompleteEnvNoFilter = 15,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ColabFoldWireMode>>() == 1);
@@ -279,6 +283,20 @@ impl ColabFoldWireMode {
             "paircomplete" | "pair-complete" => Some(Self::PairComplete),
             "pairgreedy-env" | "env-pairgreedy" => Some(Self::PairGreedyEnv),
             "paircomplete-env" | "env-paircomplete" => Some(Self::PairCompleteEnv),
+            "pairgreedy-nofilter" | "nofilter-pairgreedy" | "pair-greedy-nofilter" => {
+                Some(Self::PairGreedyNoFilter)
+            }
+            "paircomplete-nofilter" | "nofilter-paircomplete" | "pair-complete-nofilter" => {
+                Some(Self::PairCompleteNoFilter)
+            }
+            "pairgreedy-env-nofilter"
+            | "env-pairgreedy-nofilter"
+            | "pairgreedy-nofilter-env"
+            | "nofilter-pairgreedy-env" => Some(Self::PairGreedyEnvNoFilter),
+            "paircomplete-env-nofilter"
+            | "env-paircomplete-nofilter"
+            | "paircomplete-nofilter-env"
+            | "nofilter-paircomplete-env" => Some(Self::PairCompleteEnvNoFilter),
             "unpaired" => Some(Self::Unpaired),
             "paired" => Some(Self::Paired),
             "unpaired+paired" | "unpaired paired" | "paired+unpaired" | "paired unpaired" => {
@@ -339,6 +357,30 @@ impl ColabFoldWireMode {
                 ColabFoldSearchMode::PairedOnly,
                 ColabFoldEnvMode::IncludeEnvDb,
                 ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Complete,
+            ),
+            Self::PairGreedyNoFilter => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::PrimaryOnly,
+                ColabFoldFilterMode::NoFilter,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::PairCompleteNoFilter => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::PrimaryOnly,
+                ColabFoldFilterMode::NoFilter,
+                MultimerPairCoverage::Complete,
+            ),
+            Self::PairGreedyEnvNoFilter => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::IncludeEnvDb,
+                ColabFoldFilterMode::NoFilter,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::PairCompleteEnvNoFilter => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::IncludeEnvDb,
+                ColabFoldFilterMode::NoFilter,
                 MultimerPairCoverage::Complete,
             ),
             Self::UnpairedAndPaired => (
