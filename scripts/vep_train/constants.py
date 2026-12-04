@@ -13,7 +13,7 @@ PVVSHD_SECTION_ALIGN: int = 64
 PVVSHD_HEADER_BYTES: int = 1024
 PVVSHD_RECORD_BYTES: int = 192
 PVVSHD_SECTION_DESC_BYTES: int = 24
-PVVSHD_NUM_SECTIONS: int = 20
+PVVSHD_NUM_SECTIONS: int = 22
 
 MIN_VEP_SEQ_LEN: int = 32
 MAX_VEP_SEQ_LEN: int = 2048
@@ -27,6 +27,8 @@ NUM_AUX_CONT_CHANNELS: int = 4
 NUM_TIER_SCALAR_CHANNELS: int = 4
 NUM_KINGDOM_RATE_CHANNELS: int = 2
 NUM_PVTOPO_STATES: int = 13
+NUM_HSE_CHANNELS: int = 2
+STATE3DI_UNMODELED_CODE: int = 21
 BACKBONE_COORD_FLOATS: int = 12
 NUM_CV_FOLDS: int = 5
 UNMAPPED_CLUSTER_ID: int = 0xFFFF_FFFF
@@ -37,14 +39,14 @@ HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIIIQQQQ32s28sI")
 SECTION_DESC_STRUCT = struct.Struct("<QQII")
 assert HEADER_PREFIX_STRUCT.size == 128
 assert SECTION_DESC_STRUCT.size == PVVSHD_SECTION_DESC_BYTES
-assert 128 + PVVSHD_NUM_SECTIONS * PVVSHD_SECTION_DESC_BYTES + 416 == PVVSHD_HEADER_BYTES
+assert 128 + PVVSHD_NUM_SECTIONS * PVVSHD_SECTION_DESC_BYTES + 368 == PVVSHD_HEADER_BYTES
 
 SECTION_NAMES: tuple[str, ...] = (
     "records",
     "accession_offsets",
     "accession_bytes",
     "aa_u8",
-    "aux_site_flags_u8",
+    "aux_site_flags_u16",
     "aux_cont_f16",
     "coord_n_ca_c_o_f32",
     "coord_mask_u8",
@@ -60,6 +62,8 @@ SECTION_NAMES: tuple[str, ...] = (
     "apc_mi_edge_dst_u16",
     "apc_mi_edge_val_f16",
     "pvtopo_posteriors_f16",
+    "dssp_3di_u8",
+    "hse_up_down_f16",
 )
 assert len(SECTION_NAMES) == PVVSHD_NUM_SECTIONS
 
@@ -146,6 +150,10 @@ class AuxPresenceFlags(IntFlag):
     HAS_POSITIVE_INTERFACE = 1 << 10
     HAS_POSITIVE_LIGAND_OR_METAL = 1 << 11
     HAS_POSITIVE_SPROT_SITE = 1 << 12
+    HAS_POSITIVE_SPROT_DISULFID = 1 << 13
+    HAS_POSITIVE_SPROT_PTM = 1 << 14
+    HAS_POSITIVE_SPROT_NUCLEIC_BIND = 1 << 15
+    HAS_3D_GEOM_TRACKS = 1 << 16
 
 
 class ResidueAuxBits(IntFlag):
@@ -154,9 +162,12 @@ class ResidueAuxBits(IntFlag):
     BIOLIP2_METAL = 1 << 2
     SPROT_ACT_SITE = 1 << 3
     SPROT_BINDING = 1 << 4
-    RMSF_VALID = 1 << 5
-    BFACTOR_VALID = 1 << 6
-    HAS_MSA_COL = 1 << 7
+    SPROT_DISULFID = 1 << 5
+    SPROT_PTM = 1 << 6
+    SPROT_NUCLEIC_BIND = 1 << 7
+    RMSF_VALID = 1 << 8
+    BFACTOR_VALID = 1 << 9
+    HAS_MSA_COL = 1 << 10
 
 
 def _build_crc32c_tables() -> tuple[list[int], list[list[int]]]:

@@ -93,13 +93,15 @@ def _verify_open_shard(
     for arr in (
         shard.records,
         shard.aa_u8,
-        shard.aux_site_flags_u8,
+        shard.aux_site_flags_u16,
         shard.aux_cont_f16,
         shard.coord_n_ca_c_o_f32,
         shard.phylo_shells_u8,
         shard.deep_aa_target_f16,
         shard.apc_mi_row_offsets_u32,
         shard.pvtopo_posteriors_f16,
+        shard.dssp_3di_u8,
+        shard.hse_up_down_f16,
     ):
         if arr.flags.owndata:
             raise AssertionError(f"{shard_path}: expected zero-copy mmap (owndata == False)")
@@ -115,9 +117,22 @@ def _verify_open_shard(
         ("phylo_kingdom_rate_f16", shard.phylo_kingdom_rate_f16),
         ("apc_mi_edge_val_f16", shard.apc_mi_edge_val_f16),
         ("pvtopo_posteriors_f16", shard.pvtopo_posteriors_f16),
+        ("hse_up_down_f16", shard.hse_up_down_f16),
     ):
         if arr.size > 0 and not np.all(np.isfinite(arr)):
             raise ValueError(f"{shard_path}: non-finite values detected in {name}")
+
+    # Validate packed DSSP (2-bit) + State3Di-v2 (5-bit in 0..=21, bit 7 == 0) and HSE in [0, 1].
+    if shard.dssp_3di_u8.size > 0:
+        if np.any((shard.dssp_3di_u8 & 0x80) != 0):
+            raise ValueError(f"{shard_path}: dssp_3di_u8 reserved bit 7 non-zero")
+        s3di_codes = (shard.dssp_3di_u8 >> 2) & 0x1F
+        if np.any(s3di_codes > 21):
+            raise ValueError(f"{shard_path}: dssp_3di_u8 state3di code > 21")
+    if shard.hse_up_down_f16.size > 0:
+        hse_f32 = shard.hse_up_down_f16.astype(np.float32)
+        if np.any((hse_f32 < 0.0) | (hse_f32 > 1.0)):
+            raise ValueError(f"{shard_path}: hse_up_down_f16 out of [0.0, 1.0]")
 
     # Vectorized simplex verification on populated shell blocks (`sum == 0` or `255`).
     if shard.phylo_shells_u8.size > 0:
@@ -157,7 +172,7 @@ def _verify_open_shard(
             sample = shard.sample(r_idx)
             assert not sample.aa_u8.flags.owndata
             if sample.deep_aa_target_f16 is not None:
-                mask = (sample.aux_site_flags_u8 & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+                mask = (sample.aux_site_flags_u16 & int(ResidueAuxBits.HAS_MSA_COL)) != 0
                 if np.any(mask):
                     sums = sample.deep_aa_target_f16[mask].astype(np.float32).sum(axis=1)
                     if not np.all(np.abs(sums - 1.0) <= 2e-2):

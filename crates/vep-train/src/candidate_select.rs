@@ -1323,11 +1323,7 @@ fn enrich_sprot_active_and_binding_sites(
     let mut reader = BufReader::with_capacity(256 * 1024, MultiGzDecoder::new(file));
     let mut line = String::with_capacity(256);
 
-    let mut matched_indices: Vec<usize> = Vec::new();
-    let mut act_sites: Vec<u16> = Vec::new();
-    let mut bind_sites: Vec<u16> = Vec::new();
-    let mut dr_pfam_first: u32 = 0;
-    let mut canonical_len: u16 = 0;
+    let mut acc = SprotEntryAcc::default();
     let mut annotated = 0usize;
 
     loop {
@@ -1339,71 +1335,129 @@ fn enrich_sprot_active_and_binding_sites(
             break;
         }
         if line.starts_with("//") {
-            if !matched_indices.is_empty() {
-                act_sites.sort_unstable();
-                act_sites.dedup();
-                bind_sites.sort_unstable();
-                bind_sites.dedup();
-                for &idx in &matched_indices {
-                    let cand = &mut selected[idx];
-                    if cand.sprot_sites.is_none() {
-                        cand.sprot_sites = Some(SwissProtSiteMask {
-                            canonical_len,
-                            act_site_pos0: act_sites.clone(),
-                            binding_pos0: bind_sites.clone(),
-                        });
-                        annotated += 1;
-                    }
-                    if cand.pfam_fam_id == 0 && dr_pfam_first != 0 {
-                        cand.pfam_fam_id = dr_pfam_first;
-                        cand.pfam_clan_id = fam_to_clan.get(&dr_pfam_first).copied().unwrap_or(0);
-                    }
-                }
-            }
-            matched_indices.clear();
-            act_sites.clear();
-            bind_sites.clear();
-            dr_pfam_first = 0;
-            canonical_len = 0;
+            annotated += acc.flush_into(selected, fam_to_clan);
+            acc.clear();
             continue;
         }
         if let Some(ac_rest) = line.strip_prefix("AC   ") {
             for tok in ac_rest.split(';') {
-                let ac = tok.trim();
-                if let Some(indices) = stem_to_indices.get(ac) {
+                if let Some(indices) = stem_to_indices.get(tok.trim()) {
                     for &idx in indices {
-                        if !matched_indices.contains(&idx) {
-                            matched_indices.push(idx);
+                        if !acc.matched_indices.contains(&idx) {
+                            acc.matched_indices.push(idx);
                         }
                     }
                 }
             }
             continue;
         }
-        if matched_indices.is_empty() {
+        if acc.matched_indices.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("FT   ACT_SITE") {
-            parse_sprot_ft_positions(rest, &mut act_sites);
-        } else if let Some(rest) = line.strip_prefix("FT   BINDING") {
-            parse_sprot_ft_positions(rest, &mut bind_sites);
-        } else if dr_pfam_first == 0
-            && let Some(rest) = line.strip_prefix("DR   Pfam;")
-            && let Some(pf_tok) = rest.split(';').next()
-            && let Some(fam_id) = parse_pfam_fam_id(pf_tok)
-        {
-            dr_pfam_first = fam_id;
-        } else if let Some(rest) = line.strip_prefix("SQ   SEQUENCE")
-            && let Some(len_tok) = rest.split_whitespace().next()
-            && let Ok(parsed) = len_tok.parse::<u16>()
-        {
-            canonical_len = parsed;
-        }
+        acc.observe_feature_line(&line);
     }
     Ok(annotated)
 }
 
-fn parse_sprot_ft_positions(rest: &str, out: &mut Vec<u16>) {
+#[derive(Default)]
+struct SprotEntryAcc {
+    matched_indices: Vec<usize>,
+    act_sites: Vec<u16>,
+    bind_sites: Vec<u16>,
+    disulfid_sites: Vec<u16>,
+    ptm_sites: Vec<u16>,
+    nucleic_bind_sites: Vec<u16>,
+    dr_pfam_first: u32,
+    canonical_len: u16,
+}
+
+impl SprotEntryAcc {
+    fn clear(&mut self) {
+        self.matched_indices.clear();
+        self.act_sites.clear();
+        self.bind_sites.clear();
+        self.disulfid_sites.clear();
+        self.ptm_sites.clear();
+        self.nucleic_bind_sites.clear();
+        self.dr_pfam_first = 0;
+        self.canonical_len = 0;
+    }
+
+    fn observe_feature_line(&mut self, line: &str) {
+        if let Some(rest) = line.strip_prefix("FT   ACT_SITE") {
+            parse_sprot_ft_positions(rest, 64, &mut self.act_sites);
+        } else if let Some(rest) = line.strip_prefix("FT   BINDING") {
+            parse_sprot_ft_positions(rest, 64, &mut self.bind_sites);
+        } else if let Some(rest) = line.strip_prefix("FT   DISULFID") {
+            parse_sprot_disulfid_endpoints(rest, &mut self.disulfid_sites);
+        } else if let Some(rest) = line
+            .strip_prefix("FT   CARBOHYD")
+            .or_else(|| line.strip_prefix("FT   MOD_RES"))
+            .or_else(|| line.strip_prefix("FT   LIPID"))
+        {
+            parse_sprot_ft_positions(rest, 16, &mut self.ptm_sites);
+        } else if let Some(rest) = line
+            .strip_prefix("FT   DNA_BIND")
+            .or_else(|| line.strip_prefix("FT   ZN_FING"))
+            .or_else(|| line.strip_prefix("FT   NP_BIND"))
+        {
+            parse_sprot_ft_positions(rest, 256, &mut self.nucleic_bind_sites);
+        } else if self.dr_pfam_first == 0
+            && let Some(rest) = line.strip_prefix("DR   Pfam;")
+            && let Some(pf_tok) = rest.split(';').next()
+            && let Some(fam_id) = parse_pfam_fam_id(pf_tok)
+        {
+            self.dr_pfam_first = fam_id;
+        } else if let Some(rest) = line.strip_prefix("SQ   SEQUENCE")
+            && let Some(len_tok) = rest.split_whitespace().next()
+            && let Ok(parsed) = len_tok.parse::<u16>()
+        {
+            self.canonical_len = parsed;
+        }
+    }
+
+    fn flush_into(
+        &mut self,
+        selected: &mut [SelectedClusterCandidate],
+        fam_to_clan: &HashMap<u32, u32>,
+    ) -> usize {
+        if self.matched_indices.is_empty() {
+            return 0;
+        }
+        for v in [
+            &mut self.act_sites,
+            &mut self.bind_sites,
+            &mut self.disulfid_sites,
+            &mut self.ptm_sites,
+            &mut self.nucleic_bind_sites,
+        ] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        let mut newly_annotated = 0usize;
+        for &idx in &self.matched_indices {
+            let cand = &mut selected[idx];
+            if cand.sprot_sites.is_none() {
+                cand.sprot_sites = Some(SwissProtSiteMask {
+                    canonical_len: self.canonical_len,
+                    act_site_pos0: self.act_sites.clone(),
+                    binding_pos0: self.bind_sites.clone(),
+                    disulfid_pos0: self.disulfid_sites.clone(),
+                    ptm_pos0: self.ptm_sites.clone(),
+                    nucleic_bind_pos0: self.nucleic_bind_sites.clone(),
+                });
+                newly_annotated += 1;
+            }
+            if cand.pfam_fam_id == 0 && self.dr_pfam_first != 0 {
+                cand.pfam_fam_id = self.dr_pfam_first;
+                cand.pfam_clan_id = fam_to_clan.get(&self.dr_pfam_first).copied().unwrap_or(0);
+            }
+        }
+        newly_annotated
+    }
+}
+
+fn parse_sprot_ft_positions(rest: &str, max_span: u16, out: &mut Vec<u16>) {
     let loc = rest.trim();
     if loc.is_empty() {
         return;
@@ -1413,10 +1467,35 @@ fn parse_sprot_ft_positions(rest: &str, out: &mut Vec<u16>) {
         if let (Ok(s1), Ok(e1)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
             && s1 >= 1
             && e1 >= s1
-            && e1.saturating_sub(s1) <= 64
+            && e1.saturating_sub(s1) <= max_span
         {
             for p1 in s1..=e1 {
                 out.push(p1 - 1);
+            }
+        }
+    } else if let Ok(p1) = loc.parse::<u16>()
+        && p1 >= 1
+    {
+        out.push(p1 - 1);
+    }
+}
+
+/// Parses Swiss-Prot `FT DISULFID` records: for an intramolecular bond `s1..e1`, ONLY the two
+/// bonded endpoint Cys residues (`s1 - 1`, `e1 - 1`) are marked (never intervening loop residues);
+/// single-position interchain disulfides (`p1`) mark `p1 - 1`.
+fn parse_sprot_disulfid_endpoints(rest: &str, out: &mut Vec<u16>) {
+    let loc = rest.trim();
+    if loc.is_empty() {
+        return;
+    }
+    if let Some((a, b)) = loc.split_once("..") {
+        if let (Ok(s1), Ok(e1)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+            && s1 >= 1
+            && e1 >= s1
+        {
+            out.push(s1 - 1);
+            if e1 != s1 {
+                out.push(e1 - 1);
             }
         }
     } else if let Ok(p1) = loc.parse::<u16>()
@@ -1456,11 +1535,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_sprot_ft_positions_handles_single_and_ranges() {
+    fn parse_sprot_ft_positions_handles_single_ranges_and_disulfid_endpoints() {
         let mut pos = Vec::new();
-        parse_sprot_ft_positions("  42\n", &mut pos);
-        parse_sprot_ft_positions("100..103\n", &mut pos);
-        parse_sprot_ft_positions("<10..20\n", &mut pos);
+        parse_sprot_ft_positions("  42\n", 64, &mut pos);
+        parse_sprot_ft_positions("100..103\n", 64, &mut pos);
+        parse_sprot_ft_positions("<10..20\n", 64, &mut pos);
         assert_eq!(pos, vec![41, 99, 100, 101, 102]);
+
+        let mut dis = Vec::new();
+        parse_sprot_disulfid_endpoints("  41..77\n", &mut dis);
+        parse_sprot_disulfid_endpoints("  95\n", &mut dis);
+        parse_sprot_disulfid_endpoints("<5..20\n", &mut dis);
+        // Only the bonded endpoints 41 & 77 (0-based 40 & 76) and interchain 95 (94) are marked.
+        assert_eq!(dis, vec![40, 76, 94]);
     }
 }

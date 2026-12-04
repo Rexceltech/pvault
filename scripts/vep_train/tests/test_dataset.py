@@ -61,6 +61,8 @@ def _write_synthetic_shard(out_dir: Path, filename: str, fold_ids: list[int]) ->
     apc_dst_list = []
     apc_val_list = []
     pvtopo_list = []
+    dssp_3di_list = []
+    hse_ud_list = []
 
     for i, fold in enumerate(fold_ids):
         acc = f"SYNTH_{i:03d}"
@@ -93,17 +95,22 @@ def _write_synthetic_shard(out_dir: Path, filename: str, fold_ids: list[int]) ->
         rec["homolog_count"] = 1
         rec["aux_flags"] = int(
             AuxPresenceFlags.HAS_3D_COORDS
+            | AuxPresenceFlags.HAS_3D_GEOM_TRACKS
             | AuxPresenceFlags.HAS_MSA
             | AuxPresenceFlags.HAS_HOMOLOGS
             | AuxPresenceFlags.PVTOPO_V2
         )
 
         aa_list.append(np.arange(seq_len, dtype=np.uint8) % 20)
-        aux_flags_list.append(np.full(seq_len, int(ResidueAuxBits.HAS_MSA_COL), dtype=np.uint8))
+        aux_flags_arr = np.full(seq_len, int(ResidueAuxBits.HAS_MSA_COL), dtype="<u2")
+        aux_flags_arr[4] |= int(ResidueAuxBits.SPROT_DISULFID | ResidueAuxBits.SPROT_PTM)
+        aux_flags_list.append(aux_flags_arr)
         aux_cont_list.append(np.full((seq_len, 4), 0.1, dtype="<f2"))
         coord_list.append(np.ones((seq_len, 12), dtype="<f4"))
         cmask_list.append(np.ones(seq_len, dtype=np.uint8))
         cqual_list.append(np.zeros(seq_len, dtype="<f2"))
+        dssp_3di_list.append(np.full(seq_len, (1 | (7 << 2)), dtype=np.uint8))
+        hse_ud_list.append(np.full((seq_len, 2), 0.375, dtype="<f2"))
 
         shell_row = np.zeros((seq_len, 20), dtype=np.uint8)
         shell_row[:, 0] = 255
@@ -126,7 +133,7 @@ def _write_synthetic_shard(out_dir: Path, filename: str, fold_ids: list[int]) ->
         (np.array(acc_offsets, dtype="<u4").tobytes(), 4),
         (bytes(acc_bytes), 1),
         (np.concatenate(aa_list).tobytes(), 1),
-        (np.concatenate(aux_flags_list).tobytes(), 1),
+        (np.concatenate(aux_flags_list).tobytes(), 2),
         (np.concatenate(aux_cont_list).tobytes(), 2),
         (np.concatenate(coord_list).tobytes(), 4),
         (np.concatenate(cmask_list).tobytes(), 1),
@@ -142,6 +149,8 @@ def _write_synthetic_shard(out_dir: Path, filename: str, fold_ids: list[int]) ->
         (np.array(apc_dst_list, dtype="<u2").tobytes(), 2),
         (np.array(apc_val_list, dtype="<f2").tobytes(), 2),
         (np.concatenate(pvtopo_list).tobytes(), 2),
+        (np.concatenate(dssp_3di_list).tobytes(), 1),
+        (np.concatenate(hse_ud_list).tobytes(), 2),
     ]
     assert len(payloads) == PVVSHD_NUM_SECTIONS
 
@@ -239,6 +248,15 @@ class TestPvvshdDatasetAndVerifier(unittest.TestCase):
                 self.assertEqual(s0.accession, "SYNTH_000")
                 self.assertFalse(s0.aa_u8.flags.owndata)
                 self.assertFalse(s0.coord_n_ca_c_o_f32.flags.owndata)
+                self.assertIsNotNone(s0.dssp_3di_u8)
+                self.assertFalse(s0.dssp_3di_u8.flags.owndata)
+                self.assertEqual(int(s0.dssp_3di_u8[0]) & 0x03, 1)
+                self.assertEqual((int(s0.dssp_3di_u8[0]) >> 2) & 0x1F, 7)
+                self.assertIsNotNone(s0.hse_up_down_f16)
+                self.assertFalse(s0.hse_up_down_f16.flags.owndata)
+                self.assertAlmostEqual(float(s0.hse_up_down_f16[0, 0]), 0.375, places=3)
+                self.assertNotEqual(int(s0.aux_site_flags_u16[4]) & int(ResidueAuxBits.SPROT_DISULFID), 0)
+                self.assertNotEqual(int(s0.aux_site_flags_u16[4]) & int(ResidueAuxBits.SPROT_PTM), 0)
                 shell = s0.shell_profile_u8(MsaDepthTier.FULL, 0)
                 self.assertIsNotNone(shell)
                 self.assertFalse(shell.flags.owndata)

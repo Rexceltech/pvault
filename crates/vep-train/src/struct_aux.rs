@@ -4,16 +4,18 @@
 //! `INV-VEP-PRIVILEGED-MASK-1`).
 
 use crate::types::{
-    AuxPresenceFlags, BACKBONE_COORD_FLOATS, MAX_CONFORMERS, NUM_PVTOPO_STATES, StructureModality,
-    f32_to_f16_bits, residue_aux_bits,
+    AuxPresenceFlags, BACKBONE_COORD_FLOATS, MAX_CONFORMERS, NUM_HSE_CHANNELS, NUM_PVTOPO_STATES,
+    STATE3DI_UNMODELED_CODE, StructureModality, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8,
+    residue_aux_bits, unpack_dssp_3di_u8,
 };
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{
-    PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_hse_up_counts,
+    PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_hse_up_down_counts,
     mark_interchain_interface_contacts,
 };
 use pvault_3d::metrics::compute_kabsch_tm_score;
 use pvault_3d::nerf::BackboneResidueAtoms;
+use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::biophysics::pvtopo::{
     CoarseTaxonomy, PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoInput, PvTopoMsaInput,
     PvTopoScratch, PvTopoWeightsView, infer_pvtopo,
@@ -48,6 +50,12 @@ pub struct ExtractedStructAndAux {
     pub coord_mask_u8: Vec<u8>,
     /// Anchor `[L]` `f16` (`pLDDT` in `[0, 100]` for AFDB, z-scored B-factor for PDB, `0.0` if missing).
     pub coord_qual_f16: Vec<u16>,
+    /// Anchor `[L]` `u8` packed canonical `DSSP` (`bits 0..2`) | `(State3Di-v2 << 2)` (`bits 2..7`).
+    /// Empty when `modality == None`.
+    pub dssp_3di_u8: Vec<u8>,
+    /// Anchor `[L * 2]` `f16` normalized `[hse_up, hse_down]` (`min(cnt, 32) / 32.0`, `0.0` unmodeled).
+    /// Empty when `modality == None`.
+    pub hse_up_down_f16: Vec<u16>,
     /// Secondary conformers `[(num_conformers - 1) * L * 12]` `f32`, Kabsch-aligned to anchor.
     pub sec_conf_n_ca_c_o_f32: Vec<f32>,
     /// Secondary conformers `[(num_conformers - 1) * L]` `u8` coordinate mask.
@@ -56,8 +64,8 @@ pub struct ExtractedStructAndAux {
     pub conformer_rmsf_f16: Vec<u16>,
     /// Per-residue experimental z-scored B-factor (`[L]` `f16`).
     pub norm_bfactor_z_f16: Vec<u16>,
-    /// Per-residue binary target & validity bits (`residue_aux_bits::*`).
-    pub aux_site_flags_u8: Vec<u8>,
+    /// Per-residue binary target (`bits 0..7`) & validity (`bits 8..10`) bitmask (`residue_aux_bits::*`).
+    pub aux_site_flags_u16: Vec<u16>,
     /// `PVTOPO01` v2 13-state marginal posteriors (`[L * 13]` `f16`), empty if omitted.
     pub pvtopo_posteriors_f16: Vec<u16>,
     pub aux_flags: AuxPresenceFlags,
@@ -70,6 +78,9 @@ pub struct SwissProtSiteMask {
     pub canonical_len: u16,
     pub act_site_pos0: Vec<u16>,
     pub binding_pos0: Vec<u16>,
+    pub disulfid_pos0: Vec<u16>,
+    pub ptm_pos0: Vec<u16>,
+    pub nucleic_bind_pos0: Vec<u16>,
 }
 
 /// Reusable scratch buffer for `PVTOPO01` inference and 3D feature construction.
@@ -120,7 +131,7 @@ pub fn extract_struct_and_aux(
     let mut out = ExtractedStructAndAux {
         conformer_rmsf_f16: vec![0u16; l],
         norm_bfactor_z_f16: vec![0u16; l],
-        aux_site_flags_u8: vec![0u8; l],
+        aux_site_flags_u16: vec![0u16; l],
         ..ExtractedStructAndAux::default()
     };
 
@@ -258,26 +269,41 @@ fn stamp_sprot_sites_mapped(
     out: &mut ExtractedStructAndAux,
 ) {
     out.aux_flags.insert(AuxPresenceFlags::SPROT_ACTIVE_SITE);
-    let mut any_pos = false;
-    for &p in &sp_sites.act_site_pos0 {
-        if let Some(Some(q_idx)) = canon_to_anchor.get(usize::from(p))
-            && let Some(slot) = out.aux_site_flags_u8.get_mut(*q_idx)
-        {
-            *slot |= residue_aux_bits::SPROT_ACT_SITE;
-            any_pos = true;
+    let mut stamp_track = |positions: &[u16], bit: u16| -> bool {
+        let mut any = false;
+        for &p in positions {
+            if let Some(Some(q_idx)) = canon_to_anchor.get(usize::from(p))
+                && let Some(slot) = out.aux_site_flags_u16.get_mut(*q_idx)
+            {
+                *slot |= bit;
+                any = true;
+            }
         }
-    }
-    for &p in &sp_sites.binding_pos0 {
-        if let Some(Some(q_idx)) = canon_to_anchor.get(usize::from(p))
-            && let Some(slot) = out.aux_site_flags_u8.get_mut(*q_idx)
-        {
-            *slot |= residue_aux_bits::SPROT_BINDING;
-            any_pos = true;
-        }
-    }
-    if any_pos {
+        any
+    };
+    let any_act = stamp_track(&sp_sites.act_site_pos0, residue_aux_bits::SPROT_ACT_SITE);
+    let any_bind = stamp_track(&sp_sites.binding_pos0, residue_aux_bits::SPROT_BINDING);
+    let any_dis = stamp_track(&sp_sites.disulfid_pos0, residue_aux_bits::SPROT_DISULFID);
+    let any_ptm = stamp_track(&sp_sites.ptm_pos0, residue_aux_bits::SPROT_PTM);
+    let any_nuc = stamp_track(
+        &sp_sites.nucleic_bind_pos0,
+        residue_aux_bits::SPROT_NUCLEIC_BIND,
+    );
+    if any_act || any_bind {
         out.aux_flags
             .insert(AuxPresenceFlags::HAS_POSITIVE_SPROT_SITE);
+    }
+    if any_dis {
+        out.aux_flags
+            .insert(AuxPresenceFlags::HAS_POSITIVE_SPROT_DISULFID);
+    }
+    if any_ptm {
+        out.aux_flags
+            .insert(AuxPresenceFlags::HAS_POSITIVE_SPROT_PTM);
+    }
+    if any_nuc {
+        out.aux_flags
+            .insert(AuxPresenceFlags::HAS_POSITIVE_SPROT_NUCLEIC_BIND);
     }
 }
 
@@ -314,6 +340,7 @@ fn extract_anchor_3d_and_exp_aux(
         .map_or(0, pvault_core::types::ExperimentalResolution::hundredths);
     out.mean_plddt_x100 = chain.mean_plddt.map_or(0, |p| u16::from(p) * 100);
     out.aux_flags.insert(AuxPresenceFlags::HAS_3D_COORDS);
+    populate_canonical_3d_geom_tracks(l, &atoms, &map, &chain, out);
 
     if modality == StructureModality::Experimental {
         extract_bioassembly_interfaces(inputs.p3d_reader, anchor_cid, &atoms, &map, out);
@@ -396,7 +423,7 @@ fn populate_anchor_coords_and_quality(
                     let z_f16 = f32_to_f16_bits(z);
                     qual[q_idx] = z_f16;
                     out.norm_bfactor_z_f16[q_idx] = z_f16;
-                    out.aux_site_flags_u8[q_idx] |= residue_aux_bits::BFACTOR_VALID;
+                    out.aux_site_flags_u16[q_idx] |= residue_aux_bits::BFACTOR_VALID;
                 }
             }
             PerResidue3dQuality::Unannotated => {}
@@ -410,6 +437,64 @@ fn populate_anchor_coords_and_quality(
     out.coord_mask_u8 = mask;
     out.coord_qual_f16 = qual;
     Some(anchor_bb)
+}
+
+/// Computes canonical `DSSP` (`2-bit`), `State3Di-v2` (`5-bit`), and normalized `HSE_up`/`HSE_down`
+/// (`min(cnt, 32) / 32.0`) directly from `pvault-3d` on every 3D-bearing chain and projects onto the
+/// anchor sequence frame `[0..l)` (`0` DSSP / `21` 3Di / `[0.0, 0.0]` HSE for unmodeled residues).
+fn populate_canonical_3d_geom_tracks(
+    l: usize,
+    atoms: &[BackboneResidueAtoms],
+    map: &[Option<usize>],
+    chain: &ResolvedP3dChain,
+    out: &mut ExtractedStructAndAux,
+) {
+    let gap_runs = canonicalize_polymer_gap_runs(&chain.ensemble.state0.gap_runs, atoms.len());
+    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, Some(&chain.residues), &gap_runs);
+    let hse_up_down = compute_hse_up_down_counts(atoms);
+    let computed_3di;
+    let states_3di: &[pvault_core::types::State3Di] = if chain.states_3di.len() == atoms.len() {
+        &chain.states_3di
+    } else {
+        computed_3di = extract_3di_sequence_with_gaps(atoms, &gap_runs);
+        &computed_3di
+    };
+
+    let unmodeled_packed = pack_dssp_3di_u8(0, STATE3DI_UNMODELED_CODE);
+    let mut dssp_3di = vec![unmodeled_packed; l];
+    let mut hse_f16 = vec![0u16; l * NUM_HSE_CHANNELS];
+
+    for (c_idx, &q_opt) in map.iter().enumerate() {
+        let Some(q_idx) = q_opt else {
+            continue;
+        };
+        if out.coord_mask_u8.get(q_idx).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let dssp_2bit = match dssp
+            .states
+            .get(c_idx)
+            .copied()
+            .unwrap_or(SecondaryStructure::Loop)
+        {
+            SecondaryStructure::Helix => 1u8,
+            SecondaryStructure::Sheet => 2u8,
+            SecondaryStructure::Loop | SecondaryStructure::Turn => 3u8,
+        };
+        let s3di_5bit = states_3di
+            .get(c_idx)
+            .map_or(STATE3DI_UNMODELED_CODE, |&s| (s as u8).min(20));
+        dssp_3di[q_idx] = pack_dssp_3di_u8(dssp_2bit, s3di_5bit);
+
+        let (up, down) = hse_up_down.get(c_idx).copied().unwrap_or((0, 0));
+        let h_base = q_idx * NUM_HSE_CHANNELS;
+        hse_f16[h_base] = f32_to_f16_bits(f32::from(up.min(32)) / 32.0);
+        hse_f16[h_base + 1] = f32_to_f16_bits(f32::from(down.min(32)) / 32.0);
+    }
+
+    out.dssp_3di_u8 = dssp_3di;
+    out.hse_up_down_f16 = hse_f16;
+    out.aux_flags.insert(AuxPresenceFlags::HAS_3D_GEOM_TRACKS);
 }
 
 #[inline]
@@ -560,7 +645,7 @@ fn extract_bioassembly_interfaces(
         for (c_idx, &is_iface) in chain_iface_mask.iter().enumerate() {
             if is_iface
                 && let Some(Some(q_idx)) = chain_to_anchor.get(c_idx)
-                && let Some(slot) = out.aux_site_flags_u8.get_mut(*q_idx)
+                && let Some(slot) = out.aux_site_flags_u16.get_mut(*q_idx)
             {
                 *slot |= residue_aux_bits::BIOASSEMBLY_INTERFACE;
                 any_contact = true;
@@ -631,7 +716,7 @@ fn extract_biolip2_ligand_metal(
         };
         for &c_pos in entry.contact_positions {
             if let Some(Some(q_idx)) = chain_to_anchor.get(usize::from(c_pos))
-                && let Some(slot) = out.aux_site_flags_u8.get_mut(*q_idx)
+                && let Some(slot) = out.aux_site_flags_u16.get_mut(*q_idx)
             {
                 *slot |= bit;
                 any_pos = true;
@@ -695,7 +780,7 @@ impl ConformerRmsfAcc {
             )]
             let rmsf = var.sqrt() as f32;
             out.conformer_rmsf_f16[i] = f32_to_f16_bits(rmsf);
-            out.aux_site_flags_u8[i] |= residue_aux_bits::RMSF_VALID;
+            out.aux_site_flags_u16[i] |= residue_aux_bits::RMSF_VALID;
         }
     }
 }
@@ -871,10 +956,6 @@ fn run_pvtopo_posteriors(
         scratch.s3d_mask.clear();
         scratch.s3d_mask.resize(l, false);
 
-        let gap_runs = canonicalize_polymer_gap_runs(&chain.ensemble.state0.gap_runs, l);
-        let dssp =
-            compute_dssp_secondary_structure_with_gaps(atoms, Some(&chain.residues), &gap_runs);
-        let hse_up = compute_hse_up_counts(atoms);
         let plddt = match chain.quality_track() {
             PerResidue3dQuality::PredictedPlddt(q) => Some(q),
             _ => None,
@@ -885,20 +966,18 @@ fn run_pvtopo_posteriors(
                 continue;
             }
             let base = i * PVTOPO_STRUCT_3D_CHANNELS;
-            match dssp
-                .states
-                .get(i)
-                .copied()
-                .unwrap_or(SecondaryStructure::Loop)
-            {
-                SecondaryStructure::Helix => scratch.s3d_feat_f32[base] = 1.0,
-                SecondaryStructure::Sheet => scratch.s3d_feat_f32[base + 1] = 1.0,
-                SecondaryStructure::Loop | SecondaryStructure::Turn => {
-                    scratch.s3d_feat_f32[base + 2] = 1.0;
-                }
+            let (dssp_2bit, _) = unpack_dssp_3di_u8(out.dssp_3di_u8.get(i).copied().unwrap_or(0));
+            match dssp_2bit {
+                1 => scratch.s3d_feat_f32[base] = 1.0,
+                2 => scratch.s3d_feat_f32[base + 1] = 1.0,
+                _ => scratch.s3d_feat_f32[base + 2] = 1.0,
             }
-            let h_up = f32::from(hse_up.get(i).copied().unwrap_or(0).min(32));
-            scratch.s3d_feat_f32[base + 3] = h_up / 32.0;
+            let h_up_norm = out
+                .hse_up_down_f16
+                .get(i * NUM_HSE_CHANNELS)
+                .copied()
+                .map_or(0.0, f16_bits_to_f32);
+            scratch.s3d_feat_f32[base + 3] = h_up_norm;
             let p_norm = plddt
                 .and_then(|q| q.get(i).copied())
                 .map_or(0.0, |v| (f32::from(v) / 100.0).clamp(0.0, 1.0));
@@ -934,14 +1013,17 @@ mod tests {
     #[test]
     fn sprot_site_annotations_set_presence_and_mask_without_bleeding() {
         let mut out = ExtractedStructAndAux {
-            aux_site_flags_u8: vec![0u8; 10],
+            aux_site_flags_u16: vec![0u16; 10],
             ..ExtractedStructAndAux::default()
         };
-        // Reviewed entry with active site @ canonical 12 (mapped to anchor 2) & binding @ 15 (anchor 5).
+        // Reviewed entry with all 5 Swiss-Prot site tracks mapped from canonical offset +10.
         let mask = SwissProtSiteMask {
             canonical_len: 20,
             act_site_pos0: vec![12],
             binding_pos0: vec![15, 99],
+            disulfid_pos0: vec![11, 18],
+            ptm_pos0: vec![14],
+            nucleic_bind_pos0: vec![16, 17],
         };
         let mut canon_to_anchor = vec![None; 20];
         for i in 0..10 {
@@ -953,9 +1035,28 @@ mod tests {
             out.aux_flags
                 .contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_SITE)
         );
-        assert_eq!(out.aux_site_flags_u8[2], residue_aux_bits::SPROT_ACT_SITE);
-        assert_eq!(out.aux_site_flags_u8[5], residue_aux_bits::SPROT_BINDING);
-        assert_eq!(out.aux_site_flags_u8[0], 0);
+        assert!(
+            out.aux_flags
+                .contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_DISULFID)
+        );
+        assert!(
+            out.aux_flags
+                .contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_PTM)
+        );
+        assert!(
+            out.aux_flags
+                .contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_NUCLEIC_BIND)
+        );
+        assert_eq!(out.aux_site_flags_u16[1], residue_aux_bits::SPROT_DISULFID);
+        assert_eq!(out.aux_site_flags_u16[2], residue_aux_bits::SPROT_ACT_SITE);
+        assert_eq!(out.aux_site_flags_u16[4], residue_aux_bits::SPROT_PTM);
+        assert_eq!(out.aux_site_flags_u16[5], residue_aux_bits::SPROT_BINDING);
+        assert_eq!(
+            out.aux_site_flags_u16[6],
+            residue_aux_bits::SPROT_NUCLEIC_BIND
+        );
+        assert_eq!(out.aux_site_flags_u16[8], residue_aux_bits::SPROT_DISULFID);
+        assert_eq!(out.aux_site_flags_u16[0], 0);
     }
 
     #[test]
@@ -1008,7 +1109,7 @@ mod tests {
         }
         let mut out = ExtractedStructAndAux {
             conformer_rmsf_f16: vec![0u16; anchor_bb.len()],
-            aux_site_flags_u8: vec![0u8; anchor_bb.len()],
+            aux_site_flags_u16: vec![0u16; anchor_bb.len()],
             ..ExtractedStructAndAux::default()
         };
         acc.finalize_into(&mut out);
@@ -1045,13 +1146,20 @@ mod tests {
         acc.push_ca(0, [2.0, 0.0, 0.0]);
         let mut out = ExtractedStructAndAux {
             conformer_rmsf_f16: vec![0u16; 2],
-            aux_site_flags_u8: vec![0u8; 2],
+            aux_site_flags_u16: vec![0u16; 2],
             ..ExtractedStructAndAux::default()
         };
         acc.finalize_into(&mut out);
         assert!(out.aux_flags.contains(AuxPresenceFlags::CONFORMER_RMSF));
-        assert_ne!(out.aux_site_flags_u8[0] & residue_aux_bits::RMSF_VALID, 0);
-        assert_eq!(out.aux_site_flags_u8[1] & residue_aux_bits::RMSF_VALID, 0);
+        assert_ne!(out.aux_site_flags_u16[0] & residue_aux_bits::RMSF_VALID, 0);
+        assert_eq!(out.aux_site_flags_u16[1] & residue_aux_bits::RMSF_VALID, 0);
         assert!((f16_bits_to_f32(out.conformer_rmsf_f16[0]) - 1.0).abs() < 1e-2);
+
+        // Verify DSSP + State3Di bit packing & HSE_up/down normalization roundtrip.
+        let packed = pack_dssp_3di_u8(2, 19);
+        assert_eq!(unpack_dssp_3di_u8(packed), (2, 19));
+        let unmod = pack_dssp_3di_u8(0, STATE3DI_UNMODELED_CODE);
+        assert_eq!(unpack_dssp_3di_u8(unmod), (0, 21));
+        assert_eq!(unmod & 0x80, 0);
     }
 }

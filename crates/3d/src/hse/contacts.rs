@@ -213,6 +213,18 @@ pub fn compute_hse_up_counts(atoms: &[BackboneResidueAtoms]) -> Vec<u8> {
     frames.into_iter().map(|f| f.up).collect()
 }
 
+/// Computes both `10.0 Å` Half-Sphere Exposure counts `(hse_up, hse_down)` per residue in a single
+/// `CaBlockAabb`-pruned upper-triangle pass (`INV-HSE-HEMISPHERE-ORTHONORMAL`).
+#[must_use]
+pub fn compute_hse_up_down_counts(atoms: &[BackboneResidueAtoms]) -> Vec<(u8, u8)> {
+    if atoms.is_empty() {
+        return Vec::new();
+    }
+    let mut frames = build_hse_frames(atoms);
+    accumulate_hse_and_coord_8a_unmapped(&mut frames);
+    frames.into_iter().map(|f| (f.up, f.down)).collect()
+}
+
 struct CvAccumSlice<'a> {
     sum_i: &'a mut [f64; 3],
     cnt_i: &'a mut u32,

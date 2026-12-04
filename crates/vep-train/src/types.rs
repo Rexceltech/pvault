@@ -17,7 +17,7 @@ pub const PVVSHD_RECORD_BYTES: usize = 192;
 /// Fixed section descriptor size in bytes (`24 B`).
 pub const PVVSHD_SECTION_DESC_BYTES: usize = 24;
 /// Total number of flat 64B-aligned CSR sections in a `PVVSHD01` shard.
-pub const PVVSHD_NUM_SECTIONS: usize = 20;
+pub const PVVSHD_NUM_SECTIONS: usize = 22;
 
 /// Minimum admitted anchor protein sequence length (`INV-VEP-LEN-BOUNDS-1`).
 pub const MIN_VEP_SEQ_LEN: u16 = 32;
@@ -45,6 +45,10 @@ pub const NUM_TIER_SCALAR_CHANNELS: usize = 4;
 pub const NUM_KINGDOM_RATE_CHANNELS: usize = 2;
 /// Number of `PVTOPO01` v2 marginal posterior states.
 pub const NUM_PVTOPO_STATES: usize = 13;
+/// Number of normalized 3D Half-Sphere Exposure channels (`hse_up`, `hse_down`).
+pub const NUM_HSE_CHANNELS: usize = 2;
+/// Unmodeled / invalid 5-bit `State3Di-v2` sentinel code packed into `dssp_3di_u8`.
+pub const STATE3DI_UNMODELED_CODE: u8 = 21;
 /// Number of backbone coordinate scalars per residue (`N, CA, C, O × 3`).
 pub const BACKBONE_COORD_FLOATS: usize = 12;
 /// Number of deterministic cross-validation folds (`INV-VEP-TRANSITIVE-CV-1`).
@@ -228,6 +232,14 @@ impl AuxPresenceFlags {
     pub const HAS_POSITIVE_LIGAND_OR_METAL: u32 = 1 << 11;
     /// Record's Swiss-Prot evaluation observed `>= 1` positive `ACT_SITE` or `BINDING` residue.
     pub const HAS_POSITIVE_SPROT_SITE: u32 = 1 << 12;
+    /// Record's Swiss-Prot evaluation observed `>= 1` positive `FT DISULFID` endpoint Cys residue.
+    pub const HAS_POSITIVE_SPROT_DISULFID: u32 = 1 << 13;
+    /// Record's Swiss-Prot evaluation observed `>= 1` positive `CARBOHYD`/`MOD_RES`/`LIPID` PTM residue.
+    pub const HAS_POSITIVE_SPROT_PTM: u32 = 1 << 14;
+    /// Record's Swiss-Prot evaluation observed `>= 1` positive `DNA_BIND`/`ZN_FING`/`NP_BIND` residue.
+    pub const HAS_POSITIVE_SPROT_NUCLEIC_BIND: u32 = 1 << 15;
+    /// Record carries canonical 3D local-geometry tracks (`dssp_3di_u8` + `hse_up_down_f16`).
+    pub const HAS_3D_GEOM_TRACKS: u32 = 1 << 16;
 
     #[inline]
     #[must_use]
@@ -247,24 +259,46 @@ impl AuxPresenceFlags {
     }
 }
 
-/// Per-residue binary target & validity bitmask packed into `aux_site_flags_u8`.
+/// Per-residue binary target (`bits 0..7`) & validity (`bits 8..10`) bitmask packed into
+/// `aux_site_flags_u16`.
 pub mod residue_aux_bits {
     /// Residue makes an 8.0 Å Cβ–Cβ `BioAssembly` 1 inter-chain contact.
-    pub const BIOASSEMBLY_INTERFACE: u8 = 1 << 0;
+    pub const BIOASSEMBLY_INTERFACE: u16 = 1 << 0;
     /// Residue contacts a `BioLiP2` biological small-molecule/organic ligand.
-    pub const BIOLIP2_LIGAND: u8 = 1 << 1;
+    pub const BIOLIP2_LIGAND: u16 = 1 << 1;
     /// Residue coordinates a `BioLiP2` biological metal ion.
-    pub const BIOLIP2_METAL: u8 = 1 << 2;
+    pub const BIOLIP2_METAL: u16 = 1 << 2;
     /// Residue is annotated as Swiss-Prot `FT ACT_SITE`.
-    pub const SPROT_ACT_SITE: u8 = 1 << 3;
+    pub const SPROT_ACT_SITE: u16 = 1 << 3;
     /// Residue is annotated as Swiss-Prot `FT BINDING`.
-    pub const SPROT_BINDING: u8 = 1 << 4;
+    pub const SPROT_BINDING: u16 = 1 << 4;
+    /// Residue is a structural disulfide-bonded Cys endpoint (`FT DISULFID`).
+    pub const SPROT_DISULFID: u16 = 1 << 5;
+    /// Residue carries a Swiss-Prot post-translational modification (`FT CARBOHYD`/`MOD_RES`/`LIPID`).
+    pub const SPROT_PTM: u16 = 1 << 6;
+    /// Residue lies in a Swiss-Prot nucleic-acid/nucleotide binding motif (`FT DNA_BIND`/`ZN_FING`/`NP_BIND`).
+    pub const SPROT_NUCLEIC_BIND: u16 = 1 << 7;
     /// Residue was modeled in `>= 2` Kabsch-aligned conformers (`conformer_rmsf` valid).
-    pub const RMSF_VALID: u8 = 1 << 5;
+    pub const RMSF_VALID: u16 = 1 << 8;
     /// Residue carries a valid experimental z-scored B-factor (`norm_bfactor_z` valid).
-    pub const BFACTOR_VALID: u8 = 1 << 6;
+    pub const BFACTOR_VALID: u16 = 1 << 9;
     /// Residue column has valid MSA coverage (`>= 2` positively weighted rows in Full tier).
-    pub const HAS_MSA_COL: u8 = 1 << 7;
+    pub const HAS_MSA_COL: u16 = 1 << 10;
+}
+
+/// Packs canonical 2-bit DSSP (`0=None/Unmodeled, 1=Helix, 2=Sheet, 3=Coil`) and 5-bit `State3Di-v2`
+/// (`0..=19` canonical states, `20` `State3Di::Unknown`, `21` unmodeled/invalid) into 1 byte.
+#[inline]
+#[must_use]
+pub const fn pack_dssp_3di_u8(dssp_2bit: u8, state3di_5bit: u8) -> u8 {
+    (dssp_2bit & 0x03) | ((state3di_5bit & 0x1F) << 2)
+}
+
+/// Unpacks `(dssp_2bit, state3di_5bit)` from a packed `dssp_3di_u8` byte.
+#[inline]
+#[must_use]
+pub const fn unpack_dssp_3di_u8(packed: u8) -> (u8, u8) {
+    (packed & 0x03, (packed >> 2) & 0x1F)
 }
 
 /// Superkingdom breadth bitmask packed into `RawVepRecord::kingdom_breadth_mask`.
@@ -367,7 +401,7 @@ pub struct RawVepShardHeader {
     /// Castagnoli CRC-32C over the 1,024-byte header with `header_crc32c` zeroed.
     pub header_crc32c: u32,
     pub sections: [RawVepSectionDesc; PVVSHD_NUM_SECTIONS],
-    pub reserved_tail: [u8; 416],
+    pub reserved_tail: [u8; 368],
 }
 
 const _: () = assert!(core::mem::size_of::<RawVepShardHeader>() == PVVSHD_HEADER_BYTES);

@@ -20,6 +20,7 @@ from .constants import (
     NO_TIER_SLOT,
     NUM_AA_CHANNELS,
     NUM_AUX_CONT_CHANNELS,
+    NUM_HSE_CHANNELS,
     NUM_KINGDOM_RATE_CHANNELS,
     NUM_PHYLO_SHELLS,
     NUM_PVTOPO_STATES,
@@ -59,11 +60,13 @@ class PvvshdSampleView:
     accession: str
     record: np.void
     aa_u8: np.ndarray
-    aux_site_flags_u8: np.ndarray
+    aux_site_flags_u16: np.ndarray
     aux_cont_f16: np.ndarray
     coord_n_ca_c_o_f32: np.ndarray | None
     coord_mask_u8: np.ndarray | None
     coord_qual_f16: np.ndarray | None
+    dssp_3di_u8: np.ndarray | None
+    hse_up_down_f16: np.ndarray | None
     sec_conf_n_ca_c_o_f32: np.ndarray | None
     sec_conf_mask_u8: np.ndarray | None
     deep_aa_target_f16: np.ndarray | None
@@ -142,7 +145,7 @@ class PvvshdShard:
             "accession_offsets",
             "accession_bytes",
             "aa_u8",
-            "aux_site_flags_u8",
+            "aux_site_flags_u16",
             "aux_cont_f16",
             "coord_n_ca_c_o_f32",
             "coord_mask_u8",
@@ -158,6 +161,8 @@ class PvvshdShard:
             "apc_mi_edge_dst_u16",
             "apc_mi_edge_val_f16",
             "pvtopo_posteriors_f16",
+            "dssp_3di_u8",
+            "hse_up_down_f16",
         ):
             if hasattr(self, attr):
                 delattr(self, attr)
@@ -257,7 +262,7 @@ class PvvshdShard:
         self.accession_offsets = _arr(1, "<u4")
         self.accession_bytes = _arr(2, np.uint8)
         self.aa_u8 = _arr(3, np.uint8)
-        self.aux_site_flags_u8 = _arr(4, np.uint8)
+        self.aux_site_flags_u16 = _arr(4, "<u2")
         self.aux_cont_f16 = _arr(5, "<f2").reshape(-1, NUM_AUX_CONT_CHANNELS)
         self.coord_n_ca_c_o_f32 = _arr(6, "<f4").reshape(-1, BACKBONE_COORD_FLOATS)
         self.coord_mask_u8 = _arr(7, np.uint8)
@@ -273,6 +278,8 @@ class PvvshdShard:
         self.apc_mi_edge_dst_u16 = _arr(17, "<u2")
         self.apc_mi_edge_val_f16 = _arr(18, "<f2")
         self.pvtopo_posteriors_f16 = _arr(19, "<f2").reshape(-1, NUM_PVTOPO_STATES)
+        self.dssp_3di_u8 = _arr(20, np.uint8)
+        self.hse_up_down_f16 = _arr(21, "<f2").reshape(-1, NUM_HSE_CHANNELS)
 
     def __len__(self) -> int:
         return int(self.num_records)
@@ -292,8 +299,10 @@ class PvvshdShard:
             coord = self.coord_n_ca_c_o_f32[c_off : c_off + l_len]
             cmask = self.coord_mask_u8[c_off : c_off + l_len]
             cqual = self.coord_qual_f16[c_off : c_off + l_len]
+            dssp_3di = self.dssp_3di_u8[c_off : c_off + l_len]
+            hse_ud = self.hse_up_down_f16[c_off : c_off + l_len]
         else:
-            coord = cmask = cqual = None
+            coord = cmask = cqual = dssp_3di = hse_ud = None
 
         sc_off = int(rec["sec_conf_offset"])
         extra = max(0, int(rec["num_conformers"]) - 1)
@@ -326,11 +335,13 @@ class PvvshdShard:
             accession=self.accession_at(idx),
             record=rec,
             aa_u8=self.aa_u8[res_off : res_off + l_len],
-            aux_site_flags_u8=self.aux_site_flags_u8[res_off : res_off + l_len],
+            aux_site_flags_u16=self.aux_site_flags_u16[res_off : res_off + l_len],
             aux_cont_f16=self.aux_cont_f16[res_off : res_off + l_len],
             coord_n_ca_c_o_f32=coord,
             coord_mask_u8=cmask,
             coord_qual_f16=cqual,
+            dssp_3di_u8=dssp_3di,
+            hse_up_down_f16=hse_ud,
             sec_conf_n_ca_c_o_f32=sec_coord,
             sec_conf_mask_u8=sec_mask,
             deep_aa_target_f16=deep_aa,

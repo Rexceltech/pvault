@@ -7,11 +7,11 @@ use crate::candidate_select::CandidateSelectionStats;
 use crate::folds::{CrossFoldLeakageReport, CrossFoldLeakageVerifier, HubCapSummary};
 use crate::types::{
     AuxPresenceFlags, BACKBONE_COORD_FLOATS, NO_OFFSET, NUM_AA_CHANNELS, NUM_AUX_CONT_CHANNELS,
-    NUM_DEPTH_TIERS, NUM_KINGDOM_RATE_CHANNELS, NUM_PVTOPO_STATES, NUM_TIER_SCALAR_CHANNELS,
-    PVVSHD_HEADER_BYTES, PVVSHD_MAGIC, PVVSHD_NUM_SECTIONS, PVVSHD_RECORD_BYTES,
-    PVVSHD_SECTION_ALIGN, PVVSHD_VERSION, RawVepRecord, RawVepSectionDesc, RawVepShardHeader,
-    StructureModality, VepCorpusStratum, align_up_64, f16_bits_is_finite, f16_bits_to_f32,
-    residue_aux_bits,
+    NUM_DEPTH_TIERS, NUM_HSE_CHANNELS, NUM_KINGDOM_RATE_CHANNELS, NUM_PVTOPO_STATES,
+    NUM_TIER_SCALAR_CHANNELS, PVVSHD_HEADER_BYTES, PVVSHD_MAGIC, PVVSHD_NUM_SECTIONS,
+    PVVSHD_RECORD_BYTES, PVVSHD_SECTION_ALIGN, PVVSHD_VERSION, RawVepRecord, RawVepSectionDesc,
+    RawVepShardHeader, STATE3DI_UNMODELED_CODE, StructureModality, VepCorpusStratum, align_up_64,
+    f16_bits_is_finite, f16_bits_to_f32, residue_aux_bits, unpack_dssp_3di_u8,
 };
 use anyhow::{Context, Result, ensure};
 use pvault_core::sha256::Sha256Hasher;
@@ -33,13 +33,17 @@ pub struct ExtractedVepItem {
     pub accession: String,
     pub record: RawVepRecord,
     pub aa_u8: Vec<u8>,
-    pub aux_site_flags_u8: Vec<u8>,
+    pub aux_site_flags_u16: Vec<u16>,
     /// `[L * 4]` `f16` bits (`conformer_rmsf`, `norm_bfactor_z`, `deep_del_prob`, `deep_ins_prob`).
     pub aux_cont_f16: Vec<u16>,
     /// Empty when `modality == None`; `[L * 12]` `f32` otherwise.
     pub coord_n_ca_c_o_f32: Vec<f32>,
     pub coord_mask_u8: Vec<u8>,
     pub coord_qual_f16: Vec<u16>,
+    /// Empty when `modality == None`; `[L]` `u8` packed `dssp_2bit | (state3di_5bit << 2)`.
+    pub dssp_3di_u8: Vec<u8>,
+    /// Empty when `modality == None`; `[L * 2]` `f16` normalized `[hse_up, hse_down]`.
+    pub hse_up_down_f16: Vec<u16>,
     /// Empty when `num_conformers <= 1`; `[(num_conformers - 1) * L * 12]` `f32` otherwise.
     pub sec_conf_n_ca_c_o_f32: Vec<f32>,
     pub sec_conf_mask_u8: Vec<u8>,
@@ -69,7 +73,7 @@ pub struct PvvshdShardBuilder {
     accession_offsets: Vec<u32>,
     accession_bytes: Vec<u8>,
     aa_u8: Vec<u8>,
-    aux_site_flags_u8: Vec<u8>,
+    aux_site_flags_u16: Vec<u16>,
     aux_cont_f16: Vec<u16>,
     coord_n_ca_c_o_f32: Vec<f32>,
     coord_mask_u8: Vec<u8>,
@@ -85,6 +89,8 @@ pub struct PvvshdShardBuilder {
     apc_edge_dst_u16: Vec<u16>,
     apc_edge_val_f16: Vec<u16>,
     pvtopo_posteriors_f16: Vec<u16>,
+    dssp_3di_u8: Vec<u8>,
+    hse_up_down_f16: Vec<u16>,
 }
 
 impl PvvshdShardBuilder {
@@ -96,7 +102,7 @@ impl PvvshdShardBuilder {
             accession_offsets: vec![0u32],
             accession_bytes: Vec::new(),
             aa_u8: Vec::new(),
-            aux_site_flags_u8: Vec::new(),
+            aux_site_flags_u16: Vec::new(),
             aux_cont_f16: Vec::new(),
             coord_n_ca_c_o_f32: Vec::new(),
             coord_mask_u8: Vec::new(),
@@ -112,6 +118,8 @@ impl PvvshdShardBuilder {
             apc_edge_dst_u16: Vec::new(),
             apc_edge_val_f16: Vec::new(),
             pvtopo_posteriors_f16: Vec::new(),
+            dssp_3di_u8: Vec::new(),
+            hse_up_down_f16: Vec::new(),
         }
     }
 
@@ -129,7 +137,7 @@ impl PvvshdShardBuilder {
             + self.accession_offsets.len() * 4
             + self.accession_bytes.len()
             + self.aa_u8.len()
-            + self.aux_site_flags_u8.len()
+            + self.aux_site_flags_u16.len() * 2
             + self.aux_cont_f16.len() * 2
             + self.coord_n_ca_c_o_f32.len() * 4
             + self.coord_mask_u8.len()
@@ -145,6 +153,8 @@ impl PvvshdShardBuilder {
             + self.apc_edge_dst_u16.len() * 2
             + self.apc_edge_val_f16.len() * 2
             + self.pvtopo_posteriors_f16.len() * 2
+            + self.dssp_3di_u8.len()
+            + self.hse_up_down_f16.len() * 2
             + PVVSHD_NUM_SECTIONS * PVVSHD_SECTION_ALIGN;
         bytes as u64
     }
@@ -168,8 +178,8 @@ impl PvvshdShardBuilder {
             .context("Shard accession arena exceeded u32::MAX")?;
         self.accession_offsets.push(next_acc_off);
         self.aa_u8.extend_from_slice(&item.aa_u8);
-        self.aux_site_flags_u8
-            .extend_from_slice(&item.aux_site_flags_u8);
+        self.aux_site_flags_u16
+            .extend_from_slice(&item.aux_site_flags_u16);
         self.aux_cont_f16.extend_from_slice(&item.aux_cont_f16);
         Ok(rec)
     }
@@ -181,13 +191,20 @@ impl PvvshdShardBuilder {
         rec: &mut RawVepRecord,
     ) -> Result<()> {
         if item.coord_n_ca_c_o_f32.is_empty() {
+            ensure!(
+                item.dssp_3di_u8.is_empty() && item.hse_up_down_f16.is_empty(),
+                "ExtractedVepItem '{}' carries 3D geom tracks without 3D coords",
+                item.accession
+            );
             rec.coord_offset = NO_OFFSET;
         } else {
             ensure!(
                 item.coord_n_ca_c_o_f32.len() == l * BACKBONE_COORD_FLOATS
                     && item.coord_mask_u8.len() == l
-                    && item.coord_qual_f16.len() == l,
-                "ExtractedVepItem '{}' 3D coordinate lengths inconsistent with seq_len={l}",
+                    && item.coord_qual_f16.len() == l
+                    && item.dssp_3di_u8.len() == l
+                    && item.hse_up_down_f16.len() == l * NUM_HSE_CHANNELS,
+                "ExtractedVepItem '{}' 3D coordinate/geometry lengths inconsistent with seq_len={l}",
                 item.accession
             );
             rec.coord_offset = u64::try_from(self.coord_mask_u8.len())?;
@@ -195,6 +212,9 @@ impl PvvshdShardBuilder {
                 .extend_from_slice(&item.coord_n_ca_c_o_f32);
             self.coord_mask_u8.extend_from_slice(&item.coord_mask_u8);
             self.coord_qual_f16.extend_from_slice(&item.coord_qual_f16);
+            self.dssp_3di_u8.extend_from_slice(&item.dssp_3di_u8);
+            self.hse_up_down_f16
+                .extend_from_slice(&item.hse_up_down_f16);
         }
 
         if item.sec_conf_n_ca_c_o_f32.is_empty() {
@@ -328,7 +348,12 @@ impl PvvshdShardBuilder {
             ),
             (&self.accession_bytes, 1, "accession_bytes", "uint8"),
             (&self.aa_u8, 1, "aa_u8", "uint8"),
-            (&self.aux_site_flags_u8, 1, "aux_site_flags_u8", "uint8"),
+            (
+                bytemuck::cast_slice(&self.aux_site_flags_u16),
+                2,
+                "aux_site_flags_u16",
+                "uint16",
+            ),
             (
                 bytemuck::cast_slice(&self.aux_cont_f16),
                 2,
@@ -397,6 +422,13 @@ impl PvvshdShardBuilder {
                 bytemuck::cast_slice(&self.pvtopo_posteriors_f16),
                 2,
                 "pvtopo_posteriors_f16",
+                "float16",
+            ),
+            (&self.dssp_3di_u8, 1, "dssp_3di_u8", "uint8"),
+            (
+                bytemuck::cast_slice(&self.hse_up_down_f16),
+                2,
+                "hse_up_down_f16",
                 "float16",
             ),
         ]
@@ -479,7 +511,7 @@ impl PvvshdShardBuilder {
             version: PVVSHD_VERSION,
             shard_index: self.shard_index,
             num_records: u32::try_from(self.records.len())?,
-            num_sections: u32::try_from(PVVSHD_NUM_SECTIONS).unwrap_or(20),
+            num_sections: u32::try_from(PVVSHD_NUM_SECTIONS).unwrap_or(22),
             flags: 0,
             record_bytes: u32::try_from(PVVSHD_RECORD_BYTES).unwrap_or(192),
             total_residues: self.aa_u8.len() as u64,
@@ -490,7 +522,7 @@ impl PvvshdShardBuilder {
             reserved_prefix: [0u8; 28],
             header_crc32c: 0,
             sections,
-            reserved_tail: [0u8; 416],
+            reserved_tail: [0u8; 368],
         };
         header.header_crc32c = header.compute_header_crc32c();
         Ok((header, payload_sha_digest.to_hex(), section_manifests))
@@ -501,7 +533,7 @@ fn validate_item_base_and_finiteness(item: &ExtractedVepItem, l: usize) -> Resul
     ensure!(
         l > 0
             && item.aa_u8.len() == l
-            && item.aux_site_flags_u8.len() == l
+            && item.aux_site_flags_u16.len() == l
             && item.aux_cont_f16.len() == l * NUM_AUX_CONT_CHANNELS,
         "ExtractedVepItem '{}' base tensor lengths inconsistent with seq_len={l}",
         item.accession
@@ -511,6 +543,7 @@ fn validate_item_base_and_finiteness(item: &ExtractedVepItem, l: usize) -> Resul
             && item.sec_conf_n_ca_c_o_f32.iter().all(|v| v.is_finite())
             && item.aux_cont_f16.iter().all(|&b| f16_bits_is_finite(b))
             && item.coord_qual_f16.iter().all(|&b| f16_bits_is_finite(b))
+            && item.hse_up_down_f16.iter().all(|&b| f16_bits_is_finite(b))
             && item
                 .phylo_tier_scalars_f16
                 .iter()
@@ -529,6 +562,14 @@ fn validate_item_base_and_finiteness(item: &ExtractedVepItem, l: usize) -> Resul
                 .iter()
                 .all(|&b| f16_bits_is_finite(b)),
         "ExtractedVepItem '{}' contains non-finite coordinate or f16 values",
+        item.accession
+    );
+    ensure!(
+        item.dssp_3di_u8.iter().all(|&b| {
+            let (_, s3di) = unpack_dssp_3di_u8(b);
+            (b & 0x80) == 0 && s3di <= STATE3DI_UNMODELED_CODE
+        }),
+        "ExtractedVepItem '{}' contains invalid packed dssp_3di_u8 code",
         item.accession
     );
     Ok(())
@@ -658,7 +699,13 @@ impl StagedVepShardSet {
         let tmp_path = self.out_dir.join(tmp_name);
         let final_path = self.out_dir.join(&final_name);
 
-        let entry = builder.write_staged_file(&tmp_path, final_name)?;
+        let entry = match builder.write_staged_file(&tmp_path, final_name) {
+            Ok(entry) => entry,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
         self.staged_pairs
             .push((tmp_path, final_path, entry.clone()));
         Ok(entry)
@@ -896,6 +943,8 @@ fn verify_shard_records_and_semantics(
     let coord_f32: &[f32] = bytemuck::cast_slice(sec[6]);
     let sec_conf_f32: &[f32] = bytemuck::cast_slice(sec[9]);
     let apc_val: &[u16] = bytemuck::cast_slice(sec[18]);
+    let dssp_3di: &[u8] = sec[20];
+    let hse_f16: &[u16] = bytemuck::cast_slice(sec[21]);
     ensure!(
         coord_f32.iter().all(|v| v.is_finite()) && sec_conf_f32.iter().all(|v| v.is_finite()),
         "Staged shard {} contains non-finite 3D coordinates",
@@ -904,6 +953,25 @@ fn verify_shard_records_and_semantics(
     ensure!(
         apc_val.iter().all(|&b| f16_bits_is_finite(b)),
         "Staged shard {} contains non-finite APC-MI edge weights",
+        path.display()
+    );
+    ensure!(
+        dssp_3di.iter().all(|&b| {
+            let (_, s3di) = unpack_dssp_3di_u8(b);
+            (b & 0x80) == 0 && s3di <= STATE3DI_UNMODELED_CODE
+        }),
+        "Staged shard {} contains invalid packed dssp_3di_u8 codes",
+        path.display()
+    );
+    ensure!(
+        hse_f16.iter().all(|&b| {
+            if !f16_bits_is_finite(b) {
+                return false;
+            }
+            let v = f16_bits_to_f32(b);
+            (0.0..=1.0).contains(&v)
+        }),
+        "Staged shard {} contains out-of-range or non-finite hse_up_down_f16 values",
         path.display()
     );
 
@@ -932,12 +1000,14 @@ fn verify_one_record_tensors(
 ) -> Result<()> {
     let l = usize::from(rec.seq_len);
     let res_off = usize::try_from(rec.res_offset)?;
-    let aux_site_flags = sec[4];
+    let aux_site_flags: &[u16] = bytemuck::cast_slice(sec[4]);
     let shells_u8 = sec[11];
     let deep_aa_f16: &[u16] = bytemuck::cast_slice(sec[13]);
     let apc_rows: &[u32] = bytemuck::cast_slice(sec[16]);
     let apc_dst: &[u16] = bytemuck::cast_slice(sec[17]);
     let pvtopo_f16: &[u16] = bytemuck::cast_slice(sec[19]);
+    let dssp_3di = sec[20];
+    let hse_f16: &[u16] = bytemuck::cast_slice(sec[21]);
 
     ensure!(
         res_off
@@ -946,6 +1016,18 @@ fn verify_one_record_tensors(
         "Staged shard {} record {r_idx} res_offset={res_off} + len={l} exceeds aux_site_flags",
         path.display()
     );
+    if rec.coord_offset != NO_OFFSET {
+        let c_off = usize::try_from(rec.coord_offset)?;
+        ensure!(
+            c_off.checked_add(l).is_some_and(|e| e <= dssp_3di.len())
+                && c_off
+                    .checked_add(l)
+                    .and_then(|v| v.checked_mul(NUM_HSE_CHANNELS))
+                    .is_some_and(|e| e <= hse_f16.len()),
+            "Staged shard {} record {r_idx} coord_offset out of bounds for 3D geom tracks",
+            path.display()
+        );
+    }
 
     if rec.shell_block_offset != NO_OFFSET {
         let pop_shells = rec.shell_present_mask.count_ones() as usize;
@@ -1137,6 +1219,7 @@ pub struct VepCoverageSummary {
     pub by_stratum: BTreeMap<String, usize>,
     pub by_fold: [usize; 5],
     pub with_3d_coords: usize,
+    pub with_3d_geom_tracks: usize,
     pub with_multi_conformer_rmsf: usize,
     pub with_norm_bfactor: usize,
     pub with_bioassembly_interface_eval: usize,
@@ -1145,6 +1228,9 @@ pub struct VepCoverageSummary {
     pub with_biolip2_pos: usize,
     pub with_sprot_site_eval: usize,
     pub with_sprot_site_pos: usize,
+    pub with_sprot_disulfid_pos: usize,
+    pub with_sprot_ptm_pos: usize,
+    pub with_sprot_nucleic_bind_pos: usize,
     pub with_pvtopo_v2: usize,
     pub with_msa: usize,
     pub with_homologs: usize,
@@ -1175,6 +1261,9 @@ impl VepCoverageSummary {
         if flags.contains(AuxPresenceFlags::HAS_3D_COORDS) {
             self.with_3d_coords += 1;
         }
+        if flags.contains(AuxPresenceFlags::HAS_3D_GEOM_TRACKS) {
+            self.with_3d_geom_tracks += 1;
+        }
         if flags.contains(AuxPresenceFlags::CONFORMER_RMSF) {
             self.with_multi_conformer_rmsf += 1;
         }
@@ -1198,6 +1287,15 @@ impl VepCoverageSummary {
         }
         if flags.contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_SITE) {
             self.with_sprot_site_pos += 1;
+        }
+        if flags.contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_DISULFID) {
+            self.with_sprot_disulfid_pos += 1;
+        }
+        if flags.contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_PTM) {
+            self.with_sprot_ptm_pos += 1;
+        }
+        if flags.contains(AuxPresenceFlags::HAS_POSITIVE_SPROT_NUCLEIC_BIND) {
+            self.with_sprot_nucleic_bind_pos += 1;
         }
         if flags.contains(AuxPresenceFlags::PVTOPO_V2) {
             self.with_pvtopo_v2 += 1;
@@ -1291,12 +1389,14 @@ mod tests {
         let l = 36usize;
         let mut aux_flags = AuxPresenceFlags::NONE;
         aux_flags.insert(AuxPresenceFlags::HAS_3D_COORDS);
+        aux_flags.insert(AuxPresenceFlags::HAS_3D_GEOM_TRACKS);
         aux_flags.insert(AuxPresenceFlags::HAS_MSA);
         aux_flags.insert(AuxPresenceFlags::HAS_HOMOLOGS);
         aux_flags.insert(AuxPresenceFlags::PVTOPO_V2);
 
         let mut aux_site_flags = vec![residue_aux_bits::HAS_MSA_COL; l];
         aux_site_flags[5] |= residue_aux_bits::BIOASSEMBLY_INTERFACE;
+        aux_site_flags[6] |= residue_aux_bits::SPROT_DISULFID | residue_aux_bits::SPROT_PTM;
 
         let mut shells = Vec::with_capacity(l * 20);
         let q = quantize_simplex_20_u8(&[0.05; 20]);
@@ -1328,11 +1428,13 @@ mod tests {
                 ..RawVepRecord::default()
             },
             aa_u8: vec![0u8; l],
-            aux_site_flags_u8: aux_site_flags,
+            aux_site_flags_u16: aux_site_flags,
             aux_cont_f16: vec![f32_to_f16_bits(0.1); l * 4],
             coord_n_ca_c_o_f32: vec![1.0; l * 12],
             coord_mask_u8: vec![1u8; l],
             coord_qual_f16: vec![f32_to_f16_bits(0.0); l],
+            dssp_3di_u8: vec![crate::types::pack_dssp_3di_u8(1, 7); l],
+            hse_up_down_f16: vec![f32_to_f16_bits(0.5); l * 2],
             sec_conf_n_ca_c_o_f32: Vec::new(),
             sec_conf_mask_u8: Vec::new(),
             phylo_shells_u8: shells,

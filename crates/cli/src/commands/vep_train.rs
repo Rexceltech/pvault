@@ -79,8 +79,9 @@ fn print_vep_extract_summary(manifest: &VepTrainManifest, args: &ExtractVepTrain
     println!("  By Stratum:          {:?}", manifest.coverage.by_stratum);
     println!("  By CV Fold (0..5):   {:?}", manifest.coverage.by_fold);
     println!(
-        "  Aux Targets:         3D={} | RMSF={} | BFacZ={} | BioAsm1={}/{} | BioLiP2={}/{} | SProtSites={}/{} | PVTOPOv2={} | PhyloKRate={}",
+        "  Aux Targets:         3D={} (3DGeom={}) | RMSF={} | BFacZ={} | BioAsm1={}/{} | BioLiP2={}/{} | SProt={}/{} (dis={} ptm={} nuc={}) | PVTOPOv2={} | PhyloKRate={}",
         manifest.coverage.with_3d_coords,
+        manifest.coverage.with_3d_geom_tracks,
         manifest.coverage.with_multi_conformer_rmsf,
         manifest.coverage.with_norm_bfactor,
         manifest.coverage.with_bioassembly_interface_pos,
@@ -89,6 +90,9 @@ fn print_vep_extract_summary(manifest: &VepTrainManifest, args: &ExtractVepTrain
         manifest.coverage.with_biolip2_eval,
         manifest.coverage.with_sprot_site_pos,
         manifest.coverage.with_sprot_site_eval,
+        manifest.coverage.with_sprot_disulfid_pos,
+        manifest.coverage.with_sprot_ptm_pos,
+        manifest.coverage.with_sprot_nucleic_bind_pos,
         manifest.coverage.with_pvtopo_v2,
         manifest.coverage.with_phylo_kingdom_rate
     );

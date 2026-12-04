@@ -421,13 +421,13 @@ fn decode_anchor_sequence(
             return Some(chain.residues);
         }
     }
-    if let Some(sid) = cand.sprot_seq_id
-        && let Ok(seq) = vaults.sprot_reader.decode_sequence(sid)
+    if let Some(sid) = cand.u30_seq_id
+        && let Ok(seq) = vaults.u30_reader.decode_sequence(sid)
     {
         return Some(seq);
     }
-    if let Some(sid) = cand.u30_seq_id
-        && let Ok(seq) = vaults.u30_reader.decode_sequence(sid)
+    if let Some(sid) = cand.sprot_seq_id
+        && let Ok(seq) = vaults.sprot_reader.decode_sequence(sid)
     {
         return Some(seq);
     }
@@ -514,14 +514,14 @@ fn extract_one_candidate(
         return WaveItemOutcome::Skipped(SkipKind::Missing3d);
     }
 
-    // Merge MSA column validity into `aux_site_flags_u8` and pack `aux_cont_f16` [L, 4].
+    // Merge MSA column validity into `aux_site_flags_u16` and pack `aux_cont_f16` [L, 4].
     let mut aux_flags: AuxPresenceFlags = s_aux.aux_flags;
     msa.apply_aux_flags(&mut aux_flags);
 
     let mut aux_cont_f16 = vec![0u16; l * NUM_AUX_CONT_CHANNELS];
     for i in 0..l {
         if msa.has_msa_col.get(i).copied().unwrap_or(false) {
-            s_aux.aux_site_flags_u8[i] |= residue_aux_bits::HAS_MSA_COL;
+            s_aux.aux_site_flags_u16[i] |= residue_aux_bits::HAS_MSA_COL;
         }
         let base = i * NUM_AUX_CONT_CHANNELS;
         aux_cont_f16[base] = s_aux.conformer_rmsf_f16[i];
@@ -535,11 +535,13 @@ fn extract_one_candidate(
         accession: cand.accession.clone(),
         record,
         aa_u8,
-        aux_site_flags_u8: s_aux.aux_site_flags_u8,
+        aux_site_flags_u16: s_aux.aux_site_flags_u16,
         aux_cont_f16,
         coord_n_ca_c_o_f32: s_aux.coord_n_ca_c_o_f32,
         coord_mask_u8: s_aux.coord_mask_u8,
         coord_qual_f16: s_aux.coord_qual_f16,
+        dssp_3di_u8: s_aux.dssp_3di_u8,
+        hse_up_down_f16: s_aux.hse_up_down_f16,
         sec_conf_n_ca_c_o_f32: s_aux.sec_conf_n_ca_c_o_f32,
         sec_conf_mask_u8: s_aux.sec_conf_mask_u8,
         phylo_shells_u8: msa.phylo_shells_u8,
