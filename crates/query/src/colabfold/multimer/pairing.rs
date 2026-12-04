@@ -1,14 +1,16 @@
 //! Taxonomic Intersection, Sub-Order LCA Climb & Paralog / Operon Pairing (`pvault_query::colabfold::multimer::pairing`).
 
 use super::super::{
-    ColabFoldChainPlan, DEFAULT_MAX_CLUSTERS, MAX_COLABFOLD_MSA_ROWS, MAX_PAIRING_CHAINS,
-    MultimerPairCoverage, PairedMsaQuery, ParalogPairingStrategy, build_cluster_expansion_pssm,
+    ChainQuery, ColabFoldChainPlan, DEFAULT_MAX_CLUSTERS, MAX_COLABFOLD_MSA_ROWS,
+    MAX_PAIRING_CHAINS, MultimerPairCoverage, PairedMsaQuery, ParalogPairingStrategy,
+    build_cluster_expansion_pssm,
 };
-use super::MAX_CANDIDATE_TUPLES_PER_SPECIES;
-use super::MAX_OPERON_TUPLES_PER_SPECIES;
 use super::clade_purity::{
     ChainTaxonCladeProfile, CladeProjectionCache, CrossChainDiscordanceMatrix,
     is_sub_order_lca_tax_id, is_synthetic_or_vector_tax_id,
+};
+use super::{
+    MAX_ALT_CANDIDATES_PER_CHAIN, MAX_CANDIDATE_TUPLES_PER_SPECIES, MAX_OPERON_TUPLES_PER_SPECIES,
 };
 use crate::reader::VaultReader;
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
@@ -43,6 +45,12 @@ const MAX_OPERON_SEARCH_NODES: usize = 4_096;
 
 /// Hard per-species retained candidate operon tuple pool bound (`INV-MUL-OPERON-PERMUTATION-INVARIANT-6`).
 const MAX_OPERON_CANDIDATE_TUPLES: usize = 64;
+
+/// Hard node budget for bounded canonical disjoint-`SeqId` primary/BSR backtracking (`INV-PARALOG-SCORE-4`).
+pub(super) const MAX_DISJOINT_ASSIGN_NODES: usize = 4_096;
+
+/// Maximum per-slot equal-`pct_id` plateau size retained for prokaryotic operon tie-breaking (`INV-PARALOG-SCORE-4`).
+const MAX_OPERON_TIE_PLATEAU: usize = 16;
 
 /// Disjoint authentic chromosomal-order protein accession serial namespaces (`CRIT-07`,
 /// `INV-MUL-UNIPROT-GRAMMAR-ADT-5`).
@@ -609,7 +617,7 @@ impl ChainTaxCsr {
 
 /// Precomputed chain-to-unique-sequence grouping and suffix multiplicities for $O(U)$ Stage-2
 /// species intersection and permutation-invariant `Greedy`/`Complete` early exit
-/// (`INV-CF-CHAIN-PLAN-DEDUP-4`).
+/// (`INV-CF-CHAIN-PLAN-DEDUP-4`, `INV-PARALOG-SCORE-4`).
 #[derive(Copy, Clone, Debug)]
 pub(super) struct ChainGroupingPlan {
     pub(super) num_chains: usize,
@@ -617,6 +625,7 @@ pub(super) struct ChainGroupingPlan {
     pub(super) unique_chain_masks: [u32; MAX_PAIRING_CHAINS],
     pub(super) unique_multiplicities: [usize; MAX_PAIRING_CHAINS],
     pub(super) remaining_chains_after: [usize; MAX_PAIRING_CHAINS],
+    pub(super) intrinsic_unique_ranks: Option<[usize; MAX_PAIRING_CHAINS]>,
 }
 
 impl ChainGroupingPlan {
@@ -636,10 +645,14 @@ impl ChainGroupingPlan {
             unique_chain_masks,
             unique_multiplicities,
             remaining_chains_after,
+            intrinsic_unique_ranks: None,
         }
     }
 
-    pub(super) fn from_chain_plan(plan: &ColabFoldChainPlan) -> Self {
+    pub(super) fn from_chain_plan_with_queries(
+        plan: &ColabFoldChainPlan,
+        chains: &[ChainQuery<'_>],
+    ) -> Self {
         let num_chains = plan.chain_count().min(MAX_PAIRING_CHAINS);
         let num_unique = plan.unique_chain_count().min(MAX_PAIRING_CHAINS);
         let mut unique_chain_masks = [0u32; MAX_PAIRING_CHAINS];
@@ -656,12 +669,24 @@ impl ChainGroupingPlan {
             remaining_chains_after[u] = suffix;
             suffix += unique_multiplicities[u];
         }
+        let unique_reps = plan.unique_rep_chain_indices();
+        let mut order: [usize; MAX_PAIRING_CHAINS] = core::array::from_fn(|i| i);
+        order[..num_unique].sort_unstable_by(|&a, &b| {
+            let seq_a = chains[unique_reps[a]].residues;
+            let seq_b = chains[unique_reps[b]].residues;
+            seq_a.len().cmp(&seq_b.len()).then_with(|| seq_a.cmp(seq_b))
+        });
+        let mut intrinsic_ranks = [0usize; MAX_PAIRING_CHAINS];
+        for (rank, &u_idx) in order[..num_unique].iter().enumerate() {
+            intrinsic_ranks[u_idx] = rank;
+        }
         Self {
             num_chains,
             num_unique,
             unique_chain_masks,
             unique_multiplicities,
             remaining_chains_after,
+            intrinsic_unique_ranks: Some(intrinsic_ranks),
         }
     }
 }
@@ -677,6 +702,7 @@ struct SpeciesExpansionMap {
     present_chain_mask: u32,
     slot_chain_masks: [u32; MAX_PAIRING_CHAINS],
     slot_multiplicities: [u32; MAX_PAIRING_CHAINS],
+    slot_intrinsic_ranks: Option<[usize; MAX_PAIRING_CHAINS]>,
 }
 
 impl SpeciesExpansionMap {
@@ -688,6 +714,7 @@ impl SpeciesExpansionMap {
             present_chain_mask: 0,
             slot_chain_masks: [0u32; MAX_PAIRING_CHAINS],
             slot_multiplicities: [0u32; MAX_PAIRING_CHAINS],
+            slot_intrinsic_ranks: None,
         }
     }
 
@@ -712,6 +739,7 @@ impl SpeciesExpansionMap {
             present_chain_mask,
             slot_chain_masks,
             slot_multiplicities,
+            slot_intrinsic_ranks: None,
         }
     }
 
@@ -725,6 +753,7 @@ impl SpeciesExpansionMap {
     ) {
         let mut active_unique_count = 0usize;
         let mut present_chain_mask = 0u32;
+        let mut slot_iranks = [0usize; MAX_PAIRING_CHAINS];
         for u_idx in 0..grouping.num_unique {
             if (permitted_unique_mask & (1u32 << u_idx)) != 0 {
                 let mask = grouping.unique_chain_masks[u_idx];
@@ -732,6 +761,9 @@ impl SpeciesExpansionMap {
                 self.slot_chain_masks[active_unique_count] = mask;
                 self.slot_multiplicities[active_unique_count] =
                     u32::try_from(grouping.unique_multiplicities[u_idx]).unwrap_or(1);
+                if let Some(iranks) = grouping.intrinsic_unique_ranks {
+                    slot_iranks[active_unique_count] = iranks[u_idx];
+                }
                 present_chain_mask |= mask;
                 active_unique_count += 1;
             }
@@ -740,6 +772,7 @@ impl SpeciesExpansionMap {
         self.active_unique_count = active_unique_count;
         self.present_chain_mask = present_chain_mask;
         self.present_chains = u8::try_from(present_chain_mask.count_ones()).unwrap_or(u8::MAX);
+        self.slot_intrinsic_ranks = grouping.intrinsic_unique_ranks.map(|_| slot_iranks);
     }
 
     /// Expands an `active_unique_count`-slot tuple into `dst[..self.num_chains]`, avoiding
@@ -1397,6 +1430,35 @@ fn resolve_optional_operon_serial(
     }
 }
 
+/// Computes the symmetric chromosomal operon span diameter (`max_serial - min_serial`) across
+/// `cands` iff `cands.len() >= 2` and every candidate resolves to a chromosomal [`AccessionSerial`]
+/// within the same [`AccessionSerialNamespace`]; returns `u64::MAX` otherwise (`INV-PARALOG-SCORE-4`).
+pub(super) fn compute_operon_span_diameter(
+    cands: &[ChainTaxCandidate],
+    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
+) -> u64 {
+    if !(2..=MAX_PAIRING_CHAINS).contains(&cands.len()) {
+        return u64::MAX;
+    }
+    let Some(first) = resolve_optional_operon_serial(cands[0], lazy_meta) else {
+        return u64::MAX;
+    };
+    let ns = first.namespace;
+    let mut min_serial = first.serial;
+    let mut max_serial = first.serial;
+    for &cand in &cands[1..] {
+        let Some(s) = resolve_optional_operon_serial(cand, lazy_meta) else {
+            return u64::MAX;
+        };
+        if s.namespace != ns {
+            return u64::MAX;
+        }
+        min_serial = min_serial.min(s.serial);
+        max_serial = max_serial.max(s.serial);
+    }
+    max_serial.saturating_sub(min_serial)
+}
+
 /// Chain-order-invariant consecutive-sorted-gap predicate on stack-buffered serials
 /// (`INV-MUL-OPERON-PERMUTATION-INVARIANT-6`): returns `true` iff `serials.len() >= 2`,
 /// all entries share one [`AccessionSerialNamespace`], and consecutive ascending sorted
@@ -1721,16 +1783,27 @@ struct SpeciesDispatchCtx<'a> {
     strategy: ParalogPairingStrategy,
 }
 
+#[derive(Copy, Clone)]
+struct AltTupleKey {
+    sum_pct: u32,
+    alt_pct: u8,
+    alt_seq_id: u32,
+    canonical_rank: usize,
+    base: usize,
+}
+
 /// Reusable flat scratch arenas for per-species paralog tuple enumeration, eliminating
 /// per-species heap allocations and `[Option<ChainTaxCandidate>; 32]` (768 B) copies.
 struct SpeciesEnumerationScratch {
     cand_tuples_flat: Vec<Option<ChainTaxCandidate>>,
     cand_means: Vec<u8>,
     alt_flat: Vec<ChainTaxCandidate>,
-    alt_keys: Vec<(u32, usize)>,
-    sorted_list: Vec<ChainTaxCandidate>,
+    alt_keys: Vec<AltTupleKey>,
+    dedup_cands: Vec<ChainTaxCandidate>,
+    dedup_ranges: [(usize, usize); MAX_PAIRING_CHAINS],
     expanded_tmp: Vec<Option<ChainTaxCandidate>>,
     primary_buf: Vec<ChainTaxCandidate>,
+    repaired_tmp: Vec<ChainTaxCandidate>,
 }
 
 impl SpeciesEnumerationScratch {
@@ -1740,10 +1813,18 @@ impl SpeciesEnumerationScratch {
             cand_means: Vec::with_capacity(MAX_CANDIDATE_TUPLES_PER_SPECIES),
             alt_flat: Vec::new(),
             alt_keys: Vec::new(),
-            sorted_list: Vec::new(),
+            dedup_cands: Vec::new(),
+            dedup_ranges: [(0, 0); MAX_PAIRING_CHAINS],
             expanded_tmp: vec![None; num_chains],
             primary_buf: Vec::with_capacity(num_chains),
+            repaired_tmp: Vec::with_capacity(num_chains),
         }
+    }
+
+    #[inline]
+    fn dedup_slot(&self, slot: usize) -> &[ChainTaxCandidate] {
+        let (s, e) = self.dedup_ranges[slot];
+        &self.dedup_cands[s..e]
     }
 }
 
@@ -2576,6 +2657,353 @@ fn extract_disjoint_operon_tuples(
     emitted
 }
 
+fn populate_deduped_sorted_active_slots(
+    chain_lists: &[&[ChainTaxCandidate]],
+    scratch: &mut SpeciesEnumerationScratch,
+) {
+    scratch.dedup_cands.clear();
+    for (slot, &list) in chain_lists.iter().enumerate().take(MAX_PAIRING_CHAINS) {
+        let start = scratch.dedup_cands.len();
+        scratch.dedup_cands.extend_from_slice(list);
+        let slice = &mut scratch.dedup_cands[start..];
+        slice.sort_unstable_by(|a, b| {
+            a.seq_id
+                .get()
+                .cmp(&b.seq_id.get())
+                .then_with(|| b.pct_id.cmp(&a.pct_id))
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+        });
+        let mut write_idx = start;
+        let mut prev_seq: Option<SeqId> = None;
+        for read_idx in start..scratch.dedup_cands.len() {
+            let cand = scratch.dedup_cands[read_idx];
+            if prev_seq != Some(cand.seq_id) {
+                scratch.dedup_cands[write_idx] = cand;
+                write_idx += 1;
+                prev_seq = Some(cand.seq_id);
+            }
+        }
+        scratch.dedup_cands.truncate(write_idx);
+        scratch.dedup_cands[start..write_idx].sort_unstable_by(|a, b| {
+            b.pct_id
+                .cmp(&a.pct_id)
+                .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
+        });
+        scratch.dedup_ranges[slot] = (start, write_idx);
+    }
+}
+
+struct Stage2CanonicalSlotPlan {
+    order: [usize; MAX_PAIRING_CHAINS],
+    rank: [usize; MAX_PAIRING_CHAINS],
+}
+
+fn compute_stage2_canonical_slot_plan(
+    num_active: usize,
+    expansion: &SpeciesExpansionMap,
+    scratch: &SpeciesEnumerationScratch,
+) -> Stage2CanonicalSlotPlan {
+    let mut order: [usize; MAX_PAIRING_CHAINS] = core::array::from_fn(|i| i);
+    if let Some(iranks) = expansion.slot_intrinsic_ranks {
+        order[..num_active].sort_unstable_by_key(|&slot| iranks[slot]);
+    } else {
+        order[..num_active].sort_by(|&a, &b| {
+            expansion.slot_multiplicities[a]
+                .cmp(&expansion.slot_multiplicities[b])
+                .then_with(|| {
+                    let la = scratch.dedup_slot(a);
+                    let lb = scratch.dedup_slot(b);
+                    for (ca, cb) in la.iter().zip(lb.iter()) {
+                        let ord = cb
+                            .pct_id
+                            .cmp(&ca.pct_id)
+                            .then_with(|| ca.seq_id.get().cmp(&cb.seq_id.get()));
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    la.len().cmp(&lb.len())
+                })
+        });
+    }
+    let mut rank = [0usize; MAX_PAIRING_CHAINS];
+    for (r, &slot) in order[..num_active].iter().enumerate() {
+        rank[slot] = r;
+    }
+    Stage2CanonicalSlotPlan { order, rank }
+}
+
+struct PrimaryDisjointSearch<'a> {
+    num_active: usize,
+    canonical_order: [usize; MAX_PAIRING_CHAINS],
+    slot_caps: [usize; MAX_PAIRING_CHAINS],
+    suffix_max_pct: [u32; MAX_PAIRING_CHAINS + 1],
+    ctx: SpeciesPairingCtx<'a>,
+    expansion: &'a SpeciesExpansionMap,
+    scratch: &'a SpeciesEnumerationScratch,
+    assigned: [Option<ChainTaxCandidate>; MAX_PAIRING_CHAINS],
+    nodes_visited: usize,
+    best_weighted_pct: u32,
+    best_operon_span: Option<u64>,
+    best_canonical_seq_ids: [u32; MAX_PAIRING_CHAINS],
+    best_tuple: [Option<ChainTaxCandidate>; MAX_PAIRING_CHAINS],
+}
+
+impl PrimaryDisjointSearch<'_> {
+    fn search(&mut self, depth: usize, cur_weighted_pct: u32) {
+        if self.nodes_visited >= MAX_DISJOINT_ASSIGN_NODES {
+            return;
+        }
+        self.nodes_visited += 1;
+
+        if self.best_tuple[0].is_some()
+            && cur_weighted_pct.saturating_add(self.suffix_max_pct[depth]) < self.best_weighted_pct
+        {
+            return;
+        }
+
+        if depth == self.num_active {
+            self.consider_leaf(cur_weighted_pct);
+            return;
+        }
+
+        let slot = self.canonical_order[depth];
+        let mult = self.expansion.slot_multiplicities[slot];
+        let cands = &self.scratch.dedup_slot(slot)[..self.slot_caps[slot]];
+        for &cand in cands {
+            if self.nodes_visited >= MAX_DISJOINT_ASSIGN_NODES {
+                break;
+            }
+            if self.is_seq_id_assigned(cand.seq_id, depth) {
+                continue;
+            }
+            self.assigned[slot] = Some(cand);
+            let next_pct = cur_weighted_pct.saturating_add(u32::from(cand.pct_id) * mult);
+            self.search(depth + 1, next_pct);
+            self.assigned[slot] = None;
+        }
+    }
+
+    #[inline]
+    fn is_seq_id_assigned(&self, seq_id: SeqId, depth: usize) -> bool {
+        for d in 0..depth {
+            let prev_slot = self.canonical_order[d];
+            if self.assigned[prev_slot].is_some_and(|c| c.seq_id == seq_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn consider_leaf(&mut self, cur_weighted_pct: u32) {
+        let mut canonical_seq_ids = [u32::MAX; MAX_PAIRING_CHAINS];
+        for (d, &slot) in self.canonical_order[..self.num_active].iter().enumerate() {
+            let Some(cand) = self.assigned[slot] else {
+                return;
+            };
+            canonical_seq_ids[d] = cand.seq_id.get();
+        }
+
+        let Some(first_best) = self.best_tuple[0] else {
+            self.best_weighted_pct = cur_weighted_pct;
+            self.best_operon_span = None;
+            self.best_canonical_seq_ids = canonical_seq_ids;
+            self.best_tuple = self.assigned;
+            return;
+        };
+        let _ = first_best;
+
+        if cur_weighted_pct > self.best_weighted_pct {
+            self.best_weighted_pct = cur_weighted_pct;
+            self.best_operon_span = None;
+            self.best_canonical_seq_ids = canonical_seq_ids;
+            self.best_tuple = self.assigned;
+            return;
+        }
+        if cur_weighted_pct < self.best_weighted_pct {
+            return;
+        }
+
+        // Exact weighted_pct tie: lazily resolve symmetric chromosomal operon span diameter
+        // when operon-eligible, then break remaining ties by ascending canonical_seq_ids.
+        if self.ctx.operon_gate.is_eligible() {
+            let best_span = if let Some(s) = self.best_operon_span {
+                s
+            } else {
+                let s = self.eval_operon_span(&self.best_tuple);
+                self.best_operon_span = Some(s);
+                s
+            };
+            let cand_span = self.eval_operon_span(&self.assigned);
+            if cand_span < best_span {
+                self.best_operon_span = Some(cand_span);
+                self.best_canonical_seq_ids = canonical_seq_ids;
+                self.best_tuple = self.assigned;
+                return;
+            }
+            if cand_span > best_span {
+                return;
+            }
+        }
+
+        if canonical_seq_ids < self.best_canonical_seq_ids {
+            self.best_canonical_seq_ids = canonical_seq_ids;
+            self.best_tuple = self.assigned;
+        }
+    }
+
+    fn eval_operon_span(&self, tuple: &[Option<ChainTaxCandidate>; MAX_PAIRING_CHAINS]) -> u64 {
+        let Some(first) = tuple[0] else {
+            return u64::MAX;
+        };
+        let mut dense = [first; MAX_PAIRING_CHAINS];
+        for (i, &opt) in tuple[..self.num_active].iter().enumerate() {
+            let Some(c) = opt else {
+                return u64::MAX;
+            };
+            dense[i] = c;
+        }
+        compute_operon_span_diameter(&dense[..self.num_active], self.ctx.lazy_meta)
+    }
+}
+
+fn select_permutation_invariant_primary_tuple(
+    num_active: usize,
+    canonical: &Stage2CanonicalSlotPlan,
+    ctx: SpeciesPairingCtx<'_>,
+    expansion: &SpeciesExpansionMap,
+    scratch: &SpeciesEnumerationScratch,
+    out_primary: &mut [ChainTaxCandidate],
+) -> bool {
+    if num_active == 0 || num_active > MAX_PAIRING_CHAINS {
+        return false;
+    }
+    // Zero-lookup O(U) fast path when every slot's top candidate is pairwise distinct and
+    // either non-prokaryotic or free of equal-pct_id ties at the top.
+    let mut fast_ok = true;
+    for slot in 0..num_active {
+        let list = scratch.dedup_slot(slot);
+        let Some(&top) = list.first() else {
+            return false;
+        };
+        if ctx.operon_gate.is_eligible() && list.get(1).is_some_and(|c| c.pct_id == top.pct_id) {
+            fast_ok = false;
+            break;
+        }
+        if out_primary
+            .iter()
+            .take(slot)
+            .any(|prev| prev.seq_id == top.seq_id)
+        {
+            fast_ok = false;
+            break;
+        }
+        out_primary[slot] = top;
+    }
+    if fast_ok {
+        return true;
+    }
+
+    let mut slot_caps = [0usize; MAX_PAIRING_CHAINS];
+    for (slot, slot_cap) in slot_caps.iter_mut().enumerate().take(num_active) {
+        let list = scratch.dedup_slot(slot);
+        if list.is_empty() {
+            return false;
+        }
+        let mut cap = (num_active + 1).min(list.len());
+        if ctx.operon_gate.is_eligible() {
+            let boundary_pct = list[cap - 1].pct_id;
+            let plateau_cap = list.len().min(MAX_OPERON_TIE_PLATEAU);
+            while cap < plateau_cap && list[cap].pct_id >= boundary_pct {
+                cap += 1;
+            }
+        }
+        *slot_cap = cap;
+    }
+
+    let mut suffix_max_pct = [0u32; MAX_PAIRING_CHAINS + 1];
+    for depth in (0..num_active).rev() {
+        let slot = canonical.order[depth];
+        let top_pct = u32::from(scratch.dedup_slot(slot)[0].pct_id);
+        suffix_max_pct[depth] =
+            suffix_max_pct[depth + 1].saturating_add(top_pct * expansion.slot_multiplicities[slot]);
+    }
+
+    let mut searcher = PrimaryDisjointSearch {
+        num_active,
+        canonical_order: canonical.order,
+        slot_caps,
+        suffix_max_pct,
+        ctx,
+        expansion,
+        scratch,
+        assigned: [None; MAX_PAIRING_CHAINS],
+        nodes_visited: 0,
+        best_weighted_pct: 0,
+        best_operon_span: None,
+        best_canonical_seq_ids: [u32::MAX; MAX_PAIRING_CHAINS],
+        best_tuple: [None; MAX_PAIRING_CHAINS],
+    };
+    searcher.search(0, 0);
+
+    for slot in 0..num_active {
+        let Some(cand) = searcher.best_tuple[slot] else {
+            return false;
+        };
+        out_primary[slot] = cand;
+    }
+    true
+}
+
+fn build_collision_repaired_alt_tuple(
+    primary: &[ChainTaxCandidate],
+    vary_slot: usize,
+    alt_cand: ChainTaxCandidate,
+    dedup_cands: &[ChainTaxCandidate],
+    dedup_ranges: &[(usize, usize); MAX_PAIRING_CHAINS],
+    out_tuple: &mut Vec<ChainTaxCandidate>,
+) -> bool {
+    out_tuple.clear();
+    out_tuple.extend_from_slice(primary);
+    out_tuple[vary_slot] = alt_cand;
+
+    let num_active = out_tuple.len();
+    for other in 0..num_active {
+        if other == vary_slot || out_tuple[other].seq_id != alt_cand.seq_id {
+            continue;
+        }
+        let (s, e) = dedup_ranges[other];
+        let replacement = dedup_cands[s..e]
+            .iter()
+            .copied()
+            .find(|cand| (0..num_active).all(|k| k == other || out_tuple[k].seq_id != cand.seq_id));
+        let Some(rep) = replacement else {
+            return false;
+        };
+        out_tuple[other] = rep;
+    }
+    true
+}
+
+fn push_unique_expanded_tuple(
+    active_tuple: &[ChainTaxCandidate],
+    expansion: &SpeciesExpansionMap,
+    cand_tuples_flat: &mut Vec<Option<ChainTaxCandidate>>,
+    cand_means: &mut Vec<u8>,
+    expanded_tmp: &mut [Option<ChainTaxCandidate>],
+) -> bool {
+    let mean_pct = expansion.expand_tuple_into(active_tuple, expanded_tmp);
+    let is_dup = cand_tuples_flat
+        .chunks_exact(expansion.num_chains)
+        .any(|existing| existing == expanded_tmp);
+    if is_dup {
+        return false;
+    }
+    cand_tuples_flat.extend_from_slice(expanded_tmp);
+    cand_means.push(mean_pct);
+    true
+}
+
 fn enumerate_candidate_paralog_tuples_into(
     chain_lists: &[&[ChainTaxCandidate]],
     first_seed: ChainTaxCandidate,
@@ -2584,86 +3012,153 @@ fn enumerate_candidate_paralog_tuples_into(
     scratch: &mut SpeciesEnumerationScratch,
 ) {
     let num_active = chain_lists.len();
-    let num_chains = expansion.num_chains;
     scratch.cand_tuples_flat.clear();
     scratch.cand_means.clear();
-    scratch.primary_buf.clear();
-    scratch.primary_buf.resize(num_active, first_seed);
-    if select_best_identity_paralog_tuple(chain_lists, &mut scratch.primary_buf, ctx).is_none() {
+    populate_deduped_sorted_active_slots(chain_lists, scratch);
+
+    let canonical = compute_stage2_canonical_slot_plan(num_active, expansion, scratch);
+    let mut primary = [first_seed; MAX_PAIRING_CHAINS];
+    if !select_permutation_invariant_primary_tuple(
+        num_active,
+        &canonical,
+        ctx,
+        expansion,
+        scratch,
+        &mut primary[..num_active],
+    ) {
         return;
     }
+    scratch.primary_buf.clear();
+    scratch
+        .primary_buf
+        .extend_from_slice(&primary[..num_active]);
     let primary_mean = expansion.expand_tuple_into(&scratch.primary_buf, &mut scratch.expanded_tmp);
     scratch
         .cand_tuples_flat
         .extend_from_slice(&scratch.expanded_tmp);
     scratch.cand_means.push(primary_mean);
 
-    if chain_lists.iter().all(|l| l.len() <= 1) {
+    let varying = (0..num_active)
+        .filter(|&slot| scratch.dedup_slot(slot).len() > 1)
+        .count();
+    if varying == 0 {
         return;
     }
 
-    // Generate up to MAX_CANDIDATE_TUPLES_PER_SPECIES - 1 alternative paralog combinations by
-    // substituting runner-up paralogs in unique chains with > 1 candidate into flat scratch.
+    let budget = MAX_CANDIDATE_TUPLES_PER_SPECIES.saturating_sub(1);
+    if varying <= budget {
+        let per_chain_cap = (budget / varying).min(MAX_ALT_CANDIDATES_PER_CHAIN);
+        for &vary_slot in &canonical.order[..num_active] {
+            let (s, e) = scratch.dedup_ranges[vary_slot];
+            if e - s <= 1 {
+                continue;
+            }
+            let mut added_for_slot = 0usize;
+            for idx in s..e {
+                if added_for_slot >= per_chain_cap
+                    || scratch.cand_means.len() >= MAX_CANDIDATE_TUPLES_PER_SPECIES
+                {
+                    break;
+                }
+                let alt_cand = scratch.dedup_cands[idx];
+                if alt_cand.seq_id == scratch.primary_buf[vary_slot].seq_id {
+                    continue;
+                }
+                if !build_collision_repaired_alt_tuple(
+                    &scratch.primary_buf,
+                    vary_slot,
+                    alt_cand,
+                    &scratch.dedup_cands,
+                    &scratch.dedup_ranges,
+                    &mut scratch.repaired_tmp,
+                ) {
+                    continue;
+                }
+                if push_unique_expanded_tuple(
+                    &scratch.repaired_tmp,
+                    expansion,
+                    &mut scratch.cand_tuples_flat,
+                    &mut scratch.cand_means,
+                    &mut scratch.expanded_tmp,
+                ) {
+                    added_for_slot += 1;
+                }
+            }
+        }
+        return;
+    }
+
+    append_high_arity_alternative_tuples(num_active, &canonical, expansion, scratch);
+}
+
+fn append_high_arity_alternative_tuples(
+    num_active: usize,
+    canonical: &Stage2CanonicalSlotPlan,
+    expansion: &SpeciesExpansionMap,
+    scratch: &mut SpeciesEnumerationScratch,
+) {
+    // High-arity fallback (`varying > budget`): collect the top valid collision-repaired
+    // runner-up per varying slot and rank by intrinsic permutation-invariant key.
     scratch.alt_flat.clear();
     scratch.alt_keys.clear();
-    for (vary_chain, &list) in chain_lists.iter().enumerate() {
-        if list.len() <= 1 {
+    for &vary_slot in &canonical.order[..num_active] {
+        let (s, e) = scratch.dedup_ranges[vary_slot];
+        if e - s <= 1 {
             continue;
         }
-        scratch.sorted_list.clear();
-        scratch.sorted_list.extend_from_slice(list);
-        scratch.sorted_list.sort_unstable_by(|a, b| {
-            b.pct_id
-                .cmp(&a.pct_id)
-                .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
-        });
-        for &alt_cand in scratch
-            .sorted_list
-            .iter()
-            .take(MAX_CANDIDATE_TUPLES_PER_SPECIES)
-        {
-            if alt_cand.seq_id == scratch.primary_buf[vary_chain].seq_id {
+        for idx in s..e {
+            let alt_cand = scratch.dedup_cands[idx];
+            if alt_cand.seq_id == scratch.primary_buf[vary_slot].seq_id {
+                continue;
+            }
+            if !build_collision_repaired_alt_tuple(
+                &scratch.primary_buf,
+                vary_slot,
+                alt_cand,
+                &scratch.dedup_cands,
+                &scratch.dedup_ranges,
+                &mut scratch.repaired_tmp,
+            ) {
                 continue;
             }
             let base = scratch.alt_flat.len();
-            scratch.alt_flat.extend_from_slice(&scratch.primary_buf);
-            scratch.alt_flat[base + vary_chain] = alt_cand;
-            let active = &scratch.alt_flat[base..base + num_active];
-            let has_dup_seq = (0..num_active)
-                .any(|i| (i + 1..num_active).any(|j| active[i].seq_id == active[j].seq_id));
-            if has_dup_seq {
-                scratch.alt_flat.truncate(base);
-                continue;
-            }
-            let sum_pct: u32 = active
+            scratch.alt_flat.extend_from_slice(&scratch.repaired_tmp);
+            let sum_pct: u32 = scratch
+                .repaired_tmp
                 .iter()
                 .enumerate()
                 .map(|(slot, c)| u32::from(c.pct_id) * expansion.slot_multiplicities[slot])
                 .sum();
-            scratch.alt_keys.push((sum_pct, base));
+            scratch.alt_keys.push(AltTupleKey {
+                sum_pct,
+                alt_pct: alt_cand.pct_id,
+                alt_seq_id: alt_cand.seq_id.get(),
+                canonical_rank: canonical.rank[vary_slot],
+                base,
+            });
+            break;
         }
     }
 
-    scratch.alt_keys.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for &(_sum_pct, base) in &scratch.alt_keys {
+    scratch.alt_keys.sort_unstable_by(|a, b| {
+        b.sum_pct
+            .cmp(&a.sum_pct)
+            .then_with(|| b.alt_pct.cmp(&a.alt_pct))
+            .then_with(|| a.alt_seq_id.cmp(&b.alt_seq_id))
+            .then_with(|| a.canonical_rank.cmp(&b.canonical_rank))
+    });
+    for key in &scratch.alt_keys {
         if scratch.cand_means.len() >= MAX_CANDIDATE_TUPLES_PER_SPECIES {
             break;
         }
-        let mean_pct = expansion.expand_tuple_into(
-            &scratch.alt_flat[base..base + num_active],
+        let active = &scratch.alt_flat[key.base..key.base + num_active];
+        let _ = push_unique_expanded_tuple(
+            active,
+            expansion,
+            &mut scratch.cand_tuples_flat,
+            &mut scratch.cand_means,
             &mut scratch.expanded_tmp,
         );
-        let is_dup = scratch
-            .cand_tuples_flat
-            .chunks_exact(num_chains)
-            .any(|existing| existing == scratch.expanded_tmp.as_slice());
-        if is_dup {
-            continue;
-        }
-        scratch
-            .cand_tuples_flat
-            .extend_from_slice(&scratch.expanded_tmp);
-        scratch.cand_means.push(mean_pct);
     }
 }
 
@@ -2722,6 +3217,7 @@ pub(super) fn append_winning_paralog_tuple(
     }
 }
 
+#[cfg(test)]
 fn select_chain_best_identity_candidate(
     list: &[ChainTaxCandidate],
     chosen_prefix: &[ChainTaxCandidate],
@@ -2785,6 +3281,7 @@ fn select_chain_best_identity_candidate(
         })
 }
 
+#[cfg(test)]
 fn select_best_identity_paralog_tuple(
     chain_lists: &[&[ChainTaxCandidate]],
     chosen: &mut [ChainTaxCandidate],

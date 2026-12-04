@@ -8,6 +8,7 @@ use super::pairing::{
 };
 use super::pmi_decode::{
     InterChainPmiModel, compute_leave_pair_out_apc_weights, extract_reference_column_residues,
+    score_projected_a3m_blosum62_bsr,
 };
 use super::{ChainQuery, PairedMsaSlab};
 use crate::reader::search::VaultSearchExt;
@@ -1534,5 +1535,397 @@ fn clade_discordance_and_pairing_32_chain_bitmask_boundary() -> anyhow::Result<(
     assert_eq!(res.slab.rows[0].present_chains, 32);
     assert_eq!(res.slab.rows[0].present_chain_mask, u32::MAX);
     assert!(res.slab.is_complete_row(0));
+    Ok(())
+}
+
+#[test]
+fn test_blosum62_bsr_monotonicity_core_span_indels_and_degenerate_bounds() {
+    let q_str = "KRAHHNALERKRRDHIKDSFHSLRDSVPSLQGEKASRAQILDKATEYIQYMRRKNHTHQQ";
+    let q: Vec<Residue> = q_str.bytes().filter_map(Residue::from_ascii).collect();
+
+    // 1. Exact gapless self-match achieves BSR_100 == 100.0 and true_pct_id == 100.
+    let (self_bsr, self_id) = score_projected_a3m_blosum62_bsr(&q, q_str.as_bytes());
+    assert!((self_bsr - 100.0).abs() < 1e-4, "self_bsr={self_bsr}");
+    assert_eq!(self_id, 100);
+
+    // 2. Anti-fragment coverage monotonicity: full-length 85%-id ortholog strictly beats
+    // a 55%-coverage 100%-id truncated fragment.
+    let mut ortho_bytes = q_str.as_bytes().to_vec();
+    for &pos in &[3usize, 10, 18, 25, 33, 41, 48, 54, 58] {
+        ortho_bytes[pos] = if ortho_bytes[pos] == b'A' { b'S' } else { b'A' };
+    }
+    let mut frag_bytes = vec![b'-'; q.len()];
+    frag_bytes[..33].copy_from_slice(&q_str.as_bytes()[..33]);
+    let (ortho_bsr, ortho_id) = score_projected_a3m_blosum62_bsr(&q, &ortho_bytes);
+    let (frag_bsr, frag_id) = score_projected_a3m_blosum62_bsr(&q, &frag_bytes);
+    assert!(
+        ortho_bsr > frag_bsr + 15.0,
+        "Full-length ortholog (bsr={ortho_bsr}, id={ortho_id}) must strictly beat 55% fragment (bsr={frag_bsr}, id={frag_id})"
+    );
+
+    // 3. Internal deletion (`first_q < q < last_q`) and internal insertion immediately preceding
+    // `last_q` (`first_q < emitted_q_cols <= last_q`) strictly penalize score, whereas terminal gaps do not.
+    let mut with_internal_del = q_str.as_bytes().to_vec();
+    with_internal_del[20] = b'-';
+    let (del_bsr, _) = score_projected_a3m_blosum62_bsr(&q, &with_internal_del);
+    assert!(
+        del_bsr < self_bsr - 3.0,
+        "internal deletion must incur -12 penalty: del_bsr={del_bsr}"
+    );
+
+    let mut with_ins_before_last = q_str.as_bytes()[..q.len() - 1].to_vec();
+    with_ins_before_last.extend_from_slice(b"aa");
+    with_ins_before_last.push(q_str.as_bytes()[q.len() - 1]);
+    let (ins_bsr, _) = score_projected_a3m_blosum62_bsr(&q, &with_ins_before_last);
+    assert!(
+        ins_bsr < self_bsr - 3.0,
+        "insertion immediately preceding last_q must incur internal affine penalty: ins_bsr={ins_bsr}"
+    );
+
+    let mut with_term_ins = b"aaaa".to_vec();
+    with_term_ins.extend_from_slice(q_str.as_bytes());
+    with_term_ins.extend_from_slice(b"aaaa");
+    let (term_ins_bsr, term_ins_id) = score_projected_a3m_blosum62_bsr(&q, &with_term_ins);
+    assert!(
+        (term_ins_bsr - self_bsr).abs() < 1e-4 && term_ins_id == 100,
+        "terminal insertions outside [first_q..=last_q] must incur 0 penalty"
+    );
+
+    // 4. Degenerate bounds: empty query, empty/all-gap A3M, and all-X query stay finite.
+    assert_eq!(score_projected_a3m_blosum62_bsr(&[], b"ACDE"), (0.0, 0));
+    assert_eq!(score_projected_a3m_blosum62_bsr(&q, b""), (0.0, 0));
+    assert_eq!(
+        score_projected_a3m_blosum62_bsr(&q, &vec![b'-'; q.len()]),
+        (0.0, 0)
+    );
+    let poly_x = vec![Residue::X; 16];
+    let (x_bsr, x_id) = score_projected_a3m_blosum62_bsr(&poly_x, &[b'X'; 16]);
+    assert!(x_bsr.is_finite(), "all-X BSR must be finite, got {x_bsr}");
+    assert_eq!(
+        x_id, 0,
+        "non-canonical X must not count as canonical exact identity"
+    );
+}
+
+#[test]
+fn test_stage2_shared_seq_id_permutation_invariance_collision_repair_and_prokaryotic_plateau() {
+    let cid = ClusterId::new(0).expect("cid");
+    let (tid_euk, tid_prok) = (
+        TaxId::new(9606).expect("euk"),
+        TaxId::new(562).expect("prok"),
+    );
+    let cand =
+        |id, pct| ChainTaxCandidate::without_operon_serial(SeqId::new(id).expect("id"), cid, pct);
+
+    // Counterexample 1: A = [(s1, 60), (s2, 55)], B = [(s1, 90), (s3, 40)].
+    // Optimal disjoint primary is (A=s2, B=s1) = 145 regardless of [A,B] vs [B,A], AND
+    // collision-repairing alternatives must preserve s1 in A's candidate pool via (A=s1, B=s3).
+    let (a1, b1) = ([cand(1, 60), cand(2, 55)], [cand(1, 90), cand(3, 40)]);
+    let (mut win_ab, mut amb_ab) = (WinningParalogSet::new(2), AmbiguousSpeciesCsr::new(2));
+    append_species_paralog_candidates(
+        tid_euk,
+        &[&a1, &b1],
+        euk_ctx(ParalogPairingStrategy::BestIdentity),
+        &mut win_ab,
+        &mut amb_ab,
+    );
+    let (mut win_ba, mut amb_ba) = (WinningParalogSet::new(2), AmbiguousSpeciesCsr::new(2));
+    append_species_paralog_candidates(
+        tid_euk,
+        &[&b1, &a1],
+        euk_ctx(ParalogPairingStrategy::BestIdentity),
+        &mut win_ba,
+        &mut amb_ba,
+    );
+    assert_eq!((amb_ab.species.len(), amb_ba.species.len()), (1, 1));
+    let (prim_ab, prim_ba) = (amb_ab.tuple_slice(0), amb_ba.tuple_slice(0));
+    assert_eq!(
+        (
+            prim_ab[0].expect("a").seq_id.get(),
+            prim_ab[1].expect("b").seq_id.get()
+        ),
+        (2, 1)
+    );
+    assert_eq!(
+        (
+            prim_ba[0].expect("b").seq_id.get(),
+            prim_ba[1].expect("a").seq_id.get()
+        ),
+        (1, 2)
+    );
+    assert!(
+        amb_ab.tuple_range(0).any(|t_idx| {
+            let t = amb_ab.tuple_slice(t_idx);
+            t[0].expect("a").seq_id.get() == 1 && t[1].expect("b").seq_id.get() == 3
+        }),
+        "Collision-repaired alternative (A=s1, B=s3) must be preserved in AmbiguousSpeciesCsr"
+    );
+
+    // Counterexample 2: A = [(s1, 90), (s2, 50)], B = [(s1, 80)] -> zero silent species drop under [A, B].
+    let (a2, b2) = ([cand(1, 90), cand(2, 50)], [cand(1, 80)]);
+    let (mut win_c2, mut amb_c2) = (WinningParalogSet::new(2), AmbiguousSpeciesCsr::new(2));
+    append_species_paralog_candidates(
+        tid_euk,
+        &[&a2, &b2],
+        euk_ctx(ParalogPairingStrategy::BestIdentity),
+        &mut win_c2,
+        &mut amb_c2,
+    );
+    assert_eq!(win_c2.species.len() + amb_c2.species.len(), 1);
+    let only_tup = if win_c2.is_empty() {
+        amb_c2.tuple_slice(0)
+    } else {
+        win_c2.tuple_slice(0)
+    };
+    assert_eq!(
+        (
+            only_tup[0].expect("a").seq_id.get(),
+            only_tup[1].expect("b").seq_id.get()
+        ),
+        (2, 1)
+    );
+
+    // Prokaryotic equal-pct_id plateau retention: 6 paralogs tied at 85% on chain B, where the
+    // highest-SeqId candidate (SeqId 60, serial 101) is operon-proximal (delta=1) to chain A (serial 100).
+    let pa = [make_operon_cand(10, cid, 90, 100)];
+    let pb = [
+        make_operon_cand(11, cid, 85, 5_000),
+        make_operon_cand(20, cid, 85, 6_000),
+        make_operon_cand(30, cid, 85, 7_000),
+        make_operon_cand(40, cid, 85, 8_000),
+        make_operon_cand(50, cid, 85, 9_000),
+        make_operon_cand(60, cid, 85, 101),
+    ];
+    for (lists, expected_a, expected_b) in
+        [([&pa[..], &pb[..]], 10, 60), ([&pb[..], &pa[..]], 60, 10)]
+    {
+        let (mut pw, mut pa_amb) = (WinningParalogSet::new(2), AmbiguousSpeciesCsr::new(2));
+        append_species_paralog_candidates(
+            tid_prok,
+            &lists,
+            prok_ctx(ParalogPairingStrategy::BestIdentity),
+            &mut pw,
+            &mut pa_amb,
+        );
+        assert_eq!(pa_amb.species.len(), 1);
+        let p0 = pa_amb.tuple_slice(0);
+        assert_eq!(
+            (
+                p0[0].expect("0").seq_id.get(),
+                p0[1].expect("1").seq_id.get()
+            ),
+            (expected_a, expected_b)
+        );
+    }
+}
+
+fn run_paralog_scoring_test_query(
+    reader: &VaultReader<pvault_storage::backend::LocalMmapStorage>,
+    chains: &[ChainQuery<'_>],
+    pair_coverage: super::super::MultimerPairCoverage,
+) -> anyhow::Result<super::SynthesizedPairedMsa> {
+    use super::super::{ColabFoldFilterMode, PairedMsaSynthesisOptions};
+    use std::num::NonZeroU16;
+    super::synthesize_paired_msa_impl(
+        reader,
+        &PairedMsaQuery {
+            chains,
+            min_centroid_pct_id: Percentage::new(20).expect("20"),
+            max_clusters_per_chain: NonZeroU16::new(16).expect("16"),
+            max_paired_rows: NonZeroU32::new(64).expect("64"),
+            strategy: ParalogPairingStrategy::BestIdentity,
+            header_format: MsaHeaderFormat::AccessionOnly,
+            pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
+        },
+        PairedMsaSynthesisOptions {
+            pair_coverage,
+            filter_mode: ColabFoldFilterMode::NoFilter,
+        },
+    )
+}
+
+fn chain_q<'a>(chain_id: u16, header: &'a str, residues: &'a [Residue]) -> ChainQuery<'a> {
+    ChainQuery {
+        chain_id,
+        header,
+        residues,
+    }
+}
+
+#[test]
+fn test_post_projection_paralog_disambiguation_with_and_without_pmi() -> anyhow::Result<()> {
+    use super::super::MultimerPairCoverage;
+    use std::fmt::Write as _;
+
+    // Distinct 60-aa domains for Chain A and Chain B.
+    let q_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let q_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    // Wrong paralogs (~67% identity) as centroids (composite_qid ~ 67%).
+    let wrong_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVAAAAACCCCCDDDDDEEEEE";
+    let wrong_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRAAAAACCCCCDDDDDEEEEE";
+    // True orthologs (98% domain identity) inside 180-aa multi-domain host clusters
+    // where flanking divergence drags full-length mem_id to ~42% (composite_qid ~ 41% << 67%).
+    let flank_cent = "WWWWWWWWWWYYYYYYYYYYFFFFFFFFFFPPPPPPPPPPGGGGGGGGGGHHHHHHHHHH\
+                      CCCCCCCCCCVVVVVVVVVVIIIIIIIIIILLLLLLLLLLMMMMMMMMMMNNNNNNNNNN";
+    let flank_mem = "AAAAAAAAAAQQQQQQQQQQEEEEEEEEEEKKKKKKKKKKRRRRRRRRRRSSSSSSSSSS\
+                     TTTTTTTTTTDDDDDDDDDDNNNNNNNNNNCCCCCCCCCCGGGGGGGGGGPPPPPPPPPP";
+    let (host_cent_a, host_cent_b) = (format!("{q_a}{flank_cent}"), format!("{q_b}{flank_cent}"));
+    let (true_a, true_b) = (
+        format!("{}A{flank_mem}", &q_a[..59]),
+        format!("{}A{flank_mem}", &q_b[..59]),
+    );
+
+    let sto_no_pmi = format!(
+        "# STOCKHOLM 1.0\n#=GF ID WrongA\n#=GS WRONG_A_9606 DE TaxID=9606\nWRONG_A_9606 {wrong_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID HostA\n#=GS CENT_A_10090 DE TaxID=10090\nCENT_A_10090 {host_cent_a}\n\
+         #=GS TRUE_A_9606 DE TaxID=9606\nTRUE_A_9606 {true_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID WrongB\n#=GS WRONG_B_9606 DE TaxID=9606\nWRONG_B_9606 {wrong_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID HostB\n#=GS CENT_B_10090 DE TaxID=10090\nCENT_B_10090 {host_cent_b}\n\
+         #=GS TRUE_B_9606 DE TaxID=9606\nTRUE_B_9606 {true_b}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let reader_no_pmi = build_synthetic_multimer_vault(tmp.path(), "no_pmi.pvault", &sto_no_pmi)?;
+    let qa_res: Vec<Residue> = q_a.bytes().filter_map(Residue::from_ascii).collect();
+    let qb_res: Vec<Residue> = q_b.bytes().filter_map(Residue::from_ascii).collect();
+
+    // Case 1: `pmi_model.is_none()` under both [A, B] and [B, A] orderings.
+    for (chains, expect_first, expect_second) in [
+        (
+            [chain_q(0, "101", &qa_res), chain_q(1, "102", &qb_res)],
+            "TRUE_A_9606",
+            "TRUE_B_9606",
+        ),
+        (
+            [chain_q(0, "101", &qb_res), chain_q(1, "102", &qa_res)],
+            "TRUE_B_9606",
+            "TRUE_A_9606",
+        ),
+    ] {
+        let res = run_paralog_scoring_test_query(
+            &reader_no_pmi,
+            &chains,
+            MultimerPairCoverage::Complete,
+        )?;
+        let row_9606 = (0..res.slab.len())
+            .find(|&i| res.slab.rows[i].tax_id.get() == 9606)
+            .expect("TaxID=9606 must be paired");
+        let hdr = res.slab.row_header(row_9606);
+        assert!(
+            hdr.contains(expect_first) && hdr.contains(expect_second),
+            "got '{hdr}'"
+        );
+    }
+
+    // Case 2: `pmi_model.is_some()` (>= 6 unambiguous seed species).
+    let mut sto_with_pmi = String::from("# STOCKHOLM 1.0\n#=GF ID SeedA\n");
+    for s in 0..6u32 {
+        let tid = 20_000 + s;
+        let mut seq = q_a.as_bytes().to_vec();
+        seq[10] = if s % 2 == 0 { b'K' } else { b'E' };
+        let seq_s = std::str::from_utf8(&seq).expect("utf8");
+        let _ = writeln!(
+            sto_with_pmi,
+            "#=GS SEEDA_{tid} DE TaxID={tid}\nSEEDA_{tid} {seq_s}"
+        );
+    }
+    sto_with_pmi.push_str("//\n# STOCKHOLM 1.0\n#=GF ID SeedB\n");
+    for s in 0..6u32 {
+        let tid = 20_000 + s;
+        let mut seq = q_b.as_bytes().to_vec();
+        seq[10] = if s % 2 == 0 { b'D' } else { b'R' };
+        let seq_s = std::str::from_utf8(&seq).expect("utf8");
+        let _ = writeln!(
+            sto_with_pmi,
+            "#=GS SEEDB_{tid} DE TaxID={tid}\nSEEDB_{tid} {seq_s}"
+        );
+    }
+    sto_with_pmi.push_str("//\n");
+    sto_with_pmi.push_str(&sto_no_pmi);
+
+    let reader_with_pmi =
+        build_synthetic_multimer_vault(tmp.path(), "with_pmi.pvault", &sto_with_pmi)?;
+    let chains = [chain_q(0, "101", &qa_res), chain_q(1, "102", &qb_res)];
+    let res_pmi =
+        run_paralog_scoring_test_query(&reader_with_pmi, &chains, MultimerPairCoverage::Complete)?;
+    let row_9606 = (0..res_pmi.slab.len())
+        .find(|&i| res_pmi.slab.rows[i].tax_id.get() == 9606)
+        .expect("TaxID=9606 must be paired with PMI");
+    let hdr_pmi = res_pmi.slab.row_header(row_9606);
+    assert!(
+        hdr_pmi.contains("TRUE_A_9606") && hdr_pmi.contains("TRUE_B_9606"),
+        "got '{hdr_pmi}'"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_homomer_aab_and_greedy_partial_coverage_symmetry_with_multi_paralog_scoring()
+-> anyhow::Result<()> {
+    use super::super::MultimerPairCoverage;
+
+    let q_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let q_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    let q_c = "ARNDCEQGHILKMFPSTWYVARNDCEQGHILKMFPSTWYVARNDCEQGHILKMFPSTWYV";
+    let wrong_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRAAAAACCCCCDDDDDEEEEE";
+    let flank_cent = "WWWWWWWWWWYYYYYYYYYYFFFFFFFFFFPPPPPPPPPPGGGGGGGGGGHHHHHHHHHH\
+                      CCCCCCCCCCVVVVVVVVVVIIIIIIIIIILLLLLLLLLLMMMMMMMMMMNNNNNNNNNN";
+    let flank_mem = "AAAAAAAAAAQQQQQQQQQQEEEEEEEEEEKKKKKKKKKKRRRRRRRRRRSSSSSSSSSS\
+                     TTTTTTTTTTDDDDDDDDDDNNNNNNNNNNCCCCCCCCCCGGGGGGGGGGPPPPPPPPPP";
+    let (host_cent_b, true_b) = (
+        format!("{q_b}{flank_cent}"),
+        format!("{}A{flank_mem}", &q_b[..59]),
+    );
+
+    // Species 9606 has A + B (missing C -> Greedy 3/4 present on A:A:B:C);
+    // Species 7955 has A + B + C (4/4 present), exercising multi-species chunk scratch reuse.
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GS A_9606 DE TaxID=9606\nA_9606 {q_a}\n\
+         #=GS A_7955 DE TaxID=7955\nA_7955 {q_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID WrongB\n#=GS WB_9606 DE TaxID=9606\nWB_9606 {wrong_b}\n\
+         #=GS WB_7955 DE TaxID=7955\nWB_7955 {wrong_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID HostB\n#=GS CB_10090 DE TaxID=10090\nCB_10090 {host_cent_b}\n\
+         #=GS TB_9606 DE TaxID=9606\nTB_9606 {true_b}\n#=GS TB_7955 DE TaxID=7955\nTB_7955 {true_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamC\n#=GS C_7955 DE TaxID=7955\nC_7955 {q_c}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let reader = build_synthetic_multimer_vault(tmp.path(), "aab_greedy.pvault", &sto)?;
+    let qa: Vec<Residue> = q_a.bytes().filter_map(Residue::from_ascii).collect();
+    let qb: Vec<Residue> = q_b.bytes().filter_map(Residue::from_ascii).collect();
+    let qc: Vec<Residue> = q_c.bytes().filter_map(Residue::from_ascii).collect();
+
+    let chains_aabc = [
+        chain_q(0, "101", &qa),
+        chain_q(1, "102", &qa),
+        chain_q(2, "103", &qb),
+        chain_q(3, "104", &qc),
+    ];
+    let chains_cbaa = [
+        chain_q(0, "101", &qc),
+        chain_q(1, "102", &qb),
+        chain_q(2, "103", &qa),
+        chain_q(3, "104", &qa),
+    ];
+    for (chains, expect_b_idx, expect_c_idx) in
+        [(&chains_aabc, 2usize, 3usize), (&chains_cbaa, 1, 0)]
+    {
+        let res = run_paralog_scoring_test_query(&reader, chains, MultimerPairCoverage::Greedy)?;
+        let r7955 = (0..res.slab.len())
+            .find(|&i| res.slab.rows[i].tax_id.get() == 7955)
+            .expect("7955");
+        let r9606 = (0..res.slab.len())
+            .find(|&i| res.slab.rows[i].tax_id.get() == 9606)
+            .expect("9606");
+        assert!(res.slab.row_header(r7955).contains("TB_7955"));
+        assert!(res.slab.row_header(r9606).contains("TB_9606"));
+        assert_eq!(
+            (
+                res.slab.rows[r7955].present_chains,
+                res.slab.rows[r9606].present_chains
+            ),
+            (4, 3)
+        );
+        assert!(res.slab.row_member_seq_ids(r9606)[expect_b_idx].is_some());
+        assert!(res.slab.row_member_seq_ids(r9606)[expect_c_idx].is_none());
+    }
     Ok(())
 }
