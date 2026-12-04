@@ -469,15 +469,15 @@ fn frame_effective_end_bp0(dna: &[u8], frame_offset: usize) -> usize {
 
 /// Returns `true` iff `start_offset0` carries a canonical eukaryotic Kozak initiation context
 /// (`[AG]..ATG[G]` or `>= 3` consensus matches in `[-6..-1]` against `GCCACC` ending in `C`;
-/// Kozak 1987 *Nucleic Acids Res.*).
+/// Kozak 1987 *Nucleic Acids Res.*), case-insensitively (`INV-DNA-CASE-RNA-NORM-4`).
 fn has_kozak_before(dna: &[u8], start_offset0: usize) -> bool {
     if start_offset0 >= 3
-        && matches!(dna[start_offset0 - 3], b'A' | b'G')
-        && dna.get(start_offset0 + 3) == Some(&b'G')
+        && matches!(dna[start_offset0 - 3].to_ascii_uppercase(), b'A' | b'G')
+        && dna.get(start_offset0 + 3).map(u8::to_ascii_uppercase) == Some(b'G')
     {
         return true;
     }
-    if start_offset0 >= 3 && dna[start_offset0 - 1] == b'C' {
+    if start_offset0 >= 3 && dna[start_offset0 - 1].eq_ignore_ascii_case(&b'C') {
         const KOZAK6: [u8; 6] = *b"GCCACC";
         let lookback = start_offset0.min(6);
         let prefix = &dna[start_offset0 - lookback..start_offset0];
@@ -485,9 +485,9 @@ fn has_kozak_before(dna: &[u8], start_offset0: usize) -> bool {
         let matches = prefix
             .iter()
             .zip(target.iter())
-            .filter(|(a, b)| a == b)
+            .filter(|(a, b)| a.eq_ignore_ascii_case(b))
             .count();
-        if matches >= 3 && matches!(dna[start_offset0 - 2], b'C' | b'A') {
+        if matches >= 3 && matches!(dna[start_offset0 - 2].to_ascii_uppercase(), b'C' | b'A') {
             return true;
         }
     }
@@ -495,7 +495,8 @@ fn has_kozak_before(dna: &[u8], start_offset0: usize) -> bool {
 }
 
 /// Returns `true` iff a canonical prokaryotic Shine-Dalgarno purine core (`AGGAG`/`GGAGG`/`AGGA`/`GAGG`)
-/// sits in `[-18..-3]` upstream of `start_offset0` (Shine & Dalgarno 1974).
+/// sits in `[-18..-3]` upstream of `start_offset0` (Shine & Dalgarno 1974), case-insensitively
+/// (`INV-DNA-CASE-RNA-NORM-4`).
 fn has_shine_dalgarno_before(dna: &[u8], start_offset0: usize) -> bool {
     if start_offset0 < 7 {
         return false;
@@ -505,9 +506,15 @@ fn has_shine_dalgarno_before(dna: &[u8], start_offset0: usize) -> bool {
     if hi <= lo + 3 {
         return false;
     }
-    dna[lo..hi]
-        .windows(4)
-        .any(|w| matches!(w, b"AGGA" | b"GAGG" | b"GGAG"))
+    dna[lo..hi].windows(4).any(|w| {
+        let up = [
+            w[0].to_ascii_uppercase(),
+            w[1].to_ascii_uppercase(),
+            w[2].to_ascii_uppercase(),
+            w[3].to_ascii_uppercase(),
+        ];
+        matches!(&up, b"AGGA" | b"GAGG" | b"GGAG")
+    })
 }
 
 /// Returns `true` iff a Branch A upstream `ATG...STOP` preceding `winner` exhibits the structural

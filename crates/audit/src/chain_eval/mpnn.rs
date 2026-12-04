@@ -1508,25 +1508,21 @@ fn build_cofactor_blind_holo_masks<S: pvault_storage::backend::VaultStorage>(
     p3d_reader: Option<&StructureVaultReader<S>>,
     template_residues: &[Residue],
 ) -> pvault_3d::HoloCofactorMetalMasks {
-    let cof2_metal_contacts = p3d_reader.and_then(|reader| {
+    let cof2_metal = p3d_reader.and_then(|reader| {
         super::holo_propagate::extract_direct_metal_cof2_atom_contacts(reader, p3d)
     });
-    let (metal_codes_owned, raw_contacts): (Option<Vec<pvault_core::types::CofactorCode>>, &[u16]) =
-        if let Some(ref metal_contacts) = cof2_metal_contacts {
-            let metal_codes: Vec<pvault_core::types::CofactorCode> = p3d
-                .resolved_3d
-                .bound_cofactors
-                .iter()
-                .copied()
-                .filter(pvault_core::types::CofactorCode::is_coordinating_metal_or_cluster)
-                .collect();
-            (Some(metal_codes), metal_contacts.as_slice())
+    let (bound_cofactors, raw_contacts): (&[pvault_core::types::CofactorCode], &[u16]) =
+        if let Some((ref accepted_codes, ref metal_contacts)) = cof2_metal {
+            if accepted_codes.is_empty() || metal_contacts.is_empty() {
+                return pvault_3d::HoloCofactorMetalMasks::default();
+            }
+            (accepted_codes.as_slice(), metal_contacts.as_slice())
         } else {
-            (None, &p3d.resolved_3d.cofactor_contact_positions)
+            (
+                &p3d.resolved_3d.bound_cofactors,
+                &p3d.resolved_3d.cofactor_contact_positions,
+            )
         };
-    let bound_cofactors = metal_codes_owned
-        .as_deref()
-        .unwrap_or(&p3d.resolved_3d.bound_cofactors);
     pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
         atoms: &p3d.atoms0,
         template_residues,

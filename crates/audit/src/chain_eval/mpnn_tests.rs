@@ -1256,11 +1256,83 @@ fn bug1_1_mutant_backbone_guard_zeroes_mismatched_site_without_poisoning_calibra
     );
 }
 
-#[test]
-fn gap2_4_cofactor_blind_atom_mask_isolates_pv3dcof2_zn_from_b22_and_keys_cache_by_chain_id() {
+fn build_gap2_4_p3d_fixture(
+    dir: &std::path::Path,
+    seq_str: &str,
+    atoms: &[BackboneResidueAtoms],
+) -> Arc<StructureVaultReader<LocalP3dMmapStorage>> {
     use pvault_core::types::{CofactorCode, RawLigandChemistryDesc};
     use pvault_storage::p3d::P3dLigandContactInput;
     use pvault_test_utils::{TestBackboneGeometry, TestP3dChainSpec, write_p3d_vault_with_ligands};
+
+    let (zn, b22, cu, ca) = (
+        CofactorCode::from_ascii_const(b"ZN"),
+        CofactorCode::from_ascii_const(b"B22"),
+        CofactorCode::from_ascii_const(b"CU"),
+        CofactorCode::from_ascii_const(b"CA"),
+    );
+    let zn_chem = RawLigandChemistryDesc {
+        donor_atom_count: 3,
+        his_asp_glu_donors: 3,
+        min_dist_tenth_a: 21,
+        ..RawLigandChemistryDesc::default()
+    };
+    let cu_salt_chem = RawLigandChemistryDesc {
+        donor_atom_count: 1,
+        his_asp_glu_donors: 1,
+        min_dist_tenth_a: 22,
+        ..RawLigandChemistryDesc::default()
+    };
+    let chain_2fou = TestP3dChainSpec::new("2FOU_A", seq_str)
+        .resolution(1.10)
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms.to_vec()))
+        .cofactors(vec![b22, cu, ca, zn], vec![0, 1, 2, 6, 7, 8])
+        .try_build()
+        .expect("2FOU_A spec");
+    let ligs_2fou = vec![
+        P3dLigandContactInput {
+            code: b22,
+            chemistry: RawLigandChemistryDesc::default(),
+            contact_positions: vec![0, 1, 2],
+        },
+        P3dLigandContactInput {
+            code: cu,
+            chemistry: cu_salt_chem,
+            contact_positions: vec![0, 1],
+        },
+        P3dLigandContactInput {
+            code: ca,
+            chemistry: zn_chem,
+            contact_positions: vec![1, 2],
+        },
+        P3dLigandContactInput {
+            code: zn,
+            chemistry: zn_chem,
+            contact_positions: vec![6, 7, 8],
+        },
+    ];
+    let chain_2alt = TestP3dChainSpec::new("2ALT_A", seq_str)
+        .resolution(1.10)
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms.to_vec()))
+        .cofactors(vec![zn], vec![0, 1, 2])
+        .try_build()
+        .expect("2ALT_A spec");
+    let ligs_2alt = vec![P3dLigandContactInput {
+        code: zn,
+        chemistry: zn_chem,
+        contact_positions: vec![0, 1, 2],
+    }];
+    write_p3d_vault_with_ligands(
+        dir,
+        "gap2_4_test",
+        vec![(chain_2fou, ligs_2fou), (chain_2alt, ligs_2alt)],
+    )
+    .expect("write p3d")
+}
+
+#[test]
+fn gap2_4_cofactor_blind_atom_mask_isolates_pv3dcof2_zn_from_b22_and_keys_cache_by_chain_id() {
+    use pvault_core::types::CofactorCode;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let seq_str = "HHDAACHHHAA";
@@ -1274,43 +1346,13 @@ fn gap2_4_cofactor_blind_atom_mask_isolates_pv3dcof2_zn_from_b22_and_keys_cache_
     atoms[7] = translate_atom(atoms[0], [33.5, 0.0, 0.0]);
     atoms[8] = translate_atom(atoms[0], [31.7, 2.8, 0.0]);
 
-    let zn = CofactorCode::from_ascii_const(b"ZN");
-    let b22 = CofactorCode::from_ascii_const(b"B22");
-    let chain_2fou = TestP3dChainSpec::new("2FOU_A", seq_str)
-        .resolution(1.10)
-        .geometry(TestBackboneGeometry::CustomAtoms(atoms.clone()))
-        .cofactors(vec![b22, zn], vec![0, 1, 2, 6, 7, 8])
-        .try_build()
-        .expect("2FOU_A spec");
-    let ligs_2fou = vec![
-        P3dLigandContactInput {
-            code: b22,
-            chemistry: RawLigandChemistryDesc::default(),
-            contact_positions: vec![0, 1, 2],
-        },
-        P3dLigandContactInput {
-            code: zn,
-            chemistry: RawLigandChemistryDesc::default(),
-            contact_positions: vec![6, 7, 8],
-        },
-    ];
-    let chain_2alt = TestP3dChainSpec::new("2ALT_A", seq_str)
-        .resolution(1.10)
-        .geometry(TestBackboneGeometry::CustomAtoms(atoms.clone()))
-        .cofactors(vec![zn], vec![0, 1, 2])
-        .try_build()
-        .expect("2ALT_A spec");
-    let ligs_2alt = vec![P3dLigandContactInput {
-        code: zn,
-        chemistry: RawLigandChemistryDesc::default(),
-        contact_positions: vec![0, 1, 2],
-    }];
-    let reader = write_p3d_vault_with_ligands(
-        dir.path(),
-        "gap2_4_test",
-        vec![(chain_2fou, ligs_2fou), (chain_2alt, ligs_2alt)],
-    )
-    .expect("write p3d");
+    let (zn, b22, cu, ca) = (
+        CofactorCode::from_ascii_const(b"ZN"),
+        CofactorCode::from_ascii_const(b"B22"),
+        CofactorCode::from_ascii_const(b"CU"),
+        CofactorCode::from_ascii_const(b"CA"),
+    );
+    let reader = build_gap2_4_p3d_fixture(dir.path(), seq_str, &atoms);
 
     let seq_len_u16 = u16::try_from(seq.len()).expect("len");
     let cid_2fou = reader.resolve_matching_chain_ids_for_accession("2FOU_A", seq_len_u16)[0];
@@ -1328,7 +1370,7 @@ fn gap2_4_cofactor_blind_atom_mask_isolates_pv3dcof2_zn_from_b22_and_keys_cache_
         p3d.resolved_3d.cofactor_contact_positions = flat;
         p3d
     };
-    let p3d_2fou = mk_p3d(cid_2fou, vec![b22, zn], vec![0, 1, 2, 6, 7, 8]);
+    let p3d_2fou = mk_p3d(cid_2fou, vec![b22, cu, ca, zn], vec![0, 1, 2, 6, 7, 8]);
     let p3d_2alt = mk_p3d(cid_2alt, vec![zn], vec![0, 1, 2]);
 
     // Verify both PV3DCOF2 metal-only isolation AND cache differentiation across identical backbones.

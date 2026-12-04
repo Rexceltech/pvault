@@ -831,38 +831,51 @@ fn resolve_ligand_sites<'a>(
     out
 }
 
-/// Extracts primary-template `PV3DCOF2` atom contacts strictly belonging to coordinating metals,
-/// porphyrin hemes, and Fe-S clusters (`code.is_coordinating_metal_or_cluster()`), excluding
-/// `SmallMoleculeLigandOrInhibitor` (e.g. `2FOU` `B22`) and non-metal organics
-/// (`INV-CORE-METAL-INHIBITOR-ISO-4`).
+/// Extracts primary-template `PV3DCOF2` codes and atom contacts strictly belonging to
+/// valence-vetted thiolate/imidazole metals, porphyrin hemes, and Fe-S clusters, excluding:
+/// - `SmallMoleculeLigandOrInhibitor` (e.g. `2FOU` `B22`) and non-metal organics;
+/// - Hard alkaline-earth cations (`CA`, `MG`) excluded by `pvault_3d::build_holo_cofactor_metal_masks`;
+/// - Heavy-atom crystal-salt cations rejected by `classify_metal_valence` (e.g. `2FOU` 1-donor `CU`).
 ///
-/// Returns `None` when `p3d_reader` is absent or the chain lacks distinct `PV3DCOF2` entries
-/// (signaling callers like `compute_cofactor_blind_atom_mask` to fall back to flat `PV3DCOF1`
-/// contacts + full `bound_cofactors`).
+/// Preserves `INV-CORE-METAL-INHIBITOR-ISO-4` and `INV-COF-SSOT-1` single-source-of-truth parity
+/// with `surface_and_rescue.rs`.
+///
+/// Returns `None` strictly when `PV3DCOF2` entries are absent/incompatible (signaling callers like
+/// `compute_cofactor_blind_atom_mask` to fall back to flat `PV3DCOF1`), and `Some((codes, contacts))`
+/// whenever `PV3DCOF2` is present — even if empty after rejecting crystal salts/inhibitors.
 pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
     p3d_reader: &StructureVaultReader<S>,
     p3d_ctx: &PrecomputedCluster3d,
-) -> Option<Vec<u16>> {
-    let metal_codes: Vec<CofactorCode> = p3d_ctx
-        .resolved_3d
-        .bound_cofactors
-        .iter()
-        .copied()
-        .filter(CofactorCode::is_coordinating_metal_or_cluster)
-        .collect();
-    if metal_codes.is_empty() {
-        return None;
-    }
-    let sites = try_resolve_p3d_cof2_sites(p3d_reader, p3d_ctx, &metal_codes, None)?;
-    let mut out = Vec::new();
+) -> Option<(Vec<CofactorCode>, Vec<u16>)> {
+    let sites = try_resolve_p3d_cof2_sites(
+        p3d_reader,
+        p3d_ctx,
+        &p3d_ctx.resolved_3d.bound_cofactors,
+        None,
+    )?;
+    let mut accepted_codes = Vec::new();
+    let mut contacts = Vec::new();
     for site in sites {
-        if site.code.is_coordinating_metal_or_cluster() {
-            out.extend_from_slice(site.atoms.as_ref());
+        let is_thiolate_imidazole_or_heme = site.code.is_porphyrin_heme()
+            || (site.code.is_non_porphyrin_metal_or_cluster()
+                && !matches!(site.code.as_str(), "CA" | "MG"));
+        if !is_thiolate_imidazole_or_heme {
+            continue;
         }
+        if pvault_3d::MetalClass::from_code(site.code).is_some()
+            && classify_metal_valence(site.code, site.chemistry, false)
+                == MetalValenceDecision::RejectedCrystalSalt
+        {
+            continue;
+        }
+        if !accepted_codes.contains(&site.code) {
+            accepted_codes.push(site.code);
+        }
+        contacts.extend_from_slice(site.atoms.as_ref());
     }
-    out.sort_unstable();
-    out.dedup();
-    Some(out)
+    contacts.sort_unstable();
+    contacts.dedup();
+    Some((accepted_codes, contacts))
 }
 
 // =============================================================================

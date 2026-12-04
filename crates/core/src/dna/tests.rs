@@ -1741,3 +1741,41 @@ fn gap2_9a_five_prime_utr_uorf_vs_premature_nonsense_truncation() {
         "Kozak-led CDS premature nonsense stop must still be caught"
     );
 }
+
+#[test]
+fn gap2_9a_five_prime_utr_uorf_lowercase_dna_and_rna_case_invariance() {
+    // Case- & RNA-invariance (`INV-DNA-CASE-RNA-NORM-4`): direct lowercase DNA and lowercase
+    // RNA inputs to `translate_longest_orf` must match uppercase results on both uORF
+    // abstention and Kozak-led premature nonsense stop detection.
+    let main_cds_body = "GCTCTGATCCGTAAC".repeat(24);
+    let inframe_kozak_uorf = format!("ATGGCTGCTTAAACTGCTCATGCCACCATG{main_cds_body}TAA");
+    let kozak_nonsense = format!(
+        "GCCACCATG{}TAA{}ATG{main_cds_body}TAA",
+        "GCTCTGATC".repeat(3),
+        "GCTCTGATCCGT".repeat(3)
+    );
+    for to_variant in [
+        |s: &str| s.to_ascii_lowercase(),
+        |s: &str| s.to_ascii_lowercase().replace('t', "u"),
+    ] {
+        let lower_uorf = to_variant(&inframe_kozak_uorf);
+        let orf_lower_uorf =
+            translate_longest_orf(lower_uorf.as_bytes(), DnaTranslTable::Standard1)
+                .expect("lowercase uORF + Kozak main CDS");
+        assert!(
+            orf_lower_uorf.premature_stop_truncation.is_none(),
+            "Lowercase DNA/RNA uORF + Kozak main CDS must abstain: {:?}",
+            orf_lower_uorf.premature_stop_truncation
+        );
+
+        let lower_kn = to_variant(&kozak_nonsense);
+        let orf_lower_kn = translate_longest_orf(lower_kn.as_bytes(), DnaTranslTable::Standard1)
+            .expect("lowercase Kozak truncated CDS");
+        assert!(
+            orf_lower_kn
+                .premature_stop_truncation
+                .is_some_and(|t| t.shifted_to_downstream_orf && t.stop_codon_pos1 == 11),
+            "Lowercase DNA/RNA Kozak-led premature nonsense stop must still be caught"
+        );
+    }
+}
