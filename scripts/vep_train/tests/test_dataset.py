@@ -281,6 +281,31 @@ class TestPvvshdDatasetAndVerifier(unittest.TestCase):
                 self.assertFalse(nbrs1.flags.owndata)
                 del nbrs1, vals1, csr1, s1, nbrs0, vals0, csr, shell, s0
 
+                # Verify PvvshdTorchDataset.__getitem__ exposes aux_site_flags_u16 (as int32) + 3D geom tracks.
+                import types
+                import sys
+                from vep_train.dataset import PvvshdTorchDataset
+
+                fake_torch = types.SimpleNamespace(from_numpy=lambda arr: arr)
+                prev_torch = sys.modules.get("torch")
+                sys.modules["torch"] = fake_torch  # type: ignore[assignment]
+                try:
+                    ds = PvvshdTorchDataset(corpus)
+                    item = ds[0]
+                    self.assertEqual(item["aux_site_flags_u16"].dtype, np.int32)
+                    self.assertNotEqual(
+                        int(item["aux_site_flags_u16"][4]) & int(ResidueAuxBits.SPROT_DISULFID),
+                        0,
+                    )
+                    self.assertEqual(item["dssp_3di_u8"].shape, (36,))
+                    self.assertEqual(item["hse_up_down_f16"].shape, (36, 2))
+                    del item, ds
+                finally:
+                    if prev_torch is None:
+                        sys.modules.pop("torch", None)
+                    else:
+                        sys.modules["torch"] = prev_torch
+
     def test_crc32c_known_vector_and_corruption_detection(self) -> None:
         self.assertEqual(crc32c(b"123456789"), 0xE3069283)
         with tempfile.TemporaryDirectory() as td:

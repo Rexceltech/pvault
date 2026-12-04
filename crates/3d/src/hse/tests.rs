@@ -2507,3 +2507,44 @@ fn serp_substitution_parser_trevino_guard_and_quality_z_scores() {
         Some(compute_experimental_bfactor_z_scores(&half_b, 10))
     );
 }
+
+#[test]
+fn test_hse_up_down_counts_ignores_nan_residues_in_short_and_aabb_paths() {
+    let mk = |ca: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.0, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.0, ca[1], ca[2]],
+        o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
+        cb: [ca[0], ca[1] + 1.5, ca[2]],
+    };
+    let nan_atom = BackboneResidueAtoms {
+        n: [f32::NAN; 3],
+        ca: [f32::NAN; 3],
+        c: [f32::NAN; 3],
+        o: [f32::NAN; 3],
+        cb: [f32::NAN; 3],
+    };
+
+    // Short path (< CA_BLOCK_MIN_CHAIN_LEN)
+    let clean = vec![
+        mk([0.0, 0.0, 0.0]),
+        mk([0.0, 5.0, 0.0]),
+        mk([0.0, -5.0, 0.0]),
+    ];
+    let clean_hse = compute_hse_up_down_counts(&clean);
+    let mut with_nan = clean.clone();
+    with_nan.push(nan_atom);
+    let nan_hse = compute_hse_up_down_counts(&with_nan);
+    assert_eq!(&nan_hse[..3], &clean_hse[..3]);
+    assert_eq!(nan_hse[3], (0, 0));
+
+    // AABB path (>= CA_BLOCK_MIN_CHAIN_LEN)
+    let long_clean: Vec<BackboneResidueAtoms> =
+        (0..70).map(|k| mk([k as f32 * 3.8, 0.0, 0.0])).collect();
+    let long_clean_hse = compute_hse_up_down_counts(&long_clean);
+    let mut long_nan = long_clean;
+    long_nan.push(nan_atom);
+    let long_nan_hse = compute_hse_up_down_counts(&long_nan);
+    assert_eq!(&long_nan_hse[..70], &long_clean_hse[..70]);
+    assert_eq!(long_nan_hse[70], (0, 0));
+}

@@ -421,12 +421,16 @@ class PvvshdTorchDataset:
             "stratum": int(s.record["stratum"]),
             "aux_flags": int(s.record["aux_flags"]),
             "aa_u8": t.from_numpy(np.array(s.aa_u8, copy=True)),
-            "aux_site_flags_u8": t.from_numpy(np.array(s.aux_site_flags_u8, copy=True)),
+            "aux_site_flags_u16": t.from_numpy(np.array(s.aux_site_flags_u16, dtype=np.int32, copy=True)),
             "aux_cont_f16": t.from_numpy(np.array(s.aux_cont_f16, copy=True)),
         }
         if s.coord_n_ca_c_o_f32 is not None:
             item["coord_n_ca_c_o_f32"] = t.from_numpy(np.array(s.coord_n_ca_c_o_f32, copy=True))
             item["coord_mask_u8"] = t.from_numpy(np.array(s.coord_mask_u8, copy=True))
+            if s.dssp_3di_u8 is not None:
+                item["dssp_3di_u8"] = t.from_numpy(np.array(s.dssp_3di_u8, copy=True))
+            if s.hse_up_down_f16 is not None:
+                item["hse_up_down_f16"] = t.from_numpy(np.array(s.hse_up_down_f16, copy=True))
         if s.deep_aa_target_f16 is not None:
             item["deep_aa_target_f16"] = t.from_numpy(np.array(s.deep_aa_target_f16, copy=True))
         if s.pvtopo_posteriors_f16 is not None:

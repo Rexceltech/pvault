@@ -123,12 +123,15 @@ pub(super) fn accumulate_hse_span_with_hook<F>(
 ) where
     F: FnMut(usize, usize, f32, f32, f32),
 {
+    if !crate::math::is_finite_xyz(frame_i.ca) {
+        return;
+    }
     let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
     for (offset, frame_j) in tail_slice.iter_mut().enumerate() {
         let j = j_start + offset;
         let d = sub(frame_j.ca, frame_i.ca);
         let d_sq = dot(d, d);
-        if d_sq > 100.0 || d_sq <= 1e-8 {
+        if !d_sq.is_finite() || d_sq > 100.0 || d_sq <= 1e-8 {
             continue;
         }
         let dot_i = dot(d, frame_i.unit_dir);
@@ -151,11 +154,8 @@ pub(super) fn accumulate_hse_span_with_hook<F>(
     frame_i.c8 = c8_i;
 }
 
-/// Evaluates $10.0\text{ \AA}$ `HSE-up`/`HSE-down` (`d_sq <= 100.0`, assigning neighbors with
-/// `dot(Ca_j - Ca_i, u_i) >= 0.0` inclusively to the upper hemisphere and `< 0.0` to the lower
-/// hemisphere) and $8.0\text{ \AA}$ coordination counts in a single `CaBlockAabb`-pruned
-/// upper-triangle pass, invoking `on_8a_pair(i, j, d_sq, dot_i, dot_j)` for every $8.0\text{ \AA}$
-/// neighbor pair (`d_sq <= 64.0`).
+/// Evaluates $10.0\text{ \AA}$ `HSE-up`/`HSE-down` (`d_sq <= 100.0`, equatorial-inclusive `dot >= 0.0`)
+/// and $8.0\text{ \AA}$ coordination counts in a single `CaBlockAabb`-pruned upper-triangle pass.
 #[inline]
 pub(super) fn accumulate_hse_with_hook<F>(frames: &mut [ResidueHseFrame], mut on_8a_pair: F)
 where
@@ -174,22 +174,17 @@ where
     for i in 0..n {
         let (head, tail) = frames.split_at_mut(i + 1);
         let frame_i = &mut head[i];
-        let start_blk = (i + 1) / CA_BLOCK_LEN;
-        for (b, blk) in blocks.iter().enumerate().skip(start_blk) {
+        if !crate::math::is_finite_xyz(frame_i.ca) {
+            continue;
+        }
+        for (b, blk) in blocks.iter().enumerate().skip((i + 1) / CA_BLOCK_LEN) {
             if blk.min_dist_sq_to_point(frame_i.ca) > 100.0 {
                 continue;
             }
             let j_start = (b * CA_BLOCK_LEN).max(i + 1);
             let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
-            let rel_start = j_start - (i + 1);
-            let rel_end = j_end - (i + 1);
-            accumulate_hse_span_with_hook(
-                i,
-                j_start,
-                frame_i,
-                &mut tail[rel_start..rel_end],
-                &mut on_8a_pair,
-            );
+            let tail_sub = &mut tail[(j_start - (i + 1))..(j_end - (i + 1))];
+            accumulate_hse_span_with_hook(i, j_start, frame_i, tail_sub, &mut on_8a_pair);
         }
     }
 }
