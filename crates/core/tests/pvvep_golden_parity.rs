@@ -256,6 +256,7 @@ fn pvvep01_real_model_three_regime_golden_parity_and_l256_bench() {
                     edge_dst: &apc_edge_dst,
                     edge_val: &apc_edge_val,
                     base_offset: 0,
+                    is_window_local: false,
                 }),
             }),
             regime_override: Some(regime),

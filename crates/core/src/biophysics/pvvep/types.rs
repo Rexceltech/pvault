@@ -189,14 +189,19 @@ impl PvvepEnsembleMode {
 /// Borrowed CSR view over per-residue APC-MI coevolution edges (`row_offsets.len() == L + 1`).
 #[derive(Copy, Clone, Debug)]
 pub struct PvvepApcMiCsr<'a> {
-    /// CSR row offsets (relative to `base_offset`), length `>= crop_start + seq_len + 1`.
+    /// CSR row offsets (relative to `base_offset`), length `>= eff_crop + seq_len + 1`.
     pub row_offsets: &'a [u32],
     /// Base offset subtracted from `row_offsets` entries (`0` for standalone local CSR).
     pub base_offset: u32,
-    /// Destination residue indices in full-sequence coordinates.
+    /// Destination residue indices (in window-local `0..seq_len` coordinates when `is_window_local`,
+    /// or full-sequence global coordinates when `!is_window_local`).
     pub edge_dst: &'a [u16],
     /// Positive APC-MI values (`f32`).
     pub edge_val: &'a [f32],
+    /// When `true`, `row_offsets` and `edge_dst` are already indexed in window-local `[0..seq_len)`
+    /// coordinates even when `crop_start > 0` (e.g., live giant-protein windows `L > 2048`).
+    /// When `false`, `crop_start` is applied to both `row_offsets` and `edge_dst` (`PVVSHD01` shards).
+    pub is_window_local: bool,
 }
 
 /// Borrowed 3D structure inputs aligned to `[0..seq_len)` (`INV-VEP-RUST-ZERO-LEAK-1`).

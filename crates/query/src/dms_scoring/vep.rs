@@ -42,8 +42,6 @@ struct ParsedSubRow {
 
 /// Output of a single `PVVEP01` window forward pass.
 struct WindowPottsResult {
-    ws: usize,
-    we: usize,
     wt_aa: Vec<u8>,
     potts: PvvepPottsOutput,
     single_de: Vec<[f32; 20]>,
@@ -222,8 +220,6 @@ fn run_window_pvvep(
     let neff = phylo_msa.as_ref().map_or(0.0, |m| m.n_eff_full);
 
     Ok(Some(WindowPottsResult {
-        ws,
-        we,
         wt_aa,
         potts,
         single_de,
@@ -251,9 +247,65 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
     val.is_finite().then_some(val)
 }
 
-/// Greedily covers mutated 0-based positions of a giant protein (`wt_len > MAX_VEP_SEQ_LEN`)
-/// with minimal `<= MAX_VEP_SEQ_LEN` residue windows (`INV-VEP-RUST-GIANT-WINDOW-1`).
+/// Greedily covers mutated 0-based positions and in-span multi-mutants of a giant protein
+/// (`wt_len > MAX_VEP_SEQ_LEN`) with minimal `<= MAX_VEP_SEQ_LEN` residue windows
+/// (`INV-VEP-RUST-GIANT-WINDOW-1`).
 fn build_giant_sub_windows(wt_len: usize, rows: &[ParsedSubRow]) -> Vec<(usize, usize)> {
+    let max_win = MAX_VEP_SEQ_LEN;
+    let half = max_win / 2;
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Ensure every in-span multi-mutant (`max_p - min_p < MAX_VEP_SEQ_LEN`) fits jointly in one
+    //    window so exact intra-window Potts epistasis is preserved.
+    for row in rows {
+        let Some((muts, _)) = row.parsed.as_ref() else {
+            continue;
+        };
+        if muts.len() < 2 {
+            continue;
+        }
+        let mut min_p = usize::MAX;
+        let mut max_p = 0usize;
+        for &(p, _) in muts {
+            if p >= wt_len {
+                min_p = usize::MAX;
+                break;
+            }
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+        }
+        if min_p == usize::MAX {
+            continue;
+        }
+        let span_end = max_p + 1;
+        let span_len = span_end - min_p;
+        if span_len > max_win {
+            continue;
+        }
+        if windows
+            .iter()
+            .any(|&(ws, we)| ws <= min_p && span_end <= we)
+        {
+            continue;
+        }
+        let center = usize::midpoint(min_p, span_end);
+        let mut ws = center.saturating_sub(half);
+        let mut we = (ws + max_win).min(wt_len);
+        if we - ws < max_win && wt_len >= max_win {
+            ws = we - max_win;
+        }
+        if ws > min_p {
+            ws = min_p;
+            we = (ws + max_win).min(wt_len);
+        }
+        if we < span_end {
+            we = span_end;
+            ws = we.saturating_sub(max_win);
+        }
+        windows.push((ws, we));
+    }
+
+    // 2. Cover all remaining unique mutated positions with padded windows.
     let mut positions: Vec<usize> = rows
         .iter()
         .filter_map(|r| r.parsed.as_ref())
@@ -263,10 +315,7 @@ fn build_giant_sub_windows(wt_len: usize, rows: &[ParsedSubRow]) -> Vec<(usize, 
     positions.sort_unstable();
     positions.dedup();
 
-    let max_win = MAX_VEP_SEQ_LEN;
-    let half = max_win / 2;
     let pad = 64usize;
-    let mut windows: Vec<(usize, usize)> = Vec::new();
     for pos in positions {
         let need_s = pos.saturating_sub(pad);
         let need_e = (pos + 1 + pad).min(wt_len);
@@ -287,37 +336,68 @@ fn build_giant_sub_windows(wt_len: usize, rows: &[ParsedSubRow]) -> Vec<(usize, 
     windows
 }
 
-fn score_giant_sub_row(windows: &[WindowPottsResult], muts: &[(usize, u8)]) -> Option<f64> {
-    if muts.is_empty() {
-        return Some(0.0);
-    }
-    // Fast path: if any single window contains all mutations, score exact joint Potts ΔE.
-    if let Some(win) = windows
-        .iter()
-        .find(|w| muts.iter().all(|&(p, _)| p >= w.ws && p < w.we))
-    {
-        let local: Vec<(usize, u8)> = muts.iter().map(|&(p, a)| (p - win.ws, a)).collect();
-        return score_mutations_in_window(win, &local);
-    }
+/// Pre-assigns each parsed substitution row's mutations to window index(es) using only `(ws, we)`
+/// coordinates so giant proteins stream one `WindowPottsResult` (`<= 105 MiB`) at a time instead
+/// of retaining `O(W × 105 MiB)` concurrently.
+type WindowSubAssignments = Vec<Vec<(usize, Vec<(usize, u8)>)>>;
 
-    // Cross-window multi-mutant: partition deterministically to the first containing window per
-    // mutation and sum each window's exact Potts ΔE (intra-window epistasis preserved).
-    let mut per_win: Vec<Vec<(usize, u8)>> = vec![Vec::new(); windows.len()];
-    for &(p, a) in muts {
-        let w_idx = windows.iter().position(|w| p >= w.ws && p < w.we)?;
-        per_win[w_idx].push((p - windows[w_idx].ws, a));
-    }
-    let mut total = 0.0_f64;
-    for (w_idx, local) in per_win.iter().enumerate() {
-        if local.is_empty() {
+fn assign_rows_to_sub_windows(
+    windows: &[(usize, usize)],
+    rows: &[ParsedSubRow],
+) -> (WindowSubAssignments, Vec<bool>) {
+    let mut per_win: WindowSubAssignments = vec![Vec::new(); windows.len()];
+    let mut row_failed = vec![false; rows.len()];
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let Some((muts, _)) = row.parsed.as_ref() else {
+            row_failed[row_idx] = true;
+            continue;
+        };
+        if muts.is_empty() {
             continue;
         }
-        total += score_mutations_in_window(&windows[w_idx], local)?;
+        // Fast path: if any single window contains all mutations, score exact joint Potts ΔE.
+        if let Some(w_idx) = windows
+            .iter()
+            .position(|&(ws, we)| muts.iter().all(|&(p, _)| p >= ws && p < we))
+        {
+            let ws = windows[w_idx].0;
+            let local: Vec<(usize, u8)> = muts.iter().map(|&(p, a)| (p - ws, a)).collect();
+            per_win[w_idx].push((row_idx, local));
+            continue;
+        }
+
+        // Cross-window multi-mutant: partition deterministically to the first containing window
+        // per mutation (preserving exact intra-window Potts epistasis on each subset).
+        let mut buckets: Vec<(usize, Vec<(usize, u8)>)> = Vec::new();
+        let mut all_assigned = true;
+        for &(p, a) in muts {
+            let Some(w_idx) = windows.iter().position(|&(ws, we)| p >= ws && p < we) else {
+                all_assigned = false;
+                break;
+            };
+            let local_p = p - windows[w_idx].0;
+            if let Some((_, list)) = buckets.iter_mut().find(|(wi, _)| *wi == w_idx) {
+                list.push((local_p, a));
+            } else {
+                buckets.push((w_idx, vec![(local_p, a)]));
+            }
+        }
+        if !all_assigned {
+            row_failed[row_idx] = true;
+            continue;
+        }
+        for (w_idx, local) in buckets {
+            per_win[w_idx].push((row_idx, local));
+        }
     }
-    total.is_finite().then_some(total)
+
+    (per_win, row_failed)
 }
 
-/// Scores a substitution DMS or Clinical assay (`dms-subs` / `clinical-subs`) using `PVVEP01`.
+/// Scores a substitution DMS or Clinical assay (`dms-subs` / `clinical-subs`) using `PVVEP01`,
+/// streaming at most one `WindowPottsResult` at a time to bound peak per-worker RSS even on
+/// multi-window giant proteins (`L > 2048`).
 pub(super) fn score_substitution_assay_vep(
     cfg: &DmsScoreConfig,
     vaults: &DmsVaultBundle,
@@ -332,44 +412,70 @@ pub(super) fn score_substitution_assay_vep(
     let mut msa_scratch = VepPhyloMsaScratch::new();
     let mut vep_scratch = PvvepScratch::new();
 
-    let mut windows_out: Vec<WindowPottsResult> = Vec::new();
-    if wt.len() <= MAX_VEP_SEQ_LEN {
-        let backbone_opt =
-            resolve_vep_assay_backbone(cfg, vaults, entry, &wt, MAX_VEP_SEQ_LEN, force_msa_only);
-        if let Some(res) = run_window_pvvep(
+    let is_giant = wt.len() > MAX_VEP_SEQ_LEN;
+    let windows = if is_giant {
+        build_giant_sub_windows(wt.len(), &rows)
+    } else if wt.is_empty() {
+        Vec::new()
+    } else {
+        vec![(0, wt.len())]
+    };
+    let (per_win_work, mut row_failed) = assign_rows_to_sub_windows(&windows, &rows);
+    let mut scores = vec![0.0_f64; rows.len()];
+
+    let full_bb_opt = if windows.is_empty() {
+        None
+    } else {
+        let max_bb_len = if is_giant { wt.len() } else { MAX_VEP_SEQ_LEN };
+        resolve_vep_assay_backbone(cfg, vaults, entry, &wt, max_bb_len, force_msa_only)
+    };
+
+    let mut used_msa = false;
+    let mut used_3d = false;
+    let mut max_neff = 0.0_f32;
+
+    for (w_idx, &(ws, we)) in windows.iter().enumerate() {
+        let work = &per_win_work[w_idx];
+        if work.is_empty() {
+            continue;
+        }
+        let win_bb = if is_giant {
+            full_bb_opt
+                .as_ref()
+                .and_then(|bb| slice_vep_backbone_for_window(bb, wt.len(), ws, we, MAX_VEP_SEQ_LEN))
+        } else {
+            full_bb_opt.clone()
+        };
+        let res_opt = run_window_pvvep(
             cfg,
             vaults,
             model,
             force_msa_only,
             entry,
             &wt,
-            (0, wt.len()),
-            backbone_opt.as_ref(),
+            (ws, we),
+            win_bb.as_ref(),
             &mut msa_scratch,
             &mut vep_scratch,
-        )? {
-            windows_out.push(res);
-        }
-    } else {
-        let full_bb_opt =
-            resolve_vep_assay_backbone(cfg, vaults, entry, &wt, wt.len(), force_msa_only);
-        for (ws, we) in build_giant_sub_windows(wt.len(), &rows) {
-            let sliced_bb = full_bb_opt.as_ref().and_then(|bb| {
-                slice_vep_backbone_for_window(bb, wt.len(), ws, we, MAX_VEP_SEQ_LEN)
-            });
-            if let Some(res) = run_window_pvvep(
-                cfg,
-                vaults,
-                model,
-                force_msa_only,
-                entry,
-                &wt,
-                (ws, we),
-                sliced_bb.as_ref(),
-                &mut msa_scratch,
-                &mut vep_scratch,
-            )? {
-                windows_out.push(res);
+        )?;
+        if let Some(res) = res_opt {
+            used_msa |= res.used_msa;
+            used_3d |= res.used_3d;
+            max_neff = max_neff.max(res.neff);
+            for (row_idx, local_muts) in work {
+                if row_failed[*row_idx] {
+                    continue;
+                }
+                if let Some(delta) = score_mutations_in_window(&res, local_muts) {
+                    scores[*row_idx] += delta;
+                } else {
+                    row_failed[*row_idx] = true;
+                }
+            }
+            // `res` (and its `j_ij` slab) drops here before the next giant window starts.
+        } else {
+            for (row_idx, _) in work {
+                row_failed[*row_idx] = true;
             }
         }
     }
@@ -377,25 +483,16 @@ pub(super) fn score_substitution_assay_vep(
     let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
     writeln!(out, "mutant,{}", cfg.score_column)?;
     let mut fallback_variants = 0usize;
-    for row in &rows {
-        let score = if let Some((muts, blosum_delta)) = row.parsed.as_ref() {
-            if let Some(s) = score_giant_sub_row(&windows_out, muts) {
-                s
-            } else {
-                fallback_variants += 1;
-                *blosum_delta
-            }
+    for (idx, row) in rows.iter().enumerate() {
+        let score = if !row_failed[idx] && scores[idx].is_finite() {
+            scores[idx]
         } else {
             fallback_variants += 1;
-            0.0
+            row.parsed.as_ref().map_or(0.0, |(_, blosum)| *blosum)
         };
         write_score_csv_row(&mut out, &row.raw_mutant, score)?;
     }
     out.flush()?;
-
-    let used_msa = windows_out.iter().any(|w| w.used_msa);
-    let used_3d = windows_out.iter().any(|w| w.used_3d);
-    let max_neff = windows_out.iter().map(|w| w.neff).fold(0.0_f32, f32::max);
 
     Ok(AssayScoringDiag {
         dms_id: entry.dms_id.clone(),
@@ -632,4 +729,84 @@ pub(super) fn score_indel_assay_vep(
         fallback_variants: fallbacks,
         effective_neff: max_neff,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn giant_sub_windowing_covers_in_span_jointly_and_partitions_cross_window() {
+        let wt_len = 4_500usize;
+        let rows = vec![
+            // Row 0: single mutant near start
+            ParsedSubRow {
+                raw_mutant: "A10V".to_owned(),
+                parsed: Some((vec![(9, 17)], -1.0)),
+            },
+            // Row 1: in-span multi-mutant (span 1900 < 2048) MUST be jointly assigned to 1 window
+            ParsedSubRow {
+                raw_mutant: "A1100V:A2950G".to_owned(),
+                parsed: Some((vec![(1099, 17), (2949, 5)], -2.0)),
+            },
+            // Row 2: cross-window multi-mutant (span 4400 > 2048) partitioned cleanly across windows
+            ParsedSubRow {
+                raw_mutant: "A10V:A4410G".to_owned(),
+                parsed: Some((vec![(9, 17), (4409, 5)], -2.0)),
+            },
+            // Row 3: unparseable row marked failed upfront
+            ParsedSubRow {
+                raw_mutant: "INVALID".to_owned(),
+                parsed: None,
+            },
+        ];
+        let windows = build_giant_sub_windows(wt_len, &rows);
+        assert!(
+            windows
+                .iter()
+                .all(|&(ws, we)| we > ws && we - ws <= MAX_VEP_SEQ_LEN && we <= wt_len),
+            "every giant window must respect 1 <= len <= MAX_VEP_SEQ_LEN"
+        );
+        let (per_win, failed) = assign_rows_to_sub_windows(&windows, &rows);
+        assert!(!failed[0] && !failed[1] && !failed[2] && failed[3]);
+
+        // Row 1 (in-span multi-mutant) appears in exactly one window with both local mutations.
+        let r1_hits: Vec<usize> = per_win
+            .iter()
+            .flat_map(|w| w.iter())
+            .filter(|(idx, _)| *idx == 1)
+            .map(|(_, m)| m.len())
+            .collect();
+        assert_eq!(r1_hits, vec![2]);
+
+        // Row 2 (cross-window multi-mutant) is partitioned into two single-mutation window slices.
+        let r2_hits: Vec<usize> = per_win
+            .iter()
+            .flat_map(|w| w.iter())
+            .filter(|(idx, _)| *idx == 2)
+            .map(|(_, m)| m.len())
+            .collect();
+        assert_eq!(r2_hits, vec![1, 1]);
+    }
+
+    #[test]
+    fn giant_indel_windowing_strictly_contains_2000aa_edits_and_skips_oversized() {
+        let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+        let wt_len = 3_000usize;
+        let wt: String = (0..wt_len)
+            .map(|i| alphabet[(i * 7 + (i / 17) * 3 + (i / 251)) % 20] as char)
+            .collect();
+        // Edit 0: 2000-aa deletion inside [400..2400) -> 1920 < edit_len <= 2048 -> strictly contained
+        let del_2000 = format!("{}{}", &wt[..400], &wt[2_400..]);
+        // Edit 1: 2100-aa deletion inside [400..2500) -> > 2048 -> skipped for fallback
+        let del_2100 = format!("{}{}", &wt[..400], &wt[2_500..]);
+        let mut_seqs = vec![del_2000, del_2100];
+        let windows = build_giant_vep_indel_windows(&wt, &mut_seqs);
+        assert_eq!(windows.len(), 1);
+        let ((ws, we), members) = &windows[0];
+        assert_eq!(members.as_slice(), &[0]);
+        let (es, ee) = find_indel_edit_span(&wt, &mut_seqs[0]);
+        assert_eq!(ee - es, 2_000);
+        assert!(*ws <= es && ee <= *we && *we - *ws <= MAX_VEP_SEQ_LEN);
+    }
 }

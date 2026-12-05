@@ -391,7 +391,8 @@ fn extract_row_apcmi(
     let Some(c) = csr else {
         return;
     };
-    let global_r = crop_start + row_i;
+    let eff_crop = if c.is_window_local { 0 } else { crop_start };
+    let global_r = eff_crop + row_i;
     if global_r + 1 >= c.row_offsets.len() {
         return;
     }
@@ -402,10 +403,10 @@ fn extract_row_apcmi(
     }
     for e in e0..e1 {
         let dst_raw = usize::from(c.edge_dst[e]);
-        if dst_raw < crop_start {
+        if dst_raw < eff_crop {
             continue;
         }
-        let dst_local = dst_raw - crop_start;
+        let dst_local = dst_raw - eff_crop;
         if dst_local >= seq_len || dst_local == row_i {
             continue;
         }

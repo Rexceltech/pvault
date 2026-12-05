@@ -123,6 +123,7 @@ impl OwnedPvvepPhyloMsa {
             edge_dst: &self.apc_edge_dst,
             edge_val: &self.apc_edge_val,
             base_offset: 0,
+            is_window_local: true,
         });
         PvvepPhyloMsaInput {
             tier_neff: self.n_eff_full,

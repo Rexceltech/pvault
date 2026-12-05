@@ -114,6 +114,7 @@ impl SyntheticProteinFixture {
                     base_offset: 0,
                     edge_dst: &self.edge_dst,
                     edge_val: &self.edge_val,
+                    is_window_local: false,
                 }),
             }),
             regime_override: Some(regime),
@@ -464,4 +465,51 @@ fn fail_closed_validation_rejects_corrupted_headers_payloads_and_seq_bounds() {
         infer_pvvep(&view, &huge_in, &mut sc),
         Err(PvvepError::SequenceTooLong { .. })
     ));
+}
+
+#[test]
+fn window_local_apcmi_csr_preserves_edges_and_global_pos_encoding_on_giant_crop() {
+    let fix = SyntheticProteinFixture::new(40);
+    let buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 4242);
+    let view = buf.as_view().expect("valid synthetic view");
+    let mut sc = PvvepScratch::new();
+
+    // Window-local CSR for a giant-protein window [crop_start..crop_start+40) inside orig_len=4000.
+    let mut local_in = fix.as_input(PvvepModalityRegime::MsaOnly);
+    local_in.crop_start = 1500;
+    local_in.orig_len = 4000;
+    if let Some(ref mut msa) = local_in.phylo_msa
+        && let Some(ref mut csr) = msa.apc_mi
+    {
+        csr.is_window_local = true;
+    }
+
+    let out_crop = infer_pvvep(&view, &local_in, &mut sc).expect("cropped giant window inference");
+    // Must retain the exact non-local APC-MI edges (row 0 -> dst 20, etc.) rather than dropping or
+    // shifting them by crop_start=1500.
+    let mut base_in = fix.as_input(PvvepModalityRegime::MsaOnly);
+    base_in.crop_start = 0;
+    base_in.orig_len = fix.seq_len;
+    let out_base = infer_pvvep(&view, &base_in, &mut sc).expect("base window inference");
+
+    assert_eq!(out_crop.graph.nbr_idx, out_base.graph.nbr_idx);
+    assert_eq!(out_crop.graph.edge_mask, out_base.graph.edge_mask);
+    assert_eq!(out_crop.graph.apc_mi_val, out_base.graph.apc_mi_val);
+    assert!(
+        out_crop.graph.apc_mi_val.iter().any(|&v| v > 0.0),
+        "window-local APC-MI values must be preserved on crop_start > 0"
+    );
+
+    // Meanwhile, full-sequence 1D positional encodings (`crop_start=1500, orig_len=4000`) MUST
+    // differ from uncropped (`crop_start=0, orig_len=40`), proving global pos encoding is active.
+    let mut max_h_diff = 0.0_f32;
+    for i in 0..fix.seq_len {
+        for a in 0..20 {
+            max_h_diff = max_h_diff.max((out_crop.h_i[i][a] - out_base.h_i[i][a]).abs());
+        }
+    }
+    assert!(
+        max_h_diff > 1e-4,
+        "global 1D positional encoding must distinguish crop_start=1500/4000 from 0/40 (diff={max_h_diff})"
+    );
 }
