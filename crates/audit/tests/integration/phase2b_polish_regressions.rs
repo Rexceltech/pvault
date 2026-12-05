@@ -151,6 +151,104 @@ fn build_high_neff_stockholm(fam_id: &str, centroid_acc: &str, centroid_seq: &st
     sto
 }
 
+struct SiblingLigandBundle {
+    cofs: Vec<CofactorCode>,
+    contacts: Vec<u16>,
+    ligs: Vec<pvault_storage::p3d::P3dLigandContactInput>,
+}
+
+fn prepare_p53_sibling_chain(
+    acc: &str,
+    seq: &str,
+    at: &[pvault_3d::nerf::BackboneResidueAtoms],
+    res_a: f32,
+    seg: RawRefSeqSegment,
+    bundle: SiblingLigandBundle,
+) -> pvault_storage::p3d::PreparedP3dChain {
+    let ch = TestP3dChainSpec::new(acc, seq)
+        .secondary("P04637")
+        .description(&format!("Experimental {acc}"))
+        .resolution(res_a)
+        .geometry(TestBackboneGeometry::CustomAtoms(at.to_vec()))
+        .cofactors(bundle.cofs, bundle.contacts)
+        .build();
+    let prep = StructureVaultWriter::prepare_chain_input(ch)
+        .expect("prepare p3d chain")
+        .with_ref_segments(vec![seg]);
+    if bundle.ligs.is_empty() {
+        prep
+    } else {
+        prep.with_ligand_contacts(bundle.ligs)
+    }
+}
+
+fn build_rep_4hje_contaminated_bundle(
+    dbd_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    dbd_seq: &str,
+    dbd_donor_atoms: &[u16],
+) -> (
+    Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    SiblingLigandBundle,
+) {
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let cu = CofactorCode::from_ascii_const(b"CU");
+    let b22 = CofactorCode::from_ascii_const(b"B22");
+    let dbd_extra_cys: Vec<u16> = parse_res(dbd_seq)
+        .iter()
+        .enumerate()
+        .filter(|&(_, &r)| r == Residue::C)
+        .map(|(i, _)| u16::try_from(i).expect("u16"))
+        .filter(|a| !dbd_donor_atoms.contains(a))
+        .take(3)
+        .collect();
+    assert_eq!(dbd_extra_cys.len(), 3);
+    let mut rep_atoms = dbd_atoms.to_vec();
+    let cu_coords = [
+        [900.0, 200.0, 0.0],
+        [903.7, 200.0, 0.0],
+        [901.85, 203.2, 0.0],
+    ];
+    for (&local_a, &xyz) in dbd_extra_cys.iter().zip(&cu_coords) {
+        rep_atoms[usize::from(local_a)] = place_atom_with_cb(xyz);
+    }
+    let mut contacts = dbd_donor_atoms.to_vec();
+    contacts.extend_from_slice(&dbd_extra_cys);
+    let bundle = SiblingLigandBundle {
+        cofs: vec![zn, cu, b22],
+        contacts,
+        ligs: vec![
+            make_lig_contact(LigandContactSpec {
+                code: zn,
+                donor_atom_count: 4,
+                cys_donors: 4,
+                his_asp_glu_donors: 0,
+                min_dist_tenth_a: 23,
+                flags: 0,
+                contact_positions: dbd_donor_atoms.to_vec(),
+            }),
+            make_lig_contact(LigandContactSpec {
+                code: cu,
+                donor_atom_count: 3,
+                cys_donors: 3,
+                his_asp_glu_donors: 0,
+                min_dist_tenth_a: 22,
+                flags: 0,
+                contact_positions: dbd_extra_cys.clone(),
+            }),
+            make_lig_contact(LigandContactSpec {
+                code: b22,
+                donor_atom_count: 1,
+                cys_donors: 1,
+                his_asp_glu_donors: 0,
+                min_dist_tenth_a: 31,
+                flags: 0,
+                contact_positions: vec![dbd_extra_cys[0]],
+            }),
+        ],
+    };
+    (rep_atoms, bundle)
+}
+
 fn build_item2_p53_sibling_p3d_fixture(
     dir: &std::path::Path,
     full_wt: &str,
@@ -167,8 +265,6 @@ fn build_item2_p53_sibling_p3d_fixture(
             angle.cos() * 14.0,
         ]));
     }
-    // Place the 4 DBD zinc-coordinating Cys in a realistic tetrahedral Zn2+ cluster (~3.7 A Cb-Cb)
-    // far from all other residues (surface-exposed if unrescued).
     let tet_coords = [
         [800.0, 200.0, 0.0],
         [803.7, 200.0, 0.0],
@@ -192,9 +288,15 @@ fn build_item2_p53_sibling_p3d_fixture(
     );
     let tad_peptide_ref = make_ref_seg("P04637", 0, 20, 1, 20);
     let zn = CofactorCode::from_ascii_const(b"ZN");
-
-    let mk_zn_lig = || {
-        vec![make_lig_contact(LigandContactSpec {
+    let empty_ligs = || SiblingLigandBundle {
+        cofs: Vec::new(),
+        contacts: Vec::new(),
+        ligs: Vec::new(),
+    };
+    let zn_only_ligs = || SiblingLigandBundle {
+        cofs: vec![zn],
+        contacts: dbd_donor_atoms.to_vec(),
+        ligs: vec![make_lig_contact(LigandContactSpec {
             code: zn,
             donor_atom_count: 4,
             cys_donors: 4,
@@ -202,55 +304,33 @@ fn build_item2_p53_sibling_p3d_fixture(
             min_dist_tenth_a: 23,
             flags: 0,
             contact_positions: dbd_donor_atoms.to_vec(),
-        })]
+        })],
     };
-    let mk_prepared = |acc: &str,
-                       seq: &str,
-                       at: &[pvault_3d::nerf::BackboneResidueAtoms],
-                       res_a: f32,
-                       seg: RawRefSeqSegment,
-                       has_zn: bool| {
-        let (cofs, contacts, ligs) = if has_zn {
-            (vec![zn], dbd_donor_atoms.to_vec(), mk_zn_lig())
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-        let ch = TestP3dChainSpec::new(acc, seq)
-            .secondary("P04637")
-            .description(&format!("Experimental {acc}"))
-            .resolution(res_a)
-            .geometry(TestBackboneGeometry::CustomAtoms(at.to_vec()))
-            .cofactors(cofs, contacts)
-            .build();
-        let prep = StructureVaultWriter::prepare_chain_input(ch)
-            .expect("prepare p3d chain")
-            .with_ref_segments(vec![seg]);
-        if ligs.is_empty() {
-            prep
-        } else {
-            prep.with_ligand_contacts(ligs)
-        }
-    };
+    let (rep_4hje_atoms, rep_4hje_bundle) =
+        build_rep_4hje_contaminated_bundle(dbd_atoms, dbd_seq, dbd_donor_atoms);
 
     let p3d_path = dir.join("p53_sibs.p3d");
     let mut writer = StructureVaultWriter::new();
     for prep in [
-        // Primary: Full-length 100% coverage 4.6 A apo cryo-EM (wins FullCoverage over DBD-only siblings)
-        mk_prepared("6XRE_M", full_wt, &full_atoms, 4.60, full_ref, false),
-        // 3 DBD-only 2.0 A holo ZN sibling crystals (overlapping DBD canonical span)
-        mk_prepared("2OCJ_A", dbd_seq, dbd_atoms, 2.05, dbd_ref, true),
-        mk_prepared("1TUP_B", dbd_seq, dbd_atoms, 2.20, dbd_ref, true),
-        mk_prepared("4HJE_A", dbd_seq, dbd_atoms, 1.90, dbd_ref, true),
-        // Ion-blind 4.5 A apo cryo-EM DBD sibling (excluded from denominator)
-        mk_prepared("7BWN_A", dbd_seq, dbd_atoms, 4.50, dbd_ref, false),
-        // Unrelated high-res apo N-term TAD peptide crystal (1..20, excluded from DBD ZN denominator)
-        mk_prepared(
+        prepare_p53_sibling_chain("6XRE_M", full_wt, &full_atoms, 4.60, full_ref, empty_ligs()),
+        prepare_p53_sibling_chain("2OCJ_A", dbd_seq, dbd_atoms, 2.05, dbd_ref, zn_only_ligs()),
+        prepare_p53_sibling_chain("1TUP_B", dbd_seq, dbd_atoms, 2.20, dbd_ref, zn_only_ligs()),
+        prepare_p53_sibling_chain(
+            "4HJE_A",
+            dbd_seq,
+            &rep_4hje_atoms,
+            1.90,
+            dbd_ref,
+            rep_4hje_bundle,
+        ),
+        prepare_p53_sibling_chain("7BWN_A", dbd_seq, dbd_atoms, 4.50, dbd_ref, empty_ligs()),
+        prepare_p53_sibling_chain(
             "1YCR_B",
             &full_wt[..20],
             &full_atoms[..20],
             1.80,
             tad_peptide_ref,
-            false,
+            empty_ligs(),
         ),
     ] {
         writer.add_prepared_chain(prep).expect("add prepared chain");
@@ -330,6 +410,35 @@ fn item2_low_res_cryoem_sibling_zn_consensus_promotes_holo_and_protects_cys() {
                 .iter()
                 .any(|c| c.residue_1based.get() == donor1),
             "Sibling-rescued ZN donor Cys{donor1} must NOT appear in exposed_free_cysteines"
+        );
+    }
+
+    // INV-3 / INV-CORE-METAL-INHIBITOR-ISO-4 isolation: co-crystallized non-consensus `CU`
+    // (1/3 PDB) and inhibitor `B22` on highest-res representative `4HJE_A` MUST NOT leak into
+    // `chain.cofactors` or mask their contacted surface cysteines as `MetalCoordinated`.
+    assert!(
+        !chain
+            .cofactors
+            .iter()
+            .any(|c| c.label.contains("CU") || c.label.contains("B22")),
+        "Non-consensus CU and inhibitor B22 on sibling representative must not leak into cofactors: {:?}",
+        chain.cofactors
+    );
+    let non_consensus_cys: Vec<u16> = dbd_res
+        .iter()
+        .enumerate()
+        .filter(|&(_, &r)| r == Residue::C)
+        .map(|(i, _)| u16::try_from(i).expect("u16"))
+        .filter(|a| !dbd_donor_atoms.contains(a))
+        .take(3)
+        .collect();
+    for &extra0 in &non_consensus_cys {
+        let extra1 = u16::try_from(dbd_start0).expect("u16") + extra0 + 1;
+        assert!(
+            sa.exposed_free_cysteines
+                .iter()
+                .any(|c| c.residue_1based.get() == extra1),
+            "Surface Cys{extra1} contacted only by non-consensus CU/B22 on sibling 4HJE_A must remain ExposedFreeCysteine"
         );
     }
 }

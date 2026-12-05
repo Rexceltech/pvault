@@ -2595,13 +2595,30 @@ impl SequencePoolState {
     }
 }
 
+#[inline]
+const fn allows_downstream_escalation(
+    policy: EpistasisPoolPass2Policy,
+    state: PoolEscalationState,
+) -> bool {
+    match policy {
+        EpistasisPoolPass2Policy::FullAdaptive => true,
+        EpistasisPoolPass2Policy::Pass1Only => false,
+        EpistasisPoolPass2Policy::AdaptiveShallow15
+        | EpistasisPoolPass2Policy::AdaptiveShallow20 => {
+            matches!(state, PoolEscalationState::Escalated)
+        }
+    }
+}
+
 fn maybe_expand_excised_domain_hosts<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
+    escalation: PoolEscalationState,
     state: &mut SequencePoolState,
 ) -> (ExcisedDomainSearchOutcome, Option<(u16, u16)>) {
-    if params.excised_host_policy == ExcisedHostSearchPolicy::NativeLengthBoundsOnly
+    if !allows_downstream_escalation(params.pass2_policy, escalation)
+        || params.excised_host_policy == ExcisedHostSearchPolicy::NativeLengthBoundsOnly
         || reader.entity_kind() != VaultEntityKind::FullLengthProtein
     {
         return (ExcisedDomainSearchOutcome::NotApplicable, None);
@@ -2707,15 +2724,7 @@ fn maybe_topup_sparse_clade_orthologs<S: VaultStorage>(
     escalation: PoolEscalationState,
     state: &mut SequencePoolState,
 ) {
-    let policy_allows = match params.pass2_policy {
-        EpistasisPoolPass2Policy::FullAdaptive => true,
-        EpistasisPoolPass2Policy::AdaptiveShallow15
-        | EpistasisPoolPass2Policy::AdaptiveShallow20 => {
-            escalation == PoolEscalationState::Escalated
-        }
-        EpistasisPoolPass2Policy::Pass1Only => false,
-    };
-    if !policy_allows
+    if !allows_downstream_escalation(params.pass2_policy, escalation)
         || state.builder.n_rows >= POOLED_EPISTASIS_SPARSE_CLADE_ROW_FLOOR
         || state.ekeberg.neff >= POOLED_EPISTASIS_ENVDB_FEDERATION_NEFF_FLOOR
         || !state.plans.iter().any(|p| {
@@ -2931,14 +2940,7 @@ impl StagedSequencePool<'_> {
     #[inline]
     #[must_use]
     pub const fn allows_3di_augmentation(&self) -> bool {
-        match self.params.pass2_policy {
-            EpistasisPoolPass2Policy::FullAdaptive => true,
-            EpistasisPoolPass2Policy::Pass1Only => false,
-            EpistasisPoolPass2Policy::AdaptiveShallow15
-            | EpistasisPoolPass2Policy::AdaptiveShallow20 => {
-                matches!(self.escalation_state, PoolEscalationState::Escalated)
-            }
-        }
+        allows_downstream_escalation(self.params.pass2_policy, self.escalation_state)
     }
 
     /// Returns the number of sequence clusters pooled before finalization.
@@ -3069,8 +3071,13 @@ pub fn stage_pooled_sequence_msa_with_env_vaults<'a, S: VaultStorage>(
     let _pass_outcome =
         maybe_expand_with_pssm_pass2(reader, anchor_residues, params, None, &mut state);
 
-    let (excised_outcome, excised_bounds) =
-        maybe_expand_excised_domain_hosts(reader, anchor_residues, params, &mut state);
+    let (excised_outcome, excised_bounds) = maybe_expand_excised_domain_hosts(
+        reader,
+        anchor_residues,
+        params,
+        escalation_state,
+        &mut state,
+    );
     if matches!(
         excised_outcome,
         ExcisedDomainSearchOutcome::ExpandedMultiDomainHosts { added_clusters } if added_clusters > 0
@@ -3092,13 +3099,7 @@ pub fn stage_pooled_sequence_msa_with_env_vaults<'a, S: VaultStorage>(
         &mut state,
     );
 
-    let allow_env_federation = match params.pass2_policy {
-        EpistasisPoolPass2Policy::FullAdaptive | EpistasisPoolPass2Policy::Pass1Only => true,
-        EpistasisPoolPass2Policy::AdaptiveShallow15
-        | EpistasisPoolPass2Policy::AdaptiveShallow20 => {
-            escalation_state == PoolEscalationState::Escalated
-        }
-    };
+    let allow_env_federation = allows_downstream_escalation(params.pass2_policy, escalation_state);
     let primary_pooled_neff = state.ekeberg.neff;
     let mut first_env_cid: Option<ClusterId> = None;
     if allow_env_federation
@@ -4673,28 +4674,26 @@ mod tests {
         let anchor = residues_from_str(base);
         let primary_cid = ClusterId::new(0).expect("cid 0");
 
-        let res_pass1 = build_pooled_epistasis_table_with_env_vaults(
-            &r_primary,
-            &[],
-            &anchor,
-            &PooledEpistasisParams {
-                primary_cluster_id: Some(primary_cid),
-                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
-                ..PooledEpistasisParams::default()
-            },
-        )?
-        .expect("pass1_only result");
-        let res_full = build_pooled_epistasis_table_with_env_vaults(
-            &r_primary,
-            &[],
-            &anchor,
-            &PooledEpistasisParams {
-                primary_cluster_id: Some(primary_cid),
-                pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
-                ..PooledEpistasisParams::default()
-            },
-        )?
-        .expect("full_adaptive result");
+        let run_pool = |envs: &[&VaultReader<LocalMmapStorage>],
+                        filtered: Option<&RoaringBitmap>,
+                        policy: EpistasisPoolPass2Policy| {
+            build_pooled_epistasis_table_with_env_vaults(
+                &r_primary,
+                envs,
+                &anchor,
+                &PooledEpistasisParams {
+                    primary_cluster_id: Some(primary_cid),
+                    filtered_seqs: filtered,
+                    pass2_policy: policy,
+                    ..PooledEpistasisParams::default()
+                },
+            )
+            .expect("pool build ok")
+            .expect("pool result some")
+        };
+
+        let res_pass1 = run_pool(&[], None, EpistasisPoolPass2Policy::Pass1Only);
+        let res_full = run_pool(&[], None, EpistasisPoolPass2Policy::FullAdaptive);
 
         // Pass1Only retains Pass-1 multi-cluster pooling (>= 2 clusters: base + hop1) and never
         // exceeds FullAdaptive cluster count (which can additionally pull twilight hits via Pass-2).
@@ -4702,38 +4701,74 @@ mod tests {
         assert!(res_full.pooled_cluster_count >= res_pass1.pooled_cluster_count);
         assert!(res_full.clade_profile.neff + 1e-5 >= res_pass1.clade_profile.neff);
 
-        // Pass1Only preserves conditional env_vaults federation when filtered_seqs is None.
-        let res_pass1_env = build_pooled_epistasis_table_with_env_vaults(
-            &r_primary,
-            &[&r_env],
-            &anchor,
-            &PooledEpistasisParams {
-                primary_cluster_id: Some(primary_cid),
-                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
-                ..PooledEpistasisParams::default()
-            },
-        )?
-        .expect("pass1_only env federated result");
-        assert!(res_pass1_env.pooled_cluster_count > res_pass1.pooled_cluster_count);
+        // INV-5: Pass1Only skips env_vaults federation (0 I/O beyond Pass-1) while escalated
+        // AdaptiveShallow20 and FullAdaptive federate env_vaults when filtered_seqs is None.
+        let res_pass1_env = run_pool(&[&r_env], None, EpistasisPoolPass2Policy::Pass1Only);
+        assert_eq!(
+            res_pass1_env.pooled_cluster_count, res_pass1.pooled_cluster_count,
+            "Pass1Only must skip env_vaults federation (INV-5)"
+        );
+        let res_shallow_env =
+            run_pool(&[&r_env], None, EpistasisPoolPass2Policy::AdaptiveShallow20);
+        assert!(
+            res_shallow_env.pooled_cluster_count > res_pass1.pooled_cluster_count,
+            "Escalated AdaptiveShallow20 (pass1_neff < 20) must federate env_vaults"
+        );
 
-        // Pass1Only strictly preserves tenant filtered_seqs isolation (blocking env_vaults too).
+        // Tenant filtered_seqs isolation blocks env_vaults across Pass1Only and escalated tiers.
         let p_sid = r_primary.cluster_meta(primary_cid).unwrap().first_seq_id;
         let mut tenant_bm = RoaringBitmap::new();
         tenant_bm.insert(p_sid);
-        let res_tenant = build_pooled_epistasis_table_with_env_vaults(
-            &r_primary,
-            &[&r_env],
-            &anchor,
-            &PooledEpistasisParams {
-                primary_cluster_id: Some(primary_cid),
-                filtered_seqs: Some(&tenant_bm),
-                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
-                ..PooledEpistasisParams::default()
-            },
-        )?
-        .expect("pass1_only tenant isolated result");
-        assert_eq!(res_tenant.pooled_cluster_count, 1);
+        for policy in [
+            EpistasisPoolPass2Policy::Pass1Only,
+            EpistasisPoolPass2Policy::AdaptiveShallow20,
+            EpistasisPoolPass2Policy::FullAdaptive,
+        ] {
+            assert_eq!(
+                run_pool(&[&r_env], Some(&tenant_bm), policy).pooled_cluster_count,
+                1
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn test_allows_downstream_escalation_lattice_monotonicity() {
+        let policies = [
+            EpistasisPoolPass2Policy::Pass1Only,
+            EpistasisPoolPass2Policy::AdaptiveShallow15,
+            EpistasisPoolPass2Policy::AdaptiveShallow20,
+            EpistasisPoolPass2Policy::FullAdaptive,
+        ];
+        for neff in [
+            0.0_f32,
+            10.0,
+            14.9,
+            15.0,
+            17.5,
+            20.0,
+            25.0,
+            30.0,
+            200.0,
+            f32::NAN,
+        ] {
+            let mut prev = false;
+            for policy in policies {
+                let st = match policy.pass2_neff_floor() {
+                    None => PoolEscalationState::SkippedByPolicy,
+                    Some(floor) if neff.is_finite() && neff >= floor => {
+                        PoolEscalationState::SatisfiedAtPass1
+                    }
+                    Some(_) => PoolEscalationState::Escalated,
+                };
+                let cur = allows_downstream_escalation(policy, st);
+                assert!(
+                    cur >= prev,
+                    "Downstream escalation must be monotone at neff={neff}: policy={policy:?} cur={cur} prev={prev}"
+                );
+                prev = cur;
+            }
+        }
     }
 
     #[test]

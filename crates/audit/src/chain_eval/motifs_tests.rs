@@ -300,7 +300,6 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             domains: &doms_syn,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
-            eval_offset0: 0,
         },
         &mut out_sec,
     );
@@ -316,7 +315,6 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             domains: &doms_syn,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
-            eval_offset0: 0,
         },
         &mut out_cyto,
     );
@@ -355,7 +353,6 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
             domains: &doms_chim,
             projected_domains_3d: &proj_diff,
             stage2_aligned_query_cols: None,
-            eval_offset0: 0,
         },
         &mut out_chim,
     );
@@ -374,13 +371,46 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
             domains: &doms_chim,
             projected_domains_3d: &proj_diff,
             stage2_aligned_query_cols: Some(&full_cols),
-            eval_offset0: 0,
         },
         &mut out_native_orth,
     );
     assert!(
         out_native_orth.is_empty(),
         "Single full-length native cluster covering both domains must NOT trigger chimeric Gate 2"
+    );
+
+    // 3b. Negative (N-terminally fusion-tagged expressed frame, e.g. MBP-TEV- prefix of 100 aa):
+    //     `stage2_aligned_query_cols` is ALREADY rebased to expressed coordinates with leading
+    //     `None` padding (`0..offset0`), so shifted native domains must still abstain (no double shift).
+    let fusion_offset0: usize = 100;
+    let seq_fused = parse(&format!(
+        "{}{}AARRKRAA{}",
+        "M".repeat(fusion_offset0),
+        "A".repeat(40),
+        "V".repeat(40)
+    ));
+    let doms_fused = [mk_dom(101, 140), mk_dom(149, 188)];
+    let proj_fused = [
+        make_test_projected_domain_3d(100, 140, Some("P01588")),
+        make_test_projected_domain_3d(148, 188, Some("P61626")),
+    ];
+    let mut fused_cols: Vec<Option<CentroidCol0>> = vec![None; fusion_offset0];
+    fused_cols
+        .extend((0..seq_chim.len()).map(|i| CentroidCol0::new(u16::try_from(i).expect("u16"))));
+    let mut out_fused_native = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_fused,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &doms_fused,
+            projected_domains_3d: &proj_fused,
+            stage2_aligned_query_cols: Some(&fused_cols),
+        },
+        &mut out_fused_native,
+    );
+    assert!(
+        out_fused_native.is_empty(),
+        "N-terminally fusion-tagged native multi-domain protein with expressed-frame None-padded cols must NOT trigger chimeric Furin"
     );
 
     // 4. Negative: Same-gene 2-template composite-3D (`P01588` + `P01588`) abstains.
@@ -396,7 +426,6 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
             domains: &doms_chim,
             projected_domains_3d: &proj_same,
             stage2_aligned_query_cols: None,
-            eval_offset0: 0,
         },
         &mut out_same_gene,
     );
@@ -437,7 +466,6 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             domains: &doms_nat,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
-            eval_offset0: 0,
         },
         &mut out_nat,
     );
@@ -462,7 +490,6 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             domains: &doms_wide,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
-            eval_offset0: 0,
         },
         &mut out_wide,
     );

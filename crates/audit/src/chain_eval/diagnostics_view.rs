@@ -737,9 +737,6 @@ pub(super) fn assemble_and_finalize_chain_viability(
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> (ChainViabilityDto, ChainEvaluatedSummary, DiagnosticSink) {
     let chain = parts.input.expressed_chain;
-    let eval_offset0 = parts.input.builtin_fusion.map_or(0usize, |hit| {
-        usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
-    });
     super::motifs::append_secreted_synthetic_linker_furin_motifs(
         &super::motifs::SecretedFurinScanCtx {
             expressed_residues: &chain.residues,
@@ -747,7 +744,6 @@ pub(super) fn assemble_and_finalize_chain_viability(
             domains: &parts.domains,
             projected_domains_3d: &parts.stage3.structural_model.domains,
             stage2_aligned_query_cols: parts.stage2.anchor.aligned_query_cols(),
-            eval_offset0,
         },
         &mut parts.liability_motifs,
     );

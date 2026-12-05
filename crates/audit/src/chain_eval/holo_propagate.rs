@@ -1615,6 +1615,24 @@ pub(crate) fn validate_direct_template_cofactors(
     redox_ctx: SecretoryRedoxContext,
     biotin_pdom_corroborated: bool,
 ) -> ValidatedHoloCofactorResult {
+    validate_direct_template_cofactors_scoped(
+        holo_ctx,
+        p3d_opt,
+        construct_residues,
+        redox_ctx,
+        biotin_pdom_corroborated,
+        None,
+    )
+}
+
+fn validate_direct_template_cofactors_scoped(
+    holo_ctx: &PrecomputedCluster3d,
+    p3d_opt: Option<&StructureVaultReader>,
+    construct_residues: &[Residue],
+    redox_ctx: SecretoryRedoxContext,
+    biotin_pdom_corroborated: bool,
+    target_code: Option<CofactorCode>,
+) -> ValidatedHoloCofactorResult {
     let mut out = ValidatedHoloCofactorResult::empty(construct_residues.len());
     let mut biotin_cache: Option<bool> = None;
     let bio_cofactors: Vec<CofactorCode> = holo_ctx
@@ -1623,6 +1641,13 @@ pub(crate) fn validate_direct_template_cofactors(
         .iter()
         .copied()
         .filter(|c| {
+            if let Some(tc) = target_code
+                && *c != tc
+                && !(is_organic_non_heme_cofactor(*c)
+                    && c.classify_cofactor() != Some(CofactorClass::SmallMoleculeLigandOrInhibitor))
+            {
+                return false;
+            }
             if c.as_str() == "BTN"
                 && !*biotin_cache.get_or_insert_with(|| {
                     biotin_pdom_corroborated || is_biotin_sequence_corroborated(construct_residues)
@@ -1633,7 +1658,7 @@ pub(crate) fn validate_direct_template_cofactors(
             c.classify_cofactor().is_some() && !is_excluded_glycan_or_buffer_sugar(*c)
         })
         .collect();
-    if bio_cofactors.is_empty() {
+    if bio_cofactors.is_empty() || target_code.is_some_and(|tc| !bio_cofactors.contains(&tc)) {
         return out;
     }
     let atoms0 = &holo_ctx.atoms0;
@@ -1664,7 +1689,10 @@ pub(crate) fn validate_direct_template_cofactors(
         redox_ctx,
         ca_blocks: std::cell::OnceCell::new(),
     };
-    let (accepted, _) = evaluate_resolved_sites(&sites, &env);
+    let (mut accepted, _) = evaluate_resolved_sites(&sites, &env);
+    if let Some(tc) = target_code {
+        accepted.retain(|a| a.code == tc);
+    }
     finalize_accepted_sites(&sites, &accepted, &env, &mut out);
     out
 }
@@ -2155,12 +2183,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
             let biotin_ok =
                 cand.code.as_str() == "BTN" && self.has_biotin_pdom_corroboration(&rep_p3d);
-            let rep_holo = validate_direct_template_cofactors(
+            let rep_holo = validate_direct_template_cofactors_scoped(
                 &rep_p3d,
                 Some(p3d_reader),
                 construct_residues,
                 redox_ctx,
                 biotin_ok,
+                Some(cand.code),
             );
             merge_verified_sibling_cofactor_into_primary(
                 &cand,

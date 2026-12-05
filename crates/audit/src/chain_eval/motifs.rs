@@ -1381,8 +1381,9 @@ pub(super) struct SecretedFurinScanCtx<'a> {
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) domains: &'a [crate::dto::ConstructDomainSpanDto],
     pub(super) projected_domains_3d: &'a [crate::structural_model::ProjectedDomain3d],
+    /// Expressed-frame Stage-2 alignment columns (already rebased by `rebase_stage2_and_stage3`
+    /// with `0..offset0` `None`-padded for any leading N-terminal built-in fusion tag).
     pub(super) stage2_aligned_query_cols: Option<&'a [Option<pvault_core::types::CentroidCol0>]>,
-    pub(super) eval_offset0: usize,
 }
 
 fn find_first_secreted_furin_offset_in_gap(
@@ -1520,7 +1521,6 @@ fn best_projected_domain_for_span(
 
 fn single_native_cluster_covers_both_spans(
     aligned_cols: Option<&[Option<pvault_core::types::CentroidCol0>]>,
-    eval_offset0: usize,
     left_span: ConstructSpan1,
     right_span: ConstructSpan1,
 ) -> bool {
@@ -1535,12 +1535,7 @@ fn single_native_cluster_covers_both_spans(
             return false;
         }
         let aligned = (s0..e0)
-            .filter(|&exp_q0| {
-                exp_q0
-                    .checked_sub(eval_offset0)
-                    .and_then(|eval_q0| cols.get(eval_q0))
-                    .is_some_and(Option::is_some)
-            })
+            .filter(|&exp_q0| cols.get(exp_q0).is_some_and(Option::is_some))
             .count();
         aligned.saturating_mul(2) >= len
     };
@@ -1555,7 +1550,6 @@ fn has_distinct_gene_chimeric_junction(
     if ctx.projected_domains_3d.len() < 2
         || single_native_cluster_covers_both_spans(
             ctx.stage2_aligned_query_cols,
-            ctx.eval_offset0,
             left_span,
             right_span,
         )
