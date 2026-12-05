@@ -90,6 +90,7 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 - [**CLI Reference & Walkthrough**](docs/cli-guide.md) — Examples for `inspect`, `audit`, `lookup`, `query`, `search`, `msa`, `asr`, `measure-3d`, `export-pdb`, `colabfold`, `score-dms`, and `serve-mcp`.
 - [**MCP Server & Agent Setup**](docs/mcp-server.md) — Configuring `pvault serve-mcp` in Claude Desktop, Cursor, or Gemini CLI and chaining handles across the 8 consolidated MCP tools.
 - [**Container Architecture & Binary Formats**](docs/architecture.md) — Overview of the `.pvault` (`PVAULT31`), `.p3d` v5 (`PVAULT32`), `.pdom` (`PVDOM23`), `tax.pvtax` (`PVTAX10`), and `.p3djoin` (`P3DJOIN2` v10) zero-copy `mmap` section layouts.
+- [**`PVVEP01` Model Card & Release History**](docs/pvvep01-model-card.md) — Architecture, zero-shot training methodology, licensing (`CC-BY-NC-4.0`), and ablation history for `pvault`'s pure-CPU multimodal Potts VEP engine.
 
 ---
 
