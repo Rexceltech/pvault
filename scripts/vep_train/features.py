@@ -752,13 +752,24 @@ def apply_symmetric_3d_edge_dropout_numpy(
     return nbr_out, mask_out, h3d_out, rev_out, apc_out
 
 
+def _probe_multinomial_2d_support() -> bool:
+    try:
+        np.random.default_rng(0).multinomial(2, np.full((2, 2), 0.5, dtype=np.float64))
+        return True
+    except ValueError:
+        return False
+
+
+_MULTINOMIAL_SUPPORTS_2D: bool = _probe_multinomial_2d_support()
+
+
 def _thin_shell_profile_multinomial_numpy(
     prof_f: np.ndarray,
     active_mask: np.ndarray,
     n_draw: int,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Fast vectorized multinomial resampling of populated `[L, 20]` shell simplexes.
+    """Fast multinomial resampling of populated `[L, 20]` shell simplexes (NumPy 1.x & 2.x safe).
 
     Skips cleanly when `n_draw <= 0` so all returned probabilities stay finite,
     non-negative, and simplex-normalized.
@@ -780,9 +791,15 @@ def _thin_shell_profile_multinomial_numpy(
         p64[:, :-1] = np.where(over, p64[:, :-1] / (prefix_sum + 1.0e-12), p64[:, :-1])
     p64[:, -1] = np.maximum(0.0, 1.0 - p64[:, :-1].sum(axis=1))
 
-    counts = rng.multinomial(int(n_draw), p64)
+    n_i = int(n_draw)
+    if _MULTINOMIAL_SUPPORTS_2D:
+        counts = rng.multinomial(n_i, p64)
+    else:
+        counts = np.empty(p64.shape, dtype=np.int64)
+        for r_idx in range(p64.shape[0]):
+            counts[r_idx] = rng.multinomial(n_i, p64[r_idx])
     out = prof_f.copy()
-    out[pop] = counts.astype(np.float32) / np.float32(n_draw)
+    out[pop] = counts.astype(np.float32) / np.float32(n_i)
     return out
 
 
