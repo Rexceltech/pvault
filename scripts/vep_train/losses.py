@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from .constants import (
     AuxPresenceFlags,
     ModalityRegime,
+    MsaSupervisionPolicy,
     NUM_AA_CHANNELS,
     ResidueAuxBits,
 )
@@ -33,6 +34,7 @@ LOSS_TERM_KEYS: tuple[str, ...] = (
     "potts_homolog_nll",
     "deep_kl",
     "indel_bce",
+    "h_l2",
     "j_l2",
     "aux_interface",
     "aux_func_sites",
@@ -50,10 +52,18 @@ class VepLossWeights:
     # Optional regime-aware WT NLL multiplier for MSA-bearing samples (`DUAL_3D_MSA` / `MSA_ONLY`);
     # `None` defaults to `w_potts_wt` for bit-for-bit backward compatibility.
     w_potts_wt_with_msa: float | None = None
+    # Label smoothing applied strictly to `STRUCT_3D_ONLY` WT cross-entropy (never to `homolog_nll`).
+    wt_label_smoothing: float = 0.0
     w_potts_homolog: float = 0.5
     w_deep_kl: float = 0.5
     w_indel: float = 0.25
+    w_h_l2: float = 0.0
     w_j_l2: float = 1.0e-2
+    # Deep-phylogeny target-only conservation weighting (`1 + alpha * deep_t_jet`) applied strictly
+    # to `potts_homolog_nll` and `deep_msa_kl` (0.0 = uniform 1.0).
+    tjet_loss_alpha: float = 0.0
+    # Explicit supervision policy gating deep-MSA KL and indel BCE tokens.
+    msa_supervision_policy: MsaSupervisionPolicy = MsaSupervisionPolicy.ALL_VALID_TOKENS
     # 5 ablatable training-only privileged auxiliary heads (set any to 0.0 for clean ablation)
     w_aux_interface: float = 0.10
     w_aux_func_sites: float = 0.15
@@ -65,11 +75,19 @@ class VepLossWeights:
     func_site_pos_weight: float = 8.0
 
     def __post_init__(self) -> None:
+        if not isinstance(self.msa_supervision_policy, MsaSupervisionPolicy):
+            raise ValueError(
+                f"msa_supervision_policy must be a MsaSupervisionPolicy enum, got {self.msa_supervision_policy!r}"
+            )
         for k, v in asdict(self).items():
+            if k == "msa_supervision_policy":
+                continue
             if k == "w_potts_wt_with_msa" and v is None:
                 continue
-            if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0.0:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0.0:
                 raise ValueError(f"Loss weight {k} must be finite >= 0.0, got {v!r}")
+        if self.wt_label_smoothing >= 1.0:
+            raise ValueError(f"wt_label_smoothing must be in [0.0, 1.0), got {self.wt_label_smoothing!r}")
         if self.interface_pos_weight <= 0.0 or self.func_site_pos_weight <= 0.0:
             raise ValueError("pos_weight values must be > 0.0")
 
@@ -85,8 +103,10 @@ class VepLossWeights:
             or self.w_aux_phylo_rate > 0.0
         )
 
-    def to_dict(self) -> dict[str, float | None]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, float | str | None]:
+        out: dict[str, float | str | None] = asdict(self)
+        out["msa_supervision_policy"] = self.msa_supervision_policy.value
+        return out
 
 
 @dataclass(frozen=True)
@@ -98,6 +118,7 @@ class VepLossBreakdown:
     potts_homolog_nll: Tensor
     deep_kl: Tensor
     indel_bce: Tensor
+    h_l2: Tensor
     j_l2: Tensor
     aux_interface: Tensor
     aux_func_sites: Tensor
@@ -106,7 +127,7 @@ class VepLossBreakdown:
     aux_phylo_rate: Tensor
 
     def as_detached_tensor(self) -> Tensor:
-        """Stacks all 11 detached fp32 loss scalars on-device in `LOSS_TERM_KEYS` order (zero host sync)."""
+        """Stacks all 12 detached fp32 loss scalars on-device in `LOSS_TERM_KEYS` order (zero host sync)."""
         return torch.stack(
             [
                 self.total.detach(),
@@ -114,6 +135,7 @@ class VepLossBreakdown:
                 self.potts_homolog_nll.detach(),
                 self.deep_kl.detach(),
                 self.indel_bce.detach(),
+                self.h_l2.detach(),
                 self.j_l2.detach(),
                 self.aux_interface.detach(),
                 self.aux_func_sites.detach(),
@@ -136,12 +158,15 @@ def _masked_potts_nll_from_log_probs(
     log_probs: Tensor,  # [B, L, 20] fp32
     seq_aa: Tensor,  # [B, L] long
     res_mask: Tensor,  # [B, L] bool
+    site_weight: Tensor | None = None,  # [B, L] fp32 or None
 ) -> tuple[Tensor, Tensor]:
-    """Branchless exact fp32 `(nll_sum, valid_count)` from precomputed log-probabilities."""
+    """Branchless exact fp32 `(nll_sum, weight_sum)` from precomputed log-probabilities."""
     valid = res_mask & (seq_aa >= 0) & (seq_aa < NUM_AA_CHANNELS)
     safe_target = torch.where(valid, seq_aa.to(torch.long), torch.zeros_like(seq_aa, dtype=torch.long))
     nll = -torch.gather(log_probs, dim=-1, index=safe_target.unsqueeze(-1)).squeeze(-1)
     valid_f = valid.to(torch.float32)
+    if site_weight is not None:
+        valid_f = valid_f * site_weight
     return (nll * valid_f).sum(), valid_f.sum()
 
 
@@ -149,10 +174,11 @@ def _masked_potts_nll(
     cond_logits: Tensor,  # [B, L, 20] fp32
     seq_aa: Tensor,  # [B, L] long
     res_mask: Tensor,  # [B, L] bool
+    site_weight: Tensor | None = None,  # [B, L] fp32 or None
 ) -> tuple[Tensor, Tensor]:
-    """Branchless exact fp32 `(nll_sum, valid_count)` with zero host-device sync."""
+    """Branchless exact fp32 `(nll_sum, weight_sum)` with zero host-device sync."""
     log_probs = F.log_softmax(cond_logits.to(torch.float32), dim=-1)
-    return _masked_potts_nll_from_log_probs(log_probs, seq_aa, res_mask)
+    return _masked_potts_nll_from_log_probs(log_probs, seq_aa, res_mask, site_weight=site_weight)
 
 
 def compute_vep_losses(
@@ -183,9 +209,45 @@ def compute_vep_losses(
         aux_site_flags = batch["aux_site_flags"].to(device=device, dtype=torch.long)
         aux_cont = batch["aux_cont"].to(device=device, dtype=torch.float32)
 
+        # Fail-closed supervision mask for `INV-V12-NO-COPY-SHORTCUT-1` (zero host syncs).
+        regimes_dev: Tensor | None = None
+        if weights.msa_supervision_policy is MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY:
+            if batch.get("msa_col_masked") is None or batch.get("is_superres_tier") is None:
+                raise ValueError(
+                    "MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY requires 'msa_col_masked' and "
+                    "'is_superres_tier' tensors in batch"
+                )
+            if batch.get("regimes") is None:
+                raise ValueError(
+                    "MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY requires 'regimes' tensor in batch"
+                )
+            regimes_dev = batch["regimes"].to(device=device, dtype=torch.long)
+            msa_col_masked = batch["msa_col_masked"].to(device=device, dtype=torch.bool)
+            is_superres_tier = batch["is_superres_tier"].to(device=device, dtype=torch.bool)
+            msa_supervision_mask: Tensor | None = (
+                (regimes_dev == int(ModalityRegime.STRUCT_3D_ONLY)).unsqueeze(1)
+                | is_superres_tier.unsqueeze(1)
+                | msa_col_masked
+            )
+        else:
+            msa_supervision_mask = None
+
+        # Target-only deep-phylogeny conservation weighting (`w_site = 1 + alpha * deep_t_jet`)
+        # applied strictly to `potts_homolog_nll` and `deep_msa_kl` (uniform 1.0 when disabled or absent).
+        if weights.tjet_loss_alpha > 0.0 and batch.get("deep_t_jet") is not None:
+            raw_tjet = batch["deep_t_jet"].to(device=device, dtype=torch.float32)
+            safe_tjet = torch.where(
+                torch.isfinite(raw_tjet),
+                raw_tjet,
+                torch.zeros_like(raw_tjet),
+            ).clamp(0.0, 1.0)
+            site_weight: Tensor | None = 1.0 + float(weights.tjet_loss_alpha) * safe_tjet
+        else:
+            site_weight = None
+
         # 1. WT Potts Pseudolikelihood (`log P(x_i | x_{-i})`) — compute log_softmax once and reuse in Deep-MSA KL.
-        # Keep `potts_wt_nll` logged as the unweighted mean NLL; optionally apply regime-aware
-        # `w_potts_wt_with_msa` to MSA-active samples (`regimes != STRUCT_3D_ONLY`) with zero host syncs.
+        # Keep `potts_wt_nll` logged as the unweighted raw mean NLL; optionally apply regime-aware
+        # `w_potts_wt_with_msa` and `STRUCT_3D_ONLY`-only `wt_label_smoothing` with zero host syncs.
         wt_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
         wt_log_p = F.log_softmax(wt_cond, dim=-1)
         wt_valid = res_mask & (aa_u8 >= 0) & (aa_u8 < NUM_AA_CHANNELS)
@@ -196,17 +258,34 @@ def compute_vep_losses(
         potts_wt_nll = (wt_nll_tok * wt_valid_f).sum() / wt_cnt_clamped
 
         w_wt_msa = weights.effective_w_potts_wt_with_msa()
-        if w_wt_msa == weights.w_potts_wt:
-            weighted_potts_wt = weights.w_potts_wt * potts_wt_nll
+        need_regimes_wt = (w_wt_msa != weights.w_potts_wt) or (weights.wt_label_smoothing > 0.0)
+        if need_regimes_wt and regimes_dev is None:
+            regimes_dev = batch["regimes"].to(device=device, dtype=torch.long)
+
+        if weights.wt_label_smoothing > 0.0:
+            assert regimes_dev is not None
+            is_3d_only = (regimes_dev == int(ModalityRegime.STRUCT_3D_ONLY)).unsqueeze(1)
+            uniform_nll_tok = -wt_log_p.mean(dim=-1)
+            eps_ls = float(weights.wt_label_smoothing)
+            wt_loss_tok_3d = (1.0 - eps_ls) * wt_nll_tok + eps_ls * uniform_nll_tok
+            wt_loss_tok = torch.where(is_3d_only, wt_loss_tok_3d, wt_nll_tok)
         else:
-            regimes = batch["regimes"].to(device=device, dtype=torch.long)
-            has_msa_regime = regimes != int(ModalityRegime.STRUCT_3D_ONLY)
+            wt_loss_tok = wt_nll_tok
+
+        if w_wt_msa == weights.w_potts_wt:
+            if weights.wt_label_smoothing == 0.0:
+                weighted_potts_wt = weights.w_potts_wt * potts_wt_nll
+            else:
+                weighted_potts_wt = weights.w_potts_wt * ((wt_loss_tok * wt_valid_f).sum() / wt_cnt_clamped)
+        else:
+            assert regimes_dev is not None
+            has_msa_regime = regimes_dev != int(ModalityRegime.STRUCT_3D_ONLY)
             sample_wt_w = torch.where(
                 has_msa_regime,
                 h_i.new_tensor(w_wt_msa),
                 h_i.new_tensor(weights.w_potts_wt),
             )
-            weighted_potts_wt = (wt_nll_tok * wt_valid_f * sample_wt_w.unsqueeze(1)).sum() / wt_cnt_clamped
+            weighted_potts_wt = (wt_loss_tok * wt_valid_f * sample_wt_w.unsqueeze(1)).sum() / wt_cnt_clamped
 
         # 2. Multi-Homolog Potts Pseudolikelihood (sequential over <= 8 slots; zero GPU syncs)
         homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)  # [B, H, L]
@@ -224,7 +303,7 @@ def compute_vep_losses(
                 h_seq = homolog_aa[:, h_slot, :]
                 h_mask = res_mask & row_valid.unsqueeze(1)
                 h_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, h_seq)
-                nll_s, cnt_s = _masked_potts_nll(h_cond, h_seq, h_mask)
+                nll_s, cnt_s = _masked_potts_nll(h_cond, h_seq, h_mask, site_weight=site_weight)
                 hom_loss_sum = hom_loss_sum + nll_s
                 hom_cnt_sum = hom_cnt_sum + cnt_s
         potts_homolog_nll = hom_loss_sum / hom_cnt_sum.clamp_min(1.0)
@@ -233,6 +312,8 @@ def compute_vep_losses(
         deep_aa_raw = batch["deep_aa_target"].to(device=device, dtype=torch.float32)  # [B, L, 20]
         deep_finite = torch.all(torch.isfinite(deep_aa_raw), dim=-1)
         deep_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool) & res_mask & deep_finite
+        if msa_supervision_mask is not None:
+            deep_valid = deep_valid & msa_supervision_mask
         if weights.w_deep_kl > 0.0:
             safe_q = torch.where(deep_valid.unsqueeze(-1), deep_aa_raw.clamp(0.0, 1.0), torch.zeros_like(deep_aa_raw))
             q_clamped = safe_q.clamp_min(_KL_EPS)
@@ -242,11 +323,13 @@ def compute_vep_losses(
                 torch.zeros_like(wt_log_p),
             ).sum(dim=-1)
             dv_f = deep_valid.to(torch.float32)
+            if site_weight is not None:
+                dv_f = dv_f * site_weight
             deep_kl = (kl_per_site * dv_f).sum() / dv_f.sum().clamp_min(1.0)
         else:
             deep_kl = _zero_like_grad(wt_cond)
 
-        # 4. Clade-Balanced Indel Tolerance BCE (deep_del_prob, deep_ins_prob; NaN-safe!)
+        # 4. Clade-Balanced Indel Tolerance BCE (deep_del_prob, deep_ins_prob; NaN-safe & unweighted!)
         indel_raw = aux_cont[:, :, 2:4]
         indel_valid = (
             res_mask
@@ -254,6 +337,8 @@ def compute_vep_losses(
             & ((aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0)
             & torch.all(torch.isfinite(indel_raw), dim=-1)
         )
+        if msa_supervision_mask is not None:
+            indel_valid = indel_valid & msa_supervision_mask
         if weights.w_indel > 0.0:
             iv_m = indel_valid.unsqueeze(-1)
             safe_indel_tgt = torch.where(iv_m, indel_raw, torch.zeros_like(indel_raw)).clamp(0.0, 1.0)
@@ -263,7 +348,15 @@ def compute_vep_losses(
         else:
             indel_bce = _zero_like_grad(indel_logits)
 
-        # 5. Mild Pairwise Coupling J_ij L2 Penalty (strictly over reciprocal edges)
+        # 5. Asymmetric Potts Gauge L2 Penalties (`h_i` over valid residues; `J_ij` over reciprocal edges)
+        if weights.w_h_l2 > 0.0:
+            res_f = res_mask.to(torch.float32)
+            h_l2 = ((h_i * h_i) * res_f.unsqueeze(-1)).sum() / (
+                res_f.sum() * float(NUM_AA_CHANNELS)
+            ).clamp_min(1.0)
+        else:
+            h_l2 = _zero_like_grad(h_i)
+
         recip_mask = (rev_edge_slot >= 0) & edge_mask
         if weights.w_j_l2 > 0.0:
             recip_cnt = recip_mask.to(torch.float32).sum()
@@ -387,6 +480,7 @@ def compute_vep_losses(
             + weights.w_potts_homolog * potts_homolog_nll
             + weights.w_deep_kl * deep_kl
             + weights.w_indel * indel_bce
+            + weights.w_h_l2 * h_l2
             + weights.w_j_l2 * j_l2
             + weights.w_aux_interface * aux_interface
             + weights.w_aux_func_sites * aux_func_sites
@@ -400,6 +494,7 @@ def compute_vep_losses(
             potts_homolog_nll=potts_homolog_nll,
             deep_kl=deep_kl,
             indel_bce=indel_bce,
+            h_l2=h_l2,
             j_l2=j_l2,
             aux_interface=aux_interface,
             aux_func_sites=aux_func_sites,

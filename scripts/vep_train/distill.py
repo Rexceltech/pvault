@@ -44,6 +44,7 @@ from torch.utils.data import DataLoader
 
 from .constants import (
     AuxPresenceFlags,
+    MsaSupervisionPolicy,
     NUM_AA_CHANNELS,
     NUM_CV_FOLDS,
     PVVEP_MAX_MEMBERS,
@@ -120,6 +121,7 @@ class DistillSelectMetric(str, Enum):
     """Lower-is-better `best.pt` selection criterion for distillation runs."""
 
     HOMOLOG_PLUS_KL = "homolog_plus_kl"
+    HOMOLOG_NLL = "homolog_nll"
     COMPOSITE = "composite"
     DUAL_WT_NLL = "dual_wt_nll"
     DISTILL_LOSS = "distill_loss"
@@ -1237,7 +1239,7 @@ def distill_vep_model(
     }
 
 
-def _cli() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Online ensemble-to-student distillation trainer for PVVEP01 (1..=5 teachers -> 1 flagship student)."
     )
@@ -1307,19 +1309,33 @@ def _cli() -> None:
     parser.add_argument("--homolog-kl-scale", type=float, default=0.5)
     parser.add_argument("--w-distill-indel", type=float, default=0.5)
     parser.add_argument("--w-anchor", type=float, default=0.15)
-    # Ground-truth anchor loss weights (default to v1.1 regime-aware recipe + 5 privileged aux heads)
+    # Ground-truth anchor loss weights & supervision policy
+    parser.add_argument(
+        "--msa-supervision-policy",
+        default=MsaSupervisionPolicy.ALL_VALID_TOKENS.value,
+        choices=tuple(p.value for p in MsaSupervisionPolicy),
+        help="Supervision mask policy for ground-truth anchor deep-MSA KL and indel BCE (default: all_valid)",
+    )
     parser.add_argument("--w-potts-wt", type=float, default=1.0)
     parser.add_argument("--w-potts-wt-with-msa", type=float, default=0.25)
+    parser.add_argument("--wt-label-smoothing", type=float, default=0.0)
     parser.add_argument("--w-potts-homolog", type=float, default=1.0)
     parser.add_argument("--w-deep-kl", type=float, default=1.0)
     parser.add_argument("--w-indel", type=float, default=0.25)
+    parser.add_argument("--w-h-l2", type=float, default=0.0)
     parser.add_argument("--w-j-l2", type=float, default=1.0e-2)
+    parser.add_argument("--tjet-loss-alpha", type=float, default=0.0)
     parser.add_argument("--w-aux-interface", type=float, default=0.10)
     parser.add_argument("--w-aux-func-sites", type=float, default=0.15)
     parser.add_argument("--w-aux-dynamics", type=float, default=0.10)
     parser.add_argument("--w-aux-pvtopo", type=float, default=0.10)
     parser.add_argument("--w-aux-phylo-rate", type=float, default=0.05)
     parser.add_argument("--disable-all-aux", action="store_true", help="Zero all 5 privileged aux anchor head weights")
+    return parser
+
+
+def _cli() -> None:
+    parser = _build_arg_parser()
     args = parser.parse_args()
 
     device = torch.device(
@@ -1345,10 +1361,14 @@ def _cli() -> None:
     anchor_loss_weights = VepLossWeights(
         w_potts_wt=args.w_potts_wt,
         w_potts_wt_with_msa=args.w_potts_wt_with_msa,
+        wt_label_smoothing=args.wt_label_smoothing,
         w_potts_homolog=args.w_potts_homolog,
         w_deep_kl=args.w_deep_kl,
         w_indel=args.w_indel,
+        w_h_l2=args.w_h_l2,
         w_j_l2=args.w_j_l2,
+        tjet_loss_alpha=args.tjet_loss_alpha,
+        msa_supervision_policy=MsaSupervisionPolicy(args.msa_supervision_policy),
         w_aux_interface=0.0 if args.disable_all_aux else args.w_aux_interface,
         w_aux_func_sites=0.0 if args.disable_all_aux else args.w_aux_func_sites,
         w_aux_dynamics=0.0 if args.disable_all_aux else args.w_aux_dynamics,

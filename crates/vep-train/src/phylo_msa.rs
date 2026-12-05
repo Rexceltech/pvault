@@ -14,7 +14,7 @@ use pvault_core::epistasis::{
 };
 use pvault_core::types::{ClusterId, ClusterMemberRole, RawClusterMeta, Residue, SeqId, TaxId};
 use pvault_query::dms_scoring::vep_features::{
-    BitmaskMiScratch, append_bitmask_apc_mi_csr, build_centroid_to_anchor_map,
+    BitmaskMiScratch, Shell0AnchorPolicy, append_bitmask_apc_mi_csr, build_centroid_to_anchor_map,
     compute_row_identity_to_anchor, decode_delta_record_cols_and_ins,
     deterministic_homolog_permutation, stride_sample_member_ids,
 };
@@ -591,14 +591,20 @@ struct TierShellInput<'a> {
 }
 
 fn extract_tier_shells_and_scalars(inp: &TierShellInput<'_>, out: &mut ExtractedPhyloMsa) {
-    append_tier_phylo_shells(inp, out);
+    append_tier_phylo_shells(inp, Shell0AnchorPolicy::IncludeAnchorForLegacyShards, out);
     append_tier_per_residue_scalars(inp, out);
 }
 
-fn append_tier_phylo_shells(inp: &TierShellInput<'_>, out: &mut ExtractedPhyloMsa) {
+fn append_tier_phylo_shells(
+    inp: &TierShellInput<'_>,
+    anchor_policy: Shell0AnchorPolicy,
+    out: &mut ExtractedPhyloMsa,
+) {
     let l_cols = inp.anchor.len();
     let mut shell_rows: [Vec<usize>; NUM_PHYLO_SHELLS] = [Vec::new(), Vec::new(), Vec::new()];
-    shell_rows[0].push(0);
+    if anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
+        shell_rows[0].push(0);
+    }
     for (r, &id) in inp.identities.iter().enumerate().take(inp.n_rows).skip(1) {
         if id > 0.70 {
             shell_rows[0].push(r);
@@ -610,20 +616,24 @@ fn append_tier_phylo_shells(inp: &TierShellInput<'_>, out: &mut ExtractedPhyloMs
     }
 
     for (s_idx, rows) in shell_rows.iter().enumerate() {
-        let populated = if s_idx == 0 {
-            rows.len() >= 2
-        } else {
-            !rows.is_empty()
-        };
+        let populated =
+            if s_idx == 0 && anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
+                rows.len() >= 2
+            } else {
+                !rows.is_empty()
+            };
         if !populated {
             continue;
         }
-        let bit_idx = inp.dt_idx * NUM_PHYLO_SHELLS + s_idx;
-        out.shell_present_mask |= 1u16 << bit_idx;
         let shell_neff: f64 = rows
             .iter()
             .map(|&r| f64::from(inp.weights.get(r).copied().unwrap_or(0.0).max(0.0)))
             .sum();
+        if !(shell_neff.is_finite() && shell_neff > 0.0) {
+            continue;
+        }
+        let bit_idx = inp.dt_idx * NUM_PHYLO_SHELLS + s_idx;
+        out.shell_present_mask |= 1u16 << bit_idx;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "log1p(shell_neff) for <= 512 rows is strictly in [0.0, 6.3]"

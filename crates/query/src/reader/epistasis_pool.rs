@@ -2924,7 +2924,19 @@ fn apply_structural_msa_augmentation_to_builder<S: VaultStorage>(
     }
 }
 
-/// Staged sequence-only pooled MSA prior to optional `pfam_a` comparison and conditional `RM-161`
+/// Zero-copy read-only borrowed view over a [`StagedSequencePool`]'s contiguous flat match-column
+/// MSA (`n_rows × seq_len`, anchor pinned at row `0` whenever `n_rows > 0`) and CSR per-row
+/// insertion events (`INV-V12-RUST-MODEB-POOLER-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct StagedSequenceMsaView<'a> {
+    pub flat_msa: &'a [u8],
+    pub n_rows: usize,
+    pub seq_len: usize,
+    pub row_ins_offsets: &'a [u32],
+    pub row_ins_events: &'a [(u16, u32)],
+}
+
+/// Staged sequence-only pooled MSA prior to optional `pfam_a` comparison and conditional
 /// `State3Di` structural-homolog augmentation (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
 pub struct StagedSequencePool<'a> {
     anchor_residues: &'a [Residue],
@@ -2938,7 +2950,21 @@ pub struct StagedSequencePool<'a> {
 }
 
 impl StagedSequencePool<'_> {
-    /// Returns the sequence-only Ekeberg `Neff` before any `pfam_a` fallback or `RM-161` 3Di step.
+    /// Returns a zero-copy read-only view over the staged flat match-column MSA (anchor pinned at
+    /// row `0` whenever `n_rows > 0`) and its CSR per-row insertion arrays.
+    #[inline]
+    #[must_use]
+    pub fn msa_view(&self) -> StagedSequenceMsaView<'_> {
+        StagedSequenceMsaView {
+            flat_msa: &self.builder.flat_msa,
+            n_rows: self.builder.n_rows,
+            seq_len: self.builder.l_cols,
+            row_ins_offsets: &self.builder.row_ins_offsets,
+            row_ins_events: &self.builder.row_ins_events,
+        }
+    }
+
+    /// Returns the sequence-only Ekeberg `Neff` before any `pfam_a` fallback or `State3Di` step.
     #[inline]
     #[must_use]
     pub const fn seq_neff(&self) -> f32 {

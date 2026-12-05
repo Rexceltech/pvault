@@ -44,6 +44,9 @@ _STRATUM_NAMES: dict[int, str] = {
     int(VepCorpusStratum.MSA_ONLY): "msa_only",
 }
 
+MASKED_MSA_PROBE_PROB: float = 0.25
+MASKED_MSA_PROBE_SEED: int = 20260125
+
 
 class EvalMode(str, Enum):
     """Explicit validation mode distinguishing full 3-regime passes from fast off-epoch checks."""
@@ -385,6 +388,169 @@ def evaluate_cohort_regime(
     return acc.finalize()
 
 
+@torch.no_grad()
+def evaluate_masked_msa_probe(
+    model: nn.Module,
+    shard_dir: str | Path,
+    shard_files: tuple[str, ...],
+    metas: list[SampleIndexMeta],
+    *,
+    device: torch.device,
+    graph_cfg: DualGraphConfig,
+    eval_max_tokens: int = 16_384,
+    max_batch_size: int = 32,
+    num_workers: int = 0,
+    use_bf16: bool = False,
+    multiprocessing_context: Any = None,
+    mask_prob: float = MASKED_MSA_PROBE_PROB,
+    seed: int = MASKED_MSA_PROBE_SEED,
+) -> dict[str, Any]:
+    """Isolated deterministically seeded `3d_plus_msa_masked25` probe (`INV-V12-HONEST-SELECT-1`).
+
+    Runs strictly on full-eval epochs with `mask_prob` (25%) MSA column masking (zeroing all 3
+    shell profiles & all 4 column scalars) while leaving all primary regimes and `monotonicity_gate`
+    100% unmasked. Records masked-only `deep_msa_kl`, `indel_bce`, and `del_auroc`.
+    """
+    if not metas:
+        return {
+            "regime": "3d_plus_msa_masked25",
+            "mask_prob": float(mask_prob),
+            "seed": int(seed),
+            "num_proteins": 0,
+            "num_masked_deep_residues": 0,
+            "num_masked_indel_residues": 0,
+            "deep_msa_kl": None,
+            "indel_bce": None,
+            "del_auroc": None,
+        }
+
+    owned_ds = VepShardTorchDataset(
+        shard_dir=shard_dir,
+        shard_files=shard_files,
+        metas=metas,
+        is_training=False,
+        forced_regime=ModalityRegime.DUAL_3D_MSA,
+        graph_cfg=graph_cfg,
+        dropout_cfg=ModalityDropoutConfig(),
+        base_seed=seed,
+        eval_msa_col_mask_prob=mask_prob,
+    )
+    sampler = TokenBudgetBatchSampler(
+        metas=metas,
+        max_tokens=eval_max_tokens,
+        max_batch_size=max_batch_size,
+        max_effective_len=None,
+        stratum_weights=None,
+        shuffle=False,
+        bucket_jitter=0.0,
+    )
+    loader: DataLoader = DataLoader(
+        owned_ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        collate_fn=collate_vep_batch,
+        pin_memory=(device.type == "cuda"),
+        multiprocessing_context=(multiprocessing_context if num_workers > 0 else None),
+    )
+
+    was_training = model.training
+    model.eval()
+    num_proteins = 0
+    deep_kl_sum = 0.0
+    deep_count = 0.0
+    indel_bce_sum = 0.0
+    indel_count = 0.0
+    indel_sites = 0.0
+    del_scores: list[np.ndarray] = []
+    del_labels: list[np.ndarray] = []
+    auroc_cap = 200_000
+    del_seen = 0
+    try:
+        for batch_cpu in loader:
+            batch = _move_batch(batch_cpu, device)
+            amp_enabled = use_bf16 and device.type == "cuda"
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                outputs = model(batch, return_aux=False)
+
+            h_i = outputs.h_i.to(torch.float32)
+            j_ij = outputs.J_ij.to(torch.float32)
+            indel_logits = outputs.indel_logits.to(torch.float32)
+
+            res_mask = batch["res_mask"]
+            nbr_idx = batch["nbr_idx"]
+            edge_mask = batch["edge_mask"]
+            aa_u8 = batch["aa_u8"]
+            aux_flags = batch["aux_flags"]
+            aux_site_flags = batch["aux_site_flags"]
+            aux_cont = batch["aux_cont"]
+            msa_col_masked = batch["msa_col_masked"].to(torch.bool)
+
+            num_proteins += int(res_mask.shape[0])
+
+            wt_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
+            log_p = F.log_softmax(wt_cond, dim=-1)
+
+            deep_aa = batch["deep_aa_target"]
+            deep_finite = torch.all(torch.isfinite(deep_aa), dim=-1)
+            deep_valid = batch["deep_msa_valid"] & res_mask & deep_finite & msa_col_masked
+            safe_q = torch.where(deep_valid.unsqueeze(-1), deep_aa.clamp(0.0, 1.0), torch.zeros_like(deep_aa))
+            q_c = safe_q.clamp_min(1.0e-7)
+            kl = torch.where(safe_q > 0.0, safe_q * (torch.log(q_c) - log_p), torch.zeros_like(log_p)).sum(dim=-1)
+            df = deep_valid.to(torch.float32)
+
+            indel_raw = aux_cont[:, :, 2:4]
+            indel_valid = (
+                res_mask
+                & ((aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0).unsqueeze(1)
+                & ((aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0)
+                & torch.all(torch.isfinite(indel_raw), dim=-1)
+                & msa_col_masked
+            )
+            iv_m = indel_valid.unsqueeze(-1)
+            safe_ind_tgt = torch.where(iv_m, indel_raw, torch.zeros_like(indel_raw)).clamp(0.0, 1.0)
+            bce = F.binary_cross_entropy_with_logits(indel_logits, safe_ind_tgt, reduction="none")
+            ivf = iv_m.to(torch.float32)
+
+            dk_s, dk_c, ib_s, ib_c, is_c = torch.stack(
+                [(kl * df).sum(), df.sum(), (bce * ivf).sum(), ivf.sum() * 2.0, ivf.sum()]
+            ).cpu().tolist()
+            deep_kl_sum += dk_s
+            deep_count += dk_c
+            indel_bce_sum += ib_s
+            indel_count += ib_c
+            indel_sites += is_c
+
+            if del_seen < auroc_cap and is_c > 0.0:
+                rem = auroc_cap - del_seen
+                del_s = indel_logits[:, :, 0][indel_valid][:rem].detach().cpu().numpy()
+                del_y = (safe_ind_tgt[:, :, 0][indel_valid][:rem] >= 0.10).detach().cpu().numpy()
+                if del_s.size > 0:
+                    del_scores.append(del_s)
+                    del_labels.append(del_y)
+                    del_seen += int(del_s.size)
+    finally:
+        owned_ds.close()
+        if was_training:
+            model.train()
+
+    del_auroc = (
+        compute_auroc_numpy(np.concatenate(del_scores), np.concatenate(del_labels))
+        if del_scores
+        else None
+    )
+    return {
+        "regime": "3d_plus_msa_masked25",
+        "mask_prob": float(mask_prob),
+        "seed": int(seed),
+        "num_proteins": num_proteins,
+        "num_masked_deep_residues": int(deep_count),
+        "num_masked_indel_residues": int(indel_sites),
+        "deep_msa_kl": (deep_kl_sum / deep_count) if deep_count > 0.0 else None,
+        "indel_bce": (indel_bce_sum / indel_count) if indel_count > 0.0 else None,
+        "del_auroc": del_auroc,
+    }
+
+
 def evaluate_three_regimes(
     model: nn.Module,
     shard_dir: str | Path,
@@ -503,6 +669,20 @@ def evaluate_three_regimes(
             multiprocessing_context=multiprocessing_context,
         )
 
+    masked_probe = evaluate_masked_msa_probe(
+        model,
+        shard_dir,
+        shard_files,
+        bimodal,
+        device=device,
+        graph_cfg=graph_cfg,
+        eval_max_tokens=eval_max_tokens,
+        max_batch_size=max_batch_size,
+        num_workers=num_workers,
+        use_bf16=use_bf16,
+        multiprocessing_context=multiprocessing_context,
+    )
+
     dual_nll = float(res_dual["wt_nll"])
     nll_3d = float(res_3d["wt_nll"])
     nll_msa = float(res_msa["wt_nll"])
@@ -529,6 +709,7 @@ def evaluate_three_regimes(
             "msa_only": res_msa,
         },
         "unimodal_strata": unimodal,
+        "masked_msa_probe": masked_probe,
         "monotonicity_gate": {
             "cohort": "bimodal_3d_and_msa",
             "checked_this_epoch": True,
@@ -599,6 +780,7 @@ def evaluate_fast_dual_only(
             "msa_only": None,
         },
         "unimodal_strata": unimodal,
+        "masked_msa_probe": None,
         "monotonicity_gate": {
             "cohort": "bimodal_3d_and_msa",
             "checked_this_epoch": False,

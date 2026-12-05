@@ -32,6 +32,7 @@ from .constants import (
     AA_ALPHABET,
     AuxPresenceFlags,
     ModalityRegime,
+    MsaDepthTier,
     NUM_AA_CHANNELS,
 )
 from .dataset import PvvshdCorpus
@@ -55,6 +56,9 @@ REGIME_SPECS: tuple[tuple[str, ModalityRegime], ...] = (
     ("3d_only", ModalityRegime.STRUCT_3D_ONLY),
     ("msa_only", ModalityRegime.MSA_ONLY),
 )
+
+S669_HIGH_NEFF_THRESHOLD: float = 32.0
+V12_MAX_3D_ONLY_REGRESSION: float = 0.02
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +562,231 @@ def _evaluate_clinvar_slice(
     }
 
 
+def _walk_nested(obj: Any, *keys: str) -> Any:
+    cur: Any = obj
+    for key in keys:
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur
+
+
+def _extract_finite_metric(obj: Any, *keys: str) -> float | None:
+    val = _walk_nested(obj, *keys)
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _extract_positive_count(obj: Any, *keys: str) -> int:
+    val = _walk_nested(obj, *keys)
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0.0:
+        return 0
+    return int(fval)
+
+
+def _check_slice_strict_gt(
+    regimes_a: Any,
+    regimes_b: Any,
+    *,
+    regime_a: str,
+    regime_b: str,
+    axis: str,
+    slice_name: str,
+    metric_key: str,
+    count_keys: tuple[str, str],
+) -> dict[str, Any]:
+    """Fail-closed strict `a > b` comparison requiring non-empty strata & finite metrics."""
+    va = _extract_finite_metric(regimes_a, regime_a, axis, slice_name, metric_key)
+    vb = _extract_finite_metric(regimes_b, regime_b, axis, slice_name, metric_key)
+    a_ok = all(_extract_positive_count(regimes_a, regime_a, axis, slice_name, ck) > 0 for ck in count_keys)
+    b_ok = all(_extract_positive_count(regimes_b, regime_b, axis, slice_name, ck) > 0 for ck in count_keys)
+    passed = a_ok and b_ok and (va is not None) and (vb is not None) and (va > vb)
+    return {
+        "status": "pass" if passed else "fail",
+        "candidate": va,
+        "reference": vb,
+        "delta": (va - vb) if (va is not None and vb is not None) else None,
+    }
+
+
+def _check_slice_no_regression(
+    regimes_cand: Any,
+    regimes_base: Any,
+    *,
+    regime: str,
+    axis: str,
+    slice_name: str,
+    metric_key: str,
+    count_keys: tuple[str, str],
+    max_regression: float,
+) -> dict[str, Any]:
+    """Fail-closed non-regression check (`cand >= base - max_regression`) requiring non-empty strata."""
+    vc = _extract_finite_metric(regimes_cand, regime, axis, slice_name, metric_key)
+    vb = _extract_finite_metric(regimes_base, regime, axis, slice_name, metric_key)
+    c_ok = all(_extract_positive_count(regimes_cand, regime, axis, slice_name, ck) > 0 for ck in count_keys)
+    b_ok = all(_extract_positive_count(regimes_base, regime, axis, slice_name, ck) > 0 for ck in count_keys)
+    passed = (
+        c_ok
+        and b_ok
+        and (vc is not None)
+        and (vb is not None)
+        and ((vc - vb) >= -float(max_regression))
+    )
+    return {
+        "status": "pass" if passed else "fail",
+        "candidate": vc,
+        "reference": vb,
+        "delta": (vc - vb) if (vc is not None and vb is not None) else None,
+        "max_regression": float(max_regression),
+    }
+
+
+def compute_v12_gate(
+    regime_results: dict[str, Any],
+    *,
+    baseline_report: dict[str, Any] | None = None,
+    eval_report: dict[str, Any] | None = None,
+    max_3d_only_regression: float = V12_MAX_3D_ONLY_REGRESSION,
+) -> dict[str, Any]:
+    """Computes fail-closed `v1.2` disjoint-dev promotion gate (`INV-V12-DEV-GATE-1`).
+
+    Every sub-check reports `status in {"pass", "fail", "not_provided"}`. Empty strata,
+    missing keys, `None`, or non-finite values always evaluate strictly to `"fail"`.
+    When `--baseline-json` or `--eval-json` is omitted, those optional sub-checks report
+    `"not_provided"` and `full_promotion_passed` remains `False` while `core_passed`
+    reports the self-contained `3D+MSA > 3D-only` verdict.
+    """
+    checks: dict[str, dict[str, Any]] = {
+        "s669_all_dual_beats_3d": _check_slice_strict_gt(
+            regime_results,
+            regime_results,
+            regime_a="3d_plus_msa",
+            regime_b="3d_only",
+            axis="s669",
+            slice_name="all",
+            metric_key="spearman_per_protein_mean",
+            count_keys=("num_proteins", "num_mutations"),
+        ),
+        "s669_high_neff_dual_beats_3d": _check_slice_strict_gt(
+            regime_results,
+            regime_results,
+            regime_a="3d_plus_msa",
+            regime_b="3d_only",
+            axis="s669",
+            slice_name="high_neff",
+            metric_key="spearman_per_protein_mean",
+            count_keys=("num_proteins", "num_mutations"),
+        ),
+        "clinvar_all_dual_beats_3d": _check_slice_strict_gt(
+            regime_results,
+            regime_results,
+            regime_a="3d_plus_msa",
+            regime_b="3d_only",
+            axis="clinvar_disjoint_50",
+            slice_name="all",
+            metric_key="auroc_per_gene_mean",
+            count_keys=("num_genes", "num_variants"),
+        ),
+    }
+
+    if baseline_report is None:
+        checks["baseline_s669_all_dual_beats"] = {"status": "not_provided"}
+        checks["baseline_clinvar_all_dual_beats"] = {"status": "not_provided"}
+        checks["baseline_s669_3d_only_unseen_strict_no_regression"] = {"status": "not_provided"}
+        checks["baseline_clinvar_3d_only_unseen_strict_no_regression"] = {"status": "not_provided"}
+        baseline_passed: bool | None = None
+    else:
+        base_regimes = _walk_nested(baseline_report, "regimes")
+        checks["baseline_s669_all_dual_beats"] = _check_slice_strict_gt(
+            regime_results,
+            base_regimes,
+            regime_a="3d_plus_msa",
+            regime_b="3d_plus_msa",
+            axis="s669",
+            slice_name="all",
+            metric_key="spearman_per_protein_mean",
+            count_keys=("num_proteins", "num_mutations"),
+        )
+        checks["baseline_clinvar_all_dual_beats"] = _check_slice_strict_gt(
+            regime_results,
+            base_regimes,
+            regime_a="3d_plus_msa",
+            regime_b="3d_plus_msa",
+            axis="clinvar_disjoint_50",
+            slice_name="all",
+            metric_key="auroc_per_gene_mean",
+            count_keys=("num_genes", "num_variants"),
+        )
+        checks["baseline_s669_3d_only_unseen_strict_no_regression"] = _check_slice_no_regression(
+            regime_results,
+            base_regimes,
+            regime="3d_only",
+            axis="s669",
+            slice_name="unseen_strict_30pct",
+            metric_key="spearman_per_protein_mean",
+            count_keys=("num_proteins", "num_mutations"),
+            max_regression=max_3d_only_regression,
+        )
+        checks["baseline_clinvar_3d_only_unseen_strict_no_regression"] = _check_slice_no_regression(
+            regime_results,
+            base_regimes,
+            regime="3d_only",
+            axis="clinvar_disjoint_50",
+            slice_name="unseen_strict_30pct",
+            metric_key="auroc_per_gene_mean",
+            count_keys=("num_genes", "num_variants"),
+            max_regression=max_3d_only_regression,
+        )
+        baseline_passed = all(
+            checks[k]["status"] == "pass"
+            for k in (
+                "baseline_s669_all_dual_beats",
+                "baseline_clinvar_all_dual_beats",
+                "baseline_s669_3d_only_unseen_strict_no_regression",
+                "baseline_clinvar_3d_only_unseen_strict_no_regression",
+            )
+        )
+
+    if eval_report is None:
+        checks["eval_monotonicity_gate"] = {"status": "not_provided", "passed": None}
+        monotonicity_passed: bool | None = None
+    else:
+        mono_raw = _walk_nested(eval_report, "monotonicity_gate", "passed")
+        mono_ok = mono_raw is True
+        checks["eval_monotonicity_gate"] = {
+            "status": "pass" if mono_ok else "fail",
+            "passed": mono_raw if isinstance(mono_raw, bool) else None,
+        }
+        monotonicity_passed = mono_ok
+
+    core_passed = all(
+        checks[k]["status"] == "pass"
+        for k in (
+            "s669_all_dual_beats_3d",
+            "s669_high_neff_dual_beats_3d",
+            "clinvar_all_dual_beats_3d",
+        )
+    )
+    full_promotion_passed = bool(
+        core_passed and (baseline_passed is True) and (monotonicity_passed is True)
+    )
+    return {
+        "high_neff_threshold": S669_HIGH_NEFF_THRESHOLD,
+        "max_3d_only_regression": float(max_3d_only_regression),
+        "core_passed": core_passed,
+        "baseline_passed": baseline_passed,
+        "monotonicity_passed": monotonicity_passed,
+        "full_promotion_passed": full_promotion_passed,
+        "passed": full_promotion_passed,
+        "checks": checks,
+    }
+
+
 def evaluate_disjoint_dev(
     *,
     dev_dir: str | Path,
@@ -568,6 +797,8 @@ def evaluate_disjoint_dev(
     amp: str = "none",
     max_tokens: int = 8_192,
     out_preds_csv: str | Path | None = None,
+    baseline_json: str | Path | None = None,
+    eval_json: str | Path | None = None,
 ) -> dict[str, Any]:
     """Runs full 3-regime evaluation across S669 and Disjoint ClinVar 50 on the identical bimodal cohort."""
     if (pvvep_path is None) == (checkpoint_path is None):
@@ -614,6 +845,7 @@ def evaluate_disjoint_dev(
 
     # Materialize compact samples for all 3 regimes on the IDENTICAL bimodal cohort (has_3d && has_msa)
     bimodal_accs: set[str] = set()
+    high_neff_accs: set[str] = set()
     samples_by_regime: dict[str, list[CompactSampleRecord]] = {r: [] for r, _ in REGIME_SPECS}
     drop_cfg = ModalityDropoutConfig()
 
@@ -627,6 +859,9 @@ def evaluate_disjoint_dev(
                 has_msa = (flags & int(AuxPresenceFlags.HAS_MSA)) != 0
                 if acc in ds.proteins and has_3d and has_msa:
                     bimodal_accs.add(acc)
+                    n_eff_full = float(view.record["n_eff_tier_f16"][int(MsaDepthTier.FULL)])
+                    if math.isfinite(n_eff_full) and n_eff_full >= S669_HIGH_NEFF_THRESHOLD:
+                        high_neff_accs.add(acc)
                     for r_name, r_enum in REGIME_SPECS:
                         samples_by_regime[r_name].append(
                             build_compact_sample_numpy(
@@ -643,6 +878,11 @@ def evaluate_disjoint_dev(
         s669_slices = {
             "all": {
                 acc for acc in bimodal_accs if ds.proteins[acc].axis == "s669"
+            },
+            "high_neff": {
+                acc
+                for acc in bimodal_accs
+                if ds.proteins[acc].axis == "s669" and acc in high_neff_accs
             },
             "unseen_fold_only": {
                 acc
@@ -709,6 +949,18 @@ def evaluate_disjoint_dev(
     if out_preds_csv is not None:
         _write_predictions_csv(Path(out_preds_csv), ds, bimodal_accs, regime_score_maps)
 
+    baseline_report: dict[str, Any] | None = None
+    if baseline_json is not None:
+        baseline_report = json.loads(Path(baseline_json).read_text(encoding="utf-8"))
+    eval_report: dict[str, Any] | None = None
+    if eval_json is not None:
+        eval_report = json.loads(Path(eval_json).read_text(encoding="utf-8"))
+    v12_gate = compute_v12_gate(
+        regime_results,
+        baseline_report=baseline_report,
+        eval_report=eval_report,
+    )
+
     return {
         "schema_version": "VEP_DISJOINT_DEV_EVAL_V1",
         "dev_dir": str(ds.dev_dir),
@@ -717,6 +969,7 @@ def evaluate_disjoint_dev(
         "max_id_to_proteingym_overall": ds.manifest.get("max_id_to_proteingym_overall"),
         "bimodal_cohort_counts": {
             "s669_all": len(s669_slices["all"]),
+            "s669_high_neff": len(s669_slices["high_neff"]),
             "s669_unseen_fold_only": len(s669_slices["unseen_fold_only"]),
             "s669_unseen_strict_30pct": len(s669_slices["unseen_strict_30pct"]),
             "clinvar_all": len(clin_slices["all"]),
@@ -726,6 +979,7 @@ def evaluate_disjoint_dev(
         "sign_conventions": ds.manifest.get("sign_conventions", {}),
         "total_elapsed_secs": round(time.perf_counter() - t0, 3),
         "regimes": regime_results,
+        "v12_gate": v12_gate,
     }
 
 
@@ -788,7 +1042,7 @@ def _print_summary_table(report: dict[str, Any]) -> None:
         f"{'Sp(pool)':>9} {'Sp(mean)':>9} {'r(pool)':>9} {'RMSE(z)':>8}"
     )
     for r_name, _ in REGIME_SPECS:
-        for sl in ("all", "unseen_fold_only", "unseen_strict_30pct"):
+        for sl in ("all", "high_neff", "unseen_fold_only", "unseen_strict_30pct"):
             s = report["regimes"][r_name]["s669"][sl]
             print(
                 f"{r_name:<13} {sl:<20} {s['num_proteins']:5d} {s['num_mutations']:5d} "
@@ -810,6 +1064,15 @@ def _print_summary_table(report: dict[str, Any]) -> None:
                 f"{_fmt(c['auprc_per_gene_mean']):>9} {_fmt(c['spearman_per_gene_mean']):>9}"
             )
 
+    gate = report.get("v12_gate")
+    if isinstance(gate, dict):
+        print(
+            f"\n--- v1.2 Promotion Gate: core_passed={gate.get('core_passed')} "
+            f"full_promotion_passed={gate.get('full_promotion_passed')} ---"
+        )
+        for ck_name, ck_info in gate.get("checks", {}).items():
+            print(f"  {ck_name:<52} {ck_info.get('status')}")
+
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(
@@ -828,6 +1091,16 @@ def _cli() -> None:
     parser.add_argument("--device", default="auto", help="For .pt checkpoints: auto | cpu | cuda")
     parser.add_argument("--amp", choices=("none", "bf16"), default="none", help="For .pt checkpoints: autocast mode")
     parser.add_argument("--max-tokens", type=int, default=8_192, help="For .pt checkpoints: padded token budget per batch")
+    parser.add_argument(
+        "--baseline-json",
+        default=None,
+        help="Optional prior eval_disjoint_dev JSON report for v1.2 baseline dominance/regression checks",
+    )
+    parser.add_argument(
+        "--eval-json",
+        default=None,
+        help="Optional evaluate.py JSON report supplying monotonicity_gate.passed for v1.2 promotion gate",
+    )
     parser.add_argument("--out-json", default=None, help="Optional path to write full JSON metrics report")
     parser.add_argument("--out-preds-csv", default=None, help="Optional path to write per-variant delta_e CSV")
     parser.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of summary table")
@@ -850,6 +1123,8 @@ def _cli() -> None:
         amp=args.amp,
         max_tokens=args.max_tokens,
         out_preds_csv=args.out_preds_csv,
+        baseline_json=args.baseline_json,
+        eval_json=args.eval_json,
     )
     if args.out_json is not None:
         out_p = Path(args.out_json)

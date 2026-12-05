@@ -358,6 +358,198 @@ fn native_indel_scorer_upholds_sign_monotonicity_and_substitution_equivalence() 
 }
 
 #[test]
+fn potts_indel_hamiltonian_exact_single_and_multi_site_deletions() {
+    let fix = SyntheticProteinFixture::new(24);
+    let buf = build_synthetic_pvvep_buf(1, 64, 1, 16, 2026);
+    let view = buf.as_view().expect("valid synthetic PVVEP01 view");
+    let mut sc = PvvepScratch::new();
+    let input = fix.as_input(PvvepModalityRegime::Dual3dMsa);
+    let out = infer_pvvep(&view, &input, &mut sc).expect("inference succeeds");
+    assert_potts_gauge_invariants(&out);
+
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let wt_ascii: Vec<u8> = fix
+        .wt_aa
+        .iter()
+        .map(|&a| alphabet[usize::from(a)])
+        .collect();
+    let single_de = score_single_mutant_delta_e(&out, &fix.wt_aa);
+    let e_wt = brute_force_potts_energy(&out, &fix.wt_aa);
+
+    // (a) Single-site deletion equals `log_sigmoid(del_i) + mean_a(DeltaE(i, a))` under zero-sum gauge
+    //     AND equals `log_sigmoid(del_i) + E(gap_at_i) - E(wt)`.
+    for pos in 0..fix.seq_len {
+        let mut del_ascii = Vec::with_capacity(fix.seq_len - 1);
+        del_ascii.extend_from_slice(&wt_ascii[..pos]);
+        del_ascii.extend_from_slice(&wt_ascii[pos + 1..]);
+        let got = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &del_ascii);
+
+        let mean_de: f64 = single_de[pos].iter().map(|&v| f64::from(v)).sum::<f64>() / 20.0_f64;
+        let expected_gauge = log_sigmoid_f64(f64::from(out.indel_logits[pos][0])) + mean_de;
+        assert!(
+            (got - expected_gauge).abs() < 1e-4,
+            "single-site del gauge mismatch at pos={pos}: got={got}, expected={expected_gauge}"
+        );
+
+        let mut del_state = fix.wt_aa.clone();
+        del_state[pos] = 20;
+        let expected_bf = log_sigmoid_f64(f64::from(out.indel_logits[pos][0]))
+            + (brute_force_potts_energy(&out, &del_state) - e_wt);
+        assert!(
+            (got - expected_bf).abs() < 1e-4,
+            "single-site del brute-force mismatch at pos={pos}: got={got}, expected={expected_bf}"
+        );
+    }
+
+    // (b) 2-site and 3-site contiguous deletions: exact match against brute-force 21-state Potts
+    //     Hamiltonian, explicitly asserting non-zero internal-pair coupling so double-counting fails.
+    for (del_s, del_e) in [(4usize, 6usize), (7usize, 10usize), (0usize, 3usize)] {
+        let mut del_ascii = Vec::with_capacity(fix.seq_len - (del_e - del_s));
+        del_ascii.extend_from_slice(&wt_ascii[..del_s]);
+        del_ascii.extend_from_slice(&wt_ascii[del_e..]);
+        let got = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &del_ascii);
+
+        let mut del_state = fix.wt_aa.clone();
+        let mut del_ll = 0.0_f64;
+        let mut internal_j_abs = 0.0_f64;
+        let k = out.k_neighbors;
+        for i in del_s..del_e {
+            del_state[i] = 20;
+            del_ll += log_sigmoid_f64(f64::from(out.indel_logits[i][0]));
+            let wi = usize::from(fix.wt_aa[i]);
+            for s in 0..k {
+                let e = i * k + s;
+                if !out.graph.edge_mask[e] {
+                    continue;
+                }
+                let j = out.graph.nbr_idx[e] as usize;
+                if j >= del_s && j < del_e {
+                    let wj = usize::from(fix.wt_aa[j]);
+                    internal_j_abs += f64::from(out.j_ij[e * 400 + wi * 20 + wj]).abs();
+                }
+            }
+        }
+        assert!(
+            internal_j_abs > 1e-5,
+            "test span [{del_s}..{del_e}) must have non-zero internal J_ij couplings"
+        );
+        let expected_bf = del_ll + (brute_force_potts_energy(&out, &del_state) - e_wt);
+        assert!(
+            (got - expected_bf).abs() < 1e-4,
+            "multi-site del [{del_s}..{del_e}) mismatch: got={got}, expected={expected_bf}"
+        );
+    }
+}
+
+#[test]
+fn potts_indel_insertion_bounds_delins_noncanonical_and_sub_equivalence() {
+    let fix = SyntheticProteinFixture::new(24);
+    let buf = build_synthetic_pvvep_buf(1, 64, 1, 16, 2026);
+    let view = buf.as_view().expect("valid synthetic PVVEP01 view");
+    let mut sc = PvvepScratch::new();
+    let out = infer_pvvep(
+        &view,
+        &fix.as_input(PvvepModalityRegime::Dual3dMsa),
+        &mut sc,
+    )
+    .expect("inference succeeds");
+
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let wt_ascii: Vec<u8> = fix
+        .wt_aa
+        .iter()
+        .map(|&a| alphabet[usize::from(a)])
+        .collect();
+    let single_de = score_single_mutant_delta_e(&out, &fix.wt_aa);
+
+    // (c) N-term (prefix==0), internal, and C-term (prefix==L) insertion bounds safety & exact formula.
+    let e_site = |pos: usize| -> f64 {
+        -(single_de[pos].iter().map(|&v| f64::from(v)).sum::<f64>() / 20.0_f64)
+    };
+    let mut nterm_ins = vec![b'G'];
+    nterm_ins.extend_from_slice(&wt_ascii);
+    let got_nterm = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &nterm_ins);
+    let exp_nterm = log_sigmoid_f64(f64::from(out.indel_logits[0][1])) - e_site(0);
+    assert!(
+        (got_nterm - exp_nterm).abs() < 1e-4,
+        "N-term ins mismatch: got={got_nterm}, expected={exp_nterm}"
+    );
+
+    let mut cterm_ins = wt_ascii.clone();
+    cterm_ins.extend_from_slice(b"GG");
+    let got_cterm = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &cterm_ins);
+    let last = fix.seq_len - 1;
+    let exp_cterm = (log_sigmoid_f64(f64::from(out.indel_logits[last][1])) - e_site(last)) * 1.5;
+    assert!(
+        (got_cterm - exp_cterm).abs() < 1e-4,
+        "C-term 2aa ins mismatch: got={got_cterm}, expected={exp_cterm}"
+    );
+
+    let mut mid_ins = Vec::with_capacity(fix.seq_len + 3);
+    mid_ins.extend_from_slice(&wt_ascii[..10]);
+    mid_ins.extend_from_slice(b"AAA");
+    mid_ins.extend_from_slice(&wt_ascii[10..]);
+    let got_mid = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &mid_ins);
+    let e_junc_mid = f64::midpoint(e_site(9), e_site(10));
+    let exp_mid = (log_sigmoid_f64(f64::from(out.indel_logits[9][1])) - e_junc_mid) * 2.0;
+    assert!(
+        (got_mid - exp_mid).abs() < 1e-4,
+        "internal 3aa ins mismatch: got={got_mid}, expected={exp_mid}"
+    );
+
+    // Complex delins (del_len=2, ins_len=1 at prefix=5): sum of deletion Hamiltonian + insertion term.
+    let mut delins = Vec::with_capacity(fix.seq_len - 1);
+    delins.extend_from_slice(&wt_ascii[..5]);
+    delins.push(b'W');
+    delins.extend_from_slice(&wt_ascii[7..]);
+    let got_delins = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &delins);
+    let mut del_only = Vec::with_capacity(fix.seq_len - 2);
+    del_only.extend_from_slice(&wt_ascii[..5]);
+    del_only.extend_from_slice(&wt_ascii[7..]);
+    let exp_del_part = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &del_only);
+    let exp_ins_part =
+        log_sigmoid_f64(f64::from(out.indel_logits[4][1])) - f64::midpoint(e_site(4), e_site(5));
+    assert!(
+        (got_delins - (exp_del_part + exp_ins_part)).abs() < 1e-5,
+        "complex delins mismatch: got={got_delins}, expected={}",
+        exp_del_part + exp_ins_part
+    );
+
+    // (d) Non-canonical WT byte safety (`wt_aa >= 20`) and mismatched-length guard.
+    let mut noncanon_wt = fix.wt_aa.clone();
+    noncanon_wt[5] = 20;
+    noncanon_wt[6] = 255;
+    let noncanon_sde = score_single_mutant_delta_e(&out, &noncanon_wt);
+    let mut del_nc = Vec::with_capacity(fix.seq_len - 2);
+    del_nc.extend_from_slice(&wt_ascii[..5]);
+    del_nc.extend_from_slice(&wt_ascii[7..]);
+    let got_nc = score_indel_edit(&out, &noncanon_wt, &noncanon_sde, &wt_ascii, &del_nc);
+    let exp_nc = log_sigmoid_f64(f64::from(out.indel_logits[5][0]))
+        + log_sigmoid_f64(f64::from(out.indel_logits[6][0]));
+    assert!(
+        got_nc.is_finite() && (got_nc - exp_nc).abs() < 1e-6,
+        "non-canonical WT deletion must contribute 0.0 Potts site/pair energy: got={got_nc}, exp={exp_nc}"
+    );
+    assert_eq!(
+        score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii[..5], &wt_ascii[..4]),
+        0.0
+    );
+
+    // (e) Exact substitution equivalence (multi-site equal-length edit).
+    let mut sub2 = wt_ascii.clone();
+    sub2[2] = alphabet[(usize::from(fix.wt_aa[2]) + 1) % 20];
+    sub2[3] = alphabet[(usize::from(fix.wt_aa[3]) + 2) % 20];
+    let got_sub2 = score_indel_edit(&out, &fix.wt_aa, &single_de, &wt_ascii, &sub2);
+    let exp_sub2 = score_multi_mutant_delta_e(
+        &out,
+        &fix.wt_aa,
+        &single_de,
+        &[(2, (fix.wt_aa[2] + 1) % 20), (3, (fix.wt_aa[3] + 2) % 20)],
+    );
+    assert_eq!(got_sub2, exp_sub2);
+}
+
+#[test]
 fn fail_closed_validation_rejects_corrupted_headers_payloads_and_seq_bounds() {
     let valid = build_synthetic_pvvep_buf(1, 32, 1, 8, 99);
     assert!(valid.validate().is_ok());

@@ -12,11 +12,15 @@ use super::backbone::{ResolvedBackbone, load_standalone_pdb_backbone};
 use super::{
     DmsScoreConfig, DmsScoringMode, DmsVaultBundle, ManifestEntry, resolve_existing_file,
     resolve_p3d_backbone_with_excised_slicing, search_best_pfam_fallback_cluster,
-    slice_resolved_backbone_span,
+    search_curated_pfam_domain_cluster, select_primary_vault_cluster, slice_resolved_backbone_span,
+    stage_vault_sequence_pool,
 };
-use crate::p3d_join::P3dJoinIndex;
-use crate::reader::VaultSearchExt;
 use crate::reader::conservation::compute_ekeberg_weights_and_neff;
+use crate::reader::epistasis_pool::{
+    EpistasisPoolPass2Policy, ExcisedHostSearchPolicy, POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR,
+    POOLED_EPISTASIS_MAX_QUERY_LEN, PooledEpistasisParams, StagedSequenceMsaView,
+    StagedSequencePool, excised_domain_host_bounds, stage_pooled_sequence_msa_with_env_vaults,
+};
 use core::ops::ControlFlow;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{PerResidue3dQuality, compute_hse_up_down_counts};
@@ -34,19 +38,17 @@ use pvault_core::biophysics::pvvep::{
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::epistasis::{
     FLAT_MSA_GAP_BYTE, MI_COVERAGE_DAMPING_KAPPA, MIN_EPISTASIS_SEQ_SEP, MIN_GEMME_SAMPLED_ROWS,
-    SampledRowBitmask, compute_gemme_epistasis_from_flat_msa,
+    PottsSolvePolicy, SampledRowBitmask, compute_gemme_epistasis_from_flat_msa,
 };
 use pvault_core::types::{
-    CentroidCol, ClusterId, ClusterMemberRole, Construct, ConstructPos0, FrameProjection,
-    P3dChainId, RawClusterMeta, Residue, SecondaryStructure, SeqHash64, SeqId, State3Di, SubRank,
-    canonicalize_polymer_gap_runs,
+    CentroidCol, Construct, ConstructPos0, FrameProjection, P3dChainId, RawClusterMeta, Residue,
+    SecondaryStructure, SeqHash64, SeqId, State3Di, SubRank, canonicalize_polymer_gap_runs,
 };
-use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
+use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::format::{CrossTableJoinKey, ResolvedP3dChain};
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
-use std::num::NonZeroU32;
 use std::path::Path;
 
 /// Maximum aligned rows materialized for Full-tier `PVVEP01` phylogenetic MSA summarization
@@ -62,8 +64,21 @@ pub const VEP_TOP_K_APCMI: usize = 32;
 /// Primary-cluster `N_eff` threshold below which `Pfam-A` supplements primary MSA rows.
 pub const VEP_PFAM_FALLBACK_NEFF_THRESHOLD: f32 = 5.0;
 
-/// Minimum direct cluster size before attempting SWAR homolog search fallback.
-const MIN_DIRECT_CLUSTER_MEMBERS: u32 = 5;
+/// Explicit 2-variant policy controlling whether anchor row `0` participates in close-homolog
+/// `shell 0` (`identity > 0.70`) profile aggregation (`INV-V12-RUST-SHELL0-NO-ANCHOR-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Shell0AnchorPolicy {
+    /// Live inference policy: strictly aggregates non-anchor homolog rows (`r >= 1`) into
+    /// `shell 0`, populated iff `rows.len() >= 1` and `shell_neff > 0.0`. Prevents narrow
+    /// close-homolog alignments from emitting a synthetic 100% wild-type spike from row `0`.
+    ExcludeAnchor = 0,
+    /// Legacy `PVVSHD01` shard compatibility policy: includes anchor row `0` in `shell 0`
+    /// and requires `rows.len() >= 2` (`anchor + >= 1` close homolog).
+    IncludeAnchorForLegacyShards = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<Shell0AnchorPolicy>>() == 1);
 
 /// Reusable per-worker bounded APC-MI bitmask scratch (`<= 640 KiB` per worker).
 #[derive(Default)]
@@ -79,11 +94,6 @@ pub struct BitmaskMiScratch {
 pub struct VepPhyloMsaScratch {
     flat_msa: Vec<u8>,
     flat_ins: Vec<u8>,
-    row_identities: Vec<f32>,
-    col_buf: Vec<u8>,
-    ins_buf: Vec<u8>,
-    proj_buf: Vec<u8>,
-    proj_ins_buf: Vec<u8>,
     tier_msa: Vec<u8>,
     tier_ins: Vec<u8>,
     tier_identities: Vec<f32>,
@@ -955,9 +965,12 @@ fn summarize_full_tier_shells(
     identities: &[f32],
     weights: &[f32],
     n_rows: usize,
+    anchor_policy: Shell0AnchorPolicy,
 ) -> ([f32; NUM_PHYLO_SHELLS], [Option<Vec<u8>>; NUM_PHYLO_SHELLS]) {
     let mut shell_rows: [Vec<usize>; NUM_PHYLO_SHELLS] = [Vec::new(), Vec::new(), Vec::new()];
-    shell_rows[0].push(0);
+    if anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
+        shell_rows[0].push(0);
+    }
     for (r, &id) in identities.iter().enumerate().take(n_rows).skip(1) {
         if id > 0.70 {
             shell_rows[0].push(r);
@@ -972,11 +985,12 @@ fn summarize_full_tier_shells(
     let mut shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS] = [None, None, None];
 
     for (s_idx, rows) in shell_rows.iter().enumerate() {
-        let populated = if s_idx == 0 {
-            rows.len() >= 2
-        } else {
-            !rows.is_empty()
-        };
+        let populated =
+            if s_idx == 0 && anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
+                rows.len() >= 2
+            } else {
+                !rows.is_empty()
+            };
         if !populated {
             continue;
         }
@@ -984,6 +998,9 @@ fn summarize_full_tier_shells(
             .iter()
             .map(|&r| f64::from(weights.get(r).copied().unwrap_or(0.0).max(0.0)))
             .sum();
+        if !(shell_neff.is_finite() && shell_neff > 0.0) {
+            continue;
+        }
         #[expect(
             clippy::cast_possible_truncation,
             reason = "log1p(shell_neff) for <= 512 rows is strictly in [0.0, 6.3]"
@@ -1126,7 +1143,8 @@ fn summarize_full_tier_scalars_and_col_mask(
 }
 
 /// Summarizes an already-aligned homolog pool (`n_rows × anchor.len()`, Row 0 = anchor) into the
-/// exact Full-tier [`OwnedPvvepPhyloMsa`] payload matching `PVVSHD01` training shards bit-for-bit.
+/// exact Full-tier [`OwnedPvvepPhyloMsa`] payload under `anchor_policy`
+/// (`INV-V12-RUST-SHELL0-NO-ANCHOR-1`).
 #[must_use]
 pub fn summarize_full_tier_phylo_msa(
     anchor: &[Residue],
@@ -1134,6 +1152,7 @@ pub fn summarize_full_tier_phylo_msa(
     flat_ins: &[u8],
     n_rows: usize,
     seq_hash64: u64,
+    anchor_policy: Shell0AnchorPolicy,
     scratch: &mut VepPhyloMsaScratch,
 ) -> Option<OwnedPvvepPhyloMsa> {
     let l_cols = anchor.len();
@@ -1176,6 +1195,7 @@ pub fn summarize_full_tier_phylo_msa(
         &scratch.tier_identities,
         &ekeberg.weights,
         take_rows,
+        anchor_policy,
     );
     let (tier_scalars, has_msa_col) = summarize_full_tier_scalars_and_col_mask(
         anchor,
@@ -1353,6 +1373,7 @@ pub(super) fn extract_standalone_a2m_phylo_msa_for_vep(
         &flat_ins,
         take_rows,
         seq_hash64,
+        Shell0AnchorPolicy::ExcludeAnchor,
         scratch,
     )?;
 
@@ -1360,350 +1381,556 @@ pub(super) fn extract_standalone_a2m_phylo_msa_for_vep(
     Some(embed_partial_span_phylo_msa(sub, embed_start, target_len))
 }
 
-struct VaultClusterDecodeCtx<'a, S: VaultStorage> {
-    reader: &'a VaultReader<S>,
-    cluster_id: ClusterId,
-    meta: &'a RawClusterMeta,
-    centroid_residues: &'a [Residue],
-    entropy_bins: &'a [pvault_core::types::EntropyBin],
-    centroid_u8: &'a [u8],
-    block_bytes: &'a [u8],
-    c_to_q: &'a [u16],
-    anchor_row_len: usize,
-}
-
-fn decode_and_push_vault_member<S: VaultStorage>(
-    dctx: &VaultClusterDecodeCtx<'_, S>,
-    raw_id: u32,
+/// Uniformly stride-samples `<= MAX_VEP_POOL_ROWS` rows (always preserving row `0` anchor) from a
+/// read-only [`StagedSequenceMsaView`] into `scratch`'s contiguous flat 1D `flat_msa` and
+/// `flat_ins` buffers, decoding real per-row CSR insertion open flags (`row_ins_offsets` /
+/// `row_ins_events`) into `flat_ins[out_row * seq_len + col] = 1`
+/// (`INV-V12-RUST-MODEB-POOLER-1`).
+///
+/// Returns the number of materialized rows (`0` if `view` is empty, anchor-only, or malformed).
+#[must_use]
+pub fn copy_staged_msa_view_into_scratch(
+    view: &StagedSequenceMsaView<'_>,
     scratch: &mut VepPhyloMsaScratch,
-) {
-    let c_len = dctx.centroid_residues.len();
-    let Some(seq_id) = SeqId::new(raw_id) else {
-        return;
+) -> usize {
+    let l_cols = view.seq_len;
+    let total_rows = view.n_rows;
+    let Some(expected_cells) = total_rows.checked_mul(l_cols) else {
+        return 0;
     };
-    let view = dctx.reader.index_view();
-    let Some((entry, role)) = view.resolve_cluster_member(dctx.cluster_id, dctx.meta, seq_id)
-    else {
-        return;
-    };
-    let ok = match role {
-        ClusterMemberRole::Centroid => {
-            scratch.col_buf[..c_len].copy_from_slice(dctx.centroid_u8);
-            scratch.ins_buf[..c_len].fill(0);
-            true
-        }
-        ClusterMemberRole::DeltaRecord { .. } => {
-            if let Some(rec) = role.slice_from_block(dctx.block_bytes) {
-                let ctx = DeltaDecodeContext {
-                    tables: &view.header().global_rans_cdfs,
-                    luts: dctx.reader.decode_luts(),
-                    centroid: dctx.centroid_residues,
-                    col_entropy_bins: dctx.entropy_bins,
-                    pct_id_to_centroid: entry.pct_id_to_centroid,
-                };
-                decode_delta_record_cols_and_ins(
-                    &ctx,
-                    rec,
-                    &mut scratch.col_buf,
-                    &mut scratch.ins_buf,
-                )
-                .is_ok()
-            } else {
-                false
-            }
-        }
-    };
-    if !ok {
-        return;
-    }
-
-    let anchor_row_len = dctx.anchor_row_len;
-    scratch.proj_buf[..anchor_row_len].fill(FLAT_MSA_GAP_BYTE);
-    scratch.proj_ins_buf[..anchor_row_len].fill(0);
-    let mut has_canonical = false;
-    for (c_col, &q_col) in dctx.c_to_q.iter().enumerate().take(c_len) {
-        if q_col == u16::MAX {
-            continue;
-        }
-        let qi = usize::from(q_col);
-        let aa = scratch.col_buf[c_col];
-        if aa < 20 {
-            scratch.proj_buf[qi] = aa;
-            has_canonical = true;
-        }
-        if scratch.ins_buf[c_col] != 0 {
-            scratch.proj_ins_buf[qi] = 1;
-        }
-    }
-    if !has_canonical {
-        return;
-    }
-
-    let id = compute_row_identity_to_anchor(
-        &scratch.flat_msa[..anchor_row_len],
-        &scratch.proj_buf[..anchor_row_len],
-    );
-    scratch
-        .flat_msa
-        .extend_from_slice(&scratch.proj_buf[..anchor_row_len]);
-    scratch
-        .flat_ins
-        .extend_from_slice(&scratch.proj_ins_buf[..anchor_row_len]);
-    scratch.row_identities.push(id);
-}
-
-fn append_vault_cluster_rows<S: VaultStorage>(
-    reader: &VaultReader<S>,
-    anchor: &[Residue],
-    cluster_id: ClusterId,
-    skip_seq_id: Option<SeqId>,
-    quota: usize,
-    scratch: &mut VepPhyloMsaScratch,
-) {
-    if quota == 0 || scratch.row_identities.len() >= MAX_VEP_POOL_ROWS {
-        return;
-    }
-    let view = reader.index_view();
-    let Some(meta) = view.cluster_meta(cluster_id) else {
-        return;
-    };
-    let Ok(profile) = reader.unpack_centroid_profile(cluster_id) else {
-        return;
-    };
-    let c_len = profile.residues.len();
-    if c_len == 0 {
-        return;
-    }
-    let c_to_q = build_centroid_to_anchor_map(anchor, &profile.residues);
-    let sampled_ids = stride_sample_member_ids(&meta, skip_seq_id, quota);
-    if sampled_ids.is_empty() {
-        return;
-    }
-    let block_bytes = if meta.member_count > 1 {
-        let Some(extent) = meta.delta_extent() else {
-            return;
-        };
-        let Ok(bytes) = reader.storage().fetch_extent(extent) else {
-            return;
-        };
-        bytes
-    } else {
-        bytes::Bytes::new()
-    };
-
-    let centroid_u8 = pvault_core::simd::residue_slice_as_u8(&profile.residues);
-    scratch.col_buf.resize(c_len, CENTROID_GAP_BYTE);
-    scratch.ins_buf.resize(c_len, 0);
-    scratch.proj_buf.resize(anchor.len(), FLAT_MSA_GAP_BYTE);
-    scratch.proj_ins_buf.resize(anchor.len(), 0);
-    let dctx = VaultClusterDecodeCtx {
-        reader,
-        cluster_id,
-        meta: &meta,
-        centroid_residues: &profile.residues,
-        entropy_bins: &profile.entropy_bins,
-        centroid_u8,
-        block_bytes: &block_bytes,
-        c_to_q: &c_to_q,
-        anchor_row_len: anchor.len(),
-    };
-    for raw_id in sampled_ids {
-        if scratch.row_identities.len() >= MAX_VEP_POOL_ROWS {
-            break;
-        }
-        decode_and_push_vault_member(&dctx, raw_id, scratch);
-    }
-}
-
-fn resolve_vault_cluster_for_vep(
-    vault: &VaultReader<LocalMmapStorage>,
-    p3d_join: Option<&P3dJoinIndex>,
-    anchor_seq: &[Residue],
-    uniprot_id: Option<&str>,
-    anchor_cid: Option<P3dChainId>,
-) -> (Option<SeqId>, Option<ClusterId>) {
-    let view = vault.index_view();
-    let cluster_members =
-        |cid: ClusterId| -> u32 { vault.cluster_meta(cid).map_or(0, |m| m.member_count) };
-    let mut direct: Option<(Option<SeqId>, ClusterId)> = None;
-
-    if let Some(cid) = anchor_cid
-        && let Some(sid) = p3d_join.and_then(|j| j.seq_id_for_chain(cid))
-        && let Some(ucid) = view.cluster_id_for_seq(sid)
+    if l_cols == 0
+        || total_rows <= 1
+        || view.flat_msa.len() < expected_cells
+        || view.row_ins_offsets.len() <= total_rows
     {
-        direct = Some((Some(sid), ucid));
+        return 0;
     }
 
-    if direct.is_none()
-        && let Some(ac) = uniprot_id
-    {
-        if let Some(sid) = vault.metadata().lookup_accession(ac)
-            && let Some(ucid) = view.cluster_id_for_seq(sid)
-        {
-            direct = Some((Some(sid), ucid));
-        } else if let Some(lim) = NonZeroU32::new(8) {
-            for (sid, _) in vault.metadata().lookup_accession_stem(ac, lim) {
-                if let Some(ucid) = view.cluster_id_for_seq(sid) {
-                    direct = Some((Some(sid), ucid));
-                    break;
+    let take_rows = total_rows.min(MAX_VEP_POOL_ROWS);
+    let out_cells = take_rows * l_cols;
+    scratch.flat_msa.clear();
+    scratch.flat_ins.clear();
+    scratch.flat_msa.reserve(out_cells);
+    scratch.flat_ins.resize(out_cells, 0);
+
+    let avail_homologs = total_rows - 1;
+    let take_homologs = take_rows - 1;
+    for out_r in 0..take_rows {
+        let src_r = if out_r == 0 {
+            0
+        } else if avail_homologs <= take_homologs {
+            out_r
+        } else {
+            1 + ((out_r - 1) * avail_homologs) / take_homologs
+        };
+        let src_off = src_r * l_cols;
+        scratch
+            .flat_msa
+            .extend_from_slice(&view.flat_msa[src_off..src_off + l_cols]);
+
+        let ins_start = view.row_ins_offsets[src_r] as usize;
+        let ins_end = (view.row_ins_offsets[src_r + 1] as usize).min(view.row_ins_events.len());
+        if ins_start < ins_end {
+            let dst_base = out_r * l_cols;
+            for &(col_u16, ins_len) in &view.row_ins_events[ins_start..ins_end] {
+                let col = usize::from(col_u16);
+                if ins_len > 0 && col < l_cols {
+                    scratch.flat_ins[dst_base + col] = 1;
                 }
             }
         }
     }
 
-    if let Some((sid, cid)) = direct
-        && cluster_members(cid) >= MIN_DIRECT_CLUSTER_MEMBERS
-    {
-        return (sid, Some(cid));
-    }
+    take_rows
+}
 
-    if let Some(best) = vault
-        .search_homologous_clusters(anchor_seq, 30, None)
-        .into_iter()
-        .max_by_key(|h| h.alignment_score)
-    {
-        let best_members = cluster_members(best.cluster_id);
-        let direct_members = direct.map_or(0, |(_, c)| cluster_members(c));
-        if best_members > direct_members {
-            return (None, Some(best.cluster_id));
-        }
-    }
-
-    match direct {
-        Some((sid, cid)) => (sid, Some(cid)),
-        None => (None, None),
+#[inline]
+fn vep_pool_params(
+    primary_cluster_id: Option<pvault_core::types::ClusterId>,
+    excised_host_policy: ExcisedHostSearchPolicy,
+) -> PooledEpistasisParams<'static> {
+    PooledEpistasisParams {
+        primary_cluster_id,
+        potts_policy: PottsSolvePolicy::Skip,
+        excised_host_policy,
+        ..PooledEpistasisParams::default()
     }
 }
 
-fn try_append_primary_or_fallback_vault(
-    vault: &VaultReader<LocalMmapStorage>,
-    p3d_join: Option<&P3dJoinIndex>,
+fn stage_and_copy_best_vault_pool_into_scratch(
     anchor: &[Residue],
-    uniprot_id: Option<&str>,
-    anchor_cid: Option<P3dChainId>,
+    vaults: &DmsVaultBundle,
     scratch: &mut VepPhyloMsaScratch,
-) -> (bool, u32) {
-    let (skip_sid, cid_opt) =
-        resolve_vault_cluster_for_vep(vault, p3d_join, anchor, uniprot_id, anchor_cid);
-    let Some(cid) = cid_opt else {
-        return (false, 0);
+) -> usize {
+    let is_excised_query = excised_domain_host_bounds(anchor.len()).is_some();
+    let selected = select_primary_vault_cluster(vaults, anchor, is_excised_query);
+    let env_arr: [&VaultReader<LocalMmapStorage>; 1];
+    let env_slice: &[&VaultReader<LocalMmapStorage>] = match vaults.env_vault.as_deref() {
+        Some(env) => {
+            env_arr = [env];
+            &env_arr
+        }
+        None => &[],
     };
-    let members = vault.cluster_meta(cid).map_or(0, |m| m.member_count);
-    let before = scratch.row_identities.len();
-    append_vault_cluster_rows(
-        vault,
+    let curated_pfam_cid = is_excised_query
+        .then(|| {
+            vaults
+                .pfam_vault
+                .as_deref()
+                .and_then(|pfam| search_curated_pfam_domain_cluster(pfam, anchor))
+        })
+        .flatten();
+    let excised_host_policy = if curated_pfam_cid.is_some() {
+        ExcisedHostSearchPolicy::NativeLengthBoundsOnly
+    } else {
+        ExcisedHostSearchPolicy::ExpandIfShallow
+    };
+
+    let primary_cid = selected.map(|(_, cid)| cid);
+    let base_params = vep_pool_params(primary_cid, excised_host_policy);
+    let fb_params = vep_pool_params(None, excised_host_policy);
+    let exp_params = vep_pool_params(primary_cid, ExcisedHostSearchPolicy::ExpandIfShallow);
+
+    let mut staged = stage_vault_sequence_pool(
+        vaults,
+        env_slice,
         anchor,
-        cid,
-        skip_sid,
-        MAX_VEP_POOL_ROWS.saturating_sub(before),
-        scratch,
+        selected,
+        selected.is_some(),
+        &base_params,
     );
-    (scratch.row_identities.len() > before, members)
+
+    if staged.as_ref().is_none_or(|s| s.msa_view().n_rows <= 1)
+        && let Some(fallback) = vaults.fallback_vault.as_deref()
+        && selected.is_some_and(|(v, _)| !core::ptr::eq(v, fallback))
+        && let Some(fb_staged) =
+            stage_pooled_sequence_msa_with_env_vaults(fallback, env_slice, anchor, &fb_params)
+        && fb_staged.msa_view().n_rows > 1
+    {
+        staged = Some(fb_staged);
+    }
+
+    let mut seq_neff = staged
+        .as_ref()
+        .filter(|s| s.msa_view().n_rows > 1)
+        .map_or(0.0, StagedSequencePool::seq_neff);
+
+    let pfam_cid = (seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR)
+        .then(|| {
+            vaults.pfam_vault.as_deref().and_then(|pfam| {
+                curated_pfam_cid.or_else(|| search_best_pfam_fallback_cluster(pfam, anchor))
+            })
+        })
+        .flatten();
+    let pfam_params = PooledEpistasisParams {
+        primary_cluster_id: pfam_cid,
+        max_clusters: 1,
+        max_seqs_per_cluster: MAX_VEP_POOL_ROWS - 1,
+        potts_policy: PottsSolvePolicy::Skip,
+        pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+        ..PooledEpistasisParams::default()
+    };
+    if let (Some(pfam), Some(_)) = (vaults.pfam_vault.as_deref(), pfam_cid)
+        && let Some(pfam_staged) =
+            stage_pooled_sequence_msa_with_env_vaults(pfam, &[], anchor, &pfam_params)
+        && pfam_staged.msa_view().n_rows > 1
+        && pfam_staged.seq_neff() > seq_neff
+    {
+        seq_neff = pfam_staged.seq_neff();
+        staged = Some(pfam_staged);
+    }
+
+    if curated_pfam_cid.is_some()
+        && seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
+        && let Some(staged_exp) = stage_vault_sequence_pool(
+            vaults,
+            env_slice,
+            anchor,
+            selected,
+            selected.is_some(),
+            &exp_params,
+        )
+        && staged_exp.msa_view().n_rows > 1
+        && staged_exp.seq_neff() > seq_neff
+    {
+        staged = Some(staged_exp);
+    }
+
+    staged.map_or(0, |pool| {
+        let msa_view = pool.msa_view();
+        copy_staged_msa_view_into_scratch(&msa_view, scratch)
+    })
 }
 
-/// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] live from attached `.pvault`s (`primary_vault` ->
-/// `fallback_vault` -> `pfam_vault` fallback when absent or `primary_neff < 5.0`), matching
-/// `PVVSHD01` training shard extraction bit-for-bit without requiring `tax.pvtax`.
+/// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] live from attached `.pvault`s via `dms_scoring`'s
+/// canonical sequence-only multi-cluster pooler (`primary_vault`, `fallback_vault`, `env_vault`,
+/// and curated/fallback `pfam_vault` on shallow/excised queries), preserving real CSR insertion
+/// events and excluding anchor row `0` from `shell 0` (`INV-V12-RUST-MODEB-POOLER-1`,
+/// `INV-V12-RUST-SHELL0-NO-ANCHOR-1`).
+///
+/// Strictly opens zero `.p3d` files, executes zero `State3Di` augmentation, and requires zero
+/// `tax.pvtax` metadata.
 #[must_use]
 pub fn extract_vault_phylo_msa_for_vep(
     anchor: &[Residue],
-    uniprot_id: Option<&str>,
-    anchor_cid: Option<P3dChainId>,
+    _uniprot_id: Option<&str>,
+    _anchor_cid: Option<P3dChainId>,
     vaults: &DmsVaultBundle,
     scratch: &mut VepPhyloMsaScratch,
 ) -> Option<OwnedPvvepPhyloMsa> {
     let l_cols = anchor.len();
-    if l_cols == 0 {
+    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
         return None;
     }
 
-    scratch.flat_msa.clear();
-    scratch.flat_ins.clear();
-    scratch.row_identities.clear();
-    for &r in anchor {
-        let idx = r.as_usize();
-        scratch.flat_msa.push(if idx < 20 {
-            u8::try_from(idx).unwrap_or(FLAT_MSA_GAP_BYTE)
-        } else {
-            FLAT_MSA_GAP_BYTE
-        });
-    }
-    scratch.flat_ins.resize(l_cols, 0);
-    scratch.row_identities.push(1.0);
-
-    let (got_primary, mut primary_cluster_members) =
-        if let Some(primary) = vaults.primary_vault.as_deref() {
-            try_append_primary_or_fallback_vault(
-                primary,
-                vaults.primary_p3d_join.as_deref(),
-                anchor,
-                uniprot_id,
-                anchor_cid,
-                scratch,
-            )
-        } else {
-            (false, 0)
-        };
-
-    if !got_primary && let Some(fallback) = vaults.fallback_vault.as_deref() {
-        let (_, members) = try_append_primary_or_fallback_vault(
-            fallback,
-            vaults.fallback_p3d_join.as_deref(),
-            anchor,
-            uniprot_id,
-            anchor_cid,
-            scratch,
-        );
-        primary_cluster_members = members;
-    }
-
-    let primary_neff = if scratch.row_identities.len() <= 1 {
-        1.0
-    } else {
-        compute_ekeberg_weights_and_neff(&scratch.flat_msa, scratch.row_identities.len(), l_cols)
-            .neff
-    };
-
-    if primary_neff < VEP_PFAM_FALLBACK_NEFF_THRESHOLD
-        && scratch.row_identities.len() < MAX_VEP_POOL_ROWS
-        && let Some(pfam) = vaults.pfam_vault.as_deref()
-    {
-        let pfam_cid = anchor_cid
-            .and_then(|cid| {
-                vaults
-                    .pfam_p3d_join
-                    .as_deref()
-                    .and_then(|j| j.seq_id_for_chain(cid))
-            })
-            .and_then(|sid| pfam.index_view().cluster_id_for_seq(sid))
-            .or_else(|| {
-                (primary_cluster_members < MIN_DIRECT_CLUSTER_MEMBERS || anchor_cid.is_none())
-                    .then(|| search_best_pfam_fallback_cluster(pfam, anchor))
-                    .flatten()
-            });
-        if let Some(pcid) = pfam_cid {
-            let before = scratch.row_identities.len();
-            append_vault_cluster_rows(
-                pfam,
-                anchor,
-                pcid,
-                None,
-                MAX_VEP_POOL_ROWS.saturating_sub(before),
-                scratch,
-            );
-        }
-    }
-
-    let n_rows = scratch.row_identities.len();
+    let n_rows = stage_and_copy_best_vault_pool_into_scratch(anchor, vaults, scratch);
     if n_rows <= 1 {
         return None;
     }
+
     let seq_hash64 = SeqHash64::compute(anchor).get();
     let flat_msa = core::mem::take(&mut scratch.flat_msa);
     let flat_ins = core::mem::take(&mut scratch.flat_ins);
-    let res =
-        summarize_full_tier_phylo_msa(anchor, &flat_msa, &flat_ins, n_rows, seq_hash64, scratch);
+    let res = summarize_full_tier_phylo_msa(
+        anchor,
+        &flat_msa,
+        &flat_ins,
+        n_rows,
+        seq_hash64,
+        Shell0AnchorPolicy::ExcludeAnchor,
+        scratch,
+    );
     scratch.flat_msa = flat_msa;
     scratch.flat_ins = flat_ins;
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    fn residues_from_ascii(seq: &str) -> Vec<Residue> {
+        seq.bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical residue"))
+            .collect()
+    }
+
+    #[test]
+    fn shell0_anchor_policy_excludes_anchor_row0_at_inference() {
+        let l = 20usize;
+        let anchor: Vec<Residue> = (0..l)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).unwrap_or(0)).expect("aa"))
+            .collect();
+        // Row 0 = anchor (col 0 = A=0).
+        // Rows 1..=3 = close homologs (> 70% id: 18/20 = 90% id) that ALL have C=1 at col 0
+        // and vary at col 1 so Ekeberg weights are non-trivial.
+        let n_rows = 4usize;
+        let mut flat_msa = vec![0u8; n_rows * l];
+        let flat_ins = vec![0u8; n_rows * l];
+        for c in 0..l {
+            flat_msa[c] = anchor[c].as_u8();
+        }
+        for r in 1..n_rows {
+            for c in 0..l {
+                flat_msa[r * l + c] = anchor[c].as_u8();
+            }
+            flat_msa[r * l] = 1; // 'C' at col 0 (different from anchor 'A' = 0)
+            flat_msa[r * l + 1] = u8::try_from((1 + r) % 20).unwrap_or(0);
+        }
+
+        let mut scratch = VepPhyloMsaScratch::new();
+        let excluded = summarize_full_tier_phylo_msa(
+            &anchor,
+            &flat_msa,
+            &flat_ins,
+            n_rows,
+            12345,
+            Shell0AnchorPolicy::ExcludeAnchor,
+            &mut scratch,
+        )
+        .expect("ExcludeAnchor summary");
+        let legacy = summarize_full_tier_phylo_msa(
+            &anchor,
+            &flat_msa,
+            &flat_ins,
+            n_rows,
+            12345,
+            Shell0AnchorPolicy::IncludeAnchorForLegacyShards,
+            &mut scratch,
+        )
+        .expect("IncludeAnchorForLegacyShards summary");
+
+        let prof_ex = excluded.shell_profiles_u8[0]
+            .as_deref()
+            .expect("shell 0 populated by close homologs under ExcludeAnchor");
+        let prof_leg = legacy.shell_profiles_u8[0]
+            .as_deref()
+            .expect("shell 0 populated under IncludeAnchorForLegacyShards");
+
+        // Under ExcludeAnchor, col 0 has 0% weight on anchor 'A' (0) and 100% weight on 'C' (1).
+        assert_eq!(prof_ex[0], 0, "anchor WT 'A' must not leak into shell 0");
+        assert_eq!(
+            prof_ex[1], 255,
+            "homolog 'C' must receive 100% shell 0 weight"
+        );
+        // Under IncludeAnchorForLegacyShards, anchor row 0 injects non-zero weight on 'A'.
+        assert!(
+            prof_leg[0] > 0,
+            "legacy policy includes anchor row 0 in shell 0"
+        );
+        assert!(
+            excluded.shell_log1p_neff[0] < legacy.shell_log1p_neff[0],
+            "shell 0 Neff without anchor ({}) must be strictly less than with anchor ({})",
+            excluded.shell_log1p_neff[0],
+            legacy.shell_log1p_neff[0]
+        );
+
+        // When NO homolog has id > 0.70 (only mid/deep rows), shell 0 MUST be None under ExcludeAnchor.
+        let mut mid_only_msa = vec![0u8; 3 * l];
+        for c in 0..l {
+            mid_only_msa[c] = anchor[c].as_u8();
+            // 50% identity rows (10/20 match) -> shell 1 only
+            mid_only_msa[l + c] = if c < 10 {
+                anchor[c].as_u8()
+            } else {
+                (anchor[c].as_u8() + 1) % 20
+            };
+            mid_only_msa[2 * l + c] = if c < 10 {
+                anchor[c].as_u8()
+            } else {
+                (anchor[c].as_u8() + 2) % 20
+            };
+        }
+        let mid_only = summarize_full_tier_phylo_msa(
+            &anchor,
+            &mid_only_msa,
+            &vec![0u8; 3 * l],
+            3,
+            999,
+            Shell0AnchorPolicy::ExcludeAnchor,
+            &mut scratch,
+        )
+        .expect("mid-only summary");
+        assert!(mid_only.shell_profiles_u8[0].is_none());
+        assert_eq!(mid_only.shell_log1p_neff[0], 0.0);
+        assert!(mid_only.shell_profiles_u8[1].is_some());
+
+        // Zero shell_neff guard: if all shell 0 rows have weight 0.0, shell 0 MUST stay None.
+        let zero_weights = vec![0.0_f32; n_rows];
+        let ids = vec![1.0_f32, 0.9, 0.9, 0.9];
+        let (log_neff, profs) = summarize_full_tier_shells(
+            l,
+            &flat_msa,
+            &ids,
+            &zero_weights,
+            n_rows,
+            Shell0AnchorPolicy::ExcludeAnchor,
+        );
+        assert!(profs[0].is_none());
+        assert_eq!(log_neff[0], 0.0);
+    }
+
+    #[test]
+    fn staged_sequence_msa_view_stride_sampling_decodes_csr_insertions_and_handles_empty() {
+        let l = 16usize;
+        let mut scratch = VepPhyloMsaScratch::new();
+
+        // Empty (n_rows == 0) and anchor-only (n_rows == 1) return 0 cleanly.
+        let empty_view = StagedSequenceMsaView {
+            flat_msa: &[],
+            n_rows: 0,
+            seq_len: l,
+            row_ins_offsets: &[0],
+            row_ins_events: &[],
+        };
+        assert_eq!(
+            copy_staged_msa_view_into_scratch(&empty_view, &mut scratch),
+            0
+        );
+        let anchor_only = StagedSequenceMsaView {
+            flat_msa: &vec![0u8; l],
+            n_rows: 1,
+            seq_len: l,
+            row_ins_offsets: &[0, 0],
+            row_ins_events: &[],
+        };
+        assert_eq!(
+            copy_staged_msa_view_into_scratch(&anchor_only, &mut scratch),
+            0
+        );
+
+        // Oversized pool (n_rows = 700 > MAX_VEP_POOL_ROWS = 512) with per-row CSR insertions:
+        // row 0 anchor has distinctive pattern; every homolog row r >= 1 carries an insertion
+        // at column 5 (len=2) and row-dependent insertion at column 11 when r % 2 == 0, plus
+        // an out-of-bounds col and a zero-length event that must both be ignored safely.
+        let total_rows = 700usize;
+        let mut flat_msa = vec![0u8; total_rows * l];
+        let mut row_ins_offsets = Vec::with_capacity(total_rows + 1);
+        let mut row_ins_events: Vec<(u16, u32)> = Vec::new();
+        row_ins_offsets.push(0);
+
+        for (c, slot) in flat_msa.iter_mut().enumerate().take(l) {
+            *slot = u8::try_from(c % 20).unwrap_or(0);
+        }
+        row_ins_offsets.push(0); // anchor row 0 has no insertions
+
+        for r in 1..total_rows {
+            for c in 0..l {
+                flat_msa[r * l + c] = u8::try_from((c + r) % 20).unwrap_or(0);
+            }
+            row_ins_events.push((5u16, 2u32));
+            if r % 2 == 0 {
+                row_ins_events.push((11u16, 3u32));
+            }
+            row_ins_events.push((7u16, 0u32)); // zero-length: ignored
+            row_ins_events.push((99u16, 4u32)); // out-of-bounds col: ignored
+            row_ins_offsets.push(u32::try_from(row_ins_events.len()).unwrap_or(u32::MAX));
+        }
+
+        let view = StagedSequenceMsaView {
+            flat_msa: &flat_msa,
+            n_rows: total_rows,
+            seq_len: l,
+            row_ins_offsets: &row_ins_offsets,
+            row_ins_events: &row_ins_events,
+        };
+        let n_copied = copy_staged_msa_view_into_scratch(&view, &mut scratch);
+        assert_eq!(n_copied, MAX_VEP_POOL_ROWS);
+        assert_eq!(scratch.flat_msa.len(), MAX_VEP_POOL_ROWS * l);
+        assert_eq!(scratch.flat_ins.len(), MAX_VEP_POOL_ROWS * l);
+        // Row 0 anchor preserved verbatim with zero insertions.
+        assert_eq!(&scratch.flat_msa[..l], &flat_msa[..l]);
+        assert!(scratch.flat_ins[..l].iter().all(|&b| b == 0));
+
+        // Every sampled homolog row MUST have decoded col 5 = 1, col 7 = 0, and exact col 11 parity.
+        let avail = total_rows - 1;
+        let take = MAX_VEP_POOL_ROWS - 1;
+        for out_r in 1..MAX_VEP_POOL_ROWS {
+            let expected_src = 1 + ((out_r - 1) * avail) / take;
+            assert_eq!(
+                &scratch.flat_msa[out_r * l..(out_r + 1) * l],
+                &flat_msa[expected_src * l..(expected_src + 1) * l]
+            );
+            assert_eq!(scratch.flat_ins[out_r * l + 5], 1);
+            assert_eq!(scratch.flat_ins[out_r * l + 7], 0);
+            assert_eq!(
+                scratch.flat_ins[out_r * l + 11],
+                u8::from(expected_src.is_multiple_of(2))
+            );
+        }
+
+        // Summarizing into OwnedPvvepPhyloMsa must propagate decoded insertions into ins_rate (ch 3).
+        let anchor: Vec<Residue> = (0..l)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).unwrap_or(0)).expect("aa"))
+            .collect();
+        let copied_msa = core::mem::take(&mut scratch.flat_msa);
+        let copied_ins = core::mem::take(&mut scratch.flat_ins);
+        let summary = summarize_full_tier_phylo_msa(
+            &anchor,
+            &copied_msa,
+            &copied_ins,
+            n_copied,
+            777,
+            Shell0AnchorPolicy::ExcludeAnchor,
+            &mut scratch,
+        )
+        .expect("summarized strided pool");
+        let ins_rate_col5 = summary.tier_scalars[5 * NUM_TIER_SCALAR_CHANNELS + 3];
+        let ins_rate_col7 = summary.tier_scalars[7 * NUM_TIER_SCALAR_CHANNELS + 3];
+        assert!(
+            ins_rate_col5 > 0.5,
+            "decoded CSR insertions at col 5 must produce high ins_rate, got {ins_rate_col5}"
+        );
+        assert_eq!(
+            ins_rate_col7, 0.0,
+            "zero-length event at col 7 must yield 0.0 ins_rate"
+        );
+    }
+
+    #[test]
+    fn extract_vault_phylo_msa_for_vep_pools_multi_cluster_with_csr_insertions_and_no_p3d() {
+        let base = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH";
+        let slen = base.len();
+        let mut sto = String::new();
+        for c_idx in 0..3usize {
+            let _ = writeln!(sto, "# STOCKHOLM 1.0");
+            let _ = writeln!(sto, "#=GF AC PF9000{c_idx}.1");
+            for m in 0..6usize {
+                let mut seq = base.as_bytes().to_vec();
+                // Diverge each cluster by ~25-35% from anchor (below Ekeberg 80% clustering
+                // threshold) so multi-cluster pooling yields Neff > 2.0.
+                for (pos, byte) in seq.iter_mut().enumerate() {
+                    if c_idx > 0 && (pos + c_idx) % 3 == 0 {
+                        *byte = b"ACDEFGHIKLMNPQRSTVWY"[(pos + c_idx * 7 + m * 3) % 20];
+                    } else if m > 0 && (pos + m) % 11 == 0 {
+                        *byte = b"ACDEFGHIKLMNPQRSTVWY"[(pos + m * 5) % 20];
+                    }
+                }
+                let raw = std::str::from_utf8(&seq).expect("utf8");
+                // Inject real lowercase insertions after match col 19 on homolog rows so CSR
+                // insertion events are encoded into the delta stream and decoded by Mode B.
+                let with_ins = if m >= 1 {
+                    format!("{}gg{}", &raw[..20], &raw[20..])
+                } else {
+                    format!("{}..{}", &raw[..20], &raw[20..])
+                };
+                let _ = writeln!(sto, "M{c_idx}_{m} {with_ins}");
+            }
+            sto.push_str("//\n");
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("modeb_vep.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("ingest stockholm");
+        writer.finish(&vault_path).expect("finish vault");
+
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap"))
+                .expect("open vault"),
+        );
+        let anchor = residues_from_ascii(base);
+        let mut scratch = VepPhyloMsaScratch::new();
+
+        // Empty bundle returns None cleanly.
+        assert!(
+            extract_vault_phylo_msa_for_vep(
+                &anchor,
+                None,
+                None,
+                &DmsVaultBundle::default(),
+                &mut scratch
+            )
+            .is_none()
+        );
+
+        // Mode B extraction with zero `.p3d` attached succeeds, pools multiple clusters,
+        // and preserves real CSR insertions into `ins_rate` (channel 3).
+        let bundle = DmsVaultBundle {
+            primary_vault: Some(reader),
+            ..DmsVaultBundle::default()
+        };
+        let phylo = extract_vault_phylo_msa_for_vep(&anchor, None, None, &bundle, &mut scratch)
+            .expect("Mode B multi-cluster VEP MSA extraction succeeds");
+        assert_eq!(phylo.seq_len, slen);
+        assert!(
+            phylo.n_eff_full > 1.5,
+            "expected multi-cluster pooled Neff > 1.5, got {}",
+            phylo.n_eff_full
+        );
+        let max_ins_rate = (0..slen)
+            .map(|c| phylo.tier_scalars[c * NUM_TIER_SCALAR_CHANNELS + 3])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_ins_rate > 0.1,
+            "Mode B pooler MUST preserve real CSR insertion flags into ins_rate, got max={max_ins_rate}"
+        );
+    }
 }

@@ -35,8 +35,9 @@ pub use epistasis_pool::{
     EpistasisPoolPass2Policy, ExcisedHostSearchPolicy, HostLenBounds,
     POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR, POOLED_EPISTASIS_MAX_QUERY_LEN,
     POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PooledEpistasisResult,
-    PrecomputedPrimarySearchHits, StagedSequencePool, VaultIdentityFingerprint,
-    build_pooled_epistasis_table, build_subfamily_weighted_cluster_epistasis_table,
+    PrecomputedPrimarySearchHits, StagedSequenceMsaView, StagedSequencePool,
+    VaultIdentityFingerprint, build_pooled_epistasis_table,
+    build_subfamily_weighted_cluster_epistasis_table,
     excised_domain_host_bounds, stage_pooled_sequence_msa_with_env_vaults,
 };
 pub(crate) use export::{

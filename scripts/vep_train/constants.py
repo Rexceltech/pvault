@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from enum import IntEnum, IntFlag
+from enum import Enum, IntEnum, IntFlag
 import struct
 import numpy as np
 
@@ -83,6 +83,13 @@ class ModalityRegime(IntEnum):
     DUAL_3D_MSA = 0
     STRUCT_3D_ONLY = 1
     MSA_ONLY = 2
+
+
+class MsaSupervisionPolicy(str, Enum):
+    """Explicit policy controlling which tokens receive deep-MSA KL & indel BCE supervision."""
+
+    ALL_VALID_TOKENS = "all_valid"
+    NO_UNMASKED_FULL_COPY = "no_unmasked_full_copy"
 
 
 def compute_vep_edge_in_dim(

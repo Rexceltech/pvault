@@ -1315,15 +1315,51 @@ pub fn log_sigmoid_f64(x: f64) -> f64 {
     -(neg_x.max(0.0) + (-x.abs()).exp().ln_1p())
 }
 
-/// Native `PVVEP01` indel scorer (`INV-VEP-RUST-INDEL-1`, higher = fitter / more benign).
+/// Computes the exact wild-type Potts site energy
+/// `E_site(i) = h_i(wt_i) + sum_{j in N(i)} J_ij(wt_i, wt_j)` in `f64`.
+/// Non-canonical wild-type bytes (`wt_aa_u8[i] >= 20`) and non-canonical neighbors
+/// (`wt_aa_u8[j] >= 20`) contribute `0.0`.
+#[inline]
+fn wt_site_energy_f64(output: &PvvepPottsOutput, wt_aa_u8: &[u8], i: usize) -> f64 {
+    if i >= output.seq_len {
+        return 0.0;
+    }
+    let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
+    if usize::from(wt_i) >= NUM_AA_CHANNELS {
+        return 0.0;
+    }
+    let wi = usize::from(wt_i);
+    let mut e = f64::from(output.h_i[i][wi]);
+    let k = output.k_neighbors;
+    let row_e = i * k;
+    for s in 0..k {
+        if !output.graph.edge_mask[row_e + s] {
+            continue;
+        }
+        let j = output.graph.nbr_idx[row_e + s] as usize;
+        let wt_j = wt_aa_u8.get(j).copied().unwrap_or(20);
+        if usize::from(wt_j) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        e += f64::from(output.j_ij[(row_e + s) * 400 + wi * 20 + usize::from(wt_j)]);
+    }
+    e
+}
+
+/// Native `PVVEP01` exact zero-sum-gauge 21-state Potts Hamiltonian indel scorer
+/// (`INV-V12-RUST-POTTS-INDEL-1`, higher = fitter / more benign).
 ///
+/// Runs in $O(\text{span\_len} \cdot k)$ time with zero heap allocation on deletion/insertion
+/// paths and `f64` accumulation:
 /// - Exact WT identity (`del_len == 0 && ins_len == 0`) -> `0.0`.
 /// - Equal-length edit (`del_len == ins_len > 0`) -> exact analytic Potts `score_multi_mutant_delta_e`.
-/// - Pure deletion `[s..e)` -> $\sum_{i=s}^{e-1} \log \sigma(\text{del\_logit}_i)$.
-/// - Pure insertion of length $k \ge 1$ at boundary `prefix` ->
-///   $\log \sigma(\text{ins\_logit}_{\text{anchor}}) \cdot (1 + 0.5 (k - 1))$ where `anchor = 0` for
-///   N-terminal (`prefix == 0`), `L - 1` for C-terminal (`prefix >= L`), and `prefix - 1` for internal.
-/// - Unequal-length delins -> sum of deletion span log-likelihood and insertion log-likelihood.
+/// - Pure deletion `D = [del_start..del_end)` ->
+///   `sum_{i in D} log_sigmoid(del_logit[i]) - (sum_{i in D} E_site(i) - 0.5 * sum_{i in D} sum_{j in N(i) & j in D} J_ij(wt_i, wt_j))`.
+/// - Pure insertion of length `m >= 1` at `prefix` ->
+///   `(log_sigmoid(ins_logit[left]) - E_junc) * (1 + 0.5 * (m - 1))`
+///   where `left = prefix.saturating_sub(1).min(L - 1)`, `right = prefix.min(L - 1)`, and
+///   `E_junc = 0.5 * (E_site(left) + E_site(right))`.
+/// - Unequal-length delins -> sum of both terms cleanly.
 #[must_use]
 pub fn score_indel_edit(
     output: &PvvepPottsOutput,
@@ -1379,26 +1415,52 @@ pub fn score_indel_edit(
 
     let mut score = 0.0_f64;
     if del_len > 0 {
-        for logits in output
-            .indel_logits
-            .iter()
-            .take(del_end.min(l))
-            .skip(del_start)
-        {
-            score += log_sigmoid_f64(f64::from(logits[0]));
+        let del_s = del_start.min(l);
+        let del_e = del_end.min(l);
+        let k = output.k_neighbors;
+        let mut del_ll = 0.0_f64;
+        let mut site_e_sum = 0.0_f64;
+        let mut internal_j_sum = 0.0_f64;
+        for i in del_s..del_e {
+            del_ll += log_sigmoid_f64(f64::from(output.indel_logits[i][0]));
+            let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
+            if usize::from(wt_i) >= NUM_AA_CHANNELS {
+                continue;
+            }
+            let wi = usize::from(wt_i);
+            site_e_sum += f64::from(output.h_i[i][wi]);
+            let row_e = i * k;
+            for s in 0..k {
+                if !output.graph.edge_mask[row_e + s] {
+                    continue;
+                }
+                let j = output.graph.nbr_idx[row_e + s] as usize;
+                let wt_j = wt_aa_u8.get(j).copied().unwrap_or(20);
+                if usize::from(wt_j) >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let j_val = f64::from(output.j_ij[(row_e + s) * 400 + wi * 20 + usize::from(wt_j)]);
+                site_e_sum += j_val;
+                if j >= del_s && j < del_e {
+                    internal_j_sum += j_val;
+                }
+            }
         }
+        score += del_ll - (site_e_sum - 0.5_f64 * internal_j_sum);
     }
     if ins_len > 0 {
-        let anchor = if prefix == 0 {
-            0
-        } else if prefix >= l {
-            l - 1
+        let left = prefix.saturating_sub(1).min(l - 1);
+        let right = prefix.min(l - 1);
+        let e_left = wt_site_energy_f64(output, wt_aa_u8, left);
+        let e_right = if right == left {
+            e_left
         } else {
-            prefix - 1
+            wt_site_energy_f64(output, wt_aa_u8, right)
         };
-        let open_ll = log_sigmoid_f64(f64::from(output.indel_logits[anchor][1]));
+        let e_junc = f64::midpoint(e_left, e_right);
+        let open_ll = log_sigmoid_f64(f64::from(output.indel_logits[left][1]));
         let mult = 1.0_f64 + 0.5_f64 * ((ins_len - 1) as f64);
-        score += open_ll * mult;
+        score += (open_ll - e_junc) * mult;
     }
     score
 }

@@ -155,6 +155,14 @@ class ModalityDropoutConfig:
     # Training-only probability of dropping the shallowest MSA identity shell (`shell 0`: id > 70% + anchor row 0),
     # leaving deeper shells (`shell 1`: 40-70%, `shell 2`: <40%) and APC-MI intact (`0.0` = bit-for-bit disabled).
     shallow_shell_drop_prob: float = 0.0
+    # Fraction of `msa_col_mask_prob` allocated to contiguous spans of length 3..=9 (`0.0` = 100% i.i.d.).
+    msa_span_mask_frac: float = 0.0
+    # Training-only symmetric canonical undirected-pair 3D spatial edge dropout (`0.0` = disabled).
+    edge_3d_drop_prob: float = 0.0
+    # Training-only per-residue `dssp_3di` masking to canonical unmodeled sentinel on 3D-active samples (`0.0` = disabled).
+    token_3di_drop_prob: float = 0.0
+    # Training-only synthetic PoET depth-thinning probability when MSA tier `N_eff > 4.0` (`0.0` = disabled).
+    msa_depth_thin_prob: float = 0.0
     coord_noise_min_angstrom: float = 0.02
     coord_noise_max_angstrom: float = 0.30
     tier_probs: tuple[float, float, float] = (0.25, 0.35, 0.40)  # Shallow, Mid, Full
@@ -169,8 +177,15 @@ class ModalityDropoutConfig:
             raise ValueError("Modality dropout probabilities must be >= 0.0")
         if not (0.0 <= self.msa_col_mask_prob < 1.0):
             raise ValueError(f"msa_col_mask_prob must be in [0, 1), got {self.msa_col_mask_prob}")
-        if not (0.0 <= self.shallow_shell_drop_prob <= 1.0):
-            raise ValueError(f"shallow_shell_drop_prob must be in [0, 1], got {self.shallow_shell_drop_prob}")
+        for name, val in (
+            ("shallow_shell_drop_prob", self.shallow_shell_drop_prob),
+            ("msa_span_mask_frac", self.msa_span_mask_frac),
+            ("edge_3d_drop_prob", self.edge_3d_drop_prob),
+            ("token_3di_drop_prob", self.token_3di_drop_prob),
+            ("msa_depth_thin_prob", self.msa_depth_thin_prob),
+        ):
+            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                raise ValueError(f"{name} must be finite in [0, 1], got {val}")
         if self.coord_noise_min_angstrom < 0.0 or self.coord_noise_max_angstrom < self.coord_noise_min_angstrom:
             raise ValueError("Invalid coord noise bounds")
         if len(self.tier_probs) != 3 or not math.isclose(sum(self.tier_probs), 1.0, abs_tol=1.0e-6):
@@ -246,6 +261,10 @@ class CompactSampleRecord:
     aux_cont: np.ndarray  # [L, 4] float32 (rmsf, bfactor_z, deep_del, deep_ins)
     pvtopo_target: np.ndarray  # [L, 13] float32
     phylo_kingdom_rate: np.ndarray  # [L, 2] float32
+    # v1.2 anti-shortcut supervision & target-only conservation metadata (NEVER passed to encoder!)
+    msa_col_masked: np.ndarray  # [L] bool (True iff all 3 shell profiles & all 4 scalars zeroed)
+    is_superres_tier: bool  # True iff sampled input tier is strictly shallower & distinct from FULL
+    deep_t_jet: np.ndarray  # [L] float32 in [0, 1], FULL-tier t_jet (target-only, NEVER in base_node_feat)
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +643,148 @@ def _select_msa_tier(
     return avail[choice]
 
 
+def _sample_msa_col_mask_numpy(
+    crop_len: int,
+    mask_prob: float,
+    span_mask_frac: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Samples per-column MSA mask combining contiguous `3..=9` spans and i.i.d. draws.
+
+    When `span_mask_frac <= 0.0`, performs a single `rng.random(crop_len) < mask_prob`
+    draw for bit-for-bit RNG parity with legacy i.i.d. column masking.
+    """
+    if span_mask_frac <= 0.0:
+        return rng.random(crop_len) < mask_prob
+
+    p_span = mask_prob * span_mask_frac
+    p_iid = mask_prob * (1.0 - span_mask_frac)
+    col_masked = np.zeros(crop_len, dtype=np.bool_)
+
+    if crop_len >= 3 and p_span > 0.0:
+        target_span_tokens = int(rng.binomial(crop_len, min(p_span, 1.0)))
+        if 0 < target_span_tokens < 3:
+            if float(rng.random()) < (float(target_span_tokens) / 3.0):
+                start = int(rng.integers(0, crop_len - 2))
+                col_masked[start : start + 3] = True
+        elif target_span_tokens >= 3:
+            max_span = min(9, crop_len)
+            placed = 0
+            max_iters = max(4, (target_span_tokens // 3) * 4 + 4)
+            for _ in range(max_iters):
+                if placed >= target_span_tokens:
+                    break
+                span_len = int(rng.integers(3, max_span + 1))
+                start = int(rng.integers(0, crop_len - span_len + 1))
+                col_masked[start : start + span_len] = True
+                placed = int(col_masked.sum())
+
+    if p_iid > 0.0:
+        col_masked |= rng.random(crop_len) < p_iid
+    return col_masked
+
+
+def apply_symmetric_3d_edge_dropout_numpy(
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    has_3d_edge: np.ndarray,
+    rev_edge_slot: np.ndarray,
+    apc_mi_val: np.ndarray,
+    drop_prob: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Symmetric canonical undirected-pair 3D spatial edge dropout.
+
+    Drops each undirected 3D pair `(min(i, j), max(i, j))` with probability `drop_prob`,
+    clearing BOTH forward `(i, s)` and reciprocal `(j, rev_edge_slot[i, s])` entries
+    atomically so the exact `rev_edge_slot` involution invariant of `symmetrize_and_gauge_potts`
+    is strictly preserved.
+    """
+    if drop_prob <= 0.0 or nbr_idx.shape[0] == 0:
+        return nbr_idx, edge_mask, has_3d_edge, rev_edge_slot, apc_mi_val
+
+    active_3d = has_3d_edge & edge_mask
+    src_rows, src_slots = np.nonzero(active_3d)
+    if src_rows.size == 0:
+        return nbr_idx, edge_mask, has_3d_edge, rev_edge_slot, apc_mi_val
+
+    seq_len = int(nbr_idx.shape[0])
+    dst_nodes = nbr_idx[src_rows, src_slots].astype(np.int64)
+    u = np.minimum(src_rows, dst_nodes)
+    v = np.maximum(src_rows, dst_nodes)
+    pair_keys = u * seq_len + v
+    unique_keys, inv = np.unique(pair_keys, return_inverse=True)
+    drop_pair = rng.random(unique_keys.size) < drop_prob
+    drop_edge = drop_pair[inv]
+    if not np.any(drop_edge):
+        return nbr_idx, edge_mask, has_3d_edge, rev_edge_slot, apc_mi_val
+
+    nbr_out = nbr_idx.copy()
+    mask_out = edge_mask.copy()
+    h3d_out = has_3d_edge.copy()
+    rev_out = rev_edge_slot.copy()
+    apc_out = apc_mi_val.copy()
+
+    d_rows = src_rows[drop_edge]
+    d_slots = src_slots[drop_edge]
+    d_rev = rev_out[d_rows, d_slots]
+    d_dst = nbr_out[d_rows, d_slots]
+    has_rev = d_rev >= 0
+
+    # Clear forward entries atomically
+    mask_out[d_rows, d_slots] = False
+    h3d_out[d_rows, d_slots] = False
+    rev_out[d_rows, d_slots] = -1
+    apc_out[d_rows, d_slots] = 0.0
+    nbr_out[d_rows, d_slots] = 0
+
+    # Defensively clear any reciprocal partner entries atomically
+    if np.any(has_rev):
+        r_rows = d_dst[has_rev]
+        r_slots = d_rev[has_rev]
+        mask_out[r_rows, r_slots] = False
+        h3d_out[r_rows, r_slots] = False
+        rev_out[r_rows, r_slots] = -1
+        apc_out[r_rows, r_slots] = 0.0
+        nbr_out[r_rows, r_slots] = 0
+
+    return nbr_out, mask_out, h3d_out, rev_out, apc_out
+
+
+def _thin_shell_profile_multinomial_numpy(
+    prof_f: np.ndarray,
+    active_mask: np.ndarray,
+    n_draw: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Fast vectorized multinomial resampling of populated `[L, 20]` shell simplexes.
+
+    Skips cleanly when `n_draw <= 0` so all returned probabilities stay finite,
+    non-negative, and simplex-normalized.
+    """
+    if n_draw <= 0:
+        return prof_f
+    row_sums = prof_f.sum(axis=1)
+    pop = active_mask & np.isfinite(row_sums) & (row_sums > 0.0)
+    if not np.any(pop):
+        return prof_f
+
+    p64 = np.maximum(prof_f[pop].astype(np.float64), 0.0)
+    p_sums = p64.sum(axis=1, keepdims=True)
+    p64 = p64 / np.maximum(p_sums, 1.0e-12)
+    # Enforce strict `sum(p[:, :-1]) <= 1.0` in float64 to satisfy NumPy multinomial invariants.
+    prefix_sum = p64[:, :-1].sum(axis=1, keepdims=True)
+    over = prefix_sum > 1.0
+    if np.any(over):
+        p64[:, :-1] = np.where(over, p64[:, :-1] / (prefix_sum + 1.0e-12), p64[:, :-1])
+    p64[:, -1] = np.maximum(0.0, 1.0 - p64[:, :-1].sum(axis=1))
+
+    counts = rng.multinomial(int(n_draw), p64)
+    out = prof_f.copy()
+    out[pop] = counts.astype(np.float32) / np.float32(n_draw)
+    return out
+
+
 def build_compact_sample_numpy(
     sample: PvvshdSampleView,
     *,
@@ -632,6 +793,7 @@ def build_compact_sample_numpy(
     graph_cfg: DualGraphConfig = DualGraphConfig(),
     dropout_cfg: ModalityDropoutConfig = ModalityDropoutConfig(),
     rng: np.random.Generator | None = None,
+    eval_msa_col_mask_prob: float = 0.0,
 ) -> CompactSampleRecord:
     """Builds compact zero-WT-leakage, zero-PVTOPO-leakage, zero-BFactor-leakage sample tensors.
 
@@ -720,6 +882,12 @@ def build_compact_sample_numpy(
             dssp_code = np.zeros(crop_len, dtype=np.uint8)
             s3di_code = np.full(crop_len, STATE3DI_UNMODELED_CODE, dtype=np.uint8)
 
+        # Training-only per-residue `dssp_3di` dropout to canonical unmodeled sentinel on 3D-active samples.
+        if is_training and rng is not None and dropout_cfg.token_3di_drop_prob > 0.0:
+            drop_3di = coord_mask & (rng.random(crop_len) < dropout_cfg.token_3di_drop_prob)
+            dssp_code = np.where(drop_3di, 0, dssp_code)
+            s3di_code = np.where(drop_3di, STATE3DI_UNMODELED_CODE, s3di_code)
+
         rows_idx = np.arange(crop_len)
         base_node[rows_idx, off + dssp_code] = cm_f  # [0..4)
         off += 4
@@ -755,13 +923,25 @@ def build_compact_sample_numpy(
     # Block 2: Phylogenetic MSA Node Features (73 channels)
     msa_tier = _select_msa_tier(rec, is_training=is_training, dropout_cfg=dropout_cfg, rng=rng) if use_msa else MsaDepthTier.FULL
     apc_csr: ApcMiCsrView | None = None
+    msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
+    is_superres_tier = False
 
     if use_msa:
         col_flags = sample.aux_site_flags_u16[sl]
         col_valid = (col_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0
         if is_training and rng is not None and dropout_cfg.msa_col_mask_prob > 0.0:
-            col_keep = rng.random(crop_len) >= dropout_cfg.msa_col_mask_prob
-            col_active = col_valid & col_keep
+            raw_col_masked = _sample_msa_col_mask_numpy(
+                crop_len=crop_len,
+                mask_prob=dropout_cfg.msa_col_mask_prob,
+                span_mask_frac=dropout_cfg.msa_span_mask_frac,
+                rng=rng,
+            )
+            col_active = col_valid & (~raw_col_masked)
+            msa_col_masked = col_valid & raw_col_masked
+        elif (not is_training) and rng is not None and eval_msa_col_mask_prob > 0.0:
+            raw_col_masked = rng.random(crop_len) < eval_msa_col_mask_prob
+            col_active = col_valid & (~raw_col_masked)
+            msa_col_masked = col_valid & raw_col_masked
         else:
             col_active = col_valid
         col_f = col_active.astype(np.float32)
@@ -774,6 +954,14 @@ def build_compact_sample_numpy(
         )
 
         t_idx = int(msa_tier)
+        dt_idx = int(rec["tier_dedup_map"][t_idx])
+        full_dt_idx = int(rec["tier_dedup_map"][int(MsaDepthTier.FULL)])
+        is_superres_tier = bool(
+            msa_tier != MsaDepthTier.FULL
+            and dt_idx != NO_TIER_SLOT
+            and full_dt_idx != NO_TIER_SLOT
+            and dt_idx != full_dt_idx
+        )
         shell_log1p_all = np.nan_to_num(
             np.asarray(rec["shell_log1p_neff_f16"], dtype=np.float32),
             nan=0.0,
@@ -781,7 +969,37 @@ def build_compact_sample_numpy(
             neginf=0.0,
         )
         tier_neff = float(np.nan_to_num(np.float32(rec["n_eff_tier_f16"][t_idx]), nan=0.0, posinf=1e4, neginf=0.0))
-        tier_log1p_scaled = min(math.log1p(max(tier_neff, 0.0)) / 6.0, 2.0)
+        has_dt_slot = dt_idx != NO_TIER_SLOT and 0 <= dt_idx < NUM_DEPTH_TIERS
+        shell_log1p_eff = [
+            max(float(shell_log1p_all[dt_idx * NUM_PHYLO_SHELLS + sh]), 0.0) if has_dt_slot else 0.0
+            for sh in range(NUM_PHYLO_SHELLS)
+        ]
+
+        # Training-only synthetic PoET depth-thinning when `tier_neff > 4.0`.
+        thin_shell_draws: list[int] | None = None
+        tier_neff_eff = tier_neff
+        if (
+            is_training
+            and rng is not None
+            and dropout_cfg.msa_depth_thin_prob > 0.0
+            and tier_neff > 4.0
+            and float(rng.random()) < dropout_cfg.msa_depth_thin_prob
+        ):
+            n_sub = float(math.exp(rng.uniform(math.log(2.0), math.log(tier_neff))))
+            thin_ratio = n_sub / tier_neff
+            tier_neff_eff = n_sub
+            thin_shell_draws = []
+            for sh in range(NUM_PHYLO_SHELLS):
+                sh_neff_orig = math.expm1(shell_log1p_eff[sh])
+                if sh_neff_orig > 0.0:
+                    n_draw = int(round(sh_neff_orig * thin_ratio))
+                    thin_shell_draws.append(n_draw)
+                    if n_draw > 0:
+                        shell_log1p_eff[sh] = math.log1p(float(n_draw))
+                else:
+                    thin_shell_draws.append(int(round(n_sub)))
+
+        tier_log1p_scaled = min(math.log1p(max(tier_neff_eff, 0.0)) / 6.0, 2.0)
 
         shell_present_base = off + NUM_PHYLO_SHELLS * NUM_AA_CHANNELS
         for sh in range(NUM_PHYLO_SHELLS):
@@ -789,19 +1007,22 @@ def build_compact_sample_numpy(
                 sh_prof = sample.shell_profile_u8(msa_tier, sh)
                 if sh_prof is not None:
                     prof_f = sh_prof[sl].astype(np.float32) * (1.0 / 255.0)
-                    base_node[:, off : off + NUM_AA_CHANNELS] = prof_f * col_f[:, None]
                     sh_has = (sh_prof[sl].sum(axis=1) > 0) & col_active
+                    if thin_shell_draws is not None and rng is not None and thin_shell_draws[sh] > 0:
+                        prof_f = _thin_shell_profile_multinomial_numpy(
+                            prof_f, sh_has, thin_shell_draws[sh], rng
+                        )
+                    base_node[:, off : off + NUM_AA_CHANNELS] = prof_f * col_f[:, None]
                     base_node[:, shell_present_base + sh] = sh_has.astype(np.float32)
             off += NUM_AA_CHANNELS
         # Advance past shell_present (3) which was written at shell_present_base
         off += NUM_PHYLO_SHELLS
         # shell_log1p_neff (3) — indexed strictly by deduplicated tier slot `dt_idx = tier_dedup_map[t_idx]`
-        dt_idx = int(rec["tier_dedup_map"][t_idx])
-        if dt_idx != NO_TIER_SLOT and 0 <= dt_idx < NUM_DEPTH_TIERS:
+        if has_dt_slot:
             for sh in range(NUM_PHYLO_SHELLS):
                 if drop_shallow_shell and sh == SHALLOWEST_PHYLO_SHELL_IDX:
                     continue
-                val = float(shell_log1p_all[dt_idx * NUM_PHYLO_SHELLS + sh])
+                val = shell_log1p_eff[sh]
                 base_node[:, off + sh] = min(max(val, 0.0) / 6.0, 2.0) * col_f
         off += NUM_PHYLO_SHELLS
         # tier_log1p_neff (1)
@@ -845,6 +1066,18 @@ def build_compact_sample_numpy(
         crop_start=crop_start,
         graph_cfg=graph_cfg,
     )
+    if is_training and use_3d and rng is not None and dropout_cfg.edge_3d_drop_prob > 0.0:
+        nbr_idx, edge_mask, has_3d_edge, rev_edge_slot, apc_mi_val = (
+            apply_symmetric_3d_edge_dropout_numpy(
+                nbr_idx,
+                edge_mask,
+                has_3d_edge,
+                rev_edge_slot,
+                apc_mi_val,
+                dropout_cfg.edge_3d_drop_prob,
+                rng,
+            )
+        )
 
     # ---- Targets (strictly segregated from encoder inputs!) ----
     aa_u8 = np.array(sample.aa_u8[sl], dtype=np.uint8, copy=True)
@@ -886,6 +1119,17 @@ def build_compact_sample_numpy(
     else:
         krate = np.zeros((crop_len, NUM_KINGDOM_RATE_CHANNELS), dtype=np.float32)
 
+    # Strictly target-only FULL-tier t_jet conservation score (NEVER fed into encoder inputs!)
+    deep_t_jet = np.zeros(crop_len, dtype=np.float32)
+    if (aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0:
+        full_scalars = sample.tier_scalars_f16(MsaDepthTier.FULL)
+        if full_scalars is not None:
+            raw_tjet = full_scalars[sl, 0].astype(np.float32)
+            has_msa_col = (aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+            tjet_valid = has_msa_col & np.isfinite(raw_tjet)
+            safe_tjet = np.where(tjet_valid, raw_tjet, 0.0)
+            deep_t_jet = np.clip(safe_tjet, 0.0, 1.0).astype(np.float32)
+
     return CompactSampleRecord(
         accession=sample.accession,
         stratum=stratum,
@@ -911,6 +1155,9 @@ def build_compact_sample_numpy(
         aux_cont=aux_cont,
         pvtopo_target=pvtopo,
         phylo_kingdom_rate=krate,
+        msa_col_masked=msa_col_masked,
+        is_superres_tier=is_superres_tier,
+        deep_t_jet=deep_t_jet,
     )
 
 
@@ -1405,7 +1652,12 @@ class VepShardTorchDataset:
         graph_cfg: DualGraphConfig = DualGraphConfig(),
         dropout_cfg: ModalityDropoutConfig = ModalityDropoutConfig(),
         base_seed: int = 42,
+        eval_msa_col_mask_prob: float = 0.0,
     ) -> None:
+        if not math.isfinite(eval_msa_col_mask_prob) or not (0.0 <= eval_msa_col_mask_prob < 1.0):
+            raise ValueError(
+                f"eval_msa_col_mask_prob must be finite in [0, 1), got {eval_msa_col_mask_prob!r}"
+            )
         self.shard_dir = str(Path(shard_dir))
         self.shard_files = shard_files
         self.metas = metas
@@ -1414,6 +1666,7 @@ class VepShardTorchDataset:
         self.graph_cfg = graph_cfg
         self.dropout_cfg = dropout_cfg
         self.base_seed = int(base_seed)
+        self.eval_msa_col_mask_prob = float(eval_msa_col_mask_prob)
         self.epoch = 0
         self._cache: LazyWorkerShardCache | None = None
 
@@ -1459,7 +1712,12 @@ class VepShardTorchDataset:
         meta = self.metas[idx]
         shard = self._get_cache().get_shard(meta.shard_idx)
         sample = shard.sample(meta.record_idx)
-        rng = make_sample_rng(self.base_seed, epoch, idx) if self.is_training else None
+        if self.is_training:
+            rng: np.random.Generator | None = make_sample_rng(self.base_seed, epoch, idx)
+        elif self.eval_msa_col_mask_prob > 0.0:
+            rng = make_sample_rng(self.base_seed, 0, idx)
+        else:
+            rng = None
         return build_compact_sample_numpy(
             sample,
             is_training=self.is_training,
@@ -1467,6 +1725,7 @@ class VepShardTorchDataset:
             graph_cfg=self.graph_cfg,
             dropout_cfg=self.dropout_cfg,
             rng=rng,
+            eval_msa_col_mask_prob=self.eval_msa_col_mask_prob,
         )
 
 
@@ -1499,6 +1758,9 @@ def collate_vep_batch(items: list[CompactSampleRecord]) -> dict[str, Any]:
     aux_cont = np.zeros((bsz, l_max, NUM_AUX_CONT_CHANNELS), dtype=np.float32)
     pvtopo_target = np.zeros((bsz, l_max, NUM_PVTOPO_STATES), dtype=np.float32)
     phylo_krate = np.zeros((bsz, l_max, NUM_KINGDOM_RATE_CHANNELS), dtype=np.float32)
+    msa_col_masked = np.zeros((bsz, l_max), dtype=np.bool_)
+    is_superres_tier = np.zeros(bsz, dtype=np.bool_)
+    deep_t_jet = np.zeros((bsz, l_max), dtype=np.float32)
 
     regimes = np.zeros(bsz, dtype=np.int64)
     aux_flags = np.zeros(bsz, dtype=np.int64)
@@ -1529,6 +1791,9 @@ def collate_vep_batch(items: list[CompactSampleRecord]) -> dict[str, Any]:
         aux_cont[b, :l] = it.aux_cont
         pvtopo_target[b, :l] = it.pvtopo_target
         phylo_krate[b, :l] = it.phylo_kingdom_rate
+        msa_col_masked[b, :l] = it.msa_col_masked[:l]
+        is_superres_tier[b] = it.is_superres_tier
+        deep_t_jet[b, :l] = it.deep_t_jet[:l]
 
         regimes[b] = int(it.regime)
         aux_flags[b] = int(it.aux_flags)
@@ -1564,4 +1829,7 @@ def collate_vep_batch(items: list[CompactSampleRecord]) -> dict[str, Any]:
         "aux_cont": torch.from_numpy(aux_cont),
         "pvtopo_target": torch.from_numpy(pvtopo_target),
         "phylo_kingdom_rate": torch.from_numpy(phylo_krate),
+        "msa_col_masked": torch.from_numpy(msa_col_masked),
+        "is_superres_tier": torch.from_numpy(is_superres_tier),
+        "deep_t_jet": torch.from_numpy(deep_t_jet),
     }
