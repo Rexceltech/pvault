@@ -875,6 +875,7 @@ fn default_score_dms_args(
         allow_no_mpnn: false,
         vep_model: None,
         msa_only: false,
+        vep_indel_mode: None,
         score_column: "pvault_score".to_owned(),
         limit: None,
         dms_id: None,
@@ -1237,6 +1238,50 @@ fn score_dms_vep_model_preflight_invariants() {
         resolve_score_dms_full_preflight_with_env(&sa_bad, None, None, None, None).is_err(),
         "corrupted .pvvep must fail closed"
     );
+}
+
+#[test]
+fn score_dms_vep_indel_mode_preflight_invariants() {
+    use super::score_dms::resolve_score_dms_full_preflight_with_env;
+    use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
+    use pvault_query::dms_scoring::VepIndelScoringMode;
+
+    let f = setup_score_dms_test_fixture();
+    let vep_path = f.tmp.path().join("synthetic_indel_mode.pvvep");
+    let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1781);
+    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
+
+    // 1. `--vep-indel-mode` without `--vep-model` fails closed at preflight.
+    let mut legacy = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::ClinicalIndels,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    legacy.msa_dir = Some(f.msa_dir.clone());
+    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
+    let err = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
+        .err()
+        .expect("--vep-indel-mode without --vep-model must fail closed")
+        .to_string();
+    assert!(
+        err.contains("--vep-model") && err.contains("--vep-indel-mode"),
+        "unexpected err: {err}"
+    );
+
+    // 2. Under `--vep-model`, omitting `--vep-indel-mode` uses locked evidence-gated default (`Hybrid`),
+    //    and explicit `--vep-indel-mode pure-potts` selects `PurePotts`.
+    legacy.vep_model = Some(vep_path);
+    legacy.vep_indel_mode = None;
+    let pre_default = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
+        .expect("default --vep-indel-mode succeeds");
+    assert_eq!(pre_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
+
+    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
+    let pre_pure = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
+        .expect("explicit pure-potts succeeds");
+    assert_eq!(pre_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
 }
 
 #[test]

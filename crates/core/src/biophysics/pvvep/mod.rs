@@ -14,6 +14,7 @@
 pub mod features;
 pub mod format;
 pub mod kernel;
+pub mod optimize;
 pub mod types;
 
 #[cfg(test)]
@@ -33,6 +34,10 @@ pub use kernel::{
     PvvepPottsOutput, PvvepScratch, infer_pvvep, infer_pvvep_from_precomputed_graph,
     log_sigmoid_f64, resolve_pvvep_regime, score_indel_edit, score_multi_mutant_delta_e,
     score_single_mutant_delta_e,
+};
+pub use optimize::{
+    CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,
+    PvvepOptimizeError, SiteConstraint, SiteMutation, optimize_constructs, pairwise_hamming,
 };
 pub use types::{
     MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, PVVEP_ALIGN,

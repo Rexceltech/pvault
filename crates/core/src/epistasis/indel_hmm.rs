@@ -6,7 +6,10 @@
 //! `O(L)` pass over `col_residue_masks` with zero `PVEP` v2 or `.pvault` wire format changes.
 
 use super::msa_mi::SampledRowBitmask;
-use super::{NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS, canonical_aa_index};
+use super::{
+    FLAT_MSA_GAP_BYTE, MAX_EPISTASIS_SAMPLED_ROWS, NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS,
+    canonical_aa_index,
+};
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, PSI_BLAST_DIRICHLET_BETA};
 use crate::types::{CentroidCol, Construct, ConstructPos1, FrameProjection, Residue};
 
@@ -387,6 +390,102 @@ pub(super) fn hoist_column_indel_profiles(
     }
 
     profiles
+}
+
+/// Optional empirical MSA insertion source passed into
+/// [`hoist_column_indel_profiles_from_flat_msa`] (`INV-VEP-INDEL-HYBRID-1`).
+#[derive(Copy, Clone, Debug)]
+pub enum FlatMsaInsertionInput<'a> {
+    /// No empirical insertion counts (uses Plan-7 Dirichlet priors cleanly).
+    None,
+    /// Pre-reduced per-column insertion counts (`len == anchor_residues.len()`) computed over the
+    /// same sampled rows.
+    ColumnCounts(&'a [ColumnInsertionCounts]),
+    /// Row-major CSR insertion events (`row_ins_offsets.len() > n_rows`) with
+    /// `(col_0based, run_len)`.
+    RowCsr {
+        row_ins_offsets: &'a [u32],
+        row_ins_events: &'a [(u16, u32)],
+    },
+}
+
+/// Hoists Durbin et al. (1998) per-column [`ColumnIndelProfile`] parameters in a single in-memory
+/// pass directly from an already-staged row-major flat MSA (`n_rows × anchor_residues.len()`,
+/// bytes `0..20` = canonical AA, `20` = gap) and empirical insertion counts/CSR events — with zero
+/// disk I/O, zero vault queries, and zero GEMME execution (`INV-VEP-INDEL-HYBRID-1`).
+///
+/// When `n_rows > MAX_EPISTASIS_SAMPLED_ROWS (1024)`, uniformly stride-samples `1024` rows
+/// (always pinning row `0`) so column transitions and `RowCsr` insertion counts remain exact on
+/// the same sampled row subset and delegates directly to [`hoist_column_indel_profiles`].
+#[must_use]
+pub fn hoist_column_indel_profiles_from_flat_msa(
+    anchor_residues: &[Residue],
+    flat_msa: &[u8],
+    n_rows: usize,
+    ins_input: FlatMsaInsertionInput<'_>,
+    effective_neff: f32,
+) -> Vec<ColumnIndelProfile> {
+    let l_cols = anchor_residues.len();
+    let Some(expected_cells) = n_rows.checked_mul(l_cols) else {
+        return Vec::new();
+    };
+    if l_cols == 0 || n_rows == 0 || flat_msa.len() < expected_cells {
+        return Vec::new();
+    }
+
+    let sampled = n_rows.min(MAX_EPISTASIS_SAMPLED_ROWS);
+    let mut col_masks = vec![[SampledRowBitmask::default(); 21]; l_cols];
+    let mut csr_ins_counts = match ins_input {
+        FlatMsaInsertionInput::RowCsr { .. } => vec![ColumnInsertionCounts::default(); l_cols],
+        FlatMsaInsertionInput::None | FlatMsaInsertionInput::ColumnCounts(_) => Vec::new(),
+    };
+
+    let avail_homologs = n_rows.saturating_sub(1);
+    let take_homologs = sampled.saturating_sub(1);
+    for out_r in 0..sampled {
+        let src_r = if out_r == 0 || n_rows <= sampled {
+            out_r
+        } else {
+            1 + ((out_r - 1) * avail_homologs) / take_homologs
+        };
+        let row = &flat_msa[src_r * l_cols..(src_r + 1) * l_cols];
+        for (c, &aa) in row.iter().enumerate() {
+            if aa < FLAT_MSA_GAP_BYTE {
+                col_masks[c][usize::from(aa)].set(out_r);
+                col_masks[c][NON_GAP_BITMASK_SLOT].set(out_r);
+            }
+        }
+        if let FlatMsaInsertionInput::RowCsr {
+            row_ins_offsets,
+            row_ins_events,
+        } = ins_input
+            && src_r + 1 < row_ins_offsets.len()
+        {
+            let off0 = row_ins_offsets[src_r] as usize;
+            let off1 = (row_ins_offsets[src_r + 1] as usize).min(row_ins_events.len());
+            if off0 < off1 {
+                for &(col_u16, run_len) in &row_ins_events[off0..off1] {
+                    if let Some(slot) = csr_ins_counts.get_mut(usize::from(col_u16)) {
+                        slot.record_event(run_len);
+                    }
+                }
+            }
+        }
+    }
+
+    let ins_slice: &[ColumnInsertionCounts] = match ins_input {
+        FlatMsaInsertionInput::None => &[],
+        FlatMsaInsertionInput::ColumnCounts(counts) => counts,
+        FlatMsaInsertionInput::RowCsr { .. } => &csr_ins_counts,
+    };
+    let sampled_u16 = u16::try_from(sampled).unwrap_or(u16::MAX);
+    hoist_column_indel_profiles(
+        anchor_residues,
+        &col_masks,
+        ins_slice,
+        sampled_u16,
+        effective_neff,
+    )
 }
 
 /// Evaluates the closed-form Durbin et al. (1998) profile-HMM log-odds penalty (bits, $\le 0.0$)

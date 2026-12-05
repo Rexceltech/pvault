@@ -5,7 +5,8 @@
 
 use crate::ScoreDmsArgs;
 use pvault_query::dms_scoring::{
-    DmsScoreConfig, DmsScoringBackend, DmsScoringMode, DmsVaultBundle, run_dms_scoring_benchmark,
+    DmsScoreConfig, DmsScoringBackend, DmsScoringMode, DmsVaultBundle, VepIndelScoringMode,
+    run_dms_scoring_benchmark,
 };
 use pvault_query::p3d_join::{
     P3dJoinIndex, P3dJoinParentStamp, p3djoin_companion_path, try_load_p3djoin_sidecar,
@@ -29,6 +30,7 @@ pub(crate) struct ScoreDmsPreflight {
     pub(crate) mpnn_bundle: ResolvedMpnnBundle,
     pub(crate) vep_model: Option<Arc<MappedPvvepModel>>,
     pub(crate) force_msa_only: bool,
+    pub(crate) vep_indel_mode: VepIndelScoringMode,
 }
 
 fn open_optional_vault(
@@ -166,6 +168,9 @@ fn resolve_vep_model_preflight(
         mpnn_bundle: ResolvedMpnnBundle::not_required_no_3d(),
         vep_model: Some(vep_model),
         force_msa_only: args.msa_only,
+        vep_indel_mode: args
+            .vep_indel_mode
+            .map_or_else(VepIndelScoringMode::default, Into::into),
     })
 }
 
@@ -189,6 +194,10 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
     anyhow::ensure!(
         !args.msa_only,
         "--msa-only is only valid when --vep-model <path.pvvep> is specified"
+    );
+    anyhow::ensure!(
+        args.vep_indel_mode.is_none(),
+        "--vep-indel-mode is only valid when --vep-model <path.pvvep> is specified"
     );
 
     match mode {
@@ -268,6 +277,7 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
         mpnn_bundle,
         vep_model: None,
         force_msa_only: false,
+        vep_indel_mode: VepIndelScoringMode::default(),
     })
 }
 
@@ -346,6 +356,7 @@ pub(crate) fn cmd_score_dms(
         Some(model) => DmsScoringBackend::NeuralPvvep {
             model,
             force_msa_only: pre.force_msa_only,
+            indel_mode: pre.vep_indel_mode,
         },
         None => DmsScoringBackend::LegacyGemmeMpnn,
     };

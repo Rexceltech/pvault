@@ -123,6 +123,38 @@ impl DmsTrackKind {
     }
 }
 
+/// Closed 2-variant indel scoring mode for [`DmsScoringBackend::NeuralPvvep`]
+/// (`INV-VEP-INDEL-HYBRID-1`).
+///
+/// Placed exclusively inside [`DmsScoringBackend::NeuralPvvep`] so `LegacyGemmeMpnn + Hybrid` is
+/// unrepresentable at compile time.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VepIndelScoringMode {
+    /// Pure `PVVEP01` Potts Hamiltonian (`score_indel_edit`) with zero analytical indel terms.
+    PurePotts = 1,
+    /// Hybrid fusion of `PVVEP01` Potts Hamiltonian (nats) + canonical Durbin Profile-HMM
+    /// & 3D structural indel physics (`indel_3d`, converted from bits via `LN_2`).
+    /// Locked as default after clearing the `>= +0.02` AUROC evidence gate on the strictly
+    /// `<30%`-ID disjoint `ClinVar` indels dev panel (`+0.067..+0.073` AUROC Dual/MSA-only,
+    /// `+0.045..+0.053` AUROC 3D-only).
+    #[default]
+    Hybrid = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<VepIndelScoringMode>>() == 1);
+
+impl VepIndelScoringMode {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PurePotts => "pure-potts",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
 /// Closed 2-variant DMS/Clinical scoring backend selector (`INV-VEP-RUST-MODALITY-1`).
 ///
 /// Defaults to [`Self::LegacyGemmeMpnn`] so all callers omitting `--vep-model` execute the
@@ -137,6 +169,8 @@ pub enum DmsScoringBackend {
         model: Arc<MappedPvvepModel>,
         /// When `true`, forces `PvvepModalityRegime::MsaOnly` and forbids any 3D structure source.
         force_msa_only: bool,
+        /// Indel scoring mode (`PurePotts` vs `Hybrid`); ignored on substitution tracks (`0 ms` overhead).
+        indel_mode: VepIndelScoringMode,
     },
 }
 
@@ -1232,6 +1266,7 @@ fn dispatch_assay_scoring(
         DmsScoringBackend::NeuralPvvep {
             model,
             force_msa_only,
+            indel_mode,
         } => {
             if cfg.track.is_indel() {
                 vep::score_indel_assay_vep(
@@ -1239,6 +1274,7 @@ fn dispatch_assay_scoring(
                     vaults,
                     model,
                     *force_msa_only,
+                    *indel_mode,
                     entry,
                     in_csv,
                     out_csv,

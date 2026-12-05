@@ -1131,6 +1131,23 @@ impl From<CliPdbSourcePolicy> for pvault_query::dms_scoring::PdbSourcePolicy {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliVepIndelMode {
+    #[value(name = "pure-potts")]
+    PurePotts,
+    #[value(name = "hybrid")]
+    Hybrid,
+}
+
+impl From<CliVepIndelMode> for pvault_query::dms_scoring::VepIndelScoringMode {
+    fn from(m: CliVepIndelMode) -> Self {
+        match m {
+            CliVepIndelMode::PurePotts => Self::PurePotts,
+            CliVepIndelMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct ScoreDmsArgs {
     /// Evaluation mode (`standalone` = external `.a2m` + `.pdb`, `vault` = live `.pvault` + `.p3d`)
@@ -1184,6 +1201,9 @@ pub(crate) struct ScoreDmsArgs {
     /// Force `MSA_ONLY` regime when `--vep-model` is active (opens zero 3D structure files)
     #[arg(long = "msa-only")]
     pub(crate) msa_only: bool,
+    /// Indel scoring mode when `--vep-model` is active (`pure-potts` or `hybrid`; rejected without `--vep-model`)
+    #[arg(long = "vep-indel-mode", value_enum)]
+    pub(crate) vep_indel_mode: Option<CliVepIndelMode>,
     /// Output column name for the model score
     #[arg(long, default_value = "pvault_score")]
     pub(crate) score_column: String,

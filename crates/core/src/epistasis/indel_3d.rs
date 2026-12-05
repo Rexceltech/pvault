@@ -22,8 +22,8 @@ use super::indel_hmm::{
     ColumnIndelProfile, IndelRunSpan, score_deletion_run, score_internal_insertion,
 };
 use super::mpnn_ensemble::{
-    MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS, MsaFusionContext, OptionalUnitQ8,
-    SiteFusionReliability,
+    ADAPTIVE_FUSION_NEFF_HALF_SAT, MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS,
+    MsaFusionContext, OptionalUnitQ8, SiteFusionReliability,
 };
 use super::types::{DeletionRunScore, score_batch_deletion_run_with_policy_detail};
 use crate::types::{CentroidCol, Construct, Residue, Span0};
@@ -430,6 +430,48 @@ pub(super) struct Mpnn3dDeletionScore {
     pub(super) core_deleted: usize,
 }
 
+/// Zero-allocation read-only view over projected per-column construct residues.
+#[derive(Copy, Clone)]
+enum ConstructColView<'a> {
+    /// Explicit per-column residue slice from a general alignment (`evaluator.rs`).
+    Projected(&'a [Option<Residue>]),
+    /// Single-edit WT overlay: `None` strictly inside `[del_start..del_end)` and
+    /// `Some(wt_residues[c])` everywhere else (zero heap allocation).
+    SingleEdit {
+        wt_residues: &'a [Residue],
+        del_start: usize,
+        del_end: usize,
+    },
+}
+
+impl ConstructColView<'_> {
+    #[inline]
+    const fn len(self) -> usize {
+        match self {
+            Self::Projected(s) => s.len(),
+            Self::SingleEdit { wt_residues, .. } => wt_residues.len(),
+        }
+    }
+
+    #[inline]
+    fn get(self, idx: usize) -> Option<Residue> {
+        match self {
+            Self::Projected(s) => s.get(idx).copied().flatten(),
+            Self::SingleEdit {
+                wt_residues,
+                del_start,
+                del_end,
+            } => {
+                if idx >= del_start && idx < del_end {
+                    None
+                } else {
+                    wt_residues.get(idx).copied()
+                }
+            }
+        }
+    }
+}
+
 /// Cohesive parameter bundle for scoring one deletion run `[scored_start..=scored_end]` with
 /// universal Boltzmann Log-Mean-Exp register marginalization and optional 3D structural physics.
 #[derive(Copy, Clone)]
@@ -457,14 +499,25 @@ impl DeletionScoreRequest<'_> {
             .unwrap_or(self.centroid_residues[col_idx])
     }
 
-    /// Computes exact symmetric pure-deletion Boltzmann shift bounds `[r_min..=r_max]` (`INV-INDEL-5`).
+    #[cfg(test)]
+    #[inline]
     fn compute_deletion_register_range(&self) -> (usize, usize) {
+        self.compute_deletion_register_range_with_view(ConstructColView::Projected(
+            self.construct_at_col,
+        ))
+    }
+
+    /// Computes exact symmetric pure-deletion Boltzmann shift bounds `[r_min..=r_max]` (`INV-INDEL-5`).
+    fn compute_deletion_register_range_with_view(
+        &self,
+        construct_col: ConstructColView<'_>,
+    ) -> (usize, usize) {
         let s = self.scored_start;
         let e = self.scored_end;
         let c_len = self
             .centroid_residues
             .len()
-            .min(self.construct_at_col.len())
+            .min(construct_col.len())
             .min(self.profiles.len());
         if s > e || e >= c_len {
             return (s, s);
@@ -507,8 +560,8 @@ impl DeletionScoreRequest<'_> {
             if r_new != r_rest
                 || r_new != self.centroid_residues[new_del]
                 || r_rest != self.centroid_residues[restored]
-                || self.construct_at_col[new_del] != Some(r_new)
-                || (s_min >= 2 && self.construct_at_col[s_min - 2].is_none())
+                || construct_col.get(new_del) != Some(r_new)
+                || (s_min >= 2 && construct_col.get(s_min - 2).is_none())
                 || (has_ins
                     && self
                         .insertions
@@ -529,8 +582,8 @@ impl DeletionScoreRequest<'_> {
             if r_new != r_rest
                 || r_new != self.centroid_residues[new_del]
                 || r_rest != self.centroid_residues[restored]
-                || self.construct_at_col[new_del] != Some(r_new)
-                || (e_max + 2 < c_len && self.construct_at_col[e_max + 2].is_none())
+                || construct_col.get(new_del) != Some(r_new)
+                || (e_max + 2 < c_len && construct_col.get(e_max + 2).is_none())
                 || (has_ins
                     && self
                         .insertions
@@ -543,6 +596,57 @@ impl DeletionScoreRequest<'_> {
         }
 
         (s_min, e_max + 1 - k)
+    }
+
+    fn score_boltzmann_with_view_detail(
+        &self,
+        construct_col: ConstructColView<'_>,
+    ) -> DeletionRunScore {
+        if self.scored_start > self.scored_end || self.scored_end >= self.profiles.len() {
+            return DeletionRunScore::default();
+        }
+        let (r_min, r_max) = self.compute_deletion_register_range_with_view(construct_col);
+        if r_min == r_max {
+            return match self.indel_3d {
+                None => score_batch_deletion_run_with_policy_detail(
+                    self.profiles,
+                    self.scored_start,
+                    self.scored_end,
+                    self.env_bounds,
+                    self.policy,
+                ),
+                Some(_) => DeletionRunScore {
+                    penalty_bits: self.score_single_register(self.scored_start, self.scored_end),
+                    terminal_attenuated: is_terminal_idr_attenuated(
+                        self.scored_start,
+                        self.scored_end,
+                        self.env_bounds,
+                        self.policy.parent_folded_core_cols,
+                    ),
+                },
+            };
+        }
+        let k = self.scored_end - self.scored_start + 1;
+        let mut reg_starts = [0usize; MAX_BOLTZMANN_REGISTERS];
+        let n_regs = sample_register_range(r_min, r_max, &mut reg_starts);
+        let mut scores = [0.0_f32; MAX_BOLTZMANN_REGISTERS];
+        for (slot, &rs) in scores.iter_mut().zip(reg_starts.iter()).take(n_regs) {
+            *slot = self.score_single_register(rs, rs + k - 1);
+        }
+        DeletionRunScore {
+            penalty_bits: boltzmann_log_mean_exp_bits(&scores[..n_regs]),
+            terminal_attenuated: is_terminal_idr_attenuated(
+                self.scored_start,
+                self.scored_end,
+                self.env_bounds,
+                self.policy.parent_folded_core_cols,
+            ),
+        }
+    }
+
+    fn score_boltzmann_with_view(&self, construct_col: ConstructColView<'_>) -> f32 {
+        self.score_boltzmann_with_view_detail(construct_col)
+            .penalty_bits
     }
 
     /// Evaluates one concrete deletion register `[r_start..=r_end]` including single-count
@@ -743,46 +847,7 @@ fn compute_deletion_bridge_3d<S>(
 pub(super) fn score_deletion_run_boltzmann_with_3d_detail(
     req: &DeletionScoreRequest<'_>,
 ) -> DeletionRunScore {
-    if req.scored_start > req.scored_end || req.scored_end >= req.profiles.len() {
-        return DeletionRunScore::default();
-    }
-    let (r_min, r_max) = req.compute_deletion_register_range();
-    if r_min == r_max {
-        return match req.indel_3d {
-            None => score_batch_deletion_run_with_policy_detail(
-                req.profiles,
-                req.scored_start,
-                req.scored_end,
-                req.env_bounds,
-                req.policy,
-            ),
-            Some(_) => DeletionRunScore {
-                penalty_bits: req.score_single_register(req.scored_start, req.scored_end),
-                terminal_attenuated: is_terminal_idr_attenuated(
-                    req.scored_start,
-                    req.scored_end,
-                    req.env_bounds,
-                    req.policy.parent_folded_core_cols,
-                ),
-            },
-        };
-    }
-    let k = req.scored_end - req.scored_start + 1;
-    let mut reg_starts = [0usize; MAX_BOLTZMANN_REGISTERS];
-    let n_regs = sample_register_range(r_min, r_max, &mut reg_starts);
-    let mut scores = [0.0_f32; MAX_BOLTZMANN_REGISTERS];
-    for (slot, &rs) in scores.iter_mut().zip(reg_starts.iter()).take(n_regs) {
-        *slot = req.score_single_register(rs, rs + k - 1);
-    }
-    DeletionRunScore {
-        penalty_bits: boltzmann_log_mean_exp_bits(&scores[..n_regs]),
-        terminal_attenuated: is_terminal_idr_attenuated(
-            req.scored_start,
-            req.scored_end,
-            req.env_bounds,
-            req.policy.parent_folded_core_cols,
-        ),
-    }
+    req.score_boltzmann_with_view_detail(ConstructColView::Projected(req.construct_at_col))
 }
 
 /// Evaluates a deletion run with universal Boltzmann Log-Mean-Exp register marginalization and
@@ -830,13 +895,16 @@ impl InsertionScoreRequest<'_> {
 
     /// Computes symmetric full-table pure-insertion Boltzmann shift bounds `(left_min, left_max)`
     /// across `0..c_len` using `O(1)`-memory modular cyclic indexing (`INV-INDEL-5`).
-    fn compute_insertion_register_range(&self) -> (usize, usize) {
+    fn compute_insertion_register_range_with_view(
+        &self,
+        construct_col: ConstructColView<'_>,
+    ) -> (usize, usize) {
         let orig_left = self.span.left_col;
         let orig_right = self.span.right_col;
         let c_len = self
             .centroid_residues
             .len()
-            .min(self.construct_at_col.len())
+            .min(construct_col.len())
             .min(self.profiles.len());
         if orig_right != orig_left + 1 || orig_right >= c_len {
             return (orig_left, orig_left);
@@ -859,8 +927,8 @@ impl InsertionScoreRequest<'_> {
             // `(k - 1 - (left_steps % k)) % k`.
             let tail_idx = (k - 1 + k - (left_steps % k)) % k;
             if ins_slice[tail_idx] != expected_aa
-                || self.construct_at_col[crossed] != Some(expected_aa)
-                || self.construct_at_col[new_left].is_none()
+                || construct_col.get(crossed) != Some(expected_aa)
+                || construct_col.get(new_left).is_none()
                 || (has_other_ins
                     && self
                         .all_insertions
@@ -882,8 +950,8 @@ impl InsertionScoreRequest<'_> {
             let expected_aa = self.ref_res_at(crossed);
             let head_idx = right_steps % k;
             if ins_slice[head_idx] != expected_aa
-                || self.construct_at_col[crossed] != Some(expected_aa)
-                || self.construct_at_col[new_right].is_none()
+                || construct_col.get(crossed) != Some(expected_aa)
+                || construct_col.get(new_right).is_none()
                 || (has_other_ins
                     && self
                         .all_insertions
@@ -897,6 +965,34 @@ impl InsertionScoreRequest<'_> {
         }
 
         (left_min, left_max)
+    }
+
+    fn score_boltzmann_with_view(&self, construct_col: ConstructColView<'_>) -> f32 {
+        if self.span.inserted_len == 0
+            || self.span.left_col >= self.span.right_col
+            || self.span.right_col >= self.profiles.len()
+        {
+            return 0.0;
+        }
+        let (left_min, left_max) = self.compute_insertion_register_range_with_view(construct_col);
+        if left_min == left_max {
+            return self.score_single_register(self.span.left_col, self.span.right_col, 0);
+        }
+        let k = self.inserted_slice().len().max(1);
+        let orig_left = self.span.left_col;
+        let mut reg_lefts = [0usize; MAX_BOLTZMANN_REGISTERS];
+        let n_regs = sample_register_range(left_min, left_max, &mut reg_lefts);
+        let mut scores = [0.0_f32; MAX_BOLTZMANN_REGISTERS];
+        for (slot, &rl) in scores.iter_mut().zip(reg_lefts.iter()).take(n_regs) {
+            let shift = if rl >= orig_left {
+                (rl - orig_left) % k
+            } else {
+                let steps = (orig_left - rl) % k;
+                (k - steps) % k
+            };
+            *slot = self.score_single_register(rl, rl + 1, shift);
+        }
+        boltzmann_log_mean_exp_bits(&scores[..n_regs])
     }
 
     fn score_single_register(&self, reg_left: usize, reg_right: usize, cyclic_shift: usize) -> f32 {
@@ -1031,31 +1127,7 @@ fn score_un_damped_insertion_3d(
 #[inline]
 #[must_use]
 pub(super) fn score_insertion_run_boltzmann_with_3d(req: &InsertionScoreRequest<'_>) -> f32 {
-    if req.span.inserted_len == 0
-        || req.span.left_col >= req.span.right_col
-        || req.span.right_col >= req.profiles.len()
-    {
-        return 0.0;
-    }
-    let (left_min, left_max) = req.compute_insertion_register_range();
-    if left_min == left_max {
-        return req.score_single_register(req.span.left_col, req.span.right_col, 0);
-    }
-    let k = req.inserted_slice().len().max(1);
-    let orig_left = req.span.left_col;
-    let mut reg_lefts = [0usize; MAX_BOLTZMANN_REGISTERS];
-    let n_regs = sample_register_range(left_min, left_max, &mut reg_lefts);
-    let mut scores = [0.0_f32; MAX_BOLTZMANN_REGISTERS];
-    for (slot, &rl) in scores.iter_mut().zip(reg_lefts.iter()).take(n_regs) {
-        let shift = if rl >= orig_left {
-            (rl - orig_left) % k
-        } else {
-            let steps = (orig_left - rl) % k;
-            (k - steps) % k
-        };
-        *slot = req.score_single_register(rl, rl + 1, shift);
-    }
-    boltzmann_log_mean_exp_bits(&scores[..n_regs])
+    req.score_boltzmann_with_view(ConstructColView::Projected(req.construct_at_col))
 }
 
 /// Cohesive parameter bundle for orphan `Mpnn3dOnly` 3D deletion scoring (`INV-INDEL-7`).
@@ -1193,6 +1265,232 @@ pub(super) fn score_mpnn_3d_insertion_run(
     }
     let w_3d = indel_3d_fusion_weight(junc.confidence, 0.0);
     (INDEL_MSA_WEIGHT_FLOOR * fb + w_3d * junc.energy_bits).min(0.0)
+}
+
+/// Borrowed window-scoped 3D structural geometry for zero-allocation analytical indel edit
+/// scoring (`INV-VEP-INDEL-HYBRID-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct Indel3dBundle<'a> {
+    /// Hoisted per-template-atom 3D indel geometry descriptors (`len == n_atoms`).
+    pub sites: &'a [Indel3dAtomSite],
+    /// Mapping from `0..wt_residues.len()` window residue index -> `Option<atom_idx0>` in `sites`.
+    pub wt_to_atom: &'a [Option<usize>],
+}
+
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Effective depth mapped cleanly into finite f32 for MsaFusionContext::reliability()"
+)]
+fn msa_context_from_reliability(r_msa: f64) -> MsaFusionContext {
+    if !r_msa.is_finite() || r_msa <= 0.0 {
+        return MsaFusionContext::ZERO;
+    }
+    let r = r_msa.clamp(0.0, 1.0);
+    if r >= 1.0 - 1e-6 {
+        return MsaFusionContext::new_sanitized(1e9_f32, 1.0);
+    }
+    let neff = (f64::from(ADAPTIVE_FUSION_NEFF_HALF_SAT) * r / (1.0 - r)) as f32;
+    MsaFusionContext::new_sanitized(neff, 1.0)
+}
+
+fn score_analytical_indel_with_msa(
+    wt_residues: &[Residue],
+    del_span: (usize, usize),
+    inserted_residues: &[Residue],
+    profiles: &[ColumnIndelProfile],
+    cov_bounds: (usize, usize),
+    r_msa: f64,
+    valid_3d: Option<&Indel3dBundle<'_>>,
+) -> f64 {
+    let (del_start, del_end) = del_span;
+    let (cov_start, cov_end) = cov_bounds;
+    let del_len = del_end - del_start;
+    let ins_len = inserted_residues.len();
+    let span_len = cov_end - cov_start;
+    let span_wt = &wt_residues[cov_start..cov_end];
+    let rel_del_start = del_start - cov_start;
+    let rel_del_end = del_end - cov_start;
+    let col_view = ConstructColView::SingleEdit {
+        wt_residues: span_wt,
+        del_start: rel_del_start,
+        del_end: rel_del_end,
+    };
+    let msa_context = msa_context_from_reliability(r_msa);
+    let indel_3d_ctx = valid_3d.map(|b| Indel3dContext {
+        sites: b.sites,
+        col_to_atom: &b.wt_to_atom[cov_start..cov_end],
+        msa_context,
+    });
+
+    let ins_span_opt =
+        (ins_len > 0 && del_start > cov_start && del_end < cov_end).then(|| IndelRunSpan {
+            left_col: rel_del_start - 1,
+            right_col: rel_del_end,
+            inserted_len: u16::try_from(ins_len).unwrap_or(u16::MAX),
+            ins_start_q0: 0,
+            after_construct_pos: None,
+        });
+    let ins_slice_spans: &[IndelRunSpan] = ins_span_opt.as_slice();
+
+    let mut total_bits = 0.0_f64;
+    if del_len > 0 {
+        let Some(env_bounds) = Span0::<CentroidCol>::from_half_open_usize(0, span_len) else {
+            return 0.0;
+        };
+        let rel_del_end_incl = rel_del_end - 1;
+        let del_req = DeletionScoreRequest {
+            profiles,
+            centroid_residues: span_wt,
+            parent_at_col: None,
+            construct_at_col: &[],
+            insertions: ins_slice_spans,
+            run_start: rel_del_start,
+            run_end: rel_del_end_incl,
+            scored_start: rel_del_start,
+            scored_end: rel_del_end_incl,
+            env_bounds,
+            active_self_glocal: false,
+            policy: BatchDeletionPolicy::default(),
+            indel_3d: indel_3d_ctx,
+        };
+        total_bits += f64::from(del_req.score_boltzmann_with_view(col_view));
+    }
+    if let Some(span) = ins_span_opt {
+        let ins_req = InsertionScoreRequest {
+            profiles,
+            centroid_residues: span_wt,
+            parent_at_col: None,
+            construct_at_col: &[],
+            construct_residues: inserted_residues,
+            all_insertions: ins_slice_spans,
+            span,
+            indel_3d: indel_3d_ctx,
+        };
+        total_bits += f64::from(ins_req.score_boltzmann_with_view(col_view));
+    }
+    if total_bits.is_finite() {
+        total_bits.min(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn score_analytical_indel_3d_only(
+    wt_residues: &[Residue],
+    del_span: (usize, usize),
+    inserted_residues: &[Residue],
+    bundle: &Indel3dBundle<'_>,
+) -> f64 {
+    let l = wt_residues.len();
+    let (del_start, del_end) = del_span;
+    let del_len = del_end - del_start;
+    let ins_len = inserted_residues.len();
+    let mut total_bits = 0.0_f64;
+    if del_len > 0 {
+        let Some(env_bounds) = Span0::<Construct>::from_half_open_usize(0, l) else {
+            return 0.0;
+        };
+        let del_score = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+            ref_residues: wt_residues,
+            ref_to_atom: bundle.wt_to_atom,
+            sites: bundle.sites,
+            buried_core_atom_mask: None,
+            start_r: del_start,
+            end_r_exclusive: del_end,
+            env_bounds,
+            parent_folded_core_span: None,
+        });
+        total_bits += f64::from(del_score.penalty_bits);
+    }
+    if ins_len > 0 && del_start > 0 && del_end < l {
+        let ins_bits = score_mpnn_3d_insertion_run(
+            del_start - 1,
+            del_end,
+            inserted_residues,
+            bundle.wt_to_atom,
+            bundle.sites,
+        );
+        total_bits += f64::from(ins_bits);
+    }
+    if total_bits.is_finite() {
+        total_bits.min(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Zero-allocation, regime-exact analytical indel edit scorer returning log₂-odds in base-2 bits
+/// (`<= 0.0`, higher = more benign, `INV-VEP-INDEL-HYBRID-1`).
+///
+/// Dispatches strictly by available modalities and explicit window-frame MSA coverage bounds:
+/// - **Identity (`mut == wt`) or equal-length substitution (`del_len == ins_len`)**: returns `0.0`.
+/// - **Dual / MSA-only** (`msa_profiles = Some((profiles, cov_start, cov_end))` AND edit covered
+///   by `[cov_start..cov_end)`): rebases column coordinates onto `profiles` and delegates directly
+///   to canonical [`score_deletion_run_boltzmann_with_3d`] and/or
+///   [`score_insertion_run_boltzmann_with_3d`] (handling deletions, insertions, delins
+///   co-occurrence, terminal insertion boundaries, cavity volume, inserted steric/charge/breaker
+///   chemistry, and Boltzmann repeat-register marginalization identically to `Prod`).
+/// - **3D-only / Uncovered-MSA-flank fallback** (`msa_profiles = None` OR edit falls outside
+///   `[cov_start..cov_end)`, with `indel_3d = Some(bundle)`): delegates directly to canonical
+///   [`score_mpnn_3d_deletion_run`] and/or [`score_mpnn_3d_insertion_run`] without fabricating
+///   Dirichlet-prior MSA penalties on unaligned flanks.
+/// - **Zero analytical modality**: returns `0.0`.
+#[must_use]
+pub fn score_analytical_indel_edit_bits(
+    wt_residues: &[Residue],
+    del_span: (usize, usize),
+    inserted_residues: &[Residue],
+    msa_profiles: Option<(&[ColumnIndelProfile], usize, usize)>,
+    r_msa: f64,
+    indel_3d: Option<&Indel3dBundle<'_>>,
+) -> f64 {
+    let l = wt_residues.len();
+    let (del_start, del_end) = del_span;
+    if l == 0 || del_start > del_end || del_end > l {
+        return 0.0;
+    }
+    let del_len = del_end - del_start;
+    let ins_len = inserted_residues.len();
+    // Identity (0 == 0) and equal-length substitutions bypass analytical indel penalties completely.
+    if del_len == ins_len {
+        return 0.0;
+    }
+    // Pure terminal insertion (no internal flanking residues on both sides): matches Prod (`0.0`).
+    if del_len == 0 && (del_start == 0 || del_start == l) {
+        return 0.0;
+    }
+
+    let valid_3d = indel_3d.filter(|b| !b.sites.is_empty() && b.wt_to_atom.len() == l);
+    let valid_msa = msa_profiles.filter(|&(profiles, cov_start, cov_end)| {
+        cov_start < cov_end && cov_end <= l && profiles.len() == cov_end - cov_start
+    });
+
+    if let Some((profiles, cov_start, cov_end)) = valid_msa {
+        let msa_covers_edit = if del_len == 0 {
+            del_start > cov_start && del_start < cov_end
+        } else {
+            del_start >= cov_start && del_end <= cov_end
+        };
+        if msa_covers_edit {
+            return score_analytical_indel_with_msa(
+                wt_residues,
+                del_span,
+                inserted_residues,
+                profiles,
+                (cov_start, cov_end),
+                r_msa,
+                valid_3d,
+            );
+        }
+    }
+
+    // 3D-only or uncovered-MSA-flank fallback: delegate directly to canonical `score_mpnn_3d_*`
+    // without fabricating Dirichlet-prior MSA penalties on unaligned flanks.
+    valid_3d.map_or(0.0, |bundle| {
+        score_analytical_indel_3d_only(wt_residues, del_span, inserted_residues, bundle)
+    })
 }
 
 #[cfg(test)]
@@ -2310,5 +2608,289 @@ mod tests {
             g_23 <= g_2 + 1e-6,
             "unmapped bridge inverted: g_23={g_23} > g_2={g_2}"
         );
+    }
+
+    fn build_synthetic_hoisted_profiles(wt: &[Residue]) -> Vec<ColumnIndelProfile> {
+        use crate::epistasis::indel_hmm::{
+            ColumnInsertionCounts, FlatMsaInsertionInput, hoist_column_indel_profiles_from_flat_msa,
+        };
+        let l = wt.len();
+        let n_rows = 24usize;
+        let mut flat_msa = Vec::with_capacity(n_rows * l);
+        for r in 0..n_rows {
+            for (c, &aa) in wt.iter().enumerate() {
+                if r > 0 && r % 4 == 0 && c == 2 {
+                    flat_msa.push(20);
+                } else {
+                    flat_msa.push(aa.as_u8());
+                }
+            }
+        }
+        let mut row_ins_offsets = vec![0u32; n_rows + 1];
+        let mut row_ins_events: Vec<(u16, u32)> = Vec::new();
+        let mut col_ins_counts = vec![ColumnInsertionCounts::default(); l];
+        for r in 0..n_rows {
+            if r > 0 && r % 3 == 0 {
+                row_ins_events.push((2, 2));
+                col_ins_counts[2].record_event(2);
+            }
+            row_ins_offsets[r + 1] = u32::try_from(row_ins_events.len()).unwrap_or(u32::MAX);
+        }
+        let prof_csr = hoist_column_indel_profiles_from_flat_msa(
+            wt,
+            &flat_msa,
+            n_rows,
+            FlatMsaInsertionInput::RowCsr {
+                row_ins_offsets: &row_ins_offsets,
+                row_ins_events: &row_ins_events,
+            },
+            18.0,
+        );
+        let prof_cnt = hoist_column_indel_profiles_from_flat_msa(
+            wt,
+            &flat_msa,
+            n_rows,
+            FlatMsaInsertionInput::ColumnCounts(&col_ins_counts),
+            18.0,
+        );
+        assert_eq!(prof_csr, prof_cnt);
+        assert_eq!(prof_csr.len(), l);
+        prof_csr
+    }
+
+    #[test]
+    fn analytical_indel_edit_identity_sub_bypass_and_zero_modality() {
+        let wt = parse_seq("ACDEFGHIKL");
+        let l = wt.len();
+        let prof = build_synthetic_hoisted_profiles(&wt);
+        let ord = SiteStructuralConfidence::ExperimentalOrdered;
+        let sites: Vec<Indel3dAtomSite> = (0..l)
+            .map(|i| {
+                make_site(
+                    (i as f32) * 3.8,
+                    0,
+                    IndelSsClass::HelixInterior,
+                    18,
+                    ord,
+                    OptionalUnitQ8::NONE,
+                )
+            })
+            .collect();
+        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
+        let bundle = Indel3dBundle {
+            sites: &sites,
+            wt_to_atom: &wt_to_atom,
+        };
+        let r_msa = f64::from(MsaFusionContext::new_sanitized(18.0, 1.0).reliability());
+
+        // Identity (mut == wt) -> exact 0.0.
+        assert_eq!(
+            score_analytical_indel_edit_bits(
+                &wt,
+                (3, 3),
+                &[],
+                Some((&prof, 0, l)),
+                r_msa,
+                Some(&bundle),
+            ),
+            0.0
+        );
+        // Equal-length substitution (del_len == ins_len > 0) -> exact 0.0 bypass.
+        assert_eq!(
+            score_analytical_indel_edit_bits(
+                &wt,
+                (3, 5),
+                &[Residue::A, Residue::V],
+                Some((&prof, 0, l)),
+                r_msa,
+                Some(&bundle),
+            ),
+            0.0
+        );
+        // Zero analytical modality -> exact 0.0.
+        assert_eq!(
+            score_analytical_indel_edit_bits(&wt, (4, 5), &[], None, 0.0, None),
+            0.0
+        );
+        // Pure terminal insertions -> exact 0.0.
+        for pos in [0usize, l] {
+            assert_eq!(
+                score_analytical_indel_edit_bits(
+                    &wt,
+                    (pos, pos),
+                    &[Residue::G],
+                    Some((&prof, 0, l)),
+                    r_msa,
+                    Some(&bundle),
+                ),
+                0.0
+            );
+        }
+    }
+
+    #[test]
+    fn analytical_indel_edit_regime_exact_dispatch_and_delins() {
+        let wt = parse_seq("ACDEFGHIKL");
+        let l = wt.len();
+        let prof = build_synthetic_hoisted_profiles(&wt);
+        let ord = SiteStructuralConfidence::ExperimentalOrdered;
+        let sites: Vec<Indel3dAtomSite> = (0..l)
+            .map(|i| {
+                make_site(
+                    (i as f32) * 3.8,
+                    0,
+                    IndelSsClass::HelixInterior,
+                    18,
+                    ord,
+                    OptionalUnitQ8::NONE,
+                )
+            })
+            .collect();
+        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
+        let bundle = Indel3dBundle {
+            sites: &sites,
+            wt_to_atom: &wt_to_atom,
+        };
+        let r_msa = f64::from(MsaFusionContext::new_sanitized(18.0, 1.0).reliability());
+
+        let s_msa =
+            score_analytical_indel_edit_bits(&wt, (5, 6), &[], Some((&prof, 0, l)), r_msa, None);
+        let s_dual = score_analytical_indel_edit_bits(
+            &wt,
+            (5, 6),
+            &[],
+            Some((&prof, 0, l)),
+            r_msa,
+            Some(&bundle),
+        );
+        let s_3d = score_analytical_indel_edit_bits(&wt, (5, 6), &[], None, 0.0, Some(&bundle));
+        assert!(s_msa < 0.0 && s_dual < 0.0 && s_3d < 0.0);
+
+        let expected_3d = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+            ref_residues: &wt,
+            ref_to_atom: &wt_to_atom,
+            sites: &sites,
+            buried_core_atom_mask: None,
+            start_r: 5,
+            end_r_exclusive: 6,
+            env_bounds: con_span(0, l - 1),
+            parent_folded_core_span: None,
+        })
+        .penalty_bits;
+        assert!((s_3d - f64::from(expected_3d)).abs() < 1e-6);
+
+        let ins_3d =
+            score_analytical_indel_edit_bits(&wt, (5, 5), &[Residue::P], None, 0.0, Some(&bundle));
+        let expected_ins_3d = score_mpnn_3d_insertion_run(4, 5, &[Residue::P], &wt_to_atom, &sites);
+        assert!((ins_3d - f64::from(expected_ins_3d)).abs() < 1e-6);
+
+        let delins_dual = score_analytical_indel_edit_bits(
+            &wt,
+            (4, 6),
+            &[Residue::P],
+            Some((&prof, 0, l)),
+            r_msa,
+            Some(&bundle),
+        );
+        let del_only_dual = score_analytical_indel_edit_bits(
+            &wt,
+            (4, 6),
+            &[],
+            Some((&prof, 0, l)),
+            r_msa,
+            Some(&bundle),
+        );
+        assert!(delins_dual < del_only_dual);
+    }
+
+    #[test]
+    fn partial_span_msa_uncovered_flank_abstains_to_3d_only_and_rebases_covered_edits() {
+        let wt = parse_seq("ACDEFGHIKL");
+        let l = wt.len();
+        // Partial-span MSA covering ONLY columns [3..8) (length 5).
+        let partial_profiles = vec![uniform_profile(-4.2, -0.55, -1.4, 1.5); 5];
+        let ord = SiteStructuralConfidence::ExperimentalOrdered;
+        let sites: Vec<Indel3dAtomSite> = (0..l)
+            .map(|i| {
+                make_site(
+                    (i as f32) * 3.8,
+                    0,
+                    IndelSsClass::HelixInterior,
+                    16,
+                    ord,
+                    OptionalUnitQ8::NONE,
+                )
+            })
+            .collect();
+        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
+        let bundle = Indel3dBundle {
+            sites: &sites,
+            wt_to_atom: &wt_to_atom,
+        };
+
+        // 1. Deletion on uncovered N-flank [1..2) MUST abstain from MSA:
+        //    - With no 3D -> exact 0.0 (never fabricating Dirichlet-prior penalties!).
+        assert_eq!(
+            score_analytical_indel_edit_bits(
+                &wt,
+                (1, 2),
+                &[],
+                Some((&partial_profiles, 3, 8)),
+                0.7,
+                None,
+            ),
+            0.0
+        );
+        //    - With 3D -> exact 3D-only fallback matching `msa_profiles = None`.
+        let flank_with_partial_msa = score_analytical_indel_edit_bits(
+            &wt,
+            (1, 2),
+            &[],
+            Some((&partial_profiles, 3, 8)),
+            0.7,
+            Some(&bundle),
+        );
+        let flank_3d_only =
+            score_analytical_indel_edit_bits(&wt, (1, 2), &[], None, 0.0, Some(&bundle));
+        assert_eq!(flank_with_partial_msa.to_bits(), flank_3d_only.to_bits());
+        assert!(flank_with_partial_msa < 0.0);
+
+        // 2. Insertion straddling boundary `del_start = 3` (left flank col 2 uncovered) abstains to 3D-only.
+        let boundary_ins = score_analytical_indel_edit_bits(
+            &wt,
+            (3, 3),
+            &[Residue::G],
+            Some((&partial_profiles, 3, 8)),
+            0.7,
+            Some(&bundle),
+        );
+        let boundary_ins_3d =
+            score_analytical_indel_edit_bits(&wt, (3, 3), &[Residue::G], None, 0.0, Some(&bundle));
+        assert_eq!(boundary_ins.to_bits(), boundary_ins_3d.to_bits());
+
+        // 3. Covered deletion [5..6) rebases onto `partial_profiles[2]` identically to full-frame slice.
+        let rebased_cov = score_analytical_indel_edit_bits(
+            &wt,
+            (5, 6),
+            &[],
+            Some((&partial_profiles, 3, 8)),
+            0.7,
+            Some(&bundle),
+        );
+        let sub_wt = &wt[3..8];
+        let sub_w2a = &wt_to_atom[3..8];
+        let sub_bundle = Indel3dBundle {
+            sites: &sites,
+            wt_to_atom: sub_w2a,
+        };
+        let direct_sub = score_analytical_indel_edit_bits(
+            sub_wt,
+            (2, 3),
+            &[],
+            Some((&partial_profiles, 0, 5)),
+            0.7,
+            Some(&sub_bundle),
+        );
+        assert_eq!(rebased_cov.to_bits(), direct_sub.to_bits());
     }
 }

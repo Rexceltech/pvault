@@ -23,7 +23,11 @@ use crate::reader::epistasis_pool::{
 };
 use core::ops::ControlFlow;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
-use pvault_3d::hse::{PerResidue3dQuality, compute_hse_up_down_counts};
+use pvault_3d::hse::{
+    PerResidue3dQuality, SiteFusionTrackInput, build_site_fusion_reliability_track,
+    compute_hse_up_down_counts, overlay_oligomeric_interface_onto_reliability,
+};
+use pvault_3d::indel_3d::{Indel3dProfileInput, build_indel_3d_atom_sites};
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_codec::delta_codec::{
@@ -31,14 +35,17 @@ use pvault_codec::delta_codec::{
     drive_rans_delta_visitor,
 };
 use pvault_core::biophysics::pvvep::{
-    NUM_AA_CHANNELS, NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, PvvepApcMiCsr, PvvepPhyloMsaInput,
-    PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE, f16_bits_to_f32,
-    f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
+    MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, PvvepApcMiCsr,
+    PvvepPhyloMsaInput, PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE,
+    f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
 };
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::epistasis::{
-    FLAT_MSA_GAP_BYTE, MI_COVERAGE_DAMPING_KAPPA, MIN_EPISTASIS_SEQ_SEP, MIN_GEMME_SAMPLED_ROWS,
-    PottsSolvePolicy, SampledRowBitmask, compute_gemme_epistasis_from_flat_msa,
+    ColumnIndelProfile, ColumnInsertionCounts, FLAT_MSA_GAP_BYTE, FlatMsaInsertionInput,
+    Indel3dAtomSite, Indel3dBundle, MI_COVERAGE_DAMPING_KAPPA, MIN_EPISTASIS_SEQ_SEP,
+    MIN_GEMME_SAMPLED_ROWS, MsaFusionContext, PottsSolvePolicy, SampledRowBitmask,
+    build_tm_helix_mask, compute_gemme_epistasis_from_flat_msa,
+    hoist_column_indel_profiles_from_flat_msa, project_seq_mask_to_atoms,
 };
 use pvault_core::types::{
     CentroidCol, Construct, ConstructPos0, FrameProjection, P3dChainId, RawClusterMeta, Residue,
@@ -49,6 +56,7 @@ use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::format::{CrossTableJoinKey, ResolvedP3dChain};
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Maximum aligned rows materialized for Full-tier `PVVEP01` phylogenetic MSA summarization
@@ -94,6 +102,7 @@ pub struct BitmaskMiScratch {
 pub struct VepPhyloMsaScratch {
     flat_msa: Vec<u8>,
     flat_ins: Vec<u8>,
+    col_ins_counts: Vec<ColumnInsertionCounts>,
     tier_msa: Vec<u8>,
     tier_ins: Vec<u8>,
     tier_identities: Vec<f32>,
@@ -187,6 +196,79 @@ pub struct ResolvedVepBackbone {
     pub p3d_chain_id: Option<P3dChainId>,
     pub states_3di: Option<Vec<State3Di>>,
     pub resolution_hundredths: u16,
+}
+
+/// Window-scoped Durbin et al. (1998) profile-HMM indel parameters hoisted in-memory in the
+/// same single pass as [`OwnedPvvepPhyloMsa`], preserving explicit window-local MSA coverage
+/// bounds `[cov_start..cov_end)` so partial-span `.a2m` alignments rebase columns accurately
+/// and abstain on uncovered flanks (`INV-VEP-INDEL-HYBRID-1`).
+#[derive(Clone, Debug)]
+pub struct OwnedVepAnalyticalMsa {
+    /// Per-column Durbin profiles covering `window_wt[cov_start..cov_end]`
+    /// (`profiles.len() == cov_end - cov_start`).
+    pub profiles: Vec<ColumnIndelProfile>,
+    /// Inclusive 0-based start offset inside the window (`0 <= cov_start < cov_end <= win_len`).
+    pub cov_start: usize,
+    /// Exclusive 0-based end offset inside the window.
+    pub cov_end: usize,
+    /// Smooth MSA evolutionary precision `r_MSA in [0.0, 1.0]`.
+    pub r_msa: f64,
+}
+
+/// Owned window-scoped 3D structural geometry for normal-length (`L <= MAX_VEP_SEQ_LEN`) hybrid
+/// indel scoring (`INV-VEP-INDEL-HYBRID-1`).
+#[derive(Clone, Debug)]
+pub struct OwnedAnalyticalIndel3d {
+    pub sites: Vec<Indel3dAtomSite>,
+    pub wt_to_atom: Vec<Option<usize>>,
+}
+
+impl OwnedAnalyticalIndel3d {
+    #[inline]
+    #[must_use]
+    pub fn as_bundle(&self) -> Indel3dBundle<'_> {
+        Indel3dBundle {
+            sites: &self.sites,
+            wt_to_atom: &self.wt_to_atom,
+        }
+    }
+}
+
+/// Coherent full-fragment 3D structure with full-chain `DSSP`, `HSE_up/down`, `State3Di`, and
+/// modality-pure `pLDDT` / resolution precomputed once at full-fragment scope, paired with a
+/// fragment-owned monotonic `wt_to_frag_res` map (`len == wt.len()`).
+///
+/// Overlapping fragments retain independent coordinate frames and `wt_to_frag_res` tables so
+/// disconnected rigid PDB or `.p3d` tiles are never merged into one 3D frame.
+#[derive(Clone, Debug)]
+pub struct ResolvedVepFragment {
+    pub modality: PvvepStructureModality,
+    pub resolution_hundredths: u16,
+    pub p3d_chain_id: Option<P3dChainId>,
+    pub atoms0: Vec<BackboneResidueAtoms>,
+    pub atom_valid: Vec<bool>,
+    pub dssp_3di_u8: Vec<u8>,
+    pub hse_up_down: Vec<f32>,
+    pub plddt: Option<Vec<f32>>,
+    pub wt_to_frag_res: Vec<Option<u32>>,
+    /// Precomputed full-fragment 3D indel geometry (`Some` only when requested for
+    /// `VepIndelScoringMode::Hybrid` on indel tracks; `None` on substitutions and `PurePotts`).
+    pub indel_3d_sites: Option<Vec<Indel3dAtomSite>>,
+}
+
+/// Projected giant-protein window 3D payload returned by
+/// [`ResolvedGiantVep3d::project_window_struct_3d_and_indel`].
+pub struct ProjectedGiantWindow3d<'a> {
+    pub struct_3d: OwnedPvvepStruct3d,
+    pub p3d_chain_id: Option<P3dChainId>,
+    pub indel_3d: Option<(&'a [Indel3dAtomSite], Vec<Option<usize>>)>,
+}
+
+/// Assay-level container of independent coherent structural fragments for giant-protein
+/// (`wt.len() > MAX_VEP_SEQ_LEN`) window projection in $O(L_{\text{win}})$ time.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedGiantVep3d {
+    pub fragments: Vec<ResolvedVepFragment>,
 }
 
 /// Single-pass delta visitor decoding centroid columns (`0..20` or `CENTROID_GAP_BYTE`) and
@@ -698,14 +780,40 @@ fn backbone_atoms_finite(bb: &BackboneResidueAtoms) -> bool {
         && bb.o.iter().all(|v| v.is_finite())
 }
 
-/// Builds an [`OwnedPvvepStruct3d`] projected onto `anchor` from a [`ResolvedVepBackbone`],
-/// preserving modality purity (strictly zeroing `pLDDT` on experimental structures and passing
-/// experimental resolution cleanly) and matching `PVVSHD01` `f16` feature quantization bit-for-bit.
-#[must_use]
-pub fn build_vep_struct_3d_from_backbone(
+fn build_indel_3d_sites_for_backbone(
+    bb: &ResolvedBackbone,
+    wt: &[Residue],
+    wt_to_atom: &[Option<usize>],
+) -> Vec<Indel3dAtomSite> {
+    let quality_track = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
+    let wt_tm_mask = build_tm_helix_mask(wt);
+    let atom_tm_mask =
+        project_seq_mask_to_atoms(wt_tm_mask.as_deref(), wt_to_atom, bb.atoms0.len());
+    let mut atom_reliability = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+        atoms: &bb.atoms0,
+        residues: Some(&bb.residues),
+        gap_runs: &bb.gap_runs,
+        quality: quality_track,
+        tm_atom_mask: atom_tm_mask.as_deref(),
+        atom_conservation: None,
+    });
+    if let Some(iface_mask) = bb.oligomer_interface_mask.as_deref() {
+        overlay_oligomeric_interface_onto_reliability(iface_mask, &mut atom_reliability);
+    }
+    build_indel_3d_atom_sites(&Indel3dProfileInput {
+        atoms: &bb.atoms0,
+        native_residues: Some(&bb.residues),
+        gap_runs: &bb.gap_runs,
+        reliability: &atom_reliability,
+        mpnn_ddg_nats: None,
+    })
+}
+
+fn build_vep_struct_3d_inner(
     anchor: &[Residue],
     resolved: &ResolvedVepBackbone,
-) -> Option<OwnedPvvepStruct3d> {
+    build_indel_3d: bool,
+) -> Option<(OwnedPvvepStruct3d, Option<OwnedAnalyticalIndel3d>)> {
     let bb = &resolved.backbone;
     let l = anchor.len();
     if l == 0 || bb.atoms0.is_empty() || bb.atoms0.len() != bb.residues.len() {
@@ -716,6 +824,7 @@ pub fn build_vep_struct_3d_from_backbone(
     let mut coord_n_ca_c_o = vec![0.0_f32; l * 12];
     let mut coord_mask = vec![false; l];
     let mut coord_mask_u8 = vec![0u8; l];
+    let mut wt_to_atom = build_indel_3d.then(|| vec![None; l]);
 
     let modality = if bb.is_experimental {
         PvvepStructureModality::Experimental
@@ -742,6 +851,11 @@ pub fn build_vep_struct_3d_from_backbone(
         coord_mask[q_idx] = true;
         coord_mask_u8[q_idx] = 1;
         modeled_cnt += 1;
+        if let Some(ref mut w2a) = wt_to_atom
+            && w2a[q_idx].is_none()
+        {
+            w2a[q_idx] = Some(c_idx);
+        }
 
         if let (Some(p_vec), PerResidue3dQuality::PredictedPlddt(qs)) = (plddt.as_mut(), quality)
             && let Some(&q_byte) = qs.get(c_idx)
@@ -771,15 +885,49 @@ pub fn build_vep_struct_3d_from_backbone(
         0
     };
 
-    Some(OwnedPvvepStruct3d {
-        modality,
-        resolution_hundredths,
-        coord_n_ca_c_o,
-        coord_mask,
-        dssp_3di_u8,
-        hse_up_down,
-        plddt,
-    })
+    let analytical_3d = wt_to_atom.map(|w2a| {
+        let sites = build_indel_3d_sites_for_backbone(bb, anchor, &w2a);
+        OwnedAnalyticalIndel3d {
+            sites,
+            wt_to_atom: w2a,
+        }
+    });
+
+    Some((
+        OwnedPvvepStruct3d {
+            modality,
+            resolution_hundredths,
+            coord_n_ca_c_o,
+            coord_mask,
+            dssp_3di_u8,
+            hse_up_down,
+            plddt,
+        },
+        analytical_3d,
+    ))
+}
+
+/// Builds an [`OwnedPvvepStruct3d`] projected onto `anchor` from a [`ResolvedVepBackbone`],
+/// preserving modality purity (strictly zeroing `pLDDT` on experimental structures and passing
+/// experimental resolution cleanly) and matching `PVVSHD01` `f16` feature quantization bit-for-bit.
+#[must_use]
+pub fn build_vep_struct_3d_from_backbone(
+    anchor: &[Residue],
+    resolved: &ResolvedVepBackbone,
+) -> Option<OwnedPvvepStruct3d> {
+    build_vep_struct_3d_inner(anchor, resolved, false).map(|(s, _)| s)
+}
+
+/// Builds both [`OwnedPvvepStruct3d`] and window-scoped [`OwnedAnalyticalIndel3d`] in a single
+/// alignment pass for `VepIndelScoringMode::Hybrid` on normal-length (`L <= MAX_VEP_SEQ_LEN`)
+/// indel tracks (`INV-VEP-INDEL-HYBRID-1`).
+#[must_use]
+pub fn build_vep_struct_3d_and_indel_from_backbone(
+    anchor: &[Residue],
+    resolved: &ResolvedVepBackbone,
+) -> Option<(OwnedPvvepStruct3d, OwnedAnalyticalIndel3d)> {
+    let (s3d, a3d) = build_vep_struct_3d_inner(anchor, resolved, true)?;
+    Some((s3d, a3d?))
 }
 
 fn resolved_vep_backbone_from_p3d_chain(
@@ -957,6 +1105,826 @@ pub fn slice_vep_backbone_for_window(
         return Some(resolved.clone());
     }
     None
+}
+
+const GIANT_ALIGN_KMER_LEN: usize = 5;
+const GIANT_ALIGN_MAX_KMER_OCC: u16 = 32;
+const GIANT_ALIGN_MATCH_SCORE: i32 = 2;
+const GIANT_ALIGN_MISMATCH_PENALTY: i32 = 3;
+const GIANT_ALIGN_X_DROP: i32 = 12;
+const GIANT_ALIGN_MIN_MATCHED_RESIDUES: usize = 16;
+const GIANT_ALIGN_MIN_IDENTITY_PCT: usize = 85;
+const GIANT_ALIGN_MAX_ANCHORS: usize = 4_096;
+const GIANT_ALIGN_CHAIN_LOOKBACK: usize = 64;
+const GIANT_ALIGN_TOP_PREDS: usize = 8;
+const GIANT_ALIGN_GAP_OPEN_PENALTY: i32 = 8;
+const GIANT_ALIGN_MAX_JUNCTION_OVERLAP: usize = 16;
+const GIANT_P3D_MAX_FRAGMENTS: usize = 16;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct CollinearAnchor {
+    wt_start: usize,
+    frag_start: usize,
+    len: usize,
+    score: i32,
+}
+
+impl CollinearAnchor {
+    #[inline]
+    const fn wt_end(self) -> usize {
+        self.wt_start + self.len
+    }
+
+    #[inline]
+    const fn frag_end(self) -> usize {
+        self.frag_start + self.len
+    }
+
+    #[inline]
+    fn diag(self) -> i64 {
+        let w = i64::try_from(self.wt_start).unwrap_or(i64::MAX);
+        let f = i64::try_from(self.frag_start).unwrap_or(i64::MAX);
+        w - f
+    }
+}
+
+#[inline]
+fn encode_canonical_kmer5(seq: &[Residue], start: usize) -> Option<u32> {
+    let mut code = 0u32;
+    for r in seq.get(start..start + GIANT_ALIGN_KMER_LEN)? {
+        let aa = r.as_u8();
+        if aa >= 20 {
+            return None;
+        }
+        code = (code << 5) | u32::from(aa);
+    }
+    Some(code)
+}
+
+fn build_wt_kmer5_index(wt: &[Residue]) -> (HashMap<u32, (u32, u16)>, Vec<u32>) {
+    let mut next = vec![u32::MAX; wt.len()];
+    let mut index: HashMap<u32, (u32, u16)> = HashMap::with_capacity(wt.len());
+    if wt.len() < GIANT_ALIGN_KMER_LEN {
+        return (index, next);
+    }
+    let n_kmers = wt.len() - GIANT_ALIGN_KMER_LEN + 1;
+    for (w_pos, next_slot) in next.iter_mut().enumerate().take(n_kmers) {
+        let Some(code) = encode_canonical_kmer5(wt, w_pos) else {
+            continue;
+        };
+        let Ok(w_u32) = u32::try_from(w_pos) else {
+            break;
+        };
+        index
+            .entry(code)
+            .and_modify(|(head, cnt)| {
+                if *cnt < GIANT_ALIGN_MAX_KMER_OCC {
+                    *next_slot = *head;
+                    *head = w_u32;
+                    *cnt += 1;
+                } else {
+                    *cnt = u16::MAX;
+                }
+            })
+            .or_insert((w_u32, 1));
+    }
+    (index, next)
+}
+
+fn extend_ungapped_xdrop_anchor(
+    wt: &[Residue],
+    frag: &[Residue],
+    w_seed: usize,
+    f_seed: usize,
+    min_f: usize,
+) -> CollinearAnchor {
+    let mut f = f_seed;
+    let mut w = w_seed;
+    let mut cur_s = 0i32;
+    let mut best_left_s = 0i32;
+    let mut best_left = f_seed;
+    while f > min_f && w > 0 {
+        f -= 1;
+        w -= 1;
+        if wt[w] == frag[f] && wt[w].as_u8() < 20 {
+            cur_s += GIANT_ALIGN_MATCH_SCORE;
+            if cur_s > best_left_s {
+                best_left_s = cur_s;
+                best_left = f;
+            }
+        } else {
+            cur_s -= GIANT_ALIGN_MISMATCH_PENALTY;
+            if best_left_s - cur_s > GIANT_ALIGN_X_DROP {
+                break;
+            }
+        }
+    }
+
+    let seed_end_f = f_seed + GIANT_ALIGN_KMER_LEN;
+    let mut rf = seed_end_f;
+    let mut rw = w_seed + GIANT_ALIGN_KMER_LEN;
+    cur_s = 0;
+    let mut best_right_s = 0i32;
+    let mut best_right = seed_end_f;
+    while rf < frag.len() && rw < wt.len() {
+        if wt[rw] == frag[rf] && wt[rw].as_u8() < 20 {
+            cur_s += GIANT_ALIGN_MATCH_SCORE;
+            if cur_s > best_right_s {
+                best_right_s = cur_s;
+                best_right = rf + 1;
+            }
+        } else {
+            cur_s -= GIANT_ALIGN_MISMATCH_PENALTY;
+            if best_right_s - cur_s > GIANT_ALIGN_X_DROP {
+                break;
+            }
+        }
+        rf += 1;
+        rw += 1;
+    }
+
+    let wt_start = w_seed - (f_seed - best_left);
+    let len = best_right - best_left;
+    let seed_score = i32::try_from(GIANT_ALIGN_KMER_LEN).unwrap_or(5) * GIANT_ALIGN_MATCH_SCORE;
+    CollinearAnchor {
+        wt_start,
+        frag_start: best_left,
+        len,
+        score: seed_score
+            .saturating_add(best_left_s)
+            .saturating_add(best_right_s),
+    }
+}
+
+fn extract_collinear_anchors(wt: &[Residue], frag: &[Residue]) -> Vec<CollinearAnchor> {
+    if wt.len() < GIANT_ALIGN_KMER_LEN || frag.len() < GIANT_ALIGN_KMER_LEN {
+        return Vec::new();
+    }
+    let (index, next) = build_wt_kmer5_index(wt);
+    let mut diag_covered_end: HashMap<i64, usize> = HashMap::new();
+    let mut anchors = Vec::new();
+
+    for f_pos in 0..=frag.len() - GIANT_ALIGN_KMER_LEN {
+        let Some(code) = encode_canonical_kmer5(frag, f_pos) else {
+            continue;
+        };
+        let Some(&(head, cnt)) = index.get(&code) else {
+            continue;
+        };
+        if cnt == u16::MAX {
+            continue;
+        }
+        let mut w_cur = head;
+        while w_cur != u32::MAX {
+            let w_pos = w_cur as usize;
+            let diag =
+                i64::try_from(w_pos).unwrap_or(i64::MAX) - i64::try_from(f_pos).unwrap_or(i64::MAX);
+            let covered_end = diag_covered_end.get(&diag).copied().unwrap_or(0);
+            if f_pos >= covered_end {
+                let anchor = extend_ungapped_xdrop_anchor(wt, frag, w_pos, f_pos, covered_end);
+                diag_covered_end.insert(diag, anchor.frag_end());
+                anchors.push(anchor);
+            }
+            w_cur = next[w_pos];
+        }
+    }
+
+    if anchors.len() > GIANT_ALIGN_MAX_ANCHORS {
+        anchors.sort_unstable_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.frag_start.cmp(&b.frag_start))
+                .then_with(|| a.wt_start.cmp(&b.wt_start))
+        });
+        anchors.truncate(GIANT_ALIGN_MAX_ANCHORS);
+    }
+    anchors.sort_unstable_by(|a, b| {
+        a.frag_start
+            .cmp(&b.frag_start)
+            .then_with(|| a.wt_start.cmp(&b.wt_start))
+            .then_with(|| b.len.cmp(&a.len))
+    });
+    anchors.dedup_by(|a, b| {
+        a.frag_start == b.frag_start && a.wt_start == b.wt_start && a.len == b.len
+    });
+    anchors
+}
+
+fn chain_collinear_anchors(anchors: &[CollinearAnchor]) -> Vec<usize> {
+    let m = anchors.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let mut dp = vec![0i32; m];
+    let mut prev: Vec<Option<usize>> = vec![None; m];
+    let mut top_preds: Vec<(i32, i64, usize)> = Vec::with_capacity(GIANT_ALIGN_TOP_PREDS + 1);
+
+    let consider_pred =
+        |j: usize, i: usize, dp_i: i32, best_dp: &mut i32, best_prev: &mut Option<usize>| {
+            let a_i = anchors[i];
+            let a_j = anchors[j];
+            if a_i.frag_start >= a_j.frag_start
+                || a_i.wt_start >= a_j.wt_start
+                || a_i.frag_end() >= a_j.frag_end()
+                || a_i.wt_end() >= a_j.wt_end()
+            {
+                return;
+            }
+            let ov_f = a_i.frag_end().saturating_sub(a_j.frag_start);
+            let ov_w = a_i.wt_end().saturating_sub(a_j.wt_start);
+            let ov = ov_f.max(ov_w);
+            if ov > GIANT_ALIGN_MAX_JUNCTION_OVERLAP || ov >= a_j.len || ov >= a_i.len {
+                return;
+            }
+            let trim_pen = i32::try_from(ov)
+                .unwrap_or(i32::MAX)
+                .saturating_mul(GIANT_ALIGN_MATCH_SCORE);
+            let eff_score = a_j.score.saturating_sub(trim_pen);
+            if eff_score <= 0 {
+                return;
+            }
+            let delta_diag = a_j.diag().abs_diff(a_i.diag());
+            let jump_pen = if delta_diag == 0 {
+                0
+            } else {
+                let log_pen = i32::try_from(delta_diag.ilog2().min(8)).unwrap_or(8);
+                GIANT_ALIGN_GAP_OPEN_PENALTY + log_pen
+            };
+            let cand = dp_i.saturating_add(eff_score).saturating_sub(jump_pen);
+            if cand > *best_dp {
+                *best_dp = cand;
+                *best_prev = Some(i);
+            }
+        };
+
+    let mut best_end = 0usize;
+    let mut best_total = i32::MIN;
+    for j in 0..m {
+        let mut best_dp = anchors[j].score;
+        let mut best_prev = None;
+        let lo = j.saturating_sub(GIANT_ALIGN_CHAIN_LOOKBACK);
+        for (i, &dp_i) in dp.iter().enumerate().take(j).skip(lo) {
+            consider_pred(j, i, dp_i, &mut best_dp, &mut best_prev);
+        }
+        for &(_, _, i) in &top_preds {
+            if i < lo {
+                consider_pred(j, i, dp[i], &mut best_dp, &mut best_prev);
+            }
+        }
+        dp[j] = best_dp;
+        prev[j] = best_prev;
+        if best_dp > best_total {
+            best_total = best_dp;
+            best_end = j;
+        }
+
+        let diag_j = anchors[j].diag();
+        if let Some(slot) = top_preds.iter_mut().find(|(_, d, _)| *d == diag_j) {
+            if best_dp > slot.0 {
+                *slot = (best_dp, diag_j, j);
+            }
+        } else {
+            top_preds.push((best_dp, diag_j, j));
+            if top_preds.len() > GIANT_ALIGN_TOP_PREDS {
+                top_preds.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+                top_preds.truncate(GIANT_ALIGN_TOP_PREDS);
+            }
+        }
+    }
+
+    let mut chain = Vec::new();
+    let mut cur = Some(best_end);
+    while let Some(idx) = cur {
+        chain.push(idx);
+        cur = prev[idx];
+    }
+    chain.reverse();
+    chain
+}
+
+/// Linear-time ($O(L_{\text{wt}} + L_{\text{frag}})$) k-mer-seeded strictly monotonic collinear
+/// multi-anchor chainer mapping 0-based `wt` positions onto fragment residue indices, bridging
+/// internal missing-density loops (`PolymerGapRun` jumps) and enforcing `>= 0.85` aligned identity
+/// and `>= 16` matched residues without $O(L_{\text{wt}} \cdot L_{\text{frag}})$ Gotoh DP.
+#[must_use]
+pub fn align_fragment_to_wt_collinear(
+    wt: &[Residue],
+    frag: &[Residue],
+) -> Option<Vec<Option<u32>>> {
+    if wt.len() < GIANT_ALIGN_MIN_MATCHED_RESIDUES || frag.len() < GIANT_ALIGN_MIN_MATCHED_RESIDUES
+    {
+        return None;
+    }
+
+    // Fast path: exact prefix match (e.g., full-length or N-terminal partial-length AFDB PDBs).
+    if frag.len() <= wt.len() && &wt[..frag.len()] == frag {
+        let canonical_matches = frag.iter().filter(|r| r.as_u8() < 20).count();
+        if canonical_matches >= GIANT_ALIGN_MIN_MATCHED_RESIDUES
+            && canonical_matches * 100 >= frag.len() * GIANT_ALIGN_MIN_IDENTITY_PCT
+        {
+            let mut map = vec![None; wt.len()];
+            for (idx, slot) in map.iter_mut().enumerate().take(frag.len()) {
+                *slot = u32::try_from(idx).ok();
+            }
+            return Some(map);
+        }
+    }
+
+    let anchors = extract_collinear_anchors(wt, frag);
+    if anchors.is_empty() {
+        return None;
+    }
+    let chain = chain_collinear_anchors(&anchors);
+    if chain.is_empty() {
+        return None;
+    }
+
+    let mut wt_to_frag = vec![None; wt.len()];
+    let mut cursor_wt = 0usize;
+    let mut cursor_frag = 0usize;
+    let mut aligned_total = 0usize;
+    let mut identical_total = 0usize;
+
+    for anchor_idx in chain {
+        let anchor = anchors[anchor_idx];
+        let skip = cursor_wt
+            .saturating_sub(anchor.wt_start)
+            .max(cursor_frag.saturating_sub(anchor.frag_start));
+        if skip >= anchor.len {
+            continue;
+        }
+        for k in skip..anchor.len {
+            let w_i = anchor.wt_start + k;
+            let f_i = anchor.frag_start + k;
+            let Ok(f_u32) = u32::try_from(f_i) else {
+                return None;
+            };
+            wt_to_frag[w_i] = Some(f_u32);
+            aligned_total += 1;
+            if wt[w_i] == frag[f_i] && wt[w_i].as_u8() < 20 {
+                identical_total += 1;
+            }
+        }
+        cursor_wt = anchor.wt_end();
+        cursor_frag = anchor.frag_end();
+    }
+
+    if aligned_total < GIANT_ALIGN_MIN_MATCHED_RESIDUES
+        || identical_total * 100 < aligned_total * GIANT_ALIGN_MIN_IDENTITY_PCT
+    {
+        return None;
+    }
+
+    Some(wt_to_frag)
+}
+
+/// Precomputes full-fragment `DSSP`, `HSE_up/down`, `State3Di`, and modality-pure `pLDDT` /
+/// resolution once over a coherent fragment and aligns it onto `wt` via linear-time collinear
+/// multi-anchor chaining (`align_fragment_to_wt_collinear`), optionally also precomputing
+/// full-fragment [`Indel3dAtomSite`] geometry (`build_indel_3d = true`, used strictly by
+/// `VepIndelScoringMode::Hybrid` on indel tracks so giant windows incur zero re-DSSP boundary
+/// corruption and substitution tracks incur `0 ms` overhead).
+#[must_use]
+pub fn build_resolved_vep_fragment_with_indel_3d(
+    wt: &[Residue],
+    resolved: &ResolvedVepBackbone,
+    build_indel_3d: bool,
+) -> Option<ResolvedVepFragment> {
+    let bb = &resolved.backbone;
+    let n_frag = bb.atoms0.len();
+    if wt.is_empty() || n_frag == 0 || bb.residues.len() != n_frag {
+        return None;
+    }
+
+    let wt_to_frag_res = align_fragment_to_wt_collinear(wt, &bb.residues)?;
+    let atom_valid: Vec<bool> = bb.atoms0.iter().map(backbone_atoms_finite).collect();
+    let has_any_valid = wt_to_frag_res
+        .iter()
+        .any(|opt| opt.is_some_and(|fi| atom_valid.get(fi as usize).copied().unwrap_or(false)));
+    if !has_any_valid {
+        return None;
+    }
+
+    let modality = if bb.is_experimental {
+        PvvepStructureModality::Experimental
+    } else {
+        PvvepStructureModality::AlphaFold
+    };
+    let resolution_hundredths = if modality == PvvepStructureModality::Experimental {
+        resolved.resolution_hundredths
+    } else {
+        0
+    };
+
+    let gap_runs = canonicalize_polymer_gap_runs(&bb.gap_runs, n_frag);
+    let dssp =
+        compute_dssp_secondary_structure_with_gaps(&bb.atoms0, Some(&bb.residues), &gap_runs);
+    let hse_counts = compute_hse_up_down_counts(&bb.atoms0);
+    let computed_3di;
+    let states_3di: &[State3Di] = match resolved.states_3di.as_deref() {
+        Some(s) if s.len() == n_frag => s,
+        _ => {
+            computed_3di = extract_3di_sequence_with_gaps(&bb.atoms0, &gap_runs);
+            &computed_3di
+        }
+    };
+
+    let mut dssp_3di_u8 = vec![pack_dssp_3di_u8(0, STATE3DI_UNMODELED_CODE); n_frag];
+    let mut hse_up_down = vec![0.0_f32; n_frag * 2];
+    for c_idx in 0..n_frag {
+        if !atom_valid[c_idx] {
+            continue;
+        }
+        let dssp_2bit = match dssp
+            .states
+            .get(c_idx)
+            .copied()
+            .unwrap_or(SecondaryStructure::Loop)
+        {
+            SecondaryStructure::Helix => 1u8,
+            SecondaryStructure::Sheet => 2u8,
+            SecondaryStructure::Loop | SecondaryStructure::Turn => 3u8,
+        };
+        let s3di_5bit = states_3di
+            .get(c_idx)
+            .map_or(STATE3DI_UNMODELED_CODE, |&s| (s as u8).min(20));
+        dssp_3di_u8[c_idx] = pack_dssp_3di_u8(dssp_2bit, s3di_5bit);
+
+        let (up, down) = hse_counts.get(c_idx).copied().unwrap_or((0, 0));
+        let h_base = c_idx * 2;
+        hse_up_down[h_base] = f16_bits_to_f32(f32_to_f16_bits(f32::from(up.min(32)) / 32.0));
+        hse_up_down[h_base + 1] = f16_bits_to_f32(f32_to_f16_bits(f32::from(down.min(32)) / 32.0));
+    }
+
+    let quality = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
+    let plddt = (modality == PvvepStructureModality::AlphaFold).then(|| {
+        let mut p_vec = vec![0.0_f32; n_frag];
+        if let PerResidue3dQuality::PredictedPlddt(qs) = quality {
+            for (c_idx, dst) in p_vec.iter_mut().enumerate() {
+                if atom_valid[c_idx]
+                    && let Some(&q_byte) = qs.get(c_idx)
+                {
+                    *dst = f16_bits_to_f32(f32_to_f16_bits(f32::from(q_byte)));
+                }
+            }
+        }
+        p_vec
+    });
+
+    let indel_3d_sites = build_indel_3d.then(|| {
+        let wt_to_atom_full: Vec<Option<usize>> = wt_to_frag_res
+            .iter()
+            .map(|opt| {
+                opt.and_then(|fi| {
+                    let i = fi as usize;
+                    atom_valid.get(i).copied().unwrap_or(false).then_some(i)
+                })
+            })
+            .collect();
+        build_indel_3d_sites_for_backbone(bb, wt, &wt_to_atom_full)
+    });
+
+    Some(ResolvedVepFragment {
+        modality,
+        resolution_hundredths,
+        p3d_chain_id: resolved.p3d_chain_id,
+        atoms0: bb.atoms0.clone(),
+        atom_valid,
+        dssp_3di_u8,
+        hse_up_down,
+        plddt,
+        wt_to_frag_res,
+        indel_3d_sites,
+    })
+}
+
+/// Precomputes full-fragment `DSSP`, `HSE_up/down`, `State3Di`, and modality-pure `pLDDT` /
+/// resolution once over a coherent fragment and aligns it onto `wt` via linear-time collinear
+/// multi-anchor chaining (`align_fragment_to_wt_collinear`).
+#[must_use]
+pub fn build_resolved_vep_fragment(
+    wt: &[Residue],
+    resolved: &ResolvedVepBackbone,
+) -> Option<ResolvedVepFragment> {
+    build_resolved_vep_fragment_with_indel_3d(wt, resolved, false)
+}
+
+impl ResolvedGiantVep3d {
+    /// Selects the single coherent fragment with maximum valid finite-atom coverage over `[ws..we)`,
+    /// breaking ties deterministically by manifest order. Returns `(fragment_index, valid_count)`.
+    #[must_use]
+    pub fn select_best_fragment_index(&self, ws: usize, we: usize) -> Option<(usize, usize)> {
+        if ws >= we {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (f_idx, frag) in self.fragments.iter().enumerate() {
+            if we > frag.wt_to_frag_res.len() {
+                continue;
+            }
+            let cov = frag.wt_to_frag_res[ws..we]
+                .iter()
+                .filter(|opt| {
+                    opt.is_some_and(|fi| frag.atom_valid.get(fi as usize).copied().unwrap_or(false))
+                })
+                .count();
+            if cov > best.map_or(0, |(_, c)| c) {
+                best = Some((f_idx, cov));
+            }
+        }
+        best
+    }
+
+    /// Projects the single highest-coverage coherent fragment onto giant window `[ws..we)`
+    /// (`we - ws <= MAX_VEP_SEQ_LEN`) in $O(L_{\text{win}})$ time directly from precomputed
+    /// full-fragment coordinates, `DSSP`, `HSE_up/down`, `State3Di`, and `pLDDT`, optionally also
+    /// returning borrowed full-fragment [`Indel3dAtomSite`] geometry + window-local `wt_to_atom`
+    /// with zero per-window Gotoh DP and zero truncated-slice DSSP recomputation.
+    #[must_use]
+    pub fn project_window_struct_3d_and_indel(
+        &self,
+        ws: usize,
+        we: usize,
+    ) -> Option<ProjectedGiantWindow3d<'_>> {
+        let win_len = we.checked_sub(ws)?;
+        if win_len == 0 || win_len > MAX_VEP_SEQ_LEN {
+            return None;
+        }
+        let (best_idx, _) = self.select_best_fragment_index(ws, we)?;
+        let frag = self.fragments.get(best_idx)?;
+
+        let mut coord_n_ca_c_o = vec![0.0_f32; win_len * 12];
+        let mut coord_mask = vec![false; win_len];
+        let mut dssp_3di_u8 = vec![pack_dssp_3di_u8(0, STATE3DI_UNMODELED_CODE); win_len];
+        let mut hse_up_down = vec![0.0_f32; win_len * 2];
+        let mut plddt =
+            (frag.modality == PvvepStructureModality::AlphaFold).then(|| vec![0.0_f32; win_len]);
+        let mut win_wt_to_atom = frag.indel_3d_sites.is_some().then(|| vec![None; win_len]);
+
+        for (local_i, &mapped_opt) in frag.wt_to_frag_res[ws..we].iter().enumerate() {
+            let Some(frag_idx_u32) = mapped_opt else {
+                continue;
+            };
+            let frag_idx = frag_idx_u32 as usize;
+            if !frag.atom_valid.get(frag_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let atom = &frag.atoms0[frag_idx];
+            let dst = &mut coord_n_ca_c_o[local_i * 12..(local_i + 1) * 12];
+            dst[0..3].copy_from_slice(&atom.n);
+            dst[3..6].copy_from_slice(&atom.ca);
+            dst[6..9].copy_from_slice(&atom.c);
+            dst[9..12].copy_from_slice(&atom.o);
+            coord_mask[local_i] = true;
+            dssp_3di_u8[local_i] = frag.dssp_3di_u8[frag_idx];
+            let src_h = frag_idx * 2;
+            let dst_h = local_i * 2;
+            hse_up_down[dst_h] = frag.hse_up_down[src_h];
+            hse_up_down[dst_h + 1] = frag.hse_up_down[src_h + 1];
+            if let (Some(dst_p), Some(src_p)) = (plddt.as_mut(), frag.plddt.as_deref()) {
+                dst_p[local_i] = src_p[frag_idx];
+            }
+            if let Some(ref mut w2a) = win_wt_to_atom {
+                w2a[local_i] = Some(frag_idx);
+            }
+        }
+
+        let indel_3d = frag.indel_3d_sites.as_deref().zip(win_wt_to_atom);
+
+        Some(ProjectedGiantWindow3d {
+            struct_3d: OwnedPvvepStruct3d {
+                modality: frag.modality,
+                resolution_hundredths: frag.resolution_hundredths,
+                coord_n_ca_c_o,
+                coord_mask,
+                dssp_3di_u8,
+                hse_up_down,
+                plddt,
+            },
+            p3d_chain_id: frag.p3d_chain_id,
+            indel_3d,
+        })
+    }
+
+    /// Projects the single highest-coverage coherent fragment onto giant window `[ws..we)`
+    /// (`we - ws <= MAX_VEP_SEQ_LEN`) in $O(L_{\text{win}})$ time directly from precomputed
+    /// full-fragment coordinates, `DSSP`, `HSE_up/down`, `State3Di`, and `pLDDT`, with zero
+    /// per-window Gotoh DP and zero truncated-slice feature recomputation.
+    #[must_use]
+    pub fn project_window_struct_3d(
+        &self,
+        ws: usize,
+        we: usize,
+    ) -> Option<(OwnedPvvepStruct3d, Option<P3dChainId>)> {
+        let proj = self.project_window_struct_3d_and_indel(ws, we)?;
+        Some((proj.struct_3d, proj.p3d_chain_id))
+    }
+}
+
+fn resolve_standalone_giant_vep_3d(
+    pdb_dir: &Path,
+    pdb_source: super::backbone::PdbSourcePolicy,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    build_indel_3d: bool,
+) -> Option<ResolvedGiantVep3d> {
+    let mut fragments = Vec::new();
+    let mut tried_names: Vec<String> = Vec::new();
+
+    if let Some(raw_spec) = entry.pdb_file.as_deref() {
+        for token in raw_spec.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+            if tried_names.iter().any(|prev| prev == token) {
+                continue;
+            }
+            tried_names.push(token.to_owned());
+            if let Some(pdb_path) = resolve_existing_file(pdb_dir, token)
+                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, pdb_source)
+            {
+                let resolved = ResolvedVepBackbone {
+                    backbone: bb,
+                    p3d_chain_id: None,
+                    states_3di: None,
+                    resolution_hundredths: 0,
+                };
+                if let Some(frag) =
+                    build_resolved_vep_fragment_with_indel_3d(wt, &resolved, build_indel_3d)
+                {
+                    fragments.push(frag);
+                }
+            }
+        }
+    }
+
+    if fragments.is_empty() {
+        let fallback_names: [Option<String>; 2] = [
+            entry.uniprot_id.as_ref().map(|u| format!("{u}.pdb")),
+            Some(format!("{}.pdb", entry.dms_id)),
+        ];
+        for name in fallback_names.into_iter().flatten() {
+            if tried_names.iter().any(|prev| prev == &name) {
+                continue;
+            }
+            tried_names.push(name.clone());
+            if let Some(pdb_path) = resolve_existing_file(pdb_dir, &name)
+                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, pdb_source)
+            {
+                let resolved = ResolvedVepBackbone {
+                    backbone: bb,
+                    p3d_chain_id: None,
+                    states_3di: None,
+                    resolution_hundredths: 0,
+                };
+                if let Some(frag) =
+                    build_resolved_vep_fragment_with_indel_3d(wt, &resolved, build_indel_3d)
+                {
+                    fragments.push(frag);
+                    break;
+                }
+            }
+        }
+    }
+
+    (!fragments.is_empty()).then_some(ResolvedGiantVep3d { fragments })
+}
+
+fn resolve_p3d_giant_vep_3d(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    build_indel_3d: bool,
+) -> Option<ResolvedGiantVep3d> {
+    if wt.is_empty() {
+        return None;
+    }
+    let target_len = u16::try_from(wt.len()).ok();
+    let seq_len_u16 = target_len.unwrap_or(u16::MAX);
+    let view = p3d.index_view();
+
+    let mut candidate_cids: Vec<P3dChainId> = Vec::new();
+    let mut covered_spans: Vec<(usize, usize)> = Vec::new();
+
+    let mut push_cid = |cid: P3dChainId, allow_subsumed: bool| -> bool {
+        if candidate_cids.len() >= GIANT_P3D_MAX_FRAGMENTS {
+            return true;
+        }
+        if candidate_cids.contains(&cid) {
+            return false;
+        }
+        let span_opt = view.chain_entry(cid).and_then(|e| {
+            let len = usize::from(e.span_len);
+            (len > 0).then(|| {
+                let s = usize::from(e.span_start);
+                (s, s.saturating_add(len))
+            })
+        });
+        if !allow_subsumed
+            && let Some((s, e)) = span_opt
+            && covered_spans
+                .iter()
+                .any(|&(prev_s, prev_e)| prev_s <= s && prev_e >= e)
+        {
+            return false;
+        }
+        candidate_cids.push(cid);
+        if let Some(span) = span_opt {
+            covered_spans.push(span);
+        }
+        candidate_cids.len() >= GIANT_P3D_MAX_FRAGMENTS
+    };
+
+    // 1. Direct selector match on `dms_id`.
+    if let Some(cid) = p3d.resolve_primary_chain_id_for_selector(&entry.dms_id) {
+        let _ = push_cid(cid, true);
+    }
+
+    // 2. Exact `SeqHash64` join sorted by canonical chain priority.
+    let mut hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(wt)));
+    if !hash_cids.is_empty() {
+        hash_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
+        for cid in hash_cids.into_iter().take(4) {
+            if push_cid(cid, true) {
+                break;
+            }
+        }
+    }
+
+    // 3. Direct selector match on `UniProt_ID`.
+    if let Some(ref ac) = entry.uniprot_id
+        && let Some(cid) = p3d.resolve_primary_chain_id_for_selector(ac)
+    {
+        let _ = push_cid(cid, true);
+    }
+
+    // 4. All matching `.p3d` chains/tiles for `UniProt_ID` and `dms_id` (zero Gotoh DP).
+    let mut acc_cids = Vec::new();
+    if let Some(ref ac) = entry.uniprot_id {
+        acc_cids.extend(p3d.resolve_matching_chain_ids_for_accession(ac, seq_len_u16));
+    }
+    acc_cids.extend(p3d.resolve_matching_chain_ids_for_accession(&entry.dms_id, seq_len_u16));
+    acc_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
+    for cid in acc_cids {
+        if push_cid(cid, false) {
+            break;
+        }
+    }
+
+    let mut fragments = Vec::new();
+    for cid in candidate_cids {
+        let Ok(chain) = p3d.load_chain(cid) else {
+            continue;
+        };
+        let Some(resolved) = resolved_vep_backbone_from_p3d_chain(cid, chain) else {
+            continue;
+        };
+        if let Some(frag) = build_resolved_vep_fragment_with_indel_3d(wt, &resolved, build_indel_3d)
+        {
+            fragments.push(frag);
+        }
+    }
+
+    (!fragments.is_empty()).then_some(ResolvedGiantVep3d { fragments })
+}
+
+/// Resolves coherent full-fragment 3D structures for a giant-protein (`wt.len() > MAX_VEP_SEQ_LEN`)
+/// `PVVEP01` assay in both Standalone (single giant PDB or `|`-delimited multi-PDB manifest) and
+/// Vault `.p3d` modes, completely bypassing $O(L_{\text{wt}} \cdot L_{\text{frag}})$ Gotoh DP and
+/// precomputing full-fragment `DSSP`/`HSE`/`3Di`/`pLDDT` (and optional `Indel3dAtomSite` when
+/// `build_indel_3d = true`) once per fragment.
+#[must_use]
+pub(super) fn resolve_giant_vep_assay_3d_with_indel(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    force_msa_only: bool,
+    build_indel_3d: bool,
+) -> Option<ResolvedGiantVep3d> {
+    if force_msa_only || wt.is_empty() {
+        return None;
+    }
+    match cfg.mode {
+        DmsScoringMode::Standalone => {
+            let pdb_dir = cfg.pdb_dir.as_deref()?;
+            resolve_standalone_giant_vep_3d(pdb_dir, cfg.pdb_source, entry, wt, build_indel_3d)
+        }
+        DmsScoringMode::Vault => {
+            let p3d = vaults.p3d.as_deref()?;
+            resolve_p3d_giant_vep_3d(p3d, entry, wt, build_indel_3d)
+        }
+    }
+}
+
+/// Resolves coherent full-fragment 3D structures for a giant-protein (`wt.len() > MAX_VEP_SEQ_LEN`)
+/// `PVVEP01` assay without `Indel3dAtomSite` overhead (used on substitutions and `PurePotts`).
+#[must_use]
+pub(super) fn resolve_giant_vep_assay_3d(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    force_msa_only: bool,
+) -> Option<ResolvedGiantVep3d> {
+    resolve_giant_vep_assay_3d_with_indel(cfg, vaults, entry, wt, force_msa_only, false)
 }
 
 fn summarize_full_tier_shells(
@@ -1142,19 +2110,20 @@ fn summarize_full_tier_scalars_and_col_mask(
     (scalars, has_msa_col)
 }
 
-/// Summarizes an already-aligned homolog pool (`n_rows × anchor.len()`, Row 0 = anchor) into the
-/// exact Full-tier [`OwnedPvvepPhyloMsa`] payload under `anchor_policy`
-/// (`INV-V12-RUST-SHELL0-NO-ANCHOR-1`).
-#[must_use]
-pub fn summarize_full_tier_phylo_msa(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal single-pass MSA summarizer optionally hoisting Durbin profiles without double I/O"
+)]
+fn summarize_full_tier_phylo_msa_inner(
     anchor: &[Residue],
     flat_msa: &[u8],
     flat_ins: &[u8],
     n_rows: usize,
     seq_hash64: u64,
     anchor_policy: Shell0AnchorPolicy,
+    analytical_ins: Option<FlatMsaInsertionInput<'_>>,
     scratch: &mut VepPhyloMsaScratch,
-) -> Option<OwnedPvvepPhyloMsa> {
+) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
     let l_cols = anchor.len();
     let take_rows = n_rows.min(MAX_VEP_POOL_ROWS);
     if l_cols == 0
@@ -1189,6 +2158,23 @@ pub fn summarize_full_tier_phylo_msa(
     };
     let n_eff_full = f16_bits_to_f32(f32_to_f16_bits(raw_neff));
 
+    let analytical = analytical_ins.map(|ins_input| {
+        let profiles = hoist_column_indel_profiles_from_flat_msa(
+            anchor,
+            &flat_msa[..take_rows * l_cols],
+            take_rows,
+            ins_input,
+            raw_neff,
+        );
+        let r_msa = f64::from(MsaFusionContext::new_sanitized(raw_neff, 1.0).reliability());
+        OwnedVepAnalyticalMsa {
+            profiles,
+            cov_start: 0,
+            cov_end: l_cols,
+            r_msa,
+        }
+    });
+
     let (shell_log1p_neff, shell_profiles_u8) = summarize_full_tier_shells(
         l_cols,
         &scratch.tier_msa,
@@ -1221,17 +2207,46 @@ pub fn summarize_full_tier_phylo_msa(
     );
     let apc_edge_val: Vec<f32> = apc_edge_val_f16.into_iter().map(f16_bits_to_f32).collect();
 
-    Some(OwnedPvvepPhyloMsa {
-        seq_len: l_cols,
-        n_eff_full,
-        shell_log1p_neff,
-        shell_profiles_u8,
-        tier_scalars,
-        has_msa_col,
-        apc_row_offsets,
-        apc_edge_dst,
-        apc_edge_val,
-    })
+    Some((
+        OwnedPvvepPhyloMsa {
+            seq_len: l_cols,
+            n_eff_full,
+            shell_log1p_neff,
+            shell_profiles_u8,
+            tier_scalars,
+            has_msa_col,
+            apc_row_offsets,
+            apc_edge_dst,
+            apc_edge_val,
+        },
+        analytical,
+    ))
+}
+
+/// Summarizes an already-aligned homolog pool (`n_rows × anchor.len()`, Row 0 = anchor) into the
+/// exact Full-tier [`OwnedPvvepPhyloMsa`] payload under `anchor_policy`
+/// (`INV-V12-RUST-SHELL0-NO-ANCHOR-1`).
+#[must_use]
+pub fn summarize_full_tier_phylo_msa(
+    anchor: &[Residue],
+    flat_msa: &[u8],
+    flat_ins: &[u8],
+    n_rows: usize,
+    seq_hash64: u64,
+    anchor_policy: Shell0AnchorPolicy,
+    scratch: &mut VepPhyloMsaScratch,
+) -> Option<OwnedPvvepPhyloMsa> {
+    summarize_full_tier_phylo_msa_inner(
+        anchor,
+        flat_msa,
+        flat_ins,
+        n_rows,
+        seq_hash64,
+        anchor_policy,
+        None,
+        scratch,
+    )
+    .map(|(msa, _)| msa)
 }
 
 /// Embeds a partial-span [`OwnedPvvepPhyloMsa`] covering `[span_start..span_start + sub.seq_len)`
@@ -1304,15 +2319,18 @@ fn embed_partial_span_phylo_msa(
 }
 
 /// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] from a standalone `.a2m`/`.a3m` file (strictly
-/// opening zero `.pvault`/`.p3d` files), handling both full-length and partial-span MSAs cleanly.
+/// opening zero `.pvault`/`.p3d` files), handling both full-length and partial-span MSAs cleanly,
+/// and optionally hoisting window-framed [`OwnedVepAnalyticalMsa`] Durbin profiles in the same
+/// single disk read (`INV-VEP-INDEL-HYBRID-1`).
 #[must_use]
-pub(super) fn extract_standalone_a2m_phylo_msa_for_vep(
+pub(super) fn extract_standalone_a2m_phylo_msa_for_vep_with_analytical(
     msa_dir: &Path,
     entry: &ManifestEntry,
     wt: &[Residue],
     window_override: Option<(usize, usize)>,
+    hoist_analytical: bool,
     scratch: &mut VepPhyloMsaScratch,
-) -> Option<OwnedPvvepPhyloMsa> {
+) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
     let msa_name = entry.msa_filename.as_deref()?;
     let msa_path = resolve_existing_file(msa_dir, msa_name)?;
     let raw_start0 = entry
@@ -1366,31 +2384,36 @@ pub(super) fn extract_standalone_a2m_phylo_msa_for_vep(
         }
     }
 
+    let analytical_ins = hoist_analytical.then_some(FlatMsaInsertionInput::RowCsr {
+        row_ins_offsets: &mat.row_ins_offsets,
+        row_ins_events: &mat.row_ins_events,
+    });
     let seq_hash64 = SeqHash64::compute(anchor_slice).get();
-    let sub = summarize_full_tier_phylo_msa(
+    let (sub, mut analytical) = summarize_full_tier_phylo_msa_inner(
         anchor_slice,
         &mat.flat_msa[..take_rows * span_len],
         &flat_ins,
         take_rows,
         seq_hash64,
         Shell0AnchorPolicy::ExcludeAnchor,
+        analytical_ins,
         scratch,
     )?;
 
     let embed_start = overlap_s - target_start0;
-    Some(embed_partial_span_phylo_msa(sub, embed_start, target_len))
+    if let Some(ref mut a) = analytical {
+        a.cov_start = embed_start;
+        a.cov_end = (embed_start + span_len).min(target_len);
+    }
+    Some((
+        embed_partial_span_phylo_msa(sub, embed_start, target_len),
+        analytical,
+    ))
 }
 
-/// Uniformly stride-samples `<= MAX_VEP_POOL_ROWS` rows (always preserving row `0` anchor) from a
-/// read-only [`StagedSequenceMsaView`] into `scratch`'s contiguous flat 1D `flat_msa` and
-/// `flat_ins` buffers, decoding real per-row CSR insertion open flags (`row_ins_offsets` /
-/// `row_ins_events`) into `flat_ins[out_row * seq_len + col] = 1`
-/// (`INV-V12-RUST-MODEB-POOLER-1`).
-///
-/// Returns the number of materialized rows (`0` if `view` is empty, anchor-only, or malformed).
-#[must_use]
-pub fn copy_staged_msa_view_into_scratch(
+fn copy_staged_msa_view_into_scratch_inner(
     view: &StagedSequenceMsaView<'_>,
+    record_col_ins_counts: bool,
     scratch: &mut VepPhyloMsaScratch,
 ) -> usize {
     let l_cols = view.seq_len;
@@ -1412,6 +2435,12 @@ pub fn copy_staged_msa_view_into_scratch(
     scratch.flat_ins.clear();
     scratch.flat_msa.reserve(out_cells);
     scratch.flat_ins.resize(out_cells, 0);
+    scratch.col_ins_counts.clear();
+    if record_col_ins_counts {
+        scratch
+            .col_ins_counts
+            .resize(l_cols, ColumnInsertionCounts::default());
+    }
 
     let avail_homologs = total_rows - 1;
     let take_homologs = take_rows - 1;
@@ -1436,12 +2465,30 @@ pub fn copy_staged_msa_view_into_scratch(
                 let col = usize::from(col_u16);
                 if ins_len > 0 && col < l_cols {
                     scratch.flat_ins[dst_base + col] = 1;
+                    if record_col_ins_counts {
+                        scratch.col_ins_counts[col].record_event(ins_len);
+                    }
                 }
             }
         }
     }
 
     take_rows
+}
+
+/// Uniformly stride-samples `<= MAX_VEP_POOL_ROWS` rows (always preserving row `0` anchor) from a
+/// read-only [`StagedSequenceMsaView`] into `scratch`'s contiguous flat 1D `flat_msa` and
+/// `flat_ins` buffers, decoding real per-row CSR insertion open flags (`row_ins_offsets` /
+/// `row_ins_events`) into `flat_ins[out_row * seq_len + col] = 1`
+/// (`INV-V12-RUST-MODEB-POOLER-1`).
+///
+/// Returns the number of materialized rows (`0` if `view` is empty, anchor-only, or malformed).
+#[must_use]
+pub fn copy_staged_msa_view_into_scratch(
+    view: &StagedSequenceMsaView<'_>,
+    scratch: &mut VepPhyloMsaScratch,
+) -> usize {
+    copy_staged_msa_view_into_scratch_inner(view, false, scratch)
 }
 
 #[inline]
@@ -1460,6 +2507,7 @@ fn vep_pool_params(
 fn stage_and_copy_best_vault_pool_into_scratch(
     anchor: &[Residue],
     vaults: &DmsVaultBundle,
+    record_col_ins_counts: bool,
     scratch: &mut VepPhyloMsaScratch,
 ) -> usize {
     let is_excised_query = excised_domain_host_bounds(anchor.len()).is_some();
@@ -1558,8 +2606,53 @@ fn stage_and_copy_best_vault_pool_into_scratch(
 
     staged.map_or(0, |pool| {
         let msa_view = pool.msa_view();
-        copy_staged_msa_view_into_scratch(&msa_view, scratch)
+        copy_staged_msa_view_into_scratch_inner(&msa_view, record_col_ins_counts, scratch)
     })
+}
+
+/// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] live from attached `.pvault`s and optionally hoists
+/// window-scoped [`OwnedVepAnalyticalMsa`] Durbin profiles in-memory from the exact same staged
+/// homolog pool with zero second vault query and zero GEMME execution (`INV-VEP-INDEL-HYBRID-1`).
+#[must_use]
+pub fn extract_vault_phylo_msa_for_vep_with_analytical(
+    anchor: &[Residue],
+    _uniprot_id: Option<&str>,
+    _anchor_cid: Option<P3dChainId>,
+    vaults: &DmsVaultBundle,
+    hoist_analytical: bool,
+    scratch: &mut VepPhyloMsaScratch,
+) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
+    let l_cols = anchor.len();
+    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
+        return None;
+    }
+
+    let n_rows =
+        stage_and_copy_best_vault_pool_into_scratch(anchor, vaults, hoist_analytical, scratch);
+    if n_rows <= 1 {
+        return None;
+    }
+
+    let seq_hash64 = SeqHash64::compute(anchor).get();
+    let flat_msa = core::mem::take(&mut scratch.flat_msa);
+    let flat_ins = core::mem::take(&mut scratch.flat_ins);
+    let col_ins_counts = core::mem::take(&mut scratch.col_ins_counts);
+    let analytical_ins =
+        hoist_analytical.then_some(FlatMsaInsertionInput::ColumnCounts(&col_ins_counts));
+    let res = summarize_full_tier_phylo_msa_inner(
+        anchor,
+        &flat_msa,
+        &flat_ins,
+        n_rows,
+        seq_hash64,
+        Shell0AnchorPolicy::ExcludeAnchor,
+        analytical_ins,
+        scratch,
+    );
+    scratch.flat_msa = flat_msa;
+    scratch.flat_ins = flat_ins;
+    scratch.col_ins_counts = col_ins_counts;
+    res
 }
 
 /// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] live from attached `.pvault`s via `dms_scoring`'s
@@ -1573,36 +2666,15 @@ fn stage_and_copy_best_vault_pool_into_scratch(
 #[must_use]
 pub fn extract_vault_phylo_msa_for_vep(
     anchor: &[Residue],
-    _uniprot_id: Option<&str>,
-    _anchor_cid: Option<P3dChainId>,
+    uniprot_id: Option<&str>,
+    anchor_cid: Option<P3dChainId>,
     vaults: &DmsVaultBundle,
     scratch: &mut VepPhyloMsaScratch,
 ) -> Option<OwnedPvvepPhyloMsa> {
-    let l_cols = anchor.len();
-    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
-        return None;
-    }
-
-    let n_rows = stage_and_copy_best_vault_pool_into_scratch(anchor, vaults, scratch);
-    if n_rows <= 1 {
-        return None;
-    }
-
-    let seq_hash64 = SeqHash64::compute(anchor).get();
-    let flat_msa = core::mem::take(&mut scratch.flat_msa);
-    let flat_ins = core::mem::take(&mut scratch.flat_ins);
-    let res = summarize_full_tier_phylo_msa(
-        anchor,
-        &flat_msa,
-        &flat_ins,
-        n_rows,
-        seq_hash64,
-        Shell0AnchorPolicy::ExcludeAnchor,
-        scratch,
-    );
-    scratch.flat_msa = flat_msa;
-    scratch.flat_ins = flat_ins;
-    res
+    extract_vault_phylo_msa_for_vep_with_analytical(
+        anchor, uniprot_id, anchor_cid, vaults, false, scratch,
+    )
+    .map(|(msa, _)| msa)
 }
 
 #[cfg(test)]
@@ -1931,6 +3003,594 @@ mod tests {
         assert!(
             max_ins_rate > 0.1,
             "Mode B pooler MUST preserve real CSR insertion flags into ins_rate, got max={max_ins_rate}"
+        );
+    }
+
+    const AA3_TABLE: [&str; 20] = [
+        "ALA", "CYS", "ASP", "GLU", "PHE", "GLY", "HIS", "ILE", "LYS", "LEU", "MET", "ASN", "PRO",
+        "GLN", "ARG", "SER", "THR", "VAL", "TRP", "TYR",
+    ];
+
+    fn synthetic_aperiodic_residues(len: usize, seed: u64) -> Vec<Residue> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = splitmix64(s);
+                let aa = u8::try_from(s % 20).expect("aa in 0..20");
+                Residue::from_u8(aa).expect("canonical residue")
+            })
+            .collect()
+    }
+
+    fn shift_atoms(atoms: &[BackboneResidueAtoms], dx: f32) -> Vec<BackboneResidueAtoms> {
+        atoms
+            .iter()
+            .map(|a| BackboneResidueAtoms {
+                n: [a.n[0] + dx, a.n[1], a.n[2]],
+                ca: [a.ca[0] + dx, a.ca[1], a.ca[2]],
+                c: [a.c[0] + dx, a.c[1], a.c[2]],
+                o: [a.o[0] + dx, a.o[1], a.o[2]],
+                cb: [a.cb[0] + dx, a.cb[1], a.cb[2]],
+            })
+            .collect()
+    }
+
+    fn write_synthetic_pdb(
+        path: &Path,
+        residues: &[Residue],
+        atoms: &[BackboneResidueAtoms],
+        resseqs: &[usize],
+        bfactor: f32,
+    ) {
+        assert_eq!(residues.len(), atoms.len());
+        assert_eq!(residues.len(), resseqs.len());
+        let mut out = String::with_capacity(residues.len() * 320);
+        let mut serial = 1usize;
+        for ((&res, atom), &resseq) in residues.iter().zip(atoms.iter()).zip(resseqs.iter()) {
+            let res3 = AA3_TABLE[usize::from(res.as_u8()).min(19)];
+            for (name, elem, xyz) in [
+                ("N  ", "N", atom.n),
+                ("CA ", "C", atom.ca),
+                ("C  ", "C", atom.c),
+                ("O  ", "O", atom.o),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "ATOM  {:>5}  {name} {res3} A{:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00{:>6.2}           {elem}",
+                    serial % 100_000,
+                    resseq,
+                    xyz[0],
+                    xyz[1],
+                    xyz[2],
+                    bfactor
+                );
+                serial += 1;
+            }
+        }
+        out.push_str("END\n");
+        std::fs::write(path, out).expect("write synthetic pdb");
+    }
+
+    fn test_manifest_entry(
+        dms_id: &str,
+        uniprot_id: Option<&str>,
+        pdb_file: Option<&str>,
+        wt_residues: &[Residue],
+    ) -> ManifestEntry {
+        let target_seq: String = wt_residues.iter().map(|r| r.to_char()).collect();
+        ManifestEntry {
+            dms_id: dms_id.to_owned(),
+            dms_filename: format!("{dms_id}.csv"),
+            target_seq,
+            uniprot_id: uniprot_id.map(str::to_owned),
+            msa_filename: None,
+            msa_start_1based: None,
+            msa_end_1based: None,
+            pdb_file: pdb_file.map(str::to_owned),
+            mutated_seq_col_override: None,
+        }
+    }
+
+    fn test_standalone_cfg(pdb_dir: &Path) -> DmsScoreConfig {
+        DmsScoreConfig {
+            mode: DmsScoringMode::Standalone,
+            track: super::super::DmsTrackKind::DmsSubstitutions,
+            reference_csv: pdb_dir.join("ref.csv"),
+            assays_dir: pdb_dir.to_path_buf(),
+            out_dir: pdb_dir.join("out"),
+            msa_dir: None,
+            pdb_dir: Some(pdb_dir.to_path_buf()),
+            pdb_source: super::super::backbone::PdbSourcePolicy::Predicted,
+            score_column: "pvault_score".to_owned(),
+            limit: None,
+            dms_id_filter: None,
+        }
+    }
+
+    #[test]
+    fn giant_partial_length_multidomain_gapped_pdb_resolution_and_window_projection() {
+        use pvault_3d::nerf::synthesize_ideal_backbone;
+
+        // BRCA2-scale giant WT (L = 3,418) with a single partial-length 2,832-aa PDB spanning
+        // 4 modeled domains separated by 3 internal missing-density loops.
+        let wt_len = 3_418usize;
+        let wt = synthetic_aperiodic_residues(wt_len, 0xB2CA_2026);
+        let spans: [(usize, usize); 4] = [
+            (40, 740),      // 700 aa
+            (880, 1_680),   // 800 aa (140-aa missing loop before)
+            (1_880, 2_580), // 700 aa (200-aa missing loop before)
+            (2_760, 3_392), // 632 aa (180-aa missing loop before)
+        ];
+        let mut frag_res = Vec::with_capacity(2_832);
+        let mut frag_resseqs = Vec::with_capacity(2_832);
+        for (s, e) in spans {
+            frag_res.extend_from_slice(&wt[s..e]);
+            frag_resseqs.extend((s + 1)..=e);
+        }
+        assert_eq!(frag_res.len(), 2_832);
+        // Inject 3 isolated point substitutions inside modeled domains to exercise X-drop bridging.
+        for &mut_pos in &[120usize, 1_100, 2_400] {
+            let cur = frag_res[mut_pos].as_u8();
+            frag_res[mut_pos] = Residue::from_u8((cur + 1) % 20).expect("aa");
+        }
+
+        let angles = vec![(-1.0_f32, -0.8_f32, core::f32::consts::PI); frag_res.len()];
+        let atoms = synthesize_ideal_backbone(&frag_res, &angles);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pdb_path = tmp.path().join("BRCA2_HUMAN.pdb");
+        write_synthetic_pdb(&pdb_path, &frag_res, &atoms, &frag_resseqs, 88.0);
+
+        let cfg = test_standalone_cfg(tmp.path());
+        let entry = test_manifest_entry(
+            "BRCA2_HUMAN_Erwood_2022_HEK293T",
+            Some("BRCA2_HUMAN"),
+            Some("BRCA2_HUMAN.pdb"),
+            &wt,
+        );
+        let giant =
+            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &entry, &wt, false)
+                .expect("giant partial-length multi-domain PDB MUST resolve cleanly");
+        assert_eq!(giant.fragments.len(), 1);
+        let frag = &giant.fragments[0];
+        assert_eq!(frag.wt_to_frag_res.len(), wt_len);
+
+        // Verify exact monotonic mapping across all 4 domains and None on all missing loops.
+        let mut expected_f = 0u32;
+        for (s, e) in spans {
+            for (w, &mapped) in frag.wt_to_frag_res.iter().enumerate().take(e).skip(s) {
+                assert_eq!(mapped, Some(expected_f), "WT pos {w} -> frag {expected_f}");
+                expected_f += 1;
+            }
+        }
+        assert_eq!(expected_f, 2_832);
+        for u in (0..40)
+            .chain(740..880)
+            .chain(1_680..1_880)
+            .chain(2_580..2_760)
+            .chain(3_392..wt_len)
+        {
+            assert!(frag.wt_to_frag_res[u].is_none(), "unmodeled WT pos {u}");
+        }
+
+        // Window 0: [0..2048) covers D1 (700) + D2 (800) + D3 prefix (168) = 1668 modeled residues.
+        let (win0, cid0) = giant
+            .project_window_struct_3d(0, MAX_VEP_SEQ_LEN)
+            .expect("window 0 projection");
+        assert!(cid0.is_none());
+        assert_eq!(win0.modality, PvvepStructureModality::AlphaFold);
+        assert_eq!(win0.coord_mask.len(), MAX_VEP_SEQ_LEN);
+        assert_eq!(
+            win0.coord_mask.iter().filter(|&&m| m).count(),
+            700 + 800 + (2_048 - 1_880)
+        );
+        assert!(!win0.coord_mask[10] && win0.coord_mask[40]);
+        assert!(!win0.coord_mask[800] && win0.coord_mask[1_900]);
+
+        // Window 1: [1370..3418) covers D2 tail (310) + D3 (700) + D4 (632) = 1642 modeled residues.
+        let (win1, _) = giant
+            .project_window_struct_3d(1_370, wt_len)
+            .expect("window 1 projection");
+        assert_eq!(
+            win1.coord_mask.iter().filter(|&&m| m).count(),
+            (1_680 - 1_370) + 700 + 632
+        );
+        assert!(
+            win1.coord_mask[0] && !win1.coord_mask[1_750 - 1_370] && win1.coord_mask[3_000 - 1_370]
+        );
+
+        // Confirm preserved `slice_vep_backbone_for_window` still obeys its existing contract.
+        let legacy_resolved = ResolvedVepBackbone {
+            backbone: load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source).expect("load pdb"),
+            p3d_chain_id: None,
+            states_3di: None,
+            resolution_hundredths: 0,
+        };
+        assert!(
+            slice_vep_backbone_for_window(
+                &legacy_resolved,
+                wt_len,
+                0,
+                MAX_VEP_SEQ_LEN,
+                MAX_VEP_SEQ_LEN
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn giant_pipe_delimited_multi_pdb_overlapping_fragments_select_single_coherent_frame() {
+        use pvault_3d::nerf::synthesize_ideal_backbone;
+
+        let wt_len = 3_418usize;
+        let wt = synthetic_aperiodic_residues(wt_len, 0xF1A6_5EED);
+        let tile_specs: [(&str, usize, usize, f32, f32); 3] = [
+            ("BRCA2_1-1400.pdb", 0, 1_400, 0.0, 91.0),
+            ("BRCA2_900-2500.pdb", 900, 2_500, 500.0, 82.0),
+            ("BRCA2_2100-3418.pdb", 2_100, wt_len, 1_000.0, 73.0),
+        ];
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for &(fname, s, e, dx, bfac) in &tile_specs {
+            let sub = &wt[s..e];
+            let angles = vec![(-1.0_f32, -0.8_f32, core::f32::consts::PI); sub.len()];
+            let base_atoms = synthesize_ideal_backbone(sub, &angles);
+            let shifted = shift_atoms(&base_atoms, dx);
+            let resseqs: Vec<usize> = ((s + 1)..=e).collect();
+            write_synthetic_pdb(&tmp.path().join(fname), sub, &shifted, &resseqs, bfac);
+        }
+
+        let cfg = test_standalone_cfg(tmp.path());
+        let entry = test_manifest_entry(
+            "BRCA2_MULTI",
+            Some("P51587"),
+            Some("BRCA2_1-1400.pdb | BRCA2_900-2500.pdb | BRCA2_2100-3418.pdb"),
+            &wt,
+        );
+        let giant =
+            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &entry, &wt, false)
+                .expect("pipe-delimited multi-PDB giant resolution succeeds");
+        assert_eq!(giant.fragments.len(), 3);
+
+        // Zero overlap coordinate loss: each fragment retains its full independent WT map.
+        for (idx, &(_, s, e, _, _)) in tile_specs.iter().enumerate() {
+            let mapped = giant.fragments[idx]
+                .wt_to_frag_res
+                .iter()
+                .filter(|o| o.is_some())
+                .count();
+            assert_eq!(
+                mapped,
+                e - s,
+                "fragment {idx} must retain full span without overlap loss"
+            );
+        }
+
+        // Window [0..1800): frag0 covers 1400, frag1 covers 900 -> MUST pick frag0 exclusively
+        // and leave [1400..1800) unmasked (never merging frag1's disconnected coordinate frame).
+        assert_eq!(giant.select_best_fragment_index(0, 1_800), Some((0, 1_400)));
+        let (w0, _) = giant
+            .project_window_struct_3d(0, 1_800)
+            .expect("window 0 projection");
+        assert_eq!(w0.coord_mask.iter().filter(|&&m| m).count(), 1_400);
+        assert!(w0.coord_mask[0..1_400].iter().all(|&m| m));
+        assert!(w0.coord_mask[1_400..1_800].iter().all(|&m| !m));
+        let p0 = w0.plddt.as_deref().expect("AlphaFold pLDDT");
+        assert!((p0[1_000] - 91.0).abs() < 0.5);
+
+        // Window [900..2500): frag1 covers all 1600 residues (spanning both overlap zones
+        // [900..1400) and [2100..2500)) with zero overlap coordinate loss.
+        assert_eq!(
+            giant.select_best_fragment_index(900, 2_500),
+            Some((1, 1_600))
+        );
+        let (w1, _) = giant
+            .project_window_struct_3d(900, 2_500)
+            .expect("window 1 projection");
+        assert!(w1.coord_mask.iter().all(|&m| m));
+        let p1 = w1.plddt.as_deref().expect("AlphaFold pLDDT");
+        assert!((p1[0] - 82.0).abs() < 0.5);
+        assert!((p1[1_599] - 82.0).abs() < 0.5);
+
+        // Window [1800..3418): frag2 covers 1318 > frag1's 700 -> MUST pick frag2 exclusively.
+        assert_eq!(
+            giant.select_best_fragment_index(1_800, wt_len),
+            Some((2, wt_len - 2_100))
+        );
+        let (w2, _) = giant
+            .project_window_struct_3d(1_800, wt_len)
+            .expect("window 2 projection");
+        let p2 = w2.plddt.as_deref().expect("AlphaFold pLDDT");
+        assert!((p2[2_200 - 1_800] - 73.0).abs() < 0.5);
+
+        // Tie-breaking: on [1100..1200) both frag0 and frag1 cover 100/100 -> manifest-first frag0 wins.
+        assert_eq!(
+            giant.select_best_fragment_index(1_100, 1_200),
+            Some((0, 100))
+        );
+    }
+
+    #[test]
+    fn giant_vault_p3d_partial_length_resolution_bypasses_gotoh_and_preserves_native_3di() {
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId};
+        use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+        let wt_len = 3_418usize;
+        let wt = synthetic_aperiodic_residues(wt_len, 0x93D0_7777);
+
+        // Giant partial-length `.p3d` chain (2,400 aa > MAX_VEP_SEQ_LEN) modeling two domains
+        // WT [300..1500) and WT [1620..2820) separated by a 120-aa internal missing loop.
+        let mut chain_res = Vec::with_capacity(2_400);
+        chain_res.extend_from_slice(&wt[300..1_500]);
+        chain_res.extend_from_slice(&wt[1_620..2_820]);
+        let angles = vec![(-1.0_f32, -0.8_f32, core::f32::consts::PI); chain_res.len()];
+        let atoms = synthesize_ideal_backbone(&chain_res, &angles);
+        // Custom deterministic native 3Di states so we can prove `.p3d` native 3Di is preserved.
+        let native_3di: Vec<State3Di> = (0..chain_res.len())
+            .map(|i| {
+                State3Di::from_u8(u8::try_from((i * 3 + 5) % 20).expect("3di")).expect("state")
+            })
+            .collect();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p3d_path = tmp.path().join("giant_vault.p3d");
+        let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+        pw.add_chain(P3dChainInput {
+            accession: "P51587".to_owned(),
+            secondary_accession: Some("BRCA2_HUMAN".to_owned()),
+            description: "giant partial-length experimental structure".to_owned(),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(300, u16::try_from(chain_res.len()).expect("u16"))
+                .expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(2.15),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 25,
+            col1_worst_quality_q: 40,
+            residues: chain_res.clone(),
+            states_3di: native_3di.clone(),
+            state0_frame: AnchoredTorsionFrame::from_cartesian(&chain_res, &atoms, None)
+                .expect("torsion frame"),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add giant p3d chain");
+        pw.finish(&p3d_path).expect("finish p3d");
+
+        let p3d = Arc::new(
+            StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("mmap p3d"))
+                .expect("open p3d"),
+        );
+        let cfg = DmsScoreConfig {
+            mode: DmsScoringMode::Vault,
+            track: super::super::DmsTrackKind::DmsSubstitutions,
+            reference_csv: tmp.path().join("ref.csv"),
+            assays_dir: tmp.path().to_path_buf(),
+            out_dir: tmp.path().join("out"),
+            msa_dir: None,
+            pdb_dir: None,
+            pdb_source: super::super::backbone::PdbSourcePolicy::Auto,
+            score_column: "pvault_score".to_owned(),
+            limit: None,
+            dms_id_filter: None,
+        };
+        let bundle = DmsVaultBundle {
+            p3d: Some(p3d),
+            ..DmsVaultBundle::default()
+        };
+        let entry = test_manifest_entry("BRCA2_HUMAN_Erwood_2022", Some("P51587"), None, &wt);
+
+        let giant = resolve_giant_vep_assay_3d(&cfg, &bundle, &entry, &wt, false)
+            .expect("Vault .p3d giant partial-length chain MUST resolve without Gotoh DP");
+        assert_eq!(giant.fragments.len(), 1);
+        let (win, cid_opt) = giant
+            .project_window_struct_3d(200, 2_248)
+            .expect("window [200..2248) projection");
+        assert!(cid_opt.is_some());
+        assert_eq!(win.modality, PvvepStructureModality::Experimental);
+        assert_eq!(win.resolution_hundredths, 215);
+        assert!(
+            win.plddt.is_none(),
+            "experimental modality must keep pLDDT strictly None"
+        );
+
+        // Verify modeled domains + unmodeled 120-aa internal gap + preserved native `.p3d` 3Di!
+        assert!(!win.coord_mask[50]); // WT 250 (before domain 1)
+        assert!(win.coord_mask[100]); // WT 300 (domain 1 start -> frag 0)
+        assert!(!win.coord_mask[1_550 - 200]); // WT 1550 (inside missing loop)
+        assert!(win.coord_mask[1_620 - 200]); // WT 1620 (domain 2 start -> frag 1200)
+
+        let decoded_3di_d1 = (win.dssp_3di_u8[100] >> 2) & 0x1F;
+        let decoded_3di_d2 = (win.dssp_3di_u8[1_620 - 200] >> 2) & 0x1F;
+        assert_eq!(decoded_3di_d1, native_3di[0] as u8);
+        assert_eq!(decoded_3di_d2, native_3di[1_200] as u8);
+    }
+
+    #[test]
+    fn giant_corrupted_and_misaligned_fragments_degrade_gracefully_to_none() {
+        use pvault_3d::nerf::synthesize_ideal_backbone;
+
+        let wt = synthetic_aperiodic_residues(2_600, 0xBAD0_C0DE);
+        let unrelated = synthetic_aperiodic_residues(400, 0xDEAD_BEEF);
+
+        // 1. Unrelated sequence fails collinear alignment.
+        assert!(align_fragment_to_wt_collinear(&wt, &unrelated).is_none());
+
+        // 2. Short 15-aa exact slice (< 16 matched residues) fails threshold.
+        assert!(align_fragment_to_wt_collinear(&wt, &wt[100..115]).is_none());
+
+        // 3. Low-identity fragment (~75% ID < 85%) fails threshold.
+        let mut low_id = wt[200..400].to_vec();
+        for i in (0..low_id.len()).step_by(4) {
+            low_id[i] = Residue::from_u8((low_id[i].as_u8() + 1) % 20).expect("aa");
+        }
+        assert!(align_fragment_to_wt_collinear(&wt, &low_id).is_none());
+
+        // 4. All-NaN coordinates fail fragment construction.
+        let nan_bb = ResolvedVepBackbone {
+            backbone: ResolvedBackbone {
+                residues: wt[100..200].to_vec(),
+                atoms0: vec![
+                    BackboneResidueAtoms {
+                        n: [f32::NAN; 3],
+                        ca: [f32::NAN; 3],
+                        c: [f32::NAN; 3],
+                        o: [f32::NAN; 3],
+                        cb: [f32::NAN; 3],
+                    };
+                    100
+                ],
+                gap_runs: Vec::new(),
+                is_experimental: false,
+                quality_q: vec![90; 100],
+                oligomer_interface_mask: None,
+                oligomer_partner_context: None,
+            },
+            p3d_chain_id: None,
+            states_3di: None,
+            resolution_hundredths: 0,
+        };
+        assert!(build_resolved_vep_fragment(&wt, &nan_bb).is_none());
+
+        // 5. Standalone manifest with missing + corrupt + unrelated PDB degrades cleanly to None.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("corrupt.pdb"), "NOT A VALID PDB FILE\n")
+            .expect("write corrupt pdb");
+        let angles = vec![(-1.0_f32, -0.8_f32, core::f32::consts::PI); unrelated.len()];
+        let unrel_atoms = synthesize_ideal_backbone(&unrelated, &angles);
+        let unrel_resseqs: Vec<usize> = (1..=unrelated.len()).collect();
+        write_synthetic_pdb(
+            &tmp.path().join("unrelated.pdb"),
+            &unrelated,
+            &unrel_atoms,
+            &unrel_resseqs,
+            85.0,
+        );
+        let cfg = test_standalone_cfg(tmp.path());
+        let bad_entry = test_manifest_entry(
+            "BAD_GIANT",
+            None,
+            Some("missing.pdb|corrupt.pdb|unrelated.pdb"),
+            &wt,
+        );
+        assert!(
+            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &bad_entry, &wt, false)
+                .is_none()
+        );
+
+        // 6. Valid PDB covering only [0..400) degrades cleanly to None on uncovered window [1000..2600),
+        //    and `force_msa_only = true` returns None without loading PDBs.
+        let good_sub = &wt[0..400];
+        let good_atoms = synthesize_ideal_backbone(
+            good_sub,
+            &vec![(-1.0_f32, -0.8_f32, core::f32::consts::PI); good_sub.len()],
+        );
+        let good_resseqs: Vec<usize> = (1..=good_sub.len()).collect();
+        write_synthetic_pdb(
+            &tmp.path().join("good_nterm.pdb"),
+            good_sub,
+            &good_atoms,
+            &good_resseqs,
+            90.0,
+        );
+        let partial_entry = test_manifest_entry(
+            "PARTIAL_GIANT",
+            None,
+            Some("corrupt.pdb|unrelated.pdb|good_nterm.pdb"),
+            &wt,
+        );
+        assert!(
+            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &partial_entry, &wt, true)
+                .is_none(),
+            "force_msa_only MUST strictly return None"
+        );
+        let partial_giant = resolve_giant_vep_assay_3d(
+            &cfg,
+            &DmsVaultBundle::default(),
+            &partial_entry,
+            &wt,
+            false,
+        )
+        .expect("valid sibling fragment survives corrupt/unrelated siblings");
+        assert!(partial_giant.project_window_struct_3d(0, 1_000).is_some());
+        assert!(
+            partial_giant
+                .project_window_struct_3d(1_000, 2_600)
+                .is_none(),
+            "uncovered giant window must return None cleanly for fallback"
+        );
+    }
+
+    #[test]
+    fn giant_window_projection_preserves_full_chain_boundary_dssp_and_hse() {
+        use pvault_3d::nerf::synthesize_ideal_backbone;
+
+        // 2,400-aa continuous ideal alpha-helix spanning across the window boundary at 2,048.
+        let len = 2_400usize;
+        let wt = synthetic_aperiodic_residues(len, 0x4E11_CB00);
+        let phi = -57.0_f32.to_radians();
+        let psi = -47.0_f32.to_radians();
+        let omega = core::f32::consts::PI;
+        let atoms = synthesize_ideal_backbone(&wt, &vec![(phi, psi, omega); len]);
+        let quality_q = vec![92u8; len];
+
+        let full_resolved = ResolvedVepBackbone {
+            backbone: ResolvedBackbone {
+                residues: wt.clone(),
+                atoms0: atoms.clone(),
+                gap_runs: Vec::new(),
+                is_experimental: false,
+                quality_q,
+                oligomer_interface_mask: None,
+                oligomer_partner_context: None,
+            },
+            p3d_chain_id: None,
+            states_3di: None,
+            resolution_hundredths: 0,
+        };
+
+        // Reference full-chain canonical DSSP/3Di/HSE over all 2,400 residues.
+        let full_map: Vec<Option<usize>> = (0..len).map(Some).collect();
+        let full_mask = vec![1u8; len];
+        let (ref_dssp_3di, ref_hse_f16) =
+            compute_canonical_dssp_3di_hse_f16(len, &atoms, &wt, &[], None, &full_map, &full_mask);
+        let ref_hse: Vec<f32> = ref_hse_f16.into_iter().map(f16_bits_to_f32).collect();
+
+        // New giant-chain path: full-fragment precomputation + O(L_win) projection onto [0..2048).
+        let frag = build_resolved_vep_fragment(&wt, &full_resolved).expect("giant fragment");
+        let giant = ResolvedGiantVep3d {
+            fragments: vec![frag],
+        };
+        let (proj_win, _) = giant
+            .project_window_struct_3d(0, MAX_VEP_SEQ_LEN)
+            .expect("projected giant window");
+
+        // Bit-for-bit equality against full-chain DSSP/3Di and HSE across ALL 2,048 positions,
+        // including boundary residues [2040..2048).
+        assert_eq!(proj_win.dssp_3di_u8, ref_dssp_3di[..MAX_VEP_SEQ_LEN]);
+        assert_eq!(proj_win.hse_up_down, ref_hse[..MAX_VEP_SEQ_LEN * 2]);
+
+        // Confirm that boundary residue 2046 retains Helix (dssp_2bit == 1) and full HSE counts,
+        // whereas naive truncated-slice recomputation degrades at the cut boundary.
+        let naive_slice =
+            slice_vep_backbone_for_window(&full_resolved, len, 0, MAX_VEP_SEQ_LEN, MAX_VEP_SEQ_LEN)
+                .expect("naive slice");
+        let naive_win = build_vep_struct_3d_from_backbone(&wt[..MAX_VEP_SEQ_LEN], &naive_slice)
+            .expect("naive 3d");
+        let boundary_pos = MAX_VEP_SEQ_LEN - 2; // residue 2046
+        assert_eq!(
+            proj_win.dssp_3di_u8[boundary_pos] & 0x03,
+            1,
+            "full-chain precomputation must preserve Helix DSSP state at window boundary"
+        );
+        let proj_hse_sum =
+            proj_win.hse_up_down[boundary_pos * 2] + proj_win.hse_up_down[boundary_pos * 2 + 1];
+        let naive_hse_sum =
+            naive_win.hse_up_down[boundary_pos * 2] + naive_win.hse_up_down[boundary_pos * 2 + 1];
+        assert!(
+            proj_hse_sum > naive_hse_sum,
+            "full-chain HSE at cut boundary ({proj_hse_sum}) must exceed truncated-slice HSE ({naive_hse_sum})"
         );
     }
 }
