@@ -228,11 +228,23 @@ pub(crate) const fn initial_potts_solve_policy(
 /// (`INV-POOL-PASS2-POLICY-1`, `INV-CORE-UNIFIED-PIPELINE-7`): both `sequence=` and `parent=`
 /// execute `FullAdaptive` MSA pooling unconditionally.
 #[inline]
+const fn query_requests_full_epistasis_pool(query: &ConstructAuditQuery<'_>) -> bool {
+    query.include_epistasis
+        || query.batch_construct_seqs.is_some()
+        || query.dms_span.is_some()
+        || query.cluster_selector.is_some()
+}
+
+#[inline]
 pub(crate) const fn initial_primary_pool_pass2_policy(
-    _query: &ConstructAuditQuery<'_>,
+    query: &ConstructAuditQuery<'_>,
     _explicit_parent: Option<&ResolvedParentChain>,
 ) -> EpistasisPoolPass2Policy {
-    EpistasisPoolPass2Policy::FullAdaptive
+    if query_requests_full_epistasis_pool(query) {
+        EpistasisPoolPass2Policy::FullAdaptive
+    } else {
+        EpistasisPoolPass2Policy::AdaptiveShallow20
+    }
 }
 
 /// Cohesive chain-level context for resolving per-segment [`EpistasisPoolPass2Policy`]
@@ -279,8 +291,10 @@ pub(crate) fn resolve_segment_pool_pass2_policy(
     };
     if is_segment_non_globular_idr_or_sp_overhang(ctx.chain_residues, residue_map, topo_spans) {
         EpistasisPoolPass2Policy::Pass1Only
-    } else {
+    } else if query_requests_full_epistasis_pool(ctx.query) {
         EpistasisPoolPass2Policy::FullAdaptive
+    } else {
+        EpistasisPoolPass2Policy::AdaptiveShallow15
     }
 }
 
@@ -941,25 +955,28 @@ fn evaluate_window_msa_and_mpnn_fitness(
         WindowFitnessRefMode::Centroid => (None, spec.hoisted.centroid_residues.as_slice()),
         WindowFitnessRefMode::Parent(parent) => (Some(parent), parent),
     };
-    let indel_3d_bundle = spec.p3d_opt.and_then(|p3d| {
-        needs_3d_indel_context(
-            spec.query_residues,
-            spec.construct_aligned_cols,
-            parent_opt,
-            &spec.hoisted.centroid_residues,
-        )
-        .then(|| {
-            crate::chain_eval::mpnn::prepare_indel_3d_bundle(
-                spec.hoisted,
-                ref_residues,
-                p3d,
-                spec.mpnn_models,
-                true,
-                mpnn_cache,
-            )
-        })
+    let indel_3d_bundle = (spec.query_residues != ref_residues)
+        .then_some(spec.p3d_opt)
         .flatten()
-    });
+        .and_then(|p3d| {
+            needs_3d_indel_context(
+                spec.query_residues,
+                spec.construct_aligned_cols,
+                parent_opt,
+                &spec.hoisted.centroid_residues,
+            )
+            .then(|| {
+                crate::chain_eval::mpnn::prepare_indel_3d_bundle(
+                    spec.hoisted,
+                    ref_residues,
+                    p3d,
+                    spec.mpnn_models,
+                    true,
+                    mpnn_cache,
+                )
+            })
+            .flatten()
+        });
     let indel_3d_ctx = indel_3d_bundle
         .as_ref()
         .map(crate::chain_eval::mpnn::PreparedIndel3dBundle::as_context);
@@ -2440,6 +2457,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             filtered_seqs: input.query.candidate_seqs,
             starts_at_expressed_pos0: mature_starts_at_pos0,
             is_user_explicit_pin: input.cluster_pin.is_user_explicit(),
+            n_p1_prime_scar: input.n_p1_prime_scar,
         });
         Some((parent_match, centroid.residues.len()))
     }

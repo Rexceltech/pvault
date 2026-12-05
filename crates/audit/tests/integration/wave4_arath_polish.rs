@@ -366,11 +366,27 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz13_exp.contains(&154) || flz13_exp.contains(&155),
         "Supernumerary SSCCLC cysteine must remain exposed as a free thiol: {flz13_exp:?}"
     );
+    let flz13_cys_issues: Vec<_> = rep
+        .issues
+        .iter()
+        .filter(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
+        .collect();
+    assert_eq!(
+        flz13_cys_issues.len(),
+        1,
+        "Factual Info EXPOSED_FREE_CYSTEINE_3D must be emitted for FLZ13 exposed free thiols"
+    );
+    assert_eq!(
+        flz13_cys_issues[0].severity,
+        pvault_audit::AuditIssueSeverity::Info,
+        "EXPOSED_FREE_CYSTEINE_3D must stay strictly Info (never Warning/Error)"
+    );
     assert!(
-        !rep.issues
-            .iter()
-            .any(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"),
-        "Retired prescriptive EXPOSED_FREE_CYSTEINE_3D must not be emitted"
+        !flz13_cys_issues[0]
+            .message
+            .to_ascii_lowercase()
+            .contains("mutate to ser"),
+        "EXPOSED_FREE_CYSTEINE_3D must use factual observational prose, not prescriptive mutagenesis orders"
     );
 }
 

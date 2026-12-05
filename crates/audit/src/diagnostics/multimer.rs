@@ -590,3 +590,76 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
         raw_sink.emit_issue(issue);
     }
 }
+
+/// Emits complex-level `Warning: COMPLEX_BUFFER_PH_CONFLICT` strictly when Stage-3 unique subunit
+/// isoelectric exclusion bands (`[pI - 0.50, pI + 0.50]`) leave no contiguous safe co-lysis pH
+/// window of width `>= 0.20 pH` across `pH 6.00..=8.50` (`INV-7`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`,
+/// bit-identical to `web/src/views/multimer/ph_window.ts`).
+pub(crate) fn emit_complex_buffer_ph_conflict_diagnostic(
+    summaries: &[crate::ChainEvaluatedSummary],
+    stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    raw_sink: &mut DiagnosticSink,
+) {
+    if !stoichiometry.is_multimer() {
+        return;
+    }
+    let subunits: Vec<pvault_core::biophysics::ComplexSubunitPiInput> = summaries
+        .iter()
+        .filter_map(|s| match s.as_evaluated_ref() {
+            crate::EvaluatedChainRef::Unique(u) => {
+                Some(pvault_core::biophysics::ComplexSubunitPiInput {
+                    chain_id: u.chain_id,
+                    buffer_audit: u.buffer_audit,
+                })
+            }
+            crate::EvaluatedChainRef::IdenticalCopy => None,
+        })
+        .collect();
+    if let pvault_core::biophysics::ComplexColysisBandEvaluation::NoJointSafeWindow {
+        widest_gap_x100,
+        min_pi_x100,
+        max_pi_x100,
+        subunit_count,
+        crashed_ph74_chain_ids,
+        has_non_finite_pi,
+    } = pvault_core::biophysics::evaluate_complex_colysis_bands(&subunits)
+    {
+        let pi_range = match (min_pi_x100, max_pi_x100) {
+            (Some(lo), Some(hi)) => {
+                format!(
+                    " (subunit pI span {:.2}..={:.2})",
+                    f64::from(lo) / 100.0,
+                    f64::from(hi) / 100.0
+                )
+            }
+            _ => String::new(),
+        };
+        let detail = if has_non_finite_pi {
+            format!(
+                "Complex co-lysis pH window cannot be verified across {subunit_count} unique subunits{pi_range} due to non-finite calculated pI."
+            )
+        } else {
+            let widest = f64::from(widest_gap_x100) / 100.0;
+            let crashed_label = super::format_offending_chain_ids(&crashed_ph74_chain_ids);
+            let crashed_clause = if crashed_label.is_empty() {
+                String::new()
+            } else {
+                format!("; pH 7.40 isoelectric overlap on {crashed_label}")
+            };
+            format!(
+                "No joint safe co-lysis pH window (>= 0.20 pH clearance outside +/-0.50 pH of all subunit pIs) exists across {subunit_count} unique subunits over pH 6.00..=8.50{pi_range} (widest safe gap {widest:.2} pH{crashed_clause})."
+            )
+        };
+        raw_sink.emit_issue(
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Warning,
+                AuditIssueCode::ComplexBufferPhConflict,
+                detail,
+            )
+            .with_chain_ids(crashed_ph74_chain_ids)
+            .with_remediation(
+                "Express/purify conflicting subunits separately at their respective optimal pHs before in vitro reconstitution, increase ionic strength / add stabilizing cosolvents (e.g., 300-500 mM NaCl, 5-10% glycerol, or L-Arg/L-Glu), or attach a solubility/charge-shifting fusion tag (e.g., MBP/SUMO) to separate subunit pIs.",
+            ),
+        );
+    }
+}

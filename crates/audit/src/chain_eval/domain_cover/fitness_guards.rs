@@ -555,6 +555,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             filtered_seqs: args.filtered_seqs,
             starts_at_expressed_pos0: starts_at_bio_nterm,
             is_user_explicit_pin: false,
+            n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar::None,
         });
         let best_parent_member_residues = match &parent_match {
             ClusterParentMatch::HighIdentityMember { residues, .. } => Some(residues.as_slice()),

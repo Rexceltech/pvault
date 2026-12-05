@@ -595,8 +595,7 @@ fn template_rank_key_coarse_tiers_and_nmr_priority() {
         plddt: None,
         tm: 0.90,
     });
-    let mut k_x18_mut99 = k_x18;
-    k_x18_mut99.neg_pct_id_1d = core::cmp::Reverse(99);
+    let k_x18_mut99 = k_x18.with_coverage_and_identity(99, 90, 90);
     let k_x24 = rank_test_hit(TestHitSpec {
         cid: 2,
         src: "pdb100",
@@ -661,6 +660,76 @@ fn template_rank_key_coarse_tiers_and_nmr_priority() {
             && k_x18_mut99 < k_x30
             && k_x30 < k_nmr
             && k_nmr < k_afdb
+    );
+}
+
+#[test]
+fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
+    // Phase 2b Item 1b (`P07550` `6KR8_A` vs `7DHI_R`):
+    // 1. 100%-WT (`ExactWt`) still beats <100% mutant regardless of partner species.
+    let mut k_wt100_cross = rank_test_hit(TestHitSpec {
+        cid: 10,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 90,
+        res: Some(2.20),
+        b_fac: Some(25.0),
+        plddt: None,
+        tm: 0.90,
+    });
+    k_wt100_cross.assembly_partner_species_class =
+        super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+    let k_mut99_same = rank_test_hit(TestHitSpec {
+        cid: 11,
+        src: "pdb100",
+        pct_id: 99,
+        cov: 90,
+        res: Some(1.50),
+        b_fac: Some(15.0),
+        plddt: None,
+        tm: 0.95,
+    });
+    assert!(
+        k_wt100_cross < k_mut99_same,
+        "100%-WT crystal must still strictly beat 99% mutant"
+    );
+
+    // 2. Among <100% engineered GPCR templates, SameSpeciesOrMonomer (6KR8_A, 96% ID) beats
+    //    CrossSpeciesHeteromer (7DHI_R, 99% ID) because neg_pct_id_1d sits AFTER partner species.
+    let k_6kr8 = rank_test_hit(TestHitSpec {
+        cid: 12,
+        src: "pdb100",
+        pct_id: 96,
+        cov: 75,
+        res: Some(2.40),
+        b_fac: Some(30.0),
+        plddt: None,
+        tm: 0.88,
+    });
+    let mut k_7dhi = rank_test_hit(TestHitSpec {
+        cid: 13,
+        src: "pdb100",
+        pct_id: 99,
+        cov: 70,
+        res: Some(2.10),
+        b_fac: Some(22.0),
+        plddt: None,
+        tm: 0.90,
+    });
+    k_7dhi.assembly_partner_species_class =
+        super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+    assert!(
+        k_6kr8 < k_7dhi,
+        "SameSpeciesOrMonomer <100% template (6KR8_A) must beat CrossSpeciesHeteromer <100% template (7DHI_R)"
+    );
+    assert!(
+        k_6kr8.monomer_authority_tier() < k_7dhi.monomer_authority_tier(),
+        "MonomerAuthorityTier must agree with TemplateRankKey across Phase A/B/C/Stage-5"
+    );
+    assert!(
+        k_6kr8.with_coverage_and_identity(100, 100, 100) <= k_6kr8
+            && k_7dhi.with_coverage_and_identity(100, 100, 100) <= k_7dhi,
+        "lb_key (pct_id = 100) <= exact_key branch-and-bound soundness must hold"
     );
 }
 

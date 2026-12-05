@@ -284,6 +284,48 @@ const IGK_LEADER: [Residue; 20] = [
     Residue::T,
     Residue::G,
 ];
+/// Canonical human `CD33` 16-aa mammalian secretion leader (`MPLLLLLPLLWAGALA`, cleaves after `WAGALA`).
+const CD33_LEADER: [Residue; 16] = [
+    Residue::M,
+    Residue::P,
+    Residue::L,
+    Residue::L,
+    Residue::L,
+    Residue::L,
+    Residue::L,
+    Residue::P,
+    Residue::L,
+    Residue::L,
+    Residue::W,
+    Residue::A,
+    Residue::G,
+    Residue::A,
+    Residue::L,
+    Residue::A,
+];
+/// Canonical human `IL-2` 20-aa mammalian secretion leader (`MYRMQLLSCIALSLALVTNS`, cleaves after `LVTNS`).
+const IL2_LEADER: [Residue; 20] = [
+    Residue::M,
+    Residue::Y,
+    Residue::R,
+    Residue::M,
+    Residue::Q,
+    Residue::L,
+    Residue::L,
+    Residue::S,
+    Residue::C,
+    Residue::I,
+    Residue::A,
+    Residue::L,
+    Residue::S,
+    Residue::L,
+    Residue::A,
+    Residue::L,
+    Residue::V,
+    Residue::T,
+    Residue::N,
+    Residue::S,
+];
 /// Canonical *Erwinia carotovora* `pelB` (`pET-22b`) 22-aa *E. coli* periplasmic leader (cleaves after `QPAMA`).
 const PELB_LEADER: [Residue; 22] = [
     Residue::M,
@@ -460,6 +502,10 @@ pub enum ExpressionLeaderKind {
     OmpA = 5,
     /// Yeast *S. cerevisiae* `MFα1` prepro secretion leader (`85 aa` Kex2 `KR` or `89 aa` Kex2+Ste13 `KREAEA`).
     YeastMfAlphaPrepro = 6,
+    /// Human `CD33` mammalian secretion leader (`16 aa`, `MPLLLLLPLLWAGALA`).
+    Cd33 = 7,
+    /// Human `IL-2` mammalian secretion leader (`20 aa`, `MYRMQLLSCIALSLALVTNS`).
+    Il2 = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<ExpressionLeaderKind>() == 1);
@@ -477,6 +523,8 @@ impl ExpressionLeaderKind {
             Self::PelB => "E. coli pelB",
             Self::OmpA => "E. coli OmpA",
             Self::YeastMfAlphaPrepro => "yeast MFα prepro (Kex2/Ste13)",
+            Self::Cd33 => "mammalian CD33",
+            Self::Il2 => "mammalian IL-2",
         }
     }
 
@@ -486,7 +534,7 @@ impl ExpressionLeaderKind {
     pub const fn expected_host(self) -> ExpressionHost {
         match self {
             Self::PelB | Self::OmpA => ExpressionHost::EColi,
-            Self::IgK => ExpressionHost::Mammalian,
+            Self::IgK | Self::Cd33 | Self::Il2 => ExpressionHost::Mammalian,
             Self::Gp67 | Self::HoneybeeMelittin => ExpressionHost::Insect,
             Self::YeastMfAlphaPrepro => ExpressionHost::Yeast,
         }
@@ -498,9 +546,13 @@ impl ExpressionLeaderKind {
     pub const fn cleavage_mechanism_label(self) -> &'static str {
         match self {
             Self::YeastMfAlphaPrepro => "Kex2 / Ste13 (trans-Golgi)",
-            Self::Gp67 | Self::HoneybeeMelittin | Self::IgK | Self::PelB | Self::OmpA => {
-                "Signal peptidase I"
-            }
+            Self::Gp67
+            | Self::HoneybeeMelittin
+            | Self::IgK
+            | Self::Cd33
+            | Self::Il2
+            | Self::PelB
+            | Self::OmpA => "Signal peptidase I",
         }
     }
 
@@ -628,6 +680,22 @@ pub fn detect_canonical_expression_leader(
     if matches_prefix(residues, &IGK_LEADER) {
         return Some(CanonicalExpressionLeaderHit {
             kind: ExpressionLeaderKind::IgK,
+            cleavage_end: 20,
+            pre_signal_end: 20,
+            has_ste13_spacer: false,
+        });
+    }
+    if matches_prefix(residues, &CD33_LEADER) {
+        return Some(CanonicalExpressionLeaderHit {
+            kind: ExpressionLeaderKind::Cd33,
+            cleavage_end: 16,
+            pre_signal_end: 16,
+            has_ste13_spacer: false,
+        });
+    }
+    if matches_prefix(residues, &IL2_LEADER) {
+        return Some(CanonicalExpressionLeaderHit {
+            kind: ExpressionLeaderKind::Il2,
             cleavage_end: 20,
             pre_signal_end: 20,
             has_ste13_spacer: false,
@@ -2859,6 +2927,22 @@ mod tests {
             "IgK",
             "METDTLLLWVLLLWVPGSTG",
             ExpressionLeaderKind::IgK,
+            20,
+            20,
+            false,
+        ),
+        (
+            "CD33",
+            "MPLLLLLPLLWAGALA",
+            ExpressionLeaderKind::Cd33,
+            16,
+            16,
+            false,
+        ),
+        (
+            "IL-2",
+            "MYRMQLLSCIALSLALVTNS",
+            ExpressionLeaderKind::Il2,
             20,
             20,
             false,

@@ -31,6 +31,9 @@ pub(crate) enum ProteaseLiabilityKind {
     TagProteaseHrv3c = 4,
     /// Engineered Thrombin protease site (`@thrombin_site`, `@thrombin`).
     TagProteaseThrombin = 5,
+    /// Secretory synthetic/chimeric inter-domain linker Furin/PCSK cleavage site
+    /// (`R-x-[RK]-R-{P}`; Duckert et al., 2004; `INV-7`).
+    SecretedSyntheticLinkerFurin = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<ProteaseLiabilityKind>() == 1);
@@ -98,7 +101,7 @@ impl ProteaseLiabilityKind {
             Self::TagProteaseTev => Some(ActiveTagProtease::Tev),
             Self::TagProteaseHrv3c => Some(ActiveTagProtease::Hrv3c),
             Self::TagProteaseThrombin => Some(ActiveTagProtease::Thrombin),
-            Self::None | Self::EndogenousSea => None,
+            Self::None | Self::EndogenousSea | Self::SecretedSyntheticLinkerFurin => None,
         }
     }
 }
@@ -183,6 +186,17 @@ impl StructuredLiabilityMotif {
         matches!(self.protease_kind, ProteaseLiabilityKind::EndogenousSea)
     }
 
+    /// Returns `true` iff this motif is a secretory synthetic/chimeric inter-domain linker
+    /// Furin/PCSK cleavage site (`R-x-[RK]-R-{P}`, emitting `Warning`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_secreted_synthetic_linker_furin(&self) -> bool {
+        matches!(
+            self.protease_kind,
+            ProteaseLiabilityKind::SecretedSyntheticLinkerFurin
+        )
+    }
+
     /// Returns the colliding active tag protease label (`"TEV"`, `"HRV-3C"`, or `"Thrombin"`)
     /// iff this motif matches either `n_protease_site` or `c_protease_site` and lies inside
     /// `mature_span` (failing closed when `self.span` or `mature_span` is `None`, matching
@@ -215,6 +229,46 @@ pub(crate) struct PartitionedChainMotifs {
     pub(crate) nglyc_sequon_spans: Vec<ConstructSpan1>,
 }
 
+/// Closed 1-byte experimental PDB coverage & apo-refutation authority tier (`INV-3`):
+/// makes illegal `high_res_apo && !full_cov_exp_pdb` unrepresentable at compile time.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExpPdbCoverageAuthority {
+    #[default]
+    None = 0,
+    LowResOrUnannotated = 1,
+    HighResApoAuthority = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ExpPdbCoverageAuthority>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExpPdbCoverageAuthority>>() == 1);
+
+impl ExpPdbCoverageAuthority {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_flags(has_full_cov_exp_pdb: bool, has_high_res_apo: bool) -> Self {
+        if !has_full_cov_exp_pdb {
+            Self::None
+        } else if has_high_res_apo {
+            Self::HighResApoAuthority
+        } else {
+            Self::LowResOrUnannotated
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_full_cov_exp_pdb(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_high_res_apo_authority(self) -> bool {
+        matches!(self, Self::HighResApoAuthority)
+    }
+}
+
 pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) construct_slice: PolypeptideSlice<'a>,
     pub(crate) intent: ConstructCompartmentIntent,
@@ -235,7 +289,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     /// or 3D metal-coordinated (untruncated `per_res` + `spine.core.anchors` + interchain + propagated
     /// holo metal Cys, `INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: &'a [ConstructPos1],
-    pub(crate) has_full_cov_exp_pdb: bool,
+    pub(crate) exp_pdb_authority: ExpPdbCoverageAuthority,
     pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
@@ -418,7 +472,10 @@ pub(super) fn partition_and_merge_chain_motifs(
         metal_coordinated_residues,
         disulfide_bonded_residues: &model.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: &model.redox_occupied_cys_1based,
-        has_full_cov_exp_pdb: model.has_full_cov_exp_pdb,
+        exp_pdb_authority: ExpPdbCoverageAuthority::from_flags(
+            model.has_full_cov_exp_pdb,
+            model.has_full_cov_resolved_exp_pdb,
+        ),
         verified_3d_cofactors: &model.verified_3d_cofactors,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_znf_spans: pdom.pdom_znf_spans,
@@ -775,13 +832,13 @@ fn append_bayesian_pdom_cofactors(
                 // superfamily prior (`TorA` `P33225` / PDB `9H4T`). Without a full-coverage exp
                 // PDB, retain the unverified 1D candidate tagged `BareFamilyPriorUnverified` so
                 // apo recall stays intact without escalating to `FE_S_CLUSTER_O2_LABILE_WARN`.
-                if ctx.has_full_cov_exp_pdb {
+                if ctx.exp_pdb_authority.has_full_cov_exp_pdb() {
                     continue;
                 }
                 fe_s_ligation_support = crate::dto::FeSLigationSupport::BareFamilyPriorUnverified;
             }
         }
-        let apo_ev = if ctx.has_full_cov_exp_pdb && !has_matching_holo {
+        let apo_ev = if ctx.exp_pdb_authority.has_high_res_apo_authority() && !has_matching_holo {
             ExperimentalApoEvidence {
                 apo_hit_count: 1,
                 max_seq_identity_pct: 100.0,
@@ -1175,7 +1232,7 @@ fn collect_cofactor_catalog_motif(
     // from the apo-PDB drop so aerobically stripped true Fe-S enzymes still warn without `.pdom`;
     // for all other Motif1d catalog hits, apply group-exact 3D holo corroboration matching.
     if provenance == CofactorProvenance::Motif1d
-        && ctx.has_full_cov_exp_pdb
+        && ctx.exp_pdb_authority.has_high_res_apo_authority()
         && !is_fe_s_ferredoxin_motif_id(m.id.as_str())
         && !has_matching_verified_3d_cofactor(
             ctx.verified_3d_cofactors,
@@ -1311,6 +1368,300 @@ pub(crate) fn is_in_ig_constant_or_tail(
                 .end_1based()
                 .saturating_add(IG_CONSTANT_CTERM_INTERCHAIN_TAIL_AA)
     })
+}
+
+/// Minimum and maximum inter-domain gap lengths (`4..=60 aa`) scanned for secretory synthetic or
+/// cross-gene chimeric linker Furin/PCSK cleavage sites (`INV-7`, `INV-W2B-FURIN-RETIRE-1`).
+const SECRETED_FURIN_LINKER_MIN_LEN: usize = 4;
+const SECRETED_FURIN_LINKER_MAX_LEN: usize = 60;
+
+/// Cohesive inputs for [`append_secreted_synthetic_linker_furin_motifs`] (`INV-7`).
+pub(super) struct SecretedFurinScanCtx<'a> {
+    pub(super) expressed_residues: &'a [Residue],
+    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) domains: &'a [crate::dto::ConstructDomainSpanDto],
+    pub(super) projected_domains_3d: &'a [crate::structural_model::ProjectedDomain3d],
+    pub(super) stage2_aligned_query_cols: Option<&'a [Option<pvault_core::types::CentroidCol0>]>,
+    pub(super) eval_offset0: usize,
+}
+
+fn find_first_secreted_furin_offset_in_gap(
+    residues: &[Residue],
+    gap_s0: usize,
+    gap_e0: usize,
+) -> Option<usize> {
+    let slice = residues.get(gap_s0..gap_e0)?;
+    for i in 0..slice.len().saturating_sub(3) {
+        if slice[i] == Residue::R
+            && matches!(slice[i + 2], Residue::K | Residue::R)
+            && slice[i + 3] == Residue::R
+            && residues
+                .get(gap_s0 + i + 4)
+                .is_some_and(|&p1_prime| p1_prime != Residue::P)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Returns `true` iff `gap_slice` carries an explicit engineered flexible Gly-Ser / synthetic
+/// spacer motif (`INV-7` Gate 1):
+/// 1. Matches `contains_core_synthetic_linker_motif` (`GGGGS`/`EAAAK`/`GSAGSA`/`PAPAP`/Whitlow), OR
+/// 2. Contains a 4-aa engineered Gly-Ser repeat (`GGGS`, `SGGG`, `GSGS`, `SGSG`), OR
+/// 3. Outside the 4-aa Furin core (`furin_rel..furin_rel + 4`), carries `>= 2` non-overlapping
+///    `{GG, GS, SG}` repeats AND `>= 60%` `{G, S}` composition among non-Furin residues.
+fn has_synthetic_engineered_spacer_motif(gap_slice: &[Residue], furin_rel: usize) -> bool {
+    const GS4_PATTERNS: [[Residue; 4]; 4] = [
+        [Residue::G, Residue::G, Residue::G, Residue::S],
+        [Residue::S, Residue::G, Residue::G, Residue::G],
+        [Residue::G, Residue::S, Residue::G, Residue::S],
+        [Residue::S, Residue::G, Residue::S, Residue::G],
+    ];
+    if pvault_core::biophysics::contains_core_synthetic_linker_motif(gap_slice) {
+        return true;
+    }
+    if gap_slice
+        .windows(4)
+        .any(|w| GS4_PATTERNS.iter().any(|pat| w == pat))
+    {
+        return true;
+    }
+    let furin_end = furin_rel.saturating_add(4).min(gap_slice.len());
+    let mut non_furin_len = 0usize;
+    let mut non_furin_gs = 0usize;
+    let mut gs_repeats = 0usize;
+    for seg in [&gap_slice[..furin_rel], &gap_slice[furin_end..]] {
+        non_furin_len += seg.len();
+        non_furin_gs += seg
+            .iter()
+            .filter(|&&r| matches!(r, Residue::G | Residue::S))
+            .count();
+        let mut idx = 0usize;
+        while idx + 1 < seg.len() {
+            let pair = (seg[idx], seg[idx + 1]);
+            if matches!(
+                pair,
+                (Residue::G | Residue::S, Residue::G) | (Residue::G, Residue::S)
+            ) {
+                gs_repeats += 1;
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    non_furin_len > 0
+        && gs_repeats >= 2
+        && non_furin_gs.saturating_mul(5) >= non_furin_len.saturating_mul(3)
+}
+
+fn canonical_uniprot_stem_for_projected_domain(
+    dom: &crate::structural_model::ProjectedDomain3d,
+) -> Option<String> {
+    if let Some(seg) = dom
+        .template
+        .resolved_3d
+        .ref_segments
+        .iter()
+        .max_by_key(|s| {
+            (
+                s.is_primary_accession(),
+                s.ref_end_1based.saturating_sub(s.ref_start_1based),
+            )
+        })
+        && let Some(stem) =
+            pvault_core::types::extract_canonical_uniprot_stem(seg.ref_accession_str())
+    {
+        return Some(stem.to_owned());
+    }
+    for raw in [
+        dom.template.resolved_3d.secondary_accession.as_deref(),
+        dom.template.resolved_3d.primary_accession.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(stem) = pvault_core::types::extract_canonical_uniprot_stem(raw) {
+            return Some(stem.to_owned());
+        }
+    }
+    None
+}
+
+fn span_overlap_len(a: ConstructSpan1, b: ConstructSpan1) -> usize {
+    let lo = a.start_1based().max(b.start_1based());
+    let hi = a.end_1based().min(b.end_1based());
+    if hi >= lo {
+        usize::from(hi - lo) + 1
+    } else {
+        0
+    }
+}
+
+fn best_projected_domain_for_span(
+    projected: &[crate::structural_model::ProjectedDomain3d],
+    span: ConstructSpan1,
+) -> Option<&crate::structural_model::ProjectedDomain3d> {
+    projected
+        .iter()
+        .filter_map(|dom| {
+            let ov: usize = dom
+                .topology
+                .segments()
+                .iter()
+                .map(|&seg| span_overlap_len(seg, span))
+                .sum();
+            (ov > 0).then_some((ov, dom))
+        })
+        .max_by_key(|&(ov, _)| ov)
+        .map(|(_, dom)| dom)
+}
+
+fn single_native_cluster_covers_both_spans(
+    aligned_cols: Option<&[Option<pvault_core::types::CentroidCol0>]>,
+    eval_offset0: usize,
+    left_span: ConstructSpan1,
+    right_span: ConstructSpan1,
+) -> bool {
+    let Some(cols) = aligned_cols else {
+        return false;
+    };
+    let span_half_covered = |sp: ConstructSpan1| {
+        let s0 = usize::from(sp.start_1based().saturating_sub(1));
+        let e0 = usize::from(sp.end_1based());
+        let len = e0.saturating_sub(s0);
+        if len == 0 {
+            return false;
+        }
+        let aligned = (s0..e0)
+            .filter(|&exp_q0| {
+                exp_q0
+                    .checked_sub(eval_offset0)
+                    .and_then(|eval_q0| cols.get(eval_q0))
+                    .is_some_and(Option::is_some)
+            })
+            .count();
+        aligned.saturating_mul(2) >= len
+    };
+    span_half_covered(left_span) && span_half_covered(right_span)
+}
+
+fn has_distinct_gene_chimeric_junction(
+    ctx: &SecretedFurinScanCtx<'_>,
+    left_span: ConstructSpan1,
+    right_span: ConstructSpan1,
+) -> bool {
+    if ctx.projected_domains_3d.len() < 2
+        || single_native_cluster_covers_both_spans(
+            ctx.stage2_aligned_query_cols,
+            ctx.eval_offset0,
+            left_span,
+            right_span,
+        )
+    {
+        return false;
+    }
+    let (Some(left_dom), Some(right_dom)) = (
+        best_projected_domain_for_span(ctx.projected_domains_3d, left_span),
+        best_projected_domain_for_span(ctx.projected_domains_3d, right_span),
+    ) else {
+        return false;
+    };
+    if core::ptr::eq(left_dom, right_dom) {
+        return false;
+    }
+    let (Some(left_acc), Some(right_acc)) = (
+        canonical_uniprot_stem_for_projected_domain(left_dom),
+        canonical_uniprot_stem_for_projected_domain(right_dom),
+    ) else {
+        return false;
+    };
+    !left_acc.is_empty() && !right_acc.is_empty() && !left_acc.eq_ignore_ascii_case(&right_acc)
+}
+
+/// Scans bounded `4..=60 aa` inter-domain gaps under `ConstructCompartmentIntent::Secreted` for
+/// Duckert et al. (2004) Furin/PCSK cleavage sites (`R-x-[RK]-R-{P}`), strictly gated on synthetic
+/// engineered spacer motif OR cross-gene chimeric junction (`INV-7`, `INV-W2B-FURIN-RETIRE-1`).
+pub(super) fn append_secreted_synthetic_linker_furin_motifs(
+    ctx: &SecretedFurinScanCtx<'_>,
+    out: &mut Vec<StructuredLiabilityMotif>,
+) {
+    if ctx.intent != ConstructCompartmentIntent::Secreted
+        || ctx.domains.len() < 2
+        || ctx.expressed_residues.len() < SECRETED_FURIN_LINKER_MIN_LEN
+    {
+        return;
+    }
+    let mut spans: Vec<ConstructSpan1> = ctx.domains.iter().map(|d| d.span).collect();
+    spans.sort_unstable_by_key(|sp| (sp.start_1based(), sp.end_1based()));
+    let mut merged: Vec<ConstructSpan1> = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if let Some(prev) = merged.last_mut()
+            && sp.start_1based() <= prev.end_1based()
+        {
+            let hi = prev.end_1based().max(sp.end_1based());
+            if let Some(u) = ConstructSpan1::from_raw_1based(prev.start_1based(), hi) {
+                *prev = u;
+            }
+        } else {
+            merged.push(sp);
+        }
+    }
+    let seq_len = ctx.expressed_residues.len();
+    for pair in merged.windows(2) {
+        let left_span = pair[0];
+        let right_span = pair[1];
+        let gap_s0 = usize::from(left_span.end_1based()).min(seq_len);
+        let gap_e0 = usize::from(right_span.start_1based().saturating_sub(1))
+            .min(seq_len)
+            .max(gap_s0);
+        let gap_len = gap_e0.saturating_sub(gap_s0);
+        if !(SECRETED_FURIN_LINKER_MIN_LEN..=SECRETED_FURIN_LINKER_MAX_LEN).contains(&gap_len) {
+            continue;
+        }
+        if pvault_core::biophysics::detect_secreted_furin_liability(
+            ctx.expressed_residues,
+            gap_s0,
+            gap_e0,
+            ctx.intent,
+        )
+        .is_none()
+        {
+            continue;
+        }
+        let Some(furin_rel) =
+            find_first_secreted_furin_offset_in_gap(ctx.expressed_residues, gap_s0, gap_e0)
+        else {
+            continue;
+        };
+        let gap_slice = &ctx.expressed_residues[gap_s0..gap_e0];
+        let synthetic = has_synthetic_engineered_spacer_motif(gap_slice, furin_rel);
+        let chimeric =
+            !synthetic && has_distinct_gene_chimeric_junction(ctx, left_span, right_span);
+        if !synthetic && !chimeric {
+            continue;
+        }
+        let motif_s1 = u16::try_from(gap_s0 + furin_rel + 1).unwrap_or(u16::MAX);
+        let motif_e1 = u16::try_from(gap_s0 + furin_rel + 4).unwrap_or(u16::MAX);
+        let span = ConstructSpan1::from_raw_1based(motif_s1, motif_e1);
+        let motif_seq: String = gap_slice[furin_rel..furin_rel + 4]
+            .iter()
+            .map(|r| r.to_char())
+            .collect();
+        let origin_label = if synthetic {
+            "synthetic inter-domain linker"
+        } else {
+            "chimeric inter-domain junction"
+        };
+        out.push(StructuredLiabilityMotif {
+            display: format!(
+                "@furin_linker ({motif_seq} in {origin_label} [{motif_s1}..={motif_e1}])"
+            ),
+            span,
+            protease_kind: ProteaseLiabilityKind::SecretedSyntheticLinkerFurin,
+        });
+    }
 }
 
 #[cfg(test)]

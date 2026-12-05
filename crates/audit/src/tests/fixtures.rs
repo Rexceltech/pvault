@@ -297,6 +297,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
             chain.surface_audit.as_ref(),
         ),
         cofactors: chain.cofactors.clone(),
+        buffer_audit: chain.buffer_audit.unwrap_or_default(),
     }
 }
 
@@ -1532,7 +1533,7 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
             metal_coordinated_residues: &[],
             disulfide_bonded_residues: &[],
             redox_occupied_cys_1based: &[],
-            has_full_cov_exp_pdb: false,
+            exp_pdb_authority: crate::chain_eval::ExpPdbCoverageAuthority::None,
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[],
             pdom_znf_spans: &[],

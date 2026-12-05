@@ -234,6 +234,7 @@ pub(in crate::chain_eval) struct ClusterParentMatchSpec<'a> {
     pub(in crate::chain_eval) filtered_seqs: Option<&'a roaring::RoaringBitmap>,
     pub(in crate::chain_eval) starts_at_expressed_pos0: bool,
     pub(in crate::chain_eval) is_user_explicit_pin: bool,
+    pub(in crate::chain_eval) n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
 }
 
 /// Closed 1-byte topology-span filter scope for exact set-union non-globular overhang detection.
@@ -1703,6 +1704,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         spec: &ClusterParentMatchSpec<'_>,
     ) -> ClusterParentMatch {
+        let verbatim = self.resolve_cluster_parent_match_verbatim(spec);
+        if matches!(verbatim, ClusterParentMatch::ExactMember { .. })
+            || !Self::should_probe_1aa_n_scar(spec.n_p1_prime_scar, spec.mature_residues)
+        {
+            return verbatim;
+        }
+        let trimmed_spec = ClusterParentMatchSpec {
+            mature_residues: &spec.mature_residues[1..],
+            starts_at_expressed_pos0: false,
+            n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar::None,
+            ..*spec
+        };
+        let trimmed = self.resolve_cluster_parent_match_verbatim(&trimmed_spec);
+        if cluster_parent_match_strictly_better(&trimmed, &verbatim) {
+            trimmed
+        } else {
+            verbatim
+        }
+    }
+
+    fn resolve_cluster_parent_match_verbatim(
+        self,
+        spec: &ClusterParentMatchSpec<'_>,
+    ) -> ClusterParentMatch {
         let ClusterParentMatchSpec {
             cid,
             centroid,
@@ -1789,5 +1814,37 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             band1,
             &mut scratch,
         )
+    }
+}
+
+/// Returns `true` iff `cand` (from 1-aa `P1'`-scar-trimmed probe) strictly improves over `base`
+/// (from verbatim probe) under `INV-4`:
+/// - `ExactMember` strictly beats any non-exact match.
+/// - `HighIdentityMember` strictly beats `CentroidOnly`, and beats a verbatim `HighIdentityMember`
+///   when it achieves a higher `pct_id` (or equal `pct_id` with fewer `uncovered_mature_residues`).
+fn cluster_parent_match_strictly_better(
+    cand: &ClusterParentMatch,
+    base: &ClusterParentMatch,
+) -> bool {
+    match (cand, base) {
+        (ClusterParentMatch::ExactMember { .. }, ClusterParentMatch::ExactMember { .. }) => false,
+        (ClusterParentMatch::ExactMember { .. }, _)
+        | (
+            ClusterParentMatch::HighIdentityMember { .. },
+            ClusterParentMatch::CentroidOnly { .. },
+        ) => true,
+        (
+            ClusterParentMatch::HighIdentityMember {
+                pct_id: c_pct,
+                uncovered_mature_residues: c_uncov,
+                ..
+            },
+            ClusterParentMatch::HighIdentityMember {
+                pct_id: b_pct,
+                uncovered_mature_residues: b_uncov,
+                ..
+            },
+        ) => *c_pct > *b_pct + 0.05 || ((*c_pct - *b_pct).abs() <= 0.05 && *c_uncov < *b_uncov),
+        _ => false,
     }
 }

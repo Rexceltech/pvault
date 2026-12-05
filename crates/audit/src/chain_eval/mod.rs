@@ -6,6 +6,8 @@ mod diagnostics_view;
 mod domain_cover;
 pub(crate) mod frames;
 pub(crate) mod holo_propagate;
+#[cfg(test)]
+pub(crate) use self::motifs::ExpPdbCoverageAuthority;
 mod motifs;
 pub(crate) mod mpnn;
 pub(crate) mod outcomes;
@@ -273,6 +275,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     /// pairwise homology verification (`SYN-6`).
     pub(super) search_cargo_residues: &'a [Residue],
     pub(super) builtin_fusion: Option<BuiltInFusionTagHit>,
+    pub(super) n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
     pub(super) conserved_cterm_epea_cache: Option<frames::ConservedCtermEpeaCache>,
     pub(super) cluster_hits: &'a [TransitiveClusterHit],
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,

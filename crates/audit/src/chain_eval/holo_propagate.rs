@@ -26,9 +26,15 @@ use pvault_core::types::{
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::StructureVaultReader;
+use pvault_storage::p3d::{CrossTableJoinKey, LocalP3dMmapStorage, StructureVaultReader};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
+
+const MAX_SIBLING_PDB_ENTRIES: usize = 512;
+const MAX_SIBLING_RAW_CHAINS: usize = 8_192;
+const MAX_CONSENSUS_COFACTORS_TO_UNPACK: usize = 4;
+const SIBLING_HIGH_RES_MAX_HUNDREDTHS: u16 = 300;
 
 const COMPACT_METAL_SHELL_CB_MAX_SQ: f32 = 10.50 * 10.50;
 const ALKALINE_BURIAL_CA_RADIUS_SQ: f32 = 10.0 * 10.0;
@@ -1663,7 +1669,510 @@ pub(crate) fn validate_direct_template_cofactors(
     out
 }
 
+#[inline]
+fn has_accepted_prosthetic_or_folding_cofactor(res: &ValidatedHoloCofactorResult) -> bool {
+    res.verified_cofactors.iter().any(|c| {
+        matches!(
+            c.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox | CofactorClass::FoldingEssentialLigand)
+        )
+    })
+}
+
+#[inline]
+fn spans_overlap_1based(a: (u16, u16), b: (u16, u16)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+#[inline]
+fn union_span_opt(cur: Option<(u16, u16)>, add: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    match (cur, add) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn target_acc_canonical_span_for_segments(
+    segments: &[RawRefSeqSegment],
+    target_acc: &[u8; 16],
+) -> Option<(u16, u16)> {
+    let mut lo = u16::MAX;
+    let mut hi = 0u16;
+    for seg in segments {
+        if &seg.ref_accession == target_acc
+            && seg.ref_start_1based > 0
+            && seg.ref_end_1based >= seg.ref_start_1based
+        {
+            lo = lo.min(seg.ref_start_1based);
+            hi = hi.max(seg.ref_end_1based);
+        }
+    }
+    (lo <= hi && hi > 0).then_some((lo, hi))
+}
+
+fn project_atoms_to_target_acc_canonical_span(
+    segments: &[RawRefSeqSegment],
+    target_acc: &[u8; 16],
+    contacts: &[u16],
+) -> Option<(u16, u16)> {
+    if contacts.is_empty() {
+        return None;
+    }
+    let mut in_target = 0usize;
+    let mut lo = u16::MAX;
+    let mut hi = 0u16;
+    for &atom_u16 in contacts {
+        for seg in segments {
+            if &seg.ref_accession == target_acc
+                && atom_u16 >= seg.chain_atom_start
+                && atom_u16 < seg.chain_atom_end
+            {
+                let cpos = pvault_core::types::canonical_pos_1based_for_atom_in_segment(
+                    seg,
+                    &[],
+                    usize::from(atom_u16),
+                );
+                if let Ok(cpos_u16) = u16::try_from(cpos)
+                    && cpos_u16 > 0
+                {
+                    in_target += 1;
+                    lo = lo.min(cpos_u16);
+                    hi = hi.max(cpos_u16);
+                }
+                break;
+            }
+        }
+    }
+    if in_target == 0 || in_target.saturating_mul(2) < contacts.len() || lo > hi {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
+struct ResolvedSiblingTarget {
+    accession: String,
+    acc_bytes: Option<[u8; 16]>,
+    canonical_span: Option<(u16, u16)>,
+}
+
+fn resolve_sibling_target_accession_and_span(
+    primary_3d: &PrecomputedCluster3d,
+    primary_proj: &AtomConstructProjection,
+) -> Option<ResolvedSiblingTarget> {
+    let atoms_len = primary_3d.atoms0.len();
+    if !primary_3d.resolved_3d.ref_segments.is_empty()
+        && let Some(acc_bytes) = elect_query_aligned_ref_accession(
+            &primary_3d.resolved_3d.ref_segments,
+            primary_proj,
+            atoms_len,
+        )
+    {
+        let end = acc_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+        if let Ok(acc_str) = core::str::from_utf8(&acc_bytes[..end])
+            && !acc_str.is_empty()
+        {
+            let mapped_atoms: Vec<u16> = (0..atoms_len)
+                .filter(|&a| primary_proj.atom_to_construct_usize(a).is_some())
+                .filter_map(|a| u16::try_from(a).ok())
+                .collect();
+            let span = project_atoms_to_target_acc_canonical_span(
+                &primary_3d.resolved_3d.ref_segments,
+                &acc_bytes,
+                &mapped_atoms,
+            )
+            .or_else(|| {
+                target_acc_canonical_span_for_segments(
+                    &primary_3d.resolved_3d.ref_segments,
+                    &acc_bytes,
+                )
+            });
+            return Some(ResolvedSiblingTarget {
+                accession: acc_str.to_owned(),
+                acc_bytes: Some(acc_bytes),
+                canonical_span: span,
+            });
+        }
+    }
+    for raw in [
+        primary_3d.resolved_3d.secondary_accession.as_deref(),
+        primary_3d.resolved_3d.primary_accession.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(stem) = pvault_core::types::extract_canonical_uniprot_stem(raw) {
+            let encoded = RawRefSeqSegment::encode_ref_accession(stem);
+            return Some(ResolvedSiblingTarget {
+                accession: stem.to_owned(),
+                acc_bytes: encoded,
+                canonical_span: None,
+            });
+        }
+    }
+    None
+}
+
+fn sibling_pdb_entry_key(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    cid: P3dChainId,
+) -> [u8; 4] {
+    if let Some(sid) = pvault_core::types::SeqId::new(cid.get())
+        && let Ok(raw) = meta.get_accession(sid)
+    {
+        let b = raw.trim().as_bytes();
+        if b.len() >= 4
+            && b[0].is_ascii_digit()
+            && b[1..4].iter().all(u8::is_ascii_alphanumeric)
+            && (b.len() == 4 || matches!(b[4], b'_' | b'.' | b':' | b' ' | b'-'))
+        {
+            return [
+                b[0].to_ascii_uppercase(),
+                b[1].to_ascii_uppercase(),
+                b[2].to_ascii_uppercase(),
+                b[3].to_ascii_uppercase(),
+            ];
+        }
+    }
+    cid.get().to_le_bytes()
+}
+
+#[derive(Default)]
+struct SiblingPdbEntryAcc {
+    high_res_spans: Vec<Option<(u16, u16)>>,
+    holo_codes: Vec<CofactorCode>,
+}
+
+struct SiblingCofactorAgg {
+    code: CofactorCode,
+    canon_span: Option<(u16, u16)>,
+    holo_entries: u16,
+    best_rep: (u16, u32),
+}
+
+struct SiblingConsensusCandidate {
+    code: CofactorCode,
+    occupancy: PdbHoloOccupancy,
+    rep_cid: P3dChainId,
+}
+
+fn upsert_sibling_cofactor_agg(
+    aggs: &mut Vec<SiblingCofactorAgg>,
+    code: CofactorCode,
+    canon_span: Option<(u16, u16)>,
+    rep_key: (u16, u32),
+    is_new_pdb_for_code: bool,
+) {
+    if let Some(slot) = aggs.iter_mut().find(|a| a.code == code) {
+        slot.canon_span = union_span_opt(slot.canon_span, canon_span);
+        if is_new_pdb_for_code {
+            slot.holo_entries = slot.holo_entries.saturating_add(1);
+        }
+        if rep_key < slot.best_rep {
+            slot.best_rep = rep_key;
+        }
+    } else {
+        aggs.push(SiblingCofactorAgg {
+            code,
+            canon_span,
+            holo_entries: u16::from(is_new_pdb_for_code),
+            best_rep: rep_key,
+        });
+    }
+}
+
+struct SiblingCensusScope<'a> {
+    target_acc_bytes: Option<&'a [u8; 16]>,
+    primary_canon_span: Option<(u16, u16)>,
+}
+
+fn scan_sibling_chain_prosthetic_ligands(
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    c_idx: usize,
+    segs: &[RawRefSeqSegment],
+    scope: &SiblingCensusScope<'_>,
+    rep_key: (u16, u32),
+    pdb_entry: &mut SiblingPdbEntryAcc,
+    code_aggs: &mut Vec<SiblingCofactorAgg>,
+) {
+    let has_non_inhibitor_organic = soa.chain_ligand_entries_iter(c_idx).any(|e| {
+        is_organic_non_heme_cofactor(e.code)
+            && e.code.classify_cofactor() != Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
+    });
+    for lig in soa.chain_ligand_entries_iter(c_idx) {
+        if is_excluded_glycan_or_buffer_sugar(lig.code)
+            || !matches!(
+                lig.code.classify_cofactor(),
+                Some(CofactorClass::ProstheticMetalOrRedox | CofactorClass::FoldingEssentialLigand)
+            )
+        {
+            continue;
+        }
+        if pvault_3d::MetalClass::from_code(lig.code).is_some()
+            && classify_metal_valence(lig.code, lig.chemistry, has_non_inhibitor_organic)
+                == MetalValenceDecision::RejectedCrystalSalt
+        {
+            continue;
+        }
+        let lig_span = if let (Some(acc_b), false) = (scope.target_acc_bytes, segs.is_empty()) {
+            let Some(l_sp) =
+                project_atoms_to_target_acc_canonical_span(segs, acc_b, lig.contact_positions)
+            else {
+                continue;
+            };
+            if let Some(p_sp) = scope.primary_canon_span
+                && !spans_overlap_1based(l_sp, p_sp)
+            {
+                continue;
+            }
+            Some(l_sp)
+        } else {
+            None
+        };
+        let is_new_pdb_for_code = !pdb_entry.holo_codes.contains(&lig.code);
+        if is_new_pdb_for_code {
+            pdb_entry.holo_codes.push(lig.code);
+        }
+        upsert_sibling_cofactor_agg(code_aggs, lig.code, lig_span, rep_key, is_new_pdb_for_code);
+    }
+}
+
+fn finalize_sibling_consensus_candidates(
+    pdb_entries: &BTreeMap<[u8; 4], SiblingPdbEntryAcc>,
+    code_aggs: Vec<SiblingCofactorAgg>,
+) -> Vec<SiblingConsensusCandidate> {
+    let mut passing: Vec<SiblingConsensusCandidate> = Vec::new();
+    for agg in code_aggs {
+        if agg.holo_entries < 2 {
+            continue;
+        }
+        let mut total_entries = 0u16;
+        for entry in pdb_entries.values() {
+            let is_holo = entry.holo_codes.contains(&agg.code);
+            let covers_high_res =
+                entry
+                    .high_res_spans
+                    .iter()
+                    .any(|sp_opt| match (agg.canon_span, *sp_opt) {
+                        (Some(l_sp), Some(e_sp)) => spans_overlap_1based(l_sp, e_sp),
+                        _ => true,
+                    });
+            if is_holo || covers_high_res {
+                total_entries = total_entries.saturating_add(1);
+            }
+        }
+        if total_entries < 2
+            || u32::from(agg.holo_entries).saturating_mul(2) < u32::from(total_entries)
+        {
+            continue;
+        }
+        if let Some(rep_cid) = P3dChainId::new(agg.best_rep.1) {
+            passing.push(SiblingConsensusCandidate {
+                code: agg.code,
+                occupancy: PdbHoloOccupancy {
+                    holo_entries: agg.holo_entries,
+                    total_entries,
+                },
+                rep_cid,
+            });
+        }
+    }
+    passing.sort_unstable_by(|a, b| {
+        b.occupancy
+            .holo_entries
+            .cmp(&a.occupancy.holo_entries)
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    passing.truncate(MAX_CONSENSUS_COFACTORS_TO_UNPACK);
+    passing
+}
+
+/// Zero-copy `soa_3d()` same-accession sibling prosthetic cofactor census (`INV-3`):
+/// scans up to `512` distinct experimental PDB entries (`<= 8,192` raw chains) with zero
+/// coordinate/sequence unpacking, enforcing `target_acc`-scoped `PV3DREF1` span overlap,
+/// `classify_metal_valence` (non-inhibitor co-assistance only, `INV-CORE-METAL-INHIBITOR-ISO-4`),
+/// ion-blind `> 3.0 Å`/NMR apo denominator exclusion, and deterministic `(res_hundredths, cid)`
+/// representative selection.
+fn collect_same_accession_sibling_consensus(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    target_acc_str: &str,
+    scope: &SiblingCensusScope<'_>,
+) -> Vec<SiblingConsensusCandidate> {
+    let raw_cids = p3d.resolve_join(CrossTableJoinKey::ByAccession(target_acc_str));
+    if raw_cids.len() < 2 {
+        return Vec::new();
+    }
+    let view = p3d.index_view();
+    let soa = view.soa_3d();
+    let meta = p3d.metadata();
+    let mut pdb_entries: BTreeMap<[u8; 4], SiblingPdbEntryAcc> = BTreeMap::new();
+    let mut code_aggs: Vec<SiblingCofactorAgg> = Vec::new();
+
+    for cid in raw_cids.into_iter().take(MAX_SIBLING_RAW_CHAINS) {
+        let c_idx = cid.get() as usize;
+        if !soa
+            .source(c_idx)
+            .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        {
+            continue;
+        }
+        let pdb_key = sibling_pdb_entry_key(meta, cid);
+        if !pdb_entries.contains_key(&pdb_key) && pdb_entries.len() >= MAX_SIBLING_PDB_ENTRIES {
+            continue;
+        }
+        let segs = soa.chain_ref_segments(c_idx);
+        let chain_canon_span =
+            if let (Some(acc_b), false) = (scope.target_acc_bytes, segs.is_empty()) {
+                let Some(sp) = target_acc_canonical_span_for_segments(segs, acc_b) else {
+                    continue;
+                };
+                if let Some(p_sp) = scope.primary_canon_span
+                    && !spans_overlap_1based(sp, p_sp)
+                {
+                    continue;
+                }
+                Some(sp)
+            } else {
+                None
+            };
+
+        let res_h = soa.resolution_hundredths_at(c_idx);
+        let is_high_res = res_h > 0 && res_h <= SIBLING_HIGH_RES_MAX_HUNDREDTHS;
+        let rep_key = (if res_h > 0 { res_h } else { u16::MAX }, cid.get());
+        let pdb_entry = pdb_entries.entry(pdb_key).or_default();
+        if is_high_res && !pdb_entry.high_res_spans.contains(&chain_canon_span) {
+            pdb_entry.high_res_spans.push(chain_canon_span);
+        }
+        scan_sibling_chain_prosthetic_ligands(
+            &soa,
+            c_idx,
+            segs,
+            scope,
+            rep_key,
+            pdb_entry,
+            &mut code_aggs,
+        );
+    }
+
+    finalize_sibling_consensus_candidates(&pdb_entries, code_aggs)
+}
+
+fn merge_verified_sibling_cofactor_into_primary(
+    cand: &SiblingConsensusCandidate,
+    rep_p3d: &PrecomputedCluster3d,
+    rep_holo: &ValidatedHoloCofactorResult,
+    construct_residues: &[Residue],
+    primary_proj: &AtomConstructProjection,
+    out: &mut ValidatedHoloCofactorResult,
+) {
+    let Some(&rep_span_entry) = rep_holo
+        .verified_cofactor_spans
+        .iter()
+        .find(|e| e.code == cand.code)
+    else {
+        return;
+    };
+    if !out.verified_cofactors.contains(&cand.code) {
+        out.verified_cofactors.push(cand.code);
+    }
+    upsert_verified_holo_cofactor_span(
+        &mut out.verified_cofactor_spans,
+        VerifiedHoloCofactor {
+            code: cand.code,
+            binding_span: rep_span_entry.binding_span,
+            pdb_holo_occupancy: Some(cand.occupancy),
+        },
+    );
+    let pocket_dst = out.cofactor_pocket_mask.as_bool_mut_slice();
+    for (dst, &src) in pocket_dst
+        .iter_mut()
+        .zip(rep_holo.cofactor_pocket_mask.as_bool_slice())
+    {
+        *dst |= src;
+    }
+    out.vetted_construct_contacts
+        .merge_from(&rep_holo.vetted_construct_contacts);
+    if !rep_holo.direct_fes_cys_construct_indices.is_empty() {
+        out.direct_fes_cys_construct_indices
+            .extend_from_slice(&rep_holo.direct_fes_cys_construct_indices);
+        out.direct_fes_cys_construct_indices.sort_unstable();
+        out.direct_fes_cys_construct_indices.dedup();
+    }
+    if cand.code.is_coordinating_metal_or_cluster() {
+        if !out.direct_primary_verified_cofactors.contains(&cand.code) {
+            out.direct_primary_verified_cofactors.push(cand.code);
+        }
+        // Reproject sibling metal donor contacts strictly through construct space into
+        // `primary_3d.atoms0`, eliminating sibling-to-primary atom index aliasing (`INV-3`).
+        let rep_proj = AtomConstructProjection::<Construct>::build(rep_p3d, construct_residues);
+        let mut reprojected_primary_atoms: Vec<u16> = Vec::new();
+        for &rep_atom_u16 in rep_holo
+            .vetted_primary_metal_atom_contacts
+            .as_ref()
+            .as_slice()
+        {
+            if let Some(q_idx) = rep_proj.atom_to_construct_usize(usize::from(rep_atom_u16))
+                && let Some(prim_a) = primary_proj.construct_to_atom_usize(q_idx)
+                && let Ok(prim_u16) = u16::try_from(prim_a)
+            {
+                reprojected_primary_atoms.push(prim_u16);
+            }
+        }
+        if !reprojected_primary_atoms.is_empty() {
+            out.vetted_primary_metal_atom_contacts.extend_merge(
+                &VettedPrimaryMetalAtomContactsBuf::from_unsorted(reprojected_primary_atoms),
+            );
+        }
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn augment_with_same_accession_sibling_prosthetic_cofactors(
+        self,
+        p3d_reader: &StructureVaultReader<LocalP3dMmapStorage>,
+        primary_3d: &PrecomputedCluster3d,
+        construct_residues: &[Residue],
+        redox_ctx: SecretoryRedoxContext,
+        out: &mut ValidatedHoloCofactorResult,
+    ) {
+        let primary_proj =
+            AtomConstructProjection::<Construct>::build(primary_3d, construct_residues);
+        let Some(target) = resolve_sibling_target_accession_and_span(primary_3d, &primary_proj)
+        else {
+            return;
+        };
+        let scope = SiblingCensusScope {
+            target_acc_bytes: target.acc_bytes.as_ref(),
+            primary_canon_span: target.canonical_span,
+        };
+        let consensus =
+            collect_same_accession_sibling_consensus(p3d_reader, &target.accession, &scope);
+        for cand in consensus {
+            let Some(rep_p3d) = self.load_p3d_chain_as_precomputed(cand.rep_cid) else {
+                continue;
+            };
+            let biotin_ok =
+                cand.code.as_str() == "BTN" && self.has_biotin_pdom_corroboration(&rep_p3d);
+            let rep_holo = validate_direct_template_cofactors(
+                &rep_p3d,
+                Some(p3d_reader),
+                construct_residues,
+                redox_ctx,
+                biotin_ok,
+            );
+            merge_verified_sibling_cofactor_into_primary(
+                &cand,
+                &rep_p3d,
+                &rep_holo,
+                construct_residues,
+                &primary_proj,
+                out,
+            );
+        }
+    }
+
     fn has_biotin_pdom_corroboration(self, p3d_ctx: &PrecomputedCluster3d) -> bool {
         let probes = [
             p3d_ctx.resolved_3d.secondary_accession.as_deref(),
@@ -1699,8 +2208,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         false
     }
 
-    /// Direct-template prosthetic metal & cofactor reader: validates ligands bound directly on
-    /// `primary_3d` without cross-homolog propagation (`INV-CORE-METAL-INHIBITOR-ISO-4`).
+    /// Direct-template prosthetic metal & cofactor reader with bounded same-accession sibling
+    /// prosthetic cofactor consensus fallback when `primary_3d` carries no direct prosthetic holo
+    /// ligand (`INV-CORE-METAL-INHIBITOR-ISO-4`, `INV-3`).
     pub(crate) fn resolve_validated_chain_holo_cofactors(
         self,
         construct_residues: &[Residue],
@@ -1713,25 +2223,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some(p3d_ctx) = primary_3d else {
             return ValidatedHoloCofactorResult::empty(construct_residues.len());
         };
-        if p3d_ctx.resolved_3d.bound_cofactors.is_empty()
-            || is_unmodeled_or_low_complexity_p3d_template(p3d_ctx)
-        {
+        if is_unmodeled_or_low_complexity_p3d_template(p3d_ctx) {
             return ValidatedHoloCofactorResult::empty(construct_residues.len());
         }
         let p3d_opt = self.structure_vault().map(std::sync::Arc::as_ref);
-        let biotin_ok = p3d_ctx
-            .resolved_3d
-            .bound_cofactors
-            .iter()
-            .any(|c| c.as_str() == "BTN")
-            && self.has_biotin_pdom_corroboration(p3d_ctx);
-        validate_direct_template_cofactors(
-            p3d_ctx,
-            p3d_opt,
-            construct_residues,
-            redox_ctx,
-            biotin_ok,
-        )
+        let mut out = if p3d_ctx.resolved_3d.bound_cofactors.is_empty() {
+            ValidatedHoloCofactorResult::empty(construct_residues.len())
+        } else {
+            let biotin_ok = p3d_ctx
+                .resolved_3d
+                .bound_cofactors
+                .iter()
+                .any(|c| c.as_str() == "BTN")
+                && self.has_biotin_pdom_corroboration(p3d_ctx);
+            validate_direct_template_cofactors(
+                p3d_ctx,
+                p3d_opt,
+                construct_residues,
+                redox_ctx,
+                biotin_ok,
+            )
+        };
+        if !has_accepted_prosthetic_or_folding_cofactor(&out)
+            && let Some(p3d_reader) = p3d_opt
+        {
+            self.augment_with_same_accession_sibling_prosthetic_cofactors(
+                p3d_reader,
+                p3d_ctx,
+                construct_residues,
+                redox_ctx,
+                &mut out,
+            );
+        }
+        out
     }
 }
 

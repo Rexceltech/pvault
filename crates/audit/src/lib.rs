@@ -1549,6 +1549,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) compartment_hints: Vec<String>,
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
+    pub(crate) buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
 }
 
 /// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
@@ -1585,6 +1586,7 @@ impl ChainEvaluatedSummary {
             compartment_hints: self.compartment_hints.clone(),
             oxidizing_3d_disulfides: self.oxidizing_3d_disulfides,
             cofactors: self.cofactors.clone(),
+            buffer_audit: self.buffer_audit,
         }
     }
 
@@ -1602,6 +1604,7 @@ impl ChainEvaluatedSummary {
             compartment_hints: Vec::new(),
             oxidizing_3d_disulfides: None,
             cofactors: Vec::new(),
+            buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto::default(),
         }
     }
 }
@@ -1694,6 +1697,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             ctx.valid_subset.stoichiometry,
             &novelty_eval.shared_pdb_assemblies,
             policy,
+            raw_sink,
+        );
+        diagnostics::multimer::emit_complex_buffer_ph_conflict_diagnostic(
+            valid_summaries,
+            ctx.valid_subset.stoichiometry,
             raw_sink,
         );
         let pairing_ctx = MultimerPairingContext {
@@ -2085,6 +2093,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chain: &rep_valid.eval_chain,
             search_cargo_residues: &rep_valid.cargo_chain.residues,
             builtin_fusion: rep_valid.builtin_fusion,
+            n_p1_prime_scar: rep_valid.n_p1_prime_scar,
             conserved_cterm_epea_cache: rep_valid.conserved_cterm_epea_cache,
             cluster_hits: input.primary_clusters.hits_for_chain(rep_idx),
             exact_member_anchor: input.exact_member_anchors.get(rep_idx).copied().flatten(),
@@ -2116,11 +2125,79 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
     }
 
+    fn evaluate_single_audit_class(
+        self,
+        input: &AuditCoreRequest<'_>,
+        eval_ctx: &AuditChainsEvalContext<'_>,
+        class: &SubunitEquivalenceClass,
+    ) -> EvaluatedAuditClassOutcome {
+        let rep_idx = class.rep_idx;
+        let (chain_kind, rep_valid) = match &input.prepared[rep_idx] {
+            PreparedChainState::ShortCircuited { .. } => {
+                return EvaluatedAuditClassOutcome::ShortCircuited;
+            }
+            PreparedChainState::ShortPeptide1d(v) => {
+                (EvaluatedChainKind::ShortPeptide1d, v.as_ref())
+            }
+            PreparedChainState::FullProtein(v) => (EvaluatedChainKind::FullProtein, v.as_ref()),
+        };
+
+        let single_input = Self::build_single_chain_audit_input(
+            self.mpnn_status(),
+            input,
+            eval_ctx,
+            class,
+            chain_kind,
+            rep_valid,
+        );
+        let chain_eval::SingleChainAuditOutput {
+            dto: rep_dto,
+            summary: rep_summary,
+            diagnostics: rep_diags,
+            hoisted: hoisted_opt,
+            expressed_cofactor_pocket_mask,
+            mpnn_cache,
+            primary_3d,
+            site_track,
+        } = self.evaluate_single_chain_audit(&single_input);
+        let primary_carry = if rep_idx == 0 {
+            Some(Box::new(PrimaryChainEvalCarry {
+                hoisted: hoisted_opt.map(|(_, _, h)| h),
+                mpnn_handoff: chain_eval::mpnn::PrimaryChainMpnnHandoff {
+                    mpnn_cache,
+                    primary_3d,
+                    cargo_residues: rep_valid.cargo_chain.residues.clone(),
+                    site_track,
+                },
+                expressed_cofactor_pocket_mask,
+            }))
+        } else {
+            // INV-6: Drop non-primary heavy buffers inside the Rayon worker closure before
+            // returning so collected multi-chain heap stays bounded at O(1 MPNN cache + K DTOs).
+            drop((
+                hoisted_opt,
+                mpnn_cache,
+                primary_3d,
+                site_track,
+                expressed_cofactor_pocket_mask,
+            ));
+            None
+        };
+        EvaluatedAuditClassOutcome::Evaluated(Box::new(EvaluatedAuditClassData {
+            rep_dto,
+            rep_summary,
+            rep_diags,
+            primary_carry,
+        }))
+    }
+
     /// Evaluates every expressed-sequence equivalence class in `eval_ctx.partition` ONCE on its
-    /// canonical representative and projects the resulting [`ChainViabilityDto`] and
-    /// [`ChainEvaluatedSummary`] bit-identically onto every duplicate copy (`INV-SEAM-5`,
-    /// `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`), eliminating post-hoc `spines_share_3d_eval_state`
-    /// heuristics and making short-circuited Stage 2–4 entry unrepresentable at compile time.
+    /// canonical representative (in parallel via Rayon when `classes.len() > 1`, draining in
+    /// deterministic class-index order for bit-identical parity; `INV-6`) and projects the
+    /// resulting [`ChainViabilityDto`] and [`ChainEvaluatedSummary`] bit-identically onto every
+    /// duplicate copy (`INV-SEAM-5`, `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`), eliminating post-hoc
+    /// `spines_share_3d_eval_state` heuristics and making short-circuited Stage 2–4 entry
+    /// unrepresentable at compile time.
     fn evaluate_all_audit_chains(
         self,
         input: &AuditCoreRequest<'_>,
@@ -2132,71 +2209,65 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut summary_slots: Vec<Option<ChainEvaluatedSummary>> = vec![None; n];
         let mut primary_cofactor_pocket_mask: Option<Vec<bool>> = None;
 
-        for class in eval_ctx.partition.classes() {
-            let rep_idx = class.rep_idx;
-            let (chain_kind, rep_valid) = match &input.prepared[rep_idx] {
-                PreparedChainState::ShortCircuited {
-                    expressed_chain,
-                    reason,
-                } => {
-                    Self::populate_short_circuit_class_slots(
-                        input.prepared,
-                        class,
+        let classes = eval_ctx.partition.classes();
+        let outcomes: Vec<EvaluatedAuditClassOutcome> = if classes.len() > 1 {
+            use rayon::prelude::*;
+            classes
+                .par_iter()
+                .map(|class| self.evaluate_single_audit_class(input, eval_ctx, class))
+                .collect()
+        } else {
+            classes
+                .iter()
+                .map(|class| self.evaluate_single_audit_class(input, eval_ctx, class))
+                .collect()
+        };
+
+        for (class, outcome) in classes.iter().zip(outcomes) {
+            match outcome {
+                EvaluatedAuditClassOutcome::ShortCircuited => {
+                    if let PreparedChainState::ShortCircuited {
                         expressed_chain,
-                        *reason,
-                        &mut chain_slots,
-                        &mut summary_slots,
+                        reason,
+                    } = &input.prepared[class.rep_idx]
+                    {
+                        Self::populate_short_circuit_class_slots(
+                            input.prepared,
+                            class,
+                            expressed_chain,
+                            *reason,
+                            &mut chain_slots,
+                            &mut summary_slots,
+                        );
+                    }
+                }
+                EvaluatedAuditClassOutcome::Evaluated(data) => {
+                    let EvaluatedAuditClassData {
+                        rep_dto,
+                        rep_summary,
+                        rep_diags,
+                        primary_carry,
+                    } = *data;
+                    if let Some(carry) = primary_carry {
+                        if let Some(h_table) = carry.hoisted {
+                            *out.primary_hoisted = Some(h_table);
+                        }
+                        *out.primary_mpnn_handoff = Some(carry.mpnn_handoff);
+                        primary_cofactor_pocket_mask = carry.expressed_cofactor_pocket_mask;
+                    }
+                    out.raw_sink.extend_from_sink(rep_diags);
+                    populate_evaluated_class_slots(
+                        &mut EvaluatedClassSlotTargets {
+                            prepared: input.prepared,
+                            chain_slots: &mut chain_slots,
+                            summary_slots: &mut summary_slots,
+                        },
+                        class,
+                        rep_dto,
+                        rep_summary,
                     );
-                    continue;
                 }
-                PreparedChainState::ShortPeptide1d(v) => {
-                    (EvaluatedChainKind::ShortPeptide1d, v.as_ref())
-                }
-                PreparedChainState::FullProtein(v) => (EvaluatedChainKind::FullProtein, v.as_ref()),
-            };
-
-            let single_input = Self::build_single_chain_audit_input(
-                self.mpnn_status(),
-                input,
-                eval_ctx,
-                class,
-                chain_kind,
-                rep_valid,
-            );
-            let chain_eval::SingleChainAuditOutput {
-                dto: rep_dto,
-                summary: rep_summary,
-                diagnostics: rep_diags,
-                hoisted: hoisted_opt,
-                expressed_cofactor_pocket_mask,
-                mpnn_cache,
-                primary_3d,
-                site_track,
-            } = self.evaluate_single_chain_audit(&single_input);
-            if rep_idx == 0 {
-                if let Some((_, _, h_table)) = hoisted_opt {
-                    *out.primary_hoisted = Some(h_table);
-                }
-                *out.primary_mpnn_handoff = Some(chain_eval::mpnn::PrimaryChainMpnnHandoff {
-                    mpnn_cache,
-                    primary_3d,
-                    cargo_residues: rep_valid.cargo_chain.residues.clone(),
-                    site_track,
-                });
-                primary_cofactor_pocket_mask = expressed_cofactor_pocket_mask;
             }
-            out.raw_sink.extend_from_sink(rep_diags);
-
-            populate_evaluated_class_slots(
-                &mut EvaluatedClassSlotTargets {
-                    prepared: input.prepared,
-                    chain_slots: &mut chain_slots,
-                    summary_slots: &mut summary_slots,
-                },
-                class,
-                rep_dto,
-                rep_summary,
-            );
         }
 
         drain_evaluated_chain_slots(
@@ -2208,6 +2279,24 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         );
         primary_cofactor_pocket_mask
     }
+}
+
+struct PrimaryChainEvalCarry {
+    hoisted: Option<HoistedClusterEpistasisTable>,
+    mpnn_handoff: chain_eval::mpnn::PrimaryChainMpnnHandoff,
+    expressed_cofactor_pocket_mask: Option<Vec<bool>>,
+}
+
+struct EvaluatedAuditClassData {
+    rep_dto: ChainViabilityDto,
+    rep_summary: ChainEvaluatedSummary,
+    rep_diags: DiagnosticSink,
+    primary_carry: Option<Box<PrimaryChainEvalCarry>>,
+}
+
+enum EvaluatedAuditClassOutcome {
+    ShortCircuited,
+    Evaluated(Box<EvaluatedAuditClassData>),
 }
 
 struct P19GuardCtx<'a> {

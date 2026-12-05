@@ -271,12 +271,23 @@ fn bug1_1_mutant_cys_template_abstains_partner_free_thiol_and_bug1_3_expressed_r
         sa.exposed_free_cysteines
     );
     let mat_res = parse_res(&wt_mature);
-    let expected_ox_a280 =
-        AaComposition::from_residues(&mat_res).extinction_coeff_280_with_disulfides(1);
+    // INV-1: Whenever a 3D template (`surface_audit`) is present, `cleavage_profile.mature_*` and
+    // `exact_mass.mature_oxidized` consume the exact same authoritative 3D disulfide count (never
+    // falling back to DefaultByIntent `floor(total_cys / 2)` even when `has_untrusted_disulfide_register`).
+    let expected_3d_a280 = AaComposition::from_residues(&mat_res)
+        .extinction_coeff_280_with_disulfides(sa.disulfide_pairs_total_count);
     assert_eq!(
-        cp_3d.mature_a280_molar, expected_ox_a280,
-        "Untrusted mutant Cys template must fall back to DefaultByIntent oxidized mature_a280_molar"
+        cp_3d.mature_a280_molar, expected_3d_a280,
+        "3D mature_a280_molar must use the exact same authoritative 3D disulfide count as exact_mass.mature_oxidized"
     );
+    if let Some(mat_ox) = em_3d.mature_oxidized.as_ref() {
+        assert!(
+            (f64::from(cp_3d.mature_mw_da) - mat_ox.average_da).abs() <= 0.01,
+            "3D mature_mw_da ({}) must match exact_mass.mature_oxidized ({})",
+            cp_3d.mature_mw_da,
+            mat_ox.average_da
+        );
+    }
 }
 
 #[test]

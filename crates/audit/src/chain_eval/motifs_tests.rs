@@ -72,6 +72,33 @@ fn test_cmm3_single_cys_hx3h_spillover_rejected_and_two_cys_preserved() {
         "metal_coordinated_cysteines_count == 1 (HxxxH spillover) must NOT emit Zn2+ / structural metal"
     );
 
+    // Low-resolution cryo-EM (`has_full_cov_resolved_exp_pdb == false`) must NOT suppress Geometry3d,
+    // whereas high-resolution apo PDB (`has_full_cov_resolved_exp_pdb == true`) DOES suppress it.
+    let mut low_res_cofs = Vec::new();
+    merge_extra_cofactors(
+        &mut low_res_cofs,
+        Vec::new(),
+        &ExtraCofactorMergeCtx {
+            surface_audit: Some(&make_surface_audit(0, 4)),
+            has_signal_peptide: false,
+            clade_neff: Some(50.0),
+            has_full_cov_resolved_exp_pdb: false,
+        },
+    );
+    assert_eq!(low_res_cofs.len(), 1);
+    let mut high_res_cofs = Vec::new();
+    merge_extra_cofactors(
+        &mut high_res_cofs,
+        Vec::new(),
+        &ExtraCofactorMergeCtx {
+            surface_audit: Some(&make_surface_audit(0, 4)),
+            has_signal_peptide: false,
+            clade_neff: Some(50.0),
+            has_full_cov_resolved_exp_pdb: true,
+        },
+    );
+    assert!(high_res_cofs.is_empty());
+
     let mut cofactors_2 = Vec::new();
     let sa_2 = make_surface_audit(0, 2);
     merge_extra_cofactors(
@@ -204,4 +231,240 @@ fn class1_oxidoreductase_cxxxxc_hexapeptide_and_ig_constant_tail_predicates() {
     assert!(is_in_ig_constant_or_tail(&[sp], pos(206)));
     assert!(is_in_ig_constant_or_tail(&[sp], pos(214)));
     assert!(!is_in_ig_constant_or_tail(&[sp], pos(215)));
+}
+
+fn make_test_projected_domain_3d(
+    s0: usize,
+    e0: usize,
+    secondary_acc: Option<&str>,
+) -> crate::structural_model::ProjectedDomain3d {
+    use crate::projection::AtomConstructProjection;
+    use crate::structural_model::{DomainResidueMap, DomainTopologySpan, ProjectedDomain3d};
+    use pvault_core::types::Construct;
+    use std::sync::Arc;
+
+    let dom_len = e0 - s0;
+    let res = vec![Residue::A; dom_len];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+        &res,
+        &vec![(-1.0_f32, -0.8_f32, std::f32::consts::PI); dom_len],
+    );
+    let mut pre = crate::tests::fixtures::build_synthetic_precomputed_3d(&res, atoms, None);
+    pre.resolved_3d.secondary_accession = secondary_acc.map(str::to_owned);
+    let proj = AtomConstructProjection::<Construct>::build(&pre, &res);
+    let map = DomainResidueMap::contiguous(s0, e0);
+    let topo = DomainTopologySpan::from_segments_0based(&[(s0, e0)], e0).expect("topo");
+    ProjectedDomain3d {
+        topology: topo,
+        residue_map: map,
+        template: Arc::new(pre),
+        projection: proj,
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
+        verified_cofactor_spans: Vec::new(),
+        direct_fes_cys_construct_indices: Vec::new(),
+        provenance_segments: Vec::new(),
+        per_res_hse: Vec::new(),
+        fold_authority: pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    }
+}
+
+#[test]
+fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gates() {
+    use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
+
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let mk_dom = |s1: u16, e1: u16| ConstructDomainSpanDto {
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        label: "DOM".to_owned(),
+        source: ConstructDomainSource::PfamPdom,
+    };
+
+    // 1. Positive (Gate 1): EPO-GGGSGRRKRGGGS-LYZ synthetic Gly-Ser spacer under Secreted emits
+    //    Furin motif; Cytosolic abstains.
+    let seq_syn = parse(&format!(
+        "{}GGGSGRRKRGGGS{}",
+        "A".repeat(40),
+        "V".repeat(40)
+    ));
+    let doms_syn = [mk_dom(1, 40), mk_dom(54, 93)];
+    let mut out_sec = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_syn,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &doms_syn,
+            projected_domains_3d: &[],
+            stage2_aligned_query_cols: None,
+            eval_offset0: 0,
+        },
+        &mut out_sec,
+    );
+    assert_eq!(out_sec.len(), 1);
+    assert!(out_sec[0].is_secreted_synthetic_linker_furin());
+    assert_eq!(out_sec[0].span, ConstructSpan1::from_raw_1based(46, 49));
+
+    let mut out_cyto = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_syn,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            domains: &doms_syn,
+            projected_domains_3d: &[],
+            stage2_aligned_query_cols: None,
+            eval_offset0: 0,
+        },
+        &mut out_cyto,
+    );
+    assert!(out_cyto.is_empty(), "Cytosolic intent must abstain");
+}
+
+#[test]
+fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
+    use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
+    use pvault_core::types::CentroidCol0;
+
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let mk_dom = |s1: u16, e1: u16| ConstructDomainSpanDto {
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        label: "DOM".to_owned(),
+        source: ConstructDomainSource::PfamPdom,
+    };
+
+    // 2. Positive (Gate 2): Distinct canonical UniProt accessions on flanking 3D templates with
+    //    non-synthetic 8-aa junction (`AARRKRAA`) and NO single native cluster spanning both.
+    let seq_chim = parse(&format!("{}AARRKRAA{}", "A".repeat(40), "V".repeat(40)));
+    let doms_chim = [mk_dom(1, 40), mk_dom(49, 88)];
+    let proj_diff = [
+        make_test_projected_domain_3d(0, 40, Some("P01588")),
+        make_test_projected_domain_3d(48, 88, Some("P61626")),
+    ];
+    let mut out_chim = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_chim,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &doms_chim,
+            projected_domains_3d: &proj_diff,
+            stage2_aligned_query_cols: None,
+            eval_offset0: 0,
+        },
+        &mut out_chim,
+    );
+    assert_eq!(out_chim.len(), 1, "Cross-gene chimeric junction must fire");
+
+    // 3. Negative (Single-native-cluster guard): Same cross-species ortholog 3D templates covered
+    //    by ONE full-length native cluster alignment MUST abstain!
+    let full_cols: Vec<Option<CentroidCol0>> = (0..seq_chim.len())
+        .map(|i| CentroidCol0::new(u16::try_from(i).expect("u16")))
+        .collect();
+    let mut out_native_orth = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_chim,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &doms_chim,
+            projected_domains_3d: &proj_diff,
+            stage2_aligned_query_cols: Some(&full_cols),
+            eval_offset0: 0,
+        },
+        &mut out_native_orth,
+    );
+    assert!(
+        out_native_orth.is_empty(),
+        "Single full-length native cluster covering both domains must NOT trigger chimeric Gate 2"
+    );
+
+    // 4. Negative: Same-gene 2-template composite-3D (`P01588` + `P01588`) abstains.
+    let proj_same = [
+        make_test_projected_domain_3d(0, 40, Some("P01588")),
+        make_test_projected_domain_3d(48, 88, Some("P01588")),
+    ];
+    let mut out_same_gene = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_chim,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &doms_chim,
+            projected_domains_3d: &proj_same,
+            stage2_aligned_query_cols: None,
+            eval_offset0: 0,
+        },
+        &mut out_same_gene,
+    );
+    assert!(
+        out_same_gene.is_empty(),
+        "Same-gene composite 3D templates must abstain"
+    );
+}
+
+#[test]
+fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
+    use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
+
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let mk_dom = |s1: u16, e1: u16| ConstructDomainSpanDto {
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        label: "DOM".to_owned(),
+        source: ConstructDomainSource::PfamPdom,
+    };
+
+    // 5. Negative: Natural {G, S, A, P, T}-rich (>=40%) loop + single `GS` + `RRKR` abstains,
+    //    and `> 60 aa` gap with `GGGSGRRKRGGGS` abstains.
+    let seq_nat = parse(&format!(
+        "{}AAPTPGSRRKRPAPST{}",
+        "A".repeat(40),
+        "V".repeat(40)
+    ));
+    let doms_nat = [mk_dom(1, 40), mk_dom(57, 96)];
+    let mut out_nat = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_nat,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &doms_nat,
+            projected_domains_3d: &[],
+            stage2_aligned_query_cols: None,
+            eval_offset0: 0,
+        },
+        &mut out_nat,
+    );
+    assert!(
+        out_nat.is_empty(),
+        "Natural G/S/A/P/T-rich loop with single GS + Furin must abstain"
+    );
+
+    let seq_wide = parse(&format!(
+        "{}{}GGGSGRRKRGGGS{}{}",
+        "A".repeat(40),
+        "G".repeat(30),
+        "S".repeat(30),
+        "V".repeat(40)
+    ));
+    let doms_wide = [mk_dom(1, 40), mk_dom(114, 153)];
+    let mut out_wide = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_wide,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &doms_wide,
+            projected_domains_3d: &[],
+            stage2_aligned_query_cols: None,
+            eval_offset0: 0,
+        },
+        &mut out_wide,
+    );
+    assert!(out_wide.is_empty(), "> 60 aa gap must abstain");
 }

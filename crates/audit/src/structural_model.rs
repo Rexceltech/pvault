@@ -549,6 +549,18 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) fold_authority: GlobularFoldAuthority,
 }
 
+/// Maximum experimental resolution (`<= 3.0 Å`) required before an experimental apo PDB template
+/// may assert negative experimental-apo cofactor evidence (`exp_apo_negative`, PROSITE `Motif1d`
+/// apo-PDB refutation, or `Geometry3d` suppression): ion-blind `> 3.0 Å` cryo-EM (e.g., `6XRE_M`
+/// at `4.6 Å`) and unannotated NMR (`None`) never refute bound divalent metals (`INV-3`).
+pub(crate) const EXP_APO_NEGATIVE_MAX_RESOLUTION_A: f32 = 3.0;
+
+#[inline]
+#[must_use]
+pub(crate) fn is_high_res_apo_authority_resolution(res: Option<f32>) -> bool {
+    res.is_some_and(|r| r.is_finite() && r > 0.0 && r <= EXP_APO_NEGATIVE_MAX_RESOLUTION_A)
+}
+
 impl ProjectedDomain3d {
     /// Returns the number of domain-local residues mapped onto modeled template atoms.
     #[must_use]
@@ -579,11 +591,11 @@ impl ProjectedDomain3d {
     }
 
     /// Returns `true` iff this domain's experimental PDB template carries a finite X-ray/cryo-EM
-    /// crystallographic resolution (`resolution_angstroms.is_some()`).
+    /// resolution `<= 3.0 Å` suitable for asserting negative experimental-apo cofactor evidence.
     #[inline]
     #[must_use]
-    fn has_experimental_resolution(&self) -> bool {
-        self.template.resolved_3d.resolution_angstroms.is_some()
+    fn has_high_res_apo_resolution(&self) -> bool {
+        is_high_res_apo_authority_resolution(self.template.resolved_3d.resolution_angstroms)
     }
 }
 
@@ -704,7 +716,8 @@ pub(crate) struct ChainStructuralModel {
     /// coverage without requiring `resolution_angstroms.is_some()` (preserving NMR parity).
     pub(crate) has_full_cov_exp_pdb: bool,
     /// `true` iff `has_full_cov_exp_pdb` holds AND every resolved experimental domain template has
-    /// `resolution_angstroms.is_some()` (used to gate `Geometry3d` structural metal suppression).
+    /// finite resolution `<= 3.0 Å` (gating `exp_apo_negative`, PROSITE `Motif1d` apo-PDB
+    /// refutation, and `Geometry3d` structural metal suppression; `INV-3`).
     pub(crate) has_full_cov_resolved_exp_pdb: bool,
     pub(crate) domain_completeness: DomainCompleteness,
     /// Closed Stage-3 3D structural regime finalized once after Stage 3.3 (`INV-AUDIT-STAGE-SSOT-4`).
@@ -787,7 +800,7 @@ impl ChainStructuralModel {
         let full_cov = mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
         (
             full_cov,
-            full_cov && p3d.resolved_3d.resolution_angstroms.is_some(),
+            full_cov && is_high_res_apo_authority_resolution(p3d.resolved_3d.resolution_angstroms),
         )
     }
 
@@ -823,7 +836,7 @@ impl ChainStructuralModel {
         let all_resolved = full_cov
             && domains
                 .iter()
-                .all(ProjectedDomain3d::has_experimental_resolution);
+                .all(ProjectedDomain3d::has_high_res_apo_resolution);
         (full_cov, all_resolved)
     }
 

@@ -27,13 +27,14 @@ use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
 use pvault_3d::{PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX};
 use pvault_core::epistasis::{
     CompartmentRedoxRegime, ConstructFitnessSummary, EpistasisSiteSafetyContext, FitnessSource,
-    HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, IndelSsClass, Mpnn3dOnlyOptions,
-    Mpnn3dSingleConstructResult, MpnnComplexConditioningMode, MpnnConditioningProvenance,
-    MpnnEnsembleScale, MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext,
-    MsaMpnnConstructInput, MutationalEffectClass, SiteFusionReliability, SiteStructuralConfidence,
+    HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, IndelSsClass,
+    MIN_MPNN_3D_COVERAGE_FRAC, Mpnn3dOnlyOptions, Mpnn3dSingleConstructResult,
+    MpnnComplexConditioningMode, MpnnConditioningProvenance, MpnnEnsembleScale,
+    MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput,
+    MutationalEffectClass, SiteFusionReliability, SiteStructuralConfidence,
     apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask,
-    evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
-    project_table_patch_conservation_to_atoms,
+    compute_pairwise_indel_consistent_identity, evaluate_mpnn_3d_only_construct_with_options,
+    project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
 };
 use pvault_core::types::{
     Construct, ConstructSpan1, FrameProjection, ModelAtom, PolymerGapRun, Residue,
@@ -1668,6 +1669,72 @@ fn build_mutant_backbone_atom_mask(
     mask
 }
 
+/// Verifies in $O(1)$ (zero GNN execution) that `set` exposes a valid, readable fitness MPNN
+/// model stack matching `ChainMpnnCache::eval_protein_mpnn_on_slice` for `has_membrane_labels`.
+fn has_eligible_fitness_mpnn_model(set: &MpnnModelSet, has_membrane_labels: bool) -> bool {
+    let prot_ok = set.protein_mpnn().is_some_and(|w020| {
+        w020.model_kind() == MpnnModelKind::ProteinMpnn
+            && w020.primary_view().is_ok()
+            && set
+                .protein_mpnn_002()
+                .is_none_or(|w002| w002.primary_view().is_ok())
+    });
+    if has_membrane_labels
+        && let Some(w_mem) = set.membrane_mpnn()
+        && w_mem.model_kind() == MpnnModelKind::MembraneMpnn
+    {
+        if w_mem.primary_view().is_err() {
+            return false;
+        }
+        let has_prot = set
+            .protein_mpnn()
+            .is_some_and(|p| p.model_kind() == MpnnModelKind::ProteinMpnn);
+        return !has_prot || prot_ok;
+    }
+    prot_ok
+}
+
+/// Builds the mutant-backbone-guarded calibration map `cal_ref_to_atom` matching
+/// `compute_mpnn_ensemble_scale_guarded` (`INV-CORE-TEMPLATE-MUT-COMP-3`): omits mutant-backbone
+/// atoms iff WT-matched aligned positions remain `>= 50%` of total aligned positions, else falls
+/// back to unmasked `ref_to_atom`.
+fn build_guarded_calibration_ref_to_atom<'a>(
+    ref_to_col: &[Option<usize>],
+    ref_to_atom: &'a [Option<usize>],
+    mutant_backbone_atom_mask: &[bool],
+) -> Cow<'a, [Option<usize>]> {
+    if mutant_backbone_atom_mask.is_empty() {
+        return Cow::Borrowed(ref_to_atom);
+    }
+    let mut total_aligned = 0usize;
+    let mut wt_matched_aligned = 0usize;
+    for (&opt_col, &opt_atom) in ref_to_col.iter().zip(ref_to_atom) {
+        if opt_col.is_some() {
+            total_aligned += 1;
+            if let Some(a_idx) = opt_atom
+                && !mutant_backbone_atom_mask
+                    .get(a_idx)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                wt_matched_aligned += 1;
+            }
+        }
+    }
+    if total_aligned > 0 && wt_matched_aligned.saturating_mul(2) >= total_aligned {
+        Cow::Owned(
+            ref_to_atom
+                .iter()
+                .map(|&opt_a| {
+                    opt_a.filter(|&a| !mutant_backbone_atom_mask.get(a).copied().unwrap_or(false))
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(ref_to_atom)
+    }
+}
+
 /// Calibrates `MpnnEnsembleScale` using **raw unzeroed** `ddg_log_odds` (preventing `[0.0; 20]`
 /// rows from biasing $\sigma_{\text{MPNN}}$ downward and inflating $\alpha$). Omits
 /// mutant-backbone atoms from `cal_ref_to_atom` iff WT-matched aligned positions remain `>= 50%`
@@ -1679,43 +1746,11 @@ fn compute_mpnn_ensemble_scale_guarded(
     ctx: &PreparedConditionedRef,
     raw_ddg_log_odds: &[[f32; 20]],
 ) -> Option<MpnnEnsembleScale> {
-    let cal_ref_to_atom: Cow<'_, [Option<usize>]> = if ctx.mutant_backbone_atom_mask.is_empty() {
-        Cow::Borrowed(&ctx.ref_to_atom)
-    } else {
-        let mut total_aligned = 0usize;
-        let mut wt_matched_aligned = 0usize;
-        for (&opt_col, &opt_atom) in ctx.ref_to_col.iter().zip(&ctx.ref_to_atom) {
-            if opt_col.is_some() {
-                total_aligned += 1;
-                if let Some(a_idx) = opt_atom
-                    && !ctx
-                        .mutant_backbone_atom_mask
-                        .get(a_idx)
-                        .copied()
-                        .unwrap_or(false)
-                {
-                    wt_matched_aligned += 1;
-                }
-            }
-        }
-        if total_aligned > 0 && wt_matched_aligned.saturating_mul(2) >= total_aligned {
-            Cow::Owned(
-                ctx.ref_to_atom
-                    .iter()
-                    .map(|&opt_a| {
-                        opt_a.filter(|&a| {
-                            !ctx.mutant_backbone_atom_mask
-                                .get(a)
-                                .copied()
-                                .unwrap_or(false)
-                        })
-                    })
-                    .collect(),
-            )
-        } else {
-            Cow::Borrowed(&ctx.ref_to_atom)
-        }
-    };
+    let cal_ref_to_atom = build_guarded_calibration_ref_to_atom(
+        &ctx.ref_to_col,
+        &ctx.ref_to_atom,
+        &ctx.mutant_backbone_atom_mask,
+    );
     MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
         table,
         ref_residues,
@@ -1724,6 +1759,137 @@ fn compute_mpnn_ensemble_scale_guarded(
         mpnn_ddg_nats: raw_ddg_log_odds,
         atom_reliability: Some(&ctx.atom_reliability),
     })
+}
+
+#[derive(Default)]
+struct WeightedWelfordMsa {
+    count: usize,
+    sum_w: f64,
+    mean: f64,
+    m2: f64,
+}
+
+impl WeightedWelfordMsa {
+    fn accumulate_position(
+        &mut self,
+        table: &HoistedClusterEpistasisTable,
+        msa_context: MsaFusionContext,
+        col_idx: usize,
+        ref_aa: Residue,
+        site_opt: Option<&SiteFusionReliability>,
+    ) {
+        let q_r = site_opt.map_or(1.0_f64, |s| f64::from(s.confidence.confidence_factor()));
+        if !q_r.is_finite() || q_r <= 0.0 {
+            return;
+        }
+        let Some(wt_idx) = Residue::ALL[..20].iter().position(|&a| a == ref_aa) else {
+            return;
+        };
+        let (wt_indep, wt_epi) = table.site_delta_e_parts(col_idx, ref_aa);
+        if !wt_indep.is_finite() || !wt_epi.is_finite() {
+            return;
+        }
+        let col_cons = table.column_conservation(col_idx);
+        let rsalor_r = site_opt.map_or(1.0_f64, |s| {
+            f64::from(s.rsalor_msa_scale(msa_context, col_cons))
+        });
+        let epi_conf_r = site_opt.map_or(1.0_f64, |s| f64::from(s.epi_fold_confidence()));
+        for (alt_idx, &alt_aa) in Residue::ALL[..20].iter().enumerate() {
+            if alt_idx == wt_idx {
+                continue;
+            }
+            let (alt_indep, alt_epi) = table.site_delta_e_parts(col_idx, alt_aa);
+            if !alt_indep.is_finite() || !alt_epi.is_finite() {
+                continue;
+            }
+            let x = rsalor_r
+                * (f64::from(alt_indep - wt_indep) + epi_conf_r * f64::from(alt_epi - wt_epi));
+            if !x.is_finite() {
+                continue;
+            }
+            self.sum_w += q_r;
+            let dx = x - self.mean;
+            self.mean += (q_r / self.sum_w) * dx;
+            self.m2 += q_r * dx * (x - self.mean);
+            self.count += 1;
+        }
+    }
+
+    fn has_valid_msa_scale(&self) -> bool {
+        if self.count < 20 || self.sum_w < 2.0 {
+            return false;
+        }
+        let var_x = self.m2 / self.sum_w;
+        var_x.is_finite() && var_x > 0.0 && var_x.sqrt() >= 1e-6
+    }
+}
+
+/// $O(20 L)$ zero-GNN MSA-side calibration eligibility check mirroring
+/// `MpnnEnsembleScale::compute_from_input` for exact-WT (`query_residues == ref_residues`) single
+/// constructs (`INV-6`): enforces `>= 50%` 3D coverage over `cal_ref_to_atom`, `count >= 20`,
+/// `sum_w >= 2.0`, and finite `sigma_msa >= 1e-6`.
+fn is_exact_wt_msa_mpnn_scale_eligible(
+    table: &HoistedClusterEpistasisTable,
+    ref_residues: &[Residue],
+    ref_to_col: &[Option<usize>],
+    cal_ref_to_atom: &[Option<usize>],
+    n_atoms: usize,
+    atom_reliability: &[SiteFusionReliability],
+) -> bool {
+    let len = ref_residues
+        .len()
+        .min(ref_to_col.len())
+        .min(cal_ref_to_atom.len());
+    if len == 0 || table.dms_delta_e.is_empty() || n_atoms == 0 {
+        return false;
+    }
+    let mut total_aligned_positions = 0usize;
+    let mut identical_aligned_positions = 0usize;
+    for r in 0..len {
+        let Some(col_idx) = ref_to_col[r] else {
+            continue;
+        };
+        if col_idx >= table.dms_delta_e.len() {
+            continue;
+        }
+        total_aligned_positions += 1;
+        if table.centroid_residues.get(col_idx) == Some(&ref_residues[r]) {
+            identical_aligned_positions += 1;
+        }
+    }
+    if total_aligned_positions == 0 {
+        return false;
+    }
+    let wt_id_frac = (identical_aligned_positions as f32) / (total_aligned_positions as f32);
+    let msa_context = MsaFusionContext::from_table(table, wt_id_frac);
+
+    let mut mapped_positions = 0usize;
+    let mut welford = WeightedWelfordMsa::default();
+    for r in 0..len {
+        let Some(col_idx) = ref_to_col[r] else {
+            continue;
+        };
+        if col_idx >= table.dms_delta_e.len() {
+            continue;
+        }
+        let Some(atom_idx) = cal_ref_to_atom[r] else {
+            continue;
+        };
+        if atom_idx >= n_atoms {
+            continue;
+        }
+        mapped_positions += 1;
+        welford.accumulate_position(
+            table,
+            msa_context,
+            col_idx,
+            ref_residues[r],
+            atom_reliability.get(atom_idx),
+        );
+    }
+
+    (mapped_positions as f32) / (total_aligned_positions as f32) >= MIN_MPNN_3D_COVERAGE_FRAC
+        && welford.has_valid_msa_scale()
 }
 
 /// Composes the effective per-atom site-safety mask (`cofactor_blind_mask | mutant_backbone_mask`)
@@ -1847,6 +2013,63 @@ pub(super) fn prepare_conditioned_ref_context(
     })
 }
 
+/// Zero-GNN exact-WT fast path for Mode 1 (`MsaPlusMpnn3d`) when `query_residues == ref_residues`
+/// (`INV-6`): enforces every precondition of `prepare_conditioned_ref_context` +
+/// `compute_mpnn_ensemble_scale_guarded` without executing the ProteinMPNN/MembraneMPNN GNN.
+fn try_apply_msa_plus_mpnn_exact_wt_fast_path(
+    inp: &MsaPlusMpnnSingleInput<'_>,
+    cache: &mut ChainMpnnCache,
+) -> Option<ConstructFitnessSummary> {
+    if inp.p3d.atoms0.is_empty()
+        || inp.ref_residues.is_empty()
+        || inp.p3d.atoms0.len() > MAX_MPNN_RESIDUES
+        || !validate_backbone_atoms_and_gaps(
+            &inp.p3d.atoms0,
+            &inp.p3d.resolved_3d.ensemble.state0.gap_runs,
+        )
+    {
+        return None;
+    }
+    let (_, ref_to_atom) = overlay_reference_onto_p3d_template(inp.p3d, inp.ref_residues)?;
+    let atom_membrane_labels =
+        build_atom_membrane_labels(inp.ref_residues, &ref_to_atom, inp.p3d.atoms0.len());
+    if !has_eligible_fitness_mpnn_model(inp.mpnn_models, atom_membrane_labels.is_some()) {
+        return None;
+    }
+    let ref_to_col = project_ref_to_centroid_cols(inp.ref_residues, &inp.table.centroid_residues);
+    let atom_reliability = cache.build_atom_reliability_for_ref(
+        inp.p3d,
+        inp.ref_residues,
+        &ref_to_atom,
+        Some((inp.table, &ref_to_col)),
+        MpnnConditioningProvenance::MONOMERIC_AQUEOUS,
+    );
+    let mutant_backbone_atom_mask = build_mutant_backbone_atom_mask(
+        inp.p3d.active_3d_residues(),
+        inp.ref_residues,
+        &ref_to_atom,
+    );
+    let cal_ref_to_atom = build_guarded_calibration_ref_to_atom(
+        &ref_to_col,
+        &ref_to_atom,
+        &mutant_backbone_atom_mask,
+    );
+    if !is_exact_wt_msa_mpnn_scale_eligible(
+        inp.table,
+        inp.ref_residues,
+        &ref_to_col,
+        cal_ref_to_atom.as_ref(),
+        inp.p3d.atoms0.len(),
+        &atom_reliability,
+    ) {
+        return None;
+    }
+    let mut out = inp.msa_summary.clone();
+    out.fitness_source = Some(FitnessSource::MsaPlusMpnn3d);
+    out.mpnn_3d_delta_e = Some(0.0);
+    Some(out)
+}
+
 /// Evaluates Mode 1 (`MsaPlusMpnn3d`) scale-equalized single-construct fitness conditioned on
 /// `P_overlaid` (`ref_residues`), returning `None` cleanly if `p3d` exceeds `MAX_MPNN_RESIDUES`,
 /// coverage `< 50%`, or ensemble scale abstains.
@@ -1854,6 +2077,9 @@ pub(super) fn try_apply_msa_plus_mpnn_single_fitness(
     inp: &MsaPlusMpnnSingleInput<'_>,
     cache: &mut ChainMpnnCache,
 ) -> Option<ConstructFitnessSummary> {
+    if inp.query_residues == inp.ref_residues {
+        return try_apply_msa_plus_mpnn_exact_wt_fast_path(inp, cache);
+    }
     let ctx = prepare_conditioned_ref_context(
         inp.p3d,
         inp.ref_residues,
@@ -2236,6 +2462,49 @@ fn eval_mpnn_3d_only_prepared(
     ))
 }
 
+fn build_exact_wt_mpnn_3d_only_result(
+    pair_id: pvault_core::epistasis::PairwiseIndelIdentity,
+    query_len: usize,
+    reference_accession: Option<String>,
+) -> Mpnn3dSingleConstructResult {
+    let template_coverage_frac = if query_len == 0 {
+        0.0
+    } else {
+        f32::from(pair_id.aligned_positions) / (query_len as f32)
+    };
+    Mpnn3dSingleConstructResult {
+        summary: ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession,
+            reference_pct_id: pair_id.pct_id_rounded_1dp(),
+            mpnn_3d_delta_e: Some(0.0),
+            fitness_source: Some(FitnessSource::Mpnn3dOnly),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+        },
+        aligned_positions: pair_id.aligned_positions,
+        template_coverage_frac,
+        worst_buried_core_site_bits: None,
+    }
+}
+
+fn mpnn_3d_only_backbone_and_model_eligible(
+    p3d: &PrecomputedCluster3d,
+    mpnn_models: &MpnnModelSet,
+    ref_residues: &[Residue],
+    ref_to_atom: &[Option<usize>],
+) -> bool {
+    validate_backbone_atoms_and_gaps(&p3d.atoms0, &p3d.resolved_3d.ensemble.state0.gap_runs)
+        && has_eligible_fitness_mpnn_model(
+            mpnn_models,
+            build_atom_membrane_labels(ref_residues, ref_to_atom, p3d.atoms0.len()).is_some(),
+        )
+}
+
 fn evaluate_mpnn_3d_only_with_explicit_parent(
     inp: &Mpnn3dOnlyEvalInput<'_>,
     parent: &crate::dto::ResolvedParentChain,
@@ -2249,18 +2518,43 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
         active_3d,
         inp.mature_start_offset0,
     )?;
-    let res = eval_mpnn_3d_only_prepared(
-        &PreparedMpnn3dOnlySpec {
-            query_residues: slice.mature_sub,
-            ref_residues: slice.parent_sub,
-            conditioning_residues: &slice.overlaid_parent,
-            ref_to_atom: &slice.ref_to_atom,
-            p3d: inp.p3d,
-            mpnn_models: inp.mpnn_models,
-            reference_accession: Some(parent.label.clone()),
-        },
-        cache,
-    )?;
+    let pair_id = compute_pairwise_indel_consistent_identity(slice.mature_sub, slice.parent_sub);
+    if pair_id.aligned_positions == 0
+        || pair_id.pct_id_rounded_1dp() < MIN_MPNN_3D_ONLY_IDENTITY_PCT
+    {
+        return None;
+    }
+    let is_exact_wt = slice.mature_sub == slice.parent_sub
+        || (pair_id.total_mutated_positions == 0
+            && usize::from(pair_id.aligned_positions) == slice.parent_sub.len());
+    let res = if is_exact_wt {
+        if !mpnn_3d_only_backbone_and_model_eligible(
+            inp.p3d,
+            inp.mpnn_models,
+            slice.parent_sub,
+            &slice.ref_to_atom,
+        ) {
+            return None;
+        }
+        build_exact_wt_mpnn_3d_only_result(
+            pair_id,
+            slice.mature_sub.len(),
+            Some(parent.label.clone()),
+        )
+    } else {
+        eval_mpnn_3d_only_prepared(
+            &PreparedMpnn3dOnlySpec {
+                query_residues: slice.mature_sub,
+                ref_residues: slice.parent_sub,
+                conditioning_residues: &slice.overlaid_parent,
+                ref_to_atom: &slice.ref_to_atom,
+                p3d: inp.p3d,
+                mpnn_models: inp.mpnn_models,
+                reference_accession: Some(parent.label.clone()),
+            },
+            cache,
+        )?
+    };
     if res.aligned_positions == 0 || res.summary.reference_pct_id < MIN_MPNN_3D_ONLY_IDENTITY_PCT {
         return None;
     }
@@ -2336,6 +2630,54 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     }
     let ref_to_atom: Vec<Option<usize>> = (0..active_3d.len()).map(Some).collect();
     let template_acc = inp.p3d.resolved_3d.primary_accession.clone();
+    let pair_id = compute_pairwise_indel_consistent_identity(inp.mature_residues, active_3d);
+    let reference_pct_id = pair_id.pct_id_rounded_1dp();
+    let template_coverage_frac =
+        f32::from(pair_id.aligned_positions) / (inp.mature_residues.len() as f32);
+    if pair_id.aligned_positions == 0
+        || reference_pct_id < MIN_MPNN_3D_ONLY_IDENTITY_PCT
+        || template_coverage_frac < MIN_MPNN_3D_ONLY_COVERAGE_FRAC
+    {
+        return None;
+    }
+    let anchor = ReferenceAnchor::StructureTemplate {
+        template_acc: template_acc.clone(),
+    };
+    let is_exact_wt = inp.mature_residues == active_3d
+        || (pair_id.total_mutated_positions == 0
+            && usize::from(pair_id.aligned_positions) == active_3d.len());
+    if is_exact_wt || pair_id.total_mutated_positions > 0 {
+        if !mpnn_3d_only_backbone_and_model_eligible(
+            inp.p3d,
+            inp.mpnn_models,
+            active_3d,
+            &ref_to_atom,
+        ) {
+            return None;
+        }
+        if is_exact_wt {
+            let mut res = build_exact_wt_mpnn_3d_only_result(
+                pair_id,
+                inp.mature_residues.len(),
+                template_acc,
+            );
+            res.summary.fitness_scope = Some(pvault_core::epistasis::FitnessScope::WholeCargo);
+            return Some(FitnessEvalOutcome::scored_with_aligned_cols(
+                res.summary,
+                anchor,
+                res.aligned_positions,
+            ));
+        }
+        return Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
+            aligned_pct_id: reference_pct_id,
+            reference: anchor,
+        });
+    }
+
+    // Unanchored terminal-truncation-only subcase (`total_mutated_positions == 0 && aligned_positions
+    // < active_3d.len()`): route through standard `eval_mpnn_3d_only_prepared` so
+    // `score_terminal_mpnn_truncations` (`mpnn_info_unit`) and `is_exact_wt_zero_point`
+    // (`delta_e_total >= -0.05`) remain bit-for-bit identical (`INV-6`).
     let mut res = eval_mpnn_3d_only_prepared(
         &PreparedMpnn3dOnlySpec {
             query_residues: inp.mature_residues,
@@ -2344,7 +2686,7 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
             ref_to_atom: &ref_to_atom,
             p3d: inp.p3d,
             mpnn_models: inp.mpnn_models,
-            reference_accession: template_acc.clone(),
+            reference_accession: template_acc,
         },
         cache,
     )?;
@@ -2354,13 +2696,8 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     {
         return None;
     }
-    // INV-PR3-ANCHOR-COMPILE-TIME-1 & INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1: standalone 3D scoring
-    // without explicit `parent` ALWAYS emits `ReferenceAnchor::StructureTemplate` (`Unanchored`),
-    // making "cluster centroid", "Hopf et al., 2017", and "Parent-anchored" unrepresentable.
-    let anchor = ReferenceAnchor::StructureTemplate { template_acc };
 
     res.summary.fitness_scope = Some(pvault_core::epistasis::FitnessScope::WholeCargo);
-    // 1. Exact 100% identity to `.p3d` template (with zero terminal truncation penalty) -> NearlyNeutral zero-point.
     if super::domain_cover::is_exact_wt_zero_point(&res.summary) {
         res.summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
         res.summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
@@ -2371,11 +2708,6 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
         ));
     }
 
-    // 2. INV-PR3-WT-MPNN-ZERO-FPR-2 & INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1: Non-exact `.p3d`
-    // template comparisons without an explicit `parent` NEVER escalate into
-    // `EVOLUTIONARY_FITNESS_DESTABILIZING` (even when `--cluster-id`/`--family` is supplied),
-    // protecting intact WT proteins (e.g. eGFP vs. `6L27_A`, CAH2 vs. `4YWP_A`, SOD1 vs. `2WYZ_A`)
-    // against engineered mutant PDB crystals (`wt_destabilizing_fpr == 0.0000`).
     Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
         aligned_pct_id: res.summary.reference_pct_id,
         reference: anchor,

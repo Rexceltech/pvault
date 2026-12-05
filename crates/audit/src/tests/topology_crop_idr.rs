@@ -2348,7 +2348,7 @@ fn d2_2_and_d2_3_pfam_pdom_cofactor_and_3d_refuted_prosite_exclusivity() {
 
     ctx.disulfide_bonded_residues = &[];
     ctx.pdom_cofactors = &[];
-    ctx.has_full_cov_exp_pdb = true;
+    ctx.exp_pdb_authority = crate::chain_eval::ExpPdbCoverageAuthority::HighResApoAuthority;
     assert!(
         partition_chain_motifs(&[heme_c, p450], &ctx)
             .cofactors
@@ -2866,7 +2866,7 @@ fn audit_ki09_tora_refutes_bare_pf00384_while_preserving_narg_and_fdng() {
     // 1. TorA with 100%-ID experimental 9H4T (6MO + PGD, zero Fe-S): PF00384 Fe-S prior refuted.
     let ctx_tora_3d = ContextualMotifContext {
         verified_3d_cofactors: &holo_moly,
-        has_full_cov_exp_pdb: true,
+        exp_pdb_authority: crate::chain_eval::ExpPdbCoverageAuthority::HighResApoAuthority,
         pdom_cofactors: &[pf00384],
         ..default_motif_ctx(
             PolypeptideSlice::full_length(&tora_seq),
@@ -2916,7 +2916,7 @@ fn audit_ki09_tora_refutes_bare_pf00384_while_preserving_narg_and_fdng() {
     ] {
         let seq = parse_res(seq_str);
         let ctx = ContextualMotifContext {
-            has_full_cov_exp_pdb: true,
+            exp_pdb_authority: crate::chain_eval::ExpPdbCoverageAuthority::HighResApoAuthority,
             pdom_cofactors: &[pf00384],
             ..default_motif_ctx(
                 PolypeptideSlice::full_length(&seq),
@@ -2960,7 +2960,7 @@ fn audit_ki09_stripped_catalog_fes_and_commutative_merge_lattice() {
         cspan(9, 19),
     );
     let ctx_fer = ContextualMotifContext {
-        has_full_cov_exp_pdb: true,
+        exp_pdb_authority: crate::chain_eval::ExpPdbCoverageAuthority::HighResApoAuthority,
         ..default_motif_ctx(
             PolypeptideSlice::full_length(&fer_seq),
             ConstructCompartmentIntent::Cytosolic,

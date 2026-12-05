@@ -345,6 +345,97 @@ fn append_surface_3d_pass_or_multimer_skipped(
     }
 }
 
+/// Minimum unmodeled/disordered 3D segment length (`>= 50 aa`) emitting factual
+/// `Info: LONG_UNMODELED_OR_DISORDERED_3D` (`INV-7`).
+const LONG_UNMODELED_3D_MIN_LEN_AA: u16 = 50;
+
+fn append_exposed_free_cysteine_3d_info(
+    chain: &ChainViabilityDto,
+    counts: SurfaceCysCounts,
+    out: &mut DiagnosticSink,
+) {
+    let Some(surf) = chain.surface_audit.as_ref() else {
+        return;
+    };
+    let total =
+        usize::from(surf.exposed_free_cysteines_total_count).max(surf.exposed_free_cysteines.len());
+    if total == 0 {
+        return;
+    }
+    let first_span = surf
+        .exposed_free_cysteines
+        .first()
+        .and_then(|c| ConstructSpan1::try_new(c.residue_1based, c.residue_1based));
+    let preview = format_capped_preview_with_policy(
+        &surf.exposed_free_cysteines,
+        6,
+        PreviewOverflow::FromTotal(total),
+        |buf, c| {
+            let _ = write!(buf, "Cys{}", c.residue_1based.get());
+        },
+    );
+    let metal_note = if counts.metal_coordinated_cys > 0 {
+        format!(", {} metal-coordinated Cys", counts.metal_coordinated_cys)
+    } else {
+        String::new()
+    };
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
+            first_span,
+            AuditIssueCode::ExposedFreeCysteine3d,
+            format!(
+                "{total} solvent-exposed free cysteine(s) observed in 3D ({preview}; {} disulfide pair(s){metal_note}, {} buried free Cys); exposed thiols can undergo oxidation, covalent dimerization, or unintended modification depending on redox conditions.",
+                counts.disulfide_pairs_total, counts.buried_free,
+            ),
+        )
+        .with_remediation(
+            "Verify whether the exposed free thiol(s) are functional or intended conjugation handles, and monitor redox state by intact-mass LC-MS or use reducing agents (e.g., DTT/TCEP) during cytosolic purification when appropriate.",
+        ),
+    );
+}
+
+fn append_long_unmodeled_3d_spans_info(chain: &ChainViabilityDto, out: &mut DiagnosticSink) {
+    if chain.surface_audit.is_none() {
+        return;
+    }
+    let long_spans: Vec<ConstructSpan1> = chain
+        .unmodeled_3d_spans
+        .iter()
+        .copied()
+        .filter(|sp| sp.len_u16() >= LONG_UNMODELED_3D_MIN_LEN_AA)
+        .collect();
+    if long_spans.is_empty() {
+        return;
+    }
+    let total_aa: usize = long_spans.iter().map(|sp| usize::from(sp.len_u16())).sum();
+    let preview = format_capped_preview(&long_spans, 4, |buf, sp| {
+        let _ = write!(
+            buf,
+            "aa {}..={} ({} aa)",
+            sp.start_1based(),
+            sp.end_1based(),
+            sp.len_u16()
+        );
+    });
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
+            long_spans.first().copied(),
+            AuditIssueCode::LongUnmodeledOrDisordered3d,
+            format!(
+                "{} long unmodeled or disordered 3D segment(s) >= {LONG_UNMODELED_3D_MIN_LEN_AA} aa observed ({total_aa} aa total: {preview}); missing template coordinates or low-pLDDT disordered regions may increase proteolytic susceptibility or reduce crystallization propensity.",
+                long_spans.len(),
+            ),
+        )
+        .with_remediation(
+            "Verify whether these >= 50 aa unmodeled/disordered regions are functionally required (e.g., regulatory tails, linkers, or binding loops) or consider truncating to folded domain boundaries for structural/biophysical studies.",
+        ),
+    );
+}
+
 fn append_chain_3d_surface_diagnostics(
     slice: &AuditedSlice<'_>,
     view: &AuditedSurfaceCysView<'_>,
@@ -364,6 +455,8 @@ fn append_chain_3d_surface_diagnostics(
     }
     let unmodeled_odd_cys_warn =
         append_unmodeled_odd_cys_secreted_diagnostic(slice, view.unmodeled_secreted_cys_guard, out);
+    append_exposed_free_cysteine_3d_info(chain, view.counts, out);
+    append_long_unmodeled_3d_spans_info(chain, out);
     append_multidomain_composite_projection_info(chain, chain.surface_audit.as_ref(), out);
     if !(view.disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn) {
         append_surface_3d_pass_or_multimer_skipped(

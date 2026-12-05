@@ -3157,16 +3157,20 @@ fn test_pool_pass2_policy_matrix() {
     let mut lazy_topo = None;
     assert_eq!(
         initial_primary_pool_pass2_policy(&q_def, None),
-        EpistasisPoolPass2Policy::FullAdaptive
+        EpistasisPoolPass2Policy::AdaptiveShallow20
+    );
+    assert_eq!(
+        initial_primary_pool_pass2_policy(&q_def, Some(&parent)),
+        EpistasisPoolPass2Policy::AdaptiveShallow20
     );
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_def, &map_long, true, &mut lazy_topo),
-        EpistasisPoolPass2Policy::FullAdaptive
+        EpistasisPoolPass2Policy::AdaptiveShallow20
     );
     assert!(lazy_topo.is_none());
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_def, &map_long, false, &mut lazy_topo),
-        EpistasisPoolPass2Policy::FullAdaptive
+        EpistasisPoolPass2Policy::AdaptiveShallow15
     );
     assert!(lazy_topo.is_some());
 

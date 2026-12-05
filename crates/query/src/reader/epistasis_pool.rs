@@ -205,49 +205,106 @@ pub const POOLED_EPISTASIS_MAX_QUERY_LEN: usize = 4_096;
 /// canonically owned by `pvault-core::epistasis`.
 pub use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 
-/// Closed 1-byte policy governing conditional Pass-2 `QueryPssmProfile` expansion inside
-/// [`build_pooled_epistasis_table_with_env_vaults`] (`INV-POOL-PASS2-POLICY-1`).
+/// Secondary globular-domain shallow `Neff` escalation floor (`15.0`) for
+/// [`EpistasisPoolPass2Policy::AdaptiveShallow15`].
+pub const POOLED_EPISTASIS_SHALLOW_SECONDARY_NEFF_FLOOR: f32 = 15.0;
+
+/// Primary-chain default shallow `Neff` escalation floor (`20.0`) for
+/// [`EpistasisPoolPass2Policy::AdaptiveShallow20`].
+pub const POOLED_EPISTASIS_SHALLOW_PRIMARY_NEFF_FLOOR: f32 = 20.0;
+
+/// Closed 1-byte policy governing conditional Pass-2 `QueryPssmProfile`, sparse-clade top-up,
+/// `env_vaults` federation, and `RM-161` 3Di augmentation inside
+/// [`stage_pooled_sequence_msa_with_env_vaults`] (`INV-POOL-PASS2-POLICY-1`).
+///
+/// Ordered strictly under the total lattice:
+/// `Pass1Only (0) < AdaptiveShallow15 (1) < AdaptiveShallow20 (2) < FullAdaptive (3)`.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EpistasisPoolPass2Policy {
+    /// Pass-1-only multi-cluster pooling (`SinglePassFast`, `Pass1OnlyMmseqsPssm3MerAdaptive`,
+    /// up to `512` clusters / `2,048` rows) with `0` Pass-2 PSSM profile searches or `RM-161` 3Di
+    /// augmentation. Used for short/IDR/SP secondary domain-cover fragments.
+    Pass1Only = 0,
+    /// Option C secondary globular tier: fast Pass-1 (`Pass1OnlyMmseqsPssm3MerAdaptive`); skips
+    /// Pass-2 PSSM, sparse-clade top-up, `env_vaults` federation, and `RM-161` 3Di whenever
+    /// `pass1_neff >= 15.0`, escalating all four stages when `pass1_neff < 15.0` or non-finite.
+    AdaptiveShallow15 = 1,
+    /// Option C primary default tier: fast Pass-1 (`Pass1OnlyMmseqsPssm3MerAdaptive`); skips
+    /// Pass-2 PSSM, sparse-clade top-up, `env_vaults` federation, and `RM-161` 3Di whenever
+    /// `pass1_neff >= 20.0`, escalating all four stages when `pass1_neff < 20.0` or non-finite.
+    AdaptiveShallow20 = 2,
     /// Full adaptive Pass-2 `QueryPssmProfile` expansion whenever Pass-1 pooled
     /// `Neff < POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR` (`150.0`). Default for standalone
-    /// pooling callers, `include_epistasis`, `include_rescue`, explicit `parent`/`cluster_selector`,
-    /// and batch/DMS primary domains.
+    /// pooling callers, `include_epistasis`, `cluster_selector`, and batch/DMS requests.
     #[default]
-    FullAdaptive = 0,
-    /// Pass-1-only multi-cluster pooling (`SinglePassFast`, up to `512` clusters / `2,048` rows,
-    /// Ekeberg weighting, GEMME, and conditional `env_vaults` federation) with `0` Pass-2 PSSM
-    /// profile searches. Used on default pre-flight audits and non-globular/short secondary
-    /// domain-cover fragments.
-    Pass1Only = 1,
+    FullAdaptive = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<EpistasisPoolPass2Policy>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<EpistasisPoolPass2Policy>>() == 1);
 
 impl EpistasisPoolPass2Policy {
-    /// Returns the lattice supremum under `Pass1Only < FullAdaptive`.
+    /// Returns the lattice supremum under
+    /// `Pass1Only < AdaptiveShallow15 < AdaptiveShallow20 < FullAdaptive`.
     #[inline]
     #[must_use]
     pub const fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::FullAdaptive, _) | (_, Self::FullAdaptive) => Self::FullAdaptive,
-            (Self::Pass1Only, Self::Pass1Only) => Self::Pass1Only,
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
         }
     }
 
     /// Returns `true` iff a table built under `self` satisfies a request for `required`
-    /// under `Pass1Only < FullAdaptive`.
+    /// under `Pass1Only < AdaptiveShallow15 < AdaptiveShallow20 < FullAdaptive`.
     #[inline]
     #[must_use]
     pub const fn satisfies(self, required: Self) -> bool {
-        matches!(
-            (self, required),
-            (Self::FullAdaptive, _) | (Self::Pass1Only, Self::Pass1Only)
-        )
+        (self as u8) >= (required as u8)
+    }
+
+    /// Returns the Pass-1 `Neff` escalation floor for Pass-2 PSSM expansion, or `None` for
+    /// [`Self::Pass1Only`].
+    #[inline]
+    #[must_use]
+    pub const fn pass2_neff_floor(self) -> Option<f32> {
+        match self {
+            Self::Pass1Only => None,
+            Self::AdaptiveShallow15 => Some(POOLED_EPISTASIS_SHALLOW_SECONDARY_NEFF_FLOOR),
+            Self::AdaptiveShallow20 => Some(POOLED_EPISTASIS_SHALLOW_PRIMARY_NEFF_FLOOR),
+            Self::FullAdaptive => Some(POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR),
+        }
+    }
+
+    /// Returns `true` iff this policy uses the fast `Pass1OnlyMmseqsPssm3MerAdaptive` Pass-1
+    /// prefilter (every policy except [`Self::FullAdaptive`]).
+    #[inline]
+    #[must_use]
+    pub const fn uses_fast_pass1_prefilter(self) -> bool {
+        !matches!(self, Self::FullAdaptive)
     }
 }
+
+/// Closed 1-byte escalation state recorded on [`StagedSequencePool`] after Pass-1 evaluation,
+/// gating sparse-clade top-up, `env_vaults` federation, and `RM-161` 3Di augmentation cleanly
+/// across the `[floor, 30.0)` `Neff` band (`INV-POOL-PASS2-POLICY-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PoolEscalationState {
+    /// Policy was [`EpistasisPoolPass2Policy::Pass1Only`].
+    SkippedByPolicy = 0,
+    /// Pass-1 achieved finite `Neff >= policy.pass2_neff_floor()`; adaptive shallow escalation
+    /// stages (Pass-2, sparse-clade top-up, `env_vaults`, `RM-161` 3Di) are skipped.
+    SatisfiedAtPass1 = 1,
+    /// Pass-1 `Neff` fell below the policy floor (or was non-finite); downstream escalation stages
+    /// were authorized.
+    Escalated = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PoolEscalationState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PoolEscalationState>>() == 1);
 
 /// Closed 1-byte policy controlling conditional excised-domain multi-domain host containment
 /// (`<= 4,096 aa`) when a short query (`<= 128 aa`) remains shallow (`Neff < 15.0`) after
@@ -1233,13 +1290,12 @@ fn collect_pass1_pooled_plans<S: VaultStorage>(
         }
     }
 
-    let prefilter_mode = match params.pass2_policy {
-        EpistasisPoolPass2Policy::FullAdaptive => PoolingPass1PrefilterMode::ExactQueryKmerFull,
-        EpistasisPoolPass2Policy::Pass1Only => {
-            PoolingPass1PrefilterMode::Pass1OnlyMmseqsPssm3MerAdaptive
-        }
+    let prefilter_mode = if params.pass2_policy.uses_fast_pass1_prefilter() {
+        PoolingPass1PrefilterMode::Pass1OnlyMmseqsPssm3MerAdaptive
+    } else {
+        PoolingPass1PrefilterMode::ExactQueryKmerFull
     };
-    let max_e_value = if params.pass2_policy == EpistasisPoolPass2Policy::Pass1Only
+    let max_e_value = if params.pass2_policy.uses_fast_pass1_prefilter()
         && entity_kind == VaultEntityKind::FullLengthProtein
     {
         EValueThreshold::new(POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE)
@@ -2610,10 +2666,10 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
 ) -> PoolingPassOutcome {
     let pass1_neff = state.ekeberg.neff;
     // Checked strictly before `pass1_neff >= floor` so `Pass1Only` fails closed even on NaN `Neff`.
-    if params.pass2_policy == EpistasisPoolPass2Policy::Pass1Only {
+    let Some(neff_floor) = params.pass2_policy.pass2_neff_floor() else {
         return PoolingPassOutcome::SkippedByPolicy { pass1_neff };
-    }
-    if pass1_neff >= POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR {
+    };
+    if pass1_neff.is_finite() && pass1_neff >= neff_floor {
         return PoolingPassOutcome::SufficientAfterPass1 { pass1_neff };
     }
     let added_clusters = expand_plans_with_pssm_pass2(
@@ -2648,9 +2704,18 @@ fn maybe_topup_sparse_clade_orthologs<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
+    escalation: PoolEscalationState,
     state: &mut SequencePoolState,
 ) {
-    if params.pass2_policy != EpistasisPoolPass2Policy::FullAdaptive
+    let policy_allows = match params.pass2_policy {
+        EpistasisPoolPass2Policy::FullAdaptive => true,
+        EpistasisPoolPass2Policy::AdaptiveShallow15
+        | EpistasisPoolPass2Policy::AdaptiveShallow20 => {
+            escalation == PoolEscalationState::Escalated
+        }
+        EpistasisPoolPass2Policy::Pass1Only => false,
+    };
+    if !policy_allows
         || state.builder.n_rows >= POOLED_EPISTASIS_SPARSE_CLADE_ROW_FLOOR
         || state.ekeberg.neff >= POOLED_EPISTASIS_ENVDB_FEDERATION_NEFF_FLOOR
         || !state.plans.iter().any(|p| {
@@ -2834,6 +2899,8 @@ pub struct StagedSequencePool<'a> {
     builder: FlatMsaBuilder,
     pooled_cluster_count: usize,
     ekeberg: crate::reader::conservation::EkebergWeightingResult,
+    pass1_neff: f32,
+    escalation_state: PoolEscalationState,
 }
 
 impl StagedSequencePool<'_> {
@@ -2842,6 +2909,36 @@ impl StagedSequencePool<'_> {
     #[must_use]
     pub const fn seq_neff(&self) -> f32 {
         self.ekeberg.neff
+    }
+
+    /// Returns the Pass-1 Ekeberg `Neff` evaluated before any Pass-2 or federation escalation.
+    #[inline]
+    #[must_use]
+    pub const fn pass1_neff(&self) -> f32 {
+        self.pass1_neff
+    }
+
+    /// Returns the Pass-1 escalation verdict governing downstream `< 30.0` stages.
+    #[inline]
+    #[must_use]
+    pub const fn escalation_state(&self) -> PoolEscalationState {
+        self.escalation_state
+    }
+
+    /// Returns `true` iff `RM-161` `State3Di` structural-homolog augmentation is authorized for
+    /// this pool (`FullAdaptive` always; `AdaptiveShallow*` strictly when Pass-1 fell below the
+    /// policy floor and escalated; `Pass1Only` never).
+    #[inline]
+    #[must_use]
+    pub const fn allows_3di_augmentation(&self) -> bool {
+        match self.params.pass2_policy {
+            EpistasisPoolPass2Policy::FullAdaptive => true,
+            EpistasisPoolPass2Policy::Pass1Only => false,
+            EpistasisPoolPass2Policy::AdaptiveShallow15
+            | EpistasisPoolPass2Policy::AdaptiveShallow20 => {
+                matches!(self.escalation_state, PoolEscalationState::Escalated)
+            }
+        }
     }
 
     /// Returns the number of sequence clusters pooled before finalization.
@@ -2961,6 +3058,14 @@ pub fn stage_pooled_sequence_msa_with_env_vaults<'a, S: VaultStorage>(
     }
 
     let mut state = init_pass1_sequence_pool_state(reader, anchor_residues, params);
+    let pass1_neff = state.ekeberg.neff;
+    let escalation_state = match params.pass2_policy.pass2_neff_floor() {
+        None => PoolEscalationState::SkippedByPolicy,
+        Some(floor) if pass1_neff.is_finite() && pass1_neff >= floor => {
+            PoolEscalationState::SatisfiedAtPass1
+        }
+        Some(_) => PoolEscalationState::Escalated,
+    };
     let _pass_outcome =
         maybe_expand_with_pssm_pass2(reader, anchor_residues, params, None, &mut state);
 
@@ -2979,11 +3084,25 @@ pub fn stage_pooled_sequence_msa_with_env_vaults<'a, S: VaultStorage>(
         );
     }
 
-    maybe_topup_sparse_clade_orthologs(reader, anchor_residues, params, &mut state);
+    maybe_topup_sparse_clade_orthologs(
+        reader,
+        anchor_residues,
+        params,
+        escalation_state,
+        &mut state,
+    );
 
+    let allow_env_federation = match params.pass2_policy {
+        EpistasisPoolPass2Policy::FullAdaptive | EpistasisPoolPass2Policy::Pass1Only => true,
+        EpistasisPoolPass2Policy::AdaptiveShallow15
+        | EpistasisPoolPass2Policy::AdaptiveShallow20 => {
+            escalation_state == PoolEscalationState::Escalated
+        }
+    };
     let primary_pooled_neff = state.ekeberg.neff;
     let mut first_env_cid: Option<ClusterId> = None;
-    if primary_pooled_neff < POOLED_EPISTASIS_ENVDB_FEDERATION_NEFF_FLOOR
+    if allow_env_federation
+        && primary_pooled_neff < POOLED_EPISTASIS_ENVDB_FEDERATION_NEFF_FLOOR
         && !env_vaults.is_empty()
         && params.filtered_seqs.is_none()
     {
@@ -3014,6 +3133,8 @@ pub fn stage_pooled_sequence_msa_with_env_vaults<'a, S: VaultStorage>(
         builder: state.builder,
         pooled_cluster_count: state.pooled_cluster_count,
         ekeberg: state.ekeberg,
+        pass1_neff,
+        escalation_state,
     })
 }
 
@@ -4431,32 +4552,38 @@ mod tests {
     fn test_epistasis_pool_pass2_policy_niche_lattice_and_fail_closed_nan() {
         assert_eq!(core::mem::size_of::<EpistasisPoolPass2Policy>(), 1);
         assert_eq!(core::mem::size_of::<Option<EpistasisPoolPass2Policy>>(), 1);
+        assert_eq!(core::mem::size_of::<PoolEscalationState>(), 1);
+        assert_eq!(core::mem::size_of::<Option<PoolEscalationState>>(), 1);
         assert_eq!(
             PooledEpistasisParams::default().pass2_policy,
             EpistasisPoolPass2Policy::FullAdaptive
         );
+        let ordered = [
+            EpistasisPoolPass2Policy::Pass1Only,
+            EpistasisPoolPass2Policy::AdaptiveShallow15,
+            EpistasisPoolPass2Policy::AdaptiveShallow20,
+            EpistasisPoolPass2Policy::FullAdaptive,
+        ];
+        for (i, &a) in ordered.iter().enumerate() {
+            for (j, &b) in ordered.iter().enumerate() {
+                let sup = ordered[i.max(j)];
+                assert_eq!(a.join(b), sup);
+                assert_eq!(b.join(a), sup);
+                assert_eq!(a.satisfies(b), i >= j);
+            }
+        }
+        assert_eq!(EpistasisPoolPass2Policy::Pass1Only.pass2_neff_floor(), None);
         assert_eq!(
-            EpistasisPoolPass2Policy::Pass1Only.join(EpistasisPoolPass2Policy::Pass1Only),
-            EpistasisPoolPass2Policy::Pass1Only
+            EpistasisPoolPass2Policy::AdaptiveShallow15.pass2_neff_floor(),
+            Some(15.0)
         );
         assert_eq!(
-            EpistasisPoolPass2Policy::Pass1Only.join(EpistasisPoolPass2Policy::FullAdaptive),
-            EpistasisPoolPass2Policy::FullAdaptive
+            EpistasisPoolPass2Policy::AdaptiveShallow20.pass2_neff_floor(),
+            Some(20.0)
         );
         assert_eq!(
-            EpistasisPoolPass2Policy::FullAdaptive.join(EpistasisPoolPass2Policy::Pass1Only),
-            EpistasisPoolPass2Policy::FullAdaptive
-        );
-        assert!(
-            EpistasisPoolPass2Policy::FullAdaptive.satisfies(EpistasisPoolPass2Policy::Pass1Only)
-        );
-        assert!(
-            EpistasisPoolPass2Policy::FullAdaptive
-                .satisfies(EpistasisPoolPass2Policy::FullAdaptive)
-        );
-        assert!(EpistasisPoolPass2Policy::Pass1Only.satisfies(EpistasisPoolPass2Policy::Pass1Only));
-        assert!(
-            !EpistasisPoolPass2Policy::Pass1Only.satisfies(EpistasisPoolPass2Policy::FullAdaptive)
+            EpistasisPoolPass2Policy::FullAdaptive.pass2_neff_floor(),
+            Some(POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR)
         );
 
         let dir = tempfile::tempdir().expect("tempdir");

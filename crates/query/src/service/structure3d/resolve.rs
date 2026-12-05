@@ -516,15 +516,42 @@ pub fn chain_has_cross_species_assembly1_partner(
     )
 }
 
+/// Closed 1-byte exact wild-type tier (`ExactWt (0) < NonExact (1)`) separating `100%`-WT
+/// structures from `< 100%` mutant/homolog templates ahead of holo-ligand and partner-species
+/// tiers (`INV-CORE-WT-RANK-1`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExactWtTier {
+    ExactWt = 0,
+    NonExact = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<ExactWtTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExactWtTier>>() == 1);
+
+impl ExactWtTier {
+    #[inline]
+    #[must_use]
+    pub const fn from_pct_id(pct_id: u8) -> Self {
+        if pct_id >= 100 {
+            Self::ExactWt
+        } else {
+            Self::NonExact
+        }
+    }
+}
+
 /// Canonical 7-tier structural authority equivalence class strictly preceding
 /// `assembly_partner_species_class` inside [`TemplateRankKey`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
 /// `INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-CORE-WT-RANK-1`).
 ///
 /// Shared as the single source of truth across Phase-A [`TemplateRankKey`], Phase-B
 /// `MonomerNoveltyHitRankKey`, Stage-5 `MonomerNoveltyRank`, and Phase-C
-/// `reconcile_solved_primary_template`, placing exact 1D sequence identity (`neg_pct_id_1d`)
+/// `reconcile_solved_primary_template`, placing the 1-bit exact-WT tier ([`ExactWtTier`])
 /// strictly ahead of `not_physiological_organic_holo` and `assembly_partner_species_class` so
-/// `100%`-WT crystals always outrank `< 100%` point mutants regardless of bound holo ligands.
+/// `100%`-WT crystals (`2NWD_X`, `1ERM_A`) always outrank `< 100%` mutants (`1HNL_A`, `1M40_A`),
+/// while among `< 100%` engineered templates `SameSpeciesOrMonomer` (`6KR8_A`) outranks
+/// `CrossSpeciesHeteromer` (`7DHI_R`) ahead of continuous `neg_pct_id_1d`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreSpeciesAuthorityTier {
     pub identity_tier: TemplateIdentityTier,
@@ -532,7 +559,7 @@ pub struct PreSpeciesAuthorityTier {
     pub target_completeness_tier: TargetCompletenessTier,
     pub bidirectional_complete_tier: BidirectionalCompleteTier,
     pub accuracy_tier: StructuralAccuracyTier,
-    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
+    pub exact_wt_tier: ExactWtTier,
     pub not_physiological_organic_holo: bool,
 }
 
@@ -545,13 +572,14 @@ pub struct MonomerAuthorityTier {
     pub partner_species_class: AssemblyPartnerSpeciesClass,
 }
 
-/// Shared post-identity coverage, resolution, and biological-holo tie-breaker tuple shared across
-/// Phase B (`MonomerNoveltyHitRankKey`) and Stage 5 (`MonomerNoveltyRank`), placing bidirectional
-/// completeness (`neg_min_bidir_cov_pct`, `neg_cov_pct`) ahead of sub-tier resolution so exact
-/// untagged WT crystals (`100%` target coverage) outrank tagged crystals (`92%` target coverage)
-/// while breaking equal-coverage ties by `(resolution_hundredths_key, not_any_bio_holo)`.
+/// Shared post-authority identity, coverage, resolution, and biological-holo tie-breaker tuple
+/// shared across Phase B (`MonomerNoveltyHitRankKey`) and Stage 5 (`MonomerNoveltyRank`), placing
+/// continuous `neg_pct_id_1d` immediately after `MonomerAuthorityTier` (`assembly_partner_species_class`),
+/// followed by bidirectional completeness (`neg_min_bidir_cov_pct`, `neg_cov_pct`), sub-tier
+/// resolution, and `not_any_bio_holo`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplatePostIdentityTieKey {
+    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
     pub neg_min_bidir_cov_pct: core::cmp::Reverse<u8>,
     pub neg_cov_pct: core::cmp::Reverse<u8>,
     pub resolution_hundredths_key: u16,
@@ -565,10 +593,11 @@ pub struct TemplatePostIdentityTieKey {
 ///
 /// Lower keys compare better. `is_predicted` precedes `target_completeness_tier` and
 /// `bidirectional_complete_tier` so experimental structures strictly outrank predicted AFDB models,
-/// while exact 1D sequence identity (`neg_pct_id_1d`) strictly outranks holo-ligand tie-breakers
-/// (`not_physiological_organic_holo`), cross-species partner deprioritization, and sub-tier
-/// resolution so `100%`-WT crystals (`2NWD_X`, `1ERM_A`) always beat `95..99%` point mutants
-/// (`1HNL_A`, `1M40_A`).
+/// the 1-bit exact-WT tier (`is_not_exact_wt = clamped_id < 100`) precedes holo-ligand and
+/// cross-species partner deprioritization so `100%`-WT crystals (`2NWD_X`, `1ERM_A`) always beat
+/// `< 100%` mutants (`1HNL_A`, `1M40_A`), and continuous `neg_pct_id_1d` immediately follows
+/// `assembly_partner_species_class` so among `< 100%` engineered GPCR templates
+/// `SameSpeciesOrMonomer` (`6KR8_A`) beats `CrossSpeciesHeteromer` (`7DHI_R`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplateRankKey {
     pub identity_tier: TemplateIdentityTier,
@@ -577,13 +606,13 @@ pub struct TemplateRankKey {
     pub is_predicted: bool,
     /// Standalone match (`cov_target >= 70%`) ahead of larger fusion/multi-domain hosts (`P0-3a`).
     pub target_completeness_tier: TargetCompletenessTier,
-    /// Full bidirectional match (`min(eff_cov, cov_target) >= 85%`) ahead of partial fragments (`P1-4`).
+    /// Full bidirectional match (`min(eff_cov, cov_target) >= 80%`) ahead of partial fragments (`P1-4`).
     pub bidirectional_complete_tier: BidirectionalCompleteTier,
     pub accuracy_tier: StructuralAccuracyTier,
-    /// Higher exact 1D identity preferred strictly ahead of holo-ligand tie-breakers, species
-    /// assembly preference, and sub-tier resolution so `100%`-WT crystals always beat `< 100%`
-    /// mutants (`INV-CORE-WT-RANK-1`).
-    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
+    /// 1-bit exact-WT tier (`ExactWt` iff `pct_id_1d == 100`, `NonExact` for `< 100`), placed
+    /// strictly ahead of `not_physiological_organic_holo` and `assembly_partner_species_class` so
+    /// `100%`-WT crystals always beat `< 100%` mutants (`INV-CORE-WT-RANK-1`).
+    pub exact_wt_tier: ExactWtTier,
     /// `false` (`0`) for experimental holo structures carrying obligate prosthetic/folding-essential
     /// non-salt cofactors (heme, Fe-S, FAD/FMN/PLP/GTP, or nucleotide-chelated catalytic cations);
     /// `true` (`1`) for apo crystals, reversible catalytic substrates (`GSH`/`AKG`), inhibitor-only
@@ -594,6 +623,9 @@ pub struct TemplateRankKey {
     /// Biological Assembly 1 contains a cross-species exogenous partner chain
     /// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     pub assembly_partner_species_class: AssemblyPartnerSpeciesClass,
+    /// Continuous 1D identity (`Reverse(clamped_id)`) immediately after
+    /// `assembly_partner_species_class` and strictly before sub-tier resolution.
+    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
     /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `> 250` or `u16::MAX` for
     /// NMR/unannotated in `OtherExperimental`; `u16::MAX` in `Predicted`).
     pub resolution_hundredths_key: u16,
@@ -628,7 +660,7 @@ impl TemplateRankKey {
             target_completeness_tier: self.target_completeness_tier,
             bidirectional_complete_tier: self.bidirectional_complete_tier,
             accuracy_tier: self.accuracy_tier,
-            neg_pct_id_1d: self.neg_pct_id_1d,
+            exact_wt_tier: self.exact_wt_tier,
             not_physiological_organic_holo: self.not_physiological_organic_holo,
         }
     }
@@ -644,11 +676,13 @@ impl TemplateRankKey {
         }
     }
 
-    /// Extracts the canonical post-identity resolution, bio-holo, and coverage tie-breaker tuple.
+    /// Extracts the canonical post-authority identity, resolution, bio-holo, and coverage
+    /// tie-breaker tuple.
     #[inline]
     #[must_use]
     pub const fn post_identity_tie_key(self) -> TemplatePostIdentityTieKey {
         TemplatePostIdentityTieKey {
+            neg_pct_id_1d: self.neg_pct_id_1d,
             resolution_hundredths_key: self.resolution_hundredths_key,
             not_any_bio_holo: self.not_any_bio_holo,
             neg_min_bidir_cov_pct: self.neg_min_bidir_cov_pct,
@@ -704,6 +738,7 @@ impl TemplateRankKey {
             target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
             bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
+            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
             not_physiological_organic_holo,
             assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
@@ -813,6 +848,7 @@ impl TemplateRankKey {
             target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
             bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
+            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
             not_physiological_organic_holo: true,
             assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
@@ -874,6 +910,7 @@ impl TemplateRankKey {
             target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
             bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
+            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
             not_physiological_organic_holo,
             assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
@@ -919,6 +956,7 @@ impl TemplateRankKey {
         self.coverage_tier = TemplateCoverageTier::from_pct(clamped_cov);
         self.target_completeness_tier = TargetCompletenessTier::from_pct(clamped_target);
         self.bidirectional_complete_tier = BidirectionalCompleteTier::from_min_pct(min_bidir);
+        self.exact_wt_tier = ExactWtTier::from_pct_id(clamped_id);
         self.neg_min_bidir_cov_pct = core::cmp::Reverse(min_bidir);
         self.neg_cov_pct = core::cmp::Reverse(clamped_cov);
         self.neg_pct_id_1d = core::cmp::Reverse(clamped_id);
@@ -1507,7 +1545,7 @@ struct JoinResolutionCtx<'a> {
     explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
 }
 
-/// Exact 7-field lexicographic prefix strictly preceding `not_physiological_organic_holo` in
+/// Exact 8-field lexicographic prefix strictly preceding `not_physiological_organic_holo` in
 /// `(u8::from(!covers_pairs), TemplateRankKey)` (`INV-L6-RESOLVE-RANK-4`).
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct JoinEntryPreCofactorPrefix {
@@ -1518,6 +1556,7 @@ struct JoinEntryPreCofactorPrefix {
     target_completeness_tier: TargetCompletenessTier,
     bidirectional_complete_tier: BidirectionalCompleteTier,
     accuracy_tier: StructuralAccuracyTier,
+    exact_wt_tier: ExactWtTier,
 }
 
 #[derive(Copy, Clone)]
@@ -1584,6 +1623,7 @@ impl JoinEntryRankCtx<'_> {
             target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
             bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
+            exact_wt_tier: ExactWtTier::from_pct_id(pct_id_1d),
         };
         (prefix, pct_id_1d, clamped_cov, clamped_target)
     }

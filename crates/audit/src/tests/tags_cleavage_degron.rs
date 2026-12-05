@@ -2300,7 +2300,7 @@ const CANONICAL_LEADER_MATRIX: [(
     &str,
     pvault_core::biophysics::ExpressionLeaderKind,
     u16,
-); 7] = [
+); 9] = [
     (
         "pelB",
         "MKYLLPTAAAGLLLLAAQPAMA",
@@ -2343,10 +2343,22 @@ const CANONICAL_LEADER_MATRIX: [(
         pvault_core::biophysics::ExpressionLeaderKind::YeastMfAlphaPrepro,
         89,
     ),
+    (
+        "CD33",
+        "MPLLLLLPLLWAGALA",
+        pvault_core::biophysics::ExpressionLeaderKind::Cd33,
+        16,
+    ),
+    (
+        "IL2",
+        "MYRMQLLSCIALSLALVTNS",
+        pvault_core::biophysics::ExpressionLeaderKind::Il2,
+        20,
+    ),
 ];
 
 #[test]
-fn exhaustive_6_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
+fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
     const HOSTS: [ExpressionHost; 5] = [
         ExpressionHost::Auto,
         ExpressionHost::EColi,
@@ -2381,17 +2393,50 @@ fn exhaustive_6_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
                     "{name} ({host:?}, {intent:?}) canonical_leader"
                 );
                 let diags = rep.all_diagnostics();
+                let is_mismatched =
+                    host != ExpressionHost::Auto && host != expected_kind.expected_host();
                 if intent == ConstructCompartmentIntent::Cytosolic {
                     assert_has_code(
                         &diags,
                         AuditIssueCode::SignalPeptideInCytosolic,
                         &format!("{name}/{host:?}/cytosolic"),
                     );
+                    if is_mismatched {
+                        assert_has_code_sev(
+                            &diags,
+                            AuditIssueCode::HostExpressionIncompatibility,
+                            ConstructDiagnosticSeverity::Warning,
+                            &format!("{name}/{host:?}/cytosolic mismatch"),
+                        );
+                    } else {
+                        assert_no_code(
+                            &diags,
+                            AuditIssueCode::HostExpressionIncompatibility,
+                            &format!("{name}/{host:?}/cytosolic compatible"),
+                        );
+                    }
+                } else if is_mismatched {
+                    assert_has_code_sev(
+                        &diags,
+                        AuditIssueCode::HostExpressionIncompatibility,
+                        ConstructDiagnosticSeverity::Warning,
+                        &format!("{name}/{host:?}/{intent:?} mismatch"),
+                    );
+                    assert_no_code(
+                        &diags,
+                        AuditPassCode::SignalPeptideDetected,
+                        &format!("{name}/{host:?}/{intent:?} mismatch replaces pass"),
+                    );
                 } else {
                     assert_has_code(
                         &diags,
                         AuditPassCode::SignalPeptideDetected,
                         &format!("{name}/{host:?}/{intent:?}"),
+                    );
+                    assert_no_code(
+                        &diags,
+                        AuditIssueCode::HostExpressionIncompatibility,
+                        &format!("{name}/{host:?}/{intent:?} compatible"),
                     );
                 }
 

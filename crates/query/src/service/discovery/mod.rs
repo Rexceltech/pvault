@@ -1074,29 +1074,32 @@ impl<S: VaultStorage> VaultService<S> {
             };
             let env_refs: Vec<&crate::reader::VaultReader<S>> =
                 self.env_vaults.iter().map(std::sync::Arc::as_ref).collect();
-            // Match `INV-POOL-PASS2-POLICY-1` (`FullAdaptive` only): fast `Pass1Only` pre-flight
-            // audits skip multi-stage 3Di retrieval (`0.00 ms` overhead), while `FullAdaptive`
-            // audits, DMS, and rescue paths run conditional `RM-161` strictly when `seq_neff < 30`.
-            let struct_aug = (options.pass2_policy
-                == crate::reader::EpistasisPoolPass2Policy::FullAdaptive)
-                .then_some(self.structure_vault.as_deref())
-                .flatten()
-                .map(|p3d| StructuralMsaAugInput {
-                    p3d,
-                    query_3d: Self::query_3d_source_from_precomputed(options.precomputed_3d),
-                    config: StructuralMsaAugConfig::default(),
-                });
             if let Some(staged) = stage_pooled_sequence_msa_with_env_vaults(
                 &self.reader,
                 &env_refs,
                 &clade.centroid_residues,
                 &pool_params,
-            ) && let Some(pooled) =
-                staged.finalize_if_improves_over(clade.neff, struct_aug.as_ref())
-            {
-                clade = pooled.clade_profile;
-                hoisted_opt = Some(pooled.hoisted);
-                pooled_3d_ca = pooled.resolved_3d_ca_coords;
+            ) {
+                // Match `INV-POOL-PASS2-POLICY-1` (`FullAdaptive` or escalated `AdaptiveShallow*`):
+                // fast `Pass1Only` and Pass-1-satisfied `AdaptiveShallow*` skip multi-stage 3Di
+                // retrieval (`0.00 ms` overhead), while `FullAdaptive` and shallow-escalated
+                // pools run conditional `RM-161` strictly when `seq_neff < 30`.
+                let struct_aug = staged
+                    .allows_3di_augmentation()
+                    .then_some(self.structure_vault.as_deref())
+                    .flatten()
+                    .map(|p3d| StructuralMsaAugInput {
+                        p3d,
+                        query_3d: Self::query_3d_source_from_precomputed(options.precomputed_3d),
+                        config: StructuralMsaAugConfig::default(),
+                    });
+                if let Some(pooled) =
+                    staged.finalize_if_improves_over(clade.neff, struct_aug.as_ref())
+                {
+                    clade = pooled.clade_profile;
+                    hoisted_opt = Some(pooled.hoisted);
+                    pooled_3d_ca = pooled.resolved_3d_ca_coords;
+                }
             }
         }
         let mut hoisted = match hoisted_opt {

@@ -29,8 +29,8 @@ pub use crate::dsl::{
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::{
-    EpistasisPoolPass2Policy, P3dSearchFilterCtx, PrositeScanMode, Structural3DiSearchParams,
-    ViolationSeverityTier,
+    EpistasisPoolPass2Policy, P3dSearchFilterCtx, PoolEscalationState, PrositeScanMode,
+    Structural3DiSearchParams, ViolationSeverityTier,
 };
 pub use catalog::{
     AuditRequestSelector, ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy,

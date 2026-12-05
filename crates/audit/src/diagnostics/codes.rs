@@ -191,6 +191,7 @@ define_closed_code_enum! {
             CofactorBufferStabilityHint => ("COFACTOR_BUFFER_STABILITY_HINT", ChemicalLiability),
             CofactorSubstrateNote => ("COFACTOR_SUBSTRATE_NOTE", ChemicalLiability),
             CofactorSupplementationHint => ("COFACTOR_SUPPLEMENTATION_HINT", ChemicalLiability),
+            ComplexBufferPhConflict => ("COMPLEX_BUFFER_PH_CONFLICT", BufferAndIsoelectric),
             DisulfideInCytosolic => ("DISULFIDE_IN_CYTOSOLIC", SurfaceAndDisulfide),
             DmsEpistasisNoActivePairs => ("DMS_EPISTASIS_NO_ACTIVE_PAIRS", EvolutionaryEpistasis),
             DmsWindowUnaligned => ("DMS_WINDOW_UNALIGNED", EvolutionaryEpistasis),
@@ -201,10 +202,14 @@ define_closed_code_enum! {
             EmptySequence => ("EMPTY_SEQUENCE", InputValidation),
             EndogenousProteaseCleavageSite => ("ENDOGENOUS_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
             EvolutionaryFitnessDestabilizing => ("EVOLUTIONARY_FITNESS_DESTABILIZING", EvolutionaryEpistasis),
+            ExposedFreeCysteine3d => ("EXPOSED_FREE_CYSTEINE_3D", SurfaceAndDisulfide),
             FastaColonSeparatorIgnored => ("FASTA_COLON_SEPARATOR_IGNORED", InputValidation),
             FeSClusterO2LabileWarn => ("FE_S_CLUSTER_O2_LABILE_WARN", ChemicalLiability),
+            HostExpressionIncompatibility => ("HOST_EXPRESSION_INCOMPATIBILITY", TopologyAndIntent),
             InternalStopCodon => ("INTERNAL_STOP_CODON", InputValidation),
             InvalidSequenceInput => ("INVALID_SEQUENCE_INPUT", InputValidation),
+            IsoelectricCrashPh74 => ("ISOELECTRIC_CRASH_PH74", BufferAndIsoelectric),
+            LongUnmodeledOrDisordered3d => ("LONG_UNMODELED_OR_DISORDERED_3D", TopologyAndIntent),
             LowComplexityHomopolymer => ("LOW_COMPLEXITY_HOMOPOLYMER", TopologyAndIntent),
             MisorderedTagBeforeSignalPeptide => ("MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE", TopologyAndIntent),
             MissingInitiatorMet => ("MISSING_INITIATOR_MET", CleavageAndTermini),
@@ -288,7 +293,7 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditIssueCode::ALL.len(), 52);
+        assert_eq!(AuditIssueCode::ALL.len(), 57);
         assert_eq!(AuditPassCode::ALL.len(), 9);
         assert_eq!(AuditSkippedCode::ALL.len(), 11);
         assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));

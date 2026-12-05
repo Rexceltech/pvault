@@ -1391,3 +1391,156 @@ fn gap2_4_cofactor_blind_atom_mask_isolates_pv3dcof2_zn_from_b22_and_keys_cache_
         "2ALT_A must bypass 2FOU_A cache entry by chain_id tag: {mask_2alt:?}"
     );
 }
+
+#[test]
+fn phase2b_exact_wt_mpnn_entry1_and_entry3_zero_gnn_fast_path_parity() {
+    use pvault_core::epistasis::{
+        ApcMiInitMode, ColumnEpistasisReport, ConstructFitnessSummary, EpistasisCoordinateFrame,
+        FitnessSource, HoistedClusterEpistasisTable, HoistedEpistasisBuildInput,
+        MutationalEffectClass, SampledRowBitmask,
+    };
+    use pvault_core::types::ClusterId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = load_tiny_models(tmp.path());
+    let seq = parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVV");
+    let atoms = make_helix_atoms(&seq);
+    let p3d = make_p3d_from_atoms(
+        &seq,
+        atoms,
+        Vec::new(),
+        StructureSource::AlphaFold3,
+        vec![92; seq.len()],
+    );
+
+    // Build a synthetic non-degenerate MSA table (`sigma_msa >= 1e-6`, `count >= 20`).
+    let mut dms_delta_e = Vec::with_capacity(seq.len());
+    for (col_idx, &wt) in seq.iter().enumerate() {
+        let mut row = [0.0f32; 20];
+        for (aa_idx, &aa) in Residue::ALL[..20].iter().enumerate() {
+            if aa != wt {
+                row[aa_idx] = -0.5 - (((col_idx + aa_idx) % 7) as f32) * 0.35;
+            }
+        }
+        dms_delta_e.push(row);
+    }
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: seq.clone(),
+        sampled_rows: 120,
+        effective_neff: 80.0,
+        col_residue_masks: vec![[SampledRowBitmask::default(); 21]; seq.len()],
+        dms_delta_e,
+        ultraconserved_flags: vec![false; seq.len()],
+        dominant_residues: seq.clone(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: ClusterId::ZERO,
+            evaluated_seqs: 120,
+            active_columns: 0,
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
+    let wt_msa = ConstructFitnessSummary {
+        mutated_positions: 0,
+        delta_e_indep: 0.0,
+        delta_e_epistatic: 0.0,
+        delta_e_total: 0.0,
+        effect_class: Some(MutationalEffectClass::NearlyNeutral),
+        reference_accession: Some("TEST_WT".to_owned()),
+        reference_pct_id: 100.0,
+        mpnn_3d_delta_e: None,
+        fitness_source: Some(FitnessSource::MsaOnly),
+        fitness_scope: None,
+        unscored_out_of_domain_positions: Vec::new(),
+    };
+
+    // Entry 1: Exact-WT (`query == ref`) promotes to `MsaPlusMpnn3d` with `mpnn_3d_delta_e = 0.0`
+    // while performing ZERO GNN evaluations (`combined_he_floats() == 0`).
+    let mut fast_cache = ChainMpnnCache::default();
+    let fast_out = try_apply_msa_plus_mpnn_single_fitness(
+        &MsaPlusMpnnSingleInput {
+            table: &table,
+            msa_summary: &wt_msa,
+            query_residues: &seq,
+            ref_residues: &seq,
+            p3d: &p3d,
+            mpnn_models: &models,
+        },
+        &mut fast_cache,
+    )
+    .expect("exact-WT fast path must admit valid 3D + MSA");
+    assert_eq!(fast_out.fitness_source, Some(FitnessSource::MsaPlusMpnn3d));
+    assert_eq!(fast_out.mpnn_3d_delta_e, Some(0.0));
+    assert_eq!(
+        fast_cache.combined_he_floats(),
+        0,
+        "Entry 1 exact-WT fast path must NOT run the ProteinMPNN GNN"
+    );
+}
+
+#[test]
+fn phase2b_exact_wt_mpnn_entry3a_zero_gnn_fast_path() {
+    use pvault_core::epistasis::MutationalEffectClass;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = load_tiny_models(tmp.path());
+    let seq = parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVV");
+    let atoms = make_helix_atoms(&seq);
+    let p3d = make_p3d_from_atoms(
+        &seq,
+        atoms,
+        Vec::new(),
+        StructureSource::AlphaFold3,
+        vec![92; seq.len()],
+    );
+
+    // Entry 3a: Exact-WT unanchored `Mpnn3dOnly` returns `Scored(NearlyNeutral)` with 0 GNN runs.
+    let mut cache_3a = ChainMpnnCache::default();
+    let wt_3d = try_evaluate_mpnn_3d_only_fitness_outcome(
+        &Mpnn3dOnlyEvalInput {
+            mature_residues: &seq,
+            mature_start_offset0: 0,
+            p3d: &p3d,
+            mpnn_models: &models,
+            explicit_parent: None,
+        },
+        &mut cache_3a,
+    )
+    .expect("exact-WT Mpnn3dOnly outcome");
+    assert!(wt_3d.scored().is_some());
+    assert_eq!(
+        wt_3d.scored().and_then(|s| s.effect_class),
+        Some(MutationalEffectClass::NearlyNeutral)
+    );
+    assert_eq!(
+        cache_3a.combined_he_floats(),
+        0,
+        "Entry 3a exact-WT Mpnn3dOnly must NOT run the ProteinMPNN GNN"
+    );
+
+    // Entry 3a: Unanchored 1-aa mutant ortholog returns `AbstainedUnanchoredOrtholog` with 0 GNN runs.
+    let mut mut_seq = seq.clone();
+    mut_seq[10] = Residue::W;
+    let mut cache_orth = ChainMpnnCache::default();
+    let orth_3d = try_evaluate_mpnn_3d_only_fitness_outcome(
+        &Mpnn3dOnlyEvalInput {
+            mature_residues: &mut_seq,
+            mature_start_offset0: 0,
+            p3d: &p3d,
+            mpnn_models: &models,
+            explicit_parent: None,
+        },
+        &mut cache_orth,
+    )
+    .expect("unanchored mutant ortholog outcome");
+    assert!(matches!(
+        orth_3d,
+        FitnessEvalOutcome::AbstainedUnanchoredOrtholog { .. }
+    ));
+    assert_eq!(
+        cache_orth.combined_he_floats(),
+        0,
+        "Entry 3a unanchored mutated ortholog must NOT run the ProteinMPNN GNN"
+    );
+}

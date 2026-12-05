@@ -308,6 +308,33 @@ fn append_endogenous_protease_liability_diagnostics(
             ),
         );
     }
+    let furin_hits: Vec<&StructuredLiabilityMotif> = liability_motifs
+        .iter()
+        .filter(|m| m.is_secreted_synthetic_linker_furin())
+        .collect();
+    if !furin_hits.is_empty() {
+        let first_span = furin_hits.iter().find_map(|m| m.span);
+        let summary = furin_hits
+            .iter()
+            .map(|m| m.display.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.emit_issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
+                first_span,
+                AuditIssueCode::EndogenousProteaseCleavageSite,
+                format!(
+                    "{} secretory Furin/PCSK endoprotease cleavage motif(s) (R-x-[RK]-R-{{P}}; Duckert et al., 2004) detected in engineered inter-domain linker: {summary}.",
+                    furin_hits.len()
+                ),
+            )
+            .with_remediation(
+                "Secretory-pathway Furin/PCSK proteases can clip exposed R-x-[RK]-R-{P} motifs in synthetic or chimeric inter-domain linkers during Golgi transit; disrupt the P4/P1 Arg or P2 Lys/Arg residues (e.g., replace with neutral Gly/Ser) if single-chain integrity is required.",
+            ),
+        );
+    }
     append_internal_tag_protease_collision_diagnostics(chain, liability_motifs, out);
 }
 
@@ -495,6 +522,46 @@ struct PresentSpRenderCtx<'a> {
     sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
 }
 
+fn incompatible_canonical_leader(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+) -> Option<ExpressionLeaderKind> {
+    let leader = chain.cleavage_profile.as_ref()?.canonical_leader?;
+    let host = policy.host;
+    (host != pvault_core::biophysics::ExpressionHost::Auto && host != leader.expected_host())
+        .then_some(leader)
+}
+
+fn emit_host_expression_incompatibility_warning(
+    chain_id: u32,
+    leader: ExpressionLeaderKind,
+    policy: AuditPolicyContext,
+    span: Option<ConstructSpan1>,
+    out: &mut DiagnosticSink,
+) {
+    let expected = leader.expected_host();
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain_id,
+            AuditIssueSeverity::Warning,
+            span,
+            AuditIssueCode::HostExpressionIncompatibility,
+            format!(
+                "Canonical {} secretory leader ({} host) is incompatible with explicit target expression host {}; translocation and signal-peptidase processing are host-specific.",
+                leader.display_label(),
+                expected.display_label(),
+                policy.host.display_label(),
+            ),
+        )
+        .with_remediation(format!(
+            "Replace the {} leader with a canonical {}-compatible secretion signal peptide (or switch target expression host to {}).",
+            leader.display_label(),
+            policy.host.display_label(),
+            expected.display_label(),
+        )),
+    );
+}
+
 fn emit_present_sp_diagnostic(
     chain: &ChainViabilityDto,
     leading_tag_span: Option<ConstructSpan1>,
@@ -504,6 +571,7 @@ fn emit_present_sp_diagnostic(
 ) {
     let sp_start = sp_span.start_1based();
     let sp_end_u16 = sp_span.end_1based();
+    let mismatched_leader = incompatible_canonical_leader(chain, ctx.term_arch.policy);
     match ctx.term_arch.policy.intent {
         ConstructCompartmentIntent::Cytosolic => {
             let message = match leading_tag_span {
@@ -516,6 +584,15 @@ fn emit_present_sp_diagnostic(
                 ),
             };
             emit_cytosolic_sp_warning(chain, ctx, sp_span, message, out);
+            if let Some(leader) = mismatched_leader {
+                emit_host_expression_incompatibility_warning(
+                    chain.chain_id,
+                    leader,
+                    ctx.term_arch.policy,
+                    Some(sp_span),
+                    out,
+                );
+            }
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
             if let Some(tag_span) = leading_tag_span {
@@ -543,6 +620,23 @@ fn emit_present_sp_diagnostic(
                     .with_opt_calibrated_evidence(ctx.sp_posterior.map(|p| {
                         pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)
                     })),
+                );
+                if let Some(leader) = mismatched_leader {
+                    emit_host_expression_incompatibility_warning(
+                        chain.chain_id,
+                        leader,
+                        ctx.term_arch.policy,
+                        Some(sp_span),
+                        out,
+                    );
+                }
+            } else if let Some(leader) = mismatched_leader {
+                emit_host_expression_incompatibility_warning(
+                    chain.chain_id,
+                    leader,
+                    ctx.term_arch.policy,
+                    Some(sp_span),
+                    out,
                 );
             } else {
                 out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
@@ -573,8 +667,60 @@ pub(crate) fn append_signal_peptide_diagnostics(
         } => {
             emit_present_sp_diagnostic(chain, Some(leading_tag_span), sp_span, &ctx, out);
         }
-        SignalPeptideOrderStatus::Absent => {}
+        SignalPeptideOrderStatus::Absent => {
+            if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
+                emit_host_expression_incompatibility_warning(
+                    chain.chain_id,
+                    leader,
+                    term_arch.policy,
+                    None,
+                    out,
+                );
+            }
+        }
     }
+}
+
+/// Emits factual `Info: ISOELECTRIC_CRASH_PH74` whenever the chain's mature Bjellqvist isoelectric
+/// point falls within `±0.50 pH` of physiological `pH 7.40` (`INV-7`, `INV-W3B-BUFFER-SSOT-1`).
+pub(super) fn append_chain_isoelectric_crash_diagnostic(
+    chain: &ChainViabilityDto,
+    out: &mut DiagnosticSink,
+) {
+    let Some(buf) = chain.buffer_audit.as_ref() else {
+        return;
+    };
+    if !buf.crashes_1d_at_ph74() {
+        return;
+    }
+    let pi = buf.active_pi;
+    let remediation = match (buf.recommended_acidic_buffer, buf.recommended_basic_buffer) {
+        (Some(acidic), Some(basic)) => format!(
+            "Consider formulating >= 1.0 pH unit away from pI {pi:.2} (e.g., acidic {acidic} or basic {basic}) and verify solubility empirically with salt/cosolvents."
+        ),
+        (Some(acidic), None) => format!(
+            "Consider formulating >= 1.0 pH unit away from pI {pi:.2} (e.g., acidic {acidic}) and verify solubility empirically."
+        ),
+        (None, Some(basic)) => format!(
+            "Consider formulating >= 1.0 pH unit away from pI {pi:.2} (e.g., basic {basic}) and verify solubility empirically."
+        ),
+        (None, None) => format!(
+            "Consider formulating >= 1.0 pH unit away from pI {pi:.2} and verify solubility empirically with ionic strength or cosolvents."
+        ),
+    };
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
+            None,
+            AuditIssueCode::IsoelectricCrashPh74,
+            format!(
+                "Calculated mature isoelectric point (pI {pi:.2}) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
+                buf.net_charge_ph74,
+            ),
+        )
+        .with_remediation(remediation),
+    );
 }
 
 pub(super) fn append_chain_signal_and_tm_diagnostics(

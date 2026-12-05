@@ -29,9 +29,10 @@ use super::chain_eval::{
 use super::dto::{AuditPolicyContext, ChainViabilityDto};
 use super::terminal_arch::TerminalArchitecture;
 use one_d_and_topology::{
-    append_chain_cleavage_tag_diagnostics, append_chain_nterm_diagnostics,
-    append_chain_pyrrolysine_diagnostic, append_chain_selenocysteine_diagnostic,
-    append_chain_signal_and_tm_diagnostics, append_low_complexity_homopolymer_diagnostic,
+    append_chain_cleavage_tag_diagnostics, append_chain_isoelectric_crash_diagnostic,
+    append_chain_nterm_diagnostics, append_chain_pyrrolysine_diagnostic,
+    append_chain_selenocysteine_diagnostic, append_chain_signal_and_tm_diagnostics,
+    append_low_complexity_homopolymer_diagnostic,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 use surface_and_evolution::{
@@ -178,6 +179,7 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
     );
     append_chain_nterm_diagnostics(slice, &term_arch, &mut sink);
     append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut sink);
+    append_chain_isoelectric_crash_diagnostic(slice.chain, &mut sink);
     append_low_complexity_homopolymer_diagnostic(
         slice.chain,
         slice.biology.complexity,

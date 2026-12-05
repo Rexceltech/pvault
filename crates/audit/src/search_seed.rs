@@ -1344,7 +1344,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     }
 
     #[inline]
-    fn should_probe_1aa_n_scar(
+    pub(crate) fn should_probe_1aa_n_scar(
         scar: pvault_core::biophysics::NProteaseP1PrimeScar,
         slice: &[Residue],
     ) -> bool {

@@ -434,12 +434,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             || StructureSource::is_experimental_label(&h.source),
                             StructureSource::is_experimental,
                         );
-                    let eff_cov = structural_hit_effective_cov_pct(
-                        h,
-                        construct_len,
-                        sp_cleavage_pos,
-                        is_exp,
-                    );
+                    let eff_cov =
+                        structural_hit_effective_cov_pct(h, construct_len, sp_cleavage_pos, is_exp);
                     let mut sort_key = TemplateRankKey::from_structural_hit(
                         h,
                         p3d_view.as_ref(),
@@ -466,16 +462,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             target_span_len,
                             construct_len_u32,
                         );
-                        let mut k = TemplateRankKey::from_structural_hit(
-                            h,
-                            None,
-                            100,
-                            opt_t.max(h.cov_target),
-                        );
-                        k.identity_tier =
-                            pvault_query::service::structure3d::TemplateIdentityTier::IdenticalOrPointMutant;
-                        k.neg_pct_id_1d = core::cmp::Reverse(100);
-                        k
+                        TemplateRankKey::from_structural_hit(h, None, 100, opt_t.max(h.cov_target))
+                            .with_coverage_and_identity(100, 100, opt_t.max(h.cov_target))
                     };
                     // Match `exact_key.neg_tm_milli` unconditionally so `lb_key <= exact_key`
                     // holds even on exact ties with finite `tm_score`.

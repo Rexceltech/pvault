@@ -897,7 +897,7 @@ impl HoistedClusterEpistasisTable {
     /// columns under majority-covered `Contact3dGated`, `INV-KI08-CONTACT3D-IDR-GATE-2`).
     #[inline]
     #[must_use]
-    pub(super) fn site_delta_e_parts(&self, col_idx: usize, aa: Residue) -> (f32, f32) {
+    pub fn site_delta_e_parts(&self, col_idx: usize, aa: Residue) -> (f32, f32) {
         let (indep, raw_epi) = self.raw_site_delta_e_parts(col_idx, aa);
         let epi = if self.is_col_epistasis_contact3d_gated_out(col_idx) {
             0.0

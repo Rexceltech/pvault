@@ -1915,10 +1915,15 @@ fn preflight_status_and_retired_diagnostics_absent() {
             | "SURFACE_HYDROPHOBIC_PATCH_SAP"
             | "APO_NO_COFACTOR_PASS"
             | "HYDROPHOBIC_SURFACE_PATCH_3D"
-            | "EXPOSED_FREE_CYSTEINE_3D"
             | "PROSS_RESCUE_SKIPPED"
             | "CLADE_CONSERVATION_SKIPPED"
     )));
+    assert_has_code_sev(
+        &diags,
+        AuditIssueCode::ExposedFreeCysteine3d,
+        ConstructDiagnosticSeverity::Info,
+        "factual observational EXPOSED_FREE_CYSTEINE_3D Info",
+    );
 }
 
 #[test]
