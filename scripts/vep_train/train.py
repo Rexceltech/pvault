@@ -742,6 +742,27 @@ def _validate_resume_compat(
         )
 
 
+def prime_forkserver(num_workers: int) -> Any:
+    """Primes a clean single-threaded forkserver BEFORE CUDA init and background threads.
+
+    Returns the multiprocessing context when `num_workers > 0` and `forkserver` is available,
+    otherwise `None`. Avoids POSIX fork() deadlocks in multi-worker DataLoaders once background
+    threads (e.g., SingleFlightHfSyncer) or CUDA contexts are active.
+    """
+    if num_workers <= 0:
+        return None
+    import multiprocessing as mp
+
+    if "forkserver" not in mp.get_all_start_methods():
+        return None
+    from multiprocessing import forkserver
+
+    mp_ctx = mp.get_context("forkserver")
+    mp_ctx.set_forkserver_preload(["numpy", "torch"])
+    forkserver.ensure_running()
+    return mp_ctx
+
+
 def train_vep_model(
     *,
     shards_dir: str | Path,
@@ -758,19 +779,7 @@ def train_vep_model(
     out_p.mkdir(parents=True, exist_ok=True)
     sweep_orphan_temps(out_p)
 
-    # Prime a clean single-threaded forkserver BEFORE CUDA initialization and
-    # before starting SingleFlightHfSyncer, avoiding POSIX fork() deadlocks in
-    # multi-worker DataLoaders once background upload threads are active.
-    mp_ctx = None
-    if train_cfg.num_workers > 0:
-        import multiprocessing as mp
-
-        if "forkserver" in mp.get_all_start_methods():
-            from multiprocessing import forkserver
-
-            mp_ctx = mp.get_context("forkserver")
-            mp_ctx.set_forkserver_preload(["numpy", "torch"])
-            forkserver.ensure_running()
+    mp_ctx = prime_forkserver(train_cfg.num_workers)
 
     seed_everything(train_cfg.seed)
     if device.type == "cuda":

@@ -32,6 +32,7 @@ All zero-PyTorch modules strictly avoid top-level `import torch` so shard verifi
 | `model.py` | No | `VepPottsGnn`, `EdgeGatedMpnnLayer` (self-indexed `F.embedding` neighbor gather), `MaskedGlobalContextGate`, reciprocal Potts gauge-fixing, single/multi-mutant $\Delta E$, and 5 training-only aux heads |
 | `losses.py` | No | Branchless exact `fp32` 10-term loss (regime-aware WT Potts PLL, multi-homolog PLL, deep-MSA KL, indel BCE, $J_{ij}$ $L_2$, and 5 masked privileged aux losses) |
 | `train.py` | No | Training loop (`bf16`/`fp32`, `torch.compile`, CUDA fused `AdamW`, vectorized `fp32` `ModelEma`, persistent workers, `--eval-every`, `--select-metric`, `--profile-steps`, crash-atomic `--resume`, optional async HF sync) |
+| `distill.py` | No | Online ensemble-to-student distillation (`1..=5` frozen EMA teachers → `K = 1` flagship `d = 160` student; exact `fp32` linear-mean Potts targets, conditional KL + Bernoulli indel KL + `v1.1` anchor, `--train-all-folds` & `--val-fold`, plug-and-play `PVVEP01` export) |
 | `evaluate.py` | No | Unseen-fold 3-regime evaluator (`3D+MSA`, `3D-only`, `MSA-only` on identical bimodal cohort + unimodal strata), monotonicity gate, bounded AUROC, latency benchmark |
 | `export_pvvep.py` | Yes* | Packs `1..=5` EMA checkpoints into 64B-aligned `PVVEP01` BLIS (`MR=6, NR=16`) binaries, pure-NumPy `MmapPvvepModel` scorer, `< 1e-4` parity gate, and golden parity JSON fixture |
 | `eval_disjoint_dev.py` | Yes* | Scores `.pvvep` (zero-PyTorch) or `.pt` checkpoints on strictly non-ProteinGym dual-axis dev panels (`S669` $\Delta\Delta G$ + disjoint `ClinVar`) across all 3 regimes and fold-disjointness slices |
@@ -348,4 +349,42 @@ PYTHONPATH=scripts python3 -m vep_train.eval_disjoint_dev \
   --dev-dir ./data/oracles/vep_disjoint_dev \
   --pvvep ./runs/pvvep_v11_d128_fold1/pvvep01_d128.pvvep \
   --out-json ./runs/pvvep_v11_d128_fold1/disjoint_dev.json
+```
+
+### 5. Online 5-Fold Ensemble Distillation (`5× d=128 → 1× d=160` Flagship Student)
+
+```bash
+# Distill 5 frozen EMA teachers (d=128) into a single K=1 d=160 student (13.01 MiB) across all 5 folds
+PYTHONPATH=scripts python3 -m vep_train.distill \
+  --teachers \
+    ./runs/pvvep_v11_d128_fold0/best.pt \
+    ./runs/pvvep_v11_d128_fold1/best.pt \
+    ./runs/pvvep_v11_d128_fold2/best.pt \
+    ./runs/pvvep_v11_d128_fold3/best.pt \
+    ./runs/pvvep_v11_d128_fold4/best.pt \
+  --shards-dir ./data/vep-train \
+  --out-dir ./runs/pvvep_v11_distill_d160_allfolds \
+  --train-all-folds \
+  --val-fold 1 \
+  --hidden-dim 160 \
+  --num-layers 4 \
+  --epochs 30 \
+  --max-tokens 16384 \
+  --eval-max-tokens 24576 \
+  --eval-every 5 \
+  --lr 1e-3 --lr-min 2e-5 --warmup-steps 300 --ema-decay 0.999 \
+  --msa-col-mask-prob 0.10 --shallow-shell-drop-prob 0.0 \
+  --w-distill-h 1.0 --w-distill-j 10.0 --w-distill-kl 1.0 --distill-temp 1.5 \
+  --w-distill-indel 0.5 --w-anchor 0.15 \
+  --select-metric homolog_plus_kl \
+  --amp bf16 --compile --num-workers 8
+
+# Export distilled K=1 d=160 flagship binary (13.01 MiB) + verify < 1e-4 pure-NumPy parity
+PYTHONPATH=scripts python3 -m vep_train.export_pvvep \
+  --checkpoints ./runs/pvvep_v11_distill_d160_allfolds/best.pt \
+  --shards-dir ./data/vep-train \
+  --val-fold 1 \
+  --out ./runs/pvvep_v11_distill_d160_allfolds/pvvep01_d160_distilled.pvvep \
+  --out-meta-json ./runs/pvvep_v11_distill_d160_allfolds/pvvep01_d160_distilled.meta.json \
+  --out-golden-json ./runs/pvvep_v11_distill_d160_allfolds/pvvep01_d160_golden_parity.json
 ```
