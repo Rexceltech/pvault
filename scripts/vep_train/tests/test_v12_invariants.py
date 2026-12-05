@@ -1082,5 +1082,32 @@ class TestV12PyTorchLossesEvalAndTraining(unittest.TestCase):
             self.assertTrue((distill_out / "best.pt").is_file())
 
 
+class TestEvalRegimeNoTrainingDropout(unittest.TestCase):
+    """Regression test: is_training=False with non-None rng and eval_msa_col_mask_prob > 0
+    must never trigger training-only modality dropout when forced_regime=None."""
+
+    def test_eval_with_rng_and_col_mask_stays_dual_across_seeds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            shard_dir = Path(td)
+            _make_rich_sample_shard(shard_dir, fold_ids=[0, 1], seq_len=48)
+            gcfg = DualGraphConfig()
+            dcfg = ModalityDropoutConfig(p_3d_only=0.45, p_msa_only=0.45, p_dual=0.10)
+            with PvvshdCorpus(shard_dir, folds={0}) as corpus:
+                sample = corpus[0]
+                for seed in range(32):
+                    rec = build_compact_sample_numpy(
+                        sample,
+                        is_training=False,
+                        forced_regime=None,
+                        dropout_cfg=dcfg,
+                        graph_cfg=gcfg,
+                        rng=make_sample_rng(seed, 0, 0),
+                        eval_msa_col_mask_prob=0.25,
+                    )
+                    self.assertEqual(rec.regime, ModalityRegime.DUAL_3D_MSA)
+                    self.assertGreater(int(rec.msa_col_masked.sum()), 0)
+                del sample
+
+
 if __name__ == "__main__":
     unittest.main()

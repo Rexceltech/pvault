@@ -596,6 +596,7 @@ def build_dual_graph_numpy(
 def _select_active_regime(
     has_3d: bool,
     has_msa: bool,
+    is_training: bool,
     forced_regime: ModalityRegime | None,
     dropout_cfg: ModalityDropoutConfig,
     rng: np.random.Generator | None,
@@ -609,8 +610,8 @@ def _select_active_regime(
         return ModalityRegime.MSA_ONLY
     if not has_3d and not has_msa:
         return ModalityRegime.MSA_ONLY
-    # Bimodal sample (has_3d && has_msa)
-    if rng is None:
+    # Bimodal sample (has_3d && has_msa): never apply training modality dropout during eval.
+    if (not is_training) or rng is None:
         return ModalityRegime.DUAL_3D_MSA
     u = float(rng.random())
     if u < dropout_cfg.p_3d_only:
@@ -816,7 +817,9 @@ def build_compact_sample_numpy(
         (aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0
     )
 
-    regime = _select_active_regime(has_3d_avail, has_msa_avail, forced_regime, dropout_cfg, rng)
+    regime = _select_active_regime(
+        has_3d_avail, has_msa_avail, is_training, forced_regime, dropout_cfg, rng
+    )
     use_3d = has_3d_avail and regime in (ModalityRegime.DUAL_3D_MSA, ModalityRegime.STRUCT_3D_ONLY)
     use_msa = has_msa_avail and regime in (ModalityRegime.DUAL_3D_MSA, ModalityRegime.MSA_ONLY)
 
