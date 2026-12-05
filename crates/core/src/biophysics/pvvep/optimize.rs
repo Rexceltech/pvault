@@ -1316,6 +1316,12 @@ fn seed_epistatic_pairs(
     if prob.opt_edges.is_empty() || base_beam.is_empty() {
         return Vec::new();
     }
+    let depth_step2 = prob.forced_sites.len() + 2;
+    let rem_needed_step2 = prob.min_mut.saturating_sub(depth_step2);
+    let end_rank_step2 = prob.optional_sites.len().saturating_sub(rem_needed_step2);
+    if end_rank_step2 == 0 {
+        return Vec::new();
+    }
     let mut pair_heap: BinaryHeap<WorstFirstBeam> = BinaryHeap::with_capacity(beam_width + 1);
     let mut deltas_u = [0.0_f64; NUM_AA_CHANNELS];
     let mut deltas_v = [0.0_f64; NUM_AA_CHANNELS];
@@ -1328,6 +1334,10 @@ fn seed_epistatic_pairs(
         for &(u_u16, v_u16, j_slot) in &prob.opt_edges {
             let u = usize::from(u_u16);
             let v = usize::from(v_u16);
+            let v_rank = opt_rank_of_site[v];
+            if usize::from(v_rank) >= end_rank_step2 {
+                continue;
+            }
             let mask_u = prob.alt_mask[u];
             let mask_v = prob.alt_mask[v];
             prob.csr
@@ -1364,7 +1374,6 @@ fn seed_epistatic_pairs(
                 }
             }
             if best_pair_score.is_finite() {
-                let v_rank = opt_rank_of_site[v];
                 push_bounded_beam(&mut pair_heap, beam_width, best_pair_score, || {
                     let with_u = insert_mutation_sorted(&parent.mutations, u_u16, best_a);
                     let with_uv = insert_mutation_sorted(&with_u, v_u16, best_b);
@@ -3319,5 +3328,50 @@ mod tests {
         for c in &res_sat {
             assert_construct_matches_kernel(&out, &wt_aa, &single_de, c);
         }
+    }
+
+    #[test]
+    fn beam_search_epistatic_pair_seeds_respect_step2_min_mut_reachability() {
+        // Exact R1 counterexample: L = 3, all optional, exact(3), beam_width = 1, strong positive
+        // coupling on C-terminal edge (1, 2). Without step-2 reachability gating, pair (1, 2)
+        // evicts the only completable prefix (0, 1) and returns an empty Vec.
+        let (mut out, wt_aa) = make_clean_potts_output(3, 2, 0x0515_CAFE);
+        for row in &mut out.h_i {
+            row.fill(0.0);
+        }
+        out.h_i[0].fill(-1.0);
+        out.h_i[0][usize::from(wt_aa[0])] = 0.0;
+        out.j_ij.fill(0.0);
+
+        let a1 = (usize::from(wt_aa[1]) + 1) % NUM_AA_CHANNELS;
+        let a2 = (usize::from(wt_aa[2]) + 1) % NUM_AA_CHANNELS;
+        let k = out.k_neighbors;
+        let mut set_edge = false;
+        for s in 0..k {
+            let e_fwd = k + s;
+            if out.graph.edge_mask[e_fwd] && out.graph.nbr_idx[e_fwd] == 2 {
+                let rev_s = usize::try_from(out.graph.rev_edge_slot[e_fwd]).unwrap();
+                let e_rev = 2 * k + rev_s;
+                out.j_ij[e_fwd * 400 + a1 * 20 + a2] = 10.0;
+                out.j_ij[e_rev * 400 + a2 * 20 + a1] = 10.0;
+                set_edge = true;
+            }
+        }
+        assert!(set_edge, "expected reciprocal edge (1, 2)");
+
+        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
+        let cfg = OptimizeConfig {
+            site_constraints: vec![SiteConstraint::AnyCanonical; 3],
+            budget: MutationBudget::exact(nz_u16(3)),
+            top_k: nz_usize(1),
+            min_pairwise_hamming: 1,
+            strategy: OptimizeStrategy::BeamSearch {
+                beam_width: nz_usize(1),
+            },
+        };
+        let res = optimize_constructs(&out, &wt_aa, &cfg).expect("satisfiable exact(3) succeeds");
+        assert_eq!(res.len(), 1, "must return a valid 3-mutant construct");
+        assert_eq!(res[0].mutations.len(), 3);
+        assert_construct_matches_kernel(&out, &wt_aa, &single_de, &res[0]);
     }
 }
