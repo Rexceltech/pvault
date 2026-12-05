@@ -213,24 +213,21 @@ impl TargetVaults {
     fn open(cfg: &VepExtractTargetsConfig<'_>) -> Result<Self> {
         let p3d_reader = StructureVaultReader::<LocalP3dMmapStorage>::open_path(cfg.p3d_vault)
             .with_context(|| format!("Failed to open .p3d vault {}", cfg.p3d_vault.display()))?;
-        let u30_reader = VaultReader::open(
-            LocalMmapStorage::open(cfg.u30_vault).with_context(|| {
+        let u30_reader =
+            VaultReader::open(LocalMmapStorage::open(cfg.u30_vault).with_context(|| {
                 format!("Failed to map UniRef30 vault {}", cfg.u30_vault.display())
-            })?,
-        )?;
-        let sprot_reader = VaultReader::open(
-            LocalMmapStorage::open(cfg.sprot_vault).with_context(|| {
+            })?)?;
+        let sprot_reader =
+            VaultReader::open(LocalMmapStorage::open(cfg.sprot_vault).with_context(|| {
                 format!(
                     "Failed to map Swiss-Prot vault {}",
                     cfg.sprot_vault.display()
                 )
-            })?,
-        )?;
+            })?)?;
         let pfam_reader = if let Some(pf_path) = cfg.pfam_vault {
             Some(VaultReader::open(
-                LocalMmapStorage::open(pf_path).with_context(|| {
-                    format!("Failed to map Pfam-A vault {}", pf_path.display())
-                })?,
+                LocalMmapStorage::open(pf_path)
+                    .with_context(|| format!("Failed to map Pfam-A vault {}", pf_path.display()))?,
             )?)
         } else {
             None
@@ -298,7 +295,10 @@ fn resolve_u30_cluster(
     let mut direct: Option<(Option<SeqId>, u32, &'static str)> = None;
 
     if let Some(cid) = anchor_cid
-        && let Some(sid) = vaults.u30_join.as_ref().and_then(|j| j.seq_id_for_chain(cid))
+        && let Some(sid) = vaults
+            .u30_join
+            .as_ref()
+            .and_then(|j| j.seq_id_for_chain(cid))
         && let Some(ucid) = u30_view.cluster_id_for_seq(sid)
     {
         direct = Some((Some(sid), ucid.get(), "u30_p3djoin"));
@@ -399,7 +399,8 @@ fn resolve_pfam_cluster(
     {
         return Some(pcid.get());
     }
-    let u30_shallow = u30_cid.is_none_or(|c| u30_cluster_members(vaults, c) < MIN_DIRECT_U30_MEMBERS);
+    let u30_shallow =
+        u30_cid.is_none_or(|c| u30_cluster_members(vaults, c) < MIN_DIRECT_U30_MEMBERS);
     if u30_shallow {
         return search_best_pfam_fallback_cluster(pfam_reader, anchor_seq).map(ClusterId::get);
     }

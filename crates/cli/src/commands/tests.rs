@@ -873,6 +873,8 @@ fn default_score_dms_args(
         p3d_override: None,
         mpnn_weights: None,
         allow_no_mpnn: false,
+        vep_model: None,
+        msa_only: false,
         score_column: "pvault_score".to_owned(),
         limit: None,
         dms_id: None,
@@ -1145,4 +1147,190 @@ fn inspect_p3d_release_date_summary_formats_text_and_json() {
     assert_eq!(pop_j["total_chains"], 12);
     assert_eq!(pop_j["min"].as_str(), Some("1976-05-19"));
     assert_eq!(pop_j["max"].as_str(), Some("2026-12-05"));
+}
+
+#[test]
+fn score_dms_vep_model_preflight_invariants() {
+    use super::score_dms::resolve_score_dms_full_preflight_with_env;
+    use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
+    use std::path::Path;
+
+    let f = setup_score_dms_test_fixture();
+    let vep_path = f.tmp.path().join("synthetic_d32.pvvep");
+    let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1780);
+    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
+
+    // 1. `--msa-only` without `--vep-model` fails closed.
+    let mut legacy_msa_only = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    legacy_msa_only.msa_dir = Some(f.msa_dir.clone());
+    legacy_msa_only.msa_only = true;
+    let err = resolve_score_dms_full_preflight_with_env(&legacy_msa_only, None, None, None, None)
+        .err()
+        .expect("--msa-only without --vep-model must fail closed")
+        .to_string();
+    assert!(err.contains("--vep-model"), "unexpected err: {err}");
+
+    // 2. `--vep-model` + explicit `--mpnn-weights` or global `--mpnn-dir` fails closed, while
+    //    ambient `PVAULT_MPNN_DIR` is silently ignored (`0 B` MPNN mapped).
+    let mut sa = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_vep_sa"),
+    );
+    sa.msa_dir = Some(f.msa_dir.clone());
+    sa.vep_model = Some(vep_path.clone());
+    sa.mpnn_weights = Some(f.tmp.path().join("mpnn_dummy"));
+    let err_mpnn = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
+        .err()
+        .expect("--vep-model + --mpnn-weights must fail closed")
+        .to_string();
+    assert!(
+        err_mpnn.contains("cannot be combined"),
+        "unexpected: {err_mpnn}"
+    );
+
+    sa.mpnn_weights = None;
+    let err_global_mpnn =
+        resolve_score_dms_full_preflight_with_env(&sa, None, Some(f.tmp.path()), None, None)
+            .err()
+            .expect("--vep-model + global --mpnn-dir must fail closed")
+            .to_string();
+    assert!(
+        err_global_mpnn.contains("cannot be combined"),
+        "unexpected: {err_global_mpnn}"
+    );
+
+    let pre_ok = resolve_score_dms_full_preflight_with_env(
+        &sa,
+        None,
+        None,
+        Some(Path::new("/nonexistent/ambient/mpnn")),
+        None,
+    )
+    .expect("ambient PVAULT_MPNN_DIR must be ignored under --vep-model");
+    assert!(pre_ok.mpnn_bundle.models.is_none());
+    assert!(pre_ok.vep_model.is_some());
+
+    // 3. Corrupted `.pvvep` file fails closed upfront at preflight.
+    let bad_path = f.tmp.path().join("corrupt.pvvep");
+    let mut bad_bytes = vep_buf.as_bytes().to_vec();
+    bad_bytes[300] ^= 0x55;
+    std::fs::write(&bad_path, &bad_bytes).expect("write corrupt pvvep");
+    let mut sa_bad = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_bad"),
+    );
+    sa_bad.msa_dir = Some(f.msa_dir.clone());
+    sa_bad.vep_model = Some(bad_path);
+    assert!(
+        resolve_score_dms_full_preflight_with_env(&sa_bad, None, None, None, None).is_err(),
+        "corrupted .pvvep must fail closed"
+    );
+}
+
+#[test]
+fn score_dms_vep_model_end_to_end_tracks() {
+    use super::score_dms::{cmd_score_dms, resolve_score_dms_full_preflight_with_env};
+    use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
+
+    let f = setup_score_dms_test_fixture();
+    let vep_path = f.tmp.path().join("synthetic_d32.pvvep");
+    let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1780);
+    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
+
+    // 1. `--msa-only` suppresses 3D file opening (even if `--p3d-vault` points to missing path).
+    let mut v_msa_only = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_vep_vault_msa_only"),
+    );
+    v_msa_only.vault = Some(f.vault_path.clone());
+    v_msa_only.p3d_override = Some(f.tmp.path().join("must_never_be_opened.p3d"));
+    v_msa_only.vep_model = Some(vep_path.clone());
+    v_msa_only.msa_only = true;
+    let pre_msa_only =
+        resolve_score_dms_full_preflight_with_env(&v_msa_only, None, None, None, None)
+            .expect("vault --msa-only succeeds without touching nonexistent .p3d");
+    assert!(pre_msa_only.effective_p3d.is_none());
+    assert!(pre_msa_only.force_msa_only);
+    cmd_score_dms(&v_msa_only, None, None).expect("vault --msa-only cmd_score_dms succeeds");
+
+    // 2. Orphan 3D-only (`--p3d-vault` with no `.pvault`) works cleanly in vault mode under `--vep-model`.
+    let mut v_3d_only = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::ClinicalSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_vep_3d_only"),
+    );
+    v_3d_only.p3d_override = Some(f.p3d_path.clone());
+    v_3d_only.vep_model = Some(vep_path.clone());
+    cmd_score_dms(&v_3d_only, None, None).expect("orphan 3D-only vault cmd_score_dms succeeds");
+    let out_3d = std::fs::read_to_string(v_3d_only.out_dir.join("CLI_SUB.csv")).expect("read csv");
+    assert_eq!(out_3d.lines().count(), 3);
+
+    // 3. Standalone `dms-subs` and `clinical-indels` emit finite 2-column CSVs.
+    let mut sa = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_vep_sa"),
+    );
+    sa.msa_dir = Some(f.msa_dir.clone());
+    sa.vep_model = Some(vep_path.clone());
+    cmd_score_dms(&sa, None, None).expect("standalone dms-subs --vep-model succeeds");
+    let out_sa = std::fs::read_to_string(sa.out_dir.join("CLI_SUB.csv")).expect("read sa csv");
+    assert_eq!(out_sa.lines().count(), 3);
+
+    let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+    let indel_ref = f.tmp.path().join("indel_ref.csv");
+    std::fs::write(
+        &indel_ref,
+        format!(
+            "DMS_id,DMS_filename,target_seq,MSA_filename,MSA_start,MSA_end\n\
+             CLI_IND,CLI_IND.csv,{wt},CLI_SUB.a2m,1,{}\n",
+            wt.len()
+        ),
+    )
+    .expect("write indel ref");
+    std::fs::write(
+        f.assays_dir.join("CLI_IND.csv"),
+        "mutated_sequence,label\nMKVLWALLVTLAGACDEFGHIKL,1\nMKVLWALLVTFLAGAAACDEFGHIKL,0\n",
+    )
+    .expect("write indel assay");
+    let mut sa_ind = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::ClinicalIndels,
+        indel_ref,
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_vep_indels"),
+    );
+    sa_ind.msa_dir = Some(f.msa_dir.clone());
+    sa_ind.vep_model = Some(vep_path);
+    cmd_score_dms(&sa_ind, None, None).expect("standalone clinical-indels --vep-model succeeds");
+    let out_ind =
+        std::fs::read_to_string(sa_ind.out_dir.join("CLI_IND.csv")).expect("read indel csv");
+    let ind_lines: Vec<&str> = out_ind.lines().collect();
+    assert_eq!(ind_lines.len(), 3);
+    assert_eq!(ind_lines[0], "mutated_sequence,pvault_score");
+    for row in &ind_lines[1..] {
+        let cols: Vec<&str> = row.split(',').collect();
+        assert_eq!(cols.len(), 2);
+        let s: f64 = cols[1].parse().expect("finite f64");
+        assert!(s.is_finite());
+    }
 }

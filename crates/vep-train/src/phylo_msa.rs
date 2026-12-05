@@ -3,25 +3,20 @@
 //! and Diverse Homolog Sampling (`INV-VEP-PHYLO-MSA-1`, `INV-VEP-GRAPH-EDGES-1`).
 
 use crate::types::{
-    APC_MI_MAX_ACTIVE_COLS, AuxPresenceFlags, MAX_HOMOLOGS, MsaDepthTier, MsaSourceKind,
-    NUM_AA_CHANNELS, NUM_DEPTH_TIERS, NUM_KINGDOM_RATE_CHANNELS, NUM_PHYLO_SHELLS,
-    NUM_TIER_SCALAR_CHANNELS, TOP_K_APCMI, UNKNOWN_OR_GAP_AA_U8, f32_to_f16_bits, kingdom_bits,
-    quantize_simplex_20_u8,
+    AuxPresenceFlags, MAX_HOMOLOGS, MsaDepthTier, MsaSourceKind, NUM_AA_CHANNELS, NUM_DEPTH_TIERS,
+    NUM_KINGDOM_RATE_CHANNELS, NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, UNKNOWN_OR_GAP_AA_U8,
+    f32_to_f16_bits, kingdom_bits, quantize_simplex_20_u8,
 };
-use core::ops::ControlFlow;
-use pvault_codec::delta_codec::{
-    CENTROID_GAP_BYTE, DeltaDecodeContext, DeltaOpVisitor, MemberFrameView,
-    drive_rans_delta_visitor,
-};
+use pvault_codec::delta_codec::{CENTROID_GAP_BYTE, DeltaDecodeContext};
 use pvault_core::biophysics::pvtopo::PVTOPO_MSA_CHANNELS;
-use pvault_core::blosum::decode_sub_rank;
 use pvault_core::epistasis::{
-    FLAT_MSA_GAP_BYTE, MI_COVERAGE_DAMPING_KAPPA, MIN_EPISTASIS_SEQ_SEP, MIN_GEMME_SAMPLED_ROWS,
-    SampledRowBitmask, compute_gemme_epistasis_from_flat_msa,
+    FLAT_MSA_GAP_BYTE, MIN_GEMME_SAMPLED_ROWS, compute_gemme_epistasis_from_flat_msa,
 };
-use pvault_core::types::{
-    CentroidCol, ClusterId, ClusterMemberRole, Construct, ConstructPos0, FrameProjection,
-    RawClusterMeta, Residue, SeqId, SubRank, TaxId,
+use pvault_core::types::{ClusterId, ClusterMemberRole, RawClusterMeta, Residue, SeqId, TaxId};
+use pvault_query::dms_scoring::vep_features::{
+    BitmaskMiScratch, append_bitmask_apc_mi_csr, build_centroid_to_anchor_map,
+    compute_row_identity_to_anchor, decode_delta_record_cols_and_ins,
+    deterministic_homolog_permutation, stride_sample_member_ids,
 };
 use pvault_query::reader::conservation::compute_ekeberg_weights_and_neff;
 use pvault_storage::backend::VaultStorage;
@@ -38,15 +33,6 @@ const NCBI_BACTERIA: u32 = 2;
 const NCBI_ARCHAEA: u32 = 2_157;
 const NCBI_EUKARYOTA: u32 = 2_759;
 const NCBI_VIRUSES: u32 = 10_239;
-
-/// Reusable per-worker APC-MI bitmask scratch buffers (`<= 640 KiB` per worker).
-#[derive(Default)]
-struct BitmaskMiScratch {
-    col_masks: Vec<[SampledRowBitmask; 21]>,
-    active_cols: Vec<usize>,
-    mi_flat: Vec<f32>,
-    row_sums: Vec<f64>,
-}
 
 /// Reusable per-worker scratch buffers eliminating per-protein heap churn across Rayon waves.
 #[derive(Default)]
@@ -138,99 +124,6 @@ pub struct PhyloMsaInputs<'a, S: VaultStorage> {
     pub pfam_reader: Option<&'a VaultReader<S>>,
     pub pfam_cid: Option<u32>,
     pub tax_view: &'a TaxPvtaxView,
-}
-
-/// Single-pass delta visitor decoding both centroid columns (`0..20` or `CENTROID_GAP_BYTE`)
-/// and internal insertion open flags (`0` or `1` after column `c_pos - 1`).
-struct ColAndInsVisitor<'a> {
-    out_cols: &'a mut [u8],
-    out_ins: &'a mut [u8],
-    c_len: usize,
-}
-
-impl DeltaOpVisitor for ColAndInsVisitor<'_> {
-    #[inline]
-    fn on_header(
-        &mut self,
-        start_pos: usize,
-        _op_count: usize,
-        c_len: usize,
-    ) -> anyhow::Result<ControlFlow<()>> {
-        let fill_end = start_pos.min(c_len);
-        self.out_cols[..fill_end].fill(CENTROID_GAP_BYTE);
-        self.out_ins[..c_len].fill(0);
-        Ok(ControlFlow::Continue(()))
-    }
-
-    #[inline]
-    fn on_match(
-        &mut self,
-        c_pos: usize,
-        run_len: usize,
-        centroid: &[Residue],
-    ) -> anyhow::Result<()> {
-        let end = c_pos.saturating_add(run_len);
-        let slice = centroid
-            .get(c_pos..end)
-            .ok_or_else(|| anyhow::anyhow!("Match out of bounds"))?;
-        self.out_cols[c_pos..end].copy_from_slice(pvault_core::simd::residue_slice_as_u8(slice));
-        Ok(())
-    }
-
-    #[inline]
-    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
-        if col < self.c_len {
-            self.out_cols[col] = decode_sub_rank(ref_aa, rank).as_u8();
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn on_ins_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
-        if run_len > 0 && c_pos > 0 && c_pos < self.c_len {
-            self.out_ins[c_pos - 1] = 1;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn on_ins_step(&mut self, _c_pos: usize, _ins_aa: Residue) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    #[inline]
-    fn on_del(&mut self, c_pos: usize, run_len: usize, c_len: usize) -> anyhow::Result<()> {
-        let end = c_pos.saturating_add(run_len);
-        if end > c_len {
-            anyhow::bail!("Delete out of bounds");
-        }
-        self.out_cols[c_pos..end].fill(CENTROID_GAP_BYTE);
-        Ok(())
-    }
-
-    #[inline]
-    fn on_finish(&mut self, final_c_pos: usize, _c_len: usize) -> anyhow::Result<()> {
-        if final_c_pos < self.c_len {
-            self.out_cols[final_c_pos..self.c_len].fill(CENTROID_GAP_BYTE);
-        }
-        Ok(())
-    }
-}
-
-fn decode_record_cols_and_ins(
-    ctx: &DeltaDecodeContext<'_>,
-    record: &[u8],
-    out_cols: &mut [u8],
-    out_ins: &mut [u8],
-) -> anyhow::Result<()> {
-    let frame = MemberFrameView::parse_unbounded(record)?;
-    let c_len = ctx.centroid.len();
-    let mut visitor = ColAndInsVisitor {
-        out_cols: &mut out_cols[..c_len],
-        out_ins: &mut out_ins[..c_len],
-        c_len,
-    };
-    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)
 }
 
 /// Extracts all nested phylogenetic MSA tiers, shells, clade-balanced deep AA + indel targets,
@@ -467,8 +360,13 @@ fn decode_and_push_member_row<S: VaultStorage>(
                     col_entropy_bins: dctx.entropy_bins,
                     pct_id_to_centroid: entry.pct_id_to_centroid,
                 };
-                decode_record_cols_and_ins(&ctx, rec, &mut scratch.col_buf, &mut scratch.ins_buf)
-                    .is_ok()
+                decode_delta_record_cols_and_ins(
+                    &ctx,
+                    rec,
+                    &mut scratch.col_buf,
+                    &mut scratch.ins_buf,
+                )
+                .is_ok()
             } else {
                 false
             }
@@ -515,90 +413,6 @@ fn decode_and_push_member_row<S: VaultStorage>(
     scratch.row_identities.push(id);
 }
 
-fn build_centroid_to_anchor_map(anchor: &[Residue], centroid: &[Residue]) -> Vec<u16> {
-    let mut c_to_q = vec![u16::MAX; centroid.len()];
-    if anchor == centroid {
-        for (idx, slot) in c_to_q.iter_mut().enumerate() {
-            if let Ok(q) = u16::try_from(idx) {
-                *slot = q;
-            }
-        }
-        return c_to_q;
-    }
-    let proj = FrameProjection::<Construct, CentroidCol>::build(anchor, centroid);
-    for q_idx in 0..anchor.len() {
-        if let Some(q0) = ConstructPos0::try_from_usize(q_idx)
-            && let Some(c0) = proj.project_0based(q0)
-            && let Ok(q_u16) = u16::try_from(q_idx)
-            && let Some(slot) = c_to_q.get_mut(usize::from(c0.get()))
-        {
-            *slot = q_u16;
-        }
-    }
-    c_to_q
-}
-
-fn stride_sample_member_ids(
-    meta: &RawClusterMeta,
-    skip_seq_id: Option<SeqId>,
-    quota: usize,
-) -> Vec<u32> {
-    let total = meta.member_count as usize;
-    if total == 0 || quota == 0 {
-        return Vec::new();
-    }
-    let skip_raw = skip_seq_id.map(SeqId::get);
-    let start_id = meta.first_seq_id;
-    let take = total.min(quota.saturating_add(1));
-    let mut out = Vec::with_capacity(take);
-    for slot in 0..take {
-        let rel = if total <= take {
-            slot
-        } else {
-            (slot * total) / take
-        };
-        let Ok(rel_u32) = u32::try_from(rel) else {
-            continue;
-        };
-        let raw_id = start_id.saturating_add(rel_u32);
-        if Some(raw_id) == skip_raw {
-            continue;
-        }
-        out.push(raw_id);
-        if out.len() >= quota {
-            break;
-        }
-    }
-    out
-}
-
-#[inline]
-fn compute_row_identity_to_anchor(anchor_row: &[u8], row: &[u8]) -> f32 {
-    let mut shared = 0u32;
-    let mut matches = 0u32;
-    for (&a, &b) in anchor_row.iter().zip(row.iter()) {
-        if a < FLAT_MSA_GAP_BYTE && b < FLAT_MSA_GAP_BYTE {
-            shared += 1;
-            if a == b {
-                matches += 1;
-            }
-        }
-    }
-    if shared == 0 {
-        0.0
-    } else {
-        (matches as f32) / (shared as f32)
-    }
-}
-
-#[inline]
-const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 fn summarize_pool_into_phylo_msa(
     anchor: &[Residue],
     seq_hash64: u64,
@@ -615,17 +429,7 @@ fn permute_pool_deterministically(
     seq_hash64: u64,
     scratch: &mut PhyloMsaScratch,
 ) {
-    let mut perm: Vec<usize> = (1..n_rows).collect();
-    let mut rng = seq_hash64 ^ 0x517c_c1b7_2722_0a95;
-    for i in (1..perm.len()).rev() {
-        rng = splitmix64(rng);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "i + 1 <= MAX_POOL_ROWS = 512 fits in usize"
-        )]
-        let j = (rng as usize) % (i + 1);
-        perm.swap(i, j);
-    }
+    let perm = deterministic_homolog_permutation(n_rows, seq_hash64);
 
     scratch.tier_msa.clear();
     scratch.tier_ins.clear();
@@ -948,7 +752,7 @@ fn append_tier_per_residue_scalars(inp: &TierShellInput<'_>, out: &mut Extracted
 }
 
 /// Bounded `M_max = 384` active-column coverage-damped bitmask APC-MI CSR builder reusing
-/// `SampledRowBitmask` and `pvault_core::packed::c_log2_c_f64_lut()` (`INV-VEP-GRAPH-EDGES-1`).
+/// `pvault_query::dms_scoring::vep_features::append_bitmask_apc_mi_csr` (`INV-VEP-GRAPH-EDGES-1`).
 fn append_tier_apc_mi_csr(
     msa: &[u8],
     n_rows: usize,
@@ -956,215 +760,15 @@ fn append_tier_apc_mi_csr(
     scratch: &mut BitmaskMiScratch,
     out: &mut ExtractedPhyloMsa,
 ) {
-    let edge_base = u32::try_from(out.apc_edge_dst_u16.len()).unwrap_or(u32::MAX);
-    if n_rows < 4 || l_cols <= MIN_EPISTASIS_SEQ_SEP {
-        out.apc_local_row_offsets
-            .extend(core::iter::repeat_n(edge_base, l_cols + 1));
-        return;
-    }
-
-    build_active_mi_columns(msa, n_rows, l_cols, scratch);
-    if scratch.active_cols.len() < 2 {
-        out.apc_local_row_offsets
-            .extend(core::iter::repeat_n(edge_base, l_cols + 1));
-        return;
-    }
-
-    let mean_mi = compute_pairwise_damped_mi_matrix(scratch);
-    emit_top_k_apc_edges(l_cols, mean_mi, scratch, out);
-}
-
-fn build_active_mi_columns(
-    msa: &[u8],
-    n_rows: usize,
-    l_cols: usize,
-    scratch: &mut BitmaskMiScratch,
-) {
-    scratch.col_masks.clear();
-    scratch
-        .col_masks
-        .resize(l_cols, [SampledRowBitmask::default(); 21]);
-    for r in 0..n_rows {
-        let row = &msa[r * l_cols..(r + 1) * l_cols];
-        for (c, &aa) in row.iter().enumerate() {
-            if aa < FLAT_MSA_GAP_BYTE {
-                scratch.col_masks[c][usize::from(aa)].set(r);
-                scratch.col_masks[c][20].set(r);
-            }
-        }
-    }
-
-    let min_occ = (n_rows / 4).max(4);
-    let mut scored_cols: Vec<(f32, usize)> = Vec::new();
-    for (c, masks) in scratch.col_masks.iter().enumerate() {
-        let ng = masks[20].popcnt() as usize;
-        if ng < min_occ {
-            continue;
-        }
-        let mut distinct = 0u32;
-        let mut h = 0.0f64;
-        let inv_ng = 1.0 / (ng as f64);
-        for slot in masks.iter().take(20) {
-            let cnt = slot.popcnt();
-            if cnt > 0 {
-                distinct += 1;
-                let p = f64::from(cnt) * inv_ng;
-                h -= p * p.log2();
-            }
-        }
-        if distinct >= 2 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "Shannon entropy over 20 AAs is strictly in [0.0, log2(20) ~ 4.32]"
-            )]
-            scored_cols.push((h as f32, c));
-        }
-    }
-
-    if scored_cols.len() > APC_MI_MAX_ACTIVE_COLS {
-        scored_cols.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        scored_cols.truncate(APC_MI_MAX_ACTIVE_COLS);
-    }
-    scored_cols.sort_unstable_by_key(|&(_, c)| c);
-    scratch.active_cols.clear();
-    scratch
-        .active_cols
-        .extend(scored_cols.iter().map(|&(_, c)| c));
-}
-
-fn compute_pairwise_damped_mi_matrix(scratch: &mut BitmaskMiScratch) -> f64 {
-    let m = scratch.active_cols.len();
-    let mut obs_masks: Vec<Vec<SampledRowBitmask>> = Vec::with_capacity(m);
-    for &c in &scratch.active_cols {
-        let mut v = Vec::with_capacity(8);
-        for slot in scratch.col_masks[c].iter().take(20) {
-            if !slot.is_empty() {
-                v.push(*slot);
-            }
-        }
-        obs_masks.push(v);
-    }
-
-    scratch.mi_flat.clear();
-    scratch.mi_flat.resize(m * m, 0.0);
-    scratch.row_sums.clear();
-    scratch.row_sums.resize(m, 0.0);
-    let c_log2_c = pvault_core::packed::c_log2_c_f64_lut();
-    let lut_mask = c_log2_c.len() - 1;
-    let kappa = MI_COVERAGE_DAMPING_KAPPA;
-    let mut total_mi = 0.0f64;
-    let mut pair_count = 0usize;
-
-    for ia in 0..m {
-        let col_a = scratch.active_cols[ia];
-        let ng_a = scratch.col_masks[col_a][20];
-        let obs_a = &obs_masks[ia];
-        for ib in (ia + 1)..m {
-            let col_b = scratch.active_cols[ib];
-            if col_b - col_a < MIN_EPISTASIS_SEQ_SEP {
-                continue;
-            }
-            let ng_b = scratch.col_masks[col_b][20];
-            let n_ij = ng_a.and_popcnt(ng_b);
-            if n_ij < 4 {
-                continue;
-            }
-            let obs_b = &obs_masks[ib];
-            let mut sum_ca = 0.0f64;
-            for ma in obs_a {
-                sum_ca += c_log2_c[(ma.and_popcnt(ng_b) as usize) & lut_mask];
-            }
-            let mut sum_cb = 0.0f64;
-            for mb in obs_b {
-                sum_cb += c_log2_c[(mb.and_popcnt(ng_a) as usize) & lut_mask];
-            }
-            let mut sum_cab = 0.0f64;
-            for ma in obs_a {
-                for mb in obs_b {
-                    let cab = ma.and_popcnt(*mb) as usize;
-                    if cab > 0 {
-                        sum_cab += c_log2_c[cab & lut_mask];
-                    }
-                }
-            }
-            let nf = f64::from(n_ij);
-            let raw_mi = ((sum_cab - sum_ca - sum_cb) / nf + nf.log2()).max(0.0);
-            let damped = raw_mi * (nf / (nf + kappa));
-            if damped > 0.0 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "damped MI in bits is bounded in [0.0, log2(20) ~ 4.32]"
-                )]
-                let d_f32 = damped as f32;
-                scratch.mi_flat[ia * m + ib] = d_f32;
-                scratch.mi_flat[ib * m + ia] = d_f32;
-                scratch.row_sums[ia] += damped;
-                scratch.row_sums[ib] += damped;
-                total_mi += damped;
-                pair_count += 1;
-            }
-        }
-    }
-
-    let total_pairs = m.saturating_mul(m.saturating_sub(1)) / 2;
-    if pair_count > 0 && total_pairs > 0 {
-        total_mi / (total_pairs as f64)
-    } else {
-        0.0
-    }
-}
-
-fn emit_top_k_apc_edges(
-    l_cols: usize,
-    mean_mi: f64,
-    scratch: &BitmaskMiScratch,
-    out: &mut ExtractedPhyloMsa,
-) {
-    let m = scratch.active_cols.len();
-    let inv_m_minus_1 = 1.0 / ((m.saturating_sub(1).max(1)) as f64);
-    let mut col_to_active = vec![usize::MAX; l_cols];
-    for (idx, &c) in scratch.active_cols.iter().enumerate() {
-        col_to_active[c] = idx;
-    }
-
-    let mut top_buf: Vec<(f32, u16)> = Vec::with_capacity(m);
-    for (c, &ia) in col_to_active.iter().enumerate() {
-        let cur_off = u32::try_from(out.apc_edge_dst_u16.len()).unwrap_or(u32::MAX);
-        out.apc_local_row_offsets.push(cur_off);
-        if ia == usize::MAX || mean_mi <= 0.0 {
-            continue;
-        }
-        top_buf.clear();
-        let mean_i = scratch.row_sums[ia] * inv_m_minus_1;
-        for ib in 0..m {
-            if ib == ia {
-                continue;
-            }
-            let mi = f64::from(scratch.mi_flat[ia * m + ib]);
-            if mi <= 0.0 {
-                continue;
-            }
-            let mean_j = scratch.row_sums[ib] * inv_m_minus_1;
-            let apc = mi - (mean_i * mean_j) / mean_mi;
-            if apc > 1e-4 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "APC-MI is bounded in (0, log2(20)] and active column index < 2048 fits in u16"
-                )]
-                top_buf.push((apc as f32, scratch.active_cols[ib] as u16));
-            }
-        }
-        top_buf.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        top_buf.truncate(TOP_K_APCMI);
-        for &(val, dst) in &top_buf {
-            if usize::from(dst) != c && usize::from(dst) < l_cols {
-                out.apc_edge_dst_u16.push(dst);
-                out.apc_edge_val_f16.push(f32_to_f16_bits(val));
-            }
-        }
-    }
-    let final_off = u32::try_from(out.apc_edge_dst_u16.len()).unwrap_or(u32::MAX);
-    out.apc_local_row_offsets.push(final_off);
+    append_bitmask_apc_mi_csr(
+        msa,
+        n_rows,
+        l_cols,
+        scratch,
+        &mut out.apc_local_row_offsets,
+        &mut out.apc_edge_dst_u16,
+        &mut out.apc_edge_val_f16,
+    );
 }
 
 struct DeepTargetInput<'a> {

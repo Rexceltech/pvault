@@ -27,10 +27,11 @@ pub const MAX_VEP_SEQ_LEN: u16 = 2_048;
 pub const MAX_CONFORMERS: usize = 4;
 /// Maximum diverse aligned homolog sequences stored per MSA protein (`INV-VEP-GRAPH-EDGES-1`).
 pub const MAX_HOMOLOGS: usize = 8;
-/// Maximum outgoing APC-MI coevolution partners retained per residue per tier.
-pub const TOP_K_APCMI: usize = 32;
-/// Maximum highest-entropy polymorphic columns evaluated for pairwise APC-MI per distinct tier.
-pub const APC_MI_MAX_ACTIVE_COLS: usize = 384;
+/// Maximum outgoing APC-MI coevolution partners retained per residue per tier and maximum
+/// highest-entropy polymorphic columns evaluated (`M_max = 384`, single source of truth).
+pub use pvault_query::dms_scoring::vep_features::{
+    VEP_APC_MI_MAX_ACTIVE_COLS as APC_MI_MAX_ACTIVE_COLS, VEP_TOP_K_APCMI as TOP_K_APCMI,
+};
 /// Number of nested MSA depth tiers (`Shallow <= 16`, `Mid <= 64`, `Full <= 512`).
 pub const NUM_DEPTH_TIERS: usize = 3;
 /// Number of phylogenetic sequence-identity shells (`Close > 70%`, `Mid 40-70%`, `Deep < 40%`).
@@ -286,20 +287,10 @@ pub mod residue_aux_bits {
     pub const HAS_MSA_COL: u16 = 1 << 10;
 }
 
-/// Packs canonical 2-bit DSSP (`0=None/Unmodeled, 1=Helix, 2=Sheet, 3=Coil`) and 5-bit `State3Di-v2`
-/// (`0..=19` canonical states, `20` `State3Di::Unknown`, `21` unmodeled/invalid) into 1 byte.
-#[inline]
-#[must_use]
-pub const fn pack_dssp_3di_u8(dssp_2bit: u8, state3di_5bit: u8) -> u8 {
-    (dssp_2bit & 0x03) | ((state3di_5bit & 0x1F) << 2)
-}
-
-/// Unpacks `(dssp_2bit, state3di_5bit)` from a packed `dssp_3di_u8` byte.
-#[inline]
-#[must_use]
-pub const fn unpack_dssp_3di_u8(packed: u8) -> (u8, u8) {
-    (packed & 0x03, (packed >> 2) & 0x1F)
-}
+pub use pvault_core::biophysics::pvvep::{
+    f16_bits_is_finite, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
+    unpack_dssp_3di_u8,
+};
 
 /// Superkingdom breadth bitmask packed into `RawVepRecord::kingdom_breadth_mask`.
 pub mod kingdom_bits {
@@ -503,171 +494,6 @@ impl Default for RawVepRecord {
             reserved: [0; 32],
         }
     }
-}
-
-/// Converts a finite `f32` to IEEE-754 binary16 (`u16` bits), clamping overflow to `±65504.0`
-/// and mapping any non-finite input defensively to `+0.0` (`0x0000`) so shards never contain
-/// NaN or Inf values (`INV-VEP-LEN-BOUNDS-1`).
-#[inline]
-#[must_use]
-pub fn f32_to_f16_bits(val: f32) -> u16 {
-    if !val.is_finite() {
-        return 0;
-    }
-    let clamped = val.clamp(-65_504.0, 65_504.0);
-    let bits = clamped.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF).cast_signed();
-    let frac = bits & 0x007F_FFFF;
-
-    if exp == 0 {
-        return sign;
-    }
-    let half_exp = exp - 127 + 15;
-    if half_exp >= 31 {
-        // Max finite f16 (`0x7BFF` = 65504.0).
-        return sign | 0x7BFF;
-    }
-    if half_exp <= 0 {
-        if half_exp < -10 {
-            return sign;
-        }
-        let mant = frac | 0x0080_0000;
-        let shift = (14 - half_exp).cast_unsigned();
-        let round_bit = 1u32 << (shift - 1);
-        let sticky_mask = round_bit - 1;
-        let shifted = mant >> shift;
-        let rem = mant & ((1u32 << shift) - 1);
-        let round_up = rem > round_bit || (rem == round_bit && (shifted & 1) == 1);
-        let mut h_frac = shifted + u32::from(round_up);
-        if (mant & sticky_mask) == 0 && rem == round_bit && (shifted & 1) == 0 {
-            h_frac = shifted;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "subnormal f16 mantissa after rounding is strictly <= 1024 (<= 0x0400)"
-        )]
-        {
-            return sign | (h_frac as u16);
-        }
-    }
-
-    // Normal binary16 with round-to-nearest-even.
-    let round_bit = 0x0000_1000u32;
-    let rem = frac & 0x0000_1FFF;
-    let mut h_mant = frac >> 13;
-    let mut h_exp = half_exp.cast_unsigned();
-    if rem > round_bit || (rem == round_bit && (h_mant & 1) == 1) {
-        h_mant += 1;
-        if h_mant == 0x0400 {
-            h_mant = 0;
-            h_exp += 1;
-            if h_exp >= 31 {
-                return sign | 0x7BFF;
-            }
-        }
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "h_exp <= 30 and h_mant <= 1023 strictly fit in 15 bits"
-    )]
-    {
-        sign | ((h_exp as u16) << 10) | (h_mant as u16)
-    }
-}
-
-/// Converts IEEE-754 binary16 (`u16` bits) to `f32` in pure safe Rust.
-#[inline]
-#[must_use]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x001F);
-    let frac = u32::from(bits & 0x03FF);
-
-    if exp == 0 {
-        if frac == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut m = frac;
-        let mut e: i32 = -14;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03FF;
-        #[expect(
-            clippy::cast_sign_loss,
-            reason = "subnormal f16 exponent e is in [-24, -15], so e + 127 is strictly in [103, 112]"
-        )]
-        let f_exp = ((e + 127) as u32) << 23;
-        return f32::from_bits(sign | f_exp | (m << 13));
-    }
-    if exp == 31 {
-        let f_frac = if frac == 0 {
-            0
-        } else {
-            (frac << 13) | 0x0040_0000
-        };
-        return f32::from_bits(sign | 0x7F80_0000 | f_frac);
-    }
-    let f_exp = (exp + 112) << 23;
-    f32::from_bits(sign | f_exp | (frac << 13))
-}
-
-/// Returns `true` iff `bits` encodes a finite IEEE-754 binary16 value (not NaN or Inf).
-#[inline]
-#[must_use]
-pub const fn f16_bits_is_finite(bits: u16) -> bool {
-    (bits & 0x7C00) != 0x7C00
-}
-
-/// Quantizes a 20-AA probability distribution `probs` (non-negative, summing to `~1.0`) onto the
-/// exact integer simplex `[u8; 20]` summing to exactly `255` via Hamilton largest-remainder
-/// apportionment. Returns `[0u8; 20]` when `probs` has zero positive mass.
-#[must_use]
-pub fn quantize_simplex_20_u8(probs: &[f64; NUM_AA_CHANNELS]) -> [u8; NUM_AA_CHANNELS] {
-    let mut sum = 0.0f64;
-    for &p in probs {
-        if p.is_finite() && p > 0.0 {
-            sum += p;
-        }
-    }
-    if sum <= 0.0 || !sum.is_finite() {
-        return [0u8; NUM_AA_CHANNELS];
-    }
-    let scale = 255.0 / sum;
-    let mut out = [0u8; NUM_AA_CHANNELS];
-    let mut rem = [0.0f64; NUM_AA_CHANNELS];
-    let mut total: u16 = 0;
-
-    for i in 0..NUM_AA_CHANNELS {
-        let p = if probs[i].is_finite() && probs[i] > 0.0 {
-            probs[i]
-        } else {
-            0.0
-        };
-        let scaled = (p * scale).clamp(0.0, 255.0);
-        let floor_val = scaled.floor();
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "floor_val is strictly clamped to [0.0, 255.0]"
-        )]
-        let q = floor_val as u8;
-        out[i] = q;
-        total += u16::from(q);
-        rem[i] = scaled - floor_val;
-    }
-
-    let deficit = usize::from(255u16.saturating_sub(total));
-    if deficit > 0 {
-        let mut order: [usize; NUM_AA_CHANNELS] = core::array::from_fn(|i| i);
-        order.sort_by(|&a, &b| rem[b].total_cmp(&rem[a]).then_with(|| a.cmp(&b)));
-        for &idx in order.iter().take(deficit) {
-            out[idx] = out[idx].saturating_add(1);
-        }
-    }
-    out
 }
 
 /// Packs a CATH `C.A.T.H` superfamily tuple into a canonical non-zero `u64` key

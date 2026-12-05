@@ -12,6 +12,8 @@
 pub mod a2m;
 pub mod backbone;
 pub mod scorers;
+pub mod vep;
+pub mod vep_features;
 
 use a2m::{A2mColumnWindow, parse_a2m_file_with_summary, stream_a2m_file_into_gemme_stats};
 #[cfg(test)]
@@ -34,6 +36,7 @@ use scorers::{
     slice_variant_to_window, write_score_csv_row,
 };
 
+use crate::p3d_join::P3dJoinIndex;
 use crate::reader::epistasis_pool::{
     ExcisedHostSearchPolicy, POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID,
     POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR, POOLED_EPISTASIS_MAX_QUERY_LEN,
@@ -54,7 +57,7 @@ use crate::reader::{
     HoistedTableBuildSpec, HomologSearchParams, VaultConservationExt, VaultEpistasisExt,
     VaultSearchExt,
 };
-use crate::service::{MpnnModelSet, MpnnRuntimeStatus};
+use crate::service::{MappedPvvepModel, MpnnModelSet, MpnnRuntimeStatus};
 use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
 #[cfg(test)]
 use pvault_3d::nerf::PolymerGapRun;
@@ -120,6 +123,23 @@ impl DmsTrackKind {
     }
 }
 
+/// Closed 2-variant DMS/Clinical scoring backend selector (`INV-VEP-RUST-MODALITY-1`).
+///
+/// Defaults to [`Self::LegacyGemmeMpnn`] so all callers omitting `--vep-model` execute the
+/// untouched legacy GEMME + 4× MPNN pipeline.
+#[derive(Clone, Debug, Default)]
+pub enum DmsScoringBackend {
+    /// Legacy GEMME + 4× `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` pipeline (default).
+    #[default]
+    LegacyGemmeMpnn,
+    /// Pure-Rust zero-copy `PVVEP01` multimodal neural Potts + native indel engine.
+    NeuralPvvep {
+        model: Arc<MappedPvvepModel>,
+        /// When `true`, forces `PvvepModalityRegime::MsaOnly` and forbids any 3D structure source.
+        force_msa_only: bool,
+    },
+}
+
 /// Vault and model weight handles shared read-only across Rayon worker threads.
 #[derive(Default)]
 pub struct DmsVaultBundle {
@@ -127,9 +147,13 @@ pub struct DmsVaultBundle {
     pub fallback_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
     pub pfam_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
     pub env_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
+    pub primary_p3d_join: Option<Arc<P3dJoinIndex>>,
+    pub fallback_p3d_join: Option<Arc<P3dJoinIndex>>,
+    pub pfam_p3d_join: Option<Arc<P3dJoinIndex>>,
     pub p3d: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     pub mpnn_models: Option<Arc<MpnnModelSet>>,
     pub mpnn_status: MpnnRuntimeStatus,
+    pub backend: DmsScoringBackend,
 }
 
 /// Configuration for [`run_dms_scoring_benchmark`].
@@ -1190,6 +1214,50 @@ fn score_indel_assay(
     })
 }
 
+fn dispatch_assay_scoring(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    in_csv: &Path,
+    out_csv: &Path,
+) -> anyhow::Result<AssayScoringDiag> {
+    match &vaults.backend {
+        DmsScoringBackend::LegacyGemmeMpnn => {
+            if cfg.track.is_indel() {
+                score_indel_assay(cfg, vaults, entry, in_csv, out_csv)
+            } else {
+                score_substitution_assay(cfg, vaults, entry, in_csv, out_csv)
+            }
+        }
+        DmsScoringBackend::NeuralPvvep {
+            model,
+            force_msa_only,
+        } => {
+            if cfg.track.is_indel() {
+                vep::score_indel_assay_vep(
+                    cfg,
+                    vaults,
+                    model,
+                    *force_msa_only,
+                    entry,
+                    in_csv,
+                    out_csv,
+                )
+            } else {
+                vep::score_substitution_assay_vep(
+                    cfg,
+                    vaults,
+                    model,
+                    *force_msa_only,
+                    entry,
+                    in_csv,
+                    out_csv,
+                )
+            }
+        }
+    }
+}
+
 /// Runs the configured zero-shot DMS or Clinical benchmark across all assays in `cfg.reference_csv`,
 /// emitting one `<DMS_id>.csv` score file per assay into `cfg.out_dir`.
 pub fn run_dms_scoring_benchmark(
@@ -1210,6 +1278,19 @@ pub fn run_dms_scoring_benchmark(
             anyhow::ensure!(
                 cfg.pdb_dir.is_none(),
                 "DmsScoringMode::Vault forbids --pdb-dir external PDB structures (modality isolation: INV-SCORE-DMS-MODALITY-ISOLATION-1)"
+            );
+        }
+    }
+
+    if let DmsScoringBackend::NeuralPvvep { force_msa_only, .. } = &vaults.backend {
+        anyhow::ensure!(
+            vaults.mpnn_models.is_none(),
+            "DmsScoringBackend::NeuralPvvep forbids attaching legacy 4x MPNN models (mutual exclusion: INV-VEP-RUST-MODALITY-1)"
+        );
+        if *force_msa_only {
+            anyhow::ensure!(
+                vaults.p3d.is_none() && cfg.pdb_dir.is_none(),
+                "DmsScoringBackend::NeuralPvvep with force_msa_only forbids attaching any 3D structure source (.p3d or --pdb-dir)"
             );
         }
     }
@@ -1241,11 +1322,7 @@ pub fn run_dms_scoring_benchmark(
                 return Ok(None);
             }
             let out_csv = cfg.out_dir.join(format!("{}.csv", entry.dms_id));
-            let diag = if cfg.track.is_indel() {
-                score_indel_assay(cfg, vaults, entry, &in_csv, &out_csv)?
-            } else {
-                score_substitution_assay(cfg, vaults, entry, &in_csv, &out_csv)?
-            };
+            let diag = dispatch_assay_scoring(cfg, vaults, entry, &in_csv, &out_csv)?;
             Ok(Some(diag))
         })
         .collect();

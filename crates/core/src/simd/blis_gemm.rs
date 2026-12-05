@@ -132,6 +132,31 @@ pub fn gelu_in_place(buf: &mut [f32]) {
     }
 }
 
+/// Branchless pure-safe-Rust logistic sigmoid $\sigma(x) = 1 / (1 + e^{-x})$ using [`exp_neg_f32`]
+/// (`max |err| <= 3e-6`, zero `expf@PLT` calls, auto-vectorizes across 8 AVX2 lanes).
+#[inline]
+#[must_use]
+pub fn sigmoid_f32(x: f32) -> f32 {
+    let c = x.clamp(-60.0_f32, 60.0_f32);
+    let e = exp_neg_f32(-c.abs());
+    let inv = (1.0_f32 + e).recip();
+    if c >= 0.0_f32 { inv } else { e * inv }
+}
+
+/// Applies logistic sigmoid in-place over a flat slice (chunked by 8 for AVX2 / NEON / WASM `simd128`).
+#[inline]
+pub fn sigmoid_in_place(buf: &mut [f32]) {
+    let (chunks, rem) = buf.as_chunks_mut::<8>();
+    for chunk in chunks {
+        for v in chunk.iter_mut() {
+            *v = sigmoid_f32(*v);
+        }
+    }
+    for v in rem {
+        *v = sigmoid_f32(*v);
+    }
+}
+
 /// Deterministic tree horizontal sum of 8 `f32` lanes matching AVX2 `vaddps` pair-reduction order.
 #[inline]
 #[must_use]

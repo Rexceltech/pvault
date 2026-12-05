@@ -6,9 +6,8 @@ mod commands_search;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_topo_train, cmd_extract_vep_targets,
-    cmd_extract_vep_train, cmd_ingest,
-    cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query,
-    cmd_refresh_pdom, cmd_score_dms, cmd_train_3di,
+    cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect, cmd_lookup,
+    cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_score_dms, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1179,6 +1178,12 @@ pub(crate) struct ScoreDmsArgs {
     /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when 3D structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
     #[arg(long)]
     pub(crate) allow_no_mpnn: bool,
+    /// Optional `PVVEP01` neural multimodal VEP model file (`.pvvep`); opts into the pure-Rust `PVVEP01` engine while leaving legacy GEMME + 4x MPNN default untouched when omitted
+    #[arg(long = "vep-model")]
+    pub(crate) vep_model: Option<PathBuf>,
+    /// Force `MSA_ONLY` regime when `--vep-model` is active (opens zero 3D structure files)
+    #[arg(long = "msa-only")]
+    pub(crate) msa_only: bool,
     /// Output column name for the model score
     #[arg(long, default_value = "pvault_score")]
     pub(crate) score_column: String,

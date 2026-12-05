@@ -5,25 +5,23 @@
 
 use crate::types::{
     AuxPresenceFlags, BACKBONE_COORD_FLOATS, MAX_CONFORMERS, NUM_HSE_CHANNELS, NUM_PVTOPO_STATES,
-    STATE3DI_UNMODELED_CODE, StructureModality, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8,
-    residue_aux_bits, unpack_dssp_3di_u8,
+    StructureModality, f16_bits_to_f32, f32_to_f16_bits, residue_aux_bits, unpack_dssp_3di_u8,
 };
-use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{
-    PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_hse_up_down_counts,
-    mark_interchain_interface_contacts,
+    PerResidue3dQuality, compute_experimental_bfactor_z_scores, mark_interchain_interface_contacts,
 };
 use pvault_3d::metrics::compute_kabsch_tm_score;
 use pvault_3d::nerf::BackboneResidueAtoms;
-use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::biophysics::pvtopo::{
     CoarseTaxonomy, PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoInput, PvTopoMsaInput,
     PvTopoScratch, PvTopoWeightsView, infer_pvtopo,
 };
 use pvault_core::types::{
-    ASM_OP_BIOMT_ASSEMBLY1, Construct, ConstructPos0, FrameProjection, P3dChainId, RawAssemblyOp,
-    RefSegmentTarget, Residue, SecondaryStructure, StructureSource, canonicalize_polymer_gap_runs,
-    translate_canonical_pos_1based_with_segments,
+    ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, RefSegmentTarget, Residue, StructureSource,
+    canonicalize_polymer_gap_runs, translate_canonical_pos_1based_with_segments,
+};
+use pvault_query::dms_scoring::vep_features::{
+    compute_canonical_dssp_3di_hse_f16, project_chain_to_anchor,
 };
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::format::ResolvedP3dChain;
@@ -440,8 +438,7 @@ fn populate_anchor_coords_and_quality(
 }
 
 /// Computes canonical `DSSP` (`2-bit`), `State3Di-v2` (`5-bit`), and normalized `HSE_up`/`HSE_down`
-/// (`min(cnt, 32) / 32.0`) directly from `pvault-3d` on every 3D-bearing chain and projects onto the
-/// anchor sequence frame `[0..l)` (`0` DSSP / `21` 3Di / `[0.0, 0.0]` HSE for unmodeled residues).
+/// (`min(cnt, 32) / 32.0`) reusing `pvault_query::dms_scoring::vep_features::compute_canonical_dssp_3di_hse_f16`.
 fn populate_canonical_3d_geom_tracks(
     l: usize,
     atoms: &[BackboneResidueAtoms],
@@ -449,49 +446,17 @@ fn populate_canonical_3d_geom_tracks(
     chain: &ResolvedP3dChain,
     out: &mut ExtractedStructAndAux,
 ) {
-    let gap_runs = canonicalize_polymer_gap_runs(&chain.ensemble.state0.gap_runs, atoms.len());
-    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, Some(&chain.residues), &gap_runs);
-    let hse_up_down = compute_hse_up_down_counts(atoms);
-    let computed_3di;
-    let states_3di: &[pvault_core::types::State3Di] = if chain.states_3di.len() == atoms.len() {
-        &chain.states_3di
-    } else {
-        computed_3di = extract_3di_sequence_with_gaps(atoms, &gap_runs);
-        &computed_3di
-    };
-
-    let unmodeled_packed = pack_dssp_3di_u8(0, STATE3DI_UNMODELED_CODE);
-    let mut dssp_3di = vec![unmodeled_packed; l];
-    let mut hse_f16 = vec![0u16; l * NUM_HSE_CHANNELS];
-
-    for (c_idx, &q_opt) in map.iter().enumerate() {
-        let Some(q_idx) = q_opt else {
-            continue;
-        };
-        if out.coord_mask_u8.get(q_idx).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-        let dssp_2bit = match dssp
-            .states
-            .get(c_idx)
-            .copied()
-            .unwrap_or(SecondaryStructure::Loop)
-        {
-            SecondaryStructure::Helix => 1u8,
-            SecondaryStructure::Sheet => 2u8,
-            SecondaryStructure::Loop | SecondaryStructure::Turn => 3u8,
-        };
-        let s3di_5bit = states_3di
-            .get(c_idx)
-            .map_or(STATE3DI_UNMODELED_CODE, |&s| (s as u8).min(20));
-        dssp_3di[q_idx] = pack_dssp_3di_u8(dssp_2bit, s3di_5bit);
-
-        let (up, down) = hse_up_down.get(c_idx).copied().unwrap_or((0, 0));
-        let h_base = q_idx * NUM_HSE_CHANNELS;
-        hse_f16[h_base] = f32_to_f16_bits(f32::from(up.min(32)) / 32.0);
-        hse_f16[h_base + 1] = f32_to_f16_bits(f32::from(down.min(32)) / 32.0);
-    }
-
+    let precomputed =
+        (chain.states_3di.len() == atoms.len()).then_some(chain.states_3di.as_slice());
+    let (dssp_3di, hse_f16) = compute_canonical_dssp_3di_hse_f16(
+        l,
+        atoms,
+        &chain.residues,
+        &chain.ensemble.state0.gap_runs,
+        precomputed,
+        map,
+        &out.coord_mask_u8,
+    );
     out.dssp_3di_u8 = dssp_3di;
     out.hse_up_down_f16 = hse_f16;
     out.aux_flags.insert(AuxPresenceFlags::HAS_3D_GEOM_TRACKS);
@@ -511,28 +476,6 @@ fn write_backbone_floats(dst: &mut [f32], bb: &BackboneResidueAtoms) {
     dst[3..6].copy_from_slice(&bb.ca);
     dst[6..9].copy_from_slice(&bb.c);
     dst[9..12].copy_from_slice(&bb.o);
-}
-
-fn project_chain_to_anchor(anchor: &[Residue], chain_seq: &[Residue]) -> Vec<Option<usize>> {
-    let mut map = vec![None; chain_seq.len()];
-    if anchor == chain_seq {
-        for (i, slot) in map.iter_mut().enumerate() {
-            *slot = Some(i);
-        }
-        return map;
-    }
-    let proj = FrameProjection::<Construct, Construct>::build(chain_seq, anchor);
-    for (c_idx, slot) in map.iter_mut().enumerate().take(chain_seq.len()) {
-        if let Some(c0) = ConstructPos0::try_from_usize(c_idx)
-            && let Some(a0) = proj.project_0based(c0)
-        {
-            let ai = usize::from(a0.get());
-            if ai < anchor.len() {
-                *slot = Some(ai);
-            }
-        }
-    }
-    map
 }
 
 #[inline]
@@ -1008,7 +951,7 @@ fn run_pvtopo_posteriors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::f16_bits_to_f32;
+    use crate::types::{STATE3DI_UNMODELED_CODE, f16_bits_to_f32, pack_dssp_3di_u8};
 
     #[test]
     fn sprot_site_annotations_set_presence_and_mask_without_bleeding() {

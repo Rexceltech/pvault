@@ -14,6 +14,7 @@ pub mod p3d_chain_filter;
 pub mod p3d_join_builder;
 mod p3d_join_v10;
 pub mod projection;
+pub mod pvvep;
 pub mod structure3d;
 
 pub use crate::dsl::{
@@ -114,6 +115,7 @@ pub use projection::{
     format_projected_vault_tsv_cell, parse_select_columns, project_cluster_records,
     project_structure_chains, project_vault_records,
 };
+pub use pvvep::MappedPvvepModel;
 pub use structure3d::{
     Structural3DiQueryServices, execute_3di_search_with_services, order_service_refs_for_accession,
     order_services_for_accession,

@@ -215,6 +215,7 @@ Each invocation writes strict 2-column CSVs (`mutant,<score_column>` for substit
 - `--mode vault` accepts `--vault`/`--sprot-vault`/`--pfam-vault`/`--env-vault` and optional `--p3d-vault` (forbids `--pdb-dir`).
 - Pure-MSA evaluation omits `--pdb-dir` / `--p3d-vault` in a separate invocation, guaranteeing zero 3D files or MPNN weights are opened (ignoring ambient `PVAULT_MPNN_DIR`).
 - Whenever a 3D source is attached, `score-dms` fails closed unless a complete 4-model `.pvmpnn` bundle is validated (via `--mpnn-weights`, `PVAULT_MPNN_DIR`, or implicit discovery) or `--allow-no-mpnn` (`PVAULT_ALLOW_NO_MPNN=1`) is explicitly passed.
+- Pass `--vep-model <model.pvvep>` to opt into the pure-Rust zero-copy `PVVEP01` multimodal neural Potts + native indel engine (supports dual 3D+MSA, orphan 3D-only, and `--msa-only` forcing zero 3D file opens; mutually exclusive with explicit `--mpnn-weights` / `--mpnn-dir`). Omitting `--vep-model` leaves the legacy GEMME + 4-model MPNN default unchanged.
 
 ```bash
 # Mode A (Structure & MSA): Standalone .a2m/.a3m MSAs + AF2/PDB structures + 4-model MPNN
@@ -274,4 +275,4 @@ pvault score-dms \
   --out-dir scores_standalone_no_mpnn/
 ```
 
-For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, and `extract-vep-train`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).
+For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, and `extract-vep-targets`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).
