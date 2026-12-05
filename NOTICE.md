@@ -10,6 +10,10 @@ See [`LICENSE`](LICENSE) for the full text of the GNU Affero General Public Lice
 
 **Commercial Dual Licensing:** Commercial licenses for proprietary or closed-source use without `AGPL-3.0-or-later` copyleft obligations are available from RexCelTech. For commercial licensing inquiries, contact <support@rexceltech.com>.
 
+### 1.1 Official Pre-Trained Model Weights (`CC-BY-NC-4.0` / Commercial Dual License)
+
+Official pre-trained model weight files (`*.pvvep`, `*.pvtopo`, `*.pt`) distributed by RexCelTech are licensed separately from the source code under **Creative Commons Attribution-NonCommercial 4.0 International (`CC-BY-NC-4.0`)** with Commercial Dual Licensing available from RexCelTech — see [`LICENSE-MODEL.md`](LICENSE-MODEL.md). All public biological sequence and structural datasets used to train official models are strictly commercial-permissive (Section 3 below). Weights trained independently by third parties using the open-source training scripts on their own data are owned by the party that trained them.
+
 ---
 
 ## 2. Third-Party Rust Crate Dependencies

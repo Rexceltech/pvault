@@ -3,7 +3,7 @@
 `pvault` is a pure-Rust, zero-copy referential compression, indexing, and structural homology engine for massive protein sequence clusters (`.pvault`) and 3D macromolecular conformational ensembles (`.p3d`).
 
 - **Hosted Workbench, REST API & Remote MCP**: Try the hosted instance backed by pre-indexed UniRef30, Pfam, Swiss-Prot, and 3D structure corpora at **[pvault.rexceltech.com](https://pvault.rexceltech.com)**.
-- **Licensing**: Open source under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. Commercial dual licensing is available for organizations embedding `pvault` in proprietary software or closed-source services — contact **[support@rexceltech.com](mailto:support@rexceltech.com)** for licensing inquiries.
+- **Licensing**: Source code is open source under **`AGPL-3.0-or-later`** ([`LICENSE`](LICENSE)); official pre-trained model weights (`*.pvvep`, `*.pvtopo`) are licensed separately under **`CC-BY-NC-4.0`** ([`LICENSE-MODEL.md`](LICENSE-MODEL.md)). Commercial dual licensing for both code and model weights is available from RexCelTech — contact **[support@rexceltech.com](mailto:support@rexceltech.com)**.
 
 ---
 
@@ -95,8 +95,14 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 
 ## Licensing
 
-- **Open Source (`AGPL-3.0-or-later`)**: `pvault` is free software licensed under the **GNU Affero General Public License v3.0 or later** — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
-- **Commercial Dual Licensing**: If you want to embed `pvault` inside proprietary software, closed-source SaaS platforms, or commercial products without AGPLv3 copyleft obligations, commercial licenses are available from RexCelTech. Contact **[support@rexceltech.com](mailto:support@rexceltech.com)** with your use case and licensing questions.
+| Component | Open License | Commercial Dual License |
+| :--- | :--- | :--- |
+| **`pvault` Source Code** (`crates/`, `scripts/`) | [`AGPL-3.0-or-later`](LICENSE) | Available via [support@rexceltech.com](mailto:support@rexceltech.com) |
+| **Official Pre-Trained Model Weights** (`*.pvvep`, `*.pvtopo`, `*.pt`) | [`CC-BY-NC-4.0`](LICENSE-MODEL.md) | Available via [support@rexceltech.com](mailto:support@rexceltech.com) |
+
+- **Source Code (`AGPL-3.0-or-later`)**: `pvault` is free software licensed under the **GNU Affero General Public License v3.0 or later** — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
+- **Official Pre-Trained Model Weights (`CC-BY-NC-4.0`)**: Official pre-trained weights distributed by RexCelTech are licensed separately under [`LICENSE-MODEL.md`](LICENSE-MODEL.md) (`CC-BY-NC-4.0` for academic/non-commercial use; weights trained by third parties using the open-source training scripts on their own data belong to whoever trained them).
+- **Commercial Dual Licensing**: Commercial licenses covering proprietary software, closed-source SaaS platforms, or commercial R&D use of both `pvault` source code and official pre-trained model weights are available from RexCelTech — contact **[support@rexceltech.com](mailto:support@rexceltech.com)**.
 
 ---
 

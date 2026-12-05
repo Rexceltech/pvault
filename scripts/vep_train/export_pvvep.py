@@ -836,6 +836,7 @@ def export_pvvep_binary(
     out_golden_json: str | Path | None = None,
     out_meta_json: str | Path | None = None,
     parity_tol: float = 1.0e-4,
+    model_license: str = "CC-BY-NC-4.0",
 ) -> dict[str, Any]:
     """Atomically exports `1..=5` trained checkpoints to 64B-aligned PVVEP01 and verifies PyTorch parity."""
     if not (1 <= len(checkpoints) <= PVVEP_MAX_MEMBERS):
@@ -997,6 +998,9 @@ def export_pvvep_binary(
     meta["file_bytes"] = out_p.stat().st_size
     meta["file_sha256_hex"] = full_sha256
     meta["weights_source"] = "raw" if use_raw_weights else "ema_if_present"
+    meta["model_license"] = model_license
+    meta["license_document"] = "LICENSE-MODEL.md"
+    meta["commercial_license_contact"] = "support@rexceltech.com"
     meta["parity"] = parity_report
 
     if out_meta_json is not None:
@@ -1185,6 +1189,11 @@ def _cli() -> None:
     parser.add_argument("--out-golden-json", default=None, help="Optional golden parity JSON path")
     parser.add_argument("--use-raw-weights", action="store_true", help="Export raw weights instead of EMA shadows")
     parser.add_argument("--parity-tol", type=float, default=1.0e-4, help="Max allowed |Delta| between PyTorch and NumPy")
+    parser.add_argument(
+        "--model-license",
+        default="CC-BY-NC-4.0",
+        help="SPDX license identifier stamped into exported metadata JSON (default: CC-BY-NC-4.0)",
+    )
     args = parser.parse_args()
 
     verify_samples: list[CompactSampleRecord] = []
@@ -1229,6 +1238,7 @@ def _cli() -> None:
         out_golden_json=args.out_golden_json,
         out_meta_json=args.out_meta_json,
         parity_tol=args.parity_tol,
+        model_license=args.model_license,
     )
     print(json.dumps(meta, indent=2))
 
