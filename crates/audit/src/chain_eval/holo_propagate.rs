@@ -1742,6 +1742,7 @@ fn target_acc_canonical_span_for_segments(
 
 fn project_atoms_to_target_acc_canonical_span(
     segments: &[RawRefSeqSegment],
+    gap_runs: &[pvault_core::types::PolymerGapRun],
     target_acc: &[u8; 16],
     contacts: &[u16],
 ) -> Option<(u16, u16)> {
@@ -1759,7 +1760,7 @@ fn project_atoms_to_target_acc_canonical_span(
             {
                 let cpos = pvault_core::types::canonical_pos_1based_for_atom_in_segment(
                     seg,
-                    &[],
+                    gap_runs,
                     usize::from(atom_u16),
                 );
                 if let Ok(cpos_u16) = u16::try_from(cpos)
@@ -1808,6 +1809,7 @@ fn resolve_sibling_target_accession_and_span(
                 .collect();
             let span = project_atoms_to_target_acc_canonical_span(
                 &primary_3d.resolved_3d.ref_segments,
+                &primary_3d.resolved_3d.ensemble.state0.gap_runs,
                 &acc_bytes,
                 &mapped_atoms,
             )
@@ -1929,6 +1931,7 @@ fn scan_sibling_chain_prosthetic_ligands(
         is_organic_non_heme_cofactor(e.code)
             && e.code.classify_cofactor() != Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
     });
+    let mut cached_gap_runs: Option<&[pvault_core::types::PolymerGapRun]> = None;
     for lig in soa.chain_ligand_entries_iter(c_idx) {
         if is_excluded_glycan_or_buffer_sugar(lig.code)
             || !matches!(
@@ -1945,9 +1948,13 @@ fn scan_sibling_chain_prosthetic_ligands(
             continue;
         }
         let lig_span = if let (Some(acc_b), false) = (scope.target_acc_bytes, segs.is_empty()) {
-            let Some(l_sp) =
-                project_atoms_to_target_acc_canonical_span(segs, acc_b, lig.contact_positions)
-            else {
+            let gap_runs = *cached_gap_runs.get_or_insert_with(|| soa.chain_gap_runs(c_idx));
+            let Some(l_sp) = project_atoms_to_target_acc_canonical_span(
+                segs,
+                gap_runs,
+                acc_b,
+                lig.contact_positions,
+            ) else {
                 continue;
             };
             if let Some(p_sp) = scope.primary_canon_span

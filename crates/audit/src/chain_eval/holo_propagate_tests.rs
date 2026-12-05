@@ -222,3 +222,42 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
         &[0, 1, 2, 6, 7, 8]
     );
 }
+
+#[test]
+fn project_atoms_to_target_acc_canonical_span_accounts_for_internal_polymer_gaps() {
+    use pvault_core::types::{PolymerGapRun, RawRefSeqSegment};
+
+    // Single `RawRefSeqSegment` covering modeled atoms [0..100) with a 50-aa internal missing loop
+    // immediately after modeled atom 49 (so atoms 0..=49 map to UniProt 1..=50 and atoms 50..=99
+    // map to UniProt 101..=150 under INV-PV3DREF1-BIJECTION-2).
+    let acc = RawRefSeqSegment::encode_ref_accession("P04637").expect("encode acc");
+    let seg = RawRefSeqSegment {
+        ref_accession: acc,
+        chain_atom_start: 0,
+        chain_atom_end: 100,
+        ref_start_1based: 1,
+        ref_end_1based: 150,
+        flags: 1,
+        reserved: [0; 7],
+    };
+    let gap_runs = [PolymerGapRun {
+        atom_idx: 50,
+        missing_residues: 50,
+    }];
+
+    // C-terminal pocket contacts at atoms [60, 70, 80] must project to true UniProt 111..=131
+    // (NOT gap-blind 61..=81), maintaining exact coordinate-frame homogeneity with
+    // `target_acc_canonical_span_for_segments` (1..=150).
+    let full_seg_span = target_acc_canonical_span_for_segments(&[seg], &acc).expect("seg span");
+    assert_eq!(full_seg_span, (1, 150));
+
+    let cterm_lig_span =
+        project_atoms_to_target_acc_canonical_span(&[seg], &gap_runs, &acc, &[60, 70, 80])
+            .expect("cterm lig span");
+    assert_eq!(cterm_lig_span, (111, 131));
+
+    // Must NOT leak onto an excised N-terminal domain spanning UniProt 1..=90 (which gap-blind
+    // 61..=81 would have falsely overlapped), and MUST overlap a C-terminal domain 105..=150.
+    assert!(!spans_overlap_1based(cterm_lig_span, (1, 90)));
+    assert!(spans_overlap_1based(cterm_lig_span, (105, 150)));
+}
