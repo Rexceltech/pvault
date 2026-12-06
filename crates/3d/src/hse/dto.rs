@@ -10,13 +10,10 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
 pub const MAX_REPORTED_HOTSPOTS: usize = 8;
-
 /// Maximum number of exposed free cysteines or disulfide pairs reported inline (`INV-5.1`).
 pub const MAX_REPORTED_CYS_AUDIT_ENTRIES: usize = 16;
-
 /// Clade Shannon entropy threshold (in bits) separating conserved (`<= 1.2`) from variable (`> 1.2`) columns.
 pub const HOTSPOT_ENTROPY_THRESHOLD_BITS: f32 = 1.20;
-
 /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold separating
 /// solvent-exposed (`<= 10`) from buried core (`> 10`) residues.
 pub const HOTSPOT_HSE_UP_THRESHOLD: u8 = 10;
@@ -32,52 +29,39 @@ pub(super) struct ResidueExposure {
 /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold (`<= 12`)
 /// for solvent-exposed free-thiol cysteines and surface aggregation patches (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 = 12;
-
 /// Minimum $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`, shifted Black & Mould 1991 scale)
 /// score to flag a surface hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const SAP_8A_PATCH_THRESHOLD: f32 = 0.85;
-
 /// Tight native $C_\beta - C_\beta$ distance cutoff (`4.50 Å`) for an unconditional 3D disulfide bridge (`|i - j| >= 4`).
 pub const DISULFIDE_CB_CUTOFF_A: f32 = 4.50;
-
 /// Maximum `NeRF` v2 idealized backbone-only $C_\beta - C_\beta$ distance (`4.50 Å`, Engh & Huber 1991;
 /// Petersen et al. 1999) for a non-$\chi$-verified 3D disulfide bridge (`|i - j| >= 4`,
 /// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-3D-DISULFIDE-NON-DIVERGENT-4`).
 pub const DISULFIDE_CB_NERF_MAX_A: f32 = 4.50;
-
 /// Strict $C_\beta - C_\beta$ distance cutoff (`4.20 Å`) required when sequence separation is short
 /// (`2 <= |i - j| <= 3`), preventing false disulfide pairing of `CXXC` $\text{Zn}^{2+}$-coordination motifs.
 pub const DISULFIDE_CB_SHORT_SEP_MAX_A: f32 = 4.20;
-
 /// Maximum $C_\alpha - C_\alpha$ distance (`6.50 Å`) for a backbone-only ($C_\beta$-fallback) 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const DISULFIDE_CA_CUTOFF_A: f32 = 6.50;
-
 /// Minimum reconstructed $S_\gamma - S_\gamma$ bond distance (`1.40 Å`) for direct `SgHeavyAtomVerified` acceptance.
 pub const DISULFIDE_SG_MIN_A: f32 = 1.40;
-
 /// Maximum reconstructed $S_\gamma - S_\gamma$ bond distance (`2.55 Å`) for a covalent disulfide bridge
 /// (Petersen et al. 1999 $2.033 \pm 0.017\text{ \AA}$ + `NeRF` v2 / Engh-Huber idealization budget $\le 0.50\text{ \AA}$,
 /// safely below non-bonded thiol vdW contact $3.60\text{ \AA}$ and $\text{Zn}^{2+}$ thiolate edge $3.84\text{ \AA}$).
 pub const DISULFIDE_SG_MAX_A: f32 = 2.55;
-
 /// Generous backbone $C_\alpha - C_\alpha$ sanity ceiling (`7.50 Å`) when exact `SG` atoms verify a covalent disulfide
 /// (capturing extended / `RHStaple` disulfides with $d_{C_\alpha} \in (6.50, 7.50]\text{ \AA}$, Petersen et al. 1999).
 pub const DISULFIDE_SG_CA_MAX_A: f32 = 7.50;
-
 /// Generous $C_\beta - C_\beta$ sanity ceiling (`5.50 Å`) when exact `SG` atoms verify a covalent disulfide.
 pub const DISULFIDE_SG_CB_MAX_A: f32 = 5.50;
-
 /// Minimum clade effective depth (`Neff >= 20.0`) required to activate the MSA `{Cys, His}` conservation gate
 /// on geometry-only (`Geometry3d`) metal cliques.
 pub const MSA_METAL_CONSERVATION_MIN_NEFF: f32 = 20.0;
-
 /// Minimum conditional non-gap `{Cys, His}` frequency (`>= 0.80`) on statistically powered MSA columns
 /// required for every ligand in a geometry-only (`Geometry3d`) metal clique.
 pub const MSA_METAL_CONSERVATION_MIN_FREQ: f32 = 0.80;
-
 /// Minimum column non-gap occupancy (`>= 0.50`) required before gating a column on conditional `{Cys, His}` frequency.
 pub const MSA_METAL_CONSERVATION_MIN_COL_OCC: f32 = 0.50;
-
 /// Minimum effective column depth (`M_eff_i = neff * occupancy >= 10.0`) required before gating a column.
 pub const MSA_METAL_CONSERVATION_MIN_COL_MEFF: f32 = 10.0;
 
@@ -470,7 +454,14 @@ pub struct HseSapInput<'a> {
     pub col_entropies: Option<&'a [f32]>,
     pub quality_track: PerResidue3dQuality<'a>,
     pub quaternary_interface_mask: Option<&'a [bool]>,
-    pub topology_exclude_mask: Option<&'a [bool]>,
+    /// Excised/non-physical atoms (cleaved signal peptides, excised tags/cropped flanks, or
+    /// unmapped template atoms) excluded **before** disulfide pairing, metal coordination,
+    /// cysteine redox accounting, SAP, and dipole scoring.
+    pub excised_atom_mask: Option<&'a [bool]>,
+    /// Modeled lipid-bilayer transmembrane helix atoms excluded from aqueous surface alerts
+    /// (`max_sap_8a`, globular SAP/dipole, and aqueous `ExposedFreeThiol` flagging), while
+    /// remaining included in disulfide pairing, metal coordination, and `buried_free_cysteines_count`.
+    pub membrane_tm_atom_mask: Option<&'a [bool]>,
     pub dipole_exclude_mask: Option<&'a [bool]>,
     pub motif_metal_ligand_mask: Option<&'a [bool]>,
     pub motif_binuclear_ligand_mask: Option<&'a [bool]>,
@@ -506,7 +497,8 @@ impl<'a> HseSapInput<'a> {
             col_entropies: None,
             quality_track: PerResidue3dQuality::Unannotated,
             quaternary_interface_mask: None,
-            topology_exclude_mask: None,
+            excised_atom_mask: None,
+            membrane_tm_atom_mask: None,
             dipole_exclude_mask: None,
             motif_metal_ligand_mask: None,
             motif_binuclear_ligand_mask: None,
@@ -525,6 +517,14 @@ impl<'a> HseSapInput<'a> {
     #[must_use]
     pub(super) fn includes_atom(&self, atom_idx0: usize) -> bool {
         self.coord_mode.includes_atom(self.atoms.len(), atom_idx0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn is_surface_excluded_atom(&self, atom_idx0: usize) -> bool {
+        !self.includes_atom(atom_idx0)
+            || super::is_mask_set(self.excised_atom_mask, atom_idx0)
+            || super::is_mask_set(self.membrane_tm_atom_mask, atom_idx0)
     }
 
     #[inline]

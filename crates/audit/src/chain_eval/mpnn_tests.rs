@@ -1227,29 +1227,15 @@ fn bug1_1_mutant_backbone_guard_zeroes_mismatched_site_without_poisoning_calibra
         "only mismatched site 10 should be masked"
     );
 
-    // Scoring guard zeroes mismatched atom row 10 while leaving raw calibration log-odds unzeroed.
-    let (guarded_mask, guarded_ddg) = apply_mutant_backbone_guard_for_scoring(
-        vec![false; mut_tpl.len()],
-        &cond.mutant_backbone_atom_mask,
-        cond.ddg_out.as_ref().expect("ddg_out"),
-    );
-    assert!(guarded_mask[10] && !guarded_mask[5]);
+    // Raw unzeroed `cond.ddg_out` is shared zero-copy without sentinel `[0.0; 20]` overwrites;
+    // explicit `mutant_backbone_atom_mask` flags site 10 for clean downstream MPNN abstention.
+    let ddg_out = cond.ddg_out.as_ref().expect("ddg_out");
     assert!(
-        guarded_ddg.ddg_log_odds[10].iter().all(|&v| v == 0.0),
-        "mutant-backbone site 10 scoring row must be zeroed to prevent false stabilizing C->S"
-    );
-    assert!(
-        guarded_ddg.ddg_log_odds[5].iter().any(|&v| v != 0.0),
+        ddg_out.ddg_log_odds[5].iter().any(|&v| v != 0.0),
         "WT-matched site 5 must preserve non-zero MPNN log-odds"
     );
-    // Scoring `C11S` on guarded output returns strictly `0.0` finite delta-E.
-    let s_idx = usize::from(Residue::S as u8);
-    assert_eq!(guarded_ddg.ddg_log_odds[10][s_idx], 0.0);
-    // Raw unzeroed `cond.ddg_out` retains full finite distribution for scale calibration.
     assert!(
-        cond.ddg_out
-            .as_ref()
-            .expect("ddg_out")
+        ddg_out
             .ddg_log_odds
             .iter()
             .all(|row| row.iter().all(|v| v.is_finite()))

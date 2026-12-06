@@ -36,7 +36,7 @@ pub(crate) use self::parent_scope::InitiatorMet1Exemption;
 pub(crate) use self::parent_scope::{
     DomainScopedFitnessGuards, FitnessScopeCandidate, compute_mature_scored_span_and_count,
     detect_synthetic_initiator_m1_vs_ref, partition_parent_mutations_by_scored_span,
-    resolve_fitness_scope,
+    resolve_fitness_scope, resolve_mature_scored_span_and_count_with_centroid,
 };
 pub(super) use self::parent_scope::{
     ParentDomainScopeInput, align_query_slice_to_explicit_parent_with_proj, aligned_coverage_pct,

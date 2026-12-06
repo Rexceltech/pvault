@@ -118,6 +118,7 @@ pub(super) struct ConstructDiffOutcome {
     pub(super) mpnn_overhang_poisoned: bool,
     pub(super) unscored_positions: Vec<ConstructPos1>,
     pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
+    pub(super) has_template_mismatch_abstained: bool,
     pub(super) events: Vec<ConstructMutationEvent>,
     pub(super) top_defect: Option<TopDefectCandidate>,
     pub(super) disulfide_break_site: Option<DisulfideBreakSite>,
@@ -165,6 +166,7 @@ struct DiffAccumulator<'a> {
     mpnn_overhang_poisoned: bool,
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
+    has_template_mismatch_abstained: bool,
     events: Vec<ConstructMutationEvent>,
     worst_defect: Option<TopDefectCandidate>,
     disulfide_ctx: DisulfideTrackCtx<'a>,
@@ -236,16 +238,24 @@ impl DiffAccumulator<'_> {
         if let Some(col_idx) = col_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(1);
             self.scored_edit_count = self.scored_edit_count.saturating_add(1);
-            if let Some(mpnn) = mpnn_context
-                && let Some(pos1) = pos1_opt
-                && mpnn
+            if let Some(mpnn) = mpnn_context {
+                match mpnn
                     .col_to_mpnn_atom
                     .get(col_idx)
                     .copied()
                     .flatten()
-                    .is_none_or(|atom_idx| atom_idx >= mpnn.ddg_log_odds.len())
-            {
-                self.unmodeled_3d_sites.push(pos1);
+                    .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len())
+                {
+                    None => {
+                        if let Some(pos1) = pos1_opt {
+                            self.unmodeled_3d_sites.push(pos1);
+                        }
+                    }
+                    Some(atom_idx) if mpnn.is_template_mismatched_atom(atom_idx) => {
+                        self.has_template_mismatch_abstained = true;
+                    }
+                    Some(_) => {}
+                }
             }
             let fused =
                 table.fused_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa, mpnn_context);
@@ -288,6 +298,10 @@ impl DiffAccumulator<'_> {
                 self.unmodeled_3d_sites.push(pos1);
             }
             if let Some(atom_idx) = overhang_atom
+                && mpnn.is_template_mismatched_atom(atom_idx)
+            {
+                self.has_template_mismatch_abstained = true;
+            } else if let Some(atom_idx) = overhang_atom
                 && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
             {
                 match mpnn_relative_ddg(row, site.ref_aa, site.cand_aa) {
@@ -493,6 +507,7 @@ impl DiffAccumulator<'_> {
             mpnn_overhang_poisoned: self.mpnn_overhang_poisoned,
             unscored_positions: self.unscored_positions,
             unmodeled_3d_sites: self.unmodeled_3d_sites,
+            has_template_mismatch_abstained: self.has_template_mismatch_abstained,
             events: self.events,
             top_defect,
             disulfide_break_site: self.disulfide_break_site,

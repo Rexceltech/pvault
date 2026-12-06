@@ -923,7 +923,6 @@ pub(super) fn default_surface_audit() -> ChainSurfaceAuditDto {
         template_accession: None,
         template_source: None,
         template_coverage_pct: None,
-        cargo_template_coverage_pct: None,
         projected_domains: Vec::new(),
     }
 }
@@ -1286,8 +1285,7 @@ fn build_test_surface_eval_masks(
     intent: ConstructCompartmentIntent,
     spine_core: &crate::surface_and_rescue::PrecomputedChainSpineCore,
 ) -> (
-    Vec<bool>,
-    Vec<bool>,
+    crate::surface_and_rescue::SurfaceTopologyMasks,
     crate::surface_and_rescue::ChainSpanBounds,
 ) {
     let seq_len = construct_slice.residues().len();
@@ -1302,18 +1300,17 @@ fn build_test_surface_eval_masks(
         cleavage_opts,
     );
     let has_sp = active_crop.signal_peptide_cleavage_pos.is_some();
-    let (full_topo_mask, full_dipole_mask) =
-        crate::surface_and_rescue::build_surface_and_dipole_masks_for_bounds(
-            &active_crop.topology_spans,
-            active_crop.signal_peptide_cleavage_pos,
-            seq_len,
-            crate::chain_eval::SurfaceEvalBounds::from_has_signal_peptide(has_sp),
-        );
+    let masks = crate::surface_and_rescue::build_surface_and_dipole_masks_for_bounds(
+        &active_crop.topology_spans,
+        active_crop.signal_peptide_cleavage_pos,
+        seq_len,
+        crate::chain_eval::SurfaceEvalBounds::from_has_signal_peptide(has_sp),
+    );
     let bounds = crate::surface_and_rescue::resolve_chain_span_bounds_from_stage1(
         construct_slice,
         &cleavage,
     );
-    (full_topo_mask, full_dipole_mask, bounds)
+    (masks, bounds)
 }
 
 impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
@@ -1374,7 +1371,7 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
         else {
             return Chain3dSurfaceAndContacts::default();
         };
-        let (full_topo_mask, full_dipole_mask, bounds) =
+        let (topo_masks, bounds) =
             build_test_surface_eval_masks(construct_slice, intent, spine_core);
         let p3d_arc = clone_p3d_for_test(p3d_ctx);
         let mut spine = PrecomputedChainSpine::empty_short_circuit(seq_len);
@@ -1384,8 +1381,9 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
         let shared = UnifiedWindowEvalShared {
             construct_residues,
             spine: &spine,
-            full_topo_mask: &full_topo_mask,
-            full_dipole_mask: &full_dipole_mask,
+            full_excised_mask: &topo_masks.excised,
+            full_membrane_tm_mask: &topo_masks.membrane_tm,
+            full_dipole_mask: &topo_masks.dipole,
             labeled_domains: &[],
             pdom_bounds: PdomBoundsPresence::Absent,
             is_composite_windows: false,
@@ -1415,10 +1413,16 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
         let step = evaluate_single_admitted_domain(no_reader, dom, &shared, &mut acc);
         let surface_audit = std::mem::take(&mut acc.surf_acc)
             .finalize_with_single_meta(step.single_meta.as_ref().map(|(a, c)| (a.as_ref(), *c)));
+        let combined_topo: Vec<bool> = topo_masks
+            .excised
+            .iter()
+            .zip(&topo_masks.membrane_tm)
+            .map(|(&e, &m)| e || m)
+            .collect();
         Chain3dSurfaceAndContacts {
             surface_audit: Some(surface_audit),
             domain_completeness: acc.domain_completeness,
-            construct_topo_mask: FrameMask::from_vec(full_topo_mask),
+            construct_topo_mask: FrameMask::from_vec(combined_topo),
         }
     }
 }
@@ -1442,7 +1446,6 @@ pub(crate) fn make_surface_audit(
         template_accession: None,
         template_source: None,
         template_coverage_pct: None,
-        cargo_template_coverage_pct: None,
         projected_domains: Vec::new(),
     }
 }

@@ -7,7 +7,7 @@ use crate::chain_eval::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
 use crate::structural_model::DomainResidueMap;
 use pvault_core::epistasis::{ConstructFitnessSummary, FitnessScope};
 use pvault_core::types::{
-    CentroidCol0, Construct, ConstructPos1, ConstructSpan1, FrameProjection, Residue,
+    CentroidCol, CentroidCol0, Construct, ConstructPos1, ConstructSpan1, FrameProjection, Residue,
 };
 
 /// Minimum scored mature-cargo query coverage (`75.0%`; Hopf et al. 2017) required for
@@ -84,6 +84,7 @@ pub(super) fn compute_mature_scored_span_and_count_with_map(
 /// Counts aligned mature columns and computes their 1-based inclusive expressed/eval-frame
 /// envelope strictly inside `mature_bounds` for a contiguous window starting at `win_s0`
 /// (`scored_span ⊆ mature_span`, `INV-PR4-FITNESS-SCOPE-1`).
+#[cfg(test)]
 pub(crate) fn compute_mature_scored_span_and_count(
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
     win_s0: usize,
@@ -94,6 +95,140 @@ pub(crate) fn compute_mature_scored_span_and_count(
     };
     let map = DomainResidueMap::contiguous(win_s0, win_s0.saturating_add(cols.len()));
     compute_mature_scored_span_and_count_with_map(Some(cols), &map, mature_bounds)
+}
+
+/// Evaluates Gotoh match columns for one `< MIN_UNCOVERED_DOMAIN_SEGMENT_LEN`-bridged interval
+/// `[rel_lo..=rel_hi]` inside `mature_bounds`, borrowing `chain_residues` zero-copy when the
+/// mapped interval is contiguous.
+fn count_bridged_interval_gotoh_cols(
+    residue_map: &DomainResidueMap,
+    chain_residues: &[Residue],
+    centroid_residues: &[Residue],
+    rel_lo: usize,
+    rel_hi: usize,
+    interval_some_count: usize,
+) -> usize {
+    let interval_len = rel_hi.saturating_sub(rel_lo).saturating_add(1);
+    if interval_some_count >= interval_len || interval_len == 0 {
+        return interval_some_count.min(interval_len);
+    }
+    let borrowed = residue_map
+        .local_to_construct0(rel_lo)
+        .zip(residue_map.local_to_construct0(rel_hi))
+        .and_then(|(full_lo, full_hi)| {
+            (full_hi.saturating_sub(full_lo).saturating_add(1) == interval_len)
+                .then(|| chain_residues.get(full_lo..=full_hi))
+                .flatten()
+        });
+    let owned: Vec<Residue>;
+    let slice: &[Residue] = if let Some(s) = borrowed {
+        s
+    } else {
+        owned = (rel_lo..=rel_hi)
+            .filter_map(|ri| {
+                residue_map
+                    .local_to_construct0(ri)
+                    .and_then(|fi| chain_residues.get(fi).copied())
+            })
+            .collect();
+        &owned
+    };
+    if slice.is_empty() {
+        return interval_some_count;
+    }
+    let proj = FrameProjection::<Construct, CentroidCol>::build(slice, centroid_residues);
+    let mapped = (0..slice.len())
+        .filter(|&i| proj.project_raw_0based(i).is_some())
+        .count();
+    interval_some_count.max(mapped.min(slice.len()))
+}
+
+/// Resolves mature aligned column count and 1-based inclusive scored span inside `mature_bounds`,
+/// rescuing interior Swiss-cheese `< 45 aa` `None` holes in `aligned_query_cols` on divergent
+/// clusters (`UniRef30` `30%–50%` centroid identity) via per-interval Gotoh projection against
+/// `centroid_residues` (`INV-6`, `#9e`).
+///
+/// Short-circuits in $O(L)$ with zero Gotoh DP whenever `aligned_query_cols` is empty, dense
+/// (`span_len <= anchor_count`), already satisfies `WholeCargo` coverage (`>= 75%` and
+/// `< MIN_UNCOVERED_DOMAIN_SEGMENT_LEN` uncovered), or narrower than `MIN_DOMAIN_SCOPED_SPAN_AA`.
+/// Never bridges across terminal overhangs outside `anchor_span` or interior `>= 45 aa` unaligned
+/// domain inserts.
+pub(crate) fn resolve_mature_scored_span_and_count_with_centroid(
+    win_cols_opt: Option<&[Option<CentroidCol0>]>,
+    residue_map: &DomainResidueMap,
+    chain_residues: &[Residue],
+    centroid_residues: &[Residue],
+    mature_bounds: (usize, usize),
+    denominator_len: usize,
+) -> (usize, Option<ConstructSpan1>) {
+    let (anchor_count, anchor_span) =
+        compute_mature_scored_span_and_count_with_map(win_cols_opt, residue_map, mature_bounds);
+    let (Some(cols), Some(span)) = (win_cols_opt, anchor_span) else {
+        return (anchor_count, anchor_span);
+    };
+    let eff_denom = denominator_len.max(mature_bounds.1.saturating_sub(mature_bounds.0));
+    let span_len = usize::from(span.len_u16());
+    if anchor_count == 0
+        || centroid_residues.is_empty()
+        || (anchor_count.saturating_mul(100) >= eff_denom.saturating_mul(75)
+            && eff_denom.saturating_sub(anchor_count) < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN)
+        || span_len <= anchor_count
+        || span_len < MIN_DOMAIN_SCOPED_SPAN_AA
+    {
+        return (anchor_count, anchor_span);
+    }
+
+    let (mat_s0, mat_e0) = mature_bounds;
+    let mut rescued_total = 0usize;
+    let mut cur_interval: Option<(usize, usize, usize, usize)> = None;
+    // Tuple: `(rel_lo, rel_hi, last_full, some_count)`
+    for (rel_i, opt_col) in cols.iter().enumerate() {
+        if opt_col.is_none() {
+            continue;
+        }
+        let Some(full_i) = residue_map.local_to_construct0(rel_i) else {
+            continue;
+        };
+        if full_i < mat_s0 || full_i >= mat_e0 {
+            continue;
+        }
+        match cur_interval {
+            None => {
+                cur_interval = Some((rel_i, rel_i, full_i, 1));
+            }
+            Some((rel_lo, rel_hi, last_full, some_cnt)) => {
+                let construct_gap = full_i.saturating_sub(last_full).saturating_sub(1);
+                let local_gap = rel_i.saturating_sub(rel_hi).saturating_sub(1);
+                if construct_gap < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+                    && local_gap < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+                {
+                    cur_interval = Some((rel_lo, rel_i, full_i, some_cnt + 1));
+                } else {
+                    rescued_total =
+                        rescued_total.saturating_add(count_bridged_interval_gotoh_cols(
+                            residue_map,
+                            chain_residues,
+                            centroid_residues,
+                            rel_lo,
+                            rel_hi,
+                            some_cnt,
+                        ));
+                    cur_interval = Some((rel_i, rel_i, full_i, 1));
+                }
+            }
+        }
+    }
+    if let Some((rel_lo, rel_hi, _, some_cnt)) = cur_interval {
+        rescued_total = rescued_total.saturating_add(count_bridged_interval_gotoh_cols(
+            residue_map,
+            chain_residues,
+            centroid_residues,
+            rel_lo,
+            rel_hi,
+            some_cnt,
+        ));
+    }
+    (anchor_count.max(rescued_total), anchor_span)
 }
 
 pub(crate) struct FitnessScopeCandidate<'a> {

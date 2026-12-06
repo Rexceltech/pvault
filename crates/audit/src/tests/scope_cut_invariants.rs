@@ -660,3 +660,189 @@ fn test_internal_fitness_guards_core_deletion_and_zero_wire_violations() {
     let wire = serde_json::to_value(&ch).expect("serialize chain");
     assert!(wire.get("violations").is_none());
 }
+
+#[test]
+fn wave4b_req2_surface_3d_skipped_fail_honest_backstop_and_post_sp_cys() {
+    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
+    use crate::fasta_input::report_chain_has_verification_coverage;
+    use crate::{ChainPassedChecksDto, SkippedCheckDto};
+
+    // 1. Surface3dSkipped with >= 2 mature Cys and zero modeled 3D domains must return `false`
+    //    from `report_chain_has_verification_coverage` across Full, Standard, and Summary detail levels.
+    let mut ch = ChainViabilityDto::new_stub(
+        1,
+        None,
+        "tandem_hewl".to_owned(),
+        120,
+        ConstructPreFlightStatus::NoIssuesFound,
+    );
+    ch.cys_count = 8;
+    ch.matched_accession = Some("P00698".to_owned());
+    ch.neff = Some(50.0);
+    ch.homolog_count = 100;
+    ch.clade_verification = CladeVerificationState::QualifiedDeepClade;
+
+    let mut rep = ConstructAuditReportDto {
+        chains: vec![ch],
+        ..ConstructAuditReportDto::default()
+    };
+    rep.checks.skipped.push(SkippedCheckDto {
+        code: AuditSkippedCode::Surface3dSkipped,
+        chain_id: Some(1),
+        reason: "No qualifying 3D structural template".to_owned(),
+    });
+    rep.checks.chain_passed.push(ChainPassedChecksDto {
+        chain_id: 1,
+        codes: Vec::new(),
+    });
+    assert!(
+        !report_chain_has_verification_coverage(&rep, 1),
+        "Zero-3D SURFACE_3D_SKIPPED with cys_count>=2 and no Cysteine1dCountPass must fail closed to Unverified"
+    );
+    for detail in [AuditDetailLevel::Standard, AuditDetailLevel::Summary] {
+        let mut proj = rep.clone();
+        project_report_for_detail(&mut proj, detail, false);
+        assert!(
+            !report_chain_has_verification_coverage(&proj, 1),
+            "Fail-honest backstop must stay invariant under {detail:?}"
+        );
+    }
+
+    // 2. When Cysteine1dCountPass IS present (e.g. secreted precursor whose Cys lie inside the
+    //    cleaved SP so post_sp_cys_count <= 1), QualifiedDeepClade stays verified!
+    rep.checks.chain_passed[0]
+        .codes
+        .push(AuditPassCode::Cysteine1dCountPass);
+    assert!(
+        report_chain_has_verification_coverage(&rep, 1),
+        "Presence of Cysteine1dCountPass (<= 1 mature Cys) must preserve verified status"
+    );
+}
+
+#[test]
+fn wave4b_req5_template_coverage_bijection_and_empty_bounds() {
+    let mk_dom = |s0: usize, e0: usize| {
+        let len = e0 - s0;
+        let res = vec![Residue::A; len];
+        let p3d = make_synthetic_p3d_template(&res, StructureSource::WwPdb, vec![20; len], &[]);
+        make_projected_domain(s0, len, p3d, (0..len).map(Some).collect())
+    };
+
+    // N=1 tagged construct: 16-aa N-tag + 80-aa cargo (target_core_span = 17..=96), modeled 17..=96.
+    let mut m1 = ChainStructuralModel {
+        domains: vec![mk_dom(16, 96)],
+        surface_audit: Some(ChainSurfaceAuditDto {
+            template_coverage_pct: Some(83),
+            ..ChainSurfaceAuditDto::default()
+        }),
+        ..ChainStructuralModel::default()
+    };
+    let core = Some(cspan(17, 96));
+    m1.reconcile_surface_template_coverage_for_spans(96, core);
+    assert_eq!(
+        m1.surface_audit.as_ref().expect("sa").template_coverage_pct,
+        Some(100)
+    );
+    assert!(m1.compute_unmodeled_3d_spans(96, core).is_empty());
+    let sa_wire = serde_json::to_value(m1.surface_audit.as_ref().expect("sa")).expect("json");
+    assert!(sa_wire.get("cargo_template_coverage_pct").is_none());
+
+    // N=2 composite 3D with a 2-aa linker gap inside core: template_coverage_pct < 100 and non-empty unmodeled.
+    let mut m2 = ChainStructuralModel {
+        domains: vec![mk_dom(0, 48), mk_dom(50, 100)],
+        surface_audit: Some(ChainSurfaceAuditDto {
+            template_coverage_pct: Some(100),
+            ..ChainSurfaceAuditDto::default()
+        }),
+        ..ChainStructuralModel::default()
+    };
+    m2.reconcile_surface_template_coverage_for_spans(100, Some(cspan(1, 100)));
+    assert_eq!(
+        m2.surface_audit.as_ref().expect("sa").template_coverage_pct,
+        Some(98)
+    );
+    assert_eq!(
+        m2.compute_unmodeled_3d_spans(100, Some(cspan(1, 100))),
+        vec![cspan(49, 50)]
+    );
+
+    // Empty / out-of-bounds span sets template_coverage_pct = None unconditionally.
+    m2.reconcile_surface_template_coverage_for_spans(0, None);
+    assert_eq!(
+        m2.surface_audit.as_ref().expect("sa").template_coverage_pct,
+        None
+    );
+}
+
+#[test]
+fn wave4b_req5_gotoh_hole_rescue_preserves_sp_strip_monotonicity_and_blocks_45aa_inserts() {
+    use crate::chain_eval::resolve_mature_scored_span_and_count_with_centroid;
+    use pvault_core::types::CentroidCol0;
+
+    let parse = |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let sp = "MKALIVLGLVLLSVTVQG"; // 18 aa
+    let mature_core = "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL"; // 129 aa
+    let full = parse(&format!("{sp}{mature_core}"));
+    let centroid = full.clone();
+    // Simulate Swiss-cheese aligned_query_cols on a divergent UniRef30 cluster:
+    // SP has 15/18 anchors, mature has 66/129 anchors with <45-aa interior None gaps.
+    let mut cols: Vec<Option<CentroidCol0>> = vec![None; full.len()];
+    for (i, slot) in cols.iter_mut().enumerate().take(15) {
+        *slot = CentroidCol0::try_from_usize(i);
+    }
+    for (i, slot) in cols.iter_mut().enumerate().skip(18) {
+        if (i - 18) % 2 == 0 {
+            *slot = CentroidCol0::try_from_usize(i);
+        }
+    }
+    let full_map = DomainResidueMap::contiguous(0, full.len());
+    let (full_cnt, _) = resolve_mature_scored_span_and_count_with_centroid(
+        Some(&cols),
+        &full_map,
+        &full,
+        &centroid,
+        (0, full.len()),
+        full.len(),
+    );
+    let (mat_cnt, _) = resolve_mature_scored_span_and_count_with_centroid(
+        Some(&cols),
+        &full_map,
+        &full,
+        &centroid,
+        (18, full.len()),
+        full.len() - 18,
+    );
+    let full_cov = (full_cnt as f32) * 100.0 / (full.len() as f32);
+    let mat_cov = (mat_cnt as f32) * 100.0 / ((full.len() - 18) as f32);
+    assert!(
+        mat_cov >= 95.0 && mat_cov >= full_cov - 1.0,
+        "SP-strip coverage must rescue interior <45aa Swiss-cheese holes (full={full_cov:.1}%, mat={mat_cov:.1}%)"
+    );
+
+    // >= 45 aa unaligned internal insert must NOT be bridged by Gotoh rescue.
+    let insert_50 = vec![Residue::G; 50];
+    let mut chimeric = Vec::new();
+    chimeric.extend_from_slice(&full[18..78]); // 60 aa
+    chimeric.extend_from_slice(&insert_50); // 50 aa unrelated insert (None)
+    chimeric.extend_from_slice(&full[78..]); // 69 aa
+    let mut chim_cols: Vec<Option<CentroidCol0>> = vec![None; chimeric.len()];
+    for i in (0..60).step_by(2) {
+        chim_cols[i] = CentroidCol0::try_from_usize(18 + i);
+    }
+    for i in (110..chimeric.len()).step_by(2) {
+        chim_cols[i] = CentroidCol0::try_from_usize(18 + i - 50);
+    }
+    let chim_map = DomainResidueMap::contiguous(0, chimeric.len());
+    let (chim_cnt, _) = resolve_mature_scored_span_and_count_with_centroid(
+        Some(&chim_cols),
+        &chim_map,
+        &chimeric,
+        &centroid,
+        (0, chimeric.len()),
+        chimeric.len(),
+    );
+    assert!(
+        chim_cnt <= 129,
+        "50-aa unaligned internal insert must remain unbridged (got {chim_cnt} > 129)"
+    );
+}

@@ -265,16 +265,12 @@ pub struct ChainSurfaceAuditDto {
     )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<StructureSource>"))]
     pub template_source: Option<StructureSource>,
+    /// Integer percentage (`0..=100`) of post-cleavage target-core (`target_core_span`, or full
+    /// construct when untagged/uncleaved) residues covered by finite 3D template atoms across all
+    /// projected domains (`Some(100) <==> unmodeled_3d_spans.is_empty()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(max = 100)))]
     pub template_coverage_pct: Option<u8>,
-    /// Explicit modeled 3D template coverage percentage (`0..=100`) strictly intersected with the
-    /// stripped/mature cargo core (`target_core_span` / `mature_span`), populated only when the
-    /// construct carries terminal tags/leaders causing cargo coverage to differ from full-expressed
-    /// `template_coverage_pct` (`INV-W1-COVERAGE-FRAME-5`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schema", schemars(range(max = 100)))]
-    pub cargo_template_coverage_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projected_domains: Vec<ProjectedDomainTemplateDto>,
 }
@@ -1322,19 +1318,6 @@ pub(crate) struct ResolvedParentChain {
     /// `.p3d` full-length upgrade, records the vault slice coordinates so Stage 4 emits
     /// `PARENT_DOMAIN_SLICE_OFFSET` (immune to `replace_with_seeded_chains`).
     pub(crate) domain_slice_span: Option<pvault_core::types::CanonicalSpan1>,
-}
-
-impl ResolvedParentChain {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn cluster_id(&self) -> Option<ClusterId> {
-        match self.source {
-            ResolvedParentSource::VaultSequence { cluster_id, .. } => cluster_id,
-            ResolvedParentSource::P3dTemplate { .. } | ResolvedParentSource::RawSequence { .. } => {
-                None
-            }
-        }
-    }
 }
 
 /// Closed 1-byte classifier of the primary audit target supplied at Stage 0 ingress

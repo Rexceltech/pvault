@@ -1748,16 +1748,42 @@ fn compute_mpnn_ensemble_scale_guarded(
     ref_residues: &[Residue],
     ctx: &PreparedConditionedRef,
     raw_ddg_log_odds: &[[f32; 20]],
+    cal_span0: Option<(usize, usize)>,
 ) -> Option<MpnnEnsembleScale> {
-    let cal_ref_to_atom = build_guarded_calibration_ref_to_atom(
-        &ctx.ref_to_col,
-        &ctx.ref_to_atom,
-        &ctx.mutant_backbone_atom_mask,
-    );
+    let max_len = ref_residues
+        .len()
+        .min(ctx.ref_to_col.len())
+        .min(ctx.ref_to_atom.len());
+    let (cal_ref, cal_col, cal_atom) = match cal_span0.filter(|&(s, e)| s < e) {
+        Some((raw_s, raw_e)) => {
+            let s = raw_s.min(max_len);
+            let e = raw_e.min(max_len);
+            if s < e {
+                (
+                    &ref_residues[s..e],
+                    &ctx.ref_to_col[s..e],
+                    &ctx.ref_to_atom[s..e],
+                )
+            } else {
+                (
+                    ref_residues,
+                    ctx.ref_to_col.as_slice(),
+                    ctx.ref_to_atom.as_slice(),
+                )
+            }
+        }
+        None => (
+            ref_residues,
+            ctx.ref_to_col.as_slice(),
+            ctx.ref_to_atom.as_slice(),
+        ),
+    };
+    let cal_ref_to_atom =
+        build_guarded_calibration_ref_to_atom(cal_col, cal_atom, &ctx.mutant_backbone_atom_mask);
     MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
         table,
-        ref_residues,
-        ref_to_col: &ctx.ref_to_col,
+        ref_residues: cal_ref,
+        ref_to_col: cal_col,
         ref_to_mpnn_atom: cal_ref_to_atom.as_ref(),
         mpnn_ddg_nats: raw_ddg_log_odds,
         atom_reliability: Some(&ctx.atom_reliability),
@@ -1893,38 +1919,6 @@ fn is_exact_wt_msa_mpnn_scale_eligible(
 
     (mapped_positions as f32) / (total_aligned_positions as f32) >= MIN_MPNN_3D_COVERAGE_FRAC
         && welford.has_valid_msa_scale()
-}
-
-/// Composes the effective per-atom site-safety mask (`cofactor_blind_mask | mutant_backbone_mask`)
-/// and returns a shallow-cloned `Arc<MpnnTiedDdgOutput>` whose mutant-backbone rows are zeroed
-/// (`[0.0; 20]`, finite non-`NaN`) when `mutant_backbone_mask` is non-empty, without mutating
-/// `ChainMpnnCache`'s cached `Arc` (`INV-CORE-TEMPLATE-MUT-COMP-3`).
-pub(super) fn apply_mutant_backbone_guard_for_scoring(
-    mut cofactor_blind_mask: Vec<bool>,
-    mutant_backbone_mask: &[bool],
-    raw_ddg_out: &Arc<MpnnTiedDdgOutput>,
-) -> (Vec<bool>, Arc<MpnnTiedDdgOutput>) {
-    if mutant_backbone_mask.is_empty() {
-        return (cofactor_blind_mask, Arc::clone(raw_ddg_out));
-    }
-    if cofactor_blind_mask.len() < mutant_backbone_mask.len() {
-        cofactor_blind_mask.resize(mutant_backbone_mask.len(), false);
-    }
-    let mut ddg_log_odds = raw_ddg_out.ddg_log_odds.clone();
-    for (a_idx, &is_mut) in mutant_backbone_mask.iter().enumerate() {
-        if is_mut {
-            cofactor_blind_mask[a_idx] = true;
-            if let Some(row) = ddg_log_odds.get_mut(a_idx) {
-                *row = [0.0; 20];
-            }
-        }
-    }
-    let masked_ddg = Arc::new(MpnnTiedDdgOutput {
-        log_probs: raw_ddg_out.log_probs.clone(),
-        ddg_log_odds,
-        wt_tokens: raw_ddg_out.wt_tokens.clone(),
-    });
-    (cofactor_blind_mask, masked_ddg)
 }
 
 /// Shared conditioned reference MPNN + reliability context produced by
@@ -2098,12 +2092,8 @@ pub(super) fn try_apply_msa_plus_mpnn_single_fitness(
         inp.ref_residues,
         &ctx,
         &ddg_out.ddg_log_odds,
+        None,
     )?;
-    let (site_safety_mask, scoring_ddg) = apply_mutant_backbone_guard_for_scoring(
-        cofactor_blind_mask,
-        &ctx.mutant_backbone_atom_mask,
-        ddg_out,
-    );
     Some(apply_msa_plus_mpnn_to_construct_fitness(
         &MsaMpnnConstructInput {
             table: inp.table,
@@ -2113,11 +2103,13 @@ pub(super) fn try_apply_msa_plus_mpnn_single_fitness(
             ref_residues: inp.ref_residues,
             ref_to_col: &ctx.ref_to_col,
             ref_to_mpnn_atom: &ctx.ref_to_atom,
-            mpnn_ddg_nats: &scoring_ddg.ddg_log_odds,
+            mpnn_ddg_nats: &ddg_out.ddg_log_odds,
             atom_reliability: Some(&ctx.atom_reliability),
             site_safety: EpistasisSiteSafetyContext {
-                cofactor_blind_mpnn_atom_mask: (!site_safety_mask.is_empty())
-                    .then_some(&site_safety_mask),
+                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+                    .then_some(&cofactor_blind_mask),
+                template_mismatch_mpnn_atom_mask: (!ctx.mutant_backbone_atom_mask.is_empty())
+                    .then_some(&ctx.mutant_backbone_atom_mask),
                 redox_regime: CompartmentRedoxRegime::ReducingCytosol,
             },
         },
@@ -2431,16 +2423,11 @@ fn eval_mpnn_3d_only_prepared(
         spec.ref_residues,
         spec.ref_to_atom,
     );
-    let (site_safety_mask, scoring_ddg) = apply_mutant_backbone_guard_for_scoring(
-        cofactor_blind_mask,
-        &mutant_backbone_mask,
-        &eval.ddg,
-    );
     Some(evaluate_mpnn_3d_only_construct_with_options(
         spec.query_residues,
         spec.ref_residues,
         spec.ref_to_atom,
-        &scoring_ddg.ddg_log_odds,
+        &eval.ddg.ddg_log_odds,
         Mpnn3dOnlyOptions {
             buried_core_atom_mask: (!buried_core_mask.is_empty()).then_some(&buried_core_mask),
             parent_folded_core_span: None,
@@ -2455,8 +2442,10 @@ fn eval_mpnn_3d_only_prepared(
             site_track: None,
             expressed_parent_residues: None,
             site_safety: EpistasisSiteSafetyContext {
-                cofactor_blind_mpnn_atom_mask: (!site_safety_mask.is_empty())
-                    .then_some(&site_safety_mask),
+                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+                    .then_some(&cofactor_blind_mask),
+                template_mismatch_mpnn_atom_mask: (!mutant_backbone_mask.is_empty())
+                    .then_some(&mutant_backbone_mask),
                 redox_regime: CompartmentRedoxRegime::ReducingCytosol,
             },
             ..Mpnn3dOnlyOptions::default()
@@ -2564,7 +2553,9 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
     // Single-pass Gotoh alignment over `(slice.mature_sub, slice.parent_sub)` producing both
     // modeled-mutation presence and 3D-modeled span/column counts (`INV-1`, `INV-3`).
     let aln_stats = analyze_modeled_3d_parent_alignment(&slice, inp.mature_start_offset0);
-    if res.summary.mutated_positions > 0 && !aln_stats.has_modeled_mutation {
+    if res.summary.mutated_positions > 0
+        && (!aln_stats.has_modeled_mutation || res.summary.mpnn_3d_delta_e.is_none())
+    {
         return None;
     }
     let mut summary = res.summary;
@@ -2815,6 +2806,7 @@ pub(super) struct PreparedBatchMpnnBundle {
     pub(crate) atom_reliability: Vec<SiteFusionReliability>,
     pub(crate) indel_3d_sites: Vec<Indel3dAtomSite>,
     pub(crate) cofactor_blind_atom_mask: Vec<bool>,
+    pub(crate) template_mismatch_atom_mask: Vec<bool>,
     pub(crate) mpnn_model: &'static str,
 }
 
@@ -2831,6 +2823,8 @@ impl PreparedBatchMpnnBundle {
             site_safety: EpistasisSiteSafetyContext {
                 cofactor_blind_mpnn_atom_mask: (!self.cofactor_blind_atom_mask.is_empty())
                     .then_some(&self.cofactor_blind_atom_mask),
+                template_mismatch_mpnn_atom_mask: (!self.template_mismatch_atom_mask.is_empty())
+                    .then_some(&self.template_mismatch_atom_mask),
                 redox_regime: CompartmentRedoxRegime::ReducingCytosol,
             },
         }
@@ -2847,10 +2841,12 @@ impl PreparedBatchMpnnBundle {
 }
 
 /// Prepares scale-equalized `MsaPlusMpnn3d` batch/DMS context conditioned on `ref_residues`
-/// (`Q_overlaid`, or `table.centroid_residues` when cluster-only).
+/// (`Q_overlaid`, or `table.centroid_residues` when cluster-only), calibrating `MpnnEnsembleScale`
+/// strictly over `cal_span0` (post-cleavage target core when supplied) for Stage-2 parity.
 pub(super) fn prepare_batch_mpnn_bundle(
     table: &HoistedClusterEpistasisTable,
     ref_residues: &[Residue],
+    cal_span0: Option<(usize, usize)>,
     p3d: &PrecomputedCluster3d,
     mpnn_models: &MpnnModelSet,
     cache: &mut ChainMpnnCache,
@@ -2864,16 +2860,16 @@ pub(super) fn prepare_batch_mpnn_bundle(
         cache,
     )?;
     let ddg_out = ctx.ddg_out.as_ref()?;
-    let scale =
-        compute_mpnn_ensemble_scale_guarded(table, ref_residues, &ctx, &ddg_out.ddg_log_odds)?;
+    let scale = compute_mpnn_ensemble_scale_guarded(
+        table,
+        ref_residues,
+        &ctx,
+        &ddg_out.ddg_log_odds,
+        cal_span0,
+    )?;
     let indel_3d_sites =
         cache.finalize_indel_3d_sites(p3d, &ctx.atom_reliability, Some(&ddg_out.ddg_log_odds));
     let cofactor_blind_atom_mask = cache.cofactor_blind_atom_mask(p3d);
-    let (cofactor_blind_atom_mask, scoring_ddg_out) = apply_mutant_backbone_guard_for_scoring(
-        cofactor_blind_atom_mask,
-        &ctx.mutant_backbone_atom_mask,
-        ddg_out,
-    );
     let col_to_mpnn_atom = project_col_to_atom(
         table.centroid_residues.len(),
         &ctx.ref_to_col,
@@ -2883,10 +2879,11 @@ pub(super) fn prepare_batch_mpnn_bundle(
         scale,
         col_to_mpnn_atom,
         ref_to_mpnn_atom: ctx.ref_to_atom,
-        ddg_out: scoring_ddg_out,
+        ddg_out: Arc::clone(ddg_out),
         atom_reliability: ctx.atom_reliability,
         indel_3d_sites,
         cofactor_blind_atom_mask,
+        template_mismatch_atom_mask: ctx.mutant_backbone_atom_mask,
         mpnn_model: ctx.mpnn_model,
     })
 }

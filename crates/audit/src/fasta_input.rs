@@ -2088,7 +2088,7 @@ pub(crate) fn report_chain_has_verification_coverage(
     report: &ConstructAuditReportDto,
     chain_id: u32,
 ) -> bool {
-    use crate::diagnostics::AuditPassCode;
+    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
     let Some(resolved) = report.resolve_chain(chain_id) else {
         return false;
     };
@@ -2099,6 +2099,16 @@ pub(crate) fn report_chain_has_verification_coverage(
             .chain_passed_has(resolved.chain_id, AuditPassCode::Surface3dAndCysPass);
     if has_3d {
         return true;
+    }
+    let skipped_3d_on_cys_rich = resolved.cys_count >= 2
+        && !report
+            .checks
+            .chain_passed_has(resolved.chain_id, AuditPassCode::Cysteine1dCountPass)
+        && report.checks.skipped.iter().any(|s| {
+            s.code == AuditSkippedCode::Surface3dSkipped && s.chain_id == Some(resolved.chain_id)
+        });
+    if skipped_3d_on_cys_rich {
+        return false;
     }
     resolved.has_verification_coverage()
 }

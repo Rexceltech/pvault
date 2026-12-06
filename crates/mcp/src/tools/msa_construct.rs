@@ -806,6 +806,11 @@ impl<S: VaultStorage> McpServer<S> {
         hint: &str,
     ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
         let params = spec.params;
+        let has_parent = params
+            .parent
+            .as_deref()
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
+            .is_some_and(|s| !s.is_empty());
         let is_explicit_multi_vault_group =
             !Self::is_default_vault_request(params.vault.as_deref())
                 && self
@@ -823,14 +828,14 @@ impl<S: VaultStorage> McpServer<S> {
                     return Ok(ResolvedEvaluateTarget {
                         vault_name,
                         svc,
-                        cluster_pin: if spec.has_suite_req {
+                        cluster_pin: if spec.has_suite_req && !has_parent {
                             pvault_audit::ClusterPin::AutoSeededForSuite(cid)
                         } else {
                             pvault_audit::ClusterPin::None
                         },
                     });
                 }
-                Err(err) if spec.has_suite_req && spec.fasta_or_seq.is_empty() => {
+                Err(err) if spec.has_suite_req && spec.fasta_or_seq.is_empty() && !has_parent => {
                     return Err(err);
                 }
                 Err(_) => {}
@@ -895,6 +900,7 @@ impl<S: VaultStorage> McpServer<S> {
         &self,
         spec: &EvaluateTargetSpec<'_>,
         raw_parent: &str,
+        fallback_seq_hint: Option<&str>,
     ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
         let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw_parent);
         let is_single_token = !trimmed.starts_with('>')
@@ -924,6 +930,9 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(parent_seq_hint) = extract_parent_seq_hint(trimmed) {
             return self.resolve_seq_hint_evaluate_target(spec, &parent_seq_hint);
         }
+        if let Some(hint) = fallback_seq_hint {
+            return self.resolve_seq_hint_evaluate_target(spec, hint);
+        }
         let (vault_name, svc) =
             self.resolve_smart_primary_vault(spec.params.vault.as_deref(), None, None)?;
         Ok(ResolvedEvaluateTarget {
@@ -942,16 +951,19 @@ impl<S: VaultStorage> McpServer<S> {
             ExplicitFamily(&'a str),
             Multichain,
             SequenceHint(&'a str),
-            ParentOnly(&'a str),
+            Parent {
+                raw_parent: &'a str,
+                fallback_seq_hint: Option<&'a str>,
+            },
         }
 
         let params = spec.params;
         let clean_batch_seed = extract_clean_first_batch_seq(params.construct_seqs.as_deref())?;
-        let seq_hint = spec
+        let explicit_seq_hint = spec
             .translated_seq_hint
             .as_deref()
-            .or_else(|| (!spec.fasta_or_seq.is_empty()).then_some(spec.fasta_or_seq))
-            .or(clean_batch_seed.as_deref());
+            .or_else(|| (!spec.fasta_or_seq.is_empty()).then_some(spec.fasta_or_seq));
+        let seq_hint = explicit_seq_hint.or(clean_batch_seed.as_deref());
         let parent_trimmed = params
             .parent
             .as_deref()
@@ -973,9 +985,12 @@ impl<S: VaultStorage> McpServer<S> {
             AuditRequestSelector::Auto if spec.chain_count >= 2 => {
                 EvaluateConstructTarget::Multichain
             }
-            AuditRequestSelector::Auto => match (seq_hint, parent_trimmed) {
-                (Some(hint), _) => EvaluateConstructTarget::SequenceHint(hint),
-                (None, Some(raw_parent)) => EvaluateConstructTarget::ParentOnly(raw_parent),
+            AuditRequestSelector::Auto => match (parent_trimmed, seq_hint) {
+                (Some(raw_parent), fallback_seq_hint) => EvaluateConstructTarget::Parent {
+                    raw_parent,
+                    fallback_seq_hint,
+                },
+                (None, Some(hint)) => EvaluateConstructTarget::SequenceHint(hint),
                 (None, None) => anyhow::bail!(
                     "Must provide sequence, cluster, construct_seqs, or parent (standalone WT audit or with mutations/scan_mutagenesis_span)"
                 ),
@@ -1001,9 +1016,10 @@ impl<S: VaultStorage> McpServer<S> {
             EvaluateConstructTarget::SequenceHint(hint) => {
                 self.resolve_seq_hint_evaluate_target(spec, hint)
             }
-            EvaluateConstructTarget::ParentOnly(raw_parent) => {
-                self.resolve_parent_evaluate_target(spec, raw_parent)
-            }
+            EvaluateConstructTarget::Parent {
+                raw_parent,
+                fallback_seq_hint,
+            } => self.resolve_parent_evaluate_target(spec, raw_parent, fallback_seq_hint),
         }
     }
 }

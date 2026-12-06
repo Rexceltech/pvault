@@ -2,7 +2,7 @@
 //! 1. Disulfide Redox & Mass/A280/`met1_excised` SSOT (`ResolvedDisulfideState`, zero `DefaultByIntent`).
 //! 2. Non-chimeric `.p3d` lookup/alias/federated/parent resolution & `pfam_a` domain-slice canonical upgrade / Stage-4 offset.
 //! 3. Fail-closed `parent=` parsing (`>= 25 aa` canonical 20-AA only) + `AMBIGUOUS_RESIDUE_DETECTED` with `*`/`O`.
-//! 4. `RawToExpressedCoordMap` zero `-1` drift / `**` / `> 65,535` gaps / truncation clamping, zero `@n_glycosylation` in `liability_motifs`, and tagged `template_coverage_pct` vs `cargo_template_coverage_pct`.
+//! 4. `RawToExpressedCoordMap` zero `-1` drift / `**` / `> 65,535` gaps / truncation clamping, zero `@n_glycosylation` in `liability_motifs`, and post-cleavage cargo-standardized `template_coverage_pct`.
 //! 5. Compartment-neutral `EXPOSED_FREE_CYSTEINE_3D` and secreted C-term tag linker Furin end-to-end.
 
 use super::common::{
@@ -542,12 +542,14 @@ fn wave1_req4_zero_nglyc_in_liability_motifs_and_tagged_cargo_coverage_framing()
             .any(|m| m.contains("@n_glycosylation"))
     );
     let sa = ch.surface_audit.as_ref().expect("surface_audit");
-    let exp_cov = sa.template_coverage_pct.expect("expressed coverage");
-    let cargo_cov = sa.cargo_template_coverage_pct.expect("cargo coverage");
-    assert!(
-        cargo_cov > exp_cov && cargo_cov >= 95,
-        "exp={exp_cov} cargo={cargo_cov}"
+    let cargo_cov = sa
+        .template_coverage_pct
+        .expect("cargo-standardized coverage");
+    assert_eq!(
+        cargo_cov, 100,
+        "His6-TEV-cargo should report 100% post-cleavage cargo coverage"
     );
+    assert!(ch.unmodeled_3d_spans.is_empty());
 
     let mbp = concat!(
         "MKIEEGKLVIWINGDKGYNGLAEVGKKFEKDTGIKVTVEHPDKLEEKFPQVAATGDGPDIIFWAHDRFGGYAQSGLLAEIT",
@@ -566,11 +568,18 @@ fn wave1_req4_zero_nglyc_in_liability_motifs_and_tagged_cargo_coverage_framing()
         assert_coherent(label, &rep_fus);
         let ch_f = &rep_fus.chains[0];
         let sa_f = ch_f.surface_audit.as_ref().expect("fusion surface_audit");
-        let exp_f = sa_f.template_coverage_pct.expect("fusion expressed cov");
-        let cargo_f = sa_f.cargo_template_coverage_pct.expect("fusion cargo cov");
+        let cargo_f = sa_f
+            .template_coverage_pct
+            .expect("fusion post-cleavage cargo cov");
         assert!(
-            exp_f < 40 && cargo_f >= 95,
-            "{label}: exp={exp_f} cargo={cargo_f}"
+            cargo_f >= 95,
+            "{label}: expected >= 95% post-cleavage cargo coverage, got {cargo_f}"
+        );
+        assert_eq!(
+            cargo_f == 100,
+            ch_f.unmodeled_3d_spans.is_empty(),
+            "{label}: template_coverage_pct==100 ({cargo_f}) must biject with unmodeled_3d_spans={:?}",
+            ch_f.unmodeled_3d_spans
         );
         let cp_f = ch_f.cleavage_profile.as_ref().expect("fusion cleavage");
         let em_f = ch_f.exact_mass.as_ref().expect("fusion exact_mass");

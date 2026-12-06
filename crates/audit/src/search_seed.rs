@@ -902,7 +902,6 @@ fn seed_empty_chains_from_parent(
     raw_parents: &[ResolvedParentChain],
     has_suite_req: bool,
     has_candidate_seqs: bool,
-    cluster_pin: &mut ClusterPin,
     parsed: &mut TolerantParsedChains,
 ) -> anyhow::Result<bool> {
     if has_suite_req {
@@ -913,11 +912,9 @@ fn seed_empty_chains_from_parent(
             );
         }
         let p0 = &raw_parents[0];
-        if !cluster_pin.is_pinned()
-            && let Some(cid) = p0.cluster_id()
-        {
-            *cluster_pin = ClusterPin::AutoSeededForSuite(cid);
-        }
+        // Do NOT auto-pin `ClusterPin::AutoSeededForSuite` from `p0.cluster_id()` (`INV-7`):
+        // standalone `parent=` and `parent= + mutations/construct_seqs/dms_span` must execute
+        // the exact same Stage 1 cluster search, RW-14 promotion, and Stage 3 template admission.
         parsed.replace_with_seeded_chain(ParsedFastaChain {
             chain_id: 0,
             header: p0.label.clone(),
@@ -1178,7 +1175,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 spec.raw_parents,
                 has_suite_req,
                 query.candidate_seqs.is_some(),
-                cluster_pin,
                 parsed,
             )?
         {

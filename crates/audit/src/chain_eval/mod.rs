@@ -47,7 +47,8 @@ pub(crate) use self::domain_cover::{
     detect_synthetic_initiator_m1_vs_ref, initial_potts_solve_policy,
     initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
     partition_parent_mutations_by_scored_span, pre_reduce_multidomain_cluster_plans,
-    resolve_fitness_scope, resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
+    resolve_fitness_scope, resolve_mature_scored_span_and_count_with_centroid,
+    resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
     strip_micro_islands_fixed_point,
 };
 pub(crate) use self::domain_cover::{
@@ -558,6 +559,7 @@ impl BatchParentAnchorOrigin {
 pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) batch_ref: Option<&'a [Residue]>,
     pub(crate) expressed_batch_ref: Option<&'a [Residue]>,
+    pub(crate) batch_ref_cal_span0: Option<(usize, usize)>,
     pub(crate) dms_frame: Option<DmsConstructFrame<'a>>,
     pub(crate) parent_folded_core_cargo_span: Option<(usize, usize)>,
     pub(crate) site_track: Option<&'a PerResidue3dSiteTrack>,
@@ -2665,6 +2667,18 @@ fn evaluate_optional_hoisted_batch(
     Ok((Some(meta), Some(entries)))
 }
 
+fn batch_should_route_to_mpnn_3d_only(
+    hoisted: Option<&HoistedClusterEpistasisTable>,
+    primary_chain: Option<&ChainViabilityDto>,
+) -> bool {
+    let msa_unavailable = hoisted.is_none_or(|h| h.sampled_rows < 2);
+    let primary_routed_mpnn_only = primary_chain
+        .and_then(|c| c.construct_fitness.as_ref())
+        .and_then(|f| f.fitness_source)
+        == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
+    msa_unavailable || primary_routed_mpnn_only
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn evaluate_optional_batch_and_dms_with_cofactor_locks(
         residues: BatchDmsResidues<'_>,
@@ -2693,7 +2707,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .clamp(1, usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
         let sampled_rows = hoisted.map_or(0, |h| h.sampled_rows);
-        let Some(h_table) = hoisted.filter(|h| h.sampled_rows >= 2) else {
+        let Some(h_table) =
+            hoisted.filter(|_| !batch_should_route_to_mpnn_3d_only(hoisted, primary_chain))
+        else {
             // Mode 2 (`Mpnn3dOnly`): score orphan / shallow-clade batch & DMS via ProteinMPNN
             // whenever a `.p3d` template (`<= 2_048 aa`) and `ProteinMPNN` weights are available.
             if let Some(outcome) = try_evaluate_orphan_mpnn_3d_batch_and_dms(
@@ -2720,8 +2736,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
         };
 
-        let (mpnn_bundle, geom_only_indel_3d) =
-            prepare_batch_mpnn_and_indel_3d_bundles(h_table, residues.batch_ref, &mut mpnn);
+        let (mpnn_bundle, geom_only_indel_3d) = prepare_batch_mpnn_and_indel_3d_bundles(
+            h_table,
+            residues.batch_ref,
+            residues.batch_ref_cal_span0,
+            &mut mpnn,
+        );
         let mpnn_ctx = mpnn_bundle
             .as_ref()
             .map(mpnn::PreparedBatchMpnnBundle::as_batch_context);
@@ -2876,6 +2896,7 @@ fn build_explicit_pin_mismatch_batch_dms_outcome(
 fn prepare_batch_mpnn_and_indel_3d_bundles(
     h_table: &HoistedClusterEpistasisTable,
     batch_ref: Option<&[Residue]>,
+    batch_ref_cal_span0: Option<(usize, usize)>,
     mpnn: &mut BatchDmsMpnnInput<'_>,
 ) -> (
     Option<mpnn::PreparedBatchMpnnBundle>,
@@ -2883,15 +2904,20 @@ fn prepare_batch_mpnn_and_indel_3d_bundles(
 ) {
     // Mode 1 (`MsaPlusMpnn3d`): condition ProteinMPNN once on `Q_overlaid` (falling back to
     // centroid when no explicit primary sequence was supplied) and share across batch + DMS.
+    let has_explicit_batch_ref = batch_ref.is_some_and(|r| !r.is_empty());
     let batch_ref_seq = batch_ref
         .filter(|r| !r.is_empty())
         .unwrap_or(&h_table.centroid_residues);
+    let cal_span0 = has_explicit_batch_ref
+        .then_some(batch_ref_cal_span0)
+        .flatten();
     let mpnn_bundle = mpnn.models.and_then(|models| {
         let handoff = mpnn.handoff.as_mut()?;
         let p3d = handoff.primary_3d.as_deref()?;
         mpnn::prepare_batch_mpnn_bundle(
             h_table,
             batch_ref_seq,
+            cal_span0,
             p3d,
             models,
             &mut handoff.mpnn_cache,
@@ -2962,19 +2988,23 @@ fn build_batch_eval_options<'a>(
     }
 }
 
+#[derive(Copy, Clone)]
+struct OrphanMpnnBatchInputs<'a> {
+    buried_mask: &'a [bool],
+    indel_3d_sites: &'a [pvault_core::epistasis::Indel3dAtomSite],
+    atom_reliability: &'a [pvault_core::epistasis::SiteFusionReliability],
+    cofactor_blind_mask: &'a [bool],
+    template_mismatch_mask: &'a [bool],
+    mpnn_model: &'static str,
+}
+
 fn eval_orphan_mpnn_batch_leaderboard(
     query: &ConstructAuditQuery<'_>,
     residues: BatchDmsResidues<'_>,
     ref_residues: &[Residue],
     ref_to_atom: &[Option<usize>],
     ddg_log_odds: &[[f32; 20]],
-    (buried_mask, indel_3d_sites, atom_reliability, cofactor_blind_mask, mpnn_model): (
-        &[bool],
-        &[pvault_core::epistasis::Indel3dAtomSite],
-        &[pvault_core::epistasis::SiteFusionReliability],
-        &[bool],
-        &'static str,
-    ),
+    inputs: OrphanMpnnBatchInputs<'_>,
 ) -> anyhow::Result<(
     Option<BatchLeaderboardMeta>,
     Option<Vec<ConstructBatchRankEntry>>,
@@ -2994,23 +3024,25 @@ fn eval_orphan_mpnn_batch_leaderboard(
         ddg_log_odds,
         seqs,
         pvault_core::epistasis::Mpnn3dOnlyOptions {
-            buried_core_atom_mask: (!buried_mask.is_empty()).then_some(buried_mask),
+            buried_core_atom_mask: (!inputs.buried_mask.is_empty()).then_some(inputs.buried_mask),
             parent_folded_core_span: mpnn_core_span,
-            indel_3d_sites: Some(indel_3d_sites),
-            atom_reliability: Some(atom_reliability),
-            model_label: Some(mpnn_model),
+            indel_3d_sites: Some(inputs.indel_3d_sites),
+            atom_reliability: Some(inputs.atom_reliability),
+            model_label: Some(inputs.mpnn_model),
             site_track: residues.site_track,
             expressed_parent_residues: residues.expressed_batch_ref,
             invalid_entry_indices: residues.invalid_entry_indices,
             site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext {
-                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
-                    .then_some(cofactor_blind_mask),
+                cofactor_blind_mpnn_atom_mask: (!inputs.cofactor_blind_mask.is_empty())
+                    .then_some(inputs.cofactor_blind_mask),
+                template_mismatch_mpnn_atom_mask: (!inputs.template_mismatch_mask.is_empty())
+                    .then_some(inputs.template_mismatch_mask),
                 redox_regime: pvault_core::epistasis::CompartmentRedoxRegime::ReducingCytosol,
             },
             explicit_edits: residues.explicit_edits,
         },
     )?;
-    res.meta.mpnn_model = Some(mpnn_model.to_owned());
+    res.meta.mpnn_model = Some(inputs.mpnn_model.to_owned());
     Ok((Some(res.meta), Some(res.entries)))
 }
 
@@ -3075,29 +3107,28 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     );
     let buried_mask = handoff.mpnn_cache.buried_core_atom_mask(p3d);
     let cofactor_blind_mask = handoff.mpnn_cache.cofactor_blind_atom_mask(p3d);
-    let (cofactor_blind_mask, scoring_ddg_out) = mpnn::apply_mutant_backbone_guard_for_scoring(
-        cofactor_blind_mask,
-        &ctx.mutant_backbone_atom_mask,
-        &ddg_out,
-    );
+    let template_mismatch_mask = ctx.mutant_backbone_atom_mask;
     let (batch_leaderboard_meta, batch_leaderboard) = eval_orphan_mpnn_batch_leaderboard(
         query,
         residues,
         ref_residues,
         &ref_to_atom,
-        &scoring_ddg_out.ddg_log_odds,
-        (
-            &buried_mask,
-            &indel_3d_sites,
-            &atom_reliability,
-            &cofactor_blind_mask,
+        &ddg_out.ddg_log_odds,
+        OrphanMpnnBatchInputs {
+            buried_mask: &buried_mask,
+            indel_3d_sites: &indel_3d_sites,
+            atom_reliability: &atom_reliability,
+            cofactor_blind_mask: &cofactor_blind_mask,
+            template_mismatch_mask: &template_mismatch_mask,
             mpnn_model,
-        ),
+        },
     )?;
     let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
     let site_safety = pvault_core::epistasis::EpistasisSiteSafetyContext {
         cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
             .then_some(&cofactor_blind_mask),
+        template_mismatch_mpnn_atom_mask: (!template_mismatch_mask.is_empty())
+            .then_some(&template_mismatch_mask),
         redox_regime,
     };
     let (dms_window, diag_outcomes) =
@@ -3106,7 +3137,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
                 residues.dms_frame,
                 span,
                 (p3d, ref_residues),
-                (&ref_to_atom, &scoring_ddg_out.ddg_log_odds),
+                (&ref_to_atom, &ddg_out.ddg_log_odds),
                 dms_top_k,
                 cargo_cofactor_pocket_mask,
                 site_safety,

@@ -755,7 +755,6 @@ impl<F> AtomConstructProjection<F> {
             template_accession: None,
             template_source: None,
             template_coverage_pct,
-            cargo_template_coverage_pct: None,
             projected_domains: Vec::new(),
         }
     }

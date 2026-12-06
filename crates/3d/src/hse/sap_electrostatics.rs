@@ -177,10 +177,9 @@ fn classify_sap_globular_statuses(
     let mut any_packed = false;
 
     for i in 0..len {
-        let is_included = input.includes_atom(i);
-        let is_topo_excluded = !is_included || is_mask_set(input.topology_exclude_mask, i);
+        let is_surface_excluded = input.is_surface_excluded_atom(i);
         let is_interface = is_mask_set(input.quaternary_interface_mask, i);
-        let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
+        let is_dipole_excluded = is_surface_excluded || is_mask_set(input.dipole_exclude_mask, i);
         if is_dipole_excluded
             || is_interface
             || !input

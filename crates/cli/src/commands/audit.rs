@@ -884,9 +884,12 @@ fn append_batch_and_dms_audit_text(
             };
             let fmt_opt =
                 |v: Option<f32>| v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:+.3}"));
-            let mpnn_clause = row
-                .mpnn_3d_delta_e
-                .map_or_else(String::new, |v| format!(", mpnn_3d={v:+.3}"));
+            let mpnn_clause = match (row.mpnn_3d_delta_e, row.mpnn_3d_status) {
+                (Some(v), Some(st)) => format!(", mpnn_3d={v:+.3} ({})", st.as_str()),
+                (Some(v), None) => format!(", mpnn_3d={v:+.3}"),
+                (None, Some(st)) => format!(", mpnn_3d=n/a ({})", st.as_str()),
+                (None, None) => String::new(),
+            };
             let mass_clause = row
                 .delta_mass_da
                 .map_or_else(String::new, |dm| format!(", dMW={dm:+.4} Da"));

@@ -391,8 +391,8 @@ fn update_max_sap_center(
     sap_val: f32,
     max_sap_8a: &mut f32,
 ) {
-    let excluded = is_mask_set(input.quaternary_interface_mask, idx)
-        || is_mask_set(input.topology_exclude_mask, idx);
+    let excluded =
+        is_mask_set(input.quaternary_interface_mask, idx) || input.is_surface_excluded_atom(idx);
     if excluded || up > SURFACE_LIABILITY_HSE_UP_MAX {
         return;
     }
@@ -821,13 +821,13 @@ pub fn find_3d_third_metal_ligand_near_hx3h_masked(
     atoms: &[BackboneResidueAtoms],
     residues: &[Residue],
     start_idx: usize,
-    topology_exclude_mask: Option<&[bool]>,
+    excised_atom_mask: Option<&[bool]>,
 ) -> Option<usize> {
     find_3d_third_metal_ligand_near_hx3h_with_gaps(
         atoms,
         residues,
         start_idx,
-        topology_exclude_mask,
+        excised_atom_mask,
         &[],
     )
 }
@@ -838,15 +838,15 @@ pub fn find_3d_third_metal_ligand_near_hx3h_with_gaps(
     atoms: &[BackboneResidueAtoms],
     residues: &[Residue],
     start_idx: usize,
-    topology_exclude_mask: Option<&[bool]>,
+    excised_atom_mask: Option<&[bool]>,
     gap_runs: &[PolymerGapRun],
 ) -> Option<usize> {
     let n = atoms.len().min(residues.len());
     let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
     let gap_runs = canon_gaps.as_ref();
     if start_idx + 4 >= n
-        || is_mask_set(topology_exclude_mask, start_idx)
-        || is_mask_set(topology_exclude_mask, start_idx + 4)
+        || is_mask_set(excised_atom_mask, start_idx)
+        || is_mask_set(excised_atom_mask, start_idx + 4)
         || !is_alpha_helical_i_i4_segment_canonical(&atoms[..n], start_idx, gap_runs)
     {
         return None;
@@ -862,7 +862,7 @@ pub fn find_3d_third_metal_ligand_near_hx3h_with_gaps(
     for (k, &res) in residues.iter().take(n).enumerate() {
         let sep0 = polymer_sep_slice(gap_runs, k.min(start_idx), k.max(start_idx));
         let sep4 = polymer_sep_slice(gap_runs, k.min(start_idx + 4), k.max(start_idx + 4));
-        if is_mask_set(topology_exclude_mask, k) || sep0 < 6 || sep4 < 6 {
+        if is_mask_set(excised_atom_mask, k) || sep0 < 6 || sep4 < 6 {
             continue;
         }
         if !matches!(res, Residue::C | Residue::H | Residue::D | Residue::E) {

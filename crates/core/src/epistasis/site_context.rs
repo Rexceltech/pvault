@@ -235,6 +235,11 @@ pub enum BatchMpnn3dStatus {
     /// backbone gap (e.g., GFP-family `[STG]YG` triad cyclized into `HETATM CRO`), where rigid
     /// canonical-residue 3D scoring cannot model covalent chemistry.
     CovalentPtmGap = 2,
+    /// At least one mutated site maps onto a modeled 3D template atom whose native crystal/PDB
+    /// residue differs from the wild-type parent residue (`template_aa != wt_parent_aa`, e.g.,
+    /// engineered `4KAG_A` `F64L` or `2KQP_A` `H34D/P52K/K53P`), so 3D `ProteinMPNN` abstained
+    /// cleanly at that site while keeping evolutionary MSA scoring intact.
+    TemplateMismatchAbstained = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<BatchMpnn3dStatus>() == 1);
@@ -248,6 +253,7 @@ impl BatchMpnn3dStatus {
         match self {
             Self::UnmodeledBackboneGap => "unmodeled_backbone_gap",
             Self::CovalentPtmGap => "covalent_ptm_gap",
+            Self::TemplateMismatchAbstained => "template_mismatch_abstained",
         }
     }
 }

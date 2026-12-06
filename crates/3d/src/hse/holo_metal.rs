@@ -596,7 +596,7 @@ pub(super) fn apply_motif_metal_ligand_mask(
     for i in 0..len.min(mask.len()) {
         if !mask[i]
             || !input.includes_atom(i)
-            || is_mask_set(input.topology_exclude_mask, i)
+            || is_mask_set(input.excised_atom_mask, i)
             || !is_propagatable_metal_donor_residue(seq[i])
             || per_residue_state[i].is_some()
         {

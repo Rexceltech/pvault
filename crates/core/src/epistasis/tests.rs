@@ -6763,6 +6763,7 @@ fn tier1_oxidizing_dms_redox_cys_warning_and_metal_site_token() {
     blind_mask[6] = true;
     let safety = EpistasisSiteSafetyContext {
         cofactor_blind_mpnn_atom_mask: Some(&blind_mask),
+        template_mismatch_mpnn_atom_mask: None,
         redox_regime: CompartmentRedoxRegime::OxidizingDisulfide,
     };
 
@@ -7717,4 +7718,261 @@ fn issue_2_1_evaluate_construct_batch_tem1_c75a_disulfide_and_mpnn_guardrail() {
             .expect("batch")
     };
     assert_tem1_c75a_disulfide_guardrail(&run(None), &run(Some(&site_track)));
+}
+
+#[test]
+fn wave4b_req1_template_mismatch_abstains_mode1_batch() {
+    let fx = build_a3_parity_fixture(12);
+    let parent = fx.centroid.clone();
+    let mut mpnn = fx.mpnn.clone();
+    // Site 3 (pos 4): WT-matched neutral site (exact 0.0 ddg for M->A) must emit Some(0.0), None status.
+    // Site 5 (pos 6): template-mismatched site with non-zero raw tensor must abstain cleanly without zeroing.
+    let wt3 = parent[3].as_usize();
+    let alt3 = if parent[3] == Residue::A {
+        Residue::V
+    } else {
+        Residue::A
+    };
+    mpnn[3][alt3.as_usize()] = mpnn[3][wt3];
+    let alt5 = if parent[5] == Residue::L {
+        Residue::I
+    } else {
+        Residue::L
+    };
+    mpnn[5][alt5.as_usize()] = mpnn[5][parent[5].as_usize()] - 4.5;
+    let alt7 = if parent[7] == Residue::K {
+        Residue::R
+    } else {
+        Residue::K
+    };
+    mpnn[7][alt7.as_usize()] = mpnn[7][parent[7].as_usize()] - 1.2;
+
+    let mut mismatch_mask = vec![false; 12];
+    mismatch_mask[5] = true;
+    let safety = EpistasisSiteSafetyContext {
+        template_mismatch_mpnn_atom_mask: Some(&mismatch_mask),
+        ..EpistasisSiteSafetyContext::default()
+    };
+    let batch_ctx = BatchMpnnContext {
+        scale: fx.scale,
+        col_to_mpnn_atom: &fx.mapping,
+        ref_to_mpnn_atom: Some(&fx.mapping),
+        ddg_log_odds: &mpnn,
+        atom_reliability: Some(&fx.rel),
+        model_label: Some("ProteinMPNN"),
+        site_safety: safety,
+    };
+
+    let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
+    let mut mut_neutral = parent.clone();
+    mut_neutral[3] = alt3;
+    let mut mut_mismatch = parent.clone();
+    mut_mismatch[5] = alt5;
+    let mut mut_double = parent.clone();
+    mut_double[5] = alt5;
+    mut_double[7] = alt7;
+
+    let batch = vec![
+        format!("WT:{}", to_s(&parent)),
+        format!("NEUTRAL:{}", to_s(&mut_neutral)),
+        format!("MISMATCH:{}", to_s(&mut_mismatch)),
+        format!("DOUBLE:{}", to_s(&mut_double)),
+    ];
+    let res = fx
+        .table
+        .evaluate_construct_batch_with_options(
+            &batch,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
+                mpnn_context: Some(batch_ctx),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("mode1 batch");
+    let find = |lbl: &str| {
+        res.entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl)
+    };
+    let wt_e = find("WT");
+    assert_eq!(wt_e.mpnn_3d_delta_e, Some(0.0));
+    assert_eq!(wt_e.mpnn_3d_status, None);
+
+    let neutral_e = find("NEUTRAL");
+    assert_eq!(neutral_e.mpnn_3d_delta_e, Some(0.0));
+    assert_eq!(neutral_e.mpnn_3d_status, None);
+
+    let mismatch_e = find("MISMATCH");
+    assert_eq!(mismatch_e.status, BatchVariantStatus::Scored);
+    assert_eq!(mismatch_e.mpnn_3d_delta_e, None);
+    assert_eq!(
+        mismatch_e.mpnn_3d_status,
+        Some(BatchMpnn3dStatus::TemplateMismatchAbstained)
+    );
+    assert!(mismatch_e.unmodeled_3d_sites.is_empty());
+    assert!(mismatch_e.msa_delta_e.is_some());
+    assert_ne!(
+        mismatch_e.effect_class,
+        Some(MutationalEffectClass::Unmodeled3d)
+    );
+
+    let double_e = find("DOUBLE");
+    assert!(
+        double_e
+            .mpnn_3d_delta_e
+            .is_some_and(|v| (v - (-1.2)).abs() < 1e-4),
+        "double mutant must report only WT-matched site 7 ddg (-1.2), got {:?}",
+        double_e.mpnn_3d_delta_e
+    );
+    assert_eq!(
+        double_e.mpnn_3d_status,
+        Some(BatchMpnn3dStatus::TemplateMismatchAbstained)
+    );
+    assert!(double_e.unmodeled_3d_sites.is_empty());
+}
+
+#[test]
+fn wave4b_req1_template_mismatch_abstains_mode1_single_and_dms() {
+    let fx = build_a3_parity_fixture(12);
+    let parent = fx.centroid.clone();
+    let mut mpnn = fx.mpnn.clone();
+    mpnn[5] = [4.5f32; 20];
+    let mut mismatch_mask = vec![false; 12];
+    mismatch_mask[5] = true;
+    let safety = EpistasisSiteSafetyContext {
+        template_mismatch_mpnn_atom_mask: Some(&mismatch_mask),
+        ..EpistasisSiteSafetyContext::default()
+    };
+    let mut mut_mismatch = parent.clone();
+    mut_mismatch[5] = if parent[5] == Residue::L {
+        Residue::I
+    } else {
+        Residue::L
+    };
+    // Mode-1 single-construct: all-mismatched mutation emits mpnn_3d_delta_e: None while preserving MSA.
+    let msa_single = fx
+        .table
+        .evaluate_construct_relative_to_parent_glocal(&mut_mismatch, &parent);
+    let fused_single = apply_msa_plus_mpnn_to_construct_fitness(&MsaMpnnConstructInput {
+        table: &fx.table,
+        scale: fx.scale,
+        msa_summary: &msa_single,
+        query_residues: &mut_mismatch,
+        ref_residues: &parent,
+        ref_to_col: &fx.mapping,
+        ref_to_mpnn_atom: &fx.mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&fx.rel),
+        site_safety: safety,
+    });
+    assert_eq!(fused_single.mpnn_3d_delta_e, None);
+    assert!((fused_single.delta_e_total - msa_single.delta_e_total).abs() < 1e-5);
+    let batch_ctx = BatchMpnnContext {
+        scale: fx.scale,
+        col_to_mpnn_atom: &fx.mapping,
+        ref_to_mpnn_atom: Some(&fx.mapping),
+        ddg_log_odds: &mpnn,
+        atom_reliability: Some(&fx.rel),
+        model_label: Some("test_mpnn"),
+        site_safety: safety,
+    };
+
+    // Mode-1 DMS on mismatched site 6 (1-based): keeps MSA, emits mpnn_3d_delta_e: None (zero silent 0.0).
+    let dms_singles = fx
+        .table
+        .sweep_window_single_mutants_unfiltered(
+            Some(&parent),
+            6,
+            6,
+            WindowedDmsScanOptions {
+                mpnn_context: Some(batch_ctx),
+                ..WindowedDmsScanOptions::default()
+            },
+        )
+        .expect("mode1 dms");
+    assert_eq!(dms_singles.len(), 19);
+    assert!(dms_singles.iter().all(|s| s.mpnn_3d_delta_e.is_none()));
+}
+
+#[test]
+fn wave4b_req1_template_mismatch_abstains_mode2_batch_single_and_dms() {
+    let fx = build_a3_parity_fixture(12);
+    let parent = fx.centroid.clone();
+    let mut mismatch_mask = vec![false; 12];
+    mismatch_mask[5] = true;
+    let safety = EpistasisSiteSafetyContext {
+        template_mismatch_mpnn_atom_mask: Some(&mismatch_mask),
+        ..EpistasisSiteSafetyContext::default()
+    };
+    let alt5 = if parent[5] == Residue::L {
+        Residue::I
+    } else {
+        Residue::L
+    };
+    let mut mut_mismatch = parent.clone();
+    mut_mismatch[5] = alt5;
+    let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
+
+    // Mode-2 single-construct: all-mismatched mutation abstains cleanly (no silent 0.0 / NearlyNeutral).
+    let single = evaluate_mpnn_3d_only_construct_with_options(
+        &mut_mismatch,
+        &parent,
+        &fx.mapping,
+        &fx.mpnn,
+        Mpnn3dOnlyOptions {
+            site_safety: safety,
+            ..Mpnn3dOnlyOptions::default()
+        },
+        None,
+    );
+    assert_eq!(single.summary.mutated_positions, 1);
+    assert_eq!(single.summary.mpnn_3d_delta_e, None);
+    assert_eq!(single.summary.effect_class, None);
+    assert_eq!(
+        single.summary.unscored_out_of_domain_positions,
+        vec![ConstructPos1::new(6).expect("pos6")]
+    );
+
+    // Mode-2 batch: all-mismatched mutation emits UnscoredOutsideCoverage + TemplateMismatchAbstained.
+    let batch = vec![
+        format!("WT:{}", to_s(&parent)),
+        format!("MISMATCH:{}", to_s(&mut_mismatch)),
+    ];
+    let lb = evaluate_mpnn_3d_only_batch_with_3d_options(
+        &parent,
+        &fx.mapping,
+        &fx.mpnn,
+        &batch,
+        Mpnn3dOnlyOptions {
+            site_safety: safety,
+            ..Mpnn3dOnlyOptions::default()
+        },
+    )
+    .expect("mode2 batch");
+    let mis = lb
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "MISMATCH")
+        .expect("MISMATCH");
+    assert_eq!(mis.status, BatchVariantStatus::UnscoredOutsideCoverage);
+    assert_eq!(mis.mpnn_3d_delta_e, None);
+    assert_eq!(
+        mis.mpnn_3d_status,
+        Some(BatchMpnn3dStatus::TemplateMismatchAbstained)
+    );
+    assert!(mis.unmodeled_3d_sites.is_empty());
+
+    // Mode-2 DMS: template-mismatched site 6 excluded into unaligned_positions (zero fake 0.0 singles).
+    let dms = scan_windowed_dms_mpnn_3d_only_with_safety(
+        &parent,
+        &fx.mapping,
+        &fx.mpnn,
+        (6, 6, 20),
+        None,
+        safety,
+    )
+    .expect("mode2 dms");
+    assert_eq!(dms.unaligned_positions, vec![6]);
+    assert!(dms.top_single_mutants.is_empty());
 }

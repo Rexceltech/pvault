@@ -2251,6 +2251,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&seq),
             expressed_batch_ref: Some(&seq),
+            batch_ref_cal_span0: None,
             dms_frame: Some(crate::chain_eval::DmsConstructFrame {
                 expressed_len: seq.len(),
                 cargo_residues: &seq,
@@ -2303,6 +2304,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
         crate::chain_eval::BatchDmsResidues {
             batch_ref: None,
             expressed_batch_ref: None,
+            batch_ref_cal_span0: None,
             dms_frame: None,
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],

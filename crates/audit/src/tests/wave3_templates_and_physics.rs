@@ -1349,3 +1349,105 @@ fn wave4a_cut1_deterministic_auxiliary_afdb_lifecycle_split_pdb_and_promotion_cl
         audit.reconcile_auxiliary_afdb_track(&full_exp, &full_spec, AuxiliaryAfdbCacheHint::None);
     assert!(resolved.afdb_disorder_track.is_none());
 }
+
+#[test]
+fn wave4b_req2_tandem_repeat_pdom_gap_fill_and_40aa_fragment_floor() {
+    let domain_str = concat!(
+        "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRW",
+        "WCNDGRTPGSRNLCNIPC"
+    ); // 80 aa globular domain (< 50% of 80 + 15 + 80 = 175 aa AND < 100 aa single-copy exception)
+    let tandem_str = format!("{domain_str}GGGGSGGGGSGGGGS{domain_str}");
+    let dom_res = parse_res(domain_str);
+    let tandem_res = parse_res(&tandem_str);
+    let len = tandem_res.len();
+    let mut dom_tpl_res = dom_res.clone();
+    // 75% identity (< 80% short-domain exception) so single copy of tandem repeat has surface_eligible = false.
+    for i in (0..dom_tpl_res.len()).step_by(4) {
+        dom_tpl_res[i] = if dom_tpl_res[i] == Residue::A {
+            Residue::V
+        } else {
+            Residue::A
+        };
+    }
+    let dom_p3d = make_precomputed_with_quality(
+        40,
+        "1LYZ_A",
+        StructureSource::WwPdb,
+        Some(1.80),
+        &dom_tpl_res,
+        synthesize_compact_globular_backbone(&dom_tpl_res),
+        vec![20u8; dom_tpl_res.len()],
+    );
+    let primary_proj = AtomConstructProjection::build(&dom_p3d, &tandem_res);
+    assert!(
+        !primary_proj.has_sufficient_surface_3d_coverage(&dom_p3d, &tandem_res),
+        "single copy of tandem repeat must be < 50% coverage (surface_eligible = false)"
+    );
+    let mut spine = crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(len);
+    spine.pre_resolved_3d = Some(Arc::clone(&dom_p3d));
+    spine.core.projection = Some(primary_proj.clone());
+
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID LYZ\nLYZ/1-{len} {tandem_str}\n//\n");
+    let h = super::fixtures::open_sto_vault(&sto);
+    let audit = crate::AuditSvc(&h.service);
+    let stage2 = crate::chain_eval::ChainHomologyStage2::default();
+
+    let mk_pdom = |fam: &str, s: u16, e: u16| crate::linkers_orthologs::LabeledDomainSpan {
+        family_name: Some(fam.to_owned()),
+        span: ConstructSpan1::from_raw_1based(s, e).expect("span"),
+        canonical_len_bounds: None,
+    };
+    let tandem_pdom = vec![
+        mk_pdom("PF00062 (Lys)", 1, 80),
+        mk_pdom("PF00062 (Lys)", 96, 175),
+    ];
+    let admitted = audit
+        .try_admit_pdom_gap_fill_for_test(
+            &tandem_res,
+            &tandem_pdom,
+            &dom_p3d,
+            &primary_proj,
+            &spine,
+            &stage2,
+        )
+        .expect("tandem identical repeat must admit both disjoint copies via primary_arc");
+    assert_eq!(admitted.len(), 2);
+    assert_eq!(
+        admitted[0].p3d.resolved_3d.primary_accession.as_deref(),
+        Some("1LYZ_A")
+    );
+    assert_eq!(
+        admitted[1].p3d.resolved_3d.primary_accession.as_deref(),
+        Some("1LYZ_A")
+    );
+    assert!(
+        admitted[0].residue_map.segments()[0].construct_end0()
+            <= admitted[1].residue_map.segments()[0].construct_start0,
+        "tandem domains must be strictly disjoint"
+    );
+
+    // Short < 40 aa fragment (35 aa, e.g. 7NMI_A 32-aa TAD) must be rejected by MIN_COMPOSITE_DOMAIN_LEN = 40.
+    let short_str = format!("{domain_str}GGGGSGGGGSGGGGS{}", &domain_str[..35]);
+    let short_res = parse_res(&short_str);
+    let short_proj = AtomConstructProjection::build(&dom_p3d, &short_res);
+    let mut short_spine =
+        crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(short_res.len());
+    short_spine.pre_resolved_3d = Some(Arc::clone(&dom_p3d));
+    short_spine.core.projection = Some(short_proj.clone());
+    let short_frag_pdom = vec![
+        mk_pdom("PF00062 (Lys)", 1, 80),
+        mk_pdom("PF_SHORT_35", 96, 130),
+    ];
+    let short_rejected = audit.try_admit_pdom_gap_fill_for_test(
+        &short_res,
+        &short_frag_pdom,
+        &dom_p3d,
+        &short_proj,
+        &short_spine,
+        &stage2,
+    );
+    assert!(
+        short_rejected.is_none(),
+        "35-aa (< 40 aa) pdom fragment must never be admitted into composite 3D"
+    );
+}

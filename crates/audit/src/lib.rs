@@ -1885,10 +1885,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
             None
         });
+        let batch_ref_cal_span0 =
+            compute_batch_ref_cal_span0(explicit_primary_cargo, primary_prepared, primary_chain);
         Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
                 expressed_batch_ref: expressed_primary_ref,
+                batch_ref_cal_span0,
                 dms_frame,
                 parent_folded_core_cargo_span,
                 site_track: batch_site_track.as_ref(),
@@ -2442,6 +2445,38 @@ fn reconcile_homolog_complex_novelty_after_chains(
             denom_clause,
         );
     }
+}
+
+/// Rebases `primary_chain.cleavage_profile.target_core_span.or(mature_span)` into `batch_ref`'s
+/// 0-based coordinate frame so Stage 4 `MpnnEnsembleScale` calibration evaluates both the
+/// mutant-backbone guard and the `>= 50%` 3D coverage denominator strictly over the same
+/// post-cleavage target core as Stage 2 (`INV-7`).
+fn compute_batch_ref_cal_span0(
+    explicit_primary_cargo: Option<&[Residue]>,
+    primary_prepared: Option<&ValidPreparedChain>,
+    primary_chain: Option<&ChainViabilityDto>,
+) -> Option<(usize, usize)> {
+    let batch_ref = explicit_primary_cargo?;
+    let p = primary_prepared?;
+    let core_span = primary_chain
+        .and_then(|c| c.cleavage_profile.as_ref())
+        .and_then(|cp| cp.target_core_span.or(cp.mature_span))?;
+    let ref_offset_in_exp = if batch_ref == p.expressed_chain.residues.as_slice() {
+        0usize
+    } else if batch_ref == p.cargo_chain.residues.as_slice() {
+        p.cargo_offset_in_expressed()
+    } else {
+        return None;
+    };
+    let core_s0 = usize::from(core_span.start_1based().saturating_sub(1));
+    let core_e0 = usize::from(core_span.end_1based());
+    let s = core_s0
+        .saturating_sub(ref_offset_in_exp)
+        .min(batch_ref.len());
+    let e = core_e0
+        .saturating_sub(ref_offset_in_exp)
+        .min(batch_ref.len());
+    (e > s).then_some((s, e))
 }
 
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by

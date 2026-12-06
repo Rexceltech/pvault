@@ -1519,3 +1519,111 @@ fn rm168_single_default_multi_vault_parent_accession_routes_to_owning_named_vaul
     );
     Ok(())
 }
+
+#[test]
+fn wave4b_req3_mcp_parent_routing_parity_accession_raw_and_orphan() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let default_seq = "MKKLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL";
+    let named_seq = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIK";
+    let named_seq_b = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIR";
+    let orphan_seq = "MWWWWWYYYYYFFFFFHHHHHKKKKKRRRRRDDDDDEEEEEQQQQQNNNNN";
+
+    let sto_default = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DefaultOnly\n#=GF AC PF93101.1\n\
+         #=GS P10001 DE Default protein\n\
+         P10001 {default_seq}\n//\n"
+    );
+    let sto_named = format!(
+        "# STOCKHOLM 1.0\n#=GF ID NamedOwner\n#=GF AC PF93102.1\n\
+         #=GS P20002 DE Secondary named vault protein\n\
+         #=GS P20003 DE Secondary homolog\n\
+         P20002 {named_seq}\n\
+         P20003 {named_seq_b}\n//\n"
+    );
+
+    let default_path = tmp.path().join("default_only.pvault");
+    let mut w_def = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_default.as_bytes()), |c| {
+        w_def.add_cluster(c)
+    })?;
+    w_def.finish(&default_path)?;
+
+    let named_path = tmp.path().join("sprot_named.pvault");
+    let mut w_named = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_named.as_bytes()), |c| {
+        w_named.add_cluster(c)
+    })?;
+    w_named.finish(&named_path)?;
+
+    let r_def = Arc::new(VaultReader::open(LocalMmapStorage::open(&default_path)?)?);
+    let r_named = Arc::new(VaultReader::open(LocalMmapStorage::open(&named_path)?)?);
+    let mut server = McpServer::with_shared(Arc::clone(&r_def))
+        .with_default_vault_name("default_only")
+        .with_named_vault("default_only", VaultService::new(r_def))
+        .with_named_vault("sprot_named", VaultService::new(r_named));
+
+    // 1. Accession parent="P20002" routes identically standalone vs mutations vs construct_seqs vs DMS
+    let standalone_acc =
+        server.call_tool("pvault_evaluate_construct", &json!({"parent": "P20002"}))?;
+    let mut_acc = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({"parent": "P20002", "mutations": ["A2V"]}),
+    )?;
+    let seqs_acc = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({"parent": "P20002", "construct_seqs": [format!(">mut1\n{named_seq_b}")]}),
+    )?;
+    let dms_acc = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({"parent": "P20002", "scan_mutagenesis_span": [1, 10]}),
+    )?;
+    for (lbl, other) in [
+        ("mutations", &mut_acc),
+        ("construct_seqs", &seqs_acc),
+        ("dms", &dms_acc),
+    ] {
+        assert_eq!(
+            standalone_acc["chains"][0]["cluster_id"], other["chains"][0]["cluster_id"],
+            "accession parent cluster_id mismatch for {lbl}"
+        );
+        assert_eq!(
+            standalone_acc["chains"][0]["neff"], other["chains"][0]["neff"],
+            "accession parent neff mismatch for {lbl}"
+        );
+    }
+
+    // 2. Homologous raw-sequence parent under multi-vault selector ("all") matches standalone vs mutations
+    let raw_standalone = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({"vault": "all", "parent": named_seq}),
+    )?;
+    let raw_mut = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({"vault": "all", "parent": named_seq, "mutations": ["A2V"]}),
+    )?;
+    assert_eq!(
+        raw_standalone["chains"][0]["cluster_id"],
+        raw_mut["chains"][0]["cluster_id"]
+    );
+    assert_eq!(
+        raw_standalone["chains"][0]["neff"],
+        raw_mut["chains"][0]["neff"]
+    );
+
+    // 3. Orphan raw-sequence parent under multi-vault selector ("all") must NOT fail closed on mutations
+    let orphan_standalone = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({"vault": "all", "parent": orphan_seq}),
+    )?;
+    let orphan_mut = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({"vault": "all", "parent": orphan_seq, "mutations": ["W2A"]}),
+    )?;
+    assert_eq!(
+        orphan_standalone["chains"][0]["cluster_id"],
+        orphan_mut["chains"][0]["cluster_id"]
+    );
+    Ok(())
+}

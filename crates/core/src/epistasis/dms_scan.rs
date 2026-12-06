@@ -594,6 +594,9 @@ impl HoistedClusterEpistasisTable {
         redox_regime: CompartmentRedoxRegime,
         singles: &mut Vec<DmsSingleMutantEntry>,
     ) {
+        if mpnn.is_template_mismatched_atom(atom_idx) {
+            return;
+        }
         let Some(row) = mpnn.ddg_log_odds.get(atom_idx) else {
             return;
         };
@@ -654,6 +657,9 @@ impl HoistedClusterEpistasisTable {
                 m.scale.unmodeled_site_fusion_baseline(col_cons),
             );
         };
+        if m.is_template_mismatched_atom(atom) {
+            return DmsSiteFusion::MsaOnly;
+        }
         let Some(row) = m.ddg_log_odds.get(atom) else {
             return DmsSiteFusion::UnmodeledIdrIn3d(
                 m.scale.unmodeled_site_fusion_baseline(col_cons),
@@ -811,6 +817,7 @@ fn collect_construct_dms_window_targets(
                 .ref_to_mpnn_atom
                 .and_then(|map| map.get(pos0.as_usize()).copied().flatten())
             && atom_idx < mpnn.ddg_log_odds.len()
+            && !mpnn.is_template_mismatched_atom(atom_idx)
             && adaptive_mpnn_weight(
                 MsaFusionContext::ZERO,
                 mpnn.atom_reliability

@@ -1241,6 +1241,10 @@ impl CompartmentRedoxRegime {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EpistasisSiteSafetyContext<'a> {
     pub cofactor_blind_mpnn_atom_mask: Option<&'a [bool]>,
+    /// Per-atom mask (`0..ddg_log_odds.len()`) marking modeled template atoms whose native crystal
+    /// residue differs from the wild-type parent residue (`template_aa != wt_parent_aa`). Marked
+    /// atoms abstain cleanly from `ProteinMPNN` scoring while preserving unattenuated MSA scoring.
+    pub template_mismatch_mpnn_atom_mask: Option<&'a [bool]>,
     pub redox_regime: CompartmentRedoxRegime,
 }
 
@@ -1249,6 +1253,14 @@ impl EpistasisSiteSafetyContext<'_> {
     #[must_use]
     pub fn is_cofactor_blind_atom(self, atom_idx: usize) -> bool {
         self.cofactor_blind_mpnn_atom_mask
+            .and_then(|mask| mask.get(atom_idx).copied())
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_template_mismatched_atom(self, atom_idx: usize) -> bool {
+        self.template_mismatch_mpnn_atom_mask
             .and_then(|mask| mask.get(atom_idx).copied())
             .unwrap_or(false)
     }
@@ -2024,8 +2036,17 @@ pub struct BatchMpnnContext<'a> {
     pub atom_reliability: Option<&'a [SiteFusionReliability]>,
     /// Optional provenance label for `BatchLeaderboardMeta::mpnn_model`.
     pub model_label: Option<&'a str>,
-    /// Site safety context (verified 3D metal/disulfide apo-MPNN veto mask + compartment redox regime).
+    /// Site safety context (verified 3D metal/disulfide apo-MPNN veto mask, template-mismatch
+    /// abstention mask, and compartment redox regime).
     pub site_safety: EpistasisSiteSafetyContext<'a>,
+}
+
+impl BatchMpnnContext<'_> {
+    #[inline]
+    #[must_use]
+    pub fn is_template_mismatched_atom(self, atom_idx: usize) -> bool {
+        self.site_safety.is_template_mismatched_atom(atom_idx)
+    }
 }
 
 /// Cohesive borrowed inputs for [`apply_msa_plus_mpnn_to_construct_fitness`]
@@ -2051,6 +2072,7 @@ struct MsaMpnnSiteAccum {
     sum_all_site_epi: f32,
     total_sub_sites: usize,
     mapped_sub_sites: usize,
+    abstained_template_mismatch_sites: usize,
     sum_mapped_w_base: f32,
     sum_mapped_w_rebal: f32,
     raw_mpnn_nats: f32,
@@ -2076,23 +2098,28 @@ impl MsaMpnnSiteAccum {
             .flatten()
             .filter(|&c| c < inp.table.dms_delta_e.len());
         let Some(col_idx) = col_opt else {
-            if let Some(atom_idx) = inp.ref_to_mpnn_atom.get(r_idx).copied().flatten()
-                && let Some(row) = inp.mpnn_ddg_nats.get(atom_idx)
-                && let Some(ddg) = mpnn_relative_ddg(row, ref_aa, q_aa).into_finite()
-            {
-                let site_rel = inp
-                    .atom_reliability
-                    .and_then(|rel| rel.get(atom_idx).copied());
-                let cofactor_blind = inp.site_safety.is_cofactor_blind_atom(atom_idx);
-                if let Some(contrib) = inp.scale.combine_3d_only_overhang_site_with_safety(
-                    ddg,
-                    site_rel,
-                    cofactor_blind,
-                ) {
-                    self.indep_adjust += contrib;
-                    self.raw_mpnn_nats += ddg;
-                    if let Ok(pos1) = u16::try_from(q_pos0.as_usize().saturating_add(1)) {
-                        self.scored_overhang_pos1.push(pos1);
+            if let Some(atom_idx) = inp.ref_to_mpnn_atom.get(r_idx).copied().flatten() {
+                if inp.site_safety.is_template_mismatched_atom(atom_idx) {
+                    self.abstained_template_mismatch_sites += 1;
+                    return;
+                }
+                if let Some(row) = inp.mpnn_ddg_nats.get(atom_idx)
+                    && let Some(ddg) = mpnn_relative_ddg(row, ref_aa, q_aa).into_finite()
+                {
+                    let site_rel = inp
+                        .atom_reliability
+                        .and_then(|rel| rel.get(atom_idx).copied());
+                    let cofactor_blind = inp.site_safety.is_cofactor_blind_atom(atom_idx);
+                    if let Some(contrib) = inp.scale.combine_3d_only_overhang_site_with_safety(
+                        ddg,
+                        site_rel,
+                        cofactor_blind,
+                    ) {
+                        self.indep_adjust += contrib;
+                        self.raw_mpnn_nats += ddg;
+                        if let Ok(pos1) = u16::try_from(q_pos0.as_usize().saturating_add(1)) {
+                            self.scored_overhang_pos1.push(pos1);
+                        }
                     }
                 }
             }
@@ -2107,6 +2134,10 @@ impl MsaMpnnSiteAccum {
 
         let col_cons = inp.table.column_conservation(col_idx);
         if let Some(atom_idx) = inp.ref_to_mpnn_atom.get(r_idx).copied().flatten()
+            && inp.site_safety.is_template_mismatched_atom(atom_idx)
+        {
+            self.abstained_template_mismatch_sites += 1;
+        } else if let Some(atom_idx) = inp.ref_to_mpnn_atom.get(r_idx).copied().flatten()
             && let Some(row) = inp.mpnn_ddg_nats.get(atom_idx)
         {
             if let MpnnRelativeDdg::Finite(ddg) = mpnn_relative_ddg(row, ref_aa, q_aa) {
@@ -2200,7 +2231,10 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
     out.delta_e_indep = msa_summary.delta_e_indep + acc.indep_adjust;
     out.delta_e_epistatic = msa_summary.delta_e_epistatic + acc.epi_site_adjust + pairwise_adjust;
     out.delta_e_total = out.delta_e_indep + out.delta_e_epistatic;
-    out.mpnn_3d_delta_e = Some(acc.raw_mpnn_nats);
+    let all_muts_template_abstained = acc.abstained_template_mismatch_sites > 0
+        && acc.mapped_sub_sites == 0
+        && acc.scored_overhang_pos1.is_empty();
+    out.mpnn_3d_delta_e = (!all_muts_template_abstained).then_some(acc.raw_mpnn_nats);
     if out.effect_class.is_some() {
         let fitness_source = out.fitness_source.unwrap_or(FitnessSource::MsaPlusMpnn3d);
         let msa_total_delta_e = (fitness_source != FitnessSource::Mpnn3dOnly)
@@ -2374,27 +2408,28 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
     if !scored.unmodeled_3d_sites.is_empty() {
         guards = guards.with_unmodeled_3d_gap();
     }
+    let has_scored_3d = pair_id.total_mutated_positions == 0 || scored.scored_sites > 0;
+    let mpnn_3d_delta_e =
+        (has_scored_3d && scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
+            .then_some(scored.raw_mpnn_nats);
     Mpnn3dSingleConstructResult {
         summary: ConstructFitnessSummary {
             mutated_positions: pair_id.total_mutated_positions,
             delta_e_indep,
             delta_e_epistatic: 0.0,
             delta_e_total,
-            effect_class: (pair_id.alignment_denominator() > 0).then(|| {
-                let mpnn_opt = (scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
-                    .then_some(scored.raw_mpnn_nats);
+            effect_class: (has_scored_3d && pair_id.alignment_denominator() > 0).then(|| {
                 MutationalEffectClass::classify(MutationalEffectClassInput {
                     composite_score: delta_e_total,
                     msa_total_delta_e: None,
-                    mpnn_3d_delta_e: mpnn_opt,
+                    mpnn_3d_delta_e,
                     fitness_source: FitnessSource::Mpnn3dOnly,
                     guards,
                 })
             }),
             reference_accession,
             reference_pct_id,
-            mpnn_3d_delta_e: (scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
-                .then_some(scored.raw_mpnn_nats),
+            mpnn_3d_delta_e,
             fitness_source: Some(FitnessSource::Mpnn3dOnly),
             fitness_scope: None,
             unscored_out_of_domain_positions: scored.unscored_positions,
@@ -2460,6 +2495,7 @@ struct Mpnn3dCandidateScore {
     mutated_sites: u16,
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
+    has_template_mismatch_abstained: bool,
     events: Vec<ConstructMutationEvent>,
     worst_buried_core_site_bits: Option<f32>,
     top_defect: Option<TopDefectCandidate>,
@@ -2719,6 +2755,7 @@ struct Mpnn3dSubAccum {
     scored_edit_count: u16,
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
+    has_template_mismatch_abstained: bool,
     events: Vec<ConstructMutationEvent>,
 }
 
@@ -2765,6 +2802,10 @@ impl Mpnn3dSubAccum {
             self.unmodeled_3d_sites.push(pos1);
         }
         if let Some(atom_idx) = mapped_atom
+            && ctx.site_safety.is_template_mismatched_atom(atom_idx)
+        {
+            self.has_template_mismatch_abstained = true;
+        } else if let Some(atom_idx) = mapped_atom
             && let Some(row) = ctx.mpnn_ddg_nats.get(atom_idx)
         {
             match mpnn_relative_ddg(row, ref_aa, q_aa) {
@@ -3062,6 +3103,7 @@ fn score_aligned_candidate_mpnn_3d_only(
         mutated_sites: acc.mutated_sites,
         unscored_positions: acc.unscored_positions,
         unmodeled_3d_sites: acc.unmodeled_3d_sites,
+        has_template_mismatch_abstained: acc.has_template_mismatch_abstained,
         events: acc.events,
         worst_buried_core_site_bits: acc.worst_buried_core_site_bits,
         top_defect,
@@ -3133,6 +3175,7 @@ struct RawMpnnBatchCand {
     pct_id_to_ref: f32,
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
+    has_template_mismatch_abstained: bool,
     events: Vec<ConstructMutationEvent>,
     top_defect: Option<TopDefectCandidate>,
     disulfide_break_site: Option<DisulfideBreakSite>,
@@ -3157,6 +3200,7 @@ fn mpnn_outlier_cand(
         pct_id_to_ref,
         unscored_positions: Vec::new(),
         unmodeled_3d_sites: Vec::new(),
+        has_template_mismatch_abstained: false,
         events: Vec::new(),
         top_defect: None,
         disulfide_break_site: None,
@@ -3307,6 +3351,7 @@ fn build_raw_mpnn_scored_cand(
             pct_id_to_ref,
             unscored_positions: scored.unscored_positions,
             unmodeled_3d_sites: scored.unmodeled_3d_sites,
+            has_template_mismatch_abstained: scored.has_template_mismatch_abstained,
             events: scored.events,
             top_defect: None,
             disulfide_break_site: None,
@@ -3337,6 +3382,7 @@ fn build_raw_mpnn_scored_cand(
         pct_id_to_ref,
         unscored_positions: scored.unscored_positions,
         unmodeled_3d_sites: scored.unmodeled_3d_sites,
+        has_template_mismatch_abstained: scored.has_template_mismatch_abstained,
         events: scored.events,
         top_defect,
         disulfide_break_site: scored.disulfide_break_site,
@@ -3786,6 +3832,7 @@ fn finalize_mpnn_batch_entry(
             unscored_positions: c.unscored_positions,
             delta_mass_da,
             unmodeled_3d_sites: c.unmodeled_3d_sites,
+            has_template_mismatch_abstained: c.has_template_mismatch_abstained,
             site_annotation,
         });
     }
@@ -3827,6 +3874,7 @@ fn finalize_mpnn_batch_entry(
         site_annotation,
         delta_mass_da,
         unmodeled_3d_sites: c.unmodeled_3d_sites,
+        has_template_mismatch_abstained: c.has_template_mismatch_abstained,
     })
 }
 
@@ -4054,6 +4102,10 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_safety(
             unaligned_positions.push(pos1_raw);
             continue;
         };
+        if site_safety.is_template_mismatched_atom(atom_idx) {
+            unaligned_positions.push(pos1_raw);
+            continue;
+        }
         let Some(row) = mpnn_ddg_nats.get(atom_idx) else {
             unaligned_positions.push(pos1_raw);
             continue;

@@ -18,10 +18,10 @@ use super::intervals::{
 use super::parent_scope::{
     DomainScopedFitnessGuards, FitnessScopeCandidate, InitiatorMet1Exemption,
     ParentDomainScopeInput, align_query_slice_to_explicit_parent, aligned_coverage_pct,
-    apply_parent_domain_scope_to_summary, compute_mature_scored_span_and_count,
-    compute_mature_scored_span_and_count_with_map, detect_synthetic_initiator_m1_vs_ref,
+    apply_parent_domain_scope_to_summary, detect_synthetic_initiator_m1_vs_ref,
     has_well_covered_annotated_domain, resolve_explicit_parent_fitness_scope,
-    resolve_fitness_scope_or_abstain, round_pct_1dp,
+    resolve_fitness_scope_or_abstain, resolve_mature_scored_span_and_count_with_centroid,
+    round_pct_1dp,
 };
 use super::{
     MIN_DOMAIN_SCOPED_SPAN_AA, MIN_PARENT_FITNESS_IDENTITY_PCT, MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
@@ -238,9 +238,9 @@ const fn query_requests_full_epistasis_pool(query: &ConstructAuditQuery<'_>) -> 
 #[inline]
 pub(crate) const fn initial_primary_pool_pass2_policy(
     query: &ConstructAuditQuery<'_>,
-    _explicit_parent: Option<&ResolvedParentChain>,
+    explicit_parent: Option<&ResolvedParentChain>,
 ) -> EpistasisPoolPass2Policy {
-    if query_requests_full_epistasis_pool(query) {
+    if query_requests_full_epistasis_pool(query) || explicit_parent.is_some() {
         EpistasisPoolPass2Policy::FullAdaptive
     } else {
         EpistasisPoolPass2Policy::AdaptiveShallow20
@@ -291,7 +291,7 @@ pub(crate) fn resolve_segment_pool_pass2_policy(
     };
     if is_segment_non_globular_idr_or_sp_overhang(ctx.chain_residues, residue_map, topo_spans) {
         EpistasisPoolPass2Policy::Pass1Only
-    } else if query_requests_full_epistasis_pool(ctx.query) {
+    } else if query_requests_full_epistasis_pool(ctx.query) || ctx.explicit_parent.is_some() {
         EpistasisPoolPass2Policy::FullAdaptive
     } else {
         EpistasisPoolPass2Policy::AdaptiveShallow15
@@ -776,6 +776,7 @@ pub(in crate::chain_eval) struct MultidomainWindowEvalInput<'a> {
 }
 
 struct SingleChainFitnessInput<'a> {
+    chain_residues: &'a [Residue],
     mature_view: Option<TargetCoreView<'a>>,
     mature_aligned_cols: usize,
     scored_span: Option<ConstructSpan1>,
@@ -1301,11 +1302,16 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
     }
     let parent_mat_s0 = mat_s0.saturating_add(aln.q_lo);
     let parent_mat_e0 = mat_s0.saturating_add(aln.q_hi).saturating_add(1);
-    let (parent_scored_cols, parent_scored_span) = compute_mature_scored_span_and_count(
-        inp.aligned_query_cols,
-        0,
-        (parent_mat_s0, parent_mat_e0),
-    );
+    let full_map = DomainResidueMap::contiguous(0, inp.chain_residues.len());
+    let (parent_scored_cols, parent_scored_span) =
+        resolve_mature_scored_span_and_count_with_centroid(
+            inp.aligned_query_cols,
+            &full_map,
+            inp.chain_residues,
+            &inp.hoisted.centroid_residues,
+            (parent_mat_s0, parent_mat_e0),
+            mature.len(),
+        );
     let Some(fitness_scope) =
         resolve_explicit_parent_fitness_scope(mature.len(), parent_scored_cols, parent_scored_span)
     else {
@@ -1445,7 +1451,10 @@ fn build_multidomain_clade_outcome(
     } else {
         CladeEvalOutcome::from_alignment(
             CladeAlignmentStats {
-                aligned_cols: state.total_aligned_cols,
+                aligned_cols: state
+                    .total_aligned_cols
+                    .max(state.mature_fitness_aligned_cols)
+                    .max(state.parent_scored_cols),
                 aligned_pct_id,
                 cluster_homologs: state.max_domain_cluster_seqs,
                 aligned_homologs: state.max_domain_matched_seqs,
@@ -1518,10 +1527,13 @@ fn accumulate_window_explicit_parent_fitness(
             usize::from(sub_s1.get()).saturating_sub(1),
             usize::from(sub_e1.get()),
         );
-        let (sub_cols, sub_span) = compute_mature_scored_span_and_count_with_map(
+        let (sub_cols, sub_span) = resolve_mature_scored_span_and_count_with_centroid(
             win_cols_opt,
             args.residue_map,
+            &args.chain.residues,
+            &args.hoisted.centroid_residues,
             sub_bounds,
+            sub_bounds.1.saturating_sub(sub_bounds.0),
         );
         state.parent_scored_cols = state.parent_scored_cols.saturating_add(sub_cols);
         state.parent_scored_span = ConstructSpan1::union_opt(state.parent_scored_span, sub_span);
@@ -1612,10 +1624,13 @@ fn process_window_mature_fitness_or_coverage(
             .acc_fitness
             .push_with_msa(&win_eval.summary, win_eval.unblended_msa_total);
     }
-    let (win_mat_cols, win_mat_span) = compute_mature_scored_span_and_count_with_map(
+    let (win_mat_cols, win_mat_span) = resolve_mature_scored_span_and_count_with_centroid(
         win_cols_opt,
         args.residue_map,
+        &args.chain.residues,
+        &args.hoisted.centroid_residues,
         (mat_s0, mat_e0),
+        mat_e0.saturating_sub(mat_s0),
     );
     state.mature_fitness_aligned_cols += win_mat_cols;
     if win_mat_cols < MIN_DOMAIN_SCOPED_SPAN_AA {
@@ -2356,7 +2371,7 @@ fn build_single_chain_clade_outcome(
     }
     let input = ctx.input;
     let p3d_opt = input.spine.pre_resolved_3d.as_deref();
-    let aligned_clade_cols = resolved
+    let raw_aligned_clade_cols = resolved
         .aligned_query_cols
         .map_or(0, |cols| cols.iter().filter(|c| c.is_some()).count());
     let (exact_cnt, denom_cnt) = compute_window_aligned_identity_counts(
@@ -2365,9 +2380,18 @@ fn build_single_chain_clade_outcome(
         resolved.aligned_query_cols,
     );
     let aligned_pct_id = aligned_identity_pct_from_counts(exact_cnt, denom_cnt);
+    let full_chain_map = DomainResidueMap::contiguous(0, input.chain.residues.len());
     let (mature_aligned_cols, scored_span) = ctx.mature_bounds.map_or((0, None), |mb| {
-        compute_mature_scored_span_and_count(resolved.aligned_query_cols, 0, mb)
+        resolve_mature_scored_span_and_count_with_centroid(
+            resolved.aligned_query_cols,
+            &full_chain_map,
+            &input.chain.residues,
+            &resolved.hoisted.centroid_residues,
+            mb,
+            mb.1.saturating_sub(mb.0),
+        )
     });
+    let aligned_clade_cols = raw_aligned_clade_cols.max(mature_aligned_cols);
     let covered_intervals = aligned_intervals_from_cols(
         resolved.aligned_query_cols,
         0,
@@ -2389,6 +2413,7 @@ fn build_single_chain_clade_outcome(
     });
     let raw_fitness_outcome = resolve_single_chain_fitness_outcome(
         &SingleChainFitnessInput {
+            chain_residues: &input.chain.residues,
             mature_view: ctx.target_core,
             mature_aligned_cols,
             scored_span,

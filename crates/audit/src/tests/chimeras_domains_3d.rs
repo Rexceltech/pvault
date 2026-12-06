@@ -6539,9 +6539,13 @@ fn issue_1_8d_small_tag_already_solved_coverage_denominator_parity() {
         .as_ref()
         .and_then(|s| s.template_coverage_pct)
         .expect("surface_audit template_coverage_pct");
+    assert_eq!(
+        surf_cov, 100,
+        "Wave 4b #9d: small-tag surface_audit.template_coverage_pct ({surf_cov}%) must agree with post-cleavage target_core_span (100%)"
+    );
     assert!(
-        surf_cov < 100,
-        "small-tag eval_chain surface_audit coverage ({surf_cov}%) must be < 100% to verify non-overwrite"
+        rep.chains[0].unmodeled_3d_spans.is_empty(),
+        "template_coverage_pct == 100% must biject with empty unmodeled_3d_spans"
     );
     assert_coherent(&rep, "issue_1_8d_small_tag_already_solved");
 }

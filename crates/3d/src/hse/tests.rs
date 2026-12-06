@@ -419,15 +419,15 @@ fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask()
             .any(|c| c.residue_1based.get() == 15)
     );
 
-    // Case 2b: topology_exclude_mask excludes Cys BEFORE pairing, leaves cys_redox_state = None,
+    // Case 2b: excised_atom_mask excludes Cys BEFORE pairing, leaves cys_redox_state = None,
     // does not increment buried_free_cysteines_count or protected_interface_residues_count
-    let mut topo_mask = vec![false; seq.len()];
-    topo_mask[8] = true; // Exclude partner Cys9 into excised compartment/TM
-    topo_mask[14] = true; // Exclude Cys15 into excised compartment/TM
+    let mut excised_mask = vec![false; seq.len()];
+    excised_mask[8] = true; // Exclude partner Cys9 into excised SP/tag
+    excised_mask[14] = true; // Exclude Cys15 into excised SP/tag
     let (topo_hotspots, topo_summary) =
         compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
             residues: Some(&seq),
-            topology_exclude_mask: Some(&topo_mask),
+            excised_atom_mask: Some(&excised_mask),
             ..HseSapInput::new(&atoms)
         });
     assert_eq!(topo_summary.protected_interface_residues_count, 0);
@@ -466,6 +466,55 @@ fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask()
     );
     assert!(is_alpha_helical_i_i4_segment(&helix_atoms, 0));
     assert!(!is_alpha_helical_i_i4_segment(&sheet_atoms, 0));
+}
+
+#[test]
+fn test_membrane_tm_mask_counts_buried_free_cys_and_respects_excised_precedence() {
+    let mut seq = vec![Residue::A; 16];
+    seq[1] = Residue::C;
+    seq[8] = Residue::C;
+    seq[14] = Residue::C;
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    atoms[1].ca = [0.0, 0.0, 0.0];
+    atoms[1].cb = [0.60, 1.38, 0.0];
+    atoms[8].ca = [5.60, 0.0, 0.0];
+    atoms[8].cb = [5.00, 1.38, 0.0];
+    atoms[14].ca = [24.85, 0.0, 0.0];
+    atoms[14].cb = [24.65, 1.50, 0.0];
+
+    let mut tm_mask = vec![false; seq.len()];
+    tm_mask[14] = true;
+    let (tm_hotspots, tm_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        membrane_tm_atom_mask: Some(&tm_mask),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(tm_summary.disulfide_pairs.len(), 1);
+    assert_eq!(
+        tm_hotspots[14].cys_redox_state,
+        Some(CysRedoxState::BuriedFreeThiol)
+    );
+    assert!(
+        !tm_summary
+            .exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based.get() == 15)
+    );
+    assert_eq!(tm_summary.buried_free_cysteines_count, 1);
+
+    // Overlap precedence: excised_atom_mask takes precedence over membrane_tm_atom_mask.
+    let mut excised_mask = vec![false; seq.len()];
+    excised_mask[14] = true;
+    let (overlap_hotspots, overlap_summary) =
+        compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(&seq),
+            excised_atom_mask: Some(&excised_mask),
+            membrane_tm_atom_mask: Some(&tm_mask),
+            ..HseSapInput::new(&atoms)
+        });
+    assert_eq!(overlap_hotspots[14].cys_redox_state, None);
+    assert_eq!(overlap_summary.buried_free_cysteines_count, 0);
 }
 
 #[test]

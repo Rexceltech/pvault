@@ -302,7 +302,7 @@ fn collect_metal_ligand_nodes(
             if !is_cys && !is_his {
                 return false;
             }
-            if !ctx.input.includes_atom(i) || is_mask_set(ctx.input.topology_exclude_mask, i) {
+            if !ctx.input.includes_atom(i) || is_mask_set(ctx.input.excised_atom_mask, i) {
                 return false;
             }
             // Exclude every Step-1 reserved ligand (both Cys and His) and every DisulfideBridged Cys.
@@ -346,7 +346,7 @@ fn collect_indexed_cysteines(
         .filter(|&i| {
             seq[i] == Residue::C
                 && input.includes_atom(i)
-                && !is_mask_set(input.topology_exclude_mask, i)
+                && !is_mask_set(input.excised_atom_mask, i)
         })
         .map(|i| IndexedCys {
             atom_idx: i,
@@ -557,7 +557,7 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
         .filter(|&i| {
             seq[i] == Residue::C
                 && input.includes_atom(i)
-                && !is_mask_set(input.topology_exclude_mask, i)
+                && !is_mask_set(input.excised_atom_mask, i)
                 && !is_mask_set(input.disulfide_register_untrusted_mask, i)
                 && !is_mask_set(holo_exclude_mask, i)
         })
@@ -668,20 +668,20 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans(
 }
 
 /// Construct-crop-aware variant of [`detect_3d_metal_and_disulfide_anchor_spans`] that skips
-/// excised/unmapped template atoms where `topology_exclude_mask[i] == true`.
+/// excised/unmapped template atoms where `excised_atom_mask[i] == true`.
 #[inline]
 #[must_use]
 pub fn detect_3d_metal_and_disulfide_anchor_spans_masked(
     atoms: &[BackboneResidueAtoms],
     seq: &[Residue],
     motif_metal_ligand_mask: Option<&[bool]>,
-    topology_exclude_mask: Option<&[bool]>,
+    excised_atom_mask: Option<&[bool]>,
 ) -> (Vec<ModelAtomSpan1>, Vec<ModelAtomSpan1>) {
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
         atoms,
         seq,
         motif_metal_ligand_mask,
-        topology_exclude_mask,
+        excised_atom_mask,
         &[],
     )
 }
@@ -695,12 +695,12 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
     atoms: &[BackboneResidueAtoms],
     seq: &[Residue],
     motif_metal_ligand_mask: Option<&[bool]>,
-    topology_exclude_mask: Option<&[bool]>,
+    excised_atom_mask: Option<&[bool]>,
     gap_runs: &[PolymerGapRun],
 ) -> (Vec<ModelAtomSpan1>, Vec<ModelAtomSpan1>) {
     detect_3d_metal_and_disulfide_anchor_spans_with_input(&HseSapInput {
         residues: Some(seq),
-        topology_exclude_mask,
+        excised_atom_mask,
         motif_metal_ligand_mask,
         motif_binuclear_ligand_mask: motif_metal_ligand_mask,
         polymer_gap_runs: gap_runs,
@@ -767,6 +767,7 @@ pub(super) fn audit_3d_cysteines(
         }
         let up = frames[i].up;
         let is_exposed = !is_mask_set(input.quaternary_interface_mask, i)
+            && !is_mask_set(input.membrane_tm_atom_mask, i)
             && up <= SURFACE_LIABILITY_HSE_UP_MAX
             && if let (Some(sg), Some(frame)) = (entry.sg, chi_frame) {
                 if ca_blocks.is_none() && len >= CA_BLOCK_MIN_CHAIN_LEN {

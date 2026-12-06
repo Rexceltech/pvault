@@ -134,10 +134,10 @@ fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut D
             apply_sp_cys_adjustment_to_odd_issue(base_issue, slice.sp_cys_adjustment)
         {
             out.emit_issue(adjusted);
-        } else if slice.biology.complexity.is_normal() {
+        } else if post_sp_cys_count <= 1 && slice.biology.complexity.is_normal() {
             out.emit_pass_chain(chain.chain_id, AuditPassCode::Cysteine1dCountPass);
         }
-    } else if slice.biology.complexity.is_normal() {
+    } else if post_sp_cys_count <= 1 && slice.biology.complexity.is_normal() {
         out.emit_pass_chain(chain.chain_id, AuditPassCode::Cysteine1dCountPass);
     }
 }

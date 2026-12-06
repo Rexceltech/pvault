@@ -1408,6 +1408,7 @@ impl HoistedClusterEpistasisTable {
             }
             if let Some(mpnn) = mpnn_context
                 && let Some(atom_idx) = mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
+                && !mpnn.is_template_mismatched_atom(atom_idx)
                 && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
                 && let MpnnRelativeDdg::Finite(ddg) = mpnn_relative_ddg(row, anchor_aa, cand_aa)
             {
@@ -1677,6 +1678,17 @@ impl HoistedClusterEpistasisTable {
         let parent_differs = parent_opt.is_some_and(|p_aa| cand_aa != p_aa);
         if is_canonical_sub {
             acc.total_sub_sites += 1;
+        }
+        if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
+            && inp.mpnn.is_template_mismatched_atom(atom_idx)
+        {
+            // Modeled template atom carries a mutant crystal residue (`template_aa != wt_parent_aa`):
+            // abstain cleanly from MPNN scoring while keeping pure unattenuated MSA scoring intact
+            // (`msa_eff = 1.0`, `epi_fold_conf = 1.0`, `0.0` MPNN adjustment).
+            if is_canonical_sub || is_ref_sub || parent_differs {
+                acc.record_active_epi(is_canonical_sub, parent_differs);
+            }
+            return;
         }
         if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
             && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
@@ -2595,6 +2607,7 @@ pub(super) struct UnscoredBatchEntrySpec {
     pub(super) unscored_positions: Vec<ConstructPos1>,
     pub(super) delta_mass_da: Option<f64>,
     pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
+    pub(super) has_template_mismatch_abstained: bool,
     pub(super) site_annotation: BatchSiteAnnotation,
 }
 
@@ -2605,10 +2618,15 @@ pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> Constru
         Some(BatchMpnn3dStatus::CovalentPtmGap)
     } else if !spec.unmodeled_3d_sites.is_empty() {
         Some(BatchMpnn3dStatus::UnmodeledBackboneGap)
+    } else if spec.has_template_mismatch_abstained {
+        Some(BatchMpnn3dStatus::TemplateMismatchAbstained)
     } else {
         None
     };
-    let unmodeled_3d_sites = if mpnn_3d_status.is_some() {
+    let unmodeled_3d_sites = if matches!(
+        mpnn_3d_status,
+        Some(BatchMpnn3dStatus::CovalentPtmGap | BatchMpnn3dStatus::UnmodeledBackboneGap)
+    ) {
         spec.unmodeled_3d_sites
     } else {
         Vec::new()
@@ -2667,6 +2685,7 @@ pub(super) struct ScoredBatchEntrySpec {
     pub(super) site_annotation: BatchSiteAnnotation,
     pub(super) delta_mass_da: Option<f64>,
     pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
+    pub(super) has_template_mismatch_abstained: bool,
 }
 
 pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRankEntry {
@@ -2674,6 +2693,8 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
         Some(BatchMpnn3dStatus::CovalentPtmGap)
     } else if !spec.unmodeled_3d_sites.is_empty() {
         Some(BatchMpnn3dStatus::UnmodeledBackboneGap)
+    } else if spec.has_template_mismatch_abstained {
+        Some(BatchMpnn3dStatus::TemplateMismatchAbstained)
     } else {
         None
     };
@@ -2848,6 +2869,7 @@ fn unscored_parent_anchored_entry(
             unscored_positions: diff.unscored_positions,
             delta_mass_da: (!status.is_outlier()).then_some(delta_mass_da).flatten(),
             unmodeled_3d_sites: diff.unmodeled_3d_sites,
+            has_template_mismatch_abstained: diff.has_template_mismatch_abstained,
             site_annotation,
         }),
         evaluated_potts_multi_sub: false,
@@ -2978,6 +3000,7 @@ fn build_parent_anchored_entry(
             site_annotation,
             delta_mass_da,
             unmodeled_3d_sites: diff.unmodeled_3d_sites,
+            has_template_mismatch_abstained: diff.has_template_mismatch_abstained,
         }),
         evaluated_potts_multi_sub: potts.evaluated_multi_sub,
     }
@@ -3008,6 +3031,7 @@ fn build_unanchored_or_divergent_entry(
             unscored_positions: Vec::new(),
             delta_mass_da: None,
             unmodeled_3d_sites: Vec::new(),
+            has_template_mismatch_abstained: false,
             site_annotation: BatchSiteAnnotation::default(),
         });
     }
@@ -3057,6 +3081,7 @@ fn build_unanchored_or_divergent_entry(
         site_annotation: BatchSiteAnnotation::default(),
         delta_mass_da,
         unmodeled_3d_sites: Vec::new(),
+        has_template_mismatch_abstained: false,
     })
 }
 
@@ -3079,6 +3104,7 @@ fn build_ranked_batch_entries(
                     unscored_positions: Vec::new(),
                     delta_mass_da: None,
                     unmodeled_3d_sites: Vec::new(),
+                    has_template_mismatch_abstained: false,
                     site_annotation: BatchSiteAnnotation::default(),
                 });
             }
@@ -3319,6 +3345,7 @@ mod batch_eval_tests {
             unscored_positions: Vec::new(),
             delta_mass_da: None,
             unmodeled_3d_sites: vec![pos2],
+            has_template_mismatch_abstained: false,
             site_annotation: BatchSiteAnnotation::default(),
         });
         assert_eq!(outlier_entry.mpnn_3d_status, None);
@@ -3377,6 +3404,7 @@ mod batch_eval_tests {
             },
             delta_mass_da: None,
             unmodeled_3d_sites: Vec::new(),
+            has_template_mismatch_abstained: false,
         })
     }
 

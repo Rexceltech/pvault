@@ -2112,6 +2112,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&expressed_res),
             expressed_batch_ref: Some(&expressed_res),
+            batch_ref_cal_span0: None,
             dms_frame: Some(dms_frame),
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
@@ -2161,22 +2162,16 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         residues: long_res.clone(),
         domain_slice_span: None,
     };
-    let mut cache = ChainMpnnCache::default();
+    let (mut cache, long_trunc) = (ChainMpnnCache::default(), &long_res[..long_res.len() - 18]);
     assert!(matches!(
-        eval_mpnn_3d(
-            &long_res[..long_res.len() - 18],
-            &long_p3d,
-            &models,
-            None,
-            &mut cache,
-        ),
+        eval_mpnn_3d(long_trunc, &long_p3d, &models, None, &mut cache),
         Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
             reference: ReferenceAnchor::StructureTemplate { .. },
             ..
         })
     ));
     let trunc_sum = eval_mpnn_3d(
-        &long_res[..long_res.len() - 18],
+        long_trunc,
         &long_p3d,
         &models,
         Some(&long_parent),
@@ -2230,6 +2225,7 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&core_res),
             expressed_batch_ref: Some(&core_res),
+            batch_ref_cal_span0: None,
             dms_frame: None,
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
@@ -2336,6 +2332,7 @@ fn rm158_audit_batch_with_3d_indel() {
     let res = crate::chain_eval::BatchDmsResidues {
         batch_ref: Some(&fx.wt_res),
         expressed_batch_ref: Some(&fx.wt_res),
+        batch_ref_cal_span0: None,
         dms_frame: None,
         parent_folded_core_cargo_span: None,
         invalid_entry_indices: &[],
@@ -3161,7 +3158,7 @@ fn test_pool_pass2_policy_matrix() {
     );
     assert_eq!(
         initial_primary_pool_pass2_policy(&q_def, Some(&parent)),
-        EpistasisPoolPass2Policy::AdaptiveShallow20
+        EpistasisPoolPass2Policy::FullAdaptive
     );
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_def, &map_long, true, &mut lazy_topo),
@@ -6419,4 +6416,92 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
     );
     let flat3 = flatten_check_emissions(&sink3.into_emissions(), std::slice::from_ref(&chain));
     assert!(find_code(&flat3, AuditIssueCode::EvolutionaryFitnessDestabilizing).is_none());
+}
+
+#[test]
+fn wave4b_req3_standalone_vs_batch_parent_parity_and_fitness_source_ssot() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = write_tiny_mpnn_model(tmp.path());
+    // 24-aa hydrophobic SP + 66-aa mature domain (total 90 aa; mature 3D covers 66/66 = 100% of
+    // mature core, and mutant template residue at mature pos 6 triggers TemplateMismatchAbstained).
+    let sp = "MALWMRLLPLLALLALWGPDPAAA";
+    let mature = "FVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRG";
+    let wt = format!("{sp}{mature}");
+    let mut seqs = Vec::new();
+    let alphabet = *b"AVILMFYWST";
+    for idx in 0..24usize {
+        let mut s = wt.as_bytes().to_vec();
+        let pos = 24 + (idx % 40);
+        s[pos] = alphabet[(idx + 3) % alphabet.len()];
+        seqs.push(format!(
+            "H{idx}/1-{} {}",
+            s.len(),
+            String::from_utf8(s).expect("utf8")
+        ));
+    }
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID INS_TEST\n#=GF AC PF99401\nP99401/1-{} {wt}\n{}\n//\n",
+        wt.len(),
+        seqs.join("\n")
+    );
+    // Template has a mutation at mature index 5 (H -> D, expressed pos 30) so H30A abstains!
+    let tpl_mature_str = mutate_ascii(mature, &[(5, b'D')]);
+    let p3d = TestP3dChainSpec::new("2KQP_A", &tpl_mature_str)
+        .secondary("P99401")
+        .resolution(1.80)
+        .build();
+    let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d], false)
+        .with_mpnn_models(Arc::clone(&models));
+
+    let mut q_wt = ConstructAuditQuery::new("");
+    q_wt.parent = Some("P99401");
+    q_wt.intent = ConstructCompartmentIntent::Secreted;
+    let rep_wt = svc.audit_construct(&q_wt).expect("standalone parent");
+
+    let mut_seq = mutate_ascii(&wt, &[(29, b'A')]);
+    let batch_seqs = vec![format!(">H30A\n{mut_seq}")];
+    let mut q_mut = ConstructAuditQuery::new("");
+    q_mut.parent = Some("P99401");
+    q_mut.intent = ConstructCompartmentIntent::Secreted;
+    q_mut.batch_construct_seqs = Some(&batch_seqs);
+    let rep_mut = svc.audit_construct(&q_mut).expect("batch parent");
+
+    // Standalone parent and batch parent must agree on cluster_id, neff, template, and fitness_source.
+    let c_wt = &rep_wt.chains[0];
+    let c_mut = &rep_mut.chains[0];
+    assert_eq!(c_wt.cluster_id, c_mut.cluster_id);
+    assert_eq!(c_wt.neff, c_mut.neff);
+    assert_eq!(
+        c_wt.surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        c_mut
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref())
+    );
+    let chain_src = c_mut
+        .construct_fitness
+        .as_ref()
+        .and_then(|f| f.fitness_source);
+    let meta_src = rep_mut
+        .batch_leaderboard_meta
+        .as_ref()
+        .map(|m| m.fitness_source);
+    assert_eq!(
+        chain_src, meta_src,
+        "chains[0] and batch_leaderboard_meta fitness_source must match"
+    );
+    let row = rep_mut
+        .batch_leaderboard
+        .as_ref()
+        .and_then(|lb| lb.first())
+        .expect("batch row");
+    if meta_src == Some(FitnessSource::MsaPlusMpnn3d) {
+        assert_eq!(row.mpnn_3d_delta_e, None);
+        assert_eq!(
+            row.mpnn_3d_status,
+            Some(pvault_core::epistasis::BatchMpnn3dStatus::TemplateMismatchAbstained)
+        );
+    }
 }
