@@ -27,12 +27,13 @@ use self::profile_math::{
 };
 use crate::colabfold::{
     TarArchiveEntry, clip_a3m_terminal_target_overhangs_in_place,
-    compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
-    select_coverage_aware_range_ids, select_strided_slice_ids,
+    compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
 use crate::p3d_join::P3dJoinIndex;
-use crate::reader::export::VaultExportExt;
-use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
+use crate::reader::export::{VaultExportExt, compute_projected_a3m_cov_and_qid};
+use crate::reader::{
+    CentroidProfile, EmittedRowSpan, MsaHeaderFormat, TransitiveQueryContext, VaultReader,
+};
 use core::cmp::Reverse;
 use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -387,7 +388,13 @@ fn project_cluster_members_into_msa<S: VaultStorage>(
         if qid < TEMPLATE_HOMOLOG_MIN_PCT_ID || qcov < TEMPLATE_HOMOLOG_MIN_COV_PCT {
             continue;
         }
-        let header = reader.format_member_a3m_header(seq_id, MsaHeaderFormat::AccessionOnly);
+        let seq_len = reader.seq_entry(seq_id).map_or(0, |e| e.seq_len);
+        let header = reader.format_member_a3m_header_with_span(
+            seq_id,
+            seq_len,
+            EmittedRowSpan::full_length(seq_len),
+            MsaHeaderFormat::AccessionOnly,
+        );
         let _ = msa.push_projected_homolog(header.as_bytes(), &scratch_row);
     }
 }
