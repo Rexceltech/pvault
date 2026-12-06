@@ -37,8 +37,8 @@ pub use epistasis_pool::{
     POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PooledEpistasisResult,
     PrecomputedPrimarySearchHits, StagedSequenceMsaView, StagedSequencePool,
     VaultIdentityFingerprint, build_pooled_epistasis_table,
-    build_subfamily_weighted_cluster_epistasis_table,
-    excised_domain_host_bounds, stage_pooled_sequence_msa_with_env_vaults,
+    build_subfamily_weighted_cluster_epistasis_table, excised_domain_host_bounds,
+    stage_pooled_sequence_msa_with_env_vaults,
 };
 pub(crate) use export::{
     A3mChunkSlab, ExportedA3mRowSpan, ExportedA3mSlab, subsample_exported_a3m_slab,
