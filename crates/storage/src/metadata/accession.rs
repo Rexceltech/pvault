@@ -1242,6 +1242,7 @@ impl crate::metadata::MetadataIndex {
         }
 
         if state.filtered.is_empty()
+            && !is_delimiter_terminated(bare)
             && !is_canonical_uniprot_accession_ascii_ci(bare)
             && let Some(ref_table) = crate::metadata::global_uniprot_reference()
             && let Some(rec) = ref_table.lookup_member(bare, "")

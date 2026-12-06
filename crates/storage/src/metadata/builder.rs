@@ -2115,9 +2115,15 @@ mod tests {
         assert!(!full_bm.remove_run_compression());
     }
 
+    static GLOBAL_UNIPROT_REF_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_lookup_accession_stem_symmetric_o_log_b_and_delimiter_guards() -> anyhow::Result<()> {
         use crate::config::QueryBudgetScope;
+
+        let _ref_lock = GLOBAL_UNIPROT_REF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
         b.push_sequence("sp|P00533|EGFR_HUMAN", "EGFR", TaxId::new(9606), None, 1210)?;
@@ -2282,6 +2288,9 @@ mod tests {
                 set_global_uniprot_reference(None);
             }
         }
+        let _ref_lock = GLOBAL_UNIPROT_REF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _reset = ResetGlobalRef;
         set_global_uniprot_reference(None);
 
@@ -2349,6 +2358,13 @@ mod tests {
                 idx.lookup_accession_stem_with_pipe_ceiling("EGFR_HUMAN", NonZeroU32::MAX, 16);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].1, "sp|P00533|EGFR_HUMAN");
+            for bad_trailing in ["P00533_", "EGFR_HUMAN_", "UniRef100_P00533_"] {
+                assert!(
+                    idx.lookup_accession_stem_with_pipe_ceiling(bad_trailing, NonZeroU32::MAX, 16)
+                        .is_empty(),
+                    "trailing-delimiter query '{bad_trailing}' must not match via global_uniprot_reference"
+                );
+            }
             assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
         }
 
@@ -2375,6 +2391,9 @@ mod tests {
         use crate::config::QueryBudgetScope;
         use crate::metadata::set_global_uniprot_reference;
 
+        let _ref_lock = GLOBAL_UNIPROT_REF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         set_global_uniprot_reference(None);
         let idx = build_66_bucket_mixed_pipe_test_index()?;
 
