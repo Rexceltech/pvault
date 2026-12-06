@@ -9,9 +9,9 @@
 //!   `INV-P1D-COALIGNED-DEDUP-3` `BySeqHash` sibling expansion (`for_each_p1d_hit_with_seq_hash_siblings`).
 
 use super::hhsearch_db::{
-    EmittedTemplateChain, MAX_TIER1_CENTROID_DP_CELLS, MAX_TIER2_SYNCMER_PROBES_PER_BATCH,
-    Pdb70SynthesisBounds, TemplateProfileContext, TemplateProfileTierCounts,
-    synthesize_pdb70_ffindex_bundle,
+    CooperativeByteBudget, EmittedTemplateChain, MAX_TIER1_CENTROID_DP_CELLS,
+    MAX_TIER2_SYNCMER_PROBES_PER_BATCH, Pdb70SynthesisBounds, TemplateProfileContext,
+    TemplateProfileTierCounts, synthesize_pdb70_ffindex_bundle,
 };
 use crate::colabfold::{TarArchiveEntry, build_colabfold_tar_gz};
 use crate::reader::VaultSearchExt;
@@ -826,15 +826,30 @@ struct RenderedCifBatch {
 fn render_single_pending_pdb_group(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     mut group: PendingPdbGroup,
+    budget: &CooperativeByteBudget,
 ) -> Option<([u8; 4], String, IsolatedLoadedGroup)> {
+    if budget.is_exceeded() {
+        return None;
+    }
     group.chains.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let pdb_code_str = core::str::from_utf8(&group.pdb_code).unwrap_or("tmpl");
     let loaded: Vec<(String, ResolvedP3dChain)> = group
         .chains
         .into_iter()
-        .filter_map(|(label, cid)| p3d.load_chain(cid).ok().map(|chain| (label, chain)))
+        .filter_map(|(label, cid)| {
+            if budget.is_exceeded() {
+                return None;
+            }
+            p3d.load_chain(cid).ok().map(|chain| (label, chain))
+        })
         .collect();
+    if budget.is_exceeded() {
+        return None;
+    }
     let isolated = format_loaded_group_isolated(pdb_code_str, loaded)?;
+    if !budget.try_reserve(isolated.cif_bytes.len()) {
+        return None;
+    }
     Some((group.pdb_code, format!("{pdb_code_str}.cif"), isolated))
 }
 
@@ -843,18 +858,26 @@ fn render_pending_pdb_groups(
     pending_groups: Vec<PendingPdbGroup>,
     max_uncompressed_bytes: usize,
 ) -> anyhow::Result<RenderedCifBatch> {
+    let budget = CooperativeByteBudget::new(max_uncompressed_bytes);
     let rendered_groups: Vec<Option<([u8; 4], String, IsolatedLoadedGroup)>> =
         if pending_groups.len() > 1 {
             pending_groups
                 .into_par_iter()
-                .map(|group| render_single_pending_pdb_group(p3d, group))
+                .map(|group| render_single_pending_pdb_group(p3d, group, &budget))
                 .collect()
         } else {
             pending_groups
                 .into_iter()
-                .map(|group| render_single_pending_pdb_group(p3d, group))
+                .map(|group| render_single_pending_pdb_group(p3d, group, &budget))
                 .collect()
         };
+
+    if budget.is_exceeded() {
+        anyhow::bail!(
+            "ColabFold template batch uncompressed payload (>{} bytes) exceeds maximum of {max_uncompressed_bytes} bytes",
+            budget.used_bytes()
+        );
+    }
 
     let mut rendered_cifs: Vec<(String, Vec<u8>)> = Vec::with_capacity(rendered_groups.len());
     let mut emitted_template_chains: Vec<EmittedTemplateChain> = Vec::new();
@@ -925,7 +948,7 @@ fn export_p3d_templates_tar_gz_with_limits<S: VaultStorage>(
     // Stage 1: Lightweight metadata-only resolution & total-chain cap enforcement (zero .p3d.pack I/O).
     let pending_groups = collect_pending_pdb_groups(p3d, &unique_ids, limits)?;
 
-    // Stage 2: One-PDB-group-at-a-time chain loading, per-chain fault isolation, and byte-capped formatting.
+    // Stage 2: Parallel chain loading, per-chain fault isolation, and cooperative byte-capped formatting.
     let cif_batch = render_pending_pdb_groups(p3d, pending_groups, limits.uncompressed_bytes)?;
     let mut cumulative_bytes = cif_batch.cumulative_bytes;
 
@@ -1561,6 +1584,97 @@ mod template_archive_tests {
         );
         assert!(!unm_cif.contains(" NZ "));
         assert!(!unm_cif.contains(" SG "));
+    }
+
+    #[test]
+    fn parallel_multi_pdb_cooperative_byte_cap_enforced_deterministically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("multi_cap.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+        let accessions = ["1aa1_A", "2bb2_A", "3cc3_A", "4dd4_A", "5ee5_A"];
+        for (idx, acc) in accessions.iter().enumerate() {
+            writer
+                .add_chain(make_synthetic_chain(
+                    acc,
+                    40 + idx * 2,
+                    StructureSource::WwPdb,
+                    Some(180),
+                ))
+                .expect("add chain");
+        }
+        writer.finish(&p3d_path).expect("finish p3d");
+        let p3d = StructureVaultReader::<LocalP3dMmapStorage>::open_path(&p3d_path).expect("open");
+        let ids: Vec<PdbTemplateId> = accessions
+            .iter()
+            .map(|id| PdbTemplateId::parse_wire_id(id).expect("valid id"))
+            .collect();
+
+        // Measure exact full 5-PDB archive uncompressed breakdown (.cif + pdb70_*.ff*)
+        let full = export_p3d_templates_tar_gz(&p3d, &ids).expect("full 5-PDB export");
+        let entries = extract_ustar_gz_bytes(&full.tarball_gz);
+        let cif_total: usize = entries
+            .iter()
+            .filter(|(n, _)| is_cif_filename(n))
+            .map(|(_, b)| b.len())
+            .sum();
+        let total_uncomp: usize = entries.iter().map(|(_, b)| b.len()).sum();
+        assert!(cif_total > 0 && total_uncomp > cif_total);
+
+        // 1. Tight cap bisecting Stage 2 parallel .cif rendering -> deterministic Err("exceeds maximum")
+        let err_stage2 =
+            export_p3d_templates_tar_gz_with_limits::<pvault_storage::backend::LocalMmapStorage>(
+                &p3d,
+                &ids,
+                TemplateBatchLimits {
+                    uncompressed_bytes: cif_total / 2,
+                    ..TemplateBatchLimits::default()
+                },
+                TemplateProfileContext::empty(),
+            )
+            .expect_err("Stage 2 cooperative parallel byte cap must fail closed");
+        assert!(
+            err_stage2.to_string().contains("exceeds maximum"),
+            "unexpected Stage 2 cap error: {err_stage2}"
+        );
+
+        // 2. Cap allowing all 5 .cif files but bisecting Stage 3 Phase C parallel pdb70 formatting
+        let mid_stage3 = cif_total + (total_uncomp - cif_total) / 2;
+        let err_stage3 =
+            export_p3d_templates_tar_gz_with_limits::<pvault_storage::backend::LocalMmapStorage>(
+                &p3d,
+                &ids,
+                TemplateBatchLimits {
+                    uncompressed_bytes: mid_stage3,
+                    ..TemplateBatchLimits::default()
+                },
+                TemplateProfileContext::empty(),
+            )
+            .expect_err("Stage 3 Phase C cooperative parallel byte cap must fail closed");
+        assert!(
+            err_stage3.to_string().contains("exceeds maximum"),
+            "unexpected Stage 3 cap error: {err_stage3}"
+        );
+
+        // 3. Exact total_uncomp cap -> succeeds deterministically with exact first-seen .cif order
+        let exact =
+            export_p3d_templates_tar_gz_with_limits::<pvault_storage::backend::LocalMmapStorage>(
+                &p3d,
+                &ids,
+                TemplateBatchLimits {
+                    uncompressed_bytes: total_uncomp,
+                    ..TemplateBatchLimits::default()
+                },
+                TemplateProfileContext::empty(),
+            )
+            .expect("exact total_uncomp cap must succeed");
+        let exact_cifs: Vec<String> = extract_ustar_gz_cifs(&exact.tarball_gz)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            exact_cifs,
+            vec!["1aa1.cif", "2bb2.cif", "3cc3.cif", "4dd4.cif", "5ee5.cif"]
+        );
     }
 
     fn verify_and_log_production_p3d_chain(

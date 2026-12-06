@@ -35,6 +35,7 @@ use crate::reader::export::VaultExportExt;
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use core::cmp::Reverse;
 use core::num::NonZeroU16;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     CompositionBiasMode, ScoringMode, SeqAlignmentOptions, SeqLocalCentroidSpec,
@@ -713,6 +714,66 @@ fn try_tier2_syncmer_for_sequence<S: VaultStorage>(
     (msa.homolog_count() > 0).then_some(msa)
 }
 
+/// Lock-free cooperative byte budget bounding retained memory across parallel `.cif` and `pdb70`
+/// formatting tasks (`INV-CF-PDB70-CAP-5`).
+///
+/// Any worker whose formatted payload would push retained bytes above `limit` immediately drops its
+/// buffer and trips `exceeded`, causing unstarted tasks to bail before decoding or formatting.
+pub(super) struct CooperativeByteBudget {
+    limit: usize,
+    used: AtomicUsize,
+    exceeded: AtomicBool,
+}
+
+impl CooperativeByteBudget {
+    #[inline]
+    #[must_use]
+    pub(super) const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+            exceeded: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn is_exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Relaxed)
+    }
+
+    /// Atomically reserves `bytes` against `self.limit` without integer wraparound.
+    /// Returns `false` and trips `exceeded` when the reservation would breach `self.limit`.
+    #[inline]
+    #[must_use]
+    pub(super) fn try_reserve(&self, bytes: usize) -> bool {
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                self.exceeded.store(true, Ordering::Relaxed);
+                return false;
+            };
+            if next > self.limit {
+                self.exceeded.store(true, Ordering::Relaxed);
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn used_bytes(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
 /// Cohesive bounds struct allowing deterministic unit tests to exercise DP-cell & Tier-2 probe limits.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Pdb70SynthesisBounds {
@@ -788,12 +849,35 @@ fn format_emitted_chain_entry(
     }
 }
 
+fn format_emitted_chain_entry_bounded(
+    item: &EmittedTemplateChain,
+    gp: &ResolvedGroupProfile,
+    dssp: &TemplateDsspTrack,
+    budget: &CooperativeByteBudget,
+) -> Option<SynthesizedPdb70Entry> {
+    if budget.is_exceeded() {
+        return None;
+    }
+    let entry = format_emitted_chain_entry(item, gp, dssp);
+    let data_bytes = entry
+        .a3m_bytes
+        .len()
+        .saturating_add(entry.hhm_bytes.len())
+        .saturating_add(entry.cs219_bytes.len())
+        .saturating_add(3);
+    if !budget.try_reserve(data_bytes) {
+        return None;
+    }
+    Some(entry)
+}
+
 fn run_phase_c_format_entries(
     chains: &[EmittedTemplateChain],
     unique_groups: &[UniqueTemplateSeqGroup],
     resolved_msas: Vec<(TemplateProfileTier, FlatProjectedMsa)>,
     dssp_tracks: &[TemplateDsspTrack],
-) -> (Vec<SynthesizedPdb70Entry>, TemplateProfileTierCounts) {
+    bounds: Pdb70SynthesisBounds,
+) -> anyhow::Result<(Vec<SynthesizedPdb70Entry>, TemplateProfileTierCounts)> {
     let group_profiles: Vec<ResolvedGroupProfile> = if resolved_msas.len() > 1 {
         resolved_msas
             .into_par_iter()
@@ -822,29 +906,42 @@ fn run_phase_c_format_entries(
         }
     }
 
-    let entries: Vec<SynthesizedPdb70Entry> = if chains.len() > 1 {
+    let budget = CooperativeByteBudget::new(bounds.max_remaining_bytes);
+    let raw_entries: Vec<Option<SynthesizedPdb70Entry>> = if chains.len() > 1 {
         (0..chains.len())
             .into_par_iter()
             .map(|c_idx| {
-                format_emitted_chain_entry(
+                format_emitted_chain_entry_bounded(
                     &chains[c_idx],
                     &group_profiles[chain_to_group[c_idx]],
                     &dssp_tracks[c_idx],
+                    &budget,
                 )
             })
             .collect()
     } else {
         (0..chains.len())
             .map(|c_idx| {
-                format_emitted_chain_entry(
+                format_emitted_chain_entry_bounded(
                     &chains[c_idx],
                     &group_profiles[chain_to_group[c_idx]],
                     &dssp_tracks[c_idx],
+                    &budget,
                 )
             })
             .collect()
     };
-    (entries, tier_counts)
+
+    if budget.is_exceeded() {
+        anyhow::bail!(
+            "ColabFold template batch uncompressed payload (>.cif + pdb70 > {} remaining bytes) exceeds maximum of {} bytes",
+            bounds.max_remaining_bytes,
+            bounds.total_cap_bytes
+        );
+    }
+
+    let entries: Vec<SynthesizedPdb70Entry> = raw_entries.into_iter().flatten().collect();
+    Ok((entries, tier_counts))
 }
 
 /// Synthesizes all 6 `pdb70_{a3m,hhm,cs219}.ff{data,index}` database files on the fly for the
@@ -912,9 +1009,9 @@ pub(super) fn synthesize_pdb70_ffindex_bundle<S: VaultStorage>(
         bounds.max_tier2_probes,
     );
 
-    // Phase C: Single outer par_iter computing per-unique-sequence HMM profiles, then per-chain formatting.
+    // Phase C: Single outer par_iter computing per-unique-sequence HMM profiles, then byte-capped per-chain formatting.
     let (mut entries, tier_counts) =
-        run_phase_c_format_entries(chains, &unique_groups, resolved_msas, &dssp_tracks);
+        run_phase_c_format_entries(chains, &unique_groups, resolved_msas, &dssp_tracks, bounds)?;
 
     let files = build_sorted_ffindex_files(
         &mut entries,
