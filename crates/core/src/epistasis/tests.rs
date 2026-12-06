@@ -1538,7 +1538,12 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
         preproj[20 + i] = Some(aa);
     }
     let scan = table.collect_mutated_sites_with_insertions(&preproj, &[]);
-    let defect = format_top_defect(&scan.sites, scan.worst_single, None);
+    let defect = super::parsers::TopDefectCandidate::from_projected_scan(
+        &scan.sites,
+        scan.worst_single,
+        None,
+    )
+    .render();
     assert!(defect.starts_with("S48A "));
 }
 
@@ -3623,8 +3628,9 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
     let mut at_col_unmodeled: Vec<Option<Residue>> = centroid.iter().copied().map(Some).collect();
     at_col_unmodeled[2] = Some(alt_ne(centroid[2]));
     at_col_unmodeled[3] = Some(alt_ne(centroid[3]));
-    let (_, epi_unmodeled, raw_mpnn_unmodeled) =
+    let out_unmodeled =
         table.adjust_batch_scores_with_mpnn(&at_col_unmodeled, -3.0, -2.4, mpnn_ctx);
+    let (epi_unmodeled, raw_mpnn_unmodeled) = (out_unmodeled.adj_epi, out_unmodeled.mpnn_raw_nats);
     assert!(
         (epi_unmodeled - (-2.4)).abs() < 1e-5,
         "Unmodeled 3D mutated pair must keep 100% MSA pairwise residual (-2.4), got {epi_unmodeled}"
@@ -3635,8 +3641,9 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
     let mut at_col_mixed: Vec<Option<Residue>> = centroid.iter().copied().map(Some).collect();
     at_col_mixed[2] = Some(alt_ne(centroid[2]));
     at_col_mixed[5] = Some(alt_ne(centroid[5]));
-    let (_, epi_mixed, _) =
-        table.adjust_batch_scores_with_mpnn(&at_col_mixed, -3.0, -2.4, mpnn_ctx);
+    let epi_mixed = table
+        .adjust_batch_scores_with_mpnn(&at_col_mixed, -3.0, -2.4, mpnn_ctx)
+        .adj_epi;
     assert!(
         (epi_mixed - (-2.4)).abs() < 1e-5,
         "Mixed 1-mapped + 1-unmodeled pair must not halve pairwise residual (-2.4), got {epi_mixed}"
@@ -3646,8 +3653,8 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
     let mut at_col_mapped: Vec<Option<Residue>> = centroid.iter().copied().map(Some).collect();
     at_col_mapped[5] = Some(alt_ne(centroid[5]));
     at_col_mapped[6] = Some(alt_ne(centroid[6]));
-    let (_, epi_mapped, raw_mpnn_mapped) =
-        table.adjust_batch_scores_with_mpnn(&at_col_mapped, -3.0, -2.4, mpnn_ctx);
+    let out_mapped = table.adjust_batch_scores_with_mpnn(&at_col_mapped, -3.0, -2.4, mpnn_ctx);
+    let (epi_mapped, raw_mpnn_mapped) = (out_mapped.adj_epi, out_mapped.mpnn_raw_nats);
     assert!(
         (epi_mapped - (-1.2)).abs() < 1e-5,
         "Fully mapped 3D pair must halve pairwise residual (-2.4 -> -1.2), got {epi_mapped}"
@@ -3805,7 +3812,10 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
                     reference_envelope: table.aligned_centroid_envelope(&wt),
                     mpnn_context: mpnn_ctx,
                     indel_3d_context: None,
-                    parent_folded_core_cols: Some((core_off, core_off + 79)),
+                    parent_folded_core_cols: super::types::span0_from_inclusive(
+                        core_off,
+                        core_off + 79,
+                    ),
                     ..BatchEvalOptions::default()
                 },
             )
@@ -3916,7 +3926,7 @@ fn rw3_batch_kras_divergent_ortholog_fallback_and_mpnn3d_only_parity() {
         &mpnn_ddg,
         Some(&buried_mask),
         &panel,
-        Some((0, 79)),
+        super::types::span0_from_inclusive(0, 79),
     )
     .expect("mpnn 3d only batch");
     let by_m = |name: &str| {
@@ -4529,12 +4539,13 @@ fn rm153_cross_surface_single_mutation_parity() {
         site_safety: EpistasisSiteSafetyContext::default(),
     };
     let at_col: Vec<Option<Residue>> = query.iter().copied().map(Some).collect();
-    let (b_ind, b_epi, _) = table.adjust_batch_scores_with_mpnn(
+    let b_out = table.adjust_batch_scores_with_mpnn(
         &at_col,
         msa_sum.delta_e_indep,
         msa_sum.delta_e_epistatic,
         batch_ctx,
     );
+    let (b_ind, b_epi) = (b_out.adj_indep, b_out.adj_epi);
     let dms_raw = table
         .sweep_window_single_mutants_unfiltered(
             Some(&centroid),
@@ -7943,6 +7954,67 @@ fn batch_entry_by_label<'a>(
         .expect(lbl)
 }
 
+fn assert_tem1_c75a_disulfide_guardrail(
+    without_track: &crate::epistasis::BatchEvalResult,
+    with_track: &crate::epistasis::BatchEvalResult,
+) {
+    for lbl in ["WT", "SAFE_REV"] {
+        assert_eq!(
+            batch_entry_by_label(without_track, lbl)
+                .composite_score
+                .map(f32::to_bits),
+            batch_entry_by_label(with_track, lbl)
+                .composite_score
+                .map(f32::to_bits),
+            "site_track disulfide flag must cause ZERO composite_score drift on non-disulfide {lbl}"
+        );
+    }
+    let c75a_raw = batch_entry_by_label(without_track, "C75A_like")
+        .composite_score
+        .expect("raw score");
+    assert!(c75a_raw > 0.5);
+    let c75a = batch_entry_by_label(with_track, "C75A_like");
+    let expected_penalized = super::types::apply_3d_disulfide_break_penalty(c75a_raw);
+    assert!(
+        c75a.composite_score
+            .is_some_and(|s| (s - expected_penalized).abs() < 1e-5
+                && s <= super::types::DISULFIDE_BREAK_MAX_COMPOSITE_BITS),
+        "disulfide-breaking C75A_like must fold Pace/Betz penalty into composite_score: {c75a:?}"
+    );
+    assert!(
+        c75a.top_defect
+            .as_deref()
+            .is_some_and(|td| td.contains("SS-break")),
+        "C75A_like top_defect must report SS-break: {:?}",
+        c75a.top_defect
+    );
+    assert!(
+        c75a.mpnn_3d_delta_e
+            .is_some_and(|m| (m - (-1.075)).abs() < 1e-4)
+    );
+    assert!(c75a.breaks_3d_disulfide);
+    assert_eq!(
+        c75a.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+    assert_eq!(
+        batch_entry_by_label(without_track, "C75A_like").effect_class,
+        Some(MutationalEffectClass::DiscordantMsa3d)
+    );
+    let ordered: Vec<&str> = with_track
+        .entries
+        .iter()
+        .map(|e| e.construct_label.as_str())
+        .collect();
+    assert_eq!(ordered, vec!["SAFE_REV", "WT", "C75A_like"]);
+    for pair in with_track.entries.windows(2) {
+        assert!(
+            pair[0].composite_score.expect("a") >= pair[1].composite_score.expect("b"),
+            "leaderboard must be strictly monotonic in composite_score DESC"
+        );
+    }
+}
+
 #[test]
 fn issue_2_1_evaluate_construct_batch_tem1_c75a_disulfide_and_mpnn_guardrail() {
     use crate::epistasis::site_context::{PerResidue3dSiteTrack, Site1dFlags};
@@ -8009,42 +8081,5 @@ fn issue_2_1_evaluate_construct_batch_tem1_c75a_disulfide_and_mpnn_guardrail() {
             )
             .expect("batch")
     };
-    let (without_track, with_track) = (run(None), run(Some(&site_track)));
-
-    for lbl in ["WT", "C75A_like", "SAFE_REV"] {
-        assert_eq!(
-            batch_entry_by_label(&without_track, lbl)
-                .composite_score
-                .map(f32::to_bits),
-            batch_entry_by_label(&with_track, lbl)
-                .composite_score
-                .map(f32::to_bits),
-            "site_track disulfide flag must cause ZERO composite_score drift on {lbl}"
-        );
-    }
-
-    let c75a = batch_entry_by_label(&with_track, "C75A_like");
-    assert!(c75a.composite_score.is_some_and(|s| s > 0.5));
-    assert!(
-        c75a.mpnn_3d_delta_e
-            .is_some_and(|m| (m - (-1.075)).abs() < 1e-4)
-    );
-    assert!(c75a.breaks_3d_disulfide);
-    assert_eq!(
-        c75a.effect_class,
-        Some(MutationalEffectClass::Destabilizing3d)
-    );
-    // Without `site_track` disulfide lock, favorable MSA (+2.0) vs borderline negative rigid-backbone
-    // MPNN (-1.075) classifies as `DiscordantMsa3d` (Direction A); `with_track`'s `DISULFIDE` lock
-    // overrides discordance to `Destabilizing3d`.
-    assert_eq!(
-        batch_entry_by_label(&without_track, "C75A_like").effect_class,
-        Some(MutationalEffectClass::DiscordantMsa3d)
-    );
-    let ordered: Vec<&str> = with_track
-        .entries
-        .iter()
-        .map(|e| e.construct_label.as_str())
-        .collect();
-    assert_eq!(ordered, vec!["SAFE_REV", "WT", "C75A_like"]);
+    assert_tem1_c75a_disulfide_guardrail(&run(None), &run(Some(&site_track)));
 }

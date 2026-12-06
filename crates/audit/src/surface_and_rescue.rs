@@ -2272,6 +2272,8 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
 
     for dom in domains {
         let dssp = dom.template.dssp();
+        let quality = dom.template.quality_track();
+        let exp_z = quality.exp_bfactor_z_scores(dom.template.atoms0.len());
         let oligomer_ctx = mpnn_cache.resolve_or_cache_oligomer_context(dom.template.as_ref());
         let iface_contacts = oligomer_ctx
             .as_deref()
@@ -2288,6 +2290,12 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
                     continue;
                 };
                 let slot = &mut track.entries[construct_q];
+                if dom.template.atoms0.get(a_idx).is_some_and(|a| {
+                    a.ca[0].is_finite() && a.ca[1].is_finite() && a.ca[2].is_finite()
+                }) && quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
+                {
+                    slot.clear_1d_idr_for_ordered_3d();
+                }
                 if let Some(spot) = dom.per_res_hse.get(a_idx) {
                     slot.burial = Some(ResidueBurialClass::from_hse_up(u16::from(spot.hse_up)));
                 }

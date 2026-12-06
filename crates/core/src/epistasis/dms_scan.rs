@@ -2,7 +2,9 @@
 //! Orchestration (`pvault_core::epistasis::dms_scan`).
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
-use super::evaluator::HoistedClusterEpistasisTable;
+use super::evaluator::{
+    HoistedClusterEpistasisTable, PairwiseEpistasisSite, PairwiseMpnnSiteWeights,
+};
 use super::mpnn_ensemble::{
     BatchMpnnContext, CompartmentRedoxRegime, MpnnEnsembleScale, MsaFusionContext,
     OXIDIZING_DMS_REDOX_CYS_NOTE, SiteFusionBaseline, SiteFusionReliability, adaptive_mpnn_weight,
@@ -12,8 +14,8 @@ use super::msa_mi::{
     SampledRowBitmask, column_pair_damped_mi_bits_prehoisted, pairwise_epistatic_log2_bits,
 };
 use super::types::{
-    BatchEvalOptions, BatchParentPolicy, DmsCoordinateFrame, DmsDoubleMutantEntry,
-    DmsSingleMutantEntry, DmsWindowTarget, HoistedConstructSuiteReport,
+    BatchEvalOptions, BatchPairwiseEpistasisMode, BatchParentPolicy, DmsCoordinateFrame,
+    DmsDoubleMutantEntry, DmsSingleMutantEntry, DmsWindowTarget, HoistedConstructSuiteReport,
     HoistedConstructSuiteRequest, WindowedDmsReport, WindowedDmsScanOptions,
 };
 use super::{
@@ -50,6 +52,44 @@ struct DmsSingleSweepOutcome {
     evaluated: u32,
     any_msa_scored: bool,
     any_mpnn_3d_scored: bool,
+}
+
+struct DmsDoubleSweepOutcome {
+    doubles: Vec<DmsDoubleMutantEntry>,
+    evaluated: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CoupledColumnPair {
+    col_a: usize,
+    col_b: usize,
+    mi_apc_bits: f32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CoupledPairMutACtx {
+    c_mut_a: u32,
+    c_min_a: u32,
+    pmi_cross_ab: f32,
+    delta_a: f32,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct DmsSiteBlendOutcome {
+    delta_bits: f32,
+    mpnn_weights: PairwiseMpnnSiteWeights,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct PolyBitmaskEntry {
+    col_idx: usize,
+    start: usize,
+    end: usize,
+}
+
+struct HoistedPolyBitmasks {
+    entries: Vec<PolyBitmaskEntry>,
+    slab: Vec<SampledRowBitmask>,
 }
 
 #[derive(Copy, Clone)]
@@ -264,8 +304,9 @@ impl HoistedClusterEpistasisTable {
         };
         sort_truncate_and_rank_dms_singles(&mut single_mutants, effective_k);
 
-        let (mut double_mutants, evaluated_double_mutants) =
-            self.sweep_window_double_mutants(&ctx, opts);
+        let double_sweep = self.sweep_window_double_mutants(&ctx, opts);
+        let mut double_mutants = double_sweep.doubles;
+        let evaluated_double_mutants = double_sweep.evaluated;
         double_mutants.sort_by(|a, b| {
             b.composite_score
                 .total_cmp(&a.composite_score)
@@ -315,13 +356,22 @@ impl HoistedClusterEpistasisTable {
         let (batch_evaluated_count, batch_leaderboard_meta, batch_leaderboard) =
             match req.batch_construct_seqs {
                 Some(seqs) if !seqs.is_empty() => {
+                    let pairwise_epistasis = if self.potts_model().is_some() {
+                        BatchPairwiseEpistasisMode::PottsPairwise
+                    } else {
+                        BatchPairwiseEpistasisMode::Disabled
+                    };
                     let batch_opts = match req.base_residues.filter(|r| !r.is_empty()) {
                         Some(base) => BatchEvalOptions {
                             parent_policy: BatchParentPolicy::ContextualParent(base),
                             reference_envelope: self.aligned_centroid_envelope(base),
+                            pairwise_epistasis,
                             ..BatchEvalOptions::default()
                         },
-                        None => BatchEvalOptions::default(),
+                        None => BatchEvalOptions {
+                            pairwise_epistasis,
+                            ..BatchEvalOptions::default()
+                        },
                     };
                     let res = self.evaluate_construct_batch_with_options(seqs, batch_opts)?;
                     let count = res.entries.len();
@@ -758,16 +808,19 @@ impl HoistedClusterEpistasisTable {
         &self,
         ctx: &PreparedDmsWindowContext,
         opts: WindowedDmsScanOptions<'_>,
-    ) -> (Vec<DmsDoubleMutantEntry>, u32) {
+    ) -> DmsDoubleSweepOutcome {
         let extra_locked_construct_mask = opts.extra_locked_construct_mask;
         let mpnn_context = opts.mpnn_context;
         let redox_regime = opts.redox_regime;
-        if self.sampled_rows == 0
+        if (self.sampled_rows == 0 && self.potts_model().is_none())
             || ctx.targets.is_empty()
             || !self.effective_neff.is_finite()
             || self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
         {
-            return (Vec::new(), 0);
+            return DmsDoubleSweepOutcome {
+                doubles: Vec::new(),
+                evaluated: 0,
+            };
         }
 
         let candidate_pairs =
@@ -775,7 +828,8 @@ impl HoistedClusterEpistasisTable {
         let mut doubles = Vec::new();
         let mut evaluated_double_mutants = 0u32;
 
-        for (col_a, col_b, mi_apc_bits) in candidate_pairs {
+        for cp in candidate_pairs {
+            let (col_a, col_b, mi_apc_bits) = (cp.col_a, cp.col_b, cp.mi_apc_bits);
             if !mi_apc_bits.is_finite()
                 || mi_apc_bits <= 0.0
                 || !self.are_columns_coupled_3d(col_a, col_b)
@@ -819,7 +873,10 @@ impl HoistedClusterEpistasisTable {
                 ));
         }
 
-        (doubles, evaluated_double_mutants)
+        DmsDoubleSweepOutcome {
+            doubles,
+            evaluated: evaluated_double_mutants,
+        }
     }
 
     #[inline]
@@ -829,12 +886,16 @@ impl HoistedClusterEpistasisTable {
         site_fusion: DmsSiteFusion<'_>,
         ref_aa: Residue,
         alt_aa: Residue,
-    ) -> f32 {
+    ) -> DmsSiteBlendOutcome {
         match site_fusion {
-            DmsSiteFusion::MsaOnly => raw_indep + raw_epi,
-            DmsSiteFusion::UnmodeledIdrIn3d(base) => {
-                base.msa_eff * raw_indep + base.msa_eff_epi() * raw_epi
-            }
+            DmsSiteFusion::MsaOnly => DmsSiteBlendOutcome {
+                delta_bits: raw_indep + raw_epi,
+                mpnn_weights: PairwiseMpnnSiteWeights::default(),
+            },
+            DmsSiteFusion::UnmodeledIdrIn3d(base) => DmsSiteBlendOutcome {
+                delta_bits: base.msa_eff * raw_indep + base.msa_eff_epi() * raw_epi,
+                mpnn_weights: PairwiseMpnnSiteWeights::default(),
+            },
             DmsSiteFusion::Mapped3d(col) => {
                 match mpnn_relative_ddg(col.row, ref_aa, alt_aa).into_finite() {
                     Some(ddg) => {
@@ -844,11 +905,22 @@ impl HoistedClusterEpistasisTable {
                             raw_epi,
                             ddg,
                         );
-                        (terms.msa_eff_indep * raw_indep
+                        let delta_bits = (terms.msa_eff_indep * raw_indep
                             + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
-                            + terms.msa_eff_epi * raw_epi
+                            + terms.msa_eff_epi * raw_epi;
+                        DmsSiteBlendOutcome {
+                            delta_bits,
+                            mpnn_weights: PairwiseMpnnSiteWeights {
+                                mapped_3d: true,
+                                w_base: 1.0 - col.baseline.msa_eff,
+                                w_rebal: 1.0 - terms.msa_eff_rebal,
+                            },
+                        }
                     }
-                    None => raw_indep + raw_epi,
+                    None => DmsSiteBlendOutcome {
+                        delta_bits: raw_indep + raw_epi,
+                        mpnn_weights: PairwiseMpnnSiteWeights::default(),
+                    },
                 }
             }
         }
@@ -891,11 +963,10 @@ impl HoistedClusterEpistasisTable {
         pair: DmsCoupledPairSpec,
         mut_a: Residue,
         mut_mask_a: SampledRowBitmask,
-        a_ctx: (u32, u32, f32, f32),
+        a_ctx: CoupledPairMutACtx,
         b_ctx: &CoupledPairSweepB<'_>,
         doubles: &mut Vec<DmsDoubleMutantEntry>,
     ) -> u32 {
-        let (c_mut_a, c_min_a, pmi_cross_ab, delta_a) = a_ctx;
         let mut evaluated = 0u32;
         for &mut_b in &Residue::ALL[..20] {
             let b_idx = mut_b.as_usize();
@@ -912,12 +983,13 @@ impl HoistedClusterEpistasisTable {
             if c_mut_ab == 0 {
                 continue;
             }
-            let pmi_mut = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, b_ctx.n_ij);
+            let pmi_mut =
+                pairwise_epistatic_log2_bits(c_mut_ab, a_ctx.c_mut_a, c_mut_b, b_ctx.n_ij);
             let epistatic_synergy = Self::double_mutant_synergy_from_cycle(
-                c_min_a.min(c_mut_b),
+                a_ctx.c_min_a.min(c_mut_b),
                 pmi_mut,
                 b_ctx.pmi_wt,
-                pmi_cross_ab,
+                a_ctx.pmi_cross_ab,
                 b_ctx.pmi_cross_ba_arr[b_idx],
                 b_ctx.mode_gate,
             ) * b_ctx.synergy_scale;
@@ -931,15 +1003,100 @@ impl HoistedClusterEpistasisTable {
                 b_ctx.fusion_b,
                 pair.ref_b,
                 mut_b,
-            );
+            )
+            .delta_bits;
             doubles.push(build_dms_double_mutant_entry(
                 pair,
                 mut_a,
                 mut_b,
-                delta_a + delta_b,
+                a_ctx.delta_a + delta_b,
                 epistatic_synergy,
                 b_ctx.redox_regime,
             ));
+        }
+        evaluated
+    }
+
+    fn sweep_coupled_pair_potts(
+        &self,
+        pair: DmsCoupledPairSpec,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+        redox_regime: CompartmentRedoxRegime,
+        doubles: &mut Vec<DmsDoubleMutantEntry>,
+    ) -> u32 {
+        let (ref_a_idx, ref_b_idx) = (pair.ref_a.as_usize(), pair.ref_b.as_usize());
+        let (base_indep_a, base_epi_a) = self.site_delta_e_parts(pair.col_a, pair.ref_a);
+        let (base_indep_b, base_epi_b) = self.site_delta_e_parts(pair.col_b, pair.ref_b);
+        let fusion_a = self.resolve_dms_site_fusion(mpnn_context, pair.col_a);
+        let fusion_b = self.resolve_dms_site_fusion(mpnn_context, pair.col_b);
+
+        let mut blends_b = [DmsSiteBlendOutcome::default(); 20];
+        for &mut_b in &Residue::ALL[..20] {
+            let b_idx = mut_b.as_usize();
+            if b_idx == ref_b_idx {
+                continue;
+            }
+            let (cand_indep_b, cand_epi_b) = self.site_delta_e_parts(pair.col_b, mut_b);
+            blends_b[b_idx] = Self::blend_dms_site_delta_parts(
+                cand_indep_b - base_indep_b,
+                cand_epi_b - base_epi_b,
+                fusion_b,
+                pair.ref_b,
+                mut_b,
+            );
+        }
+
+        let mut evaluated = 0u32;
+        for &mut_a in &Residue::ALL[..20] {
+            let a_idx = mut_a.as_usize();
+            if a_idx == ref_a_idx {
+                continue;
+            }
+            let (cand_indep_a, cand_epi_a) = self.site_delta_e_parts(pair.col_a, mut_a);
+            let blend_a = Self::blend_dms_site_delta_parts(
+                cand_indep_a - base_indep_a,
+                cand_epi_a - base_epi_a,
+                fusion_a,
+                pair.ref_a,
+                mut_a,
+            );
+            let site_a = PairwiseEpistasisSite {
+                col_idx: pair.col_a,
+                ref_aa: pair.ref_a,
+                mut_aa: mut_a,
+            };
+            for &mut_b in &Residue::ALL[..20] {
+                let b_idx = mut_b.as_usize();
+                if b_idx == ref_b_idx {
+                    continue;
+                }
+                evaluated = evaluated.saturating_add(1);
+                let blend_b = blends_b[b_idx];
+                let site_b = PairwiseEpistasisSite {
+                    col_idx: pair.col_b,
+                    ref_aa: pair.ref_b,
+                    mut_aa: mut_b,
+                };
+                let Some(score) = self.score_pairwise_epistasis_delta_bits(
+                    site_a,
+                    site_b,
+                    blend_a.mpnn_weights,
+                    blend_b.mpnn_weights,
+                ) else {
+                    continue;
+                };
+                if score.composite_delta_bits <= 0.0 {
+                    continue;
+                }
+                doubles.push(build_dms_double_mutant_entry(
+                    pair,
+                    mut_a,
+                    mut_b,
+                    blend_a.delta_bits + blend_b.delta_bits,
+                    score.composite_delta_bits,
+                    redox_regime,
+                ));
+            }
         }
         evaluated
     }
@@ -954,6 +1111,11 @@ impl HoistedClusterEpistasisTable {
         let (ref_a_idx, ref_b_idx) = (pair.ref_a.as_usize(), pair.ref_b.as_usize());
         if ref_a_idx >= 20 || ref_b_idx >= 20 {
             return 0;
+        }
+        // INV-1: Use the canonical solved Potts pairwise coupling primitive identically to
+        // `batch_eval.rs`; fall back to Horovitz–Fersht 4-state PMI ONLY when Potts is unsolved.
+        if self.potts_model().is_some() {
+            return self.sweep_coupled_pair_potts(pair, mpnn_context, redox_regime, doubles);
         }
         let (masks_a, masks_b) = (
             &self.col_residue_masks[pair.col_a],
@@ -1027,12 +1189,18 @@ impl HoistedClusterEpistasisTable {
                 fusion_a,
                 pair.ref_a,
                 mut_a,
-            );
+            )
+            .delta_bits;
             evaluated = evaluated.saturating_add(self.sweep_coupled_pair_mut_b(
                 pair,
                 mut_a,
                 mut_mask_a,
-                (c_mut_a, c_wt_min.min(c_mut_a), pmi_cross_ab, delta_a),
+                CoupledPairMutACtx {
+                    c_mut_a,
+                    c_min_a: c_wt_min.min(c_mut_a),
+                    pmi_cross_ab,
+                    delta_a,
+                },
                 &b_ctx,
                 doubles,
             ));
@@ -1044,7 +1212,7 @@ impl HoistedClusterEpistasisTable {
         &self,
         ctx: &PreparedDmsWindowContext,
         extra_locked_construct_mask: Option<&[bool]>,
-    ) -> Vec<(usize, usize, f32)> {
+    ) -> Vec<CoupledColumnPair> {
         // INV-DMS-MUTABLE-ONLY-5: filter locked columns BEFORE ranking and applying the 24-pair
         // cap so couplings touching ultraconserved/cofactor sites never starve mutable pairs.
         let mutable_targets: Vec<DmsWindowTargetSite> = ctx
@@ -1056,7 +1224,7 @@ impl HoistedClusterEpistasisTable {
         if mutable_targets.len() < 2 {
             return Vec::new();
         }
-        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+        let mut pairs: Vec<CoupledColumnPair> = Vec::new();
         let frame = self.epistasis_report.coordinate_frame;
         for c in &self.epistasis_report.top_couplings {
             if !c.mi_apc_bits.is_finite() || c.mi_apc_bits <= 0.0 {
@@ -1080,9 +1248,13 @@ impl HoistedClusterEpistasisTable {
             if in_window
                 && both_present_in_base
                 && self.are_columns_coupled_3d(lo, hi)
-                && !pairs.iter().any(|&(a, b, _)| a == lo && b == hi)
+                && !pairs.iter().any(|p| p.col_a == lo && p.col_b == hi)
             {
-                pairs.push((lo, hi, c.mi_apc_bits));
+                pairs.push(CoupledColumnPair {
+                    col_a: lo,
+                    col_b: hi,
+                    mi_apc_bits: c.mi_apc_bits,
+                });
                 if pairs.len() >= 24 {
                     return pairs;
                 }
@@ -1114,9 +1286,10 @@ impl HoistedClusterEpistasisTable {
         };
         if !extra_pairs.is_empty() {
             extra_pairs.sort_unstable_by(|a, b| {
-                b.2.total_cmp(&a.2)
-                    .then_with(|| a.0.cmp(&b.0))
-                    .then_with(|| a.1.cmp(&b.1))
+                b.mi_apc_bits
+                    .total_cmp(&a.mi_apc_bits)
+                    .then_with(|| a.col_a.cmp(&b.col_a))
+                    .then_with(|| a.col_b.cmp(&b.col_b))
             });
             for pair in extra_pairs {
                 if pairs.len() >= 24 {
@@ -1132,8 +1305,8 @@ impl HoistedClusterEpistasisTable {
         targets: &[DmsWindowTargetSite],
         active_csr: &HoistedColumn3dContacts,
         edge_mi: &[f32],
-        existing: &[(usize, usize, f32)],
-    ) -> Vec<(usize, usize, f32)> {
+        existing: &[CoupledColumnPair],
+    ) -> Vec<CoupledColumnPair> {
         let mut win_cols: Vec<usize> = targets.iter().filter_map(|t| t.col_idx).collect();
         win_cols.sort_unstable();
         win_cols.dedup();
@@ -1141,7 +1314,7 @@ impl HoistedClusterEpistasisTable {
             return Vec::new();
         }
         let max_win_col = win_cols[win_cols.len() - 1];
-        let mut extra_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        let mut extra_pairs: Vec<CoupledColumnPair> = Vec::new();
         for &col_a in &win_cols {
             let Some(&s_u32) = active_csr.offsets.get(col_a) else {
                 continue;
@@ -1161,13 +1334,19 @@ impl HoistedClusterEpistasisTable {
                     break;
                 }
                 if win_cols.binary_search(&col_b).is_err()
-                    || existing.iter().any(|&(x, y, _)| x == col_a && y == col_b)
+                    || existing
+                        .iter()
+                        .any(|p| p.col_a == col_a && p.col_b == col_b)
                 {
                     continue;
                 }
                 let mi_apc_bits = edge_mi[s + start_nb + rel_idx];
                 if mi_apc_bits.is_finite() && mi_apc_bits > 0.0 {
-                    extra_pairs.push((col_a, col_b, mi_apc_bits));
+                    extra_pairs.push(CoupledColumnPair {
+                        col_a,
+                        col_b,
+                        mi_apc_bits,
+                    });
                 }
             }
         }
@@ -1178,16 +1357,17 @@ impl HoistedClusterEpistasisTable {
         &self,
         targets: &[DmsWindowTargetSite],
         active_csr: &HoistedColumn3dContacts,
-        existing: &[(usize, usize, f32)],
-    ) -> Vec<(usize, usize, f32)> {
-        let (poly_entries, obs_slab) = self.hoist_window_polymorphic_bitmasks(targets);
-        if poly_entries.len() < 2 {
+        existing: &[CoupledColumnPair],
+    ) -> Vec<CoupledColumnPair> {
+        let hoisted = self.hoist_window_polymorphic_bitmasks(targets);
+        if hoisted.entries.len() < 2 {
             return Vec::new();
         }
-        let max_poly_col = poly_entries[poly_entries.len() - 1].0;
-        let mut extra_pairs: Vec<(usize, usize, f32)> = Vec::new();
-        for &(col_a, start_a, end_a) in &poly_entries {
-            let obs_a = &obs_slab[start_a..end_a];
+        let max_poly_col = hoisted.entries[hoisted.entries.len() - 1].col_idx;
+        let mut extra_pairs: Vec<CoupledColumnPair> = Vec::new();
+        for &entry_a in &hoisted.entries {
+            let col_a = entry_a.col_idx;
+            let obs_a = &hoisted.slab[entry_a.start..entry_a.end];
             let Some(&s_u32) = active_csr.offsets.get(col_a) else {
                 continue;
             };
@@ -1204,18 +1384,25 @@ impl HoistedClusterEpistasisTable {
                 if col_b > max_poly_col {
                     break;
                 }
-                let Ok(slot_b) = poly_entries.binary_search_by_key(&col_b, |&(c, _, _)| c) else {
+                let Ok(slot_b) = hoisted.entries.binary_search_by_key(&col_b, |e| e.col_idx) else {
                     continue;
                 };
-                if existing.iter().any(|&(x, y, _)| x == col_a && y == col_b) {
+                if existing
+                    .iter()
+                    .any(|p| p.col_a == col_a && p.col_b == col_b)
+                {
                     continue;
                 }
-                let (_, start_b, end_b) = poly_entries[slot_b];
-                let obs_b = &obs_slab[start_b..end_b];
+                let entry_b = hoisted.entries[slot_b];
+                let obs_b = &hoisted.slab[entry_b.start..entry_b.end];
                 let mi_apc_bits =
                     self.column_pair_mi_apc_bits_prehoisted(col_a, obs_a, col_b, obs_b);
                 if mi_apc_bits.is_finite() && mi_apc_bits > 0.0 {
-                    extra_pairs.push((col_a, col_b, mi_apc_bits));
+                    extra_pairs.push(CoupledColumnPair {
+                        col_a,
+                        col_b,
+                        mi_apc_bits,
+                    });
                 }
             }
         }
@@ -1225,33 +1412,37 @@ impl HoistedClusterEpistasisTable {
     fn hoist_window_polymorphic_bitmasks(
         &self,
         targets: &[DmsWindowTargetSite],
-    ) -> (Vec<(usize, usize, usize)>, Vec<SampledRowBitmask>) {
+    ) -> HoistedPolyBitmasks {
         // Hoist non-empty residue bitmasks once per polymorphic window column (<= 64 cols)
         // into a flat 1D slab sorted by descending popcount so `rem_a == 0` short-circuits early.
-        let mut poly_entries: Vec<(usize, usize, usize)> = Vec::with_capacity(targets.len());
-        let mut obs_slab: Vec<SampledRowBitmask> = Vec::with_capacity(targets.len() * 8);
+        let mut entries: Vec<PolyBitmaskEntry> = Vec::with_capacity(targets.len());
+        let mut slab: Vec<SampledRowBitmask> = Vec::with_capacity(targets.len() * 8);
         for t in targets {
             let Some(col_idx) = t.col_idx else {
                 continue;
             };
             if let Some(masks) = self.col_residue_masks.get(col_idx) {
-                let start = obs_slab.len();
+                let start = slab.len();
                 for &m in &masks[..20] {
                     if !m.is_empty() {
-                        obs_slab.push(m);
+                        slab.push(m);
                     }
                 }
-                let end = obs_slab.len();
+                let end = slab.len();
                 if end - start >= 2 {
-                    obs_slab[start..end].sort_unstable_by_key(|m| std::cmp::Reverse(m.popcnt()));
-                    poly_entries.push((col_idx, start, end));
+                    slab[start..end].sort_unstable_by_key(|m| std::cmp::Reverse(m.popcnt()));
+                    entries.push(PolyBitmaskEntry {
+                        col_idx,
+                        start,
+                        end,
+                    });
                 } else {
-                    obs_slab.truncate(start);
+                    slab.truncate(start);
                 }
             }
         }
-        poly_entries.sort_unstable_by_key(|&(c, _, _)| c);
-        (poly_entries, obs_slab)
+        entries.sort_unstable_by_key(|e| e.col_idx);
+        HoistedPolyBitmasks { entries, slab }
     }
 }
 

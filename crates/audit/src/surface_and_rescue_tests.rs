@@ -474,3 +474,155 @@ fn tm_burial_ca_block_aabb_preserves_fma_boundary_neighbor_at_threshold() {
         "265 / 19 < 14.0 must evaluate as non-buried, confirming 1-neighbor sensitivity"
     );
 }
+
+fn make_projected_domain_for_site_track(
+    seq: &str,
+    source: StructureSource,
+    quality_q: Vec<u8>,
+    c_to_a: &[Option<usize>],
+) -> crate::structural_model::ProjectedDomain3d {
+    use pvault_core::types::{ConstructPos0, ModelAtomIdx0};
+    let res = parse_res(seq);
+    let pi = std::f32::consts::PI;
+    let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); res.len()];
+    let atoms = synthesize_ideal_backbone(&res, &angles);
+    let len_u16 = u16::try_from(res.len()).expect("len u16");
+    let mut tpl = crate::tests::fixtures::build_synthetic_precomputed_3d(
+        &res,
+        atoms,
+        Some(CanonicalSpan0::from_raw(0, len_u16).expect("span")),
+    );
+    tpl.resolved_3d.structure_source = Some(source);
+    tpl.resolved_3d.ensemble.state0.quality_q = quality_q;
+    let a_to_c: Vec<Option<ConstructPos0>> = (0..res.len())
+        .map(|a| {
+            c_to_a
+                .iter()
+                .position(|&m| m == Some(a))
+                .and_then(|c| u16::try_from(c).ok())
+                .and_then(ConstructPos0::new)
+        })
+        .collect();
+    let c_to_a_typed: Vec<Option<ModelAtomIdx0>> = c_to_a
+        .iter()
+        .map(|opt| {
+            opt.and_then(|a| u16::try_from(a).ok())
+                .and_then(ModelAtomIdx0::new)
+        })
+        .collect();
+    let projection = crate::projection::AtomConstructProjection {
+        atom_to_construct: a_to_c,
+        construct_to_atom: c_to_a_typed,
+        is_identity: false,
+    };
+    let residue_map = crate::structural_model::DomainResidueMap::contiguous(0, res.len());
+    crate::structural_model::ProjectedDomain3d {
+        topology: crate::structural_model::DomainTopologySpan::Contiguous(
+            ConstructSpan1::from_raw_1based(1, len_u16).expect("span"),
+        ),
+        residue_map,
+        template: Arc::new(tpl),
+        projection,
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
+        verified_cofactor_spans: Vec::new(),
+        direct_fes_cys_construct_indices: Vec::new(),
+        provenance_segments: Vec::new(),
+        per_res_hse: Vec::new(),
+        fold_authority: pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    }
+}
+
+#[test]
+fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_idr() {
+    use pvault_core::biophysics::{TopologySpanDto, TopologySpanKind};
+    use pvault_core::epistasis::Site1dFlags;
+
+    let seq = "GGGGGGGGGGGGGGGGGGGG"; // 20-aa low-complexity span
+    let res = parse_res(seq);
+    let idr_spans = vec![TopologySpanDto {
+        kind: TopologySpanKind::LowComplexityIdr,
+        span: ConstructSpan1::from_raw_1based(1, 20).expect("span"),
+        peak_score: 0.9,
+        provenance: None,
+        oligomer_state: None,
+        heptad_stutters: None,
+    }];
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+
+    // 1. No-3D fallback retains 1D IDR flag everywhere.
+    let track_no3d = build_per_residue_3d_site_track::<LocalP3dMmapStorage>(
+        None,
+        &SiteTrackInputs {
+            construct_residues: &res,
+            topology_spans: &idr_spans,
+            labeled_domains: &[],
+            domains: &[],
+            verified_3d_cofactors: &[],
+            disulfide_bonded_cys_1based: &[],
+            metal_coordinated_residues_1based: &[],
+        },
+        &mut mpnn_cache,
+    );
+    assert!(track_no3d.entries[5].flags.contains(Site1dFlags::IDR));
+
+    // 2. Experimental ordered 3D clears IDR on mapped atoms, retains IDR on unmodeled pos 15..20.
+    let c_to_a_exp: Vec<Option<usize>> = (0..20).map(|i| (i < 15).then_some(i)).collect();
+    let dom_exp = make_projected_domain_for_site_track(
+        seq,
+        StructureSource::WwPdb,
+        vec![20; 20],
+        &c_to_a_exp,
+    );
+    let track_exp = build_per_residue_3d_site_track::<LocalP3dMmapStorage>(
+        None,
+        &SiteTrackInputs {
+            construct_residues: &res,
+            topology_spans: &idr_spans,
+            labeled_domains: &[],
+            domains: std::slice::from_ref(&dom_exp),
+            verified_3d_cofactors: &[],
+            disulfide_bonded_cys_1based: &[],
+            metal_coordinated_residues_1based: &[],
+        },
+        &mut mpnn_cache,
+    );
+    assert!(
+        !track_exp.entries[5].flags.contains(Site1dFlags::IDR),
+        "ordered experimental 3D residue must NOT carry 1D idr tag"
+    );
+    assert!(
+        track_exp.entries[17].flags.contains(Site1dFlags::IDR),
+        "unmodeled residue outside experimental 3D projection must retain 1D idr tag"
+    );
+
+    // 3. Predicted AlphaFoldDB: pLDDT >= 70 clears IDR; pLDDT < 70 retains IDR.
+    let mut q_af = vec![90u8; 20];
+    for slot in &mut q_af[10..20] {
+        *slot = 45;
+    }
+    let c_to_a_af: Vec<Option<usize>> = (0..20).map(Some).collect();
+    let dom_af =
+        make_projected_domain_for_site_track(seq, StructureSource::AfdbSwissProt, q_af, &c_to_a_af);
+    let track_af = build_per_residue_3d_site_track::<LocalP3dMmapStorage>(
+        None,
+        &SiteTrackInputs {
+            construct_residues: &res,
+            topology_spans: &idr_spans,
+            labeled_domains: &[],
+            domains: std::slice::from_ref(&dom_af),
+            verified_3d_cofactors: &[],
+            disulfide_bonded_cys_1based: &[],
+            metal_coordinated_residues_1based: &[],
+        },
+        &mut mpnn_cache,
+    );
+    assert!(
+        !track_af.entries[4].flags.contains(Site1dFlags::IDR),
+        "pLDDT >= 70 modeled residue must NOT carry 1D idr tag"
+    );
+    assert!(
+        track_af.entries[14].flags.contains(Site1dFlags::IDR),
+        "pLDDT < 70 disordered modeled residue must retain 1D idr tag"
+    );
+}

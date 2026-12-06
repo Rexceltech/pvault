@@ -9,8 +9,8 @@ use super::gemme::{
     compute_gemme_epistasis_from_flat_msa_with_scope,
 };
 use super::indel_3d::{
-    DeletionScoreRequest, Indel3dContext, InsertionScoreRequest,
-    score_deletion_run_boltzmann_with_3d, score_insertion_run_boltzmann_with_3d,
+    DeletionScoreRequest, Indel3dContext, InsertionScoreRequest, is_terminal_idr_attenuated,
+    score_deletion_run_boltzmann_with_3d_detail, score_insertion_run_boltzmann_with_3d,
 };
 use super::indel_hmm::{
     ColumnIndelProfile, ColumnInsertionCounts, IndelDefectKind, IndelRunSpan, ProjectedIndelDefect,
@@ -35,6 +35,7 @@ use super::potts::{
 use super::types::{
     ConstructFitnessSummary, DeletionFrameScope, EpistasisColIndex, GLOCAL_MIN_DOMAIN_LEN,
     MutationalEffectClass, WtDeltaFitness, compute_pairwise_indel_consistent_identity,
+    span0_from_inclusive,
 };
 use super::{
     EPISTASIS_MARGINAL_SUPPORT_KAPPA, EPISTASIS_PMI_CONTINUITY_TAU, EpistaticFitnessModel,
@@ -45,7 +46,7 @@ use super::{
 use crate::search::align_dp::{ParentGotohCheckpointCache, align_query_to_centroid_pairs_into};
 use crate::types::{
     CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, FrameProjection,
-    PreGotohProjectionKind, Residue, classify_pre_gotoh_projection,
+    PreGotohProjectionKind, Residue, Span0, classify_pre_gotoh_projection,
 };
 
 // Preserves intra-module `super::evaluator::*` imports in out-of-scope sibling modules
@@ -54,7 +55,6 @@ pub(super) use super::types::{
     AlignmentFrameMode, ApcBackgroundState, ApcMiInitMode, BatchDeletionPolicy, BatchRankingMode,
     ColumnEpistasisCoupling, ColumnEpistasisReport, ConstructBatchRankEntry,
     EpistasisCoordinateFrame, HoistedEpistasisBuildInput, attenuate_terminal_idr_deletion,
-    score_batch_deletion_run_with_policy,
 };
 #[cfg(test)]
 pub(super) use super::types::{BatchEvalOptions, BatchParentPolicy};
@@ -225,6 +225,175 @@ impl ProjectedMutatedSite {
     }
 }
 
+/// Compact centroid-relative indel event recorded during [`MutatedSitesScan`] so parent-anchored
+/// baseline masking masks deleted/merged parent indels per event without cliffs (`INV-2`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) enum ScoredIndelEvent {
+    Deletion {
+        start_col: usize,
+        end_col: usize,
+        penalty_bits: f32,
+        terminal_attenuated: bool,
+    },
+    Insertion {
+        left_col: usize,
+        right_col: usize,
+        penalty_bits: f32,
+    },
+}
+
+/// Stack-only result from [`retained_parent_indel_baseline_for_cand`] (`INV-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(super) struct MaskedParentIndelBaseline {
+    pub(super) retained_indel_bits: f32,
+    pub(super) any_masked: bool,
+}
+
+/// Computes the retained parent-vs-centroid indel baseline for `cand_at_col` per recorded parent
+/// [`ScoredIndelEvent`] (`INV-2`):
+/// - Parent `Insertion`: retained iff both flanking columns remain present (`Some`) in `cand`.
+/// - Parent `Deletion [start_col..=end_col]`: unconditionally excluded whenever `cand` strictly
+///   extends or merges it across either flank inside `active_env`, or when terminal-attenuation
+///   status changes; retained only when unchanged or when `cand` reverts interior columns without
+///   extending either flank.
+#[must_use]
+pub(super) fn retained_parent_indel_baseline_for_cand(
+    parent_events: &[ScoredIndelEvent],
+    parent_at_col: &[Option<Residue>],
+    cand_at_col: &[Option<Residue>],
+    active_env: Option<Span0<CentroidCol>>,
+    deletion_policy: BatchDeletionPolicy,
+) -> MaskedParentIndelBaseline {
+    if parent_events.is_empty() {
+        return MaskedParentIndelBaseline::default();
+    }
+    let c_len = parent_at_col.len().min(cand_at_col.len());
+    let (env_lo, env_hi) = active_env.map_or_else(
+        || (0usize, c_len.saturating_sub(1)),
+        |env| (env.start_usize(), env.end_usize().saturating_sub(1)),
+    );
+    let mut retained_indel_bits = 0.0_f32;
+    let mut any_masked = false;
+    for &ev in parent_events {
+        match ev {
+            ScoredIndelEvent::Insertion {
+                left_col,
+                right_col,
+                penalty_bits,
+            } => {
+                let both_flanks_intact = cand_at_col.get(left_col).copied().flatten().is_some()
+                    && cand_at_col.get(right_col).copied().flatten().is_some();
+                if both_flanks_intact {
+                    retained_indel_bits += penalty_bits;
+                } else {
+                    any_masked = true;
+                }
+            }
+            ScoredIndelEvent::Deletion {
+                start_col,
+                end_col,
+                penalty_bits,
+                terminal_attenuated,
+            } => {
+                let left_extended = start_col > env_lo
+                    && parent_at_col
+                        .get(start_col - 1)
+                        .copied()
+                        .flatten()
+                        .is_some()
+                    && cand_at_col.get(start_col - 1).copied().flatten().is_none();
+                let right_extended = end_col < env_hi
+                    && parent_at_col.get(end_col + 1).copied().flatten().is_some()
+                    && cand_at_col.get(end_col + 1).copied().flatten().is_none();
+                if left_extended || right_extended {
+                    any_masked = true;
+                    continue;
+                }
+                let all_deleted_in_cand =
+                    (start_col..=end_col).all(|c| cand_at_col.get(c).copied().flatten().is_none());
+                if all_deleted_in_cand {
+                    let cand_attenuated = active_env.is_some_and(|env| {
+                        is_terminal_idr_attenuated(
+                            start_col,
+                            end_col,
+                            env,
+                            deletion_policy.parent_folded_core_cols,
+                        )
+                    });
+                    if cand_attenuated == terminal_attenuated {
+                        retained_indel_bits += penalty_bits;
+                    } else {
+                        any_masked = true;
+                    }
+                } else {
+                    // Genuine consensus reversion inside `[start_col..=end_col]` with intact flanks.
+                    retained_indel_bits += penalty_bits;
+                }
+            }
+        }
+    }
+    MaskedParentIndelBaseline {
+        retained_indel_bits,
+        any_masked,
+    }
+}
+
+/// Named single-site substitution descriptor (`Copy`, stack-only) shared by Potts pairwise
+/// scoring in both `dms_scan.rs` and `batch_eval.rs` (`INV-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct PairwiseEpistasisSite {
+    pub(super) col_idx: usize,
+    pub(super) ref_aa: Residue,
+    pub(super) mut_aa: Residue,
+}
+
+/// Per-site MPNN 3D scaling weights for pairwise residual adjustment (`Copy`, stack-only, `INV-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(super) struct PairwiseMpnnSiteWeights {
+    pub(super) mapped_3d: bool,
+    pub(super) w_base: f32,
+    pub(super) w_rebal: f32,
+}
+
+/// Stack-only return ADT from [`HoistedClusterEpistasisTable::score_pairwise_epistasis_delta_bits`]
+/// (`INV-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(super) struct PairwiseEpistasisScore {
+    pub(super) raw_delta_j_bits: f32,
+    pub(super) composite_delta_bits: f32,
+    pub(super) used_potts: bool,
+}
+
+/// Canonical shared composite scaling for Potts pairwise coupling `delta_j_bits` (`INV-1`),
+/// delegating to [`super::mpnn_ensemble::compute_pairwise_residual_adjust`] so `dms_scan.rs`
+/// and `batch_eval.rs` match identically across `MsaOnly` and `MsaPlusMpnn3d`.
+#[inline]
+#[must_use]
+pub(super) fn scale_pairwise_delta_j_for_composite(
+    delta_j_bits: f32,
+    total_ref_subs: usize,
+    mapped_ref_subs: usize,
+    sum_mapped_w_base: f32,
+    sum_mapped_w_rebal: f32,
+) -> f32 {
+    if !delta_j_bits.is_finite() || delta_j_bits == 0.0 {
+        return 0.0;
+    }
+    let sum_mapped_w = if delta_j_bits < 0.0 {
+        sum_mapped_w_rebal
+    } else {
+        sum_mapped_w_base
+    };
+    let adj = super::mpnn_ensemble::compute_pairwise_residual_adjust(
+        delta_j_bits,
+        total_ref_subs,
+        mapped_ref_subs,
+        sum_mapped_w,
+    );
+    let out = delta_j_bits + adj;
+    if out == 0.0 { 0.0 } else { out }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct MutatedSitesScan {
     pub(super) sites: Vec<ProjectedMutatedSite>,
@@ -235,6 +404,7 @@ pub(super) struct MutatedSitesScan {
     pub(super) delta_e_indep: f32,
     pub(super) delta_e_epistatic: f32,
     pub(super) indel_delta_e: f32,
+    pub(super) indel_events: Vec<ScoredIndelEvent>,
     pub(super) ultraconserved_violations: u16,
     pub(super) worst_single: Option<ProjectedMutatedSite>,
     pub(super) worst_indel: Option<ProjectedIndelDefect>,
@@ -1374,8 +1544,12 @@ impl HoistedClusterEpistasisTable {
                 indel_3d,
             },
         );
-        let (parent_kept_indep, parent_kept_epi) =
-            self.kept_column_parent_msa_baseline(parent_at_col, mut_at_col, &parent_scan);
+        let (parent_kept_indep, parent_kept_epi) = self.kept_column_parent_msa_baseline(
+            parent_at_col,
+            mut_at_col,
+            &parent_scan,
+            mut_scan.aligned_positions,
+        );
         let delta_e_indep = mut_scan.delta_e_indep - parent_kept_indep;
         let delta_e_epistatic = mut_scan.delta_e_epistatic - parent_kept_epi;
         let delta_e_total = delta_e_indep + delta_e_epistatic;
@@ -1417,15 +1591,35 @@ impl HoistedClusterEpistasisTable {
         parent_at_col: &[Option<Residue>],
         mut_at_col: &[Option<Residue>],
         parent_scan: &MutatedSitesScan,
+        mut_aligned_positions: u16,
     ) -> (f32, f32) {
+        let c_len = parent_at_col.len().min(mut_at_col.len());
+        let active_env = if mut_aligned_positions >= GLOCAL_MIN_DOMAIN_LEN {
+            let first = mut_at_col[..c_len].iter().position(Option::is_some);
+            let last = mut_at_col[..c_len].iter().rposition(Option::is_some);
+            first
+                .zip(last)
+                .and_then(|(lo, hi)| span0_from_inclusive(lo, hi))
+        } else {
+            (c_len > 0)
+                .then(|| span0_from_inclusive(0, c_len - 1))
+                .flatten()
+        };
+        let masked_indel = retained_parent_indel_baseline_for_cand(
+            &parent_scan.indel_events,
+            parent_at_col,
+            mut_at_col,
+            active_env,
+            BatchDeletionPolicy::default(),
+        );
         let has_parent_deletions = parent_at_col
             .iter()
             .zip(mut_at_col.iter())
             .any(|(p, q)| p.is_some() && q.is_none());
-        if !has_parent_deletions {
+        if !has_parent_deletions && !masked_indel.any_masked {
             return (parent_scan.delta_e_indep, parent_scan.delta_e_epistatic);
         }
-        let mut kept_indep = parent_scan.indel_delta_e;
+        let mut kept_indep = masked_indel.retained_indel_bits;
         let mut kept_epi = 0.0_f32;
         for (col_idx, (p_opt, q_opt)) in parent_at_col.iter().zip(mut_at_col.iter()).enumerate() {
             if let (Some(p_aa), Some(_)) = (*p_opt, *q_opt) {
@@ -1642,6 +1836,7 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep: 0.0,
             delta_e_epistatic: 0.0,
             indel_delta_e: 0.0,
+            indel_events: Vec::new(),
             ultraconserved_violations: 0,
             worst_single: None,
             worst_indel: None,
@@ -1910,6 +2105,7 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep,
             delta_e_epistatic,
             indel_delta_e: 0.0,
+            indel_events: Vec::new(),
             ultraconserved_violations,
             worst_single,
             worst_indel: None,
@@ -2027,6 +2223,7 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep,
             delta_e_epistatic,
             indel_delta_e: 0.0,
+            indel_events: Vec::new(),
             ultraconserved_violations,
             worst_single,
             worst_indel: None,
@@ -2064,7 +2261,10 @@ impl HoistedClusterEpistasisTable {
                 Some((ref_first.min(c_len - 1), ref_last.min(c_len - 1)))
             }
         };
-        let active_env = glocal_bounds.unwrap_or((0, c_len - 1));
+        let active_env_pair = glocal_bounds.unwrap_or((0, c_len - 1));
+        let Some(active_env) = span0_from_inclusive(active_env_pair.0, active_env_pair.1) else {
+            return;
+        };
         let active_self_glocal =
             matches!(indel_ctx.scope, DeletionFrameScope::SelfGlocal) && glocal_bounds.is_some();
 
@@ -2088,7 +2288,7 @@ impl HoistedClusterEpistasisTable {
                 }
                 None => (run_start, run_end),
             };
-            let penalty = score_deletion_run_boltzmann_with_3d(&DeletionScoreRequest {
+            let run_score = score_deletion_run_boltzmann_with_3d_detail(&DeletionScoreRequest {
                 profiles: &self.col_indel_profile,
                 centroid_residues: &self.centroid_residues,
                 parent_at_col: indel_ctx.parent_at_col,
@@ -2103,10 +2303,16 @@ impl HoistedClusterEpistasisTable {
                 policy: indel_ctx.deletion_policy,
                 indel_3d: indel_ctx.indel_3d,
             });
+            scan.indel_events.push(ScoredIndelEvent::Deletion {
+                start_col: scored_start,
+                end_col: scored_end,
+                penalty_bits: run_score.penalty_bits,
+                terminal_attenuated: run_score.terminal_attenuated,
+            });
             self.record_deletion_run_metrics(
                 scored_start,
                 scored_end,
-                penalty,
+                run_score.penalty_bits,
                 first_aligned_col.zip(last_aligned_col),
                 construct_pos_at_col,
                 scan,
@@ -2194,6 +2400,11 @@ impl HoistedClusterEpistasisTable {
             });
             scan.delta_e_indep += penalty;
             scan.indel_delta_e += penalty;
+            scan.indel_events.push(ScoredIndelEvent::Insertion {
+                left_col: span.left_col,
+                right_col: span.right_col,
+                penalty_bits: penalty,
+            });
             scan.internal_indel_positions = scan
                 .internal_indel_positions
                 .saturating_add(span.inserted_len);
@@ -2216,6 +2427,67 @@ impl HoistedClusterEpistasisTable {
                 scan.worst_indel = Some(candidate);
             }
         }
+    }
+
+    /// Canonical single-source-of-truth pairwise epistasis primitive shared by `dms_scan.rs`
+    /// and `batch_eval.rs` (`INV-1`).
+    ///
+    /// Returns `Some(PairwiseEpistasisScore)` backed by `PottsDirectCouplingModel::shrunk_multi_mutant_delta_j_bits`
+    /// and [`scale_pairwise_delta_j_for_composite`] whenever [`Self::potts_model`] is solved;
+    /// returns `None` when Potts is absent/unsolved so callers fall back cleanly to Horovitz–Fersht
+    /// 4-state PMI (`dms_scan.rs`) or additive scoring (`batch_eval.rs`).
+    #[inline]
+    #[must_use]
+    pub(super) fn score_pairwise_epistasis_delta_bits(
+        &self,
+        site_a: PairwiseEpistasisSite,
+        site_b: PairwiseEpistasisSite,
+        mpnn_a: PairwiseMpnnSiteWeights,
+        mpnn_b: PairwiseMpnnSiteWeights,
+    ) -> Option<PairwiseEpistasisScore> {
+        let (raw_delta_j, used_potts) = if let Some(potts) = self.potts_model() {
+            let delta = potts.shrunk_multi_mutant_delta_j_bits(&[
+                (site_a.col_idx, site_a.ref_aa, site_a.mut_aa),
+                (site_b.col_idx, site_b.ref_aa, site_b.mut_aa),
+            ]);
+            (delta, true)
+        } else {
+            let stats = self.pairwise_cycle_stats(
+                site_a.col_idx,
+                site_a.ref_aa,
+                site_a.mut_aa,
+                site_b.col_idx,
+                site_b.ref_aa,
+                site_b.mut_aa,
+            )?;
+            let delta = Self::double_mutant_synergy_from_cycle(
+                stats.c_min,
+                stats.pmi_mut,
+                stats.pmi_wt,
+                stats.pmi_cross_ab,
+                stats.pmi_cross_ba,
+                stats.mode_gate,
+            );
+            (delta, false)
+        };
+        let raw_delta_j_bits = if raw_delta_j.is_finite() {
+            if raw_delta_j == 0.0 { 0.0 } else { raw_delta_j }
+        } else {
+            0.0
+        };
+        let mapped_ref_subs = usize::from(mpnn_a.mapped_3d) + usize::from(mpnn_b.mapped_3d);
+        let composite_delta_bits = scale_pairwise_delta_j_for_composite(
+            raw_delta_j_bits,
+            2,
+            mapped_ref_subs,
+            mpnn_a.w_base + mpnn_b.w_base,
+            mpnn_a.w_rebal + mpnn_b.w_rebal,
+        );
+        Some(PairwiseEpistasisScore {
+            raw_delta_j_bits,
+            composite_delta_bits,
+            used_potts,
+        })
     }
 
     #[inline]
@@ -2867,8 +3139,47 @@ mod wave_d2_glocal_tests {
         (cys_parent, table, site_track, batch)
     }
 
+    fn assert_disulfide_flagged_entry_parity(
+        lbl: &str,
+        a: &ConstructBatchRankEntry,
+        b: &ConstructBatchRankEntry,
+    ) {
+        use crate::epistasis::types::{
+            DISULFIDE_BREAK_MAX_COMPOSITE_BITS, apply_3d_disulfide_break_penalty,
+        };
+        assert_eq!(
+            b.breaks_3d_disulfide,
+            matches!(lbl, "C10A" | "C10A_C30A" | "delC10"),
+            "breaks_3d_disulfide on {lbl}"
+        );
+        if b.breaks_3d_disulfide {
+            let raw = a.composite_score.expect("plain score");
+            let penalized = b.composite_score.expect("flagged score");
+            let expected = apply_3d_disulfide_break_penalty(raw);
+            assert!(
+                (penalized - expected).abs() < 1e-5
+                    && penalized <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS,
+                "disulfide-breaking {lbl}: expected {expected}, got {penalized}"
+            );
+            assert_eq!(b.effect_class, Some(MutationalEffectClass::Destabilizing3d));
+            assert!(
+                b.top_defect
+                    .as_deref()
+                    .is_some_and(|td| td.contains("SS-break")),
+                "disulfide-breaking {lbl} top_defect must report SS-break: {:?}",
+                b.top_defect
+            );
+        } else {
+            assert_eq!(
+                a.composite_score.map(f32::to_bits),
+                b.composite_score.map(f32::to_bits),
+                "non-disulfide {lbl} must have ZERO score drift"
+            );
+        }
+    }
+
     #[test]
-    fn chainsaw_tier3_disulfide_flag_and_multi_mutant_mode_zero_score_drift() {
+    fn chainsaw_tier3_disulfide_penalty_monotonicity_and_multi_mutant_mode() {
         use crate::epistasis::site_context::BatchMultiMutantMode;
         let (cys_parent, table, site_track, batch) = build_chainsaw_tier3_test_fixture();
         let plain_res = table
@@ -2905,28 +3216,19 @@ mod wave_d2_glocal_tests {
                 .iter()
                 .find(|e| e.construct_label == lbl)
                 .expect(lbl);
-            assert_eq!(
-                a.composite_score.map(f32::to_bits),
-                b.composite_score.map(f32::to_bits),
-                "disulfide flag must cause ZERO score drift on {lbl}"
-            );
-            assert_eq!(
-                b.breaks_3d_disulfide,
-                matches!(lbl, "C10A" | "C10A_C30A" | "delC10"),
-                "breaks_3d_disulfide on {lbl}"
-            );
-            if b.breaks_3d_disulfide {
-                assert_eq!(
-                    b.effect_class,
-                    Some(MutationalEffectClass::Destabilizing3d),
-                    "disulfide-breaking variant {lbl} must classify as Destabilizing3d"
+            assert_disulfide_flagged_entry_parity(lbl, a, b);
+        }
+        for pair in flagged_res.entries.windows(2) {
+            if let (Some(hi), Some(lo)) = (pair[0].composite_score, pair[1].composite_score) {
+                assert!(
+                    hi >= lo,
+                    "leaderboard must be strictly monotonic in composite_score DESC: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
                 );
             }
         }
-        assert_eq!(
-            flagged_res.entries[0].construct_label, "WT",
-            "WT (NonDeleterious) must rank #1 ahead of deleterious and disulfide-breaking variants"
-        );
+        assert_eq!(flagged_res.entries[0].construct_label, "WT");
         let y5a_rank = flagged_res
             .entries
             .iter()
@@ -2939,10 +3241,7 @@ mod wave_d2_glocal_tests {
             .find(|e| e.construct_label == "C10A")
             .expect("C10A")
             .rank;
-        assert!(
-            y5a_rank < c10a_rank,
-            "On equal composite_score tie, non-disulfide Y5A (rank {y5a_rank}) must outrank disulfide-breaking C10A (rank {c10a_rank})"
-        );
+        assert!(y5a_rank < c10a_rank);
         let single_only = table
             .evaluate_construct_batch_with_options(
                 &batch[..2],

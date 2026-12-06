@@ -976,7 +976,7 @@ fn format_explicit_parent_mismatch_message(
     }
 }
 
-fn append_fitness_outcome_diagnostic(
+pub(crate) fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
     has_confirmed_active_site_defect: bool,
@@ -991,7 +991,11 @@ fn append_fitness_outcome_diagnostic(
             reference,
             ..
         } => {
-            if *verdict == FitnessVerdict::DeleteriousWarning {
+            if *verdict == FitnessVerdict::DeleteriousWarning
+                && summary
+                    .effect_class
+                    .is_some_and(pvault_core::epistasis::MutationalEffectClass::is_deleterious)
+            {
                 append_destabilizing_fitness_warning(chain, summary, reference, out);
             }
         }

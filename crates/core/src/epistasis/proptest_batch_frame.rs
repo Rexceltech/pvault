@@ -726,9 +726,14 @@ fn assert_mpnn_regime_invariants(
             "{:?}",
             cand_row
         );
+        let expected_score = if cand_row.breaks_3d_disulfide {
+            super::types::apply_3d_disulfide_break_penalty(0.0)
+        } else {
+            0.0
+        };
         prop_assert!(
-            cand_row.composite_score.expect("score").abs() < 1e-5,
-            "unmodeled del leaked into hybrid score: {case:?} -> {cand_row:?}"
+            (cand_row.composite_score.expect("score") - expected_score).abs() < 1e-5,
+            "unmodeled del leaked into hybrid score (expected {expected_score}): {case:?} -> {cand_row:?}"
         );
         prop_assert!(
             !cand_row
@@ -808,6 +813,16 @@ fn check_mpnn_3d_case(case: Mpnn3dCase) -> Result<(), TestCaseError> {
             .expect("mpnn 3d batch succeeds");
     for row in &res.entries {
         assert_entry_universal_invariants(row, res.meta.ranking_mode, &format!("{case:?}"))?;
+    }
+    for pair in res.entries.windows(2) {
+        if let (Some(hi), Some(lo)) = (pair[0].composite_score, pair[1].composite_score) {
+            prop_assert!(
+                hi >= lo,
+                "mpnn 3d leaderboard monotonicity violated: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
     let cand_row = res
         .entries

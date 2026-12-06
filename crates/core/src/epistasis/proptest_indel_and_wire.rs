@@ -14,12 +14,13 @@
 //!    - Panic-free fail-closed decoding on arbitrary bytes, truncated prefixes, and bit flips.
 
 use super::indel_3d::{
-    Indel3dAtomSite, IndelSsClass, Mpnn3dDeletionRequest, score_mpnn_3d_deletion_run,
-    score_mpnn_3d_insertion_run,
+    Indel3dAtomSite, IndelSsClass, Mpnn3dDeletionRequest, Mpnn3dDeletionScore,
+    score_mpnn_3d_deletion_run, score_mpnn_3d_insertion_run,
 };
 use super::mpnn_ensemble::{
     OptionalUnitQ8, SiteFusionReliability, SiteMembraneContext, SiteStructuralConfidence,
 };
+use super::types::span0_from_inclusive;
 use super::{
     ApcMiInitMode, ColumnEpistasisCoupling, ColumnEpistasisReport, EpistasisColIndex,
     EpistasisCoordinateFrame, HoistedClusterEpistasisTable, HoistedEpistasisBuildInput,
@@ -106,7 +107,7 @@ proptest! {
             .collect();
         let ref_to_atom: Vec<Option<usize>> = (0..len).map(Some).collect();
         let sites = make_extended_sites(len, &ss_codes, &hse_vals, &plddt_vals, &mpnn_q8);
-        let env_bounds = (0, len - 1);
+        let env_bounds = span0_from_inclusive(0, len - 1).expect("valid env span");
 
         // 1. Deletion-length monotonicity on extended monotonic ca_xyz geometry with uniform
         //    bridge confidence (isolating length monotonicity from disordered-flank bridge relief)
@@ -116,7 +117,10 @@ proptest! {
         let mut prev_del = 0.0_f32;
         for d_len in 1..=4usize {
             let d_end = d_start + d_len;
-            let (score, _) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+            let Mpnn3dDeletionScore {
+                penalty_bits: score,
+                ..
+            } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
                 ref_residues: &ref_res,
                 ref_to_atom: &ref_to_atom,
                 sites: &uniform_sites,
@@ -161,7 +165,10 @@ proptest! {
         let rev_res: Vec<Residue> = ref_res.iter().copied().rev().collect();
         let rev_sites = mirror_sites(&sites);
         let d_end = d_start + 3;
-        let (fwd_del, _) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let Mpnn3dDeletionScore {
+            penalty_bits: fwd_del,
+            ..
+        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &ref_to_atom,
             sites: &sites,
@@ -173,7 +180,10 @@ proptest! {
         });
         let mir_start = len - d_end;
         let mir_end = len - d_start;
-        let (rev_del, _) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let Mpnn3dDeletionScore {
+            penalty_bits: rev_del,
+            ..
+        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
             ref_residues: &rev_res,
             ref_to_atom: &ref_to_atom,
             sites: &rev_sites,
@@ -220,7 +230,10 @@ proptest! {
         for t in &mut tiny_sites {
             t.reliability.confidence = SiteStructuralConfidence::PredictedPlddt(0);
         }
-        let (s_zero, _) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let Mpnn3dDeletionScore {
+            penalty_bits: s_zero,
+            ..
+        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &ref_to_atom,
             sites: &zero_sites,
@@ -230,7 +243,10 @@ proptest! {
             env_bounds,
             parent_folded_core_span: None,
         });
-        let (s_tiny, _) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let Mpnn3dDeletionScore {
+            penalty_bits: s_tiny,
+            ..
+        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &ref_to_atom,
             sites: &tiny_sites,
@@ -247,7 +263,10 @@ proptest! {
 
         // 5. Zero mapped atoms returns exact (0.0, 0)
         let unmapped = vec![None; len];
-        let (s_unmap, core_unmap) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let Mpnn3dDeletionScore {
+            penalty_bits: s_unmap,
+            core_deleted: core_unmap,
+        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &unmapped,
             sites: &zero_sites,

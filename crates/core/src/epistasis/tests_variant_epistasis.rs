@@ -120,9 +120,22 @@ fn build_coupled_potts_table(
             evaluated_seqs: u32::try_from(n_rows).expect("rows"),
             active_columns: u16::try_from(len).expect("len"),
             coordinate_frame: EpistasisCoordinateFrame::Centroid,
-            top_couplings: Vec::new(),
+            top_couplings: vec![ColumnEpistasisCoupling {
+                col_i: EpistasisColIndex::from_centroid_col0(
+                    crate::types::CentroidCol0::new(u16::try_from(col_a).expect("col_a"))
+                        .expect("col0"),
+                ),
+                col_j: EpistasisColIndex::from_centroid_col0(
+                    crate::types::CentroidCol0::new(u16::try_from(col_b).expect("col_b"))
+                        .expect("col0"),
+                ),
+                raw_mi_bits: 0.9,
+                mi_apc_bits: 0.75,
+                potts_frob_apc: None,
+                distance_angstroms: None,
+            }],
         },
-        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
     })
     .with_potts_from_bitmasks(64, PottsSolverConfig::default());
     assert!(
@@ -698,4 +711,368 @@ fn bug_1_6_untagged_orphan_mpnn_preserves_terminal_insertions() {
             "{lbl} must never be misreported as WT"
         );
     }
+}
+
+#[test]
+fn wave2_req1_dms_window_batch_and_suite_potts_double_mutant_msa_parity() {
+    let table = build_coupled_potts_table(20, 4, 8);
+    assert!(table.potts_model().is_some(), "Potts model must be solved");
+    let mut parent = table.centroid_residues.clone();
+    parent[12] = if parent[12] == Residue::G {
+        Residue::S
+    } else {
+        Residue::G
+    };
+    let mut dbl = parent.clone();
+    dbl[4] = Residue::V;
+    dbl[8] = Residue::E;
+    let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
+    let batch = vec![
+        format!("WT:{}", to_s(&parent)),
+        format!("DBL:{}", to_s(&dbl)),
+    ];
+
+    let dms_msa = table
+        .scan_windowed_dms_with_options(Some(&parent), 5, 9, 20, None, None)
+        .expect("dms scan");
+    let dms_dbl = dms_msa
+        .top_double_mutants
+        .iter()
+        .find(|d| d.mutation_code == "A5V+K9E")
+        .expect("A5V+K9E double in dms_window (MsaOnly)");
+    let batch_msa = table
+        .evaluate_construct_batch_with_options(
+            &batch,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
+                pairwise_epistasis: BatchPairwiseEpistasisMode::PottsPairwise,
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("MsaOnly batch");
+    let b_dbl = batch_msa
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "DBL")
+        .expect("DBL");
+    let b_comp = b_dbl.composite_score.expect("batch score");
+    assert!(
+        (dms_dbl.composite_score - b_comp).abs() <= 1e-3,
+        "MsaOnly dms_window ({}) vs batch ({b_comp}) mismatch",
+        dms_dbl.composite_score
+    );
+    let suite_msa = table
+        .evaluate_suite(&HoistedConstructSuiteRequest {
+            base_residues: Some(&parent),
+            include_single_fitness: false,
+            batch_construct_seqs: Some(&batch),
+            dms_span: None,
+            dms_top_k: 20,
+        })
+        .expect("evaluate_suite");
+    let s_dbl = suite_msa
+        .batch_leaderboard
+        .as_deref()
+        .expect("suite leaderboard")
+        .iter()
+        .find(|e| e.construct_label == "DBL")
+        .expect("suite DBL");
+    let s_comp = s_dbl.composite_score.expect("suite score");
+    assert!(
+        (s_comp - b_comp).abs() <= 1e-3,
+        "MsaOnly evaluate_suite ({s_comp}) vs batch ({b_comp}) mismatch"
+    );
+}
+
+#[test]
+fn wave2_req1_dms_window_batch_potts_double_mutant_mpnn3d_and_pmi_fallback() {
+    let mut table = build_coupled_potts_table(20, 4, 8);
+    let mut parent = table.centroid_residues.clone();
+    parent[12] = if parent[12] == Residue::G {
+        Residue::S
+    } else {
+        Residue::G
+    };
+    let mut dbl = parent.clone();
+    dbl[4] = Residue::V;
+    dbl[8] = Residue::E;
+    let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
+    let batch = vec![
+        format!("WT:{}", to_s(&parent)),
+        format!("DBL:{}", to_s(&dbl)),
+    ];
+
+    let ddg = build_synthetic_mpnn_ddg(parent.len(), -0.1);
+    let mapping: Vec<Option<usize>> = (0..parent.len()).map(Some).collect();
+    let rel = vec![
+        SiteFusionReliability {
+            hse_up: 14,
+            confidence: SiteStructuralConfidence::ExperimentalOrdered,
+            membrane: SiteMembraneContext::SOLUBLE,
+            circular_variance: OptionalUnitQ8::NONE,
+            patch_conservation: OptionalUnitQ8::NONE,
+        };
+        parent.len()
+    ];
+    let mpnn_ctx = BatchMpnnContext {
+        scale: MpnnEnsembleScale {
+            sigma_msa: 1.4,
+            sigma_mpnn: 1.0,
+            alpha: 1.2,
+            shared_pairs: parent.len() * 19,
+            mapped_positions: parent.len(),
+            total_aligned_positions: parent.len(),
+            msa_context: MsaFusionContext::new_sanitized(128.0, 1.0),
+            gemme_w_epi: 0.0,
+        },
+        col_to_mpnn_atom: &mapping,
+        ref_to_mpnn_atom: Some(&mapping),
+        ddg_log_odds: &ddg,
+        atom_reliability: Some(&rel),
+        model_label: Some("ProteinMPNN"),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    };
+    let dms_3d = table
+        .scan_windowed_dms_with_options(Some(&parent), 5, 9, 20, None, Some(mpnn_ctx))
+        .expect("dms 3d");
+    let dms_dbl_3d = dms_3d
+        .top_double_mutants
+        .iter()
+        .find(|d| d.mutation_code == "A5V+K9E")
+        .expect("A5V+K9E double in dms_window (MsaPlusMpnn3d)");
+    let batch_3d = table
+        .evaluate_construct_batch_with_options(
+            &batch,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
+                mpnn_context: Some(mpnn_ctx),
+                pairwise_epistasis: BatchPairwiseEpistasisMode::PottsPairwise,
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("MsaPlusMpnn3d batch");
+    let b_dbl_3d = batch_3d
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "DBL")
+        .expect("DBL 3D");
+    assert!(
+        (dms_dbl_3d.composite_score - b_dbl_3d.composite_score.expect("3D score")).abs() <= 1e-3,
+        "MsaPlusMpnn3d dms_window ({}) vs batch ({:?}) mismatch",
+        dms_dbl_3d.composite_score,
+        b_dbl_3d.composite_score
+    );
+
+    table.potts_state = super::evaluator::PottsTableState::Abstained(
+        super::potts::PottsSolverRegime::AbstainedLowNeff,
+    );
+    let fallback = table
+        .score_pairwise_epistasis_delta_bits(
+            super::evaluator::PairwiseEpistasisSite {
+                col_idx: 4,
+                ref_aa: Residue::A,
+                mut_aa: Residue::V,
+            },
+            super::evaluator::PairwiseEpistasisSite {
+                col_idx: 8,
+                ref_aa: Residue::K,
+                mut_aa: Residue::E,
+            },
+            super::evaluator::PairwiseMpnnSiteWeights::default(),
+            super::evaluator::PairwiseMpnnSiteWeights::default(),
+        )
+        .expect("fallback PMI score");
+    assert!(
+        !fallback.used_potts
+            && fallback.raw_delta_j_bits.is_finite()
+            && fallback.raw_delta_j_bits > 0.0,
+        "Potts-unsolved fallback must use Horovitz-Fersht PMI: {fallback:?}"
+    );
+}
+
+#[test]
+fn wave2_req2_disulfide_penalty_monotonicity_orphan_mpnn_and_streaming_parity() {
+    let centroid = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMN");
+    let mut parent = centroid.clone();
+    parent[6] = Residue::C;
+    let mut table = build_uniform_test_table(&centroid, 128.0, -2.0, 0.0);
+    table.dms_delta_e[6][Residue::C.as_usize()] = -2.5;
+    table.dms_delta_e[6][centroid[6].as_usize()] = 0.0;
+    table.dms_delta_e[10][Residue::A.as_usize()] = -0.3;
+
+    let mut c7_sub = parent.clone();
+    c7_sub[6] = centroid[6];
+    let mut mild_sub = parent.clone();
+    mild_sub[10] = Residue::A;
+    let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
+    let batch = vec![
+        format!("WT:{}", to_s(&parent)),
+        format!("C7_SUB:{}", to_s(&c7_sub)),
+        format!("MILD:{}", to_s(&mild_sub)),
+    ];
+    let mut track = PerResidue3dSiteTrack::empty(parent.len());
+    track.entries[6].flags.set(Site1dFlags::DISULFIDE);
+
+    let opts = BatchEvalOptions {
+        parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
+        site_track: Some(&track),
+        ..BatchEvalOptions::default()
+    };
+    let res = table
+        .evaluate_construct_batch_with_options(&batch, opts)
+        .expect("batch");
+    let c7 = res
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "C7_SUB")
+        .expect("C7_SUB");
+    let c7_score = c7.composite_score.expect("score");
+    assert!(c7.breaks_3d_disulfide && c7_score <= types::DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
+    assert_eq!(
+        c7.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+    let expected_td = format!("C7{} (SS-break, {c7_score:+.2})", centroid[6].to_char());
+    assert_eq!(c7.top_defect.as_deref(), Some(expected_td.as_str()));
+    for w in res.entries.windows(2) {
+        assert!(w[0].composite_score.expect("hi") >= w[1].composite_score.expect("lo"));
+    }
+
+    let prepared = table.prepare_batch_evaluator(opts);
+    let mut stream_scores = Vec::new();
+    prepared
+        .evaluate_forced_parent_scores_into(&batch, &mut stream_scores)
+        .expect("streaming");
+    assert_eq!(stream_scores[1].to_bits(), f64::from(c7_score).to_bits());
+
+    let ref_to_atom: Vec<Option<usize>> = (0..parent.len()).map(Some).collect();
+    let mut ddg = vec![[0.0f32; 20]; parent.len()];
+    ddg[6][centroid[6].as_usize()] = 1.8;
+    let mpnn_res = evaluate_mpnn_3d_only_batch_with_3d_options(
+        &parent,
+        &ref_to_atom,
+        &ddg,
+        &batch,
+        Mpnn3dOnlyOptions {
+            site_track: Some(&track),
+            ..Mpnn3dOnlyOptions::default()
+        },
+    )
+    .expect("orphan mpnn batch");
+    let mc7 = mpnn_res
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "C7_SUB")
+        .expect("mpnn C7_SUB");
+    assert!(mc7.breaks_3d_disulfide);
+    assert!(mc7.composite_score.expect("mpnn score") <= types::DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
+    assert!(
+        mc7.top_defect
+            .as_deref()
+            .is_some_and(|t| t.contains("SS-break"))
+    );
+    for w in mpnn_res.entries.windows(2) {
+        assert!(w[0].composite_score.expect("hi") >= w[1].composite_score.expect("lo"));
+    }
+}
+
+#[test]
+fn wave2_req2_del1_23_masked_indel_sign_coherence_merge_and_cliff_free_core_crossing() {
+    let cent_str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let centroid = parse_seq(cent_str);
+    let table = build_uniform_test_table(&centroid, 128.0, -2.5, 0.0);
+    // Zero-substitution parent carrying a 2-aa internal deletion (cols 8..10) so col_baselines is
+    // empty while parent.indel_indep_bits < 0.
+    let mut parent = centroid[..8].to_vec();
+    parent.extend_from_slice(&centroid[10..]);
+    let mat = materialize_mutation_specs_with_edits(
+        &[
+            "DEL_1_15=del1-15".to_owned(),
+            "DEL_1_23=del1-23".to_owned(),
+            "DEL_1_30=del1-30".to_owned(),
+        ],
+        &parent,
+    )
+    .expect("materialize");
+    let core_span = types::span0_from_inclusive(20, centroid.len() - 1).expect("core span");
+    let res = table
+        .evaluate_construct_batch_with_options(
+            &mat.records,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
+                explicit_edits: Some(&mat.alignments),
+                parent_folded_core_cols: Some(core_span),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("batch");
+    let by_lbl = |lbl: &str| {
+        res.entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl)
+    };
+    let (d15, d23, d30) = (by_lbl("DEL_1_15"), by_lbl("DEL_1_23"), by_lbl("DEL_1_30"));
+    let (s15, s23, s30) = (
+        d15.composite_score.expect("s15"),
+        d23.composite_score.expect("s23"),
+        d30.composite_score.expect("s30"),
+    );
+    assert!(
+        s15 <= 0.0 && s23 <= 0.0 && s30 <= 0.0,
+        "scores=({s15}, {s23}, {s30})"
+    );
+    assert!(
+        s30 <= s23 + 1e-4 && s23 <= s15 + 1e-4,
+        "d15={s15} d23={s23} d30={s30}"
+    );
+    let expected_s23_str = format!("{s23:+.2}");
+    assert!(
+        d23.top_defect
+            .as_deref()
+            .is_some_and(|td| td.contains(&expected_s23_str)),
+        "del1-23 top_defect {:?} must match composite_score {expected_s23_str}",
+        d23.top_defect
+    );
+
+    // Multi-deletion merge: parent has two disjoint deletions (cols 8..10 and 16..18); candidate
+    // bridges them into a single longer gap.
+    let mut parent2 = centroid[..8].to_vec();
+    parent2.extend_from_slice(&centroid[10..16]);
+    parent2.extend_from_slice(&centroid[18..]);
+    let mat2 = materialize_mutation_specs_with_edits(&["BRIDGE=del9-14".to_owned()], &parent2)
+        .expect("bridge");
+    let res2 = table
+        .evaluate_construct_batch_with_options(
+            &mat2.records,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent2),
+                explicit_edits: Some(&mat2.alignments),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("bridge batch");
+    let bridge = res2.entries.first().expect("bridge entry");
+    let bs = bridge.composite_score.expect("bridge score");
+    assert!(
+        bs <= 0.0,
+        "multi-deletion merge must stay non-positive: {bs}"
+    );
+    let bs_str = format!("{bs:+.2}");
+    assert!(
+        bridge
+            .top_defect
+            .as_deref()
+            .is_some_and(|t| t.contains(&bs_str)),
+        "bridge top_defect {:?} must equal composite_score {bs_str}",
+        bridge.top_defect
+    );
+}
+
+#[test]
+fn wave2_req5_span0_from_inclusive_fail_closed() {
+    assert!(types::span0_from_inclusive::<crate::types::CentroidCol>(5, 3).is_none());
+    let ok = types::span0_from_inclusive::<crate::types::CentroidCol>(2, 5).expect("valid span");
+    assert_eq!(ok.start_usize(), 2);
+    assert_eq!(ok.end_usize(), 6);
 }

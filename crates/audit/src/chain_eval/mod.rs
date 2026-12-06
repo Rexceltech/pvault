@@ -2687,7 +2687,7 @@ fn evaluate_optional_hoisted_batch(
         return Ok((None, None));
     };
     let anchor_origin = BatchParentAnchorOrigin::from_query(query);
-    let pairwise_epistasis = if query.include_epistasis {
+    let pairwise_epistasis = if query.include_epistasis || query.dms_span.is_some() {
         pvault_core::epistasis::BatchPairwiseEpistasisMode::PottsPairwise
     } else {
         pvault_core::epistasis::BatchPairwiseEpistasisMode::Disabled
@@ -2984,6 +2984,7 @@ fn build_batch_eval_options<'a>(
                 indel_3d_context: indel_3d_ctx,
                 parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(|span| {
                     project_cargo_span_to_centroid_cols(parent, &h_table.centroid_residues, span)
+                        .and_then(|(lo, hi)| pvault_core::epistasis::span0_from_inclusive(lo, hi))
                 }),
                 site_track: residues.site_track,
                 expressed_parent_residues: residues.expressed_batch_ref,
@@ -3029,7 +3030,8 @@ fn eval_orphan_mpnn_batch_leaderboard(
         .batch_ref
         .is_some_and(|r| r == ref_residues)
         .then_some(residues.parent_folded_core_cargo_span)
-        .flatten();
+        .flatten()
+        .and_then(|(lo, hi)| pvault_core::epistasis::span0_from_inclusive(lo, hi));
     let mut res = pvault_core::epistasis::evaluate_mpnn_3d_only_batch_with_3d_options(
         ref_residues,
         ref_to_atom,

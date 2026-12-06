@@ -23,15 +23,20 @@ use super::indel_3d::{
     Indel3dAtomSite, Mpnn3dDeletionRequest, score_mpnn_3d_deletion_run, score_mpnn_3d_insertion_run,
 };
 use super::mutation_spec::ExplicitParentEditAlignment;
-use super::parsers::parse_labeled_construct_sequence_tolerant;
+use super::parsers::{
+    DisulfideBreakSite, TopDefectCandidate, TopDefectIndelKind, TopDefectSubStyle,
+    parse_labeled_construct_sequence_tolerant,
+};
 use super::site_context::{
     BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
-    ConstructMutationEvent, PerResidue3dSiteTrack,
+    ConstructMutationEvent, PerResidue3dSiteTrack, Site1dFlags, event_hits_site_flag_with_offset,
+    site_track_offset0_aligned,
 };
 use super::types::{
     BatchRankingMode, ConstructBatchRankEntry, ConstructFitnessSummary, DmsSingleMutantEntry,
     DmsWindowTarget, EffectClassStructuralGuards, MutationalEffectClass,
     MutationalEffectClassInput, WindowedDmsReport, compute_pairwise_indel_consistent_identity,
+    span0_from_inclusive,
 };
 use super::{
     EpistaticFitnessModel, FitnessSource, MIN_BATCH_PARENT_IDENTITY_PCT, canonical_aa_index,
@@ -40,7 +45,7 @@ use crate::biophysics::{
     TopologySpanKind, compute_soluble_core_crop_with_anchors, count_tm_helices_19,
 };
 use crate::types::{
-    Construct, ConstructPos1, ConstructSpan1, FrameProjection, PolypeptideSlice, Residue,
+    Construct, ConstructPos1, ConstructSpan1, FrameProjection, PolypeptideSlice, Residue, Span0,
     decode_predicted_plddt_q,
 };
 
@@ -2228,7 +2233,7 @@ pub struct Mpnn3dSingleConstructResult {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Mpnn3dOnlyOptions<'a> {
     pub buried_core_atom_mask: Option<&'a [bool]>,
-    pub parent_folded_core_span: Option<(usize, usize)>,
+    pub parent_folded_core_span: Option<Span0<Construct>>,
     pub indel_3d_sites: Option<&'a [Indel3dAtomSite]>,
     pub atom_reliability: Option<&'a [SiteFusionReliability]>,
     pub site_track: Option<&'a PerResidue3dSiteTrack>,
@@ -2268,6 +2273,32 @@ pub fn evaluate_mpnn_3d_only_construct(
     )
 }
 
+fn wt_mpnn_3d_single_result(
+    reference_accession: Option<String>,
+    reference_pct_id: f32,
+    aligned_positions: u16,
+    template_coverage_frac: f32,
+) -> Mpnn3dSingleConstructResult {
+    Mpnn3dSingleConstructResult {
+        summary: ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession,
+            reference_pct_id,
+            mpnn_3d_delta_e: Some(0.0),
+            fitness_source: Some(FitnessSource::Mpnn3dOnly),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+        },
+        aligned_positions,
+        template_coverage_frac,
+        worst_buried_core_site_bits: None,
+    }
+}
+
 /// Evaluates `query_residues` directly against `ref_residues` in orphan `Mpnn3dOnly` mode with
 /// optional physics-grounded 3D indel scoring ([`Mpnn3dOnlyOptions`], `INV-INDEL-3D-PHYSICS-1`).
 #[must_use]
@@ -2297,24 +2328,12 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
         || (pair_id.total_mutated_positions == 0
             && usize::from(pair_id.aligned_positions) == ref_residues.len())
     {
-        return Mpnn3dSingleConstructResult {
-            summary: ConstructFitnessSummary {
-                mutated_positions: 0,
-                delta_e_indep: 0.0,
-                delta_e_epistatic: 0.0,
-                delta_e_total: 0.0,
-                effect_class: Some(MutationalEffectClass::NearlyNeutral),
-                reference_accession,
-                reference_pct_id,
-                mpnn_3d_delta_e: Some(0.0),
-                fitness_source: Some(FitnessSource::Mpnn3dOnly),
-                fitness_scope: None,
-                unscored_out_of_domain_positions: Vec::new(),
-            },
-            aligned_positions: pair_id.aligned_positions,
+        return wt_mpnn_3d_single_result(
+            reference_accession,
+            reference_pct_id,
+            pair_id.aligned_positions,
             template_coverage_frac,
-            worst_buried_core_site_bits: None,
-        };
+        );
     }
 
     let proj = FrameProjection::<Construct, Construct>::build(query_residues, ref_residues);
@@ -2333,6 +2352,10 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
             exempt_initiator_met: false,
             parent_folded_core_span: opts.parent_folded_core_span,
             pos_offset0: 0,
+            disulfide_track: opts.site_track.and_then(|t| {
+                site_track_offset0_aligned(t, ref_residues.len(), 0, ref_residues.len())
+                    .map(|off| (t, off))
+            }),
         },
     );
     let delta_e_indep = mpnn_nats_to_bits(scored.scored_mpnn_nats) + scored.indel_bits;
@@ -2383,38 +2406,47 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
 }
 
 #[inline]
-fn modeled_envelope_bounds(ref_to_mpnn_atom: &[Option<usize>]) -> Option<(usize, usize)> {
+fn modeled_envelope_bounds(ref_to_mpnn_atom: &[Option<usize>]) -> Option<Span0<Construct>> {
     ref_to_mpnn_atom
         .iter()
         .position(Option::is_some)
         .zip(ref_to_mpnn_atom.iter().rposition(Option::is_some))
+        .and_then(|(lo, hi)| span0_from_inclusive(lo, hi))
 }
 
 #[derive(Copy, Clone)]
 struct Mpnn3dScoringContext<'a> {
     ref_to_mpnn_atom: &'a [Option<usize>],
-    /// Inclusive `[first_modeled_r, last_modeled_r]` 0-based parent index envelope with 3D atom
+    /// Half-open `[first_modeled_r, last_modeled_r + 1)` 0-based parent index envelope with 3D atom
     /// coverage; internal insertions outside this span abstain as `UnscoredOutsideCoverage`.
-    modeled_r_bounds: Option<(usize, usize)>,
+    modeled_r_bounds: Option<Span0<Construct>>,
     mpnn_ddg_nats: &'a [[f32; 20]],
     buried_core_atom_mask: Option<&'a [bool]>,
     indel_3d_sites: Option<&'a [Indel3dAtomSite]>,
     atom_reliability: Option<&'a [SiteFusionReliability]>,
     site_safety: EpistasisSiteSafetyContext<'a>,
     exempt_initiator_met: bool,
-    parent_folded_core_span: Option<(usize, usize)>,
+    parent_folded_core_span: Option<Span0<Construct>>,
     /// 0-based N-terminal offset of `ref_residues` inside the expressed parent construct
     /// (`0` when unstripped; `> 0` when scoring stripped cargo relative to a tagged expressed
     /// parent so all emitted 1-based positions, `events`, and `top_defect` live natively in
     /// the expressed parent frame, `INV-AUDIT-ADT-TRUST-5`).
     pos_offset0: usize,
+    disulfide_track: Option<(&'a PerResidue3dSiteTrack, usize)>,
 }
 
 impl Mpnn3dScoringContext<'_> {
     #[inline]
     fn junction_in_modeled_envelope(self, prev_r: usize, r_idx: usize) -> bool {
         self.modeled_r_bounds
-            .is_some_and(|(lo, hi)| prev_r >= lo && r_idx <= hi)
+            .is_some_and(|span| prev_r >= span.start_usize() && r_idx < span.end_usize())
+    }
+
+    #[inline]
+    fn event_breaks_disulfide(self, ev: ConstructMutationEvent) -> bool {
+        self.disulfide_track.is_some_and(|(track, off)| {
+            event_hits_site_flag_with_offset(track, ev, off, Site1dFlags::DISULFIDE)
+        })
     }
 }
 
@@ -2424,20 +2456,115 @@ struct Mpnn3dCandidateScore {
     mpnn_nats_finite: bool,
     indel_bits: f32,
     scored_sites: u16,
+    scored_edit_count: u16,
     mutated_sites: u16,
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
     worst_buried_core_site_bits: Option<f32>,
-    top_defect: Option<String>,
+    top_defect: Option<TopDefectCandidate>,
+    disulfide_break_site: Option<DisulfideBreakSite>,
 }
 
-fn update_worst_defect(slot: &mut Option<(f32, String)>, candidate: (f32, String)) {
-    if slot
-        .as_ref()
-        .is_none_or(|(best_p, _)| candidate.0 < *best_p)
-    {
+/// Named readout for [`score_mpnn_deletion_run_detailed`] (`Copy`, stack-only).
+#[derive(Copy, Clone, Debug)]
+struct MpnnDeletionRunDetail {
+    penalty_bits: f32,
+    core_deleted: usize,
+    kind: TopDefectIndelKind,
+}
+
+/// Named readout for [`partition_mpnn_cand_cargo`].
+struct PartitionedMpnnCandCargo<'a> {
+    cargo: &'a [Residue],
+    stripped_n: bool,
+    cassette_diff: super::batch_frame::CassetteDiffSummary,
+}
+
+/// Named readout for indel gap scoring helpers returning both penalty bits and scored edit count.
+#[derive(Copy, Clone, Debug, Default)]
+struct MpnnIndelGapOutcome {
+    penalty_bits: f32,
+    scored_edits: u16,
+}
+
+fn update_worst_defect(slot: &mut Option<TopDefectCandidate>, candidate: TopDefectCandidate) {
+    let score = candidate.score_bits();
+    if !score.is_finite() {
+        return;
+    }
+    if slot.is_none_or(|best| score < best.score_bits()) {
         *slot = Some(candidate);
+    }
+}
+
+fn score_one_terminal_mpnn_truncation(
+    start_r: usize,
+    end_r_exclusive: usize,
+    is_n_term: bool,
+    env_bounds: Span0<Construct>,
+    ref_residues: &[Residue],
+    ctx: Mpnn3dScoringContext<'_>,
+    worst_indel: &mut Option<TopDefectCandidate>,
+) -> MpnnIndelGapOutcome {
+    let (adj_pen, kind) = if let Some(sites) = ctx.indel_3d_sites {
+        let res = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+            ref_residues,
+            ref_to_atom: ctx.ref_to_mpnn_atom,
+            sites,
+            buried_core_atom_mask: ctx.buried_core_atom_mask,
+            start_r,
+            end_r_exclusive,
+            env_bounds,
+            parent_folded_core_span: ctx.parent_folded_core_span,
+        });
+        let s1 = u16::try_from(ctx.pos_offset0 + start_r + 1).unwrap_or(u16::MAX);
+        let e1 = u16::try_from(ctx.pos_offset0 + end_r_exclusive).unwrap_or(u16::MAX);
+        (
+            res.penalty_bits,
+            TopDefectIndelKind::MpnnDel {
+                start1: s1,
+                end1: e1,
+                is_core: res.core_deleted > 0,
+            },
+        )
+    } else {
+        let detail = score_mpnn_deletion_run_detailed(
+            start_r,
+            end_r_exclusive,
+            ctx.pos_offset0,
+            ctx.ref_to_mpnn_atom,
+            ctx.buried_core_atom_mask,
+        );
+        let outside_core = ctx.parent_folded_core_span.is_some_and(|core| {
+            if is_n_term {
+                end_r_exclusive <= core.start_usize()
+            } else {
+                start_r >= core.end_usize()
+            }
+        });
+        let adj = if detail.core_deleted == 0 && outside_core {
+            super::attenuate_terminal_idr_deletion(detail.penalty_bits)
+        } else {
+            detail.penalty_bits
+        };
+        (adj, detail.kind)
+    };
+    let scored_edits = if adj_pen < 0.0 {
+        update_worst_defect(
+            worst_indel,
+            TopDefectCandidate::Indel {
+                kind,
+                score_bits: adj_pen,
+            },
+        );
+        1
+    } else {
+        0
+    };
+    MpnnIndelGapOutcome {
+        penalty_bits: adj_pen,
+        scored_edits,
     }
 }
 
@@ -2446,103 +2573,47 @@ fn score_terminal_mpnn_truncations(
     last_r: Option<usize>,
     ref_residues: &[Residue],
     ctx: Mpnn3dScoringContext<'_>,
-    worst_indel: &mut Option<(f32, String)>,
-) -> f32 {
+    worst_indel: &mut Option<TopDefectCandidate>,
+) -> MpnnIndelGapOutcome {
     let ref_len = ref_residues.len();
     let (Some(f_r), Some(l_r)) = (first_r, last_r) else {
-        return 0.0;
+        return MpnnIndelGapOutcome::default();
     };
-    let env_bounds = (0, ref_len.saturating_sub(1));
+    let Some(env_bounds) = span0_from_inclusive(0, ref_len.saturating_sub(1)) else {
+        return MpnnIndelGapOutcome::default();
+    };
     let mut pen = 0.0_f32;
+    let mut scored_edits = 0u16;
     if f_r > 0 && !(ctx.exempt_initiator_met && f_r == 1) {
-        let (adj_pen, label) = if let Some(sites) = ctx.indel_3d_sites {
-            let (p, core_deleted) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
-                ref_residues,
-                ref_to_atom: ctx.ref_to_mpnn_atom,
-                sites,
-                buried_core_atom_mask: ctx.buried_core_atom_mask,
-                start_r: 0,
-                end_r_exclusive: f_r,
-                env_bounds,
-                parent_folded_core_span: ctx.parent_folded_core_span,
-            });
-            let s1 = ctx.pos_offset0 + 1;
-            let e1 = ctx.pos_offset0 + f_r;
-            let lbl = if core_deleted > 0 {
-                format!("del_core({s1}..={e1})")
-            } else {
-                format!("del({s1}..={e1})")
-            };
-            (p, lbl)
-        } else {
-            let (raw_pen, core_deleted, label) = score_mpnn_deletion_run_detailed(
-                0,
-                f_r,
-                ctx.pos_offset0,
-                ctx.ref_to_mpnn_atom,
-                ctx.buried_core_atom_mask,
-            );
-            let adj = if core_deleted == 0
-                && ctx
-                    .parent_folded_core_span
-                    .is_some_and(|(core_lo, _)| f_r <= core_lo)
-            {
-                super::attenuate_terminal_idr_deletion(raw_pen)
-            } else {
-                raw_pen
-            };
-            (adj, label)
-        };
-        pen += adj_pen;
-        if adj_pen < 0.0 {
-            update_worst_defect(worst_indel, (adj_pen, label));
-        }
+        let n_out = score_one_terminal_mpnn_truncation(
+            0,
+            f_r,
+            true,
+            env_bounds,
+            ref_residues,
+            ctx,
+            worst_indel,
+        );
+        pen += n_out.penalty_bits;
+        scored_edits = scored_edits.saturating_add(n_out.scored_edits);
     }
     if l_r + 1 < ref_len {
-        let (adj_pen, label) = if let Some(sites) = ctx.indel_3d_sites {
-            let (p, core_deleted) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
-                ref_residues,
-                ref_to_atom: ctx.ref_to_mpnn_atom,
-                sites,
-                buried_core_atom_mask: ctx.buried_core_atom_mask,
-                start_r: l_r + 1,
-                end_r_exclusive: ref_len,
-                env_bounds,
-                parent_folded_core_span: ctx.parent_folded_core_span,
-            });
-            let s1 = ctx.pos_offset0 + l_r + 2;
-            let e1 = ctx.pos_offset0 + ref_len;
-            let lbl = if core_deleted > 0 {
-                format!("del_core({s1}..={e1})")
-            } else {
-                format!("del({s1}..={e1})")
-            };
-            (p, lbl)
-        } else {
-            let (raw_pen, core_deleted, label) = score_mpnn_deletion_run_detailed(
-                l_r + 1,
-                ref_len,
-                ctx.pos_offset0,
-                ctx.ref_to_mpnn_atom,
-                ctx.buried_core_atom_mask,
-            );
-            let adj = if core_deleted == 0
-                && ctx
-                    .parent_folded_core_span
-                    .is_some_and(|(_, core_hi)| l_r + 1 > core_hi)
-            {
-                super::attenuate_terminal_idr_deletion(raw_pen)
-            } else {
-                raw_pen
-            };
-            (adj, label)
-        };
-        pen += adj_pen;
-        if adj_pen < 0.0 {
-            update_worst_defect(worst_indel, (adj_pen, label));
-        }
+        let c_out = score_one_terminal_mpnn_truncation(
+            l_r + 1,
+            ref_len,
+            false,
+            env_bounds,
+            ref_residues,
+            ctx,
+            worst_indel,
+        );
+        pen += c_out.penalty_bits;
+        scored_edits = scored_edits.saturating_add(c_out.scored_edits);
     }
-    pen
+    MpnnIndelGapOutcome {
+        penalty_bits: pen,
+        scored_edits,
+    }
 }
 
 fn score_mpnn_internal_gap(
@@ -2551,44 +2622,56 @@ fn score_mpnn_internal_gap(
     cand_residues: &[Residue],
     ref_residues: &[Residue],
     ctx: Mpnn3dScoringContext<'_>,
-    worst_indel: &mut Option<(f32, String)>,
-) -> f32 {
+    worst_indel: &mut Option<TopDefectCandidate>,
+) -> MpnnIndelGapOutcome {
     let (prev_q, prev_r) = prev;
     let (q_idx, r_idx) = curr;
     let mut pen_total = 0.0_f32;
+    let mut scored_edits = 0u16;
     if r_idx > prev_r + 1 {
-        let (del_pen, label) = if let Some(sites) = ctx.indel_3d_sites {
-            let (p, core_deleted) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let (del_pen, kind) = if let Some(sites) = ctx.indel_3d_sites
+            && let Some(env_bounds) = span0_from_inclusive(0, ref_residues.len().saturating_sub(1))
+        {
+            let res = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
                 ref_residues,
                 ref_to_atom: ctx.ref_to_mpnn_atom,
                 sites,
                 buried_core_atom_mask: ctx.buried_core_atom_mask,
                 start_r: prev_r + 1,
                 end_r_exclusive: r_idx,
-                env_bounds: (0, ref_residues.len().saturating_sub(1)),
+                env_bounds,
                 parent_folded_core_span: ctx.parent_folded_core_span,
             });
-            let s1 = ctx.pos_offset0 + prev_r + 2;
-            let e1 = ctx.pos_offset0 + r_idx;
-            let lbl = if core_deleted > 0 {
-                format!("del_core({s1}..={e1})")
-            } else {
-                format!("del({s1}..={e1})")
-            };
-            (p, lbl)
+            let s1 = u16::try_from(ctx.pos_offset0 + prev_r + 2).unwrap_or(u16::MAX);
+            let e1 = u16::try_from(ctx.pos_offset0 + r_idx).unwrap_or(u16::MAX);
+            (
+                res.penalty_bits,
+                TopDefectIndelKind::MpnnDel {
+                    start1: s1,
+                    end1: e1,
+                    is_core: res.core_deleted > 0,
+                },
+            )
         } else {
-            let (p, _, lbl) = score_mpnn_deletion_run_detailed(
+            let detail = score_mpnn_deletion_run_detailed(
                 prev_r + 1,
                 r_idx,
                 ctx.pos_offset0,
                 ctx.ref_to_mpnn_atom,
                 ctx.buried_core_atom_mask,
             );
-            (p, lbl)
+            (detail.penalty_bits, detail.kind)
         };
         pen_total += del_pen;
         if del_pen < 0.0 {
-            update_worst_defect(worst_indel, (del_pen, label));
+            scored_edits = scored_edits.saturating_add(1);
+            update_worst_defect(
+                worst_indel,
+                TopDefectCandidate::Indel {
+                    kind,
+                    score_bits: del_pen,
+                },
+            );
         }
     }
     if q_idx > prev_q + 1 && ctx.junction_in_modeled_envelope(prev_r, r_idx) {
@@ -2605,15 +2688,22 @@ fn score_mpnn_internal_gap(
             MPNN_3D_GAP_OPEN_BITS + MPNN_3D_COIL_EXTEND_BITS * (ins_len as f32)
         };
         pen_total += pen;
+        scored_edits = scored_edits.saturating_add(1);
         update_worst_defect(
             worst_indel,
-            (
-                pen,
-                format!("ins({}+{ins_len})", ctx.pos_offset0 + prev_r + 1),
-            ),
+            TopDefectCandidate::Indel {
+                kind: TopDefectIndelKind::MpnnIns {
+                    after1: u16::try_from(ctx.pos_offset0 + prev_r + 1).unwrap_or(u16::MAX),
+                    inserted_len: u16::try_from(ins_len).unwrap_or(u16::MAX),
+                },
+                score_bits: pen,
+            },
         );
     }
-    pen_total
+    MpnnIndelGapOutcome {
+        penalty_bits: pen_total,
+        scored_edits,
+    }
 }
 
 #[derive(Default)]
@@ -2622,9 +2712,11 @@ struct Mpnn3dSubAccum {
     scored_mpnn_nats: f32,
     mpnn_nats_finite: bool,
     worst_buried_core_site_bits: Option<f32>,
-    worst_sub: Option<(f32, String)>,
+    worst_sub: Option<TopDefectCandidate>,
+    disulfide_break_site: Option<DisulfideBreakSite>,
     mutated_sites: u16,
     scored_sites: u16,
+    scored_edit_count: u16,
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
@@ -2647,9 +2739,18 @@ impl Mpnn3dSubAccum {
     ) {
         self.mutated_sites = self.mutated_sites.saturating_add(1);
         let disp_pos1 = ctx.pos_offset0.saturating_add(r_idx).saturating_add(1);
+        let disp_pos1_u16 = u16::try_from(disp_pos1).unwrap_or(u16::MAX);
         let pos1_opt = u16::try_from(disp_pos1).ok().and_then(ConstructPos1::new);
         if let Some(pos1) = pos1_opt {
-            self.events.push(ConstructMutationEvent::Sub { pos1 });
+            let ev = ConstructMutationEvent::Sub { pos1 };
+            self.events.push(ev);
+            if self.disulfide_break_site.is_none() && ctx.event_breaks_disulfide(ev) {
+                self.disulfide_break_site = Some(DisulfideBreakSite::Sub {
+                    ref_aa,
+                    pos1: disp_pos1_u16,
+                    cand_aa: q_aa,
+                });
+            }
         }
         let mut site_scored = false;
         let mapped_atom = ctx
@@ -2680,6 +2781,7 @@ impl Mpnn3dSubAccum {
                     if w0 > 0.0 {
                         site_scored = true;
                         self.scored_sites = self.scored_sites.saturating_add(1);
+                        self.scored_edit_count = self.scored_edit_count.saturating_add(1);
                         self.raw_mpnn_nats += ddg;
                         let eff_ddg = if ctx.site_safety.is_cofactor_blind_atom(atom_idx) {
                             ddg.min(0.0)
@@ -2698,13 +2800,17 @@ impl Mpnn3dSubAccum {
                                     .map_or(bits, |cur: f32| cur.min(bits)),
                             );
                         }
-                        let desc = format!(
-                            "{}{}{} (MPNN={ddg:+.2} nats)",
-                            ref_aa.to_char(),
-                            disp_pos1,
-                            q_aa.to_char()
+                        update_worst_defect(
+                            &mut self.worst_sub,
+                            TopDefectCandidate::Substitution {
+                                ref_aa,
+                                pos1: disp_pos1_u16,
+                                cand_aa: q_aa,
+                                score_bits: bits,
+                                display_score: ddg,
+                                style: TopDefectSubStyle::MpnnOnlyNats,
+                            },
                         );
-                        update_worst_defect(&mut self.worst_sub, (bits, desc));
                     }
                 }
             }
@@ -2714,26 +2820,29 @@ impl Mpnn3dSubAccum {
         }
     }
 
-    fn record_del_range(
-        &mut self,
-        start_r: usize,
-        end_r: usize,
-        pos_offset0: usize,
-        ref_to_mpnn_atom: &[Option<usize>],
-    ) {
+    fn record_del_range(&mut self, start_r: usize, end_r: usize, ctx: Mpnn3dScoringContext<'_>) {
         if end_r <= start_r {
             return;
         }
+        let pos_offset0 = ctx.pos_offset0;
+        let ref_to_mpnn_atom = ctx.ref_to_mpnn_atom;
         let del_len = u16::try_from(end_r - start_r).unwrap_or(u16::MAX);
         self.mutated_sites = self.mutated_sites.saturating_add(del_len);
         if let (Ok(s1), Ok(e1)) = (
             u16::try_from(pos_offset0.saturating_add(start_r).saturating_add(1)),
             u16::try_from(pos_offset0.saturating_add(end_r)),
         ) {
-            self.events.push(ConstructMutationEvent::DelSpan {
+            let ev = ConstructMutationEvent::DelSpan {
                 start1: s1,
                 end1: e1,
-            });
+            };
+            self.events.push(ev);
+            if self.disulfide_break_site.is_none() && ctx.event_breaks_disulfide(ev) {
+                self.disulfide_break_site = Some(DisulfideBreakSite::DelSpan {
+                    start1: s1,
+                    end1: e1,
+                });
+            }
         }
         for r in start_r..end_r {
             if ref_to_mpnn_atom.get(r).copied().flatten().is_none()
@@ -2769,7 +2878,7 @@ impl Mpnn3dSubAccum {
         let (prev_q, prev_r) = prev;
         let (q_idx, r_idx) = curr;
         if r_idx > prev_r + 1 {
-            self.record_del_range(prev_r + 1, r_idx, ctx.pos_offset0, ctx.ref_to_mpnn_atom);
+            self.record_del_range(prev_r + 1, r_idx, ctx);
         }
         if q_idx > prev_q + 1 {
             let ins_len = u16::try_from(q_idx - (prev_q + 1)).unwrap_or(u16::MAX);
@@ -2801,12 +2910,12 @@ impl Mpnn3dSubAccum {
             && f_r > 0
             && !(ctx.exempt_initiator_met && f_r == 1)
         {
-            self.record_del_range(0, f_r, ctx.pos_offset0, ctx.ref_to_mpnn_atom);
+            self.record_del_range(0, f_r, ctx);
         }
         if let Some(l_r) = last_r
             && l_r + 1 < ref_len
         {
-            self.record_del_range(l_r + 1, ref_len, ctx.pos_offset0, ctx.ref_to_mpnn_atom);
+            self.record_del_range(l_r + 1, ref_len, ctx);
         }
     }
 
@@ -2864,6 +2973,7 @@ fn score_aligned_candidate_mpnn_3d_only(
     ctx: Mpnn3dScoringContext<'_>,
 ) -> Mpnn3dCandidateScore {
     let mut indel_bits = 0.0_f32;
+    let mut indel_scored_edits = 0u16;
     let mut worst_indel = None;
     let (mut prev, mut first_r, mut last_r) = (None, None, None);
     let (mut first_q, mut last_q) = (None, None);
@@ -2881,7 +2991,7 @@ fn score_aligned_candidate_mpnn_3d_only(
 
         if let Some(prev_pair) = prev {
             acc.record_gap_events(prev_pair, (q_idx, r_idx), ctx);
-            indel_bits += score_mpnn_internal_gap(
+            let gap = score_mpnn_internal_gap(
                 prev_pair,
                 (q_idx, r_idx),
                 cand_residues,
@@ -2889,6 +2999,8 @@ fn score_aligned_candidate_mpnn_3d_only(
                 ctx,
                 &mut worst_indel,
             );
+            indel_bits += gap.penalty_bits;
+            indel_scored_edits = indel_scored_edits.saturating_add(gap.scored_edits);
         }
         prev = Some((q_idx, r_idx));
 
@@ -2920,18 +3032,24 @@ fn score_aligned_candidate_mpnn_3d_only(
         ref_residues.len(),
         ctx.pos_offset0,
     );
-    indel_bits +=
+    let term =
         score_terminal_mpnn_truncations(first_r, last_r, ref_residues, ctx, &mut worst_indel);
+    indel_bits += term.penalty_bits;
+    indel_scored_edits = indel_scored_edits.saturating_add(term.scored_edits);
 
     acc.unscored_positions.sort_unstable();
     acc.unscored_positions.dedup();
     acc.unmodeled_3d_sites.sort_unstable();
     acc.unmodeled_3d_sites.dedup();
     let top_defect = match (worst_indel, acc.worst_sub) {
-        (Some((ip, idesc)), Some((sp, sdesc))) => Some(if ip <= sp { idesc } else { sdesc }),
-        (Some((_, idesc)), None) => Some(idesc),
-        (None, Some((_, sdesc))) => Some(sdesc),
-        (None, None) => (acc.mutated_sites == 0).then(|| "WT".to_owned()),
+        (Some(indel), Some(sub)) => Some(if indel.score_bits() <= sub.score_bits() {
+            indel
+        } else {
+            sub
+        }),
+        (Some(indel), None) => Some(indel),
+        (None, Some(sub)) => Some(sub),
+        (None, None) => (acc.mutated_sites == 0).then_some(TopDefectCandidate::WildType),
     };
 
     Mpnn3dCandidateScore {
@@ -2940,12 +3058,14 @@ fn score_aligned_candidate_mpnn_3d_only(
         mpnn_nats_finite: acc.mpnn_nats_finite,
         indel_bits,
         scored_sites: acc.scored_sites,
+        scored_edit_count: acc.scored_edit_count.saturating_add(indel_scored_edits),
         mutated_sites: acc.mutated_sites,
         unscored_positions: acc.unscored_positions,
         unmodeled_3d_sites: acc.unmodeled_3d_sites,
         events: acc.events,
         worst_buried_core_site_bits: acc.worst_buried_core_site_bits,
         top_defect,
+        disulfide_break_site: acc.disulfide_break_site,
     }
 }
 
@@ -2955,7 +3075,7 @@ fn score_mpnn_deletion_run_detailed(
     pos_offset0: usize,
     ref_to_mpnn_atom: &[Option<usize>],
     buried_core_atom_mask: Option<&[bool]>,
-) -> (f32, usize, String) {
+) -> MpnnDeletionRunDetail {
     let mut modeled_deleted = 0usize;
     let mut core_deleted = 0usize;
     for r in start_r..end_r {
@@ -2969,21 +3089,32 @@ fn score_mpnn_deletion_run_detailed(
             }
         }
     }
+    let s1 = u16::try_from(pos_offset0 + start_r + 1).unwrap_or(u16::MAX);
+    let e1 = u16::try_from(pos_offset0 + end_r).unwrap_or(u16::MAX);
     if modeled_deleted == 0 {
-        return (0.0, 0, String::new());
+        return MpnnDeletionRunDetail {
+            penalty_bits: 0.0,
+            core_deleted: 0,
+            kind: TopDefectIndelKind::MpnnDel {
+                start1: s1,
+                end1: e1,
+                is_core: false,
+            },
+        };
     }
     let coil_deleted = modeled_deleted - core_deleted;
     let pen = MPNN_3D_GAP_OPEN_BITS
         + MPNN_3D_CORE_DEL_EXTEND_BITS * (core_deleted as f32)
         + MPNN_3D_COIL_EXTEND_BITS * (coil_deleted as f32);
-    let s1 = pos_offset0 + start_r + 1;
-    let e1 = pos_offset0 + end_r;
-    let label = if core_deleted > 0 {
-        format!("del_core({s1}..={e1})")
-    } else {
-        format!("del({s1}..={e1})")
-    };
-    (pen, core_deleted, label)
+    MpnnDeletionRunDetail {
+        penalty_bits: pen,
+        core_deleted,
+        kind: TopDefectIndelKind::MpnnDel {
+            start1: s1,
+            end1: e1,
+            is_core: core_deleted > 0,
+        },
+    }
 }
 
 /// Evaluates `1..=128` batch candidate constructs under orphan `Mpnn3dOnly` scoring
@@ -2995,6 +3126,7 @@ struct RawMpnnBatchCand {
     construct_label: String,
     status: BatchVariantStatus,
     mutated_sites: u16,
+    scored_edit_count: u16,
     raw_bits: Option<f32>,
     raw_mpnn_nats: Option<f32>,
     raw_mono_da: Option<f64>,
@@ -3002,7 +3134,8 @@ struct RawMpnnBatchCand {
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
-    top_defect: Option<String>,
+    top_defect: Option<TopDefectCandidate>,
+    disulfide_break_site: Option<DisulfideBreakSite>,
 }
 
 fn mpnn_outlier_cand(
@@ -3017,6 +3150,7 @@ fn mpnn_outlier_cand(
         construct_label,
         status: BatchVariantStatus::Outlier(kind),
         mutated_sites,
+        scored_edit_count: 0,
         raw_bits: None,
         raw_mpnn_nats: None,
         raw_mono_da: None,
@@ -3025,6 +3159,7 @@ fn mpnn_outlier_cand(
         unmodeled_3d_sites: Vec::new(),
         events: Vec::new(),
         top_defect: None,
+        disulfide_break_site: None,
     }
 }
 
@@ -3032,7 +3167,7 @@ fn mpnn_outlier_cand(
 struct MpnnBatchParentFrame<'a> {
     cargo_ref: &'a [Residue],
     cargo_ref_to_atom: &'a [Option<usize>],
-    cargo_folded_core_span: Option<(usize, usize)>,
+    cargo_folded_core_span: Option<Span0<Construct>>,
     cassette_spec: Option<super::batch_frame::ParentCassetteSpec<'a>>,
     cargo_pos_offset0: usize,
 }
@@ -3069,12 +3204,14 @@ fn resolve_mpnn_batch_parent_frame<'a>(
     if (p_strip.stripped_n_cassette || p_strip.stripped_c_cassette)
         && let Some(cargo_ref_to_atom) = ref_to_mpnn_atom.get(p_strip.offset0..p_end)
     {
-        let cargo_folded_core_span = opts.parent_folded_core_span.and_then(|(s, e)| {
+        let cargo_folded_core_span = opts.parent_folded_core_span.and_then(|span| {
+            let s = span.start_usize();
+            let e = span.end_usize().checked_sub(1)?;
             let ns = s.saturating_sub(p_strip.offset0);
             let ne = e.checked_sub(p_strip.offset0)?;
             let max_idx = p_strip.slice.len().checked_sub(1)?;
             let ne = ne.min(max_idx);
-            (ns <= ne).then_some((ns, ne))
+            span0_from_inclusive(ns, ne)
         });
         return MpnnBatchParentFrame {
             cargo_ref: p_strip.slice,
@@ -3119,7 +3256,7 @@ fn merge_mpnn_cassette_diff(
 fn partition_mpnn_cand_cargo<'a>(
     raw_residues: &'a [Residue],
     parent_frame: MpnnBatchParentFrame<'_>,
-) -> (&'a [Residue], bool, super::batch_frame::CassetteDiffSummary) {
+) -> PartitionedMpnnCandCargo<'a> {
     let stripped = super::strip_non_homologous_terminal_cassette_detailed(
         raw_residues,
         parent_frame.cargo_ref,
@@ -3133,13 +3270,17 @@ fn partition_mpnn_cand_cargo<'a>(
             stripped.stripped_c_cassette,
             parent_spec,
         );
-        (p.cargo, p.stripped_n, p.cassette_diff)
+        PartitionedMpnnCandCargo {
+            cargo: p.cargo,
+            stripped_n: p.stripped_n,
+            cassette_diff: p.cassette_diff,
+        }
     } else {
-        (
-            stripped.slice,
-            stripped.stripped_n_cassette,
-            super::batch_frame::CassetteDiffSummary::default(),
-        )
+        PartitionedMpnnCandCargo {
+            cargo: stripped.slice,
+            stripped_n: stripped.stripped_n_cassette,
+            cassette_diff: super::batch_frame::CassetteDiffSummary::default(),
+        }
     }
 }
 
@@ -3159,6 +3300,7 @@ fn build_raw_mpnn_scored_cand(
             construct_label,
             status,
             mutated_sites,
+            scored_edit_count: 0,
             raw_bits: None,
             raw_mpnn_nats: None,
             raw_mono_da,
@@ -3167,13 +3309,18 @@ fn build_raw_mpnn_scored_cand(
             unmodeled_3d_sites: scored.unmodeled_3d_sites,
             events: scored.events,
             top_defect: None,
+            disulfide_break_site: None,
         };
     }
     let raw_mpnn_nats = (scored.mpnn_nats_finite
         && scored.raw_mpnn_nats.is_finite()
         && (mutated_sites == 0 || scored.scored_sites > 0))
         .then_some(scored.raw_mpnn_nats);
-    let top_defect = if mutated_sites > 0 && scored.top_defect.as_deref() == Some("WT") {
+    let top_defect = if mutated_sites > 0
+        && scored
+            .top_defect
+            .is_some_and(TopDefectCandidate::is_wild_type)
+    {
         None
     } else {
         scored.top_defect
@@ -3183,6 +3330,7 @@ fn build_raw_mpnn_scored_cand(
         construct_label,
         status: BatchVariantStatus::Scored,
         mutated_sites,
+        scored_edit_count: scored.scored_edit_count,
         raw_bits: Some(raw_bits),
         raw_mpnn_nats,
         raw_mono_da,
@@ -3191,6 +3339,7 @@ fn build_raw_mpnn_scored_cand(
         unmodeled_3d_sites: scored.unmodeled_3d_sites,
         events: scored.events,
         top_defect,
+        disulfide_break_site: scored.disulfide_break_site,
     }
 }
 
@@ -3456,8 +3605,10 @@ fn score_single_mpnn_batch_entry(
             edit_align,
         ));
     }
-    let (residues, eff_stripped_n, cassette_diff) =
-        partition_mpnn_cand_cargo(&raw_residues, parent_frame);
+    let partitioned = partition_mpnn_cand_cargo(&raw_residues, parent_frame);
+    let residues = partitioned.cargo;
+    let eff_stripped_n = partitioned.stripped_n;
+    let cassette_diff = partitioned.cassette_diff;
     let pair_id = compute_pairwise_indel_consistent_identity(residues, ref_residues);
     let pct_id = pair_id.pct_id();
     let cov_pct = f32::from(pair_id.aligned_positions) * 100.0
@@ -3561,14 +3712,14 @@ fn resolve_mpnn_batch_mode_and_anchor(raw_cands: &[RawMpnnBatchCand]) -> MpnnBat
 }
 
 /// Evaluates `1..=128` batch candidate constructs under orphan `Mpnn3dOnly` scoring with optional
-/// `0-based` inclusive `parent_folded_core_span` for terminal IDR deletion attenuation (`RW-3`).
+/// half-open `0-based` `parent_folded_core_span` for terminal IDR deletion attenuation (`RW-3`).
 pub fn evaluate_mpnn_3d_only_batch_with_options(
     ref_residues: &[Residue],
     ref_to_mpnn_atom: &[Option<usize>],
     mpnn_ddg_nats: &[[f32; 20]],
     buried_core_atom_mask: Option<&[bool]>,
     construct_seqs: &[String],
-    parent_folded_core_span: Option<(usize, usize)>,
+    parent_folded_core_span: Option<Span0<Construct>>,
 ) -> anyhow::Result<BatchEvalResult> {
     evaluate_mpnn_3d_only_batch_with_3d_options(
         ref_residues,
@@ -3659,7 +3810,9 @@ fn finalize_mpnn_batch_entry(
     scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: c.construct_idx,
         construct_label: c.construct_label,
+        ranking_mode: anchor.ranking_mode,
         mutated_sites: c.mutated_sites,
+        scored_edit_count: c.scored_edit_count,
         scores: ParentAnchoredAxisScores {
             msa_delta_e: None,
             delta_e_epistatic: None,
@@ -3670,6 +3823,7 @@ fn finalize_mpnn_batch_entry(
         effect_class,
         unscored_positions: c.unscored_positions,
         top_defect: c.top_defect,
+        disulfide_break_site: c.disulfide_break_site,
         site_annotation,
         delta_mass_da,
         unmodeled_3d_sites: c.unmodeled_3d_sites,
@@ -3694,6 +3848,18 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
         .explicit_edits
         .filter(|edits| edits.len() == construct_seqs.len());
     let parent_frame = resolve_mpnn_batch_parent_frame(ref_residues, ref_to_mpnn_atom, opts);
+    let raw_parent_len = parent_frame
+        .cassette_spec
+        .map_or(parent_frame.cargo_ref.len(), |s| s.raw.len());
+    let disulfide_track = opts.site_track.and_then(|t| {
+        site_track_offset0_aligned(
+            t,
+            raw_parent_len,
+            parent_frame.cargo_pos_offset0,
+            parent_frame.cargo_ref.len(),
+        )
+        .map(|off| (t, off))
+    });
     let base_ctx = Mpnn3dScoringContext {
         ref_to_mpnn_atom: parent_frame.cargo_ref_to_atom,
         modeled_r_bounds: modeled_envelope_bounds(parent_frame.cargo_ref_to_atom),
@@ -3705,6 +3871,7 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
         exempt_initiator_met: false,
         parent_folded_core_span: parent_frame.cargo_folded_core_span,
         pos_offset0: parent_frame.cargo_pos_offset0,
+        disulfide_track,
     };
     let mut raw_cands = Vec::with_capacity(construct_seqs.len());
     for (idx, raw_entry) in construct_seqs.iter().enumerate() {
@@ -4137,7 +4304,7 @@ mod rm162_tests {
             run_end: 1,
             scored_start: 1,
             scored_end: 1,
-            env_bounds: (0, 3),
+            env_bounds: span0_from_inclusive(0, 3).expect("span"),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: Some(ctx_mono),
@@ -4152,7 +4319,7 @@ mod rm162_tests {
             run_end: 1,
             scored_start: 1,
             scored_end: 1,
-            env_bounds: (0, 3),
+            env_bounds: span0_from_inclusive(0, 3).expect("span"),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: Some(ctx_olig),

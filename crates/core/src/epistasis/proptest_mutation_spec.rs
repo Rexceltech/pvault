@@ -271,11 +271,11 @@ proptest! {
                 stripped_offset0: 0,
                 stripped_n: false,
                 stripped_c: false,
-                rel_msa_indep_delta: 0.0,
-                scan_indel_penalty: None,
+                rel_indel_delta: 0.0,
                 explicit_alignment: None,
             },
             &frame,
+            None,
             None,
         );
         prop_assert!(

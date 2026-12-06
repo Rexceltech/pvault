@@ -798,6 +798,19 @@ fn apply_fitness_effect_class_lockstep(
     guard: FitnessUnanchoredGuard,
     has_radical_buried_core: bool,
 ) {
+    // INV-5: Exact wild-type zero-mutation constructs without verified high-confidence core
+    // deletions can never be escalated to deleterious (invariant across SP cleavage/cargo framing),
+    // while preserving `INV-W3B-BURIED-CORE-DELETION-3` detection on genuine mature core deletions.
+    if fit.mutated_positions == 0
+        && fit.delta_e_total >= -0.05
+        && !guard.has_unanchored_ultraconserved_deletion
+    {
+        fit.effect_class = guard
+            .anchoring
+            .is_explicit()
+            .then_some(MutationalEffectClass::NearlyNeutral);
+        return;
+    }
     let is_mpnn_only =
         fit.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
     let deleterious =

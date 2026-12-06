@@ -11,8 +11,8 @@ use super::site_context::{
     BatchLeaderboardMeta, BatchMpnn3dStatus, BatchVariantStatus, PerResidue3dSiteTrack,
 };
 use crate::types::{
-    CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
-    ConstructSpan1, FrameProjection, Residue,
+    CentroidCol, CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
+    ConstructSpan1, FrameProjection, Residue, Span0,
 };
 use serde::{Deserialize, Serialize};
 
@@ -468,15 +468,56 @@ pub enum BatchParentPolicy<'a> {
     ForcedVariantParent(&'a [Residue]),
 }
 
+/// Empirical structural disulfide folding penalty in bits (Pace et al. 1988; Betz 1993:
+/// globular intramolecular disulfide ablation destabilizes folding by ~2.5-5.0 kcal/mol;
+/// `-2.5 / (RT ln 2) ≈ -6.09 bits` at `298.15 K`).
+pub const DISULFIDE_BREAK_PENALTY_BITS: f32 = -6.0;
+
+/// Strict upper ceiling on `composite_score` (bits) whenever a variant breaks a verified 3D
+/// intramolecular disulfide bond, ensuring strict destabilization well below the `-1.0` deleterious
+/// threshold even under strong clade-reversion MSA bias.
+pub const DISULFIDE_BREAK_MAX_COMPOSITE_BITS: f32 = -2.5;
+
+/// Folds the literature-grounded Pace et al. (1988) / Betz (1993) intramolecular 3D disulfide
+/// breakage penalty directly into `composite_score`:
+/// `min(raw_composite + DISULFIDE_BREAK_PENALTY_BITS, DISULFIDE_BREAK_MAX_COMPOSITE_BITS)`.
+#[inline]
+#[must_use]
+pub fn apply_3d_disulfide_break_penalty(raw_composite: f32) -> f32 {
+    if !raw_composite.is_finite() {
+        return DISULFIDE_BREAK_MAX_COMPOSITE_BITS;
+    }
+    (raw_composite + DISULFIDE_BREAK_PENALTY_BITS).min(DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+}
+
+/// Converts a `0-based` inclusive `[lo..=hi]` interval into a half-open [`Span0`] (`[lo..hi + 1)`),
+/// returning `None` when `lo > hi` or coordinates exceed `u16::MAX`.
+#[inline]
+#[must_use]
+pub fn span0_from_inclusive<S>(lo: usize, hi: usize) -> Option<Span0<S>> {
+    if lo > hi {
+        return None;
+    }
+    let end_exclusive = hi.checked_add(1)?;
+    Span0::from_half_open_usize(lo, end_exclusive)
+}
+
 /// Policy controlling Durbin et al. (1998) deletion run scoring in batch construct ranking
 /// (`RW-3`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchDeletionPolicy {
-    /// Optional parent folded-core centroid column interval `(core_first_col, core_last_col)`
-    /// (`0-based` inclusive). Terminal deletion runs strictly outside this interval are attenuated
-    /// via [`attenuate_terminal_idr_deletion`]; internal deletions and core-overlapping terminal
+    /// Optional parent folded-core centroid column interval (`0-based` half-open `[start..end)`).
+    /// Terminal deletion runs strictly outside this interval are attenuated via
+    /// [`attenuate_terminal_idr_deletion`]; internal deletions and core-overlapping terminal
     /// deletions pay 100% unattenuated Durbin HMM log-odds penalty.
-    pub parent_folded_core_cols: Option<(usize, usize)>,
+    pub parent_folded_core_cols: Option<Span0<CentroidCol>>,
+}
+
+/// Scored Durbin deletion run penalty paired with whether terminal-IDR attenuation applied.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct DeletionRunScore {
+    pub penalty_bits: f32,
+    pub terminal_attenuated: bool,
 }
 
 /// Result of peeling non-homologous synthetic terminal tags/protease cassettes from a construct.
@@ -509,27 +550,60 @@ pub fn attenuate_terminal_idr_deletion(raw_penalty: f32) -> f32 {
 }
 
 /// Canonical single source of truth for scoring a deletion run `[scored_start..=scored_end]`
-/// within `env_bounds = (env_lo, env_hi)` under `policy` (`RW-3`).
+/// within half-open `env_bounds` under `policy` (`RW-3`), returning both the penalty and whether
+/// terminal-IDR attenuation applied.
+#[must_use]
+pub fn score_batch_deletion_run_with_policy_detail(
+    profiles: &[ColumnIndelProfile],
+    scored_start: usize,
+    scored_end: usize,
+    env_bounds: Span0<CentroidCol>,
+    policy: BatchDeletionPolicy,
+) -> DeletionRunScore {
+    let raw = score_deletion_run(profiles, scored_start, scored_end);
+    let Some(core) = policy.parent_folded_core_cols else {
+        return DeletionRunScore {
+            penalty_bits: raw,
+            terminal_attenuated: false,
+        };
+    };
+    let env_lo = env_bounds.start_usize();
+    let env_hi = env_bounds.end_usize().saturating_sub(1);
+    let core_lo = core.start_usize();
+    let core_hi = core.end_usize().saturating_sub(1);
+    let is_outside_n = scored_start == env_lo && scored_end < core_lo;
+    let is_outside_c = scored_end == env_hi && scored_start > core_hi;
+    if is_outside_n || is_outside_c {
+        DeletionRunScore {
+            penalty_bits: attenuate_terminal_idr_deletion(raw),
+            terminal_attenuated: true,
+        }
+    } else {
+        DeletionRunScore {
+            penalty_bits: raw,
+            terminal_attenuated: false,
+        }
+    }
+}
+
+/// Canonical single source of truth for scoring a deletion run `[scored_start..=scored_end]`
+/// within half-open `env_bounds` under `policy` (`RW-3`).
 #[must_use]
 pub fn score_batch_deletion_run_with_policy(
     profiles: &[ColumnIndelProfile],
     scored_start: usize,
     scored_end: usize,
-    env_bounds: (usize, usize),
+    env_bounds: Span0<CentroidCol>,
     policy: BatchDeletionPolicy,
 ) -> f32 {
-    let raw = score_deletion_run(profiles, scored_start, scored_end);
-    let Some((core_lo, core_hi)) = policy.parent_folded_core_cols else {
-        return raw;
-    };
-    let (env_lo, env_hi) = env_bounds;
-    let is_outside_n = scored_start == env_lo && scored_end < core_lo;
-    let is_outside_c = scored_end == env_hi && scored_start > core_hi;
-    if is_outside_n || is_outside_c {
-        attenuate_terminal_idr_deletion(raw)
-    } else {
-        raw
-    }
+    score_batch_deletion_run_with_policy_detail(
+        profiles,
+        scored_start,
+        scored_end,
+        env_bounds,
+        policy,
+    )
+    .penalty_bits
 }
 
 /// Closed 1-byte policy controlling whether `batch_leaderboard` evaluates Potts pairwise
@@ -558,7 +632,7 @@ pub struct BatchEvalOptions<'a> {
     pub reference_envelope: Option<(usize, usize)>,
     pub mpnn_context: Option<BatchMpnnContext<'a>>,
     pub indel_3d_context: Option<Indel3dContext<'a>>,
-    pub parent_folded_core_cols: Option<(usize, usize)>,
+    pub parent_folded_core_cols: Option<Span0<CentroidCol>>,
     pub site_track: Option<&'a PerResidue3dSiteTrack>,
     /// Optional expressed parent sequence used for `RM-136` `delta_mass_da` and expressed-frame
     /// `ExplicitParentEditAlignment` rebasing when `parent_policy` carries a cleaved cargo.

@@ -419,6 +419,11 @@ impl Site1dFlags {
     }
 
     #[inline]
+    pub fn clear(&mut self, bit: Self) {
+        self.0 &= !bit.0;
+    }
+
+    #[inline]
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -457,6 +462,13 @@ pub struct Residue3dSiteEntry {
 }
 
 impl Residue3dSiteEntry {
+    /// Clears the 1D sequence-heuristic `IDR` flag when resolved, ordered 3D coordinates prove
+    /// the residue occupies a structured globular fold (`INV-3D-IDR-AUTHORITY`).
+    #[inline]
+    pub fn clear_1d_idr_for_ordered_3d(&mut self) {
+        self.flags.clear(Site1dFlags::IDR);
+    }
+
     /// Updates the winning interface contact using deterministic tie-breaking:
     /// `(min_backbone_dist_tenths asc, partner_ascii asc)`.
     #[inline]
@@ -689,6 +701,25 @@ pub fn format_bounded_site_context(
     format_bounded_site_context_with_offset(track, events, 0)
 }
 
+/// Resolves the 0-based coordinate offset between expressed-parent `1-based` mutation events and
+/// `track`, failing closed (`None`) on any frame length mismatch (`INV-AUDIT-ADT-TRUST-5`).
+#[inline]
+#[must_use]
+pub(super) fn site_track_offset0_aligned(
+    track: &PerResidue3dSiteTrack,
+    parent_raw_len: usize,
+    cargo_offset0: usize,
+    cargo_len: usize,
+) -> Option<usize> {
+    if track.entries.len() == parent_raw_len {
+        Some(0)
+    } else if cargo_offset0 > 0 && track.entries.len() == cargo_len {
+        Some(cargo_offset0)
+    } else {
+        None
+    }
+}
+
 /// Frame-checked wrapper over [`format_bounded_site_context`] (`INV-BATCH-3AXIS-SITE-CTX-1`,
 /// `INV-AUDIT-ADT-TRUST-5`) preventing cross-frame indexing when `events` are in expressed-parent
 /// coordinates (`1..=parent_raw_len`) while `track` is either expressed-length (`parent_raw_len`)
@@ -701,13 +732,8 @@ pub(super) fn format_bounded_site_context_aligned(
     cargo_offset0: usize,
     cargo_len: usize,
 ) -> Option<String> {
-    if track.entries.len() == parent_raw_len {
-        format_bounded_site_context_with_offset(track, events, 0)
-    } else if cargo_offset0 > 0 && track.entries.len() == cargo_len {
-        format_bounded_site_context_with_offset(track, events, cargo_offset0)
-    } else {
-        None
-    }
+    let offset0 = site_track_offset0_aligned(track, parent_raw_len, cargo_offset0, cargo_len)?;
+    format_bounded_site_context_with_offset(track, events, offset0)
 }
 
 /// Returns `true` iff any substitution or deletion in `events` touches a site carrying `flag` in
@@ -722,11 +748,8 @@ pub(super) fn events_hit_site_flag_aligned(
     cargo_len: usize,
     flag: Site1dFlags,
 ) -> bool {
-    let offset0 = if track.entries.len() == parent_raw_len {
-        0
-    } else if cargo_offset0 > 0 && track.entries.len() == cargo_len {
-        cargo_offset0
-    } else {
+    let Some(offset0) = site_track_offset0_aligned(track, parent_raw_len, cargo_offset0, cargo_len)
+    else {
         return false;
     };
     events.iter().any(|&ev| match ev {
@@ -736,6 +759,24 @@ pub(super) fn events_hit_site_flag_aligned(
         }
         ConstructMutationEvent::InsJunction { .. } => false,
     })
+}
+
+/// Returns `true` iff `ev` touches a site carrying `flag` in `track` at pre-validated `offset0`.
+#[inline]
+#[must_use]
+pub(super) fn event_hits_site_flag_with_offset(
+    track: &PerResidue3dSiteTrack,
+    ev: ConstructMutationEvent,
+    offset0: usize,
+    flag: Site1dFlags,
+) -> bool {
+    match ev {
+        ConstructMutationEvent::Sub { .. } | ConstructMutationEvent::DelSpan { .. } => {
+            lookup_event_site_entry(track, ev, offset0)
+                .is_some_and(|entry| entry.flags.contains(flag))
+        }
+        ConstructMutationEvent::InsJunction { .. } => false,
+    }
 }
 
 /// Returns `true` iff any substitution or deletion in `events` mutates away or deletes a verified

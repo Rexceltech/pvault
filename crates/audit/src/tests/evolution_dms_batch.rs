@@ -6133,3 +6133,295 @@ fn issue_2_2_gpx4_organelle_and_pure_cytoplasmic_sp_remediation_and_disulfide_po
 
     assert_eq!(core::mem::size_of::<CytosolicSpCompartmentGuidance>(), 1);
 }
+
+const P01308_SP: &str = "MALWMRLLPLLALLALWGPDPAAA";
+const P01308_MATURE: &str =
+    "FVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN";
+
+fn diversify_c_peptide(mature: &str, seed: usize) -> String {
+    let mut mat = mature.as_bytes().to_vec();
+    let mut state = (seed as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(7);
+    // Diversify variable C-peptide span (cols 32..62, ~30 aa = ~35% of 86 aa) so Ekeberg 80%
+    // clustering keeps all 28 homologs distinct (Neff >= 20) while B/A chains stay conserved.
+    for slot in &mut mat[32..62] {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *slot = CANONICAL_ALPH[usize::try_from((state >> 32) % 20).unwrap_or(0)];
+    }
+    String::from_utf8(mat).expect("utf8")
+}
+
+fn build_p01308_precursor_vault(
+    dir: &Path,
+    centroid_sp: &str,
+    include_p01308_member: bool,
+) -> Arc<VaultReader<LocalMmapStorage>> {
+    let gap_pad = "-".repeat(centroid_sp.len().saturating_sub(P01308_SP.len()));
+    let p01308_aligned = format!("{gap_pad}{P01308_SP}{P01308_MATURE}");
+    let cent_full = format!("{centroid_sp}{P01308_MATURE}");
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID INS_FAM\n");
+    let _ = writeln!(sto, "INS_CENT {cent_full}");
+    if include_p01308_member {
+        let _ = writeln!(sto, "P01308 {p01308_aligned}");
+    }
+    for i in 0..28usize {
+        let seq = format!("{centroid_sp}{}", diversify_c_peptide(P01308_MATURE, i + 1));
+        let _ = writeln!(sto, "INS_HOM_{i:02} {seq}");
+    }
+    sto.push_str("//\n");
+    open_full_length_vault(dir, "p01308_precursor", &sto, None)
+}
+
+fn audit_with_intent(
+    svc: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+    parent: Option<&str>,
+    intent: ConstructCompartmentIntent,
+) -> ConstructAuditReportDto {
+    let mut q = ConstructAuditQuery::new(fasta);
+    q.parent = parent;
+    q.intent = intent;
+    svc.audit_construct(&q).expect("audit_construct")
+}
+
+#[test]
+fn wave2_req3_wt_preproinsulin_p01308_secreted_and_cytosolic_zero_false_warning() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Homolog centroid with +2 aa longer diverged SP (< 80% SP identity to P01308_SP).
+    let long_div_sp = "MKKLLVLLLLLALLVLLLGQSPVAAA";
+    let reader = build_p01308_precursor_vault(tmp.path(), long_div_sp, true);
+    let svc = VaultService::new(reader);
+    let p01308_full = format!("{P01308_SP}{P01308_MATURE}");
+    let fasta_full = format!(">P01308\n{p01308_full}\n");
+    let fasta_mature = format!(">P01308_mature\n{P01308_MATURE}\n");
+
+    let cases = [
+        (
+            "exact_secreted",
+            fasta_full.as_str(),
+            Some("P01308"),
+            ConstructCompartmentIntent::Secreted,
+        ),
+        (
+            "exact_cytosolic",
+            fasta_full.as_str(),
+            Some("P01308"),
+            ConstructCompartmentIntent::Cytosolic,
+        ),
+        (
+            "unanchored_secreted",
+            fasta_full.as_str(),
+            None,
+            ConstructCompartmentIntent::Secreted,
+        ),
+        (
+            "mature_vs_precursor_parent",
+            fasta_mature.as_str(),
+            Some("P01308"),
+            ConstructCompartmentIntent::Secreted,
+        ),
+    ];
+    for (label, fasta, parent, intent) in cases {
+        let rep = audit_with_intent(&svc, fasta, parent, intent);
+        let chain = &rep.chains[0];
+        let fit = chain.construct_fitness.as_ref().expect(label);
+        assert_eq!(fit.mutated_positions, 0, "{label}: {fit:?}");
+        assert!(
+            !rep.has_issue_code(AuditIssueCode::EvolutionaryFitnessDestabilizing),
+            "{label}: WT preproinsulin must NEVER emit EVOLUTIONARY_FITNESS_DESTABILIZING"
+        );
+    }
+
+    // Non-exact explicit parent member (not in cluster, exact WT query against explicit parent).
+    let mut non_exact = P01308_MATURE.as_bytes().to_vec();
+    non_exact[40] = b'S';
+    let non_exact_full = format!(
+        "{P01308_SP}{}",
+        std::str::from_utf8(&non_exact).expect("utf8")
+    );
+    let rep_ne = audit_with_intent(
+        &svc,
+        &format!(">NE\n{non_exact_full}\n"),
+        Some(&non_exact_full),
+        ConstructCompartmentIntent::Secreted,
+    );
+    let fit_ne = rep_ne.chains[0].construct_fitness.as_ref().expect("ne fit");
+    assert_eq!(fit_ne.mutated_positions, 0, "non-exact WT: {fit_ne:?}");
+    assert!(
+        !rep_ne.has_issue_code(AuditIssueCode::EvolutionaryFitnessDestabilizing),
+        "non-exact WT secreted must NOT emit EVOLUTIONARY_FITNESS_DESTABILIZING"
+    );
+}
+
+#[test]
+fn wave2_req3_negative_controls_mature_core_del_and_tagged_del() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Mature-only centroid vault (NO signal peptide on centroid): deleting first 16 aa of mature
+    // proinsulin (del25-40 in precursor coords) must STILL escalate even with intact 24-aa SP!
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID INS_MAT\n");
+    let _ = writeln!(sto, "INS_MAT_CENT {P01308_MATURE}");
+    for i in 0..28usize {
+        let _ = writeln!(
+            sto,
+            "INS_M_{i:02} {}",
+            diversify_c_peptide(P01308_MATURE, i + 1)
+        );
+    }
+    sto.push_str("//\n");
+    let reader = open_full_length_vault(tmp.path(), "p01308_mature", &sto, None);
+    let svc = VaultService::new(reader);
+
+    let p01308_full = format!("{P01308_SP}{P01308_MATURE}");
+    let del25_36 = format!("{P01308_SP}{}", &P01308_MATURE[12..]);
+    let rep_del = audit_with_intent(
+        &svc,
+        &format!(">del25_36\n{del25_36}\n"),
+        Some(&p01308_full),
+        ConstructCompartmentIntent::Secreted,
+    );
+    let fit_del = rep_del.chains[0]
+        .construct_fitness
+        .as_ref()
+        .unwrap_or_else(|| panic!("del fit missing; checks={:?}", rep_del.checks));
+    assert_eq!(
+        fit_del.effect_class,
+        Some(MutationalEffectClass::EvolutionarilyIntolerant),
+        "genuine mature del25-36 (first_c = 12 < 25) MUST escalate to EvolutionarilyIntolerant: {fit_del:?}"
+    );
+    assert!(
+        rep_del.has_issue_code(AuditIssueCode::EvolutionaryFitnessDestabilizing),
+        "genuine mature del25-36 MUST still emit EVOLUTIONARY_FITNESS_DESTABILIZING"
+    );
+
+    // Tagged query with genuine 10-aa N-terminal mature deletion vs untagged mature parent.
+    let tagged_del = format!("MGSSHHHHHHSSGENLYFQG{}", &P01308_MATURE[10..]);
+    let rep_tag = audit_with_intent(
+        &svc,
+        &format!(">tagged_del\n{tagged_del}\n"),
+        Some(P01308_MATURE),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    let fit_tag = rep_tag.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("tag fit");
+    assert_eq!(
+        fit_tag.effect_class,
+        Some(MutationalEffectClass::EvolutionarilyIntolerant),
+        "tagged query with genuine 10-aa N-term deletion MUST escalate to EvolutionarilyIntolerant: {fit_tag:?}"
+    );
+    assert!(
+        rep_tag.has_issue_code(AuditIssueCode::EvolutionaryFitnessDestabilizing),
+        "tagged 10-aa deletion MUST still emit EVOLUTIONARY_FITNESS_DESTABILIZING"
+    );
+}
+
+#[test]
+fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
+    use crate::chain_eval::{AuditSuiteRequest, apply_clade_violation_cap_to_fitness_outcome};
+    use crate::diagnostics::surface_and_evolution::append_fitness_outcome_diagnostic;
+
+    let chain = test_stub_chain(1, "A", 110);
+    let make_wt = |ref_anchor: ReferenceAnchor| FitnessEvalOutcome::Scored {
+        summary: Box::new(ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            ..ConstructFitnessSummary::default()
+        }),
+        verdict: FitnessVerdict::NeutralOrBeneficial,
+        reference: ref_anchor,
+        aligned_cols_in_mature: 86,
+    };
+
+    // 1. WT (mutated_positions == 0) with spurious substitution defect does NOT escalate.
+    let mut wt_out = make_wt(ReferenceAnchor::ExplicitParent {
+        label: "P01308".to_owned(),
+    });
+    let sub_defect = InternalConservationDefect {
+        centroid_col_1based: 5,
+        shannon_entropy_bits: 0.0,
+        in_cofactor_contact: false,
+        defect_kind: InternalDefectKind::Substituted,
+        query_pos_1based: Some(cpos(5)),
+        severity_tier: ViolationSeverityTier::UltraconservedError,
+        domain_cluster_id: None,
+    };
+    apply_clade_violation_cap_to_fitness_outcome(&mut wt_out, &[sub_defect]);
+    let mut sink1 = DiagnosticSink::default();
+    append_fitness_outcome_diagnostic(
+        &chain,
+        &wt_out,
+        false,
+        VaultDepthClass::DeepHomologOrMetagenomic,
+        AuditSuiteRequest::default(),
+        &mut sink1,
+    );
+    let flat1 = flatten_check_emissions(&sink1.into_emissions(), std::slice::from_ref(&chain));
+    assert!(find_code(&flat1, AuditIssueCode::EvolutionaryFitnessDestabilizing).is_none());
+
+    // 2. Unanchored ConservativeWarning core deletion triggers has_high_confidence_core_deletion,
+    //    and UltraconservedError deletion STILL escalates (INV-W3B-BURIED-CORE-DELETION-3).
+    let cons_del_defect = InternalConservationDefect {
+        centroid_col_1based: 12,
+        shannon_entropy_bits: 0.1,
+        in_cofactor_contact: false,
+        defect_kind: InternalDefectKind::Deleted,
+        query_pos_1based: Some(cpos(1)),
+        severity_tier: ViolationSeverityTier::ConservativeWarning,
+        domain_cluster_id: None,
+    };
+    assert!(has_high_confidence_core_deletion(
+        &[cons_del_defect],
+        FitnessAnchoringMode::Unanchored
+    ));
+    let mut core_del_out = make_wt(ReferenceAnchor::AutoClusterCentroid {
+        centroid_acc: Some("CLUST1".to_owned()),
+    });
+    let ultra_del_defect = InternalConservationDefect {
+        severity_tier: ViolationSeverityTier::UltraconservedError,
+        ..cons_del_defect
+    };
+    apply_clade_violation_cap_to_fitness_outcome(&mut core_del_out, &[ultra_del_defect]);
+    let mut sink2 = DiagnosticSink::default();
+    append_fitness_outcome_diagnostic(
+        &chain,
+        &core_del_out,
+        false,
+        VaultDepthClass::DeepHomologOrMetagenomic,
+        AuditSuiteRequest::default(),
+        &mut sink2,
+    );
+    let flat2 = flatten_check_emissions(&sink2.into_emissions(), std::slice::from_ref(&chain));
+    assert!(find_code(&flat2, AuditIssueCode::EvolutionaryFitnessDestabilizing).is_some());
+
+    // 3. Stage-2/Stage-4 1:1 lockstep: DeleteriousWarning + NearlyNeutral emits 0 warnings.
+    let desync = FitnessEvalOutcome::Scored {
+        summary: Box::new(ConstructFitnessSummary {
+            mutated_positions: 0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            ..ConstructFitnessSummary::default()
+        }),
+        verdict: FitnessVerdict::DeleteriousWarning,
+        reference: ReferenceAnchor::ExplicitParent {
+            label: "P01308".to_owned(),
+        },
+        aligned_cols_in_mature: 86,
+    };
+    let mut sink3 = DiagnosticSink::default();
+    append_fitness_outcome_diagnostic(
+        &chain,
+        &desync,
+        false,
+        VaultDepthClass::DeepHomologOrMetagenomic,
+        AuditSuiteRequest::default(),
+        &mut sink3,
+    );
+    let flat3 = flatten_check_emissions(&sink3.into_emissions(), std::slice::from_ref(&chain));
+    assert!(find_code(&flat3, AuditIssueCode::EvolutionaryFitnessDestabilizing).is_none());
+}

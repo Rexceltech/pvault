@@ -17,9 +17,7 @@
 //!   marginalization over exact sequence-equivalent homopolymer and tandem-repeat runs.
 
 use super::canonical_aa_index;
-use super::evaluator::{
-    BatchDeletionPolicy, attenuate_terminal_idr_deletion, score_batch_deletion_run_with_policy,
-};
+use super::evaluator::{BatchDeletionPolicy, attenuate_terminal_idr_deletion};
 use super::indel_hmm::{
     ColumnIndelProfile, IndelRunSpan, score_deletion_run, score_internal_insertion,
 };
@@ -27,7 +25,8 @@ use super::mpnn_ensemble::{
     MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS, MsaFusionContext, OptionalUnitQ8,
     SiteFusionReliability,
 };
-use crate::types::Residue;
+use super::types::{DeletionRunScore, score_batch_deletion_run_with_policy_detail};
+use crate::types::{CentroidCol, Construct, Residue, Span0};
 
 pub use crate::blosum::LOG2_20_BITS;
 
@@ -394,6 +393,43 @@ fn sample_register_range(
     MAX_BOLTZMANN_REGISTERS
 }
 
+/// Term A backbone closure bridge readout (`Copy`, stack-only) across unbroken `chain_seg_id`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct DeletionBridge3d {
+    confidence: f32,
+    closure_bits: f32,
+}
+
+impl DeletionBridge3d {
+    const ZERO: Self = Self {
+        confidence: 0.0,
+        closure_bits: 0.0,
+    };
+}
+
+/// Term B + Term C 3D insertion junction readout (`Copy`, stack-only).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct InsertionJunction3d {
+    mapped: bool,
+    confidence: f32,
+    energy_bits: f32,
+}
+
+impl InsertionJunction3d {
+    const UNMAPPED: Self = Self {
+        mapped: false,
+        confidence: 0.0,
+        energy_bits: 0.0,
+    };
+}
+
+/// Scored orphan `Mpnn3dOnly` deletion run result (`Copy`, stack-only).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(super) struct Mpnn3dDeletionScore {
+    pub(super) penalty_bits: f32,
+    pub(super) core_deleted: usize,
+}
+
 /// Cohesive parameter bundle for scoring one deletion run `[scored_start..=scored_end]` with
 /// universal Boltzmann Log-Mean-Exp register marginalization and optional 3D structural physics.
 #[derive(Copy, Clone)]
@@ -407,7 +443,7 @@ pub(super) struct DeletionScoreRequest<'a> {
     pub(super) run_end: usize,
     pub(super) scored_start: usize,
     pub(super) scored_end: usize,
-    pub(super) env_bounds: (usize, usize),
+    pub(super) env_bounds: Span0<CentroidCol>,
     pub(super) active_self_glocal: bool,
     pub(super) policy: BatchDeletionPolicy,
     pub(super) indel_3d: Option<Indel3dContext<'a>>,
@@ -450,7 +486,8 @@ impl DeletionScoreRequest<'_> {
             return (s, s);
         }
 
-        let (env_lo, env_hi) = self.env_bounds;
+        let env_lo = self.env_bounds.start_usize();
+        let env_hi = self.env_bounds.end_usize().saturating_sub(1);
         let (shift_lo, shift_hi) = if self.active_self_glocal {
             (env_lo.saturating_add(1), env_hi.saturating_sub(1))
         } else {
@@ -515,7 +552,14 @@ impl DeletionScoreRequest<'_> {
             None => score_deletion_run(self.profiles, r_start, r_end),
             Some(ctx) => self.score_single_register_fused_3d(r_start, r_end, ctx),
         };
-        apply_terminal_idr_policy(raw, r_start, r_end, self.env_bounds, self.policy)
+        apply_terminal_idr_policy(
+            raw,
+            r_start,
+            r_end,
+            self.env_bounds,
+            self.policy.parent_folded_core_cols,
+        )
+        .penalty_bits
     }
 
     fn score_single_register_fused_3d(
@@ -579,8 +623,8 @@ impl DeletionScoreRequest<'_> {
             }
         }
 
-        let (c_bridge, e_close) = compute_deletion_bridge_3d(r_start, r_end, self.env_bounds, ctx);
-        if !any_mapped_col && c_bridge <= 0.0 {
+        let bridge = compute_deletion_bridge_3d(r_start, r_end, self.env_bounds, ctx);
+        if !any_mapped_col && bridge.confidence <= 0.0 {
             return score_deletion_run(self.profiles, r_start, r_end);
         }
 
@@ -597,96 +641,130 @@ impl DeletionScoreRequest<'_> {
         } else {
             0.0
         };
-        let w_3d_bridge = indel_3d_fusion_weight(c_bridge, r_msa);
-        let bridge_term = w_msa_max * msa_close + w_3d_bridge * e_close;
+        let w_3d_bridge = indel_3d_fusion_weight(bridge.confidence, r_msa);
+        let bridge_term = w_msa_max * msa_close + w_3d_bridge * bridge.closure_bits;
         (ss_del + msa_open_excess + col_body_sum + bridge_term).min(0.0)
     }
 }
 
 #[inline]
-fn apply_terminal_idr_policy(
+pub(super) fn is_terminal_idr_attenuated<S>(
+    scored_start: usize,
+    scored_end: usize,
+    env_bounds: Span0<S>,
+    core_span: Option<Span0<S>>,
+) -> bool {
+    let Some(core) = core_span else {
+        return false;
+    };
+    let env_lo = env_bounds.start_usize();
+    let env_hi = env_bounds.end_usize().saturating_sub(1);
+    let core_lo = core.start_usize();
+    let core_hi = core.end_usize().saturating_sub(1);
+    let is_outside_n = scored_start == env_lo && scored_end < core_lo;
+    let is_outside_c = scored_end == env_hi && scored_start > core_hi;
+    is_outside_n || is_outside_c
+}
+
+#[inline]
+fn apply_terminal_idr_policy<S>(
     raw: f32,
     scored_start: usize,
     scored_end: usize,
-    env_bounds: (usize, usize),
-    policy: BatchDeletionPolicy,
-) -> f32 {
-    let Some((core_lo, core_hi)) = policy.parent_folded_core_cols else {
-        return raw;
-    };
-    let (env_lo, env_hi) = env_bounds;
-    let is_outside_n = scored_start == env_lo && scored_end < core_lo;
-    let is_outside_c = scored_end == env_hi && scored_start > core_hi;
-    if is_outside_n || is_outside_c {
-        attenuate_terminal_idr_deletion(raw)
+    env_bounds: Span0<S>,
+    core_span: Option<Span0<S>>,
+) -> DeletionRunScore {
+    if is_terminal_idr_attenuated(scored_start, scored_end, env_bounds, core_span) {
+        DeletionRunScore {
+            penalty_bits: attenuate_terminal_idr_deletion(raw),
+            terminal_attenuated: true,
+        }
     } else {
-        raw
+        DeletionRunScore {
+            penalty_bits: raw,
+            terminal_attenuated: false,
+        }
     }
 }
 
 /// Evaluates Term A un-damped backbone closure strain (`<= 0.0` bits) and flanking bridge
-/// confidence `c_bridge` strictly inside `env_bounds` across unbroken `chain_seg_id` segments
+/// confidence strictly inside `env_bounds` across unbroken `chain_seg_id` segments
 /// (*Engh & Huber 1991*, `INV-INDEL-2`).
 #[inline]
-fn compute_deletion_bridge_3d(
+fn compute_deletion_bridge_3d<S>(
     r_start: usize,
     r_end: usize,
-    env_bounds: (usize, usize),
+    env_bounds: Span0<S>,
     ctx: Indel3dContext<'_>,
-) -> (f32, f32) {
-    let (env_lo, env_hi) = env_bounds;
+) -> DeletionBridge3d {
+    let env_lo = env_bounds.start_usize();
+    let env_hi = env_bounds.end_usize().saturating_sub(1);
     if r_start <= env_lo || r_end >= env_hi || r_end + 1 >= ctx.col_to_atom.len() {
-        return (0.0, 0.0);
+        return DeletionBridge3d::ZERO;
     }
     let (Some(a_prev), Some(a_next)) = (
         ctx.atom_idx_at_col(r_start - 1),
         ctx.atom_idx_at_col(r_end + 1),
     ) else {
-        return (0.0, 0.0);
+        return DeletionBridge3d::ZERO;
     };
     if a_prev >= a_next {
-        return (0.0, 0.0);
+        return DeletionBridge3d::ZERO;
     }
     let prev = ctx.sites[a_prev];
     let next = ctx.sites[a_next];
     if prev.chain_seg_id != next.chain_seg_id || !prev.has_finite_ca() || !next.has_finite_ca() {
-        return (0.0, 0.0);
+        return DeletionBridge3d::ZERO;
     }
-    let c_bridge = prev
+    let confidence = prev
         .reliability
         .confidence
         .confidence_factor()
         .min(next.reliability.confidence.confidence_factor());
-    if c_bridge <= 0.0 {
-        return (0.0, 0.0);
+    if confidence <= 0.0 {
+        return DeletionBridge3d::ZERO;
     }
     let dist_a = ca_distance(prev.ca_xyz, next.ca_xyz);
     if !dist_a.is_finite() {
-        return (0.0, 0.0);
+        return DeletionBridge3d::ZERO;
     }
     let excess_a = (dist_a - TRANS_PEPTIDE_CA_CONTOUR_A).max(0.0);
-    (c_bridge, -(INDEL_3D_CLOSURE_BITS_PER_A * excess_a))
+    DeletionBridge3d {
+        confidence,
+        closure_bits: -(INDEL_3D_CLOSURE_BITS_PER_A * excess_a),
+    }
 }
 
 /// Evaluates a deletion run with universal Boltzmann Log-Mean-Exp register marginalization and
-/// optional 3D structural physics (`INV-INDEL-3D-PHYSICS-1`).
+/// optional 3D structural physics (`INV-INDEL-3D-PHYSICS-1`), returning both the score and
+/// whether terminal-IDR attenuation applied to the canonical register.
 #[inline]
 #[must_use]
-pub(super) fn score_deletion_run_boltzmann_with_3d(req: &DeletionScoreRequest<'_>) -> f32 {
+pub(super) fn score_deletion_run_boltzmann_with_3d_detail(
+    req: &DeletionScoreRequest<'_>,
+) -> DeletionRunScore {
     if req.scored_start > req.scored_end || req.scored_end >= req.profiles.len() {
-        return 0.0;
+        return DeletionRunScore::default();
     }
     let (r_min, r_max) = req.compute_deletion_register_range();
     if r_min == r_max {
         return match req.indel_3d {
-            None => score_batch_deletion_run_with_policy(
+            None => score_batch_deletion_run_with_policy_detail(
                 req.profiles,
                 req.scored_start,
                 req.scored_end,
                 req.env_bounds,
                 req.policy,
             ),
-            Some(_) => req.score_single_register(req.scored_start, req.scored_end),
+            Some(_) => DeletionRunScore {
+                penalty_bits: req.score_single_register(req.scored_start, req.scored_end),
+                terminal_attenuated: is_terminal_idr_attenuated(
+                    req.scored_start,
+                    req.scored_end,
+                    req.env_bounds,
+                    req.policy.parent_folded_core_cols,
+                ),
+            },
         };
     }
     let k = req.scored_end - req.scored_start + 1;
@@ -696,7 +774,24 @@ pub(super) fn score_deletion_run_boltzmann_with_3d(req: &DeletionScoreRequest<'_
     for (slot, &rs) in scores.iter_mut().zip(reg_starts.iter()).take(n_regs) {
         *slot = req.score_single_register(rs, rs + k - 1);
     }
-    boltzmann_log_mean_exp_bits(&scores[..n_regs])
+    DeletionRunScore {
+        penalty_bits: boltzmann_log_mean_exp_bits(&scores[..n_regs]),
+        terminal_attenuated: is_terminal_idr_attenuated(
+            req.scored_start,
+            req.scored_end,
+            req.env_bounds,
+            req.policy.parent_folded_core_cols,
+        ),
+    }
+}
+
+/// Evaluates a deletion run with universal Boltzmann Log-Mean-Exp register marginalization and
+/// optional 3D structural physics (`INV-INDEL-3D-PHYSICS-1`).
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(super) fn score_deletion_run_boltzmann_with_3d(req: &DeletionScoreRequest<'_>) -> f32 {
+    score_deletion_run_boltzmann_with_3d_detail(req).penalty_bits
 }
 
 /// Cohesive parameter bundle for scoring one internal insertion span with universal Boltzmann
@@ -816,7 +911,7 @@ impl InsertionScoreRequest<'_> {
         let Some(ctx) = self.indel_3d else {
             return msa_bits;
         };
-        let (junc_mapped, c_junc, e_3d) = score_un_damped_insertion_3d(
+        let junc = score_un_damped_insertion_3d(
             reg_left,
             reg_right,
             self.inserted_slice(),
@@ -824,18 +919,18 @@ impl InsertionScoreRequest<'_> {
             cyclic_shift,
             ctx,
         );
-        if !junc_mapped {
+        if !junc.mapped {
             return msa_bits;
         }
         let r_msa = ctx.msa_context.reliability();
         let w_msa = indel_msa_fusion_weight(r_msa);
-        let w_3d = indel_3d_fusion_weight(c_junc, r_msa);
-        (w_msa * msa_bits + w_3d * e_3d).min(0.0)
+        let w_3d = indel_3d_fusion_weight(junc.confidence, r_msa);
+        (w_msa * msa_bits + w_3d * junc.energy_bits).min(0.0)
     }
 }
 
 /// Evaluates un-damped Term B + Term C 3D insertion energy (`<= 0.0` bits) and junction confidence
-/// `c_junc` across unbroken `chain_seg_id` flanks with `O(1)`-memory cyclic indexing.
+/// across unbroken `chain_seg_id` flanks with `O(1)`-memory cyclic indexing.
 #[inline]
 fn score_un_damped_insertion_3d(
     left_col: usize,
@@ -844,23 +939,23 @@ fn score_un_damped_insertion_3d(
     inserted_len: usize,
     cyclic_shift: usize,
     ctx: Indel3dContext<'_>,
-) -> (bool, f32, f32) {
+) -> InsertionJunction3d {
     if inserted_len == 0 {
-        return (false, 0.0, 0.0);
+        return InsertionJunction3d::UNMAPPED;
     }
     let (Some(a_left), Some(a_right)) = (
         ctx.atom_idx_at_col(left_col),
         ctx.atom_idx_at_col(right_col),
     ) else {
-        return (false, 0.0, 0.0);
+        return InsertionJunction3d::UNMAPPED;
     };
     if a_left >= a_right {
-        return (false, 0.0, 0.0);
+        return InsertionJunction3d::UNMAPPED;
     }
     let left_site = ctx.sites[a_left];
     let right_site = ctx.sites[a_right];
     if left_site.chain_seg_id != right_site.chain_seg_id {
-        return (false, 0.0, 0.0);
+        return InsertionJunction3d::UNMAPPED;
     }
     let c_junc = left_site
         .reliability
@@ -868,7 +963,11 @@ fn score_un_damped_insertion_3d(
         .confidence_factor()
         .min(right_site.reliability.confidence.confidence_factor());
     if c_junc <= 0.0 {
-        return (true, 0.0, 0.0);
+        return InsertionJunction3d {
+            mapped: true,
+            confidence: 0.0,
+            energy_bits: 0.0,
+        };
     }
 
     // Term B: less severe (maximum, closest to 0.0) flanking SS penalty so helix-cap/loop
@@ -920,7 +1019,11 @@ fn score_un_damped_insertion_3d(
             * (inserted_len as f32);
     }
 
-    (true, c_junc, (ss_bits + chem_bits).min(0.0))
+    InsertionJunction3d {
+        mapped: true,
+        confidence: c_junc,
+        energy_bits: (ss_bits + chem_bits).min(0.0),
+    }
 }
 
 /// Evaluates an internal insertion span with universal Boltzmann Log-Mean-Exp register
@@ -964,8 +1067,8 @@ pub(super) struct Mpnn3dDeletionRequest<'a> {
     pub(super) buried_core_atom_mask: Option<&'a [bool]>,
     pub(super) start_r: usize,
     pub(super) end_r_exclusive: usize,
-    pub(super) env_bounds: (usize, usize),
-    pub(super) parent_folded_core_span: Option<(usize, usize)>,
+    pub(super) env_bounds: Span0<Construct>,
+    pub(super) parent_folded_core_span: Option<Span0<Construct>>,
 }
 
 /// Scores a single deletion run `[start_r..end_r_exclusive)` in orphan `Mpnn3dOnly` mode (`r_MSA = 0`),
@@ -974,13 +1077,13 @@ pub(super) struct Mpnn3dDeletionRequest<'a> {
 /// `MPNN_3D_COIL_EXTEND_BITS` and run-level `w_fallback_max * MPNN_3D_GAP_OPEN_BITS`),
 /// preserving left/right monotonicity, N/C symmetry, continuity at `c_3D -> 0+`, and `RW-3` attenuation.
 #[must_use]
-pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f32, usize) {
+pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> Mpnn3dDeletionScore {
     if req.start_r >= req.end_r_exclusive
         || req.end_r_exclusive > req.ref_residues.len()
         || !(req.start_r..req.end_r_exclusive)
             .any(|r| req.ref_to_atom.get(r).copied().flatten().is_some())
     {
-        return (0.0, 0);
+        return Mpnn3dDeletionScore::default();
     }
     let ctx = Indel3dContext {
         sites: req.sites,
@@ -1042,24 +1145,26 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f3
 
     let ss_del = p_ss_min + INDEL_3D_SS_DEL_EXTEND_FACTOR * (p_ss_sum - p_ss_min);
     let fb_open = w_fallback_max * MPNN_3D_GAP_OPEN_BITS;
-    let (c_bridge, e_close) = compute_deletion_bridge_3d(r_start, r_end, req.env_bounds, ctx);
-    let w_3d_bridge = indel_3d_fusion_weight(c_bridge, 0.0);
-    let raw = (ss_del + fb_open + body_sum + w_3d_bridge * e_close).min(0.0);
+    let bridge = compute_deletion_bridge_3d(r_start, r_end, req.env_bounds, ctx);
+    let w_3d_bridge = indel_3d_fusion_weight(bridge.confidence, 0.0);
+    let raw = (ss_del + fb_open + body_sum + w_3d_bridge * bridge.closure_bits).min(0.0);
 
-    let adjusted = if core_deleted == 0 {
+    let penalty_bits = if core_deleted == 0 {
         apply_terminal_idr_policy(
             raw,
             r_start,
             r_end,
             req.env_bounds,
-            BatchDeletionPolicy {
-                parent_folded_core_cols: req.parent_folded_core_span,
-            },
+            req.parent_folded_core_span,
         )
+        .penalty_bits
     } else {
         raw
     };
-    (adjusted, core_deleted)
+    Mpnn3dDeletionScore {
+        penalty_bits,
+        core_deleted,
+    }
 }
 
 /// Scores a single internal insertion in orphan `Mpnn3dOnly` mode (`r_MSA = 0`), applying
@@ -1082,13 +1187,12 @@ pub(super) fn score_mpnn_3d_insertion_run(
         msa_context: MsaFusionContext::ZERO,
     };
     let fb = MPNN_3D_GAP_OPEN_BITS + MPNN_3D_COIL_EXTEND_BITS * (ins_slice.len() as f32);
-    let (junc_mapped, c_junc, e_3d) =
-        score_un_damped_insertion_3d(left_r, right_r, ins_slice, ins_slice.len(), 0, ctx);
-    if !junc_mapped {
+    let junc = score_un_damped_insertion_3d(left_r, right_r, ins_slice, ins_slice.len(), 0, ctx);
+    if !junc.mapped {
         return fb;
     }
-    let w_3d = indel_3d_fusion_weight(c_junc, 0.0);
-    (INDEL_MSA_WEIGHT_FLOOR * fb + w_3d * e_3d).min(0.0)
+    let w_3d = indel_3d_fusion_weight(junc.confidence, 0.0);
+    (INDEL_MSA_WEIGHT_FLOOR * fb + w_3d * junc.energy_bits).min(0.0)
 }
 
 #[cfg(test)]
@@ -1102,7 +1206,16 @@ mod tests {
         evaluate_mpnn_3d_only_construct_with_options,
     };
 
+    use super::super::types::span0_from_inclusive;
     use crate::test_helpers::parse_seq;
+
+    fn col_span(lo: usize, hi: usize) -> Span0<CentroidCol> {
+        span0_from_inclusive(lo, hi).expect("valid centroid span")
+    }
+
+    fn con_span(lo: usize, hi: usize) -> Span0<Construct> {
+        span0_from_inclusive(lo, hi).expect("valid construct span")
+    }
 
     fn uniform_profile(
         del_open: f32,
@@ -1241,7 +1354,7 @@ mod tests {
                 run_end: del_col,
                 scored_start: del_col,
                 scored_end: del_col,
-                env_bounds: (0, 4),
+                env_bounds: col_span(0, 4),
                 active_self_glocal: false,
                 policy: BatchDeletionPolicy::default(),
                 indel_3d: Some(ctx),
@@ -1267,7 +1380,7 @@ mod tests {
             run_end: 1,
             scored_start: 1,
             scored_end: 1,
-            env_bounds: (0, 4),
+            env_bounds: col_span(0, 4),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: Some(ctx),
@@ -1295,7 +1408,7 @@ mod tests {
                 run_end: s_del + 1,
                 scored_start: s_del,
                 scored_end: s_del + 1,
-                env_bounds: (0, 5),
+                env_bounds: col_span(0, 5),
                 active_self_glocal: false,
                 policy: BatchDeletionPolicy::default(),
                 indel_3d: None,
@@ -1394,7 +1507,7 @@ mod tests {
             run_end: 4,
             scored_start: 3,
             scored_end: 4,
-            env_bounds: (0, 5),
+            env_bounds: col_span(0, 5),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: None,
@@ -1421,7 +1534,7 @@ mod tests {
             run_end: 2,
             scored_start: 2,
             scored_end: 2,
-            env_bounds: (0, 3),
+            env_bounds: col_span(0, 3),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: None,
@@ -1447,7 +1560,7 @@ mod tests {
             run_end: 3,
             scored_start: 3,
             scored_end: 3,
-            env_bounds: (0, 4),
+            env_bounds: col_span(0, 4),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: None,
@@ -1497,13 +1610,16 @@ mod tests {
             run_end: 2,
             scored_start: 2,
             scored_end: 2,
-            env_bounds: (2, 5),
+            env_bounds: col_span(2, 5),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: Some(ctx_ov),
         };
         assert_eq!(req_ov.compute_deletion_register_range(), (2, 2));
-        assert_eq!(compute_deletion_bridge_3d(2, 2, (2, 5), ctx_ov), (0.0, 0.0));
+        assert_eq!(
+            compute_deletion_bridge_3d(2, 2, col_span(2, 5), ctx_ov),
+            DeletionBridge3d::ZERO
+        );
 
         // 2. RW-3 terminal homopolymer & short-domain SelfGlocal shift invariance across cols 0 and 1.
         let cent_rw3 = parse_seq("AAKKKK");
@@ -1520,14 +1636,14 @@ mod tests {
                 run_end: del_col,
                 scored_start: del_col,
                 scored_end: del_col,
-                env_bounds: (0, 5),
+                env_bounds: col_span(0, 5),
                 active_self_glocal: false,
                 policy,
                 indel_3d: None,
             })
         };
         let policy_rw3 = BatchDeletionPolicy {
-            parent_folded_core_cols: Some((2, 5)),
+            parent_folded_core_cols: Some(col_span(2, 5)),
         };
         assert!((eval_del(0, policy_rw3) - eval_del(1, policy_rw3)).abs() < 1e-6);
         assert!(
@@ -1554,7 +1670,7 @@ mod tests {
             run_end: 3,
             scored_start: 3,
             scored_end: 3,
-            env_bounds: (0, 6),
+            env_bounds: col_span(0, 6),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: None,
@@ -1581,7 +1697,7 @@ mod tests {
             run_end: 3,
             scored_start: 3,
             scored_end: 3,
-            env_bounds: (0, 6),
+            env_bounds: col_span(0, 6),
             active_self_glocal: false,
             policy: BatchDeletionPolicy::default(),
             indel_3d: Some(Indel3dContext {
@@ -1629,7 +1745,7 @@ mod tests {
                 run_end: 3,
                 scored_start: 3,
                 scored_end: 3,
-                env_bounds: (0, 6),
+                env_bounds: col_span(0, 6),
                 active_self_glocal: false,
                 policy: BatchDeletionPolicy::default(),
                 indel_3d: Some(ctx),
@@ -1723,7 +1839,7 @@ mod tests {
                 run_end: e,
                 scored_start: s,
                 scored_end: e,
-                env_bounds: (s, e),
+                env_bounds: col_span(s, e),
                 active_self_glocal: false,
                 policy: BatchDeletionPolicy::default(),
                 indel_3d: Some(ctx),
@@ -1767,7 +1883,7 @@ mod tests {
                 run_end: e,
                 scored_start: 2,
                 scored_end: e,
-                env_bounds: (2, 8),
+                env_bounds: col_span(2, 8),
                 active_self_glocal: false,
                 policy: BatchDeletionPolicy::default(),
                 indel_3d: Some(ctx),
@@ -1816,7 +1932,7 @@ mod tests {
                 col_to_atom: &col_to_atom,
                 msa_context: MsaFusionContext::ZERO,
             };
-            compute_deletion_bridge_3d(2, 2, (0, 4), ctx).1
+            compute_deletion_bridge_3d(2, 2, col_span(0, 4), ctx).closure_bits
         };
         let b_turn = bridge_at_dist(4.8, false);
         let b_strand = bridge_at_dist(6.8, false);
@@ -1864,7 +1980,7 @@ mod tests {
                 run_end: 2,
                 scored_start: 2,
                 scored_end: 2,
-                env_bounds: (0, 4),
+                env_bounds: col_span(0, 4),
                 active_self_glocal: false,
                 policy: BatchDeletionPolicy::default(),
                 indel_3d: Some(ctx_core),
@@ -1880,14 +1996,16 @@ mod tests {
             col_to_atom: &col_to_atom,
             msa_context: MsaFusionContext::ZERO,
         };
-        let (_, _, e_pro_h) = score_un_damped_insertion_3d(1, 2, &[Residue::P], 1, 0, ctx_core);
-        let (_, _, e_gly_h) = score_un_damped_insertion_3d(1, 2, &[Residue::G], 1, 0, ctx_core);
-        let (_, _, e_ala_h) = score_un_damped_insertion_3d(1, 2, &[Residue::A], 1, 0, ctx_core);
-        let (_, _, e_pro_t) = score_un_damped_insertion_3d(1, 2, &[Residue::P], 1, 0, ctx_turn);
+        let e_pro_h = score_un_damped_insertion_3d(1, 2, &[Residue::P], 1, 0, ctx_core).energy_bits;
+        let e_gly_h = score_un_damped_insertion_3d(1, 2, &[Residue::G], 1, 0, ctx_core).energy_bits;
+        let e_ala_h = score_un_damped_insertion_3d(1, 2, &[Residue::A], 1, 0, ctx_core).energy_bits;
+        let e_pro_t = score_un_damped_insertion_3d(1, 2, &[Residue::P], 1, 0, ctx_turn).energy_bits;
         assert!(e_pro_h < e_gly_h && e_gly_h < e_ala_h && e_ala_h < e_pro_t);
 
-        let (_, _, e_asp_core) = score_un_damped_insertion_3d(1, 2, &[Residue::D], 1, 0, ctx_core);
-        let (_, _, e_asp_turn) = score_un_damped_insertion_3d(1, 2, &[Residue::D], 1, 0, ctx_turn);
+        let e_asp_core =
+            score_un_damped_insertion_3d(1, 2, &[Residue::D], 1, 0, ctx_core).energy_bits;
+        let e_asp_turn =
+            score_un_damped_insertion_3d(1, 2, &[Residue::D], 1, 0, ctx_turn).energy_bits;
         assert!(e_asp_core < e_asp_turn);
     }
 
@@ -1933,7 +2051,7 @@ mod tests {
                     run_end: c,
                     scored_start: c,
                     scored_end: c,
-                    env_bounds: (0, 8),
+                    env_bounds: col_span(0, 8),
                     active_self_glocal: false,
                     policy: BatchDeletionPolicy::default(),
                     indel_3d: Some(ctx),
@@ -2042,26 +2160,28 @@ mod tests {
                 )
             })
             .collect();
-        let (p4, _) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let p4 = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
             ref_residues: &ref_seq,
             ref_to_atom: &ref_to_atom,
             sites: &sites,
             buried_core_atom_mask: None,
             start_r: 4,
             end_r_exclusive: 5,
-            env_bounds: (4, 4),
+            env_bounds: con_span(4, 4),
             parent_folded_core_span: None,
-        });
-        let (p34, _) = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        })
+        .penalty_bits;
+        let p34 = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
             ref_residues: &ref_seq,
             ref_to_atom: &ref_to_atom,
             sites: &sites,
             buried_core_atom_mask: None,
             start_r: 3,
             end_r_exclusive: 5,
-            env_bounds: (3, 4),
+            env_bounds: con_span(3, 4),
             parent_folded_core_span: None,
-        });
+        })
+        .penalty_bits;
         assert!(
             p4 < 0.0,
             "modeled zero-conf disordered site must stay strictly negative: {p4}"
@@ -2145,7 +2265,7 @@ mod tests {
                 run_end: e,
                 scored_start: s,
                 scored_end: e,
-                env_bounds: env,
+                env_bounds: col_span(env.0, env.1),
                 active_self_glocal: false,
                 policy: BatchDeletionPolicy::default(),
                 indel_3d: Some(ctx),

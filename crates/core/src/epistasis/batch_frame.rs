@@ -4,9 +4,15 @@
 use super::evaluator::HoistedClusterEpistasisTable;
 use super::mpnn_ensemble::{BatchMpnnContext, MpnnRelativeDdg, mpnn_relative_ddg};
 use super::mutation_spec::ExplicitParentEditAlignment;
-use super::site_context::ConstructMutationEvent;
-use super::types::TerminalCassetteStripResult;
-use crate::types::{Construct, ConstructPos1, FrameProjection, Residue};
+use super::parsers::{
+    DisulfideBreakSite, TopDefectCandidate, TopDefectIndelKind, TopDefectSubStyle,
+};
+use super::site_context::{
+    ConstructMutationEvent, PerResidue3dSiteTrack, Site1dFlags, event_hits_site_flag_with_offset,
+    site_track_offset0_aligned,
+};
+use super::types::{TerminalCassetteStripResult, span0_from_inclusive};
+use crate::types::{Construct, ConstructPos1, FrameProjection, Residue, Span0};
 
 /// Parent construct reference frame used for `ParentAnchored` batch diffing and 3D-only overhang
 /// scoring (`INV-AUDIT-STAGE-SSOT-3`).
@@ -22,8 +28,8 @@ pub(super) struct ParentConstructFrame<'a> {
     pub(super) stripped_c: bool,
     /// Mapping from `0..raw.len()` -> `Option<centroid_col0>`.
     pub(super) pos_to_col: Vec<Option<usize>>,
-    /// Inclusive `[first_msa_r, last_msa_r]` 0-based parent index envelope covered by MSA alignment.
-    pub(super) msa_r_bounds: Option<(usize, usize)>,
+    /// Half-open `[first_msa_r, last_msa_r + 1)` 0-based parent index envelope covered by MSA alignment.
+    pub(super) msa_r_bounds: Option<Span0<Construct>>,
 }
 
 impl<'a> ParentConstructFrame<'a> {
@@ -50,7 +56,8 @@ impl<'a> ParentConstructFrame<'a> {
         let msa_r_bounds = pos_to_col
             .iter()
             .position(Option::is_some)
-            .zip(pos_to_col.iter().rposition(Option::is_some));
+            .zip(pos_to_col.iter().rposition(Option::is_some))
+            .and_then(|(lo, hi)| span0_from_inclusive(lo, hi));
         Self {
             raw,
             stripped,
@@ -94,8 +101,8 @@ pub(super) struct CandFrameSlices<'a> {
     pub(super) stripped_offset0: usize,
     pub(super) stripped_n: bool,
     pub(super) stripped_c: bool,
-    pub(super) scan_indel_penalty: Option<f32>,
-    pub(super) rel_msa_indep_delta: f32,
+    /// Exact parent-relative indel delta (`cand.indel_delta_e - masked_parent_indel_bits`).
+    pub(super) rel_indel_delta: f32,
     pub(super) explicit_alignment: Option<&'a ExplicitParentEditAlignment>,
 }
 
@@ -103,6 +110,7 @@ pub(super) struct CandFrameSlices<'a> {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ConstructDiffOutcome {
     pub(super) mutated_sites: u16,
+    pub(super) scored_edit_count: u16,
     pub(super) s_msa_count: u16,
     pub(super) s_3d_count: u16,
     pub(super) overhang_composite_bits: f32,
@@ -111,12 +119,45 @@ pub(super) struct ConstructDiffOutcome {
     pub(super) unscored_positions: Vec<ConstructPos1>,
     pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
     pub(super) events: Vec<ConstructMutationEvent>,
-    pub(super) top_defect: Option<String>,
+    pub(super) top_defect: Option<TopDefectCandidate>,
+    pub(super) disulfide_break_site: Option<DisulfideBreakSite>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct DisulfideTrackCtx<'a> {
+    track: Option<(&'a PerResidue3dSiteTrack, usize)>,
+}
+
+impl<'a> DisulfideTrackCtx<'a> {
+    #[inline]
+    fn from_frame(
+        site_track: Option<&'a PerResidue3dSiteTrack>,
+        frame: &ParentConstructFrame<'_>,
+    ) -> Self {
+        let track = site_track.and_then(|t| {
+            site_track_offset0_aligned(
+                t,
+                frame.raw.len(),
+                frame.strip_offset0,
+                frame.stripped.len(),
+            )
+            .map(|off| (t, off))
+        });
+        Self { track }
+    }
+
+    #[inline]
+    fn event_breaks_disulfide(self, ev: ConstructMutationEvent) -> bool {
+        self.track.is_some_and(|(t, off)| {
+            event_hits_site_flag_with_offset(t, ev, off, Site1dFlags::DISULFIDE)
+        })
+    }
 }
 
 #[derive(Default)]
-struct DiffAccumulator {
+struct DiffAccumulator<'a> {
     mutated_sites: u16,
+    scored_edit_count: u16,
     s_msa_count: u16,
     s_3d_count: u16,
     overhang_composite_bits: f32,
@@ -125,7 +166,9 @@ struct DiffAccumulator {
     unscored_positions: Vec<ConstructPos1>,
     unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
-    worst_defect: Option<(f32, String)>,
+    worst_defect: Option<TopDefectCandidate>,
+    disulfide_ctx: DisulfideTrackCtx<'a>,
+    disulfide_break_site: Option<DisulfideBreakSite>,
 }
 
 #[derive(Copy, Clone)]
@@ -144,17 +187,14 @@ struct InsDiffSite {
     inserted_len: usize,
 }
 
-impl DiffAccumulator {
-    fn update_defect(&mut self, score: f32, label: String) {
+impl DiffAccumulator<'_> {
+    fn update_defect(&mut self, cand: TopDefectCandidate) {
+        let score = cand.score_bits();
         if !score.is_finite() {
             return;
         }
-        if self
-            .worst_defect
-            .as_ref()
-            .is_none_or(|(cur, _)| score < *cur)
-        {
-            self.worst_defect = Some((score, label));
+        if self.worst_defect.is_none_or(|cur| score < cur.score_bits()) {
+            self.worst_defect = Some(cand);
         }
     }
 
@@ -172,9 +212,19 @@ impl DiffAccumulator {
             cand_aa,
         } = site;
         self.mutated_sites = self.mutated_sites.saturating_add(1);
+        let disp_pos1 = u16::try_from(q_pos1_disp).unwrap_or(u16::MAX);
         let pos1_opt = u16::try_from(r_idx + 1).ok().and_then(ConstructPos1::new);
         if let Some(pos1) = pos1_opt {
-            self.events.push(ConstructMutationEvent::Sub { pos1 });
+            let ev = ConstructMutationEvent::Sub { pos1 };
+            self.events.push(ev);
+            if self.disulfide_break_site.is_none() && self.disulfide_ctx.event_breaks_disulfide(ev)
+            {
+                self.disulfide_break_site = Some(DisulfideBreakSite::Sub {
+                    ref_aa,
+                    pos1: disp_pos1,
+                    cand_aa,
+                });
+            }
         }
         let col_opt = frame
             .pos_to_col
@@ -185,6 +235,7 @@ impl DiffAccumulator {
 
         if let Some(col_idx) = col_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(1);
+            self.scored_edit_count = self.scored_edit_count.saturating_add(1);
             if let Some(mpnn) = mpnn_context
                 && let Some(pos1) = pos1_opt
                 && mpnn
@@ -196,29 +247,39 @@ impl DiffAccumulator {
             {
                 self.unmodeled_3d_sites.push(pos1);
             }
-            let (delta, has_3d_site) =
+            let fused =
                 table.fused_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa, mpnn_context);
-            self.update_defect(
-                delta,
-                format!(
-                    "{}{}{} ({delta:+.2})",
-                    ref_aa.to_char(),
-                    q_pos1_disp,
-                    cand_aa.to_char()
-                ),
-            );
-            if has_3d_site {
+            self.update_defect(TopDefectCandidate::Substitution {
+                ref_aa,
+                pos1: disp_pos1,
+                cand_aa,
+                score_bits: fused.delta_bits,
+                display_score: fused.delta_bits,
+                style: TopDefectSubStyle::Bits,
+            });
+            if fused.has_3d_site {
                 self.s_3d_count = self.s_3d_count.saturating_add(1);
             }
             return;
         }
 
         // Outside MSA envelope: attempt single-SSOT 3D-only overhang calibration.
+        self.record_overhang_substitution(frame, site, disp_pos1, pos1_opt, mpnn_context);
+    }
+
+    fn record_overhang_substitution(
+        &mut self,
+        frame: &ParentConstructFrame<'_>,
+        site: SubDiffSite,
+        disp_pos1: u16,
+        pos1_opt: Option<ConstructPos1>,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+    ) {
         let mut scored_3d = false;
         if let Some(mpnn) = mpnn_context {
             let overhang_atom = mpnn
                 .ref_to_mpnn_atom
-                .and_then(|map| frame.mpnn_atom_for_raw_pos(map, r_idx))
+                .and_then(|map| frame.mpnn_atom_for_raw_pos(map, site.r_idx))
                 .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len());
             if overhang_atom.is_none()
                 && mpnn.ref_to_mpnn_atom.is_some()
@@ -229,7 +290,7 @@ impl DiffAccumulator {
             if let Some(atom_idx) = overhang_atom
                 && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
             {
-                match mpnn_relative_ddg(row, ref_aa, cand_aa) {
+                match mpnn_relative_ddg(row, site.ref_aa, site.cand_aa) {
                     MpnnRelativeDdg::NonCanonicalResidue => {}
                     MpnnRelativeDdg::NonFiniteTensor => {
                         self.mpnn_overhang_poisoned = true;
@@ -248,17 +309,17 @@ impl DiffAccumulator {
                         {
                             scored_3d = true;
                             self.s_3d_count = self.s_3d_count.saturating_add(1);
+                            self.scored_edit_count = self.scored_edit_count.saturating_add(1);
                             self.overhang_composite_bits += overhang_bits;
                             self.overhang_mpnn_nats += ddg;
-                            self.update_defect(
-                                overhang_bits,
-                                format!(
-                                    "{}{}{} (3D:{ddg:+.2} nats)",
-                                    ref_aa.to_char(),
-                                    q_pos1_disp,
-                                    cand_aa.to_char()
-                                ),
-                            );
+                            self.update_defect(TopDefectCandidate::Substitution {
+                                ref_aa: site.ref_aa,
+                                pos1: disp_pos1,
+                                cand_aa: site.cand_aa,
+                                score_bits: overhang_bits,
+                                display_score: ddg,
+                                style: TopDefectSubStyle::Overhang3dNats,
+                            });
                         }
                     }
                 }
@@ -285,8 +346,11 @@ impl DiffAccumulator {
         self.mutated_sites = self.mutated_sites.saturating_add(del_len);
         let start1 = u16::try_from(start_r + 1).unwrap_or(u16::MAX);
         let end1 = u16::try_from(end_r_exclusive).unwrap_or(u16::MAX);
-        self.events
-            .push(ConstructMutationEvent::DelSpan { start1, end1 });
+        let ev = ConstructMutationEvent::DelSpan { start1, end1 };
+        self.events.push(ev);
+        if self.disulfide_break_site.is_none() && self.disulfide_ctx.event_breaks_disulfide(ev) {
+            self.disulfide_break_site = Some(DisulfideBreakSite::DelSpan { start1, end1 });
+        }
 
         if let Some(mpnn) = mpnn_context {
             for r in start_r..end_r_exclusive {
@@ -316,16 +380,34 @@ impl DiffAccumulator {
             .any(|r| frame.pos_to_col.get(r).copied().flatten().is_some());
         if any_msa {
             self.s_msa_count = self.s_msa_count.saturating_add(del_len);
+            self.scored_edit_count = self.scored_edit_count.saturating_add(1);
             let penalty = penalty_hint.unwrap_or(-f32::from(del_len));
-            let label = match flank_q1 {
-                (Some(after), Some(before)) => {
-                    format!("DEL {after}^{before} (-{del_len}aa, {penalty:+.2})")
-                }
-                (None, Some(before)) => format!("DEL ^{before} (-{del_len}aa, {penalty:+.2})"),
-                (Some(after), None) => format!("DEL {after}^ (-{del_len}aa, {penalty:+.2})"),
-                (None, None) => format!("DEL {start1}..{end1} (-{del_len}aa, {penalty:+.2})"),
+            let kind = match flank_q1 {
+                (Some(after1), Some(before1)) => TopDefectIndelKind::DelInternal {
+                    after1,
+                    before1,
+                    deleted_len: del_len,
+                },
+                (None, Some(before1)) => TopDefectIndelKind::DelBefore {
+                    before1,
+                    deleted_len: del_len,
+                    n_term_label: false,
+                },
+                (Some(after1), None) => TopDefectIndelKind::DelAfter {
+                    after1,
+                    deleted_len: del_len,
+                    c_term_label: false,
+                },
+                (None, None) => TopDefectIndelKind::DelSpan {
+                    start1,
+                    end1,
+                    include_len: true,
+                },
             };
-            self.update_defect(penalty, label);
+            self.update_defect(TopDefectCandidate::Indel {
+                kind,
+                score_bits: penalty,
+            });
         } else {
             for r in start_r..end_r_exclusive {
                 if let Some(pos1) = u16::try_from(r + 1).ok().and_then(ConstructPos1::new) {
@@ -361,11 +443,18 @@ impl DiffAccumulator {
         // strictly enclosed within the parent's aligned MSA centroid envelope `[lo, hi]`.
         let strictly_in_msa = frame
             .msa_r_bounds
-            .is_some_and(|(lo, hi)| left_r >= lo && right_r <= hi);
+            .is_some_and(|span| left_r >= span.start_usize() && right_r < span.end_usize());
         if strictly_in_msa {
             self.s_msa_count = self.s_msa_count.saturating_add(ins_u16);
+            self.scored_edit_count = self.scored_edit_count.saturating_add(1);
             let penalty = penalty_hint.unwrap_or(-f32::from(ins_u16));
-            self.update_defect(penalty, format!("INS {q_after1}+{ins_u16} ({penalty:+.2})"));
+            self.update_defect(TopDefectCandidate::Indel {
+                kind: TopDefectIndelKind::Ins {
+                    after1: q_after1,
+                    inserted_len: ins_u16,
+                },
+                score_bits: penalty,
+            });
         } else if let Some(pos1) = ConstructPos1::new(after_pos1.max(1)) {
             self.unscored_positions.push(pos1);
         }
@@ -391,12 +480,12 @@ impl DiffAccumulator {
         self.unscored_positions.dedup();
         self.unmodeled_3d_sites.sort_unstable();
         self.unmodeled_3d_sites.dedup();
-        let top_defect = match self.worst_defect {
-            Some((_, desc)) => Some(desc),
-            None => (self.mutated_sites == 0).then(|| "WT".to_owned()),
-        };
+        let top_defect = self
+            .worst_defect
+            .or_else(|| (self.mutated_sites == 0).then_some(TopDefectCandidate::WildType));
         ConstructDiffOutcome {
             mutated_sites: self.mutated_sites,
+            scored_edit_count: self.scored_edit_count,
             s_msa_count: self.s_msa_count,
             s_3d_count: self.s_3d_count,
             overhang_composite_bits: self.overhang_composite_bits,
@@ -406,6 +495,7 @@ impl DiffAccumulator {
             unmodeled_3d_sites: self.unmodeled_3d_sites,
             events: self.events,
             top_defect,
+            disulfide_break_site: self.disulfide_break_site,
         }
     }
 }
@@ -1176,11 +1266,16 @@ fn analyze_explicit_parent_edit_diff(
     frame: &ParentConstructFrame<'_>,
     edit_align: &ExplicitParentEditAlignment,
     mpnn_context: Option<BatchMpnnContext<'_>>,
+    disulfide_ctx: DisulfideTrackCtx<'_>,
 ) -> ConstructDiffOutcome {
-    let rel_indel_hint = (cand.rel_msa_indep_delta.is_finite() && cand.rel_msa_indep_delta < -1e-4)
-        .then_some(cand.rel_msa_indep_delta)
-        .or(cand.scan_indel_penalty);
-    let mut acc = DiffAccumulator::default();
+    let rel_indel_hint = cand
+        .rel_indel_delta
+        .is_finite()
+        .then_some(cand.rel_indel_delta);
+    let mut acc = DiffAccumulator {
+        disulfide_ctx,
+        ..DiffAccumulator::default()
+    };
     let mut prev: Option<(usize, usize)> = None;
     let mut extrema = AlignedExtrema {
         first_r: None,
@@ -1276,6 +1371,52 @@ fn analyze_explicit_parent_edit_diff(
     acc.into_outcome()
 }
 
+fn cassette_only_diff_outcome(cassette_diff: CassetteDiffSummary) -> ConstructDiffOutcome {
+    if cassette_diff.mutated_sites == 0 {
+        ConstructDiffOutcome {
+            top_defect: Some(TopDefectCandidate::WildType),
+            ..ConstructDiffOutcome::default()
+        }
+    } else {
+        ConstructDiffOutcome {
+            mutated_sites: cassette_diff.mutated_sites,
+            unscored_positions: cassette_diff.unscored_positions,
+            events: cassette_diff.events,
+            top_defect: None,
+            ..ConstructDiffOutcome::default()
+        }
+    }
+}
+
+fn record_close_match_substitutions(
+    acc: &mut DiffAccumulator<'_>,
+    table: &HoistedClusterEpistasisTable,
+    frame: &ParentConstructFrame<'_>,
+    slices: DiffSlicePair<'_>,
+    mpnn_context: Option<BatchMpnnContext<'_>>,
+) {
+    for (i, (&ref_aa, &cand_aa)) in slices
+        .parent_slice
+        .iter()
+        .zip(slices.cand_slice.iter())
+        .enumerate()
+    {
+        if cand_aa != ref_aa {
+            acc.record_substitution(
+                table,
+                frame,
+                SubDiffSite {
+                    r_idx: slices.r_offset + i,
+                    q_pos1_disp: slices.q_offset + i + 1,
+                    ref_aa,
+                    cand_aa,
+                },
+                mpnn_context,
+            );
+        }
+    }
+}
+
 /// Computes exact construct-frame differences, 3D-only overhang contributions, unscored position
 /// accounting, and construct-frame `top_defect` / `events` between a candidate and its
 /// `ParentAnchored` parent (`INV-AUDIT-STAGE-SSOT-3`, `INV-AUDIT-ADT-TRUST-5`, `Bug 1.6`).
@@ -1284,17 +1425,26 @@ pub(super) fn analyze_parent_anchored_construct_diff(
     cand: CandFrameSlices<'_>,
     frame: &ParentConstructFrame<'_>,
     mpnn_context: Option<BatchMpnnContext<'_>>,
+    site_track: Option<&PerResidue3dSiteTrack>,
 ) -> ConstructDiffOutcome {
     if cand.raw == frame.raw {
         return ConstructDiffOutcome {
-            top_defect: Some("WT".to_owned()),
+            top_defect: Some(TopDefectCandidate::WildType),
             ..ConstructDiffOutcome::default()
         };
     }
+    let disulfide_ctx = DisulfideTrackCtx::from_frame(site_track, frame);
     if let Some(edit_align) = cand.explicit_alignment
         && edit_align.matches_lengths(frame.raw.len(), cand.raw.len())
     {
-        return analyze_explicit_parent_edit_diff(table, cand, frame, edit_align, mpnn_context);
+        return analyze_explicit_parent_edit_diff(
+            table,
+            cand,
+            frame,
+            edit_align,
+            mpnn_context,
+            disulfide_ctx,
+        );
     }
 
     let partitioned = partition_cand_relative_to_parent_cassettes(
@@ -1321,53 +1471,23 @@ pub(super) fn analyze_parent_anchored_construct_diff(
     let cassette_diff = partitioned.cassette_diff;
 
     let Some(slices) = resolve_diff_slice_pair(table, eff_cand, frame) else {
-        return if cassette_diff.mutated_sites == 0 {
-            ConstructDiffOutcome {
-                top_defect: Some("WT".to_owned()),
-                ..ConstructDiffOutcome::default()
-            }
-        } else {
-            ConstructDiffOutcome {
-                mutated_sites: cassette_diff.mutated_sites,
-                unscored_positions: cassette_diff.unscored_positions,
-                events: cassette_diff.events,
-                top_defect: None,
-                ..ConstructDiffOutcome::default()
-            }
-        };
+        return cassette_only_diff_outcome(cassette_diff);
     };
 
-    let rel_indel_hint = (cand.rel_msa_indep_delta.is_finite() && cand.rel_msa_indep_delta < -1e-4)
-        .then_some(cand.rel_msa_indep_delta)
-        .or(cand.scan_indel_penalty);
+    let rel_indel_hint = cand
+        .rel_indel_delta
+        .is_finite()
+        .then_some(cand.rel_indel_delta);
 
     let mut acc = DiffAccumulator {
         mutated_sites: cassette_diff.mutated_sites,
         unscored_positions: cassette_diff.unscored_positions,
         events: cassette_diff.events,
+        disulfide_ctx,
         ..DiffAccumulator::default()
     };
     if slices_match_closely(slices.cand_slice, slices.parent_slice) {
-        for (i, (&ref_aa, &cand_aa)) in slices
-            .parent_slice
-            .iter()
-            .zip(slices.cand_slice.iter())
-            .enumerate()
-        {
-            if cand_aa != ref_aa {
-                acc.record_substitution(
-                    table,
-                    frame,
-                    SubDiffSite {
-                        r_idx: slices.r_offset + i,
-                        q_pos1_disp: slices.q_offset + i + 1,
-                        ref_aa,
-                        cand_aa,
-                    },
-                    mpnn_context,
-                );
-            }
-        }
+        record_close_match_substitutions(&mut acc, table, frame, slices, mpnn_context);
         return acc.into_outcome();
     }
 
