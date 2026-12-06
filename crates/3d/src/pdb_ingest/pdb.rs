@@ -543,7 +543,7 @@ fn parse_pdb_header_date(line: &str) -> Option<StructureReleaseDate> {
     StructureReleaseDate::parse_pdb_dd_mmm_yy(&line[50..end])
 }
 
-#[inline]
+#[cold]
 fn apply_pdb_metadata_line(
     line: &str,
     meta: &mut ExtractedStructureMeta,
