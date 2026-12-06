@@ -986,10 +986,10 @@ const fn can_apply_identity_mismatch_prefilter(
     lb_prefix_eq_bk && species_cannot_beat_bk
 }
 
-/// Counts in-register residue mismatches along an exact diagonal anchored at `(c0, q0)` (stopping
-/// conservatively at crystallographic loop gaps or N/C expression scars where neither `±1` nor
-/// `±2` stays in register so gapped/scarred WT crystals incur zero false rejections). Returns
-/// `true` as soon as the counted in-register mismatches strictly exceed `max_allowed_mismatches`.
+/// Counts in-register residue mismatches along an exact diagonal anchored at `(c0, q0)`, requiring
+/// a strict 3-residue consecutive match past the mismatch (or offset by 1 for adjacent double
+/// substitutions) so crystallographic missing loops and N/C cloning scars stop the walk instead of
+/// falsely counting a coincidental 1-residue match as an in-register substitution (`INV-W3-3`).
 fn diagonal_exceeds_mismatch_budget(
     cand: &[Residue],
     query: &[Residue],
@@ -999,12 +999,14 @@ fn diagonal_exceeds_mismatch_budget(
     max_allowed_mismatches: usize,
 ) -> bool {
     let stays_in_register_fwd = |c: usize, q: usize| -> bool {
-        (c + 1 < cand.len() && q + 1 < query.len() && cand[c + 1] == query[q + 1])
-            || (c + 2 < cand.len() && q + 2 < query.len() && cand[c + 2] == query[q + 2])
+        (c + 3 < cand.len() && q + 3 < query.len() && cand[c + 1..=c + 3] == query[q + 1..=q + 3])
+            || (c + 4 < cand.len()
+                && q + 4 < query.len()
+                && cand[c + 2..=c + 4] == query[q + 2..=q + 4])
     };
     let stays_in_register_bwd = |c: usize, q: usize| -> bool {
-        (c > 0 && q > 0 && cand[c - 1] == query[q - 1])
-            || (c >= 2 && q >= 2 && cand[c - 2] == query[q - 2])
+        (c >= 3 && q >= 3 && cand[c - 3..c] == query[q - 3..q])
+            || (c >= 4 && q >= 4 && cand[c - 4..c - 1] == query[q - 4..q - 1])
     };
     let mut mismatches = 0usize;
     let mut c = c0 + seed_len;
@@ -1016,6 +1018,19 @@ fn diagonal_exceeds_mismatch_budget(
                 if mismatches > max_allowed_mismatches {
                     return true;
                 }
+            } else if q + 4 == query.len()
+                && c + 3 < cand.len()
+                && cand[c + 1] == query[q + 1]
+                && cand[c + 2] != query[q + 2]
+                && cand[c + 3] == query[q + 3]
+            {
+                // Locked-frame 2-of-4 C-terminal isoform substitution (`X1 Y X2 Z` vs `A1 Y A2 Z`,
+                // e.g. KRAS-4A `RVED` vs KRAS-4B `GVDD` at the exact end of a domain window).
+                mismatches += 2;
+                if mismatches > max_allowed_mismatches {
+                    return true;
+                }
+                break;
             } else {
                 break;
             }
@@ -1057,11 +1072,18 @@ fn residues_exceed_identity_mismatch_budget(
     for frac_num in [1usize, 3, 5] {
         let q_seed_start = (q_len.saturating_sub(SEED_LEN) * frac_num) / 6;
         let seed = &query[q_seed_start..q_seed_start + SEED_LEN];
+        // Require the 8-mer anchor to be unique in BOTH `query` and `cand` so tandem repeats
+        // (ZnF, LRR, WD40, EF-hand, G4S linkers) in either sequence never anchor off-register.
+        if query[..q_seed_start].windows(SEED_LEN).any(|w| w == seed)
+            || query[q_seed_start + 1..]
+                .windows(SEED_LEN)
+                .any(|w| w == seed)
+        {
+            continue;
+        }
         let Some(c_seed_start) = cand.windows(SEED_LEN).position(|w| w == seed) else {
             continue;
         };
-        // Require a unique 8-mer anchor in `cand` so tandem repeats (ZnF, LRR, WD40, EF-hand,
-        // G4S linkers) never anchor on the wrong repeat copy and walk off-register.
         if cand[c_seed_start + 1..]
             .windows(SEED_LEN)
             .any(|w| w == seed)
@@ -1602,7 +1624,29 @@ mod tests {
             "100%-WT tandem-repeat construct must never be rejected by non-unique seed anchoring"
         );
 
-        // 3. Genuine internal point mutation (flanked by identical runs) IS caught at 100% budget.
+        // 3. 100%-WT crystal missing a 2-residue flexible loop `[SG]` where `cand[c + 1] ==
+        //    query[q + 1]` (`...KLE[SG]AGVT...` vs `...KLEAGVT...`): strict 3-residue
+        //    re-synchronization check must stop at the loop gap rather than falsely pruning.
+        let query_loop = parse_res("MKTAYIAKQRQISFVKSHFSRKLESGAGVTEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
+        let cand_gapped = parse_res("MKTAYIAKQRQISFVKSHFSRKLEAGVTEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
+        assert!(
+            !residues_exceed_identity_mismatch_budget(&cand_gapped, &query_loop, 100),
+            "100%-WT crystal missing a flexible [SG] loop with coincidental +1 match must not be pruned"
+        );
+
+        // 4. Tandem-repeat query `X1 + X2` sharing the 8-mer seed while differing by 1 residue vs
+        //    a single-domain 100%-WT crystal `X2`: symmetric query+cand uniqueness must decline
+        //    off-register anchoring onto `X1` and return false.
+        let x1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV";
+        let x2 = "MKTAYIAKQRQISFVKSHFSWQLEERLGLIEVQAPILSRV";
+        let query_tandem = parse_res(&format!("{x1}{x2}"));
+        let cand_x2 = parse_res(x2);
+        assert!(
+            !residues_exceed_identity_mismatch_budget(&cand_x2, &query_tandem, 100),
+            "Single-domain 100%-WT crystal X2 must not anchor off-register onto repeat copy X1 in query"
+        );
+
+        // 5. Genuine internal point mutation (flanked by identical runs) IS caught at 100% budget.
         let mut mutant = parse_res(core);
         mutant[24] = Residue::W;
         assert!(
