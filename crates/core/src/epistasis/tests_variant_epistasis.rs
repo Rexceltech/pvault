@@ -1070,6 +1070,36 @@ fn wave2_req2_del1_23_masked_indel_sign_coherence_merge_and_cliff_free_core_cros
 }
 
 #[test]
+fn wave2_req2_self_glocal_truncation_abutting_parent_deletion_is_non_positive() {
+    let centroid = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let table = build_uniform_test_table(&centroid, 128.0, -2.5, 0.0);
+
+    // 1. N-terminal truncation abutting a parent internal deletion [10..=11]:
+    //    parent = centroid[0..10] + centroid[12..60]; construct = centroid[12..60].
+    let mut parent_n = centroid[..10].to_vec();
+    parent_n.extend_from_slice(&centroid[12..]);
+    let cand_n = centroid[12..].to_vec();
+    let fit_n =
+        table.evaluate_construct_relative_to_parent_glocal_with_3d(&cand_n, &parent_n, None);
+    assert!(
+        fit_n.delta_e_indep <= 0.0 && fit_n.delta_e_total <= 0.0,
+        "N-term SelfGlocal truncation abutting parent deletion must be non-positive: {fit_n:?}"
+    );
+
+    // 2. Symmetric C-terminal truncation abutting a parent internal deletion [48..=49]:
+    //    parent = centroid[0..48] + centroid[50..60]; construct = centroid[0..48].
+    let mut parent_c = centroid[..48].to_vec();
+    parent_c.extend_from_slice(&centroid[50..]);
+    let cand_c = centroid[..48].to_vec();
+    let fit_c =
+        table.evaluate_construct_relative_to_parent_glocal_with_3d(&cand_c, &parent_c, None);
+    assert!(
+        fit_c.delta_e_indep <= 0.0 && fit_c.delta_e_total <= 0.0,
+        "C-term SelfGlocal truncation abutting parent deletion must be non-positive: {fit_c:?}"
+    );
+}
+
+#[test]
 fn wave2_req5_span0_from_inclusive_fail_closed() {
     assert!(types::span0_from_inclusive::<crate::types::CentroidCol>(5, 3).is_none());
     let ok = types::span0_from_inclusive::<crate::types::CentroidCol>(2, 5).expect("valid span");

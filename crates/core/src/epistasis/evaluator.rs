@@ -295,6 +295,10 @@ pub(super) fn retained_parent_indel_baseline_for_cand(
                 penalty_bits,
                 terminal_attenuated,
             } => {
+                if start_col < env_lo || end_col > env_hi {
+                    any_masked = true;
+                    continue;
+                }
                 let left_extended = start_col > env_lo
                     && parent_at_col
                         .get(start_col - 1)
