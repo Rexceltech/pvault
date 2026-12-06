@@ -272,8 +272,8 @@ fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
 
     let cifs = coalesce_pending_cif_slices(&slices);
     assert_eq!(cifs.len(), 2);
-    assert_eq!(cifs[0].0, "1gla.cif");
-    let cif_text = String::from_utf8_lossy(&cifs[0].1);
+    assert_eq!(cifs[0].filename, "1gla.cif");
+    let cif_text = String::from_utf8_lossy(&cifs[0].bytes);
     assert!(cif_text.contains(" A 1 1 ? "));
     assert!(cif_text.contains(" B 2 1 ? "));
     assert!(
@@ -286,8 +286,8 @@ fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
         "include_cif=true must emit best resolution, got:\n{cif_text}"
     );
 
-    assert_eq!(cifs[1].0, "2unk.cif");
-    let unk_text = String::from_utf8_lossy(&cifs[1].1);
+    assert_eq!(cifs[1].filename, "2unk.cif");
+    let unk_text = String::from_utf8_lossy(&cifs[1].bytes);
     assert!(unk_text.contains("_pdbx_audit_revision_history.revision_date 1970-01-01\n"));
     assert!(unk_text.contains("_refine.ls_d_res_high ?\n"));
 }
@@ -449,13 +449,13 @@ fn emit_p3d_templates_aligns_m8_and_cif_full_polymer_and_subject_bijection() {
     assert!(!m8_lines.iter().any(|l| l.contains("\t1\t70\t1\t70\t")));
 
     let cifs = coalesce_pending_cif_slices(&st_cif.pending_cif_slices);
-    let cif_names: Vec<&str> = cifs.iter().map(|(n, _)| n.as_str()).collect();
+    let cif_names: Vec<&str> = cifs.iter().map(|c| c.filename.as_str()).collect();
     assert_eq!(
         cif_names,
         vec!["1abc.cif", "2def.cif", "3ghi.cif", "4jkl.cif"]
     );
 
-    let cif_1abc = std::str::from_utf8(&cifs[0].1).expect("utf8");
+    let cif_1abc = std::str::from_utf8(&cifs[0].bytes).expect("utf8");
     assert!(
         cif_1abc.contains("1 200 TYR n\n"),
         "full 1..=200 _entity_poly_seq required"
@@ -517,9 +517,9 @@ fn emit_p3d_templates_multimer_replays_deferred_rank5_hits_order_independently()
     let cifs_ab = coalesce_pending_cif_slices(&st_ab.pending_cif_slices);
     let cif_1abc_ab = &cifs_ab
         .iter()
-        .find(|(n, _)| n == "1abc.cif")
+        .find(|c| c.filename == "1abc.cif")
         .expect("1abc.cif present")
-        .1;
+        .bytes;
 
     // Order B: Chain 102 (admits 1abc first) -> Chain 101 (hits 1abc after 4 other templates)
     let mut m8_ba = Vec::new();
@@ -543,9 +543,9 @@ fn emit_p3d_templates_multimer_replays_deferred_rank5_hits_order_independently()
     let cifs_ba = coalesce_pending_cif_slices(&st_ba.pending_cif_slices);
     let cif_1abc_ba = &cifs_ba
         .iter()
-        .find(|(n, _)| n == "1abc.cif")
+        .find(|c| c.filename == "1abc.cif")
         .expect("1abc.cif present")
-        .1;
+        .bytes;
 
     assert_eq!(
         cif_1abc_ab, cif_1abc_ba,

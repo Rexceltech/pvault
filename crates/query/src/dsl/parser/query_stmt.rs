@@ -1131,6 +1131,27 @@ fn resolve_raw_order_by_clause(
     Ok(QueryOrderBy::Sequences(chain))
 }
 
+fn parse_sql_cluster_order_by_key(key: &str) -> Option<FilterClusterSortOrder> {
+    if let Some(canonical) = FilterClusterSortOrder::parse_str(key) {
+        return Some(canonical);
+    }
+    match key {
+        "matched_member_count_desc" | "matched_desc" => {
+            Some(FilterClusterSortOrder::MatchedMembersDesc)
+        }
+        "matched_member_count_asc" | "matched_asc" => {
+            Some(FilterClusterSortOrder::MatchedMembersAsc)
+        }
+        "cluster_size_desc" | "member_count_desc" => Some(FilterClusterSortOrder::MembersDesc),
+        "cluster_size_asc" | "member_count_asc" => Some(FilterClusterSortOrder::MembersAsc),
+        "len_desc" | "seq_len_desc" | "length_desc" => {
+            Some(FilterClusterSortOrder::CentroidLenDesc)
+        }
+        "len_asc" | "seq_len_asc" | "length_asc" => Some(FilterClusterSortOrder::CentroidLenAsc),
+        _ => None,
+    }
+}
+
 fn resolve_cluster_order_by_key(
     field_tok: &str,
     dir_opt: Option<&str>,
@@ -1143,10 +1164,10 @@ fn resolve_cluster_order_by_key(
     ) {
         None
     } else if let Some(dir) = dir_opt {
-        FilterClusterSortOrder::parse_str(&format!("{lower}_{dir}"))
+        parse_sql_cluster_order_by_key(&format!("{lower}_{dir}"))
     } else {
-        FilterClusterSortOrder::parse_str(&lower)
-            .or_else(|| FilterClusterSortOrder::parse_str(&format!("{lower}_asc")))
+        parse_sql_cluster_order_by_key(&lower)
+            .or_else(|| parse_sql_cluster_order_by_key(&format!("{lower}_asc")))
     };
     parsed.ok_or_else(|| {
         let shown = dir_opt.map_or_else(

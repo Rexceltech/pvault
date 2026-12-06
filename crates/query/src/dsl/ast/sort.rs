@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use super::dto::{FilterFloatPrecision, FilteredClusterRecordDto, FilteredSeqRecordDto};
+use super::dto::FilterFloatPrecision;
+#[cfg(test)]
+use super::dto::{FilteredClusterRecordDto, FilteredSeqRecordDto};
 use super::fields::{CanonicalFilterField, FloatPrecisionPolicy};
 
 /// Closed 52-variant sort order for sequence filter and motif search results
@@ -485,6 +487,7 @@ impl FilterSortOrder {
 
     /// Compares two materialized [`FilteredSeqRecordDto`] records on this single sort key alone
     /// (without applying the final `(vault, seq_id)` tie-breaker).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn compare_field_only(
@@ -575,6 +578,7 @@ impl FilterSortOrder {
 
     /// Compares two materialized [`FilteredSeqRecordDto`] records using exact `f32` biophysical
     /// values and a deterministic ascending `seq_id` tie-breaker (`INV-SORT-TOTAL-ORDER`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn compare_records(
@@ -734,6 +738,7 @@ impl FilterSortChain {
 
     /// Compares two materialized [`FilteredSeqRecordDto`] records across the active metric keys
     /// in this chain alone, without applying the final `(vault, seq_id)` tie-breaker.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn compare_fields_only(
@@ -752,6 +757,7 @@ impl FilterSortChain {
 
     /// Compares two materialized [`FilteredSeqRecordDto`] records across all keys in this chain,
     /// breaking final ties deterministically by `(vault, seq_id)`.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn compare_records(
@@ -798,52 +804,50 @@ impl fmt::Display for FilterSortOrder {
 pub enum FilterClusterSortOrder {
     /// Ascending `ClusterId` order (`0..num_clusters`, supports $O(\text{offset} + \text{limit})$ early exit).
     #[default]
-    #[serde(alias = "id_asc", alias = "seq_id_asc", alias = "default")]
     ClusterIdAsc = 1,
     /// Highest count of matched sequences in the cluster first (`matched_member_count` Desc, then `ClusterId` Asc).
     MatchedMembersDesc = 2,
     /// Lowest count of matched sequences in the cluster first (`matched_member_count` Asc, then `ClusterId` Asc).
     MatchedMembersAsc = 3,
     /// Largest total cluster member count first (`member_count` Desc, then `ClusterId` Asc).
-    #[serde(alias = "cluster_size_desc")]
     MembersDesc = 4,
     /// Longest centroid sequence length first (`centroid_len` Desc, then `ClusterId` Asc).
-    #[serde(alias = "seq_len_desc", alias = "len_desc")]
     CentroidLenDesc = 5,
     /// Shortest centroid sequence length first (`centroid_len` Asc, then `ClusterId` Asc).
-    #[serde(alias = "seq_len_asc", alias = "len_asc")]
     CentroidLenAsc = 6,
     /// Descending `ClusterId` order (unbounded reverse-ordinal sort matching `seq_id_desc`).
-    #[serde(alias = "id_desc", alias = "seq_id_desc")]
     ClusterIdDesc = 7,
     /// Smallest total cluster member count first (`member_count` Asc, then `ClusterId` Asc).
-    #[serde(alias = "cluster_size_asc")]
     MembersAsc = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<FilterClusterSortOrder>>() == 1);
 
 impl FilterClusterSortOrder {
-    /// Parses a wire/CLI cluster sort identifier (case-insensitive).
+    /// All canonical [`FilterClusterSortOrder`] variants in deterministic declaration order.
+    pub const ALL: [Self; 8] = [
+        Self::ClusterIdAsc,
+        Self::ClusterIdDesc,
+        Self::MatchedMembersDesc,
+        Self::MatchedMembersAsc,
+        Self::MembersDesc,
+        Self::MembersAsc,
+        Self::CentroidLenDesc,
+        Self::CentroidLenAsc,
+    ];
+
+    /// Parses a canonical wire/CLI cluster sort identifier (case-insensitive).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "cluster_id_asc" | "id_asc" | "seq_id_asc" | "default" => Some(Self::ClusterIdAsc),
-            "cluster_id_desc" | "id_desc" | "seq_id_desc" => Some(Self::ClusterIdDesc),
-            "matched_members_desc" | "matched_member_count_desc" | "matched_desc" => {
-                Some(Self::MatchedMembersDesc)
-            }
-            "matched_members_asc" | "matched_member_count_asc" | "matched_asc" => {
-                Some(Self::MatchedMembersAsc)
-            }
-            "members_desc" | "cluster_size_desc" | "member_count_desc" => Some(Self::MembersDesc),
-            "members_asc" | "cluster_size_asc" | "member_count_asc" => Some(Self::MembersAsc),
-            "centroid_len_desc" | "len_desc" | "seq_len_desc" | "length_desc" => {
-                Some(Self::CentroidLenDesc)
-            }
-            "centroid_len_asc" | "len_asc" | "seq_len_asc" | "length_asc" => {
-                Some(Self::CentroidLenAsc)
-            }
+            "" | "cluster_id_asc" => Some(Self::ClusterIdAsc),
+            "cluster_id_desc" => Some(Self::ClusterIdDesc),
+            "matched_members_desc" => Some(Self::MatchedMembersDesc),
+            "matched_members_asc" => Some(Self::MatchedMembersAsc),
+            "members_desc" => Some(Self::MembersDesc),
+            "members_asc" => Some(Self::MembersAsc),
+            "centroid_len_desc" => Some(Self::CentroidLenDesc),
+            "centroid_len_asc" => Some(Self::CentroidLenAsc),
             _ => None,
         }
     }
@@ -857,7 +861,7 @@ impl FilterClusterSortOrder {
         matches!(self, Self::ClusterIdAsc | Self::ClusterIdDesc)
     }
 
-    /// Returns the canonical wire string identifier for this cluster sort order.
+    /// Returns the canonical `serde` `snake_case` wire string identifier for this cluster sort order.
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -868,13 +872,14 @@ impl FilterClusterSortOrder {
             Self::MatchedMembersAsc => "matched_members_asc",
             Self::MembersDesc => "members_desc",
             Self::MembersAsc => "members_asc",
-            Self::CentroidLenDesc => "len_desc",
-            Self::CentroidLenAsc => "len_asc",
+            Self::CentroidLenDesc => "centroid_len_desc",
+            Self::CentroidLenAsc => "centroid_len_asc",
         }
     }
 
     /// Compares two materialized [`FilteredClusterRecordDto`] records with deterministic
     /// `(primary_metric, vault, cluster_id)` tie-breaking (`INV-FED-SORT-ORDER-2`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn compare_records(
@@ -895,5 +900,61 @@ impl FilterClusterSortOrder {
         primary
             .then_with(|| a.vault.cmp(&b.vault))
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    }
+}
+
+#[cfg(test)]
+mod cluster_sort_wire_tests {
+    use super::FilterClusterSortOrder;
+    use serde::Deserialize;
+    use serde::de::value::{Error as DeError, StrDeserializer};
+
+    #[test]
+    fn filter_cluster_sort_order_canonical_serde_and_parse_str_parity() {
+        for variant in FilterClusterSortOrder::ALL {
+            let wire = variant.as_str();
+            let de = StrDeserializer::<DeError>::new(wire);
+            assert_eq!(
+                FilterClusterSortOrder::deserialize(de).expect("deserialize canonical wire name"),
+                variant
+            );
+            assert_eq!(FilterClusterSortOrder::parse_str(wire), Some(variant));
+        }
+        assert_eq!(
+            FilterClusterSortOrder::parse_str(""),
+            Some(FilterClusterSortOrder::ClusterIdAsc)
+        );
+        for retired in [
+            "id_asc",
+            "id_desc",
+            "seq_id_asc",
+            "seq_id_desc",
+            "default",
+            "matched_member_count_desc",
+            "matched_member_count_asc",
+            "matched_desc",
+            "matched_asc",
+            "cluster_size_desc",
+            "cluster_size_asc",
+            "member_count_desc",
+            "member_count_asc",
+            "len_desc",
+            "len_asc",
+            "seq_len_desc",
+            "seq_len_asc",
+            "length_desc",
+            "length_asc",
+        ] {
+            assert_eq!(
+                FilterClusterSortOrder::parse_str(retired),
+                None,
+                "retired alias '{retired}' must be rejected by FilterClusterSortOrder::parse_str"
+            );
+            let de = StrDeserializer::<DeError>::new(retired);
+            assert!(
+                FilterClusterSortOrder::deserialize(de).is_err(),
+                "retired alias '{retired}' must be rejected by serde Deserialize"
+            );
+        }
     }
 }

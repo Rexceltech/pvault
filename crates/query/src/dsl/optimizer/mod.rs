@@ -55,9 +55,10 @@ pub struct OptimizerConfig {
 
 impl OptimizerConfig {
     /// Conservative vault-agnostic default (`curated_sp = true`, `Quantized`, `VaultSeq`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub const fn vault_default() -> Self {
+    pub(crate) const fn vault_default() -> Self {
         Self {
             curated_sp: true,
             float_precision: FilterFloatPrecision::Quantized,

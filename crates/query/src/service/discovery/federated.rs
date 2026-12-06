@@ -2,7 +2,6 @@
 //! (`pvault_query::service::discovery::federated`).
 
 use crate::prosite::PrositePattern;
-use crate::reader::search::spans_1based_overlap;
 use crate::reader::{HomologSearchParams, LookupQuery, PrositeScanMode, ProteinDomainArchitecture};
 use crate::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, LookupEnrichment,
@@ -11,7 +10,7 @@ use crate::service::{
 use pvault_core::search::{
     HomologSearchPassMode, Structural3DiRankKey, compute_karlin_altschul_stats,
 };
-use pvault_core::types::TaxId;
+use pvault_core::types::{ConstructPos1, ConstructSpan1, TaxId};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use rayon::prelude::*;
@@ -23,8 +22,13 @@ use std::sync::Arc;
 /// without heap allocation while supporting arbitrary multi-length or disjoint-repeat collisions.
 #[derive(Clone, Debug)]
 enum SeenLengths {
-    Single { len: u16, span: (u16, u16) },
-    Multiple(Vec<(u16, (u16, u16))>),
+    Single { len: u16, span: ConstructSpan1 },
+    Multiple(Vec<(u16, ConstructSpan1)>),
+}
+
+#[inline]
+const fn construct_spans_overlap_for_dedup(a: ConstructSpan1, b: ConstructSpan1) -> bool {
+    a.overlaps_min_residues(b, 11) || a.overlaps_shorter_pct(b, 20)
 }
 
 /// Borrow-first cross-vault `(accession, seq_len)` deduplication set (`INV-VAULT-GROUP-ZERO-ALLOC-DEDUP-4`).
@@ -57,21 +61,22 @@ impl CrossVaultDedupSet {
     /// returns `false` without allocating a `String`/`Box<str>` when `(key, len)` is a duplicate.
     #[inline]
     pub fn insert(&mut self, key: &str, len: u16) -> bool {
-        self.insert_with_span(key, len, (1, 1))
+        self.insert_with_span(key, len, ConstructSpan1::singleton(ConstructPos1::ONE))
     }
 
     /// Span-aware cross-vault deduplication: treats `(key, len)` as a duplicate iff a prior hit
     /// with identical `(key, len)` overlaps `span_1based` (`> 10 aa` or `>= 20%` of shorter span),
     /// preserving disjoint tandem-repeat occurrences across or within vaults.
     #[inline]
-    pub fn insert_with_span(&mut self, key: &str, len: u16, span_1based: (u16, u16)) -> bool {
+    pub fn insert_with_span(&mut self, key: &str, len: u16, span_1based: ConstructSpan1) -> bool {
         if let Some(seen) = self.by_key.get_mut(key) {
             match seen {
                 SeenLengths::Single {
                     len: existing_len,
                     span: existing_span,
                 } => {
-                    if *existing_len == len && spans_1based_overlap(*existing_span, span_1based, 10)
+                    if *existing_len == len
+                        && construct_spans_overlap_for_dedup(*existing_span, span_1based)
                     {
                         return false;
                     }
@@ -82,10 +87,9 @@ impl CrossVaultDedupSet {
                     return true;
                 }
                 SeenLengths::Multiple(list) => {
-                    if list
-                        .iter()
-                        .any(|&(el, es)| el == len && spans_1based_overlap(es, span_1based, 10))
-                    {
+                    if list.iter().any(|&(el, es)| {
+                        el == len && construct_spans_overlap_for_dedup(es, span_1based)
+                    }) {
                         return false;
                     }
                     list.push((len, span_1based));
@@ -542,11 +546,7 @@ fn merge_federated_homolog_dtos(
     let mut seen = CrossVaultDedupSet::with_capacity(all_clusters.len().min(cap));
     for hit in all_clusters {
         if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
-            && !seen.insert_with_span(
-                &hit.centroid_accession,
-                hit.centroid_len,
-                (hit.query_span.start_1based(), hit.query_span.end_1based()),
-            )
+            && !seen.insert_with_span(&hit.centroid_accession, hit.centroid_len, hit.query_span)
         {
             continue;
         }
@@ -570,17 +570,6 @@ struct P3dServiceGroup<'a, S: VaultStorage> {
     p3d: &'a Arc<StructureVaultReader<LocalP3dMmapStorage>>,
     filter_services: Vec<&'a VaultService<S>>,
     resolution_services: Vec<&'a VaultService<S>>,
-}
-
-/// Federated 3Di structural homology search with full [`crate::reader::Structural3DiSearchParams`]
-/// and chain-space [`MetadataFilterSpec`] pushdown (`INV-3DI-CHAIN-FILTER-PARITY-1`).
-pub fn federated_search_3di_with_params<S: VaultStorage, N: AsRef<str> + Sync>(
-    services: &[(N, VaultService<S>)],
-    query: &str,
-    params: &crate::reader::Structural3DiSearchParams,
-    filter: &MetadataFilterSpec,
-) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-    federated_search_3di_with_resolution_siblings(services, &[], query, params, filter)
 }
 
 /// Federated 3Di structural homology search strictly separating vault-local `filter_services`

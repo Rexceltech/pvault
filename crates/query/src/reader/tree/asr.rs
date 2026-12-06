@@ -1459,7 +1459,7 @@ pub fn build_asr_transition_matrix(
         return mat;
     }
 
-    match model {
+    let spec = match model {
         AsrSubstitutionModel::UniformJukesCantor => {
             let exp_term = (-20.0 * t / 19.0).exp();
             let stay_prob = ((1.0 / 20.0) + (19.0 / 20.0) * exp_term) as f32;
@@ -1469,41 +1469,38 @@ pub fn build_asr_transition_matrix(
                     *slot = if a == b { stay_prob } else { off_prob };
                 }
             }
+            return mat;
         }
-        AsrSubstitutionModel::LgEmpirical | AsrSubstitutionModel::WagEmpirical => {
-            let spec = match model {
-                AsrSubstitutionModel::LgEmpirical => &*LG_SPECTRAL,
-                AsrSubstitutionModel::WagEmpirical => &*WAG_SPECTRAL,
-                AsrSubstitutionModel::UniformJukesCantor => unreachable!(),
-            };
-            let mut mat_f64 = [[0.0_f64; 20]; 20];
-            for k in 0..20 {
-                let exp_lk = (spec.eigenvalues[k] * t).exp();
-                let left_k = &spec.left_by_mode[k];
-                let right_k = &spec.right_by_mode[k];
-                for (out_row, &l_ak) in mat_f64.iter_mut().zip(left_k.iter()) {
-                    let w = l_ak * exp_lk;
-                    for (slot, &r_kb) in out_row.iter_mut().zip(right_k.iter()) {
-                        *slot += w * r_kb;
-                    }
-                }
+        AsrSubstitutionModel::LgEmpirical => &*LG_SPECTRAL,
+        AsrSubstitutionModel::WagEmpirical => &*WAG_SPECTRAL,
+    };
+
+    let mut mat_f64 = [[0.0_f64; 20]; 20];
+    for k in 0..20 {
+        let exp_lk = (spec.eigenvalues[k] * t).exp();
+        let left_k = &spec.left_by_mode[k];
+        let right_k = &spec.right_by_mode[k];
+        for (out_row, &l_ak) in mat_f64.iter_mut().zip(left_k.iter()) {
+            let w = l_ak * exp_lk;
+            for (slot, &r_kb) in out_row.iter_mut().zip(right_k.iter()) {
+                *slot += w * r_kb;
             }
-            for (out_row, f64_row) in mat.iter_mut().zip(&mut mat_f64) {
-                let mut row_sum = 0.0_f64;
-                for val in f64_row.iter_mut() {
-                    let clamped = val.max(0.0);
-                    *val = clamped;
-                    row_sum += clamped;
-                }
-                if row_sum > 0.0 {
-                    let inv_sum = 1.0 / row_sum;
-                    for (dst, &val) in out_row.iter_mut().zip(f64_row.iter()) {
-                        *dst = (val * inv_sum) as f32;
-                    }
-                } else {
-                    *out_row = spec.stationary_probs;
-                }
+        }
+    }
+    for (out_row, f64_row) in mat.iter_mut().zip(&mut mat_f64) {
+        let mut row_sum = 0.0_f64;
+        for val in f64_row.iter_mut() {
+            let clamped = val.max(0.0);
+            *val = clamped;
+            row_sum += clamped;
+        }
+        if row_sum > 0.0 {
+            let inv_sum = 1.0 / row_sum;
+            for (dst, &val) in out_row.iter_mut().zip(f64_row.iter()) {
+                *dst = (val * inv_sum) as f32;
             }
+        } else {
+            *out_row = spec.stationary_probs;
         }
     }
     mat

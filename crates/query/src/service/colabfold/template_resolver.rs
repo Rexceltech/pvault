@@ -8,6 +8,7 @@
 //! - Bounded `.p3d.p1d` sequence-homology candidate search (`search_p1d_homolog_cids`) and
 //!   `INV-P1D-COALIGNED-DEDUP-3` `BySeqHash` sibling expansion (`for_each_p1d_hit_with_seq_hash_siblings`).
 
+use super::RenderedCifEntry;
 use super::hhsearch_db::{
     CooperativeByteBudget, EmittedTemplateChain, MAX_TIER1_CENTROID_DP_CELLS,
     MAX_TIER2_SYNCMER_PROBES_PER_BATCH, Pdb70SynthesisBounds, TemplateProfileContext,
@@ -17,7 +18,7 @@ use crate::colabfold::{TarArchiveEntry, build_colabfold_tar_gz};
 use crate::reader::VaultSearchExt;
 use crate::service::VaultService;
 use bytes::Bytes;
-use core::cmp::Reverse;
+use core::cmp::{Ordering, Reverse};
 use core::fmt;
 use core::num::NonZeroU32;
 use pvault_3d::export::{
@@ -26,7 +27,7 @@ use pvault_3d::export::{
 };
 use pvault_core::types::{
     ExperimentalResolution, P3dChainId, PolypeptideSlice, RawP3dChainEntry, Residue, SeqHash64,
-    SoaStructure3dView,
+    SoaStructure3dView, StructureReleaseDate,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -167,7 +168,43 @@ pub fn extend_buf_with_seq_hash_candidates(
 ///
 /// Higher-resolution identical-sequence structures (lowest `resolution_hundredths`, `None` last,
 /// tie-broken deterministically by ascending `P3dChainId::get()`) displace lower-resolution
-/// duplicates into bounded `overflow` in $O(1)$ without redundant alignment work.
+/// Canonical deduplication key pairing a `.p3d` chain's 64-bit sequence hash with its span length.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct UniqueSeqKey {
+    pub(crate) seq_hash64: Option<SeqHash64>,
+    pub(crate) span_len: u16,
+}
+
+impl UniqueSeqKey {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_chain_entry(entry: &RawP3dChainEntry) -> Self {
+        Self {
+            seq_hash64: SeqHash64::from_raw(entry.seq_hash64),
+            span_len: entry.span_len,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct UniqueSeqSlot {
+    primary_idx: usize,
+    best_resolution: Option<ExperimentalResolution>,
+}
+
+/// Orders annotated experimental resolutions (`Some(res)` ascending) strictly ahead of
+/// unannotated/NMR/predicted chains (`None`).
+#[inline]
+const fn resolution_sort_hundredths(res: Option<ExperimentalResolution>) -> u16 {
+    match res {
+        Some(r) => r.hundredths(),
+        None => u16::MAX,
+    }
+}
+
+/// Bounded candidate collector that deduplicates identical `(seq_hash64, span_len)` `.p3d`
+/// chains in-place (retaining the sharpest-resolution experimental structure in `primary` and
+/// duplicates into bounded `overflow` in $O(1)$ without redundant alignment work).
 pub struct UniqueSeqCandidateBuffer<'a> {
     chains: &'a [RawP3dChainEntry],
     chain_soa: Option<&'a SoaStructure3dView<'a>>,
@@ -175,7 +212,7 @@ pub struct UniqueSeqCandidateBuffer<'a> {
     capacity: usize,
     primary: Vec<P3dChainId>,
     seen_cids: HashSet<P3dChainId>,
-    seen_seq_slots: HashMap<(u64, u16), (usize, u16)>,
+    seen_seq_slots: HashMap<UniqueSeqKey, UniqueSeqSlot>,
     overflow: Vec<P3dChainId>,
 }
 
@@ -220,7 +257,7 @@ impl<'a> UniqueSeqCandidateBuffer<'a> {
 
     #[inline]
     #[must_use]
-    pub fn contains_seq_key(&self, key: (u64, u16)) -> bool {
+    pub(crate) fn contains_seq_key(&self, key: UniqueSeqKey) -> bool {
         self.seen_seq_slots.contains_key(&key)
     }
 
@@ -232,18 +269,17 @@ impl<'a> UniqueSeqCandidateBuffer<'a> {
         if !self.seen_cids.insert(cid) {
             return;
         }
-        let res_h = self.chain_soa.and_then(|soa| soa.resolution(c_idx)).map_or(
-            u16::MAX,
-            pvault_core::types::ExperimentalResolution::hundredths,
-        );
+        let resolution = self.chain_soa.and_then(|soa| soa.resolution(c_idx));
+        let res_h = resolution_sort_hundredths(resolution);
         if let Some(entry) = self.chains.get(c_idx) {
-            let key = (entry.seq_hash64, entry.span_len);
-            if let Some((slot_idx, best_res_h)) = self.seen_seq_slots.get_mut(&key) {
-                if res_h < *best_res_h
-                    || (res_h == *best_res_h && cid.get() < self.primary[*slot_idx].get())
+            let key = UniqueSeqKey::from_chain_entry(entry);
+            if let Some(slot) = self.seen_seq_slots.get_mut(&key) {
+                let best_res_h = resolution_sort_hundredths(slot.best_resolution);
+                if res_h < best_res_h
+                    || (res_h == best_res_h && cid.get() < self.primary[slot.primary_idx].get())
                 {
-                    let displaced = core::mem::replace(&mut self.primary[*slot_idx], cid);
-                    *best_res_h = res_h;
+                    let displaced = core::mem::replace(&mut self.primary[slot.primary_idx], cid);
+                    slot.best_resolution = resolution;
                     if self.overflow.len() < self.capacity {
                         self.overflow.push(displaced);
                     }
@@ -252,7 +288,13 @@ impl<'a> UniqueSeqCandidateBuffer<'a> {
                 }
                 return;
             }
-            self.seen_seq_slots.insert(key, (self.primary.len(), res_h));
+            self.seen_seq_slots.insert(
+                key,
+                UniqueSeqSlot {
+                    primary_idx: self.primary.len(),
+                    best_resolution: resolution,
+                },
+            );
         }
         self.primary.push(cid);
     }
@@ -472,6 +514,7 @@ impl PdbTemplateId {
     }
 
     /// Canonical `colabfold_batch` / `AlphaFold2` archive entry filename (`"<pdb4_lower>.cif"`).
+    #[cfg(test)]
     #[must_use]
     pub fn cif_filename(&self) -> String {
         format!("{}.cif", self.pdb_code())
@@ -495,8 +538,7 @@ impl fmt::Display for PdbTemplateId {
     }
 }
 
-/// Typed result returned by [`export_p3d_templates_tar_gz`] and
-/// [`VaultService::export_colabfold_templates_tar_gz`].
+/// Typed result returned by [`VaultService::export_colabfold_templates_tar_gz`].
 #[derive(Clone, Debug)]
 pub struct ColabFoldTemplateArchive {
     /// In-memory POSIX USTAR `.tar.gz` archive containing `<pdb4_lower>.cif` entries plus
@@ -532,7 +574,39 @@ impl Default for TemplateBatchLimits {
     }
 }
 
-type ChainCandidateRankKey = (bool, u16, Reverse<u16>, u32);
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ChainCandidateRankKey {
+    is_predicted: bool,
+    resolution: Option<ExperimentalResolution>,
+    neg_span_len: Reverse<u16>,
+    chain_id: u32,
+}
+
+impl ChainCandidateRankKey {
+    #[inline]
+    const fn sort_tuple(self) -> (bool, u16, Reverse<u16>, u32) {
+        (
+            self.is_predicted,
+            resolution_sort_hundredths(self.resolution),
+            self.neg_span_len,
+            self.chain_id,
+        )
+    }
+}
+
+impl Ord for ChainCandidateRankKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort_tuple().cmp(&other.sort_tuple())
+    }
+}
+
+impl PartialOrd for ChainCandidateRankKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 #[inline]
 fn chain_candidate_rank_key(
@@ -545,11 +619,14 @@ fn chain_candidate_rank_key(
     let is_exp = soa
         .source(c_idx)
         .is_some_and(pvault_core::types::StructureSource::is_experimental);
-    let res_h = soa
-        .resolution(c_idx)
-        .map_or(u16::MAX, ExperimentalResolution::hundredths);
+    let resolution = soa.resolution(c_idx);
     let span_len = view.chain_entry(cid).map_or(0, |e| e.span_len);
-    (!is_exp, res_h, Reverse(span_len), cid.get())
+    ChainCandidateRankKey {
+        is_predicted: !is_exp,
+        resolution,
+        neg_span_len: Reverse(span_len),
+        chain_id: cid.get(),
+    }
 }
 
 fn format_pdb_upper_bytes(pdb_lower: [u8; 4]) -> [u8; 4] {
@@ -732,19 +809,35 @@ fn collect_pending_pdb_groups(
     Ok(groups)
 }
 
+/// Shared multi-chain mmCIF template formatter assembling ISO revision-date and resolution
+/// metadata (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`,
+/// `INV-CF-TEMPLATE-DATE-PARITY-4`).
+pub(super) fn render_multichain_mmcif_with_metadata(
+    entry_id: &str,
+    chain_specs: &[MmcifChainSliceSpec<'_>],
+    best_resolution: Option<ExperimentalResolution>,
+    earliest_release_date: Option<StructureReleaseDate>,
+) -> anyhow::Result<String> {
+    let earliest_date_bytes = earliest_release_date.map(StructureReleaseDate::format_iso_bytes);
+    let revision_date = earliest_date_bytes
+        .as_ref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    format_multichain_mmcif_template_with_metadata(
+        entry_id,
+        chain_specs,
+        MmcifTemplateMetadata {
+            resolution: best_resolution,
+            revision_date,
+        },
+    )
+}
+
 fn build_mmcif_for_loaded_group(
     pdb_code: &str,
     loaded: &[(String, ResolvedP3dChain)],
 ) -> anyhow::Result<String> {
     let best_resolution = loaded.iter().filter_map(|(_, c)| c.resolution).min();
-    let earliest_date_bytes = loaded
-        .iter()
-        .filter_map(|(_, c)| c.release_date)
-        .min()
-        .map(pvault_core::types::StructureReleaseDate::format_iso_bytes);
-    let revision_date = earliest_date_bytes
-        .as_ref()
-        .and_then(|b| core::str::from_utf8(b).ok());
+    let earliest_release_date = loaded.iter().filter_map(|(_, c)| c.release_date).min();
     let chain_specs: Vec<MmcifChainSliceSpec<'_>> = loaded
         .iter()
         .map(|(chain_label, chain)| MmcifChainSliceSpec {
@@ -763,13 +856,11 @@ fn build_mmcif_for_loaded_group(
             active_ranges: &[],
         })
         .collect();
-    format_multichain_mmcif_template_with_metadata(
+    render_multichain_mmcif_with_metadata(
         pdb_code,
         &chain_specs,
-        MmcifTemplateMetadata {
-            resolution: best_resolution,
-            revision_date,
-        },
+        best_resolution,
+        earliest_release_date,
     )
 }
 
@@ -816,7 +907,7 @@ fn format_loaded_group_isolated(
 }
 
 struct RenderedCifBatch {
-    rendered_cifs: Vec<(String, Vec<u8>)>,
+    rendered_cifs: Vec<RenderedCifEntry>,
     emitted_template_chains: Vec<EmittedTemplateChain>,
     emitted_chains: HashSet<([u8; 4], String)>,
     emitted_pdbs: HashSet<[u8; 4]>,
@@ -879,7 +970,7 @@ fn render_pending_pdb_groups(
         );
     }
 
-    let mut rendered_cifs: Vec<(String, Vec<u8>)> = Vec::with_capacity(rendered_groups.len());
+    let mut rendered_cifs: Vec<RenderedCifEntry> = Vec::with_capacity(rendered_groups.len());
     let mut emitted_template_chains: Vec<EmittedTemplateChain> = Vec::new();
     let mut emitted_chains: HashSet<([u8; 4], String)> = HashSet::new();
     let mut emitted_pdbs: HashSet<[u8; 4]> = HashSet::new();
@@ -902,7 +993,10 @@ fn render_pending_pdb_groups(
                 chain,
             });
         }
-        rendered_cifs.push((cif_name, isolated.cif_bytes));
+        rendered_cifs.push(RenderedCifEntry {
+            filename: cif_name,
+            bytes: isolated.cif_bytes,
+        });
     }
 
     Ok(RenderedCifBatch {
@@ -996,10 +1090,10 @@ fn export_p3d_templates_tar_gz_with_limits<S: VaultStorage>(
 
     let mut tar_entries: Vec<TarArchiveEntry<'_>> =
         Vec::with_capacity(cif_batch.rendered_cifs.len().saturating_add(6));
-    for (name, payload) in &cif_batch.rendered_cifs {
+    for cif in &cif_batch.rendered_cifs {
         tar_entries.push(TarArchiveEntry {
-            filename: name.as_str(),
-            payload: payload.as_slice(),
+            filename: cif.filename.as_str(),
+            payload: cif.bytes.as_slice(),
         });
     }
     let profile_tier_counts = if let Some(ref bundle) = pdb70_bundle {
@@ -1024,6 +1118,7 @@ fn export_p3d_templates_tar_gz_with_limits<S: VaultStorage>(
 /// multi-chain `<pdb4_lower>.cif`, synthesizes on-the-fly Tier-3 `pdb70_{a3m,hhm,cs219}.ff{data,index}`
 /// profiles with real 3D DSSP, and packs all entries into an in-memory POSIX USTAR `.tar.gz`
 /// (`INV-CF-TEMPLATE-ID-SAFE-3`, `INV-CF-TEMPLATE-BATCH-DEDUP-4`, `INV-CF-PDB70-HHSEARCH-1`).
+#[cfg(test)]
 pub fn export_p3d_templates_tar_gz(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     ids: &[PdbTemplateId],
@@ -2023,5 +2118,36 @@ mod template_archive_tests {
             std::fs::write(&dump_path, &archive.tarball_gz).expect("write dumped tar.gz");
             eprintln!("LIVE_20_TEMPLATE_DUMPED: {dump_path}");
         }
+    }
+
+    #[test]
+    fn chain_candidate_rank_key_places_annotated_resolution_ahead_of_none() {
+        let sharp = ChainCandidateRankKey {
+            is_predicted: false,
+            resolution: ExperimentalResolution::from_hundredths(150),
+            neg_span_len: Reverse(100),
+            chain_id: 5,
+        };
+        let medium = ChainCandidateRankKey {
+            is_predicted: false,
+            resolution: ExperimentalResolution::from_hundredths(280),
+            neg_span_len: Reverse(200),
+            chain_id: 1,
+        };
+        let nmr_unannotated = ChainCandidateRankKey {
+            is_predicted: false,
+            resolution: None,
+            neg_span_len: Reverse(300),
+            chain_id: 0,
+        };
+        let predicted = ChainCandidateRankKey {
+            is_predicted: true,
+            resolution: None,
+            neg_span_len: Reverse(400),
+            chain_id: 0,
+        };
+        assert!(sharp < medium);
+        assert!(medium < nmr_unannotated);
+        assert!(nmr_unannotated < predicted);
     }
 }

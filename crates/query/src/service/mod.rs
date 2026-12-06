@@ -69,11 +69,11 @@ pub(crate) use dto::{
     MetadataFilterReport, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,
 };
 pub use filter::{
-    ClusterPageMaterializeOpts, MatchedClusterCount, QueryClustersReportDto,
-    QueryStatementExecOptions, QueryStatementOutcome, QueryStructureChainDto,
-    QueryStructuresReportDto, QueryVaultsReportDto, StructureChainHydration,
-    execute_structures_query_statement, execute_vault_group_query_statement,
-    materialize_structure_chain_dto_with_hydration, select_sorted_p3d_chain_ids,
+    ClusterPageMaterializeOpts, QueryClustersReportDto, QueryStatementExecOptions,
+    QueryStatementOutcome, QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
+    StructureChainHydration, execute_structures_query_statement,
+    execute_vault_group_query_statement, materialize_structure_chain_dto_with_hydration,
+    select_sorted_p3d_chain_ids,
 };
 pub use mpnn::{
     CANONICAL_MPNN_BUNDLE_SLOTS, FitnessMpnnRoutingWeights, FitnessMpnnTargetInput,
@@ -91,7 +91,6 @@ pub use pvault_3d::{
 };
 pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 
-pub use crate::p3d_join as p3d_join_cache;
 pub use crate::p3d_join::{
     CertifiedChainJoinWindow, P3D_JOIN_VERSION, P3dJoinEntriesView, P3dJoinEntry, P3dJoinFlags,
     P3dJoinIndex, P3dJoinLoadPolicy, P3dJoinParentStamp, RawSlice3dSummary, p3djoin_companion_path,
@@ -635,12 +634,12 @@ impl<S: VaultStorage> VaultService<S> {
     fn build_clusters_with_3d_bitmap(&self, matched_pairs: &[P3dJoinEntry]) -> RoaringBitmap {
         let view = self.reader.index_view();
         let mut clusters = pvault_storage::metadata::MonotonicRunBitmap::new();
-        let mut last_seq_id = u32::MAX;
+        let mut last_seq_id: Option<u32> = None;
         for e in matched_pairs {
-            if e.pvault_seq_id == last_seq_id {
+            if last_seq_id == Some(e.pvault_seq_id) {
                 continue;
             }
-            last_seq_id = e.pvault_seq_id;
+            last_seq_id = Some(e.pvault_seq_id);
             if let Some(sid) = SeqId::new(e.pvault_seq_id)
                 && let Some(cid) = view.cluster_id_for_seq(sid)
             {

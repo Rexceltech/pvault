@@ -33,24 +33,37 @@ pub trait PrositeQueryExt {
     ) -> bool;
 }
 
+fn terminal_bounds_to_predicates(
+    bounds: impl IntoIterator<
+        Item = (
+            pvault_core::biophysics::TerminusKind,
+            pvault_core::biophysics::TerminalMetricKind,
+            u8,
+            f32,
+        ),
+    >,
+) -> Vec<TerminalWindowPredicate> {
+    bounds
+        .into_iter()
+        .map(
+            |(terminus, metric, window_len, val)| TerminalWindowPredicate {
+                terminus,
+                metric,
+                window_len,
+                bounds: PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Ge,
+                    val,
+                },
+                polarity: PredicatePolarity::Positive,
+            },
+        )
+        .collect()
+}
+
 impl PrositeQueryExt for PrositePattern {
     #[inline]
     fn synthesized_terminal_predicates(&self) -> Vec<TerminalWindowPredicate> {
-        self.synthesized_terminal_bounds()
-            .into_iter()
-            .map(
-                |(terminus, metric, window_len, val)| TerminalWindowPredicate {
-                    terminus,
-                    metric,
-                    window_len,
-                    bounds: PositiveNumericPredicate::Compare {
-                        op: PositiveCompOp::Ge,
-                        val,
-                    },
-                    polarity: PredicatePolarity::Positive,
-                },
-            )
-            .collect()
+        terminal_bounds_to_predicates(self.synthesized_terminal_bounds())
     }
 
     #[inline]
@@ -58,21 +71,7 @@ impl PrositeQueryExt for PrositePattern {
         &self,
         window_len: u8,
     ) -> Vec<TerminalWindowPredicate> {
-        self.synthesized_terminal_bounds_for_window(window_len)
-            .into_iter()
-            .map(
-                |(terminus, metric, window_len, val)| TerminalWindowPredicate {
-                    terminus,
-                    metric,
-                    window_len,
-                    bounds: PositiveNumericPredicate::Compare {
-                        op: PositiveCompOp::Ge,
-                        val,
-                    },
-                    polarity: PredicatePolarity::Positive,
-                },
-            )
-            .collect()
+        terminal_bounds_to_predicates(self.synthesized_terminal_bounds_for_window(window_len))
     }
 
     #[inline]

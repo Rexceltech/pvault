@@ -1653,9 +1653,9 @@ fn read_sort_and_projections_schema() -> Value {
             "pvault_search_homologs_1d": [
                 "score_desc",
                 "pct_id_desc",
-                "cov_desc",
-                "members_desc",
-                "len_asc / len_desc"
+                "cov_query_desc",
+                "member_count_desc",
+                "centroid_len_asc / centroid_len_desc"
             ],
             "pvault_search_homologs_3di": [
                 "structural_score_desc",
@@ -1940,6 +1940,36 @@ mod tests {
                     "Documented pvault_search_homologs_3di sort token '{tok}' failed Structural3DiSortOrder::parse_str"
                 );
             }
+        }
+
+        for variant in HomologSortOrder::ALL {
+            assert_eq!(
+                serde_json::to_value(variant).expect("serialize HomologSortOrder"),
+                json!(variant.as_str())
+            );
+            assert_eq!(
+                serde_json::from_value::<HomologSortOrder>(json!(variant.as_str()))
+                    .expect("deserialize HomologSortOrder"),
+                variant
+            );
+            assert_eq!(HomologSortOrder::parse_str(variant.as_str()), Some(variant));
+        }
+        for variant in pvault_query::dsl::FilterClusterSortOrder::ALL {
+            assert_eq!(
+                serde_json::to_value(variant).expect("serialize FilterClusterSortOrder"),
+                json!(variant.as_str())
+            );
+            assert_eq!(
+                serde_json::from_value::<pvault_query::dsl::FilterClusterSortOrder>(json!(
+                    variant.as_str()
+                ))
+                .expect("deserialize FilterClusterSortOrder"),
+                variant
+            );
+            assert_eq!(
+                pvault_query::dsl::FilterClusterSortOrder::parse_str(variant.as_str()),
+                Some(variant)
+            );
         }
     }
 

@@ -189,6 +189,7 @@ pub enum MpnnRuntimeStatus {
 
 impl MpnnRuntimeStatus {
     /// Returns `true` iff all 4 canonical `.pvmpnn` models are mapped and validated.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub const fn is_loaded(&self) -> bool {
@@ -756,7 +757,11 @@ fn probe_dir_for_full_bundle(dir: &Path) -> DirectoryBundleProbe {
     }
 
     let [Some(w020), Some(w002), Some(w_sol), Some(w_mem)] = opened else {
-        unreachable!("all 4 canonical slots validated above");
+        return DirectoryBundleProbe::IncompleteOrInvalid {
+            dir: dir.to_path_buf(),
+            missing,
+            invalid,
+        };
     };
     let primary_cfg = w020.config();
     for (filename, cand_cfg) in [

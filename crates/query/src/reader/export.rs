@@ -828,19 +828,38 @@ fn build_dbscan_eps_grid(dists: &[f32], n: usize) -> Vec<f32> {
     deduped
 }
 
+/// Niche-optimized 0-based DBSCAN clade label (`size_of::<Option<DbscanClusterLabel>>() == 4`),
+/// encoding `label + 1` in `NonZeroU32` so `None` represents unclustered noise without `u32::MAX`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct DbscanClusterLabel(core::num::NonZeroU32);
+
+const _: () = assert!(core::mem::size_of::<Option<DbscanClusterLabel>>() == 4);
+
+impl DbscanClusterLabel {
+    #[inline]
+    fn from_usize(cid: usize) -> Option<Self> {
+        u32::try_from(cid)
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .and_then(core::num::NonZeroU32::new)
+            .map(Self)
+    }
+
+    #[inline]
+    const fn as_usize(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
 /// Exact deterministic, $N!$-permutation-invariant DBSCAN at radius `eps` over canonical-order
 /// rows `0..n`: core-point connected components are exact & order-independent, and border points
 /// attach to the component of their nearest core neighbor (tie-broken by smallest canonical index).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Cluster labels <= n <= 1024 fit cleanly in u32"
-)]
 fn dbscan_labels_at_eps(
     dists: &[f32],
     n: usize,
     eps: f32,
     min_samples: usize,
-) -> (Vec<u32>, usize, usize) {
+) -> (Vec<Option<DbscanClusterLabel>>, usize, usize) {
     let mut is_core = vec![false; n];
     for (u, core_slot) in is_core.iter_mut().enumerate().take(n) {
         let row = &dists[u * n..(u + 1) * n];
@@ -856,16 +875,18 @@ fn dbscan_labels_at_eps(
         }
     }
 
-    let mut labels = vec![u32::MAX; n];
+    let mut labels: Vec<Option<DbscanClusterLabel>> = vec![None; n];
     let mut queue: Vec<usize> = Vec::with_capacity(n);
     let mut n_clades = 0usize;
     for seed in 0..n {
-        if !is_core[seed] || labels[seed] != u32::MAX {
+        if !is_core[seed] || labels[seed].is_some() {
             continue;
         }
-        let cid = n_clades as u32;
+        let Some(cid) = DbscanClusterLabel::from_usize(n_clades) else {
+            break;
+        };
         n_clades += 1;
-        labels[seed] = cid;
+        labels[seed] = Some(cid);
         queue.clear();
         queue.push(seed);
         let mut head = 0usize;
@@ -874,8 +895,8 @@ fn dbscan_labels_at_eps(
             head += 1;
             let row = &dists[cur * n..(cur + 1) * n];
             for (nbr, &d) in row.iter().enumerate() {
-                if is_core[nbr] && labels[nbr] == u32::MAX && d <= eps {
-                    labels[nbr] = cid;
+                if is_core[nbr] && labels[nbr].is_none() && d <= eps {
+                    labels[nbr] = Some(cid);
                     queue.push(nbr);
                 }
             }
@@ -894,7 +915,7 @@ fn dbscan_labels_at_eps(
         }
         let row = &dists[u * n..(u + 1) * n];
         let mut best_dist = f32::INFINITY;
-        let mut best_cid = u32::MAX;
+        let mut best_cid: Option<DbscanClusterLabel> = None;
         for (nbr, &d) in row.iter().enumerate() {
             if is_core[nbr] && d <= eps && d < best_dist - 1e-7 {
                 best_dist = d;
@@ -904,7 +925,7 @@ fn dbscan_labels_at_eps(
         labels[u] = best_cid;
     }
 
-    let clustered_count = labels.iter().filter(|&&l| l != u32::MAX).count();
+    let clustered_count = labels.iter().filter(|l| l.is_some()).count();
     (labels, n_clades, clustered_count)
 }
 
@@ -940,7 +961,7 @@ pub fn run_afcluster_dbscan_on_flat_msa(
     let dists = compute_pairwise_hamming_slab(&canon_msa, n_homologs, c_len);
     let eps_grid = build_dbscan_eps_grid(&dists, n_homologs);
 
-    let mut best_labels: Option<Vec<u32>> = None;
+    let mut best_labels: Option<Vec<Option<DbscanClusterLabel>>> = None;
     let mut best_n_clades = 0usize;
     let mut best_clustered = 0usize;
     let mut best_eps = 0.0f32;
@@ -968,14 +989,14 @@ pub fn run_afcluster_dbscan_on_flat_msa(
     let mut clade_min_canon = vec![usize::MAX; best_n_clades];
     let mut noise_members = Vec::new();
     for (canon_idx, &lbl) in labels.iter().enumerate() {
-        if lbl == u32::MAX {
-            noise_members.push(canon_to_orig[canon_idx] as u32);
-        } else {
-            let cid = lbl as usize;
+        if let Some(label) = lbl {
+            let cid = label.as_usize();
             clade_sizes[cid] += 1;
             if canon_idx < clade_min_canon[cid] {
                 clade_min_canon[cid] = canon_idx;
             }
+        } else {
+            noise_members.push(canon_to_orig[canon_idx] as u32);
         }
     }
     let mut clade_order: Vec<usize> = (0..best_n_clades).collect();
@@ -998,8 +1019,8 @@ pub fn run_afcluster_dbscan_on_flat_msa(
     let mut write_cursors = clade_offsets[..best_n_clades].to_vec();
     let mut clade_members = vec![0u32; running as usize];
     for (canon_idx, &lbl) in labels.iter().enumerate() {
-        if lbl != u32::MAX {
-            let rank = rank_of_cid[lbl as usize];
+        if let Some(label) = lbl {
+            let rank = rank_of_cid[label.as_usize()];
             let pos = write_cursors[rank] as usize;
             clade_members[pos] = canon_to_orig[canon_idx] as u32;
             write_cursors[rank] += 1;

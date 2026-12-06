@@ -66,7 +66,11 @@ pub const MAX_COLABFOLD_QUERY_RESIDUES: usize = 16_384;
 pub const MAX_COLABFOLD_CHAINS: usize = 32;
 
 /// Maximum number of polypeptide chains supported in fast pre-flight taxonomic/operon species pairing (`32`).
-pub const MAX_PAIRING_CHAINS: usize = 32;
+pub const MAX_PAIRING_CHAINS: usize = MAX_COLABFOLD_CHAINS;
+
+/// Canonical `UniRef` representative accession wrapper prefixes probed during FASTA header lookup
+/// and operon/species pairing normalization.
+pub(crate) const UNIREF_WRAPPER_PREFIXES: [&str; 3] = ["UniRef100_", "UniRef90_", "UniRef50_"];
 
 /// Hard ceiling on decoded MSA rows returned by a single filtered `ColabFold` synthesis call (`16,384`).
 pub const MAX_COLABFOLD_MSA_ROWS: u32 = 16_384;
@@ -716,50 +720,6 @@ impl SynthesizedMsaBundle {
         out.push(b'\n');
         self.member_slab.write_a3m_bytes_into(None, &mut out);
         out.push(b'\0');
-        out
-    }
-
-    /// Formats a 13-column `MMseqs2` / `ColabFold` (`pdb70.m8`) template summary table from the matched cluster hits,
-    /// using the default integer query ID (`INV-CIGAR-MMSEQS-BIJECTION-1`, `INV-COLABFOLD-TAR-NUL-1`).
-    #[must_use]
-    pub fn to_pdb70_m8_bytes(&self) -> Vec<u8> {
-        let q_id = self
-            .query_header
-            .trim()
-            .split_ascii_whitespace()
-            .next()
-            .and_then(|t| t.parse::<u32>().ok())
-            .unwrap_or(101);
-        self.to_pdb70_m8_bytes_for_query_id(q_id)
-    }
-
-    /// Formats a 13-column `MMseqs2` / `ColabFold` (`pdb70.m8`) template summary table using `normalized_q_id`
-    /// and exact 1D `matches_1d`, `mismatches_1d`, `gap_opens`, `aln_len`, and `cigar` (`INV-CIGAR-MMSEQS-BIJECTION-1`).
-    #[must_use]
-    pub fn to_pdb70_m8_bytes_for_query_id(&self, normalized_q_id: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.matched_clusters.len() * 96);
-        for hit in &self.matched_clusters {
-            if hit.aln_len == 0 || hit.cigar.is_empty() {
-                continue;
-            }
-            let fident = f64::from(hit.matches_1d) / f64::from(hit.aln_len);
-            let line = format!(
-                "{normalized_q_id}\tcluster_{}_seq_{}\t{fident:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}\t{}\n",
-                hit.cluster_id.get(),
-                hit.centroid_seq_id.get(),
-                hit.aln_len,
-                hit.mismatches_1d,
-                hit.gap_opens,
-                hit.query_span.start_1based(),
-                hit.query_span.end_1based(),
-                hit.centroid_span.start_1based(),
-                hit.centroid_span.end_1based(),
-                hit.e_value,
-                hit.bit_score.max(1.0),
-                hit.cigar,
-            );
-            out.extend_from_slice(line.as_bytes());
-        }
         out
     }
 }

@@ -178,9 +178,8 @@ pub fn sanitize_glued_sv_suffix(raw_hdr: &str) -> String {
     }
     let mut out = String::with_capacity(trimmed.len());
     out.push_str(id_tok);
-    for (idx, tok) in rest.split_whitespace().enumerate() {
+    for tok in rest.split_whitespace() {
         out.push(' ');
-        let _ = idx;
         if let Some(after_sv) = tok.strip_prefix("SV=") {
             let digits_end = after_sv
                 .bytes()
@@ -250,7 +249,7 @@ pub fn lookup_header_accession_seq_id(
     {
         return Some(sid);
     }
-    for prefix in ["UniRef100_", "UniRef90_", "UniRef50_"] {
+    for prefix in super::UNIREF_WRAPPER_PREFIXES {
         let candidate = format!("{prefix}{acc}");
         if let Some(sid) = meta.lookup_accession(&candidate) {
             return Some(sid);

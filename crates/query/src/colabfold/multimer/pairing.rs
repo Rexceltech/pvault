@@ -415,7 +415,7 @@ pub(super) fn extract_accession_serial(accession: &str) -> Option<AccessionSeria
         s = head;
     }
 
-    for wrapper in ["UniRef100_", "UniRef90_", "UniRef50_"] {
+    for wrapper in crate::colabfold::UNIREF_WRAPPER_PREFIXES {
         if let Some(rest) = strip_ascii_prefix_ignore_case(s, wrapper)
             && !rest.is_empty()
         {

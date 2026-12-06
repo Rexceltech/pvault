@@ -6,8 +6,7 @@ use crate::dsl::eval::sort::{RankedMultiKeySeqId, select_exact_tie_band_multi_en
 use crate::dsl::{
     ClusterCountSource, FieldPredicate, FilterClusterSortOrder, FilterDescriptionPolicy,
     FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
-    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
-    QueryExplainTargetMode,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_SORT_WINDOW, QueryExplainTargetMode,
 };
 use crate::reader::CentroidProfile;
 use crate::service::filter::{ClusterPageMaterializeOpts, MatchedClusterCount, RankedClusterKey};
@@ -15,6 +14,7 @@ use crate::service::{
     MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto, VaultService,
 };
 use bytes::Bytes;
+use pvault_core::predicates::PredicatePolarity;
 use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId, TaxId};
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -22,82 +22,8 @@ use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashMap};
 
 /// Pagination request for federated cluster-grouped `WHERE` filter queries (`INV-WHERE-CLUSTER-PROJECTION-2`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct FederatedClusterFilterPageRequest {
-    pub offset: u64,
-    pub limit: u16,
-    pub max_limit: u16,
-    pub sort: FilterClusterSortOrder,
-    pub description: FilterDescriptionPolicy,
-}
-
-impl FederatedClusterFilterPageRequest {
-    /// Constructs a federated cluster page request with interactive bounds (`limit <= MAX_FILTER_PAGE_LIMIT`).
-    #[inline]
-    #[must_use]
-    pub fn new(offset: u64, limit: u16, sort: FilterClusterSortOrder) -> Self {
-        Self {
-            offset,
-            limit: limit.min(MAX_FILTER_PAGE_LIMIT),
-            max_limit: MAX_FILTER_PAGE_LIMIT,
-            sort,
-            description: FilterDescriptionPolicy::IncludeDescription,
-        }
-    }
-
-    /// Constructs a bounded export cluster page request allowing up to `max_limit` rows in a single pass.
-    #[inline]
-    #[must_use]
-    pub fn new_bounded_export(
-        offset: u64,
-        limit: u16,
-        max_limit: u16,
-        sort: FilterClusterSortOrder,
-        description: FilterDescriptionPolicy,
-    ) -> Self {
-        Self {
-            offset,
-            limit: limit.min(max_limit),
-            max_limit,
-            sort,
-            description,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn effective_limit(self) -> u16 {
-        self.limit.min(self.max_limit)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn to_materialize_opts(self) -> ClusterPageMaterializeOpts {
-        ClusterPageMaterializeOpts {
-            offset: self.offset,
-            limit: self.limit,
-            max_limit: self.max_limit,
-            sort: self.sort,
-            description: self.description,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RewritePolarity {
-    Positive,
-    Negated,
-}
-
-impl RewritePolarity {
-    #[inline]
-    const fn flip(self) -> Self {
-        match self {
-            Self::Positive => Self::Negated,
-            Self::Negated => Self::Positive,
-        }
-    }
-}
+/// Alias for [`ClusterPageMaterializeOpts`] (unified single-vault and federated options carrier).
+pub type FederatedClusterFilterPageRequest = ClusterPageMaterializeOpts;
 
 #[inline]
 pub(crate) fn vault_supports_domain_arch<S: VaultStorage>(svc: &VaultService<S>) -> bool {
@@ -191,21 +117,22 @@ impl ExistentialK3Wrapper {
 
 fn rewrite_scoped_wrapper_for_unannotated_arch(
     inner: &FilterExpr,
-    polarity: RewritePolarity,
+    polarity: PredicatePolarity,
     wrapper: ExistentialK3Wrapper,
 ) -> FilterExpr {
     match polarity {
-        RewritePolarity::Positive => {
+        PredicatePolarity::Positive => {
             let l_inner =
-                rewrite_expr_for_unannotated_domain_arch(inner, RewritePolarity::Positive);
+                rewrite_expr_for_unannotated_domain_arch(inner, PredicatePolarity::Positive);
             if l_inner.is_empty() {
                 FilterExpr::Empty
             } else {
                 wrapper.wrap(l_inner)
             }
         }
-        RewritePolarity::Negated => {
-            let f_inner = rewrite_expr_for_unannotated_domain_arch(inner, RewritePolarity::Negated);
+        PredicatePolarity::Negated => {
+            let f_inner =
+                rewrite_expr_for_unannotated_domain_arch(inner, PredicatePolarity::Negated);
             if f_inner.is_all() {
                 FilterExpr::All
             } else if wrapper == ExistentialK3Wrapper::ClustersOf && f_inner.is_empty() {
@@ -222,34 +149,36 @@ fn rewrite_scoped_wrapper_for_unannotated_arch(
 /// Morgan's laws so `NOT (arch = X)` evaluates to `Empty` rather than `All`.
 pub(crate) fn rewrite_expr_for_unannotated_domain_arch(
     expr: &FilterExpr,
-    polarity: RewritePolarity,
+    polarity: PredicatePolarity,
 ) -> FilterExpr {
     match expr {
         FilterExpr::Pred(FieldPredicate::DomainArch(_)) => FilterExpr::Empty,
         FilterExpr::All => match polarity {
-            RewritePolarity::Positive => FilterExpr::All,
-            RewritePolarity::Negated => FilterExpr::Empty,
+            PredicatePolarity::Positive => FilterExpr::All,
+            PredicatePolarity::Negated => FilterExpr::Empty,
         },
         FilterExpr::Empty => match polarity {
-            RewritePolarity::Positive => FilterExpr::Empty,
-            RewritePolarity::Negated => FilterExpr::All,
+            PredicatePolarity::Positive => FilterExpr::Empty,
+            PredicatePolarity::Negated => FilterExpr::All,
         },
         FilterExpr::Pred(_)
         | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Bitmap(_) => match polarity {
-            RewritePolarity::Positive => expr.clone(),
-            RewritePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
+            PredicatePolarity::Positive => expr.clone(),
+            PredicatePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
         },
-        FilterExpr::Not(inner) => rewrite_expr_for_unannotated_domain_arch(inner, polarity.flip()),
+        FilterExpr::Not(inner) => {
+            rewrite_expr_for_unannotated_domain_arch(inner, polarity.invert())
+        }
         FilterExpr::And(children) => {
             let rewritten = children
                 .iter()
                 .map(|c| rewrite_expr_for_unannotated_domain_arch(c, polarity))
                 .collect();
             match polarity {
-                RewritePolarity::Positive => combine_and(rewritten),
-                RewritePolarity::Negated => combine_or(rewritten),
+                PredicatePolarity::Positive => combine_and(rewritten),
+                PredicatePolarity::Negated => combine_or(rewritten),
             }
         }
         FilterExpr::Or(children) => {
@@ -258,8 +187,8 @@ pub(crate) fn rewrite_expr_for_unannotated_domain_arch(
                 .map(|c| rewrite_expr_for_unannotated_domain_arch(c, polarity))
                 .collect();
             match polarity {
-                RewritePolarity::Positive => combine_or(rewritten),
-                RewritePolarity::Negated => combine_and(rewritten),
+                PredicatePolarity::Positive => combine_or(rewritten),
+                PredicatePolarity::Negated => combine_and(rewritten),
             }
         }
         FilterExpr::ClustersOf(inner) => rewrite_scoped_wrapper_for_unannotated_arch(
@@ -306,7 +235,7 @@ fn prepare_federated_vault_exprs<S: VaultStorage>(
                     float_precision,
                 );
                 let opt_expr = crate::dsl::optimize_filter_expr_with_config(expr, opt_cfg).expr;
-                rewrite_expr_for_unannotated_domain_arch(&opt_expr, RewritePolarity::Positive)
+                rewrite_expr_for_unannotated_domain_arch(&opt_expr, PredicatePolarity::Positive)
             }
         })
         .collect();
@@ -399,7 +328,8 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage, N: AsRef<str> + S
 }
 
 /// Builds a federated `EXPLAIN` query plan across one or more named `.pvault` services (`INV-EXPLAIN-ZERO-SCAN`).
-pub fn federated_explain_filter_metadata<S: VaultStorage, N: AsRef<str> + Sync>(
+#[cfg(test)]
+pub(crate) fn federated_explain_filter_metadata<S: VaultStorage, N: AsRef<str> + Sync>(
     services: &[(N, VaultService<S>)],
     target_label: Option<&str>,
     spec: &MetadataFilterSpec,
@@ -632,8 +562,8 @@ fn filter_single_vault_clusters_with_summary<S: VaultStorage>(
             &spec.expr,
             spec.float_precision(),
         )?;
-    let (mut clusters, exact_cnt_opt) = svc
-        .materialize_filtered_cluster_page_with_opts(&bitmap, cluster_page.to_materialize_opts());
+    let (mut clusters, exact_cnt_opt) =
+        svc.materialize_filtered_cluster_page_with_opts(&bitmap, cluster_page);
     let effective_source =
         exact_cnt_opt.map_or(cluster_count_source, ClusterCountSource::Precomputed);
     let mut report = svc.build_filter_report_from_bitmap_with_cluster_count(
@@ -868,10 +798,7 @@ pub fn federated_materialize_cluster_page_from_bitmaps<S: VaultStorage>(
     if eval.per_vault.len() == 1 {
         let (vname, svc, report) = &eval.per_vault[0];
         let mut clusters = svc
-            .materialize_filtered_cluster_page_with_opts(
-                &report.bitmap,
-                cluster_page.to_materialize_opts(),
-            )
+            .materialize_filtered_cluster_page_with_opts(&report.bitmap, cluster_page)
             .0;
         for c in &mut clusters {
             c.vault = Some(vname.clone());
@@ -1046,10 +973,8 @@ pub fn federated_materialize_filtered_cluster_page<S: VaultStorage, N: AsRef<str
         }
         let vname_str = vname.as_ref();
         let bitmap = svc.evaluate_filter_expr_with_precision(&spec.expr, spec.float_precision())?;
-        let (mut clusters, _) = svc.materialize_filtered_cluster_page_with_opts(
-            &bitmap,
-            cluster_page.to_materialize_opts(),
-        );
+        let (mut clusters, _) =
+            svc.materialize_filtered_cluster_page_with_opts(&bitmap, cluster_page);
         for c in &mut clusters {
             c.vault = Some(vname_str.to_owned());
         }

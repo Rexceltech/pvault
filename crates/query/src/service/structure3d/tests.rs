@@ -1547,8 +1547,8 @@ fn assert_joined_chimeric_constellations_and_linear_isolation(
         .expect("export_sequence_pdb");
     assert!(pdb_export.contains("ATOM"));
 
-    // Constellation search parity across bare `WHERE triad = ...`, `measure_3d_constellation_batch`,
-    // and `WHERE chain(triad = ...)` on the chimeric 2RH1_A chain!
+    // Constellation search parity across bare `WHERE triad = ...` and `WHERE chain(triad = ...)`
+    // on the chimeric 2RH1_A chain!
     let expr_bare =
         crate::dsl::FilterExpr::parse("triad = '113D-293N:14.0..17.0'").expect("parse bare triad");
     let bm_bare = svc_wwpdb
@@ -1563,12 +1563,6 @@ fn assert_joined_chimeric_constellations_and_linear_isolation(
         .evaluate_filter_expr(&expr_chain)
         .expect("eval chain triad");
     assert!(bm_chain.contains(0));
-
-    let batch_ok = svc_wwpdb
-        .measure_3d_constellation_batch("113D-293N:14.0..17.0", None, 10)
-        .expect("batch triad");
-    assert_eq!(batch_ok.dto.hits.len(), 1);
-    assert_eq!(batch_ok.dto.hits[0].seq_id, 0);
 
     // Excised ICL3 245-anchored constellation MUST NOT match!
     let expr_gap =

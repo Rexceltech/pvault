@@ -2,12 +2,12 @@
 
 use super::super::VaultService;
 use super::template_resolver::{
-    PdbTemplateId, SeqHashProbePolicy, UniqueSeqCandidateBuffer,
-    extend_buf_with_seq_hash_candidates,
+    PdbTemplateId, SeqHashProbePolicy, UniqueSeqCandidateBuffer, UniqueSeqKey,
+    extend_buf_with_seq_hash_candidates, render_multichain_mmcif_with_metadata,
 };
 use super::{
     ChainStructuralHitCsr, ChainTemplateArtifacts, MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN,
-    MAX_COLABFOLD_M8_HITS_PER_CHAIN, MAX_DIRECT_MEMBER_TEMPLATE_PROBES,
+    MAX_COLABFOLD_M8_HITS_PER_CHAIN, MAX_DIRECT_MEMBER_TEMPLATE_PROBES, RenderedCifEntry,
 };
 use crate::colabfold::{
     ColabFoldChainPlan, ColabFoldTemplateMode, ParsedFastaChain, SynthesizedMsaBundle,
@@ -23,10 +23,7 @@ use crate::reader::search_3di::{
     resolve_canonical_3di_protein_key_from_parts,
 };
 use core::fmt::Write as _;
-use pvault_3d::export::{
-    ExportTempFactorTrack, MmcifChainSliceSpec, MmcifTemplateMetadata,
-    format_multichain_mmcif_template_with_metadata,
-};
+use pvault_3d::export::{ExportTempFactorTrack, MmcifChainSliceSpec};
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::types::{
     ExperimentalResolution, P3dChainId, Residue, SeqHash64, StructureReleaseDate, StructureSource,
@@ -40,6 +37,15 @@ use pvault_storage::p3d::{
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+
+/// Visit outcome returned by `.p3djoin` cluster-chain callbacks.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum P3dJoinChainVisit {
+    Skip,
+    Added,
+    ReachedLimit,
+}
 
 /// Primary direct `.p3d` candidate buffer budget (distinct `(seq_hash64, span_len)` slots)
 /// before evaluating Kabsch-verified 1D+3Di alignments (`INV-TEMPLATE-P3DJOIN-CLUSTER-PROBE-3`).
@@ -473,12 +479,7 @@ impl TemplateDedupState {
     }
 
     fn hit_template_id(hit: &P3dStructuralSearchHitDto) -> String {
-        let raw_id_src = if hit.accession.is_empty() {
-            hit.secondary_accession.as_deref().unwrap_or("")
-        } else {
-            hit.accession.as_str()
-        };
-        normalize_colabfold_template_id(raw_id_src, hit.chain_id)
+        normalize_colabfold_template_id(hit_raw_accession_source(hit), hit.chain_id)
     }
 
     /// Attempts to admit `hit` into `self.primary`, deferring redundant copies to `self.overflow`.
@@ -855,7 +856,7 @@ pub(super) fn extend_verified_header_accession_candidates(
     }
     let min_aligned = (query_residues.len() / 5).max(1);
     let query_counts = count_residue_multiset(query_residues);
-    let mut verdicts: std::collections::HashMap<(u64, u16), bool> =
+    let mut verdicts: std::collections::HashMap<UniqueSeqKey, bool> =
         std::collections::HashMap::new();
     let mut distinct_checked = 0usize;
 
@@ -873,7 +874,7 @@ pub(super) fn extend_verified_header_accession_candidates(
         if usize::from(entry.span_len) < min_aligned {
             continue;
         }
-        let key = (entry.seq_hash64, entry.span_len);
+        let key = UniqueSeqKey::from_chain_entry(entry);
         if buf.contains_seq_key(key) {
             buf.push(cid);
             continue;
@@ -912,7 +913,7 @@ impl<S: VaultStorage> VaultService<S> {
         template_mode: ColabFoldTemplateMode,
     ) -> ChainTemplateArtifacts {
         let mut pdb70_m8 = Vec::new();
-        let mut template_cifs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut template_cifs: Vec<RenderedCifEntry> = Vec::new();
         if template_mode == ColabFoldTemplateMode::Disabled {
             return ChainTemplateArtifacts {
                 pdb70_m8,
@@ -1119,16 +1120,14 @@ impl<S: VaultStorage> VaultService<S> {
         buf.finalize(max_direct_candidates)
     }
 
-    /// Probes matched `.pvault` clusters against the attached `.p3djoin` v10 index
-    /// (`clusters_with_3d` `RoaringBitmap` + zero-AFDB `cluster_pdb_entries` CSR) to surface
-    /// experimental PDB templates hosted inside non-centroid cluster members without scanning
-    /// AFDB entries (`INV-TEMPLATE-P3DJOIN-CLUSTER-PROBE-3`).
-    fn extend_p3djoin_cluster_template_candidates(
+    /// Shared `.p3djoin` cluster-chain visitor driving both direct candidate probing and Pass-2
+    /// PSSM harvesting (`INV-TEMPLATE-P3DJOIN-CLUSTER-PROBE-3`).
+    fn for_each_p3djoin_cluster_chain(
         &self,
         bundle: &SynthesizedMsaBundle,
         source_filter: P3dSourceFilter,
-        max_direct_candidates: usize,
-        buf: &mut UniqueSeqCandidateBuffer<'_>,
+        max_clusters: usize,
+        mut on_chain: impl FnMut(P3dChainId) -> P3dJoinChainVisit,
     ) {
         let Some(join_idx) = self.p3d_join_bitmaps() else {
             return;
@@ -1137,31 +1136,25 @@ impl<S: VaultStorage> VaultService<S> {
             && join_idx.cluster_pdb_index().is_some();
         let view = self.reader.index_view();
 
-        for c_hit in bundle
-            .matched_clusters
-            .iter()
-            .take(MAX_P3DJOIN_CLUSTER_PROBES)
-        {
-            if buf.primary_len() >= max_direct_candidates {
-                break;
-            }
+        'clusters: for c_hit in bundle.matched_clusters.iter().take(max_clusters) {
             if !join_idx.clusters_with_3d.contains(c_hit.cluster_id.get()) {
                 continue;
             }
             let mut added = 0usize;
             if use_cluster_pdb_csr {
                 for entry in join_idx.cluster_pdb_entries(c_hit.cluster_id) {
-                    if let Some(cid) = P3dChainId::new(entry.chain_id) {
-                        let before = buf.primary_len();
-                        buf.push(cid);
-                        if buf.primary_len() > before {
+                    let Some(cid) = P3dChainId::new(entry.chain_id) else {
+                        continue;
+                    };
+                    match on_chain(cid) {
+                        P3dJoinChainVisit::Skip => {}
+                        P3dJoinChainVisit::Added => {
                             added += 1;
-                            if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
-                                || buf.primary_len() >= max_direct_candidates
-                            {
+                            if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER {
                                 break;
                             }
                         }
+                        P3dJoinChainVisit::ReachedLimit => break 'clusters,
                     }
                 }
             } else {
@@ -1174,19 +1167,52 @@ impl<S: VaultStorage> VaultService<S> {
                     if entry.pvault_seq_id >= range.end {
                         break;
                     }
-                    let before = buf.primary_len();
-                    buf.push(entry.chain_id);
-                    if buf.primary_len() > before {
-                        added += 1;
-                        if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
-                            || buf.primary_len() >= max_direct_candidates
-                        {
-                            break;
+                    match on_chain(entry.chain_id) {
+                        P3dJoinChainVisit::Skip => {}
+                        P3dJoinChainVisit::Added => {
+                            added += 1;
+                            if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER {
+                                break;
+                            }
                         }
+                        P3dJoinChainVisit::ReachedLimit => break 'clusters,
                     }
                 }
             }
         }
+    }
+
+    /// Probes matched `.pvault` clusters against the attached `.p3djoin` v10 index
+    /// (`clusters_with_3d` `RoaringBitmap` + zero-AFDB `cluster_pdb_entries` CSR) to surface
+    /// experimental PDB templates hosted inside non-centroid cluster members without scanning
+    /// AFDB entries (`INV-TEMPLATE-P3DJOIN-CLUSTER-PROBE-3`).
+    fn extend_p3djoin_cluster_template_candidates(
+        &self,
+        bundle: &SynthesizedMsaBundle,
+        source_filter: P3dSourceFilter,
+        max_direct_candidates: usize,
+        buf: &mut UniqueSeqCandidateBuffer<'_>,
+    ) {
+        if buf.primary_len() >= max_direct_candidates {
+            return;
+        }
+        self.for_each_p3djoin_cluster_chain(
+            bundle,
+            source_filter,
+            MAX_P3DJOIN_CLUSTER_PROBES,
+            |cid| {
+                let before = buf.primary_len();
+                buf.push(cid);
+                let after = buf.primary_len();
+                if after >= max_direct_candidates {
+                    P3dJoinChainVisit::ReachedLimit
+                } else if after > before {
+                    P3dJoinChainVisit::Added
+                } else {
+                    P3dJoinChainVisit::Skip
+                }
+            },
+        );
     }
 
     fn count_distinct_candidate_proteins(
@@ -1381,63 +1407,25 @@ impl<S: VaultStorage> VaultService<S> {
         bundle: &SynthesizedMsaBundle,
         source_filter: P3dSourceFilter,
     ) -> Vec<P3dChainId> {
-        let Some(join_idx) = self.p3d_join_bitmaps() else {
-            return Vec::new();
-        };
-        let use_cluster_pdb_csr = source_filter == P3dSourceFilter::ExperimentalOnly
-            && join_idx.cluster_pdb_index().is_some();
-        let view = self.reader.index_view();
         let mut out = Vec::with_capacity(256);
         let mut seen: HashSet<u32> = HashSet::with_capacity(256);
-
-        for c_hit in bundle
-            .matched_clusters
-            .iter()
-            .take(MAX_PSSM_P3DJOIN_CLUSTER_HARVEST)
-        {
-            if out.len() >= MAX_PSSM_P3DJOIN_HARVEST_CIDS {
-                break;
-            }
-            if !join_idx.clusters_with_3d.contains(c_hit.cluster_id.get()) {
-                continue;
-            }
-            let mut added = 0usize;
-            if use_cluster_pdb_csr {
-                for entry in join_idx.cluster_pdb_entries(c_hit.cluster_id) {
-                    if let Some(cid) = P3dChainId::new(entry.chain_id)
-                        && seen.insert(cid.get())
-                    {
-                        out.push(cid);
-                        added += 1;
-                        if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
-                            || out.len() >= MAX_PSSM_P3DJOIN_HARVEST_CIDS
-                        {
-                            break;
-                        }
+        self.for_each_p3djoin_cluster_chain(
+            bundle,
+            source_filter,
+            MAX_PSSM_P3DJOIN_CLUSTER_HARVEST,
+            |cid| {
+                if seen.insert(cid.get()) {
+                    out.push(cid);
+                    if out.len() >= MAX_PSSM_P3DJOIN_HARVEST_CIDS {
+                        P3dJoinChainVisit::ReachedLimit
+                    } else {
+                        P3dJoinChainVisit::Added
                     }
+                } else {
+                    P3dJoinChainVisit::Skip
                 }
-            } else {
-                let range = view.cluster_seq_id_range(c_hit.cluster_id);
-                let start_pos = join_idx.seq_to_chain.partition_point_seq_id(range.start);
-                for offset in 0..MAX_SEQ_TO_CHAIN_SCAN_PER_CLUSTER {
-                    let Some(entry) = join_idx.seq_to_chain.entry_at(start_pos + offset) else {
-                        break;
-                    };
-                    if entry.pvault_seq_id >= range.end {
-                        break;
-                    }
-                    if seen.insert(entry.chain_id.get()) {
-                        out.push(entry.chain_id);
-                        added += 1;
-                        if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
-                            || out.len() >= MAX_PSSM_P3DJOIN_HARVEST_CIDS
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+            },
+        );
         out
     }
 
@@ -2157,11 +2145,11 @@ pub fn boost_shared_quaternary_template_hits(per_chain_hits: &mut ChainStructura
 }
 
 /// Coalesces `.cif` chain entries sharing a `template_id` across query chains into a single
-/// multi-chain `<template_id>.cif` via [`format_multichain_mmcif_template_with_metadata`]
+/// multi-chain `<template_id>.cif` via [`render_multichain_mmcif_with_metadata`]
 /// (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`, `INV-CF-TEMPLATE-DATE-PARITY-4`).
 pub(super) fn coalesce_pending_cif_slices(
     slices: &[PendingMmcifChainSlice],
-) -> Vec<(String, Vec<u8>)> {
+) -> Vec<RenderedCifEntry> {
     let mut ordered_template_ids: Vec<&str> = Vec::new();
     for s in slices {
         if !ordered_template_ids.contains(&s.template_id.as_str()) {
@@ -2208,19 +2196,16 @@ pub(super) fn coalesce_pending_cif_slices(
             continue;
         }
         chain_specs.sort_by(|a, b| a.chain_id.cmp(b.chain_id));
-        let date_bytes = earliest_release_date.map(StructureReleaseDate::format_iso_bytes);
-        let revision_date = date_bytes
-            .as_ref()
-            .and_then(|b| core::str::from_utf8(b).ok());
-        if let Ok(cif_str) = format_multichain_mmcif_template_with_metadata(
+        if let Ok(cif_str) = render_multichain_mmcif_with_metadata(
             tid,
             &chain_specs,
-            MmcifTemplateMetadata {
-                resolution: best_resolution,
-                revision_date,
-            },
+            best_resolution,
+            earliest_release_date,
         ) {
-            out.push((format!("{tid}.cif"), cif_str.into_bytes()));
+            out.push(RenderedCifEntry {
+                filename: format!("{tid}.cif"),
+                bytes: cif_str.into_bytes(),
+            });
         }
     }
     out

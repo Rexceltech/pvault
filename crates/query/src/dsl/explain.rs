@@ -250,6 +250,7 @@ pub struct QueryExplainPlanDto {
 }
 
 /// Builds a read-only [`QueryExplainPlanDto`] for `spec` on `svc` (`INV-EXPLAIN-ZERO-SCAN`).
+#[cfg(test)]
 pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     svc: &E,
     vault_label: Option<&str>,

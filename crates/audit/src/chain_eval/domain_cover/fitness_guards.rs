@@ -910,8 +910,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .residue_map
             .local_to_construct1(0)
             .filter(|&p| p.get() > 1);
-        let first_aligned_c = eval.envelope.anchored_centroid_span.map(|(fc, _)| fc);
-        let last_aligned_c = eval.envelope.anchored_centroid_span.map(|(_, lc)| lc);
+        let first_aligned_c = eval
+            .envelope
+            .anchored_centroid_span
+            .map(pvault_core::types::CentroidColSpan0::start_usize);
+        let last_aligned_c = eval
+            .envelope
+            .anchored_centroid_span
+            .map(|span| span.end_usize() - 1);
         let centroid_len = args.centroid_res.len();
         let exempt_bounds = compute_centroid_cleaved_exempt_bounds(
             args.centroid_res,

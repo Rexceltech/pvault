@@ -15,16 +15,18 @@
 //!   outgoing simplexes, `w_s > 0.0` gating),
 //! - Exact 20-AA `cs219.lib` prototype state mapping.
 
+use core::num::NonZeroU16;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::math::is_finite_xyz;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS};
+use pvault_core::hash::Fnv1a64;
 use pvault_core::types::{Residue, SecondaryStructure};
 use std::collections::HashSet;
 
 /// Number of canonical amino acids in alphabetical `A..Y` order (`Residue::ALL[0..20]`),
 /// which matches `HHsearch 1.5` `.hhm` column order identically (`0` permutation).
-pub(super) const CANONICAL_AA_COUNT: usize = 20;
+pub(super) const CANONICAL_AA_COUNT: usize = pvault_core::simd::EKEBERG_CANONICAL_AA_BOUND as usize;
 
 /// Sentinel in `FlatProjectedMsa::match_matrix` for ambiguous/non-canonical match residue (`B/Z/J/X`).
 pub(super) const MATCH_CODE_AMBIGUOUS: u8 = 20;
@@ -102,9 +104,8 @@ pub(super) const fn ascii_to_match_code(b: u8) -> u8 {
 #[inline]
 #[must_use]
 pub(super) const fn canonical_idx_to_ascii_upper(idx: usize) -> u8 {
-    const TABLE: [u8; CANONICAL_AA_COUNT] = *b"ACDEFGHIKLMNPQRSTVWY";
     if idx < CANONICAL_AA_COUNT {
-        TABLE[idx]
+        Residue::ALL[idx].to_ascii_upper()
     } else {
         b'X'
     }
@@ -211,6 +212,42 @@ impl TemplateDsspTrack {
     }
 }
 
+/// Niche-optimized inclusive 0-based non-gap match-column span `[first, last]`
+/// (`size_of::<Option<MatchColSpan>>() == 4`, eliminating `(u16::MAX, 0)` all-gap sentinels).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct MatchColSpan {
+    first_plus_one: NonZeroU16,
+    last: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MatchColSpan>>() == 4);
+
+impl MatchColSpan {
+    #[inline]
+    fn from_inclusive(first: usize, last: usize) -> Option<Self> {
+        if first > last {
+            return None;
+        }
+        let first_u16 = u16::try_from(first).ok()?;
+        let first_plus_one = first_u16.checked_add(1).and_then(NonZeroU16::new)?;
+        let last_u16 = u16::try_from(last).ok()?;
+        Some(Self {
+            first_plus_one,
+            last: last_u16,
+        })
+    }
+
+    #[inline]
+    const fn first_usize(self) -> usize {
+        (self.first_plus_one.get() - 1) as usize
+    }
+
+    #[inline]
+    const fn last_usize(self) -> usize {
+        self.last as usize
+    }
+}
+
 /// Flat 1D contiguous projected MSA container (`M <= 65` rows x `L` match columns, zero jagged
 /// `Vec<Vec<T>>`) holding both numerical match/insertion matrices and CSR-packed A3M homolog rows.
 #[derive(Clone, Debug)]
@@ -225,8 +262,8 @@ pub(super) struct FlatProjectedMsa {
     pub(super) ins_counts: Vec<u16>,
     /// Per-row leading insertion count preceding column `0` (`len == num_rows`).
     pub(super) leading_ins_counts: Vec<u16>,
-    /// Per-row `(first_non_gap_col, last_non_gap_col)` inclusive bounds (`(u16::MAX, 0)` if all-gap).
-    pub(super) row_spans: Vec<(u16, u16)>,
+    /// Per-row inclusive `[first_non_gap_col, last_non_gap_col]` bounds (`None` if all-gap).
+    pub(super) row_spans: Vec<Option<MatchColSpan>>,
     /// CSR offsets (`len == homolog_count + 1`) into `a3m_headers_buf` for homolog rows `1..num_rows`.
     pub(super) a3m_headers_offsets: Vec<u32>,
     pub(super) a3m_headers_buf: Vec<u8>,
@@ -235,16 +272,6 @@ pub(super) struct FlatProjectedMsa {
     pub(super) a3m_seqs_buf: Vec<u8>,
     /// FNV-1a hashes of already-admitted homolog A3M rows for exact-row deduplication.
     seen_row_hashes: HashSet<u64>,
-}
-
-#[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 impl FlatProjectedMsa {
@@ -256,21 +283,21 @@ impl FlatProjectedMsa {
         pvault_core::simd::extend_residues_ascii_upper(&mut master_seq, master_residues);
         let cap_rows = max_homologs.saturating_add(1);
         let mut match_matrix = Vec::with_capacity(cap_rows.saturating_mul(len));
-        let mut first_non_gap = u16::MAX;
-        let mut last_non_gap = 0u16;
+        let mut first_non_gap: Option<usize> = None;
+        let mut last_non_gap: Option<usize> = None;
         for (col, &b) in master_seq.iter().enumerate() {
             let code = ascii_to_match_code(b);
             match_matrix.push(code);
             if code != MATCH_CODE_GAP {
-                let col_u16 = u16::try_from(col).unwrap_or(u16::MAX);
-                if first_non_gap == u16::MAX {
-                    first_non_gap = col_u16;
-                }
-                last_non_gap = col_u16;
+                first_non_gap.get_or_insert(col);
+                last_non_gap = Some(col);
             }
         }
+        let master_span = first_non_gap
+            .zip(last_non_gap)
+            .and_then(|(first, last)| MatchColSpan::from_inclusive(first, last));
         let mut seen_row_hashes = HashSet::with_capacity(cap_rows);
-        seen_row_hashes.insert(fnv1a_64(&master_seq));
+        seen_row_hashes.insert(Fnv1a64::hash_bytes(&master_seq));
         let mut a3m_headers_offsets = Vec::with_capacity(cap_rows);
         a3m_headers_offsets.push(0);
         let mut a3m_seqs_offsets = Vec::with_capacity(cap_rows);
@@ -282,7 +309,7 @@ impl FlatProjectedMsa {
             match_matrix,
             ins_counts: vec![0u16; len],
             leading_ins_counts: vec![0u16; 1],
-            row_spans: vec![(first_non_gap, last_non_gap)],
+            row_spans: vec![master_span],
             a3m_headers_offsets,
             a3m_headers_buf: Vec::new(),
             a3m_seqs_offsets,
@@ -326,7 +353,7 @@ impl FlatProjectedMsa {
         if len == 0 || a3m_seq.is_empty() {
             return false;
         }
-        let hash = fnv1a_64(a3m_seq);
+        let hash = Fnv1a64::hash_bytes(a3m_seq);
         if self.seen_row_hashes.contains(&hash) {
             if a3m_seq == self.master_seq.as_slice() {
                 return false;
@@ -345,8 +372,8 @@ impl FlatProjectedMsa {
         self.ins_counts.resize(row_start + len, 0u16);
         let mut leading_ins = 0u16;
         let mut col = 0usize;
-        let mut first_non_gap = u16::MAX;
-        let mut last_non_gap = 0u16;
+        let mut first_non_gap: Option<usize> = None;
+        let mut last_non_gap: Option<usize> = None;
 
         let mut normalized_a3m = Vec::with_capacity(a3m_seq.len().max(len));
         for &b in a3m_seq {
@@ -369,11 +396,8 @@ impl FlatProjectedMsa {
                 let code = ascii_to_match_code(up);
                 self.match_matrix[row_start + col] = code;
                 if code != MATCH_CODE_GAP {
-                    let col_u16 = u16::try_from(col).unwrap_or(u16::MAX);
-                    if first_non_gap == u16::MAX {
-                        first_non_gap = col_u16;
-                    }
-                    last_non_gap = col_u16;
+                    first_non_gap.get_or_insert(col);
+                    last_non_gap = Some(col);
                 }
                 normalized_a3m.push(up);
                 col += 1;
@@ -384,8 +408,11 @@ impl FlatProjectedMsa {
             col += 1;
         }
 
+        let row_span = first_non_gap
+            .zip(last_non_gap)
+            .and_then(|(first, last)| MatchColSpan::from_inclusive(first, last));
         self.leading_ins_counts.push(leading_ins);
-        self.row_spans.push((first_non_gap, last_non_gap));
+        self.row_spans.push(row_span);
         self.num_rows += 1;
         self.seen_row_hashes.insert(hash);
 
@@ -743,12 +770,11 @@ fn accumulate_column_transitions(
             // Strictly gate transition & indel occupancy counters on w_s > 0.0 (`INV-CF-PDB70-SCIENTIFIC-4`).
             continue;
         }
-        let (first_ng, last_ng) = msa.row_spans[row];
-        if first_ng == u16::MAX {
+        let Some(span) = msa.row_spans[row] else {
             continue;
-        }
-        let first_idx = usize::from(first_ng);
-        let last_idx = usize::from(last_ng);
+        };
+        let first_idx = span.first_usize();
+        let last_idx = span.last_usize();
         if col < first_idx || col > last_idx {
             continue;
         }
@@ -786,15 +812,14 @@ fn accumulate_column_transitions(
             }
         } else if col > first_idx && col < last_idx {
             // Internal Delete state at `col`: transitions directly to D->M or D->D (Plan-7 D->I folding).
+            // `col < last_idx <= len - 1` guarantees `col + 1 < len`.
             acc.w_del += w;
             acc.del_rows = acc.del_rows.saturating_add(1);
-            if !is_last && col < last_idx {
-                let next_is_match = msa.match_matrix[base + col + 1] != MATCH_CODE_GAP;
-                if next_is_match {
-                    acc.c_dm += w;
-                } else {
-                    acc.c_dd += w;
-                }
+            let next_is_match = msa.match_matrix[base + col + 1] != MATCH_CODE_GAP;
+            if next_is_match {
+                acc.c_dm += w;
+            } else {
+                acc.c_dd += w;
             }
         }
     }

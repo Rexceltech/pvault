@@ -123,15 +123,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let p3d = self.structure_vault.as_ref()?;
         if self.p3d_join_policy == P3dJoinLoadPolicy::PrebuiltSidecarOnly {
-            let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
-            let sidecar_path = self
-                .reader
-                .storage()
-                .local_index_path()
-                .map(p3djoin_companion_path)?;
-            let cached = try_load_p3djoin_sidecar(&sidecar_path, &stamp)?;
-            let _ = self.p3d_join_cache.set(cached);
-            return self.p3d_join_cache.get();
+            return self.prebuilt_p3d_join_bitmaps();
         }
         Some(self.p3d_join_cache.get_or_init(|| {
             let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);

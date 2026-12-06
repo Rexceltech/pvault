@@ -974,16 +974,42 @@ fn collect_non_sentinel_hist_for_spec(
     }
 }
 
+/// Closed 5-variant subset of [`OverflowSortSpec`] eligible for the ascending tail-sentinel
+/// SIMD `TopKHist256` fast path (excluding `Charge`, `CysPct`, and `ProPct` at the type level).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TailBaseHistSpec {
+    Cys,
+    LongestIdr,
+    A280,
+    TmHelices,
+    CoiledCoils,
+}
+
+impl TailBaseHistSpec {
+    #[inline]
+    const fn from_overflow_spec(spec: OverflowSortSpec) -> Option<Self> {
+        match spec {
+            OverflowSortSpec::Cys => Some(Self::Cys),
+            OverflowSortSpec::LongestIdr => Some(Self::LongestIdr),
+            OverflowSortSpec::A280 => Some(Self::A280),
+            OverflowSortSpec::TmHelices => Some(Self::TmHelices),
+            OverflowSortSpec::CoiledCoils => Some(Self::CoiledCoils),
+            OverflowSortSpec::Charge | OverflowSortSpec::CysPct | OverflowSortSpec::ProPct => None,
+        }
+    }
+}
+
 fn collect_base_hist_for_tail_asc(
     soa: &SoaBiophysView<'_>,
     bitmap: &RoaringBitmap,
-    spec: OverflowSortSpec,
+    spec: TailBaseHistSpec,
     dir: SortDirection,
     bounds: SortDomainBounds,
     k: usize,
 ) -> TopKHist256 {
     match spec {
-        OverflowSortSpec::Cys => collect_planar_biophys_u8_hist(
+        TailBaseHistSpec::Cys => collect_planar_biophys_u8_hist(
             soa,
             bitmap,
             BiophysicsColumnId::CysCount,
@@ -991,7 +1017,7 @@ fn collect_base_hist_for_tail_asc(
             bounds,
             k,
         ),
-        OverflowSortSpec::LongestIdr => collect_planar_biophys_u8_hist(
+        TailBaseHistSpec::LongestIdr => collect_planar_biophys_u8_hist(
             soa,
             bitmap,
             BiophysicsColumnId::LongestIdr,
@@ -999,7 +1025,7 @@ fn collect_base_hist_for_tail_asc(
             bounds,
             k,
         ),
-        OverflowSortSpec::A280 => collect_planar_biophys_u8_hist(
+        TailBaseHistSpec::A280 => collect_planar_biophys_u8_hist(
             soa,
             bitmap,
             BiophysicsColumnId::Uv280Extinction,
@@ -1007,18 +1033,15 @@ fn collect_base_hist_for_tail_asc(
             bounds,
             k,
         ),
-        OverflowSortSpec::TmHelices => collect_topology_component_u8_hist(
+        TailBaseHistSpec::TmHelices => collect_topology_component_u8_hist(
             soa,
             bitmap,
             TopologyField::TransmembraneHelices,
             dir,
             k,
         ),
-        OverflowSortSpec::CoiledCoils => {
+        TailBaseHistSpec::CoiledCoils => {
             collect_topology_component_u8_hist(soa, bitmap, TopologyField::CoiledCoils, dir, k)
-        }
-        OverflowSortSpec::Charge | OverflowSortSpec::CysPct | OverflowSortSpec::ProPct => {
-            unreachable!("Charge / CysPct / ProPct never enter collect_base_hist_for_tail_asc")
         }
     }
 }
@@ -1080,7 +1103,10 @@ pub(super) fn collect_pvovf1_overflow_selector(
     }
 
     // Tail-Asc path: run untouched SIMD TopKHist256 fast path first (`0%` overhead when non-saturated).
-    let hist = collect_base_hist_for_tail_asc(soa, bitmap, spec, dir, bounds, k);
+    let Some(tail_spec) = TailBaseHistSpec::from_overflow_spec(spec) else {
+        return sel;
+    };
+    let hist = collect_base_hist_for_tail_asc(soa, bitmap, tail_spec, dir, bounds, k);
     let sentinel_b = spec.tail_sentinel_bucket(dir).unwrap_or(u8::MAX);
     let may_contain_sentinel = hist.cutoff_bucket() >= sentinel_b;
     let base_ranked = hist.into_ranked_page(0, k);

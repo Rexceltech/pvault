@@ -1,14 +1,10 @@
-//! Coupled Two-Stage 3D Structural Constellation Filtering & Batch Witness Evaluation (`pvault_query::service::structure3d::constellation`).
+//! Coupled Two-Stage 3D Structural Constellation Filtering (`pvault_query::service::structure3d::constellation`).
 
-use super::super::dto::{ConstellationBatchReportDto, ConstellationChainHitDto};
-use super::super::{
-    CertifiedChainJoinWindow, P3dJoinEntry, P3dJoinFlags, SearchResultWithBitmap, VaultService,
-};
+use super::super::{CertifiedChainJoinWindow, P3dJoinEntry, P3dJoinFlags, VaultService};
 use super::resolve::resolve_join_entry_span_and_slice_gaps;
 use pvault_3d::ConstellationEvalFrame;
 use pvault_core::types::{
     P3dChainId, RefSegmentTarget, Residue, SeqHash64, SeqId, StructureSource, VaultEntityKind,
-    decode_modality_scalar_quality,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -40,7 +36,6 @@ fn eval_raw_ids_chunked<T: Send>(
 struct PreparedJoinEntry<'a> {
     entry: P3dJoinEntry,
     start_0based: u16,
-    eff_len: u16,
     eval_frame: ConstellationEvalFrame<'a>,
     eff_gaps: &'a [pvault_core::types::PolymerGapRun],
 }
@@ -171,124 +166,6 @@ impl<S: VaultStorage> VaultService<S> {
             Ok(local)
         })?;
         Ok(RoaringBitmap::from_sorted_iter(matched_ids).unwrap_or_default())
-    }
-
-    /// Evaluates a 2-stage 3D [`pvault_3d::ConstellationSpec`] across candidate sequences matching
-    /// an optional `WHERE` clause (or `All` when `None`) and returns up to `limit` witness records.
-    #[cfg(test)]
-    pub(crate) fn measure_3d_constellation_batch(
-        &self,
-        raw_spec: &str,
-        where_clause: Option<&str>,
-        limit: usize,
-    ) -> anyhow::Result<SearchResultWithBitmap<ConstellationBatchReportDto>> {
-        let spec = pvault_3d::ConstellationSpec::parse(raw_spec)?;
-        let expr = crate::dsl::FilterExpr::parse_opt(where_clause)?;
-        self.measure_3d_constellation_batch_expr(&spec, raw_spec, &expr, limit)
-    }
-
-    /// Evaluates a 2-stage 3D [`pvault_3d::ConstellationSpec`] across candidate sequences matching
-    /// `prefilter`, enforcing `candidate_seq_count <= MAX_3D_CONSTELLATION_CANDIDATES` (`4,096`)
-    /// and returning both the matched `RoaringBitmap` and a [`ConstellationBatchReportDto`].
-    pub fn measure_3d_constellation_batch_expr(
-        &self,
-        spec: &pvault_3d::ConstellationSpec,
-        raw_spec: &str,
-        prefilter: &crate::dsl::FilterExpr,
-        limit: usize,
-    ) -> anyhow::Result<SearchResultWithBitmap<ConstellationBatchReportDto>> {
-        let p3d = self.structure_vault.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("No orthogonal .p3d structure vault is attached to this VaultService")
-        })?;
-        let cands = if matches!(prefilter, crate::dsl::FilterExpr::All) {
-            self.eval_has_3d_filter(None, crate::service::ConformationFilter::With3dEnsemble)
-        } else {
-            let pre_bm = self.evaluate_filter_expr(prefilter)?;
-            self.eval_has_3d_filter(
-                Some(&pre_bm),
-                crate::service::ConformationFilter::With3dEnsemble,
-            )
-        };
-        let candidate_seq_count = cands.len();
-        if candidate_seq_count > pvault_3d::MAX_3D_CONSTELLATION_CANDIDATES as u64 {
-            anyhow::bail!(
-                "3D constellation filter requires at most {} candidate sequences (got {}); narrow the search first with a family, taxonomy, motif, or @handle pre-filter",
-                pvault_3d::MAX_3D_CONSTELLATION_CANDIDATES,
-                candidate_seq_count
-            );
-        }
-        let raw_ids: Vec<u32> = cands.iter().collect();
-        let eval_outcomes = self.eval_constellation_candidate_batch(p3d, &raw_ids, spec)?;
-
-        let mut stage1_passed_count = 0u64;
-        let mut matched_ids = Vec::new();
-        for (raw_id, s1, s2) in eval_outcomes {
-            if s1 {
-                stage1_passed_count += 1;
-            }
-            if s2 {
-                matched_ids.push(raw_id);
-            }
-        }
-        let matched_seq_count = matched_ids.len() as u64;
-        let bitmap =
-            RoaringBitmap::from_sorted_iter(matched_ids.iter().copied()).unwrap_or_default();
-
-        let take_hits = limit.min(matched_ids.len());
-        let mut hits = Vec::with_capacity(take_hits);
-        let mut run_entries = Vec::new();
-        let mut scratch_res = Vec::new();
-        for &raw_id in matched_ids.iter().take(take_hits) {
-            if let Some(seq_id) = SeqId::new(raw_id)
-                && let Some(hit) = self.materialize_constellation_chain_hit(
-                    p3d,
-                    seq_id,
-                    spec,
-                    &mut run_entries,
-                    &mut scratch_res,
-                )?
-            {
-                hits.push(hit);
-            }
-        }
-
-        Ok(SearchResultWithBitmap {
-            dto: ConstellationBatchReportDto {
-                constellation: raw_spec.trim().to_owned(),
-                candidate_seq_count,
-                stage1_passed_count,
-                matched_seq_count,
-                hits,
-            },
-            matched_bitmap: bitmap,
-        })
-    }
-
-    fn eval_constellation_candidate_batch(
-        &self,
-        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-        raw_ids: &[u32],
-        spec: &pvault_3d::ConstellationSpec,
-    ) -> anyhow::Result<Vec<(u32, bool, bool)>> {
-        eval_raw_ids_chunked(raw_ids, &|chunk| {
-            let mut run_entries = Vec::new();
-            let mut scratch_res = Vec::new();
-            let mut local = Vec::with_capacity(chunk.len());
-            for &raw_id in chunk {
-                let Some(seq_id) = SeqId::new(raw_id) else {
-                    continue;
-                };
-                let (s1, s2) = self.eval_seq_constellation_stages(
-                    p3d,
-                    seq_id,
-                    spec,
-                    &mut run_entries,
-                    &mut scratch_res,
-                )?;
-                local.push((raw_id, s1, s2));
-            }
-            Ok(local)
-        })
     }
 
     pub(crate) fn certify_exempt_p3d_entries_for_seq(
@@ -549,7 +426,6 @@ impl<S: VaultStorage> VaultService<S> {
             let prep = PreparedJoinEntry {
                 entry,
                 start_0based,
-                eff_len,
                 eff_gaps,
                 eval_frame: ConstellationEvalFrame::Linear {
                     origin_0based: span_start_0based,
@@ -587,7 +463,6 @@ impl<S: VaultStorage> VaultService<S> {
                 let prep = PreparedJoinEntry {
                     entry: ctx.entry,
                     start_0based: 0,
-                    eff_len: ctx.span_len,
                     eff_gaps: ctx.chain_gaps,
                     eval_frame: ConstellationEvalFrame::RefSegments {
                         ref_segments: ctx.ref_segs,
@@ -606,7 +481,6 @@ impl<S: VaultStorage> VaultService<S> {
         let prep = PreparedJoinEntry {
             entry: ctx.entry,
             start_0based: 0,
-            eff_len: ctx.span_len,
             eff_gaps: ctx.chain_gaps,
             eval_frame: ConstellationEvalFrame::RefSegments {
                 ref_segments: ctx.ref_segs,
@@ -643,79 +517,5 @@ impl<S: VaultStorage> VaultService<S> {
             },
         )?;
         Ok(hit.is_some())
-    }
-
-    fn eval_seq_constellation_stages(
-        &self,
-        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-        seq_id: SeqId,
-        spec: &pvault_3d::ConstellationSpec,
-        run_entries: &mut Vec<P3dJoinEntry>,
-        scratch_res: &mut Vec<Residue>,
-    ) -> anyhow::Result<(bool, bool)> {
-        let mut any_stage1 = false;
-        let stage2 = self
-            .visit_prepared_join_entries(
-                p3d,
-                seq_id,
-                run_entries,
-                scratch_res,
-                |residues, prep| {
-                    if !spec.matches_stage1_in_frame(residues, prep.eval_frame, prep.eff_gaps) {
-                        return Ok(None);
-                    }
-                    any_stage1 = true;
-                    let Ok((state0, _, _)) = p3d.load_state0_frame(prep.entry.chain_id) else {
-                        return Ok(None);
-                    };
-                    let s0 = usize::from(prep.start_0based);
-                    Ok(spec
-                        .matches_stage2_frame_in_frame(residues, &state0, s0, prep.eval_frame)?
-                        .then_some(()))
-                },
-            )?
-            .is_some();
-        Ok((any_stage1, stage2))
-    }
-
-    fn materialize_constellation_chain_hit(
-        &self,
-        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-        seq_id: SeqId,
-        spec: &pvault_3d::ConstellationSpec,
-        run_entries: &mut Vec<P3dJoinEntry>,
-        scratch_res: &mut Vec<Residue>,
-    ) -> anyhow::Result<Option<ConstellationChainHitDto>> {
-        self.visit_prepared_join_entries(p3d, seq_id, run_entries, scratch_res, |residues, prep| {
-            if !spec.matches_stage1_in_frame(residues, prep.eval_frame, prep.eff_gaps) {
-                return Ok(None);
-            }
-            let Ok((state0, mean_quality_q, src)) = p3d.load_state0_frame(prep.entry.chain_id)
-            else {
-                return Ok(None);
-            };
-            let s0 = usize::from(prep.start_0based);
-            let Some(constellation_matches) =
-                spec.evaluate_stage2_frame_in_frame(residues, &state0, s0, prep.eval_frame)?
-            else {
-                return Ok(None);
-            };
-            let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(src, mean_quality_q);
-            let accession = self
-                .reader
-                .metadata()
-                .get_accession(seq_id)
-                .unwrap_or_else(|_| format!("seq_{}", seq_id.get()));
-            Ok(Some(ConstellationChainHitDto {
-                seq_id: seq_id.get(),
-                chain_id: prep.entry.chain_id.get(),
-                accession,
-                seq_len: prep.eff_len,
-                mean_plddt,
-                mean_b_factor,
-                source: src.as_str().to_owned(),
-                constellation_matches,
-            }))
-        })
     }
 }

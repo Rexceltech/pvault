@@ -29,9 +29,9 @@ pub(crate) use ast::{
 pub(crate) use ast::{MAX_EXPR_DEPTH, MAX_WHERE_LEN, Structure3dMetric};
 pub use eval::ClusterCountSource;
 #[cfg(test)]
-pub(crate) use explain::ExplainP3dSchedule;
+pub(crate) use explain::{ExplainP3dSchedule, build_explain_plan};
 pub(crate) use explain::{
-    ExplainSortPlanDto, ExplainTopLevelStrategy, build_explain_plan, build_explain_plan_with_mode,
+    ExplainSortPlanDto, ExplainTopLevelStrategy, build_explain_plan_with_mode,
     build_p3d_chain_explain_plan,
 };
 pub use explain::{QueryExplainPlanDto, format_filter_expr};

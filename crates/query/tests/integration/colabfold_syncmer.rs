@@ -72,7 +72,6 @@ fn test_multi_cluster_synthesis_and_zero_hit_fallback() {
         ))
         .expect("utf8");
     assert!(a3m_text.starts_with("#40\t1\n>101\n"));
-    assert!(!bundle.to_pdb70_m8_bytes().is_empty());
 
     let unrelated = parse_aa("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW");
     let mut zero_spec = MultiClusterMsaQuery::new("101", &unrelated);
@@ -664,7 +663,8 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         !bundle.template_cifs.is_empty(),
         "Expected .cif templates from .p3d"
     );
-    let (cif_name, cif_bytes) = &bundle.template_cifs[0];
+    let cif_entry = &bundle.template_cifs[0];
+    let (cif_name, cif_bytes) = (&cif_entry.filename, &cif_entry.bytes);
     assert_eq!(cif_name, "p0a6f5.cif");
     let cif_text = std::str::from_utf8(cif_bytes)?;
     assert!(cif_text.contains("data_p0a6f5"));

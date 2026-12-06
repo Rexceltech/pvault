@@ -174,31 +174,6 @@ impl Geometry3dQuery {
     }
 }
 
-/// Single matched sequence/chain entry returned by batch 3D constellation filtering (`RM-46`, `RM-120`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ConstellationChainHitDto {
-    pub seq_id: u32,
-    pub chain_id: u32,
-    pub accession: String,
-    pub seq_len: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_plddt: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_b_factor: Option<f32>,
-    pub source: String,
-    pub constellation_matches: Vec<ConstellationConstraintMatchDto>,
-}
-
-/// Complete batch 3D constellation evaluation report (`RM-46`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ConstellationBatchReportDto {
-    pub constellation: String,
-    pub candidate_seq_count: u64,
-    pub stage1_passed_count: u64,
-    pub matched_seq_count: u64,
-    pub hits: Vec<ConstellationChainHitDto>,
-}
-
 /// Closed 2-variant deduplication mode for federated multi-vault queries (`Option<FederatedDedupMode>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -424,56 +399,57 @@ pub struct HomologSearchDto {
 pub enum HomologSortOrder {
     /// Default alignment ranking (`e_value` Asc, `bit_score` Desc, `alignment_score` Desc, `vault` Asc, `cluster_id` Asc).
     #[default]
-    #[serde(alias = "evalue_asc", alias = "bit_score_desc", alias = "default")]
     ScoreDesc = 1,
     /// Highest percent identity to query first (`pct_id_to_query` Desc, `alignment_score` Desc).
     PctIdDesc = 2,
     /// Highest query coverage first (`cov_query` Desc, `alignment_score` Desc).
-    #[serde(alias = "cov_desc")]
     CovQueryDesc = 3,
     /// Largest cluster member count first (`member_count` Desc, `alignment_score` Desc).
-    #[serde(alias = "members_desc", alias = "cluster_size_desc")]
     MemberCountDesc = 4,
     /// Shortest centroid sequence length first (`centroid_len` Asc, `alignment_score` Desc).
-    #[serde(alias = "len_asc", alias = "seq_len_asc")]
     CentroidLenAsc = 5,
     /// Longest centroid sequence length first (`centroid_len` Desc, `alignment_score` Desc).
-    #[serde(alias = "len_desc", alias = "seq_len_desc")]
     CentroidLenDesc = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<HomologSortOrder>>() == 1);
 
 impl HomologSortOrder {
-    /// Parses a wire sort identifier (case-insensitive). Empty string maps to [`Self::ScoreDesc`].
+    /// All canonical [`HomologSortOrder`] variants in deterministic declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::ScoreDesc,
+        Self::PctIdDesc,
+        Self::CovQueryDesc,
+        Self::MemberCountDesc,
+        Self::CentroidLenAsc,
+        Self::CentroidLenDesc,
+    ];
+
+    /// Parses a canonical wire sort identifier (case-insensitive). Empty string maps to [`Self::ScoreDesc`].
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "score_desc" | "evalue_asc" | "bit_score_desc" | "default" | "seq_id_asc" => {
-                Some(Self::ScoreDesc)
-            }
-            "pct_id_desc" | "pct_id" => Some(Self::PctIdDesc),
-            "cov_query_desc" | "cov_desc" | "cov" => Some(Self::CovQueryDesc),
-            "member_count_desc" | "members_desc" | "cluster_size_desc" => {
-                Some(Self::MemberCountDesc)
-            }
-            "centroid_len_asc" | "len_asc" | "seq_len_asc" => Some(Self::CentroidLenAsc),
-            "centroid_len_desc" | "len_desc" | "seq_len_desc" => Some(Self::CentroidLenDesc),
+            "" | "score_desc" => Some(Self::ScoreDesc),
+            "pct_id_desc" => Some(Self::PctIdDesc),
+            "cov_query_desc" => Some(Self::CovQueryDesc),
+            "member_count_desc" => Some(Self::MemberCountDesc),
+            "centroid_len_asc" => Some(Self::CentroidLenAsc),
+            "centroid_len_desc" => Some(Self::CentroidLenDesc),
             _ => None,
         }
     }
 
-    /// Returns the canonical wire string identifier for this homolog sort order.
+    /// Returns the canonical `serde` `snake_case` wire string identifier for this homolog sort order.
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ScoreDesc => "score_desc",
             Self::PctIdDesc => "pct_id_desc",
-            Self::CovQueryDesc => "cov_desc",
-            Self::MemberCountDesc => "members_desc",
-            Self::CentroidLenAsc => "len_asc",
-            Self::CentroidLenDesc => "len_desc",
+            Self::CovQueryDesc => "cov_query_desc",
+            Self::MemberCountDesc => "member_count_desc",
+            Self::CentroidLenAsc => "centroid_len_asc",
+            Self::CentroidLenDesc => "centroid_len_desc",
         }
     }
 
@@ -535,20 +511,51 @@ impl HomologSortOrder {
     }
 }
 
-/// Unified wet-lab 3D construct rescue advisor report (`E16` PROSS/SolubleMPNN
-/// surface solubilization and `E18` `SERp` crystallization patch advisor).
-/// Canonical N-Degron & `MAP` auditing lives on top-level
-/// `ClusterEpistasisSuiteResponse::n_degron_audit` for cluster epistasis.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ConstructRescueReportDto {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pross_rescue_mutations: Vec<ProssRescueMutationDto>,
-    /// Scoring provenance backing `pross_rescue_mutations` (`Some(...)` iff non-empty).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pross_rescue_source: Option<ProssRescueSource>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub serp_patches: Vec<SerpPatchDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rescue_note: Option<String>,
+#[cfg(test)]
+mod sort_wire_tests {
+    use super::HomologSortOrder;
+    use serde::Deserialize;
+    use serde::de::value::{Error as DeError, StrDeserializer};
+
+    #[test]
+    fn homolog_sort_order_canonical_serde_and_parse_str_parity() {
+        for variant in HomologSortOrder::ALL {
+            let wire = variant.as_str();
+            let de = StrDeserializer::<DeError>::new(wire);
+            assert_eq!(
+                HomologSortOrder::deserialize(de).expect("deserialize canonical wire name"),
+                variant
+            );
+            assert_eq!(HomologSortOrder::parse_str(wire), Some(variant));
+        }
+        assert_eq!(
+            HomologSortOrder::parse_str(""),
+            Some(HomologSortOrder::ScoreDesc)
+        );
+        for retired in [
+            "cov_desc",
+            "cov",
+            "members_desc",
+            "cluster_size_desc",
+            "len_asc",
+            "len_desc",
+            "seq_len_asc",
+            "seq_len_desc",
+            "evalue_asc",
+            "bit_score_desc",
+            "default",
+            "pct_id",
+        ] {
+            assert_eq!(
+                HomologSortOrder::parse_str(retired),
+                None,
+                "retired alias '{retired}' must be rejected by HomologSortOrder::parse_str"
+            );
+            let de = StrDeserializer::<DeError>::new(retired);
+            assert!(
+                HomologSortOrder::deserialize(de).is_err(),
+                "retired alias '{retired}' must be rejected by serde Deserialize"
+            );
+        }
+    }
 }

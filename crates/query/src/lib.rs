@@ -14,7 +14,6 @@ pub use colabfold::VaultColabFoldExt;
 pub use prosite::{
     MAX_MOTIF_BRANCHES, MotifCompositionBounds, MotifQuantifier, MotifSpan, MotifSyntaxDialect,
     PrositeBranch, PrositePattern, TeddyAnchorPair, TerminalAnchorSpec,
-    query_prosite_candidate_clusters,
 };
 pub use reader::{
     StructureVaultSearchExt, VaultConservationExt, VaultEpistasisExt, VaultExportExt,

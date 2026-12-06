@@ -860,53 +860,74 @@ impl ChainCoverageTier {
     }
 }
 
-/// Closed 1-byte accuracy equivalence tier aligned with `pvault_query`'s `StructuralAccuracyTier`
-/// (`<= 2.50 Å` < `2.51..3.20 Å` < `pLDDT >= 70` < `> 3.20 Å / NMR` < `pLDDT < 70`).
+/// 5-level effective structural accuracy tier decoupling atomic geometry quality from experimental
+/// vs. predicted origin (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-P3D-COVERAGE-TIER-PRIORITY`):
+/// `HighResExperimental (<= 2.50 Å) < MediumResExperimental (2.51..3.20 Å) < HighConfidencePredicted (pLDDT >= 70) < LowResOrNmrExperimental (> 3.20 Å / NMR) < LowConfidencePredicted (pLDDT < 70)`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ChainAccuracyTier {
+pub enum StructuralAccuracyTier {
     /// High-resolution experimental X-ray / Cryo-EM (`0 < resolution <= 2.50 Å`).
     HighResExperimental = 0,
     /// Medium-resolution experimental X-ray / Cryo-EM (`2.50 < resolution <= 3.20 Å`).
     MediumResExperimental = 1,
-    /// High-confidence predicted model (`mean_plddt >= 70`).
+    /// High-confidence predicted model (AFDB / `AlphaFold` / Boltz / `ESMFold`, `mean_plddt >= 70`).
     HighConfidencePredicted = 2,
-    /// Low-resolution experimental (`> 3.20 Å`) or NMR / unannotated resolution (`res == 0`).
+    /// Low-resolution experimental (`> 3.20 Å`, e.g., `6XRE_M`) or NMR / unannotated (`res == 0`, e.g., `1XQ8_A`).
     LowResOrNmrExperimental = 3,
     /// Low-confidence or unannotated predicted model (`mean_plddt < 70`).
     LowConfidencePredicted = 4,
 }
 
-const _: () = assert!(core::mem::size_of::<ChainAccuracyTier>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<ChainAccuracyTier>>() == 1);
+const _: () = assert!(core::mem::size_of::<StructuralAccuracyTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<StructuralAccuracyTier>>() == 1);
 
-impl ChainAccuracyTier {
+impl StructuralAccuracyTier {
+    /// Maximum experimental resolution (`2.50 Å = 250` hundredths) qualifying for [`Self::HighResExperimental`].
     pub const HIGH_RES_MAX_HUNDREDTHS: u16 = 250;
+    /// Maximum experimental resolution (`3.20 Å = 320` hundredths) qualifying for [`Self::MediumResExperimental`].
     pub const MEDIUM_RES_MAX_HUNDREDTHS: u16 = 320;
+    /// Minimum predicted `mean_plddt` (`70`) qualifying for [`Self::HighConfidencePredicted`].
     pub const HIGH_CONF_PLDDT_MIN: u8 = 70;
 
+    /// Classifies modality, quantized resolution hundredths (`0` = unannotated/NMR), and optional
+    /// predicted `mean_plddt` (`0..=100`) into `(StructuralAccuracyTier, resolution_hundredths_key)`.
     #[inline]
     #[must_use]
     pub const fn from_modality_quality(
         is_experimental: bool,
         res_hundredths: u16,
-        mean_plddt_q: u8,
-    ) -> Self {
+        mean_plddt: Option<u8>,
+    ) -> (Self, u16) {
         if is_experimental {
             if res_hundredths > 0 && res_hundredths <= Self::HIGH_RES_MAX_HUNDREDTHS {
-                Self::HighResExperimental
+                (Self::HighResExperimental, res_hundredths)
             } else if res_hundredths > Self::HIGH_RES_MAX_HUNDREDTHS
                 && res_hundredths <= Self::MEDIUM_RES_MAX_HUNDREDTHS
             {
-                Self::MediumResExperimental
+                (Self::MediumResExperimental, res_hundredths)
+            } else if res_hundredths > Self::MEDIUM_RES_MAX_HUNDREDTHS {
+                (Self::LowResOrNmrExperimental, res_hundredths)
             } else {
-                Self::LowResOrNmrExperimental
+                (Self::LowResOrNmrExperimental, u16::MAX)
             }
-        } else if mean_plddt_q >= Self::HIGH_CONF_PLDDT_MIN && mean_plddt_q <= 100 {
-            Self::HighConfidencePredicted
         } else {
-            Self::LowConfidencePredicted
+            match mean_plddt {
+                Some(p) if p >= Self::HIGH_CONF_PLDDT_MIN && p <= 100 => {
+                    (Self::HighConfidencePredicted, u16::MAX)
+                }
+                _ => (Self::LowConfidencePredicted, u16::MAX),
+            }
         }
+    }
+
+    /// Returns `true` iff this tier corresponds to an experimental structure (X-ray / Cryo-EM / NMR).
+    #[inline]
+    #[must_use]
+    pub const fn is_experimental(self) -> bool {
+        matches!(
+            self,
+            Self::HighResExperimental | Self::MediumResExperimental | Self::LowResOrNmrExperimental
+        )
     }
 }
 
@@ -916,7 +937,7 @@ pub struct ChainPriorityRankKey {
     /// Coverage tier relative to the target/reference sequence length (`FullOrNearFull < FoldedDomain < PeptideFragment`).
     pub coverage_tier: ChainCoverageTier,
     /// Structural accuracy tier (`HighRes <= 2.50 Å < MediumRes <= 3.20 Å < AFDB pLDDT >= 70 < LowRes/NMR < LowConf AFDB`).
-    pub accuracy_tier: ChainAccuracyTier,
+    pub accuracy_tier: StructuralAccuracyTier,
     /// Source priority (`WwPdb (0) < AfdbSwissProt (1) < AfdbProteome (2) < ...`).
     pub source_rank: u8,
     /// `0` when `span_len == ref_len`, `1` otherwise.

@@ -10,8 +10,8 @@ use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     CentroidCol, CentroidCol0, CentroidColSpan0, ClusterId, ClusterMemberRole, Construct,
     ConstructDefect, ConstructSpan1, DeltaOp, FrameProjection, MemberSpan1, ModelAtom,
-    ModelAtomIdx0, Percentage, QueryCol0, RawClusterMeta, Residue, RowWindow, SeqId, SequenceDelta,
-    TaxId,
+    ModelAtomIdx0, Percentage, QueryCol0, QueryColSpan0, RawClusterMeta, Residue, RowWindow, SeqId,
+    SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -31,10 +31,13 @@ pub struct PinnedQuerySpanMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlignedDomainEnvelope {
     pub anchored_col_mask: Vec<bool>,
-    pub anchored_centroid_span: Option<(usize, usize)>,
-    pub anchored_query_span: Option<(u16, u16)>,
+    pub anchored_centroid_span: Option<CentroidColSpan0>,
+    pub anchored_query_span: Option<QueryColSpan0>,
     pub aligned_domain_residues: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<Option<CentroidColSpan0>>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<QueryColSpan0>>() == 4);
 
 impl AlignedDomainEnvelope {
     /// Computes the local 9-column (`[c - 4 ..= c + 4]`) domain anchor mask for `query` against `centroid`.
@@ -93,11 +96,13 @@ impl AlignedDomainEnvelope {
             }
         }
 
-        let anchored_centroid_span = first_c.zip(last_c);
-        let anchored_query_span = anchored_centroid_span.and_then(|(fc, lc)| {
-            let fq = query_at_centroid_col[fc]?.0.get();
-            let lq = query_at_centroid_col[lc]?.0.get();
-            Some((fq, lq))
+        let anchored_centroid_span = first_c
+            .zip(last_c)
+            .and_then(|(fc, lc)| CentroidColSpan0::from_half_open_usize(fc, lc.saturating_add(1)));
+        let anchored_query_span = anchored_centroid_span.and_then(|span| {
+            let fq = query_at_centroid_col[span.start_usize()]?.0.as_usize();
+            let lq = query_at_centroid_col[span.end_usize() - 1]?.0.as_usize();
+            QueryColSpan0::from_half_open_usize(fq, lq.saturating_add(1))
         });
         Self {
             anchored_col_mask,
@@ -865,21 +870,23 @@ fn classify_column_defect(
     }
 
     match envelope.anchored_centroid_span {
-        Some((first_c, last_c)) if c > first_c && c < last_c => {
+        Some(span) if c > span.start_usize() && c < span.end_usize() - 1 => {
             let junction_query_pos = query_at_centroid_col[..c]
                 .iter()
                 .rev()
                 .find_map(|entry| entry.map(|(qp, _)| qp));
             Some(ConstructDefect::Deleted { junction_query_pos })
         }
-        Some((first_c, _)) if c < first_c => {
+        Some(span) if c < span.start_usize() => {
+            let first_c = span.start_usize();
             if is_exact_vault_member || first_c >= 25 || query.first() == Some(&Residue::M) {
                 return None;
             }
             let junction_query_pos = (!query.is_empty()).then_some(QueryCol0::ZERO);
             Some(ConstructDefect::Deleted { junction_query_pos })
         }
-        Some((_, last_c)) => {
+        Some(span) => {
+            let last_c = span.end_usize() - 1;
             let tail_unaligned = c_len.saturating_sub(1).saturating_sub(last_c);
             if is_exact_vault_member || tail_unaligned >= 25 {
                 return None;
@@ -1597,9 +1604,10 @@ fn has_candidate_3d_buried_deletion_run(
     if !gate.has_non_singleton_depth() {
         return false;
     }
-    let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
+    let Some(span) = envelope.anchored_centroid_span else {
         return false;
     };
+    let (first_c, last_c) = (span.start_usize(), span.end_usize() - 1);
     if last_c <= first_c + MIN_3D_BURIED_CORE_DEL_RUN_LEN {
         return false;
     }
@@ -1665,9 +1673,10 @@ fn build_multi_col_internal_deletion_mask_with_3d(
     if !gate.has_non_singleton_depth() {
         return mask;
     }
-    let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
+    let Some(span) = envelope.anchored_centroid_span else {
         return mask;
     };
+    let (first_c, last_c) = (span.start_usize(), span.end_usize() - 1);
     if last_c <= first_c + 3 {
         return mask;
     }
@@ -2622,8 +2631,8 @@ mod wave5_occupancy_tests {
         }
         let envelope = AlignedDomainEnvelope {
             anchored_col_mask: (0..20).map(|c| !(5..=12).contains(&c)).collect(),
-            anchored_centroid_span: Some((0, 19)),
-            anchored_query_span: Some((0, 19)),
+            anchored_centroid_span: CentroidColSpan0::from_raw(0, 20),
+            anchored_query_span: QueryColSpan0::from_raw(0, 20),
             aligned_domain_residues: 12,
         };
         let mask = build_multi_col_internal_deletion_mask(20, &prof, &query_at_col, &envelope);

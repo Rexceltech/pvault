@@ -2,12 +2,9 @@
 
 use super::{ColumnOccupancyThreshold, EvolutionaryDistanceMetric, MAX_EVOLUTIONARY_DISTANCE};
 use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
-use pvault_core::simd::count_pairwise_mismatches_and_shared;
-
-/// Number of canonical standard amino acids (`Residue::A..=Residue::Y`, `0..20`).
-/// Extended/ambiguous codes (`B = 20, Z = 21, J = 22, U = 23, O = 24, X = 25`) and
-/// `CENTROID_GAP_BYTE` (`255`) are excluded symmetrically from pairwise identity and divergence counts.
-const CANONICAL_AA_COUNT: u8 = 20;
+use pvault_core::simd::{
+    EKEBERG_CANONICAL_AA_BOUND as CANONICAL_AA_COUNT, count_pairwise_mismatches_and_shared,
+};
 
 #[expect(
     clippy::cast_possible_truncation,

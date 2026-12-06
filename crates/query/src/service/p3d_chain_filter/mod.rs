@@ -22,10 +22,11 @@ pub use projection::{
 use crate::dsl::{DomainLayerRole, FieldPredicate, FilterExpr, FilterFloatPrecision, ScopedBitmap};
 use crate::service::catalog::VaultCatalog;
 use crate::service::discovery::federated_filter::{
-    ExistentialK3Wrapper, RewritePolarity, expr_contains_domain_arch, k3_simplify_not,
+    ExistentialK3Wrapper, expr_contains_domain_arch, k3_simplify_not,
     rewrite_expr_for_unannotated_domain_arch, vault_supports_domain_arch,
 };
 use crate::service::{ConformationFilter, VaultService};
+use pvault_core::predicates::PredicatePolarity;
 use pvault_core::types::{PfamTier, ProteinExistenceLevel, VaultEntityKind};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::metadata::FamilyMappingMode;
@@ -400,7 +401,7 @@ pub(super) fn prepare_p3d_relational_arch_rewrite<S: VaultStorage>(
     }
     Ok(Some(rewrite_expr_for_unannotated_domain_arch(
         expr,
-        RewritePolarity::Positive,
+        PredicatePolarity::Positive,
     )))
 }
 
@@ -488,7 +489,7 @@ impl<'a, S: VaultStorage> ProteinClusterClosure<'a, S> {
                 ctx,
                 svc,
                 inner,
-                RewritePolarity::Positive,
+                PredicatePolarity::Positive,
             );
             if eff_expr.is_empty() {
                 continue;
@@ -516,14 +517,6 @@ impl<'a, S: VaultStorage> ProteinClusterClosure<'a, S> {
             }
         }
         Ok(())
-    }
-}
-
-#[inline]
-const fn flip_rewrite_polarity(polarity: RewritePolarity) -> RewritePolarity {
-    match polarity {
-        RewritePolarity::Positive => RewritePolarity::Negated,
-        RewritePolarity::Negated => RewritePolarity::Positive,
     }
 }
 
@@ -595,16 +588,16 @@ fn rewrite_k3_existential_wrapper<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
     svc: &VaultService<S>,
     inner: &FilterExpr,
-    polarity: RewritePolarity,
+    polarity: PredicatePolarity,
     wrapper: ExistentialK3Wrapper,
 ) -> FilterExpr {
     match polarity {
-        RewritePolarity::Positive => {
+        PredicatePolarity::Positive => {
             let l_inner = rewrite_expr_for_unannotated_domain_layer_on_svc(
                 ctx,
                 svc,
                 inner,
-                RewritePolarity::Positive,
+                PredicatePolarity::Positive,
             );
             if l_inner.is_empty() {
                 FilterExpr::Empty
@@ -612,12 +605,12 @@ fn rewrite_k3_existential_wrapper<S: VaultStorage>(
                 wrapper.wrap(l_inner)
             }
         }
-        RewritePolarity::Negated => {
+        PredicatePolarity::Negated => {
             let f_inner = rewrite_expr_for_unannotated_domain_layer_on_svc(
                 ctx,
                 svc,
                 inner,
-                RewritePolarity::Negated,
+                PredicatePolarity::Negated,
             );
             if f_inner.is_all() {
                 FilterExpr::All
@@ -634,24 +627,24 @@ fn rewrite_expr_for_unannotated_domain_layer_on_svc<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
     svc: &VaultService<S>,
     expr: &FilterExpr,
-    polarity: RewritePolarity,
+    polarity: PredicatePolarity,
 ) -> FilterExpr {
     match expr {
         FilterExpr::Pred(pred) if is_unannotated_domain_layer_pred_on_svc(ctx, svc, pred) => {
             FilterExpr::Empty
         }
         FilterExpr::All => match polarity {
-            RewritePolarity::Positive => FilterExpr::All,
-            RewritePolarity::Negated => FilterExpr::Empty,
+            PredicatePolarity::Positive => FilterExpr::All,
+            PredicatePolarity::Negated => FilterExpr::Empty,
         },
         FilterExpr::Empty => match polarity {
-            RewritePolarity::Positive => FilterExpr::Empty,
-            RewritePolarity::Negated => FilterExpr::All,
+            PredicatePolarity::Positive => FilterExpr::Empty,
+            PredicatePolarity::Negated => FilterExpr::All,
         },
         FilterExpr::Bitmap(sb) => match sb {
             ScopedBitmap::P3dChains { .. } => match polarity {
-                RewritePolarity::Positive => FilterExpr::Empty,
-                RewritePolarity::Negated => FilterExpr::All,
+                PredicatePolarity::Positive => FilterExpr::Empty,
+                PredicatePolarity::Negated => FilterExpr::All,
             },
             ScopedBitmap::VaultSeqs {
                 vault: Some(target),
@@ -659,8 +652,8 @@ fn rewrite_expr_for_unannotated_domain_layer_on_svc<S: VaultStorage>(
             } if !service_matches_vault_name(svc, target) => {
                 if seq_ids.is_empty() {
                     match polarity {
-                        RewritePolarity::Positive => FilterExpr::Empty,
-                        RewritePolarity::Negated => FilterExpr::All,
+                        PredicatePolarity::Positive => FilterExpr::Empty,
+                        PredicatePolarity::Negated => FilterExpr::All,
                     }
                 } else {
                     // Unobservable foreign-vault membership on strictly 1D-only (`has_3d = false`)
@@ -670,20 +663,17 @@ fn rewrite_expr_for_unannotated_domain_layer_on_svc<S: VaultStorage>(
                 }
             }
             ScopedBitmap::VaultSeqs { .. } => match polarity {
-                RewritePolarity::Positive => expr.clone(),
-                RewritePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
+                PredicatePolarity::Positive => expr.clone(),
+                PredicatePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
             },
         },
         FilterExpr::Pred(_) | FilterExpr::Abs(_) | FilterExpr::Handle(_) => match polarity {
-            RewritePolarity::Positive => expr.clone(),
-            RewritePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
+            PredicatePolarity::Positive => expr.clone(),
+            PredicatePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
         },
-        FilterExpr::Not(inner) => rewrite_expr_for_unannotated_domain_layer_on_svc(
-            ctx,
-            svc,
-            inner,
-            flip_rewrite_polarity(polarity),
-        ),
+        FilterExpr::Not(inner) => {
+            rewrite_expr_for_unannotated_domain_layer_on_svc(ctx, svc, inner, polarity.invert())
+        }
         FilterExpr::Protein(inner) => {
             rewrite_expr_for_unannotated_domain_layer_on_svc(ctx, svc, inner, polarity)
         }
@@ -693,8 +683,8 @@ fn rewrite_expr_for_unannotated_domain_layer_on_svc<S: VaultStorage>(
                 .map(|c| rewrite_expr_for_unannotated_domain_layer_on_svc(ctx, svc, c, polarity))
                 .collect();
             match polarity {
-                RewritePolarity::Positive => k3_combine_and(rewritten),
-                RewritePolarity::Negated => k3_combine_or(rewritten),
+                PredicatePolarity::Positive => k3_combine_and(rewritten),
+                PredicatePolarity::Negated => k3_combine_or(rewritten),
             }
         }
         FilterExpr::Or(children) => {
@@ -703,8 +693,8 @@ fn rewrite_expr_for_unannotated_domain_layer_on_svc<S: VaultStorage>(
                 .map(|c| rewrite_expr_for_unannotated_domain_layer_on_svc(ctx, svc, c, polarity))
                 .collect();
             match polarity {
-                RewritePolarity::Positive => k3_combine_or(rewritten),
-                RewritePolarity::Negated => k3_combine_and(rewritten),
+                PredicatePolarity::Positive => k3_combine_or(rewritten),
+                PredicatePolarity::Negated => k3_combine_and(rewritten),
             }
         }
         FilterExpr::ClustersOf(inner) => rewrite_k3_existential_wrapper(

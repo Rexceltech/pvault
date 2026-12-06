@@ -4,7 +4,7 @@ use super::super::VaultService;
 use super::{
     ChainClusterHitCsr, ChainSeedCentroidCsr, ColabFoldArchiveBundle, ColabFoldAuditContext,
     ColabFoldSynthesisOptions, EnvChainArtifacts, MAX_ENV_SEED_CENTROIDS, PairedChainArtifacts,
-    PairedSynthesisInput, PrimaryChainArtifacts,
+    PairedSynthesisInput, PrimaryChainArtifacts, RenderedCifEntry,
 };
 use crate::colabfold::{
     ChainQuery, ColabFoldA3mWireFormat, ColabFoldChainPlan, ColabFoldEnvMode, ColabFoldFilterMode,
@@ -291,7 +291,10 @@ impl<S: VaultStorage> VaultService<S> {
         let unique_reps = chain_plan.unique_rep_chain_indices();
         let mut unique_hits: Vec<Vec<TransitiveClusterHit>> = Vec::with_capacity(unique_reps.len());
         let mut unique_seeds = if extract_seeds {
-            ChainSeedCentroidCsr::with_chain_capacity(unique_reps.len())
+            ChainSeedCentroidCsr::with_chain_capacity_and_hint(
+                unique_reps.len(),
+                MAX_ENV_SEED_CENTROIDS,
+            )
         } else {
             ChainSeedCentroidCsr::default()
         };
@@ -302,7 +305,7 @@ impl<S: VaultStorage> VaultService<S> {
             q_spec.pass_mode = pass_mode;
             let matched = self.reader.search_chain_homologous_clusters(&q_spec)?;
             if extract_seeds {
-                unique_seeds.push_chain_seeds(self.reader.extract_seed_centroids(
+                unique_seeds.push_chain_hits(self.reader.extract_seed_centroids(
                     &chain.residues,
                     &matched,
                     MAX_ENV_SEED_CENTROIDS,
@@ -311,7 +314,8 @@ impl<S: VaultStorage> VaultService<S> {
             unique_hits.push(matched);
         }
 
-        let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
+        let mut clusters =
+            ChainClusterHitCsr::with_chain_capacity_and_hint(parsed_chains.len(), 512);
         for chain_idx in 0..parsed_chains.len() {
             let u_idx = chain_plan.unique_seq_idx(chain_idx);
             clusters.push_chain_hits(unique_hits[u_idx].iter().cloned());
@@ -425,7 +429,7 @@ impl<S: VaultStorage> VaultService<S> {
             Vec::with_capacity(unique_reps.len());
         for (u_idx, &rep_idx) in unique_reps.iter().enumerate() {
             let chain = &parsed_chains[rep_idx];
-            let ext_seeds = spec.unique_seeds.seeds_for_chain(u_idx);
+            let ext_seeds = spec.unique_seeds.hits_for_chain(u_idx);
             let mut merged_bundle: Option<SynthesizedMsaBundle> = None;
             let mut seen_headers: HashSet<String> = HashSet::new();
             for env_reader in &self.env_vaults {
@@ -567,7 +571,7 @@ impl<S: VaultStorage> VaultService<S> {
         env_a3m: Option<&[u8]>,
         pair_a3m: Option<&[u8]>,
         pdb70_m8: &[u8],
-        template_cifs: &[(String, Vec<u8>)],
+        template_cifs: &[RenderedCifEntry],
     ) -> anyhow::Result<Bytes> {
         let manifest_sh = b"#!/bin/sh\n# Synthesized by pvault ColabFold engine\n";
         if mode == ColabFoldSearchMode::PairedOnly {
@@ -605,10 +609,10 @@ impl<S: VaultStorage> VaultService<S> {
             filename: "pdb70.m8",
             payload: pdb70_m8,
         });
-        for (cif_name, cif_bytes) in template_cifs {
+        for cif in template_cifs {
             tar_entries.push(TarArchiveEntry {
-                filename: cif_name,
-                payload: cif_bytes,
+                filename: cif.filename.as_str(),
+                payload: cif.bytes.as_slice(),
             });
         }
         tar_entries.push(TarArchiveEntry {

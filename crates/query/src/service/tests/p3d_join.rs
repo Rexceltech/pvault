@@ -1083,15 +1083,6 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
     let s1_bm = service.evaluate_filter_expr(&FilterExpr::parse(stage1_reject)?)?;
     assert!(s1_bm.is_empty());
 
-    // Batch constellation API returns detailed hit matches
-    let batch_res =
-        service.measure_3d_constellation_batch(&triad_spec_str, Some("seq_id < 5"), 10)?;
-    assert_eq!(batch_res.dto.candidate_seq_count, 5);
-    assert_eq!(batch_res.dto.stage1_passed_count, 5);
-    assert_eq!(batch_res.dto.matched_seq_count, 5);
-    assert_eq!(batch_res.dto.hits.len(), 5);
-    assert_eq!(batch_res.dto.hits[0].constellation_matches.len(), 2);
-
     Ok(())
 }
 
@@ -1246,7 +1237,7 @@ fn assert_j6_point_and_search_parity(
 
 #[test]
 fn test_j6_pipe_prefixed_p3d_accession_joins_and_point_lookup_parity() -> anyhow::Result<()> {
-    use crate::service::p3d_join_cache::{P3D_JOIN_VERSION, p3djoin_companion_path};
+    use crate::p3d_join::{P3D_JOIN_VERSION, p3djoin_companion_path};
 
     let tmp = tempfile::tempdir()?;
     let p3d_path = tmp.path().join("j6_structures.p3d");

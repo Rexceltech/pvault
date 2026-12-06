@@ -37,7 +37,9 @@ use roaring::RoaringBitmap;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-const SHORTLIST_CAP: usize = 2_000;
+/// Stage-1 expanded Syncmer shortlist ceiling shared between production `search_3di` and
+/// offline `cath_s40_state3di` benchmark evaluation.
+pub const SHORTLIST_CAP: usize = 2_000;
 const STAGE3_RERANK_MIN_POOL: usize = 128;
 const STAGE3_RERANK_MAX_POOL: usize = 256;
 

@@ -42,11 +42,18 @@ const MAX_ENV_SEED_CENTROIDS: usize = 64;
 /// back to a full-vault `search_3di_homologs` scan.
 const MAX_DIRECT_MEMBER_TEMPLATE_PROBES: usize = 64;
 
+/// Rendered `<template_id>.cif` archive entry pairing filename and UTF-8 mmCIF bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedCifEntry {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
 pub(super) struct PrimaryChainArtifacts {
     pub(super) standalone_uniref_a3m: Vec<u8>,
     pub(super) tar_uniref_a3m: Vec<u8>,
     pub(super) pdb70_m8: Vec<u8>,
-    pub(super) template_cifs: Vec<(String, Vec<u8>)>,
+    pub(super) template_cifs: Vec<RenderedCifEntry>,
     pub(super) primary_bundles: Vec<Arc<SynthesizedMsaBundle>>,
     pub(super) per_chain_hits: ChainStructuralHitCsr,
 }
@@ -73,43 +80,62 @@ pub(super) struct PairedSynthesisInput<'a> {
 
 pub(super) struct ChainTemplateArtifacts {
     pub(super) pdb70_m8: Vec<u8>,
-    pub(super) template_cifs: Vec<(String, Vec<u8>)>,
+    pub(super) template_cifs: Vec<RenderedCifEntry>,
     pub(super) per_chain_hits: ChainStructuralHitCsr,
 }
 
-/// Flat 1D CSR slab storing per-chain [`P3dStructuralSearchHitDto`] slices without jagged `Vec<Vec<T>>` heap indirection.
-#[derive(Clone, Debug, Default)]
-pub struct ChainStructuralHitCsr {
+/// Generic flat 1D CSR slab storing per-chain slices without jagged `Vec<Vec<T>>` heap indirection.
+#[derive(Clone, Debug)]
+pub struct ChainSliceCsr<T> {
     offsets: Vec<u32>,
-    entries: Vec<P3dStructuralSearchHitDto>,
+    entries: Vec<T>,
 }
 
-impl ChainStructuralHitCsr {
+impl<T> Default for ChainSliceCsr<T> {
+    fn default() -> Self {
+        Self {
+            offsets: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> ChainSliceCsr<T> {
+    /// Preallocates CSR offsets for `num_chains` chains and `num_chains * per_chain_hint` entries.
     #[must_use]
-    pub fn with_chain_capacity(num_chains: usize) -> Self {
+    pub fn with_chain_capacity_and_hint(num_chains: usize, per_chain_hint: usize) -> Self {
         let mut offsets = Vec::with_capacity(num_chains + 1);
         offsets.push(0);
         Self {
             offsets,
-            entries: Vec::with_capacity(num_chains * 32),
+            entries: Vec::with_capacity(num_chains.saturating_mul(per_chain_hint)),
         }
     }
 
-    pub fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = P3dStructuralSearchHitDto>) {
+    /// Preallocates CSR offsets for `num_chains` chains (default hint of `32` entries/chain).
+    #[must_use]
+    pub fn with_chain_capacity(num_chains: usize) -> Self {
+        Self::with_chain_capacity_and_hint(num_chains, 32)
+    }
+
+    /// Appends one chain's entries and records its closing CSR offset.
+    pub fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = T>) {
         self.entries.extend(hits);
         let end = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
         self.offsets.push(end);
     }
 
+    /// Returns the number of chains recorded in this CSR slab.
     #[inline]
     #[must_use]
     pub fn num_chains(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
+    /// Returns the contiguous slice of entries recorded for `chain_idx` (empty if out of bounds).
     #[inline]
     #[must_use]
-    pub fn hits_for_chain(&self, chain_idx: usize) -> &[P3dStructuralSearchHitDto] {
+    pub fn hits_for_chain(&self, chain_idx: usize) -> &[T] {
         let Some(&start) = self.offsets.get(chain_idx) else {
             return &[];
         };
@@ -121,8 +147,9 @@ impl ChainStructuralHitCsr {
             .unwrap_or(&[])
     }
 
+    /// Returns a mutable slice of entries recorded for `chain_idx` (empty if out of bounds).
     #[inline]
-    pub fn hits_for_chain_mut(&mut self, chain_idx: usize) -> &mut [P3dStructuralSearchHitDto] {
+    pub fn hits_for_chain_mut(&mut self, chain_idx: usize) -> &mut [T] {
         let Some(&start) = self.offsets.get(chain_idx) else {
             return &mut [];
         };
@@ -135,91 +162,14 @@ impl ChainStructuralHitCsr {
     }
 }
 
-/// Flat 1D CSR slab storing per-chain [`TransitiveClusterHit`] slices without jagged `Vec<Vec<T>>` heap indirection.
-#[derive(Clone, Debug, Default)]
-pub struct ChainClusterHitCsr {
-    offsets: Vec<u32>,
-    entries: Vec<TransitiveClusterHit>,
-}
+/// Flat 1D CSR slab storing per-chain [`P3dStructuralSearchHitDto`] slices.
+pub type ChainStructuralHitCsr = ChainSliceCsr<P3dStructuralSearchHitDto>;
 
-impl ChainClusterHitCsr {
-    #[must_use]
-    pub fn with_chain_capacity(num_chains: usize) -> Self {
-        let mut offsets = Vec::with_capacity(num_chains + 1);
-        offsets.push(0);
-        Self {
-            offsets,
-            entries: Vec::with_capacity(num_chains * 512),
-        }
-    }
+/// Flat 1D CSR slab storing per-chain [`TransitiveClusterHit`] slices.
+pub type ChainClusterHitCsr = ChainSliceCsr<TransitiveClusterHit>;
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "total cluster hits across <= 32 chains * 2048 clusters <= 65536 fits in u32"
-    )]
-    pub fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = TransitiveClusterHit>) {
-        self.entries.extend(hits);
-        self.offsets.push(self.entries.len() as u32);
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn num_chains(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    #[must_use]
-    pub fn hits_for_chain(&self, chain_idx: usize) -> &[TransitiveClusterHit] {
-        let Some(&start) = self.offsets.get(chain_idx) else {
-            return &[];
-        };
-        let Some(&end) = self.offsets.get(chain_idx + 1) else {
-            return &[];
-        };
-        self.entries
-            .get(start as usize..end as usize)
-            .unwrap_or(&[])
-    }
-}
-
-/// Flat 1D CSR slab storing per-chain [`SeedCentroidEntry`] slices without jagged `Vec<Vec<T>>` heap indirection.
-#[derive(Default)]
-pub(super) struct ChainSeedCentroidCsr {
-    offsets: Vec<u32>,
-    entries: Vec<SeedCentroidEntry>,
-}
-
-impl ChainSeedCentroidCsr {
-    pub(super) fn with_chain_capacity(num_chains: usize) -> Self {
-        let mut offsets = Vec::with_capacity(num_chains + 1);
-        offsets.push(0);
-        Self {
-            offsets,
-            entries: Vec::with_capacity(num_chains * MAX_ENV_SEED_CENTROIDS),
-        }
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "total seed entries across <= 32 unique chains * 64 seeds <= 2048 fits in u32"
-    )]
-    pub(super) fn push_chain_seeds(&mut self, seeds: impl IntoIterator<Item = SeedCentroidEntry>) {
-        self.entries.extend(seeds);
-        self.offsets.push(self.entries.len() as u32);
-    }
-
-    pub(super) fn seeds_for_chain(&self, chain_idx: usize) -> &[SeedCentroidEntry] {
-        let Some(&start) = self.offsets.get(chain_idx) else {
-            return &[];
-        };
-        let Some(&end) = self.offsets.get(chain_idx + 1) else {
-            return &[];
-        };
-        self.entries
-            .get(start as usize..end as usize)
-            .unwrap_or(&[])
-    }
-}
+/// Flat 1D CSR slab storing per-chain [`SeedCentroidEntry`] slices.
+pub(super) type ChainSeedCentroidCsr = ChainSliceCsr<SeedCentroidEntry>;
 
 /// Synthesized `ColabFold` archive and raw `.a3m` / `.cif` artifacts returned by `VaultService::synthesize_colabfold`.
 #[derive(Clone, Debug)]
@@ -230,7 +180,7 @@ pub struct ColabFoldArchiveBundle {
     pub env_a3m: Option<Vec<u8>>,
     pub pair_a3m: Option<Vec<u8>>,
     pub pdb70_m8: Vec<u8>,
-    pub template_cifs: Vec<(String, Vec<u8>)>,
+    pub template_cifs: Vec<RenderedCifEntry>,
     pub tarball_gz: Bytes,
 }
 

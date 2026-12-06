@@ -451,6 +451,13 @@ impl ClusterPageMaterializeOpts {
         }
     }
 
+    /// Constructs a cluster page request with interactive bounds (`limit <= MAX_FILTER_PAGE_LIMIT`).
+    #[inline]
+    #[must_use]
+    pub fn new(offset: u64, limit: u16, sort: FilterClusterSortOrder) -> Self {
+        Self::interactive(offset, limit.min(MAX_FILTER_PAGE_LIMIT), sort)
+    }
+
     /// Bounded export cluster options allowing up to `max_limit` rows in a single pass.
     #[inline]
     #[must_use]
@@ -469,6 +476,26 @@ impl ClusterPageMaterializeOpts {
             description,
         }
     }
+
+    /// Constructs a bounded export cluster page request clamping `limit` to `max_limit`.
+    #[inline]
+    #[must_use]
+    pub fn new_bounded_export(
+        offset: u64,
+        limit: u16,
+        max_limit: u16,
+        sort: FilterClusterSortOrder,
+        description: FilterDescriptionPolicy,
+    ) -> Self {
+        Self::bounded_export(offset, limit.min(max_limit), max_limit, sort, description)
+    }
+
+    /// Returns the effective clamped row limit (`min(limit, max_limit)`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn effective_limit(self) -> u16 {
+        self.limit.min(self.max_limit)
+    }
 }
 
 /// Lightweight 12-byte `Copy` carrier for Phase 1 federated ranked cluster Top-$K$ selection
@@ -483,6 +510,7 @@ pub(crate) struct RankedClusterKey {
 impl<S: VaultStorage> VaultService<S> {
     /// Returns the read-only `EXPLAIN` query plan for `spec` without scanning vault arenas
     /// (`INV-EXPLAIN-ZERO-SCAN`).
+    #[cfg(test)]
     #[must_use]
     pub fn explain_filter_metadata(
         &self,

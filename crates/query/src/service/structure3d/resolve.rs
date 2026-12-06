@@ -138,75 +138,7 @@ impl FoldedCoreCompleteTier {
     }
 }
 
-/// 5-level effective structural accuracy tier decoupling atomic geometry quality from experimental
-/// vs. predicted origin (`INV-3D-TEMPLATE-TIER-RANK-1`):
-/// `HighResExperimental (<= 2.50 Å) < MediumResExperimental (2.51..3.20 Å) < HighConfidencePredicted (pLDDT >= 70) < LowResOrNmrExperimental (> 3.20 Å / NMR) < LowConfidencePredicted (pLDDT < 70)`.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum StructuralAccuracyTier {
-    /// High-resolution experimental X-ray / Cryo-EM (`0 < resolution <= 2.50 Å`).
-    HighResExperimental = 0,
-    /// Medium-resolution experimental X-ray / Cryo-EM (`2.50 < resolution <= 3.20 Å`).
-    MediumResExperimental = 1,
-    /// High-confidence predicted model (AFDB / `AlphaFold` / Boltz / `ESMFold`, `mean_plddt >= 70`).
-    HighConfidencePredicted = 2,
-    /// Low-resolution experimental (`> 3.20 Å`, e.g., `6XRE_M`) or NMR / unannotated (`res == None`, e.g., `1XQ8_A`).
-    LowResOrNmrExperimental = 3,
-    /// Low-confidence or unannotated predicted model (`mean_plddt < 70`).
-    LowConfidencePredicted = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<StructuralAccuracyTier>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<StructuralAccuracyTier>>() == 1);
-
-impl StructuralAccuracyTier {
-    /// Maximum experimental resolution (`2.50 Å = 250` hundredths) qualifying for [`Self::HighResExperimental`].
-    pub const HIGH_RES_MAX_HUNDREDTHS: u16 = 250;
-    /// Maximum experimental resolution (`3.20 Å = 320` hundredths) qualifying for [`Self::MediumResExperimental`].
-    pub const MEDIUM_RES_MAX_HUNDREDTHS: u16 = 320;
-    /// Minimum predicted `mean_plddt` (`70`) qualifying for [`Self::HighConfidencePredicted`].
-    pub const HIGH_CONF_PLDDT_MIN: u8 = 70;
-
-    /// Classifies modality, quantized resolution hundredths (`0` = unannotated/NMR), and optional
-    /// predicted `mean_plddt` (`0..=100`) into `(StructuralAccuracyTier, resolution_hundredths_key)`.
-    #[inline]
-    #[must_use]
-    pub const fn from_modality_quality(
-        is_experimental: bool,
-        res_hundredths: u16,
-        mean_plddt: Option<u8>,
-    ) -> (Self, u16) {
-        if is_experimental {
-            if res_hundredths > 0 && res_hundredths <= Self::HIGH_RES_MAX_HUNDREDTHS {
-                (Self::HighResExperimental, res_hundredths)
-            } else if res_hundredths > Self::HIGH_RES_MAX_HUNDREDTHS
-                && res_hundredths <= Self::MEDIUM_RES_MAX_HUNDREDTHS
-            {
-                (Self::MediumResExperimental, res_hundredths)
-            } else if res_hundredths > Self::MEDIUM_RES_MAX_HUNDREDTHS {
-                (Self::LowResOrNmrExperimental, res_hundredths)
-            } else {
-                (Self::LowResOrNmrExperimental, u16::MAX)
-            }
-        } else {
-            match mean_plddt {
-                Some(p) if p >= Self::HIGH_CONF_PLDDT_MIN && p <= 100 => {
-                    (Self::HighConfidencePredicted, u16::MAX)
-                }
-                _ => (Self::LowConfidencePredicted, u16::MAX),
-            }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_experimental(self) -> bool {
-        matches!(
-            self,
-            Self::HighResExperimental | Self::MediumResExperimental | Self::LowResOrNmrExperimental
-        )
-    }
-}
+pub use pvault_storage::p3d::StructuralAccuracyTier;
 
 #[inline]
 #[expect(
@@ -550,6 +482,7 @@ pub fn classify_assembly1_partner_species_in_view(
 ///   (`assembly1_homomer_copies >= assembly1_total_chains`).
 /// - Bounded `<= 128` op scan with zero heap allocation on heteromers.
 /// - Fail-safe `false` whenever `chain_id` or a partner lacks a non-zero `TaxId`.
+#[cfg(test)]
 #[must_use]
 pub fn chain_has_cross_species_assembly1_partner(
     p3d_reader: &pvault_storage::p3d::StructureVaultReader<
@@ -858,47 +791,6 @@ impl TemplateRankKey {
             neg_tm_milli: u16::MAX,
             chain_id: cid.get(),
         })
-    }
-
-    /// Constructs a zero-copy `TemplateRankKey` for a `.p3djoin`-certified entry (`>= 95%` identity).
-    /// When `target` is `Some` and the chain carries `PV3DREF1` segments, scores query coverage by
-    /// `effective_target_atom_len` and target completeness against full `chain_entry.span_len` so
-    /// standalone templates beat larger crystallization-fusion hosts (`P0-3a`).
-    #[inline]
-    #[must_use]
-    pub fn from_p3d_join_entry_with_target(
-        entry: P3dJoinEntry,
-        p3d_view: &P3dPinnedIndexView<'_>,
-        target_seq_len: Option<u16>,
-        target: Option<RefSegmentTarget<'_>>,
-    ) -> Self {
-        let pct_id_1d = if entry.flags.is_near_exact_mutant() {
-            95
-        } else {
-            100
-        };
-        let eff_len = match target {
-            Some(t) if !p3d_view.chain_ref_segments(entry.chain_id).is_empty() => {
-                p3d_view.effective_target_atom_len(entry.chain_id, t)
-            }
-            _ => entry.chain_atom_len,
-        };
-        let cov_pct = match target_seq_len {
-            Some(tl) => ratio_pct_u8(u32::from(eff_len), u32::from(tl)),
-            None => 100,
-        };
-        let chain_span_len = p3d_view
-            .chain_entry(entry.chain_id)
-            .map_or(u32::from(entry.chain_atom_len), |c| u32::from(c.span_len));
-        let cov_target_pct = ratio_pct_u8(u32::from(eff_len), chain_span_len);
-        Self::from_p3d_chain_in_view(
-            entry.chain_id,
-            p3d_view,
-            pct_id_1d,
-            eff_len,
-            cov_pct,
-            cov_target_pct,
-        )
     }
 
     /// Constructs a `TemplateRankKey` for a Stage-5 [`P3dStructuralSearchHitDto`], consulting
@@ -2657,6 +2549,7 @@ fn should_skip_assembly_partner_chain(
 /// Admits all Biological Assembly 1 partner chains (`AssemblyPartnerFilter::IncludeAllAssembly1Partners`).
 /// For single-chain monomer audits that exclude cross-species exogenous partners, use
 /// [`compute_pv3dasm2_oligomer_interface_mask_with_filter`].
+#[cfg(test)]
 #[must_use]
 pub fn compute_pv3dasm2_oligomer_interface_mask(
     p3d_reader: &pvault_storage::p3d::StructureVaultReader<
@@ -2674,7 +2567,7 @@ pub fn compute_pv3dasm2_oligomer_interface_mask(
     )
 }
 
-/// Filter-aware sibling of [`compute_pv3dasm2_oligomer_interface_mask`] supporting single-chain
+/// Filter-aware oligomer interface mask (`<= 8.0 Å` $C_\alpha$/$C_\beta$) supporting single-chain
 /// monomer exogenous-partner exclusion (`INV-MPNN-SITE-GATE-MULTINOISE-1`,
 /// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 #[must_use]

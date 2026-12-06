@@ -40,7 +40,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Executes structural `State3Di` homology search with full [`crate::reader::Structural3DiSearchParams`]
-    /// and a 66-field chain-space [`MetadataFilterSpec`] (`INV-3DI-CHAIN-FILTER-PARITY-1`).
+    /// and a 67-field chain-space [`MetadataFilterSpec`] (`INV-3DI-CHAIN-FILTER-PARITY-1`).
     pub fn search_3di_with_params(
         &self,
         query: &str,

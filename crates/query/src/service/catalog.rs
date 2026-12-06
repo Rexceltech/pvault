@@ -394,17 +394,6 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         federated_filter_metadata_with_summary(&self.targets, spec)
     }
 
-    /// Returns the read-only `EXPLAIN` query plan across this resolved vault group (`INV-EXPLAIN-ZERO-SCAN`).
-    pub fn explain_filter_metadata(
-        &self,
-        spec: &MetadataFilterSpec,
-        raw_where: Option<&str>,
-    ) -> anyhow::Result<crate::dsl::QueryExplainPlanDto> {
-        let target_mode =
-            crate::dsl::QueryExplainTargetMode::from_execution_mode(spec.page.explain_mode);
-        self.explain_filter_metadata_with_mode(spec, raw_where, target_mode)
-    }
-
     /// Returns the read-only `EXPLAIN` query plan across this resolved vault group under an
     /// explicit [`crate::dsl::QueryExplainTargetMode`] (`INV-EXPLAIN-ZERO-SCAN`, `INV-TRACK2-EXPLAIN-PARITY-3`).
     pub fn explain_filter_metadata_with_mode(
@@ -445,10 +434,8 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
                     &spec.expr,
                     spec.float_precision(),
                 )?;
-            let (clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_with_opts(
-                &bitmap,
-                cluster_page.to_materialize_opts(),
-            );
+            let (clusters, exact_cnt_opt) =
+                svc.materialize_filtered_cluster_page_with_opts(&bitmap, cluster_page);
             let effective_source = exact_cnt_opt.map_or(
                 cluster_count_source,
                 crate::dsl::ClusterCountSource::Precomputed,
@@ -491,10 +478,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
             let svc = &self.targets[0].1;
             let bm = svc.evaluate_filter_expr_with_precision(&spec.expr, spec.float_precision())?;
             return Ok(svc
-                .materialize_filtered_cluster_page_with_opts(
-                    &bm,
-                    cluster_page.to_materialize_opts(),
-                )
+                .materialize_filtered_cluster_page_with_opts(&bm, cluster_page)
                 .0);
         }
         federated_materialize_filtered_cluster_page(&self.targets, spec, cluster_page)
@@ -1628,23 +1612,6 @@ impl<S: VaultStorage> VaultCatalog<S> {
             }
         }
         None
-    }
-
-    /// Selects the smallest vault key deterministically by `(total_residues, name)`.
-    #[must_use]
-    pub fn smallest_vault_by_residues<V>(
-        vaults: &BTreeMap<VaultIdentifier, V>,
-        total_residues: &BTreeMap<VaultIdentifier, u64>,
-    ) -> Option<VaultIdentifier> {
-        vaults
-            .keys()
-            .min_by_key(|k| {
-                (
-                    total_residues.get(*k).copied().unwrap_or(u64::MAX),
-                    k.as_str(),
-                )
-            })
-            .cloned()
     }
 
     /// Returns all vault keys ordered deterministically by `(total_residues, name)` (capped at `MAX_FEDERATED_VAULTS`).

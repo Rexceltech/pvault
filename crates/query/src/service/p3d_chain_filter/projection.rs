@@ -2,6 +2,7 @@
 //! (`pvault_query::service::p3d_chain_filter::projection`).
 
 use crate::service::{ConformationFilter, VaultService};
+use core::num::NonZeroU32;
 use pvault_core::types::{P3dChainId, SeqId, VaultEntityKind};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::MonotonicRunBitmap;
@@ -133,9 +134,13 @@ pub fn collect_primary_and_domain_seq_ids_for_chain<S: VaultStorage>(
         .map_or(0, |ce| ce.span_len);
     let primary_sid = svc.seq_id_for_p3d_chain(cid);
     let dom_opt = svc.reader().domain_sidecar();
-    let primary_pid = primary_sid
-        .and_then(|sid| dom_opt?.protein_id_for_seq(sid))
-        .filter(|&pid| pid != u32::MAX);
+    let domain_protein_id = |sid: SeqId| -> Option<NonZeroU32> {
+        dom_opt?
+            .protein_id_for_seq(sid)
+            .and_then(|pid| pid.checked_add(1))
+            .and_then(NonZeroU32::new)
+    };
+    let primary_pid = primary_sid.and_then(domain_protein_id);
     let mut single_chain_bm = RoaringBitmap::new();
     single_chain_bm.insert(cid.get());
     let joined = collect_service_seq_ids_for_chains(svc, p3d, &single_chain_bm, scope_bm);
@@ -146,7 +151,7 @@ pub fn collect_primary_and_domain_seq_ids_for_chain<S: VaultStorage>(
         let is_primary = primary_sid.is_some_and(|ps| ps.get() == raw_sid);
         let same_protein = primary_pid.is_some()
             && SeqId::new(raw_sid)
-                .and_then(|s| dom_opt?.protein_id_for_seq(s))
+                .and_then(domain_protein_id)
                 .is_some_and(|pid| Some(pid) == primary_pid);
         let is_subspan = if let (Some(j), Some(s)) = (join_opt, SeqId::new(raw_sid)) {
             j.collect_entries_for_seq(s, &mut run_buf);

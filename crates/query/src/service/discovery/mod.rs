@@ -6,19 +6,20 @@ pub(crate) mod federated_filter;
 
 pub use federated::{
     CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
-    federated_search_3di_with_params, federated_search_3di_with_resolution_siblings,
-    federated_search_homologs, federated_search_prosite,
+    federated_search_3di_with_resolution_siblings, federated_search_homologs,
+    federated_search_prosite,
 };
-#[cfg(test)]
-pub(crate) use federated_filter::federated_export_filtered_cluster_fasta;
 pub use federated_filter::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, encode_cluster_centroid_fasta,
-    federated_evaluate_vault_bitmaps_with_summary, federated_explain_filter_metadata,
-    federated_explain_filter_metadata_with_mode, federated_export_filtered_fasta,
-    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
-    federated_materialize_cluster_page_from_bitmaps, federated_materialize_filtered_cluster_page,
-    federated_materialize_filtered_seq_page, federated_materialize_seq_page_from_bitmaps,
-    validate_cluster_sort_window,
+    federated_evaluate_vault_bitmaps_with_summary, federated_explain_filter_metadata_with_mode,
+    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_materialize_cluster_page_from_bitmaps,
+    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
+    federated_materialize_seq_page_from_bitmaps, validate_cluster_sort_window,
+};
+#[cfg(test)]
+pub(crate) use federated_filter::{
+    federated_explain_filter_metadata, federated_export_filtered_cluster_fasta,
 };
 
 use crate::dsl::FilterPageRequest;

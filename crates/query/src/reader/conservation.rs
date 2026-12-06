@@ -312,8 +312,9 @@ pub fn compute_ekeberg_weights_and_neff(
 /// sequence depth (`M_eff = sum(1 / m_s)`) at `80%` (`4/5`) symmetric non-gap Jaccard
 /// identity over a flat row-major `n_rows × l_cols` canonical AA matrix (`0..20` = canonical AA,
 /// `>= 20` = gap/non-canonical), with bit-exact `N!`-permutation invariance (`INV-S3A-5`).
+#[cfg(test)]
 #[must_use]
-pub fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f32 {
+fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f32 {
     if n_rows == 0 || l_cols == 0 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
         return 0.0;
     }
