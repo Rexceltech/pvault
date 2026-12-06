@@ -408,12 +408,15 @@ fn try_bfs_augment_from(
         let even_u = queue[head];
         head += 1;
         for &(nbr_v, edge_idx) in &adj[even_u] {
-            if parent_odd[nbr_v].is_some() || nbr_v == root {
+            // Maintain strict `EVEN ∩ ODD = ∅` disjointness on general (possibly non-bipartite)
+            // graphs so backtracking strictly decreases BFS depth by 2 per step and never cycles
+            // or corrupts matching symmetry on odd cycles (`INV-W3-2`).
+            if visited_even[nbr_v] || parent_odd[nbr_v].is_some() {
                 continue;
             }
             if let Some((next_even, _)) = matched[nbr_v] {
-                parent_odd[nbr_v] = Some((even_u, edge_idx));
-                if !visited_even[next_even] {
+                if !visited_even[next_even] && parent_odd[next_even].is_none() {
+                    parent_odd[nbr_v] = Some((even_u, edge_idx));
                     visited_even[next_even] = true;
                     queue.push(next_even);
                 }

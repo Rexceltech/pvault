@@ -1579,6 +1579,40 @@ fn wave3_non_greedy_optimal_disulfide_matching_permutation_and_large_graph() {
     }
     let path16_matched = solve_optimal_disulfide_matching(&path16_edges);
     assert_eq!(path16_matched.len(), 8);
+
+    // Non-bipartite |V| = 14 (> 12) component containing the odd-cycle motif `0-1==2, 2-3==4,
+    // 4-2, 1-5` connected to a tail `5..13`: must terminate finitely and emit strictly
+    // pairwise-disjoint disulfide pairs (zero infinite loop / zero asymmetric match corruption).
+    let mut odd14_edges = vec![
+        make_edge(1, 2, 2.03, DisulfideEvidenceKind::SgHeavyAtomVerified),
+        make_edge(3, 4, 2.03, DisulfideEvidenceKind::SgHeavyAtomVerified),
+        make_edge(0, 1, 2.15, DisulfideEvidenceKind::SgHeavyAtomVerified),
+        make_edge(2, 3, 2.15, DisulfideEvidenceKind::SgHeavyAtomVerified),
+        make_edge(2, 4, 2.18, DisulfideEvidenceKind::SgHeavyAtomVerified),
+        make_edge(1, 5, 2.20, DisulfideEvidenceKind::SgHeavyAtomVerified),
+    ];
+    for u in 5..13 {
+        odd14_edges.push(make_edge(
+            u,
+            u + 1,
+            if u % 2 == 0 { 2.04 } else { 2.22 },
+            DisulfideEvidenceKind::SgHeavyAtomVerified,
+        ));
+    }
+    let odd14_matched = solve_optimal_disulfide_matching(&odd14_edges);
+    let mut seen_nodes = std::collections::BTreeSet::new();
+    for e in &odd14_matched {
+        assert_ne!(e.atom_i, e.atom_j);
+        assert!(
+            seen_nodes.insert(e.atom_i) && seen_nodes.insert(e.atom_j),
+            "every cysteine may participate in at most one disulfide pair: {odd14_matched:?}"
+        );
+    }
+    assert!(
+        odd14_matched.len() >= 6,
+        "odd-cycle |V|=14 component must recover valid matching without corruption (got {})",
+        odd14_matched.len()
+    );
 }
 
 #[test]

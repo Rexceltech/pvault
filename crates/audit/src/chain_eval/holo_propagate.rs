@@ -2186,7 +2186,7 @@ impl SameAccessionCofactorCensus {
             let occupancy =
                 self.family_occupancy_for_parts(agg.family, agg.holo_entries, agg.canon_span);
             if occupancy.total_entries < 2
-                || u32::from(occupancy.holo_entries).saturating_mul(4)
+                || u32::from(occupancy.holo_entries).saturating_mul(2)
                     < u32::from(occupancy.total_entries)
             {
                 continue;
@@ -2248,7 +2248,6 @@ struct SiblingCensusScope<'a> {
 struct SiblingChainScanItem<'a> {
     c_idx: usize,
     segs: &'a [RawRefSeqSegment],
-    chain_canon_span: Option<(u16, u16)>,
     rep_key: (u16, u32),
 }
 
@@ -2268,13 +2267,6 @@ fn scan_sibling_chain_ligands(
             && e.code.classify_cofactor() != Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
             && passes_chain_local_contact_dist(e.chemistry)
     });
-    // Fast containment path: when the entire sibling chain lies strictly within the primary
-    // construct's canonical span, every chain-local ligand automatically overlaps
-    // `primary_canon_span` without unpacking `chain_gap_runs`.
-    let chain_contained_in_primary = match (item.chain_canon_span, scope.primary_canon_span) {
-        (Some((c_lo, c_hi)), Some((p_lo, p_hi))) => c_lo >= p_lo && c_hi <= p_hi,
-        _ => false,
-    };
     let mut cached_gap_runs: Option<&[pvault_core::types::PolymerGapRun]> = None;
     for lig in soa.chain_ligand_entries_iter(c_idx) {
         if is_excluded_glycan_or_buffer_sugar(lig.code)
@@ -2294,9 +2286,8 @@ fn scan_sibling_chain_ligands(
         {
             continue;
         }
-        let lig_span = if chain_contained_in_primary {
-            item.chain_canon_span
-        } else if let (Some(acc_b), false) = (scope.target_acc_bytes, item.segs.is_empty()) {
+        let lig_span = if let (Some(acc_b), false) = (scope.target_acc_bytes, item.segs.is_empty())
+        {
             let gap_runs = *cached_gap_runs.get_or_insert_with(|| soa.chain_gap_runs(c_idx));
             let Some(l_sp) = project_atoms_to_target_acc_canonical_span(
                 item.segs,
@@ -2404,7 +2395,6 @@ fn collect_same_accession_cofactor_census(
             &SiblingChainScanItem {
                 c_idx,
                 segs,
-                chain_canon_span,
                 rep_key,
             },
             scope,

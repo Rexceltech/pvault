@@ -790,6 +790,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     );
                 },
             );
+        } else if let Some(top_cert) = certified.iter().min_by_key(|c| c.sort_key)
+            && top_cert.sort_key.neg_pct_id_1d.0 >= 90
+            && let Some(sec_acc) = p3d.secondary_accession(top_cert.cid)
+        {
+            for_each_accession_join_chain(p3d, sec_acc, |cid| {
+                if certified
+                    .binary_search_by_key(&cid.get(), |c| c.cid.get())
+                    .is_err()
+                {
+                    push_exp_cid_candidate(
+                        &mut unverified,
+                        rank_ctx,
+                        cid,
+                        ExpCandidatePushMode::UnverifiedPruned { incumbent_best_key },
+                    );
+                }
+            });
         }
 
         certified.sort_unstable_by_key(|c| c.sort_key);
@@ -939,6 +956,123 @@ fn push_structural_hit_exp_candidates(
     }
 }
 
+/// Counts in-register residue mismatches along an exact diagonal anchored at `(c0, q0)` (stopping
+/// conservatively at crystallographic loop gaps where neither `+1` nor `+2` stays in register so
+/// gapped WT crystals incur zero false rejections). Returns `true` as soon as the counted
+/// in-register mismatches strictly exceed `max_allowed_mismatches`.
+fn diagonal_exceeds_mismatch_budget(
+    cand: &[Residue],
+    query: &[Residue],
+    c0: usize,
+    q0: usize,
+    seed_len: usize,
+    max_allowed_mismatches: usize,
+) -> bool {
+    let stays_in_register_fwd = |c: usize, q: usize| -> bool {
+        (c + 1 < cand.len() && q + 1 < query.len() && cand[c + 1] == query[q + 1])
+            || (c + 2 < cand.len() && q + 2 < query.len() && cand[c + 2] == query[q + 2])
+    };
+    let stays_in_register_bwd = |c: usize, q: usize| -> bool {
+        (c > 0 && q > 0 && cand[c - 1] == query[q - 1])
+            || (c >= 2 && q >= 2 && cand[c - 2] == query[q - 2])
+    };
+    let mut mismatches = 0usize;
+    let mut c = c0 + seed_len;
+    let mut q = q0 + seed_len;
+    while c < cand.len() && q < query.len() {
+        if cand[c] != query[q] {
+            if stays_in_register_fwd(c, q) {
+                mismatches += 1;
+                if mismatches > max_allowed_mismatches {
+                    return true;
+                }
+            } else {
+                break;
+            }
+        }
+        c += 1;
+        q += 1;
+    }
+    let mut cb = c0;
+    let mut qb = q0;
+    while cb > 0 && qb > 0 {
+        cb -= 1;
+        qb -= 1;
+        if cand[cb] != query[qb] {
+            if stays_in_register_bwd(cb, qb)
+                || (cb + 2 < cand.len()
+                    && qb + 2 < query.len()
+                    && cand[cb + 1..=cb + 2] == query[qb + 1..=qb + 2])
+            {
+                mismatches += 1;
+                if mismatches > max_allowed_mismatches {
+                    return true;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-`NeRF` pre-filter (`INV-CORE-CANDIDATE-NO-STARVE-2`): when a high-identity experimental
+/// incumbent (`bk_pct_id >= 95%`) is already held in the same `(coverage_tier, accuracy_tier)`,
+/// skips ultra-high-res point-mutant or alternate-isoform crystals (e.g. KRAS-4B `G12C`/`G12D`
+/// crystals when auditing KRAS-4A) whose in-register mismatch count strictly exceeds
+/// `(query.len() * (100 - bk_pct_id)) / 100`, preventing them from starving higher-resolution
+/// WT/isoform-matched crystals without burning 3D `NeRF` decode slots.
+fn packed_chain_exceeds_identity_mismatch_budget(
+    packed_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
+    cid: P3dChainId,
+    query: &[Residue],
+    min_pct_id_required: u8,
+    buf: &mut Vec<Residue>,
+) -> bool {
+    const SEED_LEN: usize = 8;
+    const MAX_PREFILTER_LEN: usize = 2_048;
+    let Some(table) = packed_table else {
+        return false;
+    };
+    let q_len = query.len();
+    if q_len < SEED_LEN * 3 || min_pct_id_required < 95 {
+        return false;
+    }
+    let Ok((packed, len)) = table.chain_residues_packed(cid) else {
+        return false;
+    };
+    let c_len = usize::from(len);
+    if !(SEED_LEN..=MAX_PREFILTER_LEN).contains(&c_len) {
+        return false;
+    }
+    buf.clear();
+    buf.reserve(c_len.saturating_sub(buf.capacity()));
+    let _ = pvault_core::simd::visit_packed_residues_5bit(packed, len, |_idx, res| {
+        buf.push(res);
+        core::ops::ControlFlow::<()>::Continue(())
+    });
+    let max_allowed_mismatches =
+        (q_len.saturating_mul(usize::from(100u8.saturating_sub(min_pct_id_required)))) / 100;
+    for frac_num in [1usize, 3, 5] {
+        let q_seed_start = (q_len.saturating_sub(SEED_LEN) * frac_num) / 6;
+        let seed = &query[q_seed_start..q_seed_start + SEED_LEN];
+        let Some(c_seed_start) = buf.windows(SEED_LEN).position(|w| w == seed) else {
+            continue;
+        };
+        if diagonal_exceeds_mismatch_budget(
+            buf,
+            query,
+            c_seed_start,
+            q_seed_start,
+            SEED_LEN,
+            max_allowed_mismatches,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn promote_best_experimental_candidate(
         self,
@@ -953,6 +1087,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .structure_vault()
             .and_then(|p3d| p3d.packed_residue_table());
         let mut inspected = 0usize;
+        let mut prefilter_buf: Vec<Residue> = Vec::new();
         for cand in candidates {
             let has_exact_wt_exp = state
                 .best_key
@@ -969,6 +1104,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 if order == ExpCandidateOrder::ByLowerBound {
                     break;
                 }
+                continue;
+            }
+            if order == ExpCandidateOrder::ByLowerBound
+                && let Some(bk) = state.best_key
+                && bk.is_experimental()
+                && bk.neg_pct_id_1d.0 >= 95
+                && cand.lb_key.coverage_tier == bk.coverage_tier
+                && cand.lb_key.accuracy_tier == bk.accuracy_tier
+                && packed_chain_exceeds_identity_mismatch_budget(
+                    packed_table.as_ref(),
+                    cand.cid,
+                    query.residues,
+                    bk.neg_pct_id_1d.0,
+                    &mut prefilter_buf,
+                )
+            {
                 continue;
             }
             inspected += 1;

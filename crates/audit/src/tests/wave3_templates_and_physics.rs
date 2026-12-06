@@ -546,3 +546,188 @@ fn wave3_req4_unified_holo_consensus_keeps_pooled_gtp_family_across_analogs() {
         rep_ras.cofactors
     );
 }
+
+#[test]
+fn wave3_req4_stage3_sibling_recovery_requires_50pct_majority_rejects_25pct_minority() {
+    let seq_min = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_maj = "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYM";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID MinFam\nP81001 {seq_min}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID MajFam\nP81002 {seq_maj}\n//\n"
+    );
+    // Case 1 (P81001): 2/8 (25%) minority HEM siblings MUST NOT impute HEM onto apo primary `1A00_A`.
+    let mut entries = vec![
+        plain_exp_entry("1A00_A", Some("P81001"), seq_min, 0, 1.40),
+        holo_exp_entry(
+            "1H01_A",
+            Some("P81001"),
+            seq_min,
+            0,
+            1.60,
+            b"HEM",
+            &[16, 17, 18],
+        ),
+        holo_exp_entry(
+            "1H02_A",
+            Some("P81001"),
+            seq_min,
+            0,
+            1.70,
+            b"HEM",
+            &[16, 17, 18],
+        ),
+    ];
+    for i in 1..=5u32 {
+        entries.push(plain_exp_entry(
+            &format!("1A0{i}_A"),
+            Some("P81001"),
+            seq_min,
+            0,
+            1.80 + (i as f32) * 0.05,
+        ));
+    }
+    // Case 2 (P81002): 4/8 (50%) pooled GuanineNucleotide siblings MUST recover onto apo `2A00_A`.
+    entries.push(plain_exp_entry("2A00_A", Some("P81002"), seq_maj, 0, 1.40));
+    for (acc, code) in [
+        ("2G01_A", b"GNP".as_slice()),
+        ("2G02_A", b"GDP"),
+        ("2G03_A", b"GTP"),
+        ("2G04_A", b"GCP"),
+    ] {
+        entries.push(holo_exp_entry(
+            acc,
+            Some("P81002"),
+            seq_maj,
+            0,
+            1.60,
+            code,
+            &[10, 11, 12, 13],
+        ));
+    }
+    for i in 1..=3u32 {
+        entries.push(plain_exp_entry(
+            &format!("2A0{i}_A"),
+            Some("P81002"),
+            seq_maj,
+            0,
+            1.90,
+        ));
+    }
+
+    let h = build_service_with_entries(&sto, &[], entries);
+    let rep_min = audit_fasta(&h.service, &format!(">1A00_A\n{seq_min}\n"));
+    assert!(
+        !rep_min.cofactors.iter().any(|c| c.label == "HEM"),
+        "2/8 (25%) minority sibling HEM must NOT be imputed onto apo primary: {:?}",
+        rep_min.cofactors
+    );
+    let rep_maj = audit_fasta(&h.service, &format!(">2A00_A\n{seq_maj}\n"));
+    assert!(
+        rep_maj
+            .cofactors
+            .iter()
+            .any(|c| matches!(c.label.as_str(), "GNP" | "GDP" | "GTP" | "GCP")),
+        "4/8 (50%) pooled GuanineNucleotide siblings must recover onto apo primary: {:?}",
+        rep_maj.cofactors
+    );
+}
+
+#[test]
+fn wave3_req4_chimeric_fusion_bleed_excluded_and_multidomain_pocket_span_preserved() {
+    let dom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKR";
+    let dom_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTISRDNSK";
+    let fusion_partner =
+        "KTVQELKDRFAGLPEVIKQALENAGVSVEQLKQIAQDLKNRPLSDVIKQFLENAGLSVEQLKQIAQDLKNRPLSDVIK";
+    let full_ab = format!("{dom_a}{dom_b}");
+    let chim_seq = format!("{dom_a}{fusion_partner}");
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID ChimBleedFam\nP82001 {dom_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID MultiDomSpanFam\nP82002 {full_ab}\n//\n"
+    );
+
+    let acc1 = RawRefSeqSegment::encode_ref_accession("P82001").expect("acc1");
+    let acc_part = RawRefSeqSegment::encode_ref_accession("P99998").expect("acc_part");
+    let acc2 = RawRefSeqSegment::encode_ref_accession("P82002").expect("acc2");
+    let len_a = u16::try_from(dom_a.len()).expect("len_a");
+    let len_b = u16::try_from(dom_b.len()).expect("len_b");
+    let len_p = u16::try_from(fusion_partner.len()).expect("len_p");
+    let mk_seg = |acc: [u8; 16], s: u16, e: u16, rs: u16, re: u16, flags: u8| RawRefSeqSegment {
+        chain_atom_start: s,
+        chain_atom_end: e,
+        ref_start_1based: rs,
+        ref_end_1based: re,
+        ref_accession: acc,
+        flags,
+        reserved: [0; 7],
+    };
+
+    // Case 1 (P82001): chimeric sibling binds HEM strictly on the fusion partner segment
+    // (`len_a + 10..len_a + 12`), NOT on P82001 (`0..len_a`). Apo primary `3A00_A` MUST NOT
+    // count those fusion-partner ligands as P82001 holo hits!
+    let mut entries = vec![RefAsmEntry {
+        chain: TestP3dChainSpec::new("3A00_A", dom_a)
+            .secondary("P82001")
+            .resolution(1.50)
+            .build(),
+        asm: asm_standalone(1),
+        ref_segments: vec![mk_seg(acc1, 0, len_a, 1, len_a, 1)],
+    }];
+    for acc in ["3C01_A", "3C02_A"] {
+        entries.push(RefAsmEntry {
+            chain: TestP3dChainSpec::new(acc, &chim_seq)
+                .secondary("P82001")
+                .resolution(1.60)
+                .cofactors(
+                    vec![CofactorCode::from_ascii_const(b"HEM")],
+                    vec![len_a + 10, len_a + 11, len_a + 12],
+                )
+                .build(),
+            asm: asm_standalone(1),
+            ref_segments: vec![
+                mk_seg(acc1, 0, len_a, 1, len_a, 1),
+                mk_seg(acc_part, len_a, len_a + len_p, 1, len_p, 0),
+            ],
+        });
+    }
+
+    // Case 2 (P82002): full-length primary `4F00_A` (`1..len_a+len_b`) binds HEM strictly in
+    // Domain A (`16..18`), alongside 5 unrelated Domain-B-only apo PDBs (`len_a+1..len_a+len_b`).
+    // Pocket-local `lig_span` (`16..18`) MUST NOT widen to full-chain span (`1..len_a+len_b`),
+    // so Domain-B-only apo PDBs never inflate Domain A's denominator to 1/6 (< 25%)!
+    entries.push(RefAsmEntry {
+        chain: TestP3dChainSpec::new("4F00_A", &full_ab)
+            .secondary("P82002")
+            .resolution(1.50)
+            .cofactors(
+                vec![CofactorCode::from_ascii_const(b"HEM")],
+                vec![16, 17, 18],
+            )
+            .build(),
+        asm: asm_standalone(1),
+        ref_segments: vec![mk_seg(acc2, 0, len_a + len_b, 1, len_a + len_b, 1)],
+    });
+    for i in 1..=5u32 {
+        entries.push(RefAsmEntry {
+            chain: TestP3dChainSpec::new(&format!("4B0{i}_A"), dom_b)
+                .secondary("P82002")
+                .resolution(1.70)
+                .build(),
+            asm: asm_standalone(1),
+            ref_segments: vec![mk_seg(acc2, 0, len_b, len_a + 1, len_a + len_b, 1)],
+        });
+    }
+
+    let h = build_service_with_ref_entries(&sto, entries);
+    let rep_chim = audit_fasta(&h.service, &format!(">3A00_A\n{dom_a}\n"));
+    assert!(
+        !rep_chim.cofactors.iter().any(|c| c.label == "HEM"),
+        "Fusion-partner-only HEM on chimeric sibling must not bleed into P82001: {:?}",
+        rep_chim.cofactors
+    );
+    let rep_multi = audit_fasta(&h.service, &format!(">4F00_A\n{full_ab}\n"));
+    assert!(
+        rep_multi.cofactors.iter().any(|c| c.label == "HEM"),
+        "Domain-B-only apo PDBs must not inflate Domain-A HEM denominator on full-length primary: {:?}",
+        rep_multi.cofactors
+    );
+}
