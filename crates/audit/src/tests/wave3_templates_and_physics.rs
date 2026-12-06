@@ -10,12 +10,13 @@ use super::fixtures::{
 use super::surface_cys_cofactors::{build_service_with_entries, holo_exp_entry, plain_exp_entry};
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, FitnessEvalOutcome, InterchainDisulfideCoverage,
-    SidechainResolutionTrust, SurfaceCysEval, SurfaceCysEvalContext, UnmodeledSecretedCysGuard,
+    SurfaceCysEval, SurfaceCysEvalContext, UnmodeledSecretedCysGuard,
 };
 use crate::dto::ChainSurfaceAuditDto;
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::{
-    ChainStructuralModel, DomainResidueMap, DomainTopologySpan, ProjectedDomain3d,
+    ChainStructuralModel, Domain3dModality, DomainResidueMap, DomainTopologySpan, LowResGuardScope,
+    ProjectedDomain3d, SidechainGuardState,
 };
 use crate::surface_and_rescue::AfdbDisorderTrack;
 use crate::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
@@ -107,7 +108,7 @@ fn make_domain_model(
 ) -> ChainStructuralModel {
     let len = seq.len();
     let len_u16 = u16::try_from(len).expect("u16");
-    let fold_authority = crate::structural_model::classify_3d_fold_authority(&template);
+    let modality = Domain3dModality::classify(&template, is_heteromeric_assembly1);
     let dom = ProjectedDomain3d {
         topology: DomainTopologySpan::Contiguous(
             ConstructSpan1::from_raw_1based(1, len_u16).expect("span"),
@@ -121,9 +122,8 @@ fn make_domain_model(
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
-        fold_authority,
+        modality,
         afdb_disorder_track,
-        is_heteromeric_assembly1,
     };
     ChainStructuralModel {
         primary_template: Some(template),
@@ -370,9 +370,11 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
             expressed_residues: &seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
-            sidechain_resolution_trust: SidechainResolutionTrust::AllLowResGuarded,
-            abstained_low_res_free_cys_count: 1,
-            guarded_low_res_max_a_x100: NonZeroU16::new(460),
+            sidechain_guard: SidechainGuardState::LowResGuarded {
+                scope: LowResGuardScope::AllDomains,
+                abstained_free_cys: 1,
+                worst_res_x100: NonZeroU16::new(460),
+            },
         },
     );
     assert!(
@@ -729,5 +731,655 @@ fn wave3_req4_chimeric_fusion_bleed_excluded_and_multidomain_pocket_span_preserv
         rep_multi.cofactors.iter().any(|c| c.label == "HEM"),
         "Domain-B-only apo PDBs must not inflate Domain-A HEM denominator on full-length primary: {:?}",
         rep_multi.cofactors
+    );
+}
+
+#[test]
+fn wave3b_req1_domain3d_modality_exhaustive_capabilities_and_boundaries() {
+    use crate::structural_model::{
+        DisorderOverlayPolicy, DisulfideAuthority, ExpAtomicTier, SidechainAuthority,
+    };
+    use pvault_3d::GlobularFoldAuthority::{GlobularCompact, NonGlobularExtended};
+
+    let m_300 = Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(3.00),
+        false,
+        GlobularCompact,
+    );
+    assert_eq!(
+        m_300,
+        Domain3dModality::ExperimentalAtomic {
+            tier: ExpAtomicTier::ApoNegativeCapable,
+            heteromeric: false,
+            fold: GlobularCompact,
+        }
+    );
+    assert!(m_300.can_assert_apo_negative_cofactor());
+    assert_eq!(m_300.sidechain_authority(), SidechainAuthority::FullAtomic);
+    assert_eq!(
+        m_300.disulfide_authority(),
+        DisulfideAuthority::ExperimentalSgVerified
+    );
+    assert_eq!(
+        m_300.disorder_overlay_policy(),
+        DisorderOverlayPolicy::ExperimentalAtomicSelf
+    );
+
+    let m_320 = Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(3.20),
+        true,
+        GlobularCompact,
+    );
+    assert!(!m_320.can_assert_apo_negative_cofactor());
+    assert!(m_320.is_heteromeric_assembly1());
+    assert_eq!(m_320.sidechain_authority(), SidechainAuthority::FullAtomic);
+    assert_eq!(
+        m_320.disorder_overlay_policy(),
+        DisorderOverlayPolicy::ExperimentalCompactPreserveCore { afdb_floor: 50 }
+    );
+
+    let m_350 = Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(3.50),
+        false,
+        GlobularCompact,
+    );
+    assert_eq!(m_350.sidechain_authority(), SidechainAuthority::FullAtomic);
+
+    let m_351 = Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(3.51),
+        false,
+        GlobularCompact,
+    );
+    assert_eq!(
+        m_351.sidechain_authority(),
+        SidechainAuthority::AbstainLowRes
+    );
+
+    let m_nmr_ext = Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(f32::NAN),
+        true,
+        NonGlobularExtended,
+    );
+    assert_eq!(
+        m_nmr_ext,
+        Domain3dModality::ExperimentalNmrExtended { heteromeric: true }
+    );
+    assert_eq!(
+        m_nmr_ext.disorder_overlay_policy(),
+        DisorderOverlayPolicy::DeferToAfdb { afdb_floor: 70 }
+    );
+    assert_eq!(m_nmr_ext.with_verified_disulfide_pairs(1), m_nmr_ext);
+    let m_nmr_promoted = m_nmr_ext.with_verified_disulfide_pairs(2);
+    assert_eq!(
+        m_nmr_promoted,
+        Domain3dModality::ExperimentalNmrCompact { heteromeric: true }
+    );
+    assert!(m_nmr_promoted.is_heteromeric_assembly1());
+    assert_eq!(m_nmr_promoted.fold_authority(), GlobularCompact);
+    assert_eq!(
+        m_nmr_promoted.disorder_overlay_policy(),
+        DisorderOverlayPolicy::ExperimentalCompactPreserveCore { afdb_floor: 50 }
+    );
+
+    let m_pred = Domain3dModality::classify_with_fold(
+        Some(StructureSource::AfdbSwissProt),
+        None,
+        false,
+        NonGlobularExtended,
+    );
+    assert_eq!(
+        m_pred.disulfide_authority(),
+        DisulfideAuthority::ApoPredictedMaskZnfPfam
+    );
+    assert_eq!(
+        m_pred.disorder_overlay_policy(),
+        DisorderOverlayPolicy::PredictedSelf { floor: 70 }
+    );
+}
+
+#[test]
+fn wave3b_req2_nmr_compact_disulfide_core_preserved_under_non_globular_precursor_afdb() {
+    // Models Insulin 2KQP_A (NMR, 3 disulfides, mature core aa 25..=110) paired with full-length
+    // precursor AF-P01308-F1 (NonGlobularExtended with pLDDT 58 on folded A/B chains and 38 on SP/C).
+    let seq = parse_res(&"AEKLAEKLQR".repeat(11)); // 110 aa
+    let len = seq.len();
+    let straight_atoms = make_straight_helix_atoms(&seq);
+    let mut afdb_q = vec![38u8; len];
+    afdb_q[24..54].fill(60); // B-chain: 50 <= pLDDT < 70
+    afdb_q[89..110].fill(58); // A-chain: 50 <= pLDDT < 70
+    let afdb_p3d = make_precomputed_with_quality(
+        10,
+        "AF-P01308-F1",
+        StructureSource::AfdbSwissProt,
+        None,
+        &seq,
+        straight_atoms.clone(),
+        afdb_q,
+    );
+    let nmr_p3d = make_precomputed_with_quality(
+        11,
+        "2KQP_A",
+        StructureSource::WwPdb,
+        None,
+        &seq,
+        straight_atoms,
+        vec![0u8; len],
+    );
+    let mut model = make_domain_model(
+        &seq,
+        nmr_p3d,
+        Some(AfdbDisorderTrack {
+            p3d: afdb_p3d,
+            projection: AtomConstructProjection::<Construct>::identity(len),
+        }),
+        false,
+    );
+    // Promote NMR modality via >= 2 verified covalent disulfides (3 disulfides on Insulin).
+    model.domains[0].modality = model.domains[0].modality.with_verified_disulfide_pairs(3);
+    let spans = model.compute_unmodeled_3d_spans(len);
+    assert_eq!(
+        spans,
+        vec![
+            ConstructSpan1::from_raw_1based(1, 24).expect("sp"),
+            ConstructSpan1::from_raw_1based(55, 89).expect("c-pep"),
+        ],
+        "ExperimentalNmrCompact must preserve folded A/B chains (pLDDT 58-60) under NonGlobularExtended precursor AFDB: {spans:?}"
+    );
+}
+
+fn run_apo_znf_eval_fixture(
+    source: StructureSource,
+    res_a: Option<f32>,
+    residues: &[Residue],
+    atoms: &[BackboneResidueAtoms],
+) -> crate::surface_and_rescue::UnifiedDomain3dOutcome {
+    use crate::linkers_orthologs::LabeledDomainSpan;
+    use crate::structural_model::{
+        AdmittedChainDomains, AdmittedDomainTemplate, TemplateCoverKind,
+    };
+    use crate::surface_and_rescue::{
+        PdomCompletenessContext, PrecomputedChainSpineCore, UnifiedDomain3dEvalInput,
+    };
+    use pvault_core::biophysics::{
+        CleavageEvalOptions, compute_soluble_core_crop,
+        evaluate_cleavage_and_mature_profile_with_options,
+    };
+    use pvault_core::types::PolypeptideSlice;
+
+    let acc = if source.is_experimental() {
+        "1ZNF_A"
+    } else {
+        "AF-P35637-F1"
+    };
+    let p3d = make_precomputed_with_quality(
+        20,
+        acc,
+        source,
+        res_a,
+        residues,
+        atoms.to_vec(),
+        vec![88u8; residues.len()],
+    );
+    let poly = PolypeptideSlice::full_length(residues);
+    let crop = compute_soluble_core_crop(poly);
+    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions::default(),
+    );
+    let mut spine = crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(residues.len());
+    spine.pre_resolved_3d = Some(Arc::clone(&p3d));
+    spine.core = PrecomputedChainSpineCore::build(poly, Some(p3d.as_ref()));
+    let seq_str: String = residues.iter().map(|r| r.to_char()).collect();
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Znf\nZNF/1-{} {seq_str}\n//\n",
+        residues.len()
+    );
+    let h = super::fixtures::open_sto_vault(&sto);
+    let audit = crate::AuditSvc(&h.service);
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let dom = AdmittedDomainTemplate {
+        topology: DomainTopologySpan::Contiguous(
+            ConstructSpan1::from_raw_1based(1, u16::try_from(residues.len()).expect("u16"))
+                .expect("span"),
+        ),
+        residue_map: DomainResidueMap::identity(residues.len()),
+        modality: Domain3dModality::classify(&p3d, false),
+        p3d,
+        afdb_disorder_track: None,
+        proj: AtomConstructProjection::identity(residues.len()),
+        provenance_segments: Vec::new(),
+        evo: None,
+        holo: None,
+        from_primary_spine: true,
+        surface_eligible: true,
+    };
+    let pdom_spans = [LabeledDomainSpan {
+        span: ConstructSpan1::from_raw_1based(1, 55).expect("znf span"),
+        family_name: Some("PF00641.22 (zf-RanBP)".to_owned()),
+        canonical_len_bounds: None,
+    }];
+    audit.evaluate_chain_domains_surface_and_rescue(
+        AdmittedChainDomains {
+            cover_kind: TemplateCoverKind::SingleSpine,
+            domains: vec![dom],
+        },
+        &UnifiedDomain3dEvalInput {
+            construct_slice: poly,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            spine: &spine,
+            cargo_cleavage_profile: &cleavage,
+            topology_spans: &crop.topology_spans,
+            signal_peptide_cleavage_pos: crop.signal_peptide_cleavage_pos,
+            has_signal_peptide: false,
+            labeled_domains: &pdom_spans,
+            pdom: PdomCompletenessContext::default(),
+            resolved_3d_mask: pvault_core::types::FrameMask::from_vec(vec![true; residues.len()]),
+            single_track_fold_authority: None,
+            suite: crate::chain_eval::AuditSuiteRequest::default(),
+        },
+        &mut mpnn_cache,
+    )
+}
+
+#[test]
+fn wave3b_req3_apo_afdb_znf_3d_gated_masking_monotonicity_and_experimental_separation() {
+    let mut seq = parse_res(&"AEKLQRAEKL".repeat(7));
+    // Non-PROSITE spacing inside PF00641 (`zf-RanBP`, 10..42) plus a distant non-coordinating Cys46.
+    for &idx in &[10usize, 18, 26, 34, 45] {
+        seq[idx] = Residue::C;
+    }
+    let mut atoms = synthesize_compact_globular_backbone(&seq);
+    // Converging Cα→Cβ pair at (10, 26) (`d(Cβ)=3.80 Å`, `d(Cα)=6.20 Å`) + 2 nearby cage donors
+    // within `10.5 Å` (no PROSITE knuckle; apo-AFDB PF00641 mask suppresses the false disulfide,
+    // while an experimental PDB preserves the disulfide).
+    atoms[10].ca = [-3.1, 0.0, 0.0];
+    atoms[10].cb = [-1.9, 0.0, 0.0];
+    atoms[26].ca = [3.1, 0.0, 0.0];
+    atoms[26].cb = [1.9, 0.0, 0.0];
+    atoms[18].ca = [0.0, 5.2, 0.0];
+    atoms[18].cb = [0.0, 4.0, 0.0];
+    atoms[34].ca = [0.0, 0.0, 5.2];
+    atoms[34].cb = [0.0, 0.0, 4.0];
+    atoms[45].ca = [30.0, 30.0, 30.0];
+    atoms[45].cb = [31.2, 30.0, 30.0];
+
+    let apo_out = run_apo_znf_eval_fixture(StructureSource::AfdbSwissProt, None, &seq, &atoms);
+    let apo_surf = apo_out.structural_model.surface_audit.expect("apo surf");
+    assert_eq!(apo_surf.disulfide_pairs_total_count, 0);
+    assert!(
+        apo_out
+            .structural_model
+            .disulfide_bonded_cys_1based
+            .is_empty()
+    );
+    assert_eq!(apo_surf.metal_coordinated_cysteines_count, 4);
+    assert!(
+        apo_surf
+            .exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based.get() == 46)
+            || apo_surf.buried_free_cysteines_count == 1,
+        "Distant non-coordinating Cys46 must not be masked by PF00641 cage"
+    );
+
+    let mut ko_seq = seq.clone();
+    for &idx in &[18usize, 26, 34] {
+        ko_seq[idx] = Residue::A;
+    }
+    let ko_out = run_apo_znf_eval_fixture(StructureSource::AfdbSwissProt, None, &ko_seq, &atoms);
+    let ko_surf = ko_out.structural_model.surface_audit.expect("ko surf");
+    assert_eq!(
+        ko_surf.metal_coordinated_cysteines_count, 0,
+        "Cys-knockout ZnF with only 1 cage Cys must not mask lone Cys"
+    );
+
+    let exp_out = run_apo_znf_eval_fixture(StructureSource::WwPdb, Some(1.80), &seq, &atoms);
+    let exp_surf = exp_out.structural_model.surface_audit.expect("exp surf");
+    assert!(
+        exp_surf.disulfide_pairs_total_count >= 1,
+        "Experimental PDB disulfides must never be suppressed by apo ZnF Pfam mask"
+    );
+}
+
+#[test]
+fn wave3b_req5_partial_coverage_monomer_novelty_ranks_broader_nmr_ahead_of_smaller_crystal() {
+    use crate::multimer::rank_monomer_pdb_novelty_hit_indices;
+    use pvault_query::service::structure3d::MonomerAssemblyPreference;
+    use pvault_storage::p3d::P3dStructuralSearchHitDto;
+
+    let mk_hit = |chain_id: u32, acc: &str, cov_query: u8, tm_score: f32, res: Option<f32>| {
+        let aln_len = u32::from(cov_query) * 5;
+        let span_end = u16::try_from(aln_len.max(1)).expect("u16");
+        P3dStructuralSearchHitDto {
+            chain_id,
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: String::new(),
+            tax_id: Some(9606),
+            span_len: span_end,
+            mean_plddt: None,
+            mean_b_factor: None,
+            resolution_angstroms: res,
+            source: "wwpdb".to_owned(),
+            license: String::new(),
+            alignment_score: 400,
+            bit_score: 200.0,
+            e_value: 1e-30,
+            pct_id_1d: 100,
+            pct_id_3di: 95,
+            cov_query,
+            cov_target: 95,
+            query_span: ConstructSpan1::from_raw_1based(1, span_end).expect("qspan"),
+            target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, span_end)
+                .expect("tspan"),
+            aln_len,
+            matches_1d: span_end,
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: format!("{aln_len}M"),
+            tm_score,
+            superposed_rmsd_angstroms: None,
+            lddt: None,
+            fold_similarity_class: "same_fold".to_owned(),
+        }
+    };
+
+    // Partial-domain hits (< 50% cov): 6SNJ (24%, TM 0.772, NMR None) MUST rank #1 ahead of
+    // 7VQQ (17%, TM 0.751, 2.90 Å), while any majority-coverage hit (>= 50%) stays ahead of both.
+    let hits = [
+        mk_hit(1, "7VQQ_A", 17, 0.751, Some(2.90)),
+        mk_hit(2, "6SNJ_A", 24, 0.772, None),
+    ];
+    let order = rank_monomer_pdb_novelty_hit_indices(
+        &hits,
+        None,
+        None,
+        MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+        false,
+    );
+    assert_eq!(
+        order,
+        vec![1, 0],
+        "6SNJ (24% cov, TM 0.772) must outrank 7VQQ (17% cov, TM 0.751)"
+    );
+
+    let mixed_hits = [
+        mk_hit(1, "7VQQ_A", 17, 0.751, Some(2.90)),
+        mk_hit(2, "6SNJ_A", 24, 0.772, None),
+        mk_hit(3, "5MAJ_A", 55, 0.80, Some(2.10)),
+    ];
+    let mixed_order = rank_monomer_pdb_novelty_hit_indices(
+        &mixed_hits,
+        None,
+        None,
+        MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+        false,
+    );
+    assert_eq!(mixed_order, vec![2, 1, 0]);
+}
+
+fn build_pdom_gap_fill_igg_spine(
+    full_res: &[Residue],
+    fc_p3d: &Arc<PrecomputedCluster3d>,
+    afdb_q: Vec<u8>,
+    afdb_acc: &str,
+) -> crate::chain_eval::PrecomputedChainSpine {
+    let len = full_res.len();
+    let afdb_p3d = make_precomputed_with_quality(
+        31,
+        afdb_acc,
+        StructureSource::AfdbSwissProt,
+        None,
+        full_res,
+        make_straight_helix_atoms(full_res),
+        afdb_q,
+    );
+    let poly = pvault_core::types::PolypeptideSlice::full_length(full_res);
+    let mut spine = crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(len);
+    spine.pre_resolved_3d = Some(Arc::clone(fc_p3d));
+    spine.core = crate::surface_and_rescue::PrecomputedChainSpineCore::build_with_spec(
+        crate::surface_and_rescue::SpineCoreBuildSpec {
+            construct_slice: poly,
+            pre_resolved_3d: Some(fc_p3d.as_ref()),
+            afdb_disorder_track: Some(AfdbDisorderTrack {
+                p3d: afdb_p3d,
+                projection: AtomConstructProjection::<Construct>::identity(len),
+            }),
+            sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            direct_fes_cys_construct_indices: &[],
+            vetted_primary_metal_atom_contacts:
+                crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContacts::empty(),
+            direct_primary_verified_cofactors: &[],
+        },
+    );
+    spine
+}
+
+fn pdom_gap_fill_igg_spans() -> [crate::linkers_orthologs::LabeledDomainSpan; 2] {
+    use crate::linkers_orthologs::LabeledDomainSpan;
+    [
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(21, 90).expect("ch1"),
+            family_name: Some("PF07654.18 (C1-set)".to_owned()),
+            canonical_len_bounds: None,
+        },
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(106, 220).expect("fc"),
+            family_name: Some("PF07654.18 (C1-set)".to_owned()),
+            canonical_len_bounds: None,
+        },
+    ]
+}
+
+#[test]
+fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
+    use crate::structural_model::TemplateCoverKind;
+    use pvault_core::biophysics::{
+        CleavageEvalOptions, compute_soluble_core_crop,
+        evaluate_cleavage_and_mature_profile_with_options,
+    };
+    use pvault_core::types::PolypeptideSlice;
+
+    let fc = "APELLGGPSVFLFPPKPKDTLMISRTPEVTCVVVDVSHEDPEVKFNWYVDGVEVHNAKTKPREEQYNSTYRVVSVLTVLHQDWLNGKEYKCKVSNKALPAPIEKTISKAKGQPR";
+    let full_str = format!(
+        "GSGSGSGSGSGSGSGSGSGSASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTEPKSCDKTHTCPPCP{fc}"
+    );
+    let full_res = parse_res(&full_str);
+    let len = full_res.len();
+    let fc_res = parse_res(fc);
+    let fc_p3d = make_precomputed_with_quality(
+        30,
+        "5JII_B",
+        StructureSource::WwPdb,
+        Some(1.90),
+        &fc_res,
+        synthesize_compact_globular_backbone(&fc_res),
+        vec![20u8; fc_res.len()],
+    );
+    let mut afdb_q = vec![92u8; len];
+    afdb_q[..20].fill(35);
+    afdb_q[90..105].fill(42);
+    let spine = build_pdom_gap_fill_igg_spine(&full_res, &fc_p3d, afdb_q, "AF-P01857-F1");
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID IgG\nIGG/1-{len} {full_str}\n//\n");
+    let h = super::fixtures::open_sto_vault(&sto);
+    let audit = crate::AuditSvc(&h.service);
+    let stage2 = crate::chain_eval::ChainHomologyStage2::default();
+    let pdom_spans = pdom_gap_fill_igg_spans();
+    let primary_proj = spine.core.projection.as_ref().expect("primary fc proj");
+    let admitted = audit
+        .try_admit_pdom_gap_fill_for_test(
+            &full_res,
+            &pdom_spans,
+            &fc_p3d,
+            primary_proj,
+            &spine,
+            &stage2,
+        )
+        .expect("CH1 must be gap-filled alongside intact Fc crystal");
+    assert_eq!(admitted.len(), 2);
+    assert!(
+        admitted[1]
+            .residue_map
+            .segments()
+            .first()
+            .is_some_and(|s| s.construct_start0 >= 100)
+    );
+    assert_eq!(
+        admitted[0].p3d.resolved_3d.primary_accession.as_deref(),
+        Some("AF-P01857-F1")
+    );
+    assert_eq!(
+        admitted[1].p3d.resolved_3d.primary_accession.as_deref(),
+        Some("5JII_B")
+    );
+    let poly = PolypeptideSlice::full_length(&full_res);
+    let crop = compute_soluble_core_crop(poly);
+    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Secreted,
+        CleavageEvalOptions::default(),
+    );
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let unified = audit.evaluate_chain_domains_surface_and_rescue(
+        crate::structural_model::AdmittedChainDomains {
+            cover_kind: TemplateCoverKind::CompositePdomGapFill,
+            domains: admitted,
+        },
+        &crate::surface_and_rescue::UnifiedDomain3dEvalInput {
+            construct_slice: poly,
+            intent: ConstructCompartmentIntent::Secreted,
+            spine: &spine,
+            cargo_cleavage_profile: &cleavage,
+            topology_spans: &crop.topology_spans,
+            signal_peptide_cleavage_pos: crop.signal_peptide_cleavage_pos,
+            has_signal_peptide: false,
+            labeled_domains: &pdom_spans,
+            pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
+            resolved_3d_mask: pvault_core::types::FrameMask::from_vec(vec![true; len]),
+            single_track_fold_authority: None,
+            suite: crate::chain_eval::AuditSuiteRequest::default(),
+        },
+        &mut mpnn_cache,
+    );
+    let unmodeled = unified.structural_model.compute_unmodeled_3d_spans(len);
+    assert!(
+        !unmodeled
+            .iter()
+            .any(|sp| sp.start_1based() <= 30 && sp.end_1based() >= 80),
+        "Gap-filled CH1 21..90 must not be flagged unmodeled: {unmodeled:?}"
+    );
+    assert_eq!(
+        unified.structural_model.evidence.cover_kind,
+        TemplateCoverKind::CompositePdomGapFill
+    );
+}
+
+#[test]
+fn wave3b_req4_pdom_gap_fill_rejects_disordered_tad() {
+    use crate::linkers_orthologs::LabeledDomainSpan;
+
+    let tail = "GSGSGSGSGSGSGSGSGSGS";
+    let ch1 = "ASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVT";
+    let linker = "EPKSCDKTHTCPPCP";
+    let fc = "APELLGGPSVFLFPPKPKDTLMISRTPEVTCVVVDVSHEDPEVKFNWYVDGVEVHNAKTKPREEQYNSTYRVVSVLTVLHQDWLNGKEYKCKVSNKALPAPIEKTISKAKGQPR";
+    let full_str = format!("{tail}{ch1}{linker}{fc}");
+    let full_res = parse_res(&full_str);
+    let len = full_res.len();
+    let fc_res = parse_res(fc);
+    let fc_p3d = make_precomputed_with_quality(
+        30,
+        "5JII_B",
+        StructureSource::WwPdb,
+        Some(1.90),
+        &fc_res,
+        synthesize_compact_globular_backbone(&fc_res),
+        vec![20u8; fc_res.len()],
+    );
+    let mut low_q = vec![35u8; len];
+    low_q[105..].fill(92);
+    let low_spine = build_pdom_gap_fill_igg_spine(&full_res, &fc_p3d, low_q, "AF-P04637-F1");
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID IgG\nIGG/1-{len} {full_str}\n//\n");
+    let h = super::fixtures::open_sto_vault(&sto);
+    let audit = crate::AuditSvc(&h.service);
+    let stage2 = crate::chain_eval::ChainHomologyStage2::default();
+    let pdom_spans = [
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(21, 90).expect("ch1"),
+            family_name: Some("PF07654.18 (C1-set)".to_owned()),
+            canonical_len_bounds: None,
+        },
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(106, 220).expect("fc"),
+            family_name: Some("PF07654.18 (C1-set)".to_owned()),
+            canonical_len_bounds: None,
+        },
+    ];
+    let primary_proj = low_spine.core.projection.as_ref().expect("primary fc proj");
+    assert!(
+        audit
+            .try_admit_pdom_gap_fill_for_test(
+                &full_res,
+                &pdom_spans,
+                &fc_p3d,
+                primary_proj,
+                &low_spine,
+                &stage2,
+            )
+            .is_none(),
+        "Intrinsically disordered uncovered .pdom span (pLDDT < 70) must not be gap-filled"
+    );
+}
+
+#[test]
+fn wave3b_req6_cytosolic_face_er_p53_triggers_multimer_compartment_conflict_while_bip_abstains() {
+    use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
+
+    let seq = parse_res(&"AEKLQRAEKL".repeat(8));
+    let mut lysc = make_minimal_chain_dto(&seq);
+    lysc.compartment_hints = vec!["Secreted".to_owned()];
+    lysc.has_signal_peptide = true;
+    assert_eq!(
+        classify_chain_conflict_compartment(&lysc),
+        ChainConflictCompartment::PureExtracellular
+    );
+
+    let mut p53 = make_minimal_chain_dto(&seq);
+    p53.compartment_hints = vec![
+        "cytoplasm".to_owned(),
+        "nucleus".to_owned(),
+        "mitochondrion".to_owned(),
+        "endoplasmic_reticulum".to_owned(),
+    ];
+    p53.surface_audit = Some(ChainSurfaceAuditDto::default());
+    assert_eq!(
+        classify_chain_conflict_compartment(&p53),
+        ChainConflictCompartment::PureIntracellular,
+        "P53_HUMAN cytosolic-face ER without SP/TM/disulfides must classify PureIntracellular"
+    );
+
+    let mut bip = make_minimal_chain_dto(&seq);
+    bip.compartment_hints = vec!["endoplasmic_reticulum".to_owned()];
+    bip.surface_audit = Some(ChainSurfaceAuditDto::default());
+    assert_eq!(
+        classify_chain_conflict_compartment(&bip),
+        ChainConflictCompartment::Abstain,
+        "True ER-lumenal chaperone (endoplasmic_reticulum alone) must abstain"
+    );
+
+    // P53 with 1+ oxidizing 3D disulfide must still abstain.
+    let mut p53_ss = p53.clone();
+    p53_ss.surface_audit = Some(ChainSurfaceAuditDto {
+        disulfide_pairs_total_count: 1,
+        ..ChainSurfaceAuditDto::default()
+    });
+    assert_eq!(
+        classify_chain_conflict_compartment(&p53_ss),
+        ChainConflictCompartment::Abstain
     );
 }

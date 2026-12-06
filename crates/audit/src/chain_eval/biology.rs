@@ -235,6 +235,40 @@ impl CompartmentHintFlags {
             && (self.0 & Self::PLASMA_MEMBRANE) != 0
             && (self.0 & intracellular) != 0
     }
+
+    /// Returns `true` iff curated compartment hints describe a cytosolic/nuclear protein that
+    /// transiently associates with the cytosolic face of the ER/Golgi (e.g., `P53_HUMAN`:
+    /// `["cytoplasm", "nucleus", "mitochondrion", "endoplasmic_reticulum"]`) rather than an
+    /// ER-lumenal chaperone: requires explicit cytosolic/nuclear localization alongside ER/Golgi,
+    /// zero secretory/extracellular/lumenal/membrane hints, zero SP/TM topology, and zero
+    /// oxidizing 3D disulfides.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_cytosolic_face_er_intracellular(
+        self,
+        has_sp_or_mem_topology: bool,
+        oxidizing_3d_disulfides: Option<u16>,
+    ) -> bool {
+        if has_sp_or_mem_topology {
+            return false;
+        }
+        if let Some(d) = oxidizing_3d_disulfides
+            && d > 0
+        {
+            return false;
+        }
+        let disqualifying = Self::SECRETED
+            | Self::PERIPLASM
+            | Self::OUTER_MEMBRANE
+            | Self::LUMEN
+            | Self::LYSOSOME
+            | Self::SECRETORY_VESICLE_LUMEN
+            | Self::PLASMA_MEMBRANE
+            | Self::OTHER_MEMBRANE;
+        let er_hint = Self::ER_GOLGI | Self::ER_SHORT_TOKEN;
+        let cyto_nuc = Self::CYTOPLASM | Self::NUCLEUS | Self::INTRACELLULAR_EXPLICIT;
+        (self.0 & disqualifying) == 0 && (self.0 & er_hint) != 0 && (self.0 & cyto_nuc) != 0
+    }
 }
 
 /// Closed 1-byte native evolutionary kingdom resolved once from the matched sequence's NCBI

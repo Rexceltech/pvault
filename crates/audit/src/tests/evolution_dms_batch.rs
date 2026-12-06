@@ -575,6 +575,7 @@ fn complex_cov_range_formatting() {
         max_pct_id_1d: 99,
         max_cov_query: 100,
         max_tm_score: 0.98,
+        resolution_angstroms: None,
     };
     let formatted = format_homolog_complex_novelty_note(1, &asm, "2/2 chains");
     assert!(formatted.contains("60..100% query coverage"), "{formatted}");
@@ -5818,6 +5819,7 @@ fn chainsaw_item19_shared_pdb_assembly_coverage_weighted_ranking_and_diversity()
         max_pct_id_1d: 95,
         max_cov_query: cov,
         max_tm_score: tm,
+        resolution_angstroms: None,
     };
     let candidates = vec![
         mk_asm("6E4U", 51, 0.96),

@@ -108,6 +108,7 @@ fn mk_shared_pdb(pdb_id: &str, mappings: &[(u32, &str, u8, u8, f32)]) -> SharedP
         max_pct_id_1d: mappings.iter().map(|m| m.2).max().unwrap_or(0),
         max_cov_query: mappings.iter().map(|m| m.3).max().unwrap_or(0),
         max_tm_score: mappings.iter().map(|m| m.4).fold(0.0f32, f32::max),
+        resolution_angstroms: None,
         subunit_mappings: mappings
             .iter()
             .map(
@@ -1464,6 +1465,30 @@ fn rw7_peripheral_membrane_classification() {
         (
             vec!["endoplasmic_reticulum", "cytoplasm"],
             0,
+            false,
+            ChainConflictCompartment::PureIntracellular,
+        ),
+        (
+            vec!["endoplasmic_reticulum"],
+            0,
+            false,
+            ChainConflictCompartment::Abstain,
+        ),
+        (
+            vec!["endoplasmic_reticulum_lumen", "cytoplasm"],
+            0,
+            false,
+            ChainConflictCompartment::Abstain,
+        ),
+        (
+            vec!["endoplasmic_reticulum", "cytoplasm"],
+            0,
+            true,
+            ChainConflictCompartment::Abstain,
+        ),
+        (
+            vec!["endoplasmic_reticulum", "cytoplasm"],
+            1,
             false,
             ChainConflictCompartment::Abstain,
         ),
@@ -3805,6 +3830,7 @@ fn audit_adt_trust_complex_membrane_intent_permutation_invariance() {
             max_pct_id_1d: 100,
             max_cov_query: 98,
             max_tm_score: 0.97,
+            resolution_angstroms: None,
         }]
     };
     let mem_policy = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Membrane);
@@ -4361,6 +4387,7 @@ fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
         max_pct_id_1d: pid,
         max_cov_query: cov,
         max_tm_score: 0.90,
+        resolution_angstroms: None,
     };
     let asms = vec![
         mk_asm("1HOM", 1, 2, 35, 100),
@@ -4482,6 +4509,7 @@ fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies
             max_pct_id_1d: 100,
             max_cov_query: 100,
             max_tm_score: 0.99,
+            resolution_angstroms: None,
         });
     }
     let h = open_sto_p3d_vault_unwarmed(&sto, specs);
@@ -5030,6 +5058,7 @@ fn chainsaw_items_15_18_rollup_and_pdb_cov() {
         max_pct_id_1d: 100,
         max_cov_query: 100,
         max_tm_score: 0.99,
+        resolution_angstroms: None,
     };
     let mut nov_eval = crate::multimer::PdbNoveltyEvaluation {
         novelty_status: ConstructNoveltyStatus::AlreadySolved,

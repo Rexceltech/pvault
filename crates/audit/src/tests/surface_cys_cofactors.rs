@@ -266,6 +266,7 @@ fn rw17_post_3d_redox_reconciliation_disulfide_over_16_metal_bifurcated_and_seco
     super::super::surface_and_rescue::collect_spine_disulfide_and_redox_cys(
         &spine,
         true,
+        &[],
         &mut ss,
         &mut collected,
     );
@@ -3021,9 +3022,7 @@ fn eval_cytosolic_surface_cys_diags(
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
             expressed_residues: seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
-            sidechain_resolution_trust: crate::chain_eval::SidechainResolutionTrust::AllTrusted,
-            abstained_low_res_free_cys_count: 0,
-            guarded_low_res_max_a_x100: None,
+            sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
         },
     );
     run_surface_diag_fixture(&ch, Intent::Cytosolic, ChainBiologyClass::default(), &sc)

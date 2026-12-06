@@ -1733,6 +1733,74 @@ pub(crate) fn is_ig_pfam_family_name(name: &str) -> bool {
     )
 }
 
+/// Returns `true` iff a `.pdom` domain label represents a canonical zinc-finger Pfam family
+/// (e.g. `PF00320` `GATA`, `PF00105` `zf-C4`, `PF00096` `zf-C2H2`, `PF00097` `zf-C3HC4`,
+/// `PF00642` `zf-CCCH`, `PF00641` `zf-RanBP`, `PF00628` `PHD`), explicitly excluding
+/// `PF14260`/`zf-C4pol` (`4Fe-4S`).
+pub(crate) fn is_znf_pfam_domain_label(label: &str) -> bool {
+    let mut matched = false;
+    for tok in label.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+    {
+        if tok.is_empty() {
+            continue;
+        }
+        let base = tok.split('.').next().unwrap_or(tok);
+        if base.eq_ignore_ascii_case("PF14260") || tok.eq_ignore_ascii_case("zf-C4pol") {
+            return false;
+        }
+        if base.eq_ignore_ascii_case("PF00320")
+            || base.eq_ignore_ascii_case("PF00105")
+            || base.eq_ignore_ascii_case("PF00096")
+            || base.eq_ignore_ascii_case("PF00097")
+            || base.eq_ignore_ascii_case("PF00642")
+            || base.eq_ignore_ascii_case("PF00641")
+            || base.eq_ignore_ascii_case("PF00098")
+            || base.eq_ignore_ascii_case("PF00628")
+            || base.eq_ignore_ascii_case("PF00412")
+            || base.eq_ignore_ascii_case("PF01363")
+            || base.eq_ignore_ascii_case("PF02891")
+            || base.eq_ignore_ascii_case("PF00569")
+            || base.eq_ignore_ascii_case("PF02135")
+            || base.eq_ignore_ascii_case("PF01530")
+            || base.eq_ignore_ascii_case("PF04570")
+            || tok.eq_ignore_ascii_case("GATA")
+            || tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("zf-"))
+        {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Returns `true` iff a zinc-finger `.pdom` label belongs to a binuclear (`2-Zn2+`, 7–8 ligand)
+/// family (`PF00097` RING, `PF00628` PHD, `PF00105` nuclear-receptor dual-C4, `PF00412` LIM,
+/// `PF01363` FYVE, `PF02891` MIZ, `PF00569` ZZ) that legitimately exceeds mononuclear tetrahedral
+/// valence `K = 4`.
+pub(crate) fn is_binuclear_znf_pfam_domain_label(label: &str) -> bool {
+    for tok in label.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+    {
+        if tok.is_empty() {
+            continue;
+        }
+        let base = tok.split('.').next().unwrap_or(tok);
+        if base.eq_ignore_ascii_case("PF00097")
+            || base.eq_ignore_ascii_case("PF00628")
+            || base.eq_ignore_ascii_case("PF00105")
+            || base.eq_ignore_ascii_case("PF00412")
+            || base.eq_ignore_ascii_case("PF01363")
+            || base.eq_ignore_ascii_case("PF02891")
+            || base.eq_ignore_ascii_case("PF00569")
+            || tok.eq_ignore_ascii_case("zf-C3HC4")
+            || tok.eq_ignore_ascii_case("PHD")
+            || tok.eq_ignore_ascii_case("LIM")
+            || tok.eq_ignore_ascii_case("FYVE")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) struct PreDomakPdomAnnotations {
     pub(crate) sea_spans: Vec<pvault_core::types::ConstructSpan1>,
     pub(crate) cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,

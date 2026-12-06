@@ -16,38 +16,69 @@ use crate::sibling_assembly::{
     chains_belong_to_same_polymer_entity, select_physically_connected_assembly_chains,
 };
 use pvault_core::types::{
-    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId,
-    RawAssemblyOp, RawChainAssemblyMeta, Residue, SeqHash64,
+    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ExperimentalResolution,
+    MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta, Residue,
+    SeqHash64,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::colabfold::{
     hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
 };
 use pvault_query::service::structure3d::{
-    MonomerAssemblyPreference, MonomerAuthorityTier, TemplatePostIdentityTieKey, TemplateRankKey,
-    TemplateRankingPolicy,
+    MonomerAssemblyPreference, MonomerAuthorityTier, TemplateIdentityTier,
+    TemplatePostIdentityTieKey, TemplateRankKey, TemplateRankingPolicy,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use pvault_storage::taxonomy::TaxPvtaxView;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Minimum query coverage (`50%`) separating majority-coverage monomer novelty entries (which rank
+/// in strict lockstep with accuracy-first [`TemplateRankKey`]) from partial-domain novelty entries
+/// (`< 50%`), which rank by `(identity_tier, cov_query DESC, tm_score DESC)` ahead of resolution.
+const MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT: u8 = 50;
+
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
+enum MonomerNoveltyTierKey {
+    /// Full/majority-coverage hits (`cov_query >= 50%`): strict lockstep with `TemplateRankKey`.
+    MajorityCoverage {
+        is_exact_solved: core::cmp::Reverse<bool>,
+        is_solved: core::cmp::Reverse<bool>,
+        authority: MonomerAuthorityTier,
+        tie: TemplatePostIdentityTieKey,
+    },
+    /// Partial-domain novelty hits (`cov_query < 50%`): rank by `(identity_tier, cov_query DESC,
+    /// tm_score DESC)` ahead of resolution/accuracy tier so broader structural domain matches
+    /// (e.g., NMR `6SNJ` 24% cov, TM 0.772) outrank smaller fragments (`7VQQ` 17% cov, TM 0.751).
+    PartialDomain {
+        identity_tier: TemplateIdentityTier,
+        neg_cov_query: core::cmp::Reverse<u8>,
+        neg_tm_milli: u16,
+        neg_pct_id_1d: core::cmp::Reverse<u8>,
+        authority: MonomerAuthorityTier,
+        tie: TemplatePostIdentityTieKey,
+    },
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
 struct MonomerNoveltyRank {
-    is_exact_solved: core::cmp::Reverse<bool>,
-    is_solved: core::cmp::Reverse<bool>,
-    authority: MonomerAuthorityTier,
-    tie: TemplatePostIdentityTieKey,
+    tier: MonomerNoveltyTierKey,
     orig_idx: usize,
 }
 
+#[inline]
+fn hit_neg_tm_milli(tm_score: f32) -> u16 {
+    if !tm_score.is_finite() {
+        return u16::MAX;
+    }
+    let milli = u16::try_from(tm_milli_i32(tm_score).clamp(0, 1000)).unwrap_or(1000);
+    1000u16.saturating_sub(milli)
+}
+
 /// Ranks eligible experimental monomer hits in strict lockstep with Phase-A [`TemplateRankKey`]
-/// and Phase-B `MonomerNoveltyHitRankKey`, ordering by `(is_exact_solved, is_solved,
-/// MonomerAuthorityTier, TemplatePostIdentityTieKey, orig_idx)` so
-/// [`MonomerAssemblyPreference::PreferSameSpeciesOrMonomer`] places clean monomeric, homomeric,
-/// or same-species crystals ahead of cross-species heterologous complexes within equal
-/// `PreSpeciesAuthorityTier`, and exact `100%`-WT crystals strictly ahead of `95..99%` point
-/// mutants ahead of sub-tier resolution or input order (`INV-PR1-TEMPLATE-AUTHORITY-1`,
+/// and Phase-B `MonomerNoveltyHitRankKey` for majority-coverage hits (`cov_query >= 50%`), while
+/// ordering partial-domain novelty entries (`cov_query < 50%`) by `(identity_tier, cov_query DESC,
+/// tm_score DESC)` ahead of sub-tier resolution (`INV-PR1-TEMPLATE-AUTHORITY-1`,
 /// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
     hits: &[P3dStructuralSearchHitDto],
@@ -77,8 +108,6 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         {
             continue;
         }
-        let is_exact_solved = hit.pct_id_1d >= 95 && hit.cov_query >= 80;
-        let is_solved = hit.pct_id_1d >= 70 && hit.cov_query >= 80;
         let base_rk = TemplateRankKey::from_structural_hit(
             hit,
             view_opt.as_ref(),
@@ -93,13 +122,26 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
             (Some(cid), None) => base_rk.with_optional_ranking_policy(cid, policy_opt),
             (None, _) => base_rk,
         };
-        ranked.push(MonomerNoveltyRank {
-            is_exact_solved: core::cmp::Reverse(is_exact_solved),
-            is_solved: core::cmp::Reverse(is_solved),
-            authority: rk.monomer_authority_tier(),
-            tie: rk.post_identity_tie_key(),
-            orig_idx,
-        });
+        let tier = if hit.cov_query >= MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT {
+            let is_exact_solved = hit.pct_id_1d >= 95 && hit.cov_query >= 80;
+            let is_solved = hit.pct_id_1d >= 70 && hit.cov_query >= 80;
+            MonomerNoveltyTierKey::MajorityCoverage {
+                is_exact_solved: core::cmp::Reverse(is_exact_solved),
+                is_solved: core::cmp::Reverse(is_solved),
+                authority: rk.monomer_authority_tier(),
+                tie: rk.post_identity_tie_key(),
+            }
+        } else {
+            MonomerNoveltyTierKey::PartialDomain {
+                identity_tier: rk.identity_tier,
+                neg_cov_query: core::cmp::Reverse(hit.cov_query),
+                neg_tm_milli: hit_neg_tm_milli(hit.tm_score),
+                neg_pct_id_1d: core::cmp::Reverse(hit.pct_id_1d),
+                authority: rk.monomer_authority_tier(),
+                tie: rk.post_identity_tie_key(),
+            }
+        };
+        ranked.push(MonomerNoveltyRank { tier, orig_idx });
     }
     ranked.sort_unstable();
     ranked.into_iter().map(|r| r.orig_idx).collect()
@@ -506,6 +548,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ResolvedAssemblyChain::stored(cid),
                 );
             }
+            let resolution_angstroms = cid_opt
+                .and_then(|cid| {
+                    p3d_opt.and_then(|p3d| {
+                        let view = p3d.index_view();
+                        let soa = view.soa_3d();
+                        let idx = cid.get() as usize;
+                        (idx < soa.num_chains())
+                            .then(|| soa.resolution(idx))
+                            .flatten()
+                    })
+                })
+                .or_else(|| {
+                    hit.resolution_angstroms
+                        .and_then(ExperimentalResolution::from_angstroms)
+                })
+                .map(ExperimentalResolution::angstroms);
             assemblies.push(SharedPdbAssemblyDto {
                 pdb_id,
                 subunit_mappings: vec![PdbSubunitMappingDto {
@@ -519,6 +577,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 max_pct_id_1d: hit.pct_id_1d,
                 max_cov_query: hit.cov_query,
                 max_tm_score: hit.tm_score,
+                resolution_angstroms,
             });
             if assemblies.len() >= 3 {
                 break;
@@ -626,21 +685,6 @@ pub(super) const fn effective_resolution_x100(raw_res_x100: u16) -> u16 {
         u16::MAX
     } else {
         raw_res_x100
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "finite positive resolution_angstroms scaled by 100.0 is clamped to 1.0..=65534.0 (fits u16)"
-)]
-#[inline]
-fn resolution_angstroms_to_x100(res_a: Option<f32>) -> u16 {
-    match res_a {
-        Some(r) if r.is_finite() && r > 0.0 => {
-            (r * 100.0).round().clamp(1.0, f32::from(u16::MAX - 1)) as u16
-        }
-        _ => 0,
     }
 }
 
@@ -1546,7 +1590,10 @@ fn ingest_hits_by_stem(
                 cov_query: hit.cov_query,
                 cov_target: hit.cov_target,
                 tm_score: hit.tm_score,
-                resolution_x100: resolution_angstroms_to_x100(hit.resolution_angstroms),
+                resolution_x100: hit
+                    .resolution_angstroms
+                    .and_then(ExperimentalResolution::from_angstroms)
+                    .map_or(0, |r| r.hundredths().min(u16::MAX - 1)),
                 target_span: hit.target_span,
             };
             upsert_best_hit_entry(&mut ent.class_best, u, summary.clone());
@@ -1734,6 +1781,10 @@ fn build_ranked_shared_assembly(
         .map(|m| u64::from(tm_micro_u32(m.tm_score)))
         .sum();
     let sum_cov_query: u32 = mappings.iter().map(|m| u32::from(m.cov_query)).sum();
+    let resolution_angstroms = (effective_resolution_x100 != u16::MAX)
+        .then(|| ExperimentalResolution::from_hundredths(effective_resolution_x100))
+        .flatten()
+        .map(ExperimentalResolution::angstroms);
     RankedSharedAssembly {
         dto: SharedPdbAssemblyDto {
             pdb_id,
@@ -1741,6 +1792,7 @@ fn build_ranked_shared_assembly(
             max_pct_id_1d,
             max_cov_query,
             max_tm_score,
+            resolution_angstroms,
         },
         min_id,
         min_cov_query,

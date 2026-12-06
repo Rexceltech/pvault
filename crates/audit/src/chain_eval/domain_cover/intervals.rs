@@ -63,7 +63,7 @@ impl<'a> ChainDomainArchitecture<'a> {
     }
 
     #[inline]
-    pub(in crate::chain_eval) const fn pre_domak_pdom(&self) -> &PreDomakPdomResult {
+    pub(crate) const fn pre_domak_pdom(&self) -> &PreDomakPdomResult {
         &self.pre_domak_pdom
     }
 

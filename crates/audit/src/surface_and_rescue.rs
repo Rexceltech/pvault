@@ -12,11 +12,12 @@ use crate::chain_eval::{
     DomainCompleteness, PrecomputedChainSpine, Structural3dRegime, SurfaceEvalBounds,
 };
 use crate::structural_model::{
-    AdmittedDomainTemplate, ChainStructuralModel, DomainResidueMap, ProjectedDomain3d,
-    WindowHoloVetting, classify_3d_fold_authority,
+    AdmittedDomainTemplate, Chain3dEvidence, ChainStructuralModel, DisulfideAuthority,
+    Domain3dModality, DomainResidueMap, ProjectedDomain3d, SidechainAuthority, SidechainGuardState,
+    TemplateCoverKind, WindowHoloVetting, is_p3d_chain_heteromeric_assembly1,
 };
 use pvault_3d::GlobularFoldAuthority;
-use pvault_3d::math::dist_sq;
+use pvault_3d::math::{dist_sq, is_finite_xyz};
 use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind, ProtectedCoreAnchor,
     SignalPeptideOverride, SolubleCoreCropDto, SolubleCoreCropRequest, TopologySpanDto,
@@ -217,53 +218,6 @@ struct SpineMetalDisulfideInput<'a> {
     disulfide_register_untrusted_mask: Option<&'a [bool]>,
 }
 
-/// Experimental resolution ceiling (`3.50 Å`, Pintilie et al. 2020 *Nat. Methods* 17:328–334)
-/// beyond which crystallographic/cryo-EM sidechain rotamers are unresolved and authentic `chi_frame`
-/// sidechain reconstruction + free-thiol solvent-exposure classification are gated fail-closed
-/// (`INV-W3-5`).
-pub(crate) const LOW_RESOLUTION_SIDECHAIN_GUARD_A: f32 = 3.50;
-
-/// Returns `true` iff `p3d` is an experimental structure with finite resolution `> 3.50 Å`
-/// where individual sidechain rotamers are unresolved (`INV-W3-5`).
-#[inline]
-#[must_use]
-pub(crate) fn is_low_resolution_sidechain_guarded(p3d: &PrecomputedCluster3d) -> bool {
-    p3d.resolved_3d
-        .structure_source
-        .is_some_and(StructureSource::is_experimental)
-        && p3d
-            .resolved_3d
-            .resolution_angstroms
-            .is_some_and(|r| r.is_finite() && r > LOW_RESOLUTION_SIDECHAIN_GUARD_A)
-}
-
-/// Returns `Some(&state0)` iff `p3d` has trusted sidechain resolution (`<= 3.50 Å` experimental,
-/// NMR/unannotated, or predicted), and `None` on guarded `> 3.50 Å` experimental templates so
-/// Spine anchors, Fe-S/metal masks, MPNN, and Stage-3.3 surface audits share identical
-/// backbone-only semantics (`INV-W3-5`).
-#[inline]
-#[must_use]
-pub(crate) fn trusted_chi_frame(
-    p3d: &PrecomputedCluster3d,
-) -> Option<&pvault_3d::nerf::AnchoredTorsionFrame> {
-    (!is_low_resolution_sidechain_guarded(p3d)).then_some(&p3d.resolved_3d.ensemble.state0)
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "guarded resolution is clamped to [3.51, 655.35] Å so round(r * 100) fits in NonZeroU16 (351..=65535)"
-)]
-#[inline]
-fn guarded_resolution_x100(p3d: &PrecomputedCluster3d) -> Option<core::num::NonZeroU16> {
-    if !is_low_resolution_sidechain_guarded(p3d) {
-        return None;
-    }
-    let r = p3d.resolved_3d.resolution_angstroms?;
-    let x100 = (r.clamp(3.51, 655.35) * 100.0).round() as u16;
-    core::num::NonZeroU16::new(x100)
-}
-
 fn detect_spine_sg_disulfides_and_corroborate_apo_metals(
     inp: &SpineMetalDisulfideInput<'_>,
     apo_mode: pvault_3d::hse::ApoMetalTrilaterationMode,
@@ -281,7 +235,7 @@ fn detect_spine_sg_disulfides_and_corroborate_apo_metals(
         &pvault_3d::HseSapInput {
             residues: Some(inp.seq_for_audit),
             polymer_gap_runs: gap_runs,
-            chi_frame: trusted_chi_frame(inp.p3d_ctx),
+            chi_frame: Domain3dModality::trusted_chi_frame_for_template(inp.p3d_ctx),
             native_residues: native_res,
             disulfide_register_untrusted_mask: inp.disulfide_register_untrusted_mask,
             apo_metal_trilateration_mode: apo_mode,
@@ -1056,7 +1010,7 @@ fn corroborate_3d_holo_cofactor_metal_masks(
             construct_atom_residues: Some(inp.seq_for_audit),
             unmapped_atom_exclude_mask: unmapped_mask.as_deref(),
             polymer_gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-            chi_frame: trusted_chi_frame(p3d_ctx),
+            chi_frame: Domain3dModality::trusted_chi_frame_for_template(p3d_ctx),
             bound_cofactors: &mask_bound_cofactors,
             raw_cofactor_contacts_0based: inp.vetted_primary_metal_atom_contacts.as_slice(),
         });
@@ -1106,7 +1060,7 @@ fn append_3d_holo_metal_and_disulfide_anchors(
                 motif_metal_ligand_mask: Some(&prep.motif_metal_ligand_mask),
                 motif_binuclear_ligand_mask: Some(&prep.motif_binuclear_ligand_mask),
                 polymer_gap_runs: gap_runs,
-                chi_frame: trusted_chi_frame(p3d_ctx),
+                chi_frame: Domain3dModality::trusted_chi_frame_for_template(p3d_ctx),
                 native_residues: native_res,
                 disulfide_register_untrusted_mask: inp.disulfide_register_untrusted_mask,
                 apo_metal_trilateration_mode: apo_mode,
@@ -1426,6 +1380,7 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    pub(crate) znf_suppressed_cys_1based: Vec<ConstructPos1>,
     pub(crate) trusted_domain_count: u16,
     pub(crate) low_res_guarded_domain_count: u16,
     pub(crate) abstained_low_res_free_cys_count: u16,
@@ -1606,7 +1561,6 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
     pub(crate) is_composite_windows: bool,
     pub(crate) bounds: ChainSpanBounds,
     pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) single_track_fold_authority: Option<GlobularFoldAuthority>,
 }
 
 struct WindowHseOutput {
@@ -1656,11 +1610,233 @@ fn project_window_atom_masks(
     )
 }
 
+/// Squared $C_\beta$–$C_\beta$ distance ceiling ($10.5^2 = 110.25\text{ \AA}^2$, matching
+/// `HOLO_METAL_COMPONENT_MAX_CB_SQ` in `pvault-3d::hse`) used to verify a spatially connected
+/// `{Cys, His}` zinc coordination shell inside a canonical `.pdom` `ZnF` span on apo predicted
+/// models (`INV-W3B-APO-ZNF-DISULFIDE-3`).
+const ZNF_COORD_SHELL_MAX_CB_SQ: f32 = 110.25;
+
+fn select_mononuclear_tetrahedral_donors(
+    donors: &[(usize, ConstructPos1, bool, [f32; 3])],
+    component: &[usize],
+    base_metal_mask: Option<&[bool]>,
+) -> Vec<usize> {
+    let already_masked: Vec<usize> = component
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            base_metal_mask.is_some_and(|m| m.get(donors[idx].0).copied().unwrap_or(false))
+        })
+        .collect();
+    if already_masked.len() >= 4 {
+        // Already tetrahedrally saturated (`K = 4`, e.g. PROSITE/3D-corroborated C4 knuckle such as
+        // FLZ13): never mask a 5th supernumerary cysteine (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
+        return Vec::new();
+    }
+    if component.len() <= 4 {
+        return component.to_vec();
+    }
+    let mut chosen = already_masked;
+    if chosen.is_empty() {
+        let mut best_seed = component[0];
+        let mut best_sum = f32::INFINITY;
+        for &u in component {
+            let sum: f32 = component
+                .iter()
+                .map(|&v| dist_sq(donors[u].3, donors[v].3))
+                .sum();
+            if sum < best_sum {
+                best_sum = sum;
+                best_seed = u;
+            }
+        }
+        chosen.push(best_seed);
+    }
+    while chosen.len() < 4 {
+        let mut best_next = None;
+        let mut best_sum = f32::INFINITY;
+        for &cand in component {
+            if chosen.contains(&cand) {
+                continue;
+            }
+            let sum: f32 = chosen
+                .iter()
+                .map(|&u| dist_sq(donors[cand].3, donors[u].3))
+                .sum();
+            if sum < best_sum {
+                best_sum = sum;
+                best_next = Some(cand);
+            }
+        }
+        let Some(next) = best_next else {
+            break;
+        };
+        chosen.push(next);
+    }
+    chosen
+}
+
+fn collect_znf_domain_donors(
+    dom: &AdmittedDomainTemplate<'_>,
+    construct_residues: &[Residue],
+    span: ConstructSpan1,
+) -> Vec<(usize, ConstructPos1, bool, [f32; 3])> {
+    let atoms0 = &dom.p3d.atoms0;
+    let construct_len = construct_residues.len();
+    let s0 = usize::from(span.start_1based().saturating_sub(1)).min(construct_len);
+    let e0 = usize::from(span.end_1based()).min(construct_len);
+    let mut donors = Vec::new();
+    for (q0, &res) in construct_residues.iter().enumerate().take(e0).skip(s0) {
+        if !matches!(res, Residue::C | Residue::H) {
+            continue;
+        }
+        let Some(local_q0) = dom.residue_map.construct0_to_local(q0) else {
+            continue;
+        };
+        let Some(a_idx) = dom.proj.construct_to_atom_usize(local_q0) else {
+            continue;
+        };
+        let Some(atom) = atoms0.get(a_idx) else {
+            continue;
+        };
+        let coord = if is_finite_xyz(atom.cb) {
+            atom.cb
+        } else if is_finite_xyz(atom.ca) {
+            atom.ca
+        } else {
+            continue;
+        };
+        if let Some(pos1) = q0.checked_add(1).and_then(ConstructPos1::try_from_usize) {
+            donors.push((a_idx, pos1, res == Residue::C, coord));
+        }
+    }
+    donors
+}
+
+/// Collects `(atom_idx, construct_pos1, is_binuclear)` triples for construct `Residue::C` sites
+/// inside canonical zinc-finger `.pdom` spans (`is_znf_pfam_domain_label`) that belong to a
+/// 3D-connected `{Cys, His}` coordination shell (`>= 3` donors, `>= 2` Cys within `d_Cb <= 10.5 Å`).
+///
+/// Mononuclear `ZnF` families (`is_binuclear == false`) enforce tetrahedral valence (`K = 4`,
+/// never over-masking supernumerary neighboring cysteines such as `SSCCLC` in FLZ13), whereas
+/// binuclear 2-Zn2+ families (RING/PHD/LIM/FYVE/dual-C4) also set `motif_binuclear_ligand_mask`.
+/// Activates strictly when `dom.modality.disulfide_authority() == ApoPredictedMaskZnfPfam`.
+fn collect_apo_znf_shell_cys_atoms(
+    dom: &AdmittedDomainTemplate<'_>,
+    shared: &UnifiedWindowEvalShared<'_>,
+    base_metal_mask: Option<&[bool]>,
+) -> Vec<(usize, ConstructPos1, bool)> {
+    if dom.modality.disulfide_authority() != DisulfideAuthority::ApoPredictedMaskZnfPfam {
+        return Vec::new();
+    }
+    let has_znf = shared.labeled_domains.iter().any(|d| {
+        d.family_name
+            .as_deref()
+            .is_some_and(crate::linkers_orthologs::is_znf_pfam_domain_label)
+    });
+    if !has_znf {
+        return Vec::new();
+    }
+    let mut masked = Vec::new();
+    for ld in shared.labeled_domains {
+        let Some(fname) = ld.family_name.as_deref() else {
+            continue;
+        };
+        if !crate::linkers_orthologs::is_znf_pfam_domain_label(fname) {
+            continue;
+        }
+        let is_binuclear = crate::linkers_orthologs::is_binuclear_znf_pfam_domain_label(fname);
+        let donors = collect_znf_domain_donors(dom, shared.construct_residues, ld.span);
+        if donors.len() < 3 {
+            continue;
+        }
+        if !is_binuclear {
+            let domain_already_masked = donors
+                .iter()
+                .filter(|d| base_metal_mask.is_some_and(|m| m.get(d.0).copied().unwrap_or(false)))
+                .count();
+            if domain_already_masked >= 4 {
+                // Mononuclear ZnF domain is already tetrahedrally saturated (`K = 4`, e.g.
+                // PROSITE/3D-corroborated FLZ13 C4 knuckle): never mask a 5th supernumerary Cys.
+                continue;
+            }
+        }
+        let mut visited = vec![false; donors.len()];
+        let mut stack = Vec::with_capacity(donors.len());
+        let mut component = Vec::with_capacity(donors.len());
+        for start in 0..donors.len() {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            stack.clear();
+            component.clear();
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                component.push(u);
+                let cu = donors[u].3;
+                for v in 0..donors.len() {
+                    if !visited[v] && dist_sq(cu, donors[v].3) <= ZNF_COORD_SHELL_MAX_CB_SQ {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            let cys_in_comp = component.iter().filter(|&&idx| donors[idx].2).count();
+            if component.len() >= 3 && cys_in_comp >= 2 {
+                let selected = if is_binuclear {
+                    component.clone()
+                } else {
+                    select_mononuclear_tetrahedral_donors(&donors, &component, base_metal_mask)
+                };
+                for idx in selected {
+                    if donors[idx].2 {
+                        masked.push((donors[idx].0, donors[idx].1, is_binuclear));
+                    }
+                }
+            }
+        }
+    }
+    masked
+}
+
+fn overlay_apo_znf_metal_masks(
+    atom_len: usize,
+    base_metal: Option<&[bool]>,
+    base_binuclear: Option<&[bool]>,
+    znf_atoms: &[(usize, ConstructPos1, bool)],
+    znf_suppressed_cys_1based: &mut Vec<ConstructPos1>,
+) -> (Vec<bool>, Vec<bool>) {
+    let clone_resized = |base: Option<&[bool]>| -> Vec<bool> {
+        base.map_or_else(
+            || vec![false; atom_len],
+            |m| {
+                let mut v = m.to_vec();
+                v.resize(atom_len, false);
+                v
+            },
+        )
+    };
+    let mut metal_buf = clone_resized(base_metal);
+    let mut binuc_buf = clone_resized(base_binuclear);
+    for &(a_idx, pos1, is_binuclear) in znf_atoms {
+        if let Some(slot) = metal_buf.get_mut(a_idx) {
+            *slot = true;
+        }
+        if is_binuclear && let Some(bslot) = binuc_buf.get_mut(a_idx) {
+            *bslot = true;
+        }
+        znf_suppressed_cys_1based.push(pos1);
+    }
+    (metal_buf, binuc_buf)
+}
+
 fn run_domain_window_hse_sap(
     dom: &AdmittedDomainTemplate<'_>,
     win_slice: &[Residue],
     shared: &UnifiedWindowEvalShared<'_>,
     win_holo: Option<&WindowHoloVetting>,
+    znf_suppressed_cys_1based: &mut Vec<ConstructPos1>,
 ) -> WindowHseOutput {
     let p3d = dom.p3d.as_ref();
     let disulfide_untrusted_mask = dom.proj.build_disulfide_register_untrusted_atom_mask(
@@ -1669,7 +1845,7 @@ fn run_domain_window_hse_sap(
         (!dom.from_primary_spine).then_some(&dom.residue_map),
     );
     let owned_metal_prep;
-    let (seq_for_audit, motif_metal_mask, motif_binuclear_mask): (
+    let (seq_for_audit, base_metal_mask, base_binuclear_mask): (
         &[Residue],
         Option<&[bool]>,
         Option<&[bool]>,
@@ -1705,6 +1881,20 @@ fn run_domain_window_hse_sap(
     } else {
         (win_slice, None, None)
     };
+    let znf_atoms = collect_apo_znf_shell_cys_atoms(dom, shared, base_metal_mask);
+    let znf_overlay = (!znf_atoms.is_empty()).then(|| {
+        overlay_apo_znf_metal_masks(
+            p3d.atoms0.len(),
+            base_metal_mask,
+            base_binuclear_mask,
+            &znf_atoms,
+            znf_suppressed_cys_1based,
+        )
+    });
+    let (motif_metal_mask, motif_binuclear_mask) = match znf_overlay.as_ref() {
+        Some((m, b)) => (Some(m.as_slice()), Some(b.as_slice())),
+        None => (base_metal_mask, base_binuclear_mask),
+    };
     let (atom_iface_mask, atom_ic_ss_mask, atom_topo_mask, atom_dipole_mask) =
         project_window_atom_masks(&dom.proj, shared, &dom.residue_map, dom.from_primary_spine);
     let msa_ctx = dom.evo.and_then(|evo| {
@@ -1723,9 +1913,7 @@ fn run_domain_window_hse_sap(
         })
     });
     let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
-        p3d.resolved_3d
-            .structure_source
-            .is_some_and(StructureSource::is_experimental),
+        dom.modality.is_experimental(),
         &p3d.resolved_3d.bound_cofactors,
     );
     let (per_res, summary) =
@@ -1741,7 +1929,7 @@ fn run_domain_window_hse_sap(
             motif_binuclear_ligand_mask: motif_binuclear_mask,
             polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
             coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
-            chi_frame: trusted_chi_frame(p3d),
+            chi_frame: dom.modality.trusted_chi_frame(p3d),
             native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
             msa_metal_ligand_conservation,
             interchain_disulfide_mask: atom_ic_ss_mask.as_ref().map(FrameMask::as_bool_slice),
@@ -1968,11 +2156,12 @@ fn evaluate_mature_experimental_pdb_pdom_exemption<S: VaultStorage>(
 }
 
 fn apply_low_res_sidechain_guard_to_domain_surface(
+    modality: Domain3dModality,
     p3d: &PrecomputedCluster3d,
     win_surf: &mut ChainSurfaceAuditDto,
     acc: &mut Domain3dEvalAccumulators,
 ) {
-    if is_low_resolution_sidechain_guarded(p3d) {
+    if modality.sidechain_authority() == SidechainAuthority::AbstainLowRes {
         let cleared_exposed = win_surf
             .exposed_free_cysteines_total_count
             .max(u16::try_from(win_surf.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
@@ -1984,7 +2173,7 @@ fn apply_low_res_sidechain_guard_to_domain_surface(
         win_surf.exposed_free_cysteines_total_count = 0;
         win_surf.buried_free_cysteines_count = 0;
         acc.low_res_guarded_domain_count = acc.low_res_guarded_domain_count.saturating_add(1);
-        if let Some(rx100) = guarded_resolution_x100(p3d) {
+        if let Some(rx100) = modality.guarded_resolution_x100(p3d) {
             acc.guarded_low_res_max_a_x100 = Some(
                 acc.guarded_low_res_max_a_x100
                     .map_or(rx100, |prev| prev.max(rx100)),
@@ -1993,26 +2182,6 @@ fn apply_low_res_sidechain_guard_to_domain_surface(
     } else {
         acc.trusted_domain_count = acc.trusted_domain_count.saturating_add(1);
     }
-}
-
-fn is_p3d_chain_heteromeric_assembly1<S: VaultStorage>(
-    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
-    p3d: &PrecomputedCluster3d,
-) -> bool {
-    p3d_reader.is_some_and(|reader| {
-        let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-            p3d.resolved_3d.source;
-        reader
-            .index_view()
-            .soa_3d()
-            .chain_assembly_meta(chain_id.get() as usize)
-            .is_some_and(|m| {
-                m.has_assembly1_meta()
-                    && m.in_assembly1()
-                    && m.assembly1_total_chains >= 2
-                    && m.assembly1_homomer_copies < m.assembly1_total_chains
-            })
-    })
 }
 
 pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
@@ -2024,13 +2193,23 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     let win_residues = dom.residue_map.extract_residues(shared.construct_residues);
     let win_slice: &[Residue] = &win_residues;
     let p3d = dom.p3d.as_ref();
-    let afdb_disorder = dom.afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref());
     let win_holo = dom.holo.take();
     if let Some(ref holo) = win_holo {
         merge_stage31_window_holo_into_acc(holo, &dom.residue_map, acc);
     }
 
-    let hse = run_domain_window_hse_sap(&dom, win_slice, shared, win_holo.as_ref());
+    let hse = run_domain_window_hse_sap(
+        &dom,
+        win_slice,
+        shared,
+        win_holo.as_ref(),
+        &mut acc.znf_suppressed_cys_1based,
+    );
+    // Pure O(1) Stage-3.3 NMR promotion: upgrades `ExperimentalNmrExtended` -> `ExperimentalNmrCompact`
+    // when >= 2 verified covalent disulfides lock the experimental NMR fold (zero PV3DASM2 re-query).
+    dom.modality = dom
+        .modality
+        .with_verified_disulfide_pairs(hse.summary.disulfide_pairs_total_count);
     record_domain_cys_and_disulfides(&dom, win_slice, shared, &hse, acc);
 
     let suppress_template_fallback = if shared.is_composite_windows {
@@ -2060,21 +2239,13 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
     }
     let mut win_surf = dom.proj.project_surface_summary(hse.summary, win_slice);
-    apply_low_res_sidechain_guard_to_domain_surface(p3d, &mut win_surf, acc);
+    apply_low_res_sidechain_guard_to_domain_surface(dom.modality, p3d, &mut win_surf, acc);
     let single_meta = dom
         .from_primary_spine
         .then(|| (Arc::clone(&dom.p3d), win_surf.template_coverage_pct));
     acc.surf_acc
         .push_window_surface(win_surf, &dom.residue_map, &dom.provenance_segments);
 
-    let fold_authority = if dom.from_primary_spine {
-        shared
-            .single_track_fold_authority
-            .unwrap_or_else(|| classify_3d_fold_authority(afdb_disorder.unwrap_or(p3d)))
-    } else {
-        classify_3d_fold_authority(afdb_disorder.unwrap_or(p3d))
-    };
-    let is_heteromeric_assembly1 = is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d);
     let (vetted_cofactor_contacts, verified_cofactor_spans, direct_fes_cys_construct_indices) =
         if let Some(holo) = win_holo {
             (
@@ -2099,9 +2270,8 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         direct_fes_cys_construct_indices,
         provenance_segments: dom.provenance_segments,
         per_res_hse: hse.per_res,
-        fold_authority,
+        modality: dom.modality,
         afdb_disorder_track: dom.afdb_disorder_track,
-        is_heteromeric_assembly1,
     };
     EvaluatedDomainStep {
         projected,
@@ -2112,17 +2282,25 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
 pub(crate) fn collect_spine_disulfide_and_redox_cys(
     spine: &PrecomputedChainSpine,
     include_spine_redox: bool,
+    znf_suppressed_cys_1based: &[ConstructPos1],
     disulfide_bonded: &mut Vec<ConstructPos1>,
     redox_occupied: &mut Vec<ConstructPos1>,
 ) {
     if include_spine_redox {
         for anchor in &spine.core.anchors {
             if anchor.kind == CoreAnchorKind::DisulfideBridge {
-                if let Some(p1) = ConstructPos1::new(anchor.core_start_pos()) {
+                let p1_opt = ConstructPos1::new(anchor.core_start_pos());
+                let p2_opt = ConstructPos1::new(anchor.core_end_pos());
+                let suppressed = p1_opt.is_some_and(|p| znf_suppressed_cys_1based.contains(&p))
+                    || p2_opt.is_some_and(|p| znf_suppressed_cys_1based.contains(&p));
+                if suppressed {
+                    continue;
+                }
+                if let Some(p1) = p1_opt {
                     disulfide_bonded.push(p1);
                     redox_occupied.push(p1);
                 }
-                if let Some(p2) = ConstructPos1::new(anchor.core_end_pos()) {
+                if let Some(p2) = p2_opt {
                     disulfide_bonded.push(p2);
                     redox_occupied.push(p2);
                 }
@@ -2155,6 +2333,7 @@ fn finalize_domain_accumulators(
     collect_spine_disulfide_and_redox_cys(
         spine,
         include_spine_redox,
+        &acc.znf_suppressed_cys_1based,
         &mut acc.disulfide_bonded_cys_1based,
         &mut acc.redox_occupied_cys_1based,
     );
@@ -2280,14 +2459,9 @@ pub(crate) fn apply_covalent_ptm_chromophore_gap_flags(
     track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
 ) {
     use pvault_core::epistasis::Site1dFlags;
-    use pvault_core::types::{SecondaryStructure, StructureSource};
+    use pvault_core::types::SecondaryStructure;
 
-    if !dom
-        .template
-        .resolved_3d
-        .structure_source
-        .is_some_and(StructureSource::is_experimental)
-    {
+    if !dom.modality.is_experimental() {
         return;
     }
     let has_gfp_family = labeled_domains.iter().any(|ld| {
@@ -2500,7 +2674,10 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
     }
 }
 
-fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDomain3dOutcome {
+fn build_no_surface_3d_outcome<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
+    inp: &UnifiedDomain3dEvalInput<'_>,
+) -> UnifiedDomain3dOutcome {
     let seq_len = inp.construct_slice.len();
     let spine = inp.spine;
     let mut disulfide_bonded_cys_1based = Vec::new();
@@ -2508,6 +2685,7 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
     collect_spine_disulfide_and_redox_cys(
         spine,
         true,
+        &[],
         &mut disulfide_bonded_cys_1based,
         &mut redox_occupied_cys_1based,
     );
@@ -2516,7 +2694,7 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
     redox_occupied_cys_1based.sort_unstable();
     redox_occupied_cys_1based.dedup();
 
-    let (has_full_cov_exp_pdb, has_full_cov_resolved_exp_pdb) =
+    let (exp_pdb_authority, any_heteromeric_assembly1) =
         if let Some(p3d) = spine.pre_resolved_3d.as_deref() {
             let mapped = if let Some(p) = spine.core.projection.as_ref() {
                 p.construct_to_atom
@@ -2526,11 +2704,19 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
             } else {
                 p3d.atoms0.len().min(seq_len)
             };
-            ChainStructuralModel::compute_single_template_experimental_coverage_flags(
-                p3d, mapped, seq_len,
+            let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d);
+            let modality = Domain3dModality::classify(p3d, heteromeric);
+            (
+                ChainStructuralModel::compute_single_template_exp_pdb_authority(
+                    modality, mapped, seq_len,
+                ),
+                modality.is_heteromeric_assembly1(),
             )
         } else {
-            (false, false)
+            (
+                crate::structural_model::ExpPdbCoverageAuthority::None,
+                false,
+            )
         };
 
     let mut site_track = pvault_core::epistasis::PerResidue3dSiteTrack::empty(seq_len);
@@ -2553,15 +2739,16 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
             vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
             disulfide_bonded_cys_1based,
             redox_occupied_cys_1based,
-            has_full_cov_exp_pdb,
-            has_full_cov_resolved_exp_pdb,
+            evidence: Chain3dEvidence {
+                cover_kind: TemplateCoverKind::None,
+                exp_pdb_authority,
+                sidechain_guard: SidechainGuardState::AllTrusted,
+                any_heteromeric_assembly1,
+            },
             domain_completeness: inp.pdom.completeness,
             structural_regime: Structural3dRegime::resolve(false, 0, inp.pdom.completeness, None),
             site_track,
             raw_non_titratable_cys_masked: 0,
-            sidechain_resolution_trust: crate::chain_eval::SidechainResolutionTrust::AllTrusted,
-            abstained_low_res_free_cys_count: 0,
-            guarded_low_res_max_a_x100: None,
         },
     }
 }
@@ -2569,28 +2756,38 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
 fn assemble_unified_structural_model<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     inp: &UnifiedDomain3dEvalInput<'_>,
-    is_single_spine: bool,
+    cover_kind: TemplateCoverKind,
     domains: Vec<ProjectedDomain3d>,
     surface_audit: ChainSurfaceAuditDto,
     acc: Domain3dEvalAccumulators,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> ChainStructuralModel {
     let construct_len = inp.construct_slice.len();
+    let is_single_spine = cover_kind == TemplateCoverKind::SingleSpine;
     let primary_template = if is_single_spine {
         inp.spine.pre_resolved_3d.clone()
     } else {
         ChainStructuralModel::select_primary_domain_template(&domains)
     };
-    let (has_full_cov_exp_pdb, has_full_cov_resolved_exp_pdb) =
-        ChainStructuralModel::compute_experimental_coverage_flags(&domains, construct_len);
+    let exp_pdb_authority =
+        ChainStructuralModel::compute_exp_pdb_authority(&domains, construct_len);
+    let any_heteromeric_assembly1 = domains
+        .iter()
+        .any(|d| d.modality.is_heteromeric_assembly1());
+    let sidechain_guard = SidechainGuardState::from_domain_counts(
+        acc.trusted_domain_count,
+        acc.low_res_guarded_domain_count,
+        acc.abstained_low_res_free_cys_count,
+        acc.guarded_low_res_max_a_x100,
+    );
     let effective_fold_authority = if domains
         .iter()
-        .any(|d| d.fold_authority == GlobularFoldAuthority::GlobularCompact)
+        .any(|d| d.modality.fold_authority() == GlobularFoldAuthority::GlobularCompact)
     {
         Some(GlobularFoldAuthority::GlobularCompact)
     } else {
         inp.single_track_fold_authority
-            .or_else(|| domains.first().map(|d| d.fold_authority))
+            .or_else(|| domains.first().map(|d| d.modality.fold_authority()))
     };
     let structural_regime = Structural3dRegime::resolve(
         true,
@@ -2626,18 +2823,16 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         vetted_cofactor_contacts: acc.vetted_cofactor_contacts,
         disulfide_bonded_cys_1based: acc.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
-        has_full_cov_exp_pdb,
-        has_full_cov_resolved_exp_pdb,
+        evidence: Chain3dEvidence {
+            cover_kind,
+            exp_pdb_authority,
+            sidechain_guard,
+            any_heteromeric_assembly1,
+        },
         domain_completeness: acc.domain_completeness,
         structural_regime,
         site_track,
         raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
-        sidechain_resolution_trust: crate::chain_eval::SidechainResolutionTrust::from_domain_counts(
-            acc.trusted_domain_count,
-            acc.low_res_guarded_domain_count,
-        ),
-        abstained_low_res_free_cys_count: acc.abstained_low_res_free_cys_count,
-        guarded_low_res_max_a_x100: acc.guarded_low_res_max_a_x100,
     }
 }
 
@@ -2661,7 +2856,6 @@ fn build_unified_window_eval_shared<'a>(
             inp.cargo_cleavage_profile,
         ),
         intent: inp.intent,
-        single_track_fold_authority: inp.single_track_fold_authority,
     }
 }
 
@@ -2671,12 +2865,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// (`INV-W3-UNIFIED-N1-NGE2-5`, `INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-CLEAVAGE-CROP-SSOT-6`).
     pub(crate) fn evaluate_chain_domains_surface_and_rescue(
         self,
-        admitted: Vec<AdmittedDomainTemplate<'_>>,
+        admitted_chain: crate::structural_model::AdmittedChainDomains<'_>,
         inp: &UnifiedDomain3dEvalInput<'_>,
         mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
     ) -> UnifiedDomain3dOutcome {
+        let p3d_reader = self.structure_vault().map(Arc::as_ref);
+        let crate::structural_model::AdmittedChainDomains {
+            cover_kind,
+            domains: admitted,
+        } = admitted_chain;
         if !admitted.iter().any(|d| d.surface_eligible) {
-            return build_no_surface_3d_outcome(inp);
+            return build_no_surface_3d_outcome(p3d_reader, inp);
         }
         let construct_residues = inp.construct_slice.residues();
         let construct_len = construct_residues.len();
@@ -2706,12 +2905,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut domains: Vec<ProjectedDomain3d> = Vec::with_capacity(admitted.len());
         let mut single_meta: Option<(Arc<PrecomputedCluster3d>, Option<u8>)> = None;
         for dom in admitted.into_iter().filter(|d| d.surface_eligible) {
-            let step = evaluate_single_admitted_domain(
-                self.structure_vault().map(Arc::as_ref),
-                dom,
-                &shared,
-                &mut acc,
-            );
+            let step = evaluate_single_admitted_domain(p3d_reader, dom, &shared, &mut acc);
             if single_meta.is_none() {
                 single_meta = step.single_meta;
             }
@@ -2722,9 +2916,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let surface_audit = std::mem::take(&mut acc.surf_acc)
             .finalize_with_single_meta(single_meta.as_ref().map(|(arc, cov)| (arc.as_ref(), *cov)));
         let structural_model = assemble_unified_structural_model(
-            self.structure_vault().map(Arc::as_ref),
+            p3d_reader,
             inp,
-            is_single_spine,
+            cover_kind,
             domains,
             surface_audit,
             acc,

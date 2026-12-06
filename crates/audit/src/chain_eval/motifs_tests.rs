@@ -254,6 +254,12 @@ fn make_test_projected_domain_3d(
     let proj = AtomConstructProjection::<Construct>::build(&pre, &res);
     let map = DomainResidueMap::contiguous(s0, e0);
     let topo = DomainTopologySpan::from_segments_0based(&[(s0, e0)], e0).expect("topo");
+    let modality = crate::structural_model::Domain3dModality::classify_with_fold(
+        pre.resolved_3d.structure_source,
+        pre.resolved_3d.resolution_angstroms,
+        false,
+        pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    );
     ProjectedDomain3d {
         topology: topo,
         residue_map: map,
@@ -265,9 +271,8 @@ fn make_test_projected_domain_3d(
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
-        fold_authority: pvault_3d::GlobularFoldAuthority::GlobularCompact,
+        modality,
         afdb_disorder_track: None,
-        is_heteromeric_assembly1: false,
     }
 }
 

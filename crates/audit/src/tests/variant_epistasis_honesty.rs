@@ -189,7 +189,8 @@ fn make_synthetic_domain_for_ptm(
             ConstructSpan1::from_raw_1based(1, len_u16).expect("span"),
         ),
         residue_map: DomainResidueMap::contiguous(0, residues.len()),
-        template,
+        modality: crate::structural_model::Domain3dModality::classify(&template, false),
+        template: Arc::clone(&template),
         projection: AtomConstructProjection {
             construct_to_atom,
             atom_to_construct,
@@ -201,9 +202,7 @@ fn make_synthetic_domain_for_ptm(
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
-        fold_authority: pvault_3d::hse::GlobularFoldAuthority::GlobularCompact,
         afdb_disorder_track: None,
-        is_heteromeric_assembly1: false,
     }
 }
 

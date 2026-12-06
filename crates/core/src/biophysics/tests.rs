@@ -3153,3 +3153,64 @@ fn gravy_and_aliphatic_index_include_sec_and_non_canonical_in_denominator() {
     assert_eq!(AaComposition::EMPTY.gravy(), 0.0);
     assert_eq!(AaComposition::EMPTY.aliphatic_index(), 0.0);
 }
+
+#[test]
+fn wave3b_isoelectric_buffer_strict_pi_polarity_guard() {
+    // 1. Acidic proteins (TEM-1/HSA-like, pI ~ 5.5-5.9): MOPS pH 6.8 is ABOVE pI (net negative
+    //    charge) and must NOT be emitted as `recommended_acidic_buffer`.
+    let acidic_seq = parse_seq("MEEDDDAAAVVVLLLIIIEEEEDDDAAAVVVLLLIIIEEEKKKAAAVVVLLLIIIGGGSSS");
+    let acidic = evaluate_isoelectric_buffer_audit(&acidic_seq);
+    assert!(
+        acidic.active_pi < 6.0,
+        "expected acidic pI < 6.0, got {}",
+        acidic.active_pi
+    );
+    assert_eq!(acidic.recommended_acidic_buffer, None);
+    assert_eq!(acidic.recommended_acidic_charge, None);
+    assert_eq!(acidic.recommended_basic_buffer, Some("EPPS pH 8.5"));
+    assert!(
+        acidic.recommended_basic_charge.is_some_and(|z| z < 0.0),
+        "basic escape charge must be strictly negative: {:?}",
+        acidic.recommended_basic_charge
+    );
+
+    // 2. Strongly basic proteins (lysozyme-like, pI > 9.0): EPPS pH 8.5 is BELOW pI (net positive
+    //    charge) and must NOT be emitted as `recommended_basic_buffer`.
+    let basic_seq = parse_seq("MKKKRRRAAAVVVLLLIIIKKKRRRAAAVVVLLLIIIKKKRRRAAAVVVLLLIIIGGGSSS");
+    let basic = evaluate_isoelectric_buffer_audit(&basic_seq);
+    assert!(
+        basic.active_pi > 9.0,
+        "expected basic pI > 9.0, got {}",
+        basic.active_pi
+    );
+    assert_eq!(basic.recommended_acidic_buffer, Some("MES pH 6.0"));
+    assert!(
+        basic.recommended_acidic_charge.is_some_and(|z| z > 0.0),
+        "acidic escape charge must be strictly positive: {:?}",
+        basic.recommended_acidic_charge
+    );
+    assert_eq!(basic.recommended_basic_buffer, None);
+    assert_eq!(basic.recommended_basic_charge, None);
+
+    // 3. Neutral precipitation-zone protein (pI ~ 7.40): both below-pI (positive charge) and
+    //    above-pI (negative charge) escapes are valid and sign-consistent.
+    let neutral_seq = parse_seq("MKKKKEEEEHHHHHHHHHHHHHHHHHHHHAAAVVVLLLIIIGGGSSSTTTNNNQQQ");
+    let neutral = evaluate_isoelectric_buffer_audit(&neutral_seq);
+    assert!(
+        (6.95..=7.85).contains(&neutral.active_pi),
+        "expected neutral pI near 7.4, got {}",
+        neutral.active_pi
+    );
+    assert_eq!(neutral.recommended_acidic_buffer, Some("MES pH 6.0"));
+    assert!(neutral.recommended_acidic_charge.is_some_and(|z| z > 0.0));
+    assert_eq!(neutral.recommended_basic_buffer, Some("EPPS pH 8.5"));
+    assert!(neutral.recommended_basic_charge.is_some_and(|z| z < 0.0));
+
+    // 4. Non-finite active_pi fails closed to (None, None) while preserving in_precipitation_zone.
+    let mut nan_buf = neutral;
+    nan_buf.active_pi = f32::NAN;
+    nan_buf.refresh_precipitation_and_escape_buffers();
+    assert!(nan_buf.in_precipitation_zone);
+    assert_eq!(nan_buf.recommended_acidic_buffer, None);
+    assert_eq!(nan_buf.recommended_basic_buffer, None);
+}

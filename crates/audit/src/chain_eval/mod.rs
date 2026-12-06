@@ -72,9 +72,9 @@ pub(crate) use self::outcomes::{
 pub(crate) use self::outcomes::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, DomainCompleteness,
     FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, OneDDiagnosticsContext,
-    ResolvedClusterAnchor, ShallowCladeReason, SidechainResolutionTrust, SpCleavedCysAdjustment,
-    Structural3dRegime, SurfaceCysEval, SurfaceEvalBounds, TradeoffStabilitySignal,
-    UnmodeledSecretedCysGuard, VaultDepthClass, requires_interchain_disulfide_verification,
+    ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment, Structural3dRegime,
+    SurfaceCysEval, SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard,
+    VaultDepthClass, requires_interchain_disulfide_verification,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 #[cfg(test)]
@@ -2227,44 +2227,7 @@ fn project_chain_epistasis_for_frame(
 /// Canonical Pfam `PF07654` (`C1-set`) domain label matcher re-exported for `coherence.rs` Rule 32
 /// and `diagnostics_view.rs` (`INV-1B-2`, `RW-1`).
 pub(crate) use super::linkers_orthologs::is_ig_c1_set_pfam_family_name as is_ig_c1_set_domain_label;
-
-/// Returns `true` iff a `.pdom` domain label represents a canonical zinc-finger Pfam family
-/// (e.g. `PF00320` `GATA`, `PF00105` `zf-C4`, `PF00096` `zf-C2H2`, `PF00097` `zf-C3HC4`,
-/// `PF00642` `zf-CCCH`), explicitly excluding `PF14260`/`zf-C4pol` (`4Fe-4S`).
-fn is_znf_pfam_domain_label(label: &str) -> bool {
-    let mut matched = false;
-    for tok in label.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
-    {
-        if tok.is_empty() {
-            continue;
-        }
-        let base = tok.split('.').next().unwrap_or(tok);
-        if base.eq_ignore_ascii_case("PF14260") || tok.eq_ignore_ascii_case("zf-C4pol") {
-            return false;
-        }
-        if base.eq_ignore_ascii_case("PF00320")
-            || base.eq_ignore_ascii_case("PF00105")
-            || base.eq_ignore_ascii_case("PF00096")
-            || base.eq_ignore_ascii_case("PF00097")
-            || base.eq_ignore_ascii_case("PF00642")
-            || base.eq_ignore_ascii_case("PF00641")
-            || base.eq_ignore_ascii_case("PF00098")
-            || base.eq_ignore_ascii_case("PF00628")
-            || base.eq_ignore_ascii_case("PF00412")
-            || base.eq_ignore_ascii_case("PF01363")
-            || base.eq_ignore_ascii_case("PF02891")
-            || base.eq_ignore_ascii_case("PF00569")
-            || base.eq_ignore_ascii_case("PF02135")
-            || base.eq_ignore_ascii_case("PF01530")
-            || base.eq_ignore_ascii_case("PF04570")
-            || tok.eq_ignore_ascii_case("GATA")
-            || tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("zf-"))
-        {
-            matched = true;
-        }
-    }
-    matched
-}
+use super::linkers_orthologs::is_znf_pfam_domain_label;
 
 /// Applies Stage 4 composite-3D domain fallback (`INV-W4A-9`).
 fn apply_composite_3d_domains_fallback(
@@ -2490,9 +2453,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let admitted =
             self.admit_chain_3d_domains(chain_slice, query, spine, stage1, stage2, monomer_pref);
         let resolved_3d_mask =
-            ChainStructuralModel::compute_resolved_3d_mask(&admitted, chain_slice.len());
+            ChainStructuralModel::compute_resolved_3d_mask(&admitted.domains, chain_slice.len());
         let (final_pdom, stage3_compartment_flags, _topology_class, _ig_class_stage3) =
-            self.resolve_stage3_pdom_and_topology(input, stage1, stage2, &admitted);
+            self.resolve_stage3_pdom_and_topology(input, stage1, stage2, &admitted.domains);
         let topology_spans = stage1.topology_spans.clone();
         let signal_peptide_cleavage_pos = stage1.signal_peptide_cleavage_pos;
 

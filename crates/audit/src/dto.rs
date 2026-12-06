@@ -754,6 +754,8 @@ pub struct SharedPdbAssemblyDto {
     #[serde(default)]
     pub max_cov_query: u8,
     pub max_tm_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_angstroms: Option<f32>,
 }
 
 /// Fact-normalized actionable construct audit issue (`Error | Warning | Info`) emitted on

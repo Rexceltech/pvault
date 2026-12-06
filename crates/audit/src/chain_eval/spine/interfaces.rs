@@ -111,7 +111,9 @@ fn project_interchain_3d_disulfide_pair(
     let in_a = pvault_3d::InterchainDisulfideChainInput {
         atoms: chain_a.atoms,
         residues: res_a.as_ref(),
-        chi_frame: crate::surface_and_rescue::trusted_chi_frame(chain_a.p3d_ctx),
+        chi_frame: crate::structural_model::Domain3dModality::trusted_chi_frame_for_template(
+            chain_a.p3d_ctx,
+        ),
         native_residues: (!chain_a.projection.is_identity)
             .then_some(chain_a.p3d_ctx.active_3d_residues()),
         exclude_mask: excl_a.as_deref(),
@@ -119,7 +121,9 @@ fn project_interchain_3d_disulfide_pair(
     let in_b = pvault_3d::InterchainDisulfideChainInput {
         atoms: chain_b.atoms,
         residues: res_b.as_ref(),
-        chi_frame: crate::surface_and_rescue::trusted_chi_frame(chain_b.p3d_ctx),
+        chi_frame: crate::structural_model::Domain3dModality::trusted_chi_frame_for_template(
+            chain_b.p3d_ctx,
+        ),
         native_residues: (!chain_b.projection.is_identity)
             .then_some(chain_b.p3d_ctx.active_3d_residues()),
         exclude_mask: excl_b.as_deref(),

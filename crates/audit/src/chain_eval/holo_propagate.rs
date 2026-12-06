@@ -1808,7 +1808,8 @@ fn validate_direct_template_cofactors_scoped(
 
     let gap_runs = holo_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(gap_runs, atoms0.len());
-    let chi_frame = crate::surface_and_rescue::trusted_chi_frame(holo_ctx);
+    let chi_frame =
+        crate::structural_model::Domain3dModality::trusted_chi_frame_for_template(holo_ctx);
     let template_sg_disulfide_mask = pvault_3d::hse::detect_covalent_sg_disulfide_cys_mask(
         &pvault_3d::HseSapInput {
             residues: Some(template_slice),
@@ -1818,17 +1819,8 @@ fn validate_direct_template_cofactors_scoped(
         },
         None,
     );
-    let is_heteromeric_assembly1 = spec.p3d_opt.is_some_and(|p3d| {
-        p3d.index_view()
-            .soa_3d()
-            .chain_assembly_meta(holo_ctx.chain_id().get() as usize)
-            .is_some_and(|m| {
-                m.has_assembly1_meta()
-                    && m.in_assembly1()
-                    && m.assembly1_total_chains >= 2
-                    && m.assembly1_homomer_copies < m.assembly1_total_chains
-            })
-    });
+    let is_heteromeric_assembly1 =
+        crate::structural_model::is_p3d_chain_heteromeric_assembly1(spec.p3d_opt, holo_ctx);
     let env = SiteEvalEnv {
         atoms0,
         template_residues: template_slice,

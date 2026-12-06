@@ -229,45 +229,7 @@ pub(crate) struct PartitionedChainMotifs {
     pub(crate) nglyc_sequon_spans: Vec<ConstructSpan1>,
 }
 
-/// Closed 1-byte experimental PDB coverage & apo-refutation authority tier (`INV-3`):
-/// makes illegal `high_res_apo && !full_cov_exp_pdb` unrepresentable at compile time.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ExpPdbCoverageAuthority {
-    #[default]
-    None = 0,
-    LowResOrUnannotated = 1,
-    HighResApoAuthority = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<ExpPdbCoverageAuthority>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<ExpPdbCoverageAuthority>>() == 1);
-
-impl ExpPdbCoverageAuthority {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_flags(has_full_cov_exp_pdb: bool, has_high_res_apo: bool) -> Self {
-        if !has_full_cov_exp_pdb {
-            Self::None
-        } else if has_high_res_apo {
-            Self::HighResApoAuthority
-        } else {
-            Self::LowResOrUnannotated
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_full_cov_exp_pdb(self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_high_res_apo_authority(self) -> bool {
-        matches!(self, Self::HighResApoAuthority)
-    }
-}
+pub(crate) use crate::structural_model::ExpPdbCoverageAuthority;
 
 pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) construct_slice: PolypeptideSlice<'a>,
@@ -472,10 +434,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         metal_coordinated_residues,
         disulfide_bonded_residues: &model.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: &model.redox_occupied_cys_1based,
-        exp_pdb_authority: ExpPdbCoverageAuthority::from_flags(
-            model.has_full_cov_exp_pdb,
-            model.has_full_cov_resolved_exp_pdb,
-        ),
+        exp_pdb_authority: model.evidence.exp_pdb_authority,
         verified_3d_cofactors: &model.verified_3d_cofactors,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_znf_spans: pdom.pdom_znf_spans,
@@ -503,7 +462,10 @@ pub(super) fn partition_and_merge_chain_motifs(
             surface_audit: active_surface,
             has_signal_peptide: bio.has_signal_peptide,
             clade_neff: stage2.anchor.clade_outcome().neff(),
-            has_full_cov_resolved_exp_pdb: model.has_full_cov_resolved_exp_pdb,
+            has_full_cov_resolved_exp_pdb: model
+                .evidence
+                .exp_pdb_authority
+                .has_high_res_apo_authority(),
         },
     );
     motifs

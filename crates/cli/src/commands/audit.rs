@@ -734,9 +734,13 @@ fn append_shared_pdb_assemblies_text(
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let res_clause = asm
+            .resolution_angstroms
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map_or_else(String::new, |r| format!(", res={r:.2}A"));
         let _ = writeln!(
             out,
-            "    - {} [max_id={}%, max_cov={}%, max_TM={:.2}]: {mappings_str}",
+            "    - {} [max_id={}%, max_cov={}%, max_TM={:.2}{res_clause}]: {mappings_str}",
             asm.pdb_id, asm.max_pct_id_1d, asm.max_cov_query, asm.max_tm_score
         );
     }

@@ -1391,12 +1391,13 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
             is_composite_windows: false,
             bounds,
             intent,
-            single_track_fold_authority: None,
         };
+        let modality = crate::structural_model::Domain3dModality::classify(&p3d_arc, false);
         let dom = AdmittedDomainTemplate {
             topology,
             residue_map: DomainResidueMap::identity(seq_len),
             p3d: p3d_arc,
+            modality,
             proj,
             afdb_disorder_track: spine_core.afdb_disorder_track.clone(),
             holo: None,
@@ -1614,9 +1615,7 @@ impl crate::chain_eval::SurfaceCysEval {
                 interchain_disulfide_coverage,
                 expressed_residues: &[],
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
-                sidechain_resolution_trust: crate::chain_eval::SidechainResolutionTrust::AllTrusted,
-                abstained_low_res_free_cys_count: 0,
-                guarded_low_res_max_a_x100: None,
+                sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
             },
         )
     }

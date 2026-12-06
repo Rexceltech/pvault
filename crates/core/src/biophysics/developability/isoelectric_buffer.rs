@@ -278,7 +278,9 @@ impl IsoelectricBufferAuditDto {
 
     /// Recomputes `in_precipitation_zone` (`m = 28`) and crash-checks single-chain Good's
     /// alkanesulfonate acidic (`MES pH 6.0` / `MOPS pH 6.8`) and basic (`EPPS pH 8.5` / `EPPS pH 8.0`)
-    /// escape buffers under the canonical centi-pH Bjellqvist predicate (`INV-W3B-BUFFER-SSOT-1`).
+    /// escape buffers under the canonical centi-pH Bjellqvist predicate (`INV-W3B-BUFFER-SSOT-1`)
+    /// with strict biophysical pI polarity (`buffer_pH < active_pi` for acidic positive-charge
+    /// escapes; `buffer_pH > active_pi` for basic negative-charge escapes).
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
@@ -305,8 +307,14 @@ impl IsoelectricBufferAuditDto {
 
         self.recommended_acidic_buffer = None;
         self.recommended_acidic_charge = None;
+        self.recommended_basic_buffer = None;
+        self.recommended_basic_charge = None;
+        let Some(pi_x100) = quantize_pi_centi_ph(self.active_pi) else {
+            return;
+        };
+
         for (label, idx) in ACIDIC_CANDIDATES {
-            if !self.crashes_at_grid(idx) {
+            if ph_x100_at_grid_index(idx) < pi_x100 && !self.crashes_at_grid(idx) {
                 self.recommended_acidic_buffer = Some(label);
                 self.recommended_acidic_charge =
                     Some(round_2dp(self.active_charge_at_grid_f64(idx) as f32));
@@ -314,10 +322,8 @@ impl IsoelectricBufferAuditDto {
             }
         }
 
-        self.recommended_basic_buffer = None;
-        self.recommended_basic_charge = None;
         for (label, idx) in BASIC_CANDIDATES {
-            if !self.crashes_at_grid(idx) {
+            if ph_x100_at_grid_index(idx) > pi_x100 && !self.crashes_at_grid(idx) {
                 self.recommended_basic_buffer = Some(label);
                 self.recommended_basic_charge =
                     Some(round_2dp(self.active_charge_at_grid_f64(idx) as f32));

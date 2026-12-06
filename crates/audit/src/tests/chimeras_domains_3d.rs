@@ -1206,9 +1206,13 @@ fn make_projected_dom_fixture(
             identity_pct: 95,
         }],
         per_res_hse: Vec::new(),
-        fold_authority: GlobularFoldAuthority::GlobularCompact,
+        modality: crate::structural_model::Domain3dModality::classify_with_fold(
+            Some(StructureSource::WwPdb),
+            Some(2.0),
+            false,
+            GlobularFoldAuthority::GlobularCompact,
+        ),
         afdb_disorder_track: None,
-        is_heteromeric_assembly1: false,
     }
 }
 
@@ -2029,6 +2033,7 @@ fn w3_rw6_resolved_3d_mask_excludes_afdb_disorder_track_and_rebases_cleanly() {
     let dom = AdmittedDomainTemplate {
         topology: DomainTopologySpan::Contiguous(cspan(1, 120)),
         residue_map: DomainResidueMap::identity(120),
+        modality: crate::structural_model::Domain3dModality::classify(&pdb_p3d, false),
         p3d: pdb_p3d,
         afdb_disorder_track: Some(AfdbDisorderTrack {
             p3d: afdb_p3d,
@@ -2141,18 +2146,22 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
     let proj_part = AtomConstructProjection::build(&p3d_part, &seq);
     let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     let out_part = audit.evaluate_chain_domains_surface_and_rescue(
-        vec![AdmittedDomainTemplate {
-            topology: DomainTopologySpan::Contiguous(cspan(1, 60)),
-            residue_map: DomainResidueMap::identity(60),
-            p3d: p3d_part,
-            afdb_disorder_track: None,
-            proj: proj_part,
-            provenance_segments: Vec::new(),
-            evo: None,
-            holo: None,
-            from_primary_spine: true,
-            surface_eligible: false,
-        }],
+        crate::structural_model::AdmittedChainDomains {
+            cover_kind: crate::structural_model::TemplateCoverKind::SingleSpine,
+            domains: vec![AdmittedDomainTemplate {
+                topology: DomainTopologySpan::Contiguous(cspan(1, 60)),
+                residue_map: DomainResidueMap::identity(60),
+                modality: crate::structural_model::Domain3dModality::classify(&p3d_part, false),
+                p3d: p3d_part,
+                afdb_disorder_track: None,
+                proj: proj_part,
+                provenance_segments: Vec::new(),
+                evo: None,
+                holo: None,
+                from_primary_spine: true,
+                surface_eligible: false,
+            }],
+        },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
             intent: ConstructCompartmentIntent::Cytosolic,
@@ -2201,18 +2210,22 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
     let p3d_full = build_synthetic_p3d(&seq, vec![92u8; 60], StructureSource::WwPdb, "2FUL_A");
     let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     let out_full = audit.evaluate_chain_domains_surface_and_rescue(
-        vec![AdmittedDomainTemplate {
-            topology: DomainTopologySpan::Contiguous(cspan(1, 60)),
-            residue_map: DomainResidueMap::identity(60),
-            p3d: p3d_full,
-            afdb_disorder_track: None,
-            proj: AtomConstructProjection::identity(60),
-            provenance_segments: Vec::new(),
-            evo: None,
-            holo: None,
-            from_primary_spine: true,
-            surface_eligible: true,
-        }],
+        crate::structural_model::AdmittedChainDomains {
+            cover_kind: crate::structural_model::TemplateCoverKind::SingleSpine,
+            domains: vec![AdmittedDomainTemplate {
+                topology: DomainTopologySpan::Contiguous(cspan(1, 60)),
+                residue_map: DomainResidueMap::identity(60),
+                modality: crate::structural_model::Domain3dModality::classify(&p3d_full, false),
+                p3d: p3d_full,
+                afdb_disorder_track: None,
+                proj: AtomConstructProjection::identity(60),
+                provenance_segments: Vec::new(),
+                evo: None,
+                holo: None,
+                from_primary_spine: true,
+                surface_eligible: true,
+            }],
+        },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
             intent: ConstructCompartmentIntent::Cytosolic,
@@ -3298,7 +3311,10 @@ fn eval_composite_with_poisoned_spine(
     let resolved_3d_mask = ChainStructuralModel::compute_resolved_3d_mask(&admitted, seq.len());
     let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     audit.evaluate_chain_domains_surface_and_rescue(
-        admitted,
+        crate::structural_model::AdmittedChainDomains {
+            cover_kind: crate::structural_model::TemplateCoverKind::CompositeMultiCluster,
+            domains: admitted,
+        },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
             intent: ConstructCompartmentIntent::Cytosolic,
@@ -6496,6 +6512,7 @@ fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_
     let mk_ineligible = || AdmittedDomainTemplate {
         topology: DomainTopologySpan::Contiguous(cspan(1, u16::try_from(seq.len()).expect("u16"))),
         residue_map: DomainResidueMap::identity(seq.len()),
+        modality: crate::structural_model::Domain3dModality::classify(&p3d_short, false),
         p3d: Arc::clone(&p3d_short),
         afdb_disorder_track: None,
         proj: proj_short.clone(),
@@ -6514,7 +6531,10 @@ fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_
     let audit = AuditSvc(&h.service);
     let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     let unified = audit.evaluate_chain_domains_surface_and_rescue(
-        vec![mk_ineligible()],
+        crate::structural_model::AdmittedChainDomains {
+            cover_kind: crate::structural_model::TemplateCoverKind::SingleSpine,
+            domains: vec![mk_ineligible()],
+        },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
             intent: ConstructCompartmentIntent::Cytosolic,

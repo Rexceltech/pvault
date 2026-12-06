@@ -438,6 +438,9 @@ fn classify_conflict_compartment_core(
                 if flags.is_peripheral_inner_leaflet_cytosolic(
                     has_tm || has_sp,
                     oxidizing_3d_disulfides,
+                ) || flags.is_cytosolic_face_er_intracellular(
+                    has_tm || has_sp,
+                    oxidizing_3d_disulfides,
                 ) =>
             {
                 ChainConflictCompartment::PureIntracellular

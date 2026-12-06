@@ -516,6 +516,12 @@ fn make_projected_domain_for_site_track(
         is_identity: false,
     };
     let residue_map = crate::structural_model::DomainResidueMap::contiguous(0, res.len());
+    let modality = crate::structural_model::Domain3dModality::classify_with_fold(
+        tpl.resolved_3d.structure_source,
+        tpl.resolved_3d.resolution_angstroms,
+        false,
+        pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    );
     crate::structural_model::ProjectedDomain3d {
         topology: crate::structural_model::DomainTopologySpan::Contiguous(
             ConstructSpan1::from_raw_1based(1, len_u16).expect("span"),
@@ -529,9 +535,8 @@ fn make_projected_domain_for_site_track(
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
-        fold_authority: pvault_3d::GlobularFoldAuthority::GlobularCompact,
+        modality,
         afdb_disorder_track: None,
-        is_heteromeric_assembly1: false,
     }
 }
 

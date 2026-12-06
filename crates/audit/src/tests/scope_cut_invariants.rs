@@ -154,6 +154,12 @@ fn make_projected_domain(
             .collect(),
         is_identity: false,
     };
+    let modality = crate::structural_model::Domain3dModality::classify_with_fold(
+        template.resolved_3d.structure_source,
+        template.resolved_3d.resolution_angstroms,
+        false,
+        pvault_3d::hse::GlobularFoldAuthority::GlobularCompact,
+    );
     ProjectedDomain3d {
         topology: DomainTopologySpan::Contiguous(span1),
         residue_map,
@@ -165,9 +171,8 @@ fn make_projected_domain(
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
-        fold_authority: pvault_3d::hse::GlobularFoldAuthority::GlobularCompact,
+        modality,
         afdb_disorder_track: None,
-        is_heteromeric_assembly1: false,
     }
 }
 
