@@ -860,6 +860,7 @@ def evaluate_disjoint_dev(
     evo_checkpoint_path: str | Path | None = None,
     pvvshd_subdir: str = "auto",
     fusion_weight: float = 0.75,
+    fusion_mode: str = "global",
     use_raw_weights: bool = False,
     device: str = "auto",
     amp: str = "none",
@@ -880,6 +881,8 @@ def evaluate_disjoint_dev(
         raise ValueError(f"pvvshd_subdir must be one of ('auto', 'pvvshd01', 'pvvshd02'), got {pvvshd_subdir!r}")
     if not math.isfinite(fusion_weight) or fusion_weight < 0.0:
         raise ValueError(f"fusion_weight must be finite >= 0.0, got {fusion_weight!r}")
+    if fusion_mode not in ("global", "per_residue_convex"):
+        raise ValueError(f"fusion_mode must be 'global' or 'per_residue_convex', got {fusion_mode!r}")
     if evo_checkpoint_path is not None and pvvep_path is not None:
         raise ValueError("--evo-checkpoint cannot be combined with --pvvep")
 
@@ -938,6 +941,7 @@ def evaluate_disjoint_dev(
             model_meta = dict(model_meta)
             model_meta["backend"] = "pytorch_pvvep02_paired_late_fusion"
             model_meta["fusion_weight"] = float(fusion_weight)
+            model_meta["fusion_mode"] = str(fusion_mode)
             model_meta["evo_model"] = evo_meta
 
         if pvvshd_subdir == "auto":
@@ -990,10 +994,12 @@ def evaluate_disjoint_dev(
     v2_score_3d: Any = None
     v2_score_evo: Any = None
     v2_fuse_fn: Any = None
+    v2_local_weights_fn: Any = None
     if is_v2:
         from .model_v2 import (
             build_evo_v2_sample_numpy as v2_build_evo,
             build_struct3d_v2_sample_numpy as v2_build_3d,
+            compute_v2_per_residue_fusion_weights as v2_local_weights_fn,
             score_evo_v2_samples_with_rms as v2_score_evo,
             score_independent_v2_late_fusion as v2_fuse_fn,
             score_struct3d_v2_samples_with_rms as v2_score_3d,
@@ -1002,6 +1008,7 @@ def evaluate_disjoint_dev(
     bimodal_accs: set[str] = set()
     high_neff_accs: set[str] = set()
     neff_by_acc: dict[str, float] = {}
+    local_fusion_weights_by_acc: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     samples_by_regime: dict[str, list[Any]] = {r: [] for r in evaluated_regimes}
     v2_samples_3d: list[Any] = []
     v2_samples_evo: list[Any] = []
@@ -1029,6 +1036,18 @@ def evaluate_disjoint_dev(
                         high_neff_accs.add(acc)
 
                     if is_v2:
+                        if is_v2_paired and fusion_mode == "per_residue_convex":
+                            sc_full = view.tier_scalars_f16(MsaDepthTier.FULL)
+                            gap_f = sc_full[:, 2] if sc_full is not None else None
+                            local_fusion_weights_by_acc[acc] = v2_local_weights_fn(
+                                coord_mask=view.coord_mask_u8,
+                                coord_qual_f16=view.coord_qual_f16,
+                                modality=int(view.record["modality"]),
+                                gap_frac=gap_f,
+                                n_eff_full=neff_by_acc[acc],
+                                has_msa=True,
+                                fusion_weight=fusion_weight,
+                            )
                         if is_v2_paired or is_v2_single_3d:
                             v2_samples_3d.append(
                                 v2_build_3d(
@@ -1175,6 +1194,7 @@ def evaluate_disjoint_dev(
                 for acc in sorted(bimodal_accs):
                     de_3d, aa_u8 = smap_3d[acc]
                     de_evo, _ = smap_evo[acc]
+                    alpha_3d, beta_evo = local_fusion_weights_by_acc.get(acc, (None, None))
                     de_dual = v2_fuse_fn(
                         de_3d,
                         sigma_3d_map[acc],
@@ -1183,6 +1203,9 @@ def evaluate_disjoint_dev(
                         neff_by_acc.get(acc, 0.0),
                         True,
                         fusion_weight=fusion_weight,
+                        fusion_mode=fusion_mode,
+                        alpha_3d=alpha_3d,
+                        beta_evo=beta_evo,
                     )
                     smap_dual[acc] = (np.asarray(de_dual, dtype=np.float32), aa_u8)
                 dt_fus = time.perf_counter() - t_fus
@@ -1319,7 +1342,10 @@ def _print_summary_table(report: dict[str, Any]) -> None:
     )
     print(f"  Model:   {m.get('path')}")
     if isinstance(m.get("evo_model"), dict):
-        print(f"  Evo:     {m['evo_model'].get('path')} (fusion_weight={m.get('fusion_weight')})")
+        print(
+            f"  Evo:     {m['evo_model'].get('path')} "
+            f"(fusion_weight={m.get('fusion_weight')}, fusion_mode={m.get('fusion_mode', 'global')})"
+        )
     print(f"  Dev Dir: {report['dev_dir']} (max_id_to_proteingym={report['max_id_to_proteingym_overall']})")
 
     print("\n--- Axis 1: Disjoint S669 Thermostability (+delta_e vs ddG_unfolding) ---")
@@ -1390,6 +1416,12 @@ def _cli() -> None:
         default=0.75,
         help="Late-fusion weight w for paired PVVEP02 Struct3dTowerV2 + EvoTowerV2 scoring (default: 0.75)",
     )
+    parser.add_argument(
+        "--fusion-mode",
+        choices=("global", "per_residue_convex"),
+        default="global",
+        help="Zero-parameter fusion mode for paired PVVEP02 scoring: global | per_residue_convex (default: global)",
+    )
     parser.add_argument("--use-raw-weights", action="store_true", help="For .pt checkpoints: use raw weights instead of EMA")
     parser.add_argument("--device", default="auto", help="For .pt checkpoints: auto | cpu | cuda")
     parser.add_argument("--amp", choices=("none", "bf16"), default="none", help="For .pt checkpoints: autocast mode")
@@ -1424,6 +1456,7 @@ def _cli() -> None:
         evo_checkpoint_path=args.evo_checkpoint,
         pvvshd_subdir=args.pvvshd_subdir,
         fusion_weight=args.fusion_weight,
+        fusion_mode=args.fusion_mode,
         use_raw_weights=args.use_raw_weights,
         device=args.device,
         amp=args.amp,

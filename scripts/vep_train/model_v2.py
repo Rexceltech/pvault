@@ -2590,6 +2590,13 @@ def compute_tower_rms_scale(
         return sigma[0] if unbatched else sigma
 
 
+class V2FusionMode(str, Enum):
+    """Zero-parameter Potts late-fusion mode combining independent `Struct3dTowerV2` and `EvoTowerV2`."""
+
+    GLOBAL = "global"
+    PER_RESIDUE_CONVEX = "per_residue_convex"
+
+
 def compute_v2_neff_gate(
     n_eff_full: float,
     has_msa: bool,
@@ -2603,6 +2610,65 @@ def compute_v2_neff_gate(
     return float(neff / (neff + float(neff_ramp_k)))
 
 
+def compute_v2_per_residue_fusion_weights(
+    coord_mask: np.ndarray,
+    coord_qual_f16: np.ndarray | None,
+    modality: int,
+    gap_frac: np.ndarray | None,
+    n_eff_full: float,
+    has_msa: bool,
+    *,
+    fusion_weight: float = V2_DEFAULT_FUSION_WEIGHT,
+    neff_ramp_k: float = V2_DEFAULT_NEFF_RAMP_K,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes zero-parameter per-residue convex weights `(alpha_3d [L], beta_evo [L])` in `fp32`.
+
+    - Local 3D confidence `c_3d[i]`:
+      - `0.0` whenever `coord_mask[i] == 0`.
+      - `clip(pLDDT[i] / 100.0, 0.0, 1.0)` when `modality == StructureModality.ALPHAFOLD`.
+      - `1.0` for experimental structures (`coord_qual_f16` stores z-scored B-factors, NEVER pLDDT).
+    - Local MSA depth `g_evo[i]`:
+      - `0.0` whenever `!has_msa`, `n_eff_full <= 0`, or non-finite.
+      - `neff_i / (neff_i + k)` where `neff_i = n_eff_full * (1.0 - clip(gap_frac[i], 0.0, 1.0))`.
+    - Convex normalization:
+      - `alpha_3d[i] = c_3d[i] / (c_3d[i] + w * g_evo[i])`
+      - `beta_evo[i] = (w * g_evo[i]) / (c_3d[i] + w * g_evo[i])`
+      - Guarantees `alpha_3d + beta_evo == 1.0` wherever any modality is active, exact orphan
+        fallback `(1.0, 0.0)` when `!has_msa` or `n_eff_full <= 0`, and exact missing-3D fallback
+        `(0.0, 1.0)` when `coord_mask[i] == 0` and `g_evo[i] > 0`.
+    """
+    cm = (np.asarray(coord_mask, dtype=np.float32) > 0.5).astype(np.float32)
+    seq_len = int(cm.shape[0])
+    if int(modality) == int(StructureModality.ALPHAFOLD) and coord_qual_f16 is not None:
+        q = np.nan_to_num(
+            np.asarray(coord_qual_f16, dtype=np.float32),
+            nan=0.0,
+            posinf=100.0,
+            neginf=0.0,
+        )
+        c_3d = cm * np.clip(q / 100.0, 0.0, 1.0)
+    else:
+        c_3d = cm
+
+    w = float(fusion_weight)
+    k = float(neff_ramp_k)
+    if (not has_msa) or (not math.isfinite(float(n_eff_full))) or float(n_eff_full) <= 0.0 or w <= 0.0:
+        return np.ones(seq_len, dtype=np.float32), np.zeros(seq_len, dtype=np.float32)
+
+    if gap_frac is not None:
+        gf = np.clip(np.nan_to_num(np.asarray(gap_frac, dtype=np.float32), nan=1.0), 0.0, 1.0)
+    else:
+        gf = np.zeros(seq_len, dtype=np.float32)
+    neff_i = float(n_eff_full) * (1.0 - gf)
+    w_evo = w * (neff_i / (neff_i + k))
+    denom = c_3d + w_evo
+    has_any = denom > 0.0
+    safe_denom = np.where(has_any, denom, 1.0)
+    alpha_3d = np.where(has_any, c_3d / safe_denom, 1.0).astype(np.float32)
+    beta_evo = np.where(has_any, w_evo / safe_denom, 0.0).astype(np.float32)
+    return alpha_3d, beta_evo
+
+
 def score_independent_v2_late_fusion(
     delta_e_3d: Any,
     sigma_3d: float | Tensor,
@@ -2614,21 +2680,42 @@ def score_independent_v2_late_fusion(
     fusion_weight: float = V2_DEFAULT_FUSION_WEIGHT,
     neff_ramp_k: float = V2_DEFAULT_NEFF_RAMP_K,
     min_scale: float = 1.0e-3,
+    fusion_mode: V2FusionMode | str = V2FusionMode.GLOBAL,
+    alpha_3d: np.ndarray | None = None,
+    beta_evo: np.ndarray | None = None,
 ) -> Any:
-    """Computes exact WT-free RMS-normalized linear Potts late fusion:
+    """Computes exact WT-free RMS-normalized Potts late fusion.
 
-    `ΔE_dual(m) = ΔE_3d(m) / sigma_3d + w * g_p(N_eff) * (ΔE_evo(m) / sigma_evo)`.
+    - `V2FusionMode.GLOBAL`:
+      `ΔE_dual(m) = ΔE_3d(m) / sigma_3d + w * g_p(N_eff) * (ΔE_evo(m) / sigma_evo)`.
+    - `V2FusionMode.PER_RESIDUE_CONVEX`:
+      `ΔE_dual[i, a] = alpha_3d[i] * (ΔE_3d[i, a] / sigma_3d) + beta_evo[i] * (ΔE_evo[i, a] / sigma_evo)`
+      with `alpha_3d[i] + beta_evo[i] == 1.0` (falling back to global convex if per-residue
+      weights are omitted).
 
     Guarantees exact orphan fallback (`g_p == 0.0` => pure `ΔE_3d / sigma_3d`, zero `delta_e_evo`
     contact) whenever `!has_msa`, `n_eff_full <= 0.0`, or `n_eff_full` is non-finite.
     """
+    mode = fusion_mode if isinstance(fusion_mode, V2FusionMode) else V2FusionMode(str(fusion_mode))
     g_p = compute_v2_neff_gate(n_eff_full, has_msa, neff_ramp_k=neff_ramp_k)
     s3d = max(float(sigma_3d.item() if isinstance(sigma_3d, Tensor) else sigma_3d), float(min_scale))
     norm_3d = delta_e_3d / s3d
     if g_p == 0.0 or delta_e_evo is None or sigma_evo is None:
         return norm_3d
     sevo = max(float(sigma_evo.item() if isinstance(sigma_evo, Tensor) else sigma_evo), float(min_scale))
-    return norm_3d + (float(fusion_weight) * g_p) * (delta_e_evo / sevo)
+    norm_evo = delta_e_evo / sevo
+    if mode is V2FusionMode.PER_RESIDUE_CONVEX:
+        if alpha_3d is not None and beta_evo is not None:
+            a3 = np.asarray(alpha_3d, dtype=np.float32)[:, None]
+            be = np.asarray(beta_evo, dtype=np.float32)[:, None]
+            if isinstance(norm_3d, Tensor):
+                a3_t = torch.as_tensor(a3, device=norm_3d.device, dtype=norm_3d.dtype)
+                be_t = torch.as_tensor(be, device=norm_3d.device, dtype=norm_3d.dtype)
+                return a3_t * norm_3d + be_t * norm_evo
+            return a3 * norm_3d + be * norm_evo
+        w_eff = float(fusion_weight) * g_p
+        return (norm_3d + w_eff * norm_evo) / (1.0 + w_eff)
+    return norm_3d + (float(fusion_weight) * g_p) * norm_evo
 
 
 # ---------------------------------------------------------------------------

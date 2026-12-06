@@ -1122,6 +1122,61 @@ class TestV2IndependentDualTowers(unittest.TestCase):
             )
             self.assertLess(max_diff, 1e-3, f"EMA shadow was not seeded from restored non-EMA weights (max_diff={max_diff})")
 
+    def test_zero_param_per_residue_convex_fusion_invariants(self) -> None:
+        from vep_train.constants import StructureModality
+        from vep_train.model_v2 import (
+            V2FusionMode,
+            compute_v2_per_residue_fusion_weights,
+            score_independent_v2_late_fusion,
+        )
+
+        # 1. Experimental crystal structure ignores negative/z-scored B-factors in coord_qual_f16
+        cm = np.array([1, 1, 0, 1], dtype=np.uint8)
+        b_factors = np.array([-2.0, -0.5, 0.0, 5.0], dtype=np.float16)
+        gaps = np.array([0.0, 0.9, 0.0, 1.0], dtype=np.float32)
+        a_exp, b_exp = compute_v2_per_residue_fusion_weights(
+            cm, b_factors, int(StructureModality.EXPERIMENTAL), gaps, n_eff_full=100.0, has_msa=True, fusion_weight=1.0
+        )
+        np.testing.assert_allclose(a_exp + b_exp, np.ones(4, dtype=np.float32), atol=1e-6)
+        self.assertGreater(float(a_exp[0]), 0.5)  # 1.0 / (1.0 + 100/108)
+        self.assertGreater(float(a_exp[1]), float(a_exp[0]))  # gappy col trusts 3D more
+        self.assertAlmostEqual(float(a_exp[2]), 0.0, places=6)  # missing coord_mask -> 100% Evo
+        self.assertAlmostEqual(float(b_exp[2]), 1.0, places=6)
+        self.assertAlmostEqual(float(a_exp[3]), 1.0, places=6)  # 100% gap col -> 100% 3D
+        self.assertAlmostEqual(float(b_exp[3]), 0.0, places=6)
+
+        # 2. AlphaFold structure scales 3D confidence linearly by pLDDT / 100.0
+        plddt = np.array([95.0, 30.0, 90.0, 50.0], dtype=np.float16)
+        a_af, b_af = compute_v2_per_residue_fusion_weights(
+            cm, plddt, int(StructureModality.ALPHAFOLD), np.zeros(4, dtype=np.float32), n_eff_full=100.0, has_msa=True, fusion_weight=1.0
+        )
+        np.testing.assert_allclose(a_af + b_af, np.ones(4, dtype=np.float32), atol=1e-6)
+        self.assertGreater(float(a_af[0]), float(a_af[1]))  # high pLDDT trusts 3D more than low pLDDT loop
+        self.assertGreater(float(b_af[1]), float(b_af[0]))  # low pLDDT loop shifts weight to Evo
+
+        # 3. Exact orphan fallback even if delta_e_evo is NaN
+        a_orp, b_orp = compute_v2_per_residue_fusion_weights(
+            cm, plddt, int(StructureModality.ALPHAFOLD), gaps, n_eff_full=0.0, has_msa=False, fusion_weight=1.0
+        )
+        np.testing.assert_array_equal(a_orp, np.ones(4, dtype=np.float32))
+        np.testing.assert_array_equal(b_orp, np.zeros(4, dtype=np.float32))
+        de3 = np.ones((4, 20), dtype=np.float32) * 2.0
+        de_nan = np.full((4, 20), np.nan, dtype=np.float32)
+        fused_orp = score_independent_v2_late_fusion(
+            de3, 2.0, de_nan, 1.5, n_eff_full=0.0, has_msa=False,
+            fusion_mode=V2FusionMode.PER_RESIDUE_CONVEX, alpha_3d=a_orp, beta_evo=b_orp,
+        )
+        np.testing.assert_allclose(fused_orp, np.ones((4, 20), dtype=np.float32), atol=1e-6)
+
+        # 4. Exact convex blend output matches alpha * (de3/s3) + beta * (dee/se)
+        dee = np.ones((4, 20), dtype=np.float32) * -3.0
+        fused = score_independent_v2_late_fusion(
+            de3, 2.0, dee, 3.0, n_eff_full=100.0, has_msa=True, fusion_weight=1.0,
+            fusion_mode=V2FusionMode.PER_RESIDUE_CONVEX, alpha_3d=a_af, beta_evo=b_af,
+        )
+        expected = a_af[:, None] * 1.0 + b_af[:, None] * (-1.0)
+        np.testing.assert_allclose(fused, np.broadcast_to(expected, (4, 20)), atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
