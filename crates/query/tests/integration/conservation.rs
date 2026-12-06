@@ -506,3 +506,73 @@ fn test_resolve_domain_architecture_and_single_seq_o1_zero_bucket_scan() {
     assert_eq!(direct.bricks[0].accession, "UniRef100_P80972");
     assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
 }
+
+#[test]
+fn test_pdom_seed_resolution_preserves_lowercase_global_uniprot_ref_lookup() {
+    use pvault_storage::config::QueryBudgetScope;
+    use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+
+    struct ResetGlobalRef;
+    impl Drop for ResetGlobalRef {
+        fn drop(&mut self) {
+            set_global_uniprot_reference(None);
+        }
+    }
+    let _reset = ResetGlobalRef;
+
+    let dat = concat!(
+        "ID   EGFR_HUMAN              Reviewed;        1210 AA.\n",
+        "AC   P00533;\n",
+        "GN   Name=EGFR;\n",
+        "OX   NCBI_TaxID=9606;\n",
+        "PE   1: Evidence at protein level;\n",
+        "//\n"
+    );
+    let mut ref_tbl = UniProtReferenceTable::new();
+    ref_tbl.parse_sprot_dat_reader(dat.as_bytes()).unwrap();
+    set_global_uniprot_reference(Some(std::sync::Arc::new(ref_tbl)));
+
+    let bare_entry_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Furin-like\n",
+        "#=GF AC PF00757.1\n",
+        "EGFR_HUMAN/10-21 ACDEFGHIKLMN\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Pkinase_Tyr\n",
+        "#=GF AC PF07714.1\n",
+        "EGFR_HUMAN/50-61 PQRSTVWYACDE\n",
+        "//\n"
+    );
+    let pipe_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Pkinase_Tyr\n",
+        "#=GF AC PF07714.1\n",
+        "sp|P00533|EGFR_HUMAN/50-61 PQRSTVWYACDE\n",
+        "//\n"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let bare_path = tmp.path().join("egfr_bare.pvault");
+    let pipe_path = tmp.path().join("egfr_pipe.pvault");
+    for (path, sto) in [(&bare_path, bare_entry_sto), (&pipe_path, pipe_sto)] {
+        let mut w = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).unwrap();
+        w.finish(path).unwrap();
+    }
+
+    let bare_reader = VaultReader::open(LocalMmapStorage::open(&bare_path).unwrap()).unwrap();
+    let pipe_reader = VaultReader::open(LocalMmapStorage::open(&pipe_path).unwrap()).unwrap();
+
+    let _scope = QueryBudgetScope::enter();
+    let arch_entry = bare_reader
+        .resolve_domain_architecture("egfr_human")
+        .unwrap();
+    assert_eq!(arch_entry.bricks.len(), 2);
+    assert_eq!(arch_entry.bricks[0].family_name, "PF00757");
+    assert_eq!(arch_entry.bricks[1].family_name, "PF07714");
+
+    let arch_ac = pipe_reader.resolve_domain_architecture("p00533").unwrap();
+    assert_eq!(arch_ac.bricks.len(), 1);
+    assert_eq!(arch_ac.bricks[0].accession, "sp|P00533|EGFR_HUMAN/50-61");
+    assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+}

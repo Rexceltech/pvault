@@ -1248,7 +1248,7 @@ impl crate::metadata::MetadataIndex {
             && let Some(rec) = ref_table.lookup_member(bare, "")
         {
             let primary = rec.primary_acc.as_str();
-            if !primary.is_empty() && !primary.eq_ignore_ascii_case(bare) {
+            if !primary.is_empty() && primary != bare {
                 self.probe_stem_token_namespaces(&mut state, primary, ns);
             }
         }

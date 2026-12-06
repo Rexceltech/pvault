@@ -1739,21 +1739,21 @@ fn resolve_unmasked_protein_seed_seq_id_inner<S: VaultStorage>(
     {
         let primary = rec.primary_acc.as_str();
         let entry = rec.entry_name.as_str();
-        if !primary.eq_ignore_ascii_case(base_stem)
+        if primary != base_stem
             && let Some(sid) = probe_stem(primary)
         {
             return Some(sid);
         }
-        if !entry.eq_ignore_ascii_case(base_stem)
-            && !entry.eq_ignore_ascii_case(primary)
+        if entry != base_stem
+            && entry != primary
             && let Some(sid) = probe_stem(entry)
         {
             return Some(sid);
         }
         if let Some((_, sp)) = entry.rsplit_once('_') {
             let acc_sp = format!("{primary}_{sp}");
-            if !acc_sp.eq_ignore_ascii_case(base_stem)
-                && !acc_sp.eq_ignore_ascii_case(entry)
+            if acc_sp != base_stem
+                && acc_sp != entry
                 && let Some(sid) = probe_stem(&acc_sp)
             {
                 return Some(sid);
