@@ -30,7 +30,7 @@ use crate::colabfold::{
     compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
 use crate::p3d_join::P3dJoinIndex;
-use crate::reader::export::{EmittedRowSpan, VaultExportExt, compute_projected_a3m_cov_and_qid};
+use crate::reader::export::{VaultExportExt, compute_projected_a3m_cov_and_qid};
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use core::cmp::Reverse;
 use core::num::NonZeroU16;
@@ -43,7 +43,8 @@ use pvault_core::search::{
     compute_local_composition_bias, homolog_centroid_len_bounds, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
-    ClusterId, DeltaOp, P3dChainId, RawClusterMeta, Residue, SeqHash64, SeqId, SequenceDelta,
+    ClusterId, DeltaOp, EmittedRowSpan, P3dChainId, RawClusterMeta, Residue, SeqHash64, SeqId,
+    SequenceDelta,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::ResolvedP3dChain;
