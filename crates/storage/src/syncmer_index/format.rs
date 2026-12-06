@@ -250,7 +250,7 @@ impl<'a> SyncmerIndexView<'a> {
     }
 
     /// Returns the relative byte spans (`directory_span`, `postings_span`) inside
-    /// `SectionKind::SyncmerIndex` (`INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    /// `SectionKind::SyncmerIndex` (`INV-MADVISE-STARTUP-BUDGET-3`).
     #[inline]
     #[must_use]
     pub fn relative_spans(&self) -> (core::ops::Range<usize>, core::ops::Range<usize>) {

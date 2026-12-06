@@ -285,19 +285,6 @@ pub struct SeqTaxRankCache {
 
 const _: () = assert!(core::mem::size_of::<SeqTaxRankCache>() == 8);
 
-/// Partitioned relative byte spans inside Section 4 (`MetadataArena`) for access-pattern
-/// specific `madvise` hints (`INV-MADVISE-SUBSPAN-LAYOUT-2`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MetadataMadviseSpans {
-    /// 5 contiguous directory and planar spans (`MADV_HUGEPAGE` when `>= 2 MiB`).
-    pub hugepage_spans: [Range<usize>; 5],
-    /// 4 sparse random-access arenas (`MADV_RANDOM` on page-aligned interior).
-    pub random_spans: [Range<usize>; 4],
-    /// 5 compact directory spans eligible for startup `MADV_WILLNEED` prefetching
-    /// (excludes `seq_tax_u16`, `seq_tax_u32`, and `page_trigram_bloom` planar arrays).
-    pub willneed_dir_spans: [Range<usize>; 5],
-}
-
 pub(super) static NEXT_METADATA_INDEX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 struct TlsHeaderPageCache {
@@ -360,12 +347,7 @@ impl ColdPayloadSource {
     #[inline]
     pub(crate) fn advise_access_pattern(&self, hint: crate::backend::AccessPatternHint) {
         if let Self::MappedPvpackMmap { mmap, .. } = self {
-            crate::backend::MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                mmap,
-                0,
-                mmap.len(),
-                hint,
-            );
+            crate::backend::MmapSliceOwner::advise_whole_file_access_pattern(mmap, hint);
         }
     }
 }
@@ -920,14 +902,6 @@ impl MetadataIndex {
             && !self.data.tax.tax_dir.is_empty()
     }
 
-    /// Returns the relative byte span (`start..end`) of the front-coded `acc_bucket_arena`
-    /// inside Section 4 (`MetadataArena`).
-    #[inline]
-    #[must_use]
-    pub fn acc_bucket_arena_relative_span(&self) -> Range<usize> {
-        self.data.acc.bucket_arena_span.clone()
-    }
-
     /// Returns the relative byte span (`start..end`) of the compressed 128-sequence `page_arena`
     /// inside Section 4 (`MetadataArena`).
     #[inline]
@@ -936,44 +910,21 @@ impl MetadataIndex {
         self.data.pages.arena_span.clone()
     }
 
-    /// Returns the Section 4 (`MetadataArena`) sub-span geometry partitioned by access pattern
-    /// (`INV-MADVISE-SUBSPAN-LAYOUT-2`):
-    /// - `hugepage_spans`: 5 contiguous directory and planar spans (`MADV_HUGEPAGE` if `>= 2 MiB`).
-    /// - `random_spans`: 4 sparse random-access arenas (`MADV_RANDOM`, page-safe interior rounding).
-    /// - `willneed_dir_spans`: 5 compact directory spans eligible for startup `MADV_WILLNEED`
-    ///   (excluding the large `seq_tax_u16`, `seq_tax_u32`, and `page_trigram_bloom` planar arrays).
+    /// Returns the 5 compact directory spans inside Section 4 (`MetadataArena`) eligible for
+    /// budget-bounded startup `MADV_WILLNEED` warming (`INV-MADVISE-2TIER-WHOLE-FILE-THP-1`,
+    /// `INV-MADVISE-STARTUP-BUDGET-3`), excluding the large `seq_tax_u16`, `seq_tax_u32`,
+    /// and `page_trigram_bloom` planar arrays.
     #[inline]
     #[must_use]
-    pub fn madvise_relative_spans(&self) -> MetadataMadviseSpans {
+    pub fn willneed_dir_relative_spans(&self) -> [Range<usize>; 5] {
         let d = &self.data;
-        let tail_end = d
-            .pages
-            .trigram_bloom
-            .byte_range
-            .end
-            .max(d.pages.arena_span.end);
-        MetadataMadviseSpans {
-            hugepage_spans: [
-                0..d.acc.bucket_arena_span.start,
-                d.acc.seq_to_acc_slot.byte_range.end..d.family.bitmap_arena_span.start,
-                d.family.bitmap_arena_span.end..d.gene.bitmap_arena_span.start,
-                d.ec.bitmap_arena_span.end..d.pages.arena_span.start,
-                d.pages.arena_span.end..tail_end,
-            ],
-            random_spans: [
-                d.acc.bucket_arena_span.start..d.acc.seq_to_acc_slot.byte_range.end,
-                d.family.bitmap_arena_span.clone(),
-                d.gene.bitmap_arena_span.start..d.ec.bitmap_arena_span.end,
-                d.pages.arena_span.clone(),
-            ],
-            willneed_dir_spans: [
-                0..d.acc.bucket_arena_span.start,
-                d.acc.seq_to_acc_slot.byte_range.end..d.tax.seq_tax_u16.byte_range.start,
-                d.tax.seq_tax_u32.byte_range.end..d.family.bitmap_arena_span.start,
-                d.family.bitmap_arena_span.end..d.gene.bitmap_arena_span.start,
-                d.ec.bitmap_arena_span.end..d.pages.arena_span.start,
-            ],
-        }
+        [
+            0..d.acc.bucket_arena_span.start,
+            d.acc.seq_to_acc_slot.byte_range.end..d.tax.seq_tax_u16.byte_range.start,
+            d.tax.seq_tax_u32.byte_range.end..d.family.bitmap_arena_span.start,
+            d.family.bitmap_arena_span.end..d.gene.bitmap_arena_span.start,
+            d.ec.bitmap_arena_span.end..d.pages.arena_span.start,
+        ]
     }
 
     /// Returns the number of entries in `page_offsets` (`0` when all prose descriptions are empty and `page_offsets` was elided).

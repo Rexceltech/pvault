@@ -2002,7 +2002,6 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let mut range_a_added = 0usize;
         let mut range_b_added = 0usize;
 
-        let seq_guard = self.reader.scoped_sequential_centroids();
         if range_a_clusters > 0 {
             scanned_a = true;
             range_a_added = self.run_orphan_range_stage(
@@ -2032,7 +2031,6 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 hits,
             );
         }
-        drop(seq_guard);
 
         let a2_added = range_a_added + range_b_added;
         if a2_added > 0 {

@@ -287,7 +287,6 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let total_clusters = view.num_clusters();
         let arena = view.centroid_arena();
         let candidate_seqs = self.params.candidate_seqs;
-        let _seq_guard = self.reader.scoped_sequential_centroids();
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
         let chunk_len = total_clusters.div_ceil(target_chunks).clamp(256, 32_768);
         let num_chunks = total_clusters.div_ceil(chunk_len);

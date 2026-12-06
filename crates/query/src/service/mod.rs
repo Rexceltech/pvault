@@ -519,11 +519,6 @@ impl<S: VaultStorage> VaultService<S> {
                     pvault_storage::metadata::SpeciesNamespacePresence::Present
                 ));
 
-        let _acc_seq_guard = pvault_storage::ScopedSequentialGuard::acc_bucket_arena(
-            self.reader.storage(),
-            pvault_meta.acc_bucket_arena_relative_span(),
-        );
-
         let mut candidates =
             self.sweep_target_bucket_sorted_p3d_probes(structure3d::P3dSortedProbeSweepConfig {
                 p3d_meta,

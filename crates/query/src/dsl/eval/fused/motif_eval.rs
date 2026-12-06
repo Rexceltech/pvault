@@ -640,10 +640,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         decode_refinement: ActiveDecodeRefinement<'_>,
         bridge_policy: MotifP3dBridgePolicy,
     ) -> anyhow::Result<RoaringBitmap> {
-        let reader = self.reader();
-        let all_in_p3d = bridge_policy.is_all_in_p3d();
-        let _centroids_guard =
-            (!all_in_p3d && active_len >= 4096).then(|| reader.scoped_sequential_centroids());
         let total_cands = usize::try_from(active_len).unwrap_or(usize::MAX);
         if total_cands >= 256 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);

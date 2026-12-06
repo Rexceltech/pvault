@@ -8,7 +8,7 @@ use pvault_core::types::{SectionKind, SidecarHeader};
 struct AlignedCacheLine([u8; 64]);
 
 #[test]
-fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr() {
+fn test_domain_sidecar_layout_with_and_without_protein_csr() {
     let mut parent_header = RawHeader::zeroed();
     parent_header.magic = PVAULT_MAGIC;
     parent_header.num_seqs = 3;
@@ -39,22 +39,19 @@ fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr
     )
     .expect("valid .pdom with protein CSR");
     assert!(view_with_csr.has_protein_csr());
-    let [span0, span1] = view_with_csr.random_access_relative_spans(raw.len());
     let dir = view_with_csr.directory();
+    let bitmap_start = usize::try_from(dir.seed_bitmap_offset).expect("fits");
     let bitmap_end =
         usize::try_from(dir.full_bitmap_offset).expect("fits") + (dir.full_bitmap_len as usize);
-    assert_eq!(span0.start, 192);
+    let csr_start = usize::try_from(dir.seq_to_protein_id_offset).expect("fits");
     assert_eq!(
-        span0.end,
-        usize::try_from(dir.seed_bitmap_offset).expect("fits")
+        usize::try_from(dir.domain_bounds_offset).expect("fits"),
+        192
     );
-    assert!(span0.end <= bitmap_end);
-    assert!(bitmap_end <= span1.start);
-    assert_eq!(
-        span1.start,
-        usize::try_from(dir.seq_to_protein_id_offset).expect("fits")
-    );
-    assert_eq!(span1.end, raw.len());
+    assert!(192 <= bitmap_start);
+    assert!(bitmap_start <= bitmap_end);
+    assert!(bitmap_end <= csr_start);
+    assert!(csr_start <= raw.len());
     assert_eq!(view_with_csr.num_families(), 3);
     assert_eq!(view_with_csr.family_canonical_len_bounds(0), None);
     assert_eq!(view_with_csr.family_canonical_len_bounds(1), Some((36, 36)));
@@ -78,10 +75,6 @@ fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr
     )
     .expect("valid .pdom without protein CSR");
     assert!(!view_no_csr.has_protein_csr());
-    let [no_csr_span0, no_csr_span1] = view_no_csr.random_access_relative_spans(raw.len());
-    assert_eq!(no_csr_span0, span0);
-    assert_eq!(no_csr_span1, 0..0);
-    assert!(no_csr_span1.is_empty());
     assert_eq!(view_no_csr.family_canonical_len_bounds(1), Some((36, 36)));
     assert_eq!(view_no_csr.family_canonical_len_bounds(2), Some((71, 71)));
 }

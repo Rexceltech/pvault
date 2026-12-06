@@ -228,8 +228,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 None
             };
         let base_cands = running.as_ref().or(initial_candidates);
-        let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
-            .then(|| reader.scoped_sequential_centroid_entropy());
 
         let active_biophys = if fuse_exact_biophys {
             compiled_biophys
@@ -340,8 +338,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             }
             let reader = self.reader();
             let view = reader.index_view();
-            let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
-                .then(|| reader.scoped_sequential_centroid_entropy());
             let singleton_policy =
                 SingletonScanPolicy::from_can_match(plan.can_match_any_singleton());
             let outcome = if let Some(cands) = base_cands

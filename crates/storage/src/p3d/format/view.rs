@@ -623,7 +623,7 @@ impl<'a> P3dPinnedIndexView<'a> {
     }
 
     /// Returns the relative byte spans (`checkpoints_span`, `state3di_data_span`) inside
-    /// `P3dSectionKind::State3DiArena` (`INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    /// `P3dSectionKind::State3DiArena` (`INV-MADVISE-STARTUP-BUDGET-3`).
     #[inline]
     #[must_use]
     pub fn state3di_arena_relative_spans(

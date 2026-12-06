@@ -20,7 +20,7 @@ use pvault_core::types::{
     RawP3dChainEntry, Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SeqId, SoaStructure3dView,
     State3Di, StructureSource, TaxId, decode_modality_scalar_quality,
 };
-use pvault_storage::backend::{ScopedSequentialGuard, VaultStorage};
+use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
 use pvault_storage::p3d::format::{
     CrossTableJoinKey, P3dPinnedIndexView, P3dSourceFilter, P3dStructuralQueryInput,
@@ -966,10 +966,6 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             return stage1_scan_sparse_bitmap(&ctx, bm, bypass_3di);
         }
 
-        let _state3di_seq_guard = ScopedSequentialGuard::centroids(self.storage());
-        let _p1d_aa_seq_guard = prep
-            .use_1d
-            .then(|| self.companion_p1d().scoped_sequential_centroids());
         stage1_scan_parallel_chunks(&ctx, bypass_3di)
     }
 

@@ -766,27 +766,6 @@ impl<'a> DomainSidecarView<'a> {
             PfamTier::Full => self.full_bitmap_bytes,
         }
     }
-
-    /// Returns the non-bitmap random-access byte spans (`domain_bounds..seed_bitmap_offset` and, when
-    /// `PDOM_FLAG_PROTEIN_CSR` is present, `seq_to_protein_id_offset..total_bytes`) eligible for
-    /// page-safe interior `MADV_RANDOM` while leaving the middle serialized tier `RoaringBitmap`
-    /// region on `MADV_NORMAL` (`INV-MADVISE-PAGE-SAFE-1`, `INV-MADVISE-BITMAP-READAHEAD-1`).
-    #[inline]
-    #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit .pdom section offsets fit in 64-bit host usize"
-    )]
-    pub const fn random_access_relative_spans(&self, total_bytes: usize) -> [Range<usize>; 2] {
-        let span0 =
-            (self.dir.domain_bounds_offset as usize)..(self.dir.seed_bitmap_offset as usize);
-        let span1 = if self.has_protein_csr() {
-            (self.dir.seq_to_protein_id_offset as usize)..total_bytes
-        } else {
-            0..0
-        };
-        [span0, span1]
-    }
 }
 
 fn serialize_tier_bitmaps(tier_masks: &[u8]) -> (Vec<u8>, Vec<u8>) {

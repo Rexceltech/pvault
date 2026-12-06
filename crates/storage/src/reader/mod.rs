@@ -16,7 +16,7 @@ pub use sequence_decode::{
     AlignedA3mRow, CentroidProfile, ResolvedMemberDecodeTarget, TransitiveQueryContext,
 };
 
-use crate::backend::{ScopedSequentialGuard, VaultStorage};
+use crate::backend::VaultStorage;
 use crate::format::{
     BiophysSchemaPolicy, ClusterDirView, DomainSidecarView, IntegrityPolicy, PinnedIndexView,
     RawHeader,
@@ -300,22 +300,6 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub const fn storage(&self) -> &S {
         &self.storage
-    }
-
-    /// Acquires an RAII guard that promotes Section 3 `centroid_aa_arena` to `MADV_SEQUENTIAL`
-    /// and restores `MADV_RANDOM` on drop when the arena exceeds `512 MiB` (no-op for compact arenas,
-    /// `INV-MADVISE-RAII-DROP-2`, `INV-MADVISE-COMPACT-ARENA-NORMAL`).
-    #[inline]
-    pub fn scoped_sequential_centroids(&self) -> ScopedSequentialGuard<'_> {
-        ScopedSequentialGuard::centroids(&self.storage)
-    }
-
-    /// Acquires an RAII guard that promotes Section 3 `centroid_entropy_arena` to `MADV_SEQUENTIAL`
-    /// and restores `MADV_RANDOM` on drop when the arena exceeds `512 MiB` (no-op for compact arenas,
-    /// `INV-MADVISE-RAII-DROP-2`, `INV-MADVISE-COMPACT-ARENA-NORMAL`).
-    #[inline]
-    pub fn scoped_sequential_centroid_entropy(&self) -> ScopedSequentialGuard<'_> {
-        ScopedSequentialGuard::centroid_entropy(&self.storage)
     }
 
     #[inline]

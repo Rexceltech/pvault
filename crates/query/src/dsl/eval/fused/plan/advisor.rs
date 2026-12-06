@@ -740,8 +740,8 @@ impl Tier0IndexAdvisor<'_> {
         }
     }
 
-    /// Estimates sequence cardinality for a Tier-0 `FilterExpr` without faulting `MADV_RANDOM`
-    /// bitmap arena pages (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-EXPLAIN-ZERO-SCAN`).
+    /// Estimates sequence cardinality for a Tier-0 `FilterExpr` without faulting
+    /// bitmap arena payload pages (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-EXPLAIN-ZERO-SCAN`).
     #[must_use]
     pub(crate) fn estimate_tier0_cardinality(&self, expr: &FilterExpr) -> CardinalityEstimate {
         match expr {
