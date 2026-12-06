@@ -178,6 +178,7 @@ class V2SelectMetric(str, Enum):
     """Lower-is-better tower-specific anti-copy checkpoint selection criterion."""
 
     STRUCT3D_WT_NLL = "struct3d_wt_nll"
+    STRUCT3D_HOMOLOG_PLUS_KL = "struct3d_homolog_plus_kl"
     EVO_MASKED_COMPOSITE = "evo_masked_composite"
     EVO_HOMOLOG_NLL = "evo_homolog_nll"
 
@@ -196,9 +197,14 @@ def validate_select_metric_for_tower(
     select_metric: V2SelectMetric | str,
 ) -> V2SelectMetric:
     metric = select_metric if isinstance(select_metric, V2SelectMetric) else V2SelectMetric(str(select_metric))
-    if tower_kind is IndependentTowerKind.STRUCT_3D and metric is not V2SelectMetric.STRUCT3D_WT_NLL:
+    if tower_kind is IndependentTowerKind.STRUCT_3D and metric not in (
+        V2SelectMetric.STRUCT3D_WT_NLL,
+        V2SelectMetric.STRUCT3D_HOMOLOG_PLUS_KL,
+    ):
         raise ValueError(
-            f"Struct3dTowerV2 requires select_metric={V2SelectMetric.STRUCT3D_WT_NLL.value!r}, got {metric.value!r}"
+            f"Struct3dTowerV2 requires select_metric in "
+            f"{(V2SelectMetric.STRUCT3D_WT_NLL.value, V2SelectMetric.STRUCT3D_HOMOLOG_PLUS_KL.value)}, "
+            f"got {metric.value!r}"
         )
     if tower_kind is IndependentTowerKind.EVO_MSA and metric not in (
         V2SelectMetric.EVO_MASKED_COMPOSITE,
@@ -2106,12 +2112,16 @@ class V2LossWeights:
     """Typed per-tower loss weights with strict anti-copy enforcement."""
 
     w_potts_wt: float = 1.0
-    wt_label_smoothing: float = 0.0
-    w_homolog_nll: float = 0.20
-    w_deep_msa_kl: float = 0.50
+    wt_label_smoothing: float = 0.08
+    w_homolog_nll: float = 1.0
+    w_deep_msa_kl: float = 1.0
     w_indel_hmm: float = 0.25
     w_ins_aa: float = 0.15
     w_gauge_l2: float = 1.0e-4
+    # Optional asymmetric Potts L2 overrides (matching v1.2/Phase-1: w_h_l2=1e-3, w_j_l2=2e-2).
+    # When None, falls back to symmetric `w_gauge_l2`.
+    w_h_l2: float | None = None
+    w_j_l2: float | None = None
     tjet_loss_alpha: float = 1.0
     msa_supervision_policy: MsaSupervisionPolicy = MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY
     # 5 training-only privileged auxiliary heads (Struct3dTowerV2 only)
@@ -2129,6 +2139,8 @@ class V2LossWeights:
         for k, v in asdict(self).items():
             if k == "msa_supervision_policy":
                 continue
+            if k in ("w_h_l2", "w_j_l2") and v is None:
+                continue
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0.0:
                 raise ValueError(f"Loss weight {k} must be finite >= 0.0, got {v!r}")
         if self.wt_label_smoothing >= 1.0:
@@ -2136,17 +2148,28 @@ class V2LossWeights:
         if self.interface_pos_weight <= 0.0 or self.func_site_pos_weight <= 0.0:
             raise ValueError("pos_weight values must be > 0.0")
 
+    @property
+    def effective_w_h_l2(self) -> float:
+        return float(self.w_gauge_l2 if self.w_h_l2 is None else self.w_h_l2)
+
+    @property
+    def effective_w_j_l2(self) -> float:
+        return float(self.w_gauge_l2 if self.w_j_l2 is None else self.w_j_l2)
+
     @classmethod
     def for_tower(cls, tower_kind: IndependentTowerKind) -> V2LossWeights:
         if tower_kind is IndependentTowerKind.STRUCT_3D:
+            # Proven v1.2 / Phase-1 3D calibration preventing WT crystal over-sharpening (PM-06).
             return cls(
                 w_potts_wt=1.0,
-                wt_label_smoothing=0.0,
-                w_homolog_nll=0.20,
-                w_deep_msa_kl=0.50,
+                wt_label_smoothing=0.08,
+                w_homolog_nll=1.0,
+                w_deep_msa_kl=1.0,
                 w_indel_hmm=0.25,
                 w_ins_aa=0.15,
                 w_gauge_l2=1.0e-4,
+                w_h_l2=1.0e-3,
+                w_j_l2=2.0e-2,
                 tjet_loss_alpha=1.0,
                 msa_supervision_policy=MsaSupervisionPolicy.ALL_VALID_TOKENS,
                 w_aux_interface=0.10,
@@ -2163,6 +2186,8 @@ class V2LossWeights:
             w_indel_hmm=0.25,
             w_ins_aa=0.15,
             w_gauge_l2=1.0e-4,
+            w_h_l2=None,
+            w_j_l2=None,
             tjet_loss_alpha=1.0,
             msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
             w_aux_interface=0.0,
@@ -2410,15 +2435,19 @@ def compute_v2_tower_losses(
             ins_aa_kl = _zero_grad_scalar(ins_aa_logits)
 
         # 6. Potts Gauge L2 (`h_i` over valid query residues + `J_ij` over reciprocal query edges)
-        if weights.w_gauge_l2 > 0.0:
+        eff_w_h = weights.effective_w_h_l2
+        eff_w_j = weights.effective_w_j_l2
+        if eff_w_h > 0.0 or eff_w_j > 0.0:
             rf = res_mask.to(torch.float32)
             h_l2 = ((h_i * h_i) * rf.unsqueeze(-1)).sum() / (rf.sum() * float(NUM_AA_CHANNELS)).clamp_min(1.0)
             recip_mask = (rev_edge_slot >= 0) & edge_mask
             recip_cnt = recip_mask.to(torch.float32).sum()
             j_l2 = (j_ij * j_ij).sum() / (recip_cnt * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)).clamp_min(1.0)
             gauge_l2 = h_l2 + j_l2
+            weighted_gauge_l2 = eff_w_h * h_l2 + eff_w_j * j_l2
         else:
             gauge_l2 = _zero_grad_scalar(h_i)
+            weighted_gauge_l2 = gauge_l2
 
         # 7. Five Training-Only Privileged Auxiliary Heads (Struct3dTowerV2 only)
         aux_interface = _zero_grad_scalar(h_i)
@@ -2519,7 +2548,7 @@ def compute_v2_tower_losses(
             + weights.w_deep_msa_kl * deep_msa_kl
             + weights.w_indel_hmm * indel_hmm_bce
             + weights.w_ins_aa * ins_aa_kl
-            + weights.w_gauge_l2 * gauge_l2
+            + weighted_gauge_l2
             + weights.w_aux_interface * aux_interface
             + weights.w_aux_func_sites * aux_func_sites
             + weights.w_aux_dynamics * aux_dynamics

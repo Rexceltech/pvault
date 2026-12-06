@@ -975,6 +975,13 @@ def compute_v2_select_metric(val_report: dict[str, Any], select_metric: V2Select
     if metric is V2SelectMetric.STRUCT3D_WT_NLL:
         v = val_report.get("val_wt_nll")
         return float(v) if (v is not None and math.isfinite(float(v))) else float("inf")
+    if metric is V2SelectMetric.STRUCT3D_HOMOLOG_PLUS_KL:
+        h = val_report.get("val_homolog_nll")
+        k = val_report.get("val_deep_msa_kl")
+        if h is not None and k is not None and math.isfinite(float(h)) and math.isfinite(float(k)) and float(h) > 0.0:
+            return float(h) + 0.5 * float(k)
+        v = val_report.get("val_wt_nll")
+        return float(v) if (v is not None and math.isfinite(float(v))) else float("inf")
     if metric is V2SelectMetric.EVO_HOMOLOG_NLL:
         v = val_report.get("val_homolog_nll")
         return float(v) if (v is not None and math.isfinite(float(v))) else float("inf")
@@ -1975,6 +1982,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--w-indel-hmm", type=float, default=None)
     parser.add_argument("--w-ins-aa", type=float, default=None)
     parser.add_argument("--w-gauge-l2", type=float, default=None)
+    parser.add_argument("--w-h-l2", type=float, default=None)
+    parser.add_argument("--w-j-l2", type=float, default=None)
     parser.add_argument("--tjet-loss-alpha", type=float, default=None)
     parser.add_argument("--disable-all-aux", action="store_true")
     return parser
@@ -2021,6 +2030,8 @@ def _cli() -> None:
         w_indel_hmm=base_lw.w_indel_hmm if args.w_indel_hmm is None else args.w_indel_hmm,
         w_ins_aa=base_lw.w_ins_aa if args.w_ins_aa is None else args.w_ins_aa,
         w_gauge_l2=base_lw.w_gauge_l2 if args.w_gauge_l2 is None else args.w_gauge_l2,
+        w_h_l2=base_lw.w_h_l2 if args.w_h_l2 is None else args.w_h_l2,
+        w_j_l2=base_lw.w_j_l2 if args.w_j_l2 is None else args.w_j_l2,
         tjet_loss_alpha=base_lw.tjet_loss_alpha if args.tjet_loss_alpha is None else args.tjet_loss_alpha,
         msa_supervision_policy=base_lw.msa_supervision_policy,
         w_aux_interface=0.0 if args.disable_all_aux else base_lw.w_aux_interface,
