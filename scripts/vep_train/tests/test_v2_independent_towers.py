@@ -1003,6 +1003,125 @@ class TestV2IndependentDualTowers(unittest.TestCase):
         self.assertEqual(rep["num_proteins"], 4)
         self.assertIsNotNone(rep["logit_rms_mean"])
 
+    def test_unconditional_blas_pin_and_symint_and_non_ema_resume(self) -> None:
+        import inspect
+        import torch
+
+        from vep_train.model_v2 import (
+            DualMaskEdgeGatedMpnnLayer,
+            IndependentTowerKind,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+        )
+        from vep_train.features import TokenBatchConfig
+        from vep_train.tests.test_pvvshd02 import _write_synthetic_v2_shard
+        from vep_train.train_v2 import (
+            V2TrainConfig,
+            _BLAS_SINGLE_THREAD_ENV_KEYS,
+            _pin_single_thread_blas_env,
+            train_v2_model,
+        )
+
+        # 1. Unconditional BLAS/OMP env pin overrides pre-existing host/container values > 1
+        saved = {k: os.environ.get(k) for k in _BLAS_SINGLE_THREAD_ENV_KEYS}
+        try:
+            for k in _BLAS_SINGLE_THREAD_ENV_KEYS:
+                os.environ[k] = "32"
+            _pin_single_thread_blas_env()
+            for k in _BLAS_SINGLE_THREAD_ENV_KEYS:
+                self.assertEqual(os.environ[k], "1")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 2. Struct3dTowerV2 forward / encode_backbone / DualMaskEdgeGatedMpnnLayer must never coerce dynamic shapes with int()
+        for fn in (
+            DualMaskEdgeGatedMpnnLayer.forward_dual_mask,
+            Struct3dTowerV2.encode_backbone,
+            Struct3dTowerV2.forward,
+        ):
+            src = inspect.getsource(fn)
+            self.assertNotIn("int(h.shape", src)
+            self.assertNotIn("int(e.shape", src)
+            self.assertNotIn("int(nbr_idx.shape", src)
+            self.assertNotIn("int(base_node_feat.shape", src)
+
+        # 3. Resuming a non-EMA checkpoint (--ema-decay 0.0) into an EMA-enabled run initializes EMA from restored weights
+        device = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_shards = root / "train_shards"
+            train_shards.mkdir()
+            e0 = _write_synthetic_v2_shard(train_shards, "shard_v2_000.pvvshd", fold_ids=[0, 0, 0], shard_index=0)
+            e1 = _write_synthetic_v2_shard(train_shards, "shard_v2_001.pvvshd", fold_ids=[1, 1, 1], shard_index=1)
+            (train_shards / "manifest.json").write_text(
+                json.dumps({"format_magic": "PVVSHD02", "format_version": 2, "hub_cap": {}, "shards": [e0, e1]}),
+                encoding="utf-8",
+            )
+            out_dir = root / "non_ema_resume"
+            s_cfg = Struct3dTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8, partner_k_neighbors=4)
+
+            t_no_ema = V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=1,
+                epochs=1,
+                lr=1e-3,
+                warmup_steps=1,
+                ema_decay=0.0,
+                num_workers=0,
+                seed=77,
+                eval_every=1,
+                dev_eval_epochs=(),
+                batch=TokenBatchConfig(max_tokens=512, max_batch_size=4, eval_max_tokens=512),
+            )
+            train_v2_model(
+                shards_dir=train_shards,
+                out_dir=out_dir,
+                model_cfg=s_cfg,
+                train_cfg=t_no_ema,
+                device=device,
+            )
+            ckpt_ep1 = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+            self.assertIsNone(ckpt_ep1.get("ema_meta"))
+            self.assertIsNone(ckpt_ep1.get("ema_state_dict"))
+
+            # Resume into EMA-enabled run with lr=0.0 so model weights stay pinned; EMA must match ckpt_ep1 weights!
+            t_with_ema = V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=1,
+                epochs=2,
+                lr=1e-9,
+                lr_min=1e-9,
+                warmup_steps=0,
+                ema_decay=0.9999,
+                num_workers=0,
+                seed=999,  # Different seed ensures fresh random init would differ hugely!
+                eval_every=1,
+                dev_eval_epochs=(),
+                batch=TokenBatchConfig(max_tokens=512, max_batch_size=4, eval_max_tokens=512),
+            )
+            train_v2_model(
+                shards_dir=train_shards,
+                out_dir=out_dir,
+                model_cfg=s_cfg,
+                train_cfg=t_with_ema,
+                device=device,
+                resume_path=out_dir / "last.pt",
+            )
+            ckpt_ep2 = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+            self.assertIsNotNone(ckpt_ep2.get("ema_state_dict"))
+            raw_ep1 = ckpt_ep1["model_state_dict"]
+            ema_ep2 = ckpt_ep2["ema_state_dict"]
+            max_diff = max(
+                float((raw_ep1[k].float() - ema_ep2[k].float()).abs().max().item())
+                for k in raw_ep1
+                if k in ema_ep2
+            )
+            self.assertLess(max_diff, 1e-3, f"EMA shadow was not seeded from restored non-EMA weights (max_diff={max_diff})")
+
 
 if __name__ == "__main__":
     unittest.main()

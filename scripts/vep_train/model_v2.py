@@ -683,8 +683,8 @@ class DualMaskEdgeGatedMpnnLayer(EdgeGatedMpnnLayer):
         edge_mask: Tensor,  # [B, L_q_max, K_tot] bool
         flat_edge_idx: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        n_max = int(h.shape[1])
-        l_q_max = int(e.shape[1])
+        n_max = h.shape[1]
+        l_q_max = e.shape[1]
         query_mask_q = query_mask[:, :l_q_max]
         query_mask_qf = query_mask_q.unsqueeze(-1).to(h.dtype)
         active_mask_f = active_node_mask.unsqueeze(-1).to(h.dtype)
@@ -829,8 +829,8 @@ class Struct3dTowerV2(nn.Module):
 
         Returns `(h_out_query [B, L_q_max, D], e_out_all [B, L_q_max, K_tot, D], h_final_all [B, N_max, D])`.
         """
-        l_q_max = int(nbr_idx.shape[1])
-        n_max = int(base_node_feat.shape[1])
+        l_q_max = nbr_idx.shape[1]
+        n_max = base_node_feat.shape[1]
         active_node_mask = query_mask.to(torch.bool) | partner_mask.to(torch.bool)
 
         torsions, edge_in = compute_struct3d_v2_geom_torch(
@@ -894,7 +894,7 @@ class Struct3dTowerV2(nn.Module):
         same_chain = batch["same_chain"]
         query_lengths = batch["query_lengths"]
 
-        l_q_max = int(nbr_idx.shape[1])
+        l_q_max = nbr_idx.shape[1]
         k_q = int(self.cfg.k_neighbors)
         query_mask_q = query_mask[:, :l_q_max]
 

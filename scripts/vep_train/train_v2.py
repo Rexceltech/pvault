@@ -20,14 +20,22 @@ from __future__ import annotations
 
 import os
 
-# Pin BLAS/OpenMP threads BEFORE importing NumPy/PyTorch or priming forkserver workers.
-for _blas_env_key in (
+_BLAS_SINGLE_THREAD_ENV_KEYS: tuple[str, ...] = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
-):
-    os.environ.setdefault(_blas_env_key, "1")
+)
+
+
+def _pin_single_thread_blas_env() -> None:
+    """Unconditionally pins BLAS/OpenMP thread env vars to 1 prior to library init / forkserver."""
+    for _blas_env_key in _BLAS_SINGLE_THREAD_ENV_KEYS:
+        os.environ[_blas_env_key] = "1"
+
+
+# Pin BLAS/OpenMP threads BEFORE importing NumPy/PyTorch or priming forkserver workers.
+_pin_single_thread_blas_env()
 
 import argparse
 import contextlib
@@ -140,10 +148,7 @@ DEFAULT_MAX_SMOKE_VRAM_GIB: float = 34.0
 
 def v2_dataloader_worker_init(_worker_id: int) -> None:
     """Pins BLAS/OpenMP/PyTorch intra-op threads to 1 inside every DataLoader worker."""
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
-    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    _pin_single_thread_blas_env()
     torch.set_num_threads(1)
 
 
@@ -1433,6 +1438,7 @@ def train_v2_model(
     hf_subdir: str = "checkpoints",
 ) -> dict[str, Any]:
     """Runs crash-resumable single-tower `PVVEP02` training with startup-preloaded dev eval."""
+    _pin_single_thread_blas_env()
     torch.set_num_threads(1)
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -1448,6 +1454,8 @@ def train_v2_model(
     if dev_dir is not None:
         dev_panel = preload_v2_dev_panel(dev_dir, tower_kind=tower_kind, model_cfg=model_cfg)
 
+    _pin_single_thread_blas_env()
+    torch.set_num_threads(1)
     mp_ctx = prime_forkserver(train_cfg.num_workers)
     seed_everything(train_cfg.seed)
     if device.type == "cuda":
@@ -1541,6 +1549,12 @@ def train_v2_model(
                 for name, sp in ema.shadow.items():
                     if name in ema_sd:
                         sp.copy_(ema_sd[name].to(dtype=torch.float32, device=device))
+                ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
+            else:
+                raw_params = dict(unwrap_model(model).named_parameters())
+                for name, sp in ema.shadow.items():
+                    if name in raw_params:
+                        sp.copy_(raw_params[name].detach().to(dtype=torch.float32, device=device))
                 ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
         if ckpt.get("optimizer_state_dict") is not None:
             load_optimizer_state_dict_compat(optimizer, ckpt["optimizer_state_dict"])
