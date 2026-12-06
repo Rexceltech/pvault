@@ -1641,7 +1641,10 @@ fn test_wave4_disulfide_anchor_spans_never_truncated_at_16() {
         20,
         "All 20 3D disulfide spans must be returned for core-anchor protection without truncation at 16"
     );
-    assert!(disulfide_spans.contains(&[192, 197]));
+    assert!(
+        disulfide_spans
+            .contains(&pvault_core::types::ModelAtomSpan1::from_raw_1based(192, 197).unwrap())
+    );
 
     let (_, sum) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
     assert_eq!(sum.disulfide_pairs.len(), 16);
@@ -1874,16 +1877,21 @@ fn test_wave_a2_holo_metal_chelation_mixed_shell_and_mutant_oracles() {
     let atp = CofactorCode::from_ascii_trimmed("ATP").unwrap();
     let hg = CofactorCode::from_ascii_trimmed("HG").unwrap();
     let hem = CofactorCode::from_ascii_trimmed("HEM").unwrap();
+    let make_input =
+        |construct: Option<&[Residue]>, cofactors: &[CofactorCode], contacts: &[u16]| {
+            build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+                atoms: &holo_atoms,
+                template_residues: &holo_seq,
+                construct_atom_residues: construct,
+                unmapped_atom_exclude_mask: None,
+                polymer_gap_runs: &[],
+                bound_cofactors: cofactors,
+                raw_cofactor_contacts_0based: contacts,
+                chi_frame: None,
+            })
+        };
 
-    let mixed_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
-        atoms: &holo_atoms,
-        template_residues: &holo_seq,
-        construct_atom_residues: None,
-        unmapped_atom_exclude_mask: None,
-        polymer_gap_runs: &[],
-        bound_cofactors: &[zn, atp],
-        raw_cofactor_contacts_0based: &[9, 12, 39, 40, 69, 73],
-    });
+    let mixed_masks = make_input(None, &[zn, atp], &[9, 12, 39, 40, 69, 73]);
     assert_eq!(mixed_masks.verified_atom_indices, vec![9, 12, 69, 73]);
     let (_, holo_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
         residues: Some(&holo_seq),
@@ -1894,40 +1902,16 @@ fn test_wave_a2_holo_metal_chelation_mixed_shell_and_mutant_oracles() {
     assert_eq!(holo_sum.metal_coordinated_cysteines_count, 3);
     assert!(holo_sum.disulfide_pairs.is_empty());
 
-    let hg_soak = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
-        atoms: &holo_atoms,
-        template_residues: &holo_seq,
-        construct_atom_residues: None,
-        unmapped_atom_exclude_mask: None,
-        polymer_gap_runs: &[],
-        bound_cofactors: &[hg],
-        raw_cofactor_contacts_0based: &[9],
-    });
+    let hg_soak = make_input(None, &[hg], &[9]);
     assert!(hg_soak.verified_atom_indices.is_empty());
 
-    let pure_hem = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
-        atoms: &holo_atoms,
-        template_residues: &holo_seq,
-        construct_atom_residues: None,
-        unmapped_atom_exclude_mask: None,
-        polymer_gap_runs: &[],
-        bound_cofactors: &[hem],
-        raw_cofactor_contacts_0based: &[12],
-    });
+    let pure_hem = make_input(None, &[hem], &[12]);
     assert_eq!(pure_hem.verified_atom_indices, vec![12]);
 
     let mut mutant_seq = holo_seq.clone();
     mutant_seq[69] = Residue::S;
     mutant_seq[73] = Residue::S;
-    let mutant_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
-        atoms: &holo_atoms,
-        template_residues: &holo_seq,
-        construct_atom_residues: Some(&mutant_seq),
-        unmapped_atom_exclude_mask: None,
-        polymer_gap_runs: &[],
-        bound_cofactors: &[zn],
-        raw_cofactor_contacts_0based: &[9, 12, 69, 73],
-    });
+    let mutant_masks = make_input(Some(&mutant_seq), &[zn], &[9, 12, 69, 73]);
     assert!(
         mutant_masks.verified_atom_indices.is_empty(),
         "Ablated C70S/C74S half-site (k_intact=2 < 3) must fail closed"
@@ -2519,6 +2503,7 @@ fn oracle_lane1_dual_cofactor_hem_metal_ligation_and_donor_propagation() {
         polymer_gap_runs: &[],
         bound_cofactors: &[hem, cu],
         raw_cofactor_contacts_0based: &[5, 8, 20, 23, 26],
+        chi_frame: None,
     });
     assert_eq!(masks.verified_atom_indices, vec![5, 8, 20, 23, 26]);
 

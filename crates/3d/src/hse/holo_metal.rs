@@ -4,8 +4,9 @@
 
 use super::cys_metal::effective_cys_metal_sep;
 use super::dto::{CysRedoxState, HseSapInput};
+use super::holo_metal_sg::prune_holo_metal_component_by_sg_geometry;
 use super::is_mask_set;
-use crate::nerf::{BackboneResidueAtoms, dist_sq, dot, sub};
+use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq, dot, sub};
 use crate::state3di::resolve_residue_cb;
 use pvault_core::types::{CofactorCode, PolymerGapRun, Residue, canonicalize_polymer_gap_runs};
 
@@ -31,6 +32,8 @@ pub struct HoloCofactorMetalMaskInput<'a> {
     pub polymer_gap_runs: &'a [PolymerGapRun],
     pub bound_cofactors: &'a [CofactorCode],
     pub raw_cofactor_contacts_0based: &'a [u16],
+    /// Optional trusted authentic sidechain torsion frame (`None` on backbone-only or `> 3.50 Å` guarded models).
+    pub chi_frame: Option<&'a AnchoredTorsionFrame>,
 }
 
 /// Chelation-verified crystallographic metal-ligand masks and intact 0-based atom indices
@@ -75,7 +78,11 @@ const fn is_heme_axial_holo_residue(r: Residue) -> bool {
 }
 
 #[inline]
-fn sidechains_mutually_converge(atoms: &[BackboneResidueAtoms], lo: usize, hi: usize) -> bool {
+pub(super) fn sidechains_mutually_converge(
+    atoms: &[BackboneResidueAtoms],
+    lo: usize,
+    hi: usize,
+) -> bool {
     let d_ca = sub(atoms[hi].ca, atoms[lo].ca);
     let cb_vec_lo = sub(resolve_residue_cb(&atoms[lo]), atoms[lo].ca);
     let cb_vec_hi = sub(resolve_residue_cb(&atoms[hi]), atoms[hi].ca);
@@ -352,22 +359,40 @@ fn select_verified_holo_subcores(
     has_non_porphyrin_metal: bool,
     has_fe_s: bool,
 ) -> Vec<Vec<usize>> {
-    if requires_mixed_shell_gate {
-        return extract_verified_mixed_metal_subcores(
+    let raw_subcores = if requires_mixed_shell_gate {
+        extract_verified_mixed_metal_subcores(
             input.atoms,
             input.template_residues,
             canon_gaps,
             comp,
             has_fe_s,
-        );
-    }
-    if has_non_porphyrin_metal && comp.len() == 2 {
+        )
+    } else if has_non_porphyrin_metal && comp.len() == 2 {
         let (lo, hi) = (comp[0].min(comp[1]), comp[0].max(comp[1]));
-        if !(1..=6).contains(&effective_cys_metal_sep(input.atoms, canon_gaps, lo, hi)) {
-            return Vec::new();
+        if (1..=6).contains(&effective_cys_metal_sep(input.atoms, canon_gaps, lo, hi)) {
+            vec![comp]
+        } else {
+            Vec::new()
         }
+    } else {
+        vec![comp]
+    };
+    if !has_non_porphyrin_metal {
+        return raw_subcores;
     }
-    vec![comp]
+    raw_subcores
+        .into_iter()
+        .flat_map(|sub| {
+            prune_holo_metal_component_by_sg_geometry(
+                input.atoms,
+                input.template_residues,
+                input.chi_frame,
+                canon_gaps,
+                sub,
+                has_fe_s,
+            )
+        })
+        .collect()
 }
 
 /// Closed 1-byte metal coordination chemistry partition evaluated independently per active
@@ -638,6 +663,7 @@ mod tests {
                 polymer_gap_runs: &[],
                 bound_cofactors: &[code],
                 raw_cofactor_contacts_0based: &[3, 5, 7],
+                chi_frame: None,
             });
             assert!(
                 masks.verified_atom_indices.is_empty(),
@@ -655,6 +681,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn],
             raw_cofactor_contacts_0based: &[3, 5, 7],
+            chi_frame: None,
         });
         assert_eq!(zn_masks.verified_atom_indices, vec![3, 5, 7]);
     }
@@ -679,6 +706,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn],
             raw_cofactor_contacts_0based: &[5, 8],
+            chi_frame: None,
         });
         assert_eq!(local_cxxc.verified_atom_indices, vec![5, 8]);
 
@@ -690,6 +718,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn],
             raw_cofactor_contacts_0based: &[5, 30],
+            chi_frame: None,
         });
         assert!(
             distant_crystal_zn.verified_atom_indices.is_empty(),
@@ -721,6 +750,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn, nad],
             raw_cofactor_contacts_0based: &[10, 30, 45, 60],
+            chi_frame: None,
         });
         assert_eq!(masks.verified_atom_indices, vec![10, 30, 60]);
 
@@ -756,6 +786,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[sf4, fad],
             raw_cofactor_contacts_0based: &[5, 8, 11, 15, 40, 43, 46, 50],
+            chi_frame: None,
         });
         assert_eq!(
             fe_masks.verified_atom_indices,
@@ -780,6 +811,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[hem, ndp],
             raw_cofactor_contacts_0based: &[12],
+            chi_frame: None,
         });
         assert_eq!(
             cat_masks.verified_atom_indices,
@@ -803,6 +835,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[hec],
             raw_cofactor_contacts_0based: &[17, 79],
+            chi_frame: None,
         });
         assert_eq!(
             cyt_masks.verified_atom_indices,

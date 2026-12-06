@@ -9,8 +9,8 @@
 use super::cys_metal::{CysAuditOutcome, audit_3d_cysteines};
 use super::dto::{
     HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, HseSapInput, MAX_REPORTED_HOTSPOTS,
-    ResidueSpatialHotspot, SURFACE_LIABILITY_HSE_UP_MAX, SpatialConservationSummaryDto,
-    SpatialConservationTier,
+    ResidueExposure, ResidueSpatialHotspot, SURFACE_LIABILITY_HSE_UP_MAX,
+    SpatialConservationSummaryDto, SpatialConservationTier,
 };
 use super::is_mask_set;
 use super::sap_electrostatics::{SapSurfaceOutcome, compute_sap_surface_only};
@@ -194,6 +194,7 @@ pub(super) fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame
     accumulate_hse_with_hook(frames, |_, _, _, _, _| {});
 }
 
+#[derive(Default)]
 pub(super) struct EntropyMappingBuffer {
     pub(super) entropies: Vec<f32>,
     pub(super) has_h: Vec<bool>,
@@ -223,15 +224,7 @@ pub(super) fn init_entropy_mapping_with_mask(
     mapped_mask: Option<&[bool]>,
 ) -> EntropyMappingBuffer {
     let Some(col_slice) = col_entropies else {
-        return EntropyMappingBuffer {
-            entropies: Vec::new(),
-            has_h: Vec::new(),
-            weighted_h_sum: Vec::new(),
-            weight_sum: Vec::new(),
-            mapped_count: 0,
-            mean_h: 0.0,
-            var_sum: 0.0,
-        };
+        return EntropyMappingBuffer::default();
     };
     let mut entropies = Vec::with_capacity(n);
     let mut has_h = Vec::with_capacity(n);
@@ -322,18 +315,21 @@ pub(super) fn accumulate_hse_and_coord_8a_mapped(
 pub(super) fn resolve_residue_entropies(
     map_buf: &EntropyMappingBuffer,
     i: usize,
-) -> (f32, f32, bool) {
-    if map_buf.mapped_count == 0 {
-        (2.30, 2.30, false)
+) -> ResidueExposure {
+    let (h8, is_mapped) = if map_buf.mapped_count == 0 {
+        (2.30, false)
+    } else if map_buf.weight_sum[i] > 0.0 {
+        (
+            (map_buf.weighted_h_sum[i] / map_buf.weight_sum[i]).clamp(0.0, 4.321_928),
+            map_buf.has_h[i],
+        )
     } else {
-        let h8 = if map_buf.weight_sum[i] > 0.0 {
-            (map_buf.weighted_h_sum[i] / map_buf.weight_sum[i]).clamp(0.0, 4.321_928)
-        } else {
-            2.30
-        };
-        let mapped = map_buf.has_h[i];
-        let h1 = if mapped { map_buf.entropies[i] } else { h8 };
-        (h8, h1, mapped)
+        (2.30, map_buf.has_h[i])
+    };
+    ResidueExposure {
+        contact_entropy_8a: h8,
+        shannon_entropy_1d: if is_mapped { map_buf.entropies[i] } else { h8 },
+        is_mapped,
     }
 }
 
@@ -437,20 +433,25 @@ fn build_spatial_summary_and_hotspots(
     for (i, frame) in frames.iter().enumerate() {
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
         let (up, down, c8) = (frame.up, frame.down, frame.c8);
-        let (h_8a, h_1d, is_mapped) = resolve_residue_entropies(map_buf, i);
-        let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
+        let exp = resolve_residue_entropies(map_buf, i);
+        let quadrant = HotspotQuadrant::classify_pooled(
+            exp.contact_entropy_8a,
+            exp.shannon_entropy_1d,
+            c8,
+            up,
+        );
         let sap_val = (sap_out.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
 
         if let Some(residue_pos1) = input.atom_pos1_opt(i) {
             record_hotspot_quadrant_and_candidate(
                 quadrant,
-                is_mapped,
+                exp.is_mapped,
                 ResidueHotspotMetrics {
                     residue_num: residue_pos1,
                     hse_up: up,
                     coord_8a: c8,
-                    shannon_entropy_bits: h_1d,
-                    contact_entropy_8a: h_8a,
+                    shannon_entropy_bits: exp.shannon_entropy_1d,
+                    contact_entropy_8a: exp.contact_entropy_8a,
                 },
                 &mut quadrant_counts,
                 &mut surface_hotspot_candidates,
@@ -467,8 +468,8 @@ fn build_spatial_summary_and_hotspots(
             hse_down: down,
             coord_8a: c8,
             coord_10a: up.saturating_add(down),
-            shannon_entropy_bits: h_1d,
-            contact_entropy_8a: h_8a,
+            shannon_entropy_bits: exp.shannon_entropy_1d,
+            contact_entropy_8a: exp.contact_entropy_8a,
             quadrant,
             sap_8a: sap_val,
             cys_redox_state: cys_audit.per_residue_state.get(i).copied().flatten(),

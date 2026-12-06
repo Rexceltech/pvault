@@ -860,11 +860,63 @@ impl ChainCoverageTier {
     }
 }
 
+/// Closed 1-byte accuracy equivalence tier aligned with `pvault_query`'s `StructuralAccuracyTier`
+/// (`<= 2.50 Å` < `2.51..3.20 Å` < `pLDDT >= 70` < `> 3.20 Å / NMR` < `pLDDT < 70`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChainAccuracyTier {
+    /// High-resolution experimental X-ray / Cryo-EM (`0 < resolution <= 2.50 Å`).
+    HighResExperimental = 0,
+    /// Medium-resolution experimental X-ray / Cryo-EM (`2.50 < resolution <= 3.20 Å`).
+    MediumResExperimental = 1,
+    /// High-confidence predicted model (`mean_plddt >= 70`).
+    HighConfidencePredicted = 2,
+    /// Low-resolution experimental (`> 3.20 Å`) or NMR / unannotated resolution (`res == 0`).
+    LowResOrNmrExperimental = 3,
+    /// Low-confidence or unannotated predicted model (`mean_plddt < 70`).
+    LowConfidencePredicted = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<ChainAccuracyTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ChainAccuracyTier>>() == 1);
+
+impl ChainAccuracyTier {
+    pub const HIGH_RES_MAX_HUNDREDTHS: u16 = 250;
+    pub const MEDIUM_RES_MAX_HUNDREDTHS: u16 = 320;
+    pub const HIGH_CONF_PLDDT_MIN: u8 = 70;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_modality_quality(
+        is_experimental: bool,
+        res_hundredths: u16,
+        mean_plddt_q: u8,
+    ) -> Self {
+        if is_experimental {
+            if res_hundredths > 0 && res_hundredths <= Self::HIGH_RES_MAX_HUNDREDTHS {
+                Self::HighResExperimental
+            } else if res_hundredths > Self::HIGH_RES_MAX_HUNDREDTHS
+                && res_hundredths <= Self::MEDIUM_RES_MAX_HUNDREDTHS
+            {
+                Self::MediumResExperimental
+            } else {
+                Self::LowResOrNmrExperimental
+            }
+        } else if mean_plddt_q >= Self::HIGH_CONF_PLDDT_MIN && mean_plddt_q <= 100 {
+            Self::HighConfidencePredicted
+        } else {
+            Self::LowConfidencePredicted
+        }
+    }
+}
+
 /// Deterministic, zero-copy lexicographic priority key for `.p3d` candidate ranking (`INV-P3D-COVERAGE-TIER-PRIORITY`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChainPriorityRankKey {
     /// Coverage tier relative to the target/reference sequence length (`FullOrNearFull < FoldedDomain < PeptideFragment`).
     pub coverage_tier: ChainCoverageTier,
+    /// Structural accuracy tier (`HighRes <= 2.50 Å < MediumRes <= 3.20 Å < AFDB pLDDT >= 70 < LowRes/NMR < LowConf AFDB`).
+    pub accuracy_tier: ChainAccuracyTier,
     /// Source priority (`WwPdb (0) < AfdbSwissProt (1) < AfdbProteome (2) < ...`).
     pub source_rank: u8,
     /// `0` when `span_len == ref_len`, `1` otherwise.

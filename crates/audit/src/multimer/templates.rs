@@ -515,8 +515,13 @@ fn monomer_novelty_hit_rank_key(
         tax_reader: tax_opt,
         monomer_pref: MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
     };
-    let base_rk =
-        TemplateRankKey::from_structural_hit(hit, Some(&view), hit.cov_query, hit.cov_target);
+    let base_rk = TemplateRankKey::from_structural_hit(
+        hit,
+        Some(&view),
+        u16::try_from(hit.aln_len).unwrap_or(u16::MAX),
+        hit.cov_query,
+        hit.cov_target,
+    );
     let rk = match cid_opt {
         Some(cid) => base_rk.with_ranking_policy_in_view(cid, &view, policy),
         None => base_rk,

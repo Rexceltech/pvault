@@ -9,9 +9,9 @@ use super::{
 use crate::chain_eval::outcomes::DisulfideCytosolicActionPolicy;
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, EvaluatedChainKind, FitnessEvalOutcome, FitnessVerdict,
-    InterchainDisulfideCoverage, ShallowCladeReason, SpCleavedCysAdjustment, SurfaceCysEval,
-    TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
-    requires_interchain_disulfide_verification,
+    InterchainDisulfideCoverage, ShallowCladeReason, SidechainResolutionTrust,
+    SpCleavedCysAdjustment, SurfaceCysEval, TradeoffStabilitySignal, UnmodeledSecretedCysGuard,
+    VaultDepthClass, requires_interchain_disulfide_verification,
 };
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, ChainSurfaceAuditDto, ChainViabilityDto, DiagnosticAction,
@@ -53,6 +53,9 @@ struct AuditedSurfaceCysView<'a> {
     disulfide_in_cytosolic_actionable: bool,
     unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
+    sidechain_resolution_trust: SidechainResolutionTrust,
+    abstained_low_res_free_cys_count: u16,
+    guarded_low_res_max_a_x100: Option<core::num::NonZeroU16>,
 }
 
 #[derive(Copy, Clone)]
@@ -75,6 +78,9 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             disulfide_in_cytosolic_actionable,
             unmodeled_secreted_cys_guard,
             interchain_disulfide_coverage,
+            sidechain_resolution_trust,
+            abstained_low_res_free_cys_count,
+            guarded_low_res_max_a_x100,
             ..
         } => {
             let surf_opt = chain.surface_audit.as_ref();
@@ -95,6 +101,9 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 disulfide_in_cytosolic_actionable: *disulfide_in_cytosolic_actionable,
                 unmodeled_secreted_cys_guard: *unmodeled_secreted_cys_guard,
                 interchain_disulfide_coverage: *interchain_disulfide_coverage,
+                sidechain_resolution_trust: *sidechain_resolution_trust,
+                abstained_low_res_free_cys_count: *abstained_low_res_free_cys_count,
+                guarded_low_res_max_a_x100: *guarded_low_res_max_a_x100,
             };
             append_chain_3d_surface_diagnostics(slice, &view, out);
         }
@@ -458,7 +467,9 @@ fn append_chain_3d_surface_diagnostics(
     append_exposed_free_cysteine_3d_info(chain, view.counts, out);
     append_long_unmodeled_3d_spans_info(chain, out);
     append_multidomain_composite_projection_info(chain, chain.surface_audit.as_ref(), out);
-    if !(view.disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn) {
+    if view.sidechain_resolution_trust.has_guarded_low_res_domain() {
+        append_low_res_sidechain_surface_skipped(slice, view, out);
+    } else if !(view.disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn) {
         append_surface_3d_pass_or_multimer_skipped(
             slice,
             view.counts,
@@ -466,6 +477,52 @@ fn append_chain_3d_surface_diagnostics(
             out,
         );
     }
+}
+
+fn append_low_res_sidechain_surface_skipped(
+    slice: &AuditedSlice<'_>,
+    view: &AuditedSurfaceCysView<'_>,
+    out: &mut DiagnosticSink,
+) {
+    let floor = crate::surface_and_rescue::LOW_RESOLUTION_SIDECHAIN_GUARD_A;
+    let res_clause = view.guarded_low_res_max_a_x100.map_or_else(
+        || format!("> {floor:.2} Å"),
+        |rx100| {
+            format!(
+                "{:.2} Å (> {floor:.2} Å sidechain resolution floor)",
+                f32::from(rx100.get()) / 100.0
+            )
+        },
+    );
+    let scope_clause = match view.sidechain_resolution_trust {
+        SidechainResolutionTrust::AllLowResGuarded => {
+            format!("Low-resolution experimental template ({res_clause})")
+        }
+        SidechainResolutionTrust::PartiallyLowResGuarded => {
+            format!(
+                "Composite 3D model includes a low-resolution experimental domain ({res_clause})"
+            )
+        }
+        SidechainResolutionTrust::AllTrusted => return,
+    };
+    let multimer_clause = if view.interchain_disulfide_coverage
+        == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
+        && view.counts.disulfide_pairs_total == 0
+        && view.counts.interchain_disulfide_cys == 0
+        && requires_interchain_disulfide_verification(slice.policy.intent, slice.biology)
+    {
+        "; inter-chain 3D disulfides also unverified (multimer partner chains lack a shared 3D co-complex template)"
+    } else {
+        ""
+    };
+    out.emit_skipped_chain(
+        slice.chain.chain_id,
+        AuditSkippedCode::Surface3dSkipped,
+        format!(
+            "{scope_clause}: sidechain rotamers are unresolved (Pintilie et al. 2020); 3D free-thiol solvent-exposure classification skipped ({} modeled free Cys abstained; backbone coordinates and unmodeled spans preserved){multimer_clause}.",
+            view.abstained_low_res_free_cys_count
+        ),
+    );
 }
 
 fn append_unaudited_segments_info(

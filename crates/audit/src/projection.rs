@@ -34,6 +34,11 @@ const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT: usize = 80;
 /// Minimum projected query coverage (`>= 90%`) for short (`15..30 aa`) experimental PDB 3D surface
 /// projection (`INV-W1C-5`).
 const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT: usize = 90;
+/// Minimum mapped residues (`40 aa`) and query coverage (`15%`) for an experimental PDB folded
+/// domain template intentionally selected by Pillar A (`TemplateCoverageTier::FoldedSubdomain`)
+/// so His6-TEV/SUMO tags or multi-domain IDR tails never drop a solved domain's 3D surface audit.
+const MIN_EXPERIMENTAL_FOLDED_DOMAIN_MAPPED_RESIDUES: usize = 40;
+const MIN_EXPERIMENTAL_FOLDED_DOMAIN_COVERAGE_PCT: usize = 15;
 
 /// Single-pass construct-frame alignment identity and coverage statistics projected from a 3D
 /// template onto a query construct (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`).
@@ -390,12 +395,18 @@ impl<F> AtomConstructProjection<F> {
             .resolved_3d
             .structure_source
             .is_some_and(StructureSource::is_experimental);
-        is_experimental
-            && mapped >= MIN_EXPERIMENTAL_HIGH_ID_SURFACE_3D_MAPPED_RESIDUES
-            && cov.exact_matches.saturating_mul(100)
-                >= mapped.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT)
+        if !is_experimental
+            || cov.exact_matches.saturating_mul(100)
+                < mapped.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT)
+        {
+            return false;
+        }
+        (mapped >= MIN_EXPERIMENTAL_HIGH_ID_SURFACE_3D_MAPPED_RESIDUES
             && mapped.saturating_mul(100)
-                >= construct_len.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT)
+                >= construct_len.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT))
+            || (mapped >= MIN_EXPERIMENTAL_FOLDED_DOMAIN_MAPPED_RESIDUES
+                && mapped.saturating_mul(100)
+                    >= construct_len.saturating_mul(MIN_EXPERIMENTAL_FOLDED_DOMAIN_COVERAGE_PCT))
     }
 
     /// Rebases a frame-`F` [`AtomConstructProjection`] into a containing `eval_chain` [`Construct`]

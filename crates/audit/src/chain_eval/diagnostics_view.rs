@@ -655,6 +655,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
             interchain_disulfide_coverage: parts.interchain_disulfide_coverage,
             expressed_residues: expressed_poly.residues(),
             unmodeled_secreted_cys_guard,
+            sidechain_resolution_trust: parts.stage3.structural_model.sidechain_resolution_trust,
+            abstained_low_res_free_cys_count: parts
+                .stage3
+                .structural_model
+                .abstained_low_res_free_cys_count,
+            guarded_low_res_max_a_x100: parts.stage3.structural_model.guarded_low_res_max_a_x100,
         },
     );
     let raw_sec = collect_special_residue_positions(expressed_poly.residues(), Residue::U, 0);

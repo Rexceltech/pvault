@@ -1112,12 +1112,12 @@ fn issue_1_3_wt_2fou_beats_fru_mutant_4ywp_and_preserves_true_physiological_holo
             "2APO",
         ),
         (
-            "equal_wt_obligate_prosthetic",
+            "equal_wt_higher_res_apo_beats_lower_res_holo",
             "5FAD_A",
             CAH2_WT_259,
             &["FAD"][..],
-            "5FAD_A",
-            "5FAD",
+            "2APO_A",
+            "2APO",
         ),
     ] {
         let dir = tmp.path().join(dir_name);

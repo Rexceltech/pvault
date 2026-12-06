@@ -10,6 +10,7 @@ mod surface_cys_cofactors;
 mod tags_cleavage_degron;
 mod topology_crop_idr;
 mod variant_epistasis_honesty;
+mod wave3_templates_and_physics;
 
 use crate::diagnostics::CheckEmission;
 use crate::{

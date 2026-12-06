@@ -530,6 +530,8 @@ fn make_projected_domain_for_site_track(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         fold_authority: pvault_3d::GlobularFoldAuthority::GlobularCompact,
+        afdb_disorder_track: None,
+        is_heteromeric_assembly1: false,
     }
 }
 

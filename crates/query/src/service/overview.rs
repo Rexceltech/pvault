@@ -722,6 +722,9 @@ impl<S: VaultStorage> VaultService<S> {
                 let is_exp = resolved_3d
                     .structure_source
                     .is_some_and(pvault_core::types::StructureSource::is_experimental);
+                let chi_frame = (!(is_exp
+                    && resolved_3d.resolution_angstroms.is_some_and(|r| r > 3.50)))
+                .then_some(&resolved_3d.ensemble.state0);
                 let holo_masks = pvault_3d::build_holo_cofactor_metal_masks(
                     &pvault_3d::HoloCofactorMetalMaskInput {
                         atoms: &atoms0,
@@ -731,6 +734,7 @@ impl<S: VaultStorage> VaultService<S> {
                         polymer_gap_runs: &resolved_3d.ensemble.state0.gap_runs,
                         bound_cofactors: &resolved_3d.bound_cofactors,
                         raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
+                        chi_frame,
                     },
                 );
                 let (_, s) = pvault_3d::compute_spatial_conservation_hse_sap_in::<ModelAtom>(

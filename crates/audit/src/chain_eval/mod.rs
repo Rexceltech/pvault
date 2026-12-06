@@ -72,9 +72,9 @@ pub(crate) use self::outcomes::{
 pub(crate) use self::outcomes::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, DomainCompleteness,
     FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, OneDDiagnosticsContext,
-    ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment, Structural3dRegime,
-    SurfaceCysEval, SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard,
-    VaultDepthClass, requires_interchain_disulfide_verification,
+    ResolvedClusterAnchor, ShallowCladeReason, SidechainResolutionTrust, SpCleavedCysAdjustment,
+    Structural3dRegime, SurfaceCysEval, SurfaceEvalBounds, TradeoffStabilitySignal,
+    UnmodeledSecretedCysGuard, VaultDepthClass, requires_interchain_disulfide_verification,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 #[cfg(test)]

@@ -493,15 +493,20 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 16] = [
+    let prod_files: [(&str, &str); 18] = [
         ("mod.rs", include_str!("mod.rs")),
         ("apo_metal.rs", include_str!("apo_metal.rs")),
         ("fold_authority.rs", include_str!("fold_authority.rs")),
         ("contacts.rs", include_str!("contacts.rs")),
         ("coord_mode.rs", include_str!("coord_mode.rs")),
+        (
+            "cys_matching_and_sasa.rs",
+            include_str!("cys_matching_and_sasa.rs"),
+        ),
         ("dto.rs", include_str!("dto.rs")),
         ("exposure.rs", include_str!("exposure.rs")),
         ("holo_metal.rs", include_str!("holo_metal.rs")),
+        ("holo_metal_sg.rs", include_str!("holo_metal_sg.rs")),
         (
             "interchain_disulfide.rs",
             include_str!("interchain_disulfide.rs"),
@@ -716,7 +721,10 @@ fn test_gapped_cys80_cys95_disulfide_and_broken_helix_contiguity_guards() {
     );
     let (_, ss_spans) =
         detect_3d_metal_and_disulfide_anchor_spans_with_gaps(&atoms, &seq, None, None, &gaps);
-    assert_eq!(ss_spans, vec![[4, 5]]);
+    assert_eq!(
+        ss_spans,
+        vec![pvault_core::types::ModelAtomSpan1::from_raw_1based(4, 5).expect("valid span")]
+    );
 }
 
 fn make_gapped_antiparallel_sheet() -> Vec<BackboneResidueAtoms> {

@@ -15,7 +15,7 @@ use super::dto::{CysRedoxState, HseSapInput};
 use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, dist_sq};
 use crate::state3di::resolve_residue_cb;
-use pvault_core::types::Residue;
+use pvault_core::types::{ModelAtomSpan1, Residue};
 
 /// Maximum pairwise $C_\beta\text{–}C_\beta$ distance (`10.50 Å`) linking adjacent thiolates inside
 /// a compact 3D polynuclear metallothionein `M3S9`/`M4S11` cluster (rejects extended non-metal
@@ -28,7 +28,7 @@ const DISULFIDE_EXCLUSION_CB_MAX_SQ: f32 = 8.00 * 8.00;
 pub(super) struct ThiolateClusterCommit<'a> {
     pub(super) per_residue_state: &'a mut [Option<CysRedoxState>],
     pub(super) metal_coordinated_atoms: &'a mut Vec<usize>,
-    pub(super) clique_spans_1based: &'a mut Vec<[u16; 2]>,
+    pub(super) clique_spans_1based: &'a mut Vec<ModelAtomSpan1>,
     pub(super) metal_cys_count: &'a mut u16,
 }
 
@@ -78,11 +78,13 @@ fn commit_thiolate_cluster_atoms(
             promoted_any = true;
         }
     }
-    if promoted_any {
-        commit.clique_spans_1based.push([
+    if promoted_any
+        && let Some(span) = ModelAtomSpan1::from_raw_1based(
             saturating_1based_u16(min_idx),
             saturating_1based_u16(max_idx),
-        ]);
+        )
+    {
+        commit.clique_spans_1based.push(span);
     }
 }
 

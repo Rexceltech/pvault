@@ -1,8 +1,8 @@
 //! Zero-Copy Verified `.p3d` Pinned Index View (`pvault_storage::p3d::format::view`).
 
 use super::{
-    ChainCoverageTier, ChainPriorityRankKey, P3D_HEADER_OFFSET, P3D_MAGIC, P3D_VERSION,
-    RawP3dColumnStats, RawP3dHeader, compute_p3d_header_crc32c,
+    ChainAccuracyTier, ChainCoverageTier, ChainPriorityRankKey, P3D_HEADER_OFFSET, P3D_MAGIC,
+    P3D_VERSION, RawP3dColumnStats, RawP3dHeader, compute_p3d_header_crc32c,
 };
 use crate::format::{
     HEADER_PAGE_BYTES, IntegrityPolicy, cast_validated_pod_section, compute_sidecar_header_crc32c,
@@ -822,29 +822,33 @@ impl<'a> P3dPinnedIndexView<'a> {
         let span_len = self.effective_target_atom_len(cid, target);
         let coverage_tier = ChainCoverageTier::from_lengths(span_len, target_seq_len);
         let exact_len_mismatch = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
-        let (quality_key, secondary_quality_penalty): (u16, u8) = if src.is_experimental() {
-            let r = self.soa_3d.resolution_hundredths_at(c_idx);
-            let qk = if r == 0 { u16::MAX } else { r };
-            let mean_b_h = self.soa_3d.mean_plddt_q(c_idx);
-            let sec = if mean_b_h == 0 {
-                255
+        let (accuracy_tier, quality_key, secondary_quality_penalty): (ChainAccuracyTier, u16, u8) =
+            if src.is_experimental() {
+                let r = self.soa_3d.resolution_hundredths_at(c_idx);
+                let acc = ChainAccuracyTier::from_modality_quality(true, r, 0);
+                let qk = if r == 0 { u16::MAX } else { r };
+                let mean_b_h = self.soa_3d.mean_plddt_q(c_idx);
+                let sec = if mean_b_h == 0 {
+                    255
+                } else {
+                    mean_b_h.min(254)
+                };
+                (acc, qk, sec)
             } else {
-                mean_b_h.min(254)
+                let mean_p = self.soa_3d.mean_plddt_q(c_idx);
+                let acc = ChainAccuracyTier::from_modality_quality(false, 0, mean_p);
+                let qk = if mean_p <= 100 {
+                    u16::from(100 - mean_p)
+                } else {
+                    u16::MAX
+                };
+                let min_p = self.soa_3d.min_plddt_q(c_idx);
+                let sec = if min_p <= 100 { 100 - min_p } else { 255 };
+                (acc, qk, sec)
             };
-            (qk, sec)
-        } else {
-            let mean_p = self.soa_3d.mean_plddt_q(c_idx);
-            let qk = if mean_p <= 100 {
-                u16::from(100 - mean_p)
-            } else {
-                u16::MAX
-            };
-            let min_p = self.soa_3d.min_plddt_q(c_idx);
-            let sec = if min_p <= 100 { 100 - min_p } else { 255 };
-            (qk, sec)
-        };
         ChainPriorityRankKey {
             coverage_tier,
+            accuracy_tier,
             source_rank: src.priority_rank(),
             exact_len_mismatch,
             quality_key,

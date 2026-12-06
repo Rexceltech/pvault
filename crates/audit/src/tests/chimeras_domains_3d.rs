@@ -387,13 +387,13 @@ fn build_multiglobule_p3d_chain(
 fn wave6_domak_2_and_3_globule_segmentation_and_unannotated_abstention() {
     let (seq_2_af, p3d_2_af) = build_multiglobule_p3d_chain("DOM2AF", 2, false);
     let (seq_2_exp, p3d_2_exp) = build_multiglobule_p3d_chain("1EXP_A", 2, true);
-    let (seq_3_af, p3d_3_af) = build_multiglobule_p3d_chain("DOM3AF", 3, false);
+    let (seq_3_af, p3d_3_af) = build_multiglobule_p3d_chain("AF-DOM3AF-F1", 3, false);
     let single_rod_seq = format!("M{}", "AEKLAEKLQR".repeat(24));
     let rod_len = u16::try_from(single_rod_seq.len()).expect("rod len");
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID Dom2Af\nDOM2AF {seq_2_af}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID Dom2Exp\n1EXP_A {seq_2_exp}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID Dom3Af\nDOM3AF {seq_3_af}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID Dom3Af\nAF-DOM3AF-F1 {seq_3_af}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID SingleRod\nROD241 {single_rod_seq}\n//\n"
     );
     let h = open_sto_p3d_vault_unwarmed(
@@ -418,7 +418,7 @@ fn wave6_domak_2_and_3_globule_segmentation_and_unannotated_abstention() {
     let rep_2exp = audit_fasta(&h.service, &format!(">1EXP_A\n{seq_2_exp}"));
     assert!(rep_2exp.chains[0].domains.len() >= 2);
 
-    let rep_3af = audit_fasta(&h.service, &format!(">DOM3AF\n{seq_3_af}"));
+    let rep_3af = audit_fasta(&h.service, &format!(">AF-DOM3AF-F1\n{seq_3_af}"));
     assert!(rep_3af.chains[0].domains.len() >= 3);
 
     let rep_rod = audit_fasta(&h.service, &format!(">ROD241\n{single_rod_seq}"));
@@ -1207,6 +1207,8 @@ fn make_projected_dom_fixture(
         }],
         per_res_hse: Vec::new(),
         fold_authority: GlobularFoldAuthority::GlobularCompact,
+        afdb_disorder_track: None,
+        is_heteromeric_assembly1: false,
     }
 }
 
@@ -3595,7 +3597,7 @@ fn one_mutation_stability_prefers_xray_nmr_and_highres_experimental_over_afdb() 
                 .quality_vec(Vec::new())
                 .build(),
         ],
-        "2NMR_A",
+        "AF-P62594-F1",
     );
     check(
         "P62595",
@@ -3946,7 +3948,8 @@ fn dual_track_stage5_fallback_prefers_full_length_afdb_over_distant_or_partial_p
     let res = parse_res(DUAL_TRACK_SEQ_120);
     let poly = PolypeptideSlice::full_length(&res);
 
-    // Stage-5 fallback prefers full-length AFDB over distant (53%) or partial (52%) experimental hit
+    // Stage-5 fallback prefers full-length AFDB over distant (53%) or sub-50% partial (45%)
+    // experimental hit (`TemplateCoverageTier::FoldedSubdomain` loses to `PrimaryConstructCover`).
     let dist_exp = mutate_positions(DUAL_TRACK_SEQ_120, &(0..56).collect::<Vec<_>>(), 'G');
     let afdb_99 = mutate_ascii(DUAL_TRACK_SEQ_120, &[(10, b'S')]);
     let h_s5 = single_chain_p3d_vault(
@@ -3958,7 +3961,7 @@ fn dual_track_stage5_fallback_prefers_full_length_afdb_over_distant_or_partial_p
                 .quality(0)
                 .quality_vec(Vec::new())
                 .build(),
-            TestP3dChainSpec::new("1PRT_A", &DUAL_TRACK_SEQ_120[..63])
+            TestP3dChainSpec::new("1PRT_A", &DUAL_TRACK_SEQ_120[..54])
                 .resolution(1.5)
                 .quality(0)
                 .quality_vec(Vec::new())
@@ -3983,9 +3986,9 @@ fn dual_track_stage5_fallback_prefers_full_length_afdb_over_distant_or_partial_p
             "1PRT_A",
             "wwpdb",
             Some(1.5),
-            (100, 52),
-            (1, 63),
-            63,
+            (100, 45),
+            (1, 54),
+            54,
         ),
         stage5_hit(
             &h_s5.service,
@@ -4020,7 +4023,7 @@ fn dual_track_stage5_fallback_prefers_full_length_afdb_over_distant_or_partial_p
 
 #[test]
 fn dual_track_gapped_projection_defeats_inflated_query_span() {
-    // Exact post-load projection defeats inflated query_span (1GAP_A vs 2KQP_A)
+    // Exact post-load projection defeats inflated query_span (`1GAP_A` 55% vs `2KQP_A` 78% at equal accuracy tier)
     let mut ins_mut = parse_res(INS_HUMAN_110);
     ins_mut[50] = Residue::S;
     let h_gap = single_chain_p3d_vault(
@@ -4034,7 +4037,7 @@ fn dual_track_gapped_projection_defeats_inflated_query_span() {
                 .build(),
             TestP3dChainSpec::new("2KQP_A", &INS_HUMAN_110[24..])
                 .span(24, 86)
-                .no_resolution()
+                .resolution(2.0)
                 .quality(0)
                 .quality_vec(Vec::new())
                 .build(),
@@ -4054,7 +4057,7 @@ fn dual_track_gapped_projection_defeats_inflated_query_span() {
             &h_gap.service,
             "2KQP_A",
             "wwpdb",
-            None,
+            Some(2.0),
             (98, 78),
             (25, 110),
             86,
@@ -4082,18 +4085,19 @@ fn dual_track_gapped_projection_defeats_inflated_query_span() {
 }
 
 #[test]
-fn dual_track_chimeric_by_accession_fusions_never_starve_stage5_nmr() {
-    // 10 chimeric ByAccession fusions never starve certified Stage-5 NMR 2KQP_A
+fn dual_track_chimeric_by_accession_fusions_never_starve_stage5_experimental() {
+    // 10 chimeric ByAccession fusions never starve certified Stage-5 crystal `2XRY_A`,
+    // while high-confidence AFDB (`pLDDT >= 70`) strictly outranks unannotated NMR `2KQP_A`.
     let chim_seq = "KTEWDMQRYN".repeat(12);
     let mut chim_chains = vec![
         TestP3dChainSpec::afdb("AF-P01308-F1", INS_HUMAN_110)
             .secondary("P01308")
             .quality(85)
             .build(),
-        TestP3dChainSpec::new("2KQP_A", &INS_HUMAN_110[24..])
+        TestP3dChainSpec::new("2XRY_A", &INS_HUMAN_110[24..])
             .secondary("P01308")
             .span(24, 86)
-            .no_resolution()
+            .resolution(2.00)
             .quality(0)
             .quality_vec(Vec::new())
             .build(),
@@ -4108,9 +4112,9 @@ fn dual_track_chimeric_by_accession_fusions_never_starve_stage5_nmr() {
     let h_chim = single_chain_p3d_vault("P01308", INS_HUMAN_110, chim_chains);
     let hits_chim = vec![stage5_hit(
         &h_chim.service,
-        "2KQP_A",
+        "2XRY_A",
         "wwpdb",
-        None,
+        Some(2.00),
         (100, 78),
         (25, 110),
         86,
@@ -4133,7 +4137,7 @@ fn dual_track_chimeric_by_accession_fusions_never_starve_stage5_nmr() {
             .primary_3d
             .as_ref()
             .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
-        Some("2KQP_A")
+        Some("2XRY_A")
     );
     assert_eq!(
         r_chim.afdb_disorder_track.as_ref().and_then(|t| t
@@ -6417,7 +6421,7 @@ fn ki11a_stage5_and_phase_c_preserve_standalone_over_fusion_monomer() {
 }
 
 #[test]
-fn ki11a_stage5_and_phase_c_preserve_physiological_holo_over_apo_monomer() {
+fn ki11a_stage5_and_phase_c_prefer_clean_monomer_over_cross_species_holo() {
     const TEM1_LIKE: &str = concat!(
         "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVD",
         "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
@@ -6433,9 +6437,11 @@ fn ki11a_stage5_and_phase_c_preserve_physiological_holo_over_apo_monomer() {
         stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (99, 98), (1, 118), 120),
         stage5_hit(svc, "5HOL_A", "wwpdb", Some(1.85), (99, 98), (1, 118), 120),
     ];
+    // Pillar A: `not_physiological_organic_holo` removed from `TemplateRankKey`, so clean
+    // standalone monomer `1XPB_A` strictly beats cross-species heteromer `5HOL_A`.
     assert_eq!(
         rank_monomer_hits_prefer_clean(&hits, &p3d_reader),
-        vec![1, 0]
+        vec![0, 1]
     );
 
     let mut csr = ChainStructuralHitCsr::with_chain_capacity(1);
@@ -6443,15 +6449,15 @@ fn ki11a_stage5_and_phase_c_preserve_physiological_holo_over_apo_monomer() {
     let rep = run_core_audit_with_hits(svc, &format!(">TEM1\n{TEM1_LIKE}\n"), &csr);
     assert_eq!(
         rep.shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str()),
-        Some("5HOL")
+        Some("1XPB")
     );
     assert_eq!(
         rep.chains[0]
             .surface_audit
             .as_ref()
             .and_then(|s| s.template_accession.as_deref()),
-        Some("5HOL_A"),
-        "Phase-C must keep physiological organic holo 5HOL_A over apo monomer 1XPB_A"
+        Some("1XPB_A"),
+        "Phase-C must prefer clean standalone monomer 1XPB_A over cross-species holo 5HOL_A"
     );
 }
 

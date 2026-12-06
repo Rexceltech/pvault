@@ -66,80 +66,145 @@ impl TemplateIdentityTier {
     }
 }
 
-/// Folded-core coverage equivalence tier (`INV-3D-TEMPLATE-TIER-RANK-1`).
+/// Coarse query-coverage equivalence tier (`INV-3D-TEMPLATE-TIER-RANK-1`).
 ///
-/// Groups full-length predictions (`100%`) and folded-core / mature experimental structures
-/// (`>= 70%`, e.g., proinsulin NMR `2KQP` covering `78%` of preproinsulin and `100%` of mature
-/// proinsulin) into the same top bucket so cleaved signal peptides and disordered overhangs do
-/// not demote experimental structures below full-length AFDB models, while keeping single-domain
-/// fragments (`50..70%`) and short peptides (`< 50%`) strictly below full-core templates.
+/// Placed strictly above [`StructuralAccuracyTier`] so `< 50%` partial fragments never hijack
+/// `>= 50%` full-length structures in `.p3djoin` or construct audits, while grouping all
+/// primary-homology-eligible templates (`>= 50%`, including `1.68 Å` p53 DBD `2XWR_A` at `51%`
+/// and short peptides at `>= 50%`) together so high-resolution crystals beat low-resolution
+/// full-length cryo-EM models, and separating folded subdomains (`>= 15%` and `>= 40 aa`, e.g.,
+/// FUS `6SNJ` `24%` / `131 aa`) strictly above short peptide co-crystals (`4FDD` `3%` / `16 aa`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TemplateCoverageTier {
-    /// `>= 70%` effective coverage (full-length or complete folded/mature core).
-    FoldedCoreComplete = 0,
-    /// `50..70%` effective coverage (substantial domain passing the `50%` 3D surface audit floor).
-    SubstantialDomain = 1,
-    /// `< 50%` effective coverage (short peptide co-crystal or partial fragment).
-    PartialFragment = 2,
+    /// `>= 50%` effective coverage (primary construct-homology eligible templates).
+    PrimaryConstructCover = 0,
+    /// `< 50%` coverage covering a real folded subdomain (`>= 15%` coverage and `>= 40` aligned aa).
+    FoldedSubdomain = 1,
+    /// Short peptide co-crystal or tiny fragment (`< 15%` coverage or `< 40` aligned aa).
+    ShortPeptideOrFragment = 2,
 }
 
+const _: () = assert!(core::mem::size_of::<TemplateCoverageTier>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TemplateCoverageTier>>() == 1);
 
 impl TemplateCoverageTier {
-    /// Classifies an integer coverage percentage (`0..=100`) into its coarse coverage tier.
+    /// Minimum aligned residue count (`40 aa`) required to qualify as a folded subdomain below `50%`.
+    pub const FOLDED_SUBDOMAIN_MIN_AA: u16 = 40;
+    /// Minimum effective coverage percentage (`15%`) required to qualify as a folded subdomain below `50%`.
+    pub const FOLDED_SUBDOMAIN_MIN_PCT: u8 = 15;
+
+    /// Classifies `(aligned_aa, eff_cov_pct)` into its 3-tier coverage equivalence class
+    /// (monotone non-increasing in both `aligned_aa` and `cov_pct`).
+    #[inline]
+    #[must_use]
+    pub const fn from_aligned_and_pct(aligned_aa: u16, cov_pct: u8) -> Self {
+        if cov_pct >= 50 {
+            Self::PrimaryConstructCover
+        } else if cov_pct >= Self::FOLDED_SUBDOMAIN_MIN_PCT
+            && aligned_aa >= Self::FOLDED_SUBDOMAIN_MIN_AA
+        {
+            Self::FoldedSubdomain
+        } else {
+            Self::ShortPeptideOrFragment
+        }
+    }
+}
+
+/// Folded-core completeness tier (`>= 70%` vs `< 70%`) placed strictly below [`StructuralAccuracyTier`]
+/// so within equal structural accuracy tier, complete folded-core structures still beat `50..69%`
+/// single-domain templates (`INV-3D-TEMPLATE-TIER-RANK-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FoldedCoreCompleteTier {
+    /// `>= 70%` effective coverage (complete folded/mature core).
+    FoldedCoreComplete = 0,
+    /// `< 70%` effective coverage.
+    SubCoreCoverage = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<FoldedCoreCompleteTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<FoldedCoreCompleteTier>>() == 1);
+
+impl FoldedCoreCompleteTier {
     #[inline]
     #[must_use]
     pub const fn from_pct(cov_pct: u8) -> Self {
         if cov_pct >= 70 {
             Self::FoldedCoreComplete
-        } else if cov_pct >= 50 {
-            Self::SubstantialDomain
         } else {
-            Self::PartialFragment
+            Self::SubCoreCoverage
         }
     }
 }
 
-/// Experimental vs. predicted structural accuracy tier (`INV-3D-TEMPLATE-TIER-RANK-1`).
-///
-/// Explicitly ranks experimental NMR structures (`resolution == None`, such as `2KQP`) and
-/// `> 2.50 Å` X-ray/Cryo-EM structures in [`Self::OtherExperimental`] ahead of [`Self::Predicted`],
-/// never demoting NMR below AFDB solely because `resolution` is `None`.
+/// 5-level effective structural accuracy tier decoupling atomic geometry quality from experimental
+/// vs. predicted origin (`INV-3D-TEMPLATE-TIER-RANK-1`):
+/// `HighResExperimental (<= 2.50 Å) < MediumResExperimental (2.51..3.20 Å) < HighConfidencePredicted (pLDDT >= 70) < LowResOrNmrExperimental (> 3.20 Å / NMR) < LowConfidencePredicted (pLDDT < 70)`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StructuralAccuracyTier {
-    /// High-resolution experimental X-ray / Cryo-EM (`is_experimental && 0.0 < resolution <= 2.50 Å`).
+    /// High-resolution experimental X-ray / Cryo-EM (`0 < resolution <= 2.50 Å`).
     HighResExperimental = 0,
-    /// Other experimental PDB structures (explicitly including NMR `resolution == None` and `> 2.50 Å` X-ray/EM).
-    OtherExperimental = 1,
-    /// Predicted structural models (AFDB / `AlphaFold`, `ESMFold`, Boltz, Custom).
-    Predicted = 2,
+    /// Medium-resolution experimental X-ray / Cryo-EM (`2.50 < resolution <= 3.20 Å`).
+    MediumResExperimental = 1,
+    /// High-confidence predicted model (AFDB / `AlphaFold` / Boltz / `ESMFold`, `mean_plddt >= 70`).
+    HighConfidencePredicted = 2,
+    /// Low-resolution experimental (`> 3.20 Å`, e.g., `6XRE_M`) or NMR / unannotated (`res == None`, e.g., `1XQ8_A`).
+    LowResOrNmrExperimental = 3,
+    /// Low-confidence or unannotated predicted model (`mean_plddt < 70`).
+    LowConfidencePredicted = 4,
 }
 
+const _: () = assert!(core::mem::size_of::<StructuralAccuracyTier>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<StructuralAccuracyTier>>() == 1);
 
 impl StructuralAccuracyTier {
     /// Maximum experimental resolution (`2.50 Å = 250` hundredths) qualifying for [`Self::HighResExperimental`].
     pub const HIGH_RES_MAX_HUNDREDTHS: u16 = 250;
+    /// Maximum experimental resolution (`3.20 Å = 320` hundredths) qualifying for [`Self::MediumResExperimental`].
+    pub const MEDIUM_RES_MAX_HUNDREDTHS: u16 = 320;
+    /// Minimum predicted `mean_plddt` (`70`) qualifying for [`Self::HighConfidencePredicted`].
+    pub const HIGH_CONF_PLDDT_MIN: u8 = 70;
 
-    /// Classifies experimental/predicted origin and quantized resolution hundredths (`0` = unannotated/NMR)
-    /// into `(StructuralAccuracyTier, resolution_hundredths_key)`.
+    /// Classifies modality, quantized resolution hundredths (`0` = unannotated/NMR), and optional
+    /// predicted `mean_plddt` (`0..=100`) into `(StructuralAccuracyTier, resolution_hundredths_key)`.
     #[inline]
     #[must_use]
-    pub const fn from_experimental_and_hundredths(
+    pub const fn from_modality_quality(
         is_experimental: bool,
         res_hundredths: u16,
+        mean_plddt: Option<u8>,
     ) -> (Self, u16) {
-        if !is_experimental {
-            (Self::Predicted, u16::MAX)
-        } else if res_hundredths > 0 && res_hundredths <= Self::HIGH_RES_MAX_HUNDREDTHS {
-            (Self::HighResExperimental, res_hundredths)
-        } else if res_hundredths > Self::HIGH_RES_MAX_HUNDREDTHS {
-            (Self::OtherExperimental, res_hundredths)
+        if is_experimental {
+            if res_hundredths > 0 && res_hundredths <= Self::HIGH_RES_MAX_HUNDREDTHS {
+                (Self::HighResExperimental, res_hundredths)
+            } else if res_hundredths > Self::HIGH_RES_MAX_HUNDREDTHS
+                && res_hundredths <= Self::MEDIUM_RES_MAX_HUNDREDTHS
+            {
+                (Self::MediumResExperimental, res_hundredths)
+            } else if res_hundredths > Self::MEDIUM_RES_MAX_HUNDREDTHS {
+                (Self::LowResOrNmrExperimental, res_hundredths)
+            } else {
+                (Self::LowResOrNmrExperimental, u16::MAX)
+            }
         } else {
-            (Self::OtherExperimental, u16::MAX)
+            match mean_plddt {
+                Some(p) if p >= Self::HIGH_CONF_PLDDT_MIN && p <= 100 => {
+                    (Self::HighConfidencePredicted, u16::MAX)
+                }
+                _ => (Self::LowConfidencePredicted, u16::MAX),
+            }
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_experimental(self) -> bool {
+        matches!(
+            self,
+            Self::HighResExperimental | Self::MediumResExperimental | Self::LowResOrNmrExperimental
+        )
     }
 }
 
@@ -260,85 +325,37 @@ impl BidirectionalCompleteTier {
     }
 }
 
+/// Returns `not_any_bio_holo` (`false` iff the experimental chain carries at least one non-glycan,
+/// non-inhibitor biological cofactor), used strictly as an exact same-resolution tie-breaker
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`).
 #[inline]
-fn is_nucleoside_cation_support_ligand(code: CofactorCode) -> bool {
-    matches!(
-        code.as_str(),
-        "ATP"
-            | "ADP"
-            | "AMP"
-            | "ANP"
-            | "ACP"
-            | "AGS"
-            | "APC"
-            | "GTP"
-            | "GDP"
-            | "GMP"
-            | "GNP"
-            | "GCP"
-            | "UTP"
-            | "UDP"
-            | "CTP"
-            | "CDP"
-    )
-}
-
-/// Classifies an experimental chain's `PV3DCOF1` ligands into
-/// `(not_physiological_organic_holo, not_any_bio_holo)`.
-///
-/// - `not_physiological_organic_holo == false` when the chain carries a non-glycan, non-inhibitor
-///   physiological cofactor that is not a bare monoatomic cation (e.g., heme, Fe-S cluster,
-///   FAD/FMN/PLP/NAD/CoA/SAM/AKG) or carries a catalytic cation co-bound with a nucleoside
-///   phosphate (`ATP`/`ADP`/`GTP`/`GDP` etc.). Bare monoatomic cations alone never outrank a
-///   better-resolution apo structure, preventing crystallization salt soaks from hijacking apo
-///   proteins.
-/// - `not_any_bio_holo == false` when the chain carries any non-glycan, non-inhibitor biological
-///   cofactor, breaking exact resolution ties (such as apo vs. holo chains of the same PDB entry).
-#[inline]
-fn classify_experimental_holo_priority_iter<I>(is_exp: bool, codes: I) -> (bool, bool)
+fn classify_experimental_not_any_bio_holo_iter<I>(is_exp: bool, codes: I) -> bool
 where
     I: IntoIterator<Item = CofactorCode>,
 {
     if !is_exp {
-        return (true, true);
+        return true;
     }
-    let mut has_any_bio = false;
-    let mut has_non_monoatomic_bio = false;
-    let mut has_catalytic_cation = false;
-    let mut has_nucleoside_support = false;
     for c in codes {
         if c.is_covalent_glycan_monosaccharide() {
             continue;
         }
-        if is_nucleoside_cation_support_ligand(c) {
-            has_nucleoside_support = true;
-        }
-        let Some(cls) = c.classify_cofactor() else {
-            continue;
-        };
-        if cls == CofactorClass::SmallMoleculeLigandOrInhibitor {
-            continue;
-        }
-        has_any_bio = true;
-        if c.is_catalytic_alkaline_earth_cation() {
-            has_catalytic_cation = true;
-        } else if cls != CofactorClass::ReversibleCatalyticSubstrate
-            && !c.is_structural_transition_metal()
-        {
-            has_non_monoatomic_bio = true;
+        if matches!(
+            c.classify_cofactor(),
+            Some(cls) if cls != CofactorClass::SmallMoleculeLigandOrInhibitor
+        ) {
+            return false;
         }
     }
-    let has_physiological_non_salt =
-        has_non_monoatomic_bio || (has_catalytic_cation && has_nucleoside_support);
-    (!has_physiological_non_salt, !has_any_bio)
+    true
 }
 
 #[inline]
-fn classify_experimental_holo_priority(is_exp: bool, codes: &[CofactorCode]) -> (bool, bool) {
+fn classify_experimental_not_any_bio_holo(is_exp: bool, codes: &[CofactorCode]) -> bool {
     if !is_exp || codes.is_empty() {
-        return (true, true);
+        return true;
     }
-    classify_experimental_holo_priority_iter(true, codes.iter().copied())
+    classify_experimental_not_any_bio_holo_iter(true, codes.iter().copied())
 }
 
 /// Explicit policy governing which `PV3DASM2` Biological Assembly 1 partner chains are admitted
@@ -365,12 +382,16 @@ const _: () = assert!(core::mem::size_of::<Option<AssemblyPartnerFilter>>() == 1
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssemblyPartnerSpeciesClass {
-    /// Monomeric, homomeric, same-species heteromer, predicted, or neutral-policy template
-    /// (preferred; sorts before [`Self::CrossSpeciesHeteromer`]).
+    /// Monomeric (`total_chains <= 1`), unannotated, predicted, neutral-policy, or pure homomer
+    /// (`homomer_copies >= total_chains`; preferred ahead of heteromeric complexes).
     #[default]
     SameSpeciesOrMonomer = 0,
-    /// Experimental Biological Assembly 1 contains a cross-species exogenous partner chain.
-    CrossSpeciesHeteromer = 1,
+    /// Biological Assembly 1 heteromer whose partner chains are all same-species (e.g., `9PCQ_B00A`
+    /// Calmodulin+eEF2K, `6XRE_M` p53+Pol II).
+    SameSpeciesHeteromer = 1,
+    /// Experimental Biological Assembly 1 heteromer containing at least one cross-species exogenous
+    /// partner chain (e.g., `7DHI_R` camelid nanobody, `2BTO_T` T7 polymerase).
+    CrossSpeciesHeteromer = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<AssemblyPartnerSpeciesClass>() == 1);
@@ -490,6 +511,36 @@ pub fn chain_has_cross_species_assembly1_partner_in_view(
     false
 }
 
+/// Zero-copy, stack-only pinned-view classifier partitioning experimental Biological Assembly 1
+/// templates into [`AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer`] (monomers, unannotated, or
+/// pure homomers), [`AssemblyPartnerSpeciesClass::SameSpeciesHeteromer`] (same-species heteromers
+/// such as Calmodulin+eEF2K `9PCQ_B00A` or p53+Pol II `6XRE_M`), and
+/// [`AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer`] (heteromers containing a cross-species
+/// exogenous partner such as `7DHI_R` or `2BTO_T`).
+#[must_use]
+pub fn classify_assembly1_partner_species_in_view(
+    p3d_view: &P3dPinnedIndexView<'_>,
+    meta_idx: &pvault_storage::metadata::MetadataIndex,
+    chain_id: P3dChainId,
+    tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> AssemblyPartnerSpeciesClass {
+    let Some(meta) = p3d_view.chain_assembly_meta(chain_id) else {
+        return AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
+    };
+    if !meta.has_assembly1_meta()
+        || !meta.in_assembly1()
+        || meta.assembly1_total_chains <= 1
+        || meta.assembly1_homomer_copies >= meta.assembly1_total_chains
+    {
+        return AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
+    }
+    if chain_has_cross_species_assembly1_partner_in_view(p3d_view, meta_idx, chain_id, tax_reader) {
+        AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer
+    } else {
+        AssemblyPartnerSpeciesClass::SameSpeciesHeteromer
+    }
+}
+
 /// Zero-copy, stack-only predicate returning `true` iff `chain_id` participates in a `PV3DASM2`
 /// Biological Assembly 1 heteromer containing at least one sibling chain from a different canonical
 /// species (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
@@ -547,20 +598,18 @@ impl ExactWtTier {
 ///
 /// Shared as the single source of truth across Phase-A [`TemplateRankKey`], Phase-B
 /// `MonomerNoveltyHitRankKey`, Stage-5 `MonomerNoveltyRank`, and Phase-C
-/// `reconcile_solved_primary_template`, placing the 1-bit exact-WT tier ([`ExactWtTier`])
-/// strictly ahead of `not_physiological_organic_holo` and `assembly_partner_species_class` so
-/// `100%`-WT crystals (`2NWD_X`, `1ERM_A`) always outrank `< 100%` mutants (`1HNL_A`, `1M40_A`),
-/// while among `< 100%` engineered templates `SameSpeciesOrMonomer` (`6KR8_A`) outranks
-/// `CrossSpeciesHeteromer` (`7DHI_R`) ahead of continuous `neg_pct_id_1d`.
+/// `reconcile_solved_primary_template`, placing [`TemplateCoverageTier`] above
+/// [`StructuralAccuracyTier`] (decoupling atomic geometry quality from experimental vs. predicted
+/// origin) and [`ExactWtTier`] ahead of `assembly_partner_species_class`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreSpeciesAuthorityTier {
     pub identity_tier: TemplateIdentityTier,
     pub coverage_tier: TemplateCoverageTier,
-    pub target_completeness_tier: TargetCompletenessTier,
-    pub bidirectional_complete_tier: BidirectionalCompleteTier,
     pub accuracy_tier: StructuralAccuracyTier,
+    pub target_completeness_tier: TargetCompletenessTier,
+    pub folded_core_complete_tier: FoldedCoreCompleteTier,
+    pub bidirectional_complete_tier: BidirectionalCompleteTier,
     pub exact_wt_tier: ExactWtTier,
-    pub not_physiological_organic_holo: bool,
 }
 
 /// Canonical monomer template authority tuple shared identically across Phase A
@@ -586,63 +635,56 @@ pub struct TemplatePostIdentityTieKey {
     pub not_any_bio_holo: bool,
 }
 
-/// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
-/// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
-/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
-/// `INV-CORE-WT-RANK-1`).
-///
-/// Lower keys compare better. `is_predicted` precedes `target_completeness_tier` and
-/// `bidirectional_complete_tier` so experimental structures strictly outrank predicted AFDB models,
-/// the 1-bit exact-WT tier (`is_not_exact_wt = clamped_id < 100`) precedes holo-ligand and
-/// cross-species partner deprioritization so `100%`-WT crystals (`2NWD_X`, `1ERM_A`) always beat
-/// `< 100%` mutants (`1HNL_A`, `1M40_A`), and continuous `neg_pct_id_1d` immediately follows
-/// `assembly_partner_species_class` so among `< 100%` engineered GPCR templates
-/// `SameSpeciesOrMonomer` (`6KR8_A`) beats `CrossSpeciesHeteromer` (`7DHI_R`).
 #[derive(Copy, Clone, Debug)]
 struct TemplateRankAssembleInput {
     is_experimental: bool,
     res_hundredths: u16,
-    not_physiological_organic_holo: bool,
+    mean_plddt: Option<u8>,
     not_any_bio_holo: bool,
     source_rank: u8,
     secondary_quality_key: u16,
     pct_id_1d: u8,
+    aligned_aa: u16,
     effective_cov_pct: u8,
     cov_target_pct: u8,
     neg_tm_milli: u16,
     chain_id: u32,
 }
 
+/// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
+/// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
+/// `INV-CORE-WT-RANK-1`).
+///
+/// Lower keys compare better. Ranks primary coverage eligibility (`TemplateCoverageTier`) followed
+/// immediately by effective atomic geometry quality (`StructuralAccuracyTier`: `<= 2.50 Å` <
+/// `2.51..3.20 Å` < `AFDB pLDDT >= 70` < `> 3.20 Å / NMR` < `AFDB pLDDT < 70`), `TargetCompletenessTier`,
+/// `FoldedCoreCompleteTier` (`>= 70%`), `BidirectionalCompleteTier`, `ExactWtTier`, and 3-tier
+/// `AssemblyPartnerSpeciesClass` (`SameSpeciesOrMonomer < SameSpeciesHeteromer < CrossSpeciesHeteromer`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplateRankKey {
     pub identity_tier: TemplateIdentityTier,
     pub coverage_tier: TemplateCoverageTier,
-    /// `false` (`0`) for experimental PDB/EM/NMR structures; `true` (`1`) for predicted models (`INV-3D-TEMPLATE-TIER-RANK-1`).
-    pub is_predicted: bool,
+    pub accuracy_tier: StructuralAccuracyTier,
     /// Standalone match (`cov_target >= 70%`) ahead of larger fusion/multi-domain hosts (`P0-3a`).
     pub target_completeness_tier: TargetCompletenessTier,
+    /// Complete folded core (`eff_cov >= 70%`) preferred within equal accuracy tier.
+    pub folded_core_complete_tier: FoldedCoreCompleteTier,
     /// Full bidirectional match (`min(eff_cov, cov_target) >= 80%`) ahead of partial fragments (`P1-4`).
     pub bidirectional_complete_tier: BidirectionalCompleteTier,
-    pub accuracy_tier: StructuralAccuracyTier,
     /// 1-bit exact-WT tier (`ExactWt` iff `pct_id_1d == 100`, `NonExact` for `< 100`), placed
-    /// strictly ahead of `not_physiological_organic_holo` and `assembly_partner_species_class` so
-    /// `100%`-WT crystals always beat `< 100%` mutants (`INV-CORE-WT-RANK-1`).
+    /// strictly ahead of `assembly_partner_species_class` so `100%`-WT crystals always beat
+    /// `< 100%` mutants (`INV-CORE-WT-RANK-1`).
     pub exact_wt_tier: ExactWtTier,
-    /// `false` (`0`) for experimental holo structures carrying obligate prosthetic/folding-essential
-    /// non-salt cofactors (heme, Fe-S, FAD/FMN/PLP/GTP, or nucleotide-chelated catalytic cations);
-    /// `true` (`1`) for apo crystals, reversible catalytic substrates (`GSH`/`AKG`), inhibitor-only
-    /// structures, bare monoatomic cations, or AFDB.
-    pub not_physiological_organic_holo: bool,
-    /// `SameSpeciesOrMonomer` (`0`) for monomeric, homomeric, same-species, predicted, or
-    /// neutral-policy templates; `CrossSpeciesHeteromer` (`1`) on single-chain monomer audits when
-    /// Biological Assembly 1 contains a cross-species exogenous partner chain
-    /// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    /// 3-tier Biological Assembly 1 partner-species class on single-chain monomer audits
+    /// (`SameSpeciesOrMonomer < SameSpeciesHeteromer < CrossSpeciesHeteromer`,
+    /// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     pub assembly_partner_species_class: AssemblyPartnerSpeciesClass,
     /// Continuous 1D identity (`Reverse(clamped_id)`) immediately after
     /// `assembly_partner_species_class` and strictly before sub-tier resolution.
     pub neg_pct_id_1d: core::cmp::Reverse<u8>,
-    /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `> 250` or `u16::MAX` for
-    /// NMR/unannotated in `OtherExperimental`; `u16::MAX` in `Predicted`).
+    /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `251..=320` in `MediumResExperimental`;
+    /// `> 320` or `u16::MAX` for NMR/unannotated/predicted).
     pub resolution_hundredths_key: u16,
     /// `false` (`0`) for experimental chains carrying any non-inhibitor biological cofactor,
     /// breaking exact `(neg_pct_id_1d, resolution_hundredths_key)` ties ahead of apo chains.
@@ -664,6 +706,13 @@ pub struct TemplateRankKey {
 }
 
 impl TemplateRankKey {
+    /// Returns `true` iff this template originates from an experimental PDB/EM/NMR structure.
+    #[inline]
+    #[must_use]
+    pub const fn is_experimental(self) -> bool {
+        self.accuracy_tier.is_experimental()
+    }
+
     /// Extracts the canonical 7-tier pre-species structural authority tuple strictly preceding
     /// `assembly_partner_species_class` (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-CORE-WT-RANK-1`).
     #[inline]
@@ -672,11 +721,11 @@ impl TemplateRankKey {
         PreSpeciesAuthorityTier {
             identity_tier: self.identity_tier,
             coverage_tier: self.coverage_tier,
-            target_completeness_tier: self.target_completeness_tier,
-            bidirectional_complete_tier: self.bidirectional_complete_tier,
             accuracy_tier: self.accuracy_tier,
+            target_completeness_tier: self.target_completeness_tier,
+            folded_core_complete_tier: self.folded_core_complete_tier,
+            bidirectional_complete_tier: self.bidirectional_complete_tier,
             exact_wt_tier: self.exact_wt_tier,
-            not_physiological_organic_holo: self.not_physiological_organic_holo,
         }
     }
 
@@ -729,19 +778,22 @@ impl TemplateRankKey {
             clamped_target
         };
         let (accuracy_tier, resolution_hundredths_key) =
-            StructuralAccuracyTier::from_experimental_and_hundredths(
+            StructuralAccuracyTier::from_modality_quality(
                 input.is_experimental,
                 input.res_hundredths,
+                input.mean_plddt,
             );
         Self {
             identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
-            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
-            is_predicted: !input.is_experimental,
-            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
-            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+            coverage_tier: TemplateCoverageTier::from_aligned_and_pct(
+                input.aligned_aa,
+                clamped_cov,
+            ),
             accuracy_tier,
+            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+            folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(clamped_cov),
+            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
-            not_physiological_organic_holo: input.not_physiological_organic_holo,
             assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             resolution_hundredths_key,
@@ -762,6 +814,7 @@ impl TemplateRankKey {
         cid: P3dChainId,
         p3d_view: &P3dPinnedIndexView<'_>,
         pct_id_1d: u8,
+        aligned_aa: u16,
         effective_cov_pct: u8,
         cov_target_pct: u8,
     ) -> Self {
@@ -774,15 +827,16 @@ impl TemplateRankKey {
         } else {
             0
         };
-        let (not_physiological_organic_holo, not_any_bio_holo) = if is_experimental {
-            classify_experimental_holo_priority_iter(
+        let not_any_bio_holo = if is_experimental {
+            classify_experimental_not_any_bio_holo_iter(
                 true,
                 soa.chain_ligand_entries_iter(c_idx).map(|e| e.code),
             )
         } else {
-            (true, true)
+            true
         };
         let q0 = soa.mean_plddt_q(c_idx);
+        let mean_plddt = (!is_experimental && q0 <= 100).then_some(q0);
         let secondary_quality_key = if is_experimental {
             if q0 == 0 { u16::MAX } else { u16::from(q0) }
         } else if q0 <= 100 {
@@ -793,11 +847,12 @@ impl TemplateRankKey {
         Self::assemble(TemplateRankAssembleInput {
             is_experimental,
             res_hundredths,
-            not_physiological_organic_holo,
+            mean_plddt,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
             secondary_quality_key,
             pct_id_1d,
+            aligned_aa,
             effective_cov_pct,
             cov_target_pct,
             neg_tm_milli: u16::MAX,
@@ -836,7 +891,14 @@ impl TemplateRankKey {
             .chain_entry(entry.chain_id)
             .map_or(u32::from(entry.chain_atom_len), |c| u32::from(c.span_len));
         let cov_target_pct = ratio_pct_u8(u32::from(eff_len), chain_span_len);
-        Self::from_p3d_chain_in_view(entry.chain_id, p3d_view, pct_id_1d, cov_pct, cov_target_pct)
+        Self::from_p3d_chain_in_view(
+            entry.chain_id,
+            p3d_view,
+            pct_id_1d,
+            eff_len,
+            cov_pct,
+            cov_target_pct,
+        )
     }
 
     /// Constructs a `TemplateRankKey` for a Stage-5 [`P3dStructuralSearchHitDto`], consulting
@@ -846,6 +908,7 @@ impl TemplateRankKey {
     pub fn from_structural_hit(
         hit: &P3dStructuralSearchHitDto,
         p3d_view: Option<&P3dPinnedIndexView<'_>>,
+        aligned_aa: u16,
         effective_cov_pct: u8,
         cov_target_pct: u8,
     ) -> Self {
@@ -856,8 +919,14 @@ impl TemplateRankKey {
         let clamped_target = cov_target_pct.min(100);
         let neg_tm_milli = quantize_neg_tm_milli(hit.tm_score);
         if let (Some(v), Some(cid)) = (p3d_view, view_cid) {
-            let mut key =
-                Self::from_p3d_chain_in_view(cid, v, clamped_id, clamped_cov, clamped_target);
+            let mut key = Self::from_p3d_chain_in_view(
+                cid,
+                v,
+                clamped_id,
+                aligned_aa,
+                clamped_cov,
+                clamped_target,
+            );
             key.neg_tm_milli = neg_tm_milli;
             return key;
         }
@@ -872,21 +941,24 @@ impl TemplateRankKey {
         } else {
             0
         };
+        let mean_plddt = (!is_experimental)
+            .then_some(hit.mean_plddt)
+            .flatten()
+            .filter(|&p| p <= 100);
         let secondary_quality_key = if is_experimental {
             quantize_mean_bfactor_half(hit.mean_b_factor)
         } else {
-            hit.mean_plddt
-                .filter(|&p| p <= 100)
-                .map_or(u16::MAX, |p| u16::from(100 - p))
+            mean_plddt.map_or(u16::MAX, |p| u16::from(100 - p))
         };
         Self::assemble(TemplateRankAssembleInput {
             is_experimental,
             res_hundredths,
-            not_physiological_organic_holo: true,
+            mean_plddt,
             not_any_bio_holo: true,
             source_rank,
             secondary_quality_key,
             pct_id_1d: clamped_id,
+            aligned_aa,
             effective_cov_pct: clamped_cov,
             cov_target_pct: clamped_target,
             neg_tm_milli,
@@ -895,12 +967,13 @@ impl TemplateRankKey {
     }
 
     /// Constructs a `TemplateRankKey` from an already-loaded [`PrecomputedCluster3d`] and its
-    /// projected construct `(pct_id_1d, effective_cov_pct, cov_target_pct)`.
+    /// projected construct `(pct_id_1d, aligned_aa, effective_cov_pct, cov_target_pct)`.
     #[inline]
     #[must_use]
     pub fn from_precomputed_3d(
         p3d_ctx: &PrecomputedCluster3d,
         pct_id_1d: u8,
+        aligned_aa: u16,
         effective_cov_pct: u8,
         cov_target_pct: u8,
     ) -> Self {
@@ -914,30 +987,30 @@ impl TemplateRankKey {
         } else {
             0
         };
-        let (not_physiological_organic_holo, not_any_bio_holo) =
-            classify_experimental_holo_priority(
-                is_experimental,
-                &p3d_ctx.resolved_3d.bound_cofactors,
-            );
+        let not_any_bio_holo = classify_experimental_not_any_bio_holo(
+            is_experimental,
+            &p3d_ctx.resolved_3d.bound_cofactors,
+        );
+        let mean_plddt = (!is_experimental)
+            .then_some(p3d_ctx.resolved_3d.mean_plddt)
+            .flatten()
+            .filter(|&p| p <= 100);
         let secondary_quality_key = if is_experimental {
             quantize_mean_bfactor_half(p3d_ctx.resolved_3d.mean_b_factor)
         } else {
-            p3d_ctx
-                .resolved_3d
-                .mean_plddt
-                .filter(|&p| p <= 100)
-                .map_or(u16::MAX, |p| u16::from(100 - p))
+            mean_plddt.map_or(u16::MAX, |p| u16::from(100 - p))
         };
         let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
             p3d_ctx.resolved_3d.source;
         Self::assemble(TemplateRankAssembleInput {
             is_experimental,
             res_hundredths,
-            not_physiological_organic_holo,
+            mean_plddt,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
             secondary_quality_key,
             pct_id_1d,
+            aligned_aa,
             effective_cov_pct,
             cov_target_pct,
             neg_tm_milli: u16::MAX,
@@ -946,13 +1019,14 @@ impl TemplateRankKey {
     }
 
     /// Re-projects the identity and coverage fields of an already-built [`TemplateRankKey`] in
-    /// $O(1)$ arithmetic while preserving all per-chain `.p3d` metadata, holo priority, resolution,
+    /// $O(1)$ arithmetic while preserving all per-chain `.p3d` metadata, resolution,
     /// and assembly-partner species classification (`INV-L6-RESOLVE-RANK-4`).
     #[inline]
     #[must_use]
     pub const fn with_coverage_and_identity(
         mut self,
         pct_id_1d: u8,
+        aligned_aa: u16,
         effective_cov_pct: u8,
         cov_target_pct: u8,
     ) -> Self {
@@ -973,8 +1047,9 @@ impl TemplateRankKey {
             clamped_target
         };
         self.identity_tier = TemplateIdentityTier::from_pct_id(clamped_id);
-        self.coverage_tier = TemplateCoverageTier::from_pct(clamped_cov);
+        self.coverage_tier = TemplateCoverageTier::from_aligned_and_pct(aligned_aa, clamped_cov);
         self.target_completeness_tier = TargetCompletenessTier::from_pct(clamped_target);
+        self.folded_core_complete_tier = FoldedCoreCompleteTier::from_pct(clamped_cov);
         self.bidirectional_complete_tier = BidirectionalCompleteTier::from_min_pct(min_bidir);
         self.exact_wt_tier = ExactWtTier::from_pct_id(clamped_id);
         self.neg_min_bidir_cov_pct = core::cmp::Reverse(min_bidir);
@@ -983,7 +1058,7 @@ impl TemplateRankKey {
         self
     }
 
-    /// Applies an optional monomer cross-species assembly preference using a caller-pinned
+    /// Applies an optional monomer assembly-partner preference using a caller-pinned
     /// [`P3dPinnedIndexView`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-L6-RESOLVE-RANK-4`).
     #[inline]
     #[must_use]
@@ -994,16 +1069,14 @@ impl TemplateRankKey {
         policy: TemplateRankingPolicy<'_>,
     ) -> Self {
         if policy.monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
-            && !self.is_predicted
-            && chain_has_cross_species_assembly1_partner_in_view(
+            && self.is_experimental()
+        {
+            self.assembly_partner_species_class = classify_assembly1_partner_species_in_view(
                 p3d_view,
                 policy.p3d_reader.metadata(),
                 cid,
                 policy.tax_reader,
-            )
-        {
-            self.assembly_partner_species_class =
-                AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+            );
         }
         self
     }
@@ -1023,7 +1096,7 @@ impl TemplateRankKey {
         }
     }
 
-    /// Applies an optional monomer cross-species assembly preference (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    /// Applies an optional monomer assembly-partner preference (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     ///
     /// Deterministic per-chain property: applying it identically to both branch-and-bound lower-bound
     /// keys and exact keys preserves `lb_key <= exact_key`.
@@ -1031,7 +1104,7 @@ impl TemplateRankKey {
     #[must_use]
     pub fn with_ranking_policy(self, cid: P3dChainId, policy: TemplateRankingPolicy<'_>) -> Self {
         if policy.monomer_pref != MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
-            || self.is_predicted
+            || !self.is_experimental()
         {
             return self;
         }
@@ -1085,7 +1158,7 @@ impl AfdbDisorderRankKey {
         let neg_mean_plddt = if mean_p <= 100 { 100 - mean_p } else { 255 };
         Self {
             not_afdb_source: !src.is_afdb(),
-            coverage_tier: TemplateCoverageTier::from_pct(cov_pct),
+            coverage_tier: TemplateCoverageTier::from_aligned_and_pct(span_len, cov_pct),
             span_len_diff: span_len.abs_diff(construct_len),
             neg_mean_plddt,
             chain_id: cid.get(),
@@ -1565,18 +1638,12 @@ struct JoinResolutionCtx<'a> {
     explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
 }
 
-/// Exact 8-field lexicographic prefix strictly preceding `not_physiological_organic_holo` in
+/// Exact lexicographic prefix matching `(u8::from(!covers_pairs), PreSpeciesAuthorityTier)` in
 /// `(u8::from(!covers_pairs), TemplateRankKey)` (`INV-L6-RESOLVE-RANK-4`).
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct JoinEntryPreCofactorPrefix {
     not_covers_pairs: u8,
-    identity_tier: TemplateIdentityTier,
-    coverage_tier: TemplateCoverageTier,
-    is_predicted: bool,
-    target_completeness_tier: TargetCompletenessTier,
-    bidirectional_complete_tier: BidirectionalCompleteTier,
-    accuracy_tier: StructuralAccuracyTier,
-    exact_wt_tier: ExactWtTier,
+    pre_species: PreSpeciesAuthorityTier,
 }
 
 #[derive(Copy, Clone)]
@@ -1593,7 +1660,7 @@ impl JoinEntryRankCtx<'_> {
     fn entry_coverage_and_prefix(
         self,
         entry: P3dJoinEntry,
-    ) -> (JoinEntryPreCofactorPrefix, u8, u8, u8) {
+    ) -> (JoinEntryPreCofactorPrefix, u8, u16, u8, u8) {
         let covers_pairs = join_entry_covers_contact_pairs(
             self.p3d_view,
             entry,
@@ -1630,31 +1697,37 @@ impl JoinEntryRankCtx<'_> {
         } else {
             0
         };
+        let q0 = soa.mean_plddt_q(c_idx);
+        let mean_plddt = (!is_exp && q0 <= 100).then_some(q0);
         let (accuracy_tier, _) =
-            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
+            StructuralAccuracyTier::from_modality_quality(is_exp, res_h, mean_plddt);
         let clamped_cov = cov_pct.min(100);
         let clamped_target = cov_target_pct.min(100);
         let min_bidir = clamped_cov.min(clamped_target);
         let prefix = JoinEntryPreCofactorPrefix {
             not_covers_pairs: u8::from(!covers_pairs),
-            identity_tier: TemplateIdentityTier::from_pct_id(pct_id_1d),
-            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
-            is_predicted: !is_exp,
-            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
-            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
-            accuracy_tier,
-            exact_wt_tier: ExactWtTier::from_pct_id(pct_id_1d),
+            pre_species: PreSpeciesAuthorityTier {
+                identity_tier: TemplateIdentityTier::from_pct_id(pct_id_1d),
+                coverage_tier: TemplateCoverageTier::from_aligned_and_pct(eff_len, clamped_cov),
+                accuracy_tier,
+                target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+                folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(clamped_cov),
+                bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+                exact_wt_tier: ExactWtTier::from_pct_id(pct_id_1d),
+            },
         };
-        (prefix, pct_id_1d, clamped_cov, clamped_target)
+        (prefix, pct_id_1d, eff_len, clamped_cov, clamped_target)
     }
 
     #[inline]
     pub(super) fn full_rank_key(self, entry: P3dJoinEntry) -> (u8, TemplateRankKey) {
-        let (prefix, pct_id_1d, cov_pct, cov_target_pct) = self.entry_coverage_and_prefix(entry);
+        let (prefix, pct_id_1d, eff_len, cov_pct, cov_target_pct) =
+            self.entry_coverage_and_prefix(entry);
         let key = TemplateRankKey::from_p3d_chain_in_view(
             entry.chain_id,
             self.p3d_view,
             pct_id_1d,
+            eff_len,
             cov_pct,
             cov_target_pct,
         );
@@ -1667,7 +1740,7 @@ impl JoinEntryRankCtx<'_> {
     pub(super) fn select_best_index(self, run_entries: &[P3dJoinEntry]) -> usize {
         let mut best: Option<(JoinEntryPreCofactorPrefix, TemplateRankKey, usize)> = None;
         for (idx, &entry) in run_entries.iter().enumerate() {
-            let (prefix, pct_id_1d, cov_pct, cov_target_pct) =
+            let (prefix, pct_id_1d, eff_len, cov_pct, cov_target_pct) =
                 self.entry_coverage_and_prefix(entry);
             if best.is_some_and(|(bp, _, _)| prefix > bp) {
                 continue;
@@ -1676,6 +1749,7 @@ impl JoinEntryRankCtx<'_> {
                 entry.chain_id,
                 self.p3d_view,
                 pct_id_1d,
+                eff_len,
                 cov_pct,
                 cov_target_pct,
             );

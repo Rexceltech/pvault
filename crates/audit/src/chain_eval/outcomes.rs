@@ -1085,6 +1085,46 @@ pub(crate) enum UnmodeledSecretedCysGuard {
 const _: () = assert!(core::mem::size_of::<UnmodeledSecretedCysGuard>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<UnmodeledSecretedCysGuard>>() == 1);
 
+/// Closed 1-byte per-domain sidechain resolution trust classification for the Pillar D
+/// `> 3.50 Å` low-resolution sidechain guard (`INV-W3-5`, Pintilie et al. 2020 *Nat. Methods*
+/// 17:328–334).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SidechainResolutionTrust {
+    /// All admitted 3D domains have trusted sidechain resolution (`<= 3.50 Å` experimental, NMR,
+    /// or predicted).
+    #[default]
+    AllTrusted = 1,
+    /// Composite multi-domain chain mixing trusted domain(s) with at least one `> 3.50 Å`
+    /// experimental domain.
+    PartiallyLowResGuarded = 2,
+    /// All admitted 3D domain(s) are `> 3.50 Å` experimental templates.
+    AllLowResGuarded = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<SidechainResolutionTrust>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SidechainResolutionTrust>>() == 1);
+
+impl SidechainResolutionTrust {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_domain_counts(trusted: u16, low_res_guarded: u16) -> Self {
+        if low_res_guarded == 0 {
+            Self::AllTrusted
+        } else if trusted == 0 {
+            Self::AllLowResGuarded
+        } else {
+            Self::PartiallyLowResGuarded
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_guarded_low_res_domain(self) -> bool {
+        matches!(self, Self::PartiallyLowResGuarded | Self::AllLowResGuarded)
+    }
+}
+
 /// Cohesive borrowed input context for [`SurfaceCysEval::from_surface_audit_with_context`].
 #[derive(Copy, Clone)]
 pub(crate) struct SurfaceCysEvalContext<'a> {
@@ -1093,10 +1133,13 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) interchain_disulfide_coverage: InterchainDisulfideCoverage,
     pub(crate) expressed_residues: &'a [Residue],
     pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
+    pub(crate) sidechain_resolution_trust: SidechainResolutionTrust,
+    pub(crate) abstained_low_res_free_cys_count: u16,
+    pub(crate) guarded_low_res_max_a_x100: Option<core::num::NonZeroU16>,
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
-/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
+/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-W3-5`).
 #[derive(Clone, Debug, Default)]
 pub(crate) enum SurfaceCysEval {
     #[default]
@@ -1110,6 +1153,9 @@ pub(crate) enum SurfaceCysEval {
         interchain_disulfide_cys_count: u16,
         metal_coordinated_cys_count: u16,
         buried_free_cys_count: u16,
+        abstained_low_res_free_cys_count: u16,
+        sidechain_resolution_trust: SidechainResolutionTrust,
+        guarded_low_res_max_a_x100: Option<core::num::NonZeroU16>,
         disulfide_in_cytosolic_actionable: bool,
         interchain_disulfide_coverage: InterchainDisulfideCoverage,
     },
@@ -1307,6 +1353,9 @@ impl SurfaceCysEval {
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
             buried_free_cys_count: s.buried_free_cysteines_count,
+            abstained_low_res_free_cys_count: ctx.abstained_low_res_free_cys_count,
+            sidechain_resolution_trust: ctx.sidechain_resolution_trust,
+            guarded_low_res_max_a_x100: ctx.guarded_low_res_max_a_x100,
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
         }
@@ -1745,6 +1794,7 @@ impl SurfaceCysEval {
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count,
             buried_free_cys_count,
+            abstained_low_res_free_cys_count,
             ..
         } = self
         else {
@@ -1756,7 +1806,8 @@ impl SurfaceCysEval {
             .saturating_add(usize::from(*metal_coordinated_cys_count));
         let accounted_3d_cys = bonded_3d_cys
             .saturating_add(usize::from(*exposed_free_cys_total_count))
-            .saturating_add(usize::from(*buried_free_cys_count));
+            .saturating_add(usize::from(*buried_free_cys_count))
+            .saturating_add(usize::from(*abstained_low_res_free_cys_count));
         let post_sp_total = usize::from(post_sp_cys_count);
         let unmodeled_cys = post_sp_total.saturating_sub(accounted_3d_cys);
         let unpaired_or_unmodeled_cys = post_sp_total.saturating_sub(bonded_3d_cys);

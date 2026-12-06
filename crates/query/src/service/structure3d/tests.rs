@@ -557,12 +557,18 @@ fn rank_test_hit(spec: TestHitSpec<'_>) -> super::TemplateRankKey {
         lddt: None,
         fold_similarity_class: "same_fold".to_owned(),
     };
-    super::TemplateRankKey::from_structural_hit(&hit, None, spec.cov, hit.cov_target)
+    super::TemplateRankKey::from_structural_hit(
+        &hit,
+        None,
+        u16::from(spec.cov),
+        spec.cov,
+        hit.cov_target,
+    )
 }
 
 #[test]
-fn template_rank_key_coarse_tiers_and_nmr_priority() {
-    use super::{StructuralAccuracyTier, TemplateCoverageTier, TemplateIdentityTier};
+fn template_rank_key_coarse_tiers_and_accuracy_priority() {
+    use super::{FoldedCoreCompleteTier, TemplateCoverageTier, TemplateIdentityTier};
 
     for (pct, tier) in [
         (100, TemplateIdentityTier::IdenticalOrPointMutant),
@@ -575,67 +581,50 @@ fn template_rank_key_coarse_tiers_and_nmr_priority() {
     ] {
         assert_eq!(TemplateIdentityTier::from_pct_id(pct), tier);
     }
-    for (cov, tier) in [
-        (100, TemplateCoverageTier::FoldedCoreComplete),
-        (70, TemplateCoverageTier::FoldedCoreComplete),
-        (69, TemplateCoverageTier::SubstantialDomain),
-        (50, TemplateCoverageTier::SubstantialDomain),
-        (49, TemplateCoverageTier::PartialFragment),
+    for (aa, cov, tier) in [
+        (200, 100, TemplateCoverageTier::PrimaryConstructCover),
+        (199, 51, TemplateCoverageTier::PrimaryConstructCover),
+        (30, 50, TemplateCoverageTier::PrimaryConstructCover),
+        (131, 24, TemplateCoverageTier::FoldedSubdomain),
+        (40, 15, TemplateCoverageTier::FoldedSubdomain),
+        (39, 24, TemplateCoverageTier::ShortPeptideOrFragment),
+        (16, 3, TemplateCoverageTier::ShortPeptideOrFragment),
     ] {
-        assert_eq!(TemplateCoverageTier::from_pct(cov), tier);
+        assert_eq!(TemplateCoverageTier::from_aligned_and_pct(aa, cov), tier);
     }
+    assert_eq!(
+        FoldedCoreCompleteTier::from_pct(70),
+        FoldedCoreCompleteTier::FoldedCoreComplete
+    );
+    assert_eq!(
+        FoldedCoreCompleteTier::from_pct(69),
+        FoldedCoreCompleteTier::SubCoreCoverage
+    );
+}
 
-    let k_x18 = rank_test_hit(TestHitSpec {
-        cid: 1,
-        src: "pdb100",
-        pct_id: 100,
-        cov: 90,
-        res: Some(1.80),
-        b_fac: Some(20.0),
-        plddt: None,
-        tm: 0.90,
-    });
-    let k_x18_mut99 = k_x18.with_coverage_and_identity(99, 90, 90);
-    let k_x24 = rank_test_hit(TestHitSpec {
-        cid: 2,
-        src: "pdb100",
-        pct_id: 100,
-        cov: 95,
-        res: Some(2.40),
-        b_fac: Some(18.0),
-        plddt: None,
-        tm: 0.95,
-    });
-    let k_x30 = rank_test_hit(TestHitSpec {
-        cid: 3,
-        src: "pdb100",
-        pct_id: 100,
-        cov: 95,
-        res: Some(3.00),
-        b_fac: Some(40.0),
-        plddt: None,
-        tm: 0.92,
-    });
-    let k_nmr = rank_test_hit(TestHitSpec {
-        cid: 4,
-        src: "pdb100",
-        pct_id: 99,
-        cov: 78,
-        res: None,
-        b_fac: None,
-        plddt: None,
-        tm: 0.85,
-    });
-    let k_afdb = rank_test_hit(TestHitSpec {
-        cid: 5,
-        src: "afdb_swissprot",
-        pct_id: 100,
-        cov: 100,
-        res: None,
-        b_fac: None,
-        plddt: Some(95),
-        tm: 0.99,
-    });
+#[test]
+fn template_rank_key_five_level_accuracy_tier_ordering() {
+    use super::StructuralAccuracyTier;
+    let mk = |cid, src, cov, res, plddt| {
+        rank_test_hit(TestHitSpec {
+            cid,
+            src,
+            pct_id: 100,
+            cov,
+            res,
+            b_fac: res.map(|_| 25.0),
+            plddt,
+            tm: 0.90,
+        })
+    };
+    let k_x18 = mk(1, "pdb100", 90, Some(1.80), None);
+    let k_x18_mut99 = k_x18.with_coverage_and_identity(99, 90, 90, 90);
+    let k_x24 = mk(2, "pdb100", 95, Some(2.40), None);
+    let k_x30 = mk(3, "pdb100", 95, Some(3.00), None);
+    let k_afdb_hi = mk(5, "afdb_swissprot", 100, None, Some(95));
+    let k_nmr = mk(4, "pdb100", 100, None, None);
+    let k_em46 = mk(6, "pdb100", 79, Some(4.60), None);
+    let k_afdb_lo = mk(7, "afdb_swissprot", 100, None, Some(55));
 
     assert_eq!(
         k_x18.accuracy_tier,
@@ -647,19 +636,32 @@ fn template_rank_key_coarse_tiers_and_nmr_priority() {
     );
     assert_eq!(
         k_x30.accuracy_tier,
-        StructuralAccuracyTier::OtherExperimental
+        StructuralAccuracyTier::MediumResExperimental
+    );
+    assert_eq!(
+        k_afdb_hi.accuracy_tier,
+        StructuralAccuracyTier::HighConfidencePredicted
     );
     assert_eq!(
         k_nmr.accuracy_tier,
-        StructuralAccuracyTier::OtherExperimental
+        StructuralAccuracyTier::LowResOrNmrExperimental
     );
-    assert_eq!(k_afdb.accuracy_tier, StructuralAccuracyTier::Predicted);
+    assert_eq!(
+        k_em46.accuracy_tier,
+        StructuralAccuracyTier::LowResOrNmrExperimental
+    );
+    assert_eq!(
+        k_afdb_lo.accuracy_tier,
+        StructuralAccuracyTier::LowConfidencePredicted
+    );
     assert!(
         k_x18 < k_x24
             && k_x24 < k_x18_mut99
             && k_x18_mut99 < k_x30
-            && k_x30 < k_nmr
-            && k_nmr < k_afdb
+            && k_x30 < k_afdb_hi
+            && k_afdb_hi < k_nmr
+            && k_nmr < k_afdb_lo
+            && k_afdb_hi < k_em46
     );
 }
 
@@ -727,8 +729,8 @@ fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
         "MonomerAuthorityTier must agree with TemplateRankKey across Phase A/B/C/Stage-5"
     );
     assert!(
-        k_6kr8.with_coverage_and_identity(100, 100, 100) <= k_6kr8
-            && k_7dhi.with_coverage_and_identity(100, 100, 100) <= k_7dhi,
+        k_6kr8.with_coverage_and_identity(100, 100, 100, 100) <= k_6kr8
+            && k_7dhi.with_coverage_and_identity(100, 100, 100, 100) <= k_7dhi,
         "lb_key (pct_id = 100) <= exact_key branch-and-bound soundness must hold"
     );
 }
@@ -770,7 +772,10 @@ fn template_rank_key_modality_pure_quality_and_degenerate_resolutions() {
             plddt: None,
             tm: 0.90,
         });
-        assert_eq!(k.accuracy_tier, StructuralAccuracyTier::OtherExperimental);
+        assert_eq!(
+            k.accuracy_tier,
+            StructuralAccuracyTier::LowResOrNmrExperimental
+        );
         assert_eq!(k.resolution_hundredths_key, u16::MAX);
     }
 }
@@ -876,7 +881,7 @@ fn write_tiered_ensemble_p3d(
 }
 
 #[test]
-fn resolve_sequence_ensemble_3d_prefers_high_res_mutant_and_nmr_proinsulin_over_afdb() {
+fn resolve_sequence_ensemble_3d_prefers_high_res_mutant_and_high_conf_afdb_over_nmr() {
     let dir = tempfile::tempdir().unwrap();
     let base110: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
         .iter()
@@ -901,20 +906,118 @@ fn resolve_sequence_ensemble_3d_prefers_high_res_mutant_and_nmr_proinsulin_over_
         StructureVaultReader::open_path(&p3d_path).unwrap(),
     ));
 
+    // High-resolution experimental crystal (<= 2.50 Å) strictly beats HighConfidencePredicted AFDB.
     let ens0 = svc
         .resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &seqs[0])
         .unwrap();
     assert_eq!(ens0.primary_accession.as_deref(), Some("1XRY_A"));
 
+    // HighConfidencePredicted AFDB (pLDDT >= 70) strictly beats NMR (res == None) per Pillar A.
     let ens1 = svc
         .resolve_sequence_ensemble_3d(SeqId::new(1).unwrap(), &seqs[1])
         .unwrap();
-    assert_eq!(ens1.primary_accession.as_deref(), Some("2KQP_A"));
+    assert_eq!(ens1.primary_accession.as_deref(), Some("AF-P90002-F1"));
 
+    // 50%-coverage high-resolution experimental crystal (PrimaryConstructCover + HighResExperimental,
+    // analogous to p53 1.68 Å DBD at 51% coverage) strictly beats HighConfidencePredicted AFDB.
     let ens2 = svc
         .resolve_sequence_ensemble_3d(SeqId::new(2).unwrap(), &seqs[2])
         .unwrap();
-    assert_eq!(ens2.primary_accession.as_deref(), Some("AF-P90003-F1"));
+    assert_eq!(ens2.primary_accession.as_deref(), Some("3DOM_A"));
+}
+
+#[test]
+fn resolve_sequence_ensemble_3d_by_seq_hash_prefers_high_conf_afdb_over_low_res_cryoem_and_nmr() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .take(120)
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let p3d_path = dir.path().join("by_seq_hash_accuracy.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir.path());
+    pw.add_chain(make_synthetic_p3d_chain(
+        "6XRE_M",
+        "P90100",
+        &seq,
+        StructureSource::WwPdb,
+        Some(4.60),
+        20,
+    ))
+    .unwrap();
+    pw.add_chain(make_synthetic_p3d_chain(
+        "1XQ8_A",
+        "P90100",
+        &seq,
+        StructureSource::WwPdb,
+        None,
+        0,
+    ))
+    .unwrap();
+    pw.add_chain(make_synthetic_p3d_chain(
+        "AF-P90100-F1",
+        "P90100",
+        &seq,
+        StructureSource::AfdbSwissProt,
+        None,
+        78,
+    ))
+    .unwrap();
+    pw.finish(&p3d_path).unwrap();
+
+    let reader = StructureVaultReader::open_path(&p3d_path).unwrap();
+    let seq_hash = pvault_core::types::SeqHash64::compute(&seq);
+    let resolved = reader
+        .resolve_and_load_matching_chain(pvault_storage::p3d::ChainLookupQuery {
+            seq_hash,
+            accession: Some("P90100"),
+            target_residues: &seq,
+        })
+        .unwrap()
+        .expect("exact-sequence hit must resolve");
+    assert_eq!(
+        resolved.accession.as_str(),
+        "AF-P90100-F1",
+        "HighConfidencePredicted AFDB (pLDDT >= 70) must strictly beat 4.6 Å cryo-EM and NMR on BySeqHash"
+    );
+
+    // Adding a <= 3.20 Å experimental crystal must beat AFDB on the same exact sequence.
+    let p3d_with_xray = dir.path().join("by_seq_hash_with_xray.p3d");
+    let mut pw2 = StructureVaultWriter::new().with_spool_dir(dir.path());
+    pw2.add_chain(make_synthetic_p3d_chain(
+        "AF-P90100-F1",
+        "P90100",
+        &seq,
+        StructureSource::AfdbSwissProt,
+        None,
+        92,
+    ))
+    .unwrap();
+    pw2.add_chain(make_synthetic_p3d_chain(
+        "2OCJ_A",
+        "P90100",
+        &seq,
+        StructureSource::WwPdb,
+        Some(2.80),
+        30,
+    ))
+    .unwrap();
+    pw2.finish(&p3d_with_xray).unwrap();
+    let reader2 = StructureVaultReader::open_path(&p3d_with_xray).unwrap();
+    let resolved2 = reader2
+        .resolve_and_load_matching_chain(pvault_storage::p3d::ChainLookupQuery {
+            seq_hash,
+            accession: Some("P90100"),
+            target_residues: &seq,
+        })
+        .unwrap()
+        .expect("exact-sequence hit with crystal must resolve");
+    assert_eq!(
+        resolved2.accession.as_str(),
+        "2OCJ_A",
+        "MediumResExperimental (<= 3.20 Å) crystal must strictly beat HighConfidencePredicted AFDB on BySeqHash"
+    );
 }
 
 fn make_holo_rank_test_ctx(
@@ -969,7 +1072,7 @@ fn make_holo_rank_test_ctx(
 }
 
 #[test]
-fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_metal_ties() {
+fn template_rank_key_decouples_cofactor_from_geometry_and_breaks_same_res_ties() {
     let apo_18 = make_holo_rank_test_ctx(1, 1.8, &[]);
     let hem_20 = make_holo_rank_test_ctx(2, 2.0, &[b"HEM".as_slice()]);
     let adp_mg_21 = make_holo_rank_test_ctx(3, 2.1, &[b"ADP".as_slice(), b"MG".as_slice()]);
@@ -979,34 +1082,32 @@ fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_meta
     let gsh_20 = make_holo_rank_test_ctx(7, 2.0, &[b"GSH".as_slice()]);
     let gsh_18 = make_holo_rank_test_ctx(8, 1.8, &[b"GSH".as_slice()]);
 
-    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95, 100);
-    let k_hem_20 = super::TemplateRankKey::from_precomputed_3d(&hem_20, 100, 95, 100);
-    let k_adp_mg_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 95, 100);
-    let k_bare_mg_20 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_20, 100, 95, 100);
-    let k_bare_mg_18 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_18, 100, 95, 100);
-    let k_inhib_20 = super::TemplateRankKey::from_precomputed_3d(&inhibitor_20, 100, 95, 100);
-    let k_gsh_20 = super::TemplateRankKey::from_precomputed_3d(&gsh_20, 100, 95, 100);
-    let k_gsh_18 = super::TemplateRankKey::from_precomputed_3d(&gsh_18, 100, 95, 100);
+    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 190, 95, 100);
+    let k_hem_20 = super::TemplateRankKey::from_precomputed_3d(&hem_20, 100, 190, 95, 100);
+    let k_adp_mg_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 190, 95, 100);
+    let k_bare_mg_20 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_20, 100, 190, 95, 100);
+    let k_bare_mg_18 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_18, 100, 190, 95, 100);
+    let k_inhib_20 = super::TemplateRankKey::from_precomputed_3d(&inhibitor_20, 100, 190, 95, 100);
+    let k_gsh_20 = super::TemplateRankKey::from_precomputed_3d(&gsh_20, 100, 190, 95, 100);
+    let k_gsh_18 = super::TemplateRankKey::from_precomputed_3d(&gsh_18, 100, 190, 95, 100);
 
+    // Wave 3 Pillar A: not_physiological_organic_holo removed — higher-resolution apo crystal
+    // strictly beats lower-resolution HEM or ADP+MG co-crystals (preventing HSA 1N5U / Calmodulin 9PCQ hijack).
     assert!(
-        k_hem_20 < k_apo_18,
-        "High-res WT obligate prosthetic HEM holo (2.0 A) must beat WT apo (1.8 A)"
+        k_apo_18 < k_hem_20,
+        "Higher-res WT apo (1.8 A) must strictly beat lower-res HEM co-crystal (2.0 A)"
     );
     assert!(
-        k_adp_mg_21 < k_apo_18,
-        "High-res WT nucleotide-chelated ADP+MG holo (2.1 A) must beat WT apo (1.8 A)"
+        k_apo_18 < k_adp_mg_21,
+        "Higher-res WT apo (1.8 A) must strictly beat lower-res ADP+MG co-crystal (2.1 A)"
     );
     assert!(
-        k_gsh_20.not_physiological_organic_holo && !k_gsh_20.not_any_bio_holo,
-        "ReversibleCatalyticSubstrate GSH must NOT set has_non_monoatomic_bio (only same-res bio tie-breaker)"
-    );
-    assert!(
-        k_apo_18 < k_gsh_20,
-        "ReversibleCatalyticSubstrate GSH (2.0 A) must NOT outrank better-resolution WT apo (1.8 A)"
+        !k_gsh_20.not_any_bio_holo && k_apo_18 < k_gsh_20,
+        "Lower-res GSH (2.0 A) must NOT outrank better-resolution WT apo (1.8 A)"
     );
     assert!(
         k_gsh_18 < k_apo_18,
-        "ReversibleCatalyticSubstrate GSH (1.8 A) still breaks exact same-resolution ties ahead of apo"
+        "Biological cofactor GSH (1.8 A) still breaks exact same-resolution ties ahead of apo"
     );
     assert!(
         k_apo_18 < k_bare_mg_20,
@@ -1023,7 +1124,7 @@ fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_meta
 }
 
 #[test]
-fn issue_1_3_template_rank_key_wt_beats_fru_tre_mutant_and_preserves_holo() {
+fn issue_1_3_template_rank_key_wt_beats_fru_tre_mutant_and_preserves_resolution_order() {
     let apo_18 = make_holo_rank_test_ctx(1, 1.8, &[]);
     let akg_20 = make_holo_rank_test_ctx(2, 2.0, &[b"AKG".as_slice()]);
     let adp_mg_21 = make_holo_rank_test_ctx(3, 2.1, &[b"ADP".as_slice(), b"MG".as_slice()]);
@@ -1052,49 +1153,39 @@ fn issue_1_3_template_rank_key_wt_beats_fru_tre_mutant_and_preserves_holo() {
     let wt_2nwd_104 = make_holo_rank_test_ctx(13, 1.04, &[]);
     let mut_1hnl_180 = make_holo_rank_test_ctx(14, 1.80, &[b"GSH".as_slice()]);
 
-    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95, 100);
-    let k_4ywp_145 = super::TemplateRankKey::from_precomputed_3d(&mutant_4ywp_145, 97, 98, 98);
-    let k_4ywp_110 = super::TemplateRankKey::from_precomputed_3d(&mutant_4ywp_110, 97, 98, 98);
-    let k_tre_110 = super::TemplateRankKey::from_precomputed_3d(&mutant_tre_110, 97, 98, 98);
-    let k_2fou_099 = super::TemplateRankKey::from_precomputed_3d(&wt_2fou_099, 100, 100, 100);
-    let k_2fou_180 = super::TemplateRankKey::from_precomputed_3d(&wt_2fou_180, 100, 100, 100);
-    let k_akg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 97, 98, 98);
-    let k_adp_mg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 97, 98, 98);
-    let k_hem_mut_97 = super::TemplateRankKey::from_precomputed_3d(&holo_hem_20, 97, 98, 98);
-    let k_hem_wt_20 = super::TemplateRankKey::from_precomputed_3d(&holo_hem_20, 100, 95, 100);
-    let k_adp_mg_wt_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 95, 100);
-    let k_2nwd_wt_104 = super::TemplateRankKey::from_precomputed_3d(&wt_2nwd_104, 100, 100, 100);
-    let k_1hnl_mut_99 = super::TemplateRankKey::from_precomputed_3d(&mut_1hnl_180, 99, 100, 100);
+    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 190, 95, 100);
+    let k_4ywp_145 = super::TemplateRankKey::from_precomputed_3d(&mutant_4ywp_145, 97, 196, 98, 98);
+    let k_4ywp_110 = super::TemplateRankKey::from_precomputed_3d(&mutant_4ywp_110, 97, 196, 98, 98);
+    let k_tre_110 = super::TemplateRankKey::from_precomputed_3d(&mutant_tre_110, 97, 196, 98, 98);
+    let k_2fou_099 = super::TemplateRankKey::from_precomputed_3d(&wt_2fou_099, 100, 200, 100, 100);
+    let k_2fou_180 = super::TemplateRankKey::from_precomputed_3d(&wt_2fou_180, 100, 200, 100, 100);
+    let k_akg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 97, 196, 98, 98);
+    let k_adp_mg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 97, 196, 98, 98);
+    let k_hem_mut_97 = super::TemplateRankKey::from_precomputed_3d(&holo_hem_20, 97, 196, 98, 98);
+    let k_2nwd_wt_104 =
+        super::TemplateRankKey::from_precomputed_3d(&wt_2nwd_104, 100, 200, 100, 100);
+    let k_1hnl_mut_99 =
+        super::TemplateRankKey::from_precomputed_3d(&mut_1hnl_180, 99, 200, 100, 100);
 
-    assert!(k_4ywp_145.not_physiological_organic_holo);
-    assert!(k_tre_110.not_physiological_organic_holo);
-    assert!(k_2fou_099.not_physiological_organic_holo);
-    assert!(k_1hnl_mut_99.not_physiological_organic_holo);
     assert!(
         k_2nwd_wt_104 < k_1hnl_mut_99,
-        "Bug 1.1: 100%-WT 2NWD_X (1.04 A, apo) must strictly beat 99% C77A mutant 1HNL_A (1.80 A, GSH)"
+        "100%-WT 2NWD_X (1.04 A, apo) must strictly beat 99% C77A mutant 1HNL_A (1.80 A, GSH)"
     );
     assert!(
         k_2fou_099 < k_4ywp_145,
-        "100%-WT 2FOU_A (0.99 A, B22+CU+ZN) must beat 97%-mutant 4YWP_A (1.45 A, FRU+GLC+ZN)"
+        "100%-WT 2FOU_A (0.99 A) must beat 97%-mutant 4YWP_A (1.45 A)"
     );
     assert!(
         k_2fou_180 < k_4ywp_110,
-        "100%-WT 2FOU_A (1.80 A, B22+CU+ZN) must beat higher-res 97%-mutant 4YWP_A (1.10 A, FRU+GLC+ZN)"
+        "100%-WT 2FOU_A (1.80 A) must beat higher-res 97%-mutant 4YWP_A (1.10 A)"
     );
     assert!(
         k_2fou_180 < k_tre_110,
-        "100%-WT 2FOU_A (1.80 A) must beat higher-res 97%-mutant carrying cryoprotectant TRE (1.10 A)"
+        "100%-WT 2FOU_A (1.80 A) must beat higher-res 97%-mutant carrying cryoprotectant TRE"
     );
-    // INV-CORE-WT-RANK-1: 100%-WT apo strictly beats < 100% mutant holo crystals, while within
-    // equal 100%-WT identity genuine prosthetic/nucleotide-chelated holo crystals still beat apo.
     assert!(
         k_apo_18 < k_akg_mut_97 && k_apo_18 < k_adp_mg_mut_97 && k_apo_18 < k_hem_mut_97,
         "100%-WT apo must strictly outrank 97% mutant crystals regardless of bound ligands"
-    );
-    assert!(
-        k_hem_wt_20 < k_apo_18 && k_adp_mg_wt_21 < k_apo_18,
-        "Within 100%-WT, genuine prosthetic HEM and nucleotide-chelated ADP+MG holo must beat apo"
     );
 }
 
@@ -1650,7 +1741,13 @@ fn pass1_template_rank_key_bidirectional_completeness_tiers() {
     use crate::service::structure3d::TemplateRankKey;
 
     let rank = |s: Pass1HitSpec<'_>| {
-        TemplateRankKey::from_structural_hit(&make_pass1_rank_hit(&s), None, s.cov_q, s.cov_t)
+        TemplateRankKey::from_structural_hit(
+            &make_pass1_rank_hit(&s),
+            None,
+            s.span_len,
+            s.cov_q,
+            s.cov_t,
+        )
     };
     let k_3fi5 = rank(Pass1HitSpec {
         cid: 1,
@@ -1722,7 +1819,8 @@ fn pass1_template_rank_key_bidirectional_completeness_tiers() {
         span_len: 98,
         tm: 0.95,
     });
-    assert!(k_1xq8 < k_9ic7);
+    // Under Wave 3 Pillar A: 1.9 A HighResExperimental (9IC7_n) beats NMR (1XQ8_A) in accuracy_tier!
+    assert!(k_9ic7 < k_1xq8);
 }
 
 #[test]
@@ -1735,11 +1833,14 @@ fn pass1_template_rank_key_branch_and_bound_lb_soundness() {
         (164, 400, 160, 98, 0.85),
         (250, 1200, 240, 100, 0.91),
         (140, 98, 95, 94, 0.77),
+        (526, 131, 125, 100, 0.90),
     ] {
+        let opt_aligned = u16::try_from(construct_len.min(span_len)).expect("u16");
         let opt_cov_q =
             u8::try_from(((construct_len.min(span_len) * 100) / construct_len).min(100))
                 .expect("pct");
         let opt_cov_t = optimistic_target_cov_pct(span_len, construct_len);
+        let exact_aligned = u16::try_from(aligned_pairs).expect("u16");
         let exact_cov_q =
             u8::try_from(((aligned_pairs * 100) / construct_len).min(100)).expect("pct");
         let exact_cov_t = u8::try_from(((aligned_pairs * 100) / span_len).min(100)).expect("pct");
@@ -1756,10 +1857,117 @@ fn pass1_template_rank_key_branch_and_bound_lb_soundness() {
         });
         let mut lb_hit = hit.clone();
         lb_hit.pct_id_1d = 100;
-        let lb_key = TemplateRankKey::from_structural_hit(&lb_hit, None, opt_cov_q, opt_cov_t);
-        let exact_key = TemplateRankKey::from_structural_hit(&hit, None, exact_cov_q, exact_cov_t);
+        let lb_key =
+            TemplateRankKey::from_structural_hit(&lb_hit, None, opt_aligned, opt_cov_q, opt_cov_t);
+        let exact_key = TemplateRankKey::from_structural_hit(
+            &hit,
+            None,
+            exact_aligned,
+            exact_cov_q,
+            exact_cov_t,
+        );
         assert!(lb_key <= exact_key);
     }
+}
+
+#[test]
+fn wave3_pillar_a_template_rank_key_p53_fus_and_same_species_heteromer() {
+    use super::{AssemblyPartnerSpeciesClass, TemplateCoverageTier, TemplateRankKey};
+
+    // 1. p53 (P04637, 393 aa): 1.68 A X-ray DBD (2XWR_A, 199 aa = 51% cov) beats 4.6 A cryo-EM 6XRE_M (79%) and AFDB (pLDDT=75).
+    let k_2xwr = TemplateRankKey::from_structural_hit(
+        &make_pass1_rank_hit(&Pass1HitSpec {
+            cid: 101,
+            acc: "2XWR_A",
+            src: StructureSource::WwPdb,
+            res: Some(1.68),
+            pct_id_1d: 100,
+            cov_q: 51,
+            cov_t: 100,
+            span_len: 199,
+            tm: 0.90,
+        }),
+        None,
+        199,
+        51,
+        100,
+    );
+    let k_6xre = TemplateRankKey::from_structural_hit(
+        &make_pass1_rank_hit(&Pass1HitSpec {
+            cid: 102,
+            acc: "6XRE_M",
+            src: StructureSource::WwPdb,
+            res: Some(4.60),
+            pct_id_1d: 100,
+            cov_q: 79,
+            cov_t: 100,
+            span_len: 310,
+            tm: 0.92,
+        }),
+        None,
+        310,
+        79,
+        100,
+    );
+    assert!(
+        k_2xwr < k_6xre,
+        "1.68 A p53 DBD (51%) must beat 4.6 A cryo-EM 6XRE_M (79%)"
+    );
+
+    // 2. FUS (P35637, 526 aa): folded domain 6SNJ (24% / 131 aa) beats 3% peptide 4FDD (16 aa),
+    //    while 100% AFDB (pLDDT >= 70) beats both < 50% fragments in PrimaryConstructCover!
+    let k_6snj = TemplateRankKey::from_structural_hit(
+        &make_pass1_rank_hit(&Pass1HitSpec {
+            cid: 103,
+            acc: "6SNJ_A",
+            src: StructureSource::WwPdb,
+            res: Some(2.0),
+            pct_id_1d: 100,
+            cov_q: 24,
+            cov_t: 100,
+            span_len: 131,
+            tm: 0.85,
+        }),
+        None,
+        131,
+        24,
+        100,
+    );
+    let k_4fdd = TemplateRankKey::from_structural_hit(
+        &make_pass1_rank_hit(&Pass1HitSpec {
+            cid: 104,
+            acc: "4FDD_B",
+            src: StructureSource::WwPdb,
+            res: Some(1.6),
+            pct_id_1d: 100,
+            cov_q: 3,
+            cov_t: 100,
+            span_len: 16,
+            tm: 0.60,
+        }),
+        None,
+        16,
+        3,
+        100,
+    );
+    assert_eq!(k_6snj.coverage_tier, TemplateCoverageTier::FoldedSubdomain);
+    assert_eq!(
+        k_4fdd.coverage_tier,
+        TemplateCoverageTier::ShortPeptideOrFragment
+    );
+    assert!(
+        k_6snj < k_4fdd,
+        "FUS 24% folded domain 6SNJ must beat 3% peptide 4FDD"
+    );
+
+    // 3. 3-tier AssemblyPartnerSpeciesClass: Standalone monomer (1EXR_A) < SameSpeciesHeteromer (9PCQ_B00A) < CrossSpeciesHeteromer (7DHI_R).
+    let mut k_mono = k_2xwr;
+    k_mono.assembly_partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
+    let mut k_same_het = k_2xwr;
+    k_same_het.assembly_partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesHeteromer;
+    let mut k_cross_het = k_2xwr;
+    k_cross_het.assembly_partner_species_class = AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+    assert!(k_mono < k_same_het && k_same_het < k_cross_het);
 }
 
 fn mk_test_asm1_op(
@@ -2230,7 +2438,7 @@ fn ki11a_monomer_template_rank_key_policy() {
     let neut_pol =
         TemplateRankingPolicy::new(&reader, Some(&tax), MonomerAssemblyPreference::Neutral);
     let key = |cid, pct_id, cov, pol| {
-        TemplateRankKey::from_p3d_chain_in_view(cid, &view, pct_id, cov, cov)
+        TemplateRankKey::from_p3d_chain_in_view(cid, &view, pct_id, 100, cov, cov)
             .with_ranking_policy(cid, pol)
     };
     assert!(key(cid_mono, 100, 100, mono_pol) < key(cid_cross, 100, 100, mono_pol));
@@ -2238,6 +2446,7 @@ fn ki11a_monomer_template_rank_key_policy() {
     assert!(key(cid_cross, 100, 100, mono_pol) < key(cid_low, 100, 100, mono_pol));
     assert!(key(cid_same, 100, 100, mono_pol) < key(cid_cross, 100, 100, mono_pol));
     assert!(key(cid_strain, 100, 100, mono_pol) < key(cid_cross, 100, 100, mono_pol));
+    assert!(key(cid_mono, 100, 100, mono_pol) < key(cid_same, 100, 100, mono_pol));
     for cid in [cid_cross, cid_mono, cid_low, cid_same, cid_strain] {
         for pol in [mono_pol, neut_pol] {
             assert!(key(cid, 100, 100, pol) <= key(cid, 96, 92, pol));
@@ -2356,26 +2565,28 @@ fn pinned_view_ranking_and_with_coverage_and_identity_exact_parity() {
             ),
             "pinned-view cross-species check must match reader wrapper for {acc}"
         );
-        let base = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, 88, 72, 65)
+        let base = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, 88, 72, 72, 65)
             .with_ranking_policy_in_view(cid, &p3d_view, policy);
-        let legacy = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, 88, 72, 65)
+        let legacy = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, 88, 72, 72, 65)
             .with_ranking_policy(cid, policy);
         assert_eq!(base, legacy);
 
-        for &(pct_id, cov, cov_t) in &[
-            (0u8, 0u8, 0u8),
-            (40, 50, 69),
-            (70, 79, 70),
-            (85, 80, 80),
-            (95, 100, 100),
-            (255, 255, 255),
+        for &(pct_id, aa, cov, cov_t) in &[
+            (0u8, 0u16, 0u8, 0u8),
+            (40, 20, 20, 69),
+            (40, 50, 24, 69),
+            (70, 80, 79, 70),
+            (85, 80, 80, 80),
+            (95, 100, 100, 100),
+            (255, 255, 255, 255),
         ] {
-            let derived = base.with_coverage_and_identity(pct_id, cov, cov_t);
-            let fresh = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, pct_id, cov, cov_t)
-                .with_ranking_policy_in_view(cid, &p3d_view, policy);
+            let derived = base.with_coverage_and_identity(pct_id, aa, cov, cov_t);
+            let fresh =
+                TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, pct_id, aa, cov, cov_t)
+                    .with_ranking_policy_in_view(cid, &p3d_view, policy);
             assert_eq!(
                 derived, fresh,
-                "with_coverage_and_identity must match fresh key for ({pct_id}, {cov}, {cov_t})"
+                "with_coverage_and_identity must match fresh key for ({pct_id}, {aa}, {cov}, {cov_t})"
             );
         }
     }

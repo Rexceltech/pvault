@@ -989,11 +989,10 @@ fn p3d_v4_biomt_homodimer_crystal_monomer_and_native_homooligomer_info() {
     };
     let rep_het_m = run_mono("4HET_A", 2, 4);
     let het_diags = rep_het_m.all_diagnostics();
-    assert!(
-        find_code(&het_diags, AuditIssueCode::PdbNativeHomooligomerInfo)
-            .expect("het info")
-            .message
-            .contains("2 copies of this subunit within a 4-chain assembly")
+    assert_no_code(
+        &het_diags,
+        AuditIssueCode::PdbNativeHomooligomerInfo,
+        "heteromer-only Assembly 1 (copies < total_chains) must not emit standalone homooligomer info",
     );
     assert_no_code(
         &run_mono("1MON_A", 1, 1).all_diagnostics(),

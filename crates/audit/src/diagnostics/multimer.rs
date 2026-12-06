@@ -468,12 +468,19 @@ fn emit_monomer_assembly_outcome(outcome: &MonomerAssemblyOutcome, sink: &mut Di
             template_label,
             copies,
             total_chains,
+            consensus_pdbs,
         } => {
             let (message, remediation) = if total_chains == copies {
                 let noun = format_homomer_stoichiometry_noun(*copies);
+                let provenance = match consensus_pdbs {
+                    Some((k, n)) => format!(
+                        "{k}/{n} standalone experimental PDB entries report a homo-oligomer"
+                    ),
+                    None => "single-structure PDB Assembly 1 metadata — native solution stoichiometry may differ".to_owned(),
+                };
                 (
                     format!(
-                        "Template metadata: crystallographic PDB Assembly 1 for {template_label} lists a {noun} ({copies} identical copies; single-structure PDB Assembly 1 metadata — native solution stoichiometry may differ). Monomer audit leaves oligomerization interfaces unmasked."
+                        "Template metadata: crystallographic PDB Assembly 1 for {template_label} lists a {noun} ({copies} identical copies; {provenance}). Monomer audit leaves oligomerization interfaces unmasked."
                     ),
                     format!(
                         "If your target assembles as a homo-oligomer in solution, audit it as a multi-chain complex (e.g., {copies} copies per PDB Assembly 1 or verified native stoichiometry) to enable 3D interface masking (quaternary_interface_mask)."

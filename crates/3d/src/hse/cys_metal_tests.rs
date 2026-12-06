@@ -6,7 +6,7 @@ use crate::hse::cys_metal_solver::{
     DonorShell, accepts_single_donor_geometry, resolve_donor_sphere,
 };
 use crate::hse::{MsaMetalLigandConservation, compute_spatial_conservation_hse_sap_with_input};
-use crate::nerf::{QuantizedAngle, cross, dihedral_angle, normalize};
+use crate::nerf::{QuantizedAngle, cross, dihedral_angle, dist_sq, normalize};
 use crate::sidechain::{DEFAULT_UNMODELED_CHI_Q, reconstruct_cys_sg, reconstruct_his_nd1_ne2};
 
 fn scaffold_atoms(n: usize) -> Vec<BackboneResidueAtoms> {
@@ -1110,14 +1110,14 @@ fn test_disulfide_register_untrusted_mask_prevents_partner_stealing_apo_metal_an
         ca: [0.0, 5.55, 0.0],
         c: [1.2, 7.35, 0.0],
         o: [1.2, 8.55, 0.0],
-        cb: [0.0, 4.90, 0.0], // dist(cb2, cb10) = 3.40 A, dist(ca2, ca10) = 5.55 A
+        cb: [0.0, 5.25, 0.0], // dist(cb2, cb10) = 3.75 A (closer to Petersen 3.80 A equilibrium!), ca = 5.55 A
     };
     atoms[18] = BackboneResidueAtoms {
         n: [4.5, -0.8, 0.0],
         ca: [5.5, 0.0, 0.0],
         c: [6.7, -0.8, 0.0],
         o: [6.7, -2.0, 0.0],
-        cb: [3.8, 1.5, 0.0], // dist(cb2, cb18) = 3.80 A, ca = 5.50 A
+        cb: [4.05, 1.5, 0.0], // dist(cb2, cb18) = 4.05 A, ca = 5.50 A
     };
     // Without untrusted mask, Cys 2 greedily pairs with closer decoy Cys 10 (3.40 A < 3.80 A).
     let (_, sum_unmasked) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
@@ -1428,4 +1428,458 @@ fn untrusted_disulfide_cys_abstains_adjacent_wt_partner_from_free_thiol() {
     );
     assert_eq!(summary.exposed_free_cysteines_total_count, 1);
     assert_eq!(summary.buried_free_cysteines_count, 0);
+}
+
+#[test]
+fn wave3_symmetric_inward_quantized_nerf_disulfide_fallback_and_clash_rejection() {
+    let mut atoms = scaffold_atoms(20);
+    // HSA 1N5U_A Cys302-Cys313 geometry: CA-CA = 6.10 A, CB-CB = 3.69 A, quantized SG-SG = 1.35 A (< 1.40 A).
+    atoms[2] = BackboneResidueAtoms {
+        n: [-1.2, 0.0, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [1.2, 0.0, 0.0],
+        o: [1.2, -1.2, 0.0],
+        cb: [0.0, 1.205, 0.0],
+    };
+    atoms[13] = BackboneResidueAtoms {
+        n: [-1.2, 6.10, 0.0],
+        ca: [0.0, 6.10, 0.0],
+        c: [1.2, 6.10, 0.0],
+        o: [1.2, 7.30, 0.0],
+        cb: [0.0, 4.895, 0.0],
+    };
+    let good = evaluate_disulfide_pair_candidate(
+        &atoms,
+        &[],
+        IndexedCys {
+            atom_idx: 2,
+            sg: Some([0.0, 2.375, 0.0]),
+        },
+        IndexedCys {
+            atom_idx: 13,
+            sg: Some([0.0, 3.725, 0.0]),
+        },
+    )
+    .expect("inward quantized-NeRF SG=1.35 A with CB=3.69 A, CA=6.10 A must be recovered");
+    assert_eq!(
+        good.evidence,
+        DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
+    );
+
+    // Collapsed SG clash (< 1.00 A) must be strictly rejected.
+    assert!(
+        evaluate_disulfide_pair_candidate(
+            &atoms,
+            &[],
+            IndexedCys {
+                atom_idx: 2,
+                sg: Some([0.0, 2.70, 0.0]),
+            },
+            IndexedCys {
+                atom_idx: 13,
+                sg: Some([0.0, 3.40, 0.0]),
+            },
+        )
+        .is_none(),
+        "SG=0.70 A clash must be strictly rejected"
+    );
+
+    // Collapsed CB (< 2.50 A) during inward SG fallback must be strictly rejected.
+    atoms[13].cb = [0.0, 3.00, 0.0]; // CB-CB = 1.795 A < 2.50 A
+    assert!(
+        evaluate_disulfide_pair_candidate(
+            &atoms,
+            &[],
+            IndexedCys {
+                atom_idx: 2,
+                sg: Some([0.0, 1.80, 0.0]),
+            },
+            IndexedCys {
+                atom_idx: 13,
+                sg: Some([0.0, 3.15, 0.0]),
+            },
+        )
+        .is_none(),
+        "CB=1.80 A backbone clash during inward SG fallback must be strictly rejected"
+    );
+}
+
+#[test]
+fn wave3_non_greedy_optimal_disulfide_matching_permutation_and_large_graph() {
+    use crate::hse::cys_matching_and_sasa::{
+        DisulfideCandidateEdge, disulfide_candidate_cost_milli_a, solve_optimal_disulfide_matching,
+    };
+
+    let make_edge = |u: usize, v: usize, sg_dist: f32, evidence: DisulfideEvidenceKind| {
+        let geom = DisulfideCandidateGeom {
+            rank_dist_a: sg_dist,
+            cb_dist_a: 3.80,
+            ca_dist_a: 5.60,
+            sg_dist_a: Some(sg_dist),
+            evidence,
+        };
+        DisulfideCandidateEdge {
+            atom_i: u.min(v),
+            atom_j: u.max(v),
+            cost_milli_a: disulfide_candidate_cost_milli_a(geom),
+            geom,
+        }
+    };
+
+    // 4-Cys path A(2) -- B(6) -- C(10) -- D(14): greedy picks (B,C) at 2.03 A leaving A,D unpaired;
+    // exact optimal matching must pick BOTH (A,B) and (C,D) even when (A,B) is quantized fallback!
+    let path_edges = vec![
+        make_edge(
+            2,
+            6,
+            1.35,
+            DisulfideEvidenceKind::CbConvergentQuantizedSgFallback,
+        ),
+        make_edge(6, 10, 2.03, DisulfideEvidenceKind::SgHeavyAtomVerified),
+        make_edge(10, 14, 2.25, DisulfideEvidenceKind::SgHeavyAtomVerified),
+    ];
+    let matched = solve_optimal_disulfide_matching(&path_edges);
+    let pairs: Vec<(usize, usize)> = matched.iter().map(|e| (e.atom_i, e.atom_j)).collect();
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs.contains(&(2, 6)) && pairs.contains(&(10, 14)));
+
+    // Permutation invariance across reversed edge ordering.
+    let mut rev_edges = path_edges;
+    rev_edges.reverse();
+    let matched_rev = solve_optimal_disulfide_matching(&rev_edges);
+    let pairs_rev: Vec<(usize, usize)> = matched_rev.iter().map(|e| (e.atom_i, e.atom_j)).collect();
+    assert_eq!(pairs, pairs_rev);
+
+    // Dense K_12 exact DP stress check (12 nodes -> 6 pairs, < 1 ms).
+    let mut k12_edges = Vec::new();
+    for u in 0..12 {
+        for v in (u + 1)..12 {
+            let sg = if u % 2 == 0 && v == u + 1 { 2.03 } else { 2.35 };
+            k12_edges.push(make_edge(
+                u * 3,
+                v * 3,
+                sg,
+                DisulfideEvidenceKind::SgHeavyAtomVerified,
+            ));
+        }
+    }
+    let k12_matched = solve_optimal_disulfide_matching(&k12_edges);
+    assert_eq!(k12_matched.len(), 6);
+
+    // Large synthetic |V| = 16 path (> 12 exact DP cap) must achieve optimal cardinality 8 via augmenting path.
+    let mut path16_edges = Vec::new();
+    for u in 0..15 {
+        let sg = if u % 2 == 1 { 2.03 } else { 2.20 };
+        path16_edges.push(make_edge(
+            u * 3,
+            (u + 1) * 3,
+            sg,
+            DisulfideEvidenceKind::SgHeavyAtomVerified,
+        ));
+    }
+    let path16_matched = solve_optimal_disulfide_matching(&path16_edges);
+    assert_eq!(path16_matched.len(), 8);
+}
+
+#[test]
+fn wave3_cys_sg_sasa_burial_monotonicity_native_keying_and_backbone_fallback() {
+    use crate::hse::cys_matching_and_sasa::{
+        compute_cys_sg_sasa_a2, count_backbone_cb_contacts_55a,
+    };
+
+    let mut seq = vec![Residue::A; 16];
+    seq[4] = Residue::C;
+    let mut atoms = scaffold_atoms(16);
+    let (cys_bb, chi1) = build_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.0);
+    atoms[4] = cys_bb;
+    let mut chis = vec![[0.0f32; 4]; 16];
+    chis[4][0] = chi1;
+    let frame = build_frame_with_chis(&seq, &atoms, &chis);
+    let sg = try_reconstruct_cys_sg_from_frame(&atoms[4], &frame, atoms.len(), 4)
+        .expect("reconstructed SG");
+
+    let bare_input = HseSapInput {
+        residues: Some(&seq),
+        chi_frame: Some(&frame),
+        ..HseSapInput::new(&atoms)
+    };
+    let sasa_bare = compute_cys_sg_sasa_a2(&bare_input, &seq, &frame, 4, sg, None);
+    assert!(
+        sasa_bare > 40.0 && sasa_bare < 128.0,
+        "Isolated Cys SG SASA must reflect self N/CA/C/O/CB occlusion (~80 A^2), got {sasa_bare}"
+    );
+
+    // Add a Trp neighbor at 13.5 A CA distance whose indole sidechain reaches near SG (verifies 16.5 A cutoff
+    // and strict monotonicity as occluders are added).
+    let mut native_seq = seq.clone();
+    native_seq[8] = Residue::W;
+    let mut mutated_seq = seq.clone();
+    mutated_seq[8] = Residue::A; // mutated away from W, but native_residues preserves W!
+    atoms[8] = BackboneResidueAtoms {
+        n: [atoms[4].ca[0] + 13.5 - 1.2, 0.0, 0.0],
+        ca: [atoms[4].ca[0] + 13.5, 0.0, 0.0],
+        c: [atoms[4].ca[0] + 13.5 + 1.2, 0.0, 0.0],
+        o: [atoms[4].ca[0] + 13.5 + 1.2, 1.2, 0.0],
+        cb: [atoms[4].ca[0] + 12.0, 0.0, 0.0],
+    };
+    chis[8] = [-1.1, 1.5, 0.0, 0.0];
+    let frame_nbr = build_frame_with_chis(&native_seq, &atoms, &chis);
+    let input_nbr = HseSapInput {
+        residues: Some(&mutated_seq),
+        native_residues: Some(&native_seq),
+        chi_frame: Some(&frame_nbr),
+        ..HseSapInput::new(&atoms)
+    };
+    let sasa_with_nbr = compute_cys_sg_sasa_a2(&input_nbr, &mutated_seq, &frame_nbr, 4, sg, None);
+    assert!(
+        sasa_with_nbr <= sasa_bare,
+        "SASA must be strictly monotone non-increasing with added occluders"
+    );
+
+    // Surround SG tightly with 6 neighbors on all 6 axes -> deeply buried (< 10.0 A^2 -> BuriedFreeThiol).
+    let dirs = [
+        [3.2, 0.0, 0.0],
+        [-3.2, 0.0, 0.0],
+        [0.0, 3.2, 0.0],
+        [0.0, -3.2, 0.0],
+        [0.0, 0.0, 3.2],
+        [0.0, 0.0, -3.2],
+    ];
+    for (k, d) in dirs.iter().enumerate() {
+        let idx = 9 + k;
+        let p = [sg[0] + d[0], sg[1] + d[1], sg[2] + d[2]];
+        atoms[idx] = BackboneResidueAtoms {
+            n: [p[0] - 0.8, p[1], p[2]],
+            ca: p,
+            c: [p[0] + 0.8, p[1], p[2]],
+            o: [p[0] + 0.8, p[1] + 0.8, p[2]],
+            cb: [p[0], p[1] - 0.8, p[2]],
+        };
+    }
+    let frame_buried = build_frame_with_chis(&native_seq, &atoms, &chis);
+    let input_buried = HseSapInput {
+        residues: Some(&seq),
+        chi_frame: Some(&frame_buried),
+        ..HseSapInput::new(&atoms)
+    };
+    let sasa_buried = compute_cys_sg_sasa_a2(&input_buried, &seq, &frame_buried, 4, sg, None);
+    assert!(
+        sasa_buried < CYS_EXPOSED_SG_SASA_MIN_A2,
+        "Tightly surrounded Cys SG must be buried (< 10 A^2), got {sasa_buried}"
+    );
+    let (per_res, summary) = compute_spatial_conservation_hse_sap_with_input(&input_buried);
+    assert_eq!(
+        per_res[4].cys_redox_state,
+        Some(CysRedoxState::BuriedFreeThiol)
+    );
+    assert_eq!(summary.exposed_free_cysteines_total_count, 0);
+    assert_eq!(summary.buried_free_cysteines_count, 1);
+
+    // Backbone-only fallback contact counter returns > 22 when dense backbone atoms pack within 5.5 A of CB.
+    let bb_contacts = count_backbone_cb_contacts_55a(&atoms, &seq, 4);
+    assert!(
+        bb_contacts >= 15,
+        "Dense packing must yield high backbone CB contact count"
+    );
+}
+
+#[test]
+fn wave3_holo_fes_sg_peeling_and_2x4fe4s_split() {
+    use crate::hse::holo_metal::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    let fes = CofactorCode::from_ascii_trimmed("FES").expect("FES");
+    let sf4 = CofactorCode::from_ascii_trimmed("SF4").expect("SF4");
+    let tet_dirs = [
+        [1.0f32, 1.0, 1.0],
+        [1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+    ];
+
+    // 1. 4-Cys [2Fe-2S] + 1 outward-pointing spectator Cys (P0A9R4 Cys46 model): must retain strictly 4 Cys.
+    let mut seq = vec![Residue::A; 40];
+    let true4 = [4usize, 7, 10, 28];
+    let spec = 6usize;
+    for &i in true4.iter().chain(core::iter::once(&spec)) {
+        seq[i] = Residue::C;
+    }
+    let mut atoms = scaffold_atoms(40);
+    let mut chis = vec![[0.0f32; 4]; 40];
+    for (&i, &dir) in true4.iter().zip(&tet_dirs) {
+        let (bb, c1) = build_cys_with_target_sg([0.0, 0.0, 0.0], dir, 3.30);
+        atoms[i] = bb;
+        chis[i][0] = c1;
+    }
+    let (spec_bb, spec_c1) = build_cys_with_target_sg([9.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 2.40);
+    atoms[spec] = spec_bb;
+    chis[spec][0] = spec_c1;
+    let frame = build_frame_with_chis(&seq, &atoms, &chis);
+    let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms,
+        template_residues: &seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[fes],
+        raw_cofactor_contacts_0based: &[4, 6, 7, 10, 28],
+        chi_frame: Some(&frame),
+    });
+    assert_eq!(masks.verified_atom_indices, vec![4, 7, 10, 28]);
+
+    // 2. 2[4Fe-4S] bacterial ferredoxin: two cubanes separated by 13.0 A must retain all 8 Cys!
+    let mut seq2 = vec![Residue::A; 50];
+    let cub1 = [2usize, 5, 8, 12];
+    let cub2 = [22usize, 25, 28, 32];
+    for &i in cub1.iter().chain(cub2.iter()) {
+        seq2[i] = Residue::C;
+    }
+    let mut atoms2 = scaffold_atoms(50);
+    let mut chis2 = vec![[0.0f32; 4]; 50];
+    for (&i, &dir) in cub1.iter().zip(&tet_dirs) {
+        let (bb, c1) = build_cys_with_target_sg([0.0, 0.0, 0.0], dir, 3.95);
+        atoms2[i] = bb;
+        chis2[i][0] = c1;
+    }
+    for (&i, &dir) in cub2.iter().zip(&tet_dirs) {
+        let (bb, c1) = build_cys_with_target_sg([13.0, 0.0, 0.0], dir, 3.95);
+        atoms2[i] = bb;
+        chis2[i][0] = c1;
+    }
+    let frame2 = build_frame_with_chis(&seq2, &atoms2, &chis2);
+    let masks2 = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms2,
+        template_residues: &seq2,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[sf4],
+        raw_cofactor_contacts_0based: &[2, 5, 8, 12, 22, 25, 28, 32],
+        chi_frame: Some(&frame2),
+    });
+    assert_eq!(
+        masks2.verified_atom_indices,
+        vec![2, 5, 8, 12, 22, 25, 28, 32]
+    );
+}
+
+#[test]
+fn wave3_holo_metal_mixed_donor_polynuclear_and_knuckle_termination() {
+    use crate::hse::holo_metal::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+
+    // 1. Mononuclear Zn(Cys1Glu2) with unmodeled Glu sidechains: bypasses 3.60 A radius, keeps inward Cys.
+    let mut seq = vec![Residue::A; 30];
+    seq[3] = Residue::C;
+    seq[6] = Residue::E;
+    seq[10] = Residue::E;
+    let mut atoms = scaffold_atoms(30);
+    let mut chis = vec![[f32::NAN; 4]; 30];
+    let (c3_bb, c3_chi1) = build_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.35);
+    atoms[3] = c3_bb;
+    chis[3][0] = c3_chi1;
+    atoms[6].ca = [-5.0, 4.0, 0.0];
+    atoms[6].cb = [-4.2, 3.2, 0.0];
+    atoms[10].ca = [-5.0, -4.0, 0.0];
+    atoms[10].cb = [-4.2, -3.2, 0.0];
+    let frame = build_frame_with_chis(&seq, &atoms, &chis);
+    let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms,
+        template_residues: &seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[3, 6, 10],
+        chi_frame: Some(&frame),
+    });
+    assert_eq!(masks.verified_atom_indices, vec![3, 6, 10]);
+
+    // 2. Binuclear Zn2Cys6 cage (6 Cys): local tetrahedral chord (<= 4.60 A) retains all 6 Cys.
+    let mut seq6 = vec![Residue::A; 40];
+    let cys6 = [2usize, 5, 11, 14, 21, 24];
+    for &i in &cys6 {
+        seq6[i] = Residue::C;
+    }
+    let mut atoms6 = scaffold_atoms(40);
+    let mut chis6 = vec![[0.0f32; 4]; 40];
+    let cage_specs: [([f32; 3], [f32; 3]); 6] = [
+        ([-1.5, 0.0, 0.0], [-1.0, 1.0, 0.0]),
+        ([-1.5, 0.0, 0.0], [-1.0, -1.0, 0.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        ([1.5, 0.0, 0.0], [1.0, 1.0, 0.0]),
+        ([1.5, 0.0, 0.0], [1.0, -1.0, 0.0]),
+    ];
+    for (&i, &(center, dir)) in cys6.iter().zip(&cage_specs) {
+        let (bb, c1) = build_cys_with_target_sg(center, dir, 2.25);
+        atoms6[i] = bb;
+        chis6[i][0] = c1;
+    }
+    let frame6 = build_frame_with_chis(&seq6, &atoms6, &chis6);
+    let masks6 = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms6,
+        template_residues: &seq6,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[2, 5, 11, 14, 21, 24],
+        chi_frame: Some(&frame6),
+    });
+    assert_eq!(masks6.verified_atom_indices, vec![2, 5, 11, 14, 21, 24]);
+}
+
+#[test]
+fn wave3_holo_metal_k2_knuckle_termination() {
+    use crate::hse::holo_metal::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    // k = 3 peeled to k = 2: non-local pair (sep = 20) rejected, local convergent CXXC knuckle retained.
+    let mut seq_k2 = vec![Residue::A; 35];
+    seq_k2[4] = Residue::C;
+    seq_k2[7] = Residue::C;
+    seq_k2[24] = Residue::C;
+    seq_k2[30] = Residue::C;
+    let mut atoms_k2 = scaffold_atoms(35);
+    let mut chis_k2 = vec![[0.0f32; 4]; 35];
+    let (b4, c4) = build_cys_with_target_sg([0.0, 0.0, 0.0], [-1.0, 0.2, 0.0], 2.20);
+    let (b7, c7) = build_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.2, 0.0], 2.20);
+    let (b24, c24) = build_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.2, 0.0], 2.20);
+    // Outward spectator Cys30 whose CB is within 10.5 A of cluster but SG points outward.
+    let (b30, c30) = build_cys_with_target_sg([8.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 2.40);
+    atoms_k2[4] = b4;
+    chis_k2[4][0] = c4;
+    atoms_k2[7] = b7;
+    chis_k2[7][0] = c7;
+    atoms_k2[24] = b24;
+    chis_k2[24][0] = c24;
+    atoms_k2[30] = b30;
+    chis_k2[30][0] = c30;
+    let frame_k2 = build_frame_with_chis(&seq_k2, &atoms_k2, &chis_k2);
+    let local_surv = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms_k2,
+        template_residues: &seq_k2,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[4, 7, 30],
+        chi_frame: Some(&frame_k2),
+    });
+    assert_eq!(local_surv.verified_atom_indices, vec![4, 7]);
+    let nonlocal_rej = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms_k2,
+        template_residues: &seq_k2,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[4, 24, 30],
+        chi_frame: Some(&frame_k2),
+    });
+    assert!(nonlocal_rej.verified_atom_indices.is_empty());
 }

@@ -547,6 +547,13 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
     pub(crate) per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
     pub(crate) fold_authority: GlobularFoldAuthority,
+    /// Optional parallel AFDB `pLDDT` disorder overlay for experimental NMR (`res == None`),
+    /// low-res cryo-EM (`> 3.20 Å`), heteromeric Assembly-1, or `NonGlobularExtended` domains
+    /// (Pillar B, Piovesan et al. 2022 / Lobanov et al. 2008).
+    pub(crate) afdb_disorder_track: Option<crate::surface_and_rescue::AfdbDisorderTrack>,
+    /// `true` iff this domain's experimental PDB chain belongs to a heteromeric Biological
+    /// Assembly 1 (`assembly1_homomer_copies < assembly1_total_chains`, `total_chains >= 2`).
+    pub(crate) is_heteromeric_assembly1: bool,
 }
 
 /// Maximum experimental resolution (`<= 3.0 Å`) required before an experimental apo PDB template
@@ -726,6 +733,14 @@ pub(crate) struct ChainStructuralModel {
     /// allocations) driving `RM-171` compact `site` annotation (`INV-AUDIT-STAGE-SSOT-3`).
     pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) raw_non_titratable_cys_masked: u16,
+    /// Per-domain low-resolution (`> 3.50 Å`) sidechain trust summary (`INV-W3-5`, Pintilie et al. 2020).
+    pub(crate) sidechain_resolution_trust: crate::chain_eval::SidechainResolutionTrust,
+    /// Count of modeled free cysteines on guarded `> 3.50 Å` domains whose exposed-vs-buried
+    /// classification was abstained (preserved for `INV-1B-5` secreted odd-Cys parity).
+    pub(crate) abstained_low_res_free_cys_count: u16,
+    /// Worst guarded low-resolution experimental template resolution in hundredths of an Ångström
+    /// (`> 350`), used strictly for `SURFACE_3D_SKIPPED` diagnostic reporting.
+    pub(crate) guarded_low_res_max_a_x100: Option<core::num::NonZeroU16>,
 }
 
 impl ChainStructuralModel {
@@ -991,8 +1006,10 @@ impl ChainStructuralModel {
     }
 
     /// Computes factual 1-based closed expressed-construct spans absent from resolved 3D coordinates
-    /// (for experimental domains) or absent / explicitly annotated `pLDDT < 50` (for predicted
-    /// domains), unioning coverage across all projected domains (`INV-1`, `INV-2`).
+    /// (for experimental domains) or absent / low-`pLDDT` disordered (for predicted domains and
+    /// Pillar B AFDB disorder overlays on NMR / `> 3.20 Å` cryo-EM / heteromer / non-globular
+    /// experimental domains), unioning coverage across all projected domains (`INV-1`, `INV-2`,
+    /// Piovesan et al. 2022, Lobanov et al. 2008).
     ///
     /// Returns an empty `Vec` when `seq_len == 0` or no 3D domain is resolved (`surface_audit.is_none()`
     /// or `domains.is_empty()`), never falling back to 1D disorder guesses.
@@ -1003,50 +1020,120 @@ impl ChainStructuralModel {
         }
         let mut modeled = vec![false; seq_len];
         for dom in &self.domains {
-            let is_experimental = dom
-                .template
-                .resolved_3d
-                .structure_source
-                .is_some_and(StructureSource::is_experimental);
-            let quality = dom.template.quality_track();
-            let atoms0 = &dom.template.atoms0;
-            for seg in dom.residue_map.segments() {
-                for rel in 0..seg.len {
-                    let q0 = seg.construct_start0 + rel;
-                    if q0 >= seq_len || modeled[q0] {
-                        continue;
-                    }
-                    let local_q0 = seg.local_start0 + rel;
-                    let Some(a_idx) = dom.projection.construct_to_atom_usize(local_q0) else {
-                        continue;
-                    };
-                    let Some(atom) = atoms0.get(a_idx) else {
-                        continue;
-                    };
-                    if !is_finite_xyz(atom.ca) {
-                        continue;
-                    }
-                    if is_experimental || is_predicted_atom_modeled(quality, a_idx) {
-                        modeled[q0] = true;
-                    }
-                }
-            }
+            mark_domain_modeled_residues(dom, &mut modeled);
         }
         merge_unmodeled_mask_to_spans1(&modeled)
     }
 }
 
-/// Canonical `AlphaFold2` very-low-confidence cutoff (Jumper et al. 2021): `pLDDT < 50` is
-/// unmodeled; `50..=100`, `UNANNOTATED_PLDDT_SENTINEL` (`> 100`), truncated `quality_q`, and
-/// `PerResidue3dQuality::Unannotated` are treated as coordinate-present modeled (`INV-2`).
+/// Experimental resolution cutoff (`3.20 Å`) above which (or when NMR `None`) Pillar B cross-checks
+/// `afdb_disorder_track` for intrinsically disordered residues (`INV-W3-5`).
+const AFDB_DISORDER_OVERLAY_EXP_RES_A: f32 = 3.20;
+/// Canonical `AlphaFold2` very-low-confidence disorder cutoff (`pLDDT < 50`, Jumper et al. 2021)
+/// for compact globular folds (`GlobularCompact`).
+const PLDDT_MODELED_FLOOR_GLOBULAR: u8 = 50;
+/// `AlphaFold2` confident-fold cutoff (`pLDDT < 70`, Piovesan et al. 2022 *Protein Sci.*) applied
+/// strictly on `NonGlobularExtended` chains lacking a compact tertiary core (Lobanov et al. 2008),
+/// capturing micelle-/partner-induced α-helices and flexible IDR tails without false positives on
+/// globular loops.
+const PLDDT_MODELED_FLOOR_NON_GLOBULAR: u8 = 70;
+
+fn mark_domain_modeled_residues(dom: &ProjectedDomain3d, modeled: &mut [bool]) {
+    let seq_len = modeled.len();
+    let is_experimental = dom
+        .template
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental);
+    let primary_fold_authority = classify_3d_fold_authority(&dom.template);
+    let quality = dom.template.quality_track();
+    let atoms0 = &dom.template.atoms0;
+    let pred_floor = if primary_fold_authority == GlobularFoldAuthority::NonGlobularExtended {
+        PLDDT_MODELED_FLOOR_NON_GLOBULAR
+    } else {
+        PLDDT_MODELED_FLOOR_GLOBULAR
+    };
+    let afdb_overlay = if is_experimental {
+        dom.afdb_disorder_track.as_ref().and_then(|track| {
+            let exp_res = dom.template.resolved_3d.resolution_angstroms;
+            let is_nmr_or_low_res = exp_res
+                .is_none_or(|r| !r.is_finite() || r <= 0.0 || r > AFDB_DISORDER_OVERLAY_EXP_RES_A);
+            let afdb_fold = classify_3d_fold_authority(&track.p3d);
+            let needs_overlay = is_nmr_or_low_res
+                || dom.is_heteromeric_assembly1
+                || primary_fold_authority == GlobularFoldAuthority::NonGlobularExtended
+                || afdb_fold == GlobularFoldAuthority::NonGlobularExtended;
+            if !needs_overlay {
+                return None;
+            }
+            let overlay_floor = if afdb_fold == GlobularFoldAuthority::NonGlobularExtended {
+                PLDDT_MODELED_FLOOR_NON_GLOBULAR
+            } else {
+                PLDDT_MODELED_FLOOR_GLOBULAR
+            };
+            Some((track, track.p3d.quality_track(), overlay_floor))
+        })
+    } else {
+        None
+    };
+
+    for seg in dom.residue_map.segments() {
+        for rel in 0..seg.len {
+            let q0 = seg.construct_start0 + rel;
+            if q0 >= seq_len || modeled[q0] {
+                continue;
+            }
+            let local_q0 = seg.local_start0 + rel;
+            let Some(a_idx) = dom.projection.construct_to_atom_usize(local_q0) else {
+                continue;
+            };
+            let Some(atom) = atoms0.get(a_idx) else {
+                continue;
+            };
+            if !is_finite_xyz(atom.ca) {
+                continue;
+            }
+            let is_modeled = if is_experimental {
+                if let Some((afdb_track, afdb_quality, overlay_floor)) = afdb_overlay {
+                    afdb_track
+                        .projection
+                        .construct_to_atom_usize(local_q0)
+                        .is_none_or(|afdb_a_idx| {
+                            is_predicted_atom_modeled_with_floor(
+                                afdb_quality,
+                                afdb_a_idx,
+                                overlay_floor,
+                            )
+                        })
+                } else {
+                    true
+                }
+            } else {
+                is_predicted_atom_modeled_with_floor(quality, a_idx, pred_floor)
+            };
+            if is_modeled {
+                modeled[q0] = true;
+            }
+        }
+    }
+}
+
+/// Checks whether a predicted atom meets `plddt >= min_plddt` (`50` on compact globular folds per
+/// Jumper et al. 2021; `70` on `NonGlobularExtended` chains per Piovesan et al. 2022).
+/// `UNANNOTATED_PLDDT_SENTINEL` (`> 100`), truncated `quality_q`, and `Unannotated` are treated
+/// as coordinate-present modeled (`INV-2`).
 #[inline]
 #[must_use]
-fn is_predicted_atom_modeled(quality: pvault_3d::PerResidue3dQuality<'_>, a_idx: usize) -> bool {
+fn is_predicted_atom_modeled_with_floor(
+    quality: pvault_3d::PerResidue3dQuality<'_>,
+    a_idx: usize,
+    min_plddt: u8,
+) -> bool {
     match quality {
         pvault_3d::PerResidue3dQuality::PredictedPlddt(q) => q
             .get(a_idx)
             .and_then(|&raw| pvault_core::types::decode_predicted_plddt_q(raw))
-            .is_none_or(|plddt| plddt >= 50),
+            .is_none_or(|plddt| plddt >= min_plddt),
         pvault_3d::PerResidue3dQuality::Unannotated
         | pvault_3d::PerResidue3dQuality::ExperimentalHalfBFactor(_) => true,
     }
@@ -1374,6 +1461,7 @@ fn template_rank_key_for_domain(
     pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
         p3d,
         cov.pct_id_1d,
+        u16::try_from(cov.aligned_pairs).unwrap_or(u16::MAX),
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
     )
@@ -1426,6 +1514,7 @@ fn composite_dominates_primary_40_to_84(
         let prim_key = pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
             primary,
             prim_cov.pct_id_1d(),
+            u16::try_from(prim_cov.mapped).unwrap_or(u16::MAX),
             prim_cov.effective_cov_pct(),
             primary_cov_target_pct,
         )

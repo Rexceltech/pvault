@@ -202,6 +202,8 @@ fn make_synthetic_domain_for_ptm(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         fold_authority: pvault_3d::hse::GlobularFoldAuthority::GlobularCompact,
+        afdb_disorder_track: None,
+        is_heteromeric_assembly1: false,
     }
 }
 

@@ -438,7 +438,12 @@ fn finalize_workbench_report(
     let mut sum_hse_up = 0u32;
 
     for (i, frame) in frames.iter().enumerate() {
-        let (h8a, h1d, has_h) = resolve_residue_entropies(&pool.map_buf, i);
+        let exp = resolve_residue_entropies(&pool.map_buf, i);
+        let (h8a, h1d, has_h) = (
+            exp.contact_entropy_8a,
+            exp.shannon_entropy_1d,
+            exp.is_mapped,
+        );
         let dms_w = pool.dms_weight_sum[i];
         let dms8a = if dms_w > 0.0 {
             (pool.weighted_dms_sum[i] / dms_w) as f32

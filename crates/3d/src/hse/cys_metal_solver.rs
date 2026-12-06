@@ -10,7 +10,7 @@ use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, sub};
 use crate::sidechain::HisDonorAtoms;
 use crate::state3di::resolve_residue_cb;
-use pvault_core::types::PolymerGapRun;
+use pvault_core::types::{ModelAtomSpan1, PolymerGapRun};
 
 /// Canonical mononuclear $\text{Zn}^{2+}$/$\text{Fe}$–$S_\gamma$ distance bounds
 /// (Harding 2004/2006: $2.35 \pm 0.35\text{ \AA}$).
@@ -633,7 +633,7 @@ pub(super) struct MetalCliqueCommitState<'a> {
     pub(super) assigned: &'a mut [bool],
     pub(super) per_residue_state: &'a mut [Option<CysRedoxState>],
     pub(super) coordinated_atom_indices: &'a mut Vec<usize>,
-    pub(super) clique_spans_1based: &'a mut Vec<[u16; 2]>,
+    pub(super) clique_spans_1based: &'a mut Vec<ModelAtomSpan1>,
     pub(super) metal_cys_count: &'a mut u16,
 }
 
@@ -662,8 +662,8 @@ fn commit_disjoint_metal_cliques<const K: usize>(
                     *state.metal_cys_count = state.metal_cys_count.saturating_add(1);
                 }
             }
-            if min_pos <= max_pos {
-                state.clique_spans_1based.push([min_pos, max_pos]);
+            if let Some(span) = ModelAtomSpan1::from_raw_1based(min_pos, max_pos) {
+                state.clique_spans_1based.push(span);
             }
         }
     }

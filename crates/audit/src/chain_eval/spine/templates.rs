@@ -23,7 +23,7 @@ use pvault_query::service::colabfold::template_resolver::{
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::structure3d::{
-    AfdbDisorderRankKey, TemplateRankKey, TemplateRankingPolicy,
+    AfdbDisorderRankKey, StructuralAccuracyTier, TemplateRankKey, TemplateRankingPolicy,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -207,9 +207,11 @@ fn compute_template_rank_key(
         .structure_source
         .is_some_and(StructureSource::is_experimental);
     let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.atoms0.len());
+    let aligned_aa = u16::try_from(cov.aligned_pairs).unwrap_or(u16::MAX);
     let base = TemplateRankKey::from_precomputed_3d(
         p3d_ctx,
         cov.pct_id_1d,
+        aligned_aa,
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
     );
@@ -408,6 +410,59 @@ struct PartitionedExpCandidates {
     unverified: Vec<RankedExpCandidate>,
 }
 
+fn rank_stage5_structural_hit(
+    h: &P3dStructuralSearchHitDto,
+    p3d_view: Option<&pvault_storage::p3d::P3dPinnedIndexView<'_>>,
+    construct_len: usize,
+    sp_cleavage_pos: usize,
+    policy: Option<TemplateRankingPolicy<'_>>,
+) -> (TemplateRankKey, TemplateRankKey) {
+    let construct_len_u32 = u32::try_from(construct_len).unwrap_or(u32::MAX);
+    let construct_len_u16 = u16::try_from(construct_len).unwrap_or(u16::MAX);
+    let view_cid =
+        p3d_view.and_then(|v| P3dChainId::new(h.chain_id).filter(|&c| v.chain_entry(c).is_some()));
+    let is_exp = p3d_view
+        .and_then(|v| view_cid.and_then(|c| v.soa_3d().source(c.get() as usize)))
+        .map_or_else(
+            || StructureSource::is_experimental_label(&h.source),
+            StructureSource::is_experimental,
+        );
+    let eff_cov = structural_hit_effective_cov_pct(h, construct_len, sp_cleavage_pos, is_exp);
+    let aligned_aa = u16::try_from(h.aln_len).unwrap_or(u16::MAX);
+    let mut sort_key =
+        TemplateRankKey::from_structural_hit(h, p3d_view, aligned_aa, eff_cov, h.cov_target);
+    let mut lb_key = if let (Some(v), Some(cid)) = (p3d_view, view_cid) {
+        sort_key = sort_key.with_optional_ranking_policy_in_view(cid, v, policy);
+        let span_len = v.chain_entry(cid).map_or(0, |e| e.span_len);
+        let opt_aligned = span_len.min(construct_len_u16).max(aligned_aa);
+        let lb_eff_cov = optimistic_exp_cov_pct(span_len, construct_len, sp_cleavage_pos);
+        let lb_cov_target = pvault_query::service::structure3d::optimistic_target_cov_pct(
+            u32::from(span_len),
+            construct_len_u32,
+        );
+        sort_key.with_coverage_and_identity(100, opt_aligned, lb_eff_cov, lb_cov_target)
+    } else {
+        if let Some(cid) = view_cid {
+            sort_key = sort_key.with_optional_ranking_policy(cid, policy);
+        }
+        let target_span_len = u32::from(h.target_span.len_u16());
+        let opt_t = pvault_query::service::structure3d::optimistic_target_cov_pct(
+            target_span_len,
+            construct_len_u32,
+        );
+        TemplateRankKey::from_structural_hit(
+            h,
+            None,
+            construct_len_u16,
+            100,
+            opt_t.max(h.cov_target),
+        )
+        .with_coverage_and_identity(100, construct_len_u16, 100, opt_t.max(h.cov_target))
+    };
+    lb_key.neg_tm_milli = sort_key.neg_tm_milli;
+    (sort_key, lb_key)
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_stage5_structural_3d_fallback(
         self,
@@ -418,56 +473,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> Option<(PrecomputedCluster3d, TemplateRankKey)> {
         let p3d_view = self.structure_vault().map(|p| p.index_view());
         let construct_len = chain_residues.len();
-        let construct_len_u32 = u32::try_from(construct_len).unwrap_or(u32::MAX);
         let mut eligible: Vec<(&P3dStructuralSearchHitDto, TemplateRankKey, TemplateRankKey)> =
             structural_hits
                 .iter()
                 .filter(|h| h.pct_id_1d >= 40 && h.cov_query >= 50)
                 .map(|h| {
-                    let view_cid = p3d_view.as_ref().and_then(|v| {
-                        P3dChainId::new(h.chain_id).filter(|&c| v.chain_entry(c).is_some())
-                    });
-                    let is_exp = p3d_view
-                        .as_ref()
-                        .and_then(|v| view_cid.and_then(|c| v.soa_3d().source(c.get() as usize)))
-                        .map_or_else(
-                            || StructureSource::is_experimental_label(&h.source),
-                            StructureSource::is_experimental,
-                        );
-                    let eff_cov =
-                        structural_hit_effective_cov_pct(h, construct_len, sp_cleavage_pos, is_exp);
-                    let mut sort_key = TemplateRankKey::from_structural_hit(
+                    let (sort_key, lb_key) = rank_stage5_structural_hit(
                         h,
                         p3d_view.as_ref(),
-                        eff_cov,
-                        h.cov_target,
+                        construct_len,
+                        sp_cleavage_pos,
+                        policy,
                     );
-                    let mut lb_key = if let (Some(v), Some(cid)) = (p3d_view.as_ref(), view_cid) {
-                        sort_key = sort_key.with_optional_ranking_policy_in_view(cid, v, policy);
-                        let span_len = v.chain_entry(cid).map_or(0, |e| e.span_len);
-                        let lb_eff_cov =
-                            optimistic_exp_cov_pct(span_len, construct_len, sp_cleavage_pos);
-                        let lb_cov_target =
-                            pvault_query::service::structure3d::optimistic_target_cov_pct(
-                                u32::from(span_len),
-                                construct_len_u32,
-                            );
-                        sort_key.with_coverage_and_identity(100, lb_eff_cov, lb_cov_target)
-                    } else {
-                        if let Some(cid) = view_cid {
-                            sort_key = sort_key.with_optional_ranking_policy(cid, policy);
-                        }
-                        let target_span_len = u32::from(h.target_span.len_u16());
-                        let opt_t = pvault_query::service::structure3d::optimistic_target_cov_pct(
-                            target_span_len,
-                            construct_len_u32,
-                        );
-                        TemplateRankKey::from_structural_hit(h, None, 100, opt_t.max(h.cov_target))
-                            .with_coverage_and_identity(100, 100, opt_t.max(h.cov_target))
-                    };
-                    // Match `exact_key.neg_tm_milli` unconditionally so `lb_key <= exact_key`
-                    // holds even on exact ties with finite `tm_score`.
-                    lb_key.neg_tm_milli = sort_key.neg_tm_milli;
                     (h, sort_key, lb_key)
                 })
                 .collect();
@@ -525,6 +542,7 @@ struct ExpRankCtx<'a> {
 #[derive(Copy, Clone)]
 struct ExpCoverageEstimate {
     est_pct_id: u8,
+    explicit_aligned_aa: Option<u16>,
     explicit_cov: Option<u8>,
     explicit_cov_target: Option<u8>,
 }
@@ -628,6 +646,8 @@ fn push_exp_cid_candidate(
     }
     let span_len = ctx.p3d_view.chains().get(c_idx).map_or(0, |e| e.span_len);
     let construct_len_u32 = u32::try_from(ctx.construct_len).unwrap_or(u32::MAX);
+    let construct_len_u16 = u16::try_from(ctx.construct_len).unwrap_or(u16::MAX);
+    let lb_aligned_aa = span_len.min(construct_len_u16);
     let lb_eff_cov = optimistic_exp_cov_pct(span_len, ctx.construct_len, ctx.sp_cleavage_pos);
     let lb_cov_target = pvault_query::service::structure3d::optimistic_target_cov_pct(
         u32::from(span_len),
@@ -635,21 +655,29 @@ fn push_exp_cid_candidate(
     );
     let (sort_key, lb_key) = match mode {
         ExpCandidatePushMode::Certified(est) => {
+            let sort_aligned = est.explicit_aligned_aa.unwrap_or(lb_aligned_aa);
             let sort_key = TemplateRankKey::from_p3d_chain_in_view(
                 cid,
                 ctx.p3d_view,
                 est.est_pct_id,
+                sort_aligned,
                 est.explicit_cov.unwrap_or(lb_eff_cov),
                 est.explicit_cov_target.unwrap_or(lb_cov_target),
             )
             .with_optional_ranking_policy_in_view(cid, ctx.p3d_view, ctx.policy);
             let lb_key = if est.est_pct_id == 100
+                && est.explicit_aligned_aa.is_none()
                 && est.explicit_cov.is_none()
                 && est.explicit_cov_target.is_none()
             {
                 sort_key
             } else {
-                sort_key.with_coverage_and_identity(100, lb_eff_cov, lb_cov_target)
+                sort_key.with_coverage_and_identity(
+                    100,
+                    lb_aligned_aa.max(sort_aligned),
+                    lb_eff_cov,
+                    lb_cov_target,
+                )
             };
             (sort_key, lb_key)
         }
@@ -658,6 +686,7 @@ fn push_exp_cid_candidate(
                 cid,
                 ctx.p3d_view,
                 100,
+                lb_aligned_aa,
                 lb_eff_cov,
                 lb_cov_target,
             );
@@ -799,10 +828,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         structural_hits: &[P3dStructuralSearchHitDto],
         certified: &mut Vec<RankedExpCandidate>,
     ) {
-        let soa = rank_ctx.p3d_view.soa_3d();
         let chains = rank_ctx.p3d_view.chains();
         let construct_len = rank_ctx.construct_len;
-        let construct_len_u32 = u32::try_from(construct_len).unwrap_or(u32::MAX);
         // INV-TEMPLATE-UNIFIED-RESOLVER-1: probe exact raw + SP-stripped mature `BySeqHash`
         // candidates via the single canonical resolver before `.p3djoin` / Stage-5 hits.
         for_each_seq_hash_p3d_candidate(
@@ -820,12 +847,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     cid,
                     ExpCandidatePushMode::Certified(ExpCoverageEstimate {
                         est_pct_id: 100,
+                        explicit_aligned_aa: None,
                         explicit_cov: None,
                         explicit_cov_target: None,
                     }),
                 );
             },
         );
+        let construct_len_u16 = u16::try_from(construct_len).unwrap_or(u16::MAX);
         self.for_each_p3d_join_entry_for_anchor(spec.exact_member_anchor, spec.target_cid, |e| {
             let est_pct_id = if e.flags.is_near_exact_mutant() {
                 95
@@ -847,59 +876,70 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 e.chain_id,
                 ExpCandidatePushMode::Certified(ExpCoverageEstimate {
                     est_pct_id,
+                    explicit_aligned_aa: Some(e.chain_atom_len.min(construct_len_u16)),
                     explicit_cov: Some(est_cov),
                     explicit_cov_target: Some(est_cov_target),
                 }),
             );
         });
-        for hit in structural_hits {
-            if hit.pct_id_1d < 40 || hit.cov_query < 50 {
-                continue;
-            }
-            let Some(cid) = P3dChainId::new(hit.chain_id) else {
-                continue;
-            };
-            if Some(cid) == rank_ctx.incumbent_cid
-                || !soa
-                    .source(cid.get() as usize)
-                    .is_some_and(StructureSource::is_experimental)
-            {
-                continue;
-            }
-            let eff_cov = structural_hit_effective_cov_pct(
-                hit,
-                construct_len,
-                rank_ctx.sp_cleavage_pos,
-                true,
-            );
-            let sort_key = TemplateRankKey::from_structural_hit(
-                hit,
-                Some(rank_ctx.p3d_view),
-                eff_cov,
-                hit.cov_target,
-            )
-            .with_optional_ranking_policy_in_view(
-                cid,
-                rank_ctx.p3d_view,
-                rank_ctx.policy,
-            );
-            let span_len = chains.get(cid.get() as usize).map_or(0, |e| e.span_len);
-            let lb_eff_cov =
-                optimistic_exp_cov_pct(span_len, construct_len, rank_ctx.sp_cleavage_pos);
-            let lb_cov_target = pvault_query::service::structure3d::optimistic_target_cov_pct(
-                u32::from(span_len),
-                construct_len_u32,
-            );
-            let mut lb_key = sort_key.with_coverage_and_identity(100, lb_eff_cov, lb_cov_target);
-            lb_key.neg_tm_milli = u16::MAX;
-            certified.push(RankedExpCandidate {
-                cid,
-                sort_key,
-                lb_key,
-            });
-        }
+        push_structural_hit_exp_candidates(rank_ctx, structural_hits, certified);
     }
+}
 
+fn push_structural_hit_exp_candidates(
+    rank_ctx: ExpRankCtx<'_>,
+    structural_hits: &[P3dStructuralSearchHitDto],
+    certified: &mut Vec<RankedExpCandidate>,
+) {
+    let soa = rank_ctx.p3d_view.soa_3d();
+    let chains = rank_ctx.p3d_view.chains();
+    let construct_len = rank_ctx.construct_len;
+    let construct_len_u32 = u32::try_from(construct_len).unwrap_or(u32::MAX);
+    let construct_len_u16 = u16::try_from(construct_len).unwrap_or(u16::MAX);
+    for hit in structural_hits {
+        if hit.pct_id_1d < 40 || hit.cov_query < 50 {
+            continue;
+        }
+        let Some(cid) = P3dChainId::new(hit.chain_id) else {
+            continue;
+        };
+        if Some(cid) == rank_ctx.incumbent_cid
+            || !soa
+                .source(cid.get() as usize)
+                .is_some_and(StructureSource::is_experimental)
+        {
+            continue;
+        }
+        let eff_cov =
+            structural_hit_effective_cov_pct(hit, construct_len, rank_ctx.sp_cleavage_pos, true);
+        let hit_aligned_aa = u16::try_from(hit.aln_len).unwrap_or(u16::MAX);
+        let sort_key = TemplateRankKey::from_structural_hit(
+            hit,
+            Some(rank_ctx.p3d_view),
+            hit_aligned_aa,
+            eff_cov,
+            hit.cov_target,
+        )
+        .with_optional_ranking_policy_in_view(cid, rank_ctx.p3d_view, rank_ctx.policy);
+        let span_len = chains.get(cid.get() as usize).map_or(0, |e| e.span_len);
+        let lb_aligned_aa = span_len.min(construct_len_u16).max(hit_aligned_aa);
+        let lb_eff_cov = optimistic_exp_cov_pct(span_len, construct_len, rank_ctx.sp_cleavage_pos);
+        let lb_cov_target = pvault_query::service::structure3d::optimistic_target_cov_pct(
+            u32::from(span_len),
+            construct_len_u32,
+        );
+        let mut lb_key =
+            sort_key.with_coverage_and_identity(100, lb_aligned_aa, lb_eff_cov, lb_cov_target);
+        lb_key.neg_tm_milli = u16::MAX;
+        certified.push(RankedExpCandidate {
+            cid,
+            sort_key,
+            lb_key,
+        });
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn promote_best_experimental_candidate(
         self,
         candidates: Vec<RankedExpCandidate>,
@@ -916,7 +956,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         for cand in candidates {
             let has_exact_wt_exp = state
                 .best_key
-                .is_some_and(|bk| !bk.is_predicted && bk.neg_pct_id_1d.0 == 100);
+                .is_some_and(|bk| bk.is_experimental() && bk.neg_pct_id_1d.0 == 100);
             let cap = if has_exact_wt_exp {
                 MAX_EXP_PROMOTION_CANDIDATES
             } else {
@@ -1180,6 +1220,50 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 afdb_disorder_track: None,
             };
         };
+        let needs_afdb_promotion = promo_state.best_key.is_some_and(|bk| {
+            matches!(
+                bk.accuracy_tier,
+                StructuralAccuracyTier::LowResOrNmrExperimental
+                    | StructuralAccuracyTier::LowConfidencePredicted
+            )
+        });
+        if needs_afdb_promotion
+            && primary
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental)
+        {
+            let afdb_track = self.resolve_parallel_afdb_disorder_track(
+                spec,
+                &primary,
+                promo_state.cached_predicted.take(),
+            );
+            if let Some(track) = afdb_track {
+                let p3d_view = self.structure_vault().map(|p| p.index_view());
+                if let Some(eval) = project_precomputed_for_promotion_with_view(
+                    &track.p3d,
+                    residues,
+                    sp_cleavage_pos,
+                    p3d_view.as_ref(),
+                    policy,
+                ) && let Some(afdb_key) = eval.rank_key
+                    && promo_state.best_key.is_none_or(|bk| afdb_key < bk)
+                {
+                    return ResolvedDualTrackTemplates {
+                        primary_3d: Some(track.p3d),
+                        afdb_disorder_track: None,
+                    };
+                }
+                return ResolvedDualTrackTemplates {
+                    primary_3d: Some(std::sync::Arc::new(primary)),
+                    afdb_disorder_track: Some(track),
+                };
+            }
+            return ResolvedDualTrackTemplates {
+                primary_3d: Some(std::sync::Arc::new(primary)),
+                afdb_disorder_track: None,
+            };
+        }
         self.finish_dual_track_resolution(spec, primary, promo_state.cached_predicted)
     }
 }

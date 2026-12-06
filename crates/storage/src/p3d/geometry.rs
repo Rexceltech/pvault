@@ -267,6 +267,7 @@ fn build_spatial_and_cofactor_summary(
             raw_cofactor_contacts_0based: filtered_contacts
                 .as_deref()
                 .unwrap_or(input.raw_cofactor_contacts_0based),
+            chi_frame: Some(&input.ensemble.state0),
         });
     let (_, spatial_summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {

@@ -21,8 +21,8 @@ use crate::common::{
     place_atom_with_cb, synthesize_globular_backbone,
 };
 use pvault_audit::{
-    AuditIssueCode, AuditIssueSeverity, AuditPassCode, CofactorProvenance, ConstructAuditQuery,
-    VaultAuditExt,
+    AuditIssueCode, AuditIssueSeverity, AuditPassCode, AuditSkippedCode, CofactorProvenance,
+    ConstructAuditQuery, VaultAuditExt,
 };
 use pvault_core::biophysics::{AaComposition, ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::epistasis::MutationalEffectClass;
@@ -370,17 +370,27 @@ fn item2_low_res_cryoem_sibling_zn_consensus_promotes_holo_and_protects_cys() {
         build_sto_vault_service(tmp.path(), "p53_vault", &sto).with_structure_vault(p3d_reader);
     svc.prewarm_p3d_join_index();
 
-    let rep = svc
+    // Pillar A: unpinned full-length p53 prefers high-res X-ray DBD (`4HJE_A`) over 4.6 Å `6XRE_M`.
+    let unpinned_rep = svc
         .audit_construct(&ConstructAuditQuery::new(&full_wt))
-        .expect("p53 audit");
+        .expect("p53 unpinned audit");
+    assert_coherent("item2_p53_unpinned_prefers_highres_dbd", &unpinned_rep);
+    assert_eq!(
+        unpinned_rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        Some("4HJE_A")
+    );
+    // Explicit `>6XRE_M` pin exercises low-res sibling Zn consensus (`3/3 PDB`) + Pillar D guard.
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">6XRE_M\n{full_wt}\n")))
+        .expect("p53 pinned 6XRE_M audit");
     assert_coherent("item2_p53_6xre_sibling_zn", &rep);
     let chain = &rep.chains[0];
     let sa = chain.surface_audit.as_ref().expect("surface_audit");
-    assert_eq!(
-        sa.template_accession.as_deref(),
-        Some("6XRE_M"),
-        "Full-length 4.6A cryo-EM 6XRE_M must be selected as primary_3d"
-    );
+    assert_eq!(sa.template_accession.as_deref(), Some("6XRE_M"));
+    assert!(rep.checks.skipped_has(AuditSkippedCode::Surface3dSkipped));
     let zn_cof = chain
         .cofactors
         .iter()
@@ -398,49 +408,42 @@ fn item2_low_res_cryoem_sibling_zn_consensus_promotes_holo_and_protects_cys() {
         "COFACTOR_SUPPLEMENTATION_HINT must report 3/3 PDB holo occupancy (excluding ion-blind 4.5A cryo-EM and unrelated TAD apo), got: {hint_msg}"
     );
 
-    assert!(
-        sa.metal_coordinated_cysteines_count >= 4,
-        "Sibling-rescued ZN coordinating Cys must be classified MetalCoordinated on primary_3d (got {})",
-        sa.metal_coordinated_cysteines_count
+    // Pillar D (> 3.50 Å): low-res `6XRE_M` abstains from free-Cys exposure while strictly
+    // protecting only the 4 consensus ZN-coordinating cysteines (not the 3 CU/B22 cysteines).
+    assert_eq!(
+        sa.metal_coordinated_cysteines_count, 4,
+        "Only the 4 consensus ZN donors may be classified MetalCoordinated (CU/B22 must not mask extra Cys)"
     );
-    for &donor0 in &dbd_donor_atoms {
-        let donor1 = u16::try_from(dbd_start0).expect("u16") + donor0 + 1;
-        assert!(
-            !sa.exposed_free_cysteines
-                .iter()
-                .any(|c| c.residue_1based.get() == donor1),
-            "Sibling-rescued ZN donor Cys{donor1} must NOT appear in exposed_free_cysteines"
-        );
-    }
+    assert!(
+        sa.exposed_free_cysteines.is_empty(),
+        "Pillar D (> 3.50 Å) must abstain from exposed_free_cysteines on 4.6 Å 6XRE_M"
+    );
 
     // INV-3 / INV-CORE-METAL-INHIBITOR-ISO-4 isolation: co-crystallized non-consensus `CU`
     // (1/3 PDB) and inhibitor `B22` on highest-res representative `4HJE_A` MUST NOT leak into
-    // `chain.cofactors` or mask their contacted surface cysteines as `MetalCoordinated`.
+    // `chain.cofactors` during sibling rescue onto `6XRE_M`, and `B22` never leaks on `4HJE_A`.
     assert!(
         !chain
             .cofactors
             .iter()
-            .any(|c| c.label.contains("CU") || c.label.contains("B22")),
-        "Non-consensus CU and inhibitor B22 on sibling representative must not leak into cofactors: {:?}",
+            .any(|cf| cf.label.contains("CU") || cf.label.contains("B22")),
+        "pinned_6xre: non-consensus CU and inhibitor B22 must not leak into cofactors: {:?}",
         chain.cofactors
     );
-    let non_consensus_cys: Vec<u16> = dbd_res
-        .iter()
-        .enumerate()
-        .filter(|&(_, &r)| r == Residue::C)
-        .map(|(i, _)| u16::try_from(i).expect("u16"))
-        .filter(|a| !dbd_donor_atoms.contains(a))
-        .take(3)
-        .collect();
-    for &extra0 in &non_consensus_cys {
-        let extra1 = u16::try_from(dbd_start0).expect("u16") + extra0 + 1;
-        assert!(
-            sa.exposed_free_cysteines
-                .iter()
-                .any(|c| c.residue_1based.get() == extra1),
-            "Surface Cys{extra1} contacted only by non-consensus CU/B22 on sibling 4HJE_A must remain ExposedFreeCysteine"
-        );
-    }
+    assert!(
+        unpinned_rep.chains[0]
+            .cofactors
+            .iter()
+            .any(|cf| cf.label.contains("ZN") || cf.label.contains("Zn")),
+        "unpinned_4hje must retain physiological ZN cofactor"
+    );
+    assert!(
+        !unpinned_rep.chains[0]
+            .cofactors
+            .iter()
+            .any(|cf| cf.label.contains("B22")),
+        "unpinned_4hje must not leak inhibitor B22 into cofactors"
+    );
 }
 
 #[test]

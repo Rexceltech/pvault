@@ -1530,6 +1530,7 @@ fn build_cofactor_blind_holo_masks<S: pvault_storage::backend::VaultStorage>(
         construct_atom_residues: None,
         unmapped_atom_exclude_mask: None,
         polymer_gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
+        chi_frame: crate::surface_and_rescue::trusted_chi_frame(p3d),
         bound_cofactors,
         raw_cofactor_contacts_0based: raw_contacts,
     })
@@ -1573,7 +1574,7 @@ fn compute_cofactor_blind_atom_mask<S: pvault_storage::backend::VaultStorage>(
         pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
             residues: Some(&seq[..len]),
             native_residues: Some(&seq[..len]),
-            chi_frame: Some(&p3d.resolved_3d.ensemble.state0),
+            chi_frame: crate::surface_and_rescue::trusted_chi_frame(p3d),
             polymer_gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
             motif_metal_ligand_mask: holo_masks
                 .as_ref()

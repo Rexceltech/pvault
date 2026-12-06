@@ -1614,6 +1614,9 @@ impl crate::chain_eval::SurfaceCysEval {
                 interchain_disulfide_coverage,
                 expressed_residues: &[],
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
+                sidechain_resolution_trust: crate::chain_eval::SidechainResolutionTrust::AllTrusted,
+                abstained_low_res_free_cys_count: 0,
+                guarded_low_res_max_a_x100: None,
             },
         )
     }

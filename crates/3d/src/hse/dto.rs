@@ -21,6 +21,14 @@ pub const HOTSPOT_ENTROPY_THRESHOLD_BITS: f32 = 1.20;
 /// solvent-exposed (`<= 10`) from buried core (`> 10`) residues.
 pub const HOTSPOT_HSE_UP_THRESHOLD: u8 = 10;
 
+/// Resolved 3D-pooled and 1D Shannon entropies plus alignment mapping flag for a single residue.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) struct ResidueExposure {
+    pub(super) contact_entropy_8a: f32,
+    pub(super) shannon_entropy_1d: f32,
+    pub(super) is_mapped: bool,
+}
+
 /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold (`<= 12`)
 /// for solvent-exposed free-thiol cysteines and surface aggregation patches (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 = 12;
@@ -44,7 +52,7 @@ pub const DISULFIDE_CB_SHORT_SEP_MAX_A: f32 = 4.20;
 /// Maximum $C_\alpha - C_\alpha$ distance (`6.50 Å`) for a backbone-only ($C_\beta$-fallback) 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const DISULFIDE_CA_CUTOFF_A: f32 = 6.50;
 
-/// Minimum reconstructed $S_\gamma - S_\gamma$ bond distance (`1.40 Å`) rejecting clashing/corrupted coordinates.
+/// Minimum reconstructed $S_\gamma - S_\gamma$ bond distance (`1.40 Å`) for direct `SgHeavyAtomVerified` acceptance.
 pub const DISULFIDE_SG_MIN_A: f32 = 1.40;
 
 /// Maximum reconstructed $S_\gamma - S_\gamma$ bond distance (`2.55 Å`) for a covalent disulfide bridge

@@ -2488,6 +2488,7 @@ fn d2_r2_direct_mixed_cofactor_preserves_subcore_isolation() {
             construct_atom_residues: Some(&seq),
             unmapped_atom_exclude_mask: None,
             polymer_gap_runs: &[],
+            chi_frame: None,
             bound_cofactors: &ctx.resolved_3d.bound_cofactors,
             raw_cofactor_contacts_0based: res.vetted_primary_metal_atom_contacts.as_slice(),
         });

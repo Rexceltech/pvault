@@ -12,12 +12,14 @@ mod apo_metal;
 mod cmm;
 mod contacts;
 mod coord_mode;
+mod cys_matching_and_sasa;
 mod cys_metal;
 mod cys_metal_solver;
 mod dto;
 mod exposure;
 mod fold_authority;
 mod holo_metal;
+mod holo_metal_sg;
 mod interchain_disulfide;
 mod rescue;
 mod rescue_serp;
@@ -45,6 +47,11 @@ pub use self::contacts::{
     overlay_oligomeric_interface_onto_reliability,
 };
 pub use self::coord_mode::HseCoordinateMode;
+pub use self::cys_matching_and_sasa::{
+    CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX, CYS_EXPOSED_SG_SASA_MIN_A2, DISULFIDE_CB_IDEAL_A,
+    DISULFIDE_FALLBACK_MIN_CA_A, DISULFIDE_FALLBACK_MIN_CB_A,
+    DISULFIDE_SG_CONVERGENT_FALLBACK_MIN_A, DISULFIDE_SG_IDEAL_A,
+};
 pub use self::cys_metal::{
     APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ, APO_METAL_MONONUCLEAR3_MAX_CB_SQ,
     APO_METAL_TETRAD_MAX_CB_VARIANCE, APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ, ApoMetalSpanCandidates,
@@ -89,6 +96,7 @@ pub use self::holo_metal::{
     MetalLigandClass, build_holo_cofactor_metal_masks, partition_cofactor_contact_clusters,
     partition_metal_positions_into_knuckle_spans,
 };
+pub use self::holo_metal_sg::prune_holo_metal_component_by_sg_geometry;
 pub use self::interchain_disulfide::{
     InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair,
 };

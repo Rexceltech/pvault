@@ -23,9 +23,7 @@ use pvault_core::types::{ClusterId, Construct, P3dChainId, Residue, SeqHash64, S
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::VaultService;
 use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_query::service::structure3d::{
-    MonomerAssemblyPreference, TemplateCoverageTier, TemplateIdentityTier, TemplateRankKey,
-};
+use pvault_query::service::structure3d::{MonomerAssemblyPreference, TemplateRankKey};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     CrossTableJoinKey, LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader,
@@ -74,8 +72,8 @@ struct BestSolvedPromotionCandidate {
     target: SolvedTemplatePromotionTarget,
     arc: std::sync::Arc<PrecomputedCluster3d>,
     eff_cov: u8,
-    cov_target_pct: u8,
     pct_id_1d: u8,
+    rank_key: TemplateRankKey,
 }
 
 /// Modeled-atom coverage tolerance (percentage points) allowing a Stage-5 `AlreadySolved`
@@ -547,8 +545,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         targets: &[SolvedTemplatePromotionTarget],
         cargo_residues: &[Residue],
         sp_cleavage_pos: usize,
+        monomer_pref: MonomerAssemblyPreference,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
     ) -> Option<BestSolvedPromotionCandidate> {
+        let policy = self.template_ranking_policy(monomer_pref);
+        let p3d_view = self.structure_vault().map(|p| p.index_view());
         let mut best: Option<BestSolvedPromotionCandidate> = None;
         for &target in targets {
             let Some(arc) = self.load_cached_valid_p3d_arc(target.source_cid, p3d_cache) else {
@@ -572,23 +573,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             let eff_cov = cov.effective_cov_pct(true);
             let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, arc.atoms0.len());
+            let aligned_aa = u16::try_from(cov.aligned_pairs).unwrap_or(u16::MAX);
             let pct_id_1d = cov.pct_id_1d;
-            let cand_key = (eff_cov, pct_id_1d, core::cmp::Reverse(target.source_cid));
-            let dominates = best.as_ref().is_none_or(|b| {
-                cand_key
-                    > (
-                        b.eff_cov,
-                        b.pct_id_1d,
-                        core::cmp::Reverse(b.target.source_cid),
-                    )
-            });
-            if dominates {
+            let base_key = TemplateRankKey::from_precomputed_3d(
+                &arc,
+                pct_id_1d,
+                aligned_aa,
+                eff_cov,
+                cov_target_pct,
+            );
+            let rank_key = match p3d_view.as_ref() {
+                Some(view) => {
+                    base_key.with_optional_ranking_policy_in_view(target.source_cid, view, policy)
+                }
+                None => base_key.with_optional_ranking_policy(target.source_cid, policy),
+            };
+            if best.as_ref().is_none_or(|b| rank_key < b.rank_key) {
                 best = Some(BestSolvedPromotionCandidate {
                     target,
                     arc,
                     eff_cov,
-                    cov_target_pct,
                     pct_id_1d,
+                    rank_key,
                 });
             }
         }
@@ -631,6 +637,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spec.solved_targets,
             cargo_residues,
             sp_cleavage_pos,
+            spec.monomer_pref,
             p3d_cache,
         ) else {
             return;
@@ -680,31 +687,45 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cargo_residues,
             sp_cleavage_pos,
         );
-        if !inc
+        let inc_is_exp = inc
             .resolved_3d
             .structure_source
-            .is_some_and(StructureSource::is_experimental)
-        {
+            .is_some_and(StructureSource::is_experimental);
+        let inc_eff_cov = inc_cov.effective_cov_pct(inc_is_exp);
+        let inc_cov_target_pct = exact_target_cov_pct(inc_cov.aligned_pairs, inc.atoms0.len());
+        let inc_aligned_aa = u16::try_from(inc_cov.aligned_pairs).unwrap_or(u16::MAX);
+        let policy = self.template_ranking_policy(monomer_pref);
+        let p3d_view = self.structure_vault().map(|p| p.index_view());
+        let inc_cid = PrecomputedCluster3d::chain_id(inc);
+        let inc_base = TemplateRankKey::from_precomputed_3d(
+            inc,
+            inc_cov.pct_id_1d,
+            inc_aligned_aa,
+            inc_eff_cov,
+            inc_cov_target_pct,
+        );
+        let inc_key = match p3d_view.as_ref() {
+            Some(view) => inc_base.with_optional_ranking_policy_in_view(inc_cid, view, policy),
+            None => inc_base.with_optional_ranking_policy(inc_cid, policy),
+        };
+        if !inc_is_exp {
             let solved_tier = (
-                TemplateIdentityTier::from_pct_id(best.pct_id_1d),
-                TemplateCoverageTier::from_pct(best.eff_cov),
+                best.rank_key.identity_tier,
+                best.rank_key.coverage_tier,
+                best.rank_key.accuracy_tier,
             );
             let inc_tier = (
-                TemplateIdentityTier::from_pct_id(inc_cov.pct_id_1d),
-                TemplateCoverageTier::from_pct(inc_cov.effective_cov_pct(false)),
+                inc_key.identity_tier,
+                inc_key.coverage_tier,
+                inc_key.accuracy_tier,
             );
             return solved_tier <= inc_tier;
         }
-        let inc_eff_cov = inc_cov.effective_cov_pct(true);
-        let inc_cov_target_pct = exact_target_cov_pct(inc_cov.aligned_pairs, inc.atoms0.len());
         match best.target.origin {
             SolvedPromotionOrigin::SharedAssembly => {
-                if self.monomer_cross_species_blocks_shared_promotion(
-                    monomer_pref,
-                    inc,
-                    (inc_cov.pct_id_1d, inc_eff_cov, inc_cov_target_pct),
-                    best,
-                ) {
+                if monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+                    && best.rank_key.monomer_authority_tier() > inc_key.monomer_authority_tier()
+                {
                     false
                 } else if precomputed_template_matches_pdb_id(inc, best.target.pdb_id_str()) {
                     best.eff_cov > inc_eff_cov
@@ -715,6 +736,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
             }
             SolvedPromotionOrigin::PerChainMonomerFallback => {
+                if best.rank_key.accuracy_tier > inc_key.accuracy_tier {
+                    return false;
+                }
                 let cov_ok = best
                     .eff_cov
                     .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
@@ -723,43 +747,5 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     || (best.pct_id_1d == inc_cov.pct_id_1d && best.eff_cov > inc_eff_cov)
             }
         }
-    }
-
-    /// Guards single-chain monomer Phase-C reconciliation (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
-    /// `INV-PR1-TEMPLATE-AUTHORITY-1`) using the canonical [`TemplateRankKey::monomer_authority_tier`]
-    /// (`PreSpeciesAuthorityTier`, `AssemblyPartnerSpeciesClass`, `neg_pct_id_1d`):
-    /// prevents a `SharedAssembly` target from regressing Phase-A `primary_3d` on standalone-vs-fusion,
-    /// bidirectional completeness, resolution tier, physiological organic holo priority, cross-species
-    /// heterologous partner status, or exact 1D sequence identity (`100%`-WT vs `95..99%` mutants).
-    fn monomer_cross_species_blocks_shared_promotion(
-        self,
-        monomer_pref: MonomerAssemblyPreference,
-        incumbent: &PrecomputedCluster3d,
-        (inc_pct_id_1d, inc_eff_cov, inc_cov_target_pct): (u8, u8, u8),
-        best: &BestSolvedPromotionCandidate,
-    ) -> bool {
-        if monomer_pref != MonomerAssemblyPreference::PreferSameSpeciesOrMonomer {
-            return false;
-        }
-        let Some(policy) = self.template_ranking_policy(monomer_pref) else {
-            return false;
-        };
-        let p3d_view = policy.p3d_reader.index_view();
-        let inc_cid = PrecomputedCluster3d::chain_id(incumbent);
-        let inc_key = TemplateRankKey::from_precomputed_3d(
-            incumbent,
-            inc_pct_id_1d,
-            inc_eff_cov,
-            inc_cov_target_pct,
-        )
-        .with_ranking_policy_in_view(inc_cid, &p3d_view, policy);
-        let cand_key = TemplateRankKey::from_precomputed_3d(
-            &best.arc,
-            best.pct_id_1d,
-            best.eff_cov,
-            best.cov_target_pct,
-        )
-        .with_ranking_policy_in_view(best.target.source_cid, &p3d_view, policy);
-        cand_key.monomer_authority_tier() > inc_key.monomer_authority_tier()
     }
 }

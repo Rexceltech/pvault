@@ -159,12 +159,12 @@ pub fn mark_interchain_3d_disulfide_pair(
     let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
 
     for pass in [
-        DisulfidePairingPass::SgVerifiedOnly,
+        DisulfidePairingPass::SgBacked,
         DisulfidePairingPass::AllRemaining,
     ] {
         candidates.clear();
         for (ia, &a) in cys_a.iter().enumerate() {
-            if used_a[ia] || (pass == DisulfidePairingPass::SgVerifiedOnly && a.sg.is_none()) {
+            if used_a[ia] || (pass == DisulfidePairingPass::SgBacked && a.sg.is_none()) {
                 continue;
             }
             let ca = chain_a.atoms[a.atom_idx].ca;
@@ -181,7 +181,7 @@ pub fn mark_interchain_3d_disulfide_pair(
                 continue;
             }
             for (ib, &b) in cys_b.iter().enumerate() {
-                if used_b[ib] || (pass == DisulfidePairingPass::SgVerifiedOnly && b.sg.is_none()) {
+                if used_b[ib] || (pass == DisulfidePairingPass::SgBacked && b.sg.is_none()) {
                     continue;
                 }
                 if let Some(rank_dist) = evaluate_interchain_disulfide_pair(

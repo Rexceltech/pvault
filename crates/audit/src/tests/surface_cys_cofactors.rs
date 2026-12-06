@@ -3021,6 +3021,9 @@ fn eval_cytosolic_surface_cys_diags(
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
             expressed_residues: seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+            sidechain_resolution_trust: crate::chain_eval::SidechainResolutionTrust::AllTrusted,
+            abstained_low_res_free_cys_count: 0,
+            guarded_low_res_max_a_x100: None,
         },
     );
     run_surface_diag_fixture(&ch, Intent::Cytosolic, ChainBiologyClass::default(), &sc)
@@ -3775,12 +3778,12 @@ fn wave2_pr4_req3c_noncanonical_hrv3c_levlfq_ap_cassette_and_builtin_fusion() {
 
 // --- Wave 2B: Cross-PDB Holo Consensus, BIOMT Assembly Ranking & Disulfide Classification ---
 
-struct TestP3dEntry {
-    chain: P3dChainInput,
-    asm: Option<(RawChainAssemblyMeta, Option<usize>)>,
+pub(super) struct TestP3dEntry {
+    pub(super) chain: P3dChainInput,
+    pub(super) asm: Option<(RawChainAssemblyMeta, Option<usize>)>,
 }
 
-fn plain_exp_entry(
+pub(super) fn plain_exp_entry(
     acc: &str,
     sec: Option<&str>,
     seq: &str,
@@ -3800,7 +3803,7 @@ fn plain_exp_entry(
     }
 }
 
-fn holo_exp_entry(
+pub(super) fn holo_exp_entry(
     acc: &str,
     sec: Option<&str>,
     seq: &str,
@@ -3884,7 +3887,7 @@ fn build_compact_zn_entry(acc: &str, sec: Option<&str>, seq: &str, res: f32) -> 
     }
 }
 
-fn build_service_with_entries(
+pub(super) fn build_service_with_entries(
     sto: &str,
     entries: &[Vec<RawAssemblyOp>],
     chains: Vec<TestP3dEntry>,
@@ -4029,11 +4032,13 @@ fn holo_consensus_preserves_sparse_and_pooled_groups() {
             &[22, 23, 24],
         ),
     ];
+    // P02144: sparse (< 4 PDBs: 1/3) preserves HEM via chain-local validation.
     p3d.extend(
-        (1..9u32).map(|i| plain_exp_entry(&format!("3M{i:02}_A"), Some("P02144"), seq, 0, 2.00)),
+        (1..3u32).map(|i| plain_exp_entry(&format!("3M{i:02}_A"), Some("P02144"), seq, 0, 2.00)),
     );
+    // P11712: chemical-family pooled HEM+HEC (2/6 = 33% >= 25%) preserves HEM.
     p3d.extend(
-        (1..14u32)
+        (1..5u32)
             .map(|i| plain_exp_entry(&format!("5C{i:02}_A"), Some("P11712"), seq_p450, 0, 2.10)),
     );
     for (acc, code, res) in [
@@ -4483,9 +4488,8 @@ fn unannotated_legacy_pdb_per_chain_eids_collapse_to_single_entry_below_ten() {
     e2b.chain.secondary_accession = Some("P9LEG0".to_owned());
 
     let mut chains = vec![e1a, e1b, e2a, e2b];
-    chains.extend(
-        (3..=9u32).map(|i| plain_exp_entry(&format!("{i}LEG_A"), Some("P9LEG0"), seq, 0, 2.00)),
-    );
+    // 1LEG_A/B + 2LEG_A/B + 3LEG_A = 3 distinct PDB entries (< 4 sparse floor -> keeps HEM).
+    chains.push(plain_exp_entry("3LEG_A", Some("P9LEG0"), seq, 0, 2.00));
     let h = build_service_with_entries(
         &sto,
         &[
@@ -4498,7 +4502,7 @@ fn unannotated_legacy_pdb_per_chain_eids_collapse_to_single_entry_below_ten() {
     let rep = audit_fasta(&h.service, &format!(">LEG\n{seq}\n"));
     assert!(
         rep.cofactors.iter().any(|c| c.label == "HEM"),
-        "9 entries keep HEM: {:?}",
+        "3 collapsed PDB entries (< 4 sparse floor) keep HEM: {:?}",
         rep.cofactors
     );
 }

@@ -2,16 +2,19 @@
 //! `INV-A2-1`, `INV-A2-2`) and `{Cys, His}` Donor-Shell Trilateration / Disjoint Metal Coordination
 //! Clique Detection (`INV-WAVE3-METAL-COORD-3D-1`, `INV-WAVE4-CORE-ANCHOR-UNION-1`, `INV-A2-3`, `INV-A2-4`).
 
+pub(super) use super::cys_matching_and_sasa::evaluate_disulfide_pair_candidate;
+use super::cys_matching_and_sasa::{
+    CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX, CYS_EXPOSED_SG_SASA_MIN_A2, DisulfideCandidateEdge,
+    compute_cys_sg_sasa_a2, count_backbone_cb_contacts_55a, disulfide_candidate_cost_milli_a,
+    solve_optimal_disulfide_matching,
+};
 use super::cys_metal_solver::{
     LigandDonorAtoms, MetalCliqueCommitState, MetalLigandNode, build_ligand_adjacency_csr,
     detect_metal_cliques_3, detect_metal_cliques_4,
 };
 use super::dto::{
-    ApoMetalTrilaterationMode, CysRedoxState, DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A,
-    DISULFIDE_CB_NERF_MAX_A, DISULFIDE_CB_SHORT_SEP_MAX_A, DISULFIDE_SG_CA_MAX_A,
-    DISULFIDE_SG_CB_MAX_A, DISULFIDE_SG_MAX_A, DISULFIDE_SG_MIN_A, DisulfideCysPairDto,
-    ExposedFreeCysDto, HseCoordinateMode, HseSapInput, MAX_REPORTED_CYS_AUDIT_ENTRIES,
-    SURFACE_LIABILITY_HSE_UP_MAX,
+    ApoMetalTrilaterationMode, CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto,
+    HseCoordinateMode, HseSapInput, MAX_REPORTED_CYS_AUDIT_ENTRIES, SURFACE_LIABILITY_HSE_UP_MAX,
 };
 use serde::{Deserialize, Serialize};
 
@@ -49,16 +52,16 @@ use super::thiolate_cluster::{
     ThiolateClusterCommit, run_dense_metallothionein_thiolate_cage_step,
 };
 use crate::nerf::{
-    AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq, dot, has_peptide_bond_continuity, sub,
+    AnchoredTorsionFrame, BackboneResidueAtoms, dot, has_peptide_bond_continuity, sub,
 };
 use crate::sidechain::{
     HisDonorAtoms, frame_has_authentic_sidechain_chis, try_reconstruct_cys_sg_from_frame,
     try_reconstruct_his_nd1_ne2_from_frame,
 };
-use crate::state3di::resolve_residue_cb;
+use crate::state3di::{CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, resolve_residue_cb};
 use pvault_core::types::{
-    ModelAtom, ModelAtomPos1, PolymerGapRun, Residue, canonicalize_polymer_gap_runs,
-    has_gap_run_at_slice, polymer_sep_slice,
+    ModelAtom, ModelAtomPos1, ModelAtomSpan1, PolymerGapRun, Residue,
+    canonicalize_polymer_gap_runs, has_gap_run_at_slice, polymer_sep_slice,
 };
 
 pub(super) struct CysAuditOutcome {
@@ -95,13 +98,18 @@ pub(super) struct IndexedCys {
     pub(super) sg: Option<[f32; 3]>,
 }
 
+#[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum DisulfidePairingPass {
-    /// Pair only cysteines carrying authentic reconstructed `SG` heavy-atom coordinates (`INV-A2-1`, `INV-A2-2`).
-    SgVerifiedOnly,
+    /// Pair cysteines carrying authentic reconstructed `SG` heavy-atom coordinates (`SgHeavyAtomVerified`
+    /// and symmetric quantized-NeRF `CbConvergentQuantizedSgFallback`, `INV-A2-1`, `INV-A2-2`).
+    SgBacked = 1,
     /// Pair any remaining unassigned cysteines (including `Cβ`-fallback when `chi_slab` is absent).
-    AllRemaining,
+    AllRemaining = 2,
 }
+
+const _: () = assert!(core::mem::size_of::<DisulfidePairingPass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisulfidePairingPass>>() == 1);
 
 #[inline]
 fn valid_chi_frame_for_input<'a>(input: &HseSapInput<'a>) -> Option<&'a AnchoredTorsionFrame> {
@@ -161,116 +169,6 @@ pub(super) fn effective_cys_metal_sep(
     }
 }
 
-/// Evaluates whether two cysteines form a covalent intra-chain disulfide bridge, returning a typed
-/// [`DisulfideCandidateGeom`] (`INV-T1-1`, `INV-A2-1`, `INV-A2-2`).
-///
-/// Uses exact reconstructed $S_\gamma\text{–}S_\gamma$ geometry (`[1.40, 2.55] Å`, Petersen et al. 1999)
-/// for [`DisulfideEvidenceKind::SgHeavyAtomVerified`]. When 8-bit quantized `NeRF` sidechain geometry places
-/// $S_\gamma\text{–}S_\gamma \in (2.55, 2.95]\text{ \AA}$, falls back to convergent $C_\alpha/C_\beta$
-/// verification ([`DisulfideEvidenceKind::CbConvergentQuantizedSgFallback`]), while strictly vetoing
-/// divergent free-thiol rotamers ($> 2.95\text{ \AA}$) and clashing coordinates ($< 1.40\text{ \AA}$).
-#[inline]
-pub(super) fn evaluate_disulfide_pair_candidate(
-    atoms: &[BackboneResidueAtoms],
-    gap_runs: &[PolymerGapRun],
-    a: IndexedCys,
-    b: IndexedCys,
-) -> Option<DisulfideCandidateGeom> {
-    if a.atom_idx == b.atom_idx {
-        return None;
-    }
-    let (i, j) = if a.atom_idx <= b.atom_idx {
-        (a.atom_idx, b.atom_idx)
-    } else {
-        (b.atom_idx, a.atom_idx)
-    };
-    let sep = effective_cys_metal_sep(atoms, gap_runs, i, j);
-    if sep < 2 {
-        return None;
-    }
-    let cb_i = resolve_residue_cb(&atoms[i]);
-    let cb_j = resolve_residue_cb(&atoms[j]);
-    let d_ca = sub(atoms[j].ca, atoms[i].ca);
-    let ca_sq = dot(d_ca, d_ca);
-    let d_cb = sub(cb_j, cb_i);
-    let cb_sq = dot(d_cb, d_cb);
-    if !ca_sq.is_finite() || !cb_sq.is_finite() {
-        return None;
-    }
-
-    let mut fallback_sg_dist: Option<f32> = None;
-    if let (Some(sg_a), Some(sg_b)) = (a.sg, b.sg) {
-        if ca_sq > DISULFIDE_SG_CA_MAX_A * DISULFIDE_SG_CA_MAX_A
-            || cb_sq > DISULFIDE_SG_CB_MAX_A * DISULFIDE_SG_CB_MAX_A
-        {
-            return None;
-        }
-        let sg_sq = dist_sq(sg_a, sg_b);
-        if !sg_sq.is_finite() || sg_sq < DISULFIDE_SG_MIN_A * DISULFIDE_SG_MIN_A {
-            return None;
-        }
-        if sg_sq <= DISULFIDE_SG_MAX_A * DISULFIDE_SG_MAX_A {
-            let sg_dist = sg_sq.sqrt();
-            return Some(DisulfideCandidateGeom {
-                rank_dist_a: sg_dist,
-                cb_dist_a: cb_sq.sqrt(),
-                ca_dist_a: ca_sq.sqrt(),
-                sg_dist_a: Some(sg_dist),
-                evidence: DisulfideEvidenceKind::SgHeavyAtomVerified,
-            });
-        }
-        if sg_sq > DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A * DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A {
-            return None;
-        }
-        fallback_sg_dist = Some(sg_sq.sqrt());
-    }
-
-    if ca_sq > DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A {
-        return None;
-    }
-    if cb_sq > DISULFIDE_CB_NERF_MAX_A * DISULFIDE_CB_NERF_MAX_A {
-        return None;
-    }
-    if sep <= 3 && cb_sq > DISULFIDE_CB_SHORT_SEP_MAX_A * DISULFIDE_CB_SHORT_SEP_MAX_A {
-        return None;
-    }
-    let cb_dist = cb_sq.sqrt();
-    let ca_dist = ca_sq.sqrt();
-    let cb_vec_i = sub(cb_i, atoms[i].ca);
-    let cb_vec_j = sub(cb_j, atoms[j].ca);
-    let proj_i = dot(d_ca, cb_vec_i);
-    let proj_j = dot(d_ca, cb_vec_j);
-    let convergent = proj_i > 0.0 && proj_j < 0.0;
-    let non_divergent = cb_dist <= ca_dist + 0.01 || (cb_dist < ca_dist + 0.30 && convergent);
-    if !non_divergent {
-        return None;
-    }
-    let passes_cb_gate = if sep <= 3 {
-        cb_dist <= DISULFIDE_CB_SHORT_SEP_MAX_A
-    } else if cb_dist <= 4.05 {
-        true
-    } else {
-        cb_dist <= DISULFIDE_CB_CUTOFF_A && convergent
-    };
-    if !passes_cb_gate {
-        return None;
-    }
-    let (rank_dist_a, evidence) = match fallback_sg_dist {
-        Some(sg_dist) => (
-            sg_dist,
-            DisulfideEvidenceKind::CbConvergentQuantizedSgFallback,
-        ),
-        None => (cb_dist, DisulfideEvidenceKind::CbConvergentNoSg),
-    };
-    Some(DisulfideCandidateGeom {
-        rank_dist_a,
-        cb_dist_a: cb_dist,
-        ca_dist_a: ca_dist,
-        sg_dist_a: fallback_sg_dist,
-        evidence,
-    })
-}
-
 struct DisulfidePairAccum<'a> {
     per_residue_state: &'a mut [Option<CysRedoxState>],
     disulfide_pairs: &'a mut Vec<DisulfideCysPairDto<ModelAtom>>,
@@ -287,40 +185,48 @@ fn pair_disulfide_cysteines_pass(
     pass: DisulfidePairingPass,
     accum: &mut DisulfidePairAccum<'_>,
 ) {
-    let mut candidates: Vec<(DisulfideCandidateGeom, usize, usize)> = Vec::new();
+    let mut candidates: Vec<DisulfideCandidateEdge> = Vec::new();
     for (idx_a, &a) in cys_entries.iter().enumerate() {
         if accum.per_residue_state[a.atom_idx].is_some()
             || is_mask_set(accum.register_untrusted_mask, a.atom_idx)
-            || (pass == DisulfidePairingPass::SgVerifiedOnly && a.sg.is_none())
+            || (pass == DisulfidePairingPass::SgBacked && a.sg.is_none())
         {
             continue;
         }
         for &b in cys_entries.iter().skip(idx_a + 1) {
             if accum.per_residue_state[b.atom_idx].is_some()
                 || is_mask_set(accum.register_untrusted_mask, b.atom_idx)
-                || (pass == DisulfidePairingPass::SgVerifiedOnly && b.sg.is_none())
+                || (pass == DisulfidePairingPass::SgBacked && b.sg.is_none())
             {
                 continue;
             }
             if let Some(geom) = evaluate_disulfide_pair_candidate(atoms, gap_runs, a, b) {
-                if pass == DisulfidePairingPass::SgVerifiedOnly
-                    && geom.evidence != DisulfideEvidenceKind::SgHeavyAtomVerified
+                if pass == DisulfidePairingPass::SgBacked
+                    && !matches!(
+                        geom.evidence,
+                        DisulfideEvidenceKind::SgHeavyAtomVerified
+                            | DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
+                    )
                 {
                     continue;
                 }
-                candidates.push((geom, a.atom_idx, b.atom_idx));
+                let (atom_i, atom_j) = if a.atom_idx <= b.atom_idx {
+                    (a.atom_idx, b.atom_idx)
+                } else {
+                    (b.atom_idx, a.atom_idx)
+                };
+                candidates.push(DisulfideCandidateEdge {
+                    atom_i,
+                    atom_j,
+                    cost_milli_a: disulfide_candidate_cost_milli_a(geom),
+                    geom,
+                });
             }
         }
     }
 
-    candidates.sort_by(|a, b| {
-        a.0.rank_dist_a
-            .total_cmp(&b.0.rank_dist_a)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-
-    for (geom, i, j) in candidates {
+    for edge in solve_optimal_disulfide_matching(&candidates) {
+        let (i, j, geom) = (edge.atom_i, edge.atom_j, edge.geom);
         if accum.per_residue_state[i].is_none() && accum.per_residue_state[j].is_none() {
             accum.per_residue_state[i] = Some(CysRedoxState::DisulfideBridged);
             accum.per_residue_state[j] = Some(CysRedoxState::DisulfideBridged);
@@ -455,14 +361,14 @@ struct PipelineOutcome {
     interchain_disulfide_cysteines_count: u16,
     metal_cys_count: u16,
     metal_coordinated_atoms: Vec<usize>,
-    clique_spans_1based: Vec<[u16; 2]>,
+    clique_spans_1based: Vec<ModelAtomSpan1>,
 }
 
 fn run_apo_metal_cliques_and_remaining_disulfides<F>(
     ctx: &MetalCliqueDetectCtx<'_>,
     per_residue_state: &mut [Option<CysRedoxState>],
     commit_atoms: &mut Vec<usize>,
-    clique_spans_1based: &mut Vec<[u16; 2]>,
+    clique_spans_1based: &mut Vec<ModelAtomSpan1>,
     clique_cys_count: &mut u16,
     mut run_disulfide_pass: F,
 ) where
@@ -577,7 +483,7 @@ fn run_disulfide_and_metal_pipeline(
             );
         };
 
-    run_disulfide_pass(DisulfidePairingPass::SgVerifiedOnly, per_residue_state);
+    run_disulfide_pass(DisulfidePairingPass::SgBacked, per_residue_state);
 
     let mut clique_spans_1based = Vec::new();
     let mut clique_atoms = Vec::new();
@@ -666,7 +572,7 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
     if sg_cys.len() < 2 {
         return mask;
     }
-    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    let mut candidates: Vec<DisulfideCandidateEdge> = Vec::new();
     for (idx_a, &a) in sg_cys.iter().enumerate() {
         for &b in sg_cys.iter().skip(idx_a + 1) {
             if let Some(geom) = evaluate_disulfide_pair_candidate(input.atoms, gap_runs, a, b)
@@ -676,19 +582,24 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
                         | DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
                 )
             {
-                candidates.push((geom.rank_dist_a, a.atom_idx, b.atom_idx));
+                let (atom_i, atom_j) = if a.atom_idx <= b.atom_idx {
+                    (a.atom_idx, b.atom_idx)
+                } else {
+                    (b.atom_idx, a.atom_idx)
+                };
+                candidates.push(DisulfideCandidateEdge {
+                    atom_i,
+                    atom_j,
+                    cost_milli_a: disulfide_candidate_cost_milli_a(geom),
+                    geom,
+                });
             }
         }
     }
-    candidates.sort_by(|x, y| {
-        x.0.total_cmp(&y.0)
-            .then_with(|| x.1.cmp(&y.1))
-            .then_with(|| x.2.cmp(&y.2))
-    });
-    for (_, i, j) in candidates {
-        if !mask[i] && !mask[j] {
-            mask[i] = true;
-            mask[j] = true;
+    for edge in solve_optimal_disulfide_matching(&candidates) {
+        if !mask[edge.atom_i] && !mask[edge.atom_j] {
+            mask[edge.atom_i] = true;
+            mask[edge.atom_j] = true;
         }
     }
     mask
@@ -700,7 +611,7 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
 #[must_use]
 pub fn detect_3d_metal_and_disulfide_anchor_spans_with_input(
     input: &HseSapInput<'_>,
-) -> (Vec<[u16; 2]>, Vec<[u16; 2]>) {
+) -> (Vec<ModelAtomSpan1>, Vec<ModelAtomSpan1>) {
     let Some(seq) = input.residues else {
         return (Vec::new(), Vec::new());
     };
@@ -732,7 +643,7 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_input(
     let disulfide_spans = out
         .disulfide_pairs
         .into_iter()
-        .map(|p| [p.res_i_1based.get(), p.res_j_1based.get()])
+        .filter_map(|p| ModelAtomSpan1::try_new(p.res_i_1based, p.res_j_1based))
         .collect();
     (out.clique_spans_1based, disulfide_spans)
 }
@@ -746,7 +657,7 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans(
     atoms: &[BackboneResidueAtoms],
     seq: &[Residue],
     motif_metal_ligand_mask: Option<&[bool]>,
-) -> (Vec<[u16; 2]>, Vec<[u16; 2]>) {
+) -> (Vec<ModelAtomSpan1>, Vec<ModelAtomSpan1>) {
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
         atoms,
         seq,
@@ -765,7 +676,7 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_masked(
     seq: &[Residue],
     motif_metal_ligand_mask: Option<&[bool]>,
     topology_exclude_mask: Option<&[bool]>,
-) -> (Vec<[u16; 2]>, Vec<[u16; 2]>) {
+) -> (Vec<ModelAtomSpan1>, Vec<ModelAtomSpan1>) {
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
         atoms,
         seq,
@@ -786,7 +697,7 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
     motif_metal_ligand_mask: Option<&[bool]>,
     topology_exclude_mask: Option<&[bool]>,
     gap_runs: &[PolymerGapRun],
-) -> (Vec<[u16; 2]>, Vec<[u16; 2]>) {
+) -> (Vec<ModelAtomSpan1>, Vec<ModelAtomSpan1>) {
     detect_3d_metal_and_disulfide_anchor_spans_with_input(&HseSapInput {
         residues: Some(seq),
         topology_exclude_mask,
@@ -839,6 +750,7 @@ pub(super) fn audit_3d_cysteines(
     // abstaining on register-untrusted Cys and their candidate disulfide partners (`INV-CORE-TEMPLATE-MUT-COMP-3`).
     let mut exposed_free_cysteines = Vec::new();
     let (mut exposed_free_cysteines_total_count, mut buried_free_cysteines_count) = (0u16, 0u16);
+    let mut ca_blocks: Option<Vec<CaBlockAabb>> = None;
     for entry in &cys_entries {
         let i = entry.atom_idx;
         if per_residue_state[i].is_some()
@@ -854,7 +766,19 @@ pub(super) fn audit_3d_cysteines(
             continue;
         }
         let up = frames[i].up;
-        if !is_mask_set(input.quaternary_interface_mask, i) && up <= SURFACE_LIABILITY_HSE_UP_MAX {
+        let is_exposed = !is_mask_set(input.quaternary_interface_mask, i)
+            && up <= SURFACE_LIABILITY_HSE_UP_MAX
+            && if let (Some(sg), Some(frame)) = (entry.sg, chi_frame) {
+                if ca_blocks.is_none() && len >= CA_BLOCK_MIN_CHAIN_LEN {
+                    ca_blocks = Some(CaBlockAabb::from_points_with(&input.atoms[..len], |a| a.ca));
+                }
+                compute_cys_sg_sasa_a2(input, seq, frame, i, sg, ca_blocks.as_deref())
+                    >= CYS_EXPOSED_SG_SASA_MIN_A2
+            } else {
+                count_backbone_cb_contacts_55a(input.atoms, seq, i)
+                    <= CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX
+            };
+        if is_exposed {
             per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
             exposed_free_cysteines_total_count =
                 exposed_free_cysteines_total_count.saturating_add(1);

@@ -49,6 +49,10 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         construct_residues: &seq,
         proj: &proj,
         redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
+        chi_frame: None,
+        canon_gaps: &[],
+        is_heteromeric_assembly1: false,
+        census: None,
         ca_blocks: std::cell::OnceCell::new(),
     };
 
@@ -64,8 +68,8 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         atoms: Cow::Owned(vec![5]),
         originally_empty_contacts: false,
     };
-    let sites_coloc = vec![make_pgd_site(), colocalized_6mo];
-    let (accepted_coloc, organic_coloc) = evaluate_resolved_sites(&sites_coloc, &env);
+    let mut sites_coloc = vec![make_pgd_site(), colocalized_6mo];
+    let (accepted_coloc, organic_coloc) = evaluate_resolved_sites(&mut sites_coloc, &env);
     assert_eq!(organic_coloc, vec![0]);
     assert!(
         accepted_coloc.iter().any(|a| a.code == code_pgd),
@@ -82,7 +86,8 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         atoms: Cow::Owned(vec![11]),
         originally_empty_contacts: false,
     };
-    let (accepted_distant, _) = evaluate_resolved_sites(&[make_pgd_site(), distant_6mo], &env);
+    let mut sites_distant = [make_pgd_site(), distant_6mo];
+    let (accepted_distant, _) = evaluate_resolved_sites(&mut sites_distant, &env);
     assert!(
         !accepted_distant.iter().any(|a| a.code == code_6mo),
         "Non-colocalized 6MO must be rejected: {accepted_distant:?}"
@@ -93,7 +98,8 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         atoms: Cow::Owned(vec![5]),
         originally_empty_contacts: false,
     };
-    let (accepted_alone, _) = evaluate_resolved_sites(&[standalone_6mo], &env);
+    let mut sites_alone = [standalone_6mo];
+    let (accepted_alone, _) = evaluate_resolved_sites(&mut sites_alone, &env);
     assert!(
         accepted_alone.is_empty(),
         "Standalone 6MO without pterin cofactor must be rejected: {accepted_alone:?}"
@@ -186,7 +192,7 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
         b22.classify_cofactor(),
         Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
     );
-    let (atoms0, seq, sites) = make_2fou_like_sites();
+    let (atoms0, seq, mut sites) = make_2fou_like_sites();
     let proj = AtomConstructProjection::<Construct>::identity(seq.len());
     let template_sg_disulfide_mask = vec![false; seq.len()];
     let env = SiteEvalEnv {
@@ -196,9 +202,13 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
         construct_residues: &seq,
         proj: &proj,
         redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
+        chi_frame: None,
+        canon_gaps: &[],
+        is_heteromeric_assembly1: false,
+        census: None,
         ca_blocks: std::cell::OnceCell::new(),
     };
-    let (accepted, coassist_organic) = evaluate_resolved_sites(&sites, &env);
+    let (accepted, coassist_organic) = evaluate_resolved_sites(&mut sites, &env);
     assert!(
         coassist_organic.is_empty(),
         "SmallMoleculeLigandOrInhibitor B22 must NEVER enter organic co-assist list: {coassist_organic:?}"

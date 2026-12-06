@@ -101,6 +101,9 @@ pub(crate) enum MonomerAssemblyOutcome {
         template_label: String,
         copies: u16,
         total_chains: u16,
+        /// Optional multi-PDB standalone consensus ratio `(homooligomer_pdbs, total_standalone_pdbs)`
+        /// when `total_standalone_pdbs >= 2` (`None` for single-PDB standalone assemblies).
+        consensus_pdbs: Option<(u16, u16)>,
     },
 }
 
