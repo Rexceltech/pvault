@@ -256,6 +256,9 @@ pub struct MpnnPartnerContext {
     pub residues: Vec<Residue>,
     /// Contiguous per-partner-atom chain IDs (`>= 1`, distinct per Biological Assembly 1 partner op).
     pub chain_ids: Vec<u16>,
+    /// Original polymer residue index (`0..=u16::MAX`, clamped from canonical polymer coordinates),
+    /// co-indexed with `atoms` and `chain_ids`.
+    pub partner_orig_res_idx: Vec<u16>,
     /// Partner-local missing-density and interface-crop gap runs (`1 <= atom_idx < partner_len`,
     /// strictly interior to a partner chain so `chain_ids[atom_idx] == chain_ids[atom_idx - 1]`).
     pub partner_gap_runs: Vec<PolymerGapRun>,
@@ -343,6 +346,8 @@ pub fn assemble_complex_backbone(
         || target.residues.len() != target_len
         || partner.residues.len() != partner_len
         || partner.chain_ids.len() != partner_len
+        || (!partner.partner_orig_res_idx.is_empty()
+            && partner.partner_orig_res_idx.len() != partner_len)
         || target
             .membrane_labels
             .is_some_and(|labels| labels.len() != target_len)

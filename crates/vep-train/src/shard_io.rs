@@ -1,4 +1,4 @@
-//! Flat 64-Byte-Aligned `PVVSHD01` Binary Shard Writer, Exclusive Output Directory Lock,
+//! Flat 64-Byte-Aligned `PVVSHD01`/`PVVSHD02` Binary Shard Writer, Exclusive Output Directory Lock,
 //! Generation-Scoped Crash-Atomic Cutover with Direct Directory `fsync`, RAII Rollback,
 //! Sequential One-Shard-at-a-Time Read-Back Verifier, and `manifest.json` Serialization
 //! (`INV-VEP-PVVSHD01-LAYOUT-1`, `INV-VEP-ATOMIC-IO-1`, `INV-VEP-TRANSITIVE-CV-1`).
@@ -6,14 +6,17 @@
 use crate::candidate_select::CandidateSelectionStats;
 use crate::folds::{CrossFoldLeakageReport, CrossFoldLeakageVerifier, HubCapSummary};
 use crate::types::{
-    AuxPresenceFlags, BACKBONE_COORD_FLOATS, NO_OFFSET, NUM_AA_CHANNELS, NUM_AUX_CONT_CHANNELS,
-    NUM_DEPTH_TIERS, NUM_HSE_CHANNELS, NUM_KINGDOM_RATE_CHANNELS, NUM_PVTOPO_STATES,
-    NUM_TIER_SCALAR_CHANNELS, PVVSHD_HEADER_BYTES, PVVSHD_MAGIC, PVVSHD_NUM_SECTIONS,
-    PVVSHD_RECORD_BYTES, PVVSHD_SECTION_ALIGN, PVVSHD_VERSION, RawVepRecord, RawVepSectionDesc,
-    RawVepShardHeader, STATE3DI_UNMODELED_CODE, StructureModality, VepCorpusStratum, align_up_64,
-    f16_bits_is_finite, f16_bits_to_f32, residue_aux_bits, unpack_dssp_3di_u8,
+    AuxPresenceFlags, BACKBONE_COORD_FLOATS, CofactorPocketBits, MAX_PARTNER_RESIDUES, NO_OFFSET,
+    NUM_AA_CHANNELS, NUM_AUX_CONT_CHANNELS, NUM_CLOSURE_3D_CHANNELS, NUM_COFACTOR_GEOM_CHANNELS,
+    NUM_DEPTH_TIERS, NUM_HSE_CHANNELS, NUM_INDEL_HMM_CHANNELS, NUM_KINGDOM_RATE_CHANNELS,
+    NUM_PVTOPO_STATES, NUM_TIER_SCALAR_CHANNELS, PVVSHD_HEADER_BYTES, PVVSHD_MAGIC,
+    PVVSHD_NUM_SECTIONS, PVVSHD_RECORD_BYTES, PVVSHD_SECTION_ALIGN, PVVSHD_VERSION, PVVSHD02_MAGIC,
+    PVVSHD02_NUM_SECTIONS, PVVSHD02_RECORD_BYTES, PVVSHD02_VERSION, RawVepRecord, RawVepRecordV2,
+    RawVepSectionDesc, RawVepShardHeader, RawVepShardHeaderV2, STATE3DI_UNMODELED_CODE,
+    StructureModality, VepCorpusStratum, VepShardFormatVersion, align_up_64, f16_bits_is_finite,
+    f16_bits_to_f32, residue_aux_bits, unpack_dssp_3di_u8,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use pvault_core::sha256::Sha256Hasher;
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -63,13 +66,37 @@ pub struct ExtractedVepItem {
     pub apc_edge_val_f16: Vec<u16>,
     /// `[L * 13]` `f16` bits (empty when `PVTOPO_V2` absent).
     pub pvtopo_posteriors_f16: Vec<u16>,
+    /// `PVVSHD02` `#22`: `[num_distinct_tiers * L * 20]` `u8` (empty in `V1` or no MSA).
+    pub evo_clade_jump_u8: Vec<u8>,
+    /// `PVVSHD02` `#23`: `[num_distinct_tiers * L * 20]` `u8` (empty in `V1` or no MSA).
+    pub evo_clade_depth_u8: Vec<u8>,
+    /// `PVVSHD02` `#24`: `[L * 4]` `f16` bits (`[p_md, p_dd, p_mi, p_ii]`, empty in `V1` or no MSA).
+    pub indel_hmm_trans_f16: Vec<u16>,
+    /// `PVVSHD02` `#25`: `[L]` `u8` 4-bit validity mask (empty in `V1` or no MSA).
+    pub indel_hmm_valid_u8: Vec<u8>,
+    /// `PVVSHD02` `#26`: `[L * 20]` `u8` quantized insertion AA simplex (empty in `V1` or no MSA).
+    pub indel_ins_aa_u8: Vec<u8>,
+    /// `PVVSHD02` `#27`: `[P * 12]` `f32` partner backbone coordinates (`0 <= P <= 256`, empty in `V1`).
+    pub partner_coord_n_ca_c_o_f32: Vec<f32>,
+    /// `PVVSHD02` `#28`: `[P]` `u32` packed `(chain_id | (orig_res_idx << 16))` (empty in `V1`).
+    pub partner_meta_u32: Vec<u32>,
+    /// `PVVSHD02` `#29`: `[L]` `u16` AA-agnostic `PV3DCOF2` pocket mask (empty in `V1` or no 3D).
+    pub cofactor_class_mask_u16: Vec<u16>,
+    /// `PVVSHD02` `#30`: `[L * 2]` `f16` bits (`[min_dist_norm, donor_density_norm]`, empty in `V1` or no 3D).
+    pub cofactor_geom_f16: Vec<u16>,
+    /// `PVVSHD02` `#31`: `[L * 5]` `f16` bits sequence-free 3D closure & H-bond counts (empty in `V1` or no 3D).
+    pub closure_3d_f16: Vec<u16>,
+    /// `PVVSHD02` `#32`: `[L]` `u8` backbone-only `IndelSsClass | (ca_bridge_valid << 7)` (empty in `V1` or no 3D).
+    pub indel_ss_class_u8: Vec<u8>,
 }
 
-/// Flat 1D CSR accumulator for a single `PVVSHD01` shard (`<= max_shard_bytes`).
+/// Flat 1D CSR accumulator for a single `PVVSHD01` or `PVVSHD02` shard (`<= max_shard_bytes`).
 #[derive(Clone, Debug)]
 pub struct PvvshdShardBuilder {
     shard_index: u32,
-    records: Vec<RawVepRecord>,
+    format: VepShardFormatVersion,
+    records_v1: Vec<RawVepRecord>,
+    records_v2: Vec<RawVepRecordV2>,
     accession_offsets: Vec<u32>,
     accession_bytes: Vec<u8>,
     aa_u8: Vec<u8>,
@@ -91,14 +118,35 @@ pub struct PvvshdShardBuilder {
     pvtopo_posteriors_f16: Vec<u16>,
     dssp_3di_u8: Vec<u8>,
     hse_up_down_f16: Vec<u16>,
+    // PVVSHD02 sections #22..#32 (empty in V1):
+    evo_clade_jump_u8: Vec<u8>,
+    evo_clade_depth_u8: Vec<u8>,
+    indel_hmm_trans_f16: Vec<u16>,
+    indel_hmm_valid_u8: Vec<u8>,
+    indel_ins_aa_u8: Vec<u8>,
+    partner_coord_n_ca_c_o_f32: Vec<f32>,
+    partner_meta_u32: Vec<u32>,
+    cofactor_class_mask_u16: Vec<u16>,
+    cofactor_geom_f16: Vec<u16>,
+    closure_3d_f16: Vec<u16>,
+    indel_ss_class_u8: Vec<u8>,
 }
 
 impl PvvshdShardBuilder {
+    /// Creates a `PVVSHD01` (`V1`) shard builder (backwards-compatible default).
     #[must_use]
     pub fn new(shard_index: u32) -> Self {
+        Self::with_format(shard_index, VepShardFormatVersion::V1)
+    }
+
+    /// Creates a shard builder configured explicitly for `PVVSHD01` (`V1`) or `PVVSHD02` (`V2`).
+    #[must_use]
+    pub fn with_format(shard_index: u32, format: VepShardFormatVersion) -> Self {
         Self {
             shard_index,
-            records: Vec::new(),
+            format,
+            records_v1: Vec::new(),
+            records_v2: Vec::new(),
             accession_offsets: vec![0u32],
             accession_bytes: Vec::new(),
             aa_u8: Vec::new(),
@@ -120,20 +168,40 @@ impl PvvshdShardBuilder {
             pvtopo_posteriors_f16: Vec::new(),
             dssp_3di_u8: Vec::new(),
             hse_up_down_f16: Vec::new(),
+            evo_clade_jump_u8: Vec::new(),
+            evo_clade_depth_u8: Vec::new(),
+            indel_hmm_trans_f16: Vec::new(),
+            indel_hmm_valid_u8: Vec::new(),
+            indel_ins_aa_u8: Vec::new(),
+            partner_coord_n_ca_c_o_f32: Vec::new(),
+            partner_meta_u32: Vec::new(),
+            cofactor_class_mask_u16: Vec::new(),
+            cofactor_geom_f16: Vec::new(),
+            closure_3d_f16: Vec::new(),
+            indel_ss_class_u8: Vec::new(),
         }
     }
 
     #[inline]
     #[must_use]
+    pub const fn format(&self) -> VepShardFormatVersion {
+        self.format
+    }
+
+    #[inline]
+    #[must_use]
     pub fn num_records(&self) -> usize {
-        self.records.len()
+        match self.format {
+            VepShardFormatVersion::V1 => self.records_v1.len(),
+            VepShardFormatVersion::V2 => self.records_v2.len(),
+        }
     }
 
     /// Estimated serialized byte footprint of the buffered shard (including header & alignment slack).
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
-        let bytes = PVVSHD_HEADER_BYTES
-            + self.records.len() * PVVSHD_RECORD_BYTES
+        let mut bytes = PVVSHD_HEADER_BYTES
+            + self.num_records() * self.format.record_bytes()
             + self.accession_offsets.len() * 4
             + self.accession_bytes.len()
             + self.aa_u8.len()
@@ -155,23 +223,40 @@ impl PvvshdShardBuilder {
             + self.pvtopo_posteriors_f16.len() * 2
             + self.dssp_3di_u8.len()
             + self.hse_up_down_f16.len() * 2
-            + PVVSHD_NUM_SECTIONS * PVVSHD_SECTION_ALIGN;
+            + self.format.num_sections() * PVVSHD_SECTION_ALIGN;
+        if self.format == VepShardFormatVersion::V2 {
+            bytes += self.evo_clade_jump_u8.len()
+                + self.evo_clade_depth_u8.len()
+                + self.indel_hmm_trans_f16.len() * 2
+                + self.indel_hmm_valid_u8.len()
+                + self.indel_ins_aa_u8.len()
+                + self.partner_coord_n_ca_c_o_f32.len() * 4
+                + self.partner_meta_u32.len() * 4
+                + self.cofactor_class_mask_u16.len() * 2
+                + self.cofactor_geom_f16.len() * 2
+                + self.closure_3d_f16.len() * 2
+                + self.indel_ss_class_u8.len();
+        }
         bytes as u64
     }
 
     /// Validates tensor shapes/finiteness and appends one extracted protein record into the flat
-    /// 1D CSR arrays, returning the populated `RawVepRecord` with assigned offsets.
-    pub fn push(&mut self, item: &ExtractedVepItem) -> Result<RawVepRecord> {
+    /// 1D CSR arrays, returning the populated `RawVepRecordV2` with assigned offsets.
+    pub fn push(&mut self, item: &ExtractedVepItem) -> Result<RawVepRecordV2> {
         let l = usize::from(item.record.seq_len);
-        validate_item_base_and_finiteness(item, l)?;
+        validate_item_base_and_finiteness(item, l, self.format)?;
 
-        let mut rec = item.record;
-        rec.res_offset = u64::try_from(self.aa_u8.len())?;
-        self.push_3d_sections(item, l, &mut rec)?;
-        self.push_msa_sections(item, l, &mut rec)?;
-        self.push_homolog_and_pvtopo(item, l, &mut rec)?;
+        let mut rec_v2 = RawVepRecordV2::from(item.record);
+        rec_v2.base.res_offset = u64::try_from(self.aa_u8.len())?;
+        self.push_3d_sections(item, l, &mut rec_v2)?;
+        self.push_partner_sections(item, &mut rec_v2)?;
+        self.push_msa_sections(item, l, &mut rec_v2)?;
+        self.push_homolog_and_pvtopo(item, l, &mut rec_v2.base)?;
 
-        self.records.push(rec);
+        match self.format {
+            VepShardFormatVersion::V1 => self.records_v1.push(rec_v2.base),
+            VepShardFormatVersion::V2 => self.records_v2.push(rec_v2),
+        }
         self.accession_bytes
             .extend_from_slice(item.accession.as_bytes());
         let next_acc_off = u32::try_from(self.accession_bytes.len())
@@ -181,19 +266,25 @@ impl PvvshdShardBuilder {
         self.aux_site_flags_u16
             .extend_from_slice(&item.aux_site_flags_u16);
         self.aux_cont_f16.extend_from_slice(&item.aux_cont_f16);
-        Ok(rec)
+        Ok(rec_v2)
     }
 
     fn push_3d_sections(
         &mut self,
         item: &ExtractedVepItem,
         l: usize,
-        rec: &mut RawVepRecord,
+        rec_v2: &mut RawVepRecordV2,
     ) -> Result<()> {
+        let rec = &mut rec_v2.base;
         if item.coord_n_ca_c_o_f32.is_empty() {
             ensure!(
-                item.dssp_3di_u8.is_empty() && item.hse_up_down_f16.is_empty(),
-                "ExtractedVepItem '{}' carries 3D geom tracks without 3D coords",
+                item.dssp_3di_u8.is_empty()
+                    && item.hse_up_down_f16.is_empty()
+                    && item.cofactor_class_mask_u16.is_empty()
+                    && item.cofactor_geom_f16.is_empty()
+                    && item.closure_3d_f16.is_empty()
+                    && item.indel_ss_class_u8.is_empty(),
+                "ExtractedVepItem '{}' carries 3D geom/cofactor/closure tracks without 3D coords",
                 item.accession
             );
             rec.coord_offset = NO_OFFSET;
@@ -207,6 +298,16 @@ impl PvvshdShardBuilder {
                 "ExtractedVepItem '{}' 3D coordinate/geometry lengths inconsistent with seq_len={l}",
                 item.accession
             );
+            if self.format == VepShardFormatVersion::V2 {
+                ensure!(
+                    item.cofactor_class_mask_u16.len() == l
+                        && item.cofactor_geom_f16.len() == l * NUM_COFACTOR_GEOM_CHANNELS
+                        && item.closure_3d_f16.len() == l * NUM_CLOSURE_3D_CHANNELS
+                        && item.indel_ss_class_u8.len() == l,
+                    "ExtractedVepItem '{}' PVVSHD02 3D cofactor/closure lengths inconsistent with seq_len={l}",
+                    item.accession
+                );
+            }
             rec.coord_offset = u64::try_from(self.coord_mask_u8.len())?;
             self.coord_n_ca_c_o_f32
                 .extend_from_slice(&item.coord_n_ca_c_o_f32);
@@ -215,6 +316,15 @@ impl PvvshdShardBuilder {
             self.dssp_3di_u8.extend_from_slice(&item.dssp_3di_u8);
             self.hse_up_down_f16
                 .extend_from_slice(&item.hse_up_down_f16);
+            if self.format == VepShardFormatVersion::V2 {
+                self.cofactor_class_mask_u16
+                    .extend_from_slice(&item.cofactor_class_mask_u16);
+                self.cofactor_geom_f16
+                    .extend_from_slice(&item.cofactor_geom_f16);
+                self.closure_3d_f16.extend_from_slice(&item.closure_3d_f16);
+                self.indel_ss_class_u8
+                    .extend_from_slice(&item.indel_ss_class_u8);
+            }
         }
 
         if item.sec_conf_n_ca_c_o_f32.is_empty() {
@@ -237,17 +347,64 @@ impl PvvshdShardBuilder {
         Ok(())
     }
 
+    fn push_partner_sections(
+        &mut self,
+        item: &ExtractedVepItem,
+        rec_v2: &mut RawVepRecordV2,
+    ) -> Result<()> {
+        if self.format == VepShardFormatVersion::V1 {
+            rec_v2.partner_offset = NO_OFFSET;
+            rec_v2.partner_count = 0;
+            return Ok(());
+        }
+        if item.partner_meta_u32.is_empty() {
+            ensure!(
+                item.partner_coord_n_ca_c_o_f32.is_empty(),
+                "ExtractedVepItem '{}' carries partner coords without partner_meta_u32",
+                item.accession
+            );
+            rec_v2.partner_offset = NO_OFFSET;
+            rec_v2.partner_count = 0;
+            return Ok(());
+        }
+        let p = item.partner_meta_u32.len();
+        ensure!(
+            p <= MAX_PARTNER_RESIDUES
+                && item.partner_coord_n_ca_c_o_f32.len() == p * BACKBONE_COORD_FLOATS,
+            "ExtractedVepItem '{}' partner backbone count {p} exceeds cap {MAX_PARTNER_RESIDUES} or coord length mismatch",
+            item.accession
+        );
+        rec_v2.partner_offset = u64::try_from(self.partner_meta_u32.len())?;
+        rec_v2.partner_count = u16::try_from(p)?;
+        self.partner_coord_n_ca_c_o_f32
+            .extend_from_slice(&item.partner_coord_n_ca_c_o_f32);
+        self.partner_meta_u32
+            .extend_from_slice(&item.partner_meta_u32);
+        Ok(())
+    }
+
     fn push_msa_sections(
         &mut self,
         item: &ExtractedVepItem,
         l: usize,
-        rec: &mut RawVepRecord,
+        rec_v2: &mut RawVepRecordV2,
     ) -> Result<()> {
+        let rec = &mut rec_v2.base;
         if item.deep_aa_target_f16.is_empty() {
+            ensure!(
+                item.evo_clade_jump_u8.is_empty()
+                    && item.evo_clade_depth_u8.is_empty()
+                    && item.indel_hmm_trans_f16.is_empty()
+                    && item.indel_hmm_valid_u8.is_empty()
+                    && item.indel_ins_aa_u8.is_empty(),
+                "ExtractedVepItem '{}' carries PVVSHD02 evo/indel MSA sections without MSA",
+                item.accession
+            );
             rec.msa_res_offset = NO_OFFSET;
             rec.shell_block_offset = NO_OFFSET;
             rec.tier_scalar_offset = NO_OFFSET;
             rec.apc_row_offset = NO_OFFSET;
+            rec_v2.evo_tier_res_offset = NO_OFFSET;
             return Ok(());
         }
         let dt = usize::from(rec.num_distinct_tiers);
@@ -263,6 +420,17 @@ impl PvvshdShardBuilder {
             "ExtractedVepItem '{}' MSA tensor lengths inconsistent with seq_len={l}, dt={dt}",
             item.accession
         );
+        if self.format == VepShardFormatVersion::V2 {
+            ensure!(
+                item.evo_clade_jump_u8.len() == dt * l * NUM_AA_CHANNELS
+                    && item.evo_clade_depth_u8.len() == dt * l * NUM_AA_CHANNELS
+                    && item.indel_hmm_trans_f16.len() == l * NUM_INDEL_HMM_CHANNELS
+                    && item.indel_hmm_valid_u8.len() == l
+                    && item.indel_ins_aa_u8.len() == l * NUM_AA_CHANNELS,
+                "ExtractedVepItem '{}' PVVSHD02 MSA evo/indel lengths inconsistent with seq_len={l}, dt={dt}",
+                item.accession
+            );
+        }
         rec.msa_res_offset = u64::try_from(self.deep_aa_target_f16.len() / NUM_AA_CHANNELS)?;
         self.deep_aa_target_f16
             .extend_from_slice(&item.deep_aa_target_f16);
@@ -295,6 +463,23 @@ impl PvvshdShardBuilder {
             .extend_from_slice(&item.apc_edge_dst_u16);
         self.apc_edge_val_f16
             .extend_from_slice(&item.apc_edge_val_f16);
+
+        if self.format == VepShardFormatVersion::V2 {
+            rec_v2.evo_tier_res_offset =
+                u64::try_from(self.evo_clade_jump_u8.len() / NUM_AA_CHANNELS)?;
+            self.evo_clade_jump_u8
+                .extend_from_slice(&item.evo_clade_jump_u8);
+            self.evo_clade_depth_u8
+                .extend_from_slice(&item.evo_clade_depth_u8);
+            self.indel_hmm_trans_f16
+                .extend_from_slice(&item.indel_hmm_trans_f16);
+            self.indel_hmm_valid_u8
+                .extend_from_slice(&item.indel_hmm_valid_u8);
+            self.indel_ins_aa_u8
+                .extend_from_slice(&item.indel_ins_aa_u8);
+        } else {
+            rec_v2.evo_tier_res_offset = NO_OFFSET;
+        }
         Ok(())
     }
 
@@ -332,14 +517,74 @@ impl PvvshdShardBuilder {
         Ok(())
     }
 
-    fn section_payloads(&self) -> [(&[u8], u32, &'static str, &'static str); PVVSHD_NUM_SECTIONS] {
+    fn v2_extension_payloads(&self) -> [(&[u8], u32, &'static str, &'static str); 11] {
         [
+            (&self.evo_clade_jump_u8, 1, "evo_clade_jump_u8", "uint8"),
+            (&self.evo_clade_depth_u8, 1, "evo_clade_depth_u8", "uint8"),
             (
-                bytemuck::cast_slice(&self.records),
+                bytemuck::cast_slice(&self.indel_hmm_trans_f16),
+                2,
+                "indel_hmm_trans_f16",
+                "float16",
+            ),
+            (&self.indel_hmm_valid_u8, 1, "indel_hmm_valid_u8", "uint8"),
+            (&self.indel_ins_aa_u8, 1, "indel_ins_aa_u8", "uint8"),
+            (
+                bytemuck::cast_slice(&self.partner_coord_n_ca_c_o_f32),
+                4,
+                "partner_coord_n_ca_c_o_f32",
+                "float32",
+            ),
+            (
+                bytemuck::cast_slice(&self.partner_meta_u32),
+                4,
+                "partner_meta_u32",
+                "uint32",
+            ),
+            (
+                bytemuck::cast_slice(&self.cofactor_class_mask_u16),
+                2,
+                "cofactor_class_mask_u16",
+                "uint16",
+            ),
+            (
+                bytemuck::cast_slice(&self.cofactor_geom_f16),
+                2,
+                "cofactor_geom_f16",
+                "float16",
+            ),
+            (
+                bytemuck::cast_slice(&self.closure_3d_f16),
+                2,
+                "closure_3d_f16",
+                "float16",
+            ),
+            (&self.indel_ss_class_u8, 1, "indel_ss_class_u8", "uint8"),
+        ]
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Declarative 22-entry PVVSHD01 base section table"
+    )]
+    fn section_payloads(&self) -> Vec<(&[u8], u32, &'static str, &'static str)> {
+        let records_entry = match self.format {
+            VepShardFormatVersion::V1 => (
+                bytemuck::cast_slice(&self.records_v1),
                 u32::try_from(PVVSHD_RECORD_BYTES).unwrap_or(192),
                 "records",
                 "RawVepRecord[192B]",
             ),
+            VepShardFormatVersion::V2 => (
+                bytemuck::cast_slice(&self.records_v2),
+                u32::try_from(PVVSHD02_RECORD_BYTES).unwrap_or(256),
+                "records",
+                "RawVepRecordV2[256B]",
+            ),
+        };
+        let mut out = Vec::with_capacity(self.format.num_sections());
+        out.extend_from_slice(&[
+            records_entry,
             (
                 bytemuck::cast_slice(&self.accession_offsets),
                 4,
@@ -431,7 +676,11 @@ impl PvvshdShardBuilder {
                 "hse_up_down_f16",
                 "float16",
             ),
-        ]
+        ]);
+        if self.format == VepShardFormatVersion::V2 {
+            out.extend_from_slice(&self.v2_extension_payloads());
+        }
+        out
     }
 
     /// Serializes this shard sequentially in one pass into `tmp_path` (`BufWriter` + `sync_all`),
@@ -443,36 +692,117 @@ impl PvvshdShardBuilder {
         final_filename: String,
     ) -> Result<ShardManifestEntry> {
         let payloads = self.section_payloads();
-        let (header, payload_sha_hex, section_manifests) = self.build_shard_header(&payloads)?;
-        let (written, full_sha_hex) = stream_aligned_shard(tmp_path, &header, &payloads)?;
+        let (header_bytes, header_crc32c, payload_sha_hex, section_manifests) =
+            self.build_shard_header_bytes(&payloads)?;
+        let (written, full_sha_hex) = stream_aligned_shard(tmp_path, &header_bytes, &payloads)?;
 
         Ok(ShardManifestEntry {
             filename: final_filename,
             shard_index: self.shard_index,
-            num_records: header.num_records,
-            total_residues: header.total_residues,
-            total_3d_residues: header.total_3d_residues,
-            total_msa_residues: header.total_msa_residues,
-            total_apc_edges: header.total_apc_edges,
+            num_records: u32::try_from(self.num_records())?,
+            total_residues: self.aa_u8.len() as u64,
+            total_3d_residues: self.coord_mask_u8.len() as u64,
+            total_msa_residues: (self.deep_aa_target_f16.len() / NUM_AA_CHANNELS) as u64,
+            total_apc_edges: self.apc_edge_dst_u16.len() as u64,
+            total_partner_residues: self.partner_meta_u32.len() as u64,
+            total_evo_tier_residues: (self.evo_clade_jump_u8.len() / NUM_AA_CHANNELS) as u64,
             byte_len: written as u64,
             sha256_hex: full_sha_hex,
             payload_sha256_hex: payload_sha_hex,
-            header_crc32c: header.header_crc32c,
+            header_crc32c,
             sections: section_manifests,
         })
     }
 
-    fn build_shard_header(
+    fn serialize_header_bytes(
         &self,
-        payloads: &[(&[u8], u32, &'static str, &'static str); PVVSHD_NUM_SECTIONS],
-    ) -> Result<(RawVepShardHeader, String, Vec<ShardSectionManifest>)> {
+        descs: &[RawVepSectionDesc],
+        payload_sha256: [u8; 32],
+    ) -> Result<([u8; PVVSHD_HEADER_BYTES], u32)> {
+        let total_residues = self.aa_u8.len() as u64;
+        let total_3d_residues = self.coord_mask_u8.len() as u64;
+        let total_msa_residues = (self.deep_aa_target_f16.len() / NUM_AA_CHANNELS) as u64;
+        let total_apc_edges = self.apc_edge_dst_u16.len() as u64;
+        let num_records = u32::try_from(self.num_records())?;
+        let mut header_bytes = [0u8; PVVSHD_HEADER_BYTES];
+
+        let header_crc32c = match self.format {
+            VepShardFormatVersion::V1 => {
+                let mut sections = [RawVepSectionDesc::default(); PVVSHD_NUM_SECTIONS];
+                sections.copy_from_slice(descs);
+                let mut header = RawVepShardHeader {
+                    magic: PVVSHD_MAGIC,
+                    version: PVVSHD_VERSION,
+                    shard_index: self.shard_index,
+                    num_records,
+                    num_sections: u32::try_from(PVVSHD_NUM_SECTIONS).unwrap_or(22),
+                    flags: 0,
+                    record_bytes: u32::try_from(PVVSHD_RECORD_BYTES).unwrap_or(192),
+                    total_residues,
+                    total_3d_residues,
+                    total_msa_residues,
+                    total_apc_edges,
+                    payload_sha256,
+                    reserved_prefix: [0u8; 28],
+                    header_crc32c: 0,
+                    sections,
+                    reserved_tail: [0u8; 368],
+                };
+                header.header_crc32c = header.compute_header_crc32c();
+                header_bytes.copy_from_slice(bytemuck::bytes_of(&header));
+                header.header_crc32c
+            }
+            VepShardFormatVersion::V2 => {
+                let mut sections = [RawVepSectionDesc::default(); PVVSHD02_NUM_SECTIONS];
+                sections.copy_from_slice(descs);
+                let mut header = RawVepShardHeaderV2 {
+                    magic: PVVSHD02_MAGIC,
+                    version: PVVSHD02_VERSION,
+                    shard_index: self.shard_index,
+                    num_records,
+                    num_sections: u32::try_from(PVVSHD02_NUM_SECTIONS).unwrap_or(33),
+                    flags: 0,
+                    record_bytes: u32::try_from(PVVSHD02_RECORD_BYTES).unwrap_or(256),
+                    total_residues,
+                    total_3d_residues,
+                    total_msa_residues,
+                    total_apc_edges,
+                    payload_sha256,
+                    reserved_prefix: [0u8; 28],
+                    header_crc32c: 0,
+                    sections,
+                    reserved_tail: [0u8; 104],
+                };
+                header.header_crc32c = header.compute_header_crc32c();
+                header_bytes.copy_from_slice(bytemuck::bytes_of(&header));
+                header.header_crc32c
+            }
+        };
+        Ok((header_bytes, header_crc32c))
+    }
+
+    fn build_shard_header_bytes(
+        &self,
+        payloads: &[(&[u8], u32, &'static str, &'static str)],
+    ) -> Result<(
+        [u8; PVVSHD_HEADER_BYTES],
+        u32,
+        String,
+        Vec<ShardSectionManifest>,
+    )> {
+        let expected_sections = self.format.num_sections();
+        ensure!(
+            payloads.len() == expected_sections,
+            "Section payload count {} != expected {expected_sections}",
+            payloads.len()
+        );
         let zero_pad = [0u8; PVVSHD_SECTION_ALIGN];
         let mut payload_hasher = Sha256Hasher::new();
-        let mut sections = [RawVepSectionDesc::default(); PVVSHD_NUM_SECTIONS];
-        let mut section_manifests = Vec::with_capacity(PVVSHD_NUM_SECTIONS);
+        let mut descs = Vec::with_capacity(expected_sections);
+        let mut section_manifests = Vec::with_capacity(expected_sections);
         let mut cursor = PVVSHD_HEADER_BYTES;
 
-        for (idx, &(bytes, elem_size, name, dtype)) in payloads.iter().enumerate() {
+        for &(bytes, elem_size, name, dtype) in payloads {
             let aligned_offset = align_up_64(cursor);
             let pre_pad = aligned_offset - cursor;
             if pre_pad > 0 {
@@ -489,12 +819,12 @@ impl PvvshdShardBuilder {
                 cursor = padded_end;
             }
 
-            sections[idx] = RawVepSectionDesc {
+            descs.push(RawVepSectionDesc {
                 offset: aligned_offset as u64,
                 byte_len: bytes.len() as u64,
                 crc32c: crc,
                 elem_size,
-            };
+            });
             section_manifests.push(ShardSectionManifest {
                 name: name.to_owned(),
                 offset: aligned_offset as u64,
@@ -506,30 +836,22 @@ impl PvvshdShardBuilder {
         }
 
         let payload_sha_digest = payload_hasher.finalize();
-        let mut header = RawVepShardHeader {
-            magic: PVVSHD_MAGIC,
-            version: PVVSHD_VERSION,
-            shard_index: self.shard_index,
-            num_records: u32::try_from(self.records.len())?,
-            num_sections: u32::try_from(PVVSHD_NUM_SECTIONS).unwrap_or(22),
-            flags: 0,
-            record_bytes: u32::try_from(PVVSHD_RECORD_BYTES).unwrap_or(192),
-            total_residues: self.aa_u8.len() as u64,
-            total_3d_residues: self.coord_mask_u8.len() as u64,
-            total_msa_residues: (self.deep_aa_target_f16.len() / NUM_AA_CHANNELS) as u64,
-            total_apc_edges: self.apc_edge_dst_u16.len() as u64,
-            payload_sha256: payload_sha_digest.to_bytes(),
-            reserved_prefix: [0u8; 28],
-            header_crc32c: 0,
-            sections,
-            reserved_tail: [0u8; 368],
-        };
-        header.header_crc32c = header.compute_header_crc32c();
-        Ok((header, payload_sha_digest.to_hex(), section_manifests))
+        let (header_bytes, header_crc32c) =
+            self.serialize_header_bytes(&descs, payload_sha_digest.to_bytes())?;
+        Ok((
+            header_bytes,
+            header_crc32c,
+            payload_sha_digest.to_hex(),
+            section_manifests,
+        ))
     }
 }
 
-fn validate_item_base_and_finiteness(item: &ExtractedVepItem, l: usize) -> Result<()> {
+fn validate_item_base_and_finiteness(
+    item: &ExtractedVepItem,
+    l: usize,
+    format: VepShardFormatVersion,
+) -> Result<()> {
     ensure!(
         l > 0
             && item.aa_u8.len() == l
@@ -572,13 +894,42 @@ fn validate_item_base_and_finiteness(item: &ExtractedVepItem, l: usize) -> Resul
         "ExtractedVepItem '{}' contains invalid packed dssp_3di_u8 code",
         item.accession
     );
+    if format == VepShardFormatVersion::V2 {
+        ensure!(
+            item.partner_coord_n_ca_c_o_f32
+                .iter()
+                .all(|v| v.is_finite())
+                && item
+                    .indel_hmm_trans_f16
+                    .iter()
+                    .all(|&b| f16_bits_is_finite(b))
+                && item
+                    .cofactor_geom_f16
+                    .iter()
+                    .all(|&b| f16_bits_is_finite(b))
+                && item.closure_3d_f16.iter().all(|&b| f16_bits_is_finite(b)),
+            "ExtractedVepItem '{}' contains non-finite PVVSHD02 partner/indel/cofactor/closure values",
+            item.accession
+        );
+        ensure!(
+            item.indel_hmm_valid_u8.iter().all(|&v| (v & !0x0F) == 0)
+                && item
+                    .cofactor_class_mask_u16
+                    .iter()
+                    .all(|&m| (m & !CofactorPocketBits::KNOWN_MASK) == 0)
+                && item.indel_ss_class_u8.iter().all(|&v| (v & 0x7F) <= 6)
+                && item.partner_meta_u32.iter().all(|&m| (m & 0xFFFF) >= 1),
+            "ExtractedVepItem '{}' violates PVVSHD02 bitmask/enum/partner chain_id bounds",
+            item.accession
+        );
+    }
     Ok(())
 }
 
 fn stream_aligned_shard(
     tmp_path: &Path,
-    header: &RawVepShardHeader,
-    payloads: &[(&[u8], u32, &'static str, &'static str); PVVSHD_NUM_SECTIONS],
+    hdr_bytes: &[u8; PVVSHD_HEADER_BYTES],
+    payloads: &[(&[u8], u32, &'static str, &'static str)],
 ) -> Result<(usize, String)> {
     let zero_pad = [0u8; PVVSHD_SECTION_ALIGN];
     let file = File::create(tmp_path)
@@ -586,7 +937,6 @@ fn stream_aligned_shard(
     let mut writer = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
     let mut full_hasher = Sha256Hasher::new();
 
-    let hdr_bytes = bytemuck::bytes_of(header);
     writer.write_all(hdr_bytes)?;
     full_hasher.update(hdr_bytes);
     let mut written = hdr_bytes.len();
@@ -797,13 +1147,27 @@ impl Drop for StagedVepShardSet {
 
 fn sweep_orphans_under_lock(out_dir: &Path) -> Result<()> {
     let manifest_path = out_dir.join(MANIFEST_FILENAME);
-    let active_shards: HashSet<String> = if manifest_path.exists() {
-        fs::read(&manifest_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<VepTrainManifest>(&bytes).ok())
-            .map_or_default(|m| m.shards.into_iter().map(|s| s.filename).collect())
-    } else {
-        HashSet::new()
+    // Fail closed: if `manifest.json` exists on disk and cannot be read or deserialized,
+    // return an error WITHOUT unlinking any existing `shard_*.pvvshd` files.
+    let active_shards: HashSet<String> = match fs::read(&manifest_path) {
+        Ok(bytes) => {
+            let manifest: VepTrainManifest = serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "Refusing orphan sweep: existing manifest {} failed to deserialize",
+                    manifest_path.display()
+                )
+            })?;
+            manifest.shards.into_iter().map(|s| s.filename).collect()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Refusing orphan sweep: failed to read existing manifest {}",
+                    manifest_path.display()
+                )
+            });
+        }
     };
 
     let active_refs: HashSet<&str> = active_shards.iter().map(String::as_str).collect();
@@ -835,111 +1199,152 @@ fn prune_unreferenced_shards(out_dir: &Path, active_shards: &HashSet<&str>) -> R
     Ok(())
 }
 
-/// Independently reads back every staged `.pvvshd` shard strictly ONE AT A TIME (never holding
-/// multiple shards in memory), verifying magic, version, 64B alignment, `header_crc32c`, all 20
-/// section `crc32c`s, `payload_sha256`, full-file `sha256`, finite values, probability simplex
-/// normalization, CSR edge bounds, and `0` cross-fold transitive leakage (`INV-VEP-ATOMIC-IO-1`,
-/// `INV-VEP-TRANSITIVE-CV-1`).
+/// Independently reads back every staged `.pvvshd` shard (`PVVSHD01` or `PVVSHD02`) strictly
+/// ONE AT A TIME (never holding multiple shards in memory), verifying magic, version, 64B
+/// alignment, `header_crc32c`, all section `crc32c`s (`22` for v1, `33` for v2), `payload_sha256`,
+/// full-file `sha256`, finite values, probability simplex normalization, CSR edge bounds,
+/// `PVVSHD02` sentinel/bitmask/partner/closure invariants, and `0` cross-fold transitive leakage
+/// (`INV-VEP-ATOMIC-IO-1`, `INV-VEP-TRANSITIVE-CV-1`).
 pub fn verify_staged_shards_sequential(
     staged: &[(&Path, &ShardManifestEntry)],
     hub_cap: &HubCapSummary,
 ) -> Result<CrossFoldLeakageReport> {
     let mut leakage_verifier = CrossFoldLeakageVerifier::new(hub_cap);
-
     for &(path, expected) in staged {
-        let mut buf = Vec::new();
-        {
-            let mut f = File::open(path)
-                .with_context(|| format!("Failed to open staged shard {}", path.display()))?;
-            f.read_to_end(&mut buf)?;
-        }
-        ensure!(
-            buf.len() as u64 == expected.byte_len,
-            "Staged shard {} byte length {} != expected {}",
-            path.display(),
-            buf.len(),
-            expected.byte_len
-        );
-        ensure!(
-            buf.len() >= PVVSHD_HEADER_BYTES && buf.len().is_multiple_of(PVVSHD_SECTION_ALIGN),
-            "Staged shard {} size {} violates 64B alignment",
-            path.display(),
-            buf.len()
-        );
-
-        let full_sha_hex = Sha256Hasher::digest(&buf).to_hex();
-        ensure!(
-            full_sha_hex == expected.sha256_hex,
-            "Staged shard {} full-file SHA-256 mismatch",
-            path.display()
-        );
-
-        let header: RawVepShardHeader = bytemuck::pod_read_unaligned(&buf[..PVVSHD_HEADER_BYTES]);
-        ensure!(
-            header.magic == PVVSHD_MAGIC
-                && header.version == PVVSHD_VERSION
-                && header.num_sections == u32::try_from(PVVSHD_NUM_SECTIONS).unwrap_or(20)
-                && header.record_bytes == u32::try_from(PVVSHD_RECORD_BYTES).unwrap_or(192),
-            "Staged shard {} invalid header magic/version/section metadata",
-            path.display()
-        );
-        ensure!(
-            header.header_crc32c == header.compute_header_crc32c(),
-            "Staged shard {} header_crc32c mismatch",
-            path.display()
-        );
-        let actual_payload_sha = Sha256Hasher::digest(&buf[PVVSHD_HEADER_BYTES..]).to_bytes();
-        ensure!(
-            actual_payload_sha == header.payload_sha256,
-            "Staged shard {} payload_sha256 mismatch",
-            path.display()
-        );
-
-        // Validate all 20 section bounds, 64B offsets, and CRC-32C checksums.
-        let mut sec_slices: [&[u8]; PVVSHD_NUM_SECTIONS] = [&[]; PVVSHD_NUM_SECTIONS];
-        for (idx, desc) in header.sections.iter().enumerate() {
-            let off = usize::try_from(desc.offset)?;
-            let len = usize::try_from(desc.byte_len)?;
-            ensure!(
-                off >= PVVSHD_HEADER_BYTES
-                    && off.is_multiple_of(PVVSHD_SECTION_ALIGN)
-                    && off.checked_add(len).is_some_and(|e| e <= buf.len()),
-                "Staged shard {} section {idx} out-of-bounds or unaligned",
-                path.display()
-            );
-            let slice = &buf[off..off + len];
-            ensure!(
-                crc32c::crc32c(slice) == desc.crc32c,
-                "Staged shard {} section {idx} CRC-32C mismatch",
-                path.display()
-            );
-            sec_slices[idx] = slice;
-        }
-
-        verify_shard_records_and_semantics(path, &header, &sec_slices, &mut leakage_verifier)?;
-        // `buf` dropped here before opening the next shard!
+        verify_one_staged_shard(path, expected, &mut leakage_verifier)?;
     }
 
     let report = leakage_verifier.finish();
     ensure!(
         report.is_zero_leakage(),
-        "Post-build cross-fold leakage detected across staged PVVSHD01 shards: {report:?}"
+        "Post-build cross-fold leakage detected across staged PVVSHD shards: {report:?}"
     );
     Ok(report)
 }
 
-fn verify_shard_records_and_semantics(
+fn verify_one_staged_shard(
     path: &Path,
-    header: &RawVepShardHeader,
-    sec: &[&[u8]; PVVSHD_NUM_SECTIONS],
-    leakage: &mut CrossFoldLeakageVerifier,
+    expected: &ShardManifestEntry,
+    leakage_verifier: &mut CrossFoldLeakageVerifier,
 ) -> Result<()> {
-    let n_rec = header.num_records as usize;
+    let mut buf = Vec::new();
+    {
+        let mut f = File::open(path)
+            .with_context(|| format!("Failed to open staged shard {}", path.display()))?;
+        f.read_to_end(&mut buf)?;
+    }
     ensure!(
-        sec[0].len() == n_rec * PVVSHD_RECORD_BYTES,
-        "Staged shard {} records section length mismatch",
+        buf.len() as u64 == expected.byte_len,
+        "Staged shard {} byte length {} != expected {}",
+        path.display(),
+        buf.len(),
+        expected.byte_len
+    );
+    ensure!(
+        buf.len() >= PVVSHD_HEADER_BYTES && buf.len().is_multiple_of(PVVSHD_SECTION_ALIGN),
+        "Staged shard {} size {} violates 64B alignment",
+        path.display(),
+        buf.len()
+    );
+
+    let full_sha_hex = Sha256Hasher::digest(&buf).to_hex();
+    ensure!(
+        full_sha_hex == expected.sha256_hex,
+        "Staged shard {} full-file SHA-256 mismatch",
         path.display()
     );
+
+    let actual_payload_sha = Sha256Hasher::digest(&buf[PVVSHD_HEADER_BYTES..]).to_bytes();
+    let Some(format) = VepShardFormatVersion::from_magic(&buf[..8]) else {
+        bail!(
+            "Staged shard {} unrecognized header magic {:?}",
+            path.display(),
+            &buf[..8]
+        );
+    };
+
+    match format {
+        VepShardFormatVersion::V1 => {
+            let header: RawVepShardHeader =
+                bytemuck::pod_read_unaligned(&buf[..PVVSHD_HEADER_BYTES]);
+            ensure!(
+                header.magic == PVVSHD_MAGIC
+                    && header.version == PVVSHD_VERSION
+                    && header.num_sections == u32::try_from(PVVSHD_NUM_SECTIONS).unwrap_or(22)
+                    && header.record_bytes == u32::try_from(PVVSHD_RECORD_BYTES).unwrap_or(192),
+                "Staged shard {} invalid PVVSHD01 header metadata",
+                path.display()
+            );
+            ensure!(
+                header.header_crc32c == header.compute_header_crc32c()
+                    && actual_payload_sha == header.payload_sha256,
+                "Staged shard {} header_crc32c or payload_sha256 mismatch",
+                path.display()
+            );
+            let sec_slices = validate_section_descs(path, &buf, &header.sections)?;
+            verify_v1_shard_records_and_semantics(
+                path,
+                header.num_records as usize,
+                &sec_slices,
+                leakage_verifier,
+            )
+        }
+        VepShardFormatVersion::V2 => {
+            let header: RawVepShardHeaderV2 =
+                bytemuck::pod_read_unaligned(&buf[..PVVSHD_HEADER_BYTES]);
+            ensure!(
+                header.magic == PVVSHD02_MAGIC
+                    && header.version == PVVSHD02_VERSION
+                    && header.num_sections == u32::try_from(PVVSHD02_NUM_SECTIONS).unwrap_or(33)
+                    && header.record_bytes == u32::try_from(PVVSHD02_RECORD_BYTES).unwrap_or(256),
+                "Staged shard {} invalid PVVSHD02 header metadata",
+                path.display()
+            );
+            ensure!(
+                header.header_crc32c == header.compute_header_crc32c()
+                    && actual_payload_sha == header.payload_sha256,
+                "Staged shard {} header_crc32c or payload_sha256 mismatch",
+                path.display()
+            );
+            let sec_slices = validate_section_descs(path, &buf, &header.sections)?;
+            verify_v2_shard_records_and_semantics(
+                path,
+                header.num_records as usize,
+                &sec_slices,
+                leakage_verifier,
+            )
+        }
+    }
+}
+
+fn validate_section_descs<'a>(
+    path: &Path,
+    buf: &'a [u8],
+    descs: &[RawVepSectionDesc],
+) -> Result<Vec<&'a [u8]>> {
+    let mut slices = Vec::with_capacity(descs.len());
+    for (idx, desc) in descs.iter().enumerate() {
+        let off = usize::try_from(desc.offset)?;
+        let len = usize::try_from(desc.byte_len)?;
+        ensure!(
+            off >= PVVSHD_HEADER_BYTES
+                && off.is_multiple_of(PVVSHD_SECTION_ALIGN)
+                && off.checked_add(len).is_some_and(|e| e <= buf.len()),
+            "Staged shard {} section {idx} out-of-bounds or unaligned",
+            path.display()
+        );
+        let slice = &buf[off..off + len];
+        ensure!(
+            crc32c::crc32c(slice) == desc.crc32c,
+            "Staged shard {} section {idx} CRC-32C mismatch",
+            path.display()
+        );
+        slices.push(slice);
+    }
+    Ok(slices)
+}
+
+fn verify_common_v1_section_globals(path: &Path, sec: &[&[u8]]) -> Result<()> {
     let coord_f32: &[f32] = bytemuck::cast_slice(sec[6]);
     let sec_conf_f32: &[f32] = bytemuck::cast_slice(sec[9]);
     let apc_val: &[u16] = bytemuck::cast_slice(sec[18]);
@@ -974,6 +1379,21 @@ fn verify_shard_records_and_semantics(
         "Staged shard {} contains out-of-range or non-finite hse_up_down_f16 values",
         path.display()
     );
+    Ok(())
+}
+
+fn verify_v1_shard_records_and_semantics(
+    path: &Path,
+    n_rec: usize,
+    sec: &[&[u8]],
+    leakage: &mut CrossFoldLeakageVerifier,
+) -> Result<()> {
+    ensure!(
+        sec[0].len() == n_rec * PVVSHD_RECORD_BYTES,
+        "Staged shard {} records section length mismatch",
+        path.display()
+    );
+    verify_common_v1_section_globals(path, sec)?;
 
     for r_idx in 0..n_rec {
         let rec: RawVepRecord = bytemuck::pod_read_unaligned(
@@ -992,11 +1412,338 @@ fn verify_shard_records_and_semantics(
     Ok(())
 }
 
+fn verify_v2_section_globals(path: &Path, sec: &[&[u8]]) -> Result<()> {
+    let indel_trans: &[u16] = bytemuck::cast_slice(sec[24]);
+    let indel_valid: &[u8] = sec[25];
+    let partner_coords: &[f32] = bytemuck::cast_slice(sec[27]);
+    let partner_meta: &[u32] = bytemuck::cast_slice(sec[28]);
+    let cofactor_mask: &[u16] = bytemuck::cast_slice(sec[29]);
+    let cofactor_geom: &[u16] = bytemuck::cast_slice(sec[30]);
+    let closure_3d: &[u16] = bytemuck::cast_slice(sec[31]);
+    let indel_ss: &[u8] = sec[32];
+
+    ensure!(
+        indel_trans
+            .iter()
+            .all(|&b| { f16_bits_is_finite(b) && (0.0..=1.0).contains(&f16_bits_to_f32(b)) }),
+        "Staged shard {} contains non-finite or out-of-range indel_hmm_trans_f16",
+        path.display()
+    );
+    ensure!(
+        indel_valid.iter().all(|&v| (v & !0x0F) == 0),
+        "Staged shard {} contains invalid indel_hmm_valid_u8 bits",
+        path.display()
+    );
+    ensure!(
+        partner_coords.iter().all(|v| v.is_finite()),
+        "Staged shard {} contains non-finite partner_coord_n_ca_c_o_f32",
+        path.display()
+    );
+    ensure!(
+        partner_meta.iter().all(|&m| (m & 0xFFFF) >= 1),
+        "Staged shard {} contains partner_meta_u32 with chain_id == 0",
+        path.display()
+    );
+    ensure!(
+        cofactor_mask
+            .iter()
+            .all(|&m| (m & !CofactorPocketBits::KNOWN_MASK) == 0),
+        "Staged shard {} contains unknown cofactor_class_mask_u16 bits",
+        path.display()
+    );
+    ensure!(
+        cofactor_geom
+            .iter()
+            .all(|&b| { f16_bits_is_finite(b) && (0.0..=1.0).contains(&f16_bits_to_f32(b)) }),
+        "Staged shard {} contains non-finite or out-of-range cofactor_geom_f16",
+        path.display()
+    );
+    ensure!(
+        closure_3d.len().is_multiple_of(NUM_CLOSURE_3D_CHANNELS),
+        "Staged shard {} closure_3d_f16 length not a multiple of {NUM_CLOSURE_3D_CHANNELS}",
+        path.display()
+    );
+    for chunk in closure_3d.as_chunks::<NUM_CLOSURE_3D_CHANNELS>().0 {
+        for (ch, &bits) in chunk.iter().enumerate() {
+            ensure!(
+                f16_bits_is_finite(bits),
+                "Staged shard {} contains non-finite closure_3d_f16",
+                path.display()
+            );
+            let v = f16_bits_to_f32(bits);
+            let hi = if ch < 2 { 1.5 } else { 1.0 };
+            ensure!(
+                (0.0..=hi).contains(&v),
+                "Staged shard {} closure_3d_f16 ch={ch} value {v} out of [0, {hi}]",
+                path.display()
+            );
+        }
+    }
+    ensure!(
+        indel_ss.iter().all(|&v| (v & 0x7F) <= 6),
+        "Staged shard {} contains out-of-range indel_ss_class_u8 code",
+        path.display()
+    );
+    Ok(())
+}
+
+fn verify_v2_shard_records_and_semantics(
+    path: &Path,
+    n_rec: usize,
+    sec: &[&[u8]],
+    leakage: &mut CrossFoldLeakageVerifier,
+) -> Result<()> {
+    ensure!(
+        sec.len() == PVVSHD02_NUM_SECTIONS,
+        "Staged shard {} expected {PVVSHD02_NUM_SECTIONS} sections, got {}",
+        path.display(),
+        sec.len()
+    );
+    ensure!(
+        sec[0].len() == n_rec * PVVSHD02_RECORD_BYTES,
+        "Staged shard {} PVVSHD02 records section length mismatch",
+        path.display()
+    );
+    verify_common_v1_section_globals(path, sec)?;
+    verify_v2_section_globals(path, sec)?;
+
+    for r_idx in 0..n_rec {
+        let rec: RawVepRecordV2 = bytemuck::pod_read_unaligned(
+            &sec[0][r_idx * PVVSHD02_RECORD_BYTES..(r_idx + 1) * PVVSHD02_RECORD_BYTES],
+        );
+        ensure!(
+            rec.reserved_v2.iter().all(|&b| b == 0),
+            "Staged shard {} record {r_idx} non-zero reserved_v2 bytes",
+            path.display()
+        );
+        ensure!(
+            rec.base.fold_id < 5
+                && VepCorpusStratum::from_u8(rec.base.stratum).is_some()
+                && StructureModality::from_u8(rec.base.modality).is_some(),
+            "Staged shard {} record {r_idx} invalid fold_id/stratum/modality",
+            path.display()
+        );
+        leakage.observe_record(&rec.base);
+        verify_one_record_tensors(path, r_idx, &rec.base, sec)?;
+        verify_one_record_v2_tensors(path, r_idx, &rec, sec)?;
+    }
+    Ok(())
+}
+
+fn verify_one_record_v2_tensors(
+    path: &Path,
+    r_idx: usize,
+    rec: &RawVepRecordV2,
+    sec: &[&[u8]],
+) -> Result<()> {
+    let l = usize::from(rec.base.seq_len);
+    verify_one_record_v2_partners(path, r_idx, rec, sec)?;
+    verify_one_record_v2_msa(path, r_idx, rec, l, sec)?;
+    verify_one_record_v2_struct(path, r_idx, rec, l, sec)
+}
+
+fn verify_one_record_v2_partners(
+    path: &Path,
+    r_idx: usize,
+    rec: &RawVepRecordV2,
+    sec: &[&[u8]],
+) -> Result<()> {
+    let partner_coords: &[f32] = bytemuck::cast_slice(sec[27]);
+    let partner_meta: &[u32] = bytemuck::cast_slice(sec[28]);
+    let p_cnt = usize::from(rec.partner_count);
+    ensure!(
+        p_cnt <= MAX_PARTNER_RESIDUES,
+        "Staged shard {} record {r_idx} partner_count={p_cnt} > {MAX_PARTNER_RESIDUES}",
+        path.display()
+    );
+    if p_cnt == 0 {
+        ensure!(
+            rec.partner_offset == NO_OFFSET,
+            "Staged shard {} record {r_idx} partner_count==0 must have partner_offset==NO_OFFSET",
+            path.display()
+        );
+        return Ok(());
+    }
+    let p_off = usize::try_from(rec.partner_offset)?;
+    ensure!(
+        p_off
+            .checked_add(p_cnt)
+            .is_some_and(|e| e <= partner_meta.len())
+            && p_off
+                .checked_add(p_cnt)
+                .and_then(|v| v.checked_mul(BACKBONE_COORD_FLOATS))
+                .is_some_and(|e| e <= partner_coords.len()),
+        "Staged shard {} record {r_idx} partner_offset out of bounds",
+        path.display()
+    );
+    for w in partner_meta[p_off..p_off + p_cnt].windows(2) {
+        let k0 = (w[0] & 0xFFFF, w[0] >> 16);
+        let k1 = (w[1] & 0xFFFF, w[1] >> 16);
+        ensure!(
+            k0 <= k1,
+            "Staged shard {} record {r_idx} partner_meta_u32 not ordered by (chain_id, orig_res_idx)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn verify_one_record_v2_msa(
+    path: &Path,
+    r_idx: usize,
+    rec: &RawVepRecordV2,
+    l: usize,
+    sec: &[&[u8]],
+) -> Result<()> {
+    if rec.base.msa_res_offset == NO_OFFSET {
+        ensure!(
+            rec.evo_tier_res_offset == NO_OFFSET,
+            "Staged shard {} record {r_idx} evo_tier_res_offset set without MSA",
+            path.display()
+        );
+        return Ok(());
+    }
+    let evo_jump = sec[22];
+    let evo_depth = sec[23];
+    let indel_trans: &[u16] = bytemuck::cast_slice(sec[24]);
+    let indel_valid = sec[25];
+    let indel_ins_aa = sec[26];
+
+    let dt = usize::from(rec.base.num_distinct_tiers);
+    let evo_off = usize::try_from(rec.evo_tier_res_offset)?;
+    let evo_start = evo_off
+        .checked_mul(NUM_AA_CHANNELS)
+        .context("evo_start overflow")?;
+    let evo_len = dt
+        .checked_mul(l)
+        .and_then(|v| v.checked_mul(NUM_AA_CHANNELS))
+        .context("evo_len overflow")?;
+    ensure!(
+        evo_start
+            .checked_add(evo_len)
+            .is_some_and(|e| e <= evo_jump.len() && e <= evo_depth.len()),
+        "Staged shard {} record {r_idx} evo_tier_res_offset out of bounds",
+        path.display()
+    );
+    for (&j, &d) in evo_jump[evo_start..evo_start + evo_len]
+        .iter()
+        .zip(&evo_depth[evo_start..evo_start + evo_len])
+    {
+        ensure!(
+            j != 0 || d == 0,
+            "Staged shard {} record {r_idx} evo_clade_depth_u8={d} non-zero where evo_clade_jump_u8==0",
+            path.display()
+        );
+    }
+
+    let m_off = usize::try_from(rec.base.msa_res_offset)?;
+    ensure!(
+        m_off.checked_add(l).is_some_and(|e| e <= indel_valid.len())
+            && m_off
+                .checked_add(l)
+                .and_then(|v| v.checked_mul(NUM_INDEL_HMM_CHANNELS))
+                .is_some_and(|e| e <= indel_trans.len())
+            && m_off
+                .checked_add(l)
+                .and_then(|v| v.checked_mul(NUM_AA_CHANNELS))
+                .is_some_and(|e| e <= indel_ins_aa.len()),
+        "Staged shard {} record {r_idx} indel HMM sections out of bounds",
+        path.display()
+    );
+    for c in 0..l {
+        let vmask = indel_valid[m_off + c];
+        let t_base = (m_off + c) * NUM_INDEL_HMM_CHANNELS;
+        for ch in 0..NUM_INDEL_HMM_CHANNELS {
+            if (vmask & (1u8 << ch)) == 0 {
+                ensure!(
+                    indel_trans[t_base + ch] == 0,
+                    "Staged shard {} record {r_idx} col {c} ch {ch} invalid HMM channel non-zero",
+                    path.display()
+                );
+            }
+        }
+        let aa_base = (m_off + c) * NUM_AA_CHANNELS;
+        let aa_sum: u32 = indel_ins_aa[aa_base..aa_base + NUM_AA_CHANNELS]
+            .iter()
+            .map(|&v| u32::from(v))
+            .sum();
+        ensure!(
+            aa_sum == 0 || aa_sum == 255,
+            "Staged shard {} record {r_idx} col {c} indel_ins_aa_u8 simplex sum={aa_sum} != 0|255",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn verify_one_record_v2_struct(
+    path: &Path,
+    r_idx: usize,
+    rec: &RawVepRecordV2,
+    l: usize,
+    sec: &[&[u8]],
+) -> Result<()> {
+    if rec.base.coord_offset == NO_OFFSET {
+        return Ok(());
+    }
+    let coord_mask = sec[7];
+    let cofactor_mask: &[u16] = bytemuck::cast_slice(sec[29]);
+    let cofactor_geom: &[u16] = bytemuck::cast_slice(sec[30]);
+    let closure_3d: &[u16] = bytemuck::cast_slice(sec[31]);
+    let indel_ss = sec[32];
+
+    let c_off = usize::try_from(rec.base.coord_offset)?;
+    ensure!(
+        c_off
+            .checked_add(l)
+            .is_some_and(|e| e <= cofactor_mask.len() && e <= indel_ss.len())
+            && c_off
+                .checked_add(l)
+                .and_then(|v| v.checked_mul(NUM_COFACTOR_GEOM_CHANNELS))
+                .is_some_and(|e| e <= cofactor_geom.len())
+            && c_off
+                .checked_add(l)
+                .and_then(|v| v.checked_mul(NUM_CLOSURE_3D_CHANNELS))
+                .is_some_and(|e| e <= closure_3d.len()),
+        "Staged shard {} record {r_idx} PVVSHD02 3D cofactor/closure out of bounds",
+        path.display()
+    );
+    for c in 0..l {
+        let idx = c_off + c;
+        if cofactor_mask[idx] == 0 {
+            let g_base = idx * NUM_COFACTOR_GEOM_CHANNELS;
+            ensure!(
+                cofactor_geom[g_base] == 0 && cofactor_geom[g_base + 1] == 0,
+                "Staged shard {} record {r_idx} col {c} cofactor_geom non-zero when mask==0",
+                path.display()
+            );
+        }
+        let cl_base = idx * NUM_CLOSURE_3D_CHANNELS;
+        if coord_mask[idx] == 0 {
+            ensure!(
+                indel_ss[idx] == 0
+                    && closure_3d[cl_base..cl_base + NUM_CLOSURE_3D_CHANNELS]
+                        .iter()
+                        .all(|&b| b == 0),
+                "Staged shard {} record {r_idx} col {c} closure_3d/indel_ss non-zero on unmodeled site",
+                path.display()
+            );
+        } else if (indel_ss[idx] & 0x80) == 0 {
+            ensure!(
+                closure_3d[cl_base] == 0 && closure_3d[cl_base + 1] == 0,
+                "Staged shard {} record {r_idx} col {c} ca_bridge channels non-zero when ca_bridge_valid==0",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn verify_one_record_tensors(
     path: &Path,
     r_idx: usize,
     rec: &RawVepRecord,
-    sec: &[&[u8]; PVVSHD_NUM_SECTIONS],
+    sec: &[&[u8]],
 ) -> Result<()> {
     let l = usize::from(rec.seq_len);
     let res_off = usize::try_from(rec.res_offset)?;
@@ -1200,6 +1947,10 @@ pub struct ShardManifestEntry {
     pub total_3d_residues: u64,
     pub total_msa_residues: u64,
     pub total_apc_edges: u64,
+    #[serde(default)]
+    pub total_partner_residues: u64,
+    #[serde(default)]
+    pub total_evo_tier_residues: u64,
     pub byte_len: u64,
     pub sha256_hex: String,
     pub payload_sha256_hex: String,
@@ -1216,6 +1967,8 @@ pub struct VepCoverageSummary {
     pub total_msa_residues: u64,
     pub total_conformers: u64,
     pub total_apc_edges: u64,
+    #[serde(default)]
+    pub total_partner_residues: u64,
     pub by_stratum: BTreeMap<String, usize>,
     pub by_fold: [usize; 5],
     pub with_3d_coords: usize,
@@ -1235,9 +1988,22 @@ pub struct VepCoverageSummary {
     pub with_msa: usize,
     pub with_homologs: usize,
     pub with_phylo_kingdom_rate: usize,
+    #[serde(default)]
+    pub with_partner_3d: usize,
+    #[serde(default)]
+    pub with_cofactor_3d: usize,
+    #[serde(default)]
+    pub with_clade_jump: usize,
+    #[serde(default)]
+    pub with_indel_hmm: usize,
 }
 
 impl VepCoverageSummary {
+    pub fn observe_record_v2(&mut self, rec: &RawVepRecordV2, apc_edges: u64) {
+        self.observe_record(&rec.base, apc_edges);
+        self.total_partner_residues += u64::from(rec.partner_count);
+    }
+
     pub fn observe_record(&mut self, rec: &RawVepRecord, apc_edges: u64) {
         self.total_clusters += 1;
         let l = u64::from(rec.seq_len);
@@ -1308,6 +2074,18 @@ impl VepCoverageSummary {
         }
         if flags.contains(AuxPresenceFlags::PHYLO_KINGDOM_RATE) {
             self.with_phylo_kingdom_rate += 1;
+        }
+        if flags.contains(AuxPresenceFlags::HAS_PARTNER_3D) {
+            self.with_partner_3d += 1;
+        }
+        if flags.contains(AuxPresenceFlags::HAS_COFACTOR_3D) {
+            self.with_cofactor_3d += 1;
+        }
+        if flags.contains(AuxPresenceFlags::HAS_CLADE_JUMP) {
+            self.with_clade_jump += 1;
+        }
+        if flags.contains(AuxPresenceFlags::HAS_INDEL_HMM) {
+            self.with_indel_hmm += 1;
         }
     }
 }
@@ -1446,7 +2224,87 @@ mod tests {
             apc_edge_dst_u16: vec![15u16],
             apc_edge_val_f16: vec![f32_to_f16_bits(0.25)],
             pvtopo_posteriors_f16: pvtopo,
+            evo_clade_jump_u8: Vec::new(),
+            evo_clade_depth_u8: Vec::new(),
+            indel_hmm_trans_f16: Vec::new(),
+            indel_hmm_valid_u8: Vec::new(),
+            indel_ins_aa_u8: Vec::new(),
+            partner_coord_n_ca_c_o_f32: Vec::new(),
+            partner_meta_u32: Vec::new(),
+            cofactor_class_mask_u16: Vec::new(),
+            cofactor_geom_f16: Vec::new(),
+            closure_3d_f16: Vec::new(),
+            indel_ss_class_u8: Vec::new(),
         }
+    }
+
+    fn make_synthetic_v2_item(
+        acc: &str,
+        fold_id: u8,
+        u30_cid: u32,
+        seq_hash: u64,
+    ) -> ExtractedVepItem {
+        let mut item = make_synthetic_item(acc, fold_id, u30_cid, seq_hash);
+        let l = usize::from(item.record.seq_len);
+        let mut flags = AuxPresenceFlags(item.record.aux_flags);
+        flags.insert(AuxPresenceFlags::HAS_PARTNER_3D);
+        flags.insert(AuxPresenceFlags::HAS_COFACTOR_3D);
+        flags.insert(AuxPresenceFlags::HAS_CLADE_JUMP);
+        flags.insert(AuxPresenceFlags::HAS_INDEL_HMM);
+        item.record.aux_flags = flags.bits();
+
+        let mut jump = vec![0u8; l * NUM_AA_CHANNELS];
+        let mut depth = vec![0u8; l * NUM_AA_CHANNELS];
+        for c in 0..l {
+            jump[c * 20] = 200;
+            depth[c * 20] = 120;
+        }
+        let mut indel_trans = vec![0u16; l * NUM_INDEL_HMM_CHANNELS];
+        let mut indel_valid = vec![0u8; l];
+        let mut indel_ins_aa = vec![0u8; l * NUM_AA_CHANNELS];
+        let ins_q = quantize_simplex_20_u8(&[0.05; 20]);
+        for c in 1..(l - 1) {
+            indel_valid[c] = 0b1101;
+            indel_trans[c * 4] = f32_to_f16_bits(0.10);
+            indel_trans[c * 4 + 2] = f32_to_f16_bits(0.05);
+            indel_trans[c * 4 + 3] = f32_to_f16_bits(0.50);
+            indel_ins_aa[c * 20..(c + 1) * 20].copy_from_slice(&ins_q);
+        }
+        let mut cof_mask = vec![0u16; l];
+        let mut cof_geom = vec![0u16; l * NUM_COFACTOR_GEOM_CHANNELS];
+        cof_mask[4] =
+            CofactorPocketBits::PROSTHETIC_METAL_OR_REDOX | CofactorPocketBits::HAS_BACKBONE_DONOR;
+        cof_geom[4 * 2] = f32_to_f16_bits(0.40);
+        cof_geom[4 * 2 + 1] = f32_to_f16_bits(0.50);
+
+        let mut closure = vec![0u16; l * NUM_CLOSURE_3D_CHANNELS];
+        let mut indel_ss = vec![4u8; l]; // HelixInterior
+        for c in 1..(l - 1) {
+            indel_ss[c] |= 0x80; // ca_bridge_valid
+            closure[c * 5] = f32_to_f16_bits(0.55);
+            closure[c * 5 + 1] = f32_to_f16_bits(0.28);
+            closure[c * 5 + 2] = f32_to_f16_bits(0.75);
+            closure[c * 5 + 3] = f32_to_f16_bits(0.50);
+            closure[c * 5 + 4] = f32_to_f16_bits(0.50);
+        }
+
+        item.evo_clade_jump_u8 = jump;
+        item.evo_clade_depth_u8 = depth;
+        item.indel_hmm_trans_f16 = indel_trans;
+        item.indel_hmm_valid_u8 = indel_valid;
+        item.indel_ins_aa_u8 = indel_ins_aa;
+        item.partner_coord_n_ca_c_o_f32 = vec![2.5f32; 4 * BACKBONE_COORD_FLOATS];
+        item.partner_meta_u32 = vec![
+            1u32 | (10u32 << 16),
+            1u32 | (11u32 << 16),
+            2u32 | (5u32 << 16),
+            2u32 | (6u32 << 16),
+        ];
+        item.cofactor_class_mask_u16 = cof_mask;
+        item.cofactor_geom_f16 = cof_geom;
+        item.closure_3d_f16 = closure;
+        item.indel_ss_class_u8 = indel_ss;
+        item
     }
 
     #[test]
@@ -1527,6 +2385,157 @@ mod tests {
         }
         assert!(dir.path().join("manifest.json").exists());
         assert!(dir.path().join(&entry.filename).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pvvshd02_roundtrip_verify_crc32c_rejection_and_fail_closed_orphan_sweep() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut staged = StagedVepShardSet::new(dir.path())?;
+        let mut b = PvvshdShardBuilder::with_format(0, VepShardFormatVersion::V2);
+        let rec0 = b.push(&make_synthetic_v2_item("1V2A_A", 0, 1001, 1111))?;
+        let rec1 = b.push(&make_synthetic_v2_item("2V2B_A", 1, 2002, 2222))?;
+        assert_eq!(rec0.partner_count, 4);
+        assert_eq!(rec0.partner_offset, 0);
+        assert_eq!(rec1.partner_offset, 4);
+        assert_eq!(rec0.evo_tier_res_offset, 0);
+        assert_eq!(rec1.evo_tier_res_offset, 36);
+
+        let entry = staged.stage_shard(&b)?;
+        assert_eq!(entry.sections.len(), PVVSHD02_NUM_SECTIONS);
+        assert_eq!(entry.total_partner_residues, 8);
+        assert_eq!(entry.total_evo_tier_residues, 72);
+
+        let report =
+            verify_staged_shards_sequential(&staged.staged_entries(), &HubCapSummary::default())?;
+        assert!(report.is_zero_leakage());
+        assert_eq!(report.total_records_checked, 2);
+
+        // Corrupt a single byte in section #29 (cofactor_class_mask_u16) of a copy and verify
+        // CRC-32C / SHA-256 rejection!
+        let corrupted_path = dir.path().join("corrupted.pvvshd");
+        let mut raw = fs::read(staged.staged_entries()[0].0)?;
+        let sec29_off = usize::try_from(entry.sections[29].offset)?;
+        raw[sec29_off] ^= 0xFF;
+        fs::write(&corrupted_path, &raw)?;
+        let mut bad_entry = entry.clone();
+        bad_entry.sha256_hex = Sha256Hasher::digest(&raw).to_hex();
+        let corrupt_res = verify_staged_shards_sequential(
+            &[(corrupted_path.as_path(), &bad_entry)],
+            &HubCapSummary::default(),
+        );
+        assert!(
+            corrupt_res.is_err(),
+            "corrupted PVVSHD02 section payload must fail payload_sha256/CRC-32C verification"
+        );
+        let _ = fs::remove_file(&corrupted_path);
+
+        let mut cov = VepCoverageSummary::default();
+        cov.observe_record_v2(&rec0, 1);
+        cov.observe_record_v2(&rec1, 1);
+        assert_eq!(cov.with_partner_3d, 2);
+        assert_eq!(cov.with_cofactor_3d, 2);
+        assert_eq!(cov.with_clade_jump, 2);
+        assert_eq!(cov.with_indel_hmm, 2);
+        assert_eq!(cov.total_partner_residues, 8);
+
+        let manifest = VepTrainManifest {
+            format_magic: VepShardFormatVersion::V2.magic_str().to_owned(),
+            format_version: PVVSHD02_VERSION,
+            header_bytes: PVVSHD_HEADER_BYTES,
+            record_bytes: PVVSHD02_RECORD_BYTES,
+            num_sections: PVVSHD02_NUM_SECTIONS,
+            unsupervised_only: true,
+            selection: CandidateSelectionStats::default(),
+            hub_cap: HubCapSummary::default(),
+            cross_fold_leakage: report,
+            coverage: cov,
+            skipped: VepSkippedCounters::default(),
+            telemetry: VepExtractionTelemetry::default(),
+            shards: vec![entry.clone()],
+        };
+        staged.commit(&manifest)?;
+        let committed_shard = dir.path().join(&entry.filename);
+        assert!(committed_shard.exists());
+
+        // Fail-closed orphan sweep: corrupt manifest.json on disk and verify StagedVepShardSet::new
+        // returns Err WITHOUT deleting the committed shard!
+        fs::write(dir.path().join("manifest.json"), b"{corrupt json!!!")?;
+        let fail_closed = StagedVepShardSet::new(dir.path());
+        assert!(
+            fail_closed.is_err(),
+            "corrupt manifest.json must fail closed in sweep_orphans_under_lock"
+        );
+        assert!(
+            committed_shard.exists(),
+            "fail-closed orphan sweep MUST NOT unlink live shards when manifest.json is corrupt"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v1_manifest_deserializes_with_default_v2_fields() -> Result<()> {
+        // Legacy V1 manifest JSON omitting total_partner_residues, total_evo_tier_residues, with_partner_3d, etc.
+        let v1_json = serde_json::json!({
+            "format_magic": "PVVSHD01",
+            "format_version": 1,
+            "header_bytes": 1024,
+            "record_bytes": 192,
+            "num_sections": 22,
+            "unsupervised_only": true,
+            "selection": CandidateSelectionStats::default(),
+            "hub_cap": HubCapSummary::default(),
+            "cross_fold_leakage": CrossFoldLeakageReport::default(),
+            "coverage": {
+                "total_clusters": 1,
+                "total_residues": 36,
+                "total_3d_residues": 36,
+                "total_msa_residues": 36,
+                "total_conformers": 1,
+                "total_apc_edges": 1,
+                "by_stratum": {},
+                "by_fold": [1, 0, 0, 0, 0],
+                "with_3d_coords": 1,
+                "with_3d_geom_tracks": 1,
+                "with_multi_conformer_rmsf": 0,
+                "with_norm_bfactor": 0,
+                "with_bioassembly_interface_eval": 0,
+                "with_bioassembly_interface_pos": 0,
+                "with_biolip2_eval": 0,
+                "with_biolip2_pos": 0,
+                "with_sprot_site_eval": 0,
+                "with_sprot_site_pos": 0,
+                "with_sprot_disulfid_pos": 0,
+                "with_sprot_ptm_pos": 0,
+                "with_sprot_nucleic_bind_pos": 0,
+                "with_pvtopo_v2": 0,
+                "with_msa": 1,
+                "with_homologs": 1,
+                "with_phylo_kingdom_rate": 0
+            },
+            "skipped": VepSkippedCounters::default(),
+            "telemetry": VepExtractionTelemetry::default(),
+            "shards": [{
+                "filename": "shard_gen_1_000.pvvshd",
+                "shard_index": 0,
+                "num_records": 1,
+                "total_residues": 36,
+                "total_3d_residues": 36,
+                "total_msa_residues": 36,
+                "total_apc_edges": 1,
+                "byte_len": 4096,
+                "sha256_hex": "00",
+                "payload_sha256_hex": "00",
+                "header_crc32c": 0,
+                "sections": []
+            }]
+        });
+        let parsed: VepTrainManifest = serde_json::from_value(v1_json)?;
+        assert_eq!(parsed.format_version, 1);
+        assert_eq!(parsed.coverage.with_partner_3d, 0);
+        assert_eq!(parsed.coverage.total_partner_residues, 0);
+        assert_eq!(parsed.shards[0].total_partner_residues, 0);
+        assert_eq!(parsed.shards[0].total_evo_tier_residues, 0);
         Ok(())
     }
 }

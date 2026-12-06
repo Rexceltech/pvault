@@ -1323,6 +1323,24 @@ pub(crate) struct ExtractTopoTrainArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum VepShardFormatArg {
+    /// Legacy 22-section `PVVSHD01` binary shard format (default)
+    #[default]
+    V1,
+    /// Multimodal 33-section `PVVSHD02` binary shard format
+    V2,
+}
+
+impl From<VepShardFormatArg> for pvault_vep_train::types::VepShardFormatVersion {
+    fn from(arg: VepShardFormatArg) -> Self {
+        match arg {
+            VepShardFormatArg::V1 => Self::V1,
+            VepShardFormatArg::V2 => Self::V2,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct ExtractVepTrainArgs {
     /// Structural `.p3d` vault path (`pdb100` + `afdb_swissprot` coordinates, `BioAssembly` 1, `BioLiP2`)
@@ -1391,6 +1409,9 @@ pub(crate) struct ExtractVepTrainArgs {
     /// Worker thread count for bounded Rayon feature extraction waves (default `6`)
     #[arg(long, default_value_t = 6)]
     pub(crate) threads: usize,
+    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`; default `v1`)
+    #[arg(long, value_enum, default_value_t = VepShardFormatArg::V1)]
+    pub(crate) format: VepShardFormatArg,
     /// Emit structured JSON manifest summary to stdout
     #[arg(long)]
     pub(crate) json: bool,
@@ -1425,6 +1446,9 @@ pub(crate) struct ExtractVepTargetsArgs {
     /// Worker thread count for parallel feature extraction (default `6`)
     #[arg(long, default_value_t = 6)]
     pub(crate) threads: usize,
+    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`; default `v1`)
+    #[arg(long, value_enum, default_value_t = VepShardFormatArg::V1)]
+    pub(crate) format: VepShardFormatArg,
     /// Emit structured JSON resolution report to stdout
     #[arg(long)]
     pub(crate) json: bool,

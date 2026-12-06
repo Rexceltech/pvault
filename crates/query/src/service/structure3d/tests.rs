@@ -2213,6 +2213,8 @@ fn resolve_pv3dasm2_oligomer_context_crops_partners_enforces_budget_and_monomer_
     assert!(partner.chain_ids.iter().all(|&cid| cid >= 1));
     assert_eq!(partner.atoms.len(), partner.residues.len());
     assert_eq!(partner.atoms.len(), partner.chain_ids.len());
+    assert_eq!(partner.atoms.len(), partner.partner_orig_res_idx.len());
+    assert!(ctx.partners_evaluated >= 1);
 
     // 4. Tight budget strictly caps partner_len <= max_total - target_len (closest residues first).
     let tight =

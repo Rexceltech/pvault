@@ -3424,6 +3424,7 @@ mod tests {
             atoms: p_atoms,
             residues: p_seq,
             chain_ids: vec![1, 1, 1, 1, 2, 2],
+            partner_orig_res_idx: vec![0, 1, 10, 11, 0, 1],
             partner_gap_runs: vec![crate::nerf::PolymerGapRun {
                 atom_idx: 2,
                 missing_residues: 8,

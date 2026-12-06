@@ -19,9 +19,9 @@ use crate::struct_aux::{
 };
 use crate::types::{
     AuxPresenceFlags, DEFAULT_MAX_SHARD_BYTES, MAX_VEP_SEQ_LEN, MIN_VEP_SEQ_LEN,
-    NUM_AUX_CONT_CHANNELS, PVVSHD_HEADER_BYTES, PVVSHD_NUM_SECTIONS, PVVSHD_RECORD_BYTES,
-    PVVSHD_VERSION, RawVepRecord, StructureModality, UNKNOWN_OR_GAP_AA_U8, UNMAPPED_CLUSTER_ID,
-    VepCorpusStratum, f16_bits_to_f32, residue_aux_bits,
+    NUM_AUX_CONT_CHANNELS, PVVSHD_HEADER_BYTES, RawVepRecord, StructureModality,
+    UNKNOWN_OR_GAP_AA_U8, UNMAPPED_CLUSTER_ID, VepCorpusStratum, VepShardFormatVersion,
+    f16_bits_to_f32, residue_aux_bits,
 };
 use anyhow::{Context, Result, bail};
 use pvault_core::biophysics::pvtopo::CoarseTaxonomy;
@@ -70,6 +70,7 @@ pub struct VepExtractTargetsConfig<'a> {
     pub out_dir: &'a Path,
     pub max_shard_bytes: u64,
     pub threads: usize,
+    pub format: VepShardFormatVersion,
 }
 
 /// Per-target resolution & feature coverage receipt persisted to `targets_report.json`.
@@ -419,6 +420,10 @@ struct TargetLookupIds {
     pfam_cid: Option<u32>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Assembles complete PVVSHD01/PVVSHD02 ExtractedVepItem and TargetResolutionReport together"
+)]
 fn build_target_item_and_report(
     spec: &VepTargetSpec,
     aa_u8: Vec<u8>,
@@ -506,6 +511,17 @@ fn build_target_item_and_report(
         apc_edge_dst_u16: msa.apc_edge_dst_u16,
         apc_edge_val_f16: msa.apc_edge_val_f16,
         pvtopo_posteriors_f16: s_aux.pvtopo_posteriors_f16,
+        evo_clade_jump_u8: msa.evo_clade_jump_u8,
+        evo_clade_depth_u8: msa.evo_clade_depth_u8,
+        indel_hmm_trans_f16: msa.affine_indel.trans_f16,
+        indel_hmm_valid_u8: msa.affine_indel.valid_u8,
+        indel_ins_aa_u8: msa.affine_indel.ins_aa_u8,
+        partner_coord_n_ca_c_o_f32: s_aux.partner_crop.coord_n_ca_c_o_f32,
+        partner_meta_u32: s_aux.partner_crop.meta_u32,
+        cofactor_class_mask_u16: s_aux.cofactor_pocket.class_mask_u16,
+        cofactor_geom_f16: s_aux.cofactor_pocket.geom_f16,
+        closure_3d_f16: s_aux.closure_geom.closure_3d_f16,
+        indel_ss_class_u8: s_aux.closure_geom.indel_ss_class_u8,
     };
 
     let report = TargetResolutionReport {
@@ -533,6 +549,7 @@ fn build_target_item_and_report(
 fn extract_one_target(
     spec: &VepTargetSpec,
     vaults: &TargetVaults,
+    format: VepShardFormatVersion,
     msa_scratch: &mut PhyloMsaScratch,
     aux_scratch: &mut StructAuxScratch,
 ) -> Result<(ExtractedVepItem, TargetResolutionReport)> {
@@ -599,6 +616,7 @@ fn extract_one_target(
             pfam_cid,
             tax_view: &vaults.tax_view,
         },
+        format,
         msa_scratch,
     );
 
@@ -616,6 +634,7 @@ fn extract_one_target(
             has_msa_col: &msa.has_msa_col,
             pvtopo_weights: None,
         },
+        format,
         aux_scratch,
     );
 
@@ -636,6 +655,7 @@ fn extract_one_target(
 fn stage_extracted_targets(
     results: Vec<Result<(ExtractedVepItem, TargetResolutionReport)>>,
     max_shard_bytes: u64,
+    format: VepShardFormatVersion,
     staging: &mut StagedVepShardSet,
 ) -> Result<(
     Vec<crate::shard_io::ShardManifestEntry>,
@@ -643,7 +663,7 @@ fn stage_extracted_targets(
     Vec<TargetResolutionReport>,
 )> {
     let mut shard_index = 0u32;
-    let mut builder = PvvshdShardBuilder::new(shard_index);
+    let mut builder = PvvshdShardBuilder::with_format(shard_index, format);
     let mut shard_manifests = Vec::new();
     let mut coverage = VepCoverageSummary::default();
     let mut reports = Vec::with_capacity(results.len());
@@ -652,13 +672,13 @@ fn stage_extracted_targets(
         let (item, rep) = res?;
         let apc_edges = item.apc_edge_dst_u16.len() as u64;
         let pushed = builder.push(&item)?;
-        coverage.observe_record(&pushed, apc_edges);
+        coverage.observe_record_v2(&pushed, apc_edges);
         reports.push(rep);
         if builder.estimated_bytes() >= max_shard_bytes && builder.num_records() > 0 {
             let entry = staging.stage_shard(&builder)?;
             shard_manifests.push(entry);
             shard_index += 1;
-            builder = PvvshdShardBuilder::new(shard_index);
+            builder = PvvshdShardBuilder::with_format(shard_index, format);
         }
     }
     if builder.num_records() > 0 {
@@ -668,7 +688,7 @@ fn stage_extracted_targets(
     Ok((shard_manifests, coverage, reports))
 }
 
-/// Runs targeted `PVVSHD01` multimodal feature extraction for all proteins listed in `--targets-tsv`.
+/// Runs targeted `PVVSHD01` / `PVVSHD02` multimodal feature extraction for all proteins listed in `--targets-tsv`.
 pub fn run_vep_extract_targets_pipeline(
     cfg: &VepExtractTargetsConfig<'_>,
 ) -> Result<(VepTrainManifest, VepTargetsRunReport)> {
@@ -694,12 +714,14 @@ pub fn run_vep_extract_targets_pipeline(
             .par_iter()
             .map_init(
                 || (PhyloMsaScratch::new(), StructAuxScratch::new()),
-                |(msa_sc, aux_sc), spec| extract_one_target(spec, &vaults, msa_sc, aux_sc),
+                |(msa_sc, aux_sc), spec| {
+                    extract_one_target(spec, &vaults, cfg.format, msa_sc, aux_sc)
+                },
             )
             .collect()
     });
     let (shard_manifests, coverage, reports) =
-        stage_extracted_targets(results, max_shard_bytes, &mut staging)?;
+        stage_extracted_targets(results, max_shard_bytes, cfg.format, &mut staging)?;
     let phase_b_secs = t_b.elapsed().as_secs_f64();
     drop(vaults);
 
@@ -718,11 +740,11 @@ pub fn run_vep_extract_targets_pipeline(
     };
 
     let manifest = VepTrainManifest {
-        format_magic: "PVVSHD01".to_owned(),
-        format_version: PVVSHD_VERSION,
+        format_magic: cfg.format.magic_str().to_owned(),
+        format_version: cfg.format.version_u32(),
         header_bytes: PVVSHD_HEADER_BYTES,
-        record_bytes: PVVSHD_RECORD_BYTES,
-        num_sections: PVVSHD_NUM_SECTIONS,
+        record_bytes: cfg.format.record_bytes(),
+        num_sections: cfg.format.num_sections(),
         unsupervised_only: true,
         selection: CandidateSelectionStats::default(),
         hub_cap,

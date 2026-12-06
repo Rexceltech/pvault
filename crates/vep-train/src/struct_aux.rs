@@ -4,25 +4,33 @@
 //! `INV-VEP-PRIVILEGED-MASK-1`).
 
 use crate::types::{
-    AuxPresenceFlags, BACKBONE_COORD_FLOATS, MAX_CONFORMERS, NUM_HSE_CHANNELS, NUM_PVTOPO_STATES,
-    StructureModality, f16_bits_to_f32, f32_to_f16_bits, residue_aux_bits, unpack_dssp_3di_u8,
+    AuxPresenceFlags, BACKBONE_COORD_FLOATS, CofactorPocketBits, MAX_CONFORMERS,
+    MAX_PARTNER_RESIDUES, NUM_CLOSURE_3D_CHANNELS, NUM_COFACTOR_GEOM_CHANNELS, NUM_HSE_CHANNELS,
+    NUM_PVTOPO_STATES, StructureModality, VepShardFormatVersion, f16_bits_to_f32, f32_to_f16_bits,
+    residue_aux_bits, unpack_dssp_3di_u8,
 };
 use pvault_3d::hse::{
-    PerResidue3dQuality, compute_experimental_bfactor_z_scores, mark_interchain_interface_contacts,
+    PerResidue3dQuality, compute_circular_variance, compute_experimental_bfactor_z_scores,
 };
+use pvault_3d::indel_3d::build_base_indel_3d_geom_with_hbonds;
+use pvault_3d::math::{dist, is_finite_xyz};
 use pvault_3d::metrics::compute_kabsch_tm_score;
+use pvault_3d::mpnn::MpnnPartnerContext;
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::pvtopo::{
     CoarseTaxonomy, PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoInput, PvTopoMsaInput,
     PvTopoScratch, PvTopoWeightsView, infer_pvtopo,
 };
+use pvault_core::epistasis::TRANS_PEPTIDE_CA_CONTOUR_A;
 use pvault_core::types::{
-    ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, RefSegmentTarget, Residue, StructureSource,
-    canonicalize_polymer_gap_runs, translate_canonical_pos_1based_with_segments,
+    LIGAND_MIN_DIST_UNKNOWN, LigandContactEntry, P3dChainId, PolymerGapRun, RefSegmentTarget,
+    Residue, StructureSource, canonicalize_polymer_gap_runs,
+    translate_canonical_pos_1based_with_segments,
 };
 use pvault_query::dms_scoring::vep_features::{
     compute_canonical_dssp_3di_hse_f16, project_chain_to_anchor,
 };
+use pvault_query::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::format::ResolvedP3dChain;
 use pvault_storage::p3d::reader::StructureVaultReader;
@@ -31,8 +39,108 @@ use pvault_storage::p3d::reader::StructureVaultReader;
 const MIN_CONFORMER_COVERAGE: f32 = 0.75;
 /// Minimum sequence identity over aligned residues for a secondary conformer (`INV-VEP-LEN-BOUNDS-1`).
 const MIN_CONFORMER_IDENTITY: f32 = 0.85;
-/// Maximum `BioAssembly` 1 partner instances evaluated per chain to cap viral capsid CPU cost.
-const MAX_BIOASSEMBLY_PARTNERS: usize = 16;
+/// Fallback normalized pocket contact distance (`4.5 Å / 6.0 Å = 0.75`) when every contacting
+/// vetted ligand reports `LIGAND_MIN_DIST_UNKNOWN` (`255`).
+const COFACTOR_UNKNOWN_DIST_FALLBACK_NORM: f32 = 0.75;
+
+/// Interface-cropped (`<= 15.0 Å` Cα, capped `<= 256`) `BioAssembly` 1 partner backbone residues in
+/// the anchor chain's exact local coordinate frame, ordered deterministically by
+/// `(chain_id, orig_res_idx)` (`PVVSHD02` sections `#27..#28`).
+#[derive(Clone, Debug, Default)]
+pub struct PartnerBackboneCrop {
+    /// `[P * 12]` `f32` (`N, CA, C, O × 3`), finite in anchor local frame.
+    pub coord_n_ca_c_o_f32: Vec<f32>,
+    /// `[P]` `u32` packed `(chain_id as u32) | ((orig_res_idx as u32) << 16)` (`chain_id >= 1`).
+    pub meta_u32: Vec<u32>,
+}
+
+impl PartnerBackboneCrop {
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.meta_u32.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.meta_u32.is_empty()
+    }
+
+    /// Converts a validated [`MpnnPartnerContext`] into a strictly finite, `<= 256`-capped
+    /// [`PartnerBackboneCrop`] ordered deterministically by `(chain_id, orig_res_idx)`.
+    #[must_use]
+    pub fn from_mpnn_partner_context(partner: &MpnnPartnerContext) -> Self {
+        let n = partner.atoms.len();
+        if n == 0 || partner.chain_ids.len() != n || partner.partner_orig_res_idx.len() != n {
+            return Self::default();
+        }
+        let mut entries: Vec<(u16, u16, usize)> = Vec::with_capacity(n.min(MAX_PARTNER_RESIDUES));
+        for idx in 0..n {
+            if entries.len() >= MAX_PARTNER_RESIDUES {
+                break;
+            }
+            let chain_id = partner.chain_ids[idx];
+            if chain_id == 0 || !backbone_atoms_finite(&partner.atoms[idx]) {
+                continue;
+            }
+            entries.push((chain_id, partner.partner_orig_res_idx[idx], idx));
+        }
+        if entries.is_empty() {
+            return Self::default();
+        }
+        entries.sort_unstable_by_key(|&(cid, orig_idx, idx)| (cid, orig_idx, idx));
+
+        let p = entries.len();
+        let mut coord_n_ca_c_o_f32 = vec![0.0f32; p * BACKBONE_COORD_FLOATS];
+        let mut meta_u32 = Vec::with_capacity(p);
+        for (out_i, (cid, orig_idx, src_idx)) in entries.into_iter().enumerate() {
+            write_backbone_floats(
+                &mut coord_n_ca_c_o_f32
+                    [out_i * BACKBONE_COORD_FLOATS..(out_i + 1) * BACKBONE_COORD_FLOATS],
+                &partner.atoms[src_idx],
+            );
+            meta_u32.push(u32::from(cid) | (u32::from(orig_idx) << 16));
+        }
+        Self {
+            coord_n_ca_c_o_f32,
+            meta_u32,
+        }
+    }
+}
+
+/// Strictly AA-identity-free per-residue `PV3DCOF2` pocket bitmask and continuous geometry track
+/// (`PVVSHD02` sections `#29..#30`).
+#[derive(Clone, Debug, Default)]
+pub struct CofactorPocketTrack {
+    /// `[L]` `u16` (`CofactorPocketBits`, `bits 0..=9`).
+    pub class_mask_u16: Vec<u16>,
+    /// `[L * 2]` `f16` (`min_dist_norm`, `donor_density_norm`).
+    pub geom_f16: Vec<u16>,
+    /// `true` iff at least one residue carries a non-zero vetted pocket mask.
+    pub has_any_cofactor: bool,
+}
+
+impl CofactorPocketTrack {
+    #[must_use]
+    pub fn zeros(l: usize) -> Self {
+        Self {
+            class_mask_u16: vec![0u16; l],
+            geom_f16: vec![0u16; l * NUM_COFACTOR_GEOM_CHANNELS],
+            has_any_cofactor: false,
+        }
+    }
+}
+
+/// Strictly sequence-free (`residues = None` backbone-only Kabsch–Sander) 3D backbone closure,
+/// circular variance, H-bond counts, and break-aware `IndelSsClass` (`PVVSHD02` sections `#31..#32`).
+#[derive(Clone, Debug, Default)]
+pub struct ClosureAndIndelGeomTrack {
+    /// `[L * 5]` `f16`: `[ca_bridge_dist_norm, ca_bridge_excess_norm, circular_variance, dssp_hb_donor_norm, dssp_hb_acceptor_norm]`.
+    pub closure_3d_f16: Vec<u16>,
+    /// `[L]` `u8`: low 7 bits `IndelSsClass` (`0..=6`), bit 7 (`0x80`) = `ca_bridge_valid`; `0` on unmodeled sites.
+    pub indel_ss_class_u8: Vec<u8>,
+}
 
 /// Extracted 3D coordinates, conformer ensemble, and privileged structural/functional auxiliary
 /// targets aligned strictly to the anchor sequence frame `[0..seq_len)`.
@@ -66,6 +174,12 @@ pub struct ExtractedStructAndAux {
     pub aux_site_flags_u16: Vec<u16>,
     /// `PVTOPO01` v2 13-state marginal posteriors (`[L * 13]` `f16`), empty if omitted.
     pub pvtopo_posteriors_f16: Vec<u16>,
+    /// `PVVSHD02` sections `#27..#28`: capped `<= 256` `BioAssembly` 1 partner backbones (empty in `V1`).
+    pub partner_crop: PartnerBackboneCrop,
+    /// `PVVSHD02` sections `#29..#30`: strictly AA-agnostic `PV3DCOF2` pocket tracks (empty in `V1` or `modality == None`).
+    pub cofactor_pocket: CofactorPocketTrack,
+    /// `PVVSHD02` sections `#31..#32`: sequence-free (`residues = None`) closure & H-bond tracks (empty in `V1` or `modality == None`).
+    pub closure_geom: ClosureAndIndelGeomTrack,
     pub aux_flags: AuxPresenceFlags,
 }
 
@@ -119,10 +233,12 @@ struct AnchorChainContext {
 
 /// Extracts all 3D coordinates, secondary Kabsch-aligned experimental conformers + Cα RMSF,
 /// z-scored B-factors, `BioAssembly` 1 interfaces, `BioLiP2` ligand/metal sites, Swiss-Prot active &
-/// binding sites, and `PVTOPO01` v2 13-state posteriors.
+/// binding sites, `PVTOPO01` v2 13-state posteriors, and (in `V2`) partner backbones, AA-agnostic
+/// `PV3DCOF2` pockets, and sequence-free 3D closure/H-bond tracks.
 #[must_use]
 pub fn extract_struct_and_aux(
     inputs: &StructAuxInputs<'_>,
+    format: VepShardFormatVersion,
     scratch: &mut StructAuxScratch,
 ) -> ExtractedStructAndAux {
     let l = inputs.anchor_seq.len();
@@ -133,7 +249,7 @@ pub fn extract_struct_and_aux(
         ..ExtractedStructAndAux::default()
     };
 
-    let anchor_ctx = extract_anchor_3d_and_exp_aux(inputs, &mut out);
+    let anchor_ctx = extract_anchor_3d_and_exp_aux(inputs, format, &mut out);
     apply_sprot_site_annotations(inputs, anchor_ctx.as_ref(), &mut out);
 
     let afdb_chain_for_pvtopo = anchor_ctx
@@ -307,6 +423,7 @@ fn stamp_sprot_sites_mapped(
 
 fn extract_anchor_3d_and_exp_aux(
     inputs: &StructAuxInputs<'_>,
+    format: VepShardFormatVersion,
     out: &mut ExtractedStructAndAux,
 ) -> Option<AnchorChainContext> {
     let anchor_cid = inputs.anchor_cid?;
@@ -340,9 +457,38 @@ fn extract_anchor_3d_and_exp_aux(
     out.aux_flags.insert(AuxPresenceFlags::HAS_3D_COORDS);
     populate_canonical_3d_geom_tracks(l, &atoms, &map, &chain, out);
 
+    if format == VepShardFormatVersion::V2 {
+        out.closure_geom = compute_sequence_free_closure_and_indel_geom(
+            l,
+            &atoms,
+            &chain.ensemble.state0.gap_runs,
+            &map,
+            &out.coord_mask_u8,
+        );
+        out.cofactor_pocket = CofactorPocketTrack::zeros(l);
+    }
+
     if modality == StructureModality::Experimental {
-        extract_bioassembly_interfaces(inputs.p3d_reader, anchor_cid, &atoms, &map, out);
+        extract_bioassembly_interfaces_and_partners(
+            inputs.p3d_reader,
+            anchor_cid,
+            &atoms,
+            &map,
+            format,
+            out,
+        );
         extract_biolip2_ligand_metal(inputs.p3d_reader, anchor_cid, &map, out);
+        if format == VepShardFormatVersion::V2 {
+            let pocket = extract_aa_agnostic_cofactor_pocket(
+                l,
+                inputs.p3d_reader.chain_ligand_entries_iter(anchor_cid),
+                &map,
+            );
+            if pocket.has_any_cofactor {
+                out.aux_flags.insert(AuxPresenceFlags::HAS_COFACTOR_3D);
+            }
+            out.cofactor_pocket = pocket;
+        }
         extract_secondary_conformers_and_rmsf(
             inputs.p3d_reader,
             inputs.anchor_seq,
@@ -487,116 +633,204 @@ fn apply_se3_point(rot: &[f32; 9], trans: &[f32; 3], p: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn transform_backbone_by_op(
+/// Computes strictly sequence-free (`residues = None` backbone-only Kabsch–Sander) 3D closure,
+/// circular variance, donor/acceptor H-bond counts, and break-aware `IndelSsClass` (+ `ca_bridge_valid`
+/// bit 7) projected onto anchor frame `[0..l)`.
+#[must_use]
+pub fn compute_sequence_free_closure_and_indel_geom(
+    l: usize,
     atoms: &[BackboneResidueAtoms],
-    op: &RawAssemblyOp,
-) -> Vec<BackboneResidueAtoms> {
-    if op.is_exact_identity() {
-        return atoms.to_vec();
+    raw_gap_runs: &[PolymerGapRun],
+    map: &[Option<usize>],
+    coord_mask_u8: &[u8],
+) -> ClosureAndIndelGeomTrack {
+    let mut closure_3d_f16 = vec![0u16; l * NUM_CLOSURE_3D_CHANNELS];
+    let mut indel_ss_class_u8 = vec![0u8; l];
+    if l == 0 || atoms.is_empty() {
+        return ClosureAndIndelGeomTrack {
+            closure_3d_f16,
+            indel_ss_class_u8,
+        };
     }
-    atoms
-        .iter()
-        .map(|bb| BackboneResidueAtoms {
-            n: apply_se3_point(&op.rot_3x3, &op.trans, bb.n),
-            ca: apply_se3_point(&op.rot_3x3, &op.trans, bb.ca),
-            c: apply_se3_point(&op.rot_3x3, &op.trans, bb.c),
-            o: apply_se3_point(&op.rot_3x3, &op.trans, bb.o),
-            cb: apply_se3_point(&op.rot_3x3, &op.trans, bb.cb),
-        })
-        .collect()
+
+    // Single strictly sequence-free (`native_residues = None`) backbone-only Kabsch–Sander pass.
+    let (base_geom, hbond_counts) = build_base_indel_3d_geom_with_hbonds(atoms, None, raw_gap_runs);
+    let circular_variance = compute_circular_variance(atoms);
+
+    for (c_idx, &q_opt) in map.iter().enumerate() {
+        let Some(q_idx) = q_opt else {
+            continue;
+        };
+        if q_idx >= l || coord_mask_u8.get(q_idx).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let Some(&geom) = base_geom.get(c_idx) else {
+            continue;
+        };
+
+        let ca_bridge_dist_opt = if c_idx > 0 && c_idx + 1 < base_geom.len() {
+            let prev = &base_geom[c_idx - 1];
+            let next = &base_geom[c_idx + 1];
+            if prev.chain_seg_id == next.chain_seg_id
+                && is_finite_xyz(prev.ca_xyz)
+                && is_finite_xyz(next.ca_xyz)
+            {
+                let d = dist(prev.ca_xyz, next.ca_xyz);
+                d.is_finite().then_some(d)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (dist_norm, excess_norm, bridge_flag) = match ca_bridge_dist_opt {
+            Some(d) => (
+                (d / 10.0).clamp(0.0, 1.5),
+                ((d - TRANS_PEPTIDE_CA_CONTOUR_A).max(0.0) / 6.0).clamp(0.0, 1.5),
+                0x80u8,
+            ),
+            None => (0.0, 0.0, 0x00u8),
+        };
+        let cv_i = circular_variance
+            .get(c_idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let hb = hbond_counts.get(c_idx).copied().unwrap_or_default();
+        let hb_don = (f32::from(hb.donor) / 2.0).clamp(0.0, 1.0);
+        let hb_acc = (f32::from(hb.acceptor) / 2.0).clamp(0.0, 1.0);
+
+        let base = q_idx * NUM_CLOSURE_3D_CHANNELS;
+        closure_3d_f16[base] = f32_to_f16_bits(dist_norm);
+        closure_3d_f16[base + 1] = f32_to_f16_bits(excess_norm);
+        closure_3d_f16[base + 2] = f32_to_f16_bits(cv_i);
+        closure_3d_f16[base + 3] = f32_to_f16_bits(hb_don);
+        closure_3d_f16[base + 4] = f32_to_f16_bits(hb_acc);
+        indel_ss_class_u8[q_idx] = (geom.ss_class as u8) | bridge_flag;
+    }
+
+    ClosureAndIndelGeomTrack {
+        closure_3d_f16,
+        indel_ss_class_u8,
+    }
 }
 
-fn extract_bioassembly_interfaces(
+/// Extracts vetted, strictly AA-identity-free `PV3DCOF2` pocket bitmasks and continuous geometry
+/// (`min_dist_norm`, `donor_density_norm`) with multi-ligand OR / min-dist / max-donor aggregation.
+#[must_use]
+pub fn extract_aa_agnostic_cofactor_pocket<'a, I>(
+    l: usize,
+    entries: I,
+    chain_to_anchor: &[Option<usize>],
+) -> CofactorPocketTrack
+where
+    I: IntoIterator<Item = LigandContactEntry<'a>>,
+{
+    let mut class_mask_u16 = vec![0u16; l];
+    let mut best_min_dist: Vec<Option<f32>> = vec![None; l];
+    let mut best_donor_density = vec![0.0f32; l];
+
+    for entry in entries {
+        if !CofactorPocketBits::is_vetted_aa_agnostic_entry(entry.code, entry.chemistry) {
+            continue;
+        }
+        let bits = CofactorPocketBits::from_vetted_entry(entry.code, entry.chemistry).bits();
+        if bits == 0 {
+            continue;
+        }
+        let dist_norm_opt = if entry.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN {
+            None
+        } else {
+            Some((f32::from(entry.chemistry.min_dist_tenth_a) / 60.0).clamp(0.0, 1.0))
+        };
+        let donor_density_norm =
+            (f32::from(entry.chemistry.donor_atom_count) / 8.0).clamp(0.0, 1.0);
+
+        for &c_pos in entry.contact_positions {
+            if let Some(Some(q_idx)) = chain_to_anchor.get(usize::from(c_pos))
+                && *q_idx < l
+            {
+                let qi = *q_idx;
+                class_mask_u16[qi] |= bits;
+                if let Some(d) = dist_norm_opt {
+                    best_min_dist[qi] = Some(best_min_dist[qi].map_or(d, |cur| cur.min(d)));
+                }
+                if donor_density_norm > best_donor_density[qi] {
+                    best_donor_density[qi] = donor_density_norm;
+                }
+            }
+        }
+    }
+
+    let mut geom_f16 = vec![0u16; l * NUM_COFACTOR_GEOM_CHANNELS];
+    let mut has_any_cofactor = false;
+    for i in 0..l {
+        if class_mask_u16[i] != 0 {
+            has_any_cofactor = true;
+            let min_dist_norm = best_min_dist[i].unwrap_or(COFACTOR_UNKNOWN_DIST_FALLBACK_NORM);
+            geom_f16[i * NUM_COFACTOR_GEOM_CHANNELS] = f32_to_f16_bits(min_dist_norm);
+            geom_f16[i * NUM_COFACTOR_GEOM_CHANNELS + 1] = f32_to_f16_bits(best_donor_density[i]);
+        }
+    }
+
+    CofactorPocketTrack {
+        class_mask_u16,
+        geom_f16,
+        has_any_cofactor,
+    }
+}
+
+/// Fused single-pass `PV3DASM2` `BioAssembly` 1 interface (`<= 8.0 Å`) and partner backbone crop
+/// (`<= 15.0 Å`, capped `<= 256` nearest residues in anchor local frame) via the canonical
+/// `pvault-query::service::structure3d::resolve_pv3dasm2_oligomer_context` resolver.
+fn extract_bioassembly_interfaces_and_partners(
     p3d_reader: &StructureVaultReader<LocalP3dMmapStorage>,
     anchor_cid: P3dChainId,
     anchor_atoms: &[BackboneResidueAtoms],
     chain_to_anchor: &[Option<usize>],
+    format: VepShardFormatVersion,
     out: &mut ExtractedStructAndAux,
 ) {
-    let Some(meta) = p3d_reader.chain_assembly_meta(anchor_cid) else {
+    let max_total_residues = match format {
+        VepShardFormatVersion::V1 => anchor_atoms.len(),
+        VepShardFormatVersion::V2 => anchor_atoms.len().saturating_add(MAX_PARTNER_RESIDUES),
+    };
+    let Some(ctx) =
+        resolve_pv3dasm2_oligomer_context(p3d_reader, anchor_cid, anchor_atoms, max_total_residues)
+    else {
         return;
     };
-    if !(meta.has_assembly1_meta() && meta.in_assembly1() && meta.assembly1_total_chains >= 2) {
-        return;
-    }
-    let Some(entry_id) = p3d_reader.assembly_entry_id(anchor_cid) else {
-        return;
-    };
-    let ops = p3d_reader.assembly_ops_for_entry(entry_id);
-    if ops.len() < 2 {
-        return;
-    }
 
-    // Find reference op for anchor_cid (preferring exact identity op).
-    let mut self_op_idx: Option<usize> = None;
-    for (idx, op) in ops.iter().enumerate() {
-        if (op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3() {
-            continue;
-        }
-        if op.source_chain_id == anchor_cid.get() {
-            if op.is_exact_identity() {
-                self_op_idx = Some(idx);
-                break;
-            }
-            if self_op_idx.is_none() {
-                self_op_idx = Some(idx);
-            }
-        }
-    }
-    let Some(my_idx) = self_op_idx else {
-        return;
-    };
-    let world_self = transform_backbone_by_op(anchor_atoms, &ops[my_idx]);
-    let mut chain_iface_mask = vec![false; anchor_atoms.len()];
-    let mut partners_checked = 0usize;
-
-    for (idx, op) in ops.iter().enumerate() {
-        if idx == my_idx || (op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3() {
-            continue;
-        }
-        if partners_checked >= MAX_BIOASSEMBLY_PARTNERS {
-            break;
-        }
-        let Some(partner_cid) = P3dChainId::new(op.source_chain_id) else {
-            continue;
-        };
-        let partner_atoms = if partner_cid == anchor_cid {
-            transform_backbone_by_op(anchor_atoms, op)
-        } else if let Ok(p_chain) = p3d_reader.load_chain(partner_cid)
-            && let Ok(p_bb) = p_chain.ensemble.state0.reconstruct_full(&p_chain.residues)
-        {
-            transform_backbone_by_op(&p_bb, op)
-        } else {
-            continue;
-        };
-        if partner_atoms.is_empty() {
-            continue;
-        }
-        let _ = mark_interchain_interface_contacts(
-            &world_self,
-            &partner_atoms,
-            8.0,
-            &mut chain_iface_mask,
-        );
-        partners_checked += 1;
-    }
-
-    if partners_checked > 0 {
+    if ctx.partners_evaluated > 0 {
         out.aux_flags
             .insert(AuxPresenceFlags::BIOASSEMBLY_INTERFACE);
-        let mut any_contact = false;
-        for (c_idx, &is_iface) in chain_iface_mask.iter().enumerate() {
-            if is_iface
-                && let Some(Some(q_idx)) = chain_to_anchor.get(c_idx)
-                && let Some(slot) = out.aux_site_flags_u16.get_mut(*q_idx)
-            {
-                *slot |= residue_aux_bits::BIOASSEMBLY_INTERFACE;
-                any_contact = true;
+        if let Some(chain_iface_mask) = ctx.interface_mask.as_deref() {
+            let mut any_contact = false;
+            for (c_idx, &is_iface) in chain_iface_mask.iter().enumerate() {
+                if is_iface
+                    && let Some(Some(q_idx)) = chain_to_anchor.get(c_idx)
+                    && let Some(slot) = out.aux_site_flags_u16.get_mut(*q_idx)
+                {
+                    *slot |= residue_aux_bits::BIOASSEMBLY_INTERFACE;
+                    any_contact = true;
+                }
+            }
+            if any_contact {
+                out.aux_flags
+                    .insert(AuxPresenceFlags::HAS_POSITIVE_INTERFACE);
             }
         }
-        if any_contact {
-            out.aux_flags
-                .insert(AuxPresenceFlags::HAS_POSITIVE_INTERFACE);
+    }
+
+    if format == VepShardFormatVersion::V2
+        && let Some(partner) = ctx.partner_context.as_ref()
+    {
+        let crop = PartnerBackboneCrop::from_mpnn_partner_context(partner);
+        if !crop.is_empty() {
+            out.aux_flags.insert(AuxPresenceFlags::HAS_PARTNER_3D);
+            out.partner_crop = crop;
         }
     }
 }
@@ -1104,5 +1338,327 @@ mod tests {
         let unmod = pack_dssp_3di_u8(0, STATE3DI_UNMODELED_CODE);
         assert_eq!(unpack_dssp_3di_u8(unmod), (0, 21));
         assert_eq!(unmod & 0x80, 0);
+    }
+
+    #[test]
+    fn closure_3d_and_indel_ss_class_are_backbone_only_proline_invariant_and_break_aware() {
+        use core::f32::consts::PI;
+        use pvault_3d::nerf::synthesize_ideal_backbone;
+
+        let deg = PI / 180.0;
+        let seq_ala = vec![Residue::A; 16];
+        let mut seq_pro = seq_ala.clone();
+        seq_pro[6] = Residue::P;
+        seq_pro[7] = Residue::P;
+        seq_pro[8] = Residue::P;
+        let angles = vec![(-57.0 * deg, -47.0 * deg, PI); 16];
+        // Note: synthesize_ideal_backbone uses identical N/CA/C/O for A and P given identical torsions.
+        let atoms_ala = synthesize_ideal_backbone(&seq_ala, &angles);
+        let atoms_pro = synthesize_ideal_backbone(&seq_pro, &angles);
+        let map: Vec<Option<usize>> = (0..16).map(Some).collect();
+        let mut mask = vec![1u8; 16];
+        mask[15] = 0; // unmodeled site
+
+        let track_a =
+            compute_sequence_free_closure_and_indel_geom(16, &atoms_ala, &[], &map, &mask);
+        let track_p =
+            compute_sequence_free_closure_and_indel_geom(16, &atoms_pro, &[], &map, &mask);
+
+        // Strictly sequence-free (`residues = None`): bit-identical across Ala vs. Pro triplet!
+        assert_eq!(track_a.closure_3d_f16, track_p.closure_3d_f16);
+        assert_eq!(track_a.indel_ss_class_u8, track_p.indel_ss_class_u8);
+
+        // Terminus 0 has ca_bridge_valid == 0 (bit 7 == 0) and ch 0/1 == 0.0.
+        assert_eq!(track_a.indel_ss_class_u8[0] & 0x80, 0);
+        assert_eq!(track_a.closure_3d_f16[0], 0);
+        assert_eq!(track_a.closure_3d_f16[1], 0);
+
+        // Interior helix residue 7 has ca_bridge_valid == 1, HelixInterior (4), and non-zero H-bond norms.
+        assert_eq!(track_a.indel_ss_class_u8[7] & 0x80, 0x80);
+        assert_eq!(track_a.indel_ss_class_u8[7] & 0x7F, 4);
+        assert!(f16_bits_to_f32(track_a.closure_3d_f16[7 * 5]) > 0.3);
+        assert!(f16_bits_to_f32(track_a.closure_3d_f16[7 * 5 + 3]) >= 0.5);
+        assert!(f16_bits_to_f32(track_a.closure_3d_f16[7 * 5 + 4]) >= 0.5);
+
+        // Unmodeled residue 15 must be strictly 0 everywhere.
+        assert_eq!(track_a.indel_ss_class_u8[15], 0);
+        assert_eq!(&track_a.closure_3d_f16[15 * 5..16 * 5], &[0u16; 5]);
+
+        // Gap at index 8 clears ca_bridge_valid at 7 and 8 (adjacent to break) and zeroes ch 0/1.
+        let gapped = compute_sequence_free_closure_and_indel_geom(
+            16,
+            &atoms_ala,
+            &[PolymerGapRun::new(8, 3)],
+            &map,
+            &mask,
+        );
+        for &idx in &[7usize, 8] {
+            assert_eq!(gapped.indel_ss_class_u8[idx] & 0x80, 0);
+            assert_eq!(gapped.closure_3d_f16[idx * 5], 0);
+            assert_eq!(gapped.closure_3d_f16[idx * 5 + 1], 0);
+        }
+    }
+
+    #[test]
+    fn aa_agnostic_cofactor_pocket_gating_and_multi_ligand_aggregation() {
+        use pvault_core::types::{
+            CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED, LIGAND_FLAG_COVALENT_LINK,
+            LIGAND_FLAG_HAS_BACKBONE_DONOR, LIGAND_FLAG_INTERCHAIN_BRIDGE, RawLigandChemistryDesc,
+        };
+
+        let l = 10;
+        let map: Vec<Option<usize>> = (0..l).map(Some).collect();
+        let pos_2_3: &[u16] = &[2, 3];
+        let pos_3_4: &[u16] = &[3, 4];
+        let pos_5: &[u16] = &[5];
+        let pos_6: &[u16] = &[6];
+
+        let entries = [
+            // 1. Crystal salt SO4 -> rejected.
+            LigandContactEntry {
+                code: CofactorCode::from_ascii_trimmed("SO4").expect("SO4"),
+                chemistry: RawLigandChemistryDesc {
+                    donor_atom_count: 4,
+                    cys_donors: 0,
+                    his_asp_glu_donors: 0,
+                    min_dist_tenth_a: 25,
+                    flags: 0,
+                    reserved: 0,
+                },
+                contact_positions: pos_6,
+            },
+            // 2. Interchain crystal-packing ZN even with COORD_VALENCE_VERIFIED -> rejected!
+            LigandContactEntry {
+                code: CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
+                chemistry: RawLigandChemistryDesc {
+                    donor_atom_count: 3,
+                    cys_donors: 2,
+                    his_asp_glu_donors: 1,
+                    min_dist_tenth_a: 22,
+                    flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED | LIGAND_FLAG_INTERCHAIN_BRIDGE,
+                    reserved: 0,
+                },
+                contact_positions: pos_6,
+            },
+            // 3. Vetted ZN (2 donors, not bridged) contacting 2, 3 with min_dist=2.4 A (0.40) and donor_density=2/8=0.25.
+            LigandContactEntry {
+                code: CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
+                chemistry: RawLigandChemistryDesc {
+                    donor_atom_count: 2,
+                    cys_donors: 0,
+                    his_asp_glu_donors: 0,
+                    min_dist_tenth_a: 24,
+                    flags: LIGAND_FLAG_HAS_BACKBONE_DONOR,
+                    reserved: 0,
+                },
+                contact_positions: pos_2_3,
+            },
+            // 4. Vetted ATP contacting 3, 4 with unknown min_dist=255 and donor_density=6/8=0.75.
+            LigandContactEntry {
+                code: CofactorCode::from_ascii_trimmed("ATP").expect("ATP"),
+                chemistry: RawLigandChemistryDesc {
+                    donor_atom_count: 6,
+                    cys_donors: 0,
+                    his_asp_glu_donors: 0,
+                    min_dist_tenth_a: LIGAND_MIN_DIST_UNKNOWN,
+                    flags: 0,
+                    reserved: 0,
+                },
+                contact_positions: pos_3_4,
+            },
+            // 5. Covalent HEC contacting 5 with min_dist=1.8 A (0.30).
+            LigandContactEntry {
+                code: CofactorCode::from_ascii_trimmed("HEC").expect("HEC"),
+                chemistry: RawLigandChemistryDesc {
+                    donor_atom_count: 8,
+                    cys_donors: 2,
+                    his_asp_glu_donors: 1,
+                    min_dist_tenth_a: 18,
+                    flags: LIGAND_FLAG_COVALENT_LINK,
+                    reserved: 0,
+                },
+                contact_positions: pos_5,
+            },
+        ];
+
+        let pocket = extract_aa_agnostic_cofactor_pocket(l, entries, &map);
+        assert!(pocket.has_any_cofactor);
+
+        // Residue 6 contacted only rejected SO4 + bridged ZN -> strictly 0 mask and 0 geom.
+        assert_eq!(pocket.class_mask_u16[6], 0);
+        assert_eq!(pocket.geom_f16[6 * 2], 0);
+        assert_eq!(pocket.geom_f16[6 * 2 + 1], 0);
+
+        // Residue 3 contacted BOTH ZN and ATP -> OR of masks, min finite dist (0.40 from ZN, ignoring 255 from ATP), max donor density (0.75 from ATP).
+        let m3 = pocket.class_mask_u16[3];
+        assert_ne!(m3 & CofactorPocketBits::PROSTHETIC_METAL_OR_REDOX, 0);
+        assert_ne!(m3 & CofactorPocketBits::HAS_BACKBONE_DONOR, 0);
+        assert_ne!(m3 & CofactorPocketBits::REVERSIBLE_SUBSTRATE, 0);
+        assert_eq!(m3 & !CofactorPocketBits::KNOWN_MASK, 0);
+        assert!((f16_bits_to_f32(pocket.geom_f16[3 * 2]) - 0.40).abs() < 1e-2);
+        assert!((f16_bits_to_f32(pocket.geom_f16[3 * 2 + 1]) - 0.75).abs() < 1e-2);
+
+        // Residue 4 contacted ONLY ATP (min_dist=255) -> fallback 0.75, donor_density 0.75.
+        assert_eq!(
+            pocket.class_mask_u16[4],
+            CofactorPocketBits::REVERSIBLE_SUBSTRATE
+        );
+        assert!((f16_bits_to_f32(pocket.geom_f16[4 * 2]) - 0.75).abs() < 1e-2);
+        assert!((f16_bits_to_f32(pocket.geom_f16[4 * 2 + 1]) - 0.75).abs() < 1e-2);
+    }
+
+    #[test]
+    fn partner_backbone_crop_enforces_256_cap_and_deterministic_ordering() {
+        let dummy = BackboneResidueAtoms {
+            n: [0.0, 0.0, 0.0],
+            ca: [1.0, 0.0, 0.0],
+            c: [2.0, 0.0, 0.0],
+            o: [2.0, 1.0, 0.0],
+            cb: [1.0, 1.0, 0.0],
+        };
+        // Feed 300 partner residues in reverse order across 2 chains -> must cap at 256 and sort by (chain_id, orig_res_idx).
+        let n = 300usize;
+        let atoms = vec![dummy; n];
+        let residues = vec![Residue::A; n];
+        let mut chain_ids = Vec::with_capacity(n);
+        let mut orig_idx = Vec::with_capacity(n);
+        for i in 0..n {
+            chain_ids.push(if i % 2 == 0 { 2u16 } else { 1u16 });
+            orig_idx.push(u16::try_from(n - i).unwrap_or(0));
+        }
+        let ctx = MpnnPartnerContext {
+            atoms,
+            residues,
+            chain_ids,
+            partner_orig_res_idx: orig_idx,
+            partner_gap_runs: Vec::new(),
+            membrane_labels: None,
+        };
+        let crop = PartnerBackboneCrop::from_mpnn_partner_context(&ctx);
+        assert_eq!(crop.len(), MAX_PARTNER_RESIDUES);
+        assert_eq!(crop.coord_n_ca_c_o_f32.len(), MAX_PARTNER_RESIDUES * 12);
+        for w in crop.meta_u32.windows(2) {
+            let k0 = (w[0] & 0xFFFF, w[0] >> 16);
+            let k1 = (w[1] & 0xFFFF, w[1] >> 16);
+            assert!(k0.0 >= 1 && k1.0 >= 1);
+            assert!(
+                k0 <= k1,
+                "partner_meta_u32 must be sorted by (chain_id, orig_res_idx): {k0:?} > {k1:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end synthetic PV3DASM2 confirmed-negative fixture test"
+    )]
+    fn bioassembly_confirmed_negative_sets_eval_flag_without_positive_or_partner() {
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{
+            ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+            CHAIN_ASM_FLAG_IN_ASSEMBLY1, CanonicalSpan0, ExperimentalResolution, RawAssemblyOp,
+            RawChainAssemblyMeta, TaxId,
+        };
+        use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p3d_path = tmp.path().join("bioasm_neg.p3d");
+        let seq = vec![Residue::A; 40];
+        let angles = vec![
+            (
+                -57.0_f32.to_radians(),
+                -47.0_f32.to_radians(),
+                core::f32::consts::PI,
+            );
+            seq.len()
+        ];
+        let atoms = synthesize_ideal_backbone(&seq, &angles);
+        let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("frame");
+        let states_3di = extract_3di_sequence(&atoms);
+
+        // Two chains separated by 120 A -> multi-chain BioAssembly 1 with zero <=8A or <=15A contacts!
+        let mut pw = StructureVaultWriter::new();
+        let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let op_a = RawAssemblyOp {
+            source_chain_id: 0,
+            rot_3x3: id_rot,
+            trans: [0.0, 0.0, 0.0],
+            flags: ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+            mate_chain_label: [b'A', 0, 0, 0],
+            assembly_id: 1,
+            reserved: [0; 6],
+        };
+        let op_b = RawAssemblyOp {
+            source_chain_id: 1,
+            rot_3x3: id_rot,
+            trans: [120.0, 0.0, 0.0],
+            flags: ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+            mate_chain_label: [b'B', 0, 0, 0],
+            assembly_id: 1,
+            reserved: [0; 6],
+        };
+        let eid = pw.register_assembly_entry(&[op_a, op_b]).expect("eid");
+        for acc in ["9NEG_A", "9NEG_B"] {
+            let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
+                P3dChainInput {
+                    accession: acc.to_owned(),
+                    secondary_accession: None,
+                    description: acc.to_owned(),
+                    tax_id: TaxId::new(9606),
+                    residues: seq.clone(),
+                    span: CanonicalSpan0::from_raw(0, 40).expect("span"),
+                    resolution: ExperimentalResolution::from_hundredths(180),
+                    source: StructureSource::WwPdb,
+                    col0_quality_q: 36,
+                    col1_worst_quality_q: 44,
+                    states_3di: states_3di.clone(),
+                    state0_frame: state0.clone(),
+                    variants: Vec::new(),
+                    bound_cofactors: Vec::new(),
+                    cofactor_contact_positions: Vec::new(),
+                },
+                None,
+            )
+            .expect("prep");
+            prep.common.assembly_meta = RawChainAssemblyMeta {
+                assembly1_homomer_copies: 1,
+                assembly1_total_chains: 2,
+                flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+                reserved: [0; 3],
+            };
+            prep.common.assembly_entry_id = eid;
+            pw.add_prepared_chain(prep).expect("add");
+        }
+        pw.finish(&p3d_path).expect("finish");
+
+        let reader =
+            StructureVaultReader::<LocalP3dMmapStorage>::open_path(&p3d_path).expect("open");
+        let cid_a = P3dChainId::new(0).expect("cid0");
+        let map: Vec<Option<usize>> = (0..40).map(Some).collect();
+        let mut out = ExtractedStructAndAux {
+            aux_site_flags_u16: vec![0u16; 40],
+            ..ExtractedStructAndAux::default()
+        };
+        extract_bioassembly_interfaces_and_partners(
+            &reader,
+            cid_a,
+            &atoms,
+            &map,
+            VepShardFormatVersion::V2,
+            &mut out,
+        );
+        assert!(
+            out.aux_flags
+                .contains(AuxPresenceFlags::BIOASSEMBLY_INTERFACE),
+            "confirmed-negative multi-chain BioAssembly 1 must set BIOASSEMBLY_INTERFACE"
+        );
+        assert!(
+            !out.aux_flags
+                .contains(AuxPresenceFlags::HAS_POSITIVE_INTERFACE)
+        );
+        assert!(!out.aux_flags.contains(AuxPresenceFlags::HAS_PARTNER_3D));
+        assert!(out.partner_crop.is_empty());
     }
 }

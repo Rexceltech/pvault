@@ -9,7 +9,7 @@
 //! preventing cross-reference cache poisoning between single-construct (`P_overlaid`) and batch
 //! (`Q_overlaid`) scoring while reusing precomputed `HSE-up`/`CV_i` without extra `CaBlockAabb` passes.
 
-use crate::dssp::compute_dssp_secondary_structure_with_gaps;
+use crate::dssp::{DsspHBondCounts, compute_dssp_with_hbonds_and_gaps};
 use crate::math::dist_sq;
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use pvault_core::epistasis::{
@@ -197,24 +197,27 @@ pub fn compute_mpnn_site_info_unit(row: &[f32; 20]) -> OptionalUnitQ8 {
 }
 
 /// Hoists template-invariant [`BaseIndel3dAtomGeom`] (`ca_xyz`, `u32` `chain_seg_id`, break-aware
-/// Kabsch–Sander DSSP `IndelSsClass`) in a single $O(L)$ pass (`~15 µs`, `SE(3)`-invariant).
+/// Kabsch–Sander DSSP `IndelSsClass`) together with per-residue Kabsch–Sander backbone H-bond
+/// donor/acceptor counts (`0..=2` each) in a single $O(L)$ pass (`SE(3)`-invariant).
+///
+/// Passing `native_residues = None` executes strictly sequence-free backbone-only Kabsch–Sander
+/// assignment (invariant to wild-type Proline identity).
 #[must_use]
-pub fn build_base_indel_3d_geom(
+pub fn build_base_indel_3d_geom_with_hbonds(
     atoms: &[BackboneResidueAtoms],
     native_residues: Option<&[Residue]>,
     gap_runs: &[PolymerGapRun],
-) -> Vec<BaseIndel3dAtomGeom> {
+) -> (Vec<BaseIndel3dAtomGeom>, Vec<DsspHBondCounts>) {
     let n = atoms.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
     let seg_ids = compute_chain_segment_ids(atoms, canon_gaps.as_ref());
-    let dssp =
-        compute_dssp_secondary_structure_with_gaps(atoms, native_residues, canon_gaps.as_ref());
-    let ss_classes = classify_dssp_indel_ss_classes(&dssp.states, &seg_ids);
+    let dssp_hb = compute_dssp_with_hbonds_and_gaps(atoms, native_residues, canon_gaps.as_ref());
+    let ss_classes = classify_dssp_indel_ss_classes(&dssp_hb.dssp.states, &seg_ids);
 
-    (0..n)
+    let geom = (0..n)
         .map(|idx| BaseIndel3dAtomGeom {
             ca_xyz: if is_finite_xyz(atoms[idx].ca) {
                 atoms[idx].ca
@@ -224,7 +227,19 @@ pub fn build_base_indel_3d_geom(
             chain_seg_id: seg_ids[idx],
             ss_class: ss_classes[idx],
         })
-        .collect()
+        .collect();
+    (geom, dssp_hb.hbond_counts)
+}
+
+/// Hoists template-invariant [`BaseIndel3dAtomGeom`] (`ca_xyz`, `u32` `chain_seg_id`, break-aware
+/// Kabsch–Sander DSSP `IndelSsClass`) in a single $O(L)$ pass (`~15 µs`, `SE(3)`-invariant).
+#[must_use]
+pub fn build_base_indel_3d_geom(
+    atoms: &[BackboneResidueAtoms],
+    native_residues: Option<&[Residue]>,
+    gap_runs: &[PolymerGapRun],
+) -> Vec<BaseIndel3dAtomGeom> {
+    build_base_indel_3d_geom_with_hbonds(atoms, native_residues, gap_runs).0
 }
 
 /// Overlays per-reference [`SiteFusionReliability`] and optional `ProteinMPNN` `ddg_log_odds`

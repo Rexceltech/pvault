@@ -2699,6 +2699,10 @@ pub struct Pv3dAsm2OligomerContext {
     /// Interface-cropped (`<= 15.0 Å` $C_\alpha$) multi-chain partner backbones in the target
     /// chain's coordinate frame (`target_len + partner_len <= max_total_residues`).
     pub partner_context: Option<pvault_3d::mpnn::MpnnPartnerContext>,
+    /// Number of valid Biological Assembly 1 partner instances evaluated for this chain
+    /// (preserves confirmed-negative multi-chain evaluation status even when `interface_mask`
+    /// and `partner_context` are both `None`).
+    pub partners_evaluated: usize,
 }
 
 /// Computes exact proper-$SE(3)$ relative transform (`T_rel = T_self^{-1} o T_partner`,
@@ -2924,6 +2928,7 @@ fn finalize_partner_crop_context(
     let mut atoms = Vec::with_capacity(n);
     let mut residues = Vec::with_capacity(n);
     let mut chain_ids = Vec::with_capacity(n);
+    let mut partner_orig_res_idx = Vec::with_capacity(n);
     let mut partner_gap_runs = Vec::new();
     let mut membrane_labels = any_tm.then(|| Vec::with_capacity(n));
 
@@ -2957,9 +2962,12 @@ fn finalize_partner_crop_context(
             cur_chain_id = cur_chain_id.checked_add(1)?;
         }
         prev_poly_idx = poly_idx;
+        let orig_res_u16 =
+            u16::try_from(poly_idx.clamp(0, i64::from(u16::MAX))).unwrap_or(u16::MAX);
         atoms.push(op_data.rel_atoms[cand.orig_idx]);
         residues.push(cached.residues[cand.orig_idx]);
         chain_ids.push(cur_chain_id);
+        partner_orig_res_idx.push(orig_res_u16);
         if let Some(ref mut mem_out) = membrane_labels {
             let lbl = cached
                 .membrane_labels
@@ -2974,6 +2982,7 @@ fn finalize_partner_crop_context(
         atoms,
         residues,
         chain_ids,
+        partner_orig_res_idx,
         partner_gap_runs,
         membrane_labels,
     })
@@ -3258,6 +3267,7 @@ pub fn resolve_pv3dasm2_oligomer_context_with_filter(
     let mut iface = OligomerInterfaceAccum::new(self_atoms.len(), total_homomer_mates);
     let mut retained_ops: Vec<RetainedPartnerOpData> = Vec::new();
     let mut candidates: Vec<PartnerCropCandidate> = Vec::new();
+    let mut partners_evaluated = 0usize;
 
     for (idx, &op) in frame.dedup_ops.iter().enumerate() {
         if idx == frame.self_idx
@@ -3283,6 +3293,7 @@ pub fn resolve_pv3dasm2_oligomer_context_with_filter(
         else {
             continue;
         };
+        partners_evaluated += 1;
         let Some((partner_center_world, rel_atoms)) =
             transform_partner_atoms_if_in_range(&frame, &op, cached, crop_cutoff.max(iface_cutoff))
         else {
@@ -3320,9 +3331,12 @@ pub fn resolve_pv3dasm2_oligomer_context_with_filter(
     let interface_contacts = iface.any_contact.then_some(iface.best_contacts);
     let partner_context =
         finalize_partner_crop_context(&retained_ops, &partner_cache, candidates, partner_budget);
-    (interface_mask.is_some() || partner_context.is_some()).then_some(Pv3dAsm2OligomerContext {
-        interface_mask,
-        interface_contacts,
-        partner_context,
-    })
+    (partners_evaluated > 0 || interface_mask.is_some() || partner_context.is_some()).then_some(
+        Pv3dAsm2OligomerContext {
+            interface_mask,
+            interface_contacts,
+            partner_context,
+            partners_evaluated,
+        },
+    )
 }

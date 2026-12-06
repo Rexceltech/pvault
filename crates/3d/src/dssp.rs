@@ -26,6 +26,22 @@ const MIN_HBOND_ATOM_DIST_A: f32 = 0.5;
 /// Maximum $C_\alpha - C_\alpha$ separation (`9.0 Å`, `81.0 Å²`) for backbone H-bond candidates.
 const MAX_HBOND_CA_DIST_SQ_A2: f32 = 9.0 * 9.0;
 
+/// Per-residue Kabsch–Sander backbone H-bond donor and acceptor counts (`0..=2` each).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DsspHBondCounts {
+    /// Number of accepted Kabsch–Sander H-bonds (`E < -0.5 kcal/mol`, top-2 slots) donated by this residue's amide `N-H`.
+    pub donor: u8,
+    /// Number of accepted Kabsch–Sander H-bonds (`E < -0.5 kcal/mol`, top-2 slots) accepted by this residue's carbonyl `C=O`.
+    pub acceptor: u8,
+}
+
+/// Combined single-pass Kabsch–Sander DSSP assignment and per-residue backbone H-bond counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DsspHBondAssignment {
+    pub dssp: DsspAssignment,
+    pub hbond_counts: Vec<DsspHBondCounts>,
+}
+
 /// Complete per-chain Kabsch–Sander DSSP secondary-structure assignment (`Q3`-aligned).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DsspAssignment {
@@ -589,27 +605,34 @@ fn assign_beta_sheets_and_bridges(
     }
 }
 
-/// Computes exact runtime Kabsch–Sander (1983) electrostatic H-bond secondary structure across
-/// `atoms` with optional sequence `residues` (for exact Proline amide-H exclusion) and polymer
-/// `gap_runs` (`CaBlockAabb` $9.0\text{ \AA}$ $O(N)$-expected network).
-#[must_use]
+#[inline]
+fn count_occupied_hbond_slots(slots: &[HBondSlot; 2]) -> u8 {
+    let s0 = u8::from(slots[0].partner != u32::MAX && slots[0].energy < HBOND_ENERGY_CUTOFF_KCAL);
+    let s1 = u8::from(slots[1].partner != u32::MAX && slots[1].energy < HBOND_ENERGY_CUTOFF_KCAL);
+    s0 + s1
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Chain length n <= 65535 < 2^24 is exact in IEEE-754 f32 mantissa"
 )]
-pub fn compute_dssp_secondary_structure_with_gaps(
+fn run_dssp_core(
     atoms: &[BackboneResidueAtoms],
     residues: Option<&[Residue]>,
     gap_runs: &[PolymerGapRun],
-) -> DsspAssignment {
+) -> (DsspAssignment, Vec<[HBondSlot; 2]>, Vec<[HBondSlot; 2]>) {
     let n = atoms.len();
     if n == 0 {
-        return DsspAssignment {
-            states: Vec::new(),
-            helix_pct: 0.0,
-            sheet_pct: 0.0,
-            coil_pct: 0.0,
-        };
+        return (
+            DsspAssignment {
+                states: Vec::new(),
+                helix_pct: 0.0,
+                sheet_pct: 0.0,
+                coil_pct: 0.0,
+            },
+            Vec::new(),
+            Vec::new(),
+        );
     }
     let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
     let prep = prepare_backbone_donors_and_acceptors(atoms, residues, canon_gaps.as_ref());
@@ -663,12 +686,58 @@ pub fn compute_dssp_secondary_structure_with_gaps(
         states.push(ss);
     }
     let inv_n = 100.0 / (n as f32);
-    DsspAssignment {
+    let dssp = DsspAssignment {
         states,
         helix_pct: (helix_cnt as f32) * inv_n,
         sheet_pct: (sheet_cnt as f32) * inv_n,
         coil_pct: (coil_cnt as f32) * inv_n,
-    }
+    };
+    (dssp, donor_best, acceptor_best)
+}
+
+/// Computes exact runtime Kabsch–Sander (1983) electrostatic H-bond secondary structure across
+/// `atoms` with optional sequence `residues` (for exact Proline amide-H exclusion) and polymer
+/// `gap_runs` (`CaBlockAabb` $9.0\text{ \AA}$ $O(N)$-expected network).
+#[must_use]
+pub fn compute_dssp_secondary_structure_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    residues: Option<&[Residue]>,
+    gap_runs: &[PolymerGapRun],
+) -> DsspAssignment {
+    run_dssp_core(atoms, residues, gap_runs).0
+}
+
+/// Computes both Kabsch–Sander DSSP secondary structure and per-residue backbone donor/acceptor
+/// H-bond counts (`0..=2` each) in a single electrostatic pass.
+///
+/// Passing `residues = None` runs strictly sequence-free backbone-only Kabsch–Sander assignment
+/// (invariant to wild-type Proline identity).
+#[must_use]
+pub fn compute_dssp_with_hbonds_and_gaps(
+    atoms: &[BackboneResidueAtoms],
+    residues: Option<&[Residue]>,
+    gap_runs: &[PolymerGapRun],
+) -> DsspHBondAssignment {
+    let (dssp, donor_best, acceptor_best) = run_dssp_core(atoms, residues, gap_runs);
+    let hbond_counts = donor_best
+        .iter()
+        .zip(acceptor_best.iter())
+        .map(|(don, acc)| DsspHBondCounts {
+            donor: count_occupied_hbond_slots(don),
+            acceptor: count_occupied_hbond_slots(acc),
+        })
+        .collect();
+    DsspHBondAssignment { dssp, hbond_counts }
+}
+
+/// Convenience wrapper over [`compute_dssp_with_hbonds_and_gaps`] for gap-free chains.
+#[inline]
+#[must_use]
+pub fn compute_dssp_with_hbonds(
+    atoms: &[BackboneResidueAtoms],
+    residues: Option<&[Residue]>,
+) -> DsspHBondAssignment {
+    compute_dssp_with_hbonds_and_gaps(atoms, residues, &[])
 }
 
 /// Convenience wrapper over [`compute_dssp_secondary_structure_with_gaps`] for gap-free chains.
@@ -991,5 +1060,39 @@ mod tests {
             compute_dssp_coil_run_lengths_with_gaps(&broken_atoms, Some(&coil_seq), &[]);
         assert_eq!(break_runs, vec![4u16; 8]);
         assert!(compute_dssp_coil_run_lengths_with_gaps(&[], None, &[]).is_empty());
+    }
+
+    #[test]
+    fn test_dssp_with_hbonds_single_pass_counts_and_backbone_only_proline_invariance() {
+        let deg = PI / 180.0;
+        let seq = vec![Residue::A; 14];
+        let angles = vec![(-57.0 * deg, -47.0 * deg, PI); 14];
+        let atoms = synthesize_ideal_backbone(&seq, &angles);
+
+        let with_hb = compute_dssp_with_hbonds(&atoms, None);
+        let legacy = compute_dssp_secondary_structure(&atoms, None);
+        assert_eq!(with_hb.dssp, legacy);
+        assert_eq!(with_hb.hbond_counts.len(), 14);
+        assert!(
+            with_hb
+                .hbond_counts
+                .iter()
+                .all(|c| c.donor <= 2 && c.acceptor <= 2)
+        );
+        // Interior helix residues donate (i -> i-4) and accept (i -> i+4) at least 1 H-bond each.
+        for (offset, counts) in with_hb.hbond_counts[4..=9].iter().enumerate() {
+            let idx = 4 + offset;
+            assert!(
+                counts.donor >= 1 && counts.acceptor >= 1,
+                "interior alpha-helix residue {idx} must have donor & acceptor H-bonds: {counts:?}"
+            );
+        }
+
+        // Passing `residues = None` is strictly invariant to WT Proline identity (contrast with `Some(&pro_seq)`).
+        let mut pro_seq = seq;
+        pro_seq[6] = Residue::P;
+        let with_pro = compute_dssp_with_hbonds(&atoms, Some(&pro_seq));
+        assert_eq!(with_pro.hbond_counts[6].donor, 0);
+        assert!(with_hb.hbond_counts[6].donor >= 1);
     }
 }

@@ -1828,6 +1828,7 @@ mod tests {
             atoms: partner_atoms,
             residues: seq.to_vec(),
             chain_ids: vec![1u16; 6],
+            partner_orig_res_idx: (0..6u16).collect(),
             partner_gap_runs: Vec::new(),
             membrane_labels: None,
         };

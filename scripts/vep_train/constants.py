@@ -1,29 +1,36 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Bit-exact PVVSHD01 binary layout constants, numpy dtypes, domain enums, and CRC-32C."""
+"""Bit-exact PVVSHD01/PVVSHD02 binary layout constants, numpy dtypes, domain enums, and CRC-32C."""
 
 from __future__ import annotations
 
 from enum import Enum, IntEnum, IntFlag
 import struct
+from typing import Any
 import numpy as np
 
 PVVSHD_MAGIC: bytes = b"PVVSHD01"
 PVVSHD_VERSION: int = 1
+PVVSHD_V2_MAGIC: bytes = b"PVVSHD02"
+PVVSHD_V2_VERSION: int = 2
 PVVSHD_SECTION_ALIGN: int = 64
 PVVSHD_HEADER_BYTES: int = 1024
 PVVSHD_RECORD_BYTES: int = 192
+PVVSHD_V2_RECORD_BYTES: int = 256
 PVVSHD_SECTION_DESC_BYTES: int = 24
 PVVSHD_NUM_SECTIONS: int = 22
+PVVSHD_V2_NUM_SECTIONS: int = 33
+PVVSHD_V2_RESERVED_TAIL_BYTES: int = 104
 
 MIN_VEP_SEQ_LEN: int = 32
 MAX_VEP_SEQ_LEN: int = 2048
 MAX_CONFORMERS: int = 4
 MAX_HOMOLOGS: int = 8
+MAX_PARTNER_RESIDUES: int = 256
 TOP_K_APCMI: int = 32
 NUM_DEPTH_TIERS: int = 3
 NUM_PHYLO_SHELLS: int = 3
 # Exact shell identity ordering verified in `pvault/crates/vep-train/src/phylo_msa.rs:append_tier_phylo_shells`:
-#   shell 0 (SHALLOWEST): id > 0.70 homologs + anchor row 0 (populated if rows.len() >= 2)
+#   shell 0 (SHALLOWEST): id > 0.70 homologs (+ anchor row 0 in v1; strictly non-anchor in v2)
 #   shell 1 (MID):        0.40 <= id <= 0.70 homologs only
 #   shell 2 (DEEPEST):    id < 0.40 homologs only
 SHALLOWEST_PHYLO_SHELL_IDX: int = 0
@@ -34,6 +41,12 @@ NUM_TIER_SCALAR_CHANNELS: int = 4
 NUM_KINGDOM_RATE_CHANNELS: int = 2
 NUM_PVTOPO_STATES: int = 13
 NUM_HSE_CHANNELS: int = 2
+NUM_INDEL_HMM_CHANNELS: int = 4
+NUM_COFACTOR_GEOM_CHANNELS: int = 2
+NUM_CLOSURE_3D_CHANNELS: int = 5
+INDEL_HMM_VALID_KNOWN_MASK: int = 0x0F
+INDEL_SS_CLASS_MAX: int = 6
+INDEL_SS_CA_BRIDGE_VALID_BIT: int = 0x80
 STATE3DI_UNMODELED_CODE: int = 21
 BACKBONE_COORD_FLOATS: int = 12
 NUM_CV_FOLDS: int = 5
@@ -109,6 +122,10 @@ SECTION_DESC_STRUCT = struct.Struct("<QQII")
 assert HEADER_PREFIX_STRUCT.size == 128
 assert SECTION_DESC_STRUCT.size == PVVSHD_SECTION_DESC_BYTES
 assert 128 + PVVSHD_NUM_SECTIONS * PVVSHD_SECTION_DESC_BYTES + 368 == PVVSHD_HEADER_BYTES
+assert (
+    128 + PVVSHD_V2_NUM_SECTIONS * PVVSHD_SECTION_DESC_BYTES + PVVSHD_V2_RESERVED_TAIL_BYTES
+    == PVVSHD_HEADER_BYTES
+)
 
 SECTION_NAMES: tuple[str, ...] = (
     "records",
@@ -136,47 +153,78 @@ SECTION_NAMES: tuple[str, ...] = (
 )
 assert len(SECTION_NAMES) == PVVSHD_NUM_SECTIONS
 
-RAW_VEP_RECORD_DTYPE = np.dtype(
-    [
-        ("res_offset", "<u8"),
-        ("coord_offset", "<u8"),
-        ("sec_conf_offset", "<u8"),
-        ("msa_res_offset", "<u8"),
-        ("shell_block_offset", "<u8"),
-        ("tier_scalar_offset", "<u8"),
-        ("homolog_offset", "<u8"),
-        ("apc_row_offset", "<u8"),
-        ("pvtopo_offset", "<u8"),
-        ("seq_hash64", "<u8"),
-        ("cath_h_key", "<u8"),
-        ("u30_cid", "<u4"),
-        ("sprot_cid", "<u4"),
-        ("pfam_fam_id", "<u4"),
-        ("pfam_clan_id", "<u4"),
-        ("tax_id", "<u4"),
-        ("msa_depth_full", "<u4"),
-        ("aux_flags", "<u4"),
-        ("seq_len", "<u2"),
-        ("resolution_hundredths", "<u2"),
-        ("mean_plddt_x100", "<u2"),
-        ("shell_present_mask", "<u2"),
-        ("n_eff_tier_f16", "<f2", (NUM_DEPTH_TIERS,)),
-        ("shell_log1p_neff_f16", "<f2", (NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS,)),
-        ("fold_id", "u1"),
-        ("stratum", "u1"),
-        ("modality", "u1"),
-        ("num_conformers", "u1"),
-        ("num_distinct_tiers", "u1"),
-        ("tier_dedup_map", "u1", (NUM_DEPTH_TIERS,)),
-        ("homolog_count", "u1"),
-        ("kingdom_breadth_mask", "u1"),
-        ("coarse_tax", "u1"),
-        ("msa_source", "u1"),
-        ("reserved", "u1", (32,)),
+SECTION_NAMES_V2: tuple[str, ...] = SECTION_NAMES + (
+    "evo_clade_jump_u8",
+    "evo_clade_depth_u8",
+    "indel_hmm_trans_f16",
+    "indel_hmm_valid_u8",
+    "indel_ins_aa_u8",
+    "partner_coord_n_ca_c_o_f32",
+    "partner_meta_u32",
+    "cofactor_class_mask_u16",
+    "cofactor_geom_f16",
+    "closure_3d_f16",
+    "indel_ss_class_u8",
+)
+assert len(SECTION_NAMES_V2) == PVVSHD_V2_NUM_SECTIONS
+
+_RAW_VEP_RECORD_V1_FIELDS: list[tuple[Any, ...]] = [
+    ("res_offset", "<u8"),
+    ("coord_offset", "<u8"),
+    ("sec_conf_offset", "<u8"),
+    ("msa_res_offset", "<u8"),
+    ("shell_block_offset", "<u8"),
+    ("tier_scalar_offset", "<u8"),
+    ("homolog_offset", "<u8"),
+    ("apc_row_offset", "<u8"),
+    ("pvtopo_offset", "<u8"),
+    ("seq_hash64", "<u8"),
+    ("cath_h_key", "<u8"),
+    ("u30_cid", "<u4"),
+    ("sprot_cid", "<u4"),
+    ("pfam_fam_id", "<u4"),
+    ("pfam_clan_id", "<u4"),
+    ("tax_id", "<u4"),
+    ("msa_depth_full", "<u4"),
+    ("aux_flags", "<u4"),
+    ("seq_len", "<u2"),
+    ("resolution_hundredths", "<u2"),
+    ("mean_plddt_x100", "<u2"),
+    ("shell_present_mask", "<u2"),
+    ("n_eff_tier_f16", "<f2", (NUM_DEPTH_TIERS,)),
+    ("shell_log1p_neff_f16", "<f2", (NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS,)),
+    ("fold_id", "u1"),
+    ("stratum", "u1"),
+    ("modality", "u1"),
+    ("num_conformers", "u1"),
+    ("num_distinct_tiers", "u1"),
+    ("tier_dedup_map", "u1", (NUM_DEPTH_TIERS,)),
+    ("homolog_count", "u1"),
+    ("kingdom_breadth_mask", "u1"),
+    ("coarse_tax", "u1"),
+    ("msa_source", "u1"),
+    ("reserved", "u1", (32,)),
+]
+
+RAW_VEP_RECORD_DTYPE = np.dtype(_RAW_VEP_RECORD_V1_FIELDS, align=False)
+assert RAW_VEP_RECORD_DTYPE.itemsize == PVVSHD_RECORD_BYTES
+
+RAW_VEP_RECORD_V2_DTYPE = np.dtype(
+    _RAW_VEP_RECORD_V1_FIELDS
+    + [
+        ("partner_offset", "<u8"),
+        ("evo_tier_res_offset", "<u8"),
+        ("partner_count", "<u2"),
+        ("reserved_v2", "u1", (46,)),
     ],
     align=False,
 )
-assert RAW_VEP_RECORD_DTYPE.itemsize == PVVSHD_RECORD_BYTES
+assert RAW_VEP_RECORD_V2_DTYPE.itemsize == PVVSHD_V2_RECORD_BYTES
+assert RAW_VEP_RECORD_V2_DTYPE.fields is not None
+assert RAW_VEP_RECORD_V2_DTYPE.fields["partner_offset"][1] == 192
+assert RAW_VEP_RECORD_V2_DTYPE.fields["evo_tier_res_offset"][1] == 200
+assert RAW_VEP_RECORD_V2_DTYPE.fields["partner_count"][1] == 208
+assert RAW_VEP_RECORD_V2_DTYPE.fields["reserved_v2"][1] == 210
 
 
 class VepCorpusStratum(IntEnum):
@@ -223,6 +271,27 @@ class AuxPresenceFlags(IntFlag):
     HAS_POSITIVE_SPROT_PTM = 1 << 14
     HAS_POSITIVE_SPROT_NUCLEIC_BIND = 1 << 15
     HAS_3D_GEOM_TRACKS = 1 << 16
+    HAS_PARTNER_3D = 1 << 17
+    HAS_COFACTOR_3D = 1 << 18
+    HAS_CLADE_JUMP = 1 << 19
+    HAS_INDEL_HMM = 1 << 20
+
+
+class CofactorPocketBits(IntFlag):
+    """Typed 10-bit AA-agnostic PV3DCOF2 pocket bitmask (`bits 0..=9`)."""
+
+    NONE = 0
+    PROSTHETIC_METAL_OR_REDOX = 1 << 0
+    CATALYTIC_METAL = 1 << 1
+    PORPHYRIN_HEME = 1 << 2
+    FE_S_CLUSTER = 1 << 3
+    FOLDING_ESSENTIAL_LIGAND = 1 << 4
+    REVERSIBLE_SUBSTRATE = 1 << 5
+    SMALL_MOLECULE_LIGAND = 1 << 6
+    COVALENT_LINK = 1 << 7
+    INTERCHAIN_BRIDGE = 1 << 8
+    HAS_BACKBONE_DONOR = 1 << 9
+    KNOWN_MASK = 0x03FF
 
 
 class ResidueAuxBits(IntFlag):

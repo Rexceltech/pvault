@@ -1,15 +1,18 @@
-//! Pure-Rust, Zero-Copy, Unsupervised `PVVSHD01` Multimodal VEP Training Dataset Extractor
-//! (`pvault-vep-train`, `RM-178` Phase 0–1).
+//! Pure-Rust, Zero-Copy, Unsupervised `PVVSHD01`/`PVVSHD02` Multimodal VEP Training Dataset Extractor
+//! (`pvault-vep-train`).
 //!
 //! Materializes a strictly commercial-clean, unsupervised multimodal protein corpus
 //! (`pdb100` experimental multi-conformer + non-overlapping `afdb_swissprot` + viral/disordered/long
 //! `msa_only`) with:
 //! - Deterministic 5-fold unseen-fold transitive CV closure + hub-cap guard (`INV-VEP-TRANSITIVE-CV-1`)
 //! - Single-decode 3-tier nested phylogenetic MSA shells, bounded APC-MI CSR edges, diverse
-//!   homologs, and `tax.pvtax` clade-balanced deep AA + indel targets (`INV-VEP-PHYLO-MSA-1`, `INV-VEP-GRAPH-EDGES-1`)
-//! - All 5 privileged training-only auxiliary targets with strict missingness masks (`INV-VEP-PRIVILEGED-MASK-1`)
-//! - 64B-aligned 20-section `PVVSHD01` shards with generation-scoped crash-atomic cutover and
-//!   sequential one-shard-at-a-time read-back verification (`INV-VEP-PVVSHD01-LAYOUT-1`, `INV-VEP-ATOMIC-IO-1`).
+//!   homologs, `tax.pvtax` clade-balanced deep AA + indel targets, and (`PVVSHD02`) non-anchor
+//!   clade-jump/depth tracks and overhang-safe affine Durbin indel targets (`INV-VEP-PHYLO-MSA-1`, `INV-VEP-GRAPH-EDGES-1`)
+//! - Privileged training-only auxiliary targets with strict missingness masks (`INV-VEP-PRIVILEGED-MASK-1`)
+//!   plus (`PVVSHD02`) capped `BioAssembly` 1 partner backbones, AA-agnostic `PV3DCOF2` pockets, and
+//!   sequence-free 3D closure/H-bond geometry
+//! - 64B-aligned `PVVSHD01` (22-section) / `PVVSHD02` (33-section) shards with generation-scoped
+//!   crash-atomic cutover and sequential one-shard-at-a-time read-back verification (`INV-VEP-PVVSHD01-LAYOUT-1`, `INV-VEP-ATOMIC-IO-1`).
 
 #![deny(unsafe_code)]
 
@@ -35,9 +38,8 @@ use crate::shard_io::{
 use crate::struct_aux::{StructAuxInputs, StructAuxScratch, extract_struct_and_aux};
 use crate::types::{
     AuxPresenceFlags, DEFAULT_MAX_SHARD_BYTES, FoldSplitPolicy, NUM_AUX_CONT_CHANNELS,
-    PVVSHD_HEADER_BYTES, PVVSHD_NUM_SECTIONS, PVVSHD_RECORD_BYTES, PVVSHD_VERSION, RawVepRecord,
-    StructureModality, UNKNOWN_OR_GAP_AA_U8, UNMAPPED_CLUSTER_ID, VepCorpusStratum,
-    residue_aux_bits,
+    PVVSHD_HEADER_BYTES, RawVepRecord, StructureModality, UNKNOWN_OR_GAP_AA_U8,
+    UNMAPPED_CLUSTER_ID, VepCorpusStratum, VepShardFormatVersion, residue_aux_bits,
 };
 use anyhow::{Context, Result, bail};
 use pvault_core::biophysics::pvtopo::{AlignedPvTopoBuf, PvTopoWeightsView, validate_pvtopo_bytes};
@@ -77,6 +79,7 @@ pub struct VepExtractConfig<'a> {
     pub max_shard_bytes: u64,
     pub threads: usize,
     pub limit: Option<usize>,
+    pub format: VepShardFormatVersion,
 }
 
 impl<'a> VepExtractConfig<'a> {
@@ -105,6 +108,7 @@ impl<'a> VepExtractConfig<'a> {
             max_shard_bytes: DEFAULT_MAX_SHARD_BYTES,
             threads: DEFAULT_EXTRACT_THREADS,
             limit: None,
+            format: VepShardFormatVersion::V1,
         }
     }
 }
@@ -200,6 +204,10 @@ struct PhaseBOutputs {
     phase_b_secs: f64,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Phase B extraction orchestrator receives validated pipeline context"
+)]
 fn run_phase_b_extraction(
     candidates: &[SelectedClusterCandidate],
     fold_ids: &[u8],
@@ -207,6 +215,7 @@ fn run_phase_b_extraction(
     budgets: CorpusSelectionBudgets,
     max_shard_bytes: u64,
     threads: usize,
+    format: VepShardFormatVersion,
     staging: &mut StagedVepShardSet,
 ) -> Result<PhaseBOutputs> {
     let t_phase_b = Instant::now();
@@ -228,7 +237,7 @@ fn run_phase_b_extraction(
     };
 
     let mut shard_index = 0u32;
-    let mut builder = PvvshdShardBuilder::new(shard_index);
+    let mut builder = PvvshdShardBuilder::with_format(shard_index, format);
     let mut shard_manifests = Vec::new();
     let mut coverage = VepCoverageSummary::default();
     let mut skipped = VepSkippedCounters::default();
@@ -248,6 +257,7 @@ fn run_phase_b_extraction(
                             vaults,
                             pvtopo_view_opt.as_ref(),
                             budgets,
+                            format,
                             msa_scratch,
                             aux_scratch,
                         )
@@ -261,12 +271,12 @@ fn run_phase_b_extraction(
                 WaveItemOutcome::Ready(item) => {
                     let apc_edges = item.apc_edge_dst_u16.len() as u64;
                     let pushed_rec = builder.push(&item)?;
-                    coverage.observe_record(&pushed_rec, apc_edges);
+                    coverage.observe_record_v2(&pushed_rec, apc_edges);
                     if builder.estimated_bytes() >= max_shard_bytes && builder.num_records() > 0 {
                         let entry = staging.stage_shard(&builder)?;
                         shard_manifests.push(entry);
                         shard_index += 1;
-                        builder = PvvshdShardBuilder::new(shard_index);
+                        builder = PvvshdShardBuilder::with_format(shard_index, format);
                     }
                 }
                 WaveItemOutcome::Skipped(kind) => match kind {
@@ -292,7 +302,7 @@ fn run_phase_b_extraction(
     })
 }
 
-/// Runs the complete `RM-178` Phase 0–1 `PVVSHD01` shard extraction pipeline end-to-end.
+/// Runs the complete `PVVSHD01` / `PVVSHD02` shard extraction pipeline end-to-end.
 pub fn run_vep_extract_pipeline(cfg: &VepExtractConfig<'_>) -> Result<VepTrainManifest> {
     if cfg.max_shard_bytes < 1024 * 1024 {
         bail!("--max-shard-bytes must be >= 1 MiB");
@@ -356,6 +366,7 @@ pub fn run_vep_extract_pipeline(cfg: &VepExtractConfig<'_>) -> Result<VepTrainMa
         budgets,
         cfg.max_shard_bytes,
         threads,
+        cfg.format,
         &mut staging,
     )?;
 
@@ -377,11 +388,11 @@ pub fn run_vep_extract_pipeline(cfg: &VepExtractConfig<'_>) -> Result<VepTrainMa
     };
 
     let manifest = VepTrainManifest {
-        format_magic: "PVVSHD01".to_owned(),
-        format_version: PVVSHD_VERSION,
+        format_magic: cfg.format.magic_str().to_owned(),
+        format_version: cfg.format.version_u32(),
         header_bytes: PVVSHD_HEADER_BYTES,
-        record_bytes: PVVSHD_RECORD_BYTES,
-        num_sections: PVVSHD_NUM_SECTIONS,
+        record_bytes: cfg.format.record_bytes(),
+        num_sections: cfg.format.num_sections(),
         unsupervised_only: true,
         selection: selection_stats,
         hub_cap: fold_outcome.hub_cap,
@@ -435,12 +446,18 @@ fn decode_anchor_sequence(
     None
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Per-candidate Rayon worker assembles complete PVVSHD01/PVVSHD02 ExtractedVepItem sequentially"
+)]
 fn extract_one_candidate(
     cand: &SelectedClusterCandidate,
     fold_id: u8,
     vaults: &PhaseBVaults,
     pvtopo_weights: Option<&PvTopoWeightsView<'_>>,
     budgets: CorpusSelectionBudgets,
+    format: VepShardFormatVersion,
     msa_scratch: &mut PhyloMsaScratch,
     aux_scratch: &mut StructAuxScratch,
 ) -> WaveItemOutcome {
@@ -468,7 +485,7 @@ fn extract_one_candidate(
         })
         .collect();
 
-    // 1. Single-decode nested 3-tier phylogenetic MSA + APC-MI + deep targets + homologs.
+    // 1. Single-decode nested 3-tier phylogenetic MSA + APC-MI + deep targets + homologs (+ V2 clade-jump/affine indel).
     let msa = extract_phylo_msa(
         &PhyloMsaInputs {
             anchor: &anchor_seq,
@@ -481,6 +498,7 @@ fn extract_one_candidate(
             pfam_cid: cand.pfam_cid,
             tax_view: &vaults.tax_view,
         },
+        format,
         msa_scratch,
     );
 
@@ -493,7 +511,7 @@ fn extract_one_candidate(
         None
     };
 
-    // 2. 3D coordinates, secondary conformers + RMSF, B-factors, BioAssembly 1, BioLiP2, Swiss-Prot, PVTOPO01.
+    // 2. 3D coordinates, secondary conformers + RMSF, B-factors, BioAssembly 1, BioLiP2, Swiss-Prot, PVTOPO01 (+ V2 partner/cofactor/closure).
     let mut s_aux = extract_struct_and_aux(
         &StructAuxInputs {
             anchor_seq: &anchor_seq,
@@ -508,6 +526,7 @@ fn extract_one_candidate(
             has_msa_col: &msa.has_msa_col,
             pvtopo_weights,
         },
+        format,
         aux_scratch,
     );
 
@@ -554,6 +573,17 @@ fn extract_one_candidate(
         apc_edge_dst_u16: msa.apc_edge_dst_u16,
         apc_edge_val_f16: msa.apc_edge_val_f16,
         pvtopo_posteriors_f16: s_aux.pvtopo_posteriors_f16,
+        evo_clade_jump_u8: msa.evo_clade_jump_u8,
+        evo_clade_depth_u8: msa.evo_clade_depth_u8,
+        indel_hmm_trans_f16: msa.affine_indel.trans_f16,
+        indel_hmm_valid_u8: msa.affine_indel.valid_u8,
+        indel_ins_aa_u8: msa.affine_indel.ins_aa_u8,
+        partner_coord_n_ca_c_o_f32: s_aux.partner_crop.coord_n_ca_c_o_f32,
+        partner_meta_u32: s_aux.partner_crop.meta_u32,
+        cofactor_class_mask_u16: s_aux.cofactor_pocket.class_mask_u16,
+        cofactor_geom_f16: s_aux.cofactor_pocket.geom_f16,
+        closure_3d_f16: s_aux.closure_geom.closure_3d_f16,
+        indel_ss_class_u8: s_aux.closure_geom.indel_ss_class_u8,
     }))
 }
 

@@ -1,23 +1,113 @@
-//! Domain ADTs, Fixed-Layout 64B-Aligned `PVVSHD01` Wire Records, and IEEE-754 `f16` /
+//! Domain ADTs, Fixed-Layout 64B-Aligned `PVVSHD01`/`PVVSHD02` Wire Records, and IEEE-754 `f16` /
 //! Simplex Quantization Helpers (`INV-VEP-PVVSHD01-LAYOUT-1`, `INV-VEP-PRIVILEGED-MASK-1`).
 
 use bytemuck::{Pod, Zeroable};
+use pvault_core::types::{CofactorClass, CofactorCode, RawLigandChemistryDesc};
 use serde::{Deserialize, Serialize};
 
 /// 8-byte `PVVSHD01` binary shard magic.
 pub const PVVSHD_MAGIC: [u8; 8] = *b"PVVSHD01";
 /// Supported `PVVSHD01` binary wire format version.
 pub const PVVSHD_VERSION: u32 = 1;
+/// 8-byte `PVVSHD02` binary shard magic.
+pub const PVVSHD02_MAGIC: [u8; 8] = *b"PVVSHD02";
+/// Supported `PVVSHD02` binary wire format version.
+pub const PVVSHD02_VERSION: u32 = 2;
 /// Required 64-byte cache-line alignment for header and every CSR section.
 pub const PVVSHD_SECTION_ALIGN: usize = 64;
-/// Fixed header size in bytes (`1,024 B`, exact multiple of 64).
+/// Fixed header size in bytes (`1,024 B`, exact multiple of 64; shared across v1 and v2).
 pub const PVVSHD_HEADER_BYTES: usize = 1_024;
-/// Fixed per-record descriptor size in bytes (`192 B = 3 × 64 B`).
+/// Fixed per-record descriptor size in bytes for `PVVSHD01` (`192 B = 3 × 64 B`).
 pub const PVVSHD_RECORD_BYTES: usize = 192;
+/// Fixed per-record descriptor size in bytes for `PVVSHD02` (`256 B = 4 × 64 B`).
+pub const PVVSHD02_RECORD_BYTES: usize = 256;
 /// Fixed section descriptor size in bytes (`24 B`).
 pub const PVVSHD_SECTION_DESC_BYTES: usize = 24;
 /// Total number of flat 64B-aligned CSR sections in a `PVVSHD01` shard.
 pub const PVVSHD_NUM_SECTIONS: usize = 22;
+/// Total number of flat 64B-aligned CSR sections in a `PVVSHD02` shard.
+pub const PVVSHD02_NUM_SECTIONS: usize = 33;
+/// Maximum nearest `BioAssembly` 1 partner backbone residues (`<= 15.0 Å Cα`) retained per record in `PVVSHD02`.
+pub const MAX_PARTNER_RESIDUES: usize = 256;
+/// Number of affine Durbin indel HMM transition channels (`p_md`, `p_dd`, `p_mi`, `p_ii`).
+pub const NUM_INDEL_HMM_CHANNELS: usize = 4;
+/// Number of `PV3DCOF2` pocket geometry channels (`min_dist_norm`, `donor_density_norm`).
+pub const NUM_COFACTOR_GEOM_CHANNELS: usize = 2;
+/// Number of sequence-free 3D closure & H-bond channels (`ca_bridge_dist`, `ca_bridge_excess`, `cv`, `hb_don`, `hb_acc`).
+pub const NUM_CLOSURE_3D_CHANNELS: usize = 5;
+
+/// Closed binary shard wire-format version selector (`PVVSHD01` vs. `PVVSHD02`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VepShardFormatVersion {
+    /// Legacy `PVVSHD01` (`version = 1`, `22` sections, `192 B` record).
+    #[default]
+    V1 = 1,
+    /// Multimodal `PVVSHD02` (`version = 2`, `33` sections, `256 B` record).
+    V2 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<VepShardFormatVersion>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<VepShardFormatVersion>>() == 1);
+
+impl VepShardFormatVersion {
+    #[inline]
+    #[must_use]
+    pub const fn magic(self) -> [u8; 8] {
+        match self {
+            Self::V1 => PVVSHD_MAGIC,
+            Self::V2 => PVVSHD02_MAGIC,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn magic_str(self) -> &'static str {
+        match self {
+            Self::V1 => "PVVSHD01",
+            Self::V2 => "PVVSHD02",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn version_u32(self) -> u32 {
+        match self {
+            Self::V1 => PVVSHD_VERSION,
+            Self::V2 => PVVSHD02_VERSION,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_sections(self) -> usize {
+        match self {
+            Self::V1 => PVVSHD_NUM_SECTIONS,
+            Self::V2 => PVVSHD02_NUM_SECTIONS,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn record_bytes(self) -> usize {
+        match self {
+            Self::V1 => PVVSHD_RECORD_BYTES,
+            Self::V2 => PVVSHD02_RECORD_BYTES,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_magic(magic: &[u8]) -> Option<Self> {
+        if magic == PVVSHD_MAGIC {
+            Some(Self::V1)
+        } else if magic == PVVSHD02_MAGIC {
+            Some(Self::V2)
+        } else {
+            None
+        }
+    }
+}
 
 /// Minimum admitted anchor protein sequence length (`INV-VEP-LEN-BOUNDS-1`).
 pub const MIN_VEP_SEQ_LEN: u16 = 32;
@@ -241,6 +331,14 @@ impl AuxPresenceFlags {
     pub const HAS_POSITIVE_SPROT_NUCLEIC_BIND: u32 = 1 << 15;
     /// Record carries canonical 3D local-geometry tracks (`dssp_3di_u8` + `hse_up_down_f16`).
     pub const HAS_3D_GEOM_TRACKS: u32 = 1 << 16;
+    /// Record carries `>= 1` `BioAssembly` 1 partner backbone residue (`partner_coord_n_ca_c_o_f32` / `partner_meta_u32`, `PVVSHD02`).
+    pub const HAS_PARTNER_3D: u32 = 1 << 17;
+    /// Record carries `>= 1` AA-agnostic vetted `PV3DCOF2` pocket residue (`cofactor_class_mask_u16` / `cofactor_geom_f16`, `PVVSHD02`).
+    pub const HAS_COFACTOR_3D: u32 = 1 << 18;
+    /// Record carries non-anchor continuous clade-jump & depth tracks (`evo_clade_jump_u8` / `evo_clade_depth_u8`, `PVVSHD02`).
+    pub const HAS_CLADE_JUMP: u32 = 1 << 19;
+    /// Record carries `>= 1` valid Full-tier affine Durbin indel HMM column (`indel_hmm_trans_f16` / `indel_hmm_valid_u8` / `indel_ins_aa_u8`, `PVVSHD02`).
+    pub const HAS_INDEL_HMM: u32 = 1 << 20;
 
     #[inline]
     #[must_use]
@@ -285,6 +383,98 @@ pub mod residue_aux_bits {
     pub const BFACTOR_VALID: u16 = 1 << 9;
     /// Residue column has valid MSA coverage (`>= 2` positively weighted rows in Full tier).
     pub const HAS_MSA_COL: u16 = 1 << 10;
+}
+
+/// Typed 10-bit AA-agnostic `PV3DCOF2` pocket bitmask packed into `cofactor_class_mask_u16`
+/// (`bits 0..=9`; explicitly excludes `LIGAND_FLAG_COORD_VALENCE_VERIFIED` and never reads
+/// wild-type sidechain residue identity).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CofactorPocketBits(pub u16);
+
+impl CofactorPocketBits {
+    pub const NONE: Self = Self(0);
+    pub const PROSTHETIC_METAL_OR_REDOX: u16 = 1 << 0;
+    pub const CATALYTIC_METAL: u16 = 1 << 1;
+    pub const PORPHYRIN_HEME: u16 = 1 << 2;
+    pub const FE_S_CLUSTER: u16 = 1 << 3;
+    pub const FOLDING_ESSENTIAL_LIGAND: u16 = 1 << 4;
+    pub const REVERSIBLE_SUBSTRATE: u16 = 1 << 5;
+    pub const SMALL_MOLECULE_LIGAND: u16 = 1 << 6;
+    pub const COVALENT_LINK: u16 = 1 << 7;
+    pub const INTERCHAIN_BRIDGE: u16 = 1 << 8;
+    pub const HAS_BACKBONE_DONOR: u16 = 1 << 9;
+    /// Mask of all 10 valid wire bits (`0x03FF`).
+    pub const KNOWN_MASK: u16 = 0x03FF;
+
+    /// Strictly AA-identity-free admission gate for `PVVSHD02` encoder pocket features.
+    ///
+    /// Admits an entry iff `!code.is_non_biological_hetatm()` AND (if
+    /// `code.is_non_porphyrin_metal_or_cluster()`, `chemistry.donor_atom_count >= 2 && !chemistry.is_interchain_bridge()`).
+    /// Explicitly never reads `is_coord_valence_verified()`, `cys_donors`, or `his_asp_glu_donors`.
+    #[inline]
+    #[must_use]
+    pub fn is_vetted_aa_agnostic_entry(
+        code: CofactorCode,
+        chemistry: RawLigandChemistryDesc,
+    ) -> bool {
+        if code.is_non_biological_hetatm() {
+            return false;
+        }
+        if code.is_non_porphyrin_metal_or_cluster() {
+            return chemistry.donor_atom_count >= 2 && !chemistry.is_interchain_bridge();
+        }
+        true
+    }
+
+    /// Encodes a vetted `PV3DCOF2` entry into its 10-bit AA-agnostic pocket bitmask (`bits 0..=9`).
+    #[inline]
+    #[must_use]
+    pub fn from_vetted_entry(code: CofactorCode, chemistry: RawLigandChemistryDesc) -> Self {
+        let mut bits = 0u16;
+        match code.classify_cofactor() {
+            Some(CofactorClass::ProstheticMetalOrRedox) => {
+                bits |= Self::PROSTHETIC_METAL_OR_REDOX;
+            }
+            Some(CofactorClass::FoldingEssentialLigand) => {
+                bits |= Self::FOLDING_ESSENTIAL_LIGAND;
+            }
+            Some(CofactorClass::ReversibleCatalyticSubstrate) => {
+                bits |= Self::REVERSIBLE_SUBSTRATE;
+            }
+            Some(CofactorClass::SmallMoleculeLigandOrInhibitor) | None => {
+                bits |= Self::SMALL_MOLECULE_LIGAND;
+            }
+        }
+        if code.is_structural_transition_metal() {
+            bits |= Self::PROSTHETIC_METAL_OR_REDOX;
+        }
+        if code.is_catalytic_alkaline_earth_cation() {
+            bits |= Self::CATALYTIC_METAL;
+        }
+        if code.is_porphyrin_heme() {
+            bits |= Self::PORPHYRIN_HEME;
+        }
+        if code.is_polynuclear_fe_s_cluster() {
+            bits |= Self::FE_S_CLUSTER;
+        }
+        if chemistry.is_covalent_link() {
+            bits |= Self::COVALENT_LINK;
+        }
+        if chemistry.is_interchain_bridge() {
+            bits |= Self::INTERCHAIN_BRIDGE;
+        }
+        if chemistry.has_backbone_donor() {
+            bits |= Self::HAS_BACKBONE_DONOR;
+        }
+        Self(bits & Self::KNOWN_MASK)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
 }
 
 pub use pvault_core::biophysics::pvvep::{
@@ -409,6 +599,46 @@ impl RawVepShardHeader {
     }
 }
 
+/// 1,024-byte `#[repr(C)]` 64B-aligned `PVVSHD02` shard file header (`33` sections).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct RawVepShardHeaderV2 {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub shard_index: u32,
+    pub num_records: u32,
+    pub num_sections: u32,
+    pub flags: u32,
+    pub record_bytes: u32,
+    pub total_residues: u64,
+    pub total_3d_residues: u64,
+    pub total_msa_residues: u64,
+    pub total_apc_edges: u64,
+    /// SHA-256 digest of all aligned payload bytes `[1024..EOF]` (non-self-referential).
+    pub payload_sha256: [u8; 32],
+    pub reserved_prefix: [u8; 28],
+    /// Castagnoli CRC-32C over the 1,024-byte header with `header_crc32c` zeroed.
+    pub header_crc32c: u32,
+    pub sections: [RawVepSectionDesc; PVVSHD02_NUM_SECTIONS],
+    pub reserved_tail: [u8; 104],
+}
+
+const _: () = assert!(core::mem::size_of::<RawVepShardHeaderV2>() == PVVSHD_HEADER_BYTES);
+const _: () = assert!(core::mem::align_of::<RawVepShardHeaderV2>() == 8);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV2, header_crc32c) == 124);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV2, sections) == 128);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV2, reserved_tail) == 920);
+
+impl RawVepShardHeaderV2 {
+    /// Computes the Castagnoli CRC-32C over the 1,024-byte header with `header_crc32c` zeroed.
+    #[must_use]
+    pub fn compute_header_crc32c(&self) -> u32 {
+        let mut copy = *self;
+        copy.header_crc32c = 0;
+        crc32c::crc32c(bytemuck::bytes_of(&copy))
+    }
+}
+
 /// 192-byte (`3 × 64 B`) `#[repr(C)]` per-protein record header stored in Section 0 (`records`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -496,6 +726,56 @@ impl Default for RawVepRecord {
     }
 }
 
+/// 256-byte (`4 × 64 B`) `#[repr(C)]` per-protein record header stored in Section 0 (`records`)
+/// of `PVVSHD02` shards.
+///
+/// The first 192 bytes (`base`) are bit-for-bit identical in field layout to [`RawVepRecord`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct RawVepRecordV2 {
+    /// Exact 192-byte `PVVSHD01` prefix (`bytes 0..192`).
+    pub base: RawVepRecord,
+    /// Starting partner-residue index into sections `#27` (`[P, 12]`) and `#28` (`[P]`), or `NO_OFFSET` (`bytes 192..200`).
+    pub partner_offset: u64,
+    /// Starting tier-residue index into sections `#22` (`[dt * L, 20]`) and `#23` (`[dt * L, 20]`), or `NO_OFFSET` (`bytes 200..208`).
+    pub evo_tier_res_offset: u64,
+    /// Number of retained nearest `BioAssembly` 1 partner backbone residues (`0..=256`, `bytes 208..210`).
+    pub partner_count: u16,
+    /// Explicit zeroed 64B-alignment tail (`bytes 210..256`).
+    pub reserved_v2: [u8; 46],
+}
+
+const _: () = assert!(core::mem::size_of::<RawVepRecordV2>() == PVVSHD02_RECORD_BYTES);
+const _: () = assert!(PVVSHD02_RECORD_BYTES.is_multiple_of(PVVSHD_SECTION_ALIGN));
+const _: () = assert!(core::mem::align_of::<RawVepRecordV2>() == 8);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV2, base) == 0);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV2, partner_offset) == 192);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV2, evo_tier_res_offset) == 200);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV2, partner_count) == 208);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV2, reserved_v2) == 210);
+
+impl Default for RawVepRecordV2 {
+    fn default() -> Self {
+        Self {
+            base: RawVepRecord::default(),
+            partner_offset: NO_OFFSET,
+            evo_tier_res_offset: NO_OFFSET,
+            partner_count: 0,
+            reserved_v2: [0; 46],
+        }
+    }
+}
+
+impl From<RawVepRecord> for RawVepRecordV2 {
+    #[inline]
+    fn from(base: RawVepRecord) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+}
+
 /// Packs a CATH `C.A.T.H` superfamily tuple into a canonical non-zero `u64` key
 /// (`(C << 48) | (A << 32) | (T << 16) | H`).
 #[inline]
@@ -579,5 +859,148 @@ mod tests {
         assert_eq!(parse_pfam_fam_id("invalid"), None);
         assert_eq!(parse_pfam_clan_id("CL0192"), Some(192));
         assert_eq!(parse_pfam_clan_id(""), None);
+    }
+
+    #[test]
+    fn raw_vep_record_v2_exact_wire_byte_offsets() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(size_of::<RawVepShardHeader>(), 1_024);
+        assert_eq!(size_of::<RawVepShardHeaderV2>(), 1_024);
+        assert_eq!(size_of::<RawVepRecord>(), 192);
+        assert_eq!(size_of::<RawVepRecordV2>(), 256);
+
+        // Verify exact prefix offsets (0..192) on RawVepRecord.
+        assert_eq!(offset_of!(RawVepRecord, res_offset), 0);
+        assert_eq!(offset_of!(RawVepRecord, coord_offset), 8);
+        assert_eq!(offset_of!(RawVepRecord, sec_conf_offset), 16);
+        assert_eq!(offset_of!(RawVepRecord, msa_res_offset), 24);
+        assert_eq!(offset_of!(RawVepRecord, shell_block_offset), 32);
+        assert_eq!(offset_of!(RawVepRecord, tier_scalar_offset), 40);
+        assert_eq!(offset_of!(RawVepRecord, homolog_offset), 48);
+        assert_eq!(offset_of!(RawVepRecord, apc_row_offset), 56);
+        assert_eq!(offset_of!(RawVepRecord, pvtopo_offset), 64);
+        assert_eq!(offset_of!(RawVepRecord, seq_hash64), 72);
+        assert_eq!(offset_of!(RawVepRecord, cath_h_key), 80);
+        assert_eq!(offset_of!(RawVepRecord, u30_cid), 88);
+        assert_eq!(offset_of!(RawVepRecord, sprot_cid), 92);
+        assert_eq!(offset_of!(RawVepRecord, pfam_fam_id), 96);
+        assert_eq!(offset_of!(RawVepRecord, pfam_clan_id), 100);
+        assert_eq!(offset_of!(RawVepRecord, tax_id), 104);
+        assert_eq!(offset_of!(RawVepRecord, msa_depth_full), 108);
+        assert_eq!(offset_of!(RawVepRecord, aux_flags), 112);
+        assert_eq!(offset_of!(RawVepRecord, seq_len), 116);
+        assert_eq!(offset_of!(RawVepRecord, resolution_hundredths), 118);
+        assert_eq!(offset_of!(RawVepRecord, mean_plddt_x100), 120);
+        assert_eq!(offset_of!(RawVepRecord, shell_present_mask), 122);
+        assert_eq!(offset_of!(RawVepRecord, n_eff_tier_f16), 124);
+        assert_eq!(offset_of!(RawVepRecord, shell_log1p_neff_f16), 130);
+        assert_eq!(offset_of!(RawVepRecord, fold_id), 148);
+        assert_eq!(offset_of!(RawVepRecord, stratum), 149);
+        assert_eq!(offset_of!(RawVepRecord, modality), 150);
+        assert_eq!(offset_of!(RawVepRecord, num_conformers), 151);
+        assert_eq!(offset_of!(RawVepRecord, num_distinct_tiers), 152);
+        assert_eq!(offset_of!(RawVepRecord, tier_dedup_map), 153);
+        assert_eq!(offset_of!(RawVepRecord, homolog_count), 156);
+        assert_eq!(offset_of!(RawVepRecord, kingdom_breadth_mask), 157);
+        assert_eq!(offset_of!(RawVepRecord, coarse_tax), 158);
+        assert_eq!(offset_of!(RawVepRecord, msa_source), 159);
+        assert_eq!(offset_of!(RawVepRecord, reserved), 160);
+
+        // Verify exact V2 extension offsets (192..256).
+        assert_eq!(offset_of!(RawVepRecordV2, base), 0);
+        assert_eq!(offset_of!(RawVepRecordV2, partner_offset), 192);
+        assert_eq!(offset_of!(RawVepRecordV2, evo_tier_res_offset), 200);
+        assert_eq!(offset_of!(RawVepRecordV2, partner_count), 208);
+        assert_eq!(offset_of!(RawVepRecordV2, reserved_v2), 210);
+    }
+
+    #[test]
+    fn cofactor_pocket_bits_is_aa_agnostic_and_excludes_coord_valence_verified() {
+        use pvault_core::types::{
+            LIGAND_FLAG_COORD_VALENCE_VERIFIED, LIGAND_FLAG_COVALENT_LINK,
+            LIGAND_FLAG_HAS_BACKBONE_DONOR, LIGAND_FLAG_INTERCHAIN_BRIDGE,
+        };
+        let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+        // Interchain crystal-packing metal with LIGAND_FLAG_COORD_VALENCE_VERIFIED set MUST still
+        // be rejected by AA-agnostic encoder gate (never reads is_coord_valence_verified/cys/his).
+        let bridged_zn = RawLigandChemistryDesc {
+            donor_atom_count: 3,
+            cys_donors: 2,
+            his_asp_glu_donors: 1,
+            min_dist_tenth_a: 22,
+            flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED | LIGAND_FLAG_INTERCHAIN_BRIDGE,
+            reserved: 0,
+        };
+        assert!(!CofactorPocketBits::is_vetted_aa_agnostic_entry(
+            zn, bridged_zn
+        ));
+
+        // 1-donor metal rejected even if COORD_VALENCE_VERIFIED were set.
+        let one_donor_zn = RawLigandChemistryDesc {
+            donor_atom_count: 1,
+            cys_donors: 1,
+            his_asp_glu_donors: 0,
+            min_dist_tenth_a: 23,
+            flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+            reserved: 0,
+        };
+        assert!(!CofactorPocketBits::is_vetted_aa_agnostic_entry(
+            zn,
+            one_donor_zn
+        ));
+
+        // 2-donor non-bridged metal admitted identically with or without cys/his/COORD_VALENCE_VERIFIED.
+        let clean_zn_a = RawLigandChemistryDesc {
+            donor_atom_count: 2,
+            cys_donors: 0,
+            his_asp_glu_donors: 0,
+            min_dist_tenth_a: 21,
+            flags: LIGAND_FLAG_HAS_BACKBONE_DONOR,
+            reserved: 0,
+        };
+        let clean_zn_b = RawLigandChemistryDesc {
+            donor_atom_count: 2,
+            cys_donors: 2,
+            his_asp_glu_donors: 2,
+            min_dist_tenth_a: 21,
+            flags: LIGAND_FLAG_HAS_BACKBONE_DONOR | LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+            reserved: 0,
+        };
+        assert!(CofactorPocketBits::is_vetted_aa_agnostic_entry(
+            zn, clean_zn_a
+        ));
+        assert!(CofactorPocketBits::is_vetted_aa_agnostic_entry(
+            zn, clean_zn_b
+        ));
+        let bits_a = CofactorPocketBits::from_vetted_entry(zn, clean_zn_a).bits();
+        let bits_b = CofactorPocketBits::from_vetted_entry(zn, clean_zn_b).bits();
+        assert_eq!(bits_a, bits_b);
+        assert_eq!(bits_a & !CofactorPocketBits::KNOWN_MASK, 0);
+        assert_ne!(bits_a & CofactorPocketBits::PROSTHETIC_METAL_OR_REDOX, 0);
+        assert_ne!(bits_a & CofactorPocketBits::HAS_BACKBONE_DONOR, 0);
+
+        // Crystal salt SO4 rejected.
+        let so4 = CofactorCode::from_ascii_trimmed("SO4").expect("SO4");
+        assert!(!CofactorPocketBits::is_vetted_aa_agnostic_entry(
+            so4, clean_zn_a
+        ));
+
+        // Covalent heme sets PROSTHETIC_METAL_OR_REDOX | PORPHYRIN_HEME | COVALENT_LINK.
+        let hec = CofactorCode::from_ascii_trimmed("HEC").expect("HEC");
+        let cov_hec = RawLigandChemistryDesc {
+            donor_atom_count: 5,
+            cys_donors: 2,
+            his_asp_glu_donors: 1,
+            min_dist_tenth_a: 18,
+            flags: LIGAND_FLAG_COVALENT_LINK,
+            reserved: 0,
+        };
+        assert!(CofactorPocketBits::is_vetted_aa_agnostic_entry(
+            hec, cov_hec
+        ));
+        let hbits = CofactorPocketBits::from_vetted_entry(hec, cov_hec).bits();
+        assert_ne!(hbits & CofactorPocketBits::PROSTHETIC_METAL_OR_REDOX, 0);
+        assert_ne!(hbits & CofactorPocketBits::PORPHYRIN_HEME, 0);
+        assert_ne!(hbits & CofactorPocketBits::COVALENT_LINK, 0);
     }
 }

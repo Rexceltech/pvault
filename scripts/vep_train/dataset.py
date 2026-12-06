@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Zero-copy mmap PVVSHD01 shard reader and optional PyTorch Dataset wrapper."""
+"""Zero-copy mmap PVVSHD01/PVVSHD02 shard reader and optional PyTorch Dataset wrapper."""
 
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ from .constants import (
     NO_TIER_SLOT,
     NUM_AA_CHANNELS,
     NUM_AUX_CONT_CHANNELS,
+    NUM_CLOSURE_3D_CHANNELS,
+    NUM_COFACTOR_GEOM_CHANNELS,
     NUM_HSE_CHANNELS,
+    NUM_INDEL_HMM_CHANNELS,
     NUM_KINGDOM_RATE_CHANNELS,
     NUM_PHYLO_SHELLS,
     NUM_PVTOPO_STATES,
@@ -30,8 +33,13 @@ from .constants import (
     PVVSHD_NUM_SECTIONS,
     PVVSHD_RECORD_BYTES,
     PVVSHD_SECTION_ALIGN,
+    PVVSHD_V2_MAGIC,
+    PVVSHD_V2_NUM_SECTIONS,
+    PVVSHD_V2_RECORD_BYTES,
+    PVVSHD_V2_VERSION,
     PVVSHD_VERSION,
     RAW_VEP_RECORD_DTYPE,
+    RAW_VEP_RECORD_V2_DTYPE,
     SECTION_DESC_STRUCT,
     crc32c,
 )
@@ -124,9 +132,149 @@ class PvvshdSampleView:
             base_offset=e_start,
         )
 
+    def evo_clade_jump_u8(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` uint8 closest-homolog identity view for `tier`, or `None` on v1/absent."""
+        arr = self._shard.evo_clade_jump_u8
+        if arr is None:
+            return None
+        rec = self.record
+        evo_off = int(rec["evo_tier_res_offset"])
+        if evo_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        base = evo_off + dt * l_len
+        return arr[base : base + l_len]
+
+    def evo_clade_depth_u8(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` uint8 Ekeberg depth-support view for `tier`, or `None` on v1/absent."""
+        arr = self._shard.evo_clade_depth_u8
+        if arr is None:
+            return None
+        rec = self.record
+        evo_off = int(rec["evo_tier_res_offset"])
+        if evo_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        base = evo_off + dt * l_len
+        return arr[base : base + l_len]
+
+    @property
+    def indel_hmm_trans_f16(self) -> np.ndarray | None:
+        """Returns zero-copy `[L, 4]` float16 Durbin affine indel transitions `[p_md, p_dd, p_mi, p_ii]`, or `None`."""
+        arr = self._shard.indel_hmm_trans_f16
+        if arr is None:
+            return None
+        m_off = int(self.record["msa_res_offset"])
+        if m_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[m_off : m_off + l_len]
+
+    @property
+    def indel_hmm_valid_u8(self) -> np.ndarray | None:
+        """Returns zero-copy `[L]` uint8 4-bit Durbin indel HMM validity mask, or `None`."""
+        arr = self._shard.indel_hmm_valid_u8
+        if arr is None:
+            return None
+        m_off = int(self.record["msa_res_offset"])
+        if m_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[m_off : m_off + l_len]
+
+    @property
+    def indel_ins_aa_u8(self) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` uint8 quantized insertion AA simplex, or `None`."""
+        arr = self._shard.indel_ins_aa_u8
+        if arr is None:
+            return None
+        m_off = int(self.record["msa_res_offset"])
+        if m_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[m_off : m_off + l_len]
+
+    @property
+    def partner_coord_n_ca_c_o_f32(self) -> np.ndarray | None:
+        """Returns zero-copy `[P, 4, 3]` float32 BioAssembly 1 partner backbones, or `None` when absent."""
+        arr = self._shard.partner_coord_n_ca_c_o_f32
+        if arr is None:
+            return None
+        p_off = int(self.record["partner_offset"])
+        p_cnt = int(self.record["partner_count"])
+        if p_off == NO_OFFSET or p_cnt == 0:
+            return None
+        return arr[p_off : p_off + p_cnt]
+
+    @property
+    def partner_meta_u32(self) -> np.ndarray | None:
+        """Returns zero-copy `[P]` uint32 packed `(chain_id | (orig_res_idx << 16))`, or `None` when absent."""
+        arr = self._shard.partner_meta_u32
+        if arr is None:
+            return None
+        p_off = int(self.record["partner_offset"])
+        p_cnt = int(self.record["partner_count"])
+        if p_off == NO_OFFSET or p_cnt == 0:
+            return None
+        return arr[p_off : p_off + p_cnt]
+
+    @property
+    def cofactor_class_mask_u16(self) -> np.ndarray | None:
+        """Returns zero-copy `[L]` uint16 AA-agnostic 10-bit pocket bitmask, or `None`."""
+        arr = self._shard.cofactor_class_mask_u16
+        if arr is None:
+            return None
+        c_off = int(self.record["coord_offset"])
+        if c_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[c_off : c_off + l_len]
+
+    @property
+    def cofactor_geom_f16(self) -> np.ndarray | None:
+        """Returns zero-copy `[L, 2]` float16 pocket `[min_dist_norm, donor_density_norm]`, or `None`."""
+        arr = self._shard.cofactor_geom_f16
+        if arr is None:
+            return None
+        c_off = int(self.record["coord_offset"])
+        if c_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[c_off : c_off + l_len]
+
+    @property
+    def closure_3d_f16(self) -> np.ndarray | None:
+        """Returns zero-copy `[L, 5]` float16 sequence-free 3D closure & H-bond geometry, or `None`."""
+        arr = self._shard.closure_3d_f16
+        if arr is None:
+            return None
+        c_off = int(self.record["coord_offset"])
+        if c_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[c_off : c_off + l_len]
+
+    @property
+    def indel_ss_class_u8(self) -> np.ndarray | None:
+        """Returns zero-copy `[L]` uint8 backbone-only `IndelSsClass | (ca_bridge_valid << 7)`, or `None`."""
+        arr = self._shard.indel_ss_class_u8
+        if arr is None:
+            return None
+        c_off = int(self.record["coord_offset"])
+        if c_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[c_off : c_off + l_len]
+
 
 class PvvshdShard:
-    """Zero-copy read-only `mmap` handle over a single 64B-aligned `PVVSHD01` shard."""
+    """Zero-copy read-only `mmap` handle over a single 64B-aligned `PVVSHD01` or `PVVSHD02` shard."""
 
     def __init__(self, path: str | Path, verify_checksums: bool = False) -> None:
         self.path = Path(path)
@@ -163,6 +311,17 @@ class PvvshdShard:
             "pvtopo_posteriors_f16",
             "dssp_3di_u8",
             "hse_up_down_f16",
+            "evo_clade_jump_u8",
+            "evo_clade_depth_u8",
+            "indel_hmm_trans_f16",
+            "indel_hmm_valid_u8",
+            "indel_ins_aa_u8",
+            "partner_coord_n_ca_c_o_f32",
+            "partner_meta_u32",
+            "cofactor_class_mask_u16",
+            "cofactor_geom_f16",
+            "closure_3d_f16",
+            "indel_ss_class_u8",
         ):
             if hasattr(self, attr):
                 delattr(self, attr)
@@ -170,7 +329,13 @@ class PvvshdShard:
             self._mv.release()
             self._mv = None
         if hasattr(self, "_mmap") and self._mmap is not None:
-            self._mmap.close()
+            try:
+                self._mmap.close()
+            except BufferError:
+                # Active exception traceback frames or caller views may still reference
+                # exported mmap slices; drop our handle so GC unmaps once views release,
+                # without masking the originating exception.
+                pass
             self._mmap = None
         if hasattr(self, "_fh") and self._fh is not None:
             self._fh.close()
@@ -204,13 +369,29 @@ class PvvshdShard:
             header_crc,
         ) = HEADER_PREFIX_STRUCT.unpack_from(self._mv, 0)
 
-        if magic != PVVSHD_MAGIC:
-            raise ValueError(f"{self.path}: bad magic {magic!r} != {PVVSHD_MAGIC!r}")
-        if version != PVVSHD_VERSION:
-            raise ValueError(f"{self.path}: unsupported version {version}")
-        if num_sections != PVVSHD_NUM_SECTIONS or record_bytes != PVVSHD_RECORD_BYTES:
+        if magic == PVVSHD_MAGIC:
+            expected_version = PVVSHD_VERSION
+            expected_sections = PVVSHD_NUM_SECTIONS
+            expected_record_bytes = PVVSHD_RECORD_BYTES
+            record_dtype = RAW_VEP_RECORD_DTYPE
+        elif magic == PVVSHD_V2_MAGIC:
+            expected_version = PVVSHD_V2_VERSION
+            expected_sections = PVVSHD_V2_NUM_SECTIONS
+            expected_record_bytes = PVVSHD_V2_RECORD_BYTES
+            record_dtype = RAW_VEP_RECORD_V2_DTYPE
+        else:
             raise ValueError(
-                f"{self.path}: unexpected num_sections={num_sections}, record_bytes={record_bytes}"
+                f"{self.path}: bad magic {magic!r} (expected {PVVSHD_MAGIC!r} or {PVVSHD_V2_MAGIC!r})"
+            )
+
+        if version != expected_version:
+            raise ValueError(
+                f"{self.path}: mismatched version {version} for magic {magic!r} (expected {expected_version})"
+            )
+        if num_sections != expected_sections or record_bytes != expected_record_bytes:
+            raise ValueError(
+                f"{self.path}: unexpected num_sections={num_sections} (expected {expected_sections}), "
+                f"record_bytes={record_bytes} (expected {expected_record_bytes})"
             )
 
         # Always verify header CRC-32C (only 1,024 bytes, < 10 us).
@@ -220,6 +401,7 @@ class PvvshdShard:
         if actual_hdr_crc != header_crc:
             raise ValueError(f"{self.path}: header CRC-32C mismatch ({actual_hdr_crc:#x} != {header_crc:#x})")
 
+        self.format_version: int = expected_version
         self.shard_index = shard_index
         self.num_records = num_records
         self.flags = flags
@@ -231,7 +413,7 @@ class PvvshdShard:
         self.header_crc32c = header_crc
         self.sections: list[tuple[int, int, int, int]] = []
 
-        for idx in range(PVVSHD_NUM_SECTIONS):
+        for idx in range(expected_sections):
             off, byte_len, sec_crc, elem_size = SECTION_DESC_STRUCT.unpack_from(
                 self._mv, 128 + idx * 24
             )
@@ -256,9 +438,18 @@ class PvvshdShard:
         def _arr(sec_idx: int, dtype: Any) -> np.ndarray:
             off, byte_len, _, _ = self.sections[sec_idx]
             dt = np.dtype(dtype)
-            return np.frombuffer(self._mmap, dtype=dt, count=byte_len // dt.itemsize, offset=off)
+            if byte_len % dt.itemsize != 0:
+                raise ValueError(
+                    f"{self.path}: section {sec_idx} byte_len={byte_len} not divisible by itemsize={dt.itemsize}"
+                )
+            buf_off = 0 if byte_len == 0 else off
+            return np.frombuffer(self._mmap, dtype=dt, count=byte_len // dt.itemsize, offset=buf_off)
 
-        self.records = _arr(0, RAW_VEP_RECORD_DTYPE)
+        self.records = _arr(0, record_dtype)
+        if len(self.records) != num_records:
+            raise ValueError(
+                f"{self.path}: records section count {len(self.records)} != header num_records={num_records}"
+            )
         self.accession_offsets = _arr(1, "<u4")
         self.accession_bytes = _arr(2, np.uint8)
         self.aa_u8 = _arr(3, np.uint8)
@@ -280,6 +471,31 @@ class PvvshdShard:
         self.pvtopo_posteriors_f16 = _arr(19, "<f2").reshape(-1, NUM_PVTOPO_STATES)
         self.dssp_3di_u8 = _arr(20, np.uint8)
         self.hse_up_down_f16 = _arr(21, "<f2").reshape(-1, NUM_HSE_CHANNELS)
+
+        if self.format_version == PVVSHD_V2_VERSION:
+            self.evo_clade_jump_u8: np.ndarray | None = _arr(22, np.uint8).reshape(-1, NUM_AA_CHANNELS)
+            self.evo_clade_depth_u8: np.ndarray | None = _arr(23, np.uint8).reshape(-1, NUM_AA_CHANNELS)
+            self.indel_hmm_trans_f16: np.ndarray | None = _arr(24, "<f2").reshape(-1, NUM_INDEL_HMM_CHANNELS)
+            self.indel_hmm_valid_u8: np.ndarray | None = _arr(25, np.uint8)
+            self.indel_ins_aa_u8: np.ndarray | None = _arr(26, np.uint8).reshape(-1, NUM_AA_CHANNELS)
+            self.partner_coord_n_ca_c_o_f32: np.ndarray | None = _arr(27, "<f4").reshape(-1, 4, 3)
+            self.partner_meta_u32: np.ndarray | None = _arr(28, "<u4")
+            self.cofactor_class_mask_u16: np.ndarray | None = _arr(29, "<u2")
+            self.cofactor_geom_f16: np.ndarray | None = _arr(30, "<f2").reshape(-1, NUM_COFACTOR_GEOM_CHANNELS)
+            self.closure_3d_f16: np.ndarray | None = _arr(31, "<f2").reshape(-1, NUM_CLOSURE_3D_CHANNELS)
+            self.indel_ss_class_u8: np.ndarray | None = _arr(32, np.uint8)
+        else:
+            self.evo_clade_jump_u8 = None
+            self.evo_clade_depth_u8 = None
+            self.indel_hmm_trans_f16 = None
+            self.indel_hmm_valid_u8 = None
+            self.indel_ins_aa_u8 = None
+            self.partner_coord_n_ca_c_o_f32 = None
+            self.partner_meta_u32 = None
+            self.cofactor_class_mask_u16 = None
+            self.cofactor_geom_f16 = None
+            self.closure_3d_f16 = None
+            self.indel_ss_class_u8 = None
 
     def __len__(self) -> int:
         return int(self.num_records)
@@ -353,7 +569,7 @@ class PvvshdShard:
 
 
 class PvvshdCorpus:
-    """Multi-shard zero-copy `mmap` corpus indexed by CV fold."""
+    """Multi-shard zero-copy `mmap` corpus indexed by CV fold (`PVVSHD01` or `PVVSHD02`)."""
 
     def __init__(
         self,
@@ -364,22 +580,74 @@ class PvvshdCorpus:
         self.shard_dir = Path(shard_dir)
         manifest_path = self.shard_dir / "manifest.json"
         self.manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_version = self.manifest.get("format_version")
+        manifest_magic = self.manifest.get("format_magic")
+        expected_version: int | None = None
+        if manifest_version is not None:
+            expected_version = int(manifest_version)
+            if expected_version not in (PVVSHD_VERSION, PVVSHD_V2_VERSION):
+                raise ValueError(
+                    f"{manifest_path}: unsupported manifest format_version={expected_version}"
+                )
+        if manifest_magic is not None:
+            expected_magic = (
+                PVVSHD_MAGIC.decode("ascii")
+                if expected_version == PVVSHD_VERSION
+                else PVVSHD_V2_MAGIC.decode("ascii")
+                if expected_version == PVVSHD_V2_VERSION
+                else None
+            )
+            if manifest_magic not in (PVVSHD_MAGIC.decode("ascii"), PVVSHD_V2_MAGIC.decode("ascii")):
+                raise ValueError(f"{manifest_path}: unsupported manifest format_magic={manifest_magic!r}")
+            if expected_magic is not None and manifest_magic != expected_magic:
+                raise ValueError(
+                    f"{manifest_path}: mismatched manifest format_magic={manifest_magic!r} "
+                    f"for format_version={expected_version}"
+                )
+            if expected_version is None:
+                expected_version = (
+                    PVVSHD_V2_VERSION
+                    if manifest_magic == PVVSHD_V2_MAGIC.decode("ascii")
+                    else PVVSHD_VERSION
+                )
+
         self.shards: list[PvvshdShard] = []
         self.index: list[tuple[int, int]] = []
+        detected_version: int | None = None
         try:
             for s_idx, entry in enumerate(self.manifest["shards"]):
                 shard = PvvshdShard(self.shard_dir / entry["filename"], verify_checksums=verify_checksums)
+                if expected_version is not None and shard.format_version != expected_version:
+                    shard.close()
+                    raise ValueError(
+                        f"{self.shard_dir}: shard {entry['filename']!r} format_version={shard.format_version} "
+                        f"!= manifest format_version={expected_version}"
+                    )
+                if detected_version is None:
+                    detected_version = shard.format_version
+                elif shard.format_version != detected_version:
+                    shard.close()
+                    raise ValueError(
+                        f"{self.shard_dir}: mixed shard format versions in corpus "
+                        f"(saw v{detected_version} and v{shard.format_version} in {entry['filename']!r})"
+                    )
                 self.shards.append(shard)
-                fold_col = shard.records["fold_id"]
                 if folds is None:
                     self.index.extend((s_idx, r_idx) for r_idx in range(len(shard)))
                 else:
-                    for r_idx, f_val in enumerate(fold_col.tolist()):
+                    for r_idx, f_val in enumerate(shard.records["fold_id"].tolist()):
                         if int(f_val) in folds:
                             self.index.append((s_idx, r_idx))
         except Exception:
             self.close()
             raise
+        self.format_version: int = (
+            detected_version
+            if detected_version is not None
+            else expected_version
+            if expected_version is not None
+            else PVVSHD_VERSION
+        )
 
     def close(self) -> None:
         for shard in self.shards:
@@ -435,4 +703,24 @@ class PvvshdTorchDataset:
             item["deep_aa_target_f16"] = t.from_numpy(np.array(s.deep_aa_target_f16, copy=True))
         if s.pvtopo_posteriors_f16 is not None:
             item["pvtopo_posteriors_f16"] = t.from_numpy(np.array(s.pvtopo_posteriors_f16, copy=True))
+        if s.indel_hmm_trans_f16 is not None:
+            item["indel_hmm_trans_f16"] = t.from_numpy(np.array(s.indel_hmm_trans_f16, copy=True))
+        if s.indel_hmm_valid_u8 is not None:
+            item["indel_hmm_valid_u8"] = t.from_numpy(np.array(s.indel_hmm_valid_u8, copy=True))
+        if s.indel_ins_aa_u8 is not None:
+            item["indel_ins_aa_u8"] = t.from_numpy(np.array(s.indel_ins_aa_u8, copy=True))
+        if s.partner_coord_n_ca_c_o_f32 is not None:
+            item["partner_coord_n_ca_c_o_f32"] = t.from_numpy(np.array(s.partner_coord_n_ca_c_o_f32, copy=True))
+        if s.partner_meta_u32 is not None:
+            item["partner_meta_u32"] = t.from_numpy(np.array(s.partner_meta_u32, dtype=np.int64, copy=True))
+        if s.cofactor_class_mask_u16 is not None:
+            item["cofactor_class_mask_u16"] = t.from_numpy(
+                np.array(s.cofactor_class_mask_u16, dtype=np.int32, copy=True)
+            )
+        if s.cofactor_geom_f16 is not None:
+            item["cofactor_geom_f16"] = t.from_numpy(np.array(s.cofactor_geom_f16, copy=True))
+        if s.closure_3d_f16 is not None:
+            item["closure_3d_f16"] = t.from_numpy(np.array(s.closure_3d_f16, copy=True))
+        if s.indel_ss_class_u8 is not None:
+            item["indel_ss_class_u8"] = t.from_numpy(np.array(s.indel_ss_class_u8, copy=True))
         return item

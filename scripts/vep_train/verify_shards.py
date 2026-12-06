@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Standalone zero-copy PVVSHD01 shard integrity, numerical, and zero-leakage CV verifier."""
+"""Standalone zero-copy PVVSHD01/PVVSHD02 shard integrity, numerical, and zero-leakage CV verifier."""
 
 from __future__ import annotations
 
@@ -16,18 +16,38 @@ import numpy as np
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from vep_train.constants import (
+        CofactorPocketBits,
+        INDEL_HMM_VALID_KNOWN_MASK,
+        INDEL_SS_CA_BRIDGE_VALID_BIT,
+        INDEL_SS_CLASS_MAX,
+        MAX_PARTNER_RESIDUES,
         MsaDepthTier,
         NO_OFFSET,
+        NUM_INDEL_HMM_CHANNELS,
+        PVVSHD_MAGIC,
         PVVSHD_SECTION_ALIGN,
+        PVVSHD_V2_MAGIC,
+        PVVSHD_V2_VERSION,
+        PVVSHD_VERSION,
         ResidueAuxBits,
         UNMAPPED_CLUSTER_ID,
     )
     from vep_train.dataset import PvvshdShard
 else:
     from .constants import (
+        CofactorPocketBits,
+        INDEL_HMM_VALID_KNOWN_MASK,
+        INDEL_SS_CA_BRIDGE_VALID_BIT,
+        INDEL_SS_CLASS_MAX,
+        MAX_PARTNER_RESIDUES,
         MsaDepthTier,
         NO_OFFSET,
+        NUM_INDEL_HMM_CHANNELS,
+        PVVSHD_MAGIC,
         PVVSHD_SECTION_ALIGN,
+        PVVSHD_V2_MAGIC,
+        PVVSHD_V2_VERSION,
+        PVVSHD_VERSION,
         ResidueAuxBits,
         UNMAPPED_CLUSTER_ID,
     )
@@ -48,6 +68,7 @@ class ShardVerificationSummary:
     overlap_non_hub_cath_h_key: int
     overlap_non_hub_pfam_clan_id: int
     overlap_non_hub_pfam_fam_id: int
+    format_version: int = PVVSHD_VERSION
 
 
 def _check_fold_map(seen: dict[int, int], leaked: set[int], key: int, fold: int) -> None:
@@ -64,6 +85,177 @@ def _sha256_file_stream(path: Path) -> str:
         while chunk := fh.read(4 * 1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _verify_v2_shard_sections(shard: PvvshdShard, shard_path: Path) -> None:
+    """Validates all 11 PVVSHD02 extension sections, zero-copy views, and sentinel/range invariants."""
+    evo_jump = shard.evo_clade_jump_u8
+    evo_depth = shard.evo_clade_depth_u8
+    indel_trans = shard.indel_hmm_trans_f16
+    indel_valid = shard.indel_hmm_valid_u8
+    indel_ins_aa = shard.indel_ins_aa_u8
+    partner_coords = shard.partner_coord_n_ca_c_o_f32
+    partner_meta = shard.partner_meta_u32
+    cofactor_mask = shard.cofactor_class_mask_u16
+    cofactor_geom = shard.cofactor_geom_f16
+    closure_3d = shard.closure_3d_f16
+    indel_ss = shard.indel_ss_class_u8
+
+    v2_arrays = (
+        ("evo_clade_jump_u8", evo_jump),
+        ("evo_clade_depth_u8", evo_depth),
+        ("indel_hmm_trans_f16", indel_trans),
+        ("indel_hmm_valid_u8", indel_valid),
+        ("indel_ins_aa_u8", indel_ins_aa),
+        ("partner_coord_n_ca_c_o_f32", partner_coords),
+        ("partner_meta_u32", partner_meta),
+        ("cofactor_class_mask_u16", cofactor_mask),
+        ("cofactor_geom_f16", cofactor_geom),
+        ("closure_3d_f16", closure_3d),
+        ("indel_ss_class_u8", indel_ss),
+    )
+    for name, arr in v2_arrays:
+        if arr is None:
+            raise ValueError(f"{shard_path}: missing PVVSHD02 section {name}")
+        if arr.flags.owndata:
+            raise AssertionError(f"{shard_path}: expected zero-copy mmap (owndata == False) for {name}")
+
+    assert evo_jump is not None and evo_depth is not None
+    assert indel_trans is not None and indel_valid is not None and indel_ins_aa is not None
+    assert partner_coords is not None and partner_meta is not None
+    assert cofactor_mask is not None and cofactor_geom is not None
+    assert closure_3d is not None and indel_ss is not None
+
+    # Record reserved_v2 bytes must be strictly zeroed.
+    if shard.records.size > 0 and np.any(shard.records["reserved_v2"] != 0):
+        raise ValueError(f"{shard_path}: non-zero reserved_v2 bytes in PVVSHD02 records")
+
+    # Sections #22-#23: evo_clade_jump_u8 == 0 => evo_clade_depth_u8 == 0.
+    if evo_jump.shape != evo_depth.shape:
+        raise ValueError(f"{shard_path}: evo_clade_jump_u8 shape {evo_jump.shape} != evo_clade_depth_u8 {evo_depth.shape}")
+    if evo_jump.size > 0 and np.any((evo_jump == 0) & (evo_depth != 0)):
+        raise ValueError(f"{shard_path}: evo_clade_depth_u8 non-zero where evo_clade_jump_u8 == 0")
+
+    # Sections #24-#26: affine Durbin indel HMM transitions, validity mask, and insertion AA simplex.
+    msa_rows = len(shard.deep_aa_target_f16)
+    if len(indel_trans) != msa_rows or len(indel_valid) != msa_rows or len(indel_ins_aa) != msa_rows:
+        raise ValueError(
+            f"{shard_path}: indel HMM row counts ({len(indel_trans)}, {len(indel_valid)}, {len(indel_ins_aa)}) "
+            f"!= deep_aa_target_f16 rows ({msa_rows})"
+        )
+    if indel_valid.size > 0 and np.any((indel_valid & (0xFF ^ INDEL_HMM_VALID_KNOWN_MASK)) != 0):
+        raise ValueError(f"{shard_path}: indel_hmm_valid_u8 has reserved bits outside 0x0F")
+    if indel_trans.size > 0:
+        if not np.all(np.isfinite(indel_trans)):
+            raise ValueError(f"{shard_path}: non-finite values detected in indel_hmm_trans_f16")
+        trans_f32 = indel_trans.astype(np.float32)
+        if np.any((trans_f32 < 0.0) | (trans_f32 > 1.0)):
+            raise ValueError(f"{shard_path}: indel_hmm_trans_f16 out of [0.0, 1.0]")
+        for ch in range(NUM_INDEL_HMM_CHANNELS):
+            invalid_ch = (indel_valid & (1 << ch)) == 0
+            if np.any(indel_trans[invalid_ch, ch] != 0.0):
+                raise ValueError(f"{shard_path}: masked indel_hmm_trans_f16 channel {ch} non-zero")
+    if indel_ins_aa.size > 0:
+        ins_sums = indel_ins_aa.sum(axis=1, dtype=np.uint32)
+        if not np.all((ins_sums == 0) | (ins_sums == 255)):
+            raise ValueError(f"{shard_path}: indel_ins_aa_u8 row sum not in {{0, 255}}")
+
+    # Sections #27-#28: BioAssembly 1 partner backbones and packed (chain_id | (orig_res_idx << 16)).
+    if len(partner_coords) != len(partner_meta):
+        raise ValueError(
+            f"{shard_path}: partner_coord_n_ca_c_o_f32 len ({len(partner_coords)}) != partner_meta_u32 ({len(partner_meta)})"
+        )
+    if partner_coords.size > 0 and not np.all(np.isfinite(partner_coords)):
+        raise ValueError(f"{shard_path}: non-finite values detected in partner_coord_n_ca_c_o_f32")
+    if partner_meta.size > 0 and np.any((partner_meta & 0xFFFF) < 1):
+        raise ValueError(f"{shard_path}: partner_meta_u32 contains chain_id == 0")
+
+    # Sections #29-#32: 3D pocket & sequence-free closure/H-bond tracks aligned to coord_mask_u8.
+    n_3d = len(shard.coord_mask_u8)
+    if (
+        len(cofactor_mask) != n_3d
+        or len(cofactor_geom) != n_3d
+        or len(closure_3d) != n_3d
+        or len(indel_ss) != n_3d
+    ):
+        raise ValueError(
+            f"{shard_path}: PVVSHD02 3D section lengths ({len(cofactor_mask)}, {len(cofactor_geom)}, "
+            f"{len(closure_3d)}, {len(indel_ss)}) != coord_mask_u8 ({n_3d})"
+        )
+    if cofactor_mask.size > 0 and np.any(
+        (cofactor_mask & (0xFFFF ^ int(CofactorPocketBits.KNOWN_MASK))) != 0
+    ):
+        raise ValueError(f"{shard_path}: cofactor_class_mask_u16 has bits outside 0x03FF")
+    if cofactor_geom.size > 0:
+        if not np.all(np.isfinite(cofactor_geom)):
+            raise ValueError(f"{shard_path}: non-finite values detected in cofactor_geom_f16")
+        cg_f32 = cofactor_geom.astype(np.float32)
+        if np.any((cg_f32 < 0.0) | (cg_f32 > 1.0)):
+            raise ValueError(f"{shard_path}: cofactor_geom_f16 out of [0.0, 1.0]")
+        zero_cof = cofactor_mask == 0
+        if np.any(cofactor_geom[zero_cof] != 0.0):
+            raise ValueError(f"{shard_path}: cofactor_geom_f16 non-zero where cofactor_class_mask_u16 == 0")
+    if closure_3d.size > 0:
+        if not np.all(np.isfinite(closure_3d)):
+            raise ValueError(f"{shard_path}: non-finite values detected in closure_3d_f16")
+        cl_f32 = closure_3d.astype(np.float32)
+        if np.any((cl_f32[:, :2] < 0.0) | (cl_f32[:, :2] > 1.5)):
+            raise ValueError(f"{shard_path}: closure_3d_f16 bridge channels [0:2] out of [0.0, 1.5]")
+        if np.any((cl_f32[:, 2:] < 0.0) | (cl_f32[:, 2:] > 1.0)):
+            raise ValueError(f"{shard_path}: closure_3d_f16 cv/hbond channels [2:5] out of [0.0, 1.0]")
+    if indel_ss.size > 0 and np.any((indel_ss & 0x7F) > INDEL_SS_CLASS_MAX):
+        raise ValueError(f"{shard_path}: indel_ss_class_u8 low 7 bits > {INDEL_SS_CLASS_MAX}")
+    if n_3d > 0:
+        unmodeled = shard.coord_mask_u8 == 0
+        if np.any(indel_ss[unmodeled] != 0) or np.any(closure_3d[unmodeled] != 0.0):
+            raise ValueError(f"{shard_path}: closure_3d_f16 or indel_ss_class_u8 non-zero on unmodeled site")
+        no_bridge = (~unmodeled) & ((indel_ss & INDEL_SS_CA_BRIDGE_VALID_BIT) == 0)
+        if np.any(closure_3d[no_bridge, :2] != 0.0):
+            raise ValueError(f"{shard_path}: closure_3d_f16 bridge channels non-zero when ca_bridge_valid == 0")
+
+
+def _verify_v2_record_offsets(shard: PvvshdShard, shard_path: Path, r_idx: int, rec: np.void) -> None:
+    """Validates per-record PVVSHD02 offsets, bounds, partner_count cap, and partner ordering."""
+    l_len = int(rec["seq_len"])
+    p_cnt = int(rec["partner_count"])
+    p_off = int(rec["partner_offset"])
+    if p_cnt > MAX_PARTNER_RESIDUES:
+        raise ValueError(f"{shard_path}: record {r_idx} partner_count={p_cnt} > {MAX_PARTNER_RESIDUES}")
+    if p_cnt == 0:
+        if p_off != NO_OFFSET:
+            raise ValueError(
+                f"{shard_path}: record {r_idx} partner_count == 0 requires partner_offset == NO_OFFSET"
+            )
+    else:
+        assert shard.partner_meta_u32 is not None and shard.partner_coord_n_ca_c_o_f32 is not None
+        if p_off == NO_OFFSET or p_off + p_cnt > len(shard.partner_meta_u32):
+            raise ValueError(f"{shard_path}: record {r_idx} partner_offset out of bounds")
+        if p_cnt > 1:
+            meta_slice = shard.partner_meta_u32[p_off : p_off + p_cnt]
+            sort_keys = ((meta_slice & 0xFFFF).astype(np.uint64) << 16) | (meta_slice >> 16).astype(np.uint64)
+            if not np.all(sort_keys[:-1] <= sort_keys[1:]):
+                raise ValueError(
+                    f"{shard_path}: record {r_idx} partner_meta_u32 not ordered by (chain_id, orig_res_idx)"
+                )
+
+    m_off = int(rec["msa_res_offset"])
+    evo_off = int(rec["evo_tier_res_offset"])
+    if m_off == NO_OFFSET:
+        if evo_off != NO_OFFSET:
+            raise ValueError(f"{shard_path}: record {r_idx} evo_tier_res_offset set without MSA")
+    else:
+        assert shard.evo_clade_jump_u8 is not None and shard.indel_hmm_valid_u8 is not None
+        dt = int(rec["num_distinct_tiers"])
+        if evo_off == NO_OFFSET or evo_off + dt * l_len > len(shard.evo_clade_jump_u8):
+            raise ValueError(f"{shard_path}: record {r_idx} evo_tier_res_offset out of bounds")
+        if m_off + l_len > len(shard.indel_hmm_valid_u8):
+            raise ValueError(f"{shard_path}: record {r_idx} msa_res_offset out of bounds for indel HMM")
+
+    c_off = int(rec["coord_offset"])
+    if c_off != NO_OFFSET:
+        assert shard.cofactor_class_mask_u16 is not None
+        if c_off + l_len > len(shard.cofactor_class_mask_u16):
+            raise ValueError(f"{shard_path}: record {r_idx} coord_offset out of bounds for PVVSHD02 3D sections")
 
 
 def _verify_open_shard(
@@ -89,16 +281,27 @@ def _verify_open_shard(
     if shard.payload_sha256.hex() != entry["payload_sha256_hex"]:
         raise ValueError(f"{shard_path}: payload_sha256_hex mismatch with manifest")
 
-    # Assert zero-copy mmap (`owndata == False`) on every non-empty array.
+    # Assert zero-copy mmap (`owndata == False`) on every base section array.
     for arr in (
         shard.records,
+        shard.accession_offsets,
+        shard.accession_bytes,
         shard.aa_u8,
         shard.aux_site_flags_u16,
         shard.aux_cont_f16,
         shard.coord_n_ca_c_o_f32,
+        shard.coord_mask_u8,
+        shard.coord_qual_f16,
+        shard.sec_conf_n_ca_c_o_f32,
+        shard.sec_conf_mask_u8,
         shard.phylo_shells_u8,
+        shard.phylo_tier_scalars_f16,
         shard.deep_aa_target_f16,
+        shard.phylo_kingdom_rate_f16,
+        shard.homolog_aa_u8,
         shard.apc_mi_row_offsets_u32,
+        shard.apc_mi_edge_dst_u16,
+        shard.apc_mi_edge_val_f16,
         shard.pvtopo_posteriors_f16,
         shard.dssp_3di_u8,
         shard.hse_up_down_f16,
@@ -146,6 +349,10 @@ def _verify_open_shard(
         if not np.all(np.abs(pv_sums - 1.0) <= 2e-2):
             raise ValueError(f"{shard_path}: pvtopo_posteriors_f16 probability sum out of tolerance")
 
+    is_v2 = shard.format_version == PVVSHD_V2_VERSION
+    if is_v2:
+        _verify_v2_shard_sections(shard, shard_path)
+
     for r_idx in range(len(shard)):
         rec = shard.records[r_idx]
         fold = int(rec["fold_id"])
@@ -168,6 +375,9 @@ def _verify_open_shard(
         if fam != 0 and fam not in hub_fams:
             _check_fold_map(seen_fam, leaked_fam, fam, fold)
 
+        if is_v2:
+            _verify_v2_record_offsets(shard, shard_path, r_idx, rec)
+
         if r_idx < 64:
             sample = shard.sample(r_idx)
             assert not sample.aa_u8.flags.owndata
@@ -184,14 +394,51 @@ def _verify_open_shard(
                 assert not csr.edge_dst.flags.owndata
                 assert not csr.edge_val_f16.flags.owndata
                 assert csr.base_offset == int(csr.row_offsets[0])
+            if is_v2:
+                for view in (
+                    sample.evo_clade_jump_u8(MsaDepthTier.FULL),
+                    sample.evo_clade_depth_u8(MsaDepthTier.FULL),
+                    sample.indel_hmm_trans_f16,
+                    sample.indel_hmm_valid_u8,
+                    sample.indel_ins_aa_u8,
+                    sample.partner_coord_n_ca_c_o_f32,
+                    sample.partner_meta_u32,
+                    sample.cofactor_class_mask_u16,
+                    sample.cofactor_geom_f16,
+                    sample.closure_3d_f16,
+                    sample.indel_ss_class_u8,
+                ):
+                    if view is not None and view.flags.owndata:
+                        raise AssertionError(
+                            f"{shard_path}: record {r_idx} PVVSHD02 sample view violated zero-copy (owndata == True)"
+                        )
 
     return len(shard), int(shard.total_residues)
 
 
 def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
-    """Independently verifies every PVVSHD01 shard sequentially one-by-one."""
+    """Independently verifies every PVVSHD01 or PVVSHD02 shard sequentially one-by-one."""
     root = Path(shard_dir)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    manifest_version = manifest.get("format_version")
+    manifest_magic = manifest.get("format_magic")
+    expected_version: int | None = None
+    if manifest_version is not None:
+        expected_version = int(manifest_version)
+        if expected_version not in (PVVSHD_VERSION, PVVSHD_V2_VERSION):
+            raise ValueError(f"{root}: unsupported manifest format_version={expected_version}")
+    if manifest_magic is not None:
+        if manifest_magic not in (PVVSHD_MAGIC.decode("ascii"), PVVSHD_V2_MAGIC.decode("ascii")):
+            raise ValueError(f"{root}: unsupported manifest format_magic={manifest_magic!r}")
+        magic_ver = (
+            PVVSHD_V2_VERSION if manifest_magic == PVVSHD_V2_MAGIC.decode("ascii") else PVVSHD_VERSION
+        )
+        if expected_version is not None and expected_version != magic_ver:
+            raise ValueError(
+                f"{root}: manifest format_magic={manifest_magic!r} mismatches format_version={expected_version}"
+            )
+        expected_version = magic_ver
+
     hub = manifest.get("hub_cap", {})
     hub_clans = set(int(x) for x in hub.get("hub_capped_pfam_clans", []))
     hub_fams = set(int(x) for x in hub.get("hub_capped_pfam_fams", []))
@@ -214,6 +461,7 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
     total_records = 0
     total_residues = 0
     total_bytes = 0
+    detected_version: int | None = None
 
     for entry in manifest["shards"]:
         shard_path = root / entry["filename"]
@@ -225,6 +473,17 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
             raise ValueError(f"{shard_path}: full-file SHA-256 mismatch")
 
         with PvvshdShard(shard_path, verify_checksums=True) as shard:
+            if expected_version is not None and shard.format_version != expected_version:
+                raise ValueError(
+                    f"{shard_path}: shard format_version={shard.format_version} != manifest format_version={expected_version}"
+                )
+            if detected_version is None:
+                detected_version = shard.format_version
+            elif shard.format_version != detected_version:
+                raise ValueError(
+                    f"{shard_path}: mixed shard format versions in corpus "
+                    f"(v{detected_version} vs v{shard.format_version})"
+                )
             n_rec, n_res = _verify_open_shard(
                 shard,
                 shard_path,
@@ -249,6 +508,13 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
         total_residues += n_res
         total_bytes += size
 
+    resolved_version = (
+        detected_version
+        if detected_version is not None
+        else expected_version
+        if expected_version is not None
+        else PVVSHD_VERSION
+    )
     summary = ShardVerificationSummary(
         shard_dir=str(root),
         shards_verified=len(manifest["shards"]),
@@ -262,6 +528,7 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
         overlap_non_hub_cath_h_key=len(leaked_cath),
         overlap_non_hub_pfam_clan_id=len(leaked_clan),
         overlap_non_hub_pfam_fam_id=len(leaked_fam),
+        format_version=resolved_version,
     )
 
     if any(
@@ -281,7 +548,7 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify PVVSHD01 multimodal VEP training shards.")
+    parser = argparse.ArgumentParser(description="Verify PVVSHD01/PVVSHD02 multimodal VEP training shards.")
     parser.add_argument("shard_dir", type=Path, help="Directory containing manifest.json and shard_*.pvvshd")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     args = parser.parse_args(argv)
@@ -289,8 +556,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(asdict(summary), indent=2))
     else:
+        fmt_label = "PVVSHD02" if summary.format_version == PVVSHD_V2_VERSION else "PVVSHD01"
         print(
-            f"[PASS] PVVSHD01 verified: {summary.shards_verified} shards, "
+            f"[PASS] {fmt_label} verified: {summary.shards_verified} shards, "
             f"{summary.total_records} clusters, {summary.total_residues} residues, "
             f"{summary.total_bytes / (1024**3):.3f} GiB, "
             f"zero_copy(owndata=False)={summary.zero_copy_owndata_false}, "

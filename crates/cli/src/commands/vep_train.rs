@@ -23,13 +23,15 @@ pub(crate) fn cmd_extract_vep_targets(args: &ExtractVepTargetsArgs) -> anyhow::R
         out_dir: &args.out_dir,
         max_shard_bytes: args.max_shard_mb.saturating_mul(1024 * 1024),
         threads: args.threads,
+        format: args.format.into(),
     };
-    let (_manifest, report) = run_vep_extract_targets_pipeline(&cfg)?;
+    let (manifest, report) = run_vep_extract_targets_pipeline(&cfg)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Extracted PVVSHD01 targeted panel ({} targets: 3D={}, MSA={}, bimodal 3D+MSA={}) in {:.2}s -> {}",
+            "Extracted {} targeted panel ({} targets: 3D={}, MSA={}, bimodal 3D+MSA={}) in {:.2}s -> {}",
+            manifest.format_magic,
             report.extracted_targets,
             report.with_3d,
             report.with_msa,
@@ -81,6 +83,7 @@ pub(crate) fn cmd_extract_vep_train(args: &ExtractVepTrainArgs) -> anyhow::Resul
         max_shard_bytes: args.max_shard_mb.saturating_mul(1024 * 1024),
         threads: args.threads,
         limit: args.limit,
+        format: args.format.into(),
     };
 
     let manifest = run_vep_extract_pipeline(&cfg)?;
@@ -131,6 +134,16 @@ fn print_vep_extract_summary(manifest: &VepTrainManifest, args: &ExtractVepTrain
         manifest.coverage.with_pvtopo_v2,
         manifest.coverage.with_phylo_kingdom_rate
     );
+    if manifest.format_version >= 2 {
+        println!(
+            "  PVVSHD02 Tracks:     Partner3D={} ({} partner res) | Cofactor3D={} | CladeJump={} | IndelHMM={}",
+            manifest.coverage.with_partner_3d,
+            manifest.coverage.total_partner_residues,
+            manifest.coverage.with_cofactor_3d,
+            manifest.coverage.with_clade_jump,
+            manifest.coverage.with_indel_hmm
+        );
+    }
     println!(
         "  CV Leakage Gate:     u30={} sprot={} seq_hash={} cath={} pfam_clan={} pfam_fam={} (hub_capped_clans={}, fams={}, cath={})",
         manifest.cross_fold_leakage.overlap_u30_cid,
