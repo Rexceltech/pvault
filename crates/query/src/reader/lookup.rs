@@ -1739,17 +1739,70 @@ fn resolve_unmasked_protein_seed_seq_id_inner<S: VaultStorage>(
     {
         let primary = rec.primary_acc.as_str();
         let entry = rec.entry_name.as_str();
-        if let Some(sid) = probe_stem(primary).or_else(|| probe_stem(entry)) {
+        if primary != base_stem
+            && let Some(sid) = probe_stem(primary)
+        {
+            return Some(sid);
+        }
+        if entry != base_stem
+            && entry != primary
+            && let Some(sid) = probe_stem(entry)
+        {
             return Some(sid);
         }
         if let Some((_, sp)) = entry.rsplit_once('_') {
             let acc_sp = format!("{primary}_{sp}");
-            if let Some(sid) = probe_stem(&acc_sp) {
+            if acc_sp != base_stem
+                && acc_sp != entry
+                && let Some(sid) = probe_stem(&acc_sp)
+            {
                 return Some(sid);
             }
         }
     }
     None
+}
+
+/// Constructs a single-brick [`ProteinDomainArchitecture`] for a known `seq_id` on a non-`.pdom`
+/// full-length vault in $O(1)$ time without re-probing `acc_bucket_arena` (`INV-SEQ-DOMAINS-O1-FULLLEN-4`).
+#[must_use]
+pub fn build_single_seq_domain_architecture<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    seq_id: SeqId,
+    accession: &str,
+) -> Option<ProteinDomainArchitecture> {
+    let base_stem = extract_uniprot_protein_stem(accession).to_owned();
+    if base_stem.is_empty() {
+        return None;
+    }
+    let view = reader.index_view();
+    let cluster_id = view.cluster_id_for_seq(seq_id)?;
+    let entry = reader.seq_entry(seq_id)?;
+    let tax_id = reader.metadata().seq_tax_id(seq_id);
+    let organism = tax_id.map(|tid| reader.metadata().taxon_display_label(tid));
+    let canonical_span = parse_accession_residue_span(accession)
+        .map(CanonicalSpan1::from)
+        .or_else(|| {
+            (entry.seq_len > 0)
+                .then(|| CanonicalSpan1::from_raw_1based(1, entry.seq_len))
+                .flatten()
+        });
+    let (family_id, family_name) = resolve_brick_family(reader, None, seq_id, cluster_id, None);
+    Some(ProteinDomainArchitecture {
+        uniprot_stem: base_stem,
+        organism,
+        tax_id,
+        bricks: vec![DomainBrick {
+            vault: None,
+            seq_id,
+            cluster_id,
+            family_id,
+            family_name,
+            accession: accession.to_owned(),
+            canonical_span,
+            seq_len: entry.seq_len,
+        }],
+    })
 }
 
 fn resolve_brick_family<S: VaultStorage>(

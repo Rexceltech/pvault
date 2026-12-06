@@ -1022,6 +1022,97 @@ where
     Some((slot.seq_id_raw, slot.range))
 }
 
+/// Maximum front-coded accession bucket count (`128` entries/bucket = `1,048,576` sequences)
+/// permitted for trigram-Bloom-pruned secondary pipe-entry (`|<ENTRY>`) substring fallback
+/// (`INV-ACC-STEM-O-LOG-B-1`, `INV-ACC-PREFIX-BOUNDED-PIPE-3`). Covers `sprot2503.pvault`
+/// (`4,482` buckets) while strictly excluding multi-hundred-million-sequence vaults (`pfam_a`,
+/// `uniref30_2601`, `colabfold_envdb`).
+pub const COMPACT_PIPE_ENTRY_SCAN_MAX_BUCKETS: usize = 8_192;
+
+/// Maximum bucket count (`8,192` sequences) permitted for pipe-entry fallback in
+/// [`crate::metadata::MetadataIndex::lookup_accession_stem_fast`].
+const TINY_PIPE_ENTRY_SCAN_MAX_BUCKETS: usize = 64;
+
+/// Closed vault-size policy governing secondary pipe-entry (`|<ENTRY>`) substring fallback
+/// inside [`crate::metadata::MetadataIndex::lookup_accession_stem_inner`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PipeEntryScanMode {
+    CompactVaultOnly = 1,
+    TinyVaultOnly = 2,
+}
+
+impl PipeEntryScanMode {
+    #[inline]
+    const fn max_buckets(self) -> usize {
+        match self {
+            Self::CompactVaultOnly => COMPACT_PIPE_ENTRY_SCAN_MAX_BUCKETS,
+            Self::TinyVaultOnly => TINY_PIPE_ENTRY_SCAN_MAX_BUCKETS,
+        }
+    }
+}
+
+/// Closed boundary verification policy for sorted prefix probes inside
+/// [`crate::metadata::MetadataIndex::lookup_accession_stem_inner`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ProbeBoundaryMode {
+    /// Raw or undelimited prefix probe requiring explicit stem/delimiter boundary checks.
+    VerifyDelimited = 1,
+    /// Probe synthesized by appending a delimiter (`'|'` or `'_'`) to a validated non-empty,
+    /// non-delimiter-terminated token.
+    DelimitedByConstruction = 2,
+}
+
+/// Hoisted vault-level namespace flags for $O(\log B)$ stem prefix probing.
+#[derive(Copy, Clone, Debug)]
+struct StemNamespaceFlags {
+    exclusively_uniref100: bool,
+    pipe: UniProtPipePrefixPresence,
+    has_uniref: bool,
+}
+
+/// Cohesive accumulator state for $O(\log B)$ stem prefix probing.
+struct StemProbeState<'a> {
+    base: &'a str,
+    bare: &'a str,
+    max_hits: usize,
+    scan_limit: std::num::NonZeroU32,
+    filtered: Vec<(pvault_core::types::SeqId, String)>,
+}
+
+#[inline]
+fn is_delimiter_terminated(s: &str) -> bool {
+    s.ends_with(['|', '_', '/', '.'])
+}
+
+#[inline]
+fn is_canonical_uniprot_accession_ascii_ci(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 6 && bytes.len() != 10 {
+        return false;
+    }
+    let mut upper = [0u8; 10];
+    for (dst, &b) in upper.iter_mut().zip(bytes.iter()) {
+        if !b.is_ascii() {
+            return false;
+        }
+        *dst = b.to_ascii_uppercase();
+    }
+    std::str::from_utf8(&upper[..bytes.len()])
+        .is_ok_and(crate::pdom::is_canonical_uniprot_accession)
+}
+
+#[inline]
+fn extract_pipe_entry_stem(base: &str) -> Option<&str> {
+    let after_db = base
+        .strip_prefix("sp|")
+        .or_else(|| base.strip_prefix("tr|"))?;
+    let (_, entry_part) = after_db.split_once('|')?;
+    let entry_stem = extract_uniprot_protein_stem(entry_part);
+    (!entry_stem.is_empty()).then_some(entry_stem)
+}
+
 impl crate::metadata::MetadataIndex {
     /// Scans the CSR `tax_organism_names` dictionary (and unified canonical model organism names /
     /// mnemonics via `INV-SPECIES-MNEMONIC-UNIFIED-8`) for case-insensitive substring matches to
@@ -1070,20 +1161,22 @@ impl crate::metadata::MetadataIndex {
     }
 
     /// Resolves an unversioned/un-ranged accession stem (e.g. `"P00533"`, `"P00533_HUMAN"`,
-    /// `"P00533.2/712-979"`, or bare `"C5CXH0"` against `"UniRef100_C5CXH0"`) across the
-    /// front-coded accession index.
+    /// `"P00533.2/712-979"`, `"UniRef100_P00533"`, `"sp|P00533|EGFR_HUMAN"`, or bare `"C5CXH0"`
+    /// against `"UniRef100_C5CXH0"`) across the front-coded accession index in $O(\log B)$ time,
+    /// permitting a pre-scan-bounded secondary pipe-entry fallback only on compact vaults
+    /// (`bucket_count() <= COMPACT_PIPE_ENTRY_SCAN_MAX_BUCKETS`, `INV-ACC-STEM-O-LOG-B-1`).
     #[must_use]
     pub fn lookup_accession_stem(
         &self,
         query_stem: &str,
         limit: std::num::NonZeroU32,
     ) -> Vec<(pvault_core::types::SeqId, String)> {
-        self.lookup_accession_stem_inner(query_stem, limit, true)
+        self.lookup_accession_stem_inner(query_stem, limit, PipeEntryScanMode::CompactVaultOnly)
     }
 
-    /// Resolves `query_stem` in $O(\log N)$ time using strictly B-tree prefix scans
-    /// (`scan_accession_prefix` across raw, `UniRef{100,90,50}_`, `sp|`, and `tr|` keys),
-    /// permitting a bounded `<= 64`-bucket pipe-entry scan only on tiny (`<= 4,096`-sequence)
+    /// Resolves `query_stem` in $O(\log B)$ time using strictly sorted prefix probes
+    /// (`scan_accession_prefix` across raw, `UniRef{100,90,50}_`, `sp|<tok>|`, and `tr|<tok>|`
+    /// keys), permitting a bounded `<= 64`-bucket pipe-entry scan only on tiny (`<= 8,192`-sequence)
     /// vaults and never scanning large multi-million-sequence arenas.
     #[must_use]
     pub fn lookup_accession_stem_fast(
@@ -1091,108 +1184,234 @@ impl crate::metadata::MetadataIndex {
         query_stem: &str,
         limit: std::num::NonZeroU32,
     ) -> Vec<(pvault_core::types::SeqId, String)> {
-        self.lookup_accession_stem_inner(query_stem, limit, false)
+        self.lookup_accession_stem_inner(query_stem, limit, PipeEntryScanMode::TinyVaultOnly)
     }
 
+    #[inline]
     fn lookup_accession_stem_inner(
         &self,
         query_stem: &str,
         limit: std::num::NonZeroU32,
-        allow_unbounded_pipe_scan: bool,
+        mode: PipeEntryScanMode,
+    ) -> Vec<(pvault_core::types::SeqId, String)> {
+        self.lookup_accession_stem_with_pipe_ceiling(query_stem, limit, mode.max_buckets())
+    }
+
+    pub(crate) fn lookup_accession_stem_with_pipe_ceiling(
+        &self,
+        query_stem: &str,
+        limit: std::num::NonZeroU32,
+        max_pipe_scan_buckets: usize,
     ) -> Vec<(pvault_core::types::SeqId, String)> {
         let base = extract_uniprot_protein_stem(query_stem);
-        if base.is_empty() {
+        let bare = strip_uniref_prefix(base);
+        if base.is_empty() || bare.is_empty() {
             return Vec::new();
         }
-        let max_hits = limit.get() as usize;
         let scan_limit = std::num::NonZeroU32::new(limit.get().saturating_mul(4).clamp(64, 4096))
             .unwrap_or(limit);
-        let bare = strip_uniref_prefix(base);
-        let mut filtered = Vec::new();
-
-        let mut collect_prefix = |prefix: &str| {
-            if filtered.len() >= max_hits || prefix.is_empty() {
-                return;
-            }
-            let raw_hits = self.scan_accession_prefix(prefix, scan_limit);
-            for (seq_id, acc) in raw_hits {
-                let cand_stem = extract_uniprot_protein_stem(&acc);
-                let cand_bare = strip_uniref_prefix(cand_stem);
-                if (cand_stem.eq_ignore_ascii_case(base)
-                    || cand_bare.eq_ignore_ascii_case(bare)
-                    || has_delimited_stem_prefix(&acc, prefix)
-                    || has_delimited_stem_prefix(cand_bare, bare))
-                    && !filtered.iter().any(|(sid, _)| *sid == seq_id)
-                {
-                    filtered.push((seq_id, acc));
-                    if filtered.len() >= max_hits {
-                        break;
-                    }
-                }
-            }
+        let mut state = StemProbeState {
+            base,
+            bare,
+            max_hits: limit.get() as usize,
+            scan_limit,
+            filtered: Vec::new(),
         };
 
-        collect_prefix(base);
-        if bare.len() == base.len() {
-            for uniref_prefix in ["UniRef100_", "UniRef90_", "UniRef50_", "sp|", "tr|"] {
-                let prefixed = format!("{uniref_prefix}{bare}");
-                collect_prefix(&prefixed);
-            }
-        } else {
-            collect_prefix(bare);
+        let ns = self.detect_stem_namespace_flags();
+        if !ns.exclusively_uniref100 && Self::base_prefix_possible_in_vault(base, ns) {
+            self.collect_undelimited_with_underscore_jump(&mut state, base, bare);
         }
+        self.probe_stem_token_namespaces(&mut state, bare, ns);
+
         let canon_ac = crate::pdom::extract_uniprot_protein_stem(query_stem);
         if !canon_ac.is_empty()
             && canon_ac != bare
             && crate::pdom::is_canonical_uniprot_accession(canon_ac)
         {
-            collect_prefix(canon_ac);
-            for uniref_prefix in ["UniRef100_", "UniRef90_", "UniRef50_", "sp|", "tr|"] {
-                let prefixed = format!("{uniref_prefix}{canon_ac}");
-                collect_prefix(&prefixed);
+            self.probe_stem_token_namespaces(&mut state, canon_ac, ns);
+        }
+
+        if state.filtered.is_empty()
+            && !ns.exclusively_uniref100
+            && let Some(entry) = extract_pipe_entry_stem(base)
+            && entry != bare
+            && entry != base
+        {
+            self.collect_undelimited_with_underscore_jump(&mut state, entry, entry);
+        }
+
+        if state.filtered.is_empty()
+            && !is_delimiter_terminated(bare)
+            && !is_canonical_uniprot_accession_ascii_ci(bare)
+            && let Some(ref_table) = crate::metadata::global_uniprot_reference()
+            && let Some(rec) = ref_table.lookup_member(bare, "")
+        {
+            let primary = rec.primary_acc.as_str();
+            if !primary.is_empty() && primary != bare {
+                self.probe_stem_token_namespaces(&mut state, primary, ns);
             }
         }
-        if filtered.len() < max_hits && bare.len() >= 3 {
-            self.append_pipe_entry_stem_fallback(
-                bare,
-                max_hits,
-                allow_unbounded_pipe_scan,
-                &mut filtered,
-            );
+
+        if state.filtered.is_empty()
+            && bare.len() >= 3
+            && !is_delimiter_terminated(bare)
+            && !is_canonical_uniprot_accession_ascii_ci(bare)
+            && (ns.pipe.has_sp_pipe || ns.pipe.has_tr_pipe)
+            && self.bucket_count() <= max_pipe_scan_buckets
+        {
+            self.append_pipe_entry_stem_fallback(bare, &mut state);
         }
-        filtered
+        state.filtered
     }
 
-    fn append_pipe_entry_stem_fallback(
+    #[inline]
+    fn detect_stem_namespace_flags(&self) -> StemNamespaceFlags {
+        if self.is_exclusively_uniref100() {
+            return StemNamespaceFlags {
+                exclusively_uniref100: true,
+                pipe: UniProtPipePrefixPresence {
+                    has_sp_pipe: false,
+                    has_tr_pipe: false,
+                },
+                has_uniref: true,
+            };
+        }
+        StemNamespaceFlags {
+            exclusively_uniref100: false,
+            pipe: self.uniprot_pipe_prefix_presence(),
+            has_uniref: self.has_accession_prefix("UniRef"),
+        }
+    }
+
+    #[inline]
+    fn base_prefix_possible_in_vault(base: &str, ns: StemNamespaceFlags) -> bool {
+        if base.starts_with("sp|") && !ns.pipe.has_sp_pipe {
+            return false;
+        }
+        if base.starts_with("tr|") && !ns.pipe.has_tr_pipe {
+            return false;
+        }
+        if base.starts_with("UniRef") && !ns.has_uniref {
+            return false;
+        }
+        true
+    }
+
+    fn collect_stem_prefix_hits(
         &self,
-        bare: &str,
-        max_hits: usize,
-        allow_unbounded_pipe_scan: bool,
-        filtered: &mut Vec<(pvault_core::types::SeqId, String)>,
+        state: &mut StemProbeState<'_>,
+        prefix: &str,
+        expected_tok: &str,
+        boundary: ProbeBoundaryMode,
+    ) -> usize {
+        if state.filtered.len() >= state.max_hits || prefix.is_empty() {
+            return 0;
+        }
+        let raw_hits = self.scan_accession_prefix(prefix, state.scan_limit);
+        let raw_len = raw_hits.len();
+        for (seq_id, acc) in raw_hits {
+            let accepted = match boundary {
+                ProbeBoundaryMode::DelimitedByConstruction => true,
+                ProbeBoundaryMode::VerifyDelimited => {
+                    let cand_stem = extract_uniprot_protein_stem(&acc);
+                    let cand_bare = strip_uniref_prefix(cand_stem);
+                    cand_stem.eq_ignore_ascii_case(state.base)
+                        || cand_bare.eq_ignore_ascii_case(state.bare)
+                        || cand_bare.eq_ignore_ascii_case(expected_tok)
+                        || has_delimited_stem_prefix(&acc, prefix)
+                        || has_delimited_stem_prefix(cand_bare, expected_tok)
+                }
+            };
+            if accepted && !state.filtered.iter().any(|(sid, _)| *sid == seq_id) {
+                state.filtered.push((seq_id, acc));
+                if state.filtered.len() >= state.max_hits {
+                    break;
+                }
+            }
+        }
+        raw_len
+    }
+
+    fn collect_undelimited_with_underscore_jump(
+        &self,
+        state: &mut StemProbeState<'_>,
+        prefix: &str,
+        expected_tok: &str,
     ) {
-        const TINY_VAULT_MAX_BUCKETS: usize = 64;
-        let pipe = self.uniprot_pipe_prefix_presence();
-        if !pipe.has_sp_pipe && !pipe.has_tr_pipe {
+        let raw_len = self.collect_stem_prefix_hits(
+            state,
+            prefix,
+            expected_tok,
+            ProbeBoundaryMode::VerifyDelimited,
+        );
+        if raw_len >= state.scan_limit.get() as usize
+            && state.filtered.len() < state.max_hits
+            && !is_delimiter_terminated(prefix)
+        {
+            let with_us = format!("{prefix}_");
+            self.collect_stem_prefix_hits(
+                state,
+                &with_us,
+                expected_tok,
+                ProbeBoundaryMode::DelimitedByConstruction,
+            );
+        }
+    }
+
+    fn probe_stem_token_namespaces(
+        &self,
+        state: &mut StemProbeState<'_>,
+        tok: &str,
+        ns: StemNamespaceFlags,
+    ) {
+        if tok.is_empty() || state.filtered.len() >= state.max_hits {
             return;
         }
-        let needle = format!("|{bare}");
-        let bm = if allow_unbounded_pipe_scan {
-            self.scan_accession_contains(&needle)
-        } else if self.bucket_count() <= TINY_VAULT_MAX_BUCKETS {
-            let Ok(bounded) = self.try_scan_accession_contains_with_candidates_and_max_buckets(
-                &needle,
-                None,
-                TINY_VAULT_MAX_BUCKETS,
-            ) else {
-                return;
-            };
-            bounded
-        } else {
+        if ns.exclusively_uniref100 {
+            let prefixed = format!("UniRef100_{tok}");
+            self.collect_undelimited_with_underscore_jump(state, &prefixed, tok);
             return;
-        };
+        }
+        if tok != state.base {
+            self.collect_undelimited_with_underscore_jump(state, tok, tok);
+        }
+        if !is_delimiter_terminated(tok) {
+            if ns.pipe.has_sp_pipe {
+                let sp_pref = format!("sp|{tok}|");
+                self.collect_stem_prefix_hits(
+                    state,
+                    &sp_pref,
+                    tok,
+                    ProbeBoundaryMode::DelimitedByConstruction,
+                );
+            }
+            if ns.pipe.has_tr_pipe {
+                let tr_pref = format!("tr|{tok}|");
+                self.collect_stem_prefix_hits(
+                    state,
+                    &tr_pref,
+                    tok,
+                    ProbeBoundaryMode::DelimitedByConstruction,
+                );
+            }
+        }
+        if ns.has_uniref {
+            for uniref_prefix in ["UniRef100_", "UniRef90_", "UniRef50_"] {
+                let prefixed = format!("{uniref_prefix}{tok}");
+                if prefixed != state.base {
+                    self.collect_undelimited_with_underscore_jump(state, &prefixed, tok);
+                }
+            }
+        }
+    }
+
+    fn append_pipe_entry_stem_fallback(&self, bare: &str, state: &mut StemProbeState<'_>) {
+        let needle = format!("|{bare}");
+        let bm = self.scan_accession_contains_observed(&needle, None);
         for raw_id in bm {
             if let Some(seq_id) = pvault_core::types::SeqId::new(raw_id)
-                && !filtered.iter().any(|(sid, _)| *sid == seq_id)
+                && !state.filtered.iter().any(|(sid, _)| *sid == seq_id)
                 && let Ok(acc) = self.get_accession(seq_id)
             {
                 let entry_part = acc
@@ -1204,8 +1423,8 @@ impl crate::metadata::MetadataIndex {
                 if entry_stem.eq_ignore_ascii_case(bare)
                     || has_delimited_stem_prefix(entry_stem, bare)
                 {
-                    filtered.push((seq_id, acc));
-                    if filtered.len() >= max_hits {
+                    state.filtered.push((seq_id, acc));
+                    if state.filtered.len() >= state.max_hits {
                         break;
                     }
                 }
