@@ -504,9 +504,9 @@ pub fn gallop_cluster_seq_offset(seq_offsets: &[u32], raw_id: u32) -> usize {
 }
 
 /// Relative byte spans inside Section 2 (`SeqDir`) (`INV-SEQ-DIR-PLANAR-MEMBERS`,
-/// `INV-MADVISE-SUBSPAN-LAYOUT-2`, & `INV-MADVISE-COMPACT-ARENA-NORMAL`).
+/// `INV-MADVISE-2TIER-WHOLE-FILE-THP-1`).
 ///
-/// The entire Section 2 is kept permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`, while
+/// The entire `.pvault` mapping stays permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`, while
 /// `seq_lens` receives budget-bounded startup `MADV_WILLNEED` (`INV-MADVISE-STARTUP-BUDGET-3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeqDirRelativeSpans {
@@ -1719,8 +1719,8 @@ impl<'a> PinnedIndexView<'a> {
         &self.centroid_arena[..aligned_end]
     }
 
-    /// Returns the relative byte spans inside Section 2 (`SeqDir`) for `madvise` partitioning
-    /// (`INV-SEQ-DIR-PLANAR-MEMBERS` & `INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    /// Returns the relative byte spans inside Section 2 (`SeqDir`) (`INV-SEQ-DIR-PLANAR-MEMBERS`,
+    /// `INV-MADVISE-STARTUP-BUDGET-3`).
     #[inline]
     #[must_use]
     pub fn seq_dir_relative_spans(&self) -> SeqDirRelativeSpans {
@@ -1754,7 +1754,7 @@ impl<'a> PinnedIndexView<'a> {
     }
 
     /// Returns the relative byte spans (`aa_arena_span`, `checkpoints_span`, `entropy_arena_span`)
-    /// inside Section 3 (`CentroidArena`, `INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    /// inside Section 3 (`CentroidArena`, `INV-MADVISE-STARTUP-BUDGET-3`).
     #[inline]
     #[must_use]
     pub fn centroid_arena_relative_spans(

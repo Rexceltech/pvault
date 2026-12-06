@@ -594,7 +594,7 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
     })?;
     p3d_writer.finish(&p3d_path)?;
 
-    // Verify section-aware madvise + external .pvpack page pack
+    // Verify whole-file hot-index madvise + external .pvpack cold page pack
     let storage = LocalMmapStorage::open(&vault_path)?;
     let reader = Arc::new(VaultReader::open(storage)?);
     let page_span = reader.metadata().page_arena_relative_span();
@@ -605,8 +605,6 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
             .external_page_pack_bytes()
             .is_some_and(|b| !b.is_empty())
     );
-    reader.storage().advise_sequential_centroids(true);
-    reader.storage().advise_sequential_centroids(false);
     reader.storage().demote_cold_payload_pages();
 
     let p3d_storage = LocalP3dMmapStorage::open(&p3d_path)?;

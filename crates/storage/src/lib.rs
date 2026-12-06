@@ -2,7 +2,6 @@
 //! `RoaringBitmap` Metadata Index, and Zero-Copy Reader Accessors.
 
 pub mod backend;
-pub use backend::ScopedSequentialGuard;
 pub mod config;
 pub mod format;
 pub mod metadata;

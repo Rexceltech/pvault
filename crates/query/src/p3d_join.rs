@@ -2414,7 +2414,6 @@ fn try_load_p3djoin_v8(
     let (acc_matches, clusters_with_3d) = deserialize_dual_p3djoin_bitmaps(bitmap_bytes)?;
     let validated = validate_p3djoin_entries(entries_bytes, hdr.entries_crc32c, stamp)?;
     let mmap = Arc::new(buf);
-    pvault_storage::backend::advise_hugepage_mmap_span(&mmap, 0, bitmaps_offset);
     let seq_to_chain = match validated {
         ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
         ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {
@@ -2552,7 +2551,6 @@ fn try_load_p3djoin_v9_or_v10(
     )?;
 
     let mmap = Arc::new(buf);
-    pvault_storage::backend::advise_hugepage_mmap_span(&mmap, 0, slabs.bitmaps_offset);
     let seq_to_chain = match validated {
         ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
         ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {
@@ -2643,6 +2641,10 @@ pub fn try_load_p3djoin_sidecar(
     {
         return None;
     }
+
+    // Tier 1 hot sidecar (`INV-MADVISE-2TIER-WHOLE-FILE-THP-1`): advise the entire `.p3djoin`
+    // mapping as a single `MADV_NORMAL` + `MADV_HUGEPAGE` VMA strictly before CRC/bitmap reads.
+    pvault_storage::backend::advise_hugepage_mmap_span(&buf, 0, buf.len());
 
     match hdr.version {
         P3D_JOIN_LEGACY_V8_VERSION => try_load_p3djoin_v8(buf, &hdr, stamp),
@@ -3640,6 +3642,84 @@ mod tests {
         assert_eq!(
             loaded_corrupt.cluster_compartment_consensus(ClusterId::new(500).unwrap()),
             None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_smaps_p3djoin_whole_file_thp_single_vma() {
+        let dir = tempfile::tempdir().unwrap();
+        // 150,000 entries x 24+ B >= 3.6 MiB (> 2 MiB MIN_HUGEPAGE_SPAN_BYTES).
+        let n = 150_000u32;
+        let stamp = dummy_stamp(u64::from(n), u64::from(n));
+        let mut entries = Vec::with_capacity(n as usize);
+        let mut acc_matches = RoaringBitmap::new();
+        let mut clusters = RoaringBitmap::new();
+        let mut chain_to_seq = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let cid = P3dChainId::new(i).unwrap();
+            entries.push(P3dJoinEntry::anchored(i, cid, 0, 60));
+            acc_matches.insert(i);
+            clusters.insert(i);
+            chain_to_seq.push(i);
+        }
+        let idx = make_test_join_index(
+            acc_matches,
+            clusters,
+            entries,
+            chain_to_seq,
+            n as usize,
+            false,
+        );
+        let p = dir.path().join("thp_smaps.p3djoin");
+        save_p3djoin_sidecar(&p, &stamp, &idx).unwrap();
+        let loaded = try_load_p3djoin_sidecar(&p, &stamp).expect("valid v10 .p3djoin");
+        let P3dChainToSeqRepr::Mmap { ref mmap, .. } = loaded.chain_to_seq_id.inner else {
+            panic!("expected Mmap-backed .p3djoin");
+        };
+        assert!(
+            mmap.len() >= 2 * 1024 * 1024,
+            "expected >= 2 MiB .p3djoin, got {} B",
+            mmap.len()
+        );
+        let addr_start = mmap.as_ptr() as usize;
+        let addr_end = addr_start + mmap.len();
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut matched_vmas = 0usize;
+        let mut flags = std::collections::BTreeSet::new();
+        let mut in_vma = false;
+        for line in smaps.lines() {
+            if let Some(first_tok) = line.split_whitespace().next()
+                && !first_tok.ends_with(':')
+                && let Some((s_hex, e_hex)) = first_tok.split_once('-')
+                && let (Ok(vs), Ok(ve)) = (
+                    usize::from_str_radix(s_hex, 16),
+                    usize::from_str_radix(e_hex, 16),
+                )
+            {
+                in_vma = vs < addr_end && ve > addr_start;
+                if in_vma {
+                    matched_vmas += 1;
+                }
+                continue;
+            }
+            if in_vma && let Some(rest) = line.strip_prefix("VmFlags:") {
+                for tok in rest.split_whitespace() {
+                    flags.insert(tok.to_owned());
+                }
+            }
+        }
+        assert_eq!(
+            matched_vmas, 1,
+            ".p3djoin must map as 1 contiguous whole-file VMA, got {matched_vmas} (VmFlags={flags:?})"
+        );
+        assert!(
+            flags.contains("hg"),
+            ".p3djoin must carry VM_HUGEPAGE (hg), got VmFlags={flags:?}"
+        );
+        assert!(
+            !flags.contains("rr") && !flags.contains("sr"),
+            ".p3djoin must have 0 rr/sr flags, got VmFlags={flags:?}"
         );
     }
 }

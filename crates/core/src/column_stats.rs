@@ -486,8 +486,8 @@ pub fn roaring_serialized_cardinality_header_only(bytes: &[u8]) -> Option<u64> {
 /// Total, monotonic, panic-free Roaring cardinality estimator from serialized `byte_len` alone
 /// (`INV-TIER0-DIR-CARDINALITY-O1`).
 ///
-/// Used exclusively on `MADV_RANDOM` bitmap arenas where dereferencing payload pages during
-/// planning or `EXPLAIN` is forbidden:
+/// Used during planning and `EXPLAIN` where dereferencing bitmap arena payload pages
+/// is forbidden:
 /// - `byte_len == 0` or `universe_len == 0`: `0`
 /// - `byte_len < 8,192` (`Array` container regime, `2 B/elem` + `8 B` header):
 ///   `((byte_len.saturating_sub(8)) / 2).max(1).min(universe_len)`

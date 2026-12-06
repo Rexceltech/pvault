@@ -1,10 +1,7 @@
 //! Memory-Mapped Storage Backend for `.p3d` Structural Vaults (`pvault_storage::p3d::backend`).
 
 use super::format::{P3D_MAGIC, P3dPinnedIndexView, RAW_P3D_FOOTER_CRC_BYTES, RawP3dFooter};
-use crate::backend::{
-    AccessPatternHint, MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage,
-    should_use_compact_normal_hugepage,
-};
+use crate::backend::{AccessPatternHint, MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
 use crate::format::{
     BiophysSchemaPolicy, IntegrityPolicy, p3d_pack_companion_path,
     validate_pvpack_envelope_with_policy,
@@ -128,33 +125,14 @@ impl LocalP3dMmapStorage {
         reason = "64-bit .p3d section offsets map directly into 64-bit virtual address space"
     )]
     fn apply_p3d_section_madvise(mmap: &Arc<Mmap>, view: &P3dPinnedIndexView<'_>) {
-        let header = view.header();
-        for kind in [
-            P3dSectionKind::ChainJoinDir,
-            P3dSectionKind::ConformationDir,
-            P3dSectionKind::ChainMetadataArena,
-        ] {
-            let desc = header.descriptor(kind);
-            MmapSliceOwner::advise_hugepage_span(
-                mmap,
-                desc.offset as usize,
-                desc.byte_len as usize,
-            );
-        }
+        // Tier 1 hot index (`INV-MADVISE-2TIER-WHOLE-FILE-THP-1`): advise the entire `.p3d`
+        // mapping as a single contiguous `MADV_NORMAL` + `MADV_HUGEPAGE` VMA strictly BEFORE
+        // bounded startup `MADV_WILLNEED` warming so Linux 6.x allocates large folios on open.
+        MmapSliceOwner::advise_hugepage_span(mmap, 0, mmap.len());
 
-        let state_desc = header.descriptor(P3dSectionKind::State3DiArena);
-        let state_off = state_desc.offset as usize;
-        let (ckpt_span, data_span) = view.state3di_arena_relative_spans();
-        MmapSliceOwner::advise_hugepage_span(
-            mmap,
-            state_off.saturating_add(ckpt_span.start),
-            ckpt_span.len(),
-        );
-        MmapSliceOwner::advise_compact_or_random_span(
-            mmap,
-            state_off.saturating_add(data_span.start),
-            state_off.saturating_add(data_span.end),
-        );
+        let header = view.header();
+        let state_off = header.descriptor(P3dSectionKind::State3DiArena).offset as usize;
+        let (ckpt_span, _) = view.state3di_arena_relative_spans();
 
         let mut budget_rem = MAX_STARTUP_WILLNEED_BYTES;
         for kind in [
@@ -184,20 +162,8 @@ impl LocalP3dMmapStorage {
             &mut budget_rem,
         );
         if let Some(syncmer_view) = view.syncmer_3di_index() {
-            let sync_desc = header.descriptor(P3dSectionKind::Syncmer3DiIndex);
-            let sync_off = sync_desc.offset as usize;
-            let (dir_span, post_span) = syncmer_view.relative_spans();
-            MmapSliceOwner::advise_hugepage_span(
-                mmap,
-                sync_off.saturating_add(dir_span.start),
-                dir_span.len(),
-            );
-            MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                mmap,
-                sync_off.saturating_add(post_span.start),
-                sync_off.saturating_add(post_span.end),
-                AccessPatternHint::RestoreRandom,
-            );
+            let sync_off = header.descriptor(P3dSectionKind::Syncmer3DiIndex).offset as usize;
+            let (dir_span, _) = syncmer_view.relative_spans();
             MmapSliceOwner::advise_willneed_with_budget(
                 mmap,
                 sync_off.saturating_add(dir_span.start),
@@ -218,12 +184,7 @@ impl LocalP3dMmapStorage {
     /// (`AccessPatternHint::Sequential` during `merge-3d` streaming or `AccessPatternHint::RestoreRandom`).
     #[inline]
     pub fn advise_pack_access(&self, hint: AccessPatternHint) {
-        MmapSliceOwner::advise_access_pattern_interior_page_safe(
-            &self.pack_mmap,
-            0,
-            self.pack_mmap.len(),
-            hint,
-        );
+        MmapSliceOwner::advise_whole_file_access_pattern(&self.pack_mmap, hint);
     }
 
     /// Evicts page-aligned interior pages within `[abs_start..abs_end)` of the companion `<stem>.p3d.pack`
@@ -281,23 +242,6 @@ impl VaultStorage for LocalP3dMmapStorage {
             extents,
         );
         extents.iter().map(|&e| self.fetch_extent(e)).collect()
-    }
-
-    #[inline]
-    fn advise_centroids_access(&self, hint: AccessPatternHint) {
-        let view = P3dPinnedIndexView::from_validated(self.index_bytes());
-        let desc = view.header().descriptor(P3dSectionKind::State3DiArena);
-        let state_off = desc.offset as usize;
-        let (_, data_span) = view.state3di_arena_relative_spans();
-        if should_use_compact_normal_hugepage(data_span.len()) {
-            return;
-        }
-        MmapSliceOwner::advise_access_pattern_interior_page_safe(
-            &self.mmap,
-            state_off.saturating_add(data_span.start),
-            state_off.saturating_add(data_span.end),
-            hint,
-        );
     }
 
     #[inline]

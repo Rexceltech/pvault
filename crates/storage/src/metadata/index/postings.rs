@@ -594,7 +594,7 @@ impl MetadataIndex {
 
     /// Estimates the sequence cardinality for `tax_id` in $O(\log K)$ time using already-resident
     /// caches (`BoundedBitmapCache`, `superkingdom_bitmaps.get()`) or `tax_dir` `byte_len` without
-    /// faulting `MADV_RANDOM` `bitmap_arena_span` pages (`INV-TIER0-DIR-CARDINALITY-O1`).
+    /// faulting cold `bitmap_arena_span` payload pages (`INV-TIER0-DIR-CARDINALITY-O1`).
     #[must_use]
     pub fn tax_cardinality_estimate(&self, tax_id: TaxId) -> CardinalityEstimate {
         if let Some(cached_len) = self.hot_bitmaps.get_len(BitmapCacheKey::for_tax(tax_id)) {
@@ -616,7 +616,7 @@ impl MetadataIndex {
     }
 
     /// Estimates the sequence cardinality for `family_id` under `FamilyMappingMode::GeneralDisjointBitmaps`
-    /// using `BoundedBitmapCache` or `family_dir` `byte_len` without faulting `MADV_RANDOM` pages.
+    /// using `BoundedBitmapCache` or `family_dir` `byte_len` without faulting bitmap arena payload pages.
     #[must_use]
     pub fn family_bitmap_cardinality_estimate(&self, family_id: FamilyId) -> CardinalityEstimate {
         if let Some(cached_len) = self
@@ -699,7 +699,7 @@ impl MetadataIndex {
 
     /// Estimates the sequence cardinality for a taxonomic clade selector in $O(\log T)$ bounded
     /// directory time (`<= 32` stratified `tax_dir` samples) without triggering `superkingdom_bitmaps`
-    /// lazy scans or `MADV_RANDOM` arena faults (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-EXPLAIN-ZERO-SCAN`).
+    /// lazy scans or bitmap arena faults (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-EXPLAIN-ZERO-SCAN`).
     ///
     /// Returns `None` when no `tax.pvtax` companion is attached or `tax_dir` is not DFS-rank ordered.
     #[must_use]

@@ -72,6 +72,12 @@ impl TaxPvtaxView {
         Self::from_backing(Arc::new(PvtaxBacking::Owned(bytes)), integrity)
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn backing_bytes(&self) -> &[u8] {
+        self.backing.as_bytes()
+    }
+
     fn from_backing(backing: Arc<PvtaxBacking>, integrity: IntegrityPolicy) -> Result<Self> {
         let bytes = backing.as_bytes();
         let header = Self::validate_section0_header(bytes)?;
@@ -144,13 +150,7 @@ impl TaxPvtaxView {
 
         let (sci_names, name_order_range) = Self::parse_sec4_names(bytes, &sec4_range, num_nodes)?;
         if let PvtaxBacking::Mmap(ref mmap) = *backing {
-            Self::advise_mmap_subspans(
-                mmap,
-                &sec1_range,
-                &sec3_range,
-                &sci_names,
-                &name_order_range,
-            );
+            crate::backend::MmapSliceOwner::advise_hugepage_span(mmap, 0, mmap.len());
         }
 
         Ok(Self {
@@ -192,40 +192,6 @@ impl TaxPvtaxView {
         let _ = ProvenanceView::parse_and_validate(raw_prov)
             .context(".pvtax Section 0 RawProvenanceBlock validation failed")?;
         Ok(header)
-    }
-
-    fn advise_mmap_subspans(
-        mmap: &Mmap,
-        sec1_range: &std::ops::Range<usize>,
-        sec3_range: &std::ops::Range<usize>,
-        sci_names: &ZeroCopyStringTable,
-        name_order_range: &std::ops::Range<usize>,
-    ) {
-        let lookup_len = sec3_range.end.saturating_sub(sec1_range.start);
-        crate::backend::MmapSliceOwner::advise_hugepage_span(mmap, sec1_range.start, lookup_len);
-        if let ZeroCopyStringTable::Csr64 {
-            offsets_span,
-            bytes_span,
-            ..
-        } = sci_names
-        {
-            crate::backend::MmapSliceOwner::advise_hugepage_span(
-                mmap,
-                offsets_span.start,
-                offsets_span.len(),
-            );
-            crate::backend::MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                mmap,
-                bytes_span.start,
-                bytes_span.end,
-                crate::backend::AccessPatternHint::RestoreRandom,
-            );
-        }
-        crate::backend::MmapSliceOwner::advise_hugepage_span(
-            mmap,
-            name_order_range.start,
-            name_order_range.len(),
-        );
     }
 
     fn validate_section_range(

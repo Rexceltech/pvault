@@ -537,21 +537,18 @@ pub(super) fn scan_centroids_prosite_with_mode<S: VaultStorage>(
     } else {
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
         let chunk_len = total_clusters.div_ceil(target_chunks).max(256);
-        let mut scanned = {
-            let _seq_guard = reader.scoped_sequential_centroids();
-            let num_chunks = total_clusters.div_ceil(chunk_len);
-            (0..num_chunks)
-                .into_par_iter()
-                .map(|chunk_idx| {
-                    let start_c = chunk_idx * chunk_len;
-                    let end_c = (start_c + chunk_len).min(total_clusters);
-                    scanner.scan_chunk(start_c, end_c)
-                })
-                .reduce(
-                    RoaringBitmap::new,
-                    pvault_storage::reader::merge_disjoint_roaring_pair,
-                )
-        };
+        let num_chunks = total_clusters.div_ceil(chunk_len);
+        let mut scanned = (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let start_c = chunk_idx * chunk_len;
+                let end_c = (start_c + chunk_len).min(total_clusters);
+                scanner.scan_chunk(start_c, end_c)
+            })
+            .reduce(
+                RoaringBitmap::new,
+                pvault_storage::reader::merge_disjoint_roaring_pair,
+            );
         if mode.expands_cluster_members()
             && let Some(filter_bm) = candidate_seqs
         {
