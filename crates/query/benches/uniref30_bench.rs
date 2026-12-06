@@ -1116,7 +1116,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "has_3d = true AND plddt >= 85 AND len = 100..250 AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
             ))
             .expect("exact_3d_biophys_u30_spec")
-            .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(10))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&exact_3d_biophys_u30_spec)
                 .expect("warm exact_3d_biophys_u30_spec");
@@ -1132,9 +1135,12 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         c.bench_function("uniref30_clusters_of_where_has_3d", |b| {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_with_3d();
-            let spec = MetadataFilterSpec::parse_where(Some("clusters_of(has_3d = true)"))
-                .expect("parse clusters_of(has_3d = true)")
-                .with_page(FilterPageRequest::summary_only());
+            let spec =
+                MetadataFilterSpec::parse_where(Some("clusters_of(has_3d = true)"))
+                    .expect("parse clusters_of(has_3d = true)")
+                    .with_page(FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ));
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm clusters_of(has_3d = true)");
@@ -1214,7 +1220,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "gene = 'DNAK' AND clusters_of(description ~= 'chaperone')",
             ))
             .expect("parse u30 pruned clusters_of")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30 pruned clusters_of");
@@ -1233,7 +1242,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "accession = 'P04637' OR (is_centroid = true AND motif = 'C-x(2)-C-x(12)-H-x(3)-C')",
             ))
             .expect("parse u30_or_singleton_plus_centroid_motif")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_or_singleton_plus_centroid_motif");
@@ -1252,7 +1264,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "accession = 'P04637' OR (len >= 400 AND cys >= 12)",
             ))
             .expect("parse u30_or_singleton_plus_biophys")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_or_singleton_plus_biophys");
@@ -1267,9 +1282,12 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         c.bench_function("uniref30_family_id_in_set", |b| {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_plain();
-            let spec = MetadataFilterSpec::parse_where(Some("family_id IN (1, 2)"))
-                .expect("parse u30_family_id_in_set")
-                .with_page(FilterPageRequest::summary_only());
+            let spec =
+                MetadataFilterSpec::parse_where(Some("family_id IN (1, 2)"))
+                    .expect("parse u30_family_id_in_set")
+                    .with_page(FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ));
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_family_id_in_set");
@@ -1284,9 +1302,12 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         c.bench_function("uniref30_family_id_range_le5", |b| {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_plain();
-            let spec = MetadataFilterSpec::parse_where(Some("family_id <= 5"))
-                .expect("parse u30_family_id_range_le5")
-                .with_page(FilterPageRequest::summary_only());
+            let spec =
+                MetadataFilterSpec::parse_where(Some("family_id <= 5"))
+                    .expect("parse u30_family_id_range_le5")
+                    .with_page(FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ));
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_family_id_range_le5");
@@ -1306,7 +1327,11 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                     "clade = 'Eukaryota' AND clusters_of(accession = 'P04637')",
                 ))
                 .expect("parse u30_clade_and_clusters_of_selective")
-                .with_page(FilterPageRequest::summary_only());
+                .with_page(
+                    FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ),
+                );
                 let _ = svc
                     .filter_metadata_with_summary(&spec)
                     .expect("warm u30_clade_and_clusters_of_selective");
@@ -1326,7 +1351,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "reviewed = false AND tax_id = 9606 AND cys >= 10",
             ))
             .expect("parse u30_not_reviewed_and_selective_tax_biophys")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_not_reviewed_and_selective_tax_biophys");
@@ -1345,7 +1373,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "tax_id = 9606 AND cys >= 10 AND accession ~= 'P04637'",
             ))
             .expect("parse u30_tax9606_accession_contains_tp53")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_tax9606_accession_contains_tp53");

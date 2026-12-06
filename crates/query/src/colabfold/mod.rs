@@ -579,8 +579,7 @@ impl ParalogPairingStrategy {
         match lower.as_str() {
             "greedy" | "best" | "best_identity" | "best-identity" => Ok(Self::BestIdentity),
             "operon" | "operon_proximity" | "operon-proximity" => Ok(Self::OperonProximity {
-                max_rank_delta: NonZeroU32::new(DEFAULT_OPERON_MAX_RANK_DELTA)
-                    .unwrap_or(NonZeroU32::MIN),
+                max_rank_delta: DEFAULT_OPERON_MAX_RANK_DELTA,
             }),
             _ => {
                 if let Some((prefix, delta_raw)) = lower.split_once(':')

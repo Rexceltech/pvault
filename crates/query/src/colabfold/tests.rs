@@ -96,7 +96,7 @@ fn test_paralog_pairing_strategy_wire_aliases() {
         assert_eq!(
             ParalogPairingStrategy::parse_strict_wire(operon_alias).expect(operon_alias),
             ParalogPairingStrategy::OperonProximity {
-                max_rank_delta: NonZeroU32::new(DEFAULT_OPERON_MAX_RANK_DELTA).unwrap(),
+                max_rank_delta: DEFAULT_OPERON_MAX_RANK_DELTA,
             }
         );
     }
@@ -1058,7 +1058,7 @@ fn test_colabfold_wire_mode_pair_nofilter_variants_and_operon_ssot() {
         MultimerPairCoverage,
     };
 
-    assert_eq!(DEFAULT_OPERON_MAX_RANK_DELTA, 20);
+    assert_eq!(DEFAULT_OPERON_MAX_RANK_DELTA.get(), 20);
 
     for (token, expected_mode, expected_env, expected_cov) in [
         (

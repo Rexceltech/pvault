@@ -18,11 +18,12 @@ use pvault_core::search::{CompositionBiasMode, QueryPssmProfile, ScoringMode};
 use pvault_core::types::{ClusterId, RawClusterMeta, SeqId, SequenceDelta, TaxId};
 use pvault_storage::backend::VaultStorage;
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 /// Default maximum chromosomal accession serial gap (`<= 20`, Ovchinnikov et al. 2014, *eLife* 3:e02030)
 /// used when evaluating prokaryotic operon proximity under `ParalogPairingStrategy::BestIdentity`
 /// and as the cross-surface default for `ParalogPairingStrategy::OperonProximity`.
-pub const DEFAULT_OPERON_MAX_RANK_DELTA: u32 = 20;
+pub const DEFAULT_OPERON_MAX_RANK_DELTA: NonZeroU32 = NonZeroU32::MIN.saturating_add(19);
 
 /// Upper bound (`2^45 = 35,184,372,088,832`) on raw serial values inside `AccessionSerial`.
 /// Strictly exceeds `UniProt10Trembl`'s maximum (`26,114,669,568,000`) and accommodates up to 13
@@ -1405,7 +1406,7 @@ fn build_chain_tax_csr_from_input(
 const fn operon_max_rank_delta_for_strategy(strategy: ParalogPairingStrategy) -> u32 {
     match strategy {
         ParalogPairingStrategy::OperonProximity { max_rank_delta } => max_rank_delta.get(),
-        ParalogPairingStrategy::BestIdentity => DEFAULT_OPERON_MAX_RANK_DELTA,
+        ParalogPairingStrategy::BestIdentity => DEFAULT_OPERON_MAX_RANK_DELTA.get(),
     }
 }
 

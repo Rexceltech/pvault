@@ -433,7 +433,10 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                 "pi IN 5.5..8.5 AND gravy IN -0.5..1.0 AND pct_id >= 60 AND cov >= 70",
             ))
             .expect("parse biophys and pct_id where")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             b.iter(|| {
                 let rep = seed_svc
                     .filter_metadata_with_summary(black_box(&spec))
@@ -521,7 +524,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "motif = '[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)'",
             ))
             .expect("parse hydrophobic tm motif where")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             b.iter(|| {
                 let rep = seed_svc
                     .filter_metadata_with_summary(black_box(&tm_motif_spec))
@@ -899,7 +905,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "len IN 100..250 AND conserved_pct >= 20 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0",
             ))
             .expect("parse 4-tier where")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             b.iter(|| {
                 let rep = seed_svc
                     .filter_metadata_with_summary(black_box(&tier_where_spec))
@@ -915,7 +924,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "len IN 100..120 AND conserved_pct >= 60 AND pct_id >= 90 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0",
             ))
             .expect("parse 4-tier exact where")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             b.iter(|| {
                 let rep = seed_svc
                     .filter_metadata_with_summary(black_box(&tier_exact_spec))
@@ -950,7 +962,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
             ))
             .expect("parse acidic where")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = seed_svc
                 .filter_metadata_with_summary(&acidic_spec)
                 .expect("warm acidic filter_metadata_with_summary");
@@ -969,7 +984,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let seed_svc = common::pfam_seed_service_plain();
                 let cluster_ge5_spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))
                     .expect("parse cluster_size >= 5 where")
-                    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                    .with_page(
+                        FilterPageRequest::new_interactive(0, Some(50)).with_histograms(
+                            pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                        ),
+                    );
                 let _ = seed_svc
                     .filter_metadata_with_summary(&cluster_ge5_spec)
                     .expect("warm cluster_size >= 5 filter_metadata_with_summary");
@@ -995,7 +1014,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     "len IN 80..350 AND cys = 0 AND gravy < 0.0 AND mw = 10000..40000 AND aliphatic_index >= 75.0 AND motif != 'N-x-[ST]'",
                 ))
                 .expect("parse motif + biophysics where")
-                .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                .with_page(
+                    FilterPageRequest::new_interactive(0, Some(50)).with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ),
+                );
                 b.iter(|| {
                     let rep = seed_svc
                         .filter_metadata_with_summary(black_box(&tier_motif_biophys_spec))
@@ -1012,7 +1035,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "len >= 300 AND len <= 200 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H' AND pi BETWEEN 5.5 AND 8.5",
             ))
             .expect("parse contradiction where")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             b.iter(|| {
                 let rep = seed_svc
                     .filter_metadata_with_summary(black_box(&contradiction_spec))
@@ -1028,7 +1054,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "(len IN 100..200 AND cys = 0 AND motif = 'G-x(2)-G-x-G-K-[ST]') OR (len IN 100..200 AND cys = 0 AND pi BETWEEN 6.0 AND 7.5)",
             ))
             .expect("parse factored OR where")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             b.iter(|| {
                 let rep = seed_svc
                     .filter_metadata_with_summary(black_box(&factored_or_spec))
@@ -1044,7 +1073,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "gene IN ('P53', 'BRCA1', 'EGFR', 'DNAK', 'CH60') AND len = 50..800",
             ))
             .expect("parse gene where")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = seed_svc
                 .filter_metadata_with_summary(&gene_spec)
                 .expect("warm gene_spec");
@@ -1063,7 +1095,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let clade_spec =
                     MetadataFilterSpec::parse_where(Some("clade = 'Mammalia' AND len = 100..400"))
                         .expect("parse clade where")
-                        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                        .with_page(
+                            FilterPageRequest::new_interactive(0, Some(50)).with_histograms(
+                                pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                            ),
+                        );
                 let _ = seed_svc
                     .filter_metadata_with_summary(&clade_spec)
                     .expect("warm clade_spec");
@@ -1093,7 +1129,9 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let seed_svc = common::pfam_seed_service_with_3d();
                 let has_3d_spec = MetadataFilterSpec::parse_where(Some("has_3d = true"))
                     .expect("has_3d spec")
-                    .with_page(FilterPageRequest::summary_only());
+                    .with_page(FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ));
                 let _ = seed_svc
                     .filter_metadata_with_summary(&has_3d_spec)
                     .expect("warm has_3d_spec");
@@ -1111,7 +1149,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let high_conf_3d_spec =
                     MetadataFilterSpec::parse_where(Some("has_3d = true AND plddt >= 85"))
                         .expect("high_conf_3d spec")
-                        .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+                        .with_page(
+                            FilterPageRequest::new_interactive(0, Some(10)).with_histograms(
+                                pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                            ),
+                        );
                 let _ = seed_svc
                     .filter_metadata_with_summary(&high_conf_3d_spec)
                     .expect("warm high_conf_3d_spec");
@@ -1130,7 +1172,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     "has_3d = true AND plddt >= 85 AND helix_pct >= 40.0",
                 ))
                 .expect("helix_3d_spec")
-                .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+                .with_page(
+                    FilterPageRequest::new_interactive(0, Some(10)).with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ),
+                );
                 let _ = seed_svc
                     .filter_metadata_with_summary(&helix_3d_spec)
                     .expect("warm helix_3d_spec");
@@ -1149,7 +1195,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     "has_3d = true AND plddt >= 85 AND motif_3di = 'D-P-x(2)-T' AND hinge_residues = 0",
                 ))
                 .expect("motif_3di + hinge spec")
-                .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+                .with_page(
+                    FilterPageRequest::new_interactive(0, Some(10)).with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ),
+                );
                 let _ = seed_svc
                     .filter_metadata_with_summary(&motif_3di_hinge_spec)
                     .expect("warm motif_3di_hinge_spec");
@@ -1170,7 +1220,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                         "has_3d = true AND plddt >= 80 AND len BETWEEN 150 AND 350 AND pi BETWEEN 5.5 AND 8.5 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
                     ))
                     .expect("c2h2_3d_biophys_seed_spec")
-                    .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+                    .with_page(
+                        FilterPageRequest::new_interactive(0, Some(10)).with_histograms(
+                            pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                        ),
+                    );
                     let _ = seed_svc
                         .filter_metadata_with_summary(&c2h2_3d_biophys_seed_spec)
                         .expect("warm c2h2_3d_biophys_seed_spec");
@@ -1234,7 +1288,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let seed_svc = common::pfam_seed_service_plain();
                 let spec = MetadataFilterSpec::parse_where(Some("accession ~= 'P53_HUMAN'"))
                     .expect("parse accession contains")
-                    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                    .with_page(
+                        FilterPageRequest::new_interactive(0, Some(50)).with_histograms(
+                            pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                        ),
+                    );
                 let _ = seed_svc
                     .filter_metadata_with_summary(&spec)
                     .expect("warm accession contains");
@@ -1255,7 +1313,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "description ~= 'kinase' AND description ~= 'transferase'",
             ))
             .expect("parse fused description contains")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = seed_svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm fused description contains");
@@ -1373,7 +1434,9 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let seed_svc = common::pfam_seed_service_with_3d();
                 let spec = MetadataFilterSpec::parse_where(Some("clusters_of(has_3d = true)"))
                     .expect("parse clusters_of(has_3d = true)")
-                    .with_page(FilterPageRequest::summary_only());
+                    .with_page(FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ));
                 let _ = seed_svc
                     .filter_metadata_with_summary(&spec)
                     .expect("warm clusters_of(has_3d = true)");
@@ -1475,7 +1538,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "gene = 'P53' AND clusters_of(description ~= 'kinase')",
             ))
             .expect("parse pruned clusters_of")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = seed_svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm pruned clusters_of");
@@ -1494,7 +1560,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "accession = 'P53_HUMAN' OR (is_centroid = true AND motif = 'C-x(2)-C-x(12)-H-x(4)-C')",
             ))
             .expect("parse pfam_or_singleton_plus_centroid_motif")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = seed_svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm pfam_or_singleton_plus_centroid_motif");
@@ -1513,7 +1582,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "accession = 'P53_HUMAN' OR (len >= 400 AND cys >= 12)",
             ))
             .expect("parse pfam_or_singleton_plus_biophys")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = seed_svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm pfam_or_singleton_plus_biophys");
@@ -1528,9 +1600,12 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
         c.bench_function("pfam_family_id_in_set", |b| {
             common::ensure_rayon_pool();
             let seed_svc = common::pfam_seed_service_plain();
-            let spec = MetadataFilterSpec::parse_where(Some("family_id IN (1, 2)"))
-                .expect("parse pfam_family_id_in_set")
-                .with_page(FilterPageRequest::summary_only());
+            let spec =
+                MetadataFilterSpec::parse_where(Some("family_id IN (1, 2)"))
+                    .expect("parse pfam_family_id_in_set")
+                    .with_page(FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ));
             let _ = seed_svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm pfam_family_id_in_set");
@@ -1550,7 +1625,11 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     "clade = 'Mammalia' AND clusters_of(gene = 'P53')",
                 ))
                 .expect("parse pfam_clade_and_clusters_of_selective")
-                .with_page(FilterPageRequest::summary_only());
+                .with_page(
+                    FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ),
+                );
                 let _ = seed_svc
                     .filter_metadata_with_summary(&spec)
                     .expect("warm pfam_clade_and_clusters_of_selective");
@@ -1570,7 +1649,10 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 "reviewed = false AND tax_id = 9606 AND cys >= 10",
             ))
             .expect("parse pfam_not_reviewed_and_selective_tax_biophys")
-            .with_page(FilterPageRequest::summary_only());
+            .with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = seed_svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm pfam_not_reviewed_and_selective_tax_biophys");
@@ -1588,7 +1670,9 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             let spec =
                 MetadataFilterSpec::parse_where(Some("gene = 'P53' AND accession ~= 'HUMAN'"))
                     .expect("parse pfam_gene_p53_accession_contains_human")
-                    .with_page(FilterPageRequest::summary_only());
+                    .with_page(FilterPageRequest::summary_only().with_histograms(
+                        pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                    ));
             let _ = seed_svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm pfam_gene_p53_accession_contains_human");

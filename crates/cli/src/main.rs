@@ -296,8 +296,7 @@ impl From<CliPairingStrategy> for ParalogPairingStrategy {
         match s {
             CliPairingStrategy::Greedy => Self::BestIdentity,
             CliPairingStrategy::Operon => Self::OperonProximity {
-                max_rank_delta: NonZeroU32::new(DEFAULT_OPERON_MAX_RANK_DELTA)
-                    .unwrap_or(NonZeroU32::MIN),
+                max_rank_delta: DEFAULT_OPERON_MAX_RANK_DELTA,
             },
         }
     }

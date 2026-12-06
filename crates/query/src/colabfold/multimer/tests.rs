@@ -461,7 +461,7 @@ fn test_operon_m3_chain_order_invariance_strategy_delta_and_bridged_component_re
     ];
     assert!(is_tuple_operon_proximal(
         &pair_15,
-        DEFAULT_OPERON_MAX_RANK_DELTA
+        DEFAULT_OPERON_MAX_RANK_DELTA.get()
     ));
     assert!(!is_tuple_operon_proximal(&pair_15, 10));
 

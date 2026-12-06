@@ -11,7 +11,9 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode, ScoringMode};
 use pvault_core::types::{Residue, SeqId};
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, ParalogPairingStrategy};
-use pvault_query::dsl::{FilterClusterSortOrder, FilterPageRequest, FilterSortOrder};
+use pvault_query::dsl::{
+    FilterClusterSortOrder, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
+};
 use pvault_query::reader::{HomologSearchParams, LookupQuery, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
     ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest, FederatedDedupMode,
@@ -344,7 +346,9 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     ))
     .expect("centroid_spec")
     .with_page(
-        FilterPageRequest::new_interactive(0, Some(50)).with_sort(FilterSortOrder::SeqLenDesc),
+        FilterPageRequest::new_interactive(0, Some(50))
+            .with_sort(FilterSortOrder::SeqLenDesc)
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms),
     );
 
     let mut centroid_grp = c.benchmark_group("vg_where_centroid_biophys_page50");
@@ -388,7 +392,10 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         "len = 100..250 AND cys = 0 AND gravy < -0.3 AND pi = 5.5..6.5 AND seq_entropy >= 3.3",
     ))
     .expect("exact_spec")
-    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+    .with_page(
+        FilterPageRequest::new_interactive(0, Some(50))
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+    );
 
     let mut exact_grp = c.benchmark_group("vg_where_exact_biophys_page50");
     MeasurementTier::LargeCorpus
@@ -440,7 +447,10 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     let acidic_spec =
         MetadataFilterSpec::parse_where(Some("pi <= 5.5 AND charge < -1.0 AND gravy < -0.2"))
             .expect("acidic_spec")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+            );
 
     let mut acidic_grp = c.benchmark_group("vg_where_acidic_3col_page50");
     MeasurementTier::LargeCorpus
@@ -499,7 +509,10 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         "pro >= 1 AND a280_01pct = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
     ))
     .expect("new4_spec")
-    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+    .with_page(
+        FilterPageRequest::new_interactive(0, Some(50))
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+    );
 
     let mut new4_grp = c.benchmark_group("vg_where_new4_biophys_page50");
     MeasurementTier::LargeCorpus
@@ -556,7 +569,10 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
 
     let cge5_spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))
         .expect("cge5_spec")
-        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        .with_page(
+            FilterPageRequest::new_interactive(0, Some(50))
+                .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+        );
 
     let mut cge5_grp = c.benchmark_group("vg_where_cluster_size_ge_5_page50");
     MeasurementTier::LargeCorpus
@@ -614,7 +630,10 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     let cluster_spec =
         MetadataFilterSpec::parse_where(Some("cluster_size >= 50 AND len = 100..400"))
             .expect("cluster_spec")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+            );
     let cluster_page =
         FederatedClusterFilterPageRequest::new(0, 50, FilterClusterSortOrder::MembersDesc);
 
@@ -959,7 +978,10 @@ fn bench_vault_group_rm95_planner(c: &mut Criterion) {
     let broad_clade_spec =
         MetadataFilterSpec::parse_where(Some("clade = 'Bacteria' AND cys >= 12 AND pi >= 10.0"))
             .expect("broad_clade_spec")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+            );
     bench_where_spec_targets(
         c,
         "vg_where_broad_clade_rare_tail_page50",
@@ -992,7 +1014,10 @@ fn bench_vault_group_rm95_planner(c: &mut Criterion) {
         "gravy < 0.5 AND charge >= -20.0 AND cys >= 8 AND aromatic_pct >= 14.0",
     ))
     .expect("skewed_spec")
-    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+    .with_page(
+        FilterPageRequest::new_interactive(0, Some(50))
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+    );
     bench_where_spec_targets(
         c,
         "vg_where_skewed_tail_4col_page50",
@@ -1008,7 +1033,10 @@ fn bench_vault_group_rm95_planner(c: &mut Criterion) {
         "is_centroid = true AND len = 100..300 AND gravy > 0.0",
     ))
     .expect("metric_sort_offset_spec")
-    .with_page(FilterPageRequest::new(5000, 50, FilterSortOrder::GravyAsc));
+    .with_page(
+        FilterPageRequest::new(5000, 50, FilterSortOrder::GravyAsc)
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+    );
     bench_where_spec_targets(
         c,
         "vg_where_metric_sort_gravy_asc_offset5000_page50",
@@ -1020,7 +1048,10 @@ fn bench_vault_group_rm95_planner(c: &mut Criterion) {
         "NOT (gravy < -0.5 AND cys = 0) AND tax_id = 9606 AND len = 100..300",
     ))
     .expect("not_pushdown_spec")
-    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+    .with_page(
+        FilterPageRequest::new_interactive(0, Some(50))
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+    );
     bench_where_spec_targets(
         c,
         "vg_where_not_candidate_pushdown_page50",
