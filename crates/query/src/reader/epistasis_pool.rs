@@ -448,8 +448,13 @@ pub struct PooledEpistasisResult {
 ///
 /// Delegates to the unified unique-row-coalesced upper-triangle SIMD kernel
 /// [`crate::reader::conservation::compute_ekeberg_weights_and_neff`] (`INV-EKEBERG-UNIFIED-2`).
+#[cfg(test)]
 #[must_use]
-pub fn compute_ekeberg_sequence_weights(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> Vec<f32> {
+pub(crate) fn compute_ekeberg_sequence_weights(
+    flat_msa: &[u8],
+    n_rows: usize,
+    l_cols: usize,
+) -> Vec<f32> {
     compute_ekeberg_weights_and_neff(flat_msa, n_rows, l_cols).weights
 }
 
@@ -1441,24 +1446,14 @@ fn quantized_p_dist_to_ref(row: &[u8], reference: &[u8]) -> u32 {
 
 #[inline]
 fn fnv1a_64_row_and_ins(row: &[u8], ins: &[(u16, u32)]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in row {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    let mut hash = pvault_core::hash::Fnv1a64::new();
+    hash.update_bytes(row);
+    hash.update_byte(0xff);
     for &(col, len) in ins {
-        for byte in col.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        for byte in len.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
+        hash.update_u16_le(col);
+        hash.update_u32_le(len);
     }
-    hash
+    hash.finish()
 }
 
 struct StratifyRowsInput<'a> {
@@ -3200,8 +3195,9 @@ pub struct ExternalFlatMsaMatrix {
 /// external pre-aligned [`ExternalFlatMsaMatrix`] (e.g., a standalone `.a2m`/`.a3m` MSA), running
 /// the exact same extended-pool row compaction, Ekeberg (2013) sequence weighting, `<= 1,024`-row
 /// identity-stratified `SampledRowBitmask` construction, GEMME, and Potts pipeline as vault pooling.
+#[cfg(test)]
 #[must_use]
-pub fn build_epistasis_table_from_external_flat_msa(
+pub(crate) fn build_epistasis_table_from_external_flat_msa(
     msa: ExternalFlatMsaMatrix,
     params: &PooledEpistasisParams<'_>,
 ) -> Option<PooledEpistasisResult> {
@@ -3243,8 +3239,9 @@ pub fn build_epistasis_table_from_external_flat_msa_with_scope(
 /// Builds a [`PooledEpistasisResult`] from an external pre-aligned [`ExternalFlatMsaMatrix`]
 /// using an explicit [`pvault_core::epistasis::GemmeDistanceScope`] and optional `RM-161`
 /// `State3Di` structural-homolog shallow-MSA augmentation (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+#[cfg(test)]
 #[must_use]
-pub fn build_epistasis_table_from_external_flat_msa_with_3di<S: VaultStorage>(
+pub(crate) fn build_epistasis_table_from_external_flat_msa_with_3di<S: VaultStorage>(
     msa: ExternalFlatMsaMatrix,
     params: &PooledEpistasisParams<'_>,
     distance_scope: pvault_core::epistasis::GemmeDistanceScope,
@@ -3297,8 +3294,12 @@ where
 /// with optional `RM-161` `State3Di` structural-homolog shallow-MSA augmentation, streaming any
 /// appended structural rows into `GemmeStreamingStats` alongside `stream_rows` for exact parity
 /// (`INV-3DI-STRUCTURAL-MSA-AUG-1`, `INV-GEMME-STREAMING-20K-11`).
+#[cfg(test)]
 #[must_use]
-pub fn build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di<F, S: VaultStorage>(
+pub(crate) fn build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di<
+    F,
+    S: VaultStorage,
+>(
     msa: ExternalFlatMsaMatrix,
     params: &PooledEpistasisParams<'_>,
     distance_scope: pvault_core::epistasis::GemmeDistanceScope,

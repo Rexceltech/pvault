@@ -19,7 +19,7 @@ use predicates::{
     parse_cluster_id, parse_conformations_f32, parse_field_f32, parse_pe_u8, parse_percentage,
     parse_seq_id, parse_tax_id, parse_u8, parse_u16, parse_u32,
 };
-use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
+use pvault_core::biophysics::{TerminalMetricKind, TerminusKind};
 
 use super::ast::{
     BoolPredicate, CanonicalFilterField, ConformationFilter, FieldPredicate, FilterExpr,
@@ -371,36 +371,6 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn parse_biophysics_1d_field(
-        &mut self,
-        field: CanonicalFilterField,
-        raw: &'a str,
-    ) -> anyhow::Result<FieldPredicate> {
-        use BiophysicsMetric as Bm;
-        use CanonicalFilterField as F;
-
-        let metric = match field {
-            F::Pi => Bm::IsoelectricPoint,
-            F::Charge => Bm::NetChargePh74,
-            F::Gravy => Bm::Gravy,
-            F::Cys => Bm::CysCount,
-            F::CysPct => Bm::CysPct,
-            F::AromaticPct => Bm::AromaticPct,
-            F::TrpTyr => Bm::TrpTyrCount,
-            F::SeqEntropy => Bm::ShannonEntropyBits,
-            F::Mw => Bm::MolecularWeightDa,
-            F::AliphaticIndex => Bm::AliphaticIndex,
-            F::Pro => Bm::ProCount,
-            F::ProPct => Bm::ProPct,
-            F::A280 => Bm::Uv280Extinction,
-            F::Fcr => Bm::FractionChargedResidues,
-            F::MaxHydro19 => Bm::MaxHydropathyWindow19,
-            _ => unreachable!("parse_biophysics_1d_field called on non-1D-biophysics field"),
-        };
-        let pred = self.parse_float_predicate(field, raw)?;
-        Ok(FieldPredicate::Biophysics1d { metric, pred })
-    }
-
     fn parse_field_expr(
         &mut self,
         raw: &'a str,
@@ -408,13 +378,39 @@ impl<'a> Parser<'a> {
     ) -> anyhow::Result<FilterExpr> {
         use CanonicalFilterField as F;
         use Structure3dMetric as Sm;
-        use TerminalMetricKind as Tmk;
-        use TerminusKind as Tk;
 
         let Some(field) = F::parse_str(raw) else {
             return Err(unknown_field_error(raw, field_offset));
         };
         self.validate_field_in_scope(field, raw, field_offset)?;
+
+        if let Some(metric) = field.biophysics_metric() {
+            let pred = self.parse_float_predicate(field, raw)?;
+            return Ok(FilterExpr::Pred(FieldPredicate::Biophysics1d {
+                metric,
+                pred,
+            }));
+        }
+        if field == F::Conformations {
+            let pred = self.parse_s3d(raw, Sm::Conformations, parse_conformations_f32)?;
+            return Ok(FilterExpr::Pred(pred));
+        }
+        if let Some(metric) = field.structure_3d_metric() {
+            let pred = self.parse_s3d_float(field, raw, metric)?;
+            return Ok(FilterExpr::Pred(pred));
+        }
+
+        self.parse_non_metric_field_expr(field, raw)
+    }
+
+    fn parse_non_metric_field_expr(
+        &mut self,
+        field: CanonicalFilterField,
+        raw: &'a str,
+    ) -> anyhow::Result<FilterExpr> {
+        use CanonicalFilterField as F;
+        use TerminalMetricKind as Tmk;
+        use TerminusKind as Tk;
 
         let pred = match field {
             F::TaxId => self.parse_num(raw, parse_tax_id, FieldPredicate::TaxId)?,
@@ -450,6 +446,22 @@ impl<'a> Parser<'a> {
             F::PctId => self.parse_num(raw, parse_percentage, FieldPredicate::PctId)?,
             F::Cov => self.parse_num(raw, parse_percentage, FieldPredicate::Cov)?,
             F::IsCentroid => self.parse_bool(raw, FieldPredicate::IsCentroid)?,
+            F::TmHelices => self.parse_num(raw, parse_u8, FieldPredicate::TmHelices)?,
+            F::HasSignalPeptide => self.parse_bool(raw, FieldPredicate::HasSignalPeptide)?,
+            F::CoiledCoils => self.parse_num(raw, parse_u8, FieldPredicate::CoiledCoils)?,
+            F::LongestIdr => self.parse_num(raw, parse_u16, FieldPredicate::LongestIdr)?,
+            F::HasIntactNTerm => self.parse_bool(raw, FieldPredicate::HasIntactNTerm)?,
+            F::HasIntactCTerm => self.parse_bool(raw, FieldPredicate::HasIntactCTerm)?,
+            F::Motif => self.parse_motif_predicate(raw, false)?,
+            F::NTermGravy => self.parse_term(field, raw, Tk::NTerm, Tmk::Gravy)?,
+            F::CTermGravy => self.parse_term(field, raw, Tk::CTerm, Tmk::Gravy)?,
+            F::NTermCharge => self.parse_term(field, raw, Tk::NTerm, Tmk::NetChargePh74)?,
+            F::CTermCharge => self.parse_term(field, raw, Tk::CTerm, Tmk::NetChargePh74)?,
+            F::Source => self.parse_structure_source_predicate(raw)?,
+            F::License => self.parse_structure_license_predicate(raw)?,
+            F::Cofactor => self.parse_structure_cofactor_predicate(raw)?,
+            F::Motif3di => self.parse_motif_predicate(raw, true)?,
+            F::Triad => self.parse_constellation_predicate(raw)?,
             F::Pi
             | F::Charge
             | F::Gravy
@@ -464,34 +476,20 @@ impl<'a> Parser<'a> {
             | F::ProPct
             | F::A280
             | F::Fcr
-            | F::MaxHydro19 => self.parse_biophysics_1d_field(field, raw)?,
-            F::TmHelices => self.parse_num(raw, parse_u8, FieldPredicate::TmHelices)?,
-            F::HasSignalPeptide => self.parse_bool(raw, FieldPredicate::HasSignalPeptide)?,
-            F::CoiledCoils => self.parse_num(raw, parse_u8, FieldPredicate::CoiledCoils)?,
-            F::LongestIdr => self.parse_num(raw, parse_u16, FieldPredicate::LongestIdr)?,
-            F::HasIntactNTerm => self.parse_bool(raw, FieldPredicate::HasIntactNTerm)?,
-            F::HasIntactCTerm => self.parse_bool(raw, FieldPredicate::HasIntactCTerm)?,
-            F::Motif => self.parse_motif_predicate(raw, false)?,
-            F::NTermGravy => self.parse_term(field, raw, Tk::NTerm, Tmk::Gravy)?,
-            F::CTermGravy => self.parse_term(field, raw, Tk::CTerm, Tmk::Gravy)?,
-            F::NTermCharge => self.parse_term(field, raw, Tk::NTerm, Tmk::NetChargePh74)?,
-            F::CTermCharge => self.parse_term(field, raw, Tk::CTerm, Tmk::NetChargePh74)?,
-            F::Plddt => self.parse_s3d_float(field, raw, Sm::Plddt)?,
-            F::MinPlddt => self.parse_s3d_float(field, raw, Sm::MinPlddt)?,
-            F::BFactor => self.parse_s3d_float(field, raw, Sm::BFactor)?,
-            F::MaxBFactor => self.parse_s3d_float(field, raw, Sm::MaxBFactor)?,
-            F::Resolution => self.parse_s3d_float(field, raw, Sm::Resolution)?,
-            F::Source => self.parse_structure_source_predicate(raw)?,
-            F::License => self.parse_structure_license_predicate(raw)?,
-            F::Cofactor => self.parse_structure_cofactor_predicate(raw)?,
-            F::Conformations => self.parse_s3d(raw, Sm::Conformations, parse_conformations_f32)?,
-            F::HelixPct => self.parse_s3d_float(field, raw, Sm::HelixPct)?,
-            F::SheetPct => self.parse_s3d_float(field, raw, Sm::SheetPct)?,
-            F::CoilPct => self.parse_s3d_float(field, raw, Sm::CoilPct)?,
-            F::Motif3di => self.parse_motif_predicate(raw, true)?,
-            F::HingeResidues => self.parse_s3d_float(field, raw, Sm::HingeResidues)?,
-            F::HingeRmsd => self.parse_s3d_float(field, raw, Sm::HingeRmsd)?,
-            F::Triad => self.parse_constellation_predicate(raw)?,
+            | F::MaxHydro19
+            | F::Plddt
+            | F::MinPlddt
+            | F::BFactor
+            | F::MaxBFactor
+            | F::Resolution
+            | F::Conformations
+            | F::HelixPct
+            | F::SheetPct
+            | F::CoilPct
+            | F::HingeResidues
+            | F::HingeRmsd => {
+                unreachable!("handled above via biophysics_metric/structure_3d_metric")
+            }
         };
         Ok(FilterExpr::Pred(pred))
     }

@@ -61,16 +61,7 @@ pub(super) fn build_test_ensemble(
 }
 
 #[test]
-fn test_length_window_and_conformation_filter_adts() {
-    assert!(LengthWindow::from_optional_bounds(Some(50), Some(20)).is_err());
-    let win = LengthWindow::from_optional_bounds(Some(10), Some(40))
-        .unwrap()
-        .unwrap();
-    assert!(win.contains(10));
-    assert!(win.contains(40));
-    assert!(!win.contains(9));
-    assert!(!win.contains(41));
-
+fn test_conformation_filter_adt() {
     let cf = ConformationFilter::from_bool(true);
     assert!(cf.matches(true));
     assert!(!cf.matches(false));

@@ -14,13 +14,13 @@ use pvault_storage::taxonomy::{EulerInterval, TaxPvtaxView, TaxRankKind};
 
 /// NCBI `TaxId` for `"other sequences"` (artificial constructs, cloning/expression vectors,
 /// plasmids, and synthetic sequences; `20,427` nodes in NCBI `2026_01`).
-pub const TAX_ID_OTHER_SEQUENCES_ROOT: u32 = 28_384;
+pub(super) const TAX_ID_OTHER_SEQUENCES_ROOT: u32 = 28_384;
 
 /// NCBI `TaxId` for `"synthetic construct"`.
-pub const TAX_ID_SYNTHETIC_CONSTRUCT: u32 = 32_630;
+pub(super) const TAX_ID_SYNTHETIC_CONSTRUCT: u32 = 32_630;
 
 /// NCBI `TaxId` for `"unidentified"`.
-pub const TAX_ID_UNIDENTIFIED: u32 = 32_644;
+pub(super) const TAX_ID_UNIDENTIFIED: u32 = 32_644;
 
 /// NCBI `TaxId` for `"Eukaryota"` (subdivided by Eukaryotic `Phylum` to separate cross-phylum
 /// transgenic contamination within `Metazoa` while grouping prokaryotes/viruses at domain rank).
@@ -28,11 +28,11 @@ const TAX_ID_EUKARYOTA: u32 = 2_759;
 
 /// Minimum distinct non-synthetic sub-order taxonomic units (`N_c`) required on a chain before
 /// clade-mass outlier rejection activates.
-pub const MIN_CLADE_PROFILE_SPECIES: u32 = 10;
+pub(super) const MIN_CLADE_PROFILE_SPECIES: u32 = 10;
 
 /// Maximum distinct taxon count (`n_sub(k)`) in a foreign clade for single-chain Layer 1
 /// deep-tail rejection (preserving genuine `>= 3`-species clades on single chains).
-pub const MAX_ISOLATED_OUTLIER_CLADE_SPECIES: u32 = 2;
+pub(super) const MAX_ISOLATED_OUTLIER_CLADE_SPECIES: u32 = 2;
 
 /// Finite absolute species-count ceiling for Layer 2 cross-chain phylogenetic discordance,
 /// rejecting multi-host laboratory transgenic/vector sets while protecting genuine multi-dozen
@@ -40,7 +40,7 @@ pub const MAX_ISOLATED_OUTLIER_CLADE_SPECIES: u32 = 2;
 pub const MAX_DISCORDANT_OUTLIER_CLADE_SPECIES: u32 = 16;
 
 /// Exact integer denominator for `p_c(k) < 0.02` (`50 * n_sub(k) < N_c`).
-pub const OUTLIER_CLADE_FRACTION_INV: u64 = 50;
+pub(super) const OUTLIER_CLADE_FRACTION_INV: u64 = 50;
 
 /// Exact integer ratio (`9/10 = 0.90`) for Layer 1 mono-clade dominance in medium clusters
 /// (`10 <= N_c <= 50`).
@@ -63,7 +63,7 @@ const MAX_CACHED_DOMAIN_EULERS: usize = 8;
 /// Non-zero `u8` discriminants (`1..=4`) provide a niche for `Option<TaxonCladeSupport>`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub enum TaxonCladeSupport {
+pub(super) enum TaxonCladeSupport {
     /// Taxon belongs to a well-supported clade (or an ancestral/descendant clade of the dominant
     /// clade, or the chain lacks sufficient taxonomic depth) and is not synthetic/vector.
     CongruentClade = 1,
@@ -75,9 +75,11 @@ pub enum TaxonCladeSupport {
     } = 2,
     /// Taxon is an NCBI synthetic construct (`32630`), unidentified (`32644`), or descendant of
     /// `"other sequences"` (`28384`).
+    #[cfg(test)]
     SyntheticOrVectorTaxon = 3,
     /// Companion `tax.pvtax` side-table is not attached; only scalar synthetic/unidentified
     /// guards (`32630`, `32644`, `28384`) were evaluated.
+    #[cfg(test)]
     TaxonomyUnavailable = 4,
 }
 
@@ -89,8 +91,15 @@ impl TaxonCladeSupport {
     /// Returns `true` iff this taxon is permitted for multimer pairing and backup-ortholog selection.
     #[inline]
     #[must_use]
-    pub const fn is_permitted(self) -> bool {
-        matches!(self, Self::CongruentClade | Self::TaxonomyUnavailable)
+    pub(super) const fn is_permitted(self) -> bool {
+        match self {
+            Self::CongruentClade => true,
+            #[cfg(test)]
+            Self::TaxonomyUnavailable => true,
+            Self::IsolatedOutlierTaxon { .. } => false,
+            #[cfg(test)]
+            Self::SyntheticOrVectorTaxon => false,
+        }
     }
 }
 
@@ -143,7 +152,7 @@ impl MajorCladeAnchor {
 /// `TaxId(32644)`.
 #[inline]
 #[must_use]
-pub const fn is_scalar_synthetic_or_unidentified_tax_id(raw_tax_id: u32) -> bool {
+pub(super) const fn is_scalar_synthetic_or_unidentified_tax_id(raw_tax_id: u32) -> bool {
     matches!(
         raw_tax_id,
         TAX_ID_OTHER_SEQUENCES_ROOT | TAX_ID_SYNTHETIC_CONSTRUCT | TAX_ID_UNIDENTIFIED
@@ -177,7 +186,7 @@ pub fn is_synthetic_or_vector_tax_id(pvtax: Option<&TaxPvtaxView>, tax_id: TaxId
 /// Returns `true` iff `raw_tid` is a sub-order (`Family..=SpeciesSubgroup`) LCA node in `pvtax`.
 #[inline]
 #[must_use]
-pub fn is_sub_order_lca_tax_id(pvtax: &TaxPvtaxView, raw_tid: TaxId) -> bool {
+pub(super) fn is_sub_order_lca_tax_id(pvtax: &TaxPvtaxView, raw_tid: TaxId) -> bool {
     if raw_tid.get() >= SYNTHETIC_MNEMONIC_TAX_ID_BASE {
         return false;
     }
@@ -401,15 +410,15 @@ impl CladeProjectionCache {
 
 /// Single major-clade entry inside [`ChainTaxonCladeProfile`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct CladeCountEntry {
-    pub anchor: MajorCladeAnchor,
-    pub count: u32,
+pub(super) struct CladeCountEntry {
+    pub(super) anchor: MajorCladeAnchor,
+    pub(super) count: u32,
 }
 
 /// Empirical per-chain major-clade species distribution used for first-principles transgenic and
 /// expression-vector outlier filtering (`RM-130` / `P1-9`).
 #[derive(Clone, Debug, Default)]
-pub struct ChainTaxonCladeProfile {
+pub(super) struct ChainTaxonCladeProfile {
     available: bool,
     total_taxa: u32,
     dominant_clade: Option<MajorCladeAnchor>,
@@ -421,7 +430,7 @@ impl ChainTaxonCladeProfile {
     /// Returns a taxonomy-unavailable profile (scalar synthetic/unidentified guards remain active).
     #[inline]
     #[must_use]
-    pub const fn unavailable() -> Self {
+    pub(super) const fn unavailable() -> Self {
         Self {
             available: false,
             total_taxa: 0,
@@ -434,7 +443,7 @@ impl ChainTaxonCladeProfile {
     /// Builds a [`ChainTaxonCladeProfile`] from a sorted, deduplicated slice of already-admitted
     /// sub-order taxa (`Species` + `Family..=SpeciesSubgroup` LCAs).
     #[must_use]
-    pub fn from_admitted_sorted_taxa(
+    pub(super) fn from_admitted_sorted_taxa(
         pvtax: Option<&TaxPvtaxView>,
         sorted_unique_taxa: &[TaxId],
         cache: &mut CladeProjectionCache,
@@ -445,7 +454,7 @@ impl ChainTaxonCladeProfile {
     /// Builds a [`ChainTaxonCladeProfile`] from a chain's sorted, deduplicated species `TaxId`s
     /// and sorted, deduplicated sub-order LCA `TaxId`s without intermediate heap merges.
     #[must_use]
-    pub fn from_species_and_lca_taxa(
+    pub(super) fn from_species_and_lca_taxa(
         pvtax: Option<&TaxPvtaxView>,
         species_taxa: &[TaxId],
         lca_taxa: &[TaxId],
@@ -515,32 +524,11 @@ impl ChainTaxonCladeProfile {
     /// non-degenerate dominant clade (`n* > 2`).
     #[inline]
     #[must_use]
-    pub const fn has_dominant_depth(&self) -> bool {
+    pub(super) const fn has_dominant_depth(&self) -> bool {
         self.available
             && self.total_taxa >= MIN_CLADE_PROFILE_SPECIES
             && self.dominant_clade_count > MAX_ISOLATED_OUTLIER_CLADE_SPECIES
             && self.dominant_clade.is_some()
-    }
-
-    /// Total distinct non-synthetic, clade-resolved sub-order taxa (`N_c`) in this profile.
-    #[inline]
-    #[must_use]
-    pub const fn total_taxa(&self) -> u32 {
-        self.total_taxa
-    }
-
-    /// Dominant major clade anchor (`k*`) on this chain, if present.
-    #[inline]
-    #[must_use]
-    pub const fn dominant_clade(&self) -> Option<MajorCladeAnchor> {
-        self.dominant_clade
-    }
-
-    /// Distinct taxon count (`n*`) of the dominant major clade on this chain.
-    #[inline]
-    #[must_use]
-    pub const fn dominant_clade_count(&self) -> u32 {
-        self.dominant_clade_count
     }
 
     /// Directional equal-or-descendant subtree mass `n_sub(k)`: sums counts of all
@@ -548,7 +536,7 @@ impl ChainTaxonCladeProfile {
     /// ancestral fallback clades (`Eukaryota`, `Metazoa`) to unrelated foreign phyla.
     #[inline]
     #[must_use]
-    pub fn directional_subtree_count(&self, target: MajorCladeAnchor) -> u32 {
+    pub(super) fn directional_subtree_count(&self, target: MajorCladeAnchor) -> u32 {
         let mut sum = 0u32;
         for entry in &self.clade_counts {
             if target.contains_or_equals(entry.anchor) {
@@ -560,8 +548,9 @@ impl ChainTaxonCladeProfile {
 
     /// Classifies `tax_id` under Layer 1 (synthetic/vector exclusion + single-chain clade-mass
     /// purity) using a shared [`CladeProjectionCache`].
+    #[cfg(test)]
     #[must_use]
-    pub fn classify_with_cache(
+    pub(super) fn classify_with_cache(
         &self,
         pvtax: Option<&TaxPvtaxView>,
         cache: &mut CladeProjectionCache,
@@ -588,7 +577,7 @@ impl ChainTaxonCladeProfile {
     /// Evaluates Layer 1 single-chain clade-mass purity for a pre-resolved [`MajorCladeAnchor`].
     #[inline]
     #[must_use]
-    pub fn classify_anchor_layer1(&self, anchor: MajorCladeAnchor) -> TaxonCladeSupport {
+    pub(super) fn classify_anchor_layer1(&self, anchor: MajorCladeAnchor) -> TaxonCladeSupport {
         if !self.has_dominant_depth() {
             return TaxonCladeSupport::CongruentClade;
         }
@@ -623,7 +612,7 @@ impl ChainTaxonCladeProfile {
     /// [`MajorCladeAnchor`] on a chain that has at least one discordant partner chain.
     #[inline]
     #[must_use]
-    pub fn classify_anchor_layer2(&self, anchor: MajorCladeAnchor) -> TaxonCladeSupport {
+    pub(super) fn classify_anchor_layer2(&self, anchor: MajorCladeAnchor) -> TaxonCladeSupport {
         if !self.has_dominant_depth() {
             return TaxonCladeSupport::CongruentClade;
         }
@@ -648,7 +637,7 @@ impl ChainTaxonCladeProfile {
 /// Precomputed $O(M^2)$ stack-allocated bitmask matrix of phylogenetically discordant chain pairs
 /// (`MAX_PAIRING_CHAINS = 32`, `132 B` total).
 #[derive(Copy, Clone, Debug, Default)]
-pub struct CrossChainDiscordanceMatrix {
+pub(super) struct CrossChainDiscordanceMatrix {
     partners_mask: [u32; MAX_PAIRING_CHAINS],
     any_discordant: bool,
 }
@@ -656,7 +645,7 @@ pub struct CrossChainDiscordanceMatrix {
 impl CrossChainDiscordanceMatrix {
     /// Precomputes discordant partner masks across `profiles` once before species intersection.
     #[must_use]
-    pub fn from_profiles(profiles: &[ChainTaxonCladeProfile]) -> Self {
+    pub(super) fn from_profiles(profiles: &[ChainTaxonCladeProfile]) -> Self {
         let mut partners_mask = [0u32; MAX_PAIRING_CHAINS];
         let mut any_discordant = false;
         let n = profiles.len().min(MAX_PAIRING_CHAINS);
@@ -693,14 +682,14 @@ impl CrossChainDiscordanceMatrix {
     /// Returns `true` iff any pair of chains exhibits phylogenetic discordance.
     #[inline]
     #[must_use]
-    pub const fn any_discordant(&self) -> bool {
+    pub(super) const fn any_discordant(&self) -> bool {
         self.any_discordant
     }
 
     /// Returns the bitmask of chains `b` phylogenetically discordant with chain `chain_idx`.
     #[inline]
     #[must_use]
-    pub const fn partner_mask(&self, chain_idx: usize) -> u32 {
+    pub(super) const fn partner_mask(&self, chain_idx: usize) -> u32 {
         if chain_idx < MAX_PAIRING_CHAINS {
             self.partners_mask[chain_idx]
         } else {

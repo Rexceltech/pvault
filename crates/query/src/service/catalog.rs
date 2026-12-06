@@ -11,18 +11,17 @@ use super::{
     HomologSearchDto, LookupEnrichment, MetadataFilterSpec, MetadataFilterSummaryDto, MpnnModelSet,
     MpnnRuntimeStatus, P3dStructuralSearchHitDto, PrositeScanMode, PrositeSearchDto,
     ResolvedMpnnBundle, SequenceLookupRecordDto, VaultService,
-    federated_explain_filter_metadata_with_mode, federated_export_filtered_cluster_fasta,
-    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_lookup,
-    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
-    federated_resolve_domain_architecture, federated_search_3di_with_resolution_siblings,
-    federated_search_homologs, federated_search_prosite,
+    federated_explain_filter_metadata_with_mode, federated_export_filtered_fasta,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_lookup, federated_materialize_filtered_cluster_page,
+    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
+    federated_search_3di_with_resolution_siblings, federated_search_homologs,
+    federated_search_prosite,
 };
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
 use pvault_core::types::{
     MAX_FEDERATED_VAULTS, PfamTier, ProvenancePreset, VaultGroupSpec, VaultGroupTarget,
-    VaultIdentifier,
 };
 use pvault_storage::backend::VaultStorage;
 use smallvec::SmallVec;
@@ -363,18 +362,6 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         )
     }
 
-    /// Executes a 3Di structural homology search across all unique `.p3d` structure vaults attached to this group.
-    pub fn search_3di_by_query_str(
-        &self,
-        query: &str,
-        min_pct_id_3di: u8,
-        limit: NonZeroU32,
-    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        let params =
-            crate::reader::Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
-        self.search_3di_with_params(query, &params, &MetadataFilterSpec::default())
-    }
-
     /// Executes a 3Di structural homology search with full [`crate::reader::Structural3DiSearchParams`]
     /// and chain-space [`MetadataFilterSpec`] pushdown across all unique `.p3d` vaults in this group.
     pub fn search_3di_with_params(
@@ -510,15 +497,6 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
                 .0);
         }
         federated_materialize_filtered_cluster_page(&self.targets, spec, cluster_page)
-    }
-
-    /// Summary-free single-pass bounded cluster centroid FASTA export across all member vaults in this group.
-    pub fn export_filtered_cluster_fasta(
-        &self,
-        spec: &MetadataFilterSpec,
-        cluster_page: FederatedClusterFilterPageRequest,
-    ) -> anyhow::Result<Vec<u8>> {
-        federated_export_filtered_cluster_fasta(&self.targets, spec, cluster_page)
     }
 
     /// Materializes a paginated sequence record slice across all member vaults in this group.
@@ -1729,28 +1707,6 @@ impl<S: VaultStorage> VaultCatalog<S> {
             }
         }
         out
-    }
-
-    /// Resolves the active default vault or group name from an optional configured [`VaultIdentifier`],
-    /// falling back to the smallest loaded vault by `(total_residues, name)`.
-    #[must_use]
-    pub fn resolve_default_vault_name<V>(
-        vaults: &BTreeMap<String, V>,
-        total_residues: &BTreeMap<String, u64>,
-        groups: &[(String, Vec<String>)],
-        configured: Option<&VaultIdentifier>,
-    ) -> Option<String> {
-        if let Some(id) = configured {
-            if let Some(canon) = Self::resolve_concrete_key_in_map(vaults, id.as_str()) {
-                return Some(canon.to_owned());
-            }
-            if let Some((grp_name, members)) = groups.iter().find(|(n, _)| n == id.as_str())
-                && !members.is_empty()
-            {
-                return Some(grp_name.clone());
-            }
-        }
-        Self::smallest_vault_by_residues(vaults, total_residues)
     }
 
     /// Resolves `name` (`None` / `"default"` -> `default_vault`, concrete `.pvault` name/stem,

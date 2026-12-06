@@ -8,7 +8,7 @@ use pvault_core::types::{Residue, SeqId};
 /// Explicit `u32` headers are preserved **iff** every chain header parses as a valid `u32` and all
 /// parsed IDs are mutually distinct; otherwise **all** chains map deterministically to `101 + idx`.
 #[must_use]
-pub fn resolve_disjoint_colabfold_query_ids(parsed_chains: &[ParsedFastaChain]) -> Vec<u32> {
+pub(super) fn resolve_disjoint_colabfold_query_ids(parsed_chains: &[ParsedFastaChain]) -> Vec<u32> {
     resolve_disjoint_header_tokens(
         parsed_chains.iter().map(|c| c.header.as_str()),
         parsed_chains.len(),

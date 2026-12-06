@@ -608,6 +608,27 @@ enum P3dChainToSeqRepr {
     },
 }
 
+impl P3dChainToSeqRepr {
+    #[inline]
+    const fn len(&self) -> usize {
+        match self {
+            Self::Owned(b) => b.len(),
+            Self::Mmap { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Owned(b) => b,
+            Self::Mmap { mmap, offset, len } => {
+                let end = offset.saturating_add(len.saturating_mul(4));
+                bytemuck::cast_slice(&mmap[*offset..end])
+            }
+        }
+    }
+}
+
 impl P3dChainToSeqMap {
     /// Wraps an owned `Box<[u32]>` reverse map (`u32::MAX` for unmapped chains).
     #[inline]
@@ -632,10 +653,7 @@ impl P3dChainToSeqMap {
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        match &self.inner {
-            P3dChainToSeqRepr::Owned(b) => b.len(),
-            P3dChainToSeqRepr::Mmap { len, .. } => *len,
-        }
+        self.inner.len()
     }
 
     /// Returns `true` if the reverse map is empty.
@@ -649,13 +667,7 @@ impl P3dChainToSeqMap {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u32] {
-        match &self.inner {
-            P3dChainToSeqRepr::Owned(b) => b,
-            P3dChainToSeqRepr::Mmap { mmap, offset, len } => {
-                let end = offset.saturating_add(len.saturating_mul(4));
-                bytemuck::cast_slice(&mmap[*offset..end])
-            }
-        }
+        self.inner.as_slice()
     }
 
     /// Resolves `chain_id` to its primary `.pvault` [`SeqId`] in $O(1)$ (`~2 ns`) via direct L1/mmap array read,
@@ -718,10 +730,7 @@ impl P3dSeqToChainOffsets {
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        match &self.inner {
-            P3dChainToSeqRepr::Owned(b) => b.len(),
-            P3dChainToSeqRepr::Mmap { len, .. } => *len,
-        }
+        self.inner.len()
     }
 
     #[inline]
@@ -733,13 +742,7 @@ impl P3dSeqToChainOffsets {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u32] {
-        match &self.inner {
-            P3dChainToSeqRepr::Owned(b) => b,
-            P3dChainToSeqRepr::Mmap { mmap, offset, len } => {
-                let end = offset.saturating_add(len.saturating_mul(4));
-                bytemuck::cast_slice(&mmap[*offset..end])
-            }
-        }
+        self.inner.as_slice()
     }
 }
 
@@ -2074,9 +2077,10 @@ impl P3dJoinIndex {
     }
 
     /// Returns the slice-local [`RawSlice3dSummary`] for entry `entry_idx` in $O(1)$ (`DomainSlice` v9+ sidecars only).
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn slice_summary_at(&self, entry_idx: usize) -> Option<RawSlice3dSummary> {
+    pub(crate) fn slice_summary_at(&self, entry_idx: usize) -> Option<RawSlice3dSummary> {
         self.slice_summaries.as_ref().and_then(|s| s.get(entry_idx))
     }
 

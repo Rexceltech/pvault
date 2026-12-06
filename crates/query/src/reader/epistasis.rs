@@ -11,18 +11,17 @@ use crate::reader::conservation::{
 use core::ops::ControlFlow;
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, DeltaOpVisitor, MemberFrameView,
-    accumulate_record_column_counts_with_lut, decode_record_to_centroid_columns_with_lut_into,
-    drive_rans_delta_visitor,
+    decode_record_to_centroid_columns_with_lut_into, drive_rans_delta_visitor,
 };
 use pvault_core::blosum::decode_sub_rank;
 pub use pvault_core::epistasis::*;
 use pvault_core::types::{CentroidCol0, ClusterId, ClusterMemberRole, Residue, SeqId, SubRank};
 use pvault_storage::backend::VaultStorage;
-use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 /// Extension methods for [`HoistedClusterEpistasisTable`] requiring [`CladeConservationProfile`].
-pub trait HoistedTableCladeExt {
+#[cfg(test)]
+pub(crate) trait HoistedTableCladeExt {
     /// Recomputes `self.epistasis_report` directly from the hoisted bitmask table with zero `.pvpack` I/O.
     fn recompute_epistasis_report(
         &mut self,
@@ -32,6 +31,7 @@ pub trait HoistedTableCladeExt {
     );
 }
 
+#[cfg(test)]
 impl HoistedTableCladeExt for HoistedClusterEpistasisTable {
     fn recompute_epistasis_report(
         &mut self,
@@ -148,30 +148,11 @@ pub trait VaultEpistasisExt<S: VaultStorage> {
         epistasis_report: Option<ColumnEpistasisReport>,
     ) -> anyhow::Result<HoistedClusterEpistasisTable>;
 
-    /// Builds a cache-resident [`HoistedClusterEpistasisTable`] using custom `(max_active_cols, top_k)`
-    /// APC coupling bounds in a single pass without redundant `(32, 16)` report computation.
-    fn build_hoisted_epistasis_table_with_dims(
-        &self,
-        cluster_id: ClusterId,
-        clade_profile: &CladeConservationProfile,
-        filtered_seqs: Option<&RoaringBitmap>,
-        max_active_cols: usize,
-        top_k: usize,
-    ) -> anyhow::Result<HoistedClusterEpistasisTable>;
-
     /// Builds a cache-resident [`HoistedClusterEpistasisTable`] using explicit [`HoistedTableBuildSpec`]
     /// (allowing `VaultService` to defer APC MI until 3D contact gating resolves under `INV-PERF-APC-1`).
     fn build_hoisted_epistasis_table_with_spec(
         &self,
         spec: HoistedTableBuildSpec<'_>,
-    ) -> anyhow::Result<HoistedClusterEpistasisTable>;
-
-    /// Builds a cache-resident [`HoistedClusterEpistasisTable`] with an explicit [`PottsColumnScope`]
-    /// for domain-scoped `DualWoodbury` Potts inference (`INV-POTTS-OCC50-SCOPE-4`).
-    fn build_hoisted_epistasis_table_with_potts_scope(
-        &self,
-        spec: HoistedTableBuildSpec<'_>,
-        potts_scope: PottsColumnScope,
     ) -> anyhow::Result<HoistedClusterEpistasisTable>;
 
     /// Builds a cache-resident [`HoistedClusterEpistasisTable`] with an explicit [`PottsColumnScope`]
@@ -243,22 +224,21 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             bytes::Bytes::new()
         };
 
-        let ctx = SinglePassEpistasisCtx {
+        let ctx = super::conservation::ClusterColumnFoldCtx {
             view: &view,
             cluster_id,
             meta: &meta,
             profile: &profile,
-            matched_ids: &matched_ids,
             block_bytes: &block_bytes,
             tables: &view.header().global_rans_cdfs,
             luts: self.decode_luts(),
         };
-        let SinglePassEpistasisFold {
+        let super::conservation::ClusterColumnFoldResult {
             match_diff,
             mut col_counts,
             sampled_cols,
             sampled_valid,
-        } = ctx.fold_counts_and_sampled_columns();
+        } = ctx.fold_counts_and_strided_sample(&matched_ids, MAX_EPISTASIS_SAMPLED_ROWS);
 
         let (columns, _) = finalize_column_stats_from_counts(
             &profile.residues,
@@ -330,26 +310,6 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         })
     }
 
-    fn build_hoisted_epistasis_table_with_dims(
-        &self,
-        cluster_id: ClusterId,
-        clade_profile: &CladeConservationProfile,
-        filtered_seqs: Option<&RoaringBitmap>,
-        max_active_cols: usize,
-        top_k: usize,
-    ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        self.build_hoisted_epistasis_table_with_spec(HoistedTableBuildSpec {
-            cluster_id,
-            clade_profile,
-            filtered_seqs,
-            pinned_seq_id: None,
-            epistasis_report: None,
-            max_active_cols,
-            top_k,
-            apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
-        })
-    }
-
     fn build_hoisted_epistasis_table_with_spec(
         &self,
         spec: HoistedTableBuildSpec<'_>,
@@ -358,19 +318,6 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             self,
             spec,
             PottsColumnScope::FullOccupancyFiltered,
-            pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
-        )
-    }
-
-    fn build_hoisted_epistasis_table_with_potts_scope(
-        &self,
-        spec: HoistedTableBuildSpec<'_>,
-        potts_scope: PottsColumnScope,
-    ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        build_hoisted_epistasis_table_inner(
-            self,
-            spec,
-            potts_scope,
             pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
         )
     }
@@ -1035,170 +982,6 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
         total_eligible_members,
         centroid_included,
         block_bytes,
-    }
-}
-
-struct SinglePassEpistasisCtx<'a> {
-    view: &'a pvault_storage::format::PinnedIndexView<'a>,
-    cluster_id: ClusterId,
-    meta: &'a pvault_core::types::RawClusterMeta,
-    profile: &'a pvault_storage::reader::CentroidProfile,
-    matched_ids: &'a [u32],
-    block_bytes: &'a [u8],
-    tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
-    luts: &'a pvault_codec::tables::StaticDecodeLutTables,
-}
-
-struct SinglePassEpistasisFold {
-    match_diff: Vec<i32>,
-    col_counts: Vec<[u32; Residue::COUNT]>,
-    sampled_cols: Vec<u8>,
-    sampled_valid: Vec<u8>,
-}
-
-impl SinglePassEpistasisCtx<'_> {
-    fn fold_counts_and_sampled_columns(&self) -> SinglePassEpistasisFold {
-        let c_len = self.profile.residues.len();
-        let total = self.matched_ids.len();
-        let n_sampled = total.min(MAX_EPISTASIS_SAMPLED_ROWS);
-        let mut sampled_cols = vec![CENTROID_GAP_BYTE; n_sampled * c_len];
-        let mut sampled_valid = vec![0u8; n_sampled];
-        let min_grain = pvault_storage::config::PvaultResourceConfig::global()
-            .query
-            .rayon_grain_for_centroid_len(c_len);
-        let chunk_stride = (total / n_sampled.max(1)).max(1);
-        let slot_grain = (min_grain / chunk_stride).max(1);
-
-        let (match_diff, col_counts) = (0..n_sampled)
-            .into_par_iter()
-            .zip(sampled_cols.par_chunks_mut(c_len))
-            .zip(sampled_valid.par_iter_mut())
-            .with_min_len(slot_grain)
-            .fold(
-                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
-                |(mut diff, mut counts), ((slot_idx, row_cols), valid_slot)| {
-                    let start_idx = strided_sample_index(slot_idx, total, n_sampled);
-                    let end_idx = if slot_idx + 1 < n_sampled {
-                        strided_sample_index(slot_idx + 1, total, n_sampled)
-                    } else {
-                        total
-                    };
-                    *valid_slot = u8::from(self.decode_sampled_member(
-                        self.matched_ids[start_idx],
-                        row_cols,
-                        &mut counts,
-                    ));
-                    for &raw_id in &self.matched_ids[start_idx + 1..end_idx] {
-                        self.accumulate_unsampled_member(raw_id, &mut diff, &mut counts);
-                    }
-                    (diff, counts)
-                },
-            )
-            .reduce(
-                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
-                |(mut diff_a, mut counts_a), (diff_b, counts_b)| {
-                    diff_a.iter_mut().zip(&diff_b).for_each(|(a, b)| *a += *b);
-                    for (ca, cb) in counts_a.iter_mut().zip(&counts_b) {
-                        ca.iter_mut().zip(cb).for_each(|(x, y)| *x += *y);
-                    }
-                    (diff_a, counts_a)
-                },
-            );
-
-        SinglePassEpistasisFold {
-            match_diff,
-            col_counts,
-            sampled_cols,
-            sampled_valid,
-        }
-    }
-
-    fn decode_sampled_member(
-        &self,
-        raw_id: u32,
-        row_cols: &mut [u8],
-        counts: &mut [[u32; Residue::COUNT]],
-    ) -> bool {
-        let Some((entry, role)) = SeqId::new(raw_id).and_then(|seq_id| {
-            self.view
-                .resolve_cluster_member(self.cluster_id, self.meta, seq_id)
-        }) else {
-            return false;
-        };
-        match role {
-            ClusterMemberRole::Centroid => {
-                row_cols.copy_from_slice(pvault_core::simd::residue_slice_as_u8(
-                    &self.profile.residues,
-                ));
-                for (col_cnt, &res) in counts.iter_mut().zip(self.profile.residues.iter()) {
-                    col_cnt[res.as_usize()] += 1;
-                }
-                true
-            }
-            ClusterMemberRole::DeltaRecord { .. } => {
-                let Some(rec) = role.slice_from_block(self.block_bytes) else {
-                    return false;
-                };
-                let ctx = DeltaDecodeContext {
-                    tables: self.tables,
-                    luts: self.luts,
-                    centroid: &self.profile.residues,
-                    col_entropy_bins: &self.profile.entropy_bins,
-                    pct_id_to_centroid: entry.pct_id_to_centroid,
-                };
-                if decode_record_to_centroid_columns_with_lut_into(&ctx, rec, row_cols).is_err() {
-                    return false;
-                }
-                for (col_cnt, &byte) in counts.iter_mut().zip(row_cols.iter()) {
-                    let aa_idx = usize::from(byte);
-                    if aa_idx < Residue::COUNT {
-                        col_cnt[aa_idx] += 1;
-                    }
-                }
-                true
-            }
-        }
-    }
-
-    fn accumulate_unsampled_member(
-        &self,
-        raw_id: u32,
-        diff: &mut [i32],
-        counts: &mut [[u32; Residue::COUNT]],
-    ) {
-        let Some((entry, role)) = SeqId::new(raw_id).and_then(|seq_id| {
-            self.view
-                .resolve_cluster_member(self.cluster_id, self.meta, seq_id)
-        }) else {
-            return;
-        };
-        match role {
-            ClusterMemberRole::Centroid => {
-                diff[0] += 1;
-                diff[self.profile.residues.len()] -= 1;
-            }
-            ClusterMemberRole::DeltaRecord { .. } => {
-                if let Some(rec) = role.slice_from_block(self.block_bytes) {
-                    let ctx = DeltaDecodeContext {
-                        tables: self.tables,
-                        luts: self.luts,
-                        centroid: &self.profile.residues,
-                        col_entropy_bins: &self.profile.entropy_bins,
-                        pct_id_to_centroid: entry.pct_id_to_centroid,
-                    };
-                    let _ = accumulate_record_column_counts_with_lut(&ctx, rec, diff, counts);
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-const fn strided_sample_index(slot_idx: usize, total: usize, n_sampled: usize) -> usize {
-    if total <= MAX_EPISTASIS_SAMPLED_ROWS {
-        slot_idx
-    } else {
-        (slot_idx * total) / n_sampled
     }
 }
 

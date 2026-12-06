@@ -18,6 +18,6 @@ pub use prosite::{
 };
 pub use reader::{
     StructureVaultSearchExt, VaultConservationExt, VaultEpistasisExt, VaultExportExt,
-    VaultLookupExt, VaultQueryExt, VaultSearchExt, VaultTreeExt, VaultViewportExt,
+    VaultLookupExt, VaultSearchExt, VaultTreeExt, VaultViewportExt,
 };
 pub use service::{ColabFoldSynthesisOptions, ResolvedVaultTargets, VaultService};

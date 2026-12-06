@@ -1,11 +1,10 @@
 //! Canonical DTOs and Domain Filter Specifications (`pvault_query::service::dto`).
 
+pub(crate) use crate::dsl::MetadataFilterReport;
 pub use crate::dsl::{
     ConformationFilter, FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto,
-    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto,
-    TerminiFlagsDto,
+    MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto, TerminiFlagsDto,
 };
-use crate::reader::ClusterSelector;
 pub use pvault_3d::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DistanceConstraintSpec, HseSapInput, MAX_3D_CONSTELLATION_CANDIDATES,
@@ -33,70 +32,6 @@ use serde::{Deserialize, Serialize};
 
 /// Hard upper bound on residue contact pairs evaluated per `measure_3d_geometry` call.
 pub const MAX_CONTACT_PAIRS: usize = 64;
-
-/// Validated inclusive sequence-length window `[min..=max]` (`min <= max`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LengthWindow {
-    min: u16,
-    max: u16,
-}
-
-impl LengthWindow {
-    /// Constructs a validated `LengthWindow` if and only if `min <= max`.
-    #[inline]
-    #[must_use]
-    pub const fn new(min: u16, max: u16) -> Option<Self> {
-        if min <= max {
-            Some(Self { min, max })
-        } else {
-            None
-        }
-    }
-
-    /// Constructs a `LengthWindow` from optional inclusive `min_len` / `max_len` bounds.
-    /// Returns `None` inside `Err` if `min > max`, or `Ok(None)` if both bounds are omitted.
-    pub fn from_optional_bounds(
-        min_len: Option<u16>,
-        max_len: Option<u16>,
-    ) -> anyhow::Result<Option<Self>> {
-        match (min_len, max_len) {
-            (None, None) => Ok(None),
-            (lo, hi) => {
-                let min = lo.unwrap_or(0);
-                let max = hi.unwrap_or(u16::MAX);
-                let win = Self::new(min, max).ok_or_else(|| {
-                    anyhow::anyhow!("Invalid length window: min_len ({min}) > max_len ({max})")
-                })?;
-                Ok(Some(win))
-            }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn min(self) -> u16 {
-        self.min
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn max(self) -> u16 {
-        self.max
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn contains(self, seq_len: u16) -> bool {
-        seq_len >= self.min && seq_len <= self.max
-    }
-}
-
-/// Closed sum type selecting either a vault-wide overview or a specific cluster inspection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InspectSelector<'a> {
-    VaultOverview,
-    Cluster(ClusterSelector<'a>),
-}
 
 /// Section breakdown entry inside [`VaultOverviewDto`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -616,33 +551,4 @@ pub struct ConstructRescueReportDto {
     pub serp_patches: Vec<SerpPatchDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescue_note: Option<String>,
-}
-
-impl ConstructRescueReportDto {
-    /// Returns `true` iff all wire-serialized rescue fields are empty so `"construct_rescue": {}`
-    /// can never appear on the MCP wire (`INV-W5A-MCP-WIRE-3`).
-    #[inline]
-    #[must_use]
-    pub fn is_wire_empty(&self) -> bool {
-        self.pross_rescue_mutations.is_empty()
-            && self.serp_patches.is_empty()
-            && self
-                .rescue_note
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-    }
-
-    /// Normalizes blank/whitespace-only `rescue_note` to `None` and returns whether all wire
-    /// rescue fields are now empty (`INV-W5A-MCP-WIRE-3`).
-    #[inline]
-    pub fn normalize_and_is_wire_empty(&mut self) -> bool {
-        if self
-            .rescue_note
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            self.rescue_note = None;
-        }
-        self.is_wire_empty()
-    }
 }

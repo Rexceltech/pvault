@@ -47,14 +47,6 @@ pub const MAX_EXPR_DEPTH: usize = 32;
 /// Maximum total AST nodes/elements (`256`), including `IN (...)` set items.
 pub const MAX_EXPR_NODES: usize = 256;
 
-/// Hard candidate ceiling (`67,108,864` sequences) before evaluating unanchored Tier-3A
-/// exact-member `.pvpack` scans (motifs, exact continuous-float boundary bins, and exact tie-bands).
-pub const MAX_EXACT_SCAN_CANDIDATES: u64 = 67_108_864;
-
-/// Hard candidate ceiling (`2,097,152` non-centroid Range A sequences) before evaluating Tier-3A
-/// exact-member `.pvpack` delta decompression scans.
-pub const MAX_EXACT_DELTA_CANDIDATES: u64 = 2_097_152;
-
 /// Default interactive page size for `filter` queries (`50` records).
 pub const DEFAULT_FILTER_PAGE_LIMIT: u16 = 50;
 
@@ -62,7 +54,7 @@ pub const DEFAULT_FILTER_PAGE_LIMIT: u16 = 50;
 pub const MAX_FILTER_PAGE_LIMIT: u16 = 500;
 
 /// Maximum rows streamed by HTTP REST `.FASTA` / `.TSV` export (`5,000` records).
-pub const MAX_EXPORT_ROWS: usize = 5_000;
+pub const MAX_EXPORT_ROWS: u16 = 5_000;
 
 /// Maximum `offset + limit` window (`50,000` records) allowed when sorting a filter result set
 /// by a non-ordinal key (`FilterSortOrder != SeqIdAsc | SeqIdDesc`).

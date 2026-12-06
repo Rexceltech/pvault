@@ -419,9 +419,12 @@ fn test_materialize_filtered_cluster_page_range_a_and_range_b_singletons() -> an
 
 #[test]
 fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Result<()> {
-    use crate::dsl::{FilterExpr, MAX_EXACT_DELTA_CANDIDATES, MAX_EXACT_SCAN_CANDIDATES};
+    use crate::dsl::FilterExpr;
     use crate::prosite::PrositePattern;
     use pvault_core::biophysics::eval_u16_range_mask64;
+    use pvault_storage::config::{
+        DEFAULT_MAX_EXACT_DELTA_CANDIDATES, DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+    };
 
     // 1. Verify 64-wide u16 range mask helper across full 64-element and tail slices
     let lens: Vec<u16> = (50..130).collect();
@@ -452,13 +455,13 @@ fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Resul
     let service = VaultService::new(reader);
     let pat = PrositePattern::compile("N-x-[ST]")?;
     crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
-        MAX_EXACT_DELTA_CANDIDATES,
-        MAX_EXACT_DELTA_CANDIDATES,
+        DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
+        DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
     )
     .expect("exact delta boundary must be accepted");
     let err_delta = crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
-        MAX_EXACT_DELTA_CANDIDATES + 1,
-        MAX_EXACT_DELTA_CANDIDATES + 1,
+        DEFAULT_MAX_EXACT_DELTA_CANDIDATES + 1,
+        DEFAULT_MAX_EXACT_DELTA_CANDIDATES + 1,
     )
     .expect_err("oversized delta candidate set must fail fast");
     let msg_delta = err_delta.to_string();
@@ -468,12 +471,12 @@ fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Resul
         "unexpected error message: {msg_delta}"
     );
     crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
-        MAX_EXACT_SCAN_CANDIDATES,
+        DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
         0,
     )
-    .expect("up to MAX_EXACT_SCAN_CANDIDATES centroid/singleton candidates must be accepted when delta_cands == 0");
+    .expect("up to DEFAULT_MAX_EXACT_SCAN_CANDIDATES centroid/singleton candidates must be accepted when delta_cands == 0");
     let err_total = crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
-        MAX_EXACT_SCAN_CANDIDATES + 1,
+        DEFAULT_MAX_EXACT_SCAN_CANDIDATES + 1,
         0,
     )
     .expect_err("oversized total candidate set must fail fast");

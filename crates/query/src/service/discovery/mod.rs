@@ -6,18 +6,19 @@ pub(crate) mod federated_filter;
 
 pub use federated::{
     CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_3di_with_params,
-    federated_search_3di_with_resolution_siblings, federated_search_homologs,
-    federated_search_prosite,
+    federated_search_3di_with_params, federated_search_3di_with_resolution_siblings,
+    federated_search_homologs, federated_search_prosite,
 };
+#[cfg(test)]
+pub(crate) use federated_filter::federated_export_filtered_cluster_fasta;
 pub use federated_filter::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, encode_cluster_centroid_fasta,
     federated_evaluate_vault_bitmaps_with_summary, federated_explain_filter_metadata,
-    federated_explain_filter_metadata_with_mode, federated_export_filtered_cluster_fasta,
-    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_materialize_cluster_page_from_bitmaps,
-    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
-    federated_materialize_seq_page_from_bitmaps, validate_cluster_sort_window,
+    federated_explain_filter_metadata_with_mode, federated_export_filtered_fasta,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_materialize_cluster_page_from_bitmaps, federated_materialize_filtered_cluster_page,
+    federated_materialize_filtered_seq_page, federated_materialize_seq_page_from_bitmaps,
+    validate_cluster_sort_window,
 };
 
 use crate::dsl::FilterPageRequest;
@@ -30,8 +31,7 @@ use crate::reader::{
     PrecomputedPrimarySearchHits, PrositeScanMode, ProteinDomainArchitecture,
     Query3dEvidenceSource, StructuralMsaAugConfig, StructuralMsaAugInput, TreeAlgorithm,
     TreeBuildQuery, TreeLeafLimit, TreeNodeId, VaultConservationExt, VaultEpistasisExt,
-    VaultLookupExt, VaultSearchExt, VaultTreeExt, build_pooled_epistasis_table_with_env_and_3di,
-    stage_pooled_sequence_msa_with_env_vaults,
+    VaultLookupExt, VaultSearchExt, VaultTreeExt, stage_pooled_sequence_msa_with_env_vaults,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, LookupEnrichment, MetadataFilterSpec,
@@ -208,16 +208,6 @@ impl PrecomputedCluster3d {
             dssp_cache: std::sync::OnceLock::new(),
             disorder_contacts_cache: std::sync::OnceLock::new(),
         }
-    }
-
-    /// Resets lazily memoized derived caches (`dssp`, `disorder_contacts`).
-    ///
-    /// Production [`PrecomputedCluster3d`] instances are immutable after construction; call this
-    /// only in test builders that mutate `atoms0`, `rep_residues`, or `resolved_3d` after querying.
-    #[inline]
-    pub fn invalidate_derived_caches(&mut self) {
-        self.dssp_cache = std::sync::OnceLock::new();
-        self.disorder_contacts_cache = std::sync::OnceLock::new();
     }
 
     /// Returns the lazily computed, thread-safe Kabsch–Sander (1983) DSSP assignment for this
@@ -904,7 +894,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         let matched_cluster_count = hits.len();
-        let cap = (cluster_limit.get() as usize).min(crate::dsl::MAX_EXPORT_ROWS);
+        let cap = (cluster_limit.get() as usize).min(usize::from(crate::dsl::MAX_EXPORT_ROWS));
 
         let clusters: Vec<HomologClusterHitDto> = hits
             .into_iter()
@@ -1239,74 +1229,6 @@ impl<S: VaultStorage> VaultService<S> {
         }
         hoisted.ensure_apc_background_computed();
         hoisted.epistasis_report.top_couplings.truncate(top_k);
-    }
-
-    /// Builds a direct zero-`.a3m` pooled epistasis table anchored on an arbitrary query/wild-type
-    /// sequence (`anchor_residues`), gated by `universe_mask` / `filtered_seqs` and annotated with
-    /// sequence-aligned `.p3d` $C_\alpha$ 3D contacts when available.
-    pub fn build_pooled_epistasis_for_anchor_with_3d(
-        &self,
-        anchor_residues: &[Residue],
-        primary_cluster_id: Option<ClusterId>,
-        filtered_seqs: Option<&RoaringBitmap>,
-        max_active_cols: usize,
-        top_k: usize,
-    ) -> anyhow::Result<Option<crate::reader::PooledEpistasisResult>> {
-        let scoped_filter: Option<RoaringBitmap> = match (filtered_seqs, self.universe_mask()) {
-            (Some(f), Some(u)) => Some(f & u),
-            (Some(f), None) => Some(f.clone()),
-            (None, Some(u)) => Some(u.clone()),
-            (None, None) => None,
-        };
-        let candidate_top_k = if self.structure_vault.is_some() {
-            top_k.saturating_mul(8).max(64)
-        } else {
-            top_k
-        };
-        let pool_params = PooledEpistasisParams {
-            primary_cluster_id,
-            filtered_seqs: scoped_filter.as_ref(),
-            max_active_cols,
-            top_k: candidate_top_k,
-            apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
-            ..PooledEpistasisParams::default()
-        };
-        let env_refs: Vec<&crate::reader::VaultReader<S>> =
-            self.env_vaults.iter().map(std::sync::Arc::as_ref).collect();
-        let struct_aug = self
-            .structure_vault
-            .as_deref()
-            .map(|p3d| StructuralMsaAugInput {
-                p3d,
-                query_3d: Query3dEvidenceSource::LazyResolveFromP3d,
-                config: StructuralMsaAugConfig::default(),
-            });
-        let Some(mut pooled) = build_pooled_epistasis_table_with_env_and_3di(
-            &self.reader,
-            &env_refs,
-            anchor_residues,
-            &pool_params,
-            struct_aug.as_ref(),
-        )?
-        else {
-            return Ok(None);
-        };
-        let ca_coords = pooled.resolved_3d_ca_coords.clone().or_else(|| {
-            self.structure_vault
-                .as_deref()
-                .and_then(|p3d| resolve_aligned_ca_coords_from_p3d(p3d, anchor_residues))
-        });
-        if let Some(ca_coords) = ca_coords {
-            Self::annotate_coupling_3d_distances(&mut pooled.hoisted.epistasis_report, &ca_coords);
-            Self::apply_3d_contact_gating_or_fallback(&mut pooled.hoisted, &ca_coords);
-        }
-        pooled.hoisted.ensure_apc_background_computed();
-        pooled
-            .hoisted
-            .epistasis_report
-            .top_couplings
-            .truncate(top_k);
-        Ok(Some(pooled))
     }
 
     pub fn apply_3d_contact_gating_or_fallback(

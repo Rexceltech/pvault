@@ -280,31 +280,29 @@ pub(crate) fn cmp_defect_priority(
     a: &InternalConservationDefect,
     b: &InternalConservationDefect,
 ) -> std::cmp::Ordering {
-    let a_h = if a.shannon_entropy_bits.is_finite() {
-        a.shannon_entropy_bits
-    } else {
-        f32::INFINITY
-    };
-    let b_h = if b.shannon_entropy_bits.is_finite() {
-        b.shannon_entropy_bits
-    } else {
-        f32::INFINITY
-    };
-    a.severity_tier
-        .cmp(&b.severity_tier)
-        .then_with(|| a_h.total_cmp(&b_h))
-        .then_with(|| (!a.in_cofactor_contact).cmp(&(!b.in_cofactor_contact)))
-        .then_with(|| {
-            a.query_pos_1based
-                .map_or(u16::MAX, ConstructPos1::get)
-                .cmp(&b.query_pos_1based.map_or(u16::MAX, ConstructPos1::get))
-        })
-        .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
-        .then_with(|| {
-            a.domain_cluster_id
-                .map(ClusterId::get)
-                .cmp(&b.domain_cluster_id.map(ClusterId::get))
-        })
+    pvault_core::epistasis::cmp_violation_priority_key(
+        (
+            a.severity_tier,
+            a.shannon_entropy_bits,
+            a.in_cofactor_contact,
+        ),
+        (
+            b.severity_tier,
+            b.shannon_entropy_bits,
+            b.in_cofactor_contact,
+        ),
+    )
+    .then_with(|| {
+        a.query_pos_1based
+            .map_or(u16::MAX, ConstructPos1::get)
+            .cmp(&b.query_pos_1based.map_or(u16::MAX, ConstructPos1::get))
+    })
+    .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
+    .then_with(|| {
+        a.domain_cluster_id
+            .map(ClusterId::get)
+            .cmp(&b.domain_cluster_id.map(ClusterId::get))
+    })
 }
 
 pub(super) fn sort_defects_by_priority(defects: &mut [InternalConservationDefect]) {

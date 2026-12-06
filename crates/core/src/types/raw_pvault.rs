@@ -1153,18 +1153,6 @@ pub struct RawBiophysColumnDesc {
 const _: () = assert!(core::mem::size_of::<RawBiophysColumnDesc>() == 16);
 const _: () = assert!(core::mem::align_of::<RawBiophysColumnDesc>() == 8);
 
-/// Deterministic compile-time 64-bit FNV-1a hash helper for Section 6 predictor provenance stamping.
-const fn fnv1a_64_const(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    hash
-}
-
 /// Canonical version-descriptor string enumerating all active Section 6 (`SoaBiophysIndex`)
 /// biophysical predictor algorithms and overflow schema (`INV-SECTION6-BIOPHYS-PROVENANCE-1`).
 ///
@@ -1178,7 +1166,7 @@ pub const CURRENT_BIOPHYS_ALGO_SPEC: &str = "Hessa2007-v1|Marcoil64MrfHmm-v1|Seg
 /// [`RawSoaBiophysHeader::biophys_algo_fingerprint`] and verified fail-closed on vault open
 /// (`INV-SECTION6-BIOPHYS-PROVENANCE-1`).
 pub const CURRENT_BIOPHYS_ALGO_FINGERPRINT: u64 =
-    fnv1a_64_const(CURRENT_BIOPHYS_ALGO_SPEC.as_bytes());
+    crate::hash::Fnv1a64::hash_bytes(CURRENT_BIOPHYS_ALGO_SPEC.as_bytes());
 
 const _: () = assert!(CURRENT_BIOPHYS_ALGO_FINGERPRINT != 0);
 

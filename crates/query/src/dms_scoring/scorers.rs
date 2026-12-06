@@ -11,7 +11,7 @@ use pvault_core::types::Residue;
 use std::io::Write;
 
 /// Streaming window size for parallel forced-parent indel scoring.
-const INDEL_STREAM_WINDOW_SIZE: usize = 4_096;
+pub const INDEL_STREAM_WINDOW_SIZE: usize = 4_096;
 
 /// Parses a single RFC-4180 CSV line supporting quoted commas and escaped double quotes (`""`).
 #[must_use]
@@ -56,56 +56,105 @@ pub fn seq_str_to_residues(seq: &str) -> Vec<Residue> {
         .collect()
 }
 
-/// Parses a `:`-delimited substitution spec (e.g. `"A10V:K20E"`) against `wt`, returning
-/// `(0-based substitutions, BLOSUM62 Δscore)`. Tolerates WT character mismatch softly only when
-/// `strict_wt == false`, while always verifying bounds.
-#[must_use]
-pub fn parse_mutant_spec(spec: &str, wt: &[Residue]) -> Option<(Vec<(usize, Residue)>, f64)> {
+/// Closed 2-variant wild-type verification policy for [`parse_mutant_spec_with_policy`]
+/// (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MutantSpecWtPolicy {
+    /// Rejects any substitution whose expected wild-type residue disagrees with `wt[pos0]`.
+    Strict = 1,
+    /// Softly tolerates WT character mismatch while still enforcing coordinate bounds.
+    SoftTolerate = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MutantSpecWtPolicy>>() == 1);
+
+/// Closed 2-variant error categorizing invalid mutant specifications without fabricating scores
+/// (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MutantSpecError {
+    Malformed = 1,
+    WtMismatch = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MutantSpecError>>() == 1);
+
+/// Parses a `:`-delimited substitution spec (e.g. `"A10V:K20E"`) against `wt` under explicit
+/// [`MutantSpecWtPolicy`], returning `(0-based substitutions, BLOSUM62 Δscore)` or a typed
+/// [`MutantSpecError`].
+pub fn parse_mutant_spec_with_policy(
+    spec: &str,
+    wt: &[Residue],
+    policy: MutantSpecWtPolicy,
+) -> Result<(Vec<(usize, Residue)>, f64), MutantSpecError> {
     let mut muts = Vec::new();
     let mut blosum_delta = 0.0f64;
     for tok in spec.trim().split(':') {
         let t = tok.trim();
         let bytes = t.as_bytes();
         if bytes.len() < 3 {
-            return None;
+            return Err(MutantSpecError::Malformed);
         }
         let wt_char = bytes[0].to_ascii_uppercase();
         let mut_char = bytes[bytes.len() - 1].to_ascii_uppercase();
         let pos_1based: usize = std::str::from_utf8(&bytes[1..bytes.len() - 1])
-            .ok()?
-            .parse()
-            .ok()?;
-        let pos_0 = pos_1based.checked_sub(1)?;
-        let expected_wt = Residue::from_ascii(wt_char)?;
-        let mut_res = Residue::from_ascii(mut_char)?;
-        let actual_wt = *wt.get(pos_0)?;
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or(MutantSpecError::Malformed)?;
+        let pos_0 = pos_1based
+            .checked_sub(1)
+            .ok_or(MutantSpecError::Malformed)?;
+        let expected_wt = Residue::from_ascii(wt_char).ok_or(MutantSpecError::Malformed)?;
+        let mut_res = Residue::from_ascii(mut_char).ok_or(MutantSpecError::Malformed)?;
+        let actual_wt = *wt.get(pos_0).ok_or(MutantSpecError::WtMismatch)?;
         let ref_aa = if actual_wt == expected_wt {
             actual_wt
         } else {
-            expected_wt
+            match policy {
+                MutantSpecWtPolicy::Strict => return Err(MutantSpecError::WtMismatch),
+                MutantSpecWtPolicy::SoftTolerate => expected_wt,
+            }
         };
         let b_mut = BLOSUM62_SCORES[ref_aa.as_usize()][mut_res.as_usize()];
         let b_wt = BLOSUM62_SCORES[ref_aa.as_usize()][ref_aa.as_usize()];
         blosum_delta += f64::from(b_mut) - f64::from(b_wt);
         muts.push((pos_0, mut_res));
     }
-    (!muts.is_empty()).then_some((muts, blosum_delta))
+    if muts.is_empty() {
+        Err(MutantSpecError::Malformed)
+    } else {
+        Ok((muts, blosum_delta))
+    }
 }
 
-/// Sums finite `ProteinMPNN` single-mutant log-odds converted to base-2 bits via
-/// [`mpnn_nats_to_bits`], returning `None` if zero mutated sites mapped onto a finite 3D residue.
+/// Parses a `:`-delimited substitution spec (e.g. `"A10V:K20E"`) against `wt`, returning
+/// `(0-based substitutions, BLOSUM62 Δscore)`. Softly tolerates WT character mismatch while
+/// always verifying bounds.
 #[must_use]
-pub fn sum_mpnn_ddg_bits(mpnn: &WtMpnnDdgContext, muts: &[(usize, Residue)]) -> Option<f64> {
+pub fn parse_mutant_spec(spec: &str, wt: &[Residue]) -> Option<(Vec<(usize, Residue)>, f64)> {
+    parse_mutant_spec_with_policy(spec, wt, MutantSpecWtPolicy::SoftTolerate).ok()
+}
+
+/// Sums finite `ProteinMPNN` single-mutant log-odds from raw `(wt_to_atom, ddg_log_odds)` slices
+/// converted to base-2 bits via [`mpnn_nats_to_bits`], returning `None` if zero mutated sites
+/// mapped onto a finite 3D residue.
+#[must_use]
+pub fn sum_mpnn_ddg_bits_slices(
+    wt_to_atom: &[Option<usize>],
+    ddg_log_odds: &[[f32; 20]],
+    muts: &[(usize, Residue)],
+) -> Option<f64> {
     let mut sum_bits = 0.0f64;
     let mut mapped = 0usize;
     for &(pos0, alt_aa) in muts {
-        let Some(atom_idx) = mpnn.wt_to_atom.get(pos0).copied().flatten() else {
+        let Some(atom_idx) = wt_to_atom.get(pos0).copied().flatten() else {
             continue;
         };
         let Some(aa_idx) = canonical_aa_index(alt_aa) else {
             continue;
         };
-        if let Some(row) = mpnn.ddg_log_odds.get(atom_idx) {
+        if let Some(row) = ddg_log_odds.get(atom_idx) {
             let nats = row[aa_idx];
             if nats.is_finite() {
                 sum_bits += f64::from(mpnn_nats_to_bits(nats));
@@ -114,6 +163,13 @@ pub fn sum_mpnn_ddg_bits(mpnn: &WtMpnnDdgContext, muts: &[(usize, Residue)]) -> 
         }
     }
     (mapped > 0).then_some(sum_bits)
+}
+
+/// Sums finite `ProteinMPNN` single-mutant log-odds converted to base-2 bits via
+/// [`mpnn_nats_to_bits`], returning `None` if zero mutated sites mapped onto a finite 3D residue.
+#[must_use]
+pub fn sum_mpnn_ddg_bits(mpnn: &WtMpnnDdgContext, muts: &[(usize, Residue)]) -> Option<f64> {
+    sum_mpnn_ddg_bits_slices(&mpnn.wt_to_atom, &mpnn.ddg_log_odds, muts)
 }
 
 /// Active per-assay substitution scoring engine.
@@ -382,4 +438,48 @@ pub fn write_score_csv_row(out: &mut impl Write, key: &str, score: f64) -> anyho
         writeln!(out, "{key},{s:.6}")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mutant_spec_with_policy_enforces_strict_vs_soft_wt_semantics() {
+        let wt = seq_str_to_residues("ACDEF");
+        // Matching multi-mutant succeeds identically under both policies.
+        let (strict_muts, strict_blosum) =
+            parse_mutant_spec_with_policy("A1G:D3E", &wt, MutantSpecWtPolicy::Strict)
+                .expect("matching multi-mutant");
+        let (soft_muts, soft_blosum) =
+            parse_mutant_spec_with_policy("A1G:D3E", &wt, MutantSpecWtPolicy::SoftTolerate)
+                .expect("soft matching multi-mutant");
+        assert_eq!(strict_muts, vec![(0, Residue::G), (2, Residue::E)]);
+        assert_eq!(strict_muts, soft_muts);
+        assert!((strict_blosum - soft_blosum).abs() < 1e-12);
+
+        // WT mismatch rejects under Strict and tolerates under SoftTolerate.
+        assert_eq!(
+            parse_mutant_spec_with_policy("W1G", &wt, MutantSpecWtPolicy::Strict),
+            Err(MutantSpecError::WtMismatch)
+        );
+        let (soft_mm, _) =
+            parse_mutant_spec_with_policy("W1G", &wt, MutantSpecWtPolicy::SoftTolerate)
+                .expect("soft tolerates WT mismatch");
+        assert_eq!(soft_mm, vec![(0, Residue::G)]);
+
+        // Out-of-bounds rejects under both policies; malformed rejects as Malformed.
+        assert_eq!(
+            parse_mutant_spec_with_policy("A9G", &wt, MutantSpecWtPolicy::SoftTolerate),
+            Err(MutantSpecError::WtMismatch)
+        );
+        assert_eq!(
+            parse_mutant_spec_with_policy("A0G", &wt, MutantSpecWtPolicy::Strict),
+            Err(MutantSpecError::Malformed)
+        );
+        assert_eq!(
+            parse_mutant_spec_with_policy("bad", &wt, MutantSpecWtPolicy::Strict),
+            Err(MutantSpecError::Malformed)
+        );
+    }
 }

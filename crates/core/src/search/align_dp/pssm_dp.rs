@@ -127,12 +127,7 @@ fn dedup_row_rank_key(cand: &CandidateProjectedRow) -> (bool, u32, u8, core::cmp
 
 #[inline]
 fn fnv1a_row_hash(row: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in row {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3u64);
-    }
-    h
+    crate::hash::Fnv1a64::hash_bytes(row)
 }
 
 /// Projected per-seed column residue matrix (`u8::MAX` = unaligned/gap) and dimensionally

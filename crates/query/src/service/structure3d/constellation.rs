@@ -175,7 +175,8 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Evaluates a 2-stage 3D [`pvault_3d::ConstellationSpec`] across candidate sequences matching
     /// an optional `WHERE` clause (or `All` when `None`) and returns up to `limit` witness records.
-    pub fn measure_3d_constellation_batch(
+    #[cfg(test)]
+    pub(crate) fn measure_3d_constellation_batch(
         &self,
         raw_spec: &str,
         where_clause: Option<&str>,

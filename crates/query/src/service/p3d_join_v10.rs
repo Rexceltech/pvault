@@ -84,16 +84,7 @@ fn parse_experimental_pdb_id_4(acc: &str, chain_id: u32) -> Option<[u8; 4]> {
         return None;
     }
     let (stem, _) = split_colabfold_template_and_chain(acc, chain_id);
-    let bytes = stem.as_bytes();
-    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_alphanumeric) {
-        return None;
-    }
-    Some([
-        bytes[0].to_ascii_uppercase(),
-        bytes[1].to_ascii_uppercase(),
-        bytes[2].to_ascii_uppercase(),
-        bytes[3].to_ascii_uppercase(),
-    ])
+    pvault_core::types::parse_pdb_id_4_upper(&stem)
 }
 
 /// Computes parent-chain Kabsch–Sander DSSP states when `soa_3d` carries upgraded Kabsch–Sander

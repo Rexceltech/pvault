@@ -7,7 +7,7 @@
 //! (`INV-DSL-F32-EXACT-ORDER-4`, `INV-DSL-POSITIVE-ATOMIC-1`, `INV-P3D-HINGE-NULL-PARITY-7`,
 //! `INV-P3D-PROTEIN-AUTHORITY-6`).
 
-use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
+use pvault_core::biophysics::{TerminalMetricKind, TerminusKind};
 use pvault_core::types::Percentage;
 
 use super::OptimizerUniverseScope;
@@ -74,47 +74,6 @@ fn classify_right_arm(domain: FloatDomainSpec, hi: f32, strict: bool) -> OuterAr
         return OuterArmVerdict::Tautology;
     }
     OuterArmVerdict::Bounded
-}
-
-const fn abs_biophysics_1d_spec(field: CanonicalFilterField) -> Option<BiophysicsMetric> {
-    use BiophysicsMetric as Bm;
-    use CanonicalFilterField as F;
-    Some(match field {
-        F::Pi => Bm::IsoelectricPoint,
-        F::Charge => Bm::NetChargePh74,
-        F::Gravy => Bm::Gravy,
-        F::Cys => Bm::CysCount,
-        F::CysPct => Bm::CysPct,
-        F::AromaticPct => Bm::AromaticPct,
-        F::TrpTyr => Bm::TrpTyrCount,
-        F::SeqEntropy => Bm::ShannonEntropyBits,
-        F::Mw => Bm::MolecularWeightDa,
-        F::AliphaticIndex => Bm::AliphaticIndex,
-        F::Pro => Bm::ProCount,
-        F::ProPct => Bm::ProPct,
-        F::A280 => Bm::Uv280Extinction,
-        F::Fcr => Bm::FractionChargedResidues,
-        F::MaxHydro19 => Bm::MaxHydropathyWindow19,
-        _ => return None,
-    })
-}
-
-const fn abs_structure_3d_spec(field: CanonicalFilterField) -> Option<Structure3dMetric> {
-    use CanonicalFilterField as F;
-    use Structure3dMetric as Sm;
-    Some(match field {
-        F::Plddt => Sm::Plddt,
-        F::MinPlddt => Sm::MinPlddt,
-        F::BFactor => Sm::BFactor,
-        F::MaxBFactor => Sm::MaxBFactor,
-        F::Resolution => Sm::Resolution,
-        F::HelixPct => Sm::HelixPct,
-        F::SheetPct => Sm::SheetPct,
-        F::CoilPct => Sm::CoilPct,
-        F::HingeResidues => Sm::HingeResidues,
-        F::HingeRmsd => Sm::HingeRmsd,
-        _ => return None,
-    })
 }
 
 fn relational_presence_tautology(
@@ -1023,13 +982,15 @@ pub(crate) fn lower_abs_predicate(abs: &AbsPredicate, scope: OptimizerUniverseSc
         return FilterExpr::Empty;
     }
 
-    if let Some(metric) = abs_biophysics_1d_spec(abs.field) {
+    if let Some(metric) = abs.field.biophysics_metric() {
         return lower_abs_float_expr(abs, scope, |pred| FieldPredicate::Biophysics1d {
             metric,
             pred,
         });
     }
-    if let Some(metric) = abs_structure_3d_spec(abs.field) {
+    if let Some(metric) = abs.field.structure_3d_metric()
+        && metric != Structure3dMetric::Conformations
+    {
         return lower_abs_float_expr(abs, scope, |pred| FieldPredicate::Structure3d {
             metric,
             pred,

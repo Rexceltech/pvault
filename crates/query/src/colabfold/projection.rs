@@ -3,6 +3,8 @@
 use super::{
     compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
+#[cfg(test)]
+use crate::reader::ExportedA3mRow;
 use crate::reader::export::ExportedA3mSlab;
 use crate::reader::search::{
     LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig, SeedCentroidEntry,
@@ -10,8 +12,7 @@ use crate::reader::search::{
     spans_1based_overlap,
 };
 use crate::reader::{
-    ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, TransitiveClusterHit,
-    TransitiveQueryContext, VaultReader,
+    ClusterFacetFilter, MsaHeaderFormat, TransitiveClusterHit, TransitiveQueryContext, VaultReader,
 };
 use bytes::Bytes;
 use pvault_core::delta::transcode_to_a3m;
@@ -544,7 +545,8 @@ pub(super) fn dedup_identical_seq_projections(
 /// families) and stratifies them across the 10 sequence-identity buckets
 /// (`[0.0-0.1] .. (0.9-1.0]`, `Mirdita et al. 2022` Methods §2.2.2) (`INV-CF-DIVERSITY-BUCKET-1`).
 #[must_use]
-pub fn filter_and_stratify_projected_rows(
+#[cfg(test)]
+pub(crate) fn filter_and_stratify_projected_rows(
     query_ascii: &[u8],
     rows: Vec<ExportedA3mRow>,
     max_total: usize,
@@ -912,34 +914,14 @@ impl NormalizedMatchSlab {
 }
 
 #[derive(Copy, Clone, Default)]
-struct Fnv1aHasher(u64);
-
-impl core::hash::Hasher for Fnv1aHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3u64);
-        }
-        self.0 = h;
-    }
-}
-
-#[derive(Copy, Clone, Default)]
 struct Fnv1aBuildHasher;
 
 impl core::hash::BuildHasher for Fnv1aBuildHasher {
-    type Hasher = Fnv1aHasher;
+    type Hasher = pvault_core::hash::Fnv1a64;
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        Fnv1aHasher(0xcbf2_9ce4_8422_2325u64)
+        pvault_core::hash::Fnv1a64::new()
     }
 }
 

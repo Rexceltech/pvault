@@ -373,6 +373,65 @@ impl TemplateDedupPolicy {
     }
 }
 
+fn canonical_hit_protein_key(
+    chains: &[pvault_core::types::RawP3dChainEntry],
+    hit: &P3dStructuralSearchHitDto,
+) -> String {
+    let seq_hash64 = chains
+        .get(hit.chain_id as usize)
+        .map_or(u64::from(hit.chain_id), |e| e.seq_hash64);
+    resolve_canonical_3di_protein_key_from_parts(
+        &hit.accession,
+        hit.secondary_accession.as_deref(),
+        None,
+        seq_hash64,
+        None,
+    )
+}
+
+#[derive(Copy, Clone)]
+struct DirectP3dSeedSpec<'a> {
+    q_id: &'a str,
+    query_residues: &'a [Residue],
+    source_filter: P3dSourceFilter,
+    max_direct_candidates: usize,
+}
+
+fn seed_direct_p3d_candidate_buf<'a>(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    p3d_view: &'a pvault_storage::p3d::P3dPinnedIndexView<'a>,
+    soa: &'a pvault_core::types::SoaStructure3dView<'a>,
+    spec: DirectP3dSeedSpec<'_>,
+) -> (UniqueSeqCandidateBuffer<'a>, u16, u16) {
+    let mut buf = UniqueSeqCandidateBuffer::new(
+        p3d_view.chains(),
+        Some(soa),
+        spec.source_filter,
+        spec.max_direct_candidates,
+    );
+    let query_len_u16 = u16::try_from(spec.query_residues.len()).unwrap_or(u16::MAX);
+    let min_template_len = (query_len_u16 / 5).max(1);
+    extend_buf_with_seq_hash_candidates(
+        p3d,
+        spec.query_residues,
+        SeqHashProbePolicy::raw_and_sp_mature(None),
+        &mut buf,
+    );
+    let q_min_len = if spec.q_id.contains('/') {
+        query_len_u16
+    } else {
+        min_template_len
+    };
+    extend_verified_header_accession_candidates(
+        p3d,
+        spec.query_residues,
+        spec.max_direct_candidates,
+        p3d.resolve_matching_chain_ids_for_accession(spec.q_id, q_min_len),
+        &mut buf,
+    );
+    (buf, query_len_u16, min_template_len)
+}
+
 struct TemplateDedupState {
     max_templates: usize,
     cap_per_protein: usize,
@@ -422,22 +481,6 @@ impl TemplateDedupState {
         normalize_colabfold_template_id(raw_id_src, hit.chain_id)
     }
 
-    fn canonical_hit_protein_key(
-        chains: &[pvault_core::types::RawP3dChainEntry],
-        hit: &P3dStructuralSearchHitDto,
-    ) -> String {
-        let seq_hash64 = chains
-            .get(hit.chain_id as usize)
-            .map_or(u64::from(hit.chain_id), |e| e.seq_hash64);
-        resolve_canonical_3di_protein_key_from_parts(
-            &hit.accession,
-            hit.secondary_accession.as_deref(),
-            None,
-            seq_hash64,
-            None,
-        )
-    }
-
     /// Attempts to admit `hit` into `self.primary`, deferring redundant copies to `self.overflow`.
     /// Returns `true` once `self.primary` reaches `self.max_templates`.
     fn try_admit_primary(
@@ -469,7 +512,7 @@ impl TemplateDedupState {
                 self.overflow.push(hit);
                 return false;
             }
-            let protein_key = Self::canonical_hit_protein_key(chains, &hit);
+            let protein_key = canonical_hit_protein_key(chains, &hit);
             if self
                 .seen_protein_counts
                 .get(&protein_key)
@@ -993,32 +1036,16 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Vec<P3dChainId> {
         let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
-        let mut buf = UniqueSeqCandidateBuffer::new(
-            p3d_view.chains(),
-            Some(&soa),
-            source_filter,
-            max_direct_candidates,
-        );
-        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
-        let min_template_len = (query_len_u16 / 5).max(1);
-
-        extend_buf_with_seq_hash_candidates(
+        let (mut buf, query_len_u16, min_template_len) = seed_direct_p3d_candidate_buf(
             p3d,
-            query_residues,
-            SeqHashProbePolicy::raw_and_sp_mature(None),
-            &mut buf,
-        );
-        let q_min_len = if q_id.contains('/') {
-            query_len_u16
-        } else {
-            min_template_len
-        };
-        extend_verified_header_accession_candidates(
-            p3d,
-            query_residues,
-            max_direct_candidates,
-            p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len),
-            &mut buf,
+            &p3d_view,
+            &soa,
+            DirectP3dSeedSpec {
+                q_id,
+                query_residues,
+                source_filter,
+                max_direct_candidates,
+            },
         );
 
         // Probe `.p3djoin` v10 across matched UniRef30 clusters BEFORE raw 1D query syncmers so
@@ -1162,29 +1189,13 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn canonical_hit_protein_key(
-        chains: &[pvault_core::types::RawP3dChainEntry],
-        hit: &P3dStructuralSearchHitDto,
-    ) -> String {
-        let seq_hash64 = chains
-            .get(hit.chain_id as usize)
-            .map_or(u64::from(hit.chain_id), |e| e.seq_hash64);
-        resolve_canonical_3di_protein_key_from_parts(
-            &hit.accession,
-            hit.secondary_accession.as_deref(),
-            None,
-            seq_hash64,
-            None,
-        )
-    }
-
     fn count_distinct_candidate_proteins(
         chains: &[pvault_core::types::RawP3dChainEntry],
         candidates: &[P3dStructuralSearchHitDto],
     ) -> usize {
         let mut seen: HashSet<String> = HashSet::with_capacity(candidates.len());
         for hit in candidates {
-            seen.insert(Self::canonical_hit_protein_key(chains, hit));
+            seen.insert(canonical_hit_protein_key(chains, hit));
         }
         seen.len()
     }
@@ -1731,35 +1742,20 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Vec<P3dChainId> {
         let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
-        let mut buf = UniqueSeqCandidateBuffer::new(
-            p3d_view.chains(),
-            Some(&soa),
-            source_filter,
-            max_direct_candidates,
-        );
-        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
-        let min_template_len = (query_len_u16 / 5).max(1);
         // INV-CORE-CANDIDATE-NO-STARVE-2: probe exact `BySeqHash` (raw + SP mature + 1-aa
         // neo-N-term trimmed), verified header `ByAccession`, and `.p3djoin` / `matched_clusters`
         // strictly BEFORE raw 1D syncmers so mutant syncmer hits never fill `max_direct_candidates`
         // and starve exact-WT `.p3djoin` / `ByAccession` candidates.
-        extend_buf_with_seq_hash_candidates(
+        let (mut buf, query_len_u16, min_template_len) = seed_direct_p3d_candidate_buf(
             p3d,
-            query_residues,
-            SeqHashProbePolicy::raw_and_sp_mature(None),
-            &mut buf,
-        );
-        let q_min_len = if q_id.contains('/') {
-            query_len_u16
-        } else {
-            min_template_len
-        };
-        extend_verified_header_accession_candidates(
-            p3d,
-            query_residues,
-            max_direct_candidates,
-            p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len),
-            &mut buf,
+            &p3d_view,
+            &soa,
+            DirectP3dSeedSpec {
+                q_id,
+                query_residues,
+                source_filter,
+                max_direct_candidates,
+            },
         );
         let view = self.reader.index_view();
         for (idx, c_hit) in matched_clusters.iter().take(8).enumerate() {

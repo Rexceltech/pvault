@@ -19,8 +19,8 @@ use bytes::Bytes;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{
-    CanonicalSpan0, CanonicalSpan1, ClusterId, ExperimentalResolution, LengthBucket, LicenseKind,
-    P3dChainId, Residue, SeqId, StructureSource, TaxId,
+    CanonicalSpan0, CanonicalSpan1, ClusterId, ExperimentalResolution, LengthBucket, P3dChainId,
+    Residue, SeqId, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
@@ -610,7 +610,8 @@ impl<S: VaultStorage> VaultService<S> {
     ///
     /// Returning `Ok(ControlFlow::Break(()))` from `on_chunk` aborts both multi-member and
     /// singleton cluster iteration immediately (e.g., on stdout `BrokenPipe`).
-    pub fn for_each_matched_cluster_chunk<F>(
+    #[cfg(test)]
+    pub(crate) fn for_each_matched_cluster_chunk<F>(
         &self,
         bitmap: &RoaringBitmap,
         offset: u64,
@@ -668,6 +669,54 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    fn flush_cluster_chunk_if_full<F>(
+        &self,
+        pending: &mut Vec<(u32, u32)>,
+        chunk_size: usize,
+        description: FilterDescriptionPolicy,
+        on_chunk: &mut F,
+        stopped: &mut bool,
+        callback_err: &mut Option<anyhow::Error>,
+    ) -> core::ops::ControlFlow<()>
+    where
+        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
+    {
+        if pending.len() < chunk_size {
+            return core::ops::ControlFlow::Continue(());
+        }
+        let batch = self.materialize_cluster_records_for_pairs(pending, description);
+        pending.clear();
+        match on_chunk(batch) {
+            Ok(core::ops::ControlFlow::Continue(())) => core::ops::ControlFlow::Continue(()),
+            Ok(core::ops::ControlFlow::Break(())) => {
+                *stopped = true;
+                core::ops::ControlFlow::Break(())
+            }
+            Err(e) => {
+                *callback_err = Some(e);
+                core::ops::ControlFlow::Break(())
+            }
+        }
+    }
+
+    fn flush_cluster_chunk_direct<F>(
+        &self,
+        pending: &mut Vec<(u32, u32)>,
+        chunk_size: usize,
+        description: FilterDescriptionPolicy,
+        on_chunk: &mut F,
+    ) -> anyhow::Result<core::ops::ControlFlow<()>>
+    where
+        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
+    {
+        if pending.len() < chunk_size {
+            return Ok(core::ops::ControlFlow::Continue(()));
+        }
+        let batch = self.materialize_cluster_records_for_pairs(pending, description);
+        pending.clear();
+        on_chunk(batch)
+    }
+
     fn for_each_matched_cluster_chunk_asc<F>(
         &self,
         bitmap: &RoaringBitmap,
@@ -694,22 +743,14 @@ impl<S: VaultStorage> VaultService<S> {
                     pending.push((raw_cid, matched_cnt));
                 }
                 seen = seen.saturating_add(1);
-                if pending.len() >= chunk_size {
-                    let batch = self.materialize_cluster_records_for_pairs(&pending, description);
-                    pending.clear();
-                    match on_chunk(batch) {
-                        Ok(core::ops::ControlFlow::Continue(())) => {}
-                        Ok(core::ops::ControlFlow::Break(())) => {
-                            stopped = true;
-                            return core::ops::ControlFlow::Break(());
-                        }
-                        Err(e) => {
-                            callback_err = Some(e);
-                            return core::ops::ControlFlow::Break(());
-                        }
-                    }
-                }
-                core::ops::ControlFlow::Continue(())
+                self.flush_cluster_chunk_if_full(
+                    &mut pending,
+                    chunk_size,
+                    description,
+                    &mut on_chunk,
+                    &mut stopped,
+                    &mut callback_err,
+                )
             });
         if let Some(err) = callback_err {
             return Err(err);
@@ -738,12 +779,16 @@ impl<S: VaultStorage> VaultService<S> {
                     break;
                 };
                 pending.push((raw_cid, 1));
-                if pending.len() >= chunk_size {
-                    let batch = self.materialize_cluster_records_for_pairs(&pending, description);
-                    pending.clear();
-                    if on_chunk(batch)?.is_break() {
-                        return Ok(());
-                    }
+                if self
+                    .flush_cluster_chunk_direct(
+                        &mut pending,
+                        chunk_size,
+                        description,
+                        &mut on_chunk,
+                    )?
+                    .is_break()
+                {
+                    return Ok(());
                 }
             }
         }
@@ -791,13 +836,16 @@ impl<S: VaultStorage> VaultService<S> {
                             continue;
                         };
                         pending.push((raw_cid, 1));
-                        if pending.len() >= chunk_size {
-                            let batch =
-                                self.materialize_cluster_records_for_pairs(&pending, description);
-                            pending.clear();
-                            if on_chunk(batch)?.is_break() {
-                                return Ok(());
-                            }
+                        if self
+                            .flush_cluster_chunk_direct(
+                                &mut pending,
+                                chunk_size,
+                                description,
+                                &mut on_chunk,
+                            )?
+                            .is_break()
+                        {
+                            return Ok(());
                         }
                     }
                 }
@@ -815,22 +863,14 @@ impl<S: VaultStorage> VaultService<S> {
                 pending.push((raw_cid, matched_cnt));
             }
             seen_a = seen_a.saturating_add(1);
-            if pending.len() >= chunk_size {
-                let batch = self.materialize_cluster_records_for_pairs(&pending, description);
-                pending.clear();
-                match on_chunk(batch) {
-                    Ok(core::ops::ControlFlow::Continue(())) => {}
-                    Ok(core::ops::ControlFlow::Break(())) => {
-                        stopped = true;
-                        return core::ops::ControlFlow::Break(());
-                    }
-                    Err(e) => {
-                        callback_err = Some(e);
-                        return core::ops::ControlFlow::Break(());
-                    }
-                }
-            }
-            core::ops::ControlFlow::Continue(())
+            self.flush_cluster_chunk_if_full(
+                &mut pending,
+                chunk_size,
+                description,
+                &mut on_chunk,
+                &mut stopped,
+                &mut callback_err,
+            )
         });
         if let Some(err) = callback_err {
             return Err(err);
@@ -1525,49 +1565,6 @@ impl StructureChainHydration {
     }
 }
 
-/// Materializes a [`QueryStructureChainDto`] zero-copy from `p3d` and its co-indexed `.p3d.p1d` companion.
-#[must_use]
-pub fn materialize_structure_chain_dto(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    cid: P3dChainId,
-    projection: FilterRecordProjection,
-    include_biophysics: bool,
-) -> Option<QueryStructureChainDto> {
-    materialize_structure_chain_dto_with_hydration(
-        p3d,
-        cid,
-        projection,
-        StructureChainHydration {
-            include_biophysics,
-            include_hinge_residues: false,
-            include_hinge_rmsd: false,
-        },
-        FilterFloatPrecision::Quantized,
-    )
-}
-
-/// Materializes a [`QueryStructureChainDto`] honoring explicit [`FilterFloatPrecision`].
-#[must_use]
-pub fn materialize_structure_chain_dto_with_precision(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    cid: P3dChainId,
-    projection: FilterRecordProjection,
-    include_biophysics: bool,
-    float_precision: FilterFloatPrecision,
-) -> Option<QueryStructureChainDto> {
-    materialize_structure_chain_dto_with_hydration(
-        p3d,
-        cid,
-        projection,
-        StructureChainHydration {
-            include_biophysics,
-            include_hinge_residues: false,
-            include_hinge_rmsd: false,
-        },
-        float_precision,
-    )
-}
-
 /// Materializes a [`QueryStructureChainDto`] honoring explicit [`StructureChainHydration`] and
 /// [`FilterFloatPrecision`].
 #[must_use]
@@ -1598,15 +1595,9 @@ pub fn materialize_structure_chain_dto_with_hydration(
     let secondary_accession = p3d.secondary_accession(cid).map(str::to_owned);
     let tax_id = p1d.metadata().seq_tax_id(sid).map(TaxId::get);
     let canonical_span = CanonicalSpan0::from_raw(entry.span_start, entry.span_len).map(Into::into);
-    let src_enum = soa.source(c_idx);
-    let source = src_enum
-        .map_or("unknown", StructureSource::as_str)
-        .to_owned();
-    let license = soa
-        .license_kind(c_idx)
-        .or_else(|| src_enum.map(StructureSource::default_license_kind))
-        .map_or("unknown", LicenseKind::default_spdx_id)
-        .to_owned();
+    let (source_label, license_label) = soa.source_and_license_labels(c_idx);
+    let source = source_label.to_owned();
+    let license = license_label.to_owned();
     let dssp_pct = |q: u8| (q <= 200).then(|| f32::from(q) * 0.5);
     let cofactors: Vec<String> = soa
         .chain_cofactors(c_idx)

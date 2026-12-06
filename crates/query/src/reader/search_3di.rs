@@ -420,15 +420,6 @@ pub trait StructureVaultSearchExt {
     ) -> Vec<P3dChainId>;
 
     /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
-    /// without scanning the full `State3DiArena`.
-    #[must_use]
-    fn evaluate_direct_template_candidates(
-        &self,
-        query_residues: &[Residue],
-        candidate_cids: &[P3dChainId],
-    ) -> Vec<P3dStructuralSearchHitDto>;
-
-    /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
     /// and an optional seed `query_3di` profile without scanning the full `State3DiArena` (`INV-CF-TEMPLATE-RERANK-4`).
     #[must_use]
     fn evaluate_direct_template_candidates_with_3di(
@@ -1606,14 +1597,6 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
             .collect()
     }
 
-    fn evaluate_direct_template_candidates(
-        &self,
-        query_residues: &[Residue],
-        candidate_cids: &[P3dChainId],
-    ) -> Vec<P3dStructuralSearchHitDto> {
-        self.evaluate_direct_template_candidates_with_3di(query_residues, None, candidate_cids)
-    }
-
     fn evaluate_direct_template_candidates_with_3di(
         &self,
         query_residues: &[Residue],
@@ -1836,25 +1819,19 @@ fn fnv1a_direct_candidate_key(
     target_3di: &[State3Di],
     mode: DirectDedupMode,
 ) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    let mut h = FNV_OFFSET;
+    let mut h = pvault_core::hash::Fnv1a64::new();
     for &r in target_aa {
-        h ^= u64::from(r.as_u8());
-        h = h.wrapping_mul(FNV_PRIME);
+        h.update_byte(r.as_u8());
     }
-    h ^= u64::from(mode as u8);
-    h = h.wrapping_mul(FNV_PRIME);
+    h.update_byte(mode as u8);
     if mode == DirectDedupMode::Joint1DAnd3Di {
         for &s in target_3di {
-            h ^= u64::from(s as u8);
-            h = h.wrapping_mul(FNV_PRIME);
+            h.update_byte(s as u8);
         }
     } else {
-        h ^= u64::try_from(target_3di.len()).unwrap_or(u64::MAX);
-        h = h.wrapping_mul(FNV_PRIME);
+        h.update_word(u64::try_from(target_3di.len()).unwrap_or(u64::MAX));
     }
-    h
+    h.finish()
 }
 
 /// Unpacks candidate 3Di + optional 1D residues using hoisted views (`INV-L6-3DI-DEDUP-3`),
@@ -2468,5 +2445,47 @@ mod tests {
             hits_joint[1].1.score
         );
         Ok(())
+    }
+
+    #[test]
+    fn fnv1a_direct_candidate_key_preserves_legacy_whole_word_and_joint_vectors() {
+        let aa: Vec<Residue> = b"ACDEFGH"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let s3di = vec![
+            State3Di::S0,
+            State3Di::S5,
+            State3Di::S11,
+            State3Di::S14,
+            State3Di::S19,
+        ];
+        let manual = |mode: DirectDedupMode| -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &r in &aa {
+                h ^= u64::from(r.as_u8());
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= u64::from(mode as u8);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            if mode == DirectDedupMode::Joint1DAnd3Di {
+                for &s in &s3di {
+                    h ^= u64::from(s as u8);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            } else {
+                h ^= s3di.len() as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        };
+        assert_eq!(
+            fnv1a_direct_candidate_key(&aa, &s3di, DirectDedupMode::Joint1DAnd3Di),
+            manual(DirectDedupMode::Joint1DAnd3Di)
+        );
+        assert_eq!(
+            fnv1a_direct_candidate_key(&aa, &s3di, DirectDedupMode::SequenceOnly1D),
+            manual(DirectDedupMode::SequenceOnly1D)
+        );
     }
 }

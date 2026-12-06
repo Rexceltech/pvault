@@ -772,41 +772,58 @@ impl CorrelationGroup {
     }
 }
 
-pub(crate) fn numeric_pred_matches_u16_interval(
-    np: &NumericPredicate<u16>,
-    lo: u16,
-    hi: u16,
-) -> bool {
-    if lo > hi {
+#[inline]
+fn numeric_pred_matches_int_interval<T>(
+    np: &NumericPredicate<T>,
+    lo: T,
+    hi: T,
+    max_val: u64,
+) -> bool
+where
+    T: Copy + Ord + Into<u64>,
+{
+    let lo_u64 = lo.into();
+    let hi_u64 = hi.into();
+    if lo_u64 > hi_u64 {
         return false;
     }
     let (pos_p, pos_d) = match &np.pred {
-        PositiveNumericPredicate::Compare { op, val } => match op {
-            PositiveCompOp::Eq => (*val >= lo && *val <= hi, lo == hi && lo == *val),
-            PositiveCompOp::Lt => (lo < *val, hi < *val),
-            PositiveCompOp::Le => (lo <= *val, hi <= *val),
-            PositiveCompOp::Gt => (hi > *val, lo > *val),
-            PositiveCompOp::Ge => (hi >= *val, lo >= *val),
-        },
+        PositiveNumericPredicate::Compare { op, val } => {
+            let v = (*val).into();
+            match op {
+                PositiveCompOp::Eq => (v >= lo_u64 && v <= hi_u64, lo_u64 == hi_u64 && lo_u64 == v),
+                PositiveCompOp::Lt => (lo_u64 < v, hi_u64 < v),
+                PositiveCompOp::Le => (lo_u64 <= v, hi_u64 <= v),
+                PositiveCompOp::Gt => (hi_u64 > v, lo_u64 > v),
+                PositiveCompOp::Ge => (hi_u64 >= v, lo_u64 >= v),
+            }
+        }
         PositiveNumericPredicate::Interval { lo: lo_b, hi: hi_b } => {
+            let lb = lo_b.value.into();
+            let hb = hi_b.value.into();
             let eff_lo = match lo_b.kind {
-                BoundKind::Included => Some(lo_b.value),
-                BoundKind::Excluded => lo_b.value.checked_add(1),
+                BoundKind::Included => Some(lb),
+                BoundKind::Excluded => (lb < max_val).then_some(lb + 1),
             };
             let eff_hi = match hi_b.kind {
-                BoundKind::Included => Some(hi_b.value),
-                BoundKind::Excluded => hi_b.value.checked_sub(1),
+                BoundKind::Included => Some(hb),
+                BoundKind::Excluded => hb.checked_sub(1),
             };
             match (eff_lo, eff_hi) {
-                (Some(a), Some(b)) if a <= b => (lo <= b && hi >= a, lo >= a && hi <= b),
+                (Some(a), Some(b)) if a <= b => {
+                    (lo_u64 <= b && hi_u64 >= a, lo_u64 >= a && hi_u64 <= b)
+                }
                 _ => (false, false),
             }
         }
         PositiveNumericPredicate::InSet { values } => {
-            let any = values.iter().any(|&v| v >= lo && v <= hi);
-            let span = u32::from(hi) - u32::from(lo) + 1;
-            let all = span <= u32::try_from(values.len()).unwrap_or(u32::MAX)
-                && (lo..=hi).all(|v| values.contains(&v));
+            let any = values.iter().any(|&v| {
+                let vu = v.into();
+                vu >= lo_u64 && vu <= hi_u64
+            });
+            let span = hi_u64 - lo_u64 + 1;
+            let all = span <= u64::try_from(values.len()).unwrap_or(u64::MAX)
+                && (lo_u64..=hi_u64).all(|v| values.iter().any(|&x| x.into() == v));
             (any, all)
         }
     };
@@ -816,46 +833,20 @@ pub(crate) fn numeric_pred_matches_u16_interval(
     }
 }
 
+#[inline]
+pub(crate) fn numeric_pred_matches_u16_interval(
+    np: &NumericPredicate<u16>,
+    lo: u16,
+    hi: u16,
+) -> bool {
+    numeric_pred_matches_int_interval(np, lo, hi, u64::from(u16::MAX))
+}
+
+#[inline]
 pub(crate) fn numeric_pred_matches_u32_interval(
     np: &NumericPredicate<u32>,
     lo: u32,
     hi: u32,
 ) -> bool {
-    if lo > hi {
-        return false;
-    }
-    let (pos_p, pos_d) = match &np.pred {
-        PositiveNumericPredicate::Compare { op, val } => match op {
-            PositiveCompOp::Eq => (*val >= lo && *val <= hi, lo == hi && lo == *val),
-            PositiveCompOp::Lt => (lo < *val, hi < *val),
-            PositiveCompOp::Le => (lo <= *val, hi <= *val),
-            PositiveCompOp::Gt => (hi > *val, lo > *val),
-            PositiveCompOp::Ge => (hi >= *val, lo >= *val),
-        },
-        PositiveNumericPredicate::Interval { lo: lo_b, hi: hi_b } => {
-            let eff_lo = match lo_b.kind {
-                BoundKind::Included => Some(lo_b.value),
-                BoundKind::Excluded => lo_b.value.checked_add(1),
-            };
-            let eff_hi = match hi_b.kind {
-                BoundKind::Included => Some(hi_b.value),
-                BoundKind::Excluded => hi_b.value.checked_sub(1),
-            };
-            match (eff_lo, eff_hi) {
-                (Some(a), Some(b)) if a <= b => (lo <= b && hi >= a, lo >= a && hi <= b),
-                _ => (false, false),
-            }
-        }
-        PositiveNumericPredicate::InSet { values } => {
-            let any = values.iter().any(|&v| v >= lo && v <= hi);
-            let span = u64::from(hi) - u64::from(lo) + 1;
-            let all = span <= u64::try_from(values.len()).unwrap_or(u64::MAX)
-                && (lo..=hi).all(|v| values.contains(&v));
-            (any, all)
-        }
-    };
-    match np.polarity {
-        PredicatePolarity::Positive => pos_p,
-        PredicatePolarity::Negated => !pos_d,
-    }
+    numeric_pred_matches_int_interval(np, lo, hi, u64::from(u32::MAX))
 }

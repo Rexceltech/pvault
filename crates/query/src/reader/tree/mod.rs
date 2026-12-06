@@ -39,9 +39,6 @@ pub const MIN_TREE_LEAVES: u16 = 2;
 /// Hard upper bound on sampled leaves per phylogenetic tree (`256`).
 pub const MAX_TREE_LEAVES: u16 = 256;
 
-/// Default maximum leaves sampled for interactive phylogenetic trees (`128`).
-pub const DEFAULT_TREE_LEAVES: u16 = 128;
-
 /// Closed distance-based phylogenetic tree reconstruction algorithm (`Option<TreeAlgorithm>` is 1 byte).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -401,29 +398,6 @@ impl PhylogeneticTree {
         ids.sort_unstable();
         ids.dedup();
         Some(RoaringBitmap::from_sorted_iter(ids).unwrap_or_default())
-    }
-
-    /// Updates `selected_col_residue` across all leaf nodes for a newly selected `CentroidCol0`
-    /// without rebuilding the tree.
-    pub fn refresh_selected_col_residues(
-        &mut self,
-        aligned_matrix: &[u8],
-        selected_col: Option<CentroidCol0>,
-    ) {
-        let c_len = self.centroid_len as usize;
-        for (idx, node) in self.nodes.iter_mut().enumerate() {
-            if let TreeNodeKind::Leaf(ref mut meta) = node.kind {
-                meta.selected_col_residue = selected_col.and_then(|col| {
-                    let c = col.as_usize();
-                    if c < c_len {
-                        let byte = *aligned_matrix.get(idx * c_len + c)?;
-                        Residue::from_u8(byte)
-                    } else {
-                        None
-                    }
-                });
-            }
-        }
     }
 }
 

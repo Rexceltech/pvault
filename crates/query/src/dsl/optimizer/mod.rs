@@ -124,8 +124,9 @@ pub struct OptimizedFilterPlan {
 
 /// Optimizes `expr` into an [`OptimizedFilterPlan`] using conservative vault-agnostic rules
 /// (sound on both predicted and curated Swiss-Prot `FT SIGNAL` vaults in default `Quantized` mode).
+#[cfg(test)]
 #[must_use]
-pub fn optimize_filter_expr(expr: &FilterExpr) -> OptimizedFilterPlan {
+pub(crate) fn optimize_filter_expr(expr: &FilterExpr) -> OptimizedFilterPlan {
     optimize_filter_expr_with_config(expr, OptimizerConfig::vault_default())
 }
 
@@ -145,19 +146,6 @@ pub fn optimize_filter_expr_with_config(
         inferred_len_bounds: top_len_bounds,
         applied_rewrites: rewrites,
     }
-}
-
-/// Optimizes `expr` into an [`OptimizedFilterPlan`], parameterized by whether the target vault
-/// carries curated Swiss-Prot `FT SIGNAL` annotations (`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`).
-#[must_use]
-pub fn optimize_filter_expr_with_curated_sp(
-    expr: &FilterExpr,
-    curated_sp: bool,
-) -> OptimizedFilterPlan {
-    optimize_filter_expr_with_config(
-        expr,
-        OptimizerConfig::for_vault(curated_sp, FilterFloatPrecision::Quantized),
-    )
 }
 
 pub(super) fn bump_rewrite(rewrites: &mut u16) {

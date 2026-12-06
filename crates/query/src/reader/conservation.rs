@@ -79,15 +79,14 @@ struct CoalescedEkebergMsa {
 
 #[inline]
 fn hash_canonical_row(row: &[u8]) -> (u64, u32) {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut hash = pvault_core::hash::Fnv1a64::new();
     let mut non_gap = 0u32;
     for &b in row {
         let norm = b.min(EKEBERG_CANONICAL_AA_COUNT);
         non_gap += u32::from(norm < EKEBERG_CANONICAL_AA_COUNT);
-        hash ^= u64::from(norm);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        hash.update_byte(norm);
     }
-    (hash, non_gap)
+    (hash.finish(), non_gap)
 }
 
 #[inline]
@@ -447,13 +446,14 @@ fn apply_ekeberg_reweighted_column_stats(
 
 /// Computes `(neff, neff_per_sqrt_len)` from a flat sampled MSA matrix under Ekeberg et al. (2013)
 /// 80%-identity reweighting, clamping non-empty clades to `[1.0, matched_seq_count]` (`INV-S3A-5`).
+#[cfg(test)]
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "Cluster sequence counts and centroid length fit cleanly in f32 for Neff ratios"
 )]
-pub fn compute_ekeberg_neff_and_per_sqrt_len(
+pub(crate) fn compute_ekeberg_neff_and_per_sqrt_len(
     flat_msa: &[u8],
     n_rows: usize,
     l_cols: usize,
@@ -935,24 +935,28 @@ pub(super) fn finalize_column_stats_from_counts(
     (columns, entropy_sum)
 }
 
-struct ConservationSinglePassFold {
-    match_diff: Vec<i32>,
-    col_counts: Vec<[u32; Residue::COUNT]>,
-    sampled_rows_flat: Vec<u8>,
-    sampled_valid_count: usize,
+/// Raw output of a single-pass parallel cluster column count + strided sampled MSA fold
+/// (`ClusterColumnFoldCtx::fold_counts_and_strided_sample`).
+pub(super) struct ClusterColumnFoldResult {
+    pub(super) match_diff: Vec<i32>,
+    pub(super) col_counts: Vec<[u32; Residue::COUNT]>,
+    pub(super) sampled_cols: Vec<u8>,
+    pub(super) sampled_valid: Vec<u8>,
 }
 
-struct ConservationFoldCtx<'a> {
-    view: &'a pvault_storage::format::PinnedIndexView<'a>,
-    cluster_id: ClusterId,
-    meta: &'a pvault_core::types::RawClusterMeta,
-    profile: &'a crate::reader::CentroidProfile,
-    block_bytes: &'a [u8],
-    tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
-    luts: &'a pvault_codec::tables::StaticDecodeLutTables,
+/// Shared borrowed context for single-pass parallel cluster MSA column-count accumulation and
+/// evenly strided row sampling across `reader/conservation.rs` and `reader/epistasis.rs`.
+pub(super) struct ClusterColumnFoldCtx<'a> {
+    pub(super) view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    pub(super) cluster_id: ClusterId,
+    pub(super) meta: &'a pvault_core::types::RawClusterMeta,
+    pub(super) profile: &'a crate::reader::CentroidProfile,
+    pub(super) block_bytes: &'a [u8],
+    pub(super) tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
+    pub(super) luts: &'a pvault_codec::tables::StaticDecodeLutTables,
 }
 
-impl ConservationFoldCtx<'_> {
+impl ClusterColumnFoldCtx<'_> {
     fn decode_sampled_row(
         &self,
         raw_id: u32,
@@ -1031,10 +1035,77 @@ impl ConservationFoldCtx<'_> {
             }
         }
     }
+
+    pub(super) fn fold_counts_and_strided_sample(
+        &self,
+        matched_ids: &[u32],
+        max_sampled_rows: usize,
+    ) -> ClusterColumnFoldResult {
+        let c_len = self.profile.residues.len();
+        let total = matched_ids.len();
+        let n_sampled = total.min(max_sampled_rows);
+        let mut sampled_cols = vec![CENTROID_GAP_BYTE; n_sampled * c_len];
+        let mut sampled_valid = vec![0u8; n_sampled];
+        let min_grain = pvault_storage::config::PvaultResourceConfig::global()
+            .query
+            .rayon_grain_for_centroid_len(c_len);
+        let chunk_stride = (total / n_sampled.max(1)).max(1);
+        let slot_grain = (min_grain / chunk_stride).max(1);
+
+        let (match_diff, col_counts) = (0..n_sampled)
+            .into_par_iter()
+            .zip(sampled_cols.par_chunks_mut(c_len))
+            .zip(sampled_valid.par_iter_mut())
+            .with_min_len(slot_grain)
+            .fold(
+                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
+                |(mut diff, mut counts), ((slot_idx, row_cols), valid_slot)| {
+                    let start_idx = strided_sample_index(slot_idx, total, n_sampled);
+                    let end_idx = if slot_idx + 1 < n_sampled {
+                        strided_sample_index(slot_idx + 1, total, n_sampled)
+                    } else {
+                        total
+                    };
+                    *valid_slot = u8::from(self.decode_sampled_row(
+                        matched_ids[start_idx],
+                        row_cols,
+                        &mut counts,
+                    ));
+                    for &raw_id in &matched_ids[start_idx + 1..end_idx] {
+                        self.accumulate_unsampled_row(raw_id, &mut diff, &mut counts);
+                    }
+                    (diff, counts)
+                },
+            )
+            .reduce(
+                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
+                |(mut diff_a, mut counts_a), (diff_b, counts_b)| {
+                    diff_a.iter_mut().zip(&diff_b).for_each(|(a, b)| *a += *b);
+                    for (ca, cb) in counts_a.iter_mut().zip(&counts_b) {
+                        ca.iter_mut().zip(cb).for_each(|(x, y)| *x += *y);
+                    }
+                    (diff_a, counts_a)
+                },
+            );
+
+        ClusterColumnFoldResult {
+            match_diff,
+            col_counts,
+            sampled_cols,
+            sampled_valid,
+        }
+    }
+}
+
+struct ConservationSinglePassFold {
+    match_diff: Vec<i32>,
+    col_counts: Vec<[u32; Residue::COUNT]>,
+    sampled_rows_flat: Vec<u8>,
+    sampled_valid_count: usize,
 }
 
 #[inline]
-const fn neff_strided_sample_index(slot_idx: usize, total: usize, n_sampled: usize) -> usize {
+const fn strided_sample_index(slot_idx: usize, total: usize, n_sampled: usize) -> usize {
     if total <= n_sampled {
         slot_idx
     } else {
@@ -1077,7 +1148,7 @@ fn fold_counts_and_neff_sample<S: VaultStorage>(
     } else {
         bytes::Bytes::new()
     };
-    let fold_ctx = ConservationFoldCtx {
+    let fold_ctx = ClusterColumnFoldCtx {
         view,
         cluster_id,
         meta,
@@ -1100,50 +1171,12 @@ fn fold_counts_and_neff_sample<S: VaultStorage>(
         });
     }
 
-    let n_sampled = total.min(ekeberg_sample_cap_for_len(c_len));
-    let mut sampled_cols = vec![CENTROID_GAP_BYTE; n_sampled * c_len];
-    let mut sampled_valid = vec![0u8; n_sampled];
-    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
-        .query
-        .rayon_grain_for_centroid_len(c_len);
-    let chunk_stride = (total / n_sampled.max(1)).max(1);
-    let slot_grain = (min_grain / chunk_stride).max(1);
-
-    let (match_diff, col_counts) = (0..n_sampled)
-        .into_par_iter()
-        .zip(sampled_cols.par_chunks_mut(c_len))
-        .zip(sampled_valid.par_iter_mut())
-        .with_min_len(slot_grain)
-        .fold(
-            || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
-            |(mut diff, mut counts), ((slot_idx, row_cols), valid_slot)| {
-                let start_idx = neff_strided_sample_index(slot_idx, total, n_sampled);
-                let end_idx = if slot_idx + 1 < n_sampled {
-                    neff_strided_sample_index(slot_idx + 1, total, n_sampled)
-                } else {
-                    total
-                };
-                *valid_slot = u8::from(fold_ctx.decode_sampled_row(
-                    matched_ids[start_idx],
-                    row_cols,
-                    &mut counts,
-                ));
-                for &raw_id in &matched_ids[start_idx + 1..end_idx] {
-                    fold_ctx.accumulate_unsampled_row(raw_id, &mut diff, &mut counts);
-                }
-                (diff, counts)
-            },
-        )
-        .reduce(
-            || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
-            |(mut diff_a, mut counts_a), (diff_b, counts_b)| {
-                diff_a.iter_mut().zip(&diff_b).for_each(|(a, b)| *a += *b);
-                for (ca, cb) in counts_a.iter_mut().zip(&counts_b) {
-                    ca.iter_mut().zip(cb).for_each(|(x, y)| *x += *y);
-                }
-                (diff_a, counts_a)
-            },
-        );
+    let ClusterColumnFoldResult {
+        match_diff,
+        col_counts,
+        sampled_cols,
+        sampled_valid,
+    } = fold_ctx.fold_counts_and_strided_sample(matched_ids, ekeberg_sample_cap_for_len(c_len));
 
     let (sampled_rows_flat, sampled_valid_count) =
         compact_valid_sampled_rows(sampled_cols, &sampled_valid, c_len);

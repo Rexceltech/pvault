@@ -186,13 +186,10 @@ const fn splitmix64(mut x: u64) -> u64 {
 
 #[inline]
 const fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
+    let h =
+        crate::hash::Fnv1a64::with_basis(crate::hash::Fnv1a64::OFFSET_BASIS ^ (bytes.len() as u64))
+            .with_bytes(bytes)
+            .finish();
     splitmix64(h)
 }
 
@@ -201,14 +198,15 @@ const fn fnv1a_residues(residues: &[Residue]) -> u64 {
     if residues.is_empty() {
         return 0;
     }
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (residues.len() as u64);
+    let mut hasher = crate::hash::Fnv1a64::with_basis(
+        crate::hash::Fnv1a64::OFFSET_BASIS ^ (residues.len() as u64),
+    );
     let mut i = 0usize;
     while i < residues.len() {
-        h ^= residues[i].as_u8() as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        hasher = hasher.with_byte(residues[i].as_u8());
         i += 1;
     }
-    splitmix64(h)
+    splitmix64(hasher.finish())
 }
 
 #[inline]
@@ -218,7 +216,8 @@ const fn fnv1a_packed_overhang(packed: &[u8], residue_len: u16) -> u64 {
     }
     // Hash unpacked residue codes deterministically so `fnv1a_residues` and `fnv1a_packed_overhang`
     // produce bit-identical hashes across unpacked (`VaultWriter`) and 5-bit staged (`cigar_batch`) paths!
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (residue_len as u64);
+    let mut hasher =
+        crate::hash::Fnv1a64::with_basis(crate::hash::Fnv1a64::OFFSET_BASIS ^ (residue_len as u64));
     let mut i = 0usize;
     let n = residue_len as usize;
     while i < n {
@@ -233,11 +232,10 @@ const fn fnv1a_packed_overhang(packed: &[u8], residue_len: u16) -> u64 {
         if bit_shift > 3 && byte_idx + 1 < packed.len() {
             val |= packed[byte_idx + 1] << (8 - bit_shift);
         }
-        h ^= (val & 0x1F) as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        hasher = hasher.with_byte(val & 0x1F);
         i += 1;
     }
-    splitmix64(h)
+    splitmix64(hasher.finish())
 }
 
 /// Cohesive indexed-member biological digest input incorporating `SequenceTermini` and optional

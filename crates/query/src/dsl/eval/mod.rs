@@ -664,7 +664,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         }
     }
 
-    /// Test-only unoptimized evaluator bypassing [`optimize_filter_expr_with_curated_sp`] so
+    /// Test-only unoptimized evaluator bypassing [`optimize_filter_expr_with_config`] so
     /// metamorphic property tests directly verify `eval(unoptimized) == eval(optimized)`.
     #[cfg(test)]
     pub(crate) fn evaluate_filter_expr_unoptimized(
@@ -1615,20 +1615,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                     self.resolve_cluster_sort_aux(&view, bitmap, total, sort);
                 let p3d_opt = sort.is_p3d_sort().then(|| self.structure_vault()).flatten();
                 let p3d_view_opt = p3d_opt.map(|p| p.index_view());
-                let p3d_ctx = p3d_opt.zip(p3d_view_opt.as_ref()).map(|(p3d, p3d_view)| {
-                    let is_coindexed = self.is_coindexed_p3d();
-                    let join_idx = if is_coindexed {
-                        None
-                    } else {
-                        self.p3d_join_bitmaps()
-                    };
-                    sort::P3dSortContext {
-                        p3d,
-                        p3d_view,
-                        join_idx,
-                        is_coindexed,
-                    }
-                });
+                let p3d_ctx = self
+                    .build_p3d_sort_ctx(p3d_opt.map(std::sync::Arc::as_ref), p3d_view_opt.as_ref());
                 let slice = sort::SortPageSlice {
                     k,
                     offset: offset_usize,
@@ -1831,29 +1819,15 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             .collect())
     }
 
-    fn select_multi_key_sorted_page_multi_ranked_ids(
-        &self,
-        bitmap: &RoaringBitmap,
-        page: FilterPageRequest,
-        take_count: usize,
-        filter_expr: Option<&FilterExpr>,
-    ) -> anyhow::Result<Vec<sort::RankedMultiKeySeqId>> {
-        let sort_chain = page.effective_sort_chain();
-        let window = validate_sort_window(page, &sort_chain.format_wire())?;
-        let total = bitmap.len();
-        let k = usize::try_from(window.min(total)).unwrap_or(take_count);
-        let offset_usize = usize::try_from(page.offset).unwrap_or(0);
-        let reader = self.reader();
-        let view = reader.index_view();
-        let meta_idx = reader.metadata();
-        let (stride_first_seq, superblocks) =
-            self.resolve_cluster_sort_chain_aux(&view, bitmap, total, sort_chain);
-        let p3d_opt = sort_chain
-            .has_p3d_sort()
-            .then(|| self.structure_vault())
-            .flatten();
-        let p3d_view_opt = p3d_opt.map(|p| p.index_view());
-        let p3d_ctx = p3d_opt.zip(p3d_view_opt.as_ref()).map(|(p3d, p3d_view)| {
+    #[inline]
+    fn build_p3d_sort_ctx<'p>(
+        &'p self,
+        p3d_opt: Option<
+            &'p pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        >,
+        p3d_view_opt: Option<&'p pvault_storage::p3d::P3dPinnedIndexView<'p>>,
+    ) -> Option<sort::P3dSortContext<'p>> {
+        p3d_opt.zip(p3d_view_opt).map(|(p3d, p3d_view)| {
             let is_coindexed = self.is_coindexed_p3d();
             let join_idx = if is_coindexed {
                 None
@@ -1866,50 +1840,20 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 join_idx,
                 is_coindexed,
             }
-        });
-        let ctx = sort::SortIndexCtx {
-            view: &view,
-            meta_idx,
-            stride_first_seq,
-            superblocks,
-            filter_expr,
-            p3d: p3d_ctx,
-            float_precision: page.float_precision,
-        };
-        let mut selection = sort::select_multi_key_sorted_multi_ranked_page(
-            ctx,
-            bitmap,
-            sort_chain,
-            sort::SortPageSlice {
-                k,
-                offset: offset_usize,
-                take_count,
-            },
-        );
-        if selection.needs_legacy_sentinel_hydration {
-            self.hydrate_legacy_multi_key_candidates(
-                ctx,
-                sort_chain,
-                selection.prefix_len,
-                &mut selection.candidates,
-            );
-            let end = offset_usize
-                .saturating_add(take_count)
-                .min(selection.candidates.len());
-            if offset_usize >= end {
-                return Ok(Vec::new());
-            }
-            return Ok(selection.candidates[offset_usize..end].to_vec());
-        }
-        Ok(selection.candidates)
+        })
     }
 
-    fn select_multi_key_band_candidates(
+    fn select_multi_key_with_hydration(
         &self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
         take_count: usize,
         filter_expr: Option<&FilterExpr>,
+        select_fn: impl FnOnce(
+            sort::SortIndexCtx<'_>,
+            super::ast::FilterSortChain,
+            sort::SortPageSlice,
+        ) -> (Vec<sort::RankedMultiKeySeqId>, usize, usize, bool),
     ) -> anyhow::Result<(Vec<sort::RankedMultiKeySeqId>, usize, usize)> {
         let total = bitmap.len();
         let sort_chain = page.effective_sort_chain();
@@ -1926,20 +1870,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             .then(|| self.structure_vault())
             .flatten();
         let p3d_view_opt = p3d_opt.map(|p| p.index_view());
-        let p3d_ctx = p3d_opt.zip(p3d_view_opt.as_ref()).map(|(p3d, p3d_view)| {
-            let is_coindexed = self.is_coindexed_p3d();
-            let join_idx = if is_coindexed {
-                None
-            } else {
-                self.p3d_join_bitmaps()
-            };
-            sort::P3dSortContext {
-                p3d,
-                p3d_view,
-                join_idx,
-                is_coindexed,
-            }
-        });
+        let p3d_ctx =
+            self.build_p3d_sort_ctx(p3d_opt.map(std::sync::Arc::as_ref), p3d_view_opt.as_ref());
         let ctx = sort::SortIndexCtx {
             view: &view,
             meta_idx,
@@ -1949,9 +1881,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             p3d: p3d_ctx,
             float_precision: page.float_precision,
         };
-        let mut selection = sort::select_multi_key_candidate_band(
+        let (mut candidates, rel_start, prefix_len, needs_legacy_sentinel_hydration) = select_fn(
             ctx,
-            bitmap,
             sort_chain,
             sort::SortPageSlice {
                 k,
@@ -1959,30 +1890,67 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 take_count,
             },
         );
-        if selection.needs_legacy_sentinel_hydration {
-            self.hydrate_legacy_multi_key_candidates(
-                ctx,
-                sort_chain,
-                selection.prefix_len,
-                &mut selection.candidates,
-            );
+        if needs_legacy_sentinel_hydration {
+            self.hydrate_legacy_multi_key_candidates(ctx, sort_chain, prefix_len, &mut candidates);
             let end = offset_usize
                 .saturating_add(take_count)
-                .min(selection.candidates.len());
+                .min(candidates.len());
             if offset_usize >= end {
-                return Ok((Vec::new(), 0, selection.prefix_len));
+                return Ok((Vec::new(), 0, prefix_len));
             }
-            return Ok((
-                selection.candidates[offset_usize..end].to_vec(),
-                0,
-                selection.prefix_len,
-            ));
+            return Ok((candidates[offset_usize..end].to_vec(), 0, prefix_len));
         }
-        Ok((
-            selection.candidates,
-            selection.rel_start,
-            selection.prefix_len,
-        ))
+        Ok((candidates, rel_start, prefix_len))
+    }
+
+    fn select_multi_key_sorted_page_multi_ranked_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<sort::RankedMultiKeySeqId>> {
+        let (candidates, _, _) = self.select_multi_key_with_hydration(
+            bitmap,
+            page,
+            take_count,
+            filter_expr,
+            |ctx, sort_chain, slice| {
+                let sel =
+                    sort::select_multi_key_sorted_multi_ranked_page(ctx, bitmap, sort_chain, slice);
+                (
+                    sel.candidates,
+                    0,
+                    sel.prefix_len,
+                    sel.needs_legacy_sentinel_hydration,
+                )
+            },
+        )?;
+        Ok(candidates)
+    }
+
+    fn select_multi_key_band_candidates(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<(Vec<sort::RankedMultiKeySeqId>, usize, usize)> {
+        self.select_multi_key_with_hydration(
+            bitmap,
+            page,
+            take_count,
+            filter_expr,
+            |ctx, sort_chain, slice| {
+                let sel = sort::select_multi_key_candidate_band(ctx, bitmap, sort_chain, slice);
+                (
+                    sel.candidates,
+                    sel.rel_start,
+                    sel.prefix_len,
+                    sel.needs_legacy_sentinel_hydration,
+                )
+            },
+        )
     }
 
     #[inline]

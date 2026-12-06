@@ -290,6 +290,24 @@ pub use self::site_context::{
 };
 pub use self::types::*;
 
+/// Canonical deterministic comparator over `(severity_rank, shannon_entropy_bits, in_cofactor_contact)`
+/// shared by viewport violation sorting and audit conservation defect prioritization.
+///
+/// Normalizes non-finite Shannon entropies (`NaN`, `±Inf`) to `f32::INFINITY` before `total_cmp`
+/// so strict weak ordering holds across all floating-point inputs, ordering lower severity rank
+/// first, then lower entropy (more conserved), then cofactor-contact sites ahead of non-contact sites.
+#[inline]
+#[must_use]
+pub fn cmp_violation_priority_key<S: Copy + Ord>(
+    a: (S, f32, bool),
+    b: (S, f32, bool),
+) -> core::cmp::Ordering {
+    let norm_h = |h: f32| if h.is_finite() { h } else { f32::INFINITY };
+    a.0.cmp(&b.0)
+        .then_with(|| norm_h(a.1).total_cmp(&norm_h(b.1)))
+        .then_with(|| (!a.2).cmp(&(!b.2)))
+}
+
 #[cfg(test)]
 mod proptest_batch_frame;
 #[cfg(test)]
@@ -302,3 +320,41 @@ mod proptest_mutation_spec;
 mod tests;
 #[cfg(test)]
 mod tests_variant_epistasis;
+
+#[cfg(test)]
+mod violation_priority_tests {
+    use super::cmp_violation_priority_key;
+    use core::cmp::Ordering;
+
+    #[test]
+    fn cmp_violation_priority_key_orders_severity_entropy_nan_and_cofactor() {
+        // Lower severity rank comes first.
+        assert_eq!(
+            cmp_violation_priority_key((0u8, 2.0, false), (1u8, 0.0, true)),
+            Ordering::Less
+        );
+        // Lower finite entropy comes first within same severity.
+        assert_eq!(
+            cmp_violation_priority_key((1u8, 0.1, false), (1u8, 0.5, true)),
+            Ordering::Less
+        );
+        // NaN and ±Inf normalize to f32::INFINITY (after finite entropies, equal to each other).
+        assert_eq!(
+            cmp_violation_priority_key((1u8, 4.0, false), (1u8, f32::NAN, true)),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_violation_priority_key((1u8, f32::NAN, true), (1u8, f32::NEG_INFINITY, false)),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_violation_priority_key((1u8, f32::NAN, false), (1u8, f32::INFINITY, false)),
+            Ordering::Equal
+        );
+        // Cofactor contact sites sort before non-contact sites at equal severity & entropy.
+        assert_eq!(
+            cmp_violation_priority_key((1u8, 0.2, true), (1u8, 0.2, false)),
+            Ordering::Less
+        );
+    }
+}

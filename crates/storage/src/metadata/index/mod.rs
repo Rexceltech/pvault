@@ -18,7 +18,8 @@ pub use cursor::SortedStemJoinCursor;
 pub(crate) use scans::contains_ascii_case_insensitive;
 pub use scans::{DescriptionScanTerm, ScanTermPolarity};
 pub use tax_summary::{
-    SuperkingdomRankLut, SuperkingdomSlot, TaxRankCount, TaxonSummaryEntry, TaxonomicSummary,
+    MAX_SUPERKINGDOM_SLOTS, SuperkingdomRankLut, SuperkingdomSlot, TaxRankCount, TaxonSummaryEntry,
+    TaxonomicSummary,
 };
 
 use crate::metadata::page_builder::{

@@ -12,8 +12,7 @@ use crate::p3d::format::{
 };
 use core::num::NonZeroU32;
 use pvault_core::types::{
-    LicenseKind, P3dChainId, SeqId, SoaStructure3dView, StructureSource, TaxId,
-    decode_modality_scalar_quality,
+    P3dChainId, SeqId, SoaStructure3dView, StructureSource, TaxId, decode_modality_scalar_quality,
 };
 
 /// Cohesive query descriptor for [`StructureVaultReader::search_chains_filtered_with_mask`].
@@ -110,15 +109,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         });
         let secondary_accession = self.secondary_accession(cid).map(str::to_owned);
         let tax_id = self.metadata().seq_tax_id(sid).map(TaxId::get);
-        let src_enum = soa.source(c_idx);
-        let source = src_enum
-            .map_or("unknown", StructureSource::as_str)
-            .to_owned();
-        let license = soa
-            .license_kind(c_idx)
-            .or_else(|| src_enum.map(StructureSource::default_license_kind))
-            .map_or("unknown", LicenseKind::default_spdx_id)
-            .to_owned();
+        let (source_label, license_label) = soa.source_and_license_labels(c_idx);
+        let source = source_label.to_owned();
+        let license = license_label.to_owned();
         let resolution_angstroms = soa
             .resolution(c_idx)
             .map(pvault_core::types::ExperimentalResolution::angstroms);

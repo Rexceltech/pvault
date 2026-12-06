@@ -865,12 +865,11 @@ fn canonicalize_and_dedup_homolog_keys(
         .collect();
     for key in &mut raw_keys {
         let row = &homolog_msa[key.row_idx * c_len..(key.row_idx + 1) * c_len];
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut hash = crate::hash::Fnv1a64::new();
         for &c in &covered_cols {
-            hash ^= u64::from(row[c]);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            hash.update_byte(row[c]);
         }
-        key.row_hash = hash;
+        key.row_hash = hash.finish();
     }
 
     raw_keys.sort_unstable_by(|a, b| {

@@ -360,26 +360,7 @@ fn eval_p3d_chain_filter_expr_inner<'a, S: VaultStorage>(
 }
 
 pub(super) fn child_eval_order_key(expr: &FilterExpr) -> (bool, u8) {
-    let has_constellation = expr_contains_constellation(expr);
-    (has_constellation, expr.max_cost_tier() as u8)
-}
-
-fn expr_contains_constellation(expr: &FilterExpr) -> bool {
-    match expr {
-        FilterExpr::All
-        | FilterExpr::Empty
-        | FilterExpr::Abs(_)
-        | FilterExpr::Handle(_)
-        | FilterExpr::Bitmap(_) => false,
-        FilterExpr::Pred(p) => matches!(p, FieldPredicate::StructureConstellation { .. }),
-        FilterExpr::ClustersOf(inner)
-        | FilterExpr::Chain(inner)
-        | FilterExpr::Protein(inner)
-        | FilterExpr::Not(inner) => expr_contains_constellation(inner),
-        FilterExpr::And(children) | FilterExpr::Or(children) => {
-            children.iter().any(expr_contains_constellation)
-        }
-    }
+    (expr.contains_constellation(), expr.max_cost_tier() as u8)
 }
 
 pub(super) fn expr_contains_clade(expr: &FilterExpr) -> bool {

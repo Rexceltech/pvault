@@ -279,9 +279,10 @@ const _: () = assert!(core::mem::size_of::<FieldCapabilities>() == 8);
 impl FieldCapabilities {
     /// Returns `true` iff this field is unconditionally an orthogonal domain-layer predicate
     /// (`arch`, `tier`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub const fn is_domain_layer(self) -> bool {
+    pub(crate) const fn is_domain_layer(self) -> bool {
         matches!(self.domain_layer_role, DomainLayerRole::Always)
     }
 
@@ -741,6 +742,54 @@ impl CanonicalFilterField {
             Self::HingeRmsd => "hinge_rmsd",
             Self::Triad => "triad",
         }
+    }
+
+    /// Maps the 15 continuous 1D biophysical filter fields (`FieldPredicate::Biophysics1d`) to
+    /// their canonical [`BiophysicsMetric`] (`None` for integer topology/IDR and non-biophysics fields).
+    #[inline]
+    #[must_use]
+    pub const fn biophysics_metric(self) -> Option<BiophysicsMetric> {
+        use BiophysicsMetric as Bm;
+        Some(match self {
+            Self::Pi => Bm::IsoelectricPoint,
+            Self::Charge => Bm::NetChargePh74,
+            Self::Gravy => Bm::Gravy,
+            Self::Cys => Bm::CysCount,
+            Self::CysPct => Bm::CysPct,
+            Self::AromaticPct => Bm::AromaticPct,
+            Self::TrpTyr => Bm::TrpTyrCount,
+            Self::SeqEntropy => Bm::ShannonEntropyBits,
+            Self::Mw => Bm::MolecularWeightDa,
+            Self::AliphaticIndex => Bm::AliphaticIndex,
+            Self::Pro => Bm::ProCount,
+            Self::ProPct => Bm::ProPct,
+            Self::A280 => Bm::Uv280Extinction,
+            Self::Fcr => Bm::FractionChargedResidues,
+            Self::MaxHydro19 => Bm::MaxHydropathyWindow19,
+            _ => return None,
+        })
+    }
+
+    /// Maps all 11 numeric `.p3d` structural filter fields (`FieldPredicate::Structure3d`) to
+    /// their canonical [`Structure3dMetric`].
+    #[inline]
+    #[must_use]
+    pub const fn structure_3d_metric(self) -> Option<Structure3dMetric> {
+        use Structure3dMetric as Sm;
+        Some(match self {
+            Self::Plddt => Sm::Plddt,
+            Self::MinPlddt => Sm::MinPlddt,
+            Self::BFactor => Sm::BFactor,
+            Self::MaxBFactor => Sm::MaxBFactor,
+            Self::Resolution => Sm::Resolution,
+            Self::Conformations => Sm::Conformations,
+            Self::HelixPct => Sm::HelixPct,
+            Self::SheetPct => Sm::SheetPct,
+            Self::CoilPct => Sm::CoilPct,
+            Self::HingeResidues => Sm::HingeResidues,
+            Self::HingeRmsd => Sm::HingeRmsd,
+            _ => return None,
+        })
     }
 
     /// Returns the execution cost tier for this canonical field.
@@ -1764,9 +1813,6 @@ const _: () = assert!(core::mem::size_of::<Option<PredEvalRoute>>() == 1);
 
 /// Storage-backed `.p3d` residue slice evaluation helpers for [`TerminalWindowPredicate`].
 pub trait TerminalWindowPredicateP3dExt {
-    /// Evaluates this predicate directly on a 5-bit packed `.p3d` residue slice (`0` heap allocations).
-    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool;
-
     /// Evaluates this predicate directly on a 5-bit packed `.p3d` residue slice gated by the
     /// `.pvault` sequence's [`pvault_core::types::SequenceTermini`] (`INV-TERMINUS-PREDICATE-GUARD-1`).
     fn matches_p3d_residue_slice_with_termini(
@@ -1777,14 +1823,6 @@ pub trait TerminalWindowPredicateP3dExt {
 }
 
 impl TerminalWindowPredicateP3dExt for TerminalWindowPredicate {
-    #[inline]
-    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool {
-        self.matches_p3d_residue_slice_with_termini(
-            slice,
-            pvault_core::types::SequenceTermini::BOTH_INTACT,
-        )
-    }
-
     #[inline]
     fn matches_p3d_residue_slice_with_termini(
         &self,

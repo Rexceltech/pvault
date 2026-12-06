@@ -64,14 +64,6 @@ impl FederatedClusterFilterPageRequest {
         }
     }
 
-    /// Overrides the header description hydration policy (`SkipDescription` avoids cold `.pvpack` decodes).
-    #[inline]
-    #[must_use]
-    pub const fn with_description(mut self, description: FilterDescriptionPolicy) -> Self {
-        self.description = description;
-        self
-    }
-
     #[inline]
     #[must_use]
     pub(crate) fn effective_limit(self) -> u16 {
@@ -1129,7 +1121,8 @@ pub fn federated_materialize_filtered_cluster_page<S: VaultStorage, N: AsRef<str
 
 /// Summary-free single-pass bounded cluster centroid FASTA export across one or more `.pvault`
 /// services (`INV-TRACK2-ZERO-COPY-STREAM-1`).
-pub fn federated_export_filtered_cluster_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
+#[cfg(test)]
+pub(crate) fn federated_export_filtered_cluster_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
     services: &[(N, VaultService<S>)],
     spec: &MetadataFilterSpec,
     cluster_page: FederatedClusterFilterPageRequest,
@@ -1495,7 +1488,7 @@ fn compute_federated_fagin_tax_summary<S: VaultStorage>(
     per_vault: &[(&str, &VaultService<S>, MetadataFilterReport)],
 ) -> (Vec<TaxonCountDto>, Vec<TaxonCountDto>) {
     const INITIAL_PROBE_L: usize = 16;
-    const MAX_SUPERKINGDOM_SLOTS: usize = 8;
+    use pvault_storage::metadata::index::MAX_SUPERKINGDOM_SLOTS;
     const EXPANSION_LADDER: [usize; 4] = [64, 256, 1_024, 4_096];
 
     let active: Vec<(&VaultService<S>, &RoaringBitmap)> = per_vault
@@ -2129,12 +2122,13 @@ where
     Ok(out)
 }
 
-fn materialize_ordinal_cluster_page<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, MetadataFilterReport)],
+fn materialize_ordinal_cluster_page_with<'a, S: VaultStorage + 'a, T>(
+    per_vault: &'a [(&'a str, &'a VaultService<S>, T)],
     offset: u64,
     clamped_limit: usize,
     sort: FilterClusterSortOrder,
     description: FilterDescriptionPolicy,
+    extract_bitmap_and_count: impl Fn(&'a VaultService<S>, &'a T) -> Option<(&'a RoaringBitmap, u64)>,
 ) -> Vec<FilteredClusterRecordDto> {
     let is_desc = sort == FilterClusterSortOrder::ClusterIdDesc;
     let ordered: Vec<_> = if is_desc {
@@ -2145,61 +2139,13 @@ fn materialize_ordinal_cluster_page<S: VaultStorage>(
     let mut remaining_skip = offset;
     let mut remaining_take = clamped_limit;
     let mut out = Vec::with_capacity(clamped_limit);
-    for (vname, svc, report) in ordered {
+    for (vname, svc, payload) in ordered {
         if remaining_take == 0 {
             break;
         }
-        let v_clusters = report.summary.matched_cluster_count;
-        if remaining_skip >= v_clusters {
-            remaining_skip = remaining_skip.saturating_sub(v_clusters);
+        let Some((bm, v_clusters)) = extract_bitmap_and_count(svc, payload) else {
             continue;
-        }
-        let local_limit =
-            u16::try_from(remaining_take.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-        let (mut batch, _) = svc.materialize_filtered_cluster_page_with_opts(
-            &report.bitmap,
-            ClusterPageMaterializeOpts::bounded_export(
-                remaining_skip,
-                local_limit,
-                local_limit,
-                sort,
-                description,
-            ),
-        );
-        remaining_skip = 0;
-        for c in &mut batch {
-            c.vault = Some((*vname).to_owned());
-        }
-        remaining_take = remaining_take.saturating_sub(batch.len());
-        out.extend(batch);
-    }
-    out
-}
-
-fn materialize_ordinal_cluster_page_from_bitmaps<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
-    offset: u64,
-    clamped_limit: usize,
-    sort: FilterClusterSortOrder,
-    description: FilterDescriptionPolicy,
-) -> Vec<FilteredClusterRecordDto> {
-    let is_desc = sort == FilterClusterSortOrder::ClusterIdDesc;
-    let ordered: Vec<_> = if is_desc {
-        per_vault.iter().rev().collect()
-    } else {
-        per_vault.iter().collect()
-    };
-    let mut remaining_skip = offset;
-    let mut remaining_take = clamped_limit;
-    let mut out = Vec::with_capacity(clamped_limit);
-    for (vname, svc, bm) in ordered {
-        if remaining_take == 0 {
-            break;
-        }
-        if bm.is_empty() {
-            continue;
-        }
-        let v_clusters = svc.reader().count_clusters_for_bitmap(bm);
+        };
         if remaining_skip >= v_clusters {
             remaining_skip = remaining_skip.saturating_sub(v_clusters);
             continue;
@@ -2224,6 +2170,40 @@ fn materialize_ordinal_cluster_page_from_bitmaps<S: VaultStorage>(
         out.extend(batch);
     }
     out
+}
+
+fn materialize_ordinal_cluster_page<S: VaultStorage>(
+    per_vault: &[(&str, &VaultService<S>, MetadataFilterReport)],
+    offset: u64,
+    clamped_limit: usize,
+    sort: FilterClusterSortOrder,
+    description: FilterDescriptionPolicy,
+) -> Vec<FilteredClusterRecordDto> {
+    materialize_ordinal_cluster_page_with(
+        per_vault,
+        offset,
+        clamped_limit,
+        sort,
+        description,
+        |_, report| Some((&report.bitmap, report.summary.matched_cluster_count)),
+    )
+}
+
+fn materialize_ordinal_cluster_page_from_bitmaps<S: VaultStorage>(
+    per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
+    offset: u64,
+    clamped_limit: usize,
+    sort: FilterClusterSortOrder,
+    description: FilterDescriptionPolicy,
+) -> Vec<FilteredClusterRecordDto> {
+    materialize_ordinal_cluster_page_with(
+        per_vault,
+        offset,
+        clamped_limit,
+        sort,
+        description,
+        |svc, bm| (!bm.is_empty()).then(|| (bm, svc.reader().count_clusters_for_bitmap(bm))),
+    )
 }
 
 fn merge_and_materialize_ranked_cluster_keys<S: VaultStorage>(

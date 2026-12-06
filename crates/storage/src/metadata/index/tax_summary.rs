@@ -14,7 +14,7 @@ use roaring::RoaringBitmap;
 use super::{MetadataIndex, RoaringKeyRange};
 
 const MAX_TLS_TAX_COUNTS_CAP: usize = 1_048_576;
-const MAX_SUPERKINGDOM_SLOTS: usize = 8;
+pub const MAX_SUPERKINGDOM_SLOTS: usize = 8;
 const SMALL_BITMAP_SORT_THRESHOLD: u64 = 16_384;
 const PARALLEL_SIDECAR_THRESHOLD: u64 = 65_536;
 

@@ -25,10 +25,6 @@ pub trait PrositeQueryExt {
     ) -> Vec<TerminalWindowPredicate>;
 
     /// Evaluates this compiled [`PrositePattern`] directly over a 5-bit packed `.p3d` residue slice
-    /// without unpacking into a `Vec<Residue>`.
-    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool;
-
-    /// Evaluates this compiled [`PrositePattern`] directly over a 5-bit packed `.p3d` residue slice
     /// gated by the `.pvault` sequence's [`pvault_core::types::SequenceTermini`] (`INV-TERMINUS-PREDICATE-GUARD-1`).
     fn matches_p3d_residue_slice_with_termini(
         &self,
@@ -77,14 +73,6 @@ impl PrositeQueryExt for PrositePattern {
                 },
             )
             .collect()
-    }
-
-    #[inline]
-    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool {
-        self.matches_p3d_residue_slice_with_termini(
-            slice,
-            pvault_core::types::SequenceTermini::BOTH_INTACT,
-        )
     }
 
     #[inline]

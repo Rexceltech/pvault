@@ -16,6 +16,7 @@ use super::{
     PASS2_TWILIGHT_MIN_COV, PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV,
     SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt, spans1_overlap,
 };
+use crate::reader::CentroidProfile;
 use crate::reader::epistasis_pool::select_diverse_cluster_member_ids;
 use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_record_to_centroid_columns_prefix_with_lut_into,
@@ -34,8 +35,8 @@ use pvault_core::search::{
     with_tls_aligner_scratch,
 };
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, DeltaOp, EntropyBin, RawClusterMeta, Residue, SeqId,
-    SequenceDelta,
+    ClusterId, ClusterMemberRole, ConstructSpan1, DeltaOp, EntropyBin, RawClusterMeta, Residue,
+    SeqId, SequenceDelta,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
@@ -254,6 +255,24 @@ struct ClusterEnrichDecodeParams<'a> {
     min_req_cols: usize,
 }
 
+fn load_enrichment_cluster_payload<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    meta: &RawClusterMeta,
+    cluster_id: ClusterId,
+    sampled_ids: &[u32],
+) -> Option<(bytes::Bytes, CentroidProfile)> {
+    if !sampled_ids
+        .iter()
+        .any(|&raw_id| raw_id != meta.first_seq_id)
+    {
+        return None;
+    }
+    let extent = meta.delta_extent()?;
+    let block_bytes = reader.storage().fetch_extent(extent).ok()?;
+    let profile = reader.unpack_centroid_profile(cluster_id).ok()?;
+    Some((block_bytes, profile))
+}
+
 fn decode_cluster_members_into_slab<S: VaultStorage>(
     reader: &VaultReader<S>,
     query: &[Residue],
@@ -294,19 +313,9 @@ fn decode_cluster_members_into_slab<S: VaultStorage>(
         resolved_filter.as_option(),
         params.quota.saturating_add(1),
     );
-    if !sampled_ids
-        .iter()
-        .any(|&raw_id| raw_id != meta.first_seq_id)
-    {
-        return;
-    }
-    let Some(extent) = meta.delta_extent() else {
-        return;
-    };
-    let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
-        return;
-    };
-    let Ok(profile) = reader.unpack_centroid_profile(lc.cluster_id) else {
+    let Some((block_bytes, profile)) =
+        load_enrichment_cluster_payload(reader, &meta, lc.cluster_id, &sampled_ids)
+    else {
         return;
     };
     let horizon = max_aligned_c_col
@@ -497,19 +506,9 @@ fn decode_cluster_native_member_seeds<S: VaultStorage>(
         resolved_filter.as_option(),
         params.quota.saturating_add(1),
     );
-    if !sampled_ids
-        .iter()
-        .any(|&raw_id| raw_id != meta.first_seq_id)
-    {
-        return;
-    }
-    let Some(extent) = meta.delta_extent() else {
-        return;
-    };
-    let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
-        return;
-    };
-    let Ok(profile) = reader.unpack_centroid_profile(lc.cluster_id) else {
+    let Some((block_bytes, profile)) =
+        load_enrichment_cluster_payload(reader, &meta, lc.cluster_id, &sampled_ids)
+    else {
         return;
     };
     let seed_window = if lc.centroid_len > params.native_max_centroid_len {
@@ -2239,26 +2238,29 @@ fn sort_hits_with_order<S: VaultStorage>(
     }
 }
 
-fn partition_domain_leaders_first(hits: &mut [TransitiveClusterHit]) {
+/// Partitions up to 16 non-overlapping domain-leading hits (`span.len() >= 15`, slack `10 aa`)
+/// to the front of `hits`, preserving relative order within both partitions.
+pub(crate) fn partition_domain_leaders_first_by<T: Clone>(
+    hits: &mut [T],
+    span_of: impl Fn(&T) -> ConstructSpan1,
+) {
     if hits.len() <= 2 {
         return;
     }
-    let primary_span = hits[0].query_span;
+    let primary_span = span_of(&hits[0]);
     if hits[1..]
         .iter()
-        .all(|h| spans1_overlap(primary_span, h.query_span, 10))
+        .all(|h| spans1_overlap(primary_span, span_of(h), 10))
     {
         return;
     }
-    let mut leaders: Vec<TransitiveClusterHit> = Vec::with_capacity(8);
-    let mut rest: Vec<TransitiveClusterHit> = Vec::with_capacity(hits.len());
+    let mut leaders: Vec<T> = Vec::with_capacity(8);
+    let mut rest: Vec<T> = Vec::with_capacity(hits.len());
     for hit in hits.iter().cloned() {
-        let span = hit.query_span;
+        let span = span_of(&hit);
         if leaders.len() < 16
             && span.len() >= 15
-            && !leaders
-                .iter()
-                .any(|l| spans1_overlap(l.query_span, span, 10))
+            && !leaders.iter().any(|l| spans1_overlap(span_of(l), span, 10))
         {
             leaders.push(hit);
         } else {
@@ -2272,6 +2274,10 @@ fn partition_domain_leaders_first(hits: &mut [TransitiveClusterHit]) {
     for (dst, src) in hits[leader_len..].iter_mut().zip(rest) {
         *dst = src;
     }
+}
+
+fn partition_domain_leaders_first(hits: &mut [TransitiveClusterHit]) {
+    partition_domain_leaders_first_by(hits, |h| h.query_span);
 }
 
 fn extract_uncovered_domain_segments(
@@ -3191,4 +3197,29 @@ pub(crate) fn run_pooling_pass1_search<S: VaultStorage>(
         },
     );
     hits
+}
+
+#[cfg(test)]
+mod partition_leader_tests {
+    use super::partition_domain_leaders_first_by;
+    use pvault_core::types::ConstructSpan1;
+
+    #[test]
+    fn partition_domain_leaders_first_by_preserves_order_and_handles_edge_cases() {
+        let span = |s: u16, e: u16| ConstructSpan1::from_raw_1based(s, e).expect("valid span");
+        let mut empty: Vec<(u8, ConstructSpan1)> = Vec::new();
+        partition_domain_leaders_first_by(&mut empty, |x| x.1);
+        assert!(empty.is_empty());
+
+        let mut items = vec![
+            (1u8, span(1, 30)),
+            (2u8, span(5, 35)),    // overlaps leader 1 -> rest
+            (3u8, span(50, 80)),   // non-overlapping -> leader 2
+            (4u8, span(100, 108)), // len < 15 -> rest
+            (5u8, span(120, 150)), // non-overlapping -> leader 3
+        ];
+        partition_domain_leaders_first_by(&mut items, |x| x.1);
+        let ids: Vec<u8> = items.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![1, 3, 5, 2, 4]);
+    }
 }

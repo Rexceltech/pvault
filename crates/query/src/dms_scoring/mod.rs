@@ -13,21 +13,25 @@ pub mod a2m;
 pub mod backbone;
 pub mod scorers;
 
-pub use a2m::{
-    A2mColumnWindow, ParsedA2mSummary, parse_a2m_file, parse_a2m_file_with_summary,
-    parse_a2m_reader, parse_a2m_reader_with_summary, stream_a2m_file_into_gemme_stats,
-    stream_a2m_reader_into_gemme_stats,
-};
+use a2m::{A2mColumnWindow, parse_a2m_file_with_summary, stream_a2m_file_into_gemme_stats};
+#[cfg(test)]
+use a2m::{parse_a2m_reader, parse_a2m_reader_with_summary, stream_a2m_reader_into_gemme_stats};
 pub use backbone::{
-    PdbSourcePolicy, ResolvedBackbone, ResolvedIndel3dBundle, WtMpnnDdgContext,
-    build_3d_contacts_from_backbone, build_indel_3d_bundle_from_backbone,
-    compute_wt_mpnn_context_from_backbone, load_standalone_pdb_backbone,
-    resolve_p3d_backbone_for_seq,
+    IndelBackboneCoveragePolicy, PdbSourcePolicy, ResolvedBackbone, ResolvedIndel3dBundle,
+    WtMpnnDdgContext, build_indel_3d_bundle_from_backbone, resolve_p3d_backbone_for_seq,
+};
+use backbone::{
+    build_3d_contacts_from_backbone, compute_wt_mpnn_context_from_backbone,
+    load_standalone_pdb_backbone,
 };
 pub use scorers::{
-    SubstitutionEngine, SubstitutionVariantScore, find_indel_edit_span, parse_csv_line,
-    parse_mutant_spec, score_indel_sequences, score_indel_sequences_with_evaluator,
-    seq_str_to_residues, slice_variant_to_window, sum_mpnn_ddg_bits, write_score_csv_row,
+    INDEL_STREAM_WINDOW_SIZE, MutantSpecError, MutantSpecWtPolicy, parse_csv_line,
+    parse_mutant_spec, parse_mutant_spec_with_policy, seq_str_to_residues, sum_mpnn_ddg_bits,
+    sum_mpnn_ddg_bits_slices,
+};
+use scorers::{
+    SubstitutionEngine, SubstitutionVariantScore, find_indel_edit_span, score_indel_sequences,
+    slice_variant_to_window, write_score_csv_row,
 };
 
 use crate::reader::epistasis_pool::{
@@ -99,16 +103,6 @@ impl DmsTrackKind {
     #[must_use]
     pub const fn is_indel(self) -> bool {
         matches!(self, Self::DmsIndels | Self::ClinicalIndels)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn key_column_name(self) -> &'static str {
-        if self.is_indel() {
-            "mutated_sequence"
-        } else {
-            "mutant"
-        }
     }
 
     #[inline]
@@ -367,7 +361,8 @@ fn select_primary_vault_cluster<'a>(
     None
 }
 
-fn build_unpooled_skip_potts_table(
+#[must_use]
+pub fn build_unpooled_skip_potts_table(
     vault: &VaultReader<LocalMmapStorage>,
     cid: ClusterId,
     primary_clade: &crate::reader::CladeConservationProfile,
@@ -1221,13 +1216,19 @@ fn score_indel_assay(
             }
         }
         if let Some(table) = table_opt.as_ref() {
-            let mpnn_weights = vaults
+            let mpnn_routing = vaults
                 .mpnn_models
                 .as_deref()
                 .and_then(MpnnModelSet::protein_mpnn)
-                .map(Arc::as_ref);
+                .map(Arc::as_ref)
+                .map(crate::service::FitnessMpnnRoutingWeights::from_protein_handle);
             let indel_3d = backbone_opt.as_ref().and_then(|(bb, is_standalone)| {
-                build_indel_3d_bundle_from_backbone(bb, table, &wt, mpnn_weights, *is_standalone)
+                let policy = if *is_standalone {
+                    IndelBackboneCoveragePolicy::DomainSubstructureMin10
+                } else {
+                    IndelBackboneCoveragePolicy::FullLengthMin10
+                };
+                build_indel_3d_bundle_from_backbone(bb, table, &wt, mpnn_routing, policy)
             });
             let used_3d = indel_3d.is_some();
             let s = score_indel_sequences(table, &wt, indel_3d.as_ref(), &mut_seqs);

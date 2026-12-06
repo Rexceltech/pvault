@@ -299,8 +299,8 @@ fn test_negated_pass3a_strategy_cost_policy_and_aggregate_cap() {
         cand_singletons: 9_939_109,
         spent_total: 0,
         spent_delta: 0,
-        max_total: 67_108_864,
-        max_delta: 2_097_152,
+        max_total: pvault_storage::config::DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+        max_delta: pvault_storage::config::DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
     };
     assert_eq!(
         choose_negated_pass3a_strategy(&sharp_profile, over_delta),
@@ -321,8 +321,8 @@ fn test_negated_pass3a_strategy_cost_policy_and_aggregate_cap() {
         cand_singletons: 10_000,
         spent_total: 0,
         spent_delta: 0,
-        max_total: 67_108_864,
-        max_delta: 2_097_152,
+        max_total: pvault_storage::config::DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+        max_delta: pvault_storage::config::DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
     };
     assert_eq!(
         choose_negated_pass3a_strategy(&sharp_profile, small_tax),
@@ -335,8 +335,8 @@ fn test_negated_pass3a_strategy_cost_policy_and_aggregate_cap() {
         cand_singletons: COMPLEMENT_MIN_CANDIDATES - COMPLEMENT_MIN_DELTA_CANDIDATES,
         spent_total: 0,
         spent_delta: 0,
-        max_total: 67_108_864,
-        max_delta: 2_097_152,
+        max_total: pvault_storage::config::DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+        max_delta: pvault_storage::config::DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
     };
     assert_eq!(
         choose_negated_pass3a_strategy(&sharp_profile, mid_size),
@@ -373,8 +373,8 @@ const LARGE_TEST_SNAP: CandidateBudgetSnapshot = CandidateBudgetSnapshot {
     cand_singletons: 50_000,
     spent_total: 0,
     spent_delta: 0,
-    max_total: 67_108_864,
-    max_delta: 2_097_152,
+    max_total: pvault_storage::config::DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+    max_delta: pvault_storage::config::DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
 };
 
 #[test]
@@ -487,8 +487,8 @@ fn test_negated_pass3a_profile_selectivity_and_syncmer_gates() {
         cand_singletons: 50_000,
         spent_total: 0,
         spent_delta: 0,
-        max_total: 67_108_864,
-        max_delta: 2_097_152,
+        max_total: pvault_storage::config::DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+        max_delta: pvault_storage::config::DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
     };
 
     // 1. Broad `min_len = 2` motif `'A-A'` gated out by 850‰ selectivity threshold.
@@ -549,8 +549,8 @@ fn test_negated_pass3a_profile_selectivity_and_syncmer_gates() {
         cand_singletons: 10_000_000,
         spent_total: 0,
         spent_delta: 0,
-        max_total: 67_108_864,
-        max_delta: 2_097_152,
+        max_total: pvault_storage::config::DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+        max_delta: pvault_storage::config::DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
     };
     let prof_sync_over = build_positive_prefilter_profile(
         NegatedPass3APred::Motif(&pat_sync),

@@ -82,23 +82,16 @@ fn pool_row_cap(l_cols: usize) -> usize {
 
 #[inline]
 fn fnv1a_64_row(row: &[u8], ins: &[(u16, u32)], ordinal: u64) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in row {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let mut hash = pvault_core::hash::Fnv1a64::new();
+    hash.update_bytes(row);
     for &(col, len) in ins {
-        h ^= u64::from(col);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        h ^= u64::from(len);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+        hash.update_word(u64::from(col));
+        hash.update_word(u64::from(len));
     }
     // Mix record ordinal so exact duplicate homologs hash independently and preserve true
     // empirical cluster weights in uniform reservoir sampling.
-    for b in ordinal.to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    hash.update_u64_le(ordinal);
+    let mut h = hash.finish();
     // Final Murmur3/SplitMix avalanche mix for uniform top bits.
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -407,7 +400,8 @@ pub fn parse_a2m_reader_with_summary(
 
 /// Streams an `.a2m` / `.a3m` / aligned `.fasta` reader into a bounded, unbiased
 /// [`ExternalFlatMsaMatrix`] anchored on `anchor_residues` over match-column `window`.
-pub fn parse_a2m_reader(
+#[cfg(test)]
+pub(crate) fn parse_a2m_reader(
     reader: impl BufRead,
     anchor_residues: &[Residue],
     window: A2mColumnWindow,
@@ -444,16 +438,6 @@ pub fn parse_a2m_file_with_summary(
             window,
         )
     }
-}
-
-/// Opens a plain or `.gz`-compressed `.a2m`/`.a3m`/`.fasta` file and parses it via
-/// [`parse_a2m_reader`].
-pub fn parse_a2m_file(
-    path: &Path,
-    anchor_residues: &[Residue],
-    window: A2mColumnWindow,
-) -> anyhow::Result<ExternalFlatMsaMatrix> {
-    Ok(parse_a2m_file_with_summary(path, anchor_residues, window)?.matrix)
 }
 
 /// Exact overflow-free `u64` Bresenham striding selector picking exactly `min(total, max_rows)`
@@ -549,5 +533,40 @@ pub fn stream_a2m_file_into_gemme_stats(
             max_rows,
             stats,
         )
+    }
+}
+
+#[cfg(test)]
+mod fnv_tests {
+    use super::fnv1a_64_row;
+
+    #[test]
+    fn fnv1a_64_row_matches_legacy_whole_word_ins_and_le_ordinal_bit_for_bit() {
+        let row = b"\x00\x05\x14\x13\x02";
+        let ins = &[(3u16, 12u32), (258u16, 0x0001_0203u32)];
+        let ordinal = 0x0102_0304_0506_0708u64;
+
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in row {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &(col, len) in ins {
+            h ^= u64::from(col);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= u64::from(len);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for b in ordinal.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        let expected = h ^ (h >> 31);
+
+        assert_eq!(fnv1a_64_row(row, ins, ordinal), expected);
     }
 }

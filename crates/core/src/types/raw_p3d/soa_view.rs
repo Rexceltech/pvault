@@ -2136,6 +2136,37 @@ impl<'a> SoaStructure3dView<'a> {
             .and_then(dequantize_experimental_bfactor_half)
     }
 
+    /// Resolves the canonical `(source_label, license_spdx)` static strings for `chain_idx`,
+    /// falling back from an explicit Section 4 license column entry to the source's default SPDX
+    /// license and `"unknown"` when absent or out of bounds.
+    #[inline]
+    #[must_use]
+    pub const fn source_and_license_labels(
+        &self,
+        chain_idx: usize,
+    ) -> (&'static str, &'static str) {
+        if chain_idx >= self.num_chains {
+            return ("unknown", "unknown");
+        }
+        let src = self.source(chain_idx);
+        let source_label = match src {
+            Some(s) => s.as_str(),
+            None => "unknown",
+        };
+        let lic = match self.license_kind(chain_idx) {
+            Some(l) => Some(l),
+            None => match src {
+                Some(s) => Some(s.default_license_kind()),
+                None => None,
+            },
+        };
+        let license_label = match lic {
+            Some(l) => l.default_spdx_id(),
+            None => "unknown",
+        };
+        (source_label, license_label)
+    }
+
     /// Aggregates per-source chain counts in a single contiguous byte-array pass over
     /// `Structure3dColumnId::SourceKind`, ordered deterministically by descending `chain_count`
     /// and tie-broken by [`StructureSource::priority_rank`].
@@ -2269,5 +2300,58 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub const fn conf_count(&self, chain_idx: usize) -> u16 {
         self.conf_counts[chain_idx]
+    }
+}
+
+#[cfg(test)]
+mod source_license_label_tests {
+    use super::*;
+
+    #[test]
+    fn source_and_license_labels_cover_override_default_unknown_and_oob() {
+        let sources = [
+            StructureSource::AfdbSwissProt.as_u8(),
+            StructureSource::WwPdb.as_u8(),
+            255u8, // invalid source discriminant
+        ];
+        let licenses = [
+            LicenseKind::Cc0PublicDomain.as_u8(), // explicit override on AFDB
+            0u8,                                  // fallback to WwPdb default license
+            0u8,                                  // unknown license
+        ];
+        let mut cols: [&[u8]; Structure3dColumnId::COUNT] = [&[]; Structure3dColumnId::COUNT];
+        cols[Structure3dColumnId::SourceKind.as_usize()] = &sources;
+        cols[Structure3dColumnId::LicenseKind.as_usize()] = &licenses;
+        let view = SoaStructure3dView {
+            num_chains: 3,
+            u8_columns: cols,
+            u8_columns_padded: cols,
+            resolution_hundredths: &[0; 3],
+            conf_counts: &[1; 3],
+            release_date_days: &[0; 3],
+            cofactors: CofactorSubArenaView::empty(),
+            polymer_gaps: PolymerGapSubArenaView::empty(),
+            assembly: AssemblySubArenaView::empty(),
+            ref_segments: RefSeqSubArenaView::empty(),
+            column_stats: None,
+        };
+        assert_eq!(
+            view.source_and_license_labels(0),
+            (
+                StructureSource::AfdbSwissProt.as_str(),
+                LicenseKind::Cc0PublicDomain.default_spdx_id()
+            )
+        );
+        assert_eq!(
+            view.source_and_license_labels(1),
+            (
+                StructureSource::WwPdb.as_str(),
+                StructureSource::WwPdb
+                    .default_license_kind()
+                    .default_spdx_id()
+            )
+        );
+        assert_eq!(view.source_and_license_labels(2), ("unknown", "unknown"));
+        assert_eq!(view.source_and_license_labels(99), ("unknown", "unknown"));
     }
 }

@@ -2296,21 +2296,11 @@ fn sort_viewport_violations_by_priority(
     violations.sort_by(|a, b| {
         let a_cof = contact_positions.contains(&a.centroid_col);
         let b_cof = contact_positions.contains(&b.centroid_col);
-        let a_h = if a.shannon_entropy_bits.is_finite() {
-            a.shannon_entropy_bits
-        } else {
-            f32::INFINITY
-        };
-        let b_h = if b.shannon_entropy_bits.is_finite() {
-            b.shannon_entropy_bits
-        } else {
-            f32::INFINITY
-        };
-        a.severity_tier
-            .cmp(&b.severity_tier)
-            .then_with(|| a_h.total_cmp(&b_h))
-            .then_with(|| (!a_cof).cmp(&(!b_cof)))
-            .then_with(|| a.centroid_col.cmp(&b.centroid_col))
+        pvault_core::epistasis::cmp_violation_priority_key(
+            (a.severity_tier, a.shannon_entropy_bits, a_cof),
+            (b.severity_tier, b.shannon_entropy_bits, b_cof),
+        )
+        .then_with(|| a.centroid_col.cmp(&b.centroid_col))
     });
 }
 

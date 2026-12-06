@@ -51,17 +51,6 @@ const fn max_sort_window_u16() -> u16 {
 }
 
 #[inline]
-const fn max_export_default_u16() -> u16 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "MAX_EXPORT_ROWS (5_000) fits in u16"
-    )]
-    {
-        MAX_EXPORT_ROWS as u16
-    }
-}
-
-#[inline]
 const fn is_export_format(format: CliOutputFormat) -> bool {
     matches!(
         format,
@@ -588,7 +577,7 @@ fn build_explain_exec_opts(args: &QueryArgs, stmt: &QueryStatement) -> QueryStat
     QueryStatementExecOptions {
         explain: true,
         default_limit: if is_summary_free {
-            max_export_default_u16()
+            MAX_EXPORT_ROWS
         } else {
             DEFAULT_FILTER_PAGE_LIMIT
         },
@@ -659,7 +648,7 @@ fn run_cli_query_structures(
     let opts = QueryStatementExecOptions {
         explain: false,
         default_limit: if is_exp {
-            max_export_default_u16()
+            MAX_EXPORT_ROWS
         } else {
             DEFAULT_FILTER_PAGE_LIMIT
         },
@@ -882,7 +871,7 @@ fn run_bounded_vaults_export(
     } else {
         max_sort_window_u16()
     };
-    let eff_limit = stmt.limit.unwrap_or_else(max_export_default_u16);
+    let eff_limit = stmt.limit.unwrap_or(MAX_EXPORT_ROWS);
     if !stmt.is_ordinal_sort() && offset.saturating_add(u64::from(eff_limit)) > MAX_SORT_WINDOW {
         anyhow::bail!(
             "Sorted export window (offset {offset} + limit {eff_limit} = {}) exceeds MAX_SORT_WINDOW ({MAX_SORT_WINDOW}); reduce LIMIT/OFFSET or use an ordinal sort",

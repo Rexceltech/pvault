@@ -2,7 +2,7 @@
 //! (`pvault_query::service::discovery::federated`).
 
 use crate::prosite::PrositePattern;
-use crate::reader::search::{spans_1based_overlap, spans1_overlap};
+use crate::reader::search::spans_1based_overlap;
 use crate::reader::{HomologSearchParams, LookupQuery, PrositeScanMode, ProteinDomainArchitecture};
 use crate::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, LookupEnrichment,
@@ -537,7 +537,7 @@ fn merge_federated_homolog_dtos(
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
     });
 
-    let cap = (cluster_limit.get() as usize).min(crate::dsl::MAX_EXPORT_ROWS);
+    let cap = (cluster_limit.get() as usize).min(usize::from(crate::dsl::MAX_EXPORT_ROWS));
     let mut deduped = Vec::with_capacity(all_clusters.len());
     let mut seen = CrossVaultDedupSet::with_capacity(all_clusters.len().min(cap));
     for hit in all_clusters {
@@ -552,7 +552,9 @@ fn merge_federated_homolog_dtos(
         }
         deduped.push(hit);
     }
-    partition_dto_domain_leaders_first(&mut deduped);
+    crate::reader::search::dp_refine::partition_domain_leaders_first_by(&mut deduped, |h| {
+        h.query_span
+    });
     deduped.truncate(cap);
 
     HomologSearchDto {
@@ -564,58 +566,10 @@ fn merge_federated_homolog_dtos(
     }
 }
 
-fn partition_dto_domain_leaders_first(hits: &mut [HomologClusterHitDto]) {
-    if hits.len() <= 2 {
-        return;
-    }
-    let primary_span = hits[0].query_span;
-    if hits[1..]
-        .iter()
-        .all(|h| spans1_overlap(primary_span, h.query_span, 10))
-    {
-        return;
-    }
-    let mut leaders: Vec<HomologClusterHitDto> = Vec::with_capacity(8);
-    let mut rest: Vec<HomologClusterHitDto> = Vec::with_capacity(hits.len());
-    for hit in hits.iter().cloned() {
-        let span = hit.query_span;
-        if leaders.len() < 16
-            && span.len() >= 15
-            && !leaders
-                .iter()
-                .any(|l| spans1_overlap(l.query_span, span, 10))
-        {
-            leaders.push(hit);
-        } else {
-            rest.push(hit);
-        }
-    }
-    let leader_len = leaders.len();
-    for (dst, src) in hits[..leader_len].iter_mut().zip(leaders) {
-        *dst = src;
-    }
-    for (dst, src) in hits[leader_len..].iter_mut().zip(rest) {
-        *dst = src;
-    }
-}
-
 struct P3dServiceGroup<'a, S: VaultStorage> {
     p3d: &'a Arc<StructureVaultReader<LocalP3dMmapStorage>>,
     filter_services: Vec<&'a VaultService<S>>,
     resolution_services: Vec<&'a VaultService<S>>,
-}
-
-/// Federated 3Di structural homology search across multiple `.pvault` services, deduplicating
-/// shared `.p3d` structure readers via `Arc::ptr_eq` (`INV-P3D-DEDUP`) so each `.p3d` is scanned at most once.
-pub fn federated_search_3di_by_query_str<S: VaultStorage, N: AsRef<str> + Sync>(
-    services: &[(N, VaultService<S>)],
-    query: &str,
-    min_pct_id_3di: u8,
-    limit: NonZeroU32,
-) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-    let params =
-        crate::reader::Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
-    federated_search_3di_with_params(services, query, &params, &MetadataFilterSpec::default())
 }
 
 /// Federated 3Di structural homology search with full [`crate::reader::Structural3DiSearchParams`]

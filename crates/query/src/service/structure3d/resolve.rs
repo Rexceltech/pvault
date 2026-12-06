@@ -598,6 +598,21 @@ pub struct TemplatePostIdentityTieKey {
 /// `< 100%` mutants (`1HNL_A`, `1M40_A`), and continuous `neg_pct_id_1d` immediately follows
 /// `assembly_partner_species_class` so among `< 100%` engineered GPCR templates
 /// `SameSpeciesOrMonomer` (`6KR8_A`) beats `CrossSpeciesHeteromer` (`7DHI_R`).
+#[derive(Copy, Clone, Debug)]
+struct TemplateRankAssembleInput {
+    is_experimental: bool,
+    res_hundredths: u16,
+    not_physiological_organic_holo: bool,
+    not_any_bio_holo: bool,
+    source_rank: u8,
+    secondary_quality_key: u16,
+    pct_id_1d: u8,
+    effective_cov_pct: u8,
+    cov_target_pct: u8,
+    neg_tm_milli: u16,
+    chain_id: u32,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplateRankKey {
     pub identity_tier: TemplateIdentityTier,
@@ -690,6 +705,56 @@ impl TemplateRankKey {
         }
     }
 
+    #[inline]
+    #[must_use]
+    const fn assemble(input: TemplateRankAssembleInput) -> Self {
+        let clamped_id = if input.pct_id_1d > 100 {
+            100
+        } else {
+            input.pct_id_1d
+        };
+        let clamped_cov = if input.effective_cov_pct > 100 {
+            100
+        } else {
+            input.effective_cov_pct
+        };
+        let clamped_target = if input.cov_target_pct > 100 {
+            100
+        } else {
+            input.cov_target_pct
+        };
+        let min_bidir = if clamped_cov < clamped_target {
+            clamped_cov
+        } else {
+            clamped_target
+        };
+        let (accuracy_tier, resolution_hundredths_key) =
+            StructuralAccuracyTier::from_experimental_and_hundredths(
+                input.is_experimental,
+                input.res_hundredths,
+            );
+        Self {
+            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
+            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            is_predicted: !input.is_experimental,
+            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+            accuracy_tier,
+            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
+            not_physiological_organic_holo: input.not_physiological_organic_holo,
+            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
+            resolution_hundredths_key,
+            not_any_bio_holo: input.not_any_bio_holo,
+            source_rank: input.source_rank,
+            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
+            neg_cov_pct: core::cmp::Reverse(clamped_cov),
+            secondary_quality_key: input.secondary_quality_key,
+            neg_tm_milli: input.neg_tm_milli,
+            chain_id: input.chain_id,
+        }
+    }
+
     /// Constructs a zero-copy `TemplateRankKey` directly from `P3dPinnedIndexView::soa_3d()` in $O(1)$.
     #[inline]
     #[must_use]
@@ -703,15 +768,13 @@ impl TemplateRankKey {
         let c_idx = cid.get() as usize;
         let soa = p3d_view.soa_3d();
         let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
-        let is_exp = src.is_experimental();
-        let res_h = if is_exp {
+        let is_experimental = src.is_experimental();
+        let res_hundredths = if is_experimental {
             soa.resolution_hundredths_at(c_idx)
         } else {
             0
         };
-        let (accuracy_tier, resolution_hundredths_key) =
-            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
-        let (not_physiological_organic_holo, not_any_bio_holo) = if is_exp {
+        let (not_physiological_organic_holo, not_any_bio_holo) = if is_experimental {
             classify_experimental_holo_priority_iter(
                 true,
                 soa.chain_ligand_entries_iter(c_idx).map(|e| e.code),
@@ -720,54 +783,32 @@ impl TemplateRankKey {
             (true, true)
         };
         let q0 = soa.mean_plddt_q(c_idx);
-        let secondary_quality_key = if is_exp {
+        let secondary_quality_key = if is_experimental {
             if q0 == 0 { u16::MAX } else { u16::from(q0) }
         } else if q0 <= 100 {
             u16::from(100 - q0)
         } else {
             u16::MAX
         };
-        let clamped_id = pct_id_1d.min(100);
-        let clamped_cov = effective_cov_pct.min(100);
-        let clamped_target = cov_target_pct.min(100);
-        let min_bidir = clamped_cov.min(clamped_target);
-        Self {
-            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
-            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
-            is_predicted: !is_exp,
-            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
-            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
-            accuracy_tier,
-            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
+        Self::assemble(TemplateRankAssembleInput {
+            is_experimental,
+            res_hundredths,
             not_physiological_organic_holo,
-            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
-            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
-            resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
-            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
-            neg_cov_pct: core::cmp::Reverse(clamped_cov),
             secondary_quality_key,
+            pct_id_1d,
+            effective_cov_pct,
+            cov_target_pct,
             neg_tm_milli: u16::MAX,
             chain_id: cid.get(),
-        }
+        })
     }
 
     /// Constructs a zero-copy `TemplateRankKey` for a `.p3djoin`-certified entry (`>= 95%` identity).
-    #[inline]
-    #[must_use]
-    pub fn from_p3d_join_entry(
-        entry: P3dJoinEntry,
-        p3d_view: &P3dPinnedIndexView<'_>,
-        target_seq_len: Option<u16>,
-    ) -> Self {
-        Self::from_p3d_join_entry_with_target(entry, p3d_view, target_seq_len, None)
-    }
-
-    /// Target-accession-aware sibling of [`Self::from_p3d_join_entry`]: when `target` is `Some`
-    /// and the chain carries `PV3DREF1` segments, scores query coverage by `effective_target_atom_len`
-    /// and target completeness against full `chain_entry.span_len` so standalone templates beat
-    /// larger crystallization-fusion hosts (`P0-3a`).
+    /// When `target` is `Some` and the chain carries `PV3DREF1` segments, scores query coverage by
+    /// `effective_target_atom_len` and target completeness against full `chain_entry.span_len` so
+    /// standalone templates beat larger crystallization-fusion hosts (`P0-3a`).
     #[inline]
     #[must_use]
     pub fn from_p3d_join_entry_with_target(
@@ -813,7 +854,6 @@ impl TemplateRankKey {
         let clamped_id = hit.pct_id_1d.min(100);
         let clamped_cov = effective_cov_pct.min(100);
         let clamped_target = cov_target_pct.min(100);
-        let min_bidir = clamped_cov.min(clamped_target);
         let neg_tm_milli = quantize_neg_tm_milli(hit.tm_score);
         if let (Some(v), Some(cid)) = (p3d_view, view_cid) {
             let mut key =
@@ -821,46 +861,37 @@ impl TemplateRankKey {
             key.neg_tm_milli = neg_tm_milli;
             return key;
         }
-        let is_exp = StructureSource::is_experimental_label(&hit.source);
-        let source_rank = if is_exp {
+        let is_experimental = StructureSource::is_experimental_label(&hit.source);
+        let source_rank = if is_experimental {
             StructureSource::WwPdb.priority_rank()
         } else {
             StructureSource::AfdbSwissProt.priority_rank()
         };
-        let res_h = if is_exp {
+        let res_hundredths = if is_experimental {
             quantize_resolution_angstroms(hit.resolution_angstroms)
         } else {
             0
         };
-        let (accuracy_tier, resolution_hundredths_key) =
-            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
-        let secondary_quality_key = if is_exp {
+        let secondary_quality_key = if is_experimental {
             quantize_mean_bfactor_half(hit.mean_b_factor)
         } else {
             hit.mean_plddt
                 .filter(|&p| p <= 100)
                 .map_or(u16::MAX, |p| u16::from(100 - p))
         };
-        Self {
-            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
-            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
-            is_predicted: !is_exp,
-            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
-            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
-            accuracy_tier,
-            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
+        Self::assemble(TemplateRankAssembleInput {
+            is_experimental,
+            res_hundredths,
             not_physiological_organic_holo: true,
-            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
-            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
-            resolution_hundredths_key,
             not_any_bio_holo: true,
             source_rank,
-            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
-            neg_cov_pct: core::cmp::Reverse(clamped_cov),
             secondary_quality_key,
+            pct_id_1d: clamped_id,
+            effective_cov_pct: clamped_cov,
+            cov_target_pct: clamped_target,
             neg_tm_milli,
             chain_id: hit.chain_id,
-        }
+        })
     }
 
     /// Constructs a `TemplateRankKey` from an already-loaded [`PrecomputedCluster3d`] and its
@@ -877,17 +908,18 @@ impl TemplateRankKey {
             .resolved_3d
             .structure_source
             .unwrap_or(StructureSource::AfdbSwissProt);
-        let is_exp = src.is_experimental();
-        let res_h = if is_exp {
+        let is_experimental = src.is_experimental();
+        let res_hundredths = if is_experimental {
             quantize_resolution_angstroms(p3d_ctx.resolved_3d.resolution_angstroms)
         } else {
             0
         };
-        let (accuracy_tier, resolution_hundredths_key) =
-            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
         let (not_physiological_organic_holo, not_any_bio_holo) =
-            classify_experimental_holo_priority(is_exp, &p3d_ctx.resolved_3d.bound_cofactors);
-        let secondary_quality_key = if is_exp {
+            classify_experimental_holo_priority(
+                is_experimental,
+                &p3d_ctx.resolved_3d.bound_cofactors,
+            );
+        let secondary_quality_key = if is_experimental {
             quantize_mean_bfactor_half(p3d_ctx.resolved_3d.mean_b_factor)
         } else {
             p3d_ctx
@@ -898,31 +930,19 @@ impl TemplateRankKey {
         };
         let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
             p3d_ctx.resolved_3d.source;
-        let chain_id = chain_id.get();
-        let clamped_id = pct_id_1d.min(100);
-        let clamped_cov = effective_cov_pct.min(100);
-        let clamped_target = cov_target_pct.min(100);
-        let min_bidir = clamped_cov.min(clamped_target);
-        Self {
-            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
-            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
-            is_predicted: !is_exp,
-            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
-            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
-            accuracy_tier,
-            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
+        Self::assemble(TemplateRankAssembleInput {
+            is_experimental,
+            res_hundredths,
             not_physiological_organic_holo,
-            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
-            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
-            resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
-            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
-            neg_cov_pct: core::cmp::Reverse(clamped_cov),
             secondary_quality_key,
+            pct_id_1d,
+            effective_cov_pct,
+            cov_target_pct,
             neg_tm_milli: u16::MAX,
-            chain_id,
-        }
+            chain_id: chain_id.get(),
+        })
     }
 
     /// Re-projects the identity and coverage fields of an already-built [`TemplateRankKey`] in

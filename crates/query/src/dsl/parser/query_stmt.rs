@@ -212,71 +212,96 @@ impl SelectColumn {
         }
     }
 
+    /// Maps projection columns shared with `WHERE` predicates to their canonical
+    /// [`crate::dsl::ast::CanonicalFilterField`] (`None` for projection-only columns).
+    #[inline]
+    #[must_use]
+    pub const fn canonical_filter_field(self) -> Option<crate::dsl::ast::CanonicalFilterField> {
+        use crate::dsl::ast::CanonicalFilterField as F;
+        Some(match self {
+            Self::Accession => F::Accession,
+            Self::Description => F::Description,
+            Self::TaxId => F::TaxId,
+            Self::Len => F::Len,
+            Self::Pi => F::Pi,
+            Self::Charge => F::Charge,
+            Self::Gravy => F::Gravy,
+            Self::Cys => F::Cys,
+            Self::CysPct => F::CysPct,
+            Self::AromaticPct => F::AromaticPct,
+            Self::TrpTyr => F::TrpTyr,
+            Self::SeqEntropy => F::SeqEntropy,
+            Self::Mw => F::Mw,
+            Self::AliphaticIndex => F::AliphaticIndex,
+            Self::Pro => F::Pro,
+            Self::ProPct => F::ProPct,
+            Self::A280 => F::A280,
+            Self::Fcr => F::Fcr,
+            Self::MaxHydro19 => F::MaxHydro19,
+            Self::TmHelices => F::TmHelices,
+            Self::HasSignalPeptide => F::HasSignalPeptide,
+            Self::CoiledCoils => F::CoiledCoils,
+            Self::LongestIdr => F::LongestIdr,
+            Self::SeqId => F::SeqId,
+            Self::ClusterId => F::ClusterId,
+            Self::ClusterSize => F::ClusterSize,
+            Self::IsCentroid => F::IsCentroid,
+            Self::FamilyId => F::FamilyId,
+            Self::Family => F::Family,
+            Self::PctId => F::PctId,
+            Self::Cov => F::Cov,
+            Self::Has3d => F::Has3d,
+            Self::HasIntactNTerm => F::HasIntactNTerm,
+            Self::HasIntactCTerm => F::HasIntactCTerm,
+            Self::Conformations => F::Conformations,
+            Self::Plddt => F::Plddt,
+            Self::MinPlddt => F::MinPlddt,
+            Self::BFactor => F::BFactor,
+            Self::MaxBFactor => F::MaxBFactor,
+            Self::Resolution => F::Resolution,
+            Self::HelixPct => F::HelixPct,
+            Self::SheetPct => F::SheetPct,
+            Self::CoilPct => F::CoilPct,
+            Self::Source => F::Source,
+            Self::License => F::License,
+            Self::Cofactor => F::Cofactor,
+            Self::HingeResidues => F::HingeResidues,
+            Self::HingeRmsd => F::HingeRmsd,
+            Self::CentroidLen => F::CentroidLen,
+            Self::CanonicalSpan
+            | Self::Sequence
+            | Self::Biophysics
+            | Self::Vault
+            | Self::ChainId
+            | Self::SecondaryAccession
+            | Self::CentroidSeqId
+            | Self::CentroidAccession
+            | Self::CentroidDescription
+            | Self::MemberCount
+            | Self::MatchedMemberCount => return None,
+        })
+    }
+
     /// Returns the canonical output key string for projected JSON/TSV rows.
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
+        if let Some(field) = self.canonical_filter_field() {
+            return field.as_str();
+        }
         match self {
-            Self::Accession => "accession",
-            Self::Description => "description",
-            Self::TaxId => "tax_id",
-            Self::Len => "len",
             Self::CanonicalSpan => "canonical_span",
             Self::Sequence => "sequence",
             Self::Biophysics => "biophysics",
-            Self::Pi => "pi",
-            Self::Charge => "charge",
-            Self::Gravy => "gravy",
-            Self::Cys => "cys",
-            Self::CysPct => "cys_pct",
-            Self::AromaticPct => "aromatic_pct",
-            Self::TrpTyr => "trp_tyr",
-            Self::SeqEntropy => "seq_entropy",
-            Self::Mw => "mw",
-            Self::AliphaticIndex => "aliphatic_index",
-            Self::Pro => "pro",
-            Self::ProPct => "pro_pct",
-            Self::A280 => "a280_01pct",
-            Self::Fcr => "fcr",
-            Self::MaxHydro19 => "max_hydro_19",
-            Self::TmHelices => "tm_helices",
-            Self::HasSignalPeptide => "has_signal_peptide",
-            Self::CoiledCoils => "coiled_coils",
-            Self::LongestIdr => "longest_idr",
             Self::Vault => "vault",
-            Self::SeqId => "seq_id",
-            Self::ClusterId => "cluster_id",
-            Self::ClusterSize => "cluster_size",
-            Self::IsCentroid => "is_centroid",
-            Self::FamilyId => "family_id",
-            Self::Family => "family",
-            Self::PctId => "pct_id",
-            Self::Cov => "cov",
-            Self::Has3d => "has_3d",
-            Self::HasIntactNTerm => "has_intact_n_term",
-            Self::HasIntactCTerm => "has_intact_c_term",
             Self::ChainId => "chain_id",
             Self::SecondaryAccession => "secondary_accession",
-            Self::Conformations => "conformations",
-            Self::Plddt => "plddt",
-            Self::MinPlddt => "min_plddt",
-            Self::BFactor => "b_factor",
-            Self::MaxBFactor => "max_b_factor",
-            Self::Resolution => "resolution",
-            Self::HelixPct => "helix_pct",
-            Self::SheetPct => "sheet_pct",
-            Self::CoilPct => "coil_pct",
-            Self::Source => "source",
-            Self::License => "license",
-            Self::Cofactor => "cofactor",
-            Self::HingeResidues => "hinge_residues",
-            Self::HingeRmsd => "hinge_rmsd",
             Self::CentroidSeqId => "centroid_seq_id",
             Self::CentroidAccession => "centroid_accession",
             Self::CentroidDescription => "centroid_description",
-            Self::CentroidLen => "centroid_len",
             Self::MemberCount => "member_count",
             Self::MatchedMemberCount => "matched_member_count",
+            _ => panic!("all other variants map through canonical_filter_field()"),
         }
     }
 
@@ -1174,5 +1199,60 @@ fn lower_select_to_projection(select: &QuerySelectSpec) -> FilterRecordProjectio
             // preserves 100% `WHERE`/`ORDER BY`/DTO parity whether or not `sequence` is selected.
             FilterBiophysicsMode::SoaQuantizedFast,
         ),
+    }
+}
+
+#[cfg(test)]
+mod ssot_parity_tests {
+    use super::SelectColumn;
+    use crate::dsl::ast::{
+        CanonicalFilterField, CompOp, FieldPredicate, NumericPredicate, PredicatePolarity,
+    };
+
+    #[test]
+    fn canonical_filter_field_metric_bijections_match_field_predicate_roundtrip() {
+        let mut biophys_count = 0usize;
+        let mut s3d_count = 0usize;
+        for &field in CanonicalFilterField::ALL {
+            if let Some(metric) = field.biophysics_metric() {
+                biophys_count += 1;
+                let pred = FieldPredicate::Biophysics1d {
+                    metric,
+                    pred: NumericPredicate::compare(CompOp::Ge, 0.0),
+                };
+                assert_eq!(pred.canonical_field(), field);
+            }
+            if let Some(metric) = field.structure_3d_metric() {
+                s3d_count += 1;
+                let pred = FieldPredicate::Structure3d {
+                    metric,
+                    pred: NumericPredicate::compare(CompOp::Ge, 1.0),
+                };
+                assert_eq!(pred.canonical_field(), field);
+            }
+        }
+        assert_eq!(biophys_count, 15);
+        assert_eq!(s3d_count, 11);
+        assert!(
+            CanonicalFilterField::TmHelices
+                .biophysics_metric()
+                .is_none()
+        );
+        assert!(
+            CanonicalFilterField::LongestIdr
+                .biophysics_metric()
+                .is_none()
+        );
+        let _ = PredicatePolarity::Positive;
+    }
+
+    #[test]
+    fn select_column_canonical_filter_field_matches_as_str_and_parse_str() {
+        for &field in CanonicalFilterField::ALL {
+            if let Some(col) = SelectColumn::parse_str(field.as_str()) {
+                assert_eq!(col.canonical_filter_field(), Some(field));
+                assert_eq!(col.as_str(), field.as_str());
+            }
+        }
     }
 }

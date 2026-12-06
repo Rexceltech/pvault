@@ -14,6 +14,7 @@ use pvault_core::types::{
     CanonicalSpan0, P3dChainId, PolymerGapRun, RawRefSeqSegment, RefSegmentTarget, Residue,
 };
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use roaring::RoaringBitmap;
 
 use crate::p3d_join::P3dJoinEntry;
 
@@ -335,4 +336,170 @@ pub(crate) fn eval_constellation_in_chain_space(
         }
     }
     Ok(false)
+}
+
+/// Evaluation scope context controlling the candidate-ceiling error hint for chain-space
+/// 3D constellation batch evaluation.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChainConstellationScopeKind {
+    ChainSubquery = 1,
+    FromStructures = 2,
+}
+
+/// Appends [`ProteinJoinAtomWindow`] entries for `entries` whose `chain_id` lies in `scope`
+/// into `batch` without sorting (call [`BatchChainJoinWindows::sort_and_dedup`] after all sources).
+pub(crate) fn push_join_entries_into_batch_windows(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    entries: &[P3dJoinEntry],
+    scope: &RoaringBitmap,
+    is_domain_vault: bool,
+    explicit_domain_s0: impl Fn(pvault_core::types::SeqId) -> Option<u16>,
+    batch: &mut BatchChainJoinWindows,
+) {
+    let view = p3d.index_view();
+    let soa_3d = view.soa_3d();
+    for &entry in entries {
+        if !scope.contains(entry.chain_id.get()) {
+            continue;
+        }
+        let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
+            continue;
+        };
+        let c_idx = entry.chain_id.get() as usize;
+        let is_experimental = soa_3d
+            .source(c_idx)
+            .is_some_and(pvault_core::types::StructureSource::is_experimental);
+        let explicit_dom =
+            pvault_core::types::SeqId::new(entry.pvault_seq_id).and_then(&explicit_domain_s0);
+        let dom_s0 = if is_domain_vault {
+            Some(explicit_dom.unwrap_or(0))
+        } else {
+            explicit_dom
+        };
+        let full_win = FullChainAtomWindow {
+            full_len: chain_entry.span_len,
+            raw_span_start: chain_entry.span_start,
+        };
+        if let Some(win) =
+            ProteinJoinAtomWindow::from_join_entry(entry, full_win, is_experimental, dom_s0)
+        {
+            batch.push(entry.chain_id, win);
+        }
+    }
+}
+
+fn eval_single_chain_constellation_preds(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    batch_windows: &BatchChainJoinWindows,
+    cid: P3dChainId,
+    preds: &[(&ConstellationSpec, crate::dsl::ast::PredicatePolarity)],
+    scratch: &mut ChainConstellationScratch,
+) -> anyhow::Result<bool> {
+    let fallback_false = || preds.iter().all(|&(_, pol)| pol.apply(false));
+    let view = p3d.index_view();
+    let Some(chain_entry) = view.chain_entry(cid) else {
+        return Ok(fallback_false());
+    };
+    if chain_entry.span_len == 0 {
+        return Ok(fallback_false());
+    }
+    let c_idx = cid.get() as usize;
+    let soa_3d = view.soa_3d();
+    let target = ChainConstellationTarget {
+        cid,
+        full_win: FullChainAtomWindow {
+            full_len: chain_entry.span_len,
+            raw_span_start: chain_entry.span_start,
+        },
+        chain_gaps: soa_3d.chain_gap_runs(c_idx),
+        ref_segments: soa_3d.chain_ref_segments(c_idx),
+    };
+    let joined_windows = batch_windows.windows_for_chain(cid);
+    let mut state0_cache = None;
+    for &(spec, polarity) in preds {
+        let matched = eval_constellation_in_chain_space(
+            p3d,
+            target,
+            joined_windows,
+            spec,
+            scratch,
+            &mut state0_cache,
+        )?;
+        if !polarity.apply(matched) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Evaluates a conjunction of `(ConstellationSpec, PredicatePolarity)` predicates across `scope`
+/// in chain space using parallel Rayon chunks (`>= 16` candidates) and pre-collected join windows.
+pub(crate) fn eval_chain_constellation_batch_with_windows(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    preds: &[(&ConstellationSpec, crate::dsl::ast::PredicatePolarity)],
+    scope: &RoaringBitmap,
+    scope_kind: ChainConstellationScopeKind,
+    build_batch_windows: impl FnOnce() -> BatchChainJoinWindows,
+) -> anyhow::Result<RoaringBitmap> {
+    use rayon::prelude::*;
+
+    if scope.is_empty() || preds.is_empty() {
+        return Ok(scope.clone());
+    }
+    let cand_count = scope.len();
+    if cand_count > crate::dsl::ast::MAX_3D_CONSTELLATION_CANDIDATES as u64 {
+        let max_cands = crate::dsl::ast::MAX_3D_CONSTELLATION_CANDIDATES;
+        match scope_kind {
+            ChainConstellationScopeKind::ChainSubquery => anyhow::bail!(
+                "3D constellation filter inside chain(...) requires at most {max_cands} candidate chains (got {cand_count}); narrow the chain(...) scope first with source, resolution, plddt, cofactor, or an outer protein pre-filter"
+            ),
+            ChainConstellationScopeKind::FromStructures => anyhow::bail!(
+                "3D constellation filter requires at most {max_cands} candidate chains (got {cand_count}); narrow the search first with a family, taxonomy, motif, or @handle pre-filter"
+            ),
+        }
+    }
+    let has_anchored = preds
+        .iter()
+        .any(|&(spec, _)| constellation_has_any_anchored_node(spec));
+    let batch_windows = if has_anchored {
+        build_batch_windows()
+    } else {
+        BatchChainJoinWindows::new()
+    };
+    let raw_ids: Vec<u32> = scope.iter().collect();
+    let eval_chunk = |chunk: &[u32]| -> anyhow::Result<Vec<u32>> {
+        let mut scratch = ChainConstellationScratch::default();
+        let mut local = Vec::new();
+        for &raw_id in chunk {
+            if let Some(cid) = P3dChainId::new(raw_id)
+                && eval_single_chain_constellation_preds(
+                    p3d,
+                    &batch_windows,
+                    cid,
+                    preds,
+                    &mut scratch,
+                )?
+            {
+                local.push(raw_id);
+            }
+        }
+        Ok(local)
+    };
+    let matched: Vec<u32> = if raw_ids.len() >= 16 {
+        let chunk_len = raw_ids
+            .len()
+            .div_ceil(rayon::current_num_threads().max(1) * 2)
+            .max(8);
+        raw_ids
+            .par_chunks(chunk_len)
+            .map(eval_chunk)
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        eval_chunk(&raw_ids)?
+    };
+    Ok(RoaringBitmap::from_sorted_iter(matched).unwrap_or_default())
 }

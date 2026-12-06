@@ -363,20 +363,50 @@ pub fn compute_wt_mpnn_context_from_backbone(
     })
 }
 
+/// Closed 3-variant coverage threshold policy for [`build_indel_3d_bundle_from_backbone`]
+/// (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IndelBackboneCoveragePolicy {
+    /// Require `mapped_atoms >= wt.len() / 2` (full-length oracle criterion).
+    FullLengthStrict = 1,
+    /// Require `mapped_atoms >= wt.len() / 2` and `mapped_atoms >= 10` (vault mode).
+    FullLengthMin10 = 2,
+    /// Require `mapped_atoms >= min(wt.len(), bb.residues.len()) / 2` and `mapped_atoms >= 10` (standalone PDB domain).
+    DomainSubstructureMin10 = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<IndelBackboneCoveragePolicy>>() == 1);
+
+impl IndelBackboneCoveragePolicy {
+    #[inline]
+    #[must_use]
+    const fn accepts(self, mapped_atoms: usize, wt_len: usize, bb_len: usize) -> bool {
+        match self {
+            Self::FullLengthStrict => mapped_atoms * 2 >= wt_len,
+            Self::FullLengthMin10 => mapped_atoms * 2 >= wt_len && mapped_atoms >= 10,
+            Self::DomainSubstructureMin10 => {
+                let min_denom = if wt_len < bb_len { wt_len } else { bb_len };
+                mapped_atoms * 2 >= min_denom && mapped_atoms >= 10
+            }
+        }
+    }
+}
+
 fn eval_optional_indel_mpnn(
     bb: &ResolvedBackbone,
     overlaid: &[Residue],
     atom_membrane_labels: Option<&[pvault_3d::mpnn::MembraneResidueLabel]>,
-    mpnn_weights: Option<&MappedMpnnWeights>,
+    mpnn_routing: Option<FitnessMpnnRoutingWeights<'_>>,
 ) -> (Option<Vec<[f32; 20]>>, MpnnConditioningProvenance) {
-    mpnn_weights
-        .and_then(|weights| {
+    mpnn_routing
+        .and_then(|routing| {
             if bb.residues.len() > MAX_MPNN_RESIDUES {
                 return None;
             }
             let mut scratch = MpnnScratch::default();
             score_fitness_tied_ddg_with_membrane_routing(
-                FitnessMpnnRoutingWeights::from_protein_handle(weights),
+                routing,
                 &FitnessMpnnTargetInput {
                     target_atoms: &bb.atoms0,
                     target_gap_runs: &bb.gap_runs,
@@ -404,8 +434,8 @@ pub fn build_indel_3d_bundle_from_backbone(
     bb: &ResolvedBackbone,
     table: &HoistedClusterEpistasisTable,
     wt: &[Residue],
-    mpnn_weights: Option<&MappedMpnnWeights>,
-    allow_domain_substructure: bool,
+    mpnn_routing: Option<FitnessMpnnRoutingWeights<'_>>,
+    coverage_policy: IndelBackboneCoveragePolicy,
 ) -> Option<ResolvedIndel3dBundle> {
     let proj_atom = FrameProjection::<Construct, ModelAtom>::build(wt, &bb.residues);
     let mut overlaid = bb.residues.clone();
@@ -420,12 +450,7 @@ pub fn build_indel_3d_bundle_from_backbone(
             mapped_atoms += 1;
         }
     }
-    let min_denom = if allow_domain_substructure {
-        wt.len().min(bb.residues.len())
-    } else {
-        wt.len()
-    };
-    if mapped_atoms * 2 < min_denom || mapped_atoms < 10 {
+    if !coverage_policy.accepts(mapped_atoms, wt.len(), bb.residues.len()) {
         return None;
     }
 
@@ -458,7 +483,7 @@ pub fn build_indel_3d_bundle_from_backbone(
     let msa_context = MsaFusionContext::from_table(table, wt_id_frac);
     let atom_membrane_labels = build_atom_membrane_labels(wt, &wt_to_atom, bb.atoms0.len());
     let (mpnn_ddg_opt, provenance) =
-        eval_optional_indel_mpnn(bb, &overlaid, atom_membrane_labels.as_deref(), mpnn_weights);
+        eval_optional_indel_mpnn(bb, &overlaid, atom_membrane_labels.as_deref(), mpnn_routing);
     let atom_reliability = build_atom_reliability_for_backbone(
         bb,
         wt,

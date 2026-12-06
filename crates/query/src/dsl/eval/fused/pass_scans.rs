@@ -430,6 +430,46 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         Ok(true)
     }
 
+    /// Shared tiny-candidate (`<= 128` `SeqId`s) Pass-1 cluster point-probe loop (`INV-TINY-CANDIDATE-PROBE`).
+    fn probe_tiny_candidates_with<F>(
+        plan: &FusedAndPlan<'_>,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        cands: &RoaringBitmap,
+        mut extra_matches: F,
+    ) -> crate::reader::ClusterFilterOutcome
+    where
+        F: FnMut(u32, SeqId, pvault_core::types::ClusterId) -> bool,
+    {
+        let multi_end = view.header().multi_member_seq_end;
+        let can_singleton = plan.can_match_any_singleton();
+        let mut out = crate::reader::ClusterFilterOutcome::default();
+        let mut last_cid: Option<u32> = None;
+        for raw_id in cands {
+            if u64::from(raw_id) >= multi_end && !can_singleton {
+                continue;
+            }
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some(cid) = view.cluster_id_for_seq(seq_id) else {
+                continue;
+            };
+            let Some(cmeta) = view.cluster_meta(cid) else {
+                continue;
+            };
+            if !plan.matches_cluster_pass1(view, cid, &cmeta) || !extra_matches(raw_id, seq_id, cid)
+            {
+                continue;
+            }
+            out.bitmap.insert(raw_id);
+            if last_cid != Some(cid.get()) {
+                out.matched_cluster_count += 1;
+                last_cid = Some(cid.get());
+            }
+        }
+        out
+    }
+
     /// Direct point-probe evaluation for tiny candidate sets (`<= 128` `SeqId`s), avoiding
     /// parallel superblock/shard scan dispatch (`INV-TINY-CANDIDATE-PROBE`).
     fn probe_tiny_candidates_pipelined(
@@ -444,35 +484,16 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         if needs_soa && soa.is_none() {
             return crate::reader::ClusterFilterOutcome::default();
         }
-        let multi_end = view.header().multi_member_seq_end;
-        let can_singleton = plan.can_match_any_singleton();
-        let mut out = crate::reader::ClusterFilterOutcome::default();
-        let mut last_cid: Option<u32> = None;
-        for raw_id in cands {
-            if u64::from(raw_id) >= multi_end && !can_singleton {
-                continue;
-            }
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some(cid) = view.cluster_id_for_seq(seq_id) else {
-                continue;
-            };
-            let Some(cmeta) = view.cluster_meta(cid) else {
-                continue;
-            };
-            if !plan.matches_cluster_pass1(view, cid, &cmeta) {
-                continue;
-            }
+        Self::probe_tiny_candidates_with(plan, view, cands, |raw_id, seq_id, cid| {
             let Some(entry) = view.seq_entry(seq_id) else {
-                continue;
+                return false;
             };
             if !plan.matches_seq_dir_pass2(entry) {
-                continue;
+                return false;
             }
             if let Some(soa_view) = &soa {
                 if !plan.termini_filter.matches_soa(soa_view, raw_id as usize) {
-                    continue;
+                    return false;
                 }
                 if fuse_exact_biophys
                     && !soa_view.evaluate_member_for_cluster(
@@ -482,16 +503,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                         usize::try_from(cid.get()).unwrap_or(usize::MAX),
                     )
                 {
-                    continue;
+                    return false;
                 }
             }
-            out.bitmap.insert(raw_id);
-            if last_cid != Some(cid.get()) {
-                out.matched_cluster_count += 1;
-                last_cid = Some(cid.get());
-            }
-        }
-        out
+            true
+        })
     }
 
     fn probe_tiny_candidates_cluster_pass1(
@@ -499,32 +515,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         view: &pvault_storage::format::PinnedIndexView<'_>,
         cands: &RoaringBitmap,
     ) -> crate::reader::ClusterFilterOutcome {
-        let multi_end = view.header().multi_member_seq_end;
-        let can_singleton = plan.can_match_any_singleton();
-        let mut out = crate::reader::ClusterFilterOutcome::default();
-        let mut last_cid: Option<u32> = None;
-        for raw_id in cands {
-            if u64::from(raw_id) >= multi_end && !can_singleton {
-                continue;
-            }
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some(cid) = view.cluster_id_for_seq(seq_id) else {
-                continue;
-            };
-            let Some(cmeta) = view.cluster_meta(cid) else {
-                continue;
-            };
-            if !plan.matches_cluster_pass1(view, cid, &cmeta) {
-                continue;
-            }
-            out.bitmap.insert(raw_id);
-            if last_cid != Some(cid.get()) {
-                out.matched_cluster_count += 1;
-                last_cid = Some(cid.get());
-            }
-        }
-        out
+        Self::probe_tiny_candidates_with(plan, view, cands, |_, _, _| true)
     }
 }

@@ -22,15 +22,12 @@ pub use crate::dsl::{
     FieldPredicate, FilterClusterSortOrder, FilterExpr, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterSortChain, FilterSortOrder,
     FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES,
-    MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_DELTA_CANDIDATES, MAX_EXACT_SCAN_CANDIDATES,
-    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS,
-    MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate, PredicatePolarity, ResidueAtomAnchor,
-    SelectColumn, StringMatchPredicate, Structure3dMetric,
+    MAX_CONSTELLATION_CONSTRAINTS, MAX_EXPORT_ROWS, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
+    NumericPredicate, PredicatePolarity, ResidueAtomAnchor, SelectColumn,
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::{
-    EpistasisPoolPass2Policy, P3dSearchFilterCtx, PoolEscalationState, PrositeScanMode,
-    Structural3DiSearchParams, ViolationSeverityTier,
+    EpistasisPoolPass2Policy, PrositeScanMode, Structural3DiSearchParams, ViolationSeverityTier,
 };
 pub use catalog::{
     AuditRequestSelector, ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy,
@@ -38,52 +35,54 @@ pub use catalog::{
 };
 pub use colabfold::{ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions};
 pub use discovery::{
-    CrossVaultDedupSet, EvaluatedFederatedVaults, FederatedClusterFilterPageRequest,
-    HoistedEpistasisBuildOptions, encode_cluster_centroid_fasta,
-    federated_evaluate_vault_bitmaps_with_summary, federated_explain_filter_metadata,
-    federated_explain_filter_metadata_with_mode, federated_export_filtered_cluster_fasta,
-    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_lookup,
-    federated_materialize_cluster_page_from_bitmaps, federated_materialize_filtered_cluster_page,
-    federated_materialize_filtered_seq_page, federated_materialize_seq_page_from_bitmaps,
-    federated_resolve_domain_architecture, federated_search_3di_by_query_str,
-    federated_search_3di_with_params, federated_search_3di_with_resolution_siblings,
-    federated_search_homologs, federated_search_prosite, project_chain_ca_coords_onto_anchor,
-    resolve_aligned_ca_coords_from_p3d, validate_cluster_sort_window,
+    EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, HoistedEpistasisBuildOptions,
+    encode_cluster_centroid_fasta, federated_evaluate_vault_bitmaps_with_summary,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_lookup, federated_materialize_cluster_page_from_bitmaps,
+    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
+    federated_materialize_seq_page_from_bitmaps, federated_resolve_domain_architecture,
+    federated_search_homologs, resolve_aligned_ca_coords_from_p3d, validate_cluster_sort_window,
+};
+#[cfg(test)]
+pub(crate) use discovery::{
+    federated_explain_filter_metadata, federated_export_filtered_cluster_fasta,
+};
+pub(crate) use discovery::{
+    federated_explain_filter_metadata_with_mode, federated_export_filtered_fasta,
+    federated_search_3di_with_resolution_siblings, federated_search_prosite,
 };
 pub use dto::{
     BufferZoneVerdict, CleavageMatureProfileDto, ClusterInspectionDto, ConformationComparisonDto,
-    ConformationFilter, ConservedColumnDto, ConstellationBatchReportDto, ConstellationChainHitDto,
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, ConstructRescueReportDto, FederatedDedupMode, Geometry3dQuery,
-    Geometry3dReportDto, HomologClusterHitDto, HomologSearchDto, HomologSortOrder,
-    HostNDegronOutcomeDto, InspectSelector, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
-    LengthWindow, LinkerClass, LookupEnrichment, MAX_CONTACT_PAIRS, MapExcisionOutcome,
-    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
-    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto,
-    ProssRescueMutationDto, ProssRescueSource, ResidueContactMeasurementDto, ResidueContactQuery,
-    ResidueEvolutionaryPrior, SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto,
+    ConformationFilter, ConservedColumnDto, ConstructCompartmentIntent,
+    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+    FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto, HomologClusterHitDto,
+    HomologSearchDto, HomologSortOrder, HostNDegronOutcomeDto, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, LinkerClass, LookupEnrichment, MapExcisionOutcome, Measure3dTarget,
+    MetadataFilterSpec, MetadataFilterSummaryDto, NDegronAuditDto, NDegronPathway,
+    NDegronStabilityTier, ProssRescueMutationDto, ProssRescueSource, ResidueContactMeasurementDto,
+    ResidueContactQuery, ResidueEvolutionaryPrior, SequenceLookupRecordDto, SerpPatchDto,
     StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto,
     VaultOverviewDto, VaultSectionDto, classify_buffer_zone_ph74, evaluate_n_degron_audit,
+};
+pub(crate) use dto::{
+    MetadataFilterReport, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,
 };
 pub use filter::{
     ClusterPageMaterializeOpts, QueryClustersReportDto, QueryStatementExecOptions,
     QueryStatementOutcome, QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
     StructureChainHydration, execute_structures_query_statement,
-    execute_vault_group_query_statement, materialize_structure_chain_dto,
-    materialize_structure_chain_dto_with_hydration, page_request_for_query_statement,
+    execute_vault_group_query_statement, materialize_structure_chain_dto_with_hydration,
     select_sorted_p3d_chain_ids,
 };
 pub use mpnn::{
     CANONICAL_MPNN_BUNDLE_SLOTS, FitnessMpnnRoutingWeights, FitnessMpnnTargetInput,
     MEMBRANE_MPNN_WEIGHTS_FILENAME, MappedMpnnWeights, Mpnn3dSourcePresence, MpnnBundleInventory,
-    MpnnInspectStatus, MpnnInvalidFileDetail, MpnnLoadPolicy, MpnnModelDescriptor, MpnnModelSet,
-    MpnnRuntimeStatus, PROTEIN_MPNN_002_WEIGHTS_FILENAME, PROTEIN_MPNN_WEIGHTS_FILENAME,
-    PVAULT_ALLOW_NO_MPNN_ENV, PVAULT_MPNN_DIR_ENV, ResolvedMpnnBundle,
-    SOLUBLE_MPNN_WEIGHTS_FILENAME, probe_mpnn_inspect_status, probe_mpnn_inspect_status_with_env,
+    MpnnInspectStatus, MpnnLoadPolicy, MpnnModelDescriptor, MpnnModelSet, MpnnRuntimeStatus,
+    PROTEIN_MPNN_002_WEIGHTS_FILENAME, PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_ALLOW_NO_MPNN_ENV,
+    PVAULT_MPNN_DIR_ENV, ResolvedMpnnBundle, SOLUBLE_MPNN_WEIGHTS_FILENAME,
+    probe_mpnn_inspect_status, probe_mpnn_inspect_status_with_env,
     resolve_mpnn_bundle_for_base_dir, resolve_mpnn_bundle_for_vault_path,
-    resolve_mpnn_bundle_with_env_and_probe_dirs, resolve_mpnn_bundle_with_probe_dirs,
-    score_fitness_tied_ddg_with_membrane_routing,
+    resolve_mpnn_bundle_with_env_and_probe_dirs, score_fitness_tied_ddg_with_membrane_routing,
 };
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,
@@ -93,22 +92,22 @@ pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto
 
 pub use crate::p3d_join as p3d_join_cache;
 pub use crate::p3d_join::{
-    CertifiedChainJoinWindow, ClusterCompartmentConsensus, MAX_DENSE_SEQ_OFFSET_SEQS,
-    P3D_JOIN_LEGACY_V8_VERSION, P3D_JOIN_LEGACY_V9_VERSION, P3D_JOIN_MAGIC, P3D_JOIN_VERSION,
+    CertifiedChainJoinWindow, P3D_JOIN_VERSION, P3dJoinEntriesView, P3dJoinEntry, P3dJoinFlags,
+    P3dJoinIndex, P3dJoinLoadPolicy, P3dJoinParentStamp, RawSlice3dSummary, p3djoin_companion_path,
+    try_load_p3djoin_sidecar,
+};
+pub(crate) use crate::p3d_join::{
+    ClusterCompartmentConsensus, P3D_JOIN_LEGACY_V8_VERSION, P3D_JOIN_LEGACY_V9_VERSION,
     P3dChainToSeqMap, P3dClusterCompartmentMap, P3dClusterPdbIndex, P3dJoinEntries,
-    P3dJoinEntriesView, P3dJoinEntry, P3dJoinFlags, P3dJoinIndex, P3dJoinLoadPolicy,
-    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, P3dMultiChainCounts, P3dSeqToChainOffsets,
-    P3dSliceSummaries, RawClusterCompartmentEntry, RawClusterPdbEntry, RawP3dJoinV9ExtHeader,
-    RawP3dJoinV10ExtHeader, RawSlice3dSummary, SLICE_FLAG_HAS_DSSP, SLICE_FLAG_HAS_QUALITY,
-    SLICE_FLAG_VALID_MASK, SLICE_PLDDT_UNAVAILABLE, SLICE_SS_UNAVAILABLE, build_multi_chain_counts,
-    build_seq_to_chain_offsets, p3djoin_companion_path, save_p3djoin_sidecar,
-    try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
+    P3dJoinSidecarRefreshStats, P3dSliceSummaries, RawClusterCompartmentEntry, RawClusterPdbEntry,
+    SLICE_FLAG_HAS_DSSP, SLICE_FLAG_HAS_QUALITY, SLICE_PLDDT_UNAVAILABLE, build_multi_chain_counts,
+    build_seq_to_chain_offsets, save_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 pub use p3d_chain_filter::{
-    collect_primary_and_domain_seq_ids_for_chain, collect_service_seq_ids_for_chains,
-    eval_p3d_chain_filter_expr, eval_p3d_chain_filter_expr_with_precision,
-    project_service_seq_bitmap_to_chains, resolve_joined_accession_for_chain,
+    collect_primary_and_domain_seq_ids_for_chain, eval_p3d_chain_filter_expr_with_precision,
 };
+#[cfg(test)]
+pub(crate) use p3d_chain_filter::{collect_service_seq_ids_for_chains, eval_p3d_chain_filter_expr};
 pub use projection::{
     ProjectedClusterRecord, ProjectedStructureChain, ProjectedVaultRecord,
     format_projected_cluster_tsv_cell, format_projected_structure_tsv_cell,
@@ -416,19 +415,6 @@ impl<S: VaultStorage> VaultService<S> {
         self
     }
 
-    /// Attaches an optional zero-copy [`MpnnModelSet`] handle.
-    #[must_use]
-    pub fn with_opt_mpnn_models(mut self, models: Option<Arc<MpnnModelSet>>) -> Self {
-        let filtered = models.filter(|m| !m.is_empty());
-        if let Some(ref m) = filtered
-            && let Some(inv) = m.bundle_inventory()
-        {
-            self.mpnn_status = MpnnRuntimeStatus::LoadedFullBundle(inv);
-        }
-        self.mpnn_models = filtered;
-        self
-    }
-
     /// Attaches a complete fail-closed [`ResolvedMpnnBundle`] (updating both mapped weights and
     /// [`MpnnRuntimeStatus`] atomically, `INV-MPNN-FAIL-CLOSED-1`).
     #[must_use]
@@ -443,16 +429,6 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn with_mpnn_disabled_by_flag(mut self) -> Self {
         self.mpnn_models = None;
         self.mpnn_status = MpnnRuntimeStatus::DisabledByFlag;
-        self
-    }
-
-    /// Stamps the closed [`MpnnRuntimeStatus`] on this service.
-    #[must_use]
-    pub fn with_mpnn_status(mut self, status: MpnnRuntimeStatus) -> Self {
-        if !status.is_loaded() {
-            self.mpnn_models = None;
-        }
-        self.mpnn_status = status;
         self
     }
 

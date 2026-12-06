@@ -499,13 +499,6 @@ impl MappedMpnnWeights {
         self.membrane.as_ref()
     }
 
-    /// Borrows a `< 1 µs` zero-copy [`MpnnWeightsView`] over the attached `MembraneMPNN`
-    /// specialist, or `Ok(None)` when no `MembraneMPNN` specialist is attached.
-    #[inline]
-    pub fn membrane_view(&self) -> Result<Option<MpnnWeightsView<'_>>, MpnnFormatError> {
-        self.membrane.as_deref().map(Self::primary_view).transpose()
-    }
-
     /// Returns the validated [`MpnnModelKind`].
     #[inline]
     #[must_use]
@@ -687,9 +680,10 @@ impl MpnnModelSet {
 
     /// Returns the preferred `PROSS` rescue model handle: `SolubleMPNN` when present, falling back
     /// cleanly to `ProteinMPNN` when only `proteinmpnn_v48_020.pvmpnn` is installed (never `MembraneMPNN`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn rescue_weights(&self) -> Option<(&Arc<MappedMpnnWeights>, MpnnModelKind)> {
+    pub(crate) fn rescue_weights(&self) -> Option<(&Arc<MappedMpnnWeights>, MpnnModelKind)> {
         if let Some(sol) = self.soluble_mpnn.as_ref() {
             Some((sol, MpnnModelKind::SolubleMpnn))
         } else {
@@ -709,13 +703,6 @@ impl MpnnModelSet {
     pub fn discover_from_dir_strict(dir: &Path) -> anyhow::Result<Self> {
         let (set, _inv) = load_full_bundle_from_dir_strict(dir, "explicit MPNN directory")?;
         Ok(set)
-    }
-
-    /// Wraps `self` in `Some(Arc::new(self))` iff non-empty, else `None` (`0 B` overhead when absent).
-    #[inline]
-    #[must_use]
-    pub fn into_opt_arc(self) -> Option<Arc<Self>> {
-        (!self.is_empty()).then(|| Arc::new(self))
     }
 }
 

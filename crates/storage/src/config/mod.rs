@@ -300,6 +300,17 @@ impl IngestResourceConfig {
     }
 }
 
+const DEFAULT_MAX_EXACT_SCAN_CANDIDATES_USIZE: usize = 67_108_864;
+const DEFAULT_MAX_EXACT_DELTA_CANDIDATES_USIZE: usize = 2_097_152;
+
+/// Canonical default total candidate sequence ceiling for interactive Pass 3A exact `.pvpack`
+/// motif, continuous-float, or tie-band evaluation (`67,108,864`).
+pub const DEFAULT_MAX_EXACT_SCAN_CANDIDATES: u64 = DEFAULT_MAX_EXACT_SCAN_CANDIDATES_USIZE as u64;
+
+/// Canonical default multi-member delta candidate sequence ceiling for interactive Pass 3A exact
+/// `.pvpack` evaluation (`2,097,152`).
+pub const DEFAULT_MAX_EXACT_DELTA_CANDIDATES: u64 = DEFAULT_MAX_EXACT_DELTA_CANDIDATES_USIZE as u64;
+
 /// Query and export pipeline resource parameters (`[query]` section in `pvault.toml`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryResourceConfig {
@@ -558,10 +569,10 @@ impl PvaultResourceConfig {
                     ItemCountCeiling::new_const(8),
                 ),
                 max_exact_scan_candidates: SourcedValue::hardware_default(
-                    ItemCountCeiling::new_const(67_108_864),
+                    ItemCountCeiling::new_const(DEFAULT_MAX_EXACT_SCAN_CANDIDATES_USIZE),
                 ),
                 max_exact_delta_candidates: SourcedValue::hardware_default(
-                    ItemCountCeiling::new_const(2_097_152),
+                    ItemCountCeiling::new_const(DEFAULT_MAX_EXACT_DELTA_CANDIDATES_USIZE),
                 ),
                 max_description_scan_pages: SourcedValue::hardware_default(
                     ItemCountCeiling::new_const(1_048_576),

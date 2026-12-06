@@ -7,13 +7,12 @@
 
 use std::sync::Arc;
 
-use pvault_3d::{ConstellationSpec, MAX_3D_CONSTELLATION_CANDIDATES};
-use pvault_core::types::{P3dChainId, Residue, SeqId, StructureSource, VaultEntityKind};
+use pvault_3d::ConstellationSpec;
+use pvault_core::types::{P3dChainId, Residue, SeqId, VaultEntityKind};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::metadata::MonotonicRunBitmap;
 use pvault_storage::p3d::{AccessionDomainQuery, LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::reader::VaultReader;
-use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::dsl::ast::{
@@ -23,11 +22,7 @@ use crate::dsl::eval::context::{DslEval, DslVaultEnv};
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 
 use super::bitset::{ChainPassBitset, P3dPredicateSplit};
-use super::constellation_window::{
-    BatchChainJoinWindows, ChainConstellationScratch, ChainConstellationTarget,
-    FullChainAtomWindow, ProteinJoinAtomWindow, constellation_has_any_anchored_node,
-    eval_constellation_in_chain_space,
-};
+use super::constellation_window::{BatchChainJoinWindows, constellation_has_any_anchored_node};
 use super::join_eval::project_chain_bitset_to_seqs;
 use super::{P3dBaseGuarantee, P3dCandidateScope};
 
@@ -350,7 +345,7 @@ fn resolve_join_chain_scope(
             join_idx.project_seq_bitmap_to_chains(cands.as_ref(), None)
         }
         P3dCandidateScope::AllAccMatches => {
-            if expr_contains_constellation(inner) {
+            if inner.contains_constellation() {
                 let mut linked = MonotonicRunBitmap::new();
                 for raw_cid in 0..num_chains {
                     if let Some(cid) = P3dChainId::new(raw_cid)
@@ -365,24 +360,6 @@ fn resolve_join_chain_scope(
                 all.insert_range(0..num_chains);
                 all
             }
-        }
-    }
-}
-
-fn expr_contains_constellation(expr: &FilterExpr) -> bool {
-    match expr {
-        FilterExpr::All
-        | FilterExpr::Empty
-        | FilterExpr::Abs(_)
-        | FilterExpr::Handle(_)
-        | FilterExpr::Bitmap(_) => false,
-        FilterExpr::Pred(p) => matches!(p, FieldPredicate::StructureConstellation { .. }),
-        FilterExpr::ClustersOf(inner)
-        | FilterExpr::Chain(inner)
-        | FilterExpr::Protein(inner)
-        | FilterExpr::Not(inner) => expr_contains_constellation(inner),
-        FilterExpr::And(children) | FilterExpr::Or(children) => {
-            children.iter().any(expr_contains_constellation)
         }
     }
 }
@@ -514,7 +491,7 @@ fn eval_chain_space_and(
         }
     }
 
-    other_exprs.sort_by_key(|e| (expr_contains_constellation(e), e.max_cost_tier() as u8));
+    other_exprs.sort_by_key(|e| (e.contains_constellation(), e.max_cost_tier() as u8));
     for sub in other_exprs {
         running = eval_chain_space_expr(ctx, sub, &running)?;
         if running.is_empty() {
@@ -574,7 +551,7 @@ fn eval_chain_space_or(
     let mut order: Vec<usize> = (0..children.len()).collect();
     order.sort_by_key(|&i| {
         (
-            expr_contains_constellation(&children[i]),
+            children[i].contains_constellation(),
             children[i].max_cost_tier() as u8,
         )
     });
@@ -658,82 +635,17 @@ fn collect_batch_join_windows(
     } else {
         return batch;
     };
-    let view = p3d.index_view();
-    let soa_3d = view.soa_3d();
     let is_domain_vault = win_ctx.parent_reader_kind == VaultEntityKind::DomainSlice;
-    for &entry in entries {
-        if !scope.contains(entry.chain_id.get()) {
-            continue;
-        }
-        let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
-            continue;
-        };
-        let c_idx = entry.chain_id.get() as usize;
-        let is_experimental = soa_3d
-            .source(c_idx)
-            .is_some_and(StructureSource::is_experimental);
-        let explicit_dom = SeqId::new(entry.pvault_seq_id).and_then(win_ctx.explicit_domain_s0);
-        let dom_s0 = if is_domain_vault {
-            Some(explicit_dom.unwrap_or(0))
-        } else {
-            explicit_dom
-        };
-        let full_win = FullChainAtomWindow {
-            full_len: chain_entry.span_len,
-            raw_span_start: chain_entry.span_start,
-        };
-        if let Some(win) =
-            ProteinJoinAtomWindow::from_join_entry(entry, full_win, is_experimental, dom_s0)
-        {
-            batch.push(entry.chain_id, win);
-        }
-    }
+    super::constellation_window::push_join_entries_into_batch_windows(
+        p3d,
+        entries,
+        scope,
+        is_domain_vault,
+        win_ctx.explicit_domain_s0,
+        &mut batch,
+    );
     batch.sort_and_dedup();
     batch
-}
-
-fn eval_single_chain_constellations(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    batch_windows: &BatchChainJoinWindows,
-    cid: P3dChainId,
-    preds: &[(&ConstellationSpec, PredicatePolarity)],
-    scratch: &mut ChainConstellationScratch,
-) -> anyhow::Result<bool> {
-    let fallback_false = || preds.iter().all(|&(_, pol)| pol.apply(false));
-    let view = p3d.index_view();
-    let Some(chain_entry) = view.chain_entry(cid) else {
-        return Ok(fallback_false());
-    };
-    if chain_entry.span_len == 0 {
-        return Ok(fallback_false());
-    }
-    let c_idx = cid.get() as usize;
-    let soa_3d = view.soa_3d();
-    let target = ChainConstellationTarget {
-        cid,
-        full_win: FullChainAtomWindow {
-            full_len: chain_entry.span_len,
-            raw_span_start: chain_entry.span_start,
-        },
-        chain_gaps: soa_3d.chain_gap_runs(c_idx),
-        ref_segments: soa_3d.chain_ref_segments(c_idx),
-    };
-    let joined_windows = batch_windows.windows_for_chain(cid);
-    let mut state0_cache = None;
-    for &(spec, polarity) in preds {
-        let matched = eval_constellation_in_chain_space(
-            p3d,
-            target,
-            joined_windows,
-            spec,
-            scratch,
-            &mut state0_cache,
-        )?;
-        if !polarity.apply(matched) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn eval_chain_constellation_batch(
@@ -742,52 +654,13 @@ fn eval_chain_constellation_batch(
     preds: &[(&ConstellationSpec, PredicatePolarity)],
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    if scope.is_empty() || preds.is_empty() {
-        return Ok(scope.clone());
-    }
-    let cand_count = scope.len();
-    if cand_count > MAX_3D_CONSTELLATION_CANDIDATES as u64 {
-        anyhow::bail!(
-            "3D constellation filter inside chain(...) requires at most {MAX_3D_CONSTELLATION_CANDIDATES} candidate chains (got {cand_count}); narrow the chain(...) scope first with source, resolution, plddt, cofactor, or an outer protein pre-filter"
-        );
-    }
-    let has_anchored = preds
-        .iter()
-        .any(|&(spec, _)| constellation_has_any_anchored_node(spec));
-    let batch_windows = if has_anchored {
-        collect_batch_join_windows(p3d, win_ctx, scope)
-    } else {
-        BatchChainJoinWindows::new()
-    };
-    let raw_ids: Vec<u32> = scope.iter().collect();
-    let eval_chunk = |chunk: &[u32]| -> anyhow::Result<Vec<u32>> {
-        let mut scratch = ChainConstellationScratch::default();
-        let mut local = Vec::new();
-        for &raw_id in chunk {
-            if let Some(cid) = P3dChainId::new(raw_id)
-                && eval_single_chain_constellations(p3d, &batch_windows, cid, preds, &mut scratch)?
-            {
-                local.push(raw_id);
-            }
-        }
-        Ok(local)
-    };
-    let matched: Vec<u32> = if raw_ids.len() >= 16 {
-        let chunk_len = raw_ids
-            .len()
-            .div_ceil(rayon::current_num_threads().max(1) * 2)
-            .max(8);
-        raw_ids
-            .par_chunks(chunk_len)
-            .map(eval_chunk)
-            .collect::<anyhow::Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect()
-    } else {
-        eval_chunk(&raw_ids)?
-    };
-    Ok(RoaringBitmap::from_sorted_iter(matched).unwrap_or_default())
+    super::constellation_window::eval_chain_constellation_batch_with_windows(
+        p3d,
+        preds,
+        scope,
+        super::constellation_window::ChainConstellationScopeKind::ChainSubquery,
+        || collect_batch_join_windows(p3d, win_ctx, scope),
+    )
 }
 
 #[cfg(test)]

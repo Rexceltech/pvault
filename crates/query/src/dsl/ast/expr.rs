@@ -149,6 +149,23 @@ impl FilterExpr {
         }
     }
 
+    /// Returns `true` iff this expression subtree contains at least one 3D `ConstellationSpec`
+    /// (`triad`) predicate.
+    #[must_use]
+    pub(crate) fn contains_constellation(&self) -> bool {
+        match self {
+            Self::All | Self::Empty | Self::Abs(_) | Self::Handle(_) | Self::Bitmap(_) => false,
+            Self::Pred(p) => matches!(p, FieldPredicate::StructureConstellation { .. }),
+            Self::ClustersOf(inner)
+            | Self::Chain(inner)
+            | Self::Protein(inner)
+            | Self::Not(inner) => inner.contains_constellation(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::contains_constellation)
+            }
+        }
+    }
+
     /// Combines `self` and `other` with logical `AND`, flattening nested `And` nodes and eliding `All`.
     #[must_use]
     pub fn and(self, other: Self) -> Self {

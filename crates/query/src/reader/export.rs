@@ -466,6 +466,7 @@ pub trait VaultExportExt<S: VaultStorage> {
         subsampling: MsaSubsamplingMode,
     ) -> anyhow::Result<ExportedA3mSlab>;
 
+    #[cfg(test)]
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String;
 
     fn format_member_a3m_header_with_span(
@@ -610,6 +611,7 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         Ok(subsample_exported_a3m_slab(slab, post_mode))
     }
 
+    #[cfg(test)]
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String {
         let seq_len = self.seq_entry(seq_id).map_or(0, |e| e.seq_len);
         let default_span = match header_format {
@@ -738,12 +740,7 @@ impl AfClusterDbscanResult {
 
 #[inline]
 fn fnv1a_row_hash(row: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in row {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    pvault_core::hash::Fnv1a64::hash_bytes(row)
 }
 
 /// Computes canonical intrinsic ordering `(row_hash, row_bytes)` over `n_rows` flat rows of width
@@ -2314,34 +2311,6 @@ pub fn subsample_exported_a3m_slab(
     }
 }
 
-/// Serializes exported `.a3m` rows into a contiguous byte buffer with an optional provenance header comment line.
-#[must_use]
-pub fn format_exported_a3m_bytes(
-    rows: &[ExportedA3mRow],
-    provenance_comment: Option<&str>,
-) -> Vec<u8> {
-    let est_row_bytes = rows.first().map_or(160, |r| r.a3m_ascii.len() + 32);
-    let mut out = Vec::with_capacity(
-        rows.len().min(1024).saturating_mul(est_row_bytes)
-            + provenance_comment.map_or(0, str::len)
-            + 64,
-    );
-    if let Some(comment) = provenance_comment {
-        out.extend_from_slice(comment.as_bytes());
-        if !comment.ends_with('\n') {
-            out.push(b'\n');
-        }
-    }
-    for row in rows {
-        out.push(b'>');
-        out.extend_from_slice(row.header.as_bytes());
-        out.push(b'\n');
-        out.extend_from_slice(&row.a3m_ascii);
-        out.push(b'\n');
-    }
-    out
-}
-
 /// Allocates a global row budget (`max_total`) across $K$ clusters with upper bounds `capacities[k]`
 /// using pre-decode stratified water-filling (`INV-CF-STRATIFIED-SELECT-2`):
 /// 1. Every non-empty cluster (`capacities[k] >= 1`) receives `1` base row (its centroid) up to `max_total`.
@@ -2631,7 +2600,8 @@ pub fn select_coverage_aware_range_ids<S: VaultStorage>(
 /// Evaluates exact `(query_coverage_pct, query_identity_pct)` for a projected `.a3m` row against `query_ascii`.
 #[inline]
 #[must_use]
-pub fn compute_projected_a3m_cov_and_qid(query_ascii: &[u8], a3m_ascii: &[u8]) -> (u8, u8) {
+#[cfg(test)]
+pub(crate) fn compute_projected_a3m_cov_and_qid(query_ascii: &[u8], a3m_ascii: &[u8]) -> (u8, u8) {
     let q_len = query_ascii.len();
     if q_len == 0 {
         return (0, 0);

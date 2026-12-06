@@ -20,9 +20,10 @@ mod projection;
 mod tests;
 
 use crate::reader::export::ExportedA3mSlab;
-pub use crate::reader::export::{
-    compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
-    select_coverage_aware_range_ids, select_strided_range_ids, select_strided_slice_ids,
+#[cfg(test)]
+use crate::reader::export::{compute_projected_a3m_cov_and_qid, select_strided_range_ids};
+pub(crate) use crate::reader::export::{
+    compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
 use crate::reader::search::{HomologSearchParams, SeedCentroidEntry, VaultSearchExt};
 use crate::reader::{
@@ -36,24 +37,22 @@ use pvault_storage::backend::VaultStorage;
 use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU16, NonZeroU32};
 
+use fasta::resolve_disjoint_colabfold_query_ids;
 pub(crate) use fasta::resolve_disjoint_header_tokens;
 pub use fasta::{
     extract_canonical_query_accession, lookup_header_accession_seq_id, parse_colabfold_fasta,
-    resolve_disjoint_colabfold_query_ids, sanitize_glued_sv_suffix,
+    sanitize_glued_sv_suffix,
 };
 pub(crate) use multimer::synthesize_paired_msa_with_precomputed;
 pub use multimer::{
-    ChainTaxonCladeProfile, CladeCountEntry, CladeProjectionCache, CrossChainDiscordanceMatrix,
-    DEFAULT_OPERON_MAX_RANK_DELTA, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES,
-    MAX_ISOLATED_OUTLIER_CLADE_SPECIES, MIN_CLADE_PROFILE_SPECIES, MajorCladeAnchor,
-    MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa,
-    OUTLIER_CLADE_FRACTION_INV, TAX_ID_OTHER_SEQUENCES_ROOT, TAX_ID_SYNTHETIC_CONSTRUCT,
-    TAX_ID_UNIDENTIFIED, TarArchiveEntry, TaxonCladeSupport, build_colabfold_tar_gz,
-    collect_paired_species_summary_and_taxa_from_hits, count_paired_species_and_operons_from_hits,
-    extract_accession_numeric_id, is_scalar_synthetic_or_unidentified_tax_id,
-    is_sub_order_lca_tax_id, is_synthetic_or_vector_tax_id, resolve_operon_numeric_id,
+    CladeProjectionCache, DEFAULT_OPERON_MAX_RANK_DELTA, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES,
+    MajorCladeAnchor, MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa,
+    TarArchiveEntry, build_colabfold_tar_gz, collect_paired_species_summary_and_taxa_from_hits,
+    count_paired_species_and_operons_from_hits, extract_accession_numeric_id,
+    is_synthetic_or_vector_tax_id, resolve_operon_numeric_id,
 };
-pub use projection::filter_and_stratify_projected_rows;
+#[cfg(test)]
+use projection::filter_and_stratify_projected_rows;
 pub(crate) use projection::{
     DirectPssmRealignSpec, align_centroid_for_projection_slices, build_cluster_expansion_pssm,
     clip_a3m_terminal_target_overhangs_in_place, compute_projected_indel_profile,
@@ -946,18 +945,6 @@ impl PairedMsaSlab {
 
     #[inline]
     #[must_use]
-    pub fn row_chain_seq_ends_slice(&self, idx: usize) -> &[u32] {
-        let stride = usize::from(self.num_chains);
-        if stride == 0 || idx >= self.rows.len() {
-            return &[];
-        }
-        let start = idx * stride;
-        let end = start + stride;
-        self.row_chain_seq_ends.get(start..end).unwrap_or(&[])
-    }
-
-    #[inline]
-    #[must_use]
     pub fn row_member_seq_ids(&self, idx: usize) -> &[Option<SeqId>] {
         let stride = usize::from(self.num_chains);
         if stride == 0 || idx >= self.rows.len() {
@@ -966,15 +953,6 @@ impl PairedMsaSlab {
         let start = idx * stride;
         let end = start + stride;
         self.member_seq_ids.get(start..end).unwrap_or(&[])
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn row_member_seq_id(&self, row_idx: usize, chain_idx: usize) -> Option<SeqId> {
-        self.row_member_seq_ids(row_idx)
-            .get(chain_idx)
-            .copied()
-            .flatten()
     }
 
     pub(crate) fn push_checked_span(&mut self, input: PairedRowSpanInput) -> anyhow::Result<()> {

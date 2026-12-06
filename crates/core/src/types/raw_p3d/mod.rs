@@ -37,9 +37,6 @@ pub use self::pfam_cofactors::{
 pub struct SeqHash64(pub NonZeroU64);
 
 impl SeqHash64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
     #[inline]
     #[must_use]
     pub const fn from_raw(val: u64) -> Option<Self> {
@@ -59,13 +56,15 @@ impl SeqHash64 {
     #[inline]
     #[must_use]
     pub const fn compute(residues: &[Residue]) -> Self {
-        let mut h = Self::FNV_OFFSET_BASIS ^ (residues.len() as u64);
+        let mut hasher = crate::hash::Fnv1a64::with_basis(
+            crate::hash::Fnv1a64::OFFSET_BASIS ^ (residues.len() as u64),
+        );
         let mut i = 0usize;
         while i < residues.len() {
-            h ^= residues[i].as_u8() as u64;
-            h = h.wrapping_mul(Self::FNV_PRIME);
+            hasher = hasher.with_byte(residues[i].as_u8());
             i += 1;
         }
+        let mut h = hasher.finish();
         // Final SplitMix64-style bijective avalanche
         h ^= h >> 30;
         h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);

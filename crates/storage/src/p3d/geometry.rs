@@ -409,13 +409,30 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         constellation: Option<&pvault_3d::ConstellationSpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let resolved = self.resolve_and_load_chain_by_p3d_selector(selector)?;
-        let origin_0based = resolved.span.start().get();
         let ref_segment_target = match selector {
             P3dChainSelector::ByChainId(_) => RefSegmentTarget::PrimaryAccession,
             P3dChainSelector::ByAccession(raw) => RefSegmentTarget::AccessionOrPrimary(
                 AccessionDomainQuery::parse(raw).bare_accession,
             ),
         };
+        Self::measure_resolved_chain_geometry(
+            resolved,
+            ref_segment_target,
+            contact_pairs,
+            constellation,
+        )
+    }
+
+    /// Evaluates 3D geometry, spatial conservation, and an optional 3D
+    /// [`pvault_3d::ConstellationSpec`] directly from a pre-resolved
+    /// [`crate::p3d::ResolvedP3dChain`] (`INV-GEOM-COORD-PROJECTION-1`).
+    pub fn measure_resolved_chain_geometry(
+        resolved: crate::p3d::ResolvedP3dChain,
+        ref_segment_target: RefSegmentTarget<'_>,
+        contact_pairs: &[ResidueContactQuery],
+        constellation: Option<&pvault_3d::ConstellationSpec>,
+    ) -> anyhow::Result<Geometry3dReportDto> {
+        let origin_0based = resolved.span.start().get();
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: resolved.chain_id.get(),
             accession: resolved.accession,
@@ -464,10 +481,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         Ok(report)
     }
 
-    /// Exports an explicit atomistic `PDB` string (`N, CA, C, O, CB` + `REMARK 800` provenance)
-    /// directly for a `.p3d` chain or domain slice.
-    pub fn export_chain_pdb(&self, selector: &str, state_idx: u16) -> anyhow::Result<String> {
-        let resolved = self.resolve_and_load_chain_by_selector(selector)?;
+    /// Formats an explicit atomistic `PDB` string (`N, CA, C, O, CB` + `REMARK 800` provenance)
+    /// from a pre-resolved [`crate::p3d::ResolvedP3dChain`] and `state_idx`.
+    pub fn format_resolved_chain_pdb(
+        &self,
+        resolved: &crate::p3d::ResolvedP3dChain,
+        state_idx: u16,
+    ) -> anyhow::Result<String> {
         let frame = resolved.ensemble.materialize_frame(state_idx)?;
         let container_prov = self.provenance();
         let chain_prov = pvault_core::types::DatasetProvenance::from_structure_source(
@@ -484,6 +504,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             temp_factors: resolved.export_temp_factors(&frame),
             provenance: Some(&chain_prov),
         })
+    }
+
+    /// Exports an explicit atomistic `PDB` string (`N, CA, C, O, CB` + `REMARK 800` provenance)
+    /// directly for a `.p3d` chain or domain slice.
+    pub fn export_chain_pdb(&self, selector: &str, state_idx: u16) -> anyhow::Result<String> {
+        let resolved = self.resolve_and_load_chain_by_selector(selector)?;
+        self.format_resolved_chain_pdb(&resolved, state_idx)
     }
 
     /// Returns the number of active hinge residues between `State 0` and `State 1` for `chain_id`

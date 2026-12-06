@@ -202,8 +202,7 @@ impl<S: VaultStorage> VaultService<S> {
         contact_pairs: &[ResidueContactQuery],
         constellation: Option<&pvault_3d::ConstellationSpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
-        let resolved = self.resolve_and_load_p3d_chain_canonical(selector, false)?;
-        let origin_0based = resolved.span.start().get();
+        let mut resolved = self.resolve_and_load_p3d_chain_canonical(selector, false)?;
         let ref_segment_target = match P3dChainSelector::parse(selector) {
             Some(P3dChainSelector::ByAccession(raw)) => RefSegmentTarget::AccessionOrPrimary(
                 AccessionDomainQuery::parse(raw).bare_accession,
@@ -215,52 +214,14 @@ impl<S: VaultStorage> VaultService<S> {
                 resolved.bound_cofactors,
                 resolved.cofactor_contact_positions,
             );
-        let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
-            seq_id: resolved.chain_id.get(),
-            accession: resolved.accession,
-            origin_0based,
-            seq_residues: &resolved.residues,
-            ensemble: &resolved.ensemble,
-            precomputed_3di: Some(&resolved.states_3di),
-            contact_pairs,
-            col_entropies: None,
-            bound_cofactors: &bound_cofactors,
-            raw_cofactor_contacts_0based: &cofactor_contact_positions,
-            ref_segments: &resolved.ref_segments,
+        resolved.bound_cofactors = bound_cofactors;
+        resolved.cofactor_contact_positions = cofactor_contact_positions;
+        pvault_storage::p3d::StructureVaultReader::<pvault_storage::p3d::LocalP3dMmapStorage>::measure_resolved_chain_geometry(
+            resolved,
             ref_segment_target,
-        })?;
-        if let Some(spec) = constellation {
-            let eval_frame = if resolved.ref_segments.is_empty() {
-                ConstellationEvalFrame::Linear { origin_0based }
-            } else {
-                ConstellationEvalFrame::RefSegments {
-                    ref_segments: &resolved.ref_segments,
-                    target: ref_segment_target,
-                }
-            };
-            let ranked = if spec.matches_stage1_in_frame(
-                &resolved.residues,
-                eval_frame,
-                &report.polymer_gap_runs,
-            ) {
-                let atoms = resolved
-                    .ensemble
-                    .state0
-                    .reconstruct_full(&resolved.residues)?;
-                spec.evaluate_stage2_match_ranked_in_frame(
-                    &resolved.residues,
-                    &atoms,
-                    eval_frame,
-                    &report.polymer_gap_runs,
-                    None,
-                    pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
-                )
-            } else {
-                Vec::new()
-            };
-            report.set_constellation_evaluation(ranked);
-        }
-        Ok(report)
+            contact_pairs,
+            constellation,
+        )
     }
 
     /// Evaluates 3D geometry by accession or domain slice (`"Q14118"`, `"DAG1_HUMAN/493-596"`),
@@ -330,12 +291,12 @@ impl<S: VaultStorage> VaultService<S> {
             && let Some(ref p3d) = self.structure_vault
         {
             let resolved = self.resolve_and_load_p3d_chain_canonical(trimmed, false)?;
-            return format_loaded_p3d_chain_pdb(p3d, &resolved, state_idx);
+            return p3d.format_resolved_chain_pdb(&resolved, state_idx);
         }
         if let Some(ref p3d) = self.structure_vault
             && let Ok(resolved) = self.resolve_and_load_p3d_chain_canonical(trimmed, false)
         {
-            return format_loaded_p3d_chain_pdb(p3d, &resolved, state_idx);
+            return p3d.format_resolved_chain_pdb(&resolved, state_idx);
         }
         if let Some(seq_id) = self.lookup_first_masked_pvault_seq(trimmed, true) {
             return self.export_sequence_pdb(seq_id, state_idx);
@@ -371,27 +332,4 @@ impl<S: VaultStorage> VaultService<S> {
         }
         Ok(pairs)
     }
-}
-
-fn format_loaded_p3d_chain_pdb<S: VaultStorage>(
-    p3d: &pvault_storage::p3d::StructureVaultReader<S>,
-    resolved: &pvault_storage::p3d::ResolvedP3dChain,
-    state_idx: u16,
-) -> anyhow::Result<String> {
-    let frame = resolved.ensemble.materialize_frame(state_idx)?;
-    let container_prov = p3d.provenance();
-    let chain_prov = DatasetProvenance::from_structure_source(
-        resolved.source,
-        resolved.license,
-        Some(&container_prov),
-    );
-    format_pdb_with_provenance(&PdbExportSpec {
-        accession: &resolved.accession,
-        description: &resolved.description,
-        residues: &resolved.residues,
-        frame: &frame,
-        span_start_1based: resolved.span.start_1based(),
-        temp_factors: resolved.export_temp_factors(&frame),
-        provenance: Some(&chain_prov),
-    })
 }
