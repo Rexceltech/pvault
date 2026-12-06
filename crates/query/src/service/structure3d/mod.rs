@@ -15,14 +15,15 @@ pub use pvault_storage::p3d::{
 pub(crate) use resolve::filter_biological_cofactors;
 pub use resolve::{
     AfdbDisorderRankKey, AssemblyPartnerFilter, AssemblyPartnerSpeciesClass,
-    BidirectionalCompleteTier, FoldedCoreCompleteTier, MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A,
-    MonomerAssemblyPreference, MonomerAuthorityTier, PreSpeciesAuthorityTier,
-    Pv3dAsm2OligomerContext, StructuralAccuracyTier, TargetCompletenessTier, TemplateCoverageTier,
-    TemplateIdentityTier, TemplatePostIdentityTieKey, TemplateRankKey, TemplateRankingPolicy,
-    are_same_species_tax_ids, chain_has_cross_species_assembly1_partner,
-    chain_has_cross_species_assembly1_partner_in_view, classify_assembly1_partner_species_in_view,
-    compute_pv3dasm2_oligomer_interface_mask, compute_pv3dasm2_oligomer_interface_mask_with_filter,
-    optimistic_target_cov_pct, order_service_refs_for_accession, order_services_for_accession,
+    BidirectionalCompleteTier, ExactWtTier, FoldedCoreCompleteTier,
+    MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A, MonomerAssemblyPreference, MonomerAuthorityTier,
+    PreSpeciesAuthorityTier, Pv3dAsm2OligomerContext, StructuralAccuracyTier,
+    TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier, TemplatePostIdentityTieKey,
+    TemplateRankKey, TemplateRankingPolicy, are_same_species_tax_ids,
+    chain_has_cross_species_assembly1_partner, chain_has_cross_species_assembly1_partner_in_view,
+    classify_assembly1_partner_species_in_view, compute_pv3dasm2_oligomer_interface_mask,
+    compute_pv3dasm2_oligomer_interface_mask_with_filter, optimistic_target_cov_pct,
+    order_service_refs_for_accession, order_services_for_accession,
     resolve_pv3dasm2_oligomer_context, resolve_pv3dasm2_oligomer_context_with_filter,
 };
 pub use search_3di::{Structural3DiQueryServices, execute_3di_search_with_services};

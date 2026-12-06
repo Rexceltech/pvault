@@ -956,10 +956,40 @@ fn push_structural_hit_exp_candidates(
     }
 }
 
+/// Branch-and-bound soundness guard (`INV-W3-3`) for the zero-`NeRF` mismatch-budget pre-filter:
+/// returns `true` strictly when `cand_lb` cannot beat `bk` on any `TemplateRankKey` field
+/// preceding `exact_wt_tier` (fields 1–6) and cannot beat `bk` on `assembly_partner_species_class`
+/// (field 8), guaranteeing that only candidates with `pct_id_1d >= bk.neg_pct_id_1d.0` can beat `bk`.
+#[inline]
+const fn can_apply_identity_mismatch_prefilter(
+    cand_lb: TemplateRankKey,
+    bk: TemplateRankKey,
+) -> bool {
+    let bk_is_exp = matches!(
+        bk.accuracy_tier,
+        StructuralAccuracyTier::HighResExperimental
+            | StructuralAccuracyTier::MediumResExperimental
+            | StructuralAccuracyTier::LowResOrNmrExperimental
+    );
+    if !bk_is_exp || bk.neg_pct_id_1d.0 < 95 {
+        return false;
+    }
+    let lb_prefix_eq_bk = (cand_lb.identity_tier as u8 == bk.identity_tier as u8)
+        && (cand_lb.coverage_tier as u8 == bk.coverage_tier as u8)
+        && (cand_lb.accuracy_tier as u8 == bk.accuracy_tier as u8)
+        && (cand_lb.target_completeness_tier as u8 == bk.target_completeness_tier as u8)
+        && (cand_lb.folded_core_complete_tier as u8 == bk.folded_core_complete_tier as u8)
+        && (cand_lb.bidirectional_complete_tier as u8 == bk.bidirectional_complete_tier as u8);
+    let species_cannot_beat_bk = bk.neg_pct_id_1d.0 == 100
+        || (cand_lb.assembly_partner_species_class as u8
+            >= bk.assembly_partner_species_class as u8);
+    lb_prefix_eq_bk && species_cannot_beat_bk
+}
+
 /// Counts in-register residue mismatches along an exact diagonal anchored at `(c0, q0)` (stopping
-/// conservatively at crystallographic loop gaps where neither `+1` nor `+2` stays in register so
-/// gapped WT crystals incur zero false rejections). Returns `true` as soon as the counted
-/// in-register mismatches strictly exceed `max_allowed_mismatches`.
+/// conservatively at crystallographic loop gaps or N/C expression scars where neither `±1` nor
+/// `±2` stays in register so gapped/scarred WT crystals incur zero false rejections). Returns
+/// `true` as soon as the counted in-register mismatches strictly exceed `max_allowed_mismatches`.
 fn diagonal_exceeds_mismatch_budget(
     cand: &[Residue],
     query: &[Residue],
@@ -999,11 +1029,7 @@ fn diagonal_exceeds_mismatch_budget(
         cb -= 1;
         qb -= 1;
         if cand[cb] != query[qb] {
-            if stays_in_register_bwd(cb, qb)
-                || (cb + 2 < cand.len()
-                    && qb + 2 < query.len()
-                    && cand[cb + 1..=cb + 2] == query[qb + 1..=qb + 2])
-            {
+            if stays_in_register_bwd(cb, qb) {
                 mismatches += 1;
                 if mismatches > max_allowed_mismatches {
                     return true;
@@ -1016,12 +1042,51 @@ fn diagonal_exceeds_mismatch_budget(
     false
 }
 
+fn residues_exceed_identity_mismatch_budget(
+    cand: &[Residue],
+    query: &[Residue],
+    min_pct_id_required: u8,
+) -> bool {
+    const SEED_LEN: usize = 8;
+    let q_len = query.len();
+    if q_len < SEED_LEN * 3 || cand.len() < SEED_LEN || min_pct_id_required < 95 {
+        return false;
+    }
+    let max_allowed_mismatches =
+        (q_len.saturating_mul(usize::from(100u8.saturating_sub(min_pct_id_required)))) / 100;
+    for frac_num in [1usize, 3, 5] {
+        let q_seed_start = (q_len.saturating_sub(SEED_LEN) * frac_num) / 6;
+        let seed = &query[q_seed_start..q_seed_start + SEED_LEN];
+        let Some(c_seed_start) = cand.windows(SEED_LEN).position(|w| w == seed) else {
+            continue;
+        };
+        // Require a unique 8-mer anchor in `cand` so tandem repeats (ZnF, LRR, WD40, EF-hand,
+        // G4S linkers) never anchor on the wrong repeat copy and walk off-register.
+        if cand[c_seed_start + 1..]
+            .windows(SEED_LEN)
+            .any(|w| w == seed)
+        {
+            continue;
+        }
+        if diagonal_exceeds_mismatch_budget(
+            cand,
+            query,
+            c_seed_start,
+            q_seed_start,
+            SEED_LEN,
+            max_allowed_mismatches,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-`NeRF` pre-filter (`INV-CORE-CANDIDATE-NO-STARVE-2`): when a high-identity experimental
-/// incumbent (`bk_pct_id >= 95%`) is already held in the same `(coverage_tier, accuracy_tier)`,
-/// skips ultra-high-res point-mutant or alternate-isoform crystals (e.g. KRAS-4B `G12C`/`G12D`
-/// crystals when auditing KRAS-4A) whose in-register mismatch count strictly exceeds
-/// `(query.len() * (100 - bk_pct_id)) / 100`, preventing them from starving higher-resolution
-/// WT/isoform-matched crystals without burning 3D `NeRF` decode slots.
+/// incumbent (`bk_pct_id >= 95%`) is already held and [`can_apply_identity_mismatch_prefilter`]
+/// proves no earlier `TemplateRankKey` tier can improve, skips ultra-high-res point-mutant or
+/// alternate-isoform crystals (e.g. KRAS-4B `G12C`/`G12D` when auditing KRAS-4A) whose unique-seed
+/// in-register mismatch count strictly exceeds `(query.len() * (100 - bk_pct_id)) / 100`.
 fn packed_chain_exceeds_identity_mismatch_budget(
     packed_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
     cid: P3dChainId,
@@ -1034,8 +1099,7 @@ fn packed_chain_exceeds_identity_mismatch_budget(
     let Some(table) = packed_table else {
         return false;
     };
-    let q_len = query.len();
-    if q_len < SEED_LEN * 3 || min_pct_id_required < 95 {
+    if query.len() < SEED_LEN * 3 || min_pct_id_required < 95 {
         return false;
     }
     let Ok((packed, len)) = table.chain_residues_packed(cid) else {
@@ -1051,26 +1115,7 @@ fn packed_chain_exceeds_identity_mismatch_budget(
         buf.push(res);
         core::ops::ControlFlow::<()>::Continue(())
     });
-    let max_allowed_mismatches =
-        (q_len.saturating_mul(usize::from(100u8.saturating_sub(min_pct_id_required)))) / 100;
-    for frac_num in [1usize, 3, 5] {
-        let q_seed_start = (q_len.saturating_sub(SEED_LEN) * frac_num) / 6;
-        let seed = &query[q_seed_start..q_seed_start + SEED_LEN];
-        let Some(c_seed_start) = buf.windows(SEED_LEN).position(|w| w == seed) else {
-            continue;
-        };
-        if diagonal_exceeds_mismatch_budget(
-            buf,
-            query,
-            c_seed_start,
-            q_seed_start,
-            SEED_LEN,
-            max_allowed_mismatches,
-        ) {
-            return true;
-        }
-    }
-    false
+    residues_exceed_identity_mismatch_budget(buf, query, min_pct_id_required)
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -1108,10 +1153,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             if order == ExpCandidateOrder::ByLowerBound
                 && let Some(bk) = state.best_key
-                && bk.is_experimental()
-                && bk.neg_pct_id_1d.0 >= 95
-                && cand.lb_key.coverage_tier == bk.coverage_tier
-                && cand.lb_key.accuracy_tier == bk.accuracy_tier
+                && can_apply_identity_mismatch_prefilter(cand.lb_key, bk)
                 && packed_chain_exceeds_identity_mismatch_budget(
                     packed_table.as_ref(),
                     cand.cid,
@@ -1416,5 +1458,156 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
         }
         self.finish_dual_track_resolution(spec, primary, promo_state.cached_predicted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_query::service::structure3d::{
+        AssemblyPartnerSpeciesClass, BidirectionalCompleteTier, ExactWtTier,
+        FoldedCoreCompleteTier, TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier,
+    };
+
+    fn parse_res(s: &str) -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid residue"))
+            .collect()
+    }
+
+    fn mk_exp_rank_key(
+        res_hundredths: u16,
+        aligned_aa: u16,
+        pct_id: u8,
+        eff_cov: u8,
+        cov_target: u8,
+        species_class: AssemblyPartnerSpeciesClass,
+    ) -> TemplateRankKey {
+        let min_bidir = eff_cov.min(cov_target);
+        let (accuracy_tier, resolution_hundredths_key) =
+            StructuralAccuracyTier::from_modality_quality(true, res_hundredths, None);
+        TemplateRankKey {
+            identity_tier: TemplateIdentityTier::from_pct_id(pct_id),
+            coverage_tier: TemplateCoverageTier::from_aligned_and_pct(aligned_aa, eff_cov),
+            accuracy_tier,
+            target_completeness_tier: TargetCompletenessTier::from_pct(cov_target),
+            folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(eff_cov),
+            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+            exact_wt_tier: ExactWtTier::from_pct_id(pct_id),
+            assembly_partner_species_class: species_class,
+            neg_pct_id_1d: core::cmp::Reverse(pct_id),
+            resolution_hundredths_key,
+            not_any_bio_holo: true,
+            source_rank: 0,
+            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
+            neg_cov_pct: core::cmp::Reverse(eff_cov),
+            secondary_quality_key: 40,
+            neg_tm_milli: u16::MAX,
+            chain_id: 1,
+        }
+    }
+
+    #[test]
+    fn identity_mismatch_prefilter_respects_all_earlier_template_rank_tiers() {
+        // 1. Incumbent is 98% CrossSpeciesHeteromer; 96% SameSpeciesOrMonomer candidate beats it
+        //    at field 8 (`assembly_partner_species_class`), so pre-filter MUST NOT apply.
+        let bk_hetero = mk_exp_rank_key(
+            200,
+            180,
+            98,
+            100,
+            100,
+            AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer,
+        );
+        let cand_mono = mk_exp_rank_key(
+            160,
+            180,
+            100,
+            100,
+            100,
+            AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+        );
+        assert!(
+            !can_apply_identity_mismatch_prefilter(cand_mono, bk_hetero),
+            "SameSpeciesOrMonomer candidate must not be pruned against 98% CrossSpeciesHeteromer"
+        );
+
+        // 2. Incumbent is 100%-WT partial (55% cov -> SubCoreCoverage); full-core standalone
+        //    candidate beats it at fields 4-6, so pre-filter MUST NOT apply.
+        let bk_partial = mk_exp_rank_key(
+            200,
+            110,
+            100,
+            55,
+            100,
+            AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+        );
+        assert_eq!(
+            bk_partial.coverage_tier,
+            TemplateCoverageTier::PrimaryConstructCover
+        );
+        assert_eq!(
+            bk_partial.folded_core_complete_tier,
+            FoldedCoreCompleteTier::SubCoreCoverage
+        );
+        let cand_full = mk_exp_rank_key(
+            180,
+            200,
+            100,
+            100,
+            100,
+            AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+        );
+        assert!(
+            !can_apply_identity_mismatch_prefilter(cand_full, bk_partial),
+            "Full-core standalone candidate must not be pruned against 100% 55%-coverage partial"
+        );
+
+        // 3. Same prefix tiers & same species class -> pre-filter applies cleanly.
+        let bk_mono = mk_exp_rank_key(
+            180,
+            154,
+            99,
+            100,
+            95,
+            AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+        );
+        assert!(
+            can_apply_identity_mismatch_prefilter(cand_mono, bk_mono),
+            "Equal fields 1..=6 and non-improving species class must permit mismatch pre-filter"
+        );
+    }
+
+    #[test]
+    fn identity_mismatch_prefilter_handles_nterm_scars_gaps_and_tandem_repeats() {
+        // 1. 100%-WT crystal with N-terminal cloning scar (`GS`) immediately left of the first
+        //    8-mer seed (len = 48 -> q_seed_start = (40 * 1) / 6 = 6): backward scan stops at the
+        //    scar boundary instead of falsely counting a tautological mismatch.
+        let core = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNL";
+        let query = parse_res(core);
+        let mut scarred = parse_res(core);
+        scarred[4] = Residue::G;
+        scarred[5] = Residue::S;
+        assert!(
+            !residues_exceed_identity_mismatch_budget(&scarred[4..], &query, 100),
+            "N-terminal cloning scar / loop gap immediately left of seed must not reject 100%-WT"
+        );
+
+        // 2. 100%-WT tandem-repeat construct where all 8-mer seeds appear twice: unique-seed guard
+        //    must decline off-register anchoring and return false.
+        let unit = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV";
+        let tandem = parse_res(&format!("{unit}{unit}"));
+        assert!(
+            !residues_exceed_identity_mismatch_budget(&tandem, &tandem, 100),
+            "100%-WT tandem-repeat construct must never be rejected by non-unique seed anchoring"
+        );
+
+        // 3. Genuine internal point mutation (flanked by identical runs) IS caught at 100% budget.
+        let mut mutant = parse_res(core);
+        mutant[24] = Residue::W;
+        assert!(
+            residues_exceed_identity_mismatch_budget(&mutant, &query, 100),
+            "Genuine flanked point mutation must exceed 100%-WT mismatch budget"
+        );
     }
 }
