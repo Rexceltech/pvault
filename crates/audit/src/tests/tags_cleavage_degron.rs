@@ -1097,12 +1097,6 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
     );
     assert!(ch.construct_fitness.is_none());
 
-    let expected_viol_pos = cargo_offset0 + 30;
-    let wt_aa_30 = gfp_wt.as_bytes()[29] as char;
-    assert!(ch.template_mutations.iter().any(|m| {
-        m.pos_1based.get() == expected_viol_pos
-            && m.hgvs_short == format!("{wt_aa_30}{expected_viol_pos}W")
-    }));
     assert_translated_surface_audit(ch, &expressed_str, cargo_offset0);
     // Factual nglyc_sequon_spans emits expressed-frame mature cargo coordinates cleanly.
     assert!(

@@ -220,6 +220,7 @@ fn eval_damped_mi_from_obs_slices(
 /// (`MI_COVERAGE_DAMPING_KAPPA = 10.0`) prior to Dunn et al. (2008) Average Product Correction so
 /// sparse overhang column pairs (`n_ij <= 10` co-occurring non-gap rows) cannot inject noisy
 /// finite-sample MI inflation into column marginals $\overline{\text{MI}}_i$ or global $\overline{\text{MI}}$.
+#[cfg(test)]
 #[must_use]
 pub(super) fn column_pair_damped_mi_bits_prehoisted(
     obs_a: &[SampledRowBitmask],
@@ -335,7 +336,6 @@ pub(super) struct BitmaskApcMarginalsAndPairs {
     pub col_apc_marginal: Vec<f32>,
     pub mean_apc_mi: f32,
     pub apc_coupled_pairs: Option<HoistedColumn3dContacts>,
-    pub apc_coupled_mi_bits: Option<Vec<f32>>,
 }
 
 /// Computes per-column APC marginal Mutual Information `(col_apc_marginal, mean_apc_mi)` AND the
@@ -366,7 +366,6 @@ pub(super) fn compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
             col_apc_marginal,
             mean_apc_mi: 0.0,
             apc_coupled_pairs: None,
-            apc_coupled_mi_bits: None,
         };
     }
 
@@ -388,7 +387,6 @@ pub(super) fn compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
             col_apc_marginal,
             mean_apc_mi: 0.0,
             apc_coupled_pairs: None,
-            apc_coupled_mi_bits: None,
         };
     }
 
@@ -433,21 +431,20 @@ pub(super) fn compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
             }
         }
     }
-    let (apc_coupled_pairs, apc_coupled_mi_bits) = if coupled_pairs.is_empty() {
-        (None, None)
+    let apc_coupled_pairs = if coupled_pairs.is_empty() {
+        None
     } else {
-        let (csr, weights) = HoistedColumn3dContacts::from_weighted_symmetric_pairs(
+        let (csr, _weights) = HoistedColumn3dContacts::from_weighted_symmetric_pairs(
             c_len,
             &coupled_pairs,
             MIN_APC_COUPLED_PAIR_BITS,
         );
-        (Some(csr), Some(weights))
+        Some(csr)
     };
     BitmaskApcMarginalsAndPairs {
         col_apc_marginal,
         mean_apc_mi,
         apc_coupled_pairs,
-        apc_coupled_mi_bits,
     }
 }
 

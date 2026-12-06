@@ -552,17 +552,6 @@ pub struct ConstructDomainSpanDto {
     pub label: String,
 }
 
-/// Exact point substitution relative to a high-identity (`>= 90%`, `<= 8` substitutions,
-/// ungapped core) matched vault reference (`INV-SCHEMATIC-3`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ConstructTemplateMutationDto {
-    pub pos_1based: ConstructPos1,
-    pub ref_residue: char,
-    pub alt_residue: char,
-    pub hgvs_short: String,
-}
-
 /// Per-chain factual biophysics, topology, 3D surface, and evolutionary fitness assessment.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -626,8 +615,6 @@ pub struct ChainViabilityDto {
     pub buffer_audit: Option<IsoelectricBufferAuditDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<ConstructDomainSpanDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub template_mutations: Vec<ConstructTemplateMutationDto>,
     /// Factual 1-based closed expressed-construct spans absent from resolved 3D coordinates (or
     /// `pLDDT < 50` on predicted-only domains), omitted when empty or when no 3D template resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -705,7 +692,6 @@ impl ChainViabilityDto {
             exact_mass: None,
             buffer_audit: None,
             domains: Vec::new(),
-            template_mutations: Vec::new(),
             unmodeled_3d_spans: Vec::new(),
             nglyc_sequon_spans: Vec::new(),
             construct_fitness: None,

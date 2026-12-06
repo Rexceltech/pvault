@@ -320,7 +320,7 @@ fn build_initial_chain_viability_dto(
     let unmodeled_3d_spans = parts
         .stage3
         .structural_model
-        .compute_unmodeled_3d_spans(chain.residues.len());
+        .compute_unmodeled_3d_spans(chain.residues.len(), cargo_span_opt);
     let target_core_len =
         cargo_span_opt.map_or(chain.residues.len(), |sp| usize::from(sp.len_u16()));
     let clade_verification = parts
@@ -359,7 +359,6 @@ fn build_initial_chain_viability_dto(
         exact_mass,
         buffer_audit: Some(std::mem::take(&mut parts.buffer_audit)),
         domains: std::mem::take(&mut parts.domains),
-        template_mutations: std::mem::take(&mut parts.template_mutations),
         unmodeled_3d_spans,
         nglyc_sequon_spans,
         construct_fitness: parts.stage2.fitness_outcome.scored().cloned(),

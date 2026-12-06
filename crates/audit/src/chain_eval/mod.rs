@@ -94,7 +94,6 @@ use super::diagnostics::DiagnosticSink;
 use super::diagnostics::input_and_suite::{BatchDmsDiagOutcome, DmsWindowUnalignedOrigin};
 use super::dto::{
     ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery, ConstructDomainSpanDto,
-    ConstructTemplateMutationDto,
 };
 use super::linkers_orthologs::{
     ChainVaultAnnotations, DomainEvalChainContext, IgClassifyInput, LabeledDomainSpan,
@@ -331,7 +330,6 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) disulfide_state: outcomes::ResolvedDisulfideState,
     pub(super) topology_spans: Vec<TopologySpanDto>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
-    pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(super) stage2: ChainHomologyStage2,
     pub(super) stage3: ChainStructureStage3,
     pub(super) epistasis_gating_mode: Option<EpistasisGatingMode>,
@@ -1875,7 +1873,6 @@ fn assemble_stage4_chain_output(
             disulfide_state: bundle.buf_state.disulfide_state,
             topology_spans,
             domains,
-            template_mutations: bundle.domains_and_linkers.template_mutations,
             stage2,
             stage3,
             epistasis_gating_mode,
@@ -2751,7 +2748,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
             query.dms_span,
             primary_chain.map(|c| c.chain_id),
-            query.include_epistasis,
             |span| {
                 scan_hoisted_windowed_dms_in_frame(
                     h_table,
@@ -2825,7 +2821,6 @@ fn scan_hoisted_windowed_dms_in_frame(
 fn evaluate_optional_dms_window(
     dms_span: Option<ConstructSpan1>,
     primary_chain_id: Option<u32>,
-    include_epistasis: bool,
     run: impl FnOnce(ConstructSpan1) -> anyhow::Result<WindowedDmsReport>,
 ) -> anyhow::Result<(Option<WindowedDmsReport>, Vec<BatchDmsDiagOutcome>)> {
     let Some(span) = dms_span else {
@@ -2833,9 +2828,7 @@ fn evaluate_optional_dms_window(
     };
     let dms = run(span)?;
     let mut diag_outcomes = Vec::new();
-    if let Some(outcome) =
-        BatchDmsDiagOutcome::from_dms_report(primary_chain_id, span, include_epistasis, &dms)
-    {
+    if let Some(outcome) = BatchDmsDiagOutcome::from_dms_report(primary_chain_id, span, &dms) {
         diag_outcomes.push(outcome);
     }
     Ok((Some(dms), diag_outcomes))
@@ -3107,11 +3100,8 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
             .then_some(&cofactor_blind_mask),
         redox_regime,
     };
-    let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
-        query.dms_span,
-        primary_chain.map(|c| c.chain_id),
-        false,
-        |span| {
+    let (dms_window, diag_outcomes) =
+        evaluate_optional_dms_window(query.dms_span, primary_chain.map(|c| c.chain_id), |span| {
             scan_orphan_mpnn_windowed_dms_in_frame(
                 residues.dms_frame,
                 span,
@@ -3121,8 +3111,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
                 cargo_cofactor_pocket_mask,
                 site_safety,
             )
-        },
-    )?;
+        })?;
 
     Ok(Some(BatchAndDmsEvalOutcome {
         batch_leaderboard_meta,
@@ -3260,7 +3249,6 @@ fn empty_unaligned_dms_report(
         centroid_span: None,
         window_cols: 0,
         evaluated_single_mutants: 0,
-        evaluated_double_mutants: 0,
         mutable_columns_count: 0,
         locked_columns_count: 0,
         locked_positions: Vec::new(),
@@ -3268,7 +3256,6 @@ fn empty_unaligned_dms_report(
             .collect(),
         fitness_source,
         top_single_mutants: Vec::new(),
-        top_double_mutants: Vec::new(),
         oxidizing_redox_cys_note: None,
     }
 }
@@ -3321,30 +3308,6 @@ fn rebase_dms_report_to_expressed_frame(
                     .unwrap_or_else(|| local_pos.get());
                 m.mutation_code = format!("{}{disp}{}", m.wt_aa, m.mut_aa);
             }
-        }
-        for dm in &mut dms.top_double_mutants {
-            if let Some(local_i) = dm.construct_pos_i {
-                dm.construct_pos_i = pvault_core::types::ConstructPos1::new(
-                    local_i.get().saturating_add(cargo_shift),
-                );
-            }
-            if let Some(local_j) = dm.construct_pos_j {
-                dm.construct_pos_j = pvault_core::types::ConstructPos1::new(
-                    local_j.get().saturating_add(cargo_shift),
-                );
-            }
-            let disp_i = dm.construct_pos_i.map_or(
-                dm.centroid_col_i.get(),
-                pvault_core::types::ConstructPos1::get,
-            );
-            let disp_j = dm.construct_pos_j.map_or(
-                dm.centroid_col_j.get(),
-                pvault_core::types::ConstructPos1::get,
-            );
-            dm.mutation_code = format!(
-                "{}{disp_i}{}+{}{disp_j}{}",
-                dm.wt_i, dm.mut_i, dm.wt_j, dm.mut_j
-            );
         }
     }
     dms
@@ -3553,7 +3516,6 @@ mod wave2_periodic_and_topology_tests {
             pdom_sea_spans: Vec::new(),
             pdom_cofactors: Vec::new(),
             pdom_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
-            template_mutations: Vec::new(),
         };
         let mut motifs = motifs::PartitionedChainMotifs {
             liability_motifs: Vec::new(),

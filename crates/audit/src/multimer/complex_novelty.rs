@@ -432,10 +432,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn classify_monomer_pdb_novelty(
         assemblies: Vec<SharedPdbAssemblyDto>,
         resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
-        top_hit_cid: Option<P3dChainId>,
-        p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
-        monomer_chain_id: u32,
-        query_len: usize,
         total_submitted_chains: usize,
     ) -> PdbNoveltyEvaluation {
         let Some(top) = assemblies.first() else {
@@ -451,13 +447,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
         };
         if top.max_pct_id_1d >= 85 && top.max_cov_query >= 80 {
-            let monomer_assembly_outcome = build_monomer_native_homooligomer_outcome(
-                top,
-                top_hit_cid,
-                p3d_opt,
-                monomer_chain_id,
-                query_len,
-            );
             let novelty_note = if total_submitted_chains > 1 {
                 format!(
                     "Experimental PDB structure {} already covers the 1 valid protein chain (1/{total_submitted_chains} submitted chains) at {}% sequence identity ({}% query coverage).",
@@ -476,7 +465,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 shared_pdb_assemblies: assemblies,
                 resolved_assembly_chains,
                 paralog_competitions: Vec::new(),
-                monomer_assembly_outcome,
+                monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
         }
         let novelty_note = if top.max_pct_id_1d >= 85 {
@@ -515,7 +504,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut assemblies = Vec::new();
         let mut resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain> =
             BTreeMap::new();
-        let mut top_hit_cid: Option<P3dChainId> = None;
         for orig_idx in rank_monomer_pdb_novelty_hit_indices(
             hits,
             p3d_opt,
@@ -539,9 +527,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let cid_opt = P3dChainId::new(hit.chain_id);
-            if assemblies.is_empty() {
-                top_hit_cid = cid_opt;
-            }
             if let Some(cid) = cid_opt {
                 resolved_assembly_chains.insert(
                     (pdb_id.clone(), pdb_chain.clone()),
@@ -583,14 +568,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 break;
             }
         }
-        let query_len = parsed_chains.first().map_or(0, |c| c.residues.len());
         Self::classify_monomer_pdb_novelty(
             assemblies,
             resolved_assembly_chains,
-            top_hit_cid,
-            p3d_opt,
-            monomer_chain_id,
-            query_len,
             total_submitted_chains,
         )
     }
@@ -693,305 +673,6 @@ fn resolve_orig_chain_id(orig_chain_ids: Option<&[u32]>, sub_idx: usize) -> u32 
     orig_chain_ids
         .and_then(|ids| ids.get(sub_idx).copied())
         .unwrap_or_else(|| u32::try_from(sub_idx.saturating_add(1)).unwrap_or(1))
-}
-
-const MAX_OLIGOMER_CONSENSUS_PDBS: usize = 128;
-const MAX_OLIGOMER_CONSENSUS_RAW_CHAINS: usize = 2_048;
-
-#[derive(Copy, Clone)]
-struct StandalonePdbRep {
-    cid: P3dChainId,
-    copies: u16,
-    res_nulls_last: u16,
-    is_top_cid: bool,
-}
-
-#[derive(Copy, Clone)]
-struct StandaloneOligomerCensus {
-    standalone_monomer_pdbs: u16,
-    standalone_homooligomer_pdbs: u16,
-    modal_homooligomer_copies: u16,
-    modal_rep_cid: Option<P3dChainId>,
-}
-
-fn parse_chain_pdb_id_4(
-    meta: &pvault_storage::metadata::MetadataIndex,
-    cid: P3dChainId,
-) -> Option<[u8; 4]> {
-    let sid = pvault_core::types::SeqId::new(cid.get())?;
-    let raw = meta.get_accession(sid).ok()?;
-    let trimmed = raw.trim();
-    let stem = trimmed.split(['_', '.', ':', ' ', '-']).next()?;
-    super::parse_pdb_id_4_upper(stem)
-}
-
-fn canonical_ref_span_for_acc(
-    segs: &[pvault_core::types::RawRefSeqSegment],
-    target_acc: &[u8; 16],
-) -> Option<(u16, u16)> {
-    let mut lo = u16::MAX;
-    let mut hi = 0u16;
-    for seg in segs {
-        if &seg.ref_accession == target_acc
-            && seg.ref_start_1based > 0
-            && seg.ref_end_1based >= seg.ref_start_1based
-        {
-            lo = lo.min(seg.ref_start_1based);
-            hi = hi.max(seg.ref_end_1based);
-        }
-    }
-    (lo <= hi && hi > 0).then_some((lo, hi))
-}
-
-struct OligomerTargetSpan {
-    stem: Option<String>,
-    acc_bytes: Option<[u8; 16]>,
-    canon_span: Option<(u16, u16)>,
-}
-
-fn resolve_oligomer_target_stem_and_span(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
-    top_cid: P3dChainId,
-) -> OligomerTargetSpan {
-    let soa = view.soa_3d();
-    let top_segs = soa.chain_ref_segments(top_cid.get() as usize);
-    if let Some(prim_seg) = top_segs
-        .iter()
-        .find(|s| s.is_primary_accession())
-        .or_else(|| top_segs.first())
-    {
-        let end = prim_seg
-            .ref_accession
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(16);
-        if let Ok(acc_str) = core::str::from_utf8(&prim_seg.ref_accession[..end])
-            && !acc_str.is_empty()
-        {
-            let span = canonical_ref_span_for_acc(top_segs, &prim_seg.ref_accession);
-            return OligomerTargetSpan {
-                stem: Some(acc_str.to_owned()),
-                acc_bytes: Some(prim_seg.ref_accession),
-                canon_span: span,
-            };
-        }
-    }
-    if let Some(sec) = p3d.secondary_accession(top_cid)
-        && let Some(stem) = pvault_core::types::extract_canonical_uniprot_stem(sec)
-    {
-        let encoded = pvault_core::types::RawRefSeqSegment::encode_ref_accession(stem);
-        let span = encoded.and_then(|enc| canonical_ref_span_for_acc(top_segs, &enc));
-        return OligomerTargetSpan {
-            stem: Some(stem.to_owned()),
-            acc_bytes: encoded,
-            canon_span: span,
-        };
-    }
-    OligomerTargetSpan {
-        stem: None,
-        acc_bytes: None,
-        canon_span: None,
-    }
-}
-
-fn cand_overlaps_construct_span(
-    cand_segs: &[pvault_core::types::RawRefSeqSegment],
-    cand_span_len: u16,
-    target_acc_bytes: Option<&[u8; 16]>,
-    top_canon_span: Option<(u16, u16)>,
-    query_len: usize,
-) -> bool {
-    if let (Some(acc_b), Some((t_lo, t_hi))) = (target_acc_bytes, top_canon_span)
-        && !cand_segs.is_empty()
-    {
-        let Some((c_lo, c_hi)) = canonical_ref_span_for_acc(cand_segs, acc_b) else {
-            return false;
-        };
-        if t_hi < c_lo || c_hi < t_lo {
-            return false;
-        }
-        let ov = u32::from(t_hi.min(c_hi) - t_lo.max(c_lo)).saturating_add(1);
-        let t_len = u32::from(t_hi - t_lo).saturating_add(1);
-        return ov.saturating_mul(2) >= t_len;
-    }
-    query_len == 0 || usize::from(cand_span_len).saturating_mul(2) >= query_len
-}
-
-fn collect_standalone_oligomer_census(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    top_pdb_id: &str,
-    top_cid: P3dChainId,
-    query_len: usize,
-) -> StandaloneOligomerCensus {
-    let view = p3d.index_view();
-    let soa = view.soa_3d();
-    let chains = view.chains();
-    let meta = p3d.metadata();
-    let OligomerTargetSpan {
-        stem: target_stem,
-        acc_bytes: target_acc_bytes,
-        canon_span: top_canon_span,
-    } = resolve_oligomer_target_stem_and_span(p3d, &view, top_cid);
-
-    let mut raw_cids: Vec<P3dChainId> = Vec::new();
-    raw_cids.push(top_cid);
-    if let Some(stem) = target_stem.as_deref() {
-        for cid in p3d
-            .resolve_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(stem))
-            .into_iter()
-            .take(MAX_OLIGOMER_CONSENSUS_RAW_CHAINS)
-        {
-            if cid != top_cid {
-                raw_cids.push(cid);
-            }
-        }
-    } else {
-        for (_, sib_cid, _) in enumerate_stem_prefix_chains(p3d, top_pdb_id) {
-            if sib_cid != top_cid {
-                raw_cids.push(sib_cid);
-            }
-        }
-    }
-
-    let mut pdb_reps: BTreeMap<[u8; 4], StandalonePdbRep> = BTreeMap::new();
-    let mut last_pdb_key: Option<[u8; 4]> = None;
-    for cid in raw_cids {
-        let c_idx = cid.get() as usize;
-        if !soa
-            .source(c_idx)
-            .is_some_and(pvault_core::types::StructureSource::is_experimental)
-        {
-            continue;
-        }
-        let Some(asm) = soa.chain_assembly_meta(c_idx) else {
-            continue;
-        };
-        if !asm.has_assembly1_meta()
-            || !asm.in_assembly1()
-            || asm.assembly1_total_chains == 0
-            || asm.assembly1_homomer_copies < asm.assembly1_total_chains
-        {
-            continue;
-        }
-        let Some(pdb_key) = parse_chain_pdb_id_4(meta, cid) else {
-            continue;
-        };
-        if pdb_reps.len() >= MAX_OLIGOMER_CONSENSUS_PDBS
-            && Some(pdb_key) != last_pdb_key
-            && !pdb_reps.contains_key(&pdb_key)
-        {
-            break;
-        }
-        last_pdb_key = Some(pdb_key);
-        let span_len = chains.get(c_idx).map_or(0, |e| e.span_len);
-        let cand_segs = soa.chain_ref_segments(c_idx);
-        if cid != top_cid
-            && !cand_overlaps_construct_span(
-                cand_segs,
-                span_len,
-                target_acc_bytes.as_ref(),
-                top_canon_span,
-                query_len,
-            )
-        {
-            continue;
-        }
-        let res_h = soa.resolution_hundredths_at(c_idx);
-        let cand = StandalonePdbRep {
-            cid,
-            copies: asm.assembly1_homomer_copies,
-            res_nulls_last: if res_h > 0 { res_h } else { u16::MAX },
-            is_top_cid: cid == top_cid,
-        };
-        pdb_reps
-            .entry(pdb_key)
-            .and_modify(|cur| {
-                let cand_k = (!cand.is_top_cid, cand.res_nulls_last, cand.cid.get());
-                let cur_k = (!cur.is_top_cid, cur.res_nulls_last, cur.cid.get());
-                if cand_k < cur_k {
-                    *cur = cand;
-                }
-            })
-            .or_insert(cand);
-    }
-    tally_standalone_oligomer_census(&pdb_reps)
-}
-
-fn tally_standalone_oligomer_census(
-    pdb_reps: &BTreeMap<[u8; 4], StandalonePdbRep>,
-) -> StandaloneOligomerCensus {
-    let mut standalone_monomer_pdbs = 0u16;
-    let mut standalone_homooligomer_pdbs = 0u16;
-    let mut copy_counts: BTreeMap<u16, u16> = BTreeMap::new();
-    for rep in pdb_reps.values() {
-        if rep.copies >= 2 {
-            standalone_homooligomer_pdbs = standalone_homooligomer_pdbs.saturating_add(1);
-            *copy_counts.entry(rep.copies).or_insert(0) += 1;
-        } else {
-            standalone_monomer_pdbs = standalone_monomer_pdbs.saturating_add(1);
-        }
-    }
-    let modal_homooligomer_copies = copy_counts
-        .into_iter()
-        .min_by_key(|&(copies, count)| (core::cmp::Reverse(count), copies))
-        .map_or(0, |(copies, _)| copies);
-    let modal_rep_cid = if modal_homooligomer_copies >= 2 {
-        pdb_reps
-            .values()
-            .filter(|r| r.copies == modal_homooligomer_copies)
-            .min_by_key(|r| (!r.is_top_cid, r.res_nulls_last, r.cid.get()))
-            .map(|r| r.cid)
-    } else {
-        None
-    };
-    StandaloneOligomerCensus {
-        standalone_monomer_pdbs,
-        standalone_homooligomer_pdbs,
-        modal_homooligomer_copies,
-        modal_rep_cid,
-    }
-}
-
-fn build_monomer_native_homooligomer_outcome(
-    top: &SharedPdbAssemblyDto,
-    top_hit_cid: Option<P3dChainId>,
-    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
-    monomer_chain_id: u32,
-    query_len: usize,
-) -> MonomerAssemblyOutcome {
-    let (Some(p3d), Some(top_cid)) = (p3d_opt, top_hit_cid) else {
-        return MonomerAssemblyOutcome::None;
-    };
-    let census = collect_standalone_oligomer_census(p3d, &top.pdb_id, top_cid, query_len);
-    let total_standalone = census
-        .standalone_monomer_pdbs
-        .saturating_add(census.standalone_homooligomer_pdbs);
-    if total_standalone == 0 || census.standalone_homooligomer_pdbs == 0 {
-        return MonomerAssemblyOutcome::None;
-    }
-    if total_standalone >= 2
-        && u32::from(census.standalone_homooligomer_pdbs).saturating_mul(2)
-            <= u32::from(total_standalone)
-    {
-        return MonomerAssemblyOutcome::None;
-    }
-    let Some(modal_cid) = census.modal_rep_cid else {
-        return MonomerAssemblyOutcome::None;
-    };
-    let copies = census.modal_homooligomer_copies;
-    let template_label = pvault_core::types::SeqId::new(modal_cid.get())
-        .and_then(|sid| p3d.metadata().get_accession(sid).ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| top.pdb_id.clone());
-    MonomerAssemblyOutcome::NativeHomooligomerInfo {
-        chain_id: monomer_chain_id,
-        template_label,
-        copies,
-        total_chains: copies,
-        consensus_pdbs: (total_standalone >= 2)
-            .then_some((census.standalone_homooligomer_pdbs, total_standalone)),
-    }
 }
 
 #[derive(Clone, Debug)]

@@ -541,8 +541,8 @@ impl DomainResidueMap {
 /// apo-PDB refutation, or `Geometry3d` suppression): ion-blind `> 3.00 Å` cryo-EM (e.g., `6XRE_M`
 /// at `4.6 Å`) and unannotated NMR (`None`) never refute bound divalent metals (`INV-3`).
 pub(crate) const EXP_APO_NEGATIVE_MAX_RESOLUTION_A: f32 = 3.0;
-/// Experimental resolution cutoff (`3.20 Å`) above which (or when NMR `None`) Pillar B cross-checks
-/// `afdb_disorder_track` for intrinsically disordered residues (`INV-W3-5`).
+/// Experimental resolution cutoff (`3.20 Å`) separating atomic/medium-atomic crystals from
+/// low-resolution experimental structures (`INV-W3-5`).
 const AFDB_DISORDER_OVERLAY_EXP_RES_A: f32 = 3.20;
 /// Experimental resolution ceiling (`3.50 Å`, Pintilie et al. 2020 *Nat. Methods* 17:328–334)
 /// beyond which crystallographic/cryo-EM sidechain rotamers are unresolved and authentic `chi_frame`
@@ -601,20 +601,12 @@ const _: () = assert!(core::mem::size_of::<Option<DisulfideAuthority>>() == 1);
 /// Closed Layer-2 disorder overlay policy derived exhaustively from [`Domain3dModality`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DisorderOverlayPolicy {
-    /// Monomeric/homomeric compact experimental `<= 3.20 Å` crystal/cryo-EM: trust experimental
-    /// coordinates directly without AFDB erasure.
-    ExperimentalAtomicSelf,
-    /// Compact NMR (`ExperimentalNmrCompact`), heteromeric compact crystal, or compact low-res
-    /// cryo-EM: cross-check optional `afdb_disorder_track` strictly at `afdb_floor` (`50`, Jumper
-    /// et al. 2021) while preserving covalently disulfide-bonded core cysteines and never allowing
-    /// precursor-AFDB `NonGlobularExtended` to elevate the cutoff to `70`.
-    ExperimentalCompactPreserveCore { afdb_floor: u8 },
-    /// Extended NMR (`ExperimentalNmrExtended`, e.g., `1XQ8` α-synuclein) or `NonGlobularExtended`
-    /// experimental structure: cross-check `afdb_disorder_track` at `afdb_floor` (`70`, Piovesan
-    /// et al. 2022).
-    DeferToAfdb { afdb_floor: u8 },
-    /// Predicted template self-evaluation (`50` on `GlobularCompact`, `70` on
-    /// `NonGlobularExtended`).
+    /// Experimental PDB / Cryo-EM / NMR structure: every mapped finite-Cα atom is literally modeled
+    /// — zero AFDB `pLDDT` overriding experimental coordinates.
+    ExperimentalLiteralCoordinates,
+    /// Predicted template self-evaluation (`50` on `GlobularCompact` per Jumper et al. 2021; `70`
+    /// on `NonGlobularExtended` per Piovesan et al. 2022) strictly when a predicted model IS the
+    /// admitted domain template.
     PredictedSelf { floor: u8 },
 }
 
@@ -622,27 +614,20 @@ const _: () = assert!(core::mem::size_of::<DisorderOverlayPolicy>() <= 2);
 
 /// Closed, compact, stack-`Copy` single-authority 3D template modality computed ONCE per admitted
 /// domain in Stage 3.1 (`INV-W3B-MODALITY-SSOT-1`), replacing scattered resolution cutoffs
-/// (`3.00 Å`, `3.20 Å`, `3.50 Å`), duplicate `PV3DASM2` heteromeric scans, and redundant
-/// `classify_3d_fold_authority` gyration passes.
+/// (`3.00 Å`, `3.20 Å`, `3.50 Å`) and duplicate `PV3DASM2` heteromeric scans.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Domain3dModality {
     /// Experimental structure with finite `0.0 < res <= 3.20 Å`.
     ExperimentalAtomic {
         tier: ExpAtomicTier,
         heteromeric: bool,
-        fold: GlobularFoldAuthority,
     },
-    /// Experimental NMR (`res == None` or non-positive/non-finite) with a compact globular core OR
-    /// `>= 2` verified covalent disulfides (e.g., `2KQP_A` Human Insulin).
-    ExperimentalNmrCompact { heteromeric: bool },
-    /// Experimental NMR (`res == None`) lacking both a compact globular core and `>= 2` verified
-    /// covalent disulfides (e.g., `1XQ8_A` SDS-micelle α-synuclein).
-    ExperimentalNmrExtended { heteromeric: bool },
+    /// Experimental NMR (`res == None` or non-positive/non-finite).
+    ExperimentalNmr { heteromeric: bool },
     /// Experimental structure with finite `res > 3.20 Å` (`above_sidechain_cutoff == (res > 3.50)`).
     ExperimentalLowRes {
         above_sidechain_cutoff: bool,
         heteromeric: bool,
-        fold: GlobularFoldAuthority,
     },
     /// Predicted apo structure (`AFDB` / `ESMFold` / `Boltz`).
     PredictedApo { fold: GlobularFoldAuthority },
@@ -670,30 +655,20 @@ impl Domain3dModality {
                     Self::ExperimentalAtomic {
                         tier: ExpAtomicTier::ApoNegativeCapable,
                         heteromeric,
-                        fold,
                     }
                 } else if r <= AFDB_DISORDER_OVERLAY_EXP_RES_A {
                     Self::ExperimentalAtomic {
                         tier: ExpAtomicTier::MediumAtomic,
                         heteromeric,
-                        fold,
                     }
                 } else {
                     Self::ExperimentalLowRes {
                         above_sidechain_cutoff: r > LOW_RESOLUTION_SIDECHAIN_GUARD_A,
                         heteromeric,
-                        fold,
                     }
                 }
             }
-            _ => match fold {
-                GlobularFoldAuthority::GlobularCompact => {
-                    Self::ExperimentalNmrCompact { heteromeric }
-                }
-                GlobularFoldAuthority::NonGlobularExtended => {
-                    Self::ExperimentalNmrExtended { heteromeric }
-                }
-            },
+            _ => Self::ExperimentalNmr { heteromeric },
         }
     }
 
@@ -701,11 +676,20 @@ impl Domain3dModality {
     #[inline]
     #[must_use]
     pub(crate) fn classify(p3d: &PrecomputedCluster3d, heteromeric: bool) -> Self {
+        let fold = if p3d
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        {
+            GlobularFoldAuthority::GlobularCompact
+        } else {
+            classify_3d_fold_authority(p3d)
+        };
         Self::classify_with_fold(
             p3d.resolved_3d.structure_source,
             p3d.resolved_3d.resolution_angstroms,
             heteromeric,
-            classify_3d_fold_authority(p3d),
+            fold,
         )
     }
 
@@ -715,8 +699,7 @@ impl Domain3dModality {
     pub(crate) const fn sidechain_authority(self) -> SidechainAuthority {
         match self {
             Self::ExperimentalAtomic { .. }
-            | Self::ExperimentalNmrCompact { .. }
-            | Self::ExperimentalNmrExtended { .. }
+            | Self::ExperimentalNmr { .. }
             | Self::ExperimentalLowRes {
                 above_sidechain_cutoff: false,
                 ..
@@ -787,47 +770,24 @@ impl Domain3dModality {
     pub(crate) const fn disulfide_authority(self) -> DisulfideAuthority {
         match self {
             Self::ExperimentalAtomic { .. }
-            | Self::ExperimentalNmrCompact { .. }
-            | Self::ExperimentalNmrExtended { .. }
+            | Self::ExperimentalNmr { .. }
             | Self::ExperimentalLowRes { .. } => DisulfideAuthority::ExperimentalSgVerified,
             Self::PredictedApo { .. } => DisulfideAuthority::ApoPredictedMaskZnfPfam,
         }
     }
 
-    /// Exhaustive Layer-2 disorder overlay policy (`INV-W3-5`, Jumper et al. 2021, Piovesan et al.
-    /// 2022, Lobanov et al. 2008).
+    /// Exhaustive Layer-2 disorder policy: literal mapped coordinates for all experimental PDB
+    /// modalities; `pLDDT` self-thresholding (`50` globular / `70` non-globular) strictly when a
+    /// predicted model IS the domain template (Jumper et al. 2021; Piovesan et al. 2022).
     #[inline]
     #[must_use]
     pub(crate) const fn disorder_overlay_policy(self) -> DisorderOverlayPolicy {
         match self {
-            Self::ExperimentalAtomic {
-                heteromeric: false,
-                fold: GlobularFoldAuthority::GlobularCompact,
-                ..
-            } => DisorderOverlayPolicy::ExperimentalAtomicSelf,
-            Self::ExperimentalAtomic {
-                heteromeric: true,
-                fold: GlobularFoldAuthority::GlobularCompact,
-                ..
+            Self::ExperimentalAtomic { .. }
+            | Self::ExperimentalNmr { .. }
+            | Self::ExperimentalLowRes { .. } => {
+                DisorderOverlayPolicy::ExperimentalLiteralCoordinates
             }
-            | Self::ExperimentalNmrCompact { .. }
-            | Self::ExperimentalLowRes {
-                fold: GlobularFoldAuthority::GlobularCompact,
-                ..
-            } => DisorderOverlayPolicy::ExperimentalCompactPreserveCore {
-                afdb_floor: PLDDT_MODELED_FLOOR_GLOBULAR,
-            },
-            Self::ExperimentalNmrExtended { .. }
-            | Self::ExperimentalAtomic {
-                fold: GlobularFoldAuthority::NonGlobularExtended,
-                ..
-            }
-            | Self::ExperimentalLowRes {
-                fold: GlobularFoldAuthority::NonGlobularExtended,
-                ..
-            } => DisorderOverlayPolicy::DeferToAfdb {
-                afdb_floor: PLDDT_MODELED_FLOOR_NON_GLOBULAR,
-            },
             Self::PredictedApo {
                 fold: GlobularFoldAuthority::GlobularCompact,
             } => DisorderOverlayPolicy::PredictedSelf {
@@ -862,8 +822,7 @@ impl Domain3dModality {
     pub(crate) const fn is_heteromeric_assembly1(self) -> bool {
         match self {
             Self::ExperimentalAtomic { heteromeric, .. }
-            | Self::ExperimentalNmrCompact { heteromeric }
-            | Self::ExperimentalNmrExtended { heteromeric }
+            | Self::ExperimentalNmr { heteromeric }
             | Self::ExperimentalLowRes { heteromeric, .. } => heteromeric,
             Self::PredictedApo { .. } => false,
         }
@@ -875,37 +834,9 @@ impl Domain3dModality {
     pub(crate) const fn is_experimental(self) -> bool {
         match self {
             Self::ExperimentalAtomic { .. }
-            | Self::ExperimentalNmrCompact { .. }
-            | Self::ExperimentalNmrExtended { .. }
+            | Self::ExperimentalNmr { .. }
             | Self::ExperimentalLowRes { .. } => true,
             Self::PredictedApo { .. } => false,
-        }
-    }
-
-    /// Lossless 3D tertiary fold authority derived directly from [`Self`].
-    #[inline]
-    #[must_use]
-    pub(crate) const fn fold_authority(self) -> GlobularFoldAuthority {
-        match self {
-            Self::ExperimentalAtomic { fold, .. }
-            | Self::ExperimentalLowRes { fold, .. }
-            | Self::PredictedApo { fold } => fold,
-            Self::ExperimentalNmrCompact { .. } => GlobularFoldAuthority::GlobularCompact,
-            Self::ExperimentalNmrExtended { .. } => GlobularFoldAuthority::NonGlobularExtended,
-        }
-    }
-
-    /// Pure $O(1)$ Stage-3.3 NMR promotion: upgrades `ExperimentalNmrExtended { heteromeric }` to
-    /// `ExperimentalNmrCompact { heteromeric }` when `>= 2` verified covalent disulfides lock the
-    /// experimental NMR core (e.g., `2KQP_A` Human Insulin), with zero `PV3DASM2` re-query.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn with_verified_disulfide_pairs(self, verified_disulfide_pairs: u16) -> Self {
-        match self {
-            Self::ExperimentalNmrExtended { heteromeric } if verified_disulfide_pairs >= 2 => {
-                Self::ExperimentalNmrCompact { heteromeric }
-            }
-            other => other,
         }
     }
 }
@@ -1083,13 +1014,8 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) direct_fes_cys_construct_indices: Vec<usize>,
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
     pub(crate) per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
-    /// Single-authority per-domain 3D modality computed once in Stage 3.1 (with $O(1)$ Stage-3.3
-    /// NMR disulfide promotion).
+    /// Single-authority per-domain 3D modality computed once in Stage 3.1.
     pub(crate) modality: Domain3dModality,
-    /// Optional parallel AFDB `pLDDT` disorder overlay for experimental NMR (`res == None`),
-    /// low-res cryo-EM (`> 3.20 Å`), heteromeric Assembly-1, or `NonGlobularExtended` domains
-    /// (Pillar B, Piovesan et al. 2022 / Lobanov et al. 2008).
-    pub(crate) afdb_disorder_track: Option<crate::surface_and_rescue::AfdbDisorderTrack>,
 }
 
 impl ProjectedDomain3d {
@@ -1200,7 +1126,6 @@ pub(crate) struct AdmittedDomainTemplate<'evo> {
     pub(crate) p3d: Arc<PrecomputedCluster3d>,
     /// Single-authority per-domain modality computed once in Stage 3.1 (`INV-W3B-MODALITY-SSOT-1`).
     pub(crate) modality: Domain3dModality,
-    pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
     pub(crate) proj: AtomConstructProjection,
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
     pub(crate) evo: Option<DomainEvoView<'evo>>,
@@ -1377,7 +1302,7 @@ impl ChainStructuralModel {
     ///
     /// Bit `q0` is `true` iff ANY **surface-eligible** admitted domain maps its local coordinate
     /// onto a modeled 3D atom in its primary template (`dom.proj.construct_to_atom_usize(local_q0)`).
-    /// Explicitly excludes `dom.afdb_disorder_track` so mature-experimental-PDB + full-length-AFDB
+    /// Explicitly excludes auxiliary AFDB tracks so mature-experimental-PDB + full-length-AFDB
     /// secreted precursors preserve exact unmodeled signal-peptide Cys calibration.
     #[must_use]
     pub(crate) fn compute_resolved_3d_mask(
@@ -1528,23 +1453,40 @@ impl ChainStructuralModel {
     }
 
     /// Computes factual 1-based closed expressed-construct spans absent from resolved 3D coordinates
-    /// (for experimental domains) or absent / low-`pLDDT` disordered (for predicted domains and
-    /// Pillar B AFDB disorder overlays on NMR / `> 3.20 Å` cryo-EM / heteromer / non-globular
-    /// experimental domains), unioning coverage across all projected domains (`INV-1`, `INV-2`,
-    /// Piovesan et al. 2022, Lobanov et al. 2008).
+    /// (literal complement of mapped finite-Cα atoms for experimental PDB/EM/NMR domains) or
+    /// absent / low-`pLDDT` disordered (strictly when a predicted model IS the domain template),
+    /// unioning coverage across all projected domains and scoping strictly to `target_core_span`
+    /// (`1..=seq_len` when `None`) so cleaved signal peptides and N/C affinity tags never leak into
+    /// `unmodeled_3d_spans` or `LONG_UNMODELED_OR_DISORDERED_3D`.
     ///
-    /// Returns an empty `Vec` when `seq_len == 0` or no 3D domain is resolved (`surface_audit.is_none()`
-    /// or `domains.is_empty()`), never falling back to 1D disorder guesses.
+    /// Returns an empty `Vec` when `seq_len == 0`, `target_core_span` clamps empty, or no 3D domain
+    /// is resolved (`surface_audit.is_none()` or `domains.is_empty()`), never falling back to 1D
+    /// disorder guesses.
     #[must_use]
-    pub(crate) fn compute_unmodeled_3d_spans(&self, seq_len: usize) -> Vec<ConstructSpan1> {
+    pub(crate) fn compute_unmodeled_3d_spans(
+        &self,
+        seq_len: usize,
+        target_core_span: Option<ConstructSpan1>,
+    ) -> Vec<ConstructSpan1> {
         if seq_len == 0 || self.domains.is_empty() || self.surface_audit.is_none() {
             return Vec::new();
         }
+        let (core_start0, core_end0) = match target_core_span {
+            Some(sp) => {
+                let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
+                let e0 = usize::from(sp.end_1based()).min(seq_len);
+                if s0 >= e0 {
+                    return Vec::new();
+                }
+                (s0, e0)
+            }
+            None => (0, seq_len),
+        };
         let mut modeled = vec![false; seq_len];
         for dom in &self.domains {
             mark_domain_modeled_residues(dom, &mut modeled);
         }
-        merge_unmodeled_mask_to_spans1(&modeled)
+        merge_unmodeled_mask_to_spans1(&modeled, core_start0, core_end0)
     }
 }
 
@@ -1552,39 +1494,16 @@ impl ChainStructuralModel {
 /// for compact globular folds (`GlobularCompact`).
 const PLDDT_MODELED_FLOOR_GLOBULAR: u8 = 50;
 /// `AlphaFold2` confident-fold cutoff (`pLDDT < 70`, Piovesan et al. 2022 *Protein Sci.*) applied
-/// strictly on `NonGlobularExtended` chains lacking a compact tertiary core (Lobanov et al. 2008),
-/// capturing micelle-/partner-induced α-helices and flexible IDR tails without false positives on
-/// globular loops.
+/// strictly on `NonGlobularExtended` predicted chains lacking a compact tertiary core (Lobanov et
+/// al. 2008), capturing micelle-/partner-induced α-helices and flexible IDR tails without false
+/// positives on globular loops.
 const PLDDT_MODELED_FLOOR_NON_GLOBULAR: u8 = 70;
-
-#[inline]
-fn is_disulfide_bonded_domain_atom(dom: &ProjectedDomain3d, a_idx: usize) -> bool {
-    dom.per_res_hse
-        .get(a_idx)
-        .is_some_and(|h| h.cys_redox_state == Some(pvault_3d::CysRedoxState::DisulfideBridged))
-}
-
-#[inline]
-fn afdb_track_allows_residue(
-    track: Option<&AfdbDisorderTrack>,
-    local_q0: usize,
-    afdb_floor: u8,
-) -> bool {
-    track.is_none_or(|t| {
-        t.projection
-            .construct_to_atom_usize(local_q0)
-            .is_none_or(|afdb_a_idx| {
-                is_predicted_atom_modeled_with_floor(t.p3d.quality_track(), afdb_a_idx, afdb_floor)
-            })
-    })
-}
 
 fn mark_domain_modeled_residues(dom: &ProjectedDomain3d, modeled: &mut [bool]) {
     let seq_len = modeled.len();
     let policy = dom.modality.disorder_overlay_policy();
     let quality = dom.template.quality_track();
     let atoms0 = &dom.template.atoms0;
-    let afdb_track = dom.afdb_disorder_track.as_ref();
 
     for seg in dom.residue_map.segments() {
         for rel in 0..seg.len {
@@ -1603,14 +1522,7 @@ fn mark_domain_modeled_residues(dom: &ProjectedDomain3d, modeled: &mut [bool]) {
                 continue;
             }
             let is_modeled = match policy {
-                DisorderOverlayPolicy::ExperimentalAtomicSelf => true,
-                DisorderOverlayPolicy::ExperimentalCompactPreserveCore { afdb_floor } => {
-                    is_disulfide_bonded_domain_atom(dom, a_idx)
-                        || afdb_track_allows_residue(afdb_track, local_q0, afdb_floor)
-                }
-                DisorderOverlayPolicy::DeferToAfdb { afdb_floor } => {
-                    afdb_track_allows_residue(afdb_track, local_q0, afdb_floor)
-                }
+                DisorderOverlayPolicy::ExperimentalLiteralCoordinates => true,
                 DisorderOverlayPolicy::PredictedSelf { floor } => {
                     is_predicted_atom_modeled_with_floor(quality, a_idx, floor)
                 }
@@ -1643,20 +1555,25 @@ fn is_predicted_atom_modeled_with_floor(
     }
 }
 
-/// Merges contiguous `false` runs in `modeled` into strictly sorted, disjoint, non-adjacent
-/// 1-based closed [`ConstructSpan1`] intervals bounded within `1..=modeled.len()`.
+/// Merges contiguous `false` runs in `modeled[core_start0..core_end0]` into strictly sorted,
+/// disjoint, non-adjacent 1-based closed expressed-construct [`ConstructSpan1`] intervals bounded
+/// strictly within `(core_start0 + 1)..=core_end0`.
 #[must_use]
-fn merge_unmodeled_mask_to_spans1(modeled: &[bool]) -> Vec<ConstructSpan1> {
+fn merge_unmodeled_mask_to_spans1(
+    modeled: &[bool],
+    core_start0: usize,
+    core_end0: usize,
+) -> Vec<ConstructSpan1> {
     let mut spans = Vec::new();
-    let mut idx = 0usize;
-    let len = modeled.len();
-    while idx < len {
+    let end = core_end0.min(modeled.len());
+    let mut idx = core_start0.min(end);
+    while idx < end {
         if modeled[idx] {
             idx += 1;
             continue;
         }
         let start0 = idx;
-        while idx < len && !modeled[idx] {
+        while idx < end && !modeled[idx] {
             idx += 1;
         }
         if let (Ok(s1), Ok(e1)) = (u16::try_from(start0 + 1), u16::try_from(idx))
@@ -1800,7 +1717,6 @@ const COMPOSITE_P1D_FALLBACK_IDENTITY_FLOOR_PCT: u8 = 85;
 
 type AdmittedWindowMatch = (
     Arc<PrecomputedCluster3d>,
-    Option<AfdbDisorderTrack>,
     AtomConstructProjection,
     Vec<ProjectedDomainTemplateDto>,
 );
@@ -1812,35 +1728,6 @@ fn is_same_p3d_template(a: &Arc<PrecomputedCluster3d>, b: &Arc<PrecomputedCluste
             && a.resolved_3d.primary_accession == b.resolved_3d.primary_accession
             && a.resolved_3d.structure_source == b.resolved_3d.structure_source
             && a.atoms0.len() == b.atoms0.len())
-}
-
-/// Validates and projects a candidate predicted `PredictedPlddt` template onto `win_slice` as an
-/// [`AfdbDisorderTrack`], rejecting unmodeled/poly-ALA (`INV-W4C-POLYALA-ENTROPY-4`),
-/// experimental, or unannotated models and enforcing `meets_afdb_disorder_gate`.
-fn try_as_window_afdb_disorder_track(
-    p3d: Arc<PrecomputedCluster3d>,
-    existing_proj: Option<AtomConstructProjection>,
-    win_slice: &[Residue],
-) -> Option<AfdbDisorderTrack> {
-    let p3d_ref = p3d.as_ref();
-    if crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(p3d_ref)
-        || p3d_ref
-            .resolved_3d
-            .structure_source
-            .is_some_and(StructureSource::is_experimental)
-        || !matches!(
-            p3d_ref.quality_track(),
-            pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
-        )
-    {
-        return None;
-    }
-    let projection = existing_proj
-        .unwrap_or_else(|| AtomConstructProjection::<Construct>::build(p3d_ref, win_slice));
-    let cov =
-        projection.projected_identity_and_coverage(p3d_ref.active_3d_residues(), win_slice, 0);
-    cov.meets_afdb_disorder_gate(win_slice.len())
-        .then_some(AfdbDisorderTrack { p3d, projection })
 }
 
 #[derive(Copy, Clone)]
@@ -2129,7 +2016,7 @@ fn evaluate_window_template_admission(
 fn needs_composite_p1d_fallback(admitted: Option<&AdmittedWindowMatch>) -> bool {
     match admitted {
         None => true,
-        Some((_, _, _, segs)) => {
+        Some((_, _, segs)) => {
             let Some(first) = segs.first() else {
                 return true;
             };
@@ -2156,20 +2043,10 @@ fn select_better_window_match(
     match (cluster, p1d) {
         (None, rhs) => rhs,
         (lhs, None) => lhs,
-        (Some(c), Some(mut p)) => {
-            if template_rank_key_for_domain(&p.0, &p.2, win_slice, policy)
-                < template_rank_key_for_domain(&c.0, &c.2, win_slice, policy)
+        (Some(c), Some(p)) => {
+            if template_rank_key_for_domain(&p.0, &p.1, win_slice, policy)
+                < template_rank_key_for_domain(&c.0, &c.1, win_slice, policy)
             {
-                if p.1.is_none()
-                    && p.0
-                        .resolved_3d
-                        .structure_source
-                        .is_some_and(StructureSource::is_experimental)
-                {
-                    p.1 = c
-                        .1
-                        .or_else(|| try_as_window_afdb_disorder_track(c.0, Some(c.2), win_slice));
-                }
                 Some(p)
             } else {
                 Some(c)
@@ -2179,7 +2056,7 @@ fn select_better_window_match(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn resolve_window_dual_track_match(
+    fn resolve_window_primary_match(
         self,
         win_slice: &[Residue],
         residue_map: &DomainResidueMap,
@@ -2187,26 +2064,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
         monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
     ) -> Option<AdmittedWindowMatch> {
-        let resolved =
-            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
-                header: "",
-                construct_slice: PolypeptideSlice::cropped(win_slice),
-                sp_override: SignalPeptideOverride::curated_flag(false),
-                leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
-                target_cid,
-                exact_member_anchor: None,
-                structural_hits,
-                monomer_pref,
-            });
-        let arc_p3d = resolved.primary_3d?;
+        let arc_p3d = self.resolve_primary_3d_template_only(&DualTrackTemplateResolveSpec {
+            header: "",
+            construct_slice: PolypeptideSlice::cropped(win_slice),
+            sp_override: SignalPeptideOverride::curated_flag(false),
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
+            target_cid,
+            exact_member_anchor: None,
+            structural_hits,
+            monomer_pref,
+        })?;
         let (proj, provenance_segments) =
             evaluate_window_template_admission(&arc_p3d, win_slice, residue_map)?;
-        Some((
-            arc_p3d,
-            resolved.afdb_disorder_track,
-            proj,
-            provenance_segments,
-        ))
+        Some((arc_p3d, proj, provenance_segments))
     }
 
     pub(crate) fn resolve_window_best_match(
@@ -2217,7 +2087,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spine: &PrecomputedChainSpine,
         monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
     ) -> Option<AdmittedWindowMatch> {
-        let mut admitted_match = self.resolve_window_dual_track_match(
+        let mut admitted_match = self.resolve_window_primary_match(
             win_slice,
             residue_map,
             Some(cluster_id),
@@ -2235,7 +2105,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
             && !p1d_hits.is_empty()
         {
-            let p1d_match = self.resolve_window_dual_track_match(
+            let p1d_match = self.resolve_window_primary_match(
                 win_slice,
                 residue_map,
                 None,
@@ -2252,15 +2122,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && let Some((proj, provenance_segments)) =
                 evaluate_window_template_admission(primary, win_slice, residue_map)
         {
-            let afdb_disorder_track = spine.core.afdb_disorder_track.as_ref().and_then(|t| {
-                try_as_window_afdb_disorder_track(Arc::clone(&t.p3d), None, win_slice)
-            });
-            admitted_match = Some((
-                Arc::clone(primary),
-                afdb_disorder_track,
-                proj,
-                provenance_segments,
-            ));
+            admitted_match = Some((Arc::clone(primary), proj, provenance_segments));
         }
         admitted_match
     }
@@ -2525,6 +2387,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         win_res: &[Residue],
         residue_map: &DomainResidueMap,
         ctx: &PdomGapFillCtx<'_, '_>,
+        gap_fill_afdb: Option<&AfdbDisorderTrack>,
     ) -> Option<(AdmittedWindowMatch, Domain3dModality)> {
         let p3d_reader = self.structure_vault().map(Arc::as_ref)?;
         let p1d_hits = self
@@ -2537,7 +2400,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if p1d_hits.is_empty() {
             return None;
         }
-        let mut cand = self.resolve_window_dual_track_match(
+        let cand = self.resolve_window_primary_match(
             win_res,
             residue_map,
             None,
@@ -2553,24 +2416,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let heteromeric = is_p3d_chain_heteromeric_assembly1(Some(p3d_reader), &cand.0);
             let modality = Domain3dModality::classify(&cand.0, heteromeric);
             let contradicted_idr = heteromeric
-                && ctx
-                    .spine
-                    .core
-                    .afdb_disorder_track
-                    .as_ref()
+                && gap_fill_afdb
                     .is_some_and(|t| afdb_track_contradicts_folded_construct_span(t, s0, e0));
-            if modality.fold_authority() != GlobularFoldAuthority::GlobularCompact
+            if classify_3d_fold_authority(&cand.0) != GlobularFoldAuthority::GlobularCompact
                 || contradicted_idr
             {
                 return None;
             }
-            if cand.1.is_none() {
-                cand.1 = ctx.spine.core.afdb_disorder_track.as_ref().and_then(|t| {
-                    try_as_window_afdb_disorder_track(Arc::clone(&t.p3d), None, win_res)
-                });
-            }
             Some((cand, modality))
-        } else if predicted_window_meets_plddt70_floor(&cand.0, &cand.2, win_res.len()) {
+        } else if predicted_window_meets_plddt70_floor(&cand.0, &cand.1, win_res.len()) {
             Some((
                 cand,
                 Domain3dModality::PredictedApo {
@@ -2586,58 +2440,54 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         span: (usize, usize),
         ctx: &PdomGapFillCtx<'_, 'evo>,
+        gap_fill_afdb: Option<&AfdbDisorderTrack>,
     ) -> Option<AdmittedDomainTemplate<'evo>> {
         let construct_len = ctx.construct_residues.len();
         let residue_map = DomainResidueMap::from_segments_0based(&[span], construct_len);
         let topology = residue_map.to_topology_span(construct_len)?;
         let win_res = residue_map.extract_residues(ctx.construct_residues);
-        let p1d_candidate = self.resolve_p1d_gap_fill_candidate(span, &win_res, &residue_map, ctx);
+        let p1d_candidate =
+            self.resolve_p1d_gap_fill_candidate(span, &win_res, &residue_map, ctx, gap_fill_afdb);
         let afdb_candidate = if p1d_candidate
             .as_ref()
             .is_some_and(|(_, m)| m.is_experimental())
         {
             None
         } else {
-            ctx.spine
-                .core
-                .afdb_disorder_track
-                .as_ref()
-                .and_then(|track| {
-                    let (proj, provenance_segments) =
-                        evaluate_window_template_admission(&track.p3d, &win_res, &residue_map)?;
-                    if !predicted_window_meets_plddt70_floor(&track.p3d, &proj, win_res.len()) {
-                        return None;
-                    }
-                    Some((
-                        (Arc::clone(&track.p3d), None, proj, provenance_segments),
-                        Domain3dModality::PredictedApo {
-                            fold: GlobularFoldAuthority::GlobularCompact,
-                        },
-                    ))
-                })
-        };
-        let ((p3d, afdb_disorder_track, proj, provenance_segments), modality) =
-            match (p1d_candidate, afdb_candidate) {
-                (Some(p), None) => p,
-                (None, Some(a)) => a,
-                (Some((p_match, p_mod)), Some((a_match, a_mod))) => {
-                    let policy = self.template_ranking_policy(ctx.monomer_pref);
-                    if template_rank_key_for_domain(&p_match.0, &p_match.2, &win_res, policy)
-                        <= template_rank_key_for_domain(&a_match.0, &a_match.2, &win_res, policy)
-                    {
-                        (p_match, p_mod)
-                    } else {
-                        (a_match, a_mod)
-                    }
+            gap_fill_afdb.and_then(|track| {
+                let (proj, provenance_segments) =
+                    evaluate_window_template_admission(&track.p3d, &win_res, &residue_map)?;
+                if !predicted_window_meets_plddt70_floor(&track.p3d, &proj, win_res.len()) {
+                    return None;
                 }
-                (None, None) => return None,
-            };
+                Some((
+                    (Arc::clone(&track.p3d), proj, provenance_segments),
+                    Domain3dModality::PredictedApo {
+                        fold: GlobularFoldAuthority::GlobularCompact,
+                    },
+                ))
+            })
+        };
+        let ((p3d, proj, provenance_segments), modality) = match (p1d_candidate, afdb_candidate) {
+            (Some(p), None) => p,
+            (None, Some(a)) => a,
+            (Some((p_match, p_mod)), Some((a_match, a_mod))) => {
+                let policy = self.template_ranking_policy(ctx.monomer_pref);
+                if template_rank_key_for_domain(&p_match.0, &p_match.1, &win_res, policy)
+                    <= template_rank_key_for_domain(&a_match.0, &a_match.1, &win_res, policy)
+                {
+                    (p_match, p_mod)
+                } else {
+                    (a_match, a_mod)
+                }
+            }
+            (None, None) => return None,
+        };
         Some(AdmittedDomainTemplate {
             topology,
             residue_map: residue_map.clone(),
             p3d,
             modality,
-            afdb_disorder_track,
             proj,
             provenance_segments,
             evo: DomainEvoView::from_primary_stage2_for_window(ctx.stage2, &residue_map),
@@ -2659,11 +2509,33 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if uncovered.is_empty() {
             return None;
         }
+        // Single-lookup lazy AFDB fallback strictly scoped to `.pdom` gap-fill (`INV-3`): reuse
+        // any spine auxiliary AFDB track if already present, else resolve at most once per chain
+        // and share across both `resolve_p1d_gap_fill_candidate` and `resolve_pdom_gap_fill_window`.
+        let owned_lazy_afdb = if ctx.spine.core.afdb_disorder_track.is_some() {
+            None
+        } else {
+            let ann = ctx.stage2.anchor.annotations();
+            let exact_sid = ann.matched_seq_id.and_then(pvault_core::types::SeqId::new);
+            self.resolve_gap_fill_afdb_track(
+                ctx.construct_residues,
+                primary_arc,
+                ann.cluster_id.and_then(pvault_core::types::ClusterId::new),
+                exact_sid,
+            )
+        };
+        let gap_fill_afdb = ctx
+            .spine
+            .core
+            .afdb_disorder_track
+            .as_ref()
+            .or(owned_lazy_afdb.as_ref());
+
         let mut gap_domains: Vec<AdmittedDomainTemplate<'evo>> =
             Vec::with_capacity(uncovered.len() + 1);
         let mut admitted_spans: Vec<(usize, usize)> = Vec::with_capacity(uncovered.len());
         for span in uncovered {
-            if let Some(dom) = self.resolve_pdom_gap_fill_window(span, ctx) {
+            if let Some(dom) = self.resolve_pdom_gap_fill_window(span, ctx, gap_fill_afdb) {
                 admitted_spans.push(span);
                 gap_domains.push(dom);
             }
@@ -2687,16 +2559,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             primary_arc,
             is_p3d_chain_heteromeric_assembly1(p3d_reader, primary_arc),
         );
-        let primary_afdb = ctx.spine.core.afdb_disorder_track.as_ref().and_then(|t| {
-            try_as_window_afdb_disorder_track(Arc::clone(&t.p3d), None, &primary_win)
-        });
         let primary_evo = DomainEvoView::from_primary_stage2_for_window(ctx.stage2, &primary_map);
         gap_domains.push(AdmittedDomainTemplate {
             topology: primary_topology,
             residue_map: primary_map,
             p3d: Arc::clone(primary_arc),
             modality: primary_modality,
-            afdb_disorder_track: primary_afdb,
             proj: trimmed_proj,
             provenance_segments: trimmed_prov,
             evo: primary_evo,
@@ -2770,15 +2638,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let win_res = seg.residue_map.extract_residues(construct_residues);
-            let Some((p3d, afdb_disorder_track, proj, provenance_segments)) = self
-                .resolve_window_best_match(
-                    &win_res,
-                    &seg.residue_map,
-                    seg.hit.cluster_id,
-                    spine,
-                    monomer_pref,
-                )
-            else {
+            let Some((p3d, proj, provenance_segments)) = self.resolve_window_best_match(
+                &win_res,
+                &seg.residue_map,
+                seg.hit.cluster_id,
+                spine,
+                monomer_pref,
+            ) else {
                 continue;
             };
             let modality = Domain3dModality::classify(
@@ -2795,7 +2661,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 residue_map: seg.residue_map.clone(),
                 p3d,
                 modality,
-                afdb_disorder_track,
                 proj,
                 provenance_segments,
                 evo,
@@ -2929,7 +2794,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 residue_map,
                 p3d: Arc::clone(p3d_arc),
                 modality,
-                afdb_disorder_track: spine.core.afdb_disorder_track.clone(),
                 proj,
                 provenance_segments: Vec::new(),
                 evo: DomainEvoView::from_primary_stage2(stage2),

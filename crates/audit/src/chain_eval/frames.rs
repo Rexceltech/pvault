@@ -1126,10 +1126,6 @@ impl CargoToExpressedFrame {
         for dom in &mut dl.domains {
             dom.span = self.shift_span(dom.span);
         }
-        for m in &mut dl.template_mutations {
-            m.pos_1based = self.shift_pos(m.pos_1based);
-            m.hgvs_short = format!("{}{}{}", m.ref_residue, m.pos_1based.get(), m.alt_residue);
-        }
     }
 
     pub(super) fn rebase_motifs(self, motifs: &mut PartitionedChainMotifs) {

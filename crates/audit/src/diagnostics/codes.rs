@@ -193,7 +193,6 @@ define_closed_code_enum! {
             CofactorSupplementationHint => ("COFACTOR_SUPPLEMENTATION_HINT", ChemicalLiability),
             ComplexBufferPhConflict => ("COMPLEX_BUFFER_PH_CONFLICT", BufferAndIsoelectric),
             DisulfideInCytosolic => ("DISULFIDE_IN_CYTOSOLIC", SurfaceAndDisulfide),
-            DmsEpistasisNoActivePairs => ("DMS_EPISTASIS_NO_ACTIVE_PAIRS", EvolutionaryEpistasis),
             DmsWindowUnaligned => ("DMS_WINDOW_UNALIGNED", EvolutionaryEpistasis),
             DnaMissingStartCodon => ("DNA_MISSING_START_CODON", InputValidation),
             DnaOptimizationSkipped => ("DNA_OPTIMIZATION_SKIPPED", InputValidation),
@@ -229,7 +228,6 @@ define_closed_code_enum! {
             ParentHomologyMismatch => ("PARENT_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
             PdbAlreadySolved => ("PDB_ALREADY_SOLVED", StructuralNovelty),
             PdbHomologTemplateAvailable => ("PDB_HOMOLOG_TEMPLATE_AVAILABLE", StructuralNovelty),
-            PdbNativeHomooligomerInfo => ("PDB_NATIVE_HOMOOLIGOMER_INFO", StructuralNovelty),
             PyrrolysineUagRecodingRisk => ("PYRROLYSINE_UAG_RECODING_RISK", InputValidation),
             SelenocysteineUgaStopRisk => ("SELENOCYSTEINE_UGA_STOP_RISK", InputValidation),
             SignalPeptideInCytosolic => ("SIGNAL_PEPTIDE_IN_CYTOSOLIC", TopologyAndIntent),
@@ -295,7 +293,7 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditIssueCode::ALL.len(), 58);
+        assert_eq!(AuditIssueCode::ALL.len(), 56);
         assert_eq!(AuditPassCode::ALL.len(), 9);
         assert_eq!(AuditSkippedCode::ALL.len(), 12);
         assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));

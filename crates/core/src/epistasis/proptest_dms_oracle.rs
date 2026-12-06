@@ -5,7 +5,7 @@
 //! point mutations × partial MPNN atom holes × extra cofactor locks × random span)` configurations:
 //! 1. Exact column partition (`mutable + locked == window_cols`, `window_cols + unaligned == span.len()`).
 //! 2. Disjoint, strictly sorted 1-based `locked_positions` & `unaligned_positions` within `span`.
-//! 3. `top_double_mutants` enforces `<= 3` entries per `(pos_i, pos_j)` pair.
+//! 3. `top_single_mutants` enforces `<= 3` entries per site and positive-only filtering.
 //! 4. Differential oracle: every sampled single mutant in `top_single_mutants` agrees within
 //!    `<= 1e-4` across ALL 4 axes (`composite_score`, `msa_delta_e`, `delta_e_epistatic`,
 //!    `mpnn_3d_delta_e`) with `evaluate_construct_batch_with_options` /
@@ -244,20 +244,6 @@ fn assert_dms_accounting_invariants(
         prop_assert_eq!(
             entry.mutation_code.as_str(),
             format!("{expected_wt}{pos1}{}", entry.mut_aa)
-        );
-    }
-    // Double mutant <= 3 per pair cap
-    let mut pair_counts: BTreeMap<(Option<u16>, Option<u16>), usize> = BTreeMap::new();
-    for dm in &report.top_double_mutants {
-        let key = (
-            dm.construct_pos_i.map(crate::types::ConstructPos1::get),
-            dm.construct_pos_j.map(crate::types::ConstructPos1::get),
-        );
-        let cnt = pair_counts.entry(key).or_insert(0);
-        *cnt += 1;
-        prop_assert!(
-            *cnt <= 3,
-            "pair {key:?} exceeded <= 3 top_double_mutants cap (count={cnt})"
         );
     }
     Ok(())

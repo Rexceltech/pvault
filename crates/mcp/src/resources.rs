@@ -193,7 +193,7 @@ pub fn list_resource_templates_payload() -> Value {
                 "uriTemplate": "pvault://audit/{handle}/dms",
                 "name": "Audit Windowed DMS Report",
                 "mimeType": "application/json",
-                "description": "Read full dms_window (top_single_mutants & top_double_mutants; optional ?offset, ?limit) from cached audit {handle}."
+                "description": "Read full dms_window (top_single_mutants; optional ?offset, ?limit) from cached audit {handle}."
             },
             {
                 "uriTemplate": "pvault://audit/{handle}/issues",
@@ -995,8 +995,6 @@ fn read_audit_dms_view(
             "offset": offset,
             "total_single_count": 0,
             "returned_single_count": 0,
-            "total_double_count": 0,
-            "returned_double_count": 0,
             "has_more": false,
             "dms_window": Value::Null,
         });
@@ -1006,33 +1004,22 @@ fn read_audit_dms_view(
         .get("top_single_mutants")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let doubles = dms_obj
-        .get("top_double_mutants")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
     let total_single_count = singles.len();
-    let total_double_count = doubles.len();
     let start_single = offset.min(total_single_count);
-    let start_double = offset.min(total_double_count);
 
     loop {
         let end_single = start_single.saturating_add(limit).min(total_single_count);
-        let end_double = start_double.saturating_add(limit).min(total_double_count);
         let single_slice = &singles[start_single..end_single];
-        let double_slice = &doubles[start_double..end_double];
-        let has_more = end_single < total_single_count || end_double < total_double_count;
+        let has_more = end_single < total_single_count;
 
         let mut dms_page = dms_obj.clone();
         dms_page.insert("top_single_mutants".to_owned(), json!(single_slice));
-        dms_page.insert("top_double_mutants".to_owned(), json!(double_slice));
 
         let mut payload = json!({
             "handle": stored.handle_id.to_string(),
             "offset": offset,
             "total_single_count": total_single_count,
             "returned_single_count": single_slice.len(),
-            "total_double_count": total_double_count,
-            "returned_double_count": double_slice.len(),
             "has_more": has_more,
             "dms_window": Value::Object(dms_page),
         });
@@ -1750,7 +1737,7 @@ fn read_scientific_accuracy_guide() -> Value {
         },
         "interpretation_rules": {
             "status_and_effect": "status: no_issues_found (0 err/warn + homology/3D verified) | unverified (0 err/warn, 0 homology/3D) | warning | error. Info never escalates status; SKIPPED means absent modality. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
-            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers), or host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, and organelle compartment-hint prescriptions."
+            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, organelle compartment-hint prescriptions, AFDB-over-PDB disorder erasure on experimental coordinates, template_mutations diffs, DMS top_double_mutants (use batch_leaderboard for multi-mutants), or monomer PDB Assembly-1 oligomer guesses."
         }
     })
 }
@@ -2286,7 +2273,6 @@ mod tests {
     #[test]
     fn test_audit_dms_resource_reads_lossless_and_paginates_under_16k() {
         let mut singles = Vec::new();
-        let mut doubles = Vec::new();
         for idx in 0..80usize {
             let pos = (idx % 60) + 1;
             singles.push(json!({
@@ -2302,22 +2288,6 @@ mod tests {
                 "mpnn_3d_delta_e": 1.0,
                 "ultraconserved": false
             }));
-            doubles.push(json!({
-                "rank": idx + 1,
-                "centroid_col_i": pos,
-                "construct_pos_i": pos,
-                "wt_i": "A",
-                "mut_i": "V",
-                "centroid_col_j": pos + 1,
-                "construct_pos_j": pos + 1,
-                "wt_j": "L",
-                "mut_j": "I",
-                "mutation_code": format!("A{pos}V+L{}I", pos + 1),
-                "composite_score": 3.0 - (idx as f64) * 0.01,
-                "delta_log_odds": 1.5,
-                "epistatic_synergy": 1.5 - (idx as f64) * 0.01,
-                "mutual_info_apc_bits": 0.42
-            }));
         }
         let doc = json!({
             "vault": "sprot2503",
@@ -2326,11 +2296,9 @@ mod tests {
                 "span": { "start": 1, "end": 60 },
                 "window_cols": 60,
                 "evaluated_single_mutants": 1140,
-                "evaluated_double_mutants": 400,
                 "mutable_columns_count": 60,
                 "locked_columns_count": 0,
                 "top_single_mutants": singles,
-                "top_double_mutants": doubles,
                 "fitness_source": "msa_plus_mpnn_3d"
             }
         });
@@ -2347,7 +2315,6 @@ mod tests {
 
         let mut offset = 0usize;
         let mut seen_singles = 0usize;
-        let mut seen_doubles = 0usize;
         loop {
             let uri = format!("pvault://audit/@{handle}/dms?offset={offset}");
             let resp = read_audit_resource_payload(&mut store, &uri).expect("read dms page");
@@ -2367,14 +2334,9 @@ mod tests {
                 serde_json::from_str(resp["contents"][0]["text"].as_str().expect("text"))
                     .expect("parse dms page");
             assert_eq!(body["total_single_count"], json!(80));
-            assert_eq!(body["total_double_count"], json!(80));
             seen_singles += body["dms_window"]["top_single_mutants"]
                 .as_array()
                 .expect("singles")
-                .len();
-            seen_doubles += body["dms_window"]["top_double_mutants"]
-                .as_array()
-                .expect("doubles")
                 .len();
             if body["has_more"].as_bool() == Some(true) {
                 offset = usize::try_from(body["next_offset"].as_u64().expect("next_offset"))
@@ -2384,7 +2346,6 @@ mod tests {
             }
         }
         assert_eq!(seen_singles, 80);
-        assert_eq!(seen_doubles, 80);
     }
 
     #[test]

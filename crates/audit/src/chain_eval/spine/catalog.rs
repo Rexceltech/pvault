@@ -3,8 +3,8 @@
 use super::FreshChainSpineBuildSpec;
 use super::interfaces::AssemblyInterfaceMaskInput;
 use super::templates::{
-    HeaderTemplatePin, exact_target_cov_pct, precomputed_template_matches_pdb_id,
-    resolve_cassette_aware_sp_cleavage_pos, validate_afdb_disorder_candidate_arc,
+    AuxiliaryAfdbCacheHint, AuxiliaryAfdbReconcileSpec, HeaderTemplatePin, exact_target_cov_pct,
+    precomputed_template_matches_pdb_id, resolve_cassette_aware_sp_cleavage_pos,
 };
 use crate::ExactMemberAnchor;
 use crate::chain_eval::frames::{
@@ -658,15 +658,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) {
             return;
         }
-        if let Some(prev) = resolved.primary_3d.replace(best.arc)
-            && resolved.afdb_disorder_track.is_none()
-            && !prev
-                .resolved_3d
-                .structure_source
-                .is_some_and(StructureSource::is_experimental)
-        {
+        let prev = resolved.primary_3d.replace(best.arc);
+        if let Some(new_primary) = resolved.primary_3d.as_deref() {
+            let cache_hint = if let Some(track) = resolved.afdb_disorder_track.take() {
+                AuxiliaryAfdbCacheHint::ValidatedTrack(track)
+            } else if let Some(displaced) = prev.filter(|p| {
+                !p.resolved_3d
+                    .structure_source
+                    .is_some_and(StructureSource::is_experimental)
+            }) {
+                AuxiliaryAfdbCacheHint::UnvalidatedPredicted(displaced)
+            } else {
+                AuxiliaryAfdbCacheHint::None
+            };
+            let aux_spec = AuxiliaryAfdbReconcileSpec {
+                construct_slice: spec.cargo_chain.as_polypeptide_slice(),
+                sp_override: SignalPeptideOverride::Predicted,
+                sp_cleavage_pos,
+                target_cid: spec.target_cid,
+                exact_member_sid: spec.exact_member_anchor.map(|a| a.seq_id),
+                structural_hits: spec.structural_hits,
+            };
             resolved.afdb_disorder_track =
-                validate_afdb_disorder_candidate_arc(prev, cargo_residues);
+                self.reconcile_auxiliary_afdb_track(new_primary, &aux_spec, cache_hint);
         }
     }
 

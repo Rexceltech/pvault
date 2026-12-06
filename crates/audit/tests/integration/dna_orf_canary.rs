@@ -129,9 +129,9 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
         .issues
         .iter()
         .find(|i| i.code == AuditIssueCode::InternalStopCodon)
-        .expect("R8_04 must emit INTERNAL_STOP_CODON warning instead of silently shifting");
-    assert_eq!(stop_issue.severity, AuditIssueSeverity::Warning);
-    assert_ne!(report_shift.status, ConstructPreFlightStatus::NoIssuesFound);
+        .expect("R8_04 must emit INTERNAL_STOP_CODON error instead of silently shifting");
+    assert_eq!(stop_issue.severity, AuditIssueSeverity::Error);
+    assert_eq!(report_shift.status, ConstructPreFlightStatus::Error);
     assert_eq!(
         report_shift.dna.as_ref().expect("dna").chains[0]
             .translation
@@ -158,9 +158,10 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
             .issues
             .iter()
             .any(|i| i.code == AuditIssueCode::InternalStopCodon
-                && i.severity == AuditIssueSeverity::Warning),
-        "Late premature stop before native TAA must emit INTERNAL_STOP_CODON warning"
+                && i.severity == AuditIssueSeverity::Error),
+        "Late premature stop before native TAA must emit INTERNAL_STOP_CODON error"
     );
+    assert_eq!(report_late.status, ConstructPreFlightStatus::Error);
 }
 
 #[test]

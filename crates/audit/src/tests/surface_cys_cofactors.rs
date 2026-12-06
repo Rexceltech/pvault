@@ -381,7 +381,7 @@ fn rw1_end_to_end_audit_dms_excludes_locked_columns_and_passes_coherence() {
         ),
         (5, 0)
     );
-    assert!(dms_locked.top_single_mutants.is_empty() && dms_locked.top_double_mutants.is_empty());
+    assert!(dms_locked.top_single_mutants.is_empty());
     assert_coherent(&rep_locked, "rw1_dms_locked");
 }
 

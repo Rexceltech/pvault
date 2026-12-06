@@ -1385,6 +1385,7 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) low_res_guarded_domain_count: u16,
     pub(crate) abstained_low_res_free_cys_count: u16,
     pub(crate) guarded_low_res_max_a_x100: Option<core::num::NonZeroU16>,
+    pub(crate) any_globular_compact_domain: bool,
 }
 
 impl Domain3dEvalAccumulators {
@@ -2184,6 +2185,31 @@ fn apply_low_res_sidechain_guard_to_domain_surface(
     }
 }
 
+/// Derives per-domain globular compactness for [`Structural3dRegime::resolve`]:
+/// - Predicted models use their precomputed `PredictedApo { fold }`.
+/// - Experimental domains query $O(1)$ cached `classify_3d_fold_authority(p3d)` and additionally
+///   recognize covalently disulfide-locked NMR folds (`>= 2` verified `SG–SG` disulfides, e.g.,
+///   `2KQP_A` proinsulin) as `GlobularCompact` without reintroducing NMR sub-modality variants or
+///   AFDB disorder overlay.
+#[inline]
+#[must_use]
+fn is_domain_globular_compact(
+    modality: Domain3dModality,
+    p3d: &PrecomputedCluster3d,
+    verified_disulfide_pairs: u16,
+) -> bool {
+    match modality {
+        Domain3dModality::PredictedApo { fold } => fold == GlobularFoldAuthority::GlobularCompact,
+        Domain3dModality::ExperimentalNmr { .. } if verified_disulfide_pairs >= 2 => true,
+        Domain3dModality::ExperimentalAtomic { .. }
+        | Domain3dModality::ExperimentalNmr { .. }
+        | Domain3dModality::ExperimentalLowRes { .. } => {
+            crate::structural_model::classify_3d_fold_authority(p3d)
+                == GlobularFoldAuthority::GlobularCompact
+        }
+    }
+}
+
 pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     mut dom: AdmittedDomainTemplate<'_>,
@@ -2205,11 +2231,8 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         win_holo.as_ref(),
         &mut acc.znf_suppressed_cys_1based,
     );
-    // Pure O(1) Stage-3.3 NMR promotion: upgrades `ExperimentalNmrExtended` -> `ExperimentalNmrCompact`
-    // when >= 2 verified covalent disulfides lock the experimental NMR fold (zero PV3DASM2 re-query).
-    dom.modality = dom
-        .modality
-        .with_verified_disulfide_pairs(hse.summary.disulfide_pairs_total_count);
+    acc.any_globular_compact_domain |=
+        is_domain_globular_compact(dom.modality, p3d, hse.summary.disulfide_pairs_total_count);
     record_domain_cys_and_disulfides(&dom, win_slice, shared, &hse, acc);
 
     let suppress_template_fallback = if shared.is_composite_windows {
@@ -2217,9 +2240,13 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     } else {
         shared.pdom_bounds.is_present()
     };
+    let afdb_for_domak = dom
+        .from_primary_spine
+        .then_some(shared.spine.core.afdb_disorder_track.as_ref())
+        .flatten();
     let win_comp = evaluate_window_domain_completeness(
         p3d,
-        dom.afdb_disorder_track.as_ref(),
+        afdb_for_domak,
         &dom.proj,
         win_slice,
         suppress_template_fallback,
@@ -2271,7 +2298,6 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         provenance_segments: dom.provenance_segments,
         per_res_hse: hse.per_res,
         modality: dom.modality,
-        afdb_disorder_track: dom.afdb_disorder_track,
     };
     EvaluatedDomainStep {
         projected,
@@ -2780,14 +2806,14 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         acc.abstained_low_res_free_cys_count,
         acc.guarded_low_res_max_a_x100,
     );
-    let effective_fold_authority = if domains
-        .iter()
-        .any(|d| d.modality.fold_authority() == GlobularFoldAuthority::GlobularCompact)
-    {
+    let effective_fold_authority = if acc.any_globular_compact_domain {
         Some(GlobularFoldAuthority::GlobularCompact)
     } else {
-        inp.single_track_fold_authority
-            .or_else(|| domains.first().map(|d| d.modality.fold_authority()))
+        inp.single_track_fold_authority.or_else(|| {
+            domains
+                .first()
+                .map(|d| crate::structural_model::classify_3d_fold_authority(&d.template))
+        })
     };
     let structural_regime = Structural3dRegime::resolve(
         true,

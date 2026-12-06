@@ -1297,25 +1297,6 @@ fn append_dms_window_text(
             );
         }
     }
-    if !dms.top_double_mutants.is_empty() {
-        let _ = writeln!(
-            out,
-            "    Top Synergistic Double Mutants ({}, additive site baseline + MSA pairwise synergy):",
-            dms.top_double_mutants.len()
-        );
-        for m in dms.top_double_mutants.iter().take(top_k) {
-            let _ = writeln!(
-                out,
-                "      #{:<2} {:<16} score={:+.3} (indep={:+.3}, msa_synergy={:+.3}, mi_apc={:.3})",
-                m.rank,
-                m.mutation_code,
-                m.composite_score,
-                m.delta_log_odds,
-                m.epistatic_synergy,
-                m.mutual_info_apc_bits,
-            );
-        }
-    }
 }
 
 #[cfg(test)]

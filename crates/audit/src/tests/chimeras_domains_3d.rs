@@ -73,8 +73,8 @@ use crate::structural_model::{
     AdmittedDomainTemplate, ChainStructuralModel, DomainResidueMap, DomainTopologySpan,
 };
 use crate::surface_and_rescue::{
-    AfdbDisorderTrack, CompositeSurfaceAccumulator, DualTrackTemplateResolveSpec,
-    PrecomputedChainSpineCore, UnifiedDomain3dEvalInput, UnifiedDomain3dOutcome,
+    CompositeSurfaceAccumulator, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore,
+    UnifiedDomain3dEvalInput, UnifiedDomain3dOutcome,
 };
 use pvault_3d::GlobularFoldAuthority;
 
@@ -222,16 +222,12 @@ fn composite_p1d_fallback_upgrades_holo_pdb_and_preserves_zn() {
         .expect("7U5X_A");
     assert_eq!(
         (
-            best.3[0].template_accession.as_str(),
-            best.3[0].template_source
+            best.2[0].template_accession.as_str(),
+            best.2[0].template_source
         ),
         ("7U5X_A", Some(StructureSource::WwPdb))
     );
-    assert!(
-        best.3[0].identity_pct >= 95
-            && best.0.resolved_3d.bound_cofactors.contains(&zn)
-            && best.1.is_none()
-    );
+    assert!(best.2[0].identity_pct >= 95 && best.0.resolved_3d.bound_cofactors.contains(&zn));
     let holo = audit1.resolve_window_holo_vetting(
         best.0.as_ref(),
         &dom_res,
@@ -243,8 +239,8 @@ fn composite_p1d_fallback_upgrades_holo_pdb_and_preserves_zn() {
 }
 
 #[test]
-fn composite_p1d_fallback_promotes_afdb_disorder_and_never_regresses() {
-    // 95%-id AFDB + 100%-id PDB promotes AFDB to disorder track; + 45%-id PDB retains AFDB
+fn composite_p1d_fallback_prefers_high_id_pdb_and_never_regresses() {
+    // 95%-id AFDB + 100%-id PDB selects experimental PDB (no AFDB disorder overlay); + 45%-id PDB retains AFDB
     const DOM_SEQ: &str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let dom2 = parse_res(DOM_SEQ);
     let empty_spine = PrecomputedChainSpine::empty_short_circuit(dom2.len());
@@ -283,21 +279,10 @@ fn composite_p1d_fallback_promotes_afdb_disorder_and_never_regresses() {
         .expect("8ABC_A");
     assert_eq!(
         (
-            best2.3[0].template_accession.as_str(),
-            best2.3[0].template_source
+            best2.2[0].template_accession.as_str(),
+            best2.2[0].template_source
         ),
         ("8ABC_A", Some(StructureSource::WwPdb))
-    );
-    assert_eq!(
-        best2
-            .1
-            .as_ref()
-            .expect("disorder")
-            .p3d
-            .resolved_3d
-            .primary_accession
-            .as_deref(),
-        Some("AF-P11111-F1")
     );
 
     let h3 = composite_vault(
@@ -324,8 +309,8 @@ fn composite_p1d_fallback_promotes_afdb_disorder_and_never_regresses() {
         .expect("AFDB retained");
     assert_eq!(
         (
-            best3.3[0].template_accession.as_str(),
-            best3.3[0].template_source
+            best3.2[0].template_accession.as_str(),
+            best3.2[0].template_source
         ),
         ("AF-P11111-F1", Some(StructureSource::AfdbSwissProt))
     );
@@ -646,54 +631,8 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
 }
 
 #[test]
-fn schematic_template_mutations_and_domain_bounds_gate() {
-    use crate::linkers_orthologs::{
-        LabeledDomainSpan, evaluate_template_mutations_against_reference,
-        normalize_non_overlapping_labeled_domains,
-    };
-
-    let wt = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAP";
-    let h = open_sto_vault(&format!(
-        "# STOCKHOLM 1.0\n#=GF ID TestFam\n#=GF AC PF99001.1\nP99999_HUMAN/1-35 {wt}\n//\n"
-    ));
-
-    let (orig1_b, orig2_b) = (wt.as_bytes()[4], wt.as_bytes()[12]);
-    let (alt1_b, alt2_b) = (
-        if orig1_b == b'A' { b'G' } else { b'A' },
-        if orig2_b == b'A' { b'G' } else { b'A' },
-    );
-    let (orig1, orig2, alt1, alt2) = (
-        char::from(orig1_b),
-        char::from(orig2_b),
-        char::from(alt1_b),
-        char::from(alt2_b),
-    );
-    let mut_seq = mutate_ascii(wt, &[(4, alt1_b), (12, alt2_b)]);
-    let rep = audit_fasta(&h.service, &format!(">P99999_HUMAN mut\n{mut_seq}"));
-    assert!(rep.chains[0].template_mutations.is_empty());
-
-    let (wt_res, mut_res) = (parse_res(wt), parse_res(&mut_seq));
-    let muts = evaluate_template_mutations_against_reference(&mut_res, &wt_res);
-    assert_eq!(muts.len(), 2);
-    assert_eq!(
-        (
-            muts[0].pos_1based,
-            muts[0].ref_residue,
-            muts[0].alt_residue,
-            muts[0].hgvs_short.as_str()
-        ),
-        (cpos(5), orig1, alt1, format!("{orig1}5{alt1}").as_str())
-    );
-    assert_eq!(
-        (muts[1].pos_1based, muts[1].hgvs_short.as_str()),
-        (cpos(13), format!("{orig2}13{alt2}").as_str())
-    );
-
-    let many_subs: Vec<_> = (0..9)
-        .map(|i| (i, if wt.as_bytes()[i] == b'A' { b'G' } else { b'A' }))
-        .collect();
-    let many_res = parse_res(&mutate_ascii(wt, &many_subs));
-    assert!(evaluate_template_mutations_against_reference(&many_res, &wt_res).is_empty());
+fn schematic_domain_bounds_gate() {
+    use crate::linkers_orthologs::{LabeledDomainSpan, normalize_non_overlapping_labeled_domains};
 
     let norm = normalize_non_overlapping_labeled_domains(
         vec![cspan(25, 40), cspan(1, 20), cspan(15, 30), cspan(50, 999)]
@@ -1212,7 +1151,6 @@ fn make_projected_dom_fixture(
             false,
             GlobularFoldAuthority::GlobularCompact,
         ),
-        afdb_disorder_track: None,
     }
 }
 
@@ -2012,7 +1950,7 @@ fn w3_rw2_bimodal_trim_and_exact_set_difference_unaudited_segments() {
 }
 
 #[test]
-fn w3_rw6_resolved_3d_mask_excludes_afdb_disorder_track_and_rebases_cleanly() {
+fn w3_rw6_resolved_3d_mask_excludes_unmodeled_prefix_and_rebases_cleanly() {
     let seq = parse_res(&"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK".repeat(2));
     let pdb_p3d = build_synthetic_p3d(
         &seq[20..120],
@@ -2020,25 +1958,12 @@ fn w3_rw6_resolved_3d_mask_excludes_afdb_disorder_track_and_rebases_cleanly() {
         StructureSource::WwPdb,
         "1MAT_A",
     );
-    let afdb_p3d = build_synthetic_p3d(
-        &seq,
-        vec![92u8; 120],
-        StructureSource::AfdbSwissProt,
-        "AF-MAT",
-    );
-    let (pdb_proj, afdb_proj) = (
-        AtomConstructProjection::build(&pdb_p3d, &seq),
-        AtomConstructProjection::build(&afdb_p3d, &seq),
-    );
+    let pdb_proj = AtomConstructProjection::build(&pdb_p3d, &seq);
     let dom = AdmittedDomainTemplate {
         topology: DomainTopologySpan::Contiguous(cspan(1, 120)),
         residue_map: DomainResidueMap::identity(120),
         modality: crate::structural_model::Domain3dModality::classify(&pdb_p3d, false),
         p3d: pdb_p3d,
-        afdb_disorder_track: Some(AfdbDisorderTrack {
-            p3d: afdb_p3d,
-            projection: afdb_proj,
-        }),
         proj: pdb_proj,
         provenance_segments: Vec::new(),
         evo: None,
@@ -2153,7 +2078,6 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
                 residue_map: DomainResidueMap::identity(60),
                 modality: crate::structural_model::Domain3dModality::classify(&p3d_part, false),
                 p3d: p3d_part,
-                afdb_disorder_track: None,
                 proj: proj_part,
                 provenance_segments: Vec::new(),
                 evo: None,
@@ -2217,7 +2141,6 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
                 residue_map: DomainResidueMap::identity(60),
                 modality: crate::structural_model::Domain3dModality::classify(&p3d_full, false),
                 p3d: p3d_full,
-                afdb_disorder_track: None,
                 proj: AtomConstructProjection::identity(60),
                 provenance_segments: Vec::new(),
                 evo: None,
@@ -4155,13 +4078,9 @@ fn dual_track_chimeric_by_accession_fusions_never_starve_stage5_experimental() {
             .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
         Some("2XRY_A")
     );
-    assert_eq!(
-        r_chim.afdb_disorder_track.as_ref().and_then(|t| t
-            .p3d
-            .resolved_3d
-            .primary_accession
-            .as_deref()),
-        Some("AF-P01308-F1")
+    assert!(
+        r_chim.afdb_disorder_track.is_none(),
+        "Full-coverage soluble crystal 2XRY_A (100% post-SP, 0 TM) must not eagerly load AFDB auxiliary track"
     );
 }
 
@@ -6514,7 +6433,6 @@ fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_
         residue_map: DomainResidueMap::identity(seq.len()),
         modality: crate::structural_model::Domain3dModality::classify(&p3d_short, false),
         p3d: Arc::clone(&p3d_short),
-        afdb_disorder_track: None,
         proj: proj_short.clone(),
         provenance_segments: Vec::new(),
         evo: None,

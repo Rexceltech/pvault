@@ -259,7 +259,7 @@ fn format_dna_premature_stop_truncation(
     };
     ChainIssueHeader {
         chain_id,
-        severity: AuditIssueSeverity::Warning,
+        severity: AuditIssueSeverity::Error,
         span: point_span(Some(span_pos1)),
         code: AuditIssueCode::InternalStopCodon,
     }
@@ -754,12 +754,6 @@ pub(crate) enum BatchDmsDiagOutcome {
         locked_columns_count: u16,
         mutable_columns_count: u16,
     },
-    DmsEpistasisNoActivePairs {
-        chain_id: Option<u32>,
-        span: ConstructSpan1,
-        evaluated_single_mutants: u32,
-        window_cols: u16,
-    },
 }
 
 impl BatchDmsDiagOutcome {
@@ -767,7 +761,6 @@ impl BatchDmsDiagOutcome {
     pub(crate) fn from_dms_report(
         chain_id: Option<u32>,
         span: ConstructSpan1,
-        include_epistasis: bool,
         dms: &WindowedDmsReport,
     ) -> Option<Self> {
         if dms.window_cols == 0 {
@@ -784,13 +777,6 @@ impl BatchDmsDiagOutcome {
                 locked_columns_count: dms.locked_columns_count,
                 mutable_columns_count: dms.mutable_columns_count,
             })
-        } else if include_epistasis && dms.evaluated_double_mutants == 0 {
-            Some(Self::DmsEpistasisNoActivePairs {
-                chain_id,
-                span,
-                evaluated_single_mutants: dms.evaluated_single_mutants,
-                window_cols: dms.window_cols,
-            })
         } else {
             None
         }
@@ -806,7 +792,7 @@ fn emit_dms_window_unaligned_warning(
     let (msg, remediation) = match origin {
         DmsWindowUnalignedOrigin::SpanOutsideAlignedCore => (
             format!(
-                "Windowed in-silico DMS ({}..={}) mapped 0 aligned centroid columns (requested span lies inside an unaligned terminal tag, signal peptide, or insertion); 0 single/double mutants evaluated. Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).",
+                "Windowed in-silico DMS ({}..={}) mapped 0 aligned centroid columns (requested span lies inside an unaligned terminal tag, signal peptide, or insertion); 0 single mutants evaluated. Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).",
                 span.start_1based(),
                 span.end_1based()
             ),
@@ -817,7 +803,7 @@ fn emit_dms_window_unaligned_warning(
             remediation,
         } => (
             format!(
-                "Windowed in-silico DMS ({}..={}) mapped 0 aligned columns because {reason} and no admitted 3D structure template is available; 0 single/double mutants evaluated.",
+                "Windowed in-silico DMS ({}..={}) mapped 0 aligned columns because {reason} and no admitted 3D structure template is available; 0 single mutants evaluated.",
                 span.start_1based(),
                 span.end_1based()
             ),
@@ -828,7 +814,7 @@ fn emit_dms_window_unaligned_warning(
             remediation,
         } => (
             format!(
-                "Windowed in-silico DMS ({}..={}) could not score any column because {reason} and ProteinMPNN 3D scoring was unavailable for the admitted 3D template (missing .pvmpnn weights, template > 2,048 aa, or backbone alignment abstention); 0 single/double mutants evaluated.",
+                "Windowed in-silico DMS ({}..={}) could not score any column because {reason} and ProteinMPNN 3D scoring was unavailable for the admitted 3D template (missing .pvmpnn weights, template > 2,048 aa, or backbone alignment abstention); 0 single mutants evaluated.",
                 span.start_1based(),
                 span.end_1based()
             ),
@@ -890,25 +876,6 @@ pub(crate) fn emit_batch_dms_diag_outcomes(
                     )
                 };
                 sink.emit_skipped_scoped(*chain_id, AuditSkippedCode::DmsSkipped, msg);
-            }
-            BatchDmsDiagOutcome::DmsEpistasisNoActivePairs {
-                chain_id,
-                span,
-                evaluated_single_mutants,
-                window_cols,
-            } => {
-                let msg = format!(
-                    "Windowed in-silico DMS ({}..={}) evaluated {evaluated_single_mutants} single mutant(s) across {window_cols} aligned column(s), but 0 active epistatic double-mutant pairs fell inside the window (no positively coupled / 3D-contact-gated column pairs in span).",
-                    span.start_1based(),
-                    span.end_1based()
-                );
-                sink.emit_issue(AuditIssueDto::for_scope(
-                    *chain_id,
-                    AuditIssueSeverity::Info,
-                    chain_id.map(|_| *span),
-                    AuditIssueCode::DmsEpistasisNoActivePairs,
-                    msg,
-                ));
             }
         }
     }

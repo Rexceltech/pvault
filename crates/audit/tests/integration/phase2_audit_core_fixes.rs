@@ -1,7 +1,6 @@
 //! Phase 2 (`audit-core-fixes`) end-to-end integration tests:
-//! - Bug 1.1: WT-first PDB template ranking (`2NWD_X` over `1HNL_A` + `GSH`), candidate starvation
-//!   (`IgK-TEM-1` `1ERM_A` over ultra-high-res mutants `1M40_A`..), and `template_mutations`
-//!   disulfide/redox abstention.
+//! - Bug 1.1: WT-first PDB template ranking (`2NWD_X` over `1HNL_A` + `GSH`) and candidate starvation
+//!   (`IgK-TEM-1` `1ERM_A` over ultra-high-res mutants `1M40_A`..).
 //! - Bug 1.2: `parent` + mismatched `cluster` precedence (audits `parent`, emits
 //!   `CLUSTER_HOMOLOGY_MISMATCH`).
 //! - Bug 1.3: Reduced `cleavage_profile.expressed_*` parity with `exact_mass.expressed` (with and

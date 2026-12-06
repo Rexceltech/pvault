@@ -59,19 +59,6 @@ pub(super) use super::types::{
 #[cfg(test)]
 pub(super) use super::types::{BatchEvalOptions, BatchParentPolicy};
 
-/// Read-only in-memory memoization of per-edge `mi_apc_bits` aligned 1:1 with
-/// `apc_coupled_pairs.neighbors`. Excluded from semantic `PartialEq` so `.pvep` v2
-/// wire round-trips (`None`) compare equal to freshly hoisted tables (`Some(...)`).
-#[derive(Clone, Debug, Default)]
-pub(super) struct ApcEdgeMiCache(pub(super) Option<Vec<f32>>);
-
-impl PartialEq for ApcEdgeMiCache {
-    #[inline]
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
 /// Boxed deferred wire state for lazy browser/WASM Potts reconstruction (`INV-POTTS-MFDCA-6`).
 #[derive(Debug)]
 pub(super) struct DeferredPottsWireState {
@@ -166,9 +153,6 @@ pub struct HoistedClusterEpistasisTable {
     pub(super) contact_3d_majority_covered: bool,
     /// Encapsulated Dunn et al. (2008) APC background marginals and coupled-pair CSR (`INV-PERF-APC-1`).
     pub(super) apc_background: ApcBackgroundState,
-    /// Hoisted per-edge `mi_apc_bits` aligned 1:1 with `apc_coupled_pairs.neighbors` for $O(1)$
-    /// exact descending Phase 2 window-pair ranking (`None` when uncomputed or loaded from `.pvep`).
-    pub(super) apc_coupled_mi_bits: ApcEdgeMiCache,
     /// Encapsulated clean-room Potts direct-coupling solver state (`INV-POTTS-MFDCA-1..6`).
     pub(super) potts_state: PottsTableState,
 }
@@ -191,8 +175,7 @@ impl PartialEq for HoistedClusterEpistasisTable {
             && self.gating_mode == other.gating_mode
             && self.contacts_3d == other.contacts_3d
             && self.contact_3d_majority_covered == other.contact_3d_majority_covered
-            && self.apc_background == other.apc_background
-            && self.apc_coupled_mi_bits == other.apc_coupled_mi_bits;
+            && self.apc_background == other.apc_background;
         if !base_eq {
             return false;
         }
@@ -342,8 +325,9 @@ pub(super) fn retained_parent_indel_baseline_for_cand(
     }
 }
 
-/// Named single-site substitution descriptor (`Copy`, stack-only) shared by Potts pairwise
-/// scoring in both `dms_scan.rs` and `batch_eval.rs` (`INV-1`).
+/// Named single-site substitution descriptor (`Copy`, stack-only) for pairwise Potts/PMI
+/// scoring (`INV-1`).
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct PairwiseEpistasisSite {
     pub(super) col_idx: usize,
@@ -352,6 +336,7 @@ pub(super) struct PairwiseEpistasisSite {
 }
 
 /// Per-site MPNN 3D scaling weights for pairwise residual adjustment (`Copy`, stack-only, `INV-1`).
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(super) struct PairwiseMpnnSiteWeights {
     pub(super) mapped_3d: bool,
@@ -361,6 +346,7 @@ pub(super) struct PairwiseMpnnSiteWeights {
 
 /// Stack-only return ADT from [`HoistedClusterEpistasisTable::score_pairwise_epistasis_delta_bits`]
 /// (`INV-1`).
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(super) struct PairwiseEpistasisScore {
     pub(super) raw_delta_j_bits: f32,
@@ -605,22 +591,19 @@ impl HoistedClusterEpistasisTable {
             input.sampled_rows,
             effective_neff,
         );
-        let (apc_background, apc_coupled_mi_bits) = match input.apc_init {
+        let apc_background = match input.apc_init {
             ApcMiInitMode::ComputeIfDeep if effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF => {
                 let apc = compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
                     &input.col_residue_masks,
                 );
-                (
-                    ApcBackgroundState::Computed {
-                        col_apc_marginal: apc.col_apc_marginal,
-                        mean_apc_mi: apc.mean_apc_mi,
-                        apc_coupled_pairs: apc.apc_coupled_pairs,
-                    },
-                    ApcEdgeMiCache(apc.apc_coupled_mi_bits),
-                )
+                ApcBackgroundState::Computed {
+                    col_apc_marginal: apc.col_apc_marginal,
+                    mean_apc_mi: apc.mean_apc_mi,
+                    apc_coupled_pairs: apc.apc_coupled_pairs,
+                }
             }
             ApcMiInitMode::ComputeIfDeep | ApcMiInitMode::DeferUntilGatingResolved => {
-                (ApcBackgroundState::Uncomputed, ApcEdgeMiCache(None))
+                ApcBackgroundState::Uncomputed
             }
         };
         Self {
@@ -642,7 +625,6 @@ impl HoistedClusterEpistasisTable {
             contacts_3d: None,
             contact_3d_majority_covered: false,
             apc_background,
-            apc_coupled_mi_bits,
             potts_state: PottsTableState::Abstained(PottsSolverRegime::AbstainedLowNeff),
         }
     }
@@ -1127,7 +1109,6 @@ impl HoistedClusterEpistasisTable {
     #[inline]
     pub fn clear_apc_background(&mut self) {
         self.apc_background = ApcBackgroundState::Uncomputed;
-        self.apc_coupled_mi_bits = ApcEdgeMiCache(None);
         self.refresh_contact_3d_majority_covered();
     }
 
@@ -1142,7 +1123,6 @@ impl HoistedClusterEpistasisTable {
             || self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
         {
             self.apc_background = ApcBackgroundState::Uncomputed;
-            self.apc_coupled_mi_bits = ApcEdgeMiCache(None);
             return;
         }
         if matches!(self.apc_background, ApcBackgroundState::Uncomputed) {
@@ -1154,7 +1134,6 @@ impl HoistedClusterEpistasisTable {
                 mean_apc_mi: apc.mean_apc_mi,
                 apc_coupled_pairs: apc.apc_coupled_pairs,
             };
-            self.apc_coupled_mi_bits = ApcEdgeMiCache(apc.apc_coupled_mi_bits);
         }
     }
 
@@ -2440,6 +2419,7 @@ impl HoistedClusterEpistasisTable {
     /// and [`scale_pairwise_delta_j_for_composite`] whenever [`Self::potts_model`] is solved;
     /// returns `None` when Potts is absent/unsolved so callers fall back cleanly to Horovitz–Fersht
     /// 4-state PMI (`dms_scan.rs`) or additive scoring (`batch_eval.rs`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(super) fn score_pairwise_epistasis_delta_bits(

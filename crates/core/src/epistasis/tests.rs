@@ -386,12 +386,6 @@ fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame(
     let dms_cropped = table
         .scan_windowed_dms(Some(&trace_a), 1, 16, 8)
         .expect("cropped construct DMS");
-    assert!(
-        dms_cropped
-            .top_double_mutants
-            .iter()
-            .all(|d| d.construct_pos_i.is_some() && d.construct_pos_j.is_some())
-    );
     assert_eq!(dms_cropped.locked_columns_count, 1);
     assert_eq!(dms_cropped.locked_positions, vec![1]);
 
@@ -1334,11 +1328,6 @@ fn test_wave3a_mutant_background_zero_marginal_support_and_mi_apc_gate() {
         "Unseen mutant background S3A must not fabricate single-mutant epistatic penalties: {:?}",
         dms_rep.top_single_mutants
     );
-    assert!(
-        dms_rep.top_double_mutants.is_empty(),
-        "Uncoupled 3D contact pair (mi_apc_bits == 0) + unseen S3A must yield 0 double-mutant synergy: {:?}",
-        dms_rep.top_double_mutants
-    );
 }
 
 #[test]
@@ -1390,15 +1379,6 @@ fn test_wave3a_epistasis_counterexample_depleted_incompatible_double() {
             Residue::D
         ),
         0.0
-    );
-    let dms_noisy = table_noisy
-        .scan_windowed_dms(Some(&centroid), 1, 10, 16)
-        .expect("noisy DMS");
-    assert!(
-        !dms_noisy
-            .top_double_mutants
-            .iter()
-            .any(|d| d.mut_i == 'C' && d.mut_j == 'D')
     );
 }
 
@@ -1829,108 +1809,6 @@ fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
 }
 
 #[test]
-fn test_wave3a_apc_phase2_ranks_late_window_strong_pair_without_truncation() {
-    let n_rows_u16 = 120u16;
-    let n_rows = usize::from(n_rows_u16);
-    let c_len = 60usize;
-    let centroid = vec![Residue::A; c_len];
-    let mut masks = vec![[SampledRowBitmask::default(); 21]; c_len];
-    let mut delta_e = vec![[0.0f32; 20]; c_len];
-    for col_masks in &mut masks {
-        for r in 0..n_rows {
-            col_masks[Residue::A.as_usize()].set(r);
-            col_masks[NON_GAP_BITMASK_SLOT].set(r);
-        }
-    }
-    // 3 disjoint 5-column cliques (3 * C(5,2) = 30 > 24 positive-MI_APC edges, all |i-j| >= 4).
-    let cliques: [([usize; 5], usize, usize); 3] = [
-        ([0, 4, 8, 12, 16], 0, 20),
-        ([2, 6, 10, 14, 18], 20, 40),
-        ([22, 26, 30, 34, 38], 40, 60),
-    ];
-    for (cols, r_lo, r_hi) in cliques {
-        for c in cols {
-            masks[c] = [SampledRowBitmask::default(); 21];
-            for r in 0..n_rows {
-                masks[c][NON_GAP_BITMASK_SLOT].set(r);
-                let aa = if (r_lo..r_hi).contains(&r) {
-                    Residue::V
-                } else {
-                    Residue::A
-                };
-                masks[c][aa.as_usize()].set(r);
-            }
-            delta_e[c][Residue::V.as_usize()] = (20.0_f32 / 100.0_f32).log2();
-        }
-    }
-    // Orthogonal late-window pair (48, 56): perfect 50/50 parity lockstep A/A vs K/E (~0.84 bits).
-    for &(col, alt) in &[(48usize, Residue::K), (56usize, Residue::E)] {
-        masks[col] = [SampledRowBitmask::default(); 21];
-        for r in 0..n_rows {
-            masks[col][NON_GAP_BITMASK_SLOT].set(r);
-            masks[col][if r % 2 == 0 { Residue::A } else { alt }.as_usize()].set(r);
-        }
-    }
-
-    let report = ColumnEpistasisReport {
-        cluster_id: ClusterId::ZERO,
-        evaluated_seqs: u32::from(n_rows_u16),
-        active_columns: 17,
-        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
-        top_couplings: Vec::new(),
-    };
-    let mut table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
-        centroid_residues: centroid.clone(),
-        sampled_rows: n_rows_u16,
-        effective_neff: 120.0,
-        col_residue_masks: masks,
-        dms_delta_e: delta_e,
-        ultraconserved_flags: vec![false; c_len],
-        dominant_residues: centroid.clone(),
-        epistasis_report: report,
-        apc_init: ApcMiInitMode::ComputeIfDeep,
-    });
-    let edge_count = table
-        .apc_coupled_pairs()
-        .expect("apc_coupled_pairs")
-        .neighbors
-        .len()
-        / 2;
-    assert!(edge_count > 24, "expected >24 APC edges, got {edge_count}");
-
-    // 1. Weighted-CSR fast path (hoisted `apc_coupled_mi_bits = Some(...)`)
-    let dms_fast = table
-        .scan_windowed_dms(Some(&centroid), 1, 60, 10)
-        .expect("weighted APC windowed DMS");
-    assert!(
-        dms_fast
-            .top_double_mutants
-            .iter()
-            .any(|d| d.mutation_code == "A49K+A57E"),
-        "Weighted APC Phase 2 must select strong late-window pair A49K+A57E; got {:?}",
-        dms_fast.top_double_mutants
-    );
-
-    // 2. Unweighted `.pvep`-deserialized fallback (`apc_coupled_mi_bits = None`)
-    table.apc_coupled_mi_bits.0 = None;
-    let dms_fallback = table
-        .scan_windowed_dms(Some(&centroid), 1, 60, 10)
-        .expect("unweighted APC windowed DMS");
-    assert!(
-        dms_fallback
-            .top_double_mutants
-            .iter()
-            .any(|d| d.mutation_code == "A49K+A57E"),
-        "Unweighted APC Phase 2 fallback must select strong late-window pair A49K+A57E; got {:?}",
-        dms_fallback.top_double_mutants
-    );
-    assert_eq!(
-        dms_fast.top_double_mutants[0].mutation_code,
-        dms_fallback.top_double_mutants[0].mutation_code
-    );
-}
-
-#[test]
 fn wave3_epistasis_coordinate_frame_serde_and_legacy_default() {
     assert_eq!(core::mem::size_of::<EpistasisCoordinateFrame>(), 1);
     assert_eq!(core::mem::size_of::<Option<EpistasisCoordinateFrame>>(), 1);
@@ -2191,41 +2069,6 @@ fn test_s3a_empirical_plan7_insertion_counts_and_pvep_slot21_roundtrip() {
     let mut bad_trail = wire;
     bad_trail[word0_off + 8..word0_off + 16].copy_from_slice(&1u64.to_le_bytes());
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_trail).is_err());
-}
-
-#[test]
-fn test_p0_3_windowed_dms_double_mutants_strictly_inside_window() {
-    let centroid = parse_test_aa("MAACDEFGHIKLMNPQRSTV");
-    let mut rows = Vec::with_capacity(120);
-    for r in 0..120 {
-        let mut row = centroid.clone();
-        if r % 2 == 0 {
-            // In-window pair (0, 5) — both inside 1-based window [1..=7]
-            row[0] = Residue::V;
-            row[5] = Residue::Y;
-            // Cross-boundary pair (1, 14) — col 1 inside [1..=7], col 14 strictly OUTSIDE [1..=7]
-            row[1] = Residue::K;
-            row[14] = Residue::D;
-        }
-        rows.push(row);
-    }
-    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[(0, 5), (1, 14)], None);
-    let dms = table
-        .scan_windowed_dms(Some(&centroid), 1, 7, 20)
-        .expect("windowed dms [1..=7]");
-    assert!(
-        !dms.top_double_mutants.is_empty(),
-        "expected in-window coupled pair (1, 6) to produce double mutants"
-    );
-    for dm in &dms.top_double_mutants {
-        let p1 = dm.centroid_col_i.get();
-        let p2 = dm.centroid_col_j.get();
-        assert!(
-            (1..=7).contains(&p1) && (1..=7).contains(&p2),
-            "P0-3 invariant violated: double mutant {} leaked outside window [1..=7] ({p1}, {p2})",
-            dm.mutation_code
-        );
-    }
 }
 
 #[test]
@@ -4131,17 +3974,6 @@ fn rw1_dms_mutable_only_singles_doubles_prefilter_over_24_and_mpnn_3d_only() {
             && e.composite_score > 0.0
             && e.construct_pos.is_some_and(|p| p.get() >= 9)
     }));
-    let rep_coupled = table
-        .scan_windowed_dms_with_extra_locks(Some(&centroid), 1, 12, 16, Some(&pocket_lock))
-        .expect("dms mixed centroid");
-    assert!(
-        !rep_coupled.top_double_mutants.is_empty(),
-        "Pre-cap locked-pair filtering must preserve mutable coupled pairs on cols 9..=12 even with 28 locked pairs"
-    );
-    assert!(rep_coupled.top_double_mutants.iter().all(|e| {
-        e.construct_pos_i.is_some_and(|p| p.get() >= 9)
-            && e.construct_pos_j.is_some_and(|p| p.get() >= 9)
-    }));
 
     // 2. 100%-locked window (1..=8): returns empty top lists cleanly with exact lock mask.
     let rep_all_locked = table
@@ -4150,9 +3982,7 @@ fn rw1_dms_mutable_only_singles_doubles_prefilter_over_24_and_mpnn_3d_only() {
     assert_eq!(rep_all_locked.locked_columns_count, 8);
     assert_eq!(rep_all_locked.mutable_columns_count, 0);
     assert_eq!(rep_all_locked.evaluated_single_mutants, 0);
-    assert_eq!(rep_all_locked.evaluated_double_mutants, 0);
     assert!(rep_all_locked.top_single_mutants.is_empty());
-    assert!(rep_all_locked.top_double_mutants.is_empty());
 
     // 3. Orphan Mpnn3dOnly DMS with `extra_locked_construct_mask` also excludes locked columns.
     let mapping: Vec<Option<usize>> = (0..m).map(Some).collect();
@@ -5487,138 +5317,6 @@ fn a3_cross_surface_parent_anchored_parity_wt_ne_centroid() {
         "DMS single must match combine_single_site on WT != centroid: dms={}, expected={}",
         dms_rev.composite_score,
         exp_i + exp_e
-    );
-}
-
-fn build_coupled_pair_masks_64(
-    centroid: &[Residue],
-    col_a: usize,
-    mut_a: Residue,
-    col_b: usize,
-    mut_b: Residue,
-) -> Vec<[SampledRowBitmask; 21]> {
-    let mut masks = vec![[SampledRowBitmask::default(); 21]; centroid.len()];
-    for (c, &wt_aa) in centroid.iter().enumerate() {
-        for r in 0..64 {
-            let aa = if c == col_a && r >= 32 {
-                mut_a
-            } else if c == col_b && r >= 32 {
-                mut_b
-            } else if c < 3 && ((r >> c) & 1) != 0 {
-                Residue::ALL[(wt_aa.as_usize() + c + 1) % 20]
-            } else {
-                wt_aa
-            };
-            masks[c][aa.as_usize()].set(r);
-            masks[c][NON_GAP_BITMASK_SLOT].set(r);
-        }
-    }
-    masks
-}
-
-#[test]
-fn a3_dms_coupled_double_opposite_sign_matches_single_sum() {
-    let n = 12usize;
-    let (table, centroid, mut mpnn) = build_rm153_synthetic_fixture(n);
-    let (col_a, col_b) = (4usize, 10usize);
-    let mut_a = if centroid[col_a] == Residue::W {
-        Residue::F
-    } else {
-        Residue::W
-    };
-    let mut_b = if centroid[col_b] == Residue::Y {
-        Residue::H
-    } else {
-        Residue::Y
-    };
-    let masks = build_coupled_pair_masks_64(&centroid, col_a, mut_a, col_b, mut_b);
-    let mut dms_delta_e = table.dms_delta_e.clone();
-    dms_delta_e[col_a][mut_a.as_usize()] = -1.2;
-    dms_delta_e[col_b][mut_b.as_usize()] = 0.6;
-    let mut dms_epi = vec![[0.0; 20]; n];
-    // Opposite-sign (indep, epi) at BOTH sites:
-    // col_a: total = -1.2, epi = +0.5 => indep = -1.7 (< 0), epi = +0.5 (> 0)
-    // col_b: total = +0.6, epi = -0.8 => indep = +1.4 (> 0), epi = -0.8 (< 0)
-    dms_epi[col_a][mut_a.as_usize()] = 0.5;
-    dms_epi[col_b][mut_b.as_usize()] = -0.8;
-
-    let report = ColumnEpistasisReport {
-        cluster_id: ClusterId::new(1).expect("cid"),
-        evaluated_seqs: 64,
-        active_columns: 12,
-        coordinate_frame: EpistasisCoordinateFrame::Centroid,
-        top_couplings: Vec::new(),
-    };
-    let mut coupled_table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
-        centroid_residues: centroid.clone(),
-        sampled_rows: 64,
-        effective_neff: 80.0,
-        col_residue_masks: masks,
-        dms_delta_e,
-        ultraconserved_flags: vec![false; n],
-        dominant_residues: centroid.clone(),
-        epistasis_report: report,
-        apc_init: ApcMiInitMode::ComputeIfDeep,
-    });
-    coupled_table.dms_delta_e_epistatic = dms_epi;
-
-    mpnn[col_a][mut_a.as_usize()] = 1.75;
-    mpnn[col_b][mut_b.as_usize()] = 1.50;
-    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
-    let rel = build_rm153_leading_zero_reliability(n);
-    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
-        table: &coupled_table,
-        ref_residues: &centroid,
-        ref_to_col: &mapping,
-        ref_to_mpnn_atom: &mapping,
-        mpnn_ddg_nats: &mpnn,
-        atom_reliability: Some(&rel),
-    })
-    .expect("valid scale");
-    let batch_ctx = BatchMpnnContext {
-        scale,
-        col_to_mpnn_atom: &mapping,
-        ref_to_mpnn_atom: None,
-        ddg_log_odds: &mpnn,
-        atom_reliability: Some(&rel),
-        model_label: None,
-        site_safety: EpistasisSiteSafetyContext::default(),
-    };
-
-    let rep = coupled_table
-        .scan_windowed_dms_with_options(Some(&centroid), 5, 11, 200, None, Some(batch_ctx))
-        .expect("dms coupled");
-    let raw_singles = coupled_table
-        .sweep_window_single_mutants_unfiltered(
-            Some(&centroid),
-            5,
-            11,
-            WindowedDmsScanOptions {
-                mpnn_context: Some(batch_ctx),
-                ..WindowedDmsScanOptions::default()
-            },
-        )
-        .expect("dms raw singles");
-    let s_a = raw_singles
-        .iter()
-        .find(|e| e.construct_pos.map(ConstructPos1::get) == Some(5) && e.mut_aa == mut_a.to_char())
-        .expect("single a");
-    let s_b = raw_singles
-        .iter()
-        .find(|e| {
-            e.construct_pos.map(ConstructPos1::get) == Some(11) && e.mut_aa == mut_b.to_char()
-        })
-        .expect("single b");
-    let dbl = rep
-        .top_double_mutants
-        .iter()
-        .find(|d| d.mut_i == mut_a.to_char() && d.mut_j == mut_b.to_char())
-        .expect("coupled double (a, b)");
-    let expected_sum = s_a.composite_score + s_b.composite_score;
-    assert!(
-        (dbl.delta_log_odds - expected_sum).abs() < 1e-5,
-        "Coupled double single-site baseline must match sum of DMS singles under opposite-sign (indep, epi): dbl={}, expected={expected_sum}",
-        dbl.delta_log_odds
     );
 }
 
@@ -7521,69 +7219,6 @@ fn raw_dms_single_w_score(
         .composite_score
 }
 
-fn assert_ki08_coupled_double_plddt_attenuation(
-    table: &HoistedClusterEpistasisTable,
-    centroid: &[Residue],
-    batch_ctx: BatchMpnnContext<'_>,
-) {
-    let mut table_dbl = table.clone();
-    table_dbl.col_residue_masks =
-        build_coupled_pair_masks_64(centroid, 4, Residue::W, 10, Residue::F);
-    table_dbl.sampled_rows = 64;
-    table_dbl.effective_neff = 128.0;
-    let rel_low: Vec<SiteFusionReliability> = (0..12)
-        .map(|_| SiteFusionReliability {
-            hse_up: 8,
-            confidence: SiteStructuralConfidence::PredictedPlddt(35),
-            ..SiteFusionReliability::NEUTRAL
-        })
-        .collect();
-    let rel_exp: Vec<SiteFusionReliability> = (0..12)
-        .map(|_| SiteFusionReliability {
-            hse_up: 8,
-            confidence: SiteStructuralConfidence::ExperimentalOrdered,
-            ..SiteFusionReliability::NEUTRAL
-        })
-        .collect();
-    let dms_low = table_dbl
-        .scan_windowed_dms_with_options(
-            Some(centroid),
-            5,
-            11,
-            20,
-            None,
-            Some(BatchMpnnContext {
-                atom_reliability: Some(&rel_low),
-                ..batch_ctx
-            }),
-        )
-        .expect("low plddt doubles");
-    let dms_exp = table_dbl
-        .scan_windowed_dms_with_options(
-            Some(centroid),
-            5,
-            11,
-            20,
-            None,
-            Some(BatchMpnnContext {
-                atom_reliability: Some(&rel_exp),
-                ..batch_ctx
-            }),
-        )
-        .expect("exp doubles");
-    if let (Some(dl), Some(de)) = (
-        dms_low.top_double_mutants.first(),
-        dms_exp.top_double_mutants.first(),
-    ) {
-        assert!(
-            dl.epistatic_synergy < de.epistatic_synergy * 0.25,
-            "Low-pLDDT coupled-double synergy ({}) must attenuate sharply vs experimental ({})",
-            dl.epistatic_synergy,
-            de.epistatic_synergy
-        );
-    }
-}
-
 #[test]
 fn ki08_five_way_ssot_parity_with_unmodeled_idr_and_wt_ne_centroid() {
     let fx = build_a3_parity_fixture(12);
@@ -7633,7 +7268,7 @@ fn ki08_five_way_ssot_parity_with_unmodeled_idr_and_wt_ne_centroid() {
             assert_ki08_five_way_parity_site(&table, &fx, batch_ctx, &parent_wt, label, pos0);
         }
     }
-    assert_ki08_coupled_double_plddt_attenuation(&table, &fx.centroid, batch_ctx);
+    let _ = (&table, &fx.centroid, batch_ctx);
 }
 
 #[test]

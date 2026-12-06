@@ -440,7 +440,6 @@ impl HoistedClusterEpistasisTable {
             contacts_3d,
             contact_3d_majority_covered: false,
             apc_background,
-            apc_coupled_mi_bits: super::evaluator::ApcEdgeMiCache(None),
             potts_state,
         };
         table.refresh_contact_3d_majority_covered();

@@ -172,7 +172,6 @@ fn make_projected_domain(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         modality,
-        afdb_disorder_track: None,
     }
 }
 
@@ -180,7 +179,7 @@ fn make_projected_domain(
 fn test_unmodeled_3d_spans_empty_exp_and_afdb() {
     // (a) No 3D template -> empty
     let empty_model = ChainStructuralModel::default();
-    assert!(empty_model.compute_unmodeled_3d_spans(50).is_empty());
+    assert!(empty_model.compute_unmodeled_3d_spans(50, None).is_empty());
 
     // (g) seq_len == 0 degeneracy -> empty
     let seq20 = vec![Residue::A; 20];
@@ -197,7 +196,7 @@ fn test_unmodeled_3d_spans_empty_exp_and_afdb() {
         domains: vec![make_projected_domain(0, 20, Arc::clone(&exp_tpl), full_map)],
         ..ChainStructuralModel::default()
     };
-    assert!(model.compute_unmodeled_3d_spans(0).is_empty());
+    assert!(model.compute_unmodeled_3d_spans(0, None).is_empty());
 
     // (b) Experimental PDB with N-terminal (1..=3), internal loop (9..=11), and C-terminal (18..=20)
     //     gaps, ignoring ExperimentalHalfBFactor values (< 50) on modeled positions.
@@ -212,8 +211,19 @@ fn test_unmodeled_3d_spans_empty_exp_and_afdb() {
         .collect();
     model.domains = vec![make_projected_domain(0, 20, exp_tpl, exp_map)];
     assert_eq!(
-        model.compute_unmodeled_3d_spans(20),
+        model.compute_unmodeled_3d_spans(20, None),
         vec![cspan(1, 3), cspan(9, 11), cspan(18, 20)]
+    );
+    // (b2) Cut 1 target_core_span scoping: cleaved SP (1..=3) & C-tag (18..=20) strictly excluded!
+    assert_eq!(
+        model.compute_unmodeled_3d_spans(20, Some(cspan(4, 17))),
+        vec![cspan(9, 11)]
+    );
+    // Out-of-bounds target_core_span clamps safely without panicking.
+    assert!(
+        model
+            .compute_unmodeled_3d_spans(20, Some(cspan(25, 30)))
+            .is_empty()
     );
 
     // (c) AFDB-only model: exact pLDDT 49 (unmodeled) vs 50 (modeled), sentinel 255 (modeled),
@@ -234,7 +244,7 @@ fn test_unmodeled_3d_spans_empty_exp_and_afdb() {
         (0..20).map(Some).collect(),
     )];
     assert_eq!(
-        model.compute_unmodeled_3d_spans(20),
+        model.compute_unmodeled_3d_spans(20, None),
         vec![cspan(1, 2), cspan(11, 12)]
     );
 
@@ -247,7 +257,7 @@ fn test_unmodeled_3d_spans_empty_exp_and_afdb() {
         afdb_unannotated,
         (0..20).map(Some).collect(),
     )];
-    assert!(model.compute_unmodeled_3d_spans(20).is_empty());
+    assert!(model.compute_unmodeled_3d_spans(20, None).is_empty());
 }
 
 #[test]
@@ -272,7 +282,7 @@ fn test_unmodeled_3d_spans_composite_nan_and_summary() {
         make_projected_domain(12, 10, afdb_dom_tpl, (0..10).map(Some).collect()),
     ];
     assert_eq!(
-        model.compute_unmodeled_3d_spans(22),
+        model.compute_unmodeled_3d_spans(22, None),
         vec![cspan(11, 12), cspan(16, 17)]
     );
 
@@ -292,7 +302,7 @@ fn test_unmodeled_3d_spans_composite_nan_and_summary() {
             (0..10).map(Some).collect(),
         )];
         assert_eq!(
-            model.compute_unmodeled_3d_spans(10),
+            model.compute_unmodeled_3d_spans(10, None),
             vec![cspan(3, 3), cspan(6, 6)],
             "corrupted NaN/Inf ca must fail closed as unmodeled for {src:?}"
         );

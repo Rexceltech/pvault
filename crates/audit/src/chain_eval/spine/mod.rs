@@ -11,7 +11,9 @@ pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
 #[cfg(test)]
 pub(crate) use self::interfaces::order_shared_assemblies_for_interface_projection;
 #[cfg(test)]
-pub(crate) use self::templates::HeaderTemplatePin;
+pub(crate) use self::templates::{
+    AuxiliaryAfdbCacheHint, AuxiliaryAfdbReconcileSpec, HeaderTemplatePin,
+};
 pub(crate) use self::tm_3d_bayes::Tm3dChainEvalCache;
 pub(super) use self::tm_3d_bayes::{
     ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,

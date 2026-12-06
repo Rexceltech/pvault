@@ -1236,17 +1236,140 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+/// Minimum effective post-SP coverage (`< 80%`) below which an experimental primary PDB triggers
+/// deterministic auxiliary AFDB loading for `DualTrackMembraneSlabs3d` (`BetaOmp` / `AlphaTm`)
+/// and Split-PDB DOMAK completeness (`INV-3`).
+const AUX_AFDB_MIN_COVERAGE_PCT: usize = 80;
+/// Minimum post-SP unmodeled residue count (`>= 60 aa`) triggering deterministic auxiliary AFDB
+/// loading on experimental primary PDBs (`INV-3`).
+const AUX_AFDB_UNMODELED_AA_TRIGGER: usize = 60;
+/// Minimum query length (`>= 50 aa`) for the $O(1)$ Split-PDB vault-representative truncation
+/// trigger (`INV-3`, excluding short cleaved mature peptides such as `3W7Y_B`).
+const AUX_AFDB_SPLIT_PDB_MIN_QUERY_LEN: usize = 50;
+/// Maximum query-to-representative length ratio (`< 80%`) and minimum missing length (`>= 30 aa`)
+/// for the $O(1)$ Split-PDB truncation trigger (`INV-3`).
+const AUX_AFDB_SPLIT_PDB_MAX_RATIO_PCT: usize = 80;
+const AUX_AFDB_SPLIT_PDB_MIN_DELTA_AA: usize = 30;
+
+/// Closed 1-byte policy controlling whether auxiliary full-length AFDB companion resolution is
+/// permitted for non-disorder 3D topology/DOMAK consumers (`INV-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AuxiliaryAfdbPolicy {
+    Disabled = 0,
+    DeterministicNeeded = 1,
+}
+
+/// Optional already-decoded predicted AFDB carrier passed purely as a zero-I/O cache hit into
+/// [`AuditSvc::reconcile_auxiliary_afdb_track`] (never alters deterministic predicate outcome).
+pub(crate) enum AuxiliaryAfdbCacheHint {
+    None,
+    ValidatedTrack(AfdbDisorderTrack),
+    UnvalidatedPredicted(std::sync::Arc<PrecomputedCluster3d>),
+}
+
+/// Cohesive query descriptor for `resolve_parallel_predicted_afdb_track`.
+struct ParallelAfdbQuery<'a> {
+    residues: &'a [Residue],
+    primary_exp: &'a PrecomputedCluster3d,
+    exact_member_sid: Option<pvault_core::types::SeqId>,
+    target_cid: Option<ClusterId>,
+    structural_hits: &'a [pvault_storage::p3d::P3dStructuralSearchHitDto],
+}
+
+/// Cohesive input descriptor for single-SSOT auxiliary AFDB track reconciliation across both
+/// `templates.rs` and `catalog.rs::reconcile_solved_primary_template` (`INV-3`).
+pub(crate) struct AuxiliaryAfdbReconcileSpec<'a> {
+    pub(crate) construct_slice: PolypeptideSlice<'a>,
+    pub(crate) sp_override: SignalPeptideOverride,
+    pub(crate) sp_cleavage_pos: usize,
+    pub(crate) target_cid: Option<ClusterId>,
+    pub(crate) exact_member_sid: Option<pvault_core::types::SeqId>,
+    pub(crate) structural_hits: &'a [pvault_storage::p3d::P3dStructuralSearchHitDto],
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn resolve_parallel_afdb_disorder_track(
+    fn vault_representative_len_for_anchor(
         self,
-        spec: &DualTrackTemplateResolveSpec<'_>,
-        primary_exp: &PrecomputedCluster3d,
-        cached_predicted: Option<PrecomputedCluster3d>,
-    ) -> Option<AfdbDisorderTrack> {
+        exact_member_sid: Option<pvault_core::types::SeqId>,
+        target_cid: Option<ClusterId>,
+    ) -> Option<usize> {
+        let view = self.reader().index_view();
+        if let Some(sid) = exact_member_sid
+            && let Some(len) = view.seq_dir().seq_len(sid)
+            && len > 0
+        {
+            return Some(usize::from(len));
+        }
+        target_cid
+            .and_then(|cid| view.cluster_meta(cid))
+            .map(|m| usize::from(m.centroid_len))
+            .filter(|&len| len > 0)
+    }
+
+    /// Deterministic, path-independent predicate governing whether an experimental `primary`
+    /// template requires a parallel full-length AFDB companion track for non-disorder 3D
+    /// consumers (`DualTrackMembraneSlabs3d` under `INV-AUDIT-3D-SLAB-SSOT-3` and Split-PDB DOMAK
+    /// completeness). Never used to rewrite experimental `unmodeled_3d_spans` (`INV-3`).
+    fn primary_needs_auxiliary_afdb_track(
+        self,
+        primary: &PrecomputedCluster3d,
+        spec: &AuxiliaryAfdbReconcileSpec<'_>,
+    ) -> bool {
+        if !primary
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        {
+            return false;
+        }
         let residues = spec.construct_slice.residues();
+        if residues.is_empty() {
+            return false;
+        }
+        let sp_pos = spec.sp_cleavage_pos.min(residues.len());
+        let proj = AtomConstructProjection::<Construct>::build(primary, residues);
+        let cov =
+            proj.projected_identity_and_coverage(primary.active_3d_residues(), residues, sp_pos);
+        let unmodeled_post_sp = (sp_pos..residues.len())
+            .filter(|&q0| proj.construct_to_atom_usize(q0).is_none())
+            .count();
+        // Trigger 1: partial experimental PDB coverage (< 80% effective or >= 60 aa post-SP unmodeled).
+        if usize::from(cov.effective_cov_pct(true)) < AUX_AFDB_MIN_COVERAGE_PCT
+            || unmodeled_post_sp >= AUX_AFDB_UNMODELED_AA_TRIGGER
+        {
+            return true;
+        }
+        // Trigger 2: 1D Hessa predicts >= 1 TM helix (DualTrackMembraneSlabs3d / GPCR TM7 rescue).
+        if pvault_core::biophysics::count_tm_helices_19_with_sp(
+            spec.construct_slice,
+            spec.sp_override,
+        ) >= 1
+        {
+            return true;
+        }
+        // Trigger 3: O(1) Split-PDB truncation (construct >= 50 aa is < 80% and >= 30 aa shorter
+        // than its matched `.pvault` representative).
+        if residues.len() >= AUX_AFDB_SPLIT_PDB_MIN_QUERY_LEN
+            && let Some(rep_len) =
+                self.vault_representative_len_for_anchor(spec.exact_member_sid, spec.target_cid)
+            && residues.len().saturating_mul(100)
+                < rep_len.saturating_mul(AUX_AFDB_SPLIT_PDB_MAX_RATIO_PCT)
+            && rep_len.saturating_sub(residues.len()) >= AUX_AFDB_SPLIT_PDB_MIN_DELTA_AA
+        {
+            return true;
+        }
+        false
+    }
+
+    fn resolve_parallel_predicted_afdb_track(
+        self,
+        query: &ParallelAfdbQuery<'_>,
+        cached_predicted: Option<std::sync::Arc<PrecomputedCluster3d>>,
+    ) -> Option<AfdbDisorderTrack> {
+        let residues = query.residues;
         if let Some(cached) = cached_predicted
-            && let Some(track) =
-                validate_afdb_disorder_candidate_arc(std::sync::Arc::new(cached), residues)
+            && let Some(track) = validate_afdb_disorder_candidate_arc(cached, residues)
         {
             return Some(track);
         }
@@ -1268,13 +1391,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         for_each_seq_hash_p3d_candidate(p3d, residues, SeqHashProbePolicy::RawOnly, |cid| {
             push_pred_cid(cid);
         });
-        self.for_each_p3d_join_entry_for_anchor(spec.exact_member_anchor, spec.target_cid, |e| {
-            push_pred_cid(e.chain_id);
-        });
-        if let Some(sec) = primary_exp.resolved_3d.secondary_accession.as_deref() {
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let mut entries = Vec::new();
+            let sids = [
+                query.exact_member_sid,
+                query
+                    .target_cid
+                    .and_then(|cid| self.first_3d_seq_in_cluster(cid)),
+            ];
+            for sid in sids.into_iter().flatten() {
+                entries.clear();
+                join_idx.collect_entries_for_seq(sid, &mut entries);
+                for e in &entries {
+                    push_pred_cid(e.chain_id);
+                }
+            }
+        }
+        if let Some(sec) = query.primary_exp.resolved_3d.secondary_accession.as_deref() {
             for_each_accession_join_chain(p3d, sec, &mut push_pred_cid);
         }
-        for hit in spec.structural_hits {
+        for hit in query.structural_hits {
             if hit.pct_id_1d >= 85
                 && !StructureSource::is_experimental_label(&hit.source)
                 && let Some(cid) = P3dChainId::new(hit.chain_id)
@@ -1307,20 +1443,77 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         None
     }
 
+    /// Single-lookup lazy AFDB fallback strictly scoped to `try_admit_pdom_gap_fill_domains`
+    /// (`INV-3`): never attaches an AFDB disorder overlay onto experimental PDB domains.
+    pub(crate) fn resolve_gap_fill_afdb_track(
+        self,
+        residues: &[Residue],
+        primary_exp: &PrecomputedCluster3d,
+        target_cid: Option<ClusterId>,
+        exact_member_sid: Option<pvault_core::types::SeqId>,
+    ) -> Option<AfdbDisorderTrack> {
+        self.resolve_parallel_predicted_afdb_track(
+            &ParallelAfdbQuery {
+                residues,
+                primary_exp,
+                exact_member_sid,
+                target_cid,
+                structural_hits: &[],
+            },
+            None,
+        )
+    }
+
+    /// Single-SSOT auxiliary AFDB track reconciler shared by both `templates.rs` and
+    /// `catalog.rs::reconcile_solved_primary_template` (`INV-3`), eliminating all path-dependent
+    /// `cached_predicted` leakage and stale-track retention.
+    pub(crate) fn reconcile_auxiliary_afdb_track(
+        self,
+        primary: &PrecomputedCluster3d,
+        spec: &AuxiliaryAfdbReconcileSpec<'_>,
+        cache_hint: AuxiliaryAfdbCacheHint,
+    ) -> Option<AfdbDisorderTrack> {
+        if !self.primary_needs_auxiliary_afdb_track(primary, spec) {
+            return None;
+        }
+        let cached_predicted = match cache_hint {
+            AuxiliaryAfdbCacheHint::ValidatedTrack(track) => return Some(track),
+            AuxiliaryAfdbCacheHint::UnvalidatedPredicted(arc) => Some(arc),
+            AuxiliaryAfdbCacheHint::None => None,
+        };
+        self.resolve_parallel_predicted_afdb_track(
+            &ParallelAfdbQuery {
+                residues: spec.construct_slice.residues(),
+                primary_exp: primary,
+                exact_member_sid: spec.exact_member_sid,
+                target_cid: spec.target_cid,
+                structural_hits: spec.structural_hits,
+            },
+            cached_predicted,
+        )
+    }
+
     fn finish_dual_track_resolution(
         self,
         spec: &DualTrackTemplateResolveSpec<'_>,
+        sp_cleavage_pos: usize,
         primary: PrecomputedCluster3d,
-        cached_predicted: Option<PrecomputedCluster3d>,
+        cache_hint: AuxiliaryAfdbCacheHint,
+        aux_policy: AuxiliaryAfdbPolicy,
     ) -> ResolvedDualTrackTemplates {
-        let is_exp = primary
-            .resolved_3d
-            .structure_source
-            .is_some_and(StructureSource::is_experimental);
-        let afdb_disorder_track = if is_exp {
-            self.resolve_parallel_afdb_disorder_track(spec, &primary, cached_predicted)
-        } else {
-            None
+        let afdb_disorder_track = match aux_policy {
+            AuxiliaryAfdbPolicy::Disabled => None,
+            AuxiliaryAfdbPolicy::DeterministicNeeded => {
+                let aux_spec = AuxiliaryAfdbReconcileSpec {
+                    construct_slice: spec.construct_slice,
+                    sp_override: spec.sp_override,
+                    sp_cleavage_pos,
+                    target_cid: spec.target_cid,
+                    exact_member_sid: spec.exact_member_anchor.map(|a| a.seq_id),
+                    structural_hits: spec.structural_hits,
+                };
+                self.reconcile_auxiliary_afdb_track(&primary, &aux_spec, cache_hint)
+            }
         };
         ResolvedDualTrackTemplates {
             primary_3d: Some(std::sync::Arc::new(primary)),
@@ -1378,19 +1571,84 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
     }
 
-    /// Resolves the primary (experimental-preferred) 3D template and optional parallel AFDB
-    /// disorder track under [`TemplateRankKey`] (`INV-3D-TEMPLATE-TIER-RANK-1`,
-    /// `INV-3D-DUAL-TRACK-DISORDER-2`, `INV-AUDIT-PARITY-3`).
+    /// Resolves only the primary (experimental-preferred) 3D template without loading any
+    /// auxiliary AFDB companion track (used by composite domain windows).
+    pub(crate) fn resolve_primary_3d_template_only(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+    ) -> Option<std::sync::Arc<PrecomputedCluster3d>> {
+        self.resolve_templates_inner(spec, AuxiliaryAfdbPolicy::Disabled)
+            .primary_3d
+    }
+
+    /// Resolves the primary (experimental-preferred) 3D template and deterministic auxiliary AFDB
+    /// companion track (strictly when `primary_needs_auxiliary_afdb_track` holds for non-disorder
+    /// 3D topology/DOMAK consumers; zero AFDB overlay on experimental `unmodeled_3d_spans`).
     pub(crate) fn resolve_primary_and_disorder_3d_templates(
         self,
         spec: &DualTrackTemplateResolveSpec<'_>,
     ) -> ResolvedDualTrackTemplates {
+        self.resolve_templates_inner(spec, AuxiliaryAfdbPolicy::DeterministicNeeded)
+    }
+
+    fn try_promote_afdb_over_low_res_experimental(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        sp_cleavage_pos: usize,
+        policy: Option<pvault_query::service::structure3d::TemplateRankingPolicy<'_>>,
+        primary: PrecomputedCluster3d,
+        promo_state: &mut ExpPromotionState,
+        aux_policy: AuxiliaryAfdbPolicy,
+    ) -> ResolvedDualTrackTemplates {
+        let residues = spec.construct_slice.residues();
+        let afdb_track = self.resolve_parallel_predicted_afdb_track(
+            &ParallelAfdbQuery {
+                residues,
+                primary_exp: &primary,
+                exact_member_sid: spec.exact_member_anchor.map(|a| a.seq_id),
+                target_cid: spec.target_cid,
+                structural_hits: spec.structural_hits,
+            },
+            promo_state.cached_predicted.take().map(std::sync::Arc::new),
+        );
+        if let Some(track) = afdb_track {
+            let p3d_view = self.structure_vault().map(|p| p.index_view());
+            if let Some(eval) = project_precomputed_for_promotion_with_view(
+                &track.p3d,
+                residues,
+                sp_cleavage_pos,
+                p3d_view.as_ref(),
+                policy,
+            ) && let Some(afdb_key) = eval.rank_key
+                && promo_state.best_key.is_none_or(|bk| afdb_key < bk)
+            {
+                return ResolvedDualTrackTemplates {
+                    primary_3d: Some(track.p3d),
+                    afdb_disorder_track: None,
+                };
+            }
+            return self.finish_dual_track_resolution(
+                spec,
+                sp_cleavage_pos,
+                primary,
+                AuxiliaryAfdbCacheHint::ValidatedTrack(track),
+                aux_policy,
+            );
+        }
+        ResolvedDualTrackTemplates {
+            primary_3d: Some(std::sync::Arc::new(primary)),
+            afdb_disorder_track: None,
+        }
+    }
+
+    fn resolve_templates_inner(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        aux_policy: AuxiliaryAfdbPolicy,
+    ) -> ResolvedDualTrackTemplates {
         let residues = spec.construct_slice.residues();
         if is_low_complexity_sequence(residues) {
-            return ResolvedDualTrackTemplates {
-                primary_3d: None,
-                afdb_disorder_track: None,
-            };
+            return ResolvedDualTrackTemplates::default();
         }
         let sp_cleavage_pos =
             resolve_cassette_aware_sp_cleavage_pos(spec.construct_slice, spec.sp_override);
@@ -1402,7 +1660,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && !is_unmodeled_or_low_complexity_p3d_template(&pinned)
             && VaultService::<S>::precomputed_3d_matches_construct_homology(&pinned, residues)
         {
-            return self.finish_dual_track_resolution(spec, pinned, None);
+            return self.finish_dual_track_resolution(
+                spec,
+                sp_cleavage_pos,
+                pinned,
+                AuxiliaryAfdbCacheHint::None,
+                aux_policy,
+            );
         }
 
         let policy = self.template_ranking_policy(spec.monomer_pref);
@@ -1429,11 +1693,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         self.run_unpinned_exp_promotion(spec, stage5_evaluated, sp_cleavage_pos, &mut promo_state);
 
-        let Some(primary) = promo_state.best_primary else {
-            return ResolvedDualTrackTemplates {
-                primary_3d: None,
-                afdb_disorder_track: None,
-            };
+        let Some(primary) = promo_state.best_primary.take() else {
+            return ResolvedDualTrackTemplates::default();
         };
         let needs_afdb_promotion = promo_state.best_key.is_some_and(|bk| {
             matches!(
@@ -1448,38 +1709,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .structure_source
                 .is_some_and(StructureSource::is_experimental)
         {
-            let afdb_track = self.resolve_parallel_afdb_disorder_track(
+            return self.try_promote_afdb_over_low_res_experimental(
                 spec,
-                &primary,
-                promo_state.cached_predicted.take(),
+                sp_cleavage_pos,
+                policy,
+                primary,
+                &mut promo_state,
+                aux_policy,
             );
-            if let Some(track) = afdb_track {
-                let p3d_view = self.structure_vault().map(|p| p.index_view());
-                if let Some(eval) = project_precomputed_for_promotion_with_view(
-                    &track.p3d,
-                    residues,
-                    sp_cleavage_pos,
-                    p3d_view.as_ref(),
-                    policy,
-                ) && let Some(afdb_key) = eval.rank_key
-                    && promo_state.best_key.is_none_or(|bk| afdb_key < bk)
-                {
-                    return ResolvedDualTrackTemplates {
-                        primary_3d: Some(track.p3d),
-                        afdb_disorder_track: None,
-                    };
-                }
-                return ResolvedDualTrackTemplates {
-                    primary_3d: Some(std::sync::Arc::new(primary)),
-                    afdb_disorder_track: Some(track),
-                };
-            }
-            return ResolvedDualTrackTemplates {
-                primary_3d: Some(std::sync::Arc::new(primary)),
-                afdb_disorder_track: None,
-            };
         }
-        self.finish_dual_track_resolution(spec, primary, promo_state.cached_predicted)
+        let cache_hint = promo_state
+            .cached_predicted
+            .map(std::sync::Arc::new)
+            .map_or(
+                AuxiliaryAfdbCacheHint::None,
+                AuxiliaryAfdbCacheHint::UnvalidatedPredicted,
+            );
+        self.finish_dual_track_resolution(spec, sp_cleavage_pos, primary, cache_hint, aux_policy)
     }
 }
 

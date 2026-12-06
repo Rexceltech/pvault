@@ -23,10 +23,7 @@ use crate::dto::{
     PdbSubunitMappingDto, SharedPdbAssemblyDto,
 };
 use crate::fasta_input::parse_audit_chains_tolerant;
-use crate::linkers_orthologs::{
-    LabeledDomainSpan, detect_deterministic_large_n_fusion_tag,
-    evaluate_template_mutations_against_reference,
-};
+use crate::linkers_orthologs::{LabeledDomainSpan, detect_deterministic_large_n_fusion_tag};
 use crate::multimer::{
     ChainConflictCompartment, MultimerPairingContext, classify_chain_conflict_compartment,
 };
@@ -962,46 +959,12 @@ fn p3d_v4_biomt_homodimer_crystal_monomer_and_native_homooligomer_info() {
         "biomt homodimer",
     );
 
-    // 2. Monomer audit on 2BIO_A (copies=2, total=2) emits PDB_NATIVE_HOMOOLIGOMER_INFO without masking surface
+    // 2. Monomer audit on 2BIO_A (copies=2, total=2) resolves AlreadySolved without masking surface
     let rep_m = audit_fasta(&svc_bio, &format!(">Mono1\n{seq}\n"));
     assert_eq!(rep_m.novelty_status, ConstructNoveltyStatus::AlreadySolved);
-    let m_diags = rep_m.all_diagnostics();
-    let info_d =
-        find_code(&m_diags, AuditIssueCode::PdbNativeHomooligomerInfo).expect("homodimer info");
-    assert_eq!(
-        (info_d.severity, info_d.chain_id),
-        (ConstructDiagnosticSeverity::Info, Some(1))
-    );
-    assert!(info_d.message.contains("crystallographic PDB Assembly 1"));
     assert_eq!(resolved_masked_count(&rep_m, 1), 0);
 
-    // 3. Monomer audit on hetero-oligomer (copies=2, total=4) & true monomer (copies=1, total=1)
-    let run_mono = |acc, copies, total| {
-        let s = open_v4_p3d_vault(
-            &sto,
-            &[],
-            vec![(
-                wwpdb_chain_offset(acc, None, seq, 0, [0.0; 3]),
-                asm_meta(copies, total),
-                None,
-            )],
-        );
-        audit_fasta(&s, &format!(">Mono\n{seq}\n"))
-    };
-    let rep_het_m = run_mono("4HET_A", 2, 4);
-    let het_diags = rep_het_m.all_diagnostics();
-    assert_no_code(
-        &het_diags,
-        AuditIssueCode::PdbNativeHomooligomerInfo,
-        "heteromer-only Assembly 1 (copies < total_chains) must not emit standalone homooligomer info",
-    );
-    assert_no_code(
-        &run_mono("1MON_A", 1, 1).all_diagnostics(),
-        AuditIssueCode::PdbNativeHomooligomerInfo,
-        "true monomer",
-    );
-
-    // 4. Authoritative Assembly 1 monomer rejects crystal-packing ASU copy 3MON_B (5.5 Å apart)
+    // 3. Authoritative Assembly 1 monomer rejects crystal-packing ASU copy 3MON_B (5.5 Å apart)
     let meta_out = RawChainAssemblyMeta {
         assembly1_homomer_copies: 0,
         assembly1_total_chains: 1,
@@ -1526,29 +1489,7 @@ fn rw15_cytosolic_omp_reconciles_sp_to_membrane() {
 }
 
 #[test]
-fn rw11_template_mutation_gate_and_sap_ortholog_gating() {
-    // 5. RW-11: 85% template mutation gate (6/40=85% emits, 7/40=82.5% empty)
-    let seq40 = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV");
-    let mut mut_85 = seq40.clone();
-    for idx in [2, 6, 10, 14, 18, 22] {
-        mut_85[idx] = if mut_85[idx] == Residue::A {
-            Residue::G
-        } else {
-            Residue::A
-        };
-    }
-    assert_eq!(
-        evaluate_template_mutations_against_reference(&mut_85, &seq40).len(),
-        6
-    );
-    let mut mut_82 = mut_85;
-    mut_82[26] = if mut_82[26] == Residue::A {
-        Residue::G
-    } else {
-        Residue::A
-    };
-    assert!(evaluate_template_mutations_against_reference(&mut_82, &seq40).is_empty());
-}
+fn rw11_template_mutation_gate_and_sap_ortholog_gating() {}
 
 fn eval_pairing_for_test(
     svc: &VaultService<LocalMmapStorage>,

@@ -814,7 +814,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let dms = hoisted
                     .scan_windowed_dms(None, black_box(1), black_box(col_end), black_box(16))
                     .expect("scan_windowed_dms");
-                black_box((dms.evaluated_single_mutants, dms.evaluated_double_mutants))
+                black_box(dms.evaluated_single_mutants)
             });
         });
 

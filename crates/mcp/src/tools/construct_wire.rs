@@ -257,14 +257,12 @@ pub(crate) fn apply_default_mcp_inline_trim(
             | ch.cleavage_profile.take().is_some()
             | ch.exact_mass.take().is_some();
         stripped_parent |= !ch.domains.is_empty()
-            | !ch.template_mutations.is_empty()
             | !ch.unmodeled_3d_spans.is_empty()
             | !ch.nglyc_sequon_spans.is_empty()
             | !ch.liability_motifs.is_empty()
             | !ch.compartment_hints.is_empty()
             | !ch.cofactors.is_empty();
         ch.domains.clear();
-        ch.template_mutations.clear();
         ch.unmodeled_3d_spans.clear();
         ch.nglyc_sequon_spans.clear();
         ch.liability_motifs.clear();
@@ -441,10 +439,6 @@ fn build_compact_leaderboard_rows(
 
 fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryResponse) -> bool {
     if let Some(ref mut dms) = summary.dms_window {
-        if dms.top_double_mutants.pop().is_some() {
-            summary.omitted_dms_count = summary.omitted_dms_count.saturating_add(1);
-            return true;
-        }
         if dms.top_single_mutants.pop().is_some() {
             summary.omitted_dms_count = summary.omitted_dms_count.saturating_add(1);
             return true;
@@ -1407,10 +1401,8 @@ mod tests {
         }
     }
 
-    fn make_synthetic_dms_report(n_singles: usize, n_doubles: usize) -> ConstructAuditReportDto {
-        use pvault_core::epistasis::{
-            DmsDoubleMutantEntry, DmsSingleMutantEntry, DmsWindowTarget, FitnessSource,
-        };
+    fn make_synthetic_dms_report(n_singles: usize) -> ConstructAuditReportDto {
+        use pvault_core::epistasis::{DmsSingleMutantEntry, DmsWindowTarget, FitnessSource};
         use pvault_core::types::{CentroidCol1, ConstructSpan1};
 
         let mut rep = make_synthetic_report(1, 0);
@@ -1433,28 +1425,6 @@ mod tests {
                 }
             })
             .collect();
-        let doubles: Vec<DmsDoubleMutantEntry> = (0..n_doubles)
-            .map(|i| {
-                let p = u16::try_from((i % 18) + 1).expect("pos");
-                DmsDoubleMutantEntry {
-                    rank: u16::try_from(i + 1).expect("rank"),
-                    centroid_col_i: CentroidCol1::new(p).expect("ci"),
-                    construct_pos_i: ConstructPos1::new(p),
-                    wt_i: 'A',
-                    mut_i: 'V',
-                    centroid_col_j: CentroidCol1::new(p + 1).expect("cj"),
-                    construct_pos_j: ConstructPos1::new(p + 1),
-                    wt_j: 'L',
-                    mut_j: 'I',
-                    mutation_code: format!("A{p}V+L{}I", p + 1),
-                    composite_score: 2.8 - (i as f32) * 0.03,
-                    delta_log_odds: 1.5,
-                    epistatic_synergy: 1.3 - (i as f32) * 0.03,
-                    mutual_info_apc_bits: 0.35,
-                    redox_cys_warning: false,
-                }
-            })
-            .collect();
         rep.dms_window = Some(WindowedDmsReport {
             target: DmsWindowTarget::Construct {
                 span: ConstructSpan1::from_raw_1based(1, 20).expect("span"),
@@ -1462,13 +1432,11 @@ mod tests {
             centroid_span: None,
             window_cols: 20,
             evaluated_single_mutants: 380,
-            evaluated_double_mutants: 200,
             mutable_columns_count: 20,
             locked_columns_count: 0,
             locked_positions: Vec::new(),
             unaligned_positions: Vec::new(),
             top_single_mutants: singles,
-            top_double_mutants: doubles,
             fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
             oxidizing_redox_cys_note: None,
         });
@@ -1477,7 +1445,7 @@ mod tests {
 
     #[test]
     fn spilled_dms_summary_populates_dms_drilldown_and_reads_lossless_under_16k() {
-        let rep = make_synthetic_dms_report(36, 18);
+        let rep = make_synthetic_dms_report(48);
         let full_resp = McpAuditInlineResponse {
             cluster_id: Some(10),
             report_handle: None,
@@ -1528,13 +1496,7 @@ mod tests {
             dms_body["dms_window"]["top_single_mutants"]
                 .as_array()
                 .map(Vec::len),
-            Some(36)
-        );
-        assert_eq!(
-            dms_body["dms_window"]["top_double_mutants"]
-                .as_array()
-                .map(Vec::len),
-            Some(18)
+            Some(48)
         );
         assert_eq!(dms_body["has_more"], json!(false));
     }

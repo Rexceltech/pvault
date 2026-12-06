@@ -272,7 +272,6 @@ fn make_test_projected_domain_3d(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         modality,
-        afdb_disorder_track: None,
     }
 }
 

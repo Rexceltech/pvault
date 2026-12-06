@@ -2208,7 +2208,6 @@ fn project_chain_for_detail(
             chain.exact_mass = None;
             chain.buffer_audit = None;
             chain.domains.clear();
-            chain.template_mutations.clear();
             chain.unmodeled_3d_spans.clear();
             chain.nglyc_sequon_spans.clear();
             chain.construct_fitness = None;

@@ -2720,13 +2720,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     q_core.dms_span = Some(cspan(20, 35));
     let rep_core = svc.audit_construct(&q_core).expect("core dms");
     let dms_core = rep_core.dms_window.as_ref().expect("dms core");
-    assert!(dms_core.window_cols > 0 && dms_core.evaluated_double_mutants == 0);
-    assert_has_code_sev(
-        &rep_core.all_diagnostics(),
-        AuditIssueCode::DmsEpistasisNoActivePairs,
-        ConstructDiagnosticSeverity::Info,
-        "no pairs",
-    );
+    assert!(dms_core.window_cols > 0);
 }
 
 // =============================================================================
@@ -4206,10 +4200,9 @@ fn lane1a_3_dms_tag_only_ctag_oob_and_overlapping_cargo_coord_and_lock_mask_reba
         (
             dms_tag.window_cols,
             dms_tag.evaluated_single_mutants,
-            dms_tag.evaluated_double_mutants,
             dms_tag.centroid_span
         ),
-        (0, 0, 0, None)
+        (0, 0, None)
     );
     assert!(dms_tag.locked_positions.is_empty());
     assert!(dms_tag.top_single_mutants.is_empty());

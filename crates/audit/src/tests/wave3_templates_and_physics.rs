@@ -1,7 +1,8 @@
-//! Wave 3 regression tests covering Pillar B (AFDB `pLDDT` + `NonGlobularExtended` disorder
-//! overlay), Pillar C (construct-span-scoped multi-PDB standalone oligomer consensus), Pillar D
-//! (fail-closed `> 3.50 Å` sidechain resolution guard + `INV-1B-5` parity + single `SURFACE_3D_SKIPPED`),
-//! and Requirement 4 (unified holo cofactor multi-PDB chemical-family consensus SSOT).
+//! Wave 3 & Wave 4a regression tests covering Cut 1 (literal experimental coordinates,
+//! `target_core_span` scoping, deterministic auxiliary AFDB lifecycle, disulfide-locked NMR
+//! compactness), Pillar D (fail-closed `> 3.50 Å` sidechain resolution guard + `INV-1B-5` parity +
+//! single `SURFACE_3D_SKIPPED`), and Requirement 4 (unified holo cofactor multi-PDB chemical-family
+//! consensus SSOT).
 
 use super::fixtures::{
     TestDiagFixtureSpec, TestP3dChainSpec, TestP3dChainSpecExt, TestVaultHandle, assert_no_code,
@@ -103,7 +104,6 @@ fn make_precomputed_with_quality(
 fn make_domain_model(
     seq: &[Residue],
     template: Arc<PrecomputedCluster3d>,
-    afdb_disorder_track: Option<AfdbDisorderTrack>,
     is_heteromeric_assembly1: bool,
 ) -> ChainStructuralModel {
     let len = seq.len();
@@ -123,7 +123,6 @@ fn make_domain_model(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         modality,
-        afdb_disorder_track,
     };
     ChainStructuralModel {
         primary_template: Some(template),
@@ -134,7 +133,7 @@ fn make_domain_model(
 }
 
 #[test]
-fn wave3_pillar_b_afdb_disorder_overlay_nmr_and_non_globular_extended() {
+fn wave4a_cut1_literal_experimental_coordinates_and_predicted_self_floors() {
     let seq = parse_res(&"AEKLAEKLQR".repeat(12)); // 120 aa
     let len = seq.len();
     let straight_atoms = make_straight_helix_atoms(&seq);
@@ -153,8 +152,8 @@ fn wave3_pillar_b_afdb_disorder_overlay_nmr_and_non_globular_extended() {
         straight_atoms.clone(),
         q_non_glob.clone(),
     );
-    let model_ext = make_domain_model(&seq, Arc::clone(&pred_ext), None, false);
-    let spans_ext = model_ext.compute_unmodeled_3d_spans(len);
+    let model_ext = make_domain_model(&seq, pred_ext, false);
+    let spans_ext = model_ext.compute_unmodeled_3d_spans(len, None);
     assert_eq!(
         spans_ext,
         vec![ConstructSpan1::from_raw_1based(61, 120).expect("span")],
@@ -172,180 +171,27 @@ fn wave3_pillar_b_afdb_disorder_overlay_nmr_and_non_globular_extended() {
         compact_atoms,
         q_non_glob,
     );
-    let model_glob = make_domain_model(&seq, pred_glob, None, false);
+    let model_glob = make_domain_model(&seq, pred_glob, false);
     assert!(
-        model_glob.compute_unmodeled_3d_spans(len).is_empty(),
+        model_glob.compute_unmodeled_3d_spans(len, None).is_empty(),
         "GlobularCompact predicted chain must preserve canonical pLDDT < 50 cutoff"
     );
 
-    // 3. NMR template (`res == None`, like SDS-micelle α-synuclein `1XQ8_A`) cross-checked with
-    // `afdb_disorder_track` (`NonGlobularExtended`) must surface the pLDDT < 70 IDR span!
+    // 3. Experimental NMR template (`res == None`, like `2KQP_A` or `1XQ8_A`) uses literal
+    // coordinates (`ExperimentalLiteralCoordinates`) — zero AFDB pLDDT erasure!
     let nmr_ext = make_precomputed_with_quality(
         3,
-        "1XQ8_A",
+        "2KQP_A",
         StructureSource::WwPdb,
         None,
         &seq,
         straight_atoms,
         vec![0u8; len],
     );
-    let afdb_track = AfdbDisorderTrack {
-        p3d: pred_ext,
-        projection: AtomConstructProjection::<Construct>::identity(len),
-    };
-    let model_nmr = make_domain_model(&seq, nmr_ext, Some(afdb_track), false);
-    assert_eq!(
-        model_nmr.compute_unmodeled_3d_spans(len),
-        vec![ConstructSpan1::from_raw_1based(61, 120).expect("span")],
-        "NMR template must cross-check afdb_disorder_track for intrinsic disorder"
-    );
-}
-
-fn asm_standalone(copies: u16) -> RawChainAssemblyMeta {
-    RawChainAssemblyMeta {
-        assembly1_homomer_copies: copies,
-        assembly1_total_chains: copies,
-        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
-        reserved: [0; 3],
-    }
-}
-
-struct RefAsmEntry {
-    chain: P3dChainInput,
-    asm: RawChainAssemblyMeta,
-    ref_segments: Vec<RawRefSeqSegment>,
-}
-
-fn build_service_with_ref_entries(sto: &str, chains: Vec<RefAsmEntry>) -> TestVaultHandle {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let pv_path = tmp.path().join("w3_olig.pvault");
-    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
-    vw.finish(&pv_path).expect("finish pv");
-    let reader =
-        Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"));
-    let p3d_path = tmp.path().join("w3_olig.p3d");
-    let mut pw = StructureVaultWriter::new();
-    for item in chains {
-        let mut prep = StructureVaultWriter::prepare_chain_input(item.chain)
-            .expect("prep")
-            .with_assembly_entry(item.asm, P3D_NO_ASSEMBLY_ENTRY);
-        if !item.ref_segments.is_empty() {
-            prep = prep.with_ref_segments(item.ref_segments);
-        }
-        pw.add_prepared_chain(prep).expect("add prepared");
-    }
-    pw.finish(&p3d_path).expect("finish p3d");
-    let p3d = Arc::new(
-        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
-            .expect("p3d open"),
-    );
-    TestVaultHandle {
-        _tmp: tmp,
-        service: VaultService::new(reader).with_structure_vault(p3d),
-    }
-}
-
-#[test]
-fn wave3_pillar_c_multi_pdb_standalone_oligomer_consensus_and_domain_scoping() {
-    let dom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKR";
-    let dom_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTISRDNSK";
-    let dom_c = "KTVQELKDRFAGLPEVIKQALENAGVSVEQLKQIAQDLKNRPLSDVIKQFLENAGLSVEQLKQIAQDLKNRPLSDVIK";
-    let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID OligMonoFam\nP70001 {dom_a}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID OligDimFam\nP70002 {dom_b}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID MultiDomOlig\nP70003 {dom_c}\n//\n"
-    );
-
-    let mk_asm_entry = |acc: &str, sec: &str, seq: &str, res: f32, copies: u16| RefAsmEntry {
-        chain: TestP3dChainSpec::new(acc, seq)
-            .secondary(sec)
-            .resolution(res)
-            .build(),
-        asm: asm_standalone(copies),
-        ref_segments: Vec::new(),
-    };
-
-    // Case 1 (P70001): 1 dimer PDB (with 4 ASU chains!) vs 3 standalone monomer PDBs ->
-    // per-PDB deduplication yields 1/4 dimer (< majority) -> VETOED (no false oligomer info).
-    let mut entries = vec![
-        mk_asm_entry("1DIM_A", "P70001", dom_a, 1.40, 2),
-        mk_asm_entry("1DIM_B", "P70001", dom_a, 1.40, 2),
-        mk_asm_entry("1DIM_C", "P70001", dom_a, 1.40, 2),
-        mk_asm_entry("1DIM_D", "P70001", dom_a, 1.40, 2),
-        mk_asm_entry("2MON_A", "P70001", dom_a, 1.80, 1),
-        mk_asm_entry("3MON_A", "P70001", dom_a, 1.90, 1),
-        mk_asm_entry("4MON_A", "P70001", dom_a, 2.00, 1),
-    ];
-
-    // Case 2 (P70002): 3 standalone homodimer PDBs vs 1 monomer PDB -> 3/4 strict majority ->
-    // emits PDB_NATIVE_HOMOOLIGOMER_INFO with matching modal dimer representative & "3/4".
-    entries.extend([
-        mk_asm_entry("5MON_A", "P70002", dom_b, 1.30, 1),
-        mk_asm_entry("6DIM_A", "P70002", dom_b, 1.50, 2),
-        mk_asm_entry("7DIM_A", "P70002", dom_b, 1.60, 2),
-        mk_asm_entry("8DIM_A", "P70002", dom_b, 1.70, 2),
-    ]);
-
-    // Case 3 (P70003): multi-domain accession — 3 monomeric Domain-A PDBs (ref 1..len) MUST NOT
-    // veto 1 submitted homotetrameric Domain-B PDB (ref 201..201+len-1).
-    let acc_bytes = RawRefSeqSegment::encode_ref_accession("P70003").expect("acc");
-    let mk_ref_entry = |acc: &str, seq: &str, ref_start: u16, copies: u16| {
-        let slen = u16::try_from(seq.len()).expect("len");
-        RefAsmEntry {
-            chain: TestP3dChainSpec::new(acc, seq)
-                .secondary("P70003")
-                .resolution(1.70)
-                .build(),
-            asm: asm_standalone(copies),
-            ref_segments: vec![RawRefSeqSegment {
-                chain_atom_start: 0,
-                chain_atom_end: slen,
-                ref_start_1based: ref_start,
-                ref_end_1based: ref_start + slen - 1,
-                ref_accession: acc_bytes,
-                flags: 1,
-                reserved: [0; 7],
-            }],
-        }
-    };
-    entries.extend([
-        mk_ref_entry("9DA1_A", dom_a, 1, 1),
-        mk_ref_entry("9DA2_A", dom_a, 1, 1),
-        mk_ref_entry("9DA3_A", dom_a, 1, 1),
-        mk_ref_entry("9DB1_A", dom_c, 201, 4),
-    ]);
-
-    let h = build_service_with_ref_entries(&sto, entries);
-
-    let rep_mono = audit_fasta(&h.service, &format!(">P70001\n{dom_a}\n"));
-    assert_no_code(
-        &rep_mono.all_diagnostics(),
-        AuditIssueCode::PdbNativeHomooligomerInfo,
-        "3/4 standalone monomer PDBs must veto minority 4-chain-ASU dimer 1DIM",
-    );
-
-    let rep_dim = audit_fasta(&h.service, &format!(">P70002\n{dom_b}\n"));
-    let dim_diags = rep_dim.all_diagnostics();
-    let dim_info = find_code(&dim_diags, AuditIssueCode::PdbNativeHomooligomerInfo)
-        .expect("3/4 standalone homodimer majority must emit PDB_NATIVE_HOMOOLIGOMER_INFO");
+    let model_nmr = make_domain_model(&seq, nmr_ext, false);
     assert!(
-        dim_info
-            .message
-            .contains("3/4 standalone experimental PDB entries")
-            && dim_info.message.contains("6DIM_A"),
-        "consensus message must cite 3/4 ratio and matching modal dimer rep 6DIM_A: {}",
-        dim_info.message
-    );
-
-    let rep_dom_b = audit_fasta(&h.service, &format!(">P70003_DomB\n{dom_c}\n"));
-    let dom_b_diags = rep_dom_b.all_diagnostics();
-    let tet_info = find_code(&dom_b_diags, AuditIssueCode::PdbNativeHomooligomerInfo)
-        .expect("Domain-A monomers must not veto homotetrameric Domain-B");
-    assert!(
-        tet_info.message.contains("homotetramer") && tet_info.message.contains("9DB1_A"),
-        "Domain-B must report homotetramer 9DB1_A: {}",
-        tet_info.message
+        model_nmr.compute_unmodeled_3d_spans(len, None).is_empty(),
+        "Experimental NMR template with all finite Cα mapped must have 0 unmodeled_3d_spans"
     );
 }
 
@@ -634,6 +480,51 @@ fn wave3_req4_stage3_sibling_recovery_requires_50pct_majority_rejects_25pct_mino
     );
 }
 
+fn asm_standalone(copies: u16) -> RawChainAssemblyMeta {
+    RawChainAssemblyMeta {
+        assembly1_homomer_copies: copies,
+        assembly1_total_chains: copies,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    }
+}
+
+struct RefAsmEntry {
+    chain: P3dChainInput,
+    asm: RawChainAssemblyMeta,
+    ref_segments: Vec<RawRefSeqSegment>,
+}
+
+fn build_service_with_ref_entries(sto: &str, chains: Vec<RefAsmEntry>) -> TestVaultHandle {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pv_path = tmp.path().join("w3_olig.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
+    vw.finish(&pv_path).expect("finish pv");
+    let reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"));
+    let p3d_path = tmp.path().join("w3_olig.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for item in chains {
+        let mut prep = StructureVaultWriter::prepare_chain_input(item.chain)
+            .expect("prep")
+            .with_assembly_entry(item.asm, P3D_NO_ASSEMBLY_ENTRY);
+        if !item.ref_segments.is_empty() {
+            prep = prep.with_ref_segments(item.ref_segments);
+        }
+        pw.add_prepared_chain(prep).expect("add prepared");
+    }
+    pw.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d open"),
+    );
+    TestVaultHandle {
+        _tmp: tmp,
+        service: VaultService::new(reader).with_structure_vault(p3d),
+    }
+}
+
 #[test]
 fn wave3_req4_chimeric_fusion_bleed_excluded_and_multidomain_pocket_span_preserved() {
     let dom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKR";
@@ -752,7 +643,6 @@ fn wave3b_req1_domain3d_modality_exhaustive_capabilities_and_boundaries() {
         Domain3dModality::ExperimentalAtomic {
             tier: ExpAtomicTier::ApoNegativeCapable,
             heteromeric: false,
-            fold: GlobularCompact,
         }
     );
     assert!(m_300.can_assert_apo_negative_cofactor());
@@ -763,7 +653,7 @@ fn wave3b_req1_domain3d_modality_exhaustive_capabilities_and_boundaries() {
     );
     assert_eq!(
         m_300.disorder_overlay_policy(),
-        DisorderOverlayPolicy::ExperimentalAtomicSelf
+        DisorderOverlayPolicy::ExperimentalLiteralCoordinates
     );
 
     let m_320 = Domain3dModality::classify_with_fold(
@@ -777,7 +667,7 @@ fn wave3b_req1_domain3d_modality_exhaustive_capabilities_and_boundaries() {
     assert_eq!(m_320.sidechain_authority(), SidechainAuthority::FullAtomic);
     assert_eq!(
         m_320.disorder_overlay_policy(),
-        DisorderOverlayPolicy::ExperimentalCompactPreserveCore { afdb_floor: 50 }
+        DisorderOverlayPolicy::ExperimentalLiteralCoordinates
     );
 
     let m_350 = Domain3dModality::classify_with_fold(
@@ -799,31 +689,20 @@ fn wave3b_req1_domain3d_modality_exhaustive_capabilities_and_boundaries() {
         SidechainAuthority::AbstainLowRes
     );
 
-    let m_nmr_ext = Domain3dModality::classify_with_fold(
+    let m_nmr = Domain3dModality::classify_with_fold(
         Some(StructureSource::WwPdb),
         Some(f32::NAN),
         true,
         NonGlobularExtended,
     );
     assert_eq!(
-        m_nmr_ext,
-        Domain3dModality::ExperimentalNmrExtended { heteromeric: true }
+        m_nmr,
+        Domain3dModality::ExperimentalNmr { heteromeric: true }
     );
+    assert!(m_nmr.is_heteromeric_assembly1());
     assert_eq!(
-        m_nmr_ext.disorder_overlay_policy(),
-        DisorderOverlayPolicy::DeferToAfdb { afdb_floor: 70 }
-    );
-    assert_eq!(m_nmr_ext.with_verified_disulfide_pairs(1), m_nmr_ext);
-    let m_nmr_promoted = m_nmr_ext.with_verified_disulfide_pairs(2);
-    assert_eq!(
-        m_nmr_promoted,
-        Domain3dModality::ExperimentalNmrCompact { heteromeric: true }
-    );
-    assert!(m_nmr_promoted.is_heteromeric_assembly1());
-    assert_eq!(m_nmr_promoted.fold_authority(), GlobularCompact);
-    assert_eq!(
-        m_nmr_promoted.disorder_overlay_policy(),
-        DisorderOverlayPolicy::ExperimentalCompactPreserveCore { afdb_floor: 50 }
+        m_nmr.disorder_overlay_policy(),
+        DisorderOverlayPolicy::ExperimentalLiteralCoordinates
     );
 
     let m_pred = Domain3dModality::classify_with_fold(
@@ -843,52 +722,38 @@ fn wave3b_req1_domain3d_modality_exhaustive_capabilities_and_boundaries() {
 }
 
 #[test]
-fn wave3b_req2_nmr_compact_disulfide_core_preserved_under_non_globular_precursor_afdb() {
-    // Models Insulin 2KQP_A (NMR, 3 disulfides, mature core aa 25..=110) paired with full-length
-    // precursor AF-P01308-F1 (NonGlobularExtended with pLDDT 58 on folded A/B chains and 38 on SP/C).
-    let seq = parse_res(&"AEKLAEKLQR".repeat(11)); // 110 aa
-    let len = seq.len();
-    let straight_atoms = make_straight_helix_atoms(&seq);
-    let mut afdb_q = vec![38u8; len];
-    afdb_q[24..54].fill(60); // B-chain: 50 <= pLDDT < 70
-    afdb_q[89..110].fill(58); // A-chain: 50 <= pLDDT < 70
-    let afdb_p3d = make_precomputed_with_quality(
-        10,
-        "AF-P01308-F1",
-        StructureSource::AfdbSwissProt,
-        None,
-        &seq,
-        straight_atoms.clone(),
-        afdb_q,
+fn wave4a_cut1_disulfide_locked_nmr_core_preserves_intact_folded_regime() {
+    // Models Insulin 2KQP_A (NMR, >= 2 covalent disulfides, extended C-peptide inflating R_g):
+    // literal coordinates keep 0 unmodeled spans inside target_core_span AND >= 2 disulfides
+    // keep Structural3dRegime::IntactFolded3d so SURFACE_3D_AND_CYS_PASS is preserved!
+    let mut seq = parse_res(&"AEKLAEKLQR".repeat(8)); // 80 aa
+    for &idx in &[10usize, 25, 40, 55] {
+        seq[idx] = Residue::C;
+    }
+    let mut atoms = make_straight_helix_atoms(&seq);
+    // Two tight covalent SG-SG disulfide bridges on an otherwise extended backbone.
+    atoms[10].ca = [0.0, 0.0, 0.0];
+    atoms[10].cb = [1.2, 0.0, 0.0];
+    atoms[25].ca = [5.4, 0.0, 0.0];
+    atoms[25].cb = [4.2, 0.0, 0.0];
+    atoms[40].ca = [0.0, 12.0, 0.0];
+    atoms[40].cb = [1.2, 12.0, 0.0];
+    atoms[55].ca = [5.4, 12.0, 0.0];
+    atoms[55].cb = [4.2, 12.0, 0.0];
+
+    let out = run_apo_znf_eval_fixture(StructureSource::WwPdb, None, &seq, &atoms);
+    assert!(
+        out.structural_model
+            .structural_regime
+            .is_intact_folded_with_surface(),
+        "Disulfide-locked ExperimentalNmr (>= 2 SS) must resolve to IntactFolded3d, got {:?}",
+        out.structural_model.structural_regime
     );
-    let nmr_p3d = make_precomputed_with_quality(
-        11,
-        "2KQP_A",
-        StructureSource::WwPdb,
-        None,
-        &seq,
-        straight_atoms,
-        vec![0u8; len],
-    );
-    let mut model = make_domain_model(
-        &seq,
-        nmr_p3d,
-        Some(AfdbDisorderTrack {
-            p3d: afdb_p3d,
-            projection: AtomConstructProjection::<Construct>::identity(len),
-        }),
-        false,
-    );
-    // Promote NMR modality via >= 2 verified covalent disulfides (3 disulfides on Insulin).
-    model.domains[0].modality = model.domains[0].modality.with_verified_disulfide_pairs(3);
-    let spans = model.compute_unmodeled_3d_spans(len);
-    assert_eq!(
-        spans,
-        vec![
-            ConstructSpan1::from_raw_1based(1, 24).expect("sp"),
-            ConstructSpan1::from_raw_1based(55, 89).expect("c-pep"),
-        ],
-        "ExperimentalNmrCompact must preserve folded A/B chains (pLDDT 58-60) under NonGlobularExtended precursor AFDB: {spans:?}"
+    assert!(
+        out.structural_model
+            .compute_unmodeled_3d_spans(seq.len(), None)
+            .is_empty(),
+        "ExperimentalNmr with all finite Cα mapped must emit zero unmodeled_3d_spans"
     );
 }
 
@@ -951,7 +816,6 @@ fn run_apo_znf_eval_fixture(
         residue_map: DomainResidueMap::identity(residues.len()),
         modality: Domain3dModality::classify(&p3d, false),
         p3d,
-        afdb_disorder_track: None,
         proj: AtomConstructProjection::identity(residues.len()),
         provenance_segments: Vec::new(),
         evo: None,
@@ -1267,7 +1131,9 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
         },
         &mut mpnn_cache,
     );
-    let unmodeled = unified.structural_model.compute_unmodeled_3d_spans(len);
+    let unmodeled = unified
+        .structural_model
+        .compute_unmodeled_3d_spans(len, None);
     assert!(
         !unmodeled
             .iter()
@@ -1382,4 +1248,104 @@ fn wave3b_req6_cytosolic_face_er_p53_triggers_multimer_compartment_conflict_whil
         classify_chain_conflict_compartment(&p53_ss),
         ChainConflictCompartment::Abstain
     );
+}
+
+#[test]
+fn wave4a_cut1_deterministic_auxiliary_afdb_lifecycle_split_pdb_and_promotion_clear() {
+    use crate::chain_eval::spine::{AuxiliaryAfdbCacheHint, AuxiliaryAfdbReconcileSpec};
+    use crate::surface_and_rescue::ResolvedDualTrackTemplates;
+    use pvault_core::biophysics::SignalPeptideOverride;
+    use pvault_core::types::{ClusterId, PolypeptideSlice};
+
+    // Representative sequence in the vault is 200 aa; a truncated 100 aa Split-PDB fragment is
+    // 100% covered by its experimental PDB fragment yet satisfies Trigger 3
+    // (`len >= 50 && len * 100 < rep_len * 80 && rep_len - len >= 30`), whereas the full 200 aa
+    // soluble construct with 100% experimental PDB coverage must clear any stale AFDB track.
+    let full_str = "AEKLQRDNVS".repeat(20); // 200 aa soluble
+    let full_res = parse_res(&full_str);
+    let frag_res = &full_res[..100];
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID SplitFam\nSPLIT/1-200 {full_str}\n//\n");
+    let h = super::fixtures::open_sto_vault(&sto);
+    let audit = crate::AuditSvc(&h.service);
+
+    let full_exp = make_precomputed_with_quality(
+        40,
+        "1EXP_A",
+        StructureSource::WwPdb,
+        Some(1.80),
+        &full_res,
+        synthesize_compact_globular_backbone(&full_res),
+        vec![20u8; full_res.len()],
+    );
+    let frag_exp = make_precomputed_with_quality(
+        41,
+        "1FRG_A",
+        StructureSource::WwPdb,
+        Some(1.80),
+        frag_res,
+        synthesize_compact_globular_backbone(frag_res),
+        vec![20u8; frag_res.len()],
+    );
+    let afdb_full = make_precomputed_with_quality(
+        42,
+        "AF-SPLIT-F1",
+        StructureSource::AfdbSwissProt,
+        None,
+        &full_res,
+        synthesize_compact_globular_backbone(&full_res),
+        vec![90u8; full_res.len()],
+    );
+
+    // 1. Full-coverage soluble experimental PDB -> auxiliary AFDB MUST be None (clears stale track).
+    let full_spec = AuxiliaryAfdbReconcileSpec {
+        construct_slice: PolypeptideSlice::full_length(&full_res),
+        sp_override: SignalPeptideOverride::Predicted,
+        sp_cleavage_pos: 0,
+        target_cid: Some(ClusterId::ZERO),
+        exact_member_sid: None,
+        structural_hits: &[],
+    };
+    let cleared = audit.reconcile_auxiliary_afdb_track(
+        &full_exp,
+        &full_spec,
+        AuxiliaryAfdbCacheHint::ValidatedTrack(AfdbDisorderTrack {
+            p3d: Arc::clone(&afdb_full),
+            projection: AtomConstructProjection::<Construct>::identity(full_res.len()),
+        }),
+    );
+    assert!(
+        cleared.is_none(),
+        "Full-coverage soluble experimental PDB must clear/skip auxiliary AFDB track"
+    );
+
+    // 2. 100%-covered 100 aa Split-PDB fragment against 200 aa vault rep -> Trigger 3 MUST retain AFDB!
+    let frag_spec = AuxiliaryAfdbReconcileSpec {
+        construct_slice: PolypeptideSlice::full_length(frag_res),
+        sp_override: SignalPeptideOverride::Predicted,
+        sp_cleavage_pos: 0,
+        target_cid: Some(ClusterId::ZERO),
+        exact_member_sid: None,
+        structural_hits: &[],
+    };
+    let retained = audit.reconcile_auxiliary_afdb_track(
+        &frag_exp,
+        &frag_spec,
+        AuxiliaryAfdbCacheHint::UnvalidatedPredicted(Arc::clone(&afdb_full)),
+    );
+    assert!(
+        retained.is_some(),
+        "Split-PDB truncated fragment (< 80% of 200 aa rep) must retain auxiliary AFDB track"
+    );
+
+    // 3. Reconciling a solved full-coverage soluble PDB via catalog path must clear stale track too.
+    let mut resolved = ResolvedDualTrackTemplates {
+        primary_3d: Some(Arc::clone(&full_exp)),
+        afdb_disorder_track: Some(AfdbDisorderTrack {
+            p3d: afdb_full,
+            projection: AtomConstructProjection::<Construct>::identity(full_res.len()),
+        }),
+    };
+    resolved.afdb_disorder_track =
+        audit.reconcile_auxiliary_afdb_track(&full_exp, &full_spec, AuxiliaryAfdbCacheHint::None);
+    assert!(resolved.afdb_disorder_track.is_none());
 }

@@ -536,7 +536,6 @@ fn make_projected_domain_for_site_track(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         modality,
-        afdb_disorder_track: None,
     }
 }
 

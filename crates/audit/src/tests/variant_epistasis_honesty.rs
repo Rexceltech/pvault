@@ -202,7 +202,6 @@ fn make_synthetic_domain_for_ptm(
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
-        afdb_disorder_track: None,
     }
 }
 

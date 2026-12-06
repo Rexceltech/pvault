@@ -4080,21 +4080,18 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_safety(
     let evaluated_single_mutants = singles.len() as u32;
     sort_truncate_and_rank_dms_singles(&mut singles, effective_k);
 
-    let oxidizing_redox_cys_note =
-        finalize_dms_redox_cys_note(site_safety.redox_regime, &singles, &[]);
+    let oxidizing_redox_cys_note = finalize_dms_redox_cys_note(site_safety.redox_regime, &singles);
     let locked_count = locked_positions.len() as u16;
     Ok(WindowedDmsReport {
         target: DmsWindowTarget::Construct { span },
         centroid_span: None,
         window_cols: modeled_cols,
         evaluated_single_mutants,
-        evaluated_double_mutants: 0,
         mutable_columns_count: modeled_cols.saturating_sub(locked_count),
         locked_columns_count: locked_count,
         locked_positions,
         unaligned_positions,
         top_single_mutants: singles,
-        top_double_mutants: Vec::new(),
         fitness_source: Some(FitnessSource::Mpnn3dOnly),
         oxidizing_redox_cys_note,
     })

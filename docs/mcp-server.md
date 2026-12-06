@@ -85,7 +85,7 @@ To keep the 8-tool `tools/list` schema compact (`< 16 KiB`), `pvault-mcp` expose
 | `pvault://schema/where-dsl/{tier}` | Inspect detailed field definitions, numeric units/ranges, and example predicates for a specific execution tier (`tier0`, `tier1`, `tier2`, `tier3a`, `tier3b`). |
 | `pvault://audit/{handle}/chain/{chain_id}` | Read the full resolved chain entry (inheriting representative fields on homomer stubs), its chain-scoped issues, and passed/skipped checks from cached audit `{handle}` (`@a_xxxx` or stateless `@a_<16-hex>`, `<= 16 KiB`). |
 | `pvault://audit/{handle}/leaderboard` | Read paginated full `ConstructBatchRankEntryDto` rows (`?offset=0&limit=32`, max `64`, `<= 16 KiB`) from cached batch/mutations audit `{handle}`. |
-| `pvault://audit/{handle}/dms` | Read full windowed DMS report (`top_single_mutants` & `top_double_mutants`; optional `?offset=0&limit=64`, `<= 16 KiB`) from cached DMS audit `{handle}`. |
+| `pvault://audit/{handle}/dms` | Read full windowed DMS report (`top_single_mutants`; optional `?offset=0&limit=64`, `<= 16 KiB`) from cached DMS audit `{handle}`. |
 | `pvault://audit/{handle}/issues` | Read paginated actionable issues & checks (`?severity=error\|warning\|info&chain_id=N&offset=M&limit=K`; alias `/diagnostics`, `<= 16 KiB`) from cached audit `{handle}`. |
 | `pvault://audit/{handle}/dna` | Read byte-chunk paginated codon-optimized DNA, glass-box edits, or `.fna`/`.gb`/`.csv` exports (`?chain_id=N&format=json\|fna\|gb\|csv&section=summary\|seq\|edits&offset=B&limit=N`, `<= 16 KiB`) from cached audit `{handle}`. |
 | `pvault://audit/{handle}/raw` | Read UTF-8 char-boundary paginated raw JSON slices (`?offset=B&limit=N`, `<= 16 KiB`) from cached audit `{handle}`. |

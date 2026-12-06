@@ -38,9 +38,9 @@ pub use dto::{
     ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto, CleavageMatureProfileDto,
     CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults,
     ConstructAuditQuery, ConstructAuditReportDto, ConstructDomainSource, ConstructDomainSpanDto,
-    ConstructNoveltyStatus, ConstructTemplateMutationDto, DiagnosticActionKind, DnaEmitMode,
-    EpistasisResolutionInput, PdbSubunitMappingDto, ProjectedDomainTemplateDto,
-    SharedPdbAssemblyDto, SkippedCheckDto, VaultLabel, opt_structure_source_wire,
+    ConstructNoveltyStatus, DiagnosticActionKind, DnaEmitMode, EpistasisResolutionInput,
+    PdbSubunitMappingDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
+    VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,

@@ -1399,7 +1399,6 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
             p3d: p3d_arc,
             modality,
             proj,
-            afdb_disorder_track: spine_core.afdb_disorder_track.clone(),
             holo: None,
             provenance_segments: Vec::new(),
             evo: None,

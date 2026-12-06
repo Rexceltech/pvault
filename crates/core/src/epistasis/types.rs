@@ -797,42 +797,6 @@ pub struct DmsSingleMutantEntry {
     pub redox_cys_warning: bool,
 }
 
-/// Ranked epistatically coupled double-mutant entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DmsDoubleMutantEntry {
-    pub rank: u16,
-    /// `1-based` cluster centroid column `i` (`1..=M`).
-    pub centroid_col_i: CentroidCol1,
-    /// `1-based` construct position `i` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub construct_pos_i: Option<ConstructPos1>,
-    pub wt_i: char,
-    pub mut_i: char,
-    /// `1-based` cluster centroid column `j` (`1..=M`).
-    pub centroid_col_j: CentroidCol1,
-    /// `1-based` construct position `j` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub construct_pos_j: Option<ConstructPos1>,
-    pub wt_j: char,
-    pub mut_j: char,
-    pub mutation_code: String,
-    /// Total double-mutant score: `delta_log_odds + epistatic_synergy` (additive single-site
-    /// baseline plus strictly MSA pairwise coevolutionary synergy).
-    pub composite_score: f32,
-    /// Additive single-site baseline (`ΔE_i + ΔE_j`, blending single-site `ProteinMPNN` 3D when
-    /// mapped under `msa_plus_mpnn_3d`, or pure MSA under `msa_only`).
-    pub delta_log_odds: f32,
-    /// Strictly MSA pairwise coevolutionary synergy (`ΔΔPMI_ij`, bits); `ProteinMPNN` 3D is
-    /// single-site only (no $O(W^2)$ pairwise 3D repacking).
-    pub epistatic_synergy: f32,
-    pub mutual_info_apc_bits: f32,
-    /// `true` iff either mutation introduces an unpaired `Cys` inside an oxidizing / disulfide-
-    /// bonded compartment (`INV-T1-8`).
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub redox_cys_warning: bool,
-}
-
 /// Windowed in-silico saturation mutagenesis report (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -846,7 +810,6 @@ pub struct WindowedDmsReport {
     /// Exact count of evaluated aligned columns (`<= 64`, `mutable_columns_count + locked_columns_count == window_cols`).
     pub window_cols: u16,
     pub evaluated_single_mutants: u32,
-    pub evaluated_double_mutants: u32,
     pub mutable_columns_count: u16,
     pub locked_columns_count: u16,
     /// Sorted ascending `1-based` locked positions in `coordinate_frame` (`locked_positions.len() == locked_columns_count`).
@@ -858,17 +821,14 @@ pub struct WindowedDmsReport {
     /// Stabilizing single-point substitutions (`composite_score > 0.0`, capped at `<= 3` per site,
     /// sorted descending by `composite_score`; empty when no substitution in the window is stabilizing).
     pub top_single_mutants: Vec<DmsSingleMutantEntry>,
-    /// Synergistic coupled double-point substitutions (additive single-site baseline `delta_log_odds`
-    /// plus strictly MSA pairwise `epistatic_synergy > 0.0`, capped at `<= 3` per column pair).
-    pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
     /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
     /// `msa_plus_mpnn_3d` is stamped strictly when at least one evaluated mutable column in the
     /// scanned window received finite `ProteinMPNN` 3D scoring alongside MSA scoring; unmodeled
     /// IDR windows under an active 3D model report `msa_only`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
-    /// Concise redox advisory emitted strictly when at least one reported DMS single or double
-    /// mutant carries `redox_cys_warning == true` under an oxidizing/disulfide compartment (`INV-T1-8`).
+    /// Concise redox advisory emitted strictly when at least one reported DMS single mutant
+    /// carries `redox_cys_warning == true` under an oxidizing/disulfide compartment (`INV-T1-8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oxidizing_redox_cys_note: Option<String>,
 }
@@ -1172,7 +1132,6 @@ impl HoistedConstructSuiteReport {
         }
         if let Some(ref mut dms) = self.dms_window {
             dms.top_single_mutants.truncate(max_dms_entries);
-            dms.top_double_mutants.truncate(max_dms_entries);
         }
     }
 }

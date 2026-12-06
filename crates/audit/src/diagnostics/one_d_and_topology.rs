@@ -903,7 +903,7 @@ fn append_zero_tm_intent_diagnostics(
                     AuditIssueSeverity::Warning,
                     None,
                     AuditIssueCode::OmpBetaBarrelInCytosolic,
-                    "Outer-membrane transmembrane β-barrel topology detected (Wimley 2003; PF01389/CL0193/outer_membrane) under Cytosolic intent; 0 α-helical TM spans does not indicate a soluble cytosolic protein.".to_owned(),
+                    "Outer-membrane transmembrane β-barrel topology detected (Wimley 2003) under Cytosolic intent; 0 α-helical TM spans does not indicate a soluble cytosolic protein.".to_owned(),
                 )
                 .with_remediation(
                     "Switch compartment intent to Membrane or refold outer-membrane β-barrel inclusion bodies into detergent micelles / liposomes (never treat the β-barrel as a soluble cytosolic core).",
@@ -1026,6 +1026,48 @@ pub(super) fn append_low_complexity_homopolymer_diagnostic(
                 msg,
             )
             .with_remediation(rem),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain_eval::ChainTopologyClass;
+    use pvault_core::biophysics::ConstructPreFlightStatus;
+
+    #[test]
+    fn spot_fix_9a_omp_beta_barrel_in_cytosolic_omits_hardcoded_ompa_pfam_citation() {
+        let chain = ChainViabilityDto::new_stub(
+            1,
+            None,
+            "VDAC1_or_OmpF".to_owned(),
+            280,
+            ConstructPreFlightStatus::NoIssuesFound,
+        );
+        let mut sink = DiagnosticSink::default();
+        append_zero_tm_intent_diagnostics(
+            &chain,
+            ConstructCompartmentIntent::Cytosolic,
+            ComplexStoichiometryKind::Monomer,
+            ChainBiologyClass {
+                topology: ChainTopologyClass::OuterMembraneBetaBarrel,
+                ..ChainBiologyClass::default()
+            },
+            &mut sink,
+        );
+        let emissions = sink.into_emissions();
+        let issue = emissions
+            .iter()
+            .filter_map(|e| e.as_issue())
+            .find(|i| i.code == AuditIssueCode::OmpBetaBarrelInCytosolic)
+            .expect("OMP_BETA_BARREL_IN_CYTOSOLIC must be emitted");
+        assert!(
+            !issue.message.contains("PF01389")
+                && !issue.message.contains("CL0193")
+                && !issue.message.contains("outer_membrane"),
+            "Non-OmpA β-barrels must not cite hardcoded OmpA Pfam/clan IDs: {}",
+            issue.message
         );
     }
 }
