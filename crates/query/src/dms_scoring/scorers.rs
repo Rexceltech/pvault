@@ -386,37 +386,40 @@ pub fn score_indel_sequences(
     score_indel_sequences_with_evaluator(&eval, wt.len(), mut_seqs)
 }
 
-/// Computes the 0-based edit span `[edit_start, edit_end]` on `wt` for one `mut_seq` via exact
-/// common-prefix and common-suffix matching.
+/// Computes the 0-based edit span `[edit_start, edit_end]` on `wt` for one `mut_seq` via
+/// case-insensitive ASCII common-prefix and common-suffix matching.
 #[must_use]
 pub fn find_indel_edit_span(wt: &str, mut_seq: &str) -> (usize, usize) {
     let wb = wt.as_bytes();
     let mb = mut_seq.as_bytes();
     let min_len = wb.len().min(mb.len());
     let mut prefix = 0usize;
-    while prefix < min_len && wb[prefix] == mb[prefix] {
+    while prefix < min_len && wb[prefix].eq_ignore_ascii_case(&mb[prefix]) {
         prefix += 1;
     }
     let rem_w = wb.len() - prefix;
     let rem_m = mb.len() - prefix;
     let max_suffix = rem_w.min(rem_m);
     let mut suffix = 0usize;
-    while suffix < max_suffix && wb[wb.len() - 1 - suffix] == mb[mb.len() - 1 - suffix] {
+    while suffix < max_suffix
+        && wb[wb.len() - 1 - suffix].eq_ignore_ascii_case(&mb[mb.len() - 1 - suffix])
+    {
         suffix += 1;
     }
     let edit_end = wb.len().saturating_sub(suffix).max(prefix);
     (prefix, edit_end)
 }
 
-/// Slices a variant `mut_seq` into the local coordinate frame of `wt[win_start..win_end]` when its
+/// Zero-allocation window slice of `mut_seq` corresponding to `wt[win_start..win_end]` when its
 /// edit falls strictly inside `[win_start..win_end]`.
+#[inline]
 #[must_use]
-pub fn slice_variant_to_window(
+pub fn slice_variant_to_window<'a>(
     wt: &str,
-    mut_seq: &str,
+    mut_seq: &'a str,
     win_start: usize,
     win_end: usize,
-) -> Option<String> {
+) -> Option<&'a str> {
     let suffix_trim = wt.len().checked_sub(win_end)?;
     if win_start + suffix_trim > mut_seq.len() {
         return None;
@@ -425,7 +428,62 @@ pub fn slice_variant_to_window(
     if win_start >= mut_end {
         return None;
     }
-    Some(mut_seq[win_start..mut_end].to_owned())
+    mut_seq.get(win_start..mut_end)
+}
+
+/// Partitions indel variants of a giant protein (`wt_str.len() > max_win`) into `<= max_win`
+/// windows strictly guaranteeing `ws <= es && ee <= we && we - ws <= max_win` for every
+/// admissible edit (`ee - es <= max_win`), skipping oversized edits (`ee - es > max_win`) for
+/// deterministic fallback (`INV-VEP-RUST-GIANT-WINDOW-1`).
+#[must_use]
+pub fn build_giant_indel_windows(
+    wt_str: &str,
+    mut_seqs: &[String],
+    max_win: usize,
+) -> Vec<((usize, usize), Vec<usize>)> {
+    let wt_len = wt_str.len();
+    if wt_len == 0 || max_win == 0 {
+        return Vec::new();
+    }
+    let half = max_win / 2;
+    let mut windows: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (idx, seq) in mut_seqs.iter().enumerate() {
+        let (es, ee) = find_indel_edit_span(wt_str, seq);
+        let edit_len = ee.saturating_sub(es);
+        if edit_len > max_win {
+            // Oversized edit (> max_win deleted WT residues): leave unassigned for deterministic fallback.
+            continue;
+        }
+        let slack = max_win - edit_len;
+        let pad = 64usize.min(slack / 2);
+        let need_s = es.saturating_sub(pad);
+        let need_e = (ee + pad).min(wt_len);
+        if let Some((_, members)) = windows
+            .iter_mut()
+            .find(|((ws, we), _)| *ws <= need_s && need_e <= *we)
+        {
+            members.push(idx);
+            continue;
+        }
+        let center = usize::midpoint(es, ee);
+        let mut ws = center.saturating_sub(half);
+        let mut we = (ws + max_win).min(wt_len);
+        if we - ws < max_win && wt_len >= max_win {
+            ws = we - max_win;
+        }
+        // Strictly enforce post-clamp containment `ws <= es && ee <= we && we - ws <= max_win`.
+        if ws > es {
+            ws = es;
+            we = (ws + max_win).min(wt_len);
+        }
+        if we < ee {
+            we = ee;
+            ws = we.saturating_sub(max_win);
+        }
+        debug_assert!(ws <= es && ee <= we && we - ws <= max_win && we <= wt_len);
+        windows.push(((ws, we), vec![idx]));
+    }
+    windows
 }
 
 /// Writes one strict 2-column CSV score row (`key,score\n`), quoting `key` only if needed.
@@ -481,5 +539,34 @@ mod tests {
             parse_mutant_spec_with_policy("bad", &wt, MutantSpecWtPolicy::Strict),
             Err(MutantSpecError::Malformed)
         );
+    }
+
+    #[test]
+    fn find_indel_edit_span_is_case_insensitive_and_giant_windows_enforce_containment() {
+        let wt = "MAAAAAAAAAACDEFGHIKLMNNNNNNNNNN";
+        let mut_lower_del = "maaaaaaaaaacdfghiklmnnnnnnnnnn";
+        let (es, ee) = find_indel_edit_span(wt, mut_lower_del);
+        assert_eq!((es, ee), (13, 14));
+        assert_eq!(
+            slice_variant_to_window(wt, mut_lower_del, 5, 25),
+            Some("aaaaaacdfghiklmnnnn")
+        );
+
+        // Degenerate zero max_win guard
+        assert!(build_giant_indel_windows(wt, &[mut_lower_del.to_owned()], 0).is_empty());
+
+        // Strict post-clamp containment and oversized edit skip for custom max_win = 100
+        let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+        let giant_wt: String = (0..300)
+            .map(|i| alphabet[(i * 7 + (i / 11) * 3) % 20] as char)
+            .collect();
+        let admissible = format!("{}{}", &giant_wt[..40], &giant_wt[135..]); // 95-aa deletion <= 100
+        let oversized = format!("{}{}", &giant_wt[..40], &giant_wt[150..]); // 110-aa deletion > 100
+        let windows = build_giant_indel_windows(&giant_wt, &[admissible.clone(), oversized], 100);
+        assert_eq!(windows.len(), 1);
+        let ((ws, we), members) = &windows[0];
+        assert_eq!(members.as_slice(), &[0]);
+        let (aes, aee) = find_indel_edit_span(&giant_wt, &admissible);
+        assert!(*ws <= aes && aee <= *we && *we - *ws <= 100 && *we <= giant_wt.len());
     }
 }

@@ -11,8 +11,8 @@
 //!   (`INV-VEP-RUST-GIANT-WINDOW-1`).
 
 use super::scorers::{
-    find_indel_edit_span, parse_csv_line, parse_mutant_spec, seq_str_to_residues,
-    write_score_csv_row,
+    build_giant_indel_windows, find_indel_edit_span, parse_csv_line, parse_mutant_spec,
+    seq_str_to_residues, slice_variant_to_window, write_score_csv_row,
 };
 use super::vep_features::{
     OwnedAnalyticalIndel3d, OwnedPvvepPhyloMsa, OwnedPvvepStruct3d, OwnedVepAnalyticalMsa,
@@ -40,6 +40,102 @@ use std::path::Path;
 /// Fixed power-of-two scale factor converting canonical analytical indel bits (`LN_2 * bits`)
 /// into `PVVEP01` Potts nat units under [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
 pub const VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT: f64 = 2.0;
+
+/// Closed 2-variant modality policy for `PVVEP01` execution (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum VepModalityPolicy {
+    Auto = 1,
+    ForceMsaOnly = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<VepModalityPolicy>>() == 1);
+
+impl VepModalityPolicy {
+    #[inline]
+    #[must_use]
+    pub(super) const fn from_force_msa_only(force_msa_only: bool) -> Self {
+        if force_msa_only {
+            Self::ForceMsaOnly
+        } else {
+            Self::Auto
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn is_force_msa_only(self) -> bool {
+        matches!(self, Self::ForceMsaOnly)
+    }
+}
+
+/// Cohesive assay-level dispatch bundle for `score_{substitution,indel}_assay_vep`.
+#[derive(Copy, Clone)]
+pub(super) struct VepAssayDispatch<'a> {
+    pub cfg: &'a DmsScoreConfig,
+    pub vaults: &'a DmsVaultBundle,
+    pub model: &'a MappedPvvepModel,
+    pub modality: VepModalityPolicy,
+    pub entry: &'a ManifestEntry,
+    pub in_csv: &'a Path,
+    pub out_csv: &'a Path,
+}
+
+/// Half-open `[start..end)` residue window span inside the full target protein.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct VepWindowSpan {
+    start: usize,
+    end: usize,
+}
+
+/// Closed task mode differentiating substitution scoring from `PurePotts` vs Hybrid indel scoring.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum VepTaskMode {
+    Substitution,
+    Indel(VepIndelScoringMode),
+}
+
+impl VepTaskMode {
+    #[inline]
+    #[must_use]
+    const fn hoist_analytical(self) -> bool {
+        matches!(self, Self::Indel(VepIndelScoringMode::Hybrid))
+    }
+
+    #[inline]
+    #[must_use]
+    const fn indel_mode(self) -> VepIndelScoringMode {
+        match self {
+            Self::Substitution => VepIndelScoringMode::PurePotts,
+            Self::Indel(mode) => mode,
+        }
+    }
+}
+
+/// Borrowed execution context shared across per-window `PVVEP01` MSA resolution and inference.
+#[derive(Copy, Clone)]
+struct VepRunContext<'a> {
+    cfg: &'a DmsScoreConfig,
+    vaults: &'a DmsVaultBundle,
+    model: &'a MappedPvvepModel,
+    entry: &'a ManifestEntry,
+    wt: &'a [Residue],
+    modality: VepModalityPolicy,
+    task: VepTaskMode,
+}
+
+/// Borrowed per-window Potts + optional analytical indel evaluation context.
+#[derive(Copy, Clone)]
+struct VepIndelEvalCtx<'a> {
+    potts: &'a PvvepPottsOutput,
+    wt_aa: &'a [u8],
+    single_de: &'a [[f32; 20]],
+    wt_str: &'a str,
+    wt_residues: &'a [Residue],
+    indel_mode: VepIndelScoringMode,
+    analytical_msa: Option<&'a OwnedVepAnalyticalMsa>,
+    analytical_3d: Option<&'a Indel3dBundle<'a>>,
+}
 
 /// Parsed substitution assay row preserving exact input order and fallback score.
 struct ParsedSubRow {
@@ -130,45 +226,39 @@ fn read_substitution_rows(in_csv: &Path, wt: &[Residue]) -> anyhow::Result<Vec<P
     Ok(rows)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal single-window MSA resolver optionally hoisting Durbin profiles in one pass"
-)]
 fn resolve_window_msa(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    entry: &ManifestEntry,
-    wt: &[Residue],
-    window: (usize, usize),
+    ctx: VepRunContext<'_>,
+    span: VepWindowSpan,
     anchor_cid: Option<pvault_core::types::P3dChainId>,
-    hoist_analytical: bool,
     msa_scratch: &mut VepPhyloMsaScratch,
 ) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
-    let (ws, we) = window;
-    match cfg.mode {
-        DmsScoringMode::Standalone => cfg.msa_dir.as_deref().and_then(|d| {
-            let win_override = if ws == 0 && we == wt.len() {
+    let hoist_analytical = ctx.task.hoist_analytical();
+    match ctx.cfg.mode {
+        DmsScoringMode::Standalone => ctx.cfg.msa_dir.as_deref().and_then(|d| {
+            let win_override = if span.start == 0 && span.end == ctx.wt.len() {
                 None
             } else {
-                Some((ws, we))
+                Some((span.start, span.end))
             };
             extract_standalone_a2m_phylo_msa_for_vep_with_analytical(
                 d,
-                entry,
-                wt,
+                ctx.entry,
+                ctx.wt,
                 win_override,
                 hoist_analytical,
                 msa_scratch,
             )
         }),
         DmsScoringMode::Vault => {
-            let win_wt = &wt[ws..we];
-            let full_len = ws == 0 && we == wt.len();
+            let win_wt = &ctx.wt[span.start..span.end];
+            let full_len = span.start == 0 && span.end == ctx.wt.len();
             extract_vault_phylo_msa_for_vep_with_analytical(
                 win_wt,
-                full_len.then_some(entry.uniprot_id.as_deref()).flatten(),
+                full_len
+                    .then_some(ctx.entry.uniprot_id.as_deref())
+                    .flatten(),
                 full_len.then_some(anchor_cid).flatten(),
-                vaults,
+                ctx.vaults,
                 hoist_analytical,
                 msa_scratch,
             )
@@ -187,30 +277,21 @@ enum WindowStruct3dSource<'a> {
     },
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal single-window PVVEP01 forward helper sharing reusable scratch buffers"
-)]
 fn run_window_pvvep(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    model: &MappedPvvepModel,
-    force_msa_only: bool,
-    hoist_analytical: bool,
-    entry: &ManifestEntry,
-    wt: &[Residue],
-    window: (usize, usize),
+    ctx: VepRunContext<'_>,
+    span: VepWindowSpan,
     struct_source: WindowStruct3dSource<'_>,
     msa_scratch: &mut VepPhyloMsaScratch,
     vep_scratch: &mut PvvepScratch,
 ) -> anyhow::Result<Option<WindowPottsResult>> {
-    let (ws, we) = window;
-    let win_wt = &wt[ws..we];
+    let win_wt = &ctx.wt[span.start..span.end];
     let win_len = win_wt.len();
     if win_len == 0 || win_len > MAX_VEP_SEQ_LEN {
         return Ok(None);
     }
 
+    let force_msa_only = ctx.modality.is_force_msa_only();
+    let hoist_analytical = ctx.task.hoist_analytical();
     let (struct_3d, anchor_cid, analytical_3d) = if force_msa_only {
         (None, None, None)
     } else {
@@ -236,17 +317,8 @@ fn run_window_pvvep(
             } => (struct_3d, p3d_chain_id, None),
         }
     };
-    let (phylo_msa, analytical_msa) = resolve_window_msa(
-        cfg,
-        vaults,
-        entry,
-        wt,
-        window,
-        anchor_cid,
-        hoist_analytical,
-        msa_scratch,
-    )
-    .map_or((None, None), |(m, a)| (Some(m), a));
+    let (phylo_msa, analytical_msa) = resolve_window_msa(ctx, span, anchor_cid, msa_scratch)
+        .map_or((None, None), |(m, a)| (Some(m), a));
 
     // Zero-modality fail-safe: NEVER run a sequence-blind neural pass.
     if struct_3d.is_none() && phylo_msa.is_none() {
@@ -265,17 +337,19 @@ fn run_window_pvvep(
     let msa_input = phylo_msa.as_ref().map(OwnedPvvepPhyloMsa::as_input);
     let input = PvvepProteinInput {
         seq_len: win_len,
-        crop_start: ws,
-        orig_len: wt.len(),
+        crop_start: span.start,
+        orig_len: ctx.wt.len(),
         struct_3d: if regime.uses_3d() { s3d_input } else { None },
         phylo_msa: if regime.uses_msa() { msa_input } else { None },
         regime_override: Some(regime),
     };
-    let view = model
+    let view = ctx
+        .model
         .as_view()
         .map_err(|err| anyhow::anyhow!("PVVEP01 view construction failed: {err}"))?;
-    let potts = infer_pvvep(&view, &input, vep_scratch)
-        .map_err(|err| anyhow::anyhow!("PVVEP01 inference failed for '{}': {err}", entry.dms_id))?;
+    let potts = infer_pvvep(&view, &input, vep_scratch).map_err(|err| {
+        anyhow::anyhow!("PVVEP01 inference failed for '{}': {err}", ctx.entry.dms_id)
+    })?;
     vep_scratch.release_oversized(win_len);
 
     let wt_aa = residues_to_aa_u8(win_wt);
@@ -462,22 +536,68 @@ fn assign_rows_to_sub_windows(
     (per_win, row_failed)
 }
 
+fn write_substitution_scores_csv(
+    out_csv: &Path,
+    score_column: &str,
+    rows: &[ParsedSubRow],
+    scores: &[f64],
+    row_failed: &[bool],
+) -> anyhow::Result<usize> {
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
+    writeln!(out, "mutant,{score_column}")?;
+    let mut fallback_variants = 0usize;
+    for (idx, row) in rows.iter().enumerate() {
+        let score = if !row_failed[idx] && scores[idx].is_finite() {
+            scores[idx]
+        } else {
+            fallback_variants += 1;
+            row.parsed.as_ref().map_or(0.0, |(_, blosum)| *blosum)
+        };
+        write_score_csv_row(&mut out, &row.raw_mutant, score)?;
+    }
+    out.flush()?;
+    Ok(fallback_variants)
+}
+
+fn resolve_sub_window_struct_source<'a>(
+    is_giant: bool,
+    normal_bb_opt: Option<&'a ResolvedVepBackbone>,
+    giant_3d_opt: Option<&super::vep_features::ResolvedGiantVep3d>,
+    span: VepWindowSpan,
+) -> WindowStruct3dSource<'a> {
+    if is_giant {
+        let (struct_3d, p3d_chain_id) = giant_3d_opt
+            .and_then(|g| g.project_window_struct_3d(span.start, span.end))
+            .map_or((None, None), |(s, cid)| (Some(s), cid));
+        WindowStruct3dSource::GiantPreprojected {
+            struct_3d,
+            p3d_chain_id,
+        }
+    } else {
+        WindowStruct3dSource::NormalBackbone(normal_bb_opt)
+    }
+}
+
 /// Scores a substitution DMS or Clinical assay (`dms-subs` / `clinical-subs`) using `PVVEP01`,
 /// streaming at most one `WindowPottsResult` at a time to bound peak per-worker RSS even on
 /// multi-window giant proteins (`L > 2048`).
 pub(super) fn score_substitution_assay_vep(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    model: &MappedPvvepModel,
-    force_msa_only: bool,
-    entry: &ManifestEntry,
-    in_csv: &Path,
-    out_csv: &Path,
+    assay: VepAssayDispatch<'_>,
 ) -> anyhow::Result<AssayScoringDiag> {
-    let wt = seq_str_to_residues(&entry.target_seq);
-    let rows = read_substitution_rows(in_csv, &wt)?;
+    let wt = seq_str_to_residues(&assay.entry.target_seq);
+    let rows = read_substitution_rows(assay.in_csv, &wt)?;
     let mut msa_scratch = VepPhyloMsaScratch::new();
     let mut vep_scratch = PvvepScratch::new();
+    let force_msa_only = assay.modality.is_force_msa_only();
+    let run_ctx = VepRunContext {
+        cfg: assay.cfg,
+        vaults: assay.vaults,
+        model: assay.model,
+        entry: assay.entry,
+        wt: &wt,
+        modality: assay.modality,
+        task: VepTaskMode::Substitution,
+    };
 
     let is_giant = wt.len() > MAX_VEP_SEQ_LEN;
     let windows = if is_giant {
@@ -493,12 +613,19 @@ pub(super) fn score_substitution_assay_vep(
     let normal_bb_opt = if windows.is_empty() || is_giant {
         None
     } else {
-        resolve_vep_assay_backbone(cfg, vaults, entry, &wt, MAX_VEP_SEQ_LEN, force_msa_only)
+        resolve_vep_assay_backbone(
+            assay.cfg,
+            assay.vaults,
+            assay.entry,
+            &wt,
+            MAX_VEP_SEQ_LEN,
+            force_msa_only,
+        )
     };
     let giant_3d_opt = if windows.is_empty() || !is_giant {
         None
     } else {
-        resolve_giant_vep_assay_3d(cfg, vaults, entry, &wt, force_msa_only)
+        resolve_giant_vep_assay_3d(assay.cfg, assay.vaults, assay.entry, &wt, force_msa_only)
     };
 
     let mut used_msa = false;
@@ -510,27 +637,16 @@ pub(super) fn score_substitution_assay_vep(
         if work.is_empty() {
             continue;
         }
-        let struct_source = if is_giant {
-            let (struct_3d, p3d_chain_id) = giant_3d_opt
-                .as_ref()
-                .and_then(|g| g.project_window_struct_3d(ws, we))
-                .map_or((None, None), |(s, cid)| (Some(s), cid));
-            WindowStruct3dSource::GiantPreprojected {
-                struct_3d,
-                p3d_chain_id,
-            }
-        } else {
-            WindowStruct3dSource::NormalBackbone(normal_bb_opt.as_ref())
-        };
+        let span = VepWindowSpan { start: ws, end: we };
+        let struct_source = resolve_sub_window_struct_source(
+            is_giant,
+            normal_bb_opt.as_ref(),
+            giant_3d_opt.as_ref(),
+            span,
+        );
         let res_opt = run_window_pvvep(
-            cfg,
-            vaults,
-            model,
-            force_msa_only,
-            false,
-            entry,
-            &wt,
-            (ws, we),
+            run_ctx,
+            span,
             struct_source,
             &mut msa_scratch,
             &mut vep_scratch,
@@ -557,22 +673,16 @@ pub(super) fn score_substitution_assay_vep(
         }
     }
 
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
-    writeln!(out, "mutant,{}", cfg.score_column)?;
-    let mut fallback_variants = 0usize;
-    for (idx, row) in rows.iter().enumerate() {
-        let score = if !row_failed[idx] && scores[idx].is_finite() {
-            scores[idx]
-        } else {
-            fallback_variants += 1;
-            row.parsed.as_ref().map_or(0.0, |(_, blosum)| *blosum)
-        };
-        write_score_csv_row(&mut out, &row.raw_mutant, score)?;
-    }
-    out.flush()?;
+    let fallback_variants = write_substitution_scores_csv(
+        assay.out_csv,
+        &assay.cfg.score_column,
+        &rows,
+        &scores,
+        &row_failed,
+    )?;
 
     Ok(AssayScoringDiag {
-        dms_id: entry.dms_id.clone(),
+        dms_id: assay.entry.dms_id.clone(),
         variants_written: rows.len(),
         used_msa,
         used_3d_contacts: used_3d,
@@ -582,86 +692,45 @@ pub(super) fn score_substitution_assay_vep(
     })
 }
 
-/// Zero-allocation window slice of `mut_seq` corresponding to `wt[win_start..win_end]`.
-#[inline]
-fn slice_variant_str_to_window<'a>(
-    wt: &str,
-    mut_seq: &'a str,
-    win_start: usize,
-    win_end: usize,
-) -> Option<&'a str> {
-    let suffix_trim = wt.len().checked_sub(win_end)?;
-    if win_start + suffix_trim > mut_seq.len() {
-        return None;
-    }
-    let mut_end = mut_seq.len() - suffix_trim;
-    if win_start >= mut_end {
-        return None;
-    }
-    mut_seq.get(win_start..mut_end)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Zero-allocation inner indel scorer sharing precomputed Potts, analytical, and scratch buffers"
-)]
 fn score_single_indel_in_potts(
-    potts: &PvvepPottsOutput,
-    wt_aa: &[u8],
-    single_de: &[[f32; 20]],
-    wt_str: &str,
-    wt_residues: &[Residue],
+    eval: &VepIndelEvalCtx<'_>,
     mut_seq: &str,
-    indel_mode: VepIndelScoringMode,
-    analytical_msa: Option<&OwnedVepAnalyticalMsa>,
-    analytical_3d: Option<&Indel3dBundle<'_>>,
     ins_buf: &mut Vec<Residue>,
 ) -> Option<f64> {
-    if wt_str.len() != potts.seq_len || wt_residues.len() != potts.seq_len || mut_seq.is_empty() {
+    if eval.wt_str.len() != eval.potts.seq_len
+        || eval.wt_residues.len() != eval.potts.seq_len
+        || mut_seq.is_empty()
+    {
         return None;
     }
-    let wb = wt_str.as_bytes();
+    let wb = eval.wt_str.as_bytes();
     let mb = mut_seq.as_bytes();
-    let min_len = wb.len().min(mb.len());
-    let mut prefix = 0usize;
-    while prefix < min_len && wb[prefix].eq_ignore_ascii_case(&mb[prefix]) {
-        prefix += 1;
-    }
-    let rem_w = wb.len() - prefix;
-    let rem_m = mb.len() - prefix;
-    let max_suffix = rem_w.min(rem_m);
-    let mut suffix = 0usize;
-    while suffix < max_suffix
-        && wb[wb.len() - 1 - suffix].eq_ignore_ascii_case(&mb[mb.len() - 1 - suffix])
-    {
-        suffix += 1;
-    }
-    let del_start = prefix;
-    let del_end = wb.len().saturating_sub(suffix).max(del_start);
+    let (del_start, del_end) = find_indel_edit_span(eval.wt_str, mut_seq);
     let del_len = del_end - del_start;
-    let ins_end = mb.len().saturating_sub(suffix).max(prefix);
-    let ins_len = ins_end - prefix;
+    let suffix = wb.len() - del_end;
+    let ins_end = mb.len().saturating_sub(suffix).max(del_start);
+    let ins_len = ins_end - del_start;
 
     // Identity invariant: `mut_seq == wt_seq => 0.0`.
     if del_len == 0 && ins_len == 0 {
         return Some(0.0);
     }
 
-    let score_potts_nats = score_indel_edit(potts, wt_aa, single_de, wb, mb);
+    let score_potts_nats = score_indel_edit(eval.potts, eval.wt_aa, eval.single_de, wb, mb);
     if !score_potts_nats.is_finite() {
         return None;
     }
 
     // Equal-length substitution (`del_len == ins_len`) bypasses analytical indel penalties completely.
-    if indel_mode == VepIndelScoringMode::PurePotts || del_len == ins_len {
+    if eval.indel_mode == VepIndelScoringMode::PurePotts || del_len == ins_len {
         return Some(score_potts_nats);
     }
 
     ins_buf.clear();
-    for &b in &mb[prefix..ins_end] {
+    for &b in &mb[del_start..ins_end] {
         ins_buf.push(Residue::from_ascii(b.to_ascii_uppercase()).unwrap_or(Residue::X));
     }
-    let (msa_profiles, r_msa) = match analytical_msa {
+    let (msa_profiles, r_msa) = match eval.analytical_msa {
         Some(a) => (
             Some((a.profiles.as_slice(), a.cov_start, a.cov_end)),
             a.r_msa,
@@ -669,81 +738,20 @@ fn score_single_indel_in_potts(
         None => (None, 0.0),
     };
     let analytical_bits = score_analytical_indel_edit_bits(
-        wt_residues,
+        eval.wt_residues,
         (del_start, del_end),
         ins_buf,
         msa_profiles,
         r_msa,
-        analytical_3d,
+        eval.analytical_3d,
     );
     let score_hybrid = score_potts_nats
         + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * (core::f64::consts::LN_2 * analytical_bits);
     score_hybrid.is_finite().then_some(score_hybrid)
 }
 
-/// Partitions indel variants of a giant protein (`wt_len > MAX_VEP_SEQ_LEN`) into `<= MAX_VEP_SEQ_LEN`
-/// windows strictly guaranteeing `ws <= es && ee <= we && we - ws <= MAX_VEP_SEQ_LEN` for every
-/// admissible edit (`ee - es <= MAX_VEP_SEQ_LEN`), skipping oversized edits (`ee - es > MAX_VEP_SEQ_LEN`)
-/// for deterministic fallback (`INV-VEP-RUST-GIANT-WINDOW-1`).
-fn build_giant_vep_indel_windows(
-    wt_str: &str,
-    mut_seqs: &[String],
-) -> Vec<((usize, usize), Vec<usize>)> {
-    let wt_len = wt_str.len();
-    let max_win = MAX_VEP_SEQ_LEN;
-    let half = max_win / 2;
-    let mut windows: Vec<((usize, usize), Vec<usize>)> = Vec::new();
-    for (idx, seq) in mut_seqs.iter().enumerate() {
-        let (es, ee) = find_indel_edit_span(wt_str, seq);
-        let edit_len = ee.saturating_sub(es);
-        if edit_len > max_win {
-            // Oversized edit (> 2048 deleted WT residues): leave unassigned for deterministic fallback.
-            continue;
-        }
-        let slack = max_win - edit_len;
-        let pad = 64usize.min(slack / 2);
-        let need_s = es.saturating_sub(pad);
-        let need_e = (ee + pad).min(wt_len);
-        if let Some((_, members)) = windows
-            .iter_mut()
-            .find(|((ws, we), _)| *ws <= need_s && need_e <= *we)
-        {
-            members.push(idx);
-            continue;
-        }
-        let center = usize::midpoint(es, ee);
-        let mut ws = center.saturating_sub(half);
-        let mut we = (ws + max_win).min(wt_len);
-        if we - ws < max_win && wt_len >= max_win {
-            ws = we - max_win;
-        }
-        // Strictly enforce containment `ws <= es && ee <= we && we - ws <= max_win`.
-        if ws > es {
-            ws = es;
-            we = (ws + max_win).min(wt_len);
-        }
-        if we < ee {
-            we = ee;
-            ws = we.saturating_sub(max_win);
-        }
-        debug_assert!(ws <= es && ee <= we && we - ws <= max_win);
-        windows.push(((ws, we), vec![idx]));
-    }
-    windows
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Giant-protein indel windowing helper sharing reusable scratch buffers"
-)]
 fn score_giant_indel_windows_vep(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    model: &MappedPvvepModel,
-    force_msa_only: bool,
-    indel_mode: VepIndelScoringMode,
-    entry: &ManifestEntry,
-    wt: &[Residue],
+    ctx: VepRunContext<'_>,
     mut_seqs: &[String],
     msa_scratch: &mut VepPhyloMsaScratch,
     vep_scratch: &mut PvvepScratch,
@@ -752,12 +760,21 @@ fn score_giant_indel_windows_vep(
     let mut used_msa = false;
     let mut used_3d = false;
     let mut max_neff = 0.0_f32;
-    let is_hybrid = indel_mode == VepIndelScoringMode::Hybrid;
-    let giant_3d_opt =
-        resolve_giant_vep_assay_3d_with_indel(cfg, vaults, entry, wt, force_msa_only, is_hybrid);
+    let is_hybrid = ctx.task.hoist_analytical();
+    let indel_mode = ctx.task.indel_mode();
+    let giant_3d_opt = resolve_giant_vep_assay_3d_with_indel(
+        ctx.cfg,
+        ctx.vaults,
+        ctx.entry,
+        ctx.wt,
+        ctx.modality.is_force_msa_only(),
+        is_hybrid,
+    );
     let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
 
-    for ((ws, we), member_indices) in build_giant_vep_indel_windows(&entry.target_seq, mut_seqs) {
+    for ((ws, we), member_indices) in
+        build_giant_indel_windows(&ctx.entry.target_seq, mut_seqs, MAX_VEP_SEQ_LEN)
+    {
         let (struct_3d, p3d_chain_id, giant_indel_opt) = giant_3d_opt
             .as_ref()
             .and_then(|g| g.project_window_struct_3d_and_indel(ws, we))
@@ -765,14 +782,8 @@ fn score_giant_indel_windows_vep(
                 (Some(p.struct_3d), p.p3d_chain_id, p.indel_3d)
             });
         let Some(res) = run_window_pvvep(
-            cfg,
-            vaults,
-            model,
-            force_msa_only,
-            is_hybrid,
-            entry,
-            wt,
-            (ws, we),
+            ctx,
+            VepWindowSpan { start: ws, end: we },
             WindowStruct3dSource::GiantPreprojected {
                 struct_3d,
                 p3d_chain_id,
@@ -786,8 +797,8 @@ fn score_giant_indel_windows_vep(
         used_msa |= res.used_msa;
         used_3d |= res.used_3d;
         max_neff = max_neff.max(res.neff);
-        let win_wt_str = &entry.target_seq[ws..we];
-        let win_wt_res = &wt[ws..we];
+        let win_wt_str = &ctx.entry.target_seq[ws..we];
+        let win_wt_res = &ctx.wt[ws..we];
         let giant_bundle = if res.used_3d {
             giant_indel_opt.as_ref().map(|(sites, w2a)| Indel3dBundle {
                 sites,
@@ -796,25 +807,24 @@ fn score_giant_indel_windows_vep(
         } else {
             None
         };
+        let eval_ctx = VepIndelEvalCtx {
+            potts: &res.potts,
+            wt_aa: &res.wt_aa,
+            single_de: &res.single_de,
+            wt_str: win_wt_str,
+            wt_residues: win_wt_res,
+            indel_mode,
+            analytical_msa: res.analytical_msa.as_ref(),
+            analytical_3d: giant_bundle.as_ref(),
+        };
         for &orig_i in &member_indices {
-            let (es, ee) = find_indel_edit_span(&entry.target_seq, &mut_seqs[orig_i]);
+            let (es, ee) = find_indel_edit_span(&ctx.entry.target_seq, &mut_seqs[orig_i]);
             if ws > es || ee > we {
                 continue;
             }
             if let Some(sub) =
-                slice_variant_str_to_window(&entry.target_seq, &mut_seqs[orig_i], ws, we)
-                && let Some(sv) = score_single_indel_in_potts(
-                    &res.potts,
-                    &res.wt_aa,
-                    &res.single_de,
-                    win_wt_str,
-                    win_wt_res,
-                    sub,
-                    indel_mode,
-                    res.analytical_msa.as_ref(),
-                    giant_bundle.as_ref(),
-                    &mut ins_buf,
-                )
+                slice_variant_to_window(&ctx.entry.target_seq, &mut_seqs[orig_i], ws, we)
+                && let Some(sv) = score_single_indel_in_potts(&eval_ctx, sub, &mut ins_buf)
             {
                 scores[orig_i] = sv;
             }
@@ -826,38 +836,45 @@ fn score_giant_indel_windows_vep(
 /// Scores an indel DMS or Clinical assay (`dms-indels` / `clinical-indels`) using `PVVEP01`.
 #[expect(
     clippy::cast_precision_loss,
-    clippy::too_many_arguments,
-    reason = "Protein sequence length differences <= 16384 fit losslessly in f64; internal assay driver"
+    reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
 )]
 pub(super) fn score_indel_assay_vep(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    model: &MappedPvvepModel,
-    force_msa_only: bool,
+    assay: VepAssayDispatch<'_>,
     indel_mode: VepIndelScoringMode,
-    entry: &ManifestEntry,
-    in_csv: &Path,
-    out_csv: &Path,
 ) -> anyhow::Result<AssayScoringDiag> {
-    let wt = seq_str_to_residues(&entry.target_seq);
-    let mut_seqs = read_indel_variant_sequences(in_csv, entry.mutated_seq_col_override.as_deref())?;
+    let wt = seq_str_to_residues(&assay.entry.target_seq);
+    let mut_seqs = read_indel_variant_sequences(
+        assay.in_csv,
+        assay.entry.mutated_seq_col_override.as_deref(),
+    )?;
     let mut scores = vec![f64::NAN; mut_seqs.len()];
     let mut msa_scratch = VepPhyloMsaScratch::new();
     let mut vep_scratch = PvvepScratch::new();
-    let is_hybrid = indel_mode == VepIndelScoringMode::Hybrid;
+    let run_ctx = VepRunContext {
+        cfg: assay.cfg,
+        vaults: assay.vaults,
+        model: assay.model,
+        entry: assay.entry,
+        wt: &wt,
+        modality: assay.modality,
+        task: VepTaskMode::Indel(indel_mode),
+    };
 
     let (used_msa, used_3d, max_neff) = if wt.len() <= MAX_VEP_SEQ_LEN {
-        let backbone_opt =
-            resolve_vep_assay_backbone(cfg, vaults, entry, &wt, MAX_VEP_SEQ_LEN, force_msa_only);
-        if let Some(res) = run_window_pvvep(
-            cfg,
-            vaults,
-            model,
-            force_msa_only,
-            is_hybrid,
-            entry,
+        let backbone_opt = resolve_vep_assay_backbone(
+            assay.cfg,
+            assay.vaults,
+            assay.entry,
             &wt,
-            (0, wt.len()),
+            MAX_VEP_SEQ_LEN,
+            assay.modality.is_force_msa_only(),
+        );
+        if let Some(res) = run_window_pvvep(
+            run_ctx,
+            VepWindowSpan {
+                start: 0,
+                end: wt.len(),
+            },
             WindowStruct3dSource::NormalBackbone(backbone_opt.as_ref()),
             &mut msa_scratch,
             &mut vep_scratch,
@@ -866,20 +883,19 @@ pub(super) fn score_indel_assay_vep(
                 .analytical_3d
                 .as_ref()
                 .map(OwnedAnalyticalIndel3d::as_bundle);
+            let eval_ctx = VepIndelEvalCtx {
+                potts: &res.potts,
+                wt_aa: &res.wt_aa,
+                single_de: &res.single_de,
+                wt_str: &assay.entry.target_seq,
+                wt_residues: &wt,
+                indel_mode,
+                analytical_msa: res.analytical_msa.as_ref(),
+                analytical_3d: bundle_opt.as_ref(),
+            };
             let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
             for (idx, seq) in mut_seqs.iter().enumerate() {
-                if let Some(sv) = score_single_indel_in_potts(
-                    &res.potts,
-                    &res.wt_aa,
-                    &res.single_de,
-                    &entry.target_seq,
-                    &wt,
-                    seq,
-                    indel_mode,
-                    res.analytical_msa.as_ref(),
-                    bundle_opt.as_ref(),
-                    &mut ins_buf,
-                ) {
+                if let Some(sv) = score_single_indel_in_potts(&eval_ctx, seq, &mut ins_buf) {
                     scores[idx] = sv;
                 }
             }
@@ -889,13 +905,7 @@ pub(super) fn score_indel_assay_vep(
         }
     } else {
         score_giant_indel_windows_vep(
-            cfg,
-            vaults,
-            model,
-            force_msa_only,
-            indel_mode,
-            entry,
-            &wt,
+            run_ctx,
             &mut_seqs,
             &mut msa_scratch,
             &mut vep_scratch,
@@ -911,15 +921,15 @@ pub(super) fn score_indel_assay_vep(
         }
     }
 
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
-    writeln!(out, "mutated_sequence,{}", cfg.score_column)?;
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(assay.out_csv)?);
+    writeln!(out, "mutated_sequence,{}", assay.cfg.score_column)?;
     for (seq, &sv) in mut_seqs.iter().zip(scores.iter()) {
         write_score_csv_row(&mut out, seq, sv)?;
     }
     out.flush()?;
 
     Ok(AssayScoringDiag {
-        dms_id: entry.dms_id.clone(),
+        dms_id: assay.entry.dms_id.clone(),
         variants_written: mut_seqs.len(),
         used_msa,
         used_3d_contacts: used_3d,
@@ -999,7 +1009,7 @@ mod tests {
         // Edit 1: 2100-aa deletion inside [400..2500) -> > 2048 -> skipped for fallback
         let del_2100 = format!("{}{}", &wt[..400], &wt[2_500..]);
         let mut_seqs = vec![del_2000, del_2100];
-        let windows = build_giant_vep_indel_windows(&wt, &mut_seqs);
+        let windows = build_giant_indel_windows(&wt, &mut_seqs, MAX_VEP_SEQ_LEN);
         assert_eq!(windows.len(), 1);
         let ((ws, we), members) = &windows[0];
         assert_eq!(members.as_slice(), &[0]);
@@ -1095,10 +1105,17 @@ mod tests {
         };
         let mut ins_buf = Vec::new();
         let eval = |seq: &str, mode, msa, b3d, buf: &mut Vec<Residue>| {
-            score_single_indel_in_potts(
-                &potts, &wt_aa, &single_de, wt_str, &wt, seq, mode, msa, b3d, buf,
-            )
-            .expect("finite score")
+            let ctx = VepIndelEvalCtx {
+                potts: &potts,
+                wt_aa: &wt_aa,
+                single_de: &single_de,
+                wt_str,
+                wt_residues: &wt,
+                indel_mode: mode,
+                analytical_msa: msa,
+                analytical_3d: b3d,
+            };
+            score_single_indel_in_potts(&ctx, seq, buf).expect("finite score")
         };
 
         assert_eq!(
@@ -1225,28 +1242,32 @@ mod tests {
         let mut ins_buf = Vec::new();
         let del_win = format!("{}{}", &win_wt_str[..500], &win_wt_str[503..]);
         let g_pure = score_single_indel_in_potts(
-            &win_potts,
-            &win_wt_aa,
-            &win_single_de,
-            win_wt_str,
-            win_wt,
+            &VepIndelEvalCtx {
+                potts: &win_potts,
+                wt_aa: &win_wt_aa,
+                single_de: &win_single_de,
+                wt_str: win_wt_str,
+                wt_residues: win_wt,
+                indel_mode: VepIndelScoringMode::PurePotts,
+                analytical_msa: None,
+                analytical_3d: None,
+            },
             &del_win,
-            VepIndelScoringMode::PurePotts,
-            None,
-            None,
             &mut ins_buf,
         )
         .expect("giant pure");
         let g_hyb = score_single_indel_in_potts(
-            &win_potts,
-            &win_wt_aa,
-            &win_single_de,
-            win_wt_str,
-            win_wt,
+            &VepIndelEvalCtx {
+                potts: &win_potts,
+                wt_aa: &win_wt_aa,
+                single_de: &win_single_de,
+                wt_str: win_wt_str,
+                wt_residues: win_wt,
+                indel_mode: VepIndelScoringMode::Hybrid,
+                analytical_msa: None,
+                analytical_3d: Some(&win_bundle),
+            },
             &del_win,
-            VepIndelScoringMode::Hybrid,
-            None,
-            Some(&win_bundle),
             &mut ins_buf,
         )
         .expect("giant hybrid");

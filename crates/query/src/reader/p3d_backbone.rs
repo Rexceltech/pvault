@@ -68,18 +68,16 @@ impl P1dHomologyCriterion {
     }
 }
 
-/// Closed 3-variant excised-domain sub-domain slicing policy (`size_of::<Option<Self>>() == 1`).
+/// Closed 2-variant excised-domain sub-domain slicing policy (`size_of::<Option<Self>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExcisedSlicingPolicy {
-    /// Direct `.p1d` hits must satisfy `chain.residues.len() <= max_residues`; no excised host fallback.
-    Disabled = 1,
     /// Direct `.p1d` hits require `chain.residues.len() <= max_residues`; if none resolve and
     /// `excised_domain_host_bounds(anchor.len())` applies, search multi-domain hosts and slice `centroid_span`.
-    FallbackExcisedOnly = 2,
+    FallbackExcisedOnly = 1,
     /// Slice `centroid_span` on both excised-domain host fallback hits and oversized direct `.p1d`
     /// hits (`chain.residues.len() > max_residues`).
-    FallbackExcisedOrOversizedDirect = 3,
+    FallbackExcisedOrOversizedDirect = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ExcisedSlicingPolicy>>() == 1);
@@ -99,15 +97,6 @@ impl BackboneResolvePolicy {
             min_cov_query: 50,
         },
         excised_slicing: ExcisedSlicingPolicy::FallbackExcisedOrOversizedDirect,
-    };
-
-    /// Direct `.p3d` lookup policy used by `dms_scoring::resolve_p3d_backbone_for_seq`.
-    pub const DMS_DIRECT: Self = Self {
-        homolog_criterion: P1dHomologyCriterion::QueryIdentity {
-            min_pct_id_to_query: 50,
-            min_cov_query: 50,
-        },
-        excised_slicing: ExcisedSlicingPolicy::Disabled,
     };
 
     /// Full DMS vault lookup policy (direct lookup + excised-domain sub-domain slicing) used by
@@ -406,9 +395,7 @@ pub fn resolve_p3d_backbone_with_policy<S: VaultStorage>(
             .then_with(|| b.alignment_score.cmp(&a.alignment_score))
     });
     let direct_slice_mode = match policy.excised_slicing {
-        ExcisedSlicingPolicy::Disabled | ExcisedSlicingPolicy::FallbackExcisedOnly => {
-            P1dHitSliceMode::RejectOversized
-        }
+        ExcisedSlicingPolicy::FallbackExcisedOnly => P1dHitSliceMode::RejectOversized,
         ExcisedSlicingPolicy::FallbackExcisedOrOversizedDirect => {
             P1dHitSliceMode::SliceOversizedOnly
         }
@@ -418,9 +405,6 @@ pub fn resolve_p3d_backbone_with_policy<S: VaultStorage>(
         return Some(resolved);
     }
 
-    if matches!(policy.excised_slicing, ExcisedSlicingPolicy::Disabled) {
-        return None;
-    }
     let host_bounds = excised_domain_host_bounds(anchor_residues.len())?;
     let search_params = HomologSearchParams {
         min_pct_id: 40,
@@ -566,10 +550,6 @@ mod tests {
             "structural_msa_aug must reject BySeqHash sequence mismatch"
         );
         assert!(
-            crate::dms_scoring::resolve_p3d_backbone_for_seq(&p3d, &query, 128).is_none(),
-            "dms_scoring::resolve_p3d_backbone_for_seq must reject BySeqHash sequence mismatch"
-        );
-        assert!(
             crate::dms_scoring::resolve_p3d_backbone_with_excised_slicing(&p3d, &query, 128)
                 .is_none(),
             "dms_scoring::resolve_p3d_backbone_with_excised_slicing must reject BySeqHash sequence mismatch"
@@ -597,7 +577,8 @@ mod tests {
             "predicted chain with empty quality_q must fail closed in structural_msa_aug"
         );
         assert!(
-            crate::dms_scoring::resolve_p3d_backbone_for_seq(&p3d, &seq_pred, 128).is_none(),
+            crate::dms_scoring::resolve_p3d_backbone_with_excised_slicing(&p3d, &seq_pred, 128)
+                .is_none(),
             "predicted chain with empty quality_q must fail closed in dms_scoring"
         );
 
@@ -608,16 +589,18 @@ mod tests {
                 );
         assert!(nmr_aug.is_experimental && nmr_aug.quality_q.is_empty());
 
-        let nmr_dms = crate::dms_scoring::resolve_p3d_backbone_for_seq(&p3d, &seq_nmr, 128)
-            .expect("Solution NMR experimental empty quality_q must succeed in dms_scoring");
+        let nmr_dms =
+            crate::dms_scoring::resolve_p3d_backbone_with_excised_slicing(&p3d, &seq_nmr, 128)
+                .expect("Solution NMR experimental empty quality_q must succeed in dms_scoring");
         assert!(nmr_dms.is_experimental && nmr_dms.quality_q.is_empty());
     }
 
     #[test]
     fn polyprotein_length_bound_preserved_for_dms_and_gated_for_structural_msa_aug() {
         // Domain chain of 60 aa embedded inside a 100 aa query with `max_residues = 80`.
-        // `DMS_DIRECT` must resolve the 60 aa homologous domain via `.p1d` (`cov_query = 60%`,
-        // `pct_id_to_query = 60%`), while `structural_msa_aug` enforces upfront `anchor.len() <= max_residues`.
+        // `DMS_WITH_EXCISED_SLICING` must resolve the 60 aa homologous domain via `.p1d`
+        // (`cov_query = 60%`, `pct_id_to_query = 60%`), while `structural_msa_aug` enforces
+        // upfront `anchor.len() <= max_residues`.
         let domain = make_seq(60, 11);
         let mut polyprotein = make_seq(20, 13);
         polyprotein.extend_from_slice(&domain);
@@ -636,8 +619,14 @@ mod tests {
             .is_none(),
             "structural_msa_aug must enforce upfront query_len <= max_residues"
         );
-        let dms_bb = crate::dms_scoring::resolve_p3d_backbone_for_seq(&p3d, &polyprotein, 80)
-            .expect("dms_scoring must resolve <= max_residues domain chain for > max_residues polyprotein");
+        let dms_bb = crate::dms_scoring::resolve_p3d_backbone_with_excised_slicing(
+            &p3d,
+            &polyprotein,
+            80,
+        )
+        .expect(
+            "dms_scoring must resolve <= max_residues domain chain for > max_residues polyprotein",
+        );
         assert_eq!(dms_bb.residues.len(), 60);
     }
 
@@ -721,6 +710,103 @@ mod tests {
                 atom_idx: 5,
                 missing_residues: 4,
             }]
+        );
+    }
+
+    #[test]
+    fn slice_quality_and_gap_runs_enforces_nmr_quality_and_post_break_gap_runs() {
+        let n = 40usize;
+        let gap_runs = vec![
+            PolymerGapRun {
+                atom_idx: 10,
+                missing_residues: 2,
+            },
+            PolymerGapRun {
+                atom_idx: 15,
+                missing_residues: 3,
+            },
+            PolymerGapRun {
+                atom_idx: 29,
+                missing_residues: 1,
+            },
+            PolymerGapRun {
+                atom_idx: 30,
+                missing_residues: 4,
+            },
+        ];
+
+        // 1. Canonical Solution NMR elision (is_experimental=true, quality_q empty) preserved.
+        let (nmr_q, nmr_gaps) = slice_quality_and_gap_runs(&BackboneSliceInput {
+            residue_len: n,
+            atoms_len: n,
+            is_experimental: true,
+            quality_q: &[],
+            gap_runs: &gap_runs,
+            start0: 10,
+            end0: 30,
+            max_residues: 64,
+        })
+        .expect("NMR slice succeeds");
+        assert!(nmr_q.is_empty());
+        assert_eq!(
+            nmr_gaps,
+            vec![
+                PolymerGapRun {
+                    atom_idx: 5,
+                    missing_residues: 3,
+                },
+                PolymerGapRun {
+                    atom_idx: 19,
+                    missing_residues: 1,
+                },
+            ]
+        );
+
+        // 2. Non-empty quality_q sliced cleanly when len == n.
+        let pred_q: Vec<u8> = (0..n).map(|i| u8::try_from(50 + i).unwrap_or(99)).collect();
+        let (sliced_q, _) = slice_quality_and_gap_runs(&BackboneSliceInput {
+            residue_len: n,
+            atoms_len: n,
+            is_experimental: false,
+            quality_q: &pred_q,
+            gap_runs: &[],
+            start0: 10,
+            end0: 30,
+            max_residues: 64,
+        })
+        .expect("predicted slice succeeds");
+        assert_eq!(sliced_q.len(), 20);
+        assert_eq!(sliced_q[0], 60);
+        assert_eq!(sliced_q[19], 79);
+
+        // 3. Malformed non-empty quality_q (0 < len != n) MUST fail closed.
+        assert!(
+            slice_quality_and_gap_runs(&BackboneSliceInput {
+                residue_len: n,
+                atoms_len: n,
+                is_experimental: true,
+                quality_q: &[80; 12],
+                gap_runs: &[],
+                start0: 10,
+                end0: 30,
+                max_residues: 64,
+            })
+            .is_none()
+        );
+
+        // 4. Unannotated predicted chain (empty quality_q) MUST fail closed.
+        assert!(
+            slice_quality_and_gap_runs(&BackboneSliceInput {
+                residue_len: n,
+                atoms_len: n,
+                is_experimental: false,
+                quality_q: &[],
+                gap_runs: &[],
+                start0: 10,
+                end0: 30,
+                max_residues: 64,
+            })
+            .is_none()
         );
     }
 }

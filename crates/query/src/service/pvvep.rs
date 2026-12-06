@@ -8,11 +8,10 @@
 
 use memmap2::Mmap;
 use pvault_core::biophysics::pvvep::{
-    PVVEP_HEADER_BYTES, PvvepConfig, PvvepError, PvvepWeightsProof, PvvepWeightsView,
-    validate_pvvep_bytes,
+    PVVEP_HEADER_BYTES, PvvepError, PvvepWeightsProof, PvvepWeightsView, validate_pvvep_bytes,
 };
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 /// Zero-copy read-only `Arc<Mmap>` handle to a validated `PVVEP01` neural VEP model file.
@@ -20,9 +19,6 @@ use std::sync::Arc;
 pub struct MappedPvvepModel {
     mmap: Arc<Mmap>,
     proof: PvvepWeightsProof,
-    config: PvvepConfig,
-    payload_sha256: [u8; 32],
-    source_path: PathBuf,
 }
 
 impl MappedPvvepModel {
@@ -53,20 +49,15 @@ impl MappedPvvepModel {
         })?;
         let proof = validate_pvvep_bytes(&mmap)
             .map_err(|err| anyhow::anyhow!("Invalid PVVEP01 model '{}': {err}", path.display()))?;
-        let view = PvvepWeightsView::from_validated_bytes(&mmap, proof).map_err(|err| {
+        let _view = PvvepWeightsView::from_validated_bytes(&mmap, proof).map_err(|err| {
             anyhow::anyhow!(
                 "Failed to construct validated PVVEP01 view for '{}': {err}",
                 path.display()
             )
         })?;
-        let config = view.config();
-        let payload_sha256 = proof.payload_sha256();
         Ok(Self {
             mmap: Arc::new(mmap),
             proof,
-            config,
-            payload_sha256,
-            source_path: path.to_path_buf(),
         })
     }
 
@@ -74,33 +65,5 @@ impl MappedPvvepModel {
     #[inline]
     pub fn as_view(&self) -> Result<PvvepWeightsView<'_>, PvvepError> {
         PvvepWeightsView::from_validated_bytes(&self.mmap, self.proof)
-    }
-
-    /// Returns the validated model architecture configuration.
-    #[inline]
-    #[must_use]
-    pub const fn config(&self) -> PvvepConfig {
-        self.config
-    }
-
-    /// Returns the validated SHA-256 digest of the weight payload.
-    #[inline]
-    #[must_use]
-    pub const fn payload_sha256(&self) -> &[u8; 32] {
-        &self.payload_sha256
-    }
-
-    /// Returns the source filesystem path.
-    #[inline]
-    #[must_use]
-    pub fn source_path(&self) -> &Path {
-        &self.source_path
-    }
-
-    /// Returns the mapped file length in bytes.
-    #[inline]
-    #[must_use]
-    pub fn byte_len(&self) -> u64 {
-        self.mmap.len() as u64
     }
 }

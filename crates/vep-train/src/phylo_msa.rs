@@ -5,18 +5,19 @@
 use crate::types::{
     AuxPresenceFlags, MAX_HOMOLOGS, MsaDepthTier, MsaSourceKind, NUM_AA_CHANNELS, NUM_DEPTH_TIERS,
     NUM_KINGDOM_RATE_CHANNELS, NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, UNKNOWN_OR_GAP_AA_U8,
-    f32_to_f16_bits, kingdom_bits, quantize_simplex_20_u8,
+    f32_to_f16_bits, kingdom_bits,
 };
 use pvault_codec::delta_codec::{CENTROID_GAP_BYTE, DeltaDecodeContext};
 use pvault_core::biophysics::pvtopo::PVTOPO_MSA_CHANNELS;
-use pvault_core::epistasis::{
-    FLAT_MSA_GAP_BYTE, MIN_GEMME_SAMPLED_ROWS, compute_gemme_epistasis_from_flat_msa,
+use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+use pvault_core::types::{
+    ClusterId, ClusterMemberRole, ConstructPos0, RawClusterMeta, Residue, SeqId, TaxId,
 };
-use pvault_core::types::{ClusterId, ClusterMemberRole, RawClusterMeta, Residue, SeqId, TaxId};
 use pvault_query::dms_scoring::vep_features::{
-    BitmaskMiScratch, Shell0AnchorPolicy, append_bitmask_apc_mi_csr, build_centroid_to_anchor_map,
-    compute_row_identity_to_anchor, decode_delta_record_cols_and_ins,
-    deterministic_homolog_permutation, stride_sample_member_ids,
+    BitmaskMiScratch, Shell0AnchorPolicy, TierPhyloShellSink, TierPhyloSummaryInput,
+    append_bitmask_apc_mi_csr, build_centroid_to_anchor_map, compute_row_identity_to_anchor,
+    decode_delta_record_cols_and_ins, deterministic_homolog_permutation, stride_sample_member_ids,
+    summarize_tier_per_residue_scalars_into, summarize_tier_phylo_shells_into,
 };
 use pvault_query::reader::conservation::compute_ekeberg_weights_and_neff;
 use pvault_storage::backend::VaultStorage;
@@ -326,7 +327,7 @@ struct ClusterMemberDecodeCtx<'a, S: VaultStorage> {
     entropy_bins: &'a [pvault_core::types::EntropyBin],
     centroid_u8: &'a [u8],
     block_bytes: &'a [u8],
-    c_to_q: &'a [u16],
+    c_to_q: &'a [Option<ConstructPos0>],
     anchor_row_len: usize,
 }
 
@@ -381,10 +382,10 @@ fn decode_and_push_member_row<S: VaultStorage>(
     scratch.proj_ins_buf[..anchor_row_len].fill(0);
     let mut has_canonical = false;
     for (c_col, &q_col) in dctx.c_to_q.iter().enumerate().take(c_len) {
-        if q_col == u16::MAX {
+        let Some(q0) = q_col else {
             continue;
-        }
-        let qi = usize::from(q_col);
+        };
+        let qi = q0.as_usize();
         let aa = scratch.col_buf[c_col];
         if aa < 20 {
             scratch.proj_buf[qi] = aa;
@@ -590,175 +591,55 @@ struct TierShellInput<'a> {
     dt_idx: usize,
 }
 
+struct ExtractedPhyloShellSink<'a> {
+    dt_idx: usize,
+    out: &'a mut ExtractedPhyloMsa,
+}
+
+impl TierPhyloShellSink for ExtractedPhyloShellSink<'_> {
+    fn begin_shell(
+        &mut self,
+        shell_idx: usize,
+        log1p_neff_f16: u16,
+        profile_bytes: usize,
+    ) -> &mut [u8] {
+        let bit_idx = self.dt_idx * NUM_PHYLO_SHELLS + shell_idx;
+        self.out.shell_present_mask |= 1u16 << bit_idx;
+        self.out.shell_log1p_neff_f16[bit_idx] = log1p_neff_f16;
+        let base_len = self.out.phylo_shells_u8.len();
+        self.out.phylo_shells_u8.resize(base_len + profile_bytes, 0);
+        &mut self.out.phylo_shells_u8[base_len..]
+    }
+}
+
 fn extract_tier_shells_and_scalars(inp: &TierShellInput<'_>, out: &mut ExtractedPhyloMsa) {
-    append_tier_phylo_shells(inp, Shell0AnchorPolicy::IncludeAnchorForLegacyShards, out);
-    append_tier_per_residue_scalars(inp, out);
-}
-
-fn append_tier_phylo_shells(
-    inp: &TierShellInput<'_>,
-    anchor_policy: Shell0AnchorPolicy,
-    out: &mut ExtractedPhyloMsa,
-) {
-    let l_cols = inp.anchor.len();
-    let mut shell_rows: [Vec<usize>; NUM_PHYLO_SHELLS] = [Vec::new(), Vec::new(), Vec::new()];
-    if anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
-        shell_rows[0].push(0);
-    }
-    for (r, &id) in inp.identities.iter().enumerate().take(inp.n_rows).skip(1) {
-        if id > 0.70 {
-            shell_rows[0].push(r);
-        } else if id >= 0.40 {
-            shell_rows[1].push(r);
-        } else {
-            shell_rows[2].push(r);
-        }
-    }
-
-    for (s_idx, rows) in shell_rows.iter().enumerate() {
-        let populated =
-            if s_idx == 0 && anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
-                rows.len() >= 2
-            } else {
-                !rows.is_empty()
-            };
-        if !populated {
-            continue;
-        }
-        let shell_neff: f64 = rows
-            .iter()
-            .map(|&r| f64::from(inp.weights.get(r).copied().unwrap_or(0.0).max(0.0)))
-            .sum();
-        if !(shell_neff.is_finite() && shell_neff > 0.0) {
-            continue;
-        }
-        let bit_idx = inp.dt_idx * NUM_PHYLO_SHELLS + s_idx;
-        out.shell_present_mask |= 1u16 << bit_idx;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "log1p(shell_neff) for <= 512 rows is strictly in [0.0, 6.3]"
-        )]
-        let log_neff_f32 = shell_neff.max(0.0).ln_1p() as f32;
-        out.shell_log1p_neff_f16[bit_idx] = f32_to_f16_bits(log_neff_f32);
-
-        let base_len = out.phylo_shells_u8.len();
-        out.phylo_shells_u8
-            .resize(base_len + l_cols * NUM_AA_CHANNELS, 0);
-        for c in 0..l_cols {
-            let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
-            for &r in rows {
-                let b = inp.msa[r * l_cols + c];
-                if b < FLAT_MSA_GAP_BYTE {
-                    let w = f64::from(inp.weights.get(r).copied().unwrap_or(0.0));
-                    if w.is_finite() && w > 0.0 {
-                        aa_w[usize::from(b)] += w;
-                    }
-                }
-            }
-            let quant = quantize_simplex_20_u8(&aa_w);
-            let dst = base_len + c * NUM_AA_CHANNELS;
-            out.phylo_shells_u8[dst..dst + NUM_AA_CHANNELS].copy_from_slice(&quant);
-        }
-    }
-}
-
-fn append_tier_per_residue_scalars(inp: &TierShellInput<'_>, out: &mut ExtractedPhyloMsa) {
-    let l_cols = inp.anchor.len();
-    let gemme_t_jet = if inp.n_rows >= MIN_GEMME_SAMPLED_ROWS {
-        compute_gemme_epistasis_from_flat_msa(inp.anchor, inp.msa, inp.n_rows, inp.effective_neff)
-            .map(|g| g.t_jet)
-    } else {
-        None
+    let summary_in = TierPhyloSummaryInput {
+        anchor: inp.anchor,
+        msa: inp.msa,
+        ins: inp.ins,
+        identities: inp.identities,
+        weights: inp.weights,
+        n_rows: inp.n_rows,
+        effective_neff: inp.effective_neff,
     };
+    let mut shell_sink = ExtractedPhyloShellSink {
+        dt_idx: inp.dt_idx,
+        out,
+    };
+    summarize_tier_phylo_shells_into(
+        &summary_in,
+        Shell0AnchorPolicy::IncludeAnchorForLegacyShards,
+        &mut shell_sink,
+    );
 
-    let inv_log2_20 = 1.0f64 / 20.0f64.log2();
+    let l_cols = inp.anchor.len();
     let scalar_base = out.phylo_tier_scalars_f16.len();
     out.phylo_tier_scalars_f16
         .resize(scalar_base + l_cols * NUM_TIER_SCALAR_CHANNELS, 0);
-
-    for c in 0..l_cols {
-        let mut total_w = 0.0f64;
-        let mut non_gap_w = 0.0f64;
-        let mut ins_w = 0.0f64;
-        let mut branch_sub_num = 0.0f64;
-        let mut branch_sub_den = 0.0f64;
-        let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
-        let anchor_aa = inp.msa[c];
-
-        for r in 0..inp.n_rows {
-            let w = f64::from(inp.weights.get(r).copied().unwrap_or(0.0));
-            if !(w.is_finite() && w > 0.0) {
-                continue;
-            }
-            total_w += w;
-            if inp.ins[r * l_cols + c] != 0 {
-                ins_w += w;
-            }
-            let b = inp.msa[r * l_cols + c];
-            if b < FLAT_MSA_GAP_BYTE {
-                aa_w[usize::from(b)] += w;
-                non_gap_w += w;
-                if r > 0 && anchor_aa < FLAT_MSA_GAP_BYTE {
-                    let div = f64::from((1.0 - inp.identities[r]).clamp(0.05, 1.0));
-                    let bw = w / div;
-                    branch_sub_den += bw;
-                    if b != anchor_aa {
-                        branch_sub_num += bw;
-                    }
-                }
-            }
-        }
-
-        let gap_frac = if total_w > 0.0 {
-            (1.0 - non_gap_w / total_w).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let ins_rate = if total_w > 0.0 {
-            (ins_w / total_w).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let branch_rate = if branch_sub_den > 0.0 {
-            (branch_sub_num / branch_sub_den).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        let t_jet = if let Some(ref tj) = gemme_t_jet {
-            tj.get(c).copied().unwrap_or(0.0).clamp(0.0, 1.0)
-        } else if non_gap_w > 0.0 {
-            let inv_ng = 1.0 / non_gap_w;
-            let mut h = 0.0f64;
-            for &wa in &aa_w {
-                if wa > 0.0 {
-                    let p = wa * inv_ng;
-                    h -= p * p.log2();
-                }
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "1 - normalized Shannon entropy is strictly in [0.0, 1.0]"
-            )]
-            {
-                (1.0 - (h * inv_log2_20).clamp(0.0, 1.0)) as f32
-            }
-        } else {
-            0.0
-        };
-
+    summarize_tier_per_residue_scalars_into(&summary_in, |c, col_f16, _has_col| {
         let dst = scalar_base + c * NUM_TIER_SCALAR_CHANNELS;
-        out.phylo_tier_scalars_f16[dst] = f32_to_f16_bits(t_jet);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "branch_rate, gap_frac, and ins_rate are strictly clamped to [0.0, 1.0]"
-        )]
-        {
-            out.phylo_tier_scalars_f16[dst + 1] = f32_to_f16_bits(branch_rate as f32);
-            out.phylo_tier_scalars_f16[dst + 2] = f32_to_f16_bits(gap_frac as f32);
-            out.phylo_tier_scalars_f16[dst + 3] = f32_to_f16_bits(ins_rate as f32);
-        }
-    }
+        out.phylo_tier_scalars_f16[dst..dst + NUM_TIER_SCALAR_CHANNELS].copy_from_slice(&col_f16);
+    });
 }
 
 /// Bounded `M_max = 384` active-column coverage-damped bitmask APC-MI CSR builder reusing
@@ -923,7 +804,17 @@ fn summarize_deep_target_column(
 
     write_pvtopo_msa_col(c, ew_total, ew_non_gap, &ew_aa, inv_log2_20, out);
     write_clade_deep_target_col(
-        c, cw_total, cw_non_gap, cw_ins, cw_diff, &cw_aa, &k_present, &k_match, out,
+        &CladeDeepTargetColStats {
+            col: c,
+            cw_total,
+            cw_non_gap,
+            cw_ins,
+            cw_diff,
+            cw_aa: &cw_aa,
+            k_present: &k_present,
+            k_match: &k_match,
+        },
+        out,
     );
 }
 
@@ -958,26 +849,28 @@ fn write_pvtopo_msa_col(
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::too_many_arguments,
-    reason = "column summary writes clamped [0.0, 1.0] probabilities and rates to f16"
-)]
-fn write_clade_deep_target_col(
-    c: usize,
+#[derive(Copy, Clone)]
+struct CladeDeepTargetColStats<'a> {
+    col: usize,
     cw_total: f64,
     cw_non_gap: f64,
     cw_ins: f64,
     cw_diff: f64,
-    cw_aa: &[f64; NUM_AA_CHANNELS],
-    k_present: &[u32; 4],
-    k_match: &[u32; 4],
-    out: &mut ExtractedPhyloMsa,
-) {
+    cw_aa: &'a [f64; NUM_AA_CHANNELS],
+    k_present: &'a [u32; 4],
+    k_match: &'a [u32; 4],
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "column summary writes clamped [0.0, 1.0] probabilities and rates to f16"
+)]
+fn write_clade_deep_target_col(stats: &CladeDeepTargetColStats<'_>, out: &mut ExtractedPhyloMsa) {
+    let c = stats.col;
     let q_base = c * NUM_AA_CHANNELS;
-    if cw_non_gap > 0.0 {
-        let inv_ng = 1.0 / cw_non_gap;
-        for (a, &wa) in cw_aa.iter().enumerate() {
+    if stats.cw_non_gap > 0.0 {
+        let inv_ng = 1.0 / stats.cw_non_gap;
+        for (a, &wa) in stats.cw_aa.iter().enumerate() {
             let p = (wa * inv_ng).clamp(0.0, 1.0) as f32;
             out.deep_aa_target_f16[q_base + a] = f32_to_f16_bits(p);
         }
@@ -986,16 +879,17 @@ fn write_clade_deep_target_col(
     }
 
     out.deep_del_prob_f16[c] =
-        f32_to_f16_bits((1.0 - cw_non_gap / cw_total).clamp(0.0, 1.0) as f32);
-    out.deep_ins_prob_f16[c] = f32_to_f16_bits((cw_ins / cw_total).clamp(0.0, 1.0) as f32);
+        f32_to_f16_bits((1.0 - stats.cw_non_gap / stats.cw_total).clamp(0.0, 1.0) as f32);
+    out.deep_ins_prob_f16[c] =
+        f32_to_f16_bits((stats.cw_ins / stats.cw_total).clamp(0.0, 1.0) as f32);
 
     if out.has_phylo_kingdom_rate {
         let mut k_obs = 0u32;
         let mut k_cons_sum = 0.0f64;
         for k in 0..4 {
-            if k_present[k] > 0 {
+            if stats.k_present[k] > 0 {
                 k_obs += 1;
-                k_cons_sum += f64::from(k_match[k]) / f64::from(k_present[k]);
+                k_cons_sum += f64::from(stats.k_match[k]) / f64::from(stats.k_present[k]);
             }
         }
         let k_cons = if k_obs > 0 {
@@ -1003,8 +897,8 @@ fn write_clade_deep_target_col(
         } else {
             0.0
         };
-        let evol_rate = if cw_non_gap > 0.0 {
-            (cw_diff / cw_non_gap).clamp(0.0, 1.0)
+        let evol_rate = if stats.cw_non_gap > 0.0 {
+            (stats.cw_diff / stats.cw_non_gap).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1205,5 +1099,133 @@ mod tests {
             "expected coupled partner 25 in {:?}",
             &res.apc_edge_dst_u16[s2..e2]
         );
+    }
+
+    fn build_multi_shell_parity_pool(
+        n_rows: usize,
+        l: usize,
+    ) -> (Vec<Residue>, Vec<u8>, Vec<u8>, Vec<u32>) {
+        let anchor: Vec<Residue> = (0..l)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).unwrap_or(0)).expect("aa"))
+            .collect();
+        let mut flat_msa = vec![0u8; n_rows * l];
+        let mut flat_ins = vec![0u8; n_rows * l];
+        let tax_ids = vec![9606u32; n_rows];
+
+        for c in 0..l {
+            flat_msa[c] = anchor[c].as_u8();
+        }
+        for r in 1..n_rows {
+            // Partition across close (>0.70), mid (0.40..=0.70), and distant (<0.40) shells.
+            let mut_count = match r % 3 {
+                0 => 3,  // ~87.5% ID -> shell 0
+                1 => 11, // ~54.2% ID -> shell 1
+                _ => 18, // ~25.0% ID -> shell 2
+            };
+            for c in 0..l {
+                let base = anchor[c].as_u8();
+                flat_msa[r * l + c] = if c < mut_count {
+                    if (r + c) % 7 == 0 {
+                        FLAT_MSA_GAP_BYTE
+                    } else {
+                        u8::try_from((usize::from(base) + r + 1) % 20).unwrap_or(0)
+                    }
+                } else {
+                    base
+                };
+            }
+            if r % 2 == 0 {
+                flat_ins[r * l + (r % l)] = 1;
+            }
+        }
+        (anchor, flat_msa, flat_ins, tax_ids)
+    }
+
+    #[test]
+    fn train_vs_inference_full_tier_shells_and_scalars_are_bit_exact() {
+        use pvault_query::dms_scoring::vep_features::{
+            VepPhyloMsaScratch, summarize_full_tier_phylo_msa,
+        };
+
+        // Test both entropy-fallback (`n_rows = 6 < MIN_GEMME_SAMPLED_ROWS`) and full GEMME
+        // `t_jet` (`n_rows = 40 >= MIN_GEMME_SAMPLED_ROWS`) across all 3 identity shells, gaps,
+        // and insertions.
+        for n_rows in [6usize, 40usize] {
+            let l = 24usize;
+            let (anchor, flat_msa, flat_ins, tax_ids) = build_multi_shell_parity_pool(n_rows, l);
+
+            let seed = 0xCAFE_BABE_1234_5678u64;
+            let train_res = summarize_aligned_pool_for_test(
+                &anchor, &flat_msa, &flat_ins, &tax_ids, seed, None,
+            );
+            let mut scratch = VepPhyloMsaScratch::new();
+            let inf_res = summarize_full_tier_phylo_msa(
+                &anchor,
+                &flat_msa,
+                &flat_ins,
+                n_rows,
+                seed,
+                Shell0AnchorPolicy::IncludeAnchorForLegacyShards,
+                &mut scratch,
+            )
+            .expect("inference summary");
+
+            // Full tier is always the last distinct tier (`dt_full = num_distinct_tiers - 1`).
+            let dt_full = usize::from(train_res.num_distinct_tiers) - 1;
+            let full_neff_f16 = train_res.n_eff_tier_f16[MsaDepthTier::Full as usize];
+            assert_eq!(
+                f32_to_f16_bits(inf_res.n_eff_full),
+                full_neff_f16,
+                "n_rows={n_rows}: full-tier n_eff f16 bits must match bit-for-bit"
+            );
+
+            // Walk populated shell blocks in `train_res.phylo_shells_u8` up to `dt_full`.
+            let mut train_block_idx = 0usize;
+            for bit in 0..(dt_full * NUM_PHYLO_SHELLS) {
+                if (train_res.shell_present_mask & (1u16 << bit)) != 0 {
+                    train_block_idx += 1;
+                }
+            }
+            for s_idx in 0..NUM_PHYLO_SHELLS {
+                let bit = dt_full * NUM_PHYLO_SHELLS + s_idx;
+                let train_present = (train_res.shell_present_mask & (1u16 << bit)) != 0;
+                assert_eq!(
+                    inf_res.shell_profiles_u8[s_idx].is_some(),
+                    train_present,
+                    "n_rows={n_rows}, shell={s_idx}: presence mismatch"
+                );
+                if train_present {
+                    assert_eq!(
+                        f32_to_f16_bits(inf_res.shell_log1p_neff[s_idx]),
+                        train_res.shell_log1p_neff_f16[bit],
+                        "n_rows={n_rows}, shell={s_idx}: log1p(neff) f16 bits mismatch"
+                    );
+                    let off = train_block_idx * l * NUM_AA_CHANNELS;
+                    let train_prof = &train_res.phylo_shells_u8[off..off + l * NUM_AA_CHANNELS];
+                    let inf_prof = inf_res.shell_profiles_u8[s_idx]
+                        .as_deref()
+                        .expect("present shell profile");
+                    assert_eq!(
+                        inf_prof, train_prof,
+                        "n_rows={n_rows}, shell={s_idx}: quantized u8 simplex profile mismatch"
+                    );
+                    train_block_idx += 1;
+                }
+            }
+
+            // Per-residue scalars must match bit-for-bit in IEEE-754 f16 representation.
+            let scalar_base = dt_full * l * NUM_TIER_SCALAR_CHANNELS;
+            let train_scalars_f16 = &train_res.phylo_tier_scalars_f16
+                [scalar_base..scalar_base + l * NUM_TIER_SCALAR_CHANNELS];
+            let inf_scalars_f16: Vec<u16> = inf_res
+                .tier_scalars
+                .iter()
+                .map(|&v| f32_to_f16_bits(v))
+                .collect();
+            assert_eq!(
+                inf_scalars_f16, train_scalars_f16,
+                "n_rows={n_rows}: per-residue scalar f16 bits mismatch"
+            );
+        }
     }
 }

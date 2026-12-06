@@ -20,20 +20,20 @@ use a2m::{A2mColumnWindow, parse_a2m_file_with_summary, stream_a2m_file_into_gem
 use a2m::{parse_a2m_reader, parse_a2m_reader_with_summary, stream_a2m_reader_into_gemme_stats};
 pub use backbone::{
     IndelBackboneCoveragePolicy, PdbSourcePolicy, ResolvedBackbone, ResolvedIndel3dBundle,
-    WtMpnnDdgContext, build_indel_3d_bundle_from_backbone, resolve_p3d_backbone_for_seq,
+    WtMpnnDdgContext, build_indel_3d_bundle_from_backbone, compute_wt_mpnn_context_from_backbone,
 };
 use backbone::{
-    build_3d_contacts_from_backbone, compute_wt_mpnn_context_from_backbone,
-    load_standalone_pdb_backbone, resolved_backbone_with_oligomer_context,
+    build_3d_contacts_from_backbone, load_standalone_pdb_backbone,
+    resolved_backbone_with_oligomer_context,
 };
 pub use scorers::{
-    INDEL_STREAM_WINDOW_SIZE, MutantSpecError, MutantSpecWtPolicy, parse_csv_line,
-    parse_mutant_spec, parse_mutant_spec_with_policy, seq_str_to_residues, sum_mpnn_ddg_bits,
+    INDEL_STREAM_WINDOW_SIZE, MutantSpecError, MutantSpecWtPolicy, build_giant_indel_windows,
+    parse_csv_line, parse_mutant_spec, parse_mutant_spec_with_policy, seq_str_to_residues,
     sum_mpnn_ddg_bits_slices,
 };
 use scorers::{
-    SubstitutionEngine, SubstitutionVariantScore, find_indel_edit_span, score_indel_sequences,
-    slice_variant_to_window, write_score_csv_row,
+    SubstitutionEngine, SubstitutionVariantScore, score_indel_sequences, slice_variant_to_window,
+    write_score_csv_row,
 };
 
 use crate::p3d_join::P3dJoinIndex;
@@ -46,21 +46,18 @@ use crate::reader::epistasis_pool::{
     build_subfamily_weighted_cluster_epistasis_table, excised_domain_host_bounds,
     stage_pooled_sequence_msa_with_env_vaults,
 };
-use crate::reader::p3d_backbone::{
-    BackboneResolvePolicy, BackboneSliceInput, resolve_p3d_backbone_with_policy,
-    slice_quality_and_gap_runs,
-};
+use crate::reader::p3d_backbone::{BackboneResolvePolicy, resolve_p3d_backbone_with_policy};
 use crate::reader::structural_msa_aug::{
     Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig, StructuralMsaAugInput,
 };
 use crate::reader::{
-    HoistedTableBuildSpec, HomologSearchParams, VaultConservationExt, VaultEpistasisExt,
-    VaultSearchExt,
+    CladeConservationProfile, HoistedTableBuildSpec, HomologSearchParams, PooledEpistasisResult,
+    VaultConservationExt, VaultEpistasisExt, VaultSearchExt,
 };
-use crate::service::{MappedPvvepModel, MpnnModelSet, MpnnRuntimeStatus};
+use crate::service::{
+    FitnessMpnnRoutingWeights, MappedPvvepModel, MpnnModelSet, MpnnRuntimeStatus,
+};
 use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
-#[cfg(test)]
-use pvault_3d::nerf::PolymerGapRun;
 use pvault_core::epistasis::{
     ApcMiInitMode, GemmeDistanceScope, HoistedClusterEpistasisTable, MAX_CONSTRUCT_SEQ_LEN,
     MAX_GEMME_STREAMING_ROWS, MpnnEnsembleScale, MpnnScaleInput, PottsColumnScope,
@@ -394,24 +391,75 @@ pub fn search_curated_pfam_domain_cluster(
         .map(|h| h.cluster_id)
 }
 
-fn select_primary_vault_cluster<'a>(
-    vaults: &'a DmsVaultBundle,
+/// Borrowed vault readers supplying the canonical multi-stage epistasis waterfall
+/// (`primary -> fallback -> env -> pfam`). Zero `Arc` cloning across both `DmsVaultBundle` and
+/// external oracle evaluators.
+#[derive(Copy, Clone)]
+pub struct VaultEpistasisSources<'a> {
+    pub primary: Option<(&'static str, &'a VaultReader<LocalMmapStorage>)>,
+    pub fallback: Option<(&'static str, &'a VaultReader<LocalMmapStorage>)>,
+    pub pfam: Option<&'a VaultReader<LocalMmapStorage>>,
+    pub env: Option<&'a VaultReader<LocalMmapStorage>>,
+}
+
+impl<'a> VaultEpistasisSources<'a> {
+    #[inline]
+    #[must_use]
+    pub(super) fn from_bundle(vaults: &'a DmsVaultBundle) -> Self {
+        Self {
+            primary: vaults.primary_vault.as_deref().map(|v| ("primary", v)),
+            fallback: vaults.fallback_vault.as_deref().map(|v| ("fallback", v)),
+            pfam: vaults.pfam_vault.as_deref(),
+            env: vaults.env_vault.as_deref(),
+        }
+    }
+}
+
+/// Selected primary vault reader and best homologous cluster for an input sequence.
+#[derive(Copy, Clone)]
+pub struct SelectedVaultCluster<'a> {
+    pub vault_name: &'static str,
+    pub vault: &'a VaultReader<LocalMmapStorage>,
+    pub cluster_id: ClusterId,
+}
+
+/// Hoisted MSA epistasis table with pooling and `pfam_a` fallback provenance.
+pub struct ResolvedVaultEpistasis {
+    pub vault_name: &'static str,
+    pub cluster_seqs: u32,
+    pub primary_neff: f32,
+    pub effective_neff: f32,
+    pub pooled_clusters: usize,
+    pub table: HoistedClusterEpistasisTable,
+}
+
+/// Resolution policy controlling optional `pfam_a` fallback and `RM-161` 3Di augmentation.
+#[derive(Copy, Clone)]
+pub struct VaultEpistasisResolvePolicy<'a> {
+    pub allow_pfam_fallback: bool,
+    pub struct_aug: Option<&'a StructuralMsaAugInput<'a, LocalP3dMmapStorage>>,
+}
+
+/// Selects the highest-scoring homologous cluster across `sources.{primary, fallback}`, skipping
+/// premature `primary -> fallback` drop on short excised domains (`<= 128 aa`) when native `2*L`
+/// bounds omit multi-domain hosts (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+#[must_use]
+pub fn select_primary_vault_cluster<'a>(
+    sources: VaultEpistasisSources<'a>,
     wt: &[Residue],
-    is_excised_query: bool,
-) -> Option<(&'a VaultReader<LocalMmapStorage>, ClusterId)> {
-    for (idx, vault_opt) in [
-        vaults.primary_vault.as_deref(),
-        vaults.fallback_vault.as_deref(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let Some(vault) = vault_opt else {
+) -> Option<SelectedVaultCluster<'a>> {
+    let is_excised_query = excised_domain_host_bounds(wt.len()).is_some();
+    for (idx, named_opt) in [sources.primary, sources.fallback].into_iter().enumerate() {
+        let Some((vault_name, vault)) = named_opt else {
             continue;
         };
         let hits = vault.search_homologous_clusters(wt, 30, None);
         if let Some(best) = hits.into_iter().max_by_key(|h| h.alignment_score) {
-            return Some((vault, best.cluster_id));
+            return Some(SelectedVaultCluster {
+                vault_name,
+                vault,
+                cluster_id: best.cluster_id,
+            });
         }
         // On short excised domains (`<= 128 aa`), do not prematurely fall back from primary
         // `uniref30` to tiny `sprot2503` when default `2*L` bounds skip multi-domain hosts.
@@ -426,7 +474,7 @@ fn select_primary_vault_cluster<'a>(
 pub fn build_unpooled_skip_potts_table(
     vault: &VaultReader<LocalMmapStorage>,
     cid: ClusterId,
-    primary_clade: &crate::reader::CladeConservationProfile,
+    primary_clade: &CladeConservationProfile,
 ) -> Option<HoistedClusterEpistasisTable> {
     vault
         .build_hoisted_epistasis_table_with_potts_policy(
@@ -464,16 +512,48 @@ fn build_structural_aug_input<'a>(
     }
 }
 
-fn try_pfam_fallback_table(
-    vaults: &DmsVaultBundle,
+fn pooled_to_resolved_epistasis(
+    vault_name: &'static str,
+    primary_neff: f32,
+    pooled: PooledEpistasisResult,
+) -> ResolvedVaultEpistasis {
+    ResolvedVaultEpistasis {
+        vault_name,
+        cluster_seqs: u32::try_from(pooled.pooled_raw_seqs).unwrap_or(u32::MAX),
+        primary_neff,
+        effective_neff: pooled.clade_profile.neff,
+        pooled_clusters: pooled.pooled_cluster_count,
+        table: pooled.hoisted,
+    }
+}
+
+fn unpooled_vault_epistasis(
+    selected: SelectedVaultCluster<'_>,
+    primary_clade: &CladeConservationProfile,
+) -> Option<ResolvedVaultEpistasis> {
+    let table =
+        build_unpooled_skip_potts_table(selected.vault, selected.cluster_id, primary_clade)?;
+    Some(ResolvedVaultEpistasis {
+        vault_name: selected.vault_name,
+        cluster_seqs: primary_clade.total_cluster_seqs,
+        primary_neff: primary_clade.neff,
+        effective_neff: primary_clade.neff,
+        pooled_clusters: 1,
+        table,
+    })
+}
+
+fn try_pfam_fallback_epistasis(
+    pfam_opt: Option<&VaultReader<LocalMmapStorage>>,
     wt: &[Residue],
+    primary_neff: f32,
     curated_pfam_cid: Option<ClusterId>,
     current_neff: f32,
-) -> Option<(f32, HoistedClusterEpistasisTable)> {
+) -> Option<ResolvedVaultEpistasis> {
     if current_neff >= POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR {
         return None;
     }
-    let pfam = vaults.pfam_vault.as_deref()?;
+    let pfam = pfam_opt?;
     let best_pfam_cid = curated_pfam_cid.or_else(|| search_best_pfam_fallback_cluster(pfam, wt))?;
     let pfam_res = build_subfamily_weighted_cluster_epistasis_table(
         pfam,
@@ -485,107 +565,104 @@ fn try_pfam_fallback_table(
         },
     )
     .ok()??;
-    (pfam_res.clade_profile.neff > current_neff)
-        .then_some((pfam_res.clade_profile.neff, pfam_res.hoisted))
+    (pfam_res.clade_profile.neff > current_neff).then_some(ResolvedVaultEpistasis {
+        vault_name: "pfam_a_fallback",
+        cluster_seqs: pfam_res.clade_profile.total_cluster_seqs,
+        primary_neff,
+        effective_neff: pfam_res.clade_profile.neff,
+        pooled_clusters: pfam_res.pooled_cluster_count,
+        table: pfam_res.hoisted,
+    })
 }
 
-fn stage_unmatched_vault_sequence_pool<'a>(
-    vaults: &DmsVaultBundle,
+fn stage_unmatched_sources_sequence_pool<'a>(
+    sources: VaultEpistasisSources<'a>,
     env_slice: &[&VaultReader<LocalMmapStorage>],
     wt: &'a [Residue],
     params: &'a PooledEpistasisParams<'a>,
-) -> Option<StagedSequencePool<'a>> {
-    let mut empty_fallback: Option<StagedSequencePool<'a>> = None;
-    for vault in [
-        vaults.primary_vault.as_deref(),
-        vaults.fallback_vault.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+) -> Option<(&'static str, StagedSequencePool<'a>)> {
+    let mut empty_fallback: Option<(&'static str, StagedSequencePool<'a>)> = None;
+    for (vault_name, vault) in [sources.primary, sources.fallback].into_iter().flatten() {
         if let Some(staged) =
             stage_pooled_sequence_msa_with_env_vaults(vault, env_slice, wt, params)
         {
             if staged.pooled_cluster_count() > 0 {
-                return Some(staged);
+                return Some((vault_name, staged));
             }
             if empty_fallback.is_none() {
-                empty_fallback = Some(staged);
+                empty_fallback = Some((vault_name, staged));
             }
         }
     }
     empty_fallback
 }
 
-fn stage_vault_sequence_pool<'a>(
-    vaults: &'a DmsVaultBundle,
+pub(super) fn stage_vault_sequence_pool<'a>(
+    sources: VaultEpistasisSources<'a>,
     env_slice: &[&VaultReader<LocalMmapStorage>],
     wt: &'a [Residue],
-    selected: Option<(&'a VaultReader<LocalMmapStorage>, ClusterId)>,
-    has_primary_clade: bool,
+    selected: Option<SelectedVaultCluster<'a>>,
     params: &'a PooledEpistasisParams<'a>,
-) -> Option<StagedSequencePool<'a>> {
-    match (selected, has_primary_clade) {
-        (Some((vault, _)), true) => {
-            stage_pooled_sequence_msa_with_env_vaults(vault, env_slice, wt, params)
-        }
-        _ => stage_unmatched_vault_sequence_pool(vaults, env_slice, wt, params),
+) -> Option<(&'static str, StagedSequencePool<'a>)> {
+    match selected {
+        Some(sel) => stage_pooled_sequence_msa_with_env_vaults(sel.vault, env_slice, wt, params)
+            .map(|staged| (sel.vault_name, staged)),
+        None => stage_unmatched_sources_sequence_pool(sources, env_slice, wt, params),
     }
 }
 
-fn finalize_vault_epistasis_candidates(
-    staged: Option<StagedSequencePool<'_>>,
-    pfam_winner: Option<HoistedClusterEpistasisTable>,
+fn finalize_vault_epistasis_waterfall(
+    staged: Option<(&'static str, StagedSequencePool<'_>)>,
+    pfam_winner: Option<ResolvedVaultEpistasis>,
     seq_neff: f32,
-    selected: Option<(&VaultReader<LocalMmapStorage>, ClusterId)>,
-    primary_clade: Option<&crate::reader::CladeConservationProfile>,
+    primary: Option<(SelectedVaultCluster<'_>, &CladeConservationProfile)>,
     struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
-) -> Option<HoistedClusterEpistasisTable> {
+) -> Option<ResolvedVaultEpistasis> {
     if pfam_winner.is_some() && seq_neff >= POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
         return pfam_winner;
     }
-    let finalized = staged.and_then(|s| s.finalize_with_optional_3di(struct_aug).ok().flatten());
-    if let Some(pfam_table) = pfam_winner {
+    let finalized = staged.and_then(|(vname, s)| {
+        s.finalize_with_optional_3di(struct_aug)
+            .ok()
+            .flatten()
+            .map(|pooled| (vname, pooled))
+    });
+    let primary_neff = primary.map_or(0.0, |(_, c)| c.neff);
+    if let Some(pfam_bundle) = pfam_winner {
         return match finalized {
-            Some(res) if res.clade_profile.neff > seq_neff => Some(res.hoisted),
-            _ => Some(pfam_table),
+            Some((vname, pooled)) if pooled.clade_profile.neff > pfam_bundle.effective_neff => {
+                Some(pooled_to_resolved_epistasis(vname, primary_neff, pooled))
+            }
+            _ => Some(pfam_bundle),
         };
     }
-    let primary_neff = primary_clade.map_or(0.0, |c| c.neff);
-    if let Some(res) = finalized
-        && (primary_clade.is_none() || res.clade_profile.neff > primary_neff)
+    if let Some((vname, pooled)) = finalized
+        && (primary.is_none() || pooled.clade_profile.neff > primary_neff)
     {
-        return Some(res.hoisted);
+        return Some(pooled_to_resolved_epistasis(vname, primary_neff, pooled));
     }
-    match (selected, primary_clade) {
-        (Some((vault, cid)), Some(clade)) => build_unpooled_skip_potts_table(vault, cid, clade),
-        _ => None,
-    }
+    primary.and_then(|(sel, clade)| unpooled_vault_epistasis(sel, clade))
 }
 
-fn resolve_vault_epistasis_table(
-    vaults: &DmsVaultBundle,
+fn resolve_vault_epistasis_waterfall(
+    sources: VaultEpistasisSources<'_>,
     wt: &[Residue],
-    struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
-) -> Option<HoistedClusterEpistasisTable> {
-    if wt.is_empty() || wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN {
-        return None;
-    }
-    let is_excised_query = excised_domain_host_bounds(wt.len()).is_some();
-    let selected = select_primary_vault_cluster(vaults, wt, is_excised_query);
+    primary: Option<(SelectedVaultCluster<'_>, &CladeConservationProfile)>,
+    policy: VaultEpistasisResolvePolicy<'_>,
+) -> Option<ResolvedVaultEpistasis> {
     let env_arr: [&VaultReader<LocalMmapStorage>; 1];
-    let env_slice: &[&VaultReader<LocalMmapStorage>] = match vaults.env_vault.as_deref() {
+    let env_slice: &[&VaultReader<LocalMmapStorage>] = match sources.env {
         Some(env) => {
             env_arr = [env];
             &env_arr
         }
         None => &[],
     };
-    let curated_pfam_cid = is_excised_query
+    let curated_pfam_cid = policy
+        .allow_pfam_fallback
         .then(|| {
-            vaults
-                .pfam_vault
-                .as_deref()
+            sources
+                .pfam
                 .and_then(|pfam| search_curated_pfam_domain_cluster(pfam, wt))
         })
         .flatten();
@@ -594,20 +671,10 @@ fn resolve_vault_epistasis_table(
     } else {
         ExcisedHostSearchPolicy::ExpandIfShallow
     };
-
-    let primary_clade =
-        selected.and_then(|(vault, cid)| vault.compute_filtered_column_profile(cid, None).ok());
-    if let (Some((vault, cid)), Some(clade)) = (selected, primary_clade.as_ref())
-        && clade.neff >= POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD
-    {
-        return build_unpooled_skip_potts_table(vault, cid, clade);
-    }
-
-    let primary_neff = primary_clade.as_ref().map_or(0.0, |c| c.neff);
+    let selected = primary.map(|(s, _)| s);
+    let primary_neff = primary.map_or(0.0, |(_, c)| c.neff);
     let base_params = PooledEpistasisParams {
-        primary_cluster_id: primary_clade
-            .as_ref()
-            .and_then(|_| selected.map(|(_, cid)| cid)),
+        primary_cluster_id: selected.map(|s| s.cluster_id),
         potts_policy: PottsSolvePolicy::Skip,
         excised_host_policy,
         ..PooledEpistasisParams::default()
@@ -619,53 +686,91 @@ fn resolve_vault_epistasis_table(
         ..PooledEpistasisParams::default()
     };
 
-    let mut staged = stage_vault_sequence_pool(
-        vaults,
-        env_slice,
-        wt,
-        selected,
-        primary_clade.is_some(),
-        &base_params,
-    );
+    let mut staged = stage_vault_sequence_pool(sources, env_slice, wt, selected, &base_params);
 
     // Strict sequence-before-structure ordering (`INV-3DI-STRUCTURAL-MSA-AUG-1`):
     // exhaust `pfam_a` and conditional excised-host expansion BEFORE invoking `RM-161` 3Di.
     let mut seq_neff = staged
         .as_ref()
-        .map_or(primary_neff, |s| s.seq_neff().max(primary_neff));
-    let mut pfam_winner: Option<HoistedClusterEpistasisTable> = None;
-    if let Some((pfam_neff, pfam_table)) =
-        try_pfam_fallback_table(vaults, wt, curated_pfam_cid, seq_neff)
-    {
-        seq_neff = pfam_neff;
-        pfam_winner = Some(pfam_table);
+        .map_or(primary_neff, |(_, s)| s.seq_neff().max(primary_neff));
+    let mut pfam_winner = policy
+        .allow_pfam_fallback
+        .then(|| {
+            try_pfam_fallback_epistasis(sources.pfam, wt, primary_neff, curated_pfam_cid, seq_neff)
+        })
+        .flatten();
+    if let Some(ref b) = pfam_winner {
+        seq_neff = b.effective_neff;
     }
 
     if curated_pfam_cid.is_some()
         && seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
-        && let Some(staged_exp) = stage_vault_sequence_pool(
-            vaults,
-            env_slice,
-            wt,
-            selected,
-            primary_clade.is_some(),
-            &exp_params,
-        )
+        && let Some((vname, staged_exp)) =
+            stage_vault_sequence_pool(sources, env_slice, wt, selected, &exp_params)
         && staged_exp.seq_neff() > seq_neff
     {
         seq_neff = staged_exp.seq_neff();
         pfam_winner = None;
-        staged = Some(staged_exp);
+        staged = Some((vname, staged_exp));
     }
 
-    finalize_vault_epistasis_candidates(
-        staged,
-        pfam_winner,
-        seq_neff,
-        selected,
-        primary_clade.as_ref(),
-        struct_aug,
+    finalize_vault_epistasis_waterfall(staged, pfam_winner, seq_neff, primary, policy.struct_aug)
+}
+
+/// Builds the hoisted MSA epistasis table for an explicitly selected primary cluster, applying
+/// multi-cluster pooling (`primary_neff < 30.0`), optional `pfam_a` fallback (`< 15.0`),
+/// conditional Pass-1b excised-host expansion, and conditional `RM-161` `State3Di` structural-MSA
+/// augmentation (`< 30.0`) (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`, `INV-3DI-STRUCTURAL-MSA-AUG-1`).
+#[must_use]
+pub fn resolve_vault_epistasis_for_cluster(
+    sources: VaultEpistasisSources<'_>,
+    wt: &[Residue],
+    selected: SelectedVaultCluster<'_>,
+    policy: VaultEpistasisResolvePolicy<'_>,
+) -> Option<ResolvedVaultEpistasis> {
+    let primary_clade = selected
+        .vault
+        .compute_filtered_column_profile(selected.cluster_id, None)
+        .ok()?;
+    if primary_clade.neff >= POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
+        return unpooled_vault_epistasis(selected, &primary_clade);
+    }
+    resolve_vault_epistasis_waterfall(sources, wt, Some((selected, &primary_clade)), policy)
+}
+
+/// Canonical sequence-to-epistasis SSOT entry point shared across `dms_scoring` and scientific
+/// oracles: selects the primary cluster (if matched) or routes unmatched short excised domains /
+/// zero-sequence orphans through Pass-1b excised-domain containment, `pfam_a` fallback, and
+/// conditional `RM-161` `State3Di` augmentation.
+#[must_use]
+pub fn resolve_vault_epistasis(
+    sources: VaultEpistasisSources<'_>,
+    wt: &[Residue],
+    policy: VaultEpistasisResolvePolicy<'_>,
+) -> Option<ResolvedVaultEpistasis> {
+    if wt.is_empty() || wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN {
+        return None;
+    }
+    if let Some(selected) = select_primary_vault_cluster(sources, wt) {
+        return resolve_vault_epistasis_for_cluster(sources, wt, selected, policy);
+    }
+    resolve_vault_epistasis_waterfall(sources, wt, None, policy)
+}
+
+fn resolve_vault_epistasis_table(
+    vaults: &DmsVaultBundle,
+    wt: &[Residue],
+    struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
+) -> Option<HoistedClusterEpistasisTable> {
+    resolve_vault_epistasis(
+        VaultEpistasisSources::from_bundle(vaults),
+        wt,
+        VaultEpistasisResolvePolicy {
+            allow_pfam_fallback: true,
+            struct_aug,
+        },
     )
+    .map(|r| r.table)
 }
 
 fn resolve_standalone_msa_table(
@@ -756,45 +861,6 @@ fn resolve_standalone_msa_table(
     (res.pooled_raw_seqs >= 2).then_some(res.hoisted)
 }
 
-/// Slices a reconstructed [`ResolvedBackbone`] to the half-open residue interval `[s0..e0)`,
-/// preserving canonical Solution NMR empty-`quality_q` elision, failing closed on malformed
-/// non-empty `quality_q` tracks or unannotated predicted chains, and rebasing strictly interior
-/// post-break [`pvault_3d::nerf::PolymerGapRun::atom_idx`] indices (`s0 < atom_idx < e0` -> `atom_idx - s0`)
-/// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
-#[must_use]
-pub fn slice_resolved_backbone_span(
-    bb: &ResolvedBackbone,
-    s0: usize,
-    e0: usize,
-    max_residues: usize,
-) -> Option<ResolvedBackbone> {
-    let n = bb.residues.len();
-    let (quality_q, gap_runs) = slice_quality_and_gap_runs(&BackboneSliceInput {
-        residue_len: n,
-        atoms_len: bb.atoms0.len(),
-        is_experimental: bb.is_experimental,
-        quality_q: &bb.quality_q,
-        gap_runs: &bb.gap_runs,
-        start0: s0,
-        end0: e0,
-        max_residues,
-    })?;
-    let oligomer_interface_mask = bb
-        .oligomer_interface_mask
-        .as_deref()
-        .filter(|mask| mask.len() == n)
-        .map(|mask| mask[s0..e0].to_vec());
-    Some(ResolvedBackbone {
-        residues: bb.residues[s0..e0].to_vec(),
-        atoms0: bb.atoms0[s0..e0].to_vec(),
-        gap_runs,
-        is_experimental: bb.is_experimental,
-        quality_q,
-        oligomer_interface_mask,
-        oligomer_partner_context: None,
-    })
-}
-
 /// Resolves the best `.p3d` backbone chain (`<= max_residues`) for `wt`, falling back on short
 /// excised domains (`wt.len() <= POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN`) to multi-domain host
 /// containment search (`cov_query >= 75%`, `pct_id_aligned >= 50%`) and exact sub-domain span
@@ -818,6 +884,33 @@ pub fn resolve_p3d_backbone_with_excised_slicing(
     ))
 }
 
+/// Loads the first matching standalone `.pdb`/`.cif` backbone (`<= max_residues`) for a manifest
+/// entry from `cfg.pdb_dir` (`pdb_file` -> `<uniprot_id>.pdb` -> `<dms_id>.pdb`).
+#[must_use]
+fn load_manifest_standalone_pdb_backbone(
+    cfg: &DmsScoreConfig,
+    entry: &ManifestEntry,
+    max_residues: usize,
+) -> Option<ResolvedBackbone> {
+    let pdb_dir = cfg.pdb_dir.as_deref()?;
+    let uniprot_pdb = entry.uniprot_id.as_ref().map(|u| format!("{u}.pdb"));
+    let dms_pdb = format!("{}.pdb", entry.dms_id);
+    let candidate_names: [Option<&str>; 3] = [
+        entry.pdb_file.as_deref(),
+        uniprot_pdb.as_deref(),
+        Some(dms_pdb.as_str()),
+    ];
+    for name in candidate_names.into_iter().flatten() {
+        if let Some(pdb_path) = resolve_existing_file(pdb_dir, name)
+            && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source)
+            && bb.residues.len() <= max_residues
+        {
+            return Some(bb);
+        }
+    }
+    None
+}
+
 fn resolve_assay_backbone(
     cfg: &DmsScoreConfig,
     vaults: &DmsVaultBundle,
@@ -827,21 +920,7 @@ fn resolve_assay_backbone(
 ) -> Option<(ResolvedBackbone, bool)> {
     match cfg.mode {
         DmsScoringMode::Standalone => {
-            let pdb_dir = cfg.pdb_dir.as_deref()?;
-            let candidate_names: [Option<String>; 3] = [
-                entry.pdb_file.clone(),
-                entry.uniprot_id.as_ref().map(|u| format!("{u}.pdb")),
-                Some(format!("{}.pdb", entry.dms_id)),
-            ];
-            for name in candidate_names.into_iter().flatten() {
-                if let Some(pdb_path) = resolve_existing_file(pdb_dir, &name)
-                    && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source)
-                    && bb.residues.len() <= max_residues
-                {
-                    return Some((bb, true));
-                }
-            }
-            None
+            load_manifest_standalone_pdb_backbone(cfg, entry, max_residues).map(|bb| (bb, true))
         }
         DmsScoringMode::Vault => {
             let p3d = vaults.p3d.as_deref()?;
@@ -963,17 +1042,17 @@ fn score_substitution_assay(
         .as_ref()
         .map(|ctx| (0..wt.len()).map(|p| ctx.construct_pos_to_col(p)).collect());
 
-    let mpnn_weights = vaults
+    let mpnn_routing = vaults
         .mpnn_models
         .as_deref()
-        .and_then(MpnnModelSet::protein_mpnn);
+        .map(FitnessMpnnRoutingWeights::from_model_set);
     let mpnn_ctx_opt = backbone_opt.as_ref().and_then(|(bb, is_standalone_pdb)| {
-        let weights = mpnn_weights?;
+        let routing = mpnn_routing?;
         if bb.residues.len() > MAX_MPNN_RESIDUES {
             return None;
         }
         let msa_patch = table_opt.as_ref().zip(wt_to_col_opt.as_deref());
-        compute_wt_mpnn_context_from_backbone(bb, weights, &wt, msa_patch, *is_standalone_pdb)
+        compute_wt_mpnn_context_from_backbone(bb, routing, &wt, msa_patch, *is_standalone_pdb)
     });
 
     let mpnn_scale_opt = match (
@@ -1072,43 +1151,6 @@ fn read_indel_variant_sequences(
     Ok(seqs)
 }
 
-/// Partitions variants of a giant protein (`wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN`) into
-/// `<= POOLED_EPISTASIS_MAX_QUERY_LEN` windows centered on their edit positions.
-fn build_giant_protein_windows(
-    wt_str: &str,
-    mut_seqs: &[String],
-) -> Vec<((usize, usize), Vec<usize>)> {
-    let wt_len = wt_str.len();
-    let max_win = POOLED_EPISTASIS_MAX_QUERY_LEN;
-    let half = max_win / 2;
-    let mut windows: Vec<((usize, usize), Vec<usize>)> = Vec::new();
-    for (idx, seq) in mut_seqs.iter().enumerate() {
-        let (es, ee) = find_indel_edit_span(wt_str, seq);
-        let pad = 64usize;
-        let need_s = es.saturating_sub(pad);
-        let need_e = (ee + pad).min(wt_len);
-        if let Some((_, members)) = windows
-            .iter_mut()
-            .find(|((ws, we), _)| *ws <= need_s && need_e <= *we)
-        {
-            members.push(idx);
-            continue;
-        }
-        let center = usize::midpoint(es, ee);
-        let mut ws = center.saturating_sub(half);
-        let mut we = (ws + max_win).min(wt_len);
-        if we - ws < max_win && wt_len >= max_win {
-            ws = we - max_win;
-        }
-        we = we.max(need_e).min(wt_len);
-        if we - ws > max_win {
-            ws = we - max_win;
-        }
-        windows.push(((ws, we), vec![idx]));
-    }
-    windows
-}
-
 #[expect(
     clippy::cast_precision_loss,
     reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
@@ -1124,7 +1166,8 @@ fn score_giant_indel_assay(
     let mut any_msa = false;
     let mut max_neff = 0.0f32;
 
-    let windows = build_giant_protein_windows(&entry.target_seq, mut_seqs);
+    let windows =
+        build_giant_indel_windows(&entry.target_seq, mut_seqs, POOLED_EPISTASIS_MAX_QUERY_LEN);
     for ((ws, we), member_indices) in windows {
         let win_wt = &wt[ws..we];
         let table_opt = match cfg.mode {
@@ -1144,7 +1187,7 @@ fn score_giant_indel_assay(
         for &orig_i in &member_indices {
             if let Some(sub) = slice_variant_to_window(&entry.target_seq, &mut_seqs[orig_i], ws, we)
             {
-                sliced_seqs.push(sub);
+                sliced_seqs.push(sub.to_owned());
                 sliced_orig.push(orig_i);
             }
         }
@@ -1206,9 +1249,7 @@ fn score_indel_assay(
             let mpnn_routing = vaults
                 .mpnn_models
                 .as_deref()
-                .and_then(MpnnModelSet::protein_mpnn)
-                .map(Arc::as_ref)
-                .map(crate::service::FitnessMpnnRoutingWeights::from_protein_handle);
+                .map(FitnessMpnnRoutingWeights::from_model_set);
             let indel_3d = backbone_opt.as_ref().and_then(|(bb, is_standalone)| {
                 let policy = if *is_standalone {
                     IndelBackboneCoveragePolicy::DomainSubstructureMin10
@@ -1268,27 +1309,19 @@ fn dispatch_assay_scoring(
             force_msa_only,
             indel_mode,
         } => {
+            let dispatch = vep::VepAssayDispatch {
+                cfg,
+                vaults,
+                model,
+                modality: vep::VepModalityPolicy::from_force_msa_only(*force_msa_only),
+                entry,
+                in_csv,
+                out_csv,
+            };
             if cfg.track.is_indel() {
-                vep::score_indel_assay_vep(
-                    cfg,
-                    vaults,
-                    model,
-                    *force_msa_only,
-                    *indel_mode,
-                    entry,
-                    in_csv,
-                    out_csv,
-                )
+                vep::score_indel_assay_vep(dispatch, *indel_mode)
             } else {
-                vep::score_substitution_assay_vep(
-                    cfg,
-                    vaults,
-                    model,
-                    *force_msa_only,
-                    entry,
-                    in_csv,
-                    out_csv,
-                )
+                vep::score_substitution_assay_vep(dispatch)
             }
         }
     }
@@ -1512,7 +1545,7 @@ mod tests {
     fn find_indel_edit_span_and_window_slice_roundtrip() {
         let wt = "MAAAAAAAAAACDEFGHIKLMNNNNNNNNNN";
         let mut_del = "MAAAAAAAAAACDFGHIKLMNNNNNNNNNN";
-        let (es, ee) = find_indel_edit_span(wt, mut_del);
+        let (es, ee) = scorers::find_indel_edit_span(wt, mut_del);
         assert_eq!((es, ee), (13, 14));
         let sub = slice_variant_to_window(wt, mut_del, 5, 25).expect("window slice");
         assert_eq!(sub, "AAAAAACDFGHIKLMNNNN");
@@ -1646,105 +1679,6 @@ mod tests {
         assert_eq!(parse_optional_usize_field(Some("421.0")), Some(421));
         assert_eq!(parse_optional_usize_field(Some("281")), Some(281));
         assert_eq!(parse_optional_usize_field(Some("")), None);
-    }
-
-    #[test]
-    fn slice_resolved_backbone_span_enforces_nmr_quality_and_post_break_gap_runs() {
-        let n = 40usize;
-        let base_atoms = vec![
-            pvault_3d::nerf::BackboneResidueAtoms {
-                n: [0.0, 0.0, 0.0],
-                ca: [1.5, 0.0, 0.0],
-                c: [2.5, 1.0, 0.0],
-                o: [2.5, 2.2, 0.0],
-                cb: [1.5, -1.0, 0.0],
-            };
-            n
-        ];
-        let residues = vec![Residue::A; n];
-        // Post-break atom_idx values:
-        // - 10 == s0 -> boundary break BEFORE slice, MUST be dropped (would rebase to invalid 0)
-        // - 15 in (10, 30) -> interior break, MUST be retained and rebased to 5
-        // - 29 == e0 - 1 -> interior break before last residue, MUST be retained and rebased to 19
-        // - 30 == e0 -> break AFTER slice, MUST be dropped
-        let gap_runs = vec![
-            PolymerGapRun {
-                atom_idx: 10,
-                missing_residues: 2,
-            },
-            PolymerGapRun {
-                atom_idx: 15,
-                missing_residues: 3,
-            },
-            PolymerGapRun {
-                atom_idx: 29,
-                missing_residues: 1,
-            },
-            PolymerGapRun {
-                atom_idx: 30,
-                missing_residues: 4,
-            },
-        ];
-
-        // 1. Canonical Solution NMR elision (is_experimental=true, quality_q empty) preserved.
-        let nmr_bb = ResolvedBackbone {
-            residues: residues.clone(),
-            atoms0: base_atoms.clone(),
-            gap_runs: gap_runs.clone(),
-            is_experimental: true,
-            quality_q: Vec::new(),
-            oligomer_interface_mask: Some((0..n).map(|i| i % 2 == 0).collect()),
-            oligomer_partner_context: None,
-        };
-        let sliced = slice_resolved_backbone_span(&nmr_bb, 10, 30, 64).expect("NMR slice succeeds");
-        assert_eq!(sliced.residues.len(), 20);
-        assert_eq!(sliced.atoms0.len(), 20);
-        assert!(sliced.quality_q.is_empty());
-        assert_eq!(
-            sliced.oligomer_interface_mask.as_deref().map(<[bool]>::len),
-            Some(20)
-        );
-        assert_eq!(
-            sliced.gap_runs,
-            vec![
-                PolymerGapRun {
-                    atom_idx: 5,
-                    missing_residues: 3,
-                },
-                PolymerGapRun {
-                    atom_idx: 19,
-                    missing_residues: 1,
-                },
-            ]
-        );
-
-        // 2. Non-empty quality_q sliced cleanly when len == n.
-        let pred_bb = ResolvedBackbone {
-            residues: residues.clone(),
-            atoms0: base_atoms.clone(),
-            gap_runs: Vec::new(),
-            is_experimental: false,
-            quality_q: (0..n).map(|i| u8::try_from(50 + i).unwrap_or(99)).collect(),
-            oligomer_interface_mask: None,
-            oligomer_partner_context: None,
-        };
-        let sliced_pred =
-            slice_resolved_backbone_span(&pred_bb, 10, 30, 64).expect("predicted slice");
-        assert_eq!(sliced_pred.quality_q.len(), 20);
-        assert_eq!(sliced_pred.quality_q[0], 60);
-        assert_eq!(sliced_pred.quality_q[19], 79);
-
-        // 3. Malformed non-empty quality_q (0 < len != n) MUST fail closed (never degrade to NMR).
-        let malformed_bb = ResolvedBackbone {
-            residues,
-            atoms0: base_atoms,
-            gap_runs: Vec::new(),
-            is_experimental: true,
-            quality_q: vec![80; 12],
-            oligomer_interface_mask: None,
-            oligomer_partner_context: None,
-        };
-        assert!(slice_resolved_backbone_span(&malformed_bb, 10, 30, 64).is_none());
     }
 
     fn write_minimal_dms_msa_fixture(root: &Path) -> (PathBuf, PathBuf, &'static str) {

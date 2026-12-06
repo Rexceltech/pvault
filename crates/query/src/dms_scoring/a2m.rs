@@ -98,13 +98,7 @@ fn fnv1a_64_row(row: &[u8], ins: &[A2mInsertionEvent], ordinal: u64) -> u64 {
     // Mix record ordinal so exact duplicate homologs hash independently and preserve true
     // empirical cluster weights in uniform reservoir sampling.
     hash.update_u64_le(ordinal);
-    let mut h = hash.finish();
-    // Final Murmur3/SplitMix avalanche mix for uniform top bits.
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
+    pvault_core::hash::splitmix64(hash.finish())
 }
 
 /// Decodes a fixed-width `.a2m` / aligned FASTA record (where `A-Z` and `a-z` are both aligned

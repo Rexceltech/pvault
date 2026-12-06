@@ -260,14 +260,11 @@ fn validate_and_project_query_3d(
     if n_ev == 0 || ev.atoms0.len() != n_ev {
         return None;
     }
-    // Canonical `.p3d` quality invariant:
-    // - malformed non-empty quality track fails closed;
-    // - Solution NMR (`is_experimental && quality_q.is_empty()`) is accepted;
-    // - unannotated predicted (`!is_experimental && quality_q.is_empty()`) fails closed.
-    if !ev.quality_q.is_empty() && ev.quality_q.len() != n_ev {
-        return None;
-    }
-    if !ev.is_experimental && ev.quality_q.is_empty() {
+    if !crate::reader::p3d_backbone::is_valid_p3d_quality_track(
+        ev.is_experimental,
+        ev.quality_q.len(),
+        n_ev,
+    ) {
         return None;
     }
 

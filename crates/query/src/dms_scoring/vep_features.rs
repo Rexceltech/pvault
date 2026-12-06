@@ -10,10 +10,10 @@
 use super::a2m::{A2mColumnWindow, parse_a2m_file_with_summary};
 use super::backbone::{ResolvedBackbone, load_standalone_pdb_backbone};
 use super::{
-    DmsScoreConfig, DmsScoringMode, DmsVaultBundle, ManifestEntry, resolve_existing_file,
+    DmsScoreConfig, DmsScoringMode, DmsVaultBundle, ManifestEntry, VaultEpistasisSources,
+    load_manifest_standalone_pdb_backbone, resolve_existing_file,
     resolve_p3d_backbone_with_excised_slicing, search_best_pfam_fallback_cluster,
-    search_curated_pfam_domain_cluster, select_primary_vault_cluster, slice_resolved_backbone_span,
-    stage_vault_sequence_pool,
+    search_curated_pfam_domain_cluster, select_primary_vault_cluster, stage_vault_sequence_pool,
 };
 use crate::reader::conservation::compute_ekeberg_weights_and_neff;
 use crate::reader::epistasis_pool::{
@@ -68,9 +68,6 @@ pub const VEP_APC_MI_MAX_ACTIVE_COLS: usize = 384;
 
 /// Maximum outgoing APC-MI CSR edges retained per residue column (matches `PVVSHD01` `TOP_K_APCMI`).
 pub const VEP_TOP_K_APCMI: usize = 32;
-
-/// Primary-cluster `N_eff` threshold below which `Pfam-A` supplements primary MSA rows.
-pub const VEP_PFAM_FALLBACK_NEFF_THRESHOLD: f32 = 5.0;
 
 /// Explicit 2-variant policy controlling whether anchor row `0` participates in close-homolog
 /// `shell 0` (`identity > 0.70`) profile aggregation (`INV-V12-RUST-SHELL0-NO-ANCHOR-1`).
@@ -386,14 +383,12 @@ pub fn compute_row_identity_to_anchor(anchor_row: &[u8], row: &[u8]) -> f32 {
     }
 }
 
-/// Deterministic `SplitMix64` step used for order-invariant homolog permutation.
+/// Deterministic `SplitMix64` PRNG step (Weyl gamma + avalanche) used for order-invariant homolog
+/// permutation (`INV-VEP-TRAIN-INF-PARITY`).
 #[inline]
 #[must_use]
-pub const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
+const fn splitmix64_step(x: u64) -> u64 {
+    pvault_core::hash::splitmix64(x.wrapping_add(pvault_core::hash::SPLITMIX64_GAMMA))
 }
 
 /// Uniformly stride-samples up to `quota` member sequence IDs from `meta`, skipping `skip_seq_id`.
@@ -432,15 +427,17 @@ pub fn stride_sample_member_ids(
     out
 }
 
-/// Maps each centroid column index to its corresponding anchor column index (`u16::MAX` if unmapped).
+/// Maps each centroid column index to its corresponding 0-based anchor [`ConstructPos0`]
+/// (`None` if unmapped; `size_of::<Option<ConstructPos0>>() == 2`).
 #[must_use]
-pub fn build_centroid_to_anchor_map(anchor: &[Residue], centroid: &[Residue]) -> Vec<u16> {
-    let mut c_to_q = vec![u16::MAX; centroid.len()];
+pub fn build_centroid_to_anchor_map(
+    anchor: &[Residue],
+    centroid: &[Residue],
+) -> Vec<Option<ConstructPos0>> {
+    let mut c_to_q = vec![None; centroid.len()];
     if anchor == centroid {
         for (idx, slot) in c_to_q.iter_mut().enumerate() {
-            if let Ok(q) = u16::try_from(idx) {
-                *slot = q;
-            }
+            *slot = ConstructPos0::try_from_usize(idx);
         }
         return c_to_q;
     }
@@ -448,10 +445,9 @@ pub fn build_centroid_to_anchor_map(anchor: &[Residue], centroid: &[Residue]) ->
     for q_idx in 0..anchor.len() {
         if let Some(q0) = ConstructPos0::try_from_usize(q_idx)
             && let Some(c0) = proj.project_0based(q0)
-            && let Ok(q_u16) = u16::try_from(q_idx)
             && let Some(slot) = c_to_q.get_mut(usize::from(c0.get()))
         {
-            *slot = q_u16;
+            *slot = Some(q0);
         }
     }
     c_to_q
@@ -464,7 +460,7 @@ pub fn deterministic_homolog_permutation(n_rows: usize, seq_hash64: u64) -> Vec<
     let mut perm: Vec<usize> = (1..n_rows).collect();
     let mut rng = seq_hash64 ^ 0x517c_c1b7_2722_0a95;
     for i in (1..perm.len()).rev() {
-        rng = splitmix64(rng);
+        rng = splitmix64_step(rng);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "i + 1 <= MAX_VEP_POOL_ROWS = 512 fits in usize"
@@ -1048,63 +1044,20 @@ pub(super) fn resolve_vep_assay_backbone(
     }
     match cfg.mode {
         DmsScoringMode::Standalone => {
-            let pdb_dir = cfg.pdb_dir.as_deref()?;
-            let candidate_names: [Option<String>; 3] = [
-                entry.pdb_file.clone(),
-                entry.uniprot_id.as_ref().map(|u| format!("{u}.pdb")),
-                Some(format!("{}.pdb", entry.dms_id)),
-            ];
-            for name in candidate_names.into_iter().flatten() {
-                if let Some(pdb_path) = resolve_existing_file(pdb_dir, &name)
-                    && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source)
-                    && bb.residues.len() <= max_residues
-                {
-                    return Some(ResolvedVepBackbone {
-                        backbone: bb,
-                        p3d_chain_id: None,
-                        states_3di: None,
-                        resolution_hundredths: 0,
-                    });
+            load_manifest_standalone_pdb_backbone(cfg, entry, max_residues).map(|bb| {
+                ResolvedVepBackbone {
+                    backbone: bb,
+                    p3d_chain_id: None,
+                    states_3di: None,
+                    resolution_hundredths: 0,
                 }
-            }
-            None
+            })
         }
         DmsScoringMode::Vault => {
             let p3d = vaults.p3d.as_deref()?;
             resolve_p3d_vep_backbone(p3d, entry, wt, max_residues)
         }
     }
-}
-
-/// Slices a [`ResolvedVepBackbone`] onto giant-protein window `[ws..we)` (`<= max_residues`),
-/// aligning full-length backbones via `slice_resolved_backbone_span` when `bb.residues.len() == full_wt_len`.
-#[must_use]
-pub fn slice_vep_backbone_for_window(
-    resolved: &ResolvedVepBackbone,
-    full_wt_len: usize,
-    ws: usize,
-    we: usize,
-    max_residues: usize,
-) -> Option<ResolvedVepBackbone> {
-    let n = resolved.backbone.residues.len();
-    if n == full_wt_len {
-        let sliced = slice_resolved_backbone_span(&resolved.backbone, ws, we, max_residues)?;
-        let states_3di = resolved
-            .states_3di
-            .as_deref()
-            .filter(|s| s.len() == n)
-            .map(|s| s[ws..we].to_vec());
-        return Some(ResolvedVepBackbone {
-            backbone: sliced,
-            p3d_chain_id: resolved.p3d_chain_id,
-            states_3di,
-            resolution_hundredths: resolved.resolution_hundredths,
-        });
-    }
-    if n <= max_residues {
-        return Some(resolved.clone());
-    }
-    None
 }
 
 const GIANT_ALIGN_KMER_LEN: usize = 5;
@@ -1927,32 +1880,77 @@ pub(super) fn resolve_giant_vep_assay_3d(
     resolve_giant_vep_assay_3d_with_indel(cfg, vaults, entry, wt, force_msa_only, false)
 }
 
-fn summarize_full_tier_shells(
-    l_cols: usize,
-    msa: &[u8],
-    identities: &[f32],
-    weights: &[f32],
-    n_rows: usize,
+/// Borrowed single-tier aligned homolog pool shared identically between live `PVVEP01`
+/// inference (`dms_scoring::vep_features`) and `PVVSHD01` training shard extraction
+/// (`pvault-vep-train::phylo_msa`).
+#[derive(Copy, Clone)]
+pub struct TierPhyloSummaryInput<'a> {
+    pub anchor: &'a [Residue],
+    pub msa: &'a [u8],
+    pub ins: &'a [u8],
+    pub identities: &'a [f32],
+    pub weights: &'a [f32],
+    pub n_rows: usize,
+    pub effective_neff: f32,
+}
+
+/// Zero-allocation sink receiving populated phylogenetic shells from
+/// [`summarize_tier_phylo_shells_into`].
+pub trait TierPhyloShellSink {
+    /// Invoked once per populated shell (`shell_idx in 0..NUM_PHYLO_SHELLS`) with its IEEE-754
+    /// `f16` `log1p(shell_neff)` bits, returning a mutable slice of length `>= profile_bytes`
+    /// (`l_cols * NUM_AA_CHANNELS`) to populate in place.
+    fn begin_shell(
+        &mut self,
+        shell_idx: usize,
+        log1p_neff_f16: u16,
+        profile_bytes: usize,
+    ) -> &mut [u8];
+}
+
+/// Zero-allocation canonical 3-shell phylogenetic summarization (`> 0.70`, `>= 0.40`, `< 0.40`)
+/// enforcing [`Shell0AnchorPolicy`], IEEE-754 `f16` `log1p(shell_neff)` rounding, and
+/// [`quantize_simplex_20_u8`] AA-simplex quantization.
+///
+/// Uses a stack-resident `<= 3 KiB` row-index table (`n_rows <= MAX_VEP_POOL_ROWS`) and writes
+/// each populated shell's `l_cols * NUM_AA_CHANNELS` bytes directly into `sink`.
+pub fn summarize_tier_phylo_shells_into(
+    input: &TierPhyloSummaryInput<'_>,
     anchor_policy: Shell0AnchorPolicy,
-) -> ([f32; NUM_PHYLO_SHELLS], [Option<Vec<u8>>; NUM_PHYLO_SHELLS]) {
-    let mut shell_rows: [Vec<usize>; NUM_PHYLO_SHELLS] = [Vec::new(), Vec::new(), Vec::new()];
-    if anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
-        shell_rows[0].push(0);
+    sink: &mut impl TierPhyloShellSink,
+) {
+    let l_cols = input.anchor.len();
+    let take_rows = input.n_rows.min(MAX_VEP_POOL_ROWS);
+    if l_cols == 0 || take_rows <= 1 || input.msa.len() < take_rows * l_cols {
+        return;
     }
-    for (r, &id) in identities.iter().enumerate().take(n_rows).skip(1) {
-        if id > 0.70 {
-            shell_rows[0].push(r);
+
+    let mut shell_rows = [[0u16; MAX_VEP_POOL_ROWS]; NUM_PHYLO_SHELLS];
+    let mut shell_counts = [0usize; NUM_PHYLO_SHELLS];
+    if anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
+        shell_rows[0][0] = 0;
+        shell_counts[0] = 1;
+    }
+    for (r, &id) in input.identities.iter().enumerate().take(take_rows).skip(1) {
+        let s_idx = if id > 0.70 {
+            0
         } else if id >= 0.40 {
-            shell_rows[1].push(r);
+            1
         } else {
-            shell_rows[2].push(r);
+            2
+        };
+        let slot = shell_counts[s_idx];
+        if slot < MAX_VEP_POOL_ROWS
+            && let Ok(r_u16) = u16::try_from(r)
+        {
+            shell_rows[s_idx][slot] = r_u16;
+            shell_counts[s_idx] = slot + 1;
         }
     }
 
-    let mut shell_log1p_neff = [0.0_f32; NUM_PHYLO_SHELLS];
-    let mut shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS] = [None, None, None];
-
-    for (s_idx, rows) in shell_rows.iter().enumerate() {
+    let profile_bytes = l_cols * NUM_AA_CHANNELS;
+    for s_idx in 0..NUM_PHYLO_SHELLS {
+        let rows = &shell_rows[s_idx][..shell_counts[s_idx]];
         let populated =
             if s_idx == 0 && anchor_policy == Shell0AnchorPolicy::IncludeAnchorForLegacyShards {
                 rows.len() >= 2
@@ -1964,7 +1962,16 @@ fn summarize_full_tier_shells(
         }
         let shell_neff: f64 = rows
             .iter()
-            .map(|&r| f64::from(weights.get(r).copied().unwrap_or(0.0).max(0.0)))
+            .map(|&r| {
+                f64::from(
+                    input
+                        .weights
+                        .get(usize::from(r))
+                        .copied()
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                )
+            })
             .sum();
         if !(shell_neff.is_finite() && shell_neff > 0.0) {
             continue;
@@ -1974,15 +1981,19 @@ fn summarize_full_tier_shells(
             reason = "log1p(shell_neff) for <= 512 rows is strictly in [0.0, 6.3]"
         )]
         let log_neff_f32 = shell_neff.max(0.0).ln_1p() as f32;
-        shell_log1p_neff[s_idx] = f16_bits_to_f32(f32_to_f16_bits(log_neff_f32));
+        let log_neff_f16 = f32_to_f16_bits(log_neff_f32);
+        let dst_buf = sink.begin_shell(s_idx, log_neff_f16, profile_bytes);
+        if dst_buf.len() < profile_bytes {
+            continue;
+        }
 
-        let mut prof = vec![0u8; l_cols * NUM_AA_CHANNELS];
         for c in 0..l_cols {
             let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
-            for &r in rows {
-                let b = msa[r * l_cols + c];
+            for &r_u16 in rows {
+                let r = usize::from(r_u16);
+                let b = input.msa[r * l_cols + c];
                 if b < FLAT_MSA_GAP_BYTE {
-                    let w = f64::from(weights.get(r).copied().unwrap_or(0.0));
+                    let w = f64::from(input.weights.get(r).copied().unwrap_or(0.0));
                     if w.is_finite() && w > 0.0 {
                         aa_w[usize::from(b)] += w;
                     }
@@ -1990,161 +2001,233 @@ fn summarize_full_tier_shells(
             }
             let quant = quantize_simplex_20_u8(&aa_w);
             let dst = c * NUM_AA_CHANNELS;
-            prof[dst..dst + NUM_AA_CHANNELS].copy_from_slice(&quant);
+            dst_buf[dst..dst + NUM_AA_CHANNELS].copy_from_slice(&quant);
         }
-        shell_profiles_u8[s_idx] = Some(prof);
     }
-
-    (shell_log1p_neff, shell_profiles_u8)
 }
 
-fn summarize_full_tier_scalars_and_col_mask(
-    anchor: &[Residue],
-    msa: &[u8],
-    ins: &[u8],
-    identities: &[f32],
-    weights: &[f32],
-    n_rows: usize,
-    effective_neff: f32,
-) -> (Vec<f32>, Vec<bool>) {
-    let l_cols = anchor.len();
-    let gemme_t_jet = if n_rows >= MIN_GEMME_SAMPLED_ROWS {
-        compute_gemme_epistasis_from_flat_msa(anchor, msa, n_rows, effective_neff).map(|g| g.t_jet)
+fn compute_tier_column_scalars_f16(
+    input: &TierPhyloSummaryInput<'_>,
+    take_rows: usize,
+    c: usize,
+    gemme_t_jet: Option<&[f32]>,
+    inv_log2_20: f64,
+) -> ([u16; NUM_TIER_SCALAR_CHANNELS], bool) {
+    let l_cols = input.anchor.len();
+    let mut eligible_count = 0usize;
+    let mut total_w = 0.0f64;
+    let mut non_gap_w = 0.0f64;
+    let mut ins_w = 0.0f64;
+    let mut branch_sub_num = 0.0f64;
+    let mut branch_sub_den = 0.0f64;
+    let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
+    let anchor_aa = input.msa[c];
+
+    for r in 0..take_rows {
+        let w = f64::from(input.weights.get(r).copied().unwrap_or(0.0));
+        if !(w.is_finite() && w > 0.0) {
+            continue;
+        }
+        eligible_count += 1;
+        total_w += w;
+        if input.ins[r * l_cols + c] != 0 {
+            ins_w += w;
+        }
+        let b = input.msa[r * l_cols + c];
+        if b < FLAT_MSA_GAP_BYTE {
+            aa_w[usize::from(b)] += w;
+            non_gap_w += w;
+            if r > 0 && anchor_aa < FLAT_MSA_GAP_BYTE {
+                let div = f64::from((1.0 - input.identities[r]).clamp(0.05, 1.0));
+                let bw = w / div;
+                branch_sub_den += bw;
+                if b != anchor_aa {
+                    branch_sub_num += bw;
+                }
+            }
+        }
+    }
+
+    let has_col = eligible_count >= 2 && total_w > 0.0;
+    let gap_frac = if total_w > 0.0 {
+        (1.0 - non_gap_w / total_w).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ins_rate = if total_w > 0.0 {
+        (ins_w / total_w).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let branch_rate = if branch_sub_den > 0.0 {
+        (branch_sub_num / branch_sub_den).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let t_jet = if let Some(tj) = gemme_t_jet {
+        tj.get(c).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+    } else if non_gap_w > 0.0 {
+        let inv_ng = 1.0 / non_gap_w;
+        let mut h = 0.0f64;
+        for &wa in &aa_w {
+            if wa > 0.0 {
+                let p = wa * inv_ng;
+                h -= p * p.log2();
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "1 - normalized Shannon entropy is strictly in [0.0, 1.0]"
+        )]
+        {
+            (1.0 - (h * inv_log2_20).clamp(0.0, 1.0)) as f32
+        }
+    } else {
+        0.0
+    };
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "branch_rate, gap_frac, and ins_rate are strictly clamped to [0.0, 1.0]"
+    )]
+    let col_f16 = [
+        f32_to_f16_bits(t_jet),
+        f32_to_f16_bits(branch_rate as f32),
+        f32_to_f16_bits(gap_frac as f32),
+        f32_to_f16_bits(ins_rate as f32),
+    ];
+    (col_f16, has_col)
+}
+
+/// Zero-allocation canonical per-residue phylogenetic scalar summarizer emitting IEEE-754 `f16`
+/// `[t_jet, branch_rate, gap_frac, ins_rate]` channels and column validity `has_msa_col` directly
+/// to `on_col(col_idx, scalars_f16, has_msa_col)`.
+pub fn summarize_tier_per_residue_scalars_into<F>(input: &TierPhyloSummaryInput<'_>, mut on_col: F)
+where
+    F: FnMut(usize, [u16; NUM_TIER_SCALAR_CHANNELS], bool),
+{
+    let l_cols = input.anchor.len();
+    let take_rows = input.n_rows.min(MAX_VEP_POOL_ROWS);
+    if l_cols == 0
+        || take_rows == 0
+        || input.msa.len() < take_rows * l_cols
+        || input.ins.len() < take_rows * l_cols
+    {
+        return;
+    }
+
+    let gemme_t_jet = if take_rows >= MIN_GEMME_SAMPLED_ROWS {
+        compute_gemme_epistasis_from_flat_msa(
+            input.anchor,
+            input.msa,
+            take_rows,
+            input.effective_neff,
+        )
+        .map(|g| g.t_jet)
     } else {
         None
     };
 
     let inv_log2_20 = 1.0f64 / 20.0f64.log2();
+    for c in 0..l_cols {
+        let (col_f16, has_col) = compute_tier_column_scalars_f16(
+            input,
+            take_rows,
+            c,
+            gemme_t_jet.as_deref(),
+            inv_log2_20,
+        );
+        on_col(c, col_f16, has_col);
+    }
+}
+
+struct OwnedShellSink {
+    shell_log1p_neff: [f32; NUM_PHYLO_SHELLS],
+    shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS],
+}
+
+impl TierPhyloShellSink for OwnedShellSink {
+    fn begin_shell(
+        &mut self,
+        shell_idx: usize,
+        log1p_neff_f16: u16,
+        profile_bytes: usize,
+    ) -> &mut [u8] {
+        self.shell_log1p_neff[shell_idx] = f16_bits_to_f32(log1p_neff_f16);
+        self.shell_profiles_u8[shell_idx]
+            .insert(vec![0u8; profile_bytes])
+            .as_mut_slice()
+    }
+}
+
+fn summarize_full_tier_shells(
+    input: &TierPhyloSummaryInput<'_>,
+    anchor_policy: Shell0AnchorPolicy,
+) -> ([f32; NUM_PHYLO_SHELLS], [Option<Vec<u8>>; NUM_PHYLO_SHELLS]) {
+    let mut sink = OwnedShellSink {
+        shell_log1p_neff: [0.0_f32; NUM_PHYLO_SHELLS],
+        shell_profiles_u8: [None, None, None],
+    };
+    summarize_tier_phylo_shells_into(input, anchor_policy, &mut sink);
+    (sink.shell_log1p_neff, sink.shell_profiles_u8)
+}
+
+fn summarize_full_tier_scalars_and_col_mask(
+    input: &TierPhyloSummaryInput<'_>,
+) -> (Vec<f32>, Vec<bool>) {
+    let l_cols = input.anchor.len();
     let mut scalars = vec![0.0_f32; l_cols * NUM_TIER_SCALAR_CHANNELS];
     let mut has_msa_col = vec![false; l_cols];
-
-    for c in 0..l_cols {
-        let mut eligible_count = 0usize;
-        let mut total_w = 0.0f64;
-        let mut non_gap_w = 0.0f64;
-        let mut ins_w = 0.0f64;
-        let mut branch_sub_num = 0.0f64;
-        let mut branch_sub_den = 0.0f64;
-        let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
-        let anchor_aa = msa[c];
-
-        for r in 0..n_rows {
-            let w = f64::from(weights.get(r).copied().unwrap_or(0.0));
-            if !(w.is_finite() && w > 0.0) {
-                continue;
-            }
-            eligible_count += 1;
-            total_w += w;
-            if ins[r * l_cols + c] != 0 {
-                ins_w += w;
-            }
-            let b = msa[r * l_cols + c];
-            if b < FLAT_MSA_GAP_BYTE {
-                aa_w[usize::from(b)] += w;
-                non_gap_w += w;
-                if r > 0 && anchor_aa < FLAT_MSA_GAP_BYTE {
-                    let div = f64::from((1.0 - identities[r]).clamp(0.05, 1.0));
-                    let bw = w / div;
-                    branch_sub_den += bw;
-                    if b != anchor_aa {
-                        branch_sub_num += bw;
-                    }
-                }
-            }
-        }
-
-        if eligible_count >= 2 && total_w > 0.0 {
-            has_msa_col[c] = true;
-        }
-
-        let gap_frac = if total_w > 0.0 {
-            (1.0 - non_gap_w / total_w).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let ins_rate = if total_w > 0.0 {
-            (ins_w / total_w).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let branch_rate = if branch_sub_den > 0.0 {
-            (branch_sub_num / branch_sub_den).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let t_jet = if let Some(ref tj) = gemme_t_jet {
-            tj.get(c).copied().unwrap_or(0.0).clamp(0.0, 1.0)
-        } else if non_gap_w > 0.0 {
-            let inv_ng = 1.0 / non_gap_w;
-            let mut h = 0.0f64;
-            for &wa in &aa_w {
-                if wa > 0.0 {
-                    let p = wa * inv_ng;
-                    h -= p * p.log2();
-                }
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "1 - normalized Shannon entropy is strictly in [0.0, 1.0]"
-            )]
-            {
-                (1.0 - (h * inv_log2_20).clamp(0.0, 1.0)) as f32
-            }
-        } else {
-            0.0
-        };
-
+    summarize_tier_per_residue_scalars_into(input, |c, col_f16, has_col| {
+        has_msa_col[c] = has_col;
         let dst = c * NUM_TIER_SCALAR_CHANNELS;
-        scalars[dst] = f16_bits_to_f32(f32_to_f16_bits(t_jet));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "branch_rate, gap_frac, and ins_rate are strictly clamped to [0.0, 1.0]"
-        )]
-        {
-            scalars[dst + 1] = f16_bits_to_f32(f32_to_f16_bits(branch_rate as f32));
-            scalars[dst + 2] = f16_bits_to_f32(f32_to_f16_bits(gap_frac as f32));
-            scalars[dst + 3] = f16_bits_to_f32(f32_to_f16_bits(ins_rate as f32));
+        for (k, bits) in col_f16.into_iter().enumerate() {
+            scalars[dst + k] = f16_bits_to_f32(bits);
         }
-    }
-
+    });
     (scalars, has_msa_col)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal single-pass MSA summarizer optionally hoisting Durbin profiles without double I/O"
-)]
-fn summarize_full_tier_phylo_msa_inner(
-    anchor: &[Residue],
-    flat_msa: &[u8],
-    flat_ins: &[u8],
+#[derive(Copy, Clone)]
+struct FullTierPhyloSummaryInput<'a> {
+    anchor: &'a [Residue],
+    flat_msa: &'a [u8],
+    flat_ins: &'a [u8],
     n_rows: usize,
     seq_hash64: u64,
     anchor_policy: Shell0AnchorPolicy,
-    analytical_ins: Option<FlatMsaInsertionInput<'_>>,
+    analytical_ins: Option<FlatMsaInsertionInput<'a>>,
+}
+
+fn summarize_full_tier_phylo_msa_inner(
+    input: &FullTierPhyloSummaryInput<'_>,
     scratch: &mut VepPhyloMsaScratch,
 ) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
-    let l_cols = anchor.len();
-    let take_rows = n_rows.min(MAX_VEP_POOL_ROWS);
+    let l_cols = input.anchor.len();
+    let take_rows = input.n_rows.min(MAX_VEP_POOL_ROWS);
     if l_cols == 0
         || take_rows <= 1
-        || flat_msa.len() < take_rows * l_cols
-        || flat_ins.len() < take_rows * l_cols
+        || input.flat_msa.len() < take_rows * l_cols
+        || input.flat_ins.len() < take_rows * l_cols
     {
         return None;
     }
 
-    let perm = deterministic_homolog_permutation(take_rows, seq_hash64);
+    let perm = deterministic_homolog_permutation(take_rows, input.seq_hash64);
     scratch.tier_msa.clear();
     scratch.tier_ins.clear();
     scratch.tier_identities.clear();
-    scratch.tier_msa.extend_from_slice(&flat_msa[..l_cols]);
-    scratch.tier_ins.extend_from_slice(&flat_ins[..l_cols]);
+    scratch
+        .tier_msa
+        .extend_from_slice(&input.flat_msa[..l_cols]);
+    scratch
+        .tier_ins
+        .extend_from_slice(&input.flat_ins[..l_cols]);
     scratch.tier_identities.push(1.0);
     for &src_r in &perm {
-        let row = &flat_msa[src_r * l_cols..(src_r + 1) * l_cols];
-        let ins_row = &flat_ins[src_r * l_cols..(src_r + 1) * l_cols];
-        let id = compute_row_identity_to_anchor(&flat_msa[..l_cols], row);
+        let row = &input.flat_msa[src_r * l_cols..(src_r + 1) * l_cols];
+        let ins_row = &input.flat_ins[src_r * l_cols..(src_r + 1) * l_cols];
+        let id = compute_row_identity_to_anchor(&input.flat_msa[..l_cols], row);
         scratch.tier_msa.extend_from_slice(row);
         scratch.tier_ins.extend_from_slice(ins_row);
         scratch.tier_identities.push(id);
@@ -2158,10 +2241,10 @@ fn summarize_full_tier_phylo_msa_inner(
     };
     let n_eff_full = f16_bits_to_f32(f32_to_f16_bits(raw_neff));
 
-    let analytical = analytical_ins.map(|ins_input| {
+    let analytical = input.analytical_ins.map(|ins_input| {
         let profiles = hoist_column_indel_profiles_from_flat_msa(
-            anchor,
-            &flat_msa[..take_rows * l_cols],
+            input.anchor,
+            &input.flat_msa[..take_rows * l_cols],
             take_rows,
             ins_input,
             raw_neff,
@@ -2175,23 +2258,18 @@ fn summarize_full_tier_phylo_msa_inner(
         }
     });
 
-    let (shell_log1p_neff, shell_profiles_u8) = summarize_full_tier_shells(
-        l_cols,
-        &scratch.tier_msa,
-        &scratch.tier_identities,
-        &ekeberg.weights,
-        take_rows,
-        anchor_policy,
-    );
-    let (tier_scalars, has_msa_col) = summarize_full_tier_scalars_and_col_mask(
-        anchor,
-        &scratch.tier_msa,
-        &scratch.tier_ins,
-        &scratch.tier_identities,
-        &ekeberg.weights,
-        take_rows,
-        raw_neff,
-    );
+    let tier_input = TierPhyloSummaryInput {
+        anchor: input.anchor,
+        msa: &scratch.tier_msa,
+        ins: &scratch.tier_ins,
+        identities: &scratch.tier_identities,
+        weights: &ekeberg.weights,
+        n_rows: take_rows,
+        effective_neff: raw_neff,
+    };
+    let (shell_log1p_neff, shell_profiles_u8) =
+        summarize_full_tier_shells(&tier_input, input.anchor_policy);
+    let (tier_scalars, has_msa_col) = summarize_full_tier_scalars_and_col_mask(&tier_input);
 
     let mut apc_row_offsets = Vec::with_capacity(l_cols + 1);
     let mut apc_edge_dst = Vec::new();
@@ -2237,13 +2315,15 @@ pub fn summarize_full_tier_phylo_msa(
     scratch: &mut VepPhyloMsaScratch,
 ) -> Option<OwnedPvvepPhyloMsa> {
     summarize_full_tier_phylo_msa_inner(
-        anchor,
-        flat_msa,
-        flat_ins,
-        n_rows,
-        seq_hash64,
-        anchor_policy,
-        None,
+        &FullTierPhyloSummaryInput {
+            anchor,
+            flat_msa,
+            flat_ins,
+            n_rows,
+            seq_hash64,
+            anchor_policy,
+            analytical_ins: None,
+        },
         scratch,
     )
     .map(|(msa, _)| msa)
@@ -2390,13 +2470,15 @@ pub(super) fn extract_standalone_a2m_phylo_msa_for_vep_with_analytical(
     });
     let seq_hash64 = SeqHash64::compute(anchor_slice).get();
     let (sub, mut analytical) = summarize_full_tier_phylo_msa_inner(
-        anchor_slice,
-        &mat.flat_msa[..take_rows * span_len],
-        &flat_ins,
-        take_rows,
-        seq_hash64,
-        Shell0AnchorPolicy::ExcludeAnchor,
-        analytical_ins,
+        &FullTierPhyloSummaryInput {
+            anchor: anchor_slice,
+            flat_msa: &mat.flat_msa[..take_rows * span_len],
+            flat_ins: &flat_ins,
+            n_rows: take_rows,
+            seq_hash64,
+            anchor_policy: Shell0AnchorPolicy::ExcludeAnchor,
+            analytical_ins,
+        },
         scratch,
     )?;
 
@@ -2510,10 +2592,11 @@ fn stage_and_copy_best_vault_pool_into_scratch(
     record_col_ins_counts: bool,
     scratch: &mut VepPhyloMsaScratch,
 ) -> usize {
+    let sources = VaultEpistasisSources::from_bundle(vaults);
     let is_excised_query = excised_domain_host_bounds(anchor.len()).is_some();
-    let selected = select_primary_vault_cluster(vaults, anchor, is_excised_query);
+    let selected = select_primary_vault_cluster(sources, anchor);
     let env_arr: [&VaultReader<LocalMmapStorage>; 1];
-    let env_slice: &[&VaultReader<LocalMmapStorage>] = match vaults.env_vault.as_deref() {
+    let env_slice: &[&VaultReader<LocalMmapStorage>] = match sources.env {
         Some(env) => {
             env_arr = [env];
             &env_arr
@@ -2522,9 +2605,8 @@ fn stage_and_copy_best_vault_pool_into_scratch(
     };
     let curated_pfam_cid = is_excised_query
         .then(|| {
-            vaults
-                .pfam_vault
-                .as_deref()
+            sources
+                .pfam
                 .and_then(|pfam| search_curated_pfam_domain_cluster(pfam, anchor))
         })
         .flatten();
@@ -2534,23 +2616,17 @@ fn stage_and_copy_best_vault_pool_into_scratch(
         ExcisedHostSearchPolicy::ExpandIfShallow
     };
 
-    let primary_cid = selected.map(|(_, cid)| cid);
+    let primary_cid = selected.map(|s| s.cluster_id);
     let base_params = vep_pool_params(primary_cid, excised_host_policy);
     let fb_params = vep_pool_params(None, excised_host_policy);
     let exp_params = vep_pool_params(primary_cid, ExcisedHostSearchPolicy::ExpandIfShallow);
 
-    let mut staged = stage_vault_sequence_pool(
-        vaults,
-        env_slice,
-        anchor,
-        selected,
-        selected.is_some(),
-        &base_params,
-    );
+    let mut staged = stage_vault_sequence_pool(sources, env_slice, anchor, selected, &base_params)
+        .map(|(_, s)| s);
 
     if staged.as_ref().is_none_or(|s| s.msa_view().n_rows <= 1)
-        && let Some(fallback) = vaults.fallback_vault.as_deref()
-        && selected.is_some_and(|(v, _)| !core::ptr::eq(v, fallback))
+        && let Some((_, fallback)) = sources.fallback
+        && selected.is_some_and(|s| !core::ptr::eq(s.vault, fallback))
         && let Some(fb_staged) =
             stage_pooled_sequence_msa_with_env_vaults(fallback, env_slice, anchor, &fb_params)
         && fb_staged.msa_view().n_rows > 1
@@ -2565,7 +2641,7 @@ fn stage_and_copy_best_vault_pool_into_scratch(
 
     let pfam_cid = (seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR)
         .then(|| {
-            vaults.pfam_vault.as_deref().and_then(|pfam| {
+            sources.pfam.and_then(|pfam| {
                 curated_pfam_cid.or_else(|| search_best_pfam_fallback_cluster(pfam, anchor))
             })
         })
@@ -2578,7 +2654,7 @@ fn stage_and_copy_best_vault_pool_into_scratch(
         pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
         ..PooledEpistasisParams::default()
     };
-    if let (Some(pfam), Some(_)) = (vaults.pfam_vault.as_deref(), pfam_cid)
+    if let (Some(pfam), Some(_)) = (sources.pfam, pfam_cid)
         && let Some(pfam_staged) =
             stage_pooled_sequence_msa_with_env_vaults(pfam, &[], anchor, &pfam_params)
         && pfam_staged.msa_view().n_rows > 1
@@ -2590,14 +2666,8 @@ fn stage_and_copy_best_vault_pool_into_scratch(
 
     if curated_pfam_cid.is_some()
         && seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
-        && let Some(staged_exp) = stage_vault_sequence_pool(
-            vaults,
-            env_slice,
-            anchor,
-            selected,
-            selected.is_some(),
-            &exp_params,
-        )
+        && let Some((_, staged_exp)) =
+            stage_vault_sequence_pool(sources, env_slice, anchor, selected, &exp_params)
         && staged_exp.msa_view().n_rows > 1
         && staged_exp.seq_neff() > seq_neff
     {
@@ -2640,13 +2710,15 @@ pub fn extract_vault_phylo_msa_for_vep_with_analytical(
     let analytical_ins =
         hoist_analytical.then_some(FlatMsaInsertionInput::ColumnCounts(&col_ins_counts));
     let res = summarize_full_tier_phylo_msa_inner(
-        anchor,
-        &flat_msa,
-        &flat_ins,
-        n_rows,
-        seq_hash64,
-        Shell0AnchorPolicy::ExcludeAnchor,
-        analytical_ins,
+        &FullTierPhyloSummaryInput {
+            anchor,
+            flat_msa: &flat_msa,
+            flat_ins: &flat_ins,
+            n_rows,
+            seq_hash64,
+            anchor_policy: Shell0AnchorPolicy::ExcludeAnchor,
+            analytical_ins,
+        },
         scratch,
     );
     scratch.flat_msa = flat_msa;
@@ -2792,16 +2864,29 @@ mod tests {
         assert!(mid_only.shell_profiles_u8[0].is_none());
         assert_eq!(mid_only.shell_log1p_neff[0], 0.0);
         assert!(mid_only.shell_profiles_u8[1].is_some());
+    }
 
-        // Zero shell_neff guard: if all shell 0 rows have weight 0.0, shell 0 MUST stay None.
+    #[test]
+    fn shell0_zero_weight_rows_omit_shell() {
+        let l = 20usize;
+        let anchor: Vec<Residue> = (0..l)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).unwrap_or(0)).expect("aa"))
+            .collect();
+        let n_rows = 4usize;
+        let flat_msa = vec![0u8; n_rows * l];
+        let flat_ins = vec![0u8; n_rows * l];
         let zero_weights = vec![0.0_f32; n_rows];
         let ids = vec![1.0_f32, 0.9, 0.9, 0.9];
         let (log_neff, profs) = summarize_full_tier_shells(
-            l,
-            &flat_msa,
-            &ids,
-            &zero_weights,
-            n_rows,
+            &TierPhyloSummaryInput {
+                anchor: &anchor,
+                msa: &flat_msa,
+                ins: &flat_ins,
+                identities: &ids,
+                weights: &zero_weights,
+                n_rows,
+                effective_neff: 1.0,
+            },
             Shell0AnchorPolicy::ExcludeAnchor,
         );
         assert!(profs[0].is_none());
@@ -3015,7 +3100,7 @@ mod tests {
         let mut s = seed;
         (0..len)
             .map(|_| {
-                s = splitmix64(s);
+                s = splitmix64_step(s);
                 let aa = u8::try_from(s % 20).expect("aa in 0..20");
                 Residue::from_u8(aa).expect("canonical residue")
             })
@@ -3197,24 +3282,6 @@ mod tests {
         );
         assert!(
             win1.coord_mask[0] && !win1.coord_mask[1_750 - 1_370] && win1.coord_mask[3_000 - 1_370]
-        );
-
-        // Confirm preserved `slice_vep_backbone_for_window` still obeys its existing contract.
-        let legacy_resolved = ResolvedVepBackbone {
-            backbone: load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source).expect("load pdb"),
-            p3d_chain_id: None,
-            states_3di: None,
-            resolution_hundredths: 0,
-        };
-        assert!(
-            slice_vep_backbone_for_window(
-                &legacy_resolved,
-                wt_len,
-                0,
-                MAX_VEP_SEQ_LEN,
-                MAX_VEP_SEQ_LEN
-            )
-            .is_none()
         );
     }
 
@@ -3573,9 +3640,20 @@ mod tests {
 
         // Confirm that boundary residue 2046 retains Helix (dssp_2bit == 1) and full HSE counts,
         // whereas naive truncated-slice recomputation degrades at the cut boundary.
-        let naive_slice =
-            slice_vep_backbone_for_window(&full_resolved, len, 0, MAX_VEP_SEQ_LEN, MAX_VEP_SEQ_LEN)
-                .expect("naive slice");
+        let naive_slice = ResolvedVepBackbone {
+            backbone: ResolvedBackbone {
+                residues: full_resolved.backbone.residues[..MAX_VEP_SEQ_LEN].to_vec(),
+                atoms0: full_resolved.backbone.atoms0[..MAX_VEP_SEQ_LEN].to_vec(),
+                gap_runs: Vec::new(),
+                is_experimental: full_resolved.backbone.is_experimental,
+                quality_q: full_resolved.backbone.quality_q[..MAX_VEP_SEQ_LEN].to_vec(),
+                oligomer_interface_mask: None,
+                oligomer_partner_context: None,
+            },
+            p3d_chain_id: None,
+            states_3di: None,
+            resolution_hundredths: full_resolved.resolution_hundredths,
+        };
         let naive_win = build_vep_struct_3d_from_backbone(&wt[..MAX_VEP_SEQ_LEN], &naive_slice)
             .expect("naive 3d");
         let boundary_pos = MAX_VEP_SEQ_LEN - 2; // residue 2046

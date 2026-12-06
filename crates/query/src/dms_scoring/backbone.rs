@@ -1,13 +1,10 @@
 //! Unified 3D backbone loading (standalone `.pdb`/`.cif` and `.p3d` vault) plus `ProteinMPNN`
 //! tied-ddG, 12.0 Å `Cα` contact prior, and `Indel3dContext` construction.
 
-use crate::reader::p3d_backbone::{
-    BackboneResolvePolicy, ResolvedP3dChainBackbone, resolve_p3d_backbone_with_policy,
-};
+use crate::reader::p3d_backbone::ResolvedP3dChainBackbone;
 use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use crate::service::{
-    FitnessMpnnRoutingWeights, FitnessMpnnTargetInput, MappedMpnnWeights,
-    score_fitness_tied_ddg_with_membrane_routing,
+    FitnessMpnnRoutingWeights, FitnessMpnnTargetInput, score_fitness_tied_ddg_with_membrane_routing,
 };
 use flate2::read::MultiGzDecoder;
 use pvault_3d::hse::{
@@ -65,13 +62,14 @@ pub struct ResolvedBackbone {
     pub oligomer_partner_context: Option<MpnnPartnerContext>,
 }
 
-/// Precomputed WT-overlaid `ProteinMPNN` single-mutant `ddg_log_odds` (nats) and per-atom
-/// [`SiteFusionReliability`] track.
+/// Precomputed WT-overlaid `ProteinMPNN` single-mutant `ddg_log_odds` (nats), per-WT-position
+/// 3D quality metadata, and per-atom [`SiteFusionReliability`] track.
 #[derive(Clone, Debug)]
 pub struct WtMpnnDdgContext {
     pub wt_to_atom: Vec<Option<usize>>,
     pub ddg_log_odds: Vec<[f32; 20]>,
     pub is_experimental: bool,
+    pub wt_quality_q: Vec<Option<u8>>,
     pub atom_reliability: Vec<SiteFusionReliability>,
 }
 
@@ -197,23 +195,6 @@ pub(crate) fn resolved_backbone_with_oligomer_context(
     }
 }
 
-/// Resolves the best `.p3d` backbone chain (`<= max_residues`) matching `wt` by strict `SeqHash64`
-/// join first, falling back to companion `.p1d` sequence homology (`>= 50%` coverage & query identity).
-#[must_use]
-pub fn resolve_p3d_backbone_for_seq(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    wt: &[Residue],
-    max_residues: usize,
-) -> Option<ResolvedBackbone> {
-    let resolved =
-        resolve_p3d_backbone_with_policy(p3d, wt, max_residues, BackboneResolvePolicy::DMS_DIRECT)?;
-    Some(resolved_backbone_with_oligomer_context(
-        p3d,
-        resolved,
-        max_residues,
-    ))
-}
-
 struct WtBackboneOverlay {
     overlaid_residues: Vec<Residue>,
     wt_to_atom: Vec<Option<usize>>,
@@ -296,16 +277,18 @@ fn build_atom_reliability_for_backbone(
     atom_reliability
 }
 
-/// Computes WT-conditioned `ProteinMPNN` / `MembraneMPNN` tied-ddG (`ddg_log_odds` in nats) and
-/// per-atom [`SiteFusionReliability`] from a [`ResolvedBackbone`].
+/// Computes WT-conditioned `ProteinMPNN` / `MembraneMPNN` tied-ddG (`ddg_log_odds` in nats),
+/// per-WT-residue `wt_quality_q`, and per-atom [`SiteFusionReliability`] from a [`ResolvedBackbone`].
 ///
-/// When `allow_domain_substructure` is `true` (standalone domain `.pdb` paired to a full polyprotein
-/// `target_seq`), requires `>= 50%` coverage of `min(wt.len(), bb.residues.len())`; otherwise
-/// requires `>= 50%` coverage of `wt.len()` (exact vault parity).
+/// Accepts full [`FitnessMpnnRoutingWeights`] (supporting both `MpnnModelSet` with standalone
+/// `MembraneMPNN` and single `MappedMpnnWeights` handles). Always enforces the canonical 10-aa
+/// minimum structural fold floor (`mapped_atoms >= 10`) alongside `>= 50%` coverage of
+/// `min(wt.len(), bb.residues.len())` when `allow_domain_substructure` is `true` or `wt.len()`
+/// otherwise.
 #[must_use]
 pub fn compute_wt_mpnn_context_from_backbone(
     bb: &ResolvedBackbone,
-    weights: &MappedMpnnWeights,
+    weights: FitnessMpnnRoutingWeights<'_>,
     wt: &[Residue],
     msa_patch: Option<(&HoistedClusterEpistasisTable, &[Option<usize>])>,
     allow_domain_substructure: bool,
@@ -322,10 +305,15 @@ pub fn compute_wt_mpnn_context_from_backbone(
     if overlay.mapped_atoms * 2 < min_denom || overlay.mapped_atoms < 10 {
         return None;
     }
+    let wt_quality_q: Vec<Option<u8>> = overlay
+        .wt_to_atom
+        .iter()
+        .map(|opt_atom| opt_atom.and_then(|idx| bb.quality_q.get(idx).copied()))
+        .collect();
     let atom_membrane_labels = build_atom_membrane_labels(wt, &overlay.wt_to_atom, bb.atoms0.len());
     let mut scratch = MpnnScratch::default();
     let (out, provenance) = score_fitness_tied_ddg_with_membrane_routing(
-        FitnessMpnnRoutingWeights::from_protein_handle(weights),
+        weights,
         &FitnessMpnnTargetInput {
             target_atoms: &bb.atoms0,
             target_gap_runs: &bb.gap_runs,
@@ -341,6 +329,7 @@ pub fn compute_wt_mpnn_context_from_backbone(
         wt_to_atom: overlay.wt_to_atom,
         ddg_log_odds: out.ddg_log_odds,
         is_experimental: bb.is_experimental,
+        wt_quality_q,
         atom_reliability,
     })
 }
@@ -491,4 +480,40 @@ pub fn build_indel_3d_bundle_from_backbone(
         atom_reliability,
         mpnn_scale_and_ddg,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+
+    #[test]
+    fn compute_wt_mpnn_context_enforces_min10_fold_floor_before_model_dispatch() {
+        let wt: Vec<Residue> = b"ACDEFGHIK"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        assert_eq!(wt.len(), 9);
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); wt.len()];
+        let atoms0 = synthesize_ideal_backbone(&wt, &angles);
+        let bb = ResolvedBackbone {
+            residues: wt.clone(),
+            atoms0,
+            gap_runs: Vec::new(),
+            is_experimental: false,
+            quality_q: vec![90; wt.len()],
+            oligomer_interface_mask: None,
+            oligomer_partner_context: None,
+        };
+        let empty_weights = FitnessMpnnRoutingWeights {
+            protein: None,
+            membrane: None,
+        };
+        assert!(
+            compute_wt_mpnn_context_from_backbone(&bb, empty_weights, &wt, None, false).is_none()
+        );
+        assert!(
+            compute_wt_mpnn_context_from_backbone(&bb, empty_weights, &wt, None, true).is_none()
+        );
+    }
 }

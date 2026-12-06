@@ -9,6 +9,21 @@
 
 use core::hash::Hasher;
 
+/// Standard `SplitMix64` Weyl sequence increment (`floor(2^64 / phi)`).
+pub const SPLITMIX64_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Deterministic 64-bit `SplitMix64` / `MurmurHash3` avalanche finalizer (`const fn`).
+///
+/// Mixes all 64 bits uniformly without adding [`SPLITMIX64_GAMMA`]. Callers needing a full
+/// `SplitMix64` PRNG step compute `splitmix64(state.wrapping_add(SPLITMIX64_GAMMA))`.
+#[inline]
+#[must_use]
+pub const fn splitmix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Zero-allocation deterministic 64-bit FNV-1a streaming hasher (`8 bytes`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -222,5 +237,31 @@ mod tests {
             .filter_map(|&b| Residue::from_ascii(b))
             .collect();
         assert_eq!(SeqHash64::compute(&canon).get(), manual_seq_hash(&canon));
+    }
+
+    #[test]
+    fn splitmix64_preserves_avalanche_and_weyl_step_vectors() {
+        let check_avalanche = |mut h: u64| -> u64 {
+            h ^= h >> 30;
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h ^= h >> 27;
+            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+            h ^ (h >> 31)
+        };
+        for seed in [
+            0u64,
+            1,
+            42,
+            0xcbf2_9ce4_8422_2325,
+            0x517c_c1b7_2722_0a95,
+            u64::MAX,
+        ] {
+            assert_eq!(splitmix64(seed), check_avalanche(seed));
+            let step = splitmix64(seed.wrapping_add(SPLITMIX64_GAMMA));
+            assert_eq!(
+                step,
+                check_avalanche(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
+            );
+        }
     }
 }
