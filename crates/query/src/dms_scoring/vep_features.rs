@@ -1921,7 +1921,17 @@ pub fn summarize_tier_phylo_shells_into(
 ) {
     let l_cols = input.anchor.len();
     let take_rows = input.n_rows.min(MAX_VEP_POOL_ROWS);
-    if l_cols == 0 || take_rows <= 1 || input.msa.len() < take_rows * l_cols {
+    let Some(req_cells) = take_rows.checked_mul(l_cols) else {
+        return;
+    };
+    let Some(profile_bytes) = l_cols.checked_mul(NUM_AA_CHANNELS) else {
+        return;
+    };
+    if l_cols == 0
+        || take_rows <= 1
+        || input.msa.len() < req_cells
+        || input.identities.len() < take_rows
+    {
         return;
     }
 
@@ -1932,6 +1942,9 @@ pub fn summarize_tier_phylo_shells_into(
         shell_counts[0] = 1;
     }
     for (r, &id) in input.identities.iter().enumerate().take(take_rows).skip(1) {
+        if !id.is_finite() {
+            continue;
+        }
         let s_idx = if id > 0.70 {
             0
         } else if id >= 0.40 {
@@ -1948,7 +1961,6 @@ pub fn summarize_tier_phylo_shells_into(
         }
     }
 
-    let profile_bytes = l_cols * NUM_AA_CHANNELS;
     for s_idx in 0..NUM_PHYLO_SHELLS {
         let rows = &shell_rows[s_idx][..shell_counts[s_idx]];
         let populated =
@@ -2037,8 +2049,12 @@ fn compute_tier_column_scalars_f16(
         if b < FLAT_MSA_GAP_BYTE {
             aa_w[usize::from(b)] += w;
             non_gap_w += w;
-            if r > 0 && anchor_aa < FLAT_MSA_GAP_BYTE {
-                let div = f64::from((1.0 - input.identities[r]).clamp(0.05, 1.0));
+            if r > 0
+                && anchor_aa < FLAT_MSA_GAP_BYTE
+                && let Some(&id) = input.identities.get(r)
+                && id.is_finite()
+            {
+                let div = f64::from((1.0 - id).clamp(0.05, 1.0));
                 let bw = w / div;
                 branch_sub_den += bw;
                 if b != anchor_aa {
@@ -2108,10 +2124,14 @@ where
 {
     let l_cols = input.anchor.len();
     let take_rows = input.n_rows.min(MAX_VEP_POOL_ROWS);
+    let Some(req_cells) = take_rows.checked_mul(l_cols) else {
+        return;
+    };
     if l_cols == 0
-        || take_rows == 0
-        || input.msa.len() < take_rows * l_cols
-        || input.ins.len() < take_rows * l_cols
+        || take_rows <= 1
+        || input.msa.len() < req_cells
+        || input.ins.len() < req_cells
+        || input.identities.len() < take_rows
     {
         return;
     }
@@ -2891,6 +2911,74 @@ mod tests {
         );
         assert!(profs[0].is_none());
         assert_eq!(log_neff[0], 0.0);
+    }
+
+    #[test]
+    fn tier_summary_fails_closed_on_degenerate_rows_short_identities_and_nan_identities() {
+        let l = 8usize;
+        let anchor: Vec<Residue> = (0..l)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).unwrap_or(0)).expect("aa"))
+            .collect();
+        let flat_msa = vec![0u8; 3 * l];
+        let flat_ins = vec![0u8; 3 * l];
+        let weights = vec![1.0_f32; 3];
+
+        // 1. n_rows <= 1 and truncated identities slice must no-op without panicking or emitting.
+        for (n_rows, ids) in [
+            (1usize, vec![1.0_f32]),
+            (3usize, vec![1.0_f32]),
+            (3usize, Vec::new()),
+        ] {
+            let inp = TierPhyloSummaryInput {
+                anchor: &anchor,
+                msa: &flat_msa,
+                ins: &flat_ins,
+                identities: &ids,
+                weights: &weights,
+                n_rows,
+                effective_neff: 1.0,
+            };
+            let (log_neff, profs) =
+                summarize_full_tier_shells(&inp, Shell0AnchorPolicy::ExcludeAnchor);
+            assert_eq!(log_neff, [0.0; NUM_PHYLO_SHELLS]);
+            assert!(profs.iter().all(Option::is_none));
+            let mut emitted = 0usize;
+            summarize_tier_per_residue_scalars_into(&inp, |_, _, _| emitted += 1);
+            assert_eq!(emitted, 0);
+        }
+
+        // 2. NaN identity row must NOT poison branch_rate or leak into distant shell 2.
+        let mut msa_nan = vec![0u8; 3 * l];
+        for c in 0..l {
+            msa_nan[c] = 0; // anchor 'A'
+            msa_nan[l + c] = 1; // valid row 1 differs ('C') -> branch_rate = 1.0
+            msa_nan[2 * l + c] = 2; // row 2 has NaN identity -> must be skipped
+        }
+        let ids_nan = [1.0_f32, 0.85, f32::NAN];
+        let inp_nan = TierPhyloSummaryInput {
+            anchor: &anchor,
+            msa: &msa_nan,
+            ins: &flat_ins,
+            identities: &ids_nan,
+            weights: &weights,
+            n_rows: 3,
+            effective_neff: 2.0,
+        };
+        let (_, profs) = summarize_full_tier_shells(&inp_nan, Shell0AnchorPolicy::ExcludeAnchor);
+        assert!(profs[0].is_some(), "valid close row 1 populates shell 0");
+        assert!(
+            profs[2].is_none(),
+            "NaN identity row must NOT fall into distant shell 2"
+        );
+        let (scalars, has_col) = summarize_full_tier_scalars_and_col_mask(&inp_nan);
+        assert!(has_col.iter().all(|&h| h));
+        for c in 0..l {
+            let branch_rate = scalars[c * NUM_TIER_SCALAR_CHANNELS + 1];
+            assert!(
+                (branch_rate - 1.0).abs() < 1e-3,
+                "col {c}: valid row branch_rate must remain 1.0 despite NaN row (got {branch_rate})"
+            );
+        }
     }
 
     #[test]
