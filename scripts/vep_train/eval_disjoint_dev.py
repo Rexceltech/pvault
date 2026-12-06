@@ -341,6 +341,18 @@ def _load_pytorch_checkpoint_model(
         device = torch.device(device_str)
 
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model_arch = payload.get("model_arch") or (payload.get("model_config") or {}).get("model_arch")
+    if model_arch == "dual_tower_v2":
+        from .model_dual_tower import load_dual_tower_checkpoint_for_eval
+
+        return load_dual_tower_checkpoint_for_eval(
+            ckpt_path,
+            payload=payload,
+            use_raw_weights=use_raw_weights,
+            device_str=device_str,
+            amp_mode=amp_mode,
+        )
+
     ref_cfg, np_sd = load_checkpoint_weights_for_export(ckpt_path, use_raw_weights=use_raw_weights)
     cfg = VepModelConfig.from_dict(ref_cfg)
     model = VepPottsGnn(cfg)
@@ -844,9 +856,18 @@ def evaluate_disjoint_dev(
         )
 
     # Materialize compact samples for all 3 regimes on the IDENTICAL bimodal cohort (has_3d && has_msa)
+    is_dual_tower = model_meta.get("model_arch") == "dual_tower_v2"
+    dt_build_fn: Any = None
+    dt_score_fn: Any = None
+    if is_dual_tower:
+        from .model_dual_tower import (
+            build_dual_tower_sample_numpy as dt_build_fn,
+            score_dual_tower_samples_for_dev as dt_score_fn,
+        )
+
     bimodal_accs: set[str] = set()
     high_neff_accs: set[str] = set()
-    samples_by_regime: dict[str, list[CompactSampleRecord]] = {r: [] for r, _ in REGIME_SPECS}
+    samples_by_regime: dict[str, list[Any]] = {r: [] for r, _ in REGIME_SPECS}
     drop_cfg = ModalityDropoutConfig()
 
     try:
@@ -863,15 +884,27 @@ def evaluate_disjoint_dev(
                     if math.isfinite(n_eff_full) and n_eff_full >= S669_HIGH_NEFF_THRESHOLD:
                         high_neff_accs.add(acc)
                     for r_name, r_enum in REGIME_SPECS:
-                        samples_by_regime[r_name].append(
-                            build_compact_sample_numpy(
-                                view,
-                                is_training=False,
-                                forced_regime=r_enum,
-                                graph_cfg=graph_cfg,
-                                dropout_cfg=drop_cfg,
+                        if is_dual_tower:
+                            samples_by_regime[r_name].append(
+                                dt_build_fn(
+                                    view,
+                                    fusion_mode=torch_model.cfg.fusion_mode,
+                                    is_training=False,
+                                    forced_regime=r_enum,
+                                    graph_cfg=graph_cfg,
+                                    dropout_cfg=drop_cfg,
+                                )
                             )
-                        )
+                        else:
+                            samples_by_regime[r_name].append(
+                                build_compact_sample_numpy(
+                                    view,
+                                    is_training=False,
+                                    forced_regime=r_enum,
+                                    graph_cfg=graph_cfg,
+                                    dropout_cfg=drop_cfg,
+                                )
+                            )
                 del view
 
         # Cohort slices (all intersected with the identical bimodal cohort!)
@@ -914,10 +947,19 @@ def evaluate_disjoint_dev(
         regime_results: dict[str, Any] = {}
         regime_score_maps: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
 
-        for r_name, _ in REGIME_SPECS:
+        for r_name, r_enum in REGIME_SPECS:
             tr = time.perf_counter()
             if mmap_model is not None:
                 smap = _score_samples_pvvep_numpy(mmap_model, samples_by_regime[r_name])
+            elif is_dual_tower:
+                smap = dt_score_fn(
+                    torch_model,
+                    torch_device,
+                    samples_by_regime[r_name],
+                    regime=r_enum,
+                    amp_mode=amp,
+                    max_tokens=max_tokens,
+                )
             else:
                 smap = _score_samples_pytorch_model(
                     torch_model,
