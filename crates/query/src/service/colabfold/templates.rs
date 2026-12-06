@@ -24,11 +24,13 @@ use crate::reader::search_3di::{
 };
 use core::fmt::Write as _;
 use pvault_3d::export::{
-    ExportTempFactorTrack, MmcifChainSliceSpec, format_multichain_mmcif_template,
+    ExportTempFactorTrack, MmcifChainSliceSpec, MmcifTemplateMetadata,
+    format_multichain_mmcif_template_with_metadata,
 };
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::types::{
-    P3dChainId, Residue, SeqHash64, StructureSource, decode_modality_scalar_quality,
+    ExperimentalResolution, P3dChainId, Residue, SeqHash64, StructureReleaseDate, StructureSource,
+    decode_modality_scalar_quality,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -1981,6 +1983,10 @@ impl ColabFoldTemplateBundleState {
             return false;
         }
         let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(src, mean_quality_q);
+        let soa = p3d.index_view().soa_3d();
+        let c_idx = spec.cid.get() as usize;
+        let resolution = soa.resolution(c_idx);
+        let release_date = soa.release_date(c_idx);
         let newly_admitted = self
             .admitted_cif_templates
             .insert(spec.template_id.to_owned());
@@ -1998,6 +2004,8 @@ impl ColabFoldTemplateBundleState {
             is_experimental: src.is_experimental(),
             mean_plddt,
             mean_b_factor,
+            resolution,
+            release_date,
             active_ranges,
         });
         if newly_admitted {
@@ -2051,6 +2059,8 @@ pub(super) struct PendingMmcifChainSlice {
     pub(super) is_experimental: bool,
     pub(super) mean_plddt: Option<u8>,
     pub(super) mean_b_factor: Option<f32>,
+    pub(super) resolution: Option<ExperimentalResolution>,
+    pub(super) release_date: Option<StructureReleaseDate>,
     pub(super) active_ranges: Vec<core::ops::Range<usize>>,
 }
 
@@ -2151,7 +2161,8 @@ pub fn boost_shared_quaternary_template_hits(per_chain_hits: &mut ChainStructura
 }
 
 /// Coalesces `.cif` chain entries sharing a `template_id` across query chains into a single
-/// multi-chain `<template_id>.cif` via [`format_multichain_mmcif_template`] (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`).
+/// multi-chain `<template_id>.cif` via [`format_multichain_mmcif_template_with_metadata`]
+/// (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`, `INV-CF-TEMPLATE-DATE-PARITY-4`).
 pub(super) fn coalesce_pending_cif_slices(
     slices: &[PendingMmcifChainSlice],
 ) -> Vec<(String, Vec<u8>)> {
@@ -2165,9 +2176,21 @@ pub(super) fn coalesce_pending_cif_slices(
     let mut out = Vec::with_capacity(ordered_template_ids.len());
     for tid in ordered_template_ids {
         let mut chain_specs: Vec<MmcifChainSliceSpec<'_>> = Vec::new();
+        let mut best_resolution: Option<ExperimentalResolution> = None;
+        let mut earliest_release_date: Option<StructureReleaseDate> = None;
         for s in slices.iter().filter(|s| s.template_id == tid) {
             if chain_specs.iter().any(|c| c.chain_id == s.pdb_chain_id) {
                 continue;
+            }
+            if let Some(res) = s.resolution
+                && best_resolution.is_none_or(|prev| res < prev)
+            {
+                best_resolution = Some(res);
+            }
+            if let Some(rel) = s.release_date
+                && earliest_release_date.is_none_or(|prev| rel < prev)
+            {
+                earliest_release_date = Some(rel);
             }
             chain_specs.push(MmcifChainSliceSpec {
                 chain_id: &s.pdb_chain_id,
@@ -2189,7 +2212,18 @@ pub(super) fn coalesce_pending_cif_slices(
             continue;
         }
         chain_specs.sort_by(|a, b| a.chain_id.cmp(b.chain_id));
-        if let Ok(cif_str) = format_multichain_mmcif_template(tid, &chain_specs) {
+        let date_bytes = earliest_release_date.map(StructureReleaseDate::format_iso_bytes);
+        let revision_date = date_bytes
+            .as_ref()
+            .and_then(|b| core::str::from_utf8(b).ok());
+        if let Ok(cif_str) = format_multichain_mmcif_template_with_metadata(
+            tid,
+            &chain_specs,
+            MmcifTemplateMetadata {
+                resolution: best_resolution,
+                revision_date,
+            },
+        ) {
             out.push((format!("{tid}.cif"), cif_str.into_bytes()));
         }
     }

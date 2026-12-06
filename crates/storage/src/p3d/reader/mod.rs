@@ -798,6 +798,22 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         ))
     }
 
+    fn resolve_loaded_chain_termini(
+        &self,
+        c_idx: usize,
+        input: crate::metadata::P3dChainTerminiInput<'_>,
+    ) -> pvault_core::types::SequenceTermini {
+        self.companion_p1d.index_view().soa_biophys().map_or_else(
+            || {
+                crate::metadata::resolve_p3d_chain_termini(
+                    input,
+                    crate::metadata::global_uniprot_reference().as_deref(),
+                )
+            },
+            |s| s.seq_termini(c_idx),
+        )
+    }
+
     /// Decodes the complete [`ResolvedP3dChain`] (`State 0` `AnchoredTorsionFrame`, `States 1..M`
     /// `ConformationDelta`s, `State3Di` tokens, `Residue` sequence, and `ConformationStateRole`s) for `chain_id`.
     pub fn load_chain(&self, chain_id: P3dChainId) -> anyhow::Result<ResolvedP3dChain> {
@@ -814,6 +830,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("Invalid canonical span in RawP3dChainEntry"))?;
         let soa = view.soa_3d();
         let resolution = soa.resolution(c_idx);
+        let release_date = soa.release_date(c_idx);
         let (state0_conf, state_roles, ensemble) =
             self.decode_chain_conformations(&view, entry, c_idx, chain_id)?;
 
@@ -857,22 +874,17 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .max(usize::from(seqres_full_len)),
         )
         .unwrap_or(u16::MAX);
-        let termini = self.companion_p1d.index_view().soa_biophys().map_or_else(
-            || {
-                crate::metadata::resolve_p3d_chain_termini(
-                    crate::metadata::P3dChainTerminiInput {
-                        span,
-                        gap_runs: &ensemble.state0.gap_runs,
-                        full_chain_len: 0,
-                        source,
-                        accession: &accession,
-                        secondary_accession: secondary_accession.as_deref(),
-                        description: &description,
-                    },
-                    crate::metadata::global_uniprot_reference().as_deref(),
-                )
+        let termini = self.resolve_loaded_chain_termini(
+            c_idx,
+            crate::metadata::P3dChainTerminiInput {
+                span,
+                gap_runs: &ensemble.state0.gap_runs,
+                full_chain_len: 0,
+                source,
+                accession: &accession,
+                secondary_accession: secondary_accession.as_deref(),
+                description: &description,
             },
-            |s| s.seq_termini(c_idx),
         );
 
         Ok(ResolvedP3dChain {
@@ -893,6 +905,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             col0_quality_q,
             col1_worst_quality_q,
             resolution,
+            release_date,
             source,
             license,
             residues,

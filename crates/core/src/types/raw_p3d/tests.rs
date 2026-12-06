@@ -64,8 +64,10 @@ fn build_test_soa_buf_with_cofactor(
     }
     let resolution_offset = u32::try_from(hdr_len + 6 * col_stride).expect("fits");
     let conf_count_offset = u32::try_from(hdr_len + 6 * col_stride + u16_stride).expect("fits");
-    let license_col_offset =
+    let release_date_offset =
         u32::try_from(hdr_len + 6 * col_stride + 2 * u16_stride).expect("fits");
+    let license_col_offset =
+        u32::try_from(hdr_len + 6 * col_stride + 3 * u16_stride).expect("fits");
     let cof_off = expected_soa_structure3d_byte_len(num_chains);
     let total_len = cof_off + cofactor_bytes.len();
     let mut buf_aligned: Vec<RawSoaStructure3dHeader> =
@@ -77,9 +79,9 @@ fn build_test_soa_buf_with_cofactor(
         u8_col_offsets,
         resolution_offset,
         conf_count_offset,
+        release_date_offset,
         license_col_offset,
         cofactor_arena_offset: u32::try_from(cof_off).expect("fits"),
-        cofactor_index_byte_len: u32::try_from(cofactor_bytes.len()).expect("fits"),
         gap_arena_offset: 0,
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
@@ -357,8 +359,10 @@ fn build_modality_test_soa_fixture() -> (Vec<RawSoaStructure3dHeader>, usize, us
     }
     let resolution_offset = u32::try_from(hdr_len + 6 * col_stride).expect("fits");
     let conf_count_offset = u32::try_from(hdr_len + 6 * col_stride + u16_stride).expect("fits");
-    let license_col_offset =
+    let release_date_offset =
         u32::try_from(hdr_len + 6 * col_stride + 2 * u16_stride).expect("fits");
+    let license_col_offset =
+        u32::try_from(hdr_len + 6 * col_stride + 3 * u16_stride).expect("fits");
     let base_soa_len = expected_soa_structure3d_byte_len(num_chains);
     let stats_bytes_len = core::mem::size_of::<RawP3dColumnStats>();
     let full_len = base_soa_len + stats_bytes_len;
@@ -372,9 +376,9 @@ fn build_modality_test_soa_fixture() -> (Vec<RawSoaStructure3dHeader>, usize, us
         u8_col_offsets,
         resolution_offset,
         conf_count_offset,
+        release_date_offset,
         license_col_offset,
         cofactor_arena_offset: 0,
-        cofactor_index_byte_len: 0,
         gap_arena_offset: 0,
     };
     raw_buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
@@ -807,6 +811,8 @@ fn test_soa_view_rejects_stale_pv3dasm1_even_at_column_stats_tail_size() {
         cursor += aligned_p3d_u16_col_byte_len(num_chains);
         let conf_off = u32::try_from(cursor).expect("fits");
         cursor += aligned_p3d_u16_col_byte_len(num_chains);
+        let rel_date_off = u32::try_from(cursor).expect("fits");
+        cursor += aligned_p3d_u16_col_byte_len(num_chains);
         let lic_off = u32::try_from(cursor).expect("fits");
         cursor += col_bytes;
         assert_eq!(cursor, base_len);
@@ -817,9 +823,9 @@ fn test_soa_view_rejects_stale_pv3dasm1_even_at_column_stats_tail_size() {
             u8_col_offsets: u8_offs,
             resolution_offset: res_off,
             conf_count_offset: conf_off,
+            release_date_offset: rel_date_off,
             license_col_offset: lic_off,
             cofactor_arena_offset: 0,
-            cofactor_index_byte_len: 0,
             gap_arena_offset: 0,
         };
         bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
@@ -1524,4 +1530,170 @@ fn raw_assembly_op_is_exact_identity_bounds() {
     let mut inf_op = id_op;
     inf_op.trans[1] = f32::INFINITY;
     assert!(!inf_op.is_exact_identity());
+}
+
+#[test]
+fn structure_release_date_exhaustive_calendar_bijection_and_boundaries() {
+    assert_eq!(core::mem::size_of::<StructureReleaseDate>(), 2);
+    assert_eq!(core::mem::size_of::<Option<StructureReleaseDate>>(), 2);
+
+    assert_eq!(StructureReleaseDate::from_days_since_epoch(0), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("1970-01-01"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("1969-12-31"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("2149-06-07"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("1900-02-29"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("2023-02-29"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("2100-02-29"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("2024-04-31"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("2024-00-10"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("2024-13-01"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("2024-02-30"), None);
+    assert_eq!(
+        StructureReleaseDate::parse_iso_ymd("2024-02-29T00:00:00Z"),
+        None
+    );
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("?"), None);
+    assert_eq!(StructureReleaseDate::parse_iso_ymd("."), None);
+
+    let min_d = StructureReleaseDate::parse_iso_ymd("1970-01-02").expect("min");
+    assert_eq!(min_d, StructureReleaseDate::MIN);
+    assert_eq!(min_d.days_since_epoch(), 1);
+    assert_eq!(&min_d.format_iso_bytes(), b"1970-01-02");
+
+    let max_d = StructureReleaseDate::parse_iso_ymd("2149-06-06").expect("max");
+    assert_eq!(max_d, StructureReleaseDate::MAX);
+    assert_eq!(max_d.days_since_epoch(), u16::MAX);
+    assert_eq!(&max_d.format_iso_bytes(), b"2149-06-06");
+
+    for known in [
+        "1976-05-19",
+        "1996-03-08",
+        "2000-02-29",
+        "2024-02-29",
+        "2026-12-05",
+    ] {
+        let parsed = StructureReleaseDate::parse_iso_ymd(known).expect(known);
+        assert_eq!(parsed.to_string(), known);
+    }
+
+    // Exhaustive full-range bijection and strict lexicographic monotonicity across all 65,535 days
+    let mut prev_iso = [0u8; 10];
+    for raw in 1..=u16::MAX {
+        let d = StructureReleaseDate::from_days_since_epoch(raw).expect("non-zero");
+        let (y, m, day) = d.to_ymd();
+        let roundtrip = StructureReleaseDate::from_ymd(i32::from(y), m, day).expect("valid ymd");
+        assert_eq!(roundtrip, d);
+        let iso = d.format_iso_bytes();
+        let iso_str = core::str::from_utf8(&iso).expect("ascii");
+        assert_eq!(StructureReleaseDate::parse_iso_ymd(iso_str), Some(d));
+        if raw > 1 {
+            assert!(
+                iso > prev_iso,
+                "ISO date formatting must be strictly monotonic at day {raw}"
+            );
+        }
+        prev_iso = iso;
+    }
+}
+
+#[test]
+fn structure_release_date_pdb_dd_mmm_yy_pivot_and_validation() {
+    assert_eq!(
+        StructureReleaseDate::parse_pdb_dd_mmm_yy("01-JAN-71").map(|d| d.to_string()),
+        Some("1971-01-01".to_owned())
+    );
+    assert_eq!(
+        StructureReleaseDate::parse_pdb_dd_mmm_yy("08-MAR-96").map(|d| d.to_string()),
+        Some("1996-03-08".to_owned())
+    );
+    assert_eq!(
+        StructureReleaseDate::parse_pdb_dd_mmm_yy("31-DEC-99").map(|d| d.to_string()),
+        Some("1999-12-31".to_owned())
+    );
+    assert_eq!(
+        StructureReleaseDate::parse_pdb_dd_mmm_yy("29-FEB-00").map(|d| d.to_string()),
+        Some("2000-02-29".to_owned())
+    );
+    assert_eq!(
+        StructureReleaseDate::parse_pdb_dd_mmm_yy("24-feb-09").map(|d| d.to_string()),
+        Some("2009-02-24".to_owned())
+    );
+    assert_eq!(
+        StructureReleaseDate::parse_pdb_dd_mmm_yy("31-DEC-70").map(|d| d.to_string()),
+        Some("2070-12-31".to_owned())
+    );
+    assert_eq!(StructureReleaseDate::parse_pdb_dd_mmm_yy("29-FEB-01"), None);
+    assert_eq!(StructureReleaseDate::parse_pdb_dd_mmm_yy("31-APR-96"), None);
+    assert_eq!(StructureReleaseDate::parse_pdb_dd_mmm_yy("08-XXX-96"), None);
+    assert_eq!(
+        StructureReleaseDate::parse_pdb_dd_mmm_yy("1996-03-08"),
+        None
+    );
+}
+
+#[test]
+fn soa_v6_release_date_column_zero_copy_and_fail_closed_validation() {
+    // 1. Empty vault (num_chains == 0)
+    let empty_hdr = RawSoaStructure3dHeader {
+        magic: PV3D_SOA_MAGIC,
+        num_chains: 0,
+        u8_col_offsets: [64; 6],
+        resolution_offset: 64,
+        conf_count_offset: 64,
+        release_date_offset: 64,
+        license_col_offset: 64,
+        cofactor_arena_offset: 0,
+        gap_arena_offset: 0,
+    };
+    let empty_view =
+        SoaStructure3dView::from_bytes(bytemuck::bytes_of(&empty_hdr), 0).expect("empty v6");
+    assert!(empty_view.release_date_days().is_empty());
+    assert_eq!(empty_view.release_date(0), None);
+    assert_eq!(
+        empty_view.summarize_release_dates(),
+        ReleaseDateSummary::default()
+    );
+
+    // 2. Populated chains + release_date_days roundtrip + summary
+    let (mut aligned_words, num_chains, base_soa_len) = build_modality_test_soa_fixture();
+    let d_old = StructureReleaseDate::parse_iso_ymd("1996-03-08").expect("old");
+    let d_new = StructureReleaseDate::parse_iso_ymd("2024-02-29").expect("new");
+    let rel_off = aligned_words[0].release_date_offset as usize;
+    let raw_mut: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned_words)[..base_soa_len];
+    raw_mut[rel_off..rel_off + 2].copy_from_slice(&d_new.days_since_epoch().to_le_bytes());
+    raw_mut[rel_off + 4..rel_off + 6].copy_from_slice(&d_old.days_since_epoch().to_le_bytes());
+    let view = SoaStructure3dView::from_bytes(raw_mut, num_chains).expect("valid PV3DSOA3");
+    assert_eq!(view.release_date(0), Some(d_new));
+    assert_eq!(view.release_date(1), None);
+    assert_eq!(view.release_date(2), Some(d_old));
+    assert_eq!(view.release_date(num_chains), None);
+    let summary = view.summarize_release_dates();
+    assert_eq!(summary.populated_chains, 2);
+    assert_eq!(summary.total_chains, num_chains as u64);
+    assert_eq!(summary.min_date, Some(d_old));
+    assert_eq!(summary.max_date, Some(d_new));
+
+    // 3. Fail-closed on retired PV3DSOA2 magic
+    let mut legacy_v2 = aligned_words.clone();
+    legacy_v2[0].magic = PV3D_SOA_LEGACY_V2_MAGIC;
+    let legacy_bytes: &[u8] = &bytemuck::cast_slice(&legacy_v2)[..base_soa_len];
+    assert!(SoaStructure3dView::detect_legacy_soa_v2_magic(legacy_bytes));
+    assert!(SoaStructure3dView::from_bytes(legacy_bytes, num_chains).is_none());
+
+    // 4. Fail-closed on misaligned / bad release_date_offset or license_col_offset == 0
+    let mut bad_rel = aligned_words.clone();
+    bad_rel[0].release_date_offset += 2;
+    assert!(
+        SoaStructure3dView::from_bytes(&bytemuck::cast_slice(&bad_rel)[..base_soa_len], num_chains)
+            .is_none()
+    );
+    let mut zero_lic = aligned_words;
+    zero_lic[0].license_col_offset = 0;
+    assert!(
+        SoaStructure3dView::from_bytes(
+            &bytemuck::cast_slice(&zero_lic)[..base_soa_len],
+            num_chains
+        )
+        .is_none()
+    );
 }

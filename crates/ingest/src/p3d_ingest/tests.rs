@@ -1998,3 +1998,197 @@ fn test_mmcif_ingest_and_merge_3d_lossless_pv3dcof2_roundtrip() {
         assert!(reader.chain_ligand_entries(apo_cid).is_empty());
     }
 }
+
+fn write_synthetic_nmr_and_afdb_shards(
+    dir: &std::path::Path,
+    nmr_date: pvault_core::types::StructureReleaseDate,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use pvault_3d::nerf::AnchoredTorsionFrame;
+    use pvault_core::types::{CanonicalSpan0, Residue};
+    use pvault_storage::p3d::{P3dChainInput, P3dVariantInput, StructureVaultWriter};
+
+    // Shard 2: multi-conformation chain so merge exercises prepare_multi_conf_merged_chain
+    let shard2 = dir.join("nmr.p3d");
+    let seq: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles0 = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); seq.len()];
+    let mut angles1 = angles0.clone();
+    angles1[3].0 += 0.35;
+    let atoms0 = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles0);
+    let atoms1 = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles1);
+    let frame0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms0, None).unwrap();
+    let frame1 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms1, None).unwrap();
+    let delta = pvault_3d::conf_delta::ConformationDelta::extract(&frame0, &frame1, 0).unwrap();
+    let mut w2 = StructureVaultWriter::new();
+    w2.add_chain_with_release_date(
+        P3dChainInput {
+            accession: "2NMR_A".to_owned(),
+            secondary_accession: None,
+            description: "NMR ensemble".to_owned(),
+            tax_id: None,
+            residues: seq.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).unwrap()).unwrap(),
+            resolution: None,
+            source: StructureSource::WwPdb,
+            col0_quality_q: 0,
+            col1_worst_quality_q: 0,
+            states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms0),
+            state0_frame: frame0,
+            variants: vec![P3dVariantInput {
+                delta,
+                condition_dict_id: 1,
+                source: StructureSource::WwPdb,
+                mean_quality_q: 0,
+            }],
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        },
+        Some(nmr_date),
+    )
+    .unwrap();
+    w2.finish(&shard2).unwrap();
+
+    // Shard 3: undated AFDB chain
+    let shard3 = dir.join("afdb.p3d");
+    let mut w3 = StructureVaultWriter::new();
+    let seq_af: Vec<Residue> = b"MKTIIALSYIFCLVFADYK"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles_af = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); seq_af.len()];
+    let atoms_af = pvault_3d::nerf::synthesize_ideal_backbone(&seq_af, &angles_af);
+    w3.add_chain(P3dChainInput {
+        accession: "P99999".to_owned(),
+        secondary_accession: None,
+        description: "Undated AFDB".to_owned(),
+        tax_id: None,
+        residues: seq_af.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(seq_af.len()).unwrap()).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 92,
+        col1_worst_quality_q: 80,
+        states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms_af),
+        state0_frame: AnchoredTorsionFrame::from_cartesian(&seq_af, &atoms_af, None).unwrap(),
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .unwrap();
+    w3.finish(&shard3).unwrap();
+
+    (shard2, shard3)
+}
+
+#[test]
+fn test_p3d_ingest_and_merge_preserve_release_dates_across_single_and_multi_conf_shards() {
+    use pvault_core::types::StructureReleaseDate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_dir = dir.path().join("raw_structs");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    // Shard 1: raw mmCIF + PDB ingested via ingest_3d_path
+    let cif_body = "\
+data_1LZM
+_entry.id 1LZM
+_refine.ls_d_res_high 1.70
+loop_
+_pdbx_audit_revision_history.ordinal
+_pdbx_audit_revision_history.revision_date
+2 2011-07-13
+1 1996-03-08
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 1 ? 0.0 0.0 0.0 18.0 A 1
+ATOM 2 C CA . ALA A 1 ? 1.45 0.0 0.0 18.0 A 1
+ATOM 3 C C . ALA A 1 ? 2.0 1.4 0.0 18.0 A 1
+ATOM 4 N N . GLY A 2 ? 3.3 1.5 0.0 18.0 A 1
+ATOM 5 C CA . GLY A 2 ? 4.0 2.8 0.0 18.0 A 1
+ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 18.0 A 1
+ATOM 7 N N . VAL A 3 ? 6.1 4.0 0.0 18.0 A 1
+ATOM 8 C CA . VAL A 3 ? 7.5 4.2 0.0 18.0 A 1
+ATOM 9 C C . VAL A 3 ? 8.0 5.6 0.0 18.0 A 1
+";
+    let pdb_body = "\
+HEADER    HYDROLASE                               15-OCT-91   1HDR
+REVDAT   1   24-FEB-09 1HDR    0
+ATOM      1  N   MET A   1       0.000   0.000   0.000  1.00 12.00           N
+ATOM      2  CA  MET A   1       1.450   0.000   0.000  1.00 12.00           C
+ATOM      3  C   MET A   1       2.000   1.400   0.000  1.00 12.00           C
+ATOM      4  N   LYS A   2       3.300   1.500   0.000  1.00 12.00           N
+ATOM      5  CA  LYS A   2       4.000   2.800   0.000  1.00 12.00           C
+ATOM      6  C   LYS A   2       5.500   2.700   0.000  1.00 12.00           C
+ATOM      7  N   LEU A   3       6.100   4.000   0.000  1.00 12.00           N
+ATOM      8  CA  LEU A   3       7.500   4.200   0.000  1.00 12.00           C
+ATOM      9  C   LEU A   3       8.000   5.600   0.000  1.00 12.00           C
+";
+    std::fs::write(in_dir.join("1lzm.cif"), cif_body).unwrap();
+    std::fs::write(in_dir.join("1hdr.pdb"), pdb_body).unwrap();
+
+    let shard1 = dir.path().join("wwpdb.p3d");
+    ingest_3d_path(&in_dir, &shard1, &P3dIngestOptions::default()).unwrap();
+
+    let nmr_date = StructureReleaseDate::parse_iso_ymd("2020-05-13").unwrap();
+    let (shard2, shard3) = write_synthetic_nmr_and_afdb_shards(dir.path(), nmr_date);
+
+    let merged = dir.path().join("merged_dates.p3d");
+    merge_p3d_vaults(
+        &[shard1, shard2, shard3],
+        &merged,
+        &P3dIngestOptions::default(),
+    )
+    .unwrap();
+
+    let reader = StructureVaultReader::open_path(&merged).unwrap();
+    let lzm_cid = reader
+        .resolve_primary_chain_id_for_selector("1LZM_A")
+        .expect("1LZM_A");
+    let hdr_cid = reader
+        .resolve_primary_chain_id_for_selector("1HDR_A")
+        .expect("1HDR_A");
+    let nmr_cid = reader
+        .resolve_primary_chain_id_for_selector("2NMR_A")
+        .expect("2NMR_A");
+    let af_cid = reader
+        .resolve_primary_chain_id_for_selector("P99999")
+        .expect("P99999");
+
+    let expected_lzm = StructureReleaseDate::parse_iso_ymd("1996-03-08");
+    let expected_hdr = StructureReleaseDate::parse_iso_ymd("2009-02-24");
+    assert_eq!(
+        reader.load_chain(lzm_cid).unwrap().release_date,
+        expected_lzm
+    );
+    assert_eq!(
+        reader.load_chain(hdr_cid).unwrap().release_date,
+        expected_hdr
+    );
+    assert_eq!(
+        reader.load_chain(nmr_cid).unwrap().release_date,
+        Some(nmr_date)
+    );
+    assert_eq!(reader.load_chain(af_cid).unwrap().release_date, None);
+
+    let summary = reader.index_view().soa_3d().summarize_release_dates();
+    assert_eq!(summary.populated_chains, 3);
+    assert_eq!(summary.total_chains, 4);
+    assert_eq!(summary.min_date, expected_lzm);
+    assert_eq!(summary.max_date, Some(nmr_date));
+}

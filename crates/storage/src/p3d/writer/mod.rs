@@ -40,11 +40,12 @@ use pvault_core::types::{
     RawPolymerGapSubArenaHeader, RawProvenanceBlock, RawRefAccessionEntry, RawRefSeqSegment,
     RawRefSeqSegmentSubArenaHeader, RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader,
     Residue, STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId,
-    SidecarHeader, SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId,
-    TopologyMode, VaultEntityKind, aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
-    elect_primary_ref_accession_flags, expected_assembly_sub_arena_layout,
-    expected_cofactor_sub_arena_layout, expected_ref_seq_sub_arena_layout,
-    expected_soa_structure3d_byte_len, validate_chain_ref_segments_bijection,
+    SidecarHeader, SidecarKind, State3Di, Structure3dColumnId, StructureReleaseDate,
+    StructureSource, TaxId, TopologyMode, VaultEntityKind, aligned_p3d_u8_col_byte_len,
+    aligned_p3d_u16_col_byte_len, elect_primary_ref_accession_flags,
+    expected_assembly_sub_arena_layout, expected_cofactor_sub_arena_layout,
+    expected_ref_seq_sub_arena_layout, expected_soa_structure3d_byte_len,
+    validate_chain_ref_segments_bijection,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -210,6 +211,7 @@ pub struct P3dChainCommon {
     pub seqres_n_lead: u16,
     pub termini: SequenceTermini,
     pub resolution: Option<ExperimentalResolution>,
+    pub release_date: Option<StructureReleaseDate>,
     pub source: StructureSource,
     pub license: LicenseKind,
     pub col0_quality_q: u8,
@@ -294,6 +296,14 @@ pub struct PreparedP3dChain {
 }
 
 impl PreparedP3dChain {
+    /// Sets the authentic initial public release date on this prepared chain (`None` when unknown).
+    #[inline]
+    #[must_use]
+    pub const fn with_release_date(mut self, release_date: Option<StructureReleaseDate>) -> Self {
+        self.common.release_date = release_date;
+        self
+    }
+
     /// Sets `full_chain_len` on this prepared chain (`0` when canonical polymer length is unknown).
     #[inline]
     #[must_use]
@@ -499,6 +509,7 @@ struct Soa3dArenaBuilder {
     u8_col_offsets: [u32; Structure3dColumnId::BASE_U8_COL_COUNT],
     resolution_offset: u32,
     conf_count_offset: u32,
+    release_date_offset: u32,
     license_col_offset: u32,
     stats_acc: Box<P3dColumnStatsAccumulator>,
 }
@@ -537,6 +548,12 @@ impl Soa3dArenaBuilder {
 
         let conf_pos = (self.conf_count_offset as usize) + chain_idx * 2;
         self.buf[conf_pos..conf_pos + 2].copy_from_slice(&conf_count.to_le_bytes());
+
+        let rel_days = chain
+            .release_date
+            .map_or(0u16, StructureReleaseDate::days_since_epoch);
+        let rel_pos = (self.release_date_offset as usize) + chain_idx * 2;
+        self.buf[rel_pos..rel_pos + 2].copy_from_slice(&rel_days.to_le_bytes());
     }
 
     fn finish(mut self) -> Vec<u8> {
@@ -923,6 +940,7 @@ impl StructureVaultWriter {
                 seqres_n_lead: 0,
                 termini,
                 resolution: chain.resolution,
+                release_date: None,
                 source: chain.source,
                 license,
                 col0_quality_q: chain.col0_quality_q,
@@ -1000,6 +1018,15 @@ impl StructureVaultWriter {
 
     pub fn add_chain(&mut self, chain: P3dChainInput) -> anyhow::Result<()> {
         let prepared = Self::prepare_chain_input(chain)?;
+        self.add_prepared_chain(prepared)
+    }
+
+    pub fn add_chain_with_release_date(
+        &mut self,
+        chain: P3dChainInput,
+        release_date: Option<StructureReleaseDate>,
+    ) -> anyhow::Result<()> {
+        let prepared = Self::prepare_chain_input(chain)?.with_release_date(release_date);
         self.add_prepared_chain(prepared)
     }
 
@@ -1467,12 +1494,10 @@ impl StructureVaultWriter {
         let gap_len = gap_sub_arena.map_or(0, <[u8]>::len);
         let asm_len = assembly_sub_arena.map_or(0, <[u8]>::len);
         let ref_len = ref_seq_sub_arena.map_or(0, <[u8]>::len);
-        let (cofactor_arena_offset, cofactor_index_byte_len) = match cofactor_sub_arena {
-            Some(cof_bytes) => (
-                u32::try_from(expected_soa_len)?,
-                u32::try_from(cof_bytes.len())?,
-            ),
-            None => (0, 0),
+        let cofactor_arena_offset = if cofactor_sub_arena.is_some() {
+            u32::try_from(expected_soa_len)?
+        } else {
+            0
         };
         let gap_arena_offset = if gap_sub_arena.is_some() {
             u32::try_from(expected_soa_len + cof_len)?
@@ -1491,8 +1516,11 @@ impl StructureVaultWriter {
         let conf_count_offset = u32::try_from(
             base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + u16_col_bytes,
         )?;
-        let license_col_offset = u32::try_from(
+        let release_date_offset = u32::try_from(
             base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
+        )?;
+        let license_col_offset = u32::try_from(
+            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 3 * u16_col_bytes,
         )?;
         let total_soa_len = expected_soa_len + cof_len + gap_len + asm_len + ref_len;
         let mut buf = vec![0u8; total_soa_len];
@@ -1502,9 +1530,9 @@ impl StructureVaultWriter {
             u8_col_offsets,
             resolution_offset,
             conf_count_offset,
+            release_date_offset,
             license_col_offset,
             cofactor_arena_offset,
-            cofactor_index_byte_len,
             gap_arena_offset,
         };
         buf[..base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
@@ -1528,6 +1556,7 @@ impl StructureVaultWriter {
             u8_col_offsets,
             resolution_offset,
             conf_count_offset,
+            release_date_offset,
             license_col_offset,
             stats_acc: P3dColumnStatsAccumulator::new_boxed(),
         })

@@ -629,6 +629,7 @@ pub(super) fn decode_structure_entry(
             item.parsed.source = src;
         }
         let full_chain_len = item.parsed.full_chain_len;
+        let release_date = item.parsed.release_date;
         let ref_segments = std::mem::take(&mut item.parsed.ref_segments);
         let ligand_contacts = std::mem::take(&mut item.parsed.ligand_contacts);
         let (seqres_full_len, seqres_n_lead) = if item.parsed.source.is_experimental() {
@@ -649,6 +650,7 @@ pub(super) fn decode_structure_entry(
                 chain_input,
                 license_override,
             )?
+            .with_release_date(release_date)
             .with_full_chain_len(full_chain_len)
             .with_seqres_metrics(seqres_full_len, seqres_n_lead)
             .with_assembly_entry(asm_meta, asm_eid)

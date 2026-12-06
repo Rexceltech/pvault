@@ -453,43 +453,79 @@ fn test_resolve_and_load_matching_chain_strips_expression_tags_and_rejects_colli
 }
 
 #[test]
-fn test_p3d_v5_plain_omits_optional_sub_arenas_and_rejects_stale_v4_and_v3() {
-    use crate::p3d::format::{P3D_HEADER_OFFSET, P3D_VERSION};
+fn test_p3d_v6_plain_release_dates_and_rejects_stale_v5_v4_v3() {
+    use crate::p3d::format::{CrossTableJoinKey, P3D_HEADER_OFFSET, P3D_VERSION};
+    use pvault_core::types::StructureReleaseDate;
 
     let dir = tempfile::tempdir().expect("tempdir");
     // Vault with no assembly or chimeric segment metadata omits PV3DASM2 and PV3DREF1 (0 B overhead)
-    let plain_path = dir.path().join("plain_v5.p3d");
+    let plain_path = dir.path().join("plain_v6.p3d");
     let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
+    let seq_b: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[(i + 3) % 20]).collect();
+    let rel_date = StructureReleaseDate::parse_iso_ymd("1996-03-08").expect("1996-03-08");
     let mut plain_writer = StructureVaultWriter::new();
     plain_writer
-        .add_chain(make_ideal_test_chain("1PLN_A", None, 0, seq_a, 1.8))
-        .expect("add plain");
+        .add_chain_with_release_date(
+            make_ideal_test_chain("1PLN_A", None, 0, seq_a, 1.8),
+            Some(rel_date),
+        )
+        .expect("add dated plain");
+    plain_writer
+        .add_chain(make_ideal_test_chain("1PLN_B", None, 0, seq_b, 2.2))
+        .expect("add undated plain");
     plain_writer.finish(&plain_path).expect("finish plain");
     let plain_reader = StructureVaultReader::open_path(&plain_path).expect("open plain");
     assert_eq!(plain_reader.index_view().header().version, P3D_VERSION);
-    assert_eq!(P3D_VERSION, 5);
+    assert_eq!(P3D_VERSION, 6);
     assert!(!plain_reader.index_view().soa_3d().has_assembly_sub_arena());
     assert!(!plain_reader.index_view().soa_3d().has_ref_seq_sub_arena());
+    let summary = plain_reader.index_view().soa_3d().summarize_release_dates();
+    assert_eq!(summary.populated_chains, 1);
+    assert_eq!(summary.total_chains, 2);
+    assert_eq!(summary.min_date, Some(rel_date));
+    assert_eq!(summary.max_date, Some(rel_date));
+
+    let hits_a = plain_reader.resolve_join(CrossTableJoinKey::ByAccession("1PLN_A"));
+    assert_eq!(hits_a.len(), 1);
+    let mut loaded_a = plain_reader.load_chain(hits_a[0]).expect("load 1PLN_A");
+    assert_eq!(loaded_a.release_date, Some(rel_date));
+    assert!(loaded_a.slice_to_range(2..20));
+    assert_eq!(
+        loaded_a.release_date,
+        Some(rel_date),
+        "slice_to_range must preserve release_date"
+    );
+
+    let hits_b = plain_reader.resolve_join(CrossTableJoinKey::ByAccession("1PLN_B"));
+    assert_eq!(hits_b.len(), 1);
+    let loaded_b = plain_reader.load_chain(hits_b[0]).expect("load 1PLN_B");
+    assert_eq!(loaded_b.release_date, None);
     let cid0 = P3dChainId::new(0).expect("cid0");
     assert!(plain_reader.chain_assembly_meta(cid0).is_none());
     assert!(plain_reader.assembly_ops_for_chain(cid0).is_empty());
     assert!(plain_reader.chain_ref_segments(cid0).is_empty());
 
-    // Reject stale v4 and v3 headers cleanly with an actionable re-ingest hint via page-aligned mmap
+    // Reject stale v5, v4, and v3 headers cleanly with an actionable re-ingest hint via page-aligned mmap
     let plain_bytes = std::fs::read(&plain_path).expect("read plain bytes");
-    for stale_ver in [3u8, 4u8] {
+    for stale_ver in [3u8, 4u8, 5u8] {
         let mut stale_bytes = plain_bytes.clone();
         stale_bytes[P3D_HEADER_OFFSET + 8] = stale_ver;
         let stale_path = dir.path().join(format!("stale_v{stale_ver}.p3d"));
         std::fs::write(&stale_path, &stale_bytes).expect("write stale p3d");
-        let err = StructureVaultReader::open_path(&stale_path)
-            .err()
-            .expect("stale p3d version must fail closed");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("v5") && msg.contains("ingest-3d"),
-            "stale v{stale_ver} error must include actionable v5 re-ingest hint, got: {msg}"
-        );
+        for err in [
+            StructureVaultReader::open_path(&stale_path)
+                .err()
+                .expect("stale p3d version must fail closed on open_path"),
+            StructureVaultReader::open_path_for_merge(&stale_path)
+                .err()
+                .expect("stale p3d version must fail closed on open_path_for_merge"),
+        ] {
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("v6") && msg.contains("ingest-3d"),
+                "stale v{stale_ver} error must include actionable v6 re-ingest hint, got: {msg}"
+            );
+        }
     }
 }
 

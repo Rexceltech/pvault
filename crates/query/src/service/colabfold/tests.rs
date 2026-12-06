@@ -210,6 +210,8 @@ fn template_hit_composite_score_rewards_modality_specific_quality() {
 
 #[test]
 fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
+    use pvault_core::types::{ExperimentalResolution, StructureReleaseDate};
+
     let residues = vec![Residue::A; 6];
     let angles = vec![(-1.0f32, -0.7f32, std::f32::consts::PI); 6];
     let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
@@ -230,6 +232,8 @@ fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
             is_experimental: true,
             mean_plddt: None,
             mean_b_factor: Some(23.0),
+            resolution: ExperimentalResolution::from_hundredths(220),
+            release_date: StructureReleaseDate::parse_iso_ymd("1997-04-15"),
             active_ranges: std::iter::once(0..6).collect(),
         },
         PendingMmcifChainSlice {
@@ -238,22 +242,54 @@ fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
             chain_id: P3dChainId::new(1).expect("valid"),
             accession: "1GLA_B".to_owned(),
             description: "HPr".to_owned(),
-            residues,
-            frame,
+            residues: residues.clone(),
+            frame: frame.clone(),
             span_start_1based: 1,
             is_experimental: true,
             mean_plddt: None,
             mean_b_factor: Some(23.0),
+            resolution: ExperimentalResolution::from_hundredths(195),
+            release_date: StructureReleaseDate::parse_iso_ymd("1996-03-08"),
+            active_ranges: std::iter::once(0..6).collect(),
+        },
+        PendingMmcifChainSlice {
+            template_id: "2unk".to_owned(),
+            pdb_chain_id: "A".to_owned(),
+            chain_id: P3dChainId::new(2).expect("valid"),
+            accession: "2UNK_A".to_owned(),
+            description: "Undated".to_owned(),
+            residues,
+            frame,
+            span_start_1based: 1,
+            is_experimental: false,
+            mean_plddt: Some(90),
+            mean_b_factor: None,
+            resolution: None,
+            release_date: None,
             active_ranges: std::iter::once(0..6).collect(),
         },
     ];
 
     let cifs = coalesce_pending_cif_slices(&slices);
-    assert_eq!(cifs.len(), 1);
+    assert_eq!(cifs.len(), 2);
     assert_eq!(cifs[0].0, "1gla.cif");
     let cif_text = String::from_utf8_lossy(&cifs[0].1);
     assert!(cif_text.contains(" A 1 1 ? "));
     assert!(cif_text.contains(" B 2 1 ? "));
+    assert!(
+        cif_text.contains("_pdbx_audit_revision_history.revision_date 1996-03-08\n"),
+        "include_cif=true must emit earliest authentic release date, got:\n{cif_text}"
+    );
+    assert!(!cif_text.contains("1970-01-01"));
+    assert!(
+        cif_text.contains("_refine.ls_d_res_high 1.95\n"),
+        "include_cif=true must emit best resolution, got:\n{cif_text}"
+    );
+
+    assert_eq!(cifs[1].0, "2unk.cif");
+    let unk_text = String::from_utf8_lossy(&cifs[1].1);
+    assert!(unk_text.contains("_pdbx_audit_revision_history.revision_date 1970-01-01\n"));
+    assert!(unk_text.contains("_refine.ls_d_res_high ?\n"));
 }
 
 fn build_colabfold_test_p3d(dir: &std::path::Path) -> StructureVaultReader<LocalP3dMmapStorage> {

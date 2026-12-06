@@ -7,7 +7,7 @@ use super::assembly::{
 };
 use core::num::NonZeroU16;
 use pvault_core::types::{
-    ExperimentalResolution, RawRefSeqSegment, Residue, StructureSource, TaxId,
+    ExperimentalResolution, RawRefSeqSegment, Residue, StructureReleaseDate, StructureSource, TaxId,
 };
 use std::fmt::Write as _;
 
@@ -389,6 +389,12 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) tax_id: Option<TaxId>,
     pub(super) source: Option<StructureSource>,
     pub(super) resolution: Option<ExperimentalResolution>,
+    /// Tier 1 primary public release date (`_pdbx_audit_revision_history.revision_date` / PDB `REVDAT 1`).
+    pub(super) primary_revision_date: Option<StructureReleaseDate>,
+    /// Tier 2 legacy mmCIF initial public release date (`_database_PDB_rev.date`).
+    pub(super) legacy_pdb_rev_date: Option<StructureReleaseDate>,
+    /// Tier 3 deposition-date fallback (`_database_PDB_rev.date_original`, `_pdbx_database_status.recvd_initial_deposition_date`, PDB `HEADER`).
+    pub(super) fallback_deposition_date: Option<StructureReleaseDate>,
     pub(super) global_plddt: Option<f32>,
     pub(super) ref_align: ChainRefAlignment,
     pub(super) full_chain_len: u32,
@@ -688,6 +694,48 @@ fn classify_chain_ref_segments(
 }
 
 impl ExtractedStructureMeta {
+    #[inline]
+    fn record_earliest_date(
+        slot: &mut Option<StructureReleaseDate>,
+        cand: Option<StructureReleaseDate>,
+    ) {
+        if let Some(d) = cand
+            && slot.is_none_or(|prev| d < prev)
+        {
+            *slot = Some(d);
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_primary_revision_date(&mut self, cand: Option<StructureReleaseDate>) {
+        Self::record_earliest_date(&mut self.primary_revision_date, cand);
+    }
+
+    #[inline]
+    pub(super) fn record_legacy_pdb_rev_date(&mut self, cand: Option<StructureReleaseDate>) {
+        Self::record_earliest_date(&mut self.legacy_pdb_rev_date, cand);
+    }
+
+    #[inline]
+    pub(super) fn record_fallback_deposition_date(&mut self, cand: Option<StructureReleaseDate>) {
+        Self::record_earliest_date(&mut self.fallback_deposition_date, cand);
+    }
+
+    /// Resolves the entry-level release date strictly preserving `release_date > deposition_date`
+    /// precedence (`INV-P3D-RELEASE-DATE-PRECEDENCE-3`):
+    /// `primary_revision_date > legacy_pdb_rev_date > fallback_deposition_date`.
+    #[inline]
+    #[must_use]
+    pub(super) const fn effective_release_date(&self) -> Option<StructureReleaseDate> {
+        if self.primary_revision_date.is_some() {
+            self.primary_revision_date
+        } else if self.legacy_pdb_rev_date.is_some() {
+            self.legacy_pdb_rev_date
+        } else {
+            self.fallback_deposition_date
+        }
+    }
+
     /// Counts distinct polymer entities (`!strand_ids.is_empty() || full_chain_len > 0`),
     /// falling back to `entities.len()` only when no `_entity_poly` rows were present
     /// (`INV-PDB-ENTITY-GENE-ISOLATION-10`).

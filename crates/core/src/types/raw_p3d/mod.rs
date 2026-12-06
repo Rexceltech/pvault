@@ -171,7 +171,7 @@ pub enum P3dSectionKind {
     ConformationDir = 2,
     /// Section 3: 64-byte-aligned 5-bit `State3Di` Structural Alphabet Arena (`state3di_checkpoints` + `packed_3di`).
     State3DiArena = 3,
-    /// Section 4: Columnar 3D Structural Metadata Arena (`SoaStructure3dView`, `PV3DSOA2` + optional `PV3DCOF1` sub-arena).
+    /// Section 4: Columnar 3D Structural Metadata Arena (`SoaStructure3dView`, `PV3DSOA3` + optional `PV3DCOF2`/`PV3DGAP1`/`PV3DASM2`/`PV3DREF1` sub-arenas).
     ChainMetadataArena = 4,
     /// Section 5: 3D Conformation Frame Arena (`AnchoredTorsionFrame` State 0 + rANS `ConformationDelta`).
     ConformationArena = 5,
@@ -219,8 +219,12 @@ impl P3dSectionKind {
 /// 8-byte sidecar magic for the Phase 3 Columnar 3D Structural Sidecar (`"PV3DSID2"`).
 pub const PV3D_SIDECAR_MAGIC: [u8; 8] = *b"PV3DSID2";
 
-/// 8-byte magic identifier for the Phase 3 `SoaStructure3dView` header (`"PV3DSOA2"`).
-pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA2";
+/// 8-byte magic identifier for the `.p3d` v6 `SoaStructure3dView` header (`"PV3DSOA3"`, `INV-P3D-V6-RELEASE-DATE-1`).
+pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA3";
+
+/// Retired legacy `.p3d` v2..v5 `SoaStructure3dView` magic (`"PV3DSOA2"`), retained solely for
+/// fail-closed legacy detection and actionable `pvault ingest-3d` rebuild diagnostics.
+pub const PV3D_SOA_LEGACY_V2_MAGIC: [u8; 8] = *b"PV3DSOA2";
 
 /// 8-byte magic identifier for the Section 4 Per-Ligand Contact & Donor Chemistry Sub-Arena (`"PV3DCOF2"`, `INV-COF2-ALIGN-1`).
 pub const PV3D_COFACTOR_MAGIC: [u8; 8] = *b"PV3DCOF2";
@@ -1845,11 +1849,14 @@ impl Structure3dColumnId {
     }
 }
 
-/// 64-byte (`1 CPU cache line`) header at the start of `.p3d` Section 4 (`ChainMetadataArena`) in `PVAULT32` (`INV-P3-SOA-3D`).
+/// 64-byte (`1 CPU cache line`) header at the start of `.p3d` v6 Section 4 (`ChainMetadataArena`,
+/// `PV3DSOA3`, `INV-P3D-V6-RELEASE-DATE-1`).
 ///
-/// Bytes `0..48` preserve the exact binary layout of legacy 6-column `.p3d` vaults, `license_col_offset`
-/// occupies bytes `48..52`, `cofactor_arena_offset` occupies bytes `52..56`, `cofactor_index_byte_len`
-/// occupies bytes `56..60`, and `gap_arena_offset` occupies bytes `60..64` (`0` when absent).
+/// Followed immediately by 10 strictly 64-byte-aligned base columns (`6` base `u8` columns +
+/// `resolution_hundredths: [u16]` + `conf_counts: [u16]` + `release_date_days: [u16]` + mandatory
+/// `license_kind: [u8]`) ending at `expected_soa_structure3d_byte_len(num_chains)`, followed by
+/// optional 64-byte-aligned sub-arenas (`PV3DCOF2`, `PV3DGAP1`, `PV3DASM2`, `PV3DREF1`) and
+/// `RawP3dColumnStats`.
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSoaStructure3dHeader {
@@ -1858,9 +1865,9 @@ pub struct RawSoaStructure3dHeader {
     pub u8_col_offsets: [u32; Structure3dColumnId::BASE_U8_COL_COUNT],
     pub resolution_offset: u32,
     pub conf_count_offset: u32,
+    pub release_date_offset: u32,
     pub license_col_offset: u32,
     pub cofactor_arena_offset: u32,
-    pub cofactor_index_byte_len: u32,
     pub gap_arena_offset: u32,
 }
 
@@ -1868,10 +1875,9 @@ const _: () = assert!(core::mem::size_of::<RawSoaStructure3dHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<RawSoaStructure3dHeader>() == 64);
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, resolution_offset) == 40);
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, conf_count_offset) == 44);
-const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset) == 48);
-const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_arena_offset) == 52);
-const _: () =
-    assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_index_byte_len) == 56);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, release_date_offset) == 48);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset) == 52);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_arena_offset) == 56);
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, gap_arena_offset) == 60);
 
 /// Computes the 64-byte aligned byte length of a `[u8; num_chains]` column in `SoaStructure3dView`.
@@ -1887,18 +1893,6 @@ pub const fn aligned_p3d_u8_col_byte_len(num_chains: usize) -> usize {
 pub const fn aligned_p3d_u16_col_byte_len(num_chains: usize) -> usize {
     let bytes = num_chains * core::mem::size_of::<u16>();
     (bytes + 63) & !63
-}
-
-/// Computes the legacy 6-column byte length of `.p3d` Section 4 (`RawSoaStructure3dHeader` +
-/// `6 * pad64([u8; num_chains])` + `2 * pad64([u16; num_chains])`).
-#[inline]
-#[must_use]
-pub const fn expected_legacy_soa_structure3d_byte_len(num_chains: usize) -> usize {
-    let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
-    let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
-    core::mem::size_of::<RawSoaStructure3dHeader>()
-        + (Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes)
-        + (2 * u16_col_bytes)
 }
 
 /// Sentinel byte stored in Section 2 `RawConformationEntry::mean_quality_q` and Section 4
@@ -2010,8 +2004,9 @@ impl RawP3dColumnStats {
     }
 }
 
-/// Computes the exact 7-column byte length of `.p3d` Section 4 (`RawSoaStructure3dHeader` +
-/// `7 * pad64([u8; num_chains])` + `2 * pad64([u16; num_chains])`).
+/// Computes the exact `.p3d` v6 (`PV3DSOA3`) base byte length of Section 4
+/// (`RawSoaStructure3dHeader` + `7 * pad64([u8; num_chains])` + `3 * pad64([u16; num_chains])`,
+/// including `release_date_days: [u16; num_chains]`).
 #[inline]
 #[must_use]
 pub const fn expected_soa_structure3d_byte_len(num_chains: usize) -> usize {
@@ -2019,8 +2014,14 @@ pub const fn expected_soa_structure3d_byte_len(num_chains: usize) -> usize {
     let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
     core::mem::size_of::<RawSoaStructure3dHeader>()
         + (Structure3dColumnId::COUNT * u8_col_bytes)
-        + (2 * u16_col_bytes)
+        + (3 * u16_col_bytes)
 }
+
+const _: () = assert!(expected_soa_structure3d_byte_len(0) == 64);
+const _: () = assert!(expected_soa_structure3d_byte_len(1).is_multiple_of(64));
+const _: () = assert!(expected_soa_structure3d_byte_len(1) == 64 + 7 * 64 + 3 * 64);
+const _: () = assert!(expected_soa_structure3d_byte_len(33).is_multiple_of(64));
+const _: () = assert!(expected_soa_structure3d_byte_len(65).is_multiple_of(64));
 
 /// `.p3d` Section 2: 3D Conformation Directory Entry (32 bytes, 2 per 64B CPU cache line).
 #[repr(C, align(32))]
@@ -2212,9 +2213,11 @@ impl RawConformationEntry {
 }
 
 mod ref_segments;
+mod release_date;
 mod soa_view;
 
 pub use self::ref_segments::*;
+pub use self::release_date::*;
 pub use self::soa_view::*;
 
 #[cfg(test)]

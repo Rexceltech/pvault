@@ -1104,6 +1104,7 @@ fn finalize_parsed_structure_chain(
         tax_id: chain_meta.tax_id,
         source,
         resolution: chain_meta.resolution,
+        release_date: meta.effective_release_date(),
         models: entry.models,
         bound_cofactors,
         cofactor_contact_positions,

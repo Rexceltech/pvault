@@ -1109,3 +1109,40 @@ fn score_dms_cli_enforces_mpnn_precedence_and_emits_two_column_csv_with_summary_
         Some("disabled_by_flag")
     );
 }
+
+#[test]
+fn inspect_p3d_release_date_summary_formats_text_and_json() {
+    use super::inspect::{format_p3d_release_dates_text, p3d_release_dates_json};
+    use pvault_core::types::{ReleaseDateSummary, StructureReleaseDate};
+
+    let empty = ReleaseDateSummary {
+        populated_chains: 0,
+        total_chains: 12,
+        min_date: None,
+        max_date: None,
+    };
+    assert_eq!(format_p3d_release_dates_text(empty), "0 / 12 chains (none)");
+    let empty_j = p3d_release_dates_json(empty);
+    assert_eq!(empty_j["populated_chains"], 0);
+    assert_eq!(empty_j["total_chains"], 12);
+    assert!(empty_j["min"].is_null());
+    assert!(empty_j["max"].is_null());
+
+    let d1 = StructureReleaseDate::parse_iso_ymd("1976-05-19").expect("d1");
+    let d2 = StructureReleaseDate::parse_iso_ymd("2026-12-05").expect("d2");
+    let populated = ReleaseDateSummary {
+        populated_chains: 9,
+        total_chains: 12,
+        min_date: Some(d1),
+        max_date: Some(d2),
+    };
+    assert_eq!(
+        format_p3d_release_dates_text(populated),
+        "9 / 12 chains (1976-05-19 .. 2026-12-05)"
+    );
+    let pop_j = p3d_release_dates_json(populated);
+    assert_eq!(pop_j["populated_chains"], 9);
+    assert_eq!(pop_j["total_chains"], 12);
+    assert_eq!(pop_j["min"].as_str(), Some("1976-05-19"));
+    assert_eq!(pop_j["max"].as_str(), Some("2026-12-05"));
+}

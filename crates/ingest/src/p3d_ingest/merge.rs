@@ -144,6 +144,7 @@ fn prepare_multi_conf_merged_chain(
 
     let seqres_full_len = resolved.seqres_full_len;
     let seqres_n_lead = resolved.seqres_n_lead;
+    let release_date = resolved.release_date;
     let ref_segments = resolved.ref_segments;
     let ligand_contacts = resolved.ligand_contacts;
     Ok(StructureVaultWriter::prepare_chain_input_with_license(
@@ -166,6 +167,7 @@ fn prepare_multi_conf_merged_chain(
         },
         Some(license),
     )?
+    .with_release_date(release_date)
     .with_seqres_metrics(seqres_full_len, seqres_n_lead)
     .with_ref_segments(ref_segments)
     .with_ligand_contacts(ligand_contacts))
@@ -256,6 +258,7 @@ fn build_zero_redecode_merged_chain(
                 .orig_termini
                 .unwrap_or(pvault_core::types::SequenceTermini::NONE),
             resolution: soa.resolution(ctx.c_idx),
+            release_date: soa.release_date(ctx.c_idx),
             source: ctx.source,
             license: ctx.license,
             col0_quality_q: soa.mean_plddt_q(ctx.c_idx),

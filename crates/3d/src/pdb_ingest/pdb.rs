@@ -15,7 +15,9 @@ use super::chain_builder::{
 };
 use super::entity_meta::{ChainRefAlignment, ExtractedStructureMeta, RawStructRefSeqSegment};
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
-use pvault_core::types::{CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, TaxId};
+use pvault_core::types::{
+    CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, StructureReleaseDate, TaxId,
+};
 
 /// Stack-allocated per-chain `TER` terminator tracker within the active `MODEL` (`INV-S1B-7`).
 #[derive(Default)]
@@ -503,6 +505,44 @@ fn apply_pdb_dbref_record(
     false
 }
 
+fn parse_pdb_revdat1_date(line: &str) -> Option<StructureReleaseDate> {
+    let bytes = line.as_bytes();
+    if line.is_ascii()
+        && bytes.len() >= 22
+        && let Some(mod_num) = parse_u16_fast_bytes(&bytes[7..10])
+    {
+        if mod_num != 1 {
+            return None;
+        }
+        let end = bytes.len().min(23);
+        if let Some(d) = StructureReleaseDate::parse_pdb_dd_mmm_yy(&line[13..end]) {
+            return Some(d);
+        }
+    }
+    let mut toks = line.split_ascii_whitespace();
+    if toks.next() != Some("REVDAT") || toks.next() != Some("1") {
+        return None;
+    }
+    let third = toks.next()?;
+    if let Some(d) = StructureReleaseDate::parse_pdb_dd_mmm_yy(third) {
+        return Some(d);
+    }
+    if third.bytes().all(|b| b.is_ascii_digit()) {
+        return toks
+            .next()
+            .and_then(StructureReleaseDate::parse_pdb_dd_mmm_yy);
+    }
+    None
+}
+
+fn parse_pdb_header_date(line: &str) -> Option<StructureReleaseDate> {
+    if !line.is_ascii() || line.len() < 59 {
+        return None;
+    }
+    let end = line.len().min(60);
+    StructureReleaseDate::parse_pdb_dd_mmm_yy(&line[50..end])
+}
+
 #[inline]
 fn apply_pdb_metadata_line(
     line: &str,
@@ -521,13 +561,16 @@ fn apply_pdb_metadata_line(
         state.ter_set.reset();
     } else if line.starts_with("REMARK 350") {
         state.remark350.feed_line(line, meta);
+    } else if line.starts_with("REVDAT") {
+        meta.record_primary_revision_date(parse_pdb_revdat1_date(line));
     } else if line.starts_with("HEADER") {
-        if line.len() >= 66 {
+        if line.is_ascii() && line.len() >= 66 {
             let id_code = line[62..66].trim();
             if !id_code.is_empty() && id_code != "0000" && meta.entry_id.is_empty() {
                 id_code.clone_into(&mut meta.entry_id);
             }
         }
+        meta.record_fallback_deposition_date(parse_pdb_header_date(line));
     } else if let Some(sid_rest) = line.strip_prefix("REMARK  99 ASTRAL SCOPe-sid:") {
         let sid = sid_rest.trim();
         if !sid.is_empty() {

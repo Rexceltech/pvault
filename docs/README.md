@@ -1,6 +1,6 @@
 # `pvault` Documentation
 
-Welcome to the `pvault` user and developer documentation. This directory provides guides, walkthroughs, and reference material for building, ingesting, querying, and serving `.pvault` (`PVAULT31`) sequence vaults and `.p3d` (v5) 3D structure vaults.
+Welcome to the `pvault` user and developer documentation. This directory provides guides, walkthroughs, and reference material for building, ingesting, querying, and serving `.pvault` (`PVAULT31`) sequence vaults and `.p3d` (v6) 3D structure vaults.
 
 ## Guides & Walkthroughs
 
@@ -18,4 +18,4 @@ Welcome to the `pvault` user and developer documentation. This directory provide
    - Connecting AI agents (Claude Desktop, Cursor, Gemini CLI, custom MCP clients) to `pvault serve-mcp`.
    - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 16,384 B` bounded response guarantee across all 8 consolidated MCP tools.
 4. [**Container Architecture & Binary Formats (`architecture.md`)**](architecture.md)
-   - Overview of the `.pvault` (`PVAULT31`) and `.p3d` (v5 `PVAULT32`) zero-copy `mmap` section layouts, companion cold packs (`.pvpack` `PVPACK11` / `.p3d.pack`), and sidecars (`.p3d.p1d`, `dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`).
+   - Overview of the `.pvault` (`PVAULT31`) and `.p3d` (v6 `PVAULT32`) zero-copy `mmap` section layouts, companion cold packs (`.pvpack` `PVPACK11` / `.p3d.pack`), and sidecars (`.p3d.p1d`, `dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`).

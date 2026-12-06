@@ -107,7 +107,7 @@ fn test_vault_target_query_classification_and_catalog_resolution() -> anyhow::Re
 fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Result<()> {
     use pvault_core::types::{
         CanonicalSpan0, DatasetProvenance, ExperimentalResolution, LicenseKind, ProvenancePreset,
-        RawSoaStructure3dHeader, SoaStructure3dView, Structure3dColumnId, StructureSource,
+        RawSoaStructure3dHeader, SoaStructure3dView, StructureSource,
     };
     use pvault_ingest::p3d_ingest::{P3dIngestOptions, merge_p3d_vaults};
     use pvault_storage::p3d::{
@@ -129,42 +129,44 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             .contains("Mirdita et al.")
     );
 
-    // 2. Verify RawSoaStructure3dHeader 64-byte layout and legacy 6-column backward compatibility
+    // 2. Verify RawSoaStructure3dHeader 64-byte PV3DSOA3 layout and fail-closed PV3DSOA2 rejection
     assert_eq!(core::mem::size_of::<RawSoaStructure3dHeader>(), 64);
     assert_eq!(
-        core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset),
+        core::mem::offset_of!(RawSoaStructure3dHeader, release_date_offset),
         48
     );
-    let mut legacy_blocks = vec![bytemuck::Zeroable::zeroed(); 9];
-    legacy_blocks[0] = RawSoaStructure3dHeader {
-        magic: *b"PV3DSOA2",
+    assert_eq!(
+        core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset),
+        52
+    );
+    let mut v6_blocks: Vec<RawSoaStructure3dHeader> = vec![bytemuck::Zeroable::zeroed(); 11];
+    v6_blocks[0] = RawSoaStructure3dHeader {
+        magic: pvault_core::types::PV3D_SOA_MAGIC,
         num_chains: 2,
         u8_col_offsets: [64, 128, 192, 256, 320, 384],
         resolution_offset: 448,
         conf_count_offset: 512,
-        license_col_offset: 0, // Legacy 6-column .p3d file
+        release_date_offset: 576,
+        license_col_offset: 640,
         cofactor_arena_offset: 0,
-        cofactor_index_byte_len: 0,
         gap_arena_offset: 0,
     };
-    let legacy_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut legacy_blocks);
-    // SourceKind is column 2 (offset 192)
-    legacy_buf[192] = StructureSource::WwPdb.as_u8();
-    legacy_buf[193] = StructureSource::AlphaFold3.as_u8();
-    let legacy_soa = SoaStructure3dView::from_bytes(legacy_buf, 2).unwrap();
-    assert!(!legacy_soa.has_explicit_license_column());
+    let v6_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut v6_blocks);
+    v6_buf[192] = StructureSource::WwPdb.as_u8();
+    v6_buf[193] = StructureSource::AlphaFold3.as_u8();
+    v6_buf[640] = LicenseKind::Cc0PublicDomain.as_u8();
+    v6_buf[641] = LicenseKind::NonCommercialRestricted.as_u8();
+    let v6_soa = SoaStructure3dView::from_bytes(v6_buf, 2).expect("valid PV3DSOA3");
+    assert!(v6_soa.has_explicit_license_column());
+    assert_eq!(v6_soa.license_kind(0), Some(LicenseKind::Cc0PublicDomain));
     assert_eq!(
-        legacy_soa.license_kind(0),
-        Some(LicenseKind::Cc0PublicDomain)
-    );
-    assert_eq!(
-        legacy_soa.license_kind(1),
+        v6_soa.license_kind(1),
         Some(LicenseKind::NonCommercialRestricted)
     );
-    assert_eq!(
-        legacy_soa.u8_column(Structure3dColumnId::LicenseKind),
-        &[] as &[u8]
-    );
+    assert_eq!(v6_soa.release_date(0), None);
+    // Retired PV3DSOA2 header fails closed cleanly
+    v6_blocks[0].magic = pvault_core::types::PV3D_SOA_LEGACY_V2_MAGIC;
+    assert!(SoaStructure3dView::from_bytes(bytemuck::cast_slice(&v6_blocks), 2).is_none());
 
     // 3. Build a 1D .pvault with 2 sequences (P00533 and Q14118) stamped with UniRef30 (CC-BY-4.0) provenance
     let sto = concat!(

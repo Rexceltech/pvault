@@ -218,6 +218,32 @@ fn collect_p3d_sections_json(
     sections_json
 }
 
+pub(super) fn format_p3d_release_dates_text(
+    summary: pvault_core::types::ReleaseDateSummary,
+) -> String {
+    match (summary.min_date, summary.max_date) {
+        (Some(min_d), Some(max_d)) if summary.populated_chains > 0 => format!(
+            "{} / {} chains ({min_d} .. {max_d})",
+            summary.populated_chains, summary.total_chains
+        ),
+        _ => format!(
+            "{} / {} chains (none)",
+            summary.populated_chains, summary.total_chains
+        ),
+    }
+}
+
+pub(super) fn p3d_release_dates_json(
+    summary: pvault_core::types::ReleaseDateSummary,
+) -> serde_json::Value {
+    serde_json::json!({
+        "populated_chains": summary.populated_chains,
+        "total_chains": summary.total_chains,
+        "min": summary.min_date.map(|d| d.to_string()),
+        "max": summary.max_date.map(|d| d.to_string()),
+    })
+}
+
 fn inspect_standalone_p3d(
     args: &InspectArgs,
     explicit_mpnn_dir: Option<&std::path::Path>,
@@ -231,6 +257,7 @@ fn inspect_standalone_p3d(
     let sections_json = collect_p3d_sections_json(header, total_residues);
 
     let (sources_json, licenses_json) = compute_p3d_source_and_license_breakdown(&p3d);
+    let release_dates = view.soa_3d().summarize_release_dates();
     let p1d_view = p3d.companion_p1d().index_view();
     let (biophys_fp_hex, biophys_fp_status) =
         format_biophys_algo_fingerprint(p1d_view.soa_biophys().as_ref());
@@ -253,6 +280,7 @@ fn inspect_standalone_p3d(
             "total_residues": total_residues,
             "biophys_algo_fingerprint": biophys_fp_hex,
             "biophys_algo_fingerprint_status": biophys_fp_status,
+            "release_dates": p3d_release_dates_json(release_dates),
             "sources": sources_json,
             "licenses": licenses_json,
             "structure_sources": p3d.source_breakdown(),
@@ -265,7 +293,7 @@ fn inspect_standalone_p3d(
     }
 
     println!(
-        "3D Structure Vault (.p3d): {}\n  Version:              {}\n  Chains:               {}\n  Conformations:        {}\n  Total Residues:       {}\n  Packed 5-bit Seq:     {}\n  BiophysAlgo:          {} ({})",
+        "3D Structure Vault (.p3d): {}\n  Version:              {}\n  Chains:               {}\n  Conformations:        {}\n  Total Residues:       {}\n  Packed 5-bit Seq:     {}\n  BiophysAlgo:          {} ({})\n  Release Dates:        {}",
         args.vault.display(),
         header.version,
         header.num_chains,
@@ -274,6 +302,7 @@ fn inspect_standalone_p3d(
         has_packed_residues,
         biophys_fp_hex.as_deref().unwrap_or("none"),
         biophys_fp_status,
+        format_p3d_release_dates_text(release_dates),
     );
     if !sources_json.is_empty() {
         println!("  Dataset Sources:");

@@ -14,8 +14,8 @@ use pvault_core::types::{
     P3dChainId, P3dSectionKind, PV3D_SIDECAR_MAGIC, ProvenanceView, RawAssemblyOp,
     RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry, RawRefSeqSegment,
     RefSegmentTarget, STATE3DI_CHECKPOINT_STRIDE, SidecarHeader, SidecarKind, SoaStructure3dView,
-    StructureSource, expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
-    is_valid_soa_section4_tail_len, validate_chain_ref_segments_bijection,
+    StructureSource, expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
+    validate_chain_ref_segments_bijection,
 };
 
 /// Maximum number of `.p3d` chains validated via full $O(N_{\text{chains}})$ relational scan
@@ -124,11 +124,16 @@ impl<'a> P3dPinnedIndexView<'a> {
         num_chains: usize,
     ) -> anyhow::Result<SoaStructure3dView<'a>> {
         let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
-        let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
         let stats_size = core::mem::size_of::<RawP3dColumnStats>();
         let soa_3d =
             SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
-                if SoaStructure3dView::detect_legacy_cofactor_v1_magic(metadata_arena) {
+                if SoaStructure3dView::detect_legacy_soa_v2_magic(metadata_arena) {
+                    anyhow::anyhow!(
+                        "Unsupported legacy .p3d Section 4 SoA magic \"PV3DSOA2\" \
+                         (expected \"PV3DSOA3\" with release_date_days column; rebuild .p3d via \
+                         `pvault ingest-3d`)"
+                    )
+                } else if SoaStructure3dView::detect_legacy_cofactor_v1_magic(metadata_arena) {
                     anyhow::anyhow!(
                         "Unsupported legacy .p3d Section 4 cofactor sub-arena magic \"PV3DCOF1\" \
                          (expected \"PV3DCOF2\" per-ligand chemistry format; rebuild .p3d via \
@@ -145,18 +150,13 @@ impl<'a> P3dPinnedIndexView<'a> {
             && !soa_3d.has_assembly_sub_arena()
             && !soa_3d.has_ref_seq_sub_arena()
         {
-            let base_soa_len = if soa_3d.has_explicit_license_column() {
-                expected_soa_len
-            } else {
-                expected_legacy_soa_len
-            };
             let valid_tail = metadata_arena
                 .len()
-                .checked_sub(base_soa_len)
+                .checked_sub(expected_soa_len)
                 .is_some_and(is_valid_soa_section4_tail_len);
             if !valid_tail {
                 anyhow::bail!(
-                    "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {base_soa_len} (+{stats_size} or legacy 5184 stats) for {num_chains} chains",
+                    "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} (+{stats_size} or legacy 5184 stats) for {num_chains} chains",
                     metadata_arena.len()
                 );
             }

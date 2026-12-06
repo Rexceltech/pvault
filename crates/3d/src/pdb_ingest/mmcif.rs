@@ -19,8 +19,8 @@ use super::entity_meta::{
 };
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{
-    CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, Residue, StructureSource,
-    TaxId,
+    CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, Residue,
+    StructureReleaseDate, StructureSource, TaxId,
 };
 
 const MAX_MMCIF_COLS: usize = 48;
@@ -1190,7 +1190,30 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
             val.clone_into(&mut meta.pending_scalar_chem_comp.comp_type);
             meta.flush_pending_scalar_chem_comp();
         }
-        _ => apply_mmcif_assembly_kv(key, val, meta),
+        _ => {
+            if !apply_mmcif_release_date_kv(key, val, meta) {
+                apply_mmcif_assembly_kv(key, val, meta);
+            }
+        }
+    }
+}
+
+fn apply_mmcif_release_date_kv(key: &str, val: &str, meta: &mut ExtractedStructureMeta) -> bool {
+    match key {
+        "_pdbx_audit_revision_history.revision_date" => {
+            meta.record_primary_revision_date(StructureReleaseDate::parse_iso_ymd(val));
+            true
+        }
+        "_database_PDB_rev.date" => {
+            meta.record_legacy_pdb_rev_date(StructureReleaseDate::parse_iso_ymd(val));
+            true
+        }
+        "_database_PDB_rev.date_original"
+        | "_pdbx_database_status.recvd_initial_deposition_date" => {
+            meta.record_fallback_deposition_date(StructureReleaseDate::parse_iso_ymd(val));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1249,6 +1272,9 @@ enum MmcifMetadataTableKind {
     MaQaMetric = 8,
     MaQaMetricGlobal = 9,
     ChemComp = 10,
+    PdbxAuditRevisionHistory = 11,
+    DatabasePdbRev = 12,
+    PdbxDatabaseStatus = 13,
 }
 
 impl MmcifMetadataTableKind {
@@ -1276,6 +1302,12 @@ impl MmcifMetadataTableKind {
             Some(Self::MaQaMetricGlobal)
         } else if col_tag.starts_with("_chem_comp.") {
             Some(Self::ChemComp)
+        } else if col_tag.starts_with("_pdbx_audit_revision_history.") {
+            Some(Self::PdbxAuditRevisionHistory)
+        } else if col_tag.starts_with("_database_PDB_rev.") {
+            Some(Self::DatabasePdbRev)
+        } else if col_tag.starts_with("_pdbx_database_status.") {
+            Some(Self::PdbxDatabaseStatus)
         } else {
             None
         }
@@ -1597,7 +1629,16 @@ impl MmcifStandardMetaTable {
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.id")
                 | (MmcifMetadataTableKind::MaQaMetric, "_ma_qa_metric.id")
                 | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.metric_id")
-                | (MmcifMetadataTableKind::ChemComp, "_chem_comp.id") => {
+                | (MmcifMetadataTableKind::ChemComp, "_chem_comp.id")
+                | (
+                    MmcifMetadataTableKind::PdbxAuditRevisionHistory,
+                    "_pdbx_audit_revision_history.revision_date",
+                )
+                | (MmcifMetadataTableKind::DatabasePdbRev, "_database_PDB_rev.date")
+                | (
+                    MmcifMetadataTableKind::PdbxDatabaseStatus,
+                    "_pdbx_database_status.recvd_initial_deposition_date",
+                ) => {
                     table.col_a = Some(idx);
                 }
                 (MmcifMetadataTableKind::Entity, "_entity.pdbx_description")
@@ -1610,7 +1651,8 @@ impl MmcifStandardMetaTable {
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.entity_id")
                 | (MmcifMetadataTableKind::MaQaMetric, "_ma_qa_metric.name")
                 | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.model_id")
-                | (MmcifMetadataTableKind::ChemComp, "_chem_comp.type") => {
+                | (MmcifMetadataTableKind::ChemComp, "_chem_comp.type")
+                | (MmcifMetadataTableKind::DatabasePdbRev, "_database_PDB_rev.date_original") => {
                     table.col_b = Some(idx);
                 }
                 (
@@ -1667,6 +1709,24 @@ impl MmcifStandardMetaTable {
                 self.apply_ma_qa_metric_global_row(row, meta);
             }
             MmcifMetadataTableKind::ChemComp => self.apply_chem_comp_row(row, meta),
+            MmcifMetadataTableKind::PdbxAuditRevisionHistory => {
+                if let Some(d) = Self::cell(self.col_a, row) {
+                    meta.record_primary_revision_date(StructureReleaseDate::parse_iso_ymd(d));
+                }
+            }
+            MmcifMetadataTableKind::DatabasePdbRev => {
+                if let Some(d) = Self::cell(self.col_a, row) {
+                    meta.record_legacy_pdb_rev_date(StructureReleaseDate::parse_iso_ymd(d));
+                }
+                if let Some(d) = Self::cell(self.col_b, row) {
+                    meta.record_fallback_deposition_date(StructureReleaseDate::parse_iso_ymd(d));
+                }
+            }
+            MmcifMetadataTableKind::PdbxDatabaseStatus => {
+                if let Some(d) = Self::cell(self.col_a, row) {
+                    meta.record_fallback_deposition_date(StructureReleaseDate::parse_iso_ymd(d));
+                }
+            }
             MmcifMetadataTableKind::StructRefSeq
             | MmcifMetadataTableKind::StructOperList
             | MmcifMetadataTableKind::StructAssemblyGen => {}

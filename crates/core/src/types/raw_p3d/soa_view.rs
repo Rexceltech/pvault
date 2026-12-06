@@ -4,53 +4,18 @@ use super::{
     CofactorCode, CofactorSubArenaLayout, ExperimentalResolution, LigandContactEntry,
     MAX_ASSEMBLY1_OPS_PER_ENTRY, P3D_NO_ASSEMBLY_ENTRY, PV3D_ASSEMBLY_MAGIC,
     PV3D_COFACTOR_LEGACY_V1_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_REF_SEG_MAGIC,
-    PV3D_SOA_MAGIC, PolymerGapRun, RawAssemblyOp, RawAssemblyOpSubArenaHeader,
-    RawChainAssemblyMeta, RawCofactorSubArenaHeader, RawLigandChemistryDesc, RawP3dColumnStats,
-    RawPolymerGapSubArenaHeader, RawRefSeqSegment, RawRefSeqSegmentSubArenaHeader,
-    RawSoaStructure3dHeader, RefSegmentTarget, RefSeqSubArenaView, Structure3dColumnId,
-    aligned_p3d_u8_col_byte_len, decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
+    PV3D_SOA_LEGACY_V2_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun, RawAssemblyOp,
+    RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
+    RawLigandChemistryDesc, RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawRefSeqSegment,
+    RawRefSeqSegmentSubArenaHeader, RawSoaStructure3dHeader, RefSegmentTarget, RefSeqSubArenaView,
+    ReleaseDateSummary, Structure3dColumnId, StructureReleaseDate, aligned_p3d_u8_col_byte_len,
+    aligned_p3d_u16_col_byte_len, decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
     effective_target_atom_len_for_segments, expected_assembly_sub_arena_layout,
-    expected_cofactor_sub_arena_layout, expected_legacy_soa_structure3d_byte_len,
-    expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
+    expected_cofactor_sub_arena_layout, expected_soa_structure3d_byte_len,
+    is_valid_soa_section4_tail_len,
 };
 use crate::types::ids::StructureSource;
 use crate::types::provenance::LicenseKind;
-
-#[inline]
-#[must_use]
-const fn license_range_to_source_lut(lo: u8, hi: u8) -> [u64; 4] {
-    let mut lut = [0u64; 4];
-    let mut s = 0usize;
-    while s <= 255 {
-        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
-        if let Some(src) = StructureSource::from_u8(s as u8) {
-            let lic = src.default_license_kind().as_u8();
-            if lic >= lo && lic <= hi {
-                lut[s >> 6] |= 1u64 << (s & 63);
-            }
-        }
-        s += 1;
-    }
-    lut
-}
-
-#[inline]
-#[must_use]
-const fn license_lut_to_source_lut(lic_lut: &[u64; 4]) -> [u64; 4] {
-    let mut lut = [0u64; 4];
-    let mut s = 0usize;
-    while s <= 255 {
-        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
-        if let Some(src) = StructureSource::from_u8(s as u8) {
-            let lic = src.default_license_kind().as_u8();
-            if (lic_lut[(lic >> 6) as usize] & (1u64 << (lic & 63))) != 0 {
-                lut[s >> 6] |= 1u64 << (s & 63);
-            }
-        }
-        s += 1;
-    }
-    lut
-}
 
 #[inline]
 #[must_use]
@@ -397,26 +362,14 @@ impl CompiledStructure3dPredicate {
                 if !modality.matches_source_raw(soa.source_kind(chain_idx)) {
                     return false;
                 }
-                let v = if *col == Structure3dColumnId::LicenseKind
-                    && !soa.has_explicit_license_column()
-                {
-                    soa.license_kind_raw(chain_idx)
-                } else {
-                    soa.u8_column(*col)[chain_idx]
-                };
+                let v = soa.u8_column(*col)[chain_idx];
                 v >= *lo && v <= *hi
             }
             Self::U8Lut { col, modality, lut } => {
                 if !modality.matches_source_raw(soa.source_kind(chain_idx)) {
                     return false;
                 }
-                let v = if *col == Structure3dColumnId::LicenseKind
-                    && !soa.has_explicit_license_column()
-                {
-                    soa.license_kind_raw(chain_idx)
-                } else {
-                    soa.u8_column(*col)[chain_idx]
-                };
+                let v = soa.u8_column(*col)[chain_idx];
                 (lut[(v >> 6) as usize] & (1u64 << (v & 63))) != 0
             }
             Self::ResolutionRange {
@@ -464,14 +417,6 @@ impl CompiledStructure3dPredicate {
                 lo,
                 hi,
             } => {
-                if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
-                    let src_lut = license_range_to_source_lut(*lo, *hi);
-                    let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
-                        [base_chain_idx..base_chain_idx + n];
-                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut)
-                        & modality.source_mask64(soa, base_chain_idx, n)
-                        & valid_mask;
-                }
                 let padded_col = soa.u8_column_padded(*col);
                 let simd_len = (padded_col.len().saturating_sub(base_chain_idx))
                     .min(n.next_multiple_of(32).min(64));
@@ -483,14 +428,6 @@ impl CompiledStructure3dPredicate {
                     & valid_mask
             }
             Self::U8Lut { col, modality, lut } => {
-                if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
-                    let src_lut = license_lut_to_source_lut(lut);
-                    let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
-                        [base_chain_idx..base_chain_idx + n];
-                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut)
-                        & modality.source_mask64(soa, base_chain_idx, n)
-                        & valid_mask;
-                }
                 let col_slice = &soa.u8_column(*col)[base_chain_idx..base_chain_idx + n];
                 crate::simd::eval_u8_lut_mask64(col_slice, lut)
                     & modality.source_mask64(soa, base_chain_idx, n)
@@ -1323,18 +1260,6 @@ enum SubArenaValidationMode {
 
 const _: () = assert!(core::mem::size_of::<Option<SubArenaValidationMode>>() == 1);
 
-/// Presence of the explicit 7th `LicenseKind` `u8` column in `.p3d` Section 4.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum LegacyLicenseColumnMode {
-    /// Modern 7-column `SoaStructure3dView` layout (`hdr.license_col_offset != 0`).
-    ExplicitColumn = 0,
-    /// Legacy 6-column `.p3d` layout (`hdr.license_col_offset == 0`); derive `LicenseKind` from `SourceKind`.
-    LegacyDerivedFromSource = 1,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<LegacyLicenseColumnMode>>() == 1);
-
 struct ParsedOptionalSubArenas<'a> {
     cofactors: CofactorSubArenaView<'a>,
     polymer_gaps: PolymerGapSubArenaView<'a>,
@@ -1343,15 +1268,131 @@ struct ParsedOptionalSubArenas<'a> {
     tail_offset: usize,
 }
 
-/// Zero-copy Structure-of-Arrays (`SoA`) view over the structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
+struct ParsedBaseColumns<'a> {
+    u8_columns: [&'a [u8]; Structure3dColumnId::COUNT],
+    u8_columns_padded: [&'a [u8]; Structure3dColumnId::COUNT],
+    resolution_hundredths: &'a [u16],
+    conf_counts: &'a [u16],
+    release_date_days: &'a [u16],
+    base_soa_end: usize,
+}
+
+#[inline]
+fn parse_aligned_u16_column(
+    section_bytes: &[u8],
+    offset: usize,
+    expected_offset: usize,
+    u16_byte_len: usize,
+    u16_padded_len: usize,
+) -> Option<&[u16]> {
+    if offset != expected_offset || !offset.is_multiple_of(64) {
+        return None;
+    }
+    let padded_end = offset.checked_add(u16_padded_len)?;
+    let _ = section_bytes.get(offset..padded_end)?;
+    let end = offset.checked_add(u16_byte_len)?;
+    let raw = section_bytes.get(offset..end)?;
+    if raw.is_empty() {
+        Some(&[])
+    } else {
+        bytemuck::try_cast_slice(raw).ok()
+    }
+}
+
+fn parse_base_columns<'a>(
+    section_bytes: &'a [u8],
+    hdr: &RawSoaStructure3dHeader,
+    expected_num_chains: usize,
+) -> Option<ParsedBaseColumns<'a>> {
+    let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
+    let u8_padded_len = expected_num_chains.checked_add(63)? & !63;
+    let u16_byte_len = expected_num_chains.checked_mul(core::mem::size_of::<u16>())?;
+    let u16_padded_len = u16_byte_len.checked_add(63)? & !63;
+    debug_assert_eq!(
+        u8_padded_len,
+        aligned_p3d_u8_col_byte_len(expected_num_chains)
+    );
+    debug_assert_eq!(
+        u16_padded_len,
+        aligned_p3d_u16_col_byte_len(expected_num_chains)
+    );
+
+    let mut u8_columns = [&[][..]; Structure3dColumnId::COUNT];
+    let mut u8_columns_padded = [&[][..]; Structure3dColumnId::COUNT];
+    let mut cursor = hdr_size;
+    for (i, &off) in hdr.u8_col_offsets.iter().enumerate() {
+        let start = off as usize;
+        if start != cursor || !start.is_multiple_of(64) {
+            return None;
+        }
+        let end = start.checked_add(expected_num_chains)?;
+        let padded_end = start.checked_add(u8_padded_len)?;
+        u8_columns[i] = section_bytes.get(start..end)?;
+        u8_columns_padded[i] = section_bytes.get(start..padded_end)?;
+        cursor = padded_end;
+    }
+
+    let resolution_hundredths = parse_aligned_u16_column(
+        section_bytes,
+        hdr.resolution_offset as usize,
+        cursor,
+        u16_byte_len,
+        u16_padded_len,
+    )?;
+    cursor = cursor.checked_add(u16_padded_len)?;
+
+    let conf_counts = parse_aligned_u16_column(
+        section_bytes,
+        hdr.conf_count_offset as usize,
+        cursor,
+        u16_byte_len,
+        u16_padded_len,
+    )?;
+    cursor = cursor.checked_add(u16_padded_len)?;
+
+    let release_date_days = parse_aligned_u16_column(
+        section_bytes,
+        hdr.release_date_offset as usize,
+        cursor,
+        u16_byte_len,
+        u16_padded_len,
+    )?;
+    cursor = cursor.checked_add(u16_padded_len)?;
+
+    let lic_idx = Structure3dColumnId::LicenseKind.as_usize();
+    let lic_start = hdr.license_col_offset as usize;
+    if lic_start != cursor || !lic_start.is_multiple_of(64) {
+        return None;
+    }
+    let lic_end = lic_start.checked_add(expected_num_chains)?;
+    let base_soa_end = lic_start.checked_add(u8_padded_len)?;
+    u8_columns[lic_idx] = section_bytes.get(lic_start..lic_end)?;
+    u8_columns_padded[lic_idx] = section_bytes.get(lic_start..base_soa_end)?;
+    debug_assert_eq!(
+        base_soa_end,
+        expected_soa_structure3d_byte_len(expected_num_chains)
+    );
+
+    Some(ParsedBaseColumns {
+        u8_columns,
+        u8_columns_padded,
+        resolution_hundredths,
+        conf_counts,
+        release_date_days,
+        base_soa_end,
+    })
+}
+
+/// Zero-copy Structure-of-Arrays (`SoA`) view over the structural metadata columns in `.p3d` v6
+/// Section 4 (`PV3DSOA3`, `INV-P3-SOA-3D`, `INV-P3D-V6-RELEASE-DATE-1`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaStructure3dView<'a> {
     num_chains: usize,
     u8_columns: [&'a [u8]; Structure3dColumnId::COUNT],
     u8_columns_padded: [&'a [u8]; Structure3dColumnId::COUNT],
-    license_mode: LegacyLicenseColumnMode,
     resolution_hundredths: &'a [u16],
     conf_counts: &'a [u16],
+    release_date_days: &'a [u16],
     pub(super) cofactors: CofactorSubArenaView<'a>,
     polymer_gaps: PolymerGapSubArenaView<'a>,
     assembly: AssemblySubArenaView<'a>,
@@ -1368,9 +1409,9 @@ impl<'a> SoaStructure3dView<'a> {
             num_chains: 0,
             u8_columns: [&[]; Structure3dColumnId::COUNT],
             u8_columns_padded: [&[]; Structure3dColumnId::COUNT],
-            license_mode: LegacyLicenseColumnMode::LegacyDerivedFromSource,
             resolution_hundredths: &[],
             conf_counts: &[],
+            release_date_days: &[],
             cofactors: CofactorSubArenaView::empty(),
             polymer_gaps: PolymerGapSubArenaView::empty(),
             assembly: AssemblySubArenaView::empty(),
@@ -1379,11 +1420,9 @@ impl<'a> SoaStructure3dView<'a> {
         }
     }
 
-    /// Parses and validates a zero-copy [`SoaStructure3dView`] from `section_bytes`.
-    ///
-    /// Supports the 7-column `SoaStructure3dView` layout (`license_col_offset != 0`),
-    /// optional Cofactor Sub-Arena (`cofactor_arena_offset != 0`), and legacy 6-column `.p3d`
-    /// vaults (`license_col_offset == 0`) with zero migration.
+    /// Parses and validates a zero-copy `.p3d` v6 (`PV3DSOA3`) [`SoaStructure3dView`] from
+    /// `section_bytes`, requiring all 10 64-byte-aligned base columns (including
+    /// `release_date_days` and `LicenseKind`) and failing closed on legacy `PV3DSOA2` buffers.
     #[must_use]
     pub fn from_bytes(section_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
         Self::parse_bytes(
@@ -1418,68 +1457,21 @@ impl<'a> SoaStructure3dView<'a> {
         validation: SubArenaValidationMode,
     ) -> Option<Self> {
         let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
-        if section_bytes.len() < hdr_size {
-            return None;
-        }
         let hdr: &RawSoaStructure3dHeader =
-            bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
-        if hdr.magic != PV3D_SOA_MAGIC {
+            bytemuck::try_from_bytes(section_bytes.get(..hdr_size)?).ok()?;
+        if hdr.magic != PV3D_SOA_MAGIC
+            || usize::try_from(hdr.num_chains).ok()? != expected_num_chains
+        {
             return None;
         }
-        if usize::try_from(hdr.num_chains).ok()? != expected_num_chains {
-            return None;
-        }
 
-        let u8_padded_len = aligned_p3d_u8_col_byte_len(expected_num_chains);
-        let mut u8_columns = [&[][..]; Structure3dColumnId::COUNT];
-        let mut u8_columns_padded = [&[][..]; Structure3dColumnId::COUNT];
-        for (i, &off) in hdr.u8_col_offsets.iter().enumerate() {
-            let start = off as usize;
-            let end = start.checked_add(expected_num_chains)?;
-            let padded_end = start.checked_add(u8_padded_len)?;
-            u8_columns[i] = section_bytes.get(start..end)?;
-            u8_columns_padded[i] = section_bytes.get(start..padded_end)?;
-        }
-
-        let license_mode = if hdr.license_col_offset != 0 {
-            LegacyLicenseColumnMode::ExplicitColumn
-        } else {
-            LegacyLicenseColumnMode::LegacyDerivedFromSource
-        };
-        let lic_idx = Structure3dColumnId::LicenseKind.as_usize();
-        if matches!(license_mode, LegacyLicenseColumnMode::ExplicitColumn) {
-            let start = hdr.license_col_offset as usize;
-            let end = start.checked_add(expected_num_chains)?;
-            let padded_end = start.checked_add(u8_padded_len)?;
-            u8_columns[lic_idx] = section_bytes.get(start..end)?;
-            u8_columns_padded[lic_idx] = section_bytes.get(start..padded_end)?;
-        }
-
-        let u16_byte_len = expected_num_chains.checked_mul(core::mem::size_of::<u16>())?;
-        let res_start = hdr.resolution_offset as usize;
-        let res_end = res_start.checked_add(u16_byte_len)?;
-        let res_bytes = section_bytes.get(res_start..res_end)?;
-        let resolution_hundredths: &[u16] = if res_bytes.is_empty() {
-            &[]
-        } else {
-            bytemuck::try_cast_slice(res_bytes).ok()?
-        };
-
-        let conf_start = hdr.conf_count_offset as usize;
-        let conf_end = conf_start.checked_add(u16_byte_len)?;
-        let conf_bytes = section_bytes.get(conf_start..conf_end)?;
-        let conf_counts: &[u16] = if conf_bytes.is_empty() {
-            &[]
-        } else {
-            bytemuck::try_cast_slice(conf_bytes).ok()?
-        };
-
+        let base = parse_base_columns(section_bytes, hdr, expected_num_chains)?;
         let stats_size = core::mem::size_of::<RawP3dColumnStats>();
         let sub_arenas = Self::parse_optional_sub_arenas(
             section_bytes,
             hdr,
             expected_num_chains,
-            license_mode,
+            base.base_soa_end,
             validation,
         )?;
         let tail_len = section_bytes.len().checked_sub(sub_arenas.tail_offset)?;
@@ -1496,11 +1488,11 @@ impl<'a> SoaStructure3dView<'a> {
 
         Some(Self {
             num_chains: expected_num_chains,
-            u8_columns,
-            u8_columns_padded,
-            license_mode,
-            resolution_hundredths,
-            conf_counts,
+            u8_columns: base.u8_columns,
+            u8_columns_padded: base.u8_columns_padded,
+            resolution_hundredths: base.resolution_hundredths,
+            conf_counts: base.conf_counts,
+            release_date_days: base.release_date_days,
             cofactors: sub_arenas.cofactors,
             polymer_gaps: sub_arenas.polymer_gaps,
             assembly: sub_arenas.assembly,
@@ -1594,17 +1586,26 @@ impl<'a> SoaStructure3dView<'a> {
         section_bytes: &'a [u8],
         hdr: &RawSoaStructure3dHeader,
         expected_num_chains: usize,
-        license_mode: LegacyLicenseColumnMode,
+        base_soa_end: usize,
         validation: SubArenaValidationMode,
     ) -> Option<ParsedOptionalSubArenas<'a>> {
         let (cofactors, after_cofactor) = if hdr.cofactor_arena_offset != 0 {
             let cof_start = hdr.cofactor_arena_offset as usize;
-            let cof_len = hdr.cofactor_index_byte_len as usize;
-            let expected_soa_len = expected_soa_structure3d_byte_len(expected_num_chains);
-            let cof_end = cof_start.checked_add(cof_len)?;
-            if cof_start != expected_soa_len || cof_len == 0 {
+            if cof_start != base_soa_end || !cof_start.is_multiple_of(64) {
                 return None;
             }
+            let cof_hdr_size = core::mem::size_of::<RawCofactorSubArenaHeader>();
+            let cof_hdr_end = cof_start.checked_add(cof_hdr_size)?;
+            let cof_hdr: &RawCofactorSubArenaHeader =
+                bytemuck::try_from_bytes(section_bytes.get(cof_start..cof_hdr_end)?).ok()?;
+            let cof_len = usize::try_from(cof_hdr.padded_byte_len).ok()?;
+            if cof_hdr.magic != PV3D_COFACTOR_MAGIC
+                || cof_len < cof_hdr_size
+                || !cof_len.is_multiple_of(64)
+            {
+                return None;
+            }
+            let cof_end = cof_start.checked_add(cof_len)?;
             let sub_slice = section_bytes.get(cof_start..cof_end)?;
             let view = match validation {
                 SubArenaValidationMode::FullValidation => {
@@ -1616,18 +1617,7 @@ impl<'a> SoaStructure3dView<'a> {
             };
             (view, cof_end)
         } else {
-            if hdr.cofactor_index_byte_len != 0 {
-                return None;
-            }
-            let base_end = match license_mode {
-                LegacyLicenseColumnMode::ExplicitColumn => {
-                    expected_soa_structure3d_byte_len(expected_num_chains)
-                }
-                LegacyLicenseColumnMode::LegacyDerivedFromSource => {
-                    expected_legacy_soa_structure3d_byte_len(expected_num_chains)
-                }
-            };
-            (CofactorSubArenaView::default(), base_end)
+            (CofactorSubArenaView::default(), base_soa_end)
         };
 
         let (polymer_gaps, after_gap) = if hdr.gap_arena_offset != 0 {
@@ -1828,9 +1818,19 @@ impl<'a> SoaStructure3dView<'a> {
         self.polymer_gaps.gap_runs.get(start..end).unwrap_or(&[])
     }
 
+    /// Returns `true` when Section 4 `metadata_arena` carries a retired legacy `PV3DSOA2` header
+    /// magic, enabling fail-closed actionable `pvault ingest-3d` rebuild diagnostics.
+    #[inline]
+    #[must_use]
+    pub fn detect_legacy_soa_v2_magic(section_bytes: &[u8]) -> bool {
+        section_bytes
+            .get(..8)
+            .is_some_and(|m| m == PV3D_SOA_LEGACY_V2_MAGIC)
+    }
+
     /// Returns `true` when Section 4 `metadata_arena` carries a retired legacy `PV3DCOF1` cofactor
-    /// sub-arena magic at `cofactor_arena_offset`, enabling fail-closed actionable `--raw-p3d`
-    /// rebuild errors in `P3dPinnedIndexView::parse_and_validate`.
+    /// sub-arena magic at `cofactor_arena_offset`, enabling fail-closed actionable rebuild errors
+    /// in `P3dPinnedIndexView::parse_and_validate`.
     #[inline]
     #[must_use]
     pub fn detect_legacy_cofactor_v1_magic(section_bytes: &[u8]) -> bool {
@@ -1931,11 +1931,11 @@ impl<'a> SoaStructure3dView<'a> {
         self.num_chains
     }
 
-    /// Returns `true` when Section 4 contains an explicit `LicenseKind` `u8` column (`license_col_offset != 0`).
+    /// Returns `true` unconditionally in `.p3d` v6 (`PV3DSOA3`), where `LicenseKind` is mandatory.
     #[inline]
     #[must_use]
     pub const fn has_explicit_license_column(&self) -> bool {
-        matches!(self.license_mode, LegacyLicenseColumnMode::ExplicitColumn)
+        true
     }
 
     #[inline]
@@ -1985,6 +1985,59 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub const fn conf_counts(&self) -> &'a [u16] {
         self.conf_counts
+    }
+
+    /// Zero-copy slice of raw days-since-`1970-01-01` release dates (`0` = unknown, `1..=65,535` =
+    /// `1970-01-02..=2149-06-06`) across all chains (`INV-P3D-V6-RELEASE-DATE-1`).
+    #[inline]
+    #[must_use]
+    pub const fn release_date_days(&self) -> &'a [u16] {
+        self.release_date_days
+    }
+
+    /// Returns the decoded [`StructureReleaseDate`] for `chain_idx` (`None` when unknown/`0` or
+    /// out of bounds).
+    #[inline]
+    #[must_use]
+    pub fn release_date(&self, chain_idx: usize) -> Option<StructureReleaseDate> {
+        self.release_date_days
+            .get(chain_idx)
+            .copied()
+            .and_then(StructureReleaseDate::from_days_since_epoch)
+    }
+
+    /// Summarizes release-date coverage and `min..=max` range across all chains in a single
+    /// linear scan over the contiguous `release_date_days` column.
+    #[must_use]
+    pub fn summarize_release_dates(&self) -> ReleaseDateSummary {
+        let mut populated_chains = 0u64;
+        let mut min_raw = u16::MAX;
+        let mut max_raw = 0u16;
+        for &days in self.release_date_days {
+            if days != 0 {
+                populated_chains += 1;
+                if days < min_raw {
+                    min_raw = days;
+                }
+                if days > max_raw {
+                    max_raw = days;
+                }
+            }
+        }
+        ReleaseDateSummary {
+            populated_chains,
+            total_chains: self.release_date_days.len() as u64,
+            min_date: if populated_chains > 0 {
+                StructureReleaseDate::from_days_since_epoch(min_raw)
+            } else {
+                None
+            },
+            max_date: if populated_chains > 0 {
+                StructureReleaseDate::from_days_since_epoch(max_raw)
+            } else {
+                None
+            },
+        }
     }
 
     #[inline]

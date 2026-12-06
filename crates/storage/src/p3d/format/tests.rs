@@ -30,8 +30,12 @@ fn populate_synthetic_p3d_soa_section(buf: &mut [u8], soa_offset: usize, num_cha
         base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + u16_col_bytes,
     )
     .expect("fits in u32");
-    let license_col_offset = u32::try_from(
+    let release_date_offset = u32::try_from(
         base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
+    )
+    .expect("fits in u32");
+    let license_col_offset = u32::try_from(
+        base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 3 * u16_col_bytes,
     )
     .expect("fits in u32");
     let soa_hdr = RawSoaStructure3dHeader {
@@ -40,9 +44,9 @@ fn populate_synthetic_p3d_soa_section(buf: &mut [u8], soa_offset: usize, num_cha
         u8_col_offsets,
         resolution_offset,
         conf_count_offset,
+        release_date_offset,
         license_col_offset,
         cofactor_arena_offset: 0,
-        cofactor_index_byte_len: 0,
         gap_arena_offset: 0,
     };
     buf[soa_offset..soa_offset + base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));

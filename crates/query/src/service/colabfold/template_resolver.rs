@@ -727,6 +727,14 @@ fn build_mmcif_for_loaded_group(
     loaded: &[(String, ResolvedP3dChain)],
 ) -> anyhow::Result<String> {
     let best_resolution = loaded.iter().filter_map(|(_, c)| c.resolution).min();
+    let earliest_date_bytes = loaded
+        .iter()
+        .filter_map(|(_, c)| c.release_date)
+        .min()
+        .map(pvault_core::types::StructureReleaseDate::format_iso_bytes);
+    let revision_date = earliest_date_bytes
+        .as_ref()
+        .and_then(|b| core::str::from_utf8(b).ok());
     let chain_specs: Vec<MmcifChainSliceSpec<'_>> = loaded
         .iter()
         .map(|(chain_label, chain)| MmcifChainSliceSpec {
@@ -750,7 +758,7 @@ fn build_mmcif_for_loaded_group(
         &chain_specs,
         MmcifTemplateMetadata {
             resolution: best_resolution,
-            revision_date: None,
+            revision_date,
         },
     )
 }
@@ -988,17 +996,42 @@ mod template_archive_tests {
     }
 
     fn build_test_template_p3d(dir: &std::path::Path) -> StructureVaultReader<LocalP3dMmapStorage> {
+        use pvault_core::types::StructureReleaseDate;
+
         let mut writer = StructureVaultWriter::new();
-        for chain in [
-            make_synthetic_chain("1UBQ_A", 24, StructureSource::WwPdb, Some(180)),
-            make_synthetic_chain("1GLA_A", 20, StructureSource::WwPdb, Some(220)),
-            make_synthetic_chain("1GLA_B", 18, StructureSource::WwPdb, Some(195)),
-            make_synthetic_chain("1RIB_A", 16, StructureSource::WwPdb, Some(250)),
-            make_synthetic_chain("1RIB_a", 22, StructureSource::WwPdb, Some(250)),
-            make_synthetic_chain("2PRD_A", 20, StructureSource::AfdbSwissProt, None),
-            make_synthetic_chain("3BAR", 15, StructureSource::WwPdb, Some(150)),
+        for (chain, date_opt) in [
+            (
+                make_synthetic_chain("1UBQ_A", 24, StructureSource::WwPdb, Some(180)),
+                StructureReleaseDate::parse_iso_ymd("1987-01-02"),
+            ),
+            (
+                make_synthetic_chain("1GLA_A", 20, StructureSource::WwPdb, Some(220)),
+                StructureReleaseDate::parse_iso_ymd("1997-04-15"),
+            ),
+            (
+                make_synthetic_chain("1GLA_B", 18, StructureSource::WwPdb, Some(195)),
+                StructureReleaseDate::parse_iso_ymd("1996-03-08"),
+            ),
+            (
+                make_synthetic_chain("1RIB_A", 16, StructureSource::WwPdb, Some(250)),
+                None,
+            ),
+            (
+                make_synthetic_chain("1RIB_a", 22, StructureSource::WwPdb, Some(250)),
+                None,
+            ),
+            (
+                make_synthetic_chain("2PRD_A", 20, StructureSource::AfdbSwissProt, None),
+                None,
+            ),
+            (
+                make_synthetic_chain("3BAR", 15, StructureSource::WwPdb, Some(150)),
+                StructureReleaseDate::parse_iso_ymd("2012-11-28"),
+            ),
         ] {
-            writer.add_chain(chain).expect("add chain");
+            writer
+                .add_chain_with_release_date(chain, date_opt)
+                .expect("add chain");
         }
         let path = dir.join("templates_test.p3d");
         writer.finish(&path).expect("finish p3d");
@@ -1100,21 +1133,25 @@ mod template_archive_tests {
         );
 
         // 1gla.cif contains both A and B sorted lexicographically with best resolution 1.95 Å
+        // and earliest authentic release date (1996-03-08 < 1997-04-15, NOT 1970-01-01)
         let cif_1gla = &entries[0].1;
-        assert!(cif_1gla.contains("_pdbx_audit_revision_history.revision_date 1970-01-01\n"));
+        assert!(cif_1gla.contains("_pdbx_audit_revision_history.revision_date 1996-03-08\n"));
+        assert!(!cif_1gla.contains("1970-01-01"));
         assert!(cif_1gla.contains("_refine.ls_d_res_high 1.95\n"));
         assert!(cif_1gla.contains("_chem_comp.id\n_chem_comp.type\n"));
         assert!(cif_1gla.contains("_struct_asym.id\n_struct_asym.entity_id\nA 1\nB 2\n"));
         assert!(cif_1gla.contains("1 'polypeptide(L)' A "));
         assert!(cif_1gla.contains("2 'polypeptide(L)' B "));
 
-        // 1ubq.cif carries real 1.80 Å resolution
+        // 1ubq.cif carries real 1.80 Å resolution and 1987-01-02 release date
         let cif_1ubq = &entries[1].1;
         assert!(cif_1ubq.contains("_refine.ls_d_res_high 1.80\n"));
+        assert!(cif_1ubq.contains("_pdbx_audit_revision_history.revision_date 1987-01-02\n"));
 
-        // 2prd.cif (predicted / no resolution) emits `?`
+        // 2prd.cif (predicted / no resolution / unknown date) emits `?` and `1970-01-01` fallback
         let cif_2prd = &entries[2].1;
         assert!(cif_2prd.contains("_refine.ls_d_res_high ?\n"));
+        assert!(cif_2prd.contains("_pdbx_audit_revision_history.revision_date 1970-01-01\n"));
 
         // 1rib.cif matched lowercase chain `a` (22 residues) without aliasing uppercase `A` (16 residues)
         let cif_1rib = &entries[3].1;

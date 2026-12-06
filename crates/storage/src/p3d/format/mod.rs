@@ -23,8 +23,8 @@ use pvault_core::types::{
     Canonical, CanonicalPos1, CanonicalSpan0, CanonicalSpan1, CofactorCode, ConformationStateRole,
     ConstructSpan1, ExperimentalResolution, LicenseKind, ModelAtomSpan1, P3dChainId,
     P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PolymerGapRun, RawRefSeqSegment, RawSectionDescriptor,
-    Residue, SeqHash64, SequenceTermini, SidecarHeader, State3Di, StructureSource, TaxId,
-    UNANNOTATED_PLDDT_SENTINEL, canonicalize_polymer_gap_runs,
+    Residue, SeqHash64, SequenceTermini, SidecarHeader, State3Di, StructureReleaseDate,
+    StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL, canonicalize_polymer_gap_runs,
     dequantize_experimental_bfactor_half, elect_primary_ref_accession_flags, polymer_sep_slice,
 };
 pub use pvault_core::types::{
@@ -351,8 +351,8 @@ impl schemars::JsonSchema for Geometry3dReportDto {
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).
 pub const P3D_MAGIC: [u8; 8] = *b"PVAULT32";
 
-/// Current `.p3d` binary format version (`5`: `SEC` `ChiMask = 1` + `PV3DREF1` segment-aware reference sequence sub-arena + `AnchoredTorsionFrame` v3 + `PV3DGAP1` + `PV3DASM2`).
-pub const P3D_VERSION: u8 = 5;
+/// Current `.p3d` binary format version (`6`: `PV3DSOA3` mandatory `release_date_days: &[u16]` column + `SEC` `ChiMask = 1` + `PV3DREF1` + `PV3DCOF2` + `AnchoredTorsionFrame` v3 + `PV3DGAP1` + `PV3DASM2`).
+pub const P3D_VERSION: u8 = 6;
 
 /// Byte offset inside Section 0 (`32 KiB`) where `RawP3dHeader` starts immediately after the 64-byte `SidecarHeader`.
 pub const P3D_HEADER_OFFSET: usize = core::mem::size_of::<SidecarHeader>();
@@ -563,6 +563,8 @@ pub struct ResolvedP3dChain {
     pub col0_quality_q: u8,
     pub col1_worst_quality_q: u8,
     pub resolution: Option<ExperimentalResolution>,
+    /// Authentic initial public release date persisted in Section 4 (`PV3DSOA3`, `None` when unknown).
+    pub release_date: Option<StructureReleaseDate>,
     pub source: StructureSource,
     pub license: LicenseKind,
     pub residues: Vec<Residue>,

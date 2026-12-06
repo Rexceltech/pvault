@@ -3201,3 +3201,183 @@ ATP NON-POLYMER
     assert!(codes.contains(&"B22"), "PEPTIDE-LIKE B22 must be retained");
     assert!(codes.contains(&"ATP"), "NON-POLYMER ATP must be retained");
 }
+
+const MINIMAL_MMCIF_ATOMS_2RES: &str = "\
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 1 ? 0.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . ALA A 1 ? 1.45 0.0 0.0 15.0 A 1
+ATOM 3 C C . ALA A 1 ? 2.0 1.4 0.0 15.0 A 1
+ATOM 4 N N . GLY A 2 ? 3.3 1.5 0.0 15.0 A 1
+ATOM 5 C CA . GLY A 2 ? 4.0 2.8 0.0 15.0 A 1
+ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 15.0 A 1
+";
+
+#[test]
+fn mmcif_release_date_extracts_earliest_revision_and_enforces_tier_precedence() {
+    use pvault_core::types::StructureReleaseDate;
+
+    // 1. wwPDB loop_ with out-of-order rows, '?' missing cell, and earlier deposition date
+    let wwpdb_loop = format!(
+        "data_1LZM\n\
+         _entry.id 1LZM\n\
+         _pdbx_database_status.recvd_initial_deposition_date 1989-01-10\n\
+         loop_\n\
+         _pdbx_audit_revision_history.ordinal\n\
+         _pdbx_audit_revision_history.data_content_type\n\
+         _pdbx_audit_revision_history.revision_date\n\
+         3 'Structure model' 2023-07-12\n\
+         2 'Structure model' ?\n\
+         1 'Structure model' 1996-03-08\n\
+         4 'Structure model' 2008-03-03\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let chains = parse_mmcif_bytes(wwpdb_loop.as_bytes(), Some("1lzm.cif")).expect("wwpdb loop");
+    assert_eq!(
+        chains[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("1996-03-08")
+    );
+
+    // 2. AFDB v6 loop_ _pdbx_audit_revision_history
+    let afdb_loop = format!(
+        "data_AF-P0A6F5-F1\n\
+         _entry.id AF-P0A6F5-F1\n\
+         loop_\n\
+         _pdbx_audit_revision_history.ordinal\n\
+         _pdbx_audit_revision_history.revision_date\n\
+         1 2022-06-01\n\
+         2 2025-09-15\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let af_chains =
+        parse_mmcif_bytes(afdb_loop.as_bytes(), Some("AF-P0A6F5-F1-model_v6.cif")).expect("afdb");
+    assert_eq!(
+        af_chains[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("2022-06-01")
+    );
+
+    // 3. Single-row key-value _pdbx_audit_revision_history.revision_date
+    let single_kv = format!(
+        "data_8XYZ\n\
+         _entry.id 8XYZ\n\
+         _pdbx_database_status.recvd_initial_deposition_date 2023-01-05\n\
+         _pdbx_audit_revision_history.ordinal 1\n\
+         _pdbx_audit_revision_history.revision_date '2024-02-29'\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let kv_chains = parse_mmcif_bytes(single_kv.as_bytes(), Some("8xyz.cif")).expect("kv");
+    assert_eq!(
+        kv_chains[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("2024-02-29")
+    );
+
+    // 4. Legacy _database_PDB_rev: authentic release `date` strictly wins over earlier `date_original` (deposition)
+    let legacy_rev = format!(
+        "data_1OLD\n\
+         _entry.id 1OLD\n\
+         loop_\n\
+         _database_PDB_rev.num\n\
+         _database_PDB_rev.date\n\
+         _database_PDB_rev.date_original\n\
+         2 2003-04-01 1990-04-30\n\
+         1 1991-10-15 1990-04-30\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let leg_chains = parse_mmcif_bytes(legacy_rev.as_bytes(), Some("1old.cif")).expect("legacy");
+    assert_eq!(
+        leg_chains[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("1991-10-15"),
+        "_database_PDB_rev.date (public release) must strictly beat earlier date_original (deposition)"
+    );
+
+    // 5. Fallback to _database_PDB_rev.date_original when _database_PDB_rev.date is '?'
+    let orig_fallback = format!(
+        "data_1DEP\n\
+         _entry.id 1DEP\n\
+         _database_PDB_rev.date ?\n\
+         _database_PDB_rev.date_original 1990-04-30\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let dep_chains =
+        parse_mmcif_bytes(orig_fallback.as_bytes(), Some("1dep.cif")).expect("dep fallback");
+    assert_eq!(
+        dep_chains[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("1990-04-30")
+    );
+
+    // 6. Fallback to _pdbx_database_status.recvd_initial_deposition_date when both higher tiers absent
+    let status_fallback = format!(
+        "data_1STA\n\
+         _entry.id 1STA\n\
+         _pdbx_database_status.recvd_initial_deposition_date 2021-11-03\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let sta_chains =
+        parse_mmcif_bytes(status_fallback.as_bytes(), Some("1sta.cif")).expect("status fallback");
+    assert_eq!(
+        sta_chains[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("2021-11-03")
+    );
+}
+
+#[test]
+fn pdb_release_date_extracts_revdat1_with_header_fallback_and_non_ascii_safety() {
+    use pvault_core::types::StructureReleaseDate;
+
+    let atoms = "\
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 15.00           N
+ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00 15.00           C
+ATOM      3  C   ALA A   1       2.000   1.400   0.000  1.00 15.00           C
+ATOM      4  N   GLY A   2       3.300   1.500   0.000  1.00 15.00           N
+ATOM      5  CA  GLY A   2       4.000   2.800   0.000  1.00 15.00           C
+ATOM      6  C   GLY A   2       5.500   2.700   0.000  1.00 15.00           C
+";
+
+    // REVDAT 1 strictly beats earlier HEADER deposition date, and ignores REVDAT 2
+    let pdb_revdat = format!(
+        "HEADER    HYDROLASE                               30-APR-90   1UBQ\n\
+         REVDAT   2   24-FEB-09 1UBQ    1       VERSN\n\
+         REVDAT   1   08-MAR-96 1UBQ    0\n\
+         {atoms}"
+    );
+    let c1 = parse_pdb_bytes(pdb_revdat.as_bytes(), Some("1ubq.pdb")).expect("pdb revdat");
+    assert_eq!(
+        c1[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("1996-03-08")
+    );
+
+    // Fallback to HEADER deposition date when no REVDAT 1 is present
+    let pdb_header = format!(
+        "HEADER    HYDROLASE                               15-OCT-91   1HDR\n\
+         REVDAT   2   24-FEB-09 1HDR    1       VERSN\n\
+         {atoms}"
+    );
+    let c2 = parse_pdb_bytes(pdb_header.as_bytes(), Some("1hdr.pdb")).expect("pdb header");
+    assert_eq!(
+        c2[0].release_date,
+        StructureReleaseDate::parse_iso_ymd("1991-10-15")
+    );
+
+    // Non-ASCII HEADER / REVDAT lines never panic
+    let pdb_non_ascii = format!(
+        "HEADER    β-LACTAMASE                             08-MAR-96   1UTF\n\
+         REVDAT   1   αβγ-96    1UTF    0\n\
+         {atoms}"
+    );
+    let c3 = parse_pdb_bytes(pdb_non_ascii.as_bytes(), Some("1utf.pdb")).expect("non-ascii");
+    assert_eq!(c3[0].release_date, None);
+}

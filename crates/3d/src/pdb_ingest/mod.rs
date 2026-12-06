@@ -47,7 +47,7 @@ use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, PolymerGapRun};
 use crate::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{
     CofactorCode, ExperimentalResolution, P3dLigandContactInput, RawRefSeqSegment, Residue,
-    State3Di, StructureSource, TaxId, decode_modality_scalar_quality,
+    State3Di, StructureReleaseDate, StructureSource, TaxId, decode_modality_scalar_quality,
 };
 pub use pvault_core::types::{
     LigandContactEntry, P3dLigandContactInput as ParsedLigandContact, RawLigandChemistryDesc,
@@ -234,6 +234,9 @@ pub struct ParsedStructureChain {
     pub source: StructureSource,
     /// Optional experimental resolution (hundredths of an Angstrom, `0.01..655.35 Å`).
     pub resolution: Option<ExperimentalResolution>,
+    /// Optional authentic initial public release date (`1970-01-02..=2149-06-06`; `None` when
+    /// absent or unparseable, `INV-P3D-RELEASE-DATE-PRECEDENCE-3`).
+    pub release_date: Option<StructureReleaseDate>,
     /// Conformational models (`models[0]` = `State 0` reference, `models[1..]` = `States 1..M` variants).
     pub models: Vec<ParsedConformationModel>,
     /// Sorted, deduplicated `CofactorCode`s with `>= 1` heavy atom within `<= 4.5 Å` of `MODEL 1`.
