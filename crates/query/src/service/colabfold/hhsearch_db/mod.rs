@@ -30,10 +30,8 @@ use crate::colabfold::{
     compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
 use crate::p3d_join::P3dJoinIndex;
-use crate::reader::export::{VaultExportExt, compute_projected_a3m_cov_and_qid};
-use crate::reader::{
-    CentroidProfile, EmittedRowSpan, MsaHeaderFormat, TransitiveQueryContext, VaultReader,
-};
+use crate::reader::export::{EmittedRowSpan, VaultExportExt, compute_projected_a3m_cov_and_qid};
+use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use core::cmp::Reverse;
 use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

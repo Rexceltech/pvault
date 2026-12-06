@@ -2600,7 +2600,6 @@ pub fn select_coverage_aware_range_ids<S: VaultStorage>(
 /// Evaluates exact `(query_coverage_pct, query_identity_pct)` for a projected `.a3m` row against `query_ascii`.
 #[inline]
 #[must_use]
-#[cfg(test)]
 pub(crate) fn compute_projected_a3m_cov_and_qid(query_ascii: &[u8], a3m_ascii: &[u8]) -> (u8, u8) {
     let q_len = query_ascii.len();
     if q_len == 0 {
