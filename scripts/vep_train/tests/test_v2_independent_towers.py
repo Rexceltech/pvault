@@ -1,0 +1,1008 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Comprehensive unit & integration tests for `PVVEP02` Independent Dual-Tower
+(`model_v2.py`, `train_v2.py`, and additive `eval_disjoint_dev.py`)."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import csv
+import importlib.util
+import io
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from vep_train.constants import (
+    AA_ALPHABET,
+    AuxPresenceFlags,
+    MsaDepthTier,
+    MsaSupervisionPolicy,
+    PVVSHD_VERSION,
+)
+from vep_train.dataset import PvvshdCorpus
+from vep_train.eval_disjoint_dev import (
+    _print_summary_table,
+    compute_v12_gate,
+    evaluate_disjoint_dev,
+    load_disjoint_dev_dataset,
+)
+from vep_train.tests.test_dataset import _write_synthetic_shard as _write_synthetic_v1_shard
+from vep_train.tests.test_pvvshd02 import _write_v2_corpus
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+
+
+def _build_pvvshd02_only_dev_dir(root: Path, fold_ids: list[int] | None = None) -> Path:
+    """Creates a `vep_disjoint_dev` directory with ONLY `pvvshd02/` (strictly NO `pvvshd01/`)."""
+    if fold_ids is None:
+        fold_ids = [1, 1, 1]
+    shard_dir = root / "pvvshd02"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    # Record 0 is bimodal (3D+MSA+partner); make record 1 bimodal too so we have 2 bimodal dev proteins (S669 + ClinVar).
+    def _make_all_bimodal(data: dict) -> None:
+        pass
+
+    _write_v2_corpus(shard_dir, fold_ids=fold_ids, mutate=_make_all_bimodal)
+
+    # Read bimodal records from pvvshd02 (record 0 is bimodal; write a second shard with another bimodal record if needed)
+    recs: list[tuple[str, str]] = []
+    with PvvshdCorpus(shard_dir) as corpus:
+        for i in range(len(corpus)):
+            v = corpus[i]
+            fl = int(v.record["aux_flags"])
+            if (fl & int(AuxPresenceFlags.HAS_3D_COORDS)) and (fl & int(AuxPresenceFlags.HAS_MSA)):
+                seq = "".join(AA_ALPHABET[int(c)] for c in v.aa_u8.tolist())
+                recs.append((v.accession, seq))
+            del v
+
+    # Ensure we have at least 2 bimodal proteins (one S669, one ClinVar) by duplicating shard_v2_001 with distinct accession
+    if len(recs) < 2:
+        from vep_train.tests.test_pvvshd02 import _write_synthetic_v2_shard
+
+        manifest = json.loads((shard_dir / "manifest.json").read_text(encoding="utf-8"))
+
+        def _rename_acc(d: dict) -> None:
+            # Rename V2SYNTH_000 -> V2SYNTH_100 so accession is unique across shards
+            raw = bytearray(bytes(d["accession_bytes"]))
+            s0 = int(d["accession_offsets"][0])
+            e0 = int(d["accession_offsets"][1])
+            new_acc = b"V2SYNTH_100"
+            assert len(new_acc) == (e0 - s0)
+            raw[s0:e0] = new_acc
+            d["accession_bytes"] = np.frombuffer(bytes(raw), dtype=np.uint8).copy()
+            d["records"]["n_eff_tier_f16"][0, :] = np.float16(64.0)
+
+        e1 = _write_synthetic_v2_shard(shard_dir, "shard_v2_001.pvvshd", fold_ids=[1], mutate=_rename_acc, shard_index=1)
+        manifest["shards"].append(e1)
+        (shard_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        recs = []
+        with PvvshdCorpus(shard_dir) as corpus:
+            for i in range(len(corpus)):
+                v = corpus[i]
+                fl = int(v.record["aux_flags"])
+                if (fl & int(AuxPresenceFlags.HAS_3D_COORDS)) and (fl & int(AuxPresenceFlags.HAS_MSA)):
+                    seq = "".join(AA_ALPHABET[int(c)] for c in v.aa_u8.tolist())
+                    recs.append((v.accession, seq))
+                del v
+
+    acc_s669, seq_s669 = recs[0]
+    acc_clin, seq_clin = recs[1]
+
+    with (root / "dev_proteins.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "accession", "axis", "gene_or_protein", "uniprot_ac", "seq_len", "n_variants",
+            "has_3d", "modality", "p3d_acc", "coord_coverage",
+            "has_msa", "msa_source", "msa_depth_full", "n_eff_full",
+            "u30_cid", "sprot_cid", "pvvshd01_fold", "is_fold_held_out",
+            "max_id_to_train_folds", "is_unseen_strict",
+            "max_id_to_proteingym", "best_pg_hit",
+        ])
+        w.writerow([
+            acc_s669, "s669", "V2S669", "P20001", len(seq_s669), 4,
+            1, "Experimental", "V2S669_A", "1.0", 1, "UniRef30", 80, "64.0",
+            100, 10, "fold_1_val", 1, "0.10", 1, "0.10", "",
+        ])
+        w.writerow([
+            acc_clin, "clinvar", "V2CLIN", "P20002", len(seq_clin), 4,
+            1, "Experimental", "V2CLIN_A", "1.0", 1, "UniRef30", 80, "64.0",
+            101, 11, "fold_1_val", 1, "0.10", 1, "0.10", "",
+        ])
+
+    with (root / "s669_disjoint.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["accession", "wt_aa", "pos_1based", "mut_aa", "ddg_exp"])
+        for pos1, ddg in [(2, -2.5), (3, -1.0), (4, 0.2), (5, 1.4)]:
+            wt = seq_s669[pos1 - 1]
+            mut = AA_ALPHABET[(AA_ALPHABET.index(wt) + 1) % 20]
+            w.writerow([acc_s669, wt, pos1, mut, ddg])
+
+    with (root / "clinvar_disjoint_50.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["accession", "gene", "wt_aa", "pos_1based", "mut_aa", "label", "star_tier"])
+        for pos1, lab in [(2, 1), (3, 1), (4, 0), (5, 0)]:
+            wt = seq_clin[pos1 - 1]
+            mut = AA_ALPHABET[(AA_ALPHABET.index(wt) + 2) % 20]
+            w.writerow([acc_clin, "V2CLIN", wt, pos1, mut, lab, 2])
+
+    (root / "manifest.json").write_text(
+        json.dumps({
+            "schema_version": "VEP_DISJOINT_DEV_MANIFEST_V1",
+            "pvvshd01_shards_dir": "pvvshd01",
+            "max_id_to_proteingym_overall": 0.10,
+            "sign_conventions": {},
+        }),
+        encoding="utf-8",
+    )
+    assert not (root / "pvvshd01").exists()
+    return root
+
+
+class TestZeroTorchAndSyntaxInvariants(unittest.TestCase):
+    def test_zero_torch_import_isolation(self) -> None:
+        code = (
+            "import sys; "
+            "import vep_train.eval_disjoint_dev; "
+            "assert 'torch' not in sys.modules, f'torch unexpectedly imported: {sys.modules[\"torch\"]}'"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_python_310_ast_compatibility(self) -> None:
+        pkg_dir = Path(__file__).resolve().parents[1]
+        for path in (
+            pkg_dir / "model_v2.py",
+            pkg_dir / "train_v2.py",
+            pkg_dir / "eval_disjoint_dev.py",
+            Path(__file__).resolve(),
+        ):
+            ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 10))
+
+    def test_pvvshd02_only_dev_workspace_loads_without_pvvshd01(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dev_root = _build_pvvshd02_only_dev_dir(Path(td))
+            with self.assertRaises(FileNotFoundError):
+                load_disjoint_dev_dataset(dev_root)
+            ds = load_disjoint_dev_dataset(dev_root, pvvshd_subdir="pvvshd02")
+            self.assertEqual(ds.pvvshd_dir, dev_root / "pvvshd02")
+            self.assertEqual(ds.pvvshd01_dir, dev_root / "pvvshd02")
+            self.assertEqual(len(ds.proteins), 2)
+
+    def test_single_tower_v12_gate_and_fail_closed_cli_args(self) -> None:
+        gate_3d = compute_v12_gate({"3d_only": {}}, evaluated_regimes=("3d_only",))
+        self.assertIsNone(gate_3d["core_passed"])
+        self.assertFalse(gate_3d["full_promotion_passed"])
+        self.assertEqual(gate_3d["checks"]["s669_all_dual_beats_3d"]["status"], "skipped_single_tower")
+        self.assertEqual(gate_3d["checks"]["s669_high_neff_dual_beats_3d"]["status"], "skipped_single_tower")
+        self.assertEqual(gate_3d["checks"]["clinvar_all_dual_beats_3d"]["status"], "skipped_single_tower")
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                evaluate_disjoint_dev(
+                    dev_dir=td,
+                    pvvep_path="a.pvvep",
+                    evo_checkpoint_path="evo.pt",
+                )
+            with self.assertRaisesRegex(ValueError, "pvvshd_subdir"):
+                evaluate_disjoint_dev(
+                    dev_dir=td,
+                    pvvep_path="a.pvvep",
+                    pvvshd_subdir="bad",
+                )
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
+class TestV2IndependentDualTowers(unittest.TestCase):
+    def test_parameter_counts_and_l3_cache_budget(self) -> None:
+        from vep_train.model_v2 import (
+            EvoTowerV2,
+            EvoTowerV2Config,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+            count_v2_parameters,
+        )
+
+        s_cfg = Struct3dTowerV2Config()
+        e_cfg = EvoTowerV2Config()
+        self.assertEqual(s_cfg.node_in_dim, 76)
+        self.assertEqual(s_cfg.edge_in_dim, 483)
+        self.assertEqual(e_cfg.node_in_dim, 119)
+        self.assertEqual(e_cfg.edge_in_dim, 69)
+
+        s_counts = count_v2_parameters(Struct3dTowerV2(s_cfg))
+        e_counts = count_v2_parameters(EvoTowerV2(e_cfg))
+        self.assertEqual(s_counts["inference_params"], 2_225_660)
+        self.assertEqual(e_counts["inference_params"], 1_675_340)
+        self.assertLessEqual(s_counts["inference_params"], 2_250_000)
+        combined_mib = s_counts["inference_mib_fp32"] + e_counts["inference_mib_fp32"]
+        self.assertLessEqual(combined_mib, 16.0)
+
+        # BLIS 16-lane divisibility fail-closed
+        with self.assertRaises(ValueError):
+            Struct3dTowerV2Config(hidden_dim=20)
+        with self.assertRaises(ValueError):
+            EvoTowerV2Config(hidden_dim=24)
+
+    def test_strict_modality_isolation_partner_lifecycle_torsions_and_potts_quarantine(self) -> None:
+        import torch
+
+        from vep_train.features import ModalityDropoutConfig, make_sample_rng
+        from vep_train.model_v2 import (
+            EvoTowerV2,
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+            V2LossWeights,
+            build_evo_v2_sample_numpy,
+            build_struct3d_v2_sample_numpy,
+            collate_evo_v2_batch,
+            collate_struct3d_v2_batch,
+            compute_struct3d_v2_geom_torch,
+            compute_v2_tower_losses,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Mutate partner_meta to include a residue discontinuity (10 -> 13) AND chain boundary (1 -> 2)
+            def _mut_partner(d: dict) -> None:
+                # 5 partner nodes: (ch1, res10), (ch1, res11), (ch1, res14 [gap!]), (ch2, res5 [chain break!]), (ch2, res6)
+                p_cnt = 5
+                d["records"]["partner_count"][0] = p_cnt
+                rng_c = np.random.default_rng(7)
+                # Place partner coords within 8 A of query coords (which are around [1,1,1])
+                d["partner_coord_n_ca_c_o_f32"] = (
+                    rng_c.normal(loc=2.5, scale=1.5, size=(p_cnt, 12)).astype(np.float32)
+                )
+                d["partner_meta_u32"] = np.array(
+                    [
+                        1 | (10 << 16),
+                        1 | (11 << 16),
+                        1 | (14 << 16),
+                        2 | (5 << 16),
+                        2 | (6 << 16),
+                    ],
+                    dtype="<u4",
+                )
+                # Give query realistic distinct backbone geometry so torsions are non-trivial
+                l_len = int(d["records"]["seq_len"][0])
+                q_c = rng_c.normal(loc=1.0, scale=2.0, size=(l_len, 12)).astype(np.float32)
+                d["coord_n_ca_c_o_f32"][:l_len] = q_c
+
+            _write_v2_corpus(root, fold_ids=[0, 1, 2], mutate=_mut_partner)
+
+            s_cfg = Struct3dTowerV2Config.for_hidden_dim(16, num_layers=4, k_neighbors=8, partner_k_neighbors=4)
+            e_cfg = EvoTowerV2Config.for_hidden_dim(16, num_layers=3, k_neighbors=8)
+
+            with PvvshdCorpus(root) as corpus:
+                v0 = corpus[0]
+                s_with_p = build_struct3d_v2_sample_numpy(
+                    v0, is_training=False, model_cfg=s_cfg, partner_dropout_prob=0.5, pocket_dropout_prob=0.5
+                )
+                # Eval strictly disables partner & pocket dropout (`INV-V2-FINITE-DROP-6`)
+                self.assertEqual(s_with_p.partner_len, 5)
+                self.assertGreater(float(s_with_p.base_node_feat[:36, 41:53].sum()), 0.0)
+
+                s_no_p = build_struct3d_v2_sample_numpy(
+                    v0,
+                    is_training=True,
+                    model_cfg=s_cfg,
+                    dropout_cfg=ModalityDropoutConfig(coord_noise_min_angstrom=0.0, coord_noise_max_angstrom=0.0),
+                    partner_dropout_prob=1.0,
+                    pocket_dropout_prob=1.0,
+                    rng=make_sample_rng(42, 1, 0),
+                )
+                self.assertEqual(s_no_p.partner_len, 0)
+                self.assertEqual(float(s_no_p.base_node_feat[:36, 41:53].sum()), 0.0)
+
+                # Verify cross-chain seam & partner contiguity mask
+                l_q = s_with_p.query_len
+                self.assertFalse(bool(s_with_p.torsion_pair_contig[l_q - 1]))  # L-1 -> L seam
+                self.assertTrue(bool(s_with_p.torsion_pair_contig[l_q + 0]))   # (ch1,10)->(ch1,11)
+                self.assertFalse(bool(s_with_p.torsion_pair_contig[l_q + 1]))  # (ch1,11)->(ch1,14) gap!
+                self.assertFalse(bool(s_with_p.torsion_pair_contig[l_q + 2]))  # (ch1,14)->(ch2,5) chain break!
+                self.assertTrue(bool(s_with_p.torsion_pair_contig[l_q + 3]))   # (ch2,5)->(ch2,6)
+
+                # Verify partner edges have same_chain==0 and rev_edge_slot==-1
+                p_edges = s_with_p.edge_mask[:, s_cfg.k_neighbors :]
+                self.assertTrue(bool(p_edges.any()))
+                self.assertTrue(np.all(s_with_p.same_chain[:, s_cfg.k_neighbors :] == 0.0))
+                self.assertTrue(np.all(s_with_p.rev_edge_slot[:, s_cfg.k_neighbors :] == -1))
+
+                # Verify Evo sample has zero 3D keys & EvoTowerV2 never calls compute_geom_features_torch
+                e_samp = build_evo_v2_sample_numpy(v0, is_training=False, model_cfg=e_cfg)
+                del v0
+
+            b_with = collate_struct3d_v2_batch([s_with_p])
+            b_no = collate_struct3d_v2_batch([s_no_p])
+            # Verify query torsions with partners == query torsions without partners bit-for-bit
+            t_with, e_in_with = compute_struct3d_v2_geom_torch(
+                b_with["coord_n_ca_c_o"],
+                b_with["coord_mask"],
+                b_with["torsion_pair_contig"],
+                b_with["nbr_idx"],
+                b_with["edge_mask"],
+                b_with["has_3d_edge"],
+                b_with["rev_edge_slot"],
+                b_with["same_chain"],
+                num_rbf=s_cfg.num_rbf,
+                max_rel_pos=s_cfg.max_rel_pos,
+            )
+            t_no, _ = compute_struct3d_v2_geom_torch(
+                b_no["coord_n_ca_c_o"],
+                b_no["coord_mask"],
+                b_no["torsion_pair_contig"],
+                b_no["nbr_idx"],
+                b_no["edge_mask"],
+                b_no["has_3d_edge"],
+                b_no["rev_edge_slot"],
+                b_no["same_chain"],
+                num_rbf=s_cfg.num_rbf,
+                max_rel_pos=s_cfg.max_rel_pos,
+            )
+            self.assertEqual(float((t_with[0, :l_q] - t_no[0, :l_q]).abs().max().item()), 0.0)
+            # Check seam & partner discontinuity torsions strictly 0.0
+            self.assertEqual(float(t_with[0, l_q - 1, [2, 3, 7]].abs().max().item()), 0.0)  # psi at L-1
+            self.assertEqual(float(t_with[0, l_q, [0, 1, 4, 5, 6, 8]].abs().max().item()), 0.0)  # phi/omg at partner 0
+            self.assertEqual(float(t_with[0, l_q + 2, [0, 1, 4, 5, 6, 8]].abs().max().item()), 0.0)  # gap
+            self.assertEqual(float(t_with[0, l_q + 3, [0, 1, 4, 5, 6, 8]].abs().max().item()), 0.0)  # chain break
+            # Check query->partner edges pin rel_pos to +max_rel_pos bucket
+            rel_start = 25 * s_cfg.num_rbf + 15
+            rel_end = rel_start + (2 * s_cfg.max_rel_pos + 1)
+            p_active = b_with["edge_mask"][0, :, s_cfg.k_neighbors :]
+            p_rel_oh = e_in_with[0, :, s_cfg.k_neighbors :, rel_start:rel_end][p_active]
+            self.assertTrue(torch.all(p_rel_oh[:, -1] == 1.0))
+            self.assertEqual(float(p_rel_oh[:, :-1].abs().max().item()), 0.0)
+
+            # Verify partner node embeddings stay non-zero & static across ALL 4 MPNN layers
+            torch.manual_seed(11)
+            s_model = Struct3dTowerV2(s_cfg)
+            s_model.eval()
+            layer_partner_states: list[torch.Tensor] = []
+            orig_forwards = [layer.forward_dual_mask for layer in s_model.layers]
+
+            def _make_hook(orig_fn):
+                def _wrapped(*args, **kwargs):
+                    h_out, e_out = orig_fn(*args, **kwargs)
+                    layer_partner_states.append(h_out[0, l_q : l_q + 5].detach().clone())
+                    return h_out, e_out
+                return _wrapped
+
+            for layer, fn in zip(s_model.layers, orig_forwards):
+                layer.forward_dual_mask = _make_hook(fn)  # type: ignore[method-assign]
+
+            out_with = s_model(b_with, return_aux=True)
+            self.assertEqual(len(layer_partner_states), 4)
+            for idx_l, st in enumerate(layer_partner_states):
+                self.assertGreater(float(st.abs().sum().item()), 0.0, msg=f"partner zeroed at layer {idx_l}")
+                self.assertEqual(float((st - layer_partner_states[0]).abs().max().item()), 0.0)
+
+            # Perturb partner coordinates -> query outputs MUST change (partner messages actually reach query!)
+            b_pert = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b_with.items()}
+            b_pert["coord_n_ca_c_o"][0, l_q : l_q + 5] += 2.0
+            out_pert = s_model(b_pert, return_aux=False)
+            self.assertGreater(float((out_with.h_i - out_pert.h_i).abs().max().item()), 1.0e-5)
+
+            # Adversarial Potts query-edge quarantine: inject partner index j >= L_q into slot 0 of query edges
+            b_adv = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b_with.items()}
+            b_adv["nbr_idx"][0, 2, 0] = l_q + 1  # out-of-bounds for aa_u8[L_q]!
+            b_adv["same_chain"][0, 2, 0] = 0.0
+            out_adv = s_model(b_adv, return_aux=False)
+            self.assertEqual(float(out_adv.J_ij[0, 2, 0].abs().max().item()), 0.0)
+            loss_adv = compute_v2_tower_losses(
+                out_adv, b_adv, V2LossWeights.for_tower(IndependentTowerKind.STRUCT_3D), tower_kind=IndependentTowerKind.STRUCT_3D
+            )
+            self.assertTrue(bool(torch.isfinite(loss_adv.total).item()))
+
+            # Verify EvoTowerV2 has zero 3D keys and never invokes compute_geom_features_torch
+            b_evo = collate_evo_v2_batch([e_samp])
+            for forbidden in ("coord_n_ca_c_o", "coord_mask", "has_3d_edge", "partner_mask"):
+                self.assertNotIn(forbidden, b_evo)
+            e_model = EvoTowerV2(e_cfg)
+            e_model.eval()
+            with mock.patch("vep_train.features.compute_geom_features_torch", side_effect=AssertionError("3D geom called!")):
+                out_e = e_model(b_evo, return_aux=True)
+            self.assertEqual(out_e.aux, {})
+            self.assertEqual(tuple(out_e.h_i.shape), (1, l_q, 20))
+            self.assertEqual(tuple(out_e.J_ij.shape), (1, l_q, e_cfg.k_neighbors, 20, 20))
+            self.assertEqual(tuple(out_e.indel_hmm_logits.shape), (1, l_q, 4))
+            self.assertEqual(tuple(out_e.ins_aa_logits.shape), (1, l_q, 20))
+
+    def test_evo_complete_column_masking_and_anti_copy_zero_gradients(self) -> None:
+        import torch
+
+        from vep_train.features import ModalityDropoutConfig, make_sample_rng
+        from vep_train.model_v2 import (
+            EVO_V2_MSA_ALL_DIM,
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            TowerV2Outputs,
+            V2LossWeights,
+            build_evo_v2_sample_numpy,
+            collate_evo_v2_batch,
+            compute_v2_tower_losses,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_v2_corpus(root, fold_ids=[0, 1, 2])
+            e_cfg = EvoTowerV2Config.for_hidden_dim(16, num_layers=2, k_neighbors=8)
+            with PvvshdCorpus(root) as corpus:
+                v0 = corpus[0]
+                samp = build_evo_v2_sample_numpy(
+                    v0,
+                    is_training=True,
+                    model_cfg=e_cfg,
+                    dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.5, tier_probs=(0.0, 0.0, 1.0)),
+                    rng=make_sample_rng(99, 1, 0),
+                )
+                del v0
+
+            self.assertTrue(bool(samp.msa_col_masked.any()))
+            self.assertFalse(samp.is_superres_tier)
+            # Atomic complete masking of all 113 evo channels (including clade_jump & clade_depth!)
+            self.assertEqual(float(np.abs(samp.node_feat[samp.msa_col_masked, :EVO_V2_MSA_ALL_DIM]).max()), 0.0)
+            # Positional channels (113..119) remain preserved
+            self.assertGreater(float(np.abs(samp.node_feat[samp.msa_col_masked, EVO_V2_MSA_ALL_DIM:]).max()), 0.0)
+            # Unmasked columns retain non-zero clade_jump & clade_depth (ch 73..113)
+            unmasked = ~samp.msa_col_masked
+            self.assertGreater(float(np.abs(samp.node_feat[unmasked, 73:93]).max()), 0.0)
+            self.assertGreater(float(np.abs(samp.node_feat[unmasked, 93:113]).max()), 0.0)
+
+            batch = collate_evo_v2_batch([samp])
+            l_q = samp.seq_len
+            k = e_cfg.k_neighbors
+
+            # Fail-closed on w_potts_wt > 0 or ALL_VALID_TOKENS for EvoTowerV2
+            with self.assertRaises(ValueError):
+                compute_v2_tower_losses(
+                    TowerV2Outputs(
+                        h_i=torch.zeros(1, l_q, 20),
+                        J_ij=torch.zeros(1, l_q, k, 20, 20),
+                        indel_hmm_logits=torch.zeros(1, l_q, 4),
+                        ins_aa_logits=torch.zeros(1, l_q, 20),
+                        aux={},
+                    ),
+                    batch,
+                    V2LossWeights(w_potts_wt=0.1, msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY),
+                    tower_kind=IndependentTowerKind.EVO_MSA,
+                )
+
+            # Verify exact ZERO gradients on unmasked FULL-tier sites, masked indel_hmm bit 1, and row_sum != 255
+            h_i = torch.randn(1, l_q, 20, requires_grad=True)
+            j_ij = torch.zeros(1, l_q, k, 20, 20, requires_grad=True)
+            hmm_logits = torch.randn(1, l_q, 4, requires_grad=True)
+            ins_logits = torch.randn(1, l_q, 20, requires_grad=True)
+            lw = V2LossWeights(
+                w_potts_wt=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=1.0,
+                w_indel_hmm=1.0,
+                w_ins_aa=1.0,
+                w_gauge_l2=0.0,
+                msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
+            )
+            # In synthetic v2 shard: site 0 has indel_valid=0 and ins_aa row_sum=0; sites 1..34 have bit 1 == 0
+            out = TowerV2Outputs(h_i=h_i, J_ij=j_ij, indel_hmm_logits=hmm_logits, ins_aa_logits=ins_logits, aux={})
+            bd = compute_v2_tower_losses(out, batch, lw, tower_kind=IndependentTowerKind.EVO_MSA)
+            bd.total.backward()
+
+            assert h_i.grad is not None and hmm_logits.grad is not None and ins_logits.grad is not None
+            unmasked_t = ~batch["msa_col_masked"][0]
+            # Unmasked FULL-tier sites receive strictly ZERO gradient from deep_msa_kl, indel_hmm, ins_aa!
+            self.assertEqual(float(h_i.grad[0, unmasked_t].abs().max().item()), 0.0)
+            self.assertEqual(float(hmm_logits.grad[0, unmasked_t].abs().max().item()), 0.0)
+            self.assertEqual(float(ins_logits.grad[0, unmasked_t].abs().max().item()), 0.0)
+            # Bit 1 of indel_hmm_valid_u8 is 0 everywhere -> channel 1 grad is strictly 0.0 everywhere!
+            self.assertEqual(float(hmm_logits.grad[0, :, 1].abs().max().item()), 0.0)
+            # Site 0 and site L-1 have indel_ins_aa row_sum == 0 -> grad strictly 0.0!
+            self.assertEqual(float(ins_logits.grad[0, 0].abs().max().item()), 0.0)
+            self.assertEqual(float(ins_logits.grad[0, l_q - 1].abs().max().item()), 0.0)
+
+            # Empty valid masks -> strictly finite 0.0 loss (zero NaN/Inf)
+            empty_batch = {k_b: (v_b.clone() if isinstance(v_b, torch.Tensor) else v_b) for k_b, v_b in batch.items()}
+            empty_batch["msa_col_masked"].fill_(False)
+            empty_batch["is_superres_tier"].fill_(False)
+            empty_batch["homolog_valid"].fill_(False)
+            bd_empty = compute_v2_tower_losses(
+                TowerV2Outputs(
+                    h_i=torch.randn(1, l_q, 20),
+                    J_ij=torch.zeros(1, l_q, k, 20, 20),
+                    indel_hmm_logits=torch.randn(1, l_q, 4),
+                    ins_aa_logits=torch.randn(1, l_q, 20),
+                    aux={},
+                ),
+                empty_batch,
+                V2LossWeights.for_tower(IndependentTowerKind.EVO_MSA),
+                tower_kind=IndependentTowerKind.EVO_MSA,
+            )
+            self.assertTrue(bool(torch.isfinite(bd_empty.total).item()))
+            self.assertEqual(float(bd_empty.deep_msa_kl.item()), 0.0)
+            self.assertEqual(float(bd_empty.indel_hmm_bce.item()), 0.0)
+            self.assertEqual(float(bd_empty.ins_aa_kl.item()), 0.0)
+
+    def test_wt_free_rms_fusion_linearity_invariance_and_orphan_fallback(self) -> None:
+        import torch
+
+        from vep_train.model import potts_total_energy, score_multi_mutant_delta_e
+        from vep_train.model_v2 import (
+            compute_tower_rms_scale,
+            compute_v2_neff_gate,
+            score_independent_v2_late_fusion,
+        )
+
+        torch.manual_seed(13)
+        l_len, k = 12, 4
+        h_3d = torch.randn(l_len, 20)
+        h_3d = h_3d - h_3d.mean(dim=-1, keepdim=True)
+        j_3d = torch.zeros(l_len, k, 20, 20)
+        h_evo = torch.randn(l_len, 20) * 3.5
+        h_evo = h_evo - h_evo.mean(dim=-1, keepdim=True)
+        j_evo = torch.zeros(l_len, k, 20, 20)
+        nbr = torch.zeros(l_len, k, dtype=torch.long)
+        emask = torch.zeros(l_len, k, dtype=torch.bool)
+        rmask = torch.ones(l_len, dtype=torch.bool)
+        wt_a = torch.randint(0, 20, (l_len,))
+        wt_b = (wt_a + 7) % 20
+
+        # WT-free invariance when J=0 and shift invariance for arbitrary constant shift
+        sig_a = compute_tower_rms_scale(h_3d, j_3d, nbr, emask, wt_a, rmask)
+        sig_b = compute_tower_rms_scale(h_3d + 17.5, j_3d, nbr, emask, wt_b, rmask)
+        self.assertAlmostEqual(float(sig_a.item()), float(sig_b.item()), places=6)
+
+        # Clamped >= 1e-3 on zero logits
+        sig_zero = compute_tower_rms_scale(torch.zeros_like(h_3d), j_3d, nbr, emask, wt_a, rmask)
+        self.assertAlmostEqual(float(sig_zero.item()), 1.0e-3, places=7)
+
+        # Exact linearity across multi-mutants (D3)
+        sig_e = compute_tower_rms_scale(h_evo, j_evo, nbr, emask, wt_a, rmask)
+        muts = [(1, (int(wt_a[1]) + 1) % 20), (4, (int(wt_a[4]) + 2) % 20), (9, (int(wt_a[9]) + 3) % 20)]
+        de_3d_m = score_multi_mutant_delta_e(h_3d, j_3d, nbr, emask, wt_a, muts)
+        de_evo_m = score_multi_mutant_delta_e(h_evo, j_evo, nbr, emask, wt_a, muts)
+        w = 0.75
+        neff = 24.0
+        g_p = compute_v2_neff_gate(neff, True)
+        self.assertAlmostEqual(g_p, 24.0 / 32.0, places=12)
+        fused_m = score_independent_v2_late_fusion(de_3d_m, sig_a, de_evo_m, sig_e, neff, True, fusion_weight=w)
+
+        x_mut = wt_a.clone()
+        for pos, aa in muts:
+            x_mut[pos] = aa
+        e_wt = float(potts_total_energy(h_3d[None], j_3d[None], nbr[None], rmask[None], emask[None], wt_a[None]).item()) / float(sig_a.item()) + w * g_p * float(potts_total_energy(h_evo[None], j_evo[None], nbr[None], rmask[None], emask[None], wt_a[None]).item()) / float(sig_e.item())
+        e_mt = float(potts_total_energy(h_3d[None], j_3d[None], nbr[None], rmask[None], emask[None], x_mut[None]).item()) / float(sig_a.item()) + w * g_p * float(potts_total_energy(h_evo[None], j_evo[None], nbr[None], rmask[None], emask[None], x_mut[None]).item()) / float(sig_e.item())
+        self.assertAlmostEqual(float(fused_m), e_mt - e_wt, places=5)
+
+        # Exact g(0) == 0.0 orphan fallback (even with NaN delta_e_evo!)
+        arr_3d = np.array([1.0, -2.0, 3.0], dtype=np.float32)
+        arr_nan = np.array([np.nan, np.inf, -np.inf], dtype=np.float32)
+        for bad_neff, has_msa in [(0.0, True), (-5.0, True), (float("nan"), True), (100.0, False)]:
+            self.assertEqual(compute_v2_neff_gate(bad_neff, has_msa), 0.0)
+            fb = score_independent_v2_late_fusion(arr_3d, 2.0, arr_nan, 1.5, bad_neff, has_msa)
+            np.testing.assert_allclose(fb, arr_3d / 2.0, atol=1e-7)
+
+    def test_v2_token_budget_sampler_and_v1_rejection(self) -> None:
+        from vep_train.model_v2 import IndependentTowerKind
+        from vep_train.train_v2 import (
+            V2SampleIndexMeta,
+            V2TokenBudgetBatchSampler,
+            scan_v2_corpus_metadata,
+        )
+
+        metas = [
+            V2SampleIndexMeta(0, i, seq_len=100 + 80 * (i % 8), partner_count=50 * (i % 5), stratum=1, fold_id=0, has_3d=True, has_msa=True)
+            for i in range(40)
+        ]
+        max_tokens = 1024
+        crop = 512
+        for kind in (IndependentTowerKind.STRUCT_3D, IndependentTowerKind.EVO_MSA):
+            sampler = V2TokenBudgetBatchSampler(
+                metas=metas,
+                tower_kind=kind,
+                max_tokens=max_tokens,
+                max_batch_size=16,
+                max_effective_len=crop,
+                shuffle=True,
+                seed=7,
+            )
+            batches = sampler.build_batches()
+            self.assertGreater(len(batches), 0)
+            for b in batches:
+                max_eff = max(
+                    min(metas[i].seq_len, crop) + (metas[i].partner_count if kind is IndependentTowerKind.STRUCT_3D else 0)
+                    for i in b
+                )
+                self.assertLessEqual(len(b) * max_eff, max_tokens)
+
+        # Reject PVVSHD01 shards fail-closed
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entry = _write_synthetic_v1_shard(root, "shard_v1_000.pvvshd", [0, 1])
+            (root / "manifest.json").write_text(
+                json.dumps({"format_magic": "PVVSHD01", "format_version": PVVSHD_VERSION, "hub_cap": {}, "shards": [entry]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "PVVSHD02"):
+                scan_v2_corpus_metadata(root, tower_kind=IndependentTowerKind.STRUCT_3D)
+
+    def test_eval_disjoint_dev_v2_single_paired_and_fail_closed_pairing(self) -> None:
+        import torch
+
+        from vep_train.model_v2 import (
+            EVO_V2_MODEL_ARCH,
+            EvoTowerV2,
+            EvoTowerV2Config,
+            STRUCT3D_V2_MODEL_ARCH,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dev_root = _build_pvvshd02_only_dev_dir(root / "dev")
+
+            torch.manual_seed(21)
+            s_cfg = Struct3dTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8, partner_k_neighbors=4)
+            e_cfg = EvoTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8)
+            s_model = Struct3dTowerV2(s_cfg)
+            e_model = EvoTowerV2(e_cfg)
+
+            s_ckpt = root / "s3d_best.pt"
+            e_ckpt = root / "evo_best.pt"
+            torch.save(
+                {
+                    "model_arch": STRUCT3D_V2_MODEL_ARCH,
+                    "tower_kind": "struct3d",
+                    "epoch": 1,
+                    "global_step": 5,
+                    "model_config": s_cfg.to_dict(),
+                    "model_state_dict": s_model.state_dict(),
+                    "ema_state_dict": s_model.state_dict(),
+                },
+                s_ckpt,
+            )
+            torch.save(
+                {
+                    "model_arch": EVO_V2_MODEL_ARCH,
+                    "tower_kind": "evo",
+                    "epoch": 1,
+                    "global_step": 5,
+                    "model_config": e_cfg.to_dict(),
+                    "model_state_dict": e_model.state_dict(),
+                    "ema_state_dict": e_model.state_dict(),
+                },
+                e_ckpt,
+            )
+
+            # Fail-closed pairing checks
+            with self.assertRaisesRegex(ValueError, "pvvep02_struct3d"):
+                evaluate_disjoint_dev(dev_dir=dev_root, checkpoint_path=e_ckpt, evo_checkpoint_path=e_ckpt, device="cpu")
+            with self.assertRaisesRegex(ValueError, "pvvep02_evo"):
+                evaluate_disjoint_dev(dev_dir=dev_root, checkpoint_path=s_ckpt, evo_checkpoint_path=s_ckpt, device="cpu")
+
+            # Single-tower Struct3dTowerV2 alone (zero fabrication + empty CSV cols)
+            csv_3d = root / "preds_3d.csv"
+            rep_3d = evaluate_disjoint_dev(dev_dir=dev_root, checkpoint_path=s_ckpt, device="cpu", out_preds_csv=csv_3d)
+            self.assertEqual(rep_3d["pvvshd_subdir"], "pvvshd02")
+            self.assertEqual(rep_3d["evaluated_regimes"], ["3d_only"])
+            self.assertTrue(rep_3d["single_tower_mode"])
+            self.assertEqual(list(rep_3d["regimes"].keys()), ["3d_only"])
+            self.assertIsNone(rep_3d["v12_gate"]["core_passed"])
+            self.assertFalse(rep_3d["v12_gate"]["full_promotion_passed"])
+            self.assertEqual(rep_3d["v12_gate"]["checks"]["s669_all_dual_beats_3d"]["status"], "skipped_single_tower")
+            with csv_3d.open(encoding="utf-8") as fh:
+                rows_3d = list(csv.DictReader(fh))
+            self.assertEqual(len(rows_3d), 8)
+            for row in rows_3d:
+                self.assertEqual(row["delta_e_3d_plus_msa"], "")
+                self.assertNotEqual(row["delta_e_3d_only"], "")
+                self.assertEqual(row["delta_e_msa_only"], "")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                _print_summary_table(rep_3d)
+            self.assertIn("3d_only", buf.getvalue())
+            self.assertNotIn("3d_plus_msa", buf.getvalue())
+
+            # Single-tower EvoTowerV2 alone
+            csv_evo = root / "preds_evo.csv"
+            rep_evo = evaluate_disjoint_dev(dev_dir=dev_root, checkpoint_path=e_ckpt, device="cpu", out_preds_csv=csv_evo)
+            self.assertEqual(rep_evo["evaluated_regimes"], ["msa_only"])
+            self.assertTrue(rep_evo["single_tower_mode"])
+            self.assertEqual(list(rep_evo["regimes"].keys()), ["msa_only"])
+            with csv_evo.open(encoding="utf-8") as fh:
+                for row in csv.DictReader(fh):
+                    self.assertEqual(row["delta_e_3d_plus_msa"], "")
+                    self.assertEqual(row["delta_e_3d_only"], "")
+                    self.assertNotEqual(row["delta_e_msa_only"], "")
+
+            # Paired late fusion (`pvvep02_struct3d` + `--evo-checkpoint pvvep02_evo`)
+            csv_pair = root / "preds_pair.csv"
+            rep_pair = evaluate_disjoint_dev(
+                dev_dir=dev_root,
+                checkpoint_path=s_ckpt,
+                evo_checkpoint_path=e_ckpt,
+                fusion_weight=0.75,
+                device="cpu",
+                out_preds_csv=csv_pair,
+            )
+            self.assertEqual(rep_pair["evaluated_regimes"], ["3d_plus_msa", "3d_only", "msa_only"])
+            self.assertFalse(rep_pair["single_tower_mode"])
+            self.assertEqual(set(rep_pair["regimes"].keys()), {"3d_plus_msa", "3d_only", "msa_only"})
+            self.assertEqual(
+                rep_pair["regimes"]["3d_only"]["s669"]["all"]["spearman_pooled"],
+                rep_3d["regimes"]["3d_only"]["s669"]["all"]["spearman_pooled"],
+            )
+            self.assertEqual(
+                rep_pair["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"],
+                rep_evo["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"],
+            )
+            with csv_pair.open(encoding="utf-8") as fh:
+                for row in csv.DictReader(fh):
+                    self.assertNotEqual(row["delta_e_3d_plus_msa"], "")
+                    self.assertNotEqual(row["delta_e_3d_only"], "")
+                    self.assertNotEqual(row["delta_e_msa_only"], "")
+
+    def test_end_to_end_smoke_train_resume_sigterm_and_dev_error_isolation(self) -> None:
+        import torch
+
+        from vep_train.features import TokenBatchConfig
+        from vep_train.model_v2 import (
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            Struct3dTowerV2Config,
+        )
+        from vep_train.train_v2 import (
+            V2TrainConfig,
+            run_v2_smoke_step,
+            train_v2_model,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            train_shards = root / "train_shards"
+            train_shards.mkdir()
+            # Ensure both train folds (0, 2) and val fold (1) have both 3D and MSA records
+            def _make_bimodal_all(d: dict) -> None:
+                pass
+
+            # Build 2 shards: fold [0, 0, 0] and fold [1, 1, 1] so train & val both have 3D + MSA!
+            from vep_train.tests.test_pvvshd02 import _write_synthetic_v2_shard
+
+            e0 = _write_synthetic_v2_shard(train_shards, "shard_v2_000.pvvshd", fold_ids=[0, 0, 0], shard_index=0)
+            e1 = _write_synthetic_v2_shard(train_shards, "shard_v2_001.pvvshd", fold_ids=[1, 1, 1], shard_index=1)
+            (train_shards / "manifest.json").write_text(
+                json.dumps({"format_magic": "PVVSHD02", "format_version": 2, "hub_cap": {}, "shards": [e0, e1]}),
+                encoding="utf-8",
+            )
+            dev_root = _build_pvvshd02_only_dev_dir(root / "dev")
+            device = torch.device("cpu")
+
+            for tower_kind in (IndependentTowerKind.STRUCT_3D, IndependentTowerKind.EVO_MSA):
+                m_cfg = (
+                    Struct3dTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8, partner_k_neighbors=4)
+                    if tower_kind is IndependentTowerKind.STRUCT_3D
+                    else EvoTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8)
+                )
+                t_cfg = V2TrainConfig(
+                    tower_kind=tower_kind,
+                    val_fold=1,
+                    epochs=2,
+                    lr=1.0e-3,
+                    lr_min=1.0e-4,
+                    warmup_steps=1,
+                    ema_decay=0.9,
+                    amp="none",
+                    num_workers=0,
+                    eval_every=1,
+                    dev_eval_epochs=(1, 2),
+                    batch=TokenBatchConfig(max_tokens=512, max_batch_size=4, eval_max_tokens=512),
+                )
+
+                # 1. --smoke-step passes cleanly
+                smoke = run_v2_smoke_step(shards_dir=train_shards, model_cfg=m_cfg, train_cfg=t_cfg, device=device)
+                self.assertTrue(smoke["step_finite"])
+                self.assertEqual(smoke["tower_kind"], tower_kind.value)
+
+                # 2. 2-epoch train with preloaded dev panel -> last.pt, best.pt, metrics.jsonl, eval_best.json
+                out_dir = root / f"run_{tower_kind.value}"
+                res = train_v2_model(
+                    shards_dir=train_shards,
+                    out_dir=out_dir,
+                    model_cfg=m_cfg,
+                    train_cfg=t_cfg,
+                    device=device,
+                    dev_dir=dev_root,
+                )
+                self.assertEqual(res["epochs_completed"], 2)
+                self.assertTrue(res["eval_best_finalized"])
+                self.assertTrue((out_dir / "last.pt").is_file())
+                self.assertTrue((out_dir / "best.pt").is_file())
+                self.assertTrue((out_dir / "eval_best.json").is_file())
+                rows = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(rows), 2)
+                self.assertIsNotNone(rows[0]["eval"]["val_logit_rms"])
+                self.assertIsNotNone(rows[0]["eval"]["val_wt_rec"])
+                self.assertIsNotNone(rows[0]["eval"]["val_wt_ppl"])
+                self.assertIsNotNone(rows[0]["dev_eval"])
+                self.assertIsNone(rows[0]["dev_eval_error"])
+                if tower_kind is IndependentTowerKind.EVO_MSA:
+                    self.assertIsNotNone(rows[0]["eval"]["val_masked_msa_probe_kl"])
+
+                # 3. --resume to epoch 3 + fail-closed resume mismatch
+                t_cfg_3 = V2TrainConfig(
+                    tower_kind=tower_kind,
+                    val_fold=1,
+                    epochs=3,
+                    lr=1.0e-3,
+                    lr_min=1.0e-4,
+                    warmup_steps=1,
+                    ema_decay=0.9,
+                    amp="none",
+                    num_workers=0,
+                    eval_every=1,
+                    dev_eval_epochs=(3,),
+                    batch=TokenBatchConfig(max_tokens=512, max_batch_size=4, eval_max_tokens=512),
+                )
+                res3 = train_v2_model(
+                    shards_dir=train_shards,
+                    out_dir=out_dir,
+                    model_cfg=m_cfg,
+                    train_cfg=t_cfg_3,
+                    device=device,
+                    dev_dir=dev_root,
+                    resume_path=out_dir / "last.pt",
+                )
+                self.assertEqual(res3["epochs_completed"], 3)
+
+                bad_fold_cfg = V2TrainConfig(
+                    tower_kind=tower_kind,
+                    val_fold=2,
+                    epochs=3,
+                    amp="none",
+                    num_workers=0,
+                )
+                with self.assertRaisesRegex(ValueError, "val_fold"):
+                    train_v2_model(
+                        shards_dir=train_shards,
+                        out_dir=out_dir,
+                        model_cfg=m_cfg,
+                        train_cfg=bad_fold_cfg,
+                        device=device,
+                        resume_path=out_dir / "last.pt",
+                    )
+
+            # 4. Non-fatal dev_eval failure isolation (checkpoints saved BEFORE dev_eval!)
+            out_err = root / "run_dev_err"
+            s_cfg = Struct3dTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8, partner_k_neighbors=4)
+            t_err = V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=1,
+                epochs=1,
+                amp="none",
+                num_workers=0,
+                eval_every=1,
+                dev_eval_epochs=(1,),
+                batch=TokenBatchConfig(max_tokens=512, max_batch_size=4, eval_max_tokens=512),
+            )
+            with mock.patch("vep_train.train_v2.evaluate_preloaded_v2_dev_panel", side_effect=RuntimeError("boom-dev")):
+                res_err = train_v2_model(
+                    shards_dir=train_shards,
+                    out_dir=out_err,
+                    model_cfg=s_cfg,
+                    train_cfg=t_err,
+                    device=device,
+                    dev_dir=dev_root,
+                )
+            self.assertTrue((out_err / "last.pt").is_file())
+            self.assertTrue((out_err / "best.pt").is_file())
+            err_rows = [json.loads(ln) for ln in (out_err / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertIn("boom-dev", str(err_rows[0]["dev_eval_error"]))
+            self.assertEqual(res_err["epochs_completed"], 1)
+
+            # 5. SIGTERM graceful exit: finishes epoch 1, saves last.pt, skips eval_best.json
+            out_sig = root / "run_sigterm"
+            t_sig = V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=1,
+                epochs=3,
+                amp="none",
+                num_workers=0,
+                eval_every=1,
+                dev_eval_epochs=(),
+                batch=TokenBatchConfig(max_tokens=512, max_batch_size=4, eval_max_tokens=512),
+            )
+            orig_eval = __import__("vep_train.train_v2", fromlist=["evaluate_v2_tower_validation"]).evaluate_v2_tower_validation
+
+            def _eval_and_sigterm(*args, **kwargs):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return orig_eval(*args, **kwargs)
+
+            with mock.patch("vep_train.train_v2.evaluate_v2_tower_validation", side_effect=_eval_and_sigterm):
+                res_sig = train_v2_model(
+                    shards_dir=train_shards,
+                    out_dir=out_sig,
+                    model_cfg=s_cfg,
+                    train_cfg=t_sig,
+                    device=device,
+                )
+            self.assertTrue(res_sig["stopped_by_sigterm"])
+            self.assertEqual(res_sig["epochs_completed"], 1)
+            self.assertTrue((out_sig / "last.pt").is_file())
+            self.assertFalse((out_sig / "eval_best.json").exists())
+            self.assertFalse(res_sig["eval_best_finalized"])
+
+    def test_real_pvvshd02_disjoint_dev_panel_if_present(self) -> None:
+        dev_dir_env = os.environ.get("PVAULT_DISJOINT_DEV_DIR", "").strip()
+        if not dev_dir_env:
+            self.skipTest("Set PVAULT_DISJOINT_DEV_DIR to run real pvvshd02 dev panel check")
+        dev_dir = Path(dev_dir_env)
+        if not (dev_dir / "pvvshd02" / "manifest.json").is_file():
+            self.skipTest("Real pvvshd02 dev shards not present in PVAULT_DISJOINT_DEV_DIR")
+
+        import torch
+
+        from vep_train.model_v2 import (
+            EvoTowerV2,
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+            score_independent_v2_late_fusion,
+        )
+        from vep_train.train_v2 import evaluate_preloaded_v2_dev_panel, preload_v2_dev_panel
+
+        device = torch.device("cpu")
+        s_cfg = Struct3dTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8, partner_k_neighbors=4)
+        e_cfg = EvoTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8)
+
+        panel_3d = preload_v2_dev_panel(dev_dir, tower_kind=IndependentTowerKind.STRUCT_3D, model_cfg=s_cfg)
+        panel_evo = preload_v2_dev_panel(dev_dir, tower_kind=IndependentTowerKind.EVO_MSA, model_cfg=e_cfg)
+        self.assertGreaterEqual(len(panel_3d.samples), 90)
+        self.assertEqual(len(panel_3d.samples), len(panel_evo.samples))
+        # Verify real BioAssembly 1 partner chains are loaded on oligomeric dev proteins
+        self.assertTrue(any(s.partner_len > 0 for s in panel_3d.samples))
+
+        # Run a quick subset of 4 proteins through both towers to keep CPU test runtime < 2s
+        sub_3d = panel_3d.samples[:4]
+        sub_evo = panel_evo.samples[:4]
+        from vep_train.model_v2 import score_evo_v2_samples_with_rms, score_struct3d_v2_samples_with_rms
+
+        s_model = Struct3dTowerV2(s_cfg)
+        e_model = EvoTowerV2(e_cfg)
+        sm3, sig3 = score_struct3d_v2_samples_with_rms(s_model, device, list(sub_3d), max_tokens=4096)  # type: ignore[arg-type]
+        sme, sige = score_evo_v2_samples_with_rms(e_model, device, list(sub_evo), max_tokens=4096)  # type: ignore[arg-type]
+        for s3 in sub_3d:
+            acc = s3.accession
+            de_fused = score_independent_v2_late_fusion(
+                sm3[acc][0], sig3[acc], sme[acc][0], sige[acc], s3.n_eff_full, s3.has_msa
+            )
+            self.assertTrue(bool(np.all(np.isfinite(de_fused))))
+            self.assertGreater(sig3[acc], 0.0)
+            self.assertGreater(sige[acc], 0.0)
+
+        # Also check evaluate_preloaded_v2_dev_panel API works cleanly on a 2-protein subset
+        tiny_panel = type(panel_3d)(
+            tower_kind=panel_3d.tower_kind,
+            regime_name=panel_3d.regime_name,
+            dataset=panel_3d.dataset,
+            samples=sub_3d,
+            s669_slices={k: v & {s.accession for s in sub_3d} for k, v in panel_3d.s669_slices.items()},
+            clinvar_slices={k: v & {s.accession for s in sub_3d} for k, v in panel_3d.clinvar_slices.items()},
+        )
+        rep = evaluate_preloaded_v2_dev_panel(s_model, tiny_panel, device=device, max_tokens=4096)
+        self.assertEqual(rep["num_proteins"], 4)
+        self.assertIsNotNone(rep["logit_rms_mean"])
+
+
+if __name__ == "__main__":
+    unittest.main()

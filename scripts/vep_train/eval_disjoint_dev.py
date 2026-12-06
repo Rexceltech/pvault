@@ -234,19 +234,34 @@ class DisjointDevDataset:
     proteins: dict[str, DevProteinMeta]
     s669_mutations: tuple[S669Mutation, ...]
     clinvar_mutations: tuple[ClinVarMutation, ...]
+    pvvshd_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.pvvshd_dir is None:
+            object.__setattr__(self, "pvvshd_dir", self.pvvshd01_dir)
 
 
-def load_disjoint_dev_dataset(dev_dir: str | Path) -> DisjointDevDataset:
-    """Loads `manifest.json`, `dev_proteins.csv`, `s669_disjoint.csv`, and `clinvar_disjoint_50.csv`."""
+def load_disjoint_dev_dataset(
+    dev_dir: str | Path,
+    pvvshd_subdir: str | None = None,
+) -> DisjointDevDataset:
+    """Loads `manifest.json`, `dev_proteins.csv`, `s669_disjoint.csv`, and `clinvar_disjoint_50.csv`.
+
+    Resolves `pvvshd_subdir` (`pvvshd01` when `None`, or explicit e.g. `pvvshd02`) BEFORE validating
+    `(shard_dir / "manifest.json").is_file()`, so `pvvshd02`-only workspaces succeed without `pvvshd01/`.
+    """
     root = Path(dev_dir)
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing dev set manifest: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    pvvshd_rel = manifest.get("pvvshd01_shards_dir", "pvvshd01")
+    if pvvshd_subdir is None:
+        pvvshd_rel = manifest.get("pvvshd01_shards_dir", "pvvshd01")
+    else:
+        pvvshd_rel = str(pvvshd_subdir)
     pvvshd_dir = root / pvvshd_rel
     if not (pvvshd_dir / "manifest.json").is_file():
-        raise FileNotFoundError(f"Missing pre-extracted PVVSHD01 shard dir: {pvvshd_dir}")
+        raise FileNotFoundError(f"Missing pre-extracted PVVSHD shard dir ({pvvshd_rel}): {pvvshd_dir}")
 
     proteins: dict[str, DevProteinMeta] = {}
     with (root / "dev_proteins.csv").open(newline="", encoding="utf-8") as fh:
@@ -298,6 +313,7 @@ def load_disjoint_dev_dataset(dev_dir: str | Path) -> DisjointDevDataset:
     return DisjointDevDataset(
         dev_dir=root,
         pvvshd01_dir=pvvshd_dir,
+        pvvshd_dir=pvvshd_dir,
         manifest=manifest,
         proteins=proteins,
         s669_mutations=tuple(s669_muts),
@@ -346,6 +362,16 @@ def _load_pytorch_checkpoint_model(
         from .model_dual_tower import load_dual_tower_checkpoint_for_eval
 
         return load_dual_tower_checkpoint_for_eval(
+            ckpt_path,
+            payload=payload,
+            use_raw_weights=use_raw_weights,
+            device_str=device_str,
+            amp_mode=amp_mode,
+        )
+    if model_arch in ("pvvep02_struct3d", "pvvep02_evo"):
+        from .model_v2 import load_v2_tower_checkpoint_for_eval
+
+        return load_v2_tower_checkpoint_for_eval(
             ckpt_path,
             payload=payload,
             use_raw_weights=use_raw_weights,
@@ -664,47 +690,60 @@ def compute_v12_gate(
     baseline_report: dict[str, Any] | None = None,
     eval_report: dict[str, Any] | None = None,
     max_3d_only_regression: float = V12_MAX_3D_ONLY_REGRESSION,
+    evaluated_regimes: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Computes fail-closed `v1.2` disjoint-dev promotion gate (`INV-V12-DEV-GATE-1`).
 
-    Every sub-check reports `status in {"pass", "fail", "not_provided"}`. Empty strata,
-    missing keys, `None`, or non-finite values always evaluate strictly to `"fail"`.
-    When `--baseline-json` or `--eval-json` is omitted, those optional sub-checks report
-    `"not_provided"` and `full_promotion_passed` remains `False` while `core_passed`
-    reports the self-contained `3D+MSA > 3D-only` verdict.
+    Every sub-check reports `status in {"pass", "fail", "not_provided", "skipped_single_tower"}`.
+    Empty strata, missing keys, `None`, or non-finite values always evaluate strictly to `"fail"`.
+    When evaluating a single-tower `pvvep02_*` model (missing `"3d_plus_msa"` or `"3d_only"`),
+    cross-regime checks requiring unavailable regimes report `"skipped_single_tower"`,
+    `core_passed` is `None`, and `full_promotion_passed` remains strictly `False`.
     """
-    checks: dict[str, dict[str, Any]] = {
-        "s669_all_dual_beats_3d": _check_slice_strict_gt(
-            regime_results,
-            regime_results,
-            regime_a="3d_plus_msa",
-            regime_b="3d_only",
-            axis="s669",
-            slice_name="all",
-            metric_key="spearman_per_protein_mean",
-            count_keys=("num_proteins", "num_mutations"),
-        ),
-        "s669_high_neff_dual_beats_3d": _check_slice_strict_gt(
-            regime_results,
-            regime_results,
-            regime_a="3d_plus_msa",
-            regime_b="3d_only",
-            axis="s669",
-            slice_name="high_neff",
-            metric_key="spearman_per_protein_mean",
-            count_keys=("num_proteins", "num_mutations"),
-        ),
-        "clinvar_all_dual_beats_3d": _check_slice_strict_gt(
-            regime_results,
-            regime_results,
-            regime_a="3d_plus_msa",
-            regime_b="3d_only",
-            axis="clinvar_disjoint_50",
-            slice_name="all",
-            metric_key="auroc_per_gene_mean",
-            count_keys=("num_genes", "num_variants"),
-        ),
-    }
+    ev_set: set[str] | None = set(evaluated_regimes) if evaluated_regimes is not None else None
+    has_dual = (ev_set is None) or ("3d_plus_msa" in ev_set)
+    has_3d = (ev_set is None) or ("3d_only" in ev_set)
+    single_tower_core_skip = (ev_set is not None) and (not (has_dual and has_3d))
+
+    if single_tower_core_skip:
+        checks: dict[str, dict[str, Any]] = {
+            "s669_all_dual_beats_3d": {"status": "skipped_single_tower"},
+            "s669_high_neff_dual_beats_3d": {"status": "skipped_single_tower"},
+            "clinvar_all_dual_beats_3d": {"status": "skipped_single_tower"},
+        }
+    else:
+        checks = {
+            "s669_all_dual_beats_3d": _check_slice_strict_gt(
+                regime_results,
+                regime_results,
+                regime_a="3d_plus_msa",
+                regime_b="3d_only",
+                axis="s669",
+                slice_name="all",
+                metric_key="spearman_per_protein_mean",
+                count_keys=("num_proteins", "num_mutations"),
+            ),
+            "s669_high_neff_dual_beats_3d": _check_slice_strict_gt(
+                regime_results,
+                regime_results,
+                regime_a="3d_plus_msa",
+                regime_b="3d_only",
+                axis="s669",
+                slice_name="high_neff",
+                metric_key="spearman_per_protein_mean",
+                count_keys=("num_proteins", "num_mutations"),
+            ),
+            "clinvar_all_dual_beats_3d": _check_slice_strict_gt(
+                regime_results,
+                regime_results,
+                regime_a="3d_plus_msa",
+                regime_b="3d_only",
+                axis="clinvar_disjoint_50",
+                slice_name="all",
+                metric_key="auroc_per_gene_mean",
+                count_keys=("num_genes", "num_variants"),
+            ),
+        }
 
     if baseline_report is None:
         checks["baseline_s669_all_dual_beats"] = {"status": "not_provided"}
@@ -714,55 +753,66 @@ def compute_v12_gate(
         baseline_passed: bool | None = None
     else:
         base_regimes = _walk_nested(baseline_report, "regimes")
-        checks["baseline_s669_all_dual_beats"] = _check_slice_strict_gt(
-            regime_results,
-            base_regimes,
-            regime_a="3d_plus_msa",
-            regime_b="3d_plus_msa",
-            axis="s669",
-            slice_name="all",
-            metric_key="spearman_per_protein_mean",
-            count_keys=("num_proteins", "num_mutations"),
-        )
-        checks["baseline_clinvar_all_dual_beats"] = _check_slice_strict_gt(
-            regime_results,
-            base_regimes,
-            regime_a="3d_plus_msa",
-            regime_b="3d_plus_msa",
-            axis="clinvar_disjoint_50",
-            slice_name="all",
-            metric_key="auroc_per_gene_mean",
-            count_keys=("num_genes", "num_variants"),
-        )
-        checks["baseline_s669_3d_only_unseen_strict_no_regression"] = _check_slice_no_regression(
-            regime_results,
-            base_regimes,
-            regime="3d_only",
-            axis="s669",
-            slice_name="unseen_strict_30pct",
-            metric_key="spearman_per_protein_mean",
-            count_keys=("num_proteins", "num_mutations"),
-            max_regression=max_3d_only_regression,
-        )
-        checks["baseline_clinvar_3d_only_unseen_strict_no_regression"] = _check_slice_no_regression(
-            regime_results,
-            base_regimes,
-            regime="3d_only",
-            axis="clinvar_disjoint_50",
-            slice_name="unseen_strict_30pct",
-            metric_key="auroc_per_gene_mean",
-            count_keys=("num_genes", "num_variants"),
-            max_regression=max_3d_only_regression,
-        )
-        baseline_passed = all(
-            checks[k]["status"] == "pass"
-            for k in (
-                "baseline_s669_all_dual_beats",
-                "baseline_clinvar_all_dual_beats",
-                "baseline_s669_3d_only_unseen_strict_no_regression",
-                "baseline_clinvar_3d_only_unseen_strict_no_regression",
+        if has_dual:
+            checks["baseline_s669_all_dual_beats"] = _check_slice_strict_gt(
+                regime_results,
+                base_regimes,
+                regime_a="3d_plus_msa",
+                regime_b="3d_plus_msa",
+                axis="s669",
+                slice_name="all",
+                metric_key="spearman_per_protein_mean",
+                count_keys=("num_proteins", "num_mutations"),
             )
+            checks["baseline_clinvar_all_dual_beats"] = _check_slice_strict_gt(
+                regime_results,
+                base_regimes,
+                regime_a="3d_plus_msa",
+                regime_b="3d_plus_msa",
+                axis="clinvar_disjoint_50",
+                slice_name="all",
+                metric_key="auroc_per_gene_mean",
+                count_keys=("num_genes", "num_variants"),
+            )
+        else:
+            checks["baseline_s669_all_dual_beats"] = {"status": "skipped_single_tower"}
+            checks["baseline_clinvar_all_dual_beats"] = {"status": "skipped_single_tower"}
+
+        if has_3d:
+            checks["baseline_s669_3d_only_unseen_strict_no_regression"] = _check_slice_no_regression(
+                regime_results,
+                base_regimes,
+                regime="3d_only",
+                axis="s669",
+                slice_name="unseen_strict_30pct",
+                metric_key="spearman_per_protein_mean",
+                count_keys=("num_proteins", "num_mutations"),
+                max_regression=max_3d_only_regression,
+            )
+            checks["baseline_clinvar_3d_only_unseen_strict_no_regression"] = _check_slice_no_regression(
+                regime_results,
+                base_regimes,
+                regime="3d_only",
+                axis="clinvar_disjoint_50",
+                slice_name="unseen_strict_30pct",
+                metric_key="auroc_per_gene_mean",
+                count_keys=("num_genes", "num_variants"),
+                max_regression=max_3d_only_regression,
+            )
+        else:
+            checks["baseline_s669_3d_only_unseen_strict_no_regression"] = {"status": "skipped_single_tower"}
+            checks["baseline_clinvar_3d_only_unseen_strict_no_regression"] = {"status": "skipped_single_tower"}
+
+        base_keys = (
+            "baseline_s669_all_dual_beats",
+            "baseline_clinvar_all_dual_beats",
+            "baseline_s669_3d_only_unseen_strict_no_regression",
+            "baseline_clinvar_3d_only_unseen_strict_no_regression",
         )
+        if any(checks[k]["status"] == "skipped_single_tower" for k in base_keys):
+            baseline_passed = None
+        else:
+            baseline_passed = all(checks[k]["status"] == "pass" for k in base_keys)
 
     if eval_report is None:
         checks["eval_monotonicity_gate"] = {"status": "not_provided", "passed": None}
@@ -776,16 +826,19 @@ def compute_v12_gate(
         }
         monotonicity_passed = mono_ok
 
-    core_passed = all(
-        checks[k]["status"] == "pass"
-        for k in (
-            "s669_all_dual_beats_3d",
-            "s669_high_neff_dual_beats_3d",
-            "clinvar_all_dual_beats_3d",
+    if single_tower_core_skip:
+        core_passed: bool | None = None
+    else:
+        core_passed = all(
+            checks[k]["status"] == "pass"
+            for k in (
+                "s669_all_dual_beats_3d",
+                "s669_high_neff_dual_beats_3d",
+                "clinvar_all_dual_beats_3d",
+            )
         )
-    )
     full_promotion_passed = bool(
-        core_passed and (baseline_passed is True) and (monotonicity_passed is True)
+        (core_passed is True) and (baseline_passed is True) and (monotonicity_passed is True)
     )
     return {
         "high_neff_threshold": S669_HIGH_NEFF_THRESHOLD,
@@ -804,6 +857,9 @@ def evaluate_disjoint_dev(
     dev_dir: str | Path,
     pvvep_path: str | Path | None = None,
     checkpoint_path: str | Path | None = None,
+    evo_checkpoint_path: str | Path | None = None,
+    pvvshd_subdir: str = "auto",
+    fusion_weight: float = 0.75,
     use_raw_weights: bool = False,
     device: str = "auto",
     amp: str = "none",
@@ -812,16 +868,31 @@ def evaluate_disjoint_dev(
     baseline_json: str | Path | None = None,
     eval_json: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Runs full 3-regime evaluation across S669 and Disjoint ClinVar 50 on the identical bimodal cohort."""
+    """Runs disjoint-dev evaluation across S669 and Disjoint ClinVar 50 on the identical bimodal cohort.
+
+    Supports `.pvvep` binaries (zero PyTorch), `v1` / `dual_tower_v2` `.pt` checkpoints, single-tower
+    `pvvep02_struct3d` / `pvvep02_evo` checkpoints (zero score fabrication), and paired
+    `pvvep02_struct3d` + `--evo-checkpoint pvvep02_evo` WT-free RMS-normalized late fusion.
+    """
     if (pvvep_path is None) == (checkpoint_path is None):
         raise ValueError("Provide exactly one of `pvvep_path` or `checkpoint_path`")
+    if pvvshd_subdir not in ("auto", "pvvshd01", "pvvshd02"):
+        raise ValueError(f"pvvshd_subdir must be one of ('auto', 'pvvshd01', 'pvvshd02'), got {pvvshd_subdir!r}")
+    if not math.isfinite(fusion_weight) or fusion_weight < 0.0:
+        raise ValueError(f"fusion_weight must be finite >= 0.0, got {fusion_weight!r}")
+    if evo_checkpoint_path is not None and pvvep_path is not None:
+        raise ValueError("--evo-checkpoint cannot be combined with --pvvep")
 
     t0 = time.perf_counter()
-    ds = load_disjoint_dev_dataset(dev_dir)
 
-    # Determine DualGraphConfig directly from the model header / config
+    # Load model metadata BEFORE loading shards so `auto` resolves pvvshd01/pvvshd02 lazily
+    # and invalid checkpoint pairings fail closed before reading any shard files.
     torch_model: Any = None
+    evo_model: Any = None
     torch_device: Any = None
+    mmap_model: MmapPvvepModel | None = None
+    graph_cfg: DualGraphConfig | None = None
+
     if pvvep_path is not None:
         mmap_model = MmapPvvepModel(pvvep_path)
         hdr = mmap_model.header
@@ -839,24 +910,73 @@ def evaluate_disjoint_dev(
             "k_neighbors": hdr.k_neighbors,
             "payload_sha256_hex": hdr.payload_sha256.hex(),
         }
+        resolved_subdir = "pvvshd01" if pvvshd_subdir == "auto" else pvvshd_subdir
     else:
         assert checkpoint_path is not None
-        mmap_model = None
         torch_model, torch_device, model_meta = _load_pytorch_checkpoint_model(
             Path(checkpoint_path),
             use_raw_weights=use_raw_weights,
             device_str=device,
             amp_mode=amp,
         )
-        ref_cfg = model_meta["model_config"]
-        graph_cfg = DualGraphConfig.for_k(
-            k_neighbors=int(ref_cfg["k_neighbors"]),
-            num_rbf=int(ref_cfg["num_rbf"]),
-            max_rel_pos=int(ref_cfg["max_rel_pos"]),
-        )
+        arch = model_meta.get("model_arch")
+        if evo_checkpoint_path is not None:
+            if arch != "pvvep02_struct3d":
+                raise ValueError(
+                    f"--evo-checkpoint requires --checkpoint with model_arch='pvvep02_struct3d', got {arch!r}"
+                )
+            evo_model, _, evo_meta = _load_pytorch_checkpoint_model(
+                Path(evo_checkpoint_path),
+                use_raw_weights=use_raw_weights,
+                device_str=str(torch_device),
+                amp_mode=amp,
+            )
+            if evo_meta.get("model_arch") != "pvvep02_evo":
+                raise ValueError(
+                    f"--evo-checkpoint must have model_arch='pvvep02_evo', got {evo_meta.get('model_arch')!r}"
+                )
+            model_meta = dict(model_meta)
+            model_meta["backend"] = "pytorch_pvvep02_paired_late_fusion"
+            model_meta["fusion_weight"] = float(fusion_weight)
+            model_meta["evo_model"] = evo_meta
 
-    # Materialize compact samples for all 3 regimes on the IDENTICAL bimodal cohort (has_3d && has_msa)
-    is_dual_tower = model_meta.get("model_arch") == "dual_tower_v2"
+        if pvvshd_subdir == "auto":
+            resolved_subdir = "pvvshd02" if arch in ("pvvep02_struct3d", "pvvep02_evo") else "pvvshd01"
+        else:
+            resolved_subdir = pvvshd_subdir
+
+        if arch not in ("pvvep02_struct3d", "pvvep02_evo"):
+            ref_cfg = model_meta["model_config"]
+            graph_cfg = DualGraphConfig.for_k(
+                k_neighbors=int(ref_cfg["k_neighbors"]),
+                num_rbf=int(ref_cfg["num_rbf"]),
+                max_rel_pos=int(ref_cfg["max_rel_pos"]),
+            )
+
+    try:
+        ds = load_disjoint_dev_dataset(dev_dir, pvvshd_subdir=resolved_subdir)
+    except Exception:
+        if mmap_model is not None:
+            mmap_model.close()
+        raise
+
+    arch = model_meta.get("model_arch")
+    is_v2_paired = (arch == "pvvep02_struct3d") and (evo_model is not None)
+    is_v2_single_3d = (arch == "pvvep02_struct3d") and (evo_model is None)
+    is_v2_single_evo = arch == "pvvep02_evo"
+    is_v2 = is_v2_paired or is_v2_single_3d or is_v2_single_evo
+    is_dual_tower = arch == "dual_tower_v2"
+
+    if is_v2_single_3d:
+        evaluated_regimes: tuple[str, ...] = ("3d_only",)
+        single_tower_mode = True
+    elif is_v2_single_evo:
+        evaluated_regimes = ("msa_only",)
+        single_tower_mode = True
+    else:
+        evaluated_regimes = ("3d_plus_msa", "3d_only", "msa_only")
+        single_tower_mode = False
+
     dt_build_fn: Any = None
     dt_score_fn: Any = None
     if is_dual_tower:
@@ -865,13 +985,36 @@ def evaluate_disjoint_dev(
             score_dual_tower_samples_for_dev as dt_score_fn,
         )
 
+    v2_build_3d: Any = None
+    v2_build_evo: Any = None
+    v2_score_3d: Any = None
+    v2_score_evo: Any = None
+    v2_fuse_fn: Any = None
+    if is_v2:
+        from .model_v2 import (
+            build_evo_v2_sample_numpy as v2_build_evo,
+            build_struct3d_v2_sample_numpy as v2_build_3d,
+            score_evo_v2_samples_with_rms as v2_score_evo,
+            score_independent_v2_late_fusion as v2_fuse_fn,
+            score_struct3d_v2_samples_with_rms as v2_score_3d,
+        )
+
     bimodal_accs: set[str] = set()
     high_neff_accs: set[str] = set()
-    samples_by_regime: dict[str, list[Any]] = {r: [] for r, _ in REGIME_SPECS}
+    neff_by_acc: dict[str, float] = {}
+    samples_by_regime: dict[str, list[Any]] = {r: [] for r in evaluated_regimes}
+    v2_samples_3d: list[Any] = []
+    v2_samples_evo: list[Any] = []
     drop_cfg = ModalityDropoutConfig()
 
+    shard_dir_active = ds.pvvshd_dir if ds.pvvshd_dir is not None else ds.pvvshd01_dir
     try:
-        with PvvshdCorpus(ds.pvvshd01_dir) as corpus:
+        with PvvshdCorpus(shard_dir_active) as corpus:
+            if is_v2 and corpus.format_version != 2:
+                raise ValueError(
+                    f"PVVEP02 independent towers require PVVSHD02 (format_version=2) shards, "
+                    f"got format_version={corpus.format_version} in {shard_dir_active}"
+                )
             for idx in range(len(corpus)):
                 view = corpus[idx]
                 acc = view.accession
@@ -881,30 +1024,56 @@ def evaluate_disjoint_dev(
                 if acc in ds.proteins and has_3d and has_msa:
                     bimodal_accs.add(acc)
                     n_eff_full = float(view.record["n_eff_tier_f16"][int(MsaDepthTier.FULL)])
+                    neff_by_acc[acc] = n_eff_full if math.isfinite(n_eff_full) else 0.0
                     if math.isfinite(n_eff_full) and n_eff_full >= S669_HIGH_NEFF_THRESHOLD:
                         high_neff_accs.add(acc)
-                    for r_name, r_enum in REGIME_SPECS:
-                        if is_dual_tower:
-                            samples_by_regime[r_name].append(
-                                dt_build_fn(
+
+                    if is_v2:
+                        if is_v2_paired or is_v2_single_3d:
+                            v2_samples_3d.append(
+                                v2_build_3d(
                                     view,
-                                    fusion_mode=torch_model.cfg.fusion_mode,
                                     is_training=False,
-                                    forced_regime=r_enum,
-                                    graph_cfg=graph_cfg,
+                                    model_cfg=torch_model.cfg,
+                                    dropout_cfg=drop_cfg,
+                                    partner_dropout_prob=0.0,
+                                    pocket_dropout_prob=0.0,
+                                )
+                            )
+                        if is_v2_paired or is_v2_single_evo:
+                            evo_cfg = evo_model.cfg if is_v2_paired else torch_model.cfg
+                            v2_samples_evo.append(
+                                v2_build_evo(
+                                    view,
+                                    is_training=False,
+                                    model_cfg=evo_cfg,
                                     dropout_cfg=drop_cfg,
                                 )
                             )
-                        else:
-                            samples_by_regime[r_name].append(
-                                build_compact_sample_numpy(
-                                    view,
-                                    is_training=False,
-                                    forced_regime=r_enum,
-                                    graph_cfg=graph_cfg,
-                                    dropout_cfg=drop_cfg,
+                    else:
+                        assert graph_cfg is not None
+                        for r_name, r_enum in REGIME_SPECS:
+                            if is_dual_tower:
+                                samples_by_regime[r_name].append(
+                                    dt_build_fn(
+                                        view,
+                                        fusion_mode=torch_model.cfg.fusion_mode,
+                                        is_training=False,
+                                        forced_regime=r_enum,
+                                        graph_cfg=graph_cfg,
+                                        dropout_cfg=drop_cfg,
+                                    )
                                 )
-                            )
+                            else:
+                                samples_by_regime[r_name].append(
+                                    build_compact_sample_numpy(
+                                        view,
+                                        is_training=False,
+                                        forced_regime=r_enum,
+                                        graph_cfg=graph_cfg,
+                                        dropout_cfg=drop_cfg,
+                                    )
+                                )
                 del view
 
         # Cohort slices (all intersected with the identical bimodal cohort!)
@@ -947,30 +1116,12 @@ def evaluate_disjoint_dev(
         regime_results: dict[str, Any] = {}
         regime_score_maps: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
 
-        for r_name, r_enum in REGIME_SPECS:
-            tr = time.perf_counter()
-            if mmap_model is not None:
-                smap = _score_samples_pvvep_numpy(mmap_model, samples_by_regime[r_name])
-            elif is_dual_tower:
-                smap = dt_score_fn(
-                    torch_model,
-                    torch_device,
-                    samples_by_regime[r_name],
-                    regime=r_enum,
-                    amp_mode=amp,
-                    max_tokens=max_tokens,
-                )
-            else:
-                smap = _score_samples_pytorch_model(
-                    torch_model,
-                    torch_device,
-                    samples_by_regime[r_name],
-                    amp_mode=amp,
-                    max_tokens=max_tokens,
-                )
-            regime_score_maps[r_name] = smap
-            regime_results[r_name] = {
-                "elapsed_secs": round(time.perf_counter() - tr, 3),
+        def _pack_regime_result(
+            smap: dict[str, tuple[np.ndarray, np.ndarray]],
+            elapsed: float,
+        ) -> dict[str, Any]:
+            return {
+                "elapsed_secs": round(elapsed, 3),
                 "s669": {
                     sl_name: _evaluate_s669_slice(
                         list(ds.s669_mutations), smap, sl_accs
@@ -984,6 +1135,83 @@ def evaluate_disjoint_dev(
                     for sl_name, sl_accs in clin_slices.items()
                 },
             }
+
+        if is_v2:
+            smap_3d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            sigma_3d_map: dict[str, float] = {}
+            smap_evo: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            sigma_evo_map: dict[str, float] = {}
+
+            if is_v2_paired or is_v2_single_3d:
+                t_3d = time.perf_counter()
+                smap_3d, sigma_3d_map = v2_score_3d(
+                    torch_model,
+                    torch_device,
+                    v2_samples_3d,
+                    amp_mode=amp,
+                    max_tokens=max_tokens,
+                )
+                dt_3d = time.perf_counter() - t_3d
+                regime_score_maps["3d_only"] = smap_3d
+                regime_results["3d_only"] = _pack_regime_result(smap_3d, dt_3d)
+
+            if is_v2_paired or is_v2_single_evo:
+                t_evo = time.perf_counter()
+                target_evo_model = evo_model if is_v2_paired else torch_model
+                smap_evo, sigma_evo_map = v2_score_evo(
+                    target_evo_model,
+                    torch_device,
+                    v2_samples_evo,
+                    amp_mode=amp,
+                    max_tokens=max_tokens,
+                )
+                dt_evo = time.perf_counter() - t_evo
+                regime_score_maps["msa_only"] = smap_evo
+                regime_results["msa_only"] = _pack_regime_result(smap_evo, dt_evo)
+
+            if is_v2_paired:
+                t_fus = time.perf_counter()
+                smap_dual: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+                for acc in sorted(bimodal_accs):
+                    de_3d, aa_u8 = smap_3d[acc]
+                    de_evo, _ = smap_evo[acc]
+                    de_dual = v2_fuse_fn(
+                        de_3d,
+                        sigma_3d_map[acc],
+                        de_evo,
+                        sigma_evo_map[acc],
+                        neff_by_acc.get(acc, 0.0),
+                        True,
+                        fusion_weight=fusion_weight,
+                    )
+                    smap_dual[acc] = (np.asarray(de_dual, dtype=np.float32), aa_u8)
+                dt_fus = time.perf_counter() - t_fus
+                regime_score_maps["3d_plus_msa"] = smap_dual
+                regime_results["3d_plus_msa"] = _pack_regime_result(smap_dual, dt_fus)
+        else:
+            for r_name, r_enum in REGIME_SPECS:
+                tr = time.perf_counter()
+                if mmap_model is not None:
+                    smap = _score_samples_pvvep_numpy(mmap_model, samples_by_regime[r_name])
+                elif is_dual_tower:
+                    smap = dt_score_fn(
+                        torch_model,
+                        torch_device,
+                        samples_by_regime[r_name],
+                        regime=r_enum,
+                        amp_mode=amp,
+                        max_tokens=max_tokens,
+                    )
+                else:
+                    smap = _score_samples_pytorch_model(
+                        torch_model,
+                        torch_device,
+                        samples_by_regime[r_name],
+                        amp_mode=amp,
+                        max_tokens=max_tokens,
+                    )
+                regime_score_maps[r_name] = smap
+                regime_results[r_name] = _pack_regime_result(smap, time.perf_counter() - tr)
     finally:
         if mmap_model is not None:
             mmap_model.close()
@@ -1001,12 +1229,16 @@ def evaluate_disjoint_dev(
         regime_results,
         baseline_report=baseline_report,
         eval_report=eval_report,
+        evaluated_regimes=evaluated_regimes if single_tower_mode else None,
     )
 
     return {
         "schema_version": "VEP_DISJOINT_DEV_EVAL_V1",
         "dev_dir": str(ds.dev_dir),
+        "pvvshd_subdir": resolved_subdir,
         "model": model_meta,
+        "evaluated_regimes": list(evaluated_regimes),
+        "single_tower_mode": single_tower_mode,
         "strictly_non_proteingym": True,
         "max_id_to_proteingym_overall": ds.manifest.get("max_id_to_proteingym_overall"),
         "bimodal_cohort_counts": {
@@ -1039,17 +1271,27 @@ def _write_predictions_csv(
             "pvvshd01_fold", "is_fold_held_out", "is_unseen_strict",
             "delta_e_3d_plus_msa", "delta_e_3d_only", "delta_e_msa_only",
         ])
+
+        def _fmt_regime_vals(acc: str, pos0: int, mi: int) -> list[str]:
+            cells: list[str] = []
+            for r, _ in REGIME_SPECS:
+                rmap = regime_score_maps.get(r)
+                if rmap is not None and acc in rmap:
+                    cells.append(f"{float(rmap[acc][0][pos0, mi]):.6f}")
+                else:
+                    cells.append("")
+            return cells
+
         for m in ds.s669_mutations:
             if m.accession not in bimodal_accs:
                 continue
             pm = ds.proteins[m.accession]
             pos0 = m.pos_1based - 1
             mi = AA_TO_IDX[m.mut_aa]
-            vals = [float(regime_score_maps[r][m.accession][0][pos0, mi]) for r, _ in REGIME_SPECS]
             w.writerow([
                 "s669", m.accession, pm.gene_or_protein, f"{m.wt_aa}{m.pos_1based}{m.mut_aa}",
                 f"{m.ddg_exp:.5f}", pm.pvvshd01_fold, int(pm.is_fold_held_out), int(pm.is_unseen_strict),
-                *(f"{v:.6f}" for v in vals),
+                *_fmt_regime_vals(m.accession, pos0, mi),
             ])
         for m in ds.clinvar_mutations:
             if m.accession not in bimodal_accs:
@@ -1057,11 +1299,10 @@ def _write_predictions_csv(
             pm = ds.proteins[m.accession]
             pos0 = m.pos_1based - 1
             mi = AA_TO_IDX[m.mut_aa]
-            vals = [float(regime_score_maps[r][m.accession][0][pos0, mi]) for r, _ in REGIME_SPECS]
             w.writerow([
                 "clinvar", m.accession, pm.gene_or_protein, f"{m.wt_aa}{m.pos_1based}{m.mut_aa}",
                 str(m.label), pm.pvvshd01_fold, int(pm.is_fold_held_out), int(pm.is_unseen_strict),
-                *(f"{v:.6f}" for v in vals),
+                *_fmt_regime_vals(m.accession, pos0, mi),
             ])
 
 
@@ -1071,11 +1312,14 @@ def _fmt(v: float | None, digits: int = 4) -> str:
 
 def _print_summary_table(report: dict[str, Any]) -> None:
     m = report["model"]
+    active_regimes = [r_name for r_name, _ in REGIME_SPECS if r_name in report.get("regimes", {})]
     print(
-        f"\n=== PVVEP01 Disjoint Mutation Dev Set Evaluation "
+        f"\n=== PVVEP Disjoint Mutation Dev Set Evaluation "
         f"({m.get('backend')}, {report['total_elapsed_secs']:.2f}s) ==="
     )
     print(f"  Model:   {m.get('path')}")
+    if isinstance(m.get("evo_model"), dict):
+        print(f"  Evo:     {m['evo_model'].get('path')} (fusion_weight={m.get('fusion_weight')})")
     print(f"  Dev Dir: {report['dev_dir']} (max_id_to_proteingym={report['max_id_to_proteingym_overall']})")
 
     print("\n--- Axis 1: Disjoint S669 Thermostability (+delta_e vs ddG_unfolding) ---")
@@ -1083,7 +1327,7 @@ def _print_summary_table(report: dict[str, Any]) -> None:
         f"{'Regime':<13} {'Slice':<20} {'Prots':>5} {'Muts':>5} "
         f"{'Sp(pool)':>9} {'Sp(mean)':>9} {'r(pool)':>9} {'RMSE(z)':>8}"
     )
-    for r_name, _ in REGIME_SPECS:
+    for r_name in active_regimes:
         for sl in ("all", "high_neff", "unseen_fold_only", "unseen_strict_30pct"):
             s = report["regimes"][r_name]["s669"][sl]
             print(
@@ -1097,7 +1341,7 @@ def _print_summary_table(report: dict[str, Any]) -> None:
         f"{'Regime':<13} {'Slice':<20} {'Genes':>5} {'Vars':>5} "
         f"{'AUROC(g)':>9} {'AUROC(p)':>9} {'AUPRC(g)':>9} {'Sp(g)':>9}"
     )
-    for r_name, _ in REGIME_SPECS:
+    for r_name in active_regimes:
         for sl in ("all", "unseen_fold_only", "unseen_strict_30pct"):
             c = report["regimes"][r_name]["clinvar_disjoint_50"][sl]
             print(
@@ -1118,17 +1362,34 @@ def _print_summary_table(report: dict[str, Any]) -> None:
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(
-        description="Evaluate a PVVEP01 .pvvep binary or .pt checkpoint on the non-ProteinGym Disjoint Mutation Dev Set."
+        description="Evaluate a PVVEP .pvvep binary or .pt checkpoint on the non-ProteinGym Disjoint Mutation Dev Set."
     )
     parser.add_argument(
         "--dev-dir",
         required=True,
-        help="Path to vep_disjoint_dev directory containing manifest.json, CSVs, and pvvshd01/",
+        help="Path to vep_disjoint_dev directory containing manifest.json, CSVs, and pvvshd01/ or pvvshd02/",
     )
     grp = parser.add_mutually_exclusive_group(required=True)
     grp.add_argument("--pvvep", default=None, help="Exported zero-copy .pvvep binary (zero PyTorch required)")
     grp.add_argument("--checkpoint", default=None, help="PyTorch .pt checkpoint (uses EMA weights by default)")
     grp.add_argument("--model", default=None, help="Auto-dispatch .pvvep or .pt by file extension")
+    parser.add_argument(
+        "--evo-checkpoint",
+        default=None,
+        help="Optional PVVEP02 EvoTowerV2 .pt checkpoint paired with --checkpoint (pvvep02_struct3d) for RMS late fusion",
+    )
+    parser.add_argument(
+        "--pvvshd-subdir",
+        choices=("auto", "pvvshd01", "pvvshd02"),
+        default="auto",
+        help="Shard subdirectory inside --dev-dir (auto resolves pvvshd02 for pvvep02_* and pvvshd01 otherwise)",
+    )
+    parser.add_argument(
+        "--fusion-weight",
+        type=float,
+        default=0.75,
+        help="Late-fusion weight w for paired PVVEP02 Struct3dTowerV2 + EvoTowerV2 scoring (default: 0.75)",
+    )
     parser.add_argument("--use-raw-weights", action="store_true", help="For .pt checkpoints: use raw weights instead of EMA")
     parser.add_argument("--device", default="auto", help="For .pt checkpoints: auto | cpu | cuda")
     parser.add_argument("--amp", choices=("none", "bf16"), default="none", help="For .pt checkpoints: autocast mode")
@@ -1160,6 +1421,9 @@ def _cli() -> None:
         dev_dir=args.dev_dir,
         pvvep_path=pvvep_p,
         checkpoint_path=ckpt_p,
+        evo_checkpoint_path=args.evo_checkpoint,
+        pvvshd_subdir=args.pvvshd_subdir,
+        fusion_weight=args.fusion_weight,
         use_raw_weights=args.use_raw_weights,
         device=args.device,
         amp=args.amp,
