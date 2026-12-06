@@ -121,14 +121,15 @@ fn format_capped_preview<T>(
     format_capped_preview_with_policy(items, max_shown, PreviewOverflow::FromSliceLen, write_item)
 }
 
-/// Closed 1-byte indicator governing whether [`AuditSkippedCode::Mpnn3dDisabledByFlagSkipped`]
-/// should be emitted on a chain (`INV-MPNN-FAIL-CLOSED-1`).
+/// Closed 1-byte indicator governing whether `MPNN_3D_DISABLED_BY_FLAG_SKIPPED` or
+/// `MPNN_3D_LENGTH_LIMIT_SKIPPED` should be emitted on a chain (`INV-MPNN-FAIL-CLOSED-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Mpnn3dAuditSkipState {
     #[default]
     ActiveOrNotApplicable = 1,
     DisabledByFlagOn3dEval = 2,
+    ExceedsResidueLimit = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Mpnn3dAuditSkipState>() == 1);
@@ -151,12 +152,15 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(crate) selenocysteine_positions: &'a [ConstructPos1],
     pub(crate) pyrrolysine_positions: &'a [ConstructPos1],
+    pub(crate) coord_map: &'a crate::fasta_input::RawToExpressedCoordMap,
+    pub(crate) parent_domain_slice_span: Option<pvault_core::types::CanonicalSpan1>,
     pub(crate) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
     pub(crate) clade_outcome: &'a CladeEvalOutcome,
     pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
     pub(crate) surface_cys_eval: &'a SurfaceCysEval,
     pub(crate) structural_regime: Structural3dRegime,
     pub(crate) mpnn_3d_skip: Mpnn3dAuditSkipState,
+    pub(crate) primary_3d_atom_len: u16,
 }
 
 /// Single pure write-only diagnostic emitter consuming an [`AuditedSlice`]
@@ -169,8 +173,23 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
         slice.biology.signal_peptide,
     );
     let mut sink = DiagnosticSink::new();
-    append_chain_selenocysteine_diagnostic(slice.chain, slice.selenocysteine_positions, &mut sink);
-    append_chain_pyrrolysine_diagnostic(slice.chain, slice.pyrrolysine_positions, &mut sink);
+    one_d_and_topology::append_parent_domain_slice_offset_diagnostic(
+        slice.chain,
+        slice.parent_domain_slice_span,
+        &mut sink,
+    );
+    append_chain_selenocysteine_diagnostic(
+        slice.chain,
+        slice.selenocysteine_positions,
+        slice.coord_map,
+        &mut sink,
+    );
+    append_chain_pyrrolysine_diagnostic(
+        slice.chain,
+        slice.pyrrolysine_positions,
+        slice.coord_map,
+        &mut sink,
+    );
     append_chain_cleavage_tag_diagnostics(
         slice.chain,
         &term_arch,

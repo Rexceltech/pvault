@@ -34,14 +34,13 @@ mod tests;
 pub use diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use dto::{
-    AuditChecksSummaryDto, AuditCleavageProfileDto, AuditDetailLevel, AuditIssueDto,
-    AuditIssueSeverity, AuditTargetKind, ChainPassedChecksDto, ChainSurfaceAuditDto,
-    ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto,
-    ConstructAuditDefaults, ConstructAuditQuery, ConstructAuditReportDto, ConstructDomainSource,
-    ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
-    DiagnosticActionKind, DnaEmitMode, EpistasisResolutionInput, PdbSubunitMappingDto,
-    ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto, VaultLabel,
-    opt_structure_source_wire,
+    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditTargetKind,
+    ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto, CleavageMatureProfileDto,
+    CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults,
+    ConstructAuditQuery, ConstructAuditReportDto, ConstructDomainSource, ConstructDomainSpanDto,
+    ConstructNoveltyStatus, ConstructTemplateMutationDto, DiagnosticActionKind, DnaEmitMode,
+    EpistasisResolutionInput, PdbSubunitMappingDto, ProjectedDomainTemplateDto,
+    SharedPdbAssemblyDto, SkippedCheckDto, VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -87,7 +86,7 @@ use diagnostics::input_and_suite::{
 };
 use diagnostics::{DiagnosticSink, partition_check_emissions};
 use dto::{ResolvedParentChain, ResolvedParentSource};
-use fasta_input::{ChainIngressClass, MIN_PROTEIN_AUDIT_PEPTIDE_LEN, finalize_normalized_report};
+use fasta_input::{ChainIngressClass, finalize_normalized_report};
 use multimer::MultimerPairingContext;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, ConstructPreFlightStatus, ExtremeCTagPolicy, MIN_MATURE_CORE_LEN,
@@ -325,6 +324,43 @@ pub fn project_report_for_detail(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn try_upgrade_domain_sliced_vault_parent(
+        self,
+        accession: &str,
+        pa_acc: &pvault_storage::p3d::AccessionDomainQuery<'_>,
+        slice_start1: u16,
+        slice_end1: u16,
+        vault_residues: &[Residue],
+    ) -> Option<Vec<Residue>> {
+        let expected_slice_len = usize::from(slice_end1.saturating_sub(slice_start1)) + 1;
+        if vault_residues.len() != expected_slice_len {
+            return None;
+        }
+        let p3d = self.structure_vault()?;
+        let full = p3d
+            .stitch_canonical_reference_residues(accession)
+            .or_else(|| p3d.stitch_canonical_reference_residues(pa_acc.stem_without_range))?;
+        if full.len() <= vault_residues.len()
+            || full.len() < usize::from(slice_end1)
+            || validate_parent_chain_length(pa_acc.stem_without_range, full.len()).is_err()
+        {
+            return None;
+        }
+        let start0 = usize::from(slice_start1.saturating_sub(1));
+        let end0 = usize::from(slice_end1);
+        let matches = full[start0..end0]
+            .iter()
+            .zip(vault_residues.iter())
+            .filter(|&(a, b)| a == b)
+            .count();
+        // Require >= 90% positional residue identity across the exact domain slice to guard
+        // against isoform or cross-paralog mismatch.
+        if matches.saturating_mul(10) < expected_slice_len.saturating_mul(9) {
+            return None;
+        }
+        Some(full)
+    }
+
     fn resolve_single_token_vault_parent(
         self,
         token: &str,
@@ -356,17 +392,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some((sid, accession)) = resolved else {
             return Ok(None);
         };
-        let residues = reader.decode_sequence(sid)?;
+        let mut residues = reader.decode_sequence(sid)?;
         validate_parent_chain_length(&accession, residues.len())?;
         let cluster_id = reader.index_view().cluster_id_for_seq(sid);
+        let pa_token = pvault_storage::p3d::AccessionDomainQuery::parse(token);
+        let pa_acc = pvault_storage::p3d::AccessionDomainQuery::parse(&accession);
+        let mut label = accession.clone();
+        let mut domain_slice_span = None;
+        if pa_token.domain_range_1based.is_none()
+            && let Some((s1, e1)) = pa_acc.domain_range_1based
+        {
+            if let Some(full_canon) = self.try_upgrade_domain_sliced_vault_parent(
+                &accession,
+                &pa_acc,
+                s1.get(),
+                e1.get(),
+                &residues,
+            ) {
+                residues = full_canon;
+                pa_acc.stem_without_range.clone_into(&mut label);
+            } else {
+                domain_slice_span =
+                    pvault_core::types::CanonicalSpan1::from_raw_1based(s1.get(), e1.get());
+            }
+        }
         Ok(Some(ResolvedParentChain {
-            label: accession.clone(),
+            label,
             residues,
             source: ResolvedParentSource::VaultSequence {
                 seq_id: sid,
                 cluster_id,
                 accession,
             },
+            domain_slice_span,
         }))
     }
 
@@ -377,21 +435,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some(p3d) = self.structure_vault() else {
             return Ok(None);
         };
-        let Some(chain_id) = p3d.resolve_primary_chain_id_for_selector(token) else {
+        let Some(resolved) = p3d.resolve_canonical_parent_for_token(token)? else {
             return Ok(None);
         };
-        let accession = SeqId::new(chain_id.get())
-            .and_then(|sid| p3d.metadata().get_accession(sid).ok())
-            .unwrap_or_else(|| token.to_owned());
-        let residues = p3d.unpack_chain_residues(chain_id)?;
-        validate_parent_chain_length(&accession, residues.len())?;
+        validate_parent_chain_length(&resolved.accession, resolved.residues.len())?;
         Ok(Some(ResolvedParentChain {
-            label: accession.clone(),
-            residues,
+            label: resolved.accession.clone(),
+            residues: resolved.residues,
             source: ResolvedParentSource::P3dTemplate {
-                chain_id,
-                accession,
+                chain_id: resolved.chain_id,
+                accession: resolved.accession,
             },
+            domain_slice_span: None,
         }))
     }
 
@@ -418,19 +473,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 return Ok(vec![vault_parent]);
             }
-            // (c) `.p3d` chain selector (zero-coordinate residue unpack)
+            // (c) `.p3d` canonical / single-entity chain resolution
             if let Some(p3d_parent) = self.resolve_single_token_p3d_parent(raw)? {
                 return Ok(vec![p3d_parent]);
             }
         }
-        // (d) Raw valid IUPAC amino-acid sequence (single-chain or ':'-separated multi-chain)
+        // (d) Raw strictly canonical 20-AA sequence (>= 25 aa per chain)
         if let Some(parsed) = try_parse_raw_aa_parent_chains(raw) {
             return parsed;
         }
-        // (e) Fail closed with actionable error
+        // (e) Fail closed with actionable accession-not-found error
         let preview: String = raw.chars().take(48).collect();
         anyhow::bail!(
-            "Could not resolve parent '{preview}': not found as a vault or .p3d accession and not a valid amino-acid sequence (supply FASTA, a valid vault/.p3d accession, or >= {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} IUPAC amino-acid residues <= {MAX_AUDIT_RESIDUES} aa)"
+            "Could not resolve parent '{preview}': accession not found in vault or .p3d and not a valid bare canonical 20-AA sequence (supply a valid vault/.p3d accession, '>header\\nSEQUENCE' FASTA, 'sequence=', or a >= {} aa canonical 20-AA sequence <= {MAX_AUDIT_RESIDUES} aa)",
+            stage0::MIN_BARE_RAW_PARENT_AA_LEN
         )
     }
 
@@ -785,17 +841,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     });
                 }
                 ChainIngressClass::ValidProtein => {
+                    let coord_map = parsed.coord_maps.get(idx).cloned().unwrap_or_else(|| {
+                        fasta_input::RawToExpressedCoordMap::identity(chain.residues.len())
+                    });
                     let is_short_1d = !bounded_scan
                         && chain.residues.len() < pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
                         && !(idx == 0 && anchored_chain0);
                     if is_short_1d {
                         items.push(PreparedChainState::ShortPeptide1d(Box::new(
-                            ValidPreparedChain::from_raw(chain.clone()),
+                            ValidPreparedChain::from_raw_with_coord_map(chain.clone(), coord_map),
                         )));
                     } else {
                         let forced_cid = cluster_pin.for_chain(idx, is_monomer).cluster_id();
                         let valid = self.prepare_valid_full_protein_chain(
                             chain,
+                            coord_map,
                             forced_cid,
                             candidate_seqs,
                         )?;
@@ -965,6 +1025,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn prepare_valid_full_protein_chain(
         self,
         chain: &ParsedFastaChain,
+        coord_map: fasta_input::RawToExpressedCoordMap,
         forced_cid: Option<ClusterId>,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> anyhow::Result<ValidPreparedChain> {
@@ -1014,6 +1075,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             n_p1_prime_scar,
             builtin_fusion,
             conserved_cterm_epea_cache,
+            coord_map,
         })
     }
 
@@ -2090,6 +2152,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             stoichiometry: eval_ctx.stoichiometry,
             vault_depth: eval_ctx.vault_depth,
             expressed_chain: &rep_valid.expressed_chain,
+            coord_map: &rep_valid.coord_map,
             chain: &rep_valid.eval_chain,
             search_cargo_residues: &rep_valid.cargo_chain.residues,
             builtin_fusion: rep_valid.builtin_fusion,

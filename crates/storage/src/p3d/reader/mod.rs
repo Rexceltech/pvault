@@ -3,7 +3,9 @@
 mod join;
 mod search;
 
-pub use join::{slice_chain_by_canonical_range, slice_chain_by_canonical_range_for_target};
+pub use join::{
+    ResolvedP3dParent, slice_chain_by_canonical_range, slice_chain_by_canonical_range_for_target,
+};
 pub use search::P3dChainMetadataSearchSpec;
 
 pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy};

@@ -8,7 +8,7 @@ use super::dto::{
     AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
 };
 use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructPreFlightStatus};
-use pvault_core::types::Residue;
+use pvault_core::types::{ConstructPos1, Residue};
 use pvault_query::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
 
 /// Maximum number of polypeptide chains supported in a single Construct Audit request (`16`).
@@ -39,19 +39,114 @@ pub(crate) enum ChainIngressClass {
     ShortCircuited(ShortCircuitReason),
 }
 
+/// Compact per-chain coordinate bijection between raw submitted non-whitespace sequence character
+/// positions (`1..=raw_len`, `u32`, never saturating on `> 65,535`-char gapped pastes) and
+/// stripped expressed residue positions (`1..=expressed_len`; `INV-W1-COORD-SSOT-4`).
+///
+/// Zero heap allocations on clean inputs (`stripped_raw_pos1.is_empty()`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RawToExpressedCoordMap {
+    raw_len: u32,
+    expressed_len: usize,
+    stripped_raw_pos1: Vec<u32>,
+}
+
+impl RawToExpressedCoordMap {
+    /// Constructs a zero-allocation identity map (`raw_pos1 == expressed_pos1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn identity(expressed_len: usize) -> Self {
+        Self {
+            raw_len: u32::try_from(expressed_len).unwrap_or(u32::MAX),
+            expressed_len,
+            stripped_raw_pos1: Vec::new(),
+        }
+    }
+
+    /// Records a retained residue and returns its 1-based raw input character position.
+    #[inline]
+    fn record_kept(&mut self) -> u32 {
+        self.raw_len = self.raw_len.saturating_add(1);
+        self.expressed_len = self.expressed_len.saturating_add(1);
+        self.raw_len
+    }
+
+    /// Records a stripped character (`*`, `-`, `.`, FASTA `:`, or non-IUPAC) and returns its
+    /// 1-based raw input character position.
+    #[inline]
+    fn record_stripped(&mut self) -> u32 {
+        self.raw_len = self.raw_len.saturating_add(1);
+        self.stripped_raw_pos1.push(self.raw_len);
+        self.raw_len
+    }
+
+    /// Synchronizes `expressed_len` immediately after `residues.truncate(rem)` enforces
+    /// `MAX_AUDIT_RESIDUES = 16,384` across chains (`INV-W1-COORD-SSOT-4`).
+    #[inline]
+    pub(crate) fn truncate_expressed(&mut self, new_expressed_len: usize) {
+        self.expressed_len = self.expressed_len.min(new_expressed_len);
+    }
+
+    /// Maps a 1-based expressed residue position to its exact 1-based raw input character
+    /// position in $O(\log K)$ time (`K = stripped_raw_pos1.len()`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn expressed_to_raw(&self, exp_pos1: ConstructPos1) -> u32 {
+        let exp = u32::from(exp_pos1.get());
+        if self.stripped_raw_pos1.is_empty() {
+            return exp;
+        }
+        // Binary search the exact count `k` of stripped raw positions occurring at or before
+        // `exp + k`: `stripped[i] <= exp + i` is monotonic because `stripped` is strictly increasing.
+        let mut lo = 0usize;
+        let mut hi = self.stripped_raw_pos1.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mid_u32 = u32::try_from(mid).unwrap_or(u32::MAX);
+            if self.stripped_raw_pos1[mid] <= exp.saturating_add(mid_u32) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        exp.saturating_add(u32::try_from(lo).unwrap_or(u32::MAX))
+    }
+
+    /// Maps any 1-based raw input position (including stripped `*` or non-IUPAC characters) to
+    /// an in-bounds post-truncation expressed-frame residue anchor (`1..=expressed_len`, `None`
+    /// iff `expressed_len == 0`), guaranteeing `AuditIssueDto::span.end_1based() <= chain.seq_len`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw_to_expressed_anchor(&self, raw_pos1: u32) -> Option<ConstructPos1> {
+        if self.expressed_len == 0 || raw_pos1 == 0 {
+            return None;
+        }
+        let stripped_before = self.stripped_raw_pos1.partition_point(|&s| s < raw_pos1);
+        let kept_before = raw_pos1
+            .saturating_sub(1)
+            .saturating_sub(u32::try_from(stripped_before).unwrap_or(u32::MAX));
+        let max_exp = u32::try_from(self.expressed_len.min(usize::from(u16::MAX)))
+            .unwrap_or(u32::from(u16::MAX));
+        let anchor = kept_before.saturating_add(1).min(max_exp).max(1);
+        u16::try_from(anchor).ok().and_then(ConstructPos1::new)
+    }
+}
+
 /// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation issues,
-/// per-chain ingress classifications, and optional pre-residue DNA translation records.
+/// per-chain ingress classifications, coordinate maps, and optional pre-residue DNA translation records.
 #[derive(Clone, Debug)]
 pub struct TolerantParsedChains {
     pub chains: Vec<ParsedFastaChain>,
     pub issues: Vec<AuditIssueDto>,
     pub dna_translations: Vec<ChainDnaTranslationRecord>,
     pub(crate) chain_ingress: Vec<ChainIngressClass>,
+    pub(crate) coord_maps: Vec<RawToExpressedCoordMap>,
 }
 
 impl TolerantParsedChains {
     fn from_parts(
         chains: Vec<ParsedFastaChain>,
+        coord_maps: Vec<RawToExpressedCoordMap>,
         findings: &[InputValidationFinding],
         dna_translations: Vec<ChainDnaTranslationRecord>,
     ) -> Self {
@@ -76,22 +171,28 @@ impl TolerantParsedChains {
             issues,
             dna_translations,
             chain_ingress,
+            coord_maps,
         }
     }
 
     /// Replaces empty/invalid parsed state with a single auto-seeded chain (parent/batch/bitmap
-    /// seeding), clearing prior Stage-0 issues and keeping `chain_ingress` synchronized.
+    /// seeding), clearing prior Stage-0 issues and keeping `chain_ingress`/`coord_maps` synchronized.
     pub(crate) fn replace_with_seeded_chain(&mut self, chain: ParsedFastaChain) {
         self.replace_with_seeded_chains(vec![chain]);
     }
 
     /// Replaces empty/invalid parsed state with one or more auto-seeded WT chains from `parent`
-    /// (`INV-T1-B8`), clearing prior Stage-0 issues and keeping `chain_ingress` synchronized.
+    /// (`INV-T1-B8`), clearing prior Stage-0 issues and keeping `chain_ingress`/`coord_maps` synchronized.
     pub(crate) fn replace_with_seeded_chains(&mut self, chains: Vec<ParsedFastaChain>) {
         self.issues.clear();
         self.chain_ingress.resize(
             self.chains.len() + chains.len(),
             ChainIngressClass::ValidProtein,
+        );
+        self.coord_maps.extend(
+            chains
+                .iter()
+                .map(|c| RawToExpressedCoordMap::identity(c.residues.len())),
         );
         self.chains.extend(chains);
     }
@@ -758,6 +859,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
     if trimmed.is_empty() {
         return TolerantParsedChains::from_parts(
             Vec::new(),
+            Vec::new(),
             &[InputValidationFinding::EmptyAuditInput],
             Vec::new(),
         );
@@ -767,6 +869,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
     let raw_records = extract_raw_audit_records(trimmed, alphabet);
     let raw_chain_count = raw_records.len();
     let mut chains: Vec<ParsedFastaChain> = Vec::new();
+    let mut coord_maps: Vec<RawToExpressedCoordMap> = Vec::new();
     let mut findings: Vec<InputValidationFinding> = Vec::new();
     let mut dna_translations = Vec::new();
     let mut total_residues = 0usize;
@@ -795,26 +898,44 @@ pub fn parse_audit_chains_tolerant_with_dna(
             &mut remaining_dna_bp,
             &mut findings,
         );
-        let Some(mut residues) = (match dna_outcome {
+        let Some((mut residues, mut coord_map, pending_protein_stats)) = (match dna_outcome {
             DnaIntakeOutcome::Translated(tr) => {
                 dna_translations.push(ChainDnaTranslationRecord {
                     chain_id: next_chain_id,
                     metadata: tr.metadata,
                 });
-                Some(tr.residues)
+                let cmap = RawToExpressedCoordMap::identity(tr.residues.len());
+                Some((tr.residues, cmap, None))
             }
             DnaIntakeOutcome::RejectedFailClosed => None,
-            DnaIntakeOutcome::ProteinModeOff => {
-                parse_single_audit_chain_record(idx, next_chain_id, &record, &mut findings)
-            }
+            DnaIntakeOutcome::ProteinModeOff => parse_single_audit_chain_record(
+                idx,
+                &record,
+                rem,
+                &mut residue_budget_truncated,
+                &mut findings,
+            )
+            .map(|(res, cmap, stats)| (res, cmap, Some(stats))),
         }) else {
             continue;
         };
         if residues.len() > rem {
             residues.truncate(rem);
+            coord_map.truncate_expressed(residues.len());
             residue_budget_truncated = true;
         }
+        if let Some(stats) = pending_protein_stats {
+            append_parsed_chain_anomaly_findings(
+                next_chain_id,
+                record.header.as_str(),
+                &residues,
+                &coord_map,
+                &stats,
+                &mut findings,
+            );
+        }
         total_residues += residues.len();
+        coord_maps.push(coord_map);
         chains.push(ParsedFastaChain {
             chain_id: u16::try_from(chains.len()).unwrap_or(0),
             header: record.header,
@@ -831,7 +952,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
     );
     append_truncation_findings(raw_chain_count, residue_budget_truncated, &mut findings);
 
-    TolerantParsedChains::from_parts(chains, &findings, dna_translations)
+    TolerantParsedChains::from_parts(chains, coord_maps, &findings, dna_translations)
 }
 
 /// Closed pre-residue DNA intake outcome (`INV-DNA-PRE-RESIDUE-STAGE-3`, `INV-DNA-FAIL-CLOSED-1`).
@@ -1058,7 +1179,7 @@ fn collect_translated_dna_anomaly_stats(
 ) -> ParsedChainAnomalyStats {
     let mut stats = ParsedChainAnomalyStats::new();
     for &stop_pos1 in &translated.internal_stop_positions1 {
-        stats.record_internal_stops(1, stop_pos1);
+        stats.record_internal_stop_raw_pos(u32::from(stop_pos1));
     }
     for (idx, &res) in translated.residues.iter().enumerate() {
         if res.is_canonical() {
@@ -1066,7 +1187,7 @@ fn collect_translated_dna_anomaly_stats(
         }
         if res == Residue::X {
             let pos1 = u16::try_from(idx + 1).unwrap_or(u16::MAX);
-            stats.record_ambiguous(b'X', pos1);
+            stats.record_ambiguous(b'X', pos1, u32::from(pos1));
         }
     }
     stats
@@ -1096,7 +1217,9 @@ fn append_translated_dna_anomaly_findings(
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
-            first_pos1: stats.first_internal_stop_pos1,
+            first_pos1: stats
+                .first_internal_stop_raw_pos1
+                .and_then(|p| u16::try_from(p).ok()),
             positions_label: stats.internal_stop_positions_label(),
         });
     }
@@ -1120,7 +1243,8 @@ fn append_translated_dna_anomaly_findings(
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             ambiguous_count: stats.ambiguous_count,
-            first_pos1: stats.first_ambiguous_pos1,
+            first_pos1: stats.first_ambiguous_exp_pos1,
+            first_raw_pos1: stats.first_ambiguous_raw_pos1,
             letters_label: None,
         });
     } else if (1..MIN_PROTEIN_AUDIT_PEPTIDE_LEN).contains(&residues_len) {
@@ -1233,15 +1357,19 @@ const MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS: usize = 15;
 
 struct ParsedChainAnomalyStats {
     invalid_chars: usize,
+    first_invalid_raw_pos1: Option<u32>,
+    invalid_char_samples: [u32; 4],
+    invalid_char_sample_len: usize,
     formatting_line_number_tokens: usize,
     fasta_colon_chars: usize,
     gap_chars: usize,
     internal_stop_count: usize,
-    first_internal_stop_pos1: Option<u16>,
-    internal_stop_samples: [u16; 4],
+    first_internal_stop_raw_pos1: Option<u32>,
+    internal_stop_samples: [u32; 4],
     internal_stop_sample_len: usize,
     ambiguous_count: usize,
-    first_ambiguous_pos1: Option<u16>,
+    first_ambiguous_exp_pos1: Option<u16>,
+    first_ambiguous_raw_pos1: Option<u32>,
     ambiguous_letter_mask: u8,
     canonical_20_count: usize,
 }
@@ -1250,37 +1378,47 @@ impl ParsedChainAnomalyStats {
     fn new() -> Self {
         Self {
             invalid_chars: 0,
+            first_invalid_raw_pos1: None,
+            invalid_char_samples: [0; 4],
+            invalid_char_sample_len: 0,
             formatting_line_number_tokens: 0,
             fasta_colon_chars: 0,
             gap_chars: 0,
             internal_stop_count: 0,
-            first_internal_stop_pos1: None,
+            first_internal_stop_raw_pos1: None,
             internal_stop_samples: [0; 4],
             internal_stop_sample_len: 0,
             ambiguous_count: 0,
-            first_ambiguous_pos1: None,
+            first_ambiguous_exp_pos1: None,
+            first_ambiguous_raw_pos1: None,
             ambiguous_letter_mask: 0,
             canonical_20_count: 0,
         }
     }
 
-    fn record_internal_stops(&mut self, count: usize, pos_1based: u16) {
-        if count == 0 {
-            return;
+    fn record_invalid_char(&mut self, raw_pos1: u32) {
+        if self.first_invalid_raw_pos1.is_none() {
+            self.first_invalid_raw_pos1 = Some(raw_pos1);
         }
-        if self.first_internal_stop_pos1.is_none() {
-            self.first_internal_stop_pos1 = Some(pos_1based);
+        if self.invalid_char_sample_len < self.invalid_char_samples.len() {
+            self.invalid_char_samples[self.invalid_char_sample_len] = raw_pos1;
+            self.invalid_char_sample_len += 1;
         }
-        for _ in 0..count {
-            if self.internal_stop_sample_len < self.internal_stop_samples.len() {
-                self.internal_stop_samples[self.internal_stop_sample_len] = pos_1based;
-                self.internal_stop_sample_len += 1;
-            }
-        }
-        self.internal_stop_count += count;
+        self.invalid_chars += 1;
     }
 
-    fn record_ambiguous(&mut self, upper_ascii: u8, pos_1based: u16) {
+    fn record_internal_stop_raw_pos(&mut self, raw_pos1: u32) {
+        if self.first_internal_stop_raw_pos1.is_none() {
+            self.first_internal_stop_raw_pos1 = Some(raw_pos1);
+        }
+        if self.internal_stop_sample_len < self.internal_stop_samples.len() {
+            self.internal_stop_samples[self.internal_stop_sample_len] = raw_pos1;
+            self.internal_stop_sample_len += 1;
+        }
+        self.internal_stop_count += 1;
+    }
+
+    fn record_ambiguous(&mut self, upper_ascii: u8, exp_pos1: u16, raw_pos1: u32) {
         let bit = match upper_ascii {
             b'X' => 1u8 << 0,
             b'B' => 1u8 << 1,
@@ -1288,8 +1426,9 @@ impl ParsedChainAnomalyStats {
             b'J' => 1u8 << 3,
             _ => return,
         };
-        if self.first_ambiguous_pos1.is_none() {
-            self.first_ambiguous_pos1 = Some(pos_1based);
+        if self.first_ambiguous_exp_pos1.is_none() {
+            self.first_ambiguous_exp_pos1 = Some(exp_pos1);
+            self.first_ambiguous_raw_pos1 = Some(raw_pos1);
         }
         self.ambiguous_letter_mask |= bit;
         self.ambiguous_count += 1;
@@ -1314,19 +1453,35 @@ impl ParsedChainAnomalyStats {
         out
     }
 
-    fn internal_stop_positions_label(&self) -> String {
+    fn format_pos_samples(samples: &[u32], total_count: usize) -> String {
         let mut out = String::new();
-        for &pos in &self.internal_stop_samples[..self.internal_stop_sample_len] {
+        for &pos in samples {
             if !out.is_empty() {
                 out.push_str(", ");
             }
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{pos}"));
         }
-        if self.internal_stop_count > self.internal_stop_sample_len {
-            let extra = self.internal_stop_count - self.internal_stop_sample_len;
+        if total_count > samples.len() {
+            let extra = total_count - samples.len();
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!(" (+{extra} more)"));
         }
         out
+    }
+
+    fn internal_stop_positions_label(&self) -> String {
+        Self::format_pos_samples(
+            &self.internal_stop_samples[..self.internal_stop_sample_len],
+            self.internal_stop_count,
+        )
+    }
+
+    fn invalid_char_positions_label(&self) -> Option<String> {
+        (self.invalid_char_sample_len > 0).then(|| {
+            Self::format_pos_samples(
+                &self.invalid_char_samples[..self.invalid_char_sample_len],
+                self.invalid_chars,
+            )
+        })
     }
 }
 
@@ -1422,28 +1577,41 @@ fn append_parsed_chain_anomaly_findings(
     chain_id_1based: u32,
     hdr: &str,
     residues: &[Residue],
+    coord_map: &RawToExpressedCoordMap,
     stats: &ParsedChainAnomalyStats,
     findings: &mut Vec<InputValidationFinding>,
 ) {
-    append_parsed_chain_sequence_anomalies(chain_id_1based, hdr, residues, stats, findings);
-    append_parsed_chain_formatting_anomalies(chain_id_1based, hdr, stats, findings);
+    append_parsed_chain_sequence_anomalies(
+        chain_id_1based,
+        hdr,
+        residues,
+        coord_map,
+        stats,
+        findings,
+    );
+    append_parsed_chain_formatting_anomalies(chain_id_1based, hdr, coord_map, stats, findings);
 }
 
 fn append_parsed_chain_sequence_anomalies(
     chain_id_1based: u32,
     hdr: &str,
     residues: &[Residue],
+    coord_map: &RawToExpressedCoordMap,
     stats: &ParsedChainAnomalyStats,
     findings: &mut Vec<InputValidationFinding>,
 ) {
     let residues_len = residues.len();
     if stats.internal_stop_count > 0 {
+        let span_pos1 = stats
+            .first_internal_stop_raw_pos1
+            .and_then(|raw| coord_map.raw_to_expressed_anchor(raw))
+            .map(ConstructPos1::get);
         findings.push(InputValidationFinding::InternalStopCodons {
             origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
-            first_pos1: stats.first_internal_stop_pos1,
+            first_pos1: span_pos1,
             positions_label: stats.internal_stop_positions_label(),
         });
     }
@@ -1462,12 +1630,17 @@ fn append_parsed_chain_sequence_anomalies(
             letters_label: Some(stats.ambiguous_letters_label()),
         });
     } else if stats.ambiguous_count > 0 {
+        let clamped_exp_pos1 = stats.first_ambiguous_exp_pos1.and_then(|p| {
+            let max_u16 = u16::try_from(residues_len).unwrap_or(u16::MAX);
+            (max_u16 > 0).then(|| p.min(max_u16))
+        });
         findings.push(InputValidationFinding::PartialAmbiguity {
             origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             ambiguous_count: stats.ambiguous_count,
-            first_pos1: stats.first_ambiguous_pos1,
+            first_pos1: clamped_exp_pos1,
+            first_raw_pos1: stats.first_ambiguous_raw_pos1,
             letters_label: Some(stats.ambiguous_letters_label()),
         });
     }
@@ -1521,6 +1694,7 @@ fn is_pure_cpg_microsatellite_dna_repeat(residues: &[Residue]) -> bool {
 fn append_parsed_chain_formatting_anomalies(
     chain_id_1based: u32,
     hdr: &str,
+    coord_map: &RawToExpressedCoordMap,
     stats: &ParsedChainAnomalyStats,
     findings: &mut Vec<InputValidationFinding>,
 ) {
@@ -1539,10 +1713,16 @@ fn append_parsed_chain_formatting_anomalies(
         });
     }
     if stats.invalid_chars > 0 {
+        let first_pos1 = stats
+            .first_invalid_raw_pos1
+            .and_then(|raw| coord_map.raw_to_expressed_anchor(raw))
+            .map(ConstructPos1::get);
         findings.push(InputValidationFinding::NonIupacCharactersStripped {
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             invalid_chars: stats.invalid_chars,
+            first_pos1,
+            positions_label: stats.invalid_char_positions_label(),
         });
     } else if stats.formatting_line_number_tokens > 0 {
         findings.push(InputValidationFinding::FormattingLineNumbersStripped {
@@ -1604,63 +1784,90 @@ fn push_invalid_sequence_input_finding(
     });
 }
 
-fn parse_token_chars_into_residues(
-    token: &str,
+struct ChainParseAccumulator<'a> {
     syntax: AuditInputSyntax,
-    residues: &mut Vec<Residue>,
-    stats: &mut ParsedChainAnomalyStats,
-    pending_stops: &mut (usize, u16),
-) {
-    for ch in token.chars() {
-        if ch.is_ascii_whitespace() {
-            continue;
-        }
-        if !ch.is_ascii() {
-            stats.invalid_chars += 1;
-            continue;
-        }
-        let b = ch as u8;
-        if b == b'-' || b == b'.' {
-            stats.gap_chars += 1;
-            continue;
-        }
-        if b == b'*' {
-            if pending_stops.0 == 0 {
-                pending_stops.1 = u16::try_from(residues.len() + 1).unwrap_or(u16::MAX);
+    max_residues: usize,
+    residues: Vec<Residue>,
+    coord_map: RawToExpressedCoordMap,
+    stats: ParsedChainAnomalyStats,
+    pending_stop_raw_pos1: Vec<u32>,
+    budget_truncated: &'a mut bool,
+}
+
+impl ChainParseAccumulator<'_> {
+    fn parse_token(&mut self, token: &str) {
+        for ch in token.chars() {
+            if ch.is_ascii_whitespace() {
+                continue;
             }
-            pending_stops.0 += 1;
-            continue;
-        }
-        if syntax == AuditInputSyntax::Fasta && b == b':' {
-            stats.fasta_colon_chars += 1;
-            continue;
-        }
-        let upper = b.to_ascii_uppercase();
-        if let Some(res) = Residue::from_ascii(b) {
-            if pending_stops.0 > 0 {
-                stats.record_internal_stops(pending_stops.0, pending_stops.1);
-                pending_stops.0 = 0;
+            if !ch.is_ascii() {
+                if self.residues.len() < self.max_residues {
+                    let raw_pos1 = self.coord_map.record_stripped();
+                    self.stats.record_invalid_char(raw_pos1);
+                }
+                continue;
             }
-            if res.as_u8() < 20 {
-                stats.canonical_20_count += 1;
+            let b = ch as u8;
+            if b == b'-' || b == b'.' {
+                if self.residues.len() < self.max_residues {
+                    let _ = self.coord_map.record_stripped();
+                    self.stats.gap_chars += 1;
+                }
+                continue;
             }
-            if matches!(upper, b'X' | b'B' | b'Z' | b'J') {
-                let pos1 = u16::try_from(residues.len() + 1).unwrap_or(u16::MAX);
-                stats.record_ambiguous(upper, pos1);
+            if b == b'*' {
+                if self.residues.len() < self.max_residues {
+                    let raw_pos1 = self.coord_map.record_stripped();
+                    self.pending_stop_raw_pos1.push(raw_pos1);
+                }
+                continue;
             }
-            residues.push(res);
-        } else {
-            stats.invalid_chars += 1;
+            if self.syntax == AuditInputSyntax::Fasta && b == b':' {
+                if self.residues.len() < self.max_residues {
+                    let _ = self.coord_map.record_stripped();
+                    self.stats.fasta_colon_chars += 1;
+                }
+                continue;
+            }
+            let upper = b.to_ascii_uppercase();
+            if let Some(res) = Residue::from_ascii(b) {
+                if self.residues.len() >= self.max_residues {
+                    *self.budget_truncated = true;
+                    continue;
+                }
+                if !self.pending_stop_raw_pos1.is_empty() {
+                    for raw_stop in self.pending_stop_raw_pos1.drain(..) {
+                        self.stats.record_internal_stop_raw_pos(raw_stop);
+                    }
+                }
+                let raw_pos1 = self.coord_map.record_kept();
+                if res.as_u8() < 20 {
+                    self.stats.canonical_20_count += 1;
+                }
+                if matches!(upper, b'X' | b'B' | b'Z' | b'J') {
+                    let exp_pos1 = u16::try_from(self.residues.len() + 1).unwrap_or(u16::MAX);
+                    self.stats.record_ambiguous(upper, exp_pos1, raw_pos1);
+                }
+                self.residues.push(res);
+            } else if self.residues.len() < self.max_residues {
+                let raw_pos1 = self.coord_map.record_stripped();
+                self.stats.record_invalid_char(raw_pos1);
+            }
         }
     }
 }
 
 fn parse_single_audit_chain_record(
     raw_record_idx: usize,
-    chain_id_1based: u32,
     record: &RawAuditChainRecord,
+    max_residues: usize,
+    budget_truncated: &mut bool,
     findings: &mut Vec<InputValidationFinding>,
-) -> Option<Vec<Residue>> {
+) -> Option<(
+    Vec<Residue>,
+    RawToExpressedCoordMap,
+    ParsedChainAnomalyStats,
+)> {
     let hdr = record.header.as_str();
     let raw_seq = record.raw_seq.as_str();
     if let Some(rejection) =
@@ -1675,9 +1882,15 @@ fn parse_single_audit_chain_record(
         );
         return None;
     }
-    let mut residues = Vec::with_capacity(raw_seq.len());
-    let mut stats = ParsedChainAnomalyStats::new();
-    let mut pending_stops = (0usize, 1u16);
+    let mut acc = ChainParseAccumulator {
+        syntax: record.syntax,
+        max_residues,
+        residues: Vec::with_capacity(raw_seq.len().min(max_residues)),
+        coord_map: RawToExpressedCoordMap::default(),
+        stats: ParsedChainAnomalyStats::new(),
+        pending_stop_raw_pos1: Vec::new(),
+        budget_truncated,
+    };
     let parsed_lines: Vec<ParsedNumberedLine<'_>> =
         raw_seq.lines().filter_map(classify_numbered_line).collect();
     let has_seq_lines = parsed_lines
@@ -1689,7 +1902,7 @@ fn parse_single_audit_chain_record(
         match line {
             ParsedNumberedLine::Ruler { token_count } => {
                 if has_seq_lines {
-                    stats.formatting_line_number_tokens += *token_count;
+                    acc.stats.formatting_line_number_tokens += *token_count;
                 }
             }
             ParsedNumberedLine::Sequence {
@@ -1703,39 +1916,27 @@ fn parse_single_audit_chain_record(
                 let use_trail = strip_trails && trail_idx.is_some();
                 if use_lead || use_trail {
                     let tokens_slice: &[&str] = if use_lead && use_trail {
-                        stats.formatting_line_number_tokens += 2;
+                        acc.stats.formatting_line_number_tokens += 2;
                         body_tokens.as_slice()
                     } else if use_lead {
-                        stats.formatting_line_number_tokens += 1;
+                        acc.stats.formatting_line_number_tokens += 1;
                         &all_tokens[1..]
                     } else {
-                        stats.formatting_line_number_tokens += 1;
+                        acc.stats.formatting_line_number_tokens += 1;
                         &all_tokens[..all_tokens.len() - 1]
                     };
                     for &tok in tokens_slice {
-                        parse_token_chars_into_residues(
-                            tok,
-                            record.syntax,
-                            &mut residues,
-                            &mut stats,
-                            &mut pending_stops,
-                        );
+                        acc.parse_token(tok);
                     }
                 } else {
                     for &tok in all_tokens {
-                        parse_token_chars_into_residues(
-                            tok,
-                            record.syntax,
-                            &mut residues,
-                            &mut stats,
-                            &mut pending_stops,
-                        );
+                        acc.parse_token(tok);
                     }
                 }
             }
         }
     }
-    if residues.is_empty() {
+    if acc.residues.is_empty() {
         findings.push(InputValidationFinding::EmptyRecord {
             raw_record_idx,
             header: hdr.to_owned(),
@@ -1743,8 +1944,7 @@ fn parse_single_audit_chain_record(
         });
         return None;
     }
-    append_parsed_chain_anomaly_findings(chain_id_1based, hdr, &residues, &stats, findings);
-    Some(residues)
+    Some((acc.residues, acc.coord_map, acc.stats))
 }
 
 pub(super) fn finalize_empty_audit_report(

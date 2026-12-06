@@ -610,7 +610,7 @@ fn wave2_pr6_cli_dna_input_emit_and_atomic_gb_csv_exports() {
 #[test]
 fn rm168_cli_audit_mutations_and_mutations_file() {
     let (tmp, vault_path) = write_test_cli_vault();
-    let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+    let wt = ">WT\nMKVLWALLVTFLAGACDEFGHIKL";
 
     // 1. Inline --mutations with --parent
     let mut args = default_audit_args(vault_path.clone());

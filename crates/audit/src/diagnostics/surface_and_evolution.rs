@@ -391,7 +391,7 @@ fn append_exposed_free_cysteine_3d_info(
             ),
         )
         .with_remediation(
-            "Verify whether the exposed free thiol(s) are functional or intended conjugation handles, and monitor redox state by intact-mass LC-MS or use reducing agents (e.g., DTT/TCEP) during cytosolic purification when appropriate.",
+            "Verify whether the exposed free thiol(s) are functional, metal/cofactor ligands, or intended conjugation handles, and confirm thiol redox state experimentally (e.g., intact-mass LC-MS or thiol-alkylation assay).",
         ),
     );
 }
@@ -600,12 +600,26 @@ pub(super) fn append_chain_evolutionary_diagnostics(
     {
         append_chain_fitness_track(slice, out);
     }
-    if slice.mpnn_3d_skip == super::Mpnn3dAuditSkipState::DisabledByFlagOn3dEval {
-        out.emit_skipped_chain(
-            chain.chain_id,
-            AuditSkippedCode::Mpnn3dDisabledByFlagSkipped,
-            "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) was intentionally disabled via --allow-no-mpnn (PVAULT_ALLOW_NO_MPNN); 3D fitness and DMS evaluation fell back to 1D/MSA-only scoring.",
-        );
+    match slice.mpnn_3d_skip {
+        super::Mpnn3dAuditSkipState::DisabledByFlagOn3dEval => {
+            out.emit_skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::Mpnn3dDisabledByFlagSkipped,
+                "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) was intentionally disabled via --allow-no-mpnn (PVAULT_ALLOW_NO_MPNN); 3D fitness and DMS evaluation fell back to 1D/MSA-only scoring.",
+            );
+        }
+        super::Mpnn3dAuditSkipState::ExceedsResidueLimit => {
+            out.emit_skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::Mpnn3dLengthLimitSkipped,
+                format!(
+                    "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) skipped because the resolved 3D template backbone ({} modeled residues) exceeds the {}-residue ProteinMPNN ceiling (MAX_MPNN_RESIDUES); fitness and DMS evaluation fell back to 1D/MSA-only scoring.",
+                    slice.primary_3d_atom_len,
+                    pvault_3d::mpnn::MAX_MPNN_RESIDUES,
+                ),
+            );
+        }
+        super::Mpnn3dAuditSkipState::ActiveOrNotApplicable => {}
     }
 }
 

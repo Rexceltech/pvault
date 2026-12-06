@@ -10,8 +10,8 @@ use crate::chain_eval::{
     OneDDiagnosticsContext, SequenceComplexityClass, StructuredLiabilityMotif,
 };
 use crate::dto::{
-    AuditCleavageProfileDto, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
-    ChainViabilityDto, DiagnosticAction,
+    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainViabilityDto,
+    CleavageMatureProfileDto, DiagnosticAction,
 };
 use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
@@ -31,6 +31,7 @@ struct NonCanonicalRecodingSpec {
 fn append_noncanonical_recoding_diagnostic(
     chain_id: u32,
     positions: &[ConstructPos1],
+    coord_map: &crate::fasta_input::RawToExpressedCoordMap,
     spec: &NonCanonicalRecodingSpec,
     out: &mut DiagnosticSink,
 ) {
@@ -40,7 +41,13 @@ fn append_noncanonical_recoding_diagnostic(
         return;
     };
     let preview = format_capped_preview(positions, 4, |buf, p| {
-        let _ = write!(buf, "{}{}", spec.pos_prefix, p.get());
+        let exp = p.get();
+        let raw = coord_map.expressed_to_raw(*p);
+        if raw == u32::from(exp) {
+            let _ = write!(buf, "{}{raw}", spec.pos_prefix);
+        } else {
+            let _ = write!(buf, "{}{raw} (expressed {exp})", spec.pos_prefix);
+        }
     });
     out.emit_issue(
         AuditIssueDto::for_chain(
@@ -59,11 +66,52 @@ fn append_noncanonical_recoding_diagnostic(
     );
 }
 
+/// Emits a Stage-4 `PARENT_DOMAIN_SLICE_OFFSET` warning when a vault parent resolved to a
+/// domain-sliced `/start-end` entry without a canonical full-length `.p3d` upgrade
+/// (`INV-W1-NO-CHIMERA-ALIAS-2`). Emitted post-seeding so `replace_with_seeded_chains` never
+/// erases it.
+pub(super) fn append_parent_domain_slice_offset_diagnostic(
+    chain: &ChainViabilityDto,
+    domain_slice_span: Option<pvault_core::types::CanonicalSpan1>,
+    out: &mut DiagnosticSink,
+) {
+    let Some(span) = domain_slice_span else {
+        return;
+    };
+    let s1 = span.start_1based();
+    let e1 = span.end_1based();
+    let shift_clause = if s1 > 1 {
+        let shift = s1 - 1;
+        format!(
+            "parent residue numbering is shifted by -{shift} relative to canonical 1-based UniProt coordinates (canonical residue {s1} is position 1 in the domain slice)"
+        )
+    } else {
+        format!(
+            "parent sequence is C-terminally domain-sliced to canonical residues 1..={e1} without full-length canonical coverage"
+        )
+    };
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Warning,
+            None,
+            AuditIssueCode::ParentDomainSliceOffset,
+            format!(
+                "Resolved parent from a domain-sliced vault entry ({s1}..={e1}) without a canonical full-length .p3d reference sequence; {shift_clause}."
+            ),
+        )
+        .with_remediation(
+            "Attach a companion structures.p3d vault with canonical full-length tiles, query a full-length vault (e.g., sprot2503 or uniref30_2601), or supply the full-length parent sequence via FASTA to use canonical 1-based UniProt coordinates.",
+        ),
+    );
+}
+
 /// Emits an explicit `SELENOCYSTEINE_UGA_STOP_RISK` warning whenever a construct chain encodes
 /// one or more selenocysteine (`U`) residues.
 pub(super) fn append_chain_selenocysteine_diagnostic(
     chain: &ChainViabilityDto,
     selenocysteine_positions: &[ConstructPos1],
+    coord_map: &crate::fasta_input::RawToExpressedCoordMap,
     out: &mut DiagnosticSink,
 ) {
     const SPEC: NonCanonicalRecodingSpec = NonCanonicalRecodingSpec {
@@ -73,7 +121,13 @@ pub(super) fn append_chain_selenocysteine_diagnostic(
         mechanism_clause: "UGA stop-codon recoding is required for recombinant translation and will prematurely terminate without a compatible SECIS hairpin / SelB machinery.",
         remediation: "Co-express bacterial SelB/SelA/SelC with an engineered in-frame SECIS element (or eukaryotic 3'-UTR SECIS), or substitute U->C if thiol catalysis is acceptable.",
     };
-    append_noncanonical_recoding_diagnostic(chain.chain_id, selenocysteine_positions, &SPEC, out);
+    append_noncanonical_recoding_diagnostic(
+        chain.chain_id,
+        selenocysteine_positions,
+        coord_map,
+        &SPEC,
+        out,
+    );
 }
 
 /// Emits an explicit UAG-amber-recoding (`pylT`/`pylS`) warning whenever a construct chain encodes
@@ -81,6 +135,7 @@ pub(super) fn append_chain_selenocysteine_diagnostic(
 pub(super) fn append_chain_pyrrolysine_diagnostic(
     chain: &ChainViabilityDto,
     pyrrolysine_positions: &[ConstructPos1],
+    coord_map: &crate::fasta_input::RawToExpressedCoordMap,
     out: &mut DiagnosticSink,
 ) {
     const SPEC: NonCanonicalRecodingSpec = NonCanonicalRecodingSpec {
@@ -90,7 +145,13 @@ pub(super) fn append_chain_pyrrolysine_diagnostic(
         mechanism_clause: "UAG amber stop-codon recoding requires an orthogonal pylT/pylS (tRNA^Pyl/PylRS) translation system and will terminate translation in standard expression hosts.",
         remediation: "Co-express an orthogonal pylT/pylS (tRNA^Pyl/PylRS) amber-suppression cassette with pyrrolysine or Boc-Lys analog supplementation, or substitute O->K if canonical lysine functionality is acceptable.",
     };
-    append_noncanonical_recoding_diagnostic(chain.chain_id, pyrrolysine_positions, &SPEC, out);
+    append_noncanonical_recoding_diagnostic(
+        chain.chain_id,
+        pyrrolysine_positions,
+        coord_map,
+        &SPEC,
+        out,
+    );
 }
 
 fn append_blocked_protease_diagnostics(
@@ -206,7 +267,7 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
 
 fn append_neo_nterm_pyroglutamate_diagnostic(
     chain: &ChainViabilityDto,
-    cp: &AuditCleavageProfileDto,
+    cp: &CleavageMatureProfileDto,
     m_start: u16,
     out: &mut DiagnosticSink,
 ) {
@@ -326,12 +387,12 @@ fn append_endogenous_protease_liability_diagnostics(
                 first_span,
                 AuditIssueCode::EndogenousProteaseCleavageSite,
                 format!(
-                    "{} secretory Furin/PCSK endoprotease cleavage motif(s) (R-x-[RK]-R-{{P}}; Duckert et al., 2004) detected in engineered inter-domain linker: {summary}.",
+                    "{} secretory Furin/PCSK endoprotease cleavage motif(s) (R-x-[RK]-R-{{P}}; Duckert et al., 2004) detected in engineered linker: {summary}.",
                     furin_hits.len()
                 ),
             )
             .with_remediation(
-                "Secretory-pathway Furin/PCSK proteases can clip exposed R-x-[RK]-R-{P} motifs in synthetic or chimeric inter-domain linkers during Golgi transit; disrupt the P4/P1 Arg or P2 Lys/Arg residues (e.g., replace with neutral Gly/Ser) if single-chain integrity is required.",
+                "Secretory-pathway Furin/PCSK proteases can clip exposed R-x-[RK]-R-{P} motifs in engineered inter-domain or C-terminal tag linkers during Golgi transit; disrupt the P4/P1 Arg or P2 Lys/Arg residues (e.g., replace with neutral Gly/Ser) if intact single-chain expression is required.",
             ),
         );
     }

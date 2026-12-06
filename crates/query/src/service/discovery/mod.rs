@@ -373,6 +373,55 @@ impl LookupBiophysHydrationCtx<'_> {
 }
 
 impl<S: VaultStorage> VaultService<S> {
+    fn collect_p3d_accession_lookup_candidates(
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        raw_query: &str,
+        out: &mut Vec<pvault_core::types::P3dChainId>,
+    ) {
+        let pa = AccessionDomainQuery::parse(raw_query);
+        for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
+            if !probe.is_empty() {
+                for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                    if !out.contains(&cid) {
+                        out.push(cid);
+                    }
+                }
+            }
+        }
+        if out.is_empty()
+            && pa
+                .stem_without_range
+                .bytes()
+                .any(|b| b.is_ascii_lowercase())
+        {
+            let upper = pa.stem_without_range.to_ascii_uppercase();
+            for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(&upper)) {
+                if !out.contains(&cid) {
+                    out.push(cid);
+                }
+            }
+        }
+        if out.is_empty()
+            && let Some(base_ac) =
+                pvault_core::types::extract_canonical_uniprot_base_ac_norm(pa.bare_accession)
+                    .or_else(|| {
+                        pvault_core::types::extract_canonical_uniprot_base_ac_norm(
+                            pa.stem_without_range,
+                        )
+                    })
+        {
+            for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(base_ac.as_str())) {
+                if !out.contains(&cid) {
+                    out.push(cid);
+                }
+            }
+        }
+        // INV-W1-NO-CHIMERA-ALIAS-2: never leak multi-entity chimeric chains or cross-entity
+        // fusion partners on canonical accession / mnemonic lookups across single-vault, alias,
+        // or federated `.p3d` fallbacks.
+        out.retain(|&cid| p3d.chain_matches_single_entity_query(cid, &pa));
+    }
+
     pub(super) fn resolve_p3d_lookup_candidates(
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         query: LookupQuery<'_>,
@@ -385,16 +434,7 @@ impl<S: VaultStorage> VaultService<S> {
                 limit
             }
             LookupQuery::ExactAccession(acc) => {
-                let pa = AccessionDomainQuery::parse(acc);
-                for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
-                    if !probe.is_empty() {
-                        for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                            if !candidate_chain_ids.contains(&cid) {
-                                candidate_chain_ids.push(cid);
-                            }
-                        }
-                    }
-                }
+                Self::collect_p3d_accession_lookup_candidates(p3d, acc, &mut candidate_chain_ids);
                 NonZeroU32::new(16).unwrap_or(NonZeroU32::MIN)
             }
             LookupQuery::AccessionStem { stem, limit }
@@ -402,21 +442,66 @@ impl<S: VaultStorage> VaultService<S> {
                 prefix: stem,
                 limit,
             } => {
-                let pa = AccessionDomainQuery::parse(stem);
-                for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
-                    if !probe.is_empty() {
-                        for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                            if !candidate_chain_ids.contains(&cid) {
-                                candidate_chain_ids.push(cid);
-                            }
-                        }
-                    }
-                }
+                Self::collect_p3d_accession_lookup_candidates(p3d, stem, &mut candidate_chain_ids);
                 limit
             }
             LookupQuery::BySeqId(_) => NonZeroU32::MIN,
         };
         (candidate_chain_ids, limit)
+    }
+
+    fn collect_same_entity_p3d_alias_stems(
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        query_stem: Option<&str>,
+        candidate_chain_ids: &[pvault_core::types::P3dChainId],
+    ) -> Vec<String> {
+        let query_base = query_stem.and_then(|q| {
+            let pa = AccessionDomainQuery::parse(q);
+            pvault_core::types::extract_canonical_uniprot_base_ac_norm(pa.bare_accession).or_else(
+                || {
+                    pvault_core::types::extract_canonical_uniprot_base_ac_norm(
+                        pa.stem_without_range,
+                    )
+                },
+            )
+        });
+        let query_pa = query_stem.map(AccessionDomainQuery::parse);
+        let allows_alias = |candidate: &str| {
+            if let Some(q_ac) = query_base
+                && let Some(cand_ac) =
+                    pvault_core::types::extract_canonical_uniprot_base_ac_norm(candidate)
+                && cand_ac != q_ac
+            {
+                return false;
+            }
+            true
+        };
+        let mut alias_stems = Vec::new();
+        for &cid in candidate_chain_ids {
+            if let Some(ref pa) = query_pa
+                && !p3d.chain_matches_single_entity_query(cid, pa)
+            {
+                continue;
+            }
+            if query_pa.is_none() && p3d.is_multi_entity_chimeric_chain(cid) {
+                continue;
+            }
+            if let Some(sec) = p3d.secondary_accession(cid)
+                && allows_alias(sec)
+                && !alias_stems.iter().any(|s: &String| s == sec)
+            {
+                alias_stems.push(sec.to_owned());
+            }
+            if let Some(sid) = SeqId::new(cid.get())
+                && let Ok(prim) = p3d.metadata().get_accession(sid)
+                && !prim.is_empty()
+                && allows_alias(&prim)
+                && !alias_stems.iter().any(|s: &String| s == &prim)
+            {
+                alias_stems.push(prim);
+            }
+        }
+        alias_stems
     }
 
     pub(super) fn load_p3d_chain_lookup_dto(
@@ -1527,28 +1612,16 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(arch);
         }
         if let Some(ref p3d) = self.structure_vault {
-            let pa = AccessionDomainQuery::parse(uniprot_stem);
-            for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
-                if probe.is_empty() {
-                    continue;
-                }
-                for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                    if let Some(sec) = p3d.secondary_accession(cid) {
-                        let bridged = self.reader.resolve_domain_architecture_masked(sec, umask)?;
-                        if !bridged.bricks.is_empty() {
-                            return Ok(bridged);
-                        }
-                    }
-                    if let Some(sid) = SeqId::new(cid.get())
-                        && let Ok(prim) = p3d.metadata().get_accession(sid)
-                    {
-                        let bridged = self
-                            .reader
-                            .resolve_domain_architecture_masked(&prim, umask)?;
-                        if !bridged.bricks.is_empty() {
-                            return Ok(bridged);
-                        }
-                    }
+            let mut cands = Vec::new();
+            Self::collect_p3d_accession_lookup_candidates(p3d, uniprot_stem, &mut cands);
+            let aliases =
+                Self::collect_same_entity_p3d_alias_stems(p3d, Some(uniprot_stem), &cands);
+            for alias in aliases {
+                let bridged = self
+                    .reader
+                    .resolve_domain_architecture_masked(&alias, umask)?;
+                if !bridged.bricks.is_empty() {
+                    return Ok(bridged);
                 }
             }
         }
@@ -1588,21 +1661,14 @@ impl<S: VaultStorage> VaultService<S> {
         records: &mut Vec<crate::reader::SequenceLookupRecord>,
     ) {
         let (candidate_chain_ids, limit) = Self::resolve_p3d_lookup_candidates(p3d, query);
-        let mut alias_stems = Vec::new();
-        for cid in &candidate_chain_ids {
-            if let Some(sec) = p3d.secondary_accession(*cid)
-                && !alias_stems.iter().any(|s: &String| s == sec)
-            {
-                alias_stems.push(sec.to_owned());
-            }
-            if let Some(sid) = SeqId::new(cid.get())
-                && let Ok(prim) = p3d.metadata().get_accession(sid)
-                && !prim.is_empty()
-                && !alias_stems.iter().any(|s: &String| s == &prim)
-            {
-                alias_stems.push(prim);
-            }
-        }
+        let query_stem = match query {
+            LookupQuery::ExactAccession(acc) => Some(acc),
+            LookupQuery::AccessionStem { stem, .. }
+            | LookupQuery::AccessionPrefix { prefix: stem, .. } => Some(stem),
+            LookupQuery::BySeqId(_) | LookupQuery::BySequenceHash { .. } => None,
+        };
+        let alias_stems =
+            Self::collect_same_entity_p3d_alias_stems(p3d, query_stem, &candidate_chain_ids);
 
         for stem in &alias_stems {
             if let Ok(found) = self

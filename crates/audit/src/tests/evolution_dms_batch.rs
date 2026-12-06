@@ -29,7 +29,7 @@ use crate::diagnostics::DiagnosticSink;
 use crate::diagnostics::surface_and_evolution::append_stability_function_tradeoff_diagnostic;
 use crate::domak_3d::evaluate_construct_template_completeness;
 use crate::dto::{
-    AuditCleavageProfileDto, AuditIssueSeverity, AuditPolicyContext, AuditTargetKind,
+    AuditIssueSeverity, AuditPolicyContext, AuditTargetKind, CleavageMatureProfileDto,
     EpistasisResolutionInput, PdbSubunitMappingDto, ResolvedParentChain, ResolvedParentSource,
     SharedPdbAssemblyDto,
 };
@@ -711,6 +711,7 @@ fn build_pr3_req1_mpnn_fixture(dir: &Path) -> Pr3Req1MpnnFixture {
             label: "P01116".to_owned(),
         },
         residues: full_parent.clone(),
+        domain_slice_span: None,
     };
     let crystal = parse_res(&flip_aa(
         &full_parent_str[20..100],
@@ -1206,6 +1207,7 @@ fn pr3_cr1_explicit_parent_domain_scoped_and_chimera_zero_mut_partner_isolation(
             label: "FULL_P".to_owned(),
         },
         residues: parse_res(&full_parent),
+        domain_slice_span: None,
     };
     let mut cache = ChainMpnnCache::default();
     let mpnn_sum = eval_mpnn_3d(
@@ -2156,6 +2158,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
             label: "1LONG_A".to_owned(),
         },
         residues: long_res.clone(),
+        domain_slice_span: None,
     };
     let mut cache = ChainMpnnCache::default();
     assert!(matches!(
@@ -2988,6 +2991,7 @@ fn test_synthetic_m1_subcloned_wt_and_mpnn_zero_point() {
             label: "KINASE_FL".to_owned(),
         },
         residues: fx.parent_res,
+        domain_slice_span: None,
     };
     let mut mpnn_cache = ChainMpnnCache::default();
     let mpnn_fit = eval_mpnn_3d(
@@ -3139,6 +3143,7 @@ fn test_pool_pass2_policy_matrix() {
             chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
             accession: "PARENT".to_owned(),
         },
+        domain_slice_span: None,
     };
     let (map_long, map_short, map_tag) = (
         DomainResidueMap::contiguous(60, 140),
@@ -5193,15 +5198,16 @@ fn rm168_mutations_shorthand_parity_template_precedence_and_fail_closed() {
     ];
     let full_batch = vec![format!(">V01\n{seq1}"), format!(">V02\n{seq2}")];
 
+    let parent_fasta = format!(">WT\n{seq0}");
     let mut q_mut = ConstructAuditQuery::new("");
-    q_mut.parent = Some(seq0);
+    q_mut.parent = Some(&parent_fasta);
     q_mut.mutations = Some(&muts);
     let rep_mut = svc
         .audit_construct(&q_mut)
         .expect("parent + mutations pre-seeds and scores cleanly");
 
     let mut q_full = ConstructAuditQuery::new("");
-    q_full.parent = Some(seq0);
+    q_full.parent = Some(&parent_fasta);
     q_full.batch_construct_seqs = Some(&full_batch);
     let rep_full = svc
         .audit_construct(&q_full)
@@ -6038,9 +6044,9 @@ fn run_issue_2_2_cytosolic_sp_and_policy_case(
     chain.compartment_hints = hints.iter().map(|s| (*s).to_owned()).collect();
     chain.tm_helices = tm_helices;
     chain.has_signal_peptide = true;
-    chain.cleavage_profile = Some(AuditCleavageProfileDto {
+    chain.cleavage_profile = Some(CleavageMatureProfileDto {
         canonical_leader,
-        ..AuditCleavageProfileDto::default()
+        ..CleavageMatureProfileDto::default()
     });
     let term_arch = TerminalArchitecture {
         policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),

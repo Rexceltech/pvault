@@ -158,6 +158,7 @@ pub(crate) enum InputValidationFinding {
         header: String,
         ambiguous_count: usize,
         first_pos1: Option<u16>,
+        first_raw_pos1: Option<u32>,
         letters_label: Option<String>,
     },
     TooShortPeptide {
@@ -191,6 +192,8 @@ pub(crate) enum InputValidationFinding {
         chain_id: u32,
         header: String,
         invalid_chars: usize,
+        first_pos1: Option<u16>,
+        positions_label: Option<String>,
     },
     FormattingLineNumbersStripped {
         chain_id: u32,
@@ -336,19 +339,27 @@ fn format_partial_ambiguity(
     header: &str,
     ambiguous_count: usize,
     first_pos1: Option<u16>,
+    first_raw_pos1: Option<u32>,
     letters_label: Option<&str>,
 ) -> AuditIssueDto {
-    let first = first_pos1.unwrap_or(1);
+    let first_exp = first_pos1.unwrap_or(1);
+    let pos_clause = match first_raw_pos1 {
+        Some(raw) if raw != u32::from(first_exp) => {
+            format!("first at position {raw}; expressed position {first_exp}")
+        }
+        Some(raw) => format!("first at position {raw}"),
+        None => format!("first at position {first_exp}"),
+    };
     let (msg, remediation) = match origin {
         SequenceOrigin::TranslatedDna => (
             format!(
-                "Detected {ambiguous_count} ambiguous codon(s) translating to X in chain '{header}' (first at residue {first}); resolve degenerate bases before cloning."
+                "Detected {ambiguous_count} ambiguous codon(s) translating to X in chain '{header}' (first at residue {first_exp}); resolve degenerate bases before cloning."
             ),
             "Resolve ambiguous DNA bases (N/R/Y/...) to A/C/G/T.",
         ),
         SequenceOrigin::Protein => (
             format!(
-                "Detected {ambiguous_count} ambiguous IUPAC residue(s) ({}) in chain '{header}' (first at position {first}); preserved in-place for coordinate alignment, which reduces biophysical and homology accuracy.",
+                "Detected {ambiguous_count} ambiguous IUPAC residue(s) ({}) in chain '{header}' ({pos_clause}); preserved in-place for coordinate alignment, which reduces biophysical and homology accuracy.",
                 letters_label.unwrap_or("X"),
             ),
             "Resolve ambiguous X/B/Z/J residues to canonical amino acids before cloning and expression.",
@@ -512,6 +523,29 @@ fn format_audit_input_truncated_issue(raw_chain_count: usize) -> AuditIssueDto {
     )
 }
 
+fn format_non_iupac_stripped_issue(
+    chain_id: u32,
+    header: &str,
+    invalid_chars: usize,
+    first_pos1: Option<u16>,
+    positions_label: Option<&str>,
+) -> AuditIssueDto {
+    let msg = match positions_label {
+        Some(lbl) if !lbl.is_empty() => format!(
+            "Ignored {invalid_chars} non-canonical character(s) in chain '{header}' at position(s) {lbl}."
+        ),
+        _ => format!("Ignored {invalid_chars} non-canonical character(s) in chain '{header}'."),
+    };
+    AuditIssueDto::for_chain(
+        chain_id,
+        AuditIssueSeverity::Warning,
+        point_span(first_pos1),
+        AuditIssueCode::NonIupacCharactersStripped,
+        msg,
+    )
+    .with_remediation("Remove digits or non-IUPAC formatting artifacts.")
+}
+
 fn format_input_validation_issue(finding: &InputValidationFinding) -> AuditIssueDto {
     match finding {
         InputValidationFinding::EmptyAuditInput => AuditIssueDto::for_complex(
@@ -552,9 +586,9 @@ fn format_input_validation_issue(finding: &InputValidationFinding) -> AuditIssue
             *origin, *chain_id, header, (*residues_len, *ambiguous_count, *canonical_count), letters_label.as_deref(),
         ),
         InputValidationFinding::PartialAmbiguity {
-            origin, chain_id, header, ambiguous_count, first_pos1, letters_label,
+            origin, chain_id, header, ambiguous_count, first_pos1, first_raw_pos1, letters_label,
         } => format_partial_ambiguity(
-            *origin, *chain_id, header, *ambiguous_count, *first_pos1, letters_label.as_deref(),
+            *origin, *chain_id, header, *ambiguous_count, *first_pos1, *first_raw_pos1, letters_label.as_deref(),
         ),
         InputValidationFinding::TooShortPeptide { origin, chain_id, header, residues_len } => {
             format_too_short_peptide(*origin, *chain_id, header, *residues_len)
@@ -584,16 +618,19 @@ fn format_input_validation_issue(finding: &InputValidationFinding) -> AuditIssue
             )
             .with_remediation("Use separate '>chain' FASTA headers on new lines to submit multiple chains in FASTA mode, or omit '>' headers to use ':'-delimited raw chains.")
         }
-        InputValidationFinding::NonIupacCharactersStripped { chain_id, header, invalid_chars } => {
-            AuditIssueDto::for_chain(
-                *chain_id,
-                AuditIssueSeverity::Warning,
-                None,
-                AuditIssueCode::NonIupacCharactersStripped,
-                format!("Ignored {invalid_chars} non-canonical character(s) in chain '{header}'."),
-            )
-            .with_remediation("Remove digits or non-IUPAC formatting artifacts.")
-        }
+        InputValidationFinding::NonIupacCharactersStripped {
+            chain_id,
+            header,
+            invalid_chars,
+            first_pos1,
+            positions_label,
+        } => format_non_iupac_stripped_issue(
+            *chain_id,
+            header,
+            *invalid_chars,
+            *first_pos1,
+            positions_label.as_deref(),
+        ),
         InputValidationFinding::FormattingLineNumbersStripped { chain_id, header, token_count } => {
             AuditIssueDto::for_chain(
                 *chain_id,
@@ -965,6 +1002,7 @@ mod tests {
             header: "cds".to_owned(),
             ambiguous_count: 1,
             first_pos1: Some(5),
+            first_raw_pos1: Some(5),
             letters_label: None,
         });
         assert_eq!(ambig_dna.code, AuditIssueCode::AmbiguousResidueDetected);

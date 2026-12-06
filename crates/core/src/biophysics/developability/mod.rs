@@ -3,8 +3,8 @@
 
 use super::{
     AaComposition, BlockedProteaseSiteDto, DetectedTerminalTagDto, ExpressionLeaderKind,
-    ExtremeCTagPolicy, LocalizedSignalPeptide, NDegronAuditDto, TagTerminus, TerminalTagKind,
-    evaluate_n_degron_audit, localize_tag_aware_signal_peptide,
+    ExtremeCTagPolicy, LocalizedSignalPeptide, TagTerminus, TerminalTagKind,
+    localize_tag_aware_signal_peptide,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
@@ -465,8 +465,8 @@ impl CleavageMechanism {
     }
 }
 
-/// Pre-cleavage (tagged/expressed) vs. post-cleavage (mature) biophysical and N-degron dual audit.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+/// Pre-cleavage (tagged/expressed) vs. post-cleavage (mature) biophysical profile.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CleavageMatureProfileDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -489,6 +489,7 @@ pub struct CleavageMatureProfileDto {
     /// leaderless constructs, `P1-1`). Internal Stage-1-to-Stage-4 Rust metadata (omitted from
     /// wire JSON to keep `/api/v1/openapi.json` strictly under its `< 96 KiB` budget).
     #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     pub canonical_leader: Option<ExpressionLeaderKind>,
     /// Site-specific N-terminal protease detected on a bare tag-only expression cassette whose
     /// downstream sequence is `< MIN_MATURE_CORE_LEN` (`12 aa`, `P1-9`).
@@ -515,28 +516,23 @@ pub struct CleavageMatureProfileDto {
     pub expressed_a280_molar: u32,
     pub mature_len: u16,
     /// Active-compartment average molecular weight (Da) of the mature polypeptide
-    /// (reduced under `Cytosolic`; oxidized `-2.01588 Da`/disulfide under `Secreted`/`Membrane`).
+    /// (reduced under `Cytosolic` or when 3D disulfide count is `0`; oxidized `-2.01588 Da`/disulfide
+    /// when `proven_mature_disulfide_bonds > 0` under `Secreted`/`Membrane`).
     pub mature_mw_da: f32,
     pub mature_pi: f32,
     pub mature_charge_ph74: f32,
     /// Molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature polypeptide in the
-    /// active compartment redox state (reduced under `Cytosolic`; oxidized cystine-adjusted under
-    /// `Secreted`/`Membrane`).
+    /// active compartment redox state (reduced under `Cytosolic` or when `proven_mature_disulfide_bonds == 0`;
+    /// oxidized cystine-adjusted under `Secreted`/`Membrane` with proven 3D disulfides).
     pub mature_a280_molar: u32,
     /// Reduced (all-free-thiol) molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature
     /// polypeptide, populated whenever it differs from oxidized `mature_a280_molar` (`intent !=
-    /// Cytosolic` with `>= 2` mature Cys; `None` when identical).
+    /// Cytosolic` with `>= 1` proven active disulfide bond; `None` when identical).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mature_a280_molar_reduced: Option<u32>,
     pub neo_n_terminus: char,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub nt_pyroglutamate_risk: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mature_n_degron: Option<NDegronAuditDto>,
-    /// Compact N-degron summary token (e.g. `"M->A:stable"`) emitted when `mature_n_degron` is
-    /// stable and omitted under `Standard` detail projection (`INV-AUDIT-WIRE-NORM-1`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub n_degron_summary: Option<String>,
 }
 
 impl CleavageMatureProfileDto {
@@ -570,7 +566,7 @@ impl CleavageMatureProfileDto {
     }
 
     /// Returns `true` iff this chain has zero detected terminal tags, protease cleavage cuts,
-    /// blocked protease sites, pyroglutamate risks, or destabilizing N-degron outcomes.
+    /// blocked protease sites, or pyroglutamate risks.
     #[inline]
     #[must_use]
     pub fn is_untagged_and_stable(&self) -> bool {
@@ -583,29 +579,6 @@ impl CleavageMatureProfileDto {
             && self.cleavage_pos.is_none()
             && self.c_cleavage_pos.is_none()
             && !self.nt_pyroglutamate_risk
-            && !self
-                .mature_n_degron
-                .as_ref()
-                .is_some_and(NDegronAuditDto::is_direct_destabilizing)
-    }
-
-    /// Collapses a non-destabilizing `mature_n_degron` subtree into `n_degron_summary` (`~20 B`)
-    /// for normalized `Standard` wire output while preserving destabilizing N-degron details intact.
-    pub fn compact_stable_n_degron(&mut self) {
-        self.compact_stable_n_degron_for_host(EffectiveExpressionHost::Unspecified);
-    }
-
-    /// Host-conditioned `Standard` wire compaction (`INV-HOST-SCI-3`): collapses
-    /// `mature_n_degron` into a host-scoped `n_degron_summary` token whenever the exposed
-    /// N-terminus is non-destabilizing in `host` (so eukaryotic-only degrons compact cleanly to
-    /// `"<exposed>:stable"` under `EColi` without leaking `"destabilizing_euk"`).
-    pub fn compact_stable_n_degron_for_host(&mut self, host: EffectiveExpressionHost) {
-        if let Some(ref nd) = self.mature_n_degron
-            && !nd.is_direct_destabilizing_for_host(host)
-        {
-            self.n_degron_summary = Some(nd.compact_summary_token_for_host(host));
-            self.mature_n_degron = None;
-        }
     }
 
     /// Returns the canonical display label (e.g., `"MBP"`, `"SUMO"`, `"GST"`) of the first
@@ -632,48 +605,35 @@ pub use self::nglyc_ost::*;
 pub use self::protein_sol::*;
 pub use self::terminal_caps::*;
 
-/// Closed redox policy governing Pace et al. (1995) $\varepsilon_{280}$ cystine disulfide
-/// contribution in [`evaluate_cleavage_and_mature_profile_with_options`] (`INV-TRUST-REDOX-1`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum CleavageDisulfideRedoxPolicy {
-    /// Unmodeled 1D fallback: reducing (`0` disulfides) under `Cytosolic`, oxidized
-    /// (`floor(cys_count / 2)`) under `Secreted`/`Membrane`.
-    #[default]
-    DefaultByIntent,
-    /// Authoritative 3D-verified untruncated span-reconciled disulfide pair counts for the
-    /// expressed and mature spans (eliminating phantom `+125 * pairs` extinction on 0-disulfide
-    /// secreted constructs such as GFP–GFP while preserving `> 16`-SS proteins).
-    Proven3d {
-        expressed_pairs: u16,
-        mature_pairs: u16,
-    },
-}
-
 /// Standard average mass loss (`2 * H_avg = 2.01588 Da`) per oxidized intra-chain disulfide bond
 /// (`2 Cys-SH -> Cys-S-S-Cys + 2H`), matching [`super::exact_mass::ATOMIC_AVG_H_DA`].
 pub const DISULFIDE_BOND_AVG_MASS_LOSS_DA: f64 = 2.0 * super::exact_mass::ATOMIC_AVG_H_DA;
 
 /// Resolves the active intra-chain disulfide bond count (`n_ss`) governing both Pace et al. (1995)
 /// $\varepsilon_{280}$ and oxidized polypeptide molecular weight under `(intent, proven_disulfide_pairs)`.
+///
+/// Strictly returns `0` under `Cytosolic` reducing intent or whenever `proven_disulfide_pairs == 0`
+/// (never inventing `floor(cys_count / 2)` without 3D proof; `INV-W1-REDOX-SSOT-1`).
 #[inline]
 #[must_use]
 pub const fn active_disulfide_bond_count(
     comp: &AaComposition,
     intent: ConstructCompartmentIntent,
-    proven_disulfide_pairs: Option<u16>,
+    proven_disulfide_pairs: u16,
 ) -> u16 {
     if matches!(intent, ConstructCompartmentIntent::Cytosolic) {
         return 0;
     }
     let max_pairs = comp.cys_count() / 2;
-    match proven_disulfide_pairs {
-        Some(pairs) if pairs < max_pairs => pairs,
-        Some(_) | None => max_pairs,
+    if proven_disulfide_pairs < max_pairs {
+        proven_disulfide_pairs
+    } else {
+        max_pairs
     }
 }
 
 /// Computes polypeptide average molecular weight (Da) under `(intent, proven_disulfide_pairs)`,
-/// deducting `2.01588 Da * n_ss` whenever oxidized intra-chain disulfides are active so
+/// deducting `2.01588 Da * n_ss` whenever proven oxidized intra-chain disulfides are active so
 /// `CleavageMatureProfileDto` MW and $\varepsilon_{280}$ share one consistent redox state.
 #[inline]
 #[must_use]
@@ -684,7 +644,7 @@ pub const fn active_disulfide_bond_count(
 pub fn compute_molecular_weight_da_with_disulfides(
     comp: &AaComposition,
     intent: ConstructCompartmentIntent,
-    proven_disulfide_pairs: Option<u16>,
+    proven_disulfide_pairs: u16,
 ) -> f32 {
     let reduced_mw = f64::from(comp.molecular_weight_da());
     if reduced_mw <= 0.0 {
@@ -696,38 +656,26 @@ pub fn compute_molecular_weight_da_with_disulfides(
 }
 
 /// Computes Pace et al. (1995) molar extinction coefficient $\varepsilon_{280}$ under
-/// `(intent, proven_disulfide_pairs)` (`INV-TRUST-REDOX-1`).
+/// `(intent, proven_disulfide_pairs)` (`INV-W1-REDOX-SSOT-1`).
 #[inline]
 #[must_use]
 pub const fn compute_molar_extinction_280_with_disulfides(
     comp: &AaComposition,
     intent: ConstructCompartmentIntent,
-    proven_disulfide_pairs: Option<u16>,
+    proven_disulfide_pairs: u16,
 ) -> u32 {
     let n_ss = active_disulfide_bond_count(comp, intent, proven_disulfide_pairs);
     comp.extinction_coeff_280_with_disulfides(n_ss)
 }
 
-/// Returns `Some(reduced_a280)` iff `active_a280` differs from reduced `A280` (i.e., oxidizing
-/// compartment with `>= 1` active disulfide bond), keeping wire JSON zero-overhead when
-/// reduced == oxidized (`INV-TRUST-REDOX-1`).
-#[inline]
-#[must_use]
-pub fn compute_optional_reduced_molar_extinction_280(
-    comp: &AaComposition,
-    intent: ConstructCompartmentIntent,
-) -> Option<u32> {
-    compute_optional_reduced_molar_extinction_280_with_disulfides(comp, intent, None)
-}
-
 /// Returns `Some(reduced_a280)` iff `intent != Cytosolic` and active $\varepsilon_{280}$ under
-/// `proven_disulfide_pairs` differs from reduced $\varepsilon_{280}$ (`INV-TRUST-REDOX-1`).
+/// `proven_disulfide_pairs` differs from reduced $\varepsilon_{280}$ (`INV-W1-REDOX-SSOT-1`).
 #[inline]
 #[must_use]
 pub const fn compute_optional_reduced_molar_extinction_280_with_disulfides(
     comp: &AaComposition,
     intent: ConstructCompartmentIntent,
-    proven_disulfide_pairs: Option<u16>,
+    proven_disulfide_pairs: u16,
 ) -> Option<u32> {
     let active = compute_molar_extinction_280_with_disulfides(comp, intent, proven_disulfide_pairs);
     let reduced = comp.extinction_coeff_280_reduced();
@@ -905,7 +853,9 @@ pub struct CleavageEvalOptions {
     pub sp_override: super::SignalPeptideOverride,
     pub predicted_sp_clamp: PredictedSpClampPolicy,
     pub non_titratable_cys_masked: u16,
-    pub disulfide_redox: CleavageDisulfideRedoxPolicy,
+    /// Proven 3D intra-chain disulfide pair count active in the mature span (`0` when unmodeled
+    /// 1D or under `Cytosolic` reducing intent; `INV-W1-REDOX-SSOT-1`).
+    pub proven_mature_disulfide_bonds: u16,
     pub c_tag_policy: ExtremeCTagPolicy,
     pub large_n_fusion_tag: Option<LargeFusionTagHit>,
 }
@@ -917,7 +867,7 @@ impl Default for CleavageEvalOptions {
             sp_override: super::SignalPeptideOverride::Predicted,
             predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
             non_titratable_cys_masked: 0,
-            disulfide_redox: CleavageDisulfideRedoxPolicy::DefaultByIntent,
+            proven_mature_disulfide_bonds: 0,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
         }
@@ -999,7 +949,7 @@ impl CleavageEvalOptions {
             sp_override: self.sp_override,
             predicted_sp_clamp: self.predicted_sp_clamp,
             non_titratable_cys_masked: cropped_non_titratable_cys_masked,
-            disulfide_redox: self.disulfide_redox,
+            proven_mature_disulfide_bonds: self.proven_mature_disulfide_bonds,
             c_tag_policy,
             large_n_fusion_tag,
         }
@@ -1025,27 +975,52 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
             sp_override,
             predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
             non_titratable_cys_masked,
-            disulfide_redox: CleavageDisulfideRedoxPolicy::DefaultByIntent,
+            proven_mature_disulfide_bonds: 0,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
         },
     )
 }
 
-struct ResolvedCleavageBounds {
-    detected_tags: Vec<DetectedTerminalTagDto>,
-    blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
-    n_protease_site: Option<String>,
-    c_protease_site: Option<String>,
-    n_cleavage_mechanism: CleavageMechanism,
-    canonical_leader: Option<ExpressionLeaderKind>,
-    bare_cassette_protease_site: Option<String>,
-    cleavage_pos_1based: Option<u16>,
-    c_cleavage_pos_1based: Option<u16>,
-    mature_start: usize,
-    mature_end: usize,
-    core_s0: usize,
-    core_e0: usize,
+/// Resolved terminal tag, protease cleavage, and mature/target-core boundary coordinates prior to
+/// single-pass MW/pI/A280 materialization (`INV-W1-REDOX-SSOT-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedCleavageBounds {
+    pub detected_tags: Vec<DetectedTerminalTagDto>,
+    pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
+    pub n_protease_site: Option<String>,
+    pub c_protease_site: Option<String>,
+    pub n_cleavage_mechanism: CleavageMechanism,
+    pub canonical_leader: Option<ExpressionLeaderKind>,
+    pub bare_cassette_protease_site: Option<String>,
+    pub cleavage_pos_1based: Option<u16>,
+    pub c_cleavage_pos_1based: Option<u16>,
+    pub mature_start: usize,
+    pub mature_end: usize,
+    pub core_s0: usize,
+    pub core_e0: usize,
+}
+
+impl ResolvedCleavageBounds {
+    /// Returns the active 1-based closed mature span strictly when cleavage occurred and produced
+    /// a strict subslice of `expressed_len`.
+    #[inline]
+    #[must_use]
+    pub fn active_cleaved_mature_span(&self, expressed_len: usize) -> Option<ConstructSpan1> {
+        let has_cleavage =
+            self.cleavage_pos_1based.is_some() || self.c_cleavage_pos_1based.is_some();
+        if !has_cleavage {
+            return None;
+        }
+        let s0 = self.mature_start.min(expressed_len);
+        let e0 = self.mature_end.min(expressed_len);
+        if e0 > s0 && (s0 > 0 || e0 < expressed_len) {
+            crate::types::ConstructSpan0::from_half_open_usize(s0, e0)
+                .map(crate::types::ConstructSpan0::to_span1)
+        } else {
+            None
+        }
+    }
 }
 
 fn insert_localized_sp_tag(
@@ -1366,7 +1341,7 @@ fn evaluate_slice_biophys_snapshot(
     slice: &[crate::types::Residue],
     intent: ConstructCompartmentIntent,
     masked_cys: u16,
-    proven_ss: Option<u16>,
+    proven_ss: u16,
 ) -> SliceBiophysSnapshot {
     let comp = AaComposition::from_residues(slice);
     let (titratable, _) = comp.without_titratable_cys(masked_cys);
@@ -1384,25 +1359,20 @@ fn evaluate_slice_biophys_snapshot(
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence span indices are clamped to <= u16::MAX"
-)]
-pub fn evaluate_cleavage_and_mature_profile_with_options(
+/// Resolves cleavage, terminal tag, and mature/target-core boundary coordinates without computing
+/// MW/pI/A280 yet, enabling single-pass redox materialization after optional C-terminal fusion
+/// adjustment and 3D disulfide resolution (`INV-W1-REDOX-SSOT-1`).
+#[must_use]
+pub fn resolve_cleavage_bounds_with_options(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     options: CleavageEvalOptions,
-) -> CleavageMatureProfileDto {
+) -> Option<ResolvedCleavageBounds> {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
     if seq_len == 0 {
-        return CleavageMatureProfileDto {
-            neo_n_terminus: '-',
-            mature_n_degron: Some(evaluate_n_degron_audit(&[])),
-            ..CleavageMatureProfileDto::default()
-        };
+        return None;
     }
-
     let slice = &residues[..seq_len];
     let clamped_poly = polypeptide
         .subslice(0..seq_len)
@@ -1427,31 +1397,58 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     let effective_large_n_fusion = options.large_n_fusion_tag.or_else(|| {
         super::fusion_tags::detect_blocked_builtin_fusion_site(clamped_poly, options.sp_override)
     });
-    let bounds = resolve_cleavage_and_core_bounds(
+    Some(resolve_cleavage_and_core_bounds(
         seq_len,
         cassette,
         secreted_localized_sp,
         effective_large_n_fusion,
-    );
+    ))
+}
 
-    let mature_slice = &slice[bounds.mature_start..bounds.mature_end];
+/// Materializes [`CleavageMatureProfileDto`] in a single biophysical pass from finalized
+/// [`ResolvedCleavageBounds`], honoring `non_titratable_cys_masked` and
+/// `proven_mature_disulfide_bonds` (`INV-CORE-EXPRESSED-REDUCED-6`, `INV-W1-REDOX-SSOT-1`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence span indices are clamped to <= u16::MAX"
+)]
+pub fn materialize_cleavage_profile_from_bounds(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    bounds: ResolvedCleavageBounds,
+    non_titratable_cys_masked: u16,
+    proven_mature_disulfide_bonds: u16,
+) -> CleavageMatureProfileDto {
+    let residues = polypeptide.residues();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if seq_len == 0 {
+        return CleavageMatureProfileDto {
+            neo_n_terminus: '-',
+            ..CleavageMatureProfileDto::default()
+        };
+    }
+    let slice = &residues[..seq_len];
+    let mature_start = bounds.mature_start.min(seq_len);
+    let mature_end = bounds.mature_end.min(seq_len).max(mature_start);
+    let core_s0 = bounds.core_s0.min(seq_len);
+    let core_e0 = bounds.core_e0.min(seq_len).max(core_s0);
+    let mature_slice = &slice[mature_start..mature_end];
     let neo_n = mature_slice.first().map_or('-', |r| r.to_char());
     let was_n_cleaved = bounds.cleavage_pos_1based.is_some();
     let nt_pyroglutamate_risk = (was_n_cleaved && matches!(neo_n, 'Q' | 'E'))
         || (!was_n_cleaved && polypeptide.termini().has_intact_n_term() && neo_n == 'Q');
 
-    let (_, mature_proven_ss) = options.disulfide_redox.proven_pair_counts();
     // INV-CORE-EXPRESSED-REDUCED-6: expressed_* metrics strictly report the reduced
     // (all-free-thiol, 0 disulfides, 0 masked Cys) nascent polypeptide state, matching
     // `exact_mass.expressed.average_da` within <= 0.01 Da across all compartments/templates.
     // Oxidized disulfide adjustments and non-titratable Cys masking apply strictly to `mature_*`.
-    let exp =
-        evaluate_slice_biophys_snapshot(slice, ConstructCompartmentIntent::Cytosolic, 0, Some(0));
+    let exp = evaluate_slice_biophys_snapshot(slice, ConstructCompartmentIntent::Cytosolic, 0, 0);
     let mat = evaluate_slice_biophys_snapshot(
         mature_slice,
         intent,
-        options.non_titratable_cys_masked,
-        mature_proven_ss,
+        non_titratable_cys_masked,
+        proven_mature_disulfide_bonds,
     );
 
     CleavageMatureProfileDto {
@@ -1464,14 +1461,8 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         bare_cassette_protease_site: bounds.bare_cassette_protease_site,
         cleavage_pos: bounds.cleavage_pos_1based.and_then(ConstructPos1::new),
         c_cleavage_pos: bounds.c_cleavage_pos_1based.and_then(ConstructPos1::new),
-        mature_span: ConstructSpan1::from_raw_1based(
-            (bounds.mature_start + 1) as u16,
-            bounds.mature_end as u16,
-        ),
-        target_core_span: ConstructSpan1::from_raw_1based(
-            (bounds.core_s0 + 1) as u16,
-            bounds.core_e0 as u16,
-        ),
+        mature_span: ConstructSpan1::from_raw_1based((mature_start + 1) as u16, mature_end as u16),
+        target_core_span: ConstructSpan1::from_raw_1based((core_s0 + 1) as u16, core_e0 as u16),
         expressed_len: exp.len,
         expressed_mw_da: exp.mw_da,
         expressed_pi: exp.pi,
@@ -1485,50 +1476,29 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         mature_a280_molar_reduced: mat.a280_molar_reduced,
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,
-        mature_n_degron: Some(evaluate_n_degron_audit(mature_slice)),
-        n_degron_summary: None,
     }
 }
 
-impl CleavageMatureProfileDto {
-    /// Reconciles `mature_mw_da`, `mature_a280_molar`, and `mature_a280_molar_reduced` against an
-    /// authoritative span-reconciled 3D disulfide pair count inside `mature_span` so excised
-    /// tag/signal-peptide disulfides never inflate mature $\varepsilon_{280}$ or distort oxidized
-    /// molecular weight (`INV-TRUST-REDOX-1`).
-    pub fn reconcile_proven_3d_mature_a280(
-        &mut self,
-        mature_residues: &[crate::types::Residue],
-        intent: ConstructCompartmentIntent,
-        mature_pairs: u16,
-    ) {
-        let mature_comp = AaComposition::from_residues(mature_residues);
-        self.mature_mw_da = round_2dp(compute_molecular_weight_da_with_disulfides(
-            &mature_comp,
-            intent,
-            Some(mature_pairs),
-        ));
-        self.mature_a280_molar =
-            compute_molar_extinction_280_with_disulfides(&mature_comp, intent, Some(mature_pairs));
-        self.mature_a280_molar_reduced =
-            compute_optional_reduced_molar_extinction_280_with_disulfides(
-                &mature_comp,
-                intent,
-                Some(mature_pairs),
-            );
-    }
-}
-
-impl CleavageDisulfideRedoxPolicy {
-    #[inline]
-    const fn proven_pair_counts(self) -> (Option<u16>, Option<u16>) {
-        match self {
-            Self::DefaultByIntent => (None, None),
-            Self::Proven3d {
-                expressed_pairs,
-                mature_pairs,
-            } => (Some(expressed_pairs), Some(mature_pairs)),
-        }
-    }
+/// Evaluates [`CleavageMatureProfileDto`] in one pass honoring [`CleavageEvalOptions`].
+#[must_use]
+pub fn evaluate_cleavage_and_mature_profile_with_options(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    options: CleavageEvalOptions,
+) -> CleavageMatureProfileDto {
+    let Some(bounds) = resolve_cleavage_bounds_with_options(polypeptide, intent, options) else {
+        return CleavageMatureProfileDto {
+            neo_n_terminus: '-',
+            ..CleavageMatureProfileDto::default()
+        };
+    };
+    materialize_cleavage_profile_from_bounds(
+        polypeptide,
+        intent,
+        bounds,
+        options.non_titratable_cys_masked,
+        options.proven_mature_disulfide_bonds,
+    )
 }
 
 #[cfg(test)]

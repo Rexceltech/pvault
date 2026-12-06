@@ -268,6 +268,8 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) vault_depth: VaultDepthClass,
     /// Full expressed construct sequence (`1..=L_exp`).
     pub(super) expressed_chain: &'a ParsedFastaChain,
+    /// Ingress raw-to-expressed coordinate map (`INV-W1-COORD-SSOT-4`).
+    pub(super) coord_map: &'a crate::fasta_input::RawToExpressedCoordMap,
     /// Cargo-frame evaluation chain (`1..=L_cargo`; identical to `expressed_chain` when
     /// `builtin_fusion.is_none()`).
     pub(super) chain: &'a ParsedFastaChain,
@@ -326,6 +328,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) cofactors: Vec<CofactorAnnotationDto>,
     pub(super) cleavage_profile: CleavageMatureProfileDto,
     pub(super) buffer_audit: IsoelectricBufferAuditDto,
+    pub(super) disulfide_state: outcomes::ResolvedDisulfideState,
     pub(super) topology_spans: Vec<TopologySpanDto>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
@@ -627,7 +630,7 @@ fn build_cargo_and_expressed_cleavage_options(
         sp_override: SignalPeptideOverride::Predicted,
         predicted_sp_clamp,
         non_titratable_cys_masked: 0,
-        disulfide_redox: pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent,
+        proven_mature_disulfide_bonds: 0,
         c_tag_policy: cargo_c_tag_policy,
         large_n_fusion_tag: if input.builtin_fusion.is_some() {
             None
@@ -639,7 +642,7 @@ fn build_cargo_and_expressed_cleavage_options(
         sp_override: SignalPeptideOverride::Predicted,
         predicted_sp_clamp,
         non_titratable_cys_masked: 0,
-        disulfide_redox: pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent,
+        proven_mature_disulfide_bonds: 0,
         c_tag_policy: expressed_c_tag_policy,
         large_n_fusion_tag,
     };
@@ -651,6 +654,7 @@ struct ChainNeffAndBufferState {
     neff: f32,
     cleavage_profile: CleavageMatureProfileDto,
     buffer_audit: IsoelectricBufferAuditDto,
+    disulfide_state: outcomes::ResolvedDisulfideState,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -697,18 +701,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             stage1.bio.cys_count
         };
-        let (cleavage_profile, buffer_audit) = evaluate_chain_mature_buffer_and_cleavage(
-            (expressed_slice, expressed_cys_count),
-            input.query.intent,
-            stage1.expressed_cleavage_opts,
-            input.builtin_fusion,
-            &stage3.structural_model,
-        );
+        let (cleavage_profile, buffer_audit, disulfide_state) =
+            evaluate_chain_mature_buffer_and_cleavage(
+                (expressed_slice, expressed_cys_count),
+                input.query.intent,
+                stage1.expressed_cleavage_opts,
+                input.builtin_fusion,
+                &stage3.structural_model,
+            );
         ChainNeffAndBufferState {
             homolog_count,
             neff,
             cleavage_profile,
             buffer_audit,
+            disulfide_state,
         }
     }
 }
@@ -1866,6 +1872,7 @@ fn assemble_stage4_chain_output(
             cofactors: bundle.motifs.cofactors,
             cleavage_profile: bundle.buf_state.cleavage_profile,
             buffer_audit: bundle.buf_state.buffer_audit,
+            disulfide_state: bundle.buf_state.disulfide_state,
             topology_spans,
             domains,
             template_mutations: bundle.domains_and_linkers.template_mutations,

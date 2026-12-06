@@ -127,6 +127,7 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         | S::DmsSkipped
         | S::EpistasisFitnessSkipped
         | S::Mpnn3dDisabledByFlagSkipped
+        | S::Mpnn3dLengthLimitSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ShortPeptideHomologySkipped => ConstructDiagnosticCategory::EvolutionaryEpistasis,
         S::CofactorCheckSkipped => ConstructDiagnosticCategory::ChemicalLiability,

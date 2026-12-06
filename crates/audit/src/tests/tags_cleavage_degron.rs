@@ -10,7 +10,7 @@ use crate::chain_eval::{
 };
 use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 use crate::dto::{
-    AuditCleavageProfileDto, CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery,
+    CleavageMatureProfileDto, CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery,
     ConstructDomainSource,
 };
 use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
@@ -2064,13 +2064,13 @@ fn misordered_sp_clamps_unclamped_tag_span_to_cleavage_pos() {
         TerminalArchitecture::from_chain(ch, secreted, ChainTopologyClass::Globular, resolved_sp)
     }
     let mut chain = term_arch_stub_chain(154);
-    chain.cleavage_profile = Some(AuditCleavageProfileDto {
+    chain.cleavage_profile = Some(CleavageMatureProfileDto {
         detected_tags: vec![DetectedTerminalTagDto {
             kind: TerminalTagKind::SignalPeptide,
             terminus: TagTerminus::NTerm,
             span: cspan(8, 29),
         }],
-        ..AuditCleavageProfileDto::default()
+        ..CleavageMatureProfileDto::default()
     });
     let resolved_sp = ResolvedSignalPeptide::Active {
         cleavage_pos: cpos(25),
@@ -2123,12 +2123,12 @@ fn tag_cassette_outcome_filters_signal_peptides_and_classifies_all_states() {
                  n_site: Option<&str>,
                  c_site: Option<&str>,
                  blocked: Vec<BlockedProteaseSiteDto>| {
-        AuditCleavageProfileDto {
+        CleavageMatureProfileDto {
             detected_tags: tags,
             n_protease_site: n_site.map(str::to_owned),
             c_protease_site: c_site.map(str::to_owned),
             blocked_protease_sites: blocked,
-            ..AuditCleavageProfileDto::default()
+            ..CleavageMatureProfileDto::default()
         }
     };
 

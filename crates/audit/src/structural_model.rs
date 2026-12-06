@@ -726,11 +726,6 @@ pub(crate) struct ChainStructuralModel {
     /// allocations) driving `RM-171` compact `site` annotation (`INV-AUDIT-STAGE-SSOT-3`).
     pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) raw_non_titratable_cys_masked: u16,
-    /// `true` iff any surface-evaluated domain produced a non-empty
-    /// `disulfide_register_untrusted_atom_mask` (e.g., template-mutated Cys such as `1HNL_A`
-    /// `A95` vs WT `C95`), causing `diagnostics_view` to abstain from asserting an exhaustive
-    /// `CleavageDisulfideRedoxPolicy::Proven3d` disulfide-count ceiling (`INV-CORE-TEMPLATE-MUT-COMP-3`).
-    pub(crate) has_untrusted_disulfide_register: bool,
 }
 
 impl ChainStructuralModel {
@@ -871,15 +866,78 @@ impl ChainStructuralModel {
         FrameMask::from_vec(mask)
     }
 
+    /// Reconciles `surface_audit.template_coverage_pct` strictly on the full expressed-construct
+    /// denominator (`0..expressed_len`) and populates `surface_audit.cargo_template_coverage_pct`
+    /// strictly intersected with `cargo_span_opt` when `0 < cargo_len < expressed_len` and cargo
+    /// coverage differs from expressed coverage (`INV-W1-COVERAGE-FRAME-5`).
+    pub(crate) fn reconcile_surface_template_coverage_for_spans(
+        &mut self,
+        expressed_len: usize,
+        cargo_span_opt: Option<ConstructSpan1>,
+    ) {
+        let Some(ref mut surf) = self.surface_audit else {
+            return;
+        };
+        if surf.template_coverage_pct.is_none() || expressed_len == 0 || self.domains.is_empty() {
+            surf.cargo_template_coverage_pct = None;
+            return;
+        }
+        let mut mapped = vec![false; expressed_len];
+        for dom in &self.domains {
+            for seg in dom.residue_map.segments() {
+                for rel in 0..seg.len {
+                    let q0 = seg.construct_start0 + rel;
+                    if q0 >= expressed_len || mapped[q0] {
+                        continue;
+                    }
+                    let local_q0 = seg.local_start0 + rel;
+                    if dom.projection.construct_to_atom_usize(local_q0).is_some() {
+                        mapped[q0] = true;
+                    }
+                }
+            }
+        }
+        let mapped_expressed = mapped.iter().filter(|&&m| m).count();
+        let expressed_pct = u8::try_from(
+            mapped_expressed
+                .saturating_mul(100)
+                .checked_div(expressed_len)
+                .unwrap_or(0)
+                .min(100),
+        )
+        .unwrap_or(100);
+        surf.template_coverage_pct = Some(expressed_pct);
+        surf.cargo_template_coverage_pct = cargo_span_opt.and_then(|sp| {
+            let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(expressed_len);
+            let e0 = usize::from(sp.end_1based()).min(expressed_len);
+            let cargo_len = e0.saturating_sub(s0);
+            if cargo_len == 0 || cargo_len >= expressed_len {
+                return None;
+            }
+            let mapped_cargo = mapped[s0..e0].iter().filter(|&&m| m).count();
+            let cargo_pct = u8::try_from(
+                mapped_cargo
+                    .saturating_mul(100)
+                    .checked_div(cargo_len)
+                    .unwrap_or(0)
+                    .min(100),
+            )
+            .unwrap_or(100);
+            (cargo_pct != expressed_pct).then_some(cargo_pct)
+        });
+    }
+
     /// Shifts all construct-frame coordinates inside `self` forward by `offset0` clamped to
     /// `max_len` during bifurcated `CargoToExpressedFrame` rebasing, and resizes/pads
     /// `cofactor_pocket_mask` and `resolved_3d_mask` to `max_len` even when `offset0 == 0`
-    /// (C-terminal built-in fusions, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`, `INV-W3-RW6-STAGE3-ORDER-4`).
+    /// (C-terminal built-in fusions, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`, `INV-W3-RW6-STAGE3-ORDER-4`,
+    /// `INV-W1-COVERAGE-FRAME-5`).
     pub(crate) fn rebase_construct_positions(&mut self, offset0: usize, max_len: usize) {
         if offset0 == 0 {
             rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, 0, max_len);
             rebase_construct_frame_mask(&mut self.resolved_3d_mask, 0, max_len);
             rebase_site_track(&mut self.site_track, 0, max_len);
+            self.reconcile_surface_template_coverage_for_spans(max_len, None);
             return;
         }
         for dom in &mut self.domains {
@@ -929,6 +987,7 @@ impl ChainStructuralModel {
         rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, offset0, max_len);
         rebase_construct_frame_mask(&mut self.resolved_3d_mask, offset0, max_len);
         rebase_site_track(&mut self.site_track, offset0, max_len);
+        self.reconcile_surface_template_coverage_for_spans(max_len, None);
     }
 
     /// Computes factual 1-based closed expressed-construct spans absent from resolved 3D coordinates

@@ -258,11 +258,25 @@ pub(crate) struct ValidPreparedChain {
     /// Stage-1 memoized conserved C-terminal `EPEA` verdict for `eval_chain.residues` when
     /// evaluated verbatim (`n_s0 == 0 && c_e0_no_epea == eval_len`, `INV-L9-EPEA-CACHE-1`).
     pub(crate) conserved_cterm_epea_cache: Option<ConservedCtermEpeaCache>,
+    /// Ingress raw-to-expressed coordinate map (`INV-W1-COORD-SSOT-4`).
+    pub(crate) coord_map: crate::fasta_input::RawToExpressedCoordMap,
 }
 
 impl ValidPreparedChain {
     #[must_use]
     pub(crate) fn from_raw(chain: ParsedFastaChain) -> Self {
+        let len = chain.residues.len();
+        Self::from_raw_with_coord_map(
+            chain,
+            crate::fasta_input::RawToExpressedCoordMap::identity(len),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn from_raw_with_coord_map(
+        chain: ParsedFastaChain,
+        coord_map: crate::fasta_input::RawToExpressedCoordMap,
+    ) -> Self {
         Self {
             expressed_chain: chain.clone(),
             eval_chain: chain.clone(),
@@ -272,6 +286,7 @@ impl ValidPreparedChain {
             n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar::None,
             builtin_fusion: None,
             conserved_cterm_epea_cache: None,
+            coord_map,
         }
     }
 

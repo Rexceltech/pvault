@@ -3,9 +3,9 @@
 //! (`1D-01` .. `1D-17`).
 
 use pvault_core::biophysics::{
-    AaComposition, ConstructCompartmentIntent, PackedTopologyInput, TopologySpanKind,
-    compute_soluble_core_crop, count_coiled_coils_28, count_tm_helices_19,
-    evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
+    AaComposition, CleavageEvalOptions, ConstructCompartmentIntent, PackedTopologyInput,
+    TopologySpanKind, compute_soluble_core_crop, count_coiled_coils_28, count_tm_helices_19,
+    evaluate_cleavage_and_mature_profile_with_options, evaluate_isoelectric_buffer_audit,
     instability_index_residues, longest_idr_seg20, longest_idr_seg20_packed,
 };
 use pvault_core::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
@@ -25,6 +25,15 @@ fn parse_seq(ascii: &[u8]) -> Vec<Residue> {
         .iter()
         .map(|&b| Residue::from_ascii(b).unwrap_or(Residue::X))
         .collect()
+}
+
+fn bpti_mature_a280(res: &[Residue], intent: ConstructCompartmentIntent, ss: u16) -> u32 {
+    let opts = CleavageEvalOptions {
+        proven_mature_disulfide_bonds: ss,
+        ..Default::default()
+    };
+    evaluate_cleavage_and_mature_profile_with_options(PolypeptideSlice::cropped(res), intent, opts)
+        .mature_a280_molar
 }
 
 /// Golden Oracle `1D-05`, `1D-06`, `1D-07`: `ExPASy` `ProtParam` reference values on
@@ -73,17 +82,19 @@ fn expasy_protparam_golden_reference_oracles() {
     assert_eq!(bpti_comp.extinction_coeff_280_reduced(), 5960);
     assert!(bpti_comp.uv280_extinction() > bpti_comp.abs_280_1g_per_l_reduced());
 
-    // Verify compartment-aware extinction coefficient (`1D-06`)
-    let dev_sec = evaluate_cleavage_and_mature_profile(
-        PolypeptideSlice::cropped(&bpti_res),
-        ConstructCompartmentIntent::Secreted,
+    // Verify compartment-aware extinction coefficient (`1D-06`, `INV-W1-REDOX-SSOT-1`)
+    assert_eq!(
+        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Secreted, 0),
+        5960
     );
-    let dev_cyt = evaluate_cleavage_and_mature_profile(
-        PolypeptideSlice::cropped(&bpti_res),
-        ConstructCompartmentIntent::Cytosolic,
+    assert_eq!(
+        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Secreted, 3),
+        6335
     );
-    assert_eq!(dev_sec.mature_a280_molar, 6335);
-    assert_eq!(dev_cyt.mature_a280_molar, 5960);
+    assert_eq!(
+        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Cytosolic, 3),
+        5960
+    );
 
     // 4. Hen Egg-White Lysozyme C mature chain (P00698, 129 aa: 6 W, 3 Y, 8 C -> 4 cystines)
     // ExPASy ProtParam: pI = 9.32, ext_280 (oxidized) = 6*5500 + 3*1490 + 4*125 = 37970,

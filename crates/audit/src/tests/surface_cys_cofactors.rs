@@ -26,7 +26,6 @@ use crate::chain_eval::{
     UnmodeledSecretedCysGuard, apply_pure_antibody_substrate_gate,
     apply_secreted_type1_cterm_tm_orientation, partition_chain_motifs,
 };
-use crate::dto::AuditCleavageProfileDto;
 use crate::linkers_orthologs::{IgClassifyInput, PdomFamilySummary, classify_ig_biology_class};
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::ChainStructuralModel;
@@ -3670,11 +3669,9 @@ fn wave2_pr4_req3b_missing_initiator_met_reconciliation() {
         ] {
             let seq = parse_res(&format!("{first_ch}{tail}"));
             let mut chain = stub_chain_cys(&format!("MATURE_{first_ch}"), &seq);
-            chain.cleavage_profile = Some(AuditCleavageProfileDto::from(
-                evaluate_cleavage_and_mature_profile(
-                    PolypeptideSlice::full_length(&seq),
-                    Intent::Cytosolic,
-                ),
+            chain.cleavage_profile = Some(evaluate_cleavage_and_mature_profile(
+                PolypeptideSlice::full_length(&seq),
+                Intent::Cytosolic,
             ));
             let diags = w2b_diag_spec(&chain, Intent::Cytosolic)
                 .host(expr_host)
@@ -3739,7 +3736,7 @@ fn wave2_pr4_req3c_noncanonical_hrv3c_levlfq_ap_cassette_and_builtin_fusion() {
     assert_eq!(cp_ap.blocked_protease_sites[0].p1_prime, Residue::A);
 
     let mut chain_ap = stub_chain_cys("HIS_3C_AP", &seq_ap);
-    chain_ap.cleavage_profile = Some(AuditCleavageProfileDto::from(cp_ap));
+    chain_ap.cleavage_profile = Some(cp_ap);
     let flat_diags = TestDiagFixtureSpec::new(&chain_ap)
         .intent(Intent::Cytosolic)
         .emit();
@@ -4526,4 +4523,172 @@ fn classify_disulfide_pair_vicinal_vs_structural_and_symmetry() {
         assert_eq!(classify_disulfide_pair(i, j), DisulfideClass::Structural);
         assert_eq!(classify_disulfide_pair(j, i), DisulfideClass::Structural);
     }
+}
+
+#[test]
+fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
+    use crate::chain_eval::outcomes::ResolvedDisulfideState;
+    use pvault_3d::DisulfideCysPairDto;
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+
+    // 18 proven 3D structural disulfides, capped at 16 wire entries + 2 overflow.
+    let pairs: Vec<DisulfideCysPairDto> = (0..16u16)
+        .map(|k| DisulfideCysPairDto {
+            res_i_1based: cpos(1 + k * 6),
+            res_j_1based: cpos(6 + k * 6),
+            ca_distance_a: 5.5,
+            cb_distance_a: 3.7,
+        })
+        .collect();
+    let seq_res: Vec<Residue> = (0..120)
+        .map(|i| if i % 3 == 0 { Residue::C } else { Residue::A })
+        .collect();
+    let surf = ChainSurfaceAuditDto {
+        disulfide_pairs: pairs,
+        disulfide_pairs_total_count: 18,
+        interchain_disulfide_cysteines_count: 2,
+        ..default_surface_audit()
+    };
+    let span120 = cspan(1, 120);
+
+    // Secreted: preserves all 18 active/structural/oxidizing disulfides (zero >16 truncation).
+    let sec_state = ResolvedDisulfideState::from_surface_and_span(
+        ConstructCompartmentIntent::Secreted,
+        Some(&surf),
+        Some(span120),
+        40,
+        40,
+    );
+    assert_eq!(sec_state.disulfide_pairs_total_count, 18);
+    assert_eq!(sec_state.active_mature_disulfide_bonds, 18);
+    assert_eq!(sec_state.active_interchain_disulfide_cys_count, 2);
+    // oxidizing_3d_disulfides = 18 intrachain (incl. 2 overflow) + 2 interchain = 20.
+    assert_eq!(sec_state.oxidizing_3d_disulfides, Some(20));
+    assert_eq!(
+        ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(Some(&surf)),
+        Some(20)
+    );
+    let (sec_struct_cnt, _) = sec_state.classify_structural_pairs(&surf, &[], &seq_res);
+    assert_eq!(sec_struct_cnt, 18);
+
+    // Cytosolic: active redox bonds = 0 (strictly reduced mass/A280), while structural/oxidizing
+    // 3D template counts still report 18/20 so DISULFIDE_IN_CYTOSOLIC and multimer checks fire!
+    let cyt_state = ResolvedDisulfideState::from_surface_and_span(
+        ConstructCompartmentIntent::Cytosolic,
+        Some(&surf),
+        Some(span120),
+        40,
+        40,
+    );
+    assert_eq!(cyt_state.active_mature_disulfide_bonds, 0);
+    assert_eq!(cyt_state.active_interchain_disulfide_cys_count, 0);
+    assert_eq!(cyt_state.raw_interchain_disulfide_cys_count, 2);
+    assert_eq!(cyt_state.oxidizing_3d_disulfides, Some(20));
+    let (cyt_struct_cnt, _) = cyt_state.classify_structural_pairs(&surf, &[], &seq_res);
+    assert_eq!(cyt_struct_cnt, 18);
+
+    // SURFACE_3D_SKIPPED under Secreted: strictly 0 active disulfides (zero DefaultByIntent).
+    let no3d_state = ResolvedDisulfideState::from_surface_and_span(
+        ConstructCompartmentIntent::Secreted,
+        None,
+        Some(span120),
+        40,
+        40,
+    );
+    assert_eq!(no3d_state.active_mature_disulfide_bonds, 0);
+    assert_eq!(no3d_state.oxidizing_3d_disulfides, None);
+}
+
+#[test]
+fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_skip_emits() {
+    use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment};
+    use crate::diagnostics::{
+        AuditSkippedCode, AuditedSlice, Mpnn3dAuditSkipState, emit_slice_diagnostics,
+    };
+    use crate::fasta_input::RawToExpressedCoordMap;
+    use crate::tests::fixtures::derive_test_biology_class;
+    use pvault_3d::ExposedFreeCysDto;
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+
+    let seq = parse_res(&format!("M{}C{}", "A".repeat(40), "V".repeat(40)));
+    let mut chain = make_minimal_chain_dto(&seq);
+    chain.surface_audit = Some(ChainSurfaceAuditDto {
+        exposed_free_cysteines: vec![ExposedFreeCysDto {
+            residue_1based: cpos(42),
+            hse_up: 4,
+            coord_8a: 5,
+        }],
+        exposed_free_cysteines_total_count: 1,
+        folded_surface_residues_count: 82,
+        ..default_surface_audit()
+    });
+
+    for intent in [
+        ConstructCompartmentIntent::Cytosolic,
+        ConstructCompartmentIntent::Secreted,
+    ] {
+        let diags = build_test_chain_diagnostics(&chain, intent);
+        let cys_diag = find_code(&diags, AuditIssueCode::ExposedFreeCysteine3d)
+            .expect("EXPOSED_FREE_CYSTEINE_3D must emit");
+        let rem = cys_diag.remediation.as_deref().unwrap_or("");
+        assert!(
+            !rem.contains("DTT")
+                && !rem.contains("TCEP")
+                && !rem.to_ascii_lowercase().contains("cytosolic"),
+            "EXPOSED_FREE_CYSTEINE_3D remediation ({intent:?}) must be compartment-neutral without DTT/TCEP/cytosolic wording: {rem}"
+        );
+        assert!(
+            rem.contains("exposed free thiol") && rem.contains("LC-MS"),
+            "EXPOSED_FREE_CYSTEINE_3D remediation must offer compartment-neutral experimental verification: {rem}"
+        );
+    }
+
+    // Verify Mpnn3dAuditSkipState::ExceedsResidueLimit emits MPNN_3D_LENGTH_LIMIT_SKIPPED.
+    let coord_map = RawToExpressedCoordMap::identity(chain.seq_len);
+    let surface_cys = SurfaceCysEval::from_surface_audit(
+        chain.surface_audit.as_ref(),
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let emissions = emit_slice_diagnostics(&AuditedSlice {
+        chain: &chain,
+        vault_depth: VaultDepthClass::CuratedReference,
+        chain_kind: EvaluatedChainKind::FullProtein,
+        policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
+        stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
+        sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+        suite: AuditSuiteRequest::default(),
+        structural_regime: crate::chain_eval::Structural3dRegime::resolve(
+            true,
+            82,
+            crate::chain_eval::DomainCompleteness::NotApplicable,
+            None,
+        ),
+        biology: derive_test_biology_class(&chain),
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        post_sp_cys_count: chain.cys_count,
+        primary_tm_span: None,
+        liability_motifs: &[],
+        selenocysteine_positions: &[],
+        pyrrolysine_positions: &[],
+        coord_map: &coord_map,
+        parent_domain_slice_span: None,
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        clade_outcome: &CladeEvalOutcome::NoCluster,
+        fitness_outcome: &FitnessEvalOutcome::NotApplicable,
+        surface_cys_eval: &surface_cys,
+        mpnn_3d_skip: Mpnn3dAuditSkipState::ExceedsResidueLimit,
+        primary_3d_atom_len: 2527,
+    })
+    .into_emissions();
+    let flat = flatten_check_emissions(&emissions, std::slice::from_ref(&chain));
+    let skip = flat
+        .iter()
+        .find(|d| d.code == TestDiagCode::Skipped(AuditSkippedCode::Mpnn3dLengthLimitSkipped))
+        .expect("MPNN_3D_LENGTH_LIMIT_SKIPPED must be emitted");
+    assert!(
+        skip.message.contains("2527") && skip.message.contains("2048"),
+        "MPNN length skip reason should cite actual template length and 2048 cap: {}",
+        skip.message
+    );
 }

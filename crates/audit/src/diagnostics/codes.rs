@@ -225,6 +225,7 @@ define_closed_code_enum! {
             OmpBetaBarrelInSecreted => ("OMP_BETA_BARREL_IN_SECRETED", TopologyAndIntent),
             OrphanUnverifiedNovelFold => ("ORPHAN_UNVERIFIED_NOVEL_FOLD", StructuralNovelty),
             ParalogousSubunitCompetition => ("PARALOGOUS_SUBUNIT_COMPETITION", StructuralNovelty),
+            ParentDomainSliceOffset => ("PARENT_DOMAIN_SLICE_OFFSET", InputValidation),
             ParentHomologyMismatch => ("PARENT_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
             PdbAlreadySolved => ("PDB_ALREADY_SOLVED", StructuralNovelty),
             PdbHomologTemplateAvailable => ("PDB_HOMOLOG_TEMPLATE_AVAILABLE", StructuralNovelty),
@@ -277,6 +278,7 @@ define_closed_code_enum! {
             EpistasisFitnessSkipped => "EPISTASIS_FITNESS_SKIPPED",
             HomomerCoevolutionSkipped => "HOMOMER_COEVOLUTION_SKIPPED",
             Mpnn3dDisabledByFlagSkipped => "MPNN_3D_DISABLED_BY_FLAG_SKIPPED",
+            Mpnn3dLengthLimitSkipped => "MPNN_3D_LENGTH_LIMIT_SKIPPED",
             MultimerPairingSkipped => "MULTIMER_PAIRING_SKIPPED",
             ParentMutationsOutsideScoredDomainSkipped => "PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN_SKIPPED",
             PdbNoveltySkipped => "PDB_NOVELTY_SKIPPED",
@@ -293,9 +295,9 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditIssueCode::ALL.len(), 57);
+        assert_eq!(AuditIssueCode::ALL.len(), 58);
         assert_eq!(AuditPassCode::ALL.len(), 9);
-        assert_eq!(AuditSkippedCode::ALL.len(), 11);
+        assert_eq!(AuditSkippedCode::ALL.len(), 12);
         assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
         assert!(AuditPassCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
         assert!(AuditSkippedCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));

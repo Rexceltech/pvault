@@ -25,8 +25,8 @@ use crate::chain_eval::{
 };
 use crate::diagnostics::DiagnosticSink;
 use crate::dto::{
-    AuditCleavageProfileDto, AuditDetailLevel, ChainSurfaceAuditDto, ChainViabilityDto,
-    CladeVerificationState, ConstructAuditReportDto,
+    AuditDetailLevel, ChainSurfaceAuditDto, ChainViabilityDto, CladeVerificationState,
+    ConstructAuditReportDto,
 };
 use crate::project_report_for_detail;
 use crate::projection::AtomConstructProjection;
@@ -371,20 +371,14 @@ fn test_audit_cleavage_profile_omits_n_degron_fields_on_wire() {
         PolypeptideSlice::full_length(&seq),
         ConstructCompartmentIntent::Cytosolic,
     );
-    assert!(
-        core_profile.mature_n_degron.is_some(),
-        "pvault-core must remain untouched with N-degron intact for WASM/core"
-    );
-
-    let audit_profile = AuditCleavageProfileDto::from(core_profile);
-    let wire = serde_json::to_value(&audit_profile).expect("serialize AuditCleavageProfileDto");
+    let wire = serde_json::to_value(&core_profile).expect("serialize CleavageMatureProfileDto");
     assert!(
         wire.get("mature_n_degron").is_none(),
-        "AuditCleavageProfileDto must structurally omit mature_n_degron"
+        "CleavageMatureProfileDto must structurally omit mature_n_degron"
     );
     assert!(
         wire.get("n_degron_summary").is_none(),
-        "AuditCleavageProfileDto must structurally omit n_degron_summary"
+        "CleavageMatureProfileDto must structurally omit n_degron_summary"
     );
     assert_eq!(wire["n_protease_site"].as_str(), Some("TEV (ENLYFQ↓X)"));
 }

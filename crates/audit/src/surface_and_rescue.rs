@@ -1355,6 +1355,7 @@ impl CompositeSurfaceAccumulator {
             template_accession,
             template_source,
             template_coverage_pct,
+            cargo_template_coverage_pct: None,
             projected_domains,
         }
     }
@@ -1371,7 +1372,6 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
-    pub(crate) has_untrusted_disulfide_register: bool,
 }
 
 impl Domain3dEvalAccumulators {
@@ -1554,7 +1554,6 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
 struct WindowHseOutput {
     per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
     summary: pvault_3d::SpatialConservationSummaryDto<ModelAtom>,
-    has_untrusted_disulfide_register: bool,
 }
 
 fn project_window_atom_masks(
@@ -1691,11 +1690,7 @@ fn run_domain_window_hse_sap(
             apo_metal_trilateration_mode: apo_mode,
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
         });
-    WindowHseOutput {
-        per_res,
-        summary,
-        has_untrusted_disulfide_register: disulfide_untrusted_mask.is_some(),
-    }
+    WindowHseOutput { per_res, summary }
 }
 
 fn merge_stage31_window_holo_into_acc(
@@ -1930,7 +1925,6 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     }
 
     let hse = run_domain_window_hse_sap(&dom, win_slice, shared, win_holo.as_ref());
-    acc.has_untrusted_disulfide_register |= hse.has_untrusted_disulfide_register;
     record_domain_cys_and_disulfides(&dom, win_slice, shared, &hse, acc);
 
     let suppress_template_fallback = if shared.is_composite_windows {
@@ -2447,7 +2441,6 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
             structural_regime: Structural3dRegime::resolve(false, 0, inp.pdom.completeness, None),
             site_track,
             raw_non_titratable_cys_masked: 0,
-            has_untrusted_disulfide_register: false,
         },
     }
 }
@@ -2518,7 +2511,6 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         structural_regime,
         site_track,
         raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
-        has_untrusted_disulfide_register: acc.has_untrusted_disulfide_register,
     }
 }
 

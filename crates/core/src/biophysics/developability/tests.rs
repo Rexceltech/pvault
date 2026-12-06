@@ -2381,63 +2381,68 @@ fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
 }
 
 #[test]
-fn cleavage_mature_profile_emits_reduced_a280_only_when_oxidized_differs() {
-    // Secreted mature cargo with >= 2 Cys -> oxidized A280 includes +125 * (n_cys/2),
-    // so mature_a280_molar_reduced is Some(reduced) < mature_a280_molar.
+fn cleavage_mature_profile_emits_reduced_a280_only_when_proven_disulfides_differ() {
+    // Without 3D disulfide proof (proven_disulfide_pairs == 0), Secreted intent MUST stay reduced
+    // (zero DefaultByIntent guessing; INV-W1-REDOX-SSOT-1).
     let cys_rich = parse_seq("MAWYGCKLMDCPQRSTVWY");
     let comp_cys = AaComposition::from_residues(&cys_rich);
     let red = compute_molar_extinction_280_with_disulfides(
         &comp_cys,
         ConstructCompartmentIntent::Cytosolic,
-        None,
+        1,
     );
-    let ox = compute_molar_extinction_280_with_disulfides(
+    let ox_unproven = compute_molar_extinction_280_with_disulfides(
         &comp_cys,
         ConstructCompartmentIntent::Secreted,
-        None,
+        0,
     );
-    let ox_proven_zero = compute_molar_extinction_280_with_disulfides(
+    let ox_proven = compute_molar_extinction_280_with_disulfides(
         &comp_cys,
         ConstructCompartmentIntent::Secreted,
-        Some(0),
+        1,
     );
-    assert_eq!(ox_proven_zero, red);
+    assert_eq!(ox_unproven, red);
     assert_eq!(
         compute_optional_reduced_molar_extinction_280_with_disulfides(
             &comp_cys,
             ConstructCompartmentIntent::Secreted,
-            Some(0),
+            0,
         ),
         None
     );
-    let red_sec = compute_optional_reduced_molar_extinction_280(
-        &comp_cys,
-        ConstructCompartmentIntent::Secreted,
-    );
-    assert_eq!(red_sec, Some(red));
-    assert!(ox > red);
-    // Cytosolic intent already reports reduced A280 in mature_a280_molar -> None.
     assert_eq!(
-        compute_optional_reduced_molar_extinction_280(
+        compute_optional_reduced_molar_extinction_280_with_disulfides(
             &comp_cys,
-            ConstructCompartmentIntent::Cytosolic
+            ConstructCompartmentIntent::Secreted,
+            1,
+        ),
+        Some(red)
+    );
+    assert_eq!(ox_proven - red, 125);
+    // Cytosolic intent always reports reduced A280 regardless of proven_disulfide_pairs -> None.
+    assert_eq!(
+        compute_optional_reduced_molar_extinction_280_with_disulfides(
+            &comp_cys,
+            ConstructCompartmentIntent::Cytosolic,
+            1,
         ),
         None
     );
-    // Single-Cys secreted cargo has identical oxidized and reduced A280 -> None.
+    // Single-Cys secreted cargo clamps proven pairs to floor(1/2) == 0 -> None.
     let one_cys = parse_seq("MAWYGCKLMDPQRSTVWY");
     let comp_one = AaComposition::from_residues(&one_cys);
     assert_eq!(
-        compute_optional_reduced_molar_extinction_280(
+        compute_optional_reduced_molar_extinction_280_with_disulfides(
             &comp_one,
-            ConstructCompartmentIntent::Secreted
+            ConstructCompartmentIntent::Secreted,
+            1,
         ),
         None
     );
 }
 
 #[test]
-fn cleavage_mature_profile_mw_is_redox_consistent_with_oxidized_disulfides() {
+fn cleavage_mature_profile_mw_is_redox_consistent_with_proven_disulfides() {
     // Mature BPTI (58 aa, 6 Cys = 3 intra-chain disulfides):
     // Reduced avg MW ~= 6517.52 Da; oxidized (3 SS, -6H = -6.04764 Da) ~= 6511.47 Da.
     let bpti = parse_seq("RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA");
@@ -2446,16 +2451,30 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_oxidized_disulfides() {
     let expected_ox_mw_f64 =
         f64::from(bpti_comp.molecular_weight_da()) - 3.0 * DISULFIDE_BOND_AVG_MASS_LOSS_DA;
 
+    // Without 3D disulfide proof (default options: proven_mature_disulfide_bonds == 0), both
+    // Cytosolic and Secreted remain strictly reduced (zero DefaultByIntent guessing).
     let prof_cyto =
         evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Cytosolic);
     assert_eq!(prof_cyto.expressed_mw_da, reduced_mw);
     assert_eq!(prof_cyto.mature_mw_da, reduced_mw);
+    assert_eq!(prof_cyto.mature_a280_molar_reduced, None);
 
-    let prof_sec =
+    let prof_sec_unproven =
         evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Secreted);
-    // INV-CORE-EXPRESSED-REDUCED-6: expressed_* metrics stay strictly reduced (all-free-thiol,
-    // 0 disulfides, 0 masked Cys) matching `exact_mass.expressed.average_da`, while mature_*
-    // carries oxidized disulfide adjustments (-2.01588 Da/bond, +125 M^-1 cm^-1/bond).
+    assert_eq!(prof_sec_unproven.expressed_mw_da, reduced_mw);
+    assert_eq!(prof_sec_unproven.mature_mw_da, reduced_mw);
+    assert_eq!(prof_sec_unproven.mature_a280_molar_reduced, None);
+
+    // With 3 proven 3D disulfides under Secreted intent: expressed_* stays reduced while
+    // mature_* carries exact oxidized adjustments (-2.01588 Da/bond, +125 M^-1 cm^-1/bond).
+    let prof_sec = evaluate_cleavage_and_mature_profile_with_options(
+        full(&bpti),
+        ConstructCompartmentIntent::Secreted,
+        CleavageEvalOptions {
+            proven_mature_disulfide_bonds: 3,
+            ..CleavageEvalOptions::default()
+        },
+    );
     assert_eq!(prof_sec.expressed_mw_da, reduced_mw);
     assert_eq!(
         prof_sec.expressed_a280_molar,
@@ -2495,15 +2514,18 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_oxidized_disulfides() {
         prof_sec.mature_mw_da
     );
 
-    // Reconciling proven 3D mature pairs from 3 down to 2 must update BOTH mature_a280_molar
-    // and mature_mw_da consistently (+2.02 Da, -125 M^-1 cm^-1).
-    let mut prof_reconciled = prof_sec.clone();
-    prof_reconciled.reconcile_proven_3d_mature_a280(&bpti, ConstructCompartmentIntent::Secreted, 2);
+    // Single-pass materialization with 2 proven disulfides updates BOTH mature_a280_molar and
+    // mature_mw_da consistently (+2.02 Da, -125 M^-1 cm^-1 vs 3 disulfides).
+    let prof_2ss = evaluate_cleavage_and_mature_profile_with_options(
+        full(&bpti),
+        ConstructCompartmentIntent::Secreted,
+        CleavageEvalOptions {
+            proven_mature_disulfide_bonds: 2,
+            ..CleavageEvalOptions::default()
+        },
+    );
     let expected_2ss_mw_f64 =
         f64::from(bpti_comp.molecular_weight_da()) - 2.0 * DISULFIDE_BOND_AVG_MASS_LOSS_DA;
-    assert!((f64::from(prof_reconciled.mature_mw_da) - expected_2ss_mw_f64).abs() < 0.01);
-    assert_eq!(
-        prof_sec.mature_a280_molar - prof_reconciled.mature_a280_molar,
-        125
-    );
+    assert!((f64::from(prof_2ss.mature_mw_da) - expected_2ss_mw_f64).abs() < 0.01);
+    assert_eq!(prof_sec.mature_a280_molar - prof_2ss.mature_a280_molar, 125);
 }

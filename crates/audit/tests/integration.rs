@@ -33,6 +33,9 @@ mod phase2b_polish_regressions;
 #[path = "integration/realworld_workflow_canary.rs"]
 mod realworld_workflow_canary;
 
+#[path = "integration/wave1_foundation_regressions.rs"]
+mod wave1_foundation_regressions;
+
 #[path = "integration/wave3_arath_multimer.rs"]
 mod wave3_arath_multimer;
 

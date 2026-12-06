@@ -17,10 +17,10 @@ use crate::diagnostics::{
     format_offending_chain_ids, partition_check_emissions,
 };
 use crate::dto::{
-    AuditCleavageProfileDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity,
-    AuditPolicyContext, ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto,
-    CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery, ConstructAuditReportDto,
-    ConstructNoveltyStatus, DiagnosticActionKind, PdbSubunitMappingDto, SharedPdbAssemblyDto,
+    AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainPassedChecksDto,
+    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
+    ConstructAuditQuery, ConstructAuditReportDto, ConstructNoveltyStatus, DiagnosticActionKind,
+    PdbSubunitMappingDto, SharedPdbAssemblyDto,
 };
 use crate::fasta_input::parse_audit_chains_tolerant;
 use crate::linkers_orthologs::{
@@ -88,7 +88,7 @@ fn minimal_chain(chain_id: u32) -> ChainViabilityDto {
     ch.gravy = Some(-0.3);
     ch.aliphatic_index = Some(80.0);
     ch.net_charge_ph74 = Some(-4.0);
-    ch.cleavage_profile = Some(AuditCleavageProfileDto::default());
+    ch.cleavage_profile = Some(CleavageMatureProfileDto::default());
     ch.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: 5.5,
@@ -1609,14 +1609,14 @@ fn pr2_rw8_pyroglutamate_sp1_vs_engineered_protease_tiering() {
     // 2. PR2 RW-8 pyroglutamate SP1 vs engineered protease tiering
     let run_pyro = |neo, mech, prot: Option<&str>, cut: Option<u16>| {
         let mut ch = stub_chain_with_hdr(1, "mab_vh", 120);
-        ch.cleavage_profile = Some(AuditCleavageProfileDto {
+        ch.cleavage_profile = Some(CleavageMatureProfileDto {
             n_protease_site: prot.map(str::to_owned),
             n_cleavage_mechanism: mech,
             cleavage_pos: cut.map(cpos),
             mature_span: Some(cspan(cut.map_or(1, |p| p + 1), 120)),
             neo_n_terminus: neo,
             nt_pyroglutamate_risk: true,
-            ..AuditCleavageProfileDto::default()
+            ..CleavageMatureProfileDto::default()
         });
         build_test_chain_diagnostics(&ch, ConstructCompartmentIntent::Secreted)
             .into_iter()
@@ -5053,8 +5053,8 @@ fn chainsaw_items_15_18_rollup_and_pdb_cov() {
 fn chainsaw_r1_review_remediation_unverified_and_excised_tag_disulfide_a280() {
     use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
     use pvault_core::biophysics::{
-        AaComposition, CleavageDisulfideRedoxPolicy, CleavageEvalOptions,
-        ConstructCompartmentIntent, evaluate_cleavage_and_mature_profile_with_options,
+        AaComposition, CleavageEvalOptions, ConstructCompartmentIntent,
+        materialize_cleavage_profile_from_bounds, resolve_cleavage_bounds_with_options,
     };
 
     // 1. INV-TRUST-UNVERIFIED-5: matched_accession = Some(...) + surface_audit = None +
@@ -5104,29 +5104,32 @@ fn chainsaw_r1_review_remediation_unverified_and_excised_tag_disulfide_a280() {
     let full_seq = format!("{tag_with_ss}{mature_cargo}");
     let full_res = parse_res(&full_seq);
     let mature_res = parse_res(mature_cargo);
-    let mut cp = evaluate_cleavage_and_mature_profile_with_options(
+    let bounds = resolve_cleavage_bounds_with_options(
         PolypeptideSlice::full_length(&full_res),
         ConstructCompartmentIntent::Secreted,
-        CleavageEvalOptions {
-            disulfide_redox: CleavageDisulfideRedoxPolicy::Proven3d {
-                expressed_pairs: 1,
-                mature_pairs: 1,
-            },
-            ..CleavageEvalOptions::default()
-        },
-    );
-    let span = cp.mature_span.expect("TEV cleavage produces mature_span");
-    assert_eq!(usize::from(span.start_1based()), tag_with_ss.len() + 1);
+        CleavageEvalOptions::default(),
+    )
+    .expect("TEV cleavage produces bounds");
+    assert_eq!(bounds.mature_start + 1, tag_with_ss.len() + 1);
     let pairs = [(11u16, 14u16)];
     let mature_pairs = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
         &pairs,
         1,
-        Some((span.start_1based(), span.end_1based())),
+        Some((
+            u16::try_from(bounds.mature_start + 1).expect("u16"),
+            u16::try_from(bounds.mature_end).expect("u16"),
+        )),
         4,
         2,
     );
     assert_eq!(mature_pairs, 0);
-    cp.reconcile_proven_3d_mature_a280(&mature_res, ConstructCompartmentIntent::Secreted, 0);
+    let cp = materialize_cleavage_profile_from_bounds(
+        PolypeptideSlice::full_length(&full_res),
+        ConstructCompartmentIntent::Secreted,
+        bounds,
+        0,
+        mature_pairs,
+    );
     let expected_reduced = AaComposition::from_residues(&mature_res).extinction_coeff_280_reduced();
     assert_eq!(cp.mature_a280_molar, expected_reduced);
     assert_eq!(cp.mature_a280_molar_reduced, None);

@@ -300,6 +300,8 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             domains: &doms_syn,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
+            detected_tags: &[],
+            target_core_span: None,
         },
         &mut out_sec,
     );
@@ -315,6 +317,8 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             domains: &doms_syn,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
+            detected_tags: &[],
+            target_core_span: None,
         },
         &mut out_cyto,
     );
@@ -337,6 +341,26 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
         source: ConstructDomainSource::PfamPdom,
     };
 
+    let run_furin = |seq: &[Residue],
+                     doms: &[ConstructDomainSpanDto],
+                     proj: &[crate::structural_model::ProjectedDomain3d],
+                     cols: Option<&[Option<CentroidCol0>]>| {
+        let mut out = Vec::new();
+        append_secreted_synthetic_linker_furin_motifs(
+            &SecretedFurinScanCtx {
+                expressed_residues: seq,
+                intent: ConstructCompartmentIntent::Secreted,
+                domains: doms,
+                projected_domains_3d: proj,
+                stage2_aligned_query_cols: cols,
+                detected_tags: &[],
+                target_core_span: None,
+            },
+            &mut out,
+        );
+        out
+    };
+
     // 2. Positive (Gate 2): Distinct canonical UniProt accessions on flanking 3D templates with
     //    non-synthetic 8-aa junction (`AARRKRAA`) and NO single native cluster spanning both.
     let seq_chim = parse(&format!("{}AARRKRAA{}", "A".repeat(40), "V".repeat(40)));
@@ -345,17 +369,7 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
         make_test_projected_domain_3d(0, 40, Some("P01588")),
         make_test_projected_domain_3d(48, 88, Some("P61626")),
     ];
-    let mut out_chim = Vec::new();
-    append_secreted_synthetic_linker_furin_motifs(
-        &SecretedFurinScanCtx {
-            expressed_residues: &seq_chim,
-            intent: ConstructCompartmentIntent::Secreted,
-            domains: &doms_chim,
-            projected_domains_3d: &proj_diff,
-            stage2_aligned_query_cols: None,
-        },
-        &mut out_chim,
-    );
+    let out_chim = run_furin(&seq_chim, &doms_chim, &proj_diff, None);
     assert_eq!(out_chim.len(), 1, "Cross-gene chimeric junction must fire");
 
     // 3. Negative (Single-native-cluster guard): Same cross-species ortholog 3D templates covered
@@ -363,17 +377,7 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
     let full_cols: Vec<Option<CentroidCol0>> = (0..seq_chim.len())
         .map(|i| CentroidCol0::new(u16::try_from(i).expect("u16")))
         .collect();
-    let mut out_native_orth = Vec::new();
-    append_secreted_synthetic_linker_furin_motifs(
-        &SecretedFurinScanCtx {
-            expressed_residues: &seq_chim,
-            intent: ConstructCompartmentIntent::Secreted,
-            domains: &doms_chim,
-            projected_domains_3d: &proj_diff,
-            stage2_aligned_query_cols: Some(&full_cols),
-        },
-        &mut out_native_orth,
-    );
+    let out_native_orth = run_furin(&seq_chim, &doms_chim, &proj_diff, Some(&full_cols));
     assert!(
         out_native_orth.is_empty(),
         "Single full-length native cluster covering both domains must NOT trigger chimeric Gate 2"
@@ -397,17 +401,7 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
     let mut fused_cols: Vec<Option<CentroidCol0>> = vec![None; fusion_offset0];
     fused_cols
         .extend((0..seq_chim.len()).map(|i| CentroidCol0::new(u16::try_from(i).expect("u16"))));
-    let mut out_fused_native = Vec::new();
-    append_secreted_synthetic_linker_furin_motifs(
-        &SecretedFurinScanCtx {
-            expressed_residues: &seq_fused,
-            intent: ConstructCompartmentIntent::Secreted,
-            domains: &doms_fused,
-            projected_domains_3d: &proj_fused,
-            stage2_aligned_query_cols: Some(&fused_cols),
-        },
-        &mut out_fused_native,
-    );
+    let out_fused_native = run_furin(&seq_fused, &doms_fused, &proj_fused, Some(&fused_cols));
     assert!(
         out_fused_native.is_empty(),
         "N-terminally fusion-tagged native multi-domain protein with expressed-frame None-padded cols must NOT trigger chimeric Furin"
@@ -418,17 +412,7 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
         make_test_projected_domain_3d(0, 40, Some("P01588")),
         make_test_projected_domain_3d(48, 88, Some("P01588")),
     ];
-    let mut out_same_gene = Vec::new();
-    append_secreted_synthetic_linker_furin_motifs(
-        &SecretedFurinScanCtx {
-            expressed_residues: &seq_chim,
-            intent: ConstructCompartmentIntent::Secreted,
-            domains: &doms_chim,
-            projected_domains_3d: &proj_same,
-            stage2_aligned_query_cols: None,
-        },
-        &mut out_same_gene,
-    );
+    let out_same_gene = run_furin(&seq_chim, &doms_chim, &proj_same, None);
     assert!(
         out_same_gene.is_empty(),
         "Same-gene composite 3D templates must abstain"
@@ -466,6 +450,8 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             domains: &doms_nat,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
+            detected_tags: &[],
+            target_core_span: None,
         },
         &mut out_nat,
     );
@@ -490,8 +476,117 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             domains: &doms_wide,
             projected_domains_3d: &[],
             stage2_aligned_query_cols: None,
+            detected_tags: &[],
+            target_core_span: None,
         },
         &mut out_wide,
     );
     assert!(out_wide.is_empty(), "> 60 aa gap must abstain");
+}
+
+#[test]
+fn wave1_secreted_cterm_tag_linker_furin_positive_negative_and_dedup() {
+    use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
+    use pvault_core::biophysics::{DetectedTerminalTagDto, TagTerminus, TerminalTagKind};
+
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let mk_dom = |s1: u16, e1: u16| ConstructDomainSpanDto {
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        label: "CARGO".to_owned(),
+        source: ConstructDomainSource::PfamPdom,
+    };
+    let mk_ctag = |kind: TerminalTagKind, s1: u16, e1: u16| DetectedTerminalTagDto {
+        kind,
+        terminus: TagTerminus::CTerm,
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("ctag span"),
+    };
+    let cargo = "A".repeat(100);
+    let run_ctag = |seq: &[Residue],
+                    intent: ConstructCompartmentIntent,
+                    doms: &[ConstructDomainSpanDto],
+                    tag: DetectedTerminalTagDto,
+                    core_end1: u16| {
+        let mut out = Vec::new();
+        append_secreted_synthetic_linker_furin_motifs(
+            &SecretedFurinScanCtx {
+                expressed_residues: seq,
+                intent,
+                domains: doms,
+                projected_domains_3d: &[],
+                stage2_aligned_query_cols: None,
+                detected_tags: &[tag],
+                target_core_span: ConstructSpan1::from_raw_1based(1, core_end1),
+            },
+            &mut out,
+        );
+        out
+    };
+
+    // 1. Positive: cargo(1..=100)-GGGGS(101..=105)-RKKR(106..=109)-GGGGS(110..=114)-His6(115..=120)
+    let seq_gs_his = parse(&format!("{cargo}GGGGSRKKRGGGGSHHHHHH"));
+    let out_gs_his = run_ctag(
+        &seq_gs_his,
+        ConstructCompartmentIntent::Secreted,
+        &[mk_dom(1, 100)],
+        mk_ctag(TerminalTagKind::HisTag, 115, 120),
+        114,
+    );
+    assert_eq!(out_gs_his.len(), 1, "cargo-GGGGS-RKKR-GGGGS-His6 must fire");
+    assert_eq!(
+        out_gs_his[0].span,
+        ConstructSpan1::from_raw_1based(106, 109)
+    );
+
+    // 2. Positive: direct cargo(1..=100)-RKKR(101..=104)-AviTag(105..=119) with ZERO GS spacer
+    let seq_avi = parse(&format!("{cargo}RKKRGLNDIFEAQKIEWHE"));
+    let out_avi = run_ctag(
+        &seq_avi,
+        ConstructCompartmentIntent::Secreted,
+        &[mk_dom(1, 100)],
+        mk_ctag(TerminalTagKind::AviTag, 105, 119),
+        104,
+    );
+    assert_eq!(out_avi.len(), 1, "cargo-RKKR-AviTag must fire");
+    assert_eq!(out_avi[0].span, ConstructSpan1::from_raw_1based(101, 104));
+
+    // 3. Negative: P1' Proline (`RKKRP`) rejected by Duckert {P} rule
+    let seq_pro = parse(&format!("{cargo}RKKRPGLNDIFEAQKIEWHE"));
+    let out_pro = run_ctag(
+        &seq_pro,
+        ConstructCompartmentIntent::Secreted,
+        &[mk_dom(1, 100)],
+        mk_ctag(TerminalTagKind::AviTag, 106, 120),
+        105,
+    );
+    assert!(out_pro.is_empty(), "RKKRP (P1' Pro) must abstain");
+
+    // 4. Negative: Cytosolic intent abstains
+    let out_cyto = run_ctag(
+        &seq_avi,
+        ConstructCompartmentIntent::Cytosolic,
+        &[mk_dom(1, 100)],
+        mk_ctag(TerminalTagKind::AviTag, 105, 119),
+        104,
+    );
+    assert!(out_cyto.is_empty(), "Cytosolic intent must abstain");
+
+    // 5. Deduplication: folded C-term fusion (e.g., cargo-GGGGS-RKKR-GGGGS-MBP where both
+    //    inter-domain AND C-term tag scan cover 106..=109) emits ONCE!
+    let seq_mbp = parse(&format!("{cargo}GGGGSRKKRGGGGS{}", "V".repeat(50)));
+    let out_dedup = run_ctag(
+        &seq_mbp,
+        ConstructCompartmentIntent::Secreted,
+        &[mk_dom(1, 100), mk_dom(115, 164)],
+        mk_ctag(TerminalTagKind::Mbp, 115, 164),
+        114,
+    );
+    assert_eq!(
+        out_dedup.len(),
+        1,
+        "Folded C-term fusion hit must be deduplicated by ConstructSpan1"
+    );
 }

@@ -602,8 +602,8 @@ impl HomologSortOrder {
 
 /// Unified wet-lab 3D construct rescue advisor report (`E16` PROSS/SolubleMPNN
 /// surface solubilization and `E18` `SERp` crystallization patch advisor).
-/// Canonical N-Degron & `MAP` auditing lives on `CleavageMatureProfileDto::mature_n_degron`
-/// (and top-level `ClusterEpistasisSuiteResponse::n_degron_audit` for cluster epistasis).
+/// Canonical N-Degron & `MAP` auditing lives on top-level
+/// `ClusterEpistasisSuiteResponse::n_degron_audit` for cluster epistasis.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConstructRescueReportDto {

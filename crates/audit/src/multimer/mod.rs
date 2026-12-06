@@ -13,7 +13,7 @@ pub(crate) use complex_novelty::{
 #[cfg(test)]
 pub(crate) use pairing_and_cofactors::classify_chain_conflict_compartment_from_summary;
 pub(crate) use pairing_and_cofactors::{
-    ChainConflictCompartment, classify_chain_conflict_compartment, count_oxidizing_3d_disulfides,
+    ChainConflictCompartment, classify_chain_conflict_compartment,
 };
 #[cfg(test)]
 pub(crate) use templates::{ClassPdbRepRank, has_all_class_distinct_rank0_stem};

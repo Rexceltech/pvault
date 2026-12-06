@@ -9,7 +9,7 @@ use super::holo_propagate::{
 };
 use super::motifs::matches_class1_oxidoreductase_cxxxxc_hexapeptide;
 use crate::dto::{
-    AuditCleavageProfileDto, ChainSurfaceAuditDto, CladeVerificationState, CofactorAnnotationDto,
+    ChainSurfaceAuditDto, CladeVerificationState, CleavageMatureProfileDto, CofactorAnnotationDto,
 };
 use crate::linkers_orthologs::ChainVaultAnnotations;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
@@ -1137,28 +1137,121 @@ fn resolve_pair_disulfide_redox_context(
     }
 }
 
-impl SurfaceCysEval {
+/// Single-authority per-chain disulfide redox and counting state (`INV-W1-REDOX-SSOT-1`).
+///
+/// Computed once in Stage-4A immediately after cleavage bounds finalize `mature_span`, then
+/// shared identically across `cleavage_profile.mature_*`, `exact_mass`, `ChainEvaluatedSummary`,
+/// and `SurfaceCysEval` (with cofactor-conditioned catalytic `CxxC`/`CxxxxC` classification
+/// projected in Stage-4B via [`Self::classify_structural_pairs`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedDisulfideState {
+    pub(crate) has_3d_surface: bool,
+    pub(crate) disulfide_pairs_total_count: u16,
+    pub(crate) unshown_overflow: u16,
+    /// Authoritative intra-chain disulfide bond count active in `mature_span` (`0` whenever
+    /// `!has_3d_surface` OR `intent == Cytosolic`).
+    pub(crate) active_mature_disulfide_bonds: u16,
+    /// Inter-chain disulfide cysteine count active under the target compartment's redox state
+    /// (`0` whenever `!has_3d_surface` OR `intent == Cytosolic`).
+    pub(crate) active_interchain_disulfide_cys_count: u16,
+    /// Raw 3D inter-chain disulfide cysteine count for structural/compartment diagnostics.
+    pub(crate) raw_interchain_disulfide_cys_count: u16,
+    /// Overflow-preserving `Some(non_cxxc_pairs + interchain_cys)` for compartment conflict
+    /// classification (`None` when `!has_3d_surface`).
+    pub(crate) oxidizing_3d_disulfides: Option<u16>,
+}
+
+impl ResolvedDisulfideState {
+    /// Computes overflow-preserving `Some(non_cxxc_pairs + interchain_cys)` from a 3D surface
+    /// audit (`None` when absent), serving as the single canonical counter shared by
+    /// [`Self::from_surface_and_span`] and wire-level compartment conflict adapters.
     #[must_use]
-    pub(crate) fn from_surface_audit_with_context(
-        surf: Option<&ChainSurfaceAuditDto>,
-        ctx: &SurfaceCysEvalContext<'_>,
+    pub(crate) fn oxidizing_3d_disulfides_from_surface(
+        surface_audit: Option<&ChainSurfaceAuditDto>,
+    ) -> Option<u16> {
+        let surf = surface_audit?;
+        let shown_len_u16 = u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX);
+        let total = surf.disulfide_pairs_total_count.max(shown_len_u16);
+        let unshown_overflow = total.saturating_sub(shown_len_u16);
+        let non_cxxc_shown = surf
+            .disulfide_pairs
+            .iter()
+            .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
+            .count();
+        let non_cxxc_total = u16::try_from(non_cxxc_shown)
+            .unwrap_or(u16::MAX)
+            .saturating_add(unshown_overflow);
+        Some(non_cxxc_total.saturating_add(surf.interchain_disulfide_cysteines_count))
+    }
+
+    /// Resolves the single authoritative per-chain disulfide state from finalized cleavage bounds
+    /// and optional 3D `surface_audit` (`INV-W1-REDOX-SSOT-1`).
+    #[must_use]
+    pub(crate) fn from_surface_and_span(
+        intent: ConstructCompartmentIntent,
+        surface_audit: Option<&ChainSurfaceAuditDto>,
+        active_mature_span: Option<ConstructSpan1>,
+        expressed_cys_count: u16,
+        active_cys_count: u16,
     ) -> Self {
-        let Some(s) = surf else {
-            return Self::Skipped;
+        let Some(surf) = surface_audit else {
+            return Self::default();
         };
-        let exposed_free_cys_total_count = s
-            .exposed_free_cysteines_total_count
-            .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
-        let pairs_len_u16 = u16::try_from(s.disulfide_pairs.len()).unwrap_or(u16::MAX);
-        let disulfide_pairs_total_count = s.disulfide_pairs_total_count.max(pairs_len_u16);
-        let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
-        let has_nad = has_nad_cofactor(ctx.cofactors);
+        let shown_len_u16 = u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX);
+        let disulfide_pairs_total_count = surf.disulfide_pairs_total_count.max(shown_len_u16);
+        let unshown_overflow = disulfide_pairs_total_count.saturating_sub(shown_len_u16);
+        let raw_interchain_disulfide_cys_count = surf.interchain_disulfide_cysteines_count;
+        let (active_mature_disulfide_bonds, active_interchain_disulfide_cys_count) =
+            if intent == ConstructCompartmentIntent::Cytosolic {
+                (0, 0)
+            } else {
+                let mut pairs_buf = [(0u16, 0u16); pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES];
+                let pairs_len = surf.disulfide_pairs.len().min(pairs_buf.len());
+                for (dst, p) in pairs_buf[..pairs_len]
+                    .iter_mut()
+                    .zip(surf.disulfide_pairs.iter())
+                {
+                    *dst = (p.res_i_1based.get(), p.res_j_1based.get());
+                }
+                let span_tuple = active_mature_span.map(|s| (s.start_1based(), s.end_1based()));
+                let reconciled = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
+                    &pairs_buf[..pairs_len],
+                    disulfide_pairs_total_count,
+                    span_tuple,
+                    expressed_cys_count,
+                    active_cys_count,
+                );
+                (reconciled, raw_interchain_disulfide_cys_count)
+            };
+        let oxidizing_3d_disulfides = Self::oxidizing_3d_disulfides_from_surface(Some(surf));
+        Self {
+            has_3d_surface: true,
+            disulfide_pairs_total_count,
+            unshown_overflow,
+            active_mature_disulfide_bonds,
+            active_interchain_disulfide_cys_count,
+            raw_interchain_disulfide_cys_count,
+            oxidizing_3d_disulfides,
+        }
+    }
+
+    /// Projects cofactor-conditioned catalytic `CxxC` / flavoprotein `CxxxxC` filtering onto
+    /// shown 3D disulfide pairs while preserving `self.unshown_overflow` (`> 16` pairs).
+    #[must_use]
+    pub(crate) fn classify_structural_pairs(
+        self,
+        surf: &ChainSurfaceAuditDto,
+        cofactors: &[CofactorAnnotationDto],
+        expressed_residues: &[Residue],
+    ) -> (u16, Vec<pvault_3d::DisulfideCysPairDto>) {
+        let has_flavin = has_flavin_prosthetic_cofactor(cofactors);
+        let has_nad = has_nad_cofactor(cofactors);
         let mut structural_disulfide_pairs = Vec::new();
-        for pair in &s.disulfide_pairs {
+        for pair in &surf.disulfide_pairs {
             let redox_ctx = resolve_pair_disulfide_redox_context(
                 has_flavin,
                 has_nad,
-                ctx.expressed_residues,
+                expressed_residues,
                 pair.res_i_1based.get(),
                 pair.res_j_1based.get(),
             );
@@ -1174,9 +1267,28 @@ impl SurfaceCysEval {
             }
         }
         let structural_in_vec = u16::try_from(structural_disulfide_pairs.len()).unwrap_or(u16::MAX);
-        let unshown_overflow = disulfide_pairs_total_count.saturating_sub(pairs_len_u16);
-        let structural_disulfide_pairs_count = structural_in_vec.saturating_add(unshown_overflow);
-        let interchain_disulfide_cys_count = s.interchain_disulfide_cysteines_count;
+        let structural_disulfide_pairs_count =
+            structural_in_vec.saturating_add(self.unshown_overflow);
+        (structural_disulfide_pairs_count, structural_disulfide_pairs)
+    }
+}
+
+impl SurfaceCysEval {
+    #[must_use]
+    pub(crate) fn from_resolved_disulfide_state(
+        surf: Option<&ChainSurfaceAuditDto>,
+        disulfide_state: ResolvedDisulfideState,
+        ctx: &SurfaceCysEvalContext<'_>,
+    ) -> Self {
+        let Some(s) = surf else {
+            return Self::Skipped;
+        };
+        let exposed_free_cys_total_count = s
+            .exposed_free_cysteines_total_count
+            .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
+        let (structural_disulfide_pairs_count, structural_disulfide_pairs) =
+            disulfide_state.classify_structural_pairs(s, ctx.cofactors, ctx.expressed_residues);
+        let interchain_disulfide_cys_count = disulfide_state.raw_interchain_disulfide_cys_count;
         let has_fes = ctx
             .cofactors
             .iter()
@@ -1189,7 +1301,7 @@ impl SurfaceCysEval {
         Self::Audited {
             exposed_free_cys_total_count,
             unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
-            disulfide_pairs_total_count,
+            disulfide_pairs_total_count: disulfide_state.disulfide_pairs_total_count,
             structural_disulfide_pairs_count,
             structural_disulfide_pairs,
             interchain_disulfide_cys_count,
@@ -1198,6 +1310,29 @@ impl SurfaceCysEval {
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_surface_audit_with_context(
+        surf: Option<&ChainSurfaceAuditDto>,
+        ctx: &SurfaceCysEvalContext<'_>,
+    ) -> Self {
+        let expressed_cys = u16::try_from(
+            ctx.expressed_residues
+                .iter()
+                .filter(|&&r| r == Residue::C)
+                .count(),
+        )
+        .unwrap_or(u16::MAX);
+        let state = ResolvedDisulfideState::from_surface_and_span(
+            ctx.intent,
+            surf,
+            None,
+            expressed_cys,
+            expressed_cys,
+        );
+        Self::from_resolved_disulfide_state(surf, state, ctx)
     }
 }
 
@@ -1301,7 +1436,7 @@ impl TagCassetteOutcome {
     /// Derives [`Self`] deterministically from `profile`, filtering out
     /// [`TerminalTagKind::SignalPeptide`] and endogenous `"Signal peptidase I"` cleavage.
     #[must_use]
-    pub(crate) fn from_cleavage_profile(profile: &AuditCleavageProfileDto) -> Self {
+    pub(crate) fn from_cleavage_profile(profile: &CleavageMatureProfileDto) -> Self {
         let synthetic_tags: Vec<DetectedTerminalTagDto> = profile
             .detected_tags
             .iter()

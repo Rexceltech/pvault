@@ -1118,7 +1118,10 @@ fn append_chain_buffer_audit_text(
     );
 }
 
-fn append_cleavage_profile_text(out: &mut String, cp: &pvault_audit::AuditCleavageProfileDto) {
+fn append_cleavage_profile_text(
+    out: &mut String,
+    cp: &pvault_core::biophysics::CleavageMatureProfileDto,
+) {
     use std::fmt::Write as _;
 
     if cp.detected_tags.is_empty()
@@ -1314,10 +1317,7 @@ fn append_dms_window_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_audit::{
-        AuditCleavageProfileDto, AuditIssueCode, AuditIssueDto, AuditIssueSeverity,
-        ChainSurfaceAuditDto,
-    };
+    use pvault_audit::{AuditIssueCode, AuditIssueDto, AuditIssueSeverity, ChainSurfaceAuditDto};
     use pvault_core::biophysics::ConstructPreFlightStatus;
     use pvault_core::types::{ConstructSpan1, StructureSource};
 
@@ -1506,8 +1506,9 @@ mod tests {
         ch.gravy = Some(-0.2);
         ch.aliphatic_index = Some(80.0);
         ch.net_charge_ph74 = Some(-3.0);
-        ch.cleavage_profile = Some(AuditCleavageProfileDto::from(
-            evaluate_cleavage_and_mature_profile(empty_poly, ConstructCompartmentIntent::Cytosolic),
+        ch.cleavage_profile = Some(evaluate_cleavage_and_mature_profile(
+            empty_poly,
+            ConstructCompartmentIntent::Cytosolic,
         ));
         ch.buffer_audit = Some(evaluate_isoelectric_buffer_audit(&[]));
         ch.surface_audit = Some(ChainSurfaceAuditDto {

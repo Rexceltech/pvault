@@ -41,6 +41,10 @@ pub(crate) struct BatchValidationResult {
     pub(crate) invalid_entry_indices: Vec<usize>,
 }
 
+/// Minimum residue length (`25 aa`) for an unrecognized bare non-FASTA raw `parent=` sequence
+/// (strictly canonical 20-AA `ACDEFGHIKLMNPQRSTVWY` only; `INV-W1-BARE-PARENT-FAILCLOSED-3`).
+pub(crate) const MIN_BARE_RAW_PARENT_AA_LEN: usize = 25;
+
 pub(crate) fn validate_parent_chain_length(label: &str, len: usize) -> anyhow::Result<()> {
     if len < MIN_PROTEIN_AUDIT_PEPTIDE_LEN {
         anyhow::bail!(
@@ -101,6 +105,7 @@ pub(crate) fn parse_fasta_parent_chains(
                 },
                 label,
                 residues,
+                domain_slice_span: None,
             });
             seq_buf.clear();
         }
@@ -140,20 +145,27 @@ pub(crate) fn try_parse_raw_aa_parent_chains(
             "Multi-chain parent exceeds maximum chain ceiling ({MAX_AUDIT_CHAINS} chains)"
         )));
     }
-    let all_ascii_aa = segments.iter().all(|seg| {
+    // INV-W1-BARE-PARENT-FAILCLOSED-3: unrecognized non-FASTA bare `parent=` tokens are ONLY
+    // accepted as raw sequences when every segment is >= 25 aa AND strictly canonical 20-AA
+    // (`ACDEFGHIKLMNPQRSTVWY` only — zero O/U/B/Z/J/X, digits, or punctuation), failing closed
+    // on English words like "THIOREDOXIN" or "NOTANACCESSIONNAME".
+    let all_strict_canonical_20 = segments.iter().all(|seg| {
         let mut count = 0usize;
         for b in seg.bytes() {
             if b.is_ascii_whitespace() {
                 continue;
             }
-            if !b.is_ascii_alphabetic() || Residue::from_ascii(b).is_none() {
+            let Some(res) = Residue::from_ascii(b) else {
+                return false;
+            };
+            if !b.is_ascii_alphabetic() || res.as_u8() >= 20 {
                 return false;
             }
             count += 1;
         }
-        count > 0
+        count >= MIN_BARE_RAW_PARENT_AA_LEN
     });
-    if !all_ascii_aa {
+    if !all_strict_canonical_20 {
         return None;
     }
     let multi = segments.len() > 1;
@@ -174,6 +186,7 @@ pub(crate) fn try_parse_raw_aa_parent_chains(
             },
             label,
             residues,
+            domain_slice_span: None,
         });
     }
     Some(Ok(out))

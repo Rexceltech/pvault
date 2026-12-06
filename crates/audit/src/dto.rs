@@ -3,10 +3,8 @@
 
 use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 use pvault_core::biophysics::{
-    BlockedProteaseSiteDto, CleavageMatureProfileDto, CleavageMechanism,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructPreFlightStatus,
-    DetectedTerminalTagDto, EffectiveExpressionHost, ExpressionHost, ExpressionLeaderKind,
-    IsoelectricBufferAuditDto,
+    EffectiveExpressionHost, ExpressionHost, IsoelectricBufferAuditDto,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -270,6 +268,13 @@ pub struct ChainSurfaceAuditDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(max = 100)))]
     pub template_coverage_pct: Option<u8>,
+    /// Explicit modeled 3D template coverage percentage (`0..=100`) strictly intersected with the
+    /// stripped/mature cargo core (`target_core_span` / `mature_span`), populated only when the
+    /// construct carries terminal tags/leaders causing cargo coverage to differ from full-expressed
+    /// `template_coverage_pct` (`INV-W1-COVERAGE-FRAME-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(range(max = 100)))]
+    pub cargo_template_coverage_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projected_domains: Vec<ProjectedDomainTemplateDto>,
 }
@@ -416,128 +421,9 @@ impl CofactorAnnotationDto {
     }
 }
 
-/// Pre-/post-cleavage mature tag-stripping profile emitted on [`ChainViabilityDto::cleavage_profile`],
-/// structurally omitting retired audit N-degron fields (`mature_n_degron`, `n_degron_summary`)
-/// from wire JSON and generated `OpenAPI` / TypeScript / Python schemas while keeping
-/// `pvault-core::biophysics::CleavageMatureProfileDto` untouched for WASM/core.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(rename = "CleavageMatureProfileDto")
-)]
-pub struct AuditCleavageProfileDto {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detected_tags: Vec<DetectedTerminalTagDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub n_protease_site: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub c_protease_site: Option<String>,
-    #[serde(default, skip_serializing_if = "CleavageMechanism::is_none")]
-    pub n_cleavage_mechanism: CleavageMechanism,
-    #[serde(skip)]
-    #[cfg_attr(feature = "schema", schemars(skip))]
-    pub canonical_leader: Option<ExpressionLeaderKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bare_cassette_protease_site: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleavage_pos: Option<ConstructPos1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub c_cleavage_pos: Option<ConstructPos1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mature_span: Option<ConstructSpan1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_core_span: Option<ConstructSpan1>,
-    pub expressed_len: u16,
-    pub expressed_mw_da: f32,
-    pub expressed_pi: f32,
-    pub expressed_charge_ph74: f32,
-    pub expressed_a280_molar: u32,
-    pub mature_len: u16,
-    pub mature_mw_da: f32,
-    pub mature_pi: f32,
-    pub mature_charge_ph74: f32,
-    pub mature_a280_molar: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mature_a280_molar_reduced: Option<u32>,
-    pub neo_n_terminus: char,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub nt_pyroglutamate_risk: bool,
-}
-
-impl From<CleavageMatureProfileDto> for AuditCleavageProfileDto {
-    fn from(src: CleavageMatureProfileDto) -> Self {
-        Self {
-            detected_tags: src.detected_tags,
-            blocked_protease_sites: src.blocked_protease_sites,
-            n_protease_site: src.n_protease_site,
-            c_protease_site: src.c_protease_site,
-            n_cleavage_mechanism: src.n_cleavage_mechanism,
-            canonical_leader: src.canonical_leader,
-            bare_cassette_protease_site: src.bare_cassette_protease_site,
-            cleavage_pos: src.cleavage_pos,
-            c_cleavage_pos: src.c_cleavage_pos,
-            mature_span: src.mature_span,
-            target_core_span: src.target_core_span,
-            expressed_len: src.expressed_len,
-            expressed_mw_da: src.expressed_mw_da,
-            expressed_pi: src.expressed_pi,
-            expressed_charge_ph74: src.expressed_charge_ph74,
-            expressed_a280_molar: src.expressed_a280_molar,
-            mature_len: src.mature_len,
-            mature_mw_da: src.mature_mw_da,
-            mature_pi: src.mature_pi,
-            mature_charge_ph74: src.mature_charge_ph74,
-            mature_a280_molar: src.mature_a280_molar,
-            mature_a280_molar_reduced: src.mature_a280_molar_reduced,
-            neo_n_terminus: src.neo_n_terminus,
-            nt_pyroglutamate_risk: src.nt_pyroglutamate_risk,
-        }
-    }
-}
-
-impl AuditCleavageProfileDto {
-    #[inline]
-    #[must_use]
-    pub const fn has_any_protease_site(&self) -> bool {
-        self.n_protease_site.is_some() || self.c_protease_site.is_some()
-    }
-
-    #[must_use]
-    pub fn display_protease_sites(&self) -> Option<String> {
-        let n = self
-            .n_protease_site
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let c = self
-            .c_protease_site
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match (n, c) {
-            (Some(n_lbl), Some(c_lbl)) => Some(format!("{n_lbl} + C-term {c_lbl}")),
-            (Some(n_lbl), None) => Some(n_lbl.to_owned()),
-            (None, Some(c_lbl)) => Some(format!("C-term {c_lbl}")),
-            (None, None) => None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn is_untagged_and_stable(&self) -> bool {
-        self.detected_tags.is_empty()
-            && self.blocked_protease_sites.is_empty()
-            && self.n_protease_site.is_none()
-            && self.c_protease_site.is_none()
-            && self.bare_cassette_protease_site.is_none()
-            && self.cleavage_pos.is_none()
-            && self.c_cleavage_pos.is_none()
-            && !self.nt_pyroglutamate_risk
-    }
-}
+/// Pre-/post-cleavage mature tag-stripping profile emitted on [`ChainViabilityDto::cleavage_profile`]
+/// (`pvault-core` single source of truth; retired N-degron fields are structurally absent).
+pub use pvault_core::biophysics::CleavageMatureProfileDto;
 
 /// Summary-invariant Stage 2 homology verification state (`INV-TRUST-UNVERIFIED-5`).
 ///
@@ -730,7 +616,7 @@ pub struct ChainViabilityDto {
     /// short-circuit rejected chains (`P1-9`), homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`), or
     /// clean untagged chains in `Standard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleavage_profile: Option<AuditCleavageProfileDto>,
+    pub cleavage_profile: Option<CleavageMatureProfileDto>,
     /// Exact `f64` neutral monoisotopic/average mass, Hill formula, and LC-MS state deltas (`RM-136`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_mass: Option<pvault_core::biophysics::ConstructExactMassProfileDto>,
@@ -1444,6 +1330,10 @@ pub(crate) struct ResolvedParentChain {
     pub(crate) label: String,
     pub(crate) residues: Vec<Residue>,
     pub(crate) source: ResolvedParentSource,
+    /// When a vault parent resolved to a domain-sliced `/start-end` entry without a canonical
+    /// `.p3d` full-length upgrade, records the vault slice coordinates so Stage 4 emits
+    /// `PARENT_DOMAIN_SLICE_OFFSET` (immune to `replace_with_seeded_chains`).
+    pub(crate) domain_slice_span: Option<pvault_core::types::CanonicalSpan1>,
 }
 
 impl ResolvedParentChain {

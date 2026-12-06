@@ -255,6 +255,138 @@ pub fn extract_canonical_uniprot_stem(raw: &str) -> Option<&str> {
     strip_afdb_tile_suffix(no_ver)
 }
 
+/// Zero-allocation stack-resident canonical uppercase 6- or 10-character `UniProtKB` base
+/// accession (isoform `-\d+` stripped, ASCII-uppercased; `12 B`, `Copy`).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanonicalBaseAc {
+    buf: [u8; 10],
+    len: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<CanonicalBaseAc>() <= 12);
+
+impl CanonicalBaseAc {
+    /// Returns the normalized uppercase canonical `UniProtKB` base accession string slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        let slice = &self.buf[..usize::from(self.len)];
+        core::str::from_utf8(slice).unwrap_or("")
+    }
+}
+
+impl core::fmt::Debug for CanonicalBaseAc {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("CanonicalBaseAc")
+            .field(&self.as_str())
+            .finish()
+    }
+}
+
+impl core::fmt::Display for CanonicalBaseAc {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[inline]
+fn try_build_canonical_base_ac(candidate: &str) -> Option<CanonicalBaseAc> {
+    let bytes = candidate.as_bytes();
+    if bytes.len() != 6 && bytes.len() != 10 {
+        return None;
+    }
+    let mut buf = [0u8; 10];
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        if !src.is_ascii() {
+            return None;
+        }
+        *dst = src.to_ascii_uppercase();
+    }
+    let upper = core::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    if !is_canonical_uniprot_accession(upper) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Validated bytes.len() is 6 or 10 <= u8::MAX"
+    )]
+    Some(CanonicalBaseAc {
+        buf,
+        len: bytes.len() as u8,
+    })
+}
+
+#[inline]
+fn strip_uniprot_isoform_or_tile_suffix(tok: &str) -> &str {
+    if let Some((base, suffix)) = tok.split_once('-')
+        && !base.is_empty()
+        && !suffix.is_empty()
+    {
+        let sb = suffix.as_bytes();
+        let is_isoform = sb.iter().all(u8::is_ascii_digit);
+        let is_af_tile =
+            sb.len() >= 2 && matches!(sb[0], b'F' | b'f') && sb[1..].iter().all(u8::is_ascii_digit);
+        if is_isoform || is_af_tile {
+            return base;
+        }
+    }
+    tok
+}
+
+/// Extracts a case-normalized, isoform-stripped (`-\d+`) canonical 6- or 10-character `UniProtKB`
+/// base accession from `raw` with zero heap allocations (`INV-W1-NO-CHIMERA-ALIAS-2`).
+///
+/// Handles `UniRef{30,50,90,100}_`, `AF-<AC>-F<N>[-model_v<V>]`, `sp|`/`tr|` (case-insensitive),
+/// `/start-end`, `.version`, `_<SPECIES>`, `-F<N>` tile suffixes, `-\d+` isoform suffixes (e.g.,
+/// `"P00918-2"` -> `"P00918"`), and lowercase inputs (`"p0aa25"` -> `"P0AA25"`). Returns `None`
+/// for `UniParc` (`UPI...`), PDB chain IDs, Pfam IDs, or `UniProt` entry mnemonics (`"CAH2_HUMAN"`).
+#[must_use]
+pub fn extract_canonical_uniprot_base_ac_norm(raw: &str) -> Option<CanonicalBaseAc> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return None;
+    }
+    let cleaned = if trimmed.len() > 7
+        && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"uniref")
+        && let Some(idx) = trimmed.find('_')
+    {
+        &trimmed[idx + 1..]
+    } else {
+        trimmed
+    };
+    let without_range = cleaned.split('/').next().unwrap_or(cleaned);
+    if without_range.len() > 3 && without_range.as_bytes()[..3].eq_ignore_ascii_case(b"af-") {
+        let rest = &without_range[3..];
+        let af_ac = rest.split('-').next().unwrap_or(rest);
+        if let Some(ac) = try_build_canonical_base_ac(af_ac) {
+            return Some(ac);
+        }
+    }
+    let core_tok = if without_range.len() > 3
+        && (without_range.as_bytes()[..3].eq_ignore_ascii_case(b"sp|")
+            || without_range.as_bytes()[..3].eq_ignore_ascii_case(b"tr|"))
+    {
+        let rest = &without_range[3..];
+        rest.split('|').next().unwrap_or(rest)
+    } else {
+        without_range
+    };
+    let no_ver = core_tok.split('.').next().unwrap_or(core_tok);
+    let no_iso = strip_uniprot_isoform_or_tile_suffix(no_ver);
+    if let Some(ac) = try_build_canonical_base_ac(no_iso) {
+        return Some(ac);
+    }
+    if let Some((prefix, species)) = no_ver.split_once('_')
+        && !species.is_empty()
+    {
+        let pfx_no_iso = strip_uniprot_isoform_or_tile_suffix(prefix);
+        if let Some(ac) = try_build_canonical_base_ac(pfx_no_iso) {
+            return Some(ac);
+        }
+    }
+    None
+}
+
 /// Normalizes an accession probe string by stripping trailing `/range` coordinates and `AF-` /
 /// `sp|` / `tr|` wrapper prefixes while preserving non-UniProt stems (such as PDB chain IDs).
 #[inline]
@@ -653,5 +785,25 @@ mod tests {
         assert_eq!(strip_uniref_prefix("UniRef30_P00533"), "P00533");
         assert_eq!(strip_uniref_prefix("UniRef100_P00533"), "P00533");
         assert_eq!(strip_uniref_prefix("P00533"), "P00533");
+    }
+
+    #[test]
+    fn canonical_uniprot_base_ac_norm_handles_lowercase_and_isoforms() {
+        let norm =
+            |s: &str| extract_canonical_uniprot_base_ac_norm(s).map(|ac| ac.as_str().to_owned());
+        assert_eq!(norm("p0aa25").as_deref(), Some("P0AA25"));
+        assert_eq!(norm("P00918-2").as_deref(), Some("P00918"));
+        assert_eq!(
+            norm("sp|p00918-2|CAH2_HUMAN/11-259").as_deref(),
+            Some("P00918")
+        );
+        assert_eq!(norm("uniref100_p0aa25-1").as_deref(), Some("P0AA25"));
+        assert_eq!(norm("af-p04637-f1-model_v4").as_deref(), Some("P04637"));
+        assert_eq!(norm("a0a0b4j1x5-3").as_deref(), Some("A0A0B4J1X5"));
+        assert_eq!(norm("P0AA25_ECOLI/1-109").as_deref(), Some("P0AA25"));
+        assert_eq!(norm("CAH2_HUMAN"), None);
+        assert_eq!(norm("6LUR_D"), None);
+        assert_eq!(norm("PF00069"), None);
+        assert_eq!(norm("UniRef100_UPI0001234567"), None);
     }
 }

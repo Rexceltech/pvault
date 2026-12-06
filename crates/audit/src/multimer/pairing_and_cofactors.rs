@@ -471,22 +471,6 @@ fn classify_conflict_compartment_core(
     }
 }
 
-/// Computes `Some(non_cxxc_disulfides + interchain_disulfides)` from a 3D surface audit (`None`
-/// when no 3D surface audit was resolved).
-#[must_use]
-pub(crate) fn count_oxidizing_3d_disulfides(
-    surface_audit: Option<&crate::dto::ChainSurfaceAuditDto>,
-) -> Option<u16> {
-    let surf = surface_audit?;
-    let non_cxxc = surf
-        .disulfide_pairs
-        .iter()
-        .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
-        .count();
-    let non_cxxc_u16 = u16::try_from(non_cxxc).unwrap_or(u16::MAX);
-    Some(non_cxxc_u16.saturating_add(surf.interchain_disulfide_cysteines_count))
-}
-
 /// Classifies a Stage 3 [`crate::ChainEvaluatedSummary`] into a pure conflict macro-compartment
 /// with zero wire-DTO readback (`INV-W4-3`).
 #[must_use]
@@ -507,7 +491,8 @@ pub(crate) fn classify_chain_conflict_compartment_from_summary(
     )
 }
 
-/// Wire-level adapter for `coherence.rs` Rule 2 delegating to the single shared pure classifier.
+/// Wire-level adapter for `coherence.rs` Rule 2 delegating to the single shared pure classifier
+/// and overflow-preserving [`crate::chain_eval::outcomes::ResolvedDisulfideState`].
 #[must_use]
 pub(crate) fn classify_chain_conflict_compartment(
     chain: &ChainViabilityDto,
@@ -519,7 +504,9 @@ pub(crate) fn classify_chain_conflict_compartment(
         flags,
         chain.tm_helices > 0,
         chain.has_signal_peptide,
-        count_oxidizing_3d_disulfides(chain.surface_audit.as_ref()),
+        crate::chain_eval::outcomes::ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(
+            chain.surface_audit.as_ref(),
+        ),
     )
 }
 

@@ -106,7 +106,7 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
     ch.cys_count = bio.cys_count;
     ch.aliphatic_index = Some(bio.aliphatic_index);
     ch.net_charge_ph74 = Some(cleavage_profile.expressed_charge_ph74);
-    ch.cleavage_profile = Some(AuditCleavageProfileDto::from(cleavage_profile));
+    ch.cleavage_profile = Some(cleavage_profile);
     ch.buffer_audit = Some(buffer_audit);
     ch
 }
@@ -239,6 +239,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
         crate::chain_eval::DomainCompleteness::NotApplicable,
         None,
     );
+    let coord_map = crate::fasta_input::RawToExpressedCoordMap::identity(chain.seq_len);
     flatten_check_emissions(
         &emit_slice_diagnostics(&AuditedSlice {
             chain,
@@ -256,11 +257,14 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             liability_motifs,
             selenocysteine_positions: &[],
             pyrrolysine_positions: &[],
+            coord_map: &coord_map,
+            parent_domain_slice_span: None,
             bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
             clade_outcome: &clade_outcome,
             fitness_outcome: &fitness_outcome,
             surface_cys_eval: &surface_cys_eval,
             mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
+            primary_3d_atom_len: 0,
         })
         .into_emissions(),
         std::slice::from_ref(chain),
@@ -293,9 +297,10 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         primary_template_accession,
         has_truncated_globular_domain: false,
         compartment_hints: chain.compartment_hints.clone(),
-        oxidizing_3d_disulfides: crate::multimer::count_oxidizing_3d_disulfides(
-            chain.surface_audit.as_ref(),
-        ),
+        oxidizing_3d_disulfides:
+            crate::chain_eval::outcomes::ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(
+                chain.surface_audit.as_ref(),
+            ),
         cofactors: chain.cofactors.clone(),
         buffer_audit: chain.buffer_audit.unwrap_or_default(),
     }
@@ -918,6 +923,7 @@ pub(super) fn default_surface_audit() -> ChainSurfaceAuditDto {
         template_accession: None,
         template_source: None,
         template_coverage_pct: None,
+        cargo_template_coverage_pct: None,
         projected_domains: Vec::new(),
     }
 }
@@ -1218,6 +1224,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
         let biology = self
             .biology
             .unwrap_or_else(|| derive_test_biology_class(self.chain));
+        let coord_map = crate::fasta_input::RawToExpressedCoordMap::identity(self.chain.seq_len);
         emit_slice_diagnostics(&AuditedSlice {
             chain: self.chain,
             vault_depth: VaultDepthClass::classify_name(self.vault_name).unwrap_or_default(),
@@ -1234,11 +1241,14 @@ impl<'a> TestDiagFixtureSpec<'a> {
             liability_motifs: self.liability_motifs,
             selenocysteine_positions: self.selenocysteine_positions,
             pyrrolysine_positions: self.pyrrolysine_positions,
+            coord_map: &coord_map,
+            parent_domain_slice_span: None,
             bayesian_evidence: self.bayesian_evidence,
             clade_outcome: &clade,
             fitness_outcome: &fitness,
             surface_cys_eval: &surface_cys,
             mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
+            primary_3d_atom_len: 0,
         })
         .into_emissions()
     }
@@ -1432,6 +1442,7 @@ pub(crate) fn make_surface_audit(
         template_accession: None,
         template_source: None,
         template_coverage_pct: None,
+        cargo_template_coverage_pct: None,
         projected_domains: Vec::new(),
     }
 }
@@ -1442,7 +1453,7 @@ pub(crate) fn make_surface_audit(
 
 impl crate::dto::ChainViabilityDto {
     #[must_use]
-    pub(crate) fn cp(&self) -> &crate::dto::AuditCleavageProfileDto {
+    pub(crate) fn cp(&self) -> &crate::dto::CleavageMatureProfileDto {
         self.cleavage_profile
             .as_ref()
             .expect("cleavage_profile present on valid chain")

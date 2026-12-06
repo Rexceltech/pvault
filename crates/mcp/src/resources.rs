@@ -1749,8 +1749,8 @@ fn read_scientific_accuracy_guide() -> Value {
             "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
         },
         "interpretation_rules": {
-            "status_and_effect": "status: no_issues_found (0 err/warn + homology/3D verified) | unverified (0 err/warn, 0 homology/3D) | warning | error. Info never escalates status; SKIPPED means absent modality. effect_class: destabilizing_3d (3D MPNN<-1) vs evolutionarily_intolerant (MSA-only/functional) | nearly_neutral | beneficial.",
-            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D micro-environment pKa shifts, sequence-only NG/DG/Met-Trp degradation (opt-in @motifs only), or bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers)."
+            "status_and_effect": "status: no_issues_found (0 err/warn + homology/3D verified) | unverified (0 err/warn, 0 homology/3D) | warning | error. Info never escalates status; SKIPPED means absent modality. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers), or host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, and organelle compartment-hint prescriptions."
         }
     })
 }
@@ -2391,6 +2391,49 @@ mod tests {
             assert!(
                 err.to_string().contains("Unknown audit resource sub-path"),
                 "unexpected error for {retired}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_scientific_accuracy_guide_documents_all_effect_classes_and_retired_checks() {
+        let guide = read_scientific_accuracy_guide();
+        let serialized = serde_json::to_string(&guide).expect("serialize scientific guide");
+        assert!(
+            serialized.len() < MAX_MCP_CATALOG_RESOURCE_BYTES,
+            "pvault://guides/scientific-accuracy exceeded {} B ceiling: {} B",
+            MAX_MCP_CATALOG_RESOURCE_BYTES,
+            serialized.len()
+        );
+        let status_and_effect = guide["interpretation_rules"]["status_and_effect"]
+            .as_str()
+            .expect("status_and_effect");
+        for effect_class in [
+            "destabilizing_3d",
+            "evolutionarily_intolerant",
+            "discordant_msa_3d",
+            "unmodeled_3d",
+            "covalent_ptm_gap",
+            "nearly_neutral",
+            "beneficial",
+        ] {
+            assert!(
+                status_and_effect.contains(effect_class),
+                "scientific-accuracy guide must document effect_class '{effect_class}': {status_and_effect}"
+            );
+        }
+        let omitted = guide["interpretation_rules"]["intentionally_omitted"]
+            .as_str()
+            .expect("intentionally_omitted");
+        for retired_note in [
+            "N-glyc",
+            "native SP",
+            "missing-SP-in-secreted",
+            "compartment-hint",
+        ] {
+            assert!(
+                omitted.contains(retired_note),
+                "scientific-accuracy guide intentionally_omitted must document '{retired_note}': {omitted}"
             );
         }
     }

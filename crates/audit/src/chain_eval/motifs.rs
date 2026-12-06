@@ -572,12 +572,12 @@ fn resolve_mature_post_sp_slice_bounds(
 #[must_use]
 pub(super) fn is_position_lumenal_extracellular(
     pos_1based: u16,
-    sorted_tm_spans: &[(u16, u16)],
+    sorted_tm_spans: &[ConstructSpan1],
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> bool {
     if sorted_tm_spans
         .iter()
-        .any(|&(tm_s, tm_e)| pos_1based >= tm_s && pos_1based <= tm_e)
+        .any(|sp| pos_1based >= sp.start_1based() && pos_1based <= sp.end_1based())
     {
         return false;
     }
@@ -588,7 +588,7 @@ pub(super) fn is_position_lumenal_extracellular(
     }
     let seg_idx = sorted_tm_spans
         .iter()
-        .filter(|&&(_, tm_e)| tm_e < pos_1based)
+        .filter(|sp| sp.end_1based() < pos_1based)
         .count();
     match raw_membrane_n_term_topology {
         MembraneNTermTopology::LumenalOrPeriplasmicOutside => seg_idx.is_multiple_of(2),
@@ -626,15 +626,17 @@ pub(crate) fn scan_mature_nglyc_sequon_spans(
     spans
 }
 
-/// Builds sorted 1-based `(start, end)` `TransmembraneHelix` intervals from `topology_spans`.
+/// Builds sorted 1-based `TransmembraneHelix` intervals from `topology_spans`.
 /// Shared across `chain_eval/motifs.rs`, `chain_eval/diagnostics_view.rs`, and `chain_eval/mod.rs`.
-pub(super) fn sorted_tm_spans_from_topology(topology_spans: &[TopologySpanDto]) -> Vec<(u16, u16)> {
-    let mut tm_spans: Vec<(u16, u16)> = topology_spans
+pub(super) fn sorted_tm_spans_from_topology(
+    topology_spans: &[TopologySpanDto],
+) -> Vec<ConstructSpan1> {
+    let mut tm_spans: Vec<ConstructSpan1> = topology_spans
         .iter()
         .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
+        .map(|sp| sp.span)
         .collect();
-    tm_spans.sort_unstable();
+    tm_spans.sort_unstable_by_key(|sp| (sp.start_1based(), sp.end_1based()));
     tm_spans
 }
 
@@ -647,12 +649,12 @@ pub(super) fn sorted_tm_spans_from_topology(topology_spans: &[TopologySpanDto]) 
 fn is_span_strictly_reducing_cytosolic(
     start_1based: u16,
     end_1based: u16,
-    sorted_tm_spans: &[(u16, u16)],
+    sorted_tm_spans: &[ConstructSpan1],
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> bool {
     if sorted_tm_spans
         .iter()
-        .any(|&(tm_s, tm_e)| start_1based <= tm_e && end_1based >= tm_s)
+        .any(|tm| start_1based <= tm.end_1based() && end_1based >= tm.start_1based())
     {
         return false;
     }
@@ -679,7 +681,6 @@ fn is_span_refuted_in_3d(
 fn append_curated_liability_motifs(
     ctx: &ContextualMotifContext<'_>,
     active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
-    nglyc_sequon_spans: &[ConstructSpan1],
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
     let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
@@ -687,6 +688,11 @@ fn append_curated_liability_motifs(
         && ctx.tm_helices == 0;
 
     for hit in pvault_core::prosite::scan_curated_construct_liability_motifs(ctx.construct_slice) {
+        // Authoritative N-glycosylation inventory lives exclusively on `nglyc_sequon_spans`
+        // (3-aa `N-X-[ST]` spans); never emit duplicate 4-aa `@n_glycosylation` strings.
+        if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::NLinkedGlycosylation {
+            continue;
+        }
         if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
             continue;
         }
@@ -702,14 +708,6 @@ fn append_curated_liability_motifs(
         for &sp in &hit.spans {
             if let Some(core) = ctx.target_core_bounds
                 && (sp.start_1based() < core.start_1based() || sp.end_1based() > core.end_1based())
-            {
-                continue;
-            }
-            if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::NLinkedGlycosylation
-                && ctx.intent != ConstructCompartmentIntent::Cytosolic
-                && !nglyc_sequon_spans
-                    .iter()
-                    .any(|s| s.start_1based() == sp.start_1based())
             {
                 continue;
             }
@@ -905,7 +903,7 @@ fn collect_fe_s_motif_spans(
 
 struct CatalogMotifCollectEnv<'a> {
     ctx: &'a ContextualMotifContext<'a>,
-    sorted_tm_spans: &'a [(u16, u16)],
+    sorted_tm_spans: &'a [ConstructSpan1],
     fe_s_motif_spans: &'a [ConstructSpan1],
     seg_low_complexity_cargo: bool,
 }
@@ -922,7 +920,7 @@ pub(crate) fn partition_chain_motifs(
     let sorted_tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
     let nglyc_sequon_spans =
         scan_mature_nglyc_sequon_spans(residues, ctx.sp_cleavage_pos, ctx.mature_span);
-    let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
+    let mut ploop_spans: Vec<ConstructSpan1> = Vec::new();
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =
         pvault_core::prosite::extract_curated_structural_metal_clusters(residues)
@@ -991,12 +989,7 @@ pub(crate) fn partition_chain_motifs(
         }
     }
 
-    append_curated_liability_motifs(
-        ctx,
-        &active_metal_spans,
-        &nglyc_sequon_spans,
-        &mut liability_motifs,
-    );
+    append_curated_liability_motifs(ctx, &active_metal_spans, &mut liability_motifs);
     append_sea_autoproteolysis_if_eligible(ctx, &ploop_spans, &mut liability_motifs);
     PartitionedChainMotifs {
         liability_motifs,
@@ -1008,15 +1001,13 @@ pub(crate) fn partition_chain_motifs(
 fn collect_matched_catalog_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     env: &CatalogMotifCollectEnv<'_>,
-    ploop_spans: &mut Vec<[u16; 2]>,
+    ploop_spans: &mut Vec<ConstructSpan1>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
     cofactors: &mut Vec<CofactorAnnotationDto>,
 ) {
     let ctx = env.ctx;
     if is_nucleotide_ploop_motif(m) {
-        for sp in &m.spans {
-            ploop_spans.push([sp.start_1based(), sp.end_1based()]);
-        }
+        ploop_spans.extend(m.spans.iter().copied());
     }
     if matches!(
         m.category,
@@ -1066,7 +1057,7 @@ fn collect_matched_catalog_motif(
 fn has_strictly_cytosolic_unrefuted_metal_span(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
-    sorted_tm_spans: &[(u16, u16)],
+    sorted_tm_spans: &[ConstructSpan1],
 ) -> bool {
     m.spans.iter().any(|sp| {
         !is_span_refuted_in_3d(
@@ -1247,7 +1238,7 @@ fn collect_cofactor_catalog_motif(
 
 fn append_sea_autoproteolysis_if_eligible(
     ctx: &ContextualMotifContext<'_>,
-    ploop_spans: &[[u16; 2]],
+    ploop_spans: &[ConstructSpan1],
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
     // INV-D1-COFACTOR-SEA-5: require pre-DOMAK `.pdom` Pfam `PF01390` (SEA domain) overlap in
@@ -1289,7 +1280,7 @@ fn append_sea_autoproteolysis_if_eligible(
         }
         let overlaps_ploop = ploop_spans
             .iter()
-            .any(|&[ps, pe]| ps <= end_1based && pe >= start_1based);
+            .any(|sp| sp.start_1based() <= end_1based && sp.end_1based() >= start_1based);
         let helical_cleavage_site = ctx.atoms0.is_some_and(|atoms| {
             let atom_idx_opt = if let Some(proj) = ctx.projection {
                 proj.construct_to_atom_usize(i + 1)
@@ -1384,6 +1375,11 @@ pub(super) struct SecretedFurinScanCtx<'a> {
     /// Expressed-frame Stage-2 alignment columns (already rebased by `rebase_stage2_and_stage3`
     /// with `0..offset0` `None`-padded for any leading N-terminal built-in fusion tag).
     pub(super) stage2_aligned_query_cols: Option<&'a [Option<pvault_core::types::CentroidCol0>]>,
+    /// Detected terminal affinity/fusion tags from `cleavage_profile.detected_tags` (gating
+    /// engineered C-terminal tag linker Furin detection).
+    pub(super) detected_tags: &'a [pvault_core::biophysics::DetectedTerminalTagDto],
+    /// Optional target-core span from `cleavage_profile.target_core_span`.
+    pub(super) target_core_span: Option<ConstructSpan1>,
 }
 
 fn find_first_secreted_furin_offset_in_gap(
@@ -1574,15 +1570,151 @@ fn has_distinct_gene_chimeric_junction(
     !left_acc.is_empty() && !right_acc.is_empty() && !left_acc.eq_ignore_ascii_case(&right_acc)
 }
 
-/// Scans bounded `4..=60 aa` inter-domain gaps under `ConstructCompartmentIntent::Secreted` for
-/// Duckert et al. (2004) Furin/PCSK cleavage sites (`R-x-[RK]-R-{P}`), strictly gated on synthetic
-/// engineered spacer motif OR cross-gene chimeric junction (`INV-7`, `INV-W2B-FURIN-RETIRE-1`).
+fn push_dedup_furin_linker_motif(
+    out: &mut Vec<StructuredLiabilityMotif>,
+    expressed_residues: &[Residue],
+    gap_s0: usize,
+    furin_rel: usize,
+    origin_label: &str,
+) {
+    let motif_s0 = gap_s0.saturating_add(furin_rel);
+    let motif_e0 = motif_s0.saturating_add(4);
+    let Some(span) = pvault_core::types::ConstructSpan0::from_half_open_usize(motif_s0, motif_e0)
+        .map(pvault_core::types::ConstructSpan0::to_span1)
+    else {
+        return;
+    };
+    if out.iter().any(|m| {
+        m.protease_kind == ProteaseLiabilityKind::SecretedSyntheticLinkerFurin
+            && m.span == Some(span)
+    }) {
+        return;
+    }
+    let motif_seq: String = expressed_residues[motif_s0..motif_e0]
+        .iter()
+        .map(|r| r.to_char())
+        .collect();
+    out.push(StructuredLiabilityMotif {
+        display: format!(
+            "@furin_linker ({motif_seq} in {origin_label} [{}..={}])",
+            span.start_1based(),
+            span.end_1based()
+        ),
+        span: Some(span),
+        protease_kind: ProteaseLiabilityKind::SecretedSyntheticLinkerFurin,
+    });
+}
+
+fn resolve_cterm_tag_linker_gap(
+    ctx: &SecretedFurinScanCtx<'_>,
+    merged_domains: &[ConstructSpan1],
+    ctag_start1: u16,
+) -> Option<(usize, usize, bool)> {
+    let seq_len = ctx.expressed_residues.len();
+    let gap_e0 = usize::from(ctag_start1.saturating_sub(1)).min(seq_len);
+    if gap_e0 < SECRETED_FURIN_LINKER_MIN_LEN {
+        return None;
+    }
+    let core_end1 = ctx
+        .target_core_span
+        .map(|sp| sp.end_1based())
+        .filter(|&e| e < ctag_start1);
+    let domain_end1 = merged_domains
+        .iter()
+        .filter(|sp| sp.end_1based() < ctag_start1)
+        .map(ConstructSpan1::end_1based)
+        .max()
+        .or_else(|| {
+            ctx.projected_domains_3d
+                .iter()
+                .flat_map(|dom| dom.topology.segments().iter().copied())
+                .filter(|sp| sp.end_1based() < ctag_start1)
+                .map(|sp| sp.end_1based())
+                .max()
+        });
+    if let Some(dom_end) = domain_end1 {
+        let left_end1 = core_end1.map_or(dom_end, |c| dom_end.min(c));
+        let gap_s0 = usize::from(left_end1).min(gap_e0);
+        return Some((gap_s0, gap_e0, false));
+    }
+    let aligned_end1 = ctx.stage2_aligned_query_cols.and_then(|cols| {
+        (0..gap_e0)
+            .rev()
+            .find(|&q0| cols.get(q0).is_some_and(Option::is_some))
+            .and_then(|q0| u16::try_from(q0 + 1).ok())
+    });
+    if let Some(al_end) = aligned_end1 {
+        let left_end1 = core_end1.map_or(al_end, |c| al_end.min(c));
+        let gap_s0 = usize::from(left_end1).min(gap_e0);
+        return Some((gap_s0, gap_e0, false));
+    }
+    let gap_s0 = gap_e0.saturating_sub(SECRETED_FURIN_LINKER_MAX_LEN);
+    Some((gap_s0, gap_e0, true))
+}
+
+fn append_secreted_cterm_tag_linker_furin(
+    ctx: &SecretedFurinScanCtx<'_>,
+    merged_domains: &[ConstructSpan1],
+    out: &mut Vec<StructuredLiabilityMotif>,
+) {
+    let Some(ctag_start1) = ctx
+        .detected_tags
+        .iter()
+        .filter(|t| t.terminus == pvault_core::biophysics::TagTerminus::CTerm)
+        .map(|t| t.span.start_1based())
+        .min()
+    else {
+        return;
+    };
+    let Some((gap_s0, gap_e0, require_synthetic_spacer)) =
+        resolve_cterm_tag_linker_gap(ctx, merged_domains, ctag_start1)
+    else {
+        return;
+    };
+    let gap_len = gap_e0.saturating_sub(gap_s0);
+    if !(SECRETED_FURIN_LINKER_MIN_LEN..=SECRETED_FURIN_LINKER_MAX_LEN).contains(&gap_len) {
+        return;
+    }
+    let Some(furin_rel) =
+        find_first_secreted_furin_offset_in_gap(ctx.expressed_residues, gap_s0, gap_e0)
+    else {
+        return;
+    };
+    let gap_slice = &ctx.expressed_residues[gap_s0..gap_e0];
+    let synthetic = has_synthetic_engineered_spacer_motif(gap_slice, furin_rel);
+    if require_synthetic_spacer && !synthetic {
+        return;
+    }
+    let motif_s0 = gap_s0 + furin_rel;
+    let motif_inside_native_alignment = ctx.stage2_aligned_query_cols.is_some_and(|cols| {
+        (motif_s0..motif_s0 + 4).all(|q0| cols.get(q0).is_some_and(Option::is_some))
+    });
+    let motif_strictly_outside_domains = !merged_domains.iter().any(|sp| {
+        let s0 = usize::from(sp.start_1based().saturating_sub(1));
+        let e0 = usize::from(sp.end_1based());
+        motif_s0 < e0 && motif_s0 + 4 > s0
+    });
+    if !motif_strictly_outside_domains || motif_inside_native_alignment {
+        return;
+    }
+    push_dedup_furin_linker_motif(
+        out,
+        ctx.expressed_residues,
+        gap_s0,
+        furin_rel,
+        "C-terminal tag linker",
+    );
+}
+
+/// Scans bounded `4..=60 aa` inter-domain gaps AND engineered C-terminal tag linkers under
+/// `ConstructCompartmentIntent::Secreted` for Duckert et al. (2004) Furin/PCSK cleavage sites
+/// (`R-x-[RK]-R-{P}`), deduplicating by `ConstructSpan1` across folded C-terminal fusion tags
+/// (`INV-7`, `INV-W2B-FURIN-RETIRE-1`).
 pub(super) fn append_secreted_synthetic_linker_furin_motifs(
     ctx: &SecretedFurinScanCtx<'_>,
     out: &mut Vec<StructuredLiabilityMotif>,
 ) {
     if ctx.intent != ConstructCompartmentIntent::Secreted
-        || ctx.domains.len() < 2
         || ctx.expressed_residues.len() < SECRETED_FURIN_LINKER_MIN_LEN
     {
         return;
@@ -1636,26 +1768,14 @@ pub(super) fn append_secreted_synthetic_linker_furin_motifs(
         if !synthetic && !chimeric {
             continue;
         }
-        let motif_s1 = u16::try_from(gap_s0 + furin_rel + 1).unwrap_or(u16::MAX);
-        let motif_e1 = u16::try_from(gap_s0 + furin_rel + 4).unwrap_or(u16::MAX);
-        let span = ConstructSpan1::from_raw_1based(motif_s1, motif_e1);
-        let motif_seq: String = gap_slice[furin_rel..furin_rel + 4]
-            .iter()
-            .map(|r| r.to_char())
-            .collect();
         let origin_label = if synthetic {
             "synthetic inter-domain linker"
         } else {
             "chimeric inter-domain junction"
         };
-        out.push(StructuredLiabilityMotif {
-            display: format!(
-                "@furin_linker ({motif_seq} in {origin_label} [{motif_s1}..={motif_e1}])"
-            ),
-            span,
-            protease_kind: ProteaseLiabilityKind::SecretedSyntheticLinkerFurin,
-        });
+        push_dedup_furin_linker_motif(out, ctx.expressed_residues, gap_s0, furin_rel, origin_label);
     }
+    append_secreted_cterm_tag_linker_furin(ctx, &merged, out);
 }
 
 #[cfg(test)]

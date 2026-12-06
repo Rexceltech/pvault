@@ -15,11 +15,21 @@ use crate::p3d::format::{
 use core::num::NonZeroU32;
 use pvault_core::packed::unpack_residues_5bit_into;
 use pvault_core::types::{
-    P3dChainId, RawRefSeqSegment, RefSegmentTarget, Residue, SeqId, SoaStructure3dView,
-    StructureSource, translate_canonical_1based_exact_with_segments,
+    CanonicalBaseAc, P3dChainId, RawRefSeqSegment, RefSegmentTarget, Residue, SeqId,
+    SoaStructure3dView, StructureSource, extract_canonical_uniprot_base_ac_norm,
+    translate_canonical_1based_exact_with_segments,
     translate_canonical_1based_modeled_subspan_with_segments,
 };
 use std::num::NonZeroU16;
+
+/// Resolved single-entity canonical parent sequence unpacked from `.p3d`
+/// (`INV-W1-NO-CHIMERA-ALIAS-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedP3dParent {
+    pub chain_id: P3dChainId,
+    pub accession: String,
+    pub residues: Vec<Residue>,
+}
 
 impl<S: VaultStorage> StructureVaultReader<S> {
     /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using [`P3dPinnedIndexView::chain_priority_key`]
@@ -307,6 +317,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     /// I/O (`INV-3DI-QUERY-CERTIFIED-FIRST-1`, `INV-AUDIT-CROSS-VAULT-PDOM-6`).
     #[must_use]
     pub fn stitch_canonical_reference_residues(&self, query_or_ac: &str) -> Option<Vec<Residue>> {
+        self.stitch_canonical_reference_with_lead_chain(query_or_ac)
+            .map(|(_, residues)| residues)
+    }
+
+    fn stitch_canonical_reference_with_lead_chain(
+        &self,
+        query_or_ac: &str,
+    ) -> Option<(P3dChainId, Vec<Residue>)> {
         let trimmed = query_or_ac.trim();
         if trimmed.is_empty() {
             return None;
@@ -321,8 +339,227 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
             }
         });
+        if raw_cands.is_empty()
+            && pa
+                .stem_without_range
+                .bytes()
+                .any(|b| b.is_ascii_lowercase())
+        {
+            let upper = pa.stem_without_range.to_ascii_uppercase();
+            for cid in self.resolve_join(CrossTableJoinKey::ByAccession(&upper)) {
+                if !raw_cands.contains(&cid) {
+                    raw_cands.push(cid);
+                }
+            }
+        }
         let tiles = self.resolve_canonical_non_exp_tiles_for_query(&view, trimmed, &raw_cands);
-        self.stitch_canonical_tiles(&tiles)
+        let lead_cid = *tiles.first()?;
+        let stitched = self.stitch_canonical_tiles(&tiles)?;
+        Some((lead_cid, stitched))
+    }
+
+    /// Returns `true` iff zero-copy `PV3DREF1` `chain_ref_segments(chain_id)` spans `>= 2`
+    /// distinct non-empty biological reference entities (`INV-W1-NO-CHIMERA-ALIAS-2`).
+    #[must_use]
+    pub fn is_multi_entity_chimeric_chain(&self, chain_id: P3dChainId) -> bool {
+        let segs = self.chain_ref_segments(chain_id);
+        if segs.len() < 2 {
+            return false;
+        }
+        let mut first_base: Option<CanonicalBaseAc> = None;
+        let mut first_raw: Option<&str> = None;
+        for seg in segs {
+            let raw = seg.ref_accession_str().trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(base) = extract_canonical_uniprot_base_ac_norm(raw) {
+                match first_base {
+                    None if first_raw.is_none() => first_base = Some(base),
+                    Some(prev) if prev == base => {}
+                    _ => return true,
+                }
+            } else {
+                match first_raw {
+                    None if first_base.is_none() => first_raw = Some(raw),
+                    Some(prev) if prev.eq_ignore_ascii_case(raw) => {}
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff `chain_id` is entity-pure for accession query `pa` (allowing explicit
+    /// direct primary PDB/AFDB chain selectors while rejecting multi-entity chimeras, cross-entity
+    /// `secondary_accession` mismatches, and `< 80%` unmapped-partner chimeras;
+    /// `INV-W1-NO-CHIMERA-ALIAS-2`).
+    #[must_use]
+    pub fn chain_matches_single_entity_query(
+        &self,
+        chain_id: P3dChainId,
+        pa: &AccessionDomainQuery<'_>,
+    ) -> bool {
+        if self.is_direct_primary_accession_match(chain_id, pa) {
+            return true;
+        }
+        if self.is_multi_entity_chimeric_chain(chain_id) {
+            return false;
+        }
+        let query_base = extract_canonical_uniprot_base_ac_norm(pa.bare_accession)
+            .or_else(|| extract_canonical_uniprot_base_ac_norm(pa.stem_without_range));
+        if let Some(q_ac) = query_base
+            && let Some(sec) = self.secondary_accession(chain_id)
+            && let Some(sec_ac) = extract_canonical_uniprot_base_ac_norm(sec)
+            && sec_ac != q_ac
+        {
+            return false;
+        }
+        let ref_segs = self.chain_ref_segments(chain_id);
+        if !ref_segs.is_empty() {
+            let mut mapped_atoms = 0usize;
+            for seg in ref_segs {
+                if let Some(q_ac) = query_base
+                    && extract_canonical_uniprot_base_ac_norm(seg.ref_accession_str()) != Some(q_ac)
+                {
+                    return false;
+                }
+                mapped_atoms = mapped_atoms.saturating_add(usize::from(
+                    seg.chain_atom_end.saturating_sub(seg.chain_atom_start),
+                ));
+            }
+            if let Some(entry) = self.index_view().chain_entry(chain_id)
+                && entry.span_len > 0
+                && mapped_atoms.saturating_mul(5) < usize::from(entry.span_len).saturating_mul(4)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn resolve_non_chimeric_experimental_parent_chain(
+        &self,
+        pa: &AccessionDomainQuery<'_>,
+    ) -> Option<P3dChainId> {
+        let (candidates, _) = self.collect_sorted_candidates_for_accession_query(pa, None);
+        let view = self.index_view();
+        let mut best_fallback: Option<P3dChainId> = None;
+        for cid in candidates {
+            if !self.chain_matches_single_entity_query(cid, pa) {
+                continue;
+            }
+            let Some(entry) = view.chain_entry(cid) else {
+                continue;
+            };
+            if let Some((s1, e1)) = pa.domain_range_1based {
+                let ref_segs = view.soa_3d().chain_ref_segments(cid.get() as usize);
+                let raw_gaps = view.soa_3d().chain_gap_runs(cid.get() as usize);
+                let ref_target = RefSegmentTarget::AccessionOrPrimary(pa.bare_accession);
+                if !raw_span_covers_1based_range_with_segments(
+                    entry.span_start,
+                    entry.span_len,
+                    raw_gaps,
+                    ref_segs,
+                    ref_target,
+                    s1,
+                    e1,
+                ) {
+                    continue;
+                }
+                return Some(cid);
+            }
+            if entry.span_start == 0 {
+                return Some(cid);
+            }
+            if best_fallback.is_none() {
+                best_fallback = Some(cid);
+            }
+        }
+        best_fallback
+    }
+
+    fn unpack_resolved_p3d_parent(
+        &self,
+        chain_id: P3dChainId,
+        fallback_accession: &str,
+    ) -> anyhow::Result<ResolvedP3dParent> {
+        let accession = SeqId::new(chain_id.get())
+            .and_then(|sid| self.metadata().get_accession(sid).ok())
+            .unwrap_or_else(|| fallback_accession.to_owned());
+        let residues = self.unpack_chain_residues(chain_id)?;
+        Ok(ResolvedP3dParent {
+            chain_id,
+            accession,
+            residues,
+        })
+    }
+
+    /// Resolves a single-entity canonical parent sequence for `token` from `.p3d`:
+    /// 1. Direct `chain_<id>`, `AfdbModelSelector`, or experimental primary accession selectors
+    ///    resolve that explicit chain directly.
+    /// 2. Canonical `UniProt` / mnemonic selectors (with or without explicit `/start-end`) prefer
+    ///    full-length `origin = 0` canonical non-experimental tiles via `stitch_canonical_tiles`
+    ///    (slicing `[start1 - 1..end1]` cleanly when `/start-end` is requested).
+    /// 3. When no canonical tiles exist, falls back strictly to entity-pure non-chimeric
+    ///    experimental chains (`chain_matches_single_entity_query`, preferring `span_start == 0`),
+    ///    never unpacking uncropped multi-entity fusion chimeras (`INV-W1-NO-CHIMERA-ALIAS-2`).
+    pub fn resolve_canonical_parent_for_token(
+        &self,
+        token: &str,
+    ) -> anyhow::Result<Option<ResolvedP3dParent>> {
+        let Some(sel) = P3dChainSelector::parse(token) else {
+            return Ok(None);
+        };
+        match sel {
+            P3dChainSelector::ByChainId(cid) => {
+                if self.index_view().chain_entry(cid).is_none() {
+                    return Ok(None);
+                }
+                self.unpack_resolved_p3d_parent(cid, token).map(Some)
+            }
+            P3dChainSelector::ByAccession(trimmed) => {
+                let pa = AccessionDomainQuery::parse(trimmed);
+                if AfdbModelSelector::parse(trimmed).is_some()
+                    || self.has_experimental_primary_accession(pa.stem_without_range)
+                {
+                    let Some(cid) = self.resolve_primary_chain_id_for_selector(trimmed) else {
+                        return Ok(None);
+                    };
+                    return self.unpack_resolved_p3d_parent(cid, token).map(Some);
+                }
+
+                // Prefer full-length origin=0 canonical non-experimental tiles first.
+                if let Some((lead_cid, full_residues)) =
+                    self.stitch_canonical_reference_with_lead_chain(trimmed)
+                {
+                    let residues = if let Some((s1, e1)) = pa.domain_range_1based {
+                        let start0 = usize::from(s1.get().saturating_sub(1));
+                        let end0 = usize::from(e1.get());
+                        if start0 >= end0 || end0 > full_residues.len() {
+                            return Ok(None);
+                        }
+                        full_residues[start0..end0].to_vec()
+                    } else {
+                        full_residues
+                    };
+                    let accession = SeqId::new(lead_cid.get())
+                        .and_then(|sid| self.metadata().get_accession(sid).ok())
+                        .unwrap_or_else(|| pa.stem_without_range.to_owned());
+                    return Ok(Some(ResolvedP3dParent {
+                        chain_id: lead_cid,
+                        accession,
+                        residues,
+                    }));
+                }
+
+                // Experimental fallback strictly filtered to entity-pure non-chimeric chains.
+                let Some(cid) = self.resolve_non_chimeric_experimental_parent_chain(&pa) else {
+                    return Ok(None);
+                };
+                self.unpack_resolved_p3d_parent(cid, token).map(Some)
+            }
+        }
     }
 
     /// Returns `true` iff `.p3d` contains an experimental (`source.is_experimental()`) chain whose

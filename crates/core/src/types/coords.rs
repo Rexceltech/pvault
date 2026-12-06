@@ -719,11 +719,41 @@ impl<S> Span0<S> {
         Self::try_new(pos, nz)
     }
 
+    /// Constructs a validated non-empty `Span0<S>` from half-open `0-based` `usize` bounds
+    /// `[start, end)` iff `start < end <= u16::MAX`.
+    #[inline]
+    #[must_use]
+    pub const fn from_half_open_usize(start: usize, end: usize) -> Option<Self> {
+        if start >= end || end > (u16::MAX as usize) {
+            return None;
+        }
+        let len = end - start;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Validated start < end <= u16::MAX and 1 <= len <= u16::MAX above"
+        )]
+        Self::from_raw(start as u16, len as u16)
+    }
+
     /// Inclusive start coordinate (`0-based`).
     #[inline]
     #[must_use]
     pub const fn start(self) -> Pos0<S> {
         self.start
+    }
+
+    /// Inclusive `0-based` start coordinate as `usize`.
+    #[inline]
+    #[must_use]
+    pub const fn start_usize(self) -> usize {
+        self.start.as_usize()
+    }
+
+    /// Exclusive `0-based` end coordinate as `usize`.
+    #[inline]
+    #[must_use]
+    pub const fn end_usize(self) -> usize {
+        self.end_exclusive() as usize
     }
 
     /// Non-zero interval length.
@@ -2437,5 +2467,34 @@ mod tests {
         let mut set1 = HashSet::new();
         set1.insert(s1_a);
         assert!(set1.contains(&s1_a));
+    }
+
+    #[test]
+    fn span0_from_half_open_usize_bounds_and_roundtrip() {
+        let sp = ConstructSpan0::from_half_open_usize(5, 25).expect("valid half-open span");
+        assert_eq!(sp.start_usize(), 5);
+        assert_eq!(sp.end_usize(), 25);
+        assert_eq!(
+            sp.to_span1(),
+            ConstructSpan1::from_raw_1based(6, 25).expect("span1")
+        );
+
+        assert_eq!(ConstructSpan0::from_half_open_usize(10, 10), None);
+        assert_eq!(ConstructSpan0::from_half_open_usize(12, 10), None);
+        assert_eq!(
+            ConstructSpan0::from_half_open_usize(
+                usize::from(u16::MAX) + 1,
+                usize::from(u16::MAX) + 5
+            ),
+            None
+        );
+        assert_eq!(
+            ConstructSpan0::from_half_open_usize(0, usize::from(u16::MAX) + 1),
+            None
+        );
+        let max_sp = ConstructSpan0::from_half_open_usize(0, usize::from(u16::MAX))
+            .expect("full u16::MAX span");
+        assert_eq!(max_sp.start_usize(), 0);
+        assert_eq!(max_sp.end_usize(), usize::from(u16::MAX));
     }
 }
