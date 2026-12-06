@@ -261,19 +261,16 @@ fn ffindex_builder_sorts_ascii_case_sensitively_terminates_with_nul_and_enforces
             key: "1rib_a".to_owned(),
             a3m_bytes: b">1rib_a\nAAA\n".to_vec(),
             hhm_bytes: b"HHM_a\n".to_vec(),
-            cs219_bytes: vec![13, 13, 13],
         },
         SynthesizedPdb70Entry {
             key: "1ubq_A".to_owned(),
             a3m_bytes: b">1ubq_A\nMMM\n".to_vec(),
             hhm_bytes: b"HHM_u\n".to_vec(),
-            cs219_bytes: vec![21, 21, 21],
         },
         SynthesizedPdb70Entry {
             key: "1rib_A".to_owned(),
             a3m_bytes: b">1rib_A\nGGG\n".to_vec(),
             hhm_bytes: b"HHM_A\n".to_vec(),
-            cs219_bytes: vec![0, 0, 0],
         },
     ];
 
@@ -281,7 +278,6 @@ fn ffindex_builder_sorts_ascii_case_sensitively_terminates_with_nul_and_enforces
     for (idx_b, data_b) in [
         (&files.a3m_ffindex, &files.a3m_ffdata),
         (&files.hhm_ffindex, &files.hhm_ffdata),
-        (&files.cs219_ffindex, &files.cs219_ffdata),
     ] {
         let rows = parse_ffindex(idx_b);
         let keys: Vec<&str> = rows.iter().map(|(k, _, _)| k.as_str()).collect();

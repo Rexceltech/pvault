@@ -1,4 +1,4 @@
-//! `HHsearch 1.5` `.hhm`, `.a3m`, `.cs219` Formatters & Sorted `ffindex` Builder
+//! `HHsearch 1.5` `.hhm` & `.a3m` Formatters & Sorted `ffindex` Builder
 //! (`pvault_query::service::colabfold::hhsearch_db::format`).
 
 use super::profile_math::{
@@ -17,22 +17,25 @@ pub(super) struct SynthesizedPdb70Entry {
     pub(super) key: String,
     pub(super) a3m_bytes: Vec<u8>,
     pub(super) hhm_bytes: Vec<u8>,
-    pub(super) cs219_bytes: Vec<u8>,
 }
 
-/// Complete 6-file `pdb70` `HHsearch` database payload bundle ready for `.tar.gz` archiving.
+/// Complete 4-file `pdb70` `HHsearch` database payload bundle ready for `.tar.gz` archiving.
+///
+/// Intentionally omits `pdb70_cs219.ff{data,index}` (`INV-CF-PDB70-HHSEARCH-1`): stock
+/// `colabfold/colabfold.py` (`run_mmseqs2(..., use_templates=True)`) unconditionally executes
+/// `os.symlink("pdb70_a3m.ffindex", f"{TMPL_PATH}/pdb70_cs219.ffindex")` and creates an empty
+/// `pdb70_cs219.ffdata` immediately after `tar.extractall()`, so emitting `cs219` inside the
+/// archive crashes stock `ColabFold` with `FileExistsError`.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Pdb70FfindexFiles {
     pub(super) a3m_ffdata: Vec<u8>,
     pub(super) a3m_ffindex: Vec<u8>,
     pub(super) hhm_ffdata: Vec<u8>,
     pub(super) hhm_ffindex: Vec<u8>,
-    pub(super) cs219_ffdata: Vec<u8>,
-    pub(super) cs219_ffindex: Vec<u8>,
 }
 
 impl Pdb70FfindexFiles {
-    /// Total uncompressed bytes across all 6 `pdb70_*.ff*` files.
+    /// Total uncompressed bytes across all 4 `pdb70_*.ff*` files.
     #[inline]
     #[must_use]
     pub(super) fn total_bytes(&self) -> usize {
@@ -41,8 +44,6 @@ impl Pdb70FfindexFiles {
             .saturating_add(self.a3m_ffindex.len())
             .saturating_add(self.hhm_ffdata.len())
             .saturating_add(self.hhm_ffindex.len())
-            .saturating_add(self.cs219_ffdata.len())
-            .saturating_add(self.cs219_ffindex.len())
     }
 }
 
@@ -224,7 +225,7 @@ fn decimal_digits_len(mut n: usize) -> usize {
 
 /// Sorts `entries` in strict ascending ASCII lexicographical byte order by `key.as_bytes()`,
 /// checks the cumulative uncompressed payload budget `max_remaining_bytes` **before** allocating
-/// the 6 `ffindex` buffers, and packs `pdb70_{a3m,hhm,cs219}.ff{data,index}` with exact NUL
+/// the 4 `ffindex` buffers, and packs `pdb70_{a3m,hhm}.ff{data,index}` with exact NUL
 /// termination (`offset_next == offset + length`).
 pub(super) fn build_sorted_ffindex_files(
     entries: &mut [SynthesizedPdb70Entry],
@@ -235,16 +236,13 @@ pub(super) fn build_sorted_ffindex_files(
 
     let mut a3m_data_len = 0usize;
     let mut hhm_data_len = 0usize;
-    let mut cs219_data_len = 0usize;
     let mut a3m_idx_len = 0usize;
     let mut hhm_idx_len = 0usize;
-    let mut cs219_idx_len = 0usize;
 
     for e in entries.iter() {
         let key_len = e.key.len();
         let a_len = e.a3m_bytes.len().saturating_add(1);
         let h_len = e.hhm_bytes.len().saturating_add(1);
-        let c_len = e.cs219_bytes.len().saturating_add(1);
 
         // `<key>\t<offset>\t<length>\n` = key_len + digits(offset) + digits(length) + 3
         a3m_idx_len = a3m_idx_len
@@ -257,23 +255,15 @@ pub(super) fn build_sorted_ffindex_files(
             .saturating_add(decimal_digits_len(hhm_data_len))
             .saturating_add(decimal_digits_len(h_len))
             .saturating_add(3);
-        cs219_idx_len = cs219_idx_len
-            .saturating_add(key_len)
-            .saturating_add(decimal_digits_len(cs219_data_len))
-            .saturating_add(decimal_digits_len(c_len))
-            .saturating_add(3);
 
         a3m_data_len = a3m_data_len.saturating_add(a_len);
         hhm_data_len = hhm_data_len.saturating_add(h_len);
-        cs219_data_len = cs219_data_len.saturating_add(c_len);
     }
 
     let total_ff_bytes = a3m_data_len
         .saturating_add(a3m_idx_len)
         .saturating_add(hhm_data_len)
-        .saturating_add(hhm_idx_len)
-        .saturating_add(cs219_data_len)
-        .saturating_add(cs219_idx_len);
+        .saturating_add(hhm_idx_len);
     if total_ff_bytes > max_remaining_bytes {
         let combined = total_cap_bytes
             .saturating_sub(max_remaining_bytes)
@@ -288,8 +278,6 @@ pub(super) fn build_sorted_ffindex_files(
         a3m_ffindex: Vec::with_capacity(a3m_idx_len),
         hhm_ffdata: Vec::with_capacity(hhm_data_len),
         hhm_ffindex: Vec::with_capacity(hhm_idx_len),
-        cs219_ffdata: Vec::with_capacity(cs219_data_len),
-        cs219_ffindex: Vec::with_capacity(cs219_idx_len),
     };
 
     for e in entries.iter() {
@@ -304,12 +292,6 @@ pub(super) fn build_sorted_ffindex_files(
             &mut files.hhm_ffindex,
             &e.key,
             &e.hhm_bytes,
-        );
-        append_ffindex_record(
-            &mut files.cs219_ffdata,
-            &mut files.cs219_ffindex,
-            &e.key,
-            &e.cs219_bytes,
         );
     }
 

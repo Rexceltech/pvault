@@ -12,8 +12,7 @@
 //! - Calibrated BLOSUM62 pseudocount admixture (`BLOSUM62_BG_PROBS`, `BLOSUM62_CONDITIONAL_PROBS`)
 //!   with monotonically decaying `tau(Neff)`,
 //! - End-gap-excluded Plan-7 state transition probabilities (`I->D` and `D->I` folding, exact
-//!   outgoing simplexes, `w_s > 0.0` gating),
-//! - Exact 20-AA `cs219.lib` prototype state mapping.
+//!   outgoing simplexes, `w_s > 0.0` gating).
 
 use core::num::NonZeroU16;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
@@ -42,32 +41,6 @@ const MAX_HHSEARCH_NEFF: f64 = 20.0;
 /// decaying strictly monotonically to `~0.024` at `Neff = 20.0`.
 const PSEUDOCOUNT_TAU_A: f64 = 0.25;
 const PSEUDOCOUNT_TAU_B: f64 = 2.0;
-
-/// Exact HH-suite3 `/usr/share/hhsuite/data/cs219.lib` single-amino-acid prototype state indices
-/// (`0..219`) in alphabetical `Residue::ALL[0..20]` (`A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y`)
-/// order, verified byte-identical to `cstranslate` on single sequences.
-pub(super) const CS219_AA_PROTOTYPE_STATES: [u8; CANONICAL_AA_COUNT] = [
-    13, // A
-    1,  // C
-    6,  // D
-    11, // E
-    9,  // F
-    0,  // G
-    4,  // H
-    14, // I
-    16, // K
-    10, // L
-    21, // M
-    12, // N
-    3,  // P
-    18, // Q
-    8,  // R
-    19, // S
-    17, // T
-    15, // V
-    2,  // W
-    7,  // Y
-];
 
 /// Maps an uppercase ASCII residue byte into `FlatProjectedMsa::match_matrix` coding
 /// (`0..=19` canonical AA with `U->C` and `O->K`, `20` ambiguous, `21` gap).
@@ -108,23 +81,6 @@ pub(super) const fn canonical_idx_to_ascii_upper(idx: usize) -> u8 {
         Residue::ALL[idx].to_ascii_upper()
     } else {
         b'X'
-    }
-}
-
-/// Maps a canonical/ambiguous residue byte to a valid CS219 state byte (`0..219`).
-#[inline]
-#[must_use]
-pub(super) const fn fallback_cs219_state_for_ascii(b: u8) -> u8 {
-    let code = ascii_to_match_code(b);
-    if (code as usize) < CANONICAL_AA_COUNT {
-        CS219_AA_PROTOTYPE_STATES[code as usize]
-    } else {
-        match b.to_ascii_uppercase() {
-            b'B' => CS219_AA_PROTOTYPE_STATES[2], // D
-            b'Z' => CS219_AA_PROTOTYPE_STATES[3], // E
-            b'J' => CS219_AA_PROTOTYPE_STATES[9], // L
-            _ => CS219_AA_PROTOTYPE_STATES[0],    // A (neutral fallback < 219)
-        }
     }
 }
 
@@ -455,8 +411,6 @@ pub(super) struct ComputedHmmProfile {
     pub(super) global_neff: f64,
     /// Per-column consensus string (`len == L`, uppercase if `max_f >= 0.60`, lowercase if `>= 0.40`, else `x`).
     pub(super) consensus: Vec<u8>,
-    /// Per-column CS219 state byte (`len == L`, every byte strictly `< 219`).
-    pub(super) cs219_states: Vec<u8>,
     /// Start-state transition row (preceding match column `1`, `trans` fields only).
     pub(super) start_trans: [Option<u32>; 7],
     /// Flat `L * 20` encoded match emission scores (`round(-1000 * log2(q_i(a)))`, `None` -> `*`).
@@ -676,13 +630,12 @@ fn compute_column_empirical_stats(msa: &FlatProjectedMsa, weights: &[f64]) -> Co
     }
 }
 
-fn compute_column_emission_consensus_cs219(
+fn compute_column_emission_and_consensus(
     col: usize,
-    msa: &FlatProjectedMsa,
     stats: &ColumnEmpiricalStats,
     neff_m: f64,
     emissions_out: &mut [Option<u32>],
-) -> (u8, u8) {
+) -> u8 {
     let w_sum = stats.weight_sums[col];
     if stats.obs_counts[col] == 0 || w_sum <= 0.0 {
         // Uninformative / all-X column: neutral background distribution (exact zero log-odds).
@@ -692,8 +645,7 @@ fn compute_column_emission_consensus_cs219(
         {
             *dst = prob_to_hhm_score(f64::from(bg));
         }
-        let cs = fallback_cs219_state_for_ascii(msa.master_seq[col]);
-        return (b'x', cs);
+        return b'x';
     }
 
     let emp = &stats.freqs[col];
@@ -713,7 +665,6 @@ fn compute_column_emission_consensus_cs219(
     } else {
         b'x'
     };
-    let cs_state = CS219_AA_PROTOTYPE_STATES[best_aa];
 
     let mut prior = [0.0f64; CANONICAL_AA_COUNT];
     for (b, &fb) in emp.iter().enumerate() {
@@ -738,7 +689,7 @@ fn compute_column_emission_consensus_cs219(
     for (dst, &q) in emissions_out.iter_mut().zip(post.iter()) {
         *dst = prob_to_hhm_score(q * inv);
     }
-    (consensus_ch, cs_state)
+    consensus_ch
 }
 
 #[derive(Default)]
@@ -932,7 +883,6 @@ pub(super) fn compute_hmm_profile(msa: &FlatProjectedMsa) -> ComputedHmmProfile 
     let start_trans = compute_start_transitions(msa, &weights);
 
     let mut consensus = Vec::with_capacity(len);
-    let mut cs219_states = Vec::with_capacity(len);
     let mut emissions = vec![None; len.saturating_mul(CANONICAL_AA_COUNT)];
     let mut transitions = Vec::with_capacity(len);
 
@@ -947,15 +897,13 @@ pub(super) fn compute_hmm_profile(msa: &FlatProjectedMsa) -> ComputedHmmProfile 
         };
 
         let em_start = col * CANONICAL_AA_COUNT;
-        let (cons_ch, cs_state) = compute_column_emission_consensus_cs219(
+        let cons_ch = compute_column_emission_and_consensus(
             col,
-            msa,
             &stats,
             neff_m,
             &mut emissions[em_start..em_start + CANONICAL_AA_COUNT],
         );
         consensus.push(cons_ch);
-        cs219_states.push(cs_state);
 
         let acc = accumulate_column_transitions(col, msa, &weights);
         let trans = finalize_column_transitions(&acc, neff_m, stats.global_neff, col + 1 >= len);
@@ -965,7 +913,6 @@ pub(super) fn compute_hmm_profile(msa: &FlatProjectedMsa) -> ComputedHmmProfile 
     ComputedHmmProfile {
         global_neff: stats.global_neff,
         consensus,
-        cs219_states,
         start_trans,
         emissions,
         transitions,

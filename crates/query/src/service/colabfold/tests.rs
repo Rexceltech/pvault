@@ -1986,12 +1986,17 @@ fn emit_p3d_templates_preserves_lowercase_chain_roundtrip_and_filters_non_pdb_st
     assert_eq!(exported.matched_count, 2);
     assert!(exported.missing_ids.is_empty());
     let tar_entries = parse_test_ustar_gz(&exported.tarball_gz);
-    assert_eq!(tar_entries.len(), 7);
+    assert_eq!(tar_entries.len(), 5);
     assert_eq!(tar_entries[0].0, "1rib.cif");
     let cif_text = std::str::from_utf8(&tar_entries[0].1).expect("cif utf8");
     assert!(cif_text.contains(" A "), "expected chain A in 1rib.cif");
     assert!(cif_text.contains(" a "), "expected chain a in 1rib.cif");
     assert!(tar_entries.iter().any(|(n, _)| n == "pdb70_hhm.ffindex"));
     assert!(tar_entries.iter().any(|(n, _)| n == "pdb70_a3m.ffindex"));
-    assert!(tar_entries.iter().any(|(n, _)| n == "pdb70_cs219.ffindex"));
+    assert!(
+        !tar_entries
+            .iter()
+            .any(|(n, _)| n.starts_with("pdb70_cs219.")),
+        "pdb70_cs219.ff* must be omitted so stock colabfold.py can create its own symlink cleanly"
+    );
 }

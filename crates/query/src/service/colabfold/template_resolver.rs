@@ -542,7 +542,7 @@ impl fmt::Display for PdbTemplateId {
 #[derive(Clone, Debug)]
 pub struct ColabFoldTemplateArchive {
     /// In-memory POSIX USTAR `.tar.gz` archive containing `<pdb4_lower>.cif` entries plus
-    /// on-the-fly `pdb70_{a3m,hhm,cs219}.ff{data,index}` `HHsearch` 1.5 profile database files
+    /// on-the-fly `pdb70_{a3m,hhm}.ff{data,index}` `HHsearch` 1.5 profile database files
     /// whenever `matched_count >= 1`.
     pub tarball_gz: Bytes,
     /// Number of deduplicated requested template IDs (`requested_count == matched_count + missing_ids.len()`).
@@ -1046,7 +1046,8 @@ fn export_p3d_templates_tar_gz_with_limits<S: VaultStorage>(
     let cif_batch = render_pending_pdb_groups(p3d, pending_groups, limits.uncompressed_bytes)?;
     let mut cumulative_bytes = cif_batch.cumulative_bytes;
 
-    // Stage 3: Synthesize on-the-fly pdb70_{a3m,hhm,cs219}.ff{data,index} enforcing remaining byte cap.
+    // Stage 3: Synthesize on-the-fly pdb70_{a3m,hhm}.ff{data,index} enforcing remaining byte cap
+    // (omitting pdb70_cs219.ff* because stock colabfold.py symlinks pdb70_cs219.ffindex itself).
     let pdb70_bundle = if cif_batch.emitted_template_chains.is_empty() {
         None
     } else {
@@ -1089,7 +1090,7 @@ fn export_p3d_templates_tar_gz_with_limits<S: VaultStorage>(
     }
 
     let mut tar_entries: Vec<TarArchiveEntry<'_>> =
-        Vec::with_capacity(cif_batch.rendered_cifs.len().saturating_add(6));
+        Vec::with_capacity(cif_batch.rendered_cifs.len().saturating_add(4));
     for cif in &cif_batch.rendered_cifs {
         tar_entries.push(TarArchiveEntry {
             filename: cif.filename.as_str(),
@@ -1115,7 +1116,7 @@ fn export_p3d_templates_tar_gz_with_limits<S: VaultStorage>(
 
 /// Resolves a validated batch of [`PdbTemplateId`]s against `p3d` (`structures.p3d`), merges
 /// multiple chains sharing the same 4-character PDB code into a single `AlphaFold2`-compliant
-/// multi-chain `<pdb4_lower>.cif`, synthesizes on-the-fly Tier-3 `pdb70_{a3m,hhm,cs219}.ff{data,index}`
+/// multi-chain `<pdb4_lower>.cif`, synthesizes on-the-fly Tier-3 `pdb70_{a3m,hhm}.ff{data,index}`
 /// profiles with real 3D DSSP, and packs all entries into an in-memory POSIX USTAR `.tar.gz`
 /// (`INV-CF-TEMPLATE-ID-SAFE-3`, `INV-CF-TEMPLATE-BATCH-DEDUP-4`, `INV-CF-PDB70-HHSEARCH-1`).
 #[cfg(test)]
@@ -1134,7 +1135,7 @@ pub fn export_p3d_templates_tar_gz(
 impl<S: VaultStorage> VaultService<S> {
     /// Exports a validated batch of `ColabFold` `/template/{ids}` structural templates from the
     /// attached `.p3d` vault as an in-memory POSIX USTAR `.tar.gz` archive containing both
-    /// `<pdb4_lower>.cif` files and 3-tier on-the-fly `pdb70_{a3m,hhm,cs219}.ff{data,index}`
+    /// `<pdb4_lower>.cif` files and 3-tier on-the-fly `pdb70_{a3m,hhm}.ff{data,index}`
     /// `HHsearch` 1.5 profiles (`INV-CF-TEMPLATE-ID-SAFE-3`, `INV-CF-TEMPLATE-BATCH-DEDUP-4`,
     /// `INV-CF-PDB70-HHSEARCH-1`).
     pub fn export_colabfold_templates_tar_gz(
@@ -1170,13 +1171,11 @@ mod template_archive_tests {
     use std::io::Read as _;
     use std::sync::Arc;
 
-    const PDB70_FFINDEX_FILENAMES: [&str; 6] = [
+    const PDB70_FFINDEX_FILENAMES: [&str; 4] = [
         "pdb70_a3m.ffdata",
         "pdb70_a3m.ffindex",
         "pdb70_hhm.ffdata",
         "pdb70_hhm.ffindex",
-        "pdb70_cs219.ffdata",
-        "pdb70_cs219.ffindex",
     ];
 
     fn extract_ustar_gz_bytes(gz: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -1389,7 +1388,8 @@ mod template_archive_tests {
 
         let all_entries = extract_ustar_gz_bytes(&archive.tarball_gz);
         let all_names: Vec<&str> = all_entries.iter().map(|(n, _)| n.as_str()).collect();
-        // First-seen PDB order with 1gla_B + 1gla_A merged into ONE 1gla.cif, plus all 6 pdb70 ffindex files
+        // First-seen PDB order with 1gla_B + 1gla_A merged into ONE 1gla.cif, plus the 4 pdb70 ffindex files
+        // (pdb70_cs219.ff* MUST be omitted so stock colabfold.py can create its own symlink cleanly).
         assert_eq!(
             all_names,
             vec![
@@ -1402,9 +1402,12 @@ mod template_archive_tests {
                 "pdb70_a3m.ffindex",
                 "pdb70_hhm.ffdata",
                 "pdb70_hhm.ffindex",
-                "pdb70_cs219.ffdata",
-                "pdb70_cs219.ffindex",
             ]
+        );
+        assert!(
+            !all_names.contains(&"pdb70_cs219.ffindex")
+                && !all_names.contains(&"pdb70_cs219.ffdata"),
+            "pdb70_cs219.ff* must be omitted to avoid FileExistsError in stock colabfold.py"
         );
         let entries = extract_ustar_gz_cifs(&archive.tarball_gz);
         // Verify exact 1:1 ASCII-sorted keys in pdb70_hhm.ffindex matching all 6 emitted chains

@@ -10,7 +10,9 @@
 //! - Tier 2: Strictly bounded 1-pass Syncmer fallback (`<= 8` unique probes/batch, `16..=4,096 aa`,
 //!   top `1..=2` clusters at `>= 40%` ID and `>= 60%` coverage, `<= 64` projected homologs),
 //! - Tier 3: Single-sequence (`NEFF = 1.0`) calibrated BLOSUM62 pseudocount smoothing,
-//! - Emits ASCII-sorted `pdb70_{a3m,hhm,cs219}.ff{data,index}` enforcing `MAX_COLABFOLD_TEMPLATE_UNCOMPRESSED_BYTES`.
+//! - Emits ASCII-sorted `pdb70_{a3m,hhm}.ff{data,index}` enforcing `MAX_COLABFOLD_TEMPLATE_UNCOMPRESSED_BYTES`
+//!   (intentionally omitting `pdb70_cs219.ff{data,index}` so stock `colabfold.py` can create its
+//!   `pdb70_cs219.ffindex -> pdb70_a3m.ffindex` symlink and empty `pdb70_cs219.ffdata` cleanly).
 
 mod format;
 mod profile_math;
@@ -188,7 +190,7 @@ impl EmittedTemplateChain {
     }
 }
 
-/// Materialized 6-file `pdb70` `HHsearch` database bundle + per-tier counts.
+/// Materialized 4-file `pdb70` `HHsearch` database bundle + per-tier counts.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Pdb70FfindexBundle {
     files: Pdb70FfindexFiles,
@@ -196,16 +198,19 @@ pub(super) struct Pdb70FfindexBundle {
 }
 
 impl Pdb70FfindexBundle {
-    /// Total uncompressed bytes across all 6 `pdb70_*.ff*` archive entries.
+    /// Total uncompressed bytes across all 4 `pdb70_*.ff*` archive entries.
     #[inline]
     #[must_use]
     pub(super) fn total_bytes(&self) -> usize {
         self.files.total_bytes()
     }
 
-    /// Returns the 6 canonical `pdb70` `TarArchiveEntry` slices for POSIX USTAR packing.
+    /// Returns the 4 canonical `pdb70` `TarArchiveEntry` slices for POSIX USTAR packing
+    /// (`pdb70_{a3m,hhm}.ff{data,index}`; omits `pdb70_cs219.ff*` because stock `colabfold.py`
+    /// unconditionally runs `os.symlink("pdb70_a3m.ffindex", "pdb70_cs219.ffindex")` and creates
+    /// an empty `pdb70_cs219.ffdata`).
     #[must_use]
-    pub(super) fn tar_entries(&self) -> [TarArchiveEntry<'_>; 6] {
+    pub(super) fn tar_entries(&self) -> [TarArchiveEntry<'_>; 4] {
         [
             TarArchiveEntry {
                 filename: "pdb70_a3m.ffdata",
@@ -222,14 +227,6 @@ impl Pdb70FfindexBundle {
             TarArchiveEntry {
                 filename: "pdb70_hhm.ffindex",
                 payload: self.files.hhm_ffindex.as_slice(),
-            },
-            TarArchiveEntry {
-                filename: "pdb70_cs219.ffdata",
-                payload: self.files.cs219_ffdata.as_slice(),
-            },
-            TarArchiveEntry {
-                filename: "pdb70_cs219.ffindex",
-                payload: self.files.cs219_ffindex.as_slice(),
             },
         ]
     }
@@ -846,12 +843,10 @@ fn format_emitted_chain_entry(
     let key = item.profile_key();
     let a3m_bytes = format_template_a3m(&key, &gp.msa, dssp);
     let hhm_bytes = format_template_hhm(&key, &item.chain.description, &gp.msa, dssp, &gp.profile);
-    let cs219_bytes = gp.profile.cs219_states.clone();
     SynthesizedPdb70Entry {
         key,
         a3m_bytes,
         hhm_bytes,
-        cs219_bytes,
     }
 }
 
@@ -869,8 +864,7 @@ fn format_emitted_chain_entry_bounded(
         .a3m_bytes
         .len()
         .saturating_add(entry.hhm_bytes.len())
-        .saturating_add(entry.cs219_bytes.len())
-        .saturating_add(3);
+        .saturating_add(2);
     if !budget.try_reserve(data_bytes) {
         return None;
     }
@@ -950,7 +944,7 @@ fn run_phase_c_format_entries(
     Ok((entries, tier_counts))
 }
 
-/// Synthesizes all 6 `pdb70_{a3m,hhm,cs219}.ff{data,index}` database files on the fly for the
+/// Synthesizes all 4 `pdb70_{a3m,hhm}.ff{data,index}` database files on the fly for the
 /// emitted template chains in 3 non-nested Rayon phases (`INV-CF-PDB70-RAYON-NO-NEST-3`).
 pub(super) fn synthesize_pdb70_ffindex_bundle<S: VaultStorage>(
     chains: &[EmittedTemplateChain],
