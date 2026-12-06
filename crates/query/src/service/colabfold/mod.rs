@@ -1,5 +1,6 @@
 //! `ColabFold` Archive Synthesis (`pvault_query::service::colabfold`).
 
+pub mod hhsearch_db;
 mod orchestrate;
 pub mod template_resolver;
 mod templates;
