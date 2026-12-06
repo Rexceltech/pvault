@@ -2114,4 +2114,306 @@ mod tests {
         assert_eq!(full_bm.len(), 65_536);
         assert!(!full_bm.remove_run_compression());
     }
+
+    #[test]
+    fn test_lookup_accession_stem_symmetric_o_log_b_and_delimiter_guards() -> anyhow::Result<()> {
+        use crate::config::QueryBudgetScope;
+
+        let mut b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        b.push_sequence("sp|P00533|EGFR_HUMAN", "EGFR", TaxId::new(9606), None, 1210)?;
+        b.push_sequence(
+            "tr|Q5YFH4|Q5YFH4_9VIRU/5-141",
+            "Viral",
+            TaxId::new(10239),
+            None,
+            137,
+        )?;
+        b.push_sequence("UniRef100_C5CXH0", "Unchar", TaxId::new(562), None, 435)?;
+        b.push_sequence("P0053_HUMAN", "Decoy", TaxId::new(9606), None, 100)?;
+        b.push_sequence(
+            "sp|P99999|P0053_HUMAN",
+            "PipeDecoy",
+            TaxId::new(9606),
+            None,
+            100,
+        )?;
+        b.push_sequence("EGFR_MOUSE/10-50", "MouseDom", TaxId::new(10090), None, 41)?;
+        let idx = MetadataIndex::from_bytes(&b.finish(CsrStringSpool::new())?)?;
+
+        let _scope = QueryBudgetScope::enter();
+        // Cross-format symmetric O(log B) resolution with NonZeroU32::MAX (must scan 0 buckets)
+        for (probe, expected_acc) in [
+            ("P00533", "sp|P00533|EGFR_HUMAN"),
+            ("P00533.2/712-979", "sp|P00533|EGFR_HUMAN"),
+            ("P00533_HUMAN", "sp|P00533|EGFR_HUMAN"),
+            ("UniRef100_P00533", "sp|P00533|EGFR_HUMAN"),
+            ("sp|P00533|EGFR_HUMAN", "sp|P00533|EGFR_HUMAN"),
+            ("Q5YFH4", "tr|Q5YFH4|Q5YFH4_9VIRU/5-141"),
+            ("UniRef100_Q5YFH4", "tr|Q5YFH4|Q5YFH4_9VIRU/5-141"),
+            (
+                "tr|Q5YFH4|Q5YFH4_9VIRU/5-141",
+                "tr|Q5YFH4|Q5YFH4_9VIRU/5-141",
+            ),
+            ("C5CXH0", "UniRef100_C5CXH0"),
+            ("sp|C5CXH0|C5CXH0_ECOLI", "UniRef100_C5CXH0"),
+            ("sp|Q01279|EGFR_MOUSE", "EGFR_MOUSE/10-50"),
+        ] {
+            let hits = idx.lookup_accession_stem(probe, NonZeroU32::MAX);
+            assert!(
+                hits.iter().any(|(_, a)| a == expected_acc),
+                "expected '{expected_acc}' for probe '{probe}', got {hits:?}"
+            );
+            let fast_hits = idx.lookup_accession_stem_fast(probe, NonZeroU32::MAX);
+            assert!(
+                fast_hits.iter().any(|(_, a)| a == expected_acc),
+                "expected fast '{expected_acc}' for probe '{probe}', got {fast_hits:?}"
+            );
+        }
+
+        // Missing canonical accession (even lowercase) must scan 0 buckets
+        for missing in ["P80972", "p80972", "UniRef100_P80972"] {
+            assert!(
+                idx.lookup_accession_stem(missing, NonZeroU32::MAX)
+                    .is_empty()
+            );
+        }
+
+        // Namespace-prefix-only and trailing-delimiter queries must return empty with 0 buckets
+        for bad in [
+            "",
+            "   ",
+            "UniRef100_",
+            "UniRef90_",
+            "UniRef50_",
+            "sp|",
+            "tr|",
+            "sp||",
+            "P0053_",
+            "P0053|",
+        ] {
+            assert!(
+                idx.lookup_accession_stem(bad, NonZeroU32::MAX).is_empty(),
+                "expected empty for degenerate/trailing-delimiter query '{bad}'"
+            );
+        }
+        assert_eq!(
+            QueryBudgetScope::accumulate_accession_buckets(0),
+            0,
+            "all O(log B) symmetric, missing canonical, and degenerate probes must scan 0 buckets"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lookup_accession_stem_10char_alphanumeric_collision_crowding() -> anyhow::Result<()> {
+        use crate::config::QueryBudgetScope;
+
+        let mut b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        // 200 10-char entries sorting strictly before '|' (0x7C) and '_' (0x5F)
+        for i in 0..200u32 {
+            b.push_sequence(
+                &format!("tr|A0A001{i:04}|DEC{i:04}_BACT/1-40"),
+                "d",
+                None,
+                None,
+                40,
+            )?;
+            b.push_sequence(&format!("A0A001{i:04}/1-40"), "d", None, None, 40)?;
+        }
+        b.push_sequence("tr|A0A001|A0A001_ECOLI/1-50", "target_pipe", None, None, 50)?;
+        b.push_sequence("A0A001_ECOLI/1-50", "target_bare", None, None, 50)?;
+        let idx = MetadataIndex::from_bytes(&b.finish(CsrStringSpool::new())?)?;
+
+        let _scope = QueryBudgetScope::enter();
+        let hits = idx.lookup_accession_stem_fast("A0A001", NonZeroU32::new(8).expect("nz"));
+        let accs: Vec<&str> = hits.iter().map(|(_, a)| a.as_str()).collect();
+        assert!(
+            accs.contains(&"tr|A0A001|A0A001_ECOLI/1-50"),
+            "got {accs:?}"
+        );
+        assert!(accs.contains(&"A0A001_ECOLI/1-50"), "got {accs:?}");
+        assert_eq!(
+            accs.len(),
+            2,
+            "must not match any 10-char collision decoy: {accs:?}"
+        );
+        assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+        Ok(())
+    }
+
+    fn build_66_bucket_mixed_pipe_test_index() -> anyhow::Result<MetadataIndex> {
+        let mut b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        for i in 0..8_440u32 {
+            b.push_sequence(
+                &format!("tr|Z9{i:04}|BG{i:04}_ECOLI/1-50"),
+                "bg",
+                None,
+                None,
+                50,
+            )?;
+        }
+        b.push_sequence("sp|P00533|EGFR_HUMAN", "EGFR", TaxId::new(9606), None, 1210)?;
+        b.push_sequence(
+            "sp|P0C0S8|H2AC11_HUMAN",
+            "H2AC11",
+            TaxId::new(9606),
+            None,
+            130,
+        )?;
+        b.push_sequence("UniRef100_C5CXH0", "U100", TaxId::new(562), None, 435)?;
+        let idx = MetadataIndex::from_bytes(&b.finish(CsrStringSpool::new())?)?;
+        assert!(
+            idx.bucket_count() > 64,
+            "need > 64 buckets, got {}",
+            idx.bucket_count()
+        );
+        assert!(!idx.is_exclusively_uniref100());
+        Ok(idx)
+    }
+
+    #[test]
+    fn test_multi_bucket_pipe_scan_guards_and_uniref100_fast_path() -> anyhow::Result<()> {
+        use crate::config::QueryBudgetScope;
+        use crate::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+
+        struct ResetGlobalRef;
+        impl Drop for ResetGlobalRef {
+            fn drop(&mut self) {
+                set_global_uniprot_reference(None);
+            }
+        }
+        let _reset = ResetGlobalRef;
+        set_global_uniprot_reference(None);
+
+        let idx = build_66_bucket_mixed_pipe_test_index()?;
+
+        // 1. lookup_accession_stem_fast (> 64 buckets): resolves canonical sp|/UniRef in O(log B)
+        //    with 0 scanned buckets, and skips pipe-entry scan for bare EGFR_HUMAN.
+        {
+            let _scope = QueryBudgetScope::enter();
+            assert_eq!(
+                idx.lookup_accession_stem_fast("P00533", NonZeroU32::MIN)[0].1,
+                "sp|P00533|EGFR_HUMAN"
+            );
+            assert_eq!(
+                idx.lookup_accession_stem_fast("C5CXH0", NonZeroU32::MIN)[0].1,
+                "UniRef100_C5CXH0"
+            );
+            assert!(
+                idx.lookup_accession_stem_fast("EGFR_HUMAN", NonZeroU32::MIN)
+                    .is_empty()
+            );
+            assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+        }
+
+        // 2. Vault exceeding pipe ceiling (simulated via ceiling=16 < 66 buckets):
+        //    missing/non-UniProt IDs and bare entry names scan 0 buckets; canonical IDs resolve O(log B).
+        {
+            let _scope = QueryBudgetScope::enter();
+            assert_eq!(
+                idx.lookup_accession_stem_with_pipe_ceiling("P00533", NonZeroU32::MAX, 16)[0].1,
+                "sp|P00533|EGFR_HUMAN"
+            );
+            for miss in [
+                "UPI0000123456",
+                "MGYP000123456",
+                "BGC0001234",
+                "UNKNOWN_ENTRY",
+                "EGFR_HUMAN",
+            ] {
+                assert!(
+                    idx.lookup_accession_stem_with_pipe_ceiling(miss, NonZeroU32::MAX, 16)
+                        .is_empty()
+                );
+            }
+            assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+        }
+
+        // 3. global_uniprot_reference() translates EGFR_HUMAN -> P00533 in O(log B) with 0 scanned buckets
+        //    even on vaults exceeding the pipe-scan ceiling.
+        {
+            let dat = concat!(
+                "ID   EGFR_HUMAN              Reviewed;        1210 AA.\n",
+                "AC   P00533;\n",
+                "GN   Name=EGFR;\n",
+                "OX   NCBI_TaxID=9606;\n",
+                "PE   1: Evidence at protein level;\n",
+                "//\n"
+            );
+            let mut ref_tbl = UniProtReferenceTable::new();
+            ref_tbl.parse_sprot_dat_reader(dat.as_bytes())?;
+            set_global_uniprot_reference(Some(std::sync::Arc::new(ref_tbl)));
+
+            let _scope = QueryBudgetScope::enter();
+            let hits =
+                idx.lookup_accession_stem_with_pipe_ceiling("EGFR_HUMAN", NonZeroU32::MAX, 16);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].1, "sp|P00533|EGFR_HUMAN");
+            assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+        }
+
+        // 4. Zero-alloc is_exclusively_uniref100() with species-decomposed UniRef100_HUMAN tail
+        let mut u_only = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        for i in 0..200u32 {
+            u_only.push_sequence(&format!("UniRef100_A0A{i:03}"), "u", None, None, 100)?;
+        }
+        u_only.push_sequence("UniRef100_HUMAN", "sp_tail", None, None, 100)?;
+        let u_idx = MetadataIndex::from_bytes(&u_only.finish(CsrStringSpool::new())?)?;
+        assert!(u_idx.is_exclusively_uniref100());
+        let _scope = QueryBudgetScope::enter();
+        assert_eq!(
+            u_idx.lookup_accession_stem("sp|A0A005|TEST_HUMAN", NonZeroU32::MIN)[0].1,
+            "UniRef100_A0A005"
+        );
+        assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_prefix_monotonicity_subset_monotonicity_and_cumulative_budget_infallibility()
+    -> anyhow::Result<()> {
+        use crate::config::QueryBudgetScope;
+        use crate::metadata::set_global_uniprot_reference;
+
+        set_global_uniprot_reference(None);
+        let idx = build_66_bucket_mixed_pipe_test_index()?;
+
+        // 1. Compact vault (66 <= 8,192): EGFR_HUMAN resolves even when cumulative QueryBudgetScope
+        //    already exceeds 8,192 buckets (zero silent truncation / OR commutativity).
+        {
+            let _scope = QueryBudgetScope::enter();
+            let _ = QueryBudgetScope::accumulate_accession_buckets(20_000);
+            let hits = idx.lookup_accession_stem("EGFR_HUMAN", NonZeroU32::MAX);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].1, "sp|P00533|EGFR_HUMAN");
+
+            // bitmap_for_accession_prefix prefix monotonicity across 6-char HGNC H2AC11 boundary
+            let bm5 = idx.bitmap_for_accession_prefix("H2AC1", None);
+            let bm6 = idx.bitmap_for_accession_prefix("H2AC11", None);
+            let bm7 = idx.bitmap_for_accession_prefix("H2AC11_", None);
+            assert_eq!(
+                bm6.len(),
+                1,
+                "6-char HGNC prefix H2AC11 must match sp|P0C0S8|H2AC11_HUMAN"
+            );
+            assert!(bm7.is_subset(&bm6) && bm6.is_subset(&bm5));
+            assert_eq!(bm7, bm6);
+        }
+
+        // 2. Vault-constant subset monotonicity on large vaults (ceiling=16 < 66 buckets):
+        //    candidates = Some(c) is ALWAYS strictly equal to (candidates = None) & c with 0 buckets scanned.
+        {
+            let _scope = QueryBudgetScope::enter();
+            let all_unfiltered =
+                idx.bitmap_for_accession_prefix_with_pipe_ceiling("EGFR", None, 16);
+            let mut single_cand = RoaringBitmap::new();
+            single_cand.insert(8_440);
+            let filtered =
+                idx.bitmap_for_accession_prefix_with_pipe_ceiling("EGFR", Some(&single_cand), 16);
+            assert!(all_unfiltered.is_empty());
+            assert_eq!(filtered, &all_unfiltered & &single_cand);
+            assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+        }
+        Ok(())
+    }
 }

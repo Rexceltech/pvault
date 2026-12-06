@@ -28,6 +28,18 @@ struct SurvivingAccBucket {
     slot_mask: [u64; 2],
 }
 
+/// Closed policy governing how `acc_bucket_arena` substring scans interact with `QueryBudgetScope`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AccessionScanBudgetPolicy {
+    /// Accumulate surviving buckets into `QueryBudgetScope` and fail when exceeding `max_buckets`.
+    Enforced(usize),
+    /// Record surviving buckets into `QueryBudgetScope` for observability without aborting
+    /// (used strictly by infallible compact/tiny-vault helpers after pre-scan vault-size gating).
+    ObservedInfallible,
+    /// Unbounded direct scan (preserves `scan_accession_contains*` semantics).
+    Unbounded,
+}
+
 enum AccessionContainsMatcher<'a> {
     NoUnderscore {
         needle_upper: Vec<u8>,
@@ -839,6 +851,19 @@ impl MetadataIndex {
         prefix: &str,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
+        self.bitmap_for_accession_prefix_with_pipe_ceiling(
+            prefix,
+            candidates,
+            crate::metadata::accession::COMPACT_PIPE_ENTRY_SCAN_MAX_BUCKETS,
+        )
+    }
+
+    pub(crate) fn bitmap_for_accession_prefix_with_pipe_ceiling(
+        &self,
+        prefix: &str,
+        candidates: Option<&RoaringBitmap>,
+        pipe_scan_max_buckets: usize,
+    ) -> RoaringBitmap {
         if candidates.is_some_and(RoaringBitmap::is_empty) {
             return RoaringBitmap::new();
         }
@@ -917,9 +942,12 @@ impl MetadataIndex {
                     &mut bm,
                 );
             }
-            if (pipe.has_sp_pipe || pipe.has_tr_pipe) && upper.len() >= 2 {
+            if (pipe.has_sp_pipe || pipe.has_tr_pipe)
+                && upper.len() >= 2
+                && self.bucket_count() <= pipe_scan_max_buckets
+            {
                 let needle = format!("|{upper}");
-                bm |= self.scan_accession_contains_with_candidates(&needle, candidates);
+                bm |= self.scan_accession_contains_observed(&needle, candidates);
             }
         }
         Self::flush_sorted_u32_batch(&mut batch, &mut bm);
@@ -1007,7 +1035,8 @@ impl MetadataIndex {
         }
     }
 
-    /// Probes in $O(1)$ time whether **every** accession in this sorted index begins with `"UniRef100_"`.
+    /// Probes in $O(1)$ time with zero heap allocations whether **every** accession in this
+    /// sorted index begins with `"UniRef100_"`.
     ///
     /// By lexicographical monotonicity of `acc_bucket_arena` (`s_0 <= s_i <= s_{n-1}`), if the
     /// very first entry of bucket `0` and the very last entry of bucket `n_buckets - 1` both
@@ -1025,9 +1054,19 @@ impl MetadataIndex {
         {
             return false;
         }
+        if n > 1
+            && !self
+                .bucket_first_stem_cmp(n - 1, "UniRef100_")
+                .is_some_and(|(_, starts)| starts)
+        {
+            return false;
+        }
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         let mut last_starts = false;
-        self.scan_bucket(n - 1, ACC_BUCKET_SIZE, |_, acc_str, _| {
-            last_starts = acc_str.starts_with("UniRef100_");
+        self.scan_bucket_raw(n - 1, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
+            last_starts =
+                cmp_stem_and_species_bytes(stem_bytes, raw_slot.sp_id, sp_lookup, b"UniRef100_").1;
             true
         });
         last_starts
@@ -1147,10 +1186,28 @@ impl MetadataIndex {
         needle: &str,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        self.try_scan_accession_contains_with_candidates_and_max_buckets(
+        self.try_scan_accession_contains_inner(
             needle,
             candidates,
-            usize::MAX,
+            AccessionScanBudgetPolicy::Unbounded,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Infallible compact/tiny-vault substring scan that records surviving buckets into
+    /// `QueryBudgetScope` for observability without failing on cumulative query budgets
+    /// (`INV-ACC-STEM-O-LOG-B-1`, `INV-ACC-PREFIX-BOUNDED-PIPE-3`). Callers MUST enforce
+    /// a pre-scan vault-level `bucket_count() <= ceiling` gate before invoking this method.
+    #[must_use]
+    pub(in crate::metadata) fn scan_accession_contains_observed(
+        &self,
+        needle: &str,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        self.try_scan_accession_contains_inner(
+            needle,
+            candidates,
+            AccessionScanBudgetPolicy::ObservedInfallible,
         )
         .unwrap_or_default()
     }
@@ -1182,6 +1239,20 @@ impl MetadataIndex {
         candidates: Option<&RoaringBitmap>,
         max_buckets: usize,
     ) -> anyhow::Result<RoaringBitmap> {
+        let policy = if max_buckets == usize::MAX {
+            AccessionScanBudgetPolicy::Unbounded
+        } else {
+            AccessionScanBudgetPolicy::Enforced(max_buckets)
+        };
+        self.try_scan_accession_contains_inner(needle, candidates, policy)
+    }
+
+    fn try_scan_accession_contains_inner(
+        &self,
+        needle: &str,
+        candidates: Option<&RoaringBitmap>,
+        policy: AccessionScanBudgetPolicy,
+    ) -> anyhow::Result<RoaringBitmap> {
         if candidates.is_some_and(RoaringBitmap::is_empty) {
             return Ok(RoaringBitmap::new());
         }
@@ -1212,7 +1283,7 @@ impl MetadataIndex {
         {
             let surviving =
                 self.collect_sparse_surviving_acc_buckets(cands, n_buckets, num_seqs, needle_mask);
-            Self::enforce_accession_scan_bucket_budget(surviving.len(), max_buckets)?;
+            Self::enforce_accession_scan_bucket_budget(surviving.len(), policy)?;
             if surviving.is_empty() {
                 return Ok(RoaringBitmap::new());
             }
@@ -1247,7 +1318,7 @@ impl MetadataIndex {
                 .filter(|&b| (self.bucket_trigram_bloom(b) & needle_mask) == needle_mask)
                 .collect()
         };
-        Self::enforce_accession_scan_bucket_budget(surviving_buckets.len(), max_buckets)?;
+        Self::enforce_accession_scan_bucket_budget(surviving_buckets.len(), policy)?;
         if surviving_buckets.is_empty() {
             return Ok(RoaringBitmap::new());
         }
@@ -1491,20 +1562,30 @@ impl MetadataIndex {
     #[inline]
     fn enforce_accession_scan_bucket_budget(
         total_surviving_buckets: usize,
-        max_buckets: usize,
+        policy: AccessionScanBudgetPolicy,
     ) -> anyhow::Result<()> {
-        if max_buckets == usize::MAX {
-            return Ok(());
+        match policy {
+            AccessionScanBudgetPolicy::Unbounded => Ok(()),
+            AccessionScanBudgetPolicy::ObservedInfallible => {
+                let _ = crate::config::QueryBudgetScope::accumulate_accession_buckets(
+                    total_surviving_buckets,
+                );
+                Ok(())
+            }
+            AccessionScanBudgetPolicy::Enforced(max_buckets) => {
+                let effective_buckets =
+                    crate::config::QueryBudgetScope::accumulate_accession_buckets(
+                        total_surviving_buckets,
+                    );
+                if effective_buckets <= max_buckets {
+                    return Ok(());
+                }
+                let approx_seqs = effective_buckets.saturating_mul(ACC_BUCKET_SIZE);
+                anyhow::bail!(
+                    "Accession substring scan requires decompressing {effective_buckets} accession buckets (up to {approx_seqs} sequences), exceeding the interactive accession scan budget (max {max_buckets} buckets); use exact 'accession = ...' or prefix 'accession ^= ...', or narrow the query with selective indexed filters (tax_id, clade, family, gene, reviewed, has_3d, is_centroid, len, or 1D biophysics)"
+                )
+            }
         }
-        let effective_buckets =
-            crate::config::QueryBudgetScope::accumulate_accession_buckets(total_surviving_buckets);
-        if effective_buckets <= max_buckets {
-            return Ok(());
-        }
-        let approx_seqs = effective_buckets.saturating_mul(ACC_BUCKET_SIZE);
-        anyhow::bail!(
-            "Accession substring scan requires decompressing {effective_buckets} accession buckets (up to {approx_seqs} sequences), exceeding the interactive accession scan budget (max {max_buckets} buckets); use exact 'accession = ...' or prefix 'accession ^= ...', or narrow the query with selective indexed filters (tax_id, clade, family, gene, reviewed, has_3d, is_centroid, len, or 1D biophysics)"
-        )
     }
 }
 

@@ -436,3 +436,73 @@ fn test_s3a_vault_empirical_plan7_insertions_and_pvep_roundtrip() {
         fit_loop.delta_e_indep.to_bits()
     );
 }
+
+#[test]
+fn test_resolve_domain_architecture_and_single_seq_o1_zero_bucket_scan() {
+    use pvault_core::types::SeqId;
+    use pvault_query::reader::lookup::build_single_seq_domain_architecture;
+    use pvault_storage::config::QueryBudgetScope;
+
+    let pfam_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID C1_1\n",
+        "#=GF AC PF00130.1\n",
+        "sp|P05130|KPCA_HUMAN/10-21 ACDEFGHIKLMN\n",
+        "tr|Q5YFH4|Q5YFH4_9VIRU/5-16 MNPQRSTVWYAC\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Pkinase\n",
+        "#=GF AC PF00069.1\n",
+        "sp|P05130|KPCA_HUMAN/40-51 PQRSTVWYACDE\n",
+        "//\n"
+    );
+    let u30_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID UniRef100_P80972\n",
+        "#=GF AC UniRef100_P80972\n",
+        "UniRef100_P80972 ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pfam_path = tmp.path().join("pfam_pipe.pvault");
+    let u30_path = tmp.path().join("uniref30.pvault");
+    for (path, sto) in [(&pfam_path, pfam_sto), (&u30_path, u30_sto)] {
+        let mut w = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).unwrap();
+        w.finish(path).unwrap();
+    }
+
+    let pfam_reader = VaultReader::open(LocalMmapStorage::open(&pfam_path).unwrap()).unwrap();
+    let u30_reader = VaultReader::open(LocalMmapStorage::open(&u30_path).unwrap()).unwrap();
+    assert!(u30_reader.metadata().is_exclusively_uniref100());
+
+    let _scope = QueryBudgetScope::enter();
+    // UniRef100-prefixed query stitches sp|P05130|KPCA_HUMAN bricks in O(log B) with 0 bucket scans
+    let arch = pfam_reader
+        .resolve_domain_architecture("UniRef100_P05130")
+        .unwrap();
+    assert_eq!(arch.uniprot_stem, "P05130");
+    assert_eq!(arch.bricks.len(), 2);
+    assert_eq!(arch.bricks[0].family_name, "PF00130");
+    assert_eq!(arch.bricks[1].family_name, "PF00069");
+
+    // Missing canonical accession on sp|/tr| vault returns empty with 0 bucket scans
+    let miss = pfam_reader
+        .resolve_domain_architecture("UniRef100_P80972")
+        .unwrap();
+    assert!(miss.bricks.is_empty());
+
+    // O(1) single-seq builder matches resolve_domain_architecture field-for-field
+    let sid0 = SeqId::new(0).unwrap();
+    let direct = build_single_seq_domain_architecture(&u30_reader, sid0, "UniRef100_P80972")
+        .expect("single-seq domain architecture");
+    let via_stem = u30_reader
+        .resolve_domain_architecture("UniRef100_P80972")
+        .unwrap();
+    assert_eq!(direct, via_stem);
+    assert_eq!(direct.uniprot_stem, "P80972");
+    assert_eq!(direct.bricks.len(), 1);
+    assert_eq!(direct.bricks[0].accession, "UniRef100_P80972");
+    assert_eq!(QueryBudgetScope::accumulate_accession_buckets(0), 0);
+}

@@ -1629,6 +1629,8 @@ impl<S: VaultStorage> VaultService<S> {
             LookupQuery::AccessionStem { stem, limit } => (stem, limit),
             LookupQuery::BySeqId(_) | LookupQuery::BySequenceHash { .. } => return,
         };
+        // `AllowPipeScan` enforces `COMPACT_PIPE_ENTRY_SCAN_MAX_BUCKETS` (`<= 8,192` buckets),
+        // keeping large `.pdom` vaults (`pfam_a`) strictly $O(\log B)$ (`INV-ACC-STEM-O-LOG-B-1`).
         let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_stem(
             self.reader.as_ref(),
             raw_probe,
