@@ -163,7 +163,7 @@ pub fn query_prosite_candidate_clusters(
     pattern: &PrositePattern,
     index: &pvault_storage::format::PinnedIndexView<'_>,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<pvault_core::types::ClusterId>> {
     let branches = pattern.branches();
     let num_clusters = index.num_clusters();
     if branches.is_empty()

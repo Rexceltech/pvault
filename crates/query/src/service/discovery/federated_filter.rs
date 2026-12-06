@@ -10,7 +10,7 @@ use crate::dsl::{
     QueryExplainTargetMode,
 };
 use crate::reader::CentroidProfile;
-use crate::service::filter::{ClusterPageMaterializeOpts, RankedClusterKey};
+use crate::service::filter::{ClusterPageMaterializeOpts, MatchedClusterCount, RankedClusterKey};
 use crate::service::{
     MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto, VaultService,
 };
@@ -365,9 +365,7 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage, N: AsRef<str> + S
     let per_vault_exprs =
         prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
     let summary_only_page = FilterPageRequest::summary_only()
-        .with_sort(sort_chain.primary())
         .with_sort_chain(sort_chain)
-        .with_histograms(FilterHistogramPolicy::SkipHistograms)
         .with_float_precision(spec.float_precision());
     let per_vault: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = svc_refs
         .par_iter()
@@ -773,9 +771,8 @@ pub fn federated_evaluate_vault_bitmaps_with_summary<S: VaultStorage, N: AsRef<s
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
     let per_vault_exprs =
         prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
-    let summary_only_page = FilterPageRequest::summary_only()
-        .with_histograms(FilterHistogramPolicy::SkipHistograms)
-        .with_float_precision(spec.float_precision());
+    let summary_only_page =
+        FilterPageRequest::summary_only().with_float_precision(spec.float_precision());
     let per_vault: Vec<(String, VaultService<S>, MetadataFilterReport)> = svc_refs
         .par_iter()
         .enumerate()
@@ -960,9 +957,8 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + S
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
     let per_vault_exprs =
         prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
-    let summary_page = FilterPageRequest::summary_only()
-        .with_histograms(FilterHistogramPolicy::SkipHistograms)
-        .with_float_precision(spec.float_precision());
+    let summary_page =
+        FilterPageRequest::summary_only().with_float_precision(spec.float_precision());
     let per_vault_evals: Vec<PerVaultClusterEval<'_, S>> = svc_refs
         .par_iter()
         .enumerate()
@@ -1156,11 +1152,8 @@ pub fn encode_cluster_centroid_fasta<S: VaultStorage>(
         let Some((_, svc)) = svc_refs.get(svc_idx) else {
             continue;
         };
-        let Some(sid) = SeqId::new(c.centroid_seq_id) else {
-            continue;
-        };
         scratch.clear();
-        let Ok(seq) = svc.reader().decode_sequence(sid) else {
+        let Ok(seq) = svc.reader().decode_sequence(c.centroid_seq_id) else {
             continue;
         };
         scratch.extend_from_slice(&seq);
@@ -1257,14 +1250,24 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
     )
 }
 
+/// Grouped batch of raw sequence IDs belonging to a single vault index (`vault_idx`).
+struct VaultSeqBatch {
+    vault_idx: usize,
+    raw_seq_ids: Vec<u32>,
+}
+
 fn encode_fasta_selections<S: VaultStorage>(
     svc_refs: &[FederatedVaultServiceRef<'_, S>],
-    selections: Vec<(usize, Vec<u32>)>,
+    selections: Vec<VaultSeqBatch>,
 ) -> Vec<u8> {
     let mut fasta_out = Vec::with_capacity(selections.len().min(512) * 256 + 128);
     let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
 
-    for (svc_idx, raw_ids) in selections {
+    for VaultSeqBatch {
+        vault_idx: svc_idx,
+        raw_seq_ids: raw_ids,
+    } in selections
+    {
         let Some((_, svc)) = svc_refs.get(svc_idx) else {
             continue;
         };
@@ -1326,7 +1329,10 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
         let selections = if raw_ids.is_empty() {
             Vec::new()
         } else {
-            vec![(0, raw_ids)]
+            vec![VaultSeqBatch {
+                vault_idx: 0,
+                raw_seq_ids: raw_ids,
+            }]
         };
         return Ok(encode_fasta_selections(&svc_refs, selections));
     }
@@ -1629,10 +1635,12 @@ fn finalize_top_taxon_counts(
 ) -> Vec<TaxonCountDto> {
     let mut list: Vec<TaxonCountDto> = map
         .into_iter()
-        .map(|(tax_id, (taxon_label, count))| TaxonCountDto {
-            tax_id,
-            taxon_label,
-            count,
+        .filter_map(|(raw_tax_id, (taxon_label, count))| {
+            Some(TaxonCountDto {
+                tax_id: TaxId::new(raw_tax_id)?,
+                taxon_label,
+                count,
+            })
         })
         .collect();
     list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
@@ -1987,29 +1995,35 @@ fn materialize_metric_seq_page<S: VaultStorage>(
     ))
 }
 
-fn group_ranked_slice_by_vault(slice: &[(usize, RankedMultiKeySeqId)]) -> Vec<(usize, Vec<u32>)> {
-    let mut out: Vec<(usize, Vec<u32>)> = Vec::new();
+fn group_ranked_slice_by_vault(slice: &[(usize, RankedMultiKeySeqId)]) -> Vec<VaultSeqBatch> {
+    let mut out: Vec<VaultSeqBatch> = Vec::new();
     for &(v_rank, ranked) in slice {
-        if let Some((last_idx, last_vec)) = out.last_mut()
-            && *last_idx == v_rank
+        if let Some(last) = out.last_mut()
+            && last.vault_idx == v_rank
         {
-            last_vec.push(ranked.raw_seq_id);
+            last.raw_seq_ids.push(ranked.raw_seq_id);
         } else {
-            out.push((v_rank, vec![ranked.raw_seq_id]));
+            out.push(VaultSeqBatch {
+                vault_idx: v_rank,
+                raw_seq_ids: vec![ranked.raw_seq_id],
+            });
         }
     }
     out
 }
 
-fn group_vault_winners_to_raw_ids(winners: &[(usize, u32)]) -> Vec<(usize, Vec<u32>)> {
-    let mut out: Vec<(usize, Vec<u32>)> = Vec::new();
+fn group_vault_winners_to_raw_ids(winners: &[(usize, u32)]) -> Vec<VaultSeqBatch> {
+    let mut out: Vec<VaultSeqBatch> = Vec::new();
     for &(idx, raw_id) in winners {
-        if let Some((last_idx, last_vec)) = out.last_mut()
-            && *last_idx == idx
+        if let Some(last) = out.last_mut()
+            && last.vault_idx == idx
         {
-            last_vec.push(raw_id);
+            last.raw_seq_ids.push(raw_id);
         } else {
-            out.push((idx, vec![raw_id]));
+            out.push(VaultSeqBatch {
+                vault_idx: idx,
+                raw_seq_ids: vec![raw_id],
+            });
         }
     }
     out
@@ -2021,7 +2035,7 @@ fn select_federated_metric_vault_raw_ids<S: VaultStorage>(
     per_vault_exprs: Option<&[FilterExpr]>,
     page: FilterPageRequest,
     sort: FilterSortOrder,
-) -> anyhow::Result<Vec<(usize, Vec<u32>)>> {
+) -> anyhow::Result<Vec<VaultSeqBatch>> {
     let take_limit = usize::from(page.limit);
     let merged = select_federated_metric_ranked_entries_for_expr(
         svc_refs,
@@ -2042,7 +2056,7 @@ fn select_federated_vault_raw_ids<S: VaultStorage>(
     page: FilterPageRequest,
     expr: Option<&FilterExpr>,
     per_vault_exprs: Option<&[FilterExpr]>,
-) -> anyhow::Result<Vec<(usize, Vec<u32>)>> {
+) -> anyhow::Result<Vec<VaultSeqBatch>> {
     let sort_chain = page.effective_sort_chain();
     crate::dsl::eval::validate_sort_chain_window(page, sort_chain)?;
     if page.limit == 0 {
@@ -2090,7 +2104,7 @@ fn select_ordinal_vault_raw_ids<'a, S, I>(
     offset: u64,
     take_limit: usize,
     sort: FilterSortOrder,
-) -> anyhow::Result<Vec<(usize, Vec<u32>)>>
+) -> anyhow::Result<Vec<VaultSeqBatch>>
 where
     S: VaultStorage + 'a,
     I: Iterator<Item = (usize, &'a VaultBitmapRef<'a, S>)>,
@@ -2116,7 +2130,10 @@ where
         remaining_skip = 0;
         remaining_take = remaining_take.saturating_sub(ids.len());
         if !ids.is_empty() {
-            out.push((idx, ids));
+            out.push(VaultSeqBatch {
+                vault_idx: idx,
+                raw_seq_ids: ids,
+            });
         }
     }
     Ok(out)
@@ -2240,10 +2257,15 @@ fn materialize_ranked_cluster_winners<S: VaultStorage>(
         return Vec::new();
     }
     let winners = &merged[start..end];
-    let mut per_vault_pairs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); svc_refs.len()];
+    let mut per_vault_pairs: Vec<Vec<MatchedClusterCount>> = vec![Vec::new(); svc_refs.len()];
     for &(v_rank, key) in winners {
-        if let Some(bucket) = per_vault_pairs.get_mut(v_rank) {
-            bucket.push((key.raw_cid, key.matched_member_count));
+        if let Some(bucket) = per_vault_pairs.get_mut(v_rank)
+            && let Some(cluster_id) = ClusterId::new(key.raw_cid)
+        {
+            bucket.push(MatchedClusterCount {
+                cluster_id,
+                matched_member_count: key.matched_member_count,
+            });
         }
     }
     let mut per_vault_iters: Vec<std::vec::IntoIter<FilteredClusterRecordDto>> = svc_refs

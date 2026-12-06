@@ -640,8 +640,8 @@ impl<S: VaultStorage> VaultService<S> {
         let distinct_tax_count = tax_counts.len();
         let mut top_tax_ids: Vec<TaxonCountDto> = tax_counts
             .into_iter()
-            .map(|(t, count)| TaxonCountDto {
-                tax_id: t.get(),
+            .map(|(tax_id, count)| TaxonCountDto {
+                tax_id,
                 taxon_label: String::new(),
                 count,
             })
@@ -649,9 +649,7 @@ impl<S: VaultStorage> VaultService<S> {
         top_tax_ids.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
         top_tax_ids.truncate(10);
         for entry in &mut top_tax_ids {
-            if let Some(tid) = TaxId::new(entry.tax_id) {
-                entry.taxon_label = meta_index.taxon_display_label(tid);
-            }
+            entry.taxon_label = meta_index.taxon_display_label(entry.tax_id);
         }
         let mean_pct_id = if evaluated_members > 0 {
             sum_pct_id / u64::from(evaluated_members)

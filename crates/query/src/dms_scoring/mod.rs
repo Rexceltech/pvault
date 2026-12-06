@@ -22,7 +22,7 @@ pub use backbone::{
 };
 use backbone::{
     build_3d_contacts_from_backbone, compute_wt_mpnn_context_from_backbone,
-    load_standalone_pdb_backbone,
+    load_standalone_pdb_backbone, resolved_backbone_with_oligomer_context,
 };
 pub use scorers::{
     INDEL_STREAM_WINDOW_SIZE, MutantSpecError, MutantSpecWtPolicy, parse_csv_line,
@@ -35,14 +35,17 @@ use scorers::{
 };
 
 use crate::reader::epistasis_pool::{
-    ExcisedHostSearchPolicy, POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT,
-    POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR,
-    POOLED_EPISTASIS_MAX_QUERY_LEN, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams,
-    StagedSequencePool, admits_domain_fallback_hit,
-    build_epistasis_table_from_external_flat_msa_with_gemme_stream,
+    ExcisedHostSearchPolicy, POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID,
+    POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR, POOLED_EPISTASIS_MAX_QUERY_LEN,
+    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, StagedSequencePool,
+    admits_domain_fallback_hit, build_epistasis_table_from_external_flat_msa_with_gemme_stream,
     build_epistasis_table_from_external_flat_msa_with_scope,
     build_subfamily_weighted_cluster_epistasis_table, excised_domain_host_bounds,
     stage_pooled_sequence_msa_with_env_vaults,
+};
+use crate::reader::p3d_backbone::{
+    BackboneResolvePolicy, BackboneSliceInput, resolve_p3d_backbone_with_policy,
+    slice_quality_and_gap_runs,
 };
 use crate::reader::structural_msa_aug::{
     Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig, StructuralMsaAugInput,
@@ -51,16 +54,16 @@ use crate::reader::{
     HoistedTableBuildSpec, HomologSearchParams, VaultConservationExt, VaultEpistasisExt,
     VaultSearchExt,
 };
-use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use crate::service::{MpnnModelSet, MpnnRuntimeStatus};
 use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
+#[cfg(test)]
 use pvault_3d::nerf::PolymerGapRun;
 use pvault_core::epistasis::{
     ApcMiInitMode, GemmeDistanceScope, HoistedClusterEpistasisTable, MAX_CONSTRUCT_SEQ_LEN,
     MAX_GEMME_STREAMING_ROWS, MpnnEnsembleScale, MpnnScaleInput, PottsColumnScope,
     PottsSolvePolicy,
 };
-use pvault_core::types::{ClusterId, P3dChainId, Residue};
+use pvault_core::types::{ClusterId, Residue};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::reader::StructureVaultReader;
@@ -298,8 +301,8 @@ pub fn search_best_pfam_fallback_cluster(
     let params = HomologSearchParams {
         min_pct_id: POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID,
         centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
-            min_len: host_bounds.0,
-            max_len: host_bounds.1,
+            min_len: host_bounds.min_len,
+            max_len: host_bounds.max_len,
         },
         ..HomologSearchParams::default()
     };
@@ -697,8 +700,8 @@ fn resolve_standalone_msa_table(
 
 /// Slices a reconstructed [`ResolvedBackbone`] to the half-open residue interval `[s0..e0)`,
 /// preserving canonical Solution NMR empty-`quality_q` elision, failing closed on malformed
-/// non-empty `quality_q` tracks, and rebasing strictly interior post-break
-/// [`PolymerGapRun::atom_idx`] indices (`s0 < atom_idx < e0` -> `atom_idx - s0`)
+/// non-empty `quality_q` tracks or unannotated predicted chains, and rebasing strictly interior
+/// post-break [`pvault_3d::nerf::PolymerGapRun::atom_idx`] indices (`s0 < atom_idx < e0` -> `atom_idx - s0`)
 /// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
 #[must_use]
 pub fn slice_resolved_backbone_span(
@@ -708,42 +711,21 @@ pub fn slice_resolved_backbone_span(
     max_residues: usize,
 ) -> Option<ResolvedBackbone> {
     let n = bb.residues.len();
-    if bb.atoms0.len() != n || s0 >= e0 || e0 > n {
-        return None;
-    }
-    if !bb.quality_q.is_empty() && bb.quality_q.len() != n {
-        return None;
-    }
-    let slice_len = e0 - s0;
-    if slice_len < 10 || slice_len > max_residues {
-        return None;
-    }
-    let quality_q = if bb.quality_q.is_empty() {
-        Vec::new()
-    } else {
-        bb.quality_q[s0..e0].to_vec()
-    };
+    let (quality_q, gap_runs) = slice_quality_and_gap_runs(&BackboneSliceInput {
+        residue_len: n,
+        atoms_len: bb.atoms0.len(),
+        is_experimental: bb.is_experimental,
+        quality_q: &bb.quality_q,
+        gap_runs: &bb.gap_runs,
+        start0: s0,
+        end0: e0,
+        max_residues,
+    })?;
     let oligomer_interface_mask = bb
         .oligomer_interface_mask
         .as_deref()
         .filter(|mask| mask.len() == n)
         .map(|mask| mask[s0..e0].to_vec());
-    let gap_runs: Vec<PolymerGapRun> = bb
-        .gap_runs
-        .iter()
-        .filter_map(|g| {
-            let idx = usize::from(g.atom_idx);
-            if idx > s0 && idx < e0 {
-                let rebased = u16::try_from(idx - s0).ok()?;
-                Some(PolymerGapRun {
-                    atom_idx: rebased,
-                    missing_residues: g.missing_residues,
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
     Some(ResolvedBackbone {
         residues: bb.residues[s0..e0].to_vec(),
         atoms0: bb.atoms0[s0..e0].to_vec(),
@@ -765,70 +747,17 @@ pub fn resolve_p3d_backbone_with_excised_slicing(
     wt: &[Residue],
     max_residues: usize,
 ) -> Option<ResolvedBackbone> {
-    if let Some(bb) = resolve_p3d_backbone_for_seq(p3d, wt, max_residues) {
-        return Some(bb);
-    }
-    let host_bounds = excised_domain_host_bounds(wt.len())?;
-    let search_params = HomologSearchParams {
-        min_pct_id: 40,
-        centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
-            min_len: host_bounds.0,
-            max_len: host_bounds.1,
-        },
-        ..HomologSearchParams::default()
-    };
-    let mut hits = p3d
-        .companion_p1d()
-        .search_homologous_clusters_with_params(wt, &search_params);
-    hits.retain(|h| {
-        h.cov_query >= POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT && h.pct_id_aligned >= 50
-    });
-    hits.sort_by(|a, b| {
-        b.pct_id_aligned
-            .cmp(&a.pct_id_aligned)
-            .then_with(|| b.cov_query.cmp(&a.cov_query))
-            .then_with(|| b.alignment_score.cmp(&a.alignment_score))
-    });
-    let mpnn_budget = max_residues.min(MAX_MPNN_RESIDUES);
-    for hit in hits.into_iter().take(4) {
-        let Some(cid) = P3dChainId::new(hit.cluster_id.get()) else {
-            continue;
-        };
-        let Ok(chain) = p3d.load_chain(cid) else {
-            continue;
-        };
-        // Verify exact `.p1d`-to-`.p3d` coordinate frame parity before interpreting `centroid_span`.
-        if usize::from(hit.centroid_len) != chain.residues.len() {
-            continue;
-        }
-        let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues) else {
-            continue;
-        };
-        if atoms0.len() != chain.residues.len() {
-            continue;
-        }
-        let full_bb = ResolvedBackbone {
-            residues: chain.residues,
-            atoms0,
-            gap_runs: chain.ensemble.state0.gap_runs,
-            is_experimental: chain.source.is_experimental(),
-            quality_q: chain.ensemble.state0.quality_q,
-            oligomer_interface_mask: None,
-            oligomer_partner_context: None,
-        };
-        let s0 = usize::from(hit.centroid_span.start_1based().saturating_sub(1));
-        let e0 = usize::from(hit.centroid_span.end_1based()).min(full_bb.residues.len());
-        if let Some(mut sliced) = slice_resolved_backbone_span(&full_bb, s0, e0, max_residues) {
-            if let Some(ctx) =
-                resolve_pv3dasm2_oligomer_context(p3d, cid, &sliced.atoms0, mpnn_budget)
-            {
-                sliced.oligomer_interface_mask = ctx.interface_mask;
-                sliced.oligomer_partner_context = ctx.partner_context;
-            }
-            return Some(sliced);
-        }
-    }
-    None
+    let resolved = resolve_p3d_backbone_with_policy(
+        p3d,
+        wt,
+        max_residues,
+        BackboneResolvePolicy::DMS_WITH_EXCISED_SLICING,
+    )?;
+    Some(resolved_backbone_with_oligomer_context(
+        p3d,
+        resolved,
+        max_residues,
+    ))
 }
 
 fn resolve_assay_backbone(

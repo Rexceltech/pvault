@@ -21,7 +21,8 @@ use super::{
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
 use pvault_core::types::{
-    MAX_FEDERATED_VAULTS, PfamTier, ProvenancePreset, VaultGroupSpec, VaultGroupTarget,
+    MAX_FEDERATED_VAULTS, PfamTier, ProvenancePreset, VaultGroupName, VaultGroupSpec,
+    VaultGroupTarget, VaultIdentifier,
 };
 use pvault_storage::backend::VaultStorage;
 use smallvec::SmallVec;
@@ -942,8 +943,8 @@ fn select_auto_discovered_cluster_winner<S: VaultStorage>(
 pub struct VaultCatalog<S: VaultStorage> {
     default_vault_name: String,
     default_service: VaultService<S>,
-    named_vaults: HashMap<String, VaultService<S>>,
-    vault_groups: HashMap<String, Vec<String>>,
+    named_vaults: HashMap<VaultIdentifier, VaultService<S>>,
+    vault_groups: HashMap<VaultGroupName, Vec<VaultIdentifier>>,
     domain_vaults: Vec<Arc<VaultReader<S>>>,
     mpnn_models: Option<Arc<MpnnModelSet>>,
     mpnn_status: MpnnRuntimeStatus,
@@ -1019,10 +1020,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
     }
 
     /// Deterministically selects the highest-priority reviewed Swiss-Prot reference vault from a
-    /// `BTreeMap<String, Arc<VaultReader<S>>>` (`INV-S1B-CATALOG-PERMUTATION-INVARIANCE-5`).
+    /// `BTreeMap<VaultIdentifier, Arc<VaultReader<S>>>` (`INV-S1B-CATALOG-PERMUTATION-INVARIANCE-5`).
     #[must_use]
     pub fn select_reviewed_reference_vault_from_map(
-        vaults: &BTreeMap<String, Arc<VaultReader<S>>>,
+        vaults: &BTreeMap<VaultIdentifier, Arc<VaultReader<S>>>,
     ) -> Option<Arc<VaultReader<S>>> {
         Self::select_reviewed_reference_vault_from_slice(
             vaults.iter().map(|(name, reader)| (name.as_str(), reader)),
@@ -1072,7 +1073,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
 
         for (stem, svc) in &self.named_vaults {
             let reader = svc.reader();
-            if !Self::is_reviewed_reference_vault(stem, reader) {
+            if !Self::is_reviewed_reference_vault(stem.as_str(), reader) {
                 continue;
             }
             let cand_rank = Self::reviewed_reference_rank(Some(stem.as_str()), reader);
@@ -1233,16 +1234,21 @@ impl<S: VaultStorage> VaultCatalog<S> {
 
     /// Sets the default vault name (canonicalized to bare stem, `INV-MCP-CATALOG-CANONICAL-STEM-1`)
     /// and re-stamps `default_service` so [`crate::dsl::ScopedBitmap`] ownership and reviewed
-    /// reference reconciliation stay synchronized.
+    /// reference reconciliation stay synchronized. Invalid or empty stems abort atomically with
+    /// zero state mutation.
     #[inline]
     pub fn set_default_vault_name(&mut self, name: impl Into<String>) {
         let raw = name.into();
         let canonical = Self::canonical_vault_stem(&raw);
-        if !canonical.is_empty() {
-            canonical.clone_into(&mut self.default_vault_name);
-            self.default_service = self.default_service.clone().with_vault_name(canonical);
-            self.reconcile_reviewed_reference_vault();
-        }
+        let Ok(validated) = VaultIdentifier::new(canonical) else {
+            return;
+        };
+        validated.as_str().clone_into(&mut self.default_vault_name);
+        self.default_service = self
+            .default_service
+            .clone()
+            .with_vault_name(validated.as_str());
+        self.reconcile_reviewed_reference_vault();
     }
 
     /// Updates the default [`VaultService`], cross-attaching companion `domain_vaults` and
@@ -1278,7 +1284,15 @@ impl<S: VaultStorage> VaultCatalog<S> {
     /// companion `domain_vaults` and reconciling `reviewed_reference_vault` order-independently
     /// across all previously and newly registered services
     /// (`INV-AUDIT-CROSS-VAULT-PDOM-6`, `INV-MCP-CATALOG-CANONICAL-STEM-1`).
+    ///
+    /// Validates [`VaultIdentifier`] strictly before mutating any catalog state so rejected stems
+    /// never leak companion vaults, MPNN handles, or reviewed-reference attachments.
     pub fn insert_named_vault(&mut self, name: impl Into<String>, service: VaultService<S>) {
+        let raw = name.into();
+        let canonical_str = Self::canonical_vault_stem(&raw);
+        let Ok(canonical_id) = VaultIdentifier::new(canonical_str) else {
+            return;
+        };
         if service.reader().domain_sidecar().is_some() {
             self.register_domain_vault(Arc::clone(service.reader()));
         }
@@ -1297,32 +1311,37 @@ impl<S: VaultStorage> VaultCatalog<S> {
         if let Some(pre_ref) = service.reviewed_reference_vault() {
             self.record_explicit_reviewed_candidate(None, Arc::clone(pre_ref));
         }
-        let raw = name.into();
-        let canonical = Self::canonical_vault_stem(&raw).to_owned();
         let enriched = service
             .with_domain_vaults(self.domain_vaults.clone())
             .with_mpnn_bundle(ResolvedMpnnBundle {
                 models: self.mpnn_models.clone(),
                 status: self.mpnn_status.clone(),
             })
-            .with_vault_name(&canonical);
-        self.named_vaults.insert(canonical, enriched);
+            .with_vault_name(canonical_id.as_str());
+        self.named_vaults.insert(canonical_id, enriched);
         self.reconcile_reviewed_reference_vault();
     }
 
-    /// Registers a named vault group (`group_name -> Vec<canonical_member_stem>`).
+    /// Registers a named vault group (`VaultGroupName -> Vec<VaultIdentifier>`).
+    ///
+    /// Validates `group_name` and member identifiers before mutating `self.vault_groups`.
     #[inline]
     pub fn insert_vault_group(&mut self, group_name: impl Into<String>, members: Vec<String>) {
-        let mut canonical_members = Vec::with_capacity(members.len());
+        let raw_group = group_name.into();
+        let Ok(group_key) = VaultGroupName::new(&raw_group) else {
+            return;
+        };
+        let mut canonical_members: Vec<VaultIdentifier> = Vec::with_capacity(members.len());
         for m in members {
             let stem = Self::canonical_vault_stem(&m);
-            if !stem.is_empty() && !canonical_members.iter().any(|ex: &String| ex == stem) {
-                canonical_members.push(stem.to_owned());
+            if let Ok(member_id) = VaultIdentifier::new(stem)
+                && !canonical_members.contains(&member_id)
+            {
+                canonical_members.push(member_id);
             }
         }
         if !canonical_members.is_empty() {
-            self.vault_groups
-                .insert(group_name.into(), canonical_members);
+            self.vault_groups.insert(group_key, canonical_members);
         }
     }
 
@@ -1336,14 +1355,14 @@ impl<S: VaultStorage> VaultCatalog<S> {
     /// Returns the configured vault groups map.
     #[inline]
     #[must_use]
-    pub const fn vault_groups(&self) -> &HashMap<String, Vec<String>> {
+    pub const fn vault_groups(&self) -> &HashMap<VaultGroupName, Vec<VaultIdentifier>> {
         &self.vault_groups
     }
 
     /// Returns the named vaults map.
     #[inline]
     #[must_use]
-    pub const fn named_vaults(&self) -> &HashMap<String, VaultService<S>> {
+    pub const fn named_vaults(&self) -> &HashMap<VaultIdentifier, VaultService<S>> {
         &self.named_vaults
     }
 
@@ -1354,7 +1373,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
         let mut names: Vec<String> = self
             .named_vaults
             .keys()
-            .map(|k| Self::canonical_vault_stem(k).to_owned())
+            .map(|k| Self::canonical_vault_stem(k.as_str()).to_owned())
             .collect();
         let default_stem = Self::canonical_vault_stem(&self.default_vault_name);
         if names.is_empty()
@@ -1395,7 +1414,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
             return Some((stem.to_owned(), svc.clone()));
         }
         let with_ext = format!("{stem}.pvault");
-        if let Some(svc) = self.named_vaults.get(&with_ext) {
+        if let Some(svc) = self.named_vaults.get(with_ext.as_str()) {
             return Some((stem.to_owned(), svc.clone()));
         }
         if let Some((parent_vault, tier)) = VaultService::<S>::parse_pfam_tier_vault_alias(stem) {
@@ -1470,7 +1489,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
         if let Some(members) = self.vault_groups.get(effective) {
             let mut out = Vec::with_capacity(members.len());
             for m in members {
-                if let Some(pair) = self.resolve_single_named_vault(m) {
+                if let Some(pair) = self.resolve_single_named_vault(m.as_str()) {
                     out.push(pair);
                 }
             }
@@ -1592,20 +1611,20 @@ impl<S: VaultStorage> VaultCatalog<S> {
         }
     }
 
-    /// Resolves a concrete key in a `BTreeMap<String, V>` matching either `raw` or `"{raw}.pvault"`.
+    /// Resolves a concrete key in a `BTreeMap<VaultIdentifier, V>` matching either `raw` or `"{raw}.pvault"`.
     #[must_use]
     pub fn resolve_concrete_key_in_map<'a, V>(
-        vaults: &'a BTreeMap<String, V>,
+        vaults: &'a BTreeMap<VaultIdentifier, V>,
         raw: &str,
-    ) -> Option<&'a str> {
+    ) -> Option<&'a VaultIdentifier> {
         let trimmed = raw.trim();
         if let Some((k, _)) = vaults.get_key_value(trimmed) {
-            return Some(k.as_str());
+            return Some(k);
         }
         if !trimmed.ends_with(".pvault") {
             let with_ext = format!("{trimmed}.pvault");
-            if let Some((k, _)) = vaults.get_key_value(&with_ext) {
-                return Some(k.as_str());
+            if let Some((k, _)) = vaults.get_key_value(with_ext.as_str()) {
+                return Some(k);
             }
         }
         None
@@ -1614,9 +1633,9 @@ impl<S: VaultStorage> VaultCatalog<S> {
     /// Selects the smallest vault key deterministically by `(total_residues, name)`.
     #[must_use]
     pub fn smallest_vault_by_residues<V>(
-        vaults: &BTreeMap<String, V>,
-        total_residues: &BTreeMap<String, u64>,
-    ) -> Option<String> {
+        vaults: &BTreeMap<VaultIdentifier, V>,
+        total_residues: &BTreeMap<VaultIdentifier, u64>,
+    ) -> Option<VaultIdentifier> {
         vaults
             .keys()
             .min_by_key(|k| {
@@ -1631,10 +1650,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
     /// Returns all vault keys ordered deterministically by `(total_residues, name)` (capped at `MAX_FEDERATED_VAULTS`).
     #[must_use]
     pub fn sorted_vault_names_by_residues<V>(
-        vaults: &BTreeMap<String, V>,
-        total_residues: &BTreeMap<String, u64>,
-    ) -> Vec<String> {
-        let mut names: Vec<String> = vaults.keys().cloned().collect();
+        vaults: &BTreeMap<VaultIdentifier, V>,
+        total_residues: &BTreeMap<VaultIdentifier, u64>,
+    ) -> Vec<VaultIdentifier> {
+        let mut names: Vec<VaultIdentifier> = vaults.keys().cloned().collect();
         names.sort_by_key(|k| {
             (
                 total_residues.get(k).copied().unwrap_or(u64::MAX),
@@ -1649,10 +1668,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
     /// [`ProvenancePreset::ColabFoldEnvDb`], ordered deterministically by `(total_residues, name)` (`RM-92`).
     #[must_use]
     pub fn colabfold_env_vault_names_from_map(
-        vaults: &BTreeMap<String, Arc<VaultReader<S>>>,
-        total_residues: &BTreeMap<String, u64>,
-    ) -> Vec<String> {
-        let mut names: Vec<String> = vaults
+        vaults: &BTreeMap<VaultIdentifier, Arc<VaultReader<S>>>,
+        total_residues: &BTreeMap<VaultIdentifier, u64>,
+    ) -> Vec<VaultIdentifier> {
+        let mut names: Vec<VaultIdentifier> = vaults
             .iter()
             .filter(|(_, reader)| reader.provenance().preset == ProvenancePreset::ColabFoldEnvDb)
             .map(|(name, _)| name.clone())
@@ -1670,23 +1689,23 @@ impl<S: VaultStorage> VaultCatalog<S> {
     /// Expands declarative [`VaultGroupSpec`] entries against a loaded `vaults` map.
     #[must_use]
     pub fn expand_vault_group_specs<V>(
-        vaults: &BTreeMap<String, V>,
-        total_residues: &BTreeMap<String, u64>,
+        vaults: &BTreeMap<VaultIdentifier, V>,
+        total_residues: &BTreeMap<VaultIdentifier, u64>,
         specs: &[VaultGroupSpec],
-    ) -> Vec<(String, Vec<String>)> {
-        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    ) -> Vec<(VaultGroupName, Vec<VaultIdentifier>)> {
+        let mut out: Vec<(VaultGroupName, Vec<VaultIdentifier>)> = Vec::new();
         for spec in specs {
             let members = match &spec.target {
                 VaultGroupTarget::AllLoaded => {
                     Self::sorted_vault_names_by_residues(vaults, total_residues)
                 }
                 VaultGroupTarget::ExplicitMembers(ids) => {
-                    let mut m = Vec::new();
+                    let mut m: Vec<VaultIdentifier> = Vec::new();
                     for id in ids {
                         if let Some(canon) = Self::resolve_concrete_key_in_map(vaults, id.as_str())
-                            && !m.iter().any(|existing: &String| existing == canon)
+                            && !m.contains(canon)
                         {
-                            m.push(canon.to_owned());
+                            m.push(canon.clone());
                             if m.len() >= MAX_FEDERATED_VAULTS {
                                 break;
                             }
@@ -1696,13 +1715,13 @@ impl<S: VaultStorage> VaultCatalog<S> {
                 }
             };
             if !members.is_empty() {
-                if let Some((_, existing_members)) = out
-                    .iter_mut()
-                    .find(|(g_name, _)| g_name == spec.name.as_str())
+                let group_name = VaultGroupName::from(spec.name.clone());
+                if let Some((_, existing_members)) =
+                    out.iter_mut().find(|(g_name, _)| *g_name == group_name)
                 {
                     *existing_members = members;
                 } else {
-                    out.push((spec.name.as_str().to_owned(), members));
+                    out.push((group_name, members));
                 }
             }
         }
@@ -1711,17 +1730,17 @@ impl<S: VaultStorage> VaultCatalog<S> {
 
     /// Resolves `name` (`None` / `"default"` -> `default_vault`, concrete `.pvault` name/stem,
     /// configured group name, `"all"` / `"*"`, or comma-separated `"v1,v2"`) into
-    /// `(canonical_target_label, Vec<canonical_member_vault_names>)`.
+    /// `(canonical_target_label, Vec<VaultIdentifier>)`.
     #[must_use]
     pub fn resolve_member_names_in_map<V, G>(
-        vaults: &BTreeMap<String, V>,
-        total_residues: &BTreeMap<String, u64>,
+        vaults: &BTreeMap<VaultIdentifier, V>,
+        total_residues: &BTreeMap<VaultIdentifier, u64>,
         default_vault: &str,
         find_group: G,
         name: Option<&str>,
-    ) -> Option<(String, Vec<String>)>
+    ) -> Option<(String, Vec<VaultIdentifier>)>
     where
-        G: FnOnce(&str) -> Option<(String, Vec<String>)>,
+        G: FnOnce(&str) -> Option<(String, Vec<VaultIdentifier>)>,
     {
         let effective = match name.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("default") => default_vault,
@@ -1729,7 +1748,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
         };
 
         if let Some(canon) = Self::resolve_concrete_key_in_map(vaults, effective) {
-            return Some((canon.to_owned(), vec![canon.to_owned()]));
+            return Some((canon.as_str().to_owned(), vec![canon.clone()]));
         }
 
         if let Some((grp_name, grp_members)) = find_group(effective)
@@ -1747,15 +1766,15 @@ impl<S: VaultStorage> VaultCatalog<S> {
         }
 
         if effective.contains(',') {
-            let mut members = Vec::new();
+            let mut members: Vec<VaultIdentifier> = Vec::new();
             for token in effective.split(',') {
                 let tok = token.trim();
                 if tok.is_empty() {
                     return None;
                 }
                 let canon = Self::resolve_concrete_key_in_map(vaults, tok)?;
-                if !members.iter().any(|existing: &String| existing == canon) {
-                    members.push(canon.to_owned());
+                if !members.contains(canon) {
+                    members.push(canon.clone());
                     if members.len() > MAX_FEDERATED_VAULTS {
                         return None;
                     }
@@ -2404,5 +2423,53 @@ mod tests {
             ),
             "curated VAULT_FLAG_CURATED_SIGNAL_PEPTIDE vault must outrank uncurated sprot*"
         );
+    }
+
+    #[test]
+    fn vault_catalog_invalid_tokens_are_atomic_noops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc_default = build_reviewed_test_vault(
+            &dir.path().join("default_v.pvault"),
+            "UR001.1",
+            false,
+            ProvenancePreset::UniRef30,
+        );
+        let svc_pfam = build_reviewed_test_vault(
+            &dir.path().join("pfam_bad.pvault"),
+            "PF001.1",
+            false,
+            ProvenancePreset::Custom,
+        );
+        let svc_sprot = build_reviewed_test_vault(
+            &dir.path().join("sprot_bad.pvault"),
+            "SP001.1",
+            true,
+            ProvenancePreset::UniProtSwissProt,
+        );
+
+        let mut cat = VaultCatalog::new("uniref30", svc_default);
+        let orig_default = cat.default_vault_name().to_owned();
+        let init_domain_vaults = cat.domain_vaults().len();
+        assert!(
+            svc_pfam.reader().domain_sidecar().is_some(),
+            "precondition: svc_pfam carries a .pdom sidecar that would leak if insert_named_vault mutated before validation"
+        );
+        assert!(cat.reviewed_reference_vault().is_none());
+
+        // Invalid vault stems must NOT partially mutate domain_vaults, reviewed_reference_vault, or named_vaults.
+        cat.insert_named_vault("pfam bad/stem", svc_pfam);
+        cat.insert_named_vault("sprot invalid space", svc_sprot);
+        assert!(cat.named_vaults().is_empty());
+        assert_eq!(cat.domain_vaults().len(), init_domain_vaults);
+        assert!(cat.reviewed_reference_vault().is_none());
+
+        // Invalid group name or invalid member vault identifier must NOT mutate vault_groups.
+        cat.insert_vault_group("bad group", vec!["uniref30".to_owned()]);
+        cat.insert_vault_group("valid_group", vec!["bad/member".to_owned()]);
+        assert!(cat.vault_groups().is_empty());
+
+        // Invalid default vault rename must be an atomic no-op.
+        cat.set_default_vault_name("bad default/name");
+        assert_eq!(cat.default_vault_name(), orig_default);
     }
 }

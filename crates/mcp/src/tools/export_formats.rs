@@ -1,7 +1,7 @@
 //! Wide Artifact Export Formatting (TSV, JSONL, FASTA) for `pvault-mcp` (`pvault_mcp::tools::export_formats`).
 
-use super::decode_seq_string;
 use super::formatting::{Ranked3DiHit, RankedHomologHit, RankedSearchHits};
+use super::{decode_p3d_chain_seq_string, decode_seq_string};
 use crate::protocol::McpExportFormat;
 use pvault_query::dsl::{FilteredClusterRecordDto, FilteredSeqRecordDto, SelectColumn};
 use pvault_query::service::{
@@ -587,7 +587,7 @@ pub(super) fn serialize_wide_structure_chains(
         match format {
             McpExportFormat::Jsonl => {
                 for ch in chains {
-                    let seq_opt = needs_seq.then(|| decode_seq_string(p1d, ch.chain_id));
+                    let seq_opt = needs_seq.then(|| decode_p3d_chain_seq_string(p1d, ch.chain_id));
                     let proj = ProjectedStructureChain {
                         chain: ch,
                         cols,
@@ -602,7 +602,7 @@ pub(super) fn serialize_wide_structure_chains(
                 let header: Vec<&str> = cols.iter().map(|c| c.as_str()).collect();
                 writeln!(buf, "{}", header.join("\t"))?;
                 for ch in chains {
-                    let seq_opt = needs_seq.then(|| decode_seq_string(p1d, ch.chain_id));
+                    let seq_opt = needs_seq.then(|| decode_p3d_chain_seq_string(p1d, ch.chain_id));
                     let cells: Vec<String> = cols
                         .iter()
                         .map(|&c| format_projected_structure_tsv_cell(ch, c, seq_opt.as_deref()))
@@ -617,7 +617,7 @@ pub(super) fn serialize_wide_structure_chains(
     match format {
         McpExportFormat::Fasta => {
             for ch in chains {
-                let seq = decode_seq_string(p1d, ch.chain_id);
+                let seq = decode_p3d_chain_seq_string(p1d, ch.chain_id);
                 writeln!(
                     buf,
                     ">{} {} chain_id={} source={} len={}",

@@ -52,11 +52,8 @@ pub(super) fn cap_inline_sequence(seq: String) -> String {
 
 pub(super) fn decode_seq_string<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
-    raw_seq_id: u32,
+    sid: SeqId,
 ) -> String {
-    let Some(sid) = SeqId::new(raw_seq_id) else {
-        return String::new();
-    };
     reader.decode_sequence(sid).map_or_else(
         |_| String::new(),
         |residues| {
@@ -66,6 +63,13 @@ pub(super) fn decode_seq_string<S: VaultStorage>(
                 .collect()
         },
     )
+}
+
+pub(super) fn decode_p3d_chain_seq_string<S: VaultStorage>(
+    p1d: &pvault_storage::reader::VaultReader<S>,
+    chain_id: pvault_core::types::P3dChainId,
+) -> String {
+    SeqId::new(chain_id.get()).map_or_else(String::new, |sid| decode_seq_string(p1d, sid))
 }
 
 impl<S: VaultStorage> McpServer<S> {
@@ -84,6 +88,7 @@ impl<S: VaultStorage> McpServer<S> {
         }
         let bare_handle = match &expr {
             FilterExpr::Handle(raw) => raw
+                .as_str()
                 .parse::<crate::handle_store::ResultSetHandleId>()
                 .ok()
                 .filter(|&id| self.audit_handle_policy.allows_result_set_read(id)),

@@ -219,8 +219,10 @@ fn seed_rm42_fixture() -> &'static PfamSeedRm42Fixture {
             ]),
             FilterExpr::Bitmap(pvault_query::dsl::ScopedBitmap::vault_seqs(None, union_bm)),
         ]);
-        let bool_spec =
-            MetadataFilterSpec::new(bool_expr).with_page(FilterPageRequest::summary_only());
+        let bool_spec = MetadataFilterSpec::new(bool_expr).with_page(
+            FilterPageRequest::summary_only()
+                .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+        );
         PfamSeedRm42Fixture {
             base_bm,
             cluster_hits,

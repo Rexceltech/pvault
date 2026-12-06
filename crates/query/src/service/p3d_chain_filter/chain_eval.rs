@@ -14,14 +14,14 @@ use super::{
 use crate::dsl::eval::p3d_bridge::P3dPredicateSplit;
 use crate::dsl::eval::p3d_bridge::constellation_window::BatchChainJoinWindows;
 use crate::dsl::{
-    ArchPattern, BoolPredicate, ChainAttrResolution, ConstellationSpec, FieldPredicate, FilterExpr,
-    NumericPredicate, PredicatePolarity, ScopedBitmap, StringMatchPredicate,
+    ArchPattern, BoolPredicate, ConstellationSpec, FieldPredicate, FilterExpr, NumericPredicate,
+    PredicatePolarity, ScopedBitmap, StringMatchPredicate,
 };
 use crate::service::discovery::federated_filter::vault_supports_domain_arch;
 use crate::service::{ConformationFilter, VaultService};
 use pvault_core::predicates::DiscreteBounds;
 use pvault_core::types::{
-    P3dChainId, ProteinExistence, ProteinExistenceLevel, SeqId, VaultEntityKind,
+    ClusterId, P3dChainId, ProteinExistence, ProteinExistenceLevel, SeqId, TaxId, VaultEntityKind,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::{MonotonicRunBitmap, RoaringKeyRange};
@@ -917,38 +917,94 @@ fn eval_chain_pred<S: VaultStorage>(
     if scope.is_empty() {
         return Ok(RoaringBitmap::new());
     }
-    match pred.canonical_field().capabilities().chain_resolution {
-        ChainAttrResolution::ChainNative => eval_chain_native_pred(ctx, pred, scope),
-        ChainAttrResolution::CuratedSingleValued => match pred {
-            FieldPredicate::Pe(np) => Ok(eval_curated_pe_in_chain_space(ctx, np, scope)),
-            _ => unreachable!("ChainAttrResolution::CuratedSingleValued covers only Pe"),
-        },
-        ChainAttrResolution::MultiValuedExistential => {
-            eval_chain_existential_pred(ctx, pred, scope)
+    match classify_chain_pred(pred) {
+        ChainPredDispatch::Native(native) => eval_chain_native_pred(ctx, native, scope),
+        ChainPredDispatch::CuratedPe(np) => Ok(eval_curated_pe_in_chain_space(ctx, np, scope)),
+        ChainPredDispatch::Existential(ex) => eval_chain_existential_pred(ctx, ex, scope),
+    }
+}
+
+#[derive(Copy, Clone)]
+enum ChainNativePred<'a> {
+    Has3d(ConformationFilter),
+    ChainCount(&'a NumericPredicate<u32>),
+    FusedP3d(&'a FieldPredicate),
+    Constellation {
+        spec: &'a crate::dsl::ConstellationSpec,
+        polarity: PredicatePolarity,
+    },
+    Coindexed1d(&'a FieldPredicate),
+}
+
+#[derive(Copy, Clone)]
+enum ChainExistentialPred<'a> {
+    Accession(&'a StringMatchPredicate),
+    Species(&'a StringMatchPredicate),
+    Description(&'a StringMatchPredicate),
+    DescriptionFused(&'a [StringMatchPredicate]),
+    TaxId(&'a NumericPredicate<TaxId>),
+    Clade {
+        selectors: &'a [CladeSelector],
+        polarity: PredicatePolarity,
+    },
+    Gene(&'a StringMatchPredicate),
+    Ec(&'a StringMatchPredicate),
+    Location {
+        locations: &'a [pvault_core::types::SubcellularLocation],
+        polarity: PredicatePolarity,
+    },
+    Reviewed(BoolPredicate),
+    SeqId(&'a NumericPredicate<SeqId>),
+    FamilyId(&'a NumericPredicate<u32>),
+    FamilyName(&'a StringMatchPredicate),
+    ClusterId(&'a NumericPredicate<ClusterId>),
+    Tier {
+        tiers: &'a [pvault_core::types::PfamTier],
+        polarity: PredicatePolarity,
+    },
+    DomainArch(&'a crate::dsl::ArchPattern),
+    ClusterSize(&'a NumericPredicate<u32>),
+    CentroidLen(&'a NumericPredicate<u16>),
+    ConservedPct(&'a NumericPredicate<f32>),
+    PctId(&'a NumericPredicate<pvault_core::types::Percentage>),
+    Cov(&'a NumericPredicate<pvault_core::types::Percentage>),
+    IsCentroid(BoolPredicate),
+}
+
+enum ChainPredDispatch<'a> {
+    Native(ChainNativePred<'a>),
+    CuratedPe(&'a NumericPredicate<u8>),
+    Existential(ChainExistentialPred<'a>),
+}
+
+impl ChainPredDispatch<'_> {
+    #[cfg(test)]
+    const fn resolution_kind(&self) -> crate::dsl::ast::ChainAttrResolution {
+        match self {
+            Self::Native(_) => crate::dsl::ast::ChainAttrResolution::ChainNative,
+            Self::CuratedPe(_) => crate::dsl::ast::ChainAttrResolution::CuratedSingleValued,
+            Self::Existential(_) => crate::dsl::ast::ChainAttrResolution::MultiValuedExistential,
         }
     }
 }
 
-fn eval_chain_native_pred<S: VaultStorage>(
-    ctx: &P3dChainEvalCtx<'_, S>,
-    pred: &FieldPredicate,
-    scope: &RoaringBitmap,
-) -> anyhow::Result<RoaringBitmap> {
+fn classify_chain_pred(pred: &FieldPredicate) -> ChainPredDispatch<'_> {
+    use ChainExistentialPred as E;
+    use ChainNativePred as N;
+    use ChainPredDispatch as D;
     match pred {
-        FieldPredicate::Has3d(cf) => match cf.effective_filter() {
-            ConformationFilter::With3dEnsemble => Ok(scope.clone()),
-            ConformationFilter::Without3dEnsemble => Ok(RoaringBitmap::new()),
-        },
-        FieldPredicate::ChainCount(np) => Ok(eval_chain_count_in_chain_space(ctx, np, scope)),
+        FieldPredicate::Has3d(cf) => D::Native(N::Has3d(cf.effective_filter())),
+        FieldPredicate::ChainCount(np) => D::Native(N::ChainCount(np)),
         FieldPredicate::StructureSource { .. }
         | FieldPredicate::StructureLicense { .. }
         | FieldPredicate::StructureCofactor { .. }
         | FieldPredicate::Structure3diMotif { .. }
-        | FieldPredicate::Structure3d { .. } => Ok(ctx
-            .coindexed_svc
-            .eval_fused_p3d_predicates(Some(scope), &[pred])),
+        | FieldPredicate::Structure3d { .. } => D::Native(N::FusedP3d(pred)),
         FieldPredicate::StructureConstellation { spec, polarity, .. } => {
-            eval_constellation_on_chains(ctx, spec, *polarity, scope)
+            D::Native(N::Constellation {
+                spec,
+                polarity: *polarity,
+            })
         }
         FieldPredicate::SeqLen(_)
         | FieldPredicate::Biophysics1d { .. }
@@ -959,71 +1015,197 @@ fn eval_chain_native_pred<S: VaultStorage>(
         | FieldPredicate::HasIntactNTerm(_)
         | FieldPredicate::HasIntactCTerm(_)
         | FieldPredicate::TerminalBiophysics(_)
-        | FieldPredicate::PrositeMotif { .. } => {
+        | FieldPredicate::PrositeMotif { .. } => D::Native(N::Coindexed1d(pred)),
+        FieldPredicate::Pe(np) => D::CuratedPe(np),
+        FieldPredicate::Accession(sp) => D::Existential(E::Accession(sp)),
+        FieldPredicate::Species(sp) => D::Existential(E::Species(sp)),
+        FieldPredicate::Description(sp) => D::Existential(E::Description(sp)),
+        FieldPredicate::DescriptionFused(fd) => D::Existential(E::DescriptionFused(&fd.preds)),
+        FieldPredicate::TaxId(np) => D::Existential(E::TaxId(np)),
+        FieldPredicate::Clade {
+            selectors,
+            polarity,
+        } => D::Existential(E::Clade {
+            selectors,
+            polarity: *polarity,
+        }),
+        FieldPredicate::Gene(sp) => D::Existential(E::Gene(sp)),
+        FieldPredicate::Ec(sp) => D::Existential(E::Ec(sp)),
+        FieldPredicate::Location {
+            locations,
+            polarity,
+        } => D::Existential(E::Location {
+            locations,
+            polarity: *polarity,
+        }),
+        FieldPredicate::Reviewed(bp) => D::Existential(E::Reviewed(*bp)),
+        FieldPredicate::SeqId(np) => D::Existential(E::SeqId(np)),
+        FieldPredicate::FamilyId(np) => D::Existential(E::FamilyId(np)),
+        FieldPredicate::FamilyName(sp) => D::Existential(E::FamilyName(sp)),
+        FieldPredicate::ClusterId(np) => D::Existential(E::ClusterId(np)),
+        FieldPredicate::Tier { tiers, polarity } => D::Existential(E::Tier {
+            tiers,
+            polarity: *polarity,
+        }),
+        FieldPredicate::DomainArch(pat) => D::Existential(E::DomainArch(pat)),
+        FieldPredicate::ClusterSize(np) => D::Existential(E::ClusterSize(np)),
+        FieldPredicate::CentroidLen(np) => D::Existential(E::CentroidLen(np)),
+        FieldPredicate::ConservedPct(np) => D::Existential(E::ConservedPct(np)),
+        FieldPredicate::PctId(np) => D::Existential(E::PctId(np)),
+        FieldPredicate::Cov(np) => D::Existential(E::Cov(np)),
+        FieldPredicate::IsCentroid(bp) => D::Existential(E::IsCentroid(*bp)),
+    }
+}
+
+fn eval_chain_native_pred<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    pred: ChainNativePred<'_>,
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
+    match pred {
+        ChainNativePred::Has3d(ConformationFilter::With3dEnsemble) => Ok(scope.clone()),
+        ChainNativePred::Has3d(ConformationFilter::Without3dEnsemble) => Ok(RoaringBitmap::new()),
+        ChainNativePred::ChainCount(np) => Ok(eval_chain_count_in_chain_space(ctx, np, scope)),
+        ChainNativePred::FusedP3d(raw) => Ok(ctx
+            .coindexed_svc
+            .eval_fused_p3d_predicates(Some(scope), &[raw])),
+        ChainNativePred::Constellation { spec, polarity } => {
+            eval_constellation_on_chains(ctx, spec, polarity, scope)
+        }
+        ChainNativePred::Coindexed1d(raw) => {
             ctx.coindexed_svc.eval_expr_with_candidates_and_precision(
-                &FilterExpr::Pred(pred.clone()),
+                &FilterExpr::Pred(raw.clone()),
                 Some(scope),
                 ctx.float_precision,
             )
         }
-        _ => unreachable!("non-ChainNative predicate routed to eval_chain_native_pred"),
     }
 }
 
 fn eval_chain_existential_pred<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
-    pred: &FieldPredicate,
+    pred: ChainExistentialPred<'_>,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
     match pred {
-        FieldPredicate::Accession(sp) => eval_str_dual(ctx, sp, FieldPredicate::Accession, scope),
-        FieldPredicate::Species(sp) => eval_str_dual(ctx, sp, FieldPredicate::Species, scope),
-        FieldPredicate::Description(sp) => {
+        ChainExistentialPred::Accession(sp) => {
+            eval_str_dual(ctx, sp, FieldPredicate::Accession, scope)
+        }
+        ChainExistentialPred::Species(sp) => eval_str_dual(ctx, sp, FieldPredicate::Species, scope),
+        ChainExistentialPred::Description(sp) => {
             eval_str_dual(ctx, sp, FieldPredicate::Description, scope)
         }
-        FieldPredicate::DescriptionFused(fd) => eval_desc_fused_chain(ctx, &fd.preds, scope),
-        FieldPredicate::TaxId(np) => eval_num_dual(ctx, np, FieldPredicate::TaxId, scope),
-        FieldPredicate::Clade {
+        ChainExistentialPred::DescriptionFused(preds) => eval_desc_fused_chain(ctx, preds, scope),
+        ChainExistentialPred::TaxId(np) => eval_num_dual(ctx, np, FieldPredicate::TaxId, scope),
+        ChainExistentialPred::Clade {
             selectors,
             polarity,
-        } => eval_clade_dual_source(ctx, selectors, *polarity, scope),
-        FieldPredicate::Gene(sp) => eval_str_dual(ctx, sp, FieldPredicate::Gene, scope),
-        FieldPredicate::Ec(sp) => eval_str_dual(ctx, sp, FieldPredicate::Ec, scope),
-        FieldPredicate::Location {
+        } => eval_clade_dual_source(ctx, selectors, polarity, scope),
+        ChainExistentialPred::Gene(sp) => eval_str_dual(ctx, sp, FieldPredicate::Gene, scope),
+        ChainExistentialPred::Ec(sp) => eval_str_dual(ctx, sp, FieldPredicate::Ec, scope),
+        ChainExistentialPred::Location {
             locations,
             polarity,
-        } => eval_location_dual(ctx, locations, *polarity, scope),
-        FieldPredicate::Reviewed(bp) => eval_dual_source_pred(
+        } => eval_location_dual(ctx, locations, polarity, scope),
+        ChainExistentialPred::Reviewed(bp) => eval_dual_source_pred(
             ctx,
             FieldPredicate::Reviewed(BoolPredicate::eq(true)),
             !bp.effective_value(),
             scope,
         ),
-        FieldPredicate::SeqId(np) => eval_seq_id_chain_pred(ctx, np, scope),
-        FieldPredicate::FamilyId(np) => eval_num_rel(ctx, np, FieldPredicate::FamilyId, scope),
-        FieldPredicate::FamilyName(sp) => eval_str_rel(ctx, sp, FieldPredicate::FamilyName, scope),
-        FieldPredicate::ClusterId(np) => eval_num_rel(ctx, np, FieldPredicate::ClusterId, scope),
-        FieldPredicate::Tier { tiers, polarity } => eval_tier_rel(ctx, tiers, *polarity, scope),
-        FieldPredicate::DomainArch(pat) => eval_arch_rel(ctx, pat, scope),
-        FieldPredicate::ClusterSize(np) => {
+        ChainExistentialPred::SeqId(np) => eval_seq_id_chain_pred(ctx, np, scope),
+        ChainExistentialPred::FamilyId(np) => {
+            eval_num_rel(ctx, np, FieldPredicate::FamilyId, scope)
+        }
+        ChainExistentialPred::FamilyName(sp) => {
+            eval_str_rel(ctx, sp, FieldPredicate::FamilyName, scope)
+        }
+        ChainExistentialPred::ClusterId(np) => {
+            eval_num_rel(ctx, np, FieldPredicate::ClusterId, scope)
+        }
+        ChainExistentialPred::Tier { tiers, polarity } => {
+            eval_tier_rel(ctx, tiers, polarity, scope)
+        }
+        ChainExistentialPred::DomainArch(pat) => eval_arch_rel(ctx, pat, scope),
+        ChainExistentialPred::ClusterSize(np) => {
             eval_num_rel(ctx, np, FieldPredicate::ClusterSize, scope)
         }
-        FieldPredicate::CentroidLen(np) => {
+        ChainExistentialPred::CentroidLen(np) => {
             eval_num_rel(ctx, np, FieldPredicate::CentroidLen, scope)
         }
-        FieldPredicate::ConservedPct(np) => {
+        ChainExistentialPred::ConservedPct(np) => {
             eval_num_rel(ctx, np, FieldPredicate::ConservedPct, scope)
         }
-        FieldPredicate::PctId(np) => eval_num_rel(ctx, np, FieldPredicate::PctId, scope),
-        FieldPredicate::Cov(np) => eval_num_rel(ctx, np, FieldPredicate::Cov, scope),
-        FieldPredicate::IsCentroid(bp) => eval_relational_only_pred(
+        ChainExistentialPred::PctId(np) => eval_num_rel(ctx, np, FieldPredicate::PctId, scope),
+        ChainExistentialPred::Cov(np) => eval_num_rel(ctx, np, FieldPredicate::Cov, scope),
+        ChainExistentialPred::IsCentroid(bp) => eval_relational_only_pred(
             ctx,
             FieldPredicate::IsCentroid(BoolPredicate::eq(true)),
             !bp.effective_value(),
             scope,
         ),
-        _ => unreachable!(
-            "non-MultiValuedExistential predicate routed to eval_chain_existential_pred"
-        ),
+    }
+}
+
+#[cfg(test)]
+mod chain_dispatch_tests {
+    use super::*;
+    use crate::dsl::FilterExpr;
+
+    #[test]
+    fn classify_chain_pred_matches_canonical_field_chain_resolution_exhaustively() {
+        // Sample representative predicates spanning ChainNative, CuratedSingleValued, and MultiValuedExistential.
+        let samples = [
+            "has_3d = true",
+            "chain_count >= 2",
+            "source = 'wwpdb'",
+            "license = 'cc0'",
+            "cofactor = 'ZN'",
+            "motif_3di = 'DDD'",
+            "plddt >= 80",
+            "len >= 50",
+            "pi >= 6.0",
+            "tm_helices >= 1",
+            "has_signal_peptide = true",
+            "coiled_coils >= 1",
+            "longest_idr >= 20",
+            "has_intact_n_term = true",
+            "has_intact_c_term = true",
+            "n_term_gravy >= 0.5",
+            "motif = 'C-x(2)-C'",
+            "pe <= 2",
+            "accession = 'P04637'",
+            "species = 'Homo sapiens'",
+            "description ~= 'kinase'",
+            "tax_id = 9606",
+            "clade = 'Mammalia'",
+            "gene = 'TP53'",
+            "ec = '2.7.11.1'",
+            "location = 'Cytoplasm'",
+            "reviewed = true",
+            "seq_id = 1",
+            "family_id = 1",
+            "family = 'PF00069'",
+            "cluster_id = 1",
+            "tier = 'seed'",
+            "arch = 'PF00069'",
+            "cluster_size >= 2",
+            "centroid_len >= 50",
+            "conserved_pct >= 50",
+            "pct_id >= 50",
+            "cov >= 50",
+            "is_centroid = true",
+        ];
+        for q in samples {
+            let expr = FilterExpr::parse(q).expect(q);
+            let FilterExpr::Pred(pred) = expr else {
+                panic!("expected atomic FieldPredicate for `{q}`, got {expr:?}");
+            };
+            assert_eq!(
+                classify_chain_pred(&pred).resolution_kind(),
+                pred.canonical_field().capabilities().chain_resolution,
+                "ChainPredDispatch disagreed with ChainAttrResolution for `{q}`"
+            );
+        }
     }
 }

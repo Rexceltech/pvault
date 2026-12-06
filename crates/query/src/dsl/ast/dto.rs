@@ -1,7 +1,7 @@
 //! Pagination, projection policies, and serializable report DTOs for the 4-Tier Filter Mini-DSL.
 
 use pvault_core::biophysics::BiophysicsSummaryDto;
-use pvault_core::types::LengthBucket;
+use pvault_core::types::{ClusterId, FamilyId, LengthBucket, SeqId, TaxId};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
@@ -51,15 +51,15 @@ impl QueryExplainTargetMode {
 }
 
 /// Controls whether [`FilterPageRequest`] computes summary length-bucket and top-taxon/superkingdom histograms
-/// during filter report materialization.
+/// during filter report materialization (`INV-QUERY-GROUP-BY-CLUSTER-AND-STREAM-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterHistogramPolicy {
-    /// Compute length-bucket, top-taxa, and top-superkingdom histograms (default for Web UI, CLI, and `include: ["histograms"]`).
-    #[default]
+    /// Compute length-bucket, top-taxa, and top-superkingdom histograms (opt-in via `include: ["histograms"]` / `--histograms`).
     IncludeHistograms = 1,
-    /// Skip histogram computation (`[0; LengthBucket::COUNT]`, empty `top_tax_ids` and `top_superkingdoms`) when the caller does not project them.
+    /// Skip histogram computation (`[0; LengthBucket::COUNT]`, empty `top_tax_ids` and `top_superkingdoms`) when the caller does not project them (default).
+    #[default]
     SkipHistograms = 2,
 }
 
@@ -218,13 +218,11 @@ impl FilterRecordProjection {
     }
 }
 
-/// Bounded pagination and sort parameters (`offset` + `limit` + `sort` / `sort_chain`) for lazy `RoaringBitmap` materialization.
+/// Bounded pagination and sort parameters (`offset` + `limit` + `sort_chain`) for lazy `RoaringBitmap` materialization.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterPageRequest {
     pub offset: u64,
     pub limit: u16,
-    #[serde(default)]
-    pub sort: FilterSortOrder,
     #[serde(default)]
     pub sort_chain: FilterSortChain,
     #[serde(default)]
@@ -242,9 +240,8 @@ impl Default for FilterPageRequest {
         Self {
             offset: 0,
             limit: DEFAULT_FILTER_PAGE_LIMIT,
-            sort: FilterSortOrder::SeqIdAsc,
             sort_chain: FilterSortChain::default(),
-            histograms: FilterHistogramPolicy::IncludeHistograms,
+            histograms: FilterHistogramPolicy::SkipHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
             explain_mode: ExplainExecutionMode::SummaryWithCounts,
@@ -260,9 +257,8 @@ impl FilterPageRequest {
         Self {
             offset,
             limit,
-            sort,
             sort_chain: FilterSortChain::from_single(sort),
-            histograms: FilterHistogramPolicy::IncludeHistograms,
+            histograms: FilterHistogramPolicy::SkipHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
             explain_mode: ExplainExecutionMode::SummaryWithCounts,
@@ -279,9 +275,8 @@ impl FilterPageRequest {
         Self {
             offset,
             limit: clamped,
-            sort: FilterSortOrder::SeqIdAsc,
             sort_chain: FilterSortChain::default(),
-            histograms: FilterHistogramPolicy::IncludeHistograms,
+            histograms: FilterHistogramPolicy::SkipHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
             explain_mode: ExplainExecutionMode::SummaryWithCounts,
@@ -295,20 +290,25 @@ impl FilterPageRequest {
         Self {
             offset: 0,
             limit: 0,
-            sort: FilterSortOrder::SeqIdAsc,
             sort_chain: FilterSortChain::from_single(FilterSortOrder::SeqIdAsc),
-            histograms: FilterHistogramPolicy::IncludeHistograms,
+            histograms: FilterHistogramPolicy::SkipHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
             explain_mode: ExplainExecutionMode::SummaryWithCounts,
         }
     }
 
+    /// Returns the primary [`FilterSortOrder`] key from `self.sort_chain`.
+    #[inline]
+    #[must_use]
+    pub const fn sort(&self) -> FilterSortOrder {
+        self.sort_chain.primary()
+    }
+
     /// Overrides the single-key sort order for this page request.
     #[inline]
     #[must_use]
     pub const fn with_sort(mut self, sort: FilterSortOrder) -> Self {
-        self.sort = sort;
         self.sort_chain = FilterSortChain::from_single(sort);
         self
     }
@@ -317,25 +317,15 @@ impl FilterPageRequest {
     #[inline]
     #[must_use]
     pub const fn with_sort_chain(mut self, sort_chain: FilterSortChain) -> Self {
-        self.sort = sort_chain.primary();
         self.sort_chain = sort_chain;
         self
     }
 
-    /// Returns the effective [`FilterSortChain`], honoring `self.sort_chain` whenever it has
-    /// multiple keys or specifies a non-default single key alongside default `self.sort == SeqIdAsc` (`P2-7`).
+    /// Returns the effective [`FilterSortChain`] (`self.sort_chain` single source of truth).
     #[inline]
     #[must_use]
     pub const fn effective_sort_chain(&self) -> FilterSortChain {
-        if self.sort_chain.len() > 1
-            || (self.sort_chain.len() == 1
-                && matches!(self.sort, FilterSortOrder::SeqIdAsc)
-                && !matches!(self.sort_chain.primary(), FilterSortOrder::SeqIdAsc))
-        {
-            self.sort_chain
-        } else {
-            FilterSortChain::from_single(self.sort)
-        }
+        self.sort_chain
     }
 
     /// Overrides the histogram policy for this page request.
@@ -408,8 +398,8 @@ impl From<TerminiFlagsDto> for pvault_core::types::SequenceTermini {
 pub struct FilteredSeqRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
-    pub seq_id: u32,
-    pub cluster_id: u32,
+    pub seq_id: SeqId,
+    pub cluster_id: ClusterId,
     #[serde(default)]
     pub cluster_size: u32,
     /// Exact cluster centroid sequence length populated in $O(1)$ from `ClusterDir` for Phase-2
@@ -419,8 +409,8 @@ pub struct FilteredSeqRecordDto {
     pub is_centroid: bool,
     pub accession: String,
     pub description: String,
-    pub tax_id: Option<u32>,
-    pub family_id: Option<u32>,
+    pub tax_id: Option<TaxId>,
+    pub family_id: Option<FamilyId>,
     pub family_name: Option<String>,
     pub seq_len: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,10 +443,10 @@ impl FilteredSeqRecordDto {
 pub struct FilteredClusterRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
-    pub cluster_id: u32,
-    pub family_id: Option<u32>,
+    pub cluster_id: ClusterId,
+    pub family_id: Option<FamilyId>,
     pub family_name: Option<String>,
-    pub centroid_seq_id: u32,
+    pub centroid_seq_id: SeqId,
     pub centroid_accession: String,
     pub centroid_description: String,
     pub centroid_len: u16,
@@ -525,10 +515,13 @@ impl MetadataFilterSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TaxonCountDto {
-    pub tax_id: u32,
+    pub tax_id: TaxId,
     pub taxon_label: String,
     pub count: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<Option<TaxId>>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<FamilyId>>() == 4);
 
 /// Serializable aggregate summary and paginated records returned by `filter_metadata_with_summary`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

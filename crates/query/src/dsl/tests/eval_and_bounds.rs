@@ -611,21 +611,21 @@ fn test_rm112_construct_topology_columns_sort_and_sentinel_fallback() {
             spec_idr.page,
         )
         .unwrap();
-    assert_eq!(rep_idr.summary.records[0].seq_id, 2);
+    assert_eq!(rep_idr.summary.records[0].seq_id.get(), 2);
     assert_eq!(rep_idr.summary.records[0].biophysics.longest_idr, 260);
     assert!(
         rep_idr
             .summary
             .records
             .iter()
-            .any(|r| r.seq_id == 0 && r.biophysics.has_signal_peptide)
+            .any(|r| r.seq_id.get() == 0 && r.biophysics.has_signal_peptide)
     );
     assert!(
         rep_idr
             .summary
             .records
             .iter()
-            .any(|r| r.seq_id == 1 && r.biophysics.coiled_coils >= 1)
+            .any(|r| r.seq_id.get() == 1 && r.biophysics.coiled_coils >= 1)
     );
 
     let spec_cc = MetadataFilterSpec::parse_where(Some("len >= 1"))
@@ -640,7 +640,7 @@ fn test_rm112_construct_topology_columns_sort_and_sentinel_fallback() {
             spec_cc.page,
         )
         .unwrap();
-    assert_eq!(rep_cc.summary.records[0].seq_id, 1);
+    assert_eq!(rep_cc.summary.records[0].seq_id.get(), 1);
     assert_raw_ranked_parity(svc);
 }
 
@@ -803,7 +803,7 @@ fn test_curated_swissprot_sp_5path_hydration_and_motif_soundness() {
         )
         .unwrap();
     assert_eq!(sp_true.summary.matched_seq_count, 1);
-    assert_eq!(sp_true.summary.records[0].seq_id, 0);
+    assert_eq!(sp_true.summary.records[0].seq_id.get(), 0);
     assert!(sp_true.summary.records[0].biophysics.has_signal_peptide);
     assert_eq!(sp_true.summary.records[0].biophysics.tm_helices, 0);
     assert_eq!(
@@ -854,14 +854,20 @@ fn test_curated_swissprot_sp_5path_hydration_and_motif_soundness() {
         )
         .unwrap();
     assert_eq!(pos_motif.summary.matched_seq_count, 1);
-    assert_eq!(pos_motif.summary.records[0].seq_id, 0);
+    assert_eq!(pos_motif.summary.records[0].seq_id.get(), 0);
 
     let neg_motif = svc
         .filter_metadata_with_summary(
             &MetadataFilterSpec::parse_where(Some("tm_helices = 0 AND motif != 'I(19)'")).unwrap(),
         )
         .unwrap();
-    assert!(neg_motif.summary.records.iter().all(|r| r.seq_id != 0));
+    assert!(
+        neg_motif
+            .summary
+            .records
+            .iter()
+            .all(|r| r.seq_id.get() != 0)
+    );
 }
 
 fn assert_curated_sp_lookup_paths(

@@ -729,15 +729,14 @@ fn test_abs_not_pushdown_and_bound_extractor_parity() {
 
 #[test]
 fn test_abs_programmatic_f32_overflow_classification() {
-    use crate::dsl::ast::{AbsPredicate, CanonicalFilterField as F, CompOp};
+    use crate::dsl::ast::{AbsPredicate, AbsTarget, CanonicalFilterField as F, CompOp};
 
     let mk_abs = |field, target, tol, op| {
         FilterExpr::Abs(Box::new(AbsPredicate {
-            field,
+            subject: AbsTarget::Scalar(field),
             target,
             tol,
             op,
-            window_len: 16,
         }))
     };
 

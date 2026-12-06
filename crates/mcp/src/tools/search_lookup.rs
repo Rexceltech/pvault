@@ -298,8 +298,10 @@ fn run_mcp_search_homolog<S: VaultStorage>(
         .clusters
         .into_iter()
         .map(|c| {
-            let sequence =
-                need_sequences.then(|| decode_seq_string(svc.reader(), c.centroid_seq_id));
+            let sequence = need_sequences.then(|| {
+                pvault_core::types::SeqId::new(c.centroid_seq_id)
+                    .map_or_else(String::new, |sid| decode_seq_string(svc.reader(), sid))
+            });
             RankedHomologHit { dto: c, sequence }
         })
         .collect();
@@ -405,7 +407,10 @@ fn run_federated_search_homolog<S: VaultStorage>(
                 c.vault
                     .as_deref()
                     .and_then(|vn| targets.iter().find(|(n, _)| n == vn))
-                    .map(|(_, s)| decode_seq_string(s.reader(), c.centroid_seq_id))
+                    .map(|(_, s)| {
+                        pvault_core::types::SeqId::new(c.centroid_seq_id)
+                            .map_or_else(String::new, |sid| decode_seq_string(s.reader(), sid))
+                    })
             } else {
                 None
             };

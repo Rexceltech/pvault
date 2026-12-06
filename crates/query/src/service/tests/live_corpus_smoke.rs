@@ -166,7 +166,6 @@ fn run_sprot_live_sort_assertions(svc: &VaultService<LocalMmapStorage>) {
         let req = FilterPageRequest {
             offset,
             limit,
-            sort: chain.primary(),
             sort_chain: chain,
             ..FilterPageRequest::default()
         };
@@ -175,7 +174,7 @@ fn run_sprot_live_sort_assertions(svc: &VaultService<LocalMmapStorage>) {
             .summary
             .records
             .iter()
-            .map(|r| r.seq_id)
+            .map(|r| r.seq_id.get())
             .collect()
     };
     let mut idr_concat = fetch_idr(0, 10);

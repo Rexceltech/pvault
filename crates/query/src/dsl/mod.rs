@@ -7,23 +7,23 @@ pub mod optimizer;
 pub mod parser;
 pub mod presets;
 
-pub(crate) use ast::{
-    ArchPattern, ChainAttrResolution, DomainLayerRole, MAX_SORT_CHAIN_KEYS, MetadataFilterReport,
-    QueryExplainTargetMode, StringMatchPredicate,
-};
 pub use ast::{
-    BoolPredicate, BoundKind, CanonicalFilterField, CompOp, ConformationFilter,
+    AbsTarget, BoolPredicate, BoundKind, CanonicalFilterField, CompOp, ConformationFilter,
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DEFAULT_FILTER_PAGE_LIMIT, DiscreteBounds, DistanceConstraintSpec, EffectiveF32Interval,
     EvalCostTier, ExplainExecutionMode, FieldPredicate, FilterBiophysicsMode,
     FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
-    FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS, MAX_EXPORT_ROWS,
-    MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MetadataFilterSpec, MetadataFilterSummaryDto,
-    NumericPredicate, Polarized, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity,
-    RangeBound, ResidueAtomAnchor, ScopedBitmap, TaxonCountDto, TerminalWindowPredicate,
-    TerminiFlagsDto,
+    FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto, HandleName,
+    HandleNameParseError, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
+    MAX_EXPORT_ROWS, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MetadataFilterSpec,
+    MetadataFilterSummaryDto, NumericPredicate, Polarized, PositiveCompOp,
+    PositiveNumericPredicate, PredicatePolarity, RangeBound, ResidueAtomAnchor, ScopedBitmap,
+    TaxonCountDto, TerminalWindowPredicate, TerminiFlagsDto,
+};
+pub(crate) use ast::{
+    ArchPattern, DomainLayerRole, MAX_SORT_CHAIN_KEYS, MetadataFilterReport,
+    QueryExplainTargetMode, StringMatchPredicate,
 };
 #[cfg(test)]
 pub(crate) use ast::{MAX_EXPR_DEPTH, MAX_WHERE_LEN, Structure3dMetric};

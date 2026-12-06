@@ -538,7 +538,7 @@ fn verify_single_key_cross_page(
             let req = FilterPageRequest {
                 offset,
                 limit,
-                sort,
+                sort_chain: FilterSortChain::from_single(sort),
                 float_precision: fp,
                 projection: FilterRecordProjection {
                     biophysics: if fp.is_exact() {
@@ -555,7 +555,7 @@ fn verify_single_key_cross_page(
                     &MetadataFilterSpec::new(FilterExpr::All).with_page(req),
                 )
                 .expect("filter page");
-            rep.summary.records.iter().map(|r| r.seq_id).collect()
+            rep.summary.records.iter().map(|r| r.seq_id.get()).collect()
         };
 
         let p = u64::from(page_size);
@@ -964,7 +964,6 @@ fn fetch_multikey_page(
     let page = FilterPageRequest {
         offset,
         limit,
-        sort: chain.primary(),
         sort_chain: chain,
         projection: FilterRecordProjection {
             biophysics: FilterBiophysicsMode::ExactResidueDecode,
@@ -977,7 +976,7 @@ fn fetch_multikey_page(
         .summary
         .records
         .iter()
-        .map(|r| r.seq_id)
+        .map(|r| r.seq_id.get())
         .collect()
 }
 
@@ -988,7 +987,7 @@ fn assert_distinct_overflow_cross_page(label: &str, svc: &VaultService<LocalMmap
                 FilterPageRequest {
                     offset,
                     limit: 1,
-                    sort,
+                    sort_chain: FilterSortChain::from_single(sort),
                     projection: FilterRecordProjection {
                         biophysics: FilterBiophysicsMode::ExactResidueDecode,
                         ..FilterRecordProjection::FULL
@@ -1150,7 +1149,7 @@ fn fetch_federated_triple(
     let page = FilterPageRequest {
         offset,
         limit,
-        sort,
+        sort_chain: FilterSortChain::from_single(sort),
         projection: FilterRecordProjection {
             biophysics: FilterBiophysicsMode::ExactResidueDecode,
             ..FilterRecordProjection::FULL
@@ -1167,7 +1166,7 @@ fn fetch_federated_triple(
         .map(|r| {
             (
                 r.vault.clone().unwrap_or_default(),
-                r.seq_id,
+                r.seq_id.get(),
                 r.accession.clone(),
             )
         })
@@ -1177,7 +1176,7 @@ fn fetch_federated_triple(
         .map(|r| {
             (
                 r.vault.clone().unwrap_or_default(),
-                r.seq_id,
+                r.seq_id.get(),
                 r.accession.clone(),
             )
         })
@@ -1473,11 +1472,15 @@ fn assert_dsl_hardening_r2_mixed_federated_and_exact_budget(fx: &SortOracleFixtu
             )
             .expect("mixed p12")
             .records;
-            let mut concat: Vec<(Option<String>, u32)> =
-                p1.iter().map(|r| (r.vault.clone(), r.seq_id)).collect();
-            concat.extend(p2.iter().map(|r| (r.vault.clone(), r.seq_id)));
-            let full: Vec<(Option<String>, u32)> =
-                p12.iter().map(|r| (r.vault.clone(), r.seq_id)).collect();
+            let mut concat: Vec<(Option<String>, u32)> = p1
+                .iter()
+                .map(|r| (r.vault.clone(), r.seq_id.get()))
+                .collect();
+            concat.extend(p2.iter().map(|r| (r.vault.clone(), r.seq_id.get())));
+            let full: Vec<(Option<String>, u32)> = p12
+                .iter()
+                .map(|r| (r.vault.clone(), r.seq_id.get()))
+                .collect();
             assert_eq!(
                 concat, full,
                 "mixed PVOVF1+legacy federated concat failed for sort={sort:?} fp={fp:?}"
@@ -1567,9 +1570,9 @@ fn test_dsl_hardening_r2_quantized_pvovf1_saturation_exact_dto_and_projection_in
                 .expect("p12")
                 .summary
                 .records;
-            let mut concat: Vec<u32> = p1.iter().map(|r| r.seq_id).collect();
-            concat.extend(p2.iter().map(|r| r.seq_id));
-            let full: Vec<u32> = p12.iter().map(|r| r.seq_id).collect();
+            let mut concat: Vec<u32> = p1.iter().map(|r| r.seq_id.get()).collect();
+            concat.extend(p2.iter().map(|r| r.seq_id.get()));
+            let full: Vec<u32> = p12.iter().map(|r| r.seq_id.get()).collect();
             assert_eq!(
                 concat, full,
                 "cross-page mismatch for `{where_q}` sort={sort:?} fp={fp:?}"
@@ -1954,9 +1957,9 @@ fn assert_single_vault_exact_mw_chains(
                 w[1].biophysics.mw_da
             );
         }
-        let mut concat: Vec<u32> = fetch(0, 4).iter().map(|r| r.seq_id).collect();
-        concat.extend(fetch(4, 4).iter().map(|r| r.seq_id));
-        let expected: Vec<u32> = p_full.iter().take(8).map(|r| r.seq_id).collect();
+        let mut concat: Vec<u32> = fetch(0, 4).iter().map(|r| r.seq_id.get()).collect();
+        concat.extend(fetch(4, 4).iter().map(|r| r.seq_id.get()));
+        let expected: Vec<u32> = p_full.iter().take(8).map(|r| r.seq_id.get()).collect();
         assert_eq!(
             concat, expected,
             "{label}: pagination concat failed for {chain}"
@@ -1994,13 +1997,17 @@ fn assert_federated_exact_mw_chains(
         }
         let mut concat: Vec<(Option<String>, u32)> = fetch(0, 5)
             .iter()
-            .map(|r| (r.vault.clone(), r.seq_id))
+            .map(|r| (r.vault.clone(), r.seq_id.get()))
             .collect();
-        concat.extend(fetch(5, 5).iter().map(|r| (r.vault.clone(), r.seq_id)));
+        concat.extend(
+            fetch(5, 5)
+                .iter()
+                .map(|r| (r.vault.clone(), r.seq_id.get())),
+        );
         let expected: Vec<(Option<String>, u32)> = full
             .iter()
             .take(10)
-            .map(|r| (r.vault.clone(), r.seq_id))
+            .map(|r| (r.vault.clone(), r.seq_id.get()))
             .collect();
         assert_eq!(
             concat, expected,

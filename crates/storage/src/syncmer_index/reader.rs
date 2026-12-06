@@ -1743,7 +1743,7 @@ fn emit_prosite_shard_hits(
     shard_id: usize,
     shard_info: RawSyncmerShardMeta,
     active_local_ids: &[u16],
-    out_hits: &mut Vec<usize>,
+    out_hits: &mut Vec<ClusterId>,
 ) {
     if active_local_ids.is_empty() {
         return;
@@ -1778,7 +1778,7 @@ fn emit_prosite_shard_hits(
                 .candidate_seqs
                 .is_none_or(|bm| bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0)
         {
-            out_hits.push(c_idx);
+            out_hits.push(cid);
         }
     }
 }
@@ -1789,7 +1789,7 @@ fn evaluate_prosite_strict_anchor_shard(
     shard_info: RawSyncmerShardMeta,
     shard_runs: &[ShardRunSlice<'_>],
     scratch_ids: &mut Vec<u16>,
-    out_hits: &mut Vec<usize>,
+    out_hits: &mut Vec<ClusterId>,
 ) {
     if shard_info.max_centroid_len < ctx.min_len_u16 || shard_runs.len() < ctx.req_runs {
         return;
@@ -1836,7 +1836,7 @@ fn evaluate_prosite_disjunctive_anchor_shard(
     shard_info: RawSyncmerShardMeta,
     shard_runs: &[ShardRunSlice<'_>],
     scratch_ids: &mut Vec<u16>,
-    out_hits: &mut Vec<usize>,
+    out_hits: &mut Vec<ClusterId>,
 ) {
     if shard_info.max_centroid_len < ctx.min_len_u16 || shard_runs.is_empty() {
         return;
@@ -1925,7 +1925,7 @@ pub fn query_prosite_strict_anchor_clusters(
     pattern_min_len: usize,
     index: &PinnedIndexView<'_>,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<ClusterId>> {
     let num_shards = view.shards().len();
     let num_clusters = index.num_clusters();
     if !prosite_strict_anchors_within_selectivity_gate(view, strict_anchors, num_clusters) {
@@ -1949,7 +1949,7 @@ pub fn query_prosite_strict_anchor_clusters(
     };
     let shards_meta = view.shards();
 
-    let candidates: Vec<usize> = (0..num_shards)
+    let candidates: Vec<ClusterId> = (0..num_shards)
         .into_par_iter()
         .with_min_len(16)
         .fold(
@@ -2030,7 +2030,7 @@ pub fn query_prosite_disjunctive_anchor_clusters(
     pattern_min_len: usize,
     index: &PinnedIndexView<'_>,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<ClusterId>> {
     let num_shards = view.shards().len();
     let num_clusters = index.num_clusters();
     if !prosite_disjunctive_anchors_within_selectivity_gate(view, disjunctive_anchors, num_clusters)
@@ -2059,7 +2059,7 @@ pub fn query_prosite_disjunctive_anchor_clusters(
     };
     let shards_meta = view.shards();
 
-    let candidates: Vec<usize> = (0..num_shards)
+    let candidates: Vec<ClusterId> = (0..num_shards)
         .into_par_iter()
         .with_min_len(16)
         .fold(

@@ -686,11 +686,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return true;
         };
         let hoisted_p3d = matches!(ctx.p3d_schedule, P3dPassSchedule::HoistBeforePass12);
-        if !plan.has_pass3_remaining_work(
+        if !plan.has_pass3_remaining_work(plan::Pass3ExecFlags {
             hoisted_p3d,
-            ctx.biophys_evaluated_in_pass12,
-            ctx.widen_floats,
-        ) {
+            fuse_exact_biophys: ctx.biophys_evaluated_in_pass12,
+            widen_floats: ctx.widen_floats,
+        }) {
             return true;
         }
         if let Some(cur) = running.as_mut() {

@@ -23,7 +23,7 @@ use pvault_core::biophysics::{TerminalMetricKind, TerminusKind};
 
 use super::ast::{
     BoolPredicate, CanonicalFilterField, ConformationFilter, FieldPredicate, FilterExpr,
-    MAX_EXPR_DEPTH, MAX_EXPR_NODES, Polarized, Structure3dMetric,
+    HandleName, MAX_EXPR_DEPTH, MAX_EXPR_NODES, Polarized, Structure3dMetric,
 };
 
 /// Closed parser scope state enforcing `INV-DSL-SCOPE-STATIC-1` across `chain(...)` / `protein(...)`.
@@ -310,7 +310,10 @@ impl<'a> Parser<'a> {
                         "Session handle '@{h}' at byte offset {sp_offset} is not allowed inside 'chain(...)'"
                     );
                 }
-                Ok(FilterExpr::Handle(h.to_owned()))
+                let handle = HandleName::new(h).map_err(|e| {
+                    anyhow::anyhow!("Invalid session handle '@{h}' at byte offset {sp_offset}: {e}")
+                })?;
+                Ok(FilterExpr::Handle(handle))
             }
             Token::Ident(ident) => self.parse_primary_ident(ident, sp_offset, depth),
             _ => anyhow::bail!(

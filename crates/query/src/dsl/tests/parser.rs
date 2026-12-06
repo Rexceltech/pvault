@@ -1212,8 +1212,7 @@ fn assert_abs_duality_for_pair(field: crate::dsl::ast::CanonicalFilterField, c64
     let samples = build_abs_probe_samples(c64, d64);
     let lower_op = |op: CompOp| {
         let abs = crate::dsl::ast::AbsPredicate {
-            field,
-            window_len: 0,
+            subject: crate::dsl::ast::AbsTarget::Scalar(field),
             target: c64,
             op,
             tol: d64,
@@ -2388,12 +2387,16 @@ fn test_wave2_m4_lexer_context_free_wildcards_comments_escapes_and_reserved_vaul
         let FilterExpr::Abs(abs) = parsed else {
             panic!("expected Abs for `{q}`, got {parsed:?}");
         };
-        assert_eq!(abs.field, exp_field, "field mismatch for `{q}`");
+        assert_eq!(abs.canonical_field(), exp_field, "field mismatch for `{q}`");
         assert!(
             (abs.target - exp_target).abs() < 1e-12,
             "target mismatch for `{q}`"
         );
-        assert_eq!(abs.window_len, exp_win, "window mismatch for `{q}`");
+        let actual_win = match abs.subject {
+            crate::dsl::ast::AbsTarget::Scalar(_) => def_w,
+            crate::dsl::ast::AbsTarget::Terminal { window_len, .. } => window_len.get(),
+        };
+        assert_eq!(actual_win, exp_win, "window mismatch for `{q}`");
     }
 
     // 3. Handles terminate cleanly before `--` and `/*` comments
@@ -2403,11 +2406,11 @@ fn test_wave2_m4_lexer_context_free_wildcards_comments_escapes_and_reserved_vaul
     );
     assert_eq!(
         FilterExpr::parse("@h_0001--comment").unwrap(),
-        FilterExpr::Handle("h_0001".to_owned())
+        FilterExpr::Handle(crate::dsl::HandleName::new("h_0001").unwrap())
     );
     assert_eq!(
         FilterExpr::parse("@h_0001/*note*/").unwrap(),
-        FilterExpr::Handle("h_0001".to_owned())
+        FilterExpr::Handle(crate::dsl::HandleName::new("h_0001").unwrap())
     );
 
     // 4. Signed numbers reject trailing ASCII ident characters while preserving ranges/comments
@@ -2916,4 +2919,43 @@ fn test_canonical_a280_01pct_zero_alias_parser_and_sorts() {
             "legacy alias must be rejected fail-closed: {legacy}"
         );
     }
+}
+
+#[test]
+fn test_handle_name_validation_and_abs_target_closed_variants() {
+    use crate::dsl::{AbsTarget, CanonicalFilterField, FilterExpr, HandleName};
+    use pvault_core::biophysics::{TerminalMetricKind, TerminusKind};
+    use std::num::NonZeroU8;
+
+    assert_eq!(HandleName::new("h_0001").unwrap().as_str(), "h_0001");
+    assert_eq!(
+        HandleName::new("a_deadbeef01234567").unwrap().as_str(),
+        "a_deadbeef01234567"
+    );
+    for bad in ["", " ", "h 1", "h/1", "@h_0001", &"a".repeat(65)] {
+        assert!(
+            HandleName::new(bad).is_err(),
+            "HandleName must reject `{bad}`"
+        );
+    }
+
+    let FilterExpr::Abs(scalar) = FilterExpr::parse("ABS(pi - 7.0) <= 0.5").expect("scalar abs")
+    else {
+        panic!("expected Abs");
+    };
+    assert_eq!(scalar.subject, AbsTarget::Scalar(CanonicalFilterField::Pi));
+
+    let FilterExpr::Abs(term) =
+        FilterExpr::parse("ABS(c_term_charge(18) - 1.0) <= 0.25").expect("term abs")
+    else {
+        panic!("expected Abs");
+    };
+    assert_eq!(
+        term.subject,
+        AbsTarget::Terminal {
+            terminus: TerminusKind::CTerm,
+            metric: TerminalMetricKind::NetChargePh74,
+            window_len: NonZeroU8::new(18).unwrap(),
+        }
+    );
 }

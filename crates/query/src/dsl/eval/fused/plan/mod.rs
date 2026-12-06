@@ -243,6 +243,14 @@ pub(crate) struct FusedAndPlan<'a> {
     pub(crate) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
 
+/// Cohesive `Copy` flag bundle governing remaining Pass 3 execution checks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pass3ExecFlags {
+    pub hoisted_p3d: bool,
+    pub fuse_exact_biophys: bool,
+    pub widen_floats: bool,
+}
+
 impl<'a> FusedAndPlan<'a> {
     /// Partitions `flat` into the 5-pass plan using both `VaultColumnStats` and `Tier0IndexAdvisor`
     /// (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-HIST-PRED-ORDER-2`, `INV-TERMINUS-PREDICATE-GUARD-1`).
@@ -1240,17 +1248,12 @@ impl<'a> FusedAndPlan<'a> {
     /// Returns `true` iff `run_fused_pass3_remaining` will execute any post-Pass-2 operators
     /// (`deferred_post_1d_exprs`, deferred `.p3d`, `deferred_cold_desc_exprs`, or Pass 3A exact/constellation scans).
     #[inline]
-    pub(crate) fn has_pass3_remaining_work(
-        &self,
-        hoisted_p3d: bool,
-        fuse_exact_biophys: bool,
-        widen_floats: bool,
-    ) -> bool {
+    pub(crate) fn has_pass3_remaining_work(&self, flags: Pass3ExecFlags) -> bool {
         !self.deferred_post_1d_exprs.is_empty()
-            || (!hoisted_p3d && !self.p3d_preds.is_empty())
+            || (!flags.hoisted_p3d && !self.p3d_preds.is_empty())
             || !self.tier3b_other_exprs.is_empty()
             || !self.deferred_cold_desc_exprs.is_empty()
-            || (!fuse_exact_biophys
+            || (!flags.fuse_exact_biophys
                 && (!self.compiled_exact_biophys.is_empty() || self.termini_filter.is_active()))
             || !self.exact_motif_preds.is_empty()
             || !self.terminal_biophys_preds.is_empty()
@@ -1258,7 +1261,7 @@ impl<'a> FusedAndPlan<'a> {
             || !self.coiled_coils_preds.is_empty()
             || !self.longest_idr_preds.is_empty()
             || self.has_ram_pct_boundary_specs()
-            || (widen_floats && !self.float_boundary_specs.is_empty())
+            || (flags.widen_floats && !self.float_boundary_specs.is_empty())
             || self.has_legacy_biophys_sentinels()
             || !self.tier3a_other_exprs.is_empty()
             || !self.constellation_preds.is_empty()

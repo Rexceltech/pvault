@@ -25,6 +25,13 @@ pub struct ParsedA2mSummary {
     pub total_passing_homologs: usize,
 }
 
+/// Internal unaligned insertion event `(left_col, len)` emitted by `.a3m` decoding (`Copy`, 8 B).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct A2mInsertionEvent {
+    left_col: u16,
+    len: u32,
+}
+
 /// Single parsed MSA row candidate retained in a bounded deterministic FNV-1a min-hash reservoir.
 #[derive(Clone, Eq, PartialEq)]
 struct ReservoirRowCandidate {
@@ -33,7 +40,7 @@ struct ReservoirRowCandidate {
     /// sequence-identity distribution across all `cov >= 25%` rows.
     hash: u64,
     row_bytes: Vec<u8>,
-    row_ins: Vec<(u16, u32)>,
+    row_ins: Vec<A2mInsertionEvent>,
 }
 
 impl Ord for ReservoirRowCandidate {
@@ -81,12 +88,12 @@ fn pool_row_cap(l_cols: usize) -> usize {
 }
 
 #[inline]
-fn fnv1a_64_row(row: &[u8], ins: &[(u16, u32)], ordinal: u64) -> u64 {
+fn fnv1a_64_row(row: &[u8], ins: &[A2mInsertionEvent], ordinal: u64) -> u64 {
     let mut hash = pvault_core::hash::Fnv1a64::new();
     hash.update_bytes(row);
-    for &(col, len) in ins {
-        hash.update_word(u64::from(col));
-        hash.update_word(u64::from(len));
+    for &ev in ins {
+        hash.update_word(u64::from(ev.left_col));
+        hash.update_word(u64::from(ev.len));
     }
     // Mix record ordinal so exact duplicate homologs hash independently and preserve true
     // empirical cluster weights in uniform reservoir sampling.
@@ -106,7 +113,7 @@ fn decode_fixed_width_a2m_into(
     raw_seq: &[u8],
     window: A2mColumnWindow,
     out_row: &mut [u8],
-    out_ins: &mut Vec<(u16, u32)>,
+    out_ins: &mut Vec<A2mInsertionEvent>,
 ) -> usize {
     out_row.fill(FLAT_MSA_GAP_BYTE);
     out_ins.clear();
@@ -137,7 +144,7 @@ fn decode_variable_a3m_into(
     raw_seq: &[u8],
     window: A2mColumnWindow,
     out_row: &mut [u8],
-    out_ins: &mut Vec<(u16, u32)>,
+    out_ins: &mut Vec<A2mInsertionEvent>,
 ) -> usize {
     out_row.fill(FLAT_MSA_GAP_BYTE);
     out_ins.clear();
@@ -150,7 +157,7 @@ fn decode_variable_a3m_into(
     let flush_pending_ins = |pending: &mut u32,
                              prev_match_col: usize,
                              win: A2mColumnWindow,
-                             ins: &mut Vec<(u16, u32)>| {
+                             ins: &mut Vec<A2mInsertionEvent>| {
         let len = *pending;
         *pending = 0;
         if len == 0 || prev_match_col == 0 {
@@ -162,11 +169,14 @@ fn decode_variable_a3m_into(
             && let Ok(rel_u16) = u16::try_from(left_col - win.start_col)
         {
             if let Some(last) = ins.last_mut()
-                && last.0 == rel_u16
+                && last.left_col == rel_u16
             {
-                last.1 = last.1.saturating_add(len);
+                last.len = last.len.saturating_add(len);
             } else {
-                ins.push((rel_u16, len));
+                ins.push(A2mInsertionEvent {
+                    left_col: rel_u16,
+                    len,
+                });
             }
         }
     };
@@ -198,7 +208,7 @@ fn decode_variable_a3m_into(
 
     match last_non_gap_win {
         Some(last_col) if non_gap >= 2 => {
-            out_ins.retain(|&(col, _)| usize::from(col) < last_col);
+            out_ins.retain(|ev| usize::from(ev.left_col) < last_col);
         }
         _ => out_ins.clear(),
     }
@@ -219,7 +229,7 @@ struct UniformMsaReservoir {
     total_passing_homologs: usize,
     ordinal: u64,
     scratch_row: Vec<u8>,
-    scratch_ins: Vec<(u16, u32)>,
+    scratch_ins: Vec<A2mInsertionEvent>,
 }
 
 impl UniformMsaReservoir {
@@ -313,7 +323,7 @@ impl UniformMsaReservoir {
 
         for cand in kept {
             flat_msa.extend_from_slice(&cand.row_bytes);
-            row_ins_events.extend_from_slice(&cand.row_ins);
+            row_ins_events.extend(cand.row_ins.iter().map(|ev| (ev.left_col, ev.len)));
             row_ins_offsets.push(u32::try_from(row_ins_events.len()).unwrap_or(u32::MAX));
             n_rows += 1;
         }
@@ -474,7 +484,7 @@ pub fn stream_a2m_reader_into_gemme_stats(
     let mut rec0_len = 0usize;
     let mut rec0_has_lower = false;
     let mut scratch_row = vec![FLAT_MSA_GAP_BYTE; l_cols];
-    let mut scratch_ins: Vec<(u16, u32)> = Vec::new();
+    let mut scratch_ins: Vec<A2mInsertionEvent> = Vec::new();
     let mut passing_idx = 0usize;
     let mut streamed = 0usize;
 
@@ -538,12 +548,21 @@ pub fn stream_a2m_file_into_gemme_stats(
 
 #[cfg(test)]
 mod fnv_tests {
-    use super::fnv1a_64_row;
+    use super::{A2mInsertionEvent, fnv1a_64_row};
 
     #[test]
     fn fnv1a_64_row_matches_legacy_whole_word_ins_and_le_ordinal_bit_for_bit() {
         let row = b"\x00\x05\x14\x13\x02";
-        let ins = &[(3u16, 12u32), (258u16, 0x0001_0203u32)];
+        let ins = &[
+            A2mInsertionEvent {
+                left_col: 3,
+                len: 12,
+            },
+            A2mInsertionEvent {
+                left_col: 258,
+                len: 0x0001_0203,
+            },
+        ];
         let ordinal = 0x0102_0304_0506_0708u64;
 
         let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -551,10 +570,10 @@ mod fnv_tests {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
-        for &(col, len) in ins {
-            h ^= u64::from(col);
+        for &ev in ins {
+            h ^= u64::from(ev.left_col);
             h = h.wrapping_mul(0x0100_0000_01b3);
-            h ^= u64::from(len);
+            h ^= u64::from(ev.len);
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
         for b in ordinal.to_le_bytes() {

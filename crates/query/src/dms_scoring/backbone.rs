@@ -1,7 +1,9 @@
 //! Unified 3D backbone loading (standalone `.pdb`/`.cif` and `.p3d` vault) plus `ProteinMPNN`
 //! tied-ddG, 12.0 Å `Cα` contact prior, and `Indel3dContext` construction.
 
-use crate::reader::VaultSearchExt;
+use crate::reader::p3d_backbone::{
+    BackboneResolvePolicy, ResolvedP3dChainBackbone, resolve_p3d_backbone_with_policy,
+};
 use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use crate::service::{
     FitnessMpnnRoutingWeights, FitnessMpnnTargetInput, MappedMpnnWeights,
@@ -25,10 +27,8 @@ use pvault_core::epistasis::{
     project_table_patch_conservation_to_atoms,
 };
 use pvault_core::types::{
-    CentroidCol, Construct, FrameProjection, ModelAtom, P3dChainId, Pos0, Residue, SeqHash64,
-    StructureSource,
+    CentroidCol, Construct, FrameProjection, ModelAtom, Pos0, Residue, StructureSource,
 };
-use pvault_storage::p3d::CrossTableJoinKey;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::reader::StructureVaultReader;
 use std::io::Read;
@@ -177,74 +177,68 @@ pub fn load_standalone_pdb_backbone(
     })
 }
 
-/// Resolves the best `.p3d` backbone chain (`<= max_residues`) matching `wt` by exact `SeqHash64`
-/// join first, falling back to companion `.p1d` sequence homology (`>= 50%` coverage & identity).
+pub(crate) fn resolved_backbone_with_oligomer_context(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    resolved: ResolvedP3dChainBackbone,
+    max_residues: usize,
+) -> ResolvedBackbone {
+    let mpnn_budget = max_residues.min(MAX_MPNN_RESIDUES);
+    let (oligomer_interface_mask, oligomer_partner_context) =
+        resolve_pv3dasm2_oligomer_context(p3d, resolved.chain_id, &resolved.atoms0, mpnn_budget)
+            .map_or((None, None), |c| (c.interface_mask, c.partner_context));
+    ResolvedBackbone {
+        residues: resolved.residues,
+        atoms0: resolved.atoms0,
+        gap_runs: resolved.gap_runs,
+        is_experimental: resolved.is_experimental,
+        quality_q: resolved.quality_q,
+        oligomer_interface_mask,
+        oligomer_partner_context,
+    }
+}
+
+/// Resolves the best `.p3d` backbone chain (`<= max_residues`) matching `wt` by strict `SeqHash64`
+/// join first, falling back to companion `.p1d` sequence homology (`>= 50%` coverage & query identity).
 #[must_use]
 pub fn resolve_p3d_backbone_for_seq(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     wt: &[Residue],
     max_residues: usize,
 ) -> Option<ResolvedBackbone> {
-    if wt.is_empty() {
-        return None;
-    }
-    let mpnn_budget = max_residues.min(MAX_MPNN_RESIDUES);
-    let target_len = u16::try_from(wt.len()).ok();
-    let mut hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(wt)));
-    if !hash_cids.is_empty() {
-        hash_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
-        for cid in hash_cids.into_iter().take(4) {
-            if let Ok(chain) = p3d.load_chain(cid)
-                && chain.residues.len() <= max_residues
-                && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
-                && atoms0.len() == chain.residues.len()
-            {
-                let (oligomer_interface_mask, oligomer_partner_context) =
-                    resolve_pv3dasm2_oligomer_context(p3d, cid, &atoms0, mpnn_budget)
-                        .map_or((None, None), |c| (c.interface_mask, c.partner_context));
-                return Some(ResolvedBackbone {
-                    residues: chain.residues,
-                    atoms0,
-                    gap_runs: chain.ensemble.state0.gap_runs,
-                    is_experimental: chain.source.is_experimental(),
-                    quality_q: chain.ensemble.state0.quality_q,
-                    oligomer_interface_mask,
-                    oligomer_partner_context,
-                });
-            }
-        }
-    }
+    let resolved =
+        resolve_p3d_backbone_with_policy(p3d, wt, max_residues, BackboneResolvePolicy::DMS_DIRECT)?;
+    Some(resolved_backbone_with_oligomer_context(
+        p3d,
+        resolved,
+        max_residues,
+    ))
+}
 
-    let mut hits = p3d.companion_p1d().search_homologous_clusters(wt, 40, None);
-    hits.retain(|h| h.cov_query >= 50 && h.pct_id_to_query >= 50);
-    hits.sort_by(|a, b| {
-        b.pct_id_to_query
-            .cmp(&a.pct_id_to_query)
-            .then_with(|| b.cov_query.cmp(&a.cov_query))
-            .then_with(|| b.alignment_score.cmp(&a.alignment_score))
-    });
-    for hit in hits.into_iter().take(4) {
-        if let Some(cid) = P3dChainId::new(hit.cluster_id.get())
-            && let Ok(chain) = p3d.load_chain(cid)
-            && chain.residues.len() <= max_residues
-            && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
-            && atoms0.len() == chain.residues.len()
+struct WtBackboneOverlay {
+    overlaid_residues: Vec<Residue>,
+    wt_to_atom: Vec<Option<usize>>,
+    mapped_atoms: usize,
+}
+
+fn project_wt_onto_backbone(wt: &[Residue], bb_residues: &[Residue]) -> WtBackboneOverlay {
+    let proj = FrameProjection::<Construct, ModelAtom>::build(wt, bb_residues);
+    let mut overlaid_residues = bb_residues.to_vec();
+    let mut wt_to_atom = vec![None; wt.len()];
+    let mut mapped_atoms = 0usize;
+    for (q_idx, &wt_res) in wt.iter().enumerate() {
+        if let Some(atom_idx) = proj.project_raw_0based(q_idx).map(Pos0::as_usize)
+            && atom_idx < overlaid_residues.len()
         {
-            let (oligomer_interface_mask, oligomer_partner_context) =
-                resolve_pv3dasm2_oligomer_context(p3d, cid, &atoms0, mpnn_budget)
-                    .map_or((None, None), |c| (c.interface_mask, c.partner_context));
-            return Some(ResolvedBackbone {
-                residues: chain.residues,
-                atoms0,
-                gap_runs: chain.ensemble.state0.gap_runs,
-                is_experimental: chain.source.is_experimental(),
-                quality_q: chain.ensemble.state0.quality_q,
-                oligomer_interface_mask,
-                oligomer_partner_context,
-            });
+            wt_to_atom[q_idx] = Some(atom_idx);
+            overlaid_residues[atom_idx] = wt_res;
+            mapped_atoms += 1;
         }
     }
-    None
+    WtBackboneOverlay {
+        overlaid_residues,
+        wt_to_atom,
+        mapped_atoms,
+    }
 }
 
 /// Projects `bb.atoms0` `Cα` coordinates onto `centroid` (`12.0 Å` contact cutoff) for 3D
@@ -319,44 +313,32 @@ pub fn compute_wt_mpnn_context_from_backbone(
     if bb.residues.len() > MAX_MPNN_RESIDUES || bb.residues.is_empty() || wt.is_empty() {
         return None;
     }
-    let proj = FrameProjection::<Construct, ModelAtom>::build(wt, &bb.residues);
-    let mut overlaid = bb.residues.clone();
-    let mut wt_to_atom = vec![None; wt.len()];
-    let mut mapped = 0usize;
-    for (q_idx, &wt_res) in wt.iter().enumerate() {
-        if let Some(atom_idx) = proj.project_raw_0based(q_idx).map(Pos0::as_usize)
-            && atom_idx < overlaid.len()
-        {
-            wt_to_atom[q_idx] = Some(atom_idx);
-            overlaid[atom_idx] = wt_res;
-            mapped += 1;
-        }
-    }
+    let overlay = project_wt_onto_backbone(wt, &bb.residues);
     let min_denom = if allow_domain_substructure {
         wt.len().min(bb.residues.len())
     } else {
         wt.len()
     };
-    if mapped * 2 < min_denom || mapped < 10 {
+    if overlay.mapped_atoms * 2 < min_denom || overlay.mapped_atoms < 10 {
         return None;
     }
-    let atom_membrane_labels = build_atom_membrane_labels(wt, &wt_to_atom, bb.atoms0.len());
+    let atom_membrane_labels = build_atom_membrane_labels(wt, &overlay.wt_to_atom, bb.atoms0.len());
     let mut scratch = MpnnScratch::default();
     let (out, provenance) = score_fitness_tied_ddg_with_membrane_routing(
         FitnessMpnnRoutingWeights::from_protein_handle(weights),
         &FitnessMpnnTargetInput {
             target_atoms: &bb.atoms0,
             target_gap_runs: &bb.gap_runs,
-            target_residues: &overlaid,
+            target_residues: &overlay.overlaid_residues,
             target_membrane_labels: atom_membrane_labels.as_deref(),
             partner_context: bb.oligomer_partner_context.as_ref(),
         },
         &mut scratch,
     )?;
     let atom_reliability =
-        build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, msa_patch, provenance);
+        build_atom_reliability_for_backbone(bb, wt, &overlay.wt_to_atom, msa_patch, provenance);
     Some(WtMpnnDdgContext {
-        wt_to_atom,
+        wt_to_atom: overlay.wt_to_atom,
         ddg_log_odds: out.ddg_log_odds,
         is_experimental: bb.is_experimental,
         atom_reliability,
@@ -437,22 +419,12 @@ pub fn build_indel_3d_bundle_from_backbone(
     mpnn_routing: Option<FitnessMpnnRoutingWeights<'_>>,
     coverage_policy: IndelBackboneCoveragePolicy,
 ) -> Option<ResolvedIndel3dBundle> {
-    let proj_atom = FrameProjection::<Construct, ModelAtom>::build(wt, &bb.residues);
-    let mut overlaid = bb.residues.clone();
-    let mut wt_to_atom = vec![None; wt.len()];
-    let mut mapped_atoms = 0usize;
-    for (q_idx, &wt_res) in wt.iter().enumerate() {
-        if let Some(atom_idx) = proj_atom.project_raw_0based(q_idx).map(Pos0::as_usize)
-            && atom_idx < overlaid.len()
-        {
-            wt_to_atom[q_idx] = Some(atom_idx);
-            overlaid[atom_idx] = wt_res;
-            mapped_atoms += 1;
-        }
-    }
-    if !coverage_policy.accepts(mapped_atoms, wt.len(), bb.residues.len()) {
+    let overlay = project_wt_onto_backbone(wt, &bb.residues);
+    if !coverage_policy.accepts(overlay.mapped_atoms, wt.len(), bb.residues.len()) {
         return None;
     }
+    let overlaid = overlay.overlaid_residues;
+    let wt_to_atom = overlay.wt_to_atom;
 
     let proj_col = FrameProjection::<Construct, CentroidCol>::build(wt, &table.centroid_residues);
     let mut wt_to_col = vec![None; wt.len()];

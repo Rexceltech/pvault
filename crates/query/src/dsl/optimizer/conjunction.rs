@@ -26,6 +26,52 @@ use crate::dsl::eval::fused::plan::bands_and_bounds::{
     is_negated_numeric_pred, p3d_pred_implies_has_3d,
 };
 
+/// Narrowed relational ID/length predicate sub-enum eliminating runtime `unreachable!()`.
+enum RelationalIdOrLenPred {
+    CentroidLen(NumericPredicate<u16>),
+    ClusterSize(NumericPredicate<u32>),
+    ClusterId(NumericPredicate<ClusterId>),
+    SeqId(NumericPredicate<SeqId>),
+    FamilyId(NumericPredicate<u32>),
+}
+
+/// Narrowed bounded discrete predicate sub-enum eliminating runtime `unreachable!()`.
+enum BoundedDiscretePred {
+    ChainCount(NumericPredicate<u32>),
+    Pe(NumericPredicate<u8>),
+    PctId(NumericPredicate<Percentage>),
+    Cov(NumericPredicate<Percentage>),
+}
+
+/// Narrowed 2-variant scoped boolean field tag eliminating runtime `unreachable!()`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ScopedBoolField {
+    IsCentroid = 0,
+    Reviewed = 1,
+}
+
+impl ScopedBoolField {
+    #[inline]
+    const fn canonical_field(self) -> ast::CanonicalFilterField {
+        match self {
+            Self::IsCentroid => ast::CanonicalFilterField::IsCentroid,
+            Self::Reviewed => ast::CanonicalFilterField::Reviewed,
+        }
+    }
+}
+
+/// Narrowed topology/terminal predicate sub-enum eliminating runtime `unreachable!()`.
+enum TopologyOrTerminalPred {
+    TmHelices(NumericPredicate<u8>),
+    HasSignalPeptide(ast::BoolPredicate),
+    HasIntactNTerm(ast::BoolPredicate),
+    HasIntactCTerm(ast::BoolPredicate),
+    CoiledCoils(NumericPredicate<u8>),
+    LongestIdr(NumericPredicate<u16>),
+    TerminalBiophysics(ast::TerminalWindowPredicate),
+}
+
 /// Whether the optimizer should emit a synthetic `SeqLen` or `CentroidLen` predicate into the AST.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SyntheticLenAction {
@@ -287,12 +333,11 @@ impl AndConjunctionState {
 
     fn absorb_relational_id_or_len_pred(
         &mut self,
-        pred: FieldPredicate,
+        target: RelationalIdOrLenPred,
         rewrites: &mut u16,
     ) -> bool {
-        match &pred {
-            FieldPredicate::CentroidLen(np) => {
-                let np = np.clone();
+        match target {
+            RelationalIdOrLenPred::CentroidLen(np) => {
                 let mut slot = core::mem::replace(
                     &mut self.centroid_len_iv,
                     DiscreteInterval::full(0u16, u16::MAX),
@@ -308,14 +353,13 @@ impl AndConjunctionState {
                     (0u16, u16::MAX),
                     &np,
                     &mut slot,
-                    pred,
+                    FieldPredicate::CentroidLen(np.clone()),
                     rewrites,
                 );
                 self.centroid_len_iv = slot;
                 ok
             }
-            FieldPredicate::ClusterSize(np) => {
-                let np = np.clone();
+            RelationalIdOrLenPred::ClusterSize(np) => {
                 let mut slot = core::mem::replace(
                     &mut self.cluster_size_iv,
                     DiscreteInterval::full(1u32, u32::MAX),
@@ -331,14 +375,14 @@ impl AndConjunctionState {
                     (1u32, u32::MAX),
                     &np,
                     &mut slot,
-                    pred,
+                    FieldPredicate::ClusterSize(np.clone()),
                     rewrites,
                 );
                 self.cluster_size_iv = slot;
                 ok
             }
-            FieldPredicate::ClusterId(np) => {
-                let u32_np = map_numeric_to_u32(np, ClusterId::get);
+            RelationalIdOrLenPred::ClusterId(np) => {
+                let u32_np = map_numeric_to_u32(&np, ClusterId::get);
                 let mut slot = core::mem::replace(
                     &mut self.cluster_id_iv,
                     DiscreteInterval::full(0u32, u32::MAX - 1),
@@ -347,14 +391,14 @@ impl AndConjunctionState {
                     (0u32, u32::MAX - 1),
                     &u32_np,
                     &mut slot,
-                    pred,
+                    FieldPredicate::ClusterId(np),
                     rewrites,
                 );
                 self.cluster_id_iv = slot;
                 ok
             }
-            FieldPredicate::SeqId(np) => {
-                let u32_np = map_numeric_to_u32(np, SeqId::get);
+            RelationalIdOrLenPred::SeqId(np) => {
+                let u32_np = map_numeric_to_u32(&np, SeqId::get);
                 let mut slot = core::mem::replace(
                     &mut self.seq_id_iv,
                     DiscreteInterval::full(0u32, u32::MAX - 1),
@@ -363,46 +407,42 @@ impl AndConjunctionState {
                     (0u32, u32::MAX - 1),
                     &u32_np,
                     &mut slot,
-                    pred,
+                    FieldPredicate::SeqId(np),
                     rewrites,
                 );
                 self.seq_id_iv = slot;
                 ok
             }
-            FieldPredicate::FamilyId(_) => self.absorb_family_id_pred(pred, rewrites),
-            _ => unreachable!("only relational id/len predicates dispatched here"),
+            RelationalIdOrLenPred::FamilyId(np) => self.absorb_family_id_pred(np, rewrites),
         }
     }
 
-    fn absorb_family_id_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
-        let FieldPredicate::FamilyId(np) = &pred else {
-            unreachable!("only FamilyId dispatched here");
-        };
+    fn absorb_family_id_pred(&mut self, np: NumericPredicate<u32>, rewrites: &mut u16) -> bool {
         let field = ast::CanonicalFilterField::FamilyId;
         if self.cfg.is_protein_scope() || self.is_non_contracting_in_scope(field) {
             // Multi-domain & nullable on `P3dChain` / `FullLengthProtein` scopes: keep negated
             // `FamilyId` verbatim (orphan/unassigned chains match) and check single-predicate
             // emptiness strictly on positive leaves.
-            if !self.skip_negated_fold(field, is_negated_numeric_pred(np))
-                && !is_negated_numeric_pred(np)
+            if !self.skip_negated_fold(field, is_negated_numeric_pred(&np))
+                && !is_negated_numeric_pred(&np)
             {
                 let mut local = DiscreteInterval::full(0u32, u32::MAX - 1);
-                tighten_interval(&mut local, np);
+                tighten_interval(&mut local, &np);
                 if local.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
                 }
             }
-            self.push_unique_pred(pred, rewrites);
+            self.push_unique_pred(FieldPredicate::FamilyId(np), rewrites);
             return true;
         }
-        if !is_negated_numeric_pred(np) {
+        if !is_negated_numeric_pred(&np) {
             self.family_id_nullability = DomainNullability::NonNull;
-        } else if is_negated_empty_discrete_interval(np, 0u32, u32::MAX - 1) {
+        } else if is_negated_empty_discrete_interval(&np, 0u32, u32::MAX - 1) {
             bump_rewrite(rewrites);
             return true;
         }
-        tighten_interval(&mut self.family_id_iv, np);
+        tighten_interval(&mut self.family_id_iv, &np);
         trim_interval_exclusions(&mut self.family_id_iv);
         if self.family_id_nullability == DomainNullability::NonNull
             && self.family_id_iv.is_contradictory()
@@ -410,7 +450,8 @@ impl AndConjunctionState {
             bump_rewrite(rewrites);
             return false;
         }
-        self.kept_exprs.push(FilterExpr::Pred(pred));
+        self.kept_exprs
+            .push(FilterExpr::Pred(FieldPredicate::FamilyId(np)));
         true
     }
 
@@ -441,59 +482,59 @@ impl AndConjunctionState {
         true
     }
 
-    fn absorb_bounded_discrete_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
-        match &pred {
-            FieldPredicate::ChainCount(np) => {
+    fn absorb_bounded_discrete_pred(
+        &mut self,
+        target: BoundedDiscretePred,
+        rewrites: &mut u16,
+    ) -> bool {
+        match target {
+            BoundedDiscretePred::ChainCount(np) => {
                 if self.skip_negated_fold(
                     ast::CanonicalFilterField::ChainCount,
-                    is_negated_numeric_pred(np),
+                    is_negated_numeric_pred(&np),
                 ) {
-                    self.push_unique_pred(pred, rewrites);
+                    self.push_unique_pred(FieldPredicate::ChainCount(np), rewrites);
                     return true;
                 }
-                if is_negated_empty_discrete_interval(np, 0u32, u32::MAX) {
+                if is_negated_empty_discrete_interval(&np, 0u32, u32::MAX) {
                     bump_rewrite(rewrites);
                     return true;
                 }
-                tighten_interval(&mut self.chain_count_iv, np);
+                tighten_interval(&mut self.chain_count_iv, &np);
                 if self.chain_count_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
                 }
-                self.push_unique_pred(pred, rewrites);
+                self.push_unique_pred(FieldPredicate::ChainCount(np), rewrites);
                 true
             }
-            FieldPredicate::Pe(np) => {
-                let np = np.clone();
-                self.absorb_u8_domain_pred(
-                    ast::CanonicalFilterField::Pe,
-                    &np,
-                    (0u8, 5u8),
-                    pred,
-                    rewrites,
-                )
-            }
-            FieldPredicate::PctId(np) => {
-                let u8_np = map_numeric_to_u8(np, Percentage::get);
+            BoundedDiscretePred::Pe(np) => self.absorb_u8_domain_pred(
+                ast::CanonicalFilterField::Pe,
+                &np,
+                (0u8, 5u8),
+                FieldPredicate::Pe(np.clone()),
+                rewrites,
+            ),
+            BoundedDiscretePred::PctId(np) => {
+                let u8_np = map_numeric_to_u8(&np, Percentage::get);
                 self.absorb_u8_domain_pred(
                     ast::CanonicalFilterField::PctId,
                     &u8_np,
                     (0u8, 100u8),
-                    pred,
+                    FieldPredicate::PctId(np),
                     rewrites,
                 )
             }
-            FieldPredicate::Cov(np) => {
-                let u8_np = map_numeric_to_u8(np, Percentage::get);
+            BoundedDiscretePred::Cov(np) => {
+                let u8_np = map_numeric_to_u8(&np, Percentage::get);
                 self.absorb_u8_domain_pred(
                     ast::CanonicalFilterField::Cov,
                     &u8_np,
                     (0u8, 100u8),
-                    pred,
+                    FieldPredicate::Cov(np),
                     rewrites,
                 )
             }
-            _ => unreachable!("only ChainCount/Pe/PctId/Cov dispatched here"),
         }
     }
 
@@ -507,44 +548,73 @@ impl AndConjunctionState {
             return true;
         };
 
-        match &pred {
+        match pred {
             FieldPredicate::SeqLen(np) => {
                 if self
-                    .skip_negated_fold(ast::CanonicalFilterField::Len, is_negated_numeric_pred(np))
+                    .skip_negated_fold(ast::CanonicalFilterField::Len, is_negated_numeric_pred(&np))
                 {
-                    self.push_unique_pred(pred, rewrites);
+                    self.push_unique_pred(FieldPredicate::SeqLen(np), rewrites);
                     return true;
                 }
-                if is_negated_empty_discrete_interval(np, 0u16, u16::MAX) {
+                if is_negated_empty_discrete_interval(&np, 0u16, u16::MAX) {
                     bump_rewrite(rewrites);
                     return true;
                 }
                 self.seq_len_pred_count += 1;
-                tighten_interval(&mut self.seq_len_iv, np);
+                tighten_interval(&mut self.seq_len_iv, &np);
                 if self.seq_len_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
                 }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                self.kept_exprs
+                    .push(FilterExpr::Pred(FieldPredicate::SeqLen(np)));
             }
-            FieldPredicate::CentroidLen(_)
-            | FieldPredicate::ClusterSize(_)
-            | FieldPredicate::ClusterId(_)
-            | FieldPredicate::SeqId(_)
-            | FieldPredicate::FamilyId(_) => {
-                return self.absorb_relational_id_or_len_pred(pred, rewrites);
+            FieldPredicate::CentroidLen(np) => {
+                return self.absorb_relational_id_or_len_pred(
+                    RelationalIdOrLenPred::CentroidLen(np),
+                    rewrites,
+                );
             }
-            FieldPredicate::ChainCount(_)
-            | FieldPredicate::Pe(_)
-            | FieldPredicate::PctId(_)
-            | FieldPredicate::Cov(_) => {
-                return self.absorb_bounded_discrete_pred(pred, rewrites);
+            FieldPredicate::ClusterSize(np) => {
+                return self.absorb_relational_id_or_len_pred(
+                    RelationalIdOrLenPred::ClusterSize(np),
+                    rewrites,
+                );
+            }
+            FieldPredicate::ClusterId(np) => {
+                return self.absorb_relational_id_or_len_pred(
+                    RelationalIdOrLenPred::ClusterId(np),
+                    rewrites,
+                );
+            }
+            FieldPredicate::SeqId(np) => {
+                return self
+                    .absorb_relational_id_or_len_pred(RelationalIdOrLenPred::SeqId(np), rewrites);
+            }
+            FieldPredicate::FamilyId(np) => {
+                return self.absorb_relational_id_or_len_pred(
+                    RelationalIdOrLenPred::FamilyId(np),
+                    rewrites,
+                );
+            }
+            FieldPredicate::ChainCount(np) => {
+                return self
+                    .absorb_bounded_discrete_pred(BoundedDiscretePred::ChainCount(np), rewrites);
+            }
+            FieldPredicate::Pe(np) => {
+                return self.absorb_bounded_discrete_pred(BoundedDiscretePred::Pe(np), rewrites);
+            }
+            FieldPredicate::PctId(np) => {
+                return self.absorb_bounded_discrete_pred(BoundedDiscretePred::PctId(np), rewrites);
+            }
+            FieldPredicate::Cov(np) => {
+                return self.absorb_bounded_discrete_pred(BoundedDiscretePred::Cov(np), rewrites);
             }
             FieldPredicate::TaxId(np) => {
-                let u32_np = map_numeric_to_u32(np, TaxId::get);
+                let u32_np = map_numeric_to_u32(&np, TaxId::get);
                 let field = ast::CanonicalFilterField::TaxId;
                 if self.skip_negated_fold(field, is_negated_numeric_pred(&u32_np)) {
-                    self.push_unique_pred(pred, rewrites);
+                    self.push_unique_pred(FieldPredicate::TaxId(np), rewrites);
                     return true;
                 }
                 if is_negated_empty_discrete_interval(&u32_np, 1u32, u32::MAX) {
@@ -561,34 +631,34 @@ impl AndConjunctionState {
                     (lo, u32::MAX),
                     &u32_np,
                     &mut slot,
-                    pred,
+                    FieldPredicate::TaxId(np),
                     rewrites,
                 );
                 self.tax_id_iv = slot;
                 return ok;
             }
-            _ => return self.absorb_secondary_pred(pred, rewrites),
+            other => return self.absorb_secondary_pred(other, rewrites),
         }
         true
     }
 
     fn absorb_scoped_bool_pred(
         &mut self,
-        field: ast::CanonicalFilterField,
+        target: ScopedBoolField,
         bp: ast::BoolPredicate,
         pred: FieldPredicate,
         rewrites: &mut u16,
     ) -> bool {
+        let field = target.canonical_field();
         if self.is_non_contracting_in_scope(field) || self.skip_negated_fold(field, bp.is_negated())
         {
             self.push_unique_pred(pred, rewrites);
             return true;
         }
         let want = bp.effective_value();
-        let slot = match field {
-            ast::CanonicalFilterField::IsCentroid => &mut self.is_centroid_val,
-            ast::CanonicalFilterField::Reviewed => &mut self.reviewed_val,
-            _ => unreachable!("absorb_scoped_bool_pred only handles IsCentroid and Reviewed"),
+        let slot = match target {
+            ScopedBoolField::IsCentroid => &mut self.is_centroid_val,
+            ScopedBoolField::Reviewed => &mut self.reviewed_val,
         };
         if let Some(prev) = *slot {
             bump_rewrite(rewrites);
@@ -599,26 +669,70 @@ impl AndConjunctionState {
         true
     }
 
+    fn absorb_biophysics_1d_pred(
+        &mut self,
+        metric: BiophysicsMetric,
+        np: NumericPredicate<f32>,
+        rewrites: &mut u16,
+    ) -> bool {
+        if self.cfg.is_protein_scope() && is_negated_numeric_pred(&np) {
+            self.push_unique_pred(FieldPredicate::Biophysics1d { metric, pred: np }, rewrites);
+            return true;
+        }
+        let hybrid = np.compile_biophys_hybrid(metric);
+        let verdict = self.absorb_biophysics_1d(metric, &np, &hybrid);
+        let active_bins = if self.cfg.float_precision.is_exact()
+            || matches!(metric, BiophysicsMetric::CysPct | BiophysicsMetric::ProPct)
+        {
+            &hybrid.possible
+        } else {
+            &hybrid.quantized_with_sentinels
+        };
+        if verdict == DomainVerdict::AlwaysFalse
+            || (active_bins.is_always_false() && hybrid.sentinel_overlap == SentinelOverlap::None)
+        {
+            bump_rewrite(rewrites);
+            return false;
+        }
+        let is_int_count_neg_taut = np.is_negated()
+            && matches!(
+                metric,
+                BiophysicsMetric::CysCount
+                    | BiophysicsMetric::TrpTyrCount
+                    | BiophysicsMetric::ProCount
+            )
+            && verdict == DomainVerdict::AlwaysTrue;
+        if !self.cfg.is_protein_scope()
+            && (is_int_count_neg_taut
+                || (verdict == DomainVerdict::AlwaysTrue
+                    && active_bins.is_always_true()
+                    && hybrid.sentinel_overlap == SentinelOverlap::None))
+        {
+            bump_rewrite(rewrites);
+            return true;
+        }
+        self.kept_exprs
+            .push(FilterExpr::Pred(FieldPredicate::Biophysics1d {
+                metric,
+                pred: np,
+            }));
+        true
+    }
+
     fn absorb_secondary_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
-        match &pred {
-            FieldPredicate::IsCentroid(bp) => {
-                let bp = *bp;
-                return self.absorb_scoped_bool_pred(
-                    ast::CanonicalFilterField::IsCentroid,
-                    bp,
-                    pred,
-                    rewrites,
-                );
-            }
-            FieldPredicate::Reviewed(bp) => {
-                let bp = *bp;
-                return self.absorb_scoped_bool_pred(
-                    ast::CanonicalFilterField::Reviewed,
-                    bp,
-                    pred,
-                    rewrites,
-                );
-            }
+        match pred {
+            FieldPredicate::IsCentroid(bp) => self.absorb_scoped_bool_pred(
+                ScopedBoolField::IsCentroid,
+                bp,
+                FieldPredicate::IsCentroid(bp),
+                rewrites,
+            ),
+            FieldPredicate::Reviewed(bp) => self.absorb_scoped_bool_pred(
+                ScopedBoolField::Reviewed,
+                bp,
+                FieldPredicate::Reviewed(bp),
+                rewrites,
+            ),
             FieldPredicate::Has3d(cf) => {
                 let eff = cf.effective_filter();
                 if let Some(prev) = self.has_3d_val {
@@ -626,78 +740,59 @@ impl AndConjunctionState {
                     return prev == eff;
                 }
                 self.has_3d_val = Some(eff);
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                self.kept_exprs
+                    .push(FilterExpr::Pred(FieldPredicate::Has3d(cf)));
+                true
             }
             FieldPredicate::ConservedPct(np) => {
                 if self.skip_negated_fold(
                     ast::CanonicalFilterField::ConservedPct,
-                    is_negated_numeric_pred(np),
+                    is_negated_numeric_pred(&np),
                 ) {
-                    self.push_unique_pred(pred, rewrites);
+                    self.push_unique_pred(FieldPredicate::ConservedPct(np), rewrites);
                     return true;
                 }
-                match check_f32_domain_bounds(np, 0.0, 100.0) {
+                match check_f32_domain_bounds(&np, 0.0, 100.0) {
                     DomainVerdict::AlwaysFalse => {
                         bump_rewrite(rewrites);
-                        return false;
+                        false
                     }
                     DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
-                        self.kept_exprs.push(FilterExpr::Pred(pred));
+                        self.kept_exprs
+                            .push(FilterExpr::Pred(FieldPredicate::ConservedPct(np)));
+                        true
                     }
                 }
             }
             FieldPredicate::Biophysics1d { metric, pred: np } => {
-                if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
-                    self.push_unique_pred(pred, rewrites);
-                    return true;
-                }
-                let hybrid = np.compile_biophys_hybrid(*metric);
-                let verdict = self.absorb_biophysics_1d(*metric, np, &hybrid);
-                let active_bins = if self.cfg.float_precision.is_exact()
-                    || matches!(*metric, BiophysicsMetric::CysPct | BiophysicsMetric::ProPct)
-                {
-                    &hybrid.possible
-                } else {
-                    &hybrid.quantized_with_sentinels
-                };
-                if verdict == DomainVerdict::AlwaysFalse
-                    || (active_bins.is_always_false()
-                        && hybrid.sentinel_overlap == SentinelOverlap::None)
-                {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                let is_int_count_neg_taut = np.is_negated()
-                    && matches!(
-                        *metric,
-                        BiophysicsMetric::CysCount
-                            | BiophysicsMetric::TrpTyrCount
-                            | BiophysicsMetric::ProCount
-                    )
-                    && verdict == DomainVerdict::AlwaysTrue;
-                if !self.cfg.is_protein_scope()
-                    && (is_int_count_neg_taut
-                        || (verdict == DomainVerdict::AlwaysTrue
-                            && active_bins.is_always_true()
-                            && hybrid.sentinel_overlap == SentinelOverlap::None))
-                {
-                    bump_rewrite(rewrites);
-                    return true;
-                }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                self.absorb_biophysics_1d_pred(metric, np, rewrites)
             }
-            FieldPredicate::TmHelices(_)
-            | FieldPredicate::HasSignalPeptide(_)
-            | FieldPredicate::CoiledCoils(_)
-            | FieldPredicate::LongestIdr(_)
-            | FieldPredicate::HasIntactNTerm(_)
-            | FieldPredicate::HasIntactCTerm(_)
-            | FieldPredicate::TerminalBiophysics(_) => {
-                return self.absorb_topology_or_terminal_pred(pred, rewrites);
-            }
-            _ => return self.absorb_p3d_or_motif_pred(pred, rewrites),
+            FieldPredicate::TmHelices(np) => self
+                .absorb_topology_or_terminal_pred(TopologyOrTerminalPred::TmHelices(np), rewrites),
+            FieldPredicate::HasSignalPeptide(bp) => self.absorb_topology_or_terminal_pred(
+                TopologyOrTerminalPred::HasSignalPeptide(bp),
+                rewrites,
+            ),
+            FieldPredicate::CoiledCoils(np) => self.absorb_topology_or_terminal_pred(
+                TopologyOrTerminalPred::CoiledCoils(np),
+                rewrites,
+            ),
+            FieldPredicate::LongestIdr(np) => self
+                .absorb_topology_or_terminal_pred(TopologyOrTerminalPred::LongestIdr(np), rewrites),
+            FieldPredicate::HasIntactNTerm(bp) => self.absorb_topology_or_terminal_pred(
+                TopologyOrTerminalPred::HasIntactNTerm(bp),
+                rewrites,
+            ),
+            FieldPredicate::HasIntactCTerm(bp) => self.absorb_topology_or_terminal_pred(
+                TopologyOrTerminalPred::HasIntactCTerm(bp),
+                rewrites,
+            ),
+            FieldPredicate::TerminalBiophysics(tp) => self.absorb_topology_or_terminal_pred(
+                TopologyOrTerminalPred::TerminalBiophysics(tp),
+                rewrites,
+            ),
+            other => self.absorb_p3d_or_motif_pred(other, rewrites),
         }
-        true
     }
 
     fn push_unique_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) {
@@ -746,21 +841,21 @@ impl AndConjunctionState {
 
     fn absorb_topology_or_terminal_pred(
         &mut self,
-        pred: FieldPredicate,
+        target: TopologyOrTerminalPred,
         rewrites: &mut u16,
     ) -> bool {
-        match &pred {
-            FieldPredicate::TmHelices(np) => {
+        match target {
+            TopologyOrTerminalPred::TmHelices(np) => {
                 if let Some(early) =
-                    self.absorb_u8_count_mask_pred(np, TopologyCountKind::TmHelices, rewrites)
+                    self.absorb_u8_count_mask_pred(&np, TopologyCountKind::TmHelices, rewrites)
                 {
                     return early;
                 }
-                self.push_unique_pred(pred, rewrites);
+                self.push_unique_pred(FieldPredicate::TmHelices(np), rewrites);
             }
-            FieldPredicate::HasSignalPeptide(bp) => {
+            TopologyOrTerminalPred::HasSignalPeptide(bp) => {
                 if self.cfg.is_protein_scope() && bp.is_negated() {
-                    self.push_unique_pred(pred, rewrites);
+                    self.push_unique_pred(FieldPredicate::HasSignalPeptide(bp), rewrites);
                     return true;
                 }
                 let want = bp.effective_value();
@@ -778,11 +873,12 @@ impl AndConjunctionState {
                         self.implied_termini.has_intact_c_term(),
                     );
                 }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                self.kept_exprs
+                    .push(FilterExpr::Pred(FieldPredicate::HasSignalPeptide(bp)));
             }
-            FieldPredicate::HasIntactNTerm(bp) => {
+            TopologyOrTerminalPred::HasIntactNTerm(bp) => {
                 if self.cfg.is_protein_scope() && bp.is_negated() {
-                    self.push_unique_pred(pred, rewrites);
+                    self.push_unique_pred(FieldPredicate::HasIntactNTerm(bp), rewrites);
                     return true;
                 }
                 let want = bp.effective_value();
@@ -797,11 +893,12 @@ impl AndConjunctionState {
                         self.implied_termini.has_intact_c_term(),
                     );
                 }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                self.kept_exprs
+                    .push(FilterExpr::Pred(FieldPredicate::HasIntactNTerm(bp)));
             }
-            FieldPredicate::HasIntactCTerm(bp) => {
+            TopologyOrTerminalPred::HasIntactCTerm(bp) => {
                 if self.cfg.is_protein_scope() && bp.is_negated() {
-                    self.push_unique_pred(pred, rewrites);
+                    self.push_unique_pred(FieldPredicate::HasIntactCTerm(bp), rewrites);
                     return true;
                 }
                 let want = bp.effective_value();
@@ -816,25 +913,31 @@ impl AndConjunctionState {
                         true,
                     );
                 }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                self.kept_exprs
+                    .push(FilterExpr::Pred(FieldPredicate::HasIntactCTerm(bp)));
             }
-            FieldPredicate::CoiledCoils(np) => {
+            TopologyOrTerminalPred::CoiledCoils(np) => {
                 if let Some(early) =
-                    self.absorb_u8_count_mask_pred(np, TopologyCountKind::CoiledCoils, rewrites)
+                    self.absorb_u8_count_mask_pred(&np, TopologyCountKind::CoiledCoils, rewrites)
                 {
                     return early;
                 }
-                self.push_unique_pred(pred, rewrites);
+                self.push_unique_pred(FieldPredicate::CoiledCoils(np), rewrites);
             }
-            FieldPredicate::LongestIdr(np) => {
-                let np = np.clone();
-                return self.absorb_longest_idr_pred(pred, &np, rewrites);
+            TopologyOrTerminalPred::LongestIdr(np) => {
+                return self.absorb_longest_idr_pred(
+                    FieldPredicate::LongestIdr(np.clone()),
+                    &np,
+                    rewrites,
+                );
             }
-            FieldPredicate::TerminalBiophysics(tp) => {
-                let tp = tp.clone();
-                return self.absorb_terminal_biophys_pred(pred, &tp, rewrites);
+            TopologyOrTerminalPred::TerminalBiophysics(tp) => {
+                return self.absorb_terminal_biophys_pred(
+                    FieldPredicate::TerminalBiophysics(tp.clone()),
+                    &tp,
+                    rewrites,
+                );
             }
-            _ => unreachable!("absorb_topology_or_terminal_pred called on non-topology predicate"),
         }
         true
     }

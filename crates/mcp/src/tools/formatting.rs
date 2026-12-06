@@ -205,15 +205,12 @@ pub(super) fn format_structure_chain_inline(
 
 fn compute_record_motif_spans<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
-    raw_seq_id: u32,
+    sid: SeqId,
     patterns: &[&PrositePattern],
 ) -> Vec<MemberSpan1> {
     if patterns.is_empty() {
         return Vec::new();
     }
-    let Some(sid) = SeqId::new(raw_seq_id) else {
-        return Vec::new();
-    };
     let Ok(residues): Result<Vec<Residue>, _> = reader.decode_sequence(sid) else {
         return Vec::new();
     };

@@ -1441,17 +1441,17 @@ fn format_abs_f64_literal(v: f64) -> String {
 }
 
 fn format_abs_pred(abs: &crate::dsl::ast::AbsPredicate) -> String {
-    use crate::dsl::ast::CanonicalFilterField as F;
+    use crate::dsl::ast::AbsTarget;
     use pvault_core::biophysics::DEFAULT_TERMINAL_WINDOW_LEN;
 
-    let is_term = matches!(
-        abs.field,
-        F::NTermGravy | F::CTermGravy | F::NTermCharge | F::CTermCharge
-    );
-    let field_s = if is_term && abs.window_len != DEFAULT_TERMINAL_WINDOW_LEN {
-        format!("{}({})", abs.field.as_str(), abs.window_len)
-    } else {
-        abs.field.as_str().to_owned()
+    let field_name = abs.canonical_field().as_str();
+    let field_s = match abs.subject {
+        AbsTarget::Terminal { window_len, .. }
+            if window_len.get() != DEFAULT_TERMINAL_WINDOW_LEN =>
+        {
+            format!("{field_name}({})", window_len.get())
+        }
+        AbsTarget::Scalar(_) | AbsTarget::Terminal { .. } => field_name.to_owned(),
     };
     let target_s = format_abs_f64_literal(abs.target);
     let tol_s = format_abs_f64_literal(abs.tol);

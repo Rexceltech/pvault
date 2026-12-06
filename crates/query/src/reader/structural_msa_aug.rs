@@ -12,9 +12,9 @@
 
 use crate::reader::epistasis_pool::{
     POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT, POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN,
-    POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN, excised_domain_host_bounds,
+    POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN,
 };
-use crate::reader::search::{HomologSearchParams, VaultSearchExt};
+use crate::reader::p3d_backbone::{BackboneResolvePolicy, resolve_p3d_backbone_with_policy};
 use crate::reader::search_3di::{Stage2MsaAugSpec, collect_stage2_3di_candidates_for_msa_aug};
 use pvault_3d::metrics::{
     LddtInclusionRadius, compute_ca_lddt_normalized, compute_kabsch_tm_score_normalized,
@@ -25,10 +25,9 @@ use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::search::Joint3DiAlignment;
 use pvault_core::types::{
     ByteExtent, Construct, FrameProjection, ModelAtom, P3dChainId, RawConformationEntry, Residue,
-    SeqHash64, State3Di, decode_predicted_plddt_q,
+    State3Di, decode_predicted_plddt_q,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::format::CrossTableJoinKey;
 use pvault_storage::p3d::reader::StructureVaultReader;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -348,54 +347,10 @@ fn validate_and_project_query_3d(
     })
 }
 
-fn slice_chain_evidence_span(
-    chain: &pvault_storage::p3d::format::ResolvedP3dChain,
-    atoms0: &[BackboneResidueAtoms],
-    s0: usize,
-    e0: usize,
-    max_residues: usize,
-) -> Option<Query3dStructureEvidence<'static>> {
-    if e0 <= s0 || e0 - s0 < 10 || e0 - s0 > max_residues {
-        return None;
-    }
-    let quality_q = if chain.ensemble.state0.quality_q.is_empty() {
-        Vec::new()
-    } else {
-        chain.ensemble.state0.quality_q[s0..e0].to_vec()
-    };
-    let gap_runs: Vec<PolymerGapRun> = chain
-        .ensemble
-        .state0
-        .gap_runs
-        .iter()
-        .filter_map(|g| {
-            let idx = usize::from(g.atom_idx);
-            if idx > s0 && idx < e0 {
-                let rebased = u16::try_from(idx - s0).ok()?;
-                Some(PolymerGapRun {
-                    atom_idx: rebased,
-                    missing_residues: g.missing_residues,
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
-    let precomputed_3di = (chain.states_3di.len() == chain.residues.len())
-        .then(|| Cow::Owned(chain.states_3di[s0..e0].to_vec()));
-    Some(Query3dStructureEvidence {
-        residues: Cow::Owned(chain.residues[s0..e0].to_vec()),
-        atoms0: Cow::Owned(atoms0[s0..e0].to_vec()),
-        gap_runs: Cow::Owned(gap_runs),
-        quality_q: Cow::Owned(quality_q),
-        is_experimental: chain.source.is_experimental(),
-        precomputed_3di,
-    })
-}
-
 /// Lazily resolves a validated [`Query3dStructureEvidence`] for `anchor_residues` from `p3d`
 /// (exact `SeqHash64` join first, then `.p1d` homology fallback + excised-domain sub-domain
-/// slicing on `<= 128 aa` queries).
+/// slicing on `<= 128 aa` queries), enforcing the `RM-161` `anchor_residues.len() <= max_residues`
+/// DP memory ceiling upfront.
 #[must_use]
 pub fn resolve_p3d_query_3d_evidence<S: VaultStorage>(
     p3d: &StructureVaultReader<S>,
@@ -405,102 +360,20 @@ pub fn resolve_p3d_query_3d_evidence<S: VaultStorage>(
     if anchor_residues.is_empty() || anchor_residues.len() > max_residues {
         return None;
     }
-    let seq_hash = SeqHash64::compute(anchor_residues);
-    let target_len = u16::try_from(anchor_residues.len()).ok();
-    let mut hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash));
-    hash_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
-    for cid in hash_cids.into_iter().take(4) {
-        if let Ok(chain) = p3d.load_chain(cid)
-            && chain.residues.as_slice() == anchor_residues
-            && (chain.ensemble.state0.quality_q.is_empty()
-                || chain.ensemble.state0.quality_q.len() == chain.residues.len())
-            && (chain.source.is_experimental() || !chain.ensemble.state0.quality_q.is_empty())
-            && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
-            && atoms0.len() == chain.residues.len()
-        {
-            let precomputed_3di = (chain.states_3di.len() == chain.residues.len())
-                .then_some(Cow::Owned(chain.states_3di));
-            return Some(Query3dStructureEvidence {
-                residues: Cow::Owned(chain.residues),
-                atoms0: Cow::Owned(atoms0),
-                gap_runs: Cow::Owned(chain.ensemble.state0.gap_runs),
-                quality_q: Cow::Owned(chain.ensemble.state0.quality_q),
-                is_experimental: chain.source.is_experimental(),
-                precomputed_3di,
-            });
-        }
-    }
-
-    let p1d = p3d.companion_p1d();
-    let mut hits = p1d.search_homologous_clusters(anchor_residues, 40, None);
-    hits.retain(|h| h.cov_query >= 50 && h.pct_id_aligned >= 50);
-    let mut is_excised_slice = false;
-    if hits.is_empty()
-        && let Some(host_bounds) = excised_domain_host_bounds(anchor_residues.len())
-    {
-        let params = HomologSearchParams {
-            min_pct_id: 40,
-            centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
-                min_len: host_bounds.0,
-                max_len: host_bounds.1,
-            },
-            ..HomologSearchParams::default()
-        };
-        hits = p1d.search_homologous_clusters_with_params(anchor_residues, &params);
-        hits.retain(|h| {
-            h.cov_query >= POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT && h.pct_id_aligned >= 50
-        });
-        is_excised_slice = !hits.is_empty();
-    }
-    hits.sort_by(|a, b| {
-        b.pct_id_aligned
-            .cmp(&a.pct_id_aligned)
-            .then_with(|| b.cov_query.cmp(&a.cov_query))
-            .then_with(|| b.alignment_score.cmp(&a.alignment_score))
-    });
-
-    for hit in hits.into_iter().take(4) {
-        let Some(cid) = P3dChainId::new(hit.cluster_id.get()) else {
-            continue;
-        };
-        let Ok(chain) = p3d.load_chain(cid) else {
-            continue;
-        };
-        if usize::from(hit.centroid_len) != chain.residues.len() {
-            continue;
-        }
-        let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues) else {
-            continue;
-        };
-        if atoms0.len() != chain.residues.len() {
-            continue;
-        }
-        if !chain.ensemble.state0.quality_q.is_empty()
-            && chain.ensemble.state0.quality_q.len() != chain.residues.len()
-        {
-            continue;
-        }
-        if is_excised_slice || chain.residues.len() > max_residues {
-            let s0 = usize::from(hit.centroid_span.start_1based().saturating_sub(1))
-                .min(chain.residues.len());
-            let e0 = usize::from(hit.centroid_span.end_1based()).min(chain.residues.len());
-            if let Some(sliced) = slice_chain_evidence_span(&chain, &atoms0, s0, e0, max_residues) {
-                return Some(sliced);
-            }
-            continue;
-        }
-        let precomputed_3di = (chain.states_3di.len() == chain.residues.len())
-            .then_some(Cow::Owned(chain.states_3di));
-        return Some(Query3dStructureEvidence {
-            residues: Cow::Owned(chain.residues),
-            atoms0: Cow::Owned(atoms0),
-            gap_runs: Cow::Owned(chain.ensemble.state0.gap_runs),
-            quality_q: Cow::Owned(chain.ensemble.state0.quality_q),
-            is_experimental: chain.source.is_experimental(),
-            precomputed_3di,
-        });
-    }
-    None
+    let resolved = resolve_p3d_backbone_with_policy(
+        p3d,
+        anchor_residues,
+        max_residues,
+        BackboneResolvePolicy::STRUCTURAL_MSA_AUG,
+    )?;
+    Some(Query3dStructureEvidence {
+        residues: Cow::Owned(resolved.residues),
+        atoms0: Cow::Owned(resolved.atoms0),
+        gap_runs: Cow::Owned(resolved.gap_runs),
+        quality_q: Cow::Owned(resolved.quality_q),
+        is_experimental: resolved.is_experimental,
+        precomputed_3di: resolved.precomputed_3di.map(Cow::Owned),
+    })
 }
 
 struct VerifiedStructuralCandidate {

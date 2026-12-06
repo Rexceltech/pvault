@@ -325,7 +325,7 @@ impl<'a> CentroidMotifScanner<'a> {
         }
     }
 
-    pub(super) fn scan_syncmer_shortlist(&self, shortlist: &[usize]) -> RoaringBitmap {
+    pub(super) fn scan_syncmer_shortlist(&self, shortlist: &[ClusterId]) -> RoaringBitmap {
         if shortlist.is_empty() {
             return RoaringBitmap::new();
         }
@@ -334,14 +334,7 @@ impl<'a> CentroidMotifScanner<'a> {
             .par_chunks(1024)
             .map(|cid_chunk| {
                 let mut local_bm = MonotonicRunBitmap::new();
-                for &c_idx in cid_chunk {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "c_idx fits in u32 ClusterId"
-                    )]
-                    let Some(cid) = ClusterId::new(c_idx as u32) else {
-                        continue;
-                    };
+                for &cid in cid_chunk {
                     let Some(meta) = self.view.cluster_meta(cid) else {
                         continue;
                     };

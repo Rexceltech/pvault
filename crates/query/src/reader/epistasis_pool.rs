@@ -167,16 +167,27 @@ const POOLED_EPISTASIS_SPARSE_CLADE_MIN_CLUSTER_MEMBERS: usize = 500;
 /// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
 pub const POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR: f32 = 15.0;
 
-/// Returns `(default_min, POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN)` for short/excised
-/// queries (`1..=POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN`), or `None` for longer queries.
+/// Inclusive centroid length bounds (`[min_len..=max_len]`) for excised-domain multi-domain host
+/// containment searches (`Copy`, 4 B).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HostLenBounds {
+    pub min_len: u16,
+    pub max_len: u16,
+}
+
+/// Returns [`HostLenBounds`] (`default_min..=POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN`)
+/// for short/excised queries (`1..=POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN`), or `None` for longer queries.
 #[inline]
 #[must_use]
-pub const fn excised_domain_host_bounds(query_len: usize) -> Option<(u16, u16)> {
+pub const fn excised_domain_host_bounds(query_len: usize) -> Option<HostLenBounds> {
     if query_len == 0 || query_len > POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN {
         return None;
     }
     let (default_min, _) = pvault_core::search::homolog_centroid_len_bounds(query_len);
-    Some((default_min, POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN))
+    Some(HostLenBounds {
+        min_len: default_min,
+        max_len: POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN,
+    })
 }
 
 /// Flat 1D matrix byte budget (`8 MiB`) enabling `2,048`-row Pass-1 pooling up to `L = 4,096`.
@@ -458,13 +469,20 @@ pub(crate) fn compute_ekeberg_sequence_weights(
     compute_ekeberg_weights_and_neff(flat_msa, n_rows, l_cols).weights
 }
 
-/// Extracts aligned `(anchor_col_0based, centroid_col_0based)` pairs directly from a
+/// Aligned 0-based `(anchor_col, centroid_col)` column pair (`Copy`, 4 B).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct AlignedColPair {
+    anchor_col: u16,
+    centroid_col: u16,
+}
+
+/// Extracts aligned [`AlignedColPair`]s directly from a
 /// `query_to_centroid` [`SequenceDelta`] without invoking Gotoh alignment.
 fn aligned_pairs_from_query_delta(
     delta: &SequenceDelta,
     anchor_len: usize,
     centroid_len: usize,
-) -> Vec<(u16, u16)> {
+) -> Vec<AlignedColPair> {
     let mut pairs = Vec::with_capacity(anchor_len.min(centroid_len));
     let mut q_pos = usize::from(delta.start_pos);
     let mut c_pos = 0usize;
@@ -475,9 +493,13 @@ fn aligned_pairs_from_query_delta(
                 for _ in 0..n {
                     if q_pos < anchor_len
                         && c_pos < centroid_len
-                        && let (Ok(q_u16), Ok(c_u16)) = (u16::try_from(q_pos), u16::try_from(c_pos))
+                        && let (Ok(anchor_col), Ok(centroid_col)) =
+                            (u16::try_from(q_pos), u16::try_from(c_pos))
                     {
-                        pairs.push((q_u16, c_u16));
+                        pairs.push(AlignedColPair {
+                            anchor_col,
+                            centroid_col,
+                        });
                     }
                     q_pos += 1;
                     c_pos += 1;
@@ -487,9 +509,13 @@ fn aligned_pairs_from_query_delta(
                 for _ in 0..ranks.len() {
                     if q_pos < anchor_len
                         && c_pos < centroid_len
-                        && let (Ok(q_u16), Ok(c_u16)) = (u16::try_from(q_pos), u16::try_from(c_pos))
+                        && let (Ok(anchor_col), Ok(centroid_col)) =
+                            (u16::try_from(q_pos), u16::try_from(c_pos))
                     {
-                        pairs.push((q_u16, c_u16));
+                        pairs.push(AlignedColPair {
+                            anchor_col,
+                            centroid_col,
+                        });
                     }
                     q_pos += 1;
                     c_pos += 1;
@@ -509,15 +535,18 @@ fn aligned_pairs_from_query_delta(
 fn aligned_pairs_from_frame_projection(
     anchor_residues: &[Residue],
     centroid_residues: &[Residue],
-) -> Vec<(u16, u16)> {
+) -> Vec<AlignedColPair> {
     let proj = FrameProjection::<Construct, CentroidCol>::build(anchor_residues, centroid_residues);
     let mut pairs = Vec::with_capacity(proj.aligned_pair_count());
     for q_idx in 0..anchor_residues.len() {
         if let Some(q0) = ConstructPos0::try_from_usize(q_idx)
             && let Some(c0) = proj.project_0based(q0)
-            && let Ok(q_u16) = u16::try_from(q_idx)
+            && let Ok(anchor_col) = u16::try_from(q_idx)
         {
-            pairs.push((q_u16, c0.get()));
+            pairs.push(AlignedColPair {
+                anchor_col,
+                centroid_col: c0.get(),
+            });
         }
     }
     pairs
@@ -1155,7 +1184,7 @@ fn select_diverse_cluster_member_ids_with_pin(
 
 struct PooledClusterPlan {
     cluster_id: ClusterId,
-    aligned_pairs: Vec<(u16, u16)>,
+    aligned_pairs: Vec<AlignedColPair>,
     ortholog_tier: ClusterOrthologTier,
     is_close_ortholog: bool,
     member_count: u32,
@@ -1219,10 +1248,10 @@ fn append_hits_to_plans(
 
 #[inline]
 const fn explicit_centroid_len_policy(
-    bounds: Option<(u16, u16)>,
+    bounds: Option<HostLenBounds>,
 ) -> crate::reader::CentroidLengthPolicy {
     match bounds {
-        Some((min_len, max_len)) => {
+        Some(HostLenBounds { min_len, max_len }) => {
             crate::reader::CentroidLengthPolicy::ExplicitBounds { min_len, max_len }
         }
         None => crate::reader::CentroidLengthPolicy::StrictNativeBounds,
@@ -1242,7 +1271,7 @@ fn eligible_precomputed_primary_hits<'a, S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &'a PooledEpistasisParams<'a>,
-    explicit_bounds: Option<(u16, u16)>,
+    explicit_bounds: Option<HostLenBounds>,
 ) -> Option<&'a [TransitiveClusterHit]> {
     if explicit_bounds.is_some() {
         return None;
@@ -1262,7 +1291,7 @@ fn collect_pass1_pooled_plans<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
-    explicit_bounds: Option<(u16, u16)>,
+    explicit_bounds: Option<HostLenBounds>,
 ) -> (Vec<PooledClusterPlan>, Vec<u32>, Vec<TransitiveClusterHit>) {
     let entity_kind = reader.entity_kind();
     let max_clusters = params.max_clusters.max(1);
@@ -1367,7 +1396,7 @@ fn expand_plans_with_pssm_pass2<S: VaultStorage>(
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
     pass1_hits: &[TransitiveClusterHit],
-    explicit_bounds: Option<(u16, u16)>,
+    explicit_bounds: Option<HostLenBounds>,
     seen_cids: &mut Vec<u32>,
     plans: &mut Vec<PooledClusterPlan>,
 ) -> usize {
@@ -1754,8 +1783,9 @@ fn collect_projected_row_insertions(
 
     // 2. Centroid-relative internal insertions between consecutive aligned anchor columns.
     for pair_win in plan.aligned_pairs.windows(2) {
-        let (q0, c0) = (usize::from(pair_win[0].0), usize::from(pair_win[0].1));
-        let c1 = usize::from(pair_win[1].1);
+        let q0 = usize::from(pair_win[0].anchor_col);
+        let c0 = usize::from(pair_win[0].centroid_col);
+        let c1 = usize::from(pair_win[1].centroid_col);
         if c1 > c0 + 1 && q0 < last_mapped_q {
             let mut extra = 0u32;
             for &b in member_col_bytes.iter().take(c1).skip(c0 + 1) {
@@ -1816,11 +1846,11 @@ impl FlatMsaBuilder {
 
         let member_slice: &[u8] = match role {
             ClusterMemberRole::Centroid => {
-                for &(q_col, c_col) in &ctx.plan.aligned_pairs {
-                    if let Some(&res) = ctx.profile.residues.get(usize::from(c_col)) {
+                for &pair in &ctx.plan.aligned_pairs {
+                    if let Some(&res) = ctx.profile.residues.get(usize::from(pair.centroid_col)) {
                         let b = res.as_u8();
                         if b < FLAT_MSA_GAP_BYTE {
-                            let qi = usize::from(q_col);
+                            let qi = usize::from(pair.anchor_col);
                             scratch.scratch_row[qi] = b;
                             non_gap_mapped += 1;
                             last_mapped_q = last_mapped_q.max(qi);
@@ -1851,11 +1881,11 @@ impl FlatMsaBuilder {
                 {
                     return false;
                 }
-                for &(q_col, c_col) in &ctx.plan.aligned_pairs {
-                    if let Some(&b) = scratch.col_bytes_buf.get(usize::from(c_col))
+                for &pair in &ctx.plan.aligned_pairs {
+                    if let Some(&b) = scratch.col_bytes_buf.get(usize::from(pair.centroid_col))
                         && b < FLAT_MSA_GAP_BYTE
                     {
-                        let qi = usize::from(q_col);
+                        let qi = usize::from(pair.anchor_col);
                         scratch.scratch_row[qi] = b;
                         non_gap_mapped += 1;
                         last_mapped_q = last_mapped_q.max(qi);
@@ -1933,9 +1963,9 @@ impl FlatMsaBuilder {
         };
 
         let mut c_to_q = vec![u16::MAX; c_len];
-        for &(q_col, c_col) in &plan.aligned_pairs {
-            if let Some(slot) = c_to_q.get_mut(usize::from(c_col)) {
-                *slot = q_col;
+        for &pair in &plan.aligned_pairs {
+            if let Some(slot) = c_to_q.get_mut(usize::from(pair.centroid_col)) {
+                *slot = pair.anchor_col;
             }
         }
         let ctx = PoolClusterDecodeCtx {
@@ -2393,7 +2423,7 @@ fn collect_env_vault_plans<S: VaultStorage>(
     env_reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
-    excised_bounds: Option<(u16, u16)>,
+    excised_bounds: Option<HostLenBounds>,
 ) -> Vec<PooledClusterPlan> {
     let env_params = PooledEpistasisParams {
         primary_cluster_id: None,
@@ -2468,7 +2498,7 @@ fn federate_env_vaults_non_destructively<S: VaultStorage>(
     env_vaults: &[&VaultReader<S>],
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
-    excised_bounds: Option<(u16, u16)>,
+    excised_bounds: Option<HostLenBounds>,
     builder: &mut FlatMsaBuilder,
     pooled_cluster_count: &mut usize,
 ) -> (usize, Option<ClusterId>) {
@@ -2611,7 +2641,7 @@ fn maybe_expand_excised_domain_hosts<S: VaultStorage>(
     params: &PooledEpistasisParams<'_>,
     escalation: PoolEscalationState,
     state: &mut SequencePoolState,
-) -> (ExcisedDomainSearchOutcome, Option<(u16, u16)>) {
+) -> (ExcisedDomainSearchOutcome, Option<HostLenBounds>) {
     if !allows_downstream_escalation(params.pass2_policy, escalation)
         || params.excised_host_policy == ExcisedHostSearchPolicy::NativeLengthBoundsOnly
         || reader.entity_kind() != VaultEntityKind::FullLengthProtein
@@ -2673,7 +2703,7 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
-    explicit_bounds: Option<(u16, u16)>,
+    explicit_bounds: Option<HostLenBounds>,
     state: &mut SequencePoolState,
 ) -> PoolingPassOutcome {
     let pass1_neff = state.ekeberg.neff;
@@ -3587,11 +3617,11 @@ fn project_query_onto_centroid(
     let c_len = centroid_residues.len();
     let mut query_on_centroid = vec![FLAT_MSA_GAP_BYTE; c_len];
     let mut has_aligned_aa = false;
-    for &(q_col, c_col) in &aligned_pairs {
-        if let Some(&res) = anchor_residues.get(usize::from(q_col)) {
+    for &pair in &aligned_pairs {
+        if let Some(&res) = anchor_residues.get(usize::from(pair.anchor_col)) {
             let b = res.as_u8();
-            if b < FLAT_MSA_GAP_BYTE && usize::from(c_col) < c_len {
-                query_on_centroid[usize::from(c_col)] = b;
+            if b < FLAT_MSA_GAP_BYTE && usize::from(pair.centroid_col) < c_len {
+                query_on_centroid[usize::from(pair.centroid_col)] = b;
                 has_aligned_aa = true;
             }
         }

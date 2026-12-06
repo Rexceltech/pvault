@@ -1697,3 +1697,18 @@ fn soa_v6_release_date_column_zero_copy_and_fail_closed_validation() {
         .is_none()
     );
 }
+
+#[test]
+fn p3d_chain_id_serde_roundtrip_display_and_u32_max_rejection() {
+    let cid = P3dChainId::new(42).expect("valid P3dChainId");
+    assert_eq!(cid.to_string(), "42");
+    let json = serde_json::to_string(&cid).expect("serialize P3dChainId");
+    assert_eq!(json, "42");
+    let decoded: P3dChainId = serde_json::from_str(&json).expect("deserialize P3dChainId");
+    assert_eq!(decoded, cid);
+
+    // Niche sentinel u32::MAX must fail closed during deserialization.
+    let err = serde_json::from_str::<P3dChainId>(&u32::MAX.to_string());
+    assert!(err.is_err(), "u32::MAX must be rejected for P3dChainId");
+    assert_eq!(core::mem::size_of::<Option<P3dChainId>>(), 4);
+}

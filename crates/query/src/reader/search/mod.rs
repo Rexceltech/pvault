@@ -263,30 +263,37 @@ pub(super) const WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET: u64 = 3_200_000_000;
 
 /// Computes the monotonic DP-cell-budgeted shortlist cap for widened multi-domain host passes
 /// (`active_host_containment.is_some() && max_centroid_len > native_max_centroid_len`).
+/// Cohesive `Copy` parameter bundle for [`widened_host_shortlist_cap`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct HostShortlistBudget {
+    pub query_len: usize,
+    pub native_max_centroid_len: u16,
+    pub max_host_len: u16,
+    pub cell_budget: u64,
+    pub min_cap: usize,
+    pub native_cap: usize,
+}
+
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Clamped to <= native_cap (<= 8_192), strictly fitting in usize on all 32/64-bit targets"
 )]
-pub(super) const fn widened_host_shortlist_cap(
-    query_len: usize,
-    native_max_centroid_len: u16,
-    max_host_len: u16,
-    cell_budget: u64,
-    min_cap: usize,
-    native_cap: usize,
-) -> usize {
-    if query_len == 0 || native_cap <= min_cap {
-        return native_cap;
+pub(super) const fn widened_host_shortlist_cap(budget: HostShortlistBudget) -> usize {
+    if budget.query_len == 0 || budget.native_cap <= budget.min_cap {
+        return budget.native_cap;
     }
-    let avg_host_len = u64::midpoint(native_max_centroid_len as u64, max_host_len as u64);
-    let lane_factor: u64 = if query_len > MAX_I16_SCORE_ONLY_DP_LEN {
+    let avg_host_len = u64::midpoint(
+        budget.native_max_centroid_len as u64,
+        budget.max_host_len as u64,
+    );
+    let lane_factor: u64 = if budget.query_len > MAX_I16_SCORE_ONLY_DP_LEN {
         2
     } else {
         1
     };
-    let cells_per_cand = (query_len as u64)
+    let cells_per_cand = (budget.query_len as u64)
         .saturating_mul(if avg_host_len > 0 { avg_host_len } else { 1 })
         .saturating_mul(lane_factor);
     let denom = if cells_per_cand > 0 {
@@ -294,11 +301,11 @@ pub(super) const fn widened_host_shortlist_cap(
     } else {
         1
     };
-    let budget_cap = cell_budget / denom;
-    let clamped_u64 = if budget_cap < (min_cap as u64) {
-        min_cap as u64
-    } else if budget_cap > (native_cap as u64) {
-        native_cap as u64
+    let budget_cap = budget.cell_budget / denom;
+    let clamped_u64 = if budget_cap < (budget.min_cap as u64) {
+        budget.min_cap as u64
+    } else if budget_cap > (budget.native_cap as u64) {
+        budget.native_cap as u64
     } else {
         budget_cap
     };
@@ -916,14 +923,14 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     pub(super) const fn shortlist_cap(&self) -> usize {
         let native_cap = self.budget_tier().pass1_cap(self.params.pass_mode);
         if self.is_in_widened_host_pass() {
-            widened_host_shortlist_cap(
-                self.query.len(),
-                self.native_max_centroid_len,
-                self.max_centroid_len,
-                WIDENED_HOST_PASS1_CELL_BUDGET,
-                SHORTLIST_CAP_SINGLE_PASS,
+            widened_host_shortlist_cap(HostShortlistBudget {
+                query_len: self.query.len(),
+                native_max_centroid_len: self.native_max_centroid_len,
+                max_host_len: self.max_centroid_len,
+                cell_budget: WIDENED_HOST_PASS1_CELL_BUDGET,
+                min_cap: SHORTLIST_CAP_SINGLE_PASS,
                 native_cap,
-            )
+            })
         } else {
             native_cap
         }
@@ -938,14 +945,14 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             } else {
                 512
             };
-            widened_host_shortlist_cap(
-                self.query.len(),
-                self.native_max_centroid_len,
-                self.max_centroid_len,
-                WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
+            widened_host_shortlist_cap(HostShortlistBudget {
+                query_len: self.query.len(),
+                native_max_centroid_len: self.native_max_centroid_len,
+                max_host_len: self.max_centroid_len,
+                cell_budget: WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
                 min_cap,
                 native_cap,
-            )
+            })
         } else {
             native_cap
         }

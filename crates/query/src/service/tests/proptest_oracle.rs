@@ -117,11 +117,11 @@ fn build_oracle_row(
     decode_all_exact: bool,
     dto: FilteredSeqRecordDto,
 ) -> OracleRow {
-    let cid = ClusterId::new(dto.cluster_id).expect("valid cluster_id");
+    let cid = dto.cluster_id;
     let meta = reader.cluster_meta(cid).expect("cluster meta in bounds");
-    let sid = SeqId::new(dto.seq_id).expect("valid seq_id");
-    let idx = usize::try_from(dto.seq_id).unwrap_or(0);
-    let c_idx = usize::try_from(dto.cluster_id).unwrap_or(0);
+    let sid = dto.seq_id;
+    let idx = usize::try_from(dto.seq_id.get()).unwrap_or(0);
+    let c_idx = usize::try_from(dto.cluster_id.get()).unwrap_or(0);
     let mean_mass_q = soa
         .cluster_mean_res_mass_q()
         .get(c_idx)
@@ -319,10 +319,7 @@ fn eval_field_predicate_row(
     match pred {
         FieldPredicate::TaxId(p) => {
             let (pos_p, polarity) = p.split_negation();
-            let pos = d
-                .tax_id
-                .and_then(TaxId::new)
-                .is_some_and(|t| pos_p.matches_ord(t));
+            let pos = d.tax_id.is_some_and(|t| pos_p.matches_ord(t));
             polarity.apply(pos)
         }
         FieldPredicate::Pe(p) => {
@@ -331,10 +328,8 @@ fn eval_field_predicate_row(
             polarity.apply(pos)
         }
         FieldPredicate::Reviewed(bp) => bp.matches(row.reviewed),
-        FieldPredicate::ClusterId(p) => {
-            ClusterId::new(d.cluster_id).is_some_and(|c| p.matches_ord(c))
-        }
-        FieldPredicate::SeqId(p) => SeqId::new(d.seq_id).is_some_and(|s| p.matches_ord(s)),
+        FieldPredicate::ClusterId(p) => p.matches_ord(d.cluster_id),
+        FieldPredicate::SeqId(p) => p.matches_ord(d.seq_id),
         FieldPredicate::ClusterSize(p) => p.matches_ord(d.cluster_size),
         FieldPredicate::CentroidLen(p) => p.matches_ord(row.centroid_len),
         FieldPredicate::SeqLen(p) => p.matches_ord(d.seq_len),
@@ -369,7 +364,7 @@ fn eval_field_predicate_row(
 fn expand_oracle_clusters(bm: &RoaringBitmap, rows: &[OracleRow]) -> RoaringBitmap {
     let mut out = RoaringBitmap::new();
     for r in rows {
-        if bm.contains(r.dto.seq_id) {
+        if bm.contains(r.dto.seq_id.get()) {
             let start = r.cluster_first_seq_id;
             let end = start.saturating_add(r.cluster_member_count);
             out.insert_range(start..end);
@@ -397,8 +392,8 @@ fn eval_expr_row_oracle_with_precision(
             let bm = sb.as_roaring();
             let mut out = RoaringBitmap::new();
             for r in rows {
-                if bm.contains(r.dto.seq_id) {
-                    out.insert(r.dto.seq_id);
+                if bm.contains(r.dto.seq_id.get()) {
+                    out.insert(r.dto.seq_id.get());
                 }
             }
             out
@@ -407,7 +402,7 @@ fn eval_expr_row_oracle_with_precision(
             let mut out = RoaringBitmap::new();
             for r in rows {
                 if eval_field_predicate_row(p, r, float_precision) {
-                    out.insert(r.dto.seq_id);
+                    out.insert(r.dto.seq_id.get());
                 }
             }
             out
@@ -574,9 +569,9 @@ fn sort_and_page_oracle(
         .map(|id| &rows[usize::try_from(id).unwrap_or(0)])
         .collect::<Vec<_>>();
     if page.float_precision.is_exact() {
-        matched_rows.sort_by(|a, b| cmp_rows_exact(a, b, page.sort));
+        matched_rows.sort_by(|a, b| cmp_rows_exact(a, b, page.sort()));
     } else {
-        matched_rows.sort_by(|a, b| cmp_rows_quantized(a, b, page.sort));
+        matched_rows.sort_by(|a, b| cmp_rows_quantized(a, b, page.sort()));
     }
     let start = usize::try_from(page.offset).unwrap_or(usize::MAX);
     let len = usize::from(page.limit);
@@ -586,7 +581,7 @@ fn sort_and_page_oracle(
     let end = start.saturating_add(len).min(matched_rows.len());
     matched_rows[start..end]
         .iter()
-        .map(|r| r.dto.seq_id)
+        .map(|r| r.dto.seq_id.get())
         .collect()
 }
 
@@ -871,7 +866,7 @@ fn arb_page_request() -> impl Strategy<Value = FilterPageRequest> {
         .prop_map(|(offset, limit, sort, float_precision)| FilterPageRequest {
             offset,
             limit,
-            sort,
+            sort_chain: crate::dsl::FilterSortChain::from_single(sort),
             float_precision,
             ..FilterPageRequest::default()
         })
@@ -908,7 +903,7 @@ fn verify_dsl_oracle_case(
         .summary
         .records
         .iter()
-        .map(|r| r.seq_id)
+        .map(|r| r.seq_id.get())
         .collect::<Vec<_>>();
     let expected_page = sort_and_page_oracle(&actual.bitmap, &fixture.rows, page);
     prop_assert_eq!(
@@ -925,7 +920,7 @@ fn verify_dsl_oracle_case(
         .expect("materialize_filtered_seq_page_for_expr succeeds");
     let pushed_page_ids = pushed_page_records
         .iter()
-        .map(|r| r.seq_id)
+        .map(|r| r.seq_id.get())
         .collect::<Vec<_>>();
     prop_assert_eq!(
         &pushed_page_ids,
@@ -976,7 +971,7 @@ proptest! {
             .svc_z
             .materialize_filtered_seq_page_for_expr(&expr, page)
             .expect("single-vault overflow materialize_filtered_seq_page_for_expr");
-        let actual_z_mat_ids: Vec<u32> = actual_z_mat.iter().map(|r| r.seq_id).collect();
+        let actual_z_mat_ids: Vec<u32> = actual_z_mat.iter().map(|r| r.seq_id.get()).collect();
         prop_assert_eq!(
             &actual_z_mat_ids,
             &expected_z_page,
@@ -1011,11 +1006,11 @@ proptest! {
         let expected_fed_pairs: Vec<(Option<&str>, u32)> = summary_baseline
             .records
             .iter()
-            .map(|r| (r.vault.as_deref(), r.seq_id))
+            .map(|r| (r.vault.as_deref(), r.seq_id.get()))
             .collect();
         let actual_fed_pairs: Vec<(Option<&str>, u32)> = pushed_records
             .iter()
-            .map(|r| (r.vault.as_deref(), r.seq_id))
+            .map(|r| (r.vault.as_deref(), r.seq_id.get()))
             .collect();
         prop_assert_eq!(
             actual_fed_pairs,
@@ -1233,7 +1228,7 @@ fn run_large_dsl_stress_shard(shard_idx: u32) {
     let max_cluster_id = fixture
         .rows
         .iter()
-        .map(|r| r.dto.cluster_id)
+        .map(|r| r.dto.cluster_id.get())
         .max()
         .unwrap_or(0);
     let max_seq_id = u32::try_from(fixture.rows.len().saturating_sub(1)).unwrap_or(0);
@@ -1670,8 +1665,8 @@ impl TerminiOracleFixture {
         let mut rows = Vec::with_capacity(usize::from(num_seqs));
 
         for dto in all_report.summary.records {
-            let sid = SeqId::new(dto.seq_id).expect("valid sid");
-            let cid = ClusterId::new(dto.cluster_id).expect("valid cid");
+            let sid = dto.seq_id;
+            let cid = dto.cluster_id;
             let meta = reader.cluster_meta(cid).expect("cluster meta");
             let residues = reader.decode_sequence(sid).expect("decode residues");
             let termini = reader.seq_termini_at(sid);
@@ -1686,29 +1681,29 @@ impl TerminiOracleFixture {
                 "ExactResidueDecode biophysics mismatch at seq_id={} (entity_kind={:?})",
                 dto.seq_id, entity_kind
             );
-            let idx = dto.seq_id as usize;
+            let idx = dto.seq_id.get() as usize;
             let mean_mass_q = soa
                 .cluster_mean_res_mass_q()
-                .get(dto.cluster_id as usize)
+                .get(dto.cluster_id.get() as usize)
                 .copied()
                 .unwrap_or_else(|| soa.singleton_mean_res_mass_q(idx));
-            universe_bm.insert(dto.seq_id);
+            universe_bm.insert(dto.seq_id.get());
             if dto.has_3d {
-                has_3d_bm.insert(dto.seq_id);
+                has_3d_bm.insert(dto.seq_id.get());
             }
             if dto.is_centroid {
-                centroid_bm.insert(dto.seq_id);
+                centroid_bm.insert(dto.seq_id.get());
             }
             let exact_longest_idr = pvault_core::biophysics::longest_idr_seg20(
                 pvault_core::types::PolypeptideSlice::with_termini(&residues, termini),
             );
             rows.push(TerminiOracleRow {
-                seq_id: dto.seq_id,
-                cluster_id: dto.cluster_id,
+                seq_id: dto.seq_id.get(),
+                cluster_id: dto.cluster_id.get(),
                 cluster_first_seq_id: meta.first_seq_id,
                 cluster_member_count: meta.member_count,
                 is_centroid: dto.is_centroid,
-                tax_id: dto.tax_id,
+                tax_id: dto.tax_id.map(TaxId::get),
                 seq_len: dto.seq_len,
                 pct_id: dto.pct_id_to_centroid,
                 cov: dto.cov_to_centroid,
@@ -2542,6 +2537,7 @@ fn test_biological_extremes_noncircular_regressions() {
             .unwrap_or_else(|| panic!("missing biological-extremes row '{needle}'"))
             .dto
             .seq_id
+            .get()
     };
     for (label, svc) in [("PVOVF1", &fx.pvovf1_svc), ("legacy", &fx.legacy_svc)] {
         let eval = |q: &str| -> RoaringBitmap {

@@ -145,13 +145,36 @@ pub(crate) fn build_cluster_expansion_pssm<S: VaultStorage>(
     ))
 }
 
+/// Half-open 0-based query domain span `[start..end)` (`Copy`, 4 B).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DomainSpan0 {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl DomainSpan0 {
+    #[inline]
+    #[must_use]
+    const fn as_1based_pair(self) -> (u16, u16) {
+        let s1 = self.start.saturating_add(1);
+        let e1 = if self.end > s1 { self.end } else { s1 };
+        (s1, e1)
+    }
+
+    #[inline]
+    #[must_use]
+    const fn len(self) -> u16 {
+        self.end.saturating_sub(self.start)
+    }
+}
+
 struct PreparedClusterCandidate<'a> {
     cluster_id: ClusterId,
     meta: RawClusterMeta,
     hit_cov_query: u8,
     hit_pct_id: u8,
     hit_q_to_c: &'a SequenceDelta,
-    domain_span_0based: Option<(u16, u16)>,
+    domain_span_0based: Option<DomainSpan0>,
     domain_group: u16,
     filtered_bitmap: Option<RoaringBitmap>,
     capacity: usize,
@@ -162,7 +185,7 @@ struct PreparedClusterPlan<'a> {
     meta: RawClusterMeta,
     hit_pct_id: u8,
     hit_q_to_c: &'a SequenceDelta,
-    domain_span_0based: Option<(u16, u16)>,
+    domain_span_0based: Option<DomainSpan0>,
     domain_group: u16,
     selected_raw_ids: Vec<u32>,
 }
@@ -217,7 +240,7 @@ struct ProjectedRowMetrics {
 fn compute_projected_a3m_metrics(
     query_ascii: &[u8],
     a3m_ascii: &[u8],
-    domain_span_0based: Option<(u16, u16)>,
+    domain_span_0based: Option<DomainSpan0>,
 ) -> ProjectedRowMetrics {
     if query_ascii.is_empty() {
         return ProjectedRowMetrics {
@@ -230,7 +253,8 @@ fn compute_projected_a3m_metrics(
         };
     }
     let q_len = query_ascii.len();
-    let dom_bounds = domain_span_0based.map(|(s, e)| (usize::from(s), usize::from(e).min(q_len)));
+    let dom_bounds =
+        domain_span_0based.map(|sp| (usize::from(sp.start), usize::from(sp.end).min(q_len)));
     let mut ref_col = 0usize;
     let mut non_gap = 0usize;
     let mut matches = 0usize;
@@ -286,40 +310,37 @@ fn compute_projected_a3m_metrics(
     }
 }
 
-fn hit_domain_span_0based(hit: &TransitiveClusterHit, query_len: usize) -> Option<(u16, u16)> {
+fn hit_domain_span_0based(hit: &TransitiveClusterHit, query_len: usize) -> Option<DomainSpan0> {
     if query_len == 0 {
         return None;
     }
     let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
     let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
-    (e0 > s0).then(|| {
-        (
-            u16::try_from(s0).unwrap_or(0),
-            u16::try_from(e0).unwrap_or(u16::MAX),
-        )
+    (e0 > s0).then(|| DomainSpan0 {
+        start: u16::try_from(s0).unwrap_or(0),
+        end: u16::try_from(e0).unwrap_or(u16::MAX),
     })
 }
 
 fn assign_domain_group(
-    group_spans: &mut Vec<(u16, u16)>,
-    span_0based: Option<(u16, u16)>,
+    group_spans: &mut Vec<DomainSpan0>,
+    span_0based: Option<DomainSpan0>,
     query_len: usize,
 ) -> u16 {
-    let (s0, e0) = span_0based.unwrap_or((0, u16::try_from(query_len).unwrap_or(u16::MAX)));
-    let cand_1based = (s0.saturating_add(1), e0.max(s0.saturating_add(1)));
+    let span = span_0based.unwrap_or(DomainSpan0 {
+        start: 0,
+        end: u16::try_from(query_len).unwrap_or(u16::MAX),
+    });
+    let cand_1based = span.as_1based_pair();
     for (idx, existing) in group_spans.iter_mut().enumerate() {
-        let ex_1based = (
-            existing.0.saturating_add(1),
-            existing.1.max(existing.0.saturating_add(1)),
-        );
-        if spans_1based_overlap(cand_1based, ex_1based, 10) {
-            existing.0 = existing.0.min(s0);
-            existing.1 = existing.1.max(e0);
+        if spans_1based_overlap(cand_1based, existing.as_1based_pair(), 10) {
+            existing.start = existing.start.min(span.start);
+            existing.end = existing.end.max(span.end);
             return u16::try_from(idx).unwrap_or(0);
         }
     }
     let idx = group_spans.len();
-    group_spans.push((s0, e0));
+    group_spans.push(span);
     u16::try_from(idx).unwrap_or(0)
 }
 
@@ -335,7 +356,7 @@ fn prepare_cluster_candidates<'a, S: VaultStorage>(
     let mut prepared = Vec::with_capacity(matched_clusters.len());
     let mut unique_clusters = RoaringBitmap::new();
     let mut total_candidate_seqs = 0u32;
-    let mut group_spans: Vec<(u16, u16)> = Vec::with_capacity(4);
+    let mut group_spans: Vec<DomainSpan0> = Vec::with_capacity(4);
 
     for hit in matched_clusters {
         let Some(meta) = view.cluster_meta(hit.cluster_id) else {
@@ -638,7 +659,10 @@ fn infer_plan_free_secondary_domains(
         return;
     }
     let low_depth_thresh = u32::try_from((count_global_pass / 4).clamp(1, 32)).unwrap_or(32);
-    let mut group_spans: Vec<(u16, u16)> = vec![(0, u16::try_from(query_len).unwrap_or(u16::MAX))];
+    let mut group_spans: Vec<DomainSpan0> = vec![DomainSpan0 {
+        start: 0,
+        end: u16::try_from(query_len).unwrap_or(u16::MAX),
+    }];
     for r in scored_rows.iter_mut() {
         if r.domain_group.is_some() {
             continue;
@@ -663,17 +687,17 @@ fn infer_plan_free_secondary_domains(
         if low_cov_cols * 2 >= span_len {
             r.domain_cov = u8::try_from(((usize::from(r.non_gap_cols) * 100) / span_len).min(100))
                 .unwrap_or(100);
-            let span_u16 = (
-                u16::try_from(s0).unwrap_or(0),
-                u16::try_from(e0).unwrap_or(u16::MAX),
-            );
+            let span_u16 = DomainSpan0 {
+                start: u16::try_from(s0).unwrap_or(0),
+                end: u16::try_from(e0).unwrap_or(u16::MAX),
+            };
             // Match against secondary groups [1..], creating a new secondary group if disjoint
-            let cand_1based = (span_u16.0.saturating_add(1), span_u16.1.max(1));
+            let cand_1based = span_u16.as_1based_pair();
             let mut matched_g: Option<u16> = None;
             for (g_idx, ex) in group_spans.iter_mut().enumerate().skip(1) {
-                if spans_1based_overlap(cand_1based, (ex.0.saturating_add(1), ex.1.max(1)), 10) {
-                    ex.0 = ex.0.min(span_u16.0);
-                    ex.1 = ex.1.max(span_u16.1);
+                if spans_1based_overlap(cand_1based, ex.as_1based_pair(), 10) {
+                    ex.start = ex.start.min(span_u16.start);
+                    ex.end = ex.end.max(span_u16.end);
                     matched_g = u16::try_from(g_idx).ok();
                     break;
                 }
@@ -797,8 +821,10 @@ fn select_stratified_and_front_loaded_indices(
         }
     }
 
-    let (unique_passing, seen_exact_hashes) =
-        dedup_exact_normalized_match_rows(scored_rows, &slab, &passing_raw);
+    let ExactDedupPartition {
+        winners: unique_passing,
+        by_cols: seen_exact_hashes,
+    } = dedup_exact_normalized_match_rows(scored_rows, &slab, &passing_raw);
     let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     for &idx in &unique_passing {
         let b = (usize::from(scored_rows[idx].qid) / 10).min(9);
@@ -927,20 +953,38 @@ impl core::hash::BuildHasher for Fnv1aBuildHasher {
 
 type MatchRowDedupMap<'a> = std::collections::HashMap<&'a [u8], usize, Fnv1aBuildHasher>;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ExactDedupWinnerKey {
+    domain_cov: u8,
+    qcov: u8,
+    qid: u8,
+    rev_row_idx: core::cmp::Reverse<usize>,
+}
+
 #[inline]
 fn exact_dedup_winner_key(
     scored_rows: &[ScoredProjectedRowSpan],
     idx: usize,
-) -> (u8, u8, u8, core::cmp::Reverse<usize>) {
+) -> ExactDedupWinnerKey {
     let r = scored_rows[idx];
-    (r.domain_cov, r.qcov, r.qid, core::cmp::Reverse(idx))
+    ExactDedupWinnerKey {
+        domain_cov: r.domain_cov,
+        qcov: r.qcov,
+        qid: r.qid,
+        rev_row_idx: core::cmp::Reverse(idx),
+    }
+}
+
+struct ExactDedupPartition<'a> {
+    winners: Vec<usize>,
+    by_cols: MatchRowDedupMap<'a>,
 }
 
 fn dedup_exact_normalized_match_rows<'a>(
     scored_rows: &[ScoredProjectedRowSpan],
     slab: &'a NormalizedMatchSlab,
     candidate_indices: &[usize],
-) -> (Vec<usize>, MatchRowDedupMap<'a>) {
+) -> ExactDedupPartition<'a> {
     let mut by_cols =
         MatchRowDedupMap::with_capacity_and_hasher(candidate_indices.len(), Fnv1aBuildHasher);
     for &idx in candidate_indices {
@@ -960,7 +1004,7 @@ fn dedup_exact_normalized_match_rows<'a>(
     }
     let mut winners: Vec<usize> = by_cols.values().copied().collect();
     winners.sort_unstable();
-    (winners, by_cols)
+    ExactDedupPartition { winners, by_cols }
 }
 
 fn dedup_fallback_against_seen<'a>(
@@ -994,11 +1038,16 @@ fn dedup_fallback_against_seen<'a>(
     out
 }
 
+struct BucketPrunePartition {
+    diverse: Vec<usize>,
+    near_dup: Vec<usize>,
+}
+
 fn prune_bucket_near_duplicates(
     bucket: &[usize],
     slab: &NormalizedMatchSlab,
     min_shared_cols: usize,
-) -> (Vec<usize>, Vec<usize>) {
+) -> BucketPrunePartition {
     let mut reps: Vec<usize> = Vec::with_capacity(bucket.len().min(MAX_BUCKET_PRUNE_REPS));
     let mut diverse: Vec<usize> = Vec::with_capacity(bucket.len());
     let mut near_dup: Vec<usize> = Vec::new();
@@ -1029,7 +1078,7 @@ fn prune_bucket_near_duplicates(
             }
         }
     }
-    (diverse, near_dup)
+    BucketPrunePartition { diverse, near_dup }
 }
 
 fn select_overcap_pruned_stratified_indices(
@@ -1039,7 +1088,7 @@ fn select_overcap_pruned_stratified_indices(
     max_total: usize,
 ) -> Vec<usize> {
     let min_shared_cols = 16.min(slab.query_len).max(1);
-    let pruned: Vec<(Vec<usize>, Vec<usize>)> = buckets
+    let pruned: Vec<BucketPrunePartition> = buckets
         .par_iter()
         .map(|bucket| prune_bucket_near_duplicates(bucket, slab, min_shared_cols))
         .collect();
@@ -1047,9 +1096,9 @@ fn select_overcap_pruned_stratified_indices(
     let mut diverse_buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     let mut near_dup_buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     for b in 0..10 {
-        if let Some((div, dup)) = pruned_iter.next() {
-            diverse_buckets[b] = div;
-            near_dup_buckets[b] = dup;
+        if let Some(part) = pruned_iter.next() {
+            diverse_buckets[b] = part.diverse;
+            near_dup_buckets[b] = part.near_dup;
         }
     }
     let diverse_caps: [usize; 10] = core::array::from_fn(|b| diverse_buckets[b].len());
@@ -1536,7 +1585,7 @@ pub(crate) struct DirectPssmRealignSpec<'a, S: VaultStorage> {
     pub reader: &'a VaultReader<S>,
     pub tctx: &'a TransitiveQueryContext<'a>,
     pub pssm: &'a QueryPssmProfile,
-    pub domain_span_0based: Option<(u16, u16)>,
+    pub domain_span_0based: Option<DomainSpan0>,
     pub seq_id: SeqId,
     pub seq_len: u16,
 }
@@ -1608,12 +1657,10 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
             {
                 return false;
             }
-        } else if let Some((ds0, de0)) = spec.domain_span_0based
-            && usize::from(de0.saturating_sub(ds0)) * 2 <= query_len
-            && let Some(dom_span) = ConstructSpan1::from_raw_1based(
-                ds0.saturating_add(1),
-                de0.max(ds0.saturating_add(1)),
-            )
+        } else if let Some(dom) = spec.domain_span_0based
+            && usize::from(dom.len()) * 2 <= query_len
+            && let (s1, e1) = dom.as_1based_pair()
+            && let Some(dom_span) = ConstructSpan1::from_raw_1based(s1, e1)
             && !direct_q_span.overlaps_shorter_pct(dom_span, 50)
         {
             return false;
@@ -1653,12 +1700,11 @@ fn select_refined_centroid_alignment(
         return None;
     }
     let cand = align_centroid_for_projection(dctx, profile)?;
-    let keep = if let Some((ds0, de0)) = plan.domain_span_0based
-        && usize::from(de0.saturating_sub(ds0)) * 2 <= dctx.q_res.len()
+    let keep = if let Some(dom) = plan.domain_span_0based
+        && usize::from(dom.len()) * 2 <= dctx.q_res.len()
     {
-        delta_query_span_1based(&cand).is_some_and(|ref_span| {
-            spans_1based_overlap(ref_span, (ds0.saturating_add(1), de0.max(1)), 10)
-        })
+        delta_query_span_1based(&cand)
+            .is_some_and(|ref_span| spans_1based_overlap(ref_span, dom.as_1based_pair(), 10))
     } else {
         true
     };
@@ -1671,7 +1717,7 @@ struct MemberSlabDecodeEnv<'a, S: VaultStorage> {
     dctx: &'a ClusterDecodeContext<'a>,
     seq_dir: &'a pvault_storage::format::SeqDirView<'a>,
     first_seq_id: u32,
-    domain_span: Option<(u16, u16)>,
+    domain_span: Option<DomainSpan0>,
     domain_group: Option<u16>,
 }
 

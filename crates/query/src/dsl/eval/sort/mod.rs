@@ -24,8 +24,9 @@ pub(in crate::dsl::eval) use multi_key::{
 pub(in crate::dsl::eval) use p3d_sort::{P3dSortContext, P3dSortOrder};
 pub(crate) use planar_u8::exact_residue_pct_bp;
 pub(in crate::dsl::eval) use planar_u8::{
-    LEGACY_SENTINEL_REFINE_CAP, LegacySentinelScope, OrPlanarPushdownSpec, OverflowSortSpec,
-    biased_charge_x10, collect_legacy_sentinel_ids, min_possible_unified_rank,
+    BiophysicsOverflowSort, LEGACY_SENTINEL_REFINE_CAP, LegacySentinelScope, OrPlanarPushdownSpec,
+    OverflowSortDispatch, OverflowSortSpec, TopologyOverflowSort, biased_charge_x10,
+    collect_legacy_sentinel_ids, min_possible_unified_rank,
     push_planar_biophys_bitmap_into_u64_selector,
 };
 pub(crate) use seq_len_mw::{

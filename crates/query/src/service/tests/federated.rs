@@ -389,11 +389,11 @@ fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
                 let end = start.saturating_add(usize::from(limit)).min(expected.len());
                 let actual_pairs: Vec<(u32, u32)> = actual
                     .iter()
-                    .map(|r| (r.cluster_id, r.matched_member_count))
+                    .map(|r| (r.cluster_id.get(), r.matched_member_count))
                     .collect();
                 let expected_pairs: Vec<(u32, u32)> = expected[start..end]
                     .iter()
-                    .map(|r| (r.cluster_id, r.matched_member_count))
+                    .map(|r| (r.cluster_id.get(), r.matched_member_count))
                     .collect();
                 assert_eq!(
                     actual_pairs, expected_pairs,
@@ -420,7 +420,7 @@ fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
     let expected_desc: Vec<(Option<&str>, u32, u32)> = fed_base
         .iter()
         .rev()
-        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .map(|r| (r.vault.as_deref(), r.cluster_id.get(), r.member_count))
         .collect();
     let (_, actual_desc) = federated_filter_clusters_with_summary(
         &services,
@@ -429,7 +429,7 @@ fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
     )?;
     let actual_desc_keys: Vec<(Option<&str>, u32, u32)> = actual_desc
         .iter()
-        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .map(|r| (r.vault.as_deref(), r.cluster_id.get(), r.member_count))
         .collect();
     assert_eq!(
         actual_desc_keys,
@@ -443,7 +443,7 @@ fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
     )?;
     let sf_desc_keys: Vec<(Option<&str>, u32, u32)> = summary_free_desc
         .iter()
-        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .map(|r| (r.vault.as_deref(), r.cluster_id.get(), r.member_count))
         .collect();
     assert_eq!(sf_desc_keys, expected_desc[1..6]);
 
@@ -460,11 +460,11 @@ fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
     )?;
     let actual_members_keys: Vec<(Option<&str>, u32, u32)> = actual_members
         .iter()
-        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .map(|r| (r.vault.as_deref(), r.cluster_id.get(), r.member_count))
         .collect();
     let expected_members_keys: Vec<(Option<&str>, u32, u32)> = expected_members[1..6]
         .iter()
-        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .map(|r| (r.vault.as_deref(), r.cluster_id.get(), r.member_count))
         .collect();
     assert_eq!(
         actual_members_keys, expected_members_keys,
@@ -871,15 +871,15 @@ fn test_federated_multikey_offset_pagination_zero_duplicates() -> anyhow::Result
 
         let expected: Vec<(&str, u32)> = full[70..75]
             .iter()
-            .map(|r| (r.accession.as_str(), r.seq_id))
+            .map(|r| (r.accession.as_str(), r.seq_id.get()))
             .collect();
         let actual_sum: Vec<(&str, u32)> = sum70
             .iter()
-            .map(|r| (r.accession.as_str(), r.seq_id))
+            .map(|r| (r.accession.as_str(), r.seq_id.get()))
             .collect();
         let actual_mat: Vec<(&str, u32)> = mat70
             .iter()
-            .map(|r| (r.accession.as_str(), r.seq_id))
+            .map(|r| (r.accession.as_str(), r.seq_id.get()))
             .collect();
         assert_eq!(actual_sum, expected, "{wire}: offset=70 summary mismatch");
         assert_eq!(
@@ -905,12 +905,11 @@ fn test_federated_multikey_offset_pagination_zero_duplicates() -> anyhow::Result
         }
     }
 
-    // P2-7: 1-key non-default sort_chain honored even when page.sort == SeqIdAsc
+    // P2-7: 1-key non-default sort_chain honored as single sort SSOT
     let p27_chain = FilterSortChain::from_single(FilterSortOrder::SeqLenDesc);
     let p27_page = FilterPageRequest {
         offset: 0,
         limit: 5,
-        sort: FilterSortOrder::SeqIdAsc,
         sort_chain: p27_chain,
         ..FilterPageRequest::default()
     };
@@ -1342,11 +1341,11 @@ fn test_federated_fagin_exact_top_tax_ids_superkingdoms_and_skip_histograms() ->
     );
     let sum = federated_filter_metadata_with_summary(&services, &inc_spec)?;
     assert_eq!(sum.top_tax_ids.len(), 5);
-    assert_eq!(sum.top_tax_ids[0].tax_id, 9999);
+    assert_eq!(sum.top_tax_ids[0].tax_id.get(), 9999);
     assert_eq!(sum.top_tax_ids[0].count, 8);
-    assert_eq!(sum.top_tax_ids[1].tax_id, 500);
+    assert_eq!(sum.top_tax_ids[1].tax_id.get(), 500);
     assert_eq!(sum.top_tax_ids[1].count, 6);
-    assert_eq!(sum.top_tax_ids[2].tax_id, 1001);
+    assert_eq!(sum.top_tax_ids[2].tax_id.get(), 1001);
     assert_eq!(sum.top_tax_ids[2].count, 5);
     assert!(sum.length_bucket_histogram.iter().sum::<u32>() > 0);
 

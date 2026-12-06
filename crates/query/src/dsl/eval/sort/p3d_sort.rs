@@ -69,8 +69,14 @@ pub(in crate::dsl::eval) struct P3dSortContext<'a> {
 /// non-negative IEEE-754 `hinge_rmsd` magnitude bits (`0` for `±0.0`, `rmsd.to_bits()` for finite
 /// `rmsd > 0.0`), omitting invalid/non-finite/negative entries so missing lookups map cleanly to
 /// `u32::MAX` (`NULLS LAST`) in both ascending and descending sorts (`INV-P3D-HINGE-NULL-PARITY-7`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct HingeRmsdEntry {
+    chain_id: u32,
+    asc_bits: u32,
+}
+
 pub(super) struct PrecomputedHingeRmsdTable {
-    entries: Vec<(u32, u32)>,
+    entries: Vec<HingeRmsdEntry>,
 }
 
 impl PrecomputedHingeRmsdTable {
@@ -82,16 +88,16 @@ impl PrecomputedHingeRmsdTable {
     #[must_use]
     pub(super) fn lookup_asc_rank(&self, chain_id: u32) -> u32 {
         self.entries
-            .binary_search_by_key(&chain_id, |&(cid, _)| cid)
-            .map_or(u32::MAX, |idx| self.entries[idx].1)
+            .binary_search_by_key(&chain_id, |e| e.chain_id)
+            .map_or(u32::MAX, |idx| self.entries[idx].asc_bits)
     }
 
     #[inline]
     #[must_use]
     pub(super) fn lookup_desc_rank(&self, chain_id: u32) -> u32 {
         self.entries
-            .binary_search_by_key(&chain_id, |&(cid, _)| cid)
-            .map_or(u32::MAX, |idx| 0xFFFF_FFFE - self.entries[idx].1)
+            .binary_search_by_key(&chain_id, |e| e.chain_id)
+            .map_or(u32::MAX, |idx| 0xFFFF_FFFE - self.entries[idx].asc_bits)
     }
 
     pub(super) fn build_for_bitmap(ctx: P3dSortContext<'_>, bitmap: &RoaringBitmap) -> Self {
@@ -159,17 +165,20 @@ impl PrecomputedHingeRmsdTable {
         chain_ids.sort_unstable();
         chain_ids.dedup();
 
-        let eval_chain = |raw_cid: u32| -> Option<(u32, u32)> {
+        let eval_chain = |raw_cid: u32| -> Option<HingeRmsdEntry> {
             let cid = P3dChainId::new(raw_cid)?;
             let rmsd = ctx
                 .p3d
                 .chain_hinge_backbone_rmsd_with_view(ctx.p3d_view, cid)
                 .ok()?;
-            let bits = hinge_rmsd_to_asc_bits(rmsd)?;
-            Some((raw_cid, bits))
+            let asc_bits = hinge_rmsd_to_asc_bits(rmsd)?;
+            Some(HingeRmsdEntry {
+                chain_id: raw_cid,
+                asc_bits,
+            })
         };
 
-        let entries: Vec<(u32, u32)> = if chain_ids.len() > 16 {
+        let entries: Vec<HingeRmsdEntry> = if chain_ids.len() > 16 {
             chain_ids
                 .par_iter()
                 .filter_map(|&cid| eval_chain(cid))

@@ -7,15 +7,14 @@
 //! (`INV-DSL-F32-EXACT-ORDER-4`, `INV-DSL-POSITIVE-ATOMIC-1`, `INV-P3D-HINGE-NULL-PARITY-7`,
 //! `INV-P3D-PROTEIN-AUTHORITY-6`).
 
-use pvault_core::biophysics::{TerminalMetricKind, TerminusKind};
 use pvault_core::types::Percentage;
 
 use super::OptimizerUniverseScope;
 use crate::dsl::ast::{
-    AbsPredicate, BoolPredicate, BoundKind, CanonicalFilterField, CompOp, ConformationFilter,
-    FieldPredicate, FilterExpr, FloatDomainSpec, NumericPredicate, P3dPresenceKind, Polarized,
-    PositiveNumericPredicate, PredicatePolarity, RangeBound, Structure3dMetric,
-    TerminalWindowPredicate,
+    AbsPredicate, AbsTarget, BoolPredicate, BoundKind, CanonicalFilterField, CompOp,
+    ConformationFilter, FieldPredicate, FilterExpr, FloatDomainSpec, NumericPredicate,
+    P3dPresenceKind, Polarized, PositiveNumericPredicate, PredicatePolarity, RangeBound,
+    Structure3dMetric, TerminalWindowPredicate,
 };
 
 #[repr(u8)]
@@ -382,8 +381,9 @@ fn lower_abs_float_expr<W>(abs: &AbsPredicate, scope: OptimizerUniverseScope, wr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let domain = abs.field.capabilities().float_domain;
-    let taut = || abs_tautology_expr(abs.field, scope);
+    let field = abs.canonical_field();
+    let domain = field.capabilities().float_domain;
+    let taut = || abs_tautology_expr(field, scope);
     let c = abs.target;
     let d = abs.tol;
     if d < 0.0 {
@@ -754,7 +754,7 @@ fn lower_abs_int_expr<W>(
 where
     W: Fn(NumericPredicate<u32>) -> FieldPredicate,
 {
-    let taut = || abs_tautology_expr(abs.field, scope);
+    let taut = || abs_tautology_expr(abs.canonical_field(), scope);
     let c = abs.target;
     let d = abs.tol;
     if d < 0.0 {
@@ -917,7 +917,7 @@ fn lower_abs_integer_predicate(abs: &AbsPredicate, scope: OptimizerUniverseScope
         Percentage::new(u8::try_from(v).unwrap_or(100).min(100)).unwrap_or(Percentage::FULL)
     };
 
-    match abs.field {
+    match abs.canonical_field() {
         F::Len => lower_abs_int_expr(abs, scope, 0, i64::from(u16::MAX), |p| {
             FieldPredicate::SeqLen(map_u32_pred(p, to_u16))
         }),
@@ -975,62 +975,51 @@ fn lower_abs_integer_predicate(abs: &AbsPredicate, scope: OptimizerUniverseScope
 #[must_use]
 pub(crate) fn lower_abs_predicate(abs: &AbsPredicate, scope: OptimizerUniverseScope) -> FilterExpr {
     use CanonicalFilterField as F;
-    use TerminalMetricKind as Tmk;
-    use TerminusKind as Tk;
 
-    if !abs.field.supports_abs() || !abs.target.is_finite() || !abs.tol.is_finite() {
+    if !abs.target.is_finite() || !abs.tol.is_finite() {
         return FilterExpr::Empty;
     }
 
-    if let Some(metric) = abs.field.biophysics_metric() {
-        return lower_abs_float_expr(abs, scope, |pred| FieldPredicate::Biophysics1d {
+    match abs.subject {
+        AbsTarget::Terminal {
+            terminus,
             metric,
-            pred,
-        });
-    }
-    if let Some(metric) = abs.field.structure_3d_metric()
-        && metric != Structure3dMetric::Conformations
-    {
-        return lower_abs_float_expr(abs, scope, |pred| FieldPredicate::Structure3d {
-            metric,
-            pred,
-        });
-    }
-    let win = abs.window_len;
-    match abs.field {
-        F::ConservedPct => lower_abs_float_expr(abs, scope, FieldPredicate::ConservedPct),
-        F::NTermGravy => lower_abs_float_expr(abs, scope, |polarized| {
+            window_len,
+        } => lower_abs_float_expr(abs, scope, |polarized| {
             FieldPredicate::TerminalBiophysics(TerminalWindowPredicate::from_polarized(
-                Tk::NTerm,
-                Tmk::Gravy,
-                win,
+                terminus,
+                metric,
+                window_len.get(),
                 polarized,
             ))
         }),
-        F::CTermGravy => lower_abs_float_expr(abs, scope, |polarized| {
-            FieldPredicate::TerminalBiophysics(TerminalWindowPredicate::from_polarized(
-                Tk::CTerm,
-                Tmk::Gravy,
-                win,
-                polarized,
-            ))
-        }),
-        F::NTermCharge => lower_abs_float_expr(abs, scope, |polarized| {
-            FieldPredicate::TerminalBiophysics(TerminalWindowPredicate::from_polarized(
-                Tk::NTerm,
-                Tmk::NetChargePh74,
-                win,
-                polarized,
-            ))
-        }),
-        F::CTermCharge => lower_abs_float_expr(abs, scope, |polarized| {
-            FieldPredicate::TerminalBiophysics(TerminalWindowPredicate::from_polarized(
-                Tk::CTerm,
-                Tmk::NetChargePh74,
-                win,
-                polarized,
-            ))
-        }),
-        _ => lower_abs_integer_predicate(abs, scope),
+        AbsTarget::Scalar(field) => {
+            if !field.supports_abs()
+                || matches!(
+                    field,
+                    F::NTermGravy | F::CTermGravy | F::NTermCharge | F::CTermCharge
+                )
+            {
+                return FilterExpr::Empty;
+            }
+            if let Some(metric) = field.biophysics_metric() {
+                return lower_abs_float_expr(abs, scope, |pred| FieldPredicate::Biophysics1d {
+                    metric,
+                    pred,
+                });
+            }
+            if let Some(metric) = field.structure_3d_metric()
+                && metric != Structure3dMetric::Conformations
+            {
+                return lower_abs_float_expr(abs, scope, |pred| FieldPredicate::Structure3d {
+                    metric,
+                    pred,
+                });
+            }
+            match field {
+                F::ConservedPct => lower_abs_float_expr(abs, scope, FieldPredicate::ConservedPct),
+                _ => lower_abs_integer_predicate(abs, scope),
+            }
+        }
     }
 }

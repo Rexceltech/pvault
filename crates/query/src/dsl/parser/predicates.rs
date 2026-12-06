@@ -13,7 +13,7 @@ use pvault_core::types::{
 use super::Parser;
 use super::lexer::{SpannedToken, Token};
 use crate::dsl::ast::{
-    AbsPredicate, ArchPattern, BoolPredicate, BoundKind, CanonicalFilterField, CompOp,
+    AbsPredicate, AbsTarget, ArchPattern, BoolPredicate, BoundKind, CanonicalFilterField, CompOp,
     ExactLiteral, FieldPredicate, FilterExpr, FloatDomainSpec, NumericPredicate, PredicatePolarity,
     RangeBound, StringMatchPredicate, TerminalWindowPredicate,
 };
@@ -1650,7 +1650,7 @@ impl<'a> Parser<'a> {
                 field_sp.tok
             );
         };
-        let (field, field_raw, term_win, target) =
+        let (subject, field_raw, target) =
             self.parse_abs_inner_subject(field_raw, field_sp.offset, abs_offset)?;
         if !matches!(
             self.next(),
@@ -1703,12 +1703,59 @@ impl<'a> Parser<'a> {
             );
         }
         Ok(FilterExpr::Abs(Box::new(AbsPredicate {
-            field,
+            subject,
             target,
             tol,
             op,
-            window_len: term_win,
         })))
+    }
+
+    fn build_abs_target_for_field(
+        &mut self,
+        field: CanonicalFilterField,
+        field_raw: &str,
+        allow_explicit_window: bool,
+    ) -> anyhow::Result<AbsTarget> {
+        let term_spec = match field {
+            CanonicalFilterField::NTermGravy => {
+                Some((TerminusKind::NTerm, TerminalMetricKind::Gravy))
+            }
+            CanonicalFilterField::CTermGravy => {
+                Some((TerminusKind::CTerm, TerminalMetricKind::Gravy))
+            }
+            CanonicalFilterField::NTermCharge => {
+                Some((TerminusKind::NTerm, TerminalMetricKind::NetChargePh74))
+            }
+            CanonicalFilterField::CTermCharge => {
+                Some((TerminusKind::CTerm, TerminalMetricKind::NetChargePh74))
+            }
+            _ => None,
+        };
+        if let Some((terminus, metric)) = term_spec {
+            let win_raw = if allow_explicit_window
+                && matches!(
+                    self.peek(),
+                    Some(SpannedToken {
+                        tok: Token::LParen,
+                        ..
+                    })
+                ) {
+                let lp_off = self.next().map_or(0, |t| t.offset);
+                self.parse_terminal_window_arg(field_raw, lp_off)?
+            } else {
+                DEFAULT_TERMINAL_WINDOW_LEN
+            };
+            let window_len = core::num::NonZeroU8::new(win_raw).ok_or_else(|| {
+                anyhow::anyhow!("Terminal window length for '{field_raw}' must be >= 1")
+            })?;
+            Ok(AbsTarget::Terminal {
+                terminus,
+                metric,
+                window_len,
+            })
+        } else {
+            Ok(AbsTarget::Scalar(field))
+        }
     }
 
     fn parse_abs_inner_subject(
@@ -1716,7 +1763,7 @@ impl<'a> Parser<'a> {
         raw_ident: &'a str,
         field_offset: usize,
         abs_offset: usize,
-    ) -> anyhow::Result<(CanonicalFilterField, &'a str, u8, f64)> {
+    ) -> anyhow::Result<(AbsTarget, &'a str, f64)> {
         if let Some(field) = CanonicalFilterField::parse_str(raw_ident) {
             self.validate_field_in_scope(field, raw_ident, field_offset)?;
             if !field.supports_abs() {
@@ -1724,9 +1771,9 @@ impl<'a> Parser<'a> {
                     "Field '{raw_ident}' at byte offset {field_offset} does not support numeric ABS(<field> - <target>) window predicates"
                 );
             }
-            let term_win = self.parse_optional_abs_terminal_window(field, raw_ident)?;
+            let subject = self.build_abs_target_for_field(field, raw_ident, true)?;
             let target = self.parse_abs_target_value(raw_ident, abs_offset)?;
-            return Ok((field, raw_ident, term_win, target));
+            return Ok((subject, raw_ident, target));
         }
 
         // Unspaced `ABS(<field>-<target>)`, `ABS(<field>--<target>)`, `ABS(<field>- <target>)`,
@@ -1741,6 +1788,7 @@ impl<'a> Parser<'a> {
                     "Field '{prefix}' at byte offset {field_offset} does not support numeric ABS(<field> - <target>) window predicates"
                 );
             }
+            let subject = self.build_abs_target_for_field(field, prefix, false)?;
             let rest_offset = field_offset + prefix.len() + 1;
             let target = if rest.is_empty() {
                 let num_sp = self.next().ok_or_else(|| {
@@ -1770,37 +1818,10 @@ impl<'a> Parser<'a> {
             } else {
                 parse_f64(prefix, rest, rest_offset)?
             };
-            return Ok((field, prefix, DEFAULT_TERMINAL_WINDOW_LEN, target));
+            return Ok((subject, prefix, target));
         }
 
         Err(super::unknown_field_error(raw_ident, field_offset))
-    }
-
-    fn parse_optional_abs_terminal_window(
-        &mut self,
-        field: CanonicalFilterField,
-        field_raw: &str,
-    ) -> anyhow::Result<u8> {
-        let is_term = matches!(
-            field,
-            CanonicalFilterField::NTermGravy
-                | CanonicalFilterField::CTermGravy
-                | CanonicalFilterField::NTermCharge
-                | CanonicalFilterField::CTermCharge
-        );
-        if !is_term
-            || !matches!(
-                self.peek(),
-                Some(SpannedToken {
-                    tok: Token::LParen,
-                    ..
-                })
-            )
-        {
-            return Ok(DEFAULT_TERMINAL_WINDOW_LEN);
-        }
-        let lp_off = self.next().map_or(0, |t| t.offset);
-        self.parse_terminal_window_arg(field_raw, lp_off)
     }
 
     fn parse_abs_target_value(

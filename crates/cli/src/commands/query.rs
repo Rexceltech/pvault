@@ -339,8 +339,11 @@ fn write_structure_tsv_row(
     sink.write_str(&line)
 }
 
-fn decode_p3d_chain_seq(p3d: &StructureVaultReader<LocalP3dMmapStorage>, chain_id: u32) -> String {
-    SeqId::new(chain_id)
+fn decode_p3d_chain_seq(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    chain_id: pvault_core::types::P3dChainId,
+) -> String {
+    SeqId::new(chain_id.get())
         .and_then(|sid| p3d.companion_p1d().decode_sequence(sid).ok())
         .map_or_else(String::new, |rs| {
             rs.into_iter()
@@ -392,7 +395,7 @@ fn write_bounded_structures_report(
                 "offset": rep.offset,
                 "limit": rep.limit,
                 "returned_count": rep.chains.len(),
-                "sort": rep.sort,
+                "sort": rep.sort_chain.format_wire(),
                 "float_precision": rep.float_precision.as_str(),
                 "has_more": rep.has_more,
                 "chains": chains_val,
@@ -508,7 +511,6 @@ fn stream_all_structures_query(
         let lim = u16::try_from(remaining.min(MAX_SORT_WINDOW)).unwrap_or(max_sort_window_u16());
         let page = FilterPageRequest::new(offset, lim, sort_chain.primary())
             .with_sort_chain(sort_chain)
-            .with_histograms(FilterHistogramPolicy::SkipHistograms)
             .with_float_precision(fp);
         select_sorted_p3d_chain_ids(p3d, &chain_bm, page, sort_chain)?
     };
@@ -761,7 +763,7 @@ fn decode_vault_record_seq(
         .as_deref()
         .and_then(|vn| group.targets.iter().find(|(n, _)| n == vn).map(|(_, s)| s))
         .or_else(|| group.targets.first().map(|(_, s)| s));
-    svc.and_then(|s| SeqId::new(rec.seq_id).and_then(|sid| s.reader().decode_sequence(sid).ok()))
+    svc.and_then(|s| s.reader().decode_sequence(rec.seq_id).ok())
         .map_or_else(String::new, |rs| {
             rs.into_iter()
                 .map(|r| char::from(r.to_ascii_upper()))
@@ -915,7 +917,6 @@ fn run_bounded_vaults_export(
     };
     let export_page = FilterPageRequest::new(offset, eff_limit, sort_chain.primary())
         .with_sort_chain(sort_chain)
-        .with_histograms(FilterHistogramPolicy::SkipHistograms)
         .with_float_precision(fp)
         .with_projection(FilterRecordProjection::new(desc_policy, bio_mode));
     let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(export_page);
@@ -1241,7 +1242,6 @@ fn materialize_ranked_all_sequences(
     let lim = u16::try_from(remaining.min(MAX_SORT_WINDOW)).unwrap_or(max_sort_window_u16());
     let page = FilterPageRequest::new(offset, lim, sort_chain.primary())
         .with_sort_chain(sort_chain)
-        .with_histograms(FilterHistogramPolicy::SkipHistograms)
         .with_float_precision(fp)
         .with_projection(projection);
     federated_materialize_seq_page_from_bitmaps(eval, page, &stmt.where_expr)
@@ -1302,7 +1302,6 @@ fn stream_ordinal_all_sequences(
     let is_desc = sort_chain.primary() == FilterSortOrder::SeqIdDesc;
     let fp = stmt.float_precision.unwrap_or_default();
     let chunk_page = FilterPageRequest::new(0, CLI_STREAM_CHUNK_SIZE, sort_chain.primary())
-        .with_histograms(FilterHistogramPolicy::SkipHistograms)
         .with_float_precision(fp)
         .with_projection(projection);
     let cols = select_cols_slice(&stmt.select);

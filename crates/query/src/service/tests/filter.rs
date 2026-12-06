@@ -130,8 +130,8 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     assert_eq!(bio_rep.summary.limit, 2);
     assert!(bio_rep.summary.has_more);
     assert_eq!(bio_rep.summary.records.len(), 2);
-    assert_eq!(bio_rep.summary.records[0].seq_id, 1);
-    assert_eq!(bio_rep.summary.records[1].seq_id, 2);
+    assert_eq!(bio_rep.summary.records[0].seq_id.get(), 1);
+    assert_eq!(bio_rep.summary.records[1].seq_id.get(), 2);
     assert_eq!(bio_rep.summary.records[0].biophysics.cys_count, 1);
 
     // 7. Verify INV-FUSION-SEMANTIC-EQUIVALENCE: fused multi-predicate AND produces bit-identical
@@ -401,17 +401,17 @@ fn test_materialize_filtered_cluster_page_range_a_and_range_b_singletons() -> an
         FilterClusterSortOrder::MatchedMembersDesc,
     );
     assert_eq!(clusters_by_matched.len(), 2);
-    assert_eq!(clusters_by_matched[0].cluster_id, 0);
+    assert_eq!(clusters_by_matched[0].cluster_id.get(), 0);
     assert_eq!(clusters_by_matched[0].matched_member_count, 2);
     assert_eq!(clusters_by_matched[0].member_count, 3);
-    assert_eq!(clusters_by_matched[1].cluster_id, 1);
+    assert_eq!(clusters_by_matched[1].cluster_id.get(), 1);
     assert_eq!(clusters_by_matched[1].matched_member_count, 1);
     assert_eq!(clusters_by_matched[1].member_count, 1);
 
     let clusters_by_id =
         service.materialize_filtered_cluster_page(&bm, 1, 1, FilterClusterSortOrder::ClusterIdAsc);
     assert_eq!(clusters_by_id.len(), 1);
-    assert_eq!(clusters_by_id[0].cluster_id, 1);
+    assert_eq!(clusters_by_id[0].cluster_id.get(), 1);
     assert_eq!(clusters_by_id[0].centroid_accession, "S1_HUMAN/1-10");
 
     Ok(())
@@ -652,16 +652,21 @@ fn test_companion_pvtax_clade_predicates_and_superkingdom_summary() -> anyhow::R
     ))?)?;
     assert_eq!(bac.bitmap.iter().collect::<Vec<_>>(), vec![2]);
 
-    // Unconstrained filter summary reports `top_superkingdoms` (Eukaryota: 2, Bacteria: 1)
-    let all_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(None)?)?;
+    // Unconstrained filter summary reports `top_superkingdoms` (Eukaryota: 2, Bacteria: 1) when histograms requested
+    let all_rep = service.filter_metadata_with_summary(
+        &MetadataFilterSpec::parse_where(None)?.with_page(
+            FilterPageRequest::default()
+                .with_histograms(crate::dsl::FilterHistogramPolicy::IncludeHistograms),
+        ),
+    )?;
     assert_eq!(all_rep.summary.top_superkingdoms.len(), 2);
-    assert_eq!(all_rep.summary.top_superkingdoms[0].tax_id, 2759);
+    assert_eq!(all_rep.summary.top_superkingdoms[0].tax_id.get(), 2759);
     assert_eq!(
         all_rep.summary.top_superkingdoms[0].taxon_label,
         "Eukaryota"
     );
     assert_eq!(all_rep.summary.top_superkingdoms[0].count, 2);
-    assert_eq!(all_rep.summary.top_superkingdoms[1].tax_id, 2);
+    assert_eq!(all_rep.summary.top_superkingdoms[1].tax_id.get(), 2);
     assert_eq!(all_rep.summary.top_superkingdoms[1].taxon_label, "Bacteria");
     assert_eq!(all_rep.summary.top_superkingdoms[1].count, 1);
 
@@ -832,22 +837,29 @@ fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_
     }
 
     assert_precomputed_biophys_cluster_counts(&service, &reader)?;
+    assert_ge5_histogram_inclusion_and_skip(&service)?;
+    Ok(())
+}
 
-    let ge5_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
-        "cluster_size >= 5",
-    ))?)?;
+fn assert_ge5_histogram_inclusion_and_skip(
+    service: &VaultService<LocalMmapStorage>,
+) -> anyhow::Result<()> {
+    let ge5_rep = service.filter_metadata_with_summary(
+        &MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))?.with_page(
+            FilterPageRequest::default()
+                .with_histograms(crate::dsl::FilterHistogramPolicy::IncludeHistograms),
+        ),
+    )?;
     assert_eq!(ge5_rep.summary.top_superkingdoms.len(), 2);
-    assert_eq!(ge5_rep.summary.top_superkingdoms[0].tax_id, 2759);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[0].tax_id.get(), 2759);
     assert_eq!(ge5_rep.summary.top_superkingdoms[0].count, 4);
-    assert_eq!(ge5_rep.summary.top_superkingdoms[1].tax_id, 2);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[1].tax_id.get(), 2);
     assert_eq!(ge5_rep.summary.top_superkingdoms[1].count, 1);
 
-    // Verify FilterHistogramPolicy::SkipHistograms skips length_bucket_histogram, top_tax_ids,
+    // Default FilterHistogramPolicy::SkipHistograms skips length_bucket_histogram, top_tax_ids,
     // and top_superkingdoms while preserving matched_seq_count, matched_cluster_count, and records.
-    let skip_spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))?.with_page(
-        FilterPageRequest::new_interactive(0, Some(10))
-            .with_histograms(crate::dsl::FilterHistogramPolicy::SkipHistograms),
-    );
+    let skip_spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))?
+        .with_page(FilterPageRequest::new_interactive(0, Some(10)));
     let skip_rep = service.filter_metadata_with_summary(&skip_spec)?;
     assert_eq!(skip_rep.summary.matched_seq_count, 5);
     assert_eq!(skip_rep.summary.matched_cluster_count, 1);
@@ -858,7 +870,6 @@ fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_
     );
     assert!(skip_rep.summary.top_tax_ids.is_empty());
     assert!(skip_rep.summary.top_superkingdoms.is_empty());
-
     Ok(())
 }
 
@@ -1489,7 +1500,7 @@ fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> an
             .with_sort_chain(chain)
             .with_float_precision(crate::dsl::FilterFloatPrecision::Exact),
     )?;
-    let exact_ids: Vec<u32> = full_exact.iter().map(|r| r.seq_id).collect();
+    let exact_ids: Vec<u32> = full_exact.iter().map(|r| r.seq_id.get()).collect();
     assert_eq!(exact_ids, vec![0, 1, 2]);
     for offset in 0..3u64 {
         let single = service.materialize_filter_page(
@@ -1500,7 +1511,7 @@ fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> an
         )?;
         assert_eq!(single.len(), 1);
         assert_eq!(
-            single[0].seq_id,
+            single[0].seq_id.get(),
             exact_ids[usize::try_from(offset).unwrap()],
             "Exact pagination mismatch at offset={offset}"
         );
@@ -1512,7 +1523,7 @@ fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> an
         &all_bm,
         FilterPageRequest::new_interactive(0, Some(3)).with_sort_chain(chain),
     )?;
-    let quant_ids: Vec<u32> = full_quant.iter().map(|r| r.seq_id).collect();
+    let quant_ids: Vec<u32> = full_quant.iter().map(|r| r.seq_id.get()).collect();
     assert_eq!(quant_ids, vec![1, 2, 0]);
     for offset in 0..3u64 {
         let single = service.materialize_filter_page(
@@ -1521,7 +1532,7 @@ fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> an
         )?;
         assert_eq!(single.len(), 1);
         assert_eq!(
-            single[0].seq_id,
+            single[0].seq_id.get(),
             quant_ids[usize::try_from(offset).unwrap()],
             "Quantized pagination mismatch at offset={offset}"
         );
@@ -2705,7 +2716,7 @@ fn test_wave3_cluster_id_desc_reverse_ordinal_and_streaming() -> anyhow::Result<
     let expected_desc: Vec<(u32, u32)> = asc
         .iter()
         .rev()
-        .map(|c| (c.cluster_id, c.matched_member_count))
+        .map(|c| (c.cluster_id.get(), c.matched_member_count))
         .collect();
     assert_eq!(expected_desc.len(), 6);
 
@@ -2719,7 +2730,7 @@ fn test_wave3_cluster_id_desc_reverse_ordinal_and_streaming() -> anyhow::Result<
             );
             let actual: Vec<(u32, u32)> = page
                 .iter()
-                .map(|c| (c.cluster_id, c.matched_member_count))
+                .map(|c| (c.cluster_id.get(), c.matched_member_count))
                 .collect();
             let start = usize::try_from(offset).unwrap().min(expected_desc.len());
             let end = start
@@ -2745,7 +2756,7 @@ fn test_wave3_cluster_id_desc_reverse_ordinal_and_streaming() -> anyhow::Result<
                 streamed.extend(
                     chunk
                         .into_iter()
-                        .map(|c| (c.cluster_id, c.matched_member_count)),
+                        .map(|c| (c.cluster_id.get(), c.matched_member_count)),
                 );
                 Ok(core::ops::ControlFlow::Continue(()))
             },
@@ -2766,7 +2777,7 @@ fn test_wave3_cluster_id_desc_reverse_ordinal_and_streaming() -> anyhow::Result<
         FilterClusterSortOrder::ClusterIdDesc,
         FilterDescriptionPolicy::SkipDescription,
         |chunk| {
-            aborted.extend(chunk.into_iter().map(|c| c.cluster_id));
+            aborted.extend(chunk.into_iter().map(|c| c.cluster_id.get()));
             Ok(core::ops::ControlFlow::Break(()))
         },
     )?;
@@ -2830,6 +2841,98 @@ fn test_wave4b_bjellqvist_v2_pro_intact_c_terminal_soa_zero_fn() -> anyhow::Resu
     assert!(
         rep.bitmap.contains(0),
         "DSL Section 6 SoA prefilter must NOT false-negative prune INTACT_C Pro-initiated sequence"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_from_structures_multikey_sort_preserves_primary_sort_and_lossless_sort_chain()
+-> anyhow::Result<()> {
+    use crate::dsl::{
+        ExplainExecutionMode, FilterDescriptionPolicy, FilterHistogramPolicy, FilterSortChain,
+        FilterSortOrder, QueryStatement,
+    };
+    use crate::service::{
+        QueryStatementExecOptions, QueryStatementOutcome, execute_structures_query_statement,
+    };
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, P3dChainId, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let p3d_path = tmp.path().join("multikey_structures.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+    for (acc, seq_str, plddt_q, tax) in [
+        ("ST_A", "ACDEFGHIKLMNPQRSTVWY", 90u8, 9606u32),
+        ("ST_B", "ACDEFGHIKLMNPQRSTVWY", 70u8, 511_145_u32),
+        ("ST_C", "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL", 80u8, 9606u32),
+    ] {
+        let residues: Vec<Residue> = seq_str
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let mut frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+        frame.quality_q = vec![plddt_q; residues.len()];
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("chain {acc}"),
+            tax_id: TaxId::new(tax),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).expect("span"),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: plddt_q,
+            col1_worst_quality_q: plddt_q,
+            states_3di: extract_3di_sequence(&atoms),
+            residues,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    let raw = "FROM structures ORDER BY len_desc, plddt_asc LIMIT 10";
+    let stmt = QueryStatement::parse(raw)?;
+    let outcome = execute_structures_query_statement::<LocalMmapStorage>(
+        &p3d,
+        &[],
+        &stmt,
+        raw,
+        QueryStatementExecOptions {
+            explain: false,
+            default_limit: 10,
+            max_limit: 100,
+            histograms: FilterHistogramPolicy::SkipHistograms,
+            explain_mode: ExplainExecutionMode::SummaryWithCounts,
+            default_description_policy: FilterDescriptionPolicy::SkipDescription,
+        },
+    )?;
+    let QueryStatementOutcome::Structures(rep) = outcome else {
+        panic!("expected Structures outcome");
+    };
+    assert_eq!(rep.sort, FilterSortOrder::SeqLenDesc);
+    assert_eq!(
+        rep.sort_chain,
+        FilterSortChain::parse_str("len_desc,plddt_asc").expect("chain")
+    );
+    assert_eq!(rep.sort_chain.format_wire(), "seq_len_desc,plddt_asc");
+    let accs: Vec<&str> = rep.chains.iter().map(|c| c.accession.as_str()).collect();
+    assert_eq!(accs, vec!["ST_C", "ST_B", "ST_A"]);
+    assert_eq!(rep.chains[0].tax_id, TaxId::new(9606));
+    assert_eq!(rep.chains[1].tax_id, TaxId::new(511_145));
+    assert_eq!(
+        rep.chains[0].chain_id.to_string(),
+        P3dChainId::get(rep.chains[0].chain_id).to_string()
     );
     Ok(())
 }

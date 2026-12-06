@@ -549,33 +549,61 @@ pub enum ParalogPairingStrategy {
     OperonProximity { max_rank_delta: NonZeroU32 },
 }
 
+/// Error returned by [`ParalogPairingStrategy::parse_strict_wire`] when a wire token is empty,
+/// unrecognized, or carries a non-positive/unparseable operon rank delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingStrategyParseError {
+    message: String,
+}
+
+impl core::fmt::Display for PairingStrategyParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PairingStrategyParseError {}
+
 impl ParalogPairingStrategy {
-    /// Parses a wire `pairing_strategy` / `--pairing` string (`"greedy"`, `"best"`, `"operon"`, or
-    /// `"operon:<max_rank_delta>"`, case-insensitively) into a [`ParalogPairingStrategy`].
-    #[must_use]
-    pub fn from_wire_strategy(raw: Option<&str>, default_operon_delta: u32) -> Self {
-        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Self::BestIdentity;
-        };
+    /// Strictly parses a wire `pairing_strategy` / `--pairing` token (`"greedy"`, `"best"`,
+    /// `"best_identity"`, `"best-identity"`, `"operon"`, `"operon_proximity"`,
+    /// `"operon-proximity"`, or `"operon:<positive_int>"`, case-insensitively) into a
+    /// [`ParalogPairingStrategy`].
+    ///
+    /// # Errors
+    /// Returns [`PairingStrategyParseError`] on empty, unrecognized, or invalidly parameterized
+    /// tokens rather than silently defaulting to [`Self::BestIdentity`].
+    pub fn parse_strict_wire(raw: &str) -> Result<Self, PairingStrategyParseError> {
+        let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower == "operon"
-            || lower == "operon_proximity"
-            || lower == "operon-proximity"
-            || lower.starts_with("operon:")
-        {
-            let delta = trimmed
-                .split(':')
-                .nth(1)
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .or(Some(default_operon_delta.max(1)))
-                .and_then(NonZeroU32::new)
-                .unwrap_or(NonZeroU32::MIN);
-            Self::OperonProximity {
-                max_rank_delta: delta,
+        match lower.as_str() {
+            "greedy" | "best" | "best_identity" | "best-identity" => Ok(Self::BestIdentity),
+            "operon" | "operon_proximity" | "operon-proximity" => Ok(Self::OperonProximity {
+                max_rank_delta: NonZeroU32::new(DEFAULT_OPERON_MAX_RANK_DELTA)
+                    .unwrap_or(NonZeroU32::MIN),
+            }),
+            _ => {
+                if let Some((prefix, delta_raw)) = lower.split_once(':')
+                    && matches!(prefix, "operon" | "operon_proximity" | "operon-proximity")
+                {
+                    let nz = delta_raw
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(NonZeroU32::new)
+                        .ok_or_else(|| PairingStrategyParseError {
+                            message: format!(
+                                "Invalid pairing_strategy '{trimmed}'; operon rank delta must be a positive integer >= 1"
+                            ),
+                        })?;
+                    return Ok(Self::OperonProximity { max_rank_delta: nz });
+                }
+                Err(PairingStrategyParseError {
+                    message: format!(
+                        "Invalid pairing_strategy '{trimmed}'; expected 'greedy', 'best', 'operon', or 'operon:<positive_int>'"
+                    ),
+                })
             }
-        } else {
-            // Both "greedy" and "best" (and any default fallback) map to BestIdentity
-            Self::BestIdentity
         }
     }
 }

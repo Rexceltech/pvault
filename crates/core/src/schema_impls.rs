@@ -8,8 +8,8 @@
 use crate::epistasis::{DmsWindowTarget, EpistasisColIndex};
 use crate::types::{
     BiologicalContentDigest, ClusterId, CofactorCode, ConfId, ConstructSpan1, FamilyId,
-    MutagenesisSpanInput, Percentage, Pos0, Pos1, Residue, SeqId, Sha256Digest, ShardId, Span0,
-    Span1, StructureSource, TaxId,
+    MutagenesisSpanInput, P3dChainId, Percentage, Pos0, Pos1, Residue, SeqId, Sha256Digest,
+    ShardId, Span0, Span1, StructureSource, TaxId,
 };
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use std::borrow::Cow;
@@ -161,6 +161,7 @@ macro_rules! impl_inline_uint_schema {
 impl_inline_uint_schema!(SeqId, "SeqId", 0u64, 4_294_967_294u64);
 impl_inline_uint_schema!(ClusterId, "ClusterId", 0u64, 4_294_967_294u64);
 impl_inline_uint_schema!(ConfId, "ConfId", 0u64, 4_294_967_294u64);
+impl_inline_uint_schema!(P3dChainId, "P3dChainId", 0u64, 4_294_967_294u64);
 impl_inline_uint_schema!(TaxId, "TaxId", 0u64, 4_294_967_294u64);
 impl_inline_uint_schema!(FamilyId, "FamilyId", 0u64, 4_294_967_294u64);
 impl_inline_uint_schema!(ShardId, "ShardId", 0u64, 65_534u64);

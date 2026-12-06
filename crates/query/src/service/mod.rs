@@ -68,11 +68,11 @@ pub(crate) use dto::{
     MetadataFilterReport, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,
 };
 pub use filter::{
-    ClusterPageMaterializeOpts, QueryClustersReportDto, QueryStatementExecOptions,
-    QueryStatementOutcome, QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
-    StructureChainHydration, execute_structures_query_statement,
-    execute_vault_group_query_statement, materialize_structure_chain_dto_with_hydration,
-    select_sorted_p3d_chain_ids,
+    ClusterPageMaterializeOpts, MatchedClusterCount, QueryClustersReportDto,
+    QueryStatementExecOptions, QueryStatementOutcome, QueryStructureChainDto,
+    QueryStructuresReportDto, QueryVaultsReportDto, StructureChainHydration,
+    execute_structures_query_statement, execute_vault_group_query_statement,
+    materialize_structure_chain_dto_with_hydration, select_sorted_p3d_chain_ids,
 };
 pub use mpnn::{
     CANONICAL_MPNN_BUNDLE_SLOTS, FitnessMpnnRoutingWeights, FitnessMpnnTargetInput,

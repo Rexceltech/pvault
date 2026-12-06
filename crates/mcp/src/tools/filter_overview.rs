@@ -148,7 +148,6 @@ impl<'a> McpQueryCtx<'a> {
         let desc = export_description_policy(&self.stmt.select);
         FilterPageRequest::new(self.offset, self.export_limit, sort_chain.primary())
             .with_sort_chain(sort_chain)
-            .with_histograms(FilterHistogramPolicy::SkipHistograms)
             .with_projection(record_projection_for_policy(desc, self.float_precision))
             .with_float_precision(self.float_precision)
             .with_explain_mode(ExplainExecutionMode::SummaryFreeExport)
@@ -430,6 +429,7 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let bare_handle_id = match &ctx.stmt.where_expr {
             FilterExpr::Handle(raw) => raw
+                .as_str()
                 .parse::<ResultSetHandleId>()
                 .ok()
                 .filter(|&id| self.audit_handle_policy.allows_result_set_read(id)),
@@ -966,7 +966,7 @@ fn format_mcp_structures_inline_envelope(
         "offset": report.offset,
         "limit": report.limit,
         "returned_count": returned_count,
-        "sort": report.sort,
+        "sort": report.sort_chain.format_wire(),
         "float_precision": ctx.float_precision.as_str(),
         "has_more": has_more,
         "chains": chains_val,

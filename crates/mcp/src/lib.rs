@@ -386,7 +386,10 @@ impl<S: VaultStorage> McpServer<S> {
     /// Returns the configured vault groups map.
     #[inline]
     #[must_use]
-    pub const fn registered_vault_groups(&self) -> &HashMap<String, Vec<String>> {
+    pub const fn registered_vault_groups(
+        &self,
+    ) -> &HashMap<pvault_core::types::VaultGroupName, Vec<pvault_core::types::VaultIdentifier>>
+    {
         self.catalog.vault_groups()
     }
 
@@ -619,7 +622,7 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<()> {
         match expr {
             FilterExpr::Handle(raw) => {
-                let id: ResultSetHandleId = raw.parse().map_err(|_| {
+                let id: ResultSetHandleId = raw.as_str().parse().map_err(|_| {
                     anyhow::anyhow!(
                         "Invalid result-set handle '@{raw}'; expected '@h_0001' or '@h_<16-hex>'"
                     )

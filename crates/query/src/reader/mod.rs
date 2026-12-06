@@ -6,6 +6,7 @@ pub mod epistasis_pool;
 pub mod export;
 pub mod lookup;
 pub mod motif_and_facet_search;
+pub mod p3d_backbone;
 pub(crate) mod pssm_p1d_templates;
 pub mod search;
 pub mod search_3di;
@@ -31,12 +32,12 @@ pub use epistasis::{
 };
 pub(crate) use epistasis_pool::POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT;
 pub use epistasis_pool::{
-    EpistasisPoolPass2Policy, ExcisedHostSearchPolicy, POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR,
-    POOLED_EPISTASIS_MAX_QUERY_LEN, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams,
-    PooledEpistasisResult, PrecomputedPrimarySearchHits, StagedSequencePool,
-    VaultIdentityFingerprint, build_pooled_epistasis_table,
-    build_subfamily_weighted_cluster_epistasis_table, excised_domain_host_bounds,
-    stage_pooled_sequence_msa_with_env_vaults,
+    EpistasisPoolPass2Policy, ExcisedHostSearchPolicy, HostLenBounds,
+    POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR, POOLED_EPISTASIS_MAX_QUERY_LEN,
+    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PooledEpistasisResult,
+    PrecomputedPrimarySearchHits, StagedSequencePool, VaultIdentityFingerprint,
+    build_pooled_epistasis_table, build_subfamily_weighted_cluster_epistasis_table,
+    excised_domain_host_bounds, stage_pooled_sequence_msa_with_env_vaults,
 };
 pub(crate) use export::{
     A3mChunkSlab, ExportedA3mRowSpan, ExportedA3mSlab, subsample_exported_a3m_slab,
@@ -51,6 +52,11 @@ pub use lookup::{
     project_delta_columns,
 };
 pub use motif_and_facet_search::{ClusterFacetFilter, PrositeScanMode};
+pub use p3d_backbone::{
+    BackboneResolvePolicy, BackboneSliceInput, ExcisedSlicingPolicy, P1dHomologyCriterion,
+    ResolvedP3dChainBackbone, is_valid_p3d_quality_track, rebase_interior_gap_runs,
+    resolve_p3d_backbone_with_policy, slice_quality_and_gap_runs,
+};
 pub use pvault_core::epistasis::{
     BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
     BatchOutlierKind, BatchVariantStatus, PerResidue3dSiteTrack, Residue3dSiteEntry,

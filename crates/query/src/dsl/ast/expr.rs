@@ -1,7 +1,12 @@
 //! Recursive boolean filter AST (`FilterExpr`) and algebraic combinators.
 
+use core::borrow::Borrow;
+use core::fmt;
+use core::num::NonZeroU8;
+use core::str::FromStr;
 use std::sync::Arc;
 
+use pvault_core::biophysics::{TerminalMetricKind, TerminusKind};
 use pvault_core::predicates::CompOp;
 use roaring::RoaringBitmap;
 
@@ -68,15 +73,178 @@ impl ScopedBitmap {
     }
 }
 
-/// First-class `ABS(<field> - <target>) <op> <tol>` predicate node preserved verbatim until
+/// Error returned when constructing a [`HandleName`] from an empty or invalid handle token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleNameParseError {
+    input: String,
+    reason: &'static str,
+}
+
+impl fmt::Display for HandleNameParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Invalid handle name '{}': {}", self.input, self.reason)
+    }
+}
+
+impl std::error::Error for HandleNameParseError {}
+
+/// Validated non-empty symbolic handle identifier (`@h_0001` stored normalized without `@`,
+/// matching the DSL lexer `[A-Za-z0-9_:-]+` character class).
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HandleName(String);
+
+impl HandleName {
+    /// Validates and constructs a [`HandleName`] from a normalized handle token (without leading `@`).
+    ///
+    /// # Errors
+    /// Returns [`HandleNameParseError`] if `raw` is empty or contains characters outside
+    /// `[A-Za-z0-9_:-]`.
+    pub fn new(raw: &str) -> Result<Self, HandleNameParseError> {
+        if raw.is_empty() {
+            return Err(HandleNameParseError {
+                input: raw.to_owned(),
+                reason: "handle name must not be empty",
+            });
+        }
+        if raw.len() > 64 {
+            return Err(HandleNameParseError {
+                input: raw.to_owned(),
+                reason: "handle name exceeds 64 bytes",
+            });
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+        {
+            return Err(HandleNameParseError {
+                input: raw.to_owned(),
+                reason: "handle name must contain only ASCII alphanumeric characters, '_', '-', or ':'",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the normalized handle identifier as a `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for HandleName {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for HandleName {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for HandleName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for HandleName {
+    type Err = HandleNameParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl PartialEq<str> for HandleName {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for HandleName {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Closed 2-variant target for `ABS(<subject> - <target>) <op> <tol>` predicates, making
+/// `(NonTerminal, window_len > 0)` and `(Terminal, window_len == 0)` unrepresentable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AbsTarget {
+    /// Non-terminal scalar numeric field (e.g., `pi`, `gravy`, `len`, `plddt`).
+    Scalar(CanonicalFilterField),
+    /// Terminal biophysical window metric (`n_term_gravy(W)`, `c_term_charge(W)`, etc.) with a
+    /// guaranteed non-zero residue window length.
+    Terminal {
+        terminus: TerminusKind,
+        metric: TerminalMetricKind,
+        window_len: NonZeroU8,
+    },
+}
+
+impl AbsTarget {
+    /// Returns the [`CanonicalFilterField`] corresponding to this `ABS(...)` target.
+    #[inline]
+    #[must_use]
+    pub const fn canonical_field(self) -> CanonicalFilterField {
+        match self {
+            Self::Scalar(field) => field,
+            Self::Terminal {
+                terminus: TerminusKind::NTerm,
+                metric: TerminalMetricKind::Gravy,
+                ..
+            } => CanonicalFilterField::NTermGravy,
+            Self::Terminal {
+                terminus: TerminusKind::CTerm,
+                metric: TerminalMetricKind::Gravy,
+                ..
+            } => CanonicalFilterField::CTermGravy,
+            Self::Terminal {
+                terminus: TerminusKind::NTerm,
+                metric: TerminalMetricKind::NetChargePh74,
+                ..
+            } => CanonicalFilterField::NTermCharge,
+            Self::Terminal {
+                terminus: TerminusKind::CTerm,
+                metric: TerminalMetricKind::NetChargePh74,
+                ..
+            } => CanonicalFilterField::CTermCharge,
+        }
+    }
+
+    /// Returns the evaluation cost tier of the targeted field.
+    #[inline]
+    #[must_use]
+    pub const fn cost_tier(self) -> EvalCostTier {
+        self.canonical_field().cost_tier()
+    }
+}
+
+/// First-class `ABS(<subject> - <target>) <op> <tol>` predicate node preserved verbatim until
 /// scope-aware lowering in `pvault_query::dsl::optimizer::abs`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbsPredicate {
-    pub field: CanonicalFilterField,
+    pub subject: AbsTarget,
     pub target: f64,
     pub tol: f64,
     pub op: CompOp,
-    pub window_len: u8,
+}
+
+impl AbsPredicate {
+    /// Returns the canonical filter field targeted by this `ABS(...)` predicate.
+    #[inline]
+    #[must_use]
+    pub const fn canonical_field(&self) -> CanonicalFilterField {
+        self.subject.canonical_field()
+    }
 }
 
 /// Closed Recursive Algebraic Data Type representing a parsed `WHERE` boolean filter expression.
@@ -92,8 +260,8 @@ pub enum FilterExpr {
     /// First-class `ABS(<field> - <target>) <op> <tol>` numeric window predicate, lowered in
     /// `pvault_query::dsl::optimizer::abs` under the active [`crate::dsl::OptimizerUniverseScope`].
     Abs(Box<AbsPredicate>),
-    /// Symbolic MCP session handle reference (`@h_0001`, stored normalized as `"h_0001"`).
-    Handle(String),
+    /// Symbolic MCP session handle reference (`@h_0001`, stored normalized as [`HandleName`]).
+    Handle(HandleName),
     /// Resolved in-memory namespaced `RoaringBitmap` (substituted from `Handle` or programmatic pre-filtering).
     Bitmap(ScopedBitmap),
     /// Cluster-wide expansion operator `clusters_of(expr)`: expands the inner sequence bitmap
@@ -136,7 +304,7 @@ impl FilterExpr {
                 EvalCostTier::Tier0IndexBitmap
             }
             Self::Pred(p) => p.cost_tier(),
-            Self::Abs(abs) => abs.field.cost_tier(),
+            Self::Abs(abs) => abs.subject.cost_tier(),
             Self::Chain(inner) => inner.max_cost_tier().max(EvalCostTier::Tier3BStructure3D),
             Self::ClustersOf(inner) | Self::Protein(inner) | Self::Not(inner) => {
                 inner.max_cost_tier()
@@ -236,7 +404,7 @@ impl FilterExpr {
             Self::Abs(abs) => Ok(Self::Abs(abs.clone())),
             Self::Bitmap(bm) => Ok(Self::Bitmap(bm.clone())),
             Self::Handle(h) => {
-                let bm = resolver(h)?;
+                let bm = resolver(h.as_str())?;
                 Ok(Self::Bitmap(bm))
             }
             Self::ClustersOf(inner) => {

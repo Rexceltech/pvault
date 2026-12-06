@@ -28,7 +28,9 @@ pub use dto::{
     FilteredSeqRecordDto, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
     QueryExplainTargetMode, TaxonCountDto, TerminiFlagsDto,
 };
-pub use expr::{AbsPredicate, FilterExpr, ScopedBitmap};
+pub use expr::{
+    AbsPredicate, AbsTarget, FilterExpr, HandleName, HandleNameParseError, ScopedBitmap,
+};
 pub use fields::{
     ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, ChainAttrResolution,
     DEFAULT_ARCH_MIN_LINKER_GAP, DomainLayerRole, EvalCostTier, ExactLiteral, FieldCapabilities,

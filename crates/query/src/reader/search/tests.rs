@@ -2418,9 +2418,9 @@ fn excised_host_containment_rescues_177_and_300aa_domains_with_monotonic_dp_budg
 #[test]
 fn widened_host_shortlist_cap_is_monotonic_and_respects_lane_factor() {
     use super::{
-        SHORTLIST_CAP_SINGLE_PASS, SHORTLIST_CAP_SPARSE_QUERY, SHORTLIST_CAP_TWO_PASS,
-        WIDENED_HOST_PASS1_CELL_BUDGET, WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
-        widened_host_shortlist_cap,
+        HostShortlistBudget, SHORTLIST_CAP_SINGLE_PASS, SHORTLIST_CAP_SPARSE_QUERY,
+        SHORTLIST_CAP_TWO_PASS, WIDENED_HOST_PASS1_CELL_BUDGET,
+        WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET, widened_host_shortlist_cap,
     };
     use pvault_core::search::homolog_centroid_len_bounds;
 
@@ -2428,22 +2428,22 @@ fn widened_host_shortlist_cap_is_monotonic_and_respects_lane_factor() {
     let mut prev_p2 = usize::MAX;
     for q_len in [100usize, 177, 300, 600, 1_024, 1_025, 1_500, 2_047] {
         let native_max = homolog_centroid_len_bounds(q_len).1;
-        let cap_p1 = widened_host_shortlist_cap(
-            q_len,
-            native_max,
-            4_096,
-            WIDENED_HOST_PASS1_CELL_BUDGET,
-            SHORTLIST_CAP_SINGLE_PASS,
-            SHORTLIST_CAP_TWO_PASS,
-        );
-        let cap_p2 = widened_host_shortlist_cap(
-            q_len,
-            native_max,
-            4_096,
-            WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
-            512,
-            SHORTLIST_CAP_SPARSE_QUERY,
-        );
+        let cap_p1 = widened_host_shortlist_cap(HostShortlistBudget {
+            query_len: q_len,
+            native_max_centroid_len: native_max,
+            max_host_len: 4_096,
+            cell_budget: WIDENED_HOST_PASS1_CELL_BUDGET,
+            min_cap: SHORTLIST_CAP_SINGLE_PASS,
+            native_cap: SHORTLIST_CAP_TWO_PASS,
+        });
+        let cap_p2 = widened_host_shortlist_cap(HostShortlistBudget {
+            query_len: q_len,
+            native_max_centroid_len: native_max,
+            max_host_len: 4_096,
+            cell_budget: WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
+            min_cap: 512,
+            native_cap: SHORTLIST_CAP_SPARSE_QUERY,
+        });
         assert!(cap_p1 <= prev_p1 && cap_p1 >= SHORTLIST_CAP_SINGLE_PASS);
         assert!(cap_p2 <= prev_p2 && cap_p2 >= 512);
         prev_p1 = cap_p1;

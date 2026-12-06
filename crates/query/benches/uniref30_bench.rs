@@ -794,7 +794,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             "is_centroid = true AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
         ))
         .expect("u30_centroid_spec")
-        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        .with_page(
+            FilterPageRequest::new_interactive(0, Some(50))
+                .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+        );
         let _ = svc
             .filter_metadata_with_summary(&spec)
             .expect("warm u30 centroid filter_metadata_with_summary");
@@ -835,7 +838,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             "cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
         ))
         .expect("u30_exact_spec")
-        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        .with_page(
+            FilterPageRequest::new_interactive(0, Some(50))
+                .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+        );
         let _ = svc
             .filter_metadata_with_summary(&spec)
             .expect("warm u30 filter_metadata_with_summary");
@@ -1081,7 +1087,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "gene IN ('DNAK', 'GROL', 'TUFA', 'RPB1', 'ATPA') AND pe <= 2 AND len = 100..800",
             ))
             .expect("u30_gene_pe_spec")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&gene_pe_spec)
                 .expect("warm u30_gene_pe_spec");
@@ -1152,7 +1161,11 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             let spec =
                 MetadataFilterSpec::parse_where(Some("tax_id = 9606 AND accession ~= 'P04637'"))
                     .expect("u30_acc_contains_spec")
-                    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                    .with_page(
+                        FilterPageRequest::new_interactive(0, Some(50)).with_histograms(
+                            pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms,
+                        ),
+                    );
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_acc_contains_spec");
@@ -1178,7 +1191,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 "tax_id = 9606 AND description ~= 'kinase' AND description ~= 'transferase'",
             ))
             .expect("u30_desc_contains_spec")
-            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(50))
+                    .with_histograms(pvault_query::dsl::FilterHistogramPolicy::IncludeHistograms),
+            );
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_desc_contains_spec");

@@ -1,8 +1,9 @@
 use super::projection::{ScoredProjectedRowSpan, dedup_identical_seq_projections};
 use super::{
-    ColabFoldSearchMode, ParalogPairingStrategy, SeqId, compute_projected_a3m_cov_and_qid,
-    compute_stratified_cluster_quotas, filter_and_stratify_projected_rows, parse_colabfold_fasta,
-    select_strided_range_ids, select_strided_slice_ids,
+    ColabFoldSearchMode, DEFAULT_OPERON_MAX_RANK_DELTA, ParalogPairingStrategy, SeqId,
+    compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
+    filter_and_stratify_projected_rows, parse_colabfold_fasta, select_strided_range_ids,
+    select_strided_slice_ids,
 };
 use crate::reader::ExportedA3mRow;
 use roaring::RoaringBitmap;
@@ -78,30 +79,55 @@ fn test_parse_colabfold_fasta_inline_escaped_newlines() {
 #[test]
 fn test_paralog_pairing_strategy_wire_aliases() {
     for greedy_alias in [
-        None,
-        Some(""),
-        Some("greedy"),
-        Some("GREEDY"),
-        Some("best"),
-        Some("BEST"),
+        "greedy",
+        "GREEDY",
+        "best",
+        "BEST",
+        "best_identity",
+        "best-identity",
+        "  best ",
     ] {
         assert_eq!(
-            ParalogPairingStrategy::from_wire_strategy(greedy_alias, 20),
+            ParalogPairingStrategy::parse_strict_wire(greedy_alias).expect(greedy_alias),
             ParalogPairingStrategy::BestIdentity
         );
     }
-    assert_eq!(
-        ParalogPairingStrategy::from_wire_strategy(Some("operon"), 20),
-        ParalogPairingStrategy::OperonProximity {
-            max_rank_delta: NonZeroU32::new(20).unwrap(),
-        }
-    );
-    assert_eq!(
-        ParalogPairingStrategy::from_wire_strategy(Some("OPERON:35"), 20),
-        ParalogPairingStrategy::OperonProximity {
-            max_rank_delta: NonZeroU32::new(35).unwrap(),
-        }
-    );
+    for operon_alias in ["operon", "OPERON", "operon_proximity", "operon-proximity"] {
+        assert_eq!(
+            ParalogPairingStrategy::parse_strict_wire(operon_alias).expect(operon_alias),
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(DEFAULT_OPERON_MAX_RANK_DELTA).unwrap(),
+            }
+        );
+    }
+    for (raw, expected) in [
+        ("OPERON:35", 35),
+        ("operon_proximity:7", 7),
+        ("operon-proximity: 12", 12),
+    ] {
+        assert_eq!(
+            ParalogPairingStrategy::parse_strict_wire(raw).expect(raw),
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(expected).unwrap(),
+            }
+        );
+    }
+    for bad in [
+        "",
+        "   ",
+        "unknown",
+        "badstrat",
+        "operon:",
+        "operon:0",
+        "operon:-5",
+        "operon:abc",
+        "operon:99999999999",
+    ] {
+        assert!(
+            ParalogPairingStrategy::parse_strict_wire(bad).is_err(),
+            "expected strict rejection for `{bad}`"
+        );
+    }
 }
 
 #[test]

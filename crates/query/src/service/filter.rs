@@ -10,9 +10,10 @@ use crate::dsl::eval::{ClusterCountSource, DslEval, DslVaultEnv, EvalContext};
 use crate::dsl::{
     ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, ExplainExecutionMode, FieldPredicate,
     FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
-    FilterPageRequest, FilterRecordProjection, FilterSortChain, FilteredSeqRecordDto,
-    PredicatePolarity, QueryExplainPlanDto, QueryExplainTargetMode, QueryFromTarget,
-    QuerySelectSpec, QueryStatement, build_p3d_chain_explain_plan, format_filter_expr,
+    FilterPageRequest, FilterRecordProjection, FilterSortChain, FilterSortOrder,
+    FilteredSeqRecordDto, PredicatePolarity, QueryExplainPlanDto, QueryExplainTargetMode,
+    QueryFromTarget, QuerySelectSpec, QueryStatement, build_p3d_chain_explain_plan,
+    format_filter_expr,
 };
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 use bytes::Bytes;
@@ -122,6 +123,14 @@ impl<S: VaultStorage> DslVaultEnv<S> for VaultService<S> {
     ) -> anyhow::Result<RoaringBitmap> {
         Self::eval_p3d_constellation_predicates(self, candidates, preds)
     }
+}
+
+/// Matched cluster winner entry (`Copy`, 8 B) pairing a validated [`ClusterId`] with its
+/// matched member count.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MatchedClusterCount {
+    pub cluster_id: ClusterId,
+    pub matched_member_count: u32,
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -554,43 +563,46 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Materializes [`FilteredClusterRecordDto`] records for an explicit slice of
-    /// `(raw_cluster_id, matched_member_count)` winners, honoring `description` (`SkipDescription`
-    /// resolves `centroid_accession` from hot Section 4 with zero `.pvpack` decodes).
+    /// [`MatchedClusterCount`] winners, honoring `description` (`SkipDescription` resolves
+    /// `centroid_accession` from hot Section 4 with zero `.pvpack` decodes).
     #[must_use]
     pub fn materialize_cluster_records_for_pairs(
         &self,
-        winner_pairs: &[(u32, u32)],
+        winner_pairs: &[MatchedClusterCount],
         description: FilterDescriptionPolicy,
     ) -> Vec<FilteredClusterRecordDto> {
         let meta_idx = self.reader.metadata();
         let include_desc = matches!(description, FilterDescriptionPolicy::IncludeDescription);
         let mut out = Vec::with_capacity(winner_pairs.len());
-        for &(raw_cid, matched_member_count) in winner_pairs {
-            let Some(cid) = ClusterId::new(raw_cid) else {
-                continue;
-            };
+        for &MatchedClusterCount {
+            cluster_id: cid,
+            matched_member_count,
+        } in winner_pairs
+        {
             let Some(meta) = self.reader.cluster_meta(cid) else {
                 continue;
             };
             let (family_id, family_name) = match self.reader.family_for_cluster(cid) {
-                Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
+                Some((fid, fname)) => (Some(fid), Some(fname.into_owned())),
                 None => (None, None),
             };
-            let centroid_seq_id = meta.first_seq_id;
+            let Some(centroid_seq_id) = SeqId::new(meta.first_seq_id) else {
+                continue;
+            };
             let (centroid_accession, centroid_description) = if include_desc {
-                SeqId::new(centroid_seq_id)
-                    .and_then(|sid| meta_idx.get_header(sid).ok())
-                    .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()))
+                meta_idx
+                    .get_header(centroid_seq_id)
+                    .unwrap_or_else(|_| (format!("seq_{}", centroid_seq_id.get()), String::new()))
             } else {
-                let acc = SeqId::new(centroid_seq_id)
-                    .and_then(|sid| meta_idx.get_accession(sid).ok())
-                    .unwrap_or_else(|| format!("seq_{centroid_seq_id}"));
+                let acc = meta_idx
+                    .get_accession(centroid_seq_id)
+                    .unwrap_or_else(|_| format!("seq_{}", centroid_seq_id.get()));
                 (acc, String::new())
             };
             let has_3d = self.cluster_has_3d(cid);
             out.push(FilteredClusterRecordDto {
                 vault: None,
-                cluster_id: raw_cid,
+                cluster_id: cid,
                 family_id,
                 family_name,
                 centroid_seq_id,
@@ -671,7 +683,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn flush_cluster_chunk_if_full<F>(
         &self,
-        pending: &mut Vec<(u32, u32)>,
+        pending: &mut Vec<MatchedClusterCount>,
         chunk_size: usize,
         description: FilterDescriptionPolicy,
         on_chunk: &mut F,
@@ -701,7 +713,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn flush_cluster_chunk_direct<F>(
         &self,
-        pending: &mut Vec<(u32, u32)>,
+        pending: &mut Vec<MatchedClusterCount>,
         chunk_size: usize,
         description: FilterDescriptionPolicy,
         on_chunk: &mut F,
@@ -729,18 +741,23 @@ impl<S: VaultStorage> VaultService<S> {
         F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
     {
         let mut seen = 0u64;
-        let mut pending: Vec<(u32, u32)> = Vec::with_capacity(chunk_size);
+        let mut pending: Vec<MatchedClusterCount> = Vec::with_capacity(chunk_size);
         let mut callback_err: Option<anyhow::Error> = None;
         let mut stopped = false;
 
         self.reader
             .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
-                if seen >= offset {
+                if seen >= offset
+                    && let Some(cluster_id) = ClusterId::new(raw_cid)
+                {
                     let end = meta.first_seq_id.saturating_add(meta.member_count);
-                    let matched_cnt =
+                    let matched_member_count =
                         u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
                             .unwrap_or(meta.member_count);
-                    pending.push((raw_cid, matched_cnt));
+                    pending.push(MatchedClusterCount {
+                        cluster_id,
+                        matched_member_count,
+                    });
                 }
                 seen = seen.saturating_add(1);
                 self.flush_cluster_chunk_if_full(
@@ -774,11 +791,17 @@ impl<S: VaultStorage> VaultService<S> {
                 if u64::from(raw_seq_id) >= num_seqs {
                     break;
                 }
-                let Ok(raw_cid) = u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                let Some(cluster_id) =
+                    u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                        .ok()
+                        .and_then(ClusterId::new)
                 else {
                     break;
                 };
-                pending.push((raw_cid, 1));
+                pending.push(MatchedClusterCount {
+                    cluster_id,
+                    matched_member_count: 1,
+                });
                 if self
                     .flush_cluster_chunk_direct(
                         &mut pending,
@@ -810,7 +833,7 @@ impl<S: VaultStorage> VaultService<S> {
     where
         F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
     {
-        let mut pending: Vec<(u32, u32)> = Vec::with_capacity(chunk_size);
+        let mut pending: Vec<MatchedClusterCount> = Vec::with_capacity(chunk_size);
         let view = self.reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
         let num_multi = view.header().num_multi_clusters;
@@ -830,12 +853,17 @@ impl<S: VaultStorage> VaultService<S> {
                 {
                     remaining_skip = 0;
                     for raw_seq_id in bitmap.range(start_u32..=seek_hi).rev() {
-                        let Ok(raw_cid) =
+                        let Some(cluster_id) =
                             u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                                .ok()
+                                .and_then(ClusterId::new)
                         else {
                             continue;
                         };
-                        pending.push((raw_cid, 1));
+                        pending.push(MatchedClusterCount {
+                            cluster_id,
+                            matched_member_count: 1,
+                        });
                         if self
                             .flush_cluster_chunk_direct(
                                 &mut pending,
@@ -856,11 +884,17 @@ impl<S: VaultStorage> VaultService<S> {
         let mut callback_err: Option<anyhow::Error> = None;
         let mut stopped = false;
         self.try_for_each_matched_multi_cluster_rev(bitmap, |raw_cid, meta| {
-            if seen_a >= remaining_skip {
+            if seen_a >= remaining_skip
+                && let Some(cluster_id) = ClusterId::new(raw_cid)
+            {
                 let end = meta.first_seq_id.saturating_add(meta.member_count);
-                let matched_cnt = u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
-                    .unwrap_or(meta.member_count);
-                pending.push((raw_cid, matched_cnt));
+                let matched_member_count =
+                    u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                        .unwrap_or(meta.member_count);
+                pending.push(MatchedClusterCount {
+                    cluster_id,
+                    matched_member_count,
+                });
             }
             seen_a = seen_a.saturating_add(1);
             self.flush_cluster_chunk_if_full(
@@ -889,7 +923,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         bitmap: &RoaringBitmap,
         opts: ClusterPageMaterializeOpts,
-    ) -> (Vec<(u32, u32)>, Option<u64>) {
+    ) -> (Vec<MatchedClusterCount>, Option<u64>) {
         if bitmap.is_empty() {
             return (Vec::new(), Some(0));
         }
@@ -926,7 +960,12 @@ impl<S: VaultStorage> VaultService<S> {
         let end = start.saturating_add(clamped_limit).min(ranked.len());
         let pairs = ranked[start..end]
             .iter()
-            .map(|r| (r.raw_cid, r.matched_member_count))
+            .filter_map(|r| {
+                Some(MatchedClusterCount {
+                    cluster_id: ClusterId::new(r.raw_cid)?,
+                    matched_member_count: r.matched_member_count,
+                })
+            })
             .collect();
         (pairs, exact_total)
     }
@@ -1045,17 +1084,22 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: &RoaringBitmap,
         offset_usize: usize,
         clamped_limit: usize,
-    ) -> Vec<(u32, u32)> {
+    ) -> Vec<MatchedClusterCount> {
         let mut seen = 0usize;
         let mut pairs = Vec::with_capacity(clamped_limit);
         self.reader
             .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
-                if seen >= offset_usize {
+                if seen >= offset_usize
+                    && let Some(cluster_id) = ClusterId::new(raw_cid)
+                {
                     let end = meta.first_seq_id.saturating_add(meta.member_count);
-                    let matched_cnt =
+                    let matched_member_count =
                         u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
                             .unwrap_or(meta.member_count);
-                    pairs.push((raw_cid, matched_cnt));
+                    pairs.push(MatchedClusterCount {
+                        cluster_id,
+                        matched_member_count,
+                    });
                 }
                 seen += 1;
                 if pairs.len() >= clamped_limit {
@@ -1082,11 +1126,17 @@ impl<S: VaultStorage> VaultService<S> {
                 if u64::from(raw_seq_id) >= num_seqs {
                     break;
                 }
-                let Ok(raw_cid) = u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                let Some(cluster_id) =
+                    u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                        .ok()
+                        .and_then(ClusterId::new)
                 else {
                     break;
                 };
-                pairs.push((raw_cid, 1));
+                pairs.push(MatchedClusterCount {
+                    cluster_id,
+                    matched_member_count: 1,
+                });
             }
         }
         pairs
@@ -1097,7 +1147,7 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: &RoaringBitmap,
         offset: u64,
         clamped_limit: usize,
-    ) -> Vec<(u32, u32)> {
+    ) -> Vec<MatchedClusterCount> {
         let mut pairs = Vec::with_capacity(clamped_limit);
         let view = self.reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
@@ -1118,12 +1168,17 @@ impl<S: VaultStorage> VaultService<S> {
                 {
                     remaining_skip = 0;
                     for raw_seq_id in bitmap.range(start_u32..=seek_hi).rev().take(clamped_limit) {
-                        let Ok(raw_cid) =
+                        let Some(cluster_id) =
                             u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                                .ok()
+                                .and_then(ClusterId::new)
                         else {
                             continue;
                         };
-                        pairs.push((raw_cid, 1));
+                        pairs.push(MatchedClusterCount {
+                            cluster_id,
+                            matched_member_count: 1,
+                        });
                     }
                     if pairs.len() >= clamped_limit {
                         return pairs;
@@ -1134,11 +1189,17 @@ impl<S: VaultStorage> VaultService<S> {
 
         let mut seen_a = 0u64;
         self.try_for_each_matched_multi_cluster_rev(bitmap, |raw_cid, meta| {
-            if seen_a >= remaining_skip {
+            if seen_a >= remaining_skip
+                && let Some(cluster_id) = ClusterId::new(raw_cid)
+            {
                 let end = meta.first_seq_id.saturating_add(meta.member_count);
-                let matched_cnt = u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
-                    .unwrap_or(meta.member_count);
-                pairs.push((raw_cid, matched_cnt));
+                let matched_member_count =
+                    u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                        .unwrap_or(meta.member_count);
+                pairs.push(MatchedClusterCount {
+                    cluster_id,
+                    matched_member_count,
+                });
             }
             seen_a = seen_a.saturating_add(1);
             if pairs.len() >= clamped_limit {
@@ -1400,12 +1461,12 @@ impl Default for QueryStatementExecOptions {
 /// Materialized `.p3d` chain record returned by `FROM structures` [`QueryStatement`] execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryStructureChainDto {
-    pub chain_id: u32,
+    pub chain_id: P3dChainId,
     pub accession: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_accession: Option<String>,
     pub description: String,
-    pub tax_id: Option<u32>,
+    pub tax_id: Option<TaxId>,
     pub span_len: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_span: Option<CanonicalSpan1>,
@@ -1448,7 +1509,9 @@ pub struct QueryStructuresReportDto {
     pub matched_chain_count: u64,
     pub offset: u64,
     pub limit: u16,
-    pub sort: String,
+    pub sort: FilterSortOrder,
+    #[serde(default)]
+    pub sort_chain: FilterSortChain,
     #[serde(default)]
     pub float_precision: FilterFloatPrecision,
     pub has_more: bool,
@@ -1593,7 +1656,7 @@ pub fn materialize_structure_chain_dto_with_hydration(
         (acc, String::new())
     };
     let secondary_accession = p3d.secondary_accession(cid).map(str::to_owned);
-    let tax_id = p1d.metadata().seq_tax_id(sid).map(TaxId::get);
+    let tax_id = p1d.metadata().seq_tax_id(sid);
     let canonical_span = CanonicalSpan0::from_raw(entry.span_start, entry.span_len).map(Into::into);
     let (source_label, license_label) = soa.source_and_license_labels(c_idx);
     let source = source_label.to_owned();
@@ -1623,7 +1686,7 @@ pub fn materialize_structure_chain_dto_with_hydration(
     };
 
     Some(QueryStructureChainDto {
-        chain_id: cid.get(),
+        chain_id: cid,
         accession,
         secondary_accession,
         description,
@@ -1694,14 +1757,11 @@ fn decode_chain_sequences(
     let mut out = Vec::with_capacity(chains.len());
     for ch in chains {
         scratch.clear();
-        let ok = P3dChainId::new(ch.chain_id)
-            .and_then(|cid| {
-                p3d.unpack_chain_residues_window(cid, 0, ch.span_len, &mut scratch)
-                    .ok()
-            })
+        let ok = p3d
+            .unpack_chain_residues_window(ch.chain_id, 0, ch.span_len, &mut scratch)
             .unwrap_or(false);
         if !ok
-            && let Some(sid) = SeqId::new(ch.chain_id)
+            && let Some(sid) = SeqId::new(ch.chain_id.get())
             && let Ok(res) = p1d.decode_sequence(sid)
         {
             scratch = res;
@@ -1747,11 +1807,10 @@ fn decode_vault_group_record_sequences<S: VaultStorage>(
             slot => slot.insert((target_idx, None)),
         };
         scratch.clear();
-        let ok = SeqId::new(rec.seq_id).is_some_and(|sid| {
-            svc.reader()
-                .decode_sequence_with_cluster_cache(sid, slot, &mut scratch)
-                .is_ok()
-        });
+        let ok = svc
+            .reader()
+            .decode_sequence_with_cluster_cache(rec.seq_id, slot, &mut scratch)
+            .is_ok();
         if ok {
             out.push(scratch.iter().map(|r| r.to_ascii_upper() as char).collect());
         } else {
@@ -1825,7 +1884,8 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
             matched_chain_count,
             offset: page.offset,
             limit: page.limit,
-            sort: sort_chain.format_wire(),
+            sort: sort_chain.primary(),
+            sort_chain,
             float_precision: page.float_precision,
             has_more,
             selected_columns: selected_columns_from_spec(&stmt.select),
@@ -1849,9 +1909,7 @@ pub fn select_sorted_p3d_chain_ids(
     }
     let coindexed_svc =
         VaultService::new(Arc::clone(p3d.companion_p1d())).with_structure_vault(Arc::clone(p3d));
-    let effective_page = page
-        .with_sort(sort_chain.primary())
-        .with_sort_chain(sort_chain);
+    let effective_page = page.with_sort_chain(sort_chain);
     coindexed_svc.select_sorted_page_raw_ids(chain_bm, effective_page)
 }
 

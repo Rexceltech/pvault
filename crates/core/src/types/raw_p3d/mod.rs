@@ -128,6 +128,8 @@ impl ExperimentalResolution {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct P3dChainId(pub NonMaxU32);
 
+const _: () = assert!(core::mem::size_of::<Option<P3dChainId>>() == 4);
+
 impl P3dChainId {
     #[inline]
     #[must_use]
@@ -142,6 +144,25 @@ impl P3dChainId {
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0.get()
+    }
+}
+
+impl core::fmt::Display for P3dChainId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.get())
+    }
+}
+
+impl Serialize for P3dChainId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.get().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for P3dChainId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u32::deserialize(deserializer)?;
+        Self::new(raw).ok_or_else(|| serde::de::Error::custom("P3dChainId out of range"))
     }
 }
 

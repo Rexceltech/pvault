@@ -148,8 +148,8 @@ pub fn resolve_aligned_ca_coords_from_p3d(
         let params = HomologSearchParams {
             min_pct_id: 40,
             centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
-                min_len: host_bounds.0,
-                max_len: host_bounds.1,
+                min_len: host_bounds.min_len,
+                max_len: host_bounds.max_len,
             },
             ..HomologSearchParams::default()
         };
@@ -715,7 +715,7 @@ impl<S: VaultStorage> VaultService<S> {
         let scan_window_limit = u16::try_from(cap).unwrap_or(256);
         let ordered_raw_ids = self.select_sorted_page_raw_ids(
             hits_bm,
-            FilterPageRequest::new(0, scan_window_limit, filter.page.sort),
+            FilterPageRequest::new(0, scan_window_limit, filter.page.sort()),
         )?;
 
         for raw_id in ordered_raw_ids {

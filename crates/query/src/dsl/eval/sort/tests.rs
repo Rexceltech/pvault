@@ -603,8 +603,8 @@ fn assert_single_key_overflow_monotonicity(
             )?
             .summary
             .records;
-        let concat_ids: Vec<u32> = p1.iter().chain(&p2).map(|r| r.seq_id).collect();
-        let full_ids: Vec<u32> = full.iter().map(|r| r.seq_id).collect();
+        let concat_ids: Vec<u32> = p1.iter().chain(&p2).map(|r| r.seq_id.get()).collect();
+        let full_ids: Vec<u32> = full.iter().map(|r| r.seq_id.get()).collect();
         assert_eq!(
             concat_ids, full_ids,
             "{label}: cross-page monotonicity violated for {sort:?}"
@@ -1308,15 +1308,15 @@ fn test_effective_sort_chain_single_key_override_p2_7() -> anyhow::Result<()> {
     use std::io::Cursor;
     use std::sync::Arc;
 
-    // 1. Unit assertion on FilterPageRequest::effective_sort_chain
+    // 1. Unit assertion on FilterPageRequest::effective_sort_chain & single sort_chain SSOT
     let one_key_chain = FilterSortChain::from_single(FilterSortOrder::SeqLenDesc);
     let req = FilterPageRequest {
         offset: 0,
         limit: 10,
-        sort: FilterSortOrder::SeqIdAsc,
         sort_chain: one_key_chain,
         ..FilterPageRequest::default()
     };
+    assert_eq!(req.sort(), FilterSortOrder::SeqLenDesc);
     assert_eq!(req.effective_sort_chain(), one_key_chain);
     assert_eq!(
         req.effective_sort_chain().primary(),
@@ -1889,4 +1889,39 @@ fn test_multichain_reverse_p3d_sort_and_missing_dssp_abs_null_safety() -> anyhow
     let h_bet = svc.evaluate_filter_expr(&FilterExpr::parse("helix_pct BETWEEN 0.0 AND 100.0")?)?;
     assert!(h50 == h_bet && h60 == h_bet && !h50.contains(2));
     Ok(())
+}
+
+#[test]
+fn test_filter_histogram_policy_skip_default_and_sort_chain_single_ssot() {
+    use crate::dsl::{FilterHistogramPolicy, FilterPageRequest, FilterSortChain, FilterSortOrder};
+
+    assert_eq!(
+        FilterHistogramPolicy::default(),
+        FilterHistogramPolicy::SkipHistograms
+    );
+    let all_ctors = [
+        FilterPageRequest::default(),
+        FilterPageRequest::new(0, 20, FilterSortOrder::SeqLenDesc),
+        FilterPageRequest::new_interactive(0, Some(20)),
+        FilterPageRequest::summary_only(),
+    ];
+    for req in all_ctors {
+        assert_eq!(
+            req.histograms,
+            FilterHistogramPolicy::SkipHistograms,
+            "all FilterPageRequest constructors must default to SkipHistograms"
+        );
+    }
+
+    let chain = FilterSortChain::parse_str("len_desc,gravy_asc").expect("chain");
+    let req = FilterPageRequest::default().with_sort_chain(chain);
+    assert_eq!(req.sort(), FilterSortOrder::SeqLenDesc);
+    assert_eq!(req.effective_sort_chain(), chain);
+
+    let single = req.with_sort(FilterSortOrder::PiAsc);
+    assert_eq!(single.sort(), FilterSortOrder::PiAsc);
+    assert_eq!(
+        single.effective_sort_chain(),
+        FilterSortChain::from_single(FilterSortOrder::PiAsc)
+    );
 }

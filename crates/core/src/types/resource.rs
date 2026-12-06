@@ -481,11 +481,50 @@ impl<T: Copy> SourcedValue<T> {
 /// Hard architectural ceiling on the number of `.pvault` datasets in a federated group (`1..=16`).
 pub const MAX_FEDERATED_VAULTS: usize = 16;
 
-/// Validated non-empty `.pvault` dataset filename or group identifier (`1..=128` ASCII bytes, no path separators).
+fn validate_ascii_catalog_token(raw: &str) -> Result<&str, ResourceParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ResourceParseError {
+            input: raw.to_owned(),
+            reason: "vault identifier must not be empty",
+        });
+    }
+    if trimmed.len() > 128 {
+        return Err(ResourceParseError {
+            input: raw.to_owned(),
+            reason: "vault identifier exceeds 128 bytes",
+        });
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(ResourceParseError {
+            input: raw.to_owned(),
+            reason: "vault identifier must not contain path separators or '..'",
+        });
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b';' | b'=' | b'+' | b'"' | b'\''))
+    {
+        return Err(ResourceParseError {
+            input: raw.to_owned(),
+            reason: "vault identifier must contain only printable ASCII characters without delimiters (',', ';', '=', '+')",
+        });
+    }
+    Ok(trimmed)
+}
+
+/// Validated non-empty `.pvault` dataset filename or canonical stem (`1..=128` ASCII bytes, no path separators).
 #[repr(transparent)]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct VaultIdentifier(String);
+
+impl<'de> Deserialize<'de> for VaultIdentifier {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl VaultIdentifier {
     /// Validates and constructs a [`VaultIdentifier`] from a raw string slice.
@@ -494,41 +533,27 @@ impl VaultIdentifier {
     /// Returns [`ResourceParseError`] if `raw` is empty, exceeds 128 bytes, contains non-ASCII or
     /// control characters, path separators (`/`, `\`), or `..`.
     pub fn new(raw: &str) -> Result<Self, ResourceParseError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(ResourceParseError {
-                input: raw.to_owned(),
-                reason: "vault identifier must not be empty",
-            });
-        }
-        if trimmed.len() > 128 {
-            return Err(ResourceParseError {
-                input: raw.to_owned(),
-                reason: "vault identifier exceeds 128 bytes",
-            });
-        }
-        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
-            return Err(ResourceParseError {
-                input: raw.to_owned(),
-                reason: "vault identifier must not contain path separators or '..'",
-            });
-        }
-        if !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b';' | b'=' | b'+' | b'"' | b'\''))
-        {
-            return Err(ResourceParseError {
-                input: raw.to_owned(),
-                reason: "vault identifier must contain only printable ASCII characters without delimiters (',', ';', '=', '+')",
-            });
-        }
-        Ok(Self(trimmed.to_owned()))
+        Ok(Self(validate_ascii_catalog_token(raw)?.to_owned()))
     }
 
     /// Returns the identifier as a `&str`.
     #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the built-in `"default.pvault"` fallback identifier.
+    #[inline]
+    #[must_use]
+    pub fn default_fallback() -> Self {
+        Self("default.pvault".to_owned())
+    }
+}
+
+impl core::borrow::Borrow<str> for VaultIdentifier {
+    #[inline]
+    fn borrow(&self) -> &str {
         &self.0
     }
 }
@@ -551,6 +576,74 @@ impl FromStr for VaultIdentifier {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::new(s)
+    }
+}
+
+/// Validated non-empty named vault group key (`1..=128` ASCII bytes, no path separators),
+/// statically distinct from [`VaultIdentifier`] so vault stems and group names cannot be confused
+/// in `VaultCatalog` map keys.
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct VaultGroupName(String);
+
+impl<'de> Deserialize<'de> for VaultGroupName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl VaultGroupName {
+    /// Validates and constructs a [`VaultGroupName`] from a raw string slice.
+    ///
+    /// # Errors
+    /// Returns [`ResourceParseError`] if `raw` is empty, exceeds 128 bytes, contains non-ASCII or
+    /// control characters, path separators (`/`, `\`), or `..`.
+    pub fn new(raw: &str) -> Result<Self, ResourceParseError> {
+        Ok(Self(validate_ascii_catalog_token(raw)?.to_owned()))
+    }
+
+    /// Returns the group name as a `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl core::borrow::Borrow<str> for VaultGroupName {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for VaultGroupName {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VaultGroupName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for VaultGroupName {
+    type Err = ResourceParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl From<VaultIdentifier> for VaultGroupName {
+    #[inline]
+    fn from(id: VaultIdentifier) -> Self {
+        Self(id.0)
     }
 }
 
@@ -791,5 +884,41 @@ mod tests {
         assert!(trigger.should_flush(64 * 1024 * 1024, 10));
         // Flushes when item ceiling reached.
         assert!(trigger.should_flush(1024, 16_384));
+    }
+
+    #[test]
+    fn vault_group_name_and_identifier_validation_and_borrow() {
+        let vid = VaultIdentifier::new("sprot2503").expect("valid vault id");
+        let gname = VaultGroupName::new("all_curated").expect("valid group name");
+        let from_vid = VaultGroupName::from(vid.clone());
+        assert_eq!(from_vid.as_str(), "sprot2503");
+        assert_eq!(gname.as_str(), "all_curated");
+        assert_eq!(gname.to_string(), "all_curated");
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(gname.clone(), vec![vid]);
+        assert!(map.contains_key("all_curated"));
+
+        for bad in [
+            "",
+            "   ",
+            "bad space",
+            "bad/slash",
+            "bad\\back",
+            "bad..dots",
+            "bad,comma",
+            "bad=eq",
+        ] {
+            assert!(VaultGroupName::new(bad).is_err(), "must reject `{bad}`");
+            let json_bad = serde_json::to_string(bad).expect("json str");
+            assert!(
+                serde_json::from_str::<VaultGroupName>(&json_bad).is_err(),
+                "serde must reject `{bad}`"
+            );
+            assert!(
+                serde_json::from_str::<VaultIdentifier>(&json_bad).is_err(),
+                "VaultIdentifier serde must reject `{bad}`"
+            );
+        }
     }
 }

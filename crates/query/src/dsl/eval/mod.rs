@@ -24,7 +24,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{
     BiophysicsColumnId, ClusterId, LengthBucket, Residue, SeqId, SeqLenInterval,
-    TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL, TaxId, unpack_topology_sp,
+    TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL, unpack_topology_sp,
     unpack_topology_tm,
 };
 use rayon::prelude::*;
@@ -247,7 +247,7 @@ impl FilterExpr {
                     | FieldPredicate::SeqId(_)
             ),
             Self::Abs(abs) => matches!(
-                abs.field,
+                abs.canonical_field(),
                 super::ast::CanonicalFilterField::FamilyId
                     | super::ast::CanonicalFilterField::ClusterId
                     | super::ast::CanonicalFilterField::SeqId
@@ -274,7 +274,7 @@ impl FilterExpr {
                 FieldPredicate::PrositeMotif { .. } | FieldPredicate::TerminalBiophysics(_)
             ),
             Self::Abs(abs) => matches!(
-                abs.field,
+                abs.canonical_field(),
                 super::ast::CanonicalFilterField::NTermGravy
                     | super::ast::CanonicalFilterField::CTermGravy
                     | super::ast::CanonicalFilterField::NTermCharge
@@ -502,7 +502,7 @@ pub(crate) fn expr_benefits_from_early_or_complement(expr: &FilterExpr) -> bool 
         FilterExpr::Abs(abs) => {
             use super::ast::CanonicalFilterField as F;
             matches!(
-                abs.field,
+                abs.canonical_field(),
                 F::NTermGravy
                     | F::CTermGravy
                     | F::NTermCharge
@@ -1446,50 +1446,42 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             seq_scratch,
             reader.seq_termini_at(seq_id),
         );
-        match spec {
-            sort::OverflowSortSpec::LongestIdr
-            | sort::OverflowSortSpec::TmHelices
-            | sort::OverflowSortSpec::CoiledCoils => {
+        match spec.classify() {
+            sort::OverflowSortDispatch::Topology(topo_spec) => {
                 let topo = pvault_core::biophysics::eval_construct_topology_residues_with_sp(
                     poly,
                     sp_override,
                 );
-                match spec {
-                    sort::OverflowSortSpec::LongestIdr => dir.to_u16_primary(topo.longest_idr),
-                    sort::OverflowSortSpec::TmHelices => {
+                match topo_spec {
+                    sort::TopologyOverflowSort::LongestIdr => dir.to_u16_primary(topo.longest_idr),
+                    sort::TopologyOverflowSort::TmHelices => {
                         u32::from(dir.to_u8_bucket(topo.tm_helices))
                     }
-                    sort::OverflowSortSpec::CoiledCoils => {
+                    sort::TopologyOverflowSort::CoiledCoils => {
                         u32::from(dir.to_u8_bucket(topo.coiled_coils))
                     }
-                    _ => unreachable!(),
                 }
             }
-            sort::OverflowSortSpec::Cys
-            | sort::OverflowSortSpec::CysPct
-            | sort::OverflowSortSpec::ProPct
-            | sort::OverflowSortSpec::A280
-            | sort::OverflowSortSpec::Charge => {
+            sort::OverflowSortDispatch::Biophysics(bio_spec) => {
                 let dto =
                     BiophysicsSummaryDto::from_polypeptide_with_sp_override(poly, sp_override);
                 let seq_len = u16::try_from(seq_scratch.len()).unwrap_or(u16::MAX);
-                match spec {
-                    sort::OverflowSortSpec::Cys => dir.to_u16_primary(dto.cys_count),
-                    sort::OverflowSortSpec::CysPct => {
+                match bio_spec {
+                    sort::BiophysicsOverflowSort::Cys => dir.to_u16_primary(dto.cys_count),
+                    sort::BiophysicsOverflowSort::CysPct => {
                         dir.to_u16_primary(sort::exact_residue_pct_bp(dto.cys_count, seq_len))
                     }
-                    sort::OverflowSortSpec::ProPct => {
+                    sort::BiophysicsOverflowSort::ProPct => {
                         dir.to_u16_primary(sort::exact_residue_pct_bp(dto.pro_count, seq_len))
                     }
-                    sort::OverflowSortSpec::A280 => dir.to_u16_primary(
+                    sort::BiophysicsOverflowSort::A280 => dir.to_u16_primary(
                         pvault_core::biophysics::quantize_a280_x100(dto.a280_01pct),
                     ),
-                    sort::OverflowSortSpec::Charge => {
+                    sort::BiophysicsOverflowSort::Charge => {
                         let x10 = pvault_core::biophysics::quantize_charge_x10(dto.net_charge_ph74);
                         let biased = sort::biased_charge_x10(x10);
                         if dir.is_desc() { !biased } else { biased }
                     }
-                    _ => unreachable!(),
                 }
             }
         }
@@ -2160,11 +2152,11 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 };
                 let (accession, description) =
                     Self::fetch_page_record_header(meta, seq_id, raw_id, mode.include_description);
-                let tax_id = meta.seq_tax_id(seq_id).map(TaxId::get);
+                let tax_id = meta.seq_tax_id(seq_id);
                 let (family_id, family_name) = reader
                     .family_for_cluster(cluster_id)
                     .map_or((None, None), |(fid, fname)| {
-                        (Some(fid.get()), Some(fname.into_owned()))
+                        (Some(fid), Some(fname.into_owned()))
                     });
                 let biophysics = if !mode.need_exact_biophysics
                     && let Some(ref soa) = soa_opt
@@ -2204,8 +2196,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
 
                 records.push(FilteredSeqRecordDto {
                     vault: None,
-                    seq_id: raw_id,
-                    cluster_id: cluster_id.get(),
+                    seq_id,
+                    cluster_id,
                     cluster_size,
                     centroid_len,
                     is_centroid: entry.local_delta_len == 0,
@@ -2443,7 +2435,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         let mut top_tax = Vec::with_capacity(tax_summary.top_taxa.len());
         for entry in tax_summary.top_taxa {
             top_tax.push(TaxonCountDto {
-                tax_id: entry.tax_id.get(),
+                tax_id: entry.tax_id,
                 taxon_label: entry.label,
                 count: entry.count,
             });
@@ -2452,7 +2444,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         let mut top_superkingdoms = Vec::with_capacity(tax_summary.top_superkingdoms.len());
         for entry in tax_summary.top_superkingdoms {
             top_superkingdoms.push(TaxonCountDto {
-                tax_id: entry.tax_id.get(),
+                tax_id: entry.tax_id,
                 taxon_label: entry.label,
                 count: entry.count,
             });

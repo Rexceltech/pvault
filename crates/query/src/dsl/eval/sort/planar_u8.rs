@@ -80,6 +80,47 @@ pub(in crate::dsl::eval) enum OverflowSortSpec {
     ProPct = 7,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::dsl::eval) enum TopologyOverflowSort {
+    LongestIdr = 0,
+    TmHelices = 1,
+    CoiledCoils = 2,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::dsl::eval) enum BiophysicsOverflowSort {
+    Cys = 0,
+    CysPct = 1,
+    ProPct = 2,
+    A280 = 3,
+    Charge = 4,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::dsl::eval) enum OverflowSortDispatch {
+    Topology(TopologyOverflowSort),
+    Biophysics(BiophysicsOverflowSort),
+}
+
+impl OverflowSortSpec {
+    #[inline]
+    #[must_use]
+    pub(in crate::dsl::eval) const fn classify(self) -> OverflowSortDispatch {
+        match self {
+            Self::LongestIdr => OverflowSortDispatch::Topology(TopologyOverflowSort::LongestIdr),
+            Self::TmHelices => OverflowSortDispatch::Topology(TopologyOverflowSort::TmHelices),
+            Self::CoiledCoils => OverflowSortDispatch::Topology(TopologyOverflowSort::CoiledCoils),
+            Self::Cys => OverflowSortDispatch::Biophysics(BiophysicsOverflowSort::Cys),
+            Self::CysPct => OverflowSortDispatch::Biophysics(BiophysicsOverflowSort::CysPct),
+            Self::ProPct => OverflowSortDispatch::Biophysics(BiophysicsOverflowSort::ProPct),
+            Self::A280 => OverflowSortDispatch::Biophysics(BiophysicsOverflowSort::A280),
+            Self::Charge => OverflowSortDispatch::Biophysics(BiophysicsOverflowSort::Charge),
+        }
+    }
+}
+
 /// Order-preserving `i32 -> u32` bias for `charge_x10` (`i32::MIN => 0`, `0 => 0x8000_0000`).
 #[inline]
 #[must_use]
