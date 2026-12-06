@@ -80,6 +80,14 @@ impl<S: VaultStorage> VaultService<S> {
         self.p3d_join_cache.get()
     }
 
+    /// Returns `true` if a valid prebuilt `<vault>.p3djoin` sidecar is already loaded or
+    /// memory-mappable in $O(1)$ without triggering a full-vault scan.
+    #[inline]
+    #[must_use]
+    pub fn has_prebuilt_p3d_join(&self) -> bool {
+        self.prebuilt_p3d_join_bitmaps().is_some()
+    }
+
     /// Computes the exact universe-scoped 3D sequence match count in zero heap allocations
     /// (`<= 976` already-resident Roaring containers), guaranteeing identical `acc_len` across
     /// `EXPLAIN` and execution even when `p3d_universe_acc_cache` is cold after `with_pfam_tier`
