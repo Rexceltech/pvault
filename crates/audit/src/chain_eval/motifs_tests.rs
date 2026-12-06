@@ -590,3 +590,75 @@ fn wave1_secreted_cterm_tag_linker_furin_positive_negative_and_dedup() {
         "Folded C-term fusion hit must be deduplicated by ConstructSpan1"
     );
 }
+
+#[test]
+fn wave1_secreted_cterm_tag_linker_furin_sw_soft_extension_synthetic_vs_native() {
+    use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
+    use pvault_core::biophysics::{DetectedTerminalTagDto, TagTerminus, TerminalTagKind};
+    use pvault_core::types::CentroidCol0;
+
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let mk_dom = |s1: u16, e1: u16| ConstructDomainSpanDto {
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        label: "CARGO".to_owned(),
+        source: ConstructDomainSource::PfamPdom,
+    };
+    let mk_ctag = |kind: TerminalTagKind, s1: u16, e1: u16| DetectedTerminalTagDto {
+        kind,
+        terminus: TagTerminus::CTerm,
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("ctag span"),
+    };
+    let cargo = "A".repeat(100);
+
+    // 1. SW soft-extension over engineered C-terminal synthetic spacer strictly outside folded
+    //    domain MUST still fire (`synthetic == true`).
+    let seq_gs_his = parse(&format!("{cargo}GGGGSRKKRGGGGSHHHHHH"));
+    let full_cols_gs: Vec<Option<CentroidCol0>> = (0..seq_gs_his.len())
+        .map(|i| CentroidCol0::new(u16::try_from(i).expect("u16")))
+        .collect();
+    let mut out_sw_syn = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_gs_his,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &[mk_dom(1, 100)],
+            projected_domains_3d: &[],
+            stage2_aligned_query_cols: Some(&full_cols_gs),
+            detected_tags: &[mk_ctag(TerminalTagKind::HisTag, 115, 120)],
+            target_core_span: ConstructSpan1::from_raw_1based(1, 114),
+        },
+        &mut out_sw_syn,
+    );
+    assert_eq!(
+        out_sw_syn.len(),
+        1,
+        "Engineered GGGGS-RKKR-GGGGS-His6 outside domain must fire even if SW soft-extends"
+    );
+
+    // 2. Native aligned C-terminal tail without synthetic spacer MUST abstain (0% FPR preserved).
+    let seq_native_tail = parse(&format!("{cargo}AAAARKKRAAAAHHHHHH"));
+    let full_cols_nat: Vec<Option<CentroidCol0>> = (0..seq_native_tail.len())
+        .map(|i| CentroidCol0::new(u16::try_from(i).expect("u16")))
+        .collect();
+    let mut out_sw_nat = Vec::new();
+    append_secreted_synthetic_linker_furin_motifs(
+        &SecretedFurinScanCtx {
+            expressed_residues: &seq_native_tail,
+            intent: ConstructCompartmentIntent::Secreted,
+            domains: &[mk_dom(1, 100)],
+            projected_domains_3d: &[],
+            stage2_aligned_query_cols: Some(&full_cols_nat),
+            detected_tags: &[mk_ctag(TerminalTagKind::HisTag, 113, 118)],
+            target_core_span: ConstructSpan1::from_raw_1based(1, 112),
+        },
+        &mut out_sw_nat,
+    );
+    assert!(
+        out_sw_nat.is_empty(),
+        "Aligned native non-synthetic C-terminal tail must abstain"
+    );
+}

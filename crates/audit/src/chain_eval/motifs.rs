@@ -1694,7 +1694,7 @@ fn append_secreted_cterm_tag_linker_furin(
         let e0 = usize::from(sp.end_1based());
         motif_s0 < e0 && motif_s0 + 4 > s0
     });
-    if !motif_strictly_outside_domains || motif_inside_native_alignment {
+    if !motif_strictly_outside_domains || (motif_inside_native_alignment && !synthetic) {
         return;
     }
     push_dedup_furin_linker_motif(

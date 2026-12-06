@@ -488,6 +488,33 @@ fn wave1_req4_coord_map_zero_drift_consecutive_stops_high_gap_and_truncation() {
 }
 
 #[test]
+fn wave1_req4_dna_truncation_keeps_spans_in_bounds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wt = deterministic_protein(60, 0x4445);
+    let sto = build_deep_stockholm_cluster("REQ4_DNA", "P44445", &wt, &[]);
+    let svc = build_sto_vault_service(tmp.path(), "req4_dna", &sto);
+
+    // Multi-chain DNA translation hitting MAX_AUDIT_RESIDUES = 16,384 mid-chain with ambiguous
+    // codons and internal stops beyond `rem` must preserve span.end_1based() <= chain.seq_len!
+    let dna_c1 = format!("ATG{}", "GCT".repeat(16_349)); // 16,350 aa (49,050 bp)
+    let dna_c2 = format!(
+        "ATG{}{}{}{}",
+        "GCT".repeat(40),
+        "NNN",
+        "TAA",
+        "GCT".repeat(40)
+    );
+    let dna_fasta = format!(">D1\n{dna_c1}\n>D2\n{dna_c2}\n");
+    let mut q_dna = ConstructAuditQuery::new(&dna_fasta);
+    q_dna.dna_input_mode = pvault_core::dna::DnaInputMode::Frame1;
+    let rep_dna_trunc = svc
+        .audit_construct(&q_dna)
+        .expect("truncated DNA multichain");
+    assert_coherent("wave1_req4_dna_truncation_bounds", &rep_dna_trunc);
+    assert!(rep_dna_trunc.chains[1].seq_len <= 34);
+}
+
+#[test]
 fn wave1_req4_zero_nglyc_in_liability_motifs_and_tagged_cargo_coverage_framing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut cargo_bytes = deterministic_protein(100, 0x7777).into_bytes();

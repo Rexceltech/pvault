@@ -891,21 +891,17 @@ pub fn parse_audit_chains_tolerant_with_dna(
         let next_chain_id = u32::try_from(chains.len() + 1).unwrap_or(1);
         let dna_outcome = try_translate_raw_record_as_dna(
             idx,
-            next_chain_id,
             &record,
             dna_mode,
             transl_table,
             &mut remaining_dna_bp,
             &mut findings,
         );
-        let Some((mut residues, mut coord_map, pending_protein_stats)) = (match dna_outcome {
+        let Some((mut residues, mut coord_map, pending_anomalies)) = (match dna_outcome {
             DnaIntakeOutcome::Translated(tr) => {
-                dna_translations.push(ChainDnaTranslationRecord {
-                    chain_id: next_chain_id,
-                    metadata: tr.metadata,
-                });
-                let cmap = RawToExpressedCoordMap::identity(tr.residues.len());
-                Some((tr.residues, cmap, None))
+                let (meta, rec, res, cmap) = decompose_translated_dna_orf(next_chain_id, tr);
+                dna_translations.push(rec);
+                Some((res, cmap, PendingChainAnomalies::TranslatedDna(meta)))
             }
             DnaIntakeOutcome::RejectedFailClosed => None,
             DnaIntakeOutcome::ProteinModeOff => parse_single_audit_chain_record(
@@ -915,7 +911,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
                 &mut residue_budget_truncated,
                 &mut findings,
             )
-            .map(|(res, cmap, stats)| (res, cmap, Some(stats))),
+            .map(|(res, cmap, stats)| (res, cmap, PendingChainAnomalies::Protein(stats))),
         }) else {
             continue;
         };
@@ -924,16 +920,14 @@ pub fn parse_audit_chains_tolerant_with_dna(
             coord_map.truncate_expressed(residues.len());
             residue_budget_truncated = true;
         }
-        if let Some(stats) = pending_protein_stats {
-            append_parsed_chain_anomaly_findings(
-                next_chain_id,
-                record.header.as_str(),
-                &residues,
-                &coord_map,
-                &stats,
-                &mut findings,
-            );
-        }
+        emit_pending_chain_anomalies(
+            next_chain_id,
+            record.header.as_str(),
+            &residues,
+            &coord_map,
+            pending_anomalies,
+            &mut findings,
+        );
         total_residues += residues.len();
         coord_maps.push(coord_map);
         chains.push(ParsedFastaChain {
@@ -960,6 +954,61 @@ pub fn parse_audit_chains_tolerant_with_dna(
 /// Guarantees zero implicit fallback to protein parsing when explicit `dna_input_mode`
 /// (`LongestOrf` or `Frame1`) receives unambiguous protein amino-acid letters, low-entropy
 /// nucleotide repeats, or non-coding DNA with zero valid ORFs.
+struct TranslatedDnaAnomalyMeta {
+    internal_stop_positions1: Vec<u16>,
+    premature_stop_truncation: Option<pvault_core::dna::PrematureStopTruncation>,
+    cds_start_bp1: u32,
+    cds_end_bp1: u32,
+    frame: i8,
+}
+
+enum PendingChainAnomalies {
+    Protein(ParsedChainAnomalyStats),
+    TranslatedDna(TranslatedDnaAnomalyMeta),
+}
+
+fn decompose_translated_dna_orf(
+    chain_id: u32,
+    tr: pvault_core::dna::TranslatedDnaOrf,
+) -> (
+    TranslatedDnaAnomalyMeta,
+    ChainDnaTranslationRecord,
+    Vec<Residue>,
+    RawToExpressedCoordMap,
+) {
+    let meta = TranslatedDnaAnomalyMeta {
+        internal_stop_positions1: tr.internal_stop_positions1,
+        premature_stop_truncation: tr.premature_stop_truncation,
+        cds_start_bp1: tr.metadata.cds_bp_span.start_bp1,
+        cds_end_bp1: tr.metadata.cds_bp_span.end_bp1,
+        frame: tr.metadata.frame,
+    };
+    let rec = ChainDnaTranslationRecord {
+        chain_id,
+        metadata: tr.metadata,
+    };
+    let cmap = RawToExpressedCoordMap::identity(tr.residues.len());
+    (meta, rec, tr.residues, cmap)
+}
+
+fn emit_pending_chain_anomalies(
+    chain_id: u32,
+    header: &str,
+    residues: &[Residue],
+    coord_map: &RawToExpressedCoordMap,
+    pending: PendingChainAnomalies,
+    findings: &mut Vec<InputValidationFinding>,
+) {
+    match pending {
+        PendingChainAnomalies::Protein(stats) => append_parsed_chain_anomaly_findings(
+            chain_id, header, residues, coord_map, &stats, findings,
+        ),
+        PendingChainAnomalies::TranslatedDna(meta) => {
+            append_translated_dna_anomaly_findings(chain_id, header, residues, &meta, findings);
+        }
+    }
+}
+
 enum DnaIntakeOutcome {
     /// `dna_input_mode == DnaInputMode::Off`: delegate to standard protein FASTA intake.
     ProteinModeOff,
@@ -1112,7 +1161,6 @@ const fn is_excessively_ambiguous(
 /// Pre-residue DNA detection and ORF/Frame1 translation stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
 fn try_translate_raw_record_as_dna(
     raw_record_idx: usize,
-    chain_id_1based: u32,
     record: &RawAuditChainRecord,
     dna_mode: pvault_core::dna::DnaInputMode,
     transl_table: pvault_core::dna::DnaTranslTable,
@@ -1165,23 +1213,21 @@ fn try_translate_raw_record_as_dna(
     };
 
     *remaining_dna_bp = remaining_dna_bp.saturating_sub(cleaned.len());
-    append_translated_dna_anomaly_findings(
-        chain_id_1based,
-        record.header.as_str(),
-        &translated,
-        findings,
-    );
     DnaIntakeOutcome::Translated(translated)
 }
 
 fn collect_translated_dna_anomaly_stats(
-    translated: &pvault_core::dna::TranslatedDnaOrf,
+    residues: &[Residue],
+    internal_stop_positions1: &[u16],
 ) -> ParsedChainAnomalyStats {
     let mut stats = ParsedChainAnomalyStats::new();
-    for &stop_pos1 in &translated.internal_stop_positions1 {
-        stats.record_internal_stop_raw_pos(u32::from(stop_pos1));
+    let max_len = residues.len();
+    for &stop_pos1 in internal_stop_positions1 {
+        if usize::from(stop_pos1) <= max_len {
+            stats.record_internal_stop_raw_pos(u32::from(stop_pos1));
+        }
     }
-    for (idx, &res) in translated.residues.iter().enumerate() {
+    for (idx, &res) in residues.iter().enumerate() {
         if res.is_canonical() {
             stats.canonical_20_count += 1;
         }
@@ -1196,20 +1242,21 @@ fn collect_translated_dna_anomaly_stats(
 fn append_translated_dna_anomaly_findings(
     chain_id_1based: u32,
     hdr: &str,
-    translated: &pvault_core::dna::TranslatedDnaOrf,
+    residues: &[Residue],
+    meta: &TranslatedDnaAnomalyMeta,
     findings: &mut Vec<InputValidationFinding>,
 ) {
-    let stats = collect_translated_dna_anomaly_stats(translated);
-    let residues_len = translated.residues.len();
-    if let Some(trunc) = translated.premature_stop_truncation {
+    let stats = collect_translated_dna_anomaly_stats(residues, &meta.internal_stop_positions1);
+    let residues_len = residues.len();
+    if let Some(trunc) = meta.premature_stop_truncation {
         findings.push(InputValidationFinding::DnaPrematureStopTruncation {
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             residues_len,
             trunc,
-            cds_start_bp1: translated.metadata.cds_bp_span.start_bp1,
-            cds_end_bp1: translated.metadata.cds_bp_span.end_bp1,
-            frame: translated.metadata.frame,
+            cds_start_bp1: meta.cds_start_bp1,
+            cds_end_bp1: meta.cds_end_bp1,
+            frame: meta.frame,
         });
     } else if stats.internal_stop_count > 0 {
         findings.push(InputValidationFinding::InternalStopCodons {
