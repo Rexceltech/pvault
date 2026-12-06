@@ -2421,26 +2421,47 @@ fn collect_uncovered_pdom_gap_spans(
         let next_limit = non_overlapping
             .get(idx + 1)
             .map_or(construct_len, |&(ns, _)| ns);
-        let mut adj_s0 = s0;
-        let pad_lo = s0
-            .saturating_sub(PDOM_GAP_FILL_MAX_FLANK_AA)
-            .max(prev_limit);
-        while adj_s0 > pad_lo && primary_proj.construct_to_atom_usize(adj_s0 - 1).is_none() {
-            adj_s0 -= 1;
+        // Select the longest contiguous sub-run inside `[s0, e0)` strictly excluding every
+        // `primary_proj`-mapped residue (trims mapped boundary residues and excludes any stray
+        // interior mapped island BEFORE flank padding, upholding `INV-5` disjointness).
+        let (mut adj_s0, mut adj_e0) = (s0, s0);
+        let mut run_start: Option<usize> = None;
+        for q0 in s0..e0 {
+            if primary_proj.construct_to_atom_usize(q0).is_none() {
+                run_start.get_or_insert(q0);
+            } else if let Some(rs) = run_start.take()
+                && q0.saturating_sub(rs) > adj_e0.saturating_sub(adj_s0)
+            {
+                adj_s0 = rs;
+                adj_e0 = q0;
+            }
         }
-        let mut adj_e0 = e0;
-        let pad_hi = e0
-            .saturating_add(PDOM_GAP_FILL_MAX_FLANK_AA)
-            .min(next_limit);
-        while adj_e0 < pad_hi && primary_proj.construct_to_atom_usize(adj_e0).is_none() {
-            adj_e0 += 1;
+        if let Some(rs) = run_start
+            && e0.saturating_sub(rs) > adj_e0.saturating_sub(adj_s0)
+        {
+            adj_s0 = rs;
+            adj_e0 = e0;
         }
-        // Trim any stray mapped residue on the edge of the uncovered `.pdom` span.
-        while adj_s0 < adj_e0 && primary_proj.construct_to_atom_usize(adj_s0).is_some() {
-            adj_s0 += 1;
+        if adj_s0 >= adj_e0 {
+            continue;
         }
-        while adj_e0 > adj_s0 && primary_proj.construct_to_atom_usize(adj_e0 - 1).is_some() {
-            adj_e0 -= 1;
+        // Only pad outward across unmapped flanks when the respective `.pdom` edge was NOT clipped
+        // against a `primary_proj`-mapped boundary residue (`adj_s0 == s0` / `adj_e0 == e0`).
+        if adj_s0 == s0 {
+            let pad_lo = s0
+                .saturating_sub(PDOM_GAP_FILL_MAX_FLANK_AA)
+                .max(prev_limit);
+            while adj_s0 > pad_lo && primary_proj.construct_to_atom_usize(adj_s0 - 1).is_none() {
+                adj_s0 -= 1;
+            }
+        }
+        if adj_e0 == e0 {
+            let pad_hi = e0
+                .saturating_add(PDOM_GAP_FILL_MAX_FLANK_AA)
+                .min(next_limit);
+            while adj_e0 < pad_hi && primary_proj.construct_to_atom_usize(adj_e0).is_none() {
+                adj_e0 += 1;
+            }
         }
         if adj_e0.saturating_sub(adj_s0) >= MIN_COMPOSITE_DOMAIN_LEN {
             out.push((adj_s0, adj_e0));
@@ -2916,6 +2937,101 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 from_primary_spine: true,
                 surface_eligible,
             }],
+        }
+    }
+}
+
+#[cfg(test)]
+mod gap_fill_disjointness_tests {
+    use super::*;
+    use crate::linkers_orthologs::LabeledDomainSpan;
+    use pvault_core::types::{ConstructSpan1, ModelAtomIdx0};
+
+    fn mk_proj(construct_len: usize, mapped_ranges: &[(usize, usize)]) -> AtomConstructProjection {
+        let mut construct_to_atom = vec![None; construct_len];
+        let mut atom_idx = 0u16;
+        for &(lo, hi) in mapped_ranges {
+            for slot in construct_to_atom.iter_mut().take(hi).skip(lo) {
+                *slot = ModelAtomIdx0::new(atom_idx);
+                atom_idx = atom_idx.saturating_add(1);
+            }
+        }
+        AtomConstructProjection {
+            construct_to_atom,
+            atom_to_construct: Vec::new(),
+            is_identity: false,
+        }
+    }
+
+    fn mk_pdom(start1: u16, end1: u16) -> LabeledDomainSpan {
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(start1, end1).expect("valid span"),
+            family_name: Some("C1-set (PF07654)".to_owned()),
+            canonical_len_bounds: None,
+        }
+    }
+
+    #[test]
+    fn wave3b_gap_fill_trims_mapped_boundaries_before_flank_padding_and_preserves_primary_extent() {
+        // Construct length 260:
+        // - Unmapped N-terminal tail: 0..20
+        // - Primary mapped residues: 20..25 (5 aa overlapping left edge of pdom1!) + 110..240
+        // - pdom1: 1-based 21..=90 (0-based 20..90, len=70, mapped=5 < 25%):
+        //   left edge 20..25 is mapped by primary_proj right after unmapped 0..20!
+        //   Must trim 20..25 -> [25, 90), MUST NOT pad left across 20..25, MAY pad right -> [25, 100).
+        let proj_left = mk_proj(260, &[(20, 25), (110, 240)]);
+        let gaps_left = collect_uncovered_pdom_gap_spans(&[mk_pdom(21, 90)], &proj_left, 260);
+        assert_eq!(
+            gaps_left,
+            vec![(25, 100)],
+            "mapped left boundary 20..25 must be trimmed before flank padding (never padded over)"
+        );
+        for &(gs, ge) in &gaps_left {
+            for q0 in gs..ge {
+                assert!(
+                    proj_left.construct_to_atom_usize(q0).is_none(),
+                    "INV-5 violation: gap-fill span contains primary_proj-mapped q0={q0}"
+                );
+            }
+        }
+        let primary_kept = subtract_spans_from_primary_mapped_extent(&proj_left, 260, &gaps_left);
+        assert_eq!(primary_kept, vec![(20, 25), (100, 240)]);
+        for q0 in 0..260 {
+            if proj_left.construct_to_atom_usize(q0).is_some() {
+                assert!(
+                    primary_kept.iter().any(|&(s, e)| q0 >= s && q0 < e),
+                    "primary_proj-mapped residue q0={q0} must never be stripped from primary_3d"
+                );
+            }
+        }
+
+        // Symmetric right-edge mapped boundary + unmapped C-terminal tail:
+        // - Primary mapped: 10..120 and 195..200 (5 aa overlapping right edge of pdom2)
+        // - Unmapped C-terminal tail: 200..260
+        // - pdom2: 1-based 131..=200 (0-based 130..200, len=70, mapped=5 < 25%):
+        //   Must trim 195..200 -> [130, 195), MAY pad left -> [120, 195), MUST NOT pad right over 195..200!
+        let proj_right = mk_proj(260, &[(10, 120), (195, 200)]);
+        let gaps_right = collect_uncovered_pdom_gap_spans(&[mk_pdom(131, 200)], &proj_right, 260);
+        assert_eq!(
+            gaps_right,
+            vec![(120, 195)],
+            "mapped right boundary 195..200 must be trimmed before flank padding"
+        );
+        for &(gs, ge) in &gaps_right {
+            for q0 in gs..ge {
+                assert!(proj_right.construct_to_atom_usize(q0).is_none());
+            }
+        }
+
+        // Stray interior mapped island inside an uncovered pdom span (0-based 10..90 with 15..18 mapped):
+        // Must pick the longest unmapped sub-run [18, 90) and NOT pad left across 15..18.
+        let proj_mid = mk_proj(260, &[(15, 18), (110, 240)]);
+        let gaps_mid = collect_uncovered_pdom_gap_spans(&[mk_pdom(11, 90)], &proj_mid, 260);
+        assert_eq!(gaps_mid, vec![(18, 100)]);
+        for &(gs, ge) in &gaps_mid {
+            for q0 in gs..ge {
+                assert!(proj_mid.construct_to_atom_usize(q0).is_none());
+            }
         }
     }
 }
