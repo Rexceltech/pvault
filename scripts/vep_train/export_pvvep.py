@@ -1773,6 +1773,20 @@ def numpy_potts_conditional_logits(
     )
 
 
+def extract_struct3d_c3d_weights_numpy(
+    base_node_feat: np.ndarray,  # [N, 67]
+    query_len: int,
+) -> np.ndarray:
+    """Pure-NumPy per-residue 3D confidence `c_3d` (`0` if `!coord_mask`, `pLDDT/100` for AFDB, `1.0` for Exp)."""
+    q_nf = np.asarray(base_node_feat[:query_len], dtype=np.float32)
+    has_plddt = q_nf[:, 29] > 0.5
+    return np.where(
+        has_plddt,
+        np.clip(q_nf[:, 28], np.float32(0.0), np.float32(1.0)),
+        np.clip(q_nf[:, 34], np.float32(0.0), np.float32(1.0)),
+    ).astype(np.float32)
+
+
 def numpy_tower_rms_scale(
     h_i: np.ndarray,  # [L, 20]
     J_ij: np.ndarray,  # [L, K, 20, 20]
@@ -1782,11 +1796,22 @@ def numpy_tower_rms_scale(
     *,
     eps: float = PVVEP02_DEFAULT_RMS_EPS,
     min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE,
+    site_weights: np.ndarray | None = None,  # [L] optional confidence weights (C3dGatedAdditive)
 ) -> float:
     """Pure-NumPy WT-free centered conditional-logit RMS scale matching `compute_tower_rms_scale`."""
     cond = numpy_potts_conditional_logits(h_i, J_ij, nbr_idx, edge_mask, wt_aa)
     z_c = cond - cond.mean(axis=-1, keepdims=True)
-    mean_sq = float(np.mean(z_c * z_c, dtype=np.float32))
+    if site_weights is not None:
+        sq_site = np.mean(z_c * z_c, axis=-1, dtype=np.float32)
+        sw = np.nan_to_num(np.asarray(site_weights, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        sw = np.maximum(sw, np.float32(0.0))
+        sw_sum = float(np.sum(sw, dtype=np.float32))
+        if sw_sum > 0.0:
+            mean_sq = float(np.sum(sq_site * sw, dtype=np.float32)) / sw_sum
+        else:
+            mean_sq = float(np.mean(sq_site, dtype=np.float32))
+    else:
+        mean_sq = float(np.mean(z_c * z_c, dtype=np.float32))
     return float(max(math.sqrt(mean_sq + float(eps)), float(min_scale)))
 
 
@@ -3170,10 +3195,12 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
         collate_evo_v2_batch,
         collate_struct3d_v2_batch,
         compute_tower_rms_scale,
+        extract_struct3d_c3d_weights_torch,
         quarantine_struct3d_query_edges,
     )
 
     hdr = mmap_model.header
+    use_conf_rms = hdr.fusion_mode == PVVEP02_FUSION_C3D_GATED_ADDITIVE
     report: dict[str, Any] = {"tolerance": parity_tol, "passed": True}
     overall_max = 0.0
 
@@ -3243,14 +3270,25 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
                 de_np = numpy_single_mutant_delta_e(h_np, j_np, nbr_q_np, q_em_np, sample.aa_u8)
                 max_dde_s = max(max_dde_s, float(np.max(np.abs(de_pt - de_np))))
 
+                s3d_sw_pt = (
+                    extract_struct3d_c3d_weights_torch(batch["base_node_feat"][0], sample.query_len)
+                    if use_conf_rms
+                    else None
+                )
+                s3d_sw_np = (
+                    extract_struct3d_c3d_weights_numpy(sample.base_node_feat, sample.query_len)
+                    if use_conf_rms
+                    else None
+                )
                 sig_pt = float(
                     compute_tower_rms_scale(
                         h_pt_f, j_pt_f, nbr_q_t[0], q_em_t[0], batch["aa_u8"][0], batch["res_mask"][0],
-                        eps=hdr.rms_eps, min_scale=hdr.rms_min_scale,
+                        eps=hdr.rms_eps, min_scale=hdr.rms_min_scale, site_weights=s3d_sw_pt,
                     ).item()
                 )
                 sig_np = numpy_tower_rms_scale(
-                    h_np, j_np, nbr_q_np, q_em_np, sample.aa_u8, eps=hdr.rms_eps, min_scale=hdr.rms_min_scale
+                    h_np, j_np, nbr_q_np, q_em_np, sample.aa_u8,
+                    eps=hdr.rms_eps, min_scale=hdr.rms_min_scale, site_weights=s3d_sw_np,
                 )
                 max_dsig = max(max_dsig, abs(sig_pt - sig_np))
 
@@ -3329,14 +3367,21 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
                 de_np = numpy_single_mutant_delta_e(h_np, j_np, sample.nbr_idx, sample.edge_mask, sample.aa_u8)
                 max_dde_s = max(max_dde_s, float(np.max(np.abs(de_pt - de_np))))
 
+                evo_sw_pt = (batch["node_feat"][0, :, 71] > 0.5).to(torch.float32) if use_conf_rms else None
+                evo_sw_np = (
+                    (np.asarray(sample.node_feat, dtype=np.float32)[:, 71] > 0.5).astype(np.float32)
+                    if use_conf_rms
+                    else None
+                )
                 sig_pt = float(
                     compute_tower_rms_scale(
                         h_pt_f, j_pt_f, batch["nbr_idx"][0], batch["edge_mask"][0], batch["aa_u8"][0], batch["res_mask"][0],
-                        eps=hdr.rms_eps, min_scale=hdr.rms_min_scale,
+                        eps=hdr.rms_eps, min_scale=hdr.rms_min_scale, site_weights=evo_sw_pt,
                     ).item()
                 )
                 sig_np = numpy_tower_rms_scale(
-                    h_np, j_np, sample.nbr_idx, sample.edge_mask, sample.aa_u8, eps=hdr.rms_eps, min_scale=hdr.rms_min_scale
+                    h_np, j_np, sample.nbr_idx, sample.edge_mask, sample.aa_u8,
+                    eps=hdr.rms_eps, min_scale=hdr.rms_min_scale, site_weights=evo_sw_np,
                 )
                 max_dsig = max(max_dsig, abs(sig_pt - sig_np))
 

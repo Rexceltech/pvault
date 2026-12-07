@@ -1819,6 +1819,146 @@ class TestV2IndependentDualTowers(unittest.TestCase):
         expected = a_af[:, None] * 1.0 + b_af[:, None] * (-1.0)
         np.testing.assert_allclose(fused, np.broadcast_to(expected, (4, 20)), atol=1e-6)
 
+    def test_v21_blosum_no_weight_decay_conf_rms_equal_homolog_weight_and_lru_cache(self) -> None:
+        import torch
+
+        from vep_train.export_pvvep import numpy_tower_rms_scale
+        from vep_train.features import _compute_local_seq_candidates
+        from vep_train.model_v2 import (
+            EvoTowerV2,
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            TowerV2Outputs,
+            V2LossWeights,
+            compute_tower_rms_scale,
+            compute_v2_tower_losses,
+        )
+        from vep_train.train import build_optimizer
+
+        # 1. pssm_blosum_logits (2D) MUST be excluded from AdamW weight_decay
+        cfg = EvoTowerV2Config.for_hidden_dim(
+            16, num_layers=1, k_neighbors=8, use_pssm_skip=True, use_pssm_blosum=True, use_js_shrink=True
+        )
+        model = EvoTowerV2(cfg)
+        opt = build_optimizer(model, lr=1.0e-3, weight_decay=1.0e-2, fused=False)
+        assert model.pssm_blosum_logits is not None
+        blosum_id = id(model.pssm_blosum_logits)
+        head_h_id = id(model.head_h.weight)
+        wd_by_id = {
+            id(p): float(group["weight_decay"])
+            for group in opt.param_groups
+            for p in group["params"]
+        }
+        self.assertEqual(wd_by_id[blosum_id], 0.0, "pssm_blosum_logits must be in weight_decay == 0.0 group")
+        self.assertAlmostEqual(wd_by_id[head_h_id], 1.0e-2, places=7)
+
+        # 2. Confidence-weighted RMS scale invariance when appending a zero-c_3d disordered tail
+        #    and exact PyTorch <-> NumPy parity (< 1e-4)
+        torch.manual_seed(77)
+        l_core, l_tail, k_e = 16, 48, 4
+        l_full = l_core + l_tail
+        h_core = torch.randn((l_core, 20), dtype=torch.float32) * 2.0
+        h_core = h_core - h_core.mean(dim=-1, keepdim=True)
+        j_core = torch.zeros((l_core, k_e, 20, 20), dtype=torch.float32)
+        nbr_core = torch.zeros((l_core, k_e), dtype=torch.long)
+        em_core = torch.zeros((l_core, k_e), dtype=torch.bool)
+        wt_core = torch.arange(l_core, dtype=torch.long) % 20
+        rm_core = torch.ones(l_core, dtype=torch.bool)
+        w_core = torch.linspace(0.4, 0.95, l_core, dtype=torch.float32)
+
+        # Append a 3x-longer disordered tail with near-zero signal and c_3d == 0.0
+        h_tail = torch.randn((l_tail, 20), dtype=torch.float32) * 0.05
+        h_tail = h_tail - h_tail.mean(dim=-1, keepdim=True)
+        h_full = torch.cat([h_core, h_tail], dim=0)
+        j_full = torch.zeros((l_full, k_e, 20, 20), dtype=torch.float32)
+        nbr_full = torch.zeros((l_full, k_e), dtype=torch.long)
+        em_full = torch.zeros((l_full, k_e), dtype=torch.bool)
+        wt_full = torch.arange(l_full, dtype=torch.long) % 20
+        rm_full = torch.ones(l_full, dtype=torch.bool)
+        w_full = torch.cat([w_core, torch.zeros(l_tail, dtype=torch.float32)], dim=0)
+
+        sig_core_w = float(compute_tower_rms_scale(h_core, j_core, nbr_core, em_core, wt_core, rm_core, site_weights=w_core).item())
+        sig_full_w = float(compute_tower_rms_scale(h_full, j_full, nbr_full, em_full, wt_full, rm_full, site_weights=w_full).item())
+        self.assertAlmostEqual(sig_core_w, sig_full_w, places=5)
+        # Uniform RMS shrinks by ~sqrt(16/64) = 0.5x on the long disordered tail
+        sig_core_u = float(compute_tower_rms_scale(h_core, j_core, nbr_core, em_core, wt_core, rm_core).item())
+        sig_full_u = float(compute_tower_rms_scale(h_full, j_full, nbr_full, em_full, wt_full, rm_full).item())
+        self.assertLess(sig_full_u, sig_core_u * 0.65)
+        # Fallback to uniform when all site_weights == 0
+        sig_zero_w = float(
+            compute_tower_rms_scale(h_full, j_full, nbr_full, em_full, wt_full, rm_full, site_weights=torch.zeros_like(w_full)).item()
+        )
+        self.assertAlmostEqual(sig_zero_w, sig_full_u, places=6)
+        # PyTorch <-> NumPy weighted RMS parity (< 1e-4)
+        sig_np_w = numpy_tower_rms_scale(
+            h_full.numpy(), j_full.numpy(), nbr_full.numpy(), em_full.numpy(), wt_full.numpy().astype(np.uint8),
+            site_weights=w_full.numpy(),
+        )
+        self.assertLess(abs(sig_full_w - sig_np_w), 1.0e-5)
+
+        # 3. Equal per-protein homolog-slot weighting: 1-homolog vs 8-homolog protein get identical grad magnitude
+        bsz, seq_l, k_n, n_hom = 2, 12, 4, 8
+        h_in = torch.zeros((bsz, seq_l, 20), dtype=torch.float32, requires_grad=True)
+        j_in = torch.zeros((bsz, seq_l, k_n, 20, 20), dtype=torch.float32)
+        nbr_b = torch.zeros((bsz, seq_l, k_n), dtype=torch.long)
+        em_b = torch.zeros((bsz, seq_l, k_n), dtype=torch.bool)
+        rev_b = torch.full((bsz, seq_l, k_n), -1, dtype=torch.long)
+        aa_b = torch.zeros((bsz, seq_l), dtype=torch.long)
+        hom_aa = torch.full((bsz, n_hom, seq_l), 3, dtype=torch.long)  # identical homolog sequence
+        hom_valid = torch.zeros((bsz, n_hom), dtype=torch.bool)
+        hom_valid[0, 0] = True  # protein 0: 1 valid homolog slot
+        hom_valid[1, :] = True  # protein 1: 8 valid homolog slots
+        syn_batch = {
+            "res_mask": torch.ones((bsz, seq_l), dtype=torch.bool),
+            "nbr_idx": nbr_b,
+            "edge_mask": em_b,
+            "rev_edge_slot": rev_b,
+            "aa_u8": aa_b,
+            "has_msa": torch.ones(bsz, dtype=torch.bool),
+            "aux_flags": torch.zeros(bsz, dtype=torch.long),
+            "aux_site_flags": torch.zeros((bsz, seq_l), dtype=torch.long),
+            "homolog_aa_u8": hom_aa,
+            "homolog_valid": hom_valid,
+            "deep_aa_target": torch.zeros((bsz, seq_l, 20), dtype=torch.float32),
+            "deep_msa_valid": torch.zeros((bsz, seq_l), dtype=torch.bool),
+            "deep_t_jet": torch.zeros((bsz, seq_l), dtype=torch.float32),
+            "indel_hmm_trans": torch.zeros((bsz, seq_l, 4), dtype=torch.float32),
+            "indel_hmm_valid": torch.zeros((bsz, seq_l), dtype=torch.long),
+            "indel_ins_aa_u8": torch.zeros((bsz, seq_l, 20), dtype=torch.long),
+            "msa_col_masked": torch.zeros((bsz, seq_l), dtype=torch.bool),
+            "is_superres_tier": torch.zeros(bsz, dtype=torch.bool),
+        }
+        lw_hom = V2LossWeights(
+            w_potts_wt=0.0, wt_label_smoothing=0.0, w_homolog_nll=1.0, w_deep_msa_kl=0.0,
+            w_indel_hmm=0.0, w_ins_aa=0.0, w_gauge_l2=0.0, w_h_l2=0.0, w_j_l2=0.0,
+            w_h_gnn_l2=0.0, w_unmasked_wt_kl=0.0, tjet_loss_alpha=0.0,
+            w_aux_interface=0.0, w_aux_func_sites=0.0, w_aux_dynamics=0.0, w_aux_pvtopo=0.0, w_aux_phylo_rate=0.0,
+        )
+        syn_out = TowerV2Outputs(
+            h_i=h_in, J_ij=j_in,
+            indel_hmm_logits=torch.zeros((bsz, seq_l, 4), dtype=torch.float32),
+            ins_aa_logits=torch.zeros((bsz, seq_l, 20), dtype=torch.float32),
+            aux={},
+        )
+        bd_hom = compute_v2_tower_losses(
+            syn_out, syn_batch, lw_hom, tower_kind=IndependentTowerKind.EVO_MSA, active_homolog_slots=tuple(range(n_hom))
+        )
+        bd_hom.total.backward()
+        assert h_in.grad is not None
+        torch.testing.assert_close(h_in.grad[0], h_in.grad[1], atol=1e-6, rtol=1e-6)
+
+        # 4. _compute_local_seq_candidates LRU cache returns immutable read-only arrays & hits cache
+        _compute_local_seq_candidates.cache_clear()
+        nbr1, val1 = _compute_local_seq_candidates(48, 32)
+        nbr2, val2 = _compute_local_seq_candidates(48, 32)
+        self.assertIs(nbr1, nbr2)
+        self.assertIs(val1, val2)
+        self.assertFalse(nbr1.flags.writeable)
+        self.assertFalse(val1.flags.writeable)
+        self.assertGreaterEqual(_compute_local_seq_candidates.cache_info().hits, 1)
+        with self.assertRaises(ValueError):
+            nbr1[0, 0] = 99
+
 
 if __name__ == "__main__":
     unittest.main()

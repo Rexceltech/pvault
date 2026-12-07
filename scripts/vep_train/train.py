@@ -612,7 +612,14 @@ def build_optimizer(
     for name, param in unwrap_model(model).named_parameters():
         if not param.requires_grad:
             continue
-        if param.ndim < 2 or name.endswith(".bias") or "ln" in name or "norm" in name or "emb" in name:
+        if (
+            param.ndim < 2
+            or name.endswith(".bias")
+            or name.endswith("pssm_blosum_logits")
+            or "ln" in name
+            or "norm" in name
+            or "emb" in name
+        ):
             no_decay_params.append(param)
         else:
             decay_params.append(param)

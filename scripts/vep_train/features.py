@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass
+import functools
 import hashlib
 import json
 import math
@@ -357,8 +358,12 @@ def _extract_in_crop_apcmi_topk(
     return dst_out, val_out, valid_out
 
 
+@functools.lru_cache(maxsize=2048)
 def _compute_local_seq_candidates(seq_len: int, max_k: int) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized nearest 1D sequence neighbors (`|i - j| = 1, 2, ...`, smaller index first)."""
+    """Vectorized nearest 1D sequence neighbors (`|i - j| = 1, 2, ...`, smaller index first).
+
+    Cached read-only arrays (`flags.writeable = False`) to avoid redundant O(L*K log K) sorts across epochs.
+    """
     # Offsets: [-1, +1, -2, +2, ...] up to radius = max_k
     max_offsets = min(max_k * 2, max(2 * (seq_len - 1), 2))
     radii = np.arange(1, max_offsets // 2 + 1, dtype=np.int32)
@@ -379,6 +384,8 @@ def _compute_local_seq_candidates(seq_len: int, max_k: int) -> tuple[np.ndarray,
         pad = max_k - nbr.shape[1]
         nbr = np.pad(nbr, ((0, 0), (0, pad)), constant_values=0)
         valid = np.pad(valid, ((0, 0), (0, pad)), constant_values=False)
+    nbr.flags.writeable = False
+    valid.flags.writeable = False
     return nbr, valid
 
 

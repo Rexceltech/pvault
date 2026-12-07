@@ -2589,7 +2589,7 @@ def compute_v2_tower_losses(
         else:
             weighted_wt = _zero_grad_scalar(h_i)
 
-        # 2. Multi-Homolog Potts Pseudolikelihood (`has_msa` proteins, `t_jet`-weighted)
+        # 2. Multi-Homolog Potts Pseudolikelihood (`has_msa` proteins, equal per-protein slot weight & `t_jet`-weighted)
         homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)
         homolog_valid = batch["homolog_valid"].to(device=device, dtype=torch.bool)
         hom_loss_sum = _zero_grad_scalar(h_i)
@@ -2600,19 +2600,28 @@ def compute_v2_tower_losses(
                 if active_homolog_slots is not None
                 else tuple(range(int(homolog_aa.shape[1])))
             )
-            for slot in slots:
-                row_ok = homolog_valid[:, slot] & has_msa
-                h_seq = homolog_aa[:, slot, :]
-                h_valid = res_mask & row_ok.unsqueeze(1) & (h_seq >= 0) & (h_seq < NUM_AA_CHANNELS)
-                safe_h = torch.where(h_valid, h_seq, torch.zeros_like(h_seq))
-                h_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, h_seq)
-                h_lp = F.log_softmax(h_cond, dim=-1)
-                h_nll = -torch.gather(h_lp, dim=-1, index=safe_h.unsqueeze(-1)).squeeze(-1)
-                hf = h_valid.to(torch.float32)
-                if site_weight is not None:
-                    hf = hf * site_weight
-                hom_loss_sum = hom_loss_sum + (h_nll * hf).sum()
-                hom_cnt_sum = hom_cnt_sum + hf.sum()
+            if slots:
+                if active_homolog_slots is None:
+                    n_valid_hom_slots = (homolog_valid & has_msa.unsqueeze(1)).to(torch.float32).sum(dim=1)
+                else:
+                    n_valid_hom_slots = torch.stack(
+                        [(homolog_valid[:, s] & has_msa).to(torch.float32) for s in slots],
+                        dim=1,
+                    ).sum(dim=1)
+                inv_hom_slots = (1.0 / n_valid_hom_slots.clamp_min(1.0)).unsqueeze(1)
+                for slot in slots:
+                    row_ok = homolog_valid[:, slot] & has_msa
+                    h_seq = homolog_aa[:, slot, :]
+                    h_valid = res_mask & row_ok.unsqueeze(1) & (h_seq >= 0) & (h_seq < NUM_AA_CHANNELS)
+                    safe_h = torch.where(h_valid, h_seq, torch.zeros_like(h_seq))
+                    h_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, h_seq)
+                    h_lp = F.log_softmax(h_cond, dim=-1)
+                    h_nll = -torch.gather(h_lp, dim=-1, index=safe_h.unsqueeze(-1)).squeeze(-1)
+                    hf = h_valid.to(torch.float32) * inv_hom_slots
+                    if site_weight is not None:
+                        hf = hf * site_weight
+                    hom_loss_sum = hom_loss_sum + (h_nll * hf).sum()
+                    hom_cnt_sum = hom_cnt_sum + hf.sum()
         potts_homolog_nll = hom_loss_sum / hom_cnt_sum.clamp_min(1.0)
 
         # 3. Clade-Balanced Deep-MSA KL Divergence (`has_msa`; strictly masked/superres on EvoTowerV2)
@@ -2867,6 +2876,16 @@ def compute_v2_tower_losses(
 # ---------------------------------------------------------------------------
 
 
+def extract_struct3d_c3d_weights_torch(
+    base_node_feat: Tensor,  # [B, N_max, 67] or [N_max, 67]
+    query_len: int,
+) -> Tensor:
+    """Extracts per-residue 3D confidence `c_3d` (`0` if `!coord_mask`, `pLDDT/100` for AFDB, `1.0` for Exp)."""
+    q_nf = base_node_feat[..., :query_len, :].to(torch.float32)
+    has_plddt = q_nf[..., 29] > 0.5
+    return torch.where(has_plddt, q_nf[..., 28].clamp(0.0, 1.0), q_nf[..., _S3D_OFF_COORD_MASK].clamp(0.0, 1.0))
+
+
 def compute_tower_rms_scale(
     h_i: Tensor,  # [B, L, 20] or [L, 20]
     J_ij: Tensor,  # [B, L, K, 20, 20] or [L, K, 20, 20]
@@ -2877,11 +2896,16 @@ def compute_tower_rms_scale(
     *,
     eps: float = 1.0e-6,
     min_scale: float = 1.0e-3,
+    site_weights: Tensor | None = None,  # [B, L] or [L] optional confidence weights (C3dGatedAdditive)
 ) -> Tensor:
     """Computes per-protein WT-free centered conditional-logit RMS scale `sigma` strictly in fp32.
 
-    `z_c[i, a] = z[i, a] - mean_a(z[i, a])`, `sigma = sqrt(mean_{res_mask, a}(z_c^2) + eps)`
-    clamped `>= min_scale`. Returns `[B]` fp32 tensor (or scalar `[]` when input is unbatched).
+    When `site_weights is None` (used by `GLOBAL` and `PER_RESIDUE_CONVEX`, bit-identical to v2.0):
+    `sigma = sqrt(mean_{res_mask, a}(z_c^2) + eps)` clamped `>= min_scale`.
+    When `site_weights` is provided (used by `C3D_GATED_ADDITIVE`) and `sum(w_i * res_mask_i) > 0`:
+    `sigma = sqrt((sum_i w_i * mean_a(z_c[i, a]^2)) / sum_i w_i + eps)` clamped `>= min_scale`
+    (falling back to uniform over `res_mask` if `sum_w <= 0`).
+    Returns `[B]` fp32 tensor (or scalar `[]` when input is unbatched).
     """
     unbatched = h_i.ndim == 2
     if unbatched:
@@ -2891,8 +2915,9 @@ def compute_tower_rms_scale(
         e_b = edge_mask.unsqueeze(0)
         w_b = wt_aa_idx.unsqueeze(0)
         r_b = res_mask.unsqueeze(0)
+        sw_b = site_weights.unsqueeze(0) if (site_weights is not None and site_weights.ndim == 1) else site_weights
     else:
-        h_b, j_b, n_b, e_b, w_b, r_b = h_i, J_ij, nbr_idx, edge_mask, wt_aa_idx, res_mask
+        h_b, j_b, n_b, e_b, w_b, r_b, sw_b = h_i, J_ij, nbr_idx, edge_mask, wt_aa_idx, res_mask, site_weights
 
     with torch.amp.autocast(device_type=h_b.device.type, enabled=False):
         cond = potts_conditional_logits(
@@ -2905,7 +2930,15 @@ def compute_tower_rms_scale(
         z_c = cond - cond.mean(dim=-1, keepdim=True)
         sq_site = (z_c * z_c).mean(dim=-1)  # [B, L]
         rf = r_b.to(device=h_b.device, dtype=torch.float32)
-        mean_sq = (sq_site * rf).sum(dim=-1) / rf.sum(dim=-1).clamp_min(1.0)
+        u_mean_sq = (sq_site * rf).sum(dim=-1) / rf.sum(dim=-1).clamp_min(1.0)
+        if sw_b is not None:
+            sw32 = sw_b.to(device=h_b.device, dtype=torch.float32)
+            sw_clean = torch.where(torch.isfinite(sw32), sw32, torch.zeros_like(sw32)).clamp_min(0.0) * rf
+            sw_sum = sw_clean.sum(dim=-1)
+            w_mean_sq = (sq_site * sw_clean).sum(dim=-1) / sw_sum.clamp_min(1.0e-12)
+            mean_sq = torch.where(sw_sum > 0.0, w_mean_sq, u_mean_sq)
+        else:
+            mean_sq = u_mean_sq
         sigma = torch.sqrt(mean_sq + float(eps)).clamp_min(float(min_scale))
         return sigma[0] if unbatched else sigma
 
@@ -3177,8 +3210,11 @@ def score_struct3d_v2_samples_with_rms(
     *,
     amp_mode: str = "none",
     max_tokens: int = 8_192,
+    fusion_mode: V2FusionMode | str = V2FusionMode.PER_RESIDUE_CONVEX,
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
     """Scores `Struct3dV2SampleRecord`s returning `({acc: (delta_e[L,20], aa_u8[L])}, {acc: sigma_3d})`."""
+    mode = fusion_mode if isinstance(fusion_mode, V2FusionMode) else V2FusionMode(str(fusion_mode))
+    use_conf_rms = mode is V2FusionMode.C3D_GATED_ADDITIVE
     ordered = sorted(samples, key=lambda s: s.query_len + s.partner_len)
     batches: list[list[Struct3dV2SampleRecord]] = []
     cur: list[Struct3dV2SampleRecord] = []
@@ -3220,8 +3256,19 @@ def score_struct3d_v2_samples_with_rms(
             de_batch = score_single_mutant_delta_e(
                 outputs.h_i, outputs.J_ij, nbr_q, q_edge_mask, batch["aa_u8"]
             ).cpu().numpy()
+            site_w = (
+                extract_struct3d_c3d_weights_torch(batch["base_node_feat"], int(outputs.h_i.shape[1]))
+                if use_conf_rms
+                else None
+            )
             sigmas = compute_tower_rms_scale(
-                outputs.h_i, outputs.J_ij, nbr_q, q_edge_mask, batch["aa_u8"], batch["res_mask"]
+                outputs.h_i,
+                outputs.J_ij,
+                nbr_q,
+                q_edge_mask,
+                batch["aa_u8"],
+                batch["res_mask"],
+                site_weights=site_w,
             ).cpu().tolist()
             for bi, s in enumerate(b_samples):
                 score_map[s.accession] = (de_batch[bi, : s.query_len].copy(), s.aa_u8.copy())
@@ -3240,8 +3287,11 @@ def score_evo_v2_samples_with_rms(
     *,
     amp_mode: str = "none",
     max_tokens: int = 8_192,
+    fusion_mode: V2FusionMode | str = V2FusionMode.PER_RESIDUE_CONVEX,
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
     """Scores `EvoV2SampleRecord`s returning `({acc: (delta_e[L,20], aa_u8[L])}, {acc: sigma_evo})`."""
+    mode = fusion_mode if isinstance(fusion_mode, V2FusionMode) else V2FusionMode(str(fusion_mode))
+    use_conf_rms = mode is V2FusionMode.C3D_GATED_ADDITIVE
     ordered = sorted(samples, key=lambda s: s.seq_len)
     batches: list[list[EvoV2SampleRecord]] = []
     cur: list[EvoV2SampleRecord] = []
@@ -3273,8 +3323,15 @@ def score_evo_v2_samples_with_rms(
             de_batch = score_single_mutant_delta_e(
                 outputs.h_i, outputs.J_ij, batch["nbr_idx"], batch["edge_mask"], batch["aa_u8"]
             ).cpu().numpy()
+            site_w = (batch["node_feat"][..., 71] > 0.5).to(torch.float32) if use_conf_rms else None
             sigmas = compute_tower_rms_scale(
-                outputs.h_i, outputs.J_ij, batch["nbr_idx"], batch["edge_mask"], batch["aa_u8"], batch["res_mask"]
+                outputs.h_i,
+                outputs.J_ij,
+                batch["nbr_idx"],
+                batch["edge_mask"],
+                batch["aa_u8"],
+                batch["res_mask"],
+                site_weights=site_w,
             ).cpu().tolist()
             for bi, s in enumerate(b_samples):
                 score_map[s.accession] = (de_batch[bi, : s.seq_len].copy(), s.aa_u8.copy())
