@@ -957,7 +957,12 @@ pub(super) fn append_low_poly_sphere(
         for lon in 0..lon_bands {
             let first = u32::try_from(start_vert + lat * stride + lon).unwrap_or(0);
             let second = first + u32::try_from(stride).unwrap_or(0);
-            indices.extend_from_slice(&[first, first + 1, second, second, first + 1, second + 1]);
+            if lat > 0 {
+                indices.extend_from_slice(&[first, first + 1, second]);
+            }
+            if lat + 1 < lat_bands {
+                indices.extend_from_slice(&[second, first + 1, second + 1]);
+            }
         }
     }
 }

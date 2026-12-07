@@ -603,3 +603,20 @@ fn degenerate_two_residue_and_collinear_segments_remain_finite_and_capped() {
     let mesh6 = build_ribbon_mesh(&RibbonMeshSpec::new(&seq6, &atoms6, &ss6));
     assert_all_triangles_finite_and_outward(&mesh6, "Direct Helix->Sheet transition");
 }
+
+#[test]
+fn all_four_representations_emit_outward_ccw_winding() {
+    let n = 10usize;
+    let seq = vec![Residue::A; n];
+    let ss = vec![SecondaryStructure::Helix; n];
+    let atoms = make_authentic_nerf_helix(n);
+    for mode in [
+        StructureRepMode::Cartoon,
+        StructureRepMode::Stick,
+        StructureRepMode::Sphere,
+        StructureRepMode::Surface,
+    ] {
+        let mesh = build_ribbon_mesh(&RibbonMeshSpec::new(&seq, &atoms, &ss).with_rep_mode(mode));
+        assert_all_triangles_finite_and_outward(&mesh, &format!("StructureRepMode::{mode:?}"));
+    }
+}

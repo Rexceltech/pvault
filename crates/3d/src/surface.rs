@@ -344,9 +344,11 @@ fn polygonize_marching_cubes(
 
                 let mut t = 0usize;
                 while t + 2 < 16 && tri_row[t] >= 0 {
+                    // Emit outward-CCW winding aligned with `-grad(density)` outward normals
+                    // (matching `Cartoon`, `Stick`, and `Sphere` so `gl_FrontFacing` is positive).
                     out_indices.push(edge_v_indices[tri_row[t].cast_unsigned() as usize]);
-                    out_indices.push(edge_v_indices[tri_row[t + 1].cast_unsigned() as usize]);
                     out_indices.push(edge_v_indices[tri_row[t + 2].cast_unsigned() as usize]);
+                    out_indices.push(edge_v_indices[tri_row[t + 1].cast_unsigned() as usize]);
                     t += 3;
                 }
             }
@@ -829,6 +831,27 @@ mod tests {
             assert!(
                 dot(v.normal, radial) > 0.0,
                 "Expected outward normal dot(n, v - center) > 0"
+            );
+        }
+
+        // Verify outward-CCW triangle winding aligns with outward vertex normals.
+        for &tri in indices.as_chunks::<3>().0 {
+            let v0 = verts[tri[0] as usize];
+            let v1 = verts[tri[1] as usize];
+            let v2 = verts[tri[2] as usize];
+            let geo =
+                crate::nerf::cross(sub(v1.position, v0.position), sub(v2.position, v0.position));
+            if dot(geo, geo) < 1e-12 {
+                continue;
+            }
+            let avg_n = [
+                v0.normal[0] + v1.normal[0] + v2.normal[0],
+                v0.normal[1] + v1.normal[1] + v2.normal[1],
+                v0.normal[2] + v1.normal[2] + v2.normal[2],
+            ];
+            assert!(
+                dot(geo, avg_n) > 0.0,
+                "Marching Cubes triangle must have outward-CCW winding aligned with vertex normals"
             );
         }
     }
