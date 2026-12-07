@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from .constants import (
     AuxPresenceFlags,
+    BLOSUM62_20X20_SCORES,
     CofactorPocketBits,
     INDEL_SS_CA_BRIDGE_VALID_BIT,
     INDEL_SS_CLASS_MAX,
@@ -51,6 +52,8 @@ from .constants import (
     NUM_PHYLO_SHELLS,
     NUM_PVTOPO_STATES,
     NUM_TIER_SCALAR_CHANNELS,
+    PVVEP02_DEFAULT_JS_SHRINK_K,
+    PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVEP_DEFAULT_LN_EPS,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
@@ -152,6 +155,8 @@ V2_LOSS_TERM_KEYS: tuple[str, ...] = (
     "indel_hmm_bce",
     "ins_aa_kl",
     "gauge_l2",
+    "h_gnn_l2",
+    "unmasked_wt_kl",
     "aux_interface",
     "aux_func_sites",
     "aux_dynamics",
@@ -407,6 +412,10 @@ class EvoTowerV2Config:
     pssm_skip_eps: float = 1.0e-3
     pssm_skip_max_scale: float = 2.0
     pssm_skip_hidden: int = 16
+    use_pssm_blosum: bool = False
+    pssm_blosum_k: float = PVVEP02_DEFAULT_PSSM_BLOSUM_K
+    use_js_shrink: bool = False
+    js_shrink_k: float = PVVEP02_DEFAULT_JS_SHRINK_K
     use_clade_skip: bool = False
     clade_skip_max_scale: float = 2.0
     clade_skip_hidden: int = 16
@@ -435,6 +444,12 @@ class EvoTowerV2Config:
             raise ValueError(f"pssm_skip_max_scale must be finite > 0, got {self.pssm_skip_max_scale}")
         if self.pssm_skip_hidden < 1:
             raise ValueError(f"pssm_skip_hidden must be >= 1, got {self.pssm_skip_hidden}")
+        if self.use_pssm_blosum and not self.use_pssm_skip:
+            raise ValueError("use_pssm_blosum=True requires use_pssm_skip=True")
+        if not math.isfinite(self.pssm_blosum_k) or self.pssm_blosum_k <= 0.0:
+            raise ValueError(f"pssm_blosum_k must be finite > 0, got {self.pssm_blosum_k}")
+        if not math.isfinite(self.js_shrink_k) or self.js_shrink_k <= 0.0:
+            raise ValueError(f"js_shrink_k must be finite > 0, got {self.js_shrink_k}")
         if not math.isfinite(self.clade_skip_max_scale) or self.clade_skip_max_scale <= 0.0:
             raise ValueError(f"clade_skip_max_scale must be finite > 0, got {self.clade_skip_max_scale}")
         if self.clade_skip_hidden < 1:
@@ -450,6 +465,10 @@ class EvoTowerV2Config:
         max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
         dropout: float = 0.1,
         use_pssm_skip: bool = False,
+        use_pssm_blosum: bool = False,
+        pssm_blosum_k: float = PVVEP02_DEFAULT_PSSM_BLOSUM_K,
+        use_js_shrink: bool = False,
+        js_shrink_k: float = PVVEP02_DEFAULT_JS_SHRINK_K,
         use_clade_skip: bool = False,
     ) -> EvoTowerV2Config:
         return cls(
@@ -463,6 +482,10 @@ class EvoTowerV2Config:
             max_rel_pos=max_rel_pos,
             dropout=dropout,
             use_pssm_skip=use_pssm_skip,
+            use_pssm_blosum=use_pssm_blosum,
+            pssm_blosum_k=pssm_blosum_k,
+            use_js_shrink=use_js_shrink,
+            js_shrink_k=js_shrink_k,
             use_clade_skip=use_clade_skip,
         )
 
@@ -507,6 +530,10 @@ class EvoTowerV2Config:
             "pssm_skip_eps": self.pssm_skip_eps,
             "pssm_skip_max_scale": self.pssm_skip_max_scale,
             "pssm_skip_hidden": self.pssm_skip_hidden,
+            "use_pssm_blosum": self.use_pssm_blosum,
+            "pssm_blosum_k": self.pssm_blosum_k,
+            "use_js_shrink": self.use_js_shrink,
+            "js_shrink_k": self.js_shrink_k,
             "use_clade_skip": self.use_clade_skip,
             "clade_skip_max_scale": self.clade_skip_max_scale,
             "clade_skip_hidden": self.clade_skip_hidden,
@@ -529,6 +556,10 @@ class EvoTowerV2Config:
             pssm_skip_eps=float(data.get("pssm_skip_eps", 1.0e-3)),
             pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", 2.0)),
             pssm_skip_hidden=int(data.get("pssm_skip_hidden", 16)),
+            use_pssm_blosum=bool(data.get("use_pssm_blosum", False)),
+            pssm_blosum_k=float(data.get("pssm_blosum_k", PVVEP02_DEFAULT_PSSM_BLOSUM_K)),
+            use_js_shrink=bool(data.get("use_js_shrink", False)),
+            js_shrink_k=float(data.get("js_shrink_k", PVVEP02_DEFAULT_JS_SHRINK_K)),
             use_clade_skip=bool(data.get("use_clade_skip", False)),
             clade_skip_max_scale=float(data.get("clade_skip_max_scale", 2.0)),
             clade_skip_hidden=int(data.get("clade_skip_hidden", 16)),
@@ -544,6 +575,9 @@ class TowerV2Outputs:
     indel_hmm_logits: Tensor  # [B, L_q, 4] fp32 [M->D, D->D, M->I, I->I]
     ins_aa_logits: Tensor  # [B, L_q, 20] fp32 insertion emission logits
     aux: dict[str, Tensor]  # train-only privileged aux predictions (empty for EvoTowerV2 / eval)
+    h_gnn: Tensor | None = None  # [B, L_q, 20] fp32 gauge-centered head_h(h_out) BEFORE skips (EvoTowerV2)
+    h_skip: Tensor | None = None  # [B, L_q, 20] fp32 gauge-centered pssm_skip + clade_skip (EvoTowerV2)
+    j_ij_unshrunk: Tensor | None = None  # [B, L_q, K_q, 20, 20] fp32 pre-shrink J_ij (EvoTowerV2)
 
 
 # ---------------------------------------------------------------------------
@@ -1032,8 +1066,28 @@ def compute_evo_v2_edge_features_torch(
         return torch.cat([rel_onehot, scalars], dim=-1)
 
 
+def _compute_active_tier_neff_torch(
+    node_feat: Tensor,  # [B, L, 119]
+    res_mask: Tensor,  # [B, L] bool
+) -> tuple[Tensor, Tensor]:
+    """Single source of truth for active-tier `N_eff` (`INV-V21-NEFF-PARITY`).
+
+    Derives per-column `neff_col = expm1(6.0 * clamp(nf[..., 66], 0.0, 2.0))` strictly masked by
+    `valid_col = res_mask & (nf[..., 71] > 0.5)` (`0.0` on absent/masked/padded columns), and
+    protein-level `neff_prot = max_i(neff_col[b, i])` (`0.0` on orphans).
+    """
+    with torch.amp.autocast(device_type=node_feat.device.type, enabled=False):
+        nf32 = node_feat.to(torch.float32)
+        valid_col = res_mask.to(torch.bool) & (nf32[..., 71] > 0.5)
+        zeros = torch.zeros_like(nf32[..., 66])
+        raw_log = torch.where(valid_col, nf32[..., 66], zeros).clamp(0.0, 2.0)
+        neff_col = torch.where(valid_col, torch.expm1(6.0 * raw_log), zeros)
+        neff_prot = neff_col.max(dim=1).values
+        return neff_col, neff_prot
+
+
 class EvoTowerV2(nn.Module):
-    """Pure-MSA independent Potts GNN (`pvvep02_evo`, `1,675,340` inference params at `d=128, 3L`).
+    """Pure-MSA independent Potts GNN (`pvvep02_evo`, `1,675,340` base inference params at `d=128, 3L`).
 
     Consumes ZERO 3D coordinates, ZERO 3D RBFs, ZERO `compute_geom_features_torch` calls,
     and has ZERO 3D auxiliary heads.
@@ -1074,6 +1128,13 @@ class EvoTowerV2(nn.Module):
             self.pssm_gate_fc1 = None
             self.pssm_gate_fc2 = None
 
+        if cfg.use_pssm_blosum:
+            # Depth-adaptive 20x20 BLOSUM62-initialized substitution kernel (+400 params, +1,600 B fp32).
+            blosum_init = torch.tensor(BLOSUM62_20X20_SCORES, dtype=torch.float32) * (math.log(2.0) / 2.0)
+            self.pssm_blosum_logits: nn.Parameter | None = nn.Parameter(blosum_init)
+        else:
+            self.pssm_blosum_logits = None
+
         if cfg.use_clade_skip:
             # Signed depth- & t_jet-gated GEMME-style E_comb clade-jump/depth skip (+146 params, +584 B fp32).
             # Uses node_feat[73:93] (evo_clade_jump) and [93:113] (evo_clade_depth); strictly 0 on masked cols.
@@ -1088,6 +1149,7 @@ class EvoTowerV2(nn.Module):
         self,
         node_feat: Tensor,  # [B, L, 119]
         res_mask: Tensor,  # [B, L] bool
+        neff_col: Tensor | None = None,  # [B, L] fp32 active-tier N_eff
     ) -> Tensor:
         """Computes fp32 depth- & t_jet-gated 3-shell zero-mean log-profile skip (0 on masked cols)."""
         assert self.pssm_shell_logits is not None
@@ -1120,7 +1182,17 @@ class EvoTowerV2(nn.Module):
                 p_bar / p_sum.clamp_min(1.0e-6),
                 torch.full_like(p_bar, 1.0 / float(NUM_AA_CHANNELS)),
             )
-            log_p = torch.log(p_norm + float(self.cfg.pssm_skip_eps))
+            if self.cfg.use_pssm_blosum:
+                assert self.pssm_blosum_logits is not None
+                if neff_col is None:
+                    neff_col, _ = _compute_active_tier_neff_torch(nf32, res_mask)
+                k_blosum = float(self.cfg.pssm_blosum_k)
+                lam = (k_blosum / (neff_col.to(torch.float32) + k_blosum)).unsqueeze(-1)
+                s_mat = F.softmax(self.pssm_blosum_logits.to(torch.float32), dim=-1)
+                p_smooth = (1.0 - lam) * p_norm + lam * torch.matmul(p_norm, s_mat)
+            else:
+                p_smooth = p_norm
+            log_p = torch.log(p_smooth + float(self.cfg.pssm_skip_eps))
             log_p_centered = log_p - log_p.mean(dim=-1, keepdim=True)
 
             # Gate inputs: [shell_log1p_neff(3), tier_log1p_neff(1), t_jet(1), gap_frac(1)]
@@ -1222,14 +1294,10 @@ class EvoTowerV2(nn.Module):
             is_local_seq=batch["is_local_seq"],
         )
 
-        h_raw = self.head_h(h_out)
-        if self.cfg.use_pssm_skip:
-            h_raw = h_raw.to(torch.float32) + self._compute_pssm_skip_logits(batch["node_feat"], res_mask)
-        if self.cfg.use_clade_skip:
-            h_raw = h_raw.to(torch.float32) + self._compute_clade_skip_logits(batch["node_feat"], res_mask)
+        h_gnn_raw = self.head_h(h_out)
         j_raw = self.head_j2(F.gelu(self.head_j1(e_out)))
-        h_i, j_ij = symmetrize_and_gauge_potts(
-            h_raw=h_raw,
+        h_gnn, j_ij_unshrunk = symmetrize_and_gauge_potts(
+            h_raw=h_gnn_raw,
             j_raw=j_raw,
             nbr_idx=nbr_idx,
             rev_edge_slot=rev_edge_slot,
@@ -1238,8 +1306,35 @@ class EvoTowerV2(nn.Module):
         )
 
         with torch.amp.autocast(device_type=h_out.device.type, enabled=False):
-            h32 = h_out.to(torch.float32)
             rm_f = res_mask.unsqueeze(-1).to(torch.float32)
+            neff_col: Tensor | None = None
+            neff_prot: Tensor | None = None
+            if self.cfg.use_pssm_blosum or self.cfg.use_js_shrink:
+                neff_col, neff_prot = _compute_active_tier_neff_torch(batch["node_feat"], res_mask)
+
+            h_skip_raw: Tensor | None = None
+            if self.cfg.use_pssm_skip:
+                h_skip_raw = self._compute_pssm_skip_logits(batch["node_feat"], res_mask, neff_col=neff_col)
+            if self.cfg.use_clade_skip:
+                clade_skip = self._compute_clade_skip_logits(batch["node_feat"], res_mask)
+                h_skip_raw = clade_skip if h_skip_raw is None else (h_skip_raw + clade_skip)
+
+            if h_skip_raw is not None:
+                h_skip = (h_skip_raw - h_skip_raw.mean(dim=-1, keepdim=True)) * rm_f
+                h_i = h_gnn + h_skip
+            else:
+                h_skip = torch.zeros_like(h_gnn)
+                h_i = h_gnn
+
+            if self.cfg.use_js_shrink:
+                assert neff_prot is not None
+                k_js = float(self.cfg.js_shrink_k)
+                s_j = (neff_prot / (neff_prot + k_js)).view(-1, 1, 1, 1, 1)
+                j_ij = s_j * j_ij_unshrunk
+            else:
+                j_ij = j_ij_unshrunk
+
+            h32 = h_out.to(torch.float32)
             indel_hmm_logits = self.head_indel_hmm(h32) * rm_f
             ins_aa_logits = self.head_ins_aa(h32) * rm_f
 
@@ -1249,6 +1344,9 @@ class EvoTowerV2(nn.Module):
             indel_hmm_logits=indel_hmm_logits,
             ins_aa_logits=ins_aa_logits,
             aux={},
+            h_gnn=h_gnn,
+            h_skip=h_skip,
+            j_ij_unshrunk=j_ij_unshrunk,
         )
 
 
@@ -2263,6 +2361,9 @@ class V2LossWeights:
     # When None, falls back to symmetric `w_gauge_l2`.
     w_h_l2: float | None = None
     w_j_l2: float | None = None
+    # v2.1 EvoTower residual-only L2 (applied strictly to h_gnn, skips unpenalized) & Arm B WT-context anchor
+    w_h_gnn_l2: float = 0.0
+    w_unmasked_wt_kl: float = 0.0
     tjet_loss_alpha: float = 1.0
     msa_supervision_policy: MsaSupervisionPolicy = MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY
     # 5 training-only privileged auxiliary heads (Struct3dTowerV2 only)
@@ -2364,6 +2465,8 @@ class V2LossBreakdown:
     indel_hmm_bce: Tensor
     ins_aa_kl: Tensor
     gauge_l2: Tensor
+    h_gnn_l2: Tensor
+    unmasked_wt_kl: Tensor
     aux_interface: Tensor
     aux_func_sites: Tensor
     aux_dynamics: Tensor
@@ -2380,6 +2483,8 @@ class V2LossBreakdown:
                 self.indel_hmm_bce.detach(),
                 self.ins_aa_kl.detach(),
                 self.gauge_l2.detach(),
+                self.h_gnn_l2.detach(),
+                self.unmasked_wt_kl.detach(),
                 self.aux_interface.detach(),
                 self.aux_func_sites.detach(),
                 self.aux_dynamics.detach(),
@@ -2575,7 +2680,7 @@ def compute_v2_tower_losses(
         else:
             ins_aa_kl = _zero_grad_scalar(ins_aa_logits)
 
-        # 6. Potts Gauge L2 (`h_i` over valid query residues + `J_ij` over reciprocal query edges)
+        # 6. Potts Gauge L2 (`h_i` over valid query residues + pre-shrink `J_ij` over reciprocal query edges)
         eff_w_h = weights.effective_w_h_l2
         eff_w_j = weights.effective_w_j_l2
         if eff_w_h > 0.0 or eff_w_j > 0.0:
@@ -2583,12 +2688,53 @@ def compute_v2_tower_losses(
             h_l2 = ((h_i * h_i) * rf.unsqueeze(-1)).sum() / (rf.sum() * float(NUM_AA_CHANNELS)).clamp_min(1.0)
             recip_mask = (rev_edge_slot >= 0) & edge_mask
             recip_cnt = recip_mask.to(torch.float32).sum()
-            j_l2 = (j_ij * j_ij).sum() / (recip_cnt * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)).clamp_min(1.0)
+            j_for_l2 = outputs.j_ij_unshrunk.to(torch.float32) if outputs.j_ij_unshrunk is not None else j_ij
+            j_l2 = (j_for_l2 * j_for_l2).sum() / (recip_cnt * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)).clamp_min(1.0)
             gauge_l2 = h_l2 + j_l2
-            weighted_gauge_l2 = eff_w_h * h_l2 + eff_w_j * j_l2
+            weighted_gauge_l2 = _zero_grad_scalar(h_i)
+            if eff_w_h > 0.0:
+                weighted_gauge_l2 = weighted_gauge_l2 + eff_w_h * h_l2
+            if eff_w_j > 0.0:
+                weighted_gauge_l2 = weighted_gauge_l2 + eff_w_j * j_l2
         else:
             gauge_l2 = _zero_grad_scalar(h_i)
             weighted_gauge_l2 = gauge_l2
+
+        # 6b. Residual-only `h_gnn` L2 (`EvoTowerV2.1`: leaves pssm_skip & clade_skip unpenalized!)
+        if weights.w_h_gnn_l2 > 0.0 and outputs.h_gnn is not None:
+            h_gnn32 = outputs.h_gnn.to(torch.float32)
+            rf_g = res_mask.to(torch.float32)
+            h_gnn_l2 = ((h_gnn32 * h_gnn32) * rf_g.unsqueeze(-1)).sum() / (
+                rf_g.sum() * float(NUM_AA_CHANNELS)
+            ).clamp_min(1.0)
+            weighted_h_gnn_l2 = weights.w_h_gnn_l2 * h_gnn_l2
+        else:
+            h_gnn_l2 = _zero_grad_scalar(h_i)
+            weighted_h_gnn_l2 = _zero_grad_scalar(h_i)
+
+        # 6c. Arm B Skip-Coherent WT-Background Anchor (`INV-V21-ANTI-COPY`, strictly unmasked FULL-tier)
+        if (
+            weights.w_unmasked_wt_kl > 0.0
+            and anti_copy_mask is not None
+            and outputs.h_gnn is not None
+            and outputs.h_skip is not None
+        ):
+            m_unmasked = res_mask & has_msa.unsqueeze(1) & has_msa_col & (~anti_copy_mask)
+            h_skip_det = outputs.h_skip.detach().to(torch.float32)
+            h_det_skip = outputs.h_gnn.to(torch.float32) + h_skip_det
+            cond_wt_det_skip = potts_conditional_logits(h_det_skip, j_ij, nbr_idx, edge_mask, aa_u8)
+            log_q_skip = F.log_softmax(h_skip_det, dim=-1)
+            q_skip = log_q_skip.exp()
+            log_p_cond = F.log_softmax(cond_wt_det_skip, dim=-1)
+            kl_wt_site = (q_skip * (log_q_skip - log_p_cond)).sum(dim=-1)
+            uf = m_unmasked.to(torch.float32)
+            if site_weight is not None:
+                uf = uf * site_weight
+            unmasked_wt_kl = (kl_wt_site * uf).sum() / uf.sum().clamp_min(1.0)
+            weighted_unmasked_wt_kl = weights.w_unmasked_wt_kl * unmasked_wt_kl
+        else:
+            unmasked_wt_kl = _zero_grad_scalar(h_i)
+            weighted_unmasked_wt_kl = _zero_grad_scalar(h_i)
 
         # 7. Five Training-Only Privileged Auxiliary Heads (Struct3dTowerV2 only)
         aux_interface = _zero_grad_scalar(h_i)
@@ -2690,6 +2836,8 @@ def compute_v2_tower_losses(
             + weights.w_indel_hmm * indel_hmm_bce
             + weights.w_ins_aa * ins_aa_kl
             + weighted_gauge_l2
+            + weighted_h_gnn_l2
+            + weighted_unmasked_wt_kl
             + weights.w_aux_interface * aux_interface
             + weights.w_aux_func_sites * aux_func_sites
             + weights.w_aux_dynamics * aux_dynamics
@@ -2704,6 +2852,8 @@ def compute_v2_tower_losses(
             indel_hmm_bce=indel_hmm_bce,
             ins_aa_kl=ins_aa_kl,
             gauge_l2=gauge_l2,
+            h_gnn_l2=h_gnn_l2,
+            unmasked_wt_kl=unmasked_wt_kl,
             aux_interface=aux_interface,
             aux_func_sites=aux_func_sites,
             aux_dynamics=aux_dynamics,
@@ -2765,6 +2915,7 @@ class V2FusionMode(str, Enum):
 
     GLOBAL = "global"
     PER_RESIDUE_CONVEX = "per_residue_convex"
+    C3D_GATED_ADDITIVE = "c3d_gated_additive"
 
 
 def compute_v2_neff_gate(
@@ -2839,6 +2990,54 @@ def compute_v2_per_residue_fusion_weights(
     return alpha_3d, beta_evo
 
 
+def compute_v2_c3d_gated_additive_fusion_weights(
+    coord_mask: np.ndarray,
+    coord_qual_f16: np.ndarray | None,
+    modality: int,
+    n_eff_full: float,
+    has_msa: bool,
+    *,
+    fusion_weight: float = V2_DEFAULT_FUSION_WEIGHT,
+    neff_ramp_k: float = V2_DEFAULT_NEFF_RAMP_K,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes `PM-08` protein-normalized `c_3d`-gated additive weights `(alpha_3d [L], beta_evo [L])` in `fp32`.
+
+    - Local 3D confidence `c_3d[i]`:
+      - `0.0` whenever `coord_mask[i] == 0`.
+      - `clip(pLDDT[i] / 100.0, 0.0, 1.0)` when `modality == StructureModality.ALPHAFOLD`.
+      - `1.0` for experimental structures (`coord_qual_f16` stores B-factors, NEVER pLDDT).
+    - Protein-level depth gate `g_p = n_eff_full / (n_eff_full + neff_ramp_k)`:
+      - Exact orphan fallback `(1.0, 0.0)` when `!has_msa`, `n_eff_full <= 0`, non-finite, or `w <= 0`.
+    - Normalization (`INV-V21-FUSION-UNIFORMITY`):
+      - `denom = 1.0 + w * g_p`
+      - `alpha_3d[i] = c_3d[i] / denom`
+      - `beta_evo[i] = (w * g_p) / denom` (strictly uniform across all residues; `alpha_3d[i] + beta_evo[i] <= 1.0`).
+    """
+    cm = (np.asarray(coord_mask, dtype=np.float32) > 0.5).astype(np.float32)
+    seq_len = int(cm.shape[0])
+    if int(modality) == int(StructureModality.ALPHAFOLD) and coord_qual_f16 is not None:
+        q = np.nan_to_num(
+            np.asarray(coord_qual_f16, dtype=np.float32),
+            nan=0.0,
+            posinf=100.0,
+            neginf=0.0,
+        )
+        c_3d = cm * np.clip(q / 100.0, 0.0, 1.0)
+    else:
+        c_3d = cm
+
+    w = float(fusion_weight)
+    g_p = compute_v2_neff_gate(n_eff_full, has_msa, neff_ramp_k=neff_ramp_k)
+    if g_p == 0.0 or (not math.isfinite(w)) or w <= 0.0:
+        return np.ones(seq_len, dtype=np.float32), np.zeros(seq_len, dtype=np.float32)
+
+    w_eff = w * g_p
+    denom = np.float32(1.0 + w_eff)
+    alpha_3d = (c_3d / denom).astype(np.float32)
+    beta_evo = np.full(seq_len, np.float32(w_eff / float(denom)), dtype=np.float32)
+    return alpha_3d, beta_evo
+
+
 def score_independent_v2_late_fusion(
     delta_e_3d: Any,
     sigma_3d: float | Tensor,
@@ -2874,7 +3073,7 @@ def score_independent_v2_late_fusion(
         return norm_3d
     sevo = max(float(sigma_evo.item() if isinstance(sigma_evo, Tensor) else sigma_evo), float(min_scale))
     norm_evo = delta_e_evo / sevo
-    if mode is V2FusionMode.PER_RESIDUE_CONVEX:
+    if mode in (V2FusionMode.PER_RESIDUE_CONVEX, V2FusionMode.C3D_GATED_ADDITIVE):
         if alpha_3d is not None and beta_evo is not None:
             a3 = np.asarray(alpha_3d, dtype=np.float32)[:, None]
             be = np.asarray(beta_evo, dtype=np.float32)[:, None]

@@ -63,6 +63,8 @@ from .constants import (
     NUM_AA_CHANNELS,
     NUM_CV_FOLDS,
     NUM_INDEL_HMM_CHANNELS,
+    PVVEP02_DEFAULT_JS_SHRINK_K,
+    PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVSHD_V2_VERSION,
     ResidueAuxBits,
 )
@@ -1168,6 +1170,13 @@ def validate_v2_resume_compat(
             raise ValueError(
                 f"--resume model_config mismatch on {key}: checkpoint has {saved_m.get(key)}, current has {cur_m[key]}"
             )
+    if train_cfg.tower_kind is IndependentTowerKind.EVO_MSA:
+        for bkey in ("use_pssm_skip", "use_clade_skip", "use_pssm_blosum", "use_js_shrink"):
+            if bool(saved_m.get(bkey, False)) != bool(cur_m.get(bkey, False)):
+                raise ValueError(
+                    f"--resume model_config mismatch on {bkey}: "
+                    f"checkpoint has {saved_m.get(bkey, False)}, current has {cur_m.get(bkey, False)}"
+                )
 
     saved_t = ckpt.get("train_config", {})
     if int(saved_t.get("val_fold", -1)) != train_cfg.val_fold:
@@ -1985,6 +1994,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Enable depth- & t_jet-gated 3-shell E_indep log-profile skip into EvoTowerV2 h_raw",
     )
     parser.add_argument(
+        "--evo-pssm-blosum",
+        action="store_true",
+        help="Enable depth-adaptive BLOSUM62-initialized 20x20 substitution kernel inside EvoTowerV2 pssm_skip",
+    )
+    parser.add_argument(
+        "--evo-pssm-blosum-k",
+        type=float,
+        default=PVVEP02_DEFAULT_PSSM_BLOSUM_K,
+        help=f"N_eff half-weight scale for BLOSUM62 smoothing in pssm_skip (default: {PVVEP02_DEFAULT_PSSM_BLOSUM_K})",
+    )
+    parser.add_argument(
+        "--evo-js-shrink",
+        action="store_true",
+        help="Enable active-tier N_eff James-Stein shrinkage s_j = N_eff / (N_eff + k_j) on EvoTowerV2 J_ij",
+    )
+    parser.add_argument(
+        "--evo-js-shrink-k",
+        type=float,
+        default=PVVEP02_DEFAULT_JS_SHRINK_K,
+        help=f"N_eff shrinkage scale k_j for EvoTowerV2 James-Stein J_ij (default: {PVVEP02_DEFAULT_JS_SHRINK_K})",
+    )
+    parser.add_argument(
         "--evo-clade-skip",
         action="store_true",
         help="Enable signed depth- & t_jet-gated E_comb clade-jump/depth skip into EvoTowerV2 h_raw",
@@ -2027,6 +2058,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--w-gauge-l2", type=float, default=None)
     parser.add_argument("--w-h-l2", type=float, default=None)
     parser.add_argument("--w-j-l2", type=float, default=None)
+    parser.add_argument("--w-h-gnn-l2", type=float, default=None)
+    parser.add_argument("--w-unmasked-wt-kl", type=float, default=None)
     parser.add_argument("--tjet-loss-alpha", type=float, default=None)
     parser.add_argument("--disable-all-aux", action="store_true")
     return parser
@@ -2061,6 +2094,10 @@ def _cli() -> None:
             k_neighbors=args.k_neighbors,
             dropout=args.dropout,
             use_pssm_skip=bool(args.evo_pssm_skip),
+            use_pssm_blosum=bool(args.evo_pssm_blosum),
+            pssm_blosum_k=float(args.evo_pssm_blosum_k),
+            use_js_shrink=bool(args.evo_js_shrink),
+            js_shrink_k=float(args.evo_js_shrink_k),
             use_clade_skip=bool(args.evo_clade_skip),
         )
 
@@ -2077,6 +2114,8 @@ def _cli() -> None:
         w_gauge_l2=base_lw.w_gauge_l2 if args.w_gauge_l2 is None else args.w_gauge_l2,
         w_h_l2=base_lw.w_h_l2 if args.w_h_l2 is None else args.w_h_l2,
         w_j_l2=base_lw.w_j_l2 if args.w_j_l2 is None else args.w_j_l2,
+        w_h_gnn_l2=base_lw.w_h_gnn_l2 if args.w_h_gnn_l2 is None else args.w_h_gnn_l2,
+        w_unmasked_wt_kl=base_lw.w_unmasked_wt_kl if args.w_unmasked_wt_kl is None else args.w_unmasked_wt_kl,
         tjet_loss_alpha=base_lw.tjet_loss_alpha if args.tjet_loss_alpha is None else args.tjet_loss_alpha,
         msa_supervision_policy=base_lw.msa_supervision_policy,
         w_aux_interface=0.0 if args.disable_all_aux else base_lw.w_aux_interface,

@@ -15,9 +15,12 @@ from vep_train.constants import (
     ModalityRegime,
     PVVEP02_ALIGN,
     PVVEP02_FLAG_EVO_USE_CLADE_SKIP,
+    PVVEP02_FLAG_EVO_USE_JS_SHRINK,
+    PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM,
     PVVEP02_FLAG_EVO_USE_PSSM_SKIP,
     PVVEP02_FLAG_HAS_EVO,
     PVVEP02_FLAG_HAS_STRUCT3D,
+    PVVEP02_FUSION_C3D_GATED_ADDITIVE,
     PVVEP02_FUSION_GLOBAL,
     PVVEP02_FUSION_PER_RESIDUE_CONVEX,
     PVVEP02_HEADER_BYTES,
@@ -201,7 +204,8 @@ class TestPvvep02HeaderLayoutNoTorch(unittest.TestCase):
         self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s"), 104)  # Struct3dTowerV2 block [104..184)
         self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f"), 184)  # EvoTowerV2 block [184..252)
         self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f"), 252)  # Fusion block [252..280)
-        self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f"), 280)  # reserved [280..512)
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f"), 280)  # v2.1 ext [280..288)
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f2f"), 288)  # reserved [288..512)
 
         # Subprocess import check ensuring `vep_train.export_pvvep` does NOT import torch at top level
         scripts_dir = str(Path(__file__).resolve().parents[2])
@@ -268,6 +272,10 @@ class TestPvvep02ExportAndParityTorch(unittest.TestCase):
         num_layers: int = 2,
         k_neighbors: int = 16,
         use_pssm_skip: bool = True,
+        use_pssm_blosum: bool = False,
+        pssm_blosum_k: float = 16.0,
+        use_js_shrink: bool = False,
+        js_shrink_k: float = 64.0,
         use_clade_skip: bool = True,
         wrap_orig_mod: bool = False,
     ) -> dict:
@@ -279,6 +287,10 @@ class TestPvvep02ExportAndParityTorch(unittest.TestCase):
             num_layers=num_layers,
             k_neighbors=k_neighbors,
             use_pssm_skip=use_pssm_skip,
+            use_pssm_blosum=use_pssm_blosum,
+            pssm_blosum_k=pssm_blosum_k,
+            use_js_shrink=use_js_shrink,
+            js_shrink_k=js_shrink_k,
             use_clade_skip=use_clade_skip,
         )
         model = EvoTowerV2(cfg)
@@ -533,10 +545,10 @@ class TestPvvep02ExportAndParityTorch(unittest.TestCase):
                 MmapPvvep02Model(p_bad)
             self.assertIn("reserved", str(ctx.exception))
 
-            # 6e. Unknown flag bit (bit 4) with valid header CRC -> flag rejection
+            # 6e. Unknown flag bit (bit 6) with valid header CRC -> flag rejection
             b_flg = bytearray(orig_bytes)
             old_flags = struct.unpack_from("<I", b_flg, 12)[0]
-            struct.pack_into("<I", b_flg, 12, old_flags | (1 << 4))
+            struct.pack_into("<I", b_flg, 12, old_flags | (1 << 6))
             new_hdr_crc = crc32c(memoryview(b_flg)[72:PVVEP02_HEADER_BYTES], init=crc32c(memoryview(b_flg)[0:68]))
             struct.pack_into("<I", b_flg, 68, new_hdr_crc)
             p_bad.write_bytes(b_flg)
@@ -560,6 +572,163 @@ class TestPvvep02ExportAndParityTorch(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 MmapPvvep02Model(p_bad)
             self.assertIn("tail padding", str(ctx.exception))
+
+    def test_pvvep02_v21_blosum_js_shrink_c3d_additive_parity_and_v20_compat(self) -> None:
+        """Tests PVVEP02 v2.1 flags (0x10/0x20), fusion_mode=2, <1e-4 parity, fail-closed header checks, and v2.0 compat."""
+        import os
+        import struct
+
+        from vep_train.export_pvvep import (
+            _build_synthetic_pvvep02_evo_sample,
+            _build_synthetic_pvvep02_struct3d_sample,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s3d_1 = root / "s3d_1.pt"
+            evo_v20 = root / "evo_v20.pt"
+            evo_v21 = root / "evo_v21.pt"
+
+            s3d_cfg = self._save_mock_s3d_checkpoint(s3d_1, seed=101, wrap_orig_mod=True)
+            evo_v20_cfg = self._save_mock_evo_checkpoint(
+                evo_v20, seed=202, use_pssm_skip=True, use_clade_skip=True, wrap_orig_mod=False
+            )
+            evo_v21_cfg = self._save_mock_evo_checkpoint(
+                evo_v21,
+                seed=202,
+                use_pssm_skip=True,
+                use_pssm_blosum=True,
+                pssm_blosum_k=16.0,
+                use_js_shrink=True,
+                js_shrink_k=64.0,
+                use_clade_skip=True,
+                wrap_orig_mod=True,
+            )
+
+            s3d_sample = _build_synthetic_pvvep02_struct3d_sample(s3d_cfg)
+            evo_sample = _build_synthetic_pvvep02_evo_sample(evo_v21_cfg)
+            # Also craft an orphan Evo sample (has_msa_col=0 everywhere -> neff_prot=0 -> J_ij==0)
+            orphan_nf = evo_sample.node_feat.copy()
+            orphan_nf[:, :113] = 0.0
+            evo_orphan = replace(evo_sample, accession="synthetic_orphan_evo", has_msa=False, n_eff_full=0.0, node_feat=orphan_nf)
+
+            out_v20 = root / "v20_model.pvvep"
+            out_v21 = root / "v21_model.pvvep"
+
+            meta_v20 = export_pvvep02_binary(
+                struct3d_checkpoints=[s3d_1],
+                evo_checkpoints=[evo_v20],
+                out_path=out_v20,
+                fusion_mode="per_residue_convex",
+                verify_struct3d_samples=[s3d_sample],
+                verify_evo_samples=[evo_sample],
+                parity_tol=1.0e-4,
+            )
+            meta_v21 = export_pvvep02_binary(
+                struct3d_checkpoints=[s3d_1],
+                evo_checkpoints=[evo_v21],
+                out_path=out_v21,
+                fusion_mode="c3d_gated_additive",
+                fusion_weight=2.0,
+                neff_ramp_k=8.0,
+                verify_struct3d_samples=[s3d_sample],
+                verify_evo_samples=[evo_sample, evo_orphan],
+                parity_tol=1.0e-4,
+            )
+
+            # Exact v2.1 header metadata, flags (0x3F), fusion_mode (2), and +1,600 B stride delta
+            self.assertEqual(
+                meta_v21["flags"],
+                PVVEP02_FLAG_HAS_STRUCT3D
+                | PVVEP02_FLAG_HAS_EVO
+                | PVVEP02_FLAG_EVO_USE_PSSM_SKIP
+                | PVVEP02_FLAG_EVO_USE_CLADE_SKIP
+                | PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM
+                | PVVEP02_FLAG_EVO_USE_JS_SHRINK,
+            )
+            self.assertEqual(meta_v21["flags"], 0x3F)
+            self.assertEqual(meta_v21["fusion"]["fusion_mode"], PVVEP02_FUSION_C3D_GATED_ADDITIVE)
+            self.assertEqual(meta_v21["fusion"]["fusion_mode_name"], "c3d_gated_additive")
+            self.assertAlmostEqual(meta_v21["evo"]["pssm_blosum_k"], 16.0, places=6)
+            self.assertAlmostEqual(meta_v21["evo"]["js_shrink_k"], 64.0, places=6)
+            self.assertEqual(
+                meta_v21["evo_member_stride_bytes"] - meta_v20["evo_member_stride_bytes"],
+                1600,
+            )
+            self.assertTrue(meta_v21["parity"]["passed"])
+            self.assertLess(meta_v21["parity"]["overall_max_abs_diff"], 1.0e-4)
+
+            # Verify v2.0 binary has exact zero bytes in [280..288) and reads back cleanly
+            v20_raw = out_v20.read_bytes()
+            self.assertEqual(v20_raw[280:288], b"\x00" * 8)
+            with MmapPvvep02Model(out_v20) as mm20:
+                self.assertEqual(mm20.header.flags, 0x0F)
+                self.assertFalse(mm20.header.evo_use_pssm_blosum)
+                self.assertFalse(mm20.header.evo_use_js_shrink)
+                self.assertEqual(mm20.header.evo_pssm_blosum_k, 0.0)
+                self.assertEqual(mm20.header.evo_js_shrink_k, 0.0)
+                self.assertNotIn("pssm_blosum_logits", mm20.evo_members[0].tensors)
+
+            # Verify v2.1 tensor placement right after pssm_gate_fc2.bias, 64B alignment, and orphan J_eff == 0
+            with MmapPvvep02Model(out_v21) as mm21:
+                self.assertTrue(mm21.header.evo_use_pssm_blosum)
+                self.assertTrue(mm21.header.evo_use_js_shrink)
+                evo_t = mm21.evo_members[0].tensors
+                evo_o = mm21.evo_members[0].tensor_offsets
+                self.assertIn("pssm_blosum_logits", evo_t)
+                self.assertEqual(evo_t["pssm_blosum_logits"].shape, (20, 20))
+                self.assertFalse(evo_t["pssm_blosum_logits"].flags.owndata)
+                self.assertEqual(evo_o["pssm_blosum_logits"] % PVVEP02_ALIGN, 0)
+                self.assertGreater(evo_o["pssm_blosum_logits"], evo_o["pssm_gate_fc2.bias"])
+                self.assertLess(evo_o["pssm_blosum_logits"], evo_o["clade_gate_fc1.weight"])
+                _, j_orp, _, _ = numpy_infer_pvvep02_evo(mm21, evo_orphan)
+                self.assertEqual(float(np.max(np.abs(j_orp))), 0.0)
+
+            # Fail-closed header checks on illegal v2.1 flag/k combinations
+            v21_raw = out_v21.read_bytes()
+            p_bad = root / "bad_v21.pvvep"
+
+            def _write_mutated_hdr(src: bytes, mutator) -> None:
+                buf = bytearray(src)
+                mutator(buf)
+                hdr_crc = crc32c(memoryview(buf)[72:PVVEP02_HEADER_BYTES], init=crc32c(memoryview(buf)[0:68]))
+                struct.pack_into("<I", buf, 68, hdr_crc)
+                p_bad.write_bytes(buf)
+
+            # (a) FLAG_EVO_USE_PSSM_BLOSUM without FLAG_EVO_USE_PSSM_SKIP
+            _write_mutated_hdr(v21_raw, lambda b: struct.pack_into("<I", b, 12, 0x3F & ~PVVEP02_FLAG_EVO_USE_PSSM_SKIP))
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # (b) FLAG_EVO_USE_PSSM_BLOSUM set with evo_pssm_blosum_k == 0.0
+            _write_mutated_hdr(v21_raw, lambda b: struct.pack_into("<f", b, 280, 0.0))
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # (c) FLAG_EVO_USE_JS_SHRINK set with evo_js_shrink_k == -1.0
+            _write_mutated_hdr(v21_raw, lambda b: struct.pack_into("<f", b, 284, -1.0))
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # (d) Non-zero evo_pssm_blosum_k on v2.0 binary where FLAG_EVO_USE_PSSM_BLOSUM is unset
+            _write_mutated_hdr(v20_raw, lambda b: struct.pack_into("<f", b, 280, 16.0))
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # (e) Non-zero evo_js_shrink_k on v2.0 binary where FLAG_EVO_USE_JS_SHRINK is unset
+            _write_mutated_hdr(v20_raw, lambda b: struct.pack_into("<f", b, 284, 64.0))
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # Optional external v2.0 binary compatibility check when env var provided
+            compat_env = os.environ.get("PVVEP02_V20_COMPAT_BINARY")
+            if compat_env and Path(compat_env).is_file():
+                with MmapPvvep02Model(compat_env) as mm_ext:
+                    self.assertEqual(mm_ext.header.version, PVVEP02_VERSION)
+                    self.assertFalse(mm_ext.header.evo_use_pssm_blosum)
+                    self.assertFalse(mm_ext.header.evo_use_js_shrink)
+                    self.assertEqual(mm_ext.header.evo_pssm_blosum_k, 0.0)
+                    self.assertEqual(mm_ext.header.evo_js_shrink_k, 0.0)
 
 
 if __name__ == "__main__":

@@ -162,8 +162,10 @@ class TestZeroTorchAndSyntaxInvariants(unittest.TestCase):
     def test_python_310_ast_compatibility(self) -> None:
         pkg_dir = Path(__file__).resolve().parents[1]
         for path in (
+            pkg_dir / "constants.py",
             pkg_dir / "model_v2.py",
             pkg_dir / "train_v2.py",
+            pkg_dir / "export_pvvep.py",
             pkg_dir / "eval_disjoint_dev.py",
             Path(__file__).resolve(),
         ):
@@ -1368,6 +1370,454 @@ class TestV2IndependentDualTowers(unittest.TestCase):
                 self.assertIsNotNone(param.grad, f"Missing grad for {p_name}")
                 self.assertTrue(torch.isfinite(param.grad).all().item())
                 self.assertGreater(float(param.grad.abs().max().item()), 0.0, f"Zero grad for {p_name}")
+
+    def test_v21_blosum62_init_parity_and_depth_adaptive_pssm_smoothing(self) -> None:
+        import math
+        import re
+        import torch
+
+        from vep_train.constants import BLOSUM62_20X20_SCORES
+        from vep_train.model_v2 import (
+            EVO_V2_NODE_IN_DIM,
+            EvoTowerV2,
+            EvoTowerV2Config,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+            count_v2_parameters,
+        )
+
+        # 1. Fail-closed config checks
+        with self.assertRaises(ValueError):
+            EvoTowerV2Config(use_pssm_skip=False, use_pssm_blosum=True)
+        with self.assertRaises(ValueError):
+            EvoTowerV2Config(use_pssm_skip=True, use_pssm_blosum=True, pssm_blosum_k=0.0)
+        with self.assertRaises(ValueError):
+            EvoTowerV2Config(use_pssm_skip=True, use_pssm_blosum=True, pssm_blosum_k=-4.0)
+        with self.assertRaises(ValueError):
+            EvoTowerV2Config(use_pssm_skip=True, use_pssm_blosum=True, pssm_blosum_k=float("nan"))
+        with self.assertRaises(ValueError):
+            EvoTowerV2Config(use_js_shrink=True, js_shrink_k=0.0)
+        with self.assertRaises(ValueError):
+            EvoTowerV2Config(use_js_shrink=True, js_shrink_k=float("inf"))
+
+        # Backward-compatible config deserialization
+        legacy_dict = EvoTowerV2Config(use_pssm_skip=True, use_clade_skip=True).to_dict()
+        for k in ("use_pssm_blosum", "pssm_blosum_k", "use_js_shrink", "js_shrink_k"):
+            legacy_dict.pop(k, None)
+        restored = EvoTowerV2Config.from_dict(legacy_dict)
+        self.assertFalse(restored.use_pssm_blosum)
+        self.assertAlmostEqual(restored.pssm_blosum_k, 16.0)
+        self.assertFalse(restored.use_js_shrink)
+        self.assertAlmostEqual(restored.js_shrink_k, 64.0)
+
+        # 2. Exact +400 param delta & <= 16.0 MiB combined L3 cache budget
+        v20_cnt = count_v2_parameters(EvoTowerV2(EvoTowerV2Config(use_pssm_skip=True, use_clade_skip=True)))
+        v21_model = EvoTowerV2(
+            EvoTowerV2Config(use_pssm_skip=True, use_clade_skip=True, use_pssm_blosum=True, use_js_shrink=True)
+        )
+        v21_cnt = count_v2_parameters(v21_model)
+        self.assertEqual(v21_cnt["inference_params"] - v20_cnt["inference_params"], 400)
+        s3d_cnt = count_v2_parameters(Struct3dTowerV2(Struct3dTowerV2Config()))
+        self.assertLessEqual(s3d_cnt["inference_mib_fp32"] + v21_cnt["inference_mib_fp32"], 16.0)
+
+        # 3. Exact BLOSUM62_20X20_SCORES parity with pvault/crates/core/src/blosum.rs
+        blosum_rs = Path(__file__).resolve().parents[3] / "crates" / "core" / "src" / "blosum.rs"
+        if blosum_rs.is_file():
+            src = blosum_rs.read_text(encoding="utf-8")
+            m = re.search(r"pub const BLOSUM62_SCORES:\s*\[\[i8;\s*26\];\s*26\]\s*=\s*\[(.*?)\];", src, re.S)
+            self.assertIsNotNone(m, "Failed to parse BLOSUM62_SCORES from blosum.rs")
+            assert m is not None
+            rows_raw = re.findall(r"\[([^\[\]]+)\]", m.group(1))
+            self.assertEqual(len(rows_raw), 26)
+            for r_idx in range(20):
+                vals = [int(x.strip()) for x in rows_raw[r_idx].split(",") if x.strip()]
+                self.assertEqual(tuple(vals[:20]), BLOSUM62_20X20_SCORES[r_idx], f"BLOSUM62 row {r_idx} mismatch")
+
+        # Exact init logits == (ln(2) / 2) * BLOSUM62[a, b]
+        assert v21_model.pssm_blosum_logits is not None
+        expected_logits = torch.tensor(BLOSUM62_20X20_SCORES, dtype=torch.float32) * (math.log(2.0) / 2.0)
+        torch.testing.assert_close(v21_model.pssm_blosum_logits.detach(), expected_logits, atol=1e-6, rtol=0.0)
+
+        # 4. Low-N_eff vs high-N_eff BLOSUM62 smoothing behavior (W -> Y conservative vs W -> D radical)
+        cfg_b = EvoTowerV2Config.for_hidden_dim(
+            16, num_layers=1, k_neighbors=8, use_pssm_skip=True, use_pssm_blosum=True, pssm_blosum_k=16.0
+        )
+        cfg_no_b = EvoTowerV2Config.for_hidden_dim(
+            16, num_layers=1, k_neighbors=8, use_pssm_skip=True, use_pssm_blosum=False
+        )
+        m_b = EvoTowerV2(cfg_b)
+        m_no_b = EvoTowerV2(cfg_no_b)
+        with torch.no_grad():
+            assert m_b.pssm_gate_fc1 is not None and m_b.pssm_gate_fc2 is not None
+            assert m_no_b.pssm_gate_fc1 is not None and m_no_b.pssm_gate_fc2 is not None
+            m_b.pssm_gate_fc1.weight.zero_()
+            m_b.pssm_gate_fc1.bias.zero_()
+            m_b.pssm_gate_fc2.weight.zero_()
+            m_b.pssm_gate_fc2.bias.zero_()  # gate == 2.0 * sigmoid(0) == 1.0 identically
+            m_no_b.pssm_gate_fc1.weight.zero_()
+            m_no_b.pssm_gate_fc1.bias.zero_()
+            m_no_b.pssm_gate_fc2.weight.zero_()
+            m_no_b.pssm_gate_fc2.bias.zero_()
+
+        nf = torch.zeros((1, 3, EVO_V2_NODE_IN_DIM), dtype=torch.float32)
+        res_mask = torch.tensor([[True, True, True]], dtype=torch.bool)
+        # Site 0: pure W (index 18) at very shallow N_eff = 1.0
+        nf[0, 0, 18] = 1.0
+        nf[0, 0, 60] = 1.0
+        nf[0, 0, 66] = math.log1p(1.0) / 6.0
+        nf[0, 0, 71] = 1.0
+        # Site 1: pure W (index 18) at very deep N_eff = expm1(12) ~= 162,754
+        nf[0, 1, 18] = 1.0
+        nf[0, 1, 60] = 1.0
+        nf[0, 1, 66] = 2.0
+        nf[0, 1, 71] = 1.0
+        # Site 2: masked column (has_msa_col == 0)
+        nf[0, 2, 18] = 1.0
+        nf[0, 2, 60] = 1.0
+        nf[0, 2, 66] = 1.0
+        nf[0, 2, 71] = 0.0
+
+        with torch.no_grad():
+            out_b = m_b._compute_pssm_skip_logits(nf, res_mask)
+            out_no_b = m_no_b._compute_pssm_skip_logits(nf, res_mask)
+        # Masked column is strictly 0.0
+        self.assertEqual(float(out_b[0, 2].abs().max().item()), 0.0)
+        # Shallow N_eff = 1: BLOSUM62 strictly ranks W (18) > Y (19, conservative) > D (2, radical)
+        self.assertGreater(float(out_b[0, 0, 18]), float(out_b[0, 0, 19]))
+        self.assertGreater(float(out_b[0, 0, 19]), float(out_b[0, 0, 2]) + 0.5)
+        # Without BLOSUM62, unseen Y and D receive identical flat pseudocount penalty!
+        self.assertAlmostEqual(float(out_no_b[0, 0, 19]), float(out_no_b[0, 0, 2]), places=6)
+        # Deep N_eff ~= 162k: lam ~= 1e-4, so BLOSUM-smoothed logits closely converge to raw profile
+        self.assertLess(float((out_b[0, 1] - out_no_b[0, 1]).abs().max().item()), 0.15)
+        # Zero-mean on active sites
+        self.assertLess(float(out_b[0, :2].mean(dim=-1).abs().max().item()), 1e-5)
+
+    def test_v21_js_shrink_residual_l2_and_armB_wt_kl_invariants(self) -> None:
+        import math
+        import torch
+
+        from vep_train.dataset import PvvshdCorpus
+        from vep_train.features import ModalityDropoutConfig, make_sample_rng
+        from vep_train.model import potts_conditional_logits
+        from vep_train.model_v2 import (
+            EvoTowerV2,
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            TowerV2Outputs,
+            V2LossWeights,
+            build_evo_v2_sample_numpy,
+            collate_evo_v2_batch,
+            compute_v2_tower_losses,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_root = _build_pvvshd02_only_dev_dir(Path(tmp), fold_ids=[0, 1, 0, 1])
+            corpus = PvvshdCorpus(dev_root / "pvvshd02")
+            try:
+                samples = [
+                    build_evo_v2_sample_numpy(
+                        corpus[i],
+                        is_training=True,
+                        model_cfg=EvoTowerV2Config.for_hidden_dim(
+                            16,
+                            num_layers=1,
+                            k_neighbors=8,
+                            use_pssm_skip=True,
+                            use_pssm_blosum=True,
+                            use_js_shrink=True,
+                            use_clade_skip=True,
+                        ),
+                        dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.35, shallow_shell_drop_prob=0.0),
+                        rng=make_sample_rng(2026, 0, i),
+                    )
+                    for i in range(2)
+                ]
+            finally:
+                corpus.close()
+
+            batch = collate_evo_v2_batch(samples)
+            # Ensure sample 0 has known active-tier N_eff = 64.0 (s_j = 0.5 at k_j = 64.0)
+            # and sample 1 is an orphan (has_msa_col = 0 everywhere -> neff_prot = 0 -> J_eff == 0).
+            act0 = batch["res_mask"][0] & (batch["node_feat"][0, :, 71] > 0.5)
+            self.assertTrue(act0.any().item())
+            batch["node_feat"][0, act0, 66] = math.log1p(64.0) / 6.0
+            ramp = torch.linspace(0.05, 0.95, 20, dtype=torch.float32)
+            batch["node_feat"][0, act0, 73:93] = ramp
+            batch["node_feat"][0, act0, 93:113] = ramp.flip(0)
+            batch["node_feat"][1, :, 71] = 0.0
+            batch["node_feat"][1, :, 66] = 0.0
+            batch["is_superres_tier"].fill_(False)
+
+            cfg = EvoTowerV2Config.for_hidden_dim(
+                16,
+                num_layers=1,
+                k_neighbors=8,
+                use_pssm_skip=True,
+                use_pssm_blosum=True,
+                pssm_blosum_k=16.0,
+                use_js_shrink=True,
+                js_shrink_k=64.0,
+                use_clade_skip=True,
+            )
+            model = EvoTowerV2(cfg)
+            out = model(batch)
+            assert out.h_gnn is not None and out.h_skip is not None and out.j_ij_unshrunk is not None
+
+            # 1. James-Stein shrinkage: s_j = 64 / (64 + 64) = 0.5 on sample 0; s_j = 0.0 on orphan sample 1
+            torch.testing.assert_close(out.J_ij[0], 0.5 * out.j_ij_unshrunk[0], atol=1e-5, rtol=1e-5)
+            self.assertEqual(float(out.J_ij[1].abs().max().item()), 0.0)
+            self.assertGreater(float(out.j_ij_unshrunk[1].abs().max().item()), 0.0)
+            # h_i == h_gnn + h_skip with both zero-mean
+            torch.testing.assert_close(out.h_i, out.h_gnn + out.h_skip, atol=1e-5, rtol=1e-5)
+            self.assertLess(float(out.h_gnn[batch["res_mask"]].mean(dim=-1).abs().max().item()), 1e-5)
+            self.assertLess(float(out.h_skip[batch["res_mask"]].mean(dim=-1).abs().max().item()), 1e-5)
+
+            skip_param_names = (
+                "pssm_shell_logits",
+                "pssm_gate_fc1.weight",
+                "pssm_gate_fc2.weight",
+                "pssm_blosum_logits",
+                "clade_gate_fc1.weight",
+                "clade_gate_fc2.weight",
+            )
+
+            # 2. Residual-only w_h_gnn_l2: gradients flow strictly to h_gnn (ZERO gradient to skips!)
+            model.zero_grad(set_to_none=True)
+            out = model(batch)
+            lw_hgnn = V2LossWeights(
+                w_potts_wt=0.0,
+                wt_label_smoothing=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=0.0,
+                w_indel_hmm=0.0,
+                w_ins_aa=0.0,
+                w_gauge_l2=0.0,
+                w_h_l2=0.0,
+                w_j_l2=0.0,
+                w_h_gnn_l2=0.02,
+                w_unmasked_wt_kl=0.0,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+            )
+            bd_hgnn = compute_v2_tower_losses(out, batch, lw_hgnn, tower_kind=IndependentTowerKind.EVO_MSA)
+            self.assertGreater(float(bd_hgnn.h_gnn_l2.item()), 0.0)
+            bd_hgnn.total.backward()
+            self.assertGreater(float(model.head_h.weight.grad.abs().max().item()), 0.0)
+            params = dict(model.named_parameters())
+            for p_name in skip_param_names:
+                g = params[p_name].grad
+                if g is not None:
+                    self.assertEqual(float(g.abs().max().item()), 0.0, f"w_h_gnn_l2 leaked grad to {p_name}")
+
+            # 3. Pre-shrink w_j_l2 penalizes raw j_ij_unshrunk even on orphan sample 1 (where J_ij == 0)
+            batch_orphan = {k: (v[1:2].clone() if isinstance(v, torch.Tensor) else v[1:2]) for k, v in batch.items()}
+            model.zero_grad(set_to_none=True)
+            out_orp = model(batch_orphan)
+            self.assertEqual(float(out_orp.J_ij.abs().max().item()), 0.0)
+            lw_j = V2LossWeights(
+                w_potts_wt=0.0,
+                wt_label_smoothing=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=0.0,
+                w_indel_hmm=0.0,
+                w_ins_aa=0.0,
+                w_gauge_l2=0.0,
+                w_h_l2=0.0,
+                w_j_l2=5.0e-3,
+                w_h_gnn_l2=0.0,
+                w_unmasked_wt_kl=0.0,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+            )
+            bd_j = compute_v2_tower_losses(out_orp, batch_orphan, lw_j, tower_kind=IndependentTowerKind.EVO_MSA)
+            self.assertGreater(float(bd_j.gauge_l2.item()), 0.0)
+            bd_j.total.backward()
+            self.assertGreater(float(model.head_j2.weight.grad.abs().max().item()), 0.0)
+
+            # 4. Arm B w_unmasked_wt_kl: zero gradient to skips, non-zero grad to head_h & head_j2,
+            #    strictly disjoint from anti_copy_mask, and exact KL == 0 at h_gnn + J_eff(wt) == 0.
+            model.zero_grad(set_to_none=True)
+            out = model(batch)
+            lw_wtkl = V2LossWeights(
+                w_potts_wt=0.0,
+                wt_label_smoothing=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=0.0,
+                w_indel_hmm=0.0,
+                w_ins_aa=0.0,
+                w_gauge_l2=0.0,
+                w_h_l2=0.0,
+                w_j_l2=0.0,
+                w_h_gnn_l2=0.0,
+                w_unmasked_wt_kl=0.25,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+            )
+            bd_wtkl = compute_v2_tower_losses(out, batch, lw_wtkl, tower_kind=IndependentTowerKind.EVO_MSA)
+            self.assertGreater(float(bd_wtkl.unmasked_wt_kl.item()), 0.0)
+            bd_wtkl.total.backward()
+            self.assertGreater(float(model.head_h.weight.grad.abs().max().item()), 0.0)
+            self.assertGreater(float(model.head_j2.weight.grad.abs().max().item()), 0.0)
+            for p_name in skip_param_names:
+                g = params[p_name].grad
+                if g is not None:
+                    self.assertEqual(float(g.abs().max().item()), 0.0, f"w_unmasked_wt_kl leaked grad to {p_name}")
+
+            # 4b. Disjoint from anti_copy_mask (masked cols + superres tier receive strictly zero gradient)
+            h_gnn_leaf = out.h_gnn.detach().clone().requires_grad_(True)
+            h_skip_leaf = out.h_skip.detach().clone().requires_grad_(True)
+            j_leaf = out.J_ij.detach().clone().requires_grad_(True)
+            syn_out = TowerV2Outputs(
+                h_i=(h_gnn_leaf + h_skip_leaf),
+                J_ij=j_leaf,
+                indel_hmm_logits=out.indel_hmm_logits.detach(),
+                ins_aa_logits=out.ins_aa_logits.detach(),
+                aux={},
+                h_gnn=h_gnn_leaf,
+                h_skip=h_skip_leaf,
+                j_ij_unshrunk=j_leaf,
+            )
+            bd_leaf = compute_v2_tower_losses(syn_out, batch, lw_wtkl, tower_kind=IndependentTowerKind.EVO_MSA)
+            bd_leaf.total.backward()
+            assert h_gnn_leaf.grad is not None and h_skip_leaf.grad is not None
+            # Zero grad to h_skip everywhere
+            self.assertEqual(float(h_skip_leaf.grad.abs().max().item()), 0.0)
+            # Zero grad to h_gnn on masked columns (anti_copy_mask == True)
+            masked_cols = batch["msa_col_masked"]
+            self.assertTrue(masked_cols[0].any().item())
+            self.assertEqual(float(h_gnn_leaf.grad[0, masked_cols[0]].abs().max().item()), 0.0)
+            # Non-zero grad on unmasked active MSA columns
+            unmasked_cols = batch["res_mask"][0] & (~batch["msa_col_masked"][0]) & ((batch["aux_site_flags"][0] & (1 << 10)) != 0)
+            self.assertTrue(unmasked_cols.any().item())
+            self.assertGreater(float(h_gnn_leaf.grad[0, unmasked_cols].abs().max().item()), 0.0)
+
+            # Superres tier => anti_copy_mask all True => unmasked_wt_kl == 0.0
+            batch_sr = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+            batch_sr["is_superres_tier"].fill_(True)
+            bd_sr = compute_v2_tower_losses(
+                TowerV2Outputs(
+                    h_i=out.h_i.detach(),
+                    J_ij=out.J_ij.detach(),
+                    indel_hmm_logits=out.indel_hmm_logits.detach(),
+                    ins_aa_logits=out.ins_aa_logits.detach(),
+                    aux={},
+                    h_gnn=out.h_gnn.detach(),
+                    h_skip=out.h_skip.detach(),
+                    j_ij_unshrunk=out.j_ij_unshrunk.detach(),
+                ),
+                batch_sr,
+                lw_wtkl,
+                tower_kind=IndependentTowerKind.EVO_MSA,
+            )
+            self.assertEqual(float(bd_sr.unmasked_wt_kl.item()), 0.0)
+
+            # 4c. Exact equilibrium: h_gnn = -J_eff(wt) => cond_wt_det_skip == h_skip => KL == 0.0
+            j_wt_field = potts_conditional_logits(
+                torch.zeros_like(out.h_gnn.detach()),
+                out.J_ij.detach(),
+                batch["nbr_idx"],
+                batch["edge_mask"],
+                batch["aa_u8"],
+            )
+            h_gnn_eq = -j_wt_field
+            h_skip_eq = out.h_skip.detach()
+            bd_eq = compute_v2_tower_losses(
+                TowerV2Outputs(
+                    h_i=h_gnn_eq + h_skip_eq,
+                    J_ij=out.J_ij.detach(),
+                    indel_hmm_logits=out.indel_hmm_logits.detach(),
+                    ins_aa_logits=out.ins_aa_logits.detach(),
+                    aux={},
+                    h_gnn=h_gnn_eq,
+                    h_skip=h_skip_eq,
+                    j_ij_unshrunk=out.j_ij_unshrunk.detach(),
+                ),
+                batch,
+                lw_wtkl,
+                tower_kind=IndependentTowerKind.EVO_MSA,
+            )
+            self.assertLess(abs(float(bd_eq.unmasked_wt_kl.item())), 1e-6)
+
+            # 5. Verify 0 TorchDynamo graph breaks on EvoTowerV2.1 forward (if torch.compile available)
+            if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "explain"):
+                explain_out = torch._dynamo.explain(model)(batch)
+                self.assertEqual(
+                    explain_out.graph_break_count,
+                    0,
+                    f"Unexpected TorchDynamo graph breaks in EvoTowerV2.1: {explain_out.break_reasons}",
+                )
+
+    def test_v21_c3d_gated_additive_fusion_uniformity_and_bounds(self) -> None:
+        from vep_train.constants import StructureModality
+        from vep_train.model_v2 import (
+            V2FusionMode,
+            compute_v2_c3d_gated_additive_fusion_weights,
+            score_independent_v2_late_fusion,
+        )
+
+        # AlphaFold multi-domain protein with structured core (pLDDT=95), IDR tail (pLDDT=25), unmodeled (mask=0)
+        cm = np.array([1, 1, 0, 1], dtype=np.uint8)
+        plddt = np.array([95.0, 25.0, 80.0, 50.0], dtype=np.float16)
+        a_af, b_af = compute_v2_c3d_gated_additive_fusion_weights(
+            cm, plddt, int(StructureModality.ALPHAFOLD), n_eff_full=120.0, has_msa=True, fusion_weight=2.0, neff_ramp_k=8.0
+        )
+        g_p = 120.0 / 128.0
+        denom = 1.0 + 2.0 * g_p
+        exp_beta = (2.0 * g_p) / denom
+        # beta_evo is strictly UNIFORM across every residue (zero PM-08 dilution!)
+        np.testing.assert_allclose(b_af, np.full(4, exp_beta, dtype=np.float32), atol=1e-6)
+        # alpha_3d mutes disordered low-pLDDT noise and zeroes unmodeled residues
+        np.testing.assert_allclose(
+            a_af,
+            np.array([0.95 / denom, 0.25 / denom, 0.0, 0.50 / denom], dtype=np.float32),
+            atol=1e-5,
+        )
+        # Cross-protein bound: alpha_3d[i] + beta_evo[i] <= 1.0 everywhere
+        self.assertTrue(bool(np.all(a_af + b_af <= 1.0 + 1e-6)))
+
+        # Experimental structure ignores B-factors -> c_3d == coord_mask
+        bfac = np.array([-2.0, 4.5, 0.0, 1.0], dtype=np.float16)
+        a_exp, b_exp = compute_v2_c3d_gated_additive_fusion_weights(
+            cm, bfac, int(StructureModality.EXPERIMENTAL), n_eff_full=120.0, has_msa=True, fusion_weight=2.0, neff_ramp_k=8.0
+        )
+        np.testing.assert_allclose(b_exp, np.full(4, exp_beta, dtype=np.float32), atol=1e-6)
+        np.testing.assert_allclose(
+            a_exp, np.array([1.0 / denom, 1.0 / denom, 0.0, 1.0 / denom], dtype=np.float32), atol=1e-6
+        )
+        self.assertTrue(bool(np.all(a_exp + b_exp <= 1.0 + 1e-6)))
+
+        # Exact orphan fallback (has_msa=False, n_eff_full=0, or w=0) ignores NaN delta_e_evo
+        for args_orp in ((0.0, True, 2.0), (100.0, False, 2.0), (100.0, True, 0.0)):
+            a_orp, b_orp = compute_v2_c3d_gated_additive_fusion_weights(
+                cm, plddt, int(StructureModality.ALPHAFOLD), n_eff_full=args_orp[0], has_msa=args_orp[1], fusion_weight=args_orp[2]
+            )
+            np.testing.assert_array_equal(a_orp, np.ones(4, dtype=np.float32))
+            np.testing.assert_array_equal(b_orp, np.zeros(4, dtype=np.float32))
+
+        de3 = np.ones((4, 20), dtype=np.float32) * 2.0
+        dee = np.ones((4, 20), dtype=np.float32) * -3.0
+        de_nan = np.full((4, 20), np.nan, dtype=np.float32)
+        fused_orp = score_independent_v2_late_fusion(
+            de3, 2.0, de_nan, 1.5, n_eff_full=0.0, has_msa=False,
+            fusion_mode=V2FusionMode.C3D_GATED_ADDITIVE, alpha_3d=a_orp, beta_evo=b_orp,
+        )
+        np.testing.assert_allclose(fused_orp, np.ones((4, 20), dtype=np.float32), atol=1e-6)
+
+        fused = score_independent_v2_late_fusion(
+            de3, 2.0, dee, 3.0, n_eff_full=120.0, has_msa=True, fusion_weight=2.0, neff_ramp_k=8.0,
+            fusion_mode=V2FusionMode.C3D_GATED_ADDITIVE, alpha_3d=a_af, beta_evo=b_af,
+        )
+        expected = a_af[:, None] * 1.0 + b_af[:, None] * (-1.0)
+        np.testing.assert_allclose(fused, np.broadcast_to(expected, (4, 20)), atol=1e-6)
 
 
 if __name__ == "__main__":

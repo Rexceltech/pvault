@@ -32,9 +32,11 @@ from .constants import (
     PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
     PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
     PVVEP02_DEFAULT_FUSION_WEIGHT,
+    PVVEP02_DEFAULT_JS_SHRINK_K,
     PVVEP02_DEFAULT_NEFF_RAMP_K,
     PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
     PVVEP02_DEFAULT_PARTNER_K_NEIGHBORS,
+    PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVEP02_DEFAULT_PSSM_SKIP_EPS,
     PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
     PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE,
@@ -44,9 +46,12 @@ from .constants import (
     PVVEP02_EVO_NODE_IN_DIM,
     PVVEP02_EVO_SKIP_GATE_IN_DIM,
     PVVEP02_FLAG_EVO_USE_CLADE_SKIP,
+    PVVEP02_FLAG_EVO_USE_JS_SHRINK,
+    PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM,
     PVVEP02_FLAG_EVO_USE_PSSM_SKIP,
     PVVEP02_FLAG_HAS_EVO,
     PVVEP02_FLAG_HAS_STRUCT3D,
+    PVVEP02_FUSION_C3D_GATED_ADDITIVE,
     PVVEP02_FUSION_GLOBAL,
     PVVEP02_FUSION_PER_RESIDUE_CONVEX,
     PVVEP02_HEADER_BYTES,
@@ -93,7 +98,8 @@ _ZERO_RESERVED_108 = b"\x00" * 108
 # Exact 512-byte #[repr(C, align(64))] naturally aligned PVVEP02 header (zero implicit padding):
 #   [0..8)     magic: [u8; 8] = b"PVVEP02\x00"
 #   [8..12)    version: u32 = 2
-#   [12..16)   flags: u32 (bit0=HAS_STRUCT3D, bit1=HAS_EVO, bit2=EVO_USE_PSSM_SKIP, bit3=EVO_USE_CLADE_SKIP)
+#   [12..16)   flags: u32 (bit0=HAS_STRUCT3D, bit1=HAS_EVO, bit2=EVO_USE_PSSM_SKIP,
+#                          bit3=EVO_USE_CLADE_SKIP, bit4=EVO_USE_PSSM_BLOSUM, bit5=EVO_USE_JS_SHRINK)
 #   [16..24)   payload_offset: u64 = 512
 #   [24..32)   payload_bytes: u64
 #   [32..40)   s3d_payload_offset: u64 (file-relative, 64B-aligned; 0 if num_members_3d == 0)
@@ -106,8 +112,9 @@ _ZERO_RESERVED_108 = b"\x00" * 108
 #   [104..184) Struct3dTowerV2 block (16*u32 + 4*f32 = 80 B)
 #   [184..252) EvoTowerV2 block (13*u32 + 4*f32 = 68 B)
 #   [252..280) Fusion & Metadata block (3*u32 + 4*f32 = 28 B)
-#   [280..512) reserved: [u8; 232] (all zeros)
-_PVVEP02_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f13I4f3I4f232s")
+#   [280..288) EvoTowerV2.1 extension block (2*f32 = 8 B: evo_pssm_blosum_k, evo_js_shrink_k)
+#   [288..512) reserved: [u8; 224] (all zeros)
+_PVVEP02_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f13I4f3I4f2f224s")
 assert _PVVEP02_HEADER_STRUCT.size == PVVEP02_HEADER_BYTES
 assert struct.calcsize("<8sIIQQQQQQI") == 68
 assert struct.calcsize("<8sIIQQQQQQII") == 72
@@ -115,7 +122,8 @@ assert struct.calcsize("<8sIIQQQQQQII32s") == 104
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f") == 184
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f") == 252
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f") == 280
-_ZERO_RESERVED_232 = b"\x00" * PVVEP02_HEADER_RESERVED_BYTES
+assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f2f") == 288
+_ZERO_RESERVED_224 = b"\x00" * PVVEP02_HEADER_RESERVED_BYTES
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _VEC_ERF = np.frompyfunc(math.erf, 1, 1)
 _NEG_POOL_FILL = np.float32(-1.0e9)
@@ -379,10 +387,13 @@ def _tensor_specs_for_pvvep02_evo(
     edge_in_dim: int = compute_pvvep02_evo_edge_in_dim(),
     use_pssm_skip: bool = False,
     pssm_skip_hidden: int = PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
+    use_pssm_blosum: bool = False,
     use_clade_skip: bool = False,
     clade_skip_hidden: int = PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
 ) -> tuple[TensorSpec, ...]:
     """Canonical ordered tensor specs for one inference-only `EvoTowerV2` member."""
+    if use_pssm_blosum and not use_pssm_skip:
+        raise ValueError("PVVEP02 Evo tensor layout requires use_pssm_skip=True when use_pssm_blosum=True")
     d = hidden_dim
     m = msg_dim
     ffn = ffn_dim
@@ -410,6 +421,14 @@ def _tensor_specs_for_pvvep02_evo(
         specs.append(TensorSpec("pssm_shell_logits", NUM_PHYLO_SHELLS, raw_shape=(NUM_PHYLO_SHELLS,)))
         specs.extend(_lin_specs("pssm_gate_fc1", pssm_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, True))
         specs.extend(_lin_specs("pssm_gate_fc2", 1, pssm_skip_hidden, True))
+        if use_pssm_blosum:
+            specs.append(
+                TensorSpec(
+                    "pssm_blosum_logits",
+                    NUM_AA_CHANNELS * NUM_AA_CHANNELS,
+                    raw_shape=(NUM_AA_CHANNELS, NUM_AA_CHANNELS),
+                )
+            )
 
     if use_clade_skip:
         specs.extend(_lin_specs("clade_gate_fc1", clade_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, True))
@@ -456,6 +475,7 @@ def compute_pvvep02_evo_member_stride_bytes(
     edge_in_dim: int = compute_pvvep02_evo_edge_in_dim(),
     use_pssm_skip: bool = False,
     pssm_skip_hidden: int = PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
+    use_pssm_blosum: bool = False,
     use_clade_skip: bool = False,
     clade_skip_hidden: int = PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
 ) -> int:
@@ -472,6 +492,7 @@ def compute_pvvep02_evo_member_stride_bytes(
             edge_in_dim=edge_in_dim,
             use_pssm_skip=use_pssm_skip,
             pssm_skip_hidden=pssm_skip_hidden,
+            use_pssm_blosum=use_pssm_blosum,
             use_clade_skip=use_clade_skip,
             clade_skip_hidden=clade_skip_hidden,
         )
@@ -898,6 +919,9 @@ class Pvvep02Header:
     neff_ramp_k: float = PVVEP02_DEFAULT_NEFF_RAMP_K
     rms_eps: float = PVVEP02_DEFAULT_RMS_EPS
     rms_min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE
+    # EvoTowerV2.1 extension block [280..288)
+    evo_pssm_blosum_k: float = 0.0
+    evo_js_shrink_k: float = 0.0
 
     @property
     def has_struct3d(self) -> bool:
@@ -916,8 +940,20 @@ class Pvvep02Header:
         return (self.flags & PVVEP02_FLAG_EVO_USE_CLADE_SKIP) != 0
 
     @property
+    def evo_use_pssm_blosum(self) -> bool:
+        return (self.flags & PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM) != 0
+
+    @property
+    def evo_use_js_shrink(self) -> bool:
+        return (self.flags & PVVEP02_FLAG_EVO_USE_JS_SHRINK) != 0
+
+    @property
     def fusion_mode_name(self) -> str:
-        return "per_residue_convex" if self.fusion_mode == PVVEP02_FUSION_PER_RESIDUE_CONVEX else "global"
+        if self.fusion_mode == PVVEP02_FUSION_PER_RESIDUE_CONVEX:
+            return "per_residue_convex"
+        if self.fusion_mode == PVVEP02_FUSION_C3D_GATED_ADDITIVE:
+            return "c3d_gated_additive"
+        return "global"
 
     def __post_init__(self) -> None:
         if self.version != PVVEP02_VERSION:
@@ -938,15 +974,42 @@ class Pvvep02Header:
             raise ValueError(
                 f"PVVEP02 HAS_EVO flag ({self.has_evo}) inconsistent with num_members_evo={self.num_members_evo}"
             )
-        if self.num_members_evo == 0 and (self.evo_use_pssm_skip or self.evo_use_clade_skip):
-            raise ValueError("PVVEP02 Evo skip flags cannot be set when num_members_evo == 0")
+        if self.num_members_evo == 0 and (
+            self.evo_use_pssm_skip
+            or self.evo_use_clade_skip
+            or self.evo_use_pssm_blosum
+            or self.evo_use_js_shrink
+        ):
+            raise ValueError("PVVEP02 Evo feature flags cannot be set when num_members_evo == 0")
+        if self.evo_use_pssm_blosum and not self.evo_use_pssm_skip:
+            raise ValueError("PVVEP02 EVO_USE_PSSM_BLOSUM flag requires EVO_USE_PSSM_SKIP flag")
+        if self.evo_use_pssm_blosum:
+            if not math.isfinite(self.evo_pssm_blosum_k) or self.evo_pssm_blosum_k <= 0.0:
+                raise ValueError(f"PVVEP02 invalid evo_pssm_blosum_k {self.evo_pssm_blosum_k!r}")
+        else:
+            if self.evo_pssm_blosum_k != 0.0:
+                raise ValueError(
+                    f"PVVEP02 evo_pssm_blosum_k must be 0.0 when EVO_USE_PSSM_BLOSUM is unset, got {self.evo_pssm_blosum_k!r}"
+                )
+        if self.evo_use_js_shrink:
+            if not math.isfinite(self.evo_js_shrink_k) or self.evo_js_shrink_k <= 0.0:
+                raise ValueError(f"PVVEP02 invalid evo_js_shrink_k {self.evo_js_shrink_k!r}")
+        else:
+            if self.evo_js_shrink_k != 0.0:
+                raise ValueError(
+                    f"PVVEP02 evo_js_shrink_k must be 0.0 when EVO_USE_JS_SHRINK is unset, got {self.evo_js_shrink_k!r}"
+                )
         if self.s3d_aux_heads_exported != 0:
             raise ValueError(
                 f"PVVEP02 invariant violated: s3d_aux_heads_exported must be 0, got {self.s3d_aux_heads_exported}"
             )
         if self.s3d_reserved_u32 != 0:
             raise ValueError(f"PVVEP02 s3d_reserved_u32 must be 0, got {self.s3d_reserved_u32}")
-        if self.fusion_mode not in (PVVEP02_FUSION_GLOBAL, PVVEP02_FUSION_PER_RESIDUE_CONVEX):
+        if self.fusion_mode not in (
+            PVVEP02_FUSION_GLOBAL,
+            PVVEP02_FUSION_PER_RESIDUE_CONVEX,
+            PVVEP02_FUSION_C3D_GATED_ADDITIVE,
+        ):
             raise ValueError(f"PVVEP02 unsupported fusion_mode {self.fusion_mode}")
         if self.ensemble_combine_mode != PVVEP02_ENSEMBLE_MEAN_POTTS:
             raise ValueError(f"PVVEP02 unsupported ensemble_combine_mode {self.ensemble_combine_mode}")
@@ -1107,6 +1170,7 @@ class Pvvep02Header:
             edge_in_dim=self.evo_edge_in_dim,
             use_pssm_skip=self.evo_use_pssm_skip,
             pssm_skip_hidden=self.evo_pssm_skip_hidden,
+            use_pssm_blosum=self.evo_use_pssm_blosum,
             use_clade_skip=self.evo_use_clade_skip,
             clade_skip_hidden=self.evo_clade_skip_hidden,
         )
@@ -1172,7 +1236,10 @@ class Pvvep02Header:
             self.neff_ramp_k,
             self.rms_eps,
             self.rms_min_scale,
-            _ZERO_RESERVED_232,
+            # EvoTowerV2.1 extension block (2*f32)
+            self.evo_pssm_blosum_k,
+            self.evo_js_shrink_k,
+            _ZERO_RESERVED_224,
         )
         # header_crc32c sits at [68..72) and spans [0..68) || [72..512)
         hdr_crc = crc32c(raw_zero[72:PVVEP02_HEADER_BYTES], init=crc32c(raw_zero[0:68]))
@@ -1192,9 +1259,9 @@ class Pvvep02Header:
             raise ValueError(
                 f"PVVEP02 header CRC-32C mismatch (stored {stored_hdr_crc:#010x}, actual {actual_hdr_crc:#010x})"
             )
-        reserved = bytes(f[56])
-        if reserved != _ZERO_RESERVED_232:
-            raise ValueError("PVVEP02 header reserved[232] bytes must all be zero")
+        reserved = bytes(f[58])
+        if reserved != _ZERO_RESERVED_224:
+            raise ValueError("PVVEP02 header reserved[224] bytes must all be zero")
         return cls(
             version=int(f[1]),
             flags=int(f[2]),
@@ -1251,6 +1318,8 @@ class Pvvep02Header:
             neff_ramp_k=float(f[53]),
             rms_eps=float(f[54]),
             rms_min_scale=float(f[55]),
+            evo_pssm_blosum_k=float(f[56]),
+            evo_js_shrink_k=float(f[57]),
         )
 
     def to_metadata_dict(self) -> dict[str, Any]:
@@ -1262,6 +1331,8 @@ class Pvvep02Header:
             "has_evo": self.has_evo,
             "evo_use_pssm_skip": self.evo_use_pssm_skip,
             "evo_use_clade_skip": self.evo_use_clade_skip,
+            "evo_use_pssm_blosum": self.evo_use_pssm_blosum,
+            "evo_use_js_shrink": self.evo_use_js_shrink,
             "payload_offset": self.payload_offset,
             "payload_bytes": self.payload_bytes,
             "s3d_payload_offset": self.s3d_payload_offset,
@@ -1308,6 +1379,10 @@ class Pvvep02Header:
                 "pssm_skip_hidden": self.evo_pssm_skip_hidden,
                 "pssm_skip_eps": self.evo_pssm_skip_eps,
                 "pssm_skip_max_scale": self.evo_pssm_skip_max_scale,
+                "use_pssm_blosum": self.evo_use_pssm_blosum,
+                "pssm_blosum_k": self.evo_pssm_blosum_k,
+                "use_js_shrink": self.evo_use_js_shrink,
+                "js_shrink_k": self.evo_js_shrink_k,
                 "use_clade_skip": self.evo_use_clade_skip,
                 "clade_skip_hidden": self.evo_clade_skip_hidden,
                 "clade_skip_max_scale": self.evo_clade_skip_max_scale,
@@ -1399,6 +1474,7 @@ class MmapPvvep02Model:
                         edge_in_dim=header.evo_edge_in_dim,
                         use_pssm_skip=header.evo_use_pssm_skip,
                         pssm_skip_hidden=header.evo_pssm_skip_hidden,
+                        use_pssm_blosum=header.evo_use_pssm_blosum,
                         use_clade_skip=header.evo_use_clade_skip,
                         clade_skip_hidden=header.evo_clade_skip_hidden,
                     )
@@ -2015,10 +2091,22 @@ def _infer_single_pvvep02_struct3d_member_numpy(
     return h_i, j_ij, indel_hmm, ins_aa
 
 
+def _compute_active_tier_neff_numpy(node_feat: np.ndarray) -> tuple[np.ndarray, float]:
+    """Single source of truth for active-tier `N_eff` in pure NumPy (`INV-V21-NEFF-PARITY`)."""
+    nf32 = np.asarray(node_feat, dtype=np.float32)
+    seq_len = int(nf32.shape[0])
+    has_col = nf32[:, 71] > 0.5
+    raw_log = np.where(has_col, np.clip(nf32[:, 66], np.float32(0.0), np.float32(2.0)), np.float32(0.0))
+    neff_col = np.where(has_col, np.expm1(np.float32(6.0) * raw_log), np.float32(0.0)).astype(np.float32)
+    neff_prot = float(np.max(neff_col)) if seq_len > 0 else 0.0
+    return neff_col, neff_prot
+
+
 def _compute_evo_pssm_skip_numpy(
     node_feat: np.ndarray,  # [L, 119]
     t: dict[str, np.ndarray],
     hdr: Pvvep02Header,
+    neff_col: np.ndarray | None = None,
 ) -> np.ndarray:
     nf32 = np.asarray(node_feat, dtype=np.float32)
     seq_len = int(nf32.shape[0])
@@ -2038,7 +2126,19 @@ def _compute_evo_pssm_skip_numpy(
     p_bar = np.maximum((shells * w_sh[:, :, None]).sum(axis=1), np.float32(0.0))
     p_sum = p_bar.sum(axis=-1, keepdims=True)
     p_norm = np.where(p_sum > 1.0e-6, p_bar / np.maximum(p_sum, np.float32(1.0e-6)), np.float32(1.0 / NUM_AA_CHANNELS))
-    log_p = np.log(p_norm + np.float32(hdr.evo_pssm_skip_eps)).astype(np.float32)
+    if hdr.evo_use_pssm_blosum:
+        if neff_col is None:
+            neff_col, _ = _compute_active_tier_neff_numpy(nf32)
+        k_blosum = np.float32(hdr.evo_pssm_blosum_k)
+        lam = (k_blosum / (neff_col.astype(np.float32) + k_blosum))[:, None].astype(np.float32)
+        b_logits = t["pssm_blosum_logits"].astype(np.float32)
+        b_max = b_logits.max(axis=-1, keepdims=True)
+        b_exp = np.exp((b_logits - b_max).astype(np.float32))
+        s_mat = (b_exp / b_exp.sum(axis=-1, keepdims=True)).astype(np.float32)
+        p_smooth = ((np.float32(1.0) - lam) * p_norm + lam * (p_norm @ s_mat)).astype(np.float32)
+    else:
+        p_smooth = p_norm
+    log_p = np.log(p_smooth + np.float32(hdr.evo_pssm_skip_eps)).astype(np.float32)
     log_p_centered = log_p - log_p.mean(axis=-1, keepdims=True)
 
     gate_in = np.concatenate([nf32[:, 63:68], nf32[:, 69:70]], axis=-1)
@@ -2163,9 +2263,14 @@ def _infer_single_pvvep02_evo_member_numpy(
     h_out = _layer_norm_numpy(h, t["out_node_ln.weight"], t["out_node_ln.bias"], eps)
     e_out = _layer_norm_numpy(e, t["out_edge_ln.weight"], t["out_edge_ln.bias"], eps) * em_f
 
+    neff_col: np.ndarray | None = None
+    neff_prot = 0.0
+    if hdr.evo_use_pssm_blosum or hdr.evo_use_js_shrink:
+        neff_col, neff_prot = _compute_active_tier_neff_numpy(node_feat)
+
     h_raw = blis_linear_numpy(h_out, t["head_h.weight"], t["head_h.bias"], NUM_AA_CHANNELS, d)
     if hdr.evo_use_pssm_skip:
-        h_raw = (h_raw + _compute_evo_pssm_skip_numpy(node_feat, t, hdr)).astype(np.float32)
+        h_raw = (h_raw + _compute_evo_pssm_skip_numpy(node_feat, t, hdr, neff_col=neff_col)).astype(np.float32)
     if hdr.evo_use_clade_skip:
         h_raw = (h_raw + _compute_evo_clade_skip_numpy(node_feat, t, hdr)).astype(np.float32)
     h_i = (h_raw - h_raw.mean(axis=-1, keepdims=True)).astype(np.float32)
@@ -2173,6 +2278,9 @@ def _infer_single_pvvep02_evo_member_numpy(
     j_mid = _gelu_exact_numpy(blis_linear_numpy(e_out, t["head_j1.weight"], t["head_j1.bias"], jh, d))
     j_raw = blis_linear_numpy(j_mid, t["head_j2.weight"], t["head_j2.bias"], NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh)
     j_ij = _symmetrize_and_gauge_j_numpy(j_raw.reshape(seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), nbr_idx, em, rev_edge_slot)
+    if hdr.evo_use_js_shrink:
+        s_j = np.float32(neff_prot / (neff_prot + float(hdr.evo_js_shrink_k)))
+        j_ij = (j_ij * s_j).astype(np.float32)
 
     indel_hmm = blis_linear_numpy(
         h_out, t["head_indel_hmm.weight"], t["head_indel_hmm.bias"], NUM_INDEL_HMM_CHANNELS, d
@@ -2765,7 +2873,11 @@ def _verify_pytorch_vs_numpy_parity(
 
 def _parse_pvvep02_fusion_mode(fusion_mode: str | int) -> int:
     if isinstance(fusion_mode, int) and not isinstance(fusion_mode, bool):
-        if fusion_mode in (PVVEP02_FUSION_GLOBAL, PVVEP02_FUSION_PER_RESIDUE_CONVEX):
+        if fusion_mode in (
+            PVVEP02_FUSION_GLOBAL,
+            PVVEP02_FUSION_PER_RESIDUE_CONVEX,
+            PVVEP02_FUSION_C3D_GATED_ADDITIVE,
+        ):
             return fusion_mode
         raise ValueError(f"Unsupported PVVEP02 fusion_mode code {fusion_mode}")
     mode_s = str(fusion_mode).strip().lower()
@@ -2773,7 +2885,12 @@ def _parse_pvvep02_fusion_mode(fusion_mode: str | int) -> int:
         return PVVEP02_FUSION_GLOBAL
     if mode_s == "per_residue_convex":
         return PVVEP02_FUSION_PER_RESIDUE_CONVEX
-    raise ValueError(f"Unsupported PVVEP02 fusion_mode {fusion_mode!r} (expected 'global' or 'per_residue_convex')")
+    if mode_s == "c3d_gated_additive":
+        return PVVEP02_FUSION_C3D_GATED_ADDITIVE
+    raise ValueError(
+        f"Unsupported PVVEP02 fusion_mode {fusion_mode!r} "
+        "(expected 'global', 'per_residue_convex', or 'c3d_gated_additive')"
+    )
 
 
 def _make_synthetic_helix(n: int, *, x_shift: float = 0.0, seed: int = 17) -> np.ndarray:
@@ -3375,6 +3492,8 @@ def export_pvvep02_binary(
     evo_hidden = evo_msg = evo_ffn = evo_jh = evo_gb = evo_layers = 0
     evo_k = evo_node_in = evo_edge_in = evo_rel = evo_pssm_h = evo_clade_h = 0
     evo_ln_eps = evo_pssm_eps = evo_pssm_max = evo_clade_max = 0.0
+    evo_pssm_blosum_k = 0.0
+    evo_js_shrink_k = 0.0
 
     if evo_paths:
         flags |= PVVEP02_FLAG_HAS_EVO
@@ -3385,6 +3504,19 @@ def export_pvvep02_binary(
             evo_cfgs.append(cfg)
             evo_sds.append(sd)
         evo_ref_cfg = evo_cfgs[0]
+        evo_defaults: dict[str, Any] = {
+            "use_pssm_skip": False,
+            "pssm_skip_eps": PVVEP02_DEFAULT_PSSM_SKIP_EPS,
+            "pssm_skip_max_scale": PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE,
+            "pssm_skip_hidden": PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
+            "use_pssm_blosum": False,
+            "pssm_blosum_k": PVVEP02_DEFAULT_PSSM_BLOSUM_K,
+            "use_js_shrink": False,
+            "js_shrink_k": PVVEP02_DEFAULT_JS_SHRINK_K,
+            "use_clade_skip": False,
+            "clade_skip_max_scale": PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
+            "clade_skip_hidden": PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
+        }
         for idx, c in enumerate(evo_cfgs[1:], start=1):
             for key in (
                 "hidden_dim",
@@ -3400,20 +3532,36 @@ def export_pvvep02_binary(
                 "pssm_skip_eps",
                 "pssm_skip_max_scale",
                 "pssm_skip_hidden",
+                "use_pssm_blosum",
+                "pssm_blosum_k",
+                "use_js_shrink",
+                "js_shrink_k",
                 "use_clade_skip",
                 "clade_skip_max_scale",
                 "clade_skip_hidden",
             ):
-                if c.get(key) != evo_ref_cfg.get(key):
+                dflt = evo_defaults.get(key)
+                if c.get(key, dflt) != evo_ref_cfg.get(key, dflt):
                     raise ValueError(
-                        f"PVVEP02 Evo member {idx} config mismatch on {key}: {c.get(key)} != {evo_ref_cfg.get(key)}"
+                        f"PVVEP02 Evo member {idx} config mismatch on {key}: "
+                        f"{c.get(key, dflt)} != {evo_ref_cfg.get(key, dflt)}"
                     )
         evo_use_pssm = bool(evo_ref_cfg.get("use_pssm_skip", False))
+        evo_use_pssm_blosum = bool(evo_ref_cfg.get("use_pssm_blosum", False))
+        evo_use_js_shrink = bool(evo_ref_cfg.get("use_js_shrink", False))
         evo_use_clade = bool(evo_ref_cfg.get("use_clade_skip", False))
+        if evo_use_pssm_blosum and not evo_use_pssm:
+            raise ValueError("PVVEP02 Evo checkpoint has use_pssm_blosum=True without use_pssm_skip=True")
         if evo_use_pssm:
             flags |= PVVEP02_FLAG_EVO_USE_PSSM_SKIP
         if evo_use_clade:
             flags |= PVVEP02_FLAG_EVO_USE_CLADE_SKIP
+        if evo_use_pssm_blosum:
+            flags |= PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM
+            evo_pssm_blosum_k = float(evo_ref_cfg.get("pssm_blosum_k", PVVEP02_DEFAULT_PSSM_BLOSUM_K))
+        if evo_use_js_shrink:
+            flags |= PVVEP02_FLAG_EVO_USE_JS_SHRINK
+            evo_js_shrink_k = float(evo_ref_cfg.get("js_shrink_k", PVVEP02_DEFAULT_JS_SHRINK_K))
 
         evo_hidden = int(evo_ref_cfg["hidden_dim"])
         evo_msg = int(evo_ref_cfg["msg_dim"])
@@ -3443,6 +3591,7 @@ def export_pvvep02_binary(
             edge_in_dim=evo_edge_in,
             use_pssm_skip=evo_use_pssm,
             pssm_skip_hidden=evo_pssm_h,
+            use_pssm_blosum=evo_use_pssm_blosum,
             use_clade_skip=evo_use_clade,
             clade_skip_hidden=evo_clade_h,
         )
@@ -3511,6 +3660,8 @@ def export_pvvep02_binary(
         neff_ramp_k=float(neff_ramp_k),
         rms_eps=float(rms_eps),
         rms_min_scale=float(rms_min_scale),
+        evo_pssm_blosum_k=float(evo_pssm_blosum_k),
+        evo_js_shrink_k=float(evo_js_shrink_k),
     )
     packed_hdr = header.pack()
 
@@ -3589,7 +3740,7 @@ def _cli() -> None:
     parser.add_argument("--out", required=True, help="Output .pvvep binary path")
     parser.add_argument(
         "--fusion-mode",
-        choices=("per_residue_convex", "global"),
+        choices=("per_residue_convex", "global", "c3d_gated_additive"),
         default="per_residue_convex",
         help="PVVEP02 late-fusion mode (default: per_residue_convex)",
     )

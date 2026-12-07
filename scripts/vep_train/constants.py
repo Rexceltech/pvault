@@ -36,6 +36,32 @@ NUM_PHYLO_SHELLS: int = 3
 SHALLOWEST_PHYLO_SHELL_IDX: int = 0
 NUM_AA_CHANNELS: int = 20
 AA_ALPHABET: str = "ACDEFGHIKLMNPQRSTVWY"
+# Canonical 20x20 NCBI BLOSUM62 integer half-bit scores in `AA_ALPHABET` (`0..20`) order,
+# bit-identical to `pvault_core::blosum::BLOSUM62_SCORES[0..20][0..20]`.
+BLOSUM62_20X20_SCORES: tuple[tuple[int, ...], ...] = (
+    (4, 0, -2, -1, -2, 0, -2, -1, -1, -1, -1, -2, -1, -1, -1, 1, 0, 0, -3, -2),  # A
+    (0, 9, -3, -4, -2, -3, -3, -1, -3, -1, -1, -3, -3, -3, -3, -1, -1, -1, -2, -2),  # C
+    (-2, -3, 6, 2, -3, -1, -1, -3, -1, -4, -3, 1, -1, 0, -2, 0, -1, -3, -4, -3),  # D
+    (-1, -4, 2, 5, -3, -2, 0, -3, 1, -3, -2, 0, -1, 2, 0, 0, -1, -2, -3, -2),  # E
+    (-2, -2, -3, -3, 6, -3, -1, 0, -3, 0, 0, -3, -4, -3, -3, -2, -2, -1, 1, 3),  # F
+    (0, -3, -1, -2, -3, 6, -2, -4, -2, -4, -3, 0, -2, -2, -2, 0, -2, -3, -2, -3),  # G
+    (-2, -3, -1, 0, -1, -2, 8, -3, -1, -3, -2, 1, -2, 0, 0, -1, -2, -3, -2, 2),  # H
+    (-1, -1, -3, -3, 0, -4, -3, 4, -3, 2, 1, -3, -3, -3, -3, -2, -1, 3, -3, -1),  # I
+    (-1, -3, -1, 1, -3, -2, -1, -3, 5, -2, -1, 0, -1, 1, 2, 0, -1, -2, -3, -2),  # K
+    (-1, -1, -4, -3, 0, -4, -3, 2, -2, 4, 2, -3, -3, -2, -2, -2, -1, 1, -2, -1),  # L
+    (-1, -1, -3, -2, 0, -3, -2, 1, -1, 2, 5, -2, -2, 0, -1, -1, -1, 1, -1, -1),  # M
+    (-2, -3, 1, 0, -3, 0, 1, -3, 0, -3, -2, 6, -2, 0, 0, 1, 0, -3, -4, -2),  # N
+    (-1, -3, -1, -1, -4, -2, -2, -3, -1, -3, -2, -2, 7, -1, -2, -1, -1, -2, -4, -3),  # P
+    (-1, -3, 0, 2, -3, -2, 0, -3, 1, -2, 0, 0, -1, 5, 1, 0, -1, -2, -2, -1),  # Q
+    (-1, -3, -2, 0, -3, -2, 0, -3, 2, -2, -1, 0, -2, 1, 5, -1, -1, -3, -3, -2),  # R
+    (1, -1, 0, 0, -2, 0, -1, -2, 0, -2, -1, 1, -1, 0, -1, 4, 1, -2, -3, -2),  # S
+    (0, -1, -1, -1, -2, -2, -2, -1, -1, -1, -1, 0, -1, -1, -1, 1, 5, 0, -2, -2),  # T
+    (0, -1, -3, -2, -1, -3, -3, 3, -2, 1, 1, -3, -2, -2, -3, -2, 0, 4, -3, -1),  # V
+    (-3, -2, -4, -3, 1, -2, -2, -3, -3, -2, -1, -4, -4, -2, -3, -3, -2, -3, 11, 2),  # W
+    (-2, -2, -3, -2, 3, -3, 2, -1, -2, -1, -1, -2, -3, -1, -2, -2, -2, -1, 2, 7),  # Y
+)
+assert len(BLOSUM62_20X20_SCORES) == NUM_AA_CHANNELS
+assert all(len(row) == NUM_AA_CHANNELS for row in BLOSUM62_20X20_SCORES)
 NUM_AUX_CONT_CHANNELS: int = 4
 NUM_TIER_SCALAR_CHANNELS: int = 4
 NUM_KINGDOM_RATE_CHANNELS: int = 2
@@ -76,21 +102,27 @@ PVVEP02_VERSION: int = 2
 PVVEP02_ALIGN: int = 64
 PVVEP02_HEADER_BYTES: int = 512
 PVVEP02_MAX_MEMBERS: int = 5
-PVVEP02_HEADER_RESERVED_BYTES: int = 232
+PVVEP02_HEADER_RESERVED_BYTES: int = 224
 
 PVVEP02_FLAG_HAS_STRUCT3D: int = 1 << 0
 PVVEP02_FLAG_HAS_EVO: int = 1 << 1
 PVVEP02_FLAG_EVO_USE_PSSM_SKIP: int = 1 << 2
 PVVEP02_FLAG_EVO_USE_CLADE_SKIP: int = 1 << 3
+PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM: int = 1 << 4
+PVVEP02_FLAG_EVO_USE_JS_SHRINK: int = 1 << 5
 PVVEP02_KNOWN_FLAGS_MASK: int = (
     PVVEP02_FLAG_HAS_STRUCT3D
     | PVVEP02_FLAG_HAS_EVO
     | PVVEP02_FLAG_EVO_USE_PSSM_SKIP
     | PVVEP02_FLAG_EVO_USE_CLADE_SKIP
+    | PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM
+    | PVVEP02_FLAG_EVO_USE_JS_SHRINK
 )
 
 PVVEP02_FUSION_GLOBAL: int = 0
 PVVEP02_FUSION_PER_RESIDUE_CONVEX: int = 1
+PVVEP02_FUSION_C3D_GATED_ADDITIVE: int = 2
+PVVEP02_FUSION_MODE_C3D_GATED_ADDITIVE: int = PVVEP02_FUSION_C3D_GATED_ADDITIVE
 PVVEP02_ENSEMBLE_MEAN_POTTS: int = 0
 PVVEP02_WEIGHT_DTYPE_FP32_BLIS: int = 0
 
@@ -109,6 +141,8 @@ PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM: float = 22.0
 PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN: int = 16
 PVVEP02_DEFAULT_PSSM_SKIP_EPS: float = 1.0e-3
 PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE: float = 2.0
+PVVEP02_DEFAULT_PSSM_BLOSUM_K: float = 16.0
+PVVEP02_DEFAULT_JS_SHRINK_K: float = 64.0
 PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN: int = 16
 PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE: float = 2.0
 
