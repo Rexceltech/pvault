@@ -523,7 +523,7 @@ fn compute_sheet_run_normals(
         let a = &seg_atoms[r];
         let raw = cross(sub(a.c, a.ca), sub(a.o, a.c));
         let len_sq = dot(raw, raw);
-        if len_sq < 1e-12 {
+        if !len_sq.is_finite() || len_sq < 1e-12 {
             sheet_normals[r] = None;
             continue;
         }
@@ -574,12 +574,14 @@ fn compute_anchored_roll_angles(seg_styles: &[ResolvedResidueStyle], scratch: &m
         };
         let proj = sub(raw_tgt, scale3(t_vec, dot(raw_tgt, t_vec)));
         let proj_len_sq = dot(proj, proj);
-        if proj_len_sq < 1e-8 {
+        if !proj_len_sq.is_finite() || proj_len_sq < 1e-8 {
             continue;
         }
         let tgt = scale3(proj, 1.0 / proj_len_sq.sqrt());
         let roll = dot(tgt, v_vec).atan2(dot(tgt, u_vec));
-        scratch.anchor_theta[k] = Some(roll);
+        if roll.is_finite() {
+            scratch.anchor_theta[k] = Some(roll);
+        }
     }
 }
 

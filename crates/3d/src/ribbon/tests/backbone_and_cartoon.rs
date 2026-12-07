@@ -513,7 +513,9 @@ fn branch_cut_coil_transition_and_antiparallel_sheet_arrowhead_regression() {
         atoms[31].c[1] - p30_dir[1],
         atoms[31].c[2] - p30_dir[2],
     ];
-    // Degenerate collinear (CA, C, O) on residue 29 -> zero peptide cross product.
+    // Degenerate collinear (CA, C, O) on residue 29 -> zero peptide cross product;
+    // missing carbonyl O ([f32::NAN; 3]) on residue 28 -> must never cascade NaN across segment.
+    atoms[28].o = [f32::NAN; 3];
     atoms[29].o = atoms[29].c;
 
     let mesh = build_ribbon_mesh(&RibbonMeshSpec::new(&seq, &atoms, &ss));
