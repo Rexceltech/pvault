@@ -1177,6 +1177,118 @@ class TestV2IndependentDualTowers(unittest.TestCase):
         expected = a_af[:, None] * 1.0 + b_af[:, None] * (-1.0)
         np.testing.assert_allclose(fused, np.broadcast_to(expected, (4, 20)), atol=1e-6)
 
+    def test_evo_pssm_skip_anticopy_gauge_grad_and_snapshot(self) -> None:
+        import torch
+
+        from vep_train.dataset import PvvshdCorpus
+        from vep_train.eval_disjoint_dev import _load_pytorch_checkpoint_model
+        from vep_train.features import ModalityDropoutConfig, make_sample_rng
+        from vep_train.model_v2 import (
+            EvoTowerV2,
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+            V2LossWeights,
+            build_evo_v2_sample_numpy,
+            collate_evo_v2_batch,
+            compute_v2_tower_losses,
+            count_v2_parameters,
+        )
+        from vep_train.train_v2 import TokenBatchConfig, V2TrainConfig, train_v2_model
+
+        # 1. Backward-compatible config deserialization + exact +132 param / L3 cache check
+        legacy_dict = EvoTowerV2Config().to_dict()
+        legacy_dict.pop("use_pssm_skip", None)
+        legacy_cfg = EvoTowerV2Config.from_dict(legacy_dict)
+        self.assertFalse(legacy_cfg.use_pssm_skip)
+
+        base_evo = EvoTowerV2(EvoTowerV2Config(use_pssm_skip=False))
+        skip_evo = EvoTowerV2(EvoTowerV2Config(use_pssm_skip=True))
+        base_cnt = count_v2_parameters(base_evo)
+        skip_cnt = count_v2_parameters(skip_evo)
+        self.assertEqual(skip_cnt["inference_params"] - base_cnt["inference_params"], 132)
+        s3d_cnt = count_v2_parameters(Struct3dTowerV2(Struct3dTowerV2Config()))
+        self.assertLessEqual(s3d_cnt["inference_mib_fp32"] + skip_cnt["inference_mib_fp32"], 16.0)
+
+        # 2. Strict INV-V2-ANTI-COPY-3 masked-column zeroing + zero-sum gauge + gradient flow
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = _build_pvvshd02_only_dev_dir(root, fold_ids=[0, 1, 0, 1])
+            train_shards = dev_root / "pvvshd02"
+            corpus = PvvshdCorpus(train_shards)
+            try:
+                samples = [
+                    build_evo_v2_sample_numpy(
+                        corpus[i],
+                        is_training=True,
+                        model_cfg=EvoTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8, use_pssm_skip=True),
+                        dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.50, shallow_shell_drop_prob=0.50),
+                        rng=make_sample_rng(999, 0, i),
+                    )
+                    for i in range(len(corpus))
+                ]
+            finally:
+                corpus.close()
+            batch = collate_evo_v2_batch(samples)
+            # Populate shell 1 with a distinct profile on active unmasked columns to verify multi-shell blend grads
+            sh_act = (batch["node_feat"][..., 71] > 0.5) & (batch["node_feat"][..., 60] > 0.5)
+            self.assertTrue(sh_act.any().item())
+            batch["node_feat"][sh_act, 20:40] = torch.roll(batch["node_feat"][sh_act, 0:20], shifts=3, dims=-1)
+            batch["node_feat"][sh_act, 61] = 1.0
+            small_cfg = EvoTowerV2Config.for_hidden_dim(16, num_layers=1, k_neighbors=8, use_pssm_skip=True)
+            model = EvoTowerV2(small_cfg)
+            skip_logits = model._compute_pssm_skip_logits(batch["node_feat"], batch["res_mask"])
+            self.assertTrue(torch.isfinite(skip_logits).all().item())
+            # Exact zero on every masked or padded residue (zero input-copy shortcut!)
+            masked_or_pad = batch["msa_col_masked"] | (~batch["res_mask"])
+            self.assertTrue(masked_or_pad.any().item())
+            self.assertEqual(float(skip_logits[masked_or_pad].abs().max().item()), 0.0)
+            # Non-zero & zero-mean on active unmasked columns
+            active_cols = batch["res_mask"] & (batch["node_feat"][..., 71] > 0.5) & (batch["node_feat"][..., 60:63].max(dim=-1).values > 0.5)
+            self.assertTrue(active_cols.any().item())
+            self.assertGreater(float(skip_logits[active_cols].abs().max().item()), 0.0)
+            self.assertLess(float(skip_logits[active_cols].mean(dim=-1).abs().max().item()), 1e-5)
+
+            out = model(batch)
+            self.assertLess(float(out.h_i[batch["res_mask"]].sum(dim=-1).abs().max().item()), 1e-4)
+            lw = V2LossWeights.for_tower(IndependentTowerKind.EVO_MSA)
+            loss_bd = compute_v2_tower_losses(out, batch, lw, tower_kind=IndependentTowerKind.EVO_MSA)
+            loss_bd.total.backward()
+            for p_name in ("pssm_shell_logits", "pssm_gate_fc1.weight", "pssm_gate_fc2.weight"):
+                param = dict(model.named_parameters())[p_name]
+                self.assertIsNotNone(param.grad, f"Missing grad for {p_name}")
+                self.assertTrue(torch.isfinite(param.grad).all().item())
+                self.assertGreater(float(param.grad.abs().max().item()), 0.0, f"Zero grad for {p_name}")
+
+            # 3. End-to-end snapshot saving & reload via eval_disjoint_dev loader
+            out_dir = root / "run_skip_snap"
+            t_cfg = V2TrainConfig(
+                tower_kind=IndependentTowerKind.EVO_MSA,
+                val_fold=1,
+                epochs=2,
+                amp="none",
+                num_workers=0,
+                eval_every=1,
+                dev_eval_epochs=(),
+                save_snapshot_epochs=(1,),
+                batch=TokenBatchConfig(max_tokens=512, max_batch_size=4, eval_max_tokens=512),
+            )
+            train_v2_model(
+                shards_dir=train_shards,
+                out_dir=out_dir,
+                model_cfg=small_cfg,
+                train_cfg=t_cfg,
+                device=torch.device("cpu"),
+            )
+            snap_path = out_dir / "epoch_001.pt"
+            self.assertTrue(snap_path.is_file())
+            loaded_model, _, loaded_meta = _load_pytorch_checkpoint_model(
+                snap_path, use_raw_weights=False, device_str="cpu", amp_mode="none"
+            )
+            self.assertTrue(loaded_model.cfg.use_pssm_skip)
+            self.assertEqual(loaded_meta["model_arch"], "pvvep02_evo")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -403,6 +403,10 @@ class EvoTowerV2Config:
     max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS
     dropout: float = 0.1
     ln_eps: float = PVVEP_DEFAULT_LN_EPS
+    use_pssm_skip: bool = False
+    pssm_skip_eps: float = 1.0e-3
+    pssm_skip_max_scale: float = 2.0
+    pssm_skip_hidden: int = 16
 
     def __post_init__(self) -> None:
         _validate_blis_dims(
@@ -422,6 +426,12 @@ class EvoTowerV2Config:
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
         if not math.isfinite(self.ln_eps) or self.ln_eps <= 0.0:
             raise ValueError(f"ln_eps must be finite > 0, got {self.ln_eps}")
+        if not math.isfinite(self.pssm_skip_eps) or self.pssm_skip_eps <= 0.0:
+            raise ValueError(f"pssm_skip_eps must be finite > 0, got {self.pssm_skip_eps}")
+        if not math.isfinite(self.pssm_skip_max_scale) or self.pssm_skip_max_scale <= 0.0:
+            raise ValueError(f"pssm_skip_max_scale must be finite > 0, got {self.pssm_skip_max_scale}")
+        if self.pssm_skip_hidden < 1:
+            raise ValueError(f"pssm_skip_hidden must be >= 1, got {self.pssm_skip_hidden}")
 
     @classmethod
     def for_hidden_dim(
@@ -432,6 +442,7 @@ class EvoTowerV2Config:
         k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS,
         max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
         dropout: float = 0.1,
+        use_pssm_skip: bool = False,
     ) -> EvoTowerV2Config:
         return cls(
             hidden_dim=hidden_dim,
@@ -443,6 +454,7 @@ class EvoTowerV2Config:
             k_neighbors=k_neighbors,
             max_rel_pos=max_rel_pos,
             dropout=dropout,
+            use_pssm_skip=use_pssm_skip,
         )
 
     @property
@@ -482,6 +494,10 @@ class EvoTowerV2Config:
             "max_rel_pos": self.max_rel_pos,
             "dropout": self.dropout,
             "ln_eps": self.ln_eps,
+            "use_pssm_skip": self.use_pssm_skip,
+            "pssm_skip_eps": self.pssm_skip_eps,
+            "pssm_skip_max_scale": self.pssm_skip_max_scale,
+            "pssm_skip_hidden": self.pssm_skip_hidden,
         }
 
     @classmethod
@@ -497,6 +513,10 @@ class EvoTowerV2Config:
             max_rel_pos=int(data["max_rel_pos"]),
             dropout=float(data.get("dropout", 0.1)),
             ln_eps=float(data.get("ln_eps", PVVEP_DEFAULT_LN_EPS)),
+            use_pssm_skip=bool(data.get("use_pssm_skip", False)),
+            pssm_skip_eps=float(data.get("pssm_skip_eps", 1.0e-3)),
+            pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", 2.0)),
+            pssm_skip_hidden=int(data.get("pssm_skip_hidden", 16)),
         )
 
 
@@ -1027,6 +1047,64 @@ class EvoTowerV2(nn.Module):
         self.head_indel_hmm = nn.Linear(d, NUM_INDEL_HMM_CHANNELS)
         self.head_ins_aa = nn.Linear(d, NUM_AA_CHANNELS)
 
+        if cfg.use_pssm_skip:
+            # Depth- & t_jet-gated 3-shell E_indep log-profile skip (+132 params, +528 B fp32).
+            # Strictly zeroed whenever has_msa_col == 0 (masked/padded) to preserve INV-V2-ANTI-COPY-3.
+            self.pssm_shell_logits: nn.Parameter | None = nn.Parameter(torch.zeros(NUM_PHYLO_SHELLS))
+            self.pssm_gate_fc1: nn.Linear | None = nn.Linear(6, cfg.pssm_skip_hidden)
+            self.pssm_gate_fc2: nn.Linear | None = nn.Linear(cfg.pssm_skip_hidden, 1)
+            nn.init.constant_(self.pssm_gate_fc2.bias, -1.1)  # 2.0 * sigmoid(-1.1) ~= 0.50 warm start
+        else:
+            self.pssm_shell_logits = None
+            self.pssm_gate_fc1 = None
+            self.pssm_gate_fc2 = None
+
+    def _compute_pssm_skip_logits(
+        self,
+        node_feat: Tensor,  # [B, L, 119]
+        res_mask: Tensor,  # [B, L] bool
+    ) -> Tensor:
+        """Computes fp32 depth- & t_jet-gated 3-shell zero-mean log-profile skip (0 on masked cols)."""
+        assert self.pssm_shell_logits is not None
+        assert self.pssm_gate_fc1 is not None
+        assert self.pssm_gate_fc2 is not None
+        with torch.amp.autocast(device_type=node_feat.device.type, enabled=False):
+            nf32 = node_feat.to(torch.float32)
+            b_sz, l_sz, _ = nf32.shape
+            shells = nf32[..., : NUM_PHYLO_SHELLS * NUM_AA_CHANNELS].reshape(
+                b_sz, l_sz, NUM_PHYLO_SHELLS, NUM_AA_CHANNELS
+            )
+            shell_present = nf32[..., 60:63] > 0.5
+            any_shell = shell_present.any(dim=-1)
+            has_col = nf32[..., 71] > 0.5
+            active = res_mask.to(torch.bool) & has_col & any_shell
+
+            shell_logits = self.pssm_shell_logits.to(torch.float32).view(1, 1, NUM_PHYLO_SHELLS)
+            masked_logits = torch.where(
+                shell_present,
+                shell_logits.expand(b_sz, l_sz, NUM_PHYLO_SHELLS),
+                torch.full((b_sz, l_sz, NUM_PHYLO_SHELLS), -1.0e9, device=nf32.device, dtype=torch.float32),
+            )
+            w_sh = F.softmax(masked_logits, dim=-1) * shell_present.to(torch.float32)
+            w_sh = w_sh / w_sh.sum(dim=-1, keepdim=True).clamp_min(1.0e-8)
+
+            p_bar = (shells * w_sh.unsqueeze(-1)).sum(dim=-2).clamp_min(0.0)
+            p_sum = p_bar.sum(dim=-1, keepdim=True)
+            p_norm = torch.where(
+                p_sum > 1.0e-6,
+                p_bar / p_sum.clamp_min(1.0e-6),
+                torch.full_like(p_bar, 1.0 / float(NUM_AA_CHANNELS)),
+            )
+            log_p = torch.log(p_norm + float(self.cfg.pssm_skip_eps))
+            log_p_centered = log_p - log_p.mean(dim=-1, keepdim=True)
+
+            # Gate inputs: [shell_log1p_neff(3), tier_log1p_neff(1), t_jet(1), gap_frac(1)]
+            gate_in = torch.cat((nf32[..., 63:68], nf32[..., 69:70]), dim=-1)
+            gate = float(self.cfg.pssm_skip_max_scale) * torch.sigmoid(
+                self.pssm_gate_fc2(F.gelu(self.pssm_gate_fc1(gate_in)))
+            )
+            return (gate * log_p_centered) * active.unsqueeze(-1).to(torch.float32)
+
     def encode_backbone(
         self,
         node_feat: Tensor,  # [B, L, 119]
@@ -1086,6 +1164,8 @@ class EvoTowerV2(nn.Module):
         )
 
         h_raw = self.head_h(h_out)
+        if self.cfg.use_pssm_skip:
+            h_raw = h_raw.to(torch.float32) + self._compute_pssm_skip_logits(batch["node_feat"], res_mask)
         j_raw = self.head_j2(F.gelu(self.head_j1(e_out)))
         h_i, j_ij = symmetrize_and_gauge_potts(
             h_raw=h_raw,

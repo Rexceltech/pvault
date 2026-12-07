@@ -1022,6 +1022,7 @@ class V2TrainConfig:
     max_nonfinite_steps: int = 20
     eval_every: int = 5
     dev_eval_epochs: tuple[int, ...] = DEFAULT_DEV_EVAL_EPOCHS
+    save_snapshot_epochs: tuple[int, ...] = ()
     select_metric: V2SelectMetric | None = None
     partner_dropout_prob: float = 0.50
     pocket_dropout_prob: float = 0.50
@@ -1103,6 +1104,7 @@ class V2TrainConfig:
             "max_nonfinite_steps": self.max_nonfinite_steps,
             "eval_every": self.eval_every,
             "dev_eval_epochs": list(self.dev_eval_epochs),
+            "save_snapshot_epochs": list(self.save_snapshot_epochs),
             "select_metric": self.resolved_select_metric.value,
             "partner_dropout_prob": self.partner_dropout_prob,
             "pocket_dropout_prob": self.pocket_dropout_prob,
@@ -1590,6 +1592,7 @@ def train_v2_model(
     amp_enabled = (train_cfg.amp == "bf16") and (device.type == "cuda")
     use_aux = (tower_kind is IndependentTowerKind.STRUCT_3D) and lw.any_aux_enabled()
     dev_eval_set = set(int(e) for e in train_cfg.dev_eval_epochs)
+    snapshot_epoch_set = set(int(e) for e in train_cfg.save_snapshot_epochs)
     consecutive_nonfinite = 0
     last_eval: dict[str, Any] | None = None
     final_eval_best: dict[str, Any] | None = None
@@ -1756,6 +1759,28 @@ def train_v2_model(
                 }
                 atomic_save_checkpoint(best_ckpt_path, best_payload)
 
+            snapshot_fname: str | None = None
+            if epoch in snapshot_epoch_set:
+                snapshot_fname = f"epoch_{epoch:03d}.pt"
+                snap_payload: dict[str, Any] = {
+                    "model_arch": tower_kind.model_arch,
+                    "tower_kind": tower_kind.value,
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "select_metric_name": select_metric.value,
+                    "best_val_metric": best_val_metric,
+                    "best_epoch": best_epoch,
+                    "best_step": best_step,
+                    "weights_source": weights_source,
+                    "model_config": model_cfg.to_dict(),
+                    "train_config": train_cfg.to_dict(),
+                    "param_counts": param_counts,
+                    "model_state_dict": ema_full_sd if ema_full_sd is not None else raw_sd_cpu,
+                    "ema_state_dict": ema_full_sd,
+                    "eval": val_report,
+                }
+                atomic_save_checkpoint(out_p / snapshot_fname, snap_payload)
+
             # ---- (c) Failure-isolated diagnostic on-GPU `vep_disjoint_dev` eval ----
             dev_eval_res: dict[str, Any] | None = None
             dev_eval_error: str | None = None
@@ -1807,9 +1832,12 @@ def train_v2_model(
             }
             metrics_rows.append(row)
             atomic_write_metrics_jsonl(metrics_path, metrics_rows)
+            snap_files = ["last.pt", "best.pt", "metrics.jsonl", "eval_best.json"]
+            if snapshot_fname is not None:
+                snap_files.append(snapshot_fname)
             hf_syncer.enqueue_epoch_snapshot(
                 epoch,
-                ("last.pt", "best.pt", "metrics.jsonl", "eval_best.json"),
+                tuple(snap_files),
             )
 
             # Concise structured progress line
@@ -1946,6 +1974,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default="10,25,50,100",
         help="Comma-separated epochs for diagnostic on-GPU vep_disjoint_dev evaluation",
     )
+    parser.add_argument(
+        "--save-snapshot-epochs",
+        default="",
+        help="Optional comma-separated epochs to persist standalone EMA snapshots (epoch_NNN.pt)",
+    )
+    parser.add_argument(
+        "--evo-pssm-skip",
+        action="store_true",
+        help="Enable depth- & t_jet-gated 3-shell E_indep log-profile skip into EvoTowerV2 h_raw",
+    )
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--lr-min", type=float, default=2.0e-5)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -2017,6 +2055,7 @@ def _cli() -> None:
             num_layers=num_layers,
             k_neighbors=args.k_neighbors,
             dropout=args.dropout,
+            use_pssm_skip=bool(args.evo_pssm_skip),
         )
 
     base_lw = V2LossWeights.for_tower(tower_kind)
@@ -2063,6 +2102,7 @@ def _cli() -> None:
         max_nonfinite_steps=args.max_nonfinite_steps,
         eval_every=args.eval_every,
         dev_eval_epochs=_parse_int_csv(args.dev_eval_epochs),
+        save_snapshot_epochs=_parse_int_csv(args.save_snapshot_epochs),
         select_metric=select_metric,
         partner_dropout_prob=args.partner_dropout_prob,
         pocket_dropout_prob=args.pocket_dropout_prob,
