@@ -18,6 +18,9 @@ pub(crate) mod surface_and_evolution;
 pub use codes::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 #[cfg(test)]
 pub(crate) use one_d_and_topology::append_signal_peptide_diagnostics;
+pub(crate) use one_d_and_topology::{
+    emit_host_compatibility_skipped, emit_secreted_signal_peptide_deleted_conflicts,
+};
 #[cfg(test)]
 pub(crate) use sink::CheckEmission;
 pub(crate) use sink::{DiagnosticSink, partition_check_emissions};

@@ -257,6 +257,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
+    pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
@@ -440,6 +441,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         pdom_znf_spans: pdom.pdom_znf_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
+        domains: &model.domains,
     };
     let mut motifs = partition_chain_motifs(&input.spine.matched_motifs, &ctx);
     if model.verified_3d_cofactor_spans.is_empty() {
@@ -641,10 +643,11 @@ fn is_span_refuted_in_3d(
 }
 
 fn append_curated_liability_motifs(
-    ctx: &ContextualMotifContext<'_>,
+    env: &CatalogMotifCollectEnv<'_>,
     active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
+    let ctx = env.ctx;
     let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
         && !ctx.has_signal_peptide
         && ctx.tm_helices == 0;
@@ -696,6 +699,11 @@ fn append_curated_liability_motifs(
                 if both_cys_occupied {
                     continue;
                 }
+            }
+            if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::HydrophobicPatch6
+                && is_hydrophobic_patch_6_suppressed(sp, env)
+            {
+                continue;
             }
             if first_span.is_none() {
                 first_span = Some(sp);
@@ -951,13 +959,57 @@ pub(crate) fn partition_chain_motifs(
         }
     }
 
-    append_curated_liability_motifs(ctx, &active_metal_spans, &mut liability_motifs);
+    append_curated_liability_motifs(&env, &active_metal_spans, &mut liability_motifs);
     append_sea_autoproteolysis_if_eligible(ctx, &ploop_spans, &mut liability_motifs);
     PartitionedChainMotifs {
         liability_motifs,
         cofactors,
         nglyc_sequon_spans,
     }
+}
+
+/// Returns `true` iff a `@hydrophobic_patch_6` 1D match span should be suppressed because it is
+/// either (a) part of a confirmed transmembrane helix under `Membrane` intent (`ADRB2` TM4) or
+/// (b) verified buried in 3D (`>= 50%` of residues mapped to modeled `ProjectedDomain3d::per_res_hse`
+/// with zero `ResidueBurialClass::Surface` residues, e.g., `TorA` `9H4T` `386..=391`) (`P1-4`).
+fn is_hydrophobic_patch_6_suppressed(sp: ConstructSpan1, env: &CatalogMotifCollectEnv<'_>) -> bool {
+    let ctx = env.ctx;
+    if ctx.intent == ConstructCompartmentIntent::Membrane
+        && env.sorted_tm_spans.iter().any(|tm| tm.overlaps(sp))
+    {
+        return true;
+    }
+    if ctx.domains.is_empty() {
+        return false;
+    }
+    let s0 = usize::from(sp.start_1based().saturating_sub(1));
+    let e0 = usize::from(sp.end_1based());
+    let span_len = e0.saturating_sub(s0);
+    if span_len == 0 {
+        return false;
+    }
+    let mut mapped = 0usize;
+    for q0 in s0..e0 {
+        let mut hse_opt: Option<u8> = None;
+        for dom in ctx.domains {
+            if let Some(local_q) = dom.residue_map.construct0_to_local(q0)
+                && let Some(a_idx) = dom.projection.construct_to_atom_usize(local_q)
+                && let Some(spot) = dom.per_res_hse.get(a_idx)
+            {
+                hse_opt = Some(spot.hse_up);
+                break;
+            }
+        }
+        if let Some(hse_up) = hse_opt {
+            mapped += 1;
+            if pvault_core::epistasis::ResidueBurialClass::from_hse_up(u16::from(hse_up))
+                == pvault_core::epistasis::ResidueBurialClass::Surface
+            {
+                return false;
+            }
+        }
+    }
+    mapped.saturating_mul(2) >= span_len
 }
 
 fn collect_matched_catalog_motif(
@@ -976,9 +1028,10 @@ fn collect_matched_catalog_motif(
         pvault_query::prosite::MotifCategory::ConstructLiability
             | pvault_query::prosite::MotifCategory::ProteaseCleavage
     ) {
-        // Single `@free_dithiol_cx2c` and `@n_glycosylation` emitter (`INV-COF-SSOT-REDOX-3`):
-        // defer both to `append_curated_liability_motifs`.
-        if m.id == "free_dithiol_cx2c" || m.id == "n_glycosylation" {
+        // Single `@free_dithiol_cx2c`, `@n_glycosylation`, and `@hydrophobic_patch_6` emitter
+        // (`INV-COF-SSOT-REDOX-3`, `P1-4`): defer all three to `append_curated_liability_motifs`.
+        if m.id == "free_dithiol_cx2c" || m.id == "n_glycosylation" || m.id == "hydrophobic_patch_6"
+        {
             return;
         }
         let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());

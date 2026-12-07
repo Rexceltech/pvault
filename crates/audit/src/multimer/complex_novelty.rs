@@ -191,6 +191,113 @@ pub(crate) fn format_homolog_complex_novelty_note(
     )
 }
 
+/// Minimum composite multi-domain experimental PDB coverage (`80%`) across `>= 2` high-identity
+/// (`>= 85%`) domains required to replace the single-chain "unmodeled domains/regions remain
+/// novel" monomer novelty note (`P1-5`, `INV-W6-NOVELTY-SSOT-3`).
+const COMPOSITE_PDB_NOVELTY_COV_FLOOR_PCT: u8 = 80;
+
+/// Single post-Stage-2 novelty reconciler SSOT (`INV-W6-NOVELTY-SSOT-3`), replacing split
+/// `reconcile_homolog_complex_novelty_after_chains` and `downgrade_truncated_monomer_novelty`:
+/// 1. Multimer `HomologComplexKnown`: refreshes exact `min..max%` subunit coverage note.
+/// 2. Monomer with truncated globular domain: downgrades `AlreadySolved` / `NovelMonomer` to
+///    `HomologTemplateKnown` (when an experimental PDB template exists) or `None` (AFDB-only),
+///    clearing `monomer_assembly_outcome`.
+/// 3. Monomer `NovelMonomer` with a severed Pfam `.pdom` domain (`< 50%` HMM profile length):
+///    downgrades to `None` so truncated fragments never claim `"novel_monomer"`.
+/// 4. Monomer `HomologTemplateKnown` with verified `>= 80%` composite PDB coverage across `>= 2`
+///    high-identity experimental domains (`gfp_linker_ubq`): rewrites `novelty_note` to report
+///    composite multi-domain PDB coverage without contradicting `MULTIDOMAIN_COMPOSITE_3D_PROJECTION`.
+pub(crate) fn reconcile_post_stage2_novelty(
+    stoichiometry: crate::ComplexStoichiometryKind,
+    valid_summaries: &[crate::ChainEvaluatedSummary],
+    novelty_eval: &mut PdbNoveltyEvaluation,
+) {
+    if stoichiometry.is_multimer() {
+        if novelty_eval.novelty_status == ConstructNoveltyStatus::HomologComplexKnown
+            && let Some(denom_clause) = novelty_eval.homolog_denom_clause.as_deref()
+            && let Some(top_asm) = novelty_eval.shared_pdb_assemblies.first()
+        {
+            novelty_eval.novelty_note = format_homolog_complex_novelty_note(
+                novelty_eval.shared_pdb_assemblies.len(),
+                top_asm,
+                denom_clause,
+            );
+        }
+        return;
+    }
+
+    if valid_summaries
+        .iter()
+        .any(|s| s.has_truncated_globular_domain)
+        && matches!(
+            novelty_eval.novelty_status,
+            ConstructNoveltyStatus::AlreadySolved | ConstructNoveltyStatus::NovelMonomer
+        )
+    {
+        let has_exp_pdb = !novelty_eval.shared_pdb_assemblies.is_empty()
+            || valid_summaries.first().is_some_and(|s| {
+                s.primary_template_source
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
+            });
+        let tpl_label = novelty_eval
+            .shared_pdb_assemblies
+            .first()
+            .map(|a| format!("PDB {}", a.pdb_id))
+            .or_else(|| {
+                valid_summaries.first().and_then(|s| {
+                    let acc = s.primary_template_accession.as_deref()?;
+                    let src_tag = s
+                        .primary_template_source
+                        .map_or("template", pvault_core::types::StructureSource::as_str);
+                    Some(format!("{src_tag} {acc}"))
+                })
+            })
+            .unwrap_or_else(|| "experimental PDB template".to_owned());
+        novelty_eval.monomer_assembly_outcome = MonomerAssemblyOutcome::None;
+        if has_exp_pdb {
+            novelty_eval.novelty_status = ConstructNoveltyStatus::HomologTemplateKnown;
+            novelty_eval.novelty_note = format!(
+                "Truncated globular construct aligns to full-length {tpl_label}, which covers the intact reference fold rather than this severed fragment."
+            );
+        } else {
+            novelty_eval.novelty_status = ConstructNoveltyStatus::None;
+            novelty_eval.novelty_note = format!(
+                "Truncated globular construct aligns to full-length {tpl_label}; severed fragment is not classified as a novel monomer."
+            );
+        }
+        return;
+    }
+
+    if novelty_eval.novelty_status == ConstructNoveltyStatus::NovelMonomer
+        && let Some(pfam_label) = valid_summaries
+            .iter()
+            .find_map(|s| s.severed_pfam_domain_label.as_deref())
+    {
+        novelty_eval.novelty_status = ConstructNoveltyStatus::None;
+        novelty_eval.monomer_assembly_outcome = MonomerAssemblyOutcome::None;
+        novelty_eval.novelty_note = format!(
+            "Construct covers < 50% of canonical Pfam domain {pfam_label}; severed domain fragment is not classified as a novel monomer."
+        );
+        return;
+    }
+
+    if novelty_eval.novelty_status == ConstructNoveltyStatus::HomologTemplateKnown
+        && let Some(summary) = valid_summaries.first()
+        && summary.composite_pdb_domain_count >= 2
+        && summary.composite_pdb_coverage_pct >= COMPOSITE_PDB_NOVELTY_COV_FLOOR_PCT
+        && let Some(top) = novelty_eval.shared_pdb_assemblies.first()
+    {
+        novelty_eval.novelty_note = format!(
+            "No single experimental PDB chain spans the full fusion (top single-chain PDB template {} covers {}% at {}% sequence identity), but {} independent high-identity experimental PDB domains collectively cover {}% of the construct; only the inter-domain linker/orientation remains unmodeled.",
+            top.pdb_id,
+            top.max_cov_query,
+            top.max_pct_id_1d,
+            summary.composite_pdb_domain_count,
+            summary.composite_pdb_coverage_pct,
+        );
+    }
+}
+
 /// Minimum 1D sequence identity (`80%`) on both subunits required for a shared PDB assembly to
 /// qualify as a verified membrane co-complex bridging a soluble accessory partner to a TM-positive
 /// subunit (`INV-AUDIT-ADT-TRUST-7`).
@@ -492,7 +599,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
         };
         PdbNoveltyEvaluation {
-            novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
+            novelty_status: ConstructNoveltyStatus::HomologTemplateKnown,
             novelty_note,
             homolog_denom_clause: None,
             shared_pdb_assemblies: assemblies,

@@ -5,10 +5,12 @@ mod complex_novelty;
 mod pairing_and_cofactors;
 mod templates;
 
+#[cfg(test)]
+pub(crate) use complex_novelty::format_homolog_complex_novelty_note;
 pub(crate) use complex_novelty::{
     MAX_WIRE_SHARED_PDB_ASSEMBLIES, assembly_covered_chain_subset,
-    find_unbridged_membrane_soluble_chains, format_homolog_complex_novelty_note,
-    rank_monomer_pdb_novelty_hit_indices, select_subset_diverse_wire_assemblies,
+    find_unbridged_membrane_soluble_chains, rank_monomer_pdb_novelty_hit_indices,
+    reconcile_post_stage2_novelty, select_subset_diverse_wire_assemblies,
 };
 #[cfg(test)]
 pub(crate) use pairing_and_cofactors::classify_chain_conflict_compartment_from_summary;
@@ -40,7 +42,7 @@ pub(super) const MAX_P1D_FALLBACK_STEMS_PER_CLASS: usize = 512;
 pub(super) const MAX_CATALOG_STEMS_FOR_NOVELTY: usize = 6;
 
 /// Same-fold TM-score floor (`Xu & Zhang, 2010, Bioinformatics 26:889-895`) and minimum alignment
-/// length for promoting a monomer experimental PDB hit to `HomologComplexKnown` (`INV-1B-4`).
+/// length for promoting a monomer experimental PDB hit to `HomologTemplateKnown` (`INV-1B-4`).
 const MONOMER_NOVELTY_MIN_TM_SCORE: f32 = 0.50;
 const MONOMER_NOVELTY_MIN_ALIGNED_LEN: u32 = 30;
 /// High-identity twilight-zone short-alignment branch (`Rost, 1999, Protein Eng. 12:85-94`)

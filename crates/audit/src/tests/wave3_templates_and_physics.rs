@@ -1593,7 +1593,7 @@ fn wave4c_req3_end_to_end_sp_precursor_secreted_vs_cytosolic() {
     assert_eq!(rep_cyto.shared_pdb_assemblies[0].max_cov_query, 78);
     assert_eq!(
         rep_cyto.novelty_status,
-        crate::ConstructNoveltyStatus::HomologComplexKnown
+        crate::ConstructNoveltyStatus::HomologTemplateKnown
     );
 }
 

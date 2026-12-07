@@ -394,10 +394,10 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 89] = [
     CuratedMotifEntry {
         id: "hydrophobic_patch_6",
         category: MotifCategory::ConstructLiability,
-        name: "6-Residue Exposed Hydrophobic Patch",
+        name: "6-Residue Hydrophobic Tract",
         pattern: "[LIVMFW]{6,10}",
         prosite_accession: None,
-        description: "Continuous run of 6-10 bulky aliphatic/aromatic residues prone to aggregation",
+        description: "Continuous 1D run of 6-10 bulky aliphatic/aromatic residues (surface exposure requires 3D verification)",
     },
     CuratedMotifEntry {
         id: "n_term_pyro_gln",

@@ -16,7 +16,10 @@ use crate::fasta_input::{
 };
 use crate::stage0::BatchValidationFinding;
 use pvault_core::biophysics::NucleotideLikelihoodEvidence;
-use pvault_core::dna::{DnaInputMode, PrematureStopTruncation};
+use pvault_core::dna::{
+    DnaInputMode, DnaReadingFrame, DnaTranslTable, ForwardMissingAtgEvidence,
+    PrematureStopTruncation,
+};
 use pvault_core::epistasis::{
     BatchOutlierKind, BatchVariantStatus, ConstructBatchRankEntry, WindowedDmsReport,
 };
@@ -83,7 +86,24 @@ pub(crate) enum InputValidationFinding {
         trunc: PrematureStopTruncation,
         cds_start_bp1: u32,
         cds_end_bp1: u32,
-        frame: i8,
+        frame: DnaReadingFrame,
+    },
+    DnaReverseStrandOrfSelected {
+        chain_id: u32,
+        header: String,
+        residues_len: usize,
+        frame: DnaReadingFrame,
+        cds_start_bp1: u32,
+        cds_end_bp1: u32,
+    },
+    DnaNoForwardStartCodon {
+        chain_id: u32,
+        header: String,
+        residues_len: usize,
+        selected_frame: DnaReadingFrame,
+        selected_aa_len: u16,
+        evidence: ForwardMissingAtgEvidence,
+        transl_table: DnaTranslTable,
     },
     InternalStopCodons {
         origin: SequenceOrigin,
@@ -195,15 +215,16 @@ fn format_dna_premature_stop_truncation(
     residues_len: usize,
     trunc: PrematureStopTruncation,
     cds_span_bp1: (u32, u32),
-    frame: i8,
+    frame: DnaReadingFrame,
 ) -> AuditConflictDto {
     let (cds_start_bp1, cds_end_bp1) = cds_span_bp1;
     let span_pos1 = trunc
         .stop_codon_pos1
         .clamp(1, u16::try_from(residues_len.max(1)).unwrap_or(u16::MAX));
+    let frame_i8 = frame.as_i8();
     let detail = if trunc.shifted_to_downstream_orf {
         format!(
-            "Detected {} upstream premature internal stop codon ('*') in forward coding DNA chain '{header}' (first at bp {}, codon {}); longest_orf shifted downstream to bp {cds_start_bp1}..={cds_end_bp1} (frame {frame:+}) instead of translating from the original start codon.",
+            "Detected {} upstream premature internal stop codon ('*') in forward coding DNA chain '{header}' (first at bp {}, codon {}); longest_orf shifted downstream to bp {cds_start_bp1}..={cds_end_bp1} (frame {frame_i8:+}) instead of translating from the original start codon.",
             trunc.stop_count, trunc.stop_bp1, trunc.stop_codon_pos1,
         )
     } else {
@@ -217,6 +238,56 @@ fn format_dna_premature_stop_truncation(
         point_span(Some(span_pos1)),
         AuditConflictCode::InternalStopCodon,
         detail,
+    )
+}
+
+fn format_dna_no_forward_start_codon(
+    chain_id: u32,
+    header: &str,
+    residues_len: usize,
+    selected_frame: DnaReadingFrame,
+    selected_aa_len: u16,
+    evidence: ForwardMissingAtgEvidence,
+    transl_table: DnaTranslTable,
+) -> AuditConflictDto {
+    let lead = core::str::from_utf8(&evidence.leading_codon).unwrap_or("???");
+    let fwd_frame = evidence.forward_frame.as_i8();
+    let rev_frame = selected_frame.as_i8();
+    let hint = if matches!(&evidence.leading_codon, b"GTG" | b"TTG")
+        && transl_table == DnaTranslTable::Standard1
+    {
+        " If this is a prokaryotic GTG/TTG alternative-start CDS, pass `host=\"e_coli\"` or `transl_table=\"bacterial_11\"`; otherwise supply a canonical forward ATG start codon or use `dna_input_mode=\"frame1\"`."
+    } else {
+        " Supply a canonical forward ATG start codon or use `dna_input_mode=\"frame1\"` if the forward reading frame is an N-terminally truncated CDS."
+    };
+    AuditConflictDto::for_chain_span(
+        chain_id,
+        full_chain_span(residues_len),
+        AuditConflictCode::NoForwardStartCodon,
+        format!(
+            "No canonical forward start codon ('ATG') found in DNA chain '{header}' under table '{}'; longest_orf jumped to a shorter antisense ORF on reverse frame {rev_frame:+} ({selected_aa_len} aa) despite an uninterrupted forward frame {fwd_frame:+} coding span of {} aa starting with '{lead}'.{hint}",
+            transl_table.as_str(),
+            evidence.forward_uninterrupted_aa_len,
+        ),
+    )
+}
+
+fn format_dna_reverse_strand_orf_obs(
+    chain_id: u32,
+    header: &str,
+    residues_len: usize,
+    frame: DnaReadingFrame,
+    cds_start_bp1: u32,
+    cds_end_bp1: u32,
+) -> AuditObservationDto {
+    let frame_i8 = frame.as_i8();
+    AuditObservationDto::for_chain_span(
+        chain_id,
+        full_chain_span(residues_len),
+        AuditObservationCode::ReverseStrandOrfSelected,
+        format!(
+            "Translated DNA chain '{header}' from reverse-complement reading frame {frame_i8:+} (bp {cds_start_bp1}..={cds_end_bp1}, {residues_len} aa). Verify strand orientation if a forward-strand CDS was intended."
+        ),
     )
 }
 
@@ -428,28 +499,8 @@ fn format_non_iupac_stripped_obs(
     )
 }
 
-fn format_input_validation_conflict(finding: &InputValidationFinding) -> Option<AuditConflictDto> {
+fn format_dna_input_conflict(finding: &InputValidationFinding) -> Option<AuditConflictDto> {
     match finding {
-        InputValidationFinding::EmptyAuditInput => Some(AuditConflictDto::for_complex(
-            AuditConflictCode::EmptySequence,
-            "No amino acid sequence provided for construct audit.".to_owned(),
-        )),
-        InputValidationFinding::EmptyRecord {
-            raw_record_idx,
-            header,
-            syntax,
-        } => Some(format_empty_record(*raw_record_idx, header, *syntax)),
-        InputValidationFinding::InvalidRawSegment {
-            raw_record_idx,
-            preview,
-            rejection,
-            alphabet,
-        } => Some(format_invalid_raw_segment(
-            *raw_record_idx,
-            preview,
-            *rejection,
-            *alphabet,
-        )),
         InputValidationFinding::ExplicitDnaRejected {
             raw_record_idx,
             header,
@@ -478,6 +529,52 @@ fn format_input_validation_conflict(finding: &InputValidationFinding) -> Option<
             *trunc,
             (*cds_start_bp1, *cds_end_bp1),
             *frame,
+        )),
+        InputValidationFinding::DnaNoForwardStartCodon {
+            chain_id,
+            header,
+            residues_len,
+            selected_frame,
+            selected_aa_len,
+            evidence,
+            transl_table,
+        } => Some(format_dna_no_forward_start_codon(
+            *chain_id,
+            header,
+            *residues_len,
+            *selected_frame,
+            *selected_aa_len,
+            *evidence,
+            *transl_table,
+        )),
+        _ => None,
+    }
+}
+
+fn format_input_validation_conflict(finding: &InputValidationFinding) -> Option<AuditConflictDto> {
+    if let Some(dna_conflict) = format_dna_input_conflict(finding) {
+        return Some(dna_conflict);
+    }
+    match finding {
+        InputValidationFinding::EmptyAuditInput => Some(AuditConflictDto::for_complex(
+            AuditConflictCode::EmptySequence,
+            "No amino acid sequence provided for construct audit.".to_owned(),
+        )),
+        InputValidationFinding::EmptyRecord {
+            raw_record_idx,
+            header,
+            syntax,
+        } => Some(format_empty_record(*raw_record_idx, header, *syntax)),
+        InputValidationFinding::InvalidRawSegment {
+            raw_record_idx,
+            preview,
+            rejection,
+            alphabet,
+        } => Some(format_invalid_raw_segment(
+            *raw_record_idx,
+            preview,
+            *rejection,
+            *alphabet,
         )),
         InputValidationFinding::InternalStopCodons {
             origin,
@@ -641,6 +738,21 @@ fn format_input_validation_observation(
             *dup_len,
             *first_len,
         )),
+        InputValidationFinding::DnaReverseStrandOrfSelected {
+            chain_id,
+            header,
+            residues_len,
+            frame,
+            cds_start_bp1,
+            cds_end_bp1,
+        } => Some(format_dna_reverse_strand_orf_obs(
+            *chain_id,
+            header,
+            *residues_len,
+            *frame,
+            *cds_start_bp1,
+            *cds_end_bp1,
+        )),
         InputValidationFinding::AuditInputTruncated { raw_chain_count } => {
             Some(format_audit_input_truncated_obs(*raw_chain_count))
         }
@@ -655,6 +767,7 @@ fn format_input_validation_finding(finding: &InputValidationFinding) -> Material
         | InputValidationFinding::InvalidRawSegment { .. }
         | InputValidationFinding::ExplicitDnaRejected { .. }
         | InputValidationFinding::DnaPrematureStopTruncation { .. }
+        | InputValidationFinding::DnaNoForwardStartCodon { .. }
         | InputValidationFinding::InternalStopCodons { .. }
         | InputValidationFinding::NucleotideLike { .. }
         | InputValidationFinding::CpGMicrosatelliteRepeat { .. } => {
@@ -667,6 +780,7 @@ fn format_input_validation_finding(finding: &InputValidationFinding) -> Material
         InputValidationFinding::ExcessiveAmbiguity { .. }
         | InputValidationFinding::PartialAmbiguity { .. }
         | InputValidationFinding::TooShortPeptide { .. }
+        | InputValidationFinding::DnaReverseStrandOrfSelected { .. }
         | InputValidationFinding::AlignmentGapsStripped { .. }
         | InputValidationFinding::FastaColonSeparatorIgnored { .. }
         | InputValidationFinding::NonIupacCharactersStripped { .. }

@@ -526,6 +526,58 @@ fn emit_present_sp_diagnostic(
     }
 }
 
+/// Closed 1-byte classifier of unmodeled N-terminal leaders outside the Sec/SPI-only 1D HMM
+/// scope (`B3`, `INV-W6-ADT-NICHE-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum UnscoredNtermLeaderKind {
+    /// Bacterial periplasmic or outer-membrane leader (Sec/SPII lipoprotein or Tat twin-arginine).
+    BacterialNonSecSpi = 1,
+    /// Eukaryotic mitochondrial or chloroplast/plastid organelle transit peptide (excluding
+    /// multi-compartment nuclear/ER IDR proteins such as `P53_HUMAN`).
+    EukaryoticOrganelleTransit = 2,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<UnscoredNtermLeaderKind>() == 1);
+    assert!(core::mem::size_of::<Option<UnscoredNtermLeaderKind>>() == 1);
+};
+
+impl UnscoredNtermLeaderKind {
+    /// Deterministic precedence: `BacterialNonSecSpi` before `EukaryoticOrganelleTransit`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn classify(flags: CompartmentHintFlags) -> Option<Self> {
+        if flags.is_bacterial_envelope_non_cytosolic() {
+            Some(Self::BacterialNonSecSpi)
+        } else if flags.is_organelle_non_secretory()
+            && !flags.contains(CompartmentHintFlags::NUCLEUS)
+            && !flags.contains(CompartmentHintFlags::NUCLEAR_ADJECTIVE)
+        {
+            Some(Self::EukaryoticOrganelleTransit)
+        } else {
+            None
+        }
+    }
+
+    fn format_skipped_message(self, span: ConstructSpan1) -> String {
+        match self {
+            Self::BacterialNonSecSpi => format!(
+                "Unmodeled N-terminal segment ({}..={}, {} aa) in a bacterial periplasmic/outer-membrane protein was not scored as a signal peptide; the 1D signal-peptide HMM covers Sec/SPI leaders only and does not model Sec/SPII lipoprotein or Tat twin-arginine leaders.",
+                span.start_1based(),
+                span.end_1based(),
+                span.len_u16(),
+            ),
+            Self::EukaryoticOrganelleTransit => format!(
+                "Unmodeled N-terminal segment ({}..={}, {} aa) in a eukaryotic mitochondrial/plastid protein was not scored as a transit peptide; the 1D signal-peptide HMM covers Sec/SPI secretory leaders only and does not model mitochondrial (mTP) or chloroplast (cTP) transit peptides.",
+                span.start_1based(),
+                span.end_1based(),
+                span.len_u16(),
+            ),
+        }
+    }
+}
+
 pub(crate) fn append_signal_peptide_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
@@ -578,7 +630,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
                     out,
                 );
             }
-            if compartment_flags.is_bacterial_envelope_non_cytosolic()
+            if let Some(leader_kind) = UnscoredNtermLeaderKind::classify(compartment_flags)
                 && let Some(unmodeled_n_span) = chain
                     .unmodeled_3d_spans
                     .iter()
@@ -588,12 +640,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
                 out.emit_skipped_chain(
                     chain.chain_id,
                     AuditSkippedCode::NonSecSpiLeaderSkipped,
-                    format!(
-                        "Unmodeled N-terminal segment ({}..={}, {} aa) in a bacterial periplasmic/outer-membrane protein was not scored as a signal peptide; the 1D signal-peptide HMM covers Sec/SPI leaders only and does not model Sec/SPII lipoprotein or Tat twin-arginine leaders.",
-                        unmodeled_n_span.start_1based(),
-                        unmodeled_n_span.end_1based(),
-                        unmodeled_n_span.len_u16(),
-                    ),
+                    leader_kind.format_skipped_message(unmodeled_n_span),
                 );
             }
         }
@@ -837,4 +884,172 @@ pub(super) fn append_low_complexity_homopolymer_diagnostic(
             msg,
         ));
     }
+}
+
+/// Emits `HOST_COMPATIBILITY_SKIPPED` once per report whenever an explicit `host != Auto` was
+/// requested (`B2`), stating exact modeling boundaries (codon tables + canonical prokaryotic/eukaryotic
+/// leaders only; host-specific PTMs, disulfide isomerases, chaperones, and prohormone processing
+/// are not modeled).
+pub(crate) fn emit_host_compatibility_skipped(
+    host: pvault_core::biophysics::ExpressionHost,
+    out: &mut DiagnosticSink,
+) {
+    if host == pvault_core::biophysics::ExpressionHost::Auto {
+        return;
+    }
+    out.emit_skipped_complex(
+        AuditSkippedCode::HostCompatibilitySkipped,
+        format!(
+            "Host '{host_label}' governs codon optimization, translation table selection, and canonical bacterial/eukaryotic leader checks only; host-specific PTM/glycosylation patterns, disulfide isomerase capacity, chaperone folding, and prohormone proteolytic processing are not modeled.",
+            host_label = host.as_str(),
+        ),
+    );
+}
+
+/// Returns the 1-based cleavage end of an active Sec/SPI signal peptide (either a canonical
+/// recombinant expression leader like `pelB`/`OmpA`/`IgK`/`gp67` or a de novo predicted Sec/SPI
+/// signal peptide) on `residues` (`P1-6`).
+#[inline]
+#[must_use]
+fn active_secreted_sp_end(residues: &[pvault_core::types::Residue]) -> Option<u16> {
+    if let Some(hit) =
+        pvault_core::biophysics::detect_canonical_expression_leader_with_core(residues)
+    {
+        return Some(hit.cleavage_end);
+    }
+    pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(residues),
+    )
+    .signal_peptide_cleavage_pos
+    .map(ConstructPos1::get)
+}
+
+fn emit_single_construct_sp_deleted_conflicts(
+    input: &crate::AuditCoreRequest<'_>,
+    out: &mut DiagnosticSink,
+) {
+    if input.seeded_from_parent {
+        return;
+    }
+    for (idx, parent_opt) in input.resolved_parents.iter().enumerate() {
+        let Some(parent) = parent_opt.as_ref() else {
+            continue;
+        };
+        let Some(valid) = input
+            .prepared
+            .get(idx)
+            .and_then(crate::PreparedChainState::as_valid_chain)
+        else {
+            continue;
+        };
+        let seq = valid.expressed_chain.residues.as_slice();
+        let Some(sp_end) = active_secreted_sp_end(&parent.residues) else {
+            continue;
+        };
+        let sp_end_usize = usize::from(sp_end);
+        if seq.len() >= sp_end_usize && seq[..sp_end_usize] == parent.residues[..sp_end_usize] {
+            continue;
+        }
+        if active_secreted_sp_end(seq).is_some()
+            || !crate::linkers_orthologs::are_sequences_homologous_blosum62(&parent.residues, seq)
+        {
+            continue;
+        }
+        let chain_id = u32::try_from(idx + 1).unwrap_or(1);
+        let span_end = sp_end.min(u16::try_from(seq.len().max(1)).unwrap_or(u16::MAX));
+        out.emit_conflict(AuditConflictDto::for_chain_span(
+            chain_id,
+            ConstructSpan1::from_raw_1based(1, span_end),
+            AuditConflictCode::SecretedSignalPeptideDeleted,
+            format!(
+                "Submitted construct under Secreted intent deleted or disrupted parent '{}' Sec/SPI signal peptide (aa 1..={sp_end}) without substituting an active replacement signal peptide; construct will fail to enter the secretory pathway.",
+                parent.label,
+            ),
+        ));
+    }
+}
+
+fn emit_batch_sp_deleted_conflicts(input: &crate::AuditCoreRequest<'_>, out: &mut DiagnosticSink) {
+    let Some(batch_seqs) = input.query.batch_construct_seqs else {
+        return;
+    };
+    let primary_parent_ref = input
+        .resolved_parents
+        .first()
+        .and_then(Option::as_ref)
+        .map(|p| (p.label.as_str(), p.residues.as_slice()));
+    let primary_chain_ref = input
+        .prepared
+        .first()
+        .and_then(crate::PreparedChainState::as_valid_chain)
+        .map(|p| {
+            (
+                p.expressed_chain.header.as_str(),
+                p.expressed_chain.residues.as_slice(),
+            )
+        });
+    let Some((ref_label, ref_residues)) = primary_parent_ref.or(primary_chain_ref) else {
+        return;
+    };
+    let Some(sp_end) = active_secreted_sp_end(ref_residues) else {
+        return;
+    };
+    let sp_end_usize = usize::from(sp_end);
+    let mature_ref = ref_residues.get(sp_end_usize..).unwrap_or(&[]);
+    let mut offending_labels: Vec<String> = Vec::new();
+    for (idx, raw) in batch_seqs.iter().enumerate() {
+        if input.invalid_entry_indices.binary_search(&idx).is_ok() {
+            continue;
+        }
+        let Ok((label, var_res)) =
+            pvault_core::epistasis::parse_labeled_construct_sequence_tolerant(raw.as_ref(), idx)
+        else {
+            continue;
+        };
+        if var_res.len() >= sp_end_usize && var_res[..sp_end_usize] == ref_residues[..sp_end_usize]
+        {
+            continue;
+        }
+        if active_secreted_sp_end(&var_res).is_some() {
+            continue;
+        }
+        if !mature_ref.is_empty()
+            && !crate::linkers_orthologs::are_sequences_homologous_blosum62(mature_ref, &var_res)
+        {
+            continue;
+        }
+        offending_labels.push(label);
+    }
+    if offending_labels.is_empty() {
+        return;
+    }
+    let preview = super::format_capped_preview(&offending_labels, 4, |buf, lbl| {
+        buf.push_str(lbl);
+    });
+    let count = offending_labels.len();
+    out.emit_conflict(AuditConflictDto::for_chain_span(
+        1,
+        ConstructSpan1::from_raw_1based(1, sp_end),
+        AuditConflictCode::SecretedSignalPeptideDeleted,
+        format!(
+            "{count} batch variant(s) ({preview}) under Secreted intent deleted or disrupted reference '{ref_label}' Sec/SPI signal peptide (aa 1..={sp_end}) without substituting an active replacement signal peptide; affected variant(s) will fail to enter the secretory pathway."
+        ),
+    ));
+}
+
+/// Emits `SECRETED_SIGNAL_PEPTIDE_DELETED` under `intent == Secreted` with unified `AND`
+/// semantics across both single-construct (`parent + sequence`) and batch (`--mutations` /
+/// `construct_seqs`) modes (`P1-6`):
+/// - Fires iff the reference parent carries a confirmed active Sec/SPI signal peptide (`1..=sp_end`),
+///   the construct/variant altered or deleted `1..=sp_end`, AND the resulting sequence lacks an
+///   active Sec/SPI signal peptide (so heterologous SP swaps like `pelB`/`OmpA` emit zero conflict).
+pub(crate) fn emit_secreted_signal_peptide_deleted_conflicts(
+    input: &crate::AuditCoreRequest<'_>,
+    out: &mut DiagnosticSink,
+) {
+    if input.query.intent != ConstructCompartmentIntent::Secreted {
+        return;
+    }
+    emit_single_construct_sp_deleted_conflicts(input, out);
+    emit_batch_sp_deleted_conflicts(input, out);
 }

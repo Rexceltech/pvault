@@ -431,7 +431,15 @@ pub struct CleavageMatureProfileDto {
     /// `INV-W5B-MASS-AMBIGUITY-PARITY-5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mature_mw_da: Option<f32>,
+    /// Active-compartment mature isoelectric point (Bjellqvist pKa), masking non-titratable
+    /// disulfide-bonded and 3D metal-coordinated cysteines (`buffer_audit.non_titratable_cys_masked`)
+    /// so it matches `buffer_audit.active_pi` exactly (whereas `expressed_pi` is the raw unmasked
+    /// precursor sequence pI).
     pub mature_pi: f32,
+    /// Active-compartment mature net charge at pH 7.4, masking non-titratable disulfide-bonded and
+    /// 3D metal-coordinated cysteines (`buffer_audit.non_titratable_cys_masked`) so it matches
+    /// `buffer_audit.net_charge_ph74` exactly (whereas `expressed_charge_ph74` is the raw unmasked
+    /// precursor sequence charge).
     pub mature_charge_ph74: f32,
     /// Molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature polypeptide in the
     /// active compartment redox state (reduced under `Cytosolic` or when `proven_mature_disulfide_bonds == 0`;

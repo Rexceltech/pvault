@@ -1388,7 +1388,7 @@ fn run_core_audit(
         .prepare_chain_states_for_audit(&parsed, cluster_pin, None, None)
         .expect("prep");
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters_prepared(&prepared, cluster_pin, None, q.pass_mode, None)
+        .search_audit_chain_clusters_prepared(&prepared, &[], cluster_pin, None, q.pass_mode, None)
         .expect("search");
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(&crate::AuditCoreRequest {
@@ -2618,11 +2618,11 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     );
     assert_eq!(
         mono_eval(vec![gtm]).novelty_status,
-        ConstructNoveltyStatus::HomologComplexKnown
+        ConstructNoveltyStatus::HomologTemplateKnown
     );
     assert_eq!(
         mono_eval(vec![gkn]).novelty_status,
-        ConstructNoveltyStatus::HomologComplexKnown
+        ConstructNoveltyStatus::HomologTemplateKnown
     );
     assert_eq!(
         mono_eval(vec![gsol]).novelty_status,
@@ -4230,9 +4230,8 @@ fn giant_3144aa_homolog_and_uncovered_16384aa_and_chimera_recall_end_to_end() {
     let chim_res = parse_res(&format!("{dom_a_2100}GGGGSGGGGSGGGGSGGGGS{dom_b_240}"));
     let (hits, _, _) = AuditSvc(&h.service).search_single_audit_chain_clusters(
         &chim_res,
-        pvault_core::biophysics::NProteaseP1PrimeScar::None,
-        None,
-        None,
+        crate::search_seed::ExactProbeScarHints::default(),
+        crate::search_seed::ClusterResolutionAnchor::Unanchored,
         HomologSearchPassMode::TwoPassAdaptive,
         None,
     );
@@ -4304,7 +4303,14 @@ fn run_core_audit_with_hits(
         .map(PreparedChainState::from_raw_full)
         .collect();
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters_prepared(&prepared, ClusterPin::None, None, q.pass_mode, None)
+        .search_audit_chain_clusters_prepared(
+            &prepared,
+            &[],
+            ClusterPin::None,
+            None,
+            q.pass_mode,
+            None,
+        )
         .expect("search");
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(&crate::AuditCoreRequest {
@@ -4917,7 +4923,14 @@ fn resolve_catalog_primary_accs(
         crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&cargo_chains);
     let q = ConstructAuditQuery::new(fasta);
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters_prepared(&prepared, ClusterPin::None, None, q.pass_mode, None)
+        .search_audit_chain_clusters_prepared(
+            &prepared,
+            &[],
+            ClusterPin::None,
+            None,
+            q.pass_mode,
+            None,
+        )
         .expect("search");
     let mut hits = ChainStructuralHitCsr::with_chain_capacity(cargo_chains.len());
     for _ in 0..cargo_chains.len() {
@@ -5598,7 +5611,7 @@ fn d3_5_deterministic_large_n_fusion_tag_detection_and_zero_native_fp() {
 fn d3_6_exact_probe_variants_distinguish_verbatim_cterm_and_nterm_frames() {
     type Svc<'a> = crate::AuditSvc<'a, LocalMmapStorage>;
     let wt = parse_res(SYUA_HUMAN_WT);
-    let no_scar = pvault_core::biophysics::NProteaseP1PrimeScar::None;
+    let no_scar = crate::search_seed::ExactProbeScarHints::default();
     assert_eq!(
         Svc::build_exact_probe_variants(&wt, no_scar)[0].0,
         ExactMemberMatchFrame::FullLengthVerbatim

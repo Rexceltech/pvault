@@ -1775,28 +1775,29 @@ fn read_workflows_guide() -> Value {
 fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
-            "tier1_exact": "Deterministic sequence physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Cys-masked 1D Bjellqvist pI/charge with model pKa), Kabsch-Sander H-bond DSSP (Q3=99.3%), BioLiP2 holo-ligand filter (0.07% artifact rate).",
-            "tier2_3d_template": "Geometric solvers on matched WT .p3d template (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764 / AUC=0.939). No mutant sidechain repacking or refolding.",
-            "tier3_cpu_prescreen": "Millisecond zero-GPU sequence/MSA/3Di pre-screens with calibrated FPR guards and explicit accuracy ceilings.",
-            "explicit_skipped": "skipped[] records missing template, inapplicable compartment, non-Sec/SPI leader, or insufficient Neff — never a silent pass or conflict."
+            "tier1_exact": "Exact sequence physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY/aliphatic, Cys-masked mature_charge_ph74 vs raw expressed_charge_ph74 via Bjellqvist pKa), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
+            "tier2_3d_template": "WT .p3d template solvers (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764/AUC=0.939). Bound-NMR/fibril IDPs (e.g. a-synuclein 1XQ8/9CK3) are structured in PDB coords; no mutant refolding.",
+            "tier3_cpu_prescreen": "Millisecond CPU sequence/MSA/3Di pre-screens with calibrated FPR guards and explicit ceilings.",
+            "explicit_skipped": "skipped[] records missing template, inapplicable compartment, non-Sec/SPI leader, unmodeled host biology, or low Neff — never silent pass."
         },
         "dsl_field_caveats": {
             "coiled_coils": CAVEAT_COILED_COILS,
             "longest_idr": CAVEAT_LONGEST_IDR,
             "tm_helices": CAVEAT_TM_HELICES,
             "has_signal_peptide": CAVEAT_SIGNAL_PEPTIDE,
-            "precision_mode": "Default PRECISION QUANTIZED evaluates 9 float columns on 8-bit SoA bins; opt into PRECISION EXACT for exact f32 boundary refinement."
+            "precision_mode": "Default PRECISION QUANTIZED uses 8-bit SoA bins; PRECISION EXACT refines f32 boundaries."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 90.9% prec, 93.8% rec, F1=0.923, 9.4% FPR. Apo/no-3D Pfam-EB + curated PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR — apo absence never rules out binding.",
-            "sap_8a": "Exposure-weighted Black & Mould surface hydrophobic patch triage (rho=0.316 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
-            "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
-            "evolution_and_indels": "Demand-gated CPU GEMME + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa) and closed-form mfDCA direct contacts. Abstains on missing 3D+MSA.",
-            "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
+            "cofactors_3d_vs_apo": "3D BioLiP2 holo: 90.9% prec, 93.8% rec, F1=0.923, 9.4% FPR. Apo Pfam-EB+PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR (absence never rules out binding).",
+            "sap_8a": "Black & Mould surface hydrophobic patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a standalone mAb HIC/viscosity classifier.",
+            "domak_3d": "Contiguous single-cut domains only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
+            "evolution_and_indels": "Demand-gated GEMME + Durbin HMM + ProteinMPNN 3D tied_ddg (msa_only|mpnn_3d_only|msa_plus_mpnn_3d; <=2,048 aa) + mfDCA contacts; abstains without 3D+MSA.",
+            "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
+            "host_and_compartments": "host sets codon/transl tables & canonical leaders only (PTMs/chaperones/prohormone processing unmodeled). Multimer compartment_conflict uses coarse UniProt labels and cannot prove co-localization."
         },
         "interpretation_rules": {
-            "coverage_and_effect": "evidence_coverage reports orthogonal {homology: none|shallow|deep, domains: none|mapped, structure_3d: none|partial|full}; findings partition cleanly into conflicts[] (deterministic incompatibilities), observations[] (factual non-prescriptive notes), and skipped[] (unmeasured modalities). effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
-            "intentionally_omitted": "No traffic-light status/severity/remediation prose; no continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, organelle compartment-hint prescriptions, AFDB-over-PDB disorder erasure on experimental coordinates, template_mutations diffs, DMS top_double_mutants (use batch_leaderboard for multi-mutants), or monomer PDB Assembly-1 oligomer guesses."
+            "coverage_and_effect": "evidence_coverage={homology: none|shallow|deep, domains: none|mapped, structure_3d: none|partial|full}; disjoint conflicts[], observations[], skipped[]. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "intentionally_omitted": "No traffic-light status/severity/remediation prose; no continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin on secretory synthetic linkers only), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, organelle compartment-hint prescriptions, AFDB-over-PDB disorder erasure on experimental coordinates, template_mutations diffs, DMS top_double_mutants (use batch_leaderboard), or monomer PDB Assembly-1 oligomer guesses."
         }
     })
 }

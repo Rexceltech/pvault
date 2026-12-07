@@ -316,7 +316,7 @@ fn build_exact_probe_variants_keeps_verbatim_first_and_tags_leader_stripped_shif
     let res = parse_res_test(&gp67_cargo);
     let variants = AuditSvc::<LocalMmapStorage>::build_exact_probe_variants(
         &res,
-        pvault_core::biophysics::NProteaseP1PrimeScar::None,
+        ExactProbeScarHints::default(),
     );
     assert_eq!(variants[0].0, ExactMemberMatchFrame::FullLengthVerbatim);
     assert_eq!(variants[0].1, res);
@@ -390,17 +390,18 @@ fn wave5a_req1_parent_vs_sequence_fragment_centroid_guard_parity() {
     let res_147 = parse_res_test(member_147);
     let (hits_parent, anchor_parent, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
         &res_147,
-        pvault_core::biophysics::NProteaseP1PrimeScar::None,
-        None,
-        Some(frag_cid),
+        ExactProbeScarHints::default(),
+        ClusterResolutionAnchor::ExplicitParentMember {
+            cluster_id: frag_cid,
+            seq_id: Some(mem_sid),
+        },
         HomologSearchPassMode::TwoPassAdaptive,
         None,
     );
     let (hits_seq, anchor_seq, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
         &res_147,
-        pvault_core::biophysics::NProteaseP1PrimeScar::None,
-        None,
-        None,
+        ExactProbeScarHints::default(),
+        ClusterResolutionAnchor::Unanchored,
         HomologSearchPassMode::TwoPassAdaptive,
         None,
     );
@@ -425,9 +426,11 @@ fn wave5a_req1_parent_vs_sequence_fragment_centroid_guard_parity() {
     let res_full = parse_res_test(&full_centroid);
     let (hits_ctrl, anchor_ctrl, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
         &res_full,
-        pvault_core::biophysics::NProteaseP1PrimeScar::None,
-        None,
-        Some(full_cid),
+        ExactProbeScarHints::default(),
+        ClusterResolutionAnchor::ExplicitParentMember {
+            cluster_id: full_cid,
+            seq_id: Some(full_sid),
+        },
         HomologSearchPassMode::TwoPassAdaptive,
         None,
     );

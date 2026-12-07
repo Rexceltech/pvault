@@ -762,6 +762,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )?;
         let mut search_outcome = self.search_audit_chain_clusters_prepared(
             &prepared,
+            &resolved_parents,
             cluster_pin,
             seeded_unique_member_sid,
             effective_query.pass_mode,
@@ -1381,6 +1382,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let rep_outcome = self
             .search_audit_chain_clusters_prepared(
                 &rep_prepared,
+                &[],
                 ClusterPin::None,
                 None,
                 input.query.pass_mode,
@@ -1651,6 +1653,9 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) primary_template_source: Option<pvault_core::types::StructureSource>,
     pub(crate) primary_template_accession: Option<String>,
     pub(crate) has_truncated_globular_domain: bool,
+    pub(crate) severed_pfam_domain_label: Option<String>,
+    pub(crate) composite_pdb_domain_count: u8,
+    pub(crate) composite_pdb_coverage_pct: u8,
     pub(crate) compartment_hints: Vec<String>,
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
@@ -1689,6 +1694,9 @@ impl ChainEvaluatedSummary {
             primary_template_source: self.primary_template_source,
             primary_template_accession: self.primary_template_accession.clone(),
             has_truncated_globular_domain: self.has_truncated_globular_domain,
+            severed_pfam_domain_label: self.severed_pfam_domain_label.clone(),
+            composite_pdb_domain_count: self.composite_pdb_domain_count,
+            composite_pdb_coverage_pct: self.composite_pdb_coverage_pct,
             compartment_hints: self.compartment_hints.clone(),
             oxidizing_3d_disulfides: self.oxidizing_3d_disulfides,
             cofactors: self.cofactors.clone(),
@@ -1708,6 +1716,9 @@ impl ChainEvaluatedSummary {
             primary_template_source: None,
             primary_template_accession: None,
             has_truncated_globular_domain: false,
+            severed_pfam_domain_label: None,
+            composite_pdb_domain_count: 0,
+            composite_pdb_coverage_pct: 0,
             compartment_hints: Vec::new(),
             oxidizing_3d_disulfides: None,
             cofactors: Vec::new(),
@@ -1731,43 +1742,6 @@ struct ComplexEvalInputs<'a> {
 struct ComplexEvalOutcome {
     pairing_eval: multimer::ComplexPairingEvaluation,
     cofactors: Vec<dto::CofactorAnnotationDto>,
-}
-
-/// P0-3b: Downgrades monomer `AlreadySolved` -> `HomologComplexKnown` whenever DOMAK 3D detected a
-/// truncated globular fold (`ChainEvaluatedSummary::has_truncated_globular_domain`), updating
-/// `novelty_note` and clearing `monomer_assembly_outcome` without inspecting wire diagnostics.
-fn downgrade_truncated_monomer_novelty(
-    stoichiometry: ComplexStoichiometryKind,
-    valid_summaries: &[ChainEvaluatedSummary],
-    novelty_eval: &mut multimer::PdbNoveltyEvaluation,
-) {
-    if stoichiometry != ComplexStoichiometryKind::Monomer
-        || novelty_eval.novelty_status != ConstructNoveltyStatus::AlreadySolved
-        || !valid_summaries
-            .iter()
-            .any(|s| s.has_truncated_globular_domain)
-    {
-        return;
-    }
-    novelty_eval.novelty_status = ConstructNoveltyStatus::HomologComplexKnown;
-    novelty_eval.monomer_assembly_outcome = multimer::MonomerAssemblyOutcome::None;
-    let tpl_label = novelty_eval
-        .shared_pdb_assemblies
-        .first()
-        .map(|a| format!("PDB {}", a.pdb_id))
-        .or_else(|| {
-            valid_summaries.first().and_then(|s| {
-                let acc = s.primary_template_accession.as_deref()?;
-                let src_tag = s
-                    .primary_template_source
-                    .map_or("template", pvault_core::types::StructureSource::as_str);
-                Some(format!("{src_tag} {acc}"))
-            })
-        })
-        .unwrap_or_else(|| "experimental PDB template".to_owned());
-    novelty_eval.novelty_note = format!(
-        "Truncated globular construct aligns to full-length {tpl_label}, which covers the intact reference fold rather than this severed fragment."
-    );
 }
 
 impl<S: VaultStorage> AuditSvc<'_, S> {
@@ -1840,7 +1814,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         diagnostics::multimer::emit_complex_pairing_diagnostic(&pairing_eval, raw_sink);
         let cofactors = Self::collect_complex_cofactors_aggregated(valid_summaries);
         diagnostics::multimer::emit_complex_cofactor_diagnostics(&cofactors, raw_sink);
-        downgrade_truncated_monomer_novelty(
+        multimer::reconcile_post_stage2_novelty(
             ctx.valid_subset.stoichiometry,
             valid_summaries,
             novelty_eval,
@@ -2084,7 +2058,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             },
         );
 
-        reconcile_homolog_complex_novelty_after_chains(&mut novelty_eval);
         let complex_eval = self.finalize_complex_level_evaluation(
             &ComplexEvalInputs {
                 audit: input,
@@ -2480,25 +2453,6 @@ struct PreparedStage1SearchState {
     paired_with_taxa: Option<MultimerPairingWithTaxa>,
 }
 
-/// Preserves `shared_pdb_assemblies[0..]`, `max_cov_query`, and `novelty_note` uniformly on the
-/// Stage-1/5 `cargo_chain` (`target_core_span`) denominator without selectively overwriting
-/// `assemblies[0]` onto `eval_chain` (`surface_audit.template_coverage_pct`) coverage, ensuring
-/// zero intra-report coverage contradictions (`INV-TRUST-PDB-COV-PARITY-1`).
-fn reconcile_homolog_complex_novelty_after_chains(
-    novelty_eval: &mut multimer::PdbNoveltyEvaluation,
-) {
-    if novelty_eval.novelty_status == ConstructNoveltyStatus::HomologComplexKnown
-        && let Some(denom_clause) = novelty_eval.homolog_denom_clause.as_deref()
-        && let Some(top_asm) = novelty_eval.shared_pdb_assemblies.first()
-    {
-        novelty_eval.novelty_note = multimer::format_homolog_complex_novelty_note(
-            novelty_eval.shared_pdb_assemblies.len(),
-            top_asm,
-            denom_clause,
-        );
-    }
-}
-
 /// Resolves the post-SP mature target-core span (`1-based` inclusive inside `cargo_chain`) via
 /// the exact Stage-2 `resolve_cleavage_bounds_with_options(..., SignalPeptideOverride::Predicted)`
 /// SSOT (`INV-W4C-SP-COV-SSOT-5`, `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
@@ -2847,6 +2801,8 @@ fn finalize_diagnostics_and_assemble_report(
         &mut parts.raw_sink,
     );
     emit_batch_validation_findings(input.batch_findings, &mut parts.raw_sink);
+    diagnostics::emit_secreted_signal_peptide_deleted_conflicts(input, &mut parts.raw_sink);
+    diagnostics::emit_host_compatibility_skipped(input.query.host, &mut parts.raw_sink);
     let dna_report = dna::build_construct_dna_report(
         input.query,
         input.prepared,

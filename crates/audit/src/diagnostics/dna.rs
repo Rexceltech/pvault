@@ -33,6 +33,9 @@ fn summarize_unresolved_dna_hazards(qc: &DnaQcMetricsDto) -> String {
             qc.direct_repeat_hits
         ));
     }
+    if qc.rare_codon_stalls > 0 {
+        parts.push(format!("{} host rare-codon stall(s)", qc.rare_codon_stalls));
+    }
     if !(25.0..=65.0).contains(&qc.gc_pct)
         || qc.min_window_gc_pct < 25.0
         || qc.max_window_gc_pct > 65.0

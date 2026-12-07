@@ -14,7 +14,9 @@
 use crate::AuditSvc;
 use crate::chain_eval;
 use crate::chain_eval::frames::{PreparedChainState, normalize_sequence_for_batch_seeding};
-use crate::dto::{ConstructAuditQuery, ConstructAuditReportDto, ResolvedParentChain};
+use crate::dto::{
+    ConstructAuditQuery, ConstructAuditReportDto, ResolvedParentChain, ResolvedParentSource,
+};
 use crate::fasta_input::finalize_empty_audit_report;
 use crate::sibling_assembly::{SubunitEquivalencePartition, group_indices_by_exact_residues};
 use crate::structural_model;
@@ -100,6 +102,153 @@ impl ClusterPin {
         } else {
             Self::None
         }
+    }
+}
+
+/// Single-authority Stage-1 cluster resolution provenance (`INV-W6-ANCHOR-PREC-2`), consolidating
+/// hard pins, suite auto-seeds, homologous explicit `parent` vault anchors, singleton `WHERE`
+/// seeds, and homologous FASTA header anchors into one total precedence hierarchy:
+/// `UserExplicitPin > SuiteAutoSeed > ExplicitParentMember > UniqueWhereSeed > HomologousHeaderSeed > Unanchored`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ClusterResolutionAnchor {
+    UserExplicitPin(ClusterId),
+    SuiteAutoSeed(ClusterId),
+    ExplicitParentMember {
+        cluster_id: ClusterId,
+        seq_id: Option<SeqId>,
+    },
+    UniqueWhereSeed(ClusterId),
+    HomologousHeaderSeed(ClusterId),
+    #[default]
+    Unanchored,
+}
+
+impl ClusterResolutionAnchor {
+    /// Returns the hard search-forcing [`ClusterId`] (suppresses Pass-2 uncovered-flank search).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn search_forced_cid(self) -> Option<ClusterId> {
+        match self {
+            Self::UserExplicitPin(cid) | Self::SuiteAutoSeed(cid) => Some(cid),
+            Self::ExplicitParentMember { .. }
+            | Self::UniqueWhereSeed(_)
+            | Self::HomologousHeaderSeed(_)
+            | Self::Unanchored => None,
+        }
+    }
+
+    /// Returns the soft-promoted primary [`ClusterId`] (keeps Pass-2 uncovered-flank search active).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn promote_primary_cid(self) -> Option<ClusterId> {
+        match self {
+            Self::ExplicitParentMember { cluster_id, .. } => Some(cluster_id),
+            Self::UniqueWhereSeed(cid) | Self::HomologousHeaderSeed(cid) => Some(cid),
+            Self::UserExplicitPin(_) | Self::SuiteAutoSeed(_) | Self::Unanchored => None,
+        }
+    }
+}
+
+/// Bundled N-terminal synthetic cassette / cloning-scar probing hints shared across an equivalence
+/// class (`INV-SEAM-5`, `INV-W6-ANCHOR-PREC-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ExactProbeScarHints {
+    pub(crate) n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
+    pub(crate) n_term_cassette_stripped: bool,
+}
+
+#[inline]
+const fn is_n_term_1aa_cloning_scar(r: Residue) -> bool {
+    matches!(
+        r,
+        Residue::G | Residue::S | Residue::A | Residue::H | Residue::M
+    )
+}
+
+#[inline]
+const fn is_n_term_2aa_cloning_scar(a: Residue, b: Residue) -> bool {
+    matches!(
+        (a, b),
+        (
+            Residue::G,
+            Residue::S | Residue::G | Residue::A | Residue::H
+        ) | (Residue::S, Residue::G | Residue::H | Residue::S)
+            | (Residue::H, Residue::M)
+            | (Residue::A, Residue::S)
+    )
+}
+
+#[inline]
+const fn is_n_term_3aa_cloning_scar(a: Residue, b: Residue, c: Residue) -> bool {
+    matches!(
+        (a, b, c),
+        (Residue::G, Residue::H, Residue::M) | (Residue::G, Residue::S, Residue::H | Residue::S)
+    )
+}
+
+fn push_unique_exact_probe_with_ux(
+    out: &mut Vec<(ExactMemberMatchFrame, Vec<Residue>)>,
+    frame: ExactMemberMatchFrame,
+    slice: &[Residue],
+) {
+    if !out.iter().any(|(_, existing)| existing.as_slice() == slice) {
+        out.push((frame, slice.to_vec()));
+    }
+    if slice.contains(&Residue::U) {
+        let ux: Vec<Residue> = slice
+            .iter()
+            .map(|&r| if r == Residue::U { Residue::X } else { r })
+            .collect();
+        if !out.iter().any(|(_, existing)| existing == &ux) {
+            out.push((frame, ux));
+        }
+    }
+}
+
+fn push_n_term_cloning_scar_probes(
+    out: &mut Vec<(ExactMemberMatchFrame, Vec<Residue>)>,
+    slice: &[Residue],
+) {
+    if slice.len() < MIN_MATURE_CORE_LEN {
+        return;
+    }
+    if slice.len() > MIN_MATURE_CORE_LEN && is_n_term_1aa_cloning_scar(slice[0]) {
+        push_unique_exact_probe_with_ux(
+            out,
+            ExactMemberMatchFrame::NTermCassetteShifted,
+            &slice[1..],
+        );
+    }
+    if slice.len() >= MIN_MATURE_CORE_LEN + 2 && is_n_term_2aa_cloning_scar(slice[0], slice[1]) {
+        push_unique_exact_probe_with_ux(
+            out,
+            ExactMemberMatchFrame::NTermCassetteShifted,
+            &slice[2..],
+        );
+    }
+    if slice.len() >= MIN_MATURE_CORE_LEN + 3
+        && is_n_term_3aa_cloning_scar(slice[0], slice[1], slice[2])
+    {
+        push_unique_exact_probe_with_ux(
+            out,
+            ExactMemberMatchFrame::NTermCassetteShifted,
+            &slice[3..],
+        );
+    }
+    if slice[0] != Residue::M {
+        let mut with_m = Vec::with_capacity(slice.len() + 1);
+        with_m.push(Residue::M);
+        with_m.extend_from_slice(slice);
+        push_unique_exact_probe_with_ux(out, ExactMemberMatchFrame::NTermCassetteShifted, &with_m);
+    }
+    if slice.len() > MIN_MATURE_CORE_LEN
+        && is_n_term_1aa_cloning_scar(slice[0])
+        && slice[1] != Residue::M
+    {
+        let mut with_m = Vec::with_capacity(slice.len());
+        with_m.push(Residue::M);
+        with_m.extend_from_slice(&slice[1..]);
+        push_unique_exact_probe_with_ux(out, ExactMemberMatchFrame::NTermCassetteShifted, &with_m);
     }
 }
 
@@ -1366,22 +1515,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
     pub(crate) fn build_exact_probe_variants(
         residues: &[Residue],
-        n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
+        scar_hints: ExactProbeScarHints,
     ) -> Vec<(ExactMemberMatchFrame, Vec<Residue>)> {
-        let push_with_ux = |out: &mut Vec<(ExactMemberMatchFrame, Vec<Residue>)>,
-                            frame: ExactMemberMatchFrame,
-                            slice: &[Residue]| {
-            out.push((frame, slice.to_vec()));
-            if slice.contains(&Residue::U) {
-                let ux: Vec<Residue> = slice
-                    .iter()
-                    .map(|&r| if r == Residue::U { Residue::X } else { r })
-                    .collect();
-                out.push((frame, ux));
-            }
-        };
-        let mut variants: Vec<(ExactMemberMatchFrame, Vec<Residue>)> = Vec::with_capacity(6);
-        push_with_ux(
+        let mut variants: Vec<(ExactMemberMatchFrame, Vec<Residue>)> = Vec::with_capacity(8);
+        push_unique_exact_probe_with_ux(
             &mut variants,
             ExactMemberMatchFrame::FullLengthVerbatim,
             residues,
@@ -1391,12 +1528,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         // `M`, or `CleavableNonGs` such as `ENLYFQ↓R` + cargo), probe `&residues[1..]` strictly
         // AFTER `FullLengthVerbatim` so native `R...`/`P...` proteins match verbatim first while
         // `His6-TEV-R-<cargo>` and `His6-TEV-G-<cargo>` resolve the identical WT anchor/cluster.
-        if Self::should_probe_1aa_n_scar(n_p1_prime_scar, residues) {
-            push_with_ux(
+        if Self::should_probe_1aa_n_scar(scar_hints.n_p1_prime_scar, residues) {
+            push_unique_exact_probe_with_ux(
                 &mut variants,
                 ExactMemberMatchFrame::NTermCassetteShifted,
                 &residues[1..],
             );
+        }
+        // P0-3 (`INV-W6-ANCHOR-PREC-2`): When Stage-0 cargo normalization stripped an N-terminal
+        // synthetic cassette (e.g., `N-His6-TEV-GS`, `N-His6-TEV-GHM`, or `N-His6-TEV-G` missing
+        // native `Met1`), probe bounded cloning scars and `Met1`-restoration strictly AFTER
+        // `FullLengthVerbatim` so untagged native proteins still match verbatim first.
+        if scar_hints.n_term_cassette_stripped {
+            push_n_term_cloning_scar_probes(&mut variants, residues);
         }
         let cassette = pvault_core::biophysics::scan_terminal_engineering_cassettes(residues, None);
         let bounds = cassette.search_cargo_bounds(residues);
@@ -1409,13 +1553,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 ExactMemberMatchFrame::CTermCassetteStripped
             };
             let core_slice = &residues[core_s0..core_e0];
-            push_with_ux(&mut variants, frame, core_slice);
+            push_unique_exact_probe_with_ux(&mut variants, frame, core_slice);
             if Self::should_probe_1aa_n_scar(bounds.n_p1_prime_scar, core_slice) {
-                push_with_ux(
+                push_unique_exact_probe_with_ux(
                     &mut variants,
                     ExactMemberMatchFrame::NTermCassetteShifted,
                     &core_slice[1..],
                 );
+            }
+            if core_s0 > 0 {
+                push_n_term_cloning_scar_probes(&mut variants, core_slice);
             }
         }
         // INV-2: When an exogenous canonical recombinant expression leader (gp67, melittin, IgK,
@@ -1433,16 +1580,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 && residues.len().saturating_sub(lead_end) >= MIN_MATURE_CORE_LEN
             {
                 let post_leader = &residues[lead_end..];
-                if !variants
-                    .iter()
-                    .any(|(_, seq)| seq.as_slice() == post_leader)
-                {
-                    push_with_ux(
-                        &mut variants,
-                        ExactMemberMatchFrame::NTermCassetteShifted,
-                        post_leader,
-                    );
-                }
+                push_unique_exact_probe_with_ux(
+                    &mut variants,
+                    ExactMemberMatchFrame::NTermCassetteShifted,
+                    post_leader,
+                );
             }
         }
         variants
@@ -1573,9 +1715,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         None
     }
 
-    /// Promotes an unguarded exact-member cluster `exact_cid` to `matched[0]` unless the
-    /// Fragment-Centroid Guard rejects promotion (either `exact_hit` failed alignment gating or
-    /// its centroid is strictly fragmented/degraded relative to `matched[0]`,
+    /// Promotes an unguarded exact-member or explicit-parent cluster `exact_cid` to `matched[0]`
+    /// unless the Fragment-Centroid Guard rejects promotion (either `exact_hit` failed alignment
+    /// gating or its centroid is strictly fragmented/degraded relative to `matched[0]`,
     /// `INV-SEAM-STAGE1C-BRIDGE-4`).
     ///
     /// Returns `true` iff a fresh `Some(exact_cid)` fallback hit was inserted into `matched`.
@@ -1677,9 +1819,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     pub(crate) fn search_single_audit_chain_clusters(
         self,
         residues: &[Residue],
-        n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
-        search_forced_cid: Option<ClusterId>,
-        promote_primary_cid: Option<ClusterId>,
+        scar_hints: ExactProbeScarHints,
+        anchor: ClusterResolutionAnchor,
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> (
@@ -1687,7 +1828,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         Option<ExactMemberAnchor>,
         bool,
     ) {
-        let probe_variants = Self::build_exact_probe_variants(residues, n_p1_prime_scar);
+        let search_forced_cid = anchor.search_forced_cid();
+        let promote_primary_cid = anchor.promote_primary_cid();
+        let probe_variants = Self::build_exact_probe_variants(residues, scar_hints);
         let mut exact_found = self.probe_exact_member_stage1(&probe_variants, candidate_seqs);
 
         let (mut matched, raw_pass1_only) = self
@@ -1752,7 +1895,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                         &mut matched,
                     );
                     if matched.first().map(|h| h.cluster_id) == before_top
-                        && Self::should_probe_1aa_n_scar(n_p1_prime_scar, residues)
+                        && Self::should_probe_1aa_n_scar(scar_hints.n_p1_prime_scar, residues)
                     {
                         self.stabilize_shallow_cluster_with_near_exact_member(
                             &residues[1..],
@@ -2142,33 +2285,44 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     }
 
     /// INV-SEAM-5: preserve multi-copy permutation invariance by only enabling 1-aa `P1'` scar
-    /// probing when ALL active copies in the equivalence class share the identical scar.
-    fn shared_class_n_p1_prime_scar(
+    /// and N-terminal cloning-scar probing when ALL active copies in the equivalence class share
+    /// the identical scar/stripping provenance.
+    fn shared_class_scar_hints(
         active_members: &[usize],
         prepared: &[PreparedChainState],
-    ) -> pvault_core::biophysics::NProteaseP1PrimeScar {
+    ) -> ExactProbeScarHints {
         let first_scar = active_members
             .first()
             .and_then(|&m| prepared[m].as_full_protein())
             .map_or(pvault_core::biophysics::NProteaseP1PrimeScar::None, |v| {
                 v.n_p1_prime_scar
             });
-        if first_scar.is_present()
+        let n_p1_prime_scar = if first_scar.is_present()
             && active_members.iter().all(|&m| {
                 prepared[m]
                     .as_full_protein()
                     .is_some_and(|v| v.n_p1_prime_scar == first_scar)
-            })
-        {
+            }) {
             first_scar
         } else {
             pvault_core::biophysics::NProteaseP1PrimeScar::None
+        };
+        let n_term_cassette_stripped = !active_members.is_empty()
+            && active_members.iter().all(|&m| {
+                prepared[m]
+                    .as_full_protein()
+                    .is_some_and(|v| v.cassette_strip_kind.stripped_n_term())
+            });
+        ExactProbeScarHints {
+            n_p1_prime_scar,
+            n_term_cassette_stripped,
         }
     }
 
     pub(crate) fn search_audit_chain_clusters_prepared(
         self,
         prepared: &[PreparedChainState],
+        resolved_parents: &[Option<ResolvedParentChain>],
         cluster_pin: ClusterPin,
         seeded_unique_member_sid: Option<SeqId>,
         pass_mode: HomologSearchPassMode,
@@ -2208,7 +2362,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 continue;
             }
             let is_multi_copy = class.is_multi_copy();
-            let class_n_scar = Self::shared_class_n_p1_prime_scar(&active_members, prepared);
+            let class_scar_hints = Self::shared_class_scar_hints(&active_members, prepared);
             // RW-13: search once per exact distinct `cargo_chain.residues` sub-group so 1-aa
             // `Met1`-delta members never drop hits during `rebase_cargo_hits_to_eval_frame`.
             let exact_subgroups = group_indices_by_exact_residues(&active_members, |idx| {
@@ -2216,23 +2370,24 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             });
             for (sub_rep_idx, sub_members) in exact_subgroups {
                 let rep_cargo = prepared[sub_rep_idx].cargo_chain();
-                let (search_forced_cid, promote_primary_cid) = if is_multi_copy {
-                    (None, None)
+                let anchor = if is_multi_copy {
+                    ClusterResolutionAnchor::Unanchored
                 } else {
-                    self.resolve_chain_search_key(
-                        sub_rep_idx,
+                    self.resolve_chain_anchor(&ChainAnchorInput {
+                        idx: sub_rep_idx,
                         is_monomer,
-                        rep_cargo,
+                        chain: rep_cargo,
+                        explicit_parent: resolved_parents.get(sub_rep_idx).and_then(Option::as_ref),
                         cluster_pin,
                         seeded_unique_member_sid,
-                    )
+                        candidate_seqs,
+                    })
                 };
                 let (raw_hits, raw_anchor, raw_pure_pass1) = self
                     .search_single_audit_chain_clusters(
                         &rep_cargo.residues,
-                        class_n_scar,
-                        search_forced_cid,
-                        promote_primary_cid,
+                        class_scar_hints,
+                        anchor,
                         pass_mode,
                         candidate_seqs,
                     );
@@ -2274,42 +2429,80 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         })
     }
 
-    fn resolve_chain_search_key(
+    fn resolve_explicit_parent_anchor(
         self,
-        idx: usize,
-        is_monomer: bool,
-        chain: &ParsedFastaChain,
-        cluster_pin: ClusterPin,
-        seeded_unique_member_sid: Option<SeqId>,
-    ) -> (Option<ClusterId>, Option<ClusterId>) {
-        let is_unanchored_unique_seed = idx == 0
-            && is_monomer
-            && !cluster_pin.is_pinned()
-            && seeded_unique_member_sid.is_some();
-        let pinned_cid = cluster_pin.for_chain(idx, is_monomer).cluster_id();
-        let mut header_cid = pinned_cid;
-        if header_cid.is_none()
-            && !is_unanchored_unique_seed
-            && let Some(sid) =
-                lookup_header_accession_seq_id(self.reader().metadata(), &chain.header)
-            && self.is_header_sid_homologous_to_construct(sid, &chain.residues, None)
-        {
-            header_cid = self.reader().index_view().cluster_id_for_seq(sid);
+        parent: &ResolvedParentChain,
+        chain_residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Option<ClusterResolutionAnchor> {
+        if !crate::linkers_orthologs::are_sequences_homologous_blosum62(
+            &parent.residues,
+            chain_residues,
+        ) {
+            return None;
         }
-        // P0-4: Only suppress Pass-2 uncovered-flank search on a pinned cluster, never when a
-        // single-domain FASTA header happened to match one domain of a chimera (`GFP-(GGGGS)3-T4L`).
-        // Promote `header_cid` via `promote_primary_cid` instead.
-        let search_forced_cid = pinned_cid;
-        let promote_primary_cid = if is_unanchored_unique_seed {
-            seeded_unique_member_sid
-                .and_then(|sid| self.reader().index_view().cluster_id_for_seq(sid))
-        } else if pinned_cid.is_none() {
-            header_cid
-        } else {
-            None
-        };
-        (search_forced_cid, promote_primary_cid)
+        if let ResolvedParentSource::VaultSequence {
+            seq_id,
+            cluster_id: Some(cid),
+            ..
+        } = parent.source
+        {
+            return Some(ClusterResolutionAnchor::ExplicitParentMember {
+                cluster_id: cid,
+                seq_id: Some(seq_id),
+            });
+        }
+        let variants = [(
+            ExactMemberMatchFrame::FullLengthVerbatim,
+            parent.residues.clone(),
+        )];
+        let (cid, anchor) = self.probe_exact_member_stage1(&variants, candidate_seqs)?;
+        Some(ClusterResolutionAnchor::ExplicitParentMember {
+            cluster_id: cid,
+            seq_id: Some(anchor.seq_id),
+        })
     }
+
+    fn resolve_chain_anchor(self, inp: &ChainAnchorInput<'_>) -> ClusterResolutionAnchor {
+        match inp.cluster_pin.for_chain(inp.idx, inp.is_monomer) {
+            ClusterPin::UserExplicit(cid) => return ClusterResolutionAnchor::UserExplicitPin(cid),
+            ClusterPin::AutoSeededForSuite(cid) => {
+                return ClusterResolutionAnchor::SuiteAutoSeed(cid);
+            }
+            ClusterPin::None => {}
+        }
+        if let Some(parent) = inp.explicit_parent
+            && let Some(parent_anchor) =
+                self.resolve_explicit_parent_anchor(parent, &inp.chain.residues, inp.candidate_seqs)
+        {
+            return parent_anchor;
+        }
+        if inp.idx == 0
+            && inp.is_monomer
+            && let Some(sid) = inp.seeded_unique_member_sid
+            && let Some(cid) = self.reader().index_view().cluster_id_for_seq(sid)
+        {
+            return ClusterResolutionAnchor::UniqueWhereSeed(cid);
+        }
+        if let Some(sid) =
+            lookup_header_accession_seq_id(self.reader().metadata(), &inp.chain.header)
+            && self.is_header_sid_homologous_to_construct(sid, &inp.chain.residues, None)
+            && let Some(cid) = self.reader().index_view().cluster_id_for_seq(sid)
+        {
+            return ClusterResolutionAnchor::HomologousHeaderSeed(cid);
+        }
+        ClusterResolutionAnchor::Unanchored
+    }
+}
+
+struct ChainAnchorInput<'a> {
+    idx: usize,
+    is_monomer: bool,
+    chain: &'a ParsedFastaChain,
+    explicit_parent: Option<&'a ResolvedParentChain>,
+    cluster_pin: ClusterPin,
+    seeded_unique_member_sid: Option<SeqId>,
+    candidate_seqs: Option<&'a RoaringBitmap>,
 }
 
 #[cfg(test)]

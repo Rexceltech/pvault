@@ -1335,7 +1335,13 @@ fn dna_io_orf_translation_codon_opt_and_edge_cases() {
             tr.cds_bp_span.end_bp1,
             tr.alt_start_used
         ),
-        (1, DnaTranslTable::Bacterial11, 1, 90, false)
+        (
+            pvault_core::dna::DnaReadingFrame::Plus1,
+            DnaTranslTable::Bacterial11,
+            1,
+            90,
+            false,
+        )
     );
     let opt = dna_sec.chains[0].optimization.as_ref().expect("opt");
     let before = opt.before_qc.as_ref().expect("before_qc");

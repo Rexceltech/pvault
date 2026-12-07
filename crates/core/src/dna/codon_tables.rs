@@ -27,6 +27,13 @@ use serde::{Deserialize, Serialize};
 
 /// Rare-codon relative adaptiveness threshold (`w_i < 0.20`, i.e. `w_q10000 < 2000`).
 pub const RARE_CODON_WEIGHT_Q10000: u16 = 2_000;
+/// Whole-genome `CoCoPUTs` frequency threshold (`< 10.0 / 1,000` codons, scaled by `10` -> `< 100`)
+/// paired with [`RARE_CODON_GENOMIC_BORDERLINE_Q10000`] (`< 0.30`) for Kane (1995) ribosomal-stall
+/// corroboration (`INV-DNA-QC-HONESTY`).
+pub const RARE_CODON_GENOMIC_FREQ_Q10: u16 = 100;
+/// Whole-genome `CoCoPUTs` relative adaptiveness ceiling (`w_genome < 0.30`) for `< 10/1,000` rare
+/// codon stall corroboration.
+pub const RARE_CODON_GENOMIC_BORDERLINE_Q10000: u16 = 3_000;
 
 /// Closed 1-byte reference-set provenance distinguishing canonical Sharp & Li (1987) Highly
 /// Expressed Gene (`HEG`) CAI from whole-genome `CoCoPUTs` gCAI (`size_of::<Option<Self>>() == 1`).
@@ -217,14 +224,47 @@ impl DnaCodonHost {
         f64::from(self.weight_q10000(codon_idx)) * 1e-4
     }
 
-    /// Returns `true` iff `codon_idx` is a rare sense codon (`w_i < 0.20`) in this host.
+    /// Whole-genome `CoCoPUTs` relative adaptiveness weight `w_genome * 10_000` for `codon_idx`.
+    #[inline]
+    #[must_use]
+    pub const fn cocoputs_weight_q10000(self, codon_idx: u8) -> u16 {
+        if codon_idx >= 64 {
+            return 0;
+        }
+        COCOPUTS_WEIGHTS_Q10000[self.table_idx()][codon_idx as usize]
+    }
+
+    /// Whole-genome `CoCoPUTs` codon frequency per `10,000` codons (`freq_per_1000 * 10`).
+    #[inline]
+    #[must_use]
+    pub const fn cocoputs_freq_q10(self, codon_idx: u8) -> u16 {
+        if codon_idx >= 64 {
+            return 0;
+        }
+        COCOPUTS_FREQ_Q10[self.table_idx()][codon_idx as usize]
+    }
+
+    /// Returns `true` iff `codon_idx` is a translational-stalling rare sense codon in this host
+    /// (Kane 1995; Alexaki et al. 2019 `CoCoPUTs`; `INV-DNA-QC-HONESTY`):
+    /// low CAI adaptiveness (`w_cai < 0.20`) corroborated by either low whole-genome adaptiveness
+    /// (`w_genome < 0.20`) or low absolute genomic frequency (`< 10 / 1,000` codons with
+    /// `w_genome < 0.30`). Preserves all classical *E. coli* and *S. cerevisiae* rare stall codons
+    /// while preventing abundant *S. cerevisiae* genomic codons (`TTT`, `CGT`, `ACA`, `GCA`, `GAG`)
+    /// from being misclassified as translational stalls.
     #[inline]
     #[must_use]
     pub const fn is_rare_codon(self, codon_idx: u8) -> bool {
         if codon_idx >= 64 || is_stop_codon(codon_idx) {
             return false;
         }
-        self.weight_q10000(codon_idx) < RARE_CODON_WEIGHT_Q10000
+        let w_cai = self.weight_q10000(codon_idx);
+        if w_cai >= RARE_CODON_WEIGHT_Q10000 {
+            return false;
+        }
+        let w_genome = self.cocoputs_weight_q10000(codon_idx);
+        w_genome < RARE_CODON_WEIGHT_Q10000
+            || (self.cocoputs_freq_q10(codon_idx) < RARE_CODON_GENOMIC_FREQ_Q10
+                && w_genome < RARE_CODON_GENOMIC_BORDERLINE_Q10000)
     }
 
     /// Returns the #1 highest-weight synonymous 6-bit codon index for canonical `res`.

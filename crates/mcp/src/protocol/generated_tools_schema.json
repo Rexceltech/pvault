@@ -329,7 +329,7 @@
             "type": "boolean"
           },
           "host": {
-            "description": "Expression host (default: auto).",
+            "description": "Expression host (codon tables & canonical leaders only; PTMs/chaperones unmodeled; default: auto).",
             "enum": [
               "auto",
               "e_coli",

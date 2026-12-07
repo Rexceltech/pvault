@@ -2930,6 +2930,10 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
             if replace {
                 best_cof_rank[construct_q] = Some((rank_key, tag));
                 track.entries[construct_q].cofactor_ccd = Some(tag);
+                track.entries[construct_q].cofactor_prefix =
+                    pvault_core::epistasis::SiteLigandPrefix::from_cofactor_class(
+                        entry.code.classify_cofactor(),
+                    );
             }
         }
     }

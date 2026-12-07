@@ -66,7 +66,7 @@ fn test_six_frame_longest_orf_and_frame1_edge_cases() {
     // Forward frame +2 ORF with 5' leader and 3' stop
     let dna = b"CATGCAGATCTTCGTGAAGACCCTGACCGGCTAA";
     let orf = translate_longest_orf(dna, DnaTranslTable::Standard1).expect("forward ORF");
-    assert_eq!(orf.metadata.frame, 2);
+    assert_eq!(orf.metadata.frame, DnaReadingFrame::Plus2);
     assert_eq!(
         orf.metadata.cds_bp_span,
         DnaBpSpan1 {
@@ -80,7 +80,7 @@ fn test_six_frame_longest_orf_and_frame1_edge_cases() {
     // Reverse-complement ORF (-1/-2/-3)
     let rc = reverse_complement_bytes(dna);
     let rc_orf = translate_longest_orf(&rc, DnaTranslTable::Standard1).expect("revcomp ORF");
-    assert!(rc_orf.metadata.frame < 0);
+    assert!(rc_orf.metadata.frame.is_reverse());
     assert_eq!(rc_orf.residues, parse_aa("MQIFVKTLTG"));
     assert_eq!(
         rc_orf.metadata.original_cds_dna.as_deref(),
@@ -918,7 +918,7 @@ fn test_wave1_pr2_pet_plasmid_canonical_orf_ranking_and_premature_stop_tracking(
     let orf = translate_longest_orf(pet_plasmid.as_bytes(), DnaTranslTable::Bacterial11)
         .expect("plasmid ORF");
     assert!(
-        orf.metadata.frame > 0,
+        !orf.metadata.frame.is_reverse(),
         "Complete forward ATG CDS must outrank longer unterminated antisense TTG shadow (got frame {})",
         orf.metadata.frame
     );
@@ -946,7 +946,7 @@ fn test_wave1_pr2_pet_plasmid_canonical_orf_ranking_and_premature_stop_tracking(
     rc_with_noise.push_str("ATGGCAGCAACAGCAACAGCAACAGCAGCATAA"); // 10-aa forward noise
     let rc_orf = translate_longest_orf(rc_with_noise.as_bytes(), DnaTranslTable::Standard1)
         .expect("rc full CDS");
-    assert!(rc_orf.metadata.frame < 0);
+    assert!(rc_orf.metadata.frame.is_reverse());
     assert_eq!(rc_orf.residues.len(), 58);
 
     // 4. Legitimate 3'-runoff partial forward ATG amplicon (60 aa, no stop) with a tiny 6-aa
@@ -954,7 +954,7 @@ fn test_wave1_pr2_pet_plasmid_canonical_orf_ranking_and_premature_stop_tracking(
     let partial_amp = format!("ATG{}", "GCTCTGATC".repeat(19));
     let part_orf = translate_longest_orf(partial_amp.as_bytes(), DnaTranslTable::Standard1)
         .expect("partial amplicon");
-    assert_eq!(part_orf.metadata.frame, 1);
+    assert_eq!(part_orf.metadata.frame, DnaReadingFrame::Plus1);
     assert_eq!(part_orf.residues.len(), 58);
 
     // 5. R8_04 Branch A: early premature internal stop at codon 10 shifting to downstream GTG/ATG
@@ -1538,7 +1538,7 @@ fn test_bacterial11_bp1_gtg_ttg_complete_cds_beats_internal_atg_and_detects_prem
         let cds = format!("{start_codon}{prefix}GCTATG{suffix}TAA");
         let orf = translate_longest_orf(cds.as_bytes(), DnaTranslTable::Bacterial11)
             .expect("bp-1 bacterial alt-start CDS");
-        assert_eq!(orf.metadata.frame, 1);
+        assert_eq!(orf.metadata.frame, DnaReadingFrame::Plus1);
         assert_eq!(orf.metadata.transl_table, DnaTranslTable::Bacterial11);
         assert!(
             orf.metadata.alt_start_used,
@@ -1663,7 +1663,7 @@ fn gap2_9a_five_prime_utr_uorf_vs_premature_nonsense_truncation() {
     let cross_frame_f2 = format!("ATGGCTCTGATCTAAACGAATG{main_cds_body}TAA");
     let orf_f2 = translate_longest_orf(cross_frame_f2.as_bytes(), DnaTranslTable::Standard1)
         .expect("frame +2 main CDS");
-    assert_eq!(orf_f2.metadata.frame, 2);
+    assert_eq!(orf_f2.metadata.frame, DnaReadingFrame::Plus2);
     assert_eq!(orf_f2.residues.len(), 121);
     assert!(
         orf_f2.premature_stop_truncation.is_none(),
@@ -1675,7 +1675,7 @@ fn gap2_9a_five_prime_utr_uorf_vs_premature_nonsense_truncation() {
     let cross_frame_f3 = format!("ATGGCTCTGATCTAACGTACATG{main_cds_body}TAA");
     let orf_f3 = translate_longest_orf(cross_frame_f3.as_bytes(), DnaTranslTable::Standard1)
         .expect("frame +3 main CDS");
-    assert_eq!(orf_f3.metadata.frame, 3);
+    assert_eq!(orf_f3.metadata.frame, DnaReadingFrame::Plus3);
     assert_eq!(orf_f3.residues.len(), 121);
     assert!(
         orf_f3.premature_stop_truncation.is_none(),
@@ -1690,7 +1690,7 @@ fn gap2_9a_five_prime_utr_uorf_vs_premature_nonsense_truncation() {
     );
     let orf_inframe = translate_longest_orf(inframe_utr_uorf.as_bytes(), DnaTranslTable::Standard1)
         .expect("in-frame main CDS");
-    assert_eq!(orf_inframe.metadata.frame, 3);
+    assert_eq!(orf_inframe.metadata.frame, DnaReadingFrame::Plus3);
     assert_eq!(orf_inframe.residues.len(), 121);
     assert!(
         orf_inframe.premature_stop_truncation.is_none(),
@@ -1778,4 +1778,132 @@ fn gap2_9a_five_prime_utr_uorf_lowercase_dna_and_rna_case_invariance() {
             "Lowercase DNA/RNA Kozak-led premature nonsense stop must still be caught"
         );
     }
+}
+
+#[test]
+fn wave6_dna_reading_frame_serde_and_reverse_strand_notes() {
+    for (frame, expected_json) in [
+        (DnaReadingFrame::Plus1, "1"),
+        (DnaReadingFrame::Plus2, "2"),
+        (DnaReadingFrame::Plus3, "3"),
+        (DnaReadingFrame::Minus1, "-1"),
+        (DnaReadingFrame::Minus2, "-2"),
+        (DnaReadingFrame::Minus3, "-3"),
+    ] {
+        let json = serde_json::to_string(&frame).expect("serialize frame");
+        assert_eq!(json, expected_json);
+        let parsed: DnaReadingFrame = serde_json::from_str(&json).expect("deserialize frame");
+        assert_eq!(parsed, frame);
+    }
+    for bad in ["0", "4", "-4", "\"1\""] {
+        assert!(
+            serde_json::from_str::<DnaReadingFrame>(bad).is_err(),
+            "Invalid frame token {bad} must fail closed"
+        );
+    }
+
+    // Clean full-length reverse-complement CDS: ReverseStrandOrfNote with missing_forward_atg_cause == None.
+    let fwd_cds = format!("ATG{}TAA", "GCTCTGATCCGTAAC".repeat(12));
+    let rc_cds = reverse_complement_bytes(fwd_cds.as_bytes());
+    let rc_orf = translate_longest_orf(&rc_cds, DnaTranslTable::Standard1).expect("rc ORF");
+    assert!(rc_orf.metadata.frame.is_reverse());
+    let rc_note = rc_orf
+        .reverse_strand_note
+        .expect("revcomp ORF must attach ReverseStrandOrfNote");
+    assert_eq!(rc_note.selected_frame, rc_orf.metadata.frame);
+    assert!(
+        rc_note.missing_forward_atg_cause.is_none(),
+        "Clean reverse-complement plasmid insert must not flag missing forward ATG: {rc_note:?}"
+    );
+
+    // Mammalian GTG-start CDS under Standard1 lacking forward ATG (with a short antisense ATG
+    // terminated by reverse-strand TGA from forward TCA=Ser):
+    // ReverseStrandOrfNote must carry ForwardMissingAtgEvidence (`NO_FORWARD_START_CODON`).
+    let gtg_body = format!("{}GCTCTGATCCGTCAT", "GCTCTGATCCGTAACTCA".repeat(10));
+    let gtg_cds = format!("GTG{gtg_body}TAA");
+    let gtg_orf = translate_longest_orf(gtg_cds.as_bytes(), DnaTranslTable::Standard1)
+        .expect("antisense fallback ORF");
+    assert!(gtg_orf.metadata.frame.is_reverse());
+    let gtg_note = gtg_orf
+        .reverse_strand_note
+        .expect("negative-strand fallback must carry ReverseStrandOrfNote");
+    let cause = gtg_note.missing_forward_atg_cause.expect(
+        "GTG-start mammalian CDS jumping to reverse strand must carry ForwardMissingAtgEvidence",
+    );
+    assert_eq!(cause.forward_frame, DnaReadingFrame::Plus1);
+    assert_eq!(&cause.leading_codon, b"GTG");
+    assert!(cause.forward_uninterrupted_aa_len > gtg_note.selected_aa_len);
+}
+
+#[test]
+fn wave6_yeast_dna_qc_honesty_and_rare_codon_predicate() {
+    use super::transl_tables::encode_codon;
+
+    // 1. Classical E. coli stall codons remain strictly flagged.
+    for rare in [
+        b"AGA", b"AGG", b"CGA", b"CGG", b"ATA", b"CTA", b"CCC", b"GGA",
+    ] {
+        let c = encode_codon(rare[0], rare[1], rare[2]).expect("codon");
+        assert!(
+            DnaCodonHost::EColiK12.is_rare_codon(c),
+            "E. coli stall codon {} must be flagged",
+            core::str::from_utf8(rare).expect("utf8")
+        );
+    }
+
+    // 2. S. cerevisiae true rare codons remain flagged, while abundant genomic codons
+    //    (TTT 59% Phe, CGT 6-copy tRNA Arg, ACA, GCA, CCT, AGT, GTA, CTA, GAG) are NOT stalls.
+    for rare in [b"CGA", b"CGC", b"CGG", b"CCG", b"CTC", b"GGG", b"GCG"] {
+        let c = encode_codon(rare[0], rare[1], rare[2]).expect("codon");
+        assert!(
+            DnaCodonHost::SCerevisiae.is_rare_codon(c),
+            "S. cerevisiae rare codon {} must be flagged",
+            core::str::from_utf8(rare).expect("utf8")
+        );
+    }
+    for abundant in [
+        b"TTT", b"CGT", b"ACA", b"GCA", b"CCT", b"AGT", b"GTA", b"CTA", b"GAG",
+    ] {
+        let c = encode_codon(abundant[0], abundant[1], abundant[2]).expect("codon");
+        assert!(
+            !DnaCodonHost::SCerevisiae.is_rare_codon(c),
+            "Abundant S. cerevisiae genomic codon {} must NOT be flagged as rare stall",
+            core::str::from_utf8(abundant).expect("utf8")
+        );
+    }
+
+    // 3. P00918-like yeast construct with E-F (EcoRI GAATTC) and W-R-P (BsaI GAGACC) motifs
+    //    resolves cleanly with rare_codon_stalls == 0 and synthesis_ready == true.
+    let aa = parse_aa(
+        "MVKTLTGKTITLEVEPSDTIENVKAKIQDKEFIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGGVDNWRPAQPL",
+    );
+    let opt = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &aa,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::SCerevisiae,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .expect("yeast optimize");
+    assert_eq!(opt.after_qc.restriction_hits, 0);
+    assert_eq!(opt.after_qc.rare_codon_stalls, 0);
+    assert!(opt.after_qc.synthesis_ready);
+    assert_eq!(
+        opt.after_qc.synthesis_ready,
+        opt.after_qc.is_synthesis_ready()
+    );
+
+    // 4. Any sequence with rare_codon_stalls > 0 MUST have synthesis_ready == false.
+    let stall_cds = b"ATGGCTCGACGGCGCCGGGCTGCT";
+    let qc = evaluate_dna_qc(
+        stall_cds,
+        DnaCodonHost::SCerevisiae,
+        DnaTranslTable::Standard1,
+        &[],
+    );
+    assert!(qc.rare_codon_stalls > 0);
+    assert!(!qc.synthesis_ready);
+    assert!(!qc.is_synthesis_ready());
 }

@@ -5857,6 +5857,7 @@ fn lane7_audit_stage1_provenance_gating_on_pin_forced_pass2_and_tagged_cargo() {
     let s_fast = AuditSvc(&svc)
         .search_audit_chain_clusters_prepared(
             &prep_wt,
+            &[],
             ClusterPin::None,
             None,
             HomologSearchPassMode::SinglePassFast,
@@ -5870,6 +5871,7 @@ fn lane7_audit_stage1_provenance_gating_on_pin_forced_pass2_and_tagged_cargo() {
     let s_pinned = AuditSvc(&svc)
         .search_audit_chain_clusters_prepared(
             &prep_wt,
+            &[],
             ClusterPin::UserExplicit(ClusterId::ZERO),
             None,
             HomologSearchPassMode::SinglePassFast,
@@ -5883,6 +5885,7 @@ fn lane7_audit_stage1_provenance_gating_on_pin_forced_pass2_and_tagged_cargo() {
     let s_forced_p2 = AuditSvc(&svc)
         .search_audit_chain_clusters_prepared(
             &prep_wt,
+            &[],
             ClusterPin::None,
             None,
             HomologSearchPassMode::TwoPassForced,
@@ -5903,6 +5906,7 @@ fn lane7_audit_stage1_provenance_gating_on_pin_forced_pass2_and_tagged_cargo() {
     let s_tag = AuditSvc(&svc)
         .search_audit_chain_clusters_prepared(
             &prep_tag,
+            &[],
             ClusterPin::None,
             None,
             HomologSearchPassMode::SinglePassFast,
@@ -5947,6 +5951,7 @@ fn lane7_audit_end_to_end_reuse_parity_monomer_mutant_heterodimer_and_flags() {
         let search = AuditSvc(&svc)
             .search_audit_chain_clusters_prepared(
                 &prepared,
+                &[],
                 ClusterPin::None,
                 None,
                 q.pass_mode,

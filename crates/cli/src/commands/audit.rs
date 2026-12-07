@@ -802,7 +802,7 @@ fn append_dna_audit_text(out: &mut String, dna_sec: &pvault_audit::ConstructDnaR
                 "    - Chain #{} ({}): translated frame {:+} (transl_table={}, CDS bp {}..={}, alt_start={})",
                 ch.chain_id,
                 ch.header,
-                tr.frame,
+                tr.frame.as_i8(),
                 tr.transl_table.ncbi_id(),
                 tr.cds_bp_span.start_bp1,
                 tr.cds_bp_span.end_bp1,

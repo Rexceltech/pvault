@@ -101,6 +101,7 @@ fn make_dense_site_track(len: usize) -> PerResidue3dSiteTrack {
         burial: Some(ResidueBurialClass::Core),
         dssp: Some(ResidueDsspClass::Helix),
         cofactor_ccd: SmallAsciiTag::from_ascii_str("HEME1234"),
+        cofactor_prefix: crate::epistasis::SiteLigandPrefix::Cofactor,
         interface_partner: SmallAsciiTag::from_ascii_str("PARTNERB"),
         interface_dist_tenths: 42,
         flags,

@@ -12,6 +12,7 @@ mod topology_crop_idr;
 mod variant_epistasis_honesty;
 mod wave3_templates_and_physics;
 mod wave5b_epistemic_invariants;
+mod wave6_trust_and_seams;
 
 use crate::diagnostics::CheckEmission;
 use crate::{
@@ -125,7 +126,9 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         | S::ShortPeptideHomologySkipped => ConstructDiagnosticCategory::EvolutionaryEpistasis,
         S::CofactorCheckSkipped => ConstructDiagnosticCategory::ChemicalLiability,
         S::Surface3dSkipped => ConstructDiagnosticCategory::SurfaceAndDisulfide,
-        S::NonSecSpiLeaderSkipped => ConstructDiagnosticCategory::TopologyAndIntent,
+        S::NonSecSpiLeaderSkipped | S::HostCompatibilitySkipped => {
+            ConstructDiagnosticCategory::TopologyAndIntent
+        }
         S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped | S::PdbNoveltySkipped => {
             ConstructDiagnosticCategory::MultimerCoEvolution
         }

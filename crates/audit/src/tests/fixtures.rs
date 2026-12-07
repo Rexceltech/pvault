@@ -284,6 +284,9 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         primary_template_source,
         primary_template_accession,
         has_truncated_globular_domain: false,
+        severed_pfam_domain_label: None,
+        composite_pdb_domain_count: 0,
+        composite_pdb_coverage_pct: 0,
         compartment_hints: chain.compartment_hints.clone(),
         oxidizing_3d_disulfides:
             crate::chain_eval::outcomes::ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(
@@ -1526,6 +1529,7 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
             pdom_znf_spans: &[],
             pdom_cofactors: &[],
             has_cytochrome_c_pdom: false,
+            domains: &[],
         }
     }
 }

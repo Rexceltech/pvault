@@ -4,7 +4,7 @@
 //! Enforces `INV-DNA-CODON-OPT-1`, `INV-DNA-COMPLEXITY-2` (`O(L log L)` / bounded `<= 8` passes,
 //! `< 5 ms` for `500 aa`), and `INV-DNA-SCI-FIDELITY-4`.
 
-use super::codon_tables::{DnaCodonHost, RARE_CODON_WEIGHT_Q10000, compute_cai_from_codons};
+use super::codon_tables::{DnaCodonHost, compute_cai_from_codons};
 use super::orf::reverse_complement_bytes;
 use super::primers::{CloningPrimerDto, PrimerOverhangPreset, design_cloning_primers};
 use super::transl_tables::{
@@ -204,6 +204,24 @@ pub struct DnaQcMetricsDto {
     /// Canonical list of restriction enzyme names / ACGT motifs screened for `restriction_hits`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screened_enzymes: Vec<String>,
+}
+
+impl DnaQcMetricsDto {
+    /// Single-authority predicate certifying that a coding DNA sequence satisfies all standard
+    /// gene-synthesis and host translational-stall constraints (`INV-DNA-QC-HONESTY`).
+    #[inline]
+    #[must_use]
+    pub const fn is_synthesis_ready(&self) -> bool {
+        self.restriction_hits == 0
+            && self.cryptic_motif_hits == 0
+            && self.homopolymer_runs == 0
+            && self.direct_repeat_hits == 0
+            && self.rare_codon_stalls == 0
+            && self.gc_pct >= 25.0
+            && self.gc_pct <= 65.0
+            && self.min_window_gc_pct >= 25.0
+            && self.max_window_gc_pct <= 65.0
+    }
 }
 
 /// Structured glass-box annotation for a single steered/mutated/hazardous codon position.
@@ -980,17 +998,12 @@ pub fn evaluate_dna_qc(
     let direct_repeat_hits = u16::try_from(find_direct_repeats(dna).len()).unwrap_or(u16::MAX);
     let five_prime_hairpin_stem_bp = five_prime_max_hairpin_stem_bp(dna);
 
-    let synthesis_ready = restriction_hits == 0
-        && cryptic_motif_hits == 0
-        && homopolymer_runs == 0
-        && direct_repeat_hits == 0
-        && (25.0..=65.0).contains(&gc_pct)
-        && min_window_gc_pct >= 25.0
-        && max_window_gc_pct <= 65.0;
-
     let screened_enzymes: Vec<String> = enzymes.iter().map(|spec| spec.name.clone()).collect();
 
-    DnaQcMetricsDto {
+    // Round display-precision fields BEFORE evaluating `is_synthesis_ready()` so
+    // `dto.synthesis_ready == dto.is_synthesis_ready()` holds unconditionally at 25.0%/65.0%
+    // boundaries (`INV-DNA-QC-HONESTY`).
+    let mut dto = DnaQcMetricsDto {
         cai: (cai * 1000.0).round() / 1000.0,
         gc_pct: (gc_pct * 10.0).round() / 10.0,
         min_window_gc_pct: (min_window_gc_pct * 10.0).round() / 10.0,
@@ -1001,9 +1014,11 @@ pub fn evaluate_dna_qc(
         homopolymer_runs,
         direct_repeat_hits,
         five_prime_hairpin_stem_bp,
-        synthesis_ready,
+        synthesis_ready: false,
         screened_enzymes,
-    }
+    };
+    dto.synthesis_ready = dto.is_synthesis_ready();
+    dto
 }
 
 /// Mutable optimizer workspace keeping codons and flat DNA bytes strictly synchronized.
@@ -1229,7 +1244,7 @@ impl<'a> OptimizerState<'a> {
                     continue;
                 }
                 let w = self.host.weight_q10000(cand);
-                let non_rare = w >= RARE_CODON_WEIGHT_Q10000;
+                let non_rare = !self.host.is_rare_codon(cand);
                 self.set_codon(idx, cand, None);
                 let new_pen = self.local_hazard_penalty(idx);
                 if new_pen < orig_pen {
@@ -1309,10 +1324,10 @@ impl<'a> OptimizerState<'a> {
                     if delta_gc <= 0 {
                         continue;
                     }
-                    let w = i32::from(self.host.weight_q10000(cand));
-                    if w < i32::from(RARE_CODON_WEIGHT_Q10000) {
+                    if self.host.is_rare_codon(cand) {
                         continue;
                     }
+                    let w = i32::from(self.host.weight_q10000(cand));
                     self.set_codon(idx, cand, None);
                     if self.local_hazard_penalty(idx) <= orig_pen {
                         let score = delta_gc * 10_000 + w;
@@ -1408,10 +1423,10 @@ impl<'a> OptimizerState<'a> {
                         continue;
                     }
                     let w = self.host.weight_q10000(cand);
-                    let usage = if w >= RARE_CODON_WEIGHT_Q10000 {
-                        CodonUsageClass::NonRare
-                    } else {
+                    let usage = if self.host.is_rare_codon(cand) {
                         CodonUsageClass::Rare
+                    } else {
+                        CodonUsageClass::NonRare
                     };
                     self.set_codon(idx, cand, None);
                     // Require the substitution to strictly break the full repeat span so split

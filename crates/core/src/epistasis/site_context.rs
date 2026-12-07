@@ -448,6 +448,48 @@ impl Site1dFlags {
     }
 }
 
+/// Closed 1-byte wire prefix differentiating biological prosthetic cofactors (`"cof:"`, e.g.,
+/// `cof:ZN`, `cof:HEM`, `cof:FAD`) from small-molecule pharmacological ligands or inhibitors
+/// (`"lig:"`, e.g., `lig:B22`) in `RM-171` per-residue site context (`P2-8`, `INV-W6-ADT-NICHE-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SiteLigandPrefix {
+    /// Prosthetic metal, redox cofactor, or folding-essential biological ligand (`"cof:"`).
+    #[default]
+    Cofactor = 1,
+    /// Small-molecule pharmacological ligand, substrate analog, or inhibitor (`"lig:"`).
+    SmallMoleculeLigand = 2,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SiteLigandPrefix>() == 1);
+    assert!(core::mem::size_of::<Option<SiteLigandPrefix>>() == 1);
+};
+
+impl SiteLigandPrefix {
+    /// Canonical compact wire prefix (`"cof:"` or `"lig:"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cofactor => "cof:",
+            Self::SmallMoleculeLigand => "lig:",
+        }
+    }
+
+    /// Maps an optional [`crate::types::CofactorClass`] onto its canonical [`SiteLigandPrefix`].
+    #[inline]
+    #[must_use]
+    pub const fn from_cofactor_class(class: Option<crate::types::CofactorClass>) -> Self {
+        match class {
+            Some(crate::types::CofactorClass::SmallMoleculeLigandOrInhibitor) => {
+                Self::SmallMoleculeLigand
+            }
+            _ => Self::Cofactor,
+        }
+    }
+}
+
 /// Compact per-residue 3D/1D site annotation entry (`Copy`, zero heap allocations) stored flat in
 /// [`PerResidue3dSiteTrack`] (`INV-AUDIT-STAGE-SSOT-3`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -456,8 +498,10 @@ pub struct Residue3dSiteEntry {
     pub burial: Option<ResidueBurialClass>,
     /// Kabsch-Sander 3-state secondary structure (`None` when residue has no 3D coordinates).
     pub dssp: Option<ResidueDsspClass>,
-    /// Winning vetted `PV3DCOF2` (`<= 4.5 Å` heavy-atom) cofactor CCD code.
+    /// Winning vetted `PV3DCOF2` (`<= 4.5 Å` heavy-atom) cofactor or small-molecule ligand CCD code.
     pub cofactor_ccd: Option<SmallAsciiTag>,
+    /// Wire prefix (`"cof:"` vs `"lig:"`) classifying `cofactor_ccd` (`P2-8`).
+    pub cofactor_prefix: SiteLigandPrefix,
     /// Winning `PV3DASM2` / multimer ASU (`min(d_Ca, d_Cb) <= 8.0 Å`) partner chain label.
     pub interface_partner: Option<SmallAsciiTag>,
     /// True per-residue minimum backbone distance $\min(d_{C_\alpha}, d_{C_\beta})$ in tenths of Å
@@ -510,7 +554,7 @@ impl Residue3dSiteEntry {
         }
         if let Some(ccd) = self.cofactor_ccd {
             push_sep(out);
-            out.push_str("cof:");
+            out.push_str(self.cofactor_prefix.as_str());
             out.push_str(ccd.as_str());
         }
         if let Some(partner) = self.interface_partner {
@@ -605,6 +649,7 @@ impl PerResidue3dSiteTrack {
             }
             if agg.cofactor_ccd.is_none() && entry.cofactor_ccd.is_some() {
                 agg.cofactor_ccd = entry.cofactor_ccd;
+                agg.cofactor_prefix = entry.cofactor_prefix;
             }
             if let Some(partner) = entry.interface_partner {
                 let replace = match agg.interface_partner {

@@ -321,6 +321,17 @@ fn build_initial_chain_viability_dto(
         .stage3
         .structural_model
         .compute_unmodeled_3d_spans(chain.residues.len(), cargo_span_opt);
+    let (effective_gravy, effective_aliphatic_index) = if let Some(mature_slice) =
+        resolve_cleaved_mature_slice(&chain.residues, &parts.cleavage_profile)
+    {
+        let comp = pvault_core::biophysics::AaComposition::from_residues(mature_slice);
+        (
+            (comp.gravy() * 1000.0).round() / 1000.0,
+            (comp.aliphatic_index() * 100.0).round() / 100.0,
+        )
+    } else {
+        (bio.gravy, bio.aliphatic_index)
+    };
     let wire_cleavage = std::mem::take(&mut parts.cleavage_profile);
     let domains = std::mem::take(&mut parts.domains);
     let surface_audit = parts.stage3.structural_model.surface_audit.take();
@@ -346,9 +357,9 @@ fn build_initial_chain_viability_dto(
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         max_hydro_19: Some(bio.max_hydro_19),
-        gravy: Some(bio.gravy),
+        gravy: Some(effective_gravy),
         cys_count: bio.cys_count,
-        aliphatic_index: Some(bio.aliphatic_index),
+        aliphatic_index: Some(effective_aliphatic_index),
         primary_template: None,
         evidence_coverage,
         liability_motifs: liability_motif_strings,
@@ -367,6 +378,56 @@ fn build_initial_chain_viability_dto(
     }
 }
 
+fn compute_composite_high_id_exp_pdb_coverage(
+    surf: Option<&crate::dto::ChainSurfaceAuditDto>,
+    seq_len: usize,
+) -> (u8, u8) {
+    let Some(s) = surf else {
+        return (0, 0);
+    };
+    if seq_len == 0 || s.projected_domains.len() < 2 {
+        return (0, 0);
+    }
+    let mut intervals: Vec<(u16, u16)> = s
+        .projected_domains
+        .iter()
+        .filter(|d| {
+            d.template_source
+                .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                && d.identity_pct >= 85
+        })
+        .map(|d| (d.query_span.start_1based(), d.query_span.end_1based()))
+        .collect();
+    let count = u8::try_from(intervals.len()).unwrap_or(u8::MAX);
+    if count < 2 {
+        return (count, 0);
+    }
+    intervals.sort_unstable();
+    let mut covered_aa = 0usize;
+    let mut cur_s = intervals[0].0;
+    let mut cur_e = intervals[0].1;
+    for &(s1, e1) in &intervals[1..] {
+        if s1 <= cur_e.saturating_add(1) {
+            cur_e = cur_e.max(e1);
+        } else {
+            covered_aa += usize::from(cur_e.saturating_sub(cur_s)) + 1;
+            cur_s = s1;
+            cur_e = e1;
+        }
+    }
+    covered_aa += usize::from(cur_e.saturating_sub(cur_s)) + 1;
+    let cov_pct = u8::try_from(
+        covered_aa
+            .min(seq_len)
+            .saturating_mul(100)
+            .saturating_add(seq_len / 2)
+            / seq_len,
+    )
+    .unwrap_or(100)
+    .min(100);
+    (count, cov_pct)
+}
+
 fn build_chain_evaluated_summary(
     parts: &ChainViabilityBuildParts<'_>,
     mature_residues: Option<&[Residue]>,
@@ -376,6 +437,24 @@ fn build_chain_evaluated_summary(
     let (primary_template_source, primary_template_accession) = surf.map_or((None, None), |s| {
         (s.template_source, s.template_accession.clone())
     });
+    let seq_len = parts.input.expressed_chain.residues.len();
+    let (composite_pdb_domain_count, composite_pdb_coverage_pct) =
+        compute_composite_high_id_exp_pdb_coverage(surf, seq_len);
+    let severed_pfam_domain_label =
+        parts
+            .stage3
+            .final_pdom
+            .truncated_domain
+            .as_ref()
+            .and_then(|tr| {
+                let denom = tr.family_p50_aa.max(tr.canon_len_aa);
+                (denom > 0 && usize::from(tr.mapped_aa).saturating_mul(2) < usize::from(denom))
+                    .then(|| {
+                        tr.family_label
+                            .clone()
+                            .unwrap_or_else(|| "Pfam domain".to_owned())
+                    })
+            });
     let covalent_charge_input = mature_residues.and_then(|res| {
         pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues_and_masked_cys(
             res,
@@ -385,7 +464,7 @@ fn build_chain_evaluated_summary(
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
-        seq_len: parts.input.expressed_chain.residues.len(),
+        seq_len,
         has_homologous_cluster: parts.annotations.cluster_id.is_some(),
         biology: parts.biology,
         cleavage_mechanism: parts.cleavage_profile.n_cleavage_mechanism,
@@ -396,6 +475,9 @@ fn build_chain_evaluated_summary(
             .structural_model
             .domain_completeness
             .is_truncated(),
+        severed_pfam_domain_label,
+        composite_pdb_domain_count,
+        composite_pdb_coverage_pct,
         compartment_hints: parts.annotations.compartment_hints.clone(),
         oxidizing_3d_disulfides: parts.disulfide_state.oxidizing_3d_disulfides,
         cofactors: parts.cofactors.clone(),

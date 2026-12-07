@@ -13,9 +13,9 @@ pub(crate) use self::orthologs::{
 };
 pub(crate) use self::pdom_projection::{
     ChainDomainsAndLinkers, DomainEvalChainContext, LabeledDomainSpan, PdomFamilySummary,
-    PdomSpanOrigin, PreDomakPdomResult, extract_pre_domak_pdom_annotations,
-    is_binuclear_znf_pfam_domain_label, is_ig_c1_set_pfam_family_name, is_znf_pfam_domain_label,
-    resolve_large_n_fusion_tag,
+    PdomSpanOrigin, PreDomakPdomResult, are_sequences_homologous_blosum62,
+    extract_pre_domak_pdom_annotations, is_binuclear_znf_pfam_domain_label,
+    is_ig_c1_set_pfam_family_name, is_znf_pfam_domain_label, resolve_large_n_fusion_tag,
 };
 #[cfg(test)]
 pub(crate) use self::pdom_projection::{

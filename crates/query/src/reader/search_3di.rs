@@ -421,6 +421,17 @@ pub trait StructureVaultSearchExt {
         max_candidates: usize,
     ) -> Vec<P3dChainId>;
 
+    /// Bounded `.p3d.p1d` subsequence Syncmer candidate shortlist (`INV-W6-SUBSEQ-P1D-BOUNDED-1`).
+    ///
+    /// Uses `shortlist_gate == max_candidates <= 64` with non-inverted `centroid_len_bounds` and
+    /// falls back to a bounded linear scan over `0..total_clusters` on small vaults
+    /// (`total_clusters <= shortlist_gate`) where `query_syncmer_shortlist_for_spec` returns `None`.
+    #[must_use]
+    fn query_1d_syncmer_subsequence_candidates(
+        &self,
+        spec: &SubsequenceP1dSearchSpec<'_>,
+    ) -> Vec<P3dChainId>;
+
     /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
     /// and an optional seed `query_3di` profile without scanning the full `State3DiArena` (`INV-CF-TEMPLATE-RERANK-4`).
     #[must_use]
@@ -430,6 +441,43 @@ pub trait StructureVaultSearchExt {
         query_3di: Option<&[State3Di]>,
         candidate_cids: &[P3dChainId],
     ) -> Vec<P3dStructuralSearchHitDto>;
+}
+
+/// Cohesive stack parameter specification for bounded `.p3d.p1d` subsequence Syncmer shortlisting
+/// (`P0-1`, `INV-W6-SUBSEQ-P1D-BOUNDED-1`), widening `max_len` above `2 * query_len` so severed
+/// globular fragments (e.g., 93-aa TEM-1) discover their full-length experimental PDB templates
+/// (`263-aa 1XPB_A`) without touching on-disk formats or hot-path queries.
+#[derive(Copy, Clone, Debug)]
+pub struct SubsequenceP1dSearchSpec<'a> {
+    pub query_residues: &'a [Residue],
+    pub source_filter: P3dSourceFilter,
+    pub min_len: u16,
+    pub max_len: u16,
+    pub max_candidates: usize,
+}
+
+impl<'a> SubsequenceP1dSearchSpec<'a> {
+    /// Builds a non-inverted subsequence search specification (`min_len <= default_max <= max_len`)
+    /// across all `16..=MAX_AUDIT_RESIDUES` while capping short-fragment target lengths at `2048 aa`
+    /// (`INV-W6-SUBSEQ-P1D-BOUNDED-1`).
+    #[inline]
+    #[must_use]
+    pub fn for_query(
+        query_residues: &'a [Residue],
+        source_filter: P3dSourceFilter,
+        max_candidates: usize,
+    ) -> Self {
+        let q_len = query_residues.len();
+        let (default_min, default_max) = homolog_centroid_len_bounds(q_len);
+        let widened_max = u16::try_from(q_len.saturating_mul(6).clamp(512, 2_048)).unwrap_or(2_048);
+        Self {
+            query_residues,
+            source_filter,
+            min_len: default_min,
+            max_len: widened_max.max(default_max),
+            max_candidates: max_candidates.min(64),
+        }
+    }
 }
 
 /// Pre-compacted 3D backbone atoms projected from a homologous `.p3d` seed chain into `Construct`
@@ -1593,6 +1641,79 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
             })
             .take(max_candidates)
             .collect()
+    }
+
+    fn query_1d_syncmer_subsequence_candidates(
+        &self,
+        spec: &SubsequenceP1dSearchSpec<'_>,
+    ) -> Vec<P3dChainId> {
+        let q_len = spec.query_residues.len();
+        if q_len < pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
+            || spec.max_candidates == 0
+            || spec.min_len > spec.max_len
+        {
+            return Vec::new();
+        }
+        let view = self.index_view();
+        let chains = view.chains();
+        let soa = view.soa_3d();
+        let p1d_view = self.companion_p1d().index_view();
+        let Some(p1d_syncmer) = p1d_view.syncmer_index() else {
+            return Vec::new();
+        };
+        let cluster_idx = P3dSourceFilteredClusterIndex {
+            chains,
+            soa,
+            source_filter: spec.source_filter,
+            candidate_chains: None,
+        };
+        let gate = spec.max_candidates.min(64).min(SYNCMER_SHORTLIST_GATE);
+        let mut query_1d_buckets = Vec::with_capacity(q_len);
+        pvault_core::search::syncmer::extract_open_syncmers_residues(
+            spec.query_residues,
+            &mut query_1d_buckets,
+        );
+        let batch_spec = SyncmerBatchQuerySpec {
+            buckets: &query_1d_buckets,
+            query_len: q_len,
+            centroid_len_bounds: Some((spec.min_len, spec.max_len)),
+            excluded_clusters: None,
+            shortlist_gate: gate,
+        };
+        if let Some(shortlist) =
+            query_syncmer_shortlist_for_spec(p1d_syncmer, &batch_spec, &cluster_idx, None)
+        {
+            return shortlist
+                .into_iter()
+                .filter_map(|c_idx| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "chain ordinal c_idx fits in u32"
+                    )]
+                    P3dChainId::new(c_idx as u32)
+                })
+                .collect();
+        }
+        // Small-vault bypass recovery (`INV-W6-SUBSEQ-P1D-BOUNDED-1`): when
+        // `total_clusters <= gate`, `query_syncmer_shortlist_for_spec` returns `None`; fall back
+        // to a bounded linear scan over `0..total_clusters` honoring `(source_filter, min..=max)`.
+        let total_clusters = cluster_idx.num_clusters();
+        if total_clusters > gate {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total_clusters);
+        for c_idx in 0..total_clusters {
+            if let Ok(raw) = u32::try_from(c_idx)
+                && let Some(cl_id) = ClusterId::new(raw)
+                && let Some(len) = cluster_idx.cluster_centroid_len(cl_id)
+                && len >= spec.min_len
+                && len <= spec.max_len
+                && let Some(cid) = P3dChainId::new(raw)
+            {
+                out.push(cid);
+            }
+        }
+        out
     }
 
     fn evaluate_direct_template_candidates_with_3di(

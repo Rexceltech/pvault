@@ -1142,7 +1142,7 @@ fn schema_expression_host(_gen: &mut schemars::SchemaGenerator) -> schemars::Sch
     schemars::json_schema!({
         "type": "string",
         "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"],
-        "description": "Expression host (default: auto)."
+        "description": "Expression host (codon tables & canonical leaders only; PTMs/chaperones unmodeled; default: auto)."
     })
 }
 

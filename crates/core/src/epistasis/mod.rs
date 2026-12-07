@@ -288,7 +288,7 @@ pub use self::site_context::{
     BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
     BatchOutlierKind, BatchVariantStatus, ConstructMutationEvent, MAX_SITE_CTX_SITES,
     PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass, ResidueDsspClass, Site1dFlags,
-    SmallAsciiTag, format_bounded_site_context,
+    SiteLigandPrefix, SmallAsciiTag, format_bounded_site_context,
 };
 pub use self::types::*;
 

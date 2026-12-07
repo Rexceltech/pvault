@@ -1975,6 +1975,24 @@ struct DomainProjectionSpec<'a> {
     truncation_policy: TruncationEvalPolicy,
 }
 
+/// Canonical BLOSUM62 pairwise homology gate shared across header anchoring, explicit-parent
+/// cluster anchoring (`INV-W6-ANCHOR-PREC-2`), and secreted signal-peptide deletion checks.
+#[must_use]
+pub(crate) fn are_sequences_homologous_blosum62(
+    cand_seq: &[Residue],
+    target_seq: &[Residue],
+) -> bool {
+    if cand_seq.is_empty() || target_seq.is_empty() {
+        return false;
+    }
+    let stats = project_member_blosum62_stats(cand_seq, target_seq);
+    let min_len = cand_seq.len().min(target_seq.len());
+    stats.mapped >= 20.min(min_len)
+        && stats.mapped * 5 >= min_len * 2
+        && stats.conserved * 2 >= stats.mapped
+        && stats.conserved * 3 >= min_len
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn is_header_sid_homologous_to_construct(
         self,
@@ -1991,15 +2009,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Ok(cand_seq) = self.reader().decode_sequence(sid) else {
             return false;
         };
-        if cand_seq.is_empty() {
-            return false;
-        }
-        let stats = project_member_blosum62_stats(&cand_seq, construct_residues);
-        let min_len = cand_seq.len().min(construct_residues.len());
-        stats.mapped >= 20.min(min_len)
-            && stats.mapped * 5 >= min_len * 2
-            && stats.conserved * 2 >= stats.mapped
-            && stats.conserved * 3 >= min_len
+        are_sequences_homologous_blosum62(&cand_seq, construct_residues)
     }
 
     fn resolve_preferred_exact_chain_sid(

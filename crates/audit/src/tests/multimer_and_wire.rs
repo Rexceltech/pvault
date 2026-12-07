@@ -573,6 +573,7 @@ fn eval_test_spines(
     let clusters = AuditSvc(svc)
         .search_audit_chain_clusters_prepared(
             &prepared,
+            &[],
             ClusterPin::None,
             None,
             HomologSearchPassMode::TwoPassAdaptive,
@@ -651,6 +652,7 @@ fn evaluate_homomer_with_synthetic_mask(
     let clusters = AuditSvc(svc)
         .search_audit_chain_clusters_prepared(
             &prepared,
+            &[],
             ClusterPin::None,
             None,
             query.pass_mode,
@@ -1975,7 +1977,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             nov_p.novelty_status,
             nov_p.shared_pdb_assemblies[0].max_cov_query
         ),
-        (ConstructNoveltyStatus::HomologComplexKnown, 44)
+        (ConstructNoveltyStatus::HomologTemplateKnown, 44)
     );
     assert!(nov_p.novelty_note.contains("44% query coverage"));
     hit.cov_query = 88;
@@ -4924,7 +4926,11 @@ fn chainsaw_items_15_18_rollup_and_pdb_cov() {
         paralog_competitions: Vec::new(),
         monomer_assembly_outcome: crate::multimer::MonomerAssemblyOutcome::None,
     };
-    crate::reconcile_homolog_complex_novelty_after_chains(&mut nov_eval);
+    crate::multimer::reconcile_post_stage2_novelty(
+        crate::ComplexStoichiometryKind::Monomer,
+        &[],
+        &mut nov_eval,
+    );
     assert_eq!(nov_eval.shared_pdb_assemblies[0].max_cov_query, 100);
     assert_eq!(nov_eval.shared_pdb_assemblies[1].max_cov_query, 100);
     assert!(nov_eval.novelty_note.contains("100% query coverage"));
@@ -5119,6 +5125,9 @@ fn make_req5_summary(
         primary_template_source: None,
         primary_template_accession: None,
         has_truncated_globular_domain: false,
+        severed_pfam_domain_label: None,
+        composite_pdb_domain_count: 0,
+        composite_pdb_coverage_pct: 0,
         compartment_hints: Vec::new(),
         oxidizing_3d_disulfides: None,
         cofactors: Vec::new(),

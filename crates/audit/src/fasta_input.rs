@@ -961,9 +961,11 @@ pub fn parse_audit_chains_tolerant_with_dna(
 struct TranslatedDnaAnomalyMeta {
     internal_stop_positions1: Vec<u16>,
     premature_stop_truncation: Option<pvault_core::dna::PrematureStopTruncation>,
+    reverse_strand_note: Option<pvault_core::dna::ReverseStrandOrfNote>,
     cds_start_bp1: u32,
     cds_end_bp1: u32,
-    frame: i8,
+    frame: pvault_core::dna::DnaReadingFrame,
+    transl_table: pvault_core::dna::DnaTranslTable,
 }
 
 enum PendingChainAnomalies {
@@ -983,9 +985,11 @@ fn decompose_translated_dna_orf(
     let meta = TranslatedDnaAnomalyMeta {
         internal_stop_positions1: tr.internal_stop_positions1,
         premature_stop_truncation: tr.premature_stop_truncation,
+        reverse_strand_note: tr.reverse_strand_note,
         cds_start_bp1: tr.metadata.cds_bp_span.start_bp1,
         cds_end_bp1: tr.metadata.cds_bp_span.end_bp1,
         frame: tr.metadata.frame,
+        transl_table: tr.metadata.transl_table,
     };
     let rec = ChainDnaTranslationRecord {
         chain_id,
@@ -1103,9 +1107,8 @@ fn validate_and_clean_explicit_dna(
     }
 
     let bp_cap = MAX_DNA_INPUT_BP_PER_CHAIN.min(remaining_dna_bp);
-    let (cleaned, had_non_iupac, saw_canonical) =
-        pvault_core::dna::clean_nucleotide_bases(&record.raw_seq, bp_cap);
-    if had_non_iupac {
+    let cleaned_input = pvault_core::dna::clean_nucleotide_bases(&record.raw_seq, bp_cap);
+    if cleaned_input.had_non_iupac {
         push_dna_fail_closed_finding(
             raw_record_idx,
             record.header.as_str(),
@@ -1115,7 +1118,7 @@ fn validate_and_clean_explicit_dna(
         );
         return None;
     }
-    if cleaned.len() < 3 || !saw_canonical {
+    if cleaned_input.bases.len() < 3 || !cleaned_input.saw_canonical_acgtu {
         push_dna_fail_closed_finding(
             raw_record_idx,
             record.header.as_str(),
@@ -1125,6 +1128,7 @@ fn validate_and_clean_explicit_dna(
         );
         return None;
     }
+    let cleaned = cleaned_input.bases;
     if cleaned.len() >= MIN_DNA_ENTROPY_GATE_BP {
         let entropy = dna_shannon_entropy_bits(&cleaned);
         if entropy <= 1.0 {
@@ -1272,6 +1276,27 @@ fn append_translated_dna_anomaly_findings(
             spans,
             positions_label: stats.internal_stop_positions_label(),
         });
+    }
+    if let Some(note) = meta.reverse_strand_note {
+        findings.push(InputValidationFinding::DnaReverseStrandOrfSelected {
+            chain_id: chain_id_1based,
+            header: hdr.to_owned(),
+            residues_len,
+            frame: note.selected_frame,
+            cds_start_bp1: meta.cds_start_bp1,
+            cds_end_bp1: meta.cds_end_bp1,
+        });
+        if let Some(evidence) = note.missing_forward_atg_cause {
+            findings.push(InputValidationFinding::DnaNoForwardStartCodon {
+                chain_id: chain_id_1based,
+                header: hdr.to_owned(),
+                residues_len,
+                selected_frame: note.selected_frame,
+                selected_aa_len: note.selected_aa_len,
+                evidence,
+                transl_table: meta.transl_table,
+            });
+        }
     }
     if is_excessively_ambiguous(
         residues_len,

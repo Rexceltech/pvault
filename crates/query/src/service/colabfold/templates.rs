@@ -19,7 +19,7 @@ use crate::reader::pssm_p1d_templates::{
 };
 use crate::reader::search::TransitiveClusterHit;
 use crate::reader::search_3di::{
-    CompactedProjectedAtoms, StructureVaultProjectedSearchExt,
+    CompactedProjectedAtoms, StructureVaultProjectedSearchExt, SubsequenceP1dSearchSpec,
     resolve_canonical_3di_protein_key_from_parts,
 };
 use core::fmt::Write as _;
@@ -1631,12 +1631,45 @@ impl<S: VaultStorage> VaultService<S> {
         );
         let want_fallback_scan =
             is_multimer || p3d.companion_p1d().index_view().syncmer_index().is_none();
-        if direct_cids.is_empty() && !want_fallback_scan {
+        let mut candidates = if direct_cids.is_empty() {
+            Vec::new()
+        } else {
+            let mut h = p3d.evaluate_direct_template_candidates_with_3di(
+                query_residues,
+                None,
+                &direct_cids,
+            );
+            h.retain(passes_template_hit_gate);
+            h
+        };
+        // Cold-path bounded `.p3d.p1d` subsequence Syncmer fallback (`P0-1`,
+        // `INV-W6-SUBSEQ-P1D-BOUNDED-1`): recovers full-length PDB templates for severed globular
+        // fragments (e.g., 93-aa TEM-1 vs 263-aa `1XPB_A`) pruned by standard `2 * query_len`
+        // bounds, evaluating all `<= 64` candidates directly with zero prefix truncation.
+        if candidates.is_empty()
+            && query_residues.len() >= pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
+            && !pvault_core::biophysics::is_extreme_low_complexity_homopolymer(query_residues)
+        {
+            let subseq_spec =
+                SubsequenceP1dSearchSpec::for_query(query_residues, source_filter, 64);
+            let subseq_cids: Vec<P3dChainId> = p3d
+                .query_1d_syncmer_subsequence_candidates(&subseq_spec)
+                .into_iter()
+                .filter(|cid| !direct_cids.contains(cid))
+                .collect();
+            if !subseq_cids.is_empty() {
+                let mut subseq_hits = p3d.evaluate_direct_template_candidates_with_3di(
+                    query_residues,
+                    None,
+                    &subseq_cids,
+                );
+                subseq_hits.retain(passes_template_hit_gate);
+                candidates.extend(subseq_hits);
+            }
+        }
+        if candidates.is_empty() && !want_fallback_scan {
             return Vec::new();
         }
-        let mut candidates =
-            p3d.evaluate_direct_template_candidates_with_3di(query_residues, None, &direct_cids);
-        candidates.retain(passes_template_hit_gate);
         if candidates.is_empty() && want_fallback_scan {
             let mut search_seed =
                 self.resolve_query_3di_seed(p3d, q_id, query_residues, None, &direct_cids);

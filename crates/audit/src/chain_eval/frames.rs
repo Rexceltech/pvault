@@ -149,6 +149,12 @@ impl CassetteStripKind {
         }
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) const fn stripped_n_term(self) -> bool {
+        matches!(self, Self::NTermOnly | Self::BothTermini)
+    }
+
     /// Composes a cargo-frame [`ExactMemberMatchFrame`] into the containing `eval_chain` frame so
     /// N-terminal small-cassette stripping preserves `INV-D1-EXACT-ANCHOR-4` and C-terminal
     /// stripping preserves engineered `C-tag` (`EPEA`) detection in `chain_eval/mod.rs`.

@@ -9,7 +9,110 @@ use super::transl_tables::{
     translate_triplet,
 };
 use crate::types::Residue;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Closed 1-byte DNA reading frame (`+1..=+3` forward strand, `-1..=-3` reverse complement;
+/// `size_of::<DnaReadingFrame>() == 1`, `size_of::<Option<DnaReadingFrame>>() == 1`).
+///
+/// Serializes identically as JSON integer `1, 2, 3, -1, -2, -3` on wire and emits a closed
+/// JSON Schema integer `enum` (`INV-DNA-PRE-RESIDUE-STAGE-3`, `INV-W6-ADT-NICHE-5`).
+#[repr(i8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DnaReadingFrame {
+    Minus3 = -3,
+    Minus2 = -2,
+    Minus1 = -1,
+    Plus1 = 1,
+    Plus2 = 2,
+    Plus3 = 3,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DnaReadingFrame>() == 1);
+    assert!(core::mem::size_of::<Option<DnaReadingFrame>>() == 1);
+};
+
+impl DnaReadingFrame {
+    /// Returns the canonical signed frame integer (`+1..=+3` or `-1..=-3`).
+    #[inline]
+    #[must_use]
+    pub const fn as_i8(self) -> i8 {
+        self as i8
+    }
+
+    /// Parses a signed frame integer (`+1..=+3` or `-1..=-3`), rejecting `0` or out-of-range values.
+    #[inline]
+    #[must_use]
+    pub const fn from_i8(v: i8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Plus1),
+            2 => Some(Self::Plus2),
+            3 => Some(Self::Plus3),
+            -1 => Some(Self::Minus1),
+            -2 => Some(Self::Minus2),
+            -3 => Some(Self::Minus3),
+            _ => None,
+        }
+    }
+
+    /// Maps canonical 0..=5 `frame_rank` (`0..=2` forward, `3..=5` reverse) into [`Self`].
+    #[inline]
+    #[must_use]
+    pub const fn from_frame_rank(frame_rank: u8) -> Self {
+        match frame_rank {
+            0 => Self::Plus1,
+            1 => Self::Plus2,
+            2 => Self::Plus3,
+            3 => Self::Minus1,
+            4 => Self::Minus2,
+            _ => Self::Minus3,
+        }
+    }
+
+    /// Returns `true` iff this frame lies on the reverse-complement strand (`-1`, `-2`, or `-3`).
+    #[inline]
+    #[must_use]
+    pub const fn is_reverse(self) -> bool {
+        (self as i8) < 0
+    }
+}
+
+impl core::fmt::Display for DnaReadingFrame {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_i8())
+    }
+}
+
+impl Serialize for DnaReadingFrame {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i8(self.as_i8())
+    }
+}
+
+impl<'de> Deserialize<'de> for DnaReadingFrame {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = i8::deserialize(deserializer)?;
+        Self::from_i8(raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid DNA reading frame {raw}; expected one of -3, -2, -1, 1, 2, 3"
+            ))
+        })
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for DnaReadingFrame {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DnaReadingFrame")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "integer",
+            "enum": [-3, -2, -1, 1, 2, 3]
+        })
+    }
+}
 
 /// 1-based inclusive nucleotide coordinate span (`start_bp1 <= end_bp1`) in the input DNA sequence.
 /// Uses `u32` so full constructs (`<= 49,155 bp`) and plasmid vectors never truncate at `u16::MAX`.
@@ -26,7 +129,7 @@ pub struct DnaBpSpan1 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DnaTranslationMetadataDto {
     /// Reading frame (`+1`, `+2`, `+3` forward strand; `-1`, `-2`, `-3` reverse complement).
-    pub frame: i8,
+    pub frame: DnaReadingFrame,
     /// NCBI genetic code applied during translation (`standard1` or `bacterial11`).
     pub transl_table: DnaTranslTable,
     /// 1-based inclusive forward-strand nucleotide span of the translated CDS (excluding terminal stop).
@@ -44,6 +147,40 @@ pub struct DnaTranslationMetadataDto {
     /// Trailing partial bases (`0`, `1`, or `2`) left over in `Frame1` mode (`len % 3`).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub trailing_partial_bases: u8,
+}
+
+/// Evidence that a negative-strand ORF won strictly because an uninterrupted forward reading frame
+/// (such as a mammalian `GTG`/`TTG` CDS under `Standard1`) lacked a forward canonical `ATG` start
+/// codon (`P0-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ForwardMissingAtgEvidence {
+    /// Forward reading frame (`Plus1`, `Plus2`, or `Plus3`) carrying the uninterrupted non-ATG CDS.
+    pub forward_frame: DnaReadingFrame,
+    /// Uninterrupted stop-free sense codon count of that forward reading frame.
+    pub forward_uninterrupted_aa_len: u16,
+    /// First 3 uppercase ASCII bases of that forward reading frame (e.g., `*b"GTG"` or `*b"TTG"`).
+    pub leading_codon: [u8; 3],
+}
+
+/// Structured provenance emitted by [`translate_longest_orf`] whenever a reverse-complement reading
+/// frame (`Minus1`, `Minus2`, or `Minus3`) wins 6-frame ORF selection (`P0-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReverseStrandOrfNote {
+    /// Selected reverse-complement reading frame (`frame.is_reverse() == true`).
+    pub selected_frame: DnaReadingFrame,
+    /// Translated amino-acid length of the selected reverse-strand ORF.
+    pub selected_aa_len: u16,
+    /// Present iff a much longer uninterrupted forward reading frame lacked a forward start codon
+    /// (escalating `REVERSE_STRAND_ORF_SELECTED` to `NO_FORWARD_START_CODON`).
+    pub missing_forward_atg_cause: Option<ForwardMissingAtgEvidence>,
+}
+
+/// Cohesive output of [`clean_nucleotide_bases`] replacing boolean-blind tuples (`P0-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanedNucleotideInput {
+    pub bases: Vec<u8>,
+    pub had_non_iupac: bool,
+    pub saw_canonical_acgtu: bool,
 }
 
 /// Structured metadata emitted by [`translate_longest_orf`] when an in-frame canonical `ATG`
@@ -76,6 +213,9 @@ pub struct TranslatedDnaOrf {
     /// Present when `translate_longest_orf` detected an upstream or late premature internal stop
     /// codon truncating a forward `ATG`-initiated coding sequence (`R8_04`).
     pub premature_stop_truncation: Option<PrematureStopTruncation>,
+    /// Present when `translate_longest_orf` selected a reverse-complement frame (`-1..-3`),
+    /// distinguishing clean reverse-strand plasmid inserts from forward CDSs lacking `ATG` (`P0-2`).
+    pub reverse_strand_note: Option<ReverseStrandOrfNote>,
 }
 
 use crate::wire::serde_skip::{is_false, is_zero_u8, is_zero_u16};
@@ -83,13 +223,13 @@ use crate::wire::serde_skip::{is_false, is_zero_u8, is_zero_u16};
 /// Cleans raw nucleotide input (stripping whitespace, ASCII digits, and `-`/`.` gaps, normalizing
 /// `U/u -> T` and uppercasing) up to `max_bases` bases.
 ///
-/// Returns `(cleaned_dna_bytes, had_non_iupac_letters, saw_canonical_acgtu)` so callers can gate
-/// `Frame1` vs protein inputs pre-residue without misclassifying RNA `U` or degenerate `B`.
+/// Returns a cohesive [`CleanedNucleotideInput`] so callers can gate `Frame1` vs protein inputs
+/// pre-residue without misclassifying RNA `U` or degenerate `B`.
 #[must_use]
-pub fn clean_nucleotide_bases(raw: &str, max_bases: usize) -> (Vec<u8>, bool, bool) {
-    let mut out = Vec::with_capacity(raw.len().min(max_bases));
+pub fn clean_nucleotide_bases(raw: &str, max_bases: usize) -> CleanedNucleotideInput {
+    let mut bases = Vec::with_capacity(raw.len().min(max_bases));
     let mut had_non_iupac = false;
-    let mut saw_canonical = false;
+    let mut saw_canonical_acgtu = false;
     for b in raw.bytes() {
         if b.is_ascii_whitespace() || b.is_ascii_digit() || b == b'-' || b == b'.' {
             continue;
@@ -97,16 +237,20 @@ pub fn clean_nucleotide_bases(raw: &str, max_bases: usize) -> (Vec<u8>, bool, bo
         let up = b.to_ascii_uppercase();
         if is_iupac_nucleotide_byte(up) {
             if matches!(up, b'A' | b'C' | b'G' | b'T' | b'U') {
-                saw_canonical = true;
+                saw_canonical_acgtu = true;
             }
-            if out.len() < max_bases {
-                out.push(if up == b'U' { b'T' } else { up });
+            if bases.len() < max_bases {
+                bases.push(if up == b'U' { b'T' } else { up });
             }
         } else {
             had_non_iupac = true;
         }
     }
-    (out, had_non_iupac, saw_canonical)
+    CleanedNucleotideInput {
+        bases,
+        had_non_iupac,
+        saw_canonical_acgtu,
+    }
 }
 
 /// Normalizes a translated coding-strand byte slice to uppercase DNA (`U/u -> T`) so
@@ -682,14 +826,10 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
         }
     }
 
-    let frame = match winner.frame_rank {
-        0 => 1,
-        1 => 2,
-        2 => 3,
-        3 => -1,
-        4 => -2,
-        _ => -3,
-    };
+    let frame = DnaReadingFrame::from_frame_rank(winner.frame_rank);
+    let reverse_strand_note = frame
+        .is_reverse()
+        .then(|| detect_reverse_strand_orf_note(dna, table, frame, winner.aa_len));
     let n = dna.len();
     let (start_bp1, end_bp1) = if is_rev {
         let fwd_end0 = n.saturating_sub(winner.start_offset0);
@@ -719,7 +859,78 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
         },
         internal_stop_positions1: Vec::new(),
         premature_stop_truncation,
+        reverse_strand_note,
     })
+}
+
+/// Minimum uninterrupted forward reading frame length (`aa`) required to flag a missing forward
+/// `ATG` start codon when a reverse-strand ORF won (`P0-2`).
+const MIN_FORWARD_NO_ATG_UNINTERRUPTED_AA: usize = 30;
+/// Minimum length (`aa`) for a bp-1 prokaryotic alt-start (`GTG`/`TTG`) CDS submitted under
+/// `Standard1` that outweighs a shorter reverse-strand ORF.
+const MIN_STANDARD1_BP1_ALT_START_AA: usize = 10;
+
+/// Inspects forward frames `+1..=+3` when a reverse-strand ORF won `translate_longest_orf` (`P0-2`),
+/// distinguishing clean reverse-complement plasmid inserts from forward non-ATG coding sequences
+/// (e.g., mammalian `GTG`/`TTG` CDS lacking canonical `ATG` or an uninterrupted forward frame
+/// at least `2x` longer than the antisense ORF).
+fn detect_reverse_strand_orf_note(
+    dna: &[u8],
+    table: DnaTranslTable,
+    selected_frame: DnaReadingFrame,
+    selected_aa_len: usize,
+) -> ReverseStrandOrfNote {
+    let mut best_evidence: Option<ForwardMissingAtgEvidence> = None;
+    for offset in 0..3usize {
+        let eff_end = frame_effective_end_bp0(dna, offset);
+        if eff_end < offset + 3 {
+            continue;
+        }
+        let mut has_internal_stop = false;
+        let mut pos = offset;
+        while pos + 3 <= eff_end {
+            if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
+                && is_stop_codon(c)
+            {
+                has_internal_stop = true;
+                break;
+            }
+            pos += 3;
+        }
+        if has_internal_stop {
+            continue;
+        }
+        let fwd_aa_len = (eff_end - offset) / 3;
+        let leading_codon = [
+            dna[offset].to_ascii_uppercase(),
+            dna[offset + 1].to_ascii_uppercase(),
+            dna[offset + 2].to_ascii_uppercase(),
+        ];
+        let is_std1_bp1_alt_start = table == DnaTranslTable::Standard1
+            && offset == 0
+            && matches!(&leading_codon, b"GTG" | b"TTG")
+            && fwd_aa_len >= MIN_STANDARD1_BP1_ALT_START_AA
+            && fwd_aa_len > selected_aa_len;
+        let is_much_longer_uninterrupted_fwd = fwd_aa_len >= MIN_FORWARD_NO_ATG_UNINTERRUPTED_AA
+            && fwd_aa_len >= selected_aa_len.saturating_mul(2);
+        if is_std1_bp1_alt_start || is_much_longer_uninterrupted_fwd {
+            let cand = ForwardMissingAtgEvidence {
+                forward_frame: DnaReadingFrame::from_frame_rank(u8::try_from(offset).unwrap_or(0)),
+                forward_uninterrupted_aa_len: u16::try_from(fwd_aa_len).unwrap_or(u16::MAX),
+                leading_codon,
+            };
+            if best_evidence.is_none_or(|prev| {
+                cand.forward_uninterrupted_aa_len > prev.forward_uninterrupted_aa_len
+            }) {
+                best_evidence = Some(cand);
+            }
+        }
+    }
+    ReverseStrandOrfNote {
+        selected_frame,
+        selected_aa_len: u16::try_from(selected_aa_len).unwrap_or(u16::MAX),
+        missing_forward_atg_cause: best_evidence,
+    }
 }
 
 /// Translates cleaned uppercase DNA bytes strictly in reading frame `+1` (`bp 1..=3*floor(L/3)`).
@@ -779,7 +990,7 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
     Some(TranslatedDnaOrf {
         residues,
         metadata: DnaTranslationMetadataDto {
-            frame: 1,
+            frame: DnaReadingFrame::Plus1,
             transl_table: table,
             cds_bp_span: DnaBpSpan1 {
                 start_bp1: 1,
@@ -792,6 +1003,7 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
         },
         internal_stop_positions1,
         premature_stop_truncation: None,
+        reverse_strand_note: None,
     })
 }
 

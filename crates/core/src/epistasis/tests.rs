@@ -5734,6 +5734,7 @@ fn rm171_r1_site_context_enforces_128b_ceiling_with_overflow_suffix() {
         burial: Some(ResidueBurialClass::Core),
         dssp: Some(ResidueDsspClass::Helix),
         cofactor_ccd: SmallAsciiTag::from_ascii_str("12345678"),
+        cofactor_prefix: SiteLigandPrefix::Cofactor,
         interface_partner: SmallAsciiTag::from_ascii_str("ABCDEFGH"),
         interface_dist_tenths: 80,
         flags,
@@ -8151,4 +8152,66 @@ fn wave4c_a9f_primary_edit_unified_hgvs_deletions() {
         score_bits: -5.25,
     };
     assert_eq!(core_del_4.render(), "del68-71 (core, -5.25)");
+}
+
+#[test]
+fn wave6_site_ligand_prefix_cof_vs_lig_and_span_propagation() {
+    use crate::epistasis::{
+        ConstructMutationEvent, PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass,
+        ResidueDsspClass, SiteLigandPrefix, SmallAsciiTag, format_bounded_site_context,
+    };
+    use crate::types::{CofactorClass, ConstructPos1};
+
+    assert_eq!(
+        SiteLigandPrefix::from_cofactor_class(Some(CofactorClass::ProstheticMetalOrRedox)),
+        SiteLigandPrefix::Cofactor
+    );
+    assert_eq!(
+        SiteLigandPrefix::from_cofactor_class(Some(CofactorClass::SmallMoleculeLigandOrInhibitor)),
+        SiteLigandPrefix::SmallMoleculeLigand
+    );
+
+    let mut track = PerResidue3dSiteTrack::empty(10);
+    track.entries[2] = Residue3dSiteEntry {
+        burial: Some(ResidueBurialClass::Core),
+        dssp: Some(ResidueDsspClass::Strand),
+        cofactor_ccd: SmallAsciiTag::from_ascii_str("ZN"),
+        cofactor_prefix: SiteLigandPrefix::Cofactor,
+        ..Residue3dSiteEntry::default()
+    };
+    track.entries[5] = Residue3dSiteEntry {
+        burial: Some(ResidueBurialClass::Boundary),
+        dssp: Some(ResidueDsspClass::Coil),
+        cofactor_ccd: SmallAsciiTag::from_ascii_str("B22"),
+        cofactor_prefix: SiteLigandPrefix::SmallMoleculeLigand,
+        ..Residue3dSiteEntry::default()
+    };
+
+    let zn_site = format_bounded_site_context(
+        &track,
+        &[ConstructMutationEvent::Sub {
+            pos1: ConstructPos1::new(3).expect("pos 3"),
+        }],
+    )
+    .expect("zn site");
+    assert_eq!(zn_site, "core,E,cof:ZN");
+
+    let b22_site = format_bounded_site_context(
+        &track,
+        &[ConstructMutationEvent::Sub {
+            pos1: ConstructPos1::new(6).expect("pos 6"),
+        }],
+    )
+    .expect("b22 site");
+    assert_eq!(b22_site, "bnd,C,lig:B22");
+
+    let del_site = format_bounded_site_context(
+        &track,
+        &[ConstructMutationEvent::DelSpan { start1: 5, end1: 7 }],
+    )
+    .expect("del site");
+    assert!(
+        del_site.contains("lig:B22"),
+        "summarize_span must propagate SmallMoleculeLigand prefix: {del_site}"
+    );
 }

@@ -737,7 +737,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         match best.target.origin {
             SolvedPromotionOrigin::SharedAssembly => {
-                if monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+                // `P1-5` (`INV-W6-NOVELTY-SSOT-3`): when Stage-5 `AlreadySolved` identifies a
+                // full-length solved monomer (`eff_cov >= 80% && pct_id >= 85%`, non-worse
+                // partner species class, e.g., α-synuclein `1XQ8_A` at 100% cov) against a
+                // partial-coverage incumbent (`< 80%`, e.g., `9CK3_A` fibril core at 50% cov),
+                // promote the full-length solved structure so `surface_audit`,
+                // `evidence_coverage.structure_3d`, and `PDB_ALREADY_SOLVED` remain coherent.
+                let full_solved_replaces_partial_monomer = monomer_pref
+                    == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+                    && best.eff_cov >= 80
+                    && best.pct_id_1d >= 85
+                    && inc_eff_cov < 80
+                    && best.eff_cov >= inc_eff_cov.saturating_add(25)
+                    && best.rank_key.authority.partner_species_class
+                        <= inc_key.authority.partner_species_class;
+                if full_solved_replaces_partial_monomer {
+                    true
+                } else if monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
                     && best.rank_key.monomer_authority_tier() > inc_key.monomer_authority_tier()
                 {
                     false

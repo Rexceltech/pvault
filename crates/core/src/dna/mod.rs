@@ -28,7 +28,8 @@ pub use optimizer::{
     resolve_avoid_enzymes,
 };
 pub use orf::{
-    DnaBpSpan1, DnaTranslationMetadataDto, PrematureStopTruncation, TranslatedDnaOrf,
+    CleanedNucleotideInput, DnaBpSpan1, DnaReadingFrame, DnaTranslationMetadataDto,
+    ForwardMissingAtgEvidence, PrematureStopTruncation, ReverseStrandOrfNote, TranslatedDnaOrf,
     clean_nucleotide_bases, reverse_complement_bytes, translate_frame1, translate_longest_orf,
 };
 pub use primers::{

@@ -218,18 +218,35 @@ const _: () = assert!(core::mem::size_of::<Option<HomologyCoverageTier>>() == 1)
 impl HomologyCoverageTier {
     /// Minimum effective sequence depth (`Neff`) defining [`Self::Deep`] homology coverage.
     pub const DEEP_NEFF_THRESHOLD: f32 = 30.0;
+    /// Minimum effective sequence depth (`Neff`) required to represent genuine evolutionary
+    /// diversity on low-copy clusters (`homolog_count < MIN_VIRAL_HOMOLOG_OVERRIDE`), so
+    /// identical-copy *de novo* clusters like `Top7` (`1QYS`, 4 copies, `neff == 1.0`) honestly
+    /// report [`Self::None`] while preserving viral/ultra-conserved clades
+    /// (`INV-GEMME-VIRAL-ACTIVATION-10`).
+    pub const MIN_DIVERSE_NEFF: f32 = 1.05;
+    /// Minimum homolog count aligned with `INV-GEMME-VIRAL-ACTIVATION-10` above which Ekeberg
+    /// 80%-ID reweighting (`neff == 1.0`) still represents active viral/ultra-conserved homology.
+    pub const MIN_VIRAL_HOMOLOG_OVERRIDE: usize = 16;
 
-    /// Classifies homology coverage from `(homolog_count, neff)` with fail-closed `NaN` / zero-homolog handling.
+    /// Classifies homology coverage from `(homolog_count, neff)` with fail-closed `NaN` /
+    /// zero-diversity handling (`P1-6`, `INV-GEMME-VIRAL-ACTIVATION-10`).
     #[inline]
     #[must_use]
     pub fn from_stats(homolog_count: usize, neff: Option<f32>) -> Self {
-        if homolog_count == 0 {
-            Self::None
-        } else if neff.is_some_and(|v| v.is_finite() && v >= Self::DEEP_NEFF_THRESHOLD) {
-            Self::Deep
-        } else {
-            Self::Shallow
+        if homolog_count <= 1 {
+            return Self::None;
         }
+        if let Some(v) = neff
+            && v.is_finite()
+        {
+            if v >= Self::DEEP_NEFF_THRESHOLD {
+                return Self::Deep;
+            }
+            if v <= Self::MIN_DIVERSE_NEFF && homolog_count < Self::MIN_VIRAL_HOMOLOG_OVERRIDE {
+                return Self::None;
+            }
+        }
+        Self::Shallow
     }
 
     #[inline]
@@ -631,6 +648,7 @@ pub use pvault_core::biophysics::CleavageMatureProfileDto;
 #[serde(rename_all = "snake_case")]
 pub enum ConstructNoveltyStatus {
     AlreadySolved,
+    HomologTemplateKnown,
     HomologComplexKnown,
     NovelComplex,
     NovelMonomer,
@@ -645,6 +663,7 @@ impl ConstructNoveltyStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AlreadySolved => "already_solved",
+            Self::HomologTemplateKnown => "homolog_template_known",
             Self::HomologComplexKnown => "homolog_complex_known",
             Self::NovelComplex => "novel_complex",
             Self::NovelMonomer => "novel_monomer",

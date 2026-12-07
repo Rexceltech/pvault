@@ -193,11 +193,13 @@ define_closed_code_enum! {
             InvalidSequenceInput => ("INVALID_SEQUENCE_INPUT", InputValidation),
             MisorderedTagBeforeSignalPeptide => ("MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE", TopologyAndIntent),
             MultimerCompartmentConflict => ("MULTIMER_COMPARTMENT_CONFLICT", MultimerCoEvolution),
+            NoForwardStartCodon => ("NO_FORWARD_START_CODON", InputValidation),
             NoTmInMembraneIntent => ("NO_TM_IN_MEMBRANE_INTENT", TopologyAndIntent),
             NucleotideLikeSequence => ("NUCLEOTIDE_LIKE_SEQUENCE", InputValidation),
             OmpBetaBarrelInCytosolic => ("OMP_BETA_BARREL_IN_CYTOSOLIC", TopologyAndIntent),
             OmpBetaBarrelInSecreted => ("OMP_BETA_BARREL_IN_SECRETED", TopologyAndIntent),
             PyrrolysineUagRecodingRisk => ("PYRROLYSINE_UAG_RECODING_RISK", InputValidation),
+            SecretedSignalPeptideDeleted => ("SECRETED_SIGNAL_PEPTIDE_DELETED", TopologyAndIntent),
             SelenocysteineUgaStopRisk => ("SELENOCYSTEINE_UGA_STOP_RISK", InputValidation),
             SignalPeptideInCytosolic => ("SIGNAL_PEPTIDE_IN_CYTOSOLIC", TopologyAndIntent),
             TmAnchorInSecreted => ("TM_ANCHOR_IN_SECRETED", TopologyAndIntent),
@@ -249,6 +251,7 @@ define_closed_code_enum! {
             ParentHomologyMismatch => ("PARENT_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
             PdbAlreadySolved => ("PDB_ALREADY_SOLVED", StructuralNovelty),
             PdbHomologTemplateAvailable => ("PDB_HOMOLOG_TEMPLATE_AVAILABLE", StructuralNovelty),
+            ReverseStrandOrfSelected => ("REVERSE_STRAND_ORF_SELECTED", InputValidation),
             StabilityFunctionTradeoff => ("STABILITY_FUNCTION_TRADEOFF", EvolutionaryEpistasis),
             TooShortPeptide => ("TOO_SHORT_PEPTIDE", InputValidation),
             UnauditedUnalignedSegment => ("UNAUDITED_UNALIGNED_SEGMENT", EvolutionaryEpistasis),
@@ -270,6 +273,7 @@ define_closed_code_enum! {
             DmsSkipped => "DMS_SKIPPED",
             EpistasisFitnessSkipped => "EPISTASIS_FITNESS_SKIPPED",
             HomomerCoevolutionSkipped => "HOMOMER_COEVOLUTION_SKIPPED",
+            HostCompatibilitySkipped => "HOST_COMPATIBILITY_SKIPPED",
             Mpnn3dDisabledByFlagSkipped => "MPNN_3D_DISABLED_BY_FLAG_SKIPPED",
             Mpnn3dLengthLimitSkipped => "MPNN_3D_LENGTH_LIMIT_SKIPPED",
             MultimerPairingSkipped => "MULTIMER_PAIRING_SKIPPED",
@@ -289,9 +293,9 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditConflictCode::ALL.len(), 20);
-        assert_eq!(AuditObservationCode::ALL.len(), 38);
-        assert_eq!(AuditSkippedCode::ALL.len(), 13);
+        assert_eq!(AuditConflictCode::ALL.len(), 22);
+        assert_eq!(AuditObservationCode::ALL.len(), 39);
+        assert_eq!(AuditSkippedCode::ALL.len(), 14);
         assert!(
             AuditConflictCode::WIRE_NAMES
                 .windows(2)
@@ -342,6 +346,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 71);
+        assert_eq!(seen.len(), 75);
     }
 }

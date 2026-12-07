@@ -24,7 +24,7 @@ pub(crate) fn emit_complex_pairing_diagnostic(
                 sink.emit_skipped_chain(
                     cid,
                     AuditSkippedCode::MultimerPairingSkipped,
-                    "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.",
+                    "Single-chain monomer construct; inter-chain taxonomic species pairing and operon proximity checks skipped.",
                 );
             }
         }
@@ -406,7 +406,8 @@ fn append_novelty_diagnostics(
                 .with_opt_typed_action(action),
             );
         }
-        ConstructNoveltyStatus::HomologComplexKnown => {
+        ConstructNoveltyStatus::HomologTemplateKnown
+        | ConstructNoveltyStatus::HomologComplexKnown => {
             let action = top_pdb.and_then(DiagnosticAction::open_pdb_from_str);
             sink.emit_observation(
                 AuditObservationDto::for_complex(

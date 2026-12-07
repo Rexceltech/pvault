@@ -98,7 +98,11 @@ fn canary_pet_plasmid_canonical_forward_orf_beats_longer_antisense_ttg_shadow() 
         .translation
         .as_ref()
         .expect("translation metadata");
-    assert!(tr.frame > 0, "Expected forward frame, got {}", tr.frame);
+    assert!(
+        !tr.frame.is_reverse(),
+        "Expected forward frame, got {}",
+        tr.frame.as_i8()
+    );
     assert!(!tr.alt_start_used);
     assert_eq!(tr.internal_stop_count, 0);
     assert!(!report.has_conflict_code(AuditConflictCode::InternalStopCodon));
