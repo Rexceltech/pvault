@@ -36,7 +36,7 @@ use super::common::{
     TestBackboneGeometry, TestP3dChainSpec, TestP3dChainSpecExt, assert_coherent,
     build_sto_vault_service,
 };
-use pvault_audit::{AuditIssueCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt};
+use pvault_audit::{AuditConflictCode, ConstructAuditQuery, VaultAuditExt};
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::types::StructureSource;
 use pvault_query::reader::VaultReader;
@@ -171,10 +171,8 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             .map(pvault_core::types::Pos1::get),
         Some(38)
     );
-    assert!(!gp67_sec.issues.iter().any(|i| {
-        i.remediation.as_deref().is_some_and(|r| {
-            r.to_ascii_lowercase().contains("subclone behind") && r.contains("gp67")
-        })
+    assert!(!gp67_sec.conflicts.iter().any(|i| {
+        i.message.to_ascii_lowercase().contains("subclone behind") && i.message.contains("gp67")
     }));
 
     let gp67_cyto = svc
@@ -186,11 +184,10 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
         .expect("audit gp67 cytosolic");
     assert_coherent("gp67_cytosolic", &gp67_cyto);
     let sp_cyto_issue = gp67_cyto
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::SignalPeptideInCytosolic)
+        .find(|i| i.code == AuditConflictCode::SignalPeptideInCytosolic)
         .expect("gp67 under Cytosolic must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC");
-    assert_eq!(sp_cyto_issue.severity, AuditIssueSeverity::Warning);
     assert_eq!(
         sp_cyto_issue.action_payload.as_deref(),
         Some(format!("39:{}", GP67_LEADER.len() + CLEAN_CARGO.len()).as_str())

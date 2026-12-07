@@ -20,7 +20,7 @@ use crate::structural_model::{
     ProjectedDomain3d, SidechainGuardState,
 };
 use crate::surface_and_rescue::AfdbDisorderTrack;
-use crate::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
+use crate::{AuditObservationCode, AuditSkippedCode};
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{
@@ -262,16 +262,11 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
     );
     assert_no_code(
         &diags,
-        AuditPassCode::Surface3dAndCysPass,
-        "SURFACE_3D_AND_CYS_PASS must be suppressed under AllLowResGuarded",
-    );
-    assert_no_code(
-        &diags,
-        AuditIssueCode::OddCysteineCountSecreted,
+        AuditObservationCode::OddCysteineCountSecreted,
         "ODD_CYSTEINE_COUNT_SECRETED must not falsely fire when modeled Cys is low-res abstained",
     );
     assert!(
-        find_code(&diags, AuditIssueCode::LongUnmodeledOrDisordered3d).is_some(),
+        find_code(&diags, AuditObservationCode::LongUnmodeledOrDisordered3d).is_some(),
         "Backbone unmodeled_3d_spans >= 50 aa must be preserved under low-res sidechain guard"
     );
 }

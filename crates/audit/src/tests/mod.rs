@@ -11,24 +11,32 @@ mod tags_cleavage_degron;
 mod topology_crop_idr;
 mod variant_epistasis_honesty;
 mod wave3_templates_and_physics;
+mod wave5b_epistemic_invariants;
 
 use crate::diagnostics::CheckEmission;
 use crate::{
-    AuditChecksSummaryDto, AuditIssueCode, AuditIssueDto, AuditIssueSeverity, AuditPassCode,
+    AuditConflictCode, AuditConflictDto, AuditObservationCode, AuditObservationDto,
     AuditSkippedCode, ChainViabilityDto, ConstructAuditReportDto, DiagnosticActionKind,
+    SkippedCheckDto,
 };
-use pvault_core::biophysics::{
-    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, DiagnosticEvidenceTermDto,
-};
+use pvault_core::biophysics::{ConstructDiagnosticCategory, DiagnosticEvidenceTermDto};
 use pvault_core::types::ConstructSpan1;
 
-/// Test-only unified wrapper over the 3 disjoint production diagnostic code enums so test helpers
-/// (`find_code`, `assert_has_code`, `assert_no_code`, `d.code == AuditIssueCode::...`) accept any
-/// of [`AuditIssueCode`], [`AuditPassCode`], or [`AuditSkippedCode`] directly.
+/// Test-only finding bucket classification matching the 3 compile-time disjoint production tiers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TestFindingKind {
+    Conflict,
+    Observation,
+    Skipped,
+}
+
+/// Test-only unified wrapper over the 3 disjoint production finding code enums so test helpers
+/// (`find_code`, `assert_has_code`, `assert_no_code`, `d.code == AuditConflictCode::...`) accept
+/// any of [`AuditConflictCode`], [`AuditObservationCode`], or [`AuditSkippedCode`] directly.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum TestDiagCode {
-    Issue(AuditIssueCode),
-    Pass(AuditPassCode),
+    Conflict(AuditConflictCode),
+    Observation(AuditObservationCode),
     Skipped(AuditSkippedCode),
 }
 
@@ -37,24 +45,24 @@ impl TestDiagCode {
     #[must_use]
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Issue(c) => c.as_str(),
-            Self::Pass(c) => c.as_str(),
+            Self::Conflict(c) => c.as_str(),
+            Self::Observation(c) => c.as_str(),
             Self::Skipped(c) => c.as_str(),
         }
     }
 }
 
-impl From<AuditIssueCode> for TestDiagCode {
+impl From<AuditConflictCode> for TestDiagCode {
     #[inline]
-    fn from(c: AuditIssueCode) -> Self {
-        Self::Issue(c)
+    fn from(c: AuditConflictCode) -> Self {
+        Self::Conflict(c)
     }
 }
 
-impl From<AuditPassCode> for TestDiagCode {
+impl From<AuditObservationCode> for TestDiagCode {
     #[inline]
-    fn from(c: AuditPassCode) -> Self {
-        Self::Pass(c)
+    fn from(c: AuditObservationCode) -> Self {
+        Self::Observation(c)
     }
 }
 
@@ -65,17 +73,17 @@ impl From<AuditSkippedCode> for TestDiagCode {
     }
 }
 
-impl PartialEq<AuditIssueCode> for TestDiagCode {
+impl PartialEq<AuditConflictCode> for TestDiagCode {
     #[inline]
-    fn eq(&self, other: &AuditIssueCode) -> bool {
-        matches!(self, Self::Issue(c) if c == other)
+    fn eq(&self, other: &AuditConflictCode) -> bool {
+        matches!(self, Self::Conflict(c) if c == other)
     }
 }
 
-impl PartialEq<AuditPassCode> for TestDiagCode {
+impl PartialEq<AuditObservationCode> for TestDiagCode {
     #[inline]
-    fn eq(&self, other: &AuditPassCode) -> bool {
-        matches!(self, Self::Pass(c) if c == other)
+    fn eq(&self, other: &AuditObservationCode) -> bool {
+        matches!(self, Self::Observation(c) if c == other)
     }
 }
 
@@ -86,39 +94,23 @@ impl PartialEq<AuditSkippedCode> for TestDiagCode {
     }
 }
 
-/// Test-only flattened view of [`CheckEmission`] / `(issues, checks)` used exclusively in unit tests.
+/// Test-only flattened view of [`CheckEmission`] / `(conflicts, observations, skipped)` used
+/// exclusively in unit tests.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TestDiagnosticItem {
-    pub(crate) severity: ConstructDiagnosticSeverity,
+    pub(crate) kind: TestFindingKind,
     pub(crate) category: ConstructDiagnosticCategory,
     pub(crate) chain_id: Option<u32>,
     pub(crate) chain_ids: Vec<u32>,
     pub(crate) chain_header: Option<String>,
     pub(crate) span: Option<ConstructSpan1>,
+    pub(crate) spans: Vec<ConstructSpan1>,
     pub(crate) code: TestDiagCode,
     pub(crate) message: String,
-    pub(crate) remediation: Option<String>,
     pub(crate) action_kind: Option<DiagnosticActionKind>,
     pub(crate) action_payload: Option<String>,
     pub(crate) posterior_probability: Option<f32>,
     pub(crate) evidence_terms: Vec<DiagnosticEvidenceTermDto>,
-}
-
-fn category_for_pass(code: AuditPassCode) -> ConstructDiagnosticCategory {
-    use AuditPassCode as P;
-    match code {
-        P::Cysteine1dCountPass | P::Surface3dAndCysPass => {
-            ConstructDiagnosticCategory::SurfaceAndDisulfide
-        }
-        P::CleavableTagDetected | P::RetainedAffinityTagDetected => {
-            ConstructDiagnosticCategory::CleavageAndTermini
-        }
-        P::PdbNovelTargetPass => ConstructDiagnosticCategory::StructuralNovelty,
-        P::OmpBetaBarrelTopologyConfirmed
-        | P::SecretedEctodomainTopologyPass
-        | P::SignalPeptideDetected
-        | P::TmTopologyConfirmed => ConstructDiagnosticCategory::TopologyAndIntent,
-    }
 }
 
 fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
@@ -154,53 +146,49 @@ pub(crate) fn flatten_check_emissions(
     emissions
         .iter()
         .map(|em| {
-            if let Some(issue) = em.as_issue() {
+            if let Some(c) = em.as_conflict() {
                 TestDiagnosticItem {
-                    severity: match issue.severity {
-                        AuditIssueSeverity::Error => ConstructDiagnosticSeverity::Error,
-                        AuditIssueSeverity::Warning => ConstructDiagnosticSeverity::Warning,
-                        AuditIssueSeverity::Info => ConstructDiagnosticSeverity::Info,
-                    },
-                    category: issue.category,
-                    chain_id: issue.chain_id,
-                    chain_ids: issue.chain_ids.clone(),
-                    chain_header: header_for(issue.chain_id),
-                    span: issue.span,
-                    code: TestDiagCode::Issue(issue.code),
-                    message: issue.message.clone(),
-                    remediation: issue.remediation.clone(),
-                    action_kind: issue.action_kind,
-                    action_payload: issue.action_payload.clone(),
-                    posterior_probability: issue.posterior_probability,
-                    evidence_terms: issue.evidence_terms.clone(),
+                    kind: TestFindingKind::Conflict,
+                    category: c.category,
+                    chain_id: c.chain_id,
+                    chain_ids: c.chain_ids.clone(),
+                    chain_header: header_for(c.chain_id),
+                    span: c.spans.first().copied(),
+                    spans: c.spans.clone(),
+                    code: TestDiagCode::Conflict(c.code),
+                    message: c.message.clone(),
+                    action_kind: c.action_kind,
+                    action_payload: c.action_payload.clone(),
+                    posterior_probability: c.posterior_probability,
+                    evidence_terms: c.evidence_terms.clone(),
                 }
-            } else if let Some(pass) = em.as_pass() {
+            } else if let Some(o) = em.as_observation() {
                 TestDiagnosticItem {
-                    severity: ConstructDiagnosticSeverity::Pass,
-                    category: category_for_pass(pass.code),
-                    chain_id: pass.chain_id,
-                    chain_ids: Vec::new(),
-                    chain_header: header_for(pass.chain_id),
-                    span: None,
-                    code: TestDiagCode::Pass(pass.code),
-                    message: format!("Passed: {}", pass.code.as_str()),
-                    remediation: None,
-                    action_kind: None,
-                    action_payload: None,
-                    posterior_probability: None,
-                    evidence_terms: Vec::new(),
+                    kind: TestFindingKind::Observation,
+                    category: o.category,
+                    chain_id: o.chain_id,
+                    chain_ids: o.chain_ids.clone(),
+                    chain_header: header_for(o.chain_id),
+                    span: o.spans.first().copied(),
+                    spans: o.spans.clone(),
+                    code: TestDiagCode::Observation(o.code),
+                    message: o.message.clone(),
+                    action_kind: o.action_kind,
+                    action_payload: o.action_payload.clone(),
+                    posterior_probability: o.posterior_probability,
+                    evidence_terms: o.evidence_terms.clone(),
                 }
             } else if let Some(skip) = em.as_skipped() {
                 TestDiagnosticItem {
-                    severity: ConstructDiagnosticSeverity::Skipped,
+                    kind: TestFindingKind::Skipped,
                     category: category_for_skipped(skip.code),
                     chain_id: skip.chain_id,
                     chain_ids: Vec::new(),
                     chain_header: header_for(skip.chain_id),
                     span: None,
+                    spans: Vec::new(),
                     code: TestDiagCode::Skipped(skip.code),
                     message: skip.reason.clone(),
-                    remediation: None,
                     action_kind: None,
                     action_payload: None,
                     posterior_probability: None,
@@ -214,8 +202,9 @@ pub(crate) fn flatten_check_emissions(
 }
 
 fn reconstruct_slice_diagnostics(
-    issues: &[AuditIssueDto],
-    checks: &AuditChecksSummaryDto,
+    conflicts: &[AuditConflictDto],
+    observations: &[AuditObservationDto],
+    skipped: &[SkippedCheckDto],
     chains: &[ChainViabilityDto],
 ) -> Vec<TestDiagnosticItem> {
     let header_for = |cid: Option<u32>| -> Option<String> {
@@ -225,82 +214,52 @@ fn reconstruct_slice_diagnostics(
             .find(|c| c.chain_id == id)
             .map(|c| c.header.clone())
     };
-    let passed_count = checks.passed.len()
-        + checks
-            .chain_passed
-            .iter()
-            .map(|e| e.codes.len())
-            .sum::<usize>();
-    let mut out = Vec::with_capacity(issues.len() + passed_count + checks.skipped.len());
-    for issue in issues {
-        let severity = match issue.severity {
-            AuditIssueSeverity::Error => ConstructDiagnosticSeverity::Error,
-            AuditIssueSeverity::Warning => ConstructDiagnosticSeverity::Warning,
-            AuditIssueSeverity::Info => ConstructDiagnosticSeverity::Info,
-        };
+    let mut out = Vec::with_capacity(conflicts.len() + observations.len() + skipped.len());
+    for c in conflicts {
         out.push(TestDiagnosticItem {
-            severity,
-            category: issue.category,
-            chain_id: issue.chain_id,
-            chain_ids: issue.chain_ids.clone(),
-            chain_header: header_for(issue.chain_id),
-            span: issue.span,
-            code: TestDiagCode::Issue(issue.code),
-            message: issue.message.clone(),
-            remediation: issue.remediation.clone(),
-            action_kind: issue.action_kind,
-            action_payload: issue.action_payload.clone(),
-            posterior_probability: issue.posterior_probability,
-            evidence_terms: issue.evidence_terms.clone(),
+            kind: TestFindingKind::Conflict,
+            category: c.category,
+            chain_id: c.chain_id,
+            chain_ids: c.chain_ids.clone(),
+            chain_header: header_for(c.chain_id),
+            span: c.spans.first().copied(),
+            spans: c.spans.clone(),
+            code: TestDiagCode::Conflict(c.code),
+            message: c.message.clone(),
+            action_kind: c.action_kind,
+            action_payload: c.action_payload.clone(),
+            posterior_probability: c.posterior_probability,
+            evidence_terms: c.evidence_terms.clone(),
         });
     }
-    for &code in &checks.passed {
+    for o in observations {
         out.push(TestDiagnosticItem {
-            severity: ConstructDiagnosticSeverity::Pass,
-            category: category_for_pass(code),
-            chain_id: None,
-            chain_ids: Vec::new(),
-            chain_header: None,
-            span: None,
-            code: TestDiagCode::Pass(code),
-            message: format!("Passed: {}", code.as_str()),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-            posterior_probability: None,
-            evidence_terms: Vec::new(),
+            kind: TestFindingKind::Observation,
+            category: o.category,
+            chain_id: o.chain_id,
+            chain_ids: o.chain_ids.clone(),
+            chain_header: header_for(o.chain_id),
+            span: o.spans.first().copied(),
+            spans: o.spans.clone(),
+            code: TestDiagCode::Observation(o.code),
+            message: o.message.clone(),
+            action_kind: o.action_kind,
+            action_payload: o.action_payload.clone(),
+            posterior_probability: o.posterior_probability,
+            evidence_terms: o.evidence_terms.clone(),
         });
     }
-    for entry in &checks.chain_passed {
-        for &code in &entry.codes {
-            out.push(TestDiagnosticItem {
-                severity: ConstructDiagnosticSeverity::Pass,
-                category: category_for_pass(code),
-                chain_id: Some(entry.chain_id),
-                chain_ids: Vec::new(),
-                chain_header: header_for(Some(entry.chain_id)),
-                span: None,
-                code: TestDiagCode::Pass(code),
-                message: format!("Passed: {}", code.as_str()),
-                remediation: None,
-                action_kind: None,
-                action_payload: None,
-                posterior_probability: None,
-                evidence_terms: Vec::new(),
-            });
-        }
-    }
-    for skip in &checks.skipped {
+    for skip in skipped {
         out.push(TestDiagnosticItem {
-            severity: ConstructDiagnosticSeverity::Skipped,
+            kind: TestFindingKind::Skipped,
             category: category_for_skipped(skip.code),
             chain_id: skip.chain_id,
             chain_ids: Vec::new(),
             chain_header: header_for(skip.chain_id),
             span: None,
+            spans: Vec::new(),
             code: TestDiagCode::Skipped(skip.code),
             message: skip.reason.clone(),
-            remediation: None,
             action_kind: None,
             action_payload: None,
             posterior_probability: None,
@@ -311,9 +270,14 @@ fn reconstruct_slice_diagnostics(
 }
 
 impl ConstructAuditReportDto {
-    /// Reconstructs a flat diagnostic view from normalized `(issues, checks)` in unit tests.
+    /// Reconstructs a flat finding view from `(conflicts, observations, skipped)` in unit tests.
     #[must_use]
     pub(crate) fn all_diagnostics(&self) -> Vec<TestDiagnosticItem> {
-        reconstruct_slice_diagnostics(&self.issues, &self.checks, &self.chains)
+        reconstruct_slice_diagnostics(
+            &self.conflicts,
+            &self.observations,
+            &self.skipped,
+            &self.chains,
+        )
     }
 }

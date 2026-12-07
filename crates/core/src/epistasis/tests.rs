@@ -1789,7 +1789,8 @@ fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
         .find(|e| e.construct_label == "gfp")
         .expect("gfp");
     assert_eq!(outlier_gfp.composite_score, None);
-    assert!(outlier_gfp.rank > aligned_mut.rank);
+    assert_eq!(outlier_gfp.rank, None);
+    assert!(aligned_mut.rank.is_some());
 
     let lb_all_out = table
         .evaluate_construct_batch_with_options(

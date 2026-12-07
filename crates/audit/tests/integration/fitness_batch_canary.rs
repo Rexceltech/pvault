@@ -272,8 +272,8 @@ fn verify_hbb_e7v_regime_full_and_absent_3d(label: &str, msa_slice: &str, hbb_e7
         .as_ref()
         .unwrap_or_else(|| {
             panic!(
-                "[{label}] expected 3D Mpnn3dOnly delegation when 7K4M_D covers pos 7; skipped={:?}, issues={:?}, tmpl={:?}",
-                rep_3d.checks.skipped, rep_3d.issues, rep_3d.chains[0].surface_audit
+                "[{label}] expected 3D Mpnn3dOnly delegation when 7K4M_D covers pos 7; skipped={:?}, conflicts={:?}, tmpl={:?}",
+                rep_3d.skipped, rep_3d.conflicts, rep_3d.chains[0].surface_audit
             )
         });
     assert_eq!(
@@ -302,12 +302,11 @@ fn verify_hbb_e7v_regime_full_and_absent_3d(label: &str, msa_slice: &str, hbb_e7
     );
     assert!(
         rep_no3d
-            .checks
             .skipped
             .iter()
             .any(|s| s.code == AuditSkippedCode::ParentMutationsOutsideScoredDomainSkipped),
         "[{label}] must emit PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN: {:?}",
-        rep_no3d.checks.skipped
+        rep_no3d.skipped
     );
     assert!(
         check_report_coherence(&rep_no3d).is_empty(),
@@ -343,7 +342,6 @@ fn verify_hbb_e7v_regime_partial_3d(label: &str, msa_slice: &str, hbb_e7v: &str)
     );
     assert!(
         rep_part_e7v
-            .checks
             .skipped
             .iter()
             .any(|s| s.code == AuditSkippedCode::ParentMutationsOutsideScoredDomainSkipped),
@@ -1022,11 +1020,11 @@ fn canary_dms_all_locked_window_emits_dms_skipped_and_passes_coherence() {
         "All-locked DMS window must score 0 single mutants"
     );
     assert!(
-        rep.checks.skipped.iter().any(|s| {
+        rep.skipped.iter().any(|s| {
             s.code == AuditSkippedCode::DmsSkipped && s.reason.contains("locked/ultraconserved")
         }),
         "All-locked DMS window must emit explanatory AuditSkippedCode::DmsSkipped in checks.skipped: {:?}",
-        rep.checks.skipped
+        rep.skipped
     );
     assert!(
         check_report_coherence(&rep).is_empty(),
@@ -1204,12 +1202,11 @@ fn test_rm172_mpnn_disabled_by_flag_emits_skipped_code_on_3d_eval() {
     let rep_disabled = svc_disabled.audit_construct(&q).expect("audit disabled");
     assert!(
         rep_disabled
-            .checks
             .skipped
             .iter()
             .any(|s| s.code == AuditSkippedCode::Mpnn3dDisabledByFlagSkipped),
-        "Expected Mpnn3dDisabledByFlagSkipped in checks.skipped, got: {:?}",
-        rep_disabled.checks.skipped
+        "Expected Mpnn3dDisabledByFlagSkipped in skipped, got: {:?}",
+        rep_disabled.skipped
     );
     assert!(
         check_report_coherence(&rep_disabled).is_empty(),
@@ -1228,7 +1225,6 @@ fn test_rm172_mpnn_disabled_by_flag_emits_skipped_code_on_3d_eval() {
     let rep_loaded = svc_loaded.audit_construct(&q).expect("audit loaded");
     assert!(
         !rep_loaded
-            .checks
             .skipped
             .iter()
             .any(|s| s.code == AuditSkippedCode::Mpnn3dDisabledByFlagSkipped),

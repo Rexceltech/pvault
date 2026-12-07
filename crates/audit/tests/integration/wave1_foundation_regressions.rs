@@ -12,7 +12,9 @@ use super::common::{
     make_experimental_p3d_chain, parse_res, place_atom_with_cb, synthesize_globular_backbone,
     write_stockholm_pvault,
 };
-use pvault_audit::{AuditIssueCode, AuditSkippedCode, ConstructAuditQuery, VaultAuditExt};
+use pvault_audit::{
+    AuditConflictCode, AuditObservationCode, AuditSkippedCode, ConstructAuditQuery, VaultAuditExt,
+};
 use pvault_core::biophysics::{AaComposition, ConstructCompartmentIntent};
 use pvault_core::types::{REF_SEG_FLAG_PRIMARY_ACC, RawRefSeqSegment};
 use pvault_query::reader::LookupQuery;
@@ -87,8 +89,7 @@ fn wave1_req1_secreted_surface_3d_skipped_mw_exact_mass_and_a280_parity() {
     assert_coherent("wave1_req1_secreted_no3d", &rep);
 
     assert!(
-        rep.checks
-            .skipped
+        rep.skipped
             .iter()
             .any(|s| s.code == AuditSkippedCode::Surface3dSkipped),
         "expected SURFACE_3D_SKIPPED without .p3d"
@@ -102,8 +103,8 @@ fn wave1_req1_secreted_surface_3d_skipped_mw_exact_mass_and_a280_parity() {
         .as_ref()
         .map_or(em.expressed.average_da, |m| m.average_da);
     assert!(
-        (f64::from(cp.mature_mw_da) - expected_mat_mw).abs() < 0.02,
-        "cleavage_profile.mature_mw_da ({}) vs exact_mass ({expected_mat_mw})",
+        (f64::from(cp.mature_mw_da.expect("mature_mw_da")) - expected_mat_mw).abs() < 0.02,
+        "cleavage_profile.mature_mw_da ({:?}) vs exact_mass ({expected_mat_mw})",
         cp.mature_mw_da
     );
     assert_eq!(cp.mature_a280_molar_reduced, None);
@@ -149,9 +150,9 @@ fn wave1_req1_cytosolic_3d_pdb_disulfide_met1_excised_uses_reduced_formula() {
     let sa = ch.surface_audit.as_ref().expect("surface_audit");
     assert!(sa.disulfide_pairs_total_count >= 1);
     assert!(
-        rep.issues
+        rep.conflicts
             .iter()
-            .any(|i| i.code == AuditIssueCode::DisulfideInCytosolic),
+            .any(|i| i.code == AuditConflictCode::DisulfideInCytosolic),
         "DISULFIDE_IN_CYTOSOLIC must still fire from raw 3D template disulfide"
     );
     let em = ch.exact_mass.as_ref().expect("exact_mass");
@@ -169,7 +170,9 @@ fn wave1_req1_cytosolic_3d_pdb_disulfide_met1_excised_uses_reduced_formula() {
         AaComposition::from_residues(&seq_res).extinction_coeff_280_reduced();
     assert_eq!(cp.mature_a280_molar, expected_reduced_a280);
     assert_eq!(cp.mature_a280_molar_reduced, None);
-    assert!((f64::from(cp.mature_mw_da) - em.expressed.average_da).abs() < 0.02);
+    assert!(
+        (f64::from(cp.mature_mw_da.expect("mature_mw_da")) - em.expressed.average_da).abs() < 0.02
+    );
 }
 
 fn build_chimera_test_chains(
@@ -319,9 +322,9 @@ fn wave1_req2_pfam_domain_slice_upgrade_and_stage4_offset_diagnostic() {
     assert_coherent("wave1_req2_pfam_no3d", &rep_no3d);
     assert_eq!(rep_no3d.chains[0].seq_len, 249);
     let offset_issue = rep_no3d
-        .issues
+        .observations
         .iter()
-        .find(|i| i.code == AuditIssueCode::ParentDomainSliceOffset)
+        .find(|i| i.code == AuditObservationCode::ParentDomainSliceOffset)
         .expect("PARENT_DOMAIN_SLICE_OFFSET must survive parent-seeded sequence='' audit");
     assert!(
         offset_issue.message.contains("11..=259") && offset_issue.message.contains("-10"),
@@ -351,9 +354,9 @@ fn wave1_req2_pfam_domain_slice_upgrade_and_stage4_offset_diagnostic() {
         assert!(rep_up.chains[0].cluster_id.is_some());
         assert!(
             !rep_up
-                .issues
+                .observations
                 .iter()
-                .any(|i| i.code == AuditIssueCode::ParentDomainSliceOffset)
+                .any(|i| i.code == AuditObservationCode::ParentDomainSliceOffset)
         );
     }
 
@@ -402,18 +405,20 @@ fn wave1_req3_fail_closed_parent_parsing_and_ambiguous_residue_with_stop_and_o()
         .audit_construct(&ConstructAuditQuery::new(&seq_mixed))
         .expect("mixed special chars");
     assert_coherent("wave1_req3_mixed", &rep_mix);
-    let codes: Vec<AuditIssueCode> = rep_mix.issues.iter().map(|i| i.code).collect();
     assert!(
-        codes.contains(&AuditIssueCode::InternalStopCodon),
-        "{codes:?}"
+        rep_mix.has_conflict_code(AuditConflictCode::InternalStopCodon),
+        "{:?}",
+        rep_mix.conflicts
     );
     assert!(
-        codes.contains(&AuditIssueCode::AmbiguousResidueDetected),
-        "{codes:?}"
+        rep_mix.has_observation_code(AuditObservationCode::AmbiguousResidueDetected),
+        "{:?}",
+        rep_mix.observations
     );
     assert!(
-        codes.contains(&AuditIssueCode::PyrrolysineUagRecodingRisk),
-        "{codes:?}"
+        rep_mix.has_conflict_code(AuditConflictCode::PyrrolysineUagRecodingRisk),
+        "{:?}",
+        rep_mix.conflicts
     );
 }
 
@@ -430,19 +435,19 @@ fn wave1_req4_coord_map_zero_drift_consecutive_stops_high_gap_and_truncation() {
         .expect("coord map audit");
     assert_coherent("wave1_req4_coord_map", &rep1);
     let stop = rep1
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::InternalStopCodon)
+        .find(|i| i.code == AuditConflictCode::InternalStopCodon)
         .expect("stop");
     let ambig = rep1
-        .issues
+        .observations
         .iter()
-        .find(|i| i.code == AuditIssueCode::AmbiguousResidueDetected)
+        .find(|i| i.code == AuditObservationCode::AmbiguousResidueDetected)
         .expect("ambig");
     let pyl = rep1
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::PyrrolysineUagRecodingRisk)
+        .find(|i| i.code == AuditConflictCode::PyrrolysineUagRecodingRisk)
         .expect("pyl");
     assert!(stop.message.contains(" 6"), "{}", stop.message);
     assert!(ambig.message.contains(" 7"), "{}", ambig.message);
@@ -459,9 +464,9 @@ fn wave1_req4_coord_map_zero_drift_consecutive_stops_high_gap_and_truncation() {
         .audit_construct(&ConstructAuditQuery::new(&seq2))
         .expect("double stop");
     let stop2 = rep2
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::InternalStopCodon)
+        .find(|i| i.code == AuditConflictCode::InternalStopCodon)
         .expect("double stop issue");
     assert!(stop2.message.contains("6, 7"), "{}", stop2.message);
 
@@ -471,9 +476,9 @@ fn wave1_req4_coord_map_zero_drift_consecutive_stops_high_gap_and_truncation() {
         .expect("high-gap paste");
     assert_coherent("wave1_req4_high_gaps", &rep_gaps);
     let stop_big = rep_gaps
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::InternalStopCodon)
+        .find(|i| i.code == AuditConflictCode::InternalStopCodon)
         .expect("high-gap stop");
     assert!(stop_big.message.contains("70006"), "{}", stop_big.message);
 
@@ -587,6 +592,6 @@ fn wave1_req4_zero_nglyc_in_liability_motifs_and_tagged_cargo_coverage_framing()
             .mature_reduced
             .as_ref()
             .map_or(em_f.expressed.average_da, |m| m.average_da);
-        assert!((f64::from(cp_f.mature_mw_da) - mat_mw).abs() < 0.02);
+        assert!((f64::from(cp_f.mature_mw_da.expect("mature_mw_da")) - mat_mw).abs() < 0.02);
     }
 }

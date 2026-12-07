@@ -25,12 +25,11 @@ use super::common::{
 };
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_audit::{
-    AuditIssueCode, AuditIssueSeverity, CofactorProvenance, ConstructAuditQuery,
-    ConstructAuditReportDto, ConstructNoveltyStatus, VaultAuditExt,
+    AuditObservationCode, CofactorProvenance, ConstructAuditQuery, ConstructAuditReportDto,
+    ConstructNoveltyStatus, VaultAuditExt,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructPreFlightStatus, IsoelectricBufferAuditDto,
-    evaluate_isoelectric_buffer_audit,
+    ConstructCompartmentIntent, IsoelectricBufferAuditDto, evaluate_isoelectric_buffer_audit,
 };
 use pvault_core::types::{CofactorCode, EntropyBin, Residue, TaxId, TopologyMode, VaultEntityKind};
 use pvault_query::reader::VaultReader;
@@ -581,27 +580,14 @@ fn canary_req3_homopolymer_guard_all_intents_and_his_tag_negative_controls() {
             let rep = svc.audit_construct(&q).expect("homopolymer audit");
             assert_coherent(&format!("{name} ({intent:?})"), &rep);
             let homo_hits: Vec<_> = rep
-                .issues
+                .observations
                 .iter()
-                .filter(|d| d.code == AuditIssueCode::LowComplexityHomopolymer)
+                .filter(|d| d.code == AuditObservationCode::LowComplexityHomopolymer)
                 .collect();
             assert_eq!(
                 homo_hits.len(),
                 1,
                 "{name} ({intent:?}): expected strictly 1 LOW_COMPLEXITY_HOMOPOLYMER, got {homo_hits:?}"
-            );
-            assert_eq!(homo_hits[0].severity, AuditIssueSeverity::Warning);
-            assert_ne!(
-                rep.status,
-                ConstructPreFlightStatus::NoIssuesFound,
-                "{name} ({intent:?}): extreme homopolymer must not return NoIssuesFound"
-            );
-            assert!(
-                !rep.checks
-                    .passed
-                    .iter()
-                    .any(|p| p.as_str() == "GLOBULAR_ORDER_AND_HYDROPATHY_PASS"),
-                "{name} ({intent:?}): must NOT emit GLOBULAR_ORDER_AND_HYDROPATHY_PASS"
             );
         }
     }
@@ -617,9 +603,9 @@ fn canary_req3_homopolymer_guard_all_intents_and_his_tag_negative_controls() {
             .expect("neg control");
         assert_coherent(name, &rep);
         assert!(
-            !rep.issues
+            !rep.observations
                 .iter()
-                .any(|d| d.code == AuditIssueCode::LowComplexityHomopolymer),
+                .any(|d| d.code == AuditObservationCode::LowComplexityHomopolymer),
             "{name}: benign tag/linker must NOT emit LOW_COMPLEXITY_HOMOPOLYMER"
         );
     }
@@ -639,18 +625,17 @@ fn canary_req3_duplicate_chain_header_non_identical_warns_and_homodimer_silent()
     );
     let svc = build_service_with_pdom(dir.path(), &sto, Vec::new(), &[]);
 
-    // 1. S1_04: duplicate `>ChainA` with DIFFERENT sequences -> DUPLICATE_CHAIN_HEADER Warning.
+    // 1. S1_04: duplicate `>ChainA` with DIFFERENT sequences -> DUPLICATE_CHAIN_HEADER observation.
     let conflict_fasta = format!(">ChainA\n{TRASTUZUMAB_LC_110}\n>ChainA\n{FAB_H_115}\n");
     let conflict_rep = svc
         .audit_construct(&ConstructAuditQuery::new(&conflict_fasta))
         .expect("dup header conflict");
     assert_coherent("S1_04 duplicate header conflict", &conflict_rep);
-    let dup = conflict_rep
-        .issues
+    let _dup = conflict_rep
+        .observations
         .iter()
-        .find(|d| d.code == AuditIssueCode::DuplicateChainHeader)
+        .find(|d| d.code == AuditObservationCode::DuplicateChainHeader)
         .expect("must emit DUPLICATE_CHAIN_HEADER");
-    assert_eq!(dup.severity, AuditIssueSeverity::Warning);
 
     // 2. Identical homodimer sharing `>ChainA` -> silent (0 DUPLICATE_CHAIN_HEADER).
     let homodimer_fasta = format!(">ChainA\n{TRASTUZUMAB_LC_110}\n>ChainA\n{TRASTUZUMAB_LC_110}\n");
@@ -660,9 +645,9 @@ fn canary_req3_duplicate_chain_header_non_identical_warns_and_homodimer_silent()
     assert_coherent("identical homodimer header", &homo_rep);
     assert!(
         !homo_rep
-            .issues
+            .observations
             .iter()
-            .any(|d| d.code == AuditIssueCode::DuplicateChainHeader),
+            .any(|d| d.code == AuditObservationCode::DuplicateChainHeader),
         "Identical homodimer copies sharing a header must NOT emit DUPLICATE_CHAIN_HEADER"
     );
 }
@@ -733,9 +718,9 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
             "{label}: all 3 chains must be retained"
         );
         assert!(
-            !rep.issues
+            !rep.observations
                 .iter()
-                .any(|d| d.code == AuditIssueCode::TooShortPeptide),
+                .any(|d| d.code == AuditObservationCode::TooShortPeptide),
             "{label}: 9-aa MHC-I peptide must NOT emit TooShortPeptide"
         );
         assert_eq!(
@@ -744,11 +729,11 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
             "{label}: 2/3 matched PDB must be HomologComplexKnown, not AlreadySolved"
         );
         assert!(
-            !rep.issues
+            !rep.observations
                 .iter()
                 .any(|d| d.message.contains("spans all 2 chains")),
             "{label}: must NEVER falsely claim 'spans all 2 chains' on a 3-chain submission: {:?}",
-            rep.issues
+            rep.observations
         );
     }
 
@@ -759,9 +744,9 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
     assert_coherent("monomer 9-aa peptide", &mono_pep);
     assert!(
         mono_pep
-            .issues
+            .observations
             .iter()
-            .any(|d| d.code == AuditIssueCode::TooShortPeptide)
+            .any(|d| d.code == AuditObservationCode::TooShortPeptide)
     );
     let dna_partner = format!(">Pep\nGILGFVFTL\n>DNA\n{}\n", "ATGGCTAGC".repeat(12));
     let pep_dna = svc
@@ -770,9 +755,9 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
     assert_coherent("[Pep, DNA] short-peptide guard", &pep_dna);
     assert!(
         pep_dna
-            .issues
+            .observations
             .iter()
-            .any(|d| d.code == AuditIssueCode::TooShortPeptide)
+            .any(|d| d.code == AuditObservationCode::TooShortPeptide)
     );
 
     // 3. [DNA, HLA, B2M] preserves AlreadySolved (`INV-AUDIT-SHORT-CIRCUIT-5`) with truthful "2/3 submitted chains".
@@ -786,9 +771,9 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
     assert_coherent("[DNA, HLA, B2M] novelty prose", &rep_sc);
     assert_eq!(rep_sc.novelty_status, ConstructNoveltyStatus::AlreadySolved);
     let solved_diag = rep_sc
-        .issues
+        .observations
         .iter()
-        .find(|d| d.code == AuditIssueCode::PdbAlreadySolved)
+        .find(|d| d.code == AuditObservationCode::PdbAlreadySolved)
         .expect("must emit PdbAlreadySolved");
     assert!(
         solved_diag.message.contains("2/3 submitted chains")

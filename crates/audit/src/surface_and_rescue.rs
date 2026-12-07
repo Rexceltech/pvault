@@ -3,14 +3,14 @@
 
 use super::dto::{ChainSurfaceAuditDto, ProjectedDomainTemplateDto};
 use super::projection::AtomConstructProjection;
+#[cfg(test)]
+use crate::chain_eval::Structural3dRegime;
 use crate::chain_eval::holo_propagate::{
     VerifiedHoloCofactor, VettedCofactorContactsBuf, sort_and_dedup_verified_holo_cofactors,
     upsert_verified_holo_cofactor_span,
 };
 use crate::chain_eval::spine::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};
-use crate::chain_eval::{
-    DomainCompleteness, PrecomputedChainSpine, Structural3dRegime, SurfaceEvalBounds,
-};
+use crate::chain_eval::{DomainCompleteness, PrecomputedChainSpine, SurfaceEvalBounds};
 use crate::structural_model::{
     AdmittedDomainTemplate, Chain3dEvidence, ChainStructuralModel, DisulfideAuthority,
     Domain3dModality, DomainResidueMap, ExcisedDisulfidePartnerEntry, ProjectedDomain3d,
@@ -1199,6 +1199,7 @@ pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) pdom: PdomCompletenessContext,
     pub(crate) resolved_3d_mask: FrameMask<Construct>,
+    #[cfg(test)]
     pub(crate) single_track_fold_authority: Option<GlobularFoldAuthority>,
     pub(crate) suite: crate::chain_eval::AuditSuiteRequest,
 }
@@ -3007,6 +3008,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
                 any_heteromeric_assembly1,
             },
             domain_completeness: inp.pdom.completeness,
+            #[cfg(test)]
             structural_regime: Structural3dRegime::resolve(false, 0, inp.pdom.completeness, None),
             site_track,
             raw_non_titratable_cys_masked: 0,
@@ -3041,6 +3043,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         acc.abstained_low_res_free_cys_count,
         acc.guarded_low_res_max_a_x100,
     );
+    #[cfg(test)]
     let effective_fold_authority = if acc.any_globular_compact_domain {
         Some(GlobularFoldAuthority::GlobularCompact)
     } else {
@@ -3050,6 +3053,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
                 .map(|d| crate::structural_model::classify_3d_fold_authority(&d.template))
         })
     };
+    #[cfg(test)]
     let structural_regime = Structural3dRegime::resolve(
         true,
         surface_audit.folded_surface_residues_count,
@@ -3092,6 +3096,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
             any_heteromeric_assembly1,
         },
         domain_completeness: acc.domain_completeness,
+        #[cfg(test)]
         structural_regime,
         site_track,
         raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,

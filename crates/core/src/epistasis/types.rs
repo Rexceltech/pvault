@@ -651,7 +651,11 @@ use crate::wire::serde_skip::is_false;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConstructBatchRankEntry {
-    pub rank: u16,
+    /// Monotonic 1-based rank (`Some(1..=K)`) strictly for `BatchVariantStatus::Scored` entries;
+    /// `None` (omitted on wire) for `UnscoredOutsideCoverage` and `Outlier` entries
+    /// (`INV-W5B-RANK-SCORED-ONLY-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
     pub construct_idx: u16,
     pub construct_label: String,
     pub status: BatchVariantStatus,

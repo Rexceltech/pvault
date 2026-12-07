@@ -8,8 +8,8 @@ use pvault_3d::state3di::extract_3di_sequence;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, SignalPeptideOverride, TopologySpanKind,
-    compute_soluble_core_crop, evaluate_cleavage_and_mature_profile_with_options,
+    SignalPeptideOverride, TopologySpanKind, compute_soluble_core_crop,
+    evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::epistasis::BatchRankingMode;
 use pvault_core::prosite::{MotifCatalogSource, MotifCategory};
@@ -37,14 +37,13 @@ use super::super::*;
 use super::fixtures::{
     CANONICAL_EGFP, CANONICAL_SUMO, INS_HUMAN_110, P04002_ANTIFREEZE, SYUA_HUMAN_WT,
     TRASTUZUMAB_VH, TRASTUZUMAB_VL, TestBackboneGeometry, TestDiagFixtureSpec, TestP3dChainSpec,
-    TestP3dChainSpecExt, TestVaultHandle, assert_coherent, assert_has_code_sev,
-    assert_has_code_str, assert_no_code_str, audit_fasta, audit_with_intent,
-    build_polymorphic_audit_test_service, build_synthetic_precomputed_3d,
-    build_test_chain_diagnostics, build_wave6_p3d_vault_chain, compact_alpha_hairpin_turn, cpos,
-    cspan, default_stub_chain, default_transitive_hit, derive_test_biology_class,
-    is_authoritative_ig_domain_chain, make_deep_cluster_sto, make_minimal_chain_dto,
-    make_minimal_report, make_pdb_hit, mutate_ascii, nz16, open_sto_p3d_vault_unwarmed,
-    open_sto_vault, parse_res, place_atom_with_cb, shift_atoms,
+    TestP3dChainSpecExt, TestVaultHandle, assert_coherent, assert_has_code, assert_has_code_str,
+    assert_no_code_str, audit_fasta, audit_with_intent, build_polymorphic_audit_test_service,
+    build_synthetic_precomputed_3d, build_test_chain_diagnostics, build_wave6_p3d_vault_chain,
+    compact_alpha_hairpin_turn, cpos, cspan, default_stub_chain, default_transitive_hit,
+    derive_test_biology_class, is_authoritative_ig_domain_chain, make_deep_cluster_sto,
+    make_minimal_chain_dto, make_minimal_report, make_pdb_hit, mutate_ascii, nz16,
+    open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res, place_atom_with_cb, shift_atoms,
     synthesize_colabfold_with_viability, synthesize_compact_globular_backbone, topo_span,
 };
 use super::{TestDiagnosticItem, flatten_check_emissions};
@@ -558,7 +557,7 @@ fn wave6_p3d_seqhash64_heteroparalog_permutation_invariance() {
     let comp: Vec<_> = rep_fwd
         .all_diagnostics()
         .into_iter()
-        .filter(|d| d.code == AuditIssueCode::ParalogousSubunitCompetition)
+        .filter(|d| d.code == AuditObservationCode::ParalogousSubunitCompetition)
         .collect();
     assert_eq!(comp.len(), 1);
     assert!(comp[0].message.contains("Chain #1") && comp[0].message.contains("Chain #2"));
@@ -620,13 +619,10 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
     let zero_diag = rep_3
         .all_diagnostics()
         .into_iter()
-        .find(|d| d.code == AuditIssueCode::MultimerZeroPairedSpecies)
+        .find(|d| d.code == AuditObservationCode::MultimerZeroPairedSpecies)
         .expect("zero");
-    let rem = zero_diag.remediation.as_deref().unwrap_or("");
     assert!(
-        !rem.contains("e.g., UniRef30")
-            && rem.contains("uniref30_2601")
-            && !rem.contains(".pvault")
+        !zero_diag.message.contains("e.g., UniRef30") && !zero_diag.message.contains(".pvault")
     );
 }
 
@@ -1267,8 +1263,6 @@ fn test_structural_model_composite_rebase_and_coherence() {
     );
     let mut rep2 = minimal_chain_report(expressed_len);
     rep2.chains[0].surface_audit = Some(surf);
-    rep2.status = ConstructPreFlightStatus::NoIssuesFound;
-    rep2.chains[0].status = ConstructPreFlightStatus::NoIssuesFound;
     assert_coherent(&rep2, "rebased_composite");
 }
 
@@ -1397,10 +1391,11 @@ fn run_core_audit(
         .search_audit_chain_clusters_prepared(&prepared, cluster_pin, None, q.pass_mode, None)
         .expect("search");
     crate::AuditSvc(svc)
-        .build_construct_audit_report_core(crate::AuditCoreRequest {
+        .build_construct_audit_report_core(&crate::AuditCoreRequest {
             prepared: &prepared,
             precomputed_partitions: None,
-            input_issues: &[],
+            input_conflicts: &[],
+            input_observations: &[],
             batch_findings: &[],
             dna_translations: &[],
             primary_clusters: &search.clusters,
@@ -1502,7 +1497,7 @@ fn pr1_req1_multimer_already_solved_promotes_cocomplex_template_and_interchain_d
     assert_eq!(lc_surf.template_accession.as_deref(), Some("5DK3_L"));
     assert!(
         lc_surf.interchain_disulfide_cysteines_count >= 1
-            && !rep.has_issue_code(AuditIssueCode::OddCysteineCountSecreted)
+            && !rep.has_observation_code(AuditObservationCode::OddCysteineCountSecreted)
     );
     let lc_mass = rep.chains[1].exact_mass.as_ref().expect("lc_exact_mass");
     let lc_note = lc_mass
@@ -1580,7 +1575,7 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
     );
     assert!(
         surf.disulfide_pairs_total_count >= 1
-            && rep.has_issue_code(AuditIssueCode::DisulfideInCytosolic)
+            && rep.has_conflict_code(AuditConflictCode::DisulfideInCytosolic)
     );
     assert_coherent(&rep, "reconciled_monomer");
 
@@ -2008,8 +2003,8 @@ fn w3_rw12_neff_floor_invariants() {
     for bad_neff in [0.0_f32, -5.0, f32::NAN, f32::INFINITY] {
         let outcome = CladeEvalOutcome::from_alignment(
             CladeAlignmentStats {
-                aligned_cols: 100,
                 aligned_pct_id: 95.0,
+                aligned_cols: 60,
                 cluster_homologs: 20,
                 aligned_homologs: 20,
                 aligned_neff: bad_neff,
@@ -2656,13 +2651,11 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     let mut skip_sink = crate::diagnostics::DiagnosticSink::new();
     crate::diagnostics::multimer::emit_pdb_novelty_and_assembly_diagnostics(
         &eval_skip,
-        false,
         &mut skip_sink,
     );
-    assert_has_code_sev(
+    assert_has_code(
         &flatten_check_emissions(&skip_sink.into_emissions(), &[]),
         AuditSkippedCode::PdbNoveltySkipped,
-        ConstructDiagnosticSeverity::Skipped,
         "short_pep",
     );
 }
@@ -2725,12 +2718,12 @@ fn wave1b_req5_where_filter_empty() -> anyhow::Result<()> {
     let d_emp = svc.audit_construct(&q_empty)?.all_diagnostics();
     let wf = d_emp
         .iter()
-        .find(|d| d.code == AuditIssueCode::WhereFilterEmpty)
+        .find(|d| d.code == AuditObservationCode::WhereFilterEmpty)
         .expect("where_empty");
     assert_eq!(
-        (wf.severity, wf.category),
+        (wf.kind, wf.category),
         (
-            ConstructDiagnosticSeverity::Warning,
+            super::TestFindingKind::Observation,
             ConstructDiagnosticCategory::EvolutionaryEpistasis
         )
     );
@@ -2752,10 +2745,9 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
         derive_test_biology_class(&ch_cys),
         5,
     );
-    assert_has_code_sev(
+    assert_has_code(
         &d_odd,
-        AuditIssueCode::OddCysteineCountSecreted,
-        ConstructDiagnosticSeverity::Warning,
+        AuditObservationCode::OddCysteineCountSecreted,
         "odd5",
     );
     assert_no_code_str(&d_odd, "SURFACE_3D_AND_CYS_PASS", "odd5");
@@ -2771,7 +2763,6 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
         3,
     );
     assert_no_code_str(&d_even, "ODD_CYSTEINE_COUNT_SECRETED", "fab_even");
-    assert_has_code_str(&d_even, "SURFACE_3D_AND_CYS_PASS", "fab_even");
 
     let d_fodd = wave1b_diags(
         &ch_cys,
@@ -2779,10 +2770,9 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
         derive_test_biology_class(&ch_cys),
         2,
     );
-    assert_has_code_sev(
+    assert_has_code(
         &d_fodd,
-        AuditIssueCode::OddCysteineCountSecreted,
-        ConstructDiagnosticSeverity::Warning,
+        AuditObservationCode::OddCysteineCountSecreted,
         "fab_odd",
     );
     assert_no_code_str(&d_fodd, "SURFACE_3D_AND_CYS_PASS", "fab_odd");
@@ -3146,10 +3136,9 @@ fn wave2a_chimera_top32_saturation_pass2_discovers_domain_b_composite_3d_zn_and_
         ),
         (2, "1DMA_A", "2CAH_A")
     );
-    assert_has_code_sev(
+    assert_has_code(
         &rep.all_diagnostics(),
-        AuditIssueCode::MultidomainComposite3dProjection,
-        ConstructDiagnosticSeverity::Info,
+        AuditObservationCode::MultidomainComposite3dProjection,
         "composite",
     );
     assert!(
@@ -4318,10 +4307,11 @@ fn run_core_audit_with_hits(
         .search_audit_chain_clusters_prepared(&prepared, ClusterPin::None, None, q.pass_mode, None)
         .expect("search");
     crate::AuditSvc(svc)
-        .build_construct_audit_report_core(crate::AuditCoreRequest {
+        .build_construct_audit_report_core(&crate::AuditCoreRequest {
             prepared: &prepared,
             precomputed_partitions: None,
-            input_issues: &[],
+            input_conflicts: &[],
+            input_observations: &[],
             batch_findings: &[],
             dna_translations: &[],
             primary_clusters: &search.clusters,
@@ -4471,12 +4461,20 @@ fn wave4c_req1_mixed_tag_and_sp_permutation_invariance() {
             Some("7SP1_A")
         );
     }
-    assert!(rep_ab.all_diagnostics().iter().any(
-        |d| d.chain_id == Some(2) && d.code == AuditIssueCode::MisorderedTagBeforeSignalPeptide
-    ));
-    assert!(rep_ba.all_diagnostics().iter().any(
-        |d| d.chain_id == Some(1) && d.code == AuditIssueCode::MisorderedTagBeforeSignalPeptide
-    ));
+    assert!(
+        rep_ab
+            .all_diagnostics()
+            .iter()
+            .any(|d| d.chain_id == Some(2)
+                && d.code == AuditConflictCode::MisorderedTagBeforeSignalPeptide)
+    );
+    assert!(
+        rep_ba
+            .all_diagnostics()
+            .iter()
+            .any(|d| d.chain_id == Some(1)
+                && d.code == AuditConflictCode::MisorderedTagBeforeSignalPeptide)
+    );
 }
 
 #[test]
@@ -4637,8 +4635,8 @@ fn wave4c_req1_heterogeneous_batch_family_warning_thresholds() {
             .all_diagnostics()
             .iter()
             .any(|d| {
-                d.code == AuditIssueCode::BatchHeterogeneousFamiliesWarn
-                    && d.severity == ConstructDiagnosticSeverity::Warning
+                d.code == AuditObservationCode::BatchHeterogeneousFamiliesWarn
+                    && d.kind == super::TestFindingKind::Observation
                     && d.chain_id.is_none()
             })
     };
@@ -5473,9 +5471,9 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_mask_unio
         .emit();
     let ss = diags
         .iter()
-        .find(|d| d.code == AuditIssueCode::DisulfideInCytosolic)
+        .find(|d| d.code == AuditConflictCode::DisulfideInCytosolic)
         .expect("ss");
-    assert_eq!(ss.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(ss.kind, super::TestFindingKind::Conflict);
     assert!(ss.message.contains("inter-chain"), "msg={}", ss.message);
 
     let comp_with = classify_chain_conflict_compartment(&chain);
@@ -5508,8 +5506,8 @@ fn d3_4_composite_info_diagnostic() {
     });
     let diags = build_test_chain_diagnostics(&chain, ConstructCompartmentIntent::Cytosolic);
     assert!(diags.iter().any(|d| {
-        d.code == AuditIssueCode::MultidomainComposite3dProjection
-            && d.severity == ConstructDiagnosticSeverity::Info
+        d.code == AuditObservationCode::MultidomainComposite3dProjection
+            && d.kind == super::TestFindingKind::Observation
             && d.message.contains("2LZM_A")
             && d.message.contains("1EMA_A")
     }));
@@ -6524,15 +6522,15 @@ fn issue_1_8d_small_tag_already_solved_coverage_denominator_parity() {
         "assemblies[0] must remain on cargo_chain denominator (100%), not overwritten to eval_chain"
     );
     assert_eq!(rep.shared_pdb_assemblies[1].max_cov_query, 100);
-    let novelty_issue = rep
-        .issues
+    let novelty_obs = rep
+        .observations
         .iter()
-        .find(|i| i.code == AuditIssueCode::PdbAlreadySolved)
+        .find(|o| o.code == AuditObservationCode::PdbAlreadySolved)
         .expect("AlreadySolved novelty diagnostic must be emitted");
     assert!(
-        novelty_issue.message.contains("100% query coverage"),
+        novelty_obs.message.contains("100% query coverage"),
         "novelty_note must agree with assemblies[0..]: {}",
-        novelty_issue.message
+        novelty_obs.message
     );
     let surf_cov = rep.chains[0]
         .surface_audit

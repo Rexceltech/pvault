@@ -2,7 +2,7 @@
 //! `Neorhizobium galegae` `nifABDENQ` Nitrogenase Metalloenzyme Operon).
 
 use pvault_audit::{ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::TopologyMode;
 use pvault_query::reader::VaultReader;
 use pvault_query::service::VaultService;
@@ -127,12 +127,11 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     q_otsa.intent = ConstructCompartmentIntent::Cytosolic;
     let rep_otsa = svc.audit_construct(&q_otsa).expect("audit OtsA");
     assert_eq!(rep_otsa.chains.len(), 2);
-    assert_eq!(rep_otsa.error_count, 0, "{:?}", rep_otsa.issues);
-    assert_eq!(rep_otsa.warning_count, 0, "{:?}", rep_otsa.issues);
+    assert_eq!(rep_otsa.conflict_count, 0, "{:?}", rep_otsa.conflicts);
     assert_eq!(rep_otsa.chains[1].identical_to_chain_id, Some(1));
     assert!(
         !rep_otsa
-            .issues
+            .observations
             .iter()
             .any(|d| d.code.as_str() == "DUPLICATE_CHAIN_SEQUENCE"),
         "DUPLICATE_CHAIN_SEQUENCE must remain retired on OtsA homodimer"
@@ -144,32 +143,35 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     let rep_nif = svc.audit_construct(&q_nif).expect("audit NEOGA nifABDENQ");
     assert_eq!(rep_nif.chains.len(), 6);
     assert_eq!(
-        rep_nif.error_count, 0,
-        "Zero false-positive Errors on wild-type nifABDENQ: {:?}",
-        rep_nif.issues
+        rep_nif.conflict_count, 0,
+        "Zero false-positive Conflicts on wild-type nifABDENQ: {:?}",
+        rep_nif.conflicts
     );
     // NifE (chain index 4) buried Rossmann DD beta-strand (`AAIFVYATCVPAMIGDDIV`) must NOT fire TM
     assert_eq!(rep_nif.chains[4].tm_helices, 0);
     assert!(
         !rep_nif
-            .issues
+            .conflicts
             .iter()
-            .any(|d| d.code.as_str() == "TM_IN_CYTOSOLIC"
-                || d.code.as_str() == "ULTRACONSERVED_VIOLATION"
-                || d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
-        "Unexpected false-positive rule on cytosolic nifABDENQ: {:?}",
-        rep_nif.issues
+            .any(|d| d.code.as_str() == "TM_IN_CYTOSOLIC")
+            && !rep_nif
+                .observations
+                .iter()
+                .any(|d| d.code.as_str() == "ULTRACONSERVED_VIOLATION"
+                    || d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
+        "Unexpected false-positive rule on cytosolic nifABDENQ: {:?} {:?}",
+        rep_nif.conflicts,
+        rep_nif.observations
     );
-    // Complex-level O2-labile Fe-S warning + per-chain cofactors on NifB (PF04055 Radical SAM,
+    // Complex-level O2-labile Fe-S observation + per-chain cofactors on NifB (PF04055 Radical SAM,
     // INV-D2-PFAM-COFACTOR-2) and NifQ ([Mo-3Fe-4S]).
     assert!(
-        rep_nif.issues.iter().any(|d| {
+        rep_nif.observations.iter().any(|d| {
             d.code.as_str() == "FE_S_CLUSTER_O2_LABILE_WARN"
-                && d.severity == pvault_audit::AuditIssueSeverity::Warning
                 && d.message.contains("NifQ [Mo-3Fe-4S]")
         }),
         "Complex must emit FE_S_CLUSTER_O2_LABILE_WARN citing NifQ: {:?}",
-        rep_nif.issues
+        rep_nif.observations
     );
     assert!(
         rep_nif.chains[1]
@@ -188,7 +190,14 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         rep_nif.chains[5].cofactors
     );
     // Fe-S nitrogenase chains must NEVER be told to switch_intent to oxidizing Secreted pathway
-    for d in &rep_nif.issues {
+    for d in &rep_nif.conflicts {
+        assert_ne!(
+            d.action_kind.as_deref(),
+            Some("switch_intent"),
+            "Fe-S nitrogenase chain must not propose switch_intent to Secreted: {d:?}"
+        );
+    }
+    for d in &rep_nif.observations {
         assert_ne!(
             d.action_kind.as_deref(),
             Some("switch_intent"),
@@ -220,17 +229,10 @@ fn wave5_public_corpus_optional_production_vault_regression() {
     let rep_otsa = svc
         .audit_construct(&ConstructAuditQuery::new(ECOLI_OTSA_FASTA))
         .expect("prod OtsA");
-    assert_eq!(rep_otsa.status, ConstructPreFlightStatus::NoIssuesFound);
-    assert_eq!(rep_otsa.error_count, 0);
-    assert_eq!(rep_otsa.warning_count, 0);
+    assert_eq!(rep_otsa.conflict_count, 0);
 
     let rep_nif = svc
         .audit_construct(&ConstructAuditQuery::new(NEOGA_NIF_FASTA))
         .expect("prod NEOGA");
-    assert_eq!(rep_nif.error_count, 0);
-    assert!(
-        rep_nif.warning_count <= 3,
-        "Expected <= 3 warnings on NEOGA, got {}",
-        rep_nif.warning_count
-    );
+    assert_eq!(rep_nif.conflict_count, 0);
 }

@@ -1508,7 +1508,7 @@ mod tests {
         ];
         let leaderboard = hoisted.evaluate_construct_batch(&batch_inputs)?.entries;
         assert_eq!(leaderboard.len(), 4);
-        assert_eq!(leaderboard[0].rank, 1);
+        assert_eq!(leaderboard[0].rank, Some(1));
         assert_eq!(leaderboard[0].construct_label, "synergistic_double");
         assert!(
             leaderboard[0].composite_score.expect("s0")

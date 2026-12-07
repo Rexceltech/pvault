@@ -24,12 +24,10 @@ use super::common::{
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
-    AuditDetailLevel, AuditIssueCode, AuditIssueSeverity, ClusterPin, ConstructAuditQuery,
+    AuditConflictCode, AuditDetailLevel, AuditObservationCode, ClusterPin, ConstructAuditQuery,
     ConstructNoveltyStatus, DnaEmitMode, VaultAuditExt, parse_audit_chains_tolerant,
 };
-use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructPreFlightStatus, ExpressionHost,
-};
+use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::dna::DnaInputMode;
 use pvault_core::epistasis::parse_batch_fasta_constructs;
 use pvault_core::types::{
@@ -263,7 +261,7 @@ fn canary_homodimer_and_novel_complex_heterodimer_per_chain_pdb_promotion() {
     assert_eq!(rep_homo.chains[1].identical_to_chain_id, Some(1));
     assert!(
         !rep_homo
-            .issues
+            .observations
             .iter()
             .any(|i| i.code.as_str() == "DUPLICATE_CHAIN_SEQUENCE"),
         "DUPLICATE_CHAIN_SEQUENCE must be retired"
@@ -396,7 +394,7 @@ fn canary_secreted_vs_cytosolic_signal_peptide_intents() {
     let rep_sec = svc.audit_construct(&q_sec).expect("secreted audit");
     assert!(rep_sec.chains[0].has_signal_peptide);
     assert!(
-        !rep_sec.has_issue_code(AuditIssueCode::SignalPeptideInCytosolic),
+        !rep_sec.has_conflict_code(AuditConflictCode::SignalPeptideInCytosolic),
         "Secreted intent must not emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
     assert!(check_report_coherence(&rep_sec).is_empty());
@@ -406,7 +404,7 @@ fn canary_secreted_vs_cytosolic_signal_peptide_intents() {
     let rep_cyto = svc.audit_construct(&q_cyto).expect("cytosolic audit");
     assert!(rep_cyto.chains[0].has_signal_peptide);
     assert!(
-        rep_cyto.has_issue_code(AuditIssueCode::SignalPeptideInCytosolic),
+        rep_cyto.has_conflict_code(AuditConflictCode::SignalPeptideInCytosolic),
         "Cytosolic intent with signal peptide must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
     assert!(check_report_coherence(&rep_cyto).is_empty());
@@ -862,14 +860,14 @@ fn canary_rw4_rw6_rw11_spike_ctail_p53_crop_and_orphan_novel_fold() {
         )))
         .expect("orphan");
     assert!(
-        rep_orphan.has_issue_code(AuditIssueCode::OrphanUnverifiedNovelFold),
+        rep_orphan.has_observation_code(AuditObservationCode::OrphanUnverifiedNovelFold),
         "RW-11: long orphan must emit ORPHAN_UNVERIFIED_NOVEL_FOLD"
     );
     let rep_short = svc
         .audit_construct(&ConstructAuditQuery::new(">SHORT7\nMDYKDDD\n"))
         .expect("short");
     assert!(
-        !rep_short.has_issue_code(AuditIssueCode::OrphanUnverifiedNovelFold),
+        !rep_short.has_observation_code(AuditObservationCode::OrphanUnverifiedNovelFold),
         "RW-11: short peptide must not emit ORPHAN_UNVERIFIED_NOVEL_FOLD"
     );
 }
@@ -966,15 +964,20 @@ fn canary_rw8_syn1_syn2_syn3_syn6_ingress_batch06_and_parent_warnings() {
         .expect("bom");
     assert_eq!(rep_bom.chains[0].header, rep_plain.chains[0].header);
     assert_eq!(rep_bom.chains[0].seq_len, rep_plain.chains[0].seq_len);
-    assert_eq!(rep_bom.status, rep_plain.status);
-    assert_eq!(rep_bom.issues, rep_plain.issues);
+    assert_eq!(rep_bom.evidence_coverage, rep_plain.evidence_coverage);
+    assert_eq!(rep_bom.conflicts, rep_plain.conflicts);
+    assert_eq!(rep_bom.observations, rep_plain.observations);
+    assert_eq!(rep_bom.skipped, rep_plain.skipped);
 
-    // 2. SYN-2: 3-letter IUPAC fails closed with INVALID_SEQUENCE_INPUT Error
+    // 2. SYN-2: 3-letter IUPAC fails closed with INVALID_SEQUENCE_INPUT
     let p_three = parse_audit_chains_tolerant("Met-Ser-His-His-Trp-Gly-Tyr-Gly");
     assert!(p_three.chains.is_empty());
-    assert!(p_three.issues.iter().any(|i| {
-        i.code == AuditIssueCode::InvalidSequenceInput && i.severity == AuditIssueSeverity::Error
-    }));
+    assert!(
+        p_three
+            .conflicts
+            .iter()
+            .any(|i| i.code == AuditConflictCode::InvalidSequenceInput)
+    );
 
     // 3. SYN-3 (`BATCH06`): mixed 6-entry batch ranks valid entries first, outliers last
     let cah2_mut = mutate_ascii(CAH2_WT_259, &[(90, b'R')]);
@@ -990,46 +993,34 @@ fn canary_rw8_syn1_syn2_syn3_syn6_ingress_batch06_and_parent_warnings() {
     assert!(
         lb[0].status == pvault_core::epistasis::BatchVariantStatus::Scored
             && lb[1].status == pvault_core::epistasis::BatchVariantStatus::Scored
+            && lb[0].rank == Some(1)
+            && lb[1].rank == Some(2)
     );
-    assert!(
-        lb[2..]
-            .iter()
-            .all(|r| r.status != pvault_core::epistasis::BatchVariantStatus::Scored)
-    );
+    assert!(lb[2..].iter().all(
+        |r| r.status != pvault_core::epistasis::BatchVariantStatus::Scored && r.rank.is_none()
+    ));
     assert!(check_report_coherence(&rep_b).is_empty());
 
-    // 4. RW-8 & SYN-6: explicit homologous `--parent` suppresses contradictory pass-parent hint;
-    //    explicit unrelated `--parent` and tag-only `--dms-window` escalate to Warning.
+    // 4. RW-8 & SYN-6: explicit homologous `--parent` stays clean;
+    //    explicit unrelated `--parent` and tag-only `--dms-window` emit observations.
     let hom_p_fa = format!(">CAH2_I91R\n{cah2_mut}\n");
     let mut q_hom_p = ConstructAuditQuery::new(&hom_p_fa);
     q_hom_p.parent = Some(&plain_fa);
     let rep_hom_p = svc.audit_construct(&q_hom_p).expect("rw8 parent");
-    assert!(
-        !rep_hom_p.issues.iter().any(|i| i
-            .remediation
-            .as_deref()
-            .is_some_and(|r| r.contains("--parent"))),
-        "RW-8: explicit --parent must suppress contradictory 'pass --parent' hint"
-    );
+    assert!(!rep_hom_p.has_observation_code(AuditObservationCode::ParentHomologyMismatch));
     assert!(check_report_coherence(&rep_hom_p).is_empty());
 
     let mut q_unrel_p = ConstructAuditQuery::new(&plain_fa);
     let unrel_p = format!(">PARTNER\n{PARTNER_GLOB_140}\n");
     q_unrel_p.parent = Some(&unrel_p);
     let rep_unrel_p = svc.audit_construct(&q_unrel_p).expect("syn6 unrel parent");
-    assert_eq!(rep_unrel_p.status, ConstructPreFlightStatus::Warning);
-    assert!(rep_unrel_p.issues.iter().any(|i| {
-        i.code == AuditIssueCode::ParentHomologyMismatch
-            && i.severity == AuditIssueSeverity::Warning
-    }));
+    assert!(rep_unrel_p.has_observation_code(AuditObservationCode::ParentHomologyMismatch));
 
     let tag_dms_fa = format!(">TAGGED\n{HIS6_TEV_PREFIX}{CAH2_WT_259}\n");
     let mut q_tag_dms = ConstructAuditQuery::new(&tag_dms_fa);
     q_tag_dms.dms_span = ConstructSpan1::from_raw_1based(1, 20);
     let rep_tag_dms = svc.audit_construct(&q_tag_dms).expect("syn6 tag dms");
-    assert!(rep_tag_dms.issues.iter().any(|i| {
-        i.code == AuditIssueCode::DmsWindowUnaligned && i.severity == AuditIssueSeverity::Warning
-    }));
+    assert!(rep_tag_dms.has_observation_code(AuditObservationCode::DmsWindowUnaligned));
     assert!(check_report_coherence(&rep_tag_dms).is_empty());
 }
 

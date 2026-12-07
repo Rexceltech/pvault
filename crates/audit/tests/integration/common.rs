@@ -1,7 +1,7 @@
 //! Shared synthetic fixture builders and assertion helpers for `pvault-audit` integration tests.
 
 use pvault_3d::nerf::BackboneResidueAtoms;
-use pvault_audit::{AuditIssueSeverity, ConstructAuditReportDto};
+use pvault_audit::{ConstructAuditReportDto, MAX_FINDING_SPANS};
 use pvault_core::types::{CofactorCode, ConstructPos1};
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
@@ -31,42 +31,61 @@ pub(crate) fn cpos(v: u16) -> ConstructPos1 {
 
 pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<String> {
     let mut errs = Vec::new();
-    let err_cnt = rep
-        .issues
-        .iter()
-        .filter(|i| i.severity == AuditIssueSeverity::Error)
-        .count();
-    let warn_cnt = rep
-        .issues
-        .iter()
-        .filter(|i| i.severity == AuditIssueSeverity::Warning)
-        .count();
-    let info_cnt = rep
-        .issues
-        .iter()
-        .filter(|i| i.severity == AuditIssueSeverity::Info)
-        .count();
-    if err_cnt != rep.error_count {
-        errs.push(format!("error_count {} != {err_cnt}", rep.error_count));
+    if rep.conflicts.len() != rep.conflict_count {
+        errs.push(format!(
+            "conflict_count {} != {}",
+            rep.conflict_count,
+            rep.conflicts.len()
+        ));
     }
-    if warn_cnt != rep.warning_count {
-        errs.push(format!("warning_count {} != {warn_cnt}", rep.warning_count));
+    if rep.observations.len() != rep.observation_count {
+        errs.push(format!(
+            "observation_count {} != {}",
+            rep.observation_count,
+            rep.observations.len()
+        ));
     }
-    if info_cnt != rep.info_count {
-        errs.push(format!("info_count {} != {info_cnt}", rep.info_count));
+    if rep.skipped.len() != rep.skipped_count {
+        errs.push(format!(
+            "skipped_count {} != {}",
+            rep.skipped_count,
+            rep.skipped.len()
+        ));
     }
-    for iss in &rep.issues {
-        if let (Some(cid), Some(sp)) = (iss.chain_id, iss.span)
-            && let Some(ch) = rep.chains.iter().find(|c| c.chain_id == cid)
-            && usize::from(sp.end_1based()) > ch.seq_len
-        {
-            errs.push(format!(
-                "issue {} span {:?} exceeds chain #{cid} len {}",
-                iss.code.as_str(),
-                sp,
-                ch.seq_len
-            ));
-        }
+    let mut check_spans =
+        |cid: Option<u32>, spans: &[pvault_core::types::ConstructSpan1], code: &str| {
+            if spans.len() > MAX_FINDING_SPANS {
+                errs.push(format!(
+                    "{code} spans len {} > {MAX_FINDING_SPANS}",
+                    spans.len()
+                ));
+            }
+            for w in spans.windows(2) {
+                if w[0] >= w[1] {
+                    errs.push(format!(
+                        "{code} spans not strictly sorted/deduped: {spans:?}"
+                    ));
+                    break;
+                }
+            }
+            if let Some(cid) = cid
+                && let Some(ch) = rep.chains.iter().find(|c| c.chain_id == cid)
+            {
+                for &sp in spans {
+                    if usize::from(sp.end_1based()) > ch.seq_len {
+                        errs.push(format!(
+                            "finding {code} span {sp:?} exceeds chain #{cid} len {}",
+                            ch.seq_len
+                        ));
+                    }
+                }
+            }
+        };
+    for c in &rep.conflicts {
+        check_spans(c.chain_id, &c.spans, c.code.as_str());
+    }
+    for o in &rep.observations {
+        check_spans(o.chain_id, &o.spans, o.code.as_str());
     }
     errs
 }

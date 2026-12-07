@@ -12,100 +12,6 @@ use serde::{Deserialize, Serialize};
 /// Minimum mature core length (`12 aa`) required before stripping terminal affinity tags or signal peptides.
 pub const MIN_MATURE_CORE_LEN: usize = 12;
 
-/// Closed 5-tier severity for construct audit diagnostics (`Option<ConstructDiagnosticSeverity>` is 1 byte,
-/// `INV-AUDIT-5TIER-SEVERITY-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ConstructDiagnosticSeverity {
-    /// Applicable wet-lab, structural, or evolutionary check that was bypassed because its precondition was not met (`"skipped"`).
-    Skipped = 1,
-    /// Verified wet-lab, structural, or evolutionary check that passed cleanly (`"pass"`).
-    Pass = 2,
-    /// Non-blocking biophysical telemetry, buffer hygiene, template availability, or optional upgrade (`"info"`).
-    Info = 3,
-    /// Actionable wet-lab expression, CMC stability, or folding risk (`"warning"`).
-    Warning = 4,
-    /// Syntactic or biological blocker contradicting design intent (`"error"`).
-    Error = 5,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<ConstructDiagnosticSeverity>>() == 1);
-
-impl ConstructDiagnosticSeverity {
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Skipped => "skipped",
-            Self::Pass => "pass",
-            Self::Info => "info",
-            Self::Warning => "warning",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// Closed 4-tier overall pre-flight status for a construct audit (`Option<ConstructPreFlightStatus>` is 1 byte,
-/// `AUDIT-KI-13`, `INV-KI13-HONEST-4STATE-STATUS-1`).
-///
-/// Strict precedence order: `Error > Warning > Unverified > NoIssuesFound`.
-/// Defaults to `Unverified` so empty/0-chain reports fail closed rather than claiming verification.
-#[repr(u8)]
-#[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ConstructPreFlightStatus {
-    /// Zero errors, zero warnings, backed by verified homology or 3D template coverage (`"no_issues_found"`).
-    NoIssuesFound = 1,
-    /// Zero errors, zero warnings, lacking both homology and 3D template coverage (`"unverified"`).
-    #[default]
-    Unverified = 2,
-    /// At least one warning and zero errors (`"warning"`).
-    Warning = 3,
-    /// At least one error (`"error"`).
-    Error = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<ConstructPreFlightStatus>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<ConstructPreFlightStatus>>() == 1);
-
-impl ConstructPreFlightStatus {
-    /// Computes the 4-state pre-flight status from error/warning counts and whether homology or
-    /// 3D template coverage verified the chain/report (`INV-KI13-HONEST-4STATE-STATUS-1`).
-    #[inline]
-    #[must_use]
-    pub const fn from_counts_and_verification(
-        error_count: usize,
-        warning_count: usize,
-        is_verified: bool,
-    ) -> Self {
-        if error_count > 0 {
-            Self::Error
-        } else if warning_count > 0 {
-            Self::Warning
-        } else if is_verified {
-            Self::NoIssuesFound
-        } else {
-            Self::Unverified
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NoIssuesFound => "no_issues_found",
-            Self::Unverified => "unverified",
-            Self::Warning => "warning",
-            Self::Error => "error",
-        }
-    }
-}
-
 /// Closed 3-variant expression compartment / design intent (`Option<ConstructCompartmentIntent>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -505,8 +411,11 @@ pub struct CleavageMatureProfileDto {
     pub target_core_span: Option<ConstructSpan1>,
     pub expressed_len: u16,
     /// Reduced (all-free-thiol) average molecular weight (Da) of the expressed polypeptide,
-    /// matching `exact_mass.expressed.average_da` within `<= 0.01 Da`.
-    pub expressed_mw_da: f32,
+    /// matching `exact_mass.expressed.average_da` within `<= 0.01 Da`. Strictly `None` when the
+    /// expressed sequence is empty or contains ambiguous IUPAC letters (`B`, `Z`, `J`, `X`;
+    /// `INV-W5B-MASS-AMBIGUITY-PARITY-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expressed_mw_da: Option<f32>,
     /// Reduced (all-free-thiol, `0` masked Cys) isoelectric point of the expressed polypeptide.
     pub expressed_pi: f32,
     /// Reduced (all-free-thiol, `0` masked Cys) net charge at pH 7.4 of the expressed polypeptide.
@@ -517,8 +426,11 @@ pub struct CleavageMatureProfileDto {
     pub mature_len: u16,
     /// Active-compartment average molecular weight (Da) of the mature polypeptide
     /// (reduced under `Cytosolic` or when 3D disulfide count is `0`; oxidized `-2.01588 Da`/disulfide
-    /// when `proven_mature_disulfide_bonds > 0` under `Secreted`/`Membrane`).
-    pub mature_mw_da: f32,
+    /// when `proven_mature_disulfide_bonds > 0` under `Secreted`/`Membrane`). Strictly `None` when
+    /// the mature sequence is empty or contains ambiguous IUPAC letters (`B`, `Z`, `J`, `X`;
+    /// `INV-W5B-MASS-AMBIGUITY-PARITY-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_mw_da: Option<f32>,
     pub mature_pi: f32,
     pub mature_charge_ph74: f32,
     /// Molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature polypeptide in the
@@ -1326,7 +1238,7 @@ fn resolve_cleavage_and_core_bounds(
 #[must_use]
 struct SliceBiophysSnapshot {
     len: u16,
-    mw_da: f32,
+    mw_da: Option<f32>,
     pi: f32,
     charge_ph74: f32,
     a280_molar: u32,
@@ -1345,11 +1257,14 @@ fn evaluate_slice_biophys_snapshot(
 ) -> SliceBiophysSnapshot {
     let comp = AaComposition::from_residues(slice);
     let (titratable, _) = comp.without_titratable_cys(masked_cys);
+    let mw_da = (comp.non_canonical == 0 && comp.total_len() > 0).then(|| {
+        round_2dp(compute_molecular_weight_da_with_disulfides(
+            &comp, intent, proven_ss,
+        ))
+    });
     SliceBiophysSnapshot {
         len: slice.len() as u16,
-        mw_da: round_2dp(compute_molecular_weight_da_with_disulfides(
-            &comp, intent, proven_ss,
-        )),
+        mw_da,
         pi: round_2dp(titratable.isoelectric_point()),
         charge_ph74: round_2dp(titratable.net_charge_at_ph_f64(7.40) as f32),
         a280_molar: compute_molar_extinction_280_with_disulfides(&comp, intent, proven_ss),

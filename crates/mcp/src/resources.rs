@@ -181,7 +181,7 @@ pub fn list_resource_templates_payload() -> Value {
                 "uriTemplate": "pvault://audit/{handle}/chain/{chain_id}",
                 "name": "Audit Chain Sub-Report",
                 "mimeType": "application/json",
-                "description": "Read full resolved chain, issues, and checks for 1-based {chain_id} in cached audit {handle} (@a_xxxx)."
+                "description": "Read full resolved chain, conflicts, observations, and skipped checks for 1-based {chain_id} in cached audit {handle} (@a_xxxx)."
             },
             {
                 "uriTemplate": "pvault://audit/{handle}/leaderboard",
@@ -196,10 +196,10 @@ pub fn list_resource_templates_payload() -> Value {
                 "description": "Read full dms_window (top_single_mutants; optional ?offset, ?limit) from cached audit {handle}."
             },
             {
-                "uriTemplate": "pvault://audit/{handle}/issues",
-                "name": "Audit Issues & Checks",
+                "uriTemplate": "pvault://audit/{handle}/findings",
+                "name": "Audit Findings & Skipped Checks",
                 "mimeType": "application/json",
-                "description": "Read paginated issues & checks (?severity, ?chain_id, ?offset, ?limit; alias /diagnostics) from {handle}."
+                "description": "Read paginated conflicts, observations & skipped checks (?kind=conflict|observation|skipped, ?chain_id, ?offset, ?limit; alias /diagnostics) from {handle}."
             },
             {
                 "uriTemplate": "pvault://audit/{handle}/dna",
@@ -250,6 +250,7 @@ pub fn is_session_resource_uri(raw_uri: &str) -> bool {
 const AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES: usize = 512;
 const DEFAULT_AUDIT_RAW_SLICE_LIMIT: usize = 12_288;
 const DEFAULT_ARTIFACT_SLICE_LIMIT: usize = 12_000;
+const DEFAULT_AUDIT_FINDINGS_PAGE_LIMIT: usize = 20;
 const DEFAULT_AUDIT_PAGE_LIMIT: usize = 50;
 
 fn parse_query_usize(query: &str, key: &str) -> anyhow::Result<Option<usize>> {
@@ -401,15 +402,20 @@ fn resolve_chain_json_with_rep(chains: &[Value], target_chain_id: u32) -> Option
     Some(Value::Object(merged))
 }
 
-fn issue_affects_chain_json(issue: &Value, chain_id: u32) -> bool {
+fn finding_affects_chain_json(finding: &Value, chain_id: u32) -> bool {
     let target = u64::from(chain_id);
-    if issue.get("chain_id").and_then(Value::as_u64) == Some(target) {
+    if finding.get("chain_id").and_then(Value::as_u64) == Some(target) {
         return true;
     }
-    issue
+    finding
         .get("chain_ids")
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(target)))
+}
+
+fn skipped_affects_chain_json(skipped: &Value, chain_id: u32) -> bool {
+    let cid = skipped.get("chain_id").and_then(Value::as_u64);
+    cid.is_none() || cid == Some(u64::from(chain_id))
 }
 
 fn read_audit_chain_view(
@@ -438,35 +444,33 @@ fn read_audit_chain_view(
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(chain_id);
-    let issues: Vec<Value> = doc
-        .get("issues")
+    let conflicts: Vec<Value> = doc
+        .get("conflicts")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|i| issue_affects_chain_json(i, chain_id) || issue_affects_chain_json(i, rep_id))
+        .filter(|c| {
+            finding_affects_chain_json(c, chain_id) || finding_affects_chain_json(c, rep_id)
+        })
         .cloned()
         .collect();
-    let passed_codes = doc
-        .pointer("/checks/chain_passed")
+    let observations: Vec<Value> = doc
+        .get("observations")
         .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|e| {
-                    let cid = e.get("chain_id").and_then(Value::as_u64);
-                    cid == Some(u64::from(chain_id)) || cid == Some(u64::from(rep_id))
-                })
-                .and_then(|e| e.get("codes"))
-                .cloned()
+        .into_iter()
+        .flatten()
+        .filter(|o| {
+            finding_affects_chain_json(o, chain_id) || finding_affects_chain_json(o, rep_id)
         })
-        .unwrap_or_else(|| json!([]));
+        .cloned()
+        .collect();
     let skipped: Vec<Value> = doc
-        .pointer("/checks/skipped")
+        .get("skipped")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|s| {
-            let cid = s.get("chain_id").and_then(Value::as_u64);
-            cid.is_none() || cid == Some(u64::from(chain_id)) || cid == Some(u64::from(rep_id))
+            skipped_affects_chain_json(s, chain_id) || skipped_affects_chain_json(s, rep_id)
         })
         .cloned()
         .collect();
@@ -474,9 +478,9 @@ fn read_audit_chain_view(
     let payload = json!({
         "handle": stored.handle_id.to_string(),
         "chain": resolved_chain,
-        "issues": issues,
-        "passed_checks": passed_codes,
-        "skipped_checks": skipped,
+        "conflicts": conflicts,
+        "observations": observations,
+        "skipped": skipped,
     });
     if fits_audit_resource_budget(uri, &payload)? {
         return wrap_audit_resource_contents(uri, &payload);
@@ -486,88 +490,143 @@ fn read_audit_chain_view(
         "chain_id": chain_id,
         "truncated_reason": "Single full-detail chain exceeded 16 KiB; use paginated sub-views.",
         "header": resolved_chain.get("header").cloned().unwrap_or(Value::Null),
-        "status": resolved_chain.get("status").cloned().unwrap_or(Value::Null),
-        "issue_count": issues.len(),
+        "evidence_coverage": resolved_chain.get("evidence_coverage").cloned().unwrap_or(Value::Null),
+        "conflict_count": conflicts.len(),
+        "observation_count": observations.len(),
+        "skipped_count": skipped.len(),
         "drilldown_uris": [
-            format!("pvault://audit/@{}/issues?chain_id={chain_id}", stored.handle_id),
+            format!("pvault://audit/@{}/findings?chain_id={chain_id}", stored.handle_id),
             format!("pvault://audit/@{}/raw?offset=0&limit=12288", stored.handle_id),
         ]
     });
     wrap_audit_resource_contents(uri, &compact_pointer)
 }
 
-fn read_audit_issues_view(
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AuditFindingBucket {
+    Conflict = 1,
+    Observation = 2,
+    Skipped = 3,
+}
+
+impl AuditFindingBucket {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "conflict" | "conflicts" => Some(Self::Conflict),
+            "observation" | "observations" => Some(Self::Observation),
+            "skipped" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+}
+
+fn collect_filtered_audit_findings(
+    doc: &Value,
+    filter_kind: Option<AuditFindingBucket>,
+    filter_chain: Option<u32>,
+) -> Vec<(AuditFindingBucket, Value)> {
+    let mut out = Vec::new();
+    if matches!(filter_kind, None | Some(AuditFindingBucket::Conflict)) {
+        for item in doc
+            .get("conflicts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if filter_chain.is_none_or(|cid| finding_affects_chain_json(item, cid)) {
+                out.push((AuditFindingBucket::Conflict, item.clone()));
+            }
+        }
+    }
+    if matches!(filter_kind, None | Some(AuditFindingBucket::Observation)) {
+        for item in doc
+            .get("observations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if filter_chain.is_none_or(|cid| finding_affects_chain_json(item, cid)) {
+                out.push((AuditFindingBucket::Observation, item.clone()));
+            }
+        }
+    }
+    if matches!(filter_kind, None | Some(AuditFindingBucket::Skipped)) {
+        for item in doc
+            .get("skipped")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if filter_chain.is_none_or(|cid| skipped_affects_chain_json(item, cid)) {
+                out.push((AuditFindingBucket::Skipped, item.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Resolves `pvault://audit/{handle}/findings` (and `/diagnostics` alias) implementing
+/// `INV-W5B-MCP-FINDINGS-PAGINATION-9`: flattens `conflicts -> observations -> skipped`, applies
+/// optional `?kind=` and `?chain_id=` filters, slices once with binary-halving `limit` under
+/// `<= 16,383 B` (`INV-5.1`), and re-partitions into omitted-when-empty buckets.
+fn read_audit_findings_view(
     stored: &StoredAuditReport,
     uri: &str,
     query: &str,
 ) -> anyhow::Result<Value> {
-    let filter_sev = parse_query_str(query, "severity").map(str::to_ascii_lowercase);
-    if let Some(ref s) = filter_sev
-        && !matches!(s.as_str(), "error" | "warning" | "info")
-    {
-        anyhow::bail!("Invalid severity filter '{s}' (expected 'error', 'warning', or 'info')");
-    }
+    let filter_kind = match parse_query_str(query, "kind") {
+        Some(raw) => Some(AuditFindingBucket::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid kind filter '{raw}' (expected 'conflict', 'observation', or 'skipped')"
+            )
+        })?),
+        None => None,
+    };
     let filter_chain = parse_query_u32(query, "chain_id")?;
     let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
     let mut limit = parse_query_usize(query, "limit")?
-        .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
+        .unwrap_or(DEFAULT_AUDIT_FINDINGS_PAGE_LIMIT)
         .clamp(1, 200);
     let doc: Value = serde_json::from_str(&stored.raw_json)?;
-    let filtered: Vec<Value> = doc
-        .get("issues")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|issue| {
-            if let Some(ref want_sev) = filter_sev
-                && issue.get("severity").and_then(Value::as_str) != Some(want_sev.as_str())
-            {
-                return false;
-            }
-            if let Some(want_cid) = filter_chain
-                && !issue_affects_chain_json(issue, want_cid)
-            {
-                return false;
-            }
-            true
-        })
-        .cloned()
-        .collect();
+    let filtered = collect_filtered_audit_findings(&doc, filter_kind, filter_chain);
     let total_count = filtered.len();
     let start = offset.min(total_count);
-    let include_checks_candidate =
-        start == 0 && filter_sev.is_none() && filter_chain.is_none() && doc.get("checks").is_some();
-    let mut include_checks = include_checks_candidate;
 
     loop {
         let end = start.saturating_add(limit).min(total_count);
         let slice = &filtered[start..end];
         let has_more = end < total_count;
+        let mut conflicts = Vec::new();
+        let mut observations = Vec::new();
+        let mut skipped = Vec::new();
+        for (bucket, item) in slice {
+            match bucket {
+                AuditFindingBucket::Conflict => conflicts.push(item.clone()),
+                AuditFindingBucket::Observation => observations.push(item.clone()),
+                AuditFindingBucket::Skipped => skipped.push(item.clone()),
+            }
+        }
         let mut payload = json!({
             "handle": stored.handle_id.to_string(),
             "total_count": total_count,
             "offset": start,
             "returned_count": slice.len(),
             "has_more": has_more,
-            "issues": slice,
         });
         if has_more {
             payload["next_offset"] = json!(end);
         }
-        if include_checks
-            && let Some(checks) = doc.get("checks")
-            && checks.as_object().is_some_and(|m| !m.is_empty())
-        {
-            payload["checks"] = checks.clone();
+        if !conflicts.is_empty() {
+            payload["conflicts"] = Value::Array(conflicts);
         }
-        if fits_audit_resource_budget(uri, &payload)? {
-            return wrap_audit_resource_contents(uri, &payload);
+        if !observations.is_empty() {
+            payload["observations"] = Value::Array(observations);
         }
-        if include_checks {
-            include_checks = false;
-            continue;
+        if !skipped.is_empty() {
+            payload["skipped"] = Value::Array(skipped);
         }
-        if limit <= 1 {
+        if fits_audit_resource_budget(uri, &payload)? || limit <= 1 {
             return wrap_audit_resource_contents(uri, &payload);
         }
         limit = (limit / 2).max(1);
@@ -1052,7 +1111,7 @@ pub fn read_audit_resource_payload_with_policy(
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let Some((raw_handle, sub_path)) = path.split_once('/') else {
         anyhow::bail!(
-            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|leaderboard|dms|issues|dna|raw>')"
+            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|leaderboard|dms|findings|dna|raw>')"
         );
     };
     let handle_id: AuditReportHandleId = raw_handle.parse().map_err(|_| {
@@ -1073,11 +1132,11 @@ pub fn read_audit_resource_payload_with_policy(
         match trimmed_sub {
             "leaderboard" => read_audit_leaderboard_view(&stored, uri, query),
             "dms" => read_audit_dms_view(&stored, uri, query),
-            "issues" | "diagnostics" => read_audit_issues_view(&stored, uri, query),
+            "findings" | "diagnostics" => read_audit_findings_view(&stored, uri, query),
             "dna" => read_audit_dna_view(&stored, uri, query),
             "raw" => read_audit_raw_slice(&stored, uri, query),
             other => anyhow::bail!(
-                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, leaderboard, dms, issues, diagnostics, dna, raw"
+                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, leaderboard, dms, findings, diagnostics, dna, raw"
             ),
         }
     }
@@ -1719,7 +1778,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "tier1_exact": "Deterministic sequence physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Cys-masked 1D Bjellqvist pI/charge with model pKa), Kabsch-Sander H-bond DSSP (Q3=99.3%), BioLiP2 holo-ligand filter (0.07% artifact rate).",
             "tier2_3d_template": "Geometric solvers on matched WT .p3d template (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764 / AUC=0.939). No mutant sidechain repacking or refolding.",
             "tier3_cpu_prescreen": "Millisecond zero-GPU sequence/MSA/3Di pre-screens with calibrated FPR guards and explicit accuracy ceilings.",
-            "explicit_skipped": "severity='skipped' means missing template, inapplicable compartment, or insufficient Neff — never a pass or warning."
+            "explicit_skipped": "skipped[] records missing template, inapplicable compartment, non-Sec/SPI leader, or insufficient Neff — never a silent pass or conflict."
         },
         "dsl_field_caveats": {
             "coiled_coils": CAVEAT_COILED_COILS,
@@ -1736,8 +1795,8 @@ fn read_scientific_accuracy_guide() -> Value {
             "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
         },
         "interpretation_rules": {
-            "status_and_effect": "status: no_issues_found (0 err/warn + homology/3D verified) | unverified (0 err/warn, 0 homology/3D) | warning | error. Info never escalates status; SKIPPED means absent modality. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
-            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, organelle compartment-hint prescriptions, AFDB-over-PDB disorder erasure on experimental coordinates, template_mutations diffs, DMS top_double_mutants (use batch_leaderboard for multi-mutants), or monomer PDB Assembly-1 oligomer guesses."
+            "coverage_and_effect": "evidence_coverage reports orthogonal {homology: none|shallow|deep, domains: none|mapped, structure_3d: none|partial|full}; findings partition cleanly into conflicts[] (deterministic incompatibilities), observations[] (factual non-prescriptive notes), and skipped[] (unmeasured modalities). effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "intentionally_omitted": "No traffic-light status/severity/remediation prose; no continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, organelle compartment-hint prescriptions, AFDB-over-PDB disorder erasure on experimental coordinates, template_mutations diffs, DMS top_double_mutants (use batch_leaderboard for multi-mutants), or monomer PDB Assembly-1 oligomer guesses."
         }
     })
 }
@@ -2011,7 +2070,6 @@ mod tests {
                 Some("sprot2503".to_owned()),
                 None,
                 1,
-                "pass".to_owned(),
                 std::sync::Arc::from(raw_payload),
             )
             .expect("insert audit report");
@@ -2112,7 +2170,6 @@ mod tests {
                 Some("sprot2503".to_owned()),
                 None,
                 2,
-                "pass".to_owned(),
                 std::sync::Arc::from(raw_doc),
             )
             .expect("insert handle");
@@ -2308,7 +2365,6 @@ mod tests {
                 Some("sprot2503".to_owned()),
                 Some(1),
                 1,
-                "no_issues_found".to_owned(),
                 std::sync::Arc::from(serde_json::to_string(&doc).expect("serialize")),
             )
             .expect("register");
@@ -2352,17 +2408,20 @@ mod tests {
     fn test_audit_retired_variants_and_post_crop_subpaths_fail_closed() {
         let doc = json!({
             "vault": "sprot2503",
-            "chains": [{ "chain_id": 1, "header": "C1", "status": "no_issues_found" }],
-            "issues": [],
-            "checks": {
-                "skipped": [
-                    {
-                        "chain_id": 1,
-                        "code": "SURFACE_3D_SKIPPED",
-                        "reason": "No linked .p3d 3D structure resolved."
-                    }
-                ]
-            }
+            "chains": [{
+                "chain_id": 1,
+                "header": "C1",
+                "evidence_coverage": { "homology": "none", "domains": "none", "structure_3d": "none" }
+            }],
+            "conflicts": [],
+            "observations": [],
+            "skipped": [
+                {
+                    "chain_id": 1,
+                    "code": "SURFACE_3D_SKIPPED",
+                    "reason": "No linked .p3d 3D structure resolved."
+                }
+            ]
         });
         let mut store = AuditReportStore::new();
         let handle = store
@@ -2370,12 +2429,11 @@ mod tests {
                 Some("sprot2503".to_owned()),
                 None,
                 1,
-                "no_issues_found".to_owned(),
                 std::sync::Arc::from(serde_json::to_string(&doc).expect("serialize")),
             )
             .expect("register");
 
-        for retired in ["variants", "post_crop"] {
+        for retired in ["variants", "post_crop", "issues"] {
             let uri = format!("pvault://audit/@{handle}/{retired}");
             let err = read_audit_resource_payload(&mut store, &uri)
                 .expect_err("retired sub-path must fail closed");
@@ -2384,6 +2442,106 @@ mod tests {
                 "unexpected error for {retired}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_audit_findings_cross_bucket_pagination_kind_and_chain_filters() {
+        let doc = json!({
+            "vault": "sprot2503",
+            "conflicts": [
+                { "chain_id": 1, "code": "TM_IN_CYTOSOLIC", "category": "topology_and_intent", "message": "TM on chain 1" },
+                { "chain_id": 2, "code": "DISULFIDE_IN_CYTOSOLIC", "category": "surface_and_disulfide", "message": "SS on chain 2" }
+            ],
+            "observations": [
+                { "chain_id": 1, "code": "EXPOSED_FREE_CYSTEINE_3D", "category": "surface_and_disulfide", "message": "Free Cys on chain 1" }
+            ],
+            "skipped": [
+                { "chain_id": 1, "code": "SURFACE_3D_SKIPPED", "reason": "No 3D on chain 1" },
+                { "code": "MULTIMER_PAIRING_SKIPPED", "reason": "Complex-wide skip" }
+            ]
+        });
+        let mut store = AuditReportStore::new();
+        let handle = store
+            .insert(
+                Some("sprot2503".to_owned()),
+                None,
+                2,
+                std::sync::Arc::from(serde_json::to_string(&doc).expect("serialize")),
+            )
+            .expect("register");
+
+        // Unfiltered pagination (limit=2) walks conflicts -> observations -> skipped deterministically.
+        let p1 = read_audit_resource_payload(
+            &mut store,
+            &format!("pvault://audit/@{handle}/findings?offset=0&limit=2"),
+        )
+        .expect("page 1");
+        let j1: Value = serde_json::from_str(p1["contents"][0]["text"].as_str().expect("text"))
+            .expect("parse j1");
+        assert_eq!(j1["total_count"], json!(5));
+        assert_eq!(j1["returned_count"], json!(2));
+        assert_eq!(j1["has_more"], json!(true));
+        assert_eq!(j1["next_offset"], json!(2));
+        assert_eq!(j1["conflicts"].as_array().map(Vec::len), Some(2));
+        assert!(j1.get("observations").is_none());
+        assert!(j1.get("skipped").is_none());
+
+        let p2 = read_audit_resource_payload(
+            &mut store,
+            &format!("pvault://audit/@{handle}/findings?offset=2&limit=2"),
+        )
+        .expect("page 2");
+        let j2: Value = serde_json::from_str(p2["contents"][0]["text"].as_str().expect("text"))
+            .expect("parse j2");
+        assert_eq!(j2["returned_count"], json!(2));
+        assert_eq!(j2["has_more"], json!(true));
+        assert!(j2.get("conflicts").is_none());
+        assert_eq!(j2["observations"].as_array().map(Vec::len), Some(1));
+        assert_eq!(j2["skipped"].as_array().map(Vec::len), Some(1));
+
+        let p3 = read_audit_resource_payload(
+            &mut store,
+            &format!("pvault://audit/@{handle}/diagnostics?offset=4&limit=2"),
+        )
+        .expect("page 3 via alias");
+        let j3: Value = serde_json::from_str(p3["contents"][0]["text"].as_str().expect("text"))
+            .expect("parse j3");
+        assert_eq!(j3["returned_count"], json!(1));
+        assert_eq!(j3["has_more"], json!(false));
+        assert_eq!(j3["skipped"].as_array().map(Vec::len), Some(1));
+
+        // ?kind=observation filter
+        let obs = read_audit_resource_payload(
+            &mut store,
+            &format!("pvault://audit/@{handle}/findings?kind=observation"),
+        )
+        .expect("kind filter");
+        let jobs: Value = serde_json::from_str(obs["contents"][0]["text"].as_str().expect("text"))
+            .expect("parse jobs");
+        assert_eq!(jobs["total_count"], json!(1));
+        assert_eq!(jobs["observations"].as_array().map(Vec::len), Some(1));
+        assert!(jobs.get("conflicts").is_none() && jobs.get("skipped").is_none());
+
+        // ?chain_id=2 filter excludes chain 1 items while retaining chain-2 conflict + complex skipped
+        let c2 = read_audit_resource_payload(
+            &mut store,
+            &format!("pvault://audit/@{handle}/findings?chain_id=2"),
+        )
+        .expect("chain filter");
+        let jc2: Value = serde_json::from_str(c2["contents"][0]["text"].as_str().expect("text"))
+            .expect("parse jc2");
+        assert_eq!(jc2["total_count"], json!(2));
+        assert_eq!(jc2["conflicts"].as_array().map(Vec::len), Some(1));
+        assert_eq!(jc2["skipped"].as_array().map(Vec::len), Some(1));
+
+        // Invalid ?kind= fails closed
+        assert!(
+            read_audit_resource_payload(
+                &mut store,
+                &format!("pvault://audit/@{handle}/findings?kind=warning"),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2396,9 +2554,9 @@ mod tests {
             MAX_MCP_CATALOG_RESOURCE_BYTES,
             serialized.len()
         );
-        let status_and_effect = guide["interpretation_rules"]["status_and_effect"]
+        let coverage_and_effect = guide["interpretation_rules"]["coverage_and_effect"]
             .as_str()
-            .expect("status_and_effect");
+            .expect("coverage_and_effect");
         for effect_class in [
             "destabilizing_3d",
             "evolutionarily_intolerant",
@@ -2409,8 +2567,8 @@ mod tests {
             "beneficial",
         ] {
             assert!(
-                status_and_effect.contains(effect_class),
-                "scientific-accuracy guide must document effect_class '{effect_class}': {status_and_effect}"
+                coverage_and_effect.contains(effect_class),
+                "scientific-accuracy guide must document effect_class '{effect_class}': {coverage_and_effect}"
             );
         }
         let omitted = guide["interpretation_rules"]["intentionally_omitted"]

@@ -190,7 +190,7 @@ fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
 }
 
 #[test]
-fn cmd_audit_formats_info_count_multimer_chain_attribution_and_clean_fitness() {
+fn cmd_audit_formats_observations_multimer_chain_attribution_and_clean_fitness() {
     let (_tmp, vault_path) = write_test_cli_vault();
     let mut multi_args = default_audit_args(vault_path);
     multi_args.cluster_id = Some(0);
@@ -200,11 +200,15 @@ fn cmd_audit_formats_info_count_multimer_chain_attribution_and_clean_fitness() {
     );
     let (multi_cid, multi_rep, multi_val) =
         build_cli_audit_report_and_json(&multi_args, None, None).expect("multimer audit");
-    assert!(multi_val["info_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(multi_val["observation_count"].as_u64().unwrap_or(0) >= 1);
     let rendered = format_audit_construct_text(&multi_args, multi_cid, &multi_rep);
     assert!(
-        rendered.contains("info="),
-        "CLI banner must include info=<N>: {rendered}"
+        rendered.contains("observations="),
+        "CLI banner must include observations=<N>: {rendered}"
+    );
+    assert!(
+        rendered.contains("Evidence Coverage:"),
+        "CLI banner must include Evidence Coverage: {rendered}"
     );
     assert!(
         rendered.contains("[Chain #1: subA]"),
@@ -403,12 +407,9 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
         args.construct_seq = Some(empty_input.to_owned());
         let (_cid, rep, val) =
             build_cli_audit_report_and_json(&args, None, None).expect("SYN-5 structured report");
-        assert_eq!(
-            rep.status,
-            pvault_core::biophysics::ConstructPreFlightStatus::Error
-        );
-        assert_eq!(val["status"].as_str(), Some("error"));
-        assert_eq!(val["issues"][0]["code"].as_str(), Some("EMPTY_SEQUENCE"));
+        assert_eq!(rep.conflict_count, 1);
+        assert!(val.get("status").is_none());
+        assert_eq!(val["conflicts"][0]["code"].as_str(), Some("EMPTY_SEQUENCE"));
         let vlabel = val["vault"].as_str().expect("sanitized vault string");
         assert!(!vlabel.contains('/') && !vlabel.contains('\\') && !vlabel.ends_with(".pvault"));
     }

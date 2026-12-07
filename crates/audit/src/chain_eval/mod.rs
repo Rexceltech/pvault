@@ -68,14 +68,14 @@ pub(super) use self::motifs::{
 #[cfg(test)]
 pub(crate) use self::outcomes::{
     AnchorAuthority, CladeAlignmentStats, DeepCladeEvidence, ReferenceAnchor,
-    ResolvedClusterAnchorSpec, SurfaceCysEvalContext,
+    ResolvedClusterAnchorSpec, Structural3dRegime, SurfaceCysEvalContext,
 };
 pub(crate) use self::outcomes::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, DomainCompleteness,
     FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, OneDDiagnosticsContext,
-    ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment, Structural3dRegime,
-    SurfaceCysEval, SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard,
-    VaultDepthClass, requires_interchain_disulfide_verification,
+    ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment, SurfaceCysEval,
+    SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
+    requires_interchain_disulfide_verification,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 #[cfg(test)]
@@ -105,9 +105,9 @@ use super::structural_model::ChainStructuralModel;
 use super::surface_and_rescue::PrecomputedChainSpineCore;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
-    ConstructCompartmentIntent, ConstructPreFlightStatus, ExtremeCTagPolicy,
-    IsoelectricBufferAuditDto, MembraneNTermTopology, PredictedSpClampPolicy,
-    SignalPeptideOverride, TopologySpanDto, TopologySpanKind, compute_soluble_core_crop,
+    ConstructCompartmentIntent, ExtremeCTagPolicy, IsoelectricBufferAuditDto,
+    MembraneNTermTopology, PredictedSpClampPolicy, SignalPeptideOverride, TopologySpanDto,
+    TopologySpanKind, compute_soluble_core_crop,
 };
 use pvault_core::epistasis::{
     BatchEvalOptions, BatchEvalResult, BatchLeaderboardMeta, BatchParentPolicy,
@@ -294,27 +294,20 @@ pub(crate) struct SingleChainAuditInput<'a> {
 }
 
 /// Builds a consistent short-circuit [`ChainViabilityDto`] for a `TOO_SHORT_PEPTIDE`,
-/// `NUCLEOTIDE_LIKE_SEQUENCE`, or `AMBIGUOUS_RESIDUE_SEQUENCE` chain with `None` for all four
-/// biophysical sub-audits (`cleavage_profile`, `buffer_audit`, `boundary_cap_audit`,
-/// `soluble_core_crop`), eliminating synthetic `active_pi = 7.0` / `IsoelectricCrash` /
-/// `NDegronStabilityTier::Stable` artifacts (`INV-W2A-NUCLEOTIDE-SHORT-CIRCUIT-5`,
+/// `NUCLEOTIDE_LIKE_SEQUENCE`, or `AMBIGUOUS_RESIDUE_SEQUENCE` chain with `None` for all
+/// biophysical sub-audits and `{ none, none, none }` evidence coverage (`INV-W2A-NUCLEOTIDE-SHORT-CIRCUIT-5`,
 /// `INV-W1A-X-GUARD-3LAYER-2`, `P1-9`, `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`).
 pub(crate) fn build_short_circuit_chain_dto(
     idx: usize,
     chain: &ParsedFastaChain,
-    reason: ShortCircuitReason,
+    _reason: ShortCircuitReason,
 ) -> ChainViabilityDto {
-    let status = match reason {
-        ShortCircuitReason::TooShortPeptide => ConstructPreFlightStatus::Warning,
-        ShortCircuitReason::NucleotideLikeSequence
-        | ShortCircuitReason::AmbiguousResidueSequence => ConstructPreFlightStatus::Error,
-    };
     ChainViabilityDto::new_stub(
         u32::try_from(idx + 1).unwrap_or(1),
         None,
         chain.header.clone(),
         chain.residues.len(),
-        status,
+        crate::dto::EvidenceCoverageDto::default(),
     )
 }
 
@@ -677,9 +670,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .clade_profile()
                         .map(|p| p.total_cluster_seqs as usize)
                 });
-        let (homolog_count, neff) = if stage2.anchor.is_unmatched_orphan() {
-            (0, 1.0)
-        } else {
+        let (homolog_count, neff) = if stage2.anchor.clade_outcome().is_aligned_clade() {
             self.compute_chain_homolog_count_and_neff(
                 input.bundle_opt,
                 target_cid,
@@ -687,6 +678,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 primary_clade_total_seqs,
                 input.query.candidate_seqs,
             )
+        } else {
+            // INV-W5B-ALIGNED-CLADE-COVERAGE-8: never read unrelated cluster metadata or column
+            // profiles on `NoCluster`, `EmptyWhereFilter`, `UnrelatedExplicitPin`, or
+            // `UnalignedMismatch`, ensuring `evidence_coverage.homology == None`.
+            (0, 1.0)
         };
         let expressed_slice = input.expressed_chain.as_polypeptide_slice();
         let expressed_cys_count = if stage1.frame.is_bifurcated() {
@@ -2612,6 +2608,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ),
                 },
                 resolved_3d_mask,
+                #[cfg(test)]
                 single_track_fold_authority: None,
                 suite: AuditSuiteRequest::from_flags(
                     query.batch_construct_seqs.is_some(),
@@ -2741,15 +2738,9 @@ fn build_batch_dms_skipped_outcomes(
             // MSA or ProteinMPNN 3D must escalate to `Warning: DMS_WINDOW_UNALIGNED` rather than
             // returning a silent `PASS`, distinguishing missing 3D templates from unavailable MPNN.
             let origin = if primary_chain.is_some_and(|c| c.surface_audit.is_some()) {
-                DmsWindowUnalignedOrigin::OrphanMpnn3dUnavailable {
-                    reason,
-                    remediation,
-                }
+                DmsWindowUnalignedOrigin::OrphanMpnn3dUnavailable { reason }
             } else {
-                DmsWindowUnalignedOrigin::OrphanNoHomologOrTemplate {
-                    reason,
-                    remediation,
-                }
+                DmsWindowUnalignedOrigin::OrphanNoHomologOrTemplate { reason }
             };
             outcomes.push(BatchDmsDiagOutcome::DmsWindowUnaligned {
                 chain_id,

@@ -8,14 +8,15 @@ use super::holo_propagate::{
     has_flavin_prosthetic_cofactor, has_nad_cofactor, has_soft_thiolate_metal_cage,
 };
 use super::motifs::matches_class1_oxidoreductase_cxxxxc_hexapeptide;
-use crate::dto::{
-    ChainSurfaceAuditDto, CladeVerificationState, CleavageMatureProfileDto, CofactorAnnotationDto,
-};
+use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto};
 use crate::linkers_orthologs::ChainVaultAnnotations;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
+#[cfg(test)]
 use pvault_3d::GlobularFoldAuthority;
+use pvault_core::biophysics::ConstructCompartmentIntent;
+#[cfg(test)]
 use pvault_core::biophysics::{
-    BlockedProteaseSiteDto, ConstructCompartmentIntent, DetectedTerminalTagDto, TerminalTagKind,
+    BlockedProteaseSiteDto, CleavageMatureProfileDto, DetectedTerminalTagDto, TerminalTagKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
@@ -36,6 +37,7 @@ pub(crate) struct ChainBayesianEvidence {
 
 /// Closed Stage-3 3D structural regime finalized once after Stage 3.1/3.2 and consumed by Stage-4
 /// positive-precondition `Pass` gating (`INV-AUDIT-STAGE-SSOT-4`).
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Structural3dRegime {
     #[default]
@@ -48,6 +50,7 @@ pub(crate) enum Structural3dRegime {
     },
 }
 
+#[cfg(test)]
 impl Structural3dRegime {
     /// Derives [`Self`] once from Stage-3 surface audit, domain completeness, and fold authority.
     ///
@@ -83,6 +86,7 @@ impl Structural3dRegime {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn is_intact_folded_with_surface(self) -> bool {
@@ -564,13 +568,12 @@ pub(crate) enum CladeEvalOutcome {
     },
     Audited {
         cluster_homologs: usize,
-        aligned_cols: u16,
         neff: f32,
         aligned_pct_id: f32,
         /// Honest expressed/eval-frame 1-based span actually aligned to the clade MSA (`P0-4`).
         aligned_span: Option<ConstructSpan1>,
         /// Uncovered non-tag globular flanks (`>= 45 aa`) that remained unaligned after bounded
-        /// iterative search (`P0-4`), emitted as `Info: UNAUDITED_UNALIGNED_SEGMENT`.
+        /// iterative search (`P0-4`), emitted as `UNAUDITED_UNALIGNED_SEGMENT` observation.
         unaudited_segments: Vec<ConstructSpan1>,
         /// Internal-only Stage 2 conservation guardrail signal powering `STABILITY_FUNCTION_TRADEOFF`.
         tradeoff_signal: TradeoffConservationSignal,
@@ -592,12 +595,6 @@ pub(crate) struct CladeAlignmentStats {
 impl CladeEvalOutcome {
     pub(crate) const MIN_ALIGNED_IDENTITY_PCT: f32 = 15.0;
     pub(crate) const TWILIGHT_ZONE_DEEP_CLADE_ID_PCT: f32 = 40.0;
-    /// Minimum target-core alignment coverage (`>= 60%`) required for qualified deep-clade
-    /// verification (`INV-TRUST-UNVERIFIED-5`).
-    pub(crate) const VERIFICATION_MIN_CORE_COV_PCT: usize = 60;
-    /// Minimum aligned sequence identity (`>= 30.0%`) required for qualified deep-clade
-    /// verification (`INV-TRUST-UNVERIFIED-5`).
-    pub(crate) const VERIFICATION_MIN_ALIGNED_PCT_ID: f32 = 30.0;
 
     #[inline]
     #[must_use]
@@ -701,7 +698,6 @@ impl CladeEvalOutcome {
                 });
                 Self::Audited {
                     cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                    aligned_cols: u16::try_from(stats.aligned_cols).unwrap_or(u16::MAX),
                     neff: safe_neff,
                     aligned_pct_id: stats.aligned_pct_id,
                     aligned_span: None,
@@ -783,28 +779,16 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Computes the Summary-invariant homology verification state (`INV-TRUST-UNVERIFIED-5`).
+    /// Returns `true` strictly for aligned clade outcomes (`Audited` or `ShallowClade`) that
+    /// actually aligned the construct to homologous sequences (`INV-W5B-ALIGNED-CLADE-COVERAGE-8`).
     ///
-    /// Strictly requires `Self::Audited` with `target_core_len > 0`, `>= 60%` target-core
-    /// alignment coverage, and finite `>= 30.0%` aligned identity.
+    /// Returns `false` for `NoCluster`, `EmptyWhereFilter`, `UnalignedMismatch`, and
+    /// `UnrelatedExplicitPin`, ensuring unrelated cluster metadata/profiles are never read into
+    /// `(homolog_count, neff)` or `EvidenceCoverageDto::homology`.
     #[inline]
     #[must_use]
-    pub(crate) fn verification_state(&self, target_core_len: usize) -> CladeVerificationState {
-        match self {
-            Self::Audited {
-                aligned_cols,
-                aligned_pct_id,
-                ..
-            } if target_core_len > 0
-                && usize::from(*aligned_cols).saturating_mul(100)
-                    >= target_core_len.saturating_mul(Self::VERIFICATION_MIN_CORE_COV_PCT)
-                && aligned_pct_id.is_finite()
-                && *aligned_pct_id >= Self::VERIFICATION_MIN_ALIGNED_PCT_ID =>
-            {
-                CladeVerificationState::QualifiedDeepClade
-            }
-            _ => CladeVerificationState::Unverified,
-        }
+    pub(crate) const fn is_aligned_clade(&self) -> bool {
+        matches!(self, Self::Audited { .. } | Self::ShallowClade { .. })
     }
 }
 
@@ -1411,6 +1395,7 @@ pub(crate) const fn classify_disulfide_pair_with_context(
 /// construct chain, strictly filtering out biological [`TerminalTagKind::SignalPeptide`] leaders
 /// and endogenous `"Signal peptidase I"` cleavage so native secretory leaders never classify as
 /// affinity tags.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TagCassetteOutcome {
     /// No engineered affinity/epitope/fusion tags and no synthetic protease cleavage cassette.
@@ -1439,6 +1424,7 @@ pub(crate) enum TagCassetteOutcome {
     },
 }
 
+#[cfg(test)]
 impl TagCassetteOutcome {
     /// Derives [`Self`] deterministically from `profile`, filtering out
     /// [`TerminalTagKind::SignalPeptide`] and endogenous `"Signal peptidase I"` cleavage.

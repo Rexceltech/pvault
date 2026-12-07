@@ -2,9 +2,7 @@
 
 use super::*;
 use proptest::prelude::*;
-use pvault_core::biophysics::{
-    BiophysicsSummaryDto, ConstructCompartmentIntent, ConstructPreFlightStatus, ExpressionHost,
-};
+use pvault_core::biophysics::{BiophysicsSummaryDto, ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::types::{Residue, TopologyMode};
 use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_storage::backend::LocalMmapStorage;
@@ -171,7 +169,8 @@ proptest! {
         );
 
         prop_assert_eq!(usize::from(cp.mature_len), mature_res.len());
-        prop_assert!((cp.mature_mw_da - direct_bio.mw_da).abs() < 1e-2);
+        let mature_mw = cp.mature_mw_da.expect("canonical mature_mw_da");
+        prop_assert!((mature_mw - direct_bio.mw_da).abs() < 1e-2);
         prop_assert!((cp.mature_pi - direct_bio.pi).abs() < 1e-3);
         prop_assert!((cp.mature_charge_ph74 - direct_bio.net_charge_ph74).abs() < 1e-3);
         prop_assert_eq!(
@@ -186,7 +185,7 @@ proptest! {
             .audit_construct(&ConstructAuditQuery::new(&mature_fasta))
             .expect("mature construct audit");
         let cp_mature = rep_mature.chains[0].cleavage_profile.as_ref().expect("cp");
-        prop_assert!((cp.mature_mw_da - cp_mature.mature_mw_da).abs() < 1e-2);
+        prop_assert!((mature_mw - cp_mature.mature_mw_da.expect("mature_mw_da")).abs() < 1e-2);
         prop_assert!((cp.mature_pi - cp_mature.mature_pi).abs() < 1e-3);
         prop_assert!((cp.mature_charge_ph74 - cp_mature.mature_charge_ph74).abs() < 1e-3);
         prop_assert_eq!(cp.mature_a280_molar, cp_mature.mature_a280_molar);
@@ -216,7 +215,7 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("tagged audit succeeds");
-        prop_assert_ne!(rep.status, ConstructPreFlightStatus::Error);
+        prop_assert_eq!(rep.conflict_count, 0);
         let ch = &rep.chains[0];
         let core_span = ch
             .cleavage_profile.as_ref().expect("cp")
@@ -325,26 +324,28 @@ fn check_archetype_report_invariants(
     seq: &str,
     rep: &ConstructAuditReportDto,
 ) -> Result<(), String> {
-    let has_misordered_tag = rep
-        .issues
-        .iter()
-        .any(|i| i.code == AuditIssueCode::MisorderedTagBeforeSignalPeptide);
-    let has_retained_tag_pass = rep.checks.chain_passed.iter().any(|cp| {
-        cp.codes
-            .contains(&AuditPassCode::RetainedAffinityTagDetected)
-    });
-    if has_misordered_tag && has_retained_tag_pass {
-        return Err("RetainedAffinityTagDetected must be suppressed when MisorderedTagBeforeSignalPeptide fires".to_owned());
+    if matches!(arch, ProteinArchetype::TaggedBeforeSp) {
+        let has_sp_conflict = rep.conflicts.iter().any(|c| {
+            matches!(
+                c.code,
+                AuditConflictCode::MisorderedTagBeforeSignalPeptide
+                    | AuditConflictCode::SignalPeptideInCytosolic
+            )
+        });
+        if !has_sp_conflict {
+            return Err(
+                "TaggedBeforeSp must emit MisorderedTagBeforeSignalPeptide or SignalPeptideInCytosolic"
+                    .to_owned(),
+            );
+        }
     }
-
     if matches!(arch, ProteinArchetype::Homopolymer) {
-        let has_vacuous_pass = rep
-            .checks
-            .chain_passed
+        let has_homopolymer = rep
+            .observations
             .iter()
-            .any(|cp| cp.codes.contains(&AuditPassCode::PdbNovelTargetPass));
-        if has_vacuous_pass {
-            return Err("Homopolymer must not emit PdbNovelTargetPass".to_owned());
+            .any(|o| o.code == AuditObservationCode::LowComplexityHomopolymer);
+        if !has_homopolymer {
+            return Err("Homopolymer must emit LowComplexityHomopolymer".to_owned());
         }
     }
 
@@ -712,16 +713,11 @@ fn regression_targeted_secreted_anchor_dna_hint_and_surface_neutrality() {
         .service
         .audit_construct(&ConstructAuditQuery::new(dna_like))
         .expect("dna-like input audits");
-    let nuc_issue = rep_dna
-        .issues
+    let nuc_conflict = rep_dna
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::NucleotideLikeSequence)
+        .find(|c| c.code == AuditConflictCode::NucleotideLikeSequence)
         .expect("NUCLEOTIDE_LIKE_SEQUENCE emitted");
-    let rem = nuc_issue.remediation.as_deref().unwrap_or("");
-    assert!(
-        rem.contains("translate_dna=true"),
-        "expected translate_dna=true hint in remediation: {rem}"
-    );
     for forbidden in [
         "--parent",
         "--cluster-id",
@@ -730,28 +726,21 @@ fn regression_targeted_secreted_anchor_dna_hint_and_surface_neutrality() {
         "audit_construct",
     ] {
         assert!(
-            !rem.contains(forbidden) && !nuc_issue.message.contains(forbidden),
-            "surface-specific token '{forbidden}' leaked into shared diagnostic"
+            !nuc_conflict.message.contains(forbidden),
+            "surface-specific token '{forbidden}' leaked into shared finding"
         );
     }
 
-    // 2. Q*60 homopolymer emits LOW_COMPLEXITY_HOMOPOLYMER with zero vacuous passes
+    // 2. Q*60 homopolymer emits LOW_COMPLEXITY_HOMOPOLYMER observation
     let q60 = "Q".repeat(60);
     let mut q_hom = ConstructAuditQuery::new(&q60);
     q_hom.emit_dna = DnaEmitMode::from_bool(true);
     let rep_hom = f.service.audit_construct(&q_hom).expect("q60 audit");
     assert!(
         rep_hom
-            .issues
+            .observations
             .iter()
-            .any(|i| i.code == AuditIssueCode::LowComplexityHomopolymer)
-    );
-    assert!(
-        !rep_hom
-            .checks
-            .chain_passed
-            .iter()
-            .any(|cp| cp.codes.contains(&AuditPassCode::PdbNovelTargetPass))
+            .any(|o| o.code == AuditObservationCode::LowComplexityHomopolymer)
     );
 }
 
@@ -942,18 +931,18 @@ proptest! {
         q.include_epistasis = true;
         let rep = svc.audit_construct(&q).expect("dirty crystal explicit cluster audit");
         prop_assert!(
-            !rep.issues
+            !rep.observations
                 .iter()
-                .any(|i| i.code == AuditIssueCode::EvolutionaryFitnessDestabilizing),
+                .any(|o| o.code == AuditObservationCode::EvolutionaryFitnessDestabilizing),
             "WT with explicit cluster + mutant .p3d crystal must NEVER emit EVOLUTIONARY_FITNESS_DESTABILIZING: {:?}",
-            rep.issues
+            rep.observations
         );
         prop_assert!(
-            !rep.issues
+            !rep.observations
                 .iter()
-                .any(|i| i.message.contains("Parent-anchored")),
+                .any(|o| o.message.contains("Parent-anchored")),
             "WT without explicit parent must NEVER format as Parent-anchored: {:?}",
-            rep.issues
+            rep.observations
         );
     }
 
@@ -980,40 +969,37 @@ proptest! {
         let rep = f.service.audit_construct(&q).expect("orphan coiled-coil dms audit");
         prop_assert!(rep.dms_window.is_none(), "orphan/unaligned construct must never fabricate dms_window");
         prop_assert!(rep.chains[0].epistasis_gating_mode.is_none());
-        prop_assert_ne!(
-            rep.status,
-            ConstructPreFlightStatus::NoIssuesFound,
-            "explicit dms_span on unscorable orphan/pinned-mismatch must never return NoIssuesFound"
+        prop_assert_eq!(
+            rep.evidence_coverage.homology,
+            HomologyCoverageTier::None,
+            "orphan/unaligned construct must report homology coverage None"
         );
         if explicit_pin {
             prop_assert!(
-                rep.issues
+                rep.observations
                     .iter()
-                    .any(|i| i.code == AuditIssueCode::ClusterHomologyMismatch
-                        && i.severity == AuditIssueSeverity::Warning)
+                    .any(|o| o.code == AuditObservationCode::ClusterHomologyMismatch)
             );
             prop_assert!(
-                !rep.issues
+                !rep.observations
                     .iter()
-                    .any(|i| i.code == AuditIssueCode::OrphanUnverifiedNovelFold)
+                    .any(|o| o.code == AuditObservationCode::OrphanUnverifiedNovelFold)
             );
             prop_assert!(
-                rep.checks
-                    .skipped
+                rep.skipped
                     .iter()
                     .any(|s| s.code == AuditSkippedCode::DmsSkipped)
             );
         } else {
             prop_assert!(
-                rep.issues
+                rep.observations
                     .iter()
-                    .any(|i| i.code == AuditIssueCode::OrphanUnverifiedNovelFold)
+                    .any(|o| o.code == AuditObservationCode::OrphanUnverifiedNovelFold)
             );
             prop_assert!(
-                rep.issues
+                rep.observations
                     .iter()
-                    .any(|i| i.code == AuditIssueCode::DmsWindowUnaligned
-                        && i.severity == AuditIssueSeverity::Warning)
+                    .any(|o| o.code == AuditObservationCode::DmsWindowUnaligned)
             );
         }
     }
@@ -1170,20 +1156,19 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&format!(">syn_rep\n{seq}")))
             .expect("audit periodic repeat");
-        prop_assert_ne!(
-            rep.status,
-            ConstructPreFlightStatus::NoIssuesFound,
-            "domainless periodic repeat '{}'x{} must not return NoIssuesFound",
+        prop_assert_eq!(
+            rep.evidence_coverage.structure_3d,
+            Structure3dCoverageTier::None,
+            "domainless periodic repeat '{}'x{} must have structure_3d == None",
             unit,
             min_reps
         );
         prop_assert!(
-            rep.issues.iter().any(|i| {
-                i.code == AuditIssueCode::LowComplexityHomopolymer
-                    && i.severity == AuditIssueSeverity::Warning
-            }),
-            "expected Warning LOW_COMPLEXITY_HOMOPOLYMER for '{unit}'x{min_reps}, got {:?}",
-            rep.issues
+            rep.observations
+                .iter()
+                .any(|o| o.code == AuditObservationCode::LowComplexityHomopolymer),
+            "expected observation LOW_COMPLEXITY_HOMOPOLYMER for '{unit}'x{min_reps}, got {:?}",
+            rep.observations
         );
 
         // Non-periodic globular control must NEVER false-positive LOW_COMPLEXITY_HOMOPOLYMER
@@ -1193,9 +1178,9 @@ proptest! {
             .expect("globular control");
         prop_assert!(
             !glob_rep
-                .issues
+                .observations
                 .iter()
-                .any(|i| i.code == AuditIssueCode::LowComplexityHomopolymer),
+                .any(|o| o.code == AuditObservationCode::LowComplexityHomopolymer),
             "globular control must never emit LOW_COMPLEXITY_HOMOPOLYMER"
         );
     }

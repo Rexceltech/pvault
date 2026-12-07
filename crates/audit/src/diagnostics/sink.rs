@@ -5,29 +5,18 @@
 //! substring-rewrite wire diagnostics: [`CheckEmission`]'s inner enum is `pub(in crate::diagnostics)`
 //! and every `emit*` method on [`DiagnosticSink`] is `pub(in crate::diagnostics)`.
 
-use super::codes::{AuditPassCode, AuditSkippedCode};
-use crate::dto::{
-    AuditChecksSummaryDto, AuditIssueDto, AuditIssueSeverity, ChainPassedChecksDto, SkippedCheckDto,
+use super::codes::{AuditObservationCode, AuditSkippedCode};
+use crate::dto::{AuditConflictDto, AuditObservationDto, SkippedCheckDto};
+use crate::fasta_input::{
+    sort_and_dedup_skipped_slice, sort_conflicts_slice, sort_observations_slice,
 };
-use crate::fasta_input::sort_issues_slice;
-use pvault_core::biophysics::ConstructPreFlightStatus;
-use std::collections::BTreeMap;
-
-/// Zero-allocation 8-byte internal Stage-4 passing check emission (`INV-AUDIT-STAGE-SSOT-4`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ChainPassEmission {
-    pub(crate) chain_id: Option<u32>,
-    pub(crate) code: AuditPassCode,
-}
-
-const _: () = assert!(core::mem::size_of::<ChainPassEmission>() <= 12);
 
 /// Private inner variant enum ensuring zero production construction outside `crate::diagnostics`
-/// (`INV-AUDIT-WRITEONLY-SINK-1`).
+/// (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-W5B-EPISTEMIC-DISJOINT-1`).
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::diagnostics) enum CheckEmissionInner {
-    Issue(AuditIssueDto),
-    Pass(ChainPassEmission),
+    Conflict(AuditConflictDto),
+    Observation(AuditObservationDto),
     Skipped(SkippedCheckDto),
 }
 
@@ -36,24 +25,6 @@ pub(in crate::diagnostics) enum CheckEmissionInner {
 pub(crate) struct CheckEmission(pub(in crate::diagnostics) CheckEmissionInner);
 
 impl CheckEmission {
-    #[inline]
-    #[must_use]
-    pub(in crate::diagnostics) const fn pass_chain(chain_id: u32, code: AuditPassCode) -> Self {
-        Self(CheckEmissionInner::Pass(ChainPassEmission {
-            chain_id: Some(chain_id),
-            code,
-        }))
-    }
-
-    #[inline]
-    #[must_use]
-    pub(in crate::diagnostics) const fn pass_complex(code: AuditPassCode) -> Self {
-        Self(CheckEmissionInner::Pass(ChainPassEmission {
-            chain_id: None,
-            code,
-        }))
-    }
-
     #[inline]
     #[must_use]
     pub(in crate::diagnostics) fn skipped_chain(
@@ -77,11 +48,36 @@ impl CheckEmission {
         )))
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_conflict(&self) -> Option<&AuditConflictDto> {
+        match &self.0 {
+            CheckEmissionInner::Conflict(conflict) => Some(conflict),
+            CheckEmissionInner::Observation(_) | CheckEmissionInner::Skipped(_) => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_observation(&self) -> Option<&AuditObservationDto> {
+        match &self.0 {
+            CheckEmissionInner::Observation(obs) => Some(obs),
+            CheckEmissionInner::Conflict(_) | CheckEmissionInner::Skipped(_) => None,
+        }
+    }
+
     #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn test_pass_chain(chain_id: u32, code: AuditPassCode) -> Self {
-        Self::pass_chain(chain_id, code)
+    pub(crate) const fn from_conflict(conflict: AuditConflictDto) -> Self {
+        Self(CheckEmissionInner::Conflict(conflict))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_observation(obs: AuditObservationDto) -> Self {
+        Self(CheckEmissionInner::Observation(obs))
     }
 
     #[cfg(test)]
@@ -95,29 +91,6 @@ impl CheckEmission {
         Self::skipped_chain(chain_id, code, reason)
     }
 
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_issue(&self) -> Option<&AuditIssueDto> {
-        match &self.0 {
-            CheckEmissionInner::Issue(issue) => Some(issue),
-            CheckEmissionInner::Pass(_) | CheckEmissionInner::Skipped(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_issue(issue: AuditIssueDto) -> Self {
-        Self(CheckEmissionInner::Issue(issue))
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn test_pass_complex(code: AuditPassCode) -> Self {
-        Self::pass_complex(code)
-    }
-
     #[cfg(test)]
     #[inline]
     #[must_use]
@@ -128,61 +101,21 @@ impl CheckEmission {
     #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn as_pass(&self) -> Option<ChainPassEmission> {
-        match &self.0 {
-            CheckEmissionInner::Pass(pass) => Some(*pass),
-            CheckEmissionInner::Issue(_) | CheckEmissionInner::Skipped(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
     pub(crate) const fn as_skipped(&self) -> Option<&SkippedCheckDto> {
         match &self.0 {
             CheckEmissionInner::Skipped(skip) => Some(skip),
-            CheckEmissionInner::Issue(_) | CheckEmissionInner::Pass(_) => None,
+            CheckEmissionInner::Conflict(_) | CheckEmissionInner::Observation(_) => None,
         }
     }
 }
 
-#[inline]
-const fn merge_preflight_status(
-    cur: ConstructPreFlightStatus,
-    next: ConstructPreFlightStatus,
-) -> ConstructPreFlightStatus {
-    if (cur as u8) >= (next as u8) {
-        cur
-    } else {
-        next
-    }
-}
-
-#[inline]
-const fn severity_to_preflight_status(sev: AuditIssueSeverity) -> ConstructPreFlightStatus {
-    match sev {
-        AuditIssueSeverity::Error => ConstructPreFlightStatus::Error,
-        AuditIssueSeverity::Warning => ConstructPreFlightStatus::Warning,
-        AuditIssueSeverity::Info => ConstructPreFlightStatus::NoIssuesFound,
-    }
-}
-
-/// Strictly write-only Stage-4 diagnostic collector with $O(1)$ monotonic pre-flight status
-/// tracking (`INV-AUDIT-WRITEONLY-SINK-1`).
+/// Strictly write-only Stage-4 diagnostic collector (`INV-AUDIT-WRITEONLY-SINK-1`).
 ///
 /// Exposes zero `iter_mut`, `retain`, `as_mut_slice`, or index mutation methods; consumed once at
 /// Stage-5 wire projection via [`Self::into_emissions`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DiagnosticSink {
     emissions: Vec<CheckEmission>,
-    preflight_status: ConstructPreFlightStatus,
-}
-
-impl Default for DiagnosticSink {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl DiagnosticSink {
@@ -191,7 +124,6 @@ impl DiagnosticSink {
     pub(crate) const fn new() -> Self {
         Self {
             emissions: Vec::new(),
-            preflight_status: ConstructPreFlightStatus::NoIssuesFound,
         }
     }
 
@@ -202,26 +134,10 @@ impl DiagnosticSink {
         self.emissions.is_empty()
     }
 
-    #[inline]
-    fn record_issue_metadata(&mut self, issue: &AuditIssueDto) {
-        self.preflight_status = merge_preflight_status(
-            self.preflight_status,
-            severity_to_preflight_status(issue.severity),
-        );
-    }
-
     #[cfg(test)]
     #[inline]
     pub(crate) fn push_test_emission(&mut self, emission: CheckEmission) {
-        self.emit(emission);
-    }
-
-    /// Returns the monotonic worst-case preflight status across all issues emitted into this sink
-    /// in $O(1)$ time without scanning emissions (`INV-AUDIT-WRITEONLY-SINK-1`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn preflight_status(&self) -> ConstructPreFlightStatus {
-        self.preflight_status
+        self.emissions.push(emission);
     }
 
     #[cfg(test)]
@@ -231,57 +147,52 @@ impl DiagnosticSink {
         self.emissions.len()
     }
 
-    /// Consuming merge of another write-only [`DiagnosticSink`] preserving monotonic status.
+    /// Consuming merge of another write-only [`DiagnosticSink`].
     pub(crate) fn extend_from_sink(&mut self, other: Self) {
-        self.preflight_status =
-            merge_preflight_status(self.preflight_status, other.preflight_status);
         self.emissions.extend(other.emissions);
     }
 
-    /// Consumes the sink once at Stage-5 wire projection / post-crop deduplication.
+    /// Consumes the sink once at Stage-5 wire projection.
     #[inline]
     #[must_use]
     pub(crate) fn into_emissions(self) -> Vec<CheckEmission> {
         self.emissions
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(in crate::diagnostics) fn emit(&mut self, emission: CheckEmission) {
-        if let CheckEmissionInner::Issue(ref issue) = emission.0 {
-            self.record_issue_metadata(issue);
-        }
-        self.emissions.push(emission);
-    }
-
-    #[inline]
-    pub(in crate::diagnostics) fn emit_issue(&mut self, issue: AuditIssueDto) {
+    pub(in crate::diagnostics) fn emit_conflict(&mut self, conflict: AuditConflictDto) {
         let is_duplicate = self.emissions.iter().any(|existing| {
-            existing.as_issue().is_some_and(|prev| {
-                prev.chain_id == issue.chain_id
-                    && prev.code == issue.code
-                    && prev.span == issue.span
-                    && (issue.code == super::codes::AuditIssueCode::UnauditedUnalignedSegment
-                        || (issue.span.is_some() && prev.message == issue.message))
+            existing.as_conflict().is_some_and(|prev| {
+                prev.chain_id == conflict.chain_id
+                    && prev.code == conflict.code
+                    && prev.spans == conflict.spans
+                    && !conflict.spans.is_empty()
+                    && prev.message == conflict.message
             })
         });
         if is_duplicate {
             return;
         }
-        self.record_issue_metadata(&issue);
         self.emissions
-            .push(CheckEmission(CheckEmissionInner::Issue(issue)));
+            .push(CheckEmission(CheckEmissionInner::Conflict(conflict)));
     }
 
     #[inline]
-    pub(in crate::diagnostics) fn emit_pass_chain(&mut self, chain_id: u32, code: AuditPassCode) {
+    pub(in crate::diagnostics) fn emit_observation(&mut self, obs: AuditObservationDto) {
+        let is_duplicate = self.emissions.iter().any(|existing| {
+            existing.as_observation().is_some_and(|prev| {
+                prev.chain_id == obs.chain_id
+                    && prev.code == obs.code
+                    && prev.spans == obs.spans
+                    && (obs.code == AuditObservationCode::UnauditedUnalignedSegment
+                        || (!obs.spans.is_empty() && prev.message == obs.message))
+            })
+        });
+        if is_duplicate {
+            return;
+        }
         self.emissions
-            .push(CheckEmission::pass_chain(chain_id, code));
-    }
-
-    #[inline]
-    pub(in crate::diagnostics) fn emit_pass_complex(&mut self, code: AuditPassCode) {
-        self.emissions.push(CheckEmission::pass_complex(code));
+            .push(CheckEmission(CheckEmissionInner::Observation(obs)));
     }
 
     #[inline]
@@ -320,36 +231,29 @@ impl DiagnosticSink {
 }
 
 /// Partitions finalized Stage-4 [`CheckEmission`] records into sorted, deduplicated wire
-/// `(issues, AuditChecksSummaryDto)` (`INV-AUDIT-STAGE-SSOT-4`).
+/// `(conflicts, observations, skipped)` (`INV-AUDIT-STAGE-SSOT-4`, `INV-W5B-COUNT-CONSERVATION-3`).
 #[must_use]
 pub(crate) fn partition_check_emissions(
     emissions: Vec<CheckEmission>,
-) -> (Vec<AuditIssueDto>, AuditChecksSummaryDto) {
-    let mut issues = Vec::new();
-    let mut complex_passed: Vec<AuditPassCode> = Vec::new();
-    let mut chain_passed_map: BTreeMap<u32, Vec<AuditPassCode>> = BTreeMap::new();
-    let mut skipped: Vec<SkippedCheckDto> = Vec::new();
+) -> (
+    Vec<AuditConflictDto>,
+    Vec<AuditObservationDto>,
+    Vec<SkippedCheckDto>,
+) {
+    let mut conflicts = Vec::new();
+    let mut observations = Vec::new();
+    let mut skipped = Vec::new();
 
     for emission in emissions {
         match emission.0 {
-            CheckEmissionInner::Issue(issue) => issues.push(issue),
-            CheckEmissionInner::Pass(pass) => match pass.chain_id {
-                Some(cid) => chain_passed_map.entry(cid).or_default().push(pass.code),
-                None => complex_passed.push(pass.code),
-            },
+            CheckEmissionInner::Conflict(conflict) => conflicts.push(conflict),
+            CheckEmissionInner::Observation(obs) => observations.push(obs),
             CheckEmissionInner::Skipped(skip) => skipped.push(skip),
         }
     }
 
-    sort_issues_slice(&mut issues);
-    let mut checks = AuditChecksSummaryDto {
-        passed: complex_passed,
-        chain_passed: chain_passed_map
-            .into_iter()
-            .map(|(chain_id, codes)| ChainPassedChecksDto { chain_id, codes })
-            .collect(),
-        skipped,
-    };
-    checks.sort_and_dedup();
-    (issues, checks)
+    sort_conflicts_slice(&mut conflicts);
+    sort_observations_slice(&mut observations);
+    sort_and_dedup_skipped_slice(&mut skipped);
+    (conflicts, observations, skipped)
 }

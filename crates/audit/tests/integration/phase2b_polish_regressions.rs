@@ -21,7 +21,7 @@ use crate::common::{
     place_atom_with_cb, synthesize_globular_backbone,
 };
 use pvault_audit::{
-    AuditIssueCode, AuditIssueSeverity, AuditPassCode, AuditSkippedCode, CofactorProvenance,
+    AuditConflictCode, AuditObservationCode, AuditSkippedCode, CofactorProvenance,
     ConstructAuditQuery, VaultAuditExt,
 };
 use pvault_core::biophysics::{AaComposition, ConstructCompartmentIntent, ExpressionHost};
@@ -114,8 +114,8 @@ fn item1a_membrane_13cys_3d_2_disulfides_zero_mw_a280_contradiction() {
     let mat_ox = em.mature_oxidized.as_ref().expect("mature_oxidized");
 
     assert!(
-        (f64::from(cp.mature_mw_da) - mat_ox.average_da).abs() <= 0.01,
-        "Membrane mature_mw_da ({}) must match exact_mass.mature_oxidized ({}) within 0.01 Da",
+        (f64::from(cp.mature_mw_da.expect("mature_mw_da")) - mat_ox.average_da).abs() <= 0.01,
+        "Membrane mature_mw_da ({:?}) must match exact_mass.mature_oxidized ({}) within 0.01 Da",
         cp.mature_mw_da,
         mat_ox.average_da
     );
@@ -126,7 +126,8 @@ fn item1a_membrane_13cys_3d_2_disulfides_zero_mw_a280_contradiction() {
         "Membrane mature_a280_molar must reflect exactly 2 verified 3D disulfides (not floor(13/2)=6)"
     );
     assert!(
-        (f64::from(cp.expressed_mw_da) - em.expressed.average_da).abs() <= 0.01,
+        (f64::from(cp.expressed_mw_da.expect("expressed_mw_da")) - em.expressed.average_da).abs()
+            <= 0.01,
         "INV-CORE-EXPRESSED-REDUCED-6: expressed_mw_da must stay reduced"
     );
 }
@@ -390,7 +391,7 @@ fn item2_low_res_cryoem_sibling_zn_consensus_promotes_holo_and_protects_cys() {
     let chain = &rep.chains[0];
     let sa = chain.surface_audit.as_ref().expect("surface_audit");
     assert_eq!(sa.template_accession.as_deref(), Some("6XRE_M"));
-    assert!(rep.checks.skipped_has(AuditSkippedCode::Surface3dSkipped));
+    assert!(rep.has_skipped_code(AuditSkippedCode::Surface3dSkipped));
     let zn_cof = chain
         .cofactors
         .iter()
@@ -399,9 +400,9 @@ fn item2_low_res_cryoem_sibling_zn_consensus_promotes_holo_and_protects_cys() {
     assert!(zn_cof.verified_3d, "Sibling-rescued ZN must be verified_3d");
     assert_eq!(zn_cof.provenance, CofactorProvenance::PdbHolo);
     let hint_msg = rep
-        .issues
+        .observations
         .iter()
-        .find(|i| i.code == AuditIssueCode::CofactorSupplementationHint)
+        .find(|i| i.code == AuditObservationCode::CofactorSupplementationHint)
         .map_or("", |i| i.message.as_str());
     assert!(
         hint_msg.contains("3/3 PDB"),
@@ -545,14 +546,14 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
     let rep_sp = svc_sp.audit_construct(&q_sp).expect("native sp audit");
     assert!(
         !rep_sp
-            .issues
+            .conflicts
             .iter()
-            .any(|i| i.code == AuditIssueCode::HostExpressionIncompatibility),
+            .any(|i| i.code == AuditConflictCode::HostExpressionIncompatibility),
         "Native non-canonical SP must NOT trigger HOST_EXPRESSION_INCOMPATIBILITY"
     );
 
-    // Item 10: Single-chain near-pH-7.4 pI emits Info `ISOELECTRIC_CRASH_PH74`, and 3-subunit
-    // heteromer spanning pIs ~6.45, ~7.40, ~8.25 (covering all of [6.00, 8.50]) emits Warning
+    // Item 10: Single-chain near-pH-7.4 pI emits `ISOELECTRIC_CRASH_PH74`, and 3-subunit
+    // heteromer spanning pIs ~6.45, ~7.40, ~8.25 (covering all of [6.00, 8.50]) emits
     // `COMPLEX_BUFFER_PH_CONFLICT`. Use interspersed `H` residues to avoid poly-His tag/SEG hits.
     let pi_low = format!("M{}{}", "AAALLLVVVGGG".repeat(5), "EEEDDDHKKKRRR");
     let pi_mid = format!("M{}{}", "AALHVGAALHVG".repeat(10), "EEEDDDKKKRRR");
@@ -570,21 +571,20 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
         "Test sequence pi_mid must fall in [6.90, 7.90], got {mid_pi}"
     );
     let crash_issues: Vec<_> = rep_mid
-        .issues
+        .observations
         .iter()
-        .filter(|i| i.code == AuditIssueCode::IsoelectricCrashPh74)
+        .filter(|i| i.code == AuditObservationCode::IsoelectricCrashPh74)
         .collect();
     assert_eq!(crash_issues.len(), 1);
-    assert_eq!(crash_issues[0].severity, AuditIssueSeverity::Info);
 
     let fasta_3 = format!(">sub1\n{pi_low}\n>sub2\n{pi_mid}\n>sub3\n{pi_high}\n");
     let rep_3 = svc_sp
         .audit_construct(&ConstructAuditQuery::new(&fasta_3))
         .expect("3-chain conflict audit");
     let conflict_issues: Vec<_> = rep_3
-        .issues
+        .observations
         .iter()
-        .filter(|i| i.code == AuditIssueCode::ComplexBufferPhConflict)
+        .filter(|i| i.code == AuditObservationCode::ComplexBufferPhConflict)
         .collect();
     assert_eq!(
         conflict_issues.len(),
@@ -596,7 +596,6 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
             .map(|c| c.buffer_audit.as_ref().map(|b| b.active_pi))
             .collect::<Vec<_>>()
     );
-    assert_eq!(conflict_issues[0].severity, AuditIssueSeverity::Warning);
 
     // Homomer MUST NOT emit COMPLEX_BUFFER_PH_CONFLICT
     let fasta_homo = format!(">h1\n{pi_mid}\n>h2\n{pi_mid}\n");
@@ -605,9 +604,9 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
         .expect("homomer audit");
     assert!(
         !rep_homo
-            .issues
+            .observations
             .iter()
-            .any(|i| i.code == AuditIssueCode::ComplexBufferPhConflict),
+            .any(|i| i.code == AuditObservationCode::ComplexBufferPhConflict),
         "Homomer must NOT emit COMPLEX_BUFFER_PH_CONFLICT"
     );
 }
@@ -643,16 +642,15 @@ fn items9_and_11_exposed_free_cys_and_long_unmodeled_3d_info_gates() {
         .expect("tail 3d audit");
     assert_coherent("item11_long_unmodeled_3d", &rep_tail);
     let long_unmod: Vec<_> = rep_tail
-        .issues
+        .observations
         .iter()
-        .filter(|i| i.code == AuditIssueCode::LongUnmodeledOrDisordered3d)
+        .filter(|i| i.code == AuditObservationCode::LongUnmodeledOrDisordered3d)
         .collect();
     assert_eq!(
         long_unmod.len(),
         1,
-        "60-aa unmodeled 3D tail must emit Info LONG_UNMODELED_OR_DISORDERED_3D"
+        "60-aa unmodeled 3D tail must emit LONG_UNMODELED_OR_DISORDERED_3D"
     );
-    assert_eq!(long_unmod[0].severity, AuditIssueSeverity::Info);
 
     // 1D-only (no 3D vault) must emit ZERO LONG_UNMODELED_OR_DISORDERED_3D.
     let rep_tail_1d = svc_sp
@@ -660,13 +658,13 @@ fn items9_and_11_exposed_free_cys_and_long_unmodeled_3d_info_gates() {
         .expect("tail 1d audit");
     assert!(
         !rep_tail_1d
-            .issues
+            .observations
             .iter()
-            .any(|i| i.code == AuditIssueCode::LongUnmodeledOrDisordered3d),
+            .any(|i| i.code == AuditObservationCode::LongUnmodeledOrDisordered3d),
         "1D-only chain (surface_audit = None) must NOT emit LONG_UNMODELED_OR_DISORDERED_3D"
     );
 
-    // Item 9: Exposed free Cys emits Info across all 3 intents and preserves SURFACE_3D_AND_CYS_PASS.
+    // Item 9: Exposed free Cys emits observation across all 3 intents without Surface3dSkipped.
     let mut cys_seq_chars: Vec<char> = CAH2_CARGO_120.chars().collect();
     cys_seq_chars[30] = 'C';
     cys_seq_chars[90] = 'C';
@@ -693,22 +691,18 @@ fn items9_and_11_exposed_free_cys_and_long_unmodeled_3d_info_gates() {
         q.intent = intent;
         let rep = svc_cys.audit_construct(&q).expect("cys 3d audit");
         let cys_issues: Vec<_> = rep
-            .issues
+            .observations
             .iter()
-            .filter(|i| i.code == AuditIssueCode::ExposedFreeCysteine3d)
+            .filter(|i| i.code == AuditObservationCode::ExposedFreeCysteine3d)
             .collect();
         assert_eq!(
             cys_issues.len(),
             1,
             "EXPOSED_FREE_CYSTEINE_3D on {intent:?}"
         );
-        assert_eq!(cys_issues[0].severity, AuditIssueSeverity::Info);
         assert!(
-            rep.checks
-                .chain_passed
-                .iter()
-                .any(|cp| cp.codes.contains(&AuditPassCode::Surface3dAndCysPass)),
-            "EXPOSED_FREE_CYSTEINE_3D Info must NOT suppress SURFACE_3D_AND_CYS_PASS on {intent:?}"
+            !rep.has_skipped_code(AuditSkippedCode::Surface3dSkipped),
+            "EXPOSED_FREE_CYSTEINE_3D must not trigger SURFACE_3D_SKIPPED on {intent:?}"
         );
     }
 }

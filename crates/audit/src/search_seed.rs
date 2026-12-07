@@ -1166,7 +1166,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 );
             }
             return Ok(EmptyChainSeedOutcome::EarlyEmptyReport(Box::new(
-                finalize_empty_audit_report(query.policy(), std::mem::take(&mut parsed.issues)),
+                finalize_empty_audit_report(
+                    query.policy(),
+                    std::mem::take(&mut parsed.conflicts),
+                    std::mem::take(&mut parsed.observations),
+                ),
             )));
         }
 
@@ -1238,7 +1242,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             );
         }
         Ok(EmptyChainSeedOutcome::EarlyEmptyReport(Box::new(
-            finalize_empty_audit_report(query.policy(), std::mem::take(&mut parsed.issues)),
+            finalize_empty_audit_report(
+                query.policy(),
+                std::mem::take(&mut parsed.conflicts),
+                std::mem::take(&mut parsed.observations),
+            ),
         )))
     }
 

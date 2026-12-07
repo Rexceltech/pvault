@@ -13,13 +13,13 @@ use crate::ChainEvaluatedSummary;
 use crate::diagnostics::{
     AuditedSlice, DiagnosticSink, Mpnn3dAuditSkipState, emit_slice_diagnostics,
 };
-use crate::dto::ChainViabilityDto;
+use crate::dto::{ChainViabilityDto, EvidenceCoverageDto};
 use crate::structural_model::ChainStructuralModel;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
-    ConstructCompartmentIntent, ConstructPreFlightStatus, DetectedTerminalTagDto,
-    ExtremeCTagPolicy, FusionTagTerminus, IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN,
-    MembraneNTermTopology, ResolvedCleavageBounds, TagTerminus, TopologySpanDto, TopologySpanKind,
+    ConstructCompartmentIntent, DetectedTerminalTagDto, ExtremeCTagPolicy, FusionTagTerminus,
+    IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology, ResolvedCleavageBounds,
+    TagTerminus, TopologySpanDto, TopologySpanKind,
     evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
     find_longest_poly_gln_tract, materialize_cleavage_profile_from_bounds,
     resolve_cleavage_bounds_with_options,
@@ -321,15 +321,15 @@ fn build_initial_chain_viability_dto(
         .stage3
         .structural_model
         .compute_unmodeled_3d_spans(chain.residues.len(), cargo_span_opt);
-    let target_core_len =
-        cargo_span_opt.map_or(chain.residues.len(), |sp| usize::from(sp.len_u16()));
-    let clade_verification = parts
-        .stage2
-        .anchor
-        .clade_outcome()
-        .verification_state(target_core_len);
-    let expressed_charge_ph74 = parts.cleavage_profile.expressed_charge_ph74;
     let wire_cleavage = std::mem::take(&mut parts.cleavage_profile);
+    let domains = std::mem::take(&mut parts.domains);
+    let surface_audit = parts.stage3.structural_model.surface_audit.take();
+    let evidence_coverage = EvidenceCoverageDto::from_chain_parts(
+        parts.homolog_count,
+        Some(parts.neff),
+        !domains.is_empty(),
+        surface_audit.as_ref().and_then(|s| s.template_coverage_pct),
+    );
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -349,23 +349,21 @@ fn build_initial_chain_viability_dto(
         gravy: Some(bio.gravy),
         cys_count: bio.cys_count,
         aliphatic_index: Some(bio.aliphatic_index),
-        net_charge_ph74: Some(expressed_charge_ph74),
         primary_template: None,
-        status: ConstructPreFlightStatus::Unverified,
+        evidence_coverage,
         liability_motifs: liability_motif_strings,
         compartment_hints: std::mem::take(&mut parts.annotations.compartment_hints),
         cofactors: std::mem::take(&mut parts.cofactors),
         cleavage_profile: Some(wire_cleavage),
         exact_mass,
         buffer_audit: Some(std::mem::take(&mut parts.buffer_audit)),
-        domains: std::mem::take(&mut parts.domains),
+        domains,
         unmodeled_3d_spans,
         nglyc_sequon_spans,
         construct_fitness: parts.stage2.fitness_outcome.scored().cloned(),
-        surface_audit: parts.stage3.structural_model.surface_audit.take(),
+        surface_audit,
         epistasis_gating_mode: parts.epistasis_gating_mode,
         epistasis: parts.epistasis.take(),
-        clade_verification,
     }
 }
 
@@ -658,7 +656,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
     let summary =
         build_chain_evaluated_summary(&parts, raw_mature_view.map(MatureCargoView::residues));
-    let mut dto =
+    let dto =
         build_initial_chain_viability_dto(&mut parts, liability_motif_strings, nglyc_sequon_spans);
     let unmodeled_secreted_cys_guard =
         compute_unmodeled_secreted_cys_guard(&parts, &dto, expressed_poly.residues());
@@ -692,11 +690,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
         raw_post_sp_cys_count,
         raw_membrane_n_term_topology,
     );
-    let primary_tm_span = parts
+    let tm_spans: Vec<ConstructSpan1> = parts
         .topology_spans
         .iter()
-        .find(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|ts| ts.span);
+        .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|ts| ts.span)
+        .collect();
     let sink = emit_slice_for_parts(
         &parts,
         &SliceEmissionSpec {
@@ -705,7 +704,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             mature_view: raw_mature_view,
             post_sp_cys_count: raw_post_sp_cys_count,
             sp_cys_adjustment: &sp_cys_adjustment,
-            primary_tm_span,
+            tm_spans: &tm_spans,
             liability_motifs: &parts.liability_motifs,
             selenocysteine_positions: &raw_sec,
             pyrrolysine_positions: &raw_pyl,
@@ -715,7 +714,6 @@ pub(super) fn assemble_and_finalize_chain_viability(
             surface_cys_eval: &surface_cys_eval,
         },
     );
-    dto.status = sink.preflight_status();
     (dto, summary, sink)
 }
 
@@ -868,7 +866,7 @@ struct SliceEmissionSpec<'a> {
     mature_view: Option<MatureCargoView<'a>>,
     post_sp_cys_count: u16,
     sp_cys_adjustment: &'a SpCleavedCysAdjustment,
-    primary_tm_span: Option<ConstructSpan1>,
+    tm_spans: &'a [ConstructSpan1],
     liability_motifs: &'a [StructuredLiabilityMotif],
     selenocysteine_positions: &'a [ConstructPos1],
     pyrrolysine_positions: &'a [ConstructPos1],
@@ -925,7 +923,7 @@ fn emit_slice_for_parts(
         biology: spec.biology,
         one_d_ctx,
         post_sp_cys_count: spec.post_sp_cys_count,
-        primary_tm_span: spec.primary_tm_span,
+        tm_spans: spec.tm_spans,
         liability_motifs: spec.liability_motifs,
         selenocysteine_positions: spec.selenocysteine_positions,
         pyrrolysine_positions: spec.pyrrolysine_positions,
@@ -938,7 +936,6 @@ fn emit_slice_for_parts(
         clade_outcome: spec.clade_outcome,
         fitness_outcome: spec.fitness_outcome,
         surface_cys_eval: spec.surface_cys_eval,
-        structural_regime: parts.stage3.structural_model.structural_regime,
         mpnn_3d_skip,
         primary_3d_atom_len,
     })

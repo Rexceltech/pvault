@@ -2640,7 +2640,7 @@ pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> Constru
         .then_some(spec.site_annotation.site)
         .flatten();
     ConstructBatchRankEntry {
-        rank: 0,
+        rank: None,
         construct_idx: spec.construct_idx,
         construct_label: spec.construct_label,
         status: spec.status,
@@ -2738,7 +2738,7 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
         primary_edit: resolved_primary_edit,
     };
     ConstructBatchRankEntry {
-        rank: 0,
+        rank: None,
         construct_idx: spec.construct_idx,
         construct_label: spec.construct_label,
         status: BatchVariantStatus::Scored,
@@ -3129,13 +3129,11 @@ fn build_ranked_batch_entries(
     }
 }
 
-/// Strictly monotonic leaderboard comparator (`INV-3`): partitions by `status.sort_rank()`, then
-/// orders all `Scored` entries strictly monotonically by `composite_score DESC` with deterministic
-/// tie-breaking and zero hidden sort-key inversions.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Batch size <= MAX_CONSTRUCT_BATCH_SIZE (128) fits in u16"
-)]
+/// Strictly monotonic leaderboard comparator (`INV-3`, `INV-W5B-RANK-SCORED-ONLY-4`): partitions
+/// by `status.sort_rank()`, orders all `Scored` entries strictly monotonically by
+/// `composite_score DESC` with deterministic tie-breaking, and assigns sequential `Some(1..=K)`
+/// ranks strictly to `BatchVariantStatus::Scored` rows (`None` for `UnscoredOutsideCoverage` /
+/// `Outlier`).
 pub(super) fn sort_and_rank_batch_entries(entries: &mut [ConstructBatchRankEntry]) {
     entries.sort_by(|a, b| {
         a.status
@@ -3154,8 +3152,14 @@ pub(super) fn sort_and_rank_batch_entries(entries: &mut [ConstructBatchRankEntry
             .then_with(|| a.mutated_sites.cmp(&b.mutated_sites))
             .then_with(|| a.construct_idx.cmp(&b.construct_idx))
     });
-    for (i, entry) in entries.iter_mut().enumerate() {
-        entry.rank = (i + 1) as u16;
+    let mut next_rank: u32 = 1;
+    for entry in entries.iter_mut() {
+        if entry.status == BatchVariantStatus::Scored {
+            entry.rank = Some(next_rank);
+            next_rank = next_rank.saturating_add(1);
+        } else {
+            entry.rank = None;
+        }
     }
 }
 
@@ -3543,7 +3547,107 @@ mod batch_eval_tests {
             );
         }
         for (i, e) in entries.iter().enumerate() {
-            assert_eq!(usize::from(e.rank), i + 1);
+            assert_eq!(e.rank, u32::try_from(i + 1).ok());
         }
+    }
+
+    #[test]
+    fn sort_and_rank_assigns_none_to_unscored_and_outlier_entries() {
+        let mut entries = vec![
+            ConstructBatchRankEntry {
+                rank: Some(99),
+                construct_idx: 3,
+                construct_label: "P47S_unscored".to_owned(),
+                status: BatchVariantStatus::UnscoredOutsideCoverage,
+                mutated_sites: 1,
+                composite_score: None,
+                msa_delta_e: None,
+                delta_e_epistatic: None,
+                mpnn_3d_delta_e: None,
+                ultraconserved_violations: 0,
+                effect_class: None,
+                unscored_positions: vec![ConstructPos1::new(47).expect("pos")],
+                primary_edit: None,
+                site: None,
+                delta_mass_da: None,
+                breaks_3d_disulfide: false,
+                mpnn_3d_status: None,
+                unmodeled_3d_sites: Vec::new(),
+            },
+            ConstructBatchRankEntry {
+                rank: None,
+                construct_idx: 2,
+                construct_label: "C176F_lethal".to_owned(),
+                status: BatchVariantStatus::Scored,
+                mutated_sites: 1,
+                composite_score: Some(-9.5),
+                msa_delta_e: Some(-9.5),
+                delta_e_epistatic: None,
+                mpnn_3d_delta_e: None,
+                ultraconserved_violations: 1,
+                effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
+                unscored_positions: Vec::new(),
+                primary_edit: Some("C176F".to_owned()),
+                site: None,
+                delta_mass_da: None,
+                breaks_3d_disulfide: false,
+                mpnn_3d_status: None,
+                unmodeled_3d_sites: Vec::new(),
+            },
+            ConstructBatchRankEntry {
+                rank: None,
+                construct_idx: 1,
+                construct_label: "WT".to_owned(),
+                status: BatchVariantStatus::Scored,
+                mutated_sites: 0,
+                composite_score: Some(0.0),
+                msa_delta_e: Some(0.0),
+                delta_e_epistatic: None,
+                mpnn_3d_delta_e: None,
+                ultraconserved_violations: 0,
+                effect_class: Some(MutationalEffectClass::NearlyNeutral),
+                unscored_positions: Vec::new(),
+                primary_edit: None,
+                site: None,
+                delta_mass_da: Some(0.0),
+                breaks_3d_disulfide: false,
+                mpnn_3d_status: None,
+                unmodeled_3d_sites: Vec::new(),
+            },
+            ConstructBatchRankEntry {
+                rank: Some(42),
+                construct_idx: 4,
+                construct_label: "GFP_outlier".to_owned(),
+                status: BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier),
+                mutated_sites: 0,
+                composite_score: None,
+                msa_delta_e: None,
+                delta_e_epistatic: None,
+                mpnn_3d_delta_e: None,
+                ultraconserved_violations: 0,
+                effect_class: None,
+                unscored_positions: Vec::new(),
+                primary_edit: None,
+                site: None,
+                delta_mass_da: None,
+                breaks_3d_disulfide: false,
+                mpnn_3d_status: None,
+                unmodeled_3d_sites: Vec::new(),
+            },
+        ];
+        sort_and_rank_batch_entries(&mut entries);
+        assert_eq!(entries[0].construct_label, "WT");
+        assert_eq!(entries[0].rank, Some(1));
+        assert_eq!(entries[1].construct_label, "C176F_lethal");
+        assert_eq!(entries[1].rank, Some(2));
+        assert_eq!(entries[2].construct_label, "P47S_unscored");
+        assert_eq!(entries[2].rank, None);
+        assert_eq!(entries[3].construct_label, "GFP_outlier");
+        assert_eq!(entries[3].rank, None);
+        let wire_unscored = serde_json::to_value(&entries[2]).expect("serialize unscored");
+        assert!(
+            wire_unscored.get("rank").is_none(),
+            "rank: None must be omitted on wire"
+        );
     }
 }

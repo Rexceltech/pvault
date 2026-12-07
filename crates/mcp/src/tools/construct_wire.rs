@@ -21,10 +21,10 @@ use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId};
 #[cfg(test)]
 use pvault_audit::AuditDetailLevel;
 use pvault_audit::{
-    AuditChecksSummaryDto, AuditIssueCode, AuditIssueSeverity, ConstructAuditReportDto,
-    ConstructNoveltyStatus,
+    AuditConflictCode, AuditObservationCode, ConstructAuditReportDto, ConstructNoveltyStatus,
+    EvidenceCoverageDto,
 };
-use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::dna::DnaEditReason;
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchVariantStatus, MutationalEffectClass, WindowedDmsReport,
@@ -59,17 +59,13 @@ pub(crate) enum AuditSummaryReason {
 const _: () = assert!(core::mem::size_of::<AuditSummaryReason>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<AuditSummaryReason>>() == 1);
 
-/// Exact severity count rollup emitted on [`McpAuditExecutiveSummaryResponse`].
+/// Exact finding and skipped count rollup emitted on [`McpAuditExecutiveSummaryResponse`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct AuditSummaryCountsDto {
-    #[serde(rename = "error_count")]
-    pub(crate) errors: usize,
-    #[serde(rename = "warning_count")]
-    pub(crate) warnings: usize,
-    #[serde(rename = "info_count")]
-    pub(crate) info: usize,
-    #[serde(rename = "pass_count")]
-    pub(crate) passed: usize,
+    #[serde(rename = "conflict_count")]
+    pub(crate) conflicts: usize,
+    #[serde(rename = "observation_count")]
+    pub(crate) observations: usize,
     #[serde(rename = "skipped_count")]
     pub(crate) skipped: usize,
 }
@@ -80,15 +76,19 @@ pub(crate) struct AuditChainSummaryDto {
     pub(crate) chain_id: u32,
     pub(crate) header: String,
     pub(crate) seq_len: usize,
-    pub(crate) status: ConstructPreFlightStatus,
+    pub(crate) evidence_coverage: EvidenceCoverageDto,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) identical_to_chain_id: Option<u32>,
     #[serde(skip_serializing_if = "is_zero_usize")]
-    pub(crate) issue_count: usize,
+    pub(crate) conflict_count: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) observation_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) primary_template: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) top_issue_codes: Vec<AuditIssueCode>,
+    pub(crate) top_conflict_codes: Vec<AuditConflictCode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) top_observation_codes: Vec<AuditObservationCode>,
 }
 
 /// Lossless inline MCP response flattening the single-source canonical [`ConstructAuditReportDto`].
@@ -125,7 +125,8 @@ const fn is_scored_status(status: &BatchVariantStatus) -> bool {
 /// the `8 KiB` inline cutoff never renames keys.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CompactBatchRankRowDto {
-    pub(crate) rank: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rank: Option<u32>,
     pub(crate) construct_label: String,
     #[serde(skip_serializing_if = "is_scored_status")]
     pub(crate) status: BatchVariantStatus,
@@ -165,14 +166,16 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cluster_id: Option<u32>,
     pub(crate) summary_reason: AuditSummaryReason,
-    pub(crate) status: ConstructPreFlightStatus,
+    pub(crate) evidence_coverage: EvidenceCoverageDto,
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) host: pvault_core::biophysics::ExpressionHost,
     pub(crate) novelty_status: ConstructNoveltyStatus,
     pub(crate) chain_count: usize,
     pub(crate) summary_counts: AuditSummaryCountsDto,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) top_issue_codes: Vec<AuditIssueCode>,
+    pub(crate) top_conflict_codes: Vec<AuditConflictCode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) top_observation_codes: Vec<AuditObservationCode>,
     pub(crate) chains: Vec<AuditChainSummaryDto>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) omitted_chains_count: usize,
@@ -213,27 +216,19 @@ pub(crate) struct McpAuditInlineTrimConfig {
     pub(crate) compact_batch_or_dms_parent: bool,
 }
 
-#[inline]
-#[must_use]
-fn has_mcp_visible_checks(checks: &AuditChecksSummaryDto) -> bool {
-    !checks.passed.is_empty() || !checks.chain_passed.is_empty() || !checks.skipped.is_empty()
-}
-
 /// Applies the default MCP inline wire trim to a cloned [`ConstructAuditReportDto`]:
-/// 1. Omits repetitive `checks.chain_passed` (keeping `checks.skipped`, `skipped_count`, and
-///    `pass_count` coherent).
-/// 2. Omits `chains[].epistasis` unless `cfg.explicit_include_epistasis == true`.
-/// 3. On batch/DMS calls (`cfg.compact_batch_or_dms_parent`), compacts bulky parent chain
+/// 1. Omits titration curves and unrequested `chains[].epistasis` unless
+///    `cfg.explicit_include_epistasis == true`.
+/// 2. On batch/DMS calls (`cfg.compact_batch_or_dms_parent`), compacts bulky parent chain
 ///    sub-objects (`surface_audit`, `buffer_audit`, `cleavage_profile`, `domains`, `cofactors`,
 ///    `unmodeled_3d_spans`, `nglyc_sequon_spans`, etc.) while keeping core parent summary scalars
 ///    and `primary_template`.
 ///
-/// Returns `true` iff step 3 actually stripped at least one non-empty parent detail section.
+/// Returns `true` iff step 2 actually stripped at least one non-empty parent detail section.
 pub(crate) fn apply_default_mcp_inline_trim(
     report: &mut ConstructAuditReportDto,
     cfg: McpAuditInlineTrimConfig,
 ) -> bool {
-    report.checks.chain_passed.clear();
     for ch in &mut report.chains {
         if let Some(ref mut buf) = ch.buffer_audit {
             buf.strip_titration_curves();
@@ -293,10 +288,11 @@ pub(crate) fn build_audit_drilldown_map(
             format!("pvault://audit/@{handle}/chain/{{chain_id}}"),
         );
     }
-    if !report.issues.is_empty() || has_mcp_visible_checks(&report.checks) {
+    if !report.conflicts.is_empty() || !report.observations.is_empty() || !report.skipped.is_empty()
+    {
         map.insert(
-            "issues".to_owned(),
-            format!("pvault://audit/@{handle}/issues?offset=0"),
+            "findings".to_owned(),
+            format!("pvault://audit/@{handle}/findings?offset=0"),
         );
     }
     if report
@@ -336,31 +332,44 @@ fn truncate_header_utf8(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn collect_top_issue_codes(
+fn collect_top_conflict_codes(
     report: &ConstructAuditReportDto,
     chain_id: Option<u32>,
     limit: usize,
-) -> Vec<AuditIssueCode> {
+) -> Vec<AuditConflictCode> {
     let mut codes = Vec::new();
-    for sev_filter in [
-        AuditIssueSeverity::Error,
-        AuditIssueSeverity::Warning,
-        AuditIssueSeverity::Info,
-    ] {
-        for issue in &report.issues {
-            if issue.severity != sev_filter {
-                continue;
+    for finding in &report.conflicts {
+        if let Some(cid) = chain_id
+            && !finding.affects_chain(cid)
+        {
+            continue;
+        }
+        if !codes.contains(&finding.code) {
+            codes.push(finding.code);
+            if codes.len() >= limit {
+                return codes;
             }
-            if let Some(cid) = chain_id
-                && !issue.affects_chain(cid)
-            {
-                continue;
-            }
-            if !codes.contains(&issue.code) {
-                codes.push(issue.code);
-                if codes.len() >= limit {
-                    return codes;
-                }
+        }
+    }
+    codes
+}
+
+fn collect_top_observation_codes(
+    report: &ConstructAuditReportDto,
+    chain_id: Option<u32>,
+    limit: usize,
+) -> Vec<AuditObservationCode> {
+    let mut codes = Vec::new();
+    for finding in &report.observations {
+        if let Some(cid) = chain_id
+            && !finding.affects_chain(cid)
+        {
+            continue;
+        }
+        if !codes.contains(&finding.code) {
+            codes.push(finding.code);
+            if codes.len() >= limit {
+                return codes;
             }
         }
     }
@@ -373,10 +382,15 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
         .iter()
         .map(|ch| {
             let resolved = report.resolve_chain(ch.chain_id).unwrap_or(ch);
-            let issue_count = report
-                .issues
+            let conflict_count = report
+                .conflicts
                 .iter()
-                .filter(|i| i.affects_chain(ch.chain_id))
+                .filter(|c| c.affects_chain(ch.chain_id))
+                .count();
+            let observation_count = report
+                .observations
+                .iter()
+                .filter(|o| o.affects_chain(ch.chain_id))
                 .count();
             let primary_template = resolved.primary_template.clone().or_else(|| {
                 resolved
@@ -388,11 +402,17 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
                 chain_id: ch.chain_id,
                 header: truncate_header_utf8(&ch.header, MAX_SUMMARY_HEADER_CHARS),
                 seq_len: ch.seq_len,
-                status: ch.status,
+                evidence_coverage: ch.evidence_coverage,
                 identical_to_chain_id: ch.identical_to_chain_id,
-                issue_count,
+                conflict_count,
+                observation_count,
                 primary_template,
-                top_issue_codes: collect_top_issue_codes(
+                top_conflict_codes: collect_top_conflict_codes(
+                    report,
+                    Some(ch.chain_id),
+                    MAX_CHAIN_TOP_ISSUE_CODES,
+                ),
+                top_observation_codes: collect_top_observation_codes(
                     report,
                     Some(ch.chain_id),
                     MAX_CHAIN_TOP_ISSUE_CODES,
@@ -454,12 +474,15 @@ fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryRespon
         summary.omitted_chains_count = summary.omitted_chains_count.saturating_add(1);
         return true;
     }
-    summary.top_issue_codes.pop().is_some()
+    if summary.top_observation_codes.pop().is_some() {
+        return true;
+    }
+    summary.top_conflict_codes.pop().is_some()
 }
 
 /// Constructs an [`McpAuditExecutiveSummaryResponse`] guaranteed to serialize strictly
 /// `<= MAX_MCP_AUDIT_SUMMARY_BYTES` (`<= 6,144 B`) inside its JSON-RPC tool envelope, preserving
-/// top `batch_leaderboard` / `dms_window` rows, top issues, and populated-only `drill_down` URIs.
+/// top `batch_leaderboard` / `dms_window` rows, top findings, and populated-only `drill_down` URIs.
 pub(crate) fn build_executive_summary_under_budget(
     report: &ConstructAuditReportDto,
     cluster_id: Option<u32>,
@@ -475,19 +498,22 @@ pub(crate) fn build_executive_summary_under_budget(
         vault: report.vault.clone(),
         cluster_id,
         summary_reason,
-        status: report.status,
+        evidence_coverage: report.evidence_coverage,
         intent: report.intent,
         host: report.host,
         novelty_status: report.novelty_status,
         chain_count: report.chains.len(),
         summary_counts: AuditSummaryCountsDto {
-            errors: report.error_count,
-            warnings: report.warning_count,
-            info: report.info_count,
-            passed: report.pass_count,
+            conflicts: report.conflict_count,
+            observations: report.observation_count,
             skipped: report.skipped_count,
         },
-        top_issue_codes: collect_top_issue_codes(report, None, MAX_REPORT_TOP_ISSUE_CODES),
+        top_conflict_codes: collect_top_conflict_codes(report, None, MAX_REPORT_TOP_ISSUE_CODES),
+        top_observation_codes: collect_top_observation_codes(
+            report,
+            None,
+            MAX_REPORT_TOP_ISSUE_CODES,
+        ),
         chains: build_chain_summaries(report),
         omitted_chains_count: 0,
         batch_leaderboard_meta: report.batch_leaderboard_meta.clone(),
@@ -638,22 +664,34 @@ impl ConstructAuditWirePayload {
     }
 }
 
-/// Returns `true` iff any issue carries glass-box `evidence_terms`.
+/// Returns `true` iff any conflict or observation carries glass-box `evidence_terms`.
 #[must_use]
 pub(crate) fn report_has_evidence_terms(report: &ConstructAuditReportDto) -> bool {
-    report.issues.iter().any(|i| !i.evidence_terms.is_empty())
+    report
+        .conflicts
+        .iter()
+        .any(|c| !c.evidence_terms.is_empty())
+        || report
+            .observations
+            .iter()
+            .any(|o| !o.evidence_terms.is_empty())
 }
 
 /// Stage-1 MCP compaction (`INV-5.1` / `RM-128` Phase 2B): strips `evidence_terms` FIRST across
-/// issues while preserving every issue and calibrated `posterior_probability` intact inline.
+/// conflicts and observations while preserving every finding and calibrated
+/// `posterior_probability` intact inline.
 /// Returns the total number of evidence terms removed (`0` if none were present).
 pub(crate) fn strip_evidence_terms_for_inline_budget(
     report: &mut ConstructAuditReportDto,
 ) -> usize {
     let mut removed = 0usize;
-    for issue in &mut report.issues {
-        removed = removed.saturating_add(issue.evidence_terms.len());
-        issue.evidence_terms.clear();
+    for conflict in &mut report.conflicts {
+        removed = removed.saturating_add(conflict.evidence_terms.len());
+        conflict.evidence_terms.clear();
+    }
+    for obs in &mut report.observations {
+        removed = removed.saturating_add(obs.evidence_terms.len());
+        obs.evidence_terms.clear();
     }
     removed
 }
@@ -800,7 +838,6 @@ pub(crate) fn maybe_register_audit_handle(
         report.vault.clone(),
         cluster_id,
         report.chains.len(),
-        report.status.as_str().to_owned(),
         raw_json,
     )
 }
@@ -809,7 +846,7 @@ pub(crate) fn maybe_register_audit_handle(
 mod tests {
     use super::*;
     use crate::handle_store::AuditReportStore;
-    use pvault_audit::{AuditIssueDto, ChainViabilityDto};
+    use pvault_audit::{AuditConflictDto, AuditObservationDto, ChainViabilityDto};
     use serde_json::json;
 
     fn make_synthetic_report(
@@ -817,7 +854,7 @@ mod tests {
         message_pad_bytes: usize,
     ) -> ConstructAuditReportDto {
         let mut chains = Vec::with_capacity(num_chains);
-        let mut issues = Vec::new();
+        let mut conflicts = Vec::new();
         for idx in 0..num_chains {
             let cid = u32::try_from(idx + 1).expect("chain id");
             let mut ch = ChainViabilityDto::new_stub(
@@ -825,7 +862,7 @@ mod tests {
                 None,
                 format!("CHAIN_{cid}_{}", "X".repeat(80)),
                 250,
-                ConstructPreFlightStatus::Warning,
+                EvidenceCoverageDto::default(),
             );
             ch.matched_accession = Some(format!("P{cid:05}"));
             ch.matched_seq_id = Some(cid);
@@ -837,14 +874,12 @@ mod tests {
             ch.gravy = Some(-0.2);
             ch.cys_count = 2;
             ch.aliphatic_index = Some(82.0);
-            ch.net_charge_ph74 = Some(-3.0);
             ch.primary_template = Some("1ABC_A".to_owned());
             chains.push(ch);
-            issues.push(AuditIssueDto::for_chain(
+            conflicts.push(AuditConflictDto::for_chain(
                 cid,
-                AuditIssueSeverity::Warning,
-                None,
-                AuditIssueCode::DisulfideInCytosolic,
+                Vec::new(),
+                AuditConflictCode::DisulfideInCytosolic,
                 format!(
                     "Chain #{cid} cytosolic disulfide {}",
                     "a".repeat(message_pad_bytes)
@@ -853,12 +888,10 @@ mod tests {
         }
         ConstructAuditReportDto {
             vault: Some("sprot2503".to_owned()),
-            status: ConstructPreFlightStatus::Warning,
-            error_count: 0,
-            warning_count: issues.len(),
-            info_count: 0,
+            evidence_coverage: EvidenceCoverageDto::default(),
+            conflict_count: conflicts.len(),
+            observation_count: 0,
             skipped_count: 0,
-            pass_count: 0,
             intent: ConstructCompartmentIntent::Cytosolic,
             host: pvault_core::biophysics::ExpressionHost::Auto,
             novelty_status: ConstructNoveltyStatus::None,
@@ -868,8 +901,9 @@ mod tests {
             compartment_summary: String::new(),
             cofactors: Vec::new(),
             shared_pdb_assemblies: Vec::new(),
-            issues,
-            checks: pvault_audit::AuditChecksSummaryDto::default(),
+            conflicts,
+            observations: Vec::new(),
+            skipped: Vec::new(),
             chains,
             batch_leaderboard_meta: None,
             batch_leaderboard: None,
@@ -894,7 +928,7 @@ mod tests {
         match decision {
             AuditWireDecision::InlineUntouched(val) => {
                 assert_eq!(val["chains"].as_array().expect("chains").len(), 2);
-                assert_eq!(val["issues"].as_array().expect("issues").len(), 2);
+                assert_eq!(val["conflicts"].as_array().expect("conflicts").len(), 2);
                 let frame =
                     wrap_lossless_tool_call_response(json!(1), val, MAX_MCP_CONSTRUCT_AUDIT_BYTES)
                         .expect("wrap")
@@ -964,7 +998,7 @@ mod tests {
             .as_object()
             .expect("populated-only drill_down map");
         assert!(drill_map.contains_key("chain/{chain_id}"));
-        assert!(drill_map.contains_key("issues"));
+        assert!(drill_map.contains_key("findings"));
         assert!(drill_map.contains_key("raw"));
         assert!(!drill_map.contains_key("dna"));
         assert!(!drill_map.contains_key("leaderboard"));
@@ -987,29 +1021,28 @@ mod tests {
         assert!(store.is_empty());
     }
 
-    fn make_evidence_bloated_report(num_issues: usize) -> ConstructAuditReportDto {
+    fn make_evidence_bloated_report(num_conflicts: usize) -> ConstructAuditReportDto {
         use pvault_core::biophysics::{CalibratedDiagnosticEvidence, DiagnosticEvidenceTermDto};
 
         let mut rep = make_synthetic_report(2, 24);
-        rep.issues.clear();
-        for idx in 0..num_issues {
+        rep.conflicts.clear();
+        for idx in 0..num_conflicts {
             let cid = u32::try_from((idx % 2) + 1).expect("cid");
             let terms: Vec<DiagnosticEvidenceTermDto> = (0..4)
                 .map(|t| DiagnosticEvidenceTermDto {
                     source: format!("term_src_{t}"),
                     delta_log_odds: 1.25 - 0.2 * (t as f32),
                     detail: format!(
-                        "Calibrated evidence contribution #{t} for issue {idx}: {}",
+                        "Calibrated evidence contribution #{t} for conflict {idx}: {}",
                         "x".repeat(120)
                     ),
                 })
                 .collect();
-            rep.issues.push(
-                AuditIssueDto::for_chain(
+            rep.conflicts.push(
+                AuditConflictDto::for_chain(
                     cid,
-                    AuditIssueSeverity::Warning,
-                    None,
-                    AuditIssueCode::TmInCytosolic,
+                    Vec::new(),
+                    AuditConflictCode::TmInCytosolic,
                     format!("Predicted TM helix #{idx} detected in cytosolic intent."),
                 )
                 .with_calibrated_evidence(CalibratedDiagnosticEvidence {
@@ -1018,7 +1051,7 @@ mod tests {
                 }),
             );
         }
-        rep.warning_count = rep.issues.len();
+        rep.conflict_count = rep.conflicts.len();
         rep
     }
 
@@ -1082,31 +1115,33 @@ mod tests {
             MAX_MCP_EVIDENCE_INLINE_BYTES
         );
 
-        // All 12 issues and calibrated posterior_probability remain 100% intact inline!
-        let inline_issues = stage1_val["issues"].as_array().expect("inline issues");
-        assert_eq!(inline_issues.len(), 12);
-        for iss in inline_issues {
-            assert_eq!(iss["posterior_probability"], json!(0.94));
+        // All 12 conflicts and calibrated posterior_probability remain 100% intact inline!
+        let inline_conflicts = stage1_val["conflicts"]
+            .as_array()
+            .expect("inline conflicts");
+        assert_eq!(inline_conflicts.len(), 12);
+        for c in inline_conflicts {
+            assert_eq!(c["posterior_probability"], json!(0.94));
             assert!(
-                iss.get("evidence_terms").is_none(),
+                c.get("evidence_terms").is_none(),
                 "Stage-1 must strip evidence_terms inline"
             );
         }
 
-        // Meanwhile, `pvault://audit/@a_xxxx/issues` drill-down preserves full `evidence_terms` 100% intact!
-        let drill_uri = format!("pvault://audit/@{handle}/issues?limit=5");
+        // Meanwhile, `pvault://audit/@a_xxxx/findings` drill-down preserves full `evidence_terms` 100% intact!
+        let drill_uri = format!("pvault://audit/@{handle}/findings?limit=5");
         let drill_res = crate::resources::read_audit_resource_payload(&mut store, &drill_uri)
-            .expect("drill-down issues resource");
+            .expect("drill-down findings resource");
         let drill_text = drill_res["contents"][0]["text"].as_str().expect("text");
         let drill_json: Value = serde_json::from_str(drill_text).expect("parse drilldown");
-        let drill_issues = drill_json["issues"].as_array().expect("drill issues");
-        assert_eq!(drill_issues.len(), 5);
-        for iss in drill_issues {
-            assert_eq!(iss["posterior_probability"], json!(0.94));
+        let drill_conflicts = drill_json["conflicts"].as_array().expect("drill conflicts");
+        assert_eq!(drill_conflicts.len(), 5);
+        for c in drill_conflicts {
+            assert_eq!(c["posterior_probability"], json!(0.94));
             assert_eq!(
-                iss["evidence_terms"].as_array().expect("terms").len(),
+                c["evidence_terms"].as_array().expect("terms").len(),
                 4,
-                "Full evidence_terms must remain 100% intact in pvault://audit/@a_xxxx/issues drill-down"
+                "Full evidence_terms must remain 100% intact in pvault://audit/@a_xxxx/findings drill-down"
             );
         }
 
@@ -1123,12 +1158,13 @@ mod tests {
     #[test]
     fn summary_detail_never_runs_stage1_inline_and_tools_list_stays_under_12k() {
         let mut rep = make_synthetic_report(1, 24);
-        rep.issues[0].posterior_probability = Some(0.88);
-        rep.issues[0].evidence_terms = vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
-            source: "signalp_hmm".to_owned(),
-            delta_log_odds: 2.15,
-            detail: "SignalP leader".to_owned(),
-        }];
+        rep.conflicts[0].posterior_probability = Some(0.88);
+        rep.conflicts[0].evidence_terms =
+            vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
+                source: "signalp_hmm".to_owned(),
+                delta_log_odds: 2.15,
+                detail: "SignalP leader".to_owned(),
+            }];
         let inline = McpAuditInlineResponse {
             cluster_id: Some(1),
             report_handle: None,
@@ -1222,14 +1258,13 @@ mod tests {
     #[test]
     fn mcp_executive_summary_surfaces_dna_optimization_skipped_and_omits_empty_dna_drilldown() {
         let mut rep = make_synthetic_report(1, 0);
-        rep.status = ConstructPreFlightStatus::Warning;
-        rep.warning_count = 1;
-        rep.chains[0].status = ConstructPreFlightStatus::Warning;
-        rep.issues.push(AuditIssueDto::for_chain(
+        rep.conflicts.clear();
+        rep.conflict_count = 0;
+        rep.observation_count = 1;
+        rep.observations.push(AuditObservationDto::for_chain(
             1,
-            AuditIssueSeverity::Warning,
-            None,
-            AuditIssueCode::DnaOptimizationSkipped,
+            Vec::new(),
+            AuditObservationCode::DnaOptimizationSkipped,
             "Codon optimization skipped for chain 'GPX4' (#1): Cannot codon-optimize non-canonical residue 'U' at position 46".to_owned(),
         ));
         rep.dna = Some(pvault_audit::ConstructDnaReportDto {
@@ -1266,12 +1301,12 @@ mod tests {
             &json!(1),
         )
         .expect("executive summary");
-        assert_eq!(summary_val["status"], json!("warning"));
-        assert_eq!(summary_val["summary_counts"]["warning_count"], json!(1));
+        assert!(summary_val.get("status").is_none());
+        assert_eq!(summary_val["summary_counts"]["observation_count"], json!(1));
         assert!(
-            summary_val["top_issue_codes"]
+            summary_val["top_observation_codes"]
                 .as_array()
-                .expect("top_issue_codes")
+                .expect("top_observation_codes")
                 .contains(&json!("DNA_OPTIMIZATION_SKIPPED")),
             "Executive summary must surface DNA_OPTIMIZATION_SKIPPED: {summary_val}"
         );
@@ -1297,7 +1332,7 @@ mod tests {
         rep.batch_leaderboard = Some(
             (0..count)
                 .map(|idx| ConstructBatchRankEntry {
-                    rank: u16::try_from(idx + 1).expect("rank"),
+                    rank: Some(u32::try_from(idx + 1).expect("rank")),
                     construct_idx: u16::try_from(idx).expect("idx"),
                     construct_label: format!("V{idx:02}_S100R"),
                     status: BatchVariantStatus::Scored,

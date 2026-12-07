@@ -184,12 +184,21 @@ fn test_wave4_mcp_evaluate_construct_factual_wire_parity() -> anyhow::Result<()>
         &json!({ "cluster": 0, "sequence": seq_dfg_str }),
     )?;
     assert!(dfg_val["chains"][0].get("violations").is_none());
-    let empty_issues = Vec::new();
-    let dfg_issues = dfg_val
-        .get("issues")
+    let empty_findings = Vec::new();
+    let dfg_findings: Vec<&Value> = dfg_val
+        .get("conflicts")
         .and_then(Value::as_array)
-        .unwrap_or(&empty_issues);
-    assert!(!dfg_issues.iter().any(|d| {
+        .unwrap_or(&empty_findings)
+        .iter()
+        .chain(
+            dfg_val
+                .get("observations")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty_findings)
+                .iter(),
+        )
+        .collect();
+    assert!(!dfg_findings.iter().any(|d| {
         matches!(
             d["code"].as_str(),
             Some("CONSERVED_COLUMN_VIOLATION" | "ULTRACONSERVED_VIOLATION")
@@ -420,7 +429,10 @@ fn test_service_vs_mcp_evaluate_construct_pdom_domains_parity() -> anyhow::Resul
     )?;
     let svc_domains = serde_json::to_value(&svc_report.chains[0].domains)?;
     assert_eq!(mcp_val["chains"][0]["domains"], svc_domains);
-    assert_eq!(mcp_val["status"], serde_json::to_value(svc_report.status)?);
+    assert_eq!(
+        mcp_val["evidence_coverage"],
+        serde_json::to_value(svc_report.evidence_coverage)?
+    );
     Ok(())
 }
 
@@ -517,7 +529,7 @@ fn assert_audit_drilldown_resources(
 ) -> anyhow::Result<()> {
     for uri in [
         format!("pvault://audit/@{handle}/chain/1"),
-        format!("pvault://audit/@{handle}/issues"),
+        format!("pvault://audit/@{handle}/findings"),
         format!("pvault://audit/@{handle}/diagnostics"),
         format!("pvault://audit/@{handle}/leaderboard?offset=0&limit=32"),
         format!("pvault://audit/@{handle}/raw"),
@@ -554,7 +566,7 @@ fn assert_audit_drilldown_resources(
     );
     assert_eq!(raw_chunk, &spilled_bytes[..raw_chunk.len()]);
 
-    let (_, missing_rpc) = read_mcp_resource_json(server, 603, "pvault://audit/@a_9999/issues")?;
+    let (_, missing_rpc) = read_mcp_resource_json(server, 603, "pvault://audit/@a_9999/findings")?;
     assert_eq!(missing_rpc["error"]["code"].as_i64(), Some(-32602));
     Ok(())
 }
@@ -607,13 +619,25 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
     let spilled_json: Value = serde_json::from_slice(&spilled_bytes)?;
     assert!(spilled_json["chains"][0].get("buffer_audit").is_some());
     assert!(spilled_json.get("diagnostics").is_none());
-    for issue in spilled_json["issues"].as_array().into_iter().flatten() {
-        let obj = issue.as_object().expect("issue object");
+    for finding in spilled_json["conflicts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            spilled_json["observations"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+    {
+        let obj = finding.as_object().expect("finding object");
         for forbidden in [
             "chain_header",
             "chain_length",
             "source_basis",
             "evidence_grade",
+            "severity",
+            "remediation",
         ] {
             assert!(!obj.contains_key(forbidden));
         }
@@ -671,14 +695,14 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
         jsonrpc: "2.0".to_owned(),
         id: json!(604),
         method: "resources/read".to_owned(),
-        params: json!({ "uri": format!("pvault://audit/@{first_handle}/issues") }),
+        params: json!({ "uri": format!("pvault://audit/@{first_handle}/findings") }),
     })?)?;
     assert_eq!(evicted_rpc["error"]["code"].as_i64(), Some(-32602));
     let newest_rpc: Value = serde_json::from_str(&server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(605),
         method: "resources/read".to_owned(),
-        params: json!({ "uri": format!("pvault://audit/@{latest_handle}/issues") }),
+        params: json!({ "uri": format!("pvault://audit/@{latest_handle}/findings") }),
     })?)?;
     assert!(newest_rpc.get("error").is_none());
 
@@ -1147,12 +1171,14 @@ fn test_bug1_2_mcp_parent_plus_mismatched_cluster_audits_parent_and_emits_mismat
         "MCP parent+cluster must audit Q9FGQ9 parent len {}, not cluster 0 centroid: {payload}",
         ubq.len()
     );
-    let issues = payload["issues"].as_array().expect("issues array");
+    let observations = payload["observations"]
+        .as_array()
+        .expect("observations array");
     assert!(
-        issues
+        observations
             .iter()
             .any(|i| i["code"].as_str() == Some("CLUSTER_HOMOLOGY_MISMATCH")),
-        "MCP parent+mismatched cluster must emit CLUSTER_HOMOLOGY_MISMATCH: {issues:?}"
+        "MCP parent+mismatched cluster must emit CLUSTER_HOMOLOGY_MISMATCH: {observations:?}"
     );
     Ok(())
 }

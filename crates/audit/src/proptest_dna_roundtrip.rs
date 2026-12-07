@@ -11,7 +11,7 @@
 //! 3. End-to-end audit `DNA_SYNTHESIS_HAZARD_UNRESOLVED` honesty (`!after_qc.synthesis_ready`
 //!    <=> hazard warning emitted) and strict `1..=expressed_len` issue spans.
 
-use crate::{AuditIssueCode, ConstructAuditQuery, DnaEmitMode, VaultAuditExt};
+use crate::{AuditConflictCode, ConstructAuditQuery, DnaEmitMode, VaultAuditExt};
 use proptest::prelude::*;
 use pvault_core::biophysics::ExpressionHost;
 use pvault_core::dna::{
@@ -246,23 +246,36 @@ proptest! {
         prop_assert_eq!(translated, protein);
 
         // Honesty invariant: DNA_SYNTHESIS_HAZARD_UNRESOLVED iff !after_qc.synthesis_ready
-        let has_hazard_issue = report
-            .issues
+        let has_hazard_conflict = report
+            .conflicts
             .iter()
-            .any(|i| i.code == AuditIssueCode::DnaSynthesisHazardUnresolved);
+            .any(|c| c.code == AuditConflictCode::DnaSynthesisHazardUnresolved);
         prop_assert_eq!(
-            has_hazard_issue,
+            has_hazard_conflict,
             !opt.after_qc.synthesis_ready,
             "DNA_SYNTHESIS_HAZARD_UNRESOLVED must exactly mirror !after_qc.synthesis_ready"
         );
-        for iss in &report.issues {
-            if let Some(sp) = iss.span {
+        for c in &report.conflicts {
+            for &sp in &c.spans {
                 prop_assert!(
                     sp.start_1based() >= 1
                         && sp.start_1based() <= sp.end_1based()
                         && usize::from(sp.end_1based()) <= seq_str.len(),
-                    "issue {:?} span {:?} out of 1..={}",
-                    iss.code,
+                    "conflict {:?} span {:?} out of 1..={}",
+                    c.code,
+                    sp,
+                    seq_str.len()
+                );
+            }
+        }
+        for o in &report.observations {
+            for &sp in &o.spans {
+                prop_assert!(
+                    sp.start_1based() >= 1
+                        && sp.start_1based() <= sp.end_1based()
+                        && usize::from(sp.end_1based()) <= seq_str.len(),
+                    "observation {:?} span {:?} out of 1..={}",
+                    o.code,
                     sp,
                     seq_str.len()
                 );

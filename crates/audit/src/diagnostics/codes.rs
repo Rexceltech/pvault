@@ -1,12 +1,13 @@
 //! Closed Compile-Time Diagnostic Code Registries (`pvault_audit::diagnostics::codes`).
 //!
 //! Splits construct audit diagnostic codes into three strictly disjoint 1-byte `#[repr(u8)]`
-//! closed enums (`INV-AUDIT-STAGE-SSOT-4`, `INV-SEAM-1`):
-//! - [`AuditIssueCode`]: actionable `Error` / `Warning` / `Info` findings in `issues[]`.
-//! - [`AuditPassCode`]: positive-precondition passing checks in `checks.passed` and
-//!   `checks.chain_passed[].codes`.
-//! - [`AuditSkippedCode`]: abstained checks in `checks.skipped[].code` (every variant ends in
-//!   `*_SKIPPED`).
+//! closed enums (`INV-AUDIT-STAGE-SSOT-4`, `INV-SEAM-1`, `INV-W5B-EPISTEMIC-DISJOINT-1`):
+//! - [`AuditConflictCode`]: objective, deterministic incompatibilities emitted strictly in
+//!   `conflicts[]`.
+//! - [`AuditObservationCode`]: neutral, factual biophysical/structural/homology notes emitted
+//!   strictly in `observations[]`.
+//! - [`AuditSkippedCode`]: explicit abstentions emitted strictly in `skipped[]` (every variant
+//!   ends in `*_SKIPPED`).
 //!
 //! Variants and `WIRE_NAMES` within each registry are ordered in strict lexicographical ASCII
 //! byte order so `as_str` is an $O(1)$ table lookup and `from_str_token` is an $O(\log N)$
@@ -140,7 +141,7 @@ macro_rules! define_closed_code_enum {
             schema_name: $schema_name:literal,
             schema_id: $schema_id:literal,
             expecting: $expecting:literal,
-            issue_variants: [
+            finding_variants: [
                 $( $variant:ident => ($wire:literal, $cat:ident) ),+ $(,)?
             ]
         }
@@ -162,7 +163,7 @@ macro_rules! define_closed_code_enum {
                 $( ConstructDiagnosticCategory::$cat, )+
             ];
 
-            /// Canonical 1-to-1 [`ConstructDiagnosticCategory`] owned by this issue code
+            /// Canonical 1-to-1 [`ConstructDiagnosticCategory`] owned by this finding code
             /// ($O(1)$ table lookup, `INV-AUDIT-STAGE-SSOT-4`).
             #[inline]
             #[must_use]
@@ -174,55 +175,73 @@ macro_rules! define_closed_code_enum {
 }
 
 define_closed_code_enum! {
-    /// Closed 1-byte registry of actionable `Error` / `Warning` / `Info` issue codes emitted in
-    /// [`crate::dto::ConstructAuditReportDto::issues`].
-    pub enum AuditIssueCode {
-        schema_name: "AuditIssueCode",
-        schema_id: "pvault_audit::AuditIssueCode",
-        expecting: "a canonical SCREAMING_SNAKE_CASE AuditIssueCode token",
-        issue_variants: [
+    /// Closed 1-byte registry of deterministic, objective incompatibility codes emitted strictly
+    /// in [`crate::dto::ConstructAuditReportDto::conflicts`] (`INV-W5B-EPISTEMIC-DISJOINT-1`).
+    pub enum AuditConflictCode {
+        schema_name: "AuditConflictCode",
+        schema_id: "pvault_audit::AuditConflictCode",
+        expecting: "a canonical SCREAMING_SNAKE_CASE AuditConflictCode token",
+        finding_variants: [
+            BlockedProteaseCleavageSite => ("BLOCKED_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
+            DisulfideInCytosolic => ("DISULFIDE_IN_CYTOSOLIC", SurfaceAndDisulfide),
+            DnaMissingStartCodon => ("DNA_MISSING_START_CODON", InputValidation),
+            DnaSynthesisHazardUnresolved => ("DNA_SYNTHESIS_HAZARD_UNRESOLVED", InputValidation),
+            EmptySequence => ("EMPTY_SEQUENCE", InputValidation),
+            ExcisedDisulfidePartner => ("EXCISED_DISULFIDE_PARTNER", SurfaceAndDisulfide),
+            HostExpressionIncompatibility => ("HOST_EXPRESSION_INCOMPATIBILITY", TopologyAndIntent),
+            InternalStopCodon => ("INTERNAL_STOP_CODON", InputValidation),
+            InvalidSequenceInput => ("INVALID_SEQUENCE_INPUT", InputValidation),
+            MisorderedTagBeforeSignalPeptide => ("MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE", TopologyAndIntent),
+            MultimerCompartmentConflict => ("MULTIMER_COMPARTMENT_CONFLICT", MultimerCoEvolution),
+            NoTmInMembraneIntent => ("NO_TM_IN_MEMBRANE_INTENT", TopologyAndIntent),
+            NucleotideLikeSequence => ("NUCLEOTIDE_LIKE_SEQUENCE", InputValidation),
+            OmpBetaBarrelInCytosolic => ("OMP_BETA_BARREL_IN_CYTOSOLIC", TopologyAndIntent),
+            OmpBetaBarrelInSecreted => ("OMP_BETA_BARREL_IN_SECRETED", TopologyAndIntent),
+            PyrrolysineUagRecodingRisk => ("PYRROLYSINE_UAG_RECODING_RISK", InputValidation),
+            SelenocysteineUgaStopRisk => ("SELENOCYSTEINE_UGA_STOP_RISK", InputValidation),
+            SignalPeptideInCytosolic => ("SIGNAL_PEPTIDE_IN_CYTOSOLIC", TopologyAndIntent),
+            TmAnchorInSecreted => ("TM_ANCHOR_IN_SECRETED", TopologyAndIntent),
+            TmInCytosolic => ("TM_IN_CYTOSOLIC", TopologyAndIntent),
+        ]
+    }
+}
+
+define_closed_code_enum! {
+    /// Closed 1-byte registry of neutral, factual biophysical/structural/homology observation
+    /// codes emitted strictly in [`crate::dto::ConstructAuditReportDto::observations`]
+    /// (`INV-W5B-EPISTEMIC-DISJOINT-1`).
+    pub enum AuditObservationCode {
+        schema_name: "AuditObservationCode",
+        schema_id: "pvault_audit::AuditObservationCode",
+        expecting: "a canonical SCREAMING_SNAKE_CASE AuditObservationCode token",
+        finding_variants: [
             AlignmentGapsStripped => ("ALIGNMENT_GAPS_STRIPPED", InputValidation),
             AmbiguousResidueDetected => ("AMBIGUOUS_RESIDUE_DETECTED", InputValidation),
             AmbiguousResidueSequence => ("AMBIGUOUS_RESIDUE_SEQUENCE", InputValidation),
             AuditInputTruncatedWarn => ("AUDIT_INPUT_TRUNCATED_WARN", InputValidation),
             BatchHeterogeneousFamiliesWarn => ("BATCH_HETEROGENEOUS_FAMILIES_WARN", EvolutionaryEpistasis),
-            BlockedProteaseCleavageSite => ("BLOCKED_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
             ClusterHomologyMismatch => ("CLUSTER_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
             CofactorBufferStabilityHint => ("COFACTOR_BUFFER_STABILITY_HINT", ChemicalLiability),
             CofactorSubstrateNote => ("COFACTOR_SUBSTRATE_NOTE", ChemicalLiability),
             CofactorSupplementationHint => ("COFACTOR_SUPPLEMENTATION_HINT", ChemicalLiability),
             ComplexBufferPhConflict => ("COMPLEX_BUFFER_PH_CONFLICT", BufferAndIsoelectric),
-            DisulfideInCytosolic => ("DISULFIDE_IN_CYTOSOLIC", SurfaceAndDisulfide),
             DmsWindowUnaligned => ("DMS_WINDOW_UNALIGNED", EvolutionaryEpistasis),
-            DnaMissingStartCodon => ("DNA_MISSING_START_CODON", InputValidation),
             DnaOptimizationSkipped => ("DNA_OPTIMIZATION_SKIPPED", InputValidation),
-            DnaSynthesisHazardUnresolved => ("DNA_SYNTHESIS_HAZARD_UNRESOLVED", InputValidation),
             DuplicateChainHeader => ("DUPLICATE_CHAIN_HEADER", InputValidation),
-            EmptySequence => ("EMPTY_SEQUENCE", InputValidation),
             EndogenousProteaseCleavageSite => ("ENDOGENOUS_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
             EvolutionaryFitnessDestabilizing => ("EVOLUTIONARY_FITNESS_DESTABILIZING", EvolutionaryEpistasis),
-            ExcisedDisulfidePartner => ("EXCISED_DISULFIDE_PARTNER", SurfaceAndDisulfide),
             ExposedFreeCysteine3d => ("EXPOSED_FREE_CYSTEINE_3D", SurfaceAndDisulfide),
             FastaColonSeparatorIgnored => ("FASTA_COLON_SEPARATOR_IGNORED", InputValidation),
             FeSClusterO2LabileWarn => ("FE_S_CLUSTER_O2_LABILE_WARN", ChemicalLiability),
-            HostExpressionIncompatibility => ("HOST_EXPRESSION_INCOMPATIBILITY", TopologyAndIntent),
-            InternalStopCodon => ("INTERNAL_STOP_CODON", InputValidation),
-            InvalidSequenceInput => ("INVALID_SEQUENCE_INPUT", InputValidation),
             IsoelectricCrashPh74 => ("ISOELECTRIC_CRASH_PH74", BufferAndIsoelectric),
             LongUnmodeledOrDisordered3d => ("LONG_UNMODELED_OR_DISORDERED_3D", TopologyAndIntent),
             LowComplexityHomopolymer => ("LOW_COMPLEXITY_HOMOPOLYMER", TopologyAndIntent),
-            MisorderedTagBeforeSignalPeptide => ("MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE", TopologyAndIntent),
             MissingInitiatorMet => ("MISSING_INITIATOR_MET", CleavageAndTermini),
             MultidomainComposite3dProjection => ("MULTIDOMAIN_COMPOSITE_3D_PROJECTION", SurfaceAndDisulfide),
-            MultimerCompartmentConflict => ("MULTIMER_COMPARTMENT_CONFLICT", MultimerCoEvolution),
             MultimerZeroPairedSpecies => ("MULTIMER_ZERO_PAIRED_SPECIES", MultimerCoEvolution),
             NeoNtermPyroglutamate => ("NEO_NTERM_PYROGLUTAMATE", CleavageAndTermini),
             NonIupacCharactersStripped => ("NON_IUPAC_CHARACTERS_STRIPPED", InputValidation),
-            NoTmInMembraneIntent => ("NO_TM_IN_MEMBRANE_INTENT", TopologyAndIntent),
-            NucleotideLikeSequence => ("NUCLEOTIDE_LIKE_SEQUENCE", InputValidation),
             OddCysteineCountSecreted => ("ODD_CYSTEINE_COUNT_SECRETED", SurfaceAndDisulfide),
-            OmpBetaBarrelInCytosolic => ("OMP_BETA_BARREL_IN_CYTOSOLIC", TopologyAndIntent),
-            OmpBetaBarrelInSecreted => ("OMP_BETA_BARREL_IN_SECRETED", TopologyAndIntent),
             OrganelleTransitPeptideConflict => ("ORGANELLE_TRANSIT_PEPTIDE_CONFLICT", TopologyAndIntent),
             OrphanUnverifiedNovelFold => ("ORPHAN_UNVERIFIED_NOVEL_FOLD", StructuralNovelty),
             ParalogousSubunitCompetition => ("PARALOGOUS_SUBUNIT_COMPETITION", StructuralNovelty),
@@ -230,12 +249,7 @@ define_closed_code_enum! {
             ParentHomologyMismatch => ("PARENT_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
             PdbAlreadySolved => ("PDB_ALREADY_SOLVED", StructuralNovelty),
             PdbHomologTemplateAvailable => ("PDB_HOMOLOG_TEMPLATE_AVAILABLE", StructuralNovelty),
-            PyrrolysineUagRecodingRisk => ("PYRROLYSINE_UAG_RECODING_RISK", InputValidation),
-            SelenocysteineUgaStopRisk => ("SELENOCYSTEINE_UGA_STOP_RISK", InputValidation),
-            SignalPeptideInCytosolic => ("SIGNAL_PEPTIDE_IN_CYTOSOLIC", TopologyAndIntent),
             StabilityFunctionTradeoff => ("STABILITY_FUNCTION_TRADEOFF", EvolutionaryEpistasis),
-            TmAnchorInSecreted => ("TM_ANCHOR_IN_SECRETED", TopologyAndIntent),
-            TmInCytosolic => ("TM_IN_CYTOSOLIC", TopologyAndIntent),
             TooShortPeptide => ("TOO_SHORT_PEPTIDE", InputValidation),
             UnauditedUnalignedSegment => ("UNAUDITED_UNALIGNED_SEGMENT", EvolutionaryEpistasis),
             WhereFilterEmpty => ("WHERE_FILTER_EMPTY", EvolutionaryEpistasis),
@@ -244,29 +258,8 @@ define_closed_code_enum! {
 }
 
 define_closed_code_enum! {
-    /// Closed 1-byte registry of positive-precondition passing check codes emitted in
-    /// [`crate::dto::AuditChecksSummaryDto::passed`] and [`crate::dto::ChainPassedChecksDto::codes`].
-    pub enum AuditPassCode {
-        schema_name: "AuditPassCode",
-        schema_id: "pvault_audit::AuditPassCode",
-        expecting: "a canonical SCREAMING_SNAKE_CASE AuditPassCode token",
-        variants: [
-            CleavableTagDetected => "CLEAVABLE_TAG_DETECTED",
-            Cysteine1dCountPass => "CYSTEINE_1D_COUNT_PASS",
-            OmpBetaBarrelTopologyConfirmed => "OMP_BETA_BARREL_TOPOLOGY_CONFIRMED",
-            PdbNovelTargetPass => "PDB_NOVEL_TARGET_PASS",
-            RetainedAffinityTagDetected => "RETAINED_AFFINITY_TAG_DETECTED",
-            SecretedEctodomainTopologyPass => "SECRETED_ECTODOMAIN_TOPOLOGY_PASS",
-            SignalPeptideDetected => "SIGNAL_PEPTIDE_DETECTED",
-            Surface3dAndCysPass => "SURFACE_3D_AND_CYS_PASS",
-            TmTopologyConfirmed => "TM_TOPOLOGY_CONFIRMED",
-        ]
-    }
-}
-
-define_closed_code_enum! {
     /// Closed 1-byte registry of skipped-check abstention codes emitted in
-    /// [`crate::dto::SkippedCheckDto::code`] (every variant ends in `*_SKIPPED`).
+    /// [`crate::dto::ConstructAuditReportDto::skipped`] (every variant ends in `*_SKIPPED`).
     pub enum AuditSkippedCode {
         schema_name: "AuditSkippedCode",
         schema_id: "pvault_audit::AuditSkippedCode",
@@ -296,30 +289,43 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditIssueCode::ALL.len(), 58);
-        assert_eq!(AuditPassCode::ALL.len(), 9);
+        assert_eq!(AuditConflictCode::ALL.len(), 20);
+        assert_eq!(AuditObservationCode::ALL.len(), 38);
         assert_eq!(AuditSkippedCode::ALL.len(), 13);
-        assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
-        assert!(AuditPassCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            AuditConflictCode::WIRE_NAMES
+                .windows(2)
+                .all(|w| w[0] < w[1])
+        );
+        assert!(
+            AuditObservationCode::WIRE_NAMES
+                .windows(2)
+                .all(|w| w[0] < w[1])
+        );
         assert!(AuditSkippedCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
 
         let mut seen = HashSet::new();
-        for (idx, code) in AuditIssueCode::ALL.into_iter().enumerate() {
+        for (idx, code) in AuditConflictCode::ALL.into_iter().enumerate() {
             assert_eq!(code as usize, idx);
-            assert_eq!(AuditIssueCode::from_str_token(code.as_str()), Some(code));
-            let wire = serde_json::to_string(&code).expect("serialize issue code");
-            let parsed: AuditIssueCode =
-                serde_json::from_str(&wire).expect("deserialize issue code");
+            assert_eq!(AuditConflictCode::from_str_token(code.as_str()), Some(code));
+            let wire = serde_json::to_string(&code).expect("serialize conflict code");
+            let parsed: AuditConflictCode =
+                serde_json::from_str(&wire).expect("deserialize conflict code");
             assert_eq!(parsed, code);
             let _ = code.category();
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        for (idx, code) in AuditPassCode::ALL.into_iter().enumerate() {
+        for (idx, code) in AuditObservationCode::ALL.into_iter().enumerate() {
             assert_eq!(code as usize, idx);
-            assert_eq!(AuditPassCode::from_str_token(code.as_str()), Some(code));
-            let wire = serde_json::to_string(&code).expect("serialize pass code");
-            let parsed: AuditPassCode = serde_json::from_str(&wire).expect("deserialize pass code");
+            assert_eq!(
+                AuditObservationCode::from_str_token(code.as_str()),
+                Some(code)
+            );
+            let wire = serde_json::to_string(&code).expect("serialize observation code");
+            let parsed: AuditObservationCode =
+                serde_json::from_str(&wire).expect("deserialize observation code");
             assert_eq!(parsed, code);
+            let _ = code.category();
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
         for (idx, code) in AuditSkippedCode::ALL.into_iter().enumerate() {
@@ -336,5 +342,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
+        assert_eq!(seen.len(), 71);
     }
 }

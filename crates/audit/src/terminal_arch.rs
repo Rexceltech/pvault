@@ -6,11 +6,9 @@
 //! `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`). All wire diagnostic emission lives exclusively in
 //! `crate::diagnostics::one_d_and_topology`.
 
-use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide};
+use crate::chain_eval::ResolvedSignalPeptide;
 use crate::dto::{AuditPolicyContext, ChainViabilityDto};
-use pvault_core::biophysics::{
-    BlockedProteaseSiteDto, ConstructCompartmentIntent, TerminalTagKind,
-};
+use pvault_core::biophysics::{BlockedProteaseSiteDto, TerminalTagKind};
 use pvault_core::types::ConstructSpan1;
 
 /// Closed classification of a chain's secretory signal peptide and its ordering relative to
@@ -36,7 +34,6 @@ pub(crate) enum SignalPeptideOrderStatus {
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalArchitecture<'a> {
     pub(crate) policy: AuditPolicyContext,
-    pub(crate) topology: ChainTopologyClass,
     pub(crate) blocked_protease_sites: &'a [BlockedProteaseSiteDto],
     pub(crate) signal_peptide: SignalPeptideOrderStatus,
 }
@@ -47,7 +44,6 @@ impl<'a> TerminalArchitecture<'a> {
     pub(crate) fn from_chain(
         chain: &'a ChainViabilityDto,
         policy: AuditPolicyContext,
-        topology: ChainTopologyClass,
         resolved_sp: ResolvedSignalPeptide,
     ) -> Self {
         let signal_peptide = resolve_signal_peptide_order_status(chain, resolved_sp);
@@ -57,33 +53,9 @@ impl<'a> TerminalArchitecture<'a> {
             .map_or(&[][..], |cp| cp.blocked_protease_sites.as_slice());
         Self {
             policy,
-            topology,
             blocked_protease_sites,
             signal_peptide,
         }
-    }
-
-    /// Returns `true` iff this chain has an N-terminal tag/fusion preceding a secretory SP.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_misordered_behind_tag(&self) -> bool {
-        matches!(
-            self.signal_peptide,
-            SignalPeptideOrderStatus::MisorderedBehindTag { .. }
-        )
-    }
-
-    /// Returns `true` iff this chain emits `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` under the active
-    /// expression intent, suppressing a contradictory `RETAINED_AFFINITY_TAG_DETECTED` pass
-    /// (`INV-AUDIT-STAGE-SSOT-4`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn suppresses_retained_tag_pass(&self) -> bool {
-        self.is_misordered_behind_tag()
-            && matches!(
-                self.policy.intent,
-                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-            )
     }
 }
 

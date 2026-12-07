@@ -2,13 +2,13 @@
 
 use super::chain_eval::ShortCircuitReason;
 use super::diagnostics::input_and_suite::{
-    InputValidationFinding, SequenceOrigin, materialize_input_validation_issues,
+    InputValidationFinding, SequenceOrigin, materialize_input_validation_findings,
 };
 use super::dto::{
-    AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
+    AuditConflictDto, AuditDetailLevel, AuditObservationDto, ChainViabilityDto,
+    ConstructAuditReportDto, EvidenceCoverageDto, MAX_FINDING_SPANS, SkippedCheckDto,
 };
-use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructPreFlightStatus};
-use pvault_core::types::{ConstructPos1, Residue};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 use pvault_query::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
 
 /// Maximum number of polypeptide chains supported in a single Construct Audit request (`16`).
@@ -132,12 +132,14 @@ impl RawToExpressedCoordMap {
     }
 }
 
-/// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation issues,
-/// per-chain ingress classifications, coordinate maps, and optional pre-residue DNA translation records.
+/// Parsed multi-chain FASTA / raw amino-acid result alongside compile-time disjoint Stage-0
+/// input conflicts/observations, per-chain ingress classifications, coordinate maps, and optional
+/// pre-residue DNA translation records.
 #[derive(Clone, Debug)]
 pub struct TolerantParsedChains {
     pub chains: Vec<ParsedFastaChain>,
-    pub issues: Vec<AuditIssueDto>,
+    pub conflicts: Vec<AuditConflictDto>,
+    pub observations: Vec<AuditObservationDto>,
     pub dna_translations: Vec<ChainDnaTranslationRecord>,
     pub(crate) chain_ingress: Vec<ChainIngressClass>,
     pub(crate) coord_maps: Vec<RawToExpressedCoordMap>,
@@ -165,10 +167,11 @@ impl TolerantParsedChains {
                 }
             }
         }
-        let issues = materialize_input_validation_issues(findings);
+        let (conflicts, observations) = materialize_input_validation_findings(findings);
         Self {
             chains,
-            issues,
+            conflicts,
+            observations,
             dna_translations,
             chain_ingress,
             coord_maps,
@@ -176,15 +179,16 @@ impl TolerantParsedChains {
     }
 
     /// Replaces empty/invalid parsed state with a single auto-seeded chain (parent/batch/bitmap
-    /// seeding), clearing prior Stage-0 issues and keeping `chain_ingress`/`coord_maps` synchronized.
+    /// seeding), clearing prior Stage-0 findings and keeping `chain_ingress`/`coord_maps` synchronized.
     pub(crate) fn replace_with_seeded_chain(&mut self, chain: ParsedFastaChain) {
         self.replace_with_seeded_chains(vec![chain]);
     }
 
     /// Replaces empty/invalid parsed state with one or more auto-seeded WT chains from `parent`
-    /// (`INV-T1-B8`), clearing prior Stage-0 issues and keeping `chain_ingress`/`coord_maps` synchronized.
+    /// (`INV-T1-B8`), clearing prior Stage-0 findings and keeping `chain_ingress`/`coord_maps` synchronized.
     pub(crate) fn replace_with_seeded_chains(&mut self, chains: Vec<ParsedFastaChain>) {
-        self.issues.clear();
+        self.conflicts.clear();
+        self.observations.clear();
         self.chain_ingress.resize(
             self.chains.len() + chains.len(),
             ChainIngressClass::ValidProtein,
@@ -1056,7 +1060,6 @@ fn push_dna_fail_closed_finding(
     hdr: &str,
     dna_mode: pvault_core::dna::DnaInputMode,
     reason: impl Into<String>,
-    remediation: &'static str,
     findings: &mut Vec<InputValidationFinding>,
 ) {
     findings.push(InputValidationFinding::ExplicitDnaRejected {
@@ -1064,7 +1067,6 @@ fn push_dna_fail_closed_finding(
         header: hdr.to_owned(),
         dna_mode,
         reason: reason.into(),
-        remediation,
     });
 }
 
@@ -1095,7 +1097,6 @@ fn validate_and_clean_explicit_dna(
             record.header.as_str(),
             dna_mode,
             "construct DNA base-pair intake budget (262,144 bp) was exhausted before this chain.",
-            "Split multi-chain plasmid/CDS submissions into smaller batches within the 262,144 bp ceiling.",
             findings,
         );
         return None;
@@ -1110,7 +1111,6 @@ fn validate_and_clean_explicit_dna(
             record.header.as_str(),
             dna_mode,
             "input contains non-IUPAC nucleotide characters (e.g. protein amino-acid letters E/F/I/L/P/Q); refusing implicit protein fallback.",
-            "Set translate_dna=false for protein amino-acid sequences, or supply a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U).",
             findings,
         );
         return None;
@@ -1121,7 +1121,6 @@ fn validate_and_clean_explicit_dna(
             record.header.as_str(),
             dna_mode,
             "input contains fewer than 3 canonical DNA/RNA bases (A/C/G/T/U).",
-            "Supply at least one valid DNA/RNA coding triplet (>= 3 canonical A/C/G/T/U bases) or set translate_dna=false.",
             findings,
         );
         return None;
@@ -1137,7 +1136,6 @@ fn validate_and_clean_explicit_dna(
                     "low-entropy repetitive nucleotide sequence ({} bp, H = {entropy:.2} <= 1.00 bits) is non-coding and cannot be audited as a protein construct.",
                     cleaned.len()
                 ),
-                "Supply a real coding DNA sequence (CDS) with >= 3 distinct bases (H > 1.00 bits) or set translate_dna=false.",
                 findings,
             );
             return None;
@@ -1191,7 +1189,6 @@ fn try_translate_raw_record_as_dna(
                 record.header.as_str(),
                 dna_mode,
                 "Frame +1 translation produced zero sense amino-acid codons (all stop codons).",
-                "Verify the coding frame or supply a valid protein-coding DNA sequence.",
                 findings,
             );
             return DnaIntakeOutcome::RejectedFailClosed;
@@ -1204,7 +1201,6 @@ fn try_translate_raw_record_as_dna(
                 record.header.as_str(),
                 dna_mode,
                 "no valid start-initiated open reading frame (ORF) was found across all 6 reading frames.",
-                "Supply a DNA sequence containing a valid start codon (ATG, or GTG/TTG under Bacterial11), or submit the pre-translated protein sequence for a headless CDS fragment.",
                 findings,
             );
             return DnaIntakeOutcome::RejectedFailClosed;
@@ -1259,14 +1255,21 @@ fn append_translated_dna_anomaly_findings(
             frame: meta.frame,
         });
     } else if stats.internal_stop_count > 0 {
+        let spans: Vec<ConstructSpan1> = stats
+            .internal_stop_raw_positions
+            .iter()
+            .filter_map(|&p| {
+                u16::try_from(p)
+                    .ok()
+                    .and_then(|u| ConstructSpan1::from_raw_1based(u, u))
+            })
+            .collect();
         findings.push(InputValidationFinding::InternalStopCodons {
             origin: SequenceOrigin::TranslatedDna,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
-            first_pos1: stats
-                .first_internal_stop_raw_pos1
-                .and_then(|p| u16::try_from(p).ok()),
+            spans,
             positions_label: stats.internal_stop_positions_label(),
         });
     }
@@ -1285,12 +1288,17 @@ fn append_translated_dna_anomaly_findings(
             letters_label: None,
         });
     } else if stats.ambiguous_count > 0 {
+        let spans: Vec<ConstructSpan1> = stats
+            .ambiguous_exp_positions
+            .iter()
+            .filter_map(|&p| ConstructSpan1::from_raw_1based(p, p))
+            .collect();
         findings.push(InputValidationFinding::PartialAmbiguity {
             origin: SequenceOrigin::TranslatedDna,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             ambiguous_count: stats.ambiguous_count,
-            first_pos1: stats.first_ambiguous_exp_pos1,
+            spans,
             first_raw_pos1: stats.first_ambiguous_raw_pos1,
             letters_label: None,
         });
@@ -1404,18 +1412,18 @@ const MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS: usize = 15;
 
 struct ParsedChainAnomalyStats {
     invalid_chars: usize,
-    first_invalid_raw_pos1: Option<u32>,
+    invalid_raw_positions: Vec<u32>,
     invalid_char_samples: [u32; 4],
     invalid_char_sample_len: usize,
     formatting_line_number_tokens: usize,
     fasta_colon_chars: usize,
     gap_chars: usize,
     internal_stop_count: usize,
-    first_internal_stop_raw_pos1: Option<u32>,
+    internal_stop_raw_positions: Vec<u32>,
     internal_stop_samples: [u32; 4],
     internal_stop_sample_len: usize,
     ambiguous_count: usize,
-    first_ambiguous_exp_pos1: Option<u16>,
+    ambiguous_exp_positions: Vec<u16>,
     first_ambiguous_raw_pos1: Option<u32>,
     ambiguous_letter_mask: u8,
     canonical_20_count: usize,
@@ -1425,18 +1433,18 @@ impl ParsedChainAnomalyStats {
     fn new() -> Self {
         Self {
             invalid_chars: 0,
-            first_invalid_raw_pos1: None,
+            invalid_raw_positions: Vec::new(),
             invalid_char_samples: [0; 4],
             invalid_char_sample_len: 0,
             formatting_line_number_tokens: 0,
             fasta_colon_chars: 0,
             gap_chars: 0,
             internal_stop_count: 0,
-            first_internal_stop_raw_pos1: None,
+            internal_stop_raw_positions: Vec::new(),
             internal_stop_samples: [0; 4],
             internal_stop_sample_len: 0,
             ambiguous_count: 0,
-            first_ambiguous_exp_pos1: None,
+            ambiguous_exp_positions: Vec::new(),
             first_ambiguous_raw_pos1: None,
             ambiguous_letter_mask: 0,
             canonical_20_count: 0,
@@ -1444,8 +1452,8 @@ impl ParsedChainAnomalyStats {
     }
 
     fn record_invalid_char(&mut self, raw_pos1: u32) {
-        if self.first_invalid_raw_pos1.is_none() {
-            self.first_invalid_raw_pos1 = Some(raw_pos1);
+        if self.invalid_raw_positions.len() < MAX_FINDING_SPANS {
+            self.invalid_raw_positions.push(raw_pos1);
         }
         if self.invalid_char_sample_len < self.invalid_char_samples.len() {
             self.invalid_char_samples[self.invalid_char_sample_len] = raw_pos1;
@@ -1455,8 +1463,8 @@ impl ParsedChainAnomalyStats {
     }
 
     fn record_internal_stop_raw_pos(&mut self, raw_pos1: u32) {
-        if self.first_internal_stop_raw_pos1.is_none() {
-            self.first_internal_stop_raw_pos1 = Some(raw_pos1);
+        if self.internal_stop_raw_positions.len() < MAX_FINDING_SPANS {
+            self.internal_stop_raw_positions.push(raw_pos1);
         }
         if self.internal_stop_sample_len < self.internal_stop_samples.len() {
             self.internal_stop_samples[self.internal_stop_sample_len] = raw_pos1;
@@ -1473,9 +1481,11 @@ impl ParsedChainAnomalyStats {
             b'J' => 1u8 << 3,
             _ => return,
         };
-        if self.first_ambiguous_exp_pos1.is_none() {
-            self.first_ambiguous_exp_pos1 = Some(exp_pos1);
+        if self.first_ambiguous_raw_pos1.is_none() {
             self.first_ambiguous_raw_pos1 = Some(raw_pos1);
+        }
+        if self.ambiguous_exp_positions.len() < MAX_FINDING_SPANS {
+            self.ambiguous_exp_positions.push(exp_pos1);
         }
         self.ambiguous_letter_mask |= bit;
         self.ambiguous_count += 1;
@@ -1649,16 +1659,18 @@ fn append_parsed_chain_sequence_anomalies(
 ) {
     let residues_len = residues.len();
     if stats.internal_stop_count > 0 {
-        let span_pos1 = stats
-            .first_internal_stop_raw_pos1
-            .and_then(|raw| coord_map.raw_to_expressed_anchor(raw))
-            .map(ConstructPos1::get);
+        let spans: Vec<ConstructSpan1> = stats
+            .internal_stop_raw_positions
+            .iter()
+            .filter_map(|&raw| coord_map.raw_to_expressed_anchor(raw))
+            .filter_map(|pos| ConstructSpan1::try_new(pos, pos))
+            .collect();
         findings.push(InputValidationFinding::InternalStopCodons {
             origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
-            first_pos1: span_pos1,
+            spans,
             positions_label: stats.internal_stop_positions_label(),
         });
     }
@@ -1677,16 +1689,25 @@ fn append_parsed_chain_sequence_anomalies(
             letters_label: Some(stats.ambiguous_letters_label()),
         });
     } else if stats.ambiguous_count > 0 {
-        let clamped_exp_pos1 = stats.first_ambiguous_exp_pos1.and_then(|p| {
-            let max_u16 = u16::try_from(residues_len).unwrap_or(u16::MAX);
-            (max_u16 > 0).then(|| p.min(max_u16))
-        });
+        let max_u16 = u16::try_from(residues_len).unwrap_or(u16::MAX);
+        let spans: Vec<ConstructSpan1> = if max_u16 > 0 {
+            stats
+                .ambiguous_exp_positions
+                .iter()
+                .filter_map(|&p| {
+                    let clamped = p.min(max_u16);
+                    ConstructSpan1::from_raw_1based(clamped, clamped)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         findings.push(InputValidationFinding::PartialAmbiguity {
             origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             ambiguous_count: stats.ambiguous_count,
-            first_pos1: clamped_exp_pos1,
+            spans,
             first_raw_pos1: stats.first_ambiguous_raw_pos1,
             letters_label: Some(stats.ambiguous_letters_label()),
         });
@@ -1760,15 +1781,17 @@ fn append_parsed_chain_formatting_anomalies(
         });
     }
     if stats.invalid_chars > 0 {
-        let first_pos1 = stats
-            .first_invalid_raw_pos1
-            .and_then(|raw| coord_map.raw_to_expressed_anchor(raw))
-            .map(ConstructPos1::get);
+        let spans: Vec<ConstructSpan1> = stats
+            .invalid_raw_positions
+            .iter()
+            .filter_map(|&raw| coord_map.raw_to_expressed_anchor(raw))
+            .filter_map(|pos| ConstructSpan1::try_new(pos, pos))
+            .collect();
         findings.push(InputValidationFinding::NonIupacCharactersStripped {
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             invalid_chars: stats.invalid_chars,
-            first_pos1,
+            spans,
             positions_label: stats.invalid_char_positions_label(),
         });
     } else if stats.formatting_line_number_tokens > 0 {
@@ -1780,35 +1803,29 @@ fn append_parsed_chain_formatting_anomalies(
     }
 }
 
-pub(crate) fn invalid_sequence_input_reason_and_remediation(
+pub(crate) fn invalid_sequence_input_reason(
     rejection: RawInputRejectionKind,
     alphabet: RawInputAlphabet,
-) -> (&'static str, &'static str) {
+) -> &'static str {
     match (rejection, alphabet) {
-        (RawInputRejectionKind::PastedAccession, RawInputAlphabet::Protein) => (
-            "looks like a database accession identifier rather than an amino acid sequence",
-            "Resolve database accessions to their amino acid sequence first (via accession lookup or UniProt/PDB fetch) and submit the FASTA or raw protein sequence, or supply the accession as `parent` alongside `mutations` or `scan_mutagenesis_span`.",
-        ),
-        (RawInputRejectionKind::PastedAccession, RawInputAlphabet::Nucleotide) => (
-            "looks like a database accession identifier rather than a DNA/RNA nucleotide sequence",
-            "Resolve database accessions to their DNA/RNA coding sequence (or set translate_dna=false and submit the protein amino acid sequence, or supply the accession as `parent` alongside `mutations` or `scan_mutagenesis_span`).",
-        ),
-        (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Protein) => (
-            "appears to be non-sequence prose or invalid markup rather than an amino acid sequence",
-            "Submit one or more valid protein sequences in FASTA (>header\\nSEQUENCE) or raw amino acid format (resolve database accessions to their amino acid sequence first).",
-        ),
-        (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Nucleotide) => (
-            "appears to be non-sequence prose or invalid markup rather than a DNA/RNA nucleotide sequence",
-            "Submit one or more valid IUPAC DNA/RNA nucleotide sequences in FASTA (>header\\nSEQUENCE) or raw A/C/G/T/U format when translate_dna=true (or set translate_dna=false for protein sequences).",
-        ),
-        (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Protein) => (
-            "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than 1-letter amino acid notation",
-            "Convert 3-letter amino acid codes to canonical 1-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly -> MSHG) before submitting for construct audit.",
-        ),
-        (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Nucleotide) => (
-            "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than a DNA/RNA nucleotide sequence",
-            "Submit a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U) when translate_dna=true, or convert 3-letter amino acid codes to 1-letter IUPAC amino acids with translate_dna=false.",
-        ),
+        (RawInputRejectionKind::PastedAccession, RawInputAlphabet::Protein) => {
+            "looks like a database accession identifier rather than an amino acid sequence"
+        }
+        (RawInputRejectionKind::PastedAccession, RawInputAlphabet::Nucleotide) => {
+            "looks like a database accession identifier rather than a DNA/RNA nucleotide sequence"
+        }
+        (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Protein) => {
+            "appears to be non-sequence prose or invalid markup rather than an amino acid sequence"
+        }
+        (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Nucleotide) => {
+            "appears to be non-sequence prose or invalid markup rather than a DNA/RNA nucleotide sequence"
+        }
+        (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Protein) => {
+            "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than 1-letter amino acid notation"
+        }
+        (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Nucleotide) => {
+            "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than a DNA/RNA nucleotide sequence"
+        }
     }
 }
 
@@ -1996,200 +2013,82 @@ fn parse_single_audit_chain_record(
 
 pub(super) fn finalize_empty_audit_report(
     policy: crate::dto::AuditPolicyContext,
-    issues: Vec<AuditIssueDto>,
+    conflicts: Vec<AuditConflictDto>,
+    observations: Vec<AuditObservationDto>,
 ) -> ConstructAuditReportDto {
     let mut rep = ConstructAuditReportDto {
-        status: ConstructPreFlightStatus::Error,
+        evidence_coverage: EvidenceCoverageDto::default(),
         intent: policy.intent,
         host: policy.host,
-        issues,
+        conflicts,
+        observations,
         ..Default::default()
     };
     recompute_normalized_report_counts_and_sort(&mut rep);
     rep
 }
 
-/// Returns `true` for complex-level cross-chain incompatibility diagnostics (`chain_id == None`)
-/// that must escalate `report.status` without poisoning individual clean chains' `chain.status`
-/// (`INV-P2-3B-COMPLEX-COMPARTMENT-CHAIN-SCOPE-1`).
-#[inline]
-const fn is_complex_scoped_non_chain_status_issue(issue: &AuditIssueDto) -> bool {
-    issue.chain_id.is_none()
-        && matches!(
-            issue.code,
-            crate::diagnostics::AuditIssueCode::MultimerCompartmentConflict
-        )
-}
-
-fn chain_own_issue_counts(issues: &[AuditIssueDto], chain_id: u32) -> (usize, usize) {
-    let mut c_err = 0usize;
-    let mut c_warn = 0usize;
-    for d in issues {
-        if d.affects_chain(chain_id) && !is_complex_scoped_non_chain_status_issue(d) {
-            match d.severity {
-                AuditIssueSeverity::Error => c_err += 1,
-                AuditIssueSeverity::Warning => c_warn += 1,
-                AuditIssueSeverity::Info => {}
-            }
-        }
-    }
-    (c_err, c_warn)
-}
-
-fn chain_inherited_issue_counts(
-    issues: &[AuditIssueDto],
-    chain_id: u32,
-    rep_id: u32,
-) -> (usize, usize) {
-    let mut superseded_mask = 0u16;
-    for d in issues {
-        if d.chain_id == Some(chain_id)
-            && d.category != ConstructDiagnosticCategory::InputValidation
-        {
-            superseded_mask |= 1u16 << (d.category as u8);
-        }
-    }
-    let mut rep_err = 0usize;
-    let mut rep_warn = 0usize;
-    for d in issues {
-        if d.chain_id == Some(rep_id)
-            && d.category != ConstructDiagnosticCategory::InputValidation
-            && (superseded_mask & (1u16 << (d.category as u8))) == 0
-        {
-            match d.severity {
-                AuditIssueSeverity::Error => rep_err += 1,
-                AuditIssueSeverity::Warning => rep_warn += 1,
-                AuditIssueSeverity::Info => {}
-            }
-        }
-    }
-    (rep_err, rep_warn)
-}
-
-pub(crate) fn sort_issues_slice(issues: &mut [AuditIssueDto]) {
-    issues.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.chain_id.cmp(&b.chain_id))
+pub(crate) fn sort_conflicts_slice(conflicts: &mut [AuditConflictDto]) {
+    conflicts.sort_by(|a, b| {
+        a.chain_id
+            .cmp(&b.chain_id)
             .then_with(|| (a.category as u8).cmp(&(b.category as u8)))
             .then_with(|| a.code.cmp(&b.code))
-            .then_with(|| a.span.cmp(&b.span))
+            .then_with(|| a.spans.first().cmp(&b.spans.first()))
+            .then_with(|| a.message.cmp(&b.message))
     });
 }
 
-/// Canonical `Summary`-invariant predicate determining whether a chain received real homology
-/// conservation/fitness OR 3D structural verification coverage (`INV-TRUST-UNVERIFIED-5`).
-///
-/// A weak partial `UniRef30` hit where evolutionary conservation, fitness, AND 3D structure were
-/// ALL skipped returns `false`, forcing `ConstructPreFlightStatus::Unverified` (never
-/// `NoIssuesFound`) across `Full`, `Standard`, and `Summary` detail levels.
-#[must_use]
-pub(crate) fn report_chain_has_verification_coverage(
-    report: &ConstructAuditReportDto,
-    chain_id: u32,
-) -> bool {
-    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
-    let Some(resolved) = report.resolve_chain(chain_id) else {
-        return false;
-    };
-    let has_3d = resolved.surface_audit.is_some()
-        || resolved.primary_template.is_some()
-        || report
-            .checks
-            .chain_passed_has(resolved.chain_id, AuditPassCode::Surface3dAndCysPass);
-    if has_3d {
-        return true;
-    }
-    let skipped_3d_on_cys_rich = resolved.cys_count >= 2
-        && !report
-            .checks
-            .chain_passed_has(resolved.chain_id, AuditPassCode::Cysteine1dCountPass)
-        && report.checks.skipped.iter().any(|s| {
-            s.code == AuditSkippedCode::Surface3dSkipped && s.chain_id == Some(resolved.chain_id)
-        });
-    if skipped_3d_on_cys_rich {
-        return false;
-    }
-    resolved.has_verification_coverage()
+pub(crate) fn sort_observations_slice(observations: &mut [AuditObservationDto]) {
+    observations.sort_by(|a, b| {
+        a.chain_id
+            .cmp(&b.chain_id)
+            .then_with(|| (a.category as u8).cmp(&(b.category as u8)))
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.spans.first().cmp(&b.spans.first()))
+            .then_with(|| a.message.cmp(&b.message))
+    });
 }
 
-/// Returns `true` for 1D heuristic pass codes that must be suppressed on unverified chains so
-/// unverified sequences (`MWCHYNFQPK × 14`) never inflate `pass_count` (`INV-TRUST-UNVERIFIED-5`).
-#[inline]
-const fn is_vacuous_unverified_pass(code: crate::diagnostics::AuditPassCode) -> bool {
-    matches!(code, crate::diagnostics::AuditPassCode::Cysteine1dCountPass)
-}
-
-fn strip_unverified_vacuous_passes(report: &mut ConstructAuditReportDto, verified_flags: &[bool]) {
-    let unverified_chain_ids: Vec<u32> = report
-        .chains
-        .iter()
-        .zip(verified_flags.iter().copied())
-        .filter_map(|(ch, is_v)| (!is_v).then_some(ch.chain_id))
-        .collect();
-    if unverified_chain_ids.is_empty() {
-        return;
-    }
-    for entry in &mut report.checks.chain_passed {
-        if unverified_chain_ids.contains(&entry.chain_id) {
-            entry.codes.retain(|&c| !is_vacuous_unverified_pass(c));
-        }
-    }
-    report
-        .checks
-        .passed
-        .retain(|&c| c != crate::diagnostics::AuditPassCode::PdbNovelTargetPass);
+pub(crate) fn sort_and_dedup_skipped_slice(skipped: &mut Vec<SkippedCheckDto>) {
+    skipped.sort_by(|a, b| {
+        a.chain_id
+            .cmp(&b.chain_id)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    skipped.dedup();
 }
 
 pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
-    sort_issues_slice(&mut report.issues);
+    sort_conflicts_slice(&mut report.conflicts);
+    sort_observations_slice(&mut report.observations);
+    sort_and_dedup_skipped_slice(&mut report.skipped);
 
-    let verified_flags: Vec<bool> = report
+    report.conflict_count = report.conflicts.len();
+    report.observation_count = report.observations.len();
+    report.skipped_count = report.skipped.len();
+
+    // Compute per-chain orthogonal evidence coverage from resolved (homomer-representative)
+    // live unstripped fields BEFORE `project_chain_for_detail` strips `domains`/`surface_audit`
+    // (`INV-W5B-COVERAGE-SUMMARY-INVARIANT-2`). Preserve an already-materialized coverage
+    // snapshot so re-projecting an already-projected `Summary` report stays strictly idempotent.
+    let coverages: Vec<EvidenceCoverageDto> = report
         .chains
         .iter()
-        .map(|ch| report_chain_has_verification_coverage(report, ch.chain_id))
+        .map(|ch| {
+            let resolved = report.resolve_chain(ch.chain_id).unwrap_or(ch);
+            if resolved.evidence_coverage == EvidenceCoverageDto::none() {
+                EvidenceCoverageDto::from_chain(resolved)
+            } else {
+                resolved.evidence_coverage
+            }
+        })
         .collect();
-    strip_unverified_vacuous_passes(report, &verified_flags);
-
-    report.checks.sort_and_dedup();
-
-    let mut error_count = 0usize;
-    let mut warning_count = 0usize;
-    let mut info_count = 0usize;
-    for d in &report.issues {
-        match d.severity {
-            AuditIssueSeverity::Error => error_count += 1,
-            AuditIssueSeverity::Warning => warning_count += 1,
-            AuditIssueSeverity::Info => info_count += 1,
-        }
+    for (chain, cov) in report.chains.iter_mut().zip(coverages.iter().copied()) {
+        chain.evidence_coverage = cov;
     }
-    report.error_count = error_count;
-    report.warning_count = warning_count;
-    report.info_count = info_count;
-    report.pass_count = report.checks.pass_count();
-    report.skipped_count = report.checks.skipped.len();
-
-    for (chain, is_verified) in report.chains.iter_mut().zip(verified_flags) {
-        let (own_err, own_warn) = chain_own_issue_counts(&report.issues, chain.chain_id);
-        let (rep_err, rep_warn) = chain.identical_to_chain_id.map_or((0, 0), |rep_id| {
-            chain_inherited_issue_counts(&report.issues, chain.chain_id, rep_id)
-        });
-        chain.status = ConstructPreFlightStatus::from_counts_and_verification(
-            own_err.saturating_add(rep_err),
-            own_warn.saturating_add(rep_warn),
-            is_verified,
-        );
-    }
-    let all_chains_verified = !report.chains.is_empty()
-        && report
-            .chains
-            .iter()
-            .all(|c| c.status != ConstructPreFlightStatus::Unverified);
-    report.status = ConstructPreFlightStatus::from_counts_and_verification(
-        report.error_count,
-        report.warning_count,
-        all_chains_verified,
-    );
+    report.evidence_coverage = EvidenceCoverageDto::rollup_min(coverages);
 }
 
 fn project_chain_for_detail(

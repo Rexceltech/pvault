@@ -19,7 +19,7 @@ use pvault_3d::mpnn::{
     MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind, canonical_tensor_lengths_for_kind,
     serialize_mpnn_weights,
 };
-use pvault_audit::{AuditIssueCode, ConstructAuditQuery, VaultAuditExt};
+use pvault_audit::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
 use pvault_core::biophysics::{AaComposition, ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::dna::{
     DnaCodonHost, DnaInputMode, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
@@ -227,8 +227,10 @@ fn bug1_1_mutant_cys_template_abstains_partner_free_thiol_and_bug1_3_expressed_r
         .expect("cleavage_profile 1d");
     let em_1d = rep_1d.chains[0].exact_mass.as_ref().expect("exact_mass 1d");
     assert!(
-        (f64::from(cp_1d.expressed_mw_da) - em_1d.expressed.average_da).abs() <= 0.01,
-        "1D expressed_mw_da ({}) must match exact_mass.expressed ({})",
+        (f64::from(cp_1d.expressed_mw_da.expect("expressed_mw_da")) - em_1d.expressed.average_da)
+            .abs()
+            <= 0.01,
+        "1D expressed_mw_da ({:?}) must match exact_mass.expressed ({})",
         cp_1d.expressed_mw_da,
         em_1d.expressed.average_da
     );
@@ -255,8 +257,10 @@ fn bug1_1_mutant_cys_template_abstains_partner_free_thiol_and_bug1_3_expressed_r
         .expect("cleavage_profile 3d");
     let em_3d = rep_3d.chains[0].exact_mass.as_ref().expect("exact_mass 3d");
     assert!(
-        (f64::from(cp_3d.expressed_mw_da) - em_3d.expressed.average_da).abs() <= 0.01,
-        "3D expressed_mw_da ({}) must match exact_mass.expressed ({})",
+        (f64::from(cp_3d.expressed_mw_da.expect("expressed_mw_da")) - em_3d.expressed.average_da)
+            .abs()
+            <= 0.01,
+        "3D expressed_mw_da ({:?}) must match exact_mass.expressed ({})",
         cp_3d.expressed_mw_da,
         em_3d.expressed.average_da
     );
@@ -281,8 +285,9 @@ fn bug1_1_mutant_cys_template_abstains_partner_free_thiol_and_bug1_3_expressed_r
     );
     if let Some(mat_ox) = em_3d.mature_oxidized.as_ref() {
         assert!(
-            (f64::from(cp_3d.mature_mw_da) - mat_ox.average_da).abs() <= 0.01,
-            "3D mature_mw_da ({}) must match exact_mass.mature_oxidized ({})",
+            (f64::from(cp_3d.mature_mw_da.expect("mature_mw_da")) - mat_ox.average_da).abs()
+                <= 0.01,
+            "3D mature_mw_da ({:?}) must match exact_mass.mature_oxidized ({})",
             cp_3d.mature_mw_da,
             mat_ox.average_da
         );
@@ -314,11 +319,11 @@ fn bug1_2_parent_plus_mismatched_cluster_audits_parent_and_emits_mismatch() {
         P53_DISTINCT_100.len()
     );
     assert!(
-        rep.issues
+        rep.observations
             .iter()
-            .any(|i| i.code == AuditIssueCode::ClusterHomologyMismatch),
+            .any(|i| i.code == AuditObservationCode::ClusterHomologyMismatch),
         "Must emit CLUSTER_HOMOLOGY_MISMATCH when pinned cluster disagrees with parent: {:?}",
-        rep.issues
+        rep.observations
     );
 }
 
@@ -473,11 +478,11 @@ fn gap2_9a_dna_five_prime_utr_uorf_no_internal_stop_vs_premature_nonsense_stop()
     let rep_cross = svc.audit_construct(&q_cross).expect("cross-frame uORF");
     assert!(
         !rep_cross
-            .issues
+            .conflicts
             .iter()
-            .any(|i| i.code == AuditIssueCode::InternalStopCodon),
+            .any(|i| i.code == AuditConflictCode::InternalStopCodon),
         "Cross-frame 5' UTR uORF must NOT emit INTERNAL_STOP_CODON: {:?}",
-        rep_cross.issues
+        rep_cross.conflicts
     );
 
     // Case 2: In-frame 5' UTR uORF + 21 bp UTR with Kozak before main ATG.
@@ -487,11 +492,11 @@ fn gap2_9a_dna_five_prime_utr_uorf_no_internal_stop_vs_premature_nonsense_stop()
     let rep_in = svc.audit_construct(&q_in).expect("in-frame uORF");
     assert!(
         !rep_in
-            .issues
+            .conflicts
             .iter()
-            .any(|i| i.code == AuditIssueCode::InternalStopCodon),
+            .any(|i| i.code == AuditConflictCode::InternalStopCodon),
         "In-frame 5' UTR uORF with Kozak before main CDS must NOT emit INTERNAL_STOP_CODON: {:?}",
-        rep_in.issues
+        rep_in.conflicts
     );
 
     // Case 3: Genuine premature nonsense stop at codon 10 inside CDS -> MUST emit INTERNAL_STOP_CODON.
@@ -503,10 +508,10 @@ fn gap2_9a_dna_five_prime_utr_uorf_no_internal_stop_vs_premature_nonsense_stop()
     let rep_stop = svc.audit_construct(&q_stop).expect("premature stop");
     assert!(
         rep_stop
-            .issues
+            .conflicts
             .iter()
-            .any(|i| i.code == AuditIssueCode::InternalStopCodon),
+            .any(|i| i.code == AuditConflictCode::InternalStopCodon),
         "Genuine premature nonsense stop MUST emit INTERNAL_STOP_CODON: {:?}",
-        rep_stop.issues
+        rep_stop.conflicts
     );
 }

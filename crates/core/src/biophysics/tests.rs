@@ -2251,12 +2251,12 @@ fn test_bjellqvist_masked_cys_analytical_differential_and_cleavage_parity() {
     let buf_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 4);
 
     assert_eq!(
-        masked_prof.expressed_mw_da.to_bits(),
-        unmasked_prof.expressed_mw_da.to_bits()
+        masked_prof.expressed_mw_da.map(f32::to_bits),
+        unmasked_prof.expressed_mw_da.map(f32::to_bits)
     );
     assert_eq!(
-        masked_prof.mature_mw_da.to_bits(),
-        unmasked_prof.mature_mw_da.to_bits()
+        masked_prof.mature_mw_da.map(f32::to_bits),
+        unmasked_prof.mature_mw_da.map(f32::to_bits)
     );
     assert_eq!(
         masked_prof.expressed_a280_molar,

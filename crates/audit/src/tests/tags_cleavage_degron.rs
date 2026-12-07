@@ -5,10 +5,10 @@ use super::fixtures::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical;
 use crate::chain_eval::{
-    ChainTopologyClass, CladeEvalOutcome, FitnessEvalOutcome, ReferenceAccessionTier,
-    ResolvedSignalPeptide, SurfaceCysEval, TradeoffConservationSignal,
+    CladeEvalOutcome, FitnessEvalOutcome, ReferenceAccessionTier, ResolvedSignalPeptide,
+    SurfaceCysEval, TradeoffConservationSignal,
 };
-use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
+use crate::diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 use crate::dto::{
     CleavageMatureProfileDto, CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery,
     ConstructDomainSource,
@@ -17,11 +17,10 @@ use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use crate::{AuditDetailLevel, AuditPolicyContext};
 use pvault_core::biophysics::{
     BlockedProteaseSiteDto, CleavageEvalOptions, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, DetectedTerminalTagDto,
-    EffectiveExpressionHost, ExpressionHost, SignalPeptideOverride, TagTerminus,
-    TerminalCapEvalRequest, TerminalTagKind, evaluate_cleavage_and_mature_profile_with_options,
-    evaluate_isoelectric_buffer_audit, evaluate_target_core_boundary_caps,
-    scan_terminal_engineering_cassettes,
+    ConstructDiagnosticCategory, DetectedTerminalTagDto, ExpressionHost, SignalPeptideOverride,
+    TagTerminus, TerminalCapEvalRequest, TerminalTagKind,
+    evaluate_cleavage_and_mature_profile_with_options, evaluate_isoelectric_buffer_audit,
+    evaluate_target_core_boundary_caps, scan_terminal_engineering_cassettes,
 };
 use pvault_core::epistasis::{
     BatchRankingMode, MutationalEffectClass, parse_labeled_construct_sequence_tolerant,
@@ -281,7 +280,7 @@ fn pass1_p0_1_blocked_protease_search_cargo_strips_tag_and_marks_p1_prime_scar()
     assert_eq!(rep.chains[0].matched_accession.as_deref(), Some("P00720"));
     assert_has_code(
         &rep.all_diagnostics(),
-        AuditIssueCode::BlockedProteaseCleavageSite,
+        AuditConflictCode::BlockedProteaseCleavageSite,
         "blocked TEV",
     );
 }
@@ -324,19 +323,17 @@ fn pass1_p0_7_reference_accession_tier_prefers_reviewed_swissprot_over_uniparc()
 
 #[test]
 fn pass1_p1_1_affects_chain_rolls_complex_diagnostics_into_chain_status() {
-    let diag = crate::AuditIssueDto::for_complex(
-        crate::AuditIssueSeverity::Warning,
-        AuditIssueCode::FeSClusterO2LabileWarn,
+    let diag = crate::AuditObservationDto::for_complex(
+        AuditObservationCode::FeSClusterO2LabileWarn,
         "Fe-S cluster is O2-labile".to_owned(),
     )
     .with_chain_ids(vec![2]);
     assert!(!diag.affects_chain(1) && diag.affects_chain(2) && !diag.affects_chain(3));
 
-    let single = crate::AuditIssueDto::for_chain(
+    let single = crate::AuditConflictDto::for_chain(
         1,
-        crate::AuditIssueSeverity::Error,
-        None,
-        AuditIssueCode::NucleotideLikeSequence,
+        Vec::new(),
+        AuditConflictCode::NucleotideLikeSequence,
         "DNA".to_owned(),
     );
     assert!(single.affects_chain(1) && !single.affects_chain(2));
@@ -405,7 +402,7 @@ fn pass1_p1_8_tolerant_batch_empty_dna_unaligned_and_aligned_ranking() {
     let rep = svc.audit_construct(&q).expect("audit tolerant batch");
     assert_has_code(
         &rep.all_diagnostics(),
-        AuditIssueCode::EmptySequence,
+        AuditConflictCode::EmptySequence,
         "leading empty batch",
     );
 
@@ -559,7 +556,7 @@ fn rm144_cytosolic_eukaryotic_hosts_forbid_ecoli_remediation() {
         );
         let all = report.all_diagnostics();
         for d in &all {
-            let text = format!("{} {}", d.message, d.remediation.as_deref().unwrap_or(""));
+            let text = &d.message;
             for forbidden in [
                 "16-18",
                 "16–18",
@@ -614,25 +611,18 @@ fn rm144_secreted_nglyc_inventory_and_membrane_host_guidance() {
         ExpressionHost::Insect,
         AuditDetailLevel::Full,
     );
-    assert_has_code(
-        &rep_tm.all_diagnostics(),
-        AuditPassCode::TmTopologyConfirmed,
+    assert!(rep_tm.chains[0].tm_helices >= 1);
+    assert_no_conflict(
+        &rep_tm,
+        AuditConflictCode::NoTmInMembraneIntent,
         "insect mem",
     );
     assert_coherent(&rep_tm, "insect mem");
-    let raw_tm = build_test_chain_diagnostics_with_motifs_and_host(
-        &rep_tm.chains[0],
-        ConstructCompartmentIntent::Membrane,
-        ExpressionHost::Insect,
-        &[],
-    );
-    let tm_ok = find_code(&raw_tm, AuditPassCode::TmTopologyConfirmed).expect("raw TM pass");
-    assert_eq!(tm_ok.severity, ConstructDiagnosticSeverity::Pass);
 }
 
 #[test]
 fn rm144_fe_s_cofactor_host_remediation_hygiene() {
-    // Fe-S O2-labile cofactor warning omits isc/suf & SHuffle under Mammalian, keeps under EColi
+    // Fe-S O2-labile cofactor observation emits factual O2-sensitivity note without host prescriptions
     let mut fe_s_ann = CofactorAnnotationDto::new(
         "4Fe-4S",
         CofactorClass::ProstheticMetalOrRedox,
@@ -640,22 +630,15 @@ fn rm144_fe_s_cofactor_host_remediation_hygiene() {
         false,
     );
     fe_s_ann.chain_ids = vec![1];
-    let fes_text = |eff: EffectiveExpressionHost| {
-        let mut out = DiagnosticSink::new();
-        crate::diagnostics::multimer::emit_classified_cofactor_diagnostics_with_host(
-            std::slice::from_ref(&fe_s_ann),
-            eff,
-            &mut out,
-        );
-        flatten_check_emissions(&out.into_emissions(), &[])
-            .iter()
-            .map(|d| format!("{} {}", d.message, d.remediation.as_deref().unwrap_or("")))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let mam_text = fes_text(EffectiveExpressionHost::Mammalian);
-    assert!(!mam_text.contains("isc/suf") && !mam_text.contains("SHuffle"));
-    assert!(fes_text(EffectiveExpressionHost::EColi).contains("isc/suf"));
+    let mut out = DiagnosticSink::new();
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        std::slice::from_ref(&fe_s_ann),
+        &mut out,
+    );
+    let diags = flatten_check_emissions(&out.into_emissions(), &[]);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, AuditObservationCode::FeSClusterO2LabileWarn);
+    assert!(!diags[0].message.contains("SHuffle"));
 }
 
 // =============================================================================
@@ -678,9 +661,9 @@ fn rw6_his6_tev_gfp_internal_enlyfqs_emits_endogenous_protease_site_not_cterm_te
         .expect("cleavage_profile");
     assert_eq!(cp.c_cleavage_pos, None);
     assert_eq!(cp.n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
-    assert_has_issue(
+    assert_has_observation(
         &report,
-        AuditIssueCode::EndogenousProteaseCleavageSite,
+        AuditObservationCode::EndogenousProteaseCleavageSite,
         "rw6",
     );
 }
@@ -785,7 +768,11 @@ fn rw13_heterotagged_homodimer_permutation_invariance_and_true_paralog_separatio
             (None, None)
         );
         assert_ne!(rep.chains[0].seq_len, rep.chains[1].seq_len);
-        assert_no_issue(rep, AuditIssueCode::ParalogousSubunitCompetition, label);
+        assert_no_observation(
+            rep,
+            AuditObservationCode::ParalogousSubunitCompetition,
+            label,
+        );
         assert_eq!(
             rep.chains[0].primary_template, rep.chains[1].primary_template,
             "{label} symmetric"
@@ -813,7 +800,11 @@ fn rw13_heterotagged_homodimer_permutation_invariance_and_true_paralog_separatio
             ),
             (None, None)
         );
-        assert_no_issue(&rep, AuditIssueCode::ParalogousSubunitCompetition, label);
+        assert_no_observation(
+            &rep,
+            AuditObservationCode::ParalogousSubunitCompetition,
+            label,
+        );
     }
 
     // 3. True competing paralogs on single-copy 1GFL_A still emit PARALOGOUS_SUBUNIT_COMPETITION
@@ -821,9 +812,9 @@ fn rw13_heterotagged_homodimer_permutation_invariance_and_true_paralog_separatio
         &svc,
         &format!(">GFP_WT\n{CANONICAL_EGFP}\n>GFP_PARALOG\n{paralog_str}\n"),
     );
-    assert_has_issue(
+    assert_has_observation(
         &rep_paralog,
-        AuditIssueCode::ParalogousSubunitCompetition,
+        AuditObservationCode::ParalogousSubunitCompetition,
         "true paralogs",
     );
 }
@@ -863,7 +854,7 @@ fn wave1a_req3_iterative_n_terminal_cleavage_peel_his6_sumo_tev_gfp() {
     assert_eq!(cp.target_core_span.map(|s| s.start_1based()), Some(126));
     assert_eq!((cp.neo_n_terminus, cp.nt_pyroglutamate_risk), ('G', false));
     let diags = rep.all_diagnostics();
-    assert_no_code(&diags, AuditIssueCode::NeoNtermPyroglutamate, "peel");
+    assert_no_code(&diags, AuditObservationCode::NeoNtermPyroglutamate, "peel");
 }
 
 #[test]
@@ -1090,7 +1081,10 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
             .any(|t| t.display_string() == "N-term MBP")
     );
     assert_eq!(ch.cp().n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
-    assert!(ch.cp().expressed_mw_da > 65_000.0 && ch.cp().mature_mw_da < 30_000.0);
+    assert!(
+        ch.cp().expressed_mw_da.expect("expressed mw") > 65_000.0
+            && ch.cp().mature_mw_da.expect("mature mw") < 30_000.0
+    );
     assert_eq!(
         (ch.matched_accession.as_deref(), ch.family_name.as_deref()),
         (Some("P42212"), Some("GFP_Family"))
@@ -1177,7 +1171,10 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
             u16::try_from(t4l_query.len() + "GGGGS".len()).expect("core")
         ))
     );
-    assert!(cp.expressed_mw_da > 55_000.0 && cp.mature_mw_da < 25_000.0);
+    assert!(
+        cp.expressed_mw_da.expect("expressed mw") > 55_000.0
+            && cp.mature_mw_da.expect("mature mw") < 25_000.0
+    );
     let expected_buf = evaluate_isoelectric_buffer_audit(&parse_res(
         &cterm_expressed[..usize::from(expected_c_cut)],
     ));
@@ -1249,7 +1246,7 @@ fn wave2a_exogenous_sp_guards_and_windowed_dms_expressed_frame_parity() {
     );
     assert_has_code(
         &sec_rep.all_diagnostics(),
-        AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+        AuditConflictCode::MisorderedTagBeforeSignalPeptide,
         "his-sp-mbp-gfp",
     );
 
@@ -1261,7 +1258,7 @@ fn wave2a_exogenous_sp_guards_and_windowed_dms_expressed_frame_parity() {
     let cyto_diags = cyto_rep.all_diagnostics();
     assert_has_code(
         &cyto_diags,
-        AuditIssueCode::SignalPeptideInCytosolic,
+        AuditConflictCode::SignalPeptideInCytosolic,
         "sp-mbp-gfp",
     );
 
@@ -1307,7 +1304,10 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
     assert_eq!(cp1.c_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(cp1.mature_span, Some(cspan(1, 46)));
     assert_eq!(cp1.target_core_span, Some(cspan(1, 40)));
-    assert!(cp1.mature_mw_da < 10_000.0 && cp1.expressed_mw_da > 45_000.0);
+    assert!(
+        cp1.mature_mw_da.expect("mature mw") < 10_000.0
+            && cp1.expressed_mw_da.expect("expressed mw") > 45_000.0
+    );
     assert_eq!(ch1.buf().active_pi, cp1.mature_pi);
 
     // 2. His6(10)-Target(35)-TEV-MBP
@@ -1330,7 +1330,10 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
     assert_eq!(cp2.n_protease_site, None);
     assert_eq!(cp2.c_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(cp2.mature_span, Some(cspan(1, 51)));
-    assert!(cp2.mature_mw_da < 10_000.0 && (ch2.buf().active_pi - cp2.mature_pi).abs() < 1e-4);
+    assert!(
+        cp2.mature_mw_da.expect("mature mw") < 10_000.0
+            && (ch2.buf().active_pi - cp2.mature_pi).abs() < 1e-4
+    );
 
     // 3. His6-3C-Target(35)-TEV-MBP (dual cleavage inside 64-aa window)
     let rep3 = audit_fasta(
@@ -1357,7 +1360,10 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
             .any(|t| t.display_string() == "C-term MBP")
     );
     assert_eq!(cp3.mature_span, Some(cspan(17, 59)));
-    assert!(cp3.mature_mw_da < 10_000.0 && (ch3.buf().active_pi - cp3.mature_pi).abs() < 1e-4);
+    assert!(
+        cp3.mature_mw_da.expect("mature mw") < 10_000.0
+            && (ch3.buf().active_pi - cp3.mature_pi).abs() < 1e-4
+    );
 }
 
 // =============================================================================
@@ -1416,13 +1422,11 @@ fn canary_p0_5_misordered_tags_and_fusions_before_signal_peptide_vs_valid_sp_bef
             ConstructCompartmentIntent::Secreted,
         );
         let diags = rep.all_diagnostics();
-        assert_has_code_sev(
+        assert_has_code(
             &diags,
-            AuditIssueCode::MisorderedTagBeforeSignalPeptide,
-            ConstructDiagnosticSeverity::Warning,
+            AuditConflictCode::MisorderedTagBeforeSignalPeptide,
             label,
         );
-        assert_no_code(&diags, AuditPassCode::CleavableTagDetected, label);
         let tags = &rep.chains[0].cp().detected_tags;
         assert!(
             tags.iter()
@@ -1446,15 +1450,10 @@ fn canary_p0_5_misordered_tags_and_fusions_before_signal_peptide_vs_valid_sp_bef
         ConstructCompartmentIntent::Secreted,
     );
     let valid_diags = rep_valid.all_diagnostics();
-    assert_has_code_sev(
-        &valid_diags,
-        AuditPassCode::SignalPeptideDetected,
-        ConstructDiagnosticSeverity::Pass,
-        "valid sp-tag",
-    );
+    assert!(rep_valid.chains[0].has_signal_peptide);
     assert_no_code(
         &valid_diags,
-        AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+        AuditConflictCode::MisorderedTagBeforeSignalPeptide,
         "valid sp-tag",
     );
 }
@@ -1481,23 +1480,16 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
         (Residue::P, cspan(14, 19))
     );
     let blocked_diags = rep_blocked.all_diagnostics();
-    let diag =
-        find_code(&blocked_diags, AuditIssueCode::BlockedProteaseCleavageSite).expect("blocked");
+    let diag = find_code(
+        &blocked_diags,
+        AuditConflictCode::BlockedProteaseCleavageSite,
+    )
+    .expect("blocked");
     assert_eq!(
-        (diag.severity, diag.span),
-        (ConstructDiagnosticSeverity::Warning, Some(cspan(14, 19)))
+        (diag.kind, diag.span),
+        (super::TestFindingKind::Conflict, Some(cspan(14, 19)))
     );
     assert!(diag.message.contains("position 20"), "{}", diag.message);
-    assert!(
-        diag.remediation.as_deref().is_some_and(
-            |r| r.contains("position 20") && (r.contains("P1'") || r.contains("spacer"))
-        )
-    );
-    assert_no_code(
-        &blocked_diags,
-        AuditPassCode::RetainedAffinityTagDetected,
-        "blocked",
-    );
 
     let rep_clear = audit_fasta(
         &svc,
@@ -1509,7 +1501,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     );
     assert_no_code(
         &rep_clear.all_diagnostics(),
-        AuditIssueCode::BlockedProteaseCleavageSite,
+        AuditConflictCode::BlockedProteaseCleavageSite,
         "clear",
     );
 
@@ -1523,7 +1515,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     );
     assert_no_code(
         &rep_internal.all_diagnostics(),
-        AuditIssueCode::BlockedProteaseCleavageSite,
+        AuditConflictCode::BlockedProteaseCleavageSite,
         "internal",
     );
 }
@@ -1556,7 +1548,7 @@ fn canary_p2_8_flag_tag_atomic_span_excludes_enterokinase_and_preserves_target_n
     );
     let ek_diags = rep_ek.all_diagnostics();
     let ek_diag =
-        find_code(&ek_diags, AuditIssueCode::BlockedProteaseCleavageSite).expect("EK blocked");
+        find_code(&ek_diags, AuditConflictCode::BlockedProteaseCleavageSite).expect("EK blocked");
     assert!(
         ek_diag.message.contains("position 7"),
         "{}",
@@ -1680,15 +1672,15 @@ fn canary_p0_6_homomer_symmetry_and_a2b2_hetero_fusion_separation() {
 #[test]
 fn canary_wire_adt_types_and_complex_chain_ids() {
     let diag = TestDiagnosticItem {
-        severity: ConstructDiagnosticSeverity::Warning,
+        kind: super::TestFindingKind::Conflict,
         category: ConstructDiagnosticCategory::TopologyAndIntent,
         chain_id: None,
         chain_ids: vec![1, 3],
         chain_header: None,
         span: Some(cspan(1, 50)),
-        code: TestDiagCode::Issue(AuditIssueCode::MultimerCompartmentConflict),
+        spans: vec![cspan(1, 50)],
+        code: TestDiagCode::Conflict(AuditConflictCode::MultimerCompartmentConflict),
         message: "Compartment conflict".to_owned(),
-        remediation: Some("Align compartment intent".to_owned()),
         action_kind: Some(DiagnosticActionKind::StripSignal),
         action_payload: Some("25:50".to_owned()),
         posterior_probability: None,
@@ -1771,25 +1763,25 @@ fn canary_p0_1_template_bit_score_floor_and_no_spurious_multimer_cocomplex() {
     );
     assert!(multi_rep.shared_pdb_assemblies.is_empty());
 
-    let p53_warn_err =
-        |rep: &ConstructAuditReportDto| -> std::collections::BTreeSet<AuditIssueCode> {
-            rep.issues
+    let p53_finding_codes =
+        |rep: &ConstructAuditReportDto| -> std::collections::BTreeSet<&'static str> {
+            rep.conflicts
                 .iter()
-                .filter(|i| {
-                    (i.chain_id == Some(1) || i.chain_ids.as_slice() == [1])
-                        && matches!(
-                            i.severity,
-                            AuditIssueSeverity::Warning | AuditIssueSeverity::Error
-                        )
-                })
-                .map(|i| i.code)
+                .filter(|c| c.chain_id == Some(1) || c.chain_ids.as_slice() == [1])
+                .map(|c| c.code.as_str())
+                .chain(
+                    rep.observations
+                        .iter()
+                        .filter(|o| o.chain_id == Some(1) || o.chain_ids.as_slice() == [1])
+                        .map(|o| o.code.as_str()),
+                )
                 .collect()
         };
-    let multi_codes = p53_warn_err(&multi_rep);
-    for code in p53_warn_err(&mono_rep) {
+    let multi_codes = p53_finding_codes(&multi_rep);
+    for code in p53_finding_codes(&mono_rep) {
         assert!(
-            multi_codes.contains(&code),
-            "unrelated chains suppressed P53 warning {code:?}"
+            multi_codes.contains(code),
+            "unrelated chains suppressed P53 finding {code}"
         );
     }
 }
@@ -1830,7 +1822,7 @@ fn canary_p0_2_and_p1_2_fitness_lockstep_and_wt_conservative_demotion() {
     let anch_diags = rep_anchored.all_diagnostics();
     let fit_diag = find_code(
         &anch_diags,
-        AuditIssueCode::EvolutionaryFitnessDestabilizing,
+        AuditObservationCode::EvolutionaryFitnessDestabilizing,
     )
     .expect("fitness destab");
     assert!(
@@ -1859,7 +1851,6 @@ fn canary_p0_2_and_p2_1_reference_anchor_prose() {
         cluster_homologs: 20,
         neff: 12.0,
         aligned_pct_id: 95.0,
-        aligned_cols: 60,
         aligned_span: None,
         unaudited_segments: Vec::new(),
         tradeoff_signal: TradeoffConservationSignal::None,
@@ -1890,7 +1881,6 @@ fn canary_p0_2_and_p2_1_reference_anchor_prose() {
         cluster_homologs: 20,
         neff: 12.0,
         aligned_pct_id: 98.0,
-        aligned_cols: 60,
         aligned_span: None,
         unaudited_segments: Vec::new(),
         tradeoff_signal: TradeoffConservationSignal::None,
@@ -1913,7 +1903,7 @@ fn canary_p0_2_and_p2_1_reference_anchor_prose() {
     let unanchored_diags = emit_clade(unanchored_clade, unanchored_fitness);
     let unanch_fit = find_code(
         &unanchored_diags,
-        AuditIssueCode::EvolutionaryFitnessDestabilizing,
+        AuditObservationCode::EvolutionaryFitnessDestabilizing,
     )
     .expect("unanch");
     assert!(
@@ -2055,7 +2045,7 @@ fn misordered_sp_clamps_unclamped_tag_span_to_cleavage_pos() {
         secreted: AuditPolicyContext,
         resolved_sp: ResolvedSignalPeptide,
     ) -> TerminalArchitecture<'_> {
-        TerminalArchitecture::from_chain(ch, secreted, ChainTopologyClass::Globular, resolved_sp)
+        TerminalArchitecture::from_chain(ch, secreted, resolved_sp)
     }
     let mut chain = term_arch_stub_chain(154);
     chain.cleavage_profile = Some(CleavageMatureProfileDto {
@@ -2088,7 +2078,7 @@ fn misordered_sp_clamps_unclamped_tag_span_to_cleavage_pos() {
     let flat_diags = flatten_check_emissions(&diags.into_emissions(), std::slice::from_ref(&chain));
     let diag = find_code(
         &flat_diags,
-        AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+        AuditConflictCode::MisorderedTagBeforeSignalPeptide,
     )
     .expect("misordered");
     assert_eq!(
@@ -2237,9 +2227,9 @@ fn factor_xa_p1_prime_arg_and_pro_block_cleanly_and_disambiguate_from_hrv3c_rp()
             "{tag} label"
         );
         let diags = rep.all_diagnostics();
-        let diag = find_code(&diags, AuditIssueCode::BlockedProteaseCleavageSite)
+        let diag = find_code(&diags, AuditConflictCode::BlockedProteaseCleavageSite)
             .unwrap_or_else(|| panic!("{tag} must emit BLOCKED_PROTEASE_CLEAVAGE_SITE"));
-        assert_eq!(diag.severity, ConstructDiagnosticSeverity::Warning);
+        assert_eq!(diag.kind, super::TestFindingKind::Conflict);
         assert!(
             diag.message.contains(expected_substr),
             "{tag}: unexpected message '{}'",
@@ -2275,7 +2265,7 @@ fn factor_xa_p1_prime_arg_and_pro_block_cleanly_and_disambiguate_from_hrv3c_rp()
     // HRV-3C LEVLFQ|RP (p1_prime == R, p2_prime == P) must still emit Cordingley HRV-3C prose
     let rep_hrv_rp = audit_fasta(&svc, &format!(">HRV_RP\nMHHHHHHGGSLEVLFQRP{gfp}\n"));
     let hrv_diags = rep_hrv_rp.all_diagnostics();
-    let hrv_diag = find_code(&hrv_diags, AuditIssueCode::BlockedProteaseCleavageSite)
+    let hrv_diag = find_code(&hrv_diags, AuditConflictCode::BlockedProteaseCleavageSite)
         .expect("HRV-3C LEVLFQ|RP must block");
     assert!(
         hrv_diag.message.contains("Cordingley") && hrv_diag.message.contains("'RP'"),
@@ -2392,60 +2382,43 @@ fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
                 if intent == ConstructCompartmentIntent::Cytosolic {
                     assert_has_code(
                         &diags,
-                        AuditIssueCode::SignalPeptideInCytosolic,
+                        AuditConflictCode::SignalPeptideInCytosolic,
                         &format!("{name}/{host:?}/cytosolic"),
                     );
                     if is_mismatched {
-                        assert_has_code_sev(
+                        assert_has_code(
                             &diags,
-                            AuditIssueCode::HostExpressionIncompatibility,
-                            ConstructDiagnosticSeverity::Warning,
+                            AuditConflictCode::HostExpressionIncompatibility,
                             &format!("{name}/{host:?}/cytosolic mismatch"),
                         );
                     } else {
                         assert_no_code(
                             &diags,
-                            AuditIssueCode::HostExpressionIncompatibility,
+                            AuditConflictCode::HostExpressionIncompatibility,
                             &format!("{name}/{host:?}/cytosolic compatible"),
                         );
                     }
                 } else if is_mismatched {
-                    assert_has_code_sev(
-                        &diags,
-                        AuditIssueCode::HostExpressionIncompatibility,
-                        ConstructDiagnosticSeverity::Warning,
-                        &format!("{name}/{host:?}/{intent:?} mismatch"),
-                    );
-                    assert_no_code(
-                        &diags,
-                        AuditPassCode::SignalPeptideDetected,
-                        &format!("{name}/{host:?}/{intent:?} mismatch replaces pass"),
-                    );
-                } else {
                     assert_has_code(
                         &diags,
-                        AuditPassCode::SignalPeptideDetected,
-                        &format!("{name}/{host:?}/{intent:?}"),
+                        AuditConflictCode::HostExpressionIncompatibility,
+                        &format!("{name}/{host:?}/{intent:?} mismatch"),
                     );
+                } else {
+                    assert!(rep.chains[0].has_signal_peptide);
                     assert_no_code(
                         &diags,
-                        AuditIssueCode::HostExpressionIncompatibility,
+                        AuditConflictCode::HostExpressionIncompatibility,
                         &format!("{name}/{host:?}/{intent:?} compatible"),
                     );
                 }
 
-                // Yeast MFα prepro must report Kex2/Ste13 (never Signal peptidase I) and
-                // must never falsely emit CleavableTagDetected on a tagless construct (INV-3)
+                // Yeast MFα prepro must report Kex2/Ste13 (never Signal peptidase I)
                 if intent != ConstructCompartmentIntent::Cytosolic {
                     assert_eq!(
                         cp.n_protease_site.as_deref(),
                         Some(expected_kind.cleavage_mechanism_label()),
                         "{name} ({host:?}, {intent:?}) cleavage mechanism label"
-                    );
-                    assert_no_code(
-                        &diags,
-                        AuditPassCode::CleavableTagDetected,
-                        &format!("{name}/{host:?}/{intent:?} tagless"),
                     );
                 }
             }
@@ -2474,7 +2447,7 @@ fn misordered_and_native_mf_alpha_kex2_label() {
     let rep_mis = svc.audit_construct(&q_mis).expect("misordered MFα");
     assert_has_code(
         &rep_mis.all_diagnostics(),
-        AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+        AuditConflictCode::MisorderedTagBeforeSignalPeptide,
         "misordered_mfa",
     );
 
@@ -2551,15 +2524,9 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
             .map(|s| (s.start_1based(), s.end_1based())),
         Some((1, u16::try_from(gpx4_mtp_full.len()).expect("len")))
     );
-    assert_has_code_sev(
+    assert_has_code(
         &rep_sec.all_diagnostics(),
-        AuditIssueCode::OrganelleTransitPeptideConflict,
-        ConstructDiagnosticSeverity::Info,
-        "mito_secreted",
-    );
-    assert_no_code(
-        &rep_sec.all_diagnostics(),
-        AuditPassCode::SignalPeptideDetected,
+        AuditObservationCode::OrganelleTransitPeptideConflict,
         "mito_secreted",
     );
 
@@ -2574,7 +2541,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
     assert!(rep_cyto.chains[0].has_signal_peptide);
     assert_no_code(
         &rep_cyto.all_diagnostics(),
-        AuditIssueCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleTransitPeptideConflict,
         "mito_cytosolic",
     );
     let rep_dual = audit_req4_mito(
@@ -2587,7 +2554,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
     assert!(rep_dual.chains[0].has_signal_peptide);
     assert_no_code(
         &rep_dual.all_diagnostics(),
-        AuditIssueCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleTransitPeptideConflict,
         "dual_secreted",
     );
 }
@@ -2611,7 +2578,7 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
     );
     assert_no_code(
         &rep_igk.all_diagnostics(),
-        AuditIssueCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleTransitPeptideConflict,
         "igk_mito_fusion",
     );
 
@@ -2625,10 +2592,9 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
         0,
     );
     assert!(!rep_mbp.chains[0].has_signal_peptide);
-    assert_has_code_sev(
+    assert_has_code(
         &rep_mbp.all_diagnostics(),
-        AuditIssueCode::OrganelleTransitPeptideConflict,
-        ConstructDiagnosticSeverity::Info,
+        AuditObservationCode::OrganelleTransitPeptideConflict,
         "mbp_tev_mito",
     );
     let rep_male = audit_req4_mito(
@@ -2641,7 +2607,7 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
     assert!(rep_male.chains[0].has_signal_peptide);
     assert_no_code(
         &rep_male.all_diagnostics(),
-        AuditIssueCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleTransitPeptideConflict,
         "male_mbp_tev_mito",
     );
 }

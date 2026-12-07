@@ -1,10 +1,11 @@
 //! Construct Audit Diagnostic Prose Formatting & Write-Only Emission Boundary
 //! (`pvault_audit::diagnostics`).
 //!
-//! Translates Stage 0–3 typed ADTs into opaque [`CheckEmission`] records (`Issue` / `Pass` /
-//! `Skipped`) inside write-only [`DiagnosticSink`]s backed by three compile-time disjoint 1-byte
-//! code registries: [`AuditIssueCode`], [`AuditPassCode`], and [`AuditSkippedCode`]
-//! (`INV-AUDIT-STAGE-SSOT-4`, `INV-AUDIT-WRITEONLY-SINK-1`).
+//! Translates Stage 0–3 typed ADTs into opaque [`CheckEmission`] records (`Conflict` /
+//! `Observation` / `Skipped`) inside write-only [`DiagnosticSink`]s backed by three compile-time
+//! disjoint 1-byte code registries: [`AuditConflictCode`], [`AuditObservationCode`], and
+//! [`AuditSkippedCode`] (`INV-AUDIT-STAGE-SSOT-4`, `INV-AUDIT-WRITEONLY-SINK-1`,
+//! `INV-W5B-EPISTEMIC-DISJOINT-1`).
 
 mod codes;
 pub(crate) mod dna;
@@ -14,7 +15,7 @@ mod one_d_and_topology;
 mod sink;
 pub(crate) mod surface_and_evolution;
 
-pub use codes::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
+pub use codes::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 #[cfg(test)]
 pub(crate) use one_d_and_topology::append_signal_peptide_diagnostics;
 #[cfg(test)]
@@ -24,7 +25,7 @@ pub(crate) use sink::{DiagnosticSink, partition_check_emissions};
 use super::chain_eval::{
     AuditSuiteRequest, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
     EvaluatedChainKind, FitnessEvalOutcome, OneDDiagnosticsContext, SpCleavedCysAdjustment,
-    Structural3dRegime, StructuredLiabilityMotif, SurfaceCysEval, VaultDepthClass,
+    StructuredLiabilityMotif, SurfaceCysEval, VaultDepthClass,
 };
 use super::dto::{AuditPolicyContext, ChainViabilityDto};
 use super::terminal_arch::TerminalArchitecture;
@@ -148,7 +149,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) biology: ChainBiologyClass,
     pub(crate) one_d_ctx: OneDDiagnosticsContext,
     pub(crate) post_sp_cys_count: u16,
-    pub(crate) primary_tm_span: Option<ConstructSpan1>,
+    pub(crate) tm_spans: &'a [ConstructSpan1],
     pub(crate) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(crate) selenocysteine_positions: &'a [ConstructPos1],
     pub(crate) pyrrolysine_positions: &'a [ConstructPos1],
@@ -158,7 +159,6 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) clade_outcome: &'a CladeEvalOutcome,
     pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
     pub(crate) surface_cys_eval: &'a SurfaceCysEval,
-    pub(crate) structural_regime: Structural3dRegime,
     pub(crate) mpnn_3d_skip: Mpnn3dAuditSkipState,
     pub(crate) primary_3d_atom_len: u16,
 }
@@ -166,12 +166,8 @@ pub(crate) struct AuditedSlice<'a> {
 /// Single pure write-only diagnostic emitter consuming an [`AuditedSlice`]
 /// (`INV-W4-1`, `INV-AUDIT-WRITEONLY-SINK-1`).
 pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink {
-    let term_arch = TerminalArchitecture::from_chain(
-        slice.chain,
-        slice.policy,
-        slice.biology.topology,
-        slice.biology.signal_peptide,
-    );
+    let term_arch =
+        TerminalArchitecture::from_chain(slice.chain, slice.policy, slice.biology.signal_peptide);
     let mut sink = DiagnosticSink::new();
     one_d_and_topology::append_parent_domain_slice_offset_diagnostic(
         slice.chain,

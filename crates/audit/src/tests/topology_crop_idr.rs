@@ -29,12 +29,11 @@ use pvault_3d::domak::{Domak3dInput, segment_domains_domak_3d};
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::{DisulfideCysPairDto, GlobularFoldAuthority};
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, ConstructCompartmentIntent, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, IsoelectricBufferAuditDto, MembraneNTermTopology,
-    ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto, SolubleCoreCropRequest,
-    Tm3dSlabEvidence, TmSpanOverride, TopologySpanDto, TopologySpanKind, compute_soluble_core_crop,
-    compute_soluble_core_crop_with_request, is_within_tm_clearance_1based,
-    predict_membrane_n_term_topology,
+    BiophysicsSummaryDto, ConstructCompartmentIntent, IsoelectricBufferAuditDto,
+    MembraneNTermTopology, ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto,
+    SolubleCoreCropRequest, Tm3dSlabEvidence, TmSpanOverride, TopologySpanDto, TopologySpanKind,
+    compute_soluble_core_crop, compute_soluble_core_crop_with_request,
+    is_within_tm_clearance_1based, predict_membrane_n_term_topology,
 };
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::types::{
@@ -87,7 +86,6 @@ fn identity_proj(len: usize) -> AtomConstructProjection {
 fn minimal_chain_dto(seq_len: u16) -> ChainViabilityDto {
     let mut dto = make_minimal_chain_dto(&vec![Residue::A; usize::from(seq_len)]);
     dto.gravy = Some(-0.35);
-    dto.net_charge_ph74 = Some(-4.0);
     dto.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: 5.5,
@@ -168,15 +166,10 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
 
     for lead in ["G", "K"] {
         let rep = audit_fasta(&svc, &format!(">cropped_{lead}\n{lead}{domain}"));
-        assert_eq!(
-            rep.status,
-            ConstructPreFlightStatus::Unverified,
-            "lead={lead}"
-        );
-        assert_has_code_sev(
+        assert_eq!(rep.conflict_count, 0, "lead={lead}");
+        assert_has_code(
             &rep.all_diagnostics(),
-            AuditIssueCode::MissingInitiatorMet,
-            ConstructDiagnosticSeverity::Info,
+            AuditObservationCode::MissingInitiatorMet,
             lead,
         );
     }
@@ -190,19 +183,14 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
     let ch_ret = &rep_ret.chains[0];
     assert!(!ch_ret.cp().has_any_protease_site());
     assert!(ch_ret.cp().target_core_span.is_some());
-    assert_has_code(
-        &rep_ret.all_diagnostics(),
-        AuditPassCode::RetainedAffinityTagDetected,
-        "retained",
-    );
+    assert!(!ch_ret.cp().detected_tags.is_empty());
 
     let rep_pyro = audit_fasta(&svc, &format!(">his_tev_gln\nMHHHHHHSSGENLYFQQ{domain}"));
     let pyro_diags = rep_pyro.all_diagnostics();
-    assert_has_code(&pyro_diags, AuditPassCode::CleavableTagDetected, "tev gln");
-    assert_has_code_sev(
+    assert!(rep_pyro.chains[0].cp().has_any_protease_site());
+    assert_has_code(
         &pyro_diags,
-        AuditIssueCode::NeoNtermPyroglutamate,
-        ConstructDiagnosticSeverity::Warning,
+        AuditObservationCode::NeoNtermPyroglutamate,
         "tev gln",
     );
 }
@@ -216,24 +204,22 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
     let rep_cyto = audit_fasta(&svc, &masked_sp_seq);
     let cyto_diags = rep_cyto.all_diagnostics();
     let sp_diag =
-        find_code(&cyto_diags, AuditIssueCode::SignalPeptideInCytosolic).expect("masked SP");
+        find_code(&cyto_diags, AuditConflictCode::SignalPeptideInCytosolic).expect("masked SP");
     assert_eq!(
-        (sp_diag.severity, sp_diag.span),
-        (ConstructDiagnosticSeverity::Warning, Some(cspan(18, 33)))
+        (sp_diag.kind, sp_diag.span),
+        (super::TestFindingKind::Conflict, Some(cspan(18, 33)))
     );
 
     let rep_sec = audit_with_intent(&svc, &masked_sp_seq, ConstructCompartmentIntent::Secreted);
     let sec_diags = rep_sec.all_diagnostics();
-    let mis = find_code(&sec_diags, AuditIssueCode::MisorderedTagBeforeSignalPeptide)
-        .expect("misordered");
-    assert_eq!(
-        (mis.severity, mis.span),
-        (ConstructDiagnosticSeverity::Warning, Some(cspan(1, 33)))
-    );
-    assert_no_code(
+    let mis = find_code(
         &sec_diags,
-        AuditPassCode::SignalPeptideDetected,
-        "misordered",
+        AuditConflictCode::MisorderedTagBeforeSignalPeptide,
+    )
+    .expect("misordered");
+    assert_eq!(
+        (mis.kind, mis.span),
+        (super::TestFindingKind::Conflict, Some(cspan(1, 33)))
     );
 
     let multipass_tm_fasta = ">sp_multipass_chis\nMKTIIALSYIFCLVFAKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLEHHHHHH";
@@ -242,9 +228,10 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
         multipass_tm_fasta,
         ConstructCompartmentIntent::Membrane,
     );
-    assert_has_code(
-        &rep_mem.all_diagnostics(),
-        AuditPassCode::TmTopologyConfirmed,
+    assert!(rep_mem.chains[0].tm_helices >= 3);
+    assert_no_conflict(
+        &rep_mem,
+        AuditConflictCode::NoTmInMembraneIntent,
         "mem multipass",
     );
 }
@@ -457,7 +444,7 @@ fn wave1_high10_and_low3_pairs_1based_and_secreted_sp_cys() {
     assert!(rep_sec.chains[0].has_signal_peptide && rep_sec.chains[0].cys_count == 3);
     assert_no_code(
         &rep_sec.all_diagnostics(),
-        AuditIssueCode::OddCysteineCountSecreted,
+        AuditObservationCode::OddCysteineCountSecreted,
         "SP Cys excluded",
     );
 }
@@ -484,7 +471,7 @@ fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
     let diags = rep.all_diagnostics();
     assert_no_code(
         &diags,
-        AuditIssueCode::OddCysteineCountSecreted,
+        AuditObservationCode::OddCysteineCountSecreted,
         "mature even Cys",
     );
     assert_eq!(rep.chains[0].nglyc_sequon_spans, vec![cspan(55, 57)]);
@@ -666,12 +653,7 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning() {
         .fitness(FitnessEvalOutcome::NotApplicable)
         .surface_cys(SurfaceCysEval::Skipped)
         .emit();
-    assert_has_code_sev(
-        &diags,
-        AuditIssueCode::OmpBetaBarrelInCytosolic,
-        ConstructDiagnosticSeverity::Warning,
-        "OMP",
-    );
+    assert_has_code(&diags, AuditConflictCode::OmpBetaBarrelInCytosolic, "OMP");
 }
 
 #[test]
@@ -873,11 +855,7 @@ fn w1b_req3_canonical_cofactor_dedup_rule3_mofes_and_unverified_wording() {
 
     // 4. Unverified 1D cofactor wording
     let mut cof_diags = DiagnosticSink::new();
-    crate::diagnostics::multimer::emit_classified_cofactor_diagnostics_with_host(
-        &[motif_heme],
-        pvault_core::biophysics::EffectiveExpressionHost::EColi,
-        &mut cof_diags,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&[motif_heme], &mut cof_diags);
     let cof_flat = flatten_check_emissions(&cof_diags.into_emissions(), &[]);
     assert_eq!(cof_flat.len(), 1);
     assert!(
@@ -1409,9 +1387,9 @@ fn wave2_pr5_mbp_tev_lpp_fusion_retains_cargo_frame_lipoprotein_exclusion() {
     );
     let svc = open_sto_vault(&sto);
     let rep = audit_fasta(&svc, &format!(">MBP_TEV_LPP\n{mbp_tev}{lpp_seq}\n"));
-    assert_no_issue(
+    assert_no_conflict(
         &rep,
-        AuditIssueCode::OmpBetaBarrelInCytosolic,
+        AuditConflictCode::OmpBetaBarrelInCytosolic,
         "MBP-TEV-Lpp",
     );
 }
@@ -1479,7 +1457,7 @@ fn wave2_pr5_corpus_anti_overfitting_generalization_solenoids_1tm_multipass_and_
     ] {
         let rep = audit_sprot(name, acc, ConstructCompartmentIntent::Cytosolic);
         assert_eq!(rep.chains[0].tm_helices, 0, "{name}");
-        assert_no_issue(&rep, AuditIssueCode::TmInCytosolic, name);
+        assert_no_conflict(&rep, AuditConflictCode::TmInCytosolic, name);
     }
     for (name, acc) in [
         ("EGFR", "P00533"),
@@ -1499,15 +1477,15 @@ fn wave2_pr5_corpus_anti_overfitting_generalization_solenoids_1tm_multipass_and_
             "{name}"
         );
     }
-    assert_no_issue(
+    assert_no_conflict(
         &audit_sprot("LPP", "P69776", ConstructCompartmentIntent::Cytosolic),
-        AuditIssueCode::OmpBetaBarrelInCytosolic,
+        AuditConflictCode::OmpBetaBarrelInCytosolic,
         "Lpp",
     );
     for (name, acc) in [("OmpA", "P0A910"), ("OmpF", "P02931")] {
-        assert_has_issue(
+        assert_has_conflict(
             &audit_sprot(name, acc, ConstructCompartmentIntent::Cytosolic),
-            AuditIssueCode::OmpBetaBarrelInCytosolic,
+            AuditConflictCode::OmpBetaBarrelInCytosolic,
             name,
         );
     }
@@ -2045,13 +2023,13 @@ fn w2a_p1_7_multipass_cytosolic_hint_hygiene() {
         ..default_surface_audit()
     });
     let diags = build_test_chain_diagnostics(&dto, ConstructCompartmentIntent::Cytosolic);
-    let tm_d = find_code(&diags, AuditIssueCode::TmInCytosolic).expect("TM_IN_CYTOSOLIC");
+    let tm_d = find_code(&diags, AuditConflictCode::TmInCytosolic).expect("TM_IN_CYTOSOLIC");
     assert_eq!(
         (tm_d.action_kind, tm_d.action_payload.as_deref()),
         (Some(DiagnosticActionKind::SwitchIntent), Some("membrane"))
     );
     let ss_d =
-        find_code(&diags, AuditIssueCode::DisulfideInCytosolic).expect("DISULFIDE_IN_CYTOSOLIC");
+        find_code(&diags, AuditConflictCode::DisulfideInCytosolic).expect("DISULFIDE_IN_CYTOSOLIC");
     assert_eq!(
         (ss_d.action_kind, ss_d.action_payload.as_deref()),
         (Some(DiagnosticActionKind::SwitchIntent), Some("membrane"))
@@ -2174,7 +2152,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
     );
     assert_no_code(
         &rep_even.all_diagnostics(),
-        AuditIssueCode::OddCysteineCountSecreted,
+        AuditObservationCode::OddCysteineCountSecreted,
         "4 ecto Cys",
     );
 
@@ -2186,7 +2164,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
     );
     assert_has_code(
         &rep_odd.all_diagnostics(),
-        AuditIssueCode::OddCysteineCountSecreted,
+        AuditObservationCode::OddCysteineCountSecreted,
         "5 ecto Cys",
     );
 }
@@ -2223,11 +2201,11 @@ fn wave4b_5_sumo_ulp1_retired_homopolymer_cofactor_and_pyroglutamate_hygiene() {
         let diags = rep.all_diagnostics();
         if name == "C80" || name == "HIS_TEV_C80" {
             assert!(ch.cofactors.is_empty());
-            assert_no_code(&diags, AuditIssueCode::FeSClusterO2LabileWarn, name);
+            assert_no_code(&diags, AuditObservationCode::FeSClusterO2LabileWarn, name);
         }
         if name == "Q200" {
             assert!(ch.cp().nt_pyroglutamate_risk);
-            assert_has_code(&diags, AuditIssueCode::NeoNtermPyroglutamate, "Q200");
+            assert_has_code(&diags, AuditObservationCode::NeoNtermPyroglutamate, "Q200");
         }
     }
 }
@@ -2276,12 +2254,12 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
             vec![cpos(40), cpos(43), cpos(55), cpos(58)],
             None,
         )),
-        AuditIssueCode::DisulfideInCytosolic,
+        AuditConflictCode::DisulfideInCytosolic,
         "Zn4 cage",
     );
     assert_has_code(
         &eval_cyto(&mk_chain(vec![], None)),
-        AuditIssueCode::DisulfideInCytosolic,
+        AuditConflictCode::DisulfideInCytosolic,
         "plain disulfide",
     );
 
@@ -2291,7 +2269,7 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
     ] {
         assert_has_code(
             &eval_cyto(&mk_chain(vec![cpos(40), cpos(43)], Some((label, class)))),
-            AuditIssueCode::DisulfideInCytosolic,
+            AuditConflictCode::DisulfideInCytosolic,
             label,
         );
     }
@@ -2301,7 +2279,7 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
                 vec![cpos(40), cpos(43)],
                 Some((label, CofactorClass::ProstheticMetalOrRedox)),
             )),
-            AuditIssueCode::DisulfideInCytosolic,
+            AuditConflictCode::DisulfideInCytosolic,
             label,
         );
     }
@@ -2856,11 +2834,7 @@ fn audit_ki09_tora_refutes_bare_pf00384_while_preserving_narg_and_fdng() {
     ];
     let emit_cofs = |cofs: &[CofactorAnnotationDto]| {
         let mut sink = DiagnosticSink::new();
-        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-            cofs,
-            pvault_core::biophysics::EffectiveExpressionHost::EColi,
-            &mut sink,
-        );
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(cofs, &mut sink);
         flatten_check_emissions(&sink.into_emissions(), &[])
     };
 
@@ -2894,13 +2868,12 @@ fn audit_ki09_tora_refutes_bare_pf00384_while_preserving_narg_and_fdng() {
     let apo_diags = emit_cofs(&out_tora_apo.cofactors);
     assert_no_code(
         &apo_diags,
-        AuditIssueCode::FeSClusterO2LabileWarn,
+        AuditObservationCode::FeSClusterO2LabileWarn,
         "tora apo",
     );
-    assert_has_code_sev(
+    assert_has_code(
         &apo_diags,
-        AuditIssueCode::CofactorSupplementationHint,
-        ConstructDiagnosticSeverity::Info,
+        AuditObservationCode::CofactorSupplementationHint,
         "tora apo info",
     );
 
@@ -2925,10 +2898,9 @@ fn audit_ki09_tora_refutes_bare_pf00384_while_preserving_narg_and_fdng() {
             )
         };
         let out = partition_chain_motifs(&[], &ctx);
-        assert_has_code_sev(
+        assert_has_code(
             &emit_cofs(&out.cofactors),
-            AuditIssueCode::FeSClusterO2LabileWarn,
-            ConstructDiagnosticSeverity::Warning,
+            AuditObservationCode::FeSClusterO2LabileWarn,
             label,
         );
     }
@@ -2942,11 +2914,7 @@ fn audit_ki09_stripped_catalog_fes_and_commutative_merge_lattice() {
 
     let emit_cofs = |cofs: &[CofactorAnnotationDto]| {
         let mut sink = DiagnosticSink::new();
-        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-            cofs,
-            pvault_core::biophysics::EffectiveExpressionHost::EColi,
-            &mut sink,
-        );
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(cofs, &mut sink);
         flatten_check_emissions(&sink.into_emissions(), &[])
     };
 
@@ -2968,10 +2936,9 @@ fn audit_ki09_stripped_catalog_fes_and_commutative_merge_lattice() {
         )
     };
     let out_fer = partition_chain_motifs(&[fer_motif], &ctx_fer);
-    assert_has_code_sev(
+    assert_has_code(
         &emit_cofs(&out_fer.cofactors),
-        AuditIssueCode::FeSClusterO2LabileWarn,
-        ConstructDiagnosticSeverity::Warning,
+        AuditObservationCode::FeSClusterO2LabileWarn,
         "stripped fer catalog",
     );
 
@@ -3002,10 +2969,9 @@ fn audit_ki09_stripped_catalog_fes_and_commutative_merge_lattice() {
                 item,
             );
         }
-        assert_has_code_sev(
+        assert_has_code(
             &emit_cofs(&merged),
-            AuditIssueCode::FeSClusterO2LabileWarn,
-            ConstructDiagnosticSeverity::Warning,
+            AuditObservationCode::FeSClusterO2LabileWarn,
             "commutative fes merge",
         );
     }

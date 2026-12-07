@@ -16,7 +16,7 @@
 //!    `has_high_confidence_core_deletion`, with zero wire `violations[]`).
 
 use super::fixtures::cspan;
-use crate::AuditIssueCode;
+use crate::AuditObservationCode;
 use crate::chain_eval::{
     CladeEvalOutcome, FitnessAnchoringMode, FitnessEvalOutcome, FitnessVerdict,
     FitnessViolationSeverityCap, InternalConservationDefect, InternalDefectKind, ReferenceAnchor,
@@ -25,8 +25,8 @@ use crate::chain_eval::{
 };
 use crate::diagnostics::DiagnosticSink;
 use crate::dto::{
-    AuditDetailLevel, ChainSurfaceAuditDto, ChainViabilityDto, CladeVerificationState,
-    ConstructAuditReportDto,
+    AuditDetailLevel, ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditReportDto,
+    DomainCoverageTier, EvidenceCoverageDto, HomologyCoverageTier, Structure3dCoverageTier,
 };
 use crate::project_report_for_detail;
 use crate::projection::AtomConstructProjection;
@@ -37,8 +37,7 @@ use crate::structural_model::{
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::biophysics::{
-    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructPreFlightStatus,
-    evaluate_cleavage_and_mature_profile,
+    CleavageMatureProfileDto, ConstructCompartmentIntent, evaluate_cleavage_and_mature_profile,
 };
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::types::{
@@ -315,7 +314,7 @@ fn test_unmodeled_3d_spans_composite_nan_and_summary() {
         None,
         "summary_test".to_owned(),
         22,
-        ConstructPreFlightStatus::NoIssuesFound,
+        EvidenceCoverageDto::default(),
     );
     chain.surface_audit = Some(ChainSurfaceAuditDto::default());
     chain.unmodeled_3d_spans = vec![cspan(11, 12)];
@@ -364,7 +363,7 @@ fn test_nglyc_sequon_spans_factual_inventory_and_wire_omission() {
         None,
         "clean".to_owned(),
         clean.len(),
-        ConstructPreFlightStatus::NoIssuesFound,
+        EvidenceCoverageDto::default(),
     );
     let wire = serde_json::to_value(&chain_empty).expect("serialize chain");
     assert!(
@@ -401,11 +400,9 @@ fn test_audit_cleavage_profile_omits_n_degron_fields_on_wire() {
 }
 
 #[test]
-fn test_inv_trust_unverified_5_unverified_clades_detail_invariance() {
-    let target_core_len = 100usize;
-
-    // All unverified clade states (shallow, unaligned, pin-mismatched, low-cov < 60%, low-id < 30%)
-    let unverified_outcomes = [
+fn test_inv_w5b_coverage_detail_invariance_and_aligned_clade_gating() {
+    // Non-aligned clade outcomes MUST gate is_aligned_clade() == false (`INV-W5B-ALIGNED-CLADE-COVERAGE-8`).
+    let non_aligned_outcomes = [
         CladeEvalOutcome::NoCluster,
         CladeEvalOutcome::EmptyWhereFilter,
         CladeEvalOutcome::UnalignedMismatch,
@@ -415,16 +412,23 @@ fn test_inv_trust_unverified_5_unverified_clades_detail_invariance() {
             aligned_cols: 0,
             aligned_pct_id: 0,
         }),
+    ];
+    for (idx, outcome) in non_aligned_outcomes.iter().enumerate() {
+        assert!(
+            !outcome.is_aligned_clade(),
+            "non-aligned case {idx} must report is_aligned_clade() == false"
+        );
+    }
+
+    let aligned_outcomes = [
         CladeEvalOutcome::ShallowClade {
             cluster_homologs: 3,
             neff: 1.2,
             aligned_pct_id: 85.0,
             reason: ShallowCladeReason::SingletonOrLowNeff,
         },
-        // Low-coverage (< 60%) Audited partial hit (59/100 = 59% < 60%)
         CladeEvalOutcome::Audited {
             cluster_homologs: 50,
-            aligned_cols: 59,
             neff: 30.0,
             aligned_pct_id: 90.0,
             aligned_span: Some(cspan(1, 59)),
@@ -432,104 +436,32 @@ fn test_inv_trust_unverified_5_unverified_clades_detail_invariance() {
             tradeoff_signal: TradeoffConservationSignal::None,
             has_confirmed_active_site_defect: false,
         },
-        // Low-identity (< 30%) Audited partial hit (29.9% < 30.0%)
-        CladeEvalOutcome::Audited {
-            cluster_homologs: 50,
-            aligned_cols: 95,
-            neff: 30.0,
-            aligned_pct_id: 29.9,
-            aligned_span: Some(cspan(1, 95)),
-            unaudited_segments: Vec::new(),
-            tradeoff_signal: TradeoffConservationSignal::None,
-            has_confirmed_active_site_defect: false,
-        },
     ];
-
-    for (idx, outcome) in unverified_outcomes.iter().enumerate() {
-        assert_eq!(
-            outcome.verification_state(target_core_len),
-            CladeVerificationState::Unverified,
-            "case {idx} must classify as CladeVerificationState::Unverified"
-        );
-        for detail in [
-            AuditDetailLevel::Full,
-            AuditDetailLevel::Standard,
-            AuditDetailLevel::Summary,
-        ] {
-            let mut ch = ChainViabilityDto::new_stub(
-                1,
-                None,
-                format!("unverified_{idx}"),
-                target_core_len,
-                ConstructPreFlightStatus::Unverified,
-            );
-            // Even when matched_accession is set, lacking 3D and qualified deep clade keeps Unverified!
-            ch.matched_accession = Some("P12345".to_owned());
-            ch.clade_verification = outcome.verification_state(target_core_len);
-            let mut rep = ConstructAuditReportDto {
-                status: ConstructPreFlightStatus::Unverified,
-                chains: vec![ch],
-                ..ConstructAuditReportDto::default()
-            };
-            project_report_for_detail(&mut rep, detail, false);
-            assert_eq!(
-                rep.status,
-                ConstructPreFlightStatus::Unverified,
-                "case {idx} must preserve Unverified under {detail:?}"
-            );
-            assert_eq!(
-                rep.chains[0].status,
-                ConstructPreFlightStatus::Unverified,
-                "case {idx} chain status must preserve Unverified under {detail:?}"
-            );
-        }
+    for outcome in &aligned_outcomes {
+        assert!(outcome.is_aligned_clade());
     }
-}
 
-#[test]
-fn test_inv_trust_unverified_5_qualified_clade_detail_invariance() {
-    let target_core_len = 100usize;
-
-    // QualifiedDeepClade (>= 60% cov AND >= 30% id) reports NoIssuesFound across all 3 detail levels!
-    let qualified = CladeEvalOutcome::Audited {
-        cluster_homologs: 50,
-        aligned_cols: 60,
-        neff: 25.0,
-        aligned_pct_id: 30.0,
-        aligned_span: Some(cspan(1, 60)),
-        unaudited_segments: Vec::new(),
-        tradeoff_signal: TradeoffConservationSignal::None,
-        has_confirmed_active_site_defect: false,
+    // `evidence_coverage` is invariant across Full, Standard, and Summary (`INV-W5B-COVERAGE-SUMMARY-INVARIANT-2`).
+    let cov = EvidenceCoverageDto {
+        homology: HomologyCoverageTier::Deep,
+        domains: DomainCoverageTier::Mapped,
+        structure_3d: Structure3dCoverageTier::Partial,
     };
-    assert_eq!(
-        qualified.verification_state(target_core_len),
-        CladeVerificationState::QualifiedDeepClade
-    );
     for detail in [
         AuditDetailLevel::Full,
         AuditDetailLevel::Standard,
         AuditDetailLevel::Summary,
     ] {
-        let mut ch = ChainViabilityDto::new_stub(
-            1,
-            None,
-            "qualified".to_owned(),
-            target_core_len,
-            ConstructPreFlightStatus::NoIssuesFound,
-        );
-        ch.matched_accession = Some("P99999".to_owned());
-        ch.clade_verification = qualified.verification_state(target_core_len);
+        let mut ch = ChainViabilityDto::new_stub(1, None, "brca2_like".to_owned(), 100, cov);
+        ch.matched_accession = Some("P51587".to_owned());
         let mut rep = ConstructAuditReportDto {
-            status: ConstructPreFlightStatus::NoIssuesFound,
+            evidence_coverage: cov,
             chains: vec![ch],
             ..ConstructAuditReportDto::default()
         };
         project_report_for_detail(&mut rep, detail, false);
-        assert_eq!(
-            rep.status,
-            ConstructPreFlightStatus::NoIssuesFound,
-            "qualified deep clade must preserve NoIssuesFound under {detail:?}"
-        );
+        assert_eq!(rep.evidence_coverage, cov, "detail={detail:?}");
+        assert_eq!(rep.chains[0].evidence_coverage, cov, "detail={detail:?}");
     }
 }
 
@@ -597,7 +529,6 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
     let mut sink = DiagnosticSink::new();
     let clade = CladeEvalOutcome::Audited {
         cluster_homologs: 120,
-        aligned_cols: 300,
         neff: 64.0,
         aligned_pct_id: 99.5,
         aligned_span: Some(cspan(18, 323)),
@@ -610,7 +541,7 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
         None,
         "mpro".to_owned(),
         323,
-        ConstructPreFlightStatus::Warning,
+        EvidenceCoverageDto::default(),
     );
     crate::diagnostics::surface_and_evolution::append_stability_function_tradeoff_diagnostic(
         &ch_stub, &fitness, &clade, &mut sink,
@@ -618,12 +549,12 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
     let emissions = sink.into_emissions();
     let tradeoff = emissions
         .iter()
-        .filter_map(|e| e.as_issue())
-        .find(|i| i.code == AuditIssueCode::StabilityFunctionTradeoff)
+        .filter_map(|e| e.as_observation())
+        .find(|o| o.code == AuditObservationCode::StabilityFunctionTradeoff)
         .expect("STABILITY_FUNCTION_TRADEOFF must emit");
     assert_eq!(
-        tradeoff.span,
-        Some(cspan(162, 162)),
+        tradeoff.spans,
+        vec![cspan(162, 162)],
         "offending span must reflect CargoToExpressedFrame rebase (+17)"
     );
 }
@@ -649,74 +580,18 @@ fn test_internal_fitness_guards_core_deletion_and_zero_wire_violations() {
         FitnessAnchoringMode::Unanchored
     ));
 
-    // 3. ChainViabilityDto wire JSON has zero `violations` key
+    // 3. ChainViabilityDto wire JSON has zero `violations`, `status`, or `net_charge_ph74` key
     let ch = ChainViabilityDto::new_stub(
         1,
         None,
         "mpro".to_owned(),
         323,
-        ConstructPreFlightStatus::Warning,
+        EvidenceCoverageDto::default(),
     );
     let wire = serde_json::to_value(&ch).expect("serialize chain");
     assert!(wire.get("violations").is_none());
-}
-
-#[test]
-fn wave4b_req2_surface_3d_skipped_fail_honest_backstop_and_post_sp_cys() {
-    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
-    use crate::fasta_input::report_chain_has_verification_coverage;
-    use crate::{ChainPassedChecksDto, SkippedCheckDto};
-
-    // 1. Surface3dSkipped with >= 2 mature Cys and zero modeled 3D domains must return `false`
-    //    from `report_chain_has_verification_coverage` across Full, Standard, and Summary detail levels.
-    let mut ch = ChainViabilityDto::new_stub(
-        1,
-        None,
-        "tandem_hewl".to_owned(),
-        120,
-        ConstructPreFlightStatus::NoIssuesFound,
-    );
-    ch.cys_count = 8;
-    ch.matched_accession = Some("P00698".to_owned());
-    ch.neff = Some(50.0);
-    ch.homolog_count = 100;
-    ch.clade_verification = CladeVerificationState::QualifiedDeepClade;
-
-    let mut rep = ConstructAuditReportDto {
-        chains: vec![ch],
-        ..ConstructAuditReportDto::default()
-    };
-    rep.checks.skipped.push(SkippedCheckDto {
-        code: AuditSkippedCode::Surface3dSkipped,
-        chain_id: Some(1),
-        reason: "No qualifying 3D structural template".to_owned(),
-    });
-    rep.checks.chain_passed.push(ChainPassedChecksDto {
-        chain_id: 1,
-        codes: Vec::new(),
-    });
-    assert!(
-        !report_chain_has_verification_coverage(&rep, 1),
-        "Zero-3D SURFACE_3D_SKIPPED with cys_count>=2 and no Cysteine1dCountPass must fail closed to Unverified"
-    );
-    for detail in [AuditDetailLevel::Standard, AuditDetailLevel::Summary] {
-        let mut proj = rep.clone();
-        project_report_for_detail(&mut proj, detail, false);
-        assert!(
-            !report_chain_has_verification_coverage(&proj, 1),
-            "Fail-honest backstop must stay invariant under {detail:?}"
-        );
-    }
-
-    // 2. When Cysteine1dCountPass IS present (e.g. secreted precursor whose Cys lie inside the
-    //    cleaved SP so post_sp_cys_count <= 1), QualifiedDeepClade stays verified!
-    rep.checks.chain_passed[0]
-        .codes
-        .push(AuditPassCode::Cysteine1dCountPass);
-    assert!(
-        report_chain_has_verification_coverage(&rep, 1),
-        "Presence of Cysteine1dCountPass (<= 1 mature Cys) must preserve verified status"
-    );
+    assert!(wire.get("status").is_none());
+    assert!(wire.get("net_charge_ph74").is_none());
 }
 
 #[test]

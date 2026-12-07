@@ -23,7 +23,7 @@ use super::common::{
 use pvault_audit::{
     CofactorProvenance, ConstructAuditQuery, ConstructNoveltyStatus, VaultAuditExt,
 };
-use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{CanonicalSpan0, ClusterId, CofactorCode, TopologyMode};
 use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_query::service::VaultService;
@@ -162,7 +162,7 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
             base_tpl = tpl;
         }
         assert!(
-            !rep.issues
+            !rep.observations
                 .iter()
                 .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
             "{name}: WT must never emit EVOLUTIONARY_FITNESS_DESTABILIZING"
@@ -181,15 +181,14 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
     sab_q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     sab_q.include_epistasis = true;
     let sab_rep = svc.audit_construct(&sab_q).expect("sabotage audit");
-    assert_ne!(sab_rep.status, ConstructPreFlightStatus::NoIssuesFound);
     assert!(
         sab_rep
-            .issues
+            .observations
             .iter()
             .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
         "Sabotaged core mutant must emit EVOLUTIONARY_FITNESS_DESTABILIZING: {:?}",
         sab_rep
-            .issues
+            .observations
             .iter()
             .map(|d| d.code.as_str())
             .collect::<Vec<_>>()
@@ -218,7 +217,7 @@ fn wave5_crosslane_seg_homopolymers_and_polyala_guard() {
         .expect("Q50 audit");
     assert!(
         q50_rep
-            .issues
+            .observations
             .iter()
             .any(|d| d.code.as_str() == "LOW_COMPLEXITY_HOMOPOLYMER")
     );
@@ -383,13 +382,13 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     );
     assert!(
         !hom_rep
-            .issues
+            .observations
             .iter()
             .any(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT"),
         "12x homomer must NEVER emit COMPLEX_BUFFER_PH_CONFLICT"
     );
 
-    // 2. 12-chain complex (11 cytosolic + 1 SP+ secreted chain) -> MULTIMER_COMPARTMENT_CONFLICT Error
+    // 2. 12-chain complex (11 cytosolic + 1 SP+ secreted chain) -> MULTIMER_COMPARTMENT_CONFLICT
     let secreted_chain = format!("{SIGNAL_PEPTIDE_20}{}", &CANONICAL_GFP[..100]);
     let mut mixed_fasta = String::new();
     for i in 1..=11 {
@@ -405,13 +404,12 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
         check_report_coherence(&mixed_rep)
     );
     assert!(mixed_rep.compartment_conflict);
-    assert_eq!(mixed_rep.status, ConstructPreFlightStatus::Error);
     assert!(
-        mixed_rep.issues.iter().any(|d| {
-            d.code.as_str() == "MULTIMER_COMPARTMENT_CONFLICT"
-                && d.severity == pvault_audit::AuditIssueSeverity::Error
-        }),
-        "11 cytosolic + 1 secreted chain must emit MULTIMER_COMPARTMENT_CONFLICT at Error severity"
+        mixed_rep
+            .conflicts
+            .iter()
+            .any(|d| d.code.as_str() == "MULTIMER_COMPARTMENT_CONFLICT"),
+        "11 cytosolic + 1 secreted chain must emit MULTIMER_COMPARTMENT_CONFLICT"
     );
 }
 
@@ -545,7 +543,7 @@ fn wave2_real_protein_p0_2_hba_p1_3_insulin_and_p2_1_repeats() {
     assert!(check_report_coherence(&hba_rep).is_empty());
     assert!(
         !hba_rep
-            .issues
+            .observations
             .iter()
             .any(|i| i.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN")
     );
@@ -562,7 +560,7 @@ fn wave2_real_protein_p0_2_hba_p1_3_insulin_and_p2_1_repeats() {
     assert!(check_report_coherence(&ins_rep).is_empty());
     assert!(
         !ins_rep
-            .issues
+            .observations
             .iter()
             .any(|i| i.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN")
     );
@@ -571,7 +569,7 @@ fn wave2_real_protein_p0_2_hba_p1_3_insulin_and_p2_1_repeats() {
         ConstructNoveltyStatus::AlreadySolved
     );
 
-    // P2-1: Domainless (GGGGS)20 and (EAAAK)20 emit Warning LOW_COMPLEXITY_HOMOPOLYMER & psol == None
+    // P2-1: Domainless (GGGGS)20 and (EAAAK)20 emit LOW_COMPLEXITY_HOMOPOLYMER
     for (lbl, rep_seq) in [
         ("g4s20", format!("M{}", "GGGGS".repeat(20))),
         ("eaaak20", format!("M{}", "EAAAK".repeat(20))),
@@ -581,11 +579,10 @@ fn wave2_real_protein_p0_2_hba_p1_3_insulin_and_p2_1_repeats() {
             .unwrap();
         assert!(check_report_coherence(&rep).is_empty(), "{lbl}");
         assert!(
-            rep.issues.iter().any(|i| {
-                i.code.as_str() == "LOW_COMPLEXITY_HOMOPOLYMER"
-                    && i.severity == pvault_audit::AuditIssueSeverity::Warning
-            }),
-            "{lbl} must warn LOW_COMPLEXITY_HOMOPOLYMER"
+            rep.observations
+                .iter()
+                .any(|i| i.code.as_str() == "LOW_COMPLEXITY_HOMOPOLYMER"),
+            "{lbl} must emit LOW_COMPLEXITY_HOMOPOLYMER"
         );
     }
 }
@@ -595,7 +592,7 @@ fn wave2_real_protein_composite_furin() {
     let dir = tempfile::tempdir().expect("tempdir");
     let svc = build_wave2_canary_service(dir.path());
 
-    // AUDIT-KI-04 Part 1: T4L-KRRKRR-UBQ warns under Secreted, abstains under Cytosolic & KRRKRP
+    // AUDIT-KI-04 Part 1: T4L-KRRKRR-UBQ projects composite 3D domains without retired linker liability
     let furin_sec_fasta = format!(">chim\n{T4L_WT_164}KRRKRR{UBQ_MONOMER_76}");
     let mut furin_sec_q = ConstructAuditQuery::new(&furin_sec_fasta);
     furin_sec_q.intent = ConstructCompartmentIntent::Secreted;
@@ -603,15 +600,15 @@ fn wave2_real_protein_composite_furin() {
     assert!(check_report_coherence(&furin_sec).is_empty());
     assert!(
         furin_sec
-            .issues
+            .observations
             .iter()
             .any(|i| i.code.as_str() == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"),
         "T4L-KRRKRR-UBQ must project composite 3D domains: {:?}",
-        furin_sec.issues
+        furin_sec.observations
     );
     assert!(
         !furin_sec
-            .issues
+            .observations
             .iter()
             .any(|i| i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"),
         "Retired prescriptive INTER_DOMAIN_LINKER_LIABILITY must not emit"
@@ -631,7 +628,7 @@ fn wave2_real_protein_composite_furin() {
         .unwrap();
     assert!(
         !furin_cyt
-            .issues
+            .observations
             .iter()
             .any(|i| i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"),
         "Cytosolic T4L-KRRKRR-UBQ must NOT warn INTER_DOMAIN_LINKER_LIABILITY"
@@ -642,7 +639,7 @@ fn wave2_real_protein_composite_furin() {
     let furin_pro = svc.audit_construct(&furin_pro_q).unwrap();
     assert!(
         !furin_pro
-            .issues
+            .observations
             .iter()
             .any(|i| i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"),
         "P1'=Pro (KRRKRP) must NOT warn INTER_DOMAIN_LINKER_LIABILITY"

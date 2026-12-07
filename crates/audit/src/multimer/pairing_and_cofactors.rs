@@ -96,7 +96,7 @@ const fn is_partial_subset_pairing(unique_count: usize, summary: MultimerPairing
 fn format_zero_paired_species_prose(
     summary: MultimerPairingSummary,
     ctx: MultimerPairingContext<'_>,
-) -> (String, String) {
+) -> String {
     let unique_count = ctx.unique_subunit_count.max(1);
     let total_count = ctx.total_chain_count.max(unique_count);
     let scope_nouns = if unique_count < total_count {
@@ -104,14 +104,14 @@ fn format_zero_paired_species_prose(
     } else {
         format!("{unique_count} chains")
     };
-    let (sanitized_vault, vault_scope) = format_vault_scope(ctx.vault_name);
+    let (_sanitized_vault, vault_scope) = format_vault_scope(ctx.vault_name);
     let has_partial_subset = is_partial_subset_pairing(unique_count, summary);
     let unit_noun = if unique_count < total_count {
         "unique subunits"
     } else {
         "chains"
     };
-    let message = if has_partial_subset {
+    if has_partial_subset {
         if ctx.vault_depth.is_deep() {
             let reason = if ctx.has_paralog_competition {
                 "competing paralogous subunits or lineage-restricted family members prevent full N-way co-occurrence"
@@ -124,7 +124,7 @@ fn format_zero_paired_species_prose(
             )
         } else {
             format!(
-                "0 shared species found across all {scope_nouns} in {vault_scope} (up to {}/{unique_count} {unit_noun} share a common species); audit against a wider taxonomic vault (e.g., UniRef30) for full N-way pairing.",
+                "0 shared species found across all {scope_nouns} in {vault_scope} (up to {}/{unique_count} {unit_noun} share a common species); wider taxonomic vault coverage is absent for full N-way pairing.",
                 summary.max_subset_chains_paired
             )
         }
@@ -136,26 +136,7 @@ fn format_zero_paired_species_prose(
         format!(
             "0 shared species found across {scope_nouns} in {vault_scope}; {unit_noun} may not co-evolve in the same organism."
         )
-    };
-
-    let active_vault_clause = sanitized_vault
-        .as_deref()
-        .map_or_else(String::new, |v| format!(" in active vault '{v}'"));
-    let remediation = match (ctx.vault_depth.is_deep(), ctx.has_paralog_competition) {
-        (true, true) => format!(
-            "Partition competing paralogous isoforms{active_vault_clause} into separate stoichiometric sub-complexes, or verify lineage-restricted accessory subunit pairing."
-        ),
-        (true, false) => format!(
-            "Verify that all chains co-assemble in a shared taxon{active_vault_clause} or audit core sub-complexes separately when lineage-specific accessory subunits are present."
-        ),
-        (false, true) => format!(
-            "Partition competing paralogous isoforms{active_vault_clause} into separate stoichiometric sub-complexes, or audit against a wider taxonomic vault (e.g., UniRef30)."
-        ),
-        (false, false) => format!(
-            "Verify that chains form a biological complex in a shared taxon{active_vault_clause} or audit against a wider taxonomic vault (e.g., UniRef30)."
-        ),
-    };
-    (message, remediation)
+    }
 }
 
 struct CompartmentConflictSummary {
@@ -362,20 +343,11 @@ fn build_multimer_pairing_and_compartment_outcome(
                 format!(
                     "0 shared species found in {vault_scope}, but experimental PDB co-complex '{pdb_id}' (>= {VERIFIED_COCOMPLEX_MIN_PCT_ID}% subunit identity across all unique subunits) confirms physical complex formation (typical for host-pathogen interfaces, cleaved proprotein chains, or cross-species co-complexes)."
                 ),
-                ComplexPairingDiagOutcome::ZeroPairedSpeciesVerifiedPdb {
-                    pdb_id: pdb_id.to_owned(),
-                },
+                ComplexPairingDiagOutcome::ZeroPairedSpeciesVerifiedPdb,
             )
         } else {
-            let is_partial_subset = is_partial_subset_pairing(ctx.unique_subunit_count, summary);
-            let (msg, remediation) = format_zero_paired_species_prose(summary, ctx);
-            (
-                msg,
-                ComplexPairingDiagOutcome::ZeroPairedSpeciesUnverified {
-                    is_partial_subset,
-                    remediation,
-                },
-            )
+            let msg = format_zero_paired_species_prose(summary, ctx);
+            (msg, ComplexPairingDiagOutcome::ZeroPairedSpeciesUnverified)
         };
         return ComplexPairingEvaluation {
             compartment_conflict: false,

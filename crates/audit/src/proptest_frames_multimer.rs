@@ -174,11 +174,22 @@ fn assert_all_report_spans_and_masses_valid(
         }
     }
 
-    for iss in &report.issues {
-        if let (Some(cid), Some(sp)) = (iss.chain_id, iss.span)
+    for c in &report.conflicts {
+        if let Some(cid) = c.chain_id
             && let Some(&clen) = len_by_chain.get(&cid)
         {
-            check_span_in_bounds(sp, clen, iss.code.as_str())?;
+            for &sp in &c.spans {
+                check_span_in_bounds(sp, clen, c.code.as_str())?;
+            }
+        }
+    }
+    for o in &report.observations {
+        if let Some(cid) = o.chain_id
+            && let Some(&clen) = len_by_chain.get(&cid)
+        {
+            for &sp in &o.spans {
+                check_span_in_bounds(sp, clen, o.code.as_str())?;
+            }
         }
     }
     Ok(())
@@ -348,9 +359,10 @@ proptest! {
         assert_all_report_spans_and_masses_valid(&rep_perm, &seqs_perm)?;
 
         // 1. Complex-level invariants preserved across chain-order permutation
-        prop_assert_eq!(rep_orig.status, rep_perm.status);
-        prop_assert_eq!(rep_orig.error_count, rep_perm.error_count);
-        prop_assert_eq!(rep_orig.warning_count, rep_perm.warning_count);
+        prop_assert_eq!(rep_orig.evidence_coverage, rep_perm.evidence_coverage);
+        prop_assert_eq!(rep_orig.conflict_count, rep_perm.conflict_count);
+        prop_assert_eq!(rep_orig.observation_count, rep_perm.observation_count);
+        prop_assert_eq!(rep_orig.skipped_count, rep_perm.skipped_count);
         prop_assert_eq!(rep_orig.compartment_conflict, rep_perm.compartment_conflict);
 
         // 2. Per-chain biophysical/mass metrics match as exact permutation keyed by header

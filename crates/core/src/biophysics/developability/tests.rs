@@ -58,17 +58,14 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
         Some(18)
     );
     assert!(prof_tev.mature_len < prof_tev.expressed_len);
-    assert!(prof_tev.mature_mw_da < prof_tev.expressed_mw_da);
+    assert!(
+        prof_tev.mature_mw_da.expect("mature mw") < prof_tev.expressed_mw_da.expect("expressed mw")
+    );
     assert!((prof_tev.mature_pi - prof_tev.expressed_pi).abs() > 0.05);
 }
 
 #[test]
-fn test_isoelectric_buffer_crash_and_severity_ordering() {
-    assert_eq!(ConstructDiagnosticSeverity::Skipped.as_str(), "skipped");
-    assert!(ConstructDiagnosticSeverity::Error > ConstructDiagnosticSeverity::Warning);
-    assert!(ConstructDiagnosticSeverity::Warning > ConstructDiagnosticSeverity::Pass);
-    assert!(ConstructDiagnosticSeverity::Pass > ConstructDiagnosticSeverity::Skipped);
-
+fn test_isoelectric_buffer_crash_curve_monotonicity() {
     let seq = parse_seq("MGSNGGNHGSNSGKDGSPNGKRED");
     let buf = evaluate_isoelectric_buffer_audit(&seq);
     assert!(buf.charge_mes_ph60 > buf.net_charge_ph74);
@@ -372,50 +369,8 @@ fn test_wave2_boundary_cap_retarget_unsnappable_and_membrane_sp_cleavage() {
 }
 
 #[test]
-fn audit_ki13_preflight_status_4state_lattice() {
-    assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(0, 0, true),
-        ConstructPreFlightStatus::NoIssuesFound
-    );
-    assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(0, 0, false),
-        ConstructPreFlightStatus::Unverified
-    );
-    assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(0, 1, false),
-        ConstructPreFlightStatus::Warning
-    );
-    assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(1, 0, false),
-        ConstructPreFlightStatus::Error
-    );
-    assert_eq!(
-        ConstructPreFlightStatus::default(),
-        ConstructPreFlightStatus::Unverified
-    );
-    assert!(ConstructPreFlightStatus::Error > ConstructPreFlightStatus::Warning);
-    assert!(ConstructPreFlightStatus::Warning > ConstructPreFlightStatus::Unverified);
-    assert!(ConstructPreFlightStatus::Unverified > ConstructPreFlightStatus::NoIssuesFound);
-    assert_eq!(
-        ConstructPreFlightStatus::NoIssuesFound.as_str(),
-        "no_issues_found"
-    );
-    assert_eq!(ConstructPreFlightStatus::Unverified.as_str(), "unverified");
-}
-
-#[test]
-fn test_wave5_severity_tier_tm_charged_guard_metalloclusters_and_complex_ph() {
+fn test_wave5_tm_charged_guard_metalloclusters_and_complex_ph() {
     use crate::biophysics::{TopologySpanKind, compute_soluble_core_crop};
-
-    assert!(ConstructDiagnosticSeverity::Error > ConstructDiagnosticSeverity::Warning);
-    assert!(ConstructDiagnosticSeverity::Warning > ConstructDiagnosticSeverity::Info);
-    assert!(ConstructDiagnosticSeverity::Info > ConstructDiagnosticSeverity::Pass);
-    assert!(ConstructDiagnosticSeverity::Pass > ConstructDiagnosticSeverity::Skipped);
-    assert_eq!(ConstructDiagnosticSeverity::Info.as_str(), "info");
-    assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(0, 0, true),
-        ConstructPreFlightStatus::NoIssuesFound
-    );
 
     // Uncropped Met1 full-length sequence ending in native hydrophobic dyad (-ALVV) passes cap check,
     // whereas an internal C-terminal crop cutting through a 4-residue structured run (`A,L,V,V`) flags
@@ -2455,14 +2410,14 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_proven_disulfides() {
     // Cytosolic and Secreted remain strictly reduced (zero DefaultByIntent guessing).
     let prof_cyto =
         evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_cyto.expressed_mw_da, reduced_mw);
-    assert_eq!(prof_cyto.mature_mw_da, reduced_mw);
+    assert_eq!(prof_cyto.expressed_mw_da, Some(reduced_mw));
+    assert_eq!(prof_cyto.mature_mw_da, Some(reduced_mw));
     assert_eq!(prof_cyto.mature_a280_molar_reduced, None);
 
     let prof_sec_unproven =
         evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Secreted);
-    assert_eq!(prof_sec_unproven.expressed_mw_da, reduced_mw);
-    assert_eq!(prof_sec_unproven.mature_mw_da, reduced_mw);
+    assert_eq!(prof_sec_unproven.expressed_mw_da, Some(reduced_mw));
+    assert_eq!(prof_sec_unproven.mature_mw_da, Some(reduced_mw));
     assert_eq!(prof_sec_unproven.mature_a280_molar_reduced, None);
 
     // With 3 proven 3D disulfides under Secreted intent: expressed_* stays reduced while
@@ -2475,7 +2430,7 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_proven_disulfides() {
             ..CleavageEvalOptions::default()
         },
     );
-    assert_eq!(prof_sec.expressed_mw_da, reduced_mw);
+    assert_eq!(prof_sec.expressed_mw_da, Some(reduced_mw));
     assert_eq!(
         prof_sec.expressed_a280_molar,
         prof_cyto.expressed_a280_molar
@@ -2500,18 +2455,17 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_proven_disulfides() {
         },
     )
     .expect("exact mass profile");
+    let exp_mw = prof_sec.expressed_mw_da.expect("expressed mw");
+    let mat_mw = prof_sec.mature_mw_da.expect("mature mw");
     assert!(
-        (f64::from(prof_sec.expressed_mw_da) - exact_mass.expressed.average_da).abs() <= 0.01,
-        "expressed_mw_da ({}) must match exact_mass.expressed.average_da ({}) within 0.01 Da",
-        prof_sec.expressed_mw_da,
+        (f64::from(exp_mw) - exact_mass.expressed.average_da).abs() <= 0.01,
+        "expressed_mw_da ({exp_mw}) must match exact_mass.expressed.average_da ({}) within 0.01 Da",
         exact_mass.expressed.average_da
     );
-    assert!((f64::from(prof_sec.mature_mw_da) - expected_ox_mw_f64).abs() < 0.01);
+    assert!((f64::from(mat_mw) - expected_ox_mw_f64).abs() < 0.01);
     assert!(
-        ((reduced_mw - prof_sec.mature_mw_da) - 6.05).abs() < 0.02,
-        "Expected ~6.05 Da loss for 3 disulfides, got {} -> {}",
-        reduced_mw,
-        prof_sec.mature_mw_da
+        ((reduced_mw - mat_mw) - 6.05).abs() < 0.02,
+        "Expected ~6.05 Da loss for 3 disulfides, got {reduced_mw} -> {mat_mw}",
     );
 
     // Single-pass materialization with 2 proven disulfides updates BOTH mature_a280_molar and
@@ -2526,6 +2480,44 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_proven_disulfides() {
     );
     let expected_2ss_mw_f64 =
         f64::from(bpti_comp.molecular_weight_da()) - 2.0 * DISULFIDE_BOND_AVG_MASS_LOSS_DA;
-    assert!((f64::from(prof_2ss.mature_mw_da) - expected_2ss_mw_f64).abs() < 0.01);
+    assert!((f64::from(prof_2ss.mature_mw_da.expect("2ss mw")) - expected_2ss_mw_f64).abs() < 0.01);
     assert_eq!(prof_sec.mature_a280_molar - prof_2ss.mature_a280_molar, 125);
+}
+
+#[test]
+fn wave5b_mass_honesty_abstains_on_ambiguous_bzjx_and_keeps_sec_pyl() {
+    for amb in ['B', 'Z', 'J', 'X'] {
+        let raw = format!("MACDEFGHIKLMN{amb}PQRSTVWY");
+        let seq = parse_seq(&raw);
+        let prof =
+            evaluate_cleavage_and_mature_profile(full(&seq), ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(
+            prof.expressed_mw_da, None,
+            "ambiguous '{amb}' must abstain on expressed_mw_da"
+        );
+        assert_eq!(
+            prof.mature_mw_da, None,
+            "ambiguous '{amb}' must abstain on mature_mw_da"
+        );
+        let wire = serde_json::to_value(&prof).expect("serialize cleavage profile");
+        assert!(wire.get("expressed_mw_da").is_none());
+        assert!(wire.get("mature_mw_da").is_none());
+    }
+
+    // Cleaved N-terminal tag containing 'X' leaves unambiguous mature core with Some(mature_mw_da).
+    let tag_x = parse_seq("MHHHHHHXGENLYFQGQACDEFGIKLMNPQRSTVWY");
+    let prof_tag_x =
+        evaluate_cleavage_and_mature_profile(full(&tag_x), ConstructCompartmentIntent::Cytosolic);
+    assert_eq!(prof_tag_x.expressed_mw_da, None);
+    assert!(
+        prof_tag_x.mature_mw_da.is_some(),
+        "cleaved unambiguous mature core must still compute finite mature_mw_da"
+    );
+
+    // Selenocysteine (U) and Pyrrolysine (O) retain finite exact average MW.
+    let sec_pyl = parse_seq("MACDEFGHIKLMNUPQRSTVWOY");
+    let prof_uo =
+        evaluate_cleavage_and_mature_profile(full(&sec_pyl), ConstructCompartmentIntent::Cytosolic);
+    assert!(prof_uo.expressed_mw_da.is_some_and(f32::is_finite));
+    assert!(prof_uo.mature_mw_da.is_some_and(f32::is_finite));
 }

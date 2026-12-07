@@ -11,7 +11,7 @@ use super::common::{
 };
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_audit::{ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{
     CentroidCol0, ClusterId, ConstructDefect, QueryCol0, Residue, TaxId, TopologyMode,
 };
@@ -332,10 +332,6 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz1_cp.mature_charge_ph74.to_bits(),
         flz1_buf.net_charge_ph74.to_bits()
     );
-    assert_eq!(
-        flz1.net_charge_ph74.expect("net_charge_ph74").to_bits(),
-        flz1_cp.expressed_charge_ph74.to_bits()
-    );
     assert!(
         flz1.cofactors.iter().any(|c| {
             c.label.contains("GATA")
@@ -366,23 +362,18 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz13_exp.contains(&154) || flz13_exp.contains(&155),
         "Supernumerary SSCCLC cysteine must remain exposed as a free thiol: {flz13_exp:?}"
     );
-    let flz13_cys_issues: Vec<_> = rep
-        .issues
+    let flz13_cys_obs: Vec<_> = rep
+        .observations
         .iter()
         .filter(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
         .collect();
     assert_eq!(
-        flz13_cys_issues.len(),
+        flz13_cys_obs.len(),
         1,
-        "Factual Info EXPOSED_FREE_CYSTEINE_3D must be emitted for FLZ13 exposed free thiols"
-    );
-    assert_eq!(
-        flz13_cys_issues[0].severity,
-        pvault_audit::AuditIssueSeverity::Info,
-        "EXPOSED_FREE_CYSTEINE_3D must stay strictly Info (never Warning/Error)"
+        "Factual EXPOSED_FREE_CYSTEINE_3D observation must be emitted for FLZ13 exposed free thiols"
     );
     assert!(
-        !flz13_cys_issues[0]
+        !flz13_cys_obs[0]
             .message
             .to_ascii_lowercase()
             .contains("mutate to ser"),
@@ -412,21 +403,19 @@ fn wave4_arath_6chain_complex_apo_znf_crop_cys_mask_and_kinb3_tolerance() {
     let rep = svc.audit_construct(&query).expect("6-chain audit");
 
     assert_eq!(
-        rep.error_count, 0,
-        "Wild-type 6-chain ARATH complex must emit 0 Pre-Flight ERRORs, got issues: {:?}",
-        rep.issues
+        rep.conflict_count, 0,
+        "Wild-type 6-chain ARATH complex must emit 0 Conflicts, got: {:?}",
+        rep.conflicts
     );
-    assert_eq!(rep.status, ConstructPreFlightStatus::Warning);
 
     // KINB3 (Chain #3, index 2): Thr95 vs invariant 'S' clade column emits 0 ULTRACONSERVED_VIOLATIONs
-    let kinb3 = &rep.chains[2];
-    assert_ne!(kinb3.status, ConstructPreFlightStatus::Error);
+    assert!(rep.chains.len() >= 3);
     assert!(
-        !rep.issues
+        !rep.observations
             .iter()
             .any(|d| d.chain_id == Some(3) && d.code.as_str() == "ULTRACONSERVED_VIOLATION"),
         "KINB3 Thr95 vs 'S' must never emit ULTRACONSERVED_VIOLATION: {:?}",
-        rep.issues
+        rep.observations
     );
 
     assert_flz1_and_flz13_apo_metal_audit(&rep);
@@ -853,20 +842,10 @@ fn req6_arath_afdb_low_plddt_tails_populate_factual_unmodeled_3d_spans() {
         vec![(1, 98)]
     );
     assert!(rep.chains[1].surface_audit.is_some());
-    // 1:1 count invariant on raw normalized issues + checks
-    assert_eq!(
-        rep.error_count + rep.warning_count + rep.info_count,
-        rep.issues.len()
-    );
-    let passed_total = rep.checks.passed.len()
-        + rep
-            .checks
-            .chain_passed
-            .iter()
-            .map(|e| e.codes.len())
-            .sum::<usize>();
-    assert_eq!(rep.pass_count, passed_total);
-    assert_eq!(rep.skipped_count, rep.checks.skipped.len());
+    // 1:1 count invariant on raw normalized conflicts, observations, and skipped
+    assert_eq!(rep.conflict_count, rep.conflicts.len());
+    assert_eq!(rep.observation_count, rep.observations.len());
+    assert_eq!(rep.skipped_count, rep.skipped.len());
     for (chain, acc) in [
         (&rep.chains[0], "Q9ZV48/1-862"),
         (&rep.chains[1], "Q9SCY5/1-289"),

@@ -13,14 +13,15 @@ use crate::chain_eval::{
     StructuredLiabilityMotif, SurfaceCysEval, VaultDepthClass,
 };
 use crate::diagnostics::{
-    AuditIssueCode, AuditPassCode, AuditSkippedCode, CheckEmission, DiagnosticSink,
+    AuditConflictCode, AuditObservationCode, AuditSkippedCode, CheckEmission, DiagnosticSink,
     format_offending_chain_ids, partition_check_emissions,
 };
 use crate::dto::{
-    AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainPassedChecksDto,
+    AuditConflictDto, AuditDetailLevel, AuditObservationDto, AuditPolicyContext,
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
     ConstructAuditQuery, ConstructAuditReportDto, ConstructNoveltyStatus, DiagnosticActionKind,
-    PdbSubunitMappingDto, SharedPdbAssemblyDto,
+    DomainCoverageTier, EvidenceCoverageDto, HomologyCoverageTier, PdbSubunitMappingDto,
+    SharedPdbAssemblyDto, Structure3dCoverageTier,
 };
 use crate::fasta_input::parse_audit_chains_tolerant;
 use crate::linkers_orthologs::{LabeledDomainSpan, detect_deterministic_large_n_fusion_tag};
@@ -38,13 +39,12 @@ use pvault_3d::state3di::extract_3di_sequence;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{
     ApoDonorShellGeometryGrade, CleavageMatureProfileDto, CleavageMechanism, CofactorBayesianInput,
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, DecisionCostProfile, DetectedTerminalTagDto, EngineeredProteaseKind,
-    ExperimentalApoEvidence, ExpressionHost, IsoelectricBufferAuditDto, LargeFusionCleavageStatus,
-    MAX_DIAGNOSTIC_EVIDENCE_TERMS, NTermSpVsTm1Input, PdbHoloHomologEvidence,
-    SignalPeptideHmmPosterior, SignalPeptideOverride, TagTerminus, TerminalTagKind,
-    compute_soluble_core_crop, evaluate_cleavage_and_mature_profile, fuse_cofactor_posterior,
-    fuse_n_term_sp_vs_tm1,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, DecisionCostProfile,
+    DetectedTerminalTagDto, EngineeredProteaseKind, ExperimentalApoEvidence, ExpressionHost,
+    IsoelectricBufferAuditDto, LargeFusionCleavageStatus, MAX_DIAGNOSTIC_EVIDENCE_TERMS,
+    NTermSpVsTm1Input, PdbHoloHomologEvidence, SignalPeptideHmmPosterior, SignalPeptideOverride,
+    TagTerminus, TerminalTagKind, compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
+    fuse_cofactor_posterior, fuse_n_term_sp_vs_tm1,
 };
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::search::HomologSearchPassMode;
@@ -84,7 +84,6 @@ fn minimal_chain(chain_id: u32) -> ChainViabilityDto {
     ch.max_hydro_19 = Some(0.0);
     ch.gravy = Some(-0.3);
     ch.aliphatic_index = Some(80.0);
-    ch.net_charge_ph74 = Some(-4.0);
     ch.cleavage_profile = Some(CleavageMatureProfileDto::default());
     ch.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
@@ -140,7 +139,6 @@ fn w4_native_sp_terminal_arch_and_summary_copy() {
     let arch = TerminalArchitecture::from_chain(
         &sp_ch,
         AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
-        ChainTopologyClass::Globular,
         ResolvedSignalPeptide::Active {
             cleavage_pos: cpos(20),
         },
@@ -494,21 +492,18 @@ fn phase_a_alpha6_homomer_mask_propagation_and_coevolution_skip() {
     let skip =
         find_code(&diags, AuditSkippedCode::HomomerCoevolutionSkipped).expect("homomer skip");
     assert_eq!(
-        (skip.severity, skip.category, skip.chain_id),
+        (skip.kind, skip.category, skip.chain_id),
         (
-            ConstructDiagnosticSeverity::Skipped,
+            super::TestFindingKind::Skipped,
             ConstructDiagnosticCategory::MultimerCoEvolution,
             None
         )
     );
-    assert_eq!(
-        (rep.chains[0].identical_to_chain_id, rep.chains[0].status),
-        (None, ConstructPreFlightStatus::Warning)
-    );
+    assert_eq!(rep.chains[0].identical_to_chain_id, None);
     for ch in &rep.chains[1..] {
         assert_eq!(
-            (ch.identical_to_chain_id, ch.status),
-            (Some(1), ConstructPreFlightStatus::Warning)
+            (ch.identical_to_chain_id, ch.evidence_coverage),
+            (Some(1), rep.chains[0].evidence_coverage)
         );
         assert!(diags.iter().all(|d| d.chain_id != Some(ch.chain_id)));
     }
@@ -630,10 +625,11 @@ fn finalize_eval_diagnostics_into_report(
     diags: Vec<CheckEmission>,
     query: &ConstructAuditQuery<'_>,
 ) -> ConstructAuditReportDto {
-    let (issues, checks) = partition_check_emissions(diags);
+    let (conflicts, observations, skipped) = partition_check_emissions(diags);
     let mut report = ConstructAuditReportDto {
-        issues,
-        checks,
+        conflicts,
+        observations,
+        skipped,
         chains,
         ..ConstructAuditReportDto::default()
     };
@@ -645,7 +641,8 @@ fn evaluate_homomer_with_synthetic_mask(
     svc: &VaultService<LocalMmapStorage>,
     fasta: &str,
     parsed_chains: &[ParsedFastaChain],
-    input_issues: Vec<AuditIssueDto>,
+    input_conflicts: Vec<AuditConflictDto>,
+    input_observations: Vec<AuditObservationDto>,
     mask_pos: usize,
 ) -> ConstructAuditReportDto {
     let mut query = ConstructAuditQuery::new(fasta);
@@ -689,7 +686,8 @@ fn evaluate_homomer_with_synthetic_mask(
     let core_in = crate::AuditCoreRequest {
         prepared: &prepared,
         precomputed_partitions: None,
-        input_issues: &[],
+        input_conflicts: &[],
+        input_observations: &[],
         batch_findings: &[],
         dna_translations: &[],
         primary_clusters: &clusters.clusters,
@@ -726,8 +724,11 @@ fn evaluate_homomer_with_synthetic_mask(
             primary_mpnn_handoff: &mut mpnn_ho,
         },
     );
-    for issue in input_issues {
-        raw_sink.push_test_emission(CheckEmission::from_issue(issue));
+    for c in input_conflicts {
+        raw_sink.push_test_emission(CheckEmission::from_conflict(c));
+    }
+    for o in input_observations {
+        raw_sink.push_test_emission(CheckEmission::from_observation(o));
     }
     finalize_eval_diagnostics_into_report(chains, raw_sink.into_emissions(), &query)
 }
@@ -755,18 +756,16 @@ fn phase_a_homomer_class_memoization_mask_union_and_input_isolation() {
     let fasta = format!(">C1\n{seq_dirty}\n>C2\n{seq_clean}\n>C3\n{seq_clean}\n");
     let parsed = parse_audit_chains_tolerant(&fasta);
     assert_eq!(parsed.chains.len(), 3);
-    assert!(
-        parsed
-            .issues
-            .iter()
-            .any(|d| d.chain_id == Some(1) && d.code == AuditIssueCode::NonIupacCharactersStripped)
-    );
+    assert!(parsed.observations.iter().any(
+        |d| d.chain_id == Some(1) && d.code == AuditObservationCode::NonIupacCharactersStripped
+    ));
 
     let report = evaluate_homomer_with_synthetic_mask(
         &svc.service,
         &fasta,
         &parsed.chains,
-        parsed.issues,
+        parsed.conflicts,
+        parsed.observations,
         14,
     );
     assert_eq!(
@@ -778,12 +777,22 @@ fn phase_a_homomer_class_memoization_mask_union_and_input_isolation() {
         vec![None, Some(1), Some(1)]
     );
     assert_eq!(
-        report.chains.iter().map(|c| c.status).collect::<Vec<_>>(),
-        vec![
-            ConstructPreFlightStatus::Warning,
-            ConstructPreFlightStatus::NoIssuesFound,
-            ConstructPreFlightStatus::NoIssuesFound
-        ]
+        report.chains[1].evidence_coverage,
+        report.chains[0].evidence_coverage
+    );
+    assert_eq!(
+        report.chains[2].evidence_coverage,
+        report.chains[0].evidence_coverage
+    );
+    assert!(report.observations.iter().any(
+        |d| d.chain_id == Some(1) && d.code == AuditObservationCode::NonIupacCharactersStripped
+    ));
+    assert!(
+        !report
+            .observations
+            .iter()
+            .any(|d| matches!(d.chain_id, Some(2 | 3))
+                && d.code == AuditObservationCode::NonIupacCharactersStripped)
     );
     for cid in [2u32, 3u32] {
         let idx = usize::try_from(cid - 1).expect("idx");
@@ -1484,12 +1493,8 @@ fn rw15_cytosolic_omp_reconciles_sp_to_membrane() {
         ..ChainBiologyClass::default()
     };
     let sp_flat = TestDiagFixtureSpec::new(&omp_ch).biology(omp_bio).emit();
-    let sp_rem = find_code(&sp_flat, AuditIssueCode::SignalPeptideInCytosolic)
-        .expect("sp")
-        .remediation
-        .as_deref()
-        .unwrap_or("");
-    assert!(sp_rem.contains("Membrane") && !sp_rem.contains("Secreted"));
+    let sp_diag = find_code(&sp_flat, AuditConflictCode::SignalPeptideInCytosolic).expect("sp");
+    assert!(!sp_diag.message.is_empty());
 }
 
 #[test]
@@ -1589,7 +1594,7 @@ fn pr2_rw8_pyroglutamate_sp1_vs_engineered_protease_tiering() {
         });
         build_test_chain_diagnostics(&ch, ConstructCompartmentIntent::Secreted)
             .into_iter()
-            .find(|d| d.code == AuditIssueCode::NeoNtermPyroglutamate)
+            .find(|d| d.code == AuditObservationCode::NeoNtermPyroglutamate)
             .expect("pyro")
     };
     let d_e = run_pyro(
@@ -1598,28 +1603,16 @@ fn pr2_rw8_pyroglutamate_sp1_vs_engineered_protease_tiering() {
         Some("Signal peptidase I"),
         Some(19),
     );
-    assert_eq!(d_e.severity, ConstructDiagnosticSeverity::Info);
-    assert!(
-        !d_e.remediation
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .contains("gly-ser spacer")
-    );
+    assert_eq!(d_e.kind, super::TestFindingKind::Observation);
+    assert!(!d_e.message.to_ascii_lowercase().contains("gly-ser spacer"));
     let d_q = run_pyro(
         'Q',
         CleavageMechanism::EndogenousSignalPeptidase,
         Some("Signal peptidase I"),
         Some(19),
     );
-    assert_eq!(d_q.severity, ConstructDiagnosticSeverity::Warning);
-    assert!(
-        !d_q.remediation
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .contains("gly-ser spacer")
-    );
+    assert_eq!(d_q.kind, super::TestFindingKind::Observation);
+    assert!(!d_q.message.to_ascii_lowercase().contains("gly-ser spacer"));
     let d_tev = run_pyro(
         'Q',
         CleavageMechanism::EngineeredTagProtease {
@@ -1629,13 +1622,8 @@ fn pr2_rw8_pyroglutamate_sp1_vs_engineered_protease_tiering() {
         Some("TEV (ENLYFQ↓X)"),
         Some(16),
     );
-    assert_eq!(d_tev.severity, ConstructDiagnosticSeverity::Warning);
-    assert!(
-        d_tev
-            .remediation
-            .as_deref()
-            .is_some_and(|r| !r.contains("Gly-Ser spacer"))
-    );
+    assert_eq!(d_tev.kind, super::TestFindingKind::Observation);
+    assert!(!d_tev.message.contains("Gly-Ser spacer"));
     let d_blk = run_pyro(
         'Q',
         CleavageMechanism::EngineeredTagProtease {
@@ -1645,13 +1633,8 @@ fn pr2_rw8_pyroglutamate_sp1_vs_engineered_protease_tiering() {
         None,
         None,
     );
-    assert_eq!(d_blk.severity, ConstructDiagnosticSeverity::Warning);
-    assert!(
-        d_blk
-            .remediation
-            .as_deref()
-            .is_some_and(|r| r.contains("Prepend initiator Met1") && !r.contains("Gly-Ser spacer"))
-    );
+    assert_eq!(d_blk.kind, super::TestFindingKind::Observation);
+    assert!(!d_blk.message.contains("Gly-Ser spacer"));
 }
 
 #[test]
@@ -1674,8 +1657,8 @@ fn pr2_rw9_multimer_zero_paired_species_severity_tiers() {
         &solved_6m0j,
         None,
     );
-    let zps = find_code(&d_sol, AuditIssueCode::MultimerZeroPairedSpecies).expect("zps");
-    assert_eq!(zps.severity, ConstructDiagnosticSeverity::Info);
+    let zps = find_code(&d_sol, AuditObservationCode::MultimerZeroPairedSpecies).expect("zps");
+    assert_eq!(zps.kind, super::TestFindingKind::Observation);
     assert!(
         zps.message.contains("6M0J")
             && zps.message.contains("sprot2503")
@@ -1690,10 +1673,9 @@ fn pr2_rw9_multimer_zero_paired_species_severity_tiers() {
         &solved_6m0j,
         None,
     );
-    assert_has_code_sev(
+    assert_has_code(
         &d_part,
-        AuditIssueCode::MultimerZeroPairedSpecies,
-        ConstructDiagnosticSeverity::Warning,
+        AuditObservationCode::MultimerZeroPairedSpecies,
         "partial",
     );
 
@@ -1702,10 +1684,9 @@ fn pr2_rw9_multimer_zero_paired_species_severity_tiers() {
         &[(1, "A", 100, 100, 0.99), (2, "E", 79, 100, 0.90)],
     )];
     let d_low = eval_pairing_for_test(&svc.service, &[s1, s2], "sprot2503", &low_id, None);
-    assert_has_code_sev(
+    assert_has_code(
         &d_low,
-        AuditIssueCode::MultimerZeroPairedSpecies,
-        ConstructDiagnosticSeverity::Warning,
+        AuditObservationCode::MultimerZeroPairedSpecies,
         "low id",
     );
 }
@@ -1747,22 +1728,17 @@ fn pr2_rw9_multimer_zero_paired_species_cargo_core_partition_invariance() {
         &solved_1ben,
         Some(&cargo_part),
     );
-    assert!(
-        d_tag
-            .iter()
-            .any(|d| d.code == AuditIssueCode::MultimerZeroPairedSpecies
-                && d.severity == ConstructDiagnosticSeverity::Info
-                && d.message.contains("1BEN"))
-    );
+    assert!(d_tag.iter().any(
+        |d| d.code == AuditObservationCode::MultimerZeroPairedSpecies
+            && d.kind == super::TestFindingKind::Observation
+            && d.message.contains("1BEN")
+    ));
 }
 
 fn assert_count_conservation(r: &ConstructAuditReportDto) {
-    assert_eq!(
-        r.error_count + r.warning_count + r.info_count,
-        r.issues.len()
-    );
-    assert_eq!(r.checks.pass_count(), r.pass_count);
-    assert_eq!(r.checks.skipped.len(), r.skipped_count);
+    assert_eq!(r.conflict_count, r.conflicts.len());
+    assert_eq!(r.observation_count, r.observations.len());
+    assert_eq!(r.skipped_count, r.skipped.len());
 }
 
 #[test]
@@ -1842,22 +1818,29 @@ fn pass2_normalized_wire_conservation_homomer_stubs_and_detail_matrix() {
 }
 
 #[test]
-fn preflight_status_and_retired_diagnostics_absent() {
+fn evidence_coverage_rollup_and_retired_diagnostics_absent() {
     assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(0, 0, true),
-        ConstructPreFlightStatus::NoIssuesFound
+        EvidenceCoverageDto::rollup_min([
+            EvidenceCoverageDto {
+                homology: HomologyCoverageTier::Deep,
+                domains: DomainCoverageTier::Mapped,
+                structure_3d: Structure3dCoverageTier::Full,
+            },
+            EvidenceCoverageDto {
+                homology: HomologyCoverageTier::Shallow,
+                domains: DomainCoverageTier::Mapped,
+                structure_3d: Structure3dCoverageTier::Partial,
+            },
+        ]),
+        EvidenceCoverageDto {
+            homology: HomologyCoverageTier::Shallow,
+            domains: DomainCoverageTier::Mapped,
+            structure_3d: Structure3dCoverageTier::Partial,
+        }
     );
     assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(0, 0, false),
-        ConstructPreFlightStatus::Unverified
-    );
-    assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(0, 2, false),
-        ConstructPreFlightStatus::Warning
-    );
-    assert_eq!(
-        ConstructPreFlightStatus::from_counts_and_verification(1, 3, false),
-        ConstructPreFlightStatus::Error
+        EvidenceCoverageDto::rollup_min([]),
+        EvidenceCoverageDto::none()
     );
 
     let res = parse_res("MKTIIALSYIFCLVFADYKDDDDKLEVLFQGPACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
@@ -1887,10 +1870,9 @@ fn preflight_status_and_retired_diagnostics_absent() {
             | "PROSS_RESCUE_SKIPPED"
             | "CLADE_CONSERVATION_SKIPPED"
     )));
-    assert_has_code_sev(
+    assert_has_code(
         &diags,
-        AuditIssueCode::ExposedFreeCysteine3d,
-        ConstructDiagnosticSeverity::Info,
+        AuditObservationCode::ExposedFreeCysteine3d,
         "factual observational EXPOSED_FREE_CYSTEINE_3D Info",
     );
 }
@@ -1936,11 +1918,10 @@ fn domain_adts_preserve_snake_case_wire_representation() {
             (exp, exp, exp)
         );
         assert_eq!(act, exp);
-        let item = AuditIssueDto::for_chain(
+        let item = AuditConflictDto::for_chain_span(
             ch.chain_id,
-            AuditIssueSeverity::Warning,
             None,
-            AuditIssueCode::SignalPeptideInCytosolic,
+            AuditConflictCode::SignalPeptideInCytosolic,
             "test".to_owned(),
         )
         .with_typed_action(typed_action);
@@ -2164,10 +2145,9 @@ fn audit_construct_epistasis_dms_and_batch_seed_contracts() {
     q_ob.batch_construct_seqs = Some(&orphan_batch);
     let r_ob = svc.audit_construct(&q_ob).expect("orphan batch");
     assert!(r_ob.batch_leaderboard.is_none());
-    assert_has_code_sev(
+    assert_has_code(
         &r_ob.all_diagnostics(),
         AuditSkippedCode::BatchRankingSkipped,
-        ConstructDiagnosticSeverity::Skipped,
         "orphan batch",
     );
 
@@ -2178,10 +2158,9 @@ fn audit_construct_epistasis_dms_and_batch_seed_contracts() {
     q_ec.dms_span = Some(cspan(1, 4));
     let r_ec = svc.audit_construct(&q_ec).expect("empty clade");
     assert!(r_ec.dms_window.is_none());
-    assert_has_code_sev(
+    assert_has_code(
         &r_ec.all_diagnostics(),
         AuditSkippedCode::DmsSkipped,
-        ConstructDiagnosticSeverity::Skipped,
         "empty clade",
     );
 
@@ -2287,18 +2266,11 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
     let flat_skip =
         flatten_check_emissions(&skip_sink.into_emissions(), std::slice::from_ref(&sh_ch));
     let skip = find_code(&flat_skip, AuditSkippedCode::DmsSkipped).expect("dms skip");
-    assert_eq!(skip.severity, ConstructDiagnosticSeverity::Skipped);
+    assert_eq!(skip.kind, super::TestFindingKind::Skipped);
     assert!(
         skip.message.contains("cluster 42")
             && skip.message.contains("sprot2503")
             && skip.message.contains("1 homolog")
-    );
-    assert!(
-        skip.message.contains("uniref30_2601")
-            || skip
-                .remediation
-                .as_deref()
-                .is_some_and(|r| r.contains("uniref30_2601"))
     );
 
     let oob_s = u16::try_from(sh_hoist.centroid_residues.len() + 1).expect("u16");
@@ -2418,7 +2390,7 @@ fn wave0_honest_1d_sp_without_cytoplasmic_suppression_gpx1() -> anyhow::Result<(
         !r_gpx
             .all_diagnostics()
             .iter()
-            .any(|d| d.code == AuditIssueCode::SignalPeptideInCytosolic),
+            .any(|d| d.code == AuditConflictCode::SignalPeptideInCytosolic),
         "GPX1 pure-sequence poly-Ala guard must prevent SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
 
@@ -2472,11 +2444,11 @@ fn wave0_shallow_homolog_reconciliation_and_low_coverage_fitness() {
     let ch_clean = make_minimal_chain_dto(&seq);
     let shallow = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
-            aligned_cols: 21,
             aligned_pct_id: 100.0,
             cluster_homologs: 23,
             aligned_homologs: 1,
             aligned_neff: 1.0,
+            aligned_cols: 60,
         },
         &[],
     );
@@ -2500,7 +2472,6 @@ fn wave0_shallow_homolog_reconciliation_and_low_coverage_fitness() {
             cluster_homologs: 40,
             neff: 25.0,
             aligned_pct_id: 95.0,
-            aligned_cols: 60,
             aligned_span: None,
             unaudited_segments: Vec::new(),
             tradeoff_signal: crate::chain_eval::TradeoffConservationSignal::default(),
@@ -2556,41 +2527,53 @@ fn wave0_membrane_suppressed_cys_renders_surface_pass() {
         .clade(CladeEvalOutcome::NoCluster)
         .surface_cys(surf_mem)
         .emit();
-    assert_has_code_sev(
+    assert_no_code(
         &d_mem,
-        AuditPassCode::Surface3dAndCysPass,
-        ConstructDiagnosticSeverity::Pass,
-        "surf pass",
+        AuditConflictCode::DisulfideInCytosolic,
+        "surf clean",
+    );
+    assert_no_code(
+        &d_mem,
+        AuditSkippedCode::Surface3dSkipped,
+        "surf not skipped",
     );
 }
 
 #[test]
 fn wave3_diagnostic_code_bijection() {
-    // 1. AuditIssueCode, AuditPassCode, AuditSkippedCode exhaustive bijection, size, sorted WIRE_NAMES, disjointness
+    // 1. AuditConflictCode, AuditObservationCode, AuditSkippedCode exhaustive bijection, size, sorted WIRE_NAMES, disjointness
     assert_eq!(
         (
-            core::mem::size_of::<AuditIssueCode>(),
-            core::mem::size_of::<Option<AuditIssueCode>>(),
-            core::mem::size_of::<AuditPassCode>(),
-            core::mem::size_of::<Option<AuditPassCode>>(),
+            core::mem::size_of::<AuditConflictCode>(),
+            core::mem::size_of::<Option<AuditConflictCode>>(),
+            core::mem::size_of::<AuditObservationCode>(),
+            core::mem::size_of::<Option<AuditObservationCode>>(),
             core::mem::size_of::<AuditSkippedCode>(),
             core::mem::size_of::<Option<AuditSkippedCode>>(),
         ),
         (1, 1, 1, 1, 1, 1)
     );
     assert!(
-        AuditIssueCode::ALL.len() <= 255
-            && AuditIssueCode::ALL.len() == AuditIssueCode::WIRE_NAMES.len()
-            && AuditPassCode::ALL.len() <= 255
-            && AuditPassCode::ALL.len() == AuditPassCode::WIRE_NAMES.len()
+        AuditConflictCode::ALL.len() <= 255
+            && AuditConflictCode::ALL.len() == AuditConflictCode::WIRE_NAMES.len()
+            && AuditObservationCode::ALL.len() <= 255
+            && AuditObservationCode::ALL.len() == AuditObservationCode::WIRE_NAMES.len()
             && AuditSkippedCode::ALL.len() <= 255
             && AuditSkippedCode::ALL.len() == AuditSkippedCode::WIRE_NAMES.len()
     );
-    assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
-    assert!(AuditPassCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
+    assert!(
+        AuditConflictCode::WIRE_NAMES
+            .windows(2)
+            .all(|w| w[0] < w[1])
+    );
+    assert!(
+        AuditObservationCode::WIRE_NAMES
+            .windows(2)
+            .all(|w| w[0] < w[1])
+    );
     assert!(AuditSkippedCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
     let mut seen = HashSet::new();
-    for (idx, &code) in AuditIssueCode::ALL.iter().enumerate() {
+    for (idx, &code) in AuditConflictCode::ALL.iter().enumerate() {
         assert_eq!(code as usize, idx);
         let s = code.as_str();
         assert!(
@@ -2598,9 +2581,9 @@ fn wave3_diagnostic_code_bijection() {
                 && s.bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         );
-        assert!(seen.insert(s) && AuditIssueCode::from_str_token(s) == Some(code));
+        assert!(seen.insert(s) && AuditConflictCode::from_str_token(s) == Some(code));
     }
-    for (idx, &code) in AuditPassCode::ALL.iter().enumerate() {
+    for (idx, &code) in AuditObservationCode::ALL.iter().enumerate() {
         assert_eq!(code as usize, idx);
         let s = code.as_str();
         assert!(
@@ -2608,7 +2591,7 @@ fn wave3_diagnostic_code_bijection() {
                 && s.bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         );
-        assert!(seen.insert(s) && AuditPassCode::from_str_token(s) == Some(code));
+        assert!(seen.insert(s) && AuditObservationCode::from_str_token(s) == Some(code));
     }
     for (idx, &code) in AuditSkippedCode::ALL.iter().enumerate() {
         assert_eq!(code as usize, idx);
@@ -2622,8 +2605,8 @@ fn wave3_diagnostic_code_bijection() {
     }
     assert_eq!(
         (
-            AuditIssueCode::from_str_token("UNKNOWN_CODE_XYZ"),
-            AuditPassCode::from_str_token(""),
+            AuditConflictCode::from_str_token("UNKNOWN_CODE_XYZ"),
+            AuditObservationCode::from_str_token(""),
             AuditSkippedCode::from_str_token("UNKNOWN_CODE_XYZ"),
         ),
         (None, None, None)
@@ -2634,17 +2617,21 @@ fn wave3_diagnostic_code_bijection() {
 fn wave3_seam_adt_sizes_and_diagnostic_code_deltas() {
     // 2. Seam ADT sizes & diagnostic code deltas
     assert_eq!(
-        AuditIssueCode::from_str_token("DUPLICATE_CHAIN_SEQUENCE"),
+        AuditConflictCode::from_str_token("DUPLICATE_CHAIN_SEQUENCE"),
         None
     );
+    assert_eq!(
+        AuditObservationCode::from_str_token("DUPLICATE_CHAIN_SEQUENCE"),
+        None
+    );
+    assert!(AuditConflictCode::from_str_token("DNA_SYNTHESIS_HAZARD_UNRESOLVED").is_some());
     for tok in [
-        "DNA_SYNTHESIS_HAZARD_UNRESOLVED",
         "DUPLICATE_CHAIN_HEADER",
         "LOW_COMPLEXITY_HOMOPOLYMER",
         "PARENT_HOMOLOGY_MISMATCH",
         "DMS_WINDOW_UNALIGNED",
     ] {
-        assert!(AuditIssueCode::from_str_token(tok).is_some(), "{tok}");
+        assert!(AuditObservationCode::from_str_token(tok).is_some(), "{tok}");
     }
     assert!(
         AuditSkippedCode::from_str_token("PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN_SKIPPED")
@@ -2749,11 +2736,11 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
     assert!(DeepCladeEvidence::try_new(5.0, 5).is_some());
     let deep = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
-            aligned_cols: 100,
             aligned_pct_id: 95.0,
             cluster_homologs: 20,
             aligned_homologs: 12,
             aligned_neff: 8.5,
+            aligned_cols: 60,
         },
         &[],
     );
@@ -2805,9 +2792,9 @@ fn wave3_glassbox_sp_and_tm_posterior_evidence_terms() {
         ))
         .expect("hsa");
     let sp_i = r_sp
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::SignalPeptideInCytosolic)
+        .find(|i| i.code == AuditConflictCode::SignalPeptideInCytosolic)
         .expect("sp");
     let p_sp = sp_i.posterior_probability.expect("calibrated SP posterior");
     assert!(p_sp.is_finite() && (0.50..=1.0).contains(&p_sp));
@@ -2831,9 +2818,9 @@ fn wave3_glassbox_sp_and_tm_posterior_evidence_terms() {
         ))
         .expect("tm");
     let tm_i = r_tm
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::TmInCytosolic)
+        .find(|i| i.code == AuditConflictCode::TmInCytosolic)
         .expect("tm");
     let p_tm = tm_i.posterior_probability.expect("calibrated TM posterior");
     assert!(p_tm.is_finite() && (0.50..=1.0).contains(&p_tm));
@@ -2843,17 +2830,18 @@ fn wave3_glassbox_sp_and_tm_posterior_evidence_terms() {
             .iter()
             .any(|t| t.source == "hessa_dg_app")
     );
-    for det_code in [
-        AuditIssueCode::InternalStopCodon,
-        AuditIssueCode::MissingInitiatorMet,
-    ] {
-        let di = r_tm
-            .issues
-            .iter()
-            .find(|i| i.code == det_code)
-            .expect("det");
-        assert!(di.posterior_probability.is_none() && di.evidence_terms.is_empty());
-    }
+    let stop_i = r_tm
+        .conflicts
+        .iter()
+        .find(|i| i.code == AuditConflictCode::InternalStopCodon)
+        .expect("stop");
+    assert!(stop_i.posterior_probability.is_none() && stop_i.evidence_terms.is_empty());
+    let met_i = r_tm
+        .observations
+        .iter()
+        .find(|i| i.code == AuditObservationCode::MissingInitiatorMet)
+        .expect("met");
+    assert!(met_i.posterior_probability.is_none() && met_i.evidence_terms.is_empty());
 }
 
 #[test]
@@ -2901,7 +2889,7 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
     sp_spec.bayesian_evidence.sp_vs_tm1 = Some(sp_post);
     let sp_flat = sp_spec.emit();
     let sp_diag =
-        find_code(&sp_flat, AuditIssueCode::SignalPeptideInCytosolic).expect("probabilistic sp");
+        find_code(&sp_flat, AuditConflictCode::SignalPeptideInCytosolic).expect("probabilistic sp");
     assert!(sp_diag.posterior_probability.is_some() && !sp_diag.evidence_terms.is_empty());
 }
 
@@ -2935,13 +2923,9 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         summary_from_test_chain(&cof_ch),
     ]);
     assert_eq!(cof_agg.len(), 1);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &cof_agg,
-        pvault_core::biophysics::EffectiveExpressionHost::EColi,
-        &mut cof_d,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cof_agg, &mut cof_d);
     let cof_flat = flatten_check_emissions(&cof_d.into_emissions(), std::slice::from_ref(&cof_ch));
-    let cd = find_code(&cof_flat, AuditIssueCode::CofactorSupplementationHint).expect("cof");
+    let cd = find_code(&cof_flat, AuditObservationCode::CofactorSupplementationHint).expect("cof");
     assert!(
         cd.posterior_probability.is_none()
             && (1..=MAX_DIAGNOSTIC_EVIDENCE_TERMS).contains(&cd.evidence_terms.len())
@@ -2962,11 +2946,7 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         summary_from_test_chain(&lig_ch),
     ]);
     assert_eq!(lig_agg.len(), 1);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &lig_agg,
-        pvault_core::biophysics::EffectiveExpressionHost::EColi,
-        &mut lig_d,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&lig_agg, &mut lig_d);
     let lig_flat = flatten_check_emissions(&lig_d.into_emissions(), std::slice::from_ref(&lig_ch));
     assert!(
         lig_flat.is_empty(),
@@ -2984,42 +2964,47 @@ fn wrap_report(
     let emissions: Vec<CheckEmission> = diagnostics
         .into_iter()
         .map(|d| match d.code {
-            TestDiagCode::Issue(code) => CheckEmission::from_issue(AuditIssueDto {
-                severity: match d.severity {
-                    ConstructDiagnosticSeverity::Error => AuditIssueSeverity::Error,
-                    ConstructDiagnosticSeverity::Warning => AuditIssueSeverity::Warning,
-                    _ => AuditIssueSeverity::Info,
-                },
+            TestDiagCode::Conflict(code) => CheckEmission::from_conflict(AuditConflictDto {
                 category: d.category,
                 chain_id: d.chain_id,
                 chain_ids: d.chain_ids,
-                span: d.span,
+                spans: d.spans,
                 code,
                 message: d.message,
-                remediation: d.remediation,
                 action_kind: d.action_kind,
                 action_payload: d.action_payload,
                 posterior_probability: d.posterior_probability,
                 evidence_terms: d.evidence_terms,
             }),
-            TestDiagCode::Pass(code) => match d.chain_id {
-                Some(cid) => CheckEmission::test_pass_chain(cid, code),
-                None => CheckEmission::test_pass_complex(code),
-            },
+            TestDiagCode::Observation(code) => {
+                CheckEmission::from_observation(AuditObservationDto {
+                    category: d.category,
+                    chain_id: d.chain_id,
+                    chain_ids: d.chain_ids,
+                    spans: d.spans,
+                    code,
+                    message: d.message,
+                    action_kind: d.action_kind,
+                    action_payload: d.action_payload,
+                    posterior_probability: d.posterior_probability,
+                    evidence_terms: d.evidence_terms,
+                })
+            }
             TestDiagCode::Skipped(code) => match d.chain_id {
                 Some(cid) => CheckEmission::test_skipped_chain(cid, code, d.message),
                 None => CheckEmission::test_skipped_complex(code, d.message),
             },
         })
         .collect();
-    let (issues, checks) = partition_check_emissions(emissions);
+    let (conflicts, observations, skipped) = partition_check_emissions(emissions);
     let mut report = ConstructAuditReportDto {
         vault: Some("test".to_owned()),
         intent: ConstructCompartmentIntent::Cytosolic,
         host,
         chains,
-        issues,
-        checks,
+        conflicts,
+        observations,
+        skipped,
         novelty_status: ConstructNoveltyStatus::NovelComplex,
         shared_pdb_assemblies,
         compartment_conflict,
@@ -3031,7 +3016,7 @@ fn wrap_report(
 
 #[test]
 fn lane1b_req1_signal_peptide_tag_cassette_isolation() {
-    // Req 1: Pure SP never emits tag diagnostics; SP + C-term His6 cites only HisTag
+    // Req 1: Pure SP never emits tag diagnostics; SP + C-term His6 stays clean in Secreted
     let gpx4 = parse_res(
         "MSLGRLCRLLKPALLCGALAAPGLAGTMCASRDDWRCARSMHEFSAKDIDGHMVNLDKYRGFVCIVTNVASQCGKTEVNYTQLVDLHARYAECGLRILAFPCNQF",
     );
@@ -3046,8 +3031,7 @@ fn lane1b_req1_signal_peptide_tag_cassette_isolation() {
     ch.cleavage_profile.as_mut().expect("cp").c_protease_site = None;
 
     let d1 = build_test_chain_diagnostics(&ch, ConstructCompartmentIntent::Cytosolic);
-    assert_has_code(&d1, AuditIssueCode::SignalPeptideInCytosolic, "req1");
-    assert_no_code(&d1, AuditPassCode::RetainedAffinityTagDetected, "req1");
+    assert_has_code(&d1, AuditConflictCode::SignalPeptideInCytosolic, "req1");
     assert_coherent(
         &wrap_report(
             vec![ch.clone()],
@@ -3064,12 +3048,11 @@ fn lane1b_req1_signal_peptide_tag_cassette_isolation() {
         cp.n_protease_site = Some("Signal peptidase I".to_owned());
     }
     let d_sec = build_test_chain_diagnostics(&sec, ConstructCompartmentIntent::Secreted);
-    assert!(!d_sec.iter().any(|d| matches!(
-        d.code,
-        TestDiagCode::Pass(
-            AuditPassCode::RetainedAffinityTagDetected | AuditPassCode::CleavableTagDetected
-        )
-    )));
+    assert_no_code(
+        &d_sec,
+        AuditConflictCode::SignalPeptideInCytosolic,
+        "req1 sec",
+    );
 
     let end = u16::try_from(gpx4.len()).expect("len");
     sec.cleavage_profile
@@ -3082,11 +3065,10 @@ fn lane1b_req1_signal_peptide_tag_cassette_isolation() {
             span: cspan(end - 5, end),
         });
     let d_his = build_test_chain_diagnostics(&sec, ConstructCompartmentIntent::Secreted);
-    assert_has_code_sev(
+    assert_no_code(
         &d_his,
-        AuditPassCode::RetainedAffinityTagDetected,
-        ConstructDiagnosticSeverity::Pass,
-        "retained",
+        AuditConflictCode::MisorderedTagBeforeSignalPeptide,
+        "c-term his6 ok",
     );
     let mut r_his = wrap_report(vec![sec], d_his, Vec::new(), false, ExpressionHost::Auto);
     r_his.intent = ConstructCompartmentIntent::Secreted;
@@ -3102,21 +3084,16 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
         ">his6_tev_internal\nMGSSHHHHHHSSGENLYFQSSDKIIHLTDDSFDTDVLKADGAILVDFWAEWCGPCKMIAPILDEIADEYQGKLTVAKLNIDQNPGTAPKYENLYFQSIGIPTLLLFKNGEVAATKVGALSKGQLKEFLDANLA",
     );
     let d_int = r_int.all_diagnostics();
-    assert_has_code(&d_int, AuditPassCode::CleavableTagDetected, "req2");
     let coll = d_int
         .iter()
         .find(|d| {
-            d.code == AuditIssueCode::EndogenousProteaseCleavageSite
-                && d.severity == ConstructDiagnosticSeverity::Warning
+            d.code == AuditObservationCode::EndogenousProteaseCleavageSite
+                && d.kind == super::TestFindingKind::Observation
                 && d.message.contains("@tev_protease")
                 && d.message.contains("TEV")
         })
         .expect("tev collision");
-    assert!(
-        coll.remediation
-            .as_deref()
-            .is_some_and(|r| r.contains("Switch") && r.contains("mutate"))
-    );
+    assert!(!coll.message.is_empty());
     assert_coherent(&r_int, "req2 rule4");
 
     for neg_fasta in [
@@ -3125,7 +3102,7 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
     ] {
         assert_no_code(
             &audit_fasta(&svc, neg_fasta).all_diagnostics(),
-            AuditIssueCode::EndogenousProteaseCleavageSite,
+            AuditObservationCode::EndogenousProteaseCleavageSite,
             "req2 neg",
         );
     }
@@ -3151,12 +3128,11 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
             ConstructCompartmentIntent::Cytosolic,
             &[motif],
         );
-        assert!(
-            d.iter()
-                .any(|x| x.code == AuditIssueCode::EndogenousProteaseCleavageSite
-                    && x.severity == ConstructDiagnosticSeverity::Warning
-                    && x.message.contains(exp_tag))
-        );
+        assert!(d.iter().any(
+            |x| x.code == AuditObservationCode::EndogenousProteaseCleavageSite
+                && x.kind == super::TestFindingKind::Observation
+                && x.message.contains(exp_tag)
+        ));
         assert_coherent(
             &wrap_report(vec![c], d, Vec::new(), false, ExpressionHost::Auto),
             handle,
@@ -3214,15 +3190,9 @@ fn lane1b_req5_compartment_conflict_table() {
     )];
     let (conflict_ok, d_ok) = eval_compartment_conflict_case(&svc, &sums_bb, &ver_asms, &[0, 1]);
     assert!(!conflict_ok);
-    let cd = find_code(&d_ok, AuditIssueCode::MultimerCompartmentConflict).expect("info conflict");
-    assert_eq!(cd.severity, ConstructDiagnosticSeverity::Info);
-    assert!(
-        cd.message.contains("3DA7")
-            && cd
-                .remediation
-                .as_deref()
-                .is_some_and(|r| r.contains("strip the secretory"))
-    );
+    let cd = find_code(&d_ok, AuditConflictCode::MultimerCompartmentConflict).expect("conflict");
+    assert_eq!(cd.kind, super::TestFindingKind::Conflict);
+    assert!(cd.message.contains("3DA7"));
     let r_ok = wrap_report(
         vec![barnase, barstar],
         d_ok,
@@ -3230,7 +3200,7 @@ fn lane1b_req5_compartment_conflict_table() {
         conflict_ok,
         ExpressionHost::Auto,
     );
-    assert_eq!(r_ok.status, ConstructPreFlightStatus::Unverified);
+    assert_eq!(r_ok.conflict_count, 1);
     assert_coherent(&r_ok, "req5 verified");
 
     let low_asms = vec![mk_shared_pdb(
@@ -3239,10 +3209,9 @@ fn lane1b_req5_compartment_conflict_table() {
     )];
     let (conflict_low, d_low) = eval_compartment_conflict_case(&svc, &sums_bb, &low_asms, &[0, 1]);
     assert!(conflict_low);
-    assert_has_code_sev(
+    assert_has_code(
         &d_low,
-        AuditIssueCode::MultimerCompartmentConflict,
-        ConstructDiagnosticSeverity::Error,
+        AuditConflictCode::MultimerCompartmentConflict,
         "low id",
     );
 
@@ -3257,19 +3226,17 @@ fn lane1b_req5_compartment_conflict_table() {
     )];
     let (conflict_3, d_3) = eval_compartment_conflict_case(&svc, &sums_3, &nb_asms, &[0, 1, 2]);
     assert!(conflict_3);
-    assert_has_code_sev(
+    assert_has_code(
         &d_3,
-        AuditIssueCode::MultimerCompartmentConflict,
-        ConstructDiagnosticSeverity::Error,
+        AuditConflictCode::MultimerCompartmentConflict,
         "non-bridging",
     );
 
     let (conflict_0, d_0) = eval_compartment_conflict_case(&svc, &sums_bb, &[], &[0, 1]);
     assert!(conflict_0);
-    assert_has_code_sev(
+    assert_has_code(
         &d_0,
-        AuditIssueCode::MultimerCompartmentConflict,
-        ConstructDiagnosticSeverity::Error,
+        AuditConflictCode::MultimerCompartmentConflict,
         "zero pdb",
     );
 }
@@ -3280,7 +3247,7 @@ fn lane1b_req6a_no_tm_prose() {
     let sol = parse_res("MDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
     let ch_sol = make_minimal_chain_dto(&sol);
     let d_mem = build_test_chain_diagnostics(&ch_sol, ConstructCompartmentIntent::Membrane);
-    let no_tm = find_code(&d_mem, AuditIssueCode::NoTmInMembraneIntent).expect("no tm");
+    let no_tm = find_code(&d_mem, AuditConflictCode::NoTmInMembraneIntent).expect("no tm");
     assert_eq!(
         no_tm.message,
         "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile."
@@ -3493,8 +3460,8 @@ fn test_p3djoin_v10_rescues_truncated_heteromer_and_identifies_cluster_compartme
     assert_eq!(rep.chains[1].compartment_hints, ["secreted"]);
     assert!(!rep.compartment_conflict);
     let diags = rep.all_diagnostics();
-    let cd = find_code(&diags, AuditIssueCode::MultimerCompartmentConflict).expect("conflict");
-    assert_eq!(cd.severity, ConstructDiagnosticSeverity::Info);
+    let cd = find_code(&diags, AuditConflictCode::MultimerCompartmentConflict).expect("conflict");
+    assert_eq!(cd.kind, super::TestFindingKind::Conflict);
     assert!(
         cd.message.contains("intracellular: chain #1")
             && cd.message.contains("secreted/extracellular: chain #2")
@@ -3561,7 +3528,7 @@ fn d1_1_dms_batch_unanchored_and_d1_4_exact_member_anchoring() -> anyhow::Result
     let wt_str = std::str::from_utf8(&wt_var).expect("utf8").to_owned();
     let wt_fasta = format!(">wt_var\n{wt_str}");
     let r_plain = audit_fasta(&svc_w12, &wt_fasta);
-    assert_ne!(r_plain.status, ConstructPreFlightStatus::Error);
+    assert_eq!(r_plain.conflict_count, 0);
     assert!(r_plain.chains[0].construct_fitness.is_none());
     assert_has_code(
         &r_plain.all_diagnostics(),
@@ -3572,12 +3539,15 @@ fn d1_1_dms_batch_unanchored_and_d1_4_exact_member_anchoring() -> anyhow::Result
     let mut q_dms = ConstructAuditQuery::new(&wt_fasta);
     q_dms.dms_span = Some(cspan(1, 20));
     let r_dms = svc_w12.audit_construct(&q_dms)?;
-    assert_eq!(r_dms.status, r_plain.status);
+    assert_eq!(r_dms.conflict_count, r_plain.conflict_count);
 
     let batch = [format!("wt:{wt_str}")];
     let mut q_bat = ConstructAuditQuery::new(&wt_fasta);
     q_bat.batch_construct_seqs = Some(&batch);
-    assert_eq!(svc_w12.audit_construct(&q_bat)?.status, r_plain.status);
+    assert_eq!(
+        svc_w12.audit_construct(&q_bat)?.conflict_count,
+        r_plain.conflict_count
+    );
 
     // D1.4: Exact member anchoring, U->X selenoprotein, His6-TEV curated SP frame safety & anchored effect_class
     let sp_mem = "MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRW";
@@ -3610,7 +3580,7 @@ fn d1_1_dms_batch_unanchored_and_d1_4_exact_member_anchoring() -> anyhow::Result
     );
     assert_has_code(
         &r_tag.all_diagnostics(),
-        AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+        AuditConflictCode::MisorderedTagBeforeSignalPeptide,
         "d1.4 tagged sp",
     );
     let q_anc_fa = format!(">query\n{cent}");
@@ -3919,17 +3889,13 @@ fn phase2_pdb_holo_occupancy_prose_ratio_formatting() {
     mg_zero.chain_ids = vec![1];
     mg_zero.pdb_holo_occupancy = zero;
     let mut sink = DiagnosticSink::new();
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &[zn_ok, mg_zero],
-        pvault_core::biophysics::EffectiveExpressionHost::EColi,
-        &mut sink,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&[zn_ok, mg_zero], &mut sink);
     let flat = flatten_check_emissions(&sink.into_emissions(), &[]);
-    let zn_msg = &find_code(&flat, AuditIssueCode::CofactorSupplementationHint)
+    let zn_msg = &find_code(&flat, AuditObservationCode::CofactorSupplementationHint)
         .expect("zn")
         .message;
     assert!(zn_msg.contains("ZN (12/15 PDB)"), "got: {zn_msg}");
-    let mg_msg = &find_code(&flat, AuditIssueCode::CofactorBufferStabilityHint)
+    let mg_msg = &find_code(&flat, AuditObservationCode::CofactorBufferStabilityHint)
         .expect("mg")
         .message;
     assert!(
@@ -3989,9 +3955,7 @@ fn phase2_domain_completeness_merge_order_and_no_3d_severed_regime() {
 }
 
 #[test]
-fn p2_3b_multimer_compartment_conflict_preserves_clean_cytosolic_chain_status() {
-    // 15 clean cytosolic chains + 1 secreted chain -> complex report.status == Error and
-    // MULTIMER_COMPARTMENT_CONFLICT (Error), while every clean cytosolic chain keeps Pass.
+fn p2_3b_multimer_compartment_conflict_preserves_chain_coverage() {
     let mut chains = Vec::with_capacity(16);
     for cid in 1..=15u32 {
         let mut c = minimal_chain(cid);
@@ -4005,30 +3969,22 @@ fn p2_3b_multimer_compartment_conflict_preserves_clean_cytosolic_chain_status() 
     sec.compartment_hints = vec!["Secreted".to_owned()];
     chains.push(sec);
 
-    let conflict = AuditIssueDto::for_complex(
-        AuditIssueSeverity::Error,
-        AuditIssueCode::MultimerCompartmentConflict,
+    let conflict = AuditConflictDto::for_complex(
+        AuditConflictCode::MultimerCompartmentConflict,
         "Subcellular compartment conflict across chains".to_owned(),
     )
     .with_chain_ids((1..=16u32).collect());
 
     let mut rep = ConstructAuditReportDto {
         chains,
-        issues: vec![conflict],
+        conflicts: vec![conflict],
         compartment_conflict: true,
         ..ConstructAuditReportDto::default()
     };
     sync_counts(&mut rep);
 
-    assert_eq!(rep.status, ConstructPreFlightStatus::Error);
-    assert_eq!(rep.error_count, 1);
-    for cid in 1..=15usize {
-        assert_eq!(
-            rep.chains[cid - 1].status,
-            ConstructPreFlightStatus::Unverified,
-            "clean cytosolic chain #{cid} must not be marked Error by complex-level MULTIMER_COMPARTMENT_CONFLICT"
-        );
-    }
+    assert_eq!(rep.conflict_count, 1);
+    assert!(rep.has_conflict_code(AuditConflictCode::MultimerCompartmentConflict));
     assert_coherent(&rep, "p2-3b 15 cyto + 1 secreted compartment conflict");
 }
 
@@ -4401,14 +4357,14 @@ fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
             .collect::<Vec<_>>()
     );
     assert!(
-        !rep.checks.skipped.iter().any(|s| {
+        !rep.skipped.iter().any(|s| {
             s.code == AuditSkippedCode::Surface3dSkipped
                 && s.chain_id == Some(3)
                 && s.reason
                     .starts_with("Inter-chain 3D disulfide check skipped")
         }),
         "interfaces.rs must process rank-9 9BC0 beyond wire cap so chain 3 is co-complex evaluated: {:?}",
-        rep.checks.skipped
+        rep.skipped
     );
     assert_coherent(&rep, "wave3c part2 rank > 8 interface + subset-diverse");
 }
@@ -4514,17 +4470,13 @@ fn wave3c_part3_hygiene_cofactor_clade_idr_cytosolic_and_organelle_rollup() {
         CofactorProvenance::Geometry3d,
         false,
     )];
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &geo_only,
-        pvault_core::biophysics::EffectiveExpressionHost::EColi,
-        &mut sink_geo,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&geo_only, &mut sink_geo);
     let d_geo = sink_geo.into_emissions();
     let geo_msg = &d_geo
         .iter()
         .find_map(|e| {
-            e.as_issue()
-                .filter(|i| i.code == AuditIssueCode::CofactorSupplementationHint)
+            e.as_observation()
+                .filter(|i| i.code == AuditObservationCode::CofactorSupplementationHint)
         })
         .expect("geo")
         .message;
@@ -4554,17 +4506,13 @@ fn wave3c_part3_hygiene_cofactor_clade_idr_cytosolic_and_organelle_rollup() {
             false,
         ),
     ];
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &mix,
-        pvault_core::biophysics::EffectiveExpressionHost::EColi,
-        &mut sink_mix,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&mix, &mut sink_mix);
     let d_mix = sink_mix.into_emissions();
     let mix_msg = &d_mix
         .iter()
         .find_map(|e| {
-            e.as_issue()
-                .filter(|i| i.code == AuditIssueCode::CofactorSupplementationHint)
+            e.as_observation()
+                .filter(|i| i.code == AuditObservationCode::CofactorSupplementationHint)
         })
         .expect("mix")
         .message;
@@ -4603,11 +4551,6 @@ fn wave3c_part3_hygiene_cytosolic_surface() {
         .surface_cys(eval_cyto.clone())
         .stoichiometry(ComplexStoichiometryKind::Heteromer)
         .emit();
-    assert_has_code(
-        &d_cyto_pass,
-        AuditPassCode::Surface3dAndCysPass,
-        "cyto pass",
-    );
     assert_no_code(
         &d_cyto_pass,
         AuditSkippedCode::Surface3dSkipped,
@@ -4651,39 +4594,24 @@ fn wave3c_part3_hygiene_cytosolic_surface() {
 }
 
 #[test]
-fn tier1_pdb_novel_target_pass_retired_on_short_fragments_and_unaligned_orphans() {
+fn tier1_orphan_and_short_fragments_report_zero_evidence_coverage() {
     let svc = open_tiny_glassbox_vault();
 
-    // 1. Short synthetic peptide (< 50 aa) MUST NOT receive PDB_NOVEL_TARGET_PASS.
+    // 1. Short synthetic peptide (< 50 aa) reports zero evidence coverage.
     let rep_short = svc
         .audit_construct(&ConstructAuditQuery::new(
             ">SHORT_FRAG\nMKKLLVVAAFFIIWWYYGGSS",
         ))
         .expect("short audit");
-    assert!(
-        !rep_short
-            .checks
-            .passed
-            .contains(&AuditPassCode::PdbNovelTargetPass),
-        "Short fragment <50 aa must not receive PDB_NOVEL_TARGET_PASS: {:?}",
-        rep_short.checks.passed
-    );
+    assert_eq!(rep_short.evidence_coverage, EvidenceCoverageDto::none());
 
-    // 2. Unaligned >=50 aa orphan sequence (no homolog cluster, no template) MUST NOT receive
-    //    PDB_NOVEL_TARGET_PASS.
+    // 2. Unaligned >=50 aa orphan sequence reports zero evidence coverage.
     let rep_orphan = svc
         .audit_construct(&ConstructAuditQuery::new(
             ">ORPHAN_80AA\nMKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNY",
         ))
         .expect("orphan audit");
-    assert!(
-        !rep_orphan
-            .checks
-            .passed
-            .contains(&AuditPassCode::PdbNovelTargetPass),
-        "Unaligned orphan without homolog/template must not receive PDB_NOVEL_TARGET_PASS: {:?}",
-        rep_orphan.checks.passed
-    );
+    assert_eq!(rep_orphan.evidence_coverage, EvidenceCoverageDto::none());
 }
 
 #[test]
@@ -4719,112 +4647,101 @@ fn audit_ki13_honest_4state_preflight_status_unverified_verified_homomer_and_sum
             ">GIBBERISH_119AA\n{gibberish_119}"
         )))
         .expect("gibberish audit");
-    assert_eq!((rep_gib.error_count, rep_gib.warning_count), (0, 0));
+    assert_eq!(rep_gib.conflict_count, 0);
     assert!(rep_gib.chains[0].matched_accession.is_none());
     assert!(rep_gib.chains[0].surface_audit.is_none());
     assert_eq!(
-        rep_gib.chains[0].status,
-        ConstructPreFlightStatus::Unverified
+        rep_gib.chains[0].evidence_coverage,
+        EvidenceCoverageDto::none()
     );
-    assert_eq!(rep_gib.status, ConstructPreFlightStatus::Unverified);
+    assert_eq!(rep_gib.evidence_coverage, EvidenceCoverageDto::none());
     assert_coherent(&rep_gib, "ki13 119aa gibberish unverified");
 
-    // 2. Verified chain (homology OR 3D surface_audit) with 0 errors/warnings -> NoIssuesFound;
-    //    homomer stub inherits representative verification; Summary projection stays idempotent
-    //    and coherent under Rule 37.
+    // 2. 3D-only chain + homomer stub preserves evidence_coverage across Summary projection idempotency.
     let mut ch_3d_only = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_3d_only.chain_id = 1;
     ch_3d_only.matched_accession = None;
     ch_3d_only.surface_audit = Some(crate::dto::ChainSurfaceAuditDto {
         template_accession: Some("2LZM_A".to_owned()),
+        template_coverage_pct: Some(92),
         ..crate::dto::ChainSurfaceAuditDto::default()
     });
+    ch_3d_only.evidence_coverage = EvidenceCoverageDto::from_chain_parts(0, None, false, Some(92));
     let mut ch_homomer = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_homomer.chain_id = 2;
     ch_homomer.identical_to_chain_id = Some(1);
     ch_homomer.matched_accession = None;
     ch_homomer.surface_audit = None;
+    ch_homomer.evidence_coverage = ch_3d_only.evidence_coverage;
 
     let mut rep_verified = ConstructAuditReportDto {
         chains: vec![ch_3d_only, ch_homomer],
         ..ConstructAuditReportDto::default()
     };
     recompute_normalized_report_counts_and_sort(&mut rep_verified);
-    assert_eq!(rep_verified.status, ConstructPreFlightStatus::NoIssuesFound);
-    assert_eq!(
-        rep_verified.chains[0].status,
-        ConstructPreFlightStatus::NoIssuesFound
-    );
-    assert_eq!(
-        rep_verified.chains[1].status,
-        ConstructPreFlightStatus::NoIssuesFound
-    );
+    let expected_cov = EvidenceCoverageDto {
+        homology: HomologyCoverageTier::None,
+        domains: DomainCoverageTier::None,
+        structure_3d: Structure3dCoverageTier::Full,
+    };
+    assert_eq!(rep_verified.evidence_coverage, expected_cov);
+    assert_eq!(rep_verified.chains[0].evidence_coverage, expected_cov);
+    assert_eq!(rep_verified.chains[1].evidence_coverage, expected_cov);
     project_report_for_detail(&mut rep_verified, AuditDetailLevel::Summary, false);
     assert!(rep_verified.chains[0].surface_audit.is_none());
     assert_eq!(
         rep_verified.chains[0].primary_template.as_deref(),
         Some("2LZM_A")
     );
+    assert_eq!(rep_verified.evidence_coverage, expected_cov);
     assert_coherent(&rep_verified, "ki13 summary projection 3d-only verified");
-    // Re-projecting Summary must remain idempotent and keep primary_template & NoIssuesFound.
+    // Re-projecting Summary must remain idempotent and keep primary_template & evidence_coverage.
     project_report_for_detail(&mut rep_verified, AuditDetailLevel::Summary, false);
     assert_eq!(
         rep_verified.chains[0].primary_template.as_deref(),
         Some("2LZM_A")
     );
+    assert_eq!(rep_verified.evidence_coverage, expected_cov);
     assert_coherent(&rep_verified, "ki13 summary re-projection idempotent");
 }
 
 #[test]
-fn audit_ki13_mixed_multimer_warning_override_and_empty_rollup() {
+fn audit_ki13_mixed_multimer_coverage_rollup_and_empty_rollup() {
     use crate::fasta_input::recompute_normalized_report_counts_and_sort;
 
-    // 3. Mixed verified + unverified complex with 0 errors/warnings rolls up to Unverified.
+    // 3. Mixed deep+unmapped complex rolls up componentwise min to None.
     let mut ch_v = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_v.chain_id = 1;
     ch_v.matched_accession = Some("P00720".to_owned());
-    ch_v.clade_verification = crate::dto::CladeVerificationState::QualifiedDeepClade;
+    ch_v.homolog_count = 120;
+    ch_v.neff = Some(64.0);
+    ch_v.evidence_coverage = EvidenceCoverageDto::from_chain_parts(120, Some(64.0), false, None);
     let mut ch_u = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_u.chain_id = 2;
     ch_u.matched_accession = None;
     ch_u.surface_audit = None;
+    ch_u.evidence_coverage = EvidenceCoverageDto::none();
     let mut rep_mixed = ConstructAuditReportDto {
         chains: vec![ch_v, ch_u],
         ..ConstructAuditReportDto::default()
     };
     recompute_normalized_report_counts_and_sort(&mut rep_mixed);
     assert_eq!(
-        rep_mixed.chains[0].status,
-        ConstructPreFlightStatus::NoIssuesFound
+        rep_mixed.chains[0].evidence_coverage.homology,
+        HomologyCoverageTier::Deep
     );
     assert_eq!(
-        rep_mixed.chains[1].status,
-        ConstructPreFlightStatus::Unverified
+        rep_mixed.chains[1].evidence_coverage,
+        EvidenceCoverageDto::none()
     );
-    assert_eq!(rep_mixed.status, ConstructPreFlightStatus::Unverified);
-    assert_coherent(&rep_mixed, "ki13 mixed verified+unverified rollup");
+    assert_eq!(rep_mixed.evidence_coverage, EvidenceCoverageDto::none());
+    assert_coherent(&rep_mixed, "ki13 mixed coverage rollup");
 
-    // 4. Warning overrides Unverified; Error overrides Warning.
-    rep_mixed.issues.push(AuditIssueDto::for_chain(
-        2,
-        AuditIssueSeverity::Warning,
-        None,
-        AuditIssueCode::TooShortPeptide,
-        "short unverified fragment".to_owned(),
-    ));
-    recompute_normalized_report_counts_and_sort(&mut rep_mixed);
-    assert_eq!(
-        rep_mixed.chains[1].status,
-        ConstructPreFlightStatus::Warning
-    );
-    assert_eq!(rep_mixed.status, ConstructPreFlightStatus::Warning);
-    assert_coherent(&rep_mixed, "ki13 warning overrides unverified");
-
-    // 5. 0-chain report with 0 issues fails closed to Unverified.
+    // 4. 0-chain report rolls up to EvidenceCoverageDto::none().
     let mut rep_empty = ConstructAuditReportDto::default();
     recompute_normalized_report_counts_and_sort(&mut rep_empty);
-    assert_eq!(rep_empty.status, ConstructPreFlightStatus::Unverified);
-    assert_coherent(&rep_empty, "ki13 0-chain unverified");
+    assert_eq!(rep_empty.evidence_coverage, EvidenceCoverageDto::none());
+    assert_coherent(&rep_empty, "ki13 0-chain none");
 }
 
 #[test]
@@ -4872,17 +4789,11 @@ fn chainsaw_items_1_3_5_11_21_23_24_25_trust_gates_and_bloat_cuts() {
         &svc,
         ">dna_like\nATGCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGA\n",
     );
-    for issue in &dna_rep.issues {
+    for issue in &dna_rep.conflicts {
         assert!(!issue.message.contains("dna_input_mode"));
-        assert!(
-            !issue
-                .remediation
-                .as_deref()
-                .is_some_and(|r| r.contains("dna_input_mode"))
-        );
     }
 
-    // 2. Items 3 & 5: MWCHYNFQPK x 14 (unverified synthetic repeat) returns Unverified + pass_count == 0
+    // 2. Items 3 & 5: MWCHYNFQPK x 14 (unverified synthetic repeat) returns zero evidence coverage
     //    across Full, Standard, and Summary detail levels.
     let synth = "MWCHYNFQPK".repeat(14);
     let synth_fa = format!(">synth14\n{synth}\n");
@@ -4895,13 +4806,9 @@ fn chainsaw_items_1_3_5_11_21_23_24_25_trust_gates_and_bloat_cuts() {
         q.detail = detail;
         let rep = svc.audit_construct(&q).expect("synth14 audit");
         assert_eq!(
-            rep.status,
-            ConstructPreFlightStatus::Unverified,
-            "Unverified sequence must never report NoIssuesFound in {detail:?}"
-        );
-        assert_eq!(
-            rep.pass_count, 0,
-            "Unverified sequence must have zero vacuous passes in {detail:?}"
+            rep.evidence_coverage,
+            EvidenceCoverageDto::none(),
+            "Unverified sequence must report none evidence coverage in {detail:?}"
         );
         assert_coherent(&rep, "synth14 unverified");
     }
@@ -4912,14 +4819,11 @@ fn chainsaw_items_1_3_5_11_21_23_24_25_trust_gates_and_bloat_cuts() {
     q_full.detail = AuditDetailLevel::Full;
     q_full.include_curves = true;
     let rep_full = svc.audit_construct(&q_full).expect("capped full");
-    for issue in &rep_full.issues {
+    for issue in &rep_full.conflicts {
         assert!(!issue.message.contains("include_rescue=true"));
-        assert!(
-            !issue
-                .remediation
-                .as_deref()
-                .is_some_and(|r| r.contains("include_rescue=true"))
-        );
+    }
+    for obs in &rep_full.observations {
+        assert!(!obs.message.contains("include_rescue=true"));
     }
     let curve = rep_full.chains[0]
         .buffer_audit
@@ -5027,15 +4931,14 @@ fn chainsaw_items_15_18_rollup_and_pdb_cov() {
 }
 
 #[test]
-fn chainsaw_r1_review_remediation_unverified_and_excised_tag_disulfide_a280() {
-    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
+fn chainsaw_r1_review_remediation_coverage_and_excised_tag_disulfide_a280() {
+    use crate::diagnostics::AuditSkippedCode;
     use pvault_core::biophysics::{
         AaComposition, CleavageEvalOptions, ConstructCompartmentIntent,
         materialize_cleavage_profile_from_bounds, resolve_cleavage_bounds_with_options,
     };
 
-    // 1. INV-TRUST-UNVERIFIED-5: matched_accession = Some(...) + surface_audit = None +
-    //    EpistasisFitnessSkipped must resolve to Unverified with pass_count == 0 across all detail tiers.
+    // 1. Sparse cluster with no 3D reports shallow/none coverage stably across all detail tiers.
     let seq60_res = parse_res(&("M".to_owned() + &"ADEGKLNQRSTV".repeat(5)));
     for detail in [
         AuditDetailLevel::Full,
@@ -5046,31 +4949,24 @@ fn chainsaw_r1_review_remediation_unverified_and_excised_tag_disulfide_a280() {
         ch.matched_accession = Some("P99999".to_owned());
         ch.surface_audit = None;
         ch.primary_template = None;
+        ch.evidence_coverage = EvidenceCoverageDto::none();
         let mut rep = ConstructAuditReportDto {
             vault: Some("test".to_owned()),
-            status: ConstructPreFlightStatus::NoIssuesFound,
             chains: vec![ch],
             ..ConstructAuditReportDto::default()
         };
-        rep.checks.skipped.push(SkippedCheckDto::for_chain(
+        rep.skipped.push(SkippedCheckDto::for_chain(
             1,
             AuditSkippedCode::EpistasisFitnessSkipped,
             "sparse cluster",
         ));
-        rep.checks.chain_passed.push(ChainPassedChecksDto {
-            chain_id: 1,
-            codes: vec![AuditPassCode::Cysteine1dCountPass],
-        });
         crate::fasta_input::finalize_normalized_report(&mut rep, detail, false);
         assert_eq!(
-            rep.status,
-            ConstructPreFlightStatus::Unverified,
-            "Chain with EpistasisFitnessSkipped and no 3D must be Unverified ({detail:?})"
+            rep.evidence_coverage,
+            EvidenceCoverageDto::none(),
+            "Chain with EpistasisFitnessSkipped and no 3D must keep none evidence coverage ({detail:?})"
         );
-        assert_eq!(
-            rep.pass_count, 0,
-            "Vacuous 1D pass must be stripped on unverified chain ({detail:?})"
-        );
+        assert_eq!(rep.skipped_count, 1);
     }
 
     // 2. INV-TRUST-REDOX-1: Secreted construct carrying a 3D disulfide in an excised N-terminal
@@ -5189,7 +5085,7 @@ fn audit_3chain_greedy_partial_rows_do_not_inflate_complete_paired_or_operon_cou
     assert_eq!(pairing_summary.summary.operon_pair_count, 0);
     assert_eq!(pairing_summary.summary.max_subset_chains_paired, 2);
     assert!(
-        audited.viability.issues.iter().any(|i| i
+        audited.viability.observations.iter().any(|i| i
             .message
             .contains("up to 2/3 chains share a common species")),
         "ComplexViabilityReportDto must report partial 2/3 subset coverage prose"
@@ -5293,10 +5189,14 @@ fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
         &[(0, 1)],
         ConstructCompartmentIntent::Secreted,
     );
-    assert_no_code(&diags_sec, AuditIssueCode::IsoelectricCrashPh74, "ins_sec");
     assert_no_code(
         &diags_sec,
-        AuditIssueCode::ComplexBufferPhConflict,
+        AuditObservationCode::IsoelectricCrashPh74,
+        "ins_sec",
+    );
+    assert_no_code(
+        &diags_sec,
+        AuditObservationCode::ComplexBufferPhConflict,
         "ins_sec",
     );
 
@@ -5313,7 +5213,7 @@ fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(
-        find_code(&diags_cyto, AuditIssueCode::IsoelectricCrashPh74)
+        find_code(&diags_cyto, AuditObservationCode::IsoelectricCrashPh74)
             .expect("Cytosolic Chain B crash")
             .chain_id,
         Some(1)
@@ -5335,7 +5235,7 @@ fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
     );
     assert_no_code(
         &diags_sym,
-        AuditIssueCode::IsoelectricCrashPh74,
+        AuditObservationCode::IsoelectricCrashPh74,
         "partial_template_sym",
     );
 
@@ -5353,7 +5253,7 @@ fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
     );
     assert_has_code(
         &diags_noncov,
-        AuditIssueCode::IsoelectricCrashPh74,
+        AuditObservationCode::IsoelectricCrashPh74,
         "non_covalent",
     );
 
@@ -5373,7 +5273,7 @@ fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
         &[(0, 1)],
         ConstructCompartmentIntent::Secreted,
     );
-    let fab_crash = find_code(&diags_fab, AuditIssueCode::IsoelectricCrashPh74)
+    let fab_crash = find_code(&diags_fab, AuditObservationCode::IsoelectricCrashPh74)
         .expect("Neutral covalent Fab H:L must emit complex ISOELECTRIC_CRASH_PH74");
     assert_eq!(
         (fab_crash.chain_id, fab_crash.chain_ids.as_slice()),

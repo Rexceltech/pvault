@@ -239,7 +239,6 @@ pub struct StoredAuditReport {
     pub vault: Option<String>,
     pub cluster_id: Option<u32>,
     pub chain_count: usize,
-    pub status: String,
     pub raw_json: Arc<str>,
 }
 
@@ -251,7 +250,6 @@ impl StoredAuditReport {
         128u64
             .saturating_add(self.raw_json.len() as u64)
             .saturating_add(self.vault.as_deref().map_or(0, str::len) as u64)
-            .saturating_add(self.status.len() as u64)
     }
 }
 
@@ -331,7 +329,6 @@ impl AuditReportStore {
         vault: Option<String>,
         cluster_id: Option<u32>,
         chain_count: usize,
-        status: String,
         raw_json: Arc<str>,
     ) -> Option<AuditReportHandleId> {
         self.insert_with_policy(
@@ -339,7 +336,6 @@ impl AuditReportStore {
             vault,
             cluster_id,
             chain_count,
-            status,
             raw_json,
         )
     }
@@ -354,7 +350,6 @@ impl AuditReportStore {
         vault: Option<String>,
         cluster_id: Option<u32>,
         chain_count: usize,
-        status: String,
         raw_json: Arc<str>,
     ) -> Option<AuditReportHandleId> {
         if !policy.permits_handles() {
@@ -362,8 +357,7 @@ impl AuditReportStore {
         }
         let entry_bytes = 128u64
             .saturating_add(raw_json.len() as u64)
-            .saturating_add(vault.as_deref().map_or(0, str::len) as u64)
-            .saturating_add(status.len() as u64);
+            .saturating_add(vault.as_deref().map_or(0, str::len) as u64);
         if entry_bytes > self.max_bytes.as_u64() {
             return None;
         }
@@ -393,7 +387,6 @@ impl AuditReportStore {
             vault,
             cluster_id,
             chain_count,
-            status,
             raw_json,
         };
 

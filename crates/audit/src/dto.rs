@@ -1,10 +1,10 @@
 //! Canonical Construct Audit DTOs, Closed String-Backed Enums, and Query Specification
 //! (`pvault_query::service::audit::dto`).
 
-use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
+use crate::diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructPreFlightStatus,
-    EffectiveExpressionHost, ExpressionHost, IsoelectricBufferAuditDto,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, EffectiveExpressionHost,
+    ExpressionHost, IsoelectricBufferAuditDto,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -178,36 +178,240 @@ impl AuditDetailLevel {
 
 impl_str_backed_enum_traits!(AuditDetailLevel);
 
-/// Actionable issue severity emitted in [`ConstructAuditReportDto::issues`], making `Pass` and
-/// `Skipped` structurally unrepresentable inside `issues[]` (`INV-AUDIT-CHECKS-ISSUES-2`,
-/// `size_of::<Option<AuditIssueSeverity>>() == 1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum AuditIssueSeverity {
-    Info = 1,
-    Warning = 2,
-    Error = 3,
+/// Maximum normalized residue/motif spans retained per audit finding (`INV-W5B-SPANS-BOUNDED-6`).
+pub const MAX_FINDING_SPANS: usize = 64;
+
+/// Normalizes multi-site finding spans in-place: sorts ascending by `(start_1based, end_1based)`,
+/// deduplicates identical intervals, and truncates to [`MAX_FINDING_SPANS`] (`INV-W5B-SPANS-BOUNDED-6`).
+#[must_use]
+pub(crate) fn normalize_finding_spans(mut spans: Vec<ConstructSpan1>) -> Vec<ConstructSpan1> {
+    if spans.len() > 1 {
+        spans.sort_unstable();
+        spans.dedup();
+    }
+    if spans.len() > MAX_FINDING_SPANS {
+        spans.truncate(MAX_FINDING_SPANS);
+    }
+    spans
 }
 
-const _: () = assert!(core::mem::size_of::<AuditIssueSeverity>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<AuditIssueSeverity>>() == 1);
+/// Closed 1-byte evolutionary homology coverage tier (`INV-W5B-ALIGNED-CLADE-COVERAGE-8`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HomologyCoverageTier {
+    /// Zero aligned homologs / unmatched orphan / non-aligned explicit pin (`"none"`).
+    #[default]
+    None = 1,
+    /// Aligned homologs present (`homolog_count > 0`) with shallow/absent `Neff < 30.0` (`"shallow"`).
+    Shallow = 2,
+    /// Aligned homologs present (`homolog_count > 0`) with deep `Neff >= 30.0` (`"deep"`).
+    Deep = 3,
+}
 
-impl AuditIssueSeverity {
-    /// Returns the canonical lowercase `snake_case` wire string for this issue severity.
+const _: () = assert!(core::mem::size_of::<HomologyCoverageTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HomologyCoverageTier>>() == 1);
+
+impl HomologyCoverageTier {
+    /// Minimum effective sequence depth (`Neff`) defining [`Self::Deep`] homology coverage.
+    pub const DEEP_NEFF_THRESHOLD: f32 = 30.0;
+
+    /// Classifies homology coverage from `(homolog_count, neff)` with fail-closed `NaN` / zero-homolog handling.
+    #[inline]
+    #[must_use]
+    pub fn from_stats(homolog_count: usize, neff: Option<f32>) -> Self {
+        if homolog_count == 0 {
+            Self::None
+        } else if neff.is_some_and(|v| v.is_finite() && v >= Self::DEEP_NEFF_THRESHOLD) {
+            Self::Deep
+        } else {
+            Self::Shallow
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Info => "info",
-            Self::Warning => "warning",
-            Self::Error => "error",
+            Self::None => "none",
+            Self::Shallow => "shallow",
+            Self::Deep => "deep",
         }
     }
 }
 
-impl_str_backed_enum_traits!(AuditIssueSeverity);
+impl_str_backed_enum_traits!(HomologyCoverageTier);
+
+/// Closed 1-byte domain architecture annotation coverage tier (`Pfam .pdom` / `DOMAK 3D`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DomainCoverageTier {
+    /// Zero mapped domain annotations (`domains.is_empty()`, `"none"`).
+    #[default]
+    None = 1,
+    /// At least one Pfam `.pdom` or 3D `DOMAK` domain mapped (`!domains.is_empty()`, `"mapped"`).
+    Mapped = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<DomainCoverageTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DomainCoverageTier>>() == 1);
+
+impl DomainCoverageTier {
+    #[inline]
+    #[must_use]
+    pub const fn from_has_domains(has_domains: bool) -> Self {
+        if has_domains {
+            Self::Mapped
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Mapped => "mapped",
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(DomainCoverageTier);
+
+/// Closed 1-byte 3D structural template coverage tier (`0%`, `1..=79%`, `>= 80%`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Structure3dCoverageTier {
+    /// No modeled 3D domain (`template_coverage_pct` absent or `0%`, `"none"`).
+    #[default]
+    None = 1,
+    /// Modeled 3D domain covering `1..=79%` of target core (`"partial"`).
+    Partial = 2,
+    /// Modeled 3D domain covering `>= 80%` of target core (`"full"`).
+    Full = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Structure3dCoverageTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Structure3dCoverageTier>>() == 1);
+
+impl Structure3dCoverageTier {
+    /// Minimum target-core 3D coverage percentage (`80%`) defining [`Self::Full`] 3D coverage.
+    pub const FULL_COVERAGE_PCT: u8 = 80;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_coverage_pct(template_coverage_pct: Option<u8>) -> Self {
+        match template_coverage_pct {
+            Some(pct) if pct >= Self::FULL_COVERAGE_PCT => Self::Full,
+            Some(1..=79) => Self::Partial,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Partial => "partial",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(Structure3dCoverageTier);
+
+/// Orthogonal 3-axis empirical evidence coverage summary (`INV-W5B-COVERAGE-SUMMARY-INVARIANT-2`).
+///
+/// Replaces traffic-light pre-flight status labels (`no_issues_found` / `unverified`) with
+/// explicit, factual per-modality coverage tiers (`homology`, `domains`, `structure_3d`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EvidenceCoverageDto {
+    pub homology: HomologyCoverageTier,
+    pub domains: DomainCoverageTier,
+    pub structure_3d: Structure3dCoverageTier,
+}
+
+const _: () = assert!(core::mem::size_of::<EvidenceCoverageDto>() == 3);
+
+impl EvidenceCoverageDto {
+    /// Zero coverage across all three orthogonal dimensions (`{ none, none, none }`).
+    #[inline]
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            homology: HomologyCoverageTier::None,
+            domains: DomainCoverageTier::None,
+            structure_3d: Structure3dCoverageTier::None,
+        }
+    }
+
+    /// Derives [`Self`] from live unstripped chain evidence inputs.
+    #[inline]
+    #[must_use]
+    pub fn from_chain_parts(
+        homolog_count: usize,
+        neff: Option<f32>,
+        has_domains: bool,
+        template_coverage_pct: Option<u8>,
+    ) -> Self {
+        Self {
+            homology: HomologyCoverageTier::from_stats(homolog_count, neff),
+            domains: DomainCoverageTier::from_has_domains(has_domains),
+            structure_3d: Structure3dCoverageTier::from_coverage_pct(template_coverage_pct),
+        }
+    }
+
+    /// Derives [`Self`] from a full (pre-`Summary`-projection) [`ChainViabilityDto`].
+    #[inline]
+    #[must_use]
+    pub fn from_chain(chain: &ChainViabilityDto) -> Self {
+        Self::from_chain_parts(
+            chain.homolog_count,
+            chain.neff,
+            !chain.domains.is_empty(),
+            chain
+                .surface_audit
+                .as_ref()
+                .and_then(|s| s.template_coverage_pct),
+        )
+    }
+
+    /// Fail-closed componentwise minimum across all chains in a complex (commutative, associative,
+    /// idempotent; returns `{ none, none, none }` for an empty iterator).
+    #[must_use]
+    pub fn rollup_min(iter: impl IntoIterator<Item = Self>) -> Self {
+        let mut it = iter.into_iter();
+        let Some(mut acc) = it.next() else {
+            return Self::default();
+        };
+        for item in it {
+            if item.homology < acc.homology {
+                acc.homology = item.homology;
+            }
+            if item.domains < acc.domains {
+                acc.domains = item.domains;
+            }
+            if item.structure_3d < acc.structure_3d {
+                acc.structure_3d = item.structure_3d;
+            }
+        }
+        acc
+    }
+}
 
 use pvault_core::wire::serde_skip::{is_false, is_zero_u8, is_zero_u16, is_zero_usize};
 
@@ -421,20 +625,6 @@ impl CofactorAnnotationDto {
 /// (`pvault-core` single source of truth; retired N-degron fields are structurally absent).
 pub use pvault_core::biophysics::CleavageMatureProfileDto;
 
-/// Summary-invariant Stage 2 homology verification state (`INV-TRUST-UNVERIFIED-5`).
-///
-/// Strictly internal (`#[serde(skip)]`, `0 B` on wire) so `AuditDetailLevel::Summary` stripping
-/// never alters `ConstructPreFlightStatus` (`Unverified` vs `NoIssuesFound`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum CladeVerificationState {
-    #[default]
-    Unverified = 0,
-    QualifiedDeepClade = 1,
-}
-
-const _: () = assert!(core::mem::size_of::<CladeVerificationState>() == 1);
-
 /// Experimental PDB quaternary/monomeric novelty tier (`INV-AUDIT-PARITY-3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -465,7 +655,7 @@ impl ConstructNoveltyStatus {
 
 impl_str_backed_enum_traits!(ConstructNoveltyStatus);
 
-/// One-click remediation action kind emitted on [`AuditIssueDto`].
+/// UI action kind emitted on [`AuditConflictDto`] / [`AuditObservationDto`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -585,12 +775,12 @@ pub struct ChainViabilityDto {
     pub cys_count: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aliphatic_index: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub net_charge_ph74: Option<f32>,
     /// Primary 3D template accession surfaced in `Summary` mode when `surface_audit` is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_template: Option<String>,
-    pub status: ConstructPreFlightStatus,
+    /// Orthogonal 3-axis empirical evidence coverage (`homology`, `domains`, `structure_3d`;
+    /// preserved verbatim across `Full`, `Standard`, `Summary`, and homomer stubs).
+    pub evidence_coverage: EvidenceCoverageDto,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liability_motifs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -627,37 +817,20 @@ pub struct ChainViabilityDto {
     pub epistasis_gating_mode: Option<EpistasisGatingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistasis: Option<ColumnEpistasisReport>,
-    /// Summary-invariant Stage 2 homology verification state (`INV-TRUST-UNVERIFIED-5`).
-    #[serde(skip)]
-    #[cfg_attr(feature = "schema", schemars(skip))]
-    pub(crate) clade_verification: CladeVerificationState,
 }
 
 impl ChainViabilityDto {
-    /// Returns `true` iff this chain is backed by qualified deep-clade homology or 3D template
-    /// coverage (`AUDIT-KI-13`, `INV-KI13-HONEST-4STATE-STATUS-1`, `INV-TRUST-UNVERIFIED-5`).
-    #[inline]
-    #[must_use]
-    pub const fn has_verification_coverage(&self) -> bool {
-        self.surface_audit.is_some()
-            || self.primary_template.is_some()
-            || (self.matched_accession.is_some()
-                && matches!(
-                    self.clade_verification,
-                    CladeVerificationState::QualifiedDeepClade
-                ))
-    }
-
     /// Constructs a compact 5-field stub [`ChainViabilityDto`] carrying strictly
-    /// `{ chain_id, identical_to_chain_id, header, seq_len, status }` (`INV-AUDIT-HOMOMER-STUB-3`),
-    /// shared by direct homomer-copy emission, Stage-0 short-circuited chains, and `to_homomer_stub`.
+    /// `{ chain_id, identical_to_chain_id, header, seq_len, evidence_coverage }`
+    /// (`INV-AUDIT-HOMOMER-STUB-3`), shared by direct homomer-copy emission, Stage-0
+    /// short-circuited chains, and `to_homomer_stub`.
     #[must_use]
     pub fn new_stub(
         chain_id: u32,
         identical_to_chain_id: Option<u32>,
         header: String,
         seq_len: usize,
-        status: ConstructPreFlightStatus,
+        evidence_coverage: EvidenceCoverageDto,
     ) -> Self {
         Self {
             chain_id,
@@ -678,9 +851,8 @@ impl ChainViabilityDto {
             gravy: None,
             cys_count: 0,
             aliphatic_index: None,
-            net_charge_ph74: None,
             primary_template: None,
-            status,
+            evidence_coverage,
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
             cofactors: Vec::new(),
@@ -694,13 +866,12 @@ impl ChainViabilityDto {
             surface_audit: None,
             epistasis_gating_mode: None,
             epistasis: None,
-            clade_verification: CladeVerificationState::Unverified,
         }
     }
 
     /// Projects a sequence-identical homomer copy (`identical_to_chain_id.is_some()`) into a
     /// compact wire stub carrying strictly `{ chain_id, identical_to_chain_id, header, seq_len,
-    /// status }` (`INV-AUDIT-HOMOMER-STUB-3`).
+    /// evidence_coverage }` (`INV-AUDIT-HOMOMER-STUB-3`, `INV-W5B-COVERAGE-SUMMARY-INVARIANT-2`).
     #[must_use]
     pub fn to_homomer_stub(&self) -> Self {
         Self::new_stub(
@@ -708,7 +879,7 @@ impl ChainViabilityDto {
             self.identical_to_chain_id,
             self.header.clone(),
             self.seq_len,
-            self.status,
+            self.evidence_coverage,
         )
     }
 }
@@ -740,181 +911,185 @@ pub struct SharedPdbAssemblyDto {
     pub resolution_angstroms: Option<f32>,
 }
 
-/// Fact-normalized actionable construct audit issue (`Error | Warning | Info`) emitted on
-/// [`ConstructAuditReportDto::issues`] and [`PostCropDeltaDto::issues`] (`INV-AUDIT-CHECKS-ISSUES-2`,
-/// `INV-AUDIT-STAGE-SSOT-4`).
-///
-/// Redundant chain headers are omitted; consumers resolve `header` via `chain_id` lookup into
-/// [`ConstructAuditReportDto::chains`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct AuditIssueDto {
-    pub severity: AuditIssueSeverity,
-    pub category: ConstructDiagnosticCategory,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chain_id: Option<u32>,
-    /// Sorted ascending, deduplicated 1-based chain IDs referenced by multi-chain complex
-    /// issues (`INV-SEAM-7`); omitted (`0 B`) on single-chain issues.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub chain_ids: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub span: Option<ConstructSpan1>,
-    pub code: AuditIssueCode,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remediation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_kind: Option<DiagnosticActionKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_payload: Option<String>,
-    /// Empirically calibrated posterior probability in `[0.0, 1.0]` for probabilistic diagnostics
-    /// passing `INV-AUDIT-BAYESIAN-CALIBRATION-1` (strictly omitted on deterministic checks and
-    /// Option 1 abstained models).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub posterior_probability: Option<f32>,
-    /// Compact glass-box additive log-odds evidence ledger (`1..=4` terms) for probabilistic
-    /// diagnostics (`RM-128` Phase 2B; strictly empty/omitted on deterministic checks).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence_terms: Vec<pvault_core::biophysics::DiagnosticEvidenceTermDto>,
+macro_rules! define_audit_finding_dto {
+    (
+        $(#[$meta:meta])*
+        pub struct $ty:ident {
+            code_ty: $code_ty:ty,
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        pub struct $ty {
+            pub category: ConstructDiagnosticCategory,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub chain_id: Option<u32>,
+            /// Sorted ascending, deduplicated 1-based chain IDs referenced by multi-chain complex
+            /// findings (`INV-SEAM-7`); omitted (`0 B`) on single-chain findings.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub chain_ids: Vec<u32>,
+            /// Sorted ascending, deduplicated 1-based expressed-construct spans (`<= 64` spans,
+            /// `INV-W5B-SPANS-BOUNDED-6`); omitted (`0 B`) when no specific residue span applies.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub spans: Vec<ConstructSpan1>,
+            pub code: $code_ty,
+            pub message: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub action_kind: Option<DiagnosticActionKind>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub action_payload: Option<String>,
+            /// Empirically calibrated posterior probability in `[0.0, 1.0]` for probabilistic
+            /// diagnostics passing `INV-AUDIT-BAYESIAN-CALIBRATION-1` (strictly omitted on
+            /// deterministic checks and abstained models).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub posterior_probability: Option<f32>,
+            /// Compact glass-box additive log-odds evidence ledger (`1..=4` terms) for
+            /// probabilistic diagnostics (`RM-128` Phase 2B; omitted on deterministic checks).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub evidence_terms: Vec<pvault_core::biophysics::DiagnosticEvidenceTermDto>,
+        }
+
+        impl $ty {
+            /// Returns `true` iff this finding applies to 1-based `chain_id` either directly via
+            /// `self.chain_id` or as a multi-chain complex finding via `self.chain_ids`.
+            #[inline]
+            #[must_use]
+            pub fn affects_chain(&self, chain_id: u32) -> bool {
+                self.chain_id == Some(chain_id) || self.chain_ids.contains(&chain_id)
+            }
+
+            /// Constructs a finding scoped to `chain_id` (`Some(cid)` or complex `None`),
+            /// deriving `category` from `code.category()` (`INV-AUDIT-STAGE-SSOT-4`).
+            #[inline]
+            #[must_use]
+            pub fn for_scope(
+                chain_id: Option<u32>,
+                spans: Vec<ConstructSpan1>,
+                code: $code_ty,
+                message: String,
+            ) -> Self {
+                Self {
+                    category: code.category(),
+                    chain_id,
+                    chain_ids: Vec::new(),
+                    spans: normalize_finding_spans(spans),
+                    code,
+                    message,
+                    action_kind: None,
+                    action_payload: None,
+                    posterior_probability: None,
+                    evidence_terms: Vec::new(),
+                }
+            }
+
+            /// Constructs a chain-scoped finding with optional multi-site `spans`.
+            #[inline]
+            #[must_use]
+            pub fn for_chain(
+                chain_id: u32,
+                spans: Vec<ConstructSpan1>,
+                code: $code_ty,
+                message: String,
+            ) -> Self {
+                Self::for_scope(Some(chain_id), spans, code, message)
+            }
+
+            /// Constructs a chain-scoped finding with a single optional span.
+            #[inline]
+            #[must_use]
+            pub fn for_chain_span(
+                chain_id: u32,
+                span: Option<ConstructSpan1>,
+                code: $code_ty,
+                message: String,
+            ) -> Self {
+                Self::for_scope(Some(chain_id), span.into_iter().collect(), code, message)
+            }
+
+            /// Constructs an assembly/report-scoped finding (`chain_id: None`).
+            #[inline]
+            #[must_use]
+            pub fn for_complex(code: $code_ty, message: String) -> Self {
+                Self::for_scope(None, Vec::new(), code, message)
+            }
+
+            /// Attaches normalized (non-zero, ascending, deduplicated) 1-based chain IDs.
+            #[inline]
+            #[must_use]
+            pub fn with_chain_ids(mut self, mut chain_ids: Vec<u32>) -> Self {
+                chain_ids.retain(|&id| id > 0);
+                chain_ids.sort_unstable();
+                chain_ids.dedup();
+                self.chain_ids = chain_ids;
+                self
+            }
+
+            /// Attaches a typed internal [`DiagnosticAction`] serialized onto wire fields.
+            #[inline]
+            #[must_use]
+            pub(crate) fn with_typed_action(mut self, action: DiagnosticAction) -> Self {
+                let (kind, payload) = action.into_wire_parts();
+                self.action_kind = Some(kind);
+                self.action_payload = Some(payload);
+                self
+            }
+
+            /// Attaches an optional typed internal [`DiagnosticAction`].
+            #[inline]
+            #[must_use]
+            pub(crate) fn with_opt_typed_action(self, action: Option<DiagnosticAction>) -> Self {
+                match action {
+                    Some(act) => self.with_typed_action(act),
+                    None => self,
+                }
+            }
+
+            /// Attaches calibrated glass-box posterior probability and `<= 4` evidence terms.
+            #[inline]
+            #[must_use]
+            pub fn with_calibrated_evidence(
+                mut self,
+                evidence: pvault_core::biophysics::CalibratedDiagnosticEvidence,
+            ) -> Self {
+                self.posterior_probability = evidence.posterior_probability;
+                self.evidence_terms = evidence.evidence_terms;
+                self
+            }
+
+            /// Attaches optional calibrated glass-box posterior probability and `<= 4` evidence terms.
+            #[inline]
+            #[must_use]
+            pub fn with_opt_calibrated_evidence(
+                self,
+                evidence: Option<pvault_core::biophysics::CalibratedDiagnosticEvidence>,
+            ) -> Self {
+                match evidence {
+                    Some(ev) => self.with_calibrated_evidence(ev),
+                    None => self,
+                }
+            }
+        }
+    };
 }
 
-impl AuditIssueDto {
-    /// Returns `true` iff this issue applies to 1-based `chain_id` either directly via
-    /// `self.chain_id` or as a multi-chain complex issue via `self.chain_ids`.
-    #[inline]
-    #[must_use]
-    pub fn affects_chain(&self, chain_id: u32) -> bool {
-        self.chain_id == Some(chain_id) || self.chain_ids.contains(&chain_id)
-    }
-
-    /// Constructs an actionable issue scoped to `chain_id` (`Some(cid)` or complex `None`),
-    /// deriving `category` from [`AuditIssueCode::category`] (`INV-AUDIT-STAGE-SSOT-4`).
-    #[inline]
-    #[must_use]
-    pub fn for_scope(
-        chain_id: Option<u32>,
-        severity: AuditIssueSeverity,
-        span: Option<ConstructSpan1>,
-        code: AuditIssueCode,
-        message: String,
-    ) -> Self {
-        Self {
-            severity,
-            category: code.category(),
-            chain_id,
-            chain_ids: Vec::new(),
-            span,
-            code,
-            message,
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-            posterior_probability: None,
-            evidence_terms: Vec::new(),
-        }
-    }
-
-    /// Constructs a chain-scoped actionable issue deriving `category` from [`AuditIssueCode::category`].
-    #[inline]
-    #[must_use]
-    pub fn for_chain(
-        chain_id: u32,
-        severity: AuditIssueSeverity,
-        span: Option<ConstructSpan1>,
-        code: AuditIssueCode,
-        message: String,
-    ) -> Self {
-        Self::for_scope(Some(chain_id), severity, span, code, message)
-    }
-
-    /// Constructs an assembly/report-scoped actionable issue (`chain_id: None`) deriving `category`
-    /// from [`AuditIssueCode::category`].
-    #[inline]
-    #[must_use]
-    pub fn for_complex(
-        severity: AuditIssueSeverity,
-        code: AuditIssueCode,
-        message: String,
-    ) -> Self {
-        Self::for_scope(None, severity, None, code, message)
-    }
-
-    /// Attaches normalized (non-zero, ascending, deduplicated) 1-based chain IDs referenced by
-    /// this complex issue.
-    #[inline]
-    #[must_use]
-    pub fn with_chain_ids(mut self, mut chain_ids: Vec<u32>) -> Self {
-        chain_ids.retain(|&id| id > 0);
-        chain_ids.sort_unstable();
-        chain_ids.dedup();
-        self.chain_ids = chain_ids;
-        self
-    }
-
-    /// Attaches optional remediation prose.
-    #[inline]
-    #[must_use]
-    pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
-        self.remediation = Some(remediation.into());
-        self
-    }
-
-    /// Attaches optional remediation prose from an `Option<String>`.
-    #[inline]
-    #[must_use]
-    pub fn with_opt_remediation(mut self, remediation: Option<String>) -> Self {
-        self.remediation = remediation;
-        self
-    }
-
-    /// Attaches a typed internal [`DiagnosticAction`] serialized onto the wire fields.
-    #[inline]
-    #[must_use]
-    pub(crate) fn with_typed_action(mut self, action: DiagnosticAction) -> Self {
-        let (kind, payload) = action.into_wire_parts();
-        self.action_kind = Some(kind);
-        self.action_payload = Some(payload);
-        self
-    }
-
-    /// Attaches an optional typed internal [`DiagnosticAction`].
-    #[inline]
-    #[must_use]
-    pub(crate) fn with_opt_typed_action(self, action: Option<DiagnosticAction>) -> Self {
-        match action {
-            Some(act) => self.with_typed_action(act),
-            None => self,
-        }
-    }
-
-    /// Attaches calibrated glass-box posterior probability and `<= 4` evidence terms.
-    #[inline]
-    #[must_use]
-    pub fn with_calibrated_evidence(
-        mut self,
-        evidence: pvault_core::biophysics::CalibratedDiagnosticEvidence,
-    ) -> Self {
-        self.posterior_probability = evidence.posterior_probability;
-        self.evidence_terms = evidence.evidence_terms;
-        self
-    }
-
-    /// Attaches optional calibrated glass-box posterior probability and `<= 4` evidence terms.
-    #[inline]
-    #[must_use]
-    pub fn with_opt_calibrated_evidence(
-        self,
-        evidence: Option<pvault_core::biophysics::CalibratedDiagnosticEvidence>,
-    ) -> Self {
-        match evidence {
-            Some(ev) => self.with_calibrated_evidence(ev),
-            None => self,
-        }
+define_audit_finding_dto! {
+    /// Deterministic, objective incompatibility emitted strictly in
+    /// [`ConstructAuditReportDto::conflicts`] (`INV-W5B-EPISTEMIC-DISJOINT-1`).
+    pub struct AuditConflictDto {
+        code_ty: AuditConflictCode,
     }
 }
 
-/// Concise abstention record for a skipped audit check (`INV-AUDIT-CHECKS-ISSUES-2`,
-/// `INV-AUDIT-STAGE-SSOT-4`).
+define_audit_finding_dto! {
+    /// Neutral, factual biophysical/structural/homology observation emitted strictly in
+    /// [`ConstructAuditReportDto::observations`] (`INV-W5B-EPISTEMIC-DISJOINT-1`).
+    pub struct AuditObservationDto {
+        code_ty: AuditObservationCode,
+    }
+}
+
+/// Concise abstention record for a skipped audit check (`INV-AUDIT-STAGE-SSOT-4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SkippedCheckDto {
@@ -948,137 +1123,18 @@ impl SkippedCheckDto {
     }
 }
 
-/// Deduplicated sorted list of passed check codes attributed to a specific 1-based chain
-/// (`INV-AUDIT-CHECKS-ISSUES-2`, `INV-AUDIT-STAGE-SSOT-4`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ChainPassedChecksDto {
-    pub chain_id: u32,
-    pub codes: Vec<AuditPassCode>,
-}
-
-/// Fact-normalized summary of passing and skipped audit checks (`INV-AUDIT-CHECKS-ISSUES-2`,
-/// `INV-AUDIT-STAGE-SSOT-4`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct AuditChecksSummaryDto {
-    /// Complex/report-level (`chain_id == None`) passed check codes, sorted ascending & deduplicated.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub passed: Vec<AuditPassCode>,
-    /// Per-chain passed check codes sorted ascending by `chain_id` (omitting redundant homomer
-    /// copies matching their representative `identical_to_chain_id`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub chain_passed: Vec<ChainPassedChecksDto>,
-    /// Skipped check abstentions sorted deterministically by `(chain_id, code)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<SkippedCheckDto>,
-}
-
-impl AuditChecksSummaryDto {
-    /// Sorts and deduplicates `passed`, `chain_passed`, and `skipped` in canonical wire order.
-    pub(crate) fn sort_and_dedup(&mut self) {
-        self.passed.sort_unstable();
-        self.passed.dedup();
-        for entry in &mut self.chain_passed {
-            entry.codes.sort_unstable();
-            entry.codes.dedup();
-        }
-        self.chain_passed.retain(|e| !e.codes.is_empty());
-        self.chain_passed.sort_by_key(|e| e.chain_id);
-        self.skipped.sort_by(|a, b| {
-            a.chain_id
-                .cmp(&b.chain_id)
-                .then_with(|| a.code.cmp(&b.code))
-                .then_with(|| a.reason.cmp(&b.reason))
-        });
-    }
-
-    /// Returns `true` iff no complex passed, per-chain passed, or skipped checks are recorded.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.passed.is_empty() && self.chain_passed.is_empty() && self.skipped.is_empty()
-    }
-
-    /// Returns the total deduplicated pass count (`passed.len() + sum(chain_passed.codes.len())`).
-    #[inline]
-    #[must_use]
-    pub fn pass_count(&self) -> usize {
-        self.passed.len()
-            + self
-                .chain_passed
-                .iter()
-                .map(|entry| entry.codes.len())
-                .sum::<usize>()
-    }
-
-    /// Returns `true` iff `code` passed at the complex/report level (`chain_id == None`).
-    #[inline]
-    #[must_use]
-    pub fn passed_has(&self, code: AuditPassCode) -> bool {
-        self.passed.contains(&code)
-    }
-
-    /// Returns `true` iff `code` passed for 1-based `chain_id`.
-    #[inline]
-    #[must_use]
-    pub fn chain_passed_has(&self, chain_id: u32, code: AuditPassCode) -> bool {
-        self.chain_passed
-            .iter()
-            .find(|entry| entry.chain_id == chain_id)
-            .is_some_and(|entry| entry.codes.contains(&code))
-    }
-
-    /// Returns `true` iff `code` passed either at complex level or on any chain.
-    #[inline]
-    #[must_use]
-    pub fn any_passed_has(&self, code: AuditPassCode) -> bool {
-        self.passed.contains(&code)
-            || self
-                .chain_passed
-                .iter()
-                .any(|entry| entry.codes.contains(&code))
-    }
-
-    /// Returns `true` iff `code` was skipped at report level or on any chain.
-    #[inline]
-    #[must_use]
-    pub fn skipped_has(&self, code: AuditSkippedCode) -> bool {
-        self.skipped.iter().any(|s| s.code == code)
-    }
-
-    /// Returns `true` iff `code` was skipped specifically for 1-based `chain_id` (or globally).
-    #[inline]
-    #[must_use]
-    pub fn chain_skipped_has(&self, chain_id: u32, code: AuditSkippedCode) -> bool {
-        self.skipped
-            .iter()
-            .any(|s| s.code == code && (s.chain_id == Some(chain_id) || s.chain_id.is_none()))
-    }
-
-    /// Returns the passed check codes slice for `chain_id` (empty if none).
-    #[inline]
-    #[must_use]
-    pub fn chain_codes(&self, chain_id: u32) -> &[AuditPassCode] {
-        self.chain_passed
-            .iter()
-            .find(|entry| entry.chain_id == chain_id)
-            .map_or(&[], |entry| entry.codes.as_slice())
-    }
-}
-
 /// Unified Pre-Flight Construct Audit report returned across REST, CLI, MCP, Python SDK, and Web Workbench.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConstructAuditReportDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
-    pub status: ConstructPreFlightStatus,
-    pub error_count: usize,
-    pub warning_count: usize,
-    pub info_count: usize,
+    /// Rolled-up 3-axis empirical evidence coverage across all chains (fail-closed componentwise
+    /// minimum; `{ none, none, none }` on empty/0-chain reports).
+    pub evidence_coverage: EvidenceCoverageDto,
+    pub conflict_count: usize,
+    pub observation_count: usize,
     pub skipped_count: usize,
-    pub pass_count: usize,
     pub intent: ConstructCompartmentIntent,
     #[serde(default)]
     pub host: ExpressionHost,
@@ -1096,9 +1152,11 @@ pub struct ConstructAuditReportDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub issues: Vec<AuditIssueDto>,
-    #[serde(default, skip_serializing_if = "AuditChecksSummaryDto::is_empty")]
-    pub checks: AuditChecksSummaryDto,
+    pub conflicts: Vec<AuditConflictDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<AuditObservationDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedCheckDto>,
     pub chains: Vec<ChainViabilityDto>,
     /// Hoisted batch leaderboard metadata (`ranking_mode`, `fitness_source`, `neff`, `mpnn_model`)
     /// emitted strictly alongside [`Self::batch_leaderboard`] (`RM-171`, `INV-BATCH-3AXIS-SITE-CTX-1`).
@@ -1139,43 +1197,45 @@ impl ConstructAuditReportDto {
             .unwrap_or(chain_id)
     }
 
-    /// Returns `true` iff `code` appears in `issues`.
+    /// Returns `true` iff `code` appears in `conflicts`.
     #[inline]
     #[must_use]
-    pub fn has_issue_code(&self, code: AuditIssueCode) -> bool {
-        self.issues.iter().any(|i| i.code == code)
+    pub fn has_conflict_code(&self, code: AuditConflictCode) -> bool {
+        self.conflicts.iter().any(|c| c.code == code)
     }
 
-    /// Returns `true` iff `code` passed at report level or on any chain.
+    /// Returns `true` iff `code` appears in `observations`.
     #[inline]
     #[must_use]
-    pub fn has_pass_code(&self, code: AuditPassCode) -> bool {
-        self.checks.any_passed_has(code)
+    pub fn has_observation_code(&self, code: AuditObservationCode) -> bool {
+        self.observations.iter().any(|o| o.code == code)
     }
 
     /// Returns `true` iff `code` was skipped at report level or on any chain.
     #[inline]
     #[must_use]
     pub fn has_skipped_code(&self, code: AuditSkippedCode) -> bool {
-        self.checks.skipped_has(code)
+        self.skipped.iter().any(|s| s.code == code)
     }
 
-    /// Returns `true` iff `code` applies to 1-based `chain_id` in `issues`.
+    /// Returns `true` iff `code` applies to 1-based `chain_id` in `conflicts`.
     #[inline]
     #[must_use]
-    pub fn has_chain_issue_code(&self, chain_id: u32, code: AuditIssueCode) -> bool {
-        self.issues
-            .iter()
-            .any(|i| i.code == code && i.affects_chain(chain_id))
-    }
-
-    /// Returns `true` iff `code` passed for 1-based `chain_id` (resolving homomer duplicates to
-    /// their canonical representative).
-    #[inline]
-    #[must_use]
-    pub fn has_chain_pass_code(&self, chain_id: u32, code: AuditPassCode) -> bool {
+    pub fn has_chain_conflict_code(&self, chain_id: u32, code: AuditConflictCode) -> bool {
         let rep_id = self.representative_chain_id(chain_id);
-        self.checks.chain_passed_has(chain_id, code) || self.checks.chain_passed_has(rep_id, code)
+        self.conflicts
+            .iter()
+            .any(|c| c.code == code && (c.affects_chain(chain_id) || c.affects_chain(rep_id)))
+    }
+
+    /// Returns `true` iff `code` applies to 1-based `chain_id` in `observations`.
+    #[inline]
+    #[must_use]
+    pub fn has_chain_observation_code(&self, chain_id: u32, code: AuditObservationCode) -> bool {
+        let rep_id = self.representative_chain_id(chain_id);
+        self.observations
+            .iter()
+            .any(|o| o.code == code && (o.affects_chain(chain_id) || o.affects_chain(rep_id)))
     }
 
     /// Returns `true` iff `code` was skipped for 1-based `chain_id` (resolving homomer duplicates
@@ -1184,7 +1244,12 @@ impl ConstructAuditReportDto {
     #[must_use]
     pub fn has_chain_skipped_code(&self, chain_id: u32, code: AuditSkippedCode) -> bool {
         let rep_id = self.representative_chain_id(chain_id);
-        self.checks.chain_skipped_has(chain_id, code) || self.checks.chain_skipped_has(rep_id, code)
+        self.skipped.iter().any(|s| {
+            s.code == code
+                && (s.chain_id == Some(chain_id)
+                    || s.chain_id == Some(rep_id)
+                    || s.chain_id.is_none())
+        })
     }
 }
 

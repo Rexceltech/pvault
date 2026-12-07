@@ -277,20 +277,19 @@ fn wave3_arath_6chain_multimer_lca_pairing_parity_and_permutation_invariance() {
     assert!(
         rep_std.paired_species_count >= 1,
         "Expected >= 1 paired species across all 6 ARATH chains, got 0: {:?}",
-        rep_std.issues
+        rep_std.observations
     );
     assert!(
         !rep_std
-            .issues
+            .observations
             .iter()
             .any(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
     );
     assert!(
         !rep_std
-            .issues
+            .observations
             .iter()
-            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT"
-                && d.severity == pvault_audit::AuditIssueSeverity::Warning)
+            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
     );
 
     let seqs = build_arath_6chain_seq_tuples();
@@ -385,7 +384,7 @@ fn wave3_broad_lca_rejection_and_partial_subcomplex_diagnostic() {
         .expect("audit 3-chain");
     assert_eq!(rep.paired_species_count, 0);
     let zero_diag = rep
-        .issues
+        .observations
         .iter()
         .find(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
         .expect("MULTIMER_ZERO_PAIRED_SPECIES");

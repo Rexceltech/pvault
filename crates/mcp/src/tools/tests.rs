@@ -506,20 +506,22 @@ fn assert_wave2_tm_span_and_crop<S: pvault_storage::backend::VaultStorage>(
     } else {
         "TM_ANCHOR_IN_SECRETED"
     };
-    let issues_val = if let Some(handle) = payload["report_handle"].as_str() {
-        let iss = read_mcp_resource_json_doc(mcp, &format!("pvault://audit/@{handle}/issues"))?;
-        iss["issues"].clone()
+    let conflicts_val = if let Some(handle) = payload["report_handle"].as_str() {
+        let fnd = read_mcp_resource_json_doc(mcp, &format!("pvault://audit/@{handle}/findings"))?;
+        fnd["conflicts"].clone()
     } else {
-        payload["issues"].clone()
+        payload["conflicts"].clone()
     };
-    let issues = issues_val.as_array().expect("issues array");
-    let tm_diag = issues
+    let conflicts = conflicts_val.as_array().expect("conflicts array");
+    let tm_diag = conflicts
         .iter()
         .find(|d| d["code"].as_str() == Some(expected_tm_code))
-        .expect("expected canonical TM diagnostic code");
+        .expect("expected canonical TM conflict code");
+    let spans = tm_diag["spans"].as_array().expect("spans array");
+    assert!(!spans.is_empty(), "expected non-empty TM spans: {tm_diag}");
     let (s0, s1) = (
-        tm_diag["span"]["start"].as_u64().expect("start"),
-        tm_diag["span"]["end"].as_u64().expect("end"),
+        spans[0]["start"].as_u64().expect("start"),
+        spans[0]["end"].as_u64().expect("end"),
     );
     assert!(s0 >= 130 && s1 <= 170 && s0 <= s1, "bad TM span: {tm_diag}");
     Ok(())
@@ -719,21 +721,16 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
             .is_none(),
         "Default MCP wire must omit bulk charge_curve_ph55_95 unless include_curves=true"
     );
-    assert!(
-        inline_6
-            .get("issues")
-            .and_then(serde_json::Value::as_array)
+    let findings_untruncated = |val: &serde_json::Value| {
+        ["conflicts", "observations"]
             .into_iter()
+            .filter_map(|k| val.get(k).and_then(serde_json::Value::as_array))
             .flatten()
-            .chain(
-                inline_json
-                    .get("issues")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-            )
-            .all(|d| !d["message"].as_str().unwrap_or("").ends_with("...")),
-        "Untouched inline response must never truncate issue messages"
+            .all(|d| !d["message"].as_str().unwrap_or("").ends_with("..."))
+    };
+    assert!(
+        findings_untruncated(&inline_6) && findings_untruncated(&inline_json),
+        "Untouched inline response must never truncate finding messages"
     );
     Ok(())
 }
@@ -750,9 +747,9 @@ fn test_evaluate_construct_de_novo_and_cluster_parity() -> anyhow::Result<()> {
     assert!(denovo_val.get("cluster_id").is_none());
     assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
     assert!(
-        denovo_val["issues"]
+        denovo_val["observations"]
             .as_array()
-            .expect("issues")
+            .expect("observations")
             .iter()
             .any(|d| d["code"].as_str() == Some("ORPHAN_UNVERIFIED_NOVEL_FOLD"))
     );
@@ -1774,16 +1771,16 @@ fn test_mcp_wave3a_multi_vault_orphan_graceful_degradation() -> anyhow::Result<(
     )?;
     assert!(multi_orphan.get("batch_leaderboard").is_none());
     assert!(multi_orphan.get("dms_window").is_none());
-    let skipped = multi_orphan["checks"]["skipped"]
-        .as_array()
-        .expect("checks.skipped array");
+    let skipped = multi_orphan["skipped"].as_array().expect("skipped array");
     assert!(skipped.iter().any(|d| d["code"] == "BATCH_RANKING_SKIPPED"));
-    let issues = multi_orphan["issues"].as_array().expect("issues array");
+    let observations = multi_orphan["observations"]
+        .as_array()
+        .expect("observations array");
     assert!(
-        issues
+        observations
             .iter()
-            .any(|d| d["code"] == "DMS_WINDOW_UNALIGNED" && d["severity"] == "warning"),
-        "explicit scan_mutagenesis_span on orphan must escalate to Warning: DMS_WINDOW_UNALIGNED: {issues:?}"
+            .any(|d| d["code"] == "DMS_WINDOW_UNALIGNED"),
+        "explicit scan_mutagenesis_span on orphan must emit observation DMS_WINDOW_UNALIGNED: {observations:?}"
     );
     let frame = crate::compaction::wrap_lossless_tool_call_response(
         json!("w3a-orphan"),
@@ -2063,8 +2060,7 @@ fn pr3_mcp_evaluate_construct_parent_and_empty_seq_dms_routing() -> anyhow::Resu
     )?;
     assert!(with_parent["chains"][0].is_object());
     assert!(
-        with_parent["chains"][0]["epistasis"].is_object()
-            || with_parent["checks"]["skipped"].is_array(),
+        with_parent["chains"][0]["epistasis"].is_object() || with_parent["skipped"].is_array(),
         "parent must trigger evolutionary/epistasis path"
     );
 
@@ -2430,7 +2426,6 @@ fn audit_ki12_handle_id_bijective_parsing_and_random_capability_policy() -> anyh
             Some("v".to_owned()),
             None,
             1,
-            "no_issues_found".to_owned(),
             Arc::from(r#"{"k":1}"#),
         )
         .expect("seq insert");
@@ -2440,7 +2435,6 @@ fn audit_ki12_handle_id_bijective_parsing_and_random_capability_policy() -> anyh
             Some("v".to_owned()),
             None,
             1,
-            "no_issues_found".to_owned(),
             Arc::from(r#"{"k":2}"#),
         )
         .expect("cap insert");
@@ -2472,7 +2466,6 @@ fn audit_ki12_handle_id_bijective_parsing_and_random_capability_policy() -> anyh
                 Some("v".to_owned()),
                 None,
                 1,
-                "no_issues_found".to_owned(),
                 Arc::from(huge),
             )
             .is_none()
@@ -2515,8 +2508,8 @@ fn audit_ki12_default_mcp_inline_trim_omits_chain_passed_and_unrequested_epistas
         "Unrequested chains[].epistasis must be omitted on default MCP call"
     );
     assert!(
-        single_val.pointer("/checks/chain_passed").is_none(),
-        "Repetitive checks.chain_passed must be omitted on default MCP inline call"
+        single_val.get("checks").is_none() && single_val.get("status").is_none(),
+        "Retired checks and status must be absent on MCP inline call"
     );
 
     // 2. Compact 5-variant batch call: fits <= 8,192 B with compact parent chain inline AND
@@ -2920,11 +2913,11 @@ fn test_mcp_chainsaw_include_rescue_rejected_and_charge_curve_stripped() -> anyh
             "MCP evaluate_construct wire payload must omit '{forbidden}'"
         );
     }
-    if let Some(skipped_arr) = resp["checks"]["skipped"].as_array() {
+    if let Some(skipped_arr) = resp["skipped"].as_array() {
         assert_eq!(
             resp["skipped_count"].as_u64(),
             Some(skipped_arr.len() as u64),
-            "MCP inline skipped_count must match filtered checks.skipped.len()"
+            "MCP inline skipped_count must match skipped.len()"
         );
     }
     Ok(())

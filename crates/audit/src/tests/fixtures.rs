@@ -4,7 +4,7 @@ use super::super::chain_eval::{
 use super::super::diagnostics::{AuditedSlice, emit_slice_diagnostics};
 use super::super::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
-use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructDiagnosticSeverity};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{CanonicalSpan0, ClusterId, ConstructPos1, Residue};
 use pvault_query::colabfold::{
     ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldSearchMode, ColabFoldTemplateMode,
@@ -40,7 +40,7 @@ pub(crate) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> Ch
         None,
         header.to_owned(),
         seq_len,
-        ConstructPreFlightStatus::Unverified,
+        EvidenceCoverageDto::default(),
     )
 }
 
@@ -94,7 +94,7 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         None,
         "TEST_CHAIN".to_owned(),
         residues.len(),
-        ConstructPreFlightStatus::Unverified,
+        EvidenceCoverageDto::default(),
     );
     ch.neff = Some(0.0);
     ch.has_signal_peptide = bio.has_signal_peptide;
@@ -105,7 +105,6 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
     ch.gravy = Some(bio.gravy);
     ch.cys_count = bio.cys_count;
     ch.aliphatic_index = Some(bio.aliphatic_index);
-    ch.net_charge_ph74 = Some(cleavage_profile.expressed_charge_ph74);
     ch.cleavage_profile = Some(cleavage_profile);
     ch.buffer_audit = Some(buffer_audit);
     ch
@@ -183,7 +182,6 @@ fn derive_test_clade_and_fitness(
                 cluster_homologs: chain.homolog_count,
                 neff,
                 aligned_pct_id: 95.0,
-                aligned_cols: u16::try_from(chain.seq_len).unwrap_or(u16::MAX),
                 aligned_span: None,
                 unaudited_segments: Vec::new(),
                 tradeoff_signal: crate::chain_eval::TradeoffConservationSignal::None,
@@ -230,15 +228,6 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
     );
     let policy = crate::AuditPolicyContext::new(intent, host, false);
     let biology = derive_test_biology_class(chain);
-    let structural_regime = crate::chain_eval::Structural3dRegime::resolve(
-        chain.surface_audit.is_some(),
-        chain
-            .surface_audit
-            .as_ref()
-            .map_or(0, |s| s.folded_surface_residues_count),
-        crate::chain_eval::DomainCompleteness::NotApplicable,
-        None,
-    );
     let coord_map = crate::fasta_input::RawToExpressedCoordMap::identity(chain.seq_len);
     flatten_check_emissions(
         &emit_slice_diagnostics(&AuditedSlice {
@@ -249,11 +238,10 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
             sp_cys_adjustment: &SpCleavedCysAdjustment::None,
             suite: AuditSuiteRequest::default(),
-            structural_regime,
             biology,
             one_d_ctx: OneDDiagnosticsContext::default(),
             post_sp_cys_count: chain.cys_count,
-            primary_tm_span: None,
+            tm_spans: &[],
             liability_motifs,
             selenocysteine_positions: &[],
             pyrrolysine_positions: &[],
@@ -597,30 +585,15 @@ pub(super) fn topo_span(
     }
 }
 
-pub(super) fn make_minimal_report(mut chains: Vec<ChainViabilityDto>) -> ConstructAuditReportDto {
-    let mut all_verified = !chains.is_empty();
-    for chain in &mut chains {
-        if chain.has_verification_coverage() {
-            if chain.status == ConstructPreFlightStatus::Unverified {
-                chain.status = ConstructPreFlightStatus::NoIssuesFound;
-            }
-        } else {
-            all_verified = false;
-        }
-    }
-    let status = if all_verified {
-        ConstructPreFlightStatus::NoIssuesFound
-    } else {
-        ConstructPreFlightStatus::Unverified
-    };
+pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAuditReportDto {
+    let evidence_coverage =
+        EvidenceCoverageDto::rollup_min(chains.iter().map(|c| c.evidence_coverage));
     ConstructAuditReportDto {
         vault: None,
-        status,
-        error_count: 0,
-        warning_count: 0,
-        info_count: 0,
+        evidence_coverage,
+        conflict_count: 0,
+        observation_count: 0,
         skipped_count: 0,
-        pass_count: 0,
         intent: ConstructCompartmentIntent::Cytosolic,
         host: pvault_core::biophysics::ExpressionHost::Auto,
         novelty_status: ConstructNoveltyStatus::None,
@@ -630,8 +603,9 @@ pub(super) fn make_minimal_report(mut chains: Vec<ChainViabilityDto>) -> Constru
         compartment_summary: String::new(),
         cofactors: Vec::new(),
         shared_pdb_assemblies: Vec::new(),
-        issues: Vec::new(),
-        checks: AuditChecksSummaryDto::default(),
+        conflicts: Vec::new(),
+        observations: Vec::new(),
+        skipped: Vec::new(),
         chains,
         batch_leaderboard_meta: None,
         batch_leaderboard: None,
@@ -822,45 +796,44 @@ pub(super) fn assert_no_code(
 }
 
 pub(super) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
-    let err_cnt = rep
-        .issues
-        .iter()
-        .filter(|i| i.severity == AuditIssueSeverity::Error)
-        .count();
-    let warn_cnt = rep
-        .issues
-        .iter()
-        .filter(|i| i.severity == AuditIssueSeverity::Warning)
-        .count();
-    let info_cnt = rep
-        .issues
-        .iter()
-        .filter(|i| i.severity == AuditIssueSeverity::Info)
-        .count();
-    assert_eq!(rep.error_count, err_cnt, "{ctx}: error_count mismatch");
-    assert_eq!(rep.warning_count, warn_cnt, "{ctx}: warning_count mismatch");
-    assert_eq!(rep.info_count, info_cnt, "{ctx}: info_count mismatch");
-    for iss in &rep.issues {
-        if let (Some(cid), Some(sp)) = (iss.chain_id, iss.span)
+    assert_eq!(
+        rep.conflict_count,
+        rep.conflicts.len(),
+        "{ctx}: conflict_count mismatch"
+    );
+    assert_eq!(
+        rep.observation_count,
+        rep.observations.len(),
+        "{ctx}: observation_count mismatch"
+    );
+    assert_eq!(
+        rep.skipped_count,
+        rep.skipped.len(),
+        "{ctx}: skipped_count mismatch"
+    );
+    let check_spans = |cid: Option<u32>, spans: &[ConstructSpan1], code_str: &str| {
+        assert!(
+            spans.len() <= MAX_FINDING_SPANS,
+            "{ctx}: finding {code_str} exceeded MAX_FINDING_SPANS"
+        );
+        if let Some(cid) = cid
             && let Some(ch) = rep.chains.iter().find(|c| c.chain_id == cid)
         {
-            assert!(
-                usize::from(sp.end_1based()) <= ch.seq_len,
-                "{ctx}: issue {} span {:?} exceeds chain #{cid} len {}",
-                iss.code.as_str(),
-                sp,
-                ch.seq_len
-            );
+            for &sp in spans {
+                assert!(
+                    usize::from(sp.end_1based()) <= ch.seq_len,
+                    "{ctx}: finding {code_str} span {sp:?} exceeds chain #{cid} len {}",
+                    ch.seq_len
+                );
+            }
         }
+    };
+    for c in &rep.conflicts {
+        check_spans(c.chain_id, &c.spans, c.code.as_str());
     }
-}
-
-pub(super) fn has_issue_sev(
-    issues: &[AuditIssueDto],
-    code: AuditIssueCode,
-    sev: AuditIssueSeverity,
-) -> bool {
-    issues.iter().any(|i| i.code == code && i.severity == sev)
+    for o in &rep.observations {
+        check_spans(o.chain_id, &o.spans, o.code.as_str());
+    }
 }
 
 pub(super) fn make_pdb_hit(chain_id: u32, acc: &str, len: u16) -> P3dStructuralSearchHitDto {
@@ -904,7 +877,7 @@ pub(super) fn default_stub_chain(header: &str, seq_len: usize) -> ChainViability
         None,
         header.to_owned(),
         seq_len,
-        ConstructPreFlightStatus::Unverified,
+        EvidenceCoverageDto::default(),
     )
 }
 
@@ -943,26 +916,66 @@ pub(super) fn open_sto_p3d_vault_unwarmed(
     b.build()
 }
 
-pub(super) fn assert_has_issue(rep: &ConstructAuditReportDto, code: AuditIssueCode, ctx: &str) {
+pub(super) fn assert_has_conflict(
+    rep: &ConstructAuditReportDto,
+    code: AuditConflictCode,
+    ctx: &str,
+) {
     assert!(
-        rep.issues.iter().any(|i| i.code == code),
-        "{ctx}: expected issue {} in {:?}",
+        rep.conflicts.iter().any(|c| c.code == code),
+        "{ctx}: expected conflict {} in {:?}",
         code.as_str(),
-        rep.issues
+        rep.conflicts
             .iter()
-            .map(|i| i.code.as_str())
+            .map(|c| c.code.as_str())
             .collect::<Vec<_>>()
     );
 }
 
-pub(super) fn assert_no_issue(rep: &ConstructAuditReportDto, code: AuditIssueCode, ctx: &str) {
+pub(super) fn assert_no_conflict(
+    rep: &ConstructAuditReportDto,
+    code: AuditConflictCode,
+    ctx: &str,
+) {
     assert!(
-        !rep.issues.iter().any(|i| i.code == code),
-        "{ctx}: unexpected issue {} in {:?}",
+        !rep.conflicts.iter().any(|c| c.code == code),
+        "{ctx}: unexpected conflict {} in {:?}",
         code.as_str(),
-        rep.issues
+        rep.conflicts
             .iter()
-            .map(|i| i.code.as_str())
+            .map(|c| c.code.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn assert_has_observation(
+    rep: &ConstructAuditReportDto,
+    code: AuditObservationCode,
+    ctx: &str,
+) {
+    assert!(
+        rep.observations.iter().any(|o| o.code == code),
+        "{ctx}: expected observation {} in {:?}",
+        code.as_str(),
+        rep.observations
+            .iter()
+            .map(|o| o.code.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn assert_no_observation(
+    rep: &ConstructAuditReportDto,
+    code: AuditObservationCode,
+    ctx: &str,
+) {
+    assert!(
+        !rep.observations.iter().any(|o| o.code == code),
+        "{ctx}: unexpected observation {} in {:?}",
+        code.as_str(),
+        rep.observations
+            .iter()
+            .map(|o| o.code.as_str())
             .collect::<Vec<_>>()
     );
 }
@@ -1066,33 +1079,6 @@ pub(super) fn default_motif_ctx(
     }
 }
 
-pub(super) fn has_code_sev(
-    diags: &[TestDiagnosticItem],
-    code: impl Into<TestDiagCode>,
-    sev: ConstructDiagnosticSeverity,
-) -> bool {
-    let code = code.into();
-    diags.iter().any(|d| d.code == code && d.severity == sev)
-}
-
-pub(super) fn assert_has_code_sev(
-    diags: &[TestDiagnosticItem],
-    code: impl Into<TestDiagCode>,
-    sev: ConstructDiagnosticSeverity,
-    ctx: &str,
-) {
-    let code = code.into();
-    assert!(
-        has_code_sev(diags, code, sev),
-        "{ctx}: expected ({}, {sev:?}) in {:?}",
-        code.as_str(),
-        diags
-            .iter()
-            .map(|d| (d.code.as_str(), d.severity))
-            .collect::<Vec<_>>()
-    );
-}
-
 pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) chain: &'a ChainViabilityDto,
     pub(super) vault_name: Option<&'a str>,
@@ -1102,10 +1088,9 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
     pub(super) suite: AuditSuiteRequest,
     pub(super) biology: Option<crate::chain_eval::ChainBiologyClass>,
-    pub(super) structural_regime: Option<crate::chain_eval::Structural3dRegime>,
     pub(super) one_d_ctx: OneDDiagnosticsContext,
     pub(super) post_sp_cys_count: Option<u16>,
-    pub(super) primary_tm_span: Option<ConstructSpan1>,
+    pub(super) tm_spans: Vec<ConstructSpan1>,
     pub(super) liability_motifs: &'a [super::super::chain_eval::StructuredLiabilityMotif],
     pub(super) selenocysteine_positions: &'a [ConstructPos1],
     pub(super) pyrrolysine_positions: &'a [ConstructPos1],
@@ -1126,10 +1111,9 @@ impl<'a> TestDiagFixtureSpec<'a> {
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
             suite: AuditSuiteRequest::default(),
             biology: None,
-            structural_regime: None,
             one_d_ctx: OneDDiagnosticsContext::default(),
             post_sp_cys_count: None,
-            primary_tm_span: None,
+            tm_spans: Vec::new(),
             liability_motifs: &[],
             selenocysteine_positions: &[],
             pyrrolysine_positions: &[],
@@ -1210,17 +1194,6 @@ impl<'a> TestDiagFixtureSpec<'a> {
             )
         });
         let policy = crate::AuditPolicyContext::new(self.intent, self.host, false);
-        let structural_regime = self.structural_regime.unwrap_or_else(|| {
-            crate::chain_eval::Structural3dRegime::resolve(
-                self.chain.surface_audit.is_some(),
-                self.chain
-                    .surface_audit
-                    .as_ref()
-                    .map_or(0, |s| s.folded_surface_residues_count),
-                crate::chain_eval::DomainCompleteness::NotApplicable,
-                None,
-            )
-        });
         let biology = self
             .biology
             .unwrap_or_else(|| derive_test_biology_class(self.chain));
@@ -1233,11 +1206,10 @@ impl<'a> TestDiagFixtureSpec<'a> {
             stoichiometry: self.stoichiometry,
             sp_cys_adjustment: &SpCleavedCysAdjustment::None,
             suite: self.suite,
-            structural_regime,
             biology,
             one_d_ctx: self.one_d_ctx,
             post_sp_cys_count: self.post_sp_cys_count.unwrap_or(self.chain.cys_count),
-            primary_tm_span: self.primary_tm_span,
+            tm_spans: &self.tm_spans,
             liability_motifs: self.liability_motifs,
             selenocysteine_positions: self.selenocysteine_positions,
             pyrrolysine_positions: self.pyrrolysine_positions,

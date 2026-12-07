@@ -1200,6 +1200,7 @@ pub(crate) struct ChainStructuralModel {
     pub(crate) evidence: Chain3dEvidence,
     pub(crate) domain_completeness: DomainCompleteness,
     /// Closed Stage-3 3D structural regime finalized once after Stage 3.3 (`INV-AUDIT-STAGE-SSOT-4`).
+    #[cfg(test)]
     pub(crate) structural_regime: crate::chain_eval::Structural3dRegime,
     /// Flat 1D per-residue 3D site context track (`1` entry per construct residue, zero nested
     /// allocations) driving `RM-171` compact `site` annotation (`INV-AUDIT-STAGE-SSOT-3`).

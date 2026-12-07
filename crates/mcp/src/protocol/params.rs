@@ -839,8 +839,8 @@ impl EvaluateConstructParams {
 
     /// Validates and parses `sequence` ONCE with pre-residue DNA support (`INV-DNA-PRE-RESIDUE-STAGE-3`,
     /// `INV-AUDIT-ADT-TRUST-4`), returning `("", None)` when omitted or `(trimmed_raw, Some(parsed))`
-    /// when valid. Surfaces the exact Stage-0 validation error and remediation when parsing yields
-    /// zero chains instead of swallowing it into a generic fallback message.
+    /// when valid. Surfaces the exact Stage-0 validation conflict when parsing yields zero chains
+    /// instead of swallowing it into a generic fallback message.
     pub fn resolve_sequence_with_dna(
         &self,
         dna_mode: pvault_core::dna::DnaInputMode,
@@ -857,11 +857,11 @@ impl EvaluateConstructParams {
         let parsed =
             pvault_audit::parse_audit_chains_tolerant_with_dna(raw, dna_mode, transl_table);
         if parsed.chains.is_empty() {
-            if let Some(issue) = parsed.issues.first() {
-                if let Some(rem) = issue.remediation.as_deref() {
-                    anyhow::bail!("{} Remediation: {rem}", issue.message);
-                }
-                anyhow::bail!("{}", issue.message);
+            if let Some(conflict) = parsed.conflicts.first() {
+                anyhow::bail!("{}", conflict.message);
+            }
+            if let Some(obs) = parsed.observations.first() {
+                anyhow::bail!("{}", obs.message);
             }
             anyhow::bail!(
                 "sequence must contain at least one canonical amino acid or valid coding DNA ORF"

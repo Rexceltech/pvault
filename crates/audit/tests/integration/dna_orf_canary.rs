@@ -20,8 +20,8 @@
 use super::common::{
     build_sto_vault_service, check_report_invariants as check_report_coherence, parse_res,
 };
-use pvault_audit::{AuditIssueCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::{ConstructPreFlightStatus, ExpressionHost};
+use pvault_audit::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
+use pvault_core::biophysics::ExpressionHost;
 use pvault_core::dna::{
     COCOPUTS_FREQ_Q10, CaiReferenceBasis, DnaCodonHost, DnaInputMode, DnaOptimizeConfig,
     DnaOptimizeInput, DuplexAnnealingMode, PcrBufferConditions, PrimerOverhangPreset, codon_str,
@@ -101,7 +101,7 @@ fn canary_pet_plasmid_canonical_forward_orf_beats_longer_antisense_ttg_shadow() 
     assert!(tr.frame > 0, "Expected forward frame, got {}", tr.frame);
     assert!(!tr.alt_start_used);
     assert_eq!(tr.internal_stop_count, 0);
-    assert!(!report.has_issue_code(AuditIssueCode::InternalStopCodon));
+    assert!(!report.has_conflict_code(AuditConflictCode::InternalStopCodon));
 }
 
 #[test]
@@ -125,13 +125,12 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
         )
         .expect("audit R8_04 shifted");
     assert!(check_report_coherence(&report_shift).is_empty());
-    let stop_issue = report_shift
-        .issues
+    let _stop_issue = report_shift
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::InternalStopCodon)
-        .expect("R8_04 must emit INTERNAL_STOP_CODON error instead of silently shifting");
-    assert_eq!(stop_issue.severity, AuditIssueSeverity::Error);
-    assert_eq!(report_shift.status, ConstructPreFlightStatus::Error);
+        .find(|i| i.code == AuditConflictCode::InternalStopCodon)
+        .expect("R8_04 must emit INTERNAL_STOP_CODON conflict instead of silently shifting");
+    assert!(report_shift.conflict_count >= 1);
     assert_eq!(
         report_shift.dna.as_ref().expect("dna").chains[0]
             .translation
@@ -155,13 +154,11 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
     assert!(check_report_coherence(&report_late).is_empty());
     assert!(
         report_late
-            .issues
+            .conflicts
             .iter()
-            .any(|i| i.code == AuditIssueCode::InternalStopCodon
-                && i.severity == AuditIssueSeverity::Error),
-        "Late premature stop before native TAA must emit INTERNAL_STOP_CODON error"
+            .any(|i| i.code == AuditConflictCode::InternalStopCodon),
+        "Late premature stop before native TAA must emit INTERNAL_STOP_CODON conflict"
     );
-    assert_eq!(report_late.status, ConstructPreFlightStatus::Error);
 }
 
 #[test]
@@ -180,11 +177,8 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
             report.chains.is_empty(),
             "Explicit {mode:?} must not fall back to protein audit"
         );
-        assert_eq!(report.status, ConstructPreFlightStatus::Error);
-        assert!(report.issues.iter().any(|i| {
-            i.code == AuditIssueCode::InvalidSequenceInput
-                && i.severity == AuditIssueSeverity::Error
-                && i.chain_id.is_none()
+        assert!(report.conflicts.iter().any(|i| {
+            i.code == AuditConflictCode::InvalidSequenceInput && i.chain_id.is_none()
         }));
     }
 
@@ -205,7 +199,7 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
                 "Explicit {mode:?} must reject {label} with 0 chains"
             );
             assert!(
-                report.has_issue_code(AuditIssueCode::InvalidSequenceInput),
+                report.has_conflict_code(AuditConflictCode::InvalidSequenceInput),
                 "Explicit {mode:?} must emit INVALID_SEQUENCE_INPUT for {label}"
             );
         }
@@ -219,7 +213,7 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
         .expect("default mode CGC*60");
     assert!(check_report_coherence(&report_off).is_empty());
     assert!(
-        report_off.has_issue_code(AuditIssueCode::NucleotideLikeSequence),
+        report_off.has_conflict_code(AuditConflictCode::NucleotideLikeSequence),
         "Default protein mode must reject CGC*60 as NUCLEOTIDE_LIKE_SEQUENCE"
     );
     assert!(
@@ -246,16 +240,15 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
     assert_eq!(report_multi.chains[0].header, "Good_Dna_Seg2");
     assert!(
         report_multi
-            .issues
+            .conflicts
             .iter()
-            .any(|i| { i.code == AuditIssueCode::InvalidSequenceInput && i.chain_id.is_none() }),
+            .any(|i| { i.code == AuditConflictCode::InvalidSequenceInput && i.chain_id.is_none() }),
         "Rejected segment #1 must emit complex-scoped INVALID_SEQUENCE_INPUT (chain_id: None)"
     );
     assert!(
-        !report_multi
-            .issues
-            .iter()
-            .any(|i| { i.code == AuditIssueCode::InvalidSequenceInput && i.chain_id == Some(1) }),
+        !report_multi.conflicts.iter().any(|i| {
+            i.code == AuditConflictCode::InvalidSequenceInput && i.chain_id == Some(1)
+        }),
         "Rejected segment #1 must NOT collide with accepted Chain #1"
     );
 }
@@ -291,26 +284,16 @@ fn canary_dna_synthesis_hazard_surfaces_in_issues_and_homomer_status() {
     assert!(opt.after_qc.restriction_hits >= 1);
 
     let hazard_issue = report
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::DnaSynthesisHazardUnresolved)
-        .expect("DNA_SYNTHESIS_HAZARD_UNRESOLVED must surface in report.issues");
-    assert_eq!(hazard_issue.severity, AuditIssueSeverity::Warning);
+        .find(|i| i.code == AuditConflictCode::DnaSynthesisHazardUnresolved)
+        .expect("DNA_SYNTHESIS_HAZARD_UNRESOLVED must surface in report.conflicts");
     assert!(hazard_issue.affects_chain(1));
     assert!(
         hazard_issue.affects_chain(2),
         "Homomer copy Chain #2 reusing Chain #1 DNA must be covered by chain_ids"
     );
-    assert_ne!(report.status, ConstructPreFlightStatus::NoIssuesFound);
-    assert_ne!(
-        report.chains[0].status,
-        ConstructPreFlightStatus::NoIssuesFound
-    );
-    assert_ne!(
-        report.chains[1].status,
-        ConstructPreFlightStatus::NoIssuesFound,
-        "Homomer copy Chain #2 status must reflect Warning when Chain #1 DNA has unresolved hazard"
-    );
+    assert!(report.conflict_count >= 1);
 }
 
 #[test]
@@ -443,14 +426,13 @@ fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
             .any(|e| e.detail.contains("around start codon"))
     );
     let missing_start = rep_nomet
-        .issues
+        .conflicts
         .iter()
-        .find(|i| i.code == AuditIssueCode::DnaMissingStartCodon)
-        .expect("DNA_MISSING_START_CODON warning must be emitted");
-    assert_eq!(missing_start.severity, AuditIssueSeverity::Warning);
+        .find(|i| i.code == AuditConflictCode::DnaMissingStartCodon)
+        .expect("DNA_MISSING_START_CODON conflict must be emitted");
     assert!(missing_start.message.contains("(A)"));
     assert!(missing_start.message.contains("ATG"));
-    assert_eq!(rep_nomet.status, ConstructPreFlightStatus::Warning);
+    assert!(rep_nomet.conflict_count >= 1);
 
     // 2. Selenocysteine ('U') homodimer with emit_dna=true emits DNA_OPTIMIZATION_SKIPPED
     //    Warning covering both representative Chain #1 and homomer copy Chain #2.
@@ -477,16 +459,14 @@ fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
             .is_some_and(|r| r.contains("'U'") && r.contains("31"))
     );
     let skip_issue = rep_sec
-        .issues
+        .observations
         .iter()
-        .find(|i| i.code == AuditIssueCode::DnaOptimizationSkipped)
-        .expect("DNA_OPTIMIZATION_SKIPPED warning must be emitted for selenocysteine");
-    assert_eq!(skip_issue.severity, AuditIssueSeverity::Warning);
+        .find(|i| i.code == AuditObservationCode::DnaOptimizationSkipped)
+        .expect("DNA_OPTIMIZATION_SKIPPED observation must be emitted for selenocysteine");
     assert!(skip_issue.affects_chain(1));
     assert!(skip_issue.affects_chain(2));
     assert!(skip_issue.message.contains("'U'"));
     assert!(skip_issue.message.contains("31"));
-    assert_ne!(rep_sec.status, ConstructPreFlightStatus::NoIssuesFound);
 
     // 3. Clean Met homodimer must NOT emit DNA_OPTIMIZATION_SKIPPED for homomer copy Chain #2.
     let clean_hom = format!(">Ubiq_A\n{UBIQ_76}\n>Ubiq_B\n{UBIQ_76}");
@@ -498,6 +478,6 @@ fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
         )
         .expect("audit clean homodimer emit_dna");
     assert!(check_report_coherence(&rep_hom).is_empty());
-    assert!(!rep_hom.has_issue_code(AuditIssueCode::DnaOptimizationSkipped));
-    assert!(!rep_hom.has_issue_code(AuditIssueCode::DnaMissingStartCodon));
+    assert!(!rep_hom.has_observation_code(AuditObservationCode::DnaOptimizationSkipped));
+    assert!(!rep_hom.has_conflict_code(AuditConflictCode::DnaMissingStartCodon));
 }

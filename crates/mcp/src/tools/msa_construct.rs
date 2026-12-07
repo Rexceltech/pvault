@@ -1343,23 +1343,22 @@ mod pass1_batch_tests {
         );
     }
 
-    fn make_stage_test_issue(
+    fn make_stage_test_conflict(
         idx: usize,
         msg_pad: usize,
         with_evidence: bool,
-    ) -> pvault_audit::AuditIssueDto {
-        use pvault_audit::{AuditIssueCode, AuditIssueDto, AuditIssueSeverity};
+    ) -> pvault_audit::AuditConflictDto {
+        use pvault_audit::{AuditConflictCode, AuditConflictDto};
         use pvault_core::biophysics::{CalibratedDiagnosticEvidence, DiagnosticEvidenceTermDto};
 
-        let issue = AuditIssueDto::for_chain(
+        let conflict = AuditConflictDto::for_chain(
             1,
-            AuditIssueSeverity::Warning,
-            None,
-            AuditIssueCode::TmInCytosolic,
+            Vec::new(),
+            AuditConflictCode::TmInCytosolic,
             format!("TM helix #{idx} detected: {}", "m".repeat(msg_pad)),
         );
         if with_evidence {
-            issue.with_calibrated_evidence(CalibratedDiagnosticEvidence {
+            conflict.with_calibrated_evidence(CalibratedDiagnosticEvidence {
                 posterior_probability: Some(0.94),
                 evidence_terms: vec![
                     DiagnosticEvidenceTermDto {
@@ -1375,17 +1374,17 @@ mod pass1_batch_tests {
                 ],
             })
         } else {
-            issue
+            conflict
         }
     }
 
     fn make_stage_test_inline(
-        issues: Vec<pvault_audit::AuditIssueDto>,
+        conflicts: Vec<pvault_audit::AuditConflictDto>,
         dna: Option<pvault_audit::ConstructDnaReportDto>,
     ) -> super::McpAuditInlineResponse {
         let mut report = super::ConstructAuditReportDto {
-            warning_count: issues.len(),
-            issues,
+            conflict_count: conflicts.len(),
+            conflicts,
             dna,
             ..super::ConstructAuditReportDto::default()
         };
@@ -1410,12 +1409,12 @@ mod pass1_batch_tests {
         use crate::handle_store::AuditReportHandleId;
         use serde_json::json;
 
-        // 12 issues with 2 evidence terms each (> 8 KiB untouched, <= 8 KiB once Stage-1 strips
+        // 12 conflicts with 2 evidence terms each (> 8 KiB untouched, <= 8 KiB once Stage-1 strips
         // evidence_terms while preserving posterior_probability inline).
-        let issues: Vec<_> = (0..12)
-            .map(|idx| make_stage_test_issue(idx, 120, true))
+        let conflicts: Vec<_> = (0..12)
+            .map(|idx| make_stage_test_conflict(idx, 120, true))
             .collect();
-        let inline = make_stage_test_inline(issues, None);
+        let inline = make_stage_test_inline(conflicts, None);
         let handle = AuditReportHandleId::new(1).expect("valid handle");
         let spill = AuditSpillPointers {
             report_handle: Some(handle),
@@ -1435,11 +1434,11 @@ mod pass1_batch_tests {
                 .expect("wrap 8k")
                 .expect("non-DNA Stage-1 stripped report must fit <= 8,192 B");
         assert!(frame.len() <= MAX_MCP_EVIDENCE_INLINE_BYTES);
-        let arr = val["issues"].as_array().expect("issues array");
+        let arr = val["conflicts"].as_array().expect("conflicts array");
         assert_eq!(arr.len(), 12);
-        for iss in arr {
-            assert_eq!(iss["posterior_probability"], json!(0.94));
-            assert!(iss.get("evidence_terms").is_none());
+        for c in arr {
+            assert_eq!(c["posterior_probability"], json!(0.94));
+            assert!(c.get("evidence_terms").is_none());
         }
     }
 
@@ -1458,8 +1457,8 @@ mod pass1_batch_tests {
         use pvault_core::types::Residue;
         use serde_json::json;
 
-        let issues: Vec<_> = (0..6)
-            .map(|idx| make_stage_test_issue(idx, 40, true))
+        let conflicts: Vec<_> = (0..6)
+            .map(|idx| make_stage_test_conflict(idx, 40, true))
             .collect();
         let protein: Vec<Residue> = b"MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAI"
             .iter()
@@ -1487,7 +1486,7 @@ mod pass1_batch_tests {
                 skipped_reason: None,
             }],
         };
-        let inline = make_stage_test_inline(issues, Some(dna));
+        let inline = make_stage_test_inline(conflicts, Some(dna));
         let handle = AuditReportHandleId::new(2).expect("valid handle");
         let spill = AuditSpillPointers {
             report_handle: Some(handle),
@@ -1519,11 +1518,11 @@ mod pass1_batch_tests {
                 .get("optimized_dna")
                 .is_none()
         );
-        let arr = val["issues"].as_array().expect("issues");
+        let arr = val["conflicts"].as_array().expect("conflicts");
         assert_eq!(arr.len(), 6);
-        for iss in arr {
-            assert_eq!(iss["posterior_probability"], json!(0.94));
-            assert!(iss.get("evidence_terms").is_none());
+        for c in arr {
+            assert_eq!(c["posterior_probability"], json!(0.94));
+            assert!(c.get("evidence_terms").is_none());
         }
     }
 
@@ -1536,10 +1535,10 @@ mod pass1_batch_tests {
         use crate::compaction::wrap_lossless_tool_call_response;
         use serde_json::json;
 
-        let issues: Vec<_> = (0..12)
-            .map(|idx| make_stage_test_issue(idx, 40, true))
+        let conflicts: Vec<_> = (0..12)
+            .map(|idx| make_stage_test_conflict(idx, 40, true))
             .collect();
-        let inline = make_stage_test_inline(issues, None);
+        let inline = make_stage_test_inline(conflicts, None);
         // `AuditHandlePolicy::Disabled` produces `report_handle: None`.
         let spill = AuditSpillPointers {
             report_handle: None,

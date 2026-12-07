@@ -556,84 +556,92 @@ fn format_posterior_badge(prob: Option<f32>) -> String {
     }
 }
 
-fn append_issue_lines_text(
+fn format_spans_badge(spans: &[pvault_core::types::ConstructSpan1]) -> String {
+    if spans.is_empty() {
+        return String::new();
+    }
+    let formatted = spans
+        .iter()
+        .map(|s| {
+            let a = s.start_1based();
+            let b = s.end_1based();
+            if a == b {
+                format!("{a}")
+            } else {
+                format!("{a}..={b}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" [{formatted}]")
+}
+
+struct FindingRenderEntry<'a> {
+    badge: &'static str,
+    category: &'static str,
+    chain_id: Option<u32>,
+    code: &'static str,
+    message: &'a str,
+    spans: &'a [pvault_core::types::ConstructSpan1],
+    posterior_probability: Option<f32>,
+    evidence_terms: &'a [pvault_core::biophysics::DiagnosticEvidenceTermDto],
+}
+
+fn append_finding_entries_text(
     out: &mut String,
     heading: &str,
-    issues: &[pvault_audit::AuditIssueDto],
+    entries: &[FindingRenderEntry<'_>],
     chains: &[ChainViabilityDto],
     verbose: bool,
 ) {
     use std::fmt::Write as _;
 
-    if issues.is_empty() {
+    if entries.is_empty() {
         return;
     }
     let n_chains = chains.len();
-    let _ = writeln!(out, "  {heading} ({}):", issues.len());
-    for d in issues {
-        let sev = d.severity.as_str().to_ascii_uppercase();
-        let cat = d.category.as_str();
+    let _ = writeln!(out, "  {heading} ({}):", entries.len());
+    for entry in entries {
         let chain_prefix = if n_chains > 1
-            && let Some(cid) = d.chain_id
+            && let Some(cid) = entry.chain_id
         {
             let c_hdr = resolve_chain_header(chains, cid);
             format!("[Chain #{cid}: {c_hdr}] ")
         } else {
             String::new()
         };
-        let conf_badge = format_posterior_badge(d.posterior_probability);
+        let span_badge = format_spans_badge(entry.spans);
+        let conf_badge = format_posterior_badge(entry.posterior_probability);
         let _ = writeln!(
             out,
-            "    [{sev:<7}] ({cat:<9}) {chain_prefix}{}{conf_badge}: {}",
-            d.code.as_str(),
-            d.message
+            "    [{:<8}] ({:<9}) {chain_prefix}{}{span_badge}{conf_badge}: {}",
+            entry.badge, entry.category, entry.code, entry.message
         );
-        if verbose && !d.evidence_terms.is_empty() {
-            let _ = writeln!(out, "              Evidence:");
-            for term in &d.evidence_terms {
+        if verbose && !entry.evidence_terms.is_empty() {
+            let _ = writeln!(out, "               Evidence:");
+            for term in entry.evidence_terms {
                 let _ = writeln!(
                     out,
-                    "                - {} ({:+.2} log-odds): {}",
+                    "                 - {} ({:+.2} log-odds): {}",
                     term.source, term.delta_log_odds, term.detail
                 );
             }
         }
-        if let Some(ref rem) = d.remediation {
-            let _ = writeln!(out, "              Remediation: {rem}");
-        }
     }
 }
 
-fn append_checks_summary_text(
+fn append_skipped_checks_text(
     out: &mut String,
-    heading: &str,
-    checks: &pvault_audit::AuditChecksSummaryDto,
+    skipped: &[pvault_audit::SkippedCheckDto],
     chains: &[ChainViabilityDto],
 ) {
     use std::fmt::Write as _;
 
-    if checks.is_empty() {
+    if skipped.is_empty() {
         return;
     }
-    let _ = writeln!(out, "  {heading}:");
-    if !checks.passed.is_empty() {
-        let codes: Vec<&str> = checks.passed.iter().map(|c| c.as_str()).collect();
-        let _ = writeln!(out, "    [PASS   ] Complex: {}", codes.join(", "));
-    }
-    for entry in &checks.chain_passed {
-        let codes: Vec<&str> = entry.codes.iter().map(|c| c.as_str()).collect();
-        let prefix = if chains.len() > 1 {
-            format!(
-                "[Chain #{}: {}] ",
-                entry.chain_id,
-                resolve_chain_header(chains, entry.chain_id)
-            )
-        } else {
-            String::new()
-        };
-        let _ = writeln!(out, "    [PASS   ] {prefix}{}", codes.join(", "));
-    }
-    for sk in &checks.skipped {
+    let _ = writeln!(out, "  Skipped ({}):", skipped.len());
+    for sk in skipped {
         let prefix = if chains.len() > 1
             && let Some(cid) = sk.chain_id
         {
@@ -643,7 +651,7 @@ fn append_checks_summary_text(
         };
         let _ = writeln!(
             out,
-            "    [SKIPPED] {prefix}{}: {}",
+            "    [SKIPPED ] {prefix}{}: {}",
             sk.code.as_str(),
             sk.reason
         );
@@ -658,7 +666,6 @@ pub(super) fn format_audit_construct_text(
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(1536);
-    let status = report.status.as_str().to_ascii_uppercase();
     let n_chains = report.chains.len();
     let scope_label = match resolved_cid {
         Some(cid) => format!("Cluster {cid} in {}", args.vault.display()),
@@ -676,26 +683,60 @@ pub(super) fn format_audit_construct_text(
     };
     let _ = writeln!(
         out,
-        "Pre-Flight Construct Audit ({scope_label}): {status}{host_suffix} [errors={}, warnings={}, info={}, passed={}, skipped={}]",
-        report.error_count,
-        report.warning_count,
-        report.info_count,
-        report.pass_count,
-        report.skipped_count
+        "Pre-Flight Construct Audit ({scope_label}){host_suffix} [conflicts={}, observations={}, skipped={}]",
+        report.conflict_count, report.observation_count, report.skipped_count
     );
-    append_issue_lines_text(
+    let cov = report.evidence_coverage;
+    let _ = writeln!(
+        out,
+        "  Evidence Coverage: homology={}, domains={}, structure_3d={}",
+        cov.homology.as_str(),
+        cov.domains.as_str(),
+        cov.structure_3d.as_str(),
+    );
+    let conflict_entries: Vec<FindingRenderEntry<'_>> = report
+        .conflicts
+        .iter()
+        .map(|c| FindingRenderEntry {
+            badge: "CONFLICT",
+            category: c.category.as_str(),
+            chain_id: c.chain_id,
+            code: c.code.as_str(),
+            message: &c.message,
+            spans: &c.spans,
+            posterior_probability: c.posterior_probability,
+            evidence_terms: &c.evidence_terms,
+        })
+        .collect();
+    append_finding_entries_text(
         &mut out,
-        "Pre-Flight Issues",
-        &report.issues,
+        "Conflicts",
+        &conflict_entries,
         &report.chains,
         args.output_opts.verbose,
     );
-    append_checks_summary_text(
+    let obs_entries: Vec<FindingRenderEntry<'_>> = report
+        .observations
+        .iter()
+        .map(|o| FindingRenderEntry {
+            badge: "OBSERVE",
+            category: o.category.as_str(),
+            chain_id: o.chain_id,
+            code: o.code.as_str(),
+            message: &o.message,
+            spans: &o.spans,
+            posterior_probability: o.posterior_probability,
+            evidence_terms: &o.evidence_terms,
+        })
+        .collect();
+    append_finding_entries_text(
         &mut out,
-        "Pre-Flight Checks",
-        &report.checks,
+        "Observations",
+        &obs_entries,
         &report.chains,
+        args.output_opts.verbose,
     );
+    append_skipped_checks_text(&mut out, &report.skipped, &report.chains);
     append_report_cofactors_text(&mut out, &report.cofactors);
     append_shared_pdb_assemblies_text(&mut out, &report.shared_pdb_assemblies);
     for ch in &report.chains {
@@ -906,10 +947,10 @@ fn append_batch_and_dms_audit_text(
                     "-"
                 },
             );
+            let rank_disp = row.rank.map_or_else(|| "-".to_owned(), |r| format!("#{r}"));
             let _ = writeln!(
                 out,
-                "    #{:<3} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
-                row.rank,
+                "    {rank_disp:<4} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
                 row.construct_label,
                 fmt_opt(row.composite_score),
                 fmt_opt(row.msa_delta_e),
@@ -1313,8 +1354,10 @@ fn append_dms_window_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_audit::{AuditIssueCode, AuditIssueDto, AuditIssueSeverity, ChainSurfaceAuditDto};
-    use pvault_core::biophysics::ConstructPreFlightStatus;
+    use pvault_audit::{
+        AuditConflictCode, AuditConflictDto, AuditObservationCode, AuditObservationDto,
+        ChainSurfaceAuditDto,
+    };
     use pvault_core::types::{ConstructSpan1, StructureSource};
 
     fn make_minimal_audit_args() -> crate::AuditArgs {
@@ -1354,11 +1397,10 @@ mod tests {
     #[test]
     fn format_audit_text_renders_posterior_badge_and_verbose_evidence_ledger() {
         let mut args = make_minimal_audit_args();
-        let prob_issue = AuditIssueDto::for_chain(
+        let prob_conflict = AuditConflictDto::for_chain(
             1,
-            AuditIssueSeverity::Warning,
-            None,
-            AuditIssueCode::TmInCytosolic,
+            vec![ConstructSpan1::from_raw_1based(10, 30).expect("span")],
+            AuditConflictCode::TmInCytosolic,
             "1 predicted transmembrane helix detected.".to_owned(),
         )
         .with_calibrated_evidence(pvault_core::biophysics::CalibratedDiagnosticEvidence {
@@ -1376,47 +1418,47 @@ mod tests {
                 },
             ],
         });
-        let det_issue = AuditIssueDto::for_chain(
+        let det_conflict = AuditConflictDto::for_chain(
             1,
-            AuditIssueSeverity::Error,
-            None,
-            AuditIssueCode::InternalStopCodon,
+            Vec::new(),
+            AuditConflictCode::InternalStopCodon,
             "Internal stop codon '*' found.".to_owned(),
         );
         let report = ConstructAuditReportDto {
-            status: ConstructPreFlightStatus::Error,
-            error_count: 1,
-            warning_count: 1,
-            issues: vec![det_issue, prob_issue],
+            conflict_count: 2,
+            conflicts: vec![det_conflict, prob_conflict],
             ..ConstructAuditReportDto::default()
         };
 
         let compact = format_audit_construct_text(&args, None, &report);
-        assert!(compact.contains("TM_IN_CYTOSOLIC (94%):"));
+        assert!(
+            compact.contains("Evidence Coverage: homology=none, domains=none, structure_3d=none")
+        );
+        assert!(compact.contains("TM_IN_CYTOSOLIC [10..=30] (94%):"));
         assert!(compact.contains("INTERNAL_STOP_CODON:"));
         assert!(!compact.contains("INTERNAL_STOP_CODON ("));
         assert!(!compact.contains("hessa_dg_app"));
 
         args.output_opts.verbose = true;
         let verbose = format_audit_construct_text(&args, None, &report);
-        assert!(verbose.contains("TM_IN_CYTOSOLIC (94%):"));
+        assert!(verbose.contains("TM_IN_CYTOSOLIC [10..=30] (94%):"));
         assert!(verbose.contains("Evidence:"));
         assert!(
             verbose.contains("hessa_dg_app (+3.12 log-odds): Hessa apparent membrane insertion dG")
         );
         assert!(verbose.contains("prior (-0.37 log-odds): Baseline TM prior"));
 
-        // Verify JSON wire omission on deterministic issues and full fields on probabilistic issues
+        // Verify JSON wire omission on deterministic findings and full fields on probabilistic findings
         let json_val = serde_json::to_value(&report).expect("serialize report");
-        let issues_arr = json_val["issues"].as_array().expect("issues array");
-        assert!(issues_arr[0].get("posterior_probability").is_none());
-        assert!(issues_arr[0].get("evidence_terms").is_none());
-        let prob = issues_arr[1]["posterior_probability"]
+        let conflicts_arr = json_val["conflicts"].as_array().expect("conflicts array");
+        assert!(conflicts_arr[0].get("posterior_probability").is_none());
+        assert!(conflicts_arr[0].get("evidence_terms").is_none());
+        let prob = conflicts_arr[1]["posterior_probability"]
             .as_f64()
             .expect("posterior_probability float");
         assert!((prob - 0.94).abs() < 1e-6, "prob={prob}");
         assert_eq!(
-            issues_arr[1]["evidence_terms"]
+            conflicts_arr[1]["evidence_terms"]
                 .as_array()
                 .expect("evidence_terms")
                 .len(),
@@ -1431,13 +1473,11 @@ mod tests {
         chain.unmodeled_3d_spans = vec![ConstructSpan1::from_raw_1based(1, 18).expect("span")];
         chain.nglyc_sequon_spans = vec![ConstructSpan1::from_raw_1based(42, 44).expect("span")];
         let report = ConstructAuditReportDto {
-            status: ConstructPreFlightStatus::Warning,
-            warning_count: 1,
-            issues: vec![AuditIssueDto::for_chain(
+            conflict_count: 1,
+            conflicts: vec![AuditConflictDto::for_chain(
                 1,
-                AuditIssueSeverity::Warning,
-                None,
-                AuditIssueCode::DisulfideInCytosolic,
+                Vec::new(),
+                AuditConflictCode::DisulfideInCytosolic,
                 "3D disulfide detected under cytosolic intent.".to_owned(),
             )],
             chains: vec![chain],
@@ -1445,7 +1485,7 @@ mod tests {
         };
 
         let text = format_audit_construct_text(&args, None, &report);
-        assert!(text.contains("Pre-Flight Issues (1):"));
+        assert!(text.contains("Conflicts (1):"));
         assert!(text.contains("DISULFIDE_IN_CYTOSOLIC"));
         assert!(text.contains("Unmodeled / Low-Confidence 3D Spans: 1..=18"));
         assert!(text.contains("N-Glycosylation Sequons (N-X-S/T): 42..=44"));
@@ -1493,7 +1533,7 @@ mod tests {
             None,
             "Q9WAVE4".to_owned(),
             100,
-            ConstructPreFlightStatus::Warning,
+            pvault_audit::EvidenceCoverageDto::default(),
         );
         ch.cluster_id = Some(3);
         ch.neff = Some(32.0);
@@ -1501,7 +1541,6 @@ mod tests {
         ch.max_hydro_19 = Some(0.0);
         ch.gravy = Some(-0.2);
         ch.aliphatic_index = Some(80.0);
-        ch.net_charge_ph74 = Some(-3.0);
         ch.cleavage_profile = Some(evaluate_cleavage_and_mature_profile(
             empty_poly,
             ConstructCompartmentIntent::Cytosolic,
@@ -1529,22 +1568,18 @@ mod tests {
         let chain = make_wave5a_test_chain();
 
         let report = ConstructAuditReportDto {
-            status: ConstructPreFlightStatus::Warning,
-            warning_count: 3,
-            issues: vec![
-                AuditIssueDto::for_complex(
-                    AuditIssueSeverity::Warning,
-                    AuditIssueCode::EvolutionaryFitnessDestabilizing,
+            observation_count: 3,
+            observations: vec![
+                AuditObservationDto::for_complex(
+                    AuditObservationCode::EvolutionaryFitnessDestabilizing,
                     "Severely destabilizing ΔE.".to_owned(),
                 ),
-                AuditIssueDto::for_complex(
-                    AuditIssueSeverity::Warning,
-                    AuditIssueCode::LowComplexityHomopolymer,
+                AuditObservationDto::for_complex(
+                    AuditObservationCode::LowComplexityHomopolymer,
                     "Low-complexity tract detected.".to_owned(),
                 ),
-                AuditIssueDto::for_complex(
-                    AuditIssueSeverity::Warning,
-                    AuditIssueCode::BatchHeterogeneousFamiliesWarn,
+                AuditObservationDto::for_complex(
+                    AuditObservationCode::BatchHeterogeneousFamiliesWarn,
                     "Batch contains unrelated families.".to_owned(),
                 ),
             ],
@@ -1668,20 +1703,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn wave4c_cli_batch_primary_edit_renders_wt_only_for_scored_zero_mut_rows() {
-        use pvault_core::epistasis::{
-            BatchOutlierKind, BatchVariantStatus, ConstructBatchRankEntry, MutationalEffectClass,
-        };
-
-        let mk_row = |rank: u16,
-                      label: &str,
-                      status: BatchVariantStatus,
-                      mutated_sites: u16,
-                      score: Option<f32>,
-                      primary_edit: Option<&str>| ConstructBatchRankEntry {
+    fn mk_test_batch_row(
+        rank: Option<u32>,
+        construct_idx: u16,
+        label: &str,
+        status: pvault_core::epistasis::BatchVariantStatus,
+        score_edit: (u16, Option<f32>, Option<&str>),
+    ) -> pvault_core::epistasis::ConstructBatchRankEntry {
+        let (mutated_sites, score, primary_edit) = score_edit;
+        pvault_core::epistasis::ConstructBatchRankEntry {
             rank,
-            construct_idx: rank.saturating_sub(1),
+            construct_idx,
             construct_label: label.to_owned(),
             status,
             mutated_sites,
@@ -1690,7 +1722,8 @@ mod tests {
             delta_e_epistatic: None,
             mpnn_3d_delta_e: None,
             ultraconserved_violations: 0,
-            effect_class: score.map(|_| MutationalEffectClass::NearlyNeutral),
+            effect_class: score
+                .map(|_| pvault_core::epistasis::MutationalEffectClass::NearlyNeutral),
             unscored_positions: Vec::new(),
             primary_edit: primary_edit.map(str::to_owned),
             site: None,
@@ -1698,42 +1731,49 @@ mod tests {
             breaks_3d_disulfide: false,
             mpnn_3d_status: None,
             unmodeled_3d_sites: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn wave4c_cli_batch_primary_edit_renders_wt_only_for_scored_zero_mut_rows() {
+        use pvault_core::epistasis::{BatchOutlierKind, BatchVariantStatus};
 
         let report = ConstructAuditReportDto {
             batch_leaderboard: Some(vec![
-                mk_row(
-                    1,
+                mk_test_batch_row(
+                    Some(1),
+                    0,
                     "BEN",
                     BatchVariantStatus::Scored,
-                    1,
-                    Some(2.05),
-                    Some("M180T (+2.05)"),
+                    (1, Some(2.05), Some("M180T (+2.05)")),
                 ),
-                mk_row(2, "WT_ROW", BatchVariantStatus::Scored, 0, Some(0.0), None),
-                mk_row(
-                    3,
+                mk_test_batch_row(
+                    Some(2),
+                    1,
+                    "WT_ROW",
+                    BatchVariantStatus::Scored,
+                    (0, Some(0.0), None),
+                ),
+                mk_test_batch_row(
+                    None,
+                    2,
                     "DNA_OUTLIER",
                     BatchVariantStatus::Outlier(BatchOutlierKind::NucleotideLike),
-                    0,
-                    None,
-                    None,
+                    (0, None, None),
                 ),
-                mk_row(
-                    4,
+                mk_test_batch_row(
+                    None,
+                    3,
                     "BAD_INPUT",
                     BatchVariantStatus::Outlier(BatchOutlierKind::InvalidSequenceInput),
-                    0,
-                    None,
-                    None,
+                    (0, None, None),
                 ),
-                mk_row(
-                    5,
+                mk_test_batch_row(
+                    None,
+                    4,
                     "UNSCORED_FLANK",
                     BatchVariantStatus::UnscoredOutsideCoverage,
-                    1,
-                    None,
-                    None,
+                    (1, None, None),
                 ),
             ]),
             ..ConstructAuditReportDto::default()
@@ -1746,20 +1786,23 @@ mod tests {
                 .find(|l| l.contains(lbl))
                 .unwrap_or_else(|| panic!("missing line for {lbl} in:\n{out}"))
         };
-        assert!(line_for("BEN").contains("primary_edit=M180T (+2.05)"));
-        assert!(line_for("WT_ROW").contains("primary_edit=WT"));
         assert!(
-            line_for("DNA_OUTLIER").contains("primary_edit=-")
-                && !line_for("DNA_OUTLIER").contains("primary_edit=WT"),
-            "NucleotideLike outlier must render primary_edit=-, got: {}",
-            line_for("DNA_OUTLIER")
+            line_for("BEN").contains("#1")
+                && line_for("BEN").contains("primary_edit=M180T (+2.05)")
         );
         assert!(
-            line_for("BAD_INPUT").contains("primary_edit=-")
-                && !line_for("BAD_INPUT").contains("primary_edit=WT"),
-            "InvalidSequenceInput outlier must render primary_edit=-, got: {}",
-            line_for("BAD_INPUT")
+            line_for("WT_ROW").contains("#2") && line_for("WT_ROW").contains("primary_edit=WT")
         );
-        assert!(line_for("UNSCORED_FLANK").contains("primary_edit=-"));
+        for lbl in ["DNA_OUTLIER", "BAD_INPUT", "UNSCORED_FLANK"] {
+            let line = line_for(lbl);
+            assert!(
+                line.trim_start().starts_with("- "),
+                "{lbl} must render '-' rank: {line}"
+            );
+            assert!(
+                line.contains("primary_edit=-") && !line.contains("primary_edit=WT"),
+                "{lbl} must render primary_edit=-, got: {line}"
+            );
+        }
     }
 }

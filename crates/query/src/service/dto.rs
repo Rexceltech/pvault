@@ -14,10 +14,10 @@ pub use pvault_3d::{
 };
 pub use pvault_core::biophysics::{
     BiophysicsSummaryDto, BufferZoneVerdict, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-    HostNDegronOutcomeDto, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LinkerClass,
-    MapExcisionOutcome, NDegronAuditDto, NDegronPathway, NDegronStabilityTier,
-    TerminalBoundaryCapAuditDto, classify_buffer_zone_ph74, evaluate_n_degron_audit,
+    ConstructDiagnosticCategory, HostNDegronOutcomeDto, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, LinkerClass, MapExcisionOutcome, NDegronAuditDto, NDegronPathway,
+    NDegronStabilityTier, TerminalBoundaryCapAuditDto, classify_buffer_zone_ph74,
+    evaluate_n_degron_audit,
 };
 use pvault_core::types::{
     CentroidCol, CentroidCol1, CentroidColSpan1, ConstructSpan1, DatasetProvenance, Member,
