@@ -16,9 +16,15 @@
 )]
 
 use pvault_core::biophysics::pvvep::{
-    AlignedPvvepBuf, PvvepApcMiCsr, PvvepModalityRegime, PvvepPhyloMsaInput, PvvepProteinInput,
-    PvvepScratch, PvvepStruct3dInput, PvvepStructureModality, PvvepWeightsView, infer_pvvep,
-    score_multi_mutant_delta_e, score_single_mutant_delta_e, validate_pvvep_bytes,
+    AlignedPvvepBuf, Pvvep02EvoCladeExtra, Pvvep02FusionConfig, Pvvep02FusionMode,
+    Pvvep02PartnerInput, Pvvep02Scratch, Pvvep02Struct3dExtra, Pvvep02TowerOutput,
+    Pvvep02WeightsView, PvvepAnyWeightsProof, PvvepApcMiCsr, PvvepModalityRegime,
+    PvvepPhyloMsaInput, PvvepProteinInput, PvvepScratch, PvvepStruct3dInput,
+    PvvepStructureModality, PvvepWeightsView, compute_pvvep02_tower_rms_scale, f32_to_f16_bits,
+    fuse_pvvep02_towers, infer_pvvep, run_pvvep02_evo_forward, run_pvvep02_struct3d_forward,
+    score_multi_mutant_delta_e, score_pvvep02_multi_mutant, score_pvvep02_single_mutant,
+    score_pvvep02_tower_single_delta_e, score_single_mutant_delta_e, validate_pvvep_any_bytes,
+    validate_pvvep_bytes, validate_pvvep02_bytes,
 };
 use std::path::Path;
 use std::time::Instant;
@@ -384,4 +390,482 @@ fn pvvep01_real_model_three_regime_golden_parity_and_l256_bench() {
     }
 
     run_l256_latency_bench(&view);
+}
+
+fn run_pvvep02_l256_latency_bench(view: &Pvvep02WeightsView<'_>) {
+    let l = 256usize;
+    let mut coords = vec![0.0_f32; l * 12];
+    for i in 0..l {
+        let t = i as f32 * 0.55;
+        let base = i * 12;
+        coords[base] = t.cos() * 2.3;
+        coords[base + 1] = t.sin() * 2.3;
+        coords[base + 2] = i as f32 * 1.5;
+        coords[base + 3] = t.cos() * 2.3 + 1.45;
+        coords[base + 4] = t.sin() * 2.3;
+        coords[base + 5] = i as f32 * 1.5 + 0.1;
+        coords[base + 6] = t.cos() * 2.3 + 2.1;
+        coords[base + 7] = t.sin() * 2.3 + 1.2;
+        coords[base + 8] = i as f32 * 1.5 + 0.7;
+        coords[base + 9] = t.cos() * 2.3 + 2.1;
+        coords[base + 10] = t.sin() * 2.3 + 2.4;
+        coords[base + 11] = i as f32 * 1.5 + 0.7;
+    }
+    let coord_mask = vec![true; l];
+    let dssp_3di_u8 = vec![(1u8) | (5u8 << 2); l];
+    let hse = vec![0.5_f32; l * 2];
+    let plddt = vec![88.0_f32; l];
+    let mut shell0 = vec![0u8; l * 20];
+    for i in 0..l {
+        shell0[i * 20 + (i % 20)] = 255;
+    }
+    let scalars = vec![0.4_f32; l * 4];
+    let has_msa_col = vec![true; l];
+    let wt_aa: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).unwrap_or(0)).collect();
+
+    let input = PvvepProteinInput {
+        seq_len: l,
+        crop_start: 0,
+        orig_len: l,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &coord_mask,
+            dssp_3di_u8: Some(&dssp_3di_u8),
+            hse_up_down: Some(&hse),
+            plddt: Some(&plddt),
+            modality: PvvepStructureModality::AlphaFold,
+            resolution_hundredths: 0,
+        }),
+        phylo_msa: Some(PvvepPhyloMsaInput {
+            shell_profiles_u8: [Some(&shell0), None, None],
+            shell_log1p_neff: [4.2, 0.0, 0.0],
+            tier_neff: 64.0,
+            tier_scalars: Some(&scalars),
+            has_msa_col: &has_msa_col,
+            apc_mi: None,
+        }),
+        regime_override: None,
+    };
+
+    let mut scratch = Pvvep02Scratch::new();
+    // Warmup
+    let _ = run_pvvep02_struct3d_forward(view, &input, None, &mut scratch).expect("s3d warmup");
+    let _ = run_pvvep02_evo_forward(view, &input, None, &mut scratch).expect("evo warmup");
+
+    let iters = 3usize;
+    let t_s3d = Instant::now();
+    for _ in 0..iters {
+        let out = run_pvvep02_struct3d_forward(view, &input, None, &mut scratch).expect("s3d");
+        let _ = score_pvvep02_tower_single_delta_e(&out, &wt_aa);
+    }
+    let s3d_ms = t_s3d.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    let t_evo = Instant::now();
+    for _ in 0..iters {
+        let out = run_pvvep02_evo_forward(view, &input, None, &mut scratch).expect("evo");
+        let _ = score_pvvep02_tower_single_delta_e(&out, &wt_aa);
+    }
+    let evo_ms = t_evo.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    println!(
+        "BENCH PVVEP02 L=256 (s3d_k={}, evo_k={}): Struct3d={s3d_ms:.2} ms, Evo={evo_ms:.2} ms, Dual={:.2} ms",
+        view.config().num_members_3d(),
+        view.config().num_members_evo(),
+        s3d_ms + evo_ms
+    );
+}
+
+fn compare_tower_j_ij_by_nbr(
+    label: &str,
+    out: &Pvvep02TowerOutput,
+    ref_nbr: &[i32],
+    ref_mask: &[bool],
+    ref_rev: &[i16],
+    ref_j: &[f32],
+) -> (f32, usize) {
+    let seq_len = out.seq_len;
+    let k = out.k_neighbors;
+    let mut dj = 0.0_f32;
+    let mut slot_swaps = 0usize;
+    for i in 0..seq_len {
+        let row_base = i * k;
+        for s in 0..k {
+            let g_e = row_base + s;
+            let r_m = out.graph.edge_mask[g_e];
+            assert_eq!(r_m, ref_mask[g_e], "{label}: edge_mask mismatch at ({i}, {s})");
+            if !r_m {
+                continue;
+            }
+            let r_nbr = out.graph.nbr_idx[g_e].cast_signed();
+            let ref_s = if ref_nbr[g_e] == r_nbr {
+                s
+            } else {
+                (0..k)
+                    .find(|&t| ref_mask[row_base + t] && ref_nbr[row_base + t] == r_nbr)
+                    .unwrap_or_else(|| {
+                        panic!("{label}: neighbor {r_nbr} at ({i},{s}) not found in ref row")
+                    })
+            };
+            if ref_s != s {
+                slot_swaps += 1;
+            }
+            let r_recip = out.graph.rev_edge_slot[g_e] >= 0;
+            let ref_recip = ref_rev[row_base + ref_s] >= 0;
+            assert_eq!(r_recip, ref_recip, "{label}: recip mismatch at ({i}, {s})");
+            let ref_e = row_base + ref_s;
+            dj = dj.max(max_abs_diff_f32(
+                &out.j_ij[g_e * 400..(g_e + 1) * 400],
+                &ref_j[ref_e * 400..(ref_e + 1) * 400],
+            ));
+        }
+    }
+    (dj, slot_swaps)
+}
+
+#[test]
+#[ignore = "Requires PVAULT_PVVEP02_MODEL and PVAULT_PVVEP02_PARITY_DIR env vars"]
+fn pvvep02_real_model_golden_parity_and_l256_bench() {
+    let model_path =
+        std::env::var("PVAULT_PVVEP02_MODEL").expect("set PVAULT_PVVEP02_MODEL env var");
+    let parity_dir_str =
+        std::env::var("PVAULT_PVVEP02_PARITY_DIR").expect("set PVAULT_PVVEP02_PARITY_DIR env var");
+    let parity_dir = Path::new(&parity_dir_str);
+
+    let raw_bytes = std::fs::read(&model_path).expect("read PVVEP02 model file");
+    let aligned = AlignedPvvepBuf::from_slice(&raw_bytes);
+
+    let t_val = Instant::now();
+    let proof = validate_pvvep02_bytes(aligned.as_bytes()).expect("PVVEP02 validates");
+    let val_ms = t_val.elapsed().as_secs_f64() * 1000.0;
+    assert!(matches!(
+        validate_pvvep_any_bytes(aligned.as_bytes()).expect("any validates PVVEP02"),
+        PvvepAnyWeightsProof::V2(_)
+    ));
+
+    let t_view = Instant::now();
+    let view = Pvvep02WeightsView::from_validated_bytes(aligned.as_bytes(), proof)
+        .expect("O(1) PVVEP02 view succeeds");
+    let view_us = t_view.elapsed().as_secs_f64() * 1_000_000.0;
+    println!(
+        "VALIDATED PVVEP02 {}: {} B (s3d_k={}, evo_k={}, flags={:#x}) in {val_ms:.2} ms; O(1) view in {view_us:.2} µs",
+        model_path,
+        raw_bytes.len(),
+        view.num_members_3d(),
+        view.num_members_evo(),
+        view.config().flags,
+    );
+
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(parity_dir.join("manifest.json")).expect("read manifest.json"),
+    )
+    .expect("parse manifest.json");
+    let cases = manifest["cases"].as_array().expect("manifest.cases");
+    let mut scratch = Pvvep02Scratch::new();
+    let tol = 1.0e-4_f32;
+
+    for case in cases {
+        let case_name = case["case_dir"].as_str().expect("case_dir");
+        let cdir = parity_dir.join(case_name);
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cdir.join("meta.json")).expect("read meta.json"),
+        )
+        .expect("parse meta.json");
+
+        let seq_len = meta["seq_len"].as_u64().expect("seq_len") as usize;
+        let partner_len = meta["partner_len"].as_u64().expect("partner_len") as usize;
+        let modality = PvvepStructureModality::from_u8(meta["modality"].as_u64().expect("mod") as u8)
+            .expect("valid modality");
+        let resolution_hundredths = meta["resolution_hundredths"].as_u64().expect("res") as u16;
+        let tier_neff = meta["tier_neff"].as_f64().expect("tier_neff") as f32;
+        let shell_log1p_arr = meta["shell_log1p_neff"].as_array().expect("shell_log1p");
+        let shell_log1p_neff = [
+            shell_log1p_arr[0].as_f64().expect("s0") as f32,
+            shell_log1p_arr[1].as_f64().expect("s1") as f32,
+            shell_log1p_arr[2].as_f64().expect("s2") as f32,
+        ];
+
+        let aa_u8 = std::fs::read(cdir.join("aa_u8.bin")).expect("aa_u8");
+        let coords = read_bin_f32(&cdir.join("coord_n_ca_c_o.bin"));
+        let cmask: Vec<bool> = std::fs::read(cdir.join("coord_mask_u8.bin"))
+            .expect("cmask")
+            .into_iter()
+            .map(|b| b != 0)
+            .collect();
+        let dssp_3di = std::fs::read(cdir.join("dssp_3di_u8.bin")).expect("dssp_3di");
+        let hse = read_bin_f32(&cdir.join("hse_up_down_f32.bin"));
+        let coord_qual = read_bin_f32(&cdir.join("coord_qual_f32.bin"));
+        let cofactor_mask = read_bin_u16(&cdir.join("cofactor_class_mask_u16.bin"));
+        let cofactor_geom_f16: Vec<u16> = read_bin_f32(&cdir.join("cofactor_geom_f32.bin"))
+            .into_iter()
+            .map(f32_to_f16_bits)
+            .collect();
+        let closure_3d_f16: Vec<u16> = read_bin_f32(&cdir.join("closure_3d_f32.bin"))
+            .into_iter()
+            .map(f32_to_f16_bits)
+            .collect();
+        let indel_ss_class = std::fs::read(cdir.join("indel_ss_class_u8.bin")).expect("indel_ss");
+        let partner_coords = if partner_len > 0 {
+            read_bin_f32(&cdir.join("partner_coord_n_ca_c_o.bin"))
+        } else {
+            Vec::new()
+        };
+        let partner_meta = if partner_len > 0 {
+            read_bin_u32(&cdir.join("partner_meta_u32.bin"))
+        } else {
+            Vec::new()
+        };
+        let partner_cmask_u8 = vec![1u8; partner_len];
+
+        let shell0 = cdir
+            .join("shell_0_u8.bin")
+            .exists()
+            .then(|| std::fs::read(cdir.join("shell_0_u8.bin")).expect("shell0"));
+        let shell1 = cdir
+            .join("shell_1_u8.bin")
+            .exists()
+            .then(|| std::fs::read(cdir.join("shell_1_u8.bin")).expect("shell1"));
+        let shell2 = cdir
+            .join("shell_2_u8.bin")
+            .exists()
+            .then(|| std::fs::read(cdir.join("shell_2_u8.bin")).expect("shell2"));
+        let tier_scalars = read_bin_f32(&cdir.join("tier_scalars_f32.bin"));
+        let has_msa_col: Vec<bool> = std::fs::read(cdir.join("has_msa_col_u8.bin"))
+            .expect("has_msa_col")
+            .into_iter()
+            .map(|b| b != 0)
+            .collect();
+        let clade_jump = std::fs::read(cdir.join("evo_clade_jump_u8.bin")).expect("clade_jump");
+        let clade_depth = std::fs::read(cdir.join("evo_clade_depth_u8.bin")).expect("clade_depth");
+        let apc_row_offsets = read_bin_u32(&cdir.join("apc_row_offsets_u32.bin"));
+        let apc_edge_dst = read_bin_u16(&cdir.join("apc_edge_dst_u16.bin"));
+        let apc_edge_val = read_bin_f32(&cdir.join("apc_edge_val_f32.bin"));
+
+        let input = PvvepProteinInput {
+            seq_len,
+            crop_start: 0,
+            orig_len: seq_len,
+            struct_3d: Some(PvvepStruct3dInput {
+                coord_n_ca_c_o: &coords,
+                coord_mask: &cmask,
+                dssp_3di_u8: Some(&dssp_3di),
+                hse_up_down: Some(&hse),
+                plddt: Some(&coord_qual),
+                modality,
+                resolution_hundredths,
+            }),
+            phylo_msa: Some(PvvepPhyloMsaInput {
+                shell_profiles_u8: [shell0.as_deref(), shell1.as_deref(), shell2.as_deref()],
+                shell_log1p_neff,
+                tier_neff,
+                tier_scalars: Some(&tier_scalars),
+                has_msa_col: &has_msa_col,
+                apc_mi: Some(PvvepApcMiCsr {
+                    row_offsets: &apc_row_offsets,
+                    base_offset: 0,
+                    edge_dst: &apc_edge_dst,
+                    edge_val: &apc_edge_val,
+                    is_window_local: false,
+                }),
+            }),
+            regime_override: None,
+        };
+        let s3d_extra = Pvvep02Struct3dExtra {
+            cofactor_class_mask_u16: Some(&cofactor_mask),
+            cofactor_geom_f16: Some(&cofactor_geom_f16),
+            closure_3d_f16: Some(&closure_3d_f16),
+            indel_ss_class_u8: Some(&indel_ss_class),
+            partners: (partner_len > 0).then_some(Pvvep02PartnerInput {
+                coords_n_ca_c_o_f32: &partner_coords,
+                coord_mask_u8: &partner_cmask_u8,
+                partner_meta_u32: &partner_meta,
+            }),
+        };
+        let evo_extra = Pvvep02EvoCladeExtra {
+            evo_clade_jump_u8: Some(&clade_jump),
+            evo_clade_depth_u8: Some(&clade_depth),
+        };
+
+        // 1. Struct3dTowerV2 exact parity
+        let s3d_out = run_pvvep02_struct3d_forward(&view, &input, Some(&s3d_extra), &mut scratch)
+            .expect("s3d forward");
+        let s3d_de = score_pvvep02_tower_single_delta_e(&s3d_out, &aa_u8);
+        let s3d_sigma = compute_pvvep02_tower_rms_scale(
+            &s3d_out,
+            &aa_u8,
+            view.config().fusion.rms_eps,
+            view.config().fusion.rms_min_scale,
+        );
+
+        let ref_s3d_h = read_bin_f32(&cdir.join("s3d_h_i_f32.bin"));
+        let ref_s3d_j = read_bin_f32(&cdir.join("s3d_J_ij_f32.bin"));
+        let ref_s3d_hmm = read_bin_f32(&cdir.join("s3d_indel_hmm_f32.bin"));
+        let ref_s3d_ins = read_bin_f32(&cdir.join("s3d_ins_aa_f32.bin"));
+        let ref_s3d_de = read_bin_f32(&cdir.join("s3d_single_de_f32.bin"));
+        let ref_s3d_nbr_all = read_bin_i32(&cdir.join("s3d_nbr_idx_i32.bin"));
+        let ref_s3d_em_all: Vec<bool> = std::fs::read(cdir.join("s3d_edge_mask_u8.bin"))
+            .expect("s3d_em")
+            .into_iter()
+            .map(|b| b != 0)
+            .collect();
+        let ref_s3d_rev_all = read_bin_i16(&cdir.join("s3d_rev_edge_slot_i16.bin"));
+        let k_q = s3d_out.k_neighbors;
+        let k_tot = view.config().struct3d.expect("s3d cfg").total_k_neighbors();
+        let mut ref_s3d_nbr_q = Vec::with_capacity(seq_len * k_q);
+        let mut ref_s3d_em_q = Vec::with_capacity(seq_len * k_q);
+        let mut ref_s3d_rev_q = Vec::with_capacity(seq_len * k_q);
+        for i in 0..seq_len {
+            ref_s3d_nbr_q.extend_from_slice(&ref_s3d_nbr_all[i * k_tot..i * k_tot + k_q]);
+            ref_s3d_em_q.extend_from_slice(&ref_s3d_em_all[i * k_tot..i * k_tot + k_q]);
+            ref_s3d_rev_q.extend_from_slice(&ref_s3d_rev_all[i * k_tot..i * k_tot + k_q]);
+        }
+        let rust_s3d_h: Vec<f32> = s3d_out.h_i.iter().flat_map(|r| r.iter().copied()).collect();
+        let rust_s3d_hmm: Vec<f32> = s3d_out
+            .indel_hmm_logits
+            .iter()
+            .flat_map(|r| r.iter().copied())
+            .collect();
+        let rust_s3d_ins: Vec<f32> = s3d_out
+            .ins_aa_logits
+            .iter()
+            .flat_map(|r| r.iter().copied())
+            .collect();
+        let rust_s3d_de: Vec<f32> = s3d_de.iter().flat_map(|r| r.iter().copied()).collect();
+
+        let dh3 = max_abs_diff_f32(&rust_s3d_h, &ref_s3d_h);
+        let (dj3, swaps3) = compare_tower_j_ij_by_nbr(
+            &format!("{case_name}:s3d"),
+            &s3d_out,
+            &ref_s3d_nbr_q,
+            &ref_s3d_em_q,
+            &ref_s3d_rev_q,
+            &ref_s3d_j,
+        );
+        let dhmm3 = max_abs_diff_f32(&rust_s3d_hmm, &ref_s3d_hmm);
+        let dins3 = max_abs_diff_f32(&rust_s3d_ins, &ref_s3d_ins);
+        let dde3 = max_abs_diff_f32(&rust_s3d_de, &ref_s3d_de);
+        let dsig3 = (s3d_sigma - meta["sigma_3d_pt"].as_f64().expect("sig3") as f32).abs();
+
+        // 2. EvoTowerV2 exact parity
+        let evo_out = run_pvvep02_evo_forward(&view, &input, Some(&evo_extra), &mut scratch)
+            .expect("evo forward");
+        let evo_de = score_pvvep02_tower_single_delta_e(&evo_out, &aa_u8);
+        let evo_sigma = compute_pvvep02_tower_rms_scale(
+            &evo_out,
+            &aa_u8,
+            view.config().fusion.rms_eps,
+            view.config().fusion.rms_min_scale,
+        );
+
+        let ref_evo_h = read_bin_f32(&cdir.join("evo_h_i_f32.bin"));
+        let ref_evo_j = read_bin_f32(&cdir.join("evo_J_ij_f32.bin"));
+        let ref_evo_hmm = read_bin_f32(&cdir.join("evo_indel_hmm_f32.bin"));
+        let ref_evo_ins = read_bin_f32(&cdir.join("evo_ins_aa_f32.bin"));
+        let ref_evo_de = read_bin_f32(&cdir.join("evo_single_de_f32.bin"));
+        let ref_evo_nbr = read_bin_i32(&cdir.join("evo_nbr_idx_i32.bin"));
+        let ref_evo_em: Vec<bool> = std::fs::read(cdir.join("evo_edge_mask_u8.bin"))
+            .expect("evo_em")
+            .into_iter()
+            .map(|b| b != 0)
+            .collect();
+        let ref_evo_rev = read_bin_i16(&cdir.join("evo_rev_edge_slot_i16.bin"));
+
+        let rust_evo_h: Vec<f32> = evo_out.h_i.iter().flat_map(|r| r.iter().copied()).collect();
+        let rust_evo_hmm: Vec<f32> = evo_out
+            .indel_hmm_logits
+            .iter()
+            .flat_map(|r| r.iter().copied())
+            .collect();
+        let rust_evo_ins: Vec<f32> = evo_out
+            .ins_aa_logits
+            .iter()
+            .flat_map(|r| r.iter().copied())
+            .collect();
+        let rust_evo_de: Vec<f32> = evo_de.iter().flat_map(|r| r.iter().copied()).collect();
+
+        let dhe = max_abs_diff_f32(&rust_evo_h, &ref_evo_h);
+        let (dje, swapse) = compare_tower_j_ij_by_nbr(
+            &format!("{case_name}:evo"),
+            &evo_out,
+            &ref_evo_nbr,
+            &ref_evo_em,
+            &ref_evo_rev,
+            &ref_evo_j,
+        );
+        let dhmme = max_abs_diff_f32(&rust_evo_hmm, &ref_evo_hmm);
+        let dinse = max_abs_diff_f32(&rust_evo_ins, &ref_evo_ins);
+        let ddee = max_abs_diff_f32(&rust_evo_de, &ref_evo_de);
+        let dsige = (evo_sigma - meta["sigma_evo_pt"].as_f64().expect("sige") as f32).abs();
+
+        // 3. PerResidueConvex + Global Late Fusion & Double Mutants exact parity
+        let fused_convex = fuse_pvvep02_towers(
+            Some(s3d_out.clone()),
+            Some(evo_out.clone()),
+            &aa_u8,
+            &input,
+            view.config().fusion,
+        )
+        .expect("convex fusion");
+        let ref_alpha = read_bin_f32(&cdir.join("fusion_alpha_3d_f32.bin"));
+        let ref_beta = read_bin_f32(&cdir.join("fusion_beta_evo_f32.bin"));
+        let dalpha = max_abs_diff_f32(&fused_convex.alpha_3d, &ref_alpha);
+        let dbeta = max_abs_diff_f32(&fused_convex.beta_evo, &ref_beta);
+        let convex_de = score_pvvep02_single_mutant(&fused_convex, &aa_u8);
+        let rust_convex_de: Vec<f32> = convex_de.iter().flat_map(|r| r.iter().copied()).collect();
+        let ref_convex_de = read_bin_f32(&cdir.join("fused_convex_single_de_f32.bin"));
+        let dconv = max_abs_diff_f32(&rust_convex_de, &ref_convex_de);
+
+        let global_cfg = Pvvep02FusionConfig {
+            fusion_mode: Pvvep02FusionMode::Global,
+            ..view.config().fusion
+        };
+        let fused_global =
+            fuse_pvvep02_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, global_cfg)
+                .expect("global fusion");
+        let global_de = score_pvvep02_single_mutant(&fused_global, &aa_u8);
+        let rust_global_de: Vec<f32> = global_de.iter().flat_map(|r| r.iter().copied()).collect();
+        let ref_global_de = read_bin_f32(&cdir.join("fused_global_single_de_f32.bin"));
+        let dglob = max_abs_diff_f32(&rust_global_de, &ref_global_de);
+
+        let mut dm2_glob = 0.0_f64;
+        for dm in meta["double_mutants"].as_array().expect("double_mutants") {
+            let muts: Vec<(usize, u8)> = dm["mutations"]
+                .as_array()
+                .expect("muts")
+                .iter()
+                .map(|pair| {
+                    (
+                        pair[0].as_u64().expect("p") as usize,
+                        pair[1].as_u64().expect("a") as u8,
+                    )
+                })
+                .collect();
+            let got_g = score_pvvep02_multi_mutant(&fused_global, &aa_u8, &global_de, &muts);
+            let ref_g = dm["fused_global_delta_e"].as_f64().expect("ref_g");
+            dm2_glob = dm2_glob.max((got_g - ref_g).abs());
+        }
+
+        println!(
+            "PARITY PVVEP02 {case_name}: S3D(swaps={swaps3} Δh={dh3:.3e} ΔJ={dj3:.3e} Δhmm={dhmm3:.3e} Δins={dins3:.3e} ΔdE1={dde3:.3e} Δσ={dsig3:.3e}) | EVO(swaps={swapse} Δh={dhe:.3e} ΔJ={dje:.3e} Δhmm={dhmme:.3e} Δins={dinse:.3e} ΔdE1={ddee:.3e} Δσ={dsige:.3e}) | FUSE(Δα={dalpha:.3e} Δβ={dbeta:.3e} Δconv={dconv:.3e} Δglob={dglob:.3e} Δm2_glob={dm2_glob:.3e})"
+        );
+
+        assert!(dh3 < tol, "{case_name}: s3d h_i {dh3}");
+        assert!(dj3 < tol, "{case_name}: s3d J_ij {dj3}");
+        assert!(dhmm3 < tol, "{case_name}: s3d indel_hmm {dhmm3}");
+        assert!(dins3 < tol, "{case_name}: s3d ins_aa {dins3}");
+        assert!(dde3 < tol, "{case_name}: s3d single_de {dde3}");
+        assert!(dsig3 < tol, "{case_name}: s3d sigma {dsig3}");
+        assert!(dhe < tol, "{case_name}: evo h_i {dhe}");
+        assert!(dje < tol, "{case_name}: evo J_ij {dje}");
+        assert!(dhmme < tol, "{case_name}: evo indel_hmm {dhmme}");
+        assert!(dinse < tol, "{case_name}: evo ins_aa {dinse}");
+        assert!(ddee < tol, "{case_name}: evo single_de {ddee}");
+        assert!(dsige < tol, "{case_name}: evo sigma {dsige}");
+        assert!(dalpha < tol, "{case_name}: alpha {dalpha}");
+        assert!(dbeta < tol, "{case_name}: beta {dbeta}");
+        assert!(dconv < tol, "{case_name}: convex single_de {dconv}");
+        assert!(dglob < tol, "{case_name}: global single_de {dglob}");
+        assert!(dm2_glob < f64::from(tol), "{case_name}: global double_mutant {dm2_glob}");
+    }
+
+    run_pvvep02_l256_latency_bench(&view);
 }

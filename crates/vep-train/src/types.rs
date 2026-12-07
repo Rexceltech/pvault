@@ -2,7 +2,6 @@
 //! Simplex Quantization Helpers (`INV-VEP-PVVSHD01-LAYOUT-1`, `INV-VEP-PRIVILEGED-MASK-1`).
 
 use bytemuck::{Pod, Zeroable};
-use pvault_core::types::{CofactorClass, CofactorCode, RawLigandChemistryDesc};
 use serde::{Deserialize, Serialize};
 
 /// 8-byte `PVVSHD01` binary shard magic.
@@ -385,101 +384,9 @@ pub mod residue_aux_bits {
     pub const HAS_MSA_COL: u16 = 1 << 10;
 }
 
-/// Typed 10-bit AA-agnostic `PV3DCOF2` pocket bitmask packed into `cofactor_class_mask_u16`
-/// (`bits 0..=9`; explicitly excludes `LIGAND_FLAG_COORD_VALENCE_VERIFIED` and never reads
-/// wild-type sidechain residue identity).
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CofactorPocketBits(pub u16);
-
-impl CofactorPocketBits {
-    pub const NONE: Self = Self(0);
-    pub const PROSTHETIC_METAL_OR_REDOX: u16 = 1 << 0;
-    pub const CATALYTIC_METAL: u16 = 1 << 1;
-    pub const PORPHYRIN_HEME: u16 = 1 << 2;
-    pub const FE_S_CLUSTER: u16 = 1 << 3;
-    pub const FOLDING_ESSENTIAL_LIGAND: u16 = 1 << 4;
-    pub const REVERSIBLE_SUBSTRATE: u16 = 1 << 5;
-    pub const SMALL_MOLECULE_LIGAND: u16 = 1 << 6;
-    pub const COVALENT_LINK: u16 = 1 << 7;
-    pub const INTERCHAIN_BRIDGE: u16 = 1 << 8;
-    pub const HAS_BACKBONE_DONOR: u16 = 1 << 9;
-    /// Mask of all 10 valid wire bits (`0x03FF`).
-    pub const KNOWN_MASK: u16 = 0x03FF;
-
-    /// Strictly AA-identity-free admission gate for `PVVSHD02` encoder pocket features.
-    ///
-    /// Admits an entry iff `!code.is_non_biological_hetatm()` AND (if
-    /// `code.is_non_porphyrin_metal_or_cluster()`, `chemistry.donor_atom_count >= 2 && !chemistry.is_interchain_bridge()`).
-    /// Explicitly never reads `is_coord_valence_verified()`, `cys_donors`, or `his_asp_glu_donors`.
-    #[inline]
-    #[must_use]
-    pub fn is_vetted_aa_agnostic_entry(
-        code: CofactorCode,
-        chemistry: RawLigandChemistryDesc,
-    ) -> bool {
-        if code.is_non_biological_hetatm() {
-            return false;
-        }
-        if code.is_non_porphyrin_metal_or_cluster() {
-            return chemistry.donor_atom_count >= 2 && !chemistry.is_interchain_bridge();
-        }
-        true
-    }
-
-    /// Encodes a vetted `PV3DCOF2` entry into its 10-bit AA-agnostic pocket bitmask (`bits 0..=9`).
-    #[inline]
-    #[must_use]
-    pub fn from_vetted_entry(code: CofactorCode, chemistry: RawLigandChemistryDesc) -> Self {
-        let mut bits = 0u16;
-        match code.classify_cofactor() {
-            Some(CofactorClass::ProstheticMetalOrRedox) => {
-                bits |= Self::PROSTHETIC_METAL_OR_REDOX;
-            }
-            Some(CofactorClass::FoldingEssentialLigand) => {
-                bits |= Self::FOLDING_ESSENTIAL_LIGAND;
-            }
-            Some(CofactorClass::ReversibleCatalyticSubstrate) => {
-                bits |= Self::REVERSIBLE_SUBSTRATE;
-            }
-            Some(CofactorClass::SmallMoleculeLigandOrInhibitor) | None => {
-                bits |= Self::SMALL_MOLECULE_LIGAND;
-            }
-        }
-        if code.is_structural_transition_metal() {
-            bits |= Self::PROSTHETIC_METAL_OR_REDOX;
-        }
-        if code.is_catalytic_alkaline_earth_cation() {
-            bits |= Self::CATALYTIC_METAL;
-        }
-        if code.is_porphyrin_heme() {
-            bits |= Self::PORPHYRIN_HEME;
-        }
-        if code.is_polynuclear_fe_s_cluster() {
-            bits |= Self::FE_S_CLUSTER;
-        }
-        if chemistry.is_covalent_link() {
-            bits |= Self::COVALENT_LINK;
-        }
-        if chemistry.is_interchain_bridge() {
-            bits |= Self::INTERCHAIN_BRIDGE;
-        }
-        if chemistry.has_backbone_donor() {
-            bits |= Self::HAS_BACKBONE_DONOR;
-        }
-        Self(bits & Self::KNOWN_MASK)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn bits(self) -> u16 {
-        self.0
-    }
-}
-
 pub use pvault_core::biophysics::pvvep::{
-    f16_bits_is_finite, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
-    unpack_dssp_3di_u8,
+    CofactorPocketBits, f16_bits_is_finite, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8,
+    quantize_simplex_20_u8, unpack_dssp_3di_u8,
 };
 
 /// Superkingdom breadth bitmask packed into `RawVepRecord::kingdom_breadth_mask`.
@@ -917,8 +824,8 @@ mod tests {
     #[test]
     fn cofactor_pocket_bits_is_aa_agnostic_and_excludes_coord_valence_verified() {
         use pvault_core::types::{
-            LIGAND_FLAG_COORD_VALENCE_VERIFIED, LIGAND_FLAG_COVALENT_LINK,
-            LIGAND_FLAG_HAS_BACKBONE_DONOR, LIGAND_FLAG_INTERCHAIN_BRIDGE,
+            CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED, LIGAND_FLAG_COVALENT_LINK,
+            LIGAND_FLAG_HAS_BACKBONE_DONOR, LIGAND_FLAG_INTERCHAIN_BRIDGE, RawLigandChemistryDesc,
         };
         let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
         // Interchain crystal-packing metal with LIGAND_FLAG_COORD_VALENCE_VERIFIED set MUST still

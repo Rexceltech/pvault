@@ -11,13 +11,33 @@ import unittest
 
 import numpy as np
 
-from vep_train.constants import ModalityRegime, PVVEP_ALIGN
+from vep_train.constants import (
+    ModalityRegime,
+    PVVEP02_ALIGN,
+    PVVEP02_FLAG_EVO_USE_CLADE_SKIP,
+    PVVEP02_FLAG_EVO_USE_PSSM_SKIP,
+    PVVEP02_FLAG_HAS_EVO,
+    PVVEP02_FLAG_HAS_STRUCT3D,
+    PVVEP02_FUSION_GLOBAL,
+    PVVEP02_FUSION_PER_RESIDUE_CONVEX,
+    PVVEP02_HEADER_BYTES,
+    PVVEP02_MAGIC,
+    PVVEP02_VERSION,
+    PVVEP_ALIGN,
+    crc32c,
+)
 from vep_train.dataset import PvvshdCorpus
 from vep_train.export_pvvep import (
+    MmapPvvep02Model,
     MmapPvvepModel,
+    Pvvep02Header,
+    _PVVEP02_HEADER_STRUCT,
     blis_linear_numpy,
+    export_pvvep02_binary,
     export_pvvep_binary,
     numpy_infer_pvvep,
+    numpy_infer_pvvep02_evo,
+    numpy_infer_pvvep02_struct3d,
     pack_linear_blis_packed_weights,
 )
 from vep_train.features import DualGraphConfig, build_compact_sample_numpy
@@ -164,6 +184,382 @@ class TestPvvep01ExportAndParityTorch(unittest.TestCase):
             bad_pay.write_bytes(raw2)
             with self.assertRaises(ValueError):
                 MmapPvvepModel(bad_pay)
+
+
+class TestPvvep02HeaderLayoutNoTorch(unittest.TestCase):
+    def test_pvvep02_header_512b_exact_offsets_and_zero_torch_import(self) -> None:
+        """Verifies exact 512-byte natural #[repr(C, align(64))] header layout and zero top-level torch import."""
+        import struct
+        import subprocess
+        import sys
+
+        self.assertEqual(PVVEP02_HEADER_BYTES, 512)
+        self.assertEqual(_PVVEP02_HEADER_STRUCT.size, 512)
+        # Verify exact Rust #[repr(C, align(64))] field offsets
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQI"), 68)  # header_crc32c at [68..72)
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQII"), 72)  # payload_sha256 at [72..104)
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s"), 104)  # Struct3dTowerV2 block [104..184)
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f"), 184)  # EvoTowerV2 block [184..252)
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f"), 252)  # Fusion block [252..280)
+        self.assertEqual(struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f"), 280)  # reserved [280..512)
+
+        # Subprocess import check ensuring `vep_train.export_pvvep` does NOT import torch at top level
+        scripts_dir = str(Path(__file__).resolve().parents[2])
+        code = (
+            "import sys; "
+            f"sys.path.insert(0, {scripts_dir!r}); "
+            "import vep_train.export_pvvep as ep; "
+            "assert 'torch' not in sys.modules, 'torch imported at top level!'; "
+            "assert hasattr(ep, 'MmapPvvep02Model') and hasattr(ep, 'numpy_infer_pvvep02_struct3d')"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, msg=f"Zero-torch import failed: {res.stderr}")
+
+
+@unittest.skipUnless(_HAS_TORCH, "PyTorch not installed")
+class TestPvvep02ExportAndParityTorch(unittest.TestCase):
+    def _save_mock_s3d_checkpoint(
+        self,
+        path: Path,
+        *,
+        seed: int,
+        hidden_dim: int = 32,
+        num_layers: int = 2,
+        k_neighbors: int = 16,
+        partner_k_neighbors: int = 4,
+        wrap_orig_mod: bool = False,
+    ) -> dict:
+        from vep_train.model_v2 import STRUCT3D_V2_MODEL_ARCH, Struct3dTowerV2, Struct3dTowerV2Config
+
+        torch.manual_seed(seed)
+        cfg = Struct3dTowerV2Config.for_hidden_dim(
+            hidden_dim,
+            num_layers=num_layers,
+            k_neighbors=k_neighbors,
+            partner_k_neighbors=partner_k_neighbors,
+        )
+        model = Struct3dTowerV2(cfg)
+        sd = {
+            (f"_orig_mod.{k}" if wrap_orig_mod else k): v.detach().cpu().clone()
+            for k, v in model.state_dict().items()
+        }
+        ema_sd = {k: (v * 0.95 + 0.015) for k, v in sd.items()}
+        torch.save(
+            {
+                "model_arch": STRUCT3D_V2_MODEL_ARCH,
+                "tower_kind": "struct3d",
+                "epoch": 4,
+                "global_step": 120,
+                "weights_source": "ema",
+                "model_config": cfg.to_dict(),
+                "model_state_dict": sd,
+                "ema_state_dict": ema_sd,
+            },
+            path,
+        )
+        return cfg.to_dict()
+
+    def _save_mock_evo_checkpoint(
+        self,
+        path: Path,
+        *,
+        seed: int,
+        hidden_dim: int = 32,
+        num_layers: int = 2,
+        k_neighbors: int = 16,
+        use_pssm_skip: bool = True,
+        use_clade_skip: bool = True,
+        wrap_orig_mod: bool = False,
+    ) -> dict:
+        from vep_train.model_v2 import EVO_V2_MODEL_ARCH, EvoTowerV2, EvoTowerV2Config
+
+        torch.manual_seed(seed)
+        cfg = EvoTowerV2Config.for_hidden_dim(
+            hidden_dim,
+            num_layers=num_layers,
+            k_neighbors=k_neighbors,
+            use_pssm_skip=use_pssm_skip,
+            use_clade_skip=use_clade_skip,
+        )
+        model = EvoTowerV2(cfg)
+        # Non-zero shell logits and skip gate biases so both skips contribute measurably
+        if model.pssm_shell_logits is not None:
+            with torch.no_grad():
+                model.pssm_shell_logits.copy_(torch.tensor([0.3, -0.2, 0.5], dtype=torch.float32))
+        if model.clade_gate_fc2 is not None:
+            with torch.no_grad():
+                model.clade_gate_fc2.bias.copy_(torch.tensor([0.25, -0.35], dtype=torch.float32))
+        sd = {
+            (f"_orig_mod.{k}" if wrap_orig_mod else k): v.detach().cpu().clone()
+            for k, v in model.state_dict().items()
+        }
+        ema_sd = {k: (v * 0.96 - 0.01) for k, v in sd.items()}
+        torch.save(
+            {
+                "model_arch": EVO_V2_MODEL_ARCH,
+                "tower_kind": "evo",
+                "epoch": 5,
+                "global_step": 150,
+                "weights_source": "ema",
+                "model_config": cfg.to_dict(),
+                "model_state_dict": sd,
+                "ema_state_dict": ema_sd,
+            },
+            path,
+        )
+        return cfg.to_dict()
+
+    def test_paired_k1_k2_single_tower_and_corruption_rejection(self) -> None:
+        """Tests PVVEP02 paired K=1, K=2, 3D-only, Evo-only (+/- skips), partner chains, and corruption checks."""
+        import struct
+
+        from vep_train.export_pvvep import (
+            _build_synthetic_pvvep02_evo_sample,
+            _build_synthetic_pvvep02_struct3d_sample,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s3d_1 = root / "s3d_1.pt"
+            s3d_2 = root / "s3d_2.pt"
+            evo_1 = root / "evo_1.pt"
+            evo_2 = root / "evo_2.pt"
+            evo_noskip = root / "evo_noskip.pt"
+
+            s3d_cfg = self._save_mock_s3d_checkpoint(s3d_1, seed=11, wrap_orig_mod=True)
+            self._save_mock_s3d_checkpoint(s3d_2, seed=22, wrap_orig_mod=False)
+            evo_cfg = self._save_mock_evo_checkpoint(
+                evo_1, seed=33, use_pssm_skip=True, use_clade_skip=True, wrap_orig_mod=True
+            )
+            self._save_mock_evo_checkpoint(
+                evo_2, seed=44, use_pssm_skip=True, use_clade_skip=True, wrap_orig_mod=False
+            )
+            evo_noskip_cfg = self._save_mock_evo_checkpoint(
+                evo_noskip, seed=55, use_pssm_skip=False, use_clade_skip=False, wrap_orig_mod=False
+            )
+
+            s3d_sample = _build_synthetic_pvvep02_struct3d_sample(s3d_cfg)
+            self.assertGreater(s3d_sample.partner_len, 0)
+            evo_sample = _build_synthetic_pvvep02_evo_sample(evo_cfg)
+
+            # 1. Paired K=1 export with both Evo skips enabled + partner nodes + per_residue_convex
+            out_p1 = root / "paired_k1.pvvep"
+            meta_p1_path = root / "paired_k1_meta.json"
+            meta_p1 = export_pvvep02_binary(
+                struct3d_checkpoints=[s3d_1],
+                evo_checkpoints=[evo_1],
+                out_path=out_p1,
+                fusion_mode="per_residue_convex",
+                fusion_weight=2.0,
+                neff_ramp_k=8.0,
+                verify_struct3d_samples=[s3d_sample],
+                verify_evo_samples=[evo_sample],
+                out_meta_json=meta_p1_path,
+                parity_tol=1.0e-4,
+            )
+            self.assertEqual(meta_p1["magic"], "PVVEP02")
+            self.assertEqual(meta_p1["version"], PVVEP02_VERSION)
+            self.assertEqual(
+                meta_p1["flags"],
+                PVVEP02_FLAG_HAS_STRUCT3D
+                | PVVEP02_FLAG_HAS_EVO
+                | PVVEP02_FLAG_EVO_USE_PSSM_SKIP
+                | PVVEP02_FLAG_EVO_USE_CLADE_SKIP,
+            )
+            self.assertEqual(meta_p1["struct3d"]["num_members"], 1)
+            self.assertEqual(meta_p1["struct3d"]["aux_heads_exported"], 0)
+            self.assertEqual(meta_p1["evo"]["num_members"], 1)
+            self.assertEqual(meta_p1["fusion"]["fusion_mode"], PVVEP02_FUSION_PER_RESIDUE_CONVEX)
+            self.assertAlmostEqual(meta_p1["fusion"]["fusion_weight"], 2.0, places=6)
+            self.assertAlmostEqual(meta_p1["fusion"]["neff_ramp_k"], 8.0, places=6)
+            self.assertTrue(meta_p1["parity"]["passed"])
+            self.assertLess(meta_p1["parity"]["overall_max_abs_diff"], 1.0e-4)
+            self.assertTrue(meta_p1_path.is_file())
+
+            with MmapPvvep02Model(out_p1) as mm:
+                self.assertEqual(mm.header.s3d_payload_offset, PVVEP02_HEADER_BYTES)
+                self.assertEqual(
+                    mm.header.evo_payload_offset, PVVEP02_HEADER_BYTES + mm.header.s3d_member_stride_bytes
+                )
+                self.assertEqual(len(mm.struct3d_members), 1)
+                self.assertEqual(len(mm.evo_members), 1)
+                for member in mm.struct3d_members + mm.evo_members:
+                    for tname, off in member.tensor_offsets.items():
+                        self.assertFalse(tname.startswith("aux_"))
+                        self.assertEqual(off % PVVEP02_ALIGN, 0)
+                        self.assertFalse(member.tensors[tname].flags.owndata)
+                self.assertIn("pssm_shell_logits", mm.evo_members[0].tensors)
+                self.assertIn("clade_gate_fc1.weight", mm.evo_members[0].tensors)
+
+                h3, j3, ind3, ins3 = numpy_infer_pvvep02_struct3d(mm, s3d_sample)
+                self.assertEqual(h3.shape, (s3d_sample.query_len, 20))
+                self.assertEqual(j3.shape, (s3d_sample.query_len, 16, 20, 20))
+                self.assertEqual(ind3.shape, (s3d_sample.query_len, 4))
+                self.assertEqual(ins3.shape, (s3d_sample.query_len, 20))
+                self.assertLess(float(np.max(np.abs(h3.sum(axis=-1)))), 1.0e-5)
+
+                he, je, inde, inse = numpy_infer_pvvep02_evo(mm, evo_sample)
+                self.assertEqual(he.shape, (evo_sample.seq_len, 20))
+                self.assertEqual(je.shape, (evo_sample.seq_len, 16, 20, 20))
+                self.assertEqual(inde.shape, (evo_sample.seq_len, 4))
+                self.assertEqual(inse.shape, (evo_sample.seq_len, 20))
+                self.assertLess(float(np.max(np.abs(he.sum(axis=-1)))), 1.0e-5)
+
+            # Confirm use_raw_weights=True selects raw weights distinct from EMA
+            out_raw = root / "paired_k1_raw.pvvep"
+            export_pvvep02_binary(
+                struct3d_checkpoints=[s3d_1],
+                evo_checkpoints=[evo_1],
+                out_path=out_raw,
+                use_raw_weights=True,
+                verify_struct3d_samples=[s3d_sample],
+                verify_evo_samples=[evo_sample],
+                parity_tol=1.0e-4,
+            )
+            with MmapPvvep02Model(out_raw) as mm_raw:
+                h3_raw, _, _, _ = numpy_infer_pvvep02_struct3d(mm_raw, s3d_sample)
+                self.assertGreater(float(np.max(np.abs(h3_raw - h3))), 1.0e-3)
+
+            # 2. Paired K=2 export with global fusion
+            out_p2 = root / "paired_k2.pvvep"
+            meta_p2 = export_pvvep02_binary(
+                struct3d_checkpoints=[s3d_1, s3d_2],
+                evo_checkpoints=[evo_1, evo_2],
+                out_path=out_p2,
+                fusion_mode="global",
+                fusion_weight=1.5,
+                verify_struct3d_samples=[s3d_sample],
+                verify_evo_samples=[evo_sample],
+                parity_tol=1.0e-4,
+            )
+            self.assertEqual(meta_p2["struct3d"]["num_members"], 2)
+            self.assertEqual(meta_p2["evo"]["num_members"], 2)
+            self.assertEqual(meta_p2["fusion"]["fusion_mode"], PVVEP02_FUSION_GLOBAL)
+            self.assertLess(meta_p2["parity"]["overall_max_abs_diff"], 1.0e-4)
+
+            # 3. 3D-only export
+            out_3d = root / "only_3d.pvvep"
+            meta_3d = export_pvvep02_binary(
+                struct3d_checkpoints=[s3d_1],
+                evo_checkpoints=None,
+                out_path=out_3d,
+                parity_tol=1.0e-4,
+            )
+            self.assertEqual(meta_3d["flags"], PVVEP02_FLAG_HAS_STRUCT3D)
+            self.assertEqual(meta_3d["evo_payload_offset"], 0)
+            self.assertEqual(meta_3d["evo_member_stride_bytes"], 0)
+            self.assertLess(meta_3d["parity"]["overall_max_abs_diff"], 1.0e-4)
+            with MmapPvvep02Model(out_3d) as mm_3d:
+                self.assertEqual(len(mm_3d.evo_members), 0)
+                with self.assertRaises(ValueError):
+                    numpy_infer_pvvep02_evo(mm_3d, evo_sample)
+
+            # 4. Evo-only exports (both skips ON and skips OFF)
+            out_evo_on = root / "only_evo_on.pvvep"
+            meta_evo_on = export_pvvep02_binary(
+                struct3d_checkpoints=None,
+                evo_checkpoints=[evo_1],
+                out_path=out_evo_on,
+                parity_tol=1.0e-4,
+            )
+            self.assertEqual(
+                meta_evo_on["flags"],
+                PVVEP02_FLAG_HAS_EVO | PVVEP02_FLAG_EVO_USE_PSSM_SKIP | PVVEP02_FLAG_EVO_USE_CLADE_SKIP,
+            )
+            self.assertEqual(meta_evo_on["s3d_payload_offset"], 0)
+            self.assertEqual(meta_evo_on["s3d_member_stride_bytes"], 0)
+            self.assertEqual(meta_evo_on["evo_payload_offset"], PVVEP02_HEADER_BYTES)
+            self.assertLess(meta_evo_on["parity"]["overall_max_abs_diff"], 1.0e-4)
+            with MmapPvvep02Model(out_evo_on) as mm_evo:
+                self.assertEqual(len(mm_evo.struct3d_members), 0)
+                with self.assertRaises(ValueError):
+                    numpy_infer_pvvep02_struct3d(mm_evo, s3d_sample)
+
+            out_evo_off = root / "only_evo_off.pvvep"
+            meta_evo_off = export_pvvep02_binary(
+                struct3d_checkpoints=None,
+                evo_checkpoints=[evo_noskip],
+                out_path=out_evo_off,
+                verify_evo_samples=[_build_synthetic_pvvep02_evo_sample(evo_noskip_cfg)],
+                parity_tol=1.0e-4,
+            )
+            self.assertEqual(meta_evo_off["flags"], PVVEP02_FLAG_HAS_EVO)
+            self.assertLess(meta_evo_off["parity"]["overall_max_abs_diff"], 1.0e-4)
+            with MmapPvvep02Model(out_evo_off) as mm_off:
+                self.assertNotIn("pssm_shell_logits", mm_off.evo_members[0].tensors)
+                self.assertNotIn("clade_gate_fc1.weight", mm_off.evo_members[0].tensors)
+
+            # 5. Architecture mismatch fails closed
+            with self.assertRaises(ValueError):
+                export_pvvep02_binary(struct3d_checkpoints=[evo_1], out_path=root / "bad_arch.pvvep")
+
+            # 6. Fail-closed corruption rejection: header CRC, payload CRC, SHA-256, reserved bytes, tail pad, bad flag
+            orig_bytes = out_p1.read_bytes()
+
+            # 6a. Header bit flip -> header CRC mismatch
+            b_hdr = bytearray(orig_bytes)
+            b_hdr[120] ^= 0x01
+            p_bad = root / "bad_hdr.pvvep"
+            p_bad.write_bytes(b_hdr)
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # 6b. Payload bit flip -> payload CRC mismatch
+            b_pay = bytearray(orig_bytes)
+            b_pay[-17] ^= 0xFF
+            p_bad.write_bytes(b_pay)
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # 6c. Payload modified with recomputed CRCs but stale SHA-256 -> SHA-256 mismatch
+            b_sha = bytearray(orig_bytes)
+            b_sha[-17] ^= 0x01
+            new_pay_crc = crc32c(memoryview(b_sha)[PVVEP02_HEADER_BYTES:])
+            struct.pack_into("<I", b_sha, 64, new_pay_crc)
+            new_hdr_crc = crc32c(memoryview(b_sha)[72:PVVEP02_HEADER_BYTES], init=crc32c(memoryview(b_sha)[0:68]))
+            struct.pack_into("<I", b_sha, 68, new_hdr_crc)
+            p_bad.write_bytes(b_sha)
+            with self.assertRaises(ValueError) as ctx:
+                MmapPvvep02Model(p_bad)
+            self.assertIn("SHA-256", str(ctx.exception))
+
+            # 6d. Non-zero reserved byte with valid header CRC -> reserved rejection
+            b_res = bytearray(orig_bytes)
+            b_res[350] = 0x01
+            new_hdr_crc = crc32c(memoryview(b_res)[72:PVVEP02_HEADER_BYTES], init=crc32c(memoryview(b_res)[0:68]))
+            struct.pack_into("<I", b_res, 68, new_hdr_crc)
+            p_bad.write_bytes(b_res)
+            with self.assertRaises(ValueError) as ctx:
+                MmapPvvep02Model(p_bad)
+            self.assertIn("reserved", str(ctx.exception))
+
+            # 6e. Unknown flag bit (bit 4) with valid header CRC -> flag rejection
+            b_flg = bytearray(orig_bytes)
+            old_flags = struct.unpack_from("<I", b_flg, 12)[0]
+            struct.pack_into("<I", b_flg, 12, old_flags | (1 << 4))
+            new_hdr_crc = crc32c(memoryview(b_flg)[72:PVVEP02_HEADER_BYTES], init=crc32c(memoryview(b_flg)[0:68]))
+            struct.pack_into("<I", b_flg, 68, new_hdr_crc)
+            p_bad.write_bytes(b_flg)
+            with self.assertRaises(ValueError):
+                MmapPvvep02Model(p_bad)
+
+            # 6f. Non-zero 64B tail padding byte (pssm_shell_logits is 3 floats = 12B, bytes [12..64) are padding)
+            import hashlib
+
+            with MmapPvvep02Model(out_p1) as mm_check:
+                pssm_off = mm_check.evo_members[0].tensor_offsets["pssm_shell_logits"]
+            b_pad = bytearray(orig_bytes)
+            b_pad[pssm_off + 20] = 0xAA  # inside 64B tail padding of 12B tensor
+            pay_view = memoryview(b_pad)[PVVEP02_HEADER_BYTES:]
+            struct.pack_into("<I", b_pad, 64, crc32c(pay_view))
+            b_pad[72:104] = hashlib.sha256(pay_view).digest()
+            struct.pack_into(
+                "<I", b_pad, 68, crc32c(memoryview(b_pad)[72:PVVEP02_HEADER_BYTES], init=crc32c(memoryview(b_pad)[0:68]))
+            )
+            p_bad.write_bytes(b_pad)
+            with self.assertRaises(ValueError) as ctx:
+                MmapPvvep02Model(p_bad)
+            self.assertIn("tail padding", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -876,6 +876,7 @@ fn default_score_dms_args(
         allow_no_mpnn: false,
         vep_model: None,
         msa_only: false,
+        struct_3d_only: false,
         vep_indel_mode: None,
         score_column: "pvault_score".to_owned(),
         limit: None,
@@ -1311,7 +1312,10 @@ fn score_dms_vep_model_end_to_end_tracks() {
         resolve_score_dms_full_preflight_with_env(&v_msa_only, None, None, None, None)
             .expect("vault --msa-only succeeds without touching nonexistent .p3d");
     assert!(pre_msa_only.effective_p3d.is_none());
-    assert!(pre_msa_only.force_msa_only);
+    assert_eq!(
+        pre_msa_only.vep_modality,
+        pvault_query::dms_scoring::VepModalityPolicy::ForceMsaOnly
+    );
     cmd_score_dms(&v_msa_only, None, None).expect("vault --msa-only cmd_score_dms succeeds");
 
     // 2. Orphan 3D-only (`--p3d-vault` with no `.pvault`) works cleanly in vault mode under `--vep-model`.
@@ -1379,4 +1383,339 @@ fn score_dms_vep_model_end_to_end_tracks() {
         let s: f64 = cols[1].parse().expect("finite f64");
         assert!(s.is_finite());
     }
+}
+
+fn write_synthetic_v2_model(
+    path: &std::path::Path,
+    num_3d: usize,
+    num_evo: usize,
+    seed: u64,
+) {
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep02Spec, build_synthetic_pvvep02_buf};
+    let buf = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        num_members_3d: num_3d,
+        num_members_evo: num_evo,
+        hidden_dim: 32,
+        s3d_num_layers: usize::from(num_3d > 0),
+        evo_num_layers: usize::from(num_evo > 0),
+        k_neighbors: 16,
+        partner_k_neighbors: 4,
+        evo_use_pssm_skip: num_evo > 0,
+        evo_use_clade_skip: num_evo > 0,
+        seed,
+        ..SyntheticPvvep02Spec::default()
+    });
+    std::fs::write(path, buf.as_bytes()).expect("write synthetic pvvep02");
+}
+
+fn parse_two_col_scores_csv(csv_path: &std::path::Path) -> Vec<f64> {
+    let text = std::fs::read_to_string(csv_path).expect("read scores csv");
+    text.lines()
+        .skip(1)
+        .map(|line| {
+            let cols: Vec<&str> = line.split(',').collect();
+            assert_eq!(cols.len(), 2, "expected 2 columns, got: {line}");
+            let s: f64 = cols[1].parse().expect("finite score");
+            assert!(s.is_finite(), "non-finite score in: {line}");
+            s
+        })
+        .collect()
+}
+
+#[test]
+fn score_dms_vep_v2_3d_only_flag_preflight() {
+    use super::score_dms::resolve_score_dms_full_preflight_with_env;
+    use pvault_query::dms_scoring::VepModalityPolicy;
+
+    let f = setup_score_dms_test_fixture();
+    let dual_path = f.tmp.path().join("v2_dual.pvvep");
+    write_synthetic_v2_model(&dual_path, 1, 1, 42);
+
+    // 1. `--3d-only` without `--vep-model` fails closed.
+    let mut legacy_3d = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    legacy_3d.p3d_override = Some(f.p3d_path.clone());
+    legacy_3d.struct_3d_only = true;
+    let err = resolve_score_dms_full_preflight_with_env(&legacy_3d, None, None, None, None)
+        .err()
+        .expect("--3d-only without --vep-model must fail closed")
+        .to_string();
+    assert!(err.contains("--3d-only") && err.contains("--vep-model"));
+
+    // 2. `--msa-only` + `--3d-only` mutually exclusive.
+    let mut both = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    both.vault = Some(f.vault_path.clone());
+    both.p3d_override = Some(f.p3d_path.clone());
+    both.vep_model = Some(dual_path.clone());
+    both.msa_only = true;
+    both.struct_3d_only = true;
+    let err_both = resolve_score_dms_full_preflight_with_env(&both, None, None, None, None)
+        .err()
+        .expect("--msa-only + --3d-only must fail closed")
+        .to_string();
+    assert!(err_both.contains("mutually exclusive"));
+
+    // 3. `--3d-only` requires 3D source (`--pdb-dir` in Standalone, `--p3d-vault` in Vault).
+    let mut sa_3d = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    sa_3d.msa_dir = Some(f.msa_dir.clone());
+    sa_3d.vep_model = Some(dual_path.clone());
+    sa_3d.struct_3d_only = true;
+    assert!(
+        resolve_score_dms_full_preflight_with_env(&sa_3d, None, None, None, None)
+            .err()
+            .expect("standalone --3d-only without --pdb-dir must fail closed")
+            .to_string()
+            .contains("--pdb-dir")
+    );
+
+    let mut v_no_p3d = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    v_no_p3d.vault = Some(f.vault_path.clone());
+    v_no_p3d.vep_model = Some(dual_path);
+    v_no_p3d.struct_3d_only = true;
+    assert!(
+        resolve_score_dms_full_preflight_with_env(&v_no_p3d, None, None, None, None)
+            .err()
+            .expect("vault --3d-only without --p3d-vault must fail closed")
+            .to_string()
+            .contains("--p3d-vault")
+    );
+
+    // 4. Dual-tower PVVEP02 with `--3d-only` clears `effective_msa_dir` and exposes V2 capabilities.
+    sa_3d.pdb_dir = Some(f.pdb_dir);
+    let pre_3d = resolve_score_dms_full_preflight_with_env(&sa_3d, None, None, None, None)
+        .expect("standalone --3d-only with --pdb-dir succeeds");
+    assert_eq!(pre_3d.vep_modality, VepModalityPolicy::Force3dOnly);
+    assert!(pre_3d.effective_msa_dir.is_none());
+    let model = pre_3d.vep_model.expect("v2 model");
+    assert!(model.is_v2() && model.has_struct3d() && model.has_evo());
+}
+
+#[test]
+fn score_dms_vep_v2_single_tower_preflight() {
+    use super::score_dms::resolve_score_dms_full_preflight_with_env;
+
+    let f = setup_score_dms_test_fixture();
+    let s3d_only_path = f.tmp.path().join("v2_s3d_only.pvvep");
+    write_synthetic_v2_model(&s3d_only_path, 1, 0, 101);
+    let evo_only_path = f.tmp.path().join("v2_evo_only.pvvep");
+    write_synthetic_v2_model(&evo_only_path, 0, 1, 202);
+
+    // Struct3d-only PVVEP02 rejects `--msa-only` and accepts `--3d-only`.
+    let mut s3d_args = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    s3d_args.vault = Some(f.vault_path.clone());
+    s3d_args.p3d_override = Some(f.p3d_path.clone());
+    s3d_args.vep_model = Some(s3d_only_path);
+    s3d_args.msa_only = true;
+    assert!(
+        resolve_score_dms_full_preflight_with_env(&s3d_args, None, None, None, None)
+            .err()
+            .expect("--msa-only with Struct3d-only PVVEP02 must fail closed")
+            .to_string()
+            .contains("EvoTower")
+    );
+    s3d_args.msa_only = false;
+    s3d_args.struct_3d_only = true;
+    let pre_s3d = resolve_score_dms_full_preflight_with_env(&s3d_args, None, None, None, None)
+        .expect("--3d-only with Struct3d-only PVVEP02 succeeds");
+    let m_s3d = pre_s3d.vep_model.expect("s3d model");
+    assert!(m_s3d.is_v2() && m_s3d.has_struct3d() && !m_s3d.has_evo());
+
+    // Evo-only PVVEP02 rejects `--3d-only` and accepts `--msa-only`.
+    let mut evo_args = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv,
+        f.assays_dir,
+        f.out_dir,
+    );
+    evo_args.vault = Some(f.vault_path);
+    evo_args.p3d_override = Some(f.p3d_path);
+    evo_args.vep_model = Some(evo_only_path);
+    evo_args.struct_3d_only = true;
+    assert!(
+        resolve_score_dms_full_preflight_with_env(&evo_args, None, None, None, None)
+            .err()
+            .expect("--3d-only with Evo-only PVVEP02 must fail closed")
+            .to_string()
+            .contains("Struct3dTower")
+    );
+    evo_args.struct_3d_only = false;
+    evo_args.msa_only = true;
+    let pre_evo = resolve_score_dms_full_preflight_with_env(&evo_args, None, None, None, None)
+        .expect("--msa-only with Evo-only PVVEP02 succeeds");
+    let m_evo = pre_evo.vep_model.expect("evo model");
+    assert!(m_evo.is_v2() && !m_evo.has_struct3d() && m_evo.has_evo());
+}
+
+#[test]
+fn score_dms_vep_v2_end_to_end_subs() {
+    use super::score_dms::cmd_score_dms;
+
+    let f = setup_score_dms_test_fixture();
+    std::fs::write(
+        f.assays_dir.join("CLI_SUB.csv"),
+        "mutant,DMS_score\nM1A,-0.5\nL24V,0.2\nM1A:L24V,-0.8\n",
+    )
+    .expect("write sub assay with multi-mutant");
+
+    let v2_path = f.tmp.path().join("synthetic_v2_dual_subs.pvvep");
+    write_synthetic_v2_model(&v2_path, 1, 1, 0xC0DE_2026);
+
+    // 1. Dual-tower Auto (`vault` + `.p3d`).
+    let mut v_auto = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_v2_auto_subs"),
+    );
+    v_auto.vault = Some(f.vault_path.clone());
+    v_auto.p3d_override = Some(f.p3d_path.clone());
+    v_auto.vep_model = Some(v2_path.clone());
+    cmd_score_dms(&v_auto, None, None).expect("v2 vault auto subs succeeds");
+    let scores_auto = parse_two_col_scores_csv(&v_auto.out_dir.join("CLI_SUB.csv"));
+    assert_eq!(scores_auto.len(), 3);
+
+    // 2. `--msa-only` suppresses `.p3d` opening (even if pointing to a missing path).
+    let mut v_msa = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_v2_msa_subs"),
+    );
+    v_msa.vault = Some(f.vault_path);
+    v_msa.p3d_override = Some(f.tmp.path().join("must_not_open_v2.p3d"));
+    v_msa.vep_model = Some(v2_path.clone());
+    v_msa.msa_only = true;
+    cmd_score_dms(&v_msa, None, None).expect("v2 vault --msa-only subs succeeds");
+    let scores_msa = parse_two_col_scores_csv(&v_msa.out_dir.join("CLI_SUB.csv"));
+    assert_eq!(scores_msa.len(), 3);
+
+    // 3. `--3d-only` suppresses `.pvault` opening (even if pointing to a missing path).
+    let mut v_3d = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv,
+        f.assays_dir,
+        f.tmp.path().join("out_v2_3d_subs"),
+    );
+    v_3d.vault = Some(f.tmp.path().join("must_not_open_v2.pvault"));
+    v_3d.p3d_override = Some(f.p3d_path);
+    v_3d.vep_model = Some(v2_path);
+    v_3d.struct_3d_only = true;
+    cmd_score_dms(&v_3d, None, None).expect("v2 vault --3d-only subs succeeds");
+    let scores_3d = parse_two_col_scores_csv(&v_3d.out_dir.join("CLI_SUB.csv"));
+    assert_eq!(scores_3d.len(), 3);
+
+    assert_ne!(scores_msa, scores_3d);
+    assert_ne!(scores_auto, scores_3d);
+}
+
+#[test]
+fn score_dms_vep_v2_end_to_end_indels() {
+    use super::score_dms::cmd_score_dms;
+
+    let f = setup_score_dms_test_fixture();
+    let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+    let v2_path = f.tmp.path().join("synthetic_v2_dual_indels.pvvep");
+    write_synthetic_v2_model(&v2_path, 1, 1, 0xC0DE_2027);
+
+    let indel_ref = f.tmp.path().join("v2_indel_ref.csv");
+    std::fs::write(
+        &indel_ref,
+        format!(
+            "DMS_id,DMS_filename,target_seq,MSA_filename,MSA_start,MSA_end\n\
+             CLI_IND,CLI_IND.csv,{wt},CLI_SUB.a2m,1,{}\n",
+            wt.len()
+        ),
+    )
+    .expect("write v2 indel ref");
+    std::fs::write(
+        f.assays_dir.join("CLI_IND.csv"),
+        "mutated_sequence,label\nMKVLWALLVTLAGACDEFGHIKL,1\nMKVLWALLVTFLAGAAACDEFGHIKL,0\nAKVLWALLVTFLAGACDEFGHIKL,1\n",
+    )
+    .expect("write v2 indel assay");
+
+    let mut ind_pure = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::ClinicalIndels,
+        indel_ref.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_v2_ind_pure"),
+    );
+    ind_pure.vault = Some(f.vault_path.clone());
+    ind_pure.p3d_override = Some(f.p3d_path.clone());
+    ind_pure.vep_model = Some(v2_path.clone());
+    ind_pure.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
+    cmd_score_dms(&ind_pure, None, None).expect("v2 indels pure-potts succeeds");
+    let scores_ind_pure = parse_two_col_scores_csv(&ind_pure.out_dir.join("CLI_IND.csv"));
+    assert_eq!(scores_ind_pure.len(), 3);
+
+    let mut ind_hyb = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::ClinicalIndels,
+        indel_ref.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_v2_ind_hyb"),
+    );
+    ind_hyb.vault = Some(f.vault_path);
+    ind_hyb.p3d_override = Some(f.p3d_path.clone());
+    ind_hyb.vep_model = Some(v2_path.clone());
+    ind_hyb.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
+    cmd_score_dms(&ind_hyb, None, None).expect("v2 indels hybrid succeeds");
+    let scores_ind_hyb = parse_two_col_scores_csv(&ind_hyb.out_dir.join("CLI_IND.csv"));
+    assert_eq!(scores_ind_hyb.len(), 3);
+
+    // Equal-length substitution (row 2) bypasses analytical penalty bit-identically;
+    // true deletion (row 0) receives the Hybrid analytical adjustment.
+    assert_eq!(scores_ind_pure[2].to_bits(), scores_ind_hyb[2].to_bits());
+    assert_ne!(scores_ind_pure[0].to_bits(), scores_ind_hyb[0].to_bits());
+
+    // Indels under `--3d-only` without touching `.pvault`.
+    let mut ind_3d = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::ClinicalIndels,
+        indel_ref,
+        f.assays_dir,
+        f.tmp.path().join("out_v2_ind_3d"),
+    );
+    ind_3d.vault = Some(f.tmp.path().join("never_open_ind.pvault"));
+    ind_3d.p3d_override = Some(f.p3d_path);
+    ind_3d.vep_model = Some(v2_path);
+    ind_3d.struct_3d_only = true;
+    cmd_score_dms(&ind_3d, None, None).expect("v2 indels --3d-only succeeds");
+    assert_eq!(
+        parse_two_col_scores_csv(&ind_3d.out_dir.join("CLI_IND.csv")).len(),
+        3
+    );
 }

@@ -67,6 +67,51 @@ PVVEP_MAX_MEMBERS: int = 5
 PVVEP_DEFAULT_LN_EPS: float = 1.0e-5
 PVVEP_ENSEMBLE_MEAN_POTTS: int = 0
 
+# ---------------------------------------------------------------------------
+# Stage 2 PVVEP02 Independent Dual-Tower Zero-Copy BLIS Binary Format Constants
+# ---------------------------------------------------------------------------
+
+PVVEP02_MAGIC: bytes = b"PVVEP02\x00"
+PVVEP02_VERSION: int = 2
+PVVEP02_ALIGN: int = 64
+PVVEP02_HEADER_BYTES: int = 512
+PVVEP02_MAX_MEMBERS: int = 5
+PVVEP02_HEADER_RESERVED_BYTES: int = 232
+
+PVVEP02_FLAG_HAS_STRUCT3D: int = 1 << 0
+PVVEP02_FLAG_HAS_EVO: int = 1 << 1
+PVVEP02_FLAG_EVO_USE_PSSM_SKIP: int = 1 << 2
+PVVEP02_FLAG_EVO_USE_CLADE_SKIP: int = 1 << 3
+PVVEP02_KNOWN_FLAGS_MASK: int = (
+    PVVEP02_FLAG_HAS_STRUCT3D
+    | PVVEP02_FLAG_HAS_EVO
+    | PVVEP02_FLAG_EVO_USE_PSSM_SKIP
+    | PVVEP02_FLAG_EVO_USE_CLADE_SKIP
+)
+
+PVVEP02_FUSION_GLOBAL: int = 0
+PVVEP02_FUSION_PER_RESIDUE_CONVEX: int = 1
+PVVEP02_ENSEMBLE_MEAN_POTTS: int = 0
+PVVEP02_WEIGHT_DTYPE_FP32_BLIS: int = 0
+
+PVVEP02_DEFAULT_FUSION_WEIGHT: float = 2.0
+PVVEP02_DEFAULT_NEFF_RAMP_K: float = 8.0
+PVVEP02_DEFAULT_RMS_EPS: float = 1.0e-6
+PVVEP02_DEFAULT_RMS_MIN_SCALE: float = 1.0e-3
+
+PVVEP02_STRUCT3D_NODE_IN_DIM: int = 76
+PVVEP02_STRUCT3D_EDGE_SCALAR_DIM: int = 3
+PVVEP02_EVO_NODE_IN_DIM: int = 119
+PVVEP02_EVO_EDGE_SCALAR_DIM: int = 4
+PVVEP02_EVO_SKIP_GATE_IN_DIM: int = 6
+PVVEP02_DEFAULT_PARTNER_K_NEIGHBORS: int = 8
+PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM: float = 22.0
+PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN: int = 16
+PVVEP02_DEFAULT_PSSM_SKIP_EPS: float = 1.0e-3
+PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE: float = 2.0
+PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN: int = 16
+PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE: float = 2.0
+
 VEP_DEFAULT_K_NEIGHBORS: int = 32
 VEP_DUAL_3D_NEIGHBORS: int = 24
 VEP_DUAL_APCMI_NEIGHBORS: int = 8
@@ -116,6 +161,26 @@ def compute_vep_edge_in_dim(
         + (2 * int(max_rel_pos) + 1)
         + VEP_EDGE_SCALAR_DIM
     )
+
+
+def compute_pvvep02_struct3d_edge_in_dim(
+    num_rbf: int = VEP_DEFAULT_NUM_RBF,
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> int:
+    """Computes exact `Struct3dTowerV2` edge feature width (`483` at `num_rbf=16, max_rel_pos=32`)."""
+    return (
+        VEP_NUM_PAIR_ATOMS * int(num_rbf)
+        + VEP_SE3_EDGE_DIM
+        + (2 * int(max_rel_pos) + 1)
+        + PVVEP02_STRUCT3D_EDGE_SCALAR_DIM
+    )
+
+
+def compute_pvvep02_evo_edge_in_dim(
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> int:
+    """Computes exact `EvoTowerV2` edge feature width (`69` at `max_rel_pos=32`)."""
+    return (2 * int(max_rel_pos) + 1) + PVVEP02_EVO_EDGE_SCALAR_DIM
 
 HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIIIQQQQ32s28sI")
 SECTION_DESC_STRUCT = struct.Struct("<QQII")

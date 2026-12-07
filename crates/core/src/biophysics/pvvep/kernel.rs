@@ -17,15 +17,15 @@ use crate::simd::blis_gemm::{
 
 /// L2-cache-resident residue tile width for edge projections and MPNN layer updates
 /// (`8 * 32 = 256` edges -> active GEMM tiles `<= 500 KiB << 1 MiB` L2).
-const EDGE_TILE_RESIDUES: usize = 8;
+pub(super) const EDGE_TILE_RESIDUES: usize = 8;
 
 /// Reciprocal undirected edge pair batch width for `head_j1` / `head_j2` (`64` pairs = `128` rows;
 /// `128 * 400 * 4 B = 204.8 KiB` `j_raw_batch`, completely eliminating `[L, K, 400]` materialization).
-const RECIP_PAIR_BATCH: usize = 64;
+pub(super) const RECIP_PAIR_BATCH: usize = 64;
 
 /// Sequence length threshold above which [`PvvepScratch::release_oversized`] shrinks large
 /// thread-local working slabs to cap steady-state multi-thread Rayon RSS.
-const OVERSIZED_SCRATCH_SEQ_LEN: usize = 512;
+pub(super) const OVERSIZED_SCRATCH_SEQ_LEN: usize = 512;
 
 /// Complete single-protein `PVVEP01` Potts & native indel parameters (`f32`).
 #[derive(Clone, Debug)]
@@ -220,7 +220,7 @@ fn validate_protein_input(input: &PvvepProteinInput<'_>) -> Result<(), PvvepErro
 }
 
 #[inline]
-fn add_row_in_place_8(dst: &mut [f32], src: &[f32]) {
+pub(super) fn add_row_in_place_8(dst: &mut [f32], src: &[f32]) {
     let (dc, dr) = dst.as_chunks_mut::<8>();
     let (sc, sr) = src.as_chunks::<8>();
     let n8 = dc.len().min(sc.len());
@@ -235,7 +235,7 @@ fn add_row_in_place_8(dst: &mut [f32], src: &[f32]) {
 }
 
 #[inline]
-fn add_two_rows_in_place_8(dst: &mut [f32], a: &[f32], b: &[f32]) {
+pub(super) fn add_two_rows_in_place_8(dst: &mut [f32], a: &[f32], b: &[f32]) {
     let (dc, dr) = dst.as_chunks_mut::<8>();
     let (ac, ar) = a.as_chunks::<8>();
     let (bc, br) = b.as_chunks::<8>();
@@ -251,7 +251,7 @@ fn add_two_rows_in_place_8(dst: &mut [f32], a: &[f32], b: &[f32]) {
 }
 
 #[inline]
-fn fma_gate_val_accum_8(dst: &mut [f32], gate: &[f32], val: &[f32]) {
+pub(super) fn fma_gate_val_accum_8(dst: &mut [f32], gate: &[f32], val: &[f32]) {
     let (dc, dr) = dst.as_chunks_mut::<8>();
     let (gc, gr) = gate.as_chunks::<8>();
     let (vc, vr) = val.as_chunks::<8>();
@@ -656,7 +656,11 @@ fn run_mpnn_layer(
 
 /// Symmetrizes `0.5 * (A + B^T)` and double-centers both 20-AA axes in-place into `sym` (`[20][20]`).
 #[inline]
-fn symmetrize_and_double_center_20x20(a_raw: &[f32], b_raw: &[f32], sym: &mut [[f32; 20]; 20]) {
+pub(super) fn symmetrize_and_double_center_20x20(
+    a_raw: &[f32],
+    b_raw: &[f32],
+    sym: &mut [[f32; 20]; 20],
+) {
     let inv_20 = 1.0_f32 / 20.0_f32;
     let mut col_sum = [0.0_f32; 20];
     for a in 0..20 {
@@ -944,7 +948,7 @@ fn forward_single_member(
     );
 }
 
-fn collect_canonical_reciprocal_pairs(
+pub(super) fn collect_canonical_reciprocal_pairs(
     graph: &DualGraphTensors,
     out: &mut Vec<(u32, u16, u32, u16)>,
 ) {

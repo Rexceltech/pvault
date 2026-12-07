@@ -21,8 +21,9 @@ use pvault_core::types::{
 };
 use pvault_query::dms_scoring::vep_features::{
     BitmaskMiScratch, Shell0AnchorPolicy, TierPhyloShellSink, TierPhyloSummaryInput,
-    append_bitmask_apc_mi_csr, build_centroid_to_anchor_map, compute_row_identity_to_anchor,
-    decode_delta_record_cols_and_ins, deterministic_homolog_permutation, stride_sample_member_ids,
+    append_bitmask_apc_mi_csr, append_tier_clade_jump_and_depth, build_centroid_to_anchor_map,
+    compute_row_identity_to_anchor, decode_delta_record_cols_and_ins,
+    deterministic_homolog_permutation, stride_sample_member_ids,
     summarize_tier_per_residue_scalars_into, summarize_tier_phylo_shells_into,
 };
 use pvault_query::reader::conservation::compute_ekeberg_weights_and_neff;
@@ -992,83 +993,11 @@ fn extract_tier_shells_and_scalars(
         out.phylo_tier_scalars_f16[dst..dst + NUM_TIER_SCALAR_CHANNELS].copy_from_slice(&col_f16);
     });
     if format == VepShardFormatVersion::V2 {
-        append_tier_clade_jump_and_depth(inp, out);
-    }
-}
-
-/// Appends per-distinct-tier strictly non-anchor (`r >= 1`) closest-homolog identity
-/// (`evo_clade_jump_u8`) and Ekeberg-weighted evolutionary depth support (`evo_clade_depth_u8`).
-fn append_tier_clade_jump_and_depth(inp: &TierShellInput<'_>, out: &mut ExtractedPhyloMsa) {
-    let l_cols = inp.anchor.len();
-    let base = out.evo_clade_jump_u8.len();
-    let n_elems = l_cols * NUM_AA_CHANNELS;
-    out.evo_clade_jump_u8.resize(base + n_elems, 0);
-    out.evo_clade_depth_u8.resize(base + n_elems, 0);
-
-    let mut div_w = vec![0.0f64; inp.n_rows];
-    let mut total_div_w = 0.0f64;
-    for (r, slot) in div_w.iter_mut().enumerate().skip(1) {
-        let ew = f64::from(inp.weights.get(r).copied().unwrap_or(0.0));
-        let id = f64::from(
-            inp.identities
-                .get(r)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0),
+        append_tier_clade_jump_and_depth(
+            &summary_in,
+            &mut out.evo_clade_jump_u8,
+            &mut out.evo_clade_depth_u8,
         );
-        if ew.is_finite() && ew > 0.0 {
-            let dw = ew * (1.0 - id);
-            *slot = dw;
-            total_div_w += dw;
-        }
-    }
-    let denom = total_div_w.max(1e-8);
-
-    for c in 0..l_cols {
-        let mut seen = [false; NUM_AA_CHANNELS];
-        let mut max_id = [0.0f32; NUM_AA_CHANNELS];
-        let mut depth_num = [0.0f64; NUM_AA_CHANNELS];
-
-        for r in 1..inp.n_rows {
-            let b = inp.msa[r * l_cols + c];
-            if b < FLAT_MSA_GAP_BYTE {
-                let a = usize::from(b);
-                let id_r = inp
-                    .identities
-                    .get(r)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0);
-                if !seen[a] || id_r > max_id[a] {
-                    max_id[a] = id_r;
-                }
-                seen[a] = true;
-                depth_num[a] += div_w[r];
-            }
-        }
-
-        let dst = base + c * NUM_AA_CHANNELS;
-        for a in 0..NUM_AA_CHANNELS {
-            if seen[a] {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped to [1.0, 255.0] and [0.0, 255.0] before cast to u8"
-                )]
-                {
-                    // Observed AA is clamped to [1, 255] so distant homologs (id < 0.002)
-                    // never collide with the 0 unseen sentinel.
-                    out.evo_clade_jump_u8[dst + a] =
-                        (max_id[a] * 255.0).round().clamp(1.0, 255.0) as u8;
-                    let support = (depth_num[a] / denom).clamp(0.0, 1.0);
-                    out.evo_clade_depth_u8[dst + a] =
-                        (support * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-            } else {
-                out.evo_clade_jump_u8[dst + a] = 0;
-                out.evo_clade_depth_u8[dst + a] = 0;
-            }
-        }
     }
 }
 

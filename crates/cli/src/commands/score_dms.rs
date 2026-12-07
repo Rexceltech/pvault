@@ -6,7 +6,7 @@
 use crate::ScoreDmsArgs;
 use pvault_query::dms_scoring::{
     DmsScoreConfig, DmsScoringBackend, DmsScoringMode, DmsVaultBundle, VepIndelScoringMode,
-    run_dms_scoring_benchmark,
+    VepModalityPolicy, run_dms_scoring_benchmark,
 };
 use pvault_query::p3d_join::{
     P3dJoinIndex, P3dJoinParentStamp, p3djoin_companion_path, try_load_p3djoin_sidecar,
@@ -25,11 +25,12 @@ use std::sync::Arc;
 /// Validated preflight plan resolved for `pvault score-dms`.
 pub(crate) struct ScoreDmsPreflight {
     pub(crate) mode: DmsScoringMode,
+    pub(crate) effective_msa_dir: Option<PathBuf>,
     pub(crate) effective_p3d: Option<PathBuf>,
     pub(crate) effective_pdb_dir: Option<PathBuf>,
     pub(crate) mpnn_bundle: ResolvedMpnnBundle,
     pub(crate) vep_model: Option<Arc<MappedPvvepModel>>,
-    pub(crate) force_msa_only: bool,
+    pub(crate) vep_modality: VepModalityPolicy,
     pub(crate) vep_indel_mode: VepIndelScoringMode,
 }
 
@@ -85,11 +86,68 @@ fn score_dms_implicit_probe_dirs(
     }
 }
 
+fn validate_vep_mode_sources(
+    mode: DmsScoringMode,
+    vep_modality: VepModalityPolicy,
+    args: &ScoreDmsArgs,
+    raw_p3d: Option<&Path>,
+) -> anyhow::Result<()> {
+    match mode {
+        DmsScoringMode::Standalone => {
+            if let Some(p3d_path) = raw_p3d {
+                anyhow::bail!(
+                    "--p3d-vault / --p3d '{}' is not permitted when --mode standalone is selected (standalone mode only accepts --pdb-dir for 3D structures; use --mode vault for .p3d vaults)",
+                    p3d_path.display()
+                );
+            }
+            match vep_modality {
+                VepModalityPolicy::ForceMsaOnly => anyhow::ensure!(
+                    args.msa_dir.is_some(),
+                    "--msa-dir is required when --mode standalone --vep-model --msa-only is selected"
+                ),
+                VepModalityPolicy::Force3dOnly => anyhow::ensure!(
+                    args.pdb_dir.is_some(),
+                    "--pdb-dir is required when --mode standalone --vep-model --3d-only is selected"
+                ),
+                VepModalityPolicy::Auto => anyhow::ensure!(
+                    args.msa_dir.is_some() || args.pdb_dir.is_some(),
+                    "At least one of --msa-dir or --pdb-dir is required when --mode standalone --vep-model is selected"
+                ),
+            }
+        }
+        DmsScoringMode::Vault => {
+            if let Some(pdb_dir) = args.pdb_dir.as_deref() {
+                anyhow::bail!(
+                    "--pdb-dir '{}' is not permitted when --mode vault is selected (vault mode only accepts --p3d-vault / --p3d for 3D structures; use --mode standalone for external .pdb files)",
+                    pdb_dir.display()
+                );
+            }
+            let has_any_msa_vault =
+                args.vault.is_some() || args.sprot_vault.is_some() || args.pfam_vault.is_some();
+            match vep_modality {
+                VepModalityPolicy::ForceMsaOnly => anyhow::ensure!(
+                    has_any_msa_vault,
+                    "At least one of --vault, --sprot-vault, or --pfam-vault is required when --mode vault --vep-model --msa-only is selected"
+                ),
+                VepModalityPolicy::Force3dOnly => anyhow::ensure!(
+                    raw_p3d.is_some(),
+                    "--p3d-vault / --p3d is required when --mode vault --vep-model --3d-only is selected"
+                ),
+                VepModalityPolicy::Auto => anyhow::ensure!(
+                    has_any_msa_vault || raw_p3d.is_some(),
+                    "At least one of --vault, --sprot-vault, --pfam-vault, or --p3d-vault is required when --mode vault --vep-model is selected"
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolves `--vep-model` preflight (`INV-VEP-RUST-WIRE-1`, `INV-VEP-RUST-MODALITY-1`):
 /// enforces mutual exclusion against explicit `--mpnn-weights` / global `--mpnn-dir`,
 /// silently ignores ambient `PVAULT_MPNN_DIR` / `PVAULT_ALLOW_NO_MPNN` (`0 B` MPNN mapped),
-/// preserves symmetric mode / 3D-source isolation, suppresses all 3D sources under `--msa-only`,
-/// and validates the `.pvvep` file fail-closed upfront.
+/// preserves symmetric mode / 3D-source isolation, suppresses unused modality sources under
+/// `--msa-only` / `--3d-only`, and validates the `.pvvep` file fail-closed upfront.
 fn resolve_vep_model_preflight(
     args: &ScoreDmsArgs,
     vep_model_path: &Path,
@@ -104,70 +162,49 @@ fn resolve_vep_model_preflight(
             mpnn_dir.display()
         );
     }
+    anyhow::ensure!(
+        !(args.msa_only && args.struct_3d_only),
+        "--msa-only and --3d-only are mutually exclusive"
+    );
 
-    match mode {
-        DmsScoringMode::Standalone => {
-            if let Some(p3d_path) = raw_p3d {
-                anyhow::bail!(
-                    "--p3d-vault / --p3d '{}' is not permitted when --mode standalone is selected (standalone mode only accepts --pdb-dir for 3D structures; use --mode vault for .p3d vaults)",
-                    p3d_path.display()
-                );
-            }
-            if args.msa_only {
-                anyhow::ensure!(
-                    args.msa_dir.is_some(),
-                    "--msa-dir is required when --mode standalone --vep-model --msa-only is selected"
-                );
-            } else {
-                anyhow::ensure!(
-                    args.msa_dir.is_some() || args.pdb_dir.is_some(),
-                    "At least one of --msa-dir or --pdb-dir is required when --mode standalone --vep-model is selected"
-                );
-            }
-        }
-        DmsScoringMode::Vault => {
-            if let Some(pdb_dir) = args.pdb_dir.as_deref() {
-                anyhow::bail!(
-                    "--pdb-dir '{}' is not permitted when --mode vault is selected (vault mode only accepts --p3d-vault / --p3d for 3D structures; use --mode standalone for external .pdb files)",
-                    pdb_dir.display()
-                );
-            }
-            let has_any_msa_vault =
-                args.vault.is_some() || args.sprot_vault.is_some() || args.pfam_vault.is_some();
-            if args.msa_only {
-                anyhow::ensure!(
-                    has_any_msa_vault,
-                    "At least one of --vault, --sprot-vault, or --pfam-vault is required when --mode vault --vep-model --msa-only is selected"
-                );
-            } else {
-                anyhow::ensure!(
-                    has_any_msa_vault || raw_p3d.is_some(),
-                    "At least one of --vault, --sprot-vault, --pfam-vault, or --p3d-vault is required when --mode vault --vep-model is selected"
-                );
-            }
-        }
-    }
+    let vep_modality = if args.msa_only {
+        VepModalityPolicy::ForceMsaOnly
+    } else if args.struct_3d_only {
+        VepModalityPolicy::Force3dOnly
+    } else {
+        VepModalityPolicy::Auto
+    };
+    validate_vep_mode_sources(mode, vep_modality, args, raw_p3d)?;
 
     // Fail-closed `.pvvep` open & full header/payload/CRC32C/SHA-256 validation upfront.
     let vep_model = Arc::new(MappedPvvepModel::open(vep_model_path)?);
-    let effective_p3d = if args.msa_only {
-        None
-    } else {
-        raw_p3d.map(Path::to_path_buf)
-    };
-    let effective_pdb_dir = if args.msa_only {
-        None
-    } else {
-        args.pdb_dir.clone()
-    };
+    if vep_modality.is_force_msa_only() && !vep_model.has_evo() {
+        anyhow::bail!(
+            "--msa-only cannot be used with PVVEP02 model '{}' because it contains no EvoTower weights",
+            vep_model_path.display()
+        );
+    }
+    if vep_modality.is_force_3d_only() && !vep_model.has_struct3d() {
+        anyhow::bail!(
+            "--3d-only cannot be used with PVVEP02 model '{}' because it contains no Struct3dTower weights",
+            vep_model_path.display()
+        );
+    }
 
     Ok(ScoreDmsPreflight {
         mode,
-        effective_p3d,
-        effective_pdb_dir,
+        effective_msa_dir: (!vep_modality.is_force_3d_only())
+            .then(|| args.msa_dir.clone())
+            .flatten(),
+        effective_p3d: (!vep_modality.is_force_msa_only())
+            .then(|| raw_p3d.map(Path::to_path_buf))
+            .flatten(),
+        effective_pdb_dir: (!vep_modality.is_force_msa_only())
+            .then(|| args.pdb_dir.clone())
+            .flatten(),
         mpnn_bundle: ResolvedMpnnBundle::not_required_no_3d(),
         vep_model: Some(vep_model),
-        force_msa_only: args.msa_only,
+        vep_modality,
         vep_indel_mode: args
             .vep_indel_mode
             .map_or_else(VepIndelScoringMode::default, Into::into),
@@ -194,6 +231,10 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
     anyhow::ensure!(
         !args.msa_only,
         "--msa-only is only valid when --vep-model <path.pvvep> is specified"
+    );
+    anyhow::ensure!(
+        !args.struct_3d_only,
+        "--3d-only is only valid when --vep-model <path.pvvep> is specified"
     );
     anyhow::ensure!(
         args.vep_indel_mode.is_none(),
@@ -272,11 +313,12 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
 
     Ok(ScoreDmsPreflight {
         mode,
+        effective_msa_dir: args.msa_dir.clone(),
         effective_p3d: effective_p3d.map(Path::to_path_buf),
         effective_pdb_dir: args.pdb_dir.clone(),
         mpnn_bundle,
         vep_model: None,
-        force_msa_only: false,
+        vep_modality: VepModalityPolicy::Auto,
         vep_indel_mode: VepIndelScoringMode::default(),
     })
 }
@@ -300,27 +342,21 @@ pub(crate) fn resolve_score_dms_preflight_with_env(
     Ok((pre.mode, pre.effective_p3d, pre.mpnn_bundle))
 }
 
-pub(crate) fn cmd_score_dms(
+fn open_dms_vault_bundle(
     args: &ScoreDmsArgs,
-    explicit_p3d: Option<&Path>,
-    explicit_mpnn_dir: Option<&Path>,
-) -> anyhow::Result<()> {
-    let env_mpnn_dir = std::env::var_os(PVAULT_MPNN_DIR_ENV)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let env_allow_no_mpnn = std::env::var_os(PVAULT_ALLOW_NO_MPNN_ENV);
-    let pre = resolve_score_dms_full_preflight_with_env(
-        args,
-        explicit_p3d,
-        explicit_mpnn_dir,
-        env_mpnn_dir.as_deref(),
-        env_allow_no_mpnn.as_deref(),
-    )?;
-
-    let primary_vault = open_optional_vault(args.vault.as_deref())?;
-    let fallback_vault = open_optional_vault(args.sprot_vault.as_deref())?;
-    let pfam_vault = open_optional_vault(args.pfam_vault.as_deref())?;
-    let env_vault = open_optional_vault(args.env_vault.as_deref())?;
+    pre: ScoreDmsPreflight,
+) -> anyhow::Result<(DmsVaultBundle, DmsScoreConfig)> {
+    let (primary_vault, fallback_vault, pfam_vault, env_vault) =
+        if pre.vep_modality.is_force_3d_only() {
+            (None, None, None, None)
+        } else {
+            (
+                open_optional_vault(args.vault.as_deref())?,
+                open_optional_vault(args.sprot_vault.as_deref())?,
+                open_optional_vault(args.pfam_vault.as_deref())?,
+                open_optional_vault(args.env_vault.as_deref())?,
+            )
+        };
 
     let p3d = match pre.effective_p3d.as_deref() {
         Some(p) => {
@@ -355,7 +391,7 @@ pub(crate) fn cmd_score_dms(
     let backend = match pre.vep_model {
         Some(model) => DmsScoringBackend::NeuralPvvep {
             model,
-            force_msa_only: pre.force_msa_only,
+            modality: pre.vep_modality,
             indel_mode: pre.vep_indel_mode,
         },
         None => DmsScoringBackend::LegacyGemmeMpnn,
@@ -380,14 +416,34 @@ pub(crate) fn cmd_score_dms(
         reference_csv: args.reference.clone(),
         assays_dir: args.assays_dir.clone(),
         out_dir: args.out_dir.clone(),
-        msa_dir: args.msa_dir.clone(),
+        msa_dir: pre.effective_msa_dir,
         pdb_dir: pre.effective_pdb_dir,
         pdb_source: args.pdb_source.into(),
         score_column: args.score_column.clone(),
         limit: args.limit,
         dms_id_filter: args.dms_id.clone(),
     };
+    Ok((vaults, cfg))
+}
 
+pub(crate) fn cmd_score_dms(
+    args: &ScoreDmsArgs,
+    explicit_p3d: Option<&Path>,
+    explicit_mpnn_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let env_mpnn_dir = std::env::var_os(PVAULT_MPNN_DIR_ENV)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let env_allow_no_mpnn = std::env::var_os(PVAULT_ALLOW_NO_MPNN_ENV);
+    let pre = resolve_score_dms_full_preflight_with_env(
+        args,
+        explicit_p3d,
+        explicit_mpnn_dir,
+        env_mpnn_dir.as_deref(),
+        env_allow_no_mpnn.as_deref(),
+    )?;
+
+    let (vaults, cfg) = open_dms_vault_bundle(args, pre)?;
     let summary = run_dms_scoring_benchmark(&cfg, &vaults)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);

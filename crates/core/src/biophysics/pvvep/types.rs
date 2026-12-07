@@ -1,6 +1,7 @@
 //! Domain ADTs, Wire Constants, Error Taxonomy, and Canonical IEEE-754 `f16` / Simplex Helpers
 //! (`pvault_core::biophysics::pvvep::types`, `INV-VEP-RUST-WIRE-1`).
 
+use crate::types::{CofactorClass, CofactorCode, RawLigandChemistryDesc};
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
@@ -60,11 +61,238 @@ pub const VEP_TORSION_DIM: usize = 9;
 pub const VEP_NODE_IN_DIM: usize = VEP_BASE_NODE_DIM + VEP_TORSION_DIM;
 pub const VEP_NUM_INDEL_CHANNELS: usize = 2;
 
-/// Computes exact edge input width for `(num_rbf, max_rel_pos)` matching `constants.py::compute_vep_edge_in_dim`.
+/// Exact edge input width for `(num_rbf, max_rel_pos)` matching `constants.py::compute_vep_edge_in_dim`.
 #[inline]
 #[must_use]
 pub const fn compute_vep_edge_in_dim(num_rbf: usize, max_rel_pos: usize) -> usize {
     VEP_NUM_PAIR_ATOMS * num_rbf + VEP_SE3_EDGE_DIM + (2 * max_rel_pos + 1) + VEP_EDGE_SCALAR_DIM
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2 `PVVEP02` Independent Dual-Tower Wire & Architecture Constants
+// ---------------------------------------------------------------------------
+
+/// 8-byte `PVVEP02` magic header (`b"PVVEP02\x00"`).
+pub const PVVEP02_MAGIC: [u8; 8] = *b"PVVEP02\0";
+/// Supported `PVVEP02` wire format version (`2`).
+pub const PVVEP02_VERSION: u32 = 2;
+/// Mandatory cache-line alignment in bytes for `PVVEP02` header, members, and tensor slabs (`64 B`).
+pub const PVVEP02_ALIGN: usize = 64;
+/// Exact fixed `PVVEP02` wire header size in bytes (`512 B`).
+pub const PVVEP02_HEADER_BYTES: usize = 512;
+/// Exact reserved tail bytes at `[280..512)` in `RawPvvep02Header` (`232 B`).
+pub const PVVEP02_HEADER_RESERVED_BYTES: usize = 232;
+/// Maximum supported ensemble members per tower in `PVVEP02` (`5` folds).
+pub const PVVEP02_MAX_MEMBERS: usize = 5;
+
+/// `PVVEP02` header flag bit 0: file contains `Struct3dTowerV2` members (`num_members_3d > 0`).
+pub const PVVEP02_FLAG_HAS_STRUCT3D: u32 = 1 << 0;
+/// `PVVEP02` header flag bit 1: file contains `EvoTowerV2` members (`num_members_evo > 0`).
+pub const PVVEP02_FLAG_HAS_EVO: u32 = 1 << 1;
+/// `PVVEP02` header flag bit 2: `EvoTowerV2` includes depth- & `t_jet`-gated 3-shell PSSM skip.
+pub const PVVEP02_FLAG_EVO_USE_PSSM_SKIP: u32 = 1 << 2;
+/// `PVVEP02` header flag bit 3: `EvoTowerV2` includes signed depth- & `t_jet`-gated clade skip.
+pub const PVVEP02_FLAG_EVO_USE_CLADE_SKIP: u32 = 1 << 3;
+/// Bitmask of all known `PVVEP02` header flags (`bits 0..=3`; bits `4..=31` must be 0).
+pub const PVVEP02_KNOWN_FLAGS_MASK: u32 = PVVEP02_FLAG_HAS_STRUCT3D
+    | PVVEP02_FLAG_HAS_EVO
+    | PVVEP02_FLAG_EVO_USE_PSSM_SKIP
+    | PVVEP02_FLAG_EVO_USE_CLADE_SKIP;
+
+/// Canonical `PVVEP02` late-fusion mode wire tags.
+pub const PVVEP02_FUSION_GLOBAL: u32 = 0;
+pub const PVVEP02_FUSION_PER_RESIDUE_CONVEX: u32 = 1;
+/// Canonical `PVVEP02` ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
+pub const PVVEP02_ENSEMBLE_MEAN_POTTS: u32 = 0;
+/// Canonical `PVVEP02` weight dtype tag (`0` = `FP32_BLIS`).
+pub const PVVEP02_WEIGHT_DTYPE_FP32_BLIS: u32 = 0;
+
+/// Default `PVVEP02` late-fusion hyperparameters matching `constants.py`.
+pub const PVVEP02_DEFAULT_FUSION_WEIGHT: f32 = 2.0;
+pub const PVVEP02_DEFAULT_NEFF_RAMP_K: f32 = 8.0;
+pub const PVVEP02_DEFAULT_RMS_EPS: f32 = 1.0e-6;
+pub const PVVEP02_DEFAULT_RMS_MIN_SCALE: f32 = 1.0e-3;
+
+/// `Struct3dTowerV2` exact node & edge channel widths (`67` base + `9` torsions = `76`).
+pub const PVVEP02_STRUCT3D_BASE_NODE_DIM: usize = 67;
+pub const PVVEP02_STRUCT3D_NODE_IN_DIM: usize = PVVEP02_STRUCT3D_BASE_NODE_DIM + VEP_TORSION_DIM;
+pub const PVVEP02_STRUCT3D_EDGE_SCALAR_DIM: usize = 3;
+
+/// `EvoTowerV2` exact node & edge channel widths (`73` shells + `20` jump + `20` depth + `6` pos = `119`).
+pub const PVVEP02_EVO_MSA_SHELL_DIM: usize = 73;
+pub const PVVEP02_EVO_CLADE_JUMP_DIM: usize = NUM_AA_CHANNELS;
+pub const PVVEP02_EVO_CLADE_DEPTH_DIM: usize = NUM_AA_CHANNELS;
+pub const PVVEP02_EVO_MSA_ALL_DIM: usize =
+    PVVEP02_EVO_MSA_SHELL_DIM + PVVEP02_EVO_CLADE_JUMP_DIM + PVVEP02_EVO_CLADE_DEPTH_DIM;
+pub const PVVEP02_EVO_POS_DIM: usize = 6;
+pub const PVVEP02_EVO_NODE_IN_DIM: usize = PVVEP02_EVO_MSA_ALL_DIM + PVVEP02_EVO_POS_DIM;
+pub const PVVEP02_EVO_EDGE_SCALAR_DIM: usize = 4;
+pub const PVVEP02_EVO_SKIP_GATE_IN_DIM: usize = 6;
+
+/// `PVVEP02` affine Durbin Profile-HMM, pocket, closure, and partner limits matching `constants.py`.
+pub const PVVEP02_NUM_INDEL_HMM_CHANNELS: usize = 4;
+pub const PVVEP02_NUM_COFACTOR_GEOM_CHANNELS: usize = 2;
+pub const PVVEP02_NUM_CLOSURE_3D_CHANNELS: usize = 5;
+pub const PVVEP02_INDEL_SS_CLASS_MAX: u8 = 6;
+pub const PVVEP02_INDEL_SS_CA_BRIDGE_VALID_BIT: u8 = 0x80;
+pub const PVVEP02_MAX_PARTNER_RESIDUES: usize = 256;
+pub const PVVEP02_DEFAULT_PARTNER_K_NEIGHBORS: usize = 8;
+pub const PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM: f32 = 22.0;
+pub const PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN: usize = 16;
+pub const PVVEP02_DEFAULT_PSSM_SKIP_EPS: f32 = 1.0e-3;
+pub const PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE: f32 = 2.0;
+pub const PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN: usize = 16;
+pub const PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE: f32 = 2.0;
+pub const PVVEP02_MAX_PARTNER_K_NEIGHBORS: usize = 64;
+pub const PVVEP02_MAX_SKIP_HIDDEN: usize = 256;
+
+/// Computes exact `Struct3dTowerV2` edge input width (`483` at `num_rbf=16, max_rel_pos=32`),
+/// matching `constants.py::compute_pvvep02_struct3d_edge_in_dim`.
+#[inline]
+#[must_use]
+pub const fn compute_pvvep02_struct3d_edge_in_dim(num_rbf: usize, max_rel_pos: usize) -> usize {
+    VEP_NUM_PAIR_ATOMS * num_rbf
+        + VEP_SE3_EDGE_DIM
+        + (2 * max_rel_pos + 1)
+        + PVVEP02_STRUCT3D_EDGE_SCALAR_DIM
+}
+
+/// Computes exact `EvoTowerV2` edge input width (`69` at `max_rel_pos=32`),
+/// matching `constants.py::compute_pvvep02_evo_edge_in_dim`.
+#[inline]
+#[must_use]
+pub const fn compute_pvvep02_evo_edge_in_dim(max_rel_pos: usize) -> usize {
+    (2 * max_rel_pos + 1) + PVVEP02_EVO_EDGE_SCALAR_DIM
+}
+
+/// Typed 10-bit AA-agnostic `PV3DCOF2` pocket bitmask packed into `cofactor_class_mask_u16`
+/// (`bits 0..=9`; matches `constants.py::CofactorPocketBits`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CofactorPocketBits(pub u16);
+
+impl CofactorPocketBits {
+    pub const NONE: Self = Self(0);
+    pub const PROSTHETIC_METAL_OR_REDOX: u16 = 1 << 0;
+    pub const CATALYTIC_METAL: u16 = 1 << 1;
+    pub const PORPHYRIN_HEME: u16 = 1 << 2;
+    pub const FE_S_CLUSTER: u16 = 1 << 3;
+    pub const FOLDING_ESSENTIAL_LIGAND: u16 = 1 << 4;
+    pub const REVERSIBLE_SUBSTRATE: u16 = 1 << 5;
+    pub const SMALL_MOLECULE_LIGAND: u16 = 1 << 6;
+    pub const COVALENT_LINK: u16 = 1 << 7;
+    pub const INTERCHAIN_BRIDGE: u16 = 1 << 8;
+    pub const HAS_BACKBONE_DONOR: u16 = 1 << 9;
+    /// Mask of all 10 valid wire bits (`0x03FF`).
+    pub const KNOWN_MASK: u16 = 0x03FF;
+
+    /// Strictly AA-identity-free admission gate for `PVVSHD02` / `PVVEP02` encoder pocket features.
+    ///
+    /// Admits an entry iff `!code.is_non_biological_hetatm()` AND (if
+    /// `code.is_non_porphyrin_metal_or_cluster()`, `chemistry.donor_atom_count >= 2 && !chemistry.is_interchain_bridge()`).
+    /// Explicitly never reads `is_coord_valence_verified()`, `cys_donors`, or `his_asp_glu_donors`.
+    #[inline]
+    #[must_use]
+    pub fn is_vetted_aa_agnostic_entry(
+        code: CofactorCode,
+        chemistry: RawLigandChemistryDesc,
+    ) -> bool {
+        if code.is_non_biological_hetatm() {
+            return false;
+        }
+        if code.is_non_porphyrin_metal_or_cluster() {
+            return chemistry.donor_atom_count >= 2 && !chemistry.is_interchain_bridge();
+        }
+        true
+    }
+
+    /// Encodes a vetted `PV3DCOF2` entry into its 10-bit AA-agnostic pocket bitmask (`bits 0..=9`).
+    #[inline]
+    #[must_use]
+    pub fn from_vetted_entry(code: CofactorCode, chemistry: RawLigandChemistryDesc) -> Self {
+        let mut bits = 0u16;
+        match code.classify_cofactor() {
+            Some(CofactorClass::ProstheticMetalOrRedox) => {
+                bits |= Self::PROSTHETIC_METAL_OR_REDOX;
+            }
+            Some(CofactorClass::FoldingEssentialLigand) => {
+                bits |= Self::FOLDING_ESSENTIAL_LIGAND;
+            }
+            Some(CofactorClass::ReversibleCatalyticSubstrate) => {
+                bits |= Self::REVERSIBLE_SUBSTRATE;
+            }
+            Some(CofactorClass::SmallMoleculeLigandOrInhibitor) | None => {
+                bits |= Self::SMALL_MOLECULE_LIGAND;
+            }
+        }
+        if code.is_structural_transition_metal() {
+            bits |= Self::PROSTHETIC_METAL_OR_REDOX;
+        }
+        if code.is_catalytic_alkaline_earth_cation() {
+            bits |= Self::CATALYTIC_METAL;
+        }
+        if code.is_porphyrin_heme() {
+            bits |= Self::PORPHYRIN_HEME;
+        }
+        if code.is_polynuclear_fe_s_cluster() {
+            bits |= Self::FE_S_CLUSTER;
+        }
+        if chemistry.is_covalent_link() {
+            bits |= Self::COVALENT_LINK;
+        }
+        if chemistry.is_interchain_bridge() {
+            bits |= Self::INTERCHAIN_BRIDGE;
+        }
+        if chemistry.has_backbone_donor() {
+            bits |= Self::HAS_BACKBONE_DONOR;
+        }
+        Self(bits & Self::KNOWN_MASK)
+    }
+
+    /// Returns the raw masked 10-bit integer value.
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0 & Self::KNOWN_MASK
+    }
+}
+
+/// Closed `PVVEP02` independent dual-tower late-fusion mode discriminant (`1 byte`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pvvep02FusionMode {
+    /// Global scalar depth-gated linear combination (`ΔE_3d/σ_3d + w*g(N_eff)*ΔE_evo/σ_evo`).
+    Global = 0,
+    /// Per-residue convex weighting using local 3D confidence (`pLDDT`/`coord_mask`) and local `N_eff`.
+    #[default]
+    PerResidueConvex = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Pvvep02FusionMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Pvvep02FusionMode>>() == 1);
+
+impl Pvvep02FusionMode {
+    /// Decodes a raw `u32` wire discriminant.
+    #[inline]
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            PVVEP02_FUSION_GLOBAL => Some(Self::Global),
+            PVVEP02_FUSION_PER_RESIDUE_CONVEX => Some(Self::PerResidueConvex),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire name matching `model_v2.py::V2FusionMode`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::PerResidueConvex => "per_residue_convex",
+        }
+    }
 }
 
 /// Closed 3-regime inference & modality-dropout domain discriminant (`1 byte`, niche-optimized).
@@ -257,6 +485,43 @@ pub struct PvvepProteinInput<'a> {
     pub regime_override: Option<PvvepModalityRegime>,
 }
 
+/// Borrowed `BioAssembly` 1 static partner-chain backbone residues for `PVVEP02` `Struct3dTowerV2`.
+#[derive(Copy, Clone, Debug)]
+pub struct Pvvep02PartnerInput<'a> {
+    /// Flat `[P * 12]` `f32` backbone coordinates (`N, CA, C, O × 3`).
+    pub coords_n_ca_c_o_f32: &'a [f32],
+    /// Per-partner-residue validity mask (`len == P`; `!= 0` means valid).
+    pub coord_mask_u8: &'a [u8],
+    /// Packed `[P]` partner chain/residue metadata (`chain_id = meta & 0xFFFF`, `res_idx = meta >> 16`)
+    /// used strictly to guard seam-free intra-chain partner torsions.
+    pub partner_meta_u32: &'a [u32],
+}
+
+/// Optional `PVVEP02` `Struct3dTowerV2` auxiliary 3D geometric inputs (cofactor pocket, 3D closure,
+/// secondary-structure indel class, and static partner chains). All fields are strictly AA-free.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Pvvep02Struct3dExtra<'a> {
+    /// Per-residue 10-bit `PV3DCOF2` pocket bitmask (`len == L`; see [`CofactorPocketBits`]).
+    pub cofactor_class_mask_u16: Option<&'a [u16]>,
+    /// Flat `[L * 2]` IEEE-754 binary16 bits for pocket geometry (`[min_dist_norm, donor_density_norm]`).
+    pub cofactor_geom_f16: Option<&'a [u16]>,
+    /// Flat `[L * 5]` IEEE-754 binary16 bits for sequence-free 3D closure & H-bond features.
+    pub closure_3d_f16: Option<&'a [u16]>,
+    /// Per-residue packed secondary-structure indel class (`bits 0..=6`, `0..=6`) | `ca_bridge_valid` (`0x80`).
+    pub indel_ss_class_u8: Option<&'a [u8]>,
+    /// Optional `BioAssembly` 1 static partner-chain residues.
+    pub partners: Option<Pvvep02PartnerInput<'a>>,
+}
+
+/// Optional `PVVEP02` `EvoTowerV2` phylogenetic clade-jump & clade-depth inputs (`[L * 20]` `u8`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Pvvep02EvoCladeExtra<'a> {
+    /// Flat `[L * 20]` quantized `0..=255` evolutionary clade-jump signal per AA.
+    pub evo_clade_jump_u8: Option<&'a [u8]>,
+    /// Flat `[L * 20]` quantized `0..=255` evolutionary clade-depth signal per AA.
+    pub evo_clade_depth_u8: Option<&'a [u8]>,
+}
+
 /// Fail-closed validation & inference errors for `PVVEP01`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PvvepError {
@@ -277,6 +542,9 @@ pub enum PvvepError {
     NonZeroReservedBytes,
     AuxHeadsExportedNotZero(u32),
     UnsupportedEnsembleMode(u32),
+    UnsupportedFusionMode(u32),
+    UnsupportedWeightDtype(u32),
+    TowerNotPresent(&'static str),
     HeaderCrcMismatch {
         stored: u32,
         actual: u32,
@@ -350,7 +618,16 @@ impl fmt::Display for PvvepError {
                 )
             }
             Self::UnsupportedEnsembleMode(m) => {
-                write!(f, "PVVEP01 unsupported ensemble_combine_mode {m}")
+                write!(f, "PVVEP unsupported ensemble_combine_mode {m}")
+            }
+            Self::UnsupportedFusionMode(m) => {
+                write!(f, "PVVEP02 unsupported fusion_mode {m}")
+            }
+            Self::UnsupportedWeightDtype(d) => {
+                write!(f, "PVVEP02 unsupported weight_dtype {d}")
+            }
+            Self::TowerNotPresent(tower) => {
+                write!(f, "PVVEP02 model does not contain {tower} tower members")
             }
             Self::HeaderCrcMismatch { stored, actual } => write!(
                 f,

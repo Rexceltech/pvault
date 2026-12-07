@@ -152,6 +152,36 @@ impl VepIndelScoringMode {
     }
 }
 
+/// Closed 3-variant modality policy for [`DmsScoringBackend::NeuralPvvep`]
+/// (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VepModalityPolicy {
+    /// Automatic modality routing based on available 3D/MSA inputs and model towers.
+    #[default]
+    Auto = 1,
+    /// Force `MSA_ONLY` regime (`EvoTowerV2` only on `PVVEP02`); skips all 3D structure sources.
+    ForceMsaOnly = 2,
+    /// Force `STRUCT_3D_ONLY` regime (`Struct3dTowerV2` only on `PVVEP02`); skips all MSA sources.
+    Force3dOnly = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<VepModalityPolicy>>() == 1);
+
+impl VepModalityPolicy {
+    #[inline]
+    #[must_use]
+    pub const fn is_force_msa_only(self) -> bool {
+        matches!(self, Self::ForceMsaOnly)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_force_3d_only(self) -> bool {
+        matches!(self, Self::Force3dOnly)
+    }
+}
+
 /// Closed 2-variant DMS/Clinical scoring backend selector (`INV-VEP-RUST-MODALITY-1`).
 ///
 /// Defaults to [`Self::LegacyGemmeMpnn`] so all callers omitting `--vep-model` execute the
@@ -161,11 +191,11 @@ pub enum DmsScoringBackend {
     /// Legacy GEMME + 4× `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` pipeline (default).
     #[default]
     LegacyGemmeMpnn,
-    /// Pure-Rust zero-copy `PVVEP01` multimodal neural Potts + native indel engine.
+    /// Pure-Rust zero-copy `PVVEP01` / `PVVEP02` multimodal neural Potts + native indel engine.
     NeuralPvvep {
         model: Arc<MappedPvvepModel>,
-        /// When `true`, forces `PvvepModalityRegime::MsaOnly` and forbids any 3D structure source.
-        force_msa_only: bool,
+        /// Modality policy (`Auto`, `ForceMsaOnly`, or `Force3dOnly`).
+        modality: VepModalityPolicy,
         /// Indel scoring mode (`PurePotts` vs `Hybrid`); ignored on substitution tracks (`0 ms` overhead).
         indel_mode: VepIndelScoringMode,
     },
@@ -1306,14 +1336,14 @@ fn dispatch_assay_scoring(
         }
         DmsScoringBackend::NeuralPvvep {
             model,
-            force_msa_only,
+            modality,
             indel_mode,
         } => {
             let dispatch = vep::VepAssayDispatch {
                 cfg,
                 vaults,
                 model,
-                modality: vep::VepModalityPolicy::from_force_msa_only(*force_msa_only),
+                modality: *modality,
                 entry,
                 in_csv,
                 out_csv,
@@ -1327,12 +1357,10 @@ fn dispatch_assay_scoring(
     }
 }
 
-/// Runs the configured zero-shot DMS or Clinical benchmark across all assays in `cfg.reference_csv`,
-/// emitting one `<DMS_id>.csv` score file per assay into `cfg.out_dir`.
-pub fn run_dms_scoring_benchmark(
+fn validate_dms_scoring_isolation_and_backend(
     cfg: &DmsScoreConfig,
     vaults: &DmsVaultBundle,
-) -> anyhow::Result<DmsScoringSummary> {
+) -> anyhow::Result<()> {
     // Symmetric mode / 3D-source isolation (`INV-SCORE-DMS-MODALITY-ISOLATION-1`):
     // - Standalone mode forbids `.p3d` vaults (only external `--pdb-dir` is permitted).
     // - Vault mode forbids `--pdb-dir` (only `.p3d` vaults are permitted).
@@ -1351,18 +1379,49 @@ pub fn run_dms_scoring_benchmark(
         }
     }
 
-    if let DmsScoringBackend::NeuralPvvep { force_msa_only, .. } = &vaults.backend {
+    if let DmsScoringBackend::NeuralPvvep {
+        model, modality, ..
+    } = &vaults.backend
+    {
         anyhow::ensure!(
             vaults.mpnn_models.is_none(),
             "DmsScoringBackend::NeuralPvvep forbids attaching legacy 4x MPNN models (mutual exclusion: INV-VEP-RUST-MODALITY-1)"
         );
-        if *force_msa_only {
+        if modality.is_force_msa_only() {
+            anyhow::ensure!(
+                model.has_evo(),
+                "DmsScoringBackend::NeuralPvvep with ForceMsaOnly requires a model containing EvoTower weights"
+            );
             anyhow::ensure!(
                 vaults.p3d.is_none() && cfg.pdb_dir.is_none(),
-                "DmsScoringBackend::NeuralPvvep with force_msa_only forbids attaching any 3D structure source (.p3d or --pdb-dir)"
+                "DmsScoringBackend::NeuralPvvep with ForceMsaOnly forbids attaching any 3D structure source (.p3d or --pdb-dir)"
+            );
+        }
+        if modality.is_force_3d_only() {
+            anyhow::ensure!(
+                model.has_struct3d(),
+                "DmsScoringBackend::NeuralPvvep with Force3dOnly requires a model containing Struct3dTower weights"
+            );
+            anyhow::ensure!(
+                cfg.msa_dir.is_none()
+                    && vaults.primary_vault.is_none()
+                    && vaults.fallback_vault.is_none()
+                    && vaults.pfam_vault.is_none()
+                    && vaults.env_vault.is_none(),
+                "DmsScoringBackend::NeuralPvvep with Force3dOnly forbids attaching any MSA source (--msa-dir or .pvault)"
             );
         }
     }
+    Ok(())
+}
+
+/// Runs the configured zero-shot DMS or Clinical benchmark across all assays in `cfg.reference_csv`,
+/// emitting one `<DMS_id>.csv` score file per assay into `cfg.out_dir`.
+pub fn run_dms_scoring_benchmark(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+) -> anyhow::Result<DmsScoringSummary> {
+    validate_dms_scoring_isolation_and_backend(cfg, vaults)?;
 
     let mpnn_status = match (&vaults.mpnn_status, vaults.mpnn_models.as_deref()) {
         (MpnnRuntimeStatus::NotRequiredNo3d, Some(models)) => models.bundle_inventory().map_or(

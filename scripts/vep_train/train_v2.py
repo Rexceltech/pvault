@@ -1,0 +1,2157 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Dedicated single-tower GPU/CPU trainer for `PVVEP02` Independent Dual-Tower Potts GNN
+(`--train-tower struct3d | evo`) over 33-section `PVVSHD02` shards.
+
+Implements:
+- Hard-coded single-thread BLAS/OMP pinning at startup AND inside DataLoader `worker_init_fn`
+- Strict `PVVSHD02` (`format_version == 2`) fail-closed validation at startup
+- Self-contained partner-aware `V2SampleIndexMeta` / `V2TokenBudgetBatchSampler` enforcing
+  `B * (L_q + P)_max <= max_tokens` unconditionally without modifying `features.py`
+- `--smoke-step` worst-case padded-batch VRAM & finite-grad pre-flight (`< max_smoke_vram_gib`)
+- Startup preload of `--dev-dir` (`pvvshd02` 102-protein panel) before Epoch 1
+- Tower-specific anti-copy `V2SelectMetric` (`struct3d_wt_nll` / `evo_masked_composite` / `evo_homolog_nll`)
+- Epoch-end persistence ordering: validation -> atomic `last.pt`/`best.pt` -> failure-isolated
+  diagnostic on-GPU `vep_disjoint_dev` at `--dev-eval-epochs` -> atomic `metrics.jsonl` & HF sync
+- Graceful `SIGTERM` epoch-end checkpoint + HF flush recovery & config-verified `--resume`
+- Authoritative post-training `eval_best.json` finalization from `best.pt` EMA weights
+"""
+
+from __future__ import annotations
+
+import os
+
+_BLAS_SINGLE_THREAD_ENV_KEYS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def _pin_single_thread_blas_env() -> None:
+    """Unconditionally pins BLAS/OpenMP thread env vars to 1 prior to library init / forkserver."""
+    for _blas_env_key in _BLAS_SINGLE_THREAD_ENV_KEYS:
+        os.environ[_blas_env_key] = "1"
+
+
+# Pin BLAS/OpenMP threads BEFORE importing NumPy/PyTorch or priming forkserver workers.
+_pin_single_thread_blas_env()
+
+import argparse
+import contextlib
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+from typing import Any, Iterator
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from .constants import (
+    AuxPresenceFlags,
+    MAX_PARTNER_RESIDUES,
+    MsaDepthTier,
+    MsaSupervisionPolicy,
+    NUM_AA_CHANNELS,
+    NUM_CV_FOLDS,
+    NUM_INDEL_HMM_CHANNELS,
+    PVVSHD_V2_VERSION,
+    ResidueAuxBits,
+)
+from .dataset import PvvshdCorpus, PvvshdShard
+from .eval_disjoint_dev import (
+    DisjointDevDataset,
+    S669_HIGH_NEFF_THRESHOLD,
+    _evaluate_clinvar_slice,
+    _evaluate_s669_slice,
+    load_disjoint_dev_dataset,
+)
+from .evaluate import (
+    MASKED_MSA_PROBE_PROB,
+    MASKED_MSA_PROBE_SEED,
+    shutdown_dataloader_workers,
+)
+from .features import (
+    EpochSampleIndex,
+    LazyWorkerShardCache,
+    ModalityDropoutConfig,
+    StratumWeightsConfig,
+    TokenBatchConfig,
+    make_sample_rng,
+)
+from .model import potts_conditional_logits
+from .model_v2 import (
+    EVO_V2_MODEL_ARCH,
+    EvoTowerV2,
+    EvoTowerV2Config,
+    EvoV2SampleRecord,
+    IndependentTowerKind,
+    STRUCT3D_V2_MODEL_ARCH,
+    Struct3dTowerV2,
+    Struct3dTowerV2Config,
+    Struct3dV2SampleRecord,
+    TOWER_KIND_CHOICES,
+    V2_LOSS_TERM_KEYS,
+    V2_SELECT_METRIC_CHOICES,
+    V2LossWeights,
+    V2SelectMetric,
+    build_evo_v2_sample_numpy,
+    build_struct3d_v2_sample_numpy,
+    clean_v2_state_dict,
+    collate_evo_v2_batch,
+    collate_struct3d_v2_batch,
+    compute_tower_rms_scale,
+    compute_v2_tower_losses,
+    count_v2_parameters,
+    default_select_metric_for_tower,
+    quarantine_struct3d_query_edges,
+    score_evo_v2_samples_with_rms,
+    score_struct3d_v2_samples_with_rms,
+    validate_select_metric_for_tower,
+)
+from .train import (
+    ModelEma,
+    SingleFlightHfSyncer,
+    _atomic_write_bytes,
+    atomic_save_checkpoint,
+    atomic_write_metrics_jsonl,
+    build_cosine_scheduler,
+    build_optimizer,
+    canonical_state_dict,
+    capture_rng_state,
+    load_optimizer_state_dict_compat,
+    load_validated_metrics_jsonl,
+    prime_forkserver,
+    restore_rng_state,
+    seed_everything,
+    sweep_orphan_temps,
+    unwrap_model,
+)
+
+_KL_EPS: float = 1.0e-7
+DEFAULT_DEV_EVAL_EPOCHS: tuple[int, ...] = (10, 25, 50, 100)
+DEFAULT_MAX_SMOKE_VRAM_GIB: float = 34.0
+
+
+# ---------------------------------------------------------------------------
+# Picklable DataLoader Worker BLAS/OMP Single-Thread Initializer
+# ---------------------------------------------------------------------------
+
+
+def v2_dataloader_worker_init(_worker_id: int) -> None:
+    """Pins BLAS/OpenMP/PyTorch intra-op threads to 1 inside every DataLoader worker."""
+    _pin_single_thread_blas_env()
+    torch.set_num_threads(1)
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained Partner-Aware PVVSHD02 Metadata Scanner & Token-Budget Sampler
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class V2SampleIndexMeta:
+    """Picklable per-record metadata including `partner_count` read directly from `PVVSHD02`."""
+
+    shard_idx: int
+    record_idx: int
+    seq_len: int
+    partner_count: int
+    stratum: int
+    fold_id: int
+    has_3d: bool
+    has_msa: bool
+
+
+def scan_v2_corpus_metadata(
+    shard_dir: str | Path,
+    *,
+    tower_kind: IndependentTowerKind,
+    folds: set[int] | None = None,
+    max_samples: int | None = None,
+    max_partner_nodes: int = MAX_PARTNER_RESIDUES,
+    verify_checksums: bool = False,
+) -> tuple[tuple[str, ...], list[V2SampleIndexMeta]]:
+    """Reads `PVVSHD02` record headers in a single pass, failing closed on `PVVSHD01` shards."""
+    root = Path(shard_dir)
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("format_version") is not None and int(manifest["format_version"]) != PVVSHD_V2_VERSION:
+        raise ValueError(
+            f"train_v2 requires PVVSHD02 (format_version={PVVSHD_V2_VERSION}), "
+            f"got manifest format_version={manifest.get('format_version')} in {manifest_path}"
+        )
+    shard_files = tuple(str(entry["filename"]) for entry in manifest["shards"])
+    metas: list[V2SampleIndexMeta] = []
+
+    for s_idx, fname in enumerate(shard_files):
+        with PvvshdShard(root / fname, verify_checksums=verify_checksums) as shard:
+            if shard.format_version != PVVSHD_V2_VERSION:
+                raise ValueError(
+                    f"train_v2 requires PVVSHD02 (format_version={PVVSHD_V2_VERSION}), "
+                    f"got format_version={shard.format_version} in shard {fname!r}"
+                )
+            n_rec = len(shard)
+            fold_list = shard.records["fold_id"].tolist()
+            len_list = shard.records["seq_len"].tolist()
+            partner_list = shard.records["partner_count"].tolist()
+            stratum_list = shard.records["stratum"].tolist()
+            flags_list = shard.records["aux_flags"].tolist()
+
+        for r_idx in range(n_rec):
+            f_val = int(fold_list[r_idx])
+            if folds is not None and f_val not in folds:
+                continue
+            fl = int(flags_list[r_idx])
+            has_3d = (fl & int(AuxPresenceFlags.HAS_3D_COORDS)) != 0
+            has_msa = (fl & int(AuxPresenceFlags.HAS_MSA)) != 0
+            if tower_kind is IndependentTowerKind.STRUCT_3D and not has_3d:
+                continue
+            if tower_kind is IndependentTowerKind.EVO_MSA and not has_msa:
+                continue
+            p_cnt = min(int(partner_list[r_idx]), int(max_partner_nodes))
+            metas.append(
+                V2SampleIndexMeta(
+                    shard_idx=s_idx,
+                    record_idx=r_idx,
+                    seq_len=int(len_list[r_idx]),
+                    partner_count=p_cnt,
+                    stratum=int(stratum_list[r_idx]),
+                    fold_id=f_val,
+                    has_3d=has_3d,
+                    has_msa=has_msa,
+                )
+            )
+            if max_samples is not None and len(metas) >= max_samples:
+                return shard_files, metas
+    return shard_files, metas
+
+
+class V2TokenBudgetBatchSampler:
+    """Partner-aware dynamic batch sampler strictly enforcing `B * (L_q + P)_max <= max_tokens`."""
+
+    def __init__(
+        self,
+        metas: list[V2SampleIndexMeta],
+        *,
+        tower_kind: IndependentTowerKind,
+        max_tokens: int,
+        max_batch_size: int = 32,
+        max_effective_len: int | None = None,
+        max_partner_nodes: int = MAX_PARTNER_RESIDUES,
+        stratum_weights: StratumWeightsConfig | None = None,
+        shuffle: bool = True,
+        seed: int = 42,
+        bucket_jitter: float = 0.05,
+        include_epoch: bool = False,
+    ) -> None:
+        self.metas = metas
+        self.tower_kind = tower_kind
+        self.max_tokens = int(max_tokens)
+        self.max_batch_size = int(max_batch_size)
+        self.max_effective_len = max_effective_len
+        self.max_partner_nodes = int(max_partner_nodes)
+        self.stratum_weights = stratum_weights
+        self.shuffle = shuffle
+        self.seed = int(seed)
+        self.bucket_jitter = float(bucket_jitter)
+        self.include_epoch = bool(include_epoch)
+        self._epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+
+    def effective_len(self, meta: V2SampleIndexMeta) -> int:
+        q_len = min(meta.seq_len, self.max_effective_len) if self.max_effective_len is not None else meta.seq_len
+        p_len = (
+            min(meta.partner_count, self.max_partner_nodes)
+            if self.tower_kind is IndependentTowerKind.STRUCT_3D
+            else 0
+        )
+        return q_len + p_len
+
+    def build_batches(self) -> list[list[int]]:
+        n = len(self.metas)
+        if n == 0:
+            return []
+
+        rng = np.random.Generator(np.random.PCG64(self.seed + 1_000_003 * self._epoch))
+        if self.shuffle and self.stratum_weights is not None:
+            w = np.array([self.stratum_weights.weight_for(m.stratum) for m in self.metas], dtype=np.float64)
+            w /= w.sum()
+            selected = rng.choice(n, size=n, replace=True, p=w).tolist()
+        else:
+            selected = list(range(n))
+
+        if self.shuffle and self.bucket_jitter > 0.0:
+            jitter = rng.uniform(1.0 - self.bucket_jitter, 1.0 + self.bucket_jitter, size=len(selected))
+            keys = [self.effective_len(self.metas[idx]) * float(j) for idx, j in zip(selected, jitter)]
+            order = np.argsort(keys)
+            ordered = [selected[int(i)] for i in order]
+        else:
+            ordered = sorted(selected, key=lambda idx: (self.effective_len(self.metas[idx]), idx))
+
+        batches: list[list[int]] = []
+        cur: list[int] = []
+        cur_max_len = 0
+        for idx in ordered:
+            l_eff = self.effective_len(self.metas[idx])
+            cand_max = max(cur_max_len, l_eff)
+            cand_size = len(cur) + 1
+            if cur and (cand_size > self.max_batch_size or cand_size * cand_max > self.max_tokens):
+                batches.append(cur)
+                cur = [idx]
+                cur_max_len = l_eff
+            else:
+                cur.append(idx)
+                cur_max_len = cand_max
+        if cur:
+            batches.append(cur)
+
+        if self.shuffle:
+            perm = rng.permutation(len(batches))
+            batches = [batches[int(i)] for i in perm]
+        return batches
+
+    def __iter__(self) -> Iterator[list[Any]]:
+        batches = self.build_batches()
+        if self.include_epoch:
+            ep = self._epoch
+            for batch in batches:
+                yield [EpochSampleIndex(idx, ep, None) for idx in batch]
+        else:
+            yield from batches
+
+    def __len__(self) -> int:
+        return len(self.build_batches())
+
+
+# ---------------------------------------------------------------------------
+# Picklable Lazy PVVSHD02 Single-Tower Dataset
+# ---------------------------------------------------------------------------
+
+
+class V2TowerShardDataset:
+    """Picklable lazy-mmap PyTorch Dataset emitting `Struct3dV2SampleRecord` or `EvoV2SampleRecord`."""
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        shard_files: tuple[str, ...],
+        metas: list[V2SampleIndexMeta],
+        *,
+        tower_kind: IndependentTowerKind,
+        model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
+        is_training: bool,
+        dropout_cfg: ModalityDropoutConfig,
+        partner_dropout_prob: float = 0.50,
+        pocket_dropout_prob: float = 0.50,
+        base_seed: int = 42,
+        eval_msa_col_mask_prob: float = 0.0,
+    ) -> None:
+        self.shard_dir = str(Path(shard_dir))
+        self.shard_files = shard_files
+        self.metas = metas
+        self.tower_kind = tower_kind
+        self.model_cfg = model_cfg
+        self.is_training = is_training
+        self.dropout_cfg = dropout_cfg
+        self.partner_dropout_prob = float(partner_dropout_prob)
+        self.pocket_dropout_prob = float(pocket_dropout_prob)
+        self.base_seed = int(base_seed)
+        self.eval_msa_col_mask_prob = float(eval_msa_col_mask_prob)
+        self.epoch = 0
+        self._cache: LazyWorkerShardCache | None = None
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def _get_cache(self) -> LazyWorkerShardCache:
+        if self._cache is None:
+            self._cache = LazyWorkerShardCache(self.shard_dir, self.shard_files)
+        return self._cache
+
+    def close(self) -> None:
+        if self._cache is not None:
+            self._cache.close()
+            self._cache = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_cache"] = None
+        return state
+
+    def __len__(self) -> int:
+        return len(self.metas)
+
+    def __getitem__(
+        self,
+        item: int | EpochSampleIndex | tuple[int, ...],
+    ) -> Struct3dV2SampleRecord | EvoV2SampleRecord:
+        if isinstance(item, EpochSampleIndex):
+            idx = item.sample_idx
+            epoch = item.epoch
+        elif isinstance(item, tuple):
+            idx = int(item[0])
+            epoch = int(item[1]) if len(item) >= 2 else self.epoch
+        else:
+            idx = int(item)
+            epoch = self.epoch
+
+        meta = self.metas[idx]
+        shard = self._get_cache().get_shard(meta.shard_idx)
+        sample = shard.sample(meta.record_idx)
+        if self.is_training:
+            rng: np.random.Generator | None = make_sample_rng(self.base_seed, epoch, idx)
+        elif self.eval_msa_col_mask_prob > 0.0:
+            rng = make_sample_rng(self.base_seed, 0, idx)
+        else:
+            rng = None
+
+        if self.tower_kind is IndependentTowerKind.STRUCT_3D:
+            assert isinstance(self.model_cfg, Struct3dTowerV2Config)
+            return build_struct3d_v2_sample_numpy(
+                sample,
+                is_training=self.is_training,
+                model_cfg=self.model_cfg,
+                dropout_cfg=self.dropout_cfg,
+                partner_dropout_prob=self.partner_dropout_prob if self.is_training else 0.0,
+                pocket_dropout_prob=self.pocket_dropout_prob if self.is_training else 0.0,
+                rng=rng,
+            )
+        assert isinstance(self.model_cfg, EvoTowerV2Config)
+        return build_evo_v2_sample_numpy(
+            sample,
+            is_training=self.is_training,
+            model_cfg=self.model_cfg,
+            dropout_cfg=self.dropout_cfg,
+            rng=rng,
+            eval_msa_col_mask_prob=self.eval_msa_col_mask_prob,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Startup-Preloaded Diagnostic On-GPU `vep_disjoint_dev` Panel
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PreloadedV2DevPanel:
+    """In-RAM preloaded `pvvshd02` 102-protein disjoint dev panel (`< 60 MiB` RAM)."""
+
+    tower_kind: IndependentTowerKind
+    regime_name: str  # "3d_only" for struct3d, "msa_only" for evo
+    dataset: DisjointDevDataset
+    samples: tuple[Struct3dV2SampleRecord | EvoV2SampleRecord, ...]
+    s669_slices: dict[str, set[str]]
+    clinvar_slices: dict[str, set[str]]
+
+
+def preload_v2_dev_panel(
+    dev_dir: str | Path,
+    *,
+    tower_kind: IndependentTowerKind,
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
+) -> PreloadedV2DevPanel:
+    """Loads `pvvshd02` disjoint dev records once at startup (fail-fast before Epoch 1)."""
+    ds = load_disjoint_dev_dataset(dev_dir, pvvshd_subdir="pvvshd02")
+    shard_dir = ds.pvvshd_dir if ds.pvvshd_dir is not None else ds.pvvshd01_dir
+    drop_cfg = ModalityDropoutConfig()
+
+    bimodal_accs: set[str] = set()
+    high_neff_accs: set[str] = set()
+    samples: list[Struct3dV2SampleRecord | EvoV2SampleRecord] = []
+
+    with PvvshdCorpus(shard_dir) as corpus:
+        if corpus.format_version != PVVSHD_V2_VERSION:
+            raise ValueError(
+                f"--dev-dir pvvshd02 requires PVVSHD02 (format_version=2), "
+                f"got format_version={corpus.format_version} in {shard_dir}"
+            )
+        for idx in range(len(corpus)):
+            view = corpus[idx]
+            acc = view.accession
+            flags = int(view.record["aux_flags"])
+            has_3d = (flags & int(AuxPresenceFlags.HAS_3D_COORDS)) != 0
+            has_msa = (flags & int(AuxPresenceFlags.HAS_MSA)) != 0
+            if acc in ds.proteins and has_3d and has_msa:
+                bimodal_accs.add(acc)
+                n_eff_full = float(view.record["n_eff_tier_f16"][int(MsaDepthTier.FULL)])
+                if math.isfinite(n_eff_full) and n_eff_full >= S669_HIGH_NEFF_THRESHOLD:
+                    high_neff_accs.add(acc)
+                if tower_kind is IndependentTowerKind.STRUCT_3D:
+                    assert isinstance(model_cfg, Struct3dTowerV2Config)
+                    samples.append(
+                        build_struct3d_v2_sample_numpy(
+                            view,
+                            is_training=False,
+                            model_cfg=model_cfg,
+                            dropout_cfg=drop_cfg,
+                            partner_dropout_prob=0.0,
+                            pocket_dropout_prob=0.0,
+                        )
+                    )
+                else:
+                    assert isinstance(model_cfg, EvoTowerV2Config)
+                    samples.append(
+                        build_evo_v2_sample_numpy(
+                            view,
+                            is_training=False,
+                            model_cfg=model_cfg,
+                            dropout_cfg=drop_cfg,
+                        )
+                    )
+            del view
+
+    if not samples:
+        raise ValueError(f"Preloaded dev panel at {dev_dir} yielded 0 matching bimodal proteins")
+
+    s669_slices = {
+        "all": {acc for acc in bimodal_accs if ds.proteins[acc].axis == "s669"},
+        "high_neff": {acc for acc in bimodal_accs if ds.proteins[acc].axis == "s669" and acc in high_neff_accs},
+        "unseen_fold_only": {
+            acc for acc in bimodal_accs if ds.proteins[acc].axis == "s669" and ds.proteins[acc].is_fold_held_out
+        },
+        "unseen_strict_30pct": {
+            acc for acc in bimodal_accs if ds.proteins[acc].axis == "s669" and ds.proteins[acc].is_unseen_strict
+        },
+    }
+    clinvar_slices = {
+        "all": {acc for acc in bimodal_accs if ds.proteins[acc].axis == "clinvar"},
+        "unseen_fold_only": {
+            acc for acc in bimodal_accs if ds.proteins[acc].axis == "clinvar" and ds.proteins[acc].is_fold_held_out
+        },
+        "unseen_strict_30pct": {
+            acc for acc in bimodal_accs if ds.proteins[acc].axis == "clinvar" and ds.proteins[acc].is_unseen_strict
+        },
+    }
+    regime_name = "3d_only" if tower_kind is IndependentTowerKind.STRUCT_3D else "msa_only"
+    return PreloadedV2DevPanel(
+        tower_kind=tower_kind,
+        regime_name=regime_name,
+        dataset=ds,
+        samples=tuple(samples),
+        s669_slices=s669_slices,
+        clinvar_slices=clinvar_slices,
+    )
+
+
+@torch.no_grad()
+def evaluate_preloaded_v2_dev_panel(
+    model: Struct3dTowerV2 | EvoTowerV2,
+    dev_panel: PreloadedV2DevPanel,
+    *,
+    device: torch.device,
+    amp_mode: str = "none",
+    max_tokens: int = 8_192,
+) -> dict[str, Any]:
+    """Runs fast in-process on-GPU diagnostic `vep_disjoint_dev` evaluation (~1-3s on A100)."""
+    t0 = time.perf_counter()
+    if dev_panel.tower_kind is IndependentTowerKind.STRUCT_3D:
+        assert isinstance(model, Struct3dTowerV2)
+        smap, sigma_map = score_struct3d_v2_samples_with_rms(
+            model,
+            device,
+            list(dev_panel.samples),  # type: ignore[arg-type]
+            amp_mode=amp_mode,
+            max_tokens=max_tokens,
+        )
+    else:
+        assert isinstance(model, EvoTowerV2)
+        smap, sigma_map = score_evo_v2_samples_with_rms(
+            model,
+            device,
+            list(dev_panel.samples),  # type: ignore[arg-type]
+            amp_mode=amp_mode,
+            max_tokens=max_tokens,
+        )
+
+    s669_res = {
+        sl_name: _evaluate_s669_slice(list(dev_panel.dataset.s669_mutations), smap, sl_accs)
+        for sl_name, sl_accs in dev_panel.s669_slices.items()
+    }
+    clin_res = {
+        sl_name: _evaluate_clinvar_slice(list(dev_panel.dataset.clinvar_mutations), smap, sl_accs)
+        for sl_name, sl_accs in dev_panel.clinvar_slices.items()
+    }
+    sig_vals = list(sigma_map.values())
+    return {
+        "regime": dev_panel.regime_name,
+        "num_proteins": len(smap),
+        "logit_rms_mean": float(np.mean(sig_vals)) if sig_vals else None,
+        "elapsed_secs": round(time.perf_counter() - t0, 3),
+        "s669": s669_res,
+        "clinvar_disjoint_50": clin_res,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Unseen-Fold Validation & Scale/WT-Sharpening Vital Signs
+# ---------------------------------------------------------------------------
+
+
+def _move_batch(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    return {k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+
+
+def _collate_for_tower(tower_kind: IndependentTowerKind) -> Any:
+    return collate_struct3d_v2_batch if tower_kind is IndependentTowerKind.STRUCT_3D else collate_evo_v2_batch
+
+
+@torch.no_grad()
+def evaluate_v2_masked_msa_probe(
+    model: EvoTowerV2,
+    shard_dir: str | Path,
+    shard_files: tuple[str, ...],
+    val_metas: list[V2SampleIndexMeta],
+    *,
+    device: torch.device,
+    eval_max_tokens: int = 16_384,
+    max_batch_size: int = 32,
+    num_workers: int = 0,
+    use_bf16: bool = False,
+    multiprocessing_context: Any = None,
+    mask_prob: float = MASKED_MSA_PROBE_PROB,
+    seed: int = MASKED_MSA_PROBE_SEED,
+) -> dict[str, Any]:
+    """Deterministic fixed-seed 25%-masked `deep_msa_kl` probe on unseen `val_fold` for `EvoTowerV2`."""
+    if not val_metas:
+        return {
+            "mask_prob": float(mask_prob),
+            "seed": int(seed),
+            "num_proteins": 0,
+            "num_masked_residues": 0,
+            "val_masked_msa_probe_kl": None,
+        }
+
+    ds = V2TowerShardDataset(
+        shard_dir=shard_dir,
+        shard_files=shard_files,
+        metas=val_metas,
+        tower_kind=IndependentTowerKind.EVO_MSA,
+        model_cfg=model.cfg,
+        is_training=False,
+        dropout_cfg=ModalityDropoutConfig(),
+        base_seed=seed,
+        eval_msa_col_mask_prob=mask_prob,
+    )
+    sampler = V2TokenBudgetBatchSampler(
+        metas=val_metas,
+        tower_kind=IndependentTowerKind.EVO_MSA,
+        max_tokens=eval_max_tokens,
+        max_batch_size=max_batch_size,
+        max_effective_len=None,
+        stratum_weights=None,
+        shuffle=False,
+        bucket_jitter=0.0,
+    )
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        collate_fn=collate_evo_v2_batch,
+        pin_memory=(device.type == "cuda"),
+        worker_init_fn=(v2_dataloader_worker_init if num_workers > 0 else None),
+        multiprocessing_context=(multiprocessing_context if num_workers > 0 else None),
+    )
+
+    was_training = model.training
+    model.eval()
+    num_proteins = 0
+    kl_sum = 0.0
+    kl_cnt = 0.0
+    amp_enabled = use_bf16 and device.type == "cuda"
+    try:
+        for batch_cpu in loader:
+            batch = _move_batch(batch_cpu, device)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                outputs = model(batch, return_aux=False)
+            res_mask = batch["res_mask"]
+            msa_col_masked = batch["msa_col_masked"].to(torch.bool)
+            wt_cond = potts_conditional_logits(
+                outputs.h_i, outputs.J_ij, batch["nbr_idx"], batch["edge_mask"], batch["aa_u8"]
+            )
+            log_p = F.log_softmax(wt_cond, dim=-1)
+            deep_aa = batch["deep_aa_target"]
+            deep_valid = (
+                batch["deep_msa_valid"]
+                & res_mask
+                & batch["has_msa"].unsqueeze(1)
+                & torch.all(torch.isfinite(deep_aa), dim=-1)
+                & msa_col_masked
+            )
+            safe_q = torch.where(deep_valid.unsqueeze(-1), deep_aa.clamp(0.0, 1.0), torch.zeros_like(deep_aa))
+            q_c = safe_q.clamp_min(_KL_EPS)
+            kl = torch.where(safe_q > 0.0, safe_q * (torch.log(q_c) - log_p), torch.zeros_like(log_p)).sum(dim=-1)
+            df = deep_valid.to(torch.float32)
+            s_val, c_val = torch.stack([(kl * df).sum(), df.sum()]).cpu().tolist()
+            kl_sum += s_val
+            kl_cnt += c_val
+            num_proteins += int(res_mask.shape[0])
+    finally:
+        shutdown_dataloader_workers(loader)
+        ds.close()
+        if was_training:
+            model.train()
+
+    return {
+        "mask_prob": float(mask_prob),
+        "seed": int(seed),
+        "num_proteins": num_proteins,
+        "num_masked_residues": int(kl_cnt),
+        "val_masked_msa_probe_kl": (kl_sum / kl_cnt) if kl_cnt > 0.0 else None,
+    }
+
+
+@torch.no_grad()
+def evaluate_v2_tower_validation(
+    model: Struct3dTowerV2 | EvoTowerV2,
+    shard_dir: str | Path,
+    shard_files: tuple[str, ...],
+    val_metas: list[V2SampleIndexMeta],
+    *,
+    tower_kind: IndependentTowerKind,
+    device: torch.device,
+    eval_max_tokens: int = 16_384,
+    max_batch_size: int = 32,
+    num_workers: int = 0,
+    use_bf16: bool = False,
+    multiprocessing_context: Any = None,
+) -> dict[str, Any]:
+    """Runs full unseen-fold validation & logs scale/WT-sharpening vital signs + masked probe (Evo)."""
+    if not val_metas:
+        return {
+            "tower_kind": tower_kind.value,
+            "num_proteins": 0,
+            "val_wt_nll": None,
+            "val_wt_ppl": None,
+            "val_wt_rec": None,
+            "val_homolog_nll": None,
+            "val_deep_msa_kl": None,
+            "val_indel_hmm_bce": None,
+            "val_ins_aa_kl": None,
+            "val_logit_rms": None,
+            "val_masked_msa_probe_kl": None,
+        }
+
+    max_p = model.cfg.max_partner_nodes if isinstance(model, Struct3dTowerV2) else 0
+    ds = V2TowerShardDataset(
+        shard_dir=shard_dir,
+        shard_files=shard_files,
+        metas=val_metas,
+        tower_kind=tower_kind,
+        model_cfg=model.cfg,
+        is_training=False,
+        dropout_cfg=ModalityDropoutConfig(),
+        partner_dropout_prob=0.0,
+        pocket_dropout_prob=0.0,
+    )
+    sampler = V2TokenBudgetBatchSampler(
+        metas=val_metas,
+        tower_kind=tower_kind,
+        max_tokens=eval_max_tokens,
+        max_batch_size=max_batch_size,
+        max_effective_len=None,
+        max_partner_nodes=max_p,
+        stratum_weights=None,
+        shuffle=False,
+        bucket_jitter=0.0,
+    )
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        collate_fn=_collate_for_tower(tower_kind),
+        pin_memory=(device.type == "cuda"),
+        worker_init_fn=(v2_dataloader_worker_init if num_workers > 0 else None),
+        multiprocessing_context=(multiprocessing_context if num_workers > 0 else None),
+    )
+
+    was_training = model.training
+    model.eval()
+    amp_enabled = use_bf16 and device.type == "cuda"
+
+    num_proteins = 0
+    wt_nll_sum = 0.0
+    wt_correct = 0.0
+    wt_cnt = 0.0
+    hom_nll_sum = 0.0
+    hom_cnt = 0.0
+    deep_kl_sum = 0.0
+    deep_cnt = 0.0
+    hmm_bce_sum = 0.0
+    hmm_cnt = 0.0
+    ins_kl_sum = 0.0
+    ins_cnt = 0.0
+    rms_sum = 0.0
+    rms_cnt = 0
+
+    try:
+        for batch_cpu in loader:
+            batch = _move_batch(batch_cpu, device)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                outputs = model(batch, return_aux=False)
+
+            res_mask = batch["res_mask"]
+            aa_u8 = batch["aa_u8"]
+            has_msa = batch["has_msa"]
+            aux_site_flags = batch["aux_site_flags"]
+            k_q = int(outputs.J_ij.shape[2])
+
+            if tower_kind is IndependentTowerKind.STRUCT_3D:
+                nbr_q, edge_q, _ = quarantine_struct3d_query_edges(
+                    nbr_idx=batch["nbr_idx"],
+                    edge_mask=batch["edge_mask"],
+                    rev_edge_slot=batch["rev_edge_slot"],
+                    same_chain=batch["same_chain"],
+                    query_lengths=batch["query_lengths"],
+                    k_query=k_q,
+                )
+            else:
+                nbr_q = batch["nbr_idx"]
+                edge_q = batch["edge_mask"]
+
+            num_proteins += int(res_mask.shape[0])
+
+            # 1. WT conditional logits + RMS vital sign + WT NLL / rec
+            wt_cond = potts_conditional_logits(outputs.h_i, outputs.J_ij, nbr_q, edge_q, aa_u8)
+            sigmas = compute_tower_rms_scale(outputs.h_i, outputs.J_ij, nbr_q, edge_q, aa_u8, res_mask)
+            wt_log_p = F.log_softmax(wt_cond, dim=-1)
+            wt_valid = res_mask & (aa_u8 >= 0) & (aa_u8 < NUM_AA_CHANNELS)
+            safe_wt = torch.where(wt_valid, aa_u8, torch.zeros_like(aa_u8))
+            wt_nll = -torch.gather(wt_log_p, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+            wt_vf = wt_valid.to(torch.float32)
+            wt_cor = ((wt_cond.argmax(dim=-1) == safe_wt) & wt_valid).to(torch.float32)
+
+            # 2. Multi-homolog NLL
+            homolog_aa = batch["homolog_aa_u8"]
+            homolog_valid = batch["homolog_valid"]
+            active_slots = [
+                s for s in range(int(batch_cpu["homolog_valid"].shape[1]))
+                if bool(batch_cpu["homolog_valid"][:, s].any().item())
+            ]
+            h_nll_acc = wt_cond.new_tensor(0.0)
+            h_cnt_acc = wt_cond.new_tensor(0.0)
+            for slot in active_slots:
+                row_ok = homolog_valid[:, slot] & has_msa
+                h_seq = homolog_aa[:, slot, :]
+                h_v = res_mask & row_ok.unsqueeze(1) & (h_seq >= 0) & (h_seq < NUM_AA_CHANNELS)
+                safe_h = torch.where(h_v, h_seq, torch.zeros_like(h_seq))
+                h_cond = potts_conditional_logits(outputs.h_i, outputs.J_ij, nbr_q, edge_q, h_seq)
+                h_lp = F.log_softmax(h_cond, dim=-1)
+                h_n = -torch.gather(h_lp, dim=-1, index=safe_h.unsqueeze(-1)).squeeze(-1)
+                hf = h_v.to(torch.float32)
+                h_nll_acc = h_nll_acc + (h_n * hf).sum()
+                h_cnt_acc = h_cnt_acc + hf.sum()
+
+            # 3. Deep-MSA KL
+            deep_aa = batch["deep_aa_target"]
+            deep_v = (
+                batch["deep_msa_valid"]
+                & res_mask
+                & has_msa.unsqueeze(1)
+                & torch.all(torch.isfinite(deep_aa), dim=-1)
+            )
+            safe_q = torch.where(deep_v.unsqueeze(-1), deep_aa.clamp(0.0, 1.0), torch.zeros_like(deep_aa))
+            q_c = safe_q.clamp_min(_KL_EPS)
+            dk = torch.where(safe_q > 0.0, safe_q * (torch.log(q_c) - wt_log_p), torch.zeros_like(wt_log_p)).sum(dim=-1)
+            df = deep_v.to(torch.float32)
+
+            # 4. Affine Durbin Profile-HMM BCE
+            has_col = (aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+            hmm_raw = batch["indel_hmm_trans"]
+            hmm_u8 = batch["indel_hmm_valid"].to(torch.long)
+            shifts = torch.arange(NUM_INDEL_HMM_CHANNELS, device=device, dtype=torch.long)
+            hmm_v4 = (
+                (res_mask & has_msa.unsqueeze(1) & has_col).unsqueeze(-1)
+                & (((hmm_u8.unsqueeze(-1) >> shifts) & 1) != 0)
+                & torch.isfinite(hmm_raw)
+            )
+            safe_hmm = torch.where(hmm_v4, hmm_raw, torch.zeros_like(hmm_raw)).clamp(0.0, 1.0)
+            bce4 = F.binary_cross_entropy_with_logits(outputs.indel_hmm_logits, safe_hmm, reduction="none")
+            hf4 = hmm_v4.to(torch.float32)
+
+            # 5. Insertion AA KL
+            ins_u8 = batch["indel_ins_aa_u8"].to(torch.long)
+            ins_v = res_mask & has_msa.unsqueeze(1) & has_col & (ins_u8.sum(dim=-1) == 255)
+            q_ins = torch.where(
+                ins_v.unsqueeze(-1), ins_u8.to(torch.float32) * (1.0 / 255.0), torch.zeros_like(outputs.ins_aa_logits)
+            )
+            ins_lp = F.log_softmax(outputs.ins_aa_logits, dim=-1)
+            q_ic = q_ins.clamp_min(_KL_EPS)
+            ik = torch.where(q_ins > 0.0, q_ins * (torch.log(q_ic) - ins_lp), torch.zeros_like(ins_lp)).sum(dim=-1)
+            ivf = ins_v.to(torch.float32)
+
+            vals = torch.stack(
+                [
+                    (wt_nll * wt_vf).sum(),
+                    wt_cor.sum(),
+                    wt_vf.sum(),
+                    h_nll_acc,
+                    h_cnt_acc,
+                    (dk * df).sum(),
+                    df.sum(),
+                    (bce4 * hf4).sum(),
+                    hf4.sum(),
+                    (ik * ivf).sum(),
+                    ivf.sum(),
+                    sigmas.sum(),
+                ]
+            ).cpu().tolist()
+
+            wt_nll_sum += vals[0]
+            wt_correct += vals[1]
+            wt_cnt += vals[2]
+            hom_nll_sum += vals[3]
+            hom_cnt += vals[4]
+            deep_kl_sum += vals[5]
+            deep_cnt += vals[6]
+            hmm_bce_sum += vals[7]
+            hmm_cnt += vals[8]
+            ins_kl_sum += vals[9]
+            ins_cnt += vals[10]
+            rms_sum += vals[11]
+            rms_cnt += int(sigmas.numel())
+    finally:
+        shutdown_dataloader_workers(loader)
+        ds.close()
+        if was_training:
+            model.train()
+
+    val_wt_nll = (wt_nll_sum / wt_cnt) if wt_cnt > 0.0 else None
+    val_wt_ppl = float(math.exp(min(val_wt_nll, 20.0))) if val_wt_nll is not None else None
+    val_wt_rec = (wt_correct / wt_cnt) if wt_cnt > 0.0 else None
+    val_hom_nll = (hom_nll_sum / hom_cnt) if hom_cnt > 0.0 else None
+    val_deep_kl = (deep_kl_sum / deep_cnt) if deep_cnt > 0.0 else None
+    val_hmm_bce = (hmm_bce_sum / hmm_cnt) if hmm_cnt > 0.0 else None
+    val_ins_kl = (ins_kl_sum / ins_cnt) if ins_cnt > 0.0 else None
+    val_logit_rms = (rms_sum / float(rms_cnt)) if rms_cnt > 0 else None
+
+    masked_probe: dict[str, Any] | None = None
+    val_masked_probe_kl: float | None = None
+    if tower_kind is IndependentTowerKind.EVO_MSA:
+        assert isinstance(model, EvoTowerV2)
+        masked_probe = evaluate_v2_masked_msa_probe(
+            model=model,
+            shard_dir=shard_dir,
+            shard_files=shard_files,
+            val_metas=val_metas,
+            device=device,
+            eval_max_tokens=eval_max_tokens,
+            max_batch_size=max_batch_size,
+            num_workers=num_workers,
+            use_bf16=use_bf16,
+            multiprocessing_context=multiprocessing_context,
+        )
+        val_masked_probe_kl = masked_probe.get("val_masked_msa_probe_kl")
+
+    return {
+        "tower_kind": tower_kind.value,
+        "num_proteins": num_proteins,
+        "val_wt_nll": val_wt_nll,
+        "val_wt_ppl": val_wt_ppl,
+        "val_wt_rec": val_wt_rec,
+        "val_homolog_nll": val_hom_nll,
+        "val_deep_msa_kl": val_deep_kl,
+        "val_indel_hmm_bce": val_hmm_bce,
+        "val_ins_aa_kl": val_ins_kl,
+        "val_logit_rms": val_logit_rms,
+        "val_masked_msa_probe_kl": val_masked_probe_kl,
+        "masked_msa_probe": masked_probe,
+    }
+
+
+def compute_v2_select_metric(val_report: dict[str, Any], select_metric: V2SelectMetric | str) -> float:
+    """Computes lower-is-better tower-specific checkpoint selection scalar (`INV-V2-SELECT-METRIC-4`)."""
+    metric = select_metric if isinstance(select_metric, V2SelectMetric) else V2SelectMetric(str(select_metric))
+    if metric is V2SelectMetric.STRUCT3D_WT_NLL:
+        v = val_report.get("val_wt_nll")
+        return float(v) if (v is not None and math.isfinite(float(v))) else float("inf")
+    if metric is V2SelectMetric.STRUCT3D_HOMOLOG_PLUS_KL:
+        h = val_report.get("val_homolog_nll")
+        k = val_report.get("val_deep_msa_kl")
+        if h is not None and k is not None and math.isfinite(float(h)) and math.isfinite(float(k)) and float(h) > 0.0:
+            return float(h) + 0.5 * float(k)
+        v = val_report.get("val_wt_nll")
+        return float(v) if (v is not None and math.isfinite(float(v))) else float("inf")
+    if metric is V2SelectMetric.EVO_HOMOLOG_NLL:
+        v = val_report.get("val_homolog_nll")
+        return float(v) if (v is not None and math.isfinite(float(v))) else float("inf")
+    if metric is V2SelectMetric.EVO_MASKED_COMPOSITE:
+        h = val_report.get("val_homolog_nll")
+        m = val_report.get("val_masked_msa_probe_kl")
+        if h is None or m is None:
+            return float("inf")
+        hf, mf = float(h), float(m)
+        if not (math.isfinite(hf) and math.isfinite(mf)):
+            return float("inf")
+        return hf + 0.5 * mf
+    raise ValueError(f"Unsupported V2SelectMetric: {select_metric!r}")
+
+
+# ---------------------------------------------------------------------------
+# Typed Training Config, Strict `--resume`, `--smoke-step` & Main Loop
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class V2TrainConfig:
+    """Immutable single-tower training configuration persisted inside `PVVEP02` checkpoints."""
+
+    tower_kind: IndependentTowerKind = IndependentTowerKind.STRUCT_3D
+    val_fold: int = 1
+    epochs: int = 100
+    lr: float = 1.0e-3
+    lr_min: float = 2.0e-5
+    warmup_steps: int = 500
+    weight_decay: float = 1.0e-2
+    grad_clip_norm: float = 1.0
+    ema_decay: float = 0.999
+    amp: str = "bf16"
+    compile_model: bool = False
+    seed: int = 42
+    num_workers: int = 8
+    max_nonfinite_steps: int = 20
+    eval_every: int = 5
+    dev_eval_epochs: tuple[int, ...] = DEFAULT_DEV_EVAL_EPOCHS
+    save_snapshot_epochs: tuple[int, ...] = ()
+    select_metric: V2SelectMetric | None = None
+    partner_dropout_prob: float = 0.50
+    pocket_dropout_prob: float = 0.50
+    max_smoke_vram_gib: float = DEFAULT_MAX_SMOKE_VRAM_GIB
+    max_train_samples: int | None = None
+    max_val_samples: int | None = None
+    batch: TokenBatchConfig = TokenBatchConfig()
+    stratum_weights: StratumWeightsConfig = StratumWeightsConfig()
+    dropout_cfg: ModalityDropoutConfig = ModalityDropoutConfig(
+        msa_col_mask_prob=0.25,
+        shallow_shell_drop_prob=0.50,
+    )
+    loss_weights: V2LossWeights | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tower_kind, IndependentTowerKind):
+            object.__setattr__(self, "tower_kind", IndependentTowerKind(str(self.tower_kind)))
+        if not (0 <= self.val_fold < NUM_CV_FOLDS):
+            raise ValueError(f"val_fold must be in 0..{NUM_CV_FOLDS - 1}, got {self.val_fold}")
+        if self.epochs < 1:
+            raise ValueError(f"epochs must be >= 1, got {self.epochs}")
+        if self.amp not in ("bf16", "none"):
+            raise ValueError(f"amp must be 'bf16' or 'none', got {self.amp!r}")
+        if not (0.0 <= self.ema_decay < 1.0):
+            raise ValueError(f"ema_decay must be in [0.0, 1.0), got {self.ema_decay}")
+        if self.lr_min <= 0.0 or self.lr_min > self.lr:
+            raise ValueError(f"Invalid LR bounds lr={self.lr}, lr_min={self.lr_min}")
+        if self.max_nonfinite_steps < 1:
+            raise ValueError("max_nonfinite_steps must be >= 1")
+        if self.eval_every < 1:
+            raise ValueError(f"eval_every must be >= 1, got {self.eval_every}")
+        if not (0.0 <= self.partner_dropout_prob <= 1.0):
+            raise ValueError(f"partner_dropout_prob must be in [0, 1], got {self.partner_dropout_prob}")
+        if not (0.0 <= self.pocket_dropout_prob <= 1.0):
+            raise ValueError(f"pocket_dropout_prob must be in [0, 1], got {self.pocket_dropout_prob}")
+        if not math.isfinite(self.max_smoke_vram_gib) or self.max_smoke_vram_gib <= 0.0:
+            raise ValueError(f"max_smoke_vram_gib must be finite > 0, got {self.max_smoke_vram_gib}")
+
+        metric = (
+            default_select_metric_for_tower(self.tower_kind)
+            if self.select_metric is None
+            else validate_select_metric_for_tower(self.tower_kind, self.select_metric)
+        )
+        object.__setattr__(self, "select_metric", metric)
+
+        lw = V2LossWeights.for_tower(self.tower_kind) if self.loss_weights is None else self.loss_weights
+        if self.tower_kind is IndependentTowerKind.EVO_MSA:
+            if lw.w_potts_wt != 0.0:
+                raise ValueError(f"EvoTowerV2 requires w_potts_wt == 0.0, got {lw.w_potts_wt}")
+            if lw.msa_supervision_policy is not MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY:
+                raise ValueError("EvoTowerV2 requires MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY")
+        object.__setattr__(self, "loss_weights", lw)
+
+    @property
+    def resolved_select_metric(self) -> V2SelectMetric:
+        assert self.select_metric is not None
+        return self.select_metric
+
+    @property
+    def resolved_loss_weights(self) -> V2LossWeights:
+        assert self.loss_weights is not None
+        return self.loss_weights
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tower_kind": self.tower_kind.value,
+            "val_fold": self.val_fold,
+            "epochs": self.epochs,
+            "lr": self.lr,
+            "lr_min": self.lr_min,
+            "warmup_steps": self.warmup_steps,
+            "weight_decay": self.weight_decay,
+            "grad_clip_norm": self.grad_clip_norm,
+            "ema_decay": self.ema_decay,
+            "amp": self.amp,
+            "compile_model": self.compile_model,
+            "seed": self.seed,
+            "num_workers": self.num_workers,
+            "max_nonfinite_steps": self.max_nonfinite_steps,
+            "eval_every": self.eval_every,
+            "dev_eval_epochs": list(self.dev_eval_epochs),
+            "save_snapshot_epochs": list(self.save_snapshot_epochs),
+            "select_metric": self.resolved_select_metric.value,
+            "partner_dropout_prob": self.partner_dropout_prob,
+            "pocket_dropout_prob": self.pocket_dropout_prob,
+            "max_smoke_vram_gib": self.max_smoke_vram_gib,
+            "max_train_samples": self.max_train_samples,
+            "max_val_samples": self.max_val_samples,
+            "batch": asdict(self.batch),
+            "stratum_weights": asdict(self.stratum_weights),
+            "dropout_cfg": asdict(self.dropout_cfg),
+            "loss_weights": self.resolved_loss_weights.to_dict(),
+        }
+
+
+def _build_v2_model(
+    tower_kind: IndependentTowerKind,
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
+) -> Struct3dTowerV2 | EvoTowerV2:
+    if tower_kind is IndependentTowerKind.STRUCT_3D:
+        if not isinstance(model_cfg, Struct3dTowerV2Config):
+            raise TypeError(f"Expected Struct3dTowerV2Config, got {type(model_cfg).__name__}")
+        return Struct3dTowerV2(model_cfg)
+    if not isinstance(model_cfg, EvoTowerV2Config):
+        raise TypeError(f"Expected EvoTowerV2Config, got {type(model_cfg).__name__}")
+    return EvoTowerV2(model_cfg)
+
+
+def validate_v2_resume_compat(
+    ckpt: dict[str, Any],
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
+    train_cfg: V2TrainConfig,
+) -> None:
+    """Fail-closed `--resume` compatibility check over `(model_arch, tower_kind, model_config, val_fold, select_metric_name)`."""
+    expected_arch = train_cfg.tower_kind.model_arch
+    saved_arch = ckpt.get("model_arch") or (ckpt.get("model_config") or {}).get("model_arch")
+    if saved_arch != expected_arch:
+        raise ValueError(
+            f"--resume model_arch mismatch: checkpoint has {saved_arch!r}, expected {expected_arch!r}"
+        )
+    saved_tower = ckpt.get("tower_kind") or (ckpt.get("model_config") or {}).get("tower_kind")
+    if saved_tower != train_cfg.tower_kind.value:
+        raise ValueError(
+            f"--resume tower_kind mismatch: checkpoint has {saved_tower!r}, expected {train_cfg.tower_kind.value!r}"
+        )
+
+    saved_m = ckpt.get("model_config", {})
+    cur_m = model_cfg.to_dict()
+    compare_keys = [
+        "hidden_dim",
+        "msg_dim",
+        "ffn_dim",
+        "j_head_hidden",
+        "global_ctx_bottleneck",
+        "num_layers",
+        "k_neighbors",
+        "max_rel_pos",
+    ]
+    if train_cfg.tower_kind is IndependentTowerKind.STRUCT_3D:
+        compare_keys.extend(["partner_k_neighbors", "max_partner_nodes", "num_rbf"])
+    for key in compare_keys:
+        if int(saved_m.get(key, -1)) != int(cur_m[key]):
+            raise ValueError(
+                f"--resume model_config mismatch on {key}: checkpoint has {saved_m.get(key)}, current has {cur_m[key]}"
+            )
+
+    saved_t = ckpt.get("train_config", {})
+    if int(saved_t.get("val_fold", -1)) != train_cfg.val_fold:
+        raise ValueError(
+            f"--resume val_fold mismatch: checkpoint has {saved_t.get('val_fold')}, current has {train_cfg.val_fold}"
+        )
+
+    saved_metric = ckpt.get("select_metric_name", saved_t.get("select_metric"))
+    if saved_metric != train_cfg.resolved_select_metric.value:
+        raise ValueError(
+            f"--resume select_metric_name mismatch: checkpoint has {saved_metric!r}, "
+            f"current has {train_cfg.resolved_select_metric.value!r}"
+        )
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_bytes(path, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+
+
+def is_authoritative_v2_eval_best(
+    eval_best_path: Path,
+    best_ckpt_path: Path,
+    *,
+    expected_arch: str,
+    expected_select_metric: str,
+) -> bool:
+    if not eval_best_path.is_file() or not best_ckpt_path.is_file():
+        return False
+    try:
+        data = json.loads(eval_best_path.read_text(encoding="utf-8"))
+        best_ckpt = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+    except Exception:
+        return False
+    if not isinstance(data, dict) or not isinstance(best_ckpt, dict):
+        return False
+    meta = data.get("checkpoint_meta")
+    if not isinstance(meta, dict):
+        return False
+    return (
+        meta.get("model_arch") == expected_arch
+        and meta.get("select_metric_name") == expected_select_metric
+        and meta.get("best_epoch") == best_ckpt.get("best_epoch", best_ckpt.get("epoch"))
+        and meta.get("best_step") == best_ckpt.get("best_step", best_ckpt.get("global_step"))
+    )
+
+
+def finalize_v2_eval_best_json(
+    *,
+    out_dir: Path,
+    tower_kind: IndependentTowerKind,
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
+    train_cfg: V2TrainConfig,
+    shard_dir: str | Path,
+    shard_files: tuple[str, ...],
+    val_metas: list[V2SampleIndexMeta],
+    device: torch.device,
+    use_bf16: bool,
+    dev_panel: PreloadedV2DevPanel | None = None,
+    multiprocessing_context: Any = None,
+) -> dict[str, Any] | None:
+    """Authoritative post-training `eval_best.json` finalization from `best.pt` EMA weights."""
+    best_ckpt_path = out_dir / "best.pt"
+    eval_best_path = out_dir / "eval_best.json"
+    if not best_ckpt_path.is_file():
+        return None
+    if is_authoritative_v2_eval_best(
+        eval_best_path,
+        best_ckpt_path,
+        expected_arch=tower_kind.model_arch,
+        expected_select_metric=train_cfg.resolved_select_metric.value,
+    ):
+        return json.loads(eval_best_path.read_text(encoding="utf-8"))
+
+    best_ckpt = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+    eval_model = _build_v2_model(tower_kind, model_cfg).to(device)
+    raw_sd = best_ckpt.get("ema_state_dict") or best_ckpt["model_state_dict"]
+    eval_model.load_state_dict(clean_v2_state_dict(raw_sd), strict=True)
+    eval_model.eval()
+
+    val_report = evaluate_v2_tower_validation(
+        model=eval_model,
+        shard_dir=shard_dir,
+        shard_files=shard_files,
+        val_metas=val_metas,
+        tower_kind=tower_kind,
+        device=device,
+        eval_max_tokens=train_cfg.batch.eval_max_tokens,
+        max_batch_size=train_cfg.batch.max_batch_size,
+        num_workers=train_cfg.num_workers,
+        use_bf16=use_bf16,
+        multiprocessing_context=multiprocessing_context,
+    )
+    dev_report: dict[str, Any] | None = None
+    dev_error: str | None = None
+    if dev_panel is not None:
+        try:
+            dev_report = evaluate_preloaded_v2_dev_panel(
+                eval_model,
+                dev_panel,
+                device=device,
+                amp_mode="bf16" if use_bf16 else "none",
+                max_tokens=train_cfg.batch.eval_max_tokens,
+            )
+        except Exception as err:
+            dev_error = f"{type(err).__name__}: {err}"
+            print(f"[train_v2] WARNING: final dev_eval failed: {dev_error}", file=sys.stderr, flush=True)
+
+    final_report: dict[str, Any] = {
+        "schema_version": "PVVEP02_EVAL_BEST_V1",
+        "model_arch": tower_kind.model_arch,
+        "tower_kind": tower_kind.value,
+        "checkpoint_meta": {
+            "model_arch": tower_kind.model_arch,
+            "tower_kind": tower_kind.value,
+            "best_epoch": best_ckpt.get("best_epoch", best_ckpt.get("epoch")),
+            "best_step": best_ckpt.get("best_step", best_ckpt.get("global_step")),
+            "weights_source": (
+                "ema" if best_ckpt.get("ema_state_dict") is not None else best_ckpt.get("weights_source", "raw")
+            ),
+            "select_metric_name": best_ckpt.get("select_metric_name"),
+            "best_val_metric": best_ckpt.get("best_val_metric"),
+        },
+        "param_counts": count_v2_parameters(eval_model),
+        "val": val_report,
+        "dev_eval": dev_report,
+        "dev_eval_error": dev_error,
+    }
+    _write_json_atomic(eval_best_path, final_report)
+    del eval_model
+    return final_report
+
+
+def run_v2_smoke_step(
+    *,
+    shards_dir: str | Path,
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
+    train_cfg: V2TrainConfig,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Runs 1 worst-case padded-token forward + backward + grad-clip + finiteness check on real `PVVSHD02` data."""
+    torch.set_num_threads(1)
+    seed_everything(train_cfg.seed)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    tower_kind = train_cfg.tower_kind
+    max_p = model_cfg.max_partner_nodes if isinstance(model_cfg, Struct3dTowerV2Config) else 0
+    train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
+    shard_files, train_metas = scan_v2_corpus_metadata(
+        shards_dir,
+        tower_kind=tower_kind,
+        folds=train_folds,
+        max_samples=train_cfg.max_train_samples,
+        max_partner_nodes=max_p,
+    )
+    if not train_metas:
+        raise ValueError(f"No {tower_kind.value} training records found in {shards_dir} for folds={sorted(train_folds)}")
+
+    train_ds = V2TowerShardDataset(
+        shard_dir=shards_dir,
+        shard_files=shard_files,
+        metas=train_metas,
+        tower_kind=tower_kind,
+        model_cfg=model_cfg,
+        is_training=True,
+        dropout_cfg=train_cfg.dropout_cfg,
+        partner_dropout_prob=train_cfg.partner_dropout_prob,
+        pocket_dropout_prob=train_cfg.pocket_dropout_prob,
+        base_seed=train_cfg.seed,
+    )
+    sampler = V2TokenBudgetBatchSampler(
+        metas=train_metas,
+        tower_kind=tower_kind,
+        max_tokens=train_cfg.batch.max_tokens,
+        max_batch_size=train_cfg.batch.max_batch_size,
+        max_effective_len=train_cfg.dropout_cfg.max_train_crop_len,
+        max_partner_nodes=max_p,
+        stratum_weights=train_cfg.stratum_weights,
+        shuffle=True,
+        seed=train_cfg.seed,
+        bucket_jitter=train_cfg.batch.bucket_jitter,
+        include_epoch=True,
+    )
+    sampler.set_epoch(1)
+    batches = sampler.build_batches()
+    if not batches:
+        raise RuntimeError("Empty training sampler during --smoke-step")
+
+    def _padded_cost(idxs: list[int]) -> int:
+        max_l = max(sampler.effective_len(train_metas[i]) for i in idxs)
+        return len(idxs) * max_l
+
+    peak_idxs = max(batches, key=_padded_cost)
+    items = [train_ds[EpochSampleIndex(i, 1, None)] for i in peak_idxs]
+    train_ds.close()
+    batch_cpu = _collate_for_tower(tower_kind)(items)
+
+    model = _build_v2_model(tower_kind, model_cfg).to(device)
+    model.train()
+    optimizer = build_optimizer(model, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
+    amp_enabled = (train_cfg.amp == "bf16") and (device.type == "cuda")
+    lw = train_cfg.resolved_loss_weights
+    use_aux = (tower_kind is IndependentTowerKind.STRUCT_3D) and lw.any_aux_enabled()
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+    t0 = time.perf_counter()
+    optimizer.zero_grad(set_to_none=True)
+    batch = _move_batch(batch_cpu, device)
+    active_h = tuple(
+        s for s in range(int(batch_cpu["homolog_valid"].shape[1])) if bool(batch_cpu["homolog_valid"][:, s].any().item())
+    )
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+        outputs = model(batch, return_aux=use_aux)
+    loss_bd = compute_v2_tower_losses(
+        outputs, batch, lw, tower_kind=tower_kind, active_homolog_slots=active_h
+    )
+    loss_bd.total.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=train_cfg.grad_clip_norm)
+    step_finite = bool((torch.isfinite(loss_bd.total.detach()) & torch.isfinite(grad_norm)).item())
+    if step_finite:
+        optimizer.step()
+    else:
+        optimizer.zero_grad(set_to_none=True)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+        peak_vram_gib = float(torch.cuda.max_memory_allocated(device)) / float(1024 ** 3)
+    else:
+        peak_vram_gib = 0.0
+    elapsed = time.perf_counter() - t0
+
+    bsz_s = int(batch_cpu["res_mask"].shape[0])
+    nmax_s = (
+        int(batch_cpu["query_mask"].shape[1])
+        if tower_kind is IndependentTowerKind.STRUCT_3D
+        else int(batch_cpu["res_mask"].shape[1])
+    )
+    summary = {
+        "smoke_step": True,
+        "model_arch": tower_kind.model_arch,
+        "tower_kind": tower_kind.value,
+        "param_counts": count_v2_parameters(model),
+        "batch_size": bsz_s,
+        "padded_node_len_max": nmax_s,
+        "padded_tokens": bsz_s * nmax_s,
+        "loss_total": float(loss_bd.total.detach().item()),
+        "loss_terms": loss_bd.as_float_dict(),
+        "grad_norm": float(grad_norm.detach().item()),
+        "step_finite": step_finite,
+        "peak_vram_gib": round(peak_vram_gib, 3),
+        "max_smoke_vram_gib": float(train_cfg.max_smoke_vram_gib),
+        "elapsed_secs": round(elapsed, 3),
+    }
+    if not step_finite:
+        raise RuntimeError(f"--smoke-step detected non-finite loss or gradient: {summary}")
+    if peak_vram_gib >= train_cfg.max_smoke_vram_gib:
+        raise RuntimeError(
+            f"--smoke-step exceeded VRAM cap ({peak_vram_gib:.3f} GiB >= {train_cfg.max_smoke_vram_gib:.3f} GiB): {summary}"
+        )
+    return summary
+
+
+def train_v2_model(
+    *,
+    shards_dir: str | Path,
+    out_dir: str | Path,
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
+    train_cfg: V2TrainConfig,
+    device: torch.device,
+    dev_dir: str | Path | None = None,
+    resume_path: str | Path | None = None,
+    hf_checkpoint_repo: str | None = None,
+    hf_subdir: str = "checkpoints",
+) -> dict[str, Any]:
+    """Runs crash-resumable single-tower `PVVEP02` training with startup-preloaded dev eval."""
+    _pin_single_thread_blas_env()
+    torch.set_num_threads(1)
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    sweep_orphan_temps(out_p)
+
+    tower_kind = train_cfg.tower_kind
+    select_metric = train_cfg.resolved_select_metric
+    lw = train_cfg.resolved_loss_weights
+    max_p = model_cfg.max_partner_nodes if isinstance(model_cfg, Struct3dTowerV2Config) else 0
+
+    # Fail-fast startup preload of `--dev-dir` BEFORE Epoch 1 & before spawning workers.
+    dev_panel: PreloadedV2DevPanel | None = None
+    if dev_dir is not None:
+        dev_panel = preload_v2_dev_panel(dev_dir, tower_kind=tower_kind, model_cfg=model_cfg)
+
+    _pin_single_thread_blas_env()
+    torch.set_num_threads(1)
+    mp_ctx = prime_forkserver(train_cfg.num_workers)
+    seed_everything(train_cfg.seed)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
+    shard_files, train_metas = scan_v2_corpus_metadata(
+        shards_dir,
+        tower_kind=tower_kind,
+        folds=train_folds,
+        max_samples=train_cfg.max_train_samples,
+        max_partner_nodes=max_p,
+    )
+    _, val_metas = scan_v2_corpus_metadata(
+        shards_dir,
+        tower_kind=tower_kind,
+        folds={train_cfg.val_fold},
+        max_samples=train_cfg.max_val_samples,
+        max_partner_nodes=max_p,
+    )
+    if not train_metas:
+        raise ValueError(f"No {tower_kind.value} training records found in {shards_dir} for folds={sorted(train_folds)}")
+
+    train_ds = V2TowerShardDataset(
+        shard_dir=shards_dir,
+        shard_files=shard_files,
+        metas=train_metas,
+        tower_kind=tower_kind,
+        model_cfg=model_cfg,
+        is_training=True,
+        dropout_cfg=train_cfg.dropout_cfg,
+        partner_dropout_prob=train_cfg.partner_dropout_prob,
+        pocket_dropout_prob=train_cfg.pocket_dropout_prob,
+        base_seed=train_cfg.seed,
+    )
+    train_sampler = V2TokenBudgetBatchSampler(
+        metas=train_metas,
+        tower_kind=tower_kind,
+        max_tokens=train_cfg.batch.max_tokens,
+        max_batch_size=train_cfg.batch.max_batch_size,
+        max_effective_len=train_cfg.dropout_cfg.max_train_crop_len,
+        max_partner_nodes=max_p,
+        stratum_weights=train_cfg.stratum_weights,
+        shuffle=True,
+        seed=train_cfg.seed,
+        bucket_jitter=train_cfg.batch.bucket_jitter,
+        include_epoch=True,
+    )
+
+    model = _build_v2_model(tower_kind, model_cfg).to(device)
+    param_counts = count_v2_parameters(model)
+    ema = ModelEma(model, decay=train_cfg.ema_decay) if train_cfg.ema_decay > 0.0 else None
+    fwd_callable: Any = (
+        torch.compile(model, dynamic=True)
+        if (train_cfg.compile_model and hasattr(torch, "compile"))
+        else model
+    )
+
+    steps_per_epoch_est = max(len(train_sampler), 1)
+    total_steps_est = steps_per_epoch_est * train_cfg.epochs
+    optimizer = build_optimizer(model, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
+    scheduler = build_cosine_scheduler(
+        optimizer,
+        warmup_steps=train_cfg.warmup_steps,
+        total_steps=total_steps_est,
+        lr_min_ratio=train_cfg.lr_min / train_cfg.lr,
+    )
+
+    metrics_path = out_p / "metrics.jsonl"
+    last_ckpt_path = out_p / "last.pt"
+    best_ckpt_path = out_p / "best.pt"
+
+    start_epoch = 1
+    global_step = 0
+    best_val_metric = float("inf")
+    best_epoch: int | None = None
+    best_step: int | None = None
+    metrics_rows: list[dict[str, Any]] = []
+
+    if resume_path is not None:
+        rp = Path(resume_path)
+        ckpt = torch.load(rp, map_location="cpu", weights_only=False)
+        validate_v2_resume_compat(ckpt, model_cfg, train_cfg)
+        unwrap_model(model).load_state_dict(clean_v2_state_dict(ckpt["model_state_dict"]), strict=True)
+        if ema is not None:
+            if ckpt.get("ema_meta") is not None:
+                ema.load_state_dict(ckpt["ema_meta"], device=device)
+            elif ckpt.get("ema_state_dict") is not None:
+                ema_sd = clean_v2_state_dict(ckpt["ema_state_dict"])
+                for name, sp in ema.shadow.items():
+                    if name in ema_sd:
+                        sp.copy_(ema_sd[name].to(dtype=torch.float32, device=device))
+                ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
+            else:
+                raw_params = dict(unwrap_model(model).named_parameters())
+                for name, sp in ema.shadow.items():
+                    if name in raw_params:
+                        sp.copy_(raw_params[name].detach().to(dtype=torch.float32, device=device))
+                ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
+        if ckpt.get("optimizer_state_dict") is not None:
+            load_optimizer_state_dict_compat(optimizer, ckpt["optimizer_state_dict"])
+        if ckpt.get("scheduler_state_dict") is not None:
+            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if ckpt.get("rng_state") is not None:
+            restore_rng_state(ckpt["rng_state"])
+        start_epoch = int(ckpt["epoch"]) + 1
+        global_step = int(ckpt.get("global_step", 0))
+        best_val_metric = float(ckpt.get("best_val_metric", float("inf")))
+        best_epoch = ckpt.get("best_epoch")
+        best_step = ckpt.get("best_step")
+        metrics_rows = [r for r in load_validated_metrics_jsonl(metrics_path) if int(r.get("epoch", 0)) < start_epoch]
+
+    hf_syncer = SingleFlightHfSyncer(hf_checkpoint_repo, out_p, subdir=hf_subdir)
+    stop_requested = False
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    amp_enabled = (train_cfg.amp == "bf16") and (device.type == "cuda")
+    use_aux = (tower_kind is IndependentTowerKind.STRUCT_3D) and lw.any_aux_enabled()
+    dev_eval_set = set(int(e) for e in train_cfg.dev_eval_epochs)
+    snapshot_epoch_set = set(int(e) for e in train_cfg.save_snapshot_epochs)
+    consecutive_nonfinite = 0
+    last_eval: dict[str, Any] | None = None
+    final_eval_best: dict[str, Any] | None = None
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_sampler=train_sampler,
+        num_workers=train_cfg.num_workers,
+        collate_fn=_collate_for_tower(tower_kind),
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(train_cfg.num_workers > 0),
+        worker_init_fn=(v2_dataloader_worker_init if train_cfg.num_workers > 0 else None),
+        multiprocessing_context=(mp_ctx if train_cfg.num_workers > 0 else None),
+    )
+
+    try:
+        for epoch in range(start_epoch, train_cfg.epochs + 1):
+            t_ep0 = time.perf_counter()
+            train_ds.set_epoch(epoch)
+            train_sampler.set_epoch(epoch)
+            model.train()
+
+            t_train0 = time.perf_counter()
+            ep_acc = torch.zeros(len(V2_LOSS_TERM_KEYS), device=device, dtype=torch.float64)
+            ep_steps = 0
+            ep_tokens = 0
+            ep_skipped_nonfinite = 0
+
+            for batch_cpu in train_loader:
+                batch = _move_batch(batch_cpu, device)
+                optimizer.zero_grad(set_to_none=True)
+                active_h = tuple(
+                    s
+                    for s in range(int(batch_cpu["homolog_valid"].shape[1]))
+                    if bool(batch_cpu["homolog_valid"][:, s].any().item())
+                )
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                    outputs = fwd_callable(batch, return_aux=use_aux)
+                loss_bd = compute_v2_tower_losses(
+                    outputs, batch, lw, tower_kind=tower_kind, active_homolog_slots=active_h
+                )
+                loss_bd.total.backward()
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=train_cfg.grad_clip_norm)
+
+                # Single-sync atomic post-backward finiteness guard (`INV-V2-FINITE-DROP-6`)
+                step_finite = bool((torch.isfinite(loss_bd.total.detach()) & torch.isfinite(grad_norm)).item())
+                if not step_finite:
+                    optimizer.zero_grad(set_to_none=True)
+                    consecutive_nonfinite += 1
+                    ep_skipped_nonfinite += 1
+                    print(
+                        f"[nonfinite] tower={tower_kind.value} ep={epoch} step={global_step} "
+                        f"consecutive={consecutive_nonfinite} loss={float(loss_bd.total.detach().item())} "
+                        f"gn={float(grad_norm.detach().item())} accs={batch_cpu['accessions'][:4]}",
+                        flush=True,
+                    )
+                    if consecutive_nonfinite >= train_cfg.max_nonfinite_steps:
+                        raise RuntimeError(f"Aborted after {consecutive_nonfinite} consecutive non-finite steps")
+                    continue
+
+                optimizer.step()
+                if ema is not None:
+                    ema.update(model)
+                scheduler.step()
+
+                consecutive_nonfinite = 0
+                global_step += 1
+                ep_steps += 1
+                ep_tokens += int(batch_cpu["lengths"].sum().item())
+                ep_acc.add_(loss_bd.as_detached_tensor().to(torch.float64))
+
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            train_elapsed = time.perf_counter() - t_train0
+            mean_terms = {
+                k: float(v) / max(ep_steps, 1)
+                for k, v in zip(V2_LOSS_TERM_KEYS, ep_acc.cpu().tolist())
+            }
+
+            # ---- (a) Unseen-fold validation & selection metric ----
+            run_val = (
+                train_cfg.eval_every <= 1
+                or epoch == 1
+                or epoch == train_cfg.epochs
+                or (epoch % train_cfg.eval_every) == 0
+                or stop_requested
+            )
+            t_eval0 = time.perf_counter()
+            val_report: dict[str, Any] | None = None
+            val_metric: float | None = None
+            is_best = False
+
+            if run_val:
+                val_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+                with val_ctx:
+                    val_report = evaluate_v2_tower_validation(
+                        model=model,
+                        shard_dir=shards_dir,
+                        shard_files=shard_files,
+                        val_metas=val_metas,
+                        tower_kind=tower_kind,
+                        device=device,
+                        eval_max_tokens=train_cfg.batch.eval_max_tokens,
+                        max_batch_size=train_cfg.batch.max_batch_size,
+                        num_workers=train_cfg.num_workers,
+                        use_bf16=amp_enabled,
+                        multiprocessing_context=mp_ctx,
+                    )
+                last_eval = val_report
+                val_metric = compute_v2_select_metric(val_report, select_metric)
+                is_best = math.isfinite(val_metric) and (val_metric < best_val_metric)
+                if is_best:
+                    best_val_metric = val_metric
+                    best_epoch = epoch
+                    best_step = global_step
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            eval_elapsed = time.perf_counter() - t_eval0
+
+            # ---- (b) Atomic `last.pt` & (if improved) `best.pt` persistence BEFORE diagnostic dev eval ----
+            raw_sd_cpu = {k: v.detach().cpu() for k, v in canonical_state_dict(model).items()}
+            ema_full_sd = ema.full_model_state_dict(model) if ema is not None else None
+            weights_source = "ema" if ema is not None else "raw"
+
+            last_payload: dict[str, Any] = {
+                "model_arch": tower_kind.model_arch,
+                "tower_kind": tower_kind.value,
+                "epoch": epoch,
+                "global_step": global_step,
+                "select_metric_name": select_metric.value,
+                "best_val_metric": best_val_metric,
+                "best_epoch": best_epoch,
+                "best_step": best_step,
+                "weights_source": weights_source,
+                "model_config": model_cfg.to_dict(),
+                "train_config": train_cfg.to_dict(),
+                "param_counts": param_counts,
+                "model_state_dict": raw_sd_cpu,
+                "ema_state_dict": ema_full_sd,
+                "ema_meta": ema.state_dict() if ema is not None else None,
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "rng_state": capture_rng_state(),
+            }
+            atomic_save_checkpoint(last_ckpt_path, last_payload)
+
+            if is_best:
+                best_payload: dict[str, Any] = {
+                    "model_arch": tower_kind.model_arch,
+                    "tower_kind": tower_kind.value,
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "select_metric_name": select_metric.value,
+                    "best_val_metric": best_val_metric,
+                    "best_epoch": best_epoch,
+                    "best_step": best_step,
+                    "weights_source": weights_source,
+                    "model_config": model_cfg.to_dict(),
+                    "train_config": train_cfg.to_dict(),
+                    "param_counts": param_counts,
+                    "model_state_dict": ema_full_sd if ema_full_sd is not None else raw_sd_cpu,
+                    "ema_state_dict": ema_full_sd,
+                    "eval": val_report,
+                }
+                atomic_save_checkpoint(best_ckpt_path, best_payload)
+
+            snapshot_fname: str | None = None
+            if epoch in snapshot_epoch_set:
+                snapshot_fname = f"epoch_{epoch:03d}.pt"
+                snap_payload: dict[str, Any] = {
+                    "model_arch": tower_kind.model_arch,
+                    "tower_kind": tower_kind.value,
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "select_metric_name": select_metric.value,
+                    "best_val_metric": best_val_metric,
+                    "best_epoch": best_epoch,
+                    "best_step": best_step,
+                    "weights_source": weights_source,
+                    "model_config": model_cfg.to_dict(),
+                    "train_config": train_cfg.to_dict(),
+                    "param_counts": param_counts,
+                    "model_state_dict": ema_full_sd if ema_full_sd is not None else raw_sd_cpu,
+                    "ema_state_dict": ema_full_sd,
+                    "eval": val_report,
+                }
+                atomic_save_checkpoint(out_p / snapshot_fname, snap_payload)
+
+            # ---- (c) Failure-isolated diagnostic on-GPU `vep_disjoint_dev` eval ----
+            dev_eval_res: dict[str, Any] | None = None
+            dev_eval_error: str | None = None
+            if dev_panel is not None and (epoch in dev_eval_set):
+                try:
+                    val_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+                    with val_ctx:
+                        dev_eval_res = evaluate_preloaded_v2_dev_panel(
+                            model,
+                            dev_panel,
+                            device=device,
+                            amp_mode="bf16" if amp_enabled else "none",
+                            max_tokens=train_cfg.batch.eval_max_tokens,
+                        )
+                except Exception as err:
+                    dev_eval_error = f"{type(err).__name__}: {err}"
+                    print(
+                        f"[train_v2] WARNING: diagnostic dev_eval failed at ep={epoch}: {dev_eval_error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            # ---- (d) Atomic `metrics.jsonl` append & background HF sync ----
+            ep_elapsed = time.perf_counter() - t_ep0
+            row: dict[str, Any] = {
+                "epoch": epoch,
+                "global_step": global_step,
+                "model_arch": tower_kind.model_arch,
+                "tower_kind": tower_kind.value,
+                "lr": float(optimizer.param_groups[0]["lr"]),
+                "train_steps": ep_steps,
+                "train_tokens": ep_tokens,
+                "skipped_nonfinite": ep_skipped_nonfinite,
+                "train_loss": mean_terms["total"],
+                "train_terms": mean_terms,
+                "select_metric_name": select_metric.value,
+                "val_metric_value": val_metric,
+                "best_val_metric": best_val_metric,
+                "best_epoch": best_epoch,
+                "best_step": best_step,
+                "is_best": is_best,
+                "eval": val_report,
+                "dev_eval": dev_eval_res,
+                "dev_eval_error": dev_eval_error,
+                "train_secs": round(train_elapsed, 3),
+                "eval_secs": round(eval_elapsed, 3),
+                "elapsed_secs": round(ep_elapsed, 3),
+                "train_tokens_per_sec": round(ep_tokens / max(train_elapsed, 1.0e-6), 1),
+            }
+            metrics_rows.append(row)
+            atomic_write_metrics_jsonl(metrics_path, metrics_rows)
+            snap_files = ["last.pt", "best.pt", "metrics.jsonl", "eval_best.json"]
+            if snapshot_fname is not None:
+                snap_files.append(snapshot_fname)
+            hf_syncer.enqueue_epoch_snapshot(
+                epoch,
+                tuple(snap_files),
+            )
+
+            # Concise structured progress line
+            v_str = f"{val_metric:.4f}" if val_metric is not None else "skip"
+            rms_str = (
+                f"{val_report['val_logit_rms']:.3f}"
+                if (val_report is not None and val_report.get("val_logit_rms") is not None)
+                else "-"
+            )
+            rec_str = (
+                f"{val_report['val_wt_rec']:.3f}"
+                if (val_report is not None and val_report.get("val_wt_rec") is not None)
+                else "-"
+            )
+            dev_str = ""
+            if dev_eval_res is not None:
+                s669_sp = dev_eval_res["s669"]["all"].get("spearman_per_protein_mean")
+                clin_auc = dev_eval_res["clinvar_disjoint_50"]["all"].get("auroc_per_gene_mean")
+                s_fmt = f"{s669_sp:.3f}" if s669_sp is not None else "N/A"
+                c_fmt = f"{clin_auc:.3f}" if clin_auc is not None else "N/A"
+                dev_str = f" dev({dev_eval_res['regime']}:s669={s_fmt},clin={c_fmt})"
+            elif dev_eval_error is not None:
+                dev_str = f" dev_err={dev_eval_error}"
+
+            print(
+                f"[v2-{tower_kind.value} ep {epoch}/{train_cfg.epochs}] step={global_step} "
+                f"L={mean_terms['total']:.4f} val_{select_metric.value}={v_str} best={best_val_metric:.4f} "
+                f"rms={rms_str} wt_rec={rec_str}{dev_str} "
+                f"tok/s={row['train_tokens_per_sec']:.0f} (train={train_elapsed:.1f}s eval={eval_elapsed:.1f}s)",
+                flush=True,
+            )
+
+            if stop_requested:
+                print(
+                    f"[train_v2] SIGTERM received at ep={epoch}; exiting cleanly after atomic checkpoint.",
+                    flush=True,
+                )
+                break
+
+        # Authoritative post-training `eval_best.json` finalization (skipped on SIGTERM)
+        if (not stop_requested) and best_ckpt_path.is_file():
+            final_eval_best = finalize_v2_eval_best_json(
+                out_dir=out_p,
+                tower_kind=tower_kind,
+                model_cfg=model_cfg,
+                train_cfg=train_cfg,
+                shard_dir=shards_dir,
+                shard_files=shard_files,
+                val_metas=val_metas,
+                device=device,
+                use_bf16=amp_enabled,
+                dev_panel=dev_panel,
+                multiprocessing_context=mp_ctx,
+            )
+            if final_eval_best is not None:
+                hf_syncer.enqueue_epoch_snapshot(
+                    train_cfg.epochs,
+                    ("last.pt", "best.pt", "metrics.jsonl", "eval_best.json"),
+                )
+    finally:
+        shutdown_dataloader_workers(train_loader)
+        train_ds.close()
+        hf_syncer.flush_and_close(timeout_secs=300.0)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+    return {
+        "out_dir": str(out_p),
+        "model_arch": tower_kind.model_arch,
+        "tower_kind": tower_kind.value,
+        "param_counts": param_counts,
+        "epochs_completed": len(metrics_rows),
+        "global_step": global_step,
+        "select_metric_name": select_metric.value,
+        "best_val_metric": best_val_metric,
+        "best_epoch": best_epoch,
+        "best_step": best_step,
+        "stopped_by_sigterm": stop_requested,
+        "last_eval": last_eval,
+        "eval_best_finalized": final_eval_best is not None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+
+def _parse_int_csv(raw: str) -> tuple[int, ...]:
+    s = raw.strip()
+    if not s:
+        return ()
+    return tuple(int(tok.strip()) for tok in s.split(",") if tok.strip())
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Train independent PVVEP02 Struct3dTowerV2 or EvoTowerV2 on PVVSHD02 shards."
+    )
+    parser.add_argument("--shards-dir", required=True, help="Directory containing PVVSHD02 shards and manifest.json")
+    parser.add_argument("--out-dir", required=True, help="Output directory for checkpoints, metrics.jsonl, eval_best.json")
+    parser.add_argument(
+        "--train-tower",
+        required=True,
+        choices=TOWER_KIND_CHOICES,
+        help="Independent tower to train: struct3d | evo",
+    )
+    parser.add_argument("--val-fold", type=int, default=1)
+    parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument(
+        "--num-layers",
+        type=int,
+        default=None,
+        help="MPNN layers (defaults: 4 for struct3d, 3 for evo)",
+    )
+    parser.add_argument("--k-neighbors", type=int, default=32)
+    parser.add_argument("--partner-k-neighbors", type=int, default=8)
+    parser.add_argument("--max-partner-nodes", type=int, default=MAX_PARTNER_RESIDUES)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--max-tokens", type=int, default=16_384)
+    parser.add_argument("--eval-max-tokens", type=int, default=16_384)
+    parser.add_argument("--max-batch-size", type=int, default=32)
+    parser.add_argument("--eval-every", type=int, default=5)
+    parser.add_argument(
+        "--select-metric",
+        default=None,
+        choices=V2_SELECT_METRIC_CHOICES,
+        help="Checkpoint selection metric (defaults: struct3d_wt_nll for struct3d, evo_masked_composite for evo)",
+    )
+    parser.add_argument("--dev-dir", default=None, help="Optional vep_disjoint_dev dir with pvvshd02/ preloaded at startup")
+    parser.add_argument(
+        "--dev-eval-epochs",
+        default="10,25,50,100",
+        help="Comma-separated epochs for diagnostic on-GPU vep_disjoint_dev evaluation",
+    )
+    parser.add_argument(
+        "--save-snapshot-epochs",
+        default="",
+        help="Optional comma-separated epochs to persist standalone EMA snapshots (epoch_NNN.pt)",
+    )
+    parser.add_argument(
+        "--evo-pssm-skip",
+        action="store_true",
+        help="Enable depth- & t_jet-gated 3-shell E_indep log-profile skip into EvoTowerV2 h_raw",
+    )
+    parser.add_argument(
+        "--evo-clade-skip",
+        action="store_true",
+        help="Enable signed depth- & t_jet-gated E_comb clade-jump/depth skip into EvoTowerV2 h_raw",
+    )
+    parser.add_argument("--lr", type=float, default=1.0e-3)
+    parser.add_argument("--lr-min", type=float, default=2.0e-5)
+    parser.add_argument("--warmup-steps", type=int, default=500)
+    parser.add_argument("--weight-decay", type=float, default=1.0e-2)
+    parser.add_argument("--grad-clip-norm", type=float, default=1.0)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--amp", default="bf16", choices=("bf16", "none"))
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-nonfinite-steps", type=int, default=20)
+    parser.add_argument("--max-train-samples", type=int, default=None)
+    parser.add_argument("--max-val-samples", type=int, default=None)
+    parser.add_argument("--resume", default=None, help="Path to last.pt for crash-atomic resume")
+    parser.add_argument("--smoke-step", action="store_true", help="Run 1-batch VRAM/finite-grad check and exit")
+    parser.add_argument("--max-smoke-vram-gib", type=float, default=DEFAULT_MAX_SMOKE_VRAM_GIB)
+    parser.add_argument("--hf-checkpoint-repo", default=None)
+    parser.add_argument("--hf-subdir", default="checkpoints")
+    # Augmentation knobs
+    parser.add_argument("--partner-dropout-prob", type=float, default=0.50)
+    parser.add_argument("--pocket-dropout-prob", type=float, default=0.50)
+    parser.add_argument("--msa-col-mask-prob", type=float, default=0.25)
+    parser.add_argument("--msa-span-mask-frac", type=float, default=0.0)
+    parser.add_argument("--shallow-shell-drop-prob", type=float, default=0.50)
+    parser.add_argument("--edge-3d-drop-prob", type=float, default=0.0)
+    parser.add_argument("--token-3di-drop-prob", type=float, default=0.0)
+    parser.add_argument("--msa-depth-thin-prob", type=float, default=0.0)
+    # Loss weight overrides (defaulting to canonical per-tower V2LossWeights)
+    parser.add_argument("--w-potts-wt", type=float, default=None)
+    parser.add_argument("--wt-label-smoothing", type=float, default=None)
+    parser.add_argument("--w-homolog-nll", type=float, default=None)
+    parser.add_argument("--w-deep-msa-kl", type=float, default=None)
+    parser.add_argument("--w-indel-hmm", type=float, default=None)
+    parser.add_argument("--w-ins-aa", type=float, default=None)
+    parser.add_argument("--w-gauge-l2", type=float, default=None)
+    parser.add_argument("--w-h-l2", type=float, default=None)
+    parser.add_argument("--w-j-l2", type=float, default=None)
+    parser.add_argument("--tjet-loss-alpha", type=float, default=None)
+    parser.add_argument("--disable-all-aux", action="store_true")
+    return parser
+
+
+def _cli() -> None:
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    tower_kind = IndependentTowerKind(args.train_tower)
+    device = torch.device(
+        "cuda"
+        if (args.device == "auto" and torch.cuda.is_available())
+        else ("cpu" if args.device == "auto" else args.device)
+    )
+
+    if tower_kind is IndependentTowerKind.STRUCT_3D:
+        num_layers = 4 if args.num_layers is None else int(args.num_layers)
+        model_cfg: Struct3dTowerV2Config | EvoTowerV2Config = Struct3dTowerV2Config.for_hidden_dim(
+            hidden_dim=args.hidden_dim,
+            num_layers=num_layers,
+            k_neighbors=args.k_neighbors,
+            partner_k_neighbors=args.partner_k_neighbors,
+            max_partner_nodes=args.max_partner_nodes,
+            dropout=args.dropout,
+        )
+    else:
+        num_layers = 3 if args.num_layers is None else int(args.num_layers)
+        model_cfg = EvoTowerV2Config.for_hidden_dim(
+            hidden_dim=args.hidden_dim,
+            num_layers=num_layers,
+            k_neighbors=args.k_neighbors,
+            dropout=args.dropout,
+            use_pssm_skip=bool(args.evo_pssm_skip),
+            use_clade_skip=bool(args.evo_clade_skip),
+        )
+
+    base_lw = V2LossWeights.for_tower(tower_kind)
+    lw = V2LossWeights(
+        w_potts_wt=base_lw.w_potts_wt if args.w_potts_wt is None else args.w_potts_wt,
+        wt_label_smoothing=(
+            base_lw.wt_label_smoothing if args.wt_label_smoothing is None else args.wt_label_smoothing
+        ),
+        w_homolog_nll=base_lw.w_homolog_nll if args.w_homolog_nll is None else args.w_homolog_nll,
+        w_deep_msa_kl=base_lw.w_deep_msa_kl if args.w_deep_msa_kl is None else args.w_deep_msa_kl,
+        w_indel_hmm=base_lw.w_indel_hmm if args.w_indel_hmm is None else args.w_indel_hmm,
+        w_ins_aa=base_lw.w_ins_aa if args.w_ins_aa is None else args.w_ins_aa,
+        w_gauge_l2=base_lw.w_gauge_l2 if args.w_gauge_l2 is None else args.w_gauge_l2,
+        w_h_l2=base_lw.w_h_l2 if args.w_h_l2 is None else args.w_h_l2,
+        w_j_l2=base_lw.w_j_l2 if args.w_j_l2 is None else args.w_j_l2,
+        tjet_loss_alpha=base_lw.tjet_loss_alpha if args.tjet_loss_alpha is None else args.tjet_loss_alpha,
+        msa_supervision_policy=base_lw.msa_supervision_policy,
+        w_aux_interface=0.0 if args.disable_all_aux else base_lw.w_aux_interface,
+        w_aux_func_sites=0.0 if args.disable_all_aux else base_lw.w_aux_func_sites,
+        w_aux_dynamics=0.0 if args.disable_all_aux else base_lw.w_aux_dynamics,
+        w_aux_pvtopo=0.0 if args.disable_all_aux else base_lw.w_aux_pvtopo,
+        w_aux_phylo_rate=0.0 if args.disable_all_aux else base_lw.w_aux_phylo_rate,
+    )
+
+    select_metric = (
+        validate_select_metric_for_tower(tower_kind, args.select_metric)
+        if args.select_metric is not None
+        else default_select_metric_for_tower(tower_kind)
+    )
+    train_cfg = V2TrainConfig(
+        tower_kind=tower_kind,
+        val_fold=args.val_fold,
+        epochs=args.epochs,
+        lr=args.lr,
+        lr_min=args.lr_min,
+        warmup_steps=args.warmup_steps,
+        weight_decay=args.weight_decay,
+        grad_clip_norm=args.grad_clip_norm,
+        ema_decay=args.ema_decay,
+        amp=args.amp,
+        compile_model=args.compile,
+        seed=args.seed,
+        num_workers=args.num_workers,
+        max_nonfinite_steps=args.max_nonfinite_steps,
+        eval_every=args.eval_every,
+        dev_eval_epochs=_parse_int_csv(args.dev_eval_epochs),
+        save_snapshot_epochs=_parse_int_csv(args.save_snapshot_epochs),
+        select_metric=select_metric,
+        partner_dropout_prob=args.partner_dropout_prob,
+        pocket_dropout_prob=args.pocket_dropout_prob,
+        max_smoke_vram_gib=args.max_smoke_vram_gib,
+        max_train_samples=args.max_train_samples,
+        max_val_samples=args.max_val_samples,
+        batch=TokenBatchConfig(
+            max_tokens=args.max_tokens,
+            max_batch_size=args.max_batch_size,
+            eval_max_tokens=args.eval_max_tokens,
+        ),
+        dropout_cfg=ModalityDropoutConfig(
+            msa_col_mask_prob=args.msa_col_mask_prob,
+            msa_span_mask_frac=args.msa_span_mask_frac,
+            shallow_shell_drop_prob=args.shallow_shell_drop_prob,
+            edge_3d_drop_prob=args.edge_3d_drop_prob,
+            token_3di_drop_prob=args.token_3di_drop_prob,
+            msa_depth_thin_prob=args.msa_depth_thin_prob,
+        ),
+        loss_weights=lw,
+    )
+
+    if args.smoke_step:
+        summary = run_v2_smoke_step(
+            shards_dir=args.shards_dir,
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
+            device=device,
+        )
+    else:
+        summary = train_v2_model(
+            shards_dir=args.shards_dir,
+            out_dir=args.out_dir,
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
+            device=device,
+            dev_dir=args.dev_dir,
+            resume_path=args.resume,
+            hf_checkpoint_repo=args.hf_checkpoint_repo,
+            hf_subdir=args.hf_subdir,
+        )
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    _cli()
