@@ -897,10 +897,15 @@ fn append_batch_and_dms_audit_text(
                 .site
                 .as_deref()
                 .map_or_else(String::new, |s| format!(", site={s}"));
-            let edit_disp = row
-                .primary_edit
-                .as_deref()
-                .unwrap_or(if row.mutated_sites == 0 { "WT" } else { "-" });
+            let edit_disp = row.primary_edit.as_deref().unwrap_or(
+                if row.status == pvault_core::epistasis::BatchVariantStatus::Scored
+                    && row.mutated_sites == 0
+                {
+                    "WT"
+                } else {
+                    "-"
+                },
+            );
             let _ = writeln!(
                 out,
                 "    #{:<3} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
@@ -1661,5 +1666,100 @@ mod tests {
             val["dna"]["chains"][0]["optimization"]["dna_spilled"],
             serde_json::json!(true)
         );
+    }
+
+    #[test]
+    fn wave4c_cli_batch_primary_edit_renders_wt_only_for_scored_zero_mut_rows() {
+        use pvault_core::epistasis::{
+            BatchOutlierKind, BatchVariantStatus, ConstructBatchRankEntry, MutationalEffectClass,
+        };
+
+        let mk_row = |rank: u16,
+                      label: &str,
+                      status: BatchVariantStatus,
+                      mutated_sites: u16,
+                      score: Option<f32>,
+                      primary_edit: Option<&str>| ConstructBatchRankEntry {
+            rank,
+            construct_idx: rank.saturating_sub(1),
+            construct_label: label.to_owned(),
+            status,
+            mutated_sites,
+            composite_score: score,
+            msa_delta_e: score,
+            delta_e_epistatic: None,
+            mpnn_3d_delta_e: None,
+            ultraconserved_violations: 0,
+            effect_class: score.map(|_| MutationalEffectClass::NearlyNeutral),
+            unscored_positions: Vec::new(),
+            primary_edit: primary_edit.map(str::to_owned),
+            site: None,
+            delta_mass_da: None,
+            breaks_3d_disulfide: false,
+            mpnn_3d_status: None,
+            unmodeled_3d_sites: Vec::new(),
+        };
+
+        let report = ConstructAuditReportDto {
+            batch_leaderboard: Some(vec![
+                mk_row(
+                    1,
+                    "BEN",
+                    BatchVariantStatus::Scored,
+                    1,
+                    Some(2.05),
+                    Some("M180T (+2.05)"),
+                ),
+                mk_row(2, "WT_ROW", BatchVariantStatus::Scored, 0, Some(0.0), None),
+                mk_row(
+                    3,
+                    "DNA_OUTLIER",
+                    BatchVariantStatus::Outlier(BatchOutlierKind::NucleotideLike),
+                    0,
+                    None,
+                    None,
+                ),
+                mk_row(
+                    4,
+                    "BAD_INPUT",
+                    BatchVariantStatus::Outlier(BatchOutlierKind::InvalidSequenceInput),
+                    0,
+                    None,
+                    None,
+                ),
+                mk_row(
+                    5,
+                    "UNSCORED_FLANK",
+                    BatchVariantStatus::UnscoredOutsideCoverage,
+                    1,
+                    None,
+                    None,
+                ),
+            ]),
+            ..ConstructAuditReportDto::default()
+        };
+
+        let mut out = String::new();
+        append_batch_and_dms_audit_text(&mut out, 16, &report);
+        let line_for = |lbl: &str| {
+            out.lines()
+                .find(|l| l.contains(lbl))
+                .unwrap_or_else(|| panic!("missing line for {lbl} in:\n{out}"))
+        };
+        assert!(line_for("BEN").contains("primary_edit=M180T (+2.05)"));
+        assert!(line_for("WT_ROW").contains("primary_edit=WT"));
+        assert!(
+            line_for("DNA_OUTLIER").contains("primary_edit=-")
+                && !line_for("DNA_OUTLIER").contains("primary_edit=WT"),
+            "NucleotideLike outlier must render primary_edit=-, got: {}",
+            line_for("DNA_OUTLIER")
+        );
+        assert!(
+            line_for("BAD_INPUT").contains("primary_edit=-")
+                && !line_for("BAD_INPUT").contains("primary_edit=WT"),
+            "InvalidSequenceInput outlier must render primary_edit=-, got: {}",
+            line_for("BAD_INPUT")
+        );
+        assert!(line_for("UNSCORED_FLANK").contains("primary_edit=-"));
     }
 }
