@@ -1709,25 +1709,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut matched,
         );
 
-        if let Some(p_cid) = promote_primary_cid {
-            if let Some(pos) = matched.iter().position(|h| h.cluster_id == p_cid) {
-                if pos > 0 {
-                    let promoted = matched.remove(pos);
-                    matched.insert(0, promoted);
-                }
-            } else if let Some(promoted) = self
-                .reader()
-                .search_audit_homologous_clusters(residues, Some(p_cid), pass_mode, candidate_seqs)
-                .into_iter()
-                .next()
-            {
-                matched.insert(0, promoted);
-                is_pure_pass1 = false;
-            }
-        } else if search_forced_cid.is_none() {
-            if let Some((exact_cid, _)) = exact_found {
+        if search_forced_cid.is_none() {
+            let mut promoted_primary = false;
+            if let Some(p_cid) = promote_primary_cid {
                 if self.maybe_promote_exact_cluster_with_fragment_guard(
-                    exact_cid,
+                    p_cid,
                     residues,
                     pass_mode,
                     candidate_seqs,
@@ -1735,21 +1721,37 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 ) {
                     is_pure_pass1 = false;
                 }
-            } else {
-                let before_top = matched.first().map(|h| h.cluster_id);
-                self.stabilize_shallow_cluster_with_near_exact_member(
-                    residues,
-                    candidate_seqs,
-                    &mut matched,
-                );
-                if matched.first().map(|h| h.cluster_id) == before_top
-                    && Self::should_probe_1aa_n_scar(n_p1_prime_scar, residues)
-                {
+                promoted_primary = matched.first().is_some_and(|h| h.cluster_id == p_cid);
+            }
+            if !promoted_primary {
+                if let Some((exact_cid, _)) = exact_found {
+                    if promote_primary_cid != Some(exact_cid)
+                        && self.maybe_promote_exact_cluster_with_fragment_guard(
+                            exact_cid,
+                            residues,
+                            pass_mode,
+                            candidate_seqs,
+                            &mut matched,
+                        )
+                    {
+                        is_pure_pass1 = false;
+                    }
+                } else {
+                    let before_top = matched.first().map(|h| h.cluster_id);
                     self.stabilize_shallow_cluster_with_near_exact_member(
-                        &residues[1..],
+                        residues,
                         candidate_seqs,
                         &mut matched,
                     );
+                    if matched.first().map(|h| h.cluster_id) == before_top
+                        && Self::should_probe_1aa_n_scar(n_p1_prime_scar, residues)
+                    {
+                        self.stabilize_shallow_cluster_with_near_exact_member(
+                            &residues[1..],
+                            candidate_seqs,
+                            &mut matched,
+                        );
+                    }
                 }
             }
         }

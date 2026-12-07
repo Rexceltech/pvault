@@ -26,6 +26,9 @@ pub(crate) enum SignalPeptideOrderStatus {
         leading_tag_span: ConstructSpan1,
         sp_span: ConstructSpan1,
     },
+    OrganelleTransitConflict {
+        raw_span: ConstructSpan1,
+    },
 }
 
 /// Single-authority ordered summary of a non-short-circuited chain's terminal engineering
@@ -90,6 +93,9 @@ fn resolve_signal_peptide_order_status(
 ) -> SignalPeptideOrderStatus {
     match resolved_sp {
         ResolvedSignalPeptide::Absent => SignalPeptideOrderStatus::Absent,
+        ResolvedSignalPeptide::OrganelleTransitConflict { raw_span } => {
+            SignalPeptideOrderStatus::OrganelleTransitConflict { raw_span }
+        }
         ResolvedSignalPeptide::Active { cleavage_pos } => {
             let raw_sp_span = chain
                 .cleavage_profile

@@ -73,9 +73,9 @@ fn project_pair_atom_masks(
     a: &mut PairMaskTarget<'_>,
     b: &mut PairMaskTarget<'_>,
     mark: impl FnOnce(&mut [bool], &mut [bool]) -> bool,
-) {
+) -> bool {
     if a.projection.is_identity && b.projection.is_identity {
-        let _ = mark(a.dst.as_bool_mut_slice(), b.dst.as_bool_mut_slice());
+        mark(a.dst.as_bool_mut_slice(), b.dst.as_bool_mut_slice())
     } else {
         let mut atom_a = vec![false; a.atom_len];
         let mut atom_b = vec![false; b.atom_len];
@@ -84,6 +84,9 @@ fn project_pair_atom_masks(
                 .project_atom_mask_to_construct(FrameMaskRef::<ModelAtom>::new(&atom_a), a.dst);
             b.projection
                 .project_atom_mask_to_construct(FrameMaskRef::<ModelAtom>::new(&atom_b), b.dst);
+            true
+        } else {
+            false
         }
     }
 }
@@ -91,7 +94,7 @@ fn project_pair_atom_masks(
 fn project_interchain_3d_disulfide_pair(
     chain_a: &mut InterfaceChainProjection<'_>,
     chain_b: &mut InterfaceChainProjection<'_>,
-) {
+) -> bool {
     let res_a = chain_a.projection.build_overlaid_atom_residues_for_len(
         chain_a.p3d_ctx,
         chain_a.atoms.len(),
@@ -140,7 +143,13 @@ fn project_interchain_3d_disulfide_pair(
             dst: chain_b.disulfide_mask,
         },
         |ss_a, ss_b| pvault_3d::mark_interchain_3d_disulfide_pair(&in_a, &in_b, ss_a, ss_b) > 0,
-    );
+    )
+}
+
+#[derive(Copy, Clone, Default)]
+struct InterfacePairOutcome {
+    has_contacts: bool,
+    has_disulfide: bool,
 }
 
 /// Projects inter-chain 3D contacts (`pvault_3d::mark_interchain_3d_interface_pair`) and covalent
@@ -150,18 +159,18 @@ fn project_interchain_3d_disulfide_pair(
 fn project_interchain_3d_contact_pair(
     chain_a: &mut InterfaceChainProjection<'_>,
     chain_b: &mut InterfaceChainProjection<'_>,
-) -> bool {
+) -> InterfacePairOutcome {
     if !has_min_interchain_ca_contacts(
         chain_a.atoms,
         chain_b.atoms,
         QUATERNARY_CA_CONTACT_DIST_A,
         MIN_QUATERNARY_CA_CONTACTS,
     ) {
-        return false;
+        return InterfacePairOutcome::default();
     }
     let atoms_a = chain_a.atoms;
     let atoms_b = chain_b.atoms;
-    project_pair_atom_masks(
+    let _ = project_pair_atom_masks(
         &mut PairMaskTarget {
             projection: chain_a.projection,
             atom_len: atoms_a.len(),
@@ -177,8 +186,11 @@ fn project_interchain_3d_contact_pair(
             true
         },
     );
-    project_interchain_3d_disulfide_pair(chain_a, chain_b);
-    true
+    let has_disulfide = project_interchain_3d_disulfide_pair(chain_a, chain_b);
+    InterfacePairOutcome {
+        has_contacts: true,
+        has_disulfide,
+    }
 }
 
 type AssemblyChainArg<'a> = (
@@ -194,7 +206,7 @@ fn project_ordered_assembly_pair(
     a: AssemblyChainArg<'_>,
     b: AssemblyChainArg<'_>,
     disulfide_only: bool,
-) -> bool {
+) -> InterfacePairOutcome {
     let ((lo, p3d_lo, proj_lo, atoms_lo), (hi, p3d_hi, proj_hi, atoms_hi)) =
         if a.0 < b.0 { (a, b) } else { (b, a) };
     let (left, right) = spines.split_at_mut(hi);
@@ -215,8 +227,10 @@ fn project_ordered_assembly_pair(
         disulfide_mask: &mut right[0].interchain_disulfide_mask,
     };
     if disulfide_only {
-        project_interchain_3d_disulfide_pair(&mut ca, &mut cb);
-        false
+        InterfacePairOutcome {
+            has_contacts: false,
+            has_disulfide: project_interchain_3d_disulfide_pair(&mut ca, &mut cb),
+        }
     } else {
         project_interchain_3d_contact_pair(&mut ca, &mut cb)
     }
@@ -335,6 +349,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         spines: &mut [PrecomputedChainSpine],
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
+        covalent_edges: &mut Vec<(usize, usize)>,
     ) -> usize {
         if asm_input.prepared.len() < 2 || asm_input.shared_pdb_assemblies.is_empty() {
             return 0;
@@ -362,7 +377,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 counts.primary_attempts += 1;
                 total_decode_attempts += 1;
-                if self.apply_solved_assembly_interfaces(asm_input, asm, spines, p3d_cache, false) {
+                if self.apply_solved_assembly_interfaces(
+                    asm_input,
+                    asm,
+                    spines,
+                    p3d_cache,
+                    covalent_edges,
+                    false,
+                ) {
                     counts.primary_applied += 1;
                 }
             } else if assembly_min_pct_id(asm) >= HIGH_ID_INTERFACE_MIN_PCT {
@@ -386,7 +408,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             counts.disulfide_only_attempts += 1;
             total_decode_attempts += 1;
-            let _ = self.apply_solved_assembly_interfaces(asm_input, asm, spines, p3d_cache, true);
+            let _ = self.apply_solved_assembly_interfaces(
+                asm_input,
+                asm,
+                spines,
+                p3d_cache,
+                covalent_edges,
+                true,
+            );
         }
         total_decode_attempts
     }
@@ -397,6 +426,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         asm: &SharedPdbAssemblyDto,
         spines: &mut [PrecomputedChainSpine],
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
+        covalent_edges: &mut Vec<(usize, usize)>,
         disulfide_only: bool,
     ) -> bool {
         let mut entries: Vec<(
@@ -453,14 +483,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
                 spines[ci].has_shared_3d_co_complex = true;
                 spines[cj].has_shared_3d_co_complex = true;
-                if project_ordered_assembly_pair(
+                let pair_out = project_ordered_assembly_pair(
                     asm_input.prepared,
                     spines,
                     (ci, p3d_i, proj_i, entry_atoms[a].as_ref()),
                     (cj, p3d_j, proj_j, entry_atoms[b].as_ref()),
                     disulfide_only,
-                ) {
+                );
+                if pair_out.has_contacts {
                     any_contact = true;
+                }
+                if pair_out.has_disulfide {
+                    covalent_edges.push((ci.min(cj), ci.max(cj)));
                 }
             }
         }
@@ -644,7 +678,7 @@ fn project_shared_entry_pairwise_interfaces(
     cid_j: P3dChainId,
     chain_i: &mut InterfaceChainProjection<'_>,
     chain_j: &mut InterfaceChainProjection<'_>,
-) -> bool {
+) -> Option<bool> {
     let entry_ops = p3d.assembly_ops_for_entry(entry_id);
     let mut ops_i: Vec<RawAssemblyOp> = Vec::new();
     let mut ops_j: Vec<RawAssemblyOp> = Vec::new();
@@ -659,26 +693,29 @@ fn project_shared_entry_pairwise_interfaces(
         }
     }
     if ops_i.is_empty() || ops_j.is_empty() {
-        return false;
+        return None;
     }
     let (max_i, max_j) = canonical_pairwise_op_caps(ops_i.len(), cid_i, ops_j.len(), cid_j);
     let world_i = transform_ops_to_world_atoms(chain_i.atoms, &ops_i[..max_i]);
     let world_j = transform_ops_to_world_atoms(chain_j.atoms, &ops_j[..max_j]);
+    let mut any_disulfide = false;
     for atoms_i in &world_i {
         for atoms_j in &world_j {
-            let _ = project_interchain_3d_contact_pair(
+            any_disulfide |= project_interchain_3d_contact_pair(
                 &mut chain_i.with_atoms(atoms_i.as_ref()),
                 &mut chain_j.with_atoms(atoms_j.as_ref()),
-            );
+            )
+            .has_disulfide;
         }
     }
-    true
+    Some(any_disulfide)
 }
 
 pub(super) fn mark_pairwise_interchain_3d_interfaces(
     prepared: &[PreparedChainState],
     spines: &mut [PrecomputedChainSpine],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    covalent_edges: &mut Vec<(usize, usize)>,
 ) {
     for i in 0..spines.len() {
         for j in (i + 1)..spines.len() {
@@ -732,7 +769,7 @@ pub(super) fn mark_pairwise_interchain_3d_interfaces(
                 let eid_j = p3d.assembly_entry_id(cid_j);
                 if let (Some(ei), Some(ej)) = (eid_i, eid_j)
                     && ei == ej
-                    && project_shared_entry_pairwise_interfaces(
+                    && let Some(has_disulfide) = project_shared_entry_pairwise_interfaces(
                         p3d,
                         ei,
                         cid_i,
@@ -743,6 +780,9 @@ pub(super) fn mark_pairwise_interchain_3d_interfaces(
                 {
                     sp_i.has_shared_3d_co_complex = true;
                     sp_j.has_shared_3d_co_complex = true;
+                    if has_disulfide {
+                        covalent_edges.push((i, j));
+                    }
                     continue;
                 }
                 if !meta_i.ops_truncated()
@@ -757,7 +797,9 @@ pub(super) fn mark_pairwise_interchain_3d_interfaces(
             }
             sp_i.has_shared_3d_co_complex = true;
             sp_j.has_shared_3d_co_complex = true;
-            let _ = project_interchain_3d_contact_pair(&mut iface_i, &mut iface_j);
+            if project_interchain_3d_contact_pair(&mut iface_i, &mut iface_j).has_disulfide {
+                covalent_edges.push((i, j));
+            }
         }
     }
 }

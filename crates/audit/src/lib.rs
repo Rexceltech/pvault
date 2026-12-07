@@ -1652,6 +1652,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
     pub(crate) buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
+    pub(crate) covalent_charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
 }
 
 /// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
@@ -1689,6 +1690,7 @@ impl ChainEvaluatedSummary {
             oxidizing_3d_disulfides: self.oxidizing_3d_disulfides,
             cofactors: self.cofactors.clone(),
             buffer_audit: self.buffer_audit,
+            covalent_charge_input: self.covalent_charge_input,
         }
     }
 
@@ -1707,6 +1709,7 @@ impl ChainEvaluatedSummary {
             oxidizing_3d_disulfides: None,
             cofactors: Vec::new(),
             buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto::default(),
+            covalent_charge_input: None,
         }
     }
 }
@@ -1716,6 +1719,8 @@ struct ComplexEvalInputs<'a> {
     vault_depth: VaultDepthClass,
     valid_subset: &'a ValidProteinSubsetSummary,
     full_partition: &'a SequenceEquivalencePartition,
+    expressed_partition: &'a SequenceEquivalencePartition,
+    covalent_disulfide_edges: &'a [(usize, usize)],
     effective_paired_counts: Option<MultimerPairingSummary>,
     chain_summaries: &'a [ChainEvaluatedSummary],
 }
@@ -1801,9 +1806,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             policy,
             raw_sink,
         );
-        diagnostics::multimer::emit_complex_buffer_ph_conflict_diagnostic(
-            valid_summaries,
-            ctx.valid_subset.stoichiometry,
+        diagnostics::multimer::emit_complex_isoelectric_and_buffer_diagnostics(
+            &diagnostics::multimer::ComplexBufferEvalInput {
+                chain_summaries: ctx.chain_summaries,
+                valid_indices: &ctx.valid_subset.valid_indices,
+                stoichiometry: ctx.valid_subset.stoichiometry,
+                cargo_core_classes: ctx.full_partition,
+                expressed_identity_classes: ctx.expressed_partition,
+                covalent_disulfide_edges: ctx.covalent_disulfide_edges,
+                intent: policy.intent,
+            },
             raw_sink,
         );
         let pairing_ctx = MultimerPairingContext {
@@ -1958,7 +1970,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         cargo_partition: &SequenceEquivalencePartition,
     ) -> (
         multimer::PdbNoveltyEvaluation,
-        Vec<chain_eval::PrecomputedChainSpine>,
+        chain_eval::spine::PrecomputedChainSpines,
     ) {
         let novelty_core_spans = resolve_cargo_novelty_target_core_spans(
             input.prepared,
@@ -2053,11 +2065,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let expressed_classes = &partitions.partition.expressed_identity_classes;
         let valid_subset = ValidProteinSubsetSummary::from_prepared(input.prepared, cargo_classes);
 
-        let (mut novelty_eval, chain_spines) = self.resolve_catalog_novelty_and_spines(
+        let (mut novelty_eval, precomputed_spines) = self.resolve_catalog_novelty_and_spines(
             &input,
             &partitions.cargo_chains,
             cargo_classes,
         );
+        let chain_spines = precomputed_spines.spines;
+        let covalent_disulfide_edges = precomputed_spines.covalent_disulfide_edges;
         let effective_paired_counts = self.resolve_effective_pairing_and_taxa(
             &input,
             &partitions.cargo_chains,
@@ -2091,6 +2105,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 vault_depth,
                 valid_subset: &valid_subset,
                 full_partition: cargo_classes,
+                expressed_partition: expressed_classes,
+                covalent_disulfide_edges: &covalent_disulfide_edges,
                 effective_paired_counts,
                 chain_summaries: &chain_summaries,
             },

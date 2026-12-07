@@ -2,7 +2,7 @@
 //! (`pvault_audit::diagnostics::one_d_and_topology`).
 
 use super::sink::DiagnosticSink;
-use super::{AuditIssueCode, AuditPassCode, AuditedSlice, format_capped_preview};
+use super::{AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, format_capped_preview};
 use crate::chain_eval::biology::CompartmentHintFlags;
 use crate::chain_eval::outcomes::{CytosolicSpCompartmentGuidance, TagCassetteOutcome};
 use crate::chain_eval::{
@@ -728,6 +728,33 @@ pub(crate) fn append_signal_peptide_diagnostics(
         } => {
             emit_present_sp_diagnostic(chain, Some(leading_tag_span), sp_span, &ctx, out);
         }
+        SignalPeptideOrderStatus::OrganelleTransitConflict { raw_span } => {
+            if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
+                emit_host_expression_incompatibility_warning(
+                    chain.chain_id,
+                    leader,
+                    term_arch.policy,
+                    Some(raw_span),
+                    out,
+                );
+            }
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Info,
+                    Some(raw_span),
+                    AuditIssueCode::OrganelleTransitPeptideConflict,
+                    format!(
+                        "1D Sec/SPI signal-peptide HMM hit ({}..={}) conflicts with organelle/mitochondrial compartment hints (mitochondrial or chloroplast transit peptide overlap); ER Signal Peptidase I cleavage was not applied and the intact polypeptide was retained.",
+                        raw_span.start_1based(),
+                        raw_span.end_1based(),
+                    ),
+                )
+                .with_remediation(
+                    "If expressing in an oxidizing secreted compartment, replace the native transit peptide with an exogenous canonical secretory leader (e.g., IgK or HSA); otherwise verify cytosolic/intracellular intent.",
+                ),
+            );
+        }
         SignalPeptideOrderStatus::Absent => {
             if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
                 emit_host_expression_incompatibility_warning(
@@ -738,24 +765,35 @@ pub(crate) fn append_signal_peptide_diagnostics(
                     out,
                 );
             }
+            if compartment_flags.is_bacterial_envelope_non_cytosolic()
+                && let Some(unmodeled_n_span) = chain
+                    .unmodeled_3d_spans
+                    .iter()
+                    .copied()
+                    .find(|sp| sp.start_1based() == 1 && sp.len_u16() >= 10)
+            {
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::NonSecSpiLeaderSkipped,
+                    format!(
+                        "Unmodeled N-terminal segment ({}..={}, {} aa) in a bacterial periplasmic/outer-membrane protein was not scored as a signal peptide; the 1D signal-peptide HMM covers Sec/SPI leaders only and does not model Sec/SPII lipoprotein or Tat twin-arginine leaders.",
+                        unmodeled_n_span.start_1based(),
+                        unmodeled_n_span.end_1based(),
+                        unmodeled_n_span.len_u16(),
+                    ),
+                );
+            }
         }
     }
 }
 
-/// Emits factual `Info: ISOELECTRIC_CRASH_PH74` whenever the chain's mature Bjellqvist isoelectric
-/// point falls within `±0.50 pH` of physiological `pH 7.40` (`INV-7`, `INV-W3B-BUFFER-SSOT-1`).
-pub(super) fn append_chain_isoelectric_crash_diagnostic(
-    chain: &ChainViabilityDto,
-    out: &mut DiagnosticSink,
-) {
-    let Some(buf) = chain.buffer_audit.as_ref() else {
-        return;
-    };
-    if !buf.crashes_1d_at_ph74() {
-        return;
-    }
+/// Formats the canonical buffer-formulation remediation string for a crashing Bjellqvist `pI`.
+#[must_use]
+pub(super) fn format_isoelectric_crash_remediation(
+    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+) -> String {
     let pi = buf.active_pi;
-    let remediation = match (buf.recommended_acidic_buffer, buf.recommended_basic_buffer) {
+    match (buf.recommended_acidic_buffer, buf.recommended_basic_buffer) {
         (Some(acidic), Some(basic)) => format!(
             "Consider formulating >= 1.0 pH unit away from pI {pi:.2} (e.g., acidic {acidic} or basic {basic}) and verify solubility empirically with salt/cosolvents."
         ),
@@ -768,10 +806,24 @@ pub(super) fn append_chain_isoelectric_crash_diagnostic(
         (None, None) => format!(
             "Consider formulating >= 1.0 pH unit away from pI {pi:.2} and verify solubility empirically with ionic strength or cosolvents."
         ),
-    };
+    }
+}
+
+/// Emits factual `Info: ISOELECTRIC_CRASH_PH74` for a single chain from its finalized
+/// `IsoelectricBufferAuditDto` whenever `active_pi` falls within `±0.50 pH` of physiological
+/// `pH 7.40` (`INV-7`, `INV-W3B-BUFFER-SSOT-1`).
+pub(super) fn append_isoelectric_crash_diagnostic_for_audit(
+    chain_id: u32,
+    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+    out: &mut DiagnosticSink,
+) {
+    if !buf.crashes_1d_at_ph74() {
+        return;
+    }
+    let pi = buf.active_pi;
     out.emit_issue(
         AuditIssueDto::for_chain(
-            chain.chain_id,
+            chain_id,
             AuditIssueSeverity::Info,
             None,
             AuditIssueCode::IsoelectricCrashPh74,
@@ -780,8 +832,22 @@ pub(super) fn append_chain_isoelectric_crash_diagnostic(
                 buf.net_charge_ph74,
             ),
         )
-        .with_remediation(remediation),
+        .with_remediation(format_isoelectric_crash_remediation(buf)),
     );
+}
+
+/// Emits factual `Info: ISOELECTRIC_CRASH_PH74` whenever a monomer chain's mature Bjellqvist
+/// isoelectric point falls within `±0.50 pH` of physiological `pH 7.40` (`INV-7`,
+/// `INV-W3B-BUFFER-SSOT-1`). Multimer chains are emitted post-Stage-3 in `diagnostics::multimer`
+/// after covalent disulfide-linked connected-component partitioning.
+pub(super) fn append_chain_isoelectric_crash_diagnostic(
+    chain: &ChainViabilityDto,
+    out: &mut DiagnosticSink,
+) {
+    let Some(buf) = chain.buffer_audit.as_ref() else {
+        return;
+    };
+    append_isoelectric_crash_diagnostic_for_audit(chain.chain_id, buf, out);
 }
 
 pub(super) fn append_chain_signal_and_tm_diagnostics(

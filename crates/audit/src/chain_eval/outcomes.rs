@@ -1094,6 +1094,8 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) expressed_residues: &'a [Residue],
     pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     pub(crate) sidechain_guard: crate::structural_model::SidechainGuardState,
+    pub(crate) excised_disulfide_partners:
+        &'a [crate::structural_model::ExcisedDisulfidePartnerEntry],
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
@@ -1114,6 +1116,7 @@ pub(crate) enum SurfaceCysEval {
         sidechain_guard: crate::structural_model::SidechainGuardState,
         disulfide_in_cytosolic_actionable: bool,
         interchain_disulfide_coverage: InterchainDisulfideCoverage,
+        excised_disulfide_partners: Vec<crate::structural_model::ExcisedDisulfidePartnerEntry>,
     },
 }
 
@@ -1312,6 +1315,7 @@ impl SurfaceCysEval {
             sidechain_guard: ctx.sidechain_guard,
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
+            excised_disulfide_partners: ctx.excised_disulfide_partners.to_vec(),
         }
     }
 

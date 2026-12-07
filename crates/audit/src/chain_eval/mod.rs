@@ -977,17 +977,131 @@ fn evaluate_stage4_tm_loop_and_posterior<'a>(
     (raw_membrane_n_term_topology, pre_rebase_tm_posterior)
 }
 
+struct Stage1OrganelleSpGuardInput<'a> {
+    input: &'a SingleChainAuditInput<'a>,
+    frame: CargoToExpressedFrame,
+    annotations: &'a ChainVaultAnnotations,
+    expressed_sp_ctx: Option<&'a ExpressedSpContext>,
+}
+
+fn detect_secreted_organelle_transit_conflict_span(
+    guard: &Stage1OrganelleSpGuardInput<'_>,
+    resolved_sp: ResolvedSignalPeptide,
+    topology_spans: &[TopologySpanDto],
+    signal_peptide_cleavage_pos: Option<ConstructPos1>,
+) -> Option<ConstructSpan1> {
+    if guard.input.query.intent != ConstructCompartmentIntent::Secreted
+        || guard.input.explicit_pin_mismatch.is_some()
+        || pvault_core::biophysics::detect_canonical_expression_leader_with_core(
+            &guard.input.expressed_chain.residues,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let has_homologous_provenance = guard.input.exact_member_anchor.is_some()
+        || guard.annotations.matched_seq_id.is_some()
+        || guard
+            .input
+            .cluster_hits
+            .first()
+            .is_some_and(|h| h.pct_id_to_query >= 30);
+    if !has_homologous_provenance {
+        return None;
+    }
+    let flags =
+        biology::CompartmentHintFlags::from_hint_strings(&guard.annotations.compartment_hints);
+    if !flags.is_organelle_non_secretory() {
+        return None;
+    }
+    if guard.frame.is_shifted() {
+        // On shifted bifurcated N-terminal fusions (e.g., `MBP-TEV-GPX4`), suppress strictly when
+        // the detected SP originates on the mitochondrial cargo itself (`start > cargo_offset0`),
+        // NEVER suppressing a native/non-canonical secretory leader on the fusion partner
+        // (`MalE-MBP-TEV-GPX4`, `start <= cargo_offset0`).
+        let offset0 = guard.frame.cargo_offset0();
+        if let Some(sp_span) = guard
+            .expressed_sp_ctx
+            .and_then(|ctx| ctx.topology_span.as_ref())
+            .map(|ts| ts.span)
+        {
+            return (usize::from(sp_span.start_1based()) > offset0).then_some(sp_span);
+        }
+        if let Some(raw_cargo_pos) = signal_peptide_cleavage_pos {
+            let cargo_sp_span = topology_spans
+                .iter()
+                .find(|ts| ts.kind == TopologySpanKind::SignalPeptide)
+                .map_or_else(|| ConstructSpan1::prefix_to(raw_cargo_pos), |ts| ts.span);
+            return Some(guard.frame.shift_span(cargo_sp_span));
+        }
+        return None;
+    }
+    let ResolvedSignalPeptide::Active { cleavage_pos } = resolved_sp else {
+        return None;
+    };
+    let direct_span = topology_spans
+        .iter()
+        .find(|ts| ts.kind == TopologySpanKind::SignalPeptide)
+        .map_or_else(|| ConstructSpan1::prefix_to(cleavage_pos), |ts| ts.span);
+    Some(direct_span)
+}
+
+fn apply_secreted_organelle_transit_guard(
+    input: &SingleChainAuditInput<'_>,
+    frame: CargoToExpressedFrame,
+    annotations: &ChainVaultAnnotations,
+    sp_state: &mut Stage1SpMutState<'_>,
+    topology_spans: &mut Vec<TopologySpanDto>,
+    signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
+    clamp_policy: &mut PredictedSpClampPolicy,
+) {
+    let Some(raw_span) = detect_secreted_organelle_transit_conflict_span(
+        &Stage1OrganelleSpGuardInput {
+            input,
+            frame,
+            annotations,
+            expressed_sp_ctx: sp_state.expressed_sp_ctx.as_ref(),
+        },
+        *sp_state.resolved_sp,
+        topology_spans,
+        *signal_peptide_cleavage_pos,
+    ) else {
+        return;
+    };
+    *sp_state.resolved_sp = ResolvedSignalPeptide::OrganelleTransitConflict { raw_span };
+    sp_state.bio.has_signal_peptide = false;
+    topology_spans.retain(|ts| ts.kind != TopologySpanKind::SignalPeptide);
+    *signal_peptide_cleavage_pos = None;
+    *clamp_policy = PredictedSpClampPolicy::Retracted;
+    if let Some(ctx) = sp_state.expressed_sp_ctx.as_mut() {
+        ctx.has_signal_peptide = false;
+        ctx.cleavage_pos = None;
+        ctx.topology_span = None;
+    }
+}
+
+struct Stage1SpMutState<'a> {
+    expressed_sp_ctx: &'a mut Option<ExpressedSpContext>,
+    resolved_sp: &'a mut ResolvedSignalPeptide,
+    bio: &'a mut BiophysicsSummaryDto,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_clamped_sp_cleavage_and_topology<'a>(
         self,
         input: &SingleChainAuditInput<'a>,
         (frame, suppress_native_c_tag): (CargoToExpressedFrame, bool),
         domain_arch: &ChainDomainArchitecture<'_>,
-        compartment_hints: &[String],
-        resolved_sp: &mut ResolvedSignalPeptide,
-        bio: &mut BiophysicsSummaryDto,
+        annotations: &ChainVaultAnnotations,
+        sp_state: Stage1SpMutState<'_>,
     ) -> ClampedSpTopology<'a> {
+        let Stage1SpMutState {
+            expressed_sp_ctx,
+            resolved_sp,
+            bio,
+        } = sp_state;
         let pre_domak_pdom = domain_arch.pre_domak_pdom();
+        let compartment_hints = annotations.compartment_hints.as_slice();
         let spine = input.spine;
         let cargo_slice = input.chain.as_polypeptide_slice();
 
@@ -1007,7 +1121,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     spine,
                 )
             };
-        let clamp_policy = match clamp_outcome {
+        let mut clamp_policy = match clamp_outcome {
             PredictedSpClampOutcome::Unchanged => PredictedSpClampPolicy::Unclamped,
             PredictedSpClampOutcome::Clamped {
                 new_cleavage_pos, ..
@@ -1018,13 +1132,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 PredictedSpClampPolicy::Retracted
             }
         };
-        let (cargo_cleavage_opts, expressed_cleavage_opts) =
-            build_cargo_and_expressed_cleavage_options(
-                input,
-                clamp_policy,
-                suppress_native_c_tag,
-                domain_arch,
-            );
         let initial_sp_override = if matches!(
             clamp_outcome,
             PredictedSpClampOutcome::RetractedBelowMinLength { .. }
@@ -1047,8 +1154,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let mut topology = init_res.topology;
         biology::apply_predicted_sp_clamp_to_topology(&mut topology, clamp_outcome, cargo_slice);
-        let topology_spans = topology.topology_spans;
-        let signal_peptide_cleavage_pos = topology.signal_peptide_cleavage_pos;
+        let mut topology_spans = topology.topology_spans;
+        let mut signal_peptide_cleavage_pos = topology.signal_peptide_cleavage_pos;
         reconcile_clamped_sp_outcome(
             clamp_outcome,
             frame,
@@ -1056,6 +1163,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolved_sp,
             bio,
         );
+        // Immutable Stage-1 Secreted organelle transit-peptide (mTP/cTP) guard (`INV-W3-FORWARD-DAG-1`,
+        // `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`): atomically clears fabricated ER Signal Peptidase I
+        // cleavage on mitochondrial/chloroplast non-secretory proteins before Stage 1 cleavage,
+        // Stage 2 core-view, Stage 3 surface/redox, and Stage 4 diagnostics execute.
+        let mut sp_state = Stage1SpMutState {
+            expressed_sp_ctx,
+            resolved_sp,
+            bio,
+        };
+        apply_secreted_organelle_transit_guard(
+            input,
+            frame,
+            annotations,
+            &mut sp_state,
+            &mut topology_spans,
+            &mut signal_peptide_cleavage_pos,
+            &mut clamp_policy,
+        );
+        let (cargo_cleavage_opts, expressed_cleavage_opts) =
+            build_cargo_and_expressed_cleavage_options(
+                input,
+                clamp_policy,
+                suppress_native_c_tag,
+                domain_arch,
+            );
         ClampedSpTopology {
             topology_spans,
             signal_peptide_cleavage_pos,
@@ -1218,7 +1350,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> (ChainBiologyStage1<'a>, Stage1ClusterMetadata) {
         let expressed_poly = ExpressedPolypeptide::from_parsed_chain(input.expressed_chain);
         let frame = CargoToExpressedFrame::from_fusion(input.builtin_fusion, expressed_poly.len());
-        let expressed_sp_ctx = frame.is_shifted().then(|| {
+        let mut expressed_sp_ctx = frame.is_shifted().then(|| {
             extract_expressed_sp_context(expressed_poly.as_slice(), &input.chain.residues, frame)
         });
         let (domain_arch, annotations, raw_cofactor_hints, mut resolved_sp, mut bio) =
@@ -1236,9 +1368,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             input,
             (frame, suppress_native_c_tag),
             &domain_arch,
-            &annotations.compartment_hints,
-            &mut resolved_sp,
-            &mut bio,
+            &annotations,
+            Stage1SpMutState {
+                expressed_sp_ctx: &mut expressed_sp_ctx,
+                resolved_sp: &mut resolved_sp,
+                bio: &mut bio,
+            },
         );
         // Single canonical Stage 1 cargo-frame cleavage evaluation (`INV-W3-CLEAVAGE-CROP-SSOT-6`)
         // shared read-only by Stage 2 fitness/cover, Stage 3.3 surface/cys, and bifurcated Stage 4.

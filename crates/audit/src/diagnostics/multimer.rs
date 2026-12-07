@@ -542,30 +542,208 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
     }
 }
 
-/// Emits complex-level `Warning: COMPLEX_BUFFER_PH_CONFLICT` strictly when Stage-3 unique subunit
-/// isoelectric exclusion bands (`[pI - 0.50, pI + 0.50]`) leave no contiguous safe co-lysis pH
-/// window of width `>= 0.20 pH` across `pH 6.00..=8.50` (`INV-7`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`,
-/// bit-identical to `web/src/views/multimer/ph_window.ts`).
-pub(crate) fn emit_complex_buffer_ph_conflict_diagnostic(
+/// Unified `0..chain_summaries.len()` inputs for deferred multimer isoelectric crash and
+/// complex co-lysis buffer band-exclusion evaluation (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-SEAM-5`,
+/// `INV-W1-REDOX-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`).
+pub(crate) struct ComplexBufferEvalInput<'a> {
+    pub(crate) chain_summaries: &'a [crate::ChainEvaluatedSummary],
+    pub(crate) valid_indices: &'a [usize],
+    pub(crate) stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    pub(crate) cargo_core_classes: &'a crate::sibling_assembly::SequenceEquivalencePartition,
+    pub(crate) expressed_identity_classes:
+        &'a crate::sibling_assembly::SequenceEquivalencePartition,
+    pub(crate) covalent_disulfide_edges: &'a [(usize, usize)],
+    pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
+}
+
+struct ActiveExpressedClass {
+    rep_idx: usize,
+    rep_chain_id: u32,
+    valid_count: u32,
+    member_chain_ids: Vec<u32>,
+}
+
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+fn partition_active_covalent_components(
+    spec: &ComplexBufferEvalInput<'_>,
+) -> (Vec<ActiveExpressedClass>, Vec<Vec<usize>>) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let n = spec.chain_summaries.len();
+    let mut is_valid_active = vec![false; n];
+    for &idx in spec.valid_indices {
+        if let Some(s) = spec.chain_summaries.get(idx)
+            && !s.buffer_audit.is_empty_slice()
+        {
+            is_valid_active[idx] = true;
+        }
+    }
+
+    let mut active_classes: Vec<ActiveExpressedClass> = Vec::new();
+    let mut cargo_to_active_e: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for exp_class in spec.expressed_identity_classes.classes() {
+        let mut valid_members: Vec<usize> = exp_class
+            .member_indices
+            .iter()
+            .copied()
+            .filter(|&m| m < n && is_valid_active[m])
+            .collect();
+        if valid_members.is_empty() {
+            continue;
+        }
+        valid_members.sort_unstable();
+        let rep_idx = valid_members[0];
+        let rep_chain_id = spec.chain_summaries[rep_idx].chain_id;
+        let mut member_chain_ids: Vec<u32> = valid_members
+            .iter()
+            .map(|&m| spec.chain_summaries[m].chain_id)
+            .collect();
+        member_chain_ids.sort_unstable();
+        member_chain_ids.dedup();
+        let cargo_rep_id = spec
+            .cargo_core_classes
+            .class_for_chain(rep_idx)
+            .map_or(rep_idx, |c| c.rep_idx);
+        let e_id = active_classes.len();
+        cargo_to_active_e
+            .entry(cargo_rep_id)
+            .or_default()
+            .push(e_id);
+        active_classes.push(ActiveExpressedClass {
+            rep_idx,
+            rep_chain_id,
+            valid_count: u32::try_from(valid_members.len()).unwrap_or(u32::MAX),
+            member_chain_ids,
+        });
+    }
+
+    let k = active_classes.len();
+    let mut parent: Vec<usize> = (0..k).collect();
+    // Oxidizing-intent gate (`INV-W1-REDOX-SSOT-1`): inter-chain disulfides covalently lock
+    // subunits strictly under oxidizing compartments (`Secreted | Membrane`), never under reducing
+    // `Cytosolic` intent.
+    if spec.intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
+        let mut covalent_cargo_classes: BTreeSet<usize> = BTreeSet::new();
+        let mut cargo_edges: Vec<(usize, usize)> = Vec::new();
+        for &(lo, hi) in spec.covalent_disulfide_edges {
+            if lo < n && hi < n && is_valid_active[lo] && is_valid_active[hi] {
+                let c_lo = spec
+                    .cargo_core_classes
+                    .class_for_chain(lo)
+                    .map_or(lo, |c| c.rep_idx);
+                let c_hi = spec
+                    .cargo_core_classes
+                    .class_for_chain(hi)
+                    .map_or(hi, |c| c.rep_idx);
+                covalent_cargo_classes.insert(c_lo);
+                covalent_cargo_classes.insert(c_hi);
+                if c_lo != c_hi {
+                    cargo_edges.push((c_lo.min(c_hi), c_lo.max(c_hi)));
+                }
+            }
+        }
+        // `INV-SEAM-5`: lift covalent edges symmetrically across `cargo_core_classes` so partial
+        // PDB templates unify identical AND heterotagged copies regardless of FASTA order while
+        // leaving non-covalent heterotagged homomers untouched.
+        for c_id in &covalent_cargo_classes {
+            if let Some(es) = cargo_to_active_e.get(c_id) {
+                for &e in es.iter().skip(1) {
+                    uf_union(&mut parent, es[0], e);
+                }
+            }
+        }
+        for (c_lo, c_hi) in cargo_edges {
+            if let (Some(es_lo), Some(es_hi)) =
+                (cargo_to_active_e.get(&c_lo), cargo_to_active_e.get(&c_hi))
+                && let (Some(&e_a), Some(&e_b)) = (es_lo.first(), es_hi.first())
+            {
+                uf_union(&mut parent, e_a, e_b);
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for e_id in 0..k {
+        let root = uf_find(&mut parent, e_id);
+        groups.entry(root).or_default().push(e_id);
+    }
+    let mut components: Vec<Vec<usize>> = groups.into_values().collect();
+    components.sort_by_key(|es| {
+        es.iter()
+            .map(|&e| active_classes[e].rep_chain_id)
+            .min()
+            .unwrap_or(u32::MAX)
+    });
+    (active_classes, components)
+}
+
+fn evaluate_component_buffer_audit(
     summaries: &[crate::ChainEvaluatedSummary],
-    stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    active_classes: &[ActiveExpressedClass],
+    comp_es: &[usize],
+) -> (pvault_core::biophysics::IsoelectricBufferAuditDto, bool) {
+    if comp_es.len() >= 2 {
+        let mut g = 0u32;
+        for &e in comp_es {
+            g = if g == 0 {
+                active_classes[e].valid_count
+            } else {
+                gcd_u32(g, active_classes[e].valid_count)
+            };
+        }
+        let g = g.max(1);
+        let inputs: Vec<pvault_core::biophysics::CovalentChainChargeInput> = comp_es
+            .iter()
+            .filter_map(|&e| {
+                summaries[active_classes[e].rep_idx]
+                    .covalent_charge_input
+                    .map(|ci| ci.with_copy_weight((active_classes[e].valid_count / g).max(1)))
+            })
+            .collect();
+        if inputs.len() == comp_es.len() {
+            return (
+                pvault_core::biophysics::evaluate_covalent_complex_buffer_audit(&inputs),
+                true,
+            );
+        }
+    }
+    let rep_idx = active_classes[comp_es[0]].rep_idx;
+    (summaries[rep_idx].buffer_audit, false)
+}
+
+fn emit_colysis_band_conflict_for_components(
+    subunits: &[pvault_core::biophysics::ComplexSubunitPiInput],
+    rep_to_members: &std::collections::BTreeMap<u32, Vec<u32>>,
     raw_sink: &mut DiagnosticSink,
 ) {
-    if !stoichiometry.is_multimer() {
-        return;
-    }
-    let subunits: Vec<pvault_core::biophysics::ComplexSubunitPiInput> = summaries
-        .iter()
-        .filter_map(|s| match s.as_evaluated_ref() {
-            crate::EvaluatedChainRef::Unique(u) => {
-                Some(pvault_core::biophysics::ComplexSubunitPiInput {
-                    chain_id: u.chain_id,
-                    buffer_audit: u.buffer_audit,
-                })
-            }
-            crate::EvaluatedChainRef::IdenticalCopy => None,
-        })
-        .collect();
     if let pvault_core::biophysics::ComplexColysisBandEvaluation::NoJointSafeWindow {
         widest_gap_x100,
         min_pi_x100,
@@ -573,8 +751,16 @@ pub(crate) fn emit_complex_buffer_ph_conflict_diagnostic(
         subunit_count,
         crashed_ph74_chain_ids,
         has_non_finite_pi,
-    } = pvault_core::biophysics::evaluate_complex_colysis_bands(&subunits)
+    } = pvault_core::biophysics::evaluate_complex_colysis_bands(subunits)
     {
+        let mut expanded_crashed_ids: Vec<u32> = Vec::with_capacity(crashed_ph74_chain_ids.len());
+        for cid in crashed_ph74_chain_ids {
+            if let Some(members) = rep_to_members.get(&cid) {
+                extend_unique_sorted_chain_ids(&mut expanded_crashed_ids, members);
+            } else {
+                extend_unique_sorted_chain_ids(&mut expanded_crashed_ids, &[cid]);
+            }
+        }
         let pi_range = match (min_pi_x100, max_pi_x100) {
             (Some(lo), Some(hi)) => {
                 format!(
@@ -591,7 +777,7 @@ pub(crate) fn emit_complex_buffer_ph_conflict_diagnostic(
             )
         } else {
             let widest = f64::from(widest_gap_x100) / 100.0;
-            let crashed_label = super::format_offending_chain_ids(&crashed_ph74_chain_ids);
+            let crashed_label = super::format_offending_chain_ids(&expanded_crashed_ids);
             let crashed_clause = if crashed_label.is_empty() {
                 String::new()
             } else {
@@ -607,10 +793,87 @@ pub(crate) fn emit_complex_buffer_ph_conflict_diagnostic(
                 AuditIssueCode::ComplexBufferPhConflict,
                 detail,
             )
-            .with_chain_ids(crashed_ph74_chain_ids)
+            .with_chain_ids(expanded_crashed_ids)
             .with_remediation(
                 "Express/purify conflicting subunits separately at their respective optimal pHs before in vitro reconstitution, increase ionic strength / add stabilizing cosolvents (e.g., 300-500 mM NaCl, 5-10% glycerol, or L-Arg/L-Glu), or attach a solubility/charge-shifting fusion tag (e.g., MBP/SUMO) to separate subunit pIs.",
             ),
         );
     }
+}
+
+/// Emits deferred multimer `Info: ISOELECTRIC_CRASH_PH74` (after oxidizing-intent covalent
+/// disulfide-linked connected-component partitioning) and complex-level
+/// `Warning: COMPLEX_BUFFER_PH_CONFLICT` (`INV-7`, `INV-SEAM-5`, `INV-W1-REDOX-SSOT-1`,
+/// `INV-W3B-COMPLEX-BUFFER-BANDS-2`, bit-identical to `web/src/views/multimer/ph_window.ts`).
+pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
+    spec: &ComplexBufferEvalInput<'_>,
+    raw_sink: &mut DiagnosticSink,
+) {
+    use std::collections::BTreeMap;
+
+    if !spec.stoichiometry.is_multimer() {
+        return;
+    }
+    let (active_classes, components) = partition_active_covalent_components(spec);
+    if components.is_empty() {
+        return;
+    }
+
+    let mut subunits: Vec<pvault_core::biophysics::ComplexSubunitPiInput> =
+        Vec::with_capacity(components.len());
+    let mut rep_to_members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+
+    for comp_es in &components {
+        let (comp_audit, is_covalent_multichain) =
+            evaluate_component_buffer_audit(spec.chain_summaries, &active_classes, comp_es);
+        let mut member_chain_ids: Vec<u32> = Vec::new();
+        for &e in comp_es {
+            extend_unique_sorted_chain_ids(
+                &mut member_chain_ids,
+                &active_classes[e].member_chain_ids,
+            );
+        }
+        let rep_chain_id = member_chain_ids
+            .first()
+            .copied()
+            .unwrap_or(active_classes[comp_es[0]].rep_chain_id);
+
+        if is_covalent_multichain {
+            if comp_audit.crashes_1d_at_ph74() {
+                raw_sink.emit_issue(
+                    AuditIssueDto::for_complex(
+                        AuditIssueSeverity::Info,
+                        AuditIssueCode::IsoelectricCrashPh74,
+                        format!(
+                            "Calculated covalent disulfide-linked complex isoelectric point (pI {:.2}, {} covalently linked subunits) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
+                            comp_audit.active_pi,
+                            comp_es.len(),
+                            comp_audit.net_charge_ph74,
+                        ),
+                    )
+                    .with_chain_ids(member_chain_ids.clone())
+                    .with_remediation(
+                        super::one_d_and_topology::format_isoelectric_crash_remediation(
+                            &comp_audit,
+                        ),
+                    ),
+                );
+            }
+            rep_to_members.insert(rep_chain_id, member_chain_ids);
+        } else {
+            super::one_d_and_topology::append_isoelectric_crash_diagnostic_for_audit(
+                rep_chain_id,
+                &comp_audit,
+                raw_sink,
+            );
+        }
+        subunits.push(
+            pvault_core::biophysics::ComplexSubunitPiInput::from_buffer_audit(
+                rep_chain_id,
+                comp_audit,
+            ),
+        );
+    }
+
+    emit_colysis_band_conflict_for_components(&subunits, &rep_to_members, raw_sink);
 }

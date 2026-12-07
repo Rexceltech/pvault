@@ -198,7 +198,9 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
     );
     append_chain_nterm_diagnostics(slice, &term_arch, &mut sink);
     append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut sink);
-    append_chain_isoelectric_crash_diagnostic(slice.chain, &mut sink);
+    if !slice.stoichiometry.is_multimer() {
+        append_chain_isoelectric_crash_diagnostic(slice.chain, &mut sink);
+    }
     append_low_complexity_homopolymer_diagnostic(
         slice.chain,
         slice.biology.complexity,

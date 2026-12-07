@@ -522,6 +522,132 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         best
     }
+
+    fn collect_large_experimental_domain_candidates(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+        sp_cleavage_pos: usize,
+        policy: Option<TemplateRankingPolicy<'_>>,
+    ) -> Vec<(P3dChainId, Option<u16>)> {
+        const MIN_LARGE_EXP_DOMAIN_AA_U16: u16 = 100;
+        const MIN_LARGE_EXP_DOMAIN_AA_U32: u32 = 100;
+
+        let construct_len = spec.construct_slice.len();
+        let mut candidates: Vec<(P3dChainId, u16, u16, Option<u16>)> = Vec::new();
+        for h in spec.structural_hits {
+            if h.pct_id_1d >= 50
+                && h.aln_len >= MIN_LARGE_EXP_DOMAIN_AA_U32
+                && StructureSource::is_experimental_label(&h.source)
+                && let Some(cid) = P3dChainId::new(h.chain_id)
+                && let Some(q) = crate::multimer::P3dExpChainQuality::from_view(p3d_view, cid)
+            {
+                let (sort_key, _) = rank_stage5_structural_hit(
+                    h,
+                    Some(p3d_view),
+                    construct_len,
+                    sp_cleavage_pos,
+                    policy,
+                );
+                candidates.push((
+                    cid,
+                    q.span_len,
+                    q.resolution_nulls_last,
+                    Some(sort_key.neg_tm_milli),
+                ));
+            }
+        }
+        self.for_each_p3d_join_entry_for_anchor(spec.exact_member_anchor, spec.target_cid, |e| {
+            if let Some(q) = crate::multimer::P3dExpChainQuality::from_view(p3d_view, e.chain_id)
+                && q.span_len >= MIN_LARGE_EXP_DOMAIN_AA_U16
+            {
+                candidates.push((e.chain_id, q.span_len, q.resolution_nulls_last, None));
+            }
+        });
+        candidates.sort_unstable_by_key(|&(cid, _, _, neg_tm)| (cid.get(), neg_tm.is_none()));
+        candidates.dedup_by_key(|(cid, _, _, _)| *cid);
+        candidates.sort_unstable_by_key(|&(cid, span_len, res, _)| {
+            (core::cmp::Reverse(span_len), res, cid.get())
+        });
+        candidates
+            .into_iter()
+            .take(MAX_EXP_PROMOTION_CANDIDATES)
+            .map(|(cid, _, _, neg_tm)| (cid, neg_tm))
+            .collect()
+    }
+
+    /// Fallback strictly for very large multi-domain constructs (`construct_len >= 200`, e.g.,
+    /// BRCA2 `P51587` `3,418 aa` exceeding AFDB length bounds) when NO `>= 50%`-coverage template
+    /// (`TemplateCoverageTier::PrimaryConstructCover`) was found: admits the best verified
+    /// `GlobularCompact` experimental PDB/EM/NMR domain covering `>= 100 aa` at `>= 50%` projected
+    /// 1D identity (`1MIU_A` ~650 aa at `78%` ID) from `.p3d.p1d` hits or `.p3djoin` links.
+    fn resolve_large_experimental_domain_fallback(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        sp_cleavage_pos: usize,
+        policy: Option<TemplateRankingPolicy<'_>>,
+    ) -> Option<(PrecomputedCluster3d, TemplateRankKey)> {
+        const MIN_LARGE_EXP_DOMAIN_AA: usize = 100;
+        const MIN_LARGE_EXP_DOMAIN_ID_PCT: usize = 50;
+
+        let chain_residues = spec.construct_slice.residues();
+        if chain_residues.len() < MIN_LARGE_EXP_DOMAIN_AA.saturating_mul(2) {
+            return None;
+        }
+        let p3d = self.structure_vault()?;
+        let p3d_view = p3d.index_view();
+        let candidates = self.collect_large_experimental_domain_candidates(
+            spec,
+            &p3d_view,
+            sp_cleavage_pos,
+            policy,
+        );
+        if candidates.is_empty() {
+            return None;
+        }
+        let packed_table = p3d.packed_residue_table();
+        let mut best: Option<(PrecomputedCluster3d, TemplateRankKey)> = None;
+        for (p3d_cid, neg_tm_opt) in candidates {
+            if is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), p3d_cid) {
+                continue;
+            }
+            let Some(loaded) = self.load_p3d_chain_as_precomputed(p3d_cid) else {
+                continue;
+            };
+            if is_unmodeled_or_low_complexity_p3d_template(&loaded)
+                || !loaded
+                    .resolved_3d
+                    .structure_source
+                    .is_some_and(StructureSource::is_experimental)
+            {
+                continue;
+            }
+            let proj = AtomConstructProjection::<Construct>::build(&loaded, chain_residues);
+            let cov = proj.projected_identity_and_coverage(
+                loaded.active_3d_residues(),
+                chain_residues,
+                sp_cleavage_pos,
+            );
+            if cov.aligned_pairs < MIN_LARGE_EXP_DOMAIN_AA
+                || cov.exact_matches.saturating_mul(100)
+                    < cov
+                        .aligned_pairs
+                        .saturating_mul(MIN_LARGE_EXP_DOMAIN_ID_PCT)
+                || loaded.disorder_contacts().fold_authority
+                    != pvault_3d::GlobularFoldAuthority::GlobularCompact
+            {
+                continue;
+            }
+            let mut exact_key = compute_template_rank_key(&loaded, cov, Some(&p3d_view), policy);
+            if let Some(neg_tm) = neg_tm_opt {
+                exact_key.neg_tm_milli = neg_tm;
+            }
+            if best.as_ref().is_none_or(|(_, bk)| exact_key < *bk) {
+                best = Some((loaded, exact_key));
+            }
+        }
+        best
+    }
 }
 
 struct ExpPromotionState {
@@ -1700,6 +1826,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         self.run_unpinned_exp_promotion(spec, stage5_evaluated, sp_cleavage_pos, &mut promo_state);
 
+        let best_primary_is_surface_eligible =
+            promo_state.best_key.is_some_and(|bk| {
+                bk.authority.pre_species.coverage_tier
+                == pvault_query::service::structure3d::TemplateCoverageTier::PrimaryConstructCover
+            }) || promo_state.best_primary.as_ref().is_some_and(|p| {
+                AtomConstructProjection::<Construct>::build(p, residues)
+                    .has_sufficient_surface_3d_coverage(p, residues)
+            });
+        if !best_primary_is_surface_eligible
+            && let Some((cand, cand_key)) =
+                self.resolve_large_experimental_domain_fallback(spec, sp_cleavage_pos, policy)
+        {
+            promo_state.best_primary = Some(cand);
+            promo_state.best_key = Some(cand_key);
+        }
         let Some(primary) = promo_state.best_primary.take() else {
             return ResolvedDualTrackTemplates::default();
         };

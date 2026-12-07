@@ -199,6 +199,25 @@ impl CompartmentHintFlags {
         (self.0 & (Self::MITOCHONDRIA | Self::CHLOROPLAST | Self::PLASTID_THYLAKOID)) != 0
     }
 
+    /// Returns `true` iff curated compartment hints indicate mitochondrial/chloroplast organelle
+    /// provenance with zero oxidizing/secretory/ER/Golgi/periplasmic/outer-membrane provenance
+    /// (e.g., `GPX4` `["cytoplasm", "mitochondrion"]`), gating the Secreted-intent mTP conflict
+    /// guard (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_organelle_non_secretory(self) -> bool {
+        self.has_explicit_organelle_hint() && !self.has_oxidizing_or_secretory_hint()
+    }
+
+    /// Returns `true` iff curated compartment hints indicate a non-cytosolic bacterial envelope
+    /// compartment (`periplasm` or `outer_membrane`), gating the Sec/SPI-only HMM scope caveat
+    /// for Sec/SPII lipoprotein (`Lpp`) and Tat (`TorA`) leaders.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_bacterial_envelope_non_cytosolic(self) -> bool {
+        (self.0 & (Self::PERIPLASM | Self::OUTER_MEMBRANE)) != 0
+    }
+
     /// Returns `true` iff curated compartment hints describe a peripheral inner-leaflet cytosolic
     /// protein (explicit plasma/cell membrane + intracellular/organelle localization, zero
     /// secretory/organelle-lumen/other-membrane hints, zero SP/TM topology, and `< 2` oxidizing 3D
@@ -821,18 +840,23 @@ impl ChainTopologyClass {
     }
 }
 
-/// Single-authority 2-byte niche-optimized signal-peptide classification resolved strictly via
-/// de novo 1D `SignalP-HMM` + `Hessa TM1` and homology/3D-anchored clamping
-/// (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+/// Single-authority signal-peptide classification resolved strictly via de novo 1D `SignalP-HMM`
+/// and `Hessa TM1`, homology/3D-anchored clamping, and Secreted-intent organelle transit-peptide
+/// conflict gating (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ResolvedSignalPeptide {
     #[default]
     Absent,
     /// Localized signal peptide active on the expressed construct.
     Active { cleavage_pos: ConstructPos1 },
+    /// 1D Sec/SPI HMM predicted an N-terminal cleavage overlapping a non-secretory organelle
+    /// transit peptide (`compartment_hints` cites mitochondrion/chloroplast with zero secretory/ER
+    /// provenance) under `Secreted` intent; ER Signal Peptidase I cleavage is suppressed and
+    /// `raw_span` records the exact expressed-frame cargo presequence span.
+    OrganelleTransitConflict { raw_span: ConstructSpan1 },
 }
 
-const _: () = assert!(core::mem::size_of::<ResolvedSignalPeptide>() == 2);
+const _: () = assert!(core::mem::size_of::<ResolvedSignalPeptide>() <= 8);
 
 impl ResolvedSignalPeptide {
     /// Builds [`Self`] from a localized cleavage coordinate (`None` -> [`Self::Absent`]).
@@ -856,7 +880,7 @@ impl ResolvedSignalPeptide {
     pub(crate) const fn cleavage_pos(self) -> Option<ConstructPos1> {
         match self {
             Self::Active { cleavage_pos } => Some(cleavage_pos),
-            Self::Absent => None,
+            Self::Absent | Self::OrganelleTransitConflict { .. } => None,
         }
     }
 }

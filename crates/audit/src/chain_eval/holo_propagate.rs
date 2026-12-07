@@ -1842,14 +1842,110 @@ fn validate_direct_template_cofactors_scoped(
     out
 }
 
+/// Minimum distinct experimental PDB entries (`>= 4`) and occupancy floor (`>= 25%`, matching
+/// [`PRIMARY_PROSTHETIC_CONSENSUS_MIN_PDBS`]) allowing Stage-3 sibling recovery of a native
+/// prosthetic/folding cofactor when apo/mutant/metal-depleted structures depress occupancy below
+/// 50% (e.g., Cu/Zn SOD1 `P00441` where `CU` is present in ~37% of PDBs alongside `2C9V`).
+const SIBLING_PROSTHETIC_MULTI_PDB_MIN_HOLO: u16 = 4;
+/// Minimum distinct unoccupied coordinating construct residues required before Stage-3 sibling
+/// recovery may admit a second coordinating metal onto a construct that already holds a verified
+/// coordinating metal, admitting bridged heterobimetallic centers (e.g., `SOD1` `CU` sharing only
+/// bridging `His64` with `ZN` and retaining 3 unique donors) while rejecting same-site isomorphous
+/// substitutions (`Co2+`/`Cd2+`/`Mn2+` soaked into an occupied `Zn2+`/`Mg2+` donor shell).
+const MIN_DISJOINT_SIBLING_METAL_DONORS: usize = 2;
+
 #[inline]
-fn has_accepted_prosthetic_or_folding_cofactor(res: &ValidatedHoloCofactorResult) -> bool {
-    res.verified_cofactors.iter().any(|c| {
-        matches!(
-            c.classify_cofactor(),
-            Some(CofactorClass::ProstheticMetalOrRedox | CofactorClass::FoldingEssentialLigand)
-        )
-    })
+#[must_use]
+const fn passes_sibling_prosthetic_consensus(holo_entries: u16, total_entries: u16) -> bool {
+    if total_entries < 2 || holo_entries < 2 {
+        return false;
+    }
+    let holo = holo_entries as u32;
+    let total = total_entries as u32;
+    holo.saturating_mul(2) >= total
+        || (holo_entries >= SIBLING_PROSTHETIC_MULTI_PDB_MIN_HOLO
+            && holo.saturating_mul(4) >= total)
+}
+
+#[derive(Default)]
+struct VerifiedFamilyMask {
+    group_mask: u32,
+    exact_codes: Vec<CofactorCode>,
+}
+
+impl VerifiedFamilyMask {
+    fn from_verified_codes(codes: &[CofactorCode]) -> Self {
+        let mut mask = Self::default();
+        for &code in codes {
+            match CofactorOccupancyFamily::from_code(code) {
+                CofactorOccupancyFamily::Group(g) => {
+                    mask.group_mask |= 1u32 << (g as u8);
+                }
+                CofactorOccupancyFamily::Exact(c) => {
+                    if !mask.exact_codes.contains(&c) {
+                        mask.exact_codes.push(c);
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    fn contains_family(&self, family: CofactorOccupancyFamily) -> bool {
+        match family {
+            CofactorOccupancyFamily::Group(g) => (self.group_mask & (1u32 << (g as u8))) != 0,
+            CofactorOccupancyFamily::Exact(c) => self.exact_codes.contains(&c),
+        }
+    }
+}
+
+struct OccupiedMetalConstructState {
+    occupied: Vec<bool>,
+    any_occupied: bool,
+}
+
+impl OccupiedMetalConstructState {
+    fn from_primary(
+        primary_proj: &AtomConstructProjection,
+        out: &ValidatedHoloCofactorResult,
+        construct_len: usize,
+    ) -> Self {
+        let mut occupied = vec![false; construct_len];
+        let mut any_occupied = false;
+        for &atom_u16 in out.vetted_primary_metal_atom_contacts.as_ref().as_slice() {
+            if let Some(q_idx) = primary_proj.atom_to_construct_usize(usize::from(atom_u16))
+                && let Some(slot) = occupied.get_mut(q_idx)
+            {
+                *slot = true;
+                any_occupied = true;
+            }
+        }
+        Self {
+            occupied,
+            any_occupied,
+        }
+    }
+
+    fn has_disjoint_donors(&self, cand_positions: &[usize]) -> bool {
+        if !self.any_occupied {
+            return true;
+        }
+        cand_positions
+            .iter()
+            .filter(|&&q_idx| !self.occupied[q_idx])
+            .count()
+            >= MIN_DISJOINT_SIBLING_METAL_DONORS
+    }
+
+    fn mark_admitted(&mut self, positions: &[usize]) {
+        for &q_idx in positions {
+            if let Some(slot) = self.occupied.get_mut(q_idx) {
+                *slot = true;
+                self.any_occupied = true;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2166,9 +2262,15 @@ impl SameAccessionCofactorCensus {
         }
     }
 
-    fn finalize_sibling_candidates(&self) -> Vec<SiblingConsensusCandidate> {
+    fn finalize_sibling_candidates(
+        &self,
+        already_verified: &VerifiedFamilyMask,
+    ) -> Vec<SiblingConsensusCandidate> {
         let mut passing: Vec<SiblingConsensusCandidate> = Vec::new();
         for agg in &self.family_aggs {
+            if already_verified.contains_family(agg.family) {
+                continue;
+            }
             let Some((_, rep_raw, rep_code)) = agg.best_prosthetic_rep else {
                 continue;
             };
@@ -2177,9 +2279,7 @@ impl SameAccessionCofactorCensus {
             }
             let occupancy =
                 self.family_occupancy_for_parts(agg.family, agg.holo_entries, agg.canon_span);
-            if occupancy.total_entries < 2
-                || u32::from(occupancy.holo_entries).saturating_mul(2)
-                    < u32::from(occupancy.total_entries)
+            if !passes_sibling_prosthetic_consensus(occupancy.holo_entries, occupancy.total_entries)
             {
                 continue;
             }
@@ -2410,6 +2510,7 @@ fn merge_verified_sibling_cofactor_into_primary(
     rep_holo: &ValidatedHoloCofactorResult,
     construct_residues: &[Residue],
     primary_proj: &AtomConstructProjection,
+    metal_occupancy: &mut OccupiedMetalConstructState,
     out: &mut ValidatedHoloCofactorResult,
 ) {
     let Some(&rep_span_entry) = rep_holo
@@ -2419,6 +2520,34 @@ fn merge_verified_sibling_cofactor_into_primary(
     else {
         return;
     };
+    let is_metal = pvault_3d::MetalClass::from_code(cand.code).is_some();
+    let is_coord_metal_or_cluster = cand.code.is_coordinating_metal_or_cluster();
+    let rep_proj = (is_metal || is_coord_metal_or_cluster)
+        .then(|| AtomConstructProjection::<Construct>::build(rep_p3d, construct_residues));
+    let mut cand_metal_construct_positions: Vec<usize> = Vec::new();
+    if let Some(ref rproj) = rep_proj {
+        for &rep_atom_u16 in rep_holo
+            .vetted_primary_metal_atom_contacts
+            .as_ref()
+            .as_slice()
+        {
+            if let Some(q_idx) = rproj.atom_to_construct_usize(usize::from(rep_atom_u16))
+                && q_idx < metal_occupancy.occupied.len()
+            {
+                cand_metal_construct_positions.push(q_idx);
+            }
+        }
+        cand_metal_construct_positions.sort_unstable();
+        cand_metal_construct_positions.dedup();
+    }
+    // Atomic construct-space same-site isomorphous metal substitution guard strictly BEFORE
+    // mutating `out`: requires >= 2 distinct unoccupied coordinating construct residues when a
+    // coordinating metal is already verified (preserves disordered apo-loop donors & bridged
+    // heterobimetallic centers like Cu/Zn SOD1 while rejecting same-site Co/Cd/Mn soaks).
+    if is_metal && !metal_occupancy.has_disjoint_donors(&cand_metal_construct_positions) {
+        return;
+    }
+
     if !out.verified_cofactors.contains(&cand.code) {
         out.verified_cofactors.push(cand.code);
     }
@@ -2445,21 +2574,16 @@ fn merge_verified_sibling_cofactor_into_primary(
         out.direct_fes_cys_construct_indices.sort_unstable();
         out.direct_fes_cys_construct_indices.dedup();
     }
-    if cand.code.is_coordinating_metal_or_cluster() {
+    if is_coord_metal_or_cluster {
         if !out.direct_primary_verified_cofactors.contains(&cand.code) {
             out.direct_primary_verified_cofactors.push(cand.code);
         }
+        metal_occupancy.mark_admitted(&cand_metal_construct_positions);
         // Reproject sibling metal donor contacts strictly through construct space into
         // `primary_3d.atoms0`, eliminating sibling-to-primary atom index aliasing (`INV-3`).
-        let rep_proj = AtomConstructProjection::<Construct>::build(rep_p3d, construct_residues);
         let mut reprojected_primary_atoms: Vec<u16> = Vec::new();
-        for &rep_atom_u16 in rep_holo
-            .vetted_primary_metal_atom_contacts
-            .as_ref()
-            .as_slice()
-        {
-            if let Some(q_idx) = rep_proj.atom_to_construct_usize(usize::from(rep_atom_u16))
-                && let Some(prim_a) = primary_proj.construct_to_atom_usize(q_idx)
+        for &q_idx in &cand_metal_construct_positions {
+            if let Some(prim_a) = primary_proj.construct_to_atom_usize(q_idx)
                 && let Ok(prim_u16) = u16::try_from(prim_a)
             {
                 reprojected_primary_atoms.push(prim_u16);
@@ -2483,7 +2607,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         redox_ctx: SecretoryRedoxContext,
         out: &mut ValidatedHoloCofactorResult,
     ) {
-        let consensus = census.finalize_sibling_candidates();
+        let already_verified = VerifiedFamilyMask::from_verified_codes(&out.verified_cofactors);
+        let consensus = census.finalize_sibling_candidates(&already_verified);
+        if consensus.is_empty() {
+            return;
+        }
+        let mut metal_occupancy =
+            OccupiedMetalConstructState::from_primary(primary_proj, out, construct_residues.len());
         for cand in consensus {
             let Some(rep_p3d) = self.load_p3d_chain_as_precomputed(cand.rep_cid) else {
                 continue;
@@ -2507,6 +2637,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &rep_holo,
                 construct_residues,
                 primary_proj,
+                &mut metal_occupancy,
                 out,
             );
         }
@@ -2597,9 +2728,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 census: census.as_ref(),
             })
         };
-        if !has_accepted_prosthetic_or_folding_cofactor(&out)
-            && let (Some(p3d_reader), Some(c)) = (p3d_opt, census.as_ref())
-        {
+        if let (Some(p3d_reader), Some(c)) = (p3d_opt, census.as_ref()) {
             self.augment_with_same_accession_sibling_prosthetic_cofactors(
                 p3d_reader,
                 &primary_proj,

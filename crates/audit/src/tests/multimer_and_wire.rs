@@ -586,20 +586,22 @@ fn eval_test_spines(
         .expect("clusters");
     let partition = SequenceEquivalencePartition::from_parsed_chains(&parsed.chains);
     let empty_hits = ChainStructuralHitCsr::default();
-    let spines = AuditSvc(svc).precompute_chain_spines(
-        &crate::chain_eval::AssemblyInterfaceMaskInput {
-            prepared: &prepared,
-            novelty_status: ConstructNoveltyStatus::None,
-            shared_pdb_assemblies: &[],
-            resolved_assembly_chains: &BTreeMap::new(),
-            partition: &partition,
-            per_chain_hits: &empty_hits,
-            template_catalog: None,
-        },
-        &clusters.clusters,
-        &clusters.exact_member_anchors,
-        ClusterPin::None,
-    );
+    let spines = AuditSvc(svc)
+        .precompute_chain_spines(
+            &crate::chain_eval::AssemblyInterfaceMaskInput {
+                prepared: &prepared,
+                novelty_status: ConstructNoveltyStatus::None,
+                shared_pdb_assemblies: &[],
+                resolved_assembly_chains: &BTreeMap::new(),
+                partition: &partition,
+                per_chain_hits: &empty_hits,
+                template_catalog: None,
+            },
+            &clusters.clusters,
+            &clusters.exact_member_anchors,
+            ClusterPin::None,
+        )
+        .spines;
     let accs = spines
         .iter()
         .map(|sp| {
@@ -660,20 +662,22 @@ fn evaluate_homomer_with_synthetic_mask(
         .expect("clusters");
     let partition = SequenceEquivalencePartition::from_parsed_chains(parsed_chains);
     let empty_hits = ChainStructuralHitCsr::default();
-    let mut spines = AuditSvc(svc).precompute_chain_spines(
-        &crate::chain_eval::AssemblyInterfaceMaskInput {
-            prepared: &prepared,
-            novelty_status: ConstructNoveltyStatus::None,
-            shared_pdb_assemblies: &[],
-            resolved_assembly_chains: &BTreeMap::new(),
-            partition: &partition,
-            per_chain_hits: &empty_hits,
-            template_catalog: None,
-        },
-        &clusters.clusters,
-        &clusters.exact_member_anchors,
-        ClusterPin::None,
-    );
+    let mut spines = AuditSvc(svc)
+        .precompute_chain_spines(
+            &crate::chain_eval::AssemblyInterfaceMaskInput {
+                prepared: &prepared,
+                novelty_status: ConstructNoveltyStatus::None,
+                shared_pdb_assemblies: &[],
+                resolved_assembly_chains: &BTreeMap::new(),
+                partition: &partition,
+                per_chain_hits: &empty_hits,
+                template_catalog: None,
+            },
+            &clusters.clusters,
+            &clusters.exact_member_anchors,
+            ClusterPin::None,
+        )
+        .spines;
     for sp in &mut spines {
         sp.quaternary_interface_mask.as_bool_mut_slice()[mask_pos] = true;
     }
@@ -4485,10 +4489,12 @@ fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies
         per_chain_hits: &empty_hits,
         template_catalog: None,
     };
+    let mut covalent_edges = Vec::new();
     let attempts = crate::AuditSvc(&h.service).mark_solved_assembly_interchain_3d_interfaces(
         &asm_input,
         &mut spines,
         &mut p3d_cache,
+        &mut covalent_edges,
     );
     assert!(
         attempts <= 6 && p3d_cache.len() <= 12,
@@ -5189,4 +5195,188 @@ fn audit_3chain_greedy_partial_rows_do_not_inflate_complete_paired_or_operon_cou
         "ComplexViabilityReportDto must report partial 2/3 subset coverage prose"
     );
     Ok(())
+}
+
+fn make_req5_summary(
+    chain_id: u32,
+    seq: &str,
+    masked_cys: u16,
+    identical_to: Option<u32>,
+) -> crate::ChainEvaluatedSummary {
+    use pvault_core::biophysics::{
+        CleavageMechanism, CovalentChainChargeInput,
+        evaluate_isoelectric_buffer_audit_with_masked_cys,
+    };
+
+    let residues = parse_res(seq);
+    let buffer_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(&residues, masked_cys);
+    let covalent_charge_input =
+        CovalentChainChargeInput::from_mature_residues_and_masked_cys(&residues, masked_cys);
+    let dto = make_minimal_chain_dto(&residues);
+    crate::ChainEvaluatedSummary {
+        chain_id,
+        identical_to_chain_id: identical_to,
+        seq_len: residues.len(),
+        has_homologous_cluster: true,
+        biology: derive_test_biology_class(&dto),
+        cleavage_mechanism: CleavageMechanism::None,
+        primary_template_source: None,
+        primary_template_accession: None,
+        has_truncated_globular_domain: false,
+        compartment_hints: Vec::new(),
+        oxidizing_3d_disulfides: None,
+        cofactors: Vec::new(),
+        buffer_audit,
+        covalent_charge_input,
+    }
+}
+
+fn eval_req5_covalent_buffer_diags(
+    summaries: &[crate::ChainEvaluatedSummary],
+    valid_indices: &[usize],
+    cargo_seqs: &[&str],
+    expressed_seqs: &[&str],
+    edges: &[(usize, usize)],
+    intent: ConstructCompartmentIntent,
+) -> Vec<TestDiagnosticItem> {
+    use crate::diagnostics::multimer::{
+        ComplexBufferEvalInput, emit_complex_isoelectric_and_buffer_diagnostics,
+    };
+
+    let mk_part = |seqs: &[&str]| {
+        let parsed: Vec<ParsedFastaChain> = seqs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ParsedFastaChain {
+                chain_id: u16::try_from(i + 1).expect("chain_id"),
+                header: format!("C{}", i + 1),
+                raw_header: format!("C{}", i + 1),
+                residues: parse_res(s),
+                termini: SequenceTermini::default(),
+            })
+            .collect();
+        SequenceEquivalencePartition::from_parsed_chains(&parsed)
+    };
+    let cargo_part = mk_part(cargo_seqs);
+    let exp_part = mk_part(expressed_seqs);
+    let mut sink = DiagnosticSink::new();
+    emit_complex_isoelectric_and_buffer_diagnostics(
+        &ComplexBufferEvalInput {
+            chain_summaries: summaries,
+            valid_indices,
+            stoichiometry: ComplexStoichiometryKind::Heteromer,
+            cargo_core_classes: &cargo_part,
+            expressed_identity_classes: &exp_part,
+            covalent_disulfide_edges: edges,
+            intent,
+        },
+        &mut sink,
+    );
+    flatten_check_emissions(&sink.into_emissions(), &[])
+}
+
+#[test]
+fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
+    const INSULIN_B: &str = "FVNQHLCGSHLVEALYLVCGERGFFYTPKT";
+    const INSULIN_A: &str = "GIVEQCCTSICSLYQLENYCN";
+    let his_b = format!("MGSSHHHHHH{INSULIN_B}");
+
+    // 1. Insulin B:A under Secreted with covalent SS (0, 1): combined pI ~5.3 -> zero crash.
+    let diags_sec = eval_req5_covalent_buffer_diags(
+        &[
+            make_req5_summary(1, INSULIN_B, 2, None),
+            make_req5_summary(2, INSULIN_A, 4, None),
+        ],
+        &[0, 1],
+        &[INSULIN_B, INSULIN_A],
+        &[INSULIN_B, INSULIN_A],
+        &[(0, 1)],
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert_no_code(&diags_sec, AuditIssueCode::IsoelectricCrashPh74, "ins_sec");
+    assert_no_code(
+        &diags_sec,
+        AuditIssueCode::ComplexBufferPhConflict,
+        "ins_sec",
+    );
+
+    // 2. Insulin B:A under Cytosolic (reducing): edge ignored -> Chain B crashes at pH 7.4.
+    let diags_cyto = eval_req5_covalent_buffer_diags(
+        &[
+            make_req5_summary(1, INSULIN_B, 0, None),
+            make_req5_summary(2, INSULIN_A, 0, None),
+        ],
+        &[0, 1],
+        &[INSULIN_B, INSULIN_A],
+        &[INSULIN_B, INSULIN_A],
+        &[(0, 1)],
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(
+        find_code(&diags_cyto, AuditIssueCode::IsoelectricCrashPh74)
+            .expect("Cytosolic Chain B crash")
+            .chain_id,
+        Some(1)
+    );
+
+    // 3. Partial-template symmetry `[His6-B, A1, B, A2]` with edge ONLY on `(2, 3)`.
+    let diags_sym = eval_req5_covalent_buffer_diags(
+        &[
+            make_req5_summary(1, &his_b, 2, None),
+            make_req5_summary(2, INSULIN_A, 4, None),
+            make_req5_summary(3, INSULIN_B, 2, None),
+            make_req5_summary(4, INSULIN_A, 4, Some(2)),
+        ],
+        &[0, 1, 2, 3],
+        &[INSULIN_B, INSULIN_A, INSULIN_B, INSULIN_A],
+        &[&his_b, INSULIN_A, INSULIN_B, INSULIN_A],
+        &[(2, 3)],
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert_no_code(
+        &diags_sym,
+        AuditIssueCode::IsoelectricCrashPh74,
+        "partial_template_sym",
+    );
+
+    // 4. Non-covalent `[His6-B, B]` stays unmerged; 5. Neutral Fab(H:L)+Ag+empty expands [1, 2].
+    let diags_noncov = eval_req5_covalent_buffer_diags(
+        &[
+            make_req5_summary(1, &his_b, 2, None),
+            make_req5_summary(2, INSULIN_B, 2, None),
+        ],
+        &[0, 1],
+        &[INSULIN_B, INSULIN_B],
+        &[&his_b, INSULIN_B],
+        &[],
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert_has_code(
+        &diags_noncov,
+        AuditIssueCode::IsoelectricCrashPh74,
+        "non_covalent",
+    );
+
+    let fab_h = INSULIN_B;
+    let fab_l = "AVNQHLCGSHLVEALYLVCGERGFFYTPKT";
+    let ag = "AAAAAAAAAAEEEEEEEEEEDDDDDDDDDDAAAAAA";
+    let diags_fab = eval_req5_covalent_buffer_diags(
+        &[
+            make_req5_summary(1, fab_h, 2, None),
+            make_req5_summary(2, fab_l, 2, None),
+            make_req5_summary(3, ag, 0, None),
+            make_req5_summary(4, "", 0, None),
+        ],
+        &[0, 1, 2],
+        &[fab_h, fab_l, ag, ""],
+        &[fab_h, fab_l, ag, ""],
+        &[(0, 1)],
+        ConstructCompartmentIntent::Secreted,
+    );
+    let fab_crash = find_code(&diags_fab, AuditIssueCode::IsoelectricCrashPh74)
+        .expect("Neutral covalent Fab H:L must emit complex ISOELECTRIC_CRASH_PH74");
+    assert_eq!(
+        (fab_crash.chain_id, fab_crash.chain_ids.as_slice()),
+        (None, &[1, 2][..])
+    );
 }

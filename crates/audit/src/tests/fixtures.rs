@@ -303,6 +303,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
             ),
         cofactors: chain.cofactors.clone(),
         buffer_audit: chain.buffer_audit.unwrap_or_default(),
+        covalent_charge_input: None,
     }
 }
 
@@ -1618,6 +1619,7 @@ impl crate::chain_eval::SurfaceCysEval {
                 expressed_residues: &[],
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
                 sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
+                excised_disulfide_partners: &[],
             },
         )
     }

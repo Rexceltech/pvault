@@ -55,6 +55,7 @@ struct AuditedSurfaceCysView<'a> {
     unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
     sidechain_guard: SidechainGuardState,
+    excised_disulfide_partners: &'a [crate::structural_model::ExcisedDisulfidePartnerEntry],
 }
 
 #[derive(Copy, Clone)]
@@ -78,6 +79,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             unmodeled_secreted_cys_guard,
             interchain_disulfide_coverage,
             sidechain_guard,
+            excised_disulfide_partners,
             ..
         } => {
             let surf_opt = chain.surface_audit.as_ref();
@@ -99,6 +101,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 unmodeled_secreted_cys_guard: *unmodeled_secreted_cys_guard,
                 interchain_disulfide_coverage: *interchain_disulfide_coverage,
                 sidechain_guard: *sidechain_guard,
+                excised_disulfide_partners,
             };
             append_chain_3d_surface_diagnostics(slice, &view, out);
         }
@@ -440,6 +443,50 @@ fn append_long_unmodeled_3d_spans_info(chain: &ChainViabilityDto, out: &mut Diag
     );
 }
 
+fn append_excised_disulfide_partner_warning(
+    chain: &ChainViabilityDto,
+    excised_partners: &[crate::structural_model::ExcisedDisulfidePartnerEntry],
+    out: &mut DiagnosticSink,
+) {
+    let Some(first) = excised_partners.first() else {
+        return;
+    };
+    let span = ConstructSpan1::try_new(first.construct_cys_1based, first.construct_cys_1based);
+    let preview = format_capped_preview(excised_partners, 4, |buf, entry| {
+        if entry.template_accession.is_empty() {
+            let _ = write!(
+                buf,
+                "Cys{} (native partner template Cys{})",
+                entry.construct_cys_1based.get(),
+                entry.template_partner_atom_1based,
+            );
+        } else {
+            let _ = write!(
+                buf,
+                "Cys{} (native partner template Cys{} in {})",
+                entry.construct_cys_1based.get(),
+                entry.template_partner_atom_1based,
+                entry.template_accession,
+            );
+        }
+    });
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Warning,
+            span,
+            AuditIssueCode::ExcisedDisulfidePartner,
+            format!(
+                "{} modeled cysteine(s) lost their covalent native 3D disulfide partner due to construct truncation/deletion ({preview}); orphaned structural thiol(s) risk misfolding and intermolecular disulfide scrambling.",
+                excised_partners.len(),
+            ),
+        )
+        .with_remediation(
+            "Extend the construct to retain the complete disulfide-bonded fold domain, or mutate the orphaned cysteine(s) (e.g., C->S/A) only if structural stability without the native bridge is verified.",
+        ),
+    );
+}
+
 fn append_chain_3d_surface_diagnostics(
     slice: &AuditedSlice<'_>,
     view: &AuditedSurfaceCysView<'_>,
@@ -457,6 +504,10 @@ fn append_chain_3d_surface_diagnostics(
             out,
         );
     }
+    let has_excised_disulfide_partner = !view.excised_disulfide_partners.is_empty();
+    if has_excised_disulfide_partner {
+        append_excised_disulfide_partner_warning(chain, view.excised_disulfide_partners, out);
+    }
     let unmodeled_odd_cys_warn =
         append_unmodeled_odd_cys_secreted_diagnostic(slice, view.unmodeled_secreted_cys_guard, out);
     append_exposed_free_cysteine_3d_info(chain, view.counts, out);
@@ -464,7 +515,10 @@ fn append_chain_3d_surface_diagnostics(
     append_multidomain_composite_projection_info(chain, chain.surface_audit.as_ref(), out);
     if view.sidechain_guard.is_guarded() {
         append_low_res_sidechain_surface_skipped(slice, view, out);
-    } else if !(view.disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn) {
+    } else if !(view.disulfide_in_cytosolic_actionable
+        || has_excised_disulfide_partner
+        || unmodeled_odd_cys_warn)
+    {
         append_surface_3d_pass_or_multimer_skipped(
             slice,
             view.counts,

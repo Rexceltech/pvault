@@ -221,6 +221,7 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
                 abstained_free_cys: 1,
                 worst_res_x100: NonZeroU16::new(460),
             },
+            excised_disulfide_partners: &[],
         },
     );
     assert!(
@@ -1598,5 +1599,218 @@ fn wave4c_req3_end_to_end_sp_precursor_secreted_vs_cytosolic() {
     assert_eq!(
         rep_cyto.novelty_status,
         crate::ConstructNoveltyStatus::HomologComplexKnown
+    );
+}
+
+const REQ3_DOMAIN_120: &str = concat!(
+    "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRW",
+    "WCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDV"
+);
+
+#[test]
+fn wave5a_req3_large_exp_domain_branch3_coverage_gates() {
+    assert_eq!(REQ3_DOMAIN_120.len(), 120);
+    let long_600 = parse_res(&format!(
+        "{}{REQ3_DOMAIN_120}{}",
+        "GSQPTKVENL".repeat(24),
+        "DKLSPQETVN".repeat(24)
+    ));
+    let dom_res = parse_res(REQ3_DOMAIN_120);
+
+    let mut dom_75_id = dom_res.clone();
+    for i in (0..dom_75_id.len()).step_by(4) {
+        dom_75_id[i] = if dom_75_id[i] == Residue::A {
+            Residue::V
+        } else {
+            Residue::A
+        };
+    }
+    let exp_glob_75 = make_precomputed_with_quality(
+        50,
+        "1MIU_A",
+        StructureSource::WwPdb,
+        Some(2.10),
+        &dom_75_id,
+        synthesize_compact_globular_backbone(&dom_75_id),
+        vec![20u8; dom_75_id.len()],
+    );
+    assert!(
+        AtomConstructProjection::<Construct>::build(&exp_glob_75, &long_600)
+            .has_sufficient_surface_3d_coverage(&exp_glob_75, &long_600),
+        "120-aa (20% cov) GlobularCompact 75%-ID experimental PDB must pass Branch 3"
+    );
+
+    let afdb_glob_75 = make_precomputed_with_quality(
+        51,
+        "AF-BRCA2-F1",
+        StructureSource::AfdbSwissProt,
+        None,
+        &dom_75_id,
+        synthesize_compact_globular_backbone(&dom_75_id),
+        vec![92u8; dom_75_id.len()],
+    );
+    assert!(
+        !AtomConstructProjection::<Construct>::build(&afdb_glob_75, &long_600)
+            .has_sufficient_surface_3d_coverage(&afdb_glob_75, &long_600),
+        "Predicted AFDB < 50% coverage must remain rejected by Branch 3"
+    );
+
+    let exp_ext_75 = make_precomputed_with_quality(
+        52,
+        "1EXT_A",
+        StructureSource::WwPdb,
+        Some(2.10),
+        &dom_75_id,
+        make_straight_helix_atoms(&dom_75_id),
+        vec![20u8; dom_75_id.len()],
+    );
+    assert!(
+        !AtomConstructProjection::<Construct>::build(&exp_ext_75, &long_600)
+            .has_sufficient_surface_3d_coverage(&exp_ext_75, &long_600),
+        "NonGlobularExtended experimental template < 50% coverage must be rejected by Branch 3"
+    );
+
+    let mut dom_40_id = dom_res.clone();
+    for (i, r) in dom_40_id.iter_mut().enumerate() {
+        if i % 5 < 3 {
+            *r = if *r == Residue::W {
+                Residue::P
+            } else {
+                Residue::W
+            };
+        }
+    }
+    let exp_glob_40 = make_precomputed_with_quality(
+        53,
+        "1LOW_A",
+        StructureSource::WwPdb,
+        Some(2.10),
+        &dom_40_id,
+        synthesize_compact_globular_backbone(&dom_40_id),
+        vec![20u8; dom_40_id.len()],
+    );
+    assert!(
+        !AtomConstructProjection::<Construct>::build(&exp_glob_40, &long_600)
+            .has_sufficient_surface_3d_coverage(&exp_glob_40, &long_600),
+        "< 50% identity experimental template < 50% coverage must be rejected by Branch 3"
+    );
+
+    let short_95 = &dom_75_id[..95];
+    let exp_short_95 = make_precomputed_with_quality(
+        54,
+        "1S95_A",
+        StructureSource::WwPdb,
+        Some(1.80),
+        short_95,
+        synthesize_compact_globular_backbone(short_95),
+        vec![20u8; short_95.len()],
+    );
+    assert!(
+        !AtomConstructProjection::<Construct>::build(&exp_short_95, &long_600)
+            .has_sufficient_surface_3d_coverage(&exp_short_95, &long_600),
+        "95-aa (< 100 aa, 75%-ID) experimental template at 15% coverage must be rejected by Branch 3"
+    );
+}
+
+#[test]
+fn wave5a_req3_pdom_gap_fill_admits_homo_oligomer_and_rejects_heteromeric_tad() {
+    use crate::linkers_orthologs::LabeledDomainSpan;
+
+    let tad_32 = "SQETFSDLWKLLPENNVLSPLPSQAMDDLMLS";
+    let tet_32 = "KPLDGEYFTLQIRGRERFEMFRELNEALELKD";
+    let p53_str = format!(
+        "MEEPQSDPSVEPPL{tad_32}PDDIEQWFTEDPGPDEAPRMPEAAPPVAPAPAAPTPAAPAPAPSWPL{REQ3_DOMAIN_120}PPGSTKRALPNNTSSSPQPKKKPLDGEY{tet_32}AQAGKEPGGSRAHSSHLKSKKGQSTSRHKKLMFKTEGPDSD"
+    );
+    let p53_res = parse_res(&p53_str);
+    let dom_res = parse_res(REQ3_DOMAIN_120);
+    let tad_start1 = 15u16;
+    let dbd_start1 = u16::try_from(p53_str.find(REQ3_DOMAIN_120).expect("dbd") + 1).expect("u16");
+    let tet_start1 = u16::try_from(p53_str.find(tet_32).expect("tet") + 1).expect("u16");
+
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID P53Fam\nP04637 {p53_str}\n//\n");
+    let h = build_service_with_ref_entries(
+        &sto,
+        vec![
+            RefAsmEntry {
+                chain: TestP3dChainSpec::new("5MCT_A", REQ3_DOMAIN_120)
+                    .secondary("P04637")
+                    .resolution(1.70)
+                    .build(),
+                asm: asm_standalone(1),
+                ref_segments: Vec::new(),
+            },
+            RefAsmEntry {
+                chain: TestP3dChainSpec::new("1C26_A", tet_32)
+                    .secondary("P04637")
+                    .resolution(1.70)
+                    .build(),
+                asm: asm_standalone(4),
+                ref_segments: Vec::new(),
+            },
+            RefAsmEntry {
+                chain: TestP3dChainSpec::new("7NMI_A", tad_32)
+                    .secondary("P04637")
+                    .resolution(1.90)
+                    .build(),
+                asm: RawChainAssemblyMeta {
+                    assembly1_homomer_copies: 1,
+                    assembly1_total_chains: 2,
+                    flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+                    reserved: [0; 3],
+                },
+                ref_segments: Vec::new(),
+            },
+        ],
+    );
+
+    let dbd_p3d = make_precomputed_with_quality(
+        60,
+        "5MCT_A",
+        StructureSource::WwPdb,
+        Some(1.70),
+        &dom_res,
+        synthesize_compact_globular_backbone(&dom_res),
+        vec![20u8; dom_res.len()],
+    );
+    let mut afdb_q = vec![90u8; p53_res.len()];
+    afdb_q[..usize::from(dbd_start1 - 1)].fill(35);
+    let spine = build_pdom_gap_fill_igg_spine(&p53_res, &dbd_p3d, afdb_q, "AF-P04637-F1");
+    let primary_proj = spine.core.projection.as_ref().expect("primary dbd proj");
+    let stage2 = crate::chain_eval::ChainHomologyStage2::default();
+    let pdom_spans = [
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(tad_start1 - 4, tad_start1 + 35).expect("tad"),
+            family_name: Some("PF08563 (P53_TAD)".to_owned()),
+            canonical_len_bounds: None,
+        },
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(dbd_start1, dbd_start1 + 119).expect("dbd"),
+            family_name: Some("PF00870 (P53)".to_owned()),
+            canonical_len_bounds: None,
+        },
+        LabeledDomainSpan {
+            span: ConstructSpan1::from_raw_1based(tet_start1 - 4, tet_start1 + 35).expect("tet"),
+            family_name: Some("PF07710 (P53_tetramer)".to_owned()),
+            canonical_len_bounds: None,
+        },
+    ];
+    let admitted = crate::AuditSvc(&h.service)
+        .try_admit_pdom_gap_fill_for_test(
+            &p53_res,
+            &pdom_spans,
+            &dbd_p3d,
+            primary_proj,
+            &spine,
+            &stage2,
+        )
+        .expect("PF07710 32-aa homo-tetramer crystal must be gap-filled alongside 5MCT_A");
+    let accs: Vec<&str> = admitted
+        .iter()
+        .filter_map(|d| d.p3d.resolved_3d.primary_accession.as_deref())
+        .collect();
+    assert_eq!(
+        accs,
+        vec!["5MCT_A", "1C26_A"],
+        "Must admit 5MCT_A + 1C26_A while strictly rejecting heteromeric/disordered 7NMI_A"
     );
 }

@@ -16,6 +16,7 @@ mod cys_matching_and_sasa;
 mod cys_metal;
 mod cys_metal_solver;
 mod dto;
+mod excised_disulfide;
 mod exposure;
 mod fold_authority;
 mod holo_metal;
@@ -75,6 +76,9 @@ pub use self::dto::{
     PerResidue3dQuality, ProssRescueMutationDto, ProssRescueSource, ResidueEvolutionaryPrior,
     ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
     SpatialConservationSummaryDto, SpatialConservationTier, compute_experimental_bfactor_z_scores,
+};
+pub use self::excised_disulfide::{
+    ExcisedDisulfidePartnerInput, find_excised_native_disulfide_partners,
 };
 pub use self::exposure::{
     DsspResidueContext, compute_outward_sidechain_unit_vector,

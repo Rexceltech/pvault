@@ -7,6 +7,22 @@ mod tm_3d_bayes;
 mod tm_homolog;
 mod tm_slab;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct SpineClassKey {
+    chain_kind: EvaluatedChainKind,
+    cassette_strip_kind: CassetteStripKind,
+    cargo_offset_in_eval: u16,
+    target_cid: Option<ClusterId>,
+}
+
+/// Output of [`crate::AuditSvc::precompute_chain_spines`] bundling per-chain 3D spines with the
+/// canonical sorted, deduplicated undirected `(lo, hi)` covalent inter-chain 3D disulfide edges in
+/// full `0..prepared.len()` chain-index space.
+pub(crate) struct PrecomputedChainSpines {
+    pub(crate) spines: Vec<PrecomputedChainSpine>,
+    pub(crate) covalent_disulfide_edges: Vec<(usize, usize)>,
+}
+
 pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
 #[cfg(test)]
 pub(crate) use self::interfaces::order_shared_assemblies_for_interface_projection;
@@ -221,13 +237,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         spines: &mut [PrecomputedChainSpine],
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
-    ) {
+    ) -> Vec<(usize, usize)> {
+        let mut covalent_edges: Vec<(usize, usize)> = Vec::new();
         mark_pairwise_interchain_3d_interfaces(
             asm_input.prepared,
             spines,
             self.structure_vault().map(std::sync::Arc::as_ref),
+            &mut covalent_edges,
         );
-        let _ = self.mark_solved_assembly_interchain_3d_interfaces(asm_input, spines, p3d_cache);
+        let _ = self.mark_solved_assembly_interchain_3d_interfaces(
+            asm_input,
+            spines,
+            p3d_cache,
+            &mut covalent_edges,
+        );
         propagate_homotypic_partial_template_masks(asm_input.prepared, asm_input.partition, spines);
 
         for (sp, prep) in spines.iter_mut().zip(asm_input.prepared) {
@@ -243,6 +266,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     sp.quaternary_interface_mask.as_bool_mut_slice(),
                 );
         }
+        covalent_edges.sort_unstable();
+        covalent_edges.dedup();
+        covalent_edges
     }
 
     pub(crate) fn precompute_chain_spines(
@@ -251,15 +277,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         primary_clusters: &ChainClusterHitCsr,
         exact_member_anchors: &[Option<ExactMemberAnchor>],
         cluster_pin: crate::ClusterPin,
-    ) -> Vec<PrecomputedChainSpine> {
-        #[derive(Copy, Clone, PartialEq, Eq)]
-        struct SpineClassKey {
-            chain_kind: EvaluatedChainKind,
-            cassette_strip_kind: CassetteStripKind,
-            cargo_offset_in_eval: u16,
-            target_cid: Option<ClusterId>,
-        }
-
+    ) -> PrecomputedChainSpines {
         let n = asm_input.prepared.len();
         let is_monomer = n == 1;
         let monomer_pref = monomer_pref_for_prepared(asm_input.prepared);
@@ -348,11 +366,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 })
             })
             .collect();
-        self.finalize_spine_quaternary_and_coiled_coil_masks(
+        let covalent_disulfide_edges = self.finalize_spine_quaternary_and_coiled_coil_masks(
             asm_input,
             &mut spines,
             &mut p3d_cache,
         );
-        spines
+        PrecomputedChainSpines {
+            spines,
+            covalent_disulfide_edges,
+        }
     }
 }

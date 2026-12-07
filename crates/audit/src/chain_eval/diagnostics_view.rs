@@ -369,11 +369,20 @@ fn build_initial_chain_viability_dto(
     }
 }
 
-fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainEvaluatedSummary {
+fn build_chain_evaluated_summary(
+    parts: &ChainViabilityBuildParts<'_>,
+    mature_residues: Option<&[Residue]>,
+) -> ChainEvaluatedSummary {
     let chain_id = u32::try_from(parts.input.idx + 1).unwrap_or(1);
     let surf = parts.stage3.structural_model.surface_audit.as_ref();
     let (primary_template_source, primary_template_accession) = surf.map_or((None, None), |s| {
         (s.template_source, s.template_accession.clone())
+    });
+    let covalent_charge_input = mature_residues.and_then(|res| {
+        pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues_and_masked_cys(
+            res,
+            parts.buffer_audit.non_titratable_cys_masked,
+        )
     });
     ChainEvaluatedSummary {
         chain_id,
@@ -393,6 +402,7 @@ fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainE
         oxidizing_3d_disulfides: parts.disulfide_state.oxidizing_3d_disulfides,
         cofactors: parts.cofactors.clone(),
         buffer_audit: parts.buffer_audit,
+        covalent_charge_input,
     }
 }
 
@@ -627,6 +637,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
             stage2_aligned_query_cols: parts.stage2.anchor.aligned_query_cols(),
             detected_tags: &parts.cleavage_profile.detected_tags,
             target_core_span: parts.cleavage_profile.target_core_span,
+            sp_cleavage_pos: parts
+                .biology
+                .signal_peptide
+                .cleavage_pos()
+                .or(parts.stage3.signal_peptide_cleavage_pos),
+            has_canonical_leader: parts.cleavage_profile.canonical_leader.is_some(),
         },
         &mut parts.liability_motifs,
     );
@@ -640,7 +656,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
         MatureCargoView::from_cleavage_profile(expressed_poly, &parts.cleavage_profile);
     // Materialize Stage 3->4 `ChainEvaluatedSummary` directly from frozen Stage 1/2/3 producer
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
-    let summary = build_chain_evaluated_summary(&parts);
+    let summary =
+        build_chain_evaluated_summary(&parts, raw_mature_view.map(MatureCargoView::residues));
     let mut dto =
         build_initial_chain_viability_dto(&mut parts, liability_motif_strings, nglyc_sequon_spans);
     let unmodeled_secreted_cys_guard =
@@ -655,6 +672,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             expressed_residues: expressed_poly.residues(),
             unmodeled_secreted_cys_guard,
             sidechain_guard: parts.stage3.structural_model.evidence.sidechain_guard,
+            excised_disulfide_partners: &parts.stage3.structural_model.excised_disulfide_partners,
         },
     );
     let raw_sec = collect_special_residue_positions(expressed_poly.residues(), Residue::U, 0);

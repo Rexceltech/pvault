@@ -542,7 +542,7 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 18] = [
+    let prod_files: [(&str, &str); 19] = [
         ("mod.rs", include_str!("mod.rs")),
         ("apo_metal.rs", include_str!("apo_metal.rs")),
         ("fold_authority.rs", include_str!("fold_authority.rs")),
@@ -553,6 +553,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
             include_str!("cys_matching_and_sasa.rs"),
         ),
         ("dto.rs", include_str!("dto.rs")),
+        ("excised_disulfide.rs", include_str!("excised_disulfide.rs")),
         ("exposure.rs", include_str!("exposure.rs")),
         ("holo_metal.rs", include_str!("holo_metal.rs")),
         ("holo_metal_sg.rs", include_str!("holo_metal_sg.rs")),
@@ -2604,4 +2605,73 @@ fn test_hse_up_down_counts_ignores_nan_residues_in_short_and_aabb_paths() {
     let long_nan_hse = compute_hse_up_down_counts(&long_nan);
     assert_eq!(&long_nan_hse[..70], &long_clean_hse[..70]);
     assert_eq!(long_nan_hse[70], (0, 0));
+}
+
+#[test]
+fn wave5a_req7a_find_excised_native_disulfide_partners_exact_matching_and_controls() {
+    let mk_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.2, ca[1], ca[2]],
+        o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+        cb,
+    };
+    // 10-residue native template with a covalent disulfide between atom 1 (Cys) and atom 8 (Cys):
+    // Cα-Cα = 5.2 Å, Cβ-Cβ = 3.8 Å (canonical Petersen et al. 1999 geometry).
+    let mut atoms: Vec<BackboneResidueAtoms> = (0..10)
+        .map(|k| mk_atom([k as f32 * 4.5, 20.0, 0.0], [k as f32 * 4.5, 21.5, 0.0]))
+        .collect();
+    atoms[1] = mk_atom([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    atoms[8] = mk_atom([5.2, 0.0, 0.0], [4.8, 0.0, 0.0]);
+    let mut native_residues = vec![Residue::A; 10];
+    native_residues[1] = Residue::C;
+    native_residues[8] = Residue::C;
+
+    // 1. Excised partner (atom 8 unmapped): must report `(1, 8)`.
+    let mut unmapped_excised = vec![false; 10];
+    unmapped_excised[8] = true;
+    unmapped_excised[9] = true;
+    let found = find_excised_native_disulfide_partners(&ExcisedDisulfidePartnerInput {
+        atoms: &atoms,
+        native_residues: &native_residues,
+        gap_runs: &[],
+        chi_frame: None,
+        mapped_unpaired_cys_atoms: &[1],
+        unmapped_atom_mask: &unmapped_excised,
+    });
+    assert_eq!(found, vec![(1, 8)]);
+
+    // 2. Intact / point-mutated C->S (atom 8 IS mapped in construct): must abstain.
+    let unmapped_none = vec![false; 10];
+    let intact = find_excised_native_disulfide_partners(&ExcisedDisulfidePartnerInput {
+        atoms: &atoms,
+        native_residues: &native_residues,
+        gap_runs: &[],
+        chi_frame: None,
+        mapped_unpaired_cys_atoms: &[1],
+        unmapped_atom_mask: &unmapped_none,
+    });
+    assert!(
+        intact.is_empty(),
+        "Mapped partner must NOT be flagged as excised"
+    );
+
+    // 3. Exact 1-to-1 matching guard: if native template has a third Cys at atom 5 strictly
+    //    closer to ideal 3.80 Å with atom 8 than atom 1 (CB-CB 3.80 Å vs 4.50 Å), exact matching
+    //    pairs (5, 8) so atom 1 must NOT falsely claim atom 8 as its excised partner.
+    atoms[1] = mk_atom([0.0, 0.0, 0.0], [0.3, 0.0, 0.0]); // CB dist to atom 8 = 4.50 Å
+    atoms[5] = mk_atom([5.2, 5.0, 0.0], [4.8, 3.8, 0.0]); // CB dist to atom 8 = 3.80 Å (ideal)
+    native_residues[5] = Residue::C;
+    let contested = find_excised_native_disulfide_partners(&ExcisedDisulfidePartnerInput {
+        atoms: &atoms,
+        native_residues: &native_residues,
+        gap_runs: &[],
+        chi_frame: None,
+        mapped_unpaired_cys_atoms: &[1],
+        unmapped_atom_mask: &unmapped_excised,
+    });
+    assert!(
+        contested.is_empty(),
+        "Native partner already covalently paired to a closer native Cys must NOT falsely match atom 1: {contested:?}"
+    );
 }

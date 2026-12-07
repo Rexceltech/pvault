@@ -3023,6 +3023,7 @@ fn eval_cytosolic_surface_cys_diags(
             expressed_residues: seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
+            excised_disulfide_partners: &[],
         },
     );
     run_surface_diag_fixture(&ch, Intent::Cytosolic, ChainBiologyClass::default(), &sc)
@@ -4693,5 +4694,205 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
         skip.message.contains("2527") && skip.message.contains("2048"),
         "MPNN length skip reason should cite actual template length and 2048 cap: {}",
         skip.message
+    );
+}
+
+#[test]
+fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
+    use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment};
+    use crate::diagnostics::{AuditedSlice, Mpnn3dAuditSkipState, emit_slice_diagnostics};
+    use crate::fasta_input::RawToExpressedCoordMap;
+    use crate::structural_model::{ChainStructuralModel, ExcisedDisulfidePartnerEntry};
+    use crate::tests::fixtures::derive_test_biology_class;
+
+    let mut model = ChainStructuralModel {
+        excised_disulfide_partners: vec![ExcisedDisulfidePartnerEntry {
+            construct_cys_1based: cpos(24),
+            template_partner_atom_1based: 127,
+            template_accession: "2VB1_A".to_owned(),
+        }],
+        ..ChainStructuralModel::default()
+    };
+    model.rebase_construct_positions(20, 200);
+    assert_eq!(
+        model.excised_disulfide_partners[0].construct_cys_1based,
+        cpos(44),
+        "rebase_construct_positions must shift construct_cys_1based by +offset0"
+    );
+    assert_eq!(
+        model.excised_disulfide_partners[0].template_partner_atom_1based,
+        127
+    );
+
+    let seq = parse_res(&format!("M{}C{}", "A".repeat(40), "V".repeat(40)));
+    let mut chain = make_minimal_chain_dto(&seq);
+    chain.surface_audit = Some(ChainSurfaceAuditDto {
+        folded_surface_residues_count: 82,
+        ..default_surface_audit()
+    });
+    let coord_map = RawToExpressedCoordMap::identity(chain.seq_len);
+    let emit_with_excised = |excised: &[ExcisedDisulfidePartnerEntry]| {
+        let mut surface_cys =
+            SurfaceCysEval::from_surface_audit(chain.surface_audit.as_ref(), Intent::Secreted, &[]);
+        if let SurfaceCysEval::Audited {
+            excised_disulfide_partners,
+            ..
+        } = &mut surface_cys
+        {
+            *excised_disulfide_partners = excised.to_vec();
+        }
+        let emissions = emit_slice_diagnostics(&AuditedSlice {
+            chain: &chain,
+            vault_depth: VaultDepthClass::CuratedReference,
+            chain_kind: EvaluatedChainKind::FullProtein,
+            policy: AuditPolicyContext::for_intent(Intent::Secreted),
+            stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
+            sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+            suite: AuditSuiteRequest::default(),
+            structural_regime: crate::chain_eval::Structural3dRegime::resolve(
+                true,
+                82,
+                crate::chain_eval::DomainCompleteness::NotApplicable,
+                None,
+            ),
+            biology: derive_test_biology_class(&chain),
+            one_d_ctx: OneDDiagnosticsContext::default(),
+            post_sp_cys_count: 0,
+            primary_tm_span: None,
+            liability_motifs: &[],
+            selenocysteine_positions: &[],
+            pyrrolysine_positions: &[],
+            coord_map: &coord_map,
+            parent_domain_slice_span: None,
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            clade_outcome: &CladeEvalOutcome::NoCluster,
+            fitness_outcome: &FitnessEvalOutcome::NotApplicable,
+            surface_cys_eval: &surface_cys,
+            mpnn_3d_skip: Mpnn3dAuditSkipState::ActiveOrNotApplicable,
+            primary_3d_atom_len: 82,
+        })
+        .into_emissions();
+        flatten_check_emissions(&emissions, std::slice::from_ref(&chain))
+    };
+
+    let with_excised = emit_with_excised(&model.excised_disulfide_partners);
+    assert_has_code_sev(
+        &with_excised,
+        AuditIssueCode::ExcisedDisulfidePartner,
+        Sev::Warning,
+        "excised_ss",
+    );
+    assert_no_code(
+        &with_excised,
+        AuditPassCode::Surface3dAndCysPass,
+        "excised_ss_suppresses_pass",
+    );
+
+    let without_excised = emit_with_excised(&[]);
+    assert_no_code(
+        &without_excised,
+        AuditIssueCode::ExcisedDisulfidePartner,
+        "intact_ctrl",
+    );
+    assert_has_code(
+        &without_excised,
+        AuditPassCode::Surface3dAndCysPass,
+        "intact_ctrl",
+    );
+}
+
+#[test]
+fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
+    use crate::diagnostics::AuditSkippedCode;
+
+    let lpp_seq = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
+    let tora_seq = concat!(
+        "MNNNDLFQASRRRFLAQLGGLTVAGMLGPSLLTPRRATAAQAATDAVISKEGILTGSGAAKLSKAVDQLNA",
+        "KVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK"
+    );
+    let ompa_cargo =
+        "MKKTAIAIAVALAGFATVAQACSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
+    let cyto_seq = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID LPP_FAM\n#=GS P69776 DE Lpp [SUBCELL=cell_outer_membrane]\nP69776 {lpp_seq}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID TORA_FAM\n#=GS P33225 DE TorA [SUBCELL=periplasm]\nP33225 {tora_seq}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID OMPA_FAM\n#=GS OMPA01 DE OmpA [SUBCELL=periplasm]\nOMPA01 {ompa_cargo}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID CYTO_FAM\n#=GS CYTO01 DE Cyto [SUBCELL=cytoplasm]\nCYTO01 {cyto_seq}\n//\n"
+    );
+    let svc = open_sto_p3d_vault_unwarmed(
+        &sto,
+        vec![
+            TestP3dChainSpec::new("1EQ7_A", &lpp_seq[20..])
+                .secondary("P69776")
+                .resolution(1.90)
+                .build(),
+            TestP3dChainSpec::new("1TMO_A", &tora_seq[48..])
+                .secondary("P33225")
+                .resolution(1.90)
+                .build(),
+            TestP3dChainSpec::new("1QJP_A", &ompa_cargo[21..])
+                .secondary("OMPA01")
+                .resolution(1.90)
+                .build(),
+            TestP3dChainSpec::new("1CYT_A", &cyto_seq[20..])
+                .secondary("CYTO01")
+                .resolution(1.90)
+                .build(),
+        ],
+    );
+
+    for (label, seq_str, cid) in [("lpp", lpp_seq, 0u32), ("tora", tora_seq, 1u32)] {
+        let mut q = ConstructAuditQuery::new(seq_str);
+        q.intent = Intent::Secreted;
+        q.host = ExpressionHost::EColi;
+        q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(cid).expect("cid")));
+        let rep = svc.audit_construct(&q).expect(label);
+        assert_has_code(
+            &rep.all_diagnostics(),
+            AuditSkippedCode::NonSecSpiLeaderSkipped,
+            label,
+        );
+    }
+
+    // Negative controls: (1) cytosolic-only hint with unmodeled N-term, (2) mature Lpp with no
+    // unmodeled N-term, and (3) canonical Sec/SPI OmpA.
+    let mut q_cyto = ConstructAuditQuery::new(cyto_seq);
+    q_cyto.intent = Intent::Secreted;
+    q_cyto.host = ExpressionHost::EColi;
+    q_cyto.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(3).expect("c3")));
+    assert_no_code(
+        &svc.audit_construct(&q_cyto)
+            .expect("cyto_hint")
+            .all_diagnostics(),
+        AuditSkippedCode::NonSecSpiLeaderSkipped,
+        "cyto_hint",
+    );
+
+    let mut q_mature = ConstructAuditQuery::new(&lpp_seq[20..]);
+    q_mature.intent = Intent::Secreted;
+    q_mature.host = ExpressionHost::EColi;
+    q_mature.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    assert_no_code(
+        &svc.audit_construct(&q_mature)
+            .expect("lpp_mature")
+            .all_diagnostics(),
+        AuditSkippedCode::NonSecSpiLeaderSkipped,
+        "lpp_mature",
+    );
+
+    let mut q_ompa = ConstructAuditQuery::new(ompa_cargo);
+    q_ompa.intent = Intent::Secreted;
+    q_ompa.host = ExpressionHost::EColi;
+    q_ompa.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(2).expect("c2")));
+    let rep_ompa = svc.audit_construct(&q_ompa).expect("ompa");
+    assert_has_code(
+        &rep_ompa.all_diagnostics(),
+        AuditPassCode::SignalPeptideDetected,
+        "ompa_sec_spi",
+    );
+    assert_no_code(
+        &rep_ompa.all_diagnostics(),
+        AuditSkippedCode::NonSecSpiLeaderSkipped,
+        "ompa_sec_spi",
     );
 }

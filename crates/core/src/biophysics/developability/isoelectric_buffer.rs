@@ -1,6 +1,11 @@
 //! Canonical Centi-pH Bjellqvist Isoelectric Buffer & Complex Co-Lysis Band-Exclusion Evaluators
 //! (`INV-W3B-BUFFER-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-PI-BINARY-CYS-MASK-1`).
 
+use super::super::{
+    C_TERM_PKA_COUNT, N_TERM_PKA_COUNT, PKA_ARG, PKA_ASP, PKA_C_TERM_F64_LUT, PKA_C_TERM_LUT,
+    PKA_CYS, PKA_GLU, PKA_HIS, PKA_LYS, PKA_N_TERM_F64_LUT, PKA_N_TERM_LUT, PKA_SEC, PKA_TYR,
+    c_term_pka_slot, n_term_pka_slot,
+};
 use super::{AaComposition, round_2dp};
 use crate::types::Residue;
 use serde::Serialize;
@@ -380,6 +385,293 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
         in_precipitation_zone: false,
         active_pi: pi,
         non_titratable_cys_masked: clamped_masked,
+        net_charge_ph74: z74,
+        charge_mes_ph60: z60,
+        charge_epps_ph85: z85,
+        recommended_acidic_buffer: None,
+        recommended_acidic_charge: None,
+        recommended_basic_buffer: None,
+        recommended_basic_charge: None,
+        charge_curve_ph55_95: Some(charge_curve_ph55_95),
+    };
+    dto.refresh_precipitation_and_escape_buffers();
+    for knot in &mut charge_curve_ph55_95 {
+        *knot = round_2dp(*knot);
+    }
+    dto.charge_curve_ph55_95 = Some(charge_curve_ph55_95);
+    dto
+}
+
+/// Per-chain finalized mature ionizable residue counts and terminal chemistry for exact
+/// covalent disulfide-linked multi-chain Bjellqvist complex pI evaluation (`INV-SCI-1D-BJELLQVIST-BLAST11-1`,
+/// `INV-TRUST-REDOX-1`).
+///
+/// Explicitly carries Selenocysteine `U` (`pKa = 5.20`, Huber & Criddle 1967) and already-masked
+/// `free_cys_count` (never double-masking disulfide/metal-coordinated cysteines).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CovalentChainChargeInput {
+    pub k_count: u32,
+    pub r_count: u32,
+    pub h_count: u32,
+    pub d_count: u32,
+    pub e_count: u32,
+    pub u_count: u32,
+    pub free_cys_count: u32,
+    pub y_count: u32,
+    pub masked_cys_count: u16,
+    pub n_term: Option<Residue>,
+    pub c_term: Option<Residue>,
+    pub copy_weight: u32,
+}
+
+impl CovalentChainChargeInput {
+    /// Builds a unit-weight (`copy_weight = 1`) covalent charge input from a finalized mature
+    /// polypeptide slice and its verified non-titratable Cys count (`None` when `mature_residues`
+    /// is empty).
+    #[must_use]
+    pub fn from_mature_residues_and_masked_cys(
+        mature_residues: &[Residue],
+        non_titratable_cys_masked: u16,
+    ) -> Option<Self> {
+        if mature_residues.is_empty() {
+            return None;
+        }
+        let (comp, clamped_masked) = AaComposition::from_residues(mature_residues)
+            .without_titratable_cys(non_titratable_cys_masked);
+        Some(Self {
+            k_count: u32::from(comp.counts[Residue::K.as_usize()]),
+            r_count: u32::from(comp.counts[Residue::R.as_usize()]),
+            h_count: u32::from(comp.counts[Residue::H.as_usize()]),
+            d_count: u32::from(comp.counts[Residue::D.as_usize()]),
+            e_count: u32::from(comp.counts[Residue::E.as_usize()]),
+            u_count: u32::from(comp.sec_count),
+            free_cys_count: u32::from(comp.counts[Residue::C.as_usize()]),
+            y_count: u32::from(comp.counts[Residue::Y.as_usize()]),
+            masked_cys_count: clamped_masked,
+            n_term: comp.n_term,
+            c_term: comp.c_term,
+            copy_weight: 1,
+        })
+    }
+
+    /// Returns a copy with stoichiometry `copy_weight` (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_copy_weight(mut self, copy_weight: u32) -> Self {
+        self.copy_weight = copy_weight;
+        self
+    }
+}
+
+#[derive(Copy, Clone, Default)]
+struct CovalentComplexIonizableCounts {
+    /// Exact integer sidechain tallies in `[K, R, H, D, E, U, C_free, Y]` order.
+    sidechain: [u32; 8],
+    n_term_slots: [u32; N_TERM_PKA_COUNT],
+    c_term_slots: [u32; C_TERM_PKA_COUNT],
+    total_masked_cys: u32,
+    any_chain: bool,
+}
+
+impl CovalentComplexIonizableCounts {
+    fn from_chains(chains: &[CovalentChainChargeInput]) -> Self {
+        let mut agg = Self::default();
+        for c in chains {
+            let w = c.copy_weight;
+            if w == 0 {
+                continue;
+            }
+            agg.any_chain = true;
+            let adds = [
+                c.k_count,
+                c.r_count,
+                c.h_count,
+                c.d_count,
+                c.e_count,
+                c.u_count,
+                c.free_cys_count,
+                c.y_count,
+            ];
+            for (slot, val) in agg.sidechain.iter_mut().zip(adds) {
+                *slot = slot.saturating_add(val.saturating_mul(w));
+            }
+            let n_idx = n_term_pka_slot(c.n_term);
+            let c_idx = c_term_pka_slot(c.c_term);
+            agg.n_term_slots[n_idx] = agg.n_term_slots[n_idx].saturating_add(w);
+            agg.c_term_slots[c_idx] = agg.c_term_slots[c_idx].saturating_add(w);
+            agg.total_masked_cys = agg
+                .total_masked_cys
+                .saturating_add(u32::from(c.masked_cys_count).saturating_mul(w));
+        }
+        agg
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Polypeptide complex sidechain/chain counts (<= 1e6) are exact in IEEE-754 f32 mantissa"
+    )]
+    fn net_charge_at_ph_f32(&self, ph: f32) -> f32 {
+        let mut pos_term = 0.0_f32;
+        for (slot, &cnt) in self.n_term_slots.iter().enumerate() {
+            if cnt > 0 {
+                pos_term += (cnt as f32) / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM_LUT[slot]));
+            }
+        }
+        let mut neg_term = 0.0_f32;
+        for (slot, &cnt) in self.c_term_slots.iter().enumerate() {
+            if cnt > 0 {
+                neg_term += (cnt as f32) / (1.0 + 10.0_f32.powf(PKA_C_TERM_LUT[slot] - ph));
+            }
+        }
+        let [n_k, n_r, n_h, n_d, n_e, n_u, n_c, n_y] = self.sidechain.map(|v| v as f32);
+        let pos = pos_term
+            + n_k / (1.0 + 10.0_f32.powf(ph - PKA_LYS))
+            + n_r / (1.0 + 10.0_f32.powf(ph - PKA_ARG))
+            + n_h / (1.0 + 10.0_f32.powf(ph - PKA_HIS));
+        let neg = neg_term
+            + n_d / (1.0 + 10.0_f32.powf(PKA_ASP - ph))
+            + n_e / (1.0 + 10.0_f32.powf(PKA_GLU - ph))
+            + n_u / (1.0 + 10.0_f32.powf(PKA_SEC - ph))
+            + n_c / (1.0 + 10.0_f32.powf(PKA_CYS - ph))
+            + n_y / (1.0 + 10.0_f32.powf(PKA_TYR - ph));
+        pos - neg
+    }
+
+    fn isoelectric_point(&self) -> f32 {
+        let mut lo = 0.0_f32;
+        let mut hi = 14.0_f32;
+        for _ in 0..12 {
+            let mid = f32::midpoint(lo, hi);
+            if self.net_charge_at_ph_f32(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        f32::midpoint(lo, hi)
+    }
+
+    fn net_charge_at_ph_f64(&self, ph: f64) -> f64 {
+        const INV_TEN_N_TERM: [f64; N_TERM_PKA_COUNT] = [
+            3.162_277_660_168_379e-8,
+            1.0e-7,
+            3.162_277_660_168_379e-8,
+            2.570_395_782_768_865e-8,
+            1.174_897_554_939_53e-7,
+            1.513_561_248_436_207e-7,
+            4.365_158_322_401_665e-9,
+            3.630_780_547_701_01e-8,
+            1.995_262_314_968_879e-8,
+        ];
+        const INV_TEN_LYS: f64 = 1.0e-10;
+        const INV_TEN_ARG: f64 = 1.0e-12;
+        const INV_TEN_HIS: f64 = 1.047_128_548_050_899_6e-6;
+        const TEN_C_TERM: [f64; C_TERM_PKA_COUNT] = [
+            3.548_133_892_335_753e3,
+            3.548_133_892_335_753e4,
+            5.623_413_251_903_491e4,
+        ];
+        const TEN_ASP: f64 = 1.122_018_454_301_963_3e4;
+        const TEN_GLU: f64 = 2.818_382_931_264_455e4;
+        const TEN_SEC: f64 = 1.584_893_192_461_114e5;
+        const TEN_CYS: f64 = 1.0e9;
+        const TEN_TYR: f64 = 1.0e10;
+
+        let ten_ph = 10.0_f64.powf(ph);
+        let inv_ten_ph = 1.0 / ten_ph;
+        let mut pos_term = 0.0_f64;
+        for (slot, &cnt) in self.n_term_slots.iter().enumerate() {
+            if cnt > 0 {
+                pos_term += f64::from(cnt) / (1.0 + ten_ph * INV_TEN_N_TERM[slot]);
+            }
+        }
+        let mut neg_term = 0.0_f64;
+        for (slot, &cnt) in self.c_term_slots.iter().enumerate() {
+            if cnt > 0 {
+                neg_term += f64::from(cnt) / (1.0 + inv_ten_ph * TEN_C_TERM[slot]);
+            }
+        }
+        let [n_k, n_r, n_h, n_d, n_e, n_u, n_c, n_y] = self.sidechain.map(f64::from);
+        let pos = pos_term
+            + n_k / (1.0 + ten_ph * INV_TEN_LYS)
+            + n_r / (1.0 + ten_ph * INV_TEN_ARG)
+            + n_h / (1.0 + ten_ph * INV_TEN_HIS);
+        let neg = neg_term
+            + n_d / (1.0 + inv_ten_ph * TEN_ASP)
+            + n_e / (1.0 + inv_ten_ph * TEN_GLU)
+            + n_u / (1.0 + inv_ten_ph * TEN_SEC)
+            + n_c / (1.0 + inv_ten_ph * TEN_CYS)
+            + n_y / (1.0 + inv_ten_ph * TEN_TYR);
+        pos - neg
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Bounded covalent complex net charge fits finite IEEE-754 f32"
+    )]
+    fn compute_charge_curve_ph55_95(&self) -> [f32; 17] {
+        let [n_k, n_r, n_h, n_d, n_e, n_u, n_c, n_y] = self.sidechain.map(f64::from);
+        core::array::from_fn(|k| {
+            let ph_k = 5.50_f64 + 0.25_f64 * f64::from(k as u8);
+            let mut pos_term = 0.0_f64;
+            for (slot, &cnt) in self.n_term_slots.iter().enumerate() {
+                if cnt > 0 {
+                    pos_term +=
+                        f64::from(cnt) / (1.0 + 10.0_f64.powf(ph_k - PKA_N_TERM_F64_LUT[slot]));
+                }
+            }
+            let mut neg_term = 0.0_f64;
+            for (slot, &cnt) in self.c_term_slots.iter().enumerate() {
+                if cnt > 0 {
+                    neg_term +=
+                        f64::from(cnt) / (1.0 + 10.0_f64.powf(PKA_C_TERM_F64_LUT[slot] - ph_k));
+                }
+            }
+            let pos = pos_term
+                + n_k / (1.0 + 10.0_f64.powf(ph_k - 10.00))
+                + n_r / (1.0 + 10.0_f64.powf(ph_k - 12.00))
+                + n_h / (1.0 + 10.0_f64.powf(ph_k - 5.98));
+            let neg = neg_term
+                + n_d / (1.0 + 10.0_f64.powf(4.05 - ph_k))
+                + n_e / (1.0 + 10.0_f64.powf(4.45 - ph_k))
+                + n_c / (1.0 + 10.0_f64.powf(9.00 - ph_k))
+                + n_y / (1.0 + 10.0_f64.powf(10.00 - ph_k))
+                + n_u / (1.0 + 10.0_f64.powf(5.20 - ph_k));
+            (pos - neg) as f32
+        })
+    }
+}
+
+/// Evaluates the exact Bjellqvist (1993, 1994) + Huber–Criddle (`U`, `pKa = 5.20`) isoelectric
+/// point, physiological `pH 7.40` net charge, 17-knot titration curve, and crash-checked Good's
+/// escape buffers for a covalently disulfide-linked multi-chain complex (e.g., mature Insulin `B:A`
+/// or antibody `Fab H:L`).
+///
+/// Accumulates exact integer sidechain and terminal-slot tallies prior to floating-point bisection,
+/// guaranteeing `0.0 ULP` permutation invariance across all `n!` chain orderings and bit-identity
+/// with [`evaluate_isoelectric_buffer_audit_with_masked_cys`] when `chains.len() == 1 && copy_weight == 1`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Bounded polypeptide complex net charge fits finite IEEE-754 f32"
+)]
+pub fn evaluate_covalent_complex_buffer_audit(
+    chains: &[CovalentChainChargeInput],
+) -> IsoelectricBufferAuditDto {
+    let agg = CovalentComplexIonizableCounts::from_chains(chains);
+    if !agg.any_chain {
+        return evaluate_isoelectric_buffer_audit_with_masked_cys(&[], 0);
+    }
+    let pi = round_2dp(agg.isoelectric_point());
+    let mut charge_curve_ph55_95 = agg.compute_charge_curve_ph55_95();
+    let z74 = round_2dp(agg.net_charge_at_ph_f64(7.40) as f32);
+    let z60 = round_2dp(agg.net_charge_at_ph_f64(6.00) as f32);
+    let z85 = round_2dp(agg.net_charge_at_ph_f64(8.50) as f32);
+
+    let mut dto = IsoelectricBufferAuditDto {
+        in_precipitation_zone: false,
+        active_pi: pi,
+        non_titratable_cys_masked: u16::try_from(agg.total_masked_cys).unwrap_or(u16::MAX),
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
         charge_epps_ph85: z85,
@@ -945,5 +1237,92 @@ mod buffer_zone_verdict_tests {
             evaluate_complex_colysis_bands(&[sub(1, 7.40), empty]),
             ComplexColysisBandEvaluation::NotApplicable
         );
+    }
+
+    #[test]
+    fn wave5a_req5_covalent_complex_bjellqvist_insulin_sec_u_and_permutation_invariance() {
+        let parse = |s: &str| -> Vec<Residue> {
+            s.bytes()
+                .map(|b| Residue::from_ascii(b).expect("valid aa"))
+                .collect()
+        };
+        // Human mature Insulin Chain B (30 aa, 2 Cys) & Chain A (21 aa, 4 Cys) covalently locked by
+        // 2 inter-chain + 1 intra-chain disulfide (all 6 Cys non-titratable under oxidizing intent).
+        let ins_b = parse("FVNQHLCGSHLVEALYLVCGERGFFYTPKT");
+        let ins_a = parse("GIVEQCCTSICSLYQLENYCN");
+
+        // 1. Single-chain bit-identity (`0.0 ULP`) with `evaluate_isoelectric_buffer_audit_with_masked_cys`.
+        let single_b_ref = evaluate_isoelectric_buffer_audit_with_masked_cys(&ins_b, 2);
+        let input_b =
+            CovalentChainChargeInput::from_mature_residues_and_masked_cys(&ins_b, 2).expect("B");
+        let single_b_cov = evaluate_covalent_complex_buffer_audit(&[input_b]);
+        assert_eq!(
+            single_b_cov.active_pi.to_bits(),
+            single_b_ref.active_pi.to_bits(),
+            "1-chain covalent solver must be 0.0 ULP bit-identical to single-chain active_pi"
+        );
+        assert_eq!(
+            single_b_cov.net_charge_ph74.to_bits(),
+            single_b_ref.net_charge_ph74.to_bits(),
+            "1-chain covalent solver must be 0.0 ULP bit-identical to single-chain net_charge_ph74"
+        );
+        assert_eq!(single_b_cov, single_b_ref);
+        assert!(
+            single_b_ref.in_precipitation_zone,
+            "Isolated Insulin B (pI ~6.92) crashes at pH 7.40"
+        );
+
+        // 2. Mature Insulin B:A covalent complex pI (~5.3, safe outside pH 7.40 +/- 0.50).
+        let input_a =
+            CovalentChainChargeInput::from_mature_residues_and_masked_cys(&ins_a, 4).expect("A");
+        let ba = evaluate_covalent_complex_buffer_audit(&[input_b, input_a]);
+        let ab = evaluate_covalent_complex_buffer_audit(&[input_a, input_b]);
+        assert!(
+            (ba.active_pi - 5.30).abs() < 0.30,
+            "Insulin B:A covalent complex pI expected ~5.3, got {}",
+            ba.active_pi
+        );
+        assert!(
+            !ba.in_precipitation_zone,
+            "Insulin B:A covalent complex must NOT trigger ISOELECTRIC_CRASH_PH74"
+        );
+        assert_eq!(ba.non_titratable_cys_masked, 6);
+        assert_eq!(
+            ba.active_pi.to_bits(),
+            ab.active_pi.to_bits(),
+            "0.0 ULP permutation invariance for B:A vs A:B"
+        );
+        assert_eq!(
+            ba.net_charge_ph74.to_bits(),
+            ab.net_charge_ph74.to_bits(),
+            "0.0 ULP permutation invariance for net_charge_ph74"
+        );
+
+        // 3. Selenocysteine `U` (pKa = 5.20, Huber & Criddle 1967) parity + 3-chain 3! permutation invariance.
+        let sec_chain = parse("MKKKUUUAAA");
+        let single_u_ref = evaluate_isoelectric_buffer_audit_with_masked_cys(&sec_chain, 0);
+        let input_u = CovalentChainChargeInput::from_mature_residues_and_masked_cys(&sec_chain, 0)
+            .expect("U");
+        let single_u_cov = evaluate_covalent_complex_buffer_audit(&[input_u]);
+        assert_eq!(single_u_cov, single_u_ref);
+        assert_eq!(input_u.u_count, 3);
+        let perms = [
+            [input_b, input_a, input_u],
+            [input_b, input_u, input_a],
+            [input_a, input_b, input_u],
+            [input_a, input_u, input_b],
+            [input_u, input_b, input_a],
+            [input_u, input_a, input_b],
+        ];
+        let base = evaluate_covalent_complex_buffer_audit(&perms[0]);
+        for perm in &perms[1..] {
+            let got = evaluate_covalent_complex_buffer_audit(perm);
+            assert_eq!(got.active_pi.to_bits(), base.active_pi.to_bits());
+            assert_eq!(
+                got.net_charge_ph74.to_bits(),
+                base.net_charge_ph74.to_bits()
+            );
+            assert_eq!(got, base);
+        }
     }
 }

@@ -2496,3 +2496,152 @@ fn misordered_and_native_mf_alpha_kex2_label() {
         );
     }
 }
+
+fn build_req4_mito_test_fixture() -> (String, String, TestVaultHandle) {
+    let gpx4_mtp_leader = "MSLGRLCRLLKPALLCGALAAPGLAGT";
+    let gpx4_mature_core = concat!(
+        "CASRDDWRCARSMHEFSAKDIDGHMVNLDKYRGFVCIVTNVASQUGKTEVNYTQLVDLHARYAECGLRILAFPCNQF",
+        "GKQEPGSNEEIKEFAAGYNVKFDMFSKICVNGDDAHPLWKWMKIQPKGKGILGNAIKWNFTKFLIDKNGCVVKRYGPM",
+        "EEPLVIEKDLPHYF"
+    )
+    .replace('U', "C");
+    let gpx4_mtp_full = format!("{gpx4_mtp_leader}{gpx4_mature_core}");
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID GPX4_MITO\n#=GS P36969 DE GPX4 [SUBCELL=cytoplasm, mitochondrion]\nP36969 {gpx4_mtp_full}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID DUAL_SEC\n#=GS DUAL01 DE Dual [SUBCELL=mitochondrion, secreted]\nDUAL01 {gpx4_mtp_full}\n//\n"
+    );
+    (gpx4_mature_core, gpx4_mtp_full, open_sto_vault(&sto))
+}
+
+fn audit_req4_mito(
+    svc: &VaultService<LocalMmapStorage>,
+    seq: &str,
+    intent: ConstructCompartmentIntent,
+    host: ExpressionHost,
+    cid: u32,
+) -> ConstructAuditReportDto {
+    let mut q = ConstructAuditQuery::new(seq);
+    q.intent = intent;
+    q.host = host;
+    q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(cid).expect("cid")));
+    svc.audit_construct(&q).expect("audit")
+}
+
+#[test]
+fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
+    let (_, gpx4_mtp_full, svc_mito) = build_req4_mito_test_fixture();
+
+    // 1. Native mTP under Secreted: suppresses fabricated SP, keeps intact mature_span, emits Info.
+    let rep_sec = audit_req4_mito(
+        &svc_mito,
+        &gpx4_mtp_full,
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::Auto,
+        0,
+    );
+    assert_coherent(&rep_sec, "mito_secreted");
+    assert!(
+        !rep_sec.chains[0].has_signal_peptide
+            && rep_sec.chains[0].signal_peptide_cleavage_pos.is_none()
+    );
+    assert_eq!(
+        rep_sec.chains[0]
+            .cp()
+            .mature_span
+            .map(|s| (s.start_1based(), s.end_1based())),
+        Some((1, u16::try_from(gpx4_mtp_full.len()).expect("len")))
+    );
+    assert_has_code_sev(
+        &rep_sec.all_diagnostics(),
+        AuditIssueCode::OrganelleTransitPeptideConflict,
+        ConstructDiagnosticSeverity::Info,
+        "mito_secreted",
+    );
+    assert_no_code(
+        &rep_sec.all_diagnostics(),
+        AuditPassCode::SignalPeptideDetected,
+        "mito_secreted",
+    );
+
+    // 2. Cytosolic unchanged; 3. Dual-compartment ["mitochondrion","secreted"] keeps SP.
+    let rep_cyto = audit_req4_mito(
+        &svc_mito,
+        &gpx4_mtp_full,
+        ConstructCompartmentIntent::Cytosolic,
+        ExpressionHost::Auto,
+        0,
+    );
+    assert!(rep_cyto.chains[0].has_signal_peptide);
+    assert_no_code(
+        &rep_cyto.all_diagnostics(),
+        AuditIssueCode::OrganelleTransitPeptideConflict,
+        "mito_cytosolic",
+    );
+    let rep_dual = audit_req4_mito(
+        &svc_mito,
+        &gpx4_mtp_full,
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::Auto,
+        1,
+    );
+    assert!(rep_dual.chains[0].has_signal_peptide);
+    assert_no_code(
+        &rep_dual.all_diagnostics(),
+        AuditIssueCode::OrganelleTransitPeptideConflict,
+        "dual_secreted",
+    );
+}
+
+#[test]
+fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
+    let (gpx4_mature_core, gpx4_mtp_full, svc_mito) = build_req4_mito_test_fixture();
+
+    // 4. Exogenous canonical IgK leader preserves IgK SP.
+    let rep_igk = audit_req4_mito(
+        &svc_mito,
+        &format!("METDTLLLWVLLLWVPGSTG{gpx4_mature_core}"),
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::Auto,
+        0,
+    );
+    assert!(
+        rep_igk.chains[0].has_signal_peptide
+            && rep_igk.chains[0].cp().canonical_leader
+                == Some(pvault_core::biophysics::ExpressionLeaderKind::IgK)
+    );
+    assert_no_code(
+        &rep_igk.all_diagnostics(),
+        AuditIssueCode::OrganelleTransitPeptideConflict,
+        "igk_mito_fusion",
+    );
+
+    // 5. Bifurcated fusions: MBP-TEV-mTP suppresses cargo SP and emits shifted
+    //    ORGANELLE_TRANSIT_PEPTIDE_CONFLICT; MalE-MBP-TEV-mTP preserves exogenous MalE SP.
+    let rep_mbp = audit_req4_mito(
+        &svc_mito,
+        &format!("MGSSHHHHHHSSG{CANONICAL_MBP}GGGGSENLYFQG{gpx4_mtp_full}"),
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::Auto,
+        0,
+    );
+    assert!(!rep_mbp.chains[0].has_signal_peptide);
+    assert_has_code_sev(
+        &rep_mbp.all_diagnostics(),
+        AuditIssueCode::OrganelleTransitPeptideConflict,
+        ConstructDiagnosticSeverity::Info,
+        "mbp_tev_mito",
+    );
+    let rep_male = audit_req4_mito(
+        &svc_mito,
+        &format!("MKIKTGARILALSALTTMMFSASALA{CANONICAL_MBP}GGGGSENLYFQG{gpx4_mtp_full}"),
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::EColi,
+        0,
+    );
+    assert!(rep_male.chains[0].has_signal_peptide);
+    assert_no_code(
+        &rep_male.all_diagnostics(),
+        AuditIssueCode::OrganelleTransitPeptideConflict,
+        "male_mbp_tev_mito",
+    );
+}

@@ -328,3 +328,112 @@ fn build_exact_probe_variants_keeps_verbatim_first_and_tags_leader_stripped_shif
         "Leader-stripped cargo probe must be tagged strictly as NTermCassetteShifted"
     );
 }
+
+#[test]
+fn wave5a_req1_parent_vs_sequence_fragment_centroid_guard_parity() {
+    // Full 147-aa P00698-like sequence lives as a member of a truncated 85-aa fragment cluster
+    // (`FRAG_FAM`, centroid < 80% of query length) while a canonical full-length 147-aa cluster
+    // (`FULL_FAM`) holds the full-domain centroid. Both `promote_primary_cid = Some(frag_cid)`
+    // (`parent="P00698_MEM"`) and `promote_primary_cid = None` (`sequence=<exact 147 aa>`) MUST
+    // resolve identically to `FULL_FAM` with `CrossClusterFragmentGuarded`, whereas a full-length
+    // cluster (`>= 80%` centroid length) still promotes with `InPrimaryCluster`.
+    let member_147 = concat!(
+        "MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSR",
+        "WWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL"
+    );
+    assert_eq!(member_147.len(), 147);
+    let mut full_centroid_bytes = member_147.as_bytes().to_vec();
+    full_centroid_bytes[25] = b'V';
+    full_centroid_bytes[70] = b'A';
+    full_centroid_bytes[115] = b'L';
+    let full_centroid = String::from_utf8(full_centroid_bytes).expect("utf8");
+    let frag_centroid_85 = &member_147[..85];
+    let frag_pad = "-".repeat(member_147.len() - frag_centroid_85.len());
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FULL_FAM\nFULL_CENT {full_centroid}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FRAG_FAM\nFRAG_CENT {frag_centroid_85}{frag_pad}\nP00698_MEM {member_147}\n//\n"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse sto");
+    let vault_path = tmp.path().join("req1_parity.pvault");
+    writer.finish(&vault_path).expect("finish pv");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open reader"),
+    );
+    let svc = VaultService::new(reader);
+
+    let mem_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("P00698_MEM")
+        .expect("P00698_MEM sid");
+    let frag_cid = svc
+        .reader()
+        .index_view()
+        .cluster_id_for_seq(mem_sid)
+        .expect("frag cid");
+    let full_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("FULL_CENT")
+        .expect("FULL_CENT sid");
+    let full_cid = svc
+        .reader()
+        .index_view()
+        .cluster_id_for_seq(full_sid)
+        .expect("full cid");
+    assert_ne!(frag_cid, full_cid);
+
+    let res_147 = parse_res_test(member_147);
+    let (hits_parent, anchor_parent, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
+        &res_147,
+        pvault_core::biophysics::NProteaseP1PrimeScar::None,
+        None,
+        Some(frag_cid),
+        HomologSearchPassMode::TwoPassAdaptive,
+        None,
+    );
+    let (hits_seq, anchor_seq, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
+        &res_147,
+        pvault_core::biophysics::NProteaseP1PrimeScar::None,
+        None,
+        None,
+        HomologSearchPassMode::TwoPassAdaptive,
+        None,
+    );
+
+    assert_eq!(hits_parent.first().map(|h| h.cluster_id), Some(full_cid));
+    assert_eq!(hits_seq.first().map(|h| h.cluster_id), Some(full_cid));
+    assert_eq!(
+        anchor_parent, anchor_seq,
+        "parent= and sequence= must resolve identical ExactMemberAnchor"
+    );
+    assert_eq!(
+        anchor_parent,
+        Some(ExactMemberAnchor {
+            seq_id: mem_sid,
+            match_frame: ExactMemberMatchFrame::FullLengthVerbatim,
+            scope: ExactAnchorClusterScope::CrossClusterFragmentGuarded,
+        })
+    );
+
+    // Positive control: querying FULL_CENT with `promote_primary_cid = Some(full_cid)` keeps
+    // `full_cid` promoted with `ExactAnchorClusterScope::InPrimaryCluster`.
+    let res_full = parse_res_test(&full_centroid);
+    let (hits_ctrl, anchor_ctrl, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
+        &res_full,
+        pvault_core::biophysics::NProteaseP1PrimeScar::None,
+        None,
+        Some(full_cid),
+        HomologSearchPassMode::TwoPassAdaptive,
+        None,
+    );
+    assert_eq!(hits_ctrl.first().map(|h| h.cluster_id), Some(full_cid));
+    assert_eq!(
+        anchor_ctrl.map(|a| a.scope),
+        Some(ExactAnchorClusterScope::InPrimaryCluster)
+    );
+}

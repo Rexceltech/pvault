@@ -308,6 +308,8 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             stage2_aligned_query_cols: None,
             detected_tags: &[],
             target_core_span: None,
+            sp_cleavage_pos: None,
+            has_canonical_leader: false,
         },
         &mut out_sec,
     );
@@ -325,6 +327,8 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             stage2_aligned_query_cols: None,
             detected_tags: &[],
             target_core_span: None,
+            sp_cleavage_pos: None,
+            has_canonical_leader: false,
         },
         &mut out_cyto,
     );
@@ -361,6 +365,8 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
                 stage2_aligned_query_cols: cols,
                 detected_tags: &[],
                 target_core_span: None,
+                sp_cleavage_pos: None,
+                has_canonical_leader: false,
             },
             &mut out,
         );
@@ -458,6 +464,8 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             stage2_aligned_query_cols: None,
             detected_tags: &[],
             target_core_span: None,
+            sp_cleavage_pos: None,
+            has_canonical_leader: false,
         },
         &mut out_nat,
     );
@@ -484,6 +492,8 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             stage2_aligned_query_cols: None,
             detected_tags: &[],
             target_core_span: None,
+            sp_cleavage_pos: None,
+            has_canonical_leader: false,
         },
         &mut out_wide,
     );
@@ -526,6 +536,8 @@ fn wave1_secreted_cterm_tag_linker_furin_positive_negative_and_dedup() {
                 stage2_aligned_query_cols: None,
                 detected_tags: &[tag],
                 target_core_span: ConstructSpan1::from_raw_1based(1, core_end1),
+                sp_cleavage_pos: None,
+                has_canonical_leader: false,
             },
             &mut out,
         );
@@ -636,6 +648,8 @@ fn wave1_secreted_cterm_tag_linker_furin_sw_soft_extension_synthetic_vs_native()
             stage2_aligned_query_cols: Some(&full_cols_gs),
             detected_tags: &[mk_ctag(TerminalTagKind::HisTag, 115, 120)],
             target_core_span: ConstructSpan1::from_raw_1based(1, 114),
+            sp_cleavage_pos: None,
+            has_canonical_leader: false,
         },
         &mut out_sw_syn,
     );
@@ -660,11 +674,121 @@ fn wave1_secreted_cterm_tag_linker_furin_sw_soft_extension_synthetic_vs_native()
             stage2_aligned_query_cols: Some(&full_cols_nat),
             detected_tags: &[mk_ctag(TerminalTagKind::HisTag, 113, 118)],
             target_core_span: ConstructSpan1::from_raw_1based(1, 112),
+            sp_cleavage_pos: None,
+            has_canonical_leader: false,
         },
         &mut out_sw_nat,
     );
     assert!(
         out_sw_nat.is_empty(),
         "Aligned native non-synthetic C-terminal tail must abstain"
+    );
+}
+
+#[test]
+fn wave5a_req6_secreted_nterm_sp_linker_furin_positive_and_negative_gates() {
+    use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
+    use pvault_core::types::{CentroidCol0, ConstructPos1};
+
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let mk_dom = |s1: u16, e1: u16| ConstructDomainSpanDto {
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        label: "CARGO".to_owned(),
+        source: ConstructDomainSource::PfamPdom,
+    };
+    let run_scan = |seq: &[Residue],
+                    intent: ConstructCompartmentIntent,
+                    dom_s1: u16,
+                    cols: Option<&[Option<CentroidCol0>]>,
+                    canon_leader: bool| {
+        let mut out = Vec::new();
+        append_secreted_synthetic_linker_furin_motifs(
+            &SecretedFurinScanCtx {
+                expressed_residues: seq,
+                intent,
+                domains: &[mk_dom(dom_s1, 130)],
+                projected_domains_3d: &[],
+                stage2_aligned_query_cols: cols,
+                detected_tags: &[],
+                target_core_span: ConstructSpan1::from_raw_1based(19, 130),
+                sp_cleavage_pos: ConstructPos1::new(18),
+                has_canonical_leader: canon_leader,
+            },
+            &mut out,
+        );
+        out
+    };
+    let sp18 = "MRSLLILVLCFLPLAALG";
+    let cargo = "A".repeat(100);
+
+    // 1. Positive: SP(1..=18) + GGGSRKKRGGGS(19..=30) + cargo(31..=130) under Secreted.
+    let seq_sp_furin = parse(&format!("{sp18}GGGSRKKRGGGS{cargo}"));
+    let mut partial_cols: Vec<Option<CentroidCol0>> = vec![None; seq_sp_furin.len()];
+    for (i, slot) in partial_cols.iter_mut().enumerate().skip(28) {
+        *slot = CentroidCol0::new(u16::try_from(i).expect("u16"));
+    }
+    let out_pos = run_scan(
+        &seq_sp_furin,
+        ConstructCompartmentIntent::Secreted,
+        31,
+        Some(&partial_cols),
+        false,
+    );
+    assert_eq!(out_pos.len(), 1, "SP-GGGSRKKRGGGS-cargo must trigger Furin");
+    assert_eq!(out_pos[0].span, ConstructSpan1::from_raw_1based(23, 26));
+
+    // 2. Negative: Cytosolic abstains; 3. Negative: folded domain overlapping gap_s0 exits cleanly.
+    assert!(
+        run_scan(
+            &seq_sp_furin,
+            ConstructCompartmentIntent::Cytosolic,
+            31,
+            None,
+            false
+        )
+        .is_empty()
+    );
+    assert!(
+        run_scan(
+            &seq_sp_furin,
+            ConstructCompartmentIntent::Secreted,
+            19,
+            None,
+            false
+        )
+        .is_empty()
+    );
+
+    // 4. Negative: native propeptide with mature-only alignment abstains; 5. Positive: canonical leader fires.
+    let seq_pro = parse(&format!("{sp18}AAAARKKRAAAA{cargo}"));
+    let mut mature_only_cols: Vec<Option<CentroidCol0>> = vec![None; seq_pro.len()];
+    for (i, slot) in mature_only_cols.iter_mut().enumerate().skip(30) {
+        *slot = CentroidCol0::new(u16::try_from(i).expect("u16"));
+    }
+    assert!(
+        run_scan(
+            &seq_pro,
+            ConstructCompartmentIntent::Secreted,
+            31,
+            Some(&mature_only_cols),
+            false
+        )
+        .is_empty()
+    );
+    let out_canon = run_scan(
+        &seq_pro,
+        ConstructCompartmentIntent::Secreted,
+        31,
+        Some(&mature_only_cols),
+        true,
+    );
+    assert_eq!(
+        out_canon.len(),
+        1,
+        "Canonical engineered leader + unaligned post-SP RKKR must fire"
     );
 }

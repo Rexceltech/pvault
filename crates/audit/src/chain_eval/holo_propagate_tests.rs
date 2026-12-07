@@ -271,3 +271,50 @@ fn project_atoms_to_target_acc_canonical_span_accounts_for_internal_polymer_gaps
     assert!(!spans_overlap_1based(cterm_lig_span, (1, 90)));
     assert!(spans_overlap_1based(cterm_lig_span, (105, 150)));
 }
+
+#[test]
+fn wave5a_req2_sibling_prosthetic_consensus_and_atomic_same_site_metal_guard() {
+    // 1. Sibling prosthetic consensus predicate (`>= 50%` on 2-3 PDBs, OR `>= 4 PDBs && >= 25%`).
+    assert!(passes_sibling_prosthetic_consensus(2, 3)); // 66.7%
+    assert!(passes_sibling_prosthetic_consensus(51, 106)); // SOD1 CU: 48.1% >= 25%, >= 4 PDBs
+    assert!(passes_sibling_prosthetic_consensus(4, 16)); // exact 25% with 4 PDBs
+    assert!(!passes_sibling_prosthetic_consensus(3, 12)); // 25% but < 4 PDBs
+    assert!(!passes_sibling_prosthetic_consensus(2, 189)); // HSA HEM: 1.1%
+    assert!(!passes_sibling_prosthetic_consensus(1, 2)); // single PDB
+
+    // 2. VerifiedFamilyMask skips already-verified Zinc while keeping missing Copper eligible.
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let cu = CofactorCode::from_ascii_const(b"CU");
+    let mask = VerifiedFamilyMask::from_verified_codes(&[zn]);
+    assert!(mask.contains_family(CofactorOccupancyFamily::from_code(zn)));
+    assert!(!mask.contains_family(CofactorOccupancyFamily::from_code(cu)));
+
+    // 3. Atomic construct-space same-site metal guard:
+    //    - Primary Zn site occupies His64 (pos 63), His72 (pos 71), His81 (pos 80), Asp84 (pos 83).
+    //    - Bridged Cu site shares His64 (pos 63) + 3 distinct donors His47 (46), His49 (48), His121 (120) -> ADMITS.
+    //    - Isomorphous Co2+ soaked into the same Zn donor shell (shares 3/4, only 1 unique) -> REJECTS.
+    let mut state = OccupiedMetalConstructState {
+        occupied: vec![false; 154],
+        any_occupied: true,
+    };
+    for &p in &[63usize, 71, 80, 83] {
+        state.occupied[p] = true;
+    }
+    assert!(
+        state.has_disjoint_donors(&[46, 48, 63, 120]),
+        "Bridged heterobimetallic Cu site with 3 unoccupied construct donors must pass"
+    );
+    assert!(
+        !state.has_disjoint_donors(&[63, 71, 80, 99]),
+        "Same-site isomorphous substitution with only 1 unoccupied donor must be rejected"
+    );
+    assert!(
+        !state.has_disjoint_donors(&[63, 71, 80, 83]),
+        "Identical donor shell substitution must be rejected"
+    );
+    state.mark_admitted(&[46, 48, 63, 120]);
+    assert!(
+        !state.has_disjoint_donors(&[46, 48, 63, 120]),
+        "Second sibling competing for the just-admitted Cu site must be rejected"
+    );
+}

@@ -1342,6 +1342,12 @@ pub(super) struct SecretedFurinScanCtx<'a> {
     pub(super) detected_tags: &'a [pvault_core::biophysics::DetectedTerminalTagDto],
     /// Optional target-core span from `cleavage_profile.target_core_span`.
     pub(super) target_core_span: Option<ConstructSpan1>,
+    /// Finalized N-terminal signal-peptide cleavage position (1-based end of cleaved SP) when an
+    /// active SP was cleaved (`None` when absent or suppressed by `OrganelleTransitConflict`).
+    pub(super) sp_cleavage_pos: Option<pvault_core::types::ConstructPos1>,
+    /// `true` iff a canonical engineered expression leader (`IgK`, `pelB`, `OmpA`, `gp67`,
+    /// melittin, `MFα`) was recognized on the expressed construct.
+    pub(super) has_canonical_leader: bool,
 }
 
 fn find_first_secreted_furin_offset_in_gap(
@@ -1668,10 +1674,128 @@ fn append_secreted_cterm_tag_linker_furin(
     );
 }
 
-/// Scans bounded `4..=60 aa` inter-domain gaps AND engineered C-terminal tag linkers under
-/// `ConstructCompartmentIntent::Secreted` for Duckert et al. (2004) Furin/PCSK cleavage sites
-/// (`R-x-[RK]-R-{P}`), deduplicating by `ConstructSpan1` across folded C-terminal fusion tags
-/// (`INV-7`, `INV-W2B-FURIN-RETIRE-1`).
+fn resolve_nterm_sp_linker_gap(
+    ctx: &SecretedFurinScanCtx<'_>,
+    merged_domains: &[ConstructSpan1],
+    sp_end1: u16,
+) -> Option<(usize, usize, bool)> {
+    let seq_len = ctx.expressed_residues.len();
+    let gap_s0 = usize::from(sp_end1).min(seq_len);
+    if seq_len.saturating_sub(gap_s0) < SECRETED_FURIN_LINKER_MIN_LEN {
+        return None;
+    }
+    // Inclusive folded-core check at `gap_s0`: if any Pfam/DOMAK domain overlaps `gap_s0`
+    // (`s0 <= gap_s0 < e0`) or any 3D-mapped residue lies at `q0 == gap_s0`, there is zero
+    // N-terminal post-SP linker gap (never jump past domain 1 into an internal loop).
+    if merged_domains.iter().any(|sp| {
+        let s0 = usize::from(sp.start_1based().saturating_sub(1));
+        let e0 = usize::from(sp.end_1based());
+        s0 <= gap_s0 && gap_s0 < e0
+    }) {
+        return None;
+    }
+    let mut folded_start0 = merged_domains
+        .iter()
+        .map(|sp| usize::from(sp.start_1based().saturating_sub(1)))
+        .find(|&s0| s0 >= gap_s0);
+    for dom in ctx.projected_domains_3d {
+        for seg in dom.residue_map.segments() {
+            let seg_end0 = seg.construct_end0();
+            if seg_end0 <= gap_s0 {
+                continue;
+            }
+            let rel_start = gap_s0.saturating_sub(seg.construct_start0);
+            for rel in rel_start..seg.len {
+                let q0 = seg.construct_start0 + rel;
+                if folded_start0.is_some_and(|best| q0 >= best) {
+                    break;
+                }
+                if dom
+                    .projection
+                    .construct_to_atom_usize(seg.local_start0 + rel)
+                    .is_some()
+                {
+                    if q0 == gap_s0 {
+                        return None;
+                    }
+                    folded_start0 = Some(q0);
+                    break;
+                }
+            }
+        }
+    }
+    match folded_start0 {
+        Some(fe0) if fe0 > gap_s0 => Some((gap_s0, fe0.min(seq_len), false)),
+        Some(_) => None,
+        None => Some((
+            gap_s0,
+            gap_s0
+                .saturating_add(SECRETED_FURIN_LINKER_MAX_LEN)
+                .min(seq_len),
+            true,
+        )),
+    }
+}
+
+fn append_secreted_nterm_sp_linker_furin(
+    ctx: &SecretedFurinScanCtx<'_>,
+    merged_domains: &[ConstructSpan1],
+    out: &mut Vec<StructuredLiabilityMotif>,
+) {
+    let Some(sp_pos) = ctx.sp_cleavage_pos else {
+        return;
+    };
+    let Some((gap_s0, gap_e0, require_synthetic_spacer)) =
+        resolve_nterm_sp_linker_gap(ctx, merged_domains, sp_pos.get())
+    else {
+        return;
+    };
+    let gap_len = gap_e0.saturating_sub(gap_s0);
+    if !(SECRETED_FURIN_LINKER_MIN_LEN..=SECRETED_FURIN_LINKER_MAX_LEN).contains(&gap_len) {
+        return;
+    }
+    let Some(furin_rel) =
+        find_first_secreted_furin_offset_in_gap(ctx.expressed_residues, gap_s0, gap_e0)
+    else {
+        return;
+    };
+    let motif_s0 = gap_s0 + furin_rel;
+    let motif_strictly_outside_domains = !merged_domains.iter().any(|sp| {
+        let s0 = usize::from(sp.start_1based().saturating_sub(1));
+        let e0 = usize::from(sp.end_1based());
+        motif_s0 < e0 && motif_s0 + 4 > s0
+    });
+    if !motif_strictly_outside_domains {
+        return;
+    }
+    let gap_slice = &ctx.expressed_residues[gap_s0..gap_e0];
+    let synthetic = has_synthetic_engineered_spacer_motif(gap_slice, furin_rel);
+    let motif_inside_native_alignment = ctx.stage2_aligned_query_cols.is_some_and(|cols| {
+        (motif_s0..motif_s0 + 4).all(|q0| cols.get(q0).is_some_and(Option::is_some))
+    });
+    let sp_region_aligned = ctx
+        .stage2_aligned_query_cols
+        .is_some_and(|cols| (0..gap_s0).any(|q0| cols.get(q0).is_some_and(Option::is_some)));
+    let engineered_provenance = synthetic
+        || (!require_synthetic_spacer
+            && !motif_inside_native_alignment
+            && (ctx.has_canonical_leader || sp_region_aligned));
+    if !engineered_provenance {
+        return;
+    }
+    push_dedup_furin_linker_motif(
+        out,
+        ctx.expressed_residues,
+        gap_s0,
+        furin_rel,
+        "N-terminal post-SP linker",
+    );
+}
+
+/// Scans bounded `4..=60 aa` inter-domain gaps, post-SP N-terminal linkers, AND engineered
+/// C-terminal tag linkers under `ConstructCompartmentIntent::Secreted` for Duckert et al. (2004)
+/// Furin/PCSK cleavage sites (`R-x-[RK]-R-{P}`), deduplicating by `ConstructSpan1` across folded
+/// C-terminal fusion tags (`INV-7`, `INV-W2B-FURIN-RETIRE-1`).
 pub(super) fn append_secreted_synthetic_linker_furin_motifs(
     ctx: &SecretedFurinScanCtx<'_>,
     out: &mut Vec<StructuredLiabilityMotif>,
@@ -1737,6 +1861,7 @@ pub(super) fn append_secreted_synthetic_linker_furin_motifs(
         };
         push_dedup_furin_linker_motif(out, ctx.expressed_residues, gap_s0, furin_rel, origin_label);
     }
+    append_secreted_nterm_sp_linker_furin(ctx, &merged, out);
     append_secreted_cterm_tag_linker_furin(ctx, &merged, out);
 }
 

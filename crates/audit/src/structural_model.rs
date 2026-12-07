@@ -1159,6 +1159,15 @@ impl AdmittedDomainTemplate<'_> {
     }
 }
 
+/// Modeled construct cysteine whose covalent native 3D disulfide partner in an experimental
+/// template was excised by construct truncation/deletion (`INV-S1B-COORD-REBASE-TOTALITY-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExcisedDisulfidePartnerEntry {
+    pub(crate) construct_cys_1based: ConstructPos1,
+    pub(crate) template_partner_atom_1based: u16,
+    pub(crate) template_accession: String,
+}
+
 /// Unified Stage 3 structural model owning `0..=N` [`ProjectedDomain3d`] entries and all derived
 /// chain-level 3D surface, cofactor, redox-occupancy, canonical `resolved_3d_mask`, and 5-layer
 /// [`Chain3dEvidence`] products.
@@ -1183,6 +1192,9 @@ pub(crate) struct ChainStructuralModel {
     /// Untruncated sorted, deduplicated 1-based construct coordinates of every Cys proven
     /// covalently disulfide-bridged or 3D metal-coordinated (`INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    /// Sorted, deduplicated modeled unpaired cysteines whose covalent native 3D disulfide partner
+    /// in an experimental (`<= 3.50 Å` / NMR) template was excised by truncation/deletion.
+    pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
     /// Cohesive 5-layer chain-level 3D evidence SSOT (`TemplateCoverKind`,
     /// `ExpPdbCoverageAuthority`, `SidechainGuardState`, `any_heteromeric_assembly1`).
     pub(crate) evidence: Chain3dEvidence,
@@ -1441,6 +1453,14 @@ impl ChainStructuralModel {
             .copied()
             .filter_map(|p| shift_pos1(p, offset0, max_len))
             .collect();
+        self.excised_disulfide_partners.retain_mut(|entry| {
+            if let Some(pos) = shift_pos1(entry.construct_cys_1based, offset0, max_len) {
+                entry.construct_cys_1based = pos;
+                true
+            } else {
+                false
+            }
+        });
         rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, offset0, max_len);
         rebase_construct_frame_mask(&mut self.resolved_3d_mask, offset0, max_len);
         rebase_site_track(&mut self.site_track, offset0, max_len);
@@ -1704,6 +1724,65 @@ fn rebase_surface_audit_positions(surf: &mut ChainSurfaceAuditDto, offset0: usiz
 
 const MIN_COMPOSITE_DOMAIN_LEN: usize = 40;
 const MIN_COMPOSITE_DOMAIN_IDENTITY_PCT: u8 = 40;
+/// Minimum mapped residues (`28 aa`), identity (`>= 50%`), and DSSP regular secondary structure
+/// (`>= 40%` helix + sheet) for a Pfam-anchored (`>= 40 aa` `.pdom`) non-heteromeric folded
+/// experimental oligomerization / mini-domain (e.g., p53 `PF07710` `8UQR_A` `33 aa` homo-tetramer).
+const MIN_PDOM_FOLDED_OLIGOMER_MAPPED_AA: usize = 28;
+const MIN_PDOM_FOLDED_OLIGOMER_IDENTITY_PCT: u8 = 50;
+const MIN_PDOM_FOLDED_OLIGOMER_REGULAR_SS_PCT: f32 = 40.0;
+/// Minimum combined experimental globular-compact mapped residues (`100 aa` at `>= 50%` ID)
+/// required to admit a multi-domain composite 3D projection on very large proteins whose whole-length
+/// coverage falls below `50%` (e.g., BRCA2 `P51587`, `3,418 aa`, crystal DBD `1MIU` ~650 aa).
+const MIN_LARGE_EXPERIMENTAL_COMPOSITE_MAPPED_AA: usize = 100;
+const MIN_LARGE_EXPERIMENTAL_COMPOSITE_IDENTITY_PCT: u8 = 50;
+
+/// Returns `true` iff `domains` satisfy either the standard `>= 50%` whole-construct composite
+/// coverage floor OR the large experimental globular-compact multi-domain floor (`>= 100 aa`
+/// mapped across `GlobularCompact` experimental PDB/EM/NMR domains at `>= 50%` projected 1D ID).
+fn composite_domains_meet_coverage_floor(
+    domains: &[AdmittedDomainTemplate<'_>],
+    construct_len: usize,
+) -> bool {
+    let total_mapped: usize = domains
+        .iter()
+        .map(AdmittedDomainTemplate::total_mapped_residues)
+        .sum();
+    if total_mapped >= MIN_COMPOSITE_DOMAIN_LEN && total_mapped.saturating_mul(2) >= construct_len {
+        return true;
+    }
+    let exp_globular_mapped: usize = domains
+        .iter()
+        .filter(|d| {
+            d.modality.is_experimental()
+                && classify_3d_fold_authority(&d.p3d) == GlobularFoldAuthority::GlobularCompact
+                && !d.provenance_segments.is_empty()
+                && d.provenance_segments
+                    .iter()
+                    .all(|seg| seg.identity_pct >= MIN_LARGE_EXPERIMENTAL_COMPOSITE_IDENTITY_PCT)
+        })
+        .map(AdmittedDomainTemplate::total_mapped_residues)
+        .sum();
+    exp_globular_mapped >= MIN_LARGE_EXPERIMENTAL_COMPOSITE_MAPPED_AA
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PdomGapSpan {
+    padded_span: (usize, usize),
+    unpadded_span: (usize, usize),
+}
+
+impl PdomGapSpan {
+    #[inline]
+    const fn unpadded_len(self) -> usize {
+        self.unpadded_span.1.saturating_sub(self.unpadded_span.0)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WindowAdmissionPolicy {
+    Standard,
+    PdomAnchoredGapFill { unpadded_pdom_len: usize },
+}
 /// Stage A fast-skip per-domain identity floor (`>= 85%`): intact multi-domain templates covering
 /// every `>= 30 aa` domain at `>= 50%` coverage AND `>= 85%` 1D identity skip composite 3D with
 /// zero overhead.
@@ -1921,10 +2000,12 @@ fn composite_dominates_primary_40_to_84(
     clippy::cast_possible_truncation,
     reason = "identity_pct is bounded to 0..=100 and mapped_residues <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
 )]
-fn evaluate_window_template_admission(
+fn evaluate_window_template_admission_with_policy(
     p3d: &PrecomputedCluster3d,
     win_slice: &[Residue],
     residue_map: &DomainResidueMap,
+    policy: WindowAdmissionPolicy,
+    heteromeric: bool,
 ) -> Option<(AtomConstructProjection, Vec<ProjectedDomainTemplateDto>)> {
     let win_len = win_slice.len();
     if win_len < MIN_COMPOSITE_DOMAIN_LEN || residue_map.domain_len() != win_len {
@@ -1944,11 +2025,28 @@ fn evaluate_window_template_admission(
             }
         }
     }
-    if total_mapped < MIN_COMPOSITE_DOMAIN_LEN || total_mapped * 2 < win_len {
+    if total_mapped == 0 {
         return None;
     }
     let overall_identity_pct = ((total_exact * 100) / total_mapped).min(100) as u8;
-    if overall_identity_pct < MIN_COMPOSITE_DOMAIN_IDENTITY_PCT {
+    let passes_standard = total_mapped >= MIN_COMPOSITE_DOMAIN_LEN
+        && total_mapped * 2 >= win_len
+        && overall_identity_pct >= MIN_COMPOSITE_DOMAIN_IDENTITY_PCT;
+    let passes_pdom_oligomer = match policy {
+        WindowAdmissionPolicy::Standard => false,
+        WindowAdmissionPolicy::PdomAnchoredGapFill { unpadded_pdom_len } => {
+            let is_exp = p3d
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental);
+            is_exp
+                && !heteromeric
+                && total_mapped >= MIN_PDOM_FOLDED_OLIGOMER_MAPPED_AA
+                && total_mapped.saturating_mul(2) >= unpadded_pdom_len
+                && overall_identity_pct >= MIN_PDOM_FOLDED_OLIGOMER_IDENTITY_PCT
+        }
+    };
+    if !passes_standard && !passes_pdom_oligomer {
         return None;
     }
 
@@ -2011,6 +2109,21 @@ fn evaluate_window_template_admission(
 }
 
 #[inline]
+fn evaluate_window_template_admission(
+    p3d: &PrecomputedCluster3d,
+    win_slice: &[Residue],
+    residue_map: &DomainResidueMap,
+) -> Option<(AtomConstructProjection, Vec<ProjectedDomainTemplateDto>)> {
+    evaluate_window_template_admission_with_policy(
+        p3d,
+        win_slice,
+        residue_map,
+        WindowAdmissionPolicy::Standard,
+        false,
+    )
+}
+
+#[inline]
 fn needs_composite_p1d_fallback(admitted: Option<&AdmittedWindowMatch>) -> bool {
     match admitted {
         None => true,
@@ -2054,13 +2167,14 @@ fn select_better_window_match(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn resolve_window_primary_match(
+    fn resolve_window_primary_match_with_policy(
         self,
         win_slice: &[Residue],
         residue_map: &DomainResidueMap,
         target_cid: Option<ClusterId>,
         structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
         monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
+        policy: WindowAdmissionPolicy,
     ) -> Option<AdmittedWindowMatch> {
         let arc_p3d = self.resolve_primary_3d_template_only(&DualTrackTemplateResolveSpec {
             header: "",
@@ -2072,9 +2186,35 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             structural_hits,
             monomer_pref,
         })?;
-        let (proj, provenance_segments) =
-            evaluate_window_template_admission(&arc_p3d, win_slice, residue_map)?;
+        let heteromeric =
+            is_p3d_chain_heteromeric_assembly1(self.structure_vault().map(Arc::as_ref), &arc_p3d);
+        let (proj, provenance_segments) = evaluate_window_template_admission_with_policy(
+            &arc_p3d,
+            win_slice,
+            residue_map,
+            policy,
+            heteromeric,
+        )?;
         Some((arc_p3d, proj, provenance_segments))
+    }
+
+    #[inline]
+    fn resolve_window_primary_match(
+        self,
+        win_slice: &[Residue],
+        residue_map: &DomainResidueMap,
+        target_cid: Option<ClusterId>,
+        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
+    ) -> Option<AdmittedWindowMatch> {
+        self.resolve_window_primary_match_with_policy(
+            win_slice,
+            residue_map,
+            target_cid,
+            structural_hits,
+            monomer_pref,
+            WindowAdmissionPolicy::Standard,
+        )
     }
 
     pub(crate) fn resolve_window_best_match(
@@ -2237,18 +2377,74 @@ fn afdb_track_contradicts_folded_residue_map(
     mapped.saturating_mul(2) >= span_len && high_conf.saturating_mul(2) < mapped
 }
 
+/// Checks whether a full-construct `afdb_disorder_track` contradicts an experimental candidate's
+/// **actually mapped** residues (`< 50%` of mapped residues at `pLDDT >= 70`), used for compact
+/// Pfam-anchored non-heteromeric folded oligomers so unmapped IDR flank padding never causes a
+/// false disorder contradiction.
+fn afdb_track_contradicts_mapped_residues(
+    afdb_track: &AfdbDisorderTrack,
+    residue_map: &DomainResidueMap,
+    proj: &AtomConstructProjection,
+) -> bool {
+    let pvault_3d::PerResidue3dQuality::PredictedPlddt(q) = afdb_track.p3d.quality_track() else {
+        return false;
+    };
+    let mut mapped = 0usize;
+    let mut high_conf = 0usize;
+    for seg in residue_map.segments() {
+        for rel in 0..seg.len {
+            let local_q0 = seg.local_start0 + rel;
+            if proj.construct_to_atom_usize(local_q0).is_none() {
+                continue;
+            }
+            let q0 = seg.construct_start0 + rel;
+            if let Some(a_idx) = afdb_track.projection.construct_to_atom_usize(q0)
+                && let Some(&raw) = q.get(a_idx)
+                && let Some(plddt) = pvault_core::types::decode_predicted_plddt_q(raw)
+            {
+                mapped += 1;
+                if plddt >= PLDDT_MODELED_FLOOR_NON_GLOBULAR {
+                    high_conf += 1;
+                }
+            }
+        }
+    }
+    mapped > 0 && high_conf.saturating_mul(2) < mapped
+}
+
+fn exp_template_has_folded_oligomer_authority(
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    residue_map: &DomainResidueMap,
+    heteromeric: bool,
+    afdb_track: Option<&AfdbDisorderTrack>,
+) -> bool {
+    if heteromeric {
+        return false;
+    }
+    let dssp = p3d.dssp();
+    let regular_ss_pct = dssp.helix_pct + dssp.sheet_pct;
+    let folded_ss = classify_3d_fold_authority(p3d) == GlobularFoldAuthority::GlobularCompact
+        || (regular_ss_pct.is_finite()
+            && regular_ss_pct >= MIN_PDOM_FOLDED_OLIGOMER_REGULAR_SS_PCT);
+    folded_ss
+        && !afdb_track.is_some_and(|t| afdb_track_contradicts_mapped_residues(t, residue_map, proj))
+}
+
 /// Symmetric composite-3D fold-authority gate shared across both `try_admit_composite_3d_domains`
 /// and `try_admit_pdom_gap_fill_domains` (`INV-4`):
-/// - Experimental templates require `GlobularCompact` and zero AFDB `pLDDT < 70` contradiction on
-///   heteromeric co-complexes.
+/// - Experimental templates require `GlobularCompact` (or folded non-heteromeric regular-SS
+///   oligomer authority under [`WindowAdmissionPolicy::PdomAnchoredGapFill`]) and zero AFDB
+///   `pLDDT < 70` contradiction.
 /// - Predicted templates (`PredictedPlddt`) require `>= 50%` of the window at `pLDDT >= 70`.
-fn window_template_passes_fold_authority(
+fn window_template_passes_fold_authority_with_policy(
     p3d: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     win_len: usize,
     residue_map: &DomainResidueMap,
     heteromeric: bool,
     afdb_track: Option<&AfdbDisorderTrack>,
+    policy: WindowAdmissionPolicy,
 ) -> bool {
     let is_exp = p3d
         .resolved_3d
@@ -2258,8 +2454,19 @@ fn window_template_passes_fold_authority(
         let contradicted_idr = heteromeric
             && afdb_track
                 .is_some_and(|t| afdb_track_contradicts_folded_residue_map(t, residue_map));
-        classify_3d_fold_authority(p3d) == GlobularFoldAuthority::GlobularCompact
+        if classify_3d_fold_authority(p3d) == GlobularFoldAuthority::GlobularCompact
             && !contradicted_idr
+        {
+            return true;
+        }
+        matches!(policy, WindowAdmissionPolicy::PdomAnchoredGapFill { .. })
+            && exp_template_has_folded_oligomer_authority(
+                p3d,
+                proj,
+                residue_map,
+                heteromeric,
+                afdb_track,
+            )
     } else if matches!(
         p3d.quality_track(),
         pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
@@ -2270,14 +2477,35 @@ fn window_template_passes_fold_authority(
     }
 }
 
+#[inline]
+fn window_template_passes_fold_authority(
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    win_len: usize,
+    residue_map: &DomainResidueMap,
+    heteromeric: bool,
+    afdb_track: Option<&AfdbDisorderTrack>,
+) -> bool {
+    window_template_passes_fold_authority_with_policy(
+        p3d,
+        proj,
+        win_len,
+        residue_map,
+        heteromeric,
+        afdb_track,
+        WindowAdmissionPolicy::Standard,
+    )
+}
+
 /// Zero-allocation fast-path scan over Stage-1 `.pdom` spans returning sorted,
-/// non-overlapping 0-based `[s0, e0)` intervals for folded domains (`len >= 40 aa`) with `< 25%`
-/// coverage by `primary_proj`, strictly disjoint from all `primary_proj`-mapped positions.
+/// non-overlapping 0-based [`PdomGapSpan`]s (`unpadded_span` + padded `[s0, e0)`) for folded
+/// domains (`len >= 40 aa`) with `< 25%` coverage by `primary_proj`, strictly disjoint from all
+/// `primary_proj`-mapped positions.
 fn collect_uncovered_pdom_gap_spans(
     pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
     primary_proj: &AtomConstructProjection,
     construct_len: usize,
-) -> Vec<(usize, usize)> {
+) -> Vec<PdomGapSpan> {
     let mut raw: Vec<(usize, usize)> = Vec::new();
     for sp in pdom_spans {
         let s0 = usize::from(sp.span.start_1based().saturating_sub(1)).min(construct_len);
@@ -2294,7 +2522,7 @@ fn collect_uncovered_pdom_gap_spans(
         }
     }
     if raw.is_empty() {
-        return raw;
+        return Vec::new();
     }
     raw.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
@@ -2309,7 +2537,7 @@ fn collect_uncovered_pdom_gap_spans(
     }
     let mut out = Vec::with_capacity(non_overlapping.len());
     for (idx, &(s0, e0)) in non_overlapping.iter().enumerate() {
-        let prev_limit = out.last().map_or(0, |&(_, pe)| pe);
+        let prev_limit = out.last().map_or(0, |g: &PdomGapSpan| g.padded_span.1);
         let next_limit = non_overlapping
             .get(idx + 1)
             .map_or(construct_len, |&(ns, _)| ns);
@@ -2337,6 +2565,7 @@ fn collect_uncovered_pdom_gap_spans(
         if adj_s0 >= adj_e0 {
             continue;
         }
+        let unpadded_span = (adj_s0, adj_e0);
         // Only pad outward across unmapped flanks when the respective `.pdom` edge was NOT clipped
         // against a `primary_proj`-mapped boundary residue (`adj_s0 == s0` / `adj_e0 == e0`).
         if adj_s0 == s0 {
@@ -2356,7 +2585,10 @@ fn collect_uncovered_pdom_gap_spans(
             }
         }
         if adj_e0.saturating_sub(adj_s0) >= MIN_COMPOSITE_DOMAIN_LEN {
-            out.push((adj_s0, adj_e0));
+            out.push(PdomGapSpan {
+                padded_span: (adj_s0, adj_e0),
+                unpadded_span,
+            });
         }
     }
     out
@@ -2464,6 +2696,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         residue_map: &DomainResidueMap,
         ctx: &PdomGapFillCtx<'_, '_>,
         gap_fill_afdb: Option<&AfdbDisorderTrack>,
+        policy: WindowAdmissionPolicy,
     ) -> Option<(AdmittedWindowMatch, Domain3dModality)> {
         let p3d_reader = self.structure_vault().map(Arc::as_ref)?;
         let p1d_hits = self
@@ -2476,21 +2709,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if p1d_hits.is_empty() {
             return None;
         }
-        let cand = self.resolve_window_primary_match(
+        let cand = self.resolve_window_primary_match_with_policy(
             win_res,
             residue_map,
             None,
             &p1d_hits,
             ctx.monomer_pref,
+            policy,
         )?;
         let heteromeric = is_p3d_chain_heteromeric_assembly1(Some(p3d_reader), &cand.0);
-        if !window_template_passes_fold_authority(
+        if !window_template_passes_fold_authority_with_policy(
             &cand.0,
             &cand.1,
             win_res.len(),
             residue_map,
             heteromeric,
             gap_fill_afdb,
+            policy,
         ) {
             return None;
         }
@@ -2529,27 +2764,83 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ))
     }
 
+    fn resolve_p1d_gap_fill_with_unpadded_fallback(
+        self,
+        gap: PdomGapSpan,
+        tandem_found: bool,
+        ctx: &PdomGapFillCtx<'_, '_>,
+        gap_fill_afdb: Option<&AfdbDisorderTrack>,
+        policy_gap: WindowAdmissionPolicy,
+        residue_map: &mut DomainResidueMap,
+    ) -> Option<(AdmittedWindowMatch, Domain3dModality)> {
+        let win_res = residue_map.extract_residues(ctx.construct_residues);
+        if let Some(found) = self.resolve_p1d_gap_fill_candidate(
+            &win_res,
+            residue_map,
+            ctx,
+            gap_fill_afdb,
+            policy_gap,
+        ) {
+            return Some(found);
+        }
+        // Monotone unpadded `.pdom` fallback: if `±10 aa` flank padding inflated `win_res.len()`
+        // so upstream `meets_construct_homology(padded_len)` dropped a `28..=ceil(padded_len/2)-1`
+        // folded experimental oligomer (e.g., p53 `PF07710` `8UQR_A` `33 aa`), retry once on the
+        // unpadded `.pdom` core span.
+        if tandem_found
+            || gap.unpadded_span == gap.padded_span
+            || gap.unpadded_len() < MIN_COMPOSITE_DOMAIN_LEN
+        {
+            return None;
+        }
+        let unpad_map = DomainResidueMap::from_segments_0based(
+            &[gap.unpadded_span],
+            ctx.construct_residues.len(),
+        );
+        let unpad_res = unpad_map.extract_residues(ctx.construct_residues);
+        let found = self.resolve_p1d_gap_fill_candidate(
+            &unpad_res,
+            &unpad_map,
+            ctx,
+            gap_fill_afdb,
+            policy_gap,
+        )?;
+        *residue_map = unpad_map;
+        Some(found)
+    }
+
     fn resolve_pdom_gap_fill_window<'evo>(
         self,
-        span: (usize, usize),
+        gap: PdomGapSpan,
         primary_arc: Option<&Arc<PrecomputedCluster3d>>,
         ctx: &PdomGapFillCtx<'_, 'evo>,
         gap_fill_afdb: Option<&AfdbDisorderTrack>,
     ) -> Option<AdmittedDomainTemplate<'evo>> {
         let construct_len = ctx.construct_residues.len();
-        let residue_map = DomainResidueMap::from_segments_0based(&[span], construct_len);
-        let topology = residue_map.to_topology_span(construct_len)?;
-        let win_res = residue_map.extract_residues(ctx.construct_residues);
+        let policy_gap = WindowAdmissionPolicy::PdomAnchoredGapFill {
+            unpadded_pdom_len: gap.unpadded_len(),
+        };
+        let mut residue_map =
+            DomainResidueMap::from_segments_0based(&[gap.padded_span], construct_len);
+        let padded_win_res = residue_map.extract_residues(ctx.construct_residues);
         let tandem_primary = primary_arc.and_then(|arc| {
             self.resolve_tandem_primary_gap_fill_candidate(
                 arc,
-                &win_res,
+                &padded_win_res,
                 &residue_map,
                 gap_fill_afdb,
             )
         });
-        let p1d_candidate =
-            self.resolve_p1d_gap_fill_candidate(&win_res, &residue_map, ctx, gap_fill_afdb);
+        let p1d_candidate = self.resolve_p1d_gap_fill_with_unpadded_fallback(
+            gap,
+            tandem_primary.is_some(),
+            ctx,
+            gap_fill_afdb,
+            policy_gap,
+            &mut residue_map,
+        );
+        let win_res = residue_map.extract_residues(ctx.construct_residues);
+        let topology = residue_map.to_topology_span(construct_len)?;
         let policy = self.template_ranking_policy(ctx.monomer_pref);
         let best_exp_or_p1d = match (tandem_primary, p1d_candidate) {
             (Some(t), None) => Some(t),
@@ -2705,11 +2996,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut gap_domains: Vec<AdmittedDomainTemplate<'evo>> =
             Vec::with_capacity(uncovered.len() + 1);
         let mut admitted_spans: Vec<(usize, usize)> = Vec::with_capacity(uncovered.len());
-        for span in uncovered {
+        for gap in uncovered {
             if let Some(dom) =
-                self.resolve_pdom_gap_fill_window(span, Some(primary_arc), ctx, gap_fill_afdb)
+                self.resolve_pdom_gap_fill_window(gap, Some(primary_arc), ctx, gap_fill_afdb)
             {
-                admitted_spans.push(span);
+                if let Some(seg) = dom.residue_map.segments().first() {
+                    admitted_spans.push((seg.construct_start0, seg.construct_end0()));
+                }
                 gap_domains.push(dom);
             }
         }
@@ -2726,16 +3019,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             gap_fill_afdb,
         )?;
         gap_domains.push(primary_dom);
-        if !primary_surface_eligible {
-            let total_mapped: usize = gap_domains
-                .iter()
-                .map(AdmittedDomainTemplate::total_mapped_residues)
-                .sum();
-            if total_mapped < MIN_COMPOSITE_DOMAIN_LEN
-                || total_mapped.saturating_mul(2) < construct_len
-            {
-                return None;
-            }
+        if !primary_surface_eligible
+            && !composite_domains_meet_coverage_floor(&gap_domains, construct_len)
+        {
+            return None;
         }
         gap_domains.sort_unstable_by_key(|d| {
             d.residue_map
@@ -2778,8 +3065,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut admitted: Vec<AdmittedDomainTemplate<'evo>> = Vec::with_capacity(disjoint.len());
         let mut seed_arc: Option<Arc<PrecomputedCluster3d>> = None;
         for span in disjoint {
+            let gap = PdomGapSpan {
+                padded_span: span,
+                unpadded_span: span,
+            };
             if let Some(dom) =
-                self.resolve_pdom_gap_fill_window(span, seed_arc.as_ref(), ctx, afdb_track)
+                self.resolve_pdom_gap_fill_window(gap, seed_arc.as_ref(), ctx, afdb_track)
             {
                 if seed_arc.is_none() {
                     seed_arc = Some(Arc::clone(&dom.p3d));
@@ -2790,12 +3081,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if admitted.len() < 2 {
             return None;
         }
-        let total_mapped: usize = admitted
-            .iter()
-            .map(AdmittedDomainTemplate::total_mapped_residues)
-            .sum();
-        if total_mapped < MIN_COMPOSITE_DOMAIN_LEN || total_mapped.saturating_mul(2) < construct_len
-        {
+        if !composite_domains_meet_coverage_floor(&admitted, construct_len) {
             return None;
         }
         for dom in &mut admitted {
@@ -2909,11 +3195,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if admitted.len() < 2 {
             return None;
         }
-        let total_mapped: usize = admitted
-            .iter()
-            .map(AdmittedDomainTemplate::total_mapped_residues)
-            .sum();
-        if total_mapped < MIN_COMPOSITE_DOMAIN_LEN || total_mapped * 2 < construct_len {
+        if !composite_domains_meet_coverage_floor(&admitted, construct_len) {
             return None;
         }
         let primary_validly_covers_40 = primary_template_covers_all_domains_with_min_id(
@@ -3094,7 +3376,11 @@ mod gap_fill_disjointness_tests {
         //   left edge 20..25 is mapped by primary_proj right after unmapped 0..20!
         //   Must trim 20..25 -> [25, 90), MUST NOT pad left across 20..25, MAY pad right -> [25, 100).
         let proj_left = mk_proj(260, &[(20, 25), (110, 240)]);
-        let gaps_left = collect_uncovered_pdom_gap_spans(&[mk_pdom(21, 90)], &proj_left, 260);
+        let gaps_left: Vec<(usize, usize)> =
+            collect_uncovered_pdom_gap_spans(&[mk_pdom(21, 90)], &proj_left, 260)
+                .into_iter()
+                .map(|g| g.padded_span)
+                .collect();
         assert_eq!(
             gaps_left,
             vec![(25, 100)],
@@ -3125,7 +3411,11 @@ mod gap_fill_disjointness_tests {
         // - pdom2: 1-based 131..=200 (0-based 130..200, len=70, mapped=5 < 25%):
         //   Must trim 195..200 -> [130, 195), MAY pad left -> [120, 195), MUST NOT pad right over 195..200!
         let proj_right = mk_proj(260, &[(10, 120), (195, 200)]);
-        let gaps_right = collect_uncovered_pdom_gap_spans(&[mk_pdom(131, 200)], &proj_right, 260);
+        let gaps_right: Vec<(usize, usize)> =
+            collect_uncovered_pdom_gap_spans(&[mk_pdom(131, 200)], &proj_right, 260)
+                .into_iter()
+                .map(|g| g.padded_span)
+                .collect();
         assert_eq!(
             gaps_right,
             vec![(120, 195)],
@@ -3140,7 +3430,11 @@ mod gap_fill_disjointness_tests {
         // Stray interior mapped island inside an uncovered pdom span (0-based 10..90 with 15..18 mapped):
         // Must pick the longest unmapped sub-run [18, 90) and NOT pad left across 15..18.
         let proj_mid = mk_proj(260, &[(15, 18), (110, 240)]);
-        let gaps_mid = collect_uncovered_pdom_gap_spans(&[mk_pdom(11, 90)], &proj_mid, 260);
+        let gaps_mid: Vec<(usize, usize)> =
+            collect_uncovered_pdom_gap_spans(&[mk_pdom(11, 90)], &proj_mid, 260)
+                .into_iter()
+                .map(|g| g.padded_span)
+                .collect();
         assert_eq!(gaps_mid, vec![(18, 100)]);
         for &(gs, ge) in &gaps_mid {
             for q0 in gs..ge {

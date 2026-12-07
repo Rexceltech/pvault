@@ -13,8 +13,9 @@ use crate::chain_eval::{
 };
 use crate::structural_model::{
     AdmittedDomainTemplate, Chain3dEvidence, ChainStructuralModel, DisulfideAuthority,
-    Domain3dModality, DomainResidueMap, ProjectedDomain3d, SidechainAuthority, SidechainGuardState,
-    TemplateCoverKind, WindowHoloVetting, is_p3d_chain_heteromeric_assembly1,
+    Domain3dModality, DomainResidueMap, ExcisedDisulfidePartnerEntry, ProjectedDomain3d,
+    SidechainAuthority, SidechainGuardState, TemplateCoverKind, WindowHoloVetting,
+    is_p3d_chain_heteromeric_assembly1,
 };
 use pvault_3d::GlobularFoldAuthority;
 use pvault_3d::math::{dist_sq, is_finite_xyz};
@@ -1379,6 +1380,7 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
     pub(crate) znf_suppressed_cys_1based: Vec<ConstructPos1>,
     pub(crate) trusted_domain_count: u16,
     pub(crate) low_res_guarded_domain_count: u16,
@@ -1576,6 +1578,7 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
 struct WindowHseOutput {
     per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
     summary: pvault_3d::SpatialConservationSummaryDto<ModelAtom>,
+    excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
 }
 
 struct WindowAtomMasks {
@@ -1858,6 +1861,74 @@ fn overlay_apo_znf_metal_masks(
     (metal_buf, binuc_buf)
 }
 
+fn project_domain_msa_metal_freqs(
+    dom: &AdmittedDomainTemplate<'_>,
+    seq_for_audit: &[Residue],
+    atoms_len: usize,
+) -> Option<(f32, Vec<f32>)> {
+    let evo = dom.evo?;
+    let cols = evo.aligned_cols?;
+    let msa = MsaAtomConservationCtx {
+        clade_profile: evo.clade_profile,
+        aligned_query_cols: cols,
+    };
+    let freqs = project_msa_cys_his_freq_to_atoms(msa, &dom.proj, seq_for_audit, atoms_len)?;
+    Some((evo.clade_profile.neff, freqs))
+}
+
+struct DomainBaseMetalMasks<'a> {
+    seq_for_audit: &'a [Residue],
+    base_metal_mask: Option<&'a [bool]>,
+    base_binuclear_mask: Option<&'a [bool]>,
+}
+
+fn prepare_window_metal_masks_for_domain<'a>(
+    dom: &AdmittedDomainTemplate<'_>,
+    win_slice: &'a [Residue],
+    shared: &'a UnifiedWindowEvalShared<'_>,
+    win_holo: Option<&WindowHoloVetting>,
+    disulfide_untrusted_mask: Option<&[bool]>,
+    owned_metal_prep: &'a mut Option<Window3dMetalMasksAndSeq>,
+) -> DomainBaseMetalMasks<'a> {
+    if dom.from_primary_spine {
+        let sc = &shared.spine.core;
+        return DomainBaseMetalMasks {
+            seq_for_audit: sc.owned_atom_seq.as_deref().unwrap_or(win_slice),
+            base_metal_mask: (!sc.motif_metal_ligand_mask.is_empty())
+                .then_some(sc.motif_metal_ligand_mask.as_slice()),
+            base_binuclear_mask: (!sc.motif_binuclear_ligand_mask.is_empty())
+                .then_some(sc.motif_binuclear_ligand_mask.as_slice()),
+        };
+    }
+    if let Some(holo) = win_holo {
+        let prep = owned_metal_prep.insert(build_window_3d_metal_masks_and_atom_seq(
+            &Window3dMetalMasksInput {
+                p3d_ctx: dom.p3d.as_ref(),
+                win_residues: win_slice,
+                proj: &dom.proj,
+                direct_fes_cys_construct_indices: &holo.local_direct_fes_cys,
+                vetted_primary_metal_atom_contacts: holo
+                    .vetted_primary_metal_atom_contacts
+                    .as_ref(),
+                direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
+                disulfide_register_untrusted_mask: disulfide_untrusted_mask,
+            },
+        ));
+        return DomainBaseMetalMasks {
+            seq_for_audit: prep.owned_atom_seq.as_deref().unwrap_or(win_slice),
+            base_metal_mask: (!prep.motif_metal_ligand_mask.is_empty())
+                .then_some(prep.motif_metal_ligand_mask.as_slice()),
+            base_binuclear_mask: (!prep.motif_binuclear_ligand_mask.is_empty())
+                .then_some(prep.motif_binuclear_ligand_mask.as_slice()),
+        };
+    }
+    DomainBaseMetalMasks {
+        seq_for_audit: win_slice,
+        base_metal_mask: None,
+        base_binuclear_mask: None,
+    }
+}
+
 fn run_domain_window_hse_sap(
     dom: &AdmittedDomainTemplate<'_>,
     win_slice: &[Residue],
@@ -1871,43 +1942,19 @@ fn run_domain_window_hse_sap(
         win_slice,
         (!dom.from_primary_spine).then_some(&dom.residue_map),
     );
-    let owned_metal_prep;
-    let (seq_for_audit, base_metal_mask, base_binuclear_mask): (
-        &[Residue],
-        Option<&[bool]>,
-        Option<&[bool]>,
-    ) = if dom.from_primary_spine {
-        let sc = &shared.spine.core;
-        (
-            sc.owned_atom_seq.as_deref().unwrap_or(win_slice),
-            (!sc.motif_metal_ligand_mask.is_empty())
-                .then_some(sc.motif_metal_ligand_mask.as_slice()),
-            (!sc.motif_binuclear_ligand_mask.is_empty())
-                .then_some(sc.motif_binuclear_ligand_mask.as_slice()),
-        )
-    } else if let Some(holo) = win_holo {
-        owned_metal_prep = build_window_3d_metal_masks_and_atom_seq(&Window3dMetalMasksInput {
-            p3d_ctx: p3d,
-            win_residues: win_slice,
-            proj: &dom.proj,
-            direct_fes_cys_construct_indices: &holo.local_direct_fes_cys,
-            vetted_primary_metal_atom_contacts: holo.vetted_primary_metal_atom_contacts.as_ref(),
-            direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
-            disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
-        });
-        (
-            owned_metal_prep
-                .owned_atom_seq
-                .as_deref()
-                .unwrap_or(win_slice),
-            (!owned_metal_prep.motif_metal_ligand_mask.is_empty())
-                .then_some(owned_metal_prep.motif_metal_ligand_mask.as_slice()),
-            (!owned_metal_prep.motif_binuclear_ligand_mask.is_empty())
-                .then_some(owned_metal_prep.motif_binuclear_ligand_mask.as_slice()),
-        )
-    } else {
-        (win_slice, None, None)
-    };
+    let mut owned_metal_prep = None;
+    let DomainBaseMetalMasks {
+        seq_for_audit,
+        base_metal_mask,
+        base_binuclear_mask,
+    } = prepare_window_metal_masks_for_domain(
+        dom,
+        win_slice,
+        shared,
+        win_holo,
+        disulfide_untrusted_mask.as_deref(),
+        &mut owned_metal_prep,
+    );
     let znf_atoms = collect_apo_znf_shell_cys_atoms(dom, shared, base_metal_mask);
     let znf_overlay = (!znf_atoms.is_empty()).then(|| {
         overlay_apo_znf_metal_masks(
@@ -1924,21 +1971,14 @@ fn run_domain_window_hse_sap(
     };
     let atom_masks =
         project_window_atom_masks(&dom.proj, shared, &dom.residue_map, dom.from_primary_spine);
-    let msa_ctx = dom.evo.and_then(|evo| {
-        evo.aligned_cols.map(|cols| MsaAtomConservationCtx {
-            clade_profile: evo.clade_profile,
-            aligned_query_cols: cols,
-        })
-    });
-    let msa_freqs = msa_ctx.and_then(|msa| {
-        project_msa_cys_his_freq_to_atoms(msa, &dom.proj, seq_for_audit, p3d.atoms0.len())
-    });
-    let msa_metal_ligand_conservation = msa_freqs.as_deref().and_then(|freqs| {
-        msa_ctx.map(|msa| pvault_3d::hse::MsaMetalLigandConservation {
-            neff: msa.clade_profile.neff,
-            cys_his_freq_per_atom: freqs,
-        })
-    });
+    let msa_metal_freqs = project_domain_msa_metal_freqs(dom, seq_for_audit, p3d.atoms0.len());
+    let msa_metal_ligand_conservation =
+        msa_metal_freqs
+            .as_ref()
+            .map(|(neff, freqs)| pvault_3d::hse::MsaMetalLigandConservation {
+                neff: *neff,
+                cys_his_freq_per_atom: freqs.as_slice(),
+            });
     let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
         dom.modality.is_experimental(),
         &p3d.resolved_3d.bound_cofactors,
@@ -1964,7 +2004,154 @@ fn run_domain_window_hse_sap(
             apo_metal_trilateration_mode: apo_mode,
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
         });
-    WindowHseOutput { per_res, summary }
+    let excised_disulfide_partners = collect_domain_excised_disulfide_partners(
+        dom,
+        win_slice,
+        shared,
+        &atom_masks,
+        disulfide_untrusted_mask.as_deref(),
+        &per_res,
+    );
+    WindowHseOutput {
+        per_res,
+        summary,
+        excised_disulfide_partners,
+    }
+}
+
+fn collect_unpaired_domain_cys_atoms(
+    dom: &AdmittedDomainTemplate<'_>,
+    win_slice: &[Residue],
+    atom_masks: &WindowAtomMasks,
+    disulfide_untrusted_mask: Option<&[bool]>,
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+) -> Vec<usize> {
+    let excised_slice = atom_masks.excised.as_bool_slice();
+    let ic_ss_slice = atom_masks.ic_ss.as_ref().map(FrameMask::as_bool_slice);
+    let mut mapped_unpaired_cys_atoms = Vec::new();
+    for (local_q0, &res) in win_slice.iter().enumerate() {
+        if res != Residue::C {
+            continue;
+        }
+        let Some(atom_idx) = dom.proj.construct_to_atom_usize(local_q0) else {
+            continue;
+        };
+        if excised_slice.get(atom_idx).copied().unwrap_or(false)
+            || ic_ss_slice
+                .and_then(|m| m.get(atom_idx))
+                .copied()
+                .unwrap_or(false)
+            || disulfide_untrusted_mask
+                .and_then(|m| m.get(atom_idx))
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if matches!(
+            per_res.get(atom_idx).and_then(|r| r.cys_redox_state),
+            Some(
+                pvault_3d::CysRedoxState::ExposedFreeThiol
+                    | pvault_3d::CysRedoxState::BuriedFreeThiol
+            )
+        ) {
+            mapped_unpaired_cys_atoms.push(atom_idx);
+        }
+    }
+    mapped_unpaired_cys_atoms
+}
+
+fn collect_domain_excised_disulfide_partners(
+    dom: &AdmittedDomainTemplate<'_>,
+    win_slice: &[Residue],
+    shared: &UnifiedWindowEvalShared<'_>,
+    atom_masks: &WindowAtomMasks,
+    disulfide_untrusted_mask: Option<&[bool]>,
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+) -> Vec<ExcisedDisulfidePartnerEntry> {
+    if dom.modality.disulfide_authority() != DisulfideAuthority::ExperimentalSgVerified
+        || dom.modality.sidechain_authority() == SidechainAuthority::AbstainLowRes
+    {
+        return Vec::new();
+    }
+    let p3d = dom.p3d.as_ref();
+    let n = p3d.atoms0.len();
+    let native_residues = p3d.active_3d_residues();
+    if n < 2 || native_residues.len() < n {
+        return Vec::new();
+    }
+    let mapped_unpaired_cys_atoms = collect_unpaired_domain_cys_atoms(
+        dom,
+        win_slice,
+        atom_masks,
+        disulfide_untrusted_mask,
+        per_res,
+    );
+    if mapped_unpaired_cys_atoms.is_empty() {
+        return Vec::new();
+    }
+    let has_unmapped_native_cys = (0..n)
+        .any(|b| native_residues[b] == Residue::C && dom.proj.atom_to_construct_usize(b).is_none());
+    if !has_unmapped_native_cys {
+        return Vec::new();
+    }
+    let full_proj = shared
+        .is_composite_windows
+        .then(|| AtomConstructProjection::<Construct>::build(p3d, shared.construct_residues));
+    let unmapped_atom_mask: Vec<bool> = (0..n)
+        .map(|b| {
+            dom.proj.atom_to_construct_usize(b).is_none()
+                && full_proj
+                    .as_ref()
+                    .is_none_or(|fp| fp.atom_to_construct_usize(b).is_none())
+        })
+        .collect();
+    let pairs = pvault_3d::hse::find_excised_native_disulfide_partners(
+        &pvault_3d::hse::ExcisedDisulfidePartnerInput {
+            atoms: &p3d.atoms0,
+            native_residues,
+            gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+            chi_frame: dom.modality.trusted_chi_frame(p3d),
+            mapped_unpaired_cys_atoms: &mapped_unpaired_cys_atoms,
+            unmapped_atom_mask: &unmapped_atom_mask,
+        },
+    );
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let template_accession = p3d
+        .resolved_3d
+        .primary_accession
+        .clone()
+        .unwrap_or_default();
+    let mut entries = Vec::with_capacity(pairs.len());
+    for (atom_a, atom_b) in pairs {
+        let Some(local_q0) = dom.proj.atom_to_construct_usize(atom_a) else {
+            continue;
+        };
+        let construct_q0 = if dom.from_primary_spine {
+            local_q0
+        } else {
+            let Some(q0) = dom.residue_map.local_to_construct0(local_q0) else {
+                continue;
+            };
+            q0
+        };
+        let (Some(construct_cys_1based), Ok(template_partner_atom_1based)) = (
+            construct_q0
+                .checked_add(1)
+                .and_then(ConstructPos1::try_from_usize),
+            u16::try_from(atom_b.saturating_add(1)),
+        ) else {
+            continue;
+        };
+        entries.push(ExcisedDisulfidePartnerEntry {
+            construct_cys_1based,
+            template_partner_atom_1based,
+            template_accession: template_accession.clone(),
+        });
+    }
+    entries
 }
 
 fn merge_stage31_window_holo_into_acc(
@@ -2261,6 +2448,8 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     acc.any_globular_compact_domain |=
         is_domain_globular_compact(dom.modality, p3d, hse.summary.disulfide_pairs_total_count);
     record_domain_cys_and_disulfides(&dom, win_slice, shared, &hse, acc);
+    acc.excised_disulfide_partners
+        .extend(hse.excised_disulfide_partners);
 
     let suppress_template_fallback = if shared.is_composite_windows {
         window_covered_by_bounded_pdom(shared.labeled_domains, &dom.residue_map)
@@ -2397,6 +2586,19 @@ fn finalize_domain_accumulators(
     acc.disulfide_bonded_cys_1based.dedup();
     acc.redox_occupied_cys_1based.sort_unstable();
     acc.redox_occupied_cys_1based.dedup();
+    acc.excised_disulfide_partners.sort_by(|a, b| {
+        (
+            a.construct_cys_1based,
+            a.template_partner_atom_1based,
+            a.template_accession.as_str(),
+        )
+            .cmp(&(
+                b.construct_cys_1based,
+                b.template_partner_atom_1based,
+                b.template_accession.as_str(),
+            ))
+    });
+    acc.excised_disulfide_partners.dedup();
 }
 
 /// Shared single-authority raw 3D surface/dipole exclusion mask builder (`INV-AUDIT-STAGE-SSOT-2`).
@@ -2797,6 +2999,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
             vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
             disulfide_bonded_cys_1based,
             redox_occupied_cys_1based,
+            excised_disulfide_partners: Vec::new(),
             evidence: Chain3dEvidence {
                 cover_kind: TemplateCoverKind::None,
                 exp_pdb_authority,
@@ -2881,6 +3084,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         vetted_cofactor_contacts: acc.vetted_cofactor_contacts,
         disulfide_bonded_cys_1based: acc.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
+        excised_disulfide_partners: acc.excised_disulfide_partners,
         evidence: Chain3dEvidence {
             cover_kind,
             exp_pdb_authority,

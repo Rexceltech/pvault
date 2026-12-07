@@ -39,6 +39,11 @@ const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT: usize = 90;
 /// so His6-TEV/SUMO tags or multi-domain IDR tails never drop a solved domain's 3D surface audit.
 const MIN_EXPERIMENTAL_FOLDED_DOMAIN_MAPPED_RESIDUES: usize = 40;
 const MIN_EXPERIMENTAL_FOLDED_DOMAIN_COVERAGE_PCT: usize = 15;
+/// Minimum mapped residues (`100 aa`) and 1D identity (`>= 50%`) for a large globular-compact
+/// experimental PDB domain inside a multi-domain construct whose whole-length coverage falls below
+/// `50%` (e.g., BRCA2 `1MIU` ~650 aa at `78%` ID on `3,418 aa`).
+const MIN_LARGE_EXPERIMENTAL_DOMAIN_MAPPED_AA: usize = 100;
+const MIN_LARGE_EXPERIMENTAL_DOMAIN_IDENTITY_PCT: usize = 50;
 
 /// Single-pass construct-frame alignment identity and coverage statistics projected from a 3D
 /// template onto a query construct (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`).
@@ -395,9 +400,23 @@ impl<F> AtomConstructProjection<F> {
             .resolved_3d
             .structure_source
             .is_some_and(StructureSource::is_experimental);
-        if !is_experimental
-            || cov.exact_matches.saturating_mul(100)
-                < mapped.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT)
+        if !is_experimental {
+            return false;
+        }
+        // Large multi-domain folded experimental crystal floor (e.g., BRCA2 `1MIU` ~650 aa at
+        // 78% identity = 19% of 3,418 aa): admit verified globular-compact experimental domains
+        // (`>= 100 aa`, `>= 50%` identity) rather than discarding hundreds of real crystal
+        // residues below the 50% whole-length threshold.
+        if mapped >= MIN_LARGE_EXPERIMENTAL_DOMAIN_MAPPED_AA
+            && cov.exact_matches.saturating_mul(100)
+                >= mapped.saturating_mul(MIN_LARGE_EXPERIMENTAL_DOMAIN_IDENTITY_PCT)
+            && p3d_ctx.disorder_contacts().fold_authority
+                == pvault_3d::GlobularFoldAuthority::GlobularCompact
+        {
+            return true;
+        }
+        if cov.exact_matches.saturating_mul(100)
+            < mapped.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT)
         {
             return false;
         }

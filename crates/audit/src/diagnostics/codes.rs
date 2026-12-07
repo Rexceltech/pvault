@@ -201,6 +201,7 @@ define_closed_code_enum! {
             EmptySequence => ("EMPTY_SEQUENCE", InputValidation),
             EndogenousProteaseCleavageSite => ("ENDOGENOUS_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
             EvolutionaryFitnessDestabilizing => ("EVOLUTIONARY_FITNESS_DESTABILIZING", EvolutionaryEpistasis),
+            ExcisedDisulfidePartner => ("EXCISED_DISULFIDE_PARTNER", SurfaceAndDisulfide),
             ExposedFreeCysteine3d => ("EXPOSED_FREE_CYSTEINE_3D", SurfaceAndDisulfide),
             FastaColonSeparatorIgnored => ("FASTA_COLON_SEPARATOR_IGNORED", InputValidation),
             FeSClusterO2LabileWarn => ("FE_S_CLUSTER_O2_LABILE_WARN", ChemicalLiability),
@@ -222,6 +223,7 @@ define_closed_code_enum! {
             OddCysteineCountSecreted => ("ODD_CYSTEINE_COUNT_SECRETED", SurfaceAndDisulfide),
             OmpBetaBarrelInCytosolic => ("OMP_BETA_BARREL_IN_CYTOSOLIC", TopologyAndIntent),
             OmpBetaBarrelInSecreted => ("OMP_BETA_BARREL_IN_SECRETED", TopologyAndIntent),
+            OrganelleTransitPeptideConflict => ("ORGANELLE_TRANSIT_PEPTIDE_CONFLICT", TopologyAndIntent),
             OrphanUnverifiedNovelFold => ("ORPHAN_UNVERIFIED_NOVEL_FOLD", StructuralNovelty),
             ParalogousSubunitCompetition => ("PARALOGOUS_SUBUNIT_COMPETITION", StructuralNovelty),
             ParentDomainSliceOffset => ("PARENT_DOMAIN_SLICE_OFFSET", InputValidation),
@@ -278,6 +280,7 @@ define_closed_code_enum! {
             Mpnn3dDisabledByFlagSkipped => "MPNN_3D_DISABLED_BY_FLAG_SKIPPED",
             Mpnn3dLengthLimitSkipped => "MPNN_3D_LENGTH_LIMIT_SKIPPED",
             MultimerPairingSkipped => "MULTIMER_PAIRING_SKIPPED",
+            NonSecSpiLeaderSkipped => "NON_SEC_SPI_LEADER_SKIPPED",
             ParentMutationsOutsideScoredDomainSkipped => "PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN_SKIPPED",
             PdbNoveltySkipped => "PDB_NOVELTY_SKIPPED",
             ShortPeptideHomologySkipped => "SHORT_PEPTIDE_HOMOLOGY_SKIPPED",
@@ -293,9 +296,9 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditIssueCode::ALL.len(), 56);
+        assert_eq!(AuditIssueCode::ALL.len(), 58);
         assert_eq!(AuditPassCode::ALL.len(), 9);
-        assert_eq!(AuditSkippedCode::ALL.len(), 12);
+        assert_eq!(AuditSkippedCode::ALL.len(), 13);
         assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
         assert!(AuditPassCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
         assert!(AuditSkippedCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
