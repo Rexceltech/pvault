@@ -22,10 +22,13 @@ use self::coloring::{
     ResolvedResidueStyle, RibbonStyleContext, build_active_residue_vec, has_surface_flag,
     resolve_styled_vertex_rgba,
 };
-pub use self::primitives::MAX_CONTIGUOUS_CA_BOND_SQ_ANG;
+pub use self::primitives::{
+    CaTraceEndpoint, MAX_CONTIGUOUS_CA_BOND_SQ_ANG, SURFACE_INNER_TRACE_RADIUS,
+    append_ca_trace_cylinder,
+};
 use self::primitives::{
-    append_catmull_rom_cartoon_ribbon, append_licorice_sticks_for_chain,
-    append_vdw_spheres_for_chain, build_impostor_buffers, build_surface_with_inner_trace,
+    append_bspline_cartoon_ribbon, append_licorice_sticks_for_chain, append_vdw_spheres_for_chain,
+    build_impostor_buffers, build_surface_with_inner_trace,
 };
 use crate::hse::WorkbenchSpatialProfileReport;
 use crate::math::{dist, dot, normalize, orthogonal_unit_axis, sub};
@@ -503,6 +506,25 @@ pub fn classify_ca_secondary_structure(atoms: &[BackboneResidueAtoms]) -> Vec<Se
             smoothed[i] = raw[i - 1];
         }
     }
+    // Enforce minimum contiguous run lengths (Helix >= 3, Sheet >= 2) to prevent 1-2 residue
+    // cartoon ribbon blips on noisy Cα-only traces.
+    let mut i = 0usize;
+    while i < n {
+        let state = smoothed[i];
+        let mut end = i + 1;
+        while end < n && smoothed[end] == state {
+            end += 1;
+        }
+        let min_len = match state {
+            SecondaryStructure::Helix => 3,
+            SecondaryStructure::Sheet => 2,
+            SecondaryStructure::Loop | SecondaryStructure::Turn => 1,
+        };
+        if end - i < min_len {
+            smoothed[i..end].fill(SecondaryStructure::Loop);
+        }
+        i = end;
+    }
     smoothed
 }
 
@@ -627,30 +649,61 @@ pub fn synthesize_backbone_from_ca_trace(
     atoms
 }
 
-/// Evaluates a 3D Catmull-Rom spline at parameter `t` in `[0, 1]` across control points `p0`, `p1`, `p2`, `p3`.
+/// Analytical evaluation of a 3D uniform cubic B-spline at parameter `t` in `[0, 1]`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SplineSample {
+    pub position: [f32; 3],
+    pub first_deriv: [f32; 3],
+    pub second_deriv: [f32; 3],
+}
+
+/// Evaluates a 3D uniform cubic B-spline position, first derivative (`B'(t)`), and second
+/// derivative (`B''(t)`) at parameter `t` in `[0, 1]` across control points `p0..=p3`.
 #[inline]
 #[must_use]
-pub fn catmull_rom_point(
+pub fn cubic_bspline_sample(
     p0: [f32; 3],
     p1: [f32; 3],
     p2: [f32; 3],
     p3: [f32; 3],
     t: f32,
-) -> [f32; 3] {
+) -> SplineSample {
+    const INV_6: f32 = 1.0 / 6.0;
     let t2 = t * t;
     let t3 = t2 * t;
-    let mut out = [0.0f32; 3];
+    let omt = 1.0 - t;
+
+    let b0 = (omt * omt * omt) * INV_6;
+    let b1 = (3.0 * t3 - 6.0 * t2 + 4.0) * INV_6;
+    let b2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * INV_6;
+    let b3 = t3 * INV_6;
+
+    let d0 = -0.5 * omt * omt;
+    let d1 = 1.5 * t2 - 2.0 * t;
+    let d2 = -1.5 * t2 + t + 0.5;
+    let d3 = 0.5 * t2;
+
+    let dd0 = omt;
+    let dd1 = 3.0 * t - 2.0;
+    let dd2 = 1.0 - 3.0 * t;
+    let dd3 = t;
+
+    let mut position = [0.0f32; 3];
+    let mut first_deriv = [0.0f32; 3];
+    let mut second_deriv = [0.0f32; 3];
     for i in 0..3 {
-        out[i] = 0.5
-            * ((2.0 * p1[i])
-                + (-p0[i] + p2[i]) * t
-                + (2.0 * p0[i] - 5.0 * p1[i] + 4.0 * p2[i] - p3[i]) * t2
-                + (-p0[i] + 3.0 * p1[i] - 3.0 * p2[i] + p3[i]) * t3);
+        position[i] = b0 * p0[i] + b1 * p1[i] + b2 * p2[i] + b3 * p3[i];
+        first_deriv[i] = d0 * p0[i] + d1 * p1[i] + d2 * p2[i] + d3 * p3[i];
+        second_deriv[i] = dd0 * p0[i] + dd1 * p1[i] + dd2 * p2[i] + dd3 * p3[i];
     }
-    out
+    SplineSample {
+        position,
+        first_deriv,
+        second_deriv,
+    }
 }
 
-/// Builds a complete 3D `RibbonMesh` (Catmull-Rom cartoon ribbon + Ca/Cb atom & bond impostors).
+/// Builds a complete 3D `RibbonMesh` (uniform cubic B-spline cartoon ribbon + Ca/Cb atom & bond impostors).
 #[must_use]
 pub fn build_cartoon_ribbon_mesh(
     seq: &[Residue],
@@ -710,7 +763,7 @@ fn build_cartoon_rep_mesh(
         spec.col_stats,
         n,
     );
-    append_catmull_rom_cartoon_ribbon(
+    append_bspline_cartoon_ribbon(
         &spec.atoms[..n],
         &residue_styles,
         &mut vertices,

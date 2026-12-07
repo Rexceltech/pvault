@@ -1,43 +1,101 @@
-//! 3D Representation Mesh Primitives: Catmull-Rom Peptide Ribbon, All-Atom Licorice Sticks,
-//! Bondi VDW Spacefill Spheres, and Opaque Inner $C_\alpha$ Trace + Gaussian Molecular Surface
-//! (`pvault_3d::ribbon::primitives`).
+//! 3D Representation Mesh Primitives: Uniform Cubic B-Spline Cartoon Ribbon, All-Atom Licorice
+//! Sticks, Bondi VDW Spacefill Spheres, and Opaque Inner $C_\alpha$ Trace + Gaussian Molecular
+//! Surface (`pvault_3d::ribbon::primitives`).
 
 use super::coloring::{
     ResolvedResidueStyle, RibbonStyleContext, resolve_residue_color_with_mode,
     resolve_styled_vertex_rgba,
 };
 use super::{
-    AtomImpostorInstance, BondImpostorInstance, RibbonColorMode, RibbonVertex, TargetColumnClass,
-    catmull_rom_point, encode_dynamic_vertex_flags,
+    AtomImpostorInstance, BondImpostorInstance, RibbonColorMode, RibbonVertex, SplineSample,
+    TargetColumnClass, cubic_bspline_sample, encode_dynamic_vertex_flags,
 };
+use crate::math::orthogonal_unit_axis;
 use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, normalize, sub};
 use crate::sidechain::{
     AtomElement, PlacedHeavyAtom, ReconstructedChainAtoms, VertexHeteroatomTag,
 };
 use crate::surface::{SurfaceResidueStyle, append_gaussian_molecular_surface};
-use core::f32::consts::PI;
+use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 use pvault_core::types::{Residue, SecondaryStructure};
 use pvault_core::wire::WireColumnStat;
 
-pub(super) const RING_SIDES: usize = 6;
+/// Subdivisions per residue along the uniform cubic B-spline cartoon ribbon (`INV-RIBBON-1`).
+pub(super) const CARTOON_SUBDIVS: usize = 8;
+/// Split-normal vertices per cartoon cross-section ring (`4` broad-face + `8` side-bevel vertices).
+pub(super) const PROFILE_VERTS_PER_RING: usize = 12;
+/// Quad strips around the cross-section perimeter (matching 8 unique ring perimeter stations).
+const PROFILE_STRIP_EDGES: [(u32, u32); 8] = [
+    (0, 1),
+    (2, 3),
+    (3, 4),
+    (4, 5),
+    (6, 7),
+    (8, 9),
+    (9, 10),
+    (10, 11),
+];
+/// Indices into a 12-vertex ring giving the 8 unique perimeter positions in canonical order for caps.
+const CAP_PERIMETER_INDICES: [usize; 8] = [0, 1, 3, 4, 6, 7, 9, 10];
 /// Maximum squared $C_\alpha - C_\alpha$ distance (`25.0 Å²` = `5.0 Å`) treated as a contiguous
 /// covalent peptide link in Cartoon ribbon splines and $C_\alpha$ cylinder impostors
 /// (`INV-RIBBON-CHAIN-BREAK-SPLIT-1`).
 pub const MAX_CONTIGUOUS_CA_BOND_SQ_ANG: f32 = 25.0;
-const HEX_COS_SIN: [(f32, f32); RING_SIDES] = [
-    (1.0, 0.0),
-    (0.5, 0.866_025_4),
-    (-0.5, 0.866_025_4),
-    (-1.0, 0.0),
-    (-0.5, -0.866_025_4),
-    (0.5, -0.866_025_4),
-];
+
+const COS_22_5: f32 = 0.923_879_5;
+const SIN_22_5: f32 = 0.382_683_44;
+const FLAT_SIDE_EDGE_B: f32 = 0.96;
+const FLAT_SIDE_EDGE_N: f32 = 0.28;
 
 const LICORICE_MAIN_RADIUS: f32 = 0.25;
 const LICORICE_SIDE_RADIUS: f32 = 0.21;
 const CA_BRIDGE_RADIUS: f32 = 0.18;
-const SURFACE_INNER_TRACE_RADIUS: f32 = 0.30;
+/// Canonical radius (`0.30 Å`) of the opaque inner $C_\alpha$ trace inside `Surface` mode.
+pub const SURFACE_INNER_TRACE_RADIUS: f32 = 0.30;
 const GHOST_GAP_SPHERE_RADIUS: f32 = 0.95;
+
+/// Structured endpoint for appending an opaque split-colored $C_\alpha$ inner-trace cylinder.
+#[derive(Copy, Clone, Debug)]
+pub struct CaTraceEndpoint {
+    pub pos: [f32; 3],
+    pub model_atom_idx: u16,
+    pub ao_byte: u8,
+    pub color_rgba: [f32; 4],
+    pub flags: u8,
+}
+
+/// Appends a 10-sided split-colored $C_\alpha$ trace cylinder (`SURFACE_INNER_TRACE_RADIUS`)
+/// between two endpoints, sharing the canonical cylinder primitive across single- and multi-chain
+/// `Surface` builders.
+pub fn append_ca_trace_cylinder(
+    end_a: CaTraceEndpoint,
+    end_b: CaTraceEndpoint,
+    vertices: &mut Vec<RibbonVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let ep_a = CylinderEndpoint {
+        pos: end_a.pos,
+        rgba: end_a.color_rgba,
+        col_idx: end_a.model_atom_idx,
+        ao_byte: end_a.ao_byte,
+        flags: end_a.flags,
+    };
+    let ep_b = CylinderEndpoint {
+        pos: end_b.pos,
+        rgba: end_b.color_rgba,
+        col_idx: end_b.model_atom_idx,
+        ao_byte: end_b.ao_byte,
+        flags: end_b.flags,
+    };
+    append_split_cylinder(
+        &ep_a,
+        &ep_b,
+        SURFACE_INNER_TRACE_RADIUS,
+        10,
+        vertices,
+        indices,
+    );
+}
 
 #[derive(Copy, Clone)]
 pub(super) struct CylinderEndpoint {
@@ -60,129 +118,24 @@ pub(super) struct SphereSpec {
     pub(super) lon_bands: usize,
 }
 
-#[derive(Copy, Clone, Debug)]
-enum RibbonCrossSectionBasis {
-    Orthonormal {
-        binormal: [f32; 3],
-        normal: [f32; 3],
-    },
-    DegenerateCollinear {
-        normal: [f32; 3],
-    },
+#[inline]
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-impl RibbonCrossSectionBasis {
-    #[inline]
-    fn from_tangent_and_normal(tangent: [f32; 3], normal: [f32; 3]) -> Self {
-        let raw_binormal = cross(tangent, normal);
-        let len_sq = dot(raw_binormal, raw_binormal);
-        if len_sq > 1e-24 {
-            let inv_len = 1.0 / len_sq.sqrt();
-            Self::Orthonormal {
-                binormal: [
-                    raw_binormal[0] * inv_len,
-                    raw_binormal[1] * inv_len,
-                    raw_binormal[2] * inv_len,
-                ],
-                normal,
-            }
-        } else {
-            Self::DegenerateCollinear { normal }
-        }
-    }
-
-    #[inline]
-    fn emit_ring_vertices(
-        self,
-        center: [f32; 3],
-        cs: &RibbonRingCrossSection,
-        style: &ResolvedResidueStyle,
-        vertices: &mut Vec<RibbonVertex>,
-    ) {
-        match self {
-            Self::Orthonormal { binormal, normal } => {
-                for (&(cos_a, sin_a), &(w_norm, h_norm)) in
-                    HEX_COS_SIN.iter().zip(cs.normal_weights.iter())
-                {
-                    let w_off = cos_a * cs.half_width;
-                    let h_off = sin_a * cs.half_thickness;
-                    let pos = [
-                        center[0] + binormal[0] * w_off + normal[0] * h_off,
-                        center[1] + binormal[1] * w_off + normal[1] * h_off,
-                        center[2] + binormal[2] * w_off + normal[2] * h_off,
-                    ];
-                    let norm = [
-                        binormal[0] * w_norm + normal[0] * h_norm,
-                        binormal[1] * w_norm + normal[1] * h_norm,
-                        binormal[2] * w_norm + normal[2] * h_norm,
-                    ];
-                    vertices.push(RibbonVertex {
-                        position: pos,
-                        normal: norm,
-                        color_rgba: style.ribbon_color_rgba,
-                        model_atom_idx: style.model_atom_idx,
-                        ao_byte: 0,
-                        flags: style.dynamic_flags,
-                    });
-                }
-            }
-            Self::DegenerateCollinear { normal } => {
-                for &(_cos_a, sin_a) in &HEX_COS_SIN {
-                    let h_off = sin_a * cs.half_thickness;
-                    let pos = [
-                        center[0] + normal[0] * h_off,
-                        center[1] + normal[1] * h_off,
-                        center[2] + normal[2] * h_off,
-                    ];
-                    let norm = normalize([
-                        normal[0] * (sin_a * cs.half_width),
-                        normal[1] * (sin_a * cs.half_width),
-                        normal[2] * (sin_a * cs.half_width),
-                    ]);
-                    vertices.push(RibbonVertex {
-                        position: pos,
-                        normal: norm,
-                        color_rgba: style.ribbon_color_rgba,
-                        model_atom_idx: style.model_atom_idx,
-                        ao_byte: 0,
-                        flags: style.dynamic_flags,
-                    });
-                }
-            }
-        }
-    }
+#[inline]
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
 }
 
-#[derive(Copy, Clone, Debug)]
-struct RibbonRingCrossSection {
-    half_width: f32,
-    half_thickness: f32,
-    normal_weights: [(f32, f32); RING_SIDES],
+#[inline]
+fn neg3(a: [f32; 3]) -> [f32; 3] {
+    [-a[0], -a[1], -a[2]]
 }
 
-impl RibbonRingCrossSection {
-    #[inline]
-    fn from_dimensions(half_width: f32, half_thickness: f32) -> Self {
-        if (half_width - half_thickness).abs() <= 1e-6 {
-            return Self {
-                half_width,
-                half_thickness,
-                normal_weights: HEX_COS_SIN,
-            };
-        }
-        let mut normal_weights = [(0.0f32, 0.0f32); RING_SIDES];
-        for (i, &(cos_a, sin_a)) in HEX_COS_SIN.iter().enumerate() {
-            let wx = cos_a * half_thickness;
-            let hy = sin_a * half_width;
-            let inv_len = 1.0 / wx.mul_add(wx, hy * hy).sqrt().max(1e-12);
-            normal_weights[i] = (wx * inv_len, hy * inv_len);
-        }
-        Self {
-            half_width,
-            half_thickness,
-            normal_weights,
-        }
-    }
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 #[inline]
@@ -194,54 +147,714 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-#[derive(Copy, Clone, Debug)]
-struct CartoonCrossSections {
-    helix: RibbonRingCrossSection,
-    sheet: RibbonRingCrossSection,
-    coil: RibbonRingCrossSection,
-    gap: RibbonRingCrossSection,
+#[inline]
+fn smoothstep01(x: f32) -> f32 {
+    let u = x.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
 }
 
-impl CartoonCrossSections {
+#[inline]
+fn wrap_angle_pi(angle: f32) -> f32 {
+    let mut a = (angle + PI).rem_euclid(TAU) - PI;
+    if a <= -PI {
+        a += TAU;
+    }
+    a
+}
+
+#[inline]
+fn norm2(x: f32, y: f32) -> (f32, f32) {
+    let inv = 1.0 / x.hypot(y).max(1e-12);
+    (x * inv, y * inv)
+}
+
+/// Guaranteed right-handed unit orthonormal frame (`|T|=|N|=|B|=1`, `T × N = B`, `det = +1`).
+#[derive(Copy, Clone, Debug)]
+struct OrthonormalFrame {
+    tangent: [f32; 3],
+    normal: [f32; 3],
+    binormal: [f32; 3],
+}
+
+impl OrthonormalFrame {
+    /// Constructs a unit right-handed orthonormal triad by rotating an already-orthonormal
+    /// Bishop reference basis `(tangent, u, v)` (where `tangent × u = v`) by roll angle `theta`.
     #[inline]
-    fn canonical() -> Self {
+    fn from_bishop_roll(tangent: [f32; 3], u: [f32; 3], v: [f32; 3], theta: f32) -> Self {
+        let (sin_th, cos_th) = theta.sin_cos();
+        let normal = add3(scale3(u, cos_th), scale3(v, sin_th));
+        let binormal = sub(scale3(v, cos_th), scale3(u, sin_th));
         Self {
-            helix: RibbonRingCrossSection::from_dimensions(1.22, 0.30),
-            sheet: RibbonRingCrossSection::from_dimensions(1.42, 0.32),
-            coil: RibbonRingCrossSection::from_dimensions(0.36, 0.36),
-            gap: RibbonRingCrossSection::from_dimensions(0.20, 0.20),
+            tangent,
+            normal,
+            binormal,
         }
     }
 }
 
-fn compute_smooth_peptide_normals_into(
-    atoms: &[BackboneResidueAtoms],
-    normals: &mut Vec<[f32; 3]>,
-) {
-    normals.clear();
-    normals.reserve(atoms.len());
-    let mut prev = [0.0f32, 1.0, 0.0];
-    for a in atoms {
-        let v1 = sub(a.c, a.ca);
-        let v2 = sub(a.o, a.c);
-        let mut n = normalize(cross(v1, v2));
-        if n[0] * prev[0] + n[1] * prev[1] + n[2] * prev[2] < 0.0 {
-            n = [-n[0], -n[1], -n[2]];
+/// Continuous cartoon cross-section parameters (`flatness = 0.0` round octagon, `1.0` flat beveled ribbon).
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct RibbonProfileParams {
+    half_width: f32,
+    half_thickness: f32,
+    flatness: f32,
+}
+
+/// Precomputed 12-vertex split-normal cross-section offsets and unit normal weights.
+#[derive(Copy, Clone, Debug)]
+struct RingLayout {
+    offsets: [(f32, f32); PROFILE_VERTS_PER_RING],
+    normals: [(f32, f32); PROFILE_VERTS_PER_RING],
+}
+
+impl RibbonProfileParams {
+    const HELIX: Self = Self {
+        half_width: 1.22,
+        half_thickness: 0.30,
+        flatness: 1.0,
+    };
+    const SHEET: Self = Self {
+        half_width: 1.42,
+        half_thickness: 0.32,
+        flatness: 1.0,
+    };
+    const COIL: Self = Self {
+        half_width: 0.36,
+        half_thickness: 0.36,
+        flatness: 0.0,
+    };
+    const GAP: Self = Self {
+        half_width: 0.20,
+        half_thickness: 0.20,
+        flatness: 0.0,
+    };
+
+    #[inline]
+    const fn for_style(style: ResolvedResidueStyle) -> Self {
+        if style.is_target_gap {
+            Self::GAP
+        } else {
+            match style.secondary_structure {
+                SecondaryStructure::Helix => Self::HELIX,
+                SecondaryStructure::Sheet => Self::SHEET,
+                SecondaryStructure::Turn | SecondaryStructure::Loop => Self::COIL,
+            }
         }
-        prev = n;
-        normals.push(n);
+    }
+
+    #[inline]
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            half_width: lerp_f32(self.half_width, other.half_width, t),
+            half_thickness: lerp_f32(self.half_thickness, other.half_thickness, t),
+            flatness: lerp_f32(self.flatness, other.flatness, t),
+        }
+    }
+
+    /// Computes the 12 split-normal cross-section offsets `(b_off, n_off)` and unit normal weights
+    /// `(b_norm, n_norm)` for this profile.
+    #[inline]
+    fn ring_layout(self) -> RingLayout {
+        let hw = self.half_width.max(0.05);
+        let ht = self.half_thickness.max(0.05);
+        let f = self.flatness.clamp(0.0, 1.0);
+
+        let bevel = (0.55 * ht).min(0.45 * hw);
+        let w_in = lerp_f32(hw * SIN_22_5, (hw - bevel).max(0.05 * hw), f);
+        let h_top = lerp_f32(ht * COS_22_5, ht, f);
+        let hw_edge = lerp_f32(hw * COS_22_5, hw, f);
+        let h_mid = lerp_f32(ht * SIN_22_5, bevel, f);
+
+        let offsets = [
+            // Broad top face (0..2)
+            (w_in, h_top),
+            (-w_in, h_top),
+            // Left beveled side edge (2..6)
+            (-w_in, h_top),
+            (-hw_edge, h_mid),
+            (-hw_edge, -h_mid),
+            (-w_in, -h_top),
+            // Broad bottom face (6..8)
+            (-w_in, -h_top),
+            (w_in, -h_top),
+            // Right beveled side edge (8..12)
+            (w_in, -h_top),
+            (hw_edge, -h_mid),
+            (hw_edge, h_mid),
+            (w_in, h_top),
+        ];
+
+        let top_r = norm2(lerp_f32(SIN_22_5, 0.0, f), lerp_f32(COS_22_5, 1.0, f));
+        let top_l = (-top_r.0, top_r.1);
+        let bot_l = (-top_r.0, -top_r.1);
+        let bot_r = (top_r.0, -top_r.1);
+
+        let bev_ul = norm2(
+            lerp_f32(-SIN_22_5, -FRAC_1_SQRT_2, f),
+            lerp_f32(COS_22_5, FRAC_1_SQRT_2, f),
+        );
+        let bev_ll = (bev_ul.0, -bev_ul.1);
+        let bev_lr = (-bev_ul.0, -bev_ul.1);
+        let bev_ur = (-bev_ul.0, bev_ul.1);
+
+        let side_ul = norm2(
+            lerp_f32(-COS_22_5, -FLAT_SIDE_EDGE_B, f),
+            lerp_f32(SIN_22_5, FLAT_SIDE_EDGE_N, f),
+        );
+        let side_ll = (side_ul.0, -side_ul.1);
+        let side_lr = (-side_ul.0, -side_ul.1);
+        let side_ur = (-side_ul.0, side_ul.1);
+
+        let normals = [
+            top_r, top_l, bev_ul, side_ul, side_ll, bev_ll, bot_l, bot_r, bev_lr, side_lr, side_ur,
+            bev_ur,
+        ];
+        RingLayout { offsets, normals }
+    }
+}
+
+#[derive(Default)]
+struct CartoonScratch {
+    samples: Vec<SplineSample>,
+    tangents: Vec<[f32; 3]>,
+    bishop_u: Vec<[f32; 3]>,
+    bishop_v: Vec<[f32; 3]>,
+    owner_ss: Vec<SecondaryStructure>,
+    is_arrow_step: Vec<bool>,
+    step_r: Vec<usize>,
+    step_t: Vec<f32>,
+    sheet_normals: Vec<Option<[f32; 3]>>,
+    anchor_theta: Vec<Option<f32>>,
+    theta: Vec<f32>,
+    theta_tmp: Vec<f32>,
+    frames: Vec<OrthonormalFrame>,
+    profiles: Vec<RibbonProfileParams>,
+    styles: Vec<ResolvedResidueStyle>,
+}
+
+impl CartoonScratch {
+    fn clear_and_reserve(&mut self, seg_n: usize, sample_count: usize) {
+        self.samples.clear();
+        self.samples.reserve(sample_count);
+        self.tangents.clear();
+        self.tangents.reserve(sample_count);
+        self.bishop_u.clear();
+        self.bishop_u.reserve(sample_count);
+        self.bishop_v.clear();
+        self.bishop_v.reserve(sample_count);
+        self.owner_ss.clear();
+        self.owner_ss.reserve(sample_count);
+        self.is_arrow_step.clear();
+        self.is_arrow_step.reserve(sample_count);
+        self.step_r.clear();
+        self.step_r.reserve(sample_count);
+        self.step_t.clear();
+        self.step_t.reserve(sample_count);
+        self.sheet_normals.clear();
+        self.sheet_normals.resize(seg_n, None);
+        self.anchor_theta.clear();
+        self.anchor_theta.resize(sample_count, None);
+        self.theta.clear();
+        self.theta.resize(sample_count, 0.0);
+        self.theta_tmp.clear();
+        self.theta_tmp.resize(sample_count, 0.0);
+        self.frames.clear();
+        self.frames.reserve(sample_count);
+        self.profiles.clear();
+        self.profiles.reserve(sample_count);
+        self.styles.clear();
+        self.styles.reserve(sample_count);
+    }
+}
+
+#[inline]
+fn profile_for_step(
+    style_r: ResolvedResidueStyle,
+    style_next: ResolvedResidueStyle,
+    is_sheet_arrow: bool,
+    t: f32,
+) -> RibbonProfileParams {
+    let cs_r = RibbonProfileParams::for_style(style_r);
+    let cs_next = RibbonProfileParams::for_style(style_next);
+    if is_sheet_arrow {
+        let peak_hw = cs_r.half_width * 1.55;
+        let hw = if t <= 0.125 {
+            lerp_f32(cs_r.half_width, peak_hw, t / 0.125)
+        } else {
+            lerp_f32(peak_hw, cs_next.half_width, (t - 0.125) / 0.875)
+        };
+        let tip_ease = smoothstep01((t - 0.625) / 0.375);
+        return RibbonProfileParams {
+            half_width: hw,
+            half_thickness: lerp_f32(cs_r.half_thickness, cs_next.half_thickness, tip_ease),
+            flatness: lerp_f32(cs_r.flatness, cs_next.flatness, tip_ease),
+        };
+    }
+    if style_r.secondary_structure == style_next.secondary_structure
+        && style_r.is_target_gap == style_next.is_target_gap
+    {
+        return cs_r;
+    }
+    // 4-substep smoothstep transition centered at the residue boundary t = 0.5 (t in [0.25, 0.75]).
+    let ease = smoothstep01((t - 0.25) / 0.5);
+    cs_r.lerp(cs_next, ease)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "CARTOON_SUBDIVS = 8 and step index s <= 8 are exact in f32"
+)]
+fn sample_segment_bspline(
+    seg_atoms: &[BackboneResidueAtoms],
+    seg_styles: &[ResolvedResidueStyle],
+    scratch: &mut CartoonScratch,
+) {
+    let seg_n = seg_atoms.len();
+    let sample_count = (seg_n - 1) * CARTOON_SUBDIVS + 1;
+    scratch.clear_and_reserve(seg_n, sample_count);
+
+    let mut prev_tangent = [1.0f32, 0.0, 0.0];
+    for r in 0..(seg_n - 1) {
+        let p1 = seg_atoms[r].ca;
+        let p2 = seg_atoms[r + 1].ca;
+        let p0 = if r == 0 {
+            sub(scale3(p1, 2.0), p2)
+        } else {
+            seg_atoms[r - 1].ca
+        };
+        let p3 = if r + 2 < seg_n {
+            seg_atoms[r + 2].ca
+        } else {
+            sub(scale3(p2, 2.0), p1)
+        };
+        let chord = sub(p2, p1);
+        let style_r = seg_styles[r];
+        let style_next = seg_styles[r + 1];
+        let is_arrow = !style_r.is_target_gap
+            && style_r.secondary_structure == SecondaryStructure::Sheet
+            && (style_next.secondary_structure != SecondaryStructure::Sheet
+                || style_next.is_target_gap);
+        let steps = if r + 2 == seg_n {
+            CARTOON_SUBDIVS + 1
+        } else {
+            CARTOON_SUBDIVS
+        };
+
+        for s in 0..steps {
+            let t = (s as f32) / (CARTOON_SUBDIVS as f32);
+            let sample = cubic_bspline_sample(p0, p1, p2, p3, t);
+            let tangent = if dot(sample.first_deriv, sample.first_deriv) > 1e-12 {
+                normalize(sample.first_deriv)
+            } else if dot(chord, chord) > 1e-12 {
+                normalize(chord)
+            } else {
+                prev_tangent
+            };
+            prev_tangent = tangent;
+
+            let style = if t < 0.5 { style_r } else { style_next };
+            let owner_ss = if is_arrow && t < 1.0 {
+                SecondaryStructure::Sheet
+            } else {
+                style.secondary_structure
+            };
+            scratch.samples.push(sample);
+            scratch.tangents.push(tangent);
+            scratch.owner_ss.push(owner_ss);
+            scratch.is_arrow_step.push(is_arrow);
+            scratch.step_r.push(r);
+            scratch.step_t.push(t);
+            scratch
+                .profiles
+                .push(profile_for_step(style_r, style_next, is_arrow, t));
+            scratch.styles.push(style);
+        }
+    }
+}
+
+fn compute_bishop_reference_frames(scratch: &mut CartoonScratch) {
+    let m = scratch.tangents.len();
+    if m == 0 {
+        return;
+    }
+    let t0 = scratch.tangents[0];
+    let u0 = orthogonal_unit_axis(t0);
+    let v0 = normalize(cross(t0, u0));
+    scratch.bishop_u.push(u0);
+    scratch.bishop_v.push(v0);
+
+    for k in 1..m {
+        let t_prev = scratch.tangents[k - 1];
+        let t_curr = scratch.tangents[k];
+        let u_prev = scratch.bishop_u[k - 1];
+        let c = dot(t_prev, t_curr);
+        let u_transported = if 1.0 + c > 1e-6 {
+            let factor = dot(u_prev, t_curr) / (1.0 + c);
+            sub(u_prev, scale3(add3(t_prev, t_curr), factor))
+        } else {
+            // Exact pi-rotation of u_prev around v_prev for antiparallel 180-deg hairpin steps.
+            neg3(u_prev)
+        };
+        let u_ortho = sub(u_transported, scale3(t_curr, dot(u_transported, t_curr)));
+        let u_curr = if dot(u_ortho, u_ortho) > 1e-12 {
+            normalize(u_ortho)
+        } else {
+            orthogonal_unit_axis(t_curr)
+        };
+        let v_curr = normalize(cross(t_curr, u_curr));
+        scratch.bishop_u.push(u_curr);
+        scratch.bishop_v.push(v_curr);
+    }
+}
+
+fn compute_sheet_run_normals(
+    seg_atoms: &[BackboneResidueAtoms],
+    seg_styles: &[ResolvedResidueStyle],
+    sheet_normals: &mut [Option<[f32; 3]>],
+) {
+    let seg_n = seg_atoms.len();
+    let mut prev_valid: Option<[f32; 3]> = None;
+    for r in 0..seg_n {
+        if seg_styles[r].secondary_structure != SecondaryStructure::Sheet {
+            prev_valid = None;
+            sheet_normals[r] = None;
+            continue;
+        }
+        let a = &seg_atoms[r];
+        let raw = cross(sub(a.c, a.ca), sub(a.o, a.c));
+        let len_sq = dot(raw, raw);
+        if len_sq < 1e-12 {
+            sheet_normals[r] = None;
+            continue;
+        }
+        let mut n = scale3(raw, 1.0 / len_sq.sqrt());
+        if let Some(prev) = prev_valid
+            && dot(n, prev) < 0.0
+        {
+            n = neg3(n);
+        }
+        prev_valid = Some(n);
+        sheet_normals[r] = Some(n);
+    }
+}
+
+fn compute_anchored_roll_angles(seg_styles: &[ResolvedResidueStyle], scratch: &mut CartoonScratch) {
+    let m = scratch.samples.len();
+    for k in 0..m {
+        let t_vec = scratch.tangents[k];
+        let u_vec = scratch.bishop_u[k];
+        let v_vec = scratch.bishop_v[k];
+        let ss = scratch.owner_ss[k];
+
+        let target_opt = match ss {
+            SecondaryStructure::Helix => Some(neg3(scratch.samples[k].second_deriv)),
+            SecondaryStructure::Sheet => {
+                let r = scratch.step_r[k];
+                let t = scratch.step_t[k];
+                let both_sheet = seg_styles[r].secondary_structure == SecondaryStructure::Sheet
+                    && seg_styles[r + 1].secondary_structure == SecondaryStructure::Sheet;
+                if both_sheet {
+                    match (scratch.sheet_normals[r], scratch.sheet_normals[r + 1]) {
+                        (Some(nr), Some(nr1)) => Some(lerp3(nr, nr1, t)),
+                        (Some(nr), None) => Some(nr),
+                        (None, Some(nr1)) => Some(nr1),
+                        (None, None) => None,
+                    }
+                } else if scratch.is_arrow_step[k] || t < 0.5 {
+                    scratch.sheet_normals[r]
+                } else {
+                    scratch.sheet_normals[r + 1]
+                }
+            }
+            SecondaryStructure::Loop | SecondaryStructure::Turn => None,
+        };
+
+        let Some(raw_tgt) = target_opt else {
+            continue;
+        };
+        let proj = sub(raw_tgt, scale3(t_vec, dot(raw_tgt, t_vec)));
+        let proj_len_sq = dot(proj, proj);
+        if proj_len_sq < 1e-8 {
+            continue;
+        }
+        let tgt = scale3(proj, 1.0 / proj_len_sq.sqrt());
+        let roll = dot(tgt, v_vec).atan2(dot(tgt, u_vec));
+        scratch.anchor_theta[k] = Some(roll);
     }
 }
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Small subdivision step index s <= 4 is exact in f32"
+    reason = "Unanchored gap length is bounded by protein chain samples and precision loss is negligible for roll interpolation"
 )]
+fn unwrap_and_fill_roll_angles(scratch: &mut CartoonScratch) {
+    let m = scratch.anchor_theta.len();
+    // Stages 2b & 2c: Bishop-basis Sheet run sign selection + anchor-first continuous unwrapping.
+    let mut prev_unwrapped: Option<f32> = None;
+    let mut sheet_run_decided = false;
+    let mut sheet_run_flip = false;
+    for k in 0..m {
+        let is_sheet = scratch.owner_ss[k] == SecondaryStructure::Sheet;
+        if !is_sheet {
+            sheet_run_decided = false;
+            sheet_run_flip = false;
+        }
+        let Some(raw_th) = scratch.anchor_theta[k] else {
+            continue;
+        };
+        if is_sheet && !sheet_run_decided {
+            sheet_run_decided = true;
+            if let Some(prev) = prev_unwrapped
+                && wrap_angle_pi(raw_th - prev).abs() > FRAC_PI_2
+            {
+                sheet_run_flip = true;
+            }
+        }
+        let adjusted = if is_sheet && sheet_run_flip {
+            raw_th + PI
+        } else {
+            raw_th
+        };
+        let unwrapped = match prev_unwrapped {
+            None => adjusted,
+            Some(prev) => prev + wrap_angle_pi(adjusted - prev),
+        };
+        scratch.anchor_theta[k] = Some(unwrapped);
+        prev_unwrapped = Some(unwrapped);
+    }
+
+    // Stage 2d: Interpolate unanchored runs across already-unwrapped bounding anchors.
+    let first_anchor = scratch.anchor_theta.iter().position(Option::is_some);
+    let Some(first_idx) = first_anchor else {
+        scratch.theta.fill(0.0);
+        return;
+    };
+    let first_val = scratch.anchor_theta[first_idx].unwrap_or(0.0);
+    scratch.theta[..=first_idx].fill(first_val);
+
+    let mut left_idx = first_idx;
+    let mut left_val = first_val;
+    for k in (first_idx + 1)..m {
+        let Some(right_val) = scratch.anchor_theta[k] else {
+            continue;
+        };
+        scratch.theta[k] = right_val;
+        if k > left_idx + 1 {
+            let span = (k - left_idx) as f32;
+            for (offset, slot) in scratch.theta[(left_idx + 1)..k].iter_mut().enumerate() {
+                let u = ((offset + 1) as f32) / span;
+                *slot = lerp_f32(left_val, right_val, smoothstep01(u));
+            }
+        }
+        left_idx = k;
+        left_val = right_val;
+    }
+    if left_idx + 1 < m {
+        scratch.theta[(left_idx + 1)..m].fill(left_val);
+    }
+
+    // Smooth direct Helix <-> Sheet transitions (+/- 3 substeps) on the continuous unwrapped array.
+    smooth_direct_helix_sheet_boundaries(scratch);
+}
+
+fn smooth_direct_helix_sheet_boundaries(scratch: &mut CartoonScratch) {
+    let m = scratch.theta.len();
+    if m < 3 {
+        return;
+    }
+    let mut has_direct_boundary = false;
+    for k in 1..m {
+        let pair = (scratch.owner_ss[k - 1], scratch.owner_ss[k]);
+        if matches!(
+            pair,
+            (SecondaryStructure::Helix, SecondaryStructure::Sheet)
+                | (SecondaryStructure::Sheet, SecondaryStructure::Helix)
+        ) {
+            has_direct_boundary = true;
+            break;
+        }
+    }
+    if !has_direct_boundary {
+        return;
+    }
+    for _pass in 0..3 {
+        scratch.theta_tmp.copy_from_slice(&scratch.theta);
+        for k in 1..m {
+            let pair = (scratch.owner_ss[k - 1], scratch.owner_ss[k]);
+            if !matches!(
+                pair,
+                (SecondaryStructure::Helix, SecondaryStructure::Sheet)
+                    | (SecondaryStructure::Sheet, SecondaryStructure::Helix)
+            ) {
+                continue;
+            }
+            let lo = k.saturating_sub(3).max(1);
+            let hi = (k + 3).min(m - 2);
+            for j in lo..=hi {
+                scratch.theta_tmp[j] = 0.25 * scratch.theta[j - 1]
+                    + 0.50 * scratch.theta[j]
+                    + 0.25 * scratch.theta[j + 1];
+            }
+        }
+        scratch.theta.copy_from_slice(&scratch.theta_tmp);
+    }
+}
+
+fn reconstruct_orthonormal_frames(scratch: &mut CartoonScratch) {
+    let m = scratch.tangents.len();
+    for k in 0..m {
+        scratch.frames.push(OrthonormalFrame::from_bishop_roll(
+            scratch.tangents[k],
+            scratch.bishop_u[k],
+            scratch.bishop_v[k],
+            scratch.theta[k],
+        ));
+    }
+}
+
+fn emit_end_cap(
+    center: [f32; 3],
+    ring_start: usize,
+    cap_normal: [f32; 3],
+    style: ResolvedResidueStyle,
+    flip_winding: bool,
+    vertices: &mut Vec<RibbonVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let Ok(center_idx) = u32::try_from(vertices.len()) else {
+        return;
+    };
+    vertices.push(RibbonVertex {
+        position: center,
+        normal: cap_normal,
+        color_rgba: style.ribbon_color_rgba,
+        model_atom_idx: style.model_atom_idx,
+        ao_byte: 0,
+        flags: style.dynamic_flags,
+    });
+    let Ok(rim_base) = u32::try_from(vertices.len()) else {
+        return;
+    };
+    for &perim_offset in &CAP_PERIMETER_INDICES {
+        let pos = vertices[ring_start + perim_offset].position;
+        vertices.push(RibbonVertex {
+            position: pos,
+            normal: cap_normal,
+            color_rgba: style.ribbon_color_rgba,
+            model_atom_idx: style.model_atom_idx,
+            ao_byte: 0,
+            flags: style.dynamic_flags,
+        });
+    }
+    let rim_count = 8u32;
+    for i in 0..rim_count {
+        let next_i = (i + 1) % rim_count;
+        if flip_winding {
+            indices.extend_from_slice(&[center_idx, rim_base + next_i, rim_base + i]);
+        } else {
+            indices.extend_from_slice(&[center_idx, rim_base + i, rim_base + next_i]);
+        }
+    }
+}
+
+fn emit_cartoon_segment_mesh(
+    scratch: &CartoonScratch,
+    vertices: &mut Vec<RibbonVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let m = scratch.samples.len();
+    if m < 2 {
+        return;
+    }
+    // Upfront u32 vertex index bounds check (m rings * 12 + 2 caps * 9 vertices).
+    let expected_verts = m * PROFILE_VERTS_PER_RING + 18;
+    if u32::try_from(vertices.len().saturating_add(expected_verts)).is_err() {
+        return;
+    }
+
+    let seg_start_vert = vertices.len();
+    let mut cached_profile = scratch.profiles[0];
+    let mut layout = cached_profile.ring_layout();
+    for k in 0..m {
+        let center = scratch.samples[k].position;
+        let frame = scratch.frames[k];
+        let style = scratch.styles[k];
+        let prof = scratch.profiles[k];
+        if prof != cached_profile {
+            cached_profile = prof;
+            layout = prof.ring_layout();
+        }
+        for (&(w_off, h_off), &(w_norm, h_norm)) in layout.offsets.iter().zip(layout.normals.iter())
+        {
+            let pos = [
+                center[0] + frame.binormal[0] * w_off + frame.normal[0] * h_off,
+                center[1] + frame.binormal[1] * w_off + frame.normal[1] * h_off,
+                center[2] + frame.binormal[2] * w_off + frame.normal[2] * h_off,
+            ];
+            let norm = [
+                frame.binormal[0] * w_norm + frame.normal[0] * h_norm,
+                frame.binormal[1] * w_norm + frame.normal[1] * h_norm,
+                frame.binormal[2] * w_norm + frame.normal[2] * h_norm,
+            ];
+            vertices.push(RibbonVertex {
+                position: pos,
+                normal: norm,
+                color_rgba: style.ribbon_color_rgba,
+                model_atom_idx: style.model_atom_idx,
+                ao_byte: 0,
+                flags: style.dynamic_flags,
+            });
+        }
+    }
+
+    let stride_u32 = u32::try_from(PROFILE_VERTS_PER_RING).unwrap_or(12);
+    let Ok(seg_base_u32) = u32::try_from(seg_start_vert) else {
+        return;
+    };
+    for i in 0..(m - 1) {
+        let Ok(i_u32) = u32::try_from(i) else {
+            break;
+        };
+        let base = seg_base_u32 + i_u32 * stride_u32;
+        let next = base + stride_u32;
+        let mut ring_tris = [0u32; 48];
+        for (edge_idx, &(k, k_next)) in PROFILE_STRIP_EDGES.iter().enumerate() {
+            let off = edge_idx * 6;
+            ring_tris[off] = base + k;
+            ring_tris[off + 1] = next + k;
+            ring_tris[off + 2] = next + k_next;
+            ring_tris[off + 3] = base + k;
+            ring_tris[off + 4] = next + k_next;
+            ring_tris[off + 5] = base + k_next;
+        }
+        indices.extend_from_slice(&ring_tris);
+    }
+
+    // Closed outward-CCW end-caps for start (normal = -T[0]) and end (normal = +T[m-1]).
+    emit_end_cap(
+        scratch.samples[0].position,
+        seg_start_vert,
+        neg3(scratch.frames[0].tangent),
+        scratch.styles[0],
+        false,
+        vertices,
+        indices,
+    );
+    emit_end_cap(
+        scratch.samples[m - 1].position,
+        seg_start_vert + (m - 1) * PROFILE_VERTS_PER_RING,
+        scratch.frames[m - 1].tangent,
+        scratch.styles[m - 1],
+        true,
+        vertices,
+        indices,
+    );
+}
+
 fn append_contiguous_cartoon_segment(
     seg_atoms: &[BackboneResidueAtoms],
     seg_styles: &[ResolvedResidueStyle],
-    cross_sections: &CartoonCrossSections,
-    normals_buf: &mut Vec<[f32; 3]>,
+    scratch: &mut CartoonScratch,
     vertices: &mut Vec<RibbonVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -249,69 +862,18 @@ fn append_contiguous_cartoon_segment(
     if seg_n < 2 {
         return;
     }
-    let subdivs = 4usize;
-    let seg_start_vert = vertices.len();
-    compute_smooth_peptide_normals_into(&seg_atoms[..seg_n], normals_buf);
-
-    for r in 0..(seg_n - 1) {
-        let p0 = seg_atoms[r.saturating_sub(1)].ca;
-        let p1 = seg_atoms[r].ca;
-        let p2 = seg_atoms[r + 1].ca;
-        let p3 = seg_atoms[(r + 2).min(seg_n - 1)].ca;
-
-        let style_r = seg_styles[r];
-        let style_next = seg_styles[r + 1];
-        let ss = style_r.secondary_structure;
-        let next_ss = style_next.secondary_structure;
-        let is_sheet_arrow =
-            ss == SecondaryStructure::Sheet && next_ss != SecondaryStructure::Sheet;
-        let base_cs = match ss {
-            SecondaryStructure::Helix => cross_sections.helix,
-            SecondaryStructure::Sheet => cross_sections.sheet,
-            SecondaryStructure::Turn | SecondaryStructure::Loop => cross_sections.coil,
-        };
-
-        let tangent = normalize(sub(p2, p1));
-        let steps = if r + 2 == seg_n { subdivs + 1 } else { subdivs };
-        for s in 0..steps {
-            let t = (s as f32) / (subdivs as f32);
-            let style = if t < 0.5 { style_r } else { style_next };
-            let cs = if style.is_target_gap {
-                cross_sections.gap
-            } else if is_sheet_arrow {
-                let arrow_hw = (base_cs.half_width * 1.55) * (1.0 - t * 0.78);
-                RibbonRingCrossSection::from_dimensions(arrow_hw, base_cs.half_thickness)
-            } else {
-                base_cs
-            };
-
-            let center = catmull_rom_point(p0, p1, p2, p3, t);
-            let n_interp = normalize(lerp3(normals_buf[r], normals_buf[r + 1], t));
-            RibbonCrossSectionBasis::from_tangent_and_normal(tangent, n_interp)
-                .emit_ring_vertices(center, &cs, &style, vertices);
-        }
-    }
-
-    let ring_count = (vertices.len() - seg_start_vert) / RING_SIDES;
-    let sides_u32 = 6u32;
-    for i in 0..ring_count.saturating_sub(1) {
-        let base = u32::try_from(seg_start_vert + i * RING_SIDES).unwrap_or(0);
-        let next = u32::try_from(seg_start_vert + (i + 1) * RING_SIDES).unwrap_or(0);
-        for k in 0..sides_u32 {
-            let k_next = (k + 1) % sides_u32;
-            indices.extend_from_slice(&[
-                base + k,
-                next + k,
-                next + k_next,
-                base + k,
-                next + k_next,
-                base + k_next,
-            ]);
-        }
-    }
+    let atoms_slice = &seg_atoms[..seg_n];
+    let styles_slice = &seg_styles[..seg_n];
+    sample_segment_bspline(atoms_slice, styles_slice, scratch);
+    compute_bishop_reference_frames(scratch);
+    compute_sheet_run_normals(atoms_slice, styles_slice, &mut scratch.sheet_normals);
+    compute_anchored_roll_angles(styles_slice, scratch);
+    unwrap_and_fill_roll_angles(scratch);
+    reconstruct_orthonormal_frames(scratch);
+    emit_cartoon_segment_mesh(scratch, vertices, indices);
 }
 
-pub(super) fn append_catmull_rom_cartoon_ribbon(
+pub(super) fn append_bspline_cartoon_ribbon(
     atoms: &[BackboneResidueAtoms],
     residue_styles: &[ResolvedResidueStyle],
     vertices: &mut Vec<RibbonVertex>,
@@ -321,13 +883,11 @@ pub(super) fn append_catmull_rom_cartoon_ribbon(
     if n < 2 {
         return;
     }
-    let subdivs = 4usize;
-    let total_samples = (n - 1) * subdivs + 1;
-    vertices.reserve(total_samples * RING_SIDES);
-    indices.reserve(total_samples.saturating_sub(1) * RING_SIDES * 6);
+    let total_samples = (n - 1) * CARTOON_SUBDIVS + 1;
+    vertices.reserve(total_samples * PROFILE_VERTS_PER_RING + 18);
+    indices.reserve(total_samples.saturating_sub(1) * PROFILE_STRIP_EDGES.len() * 6 + 48);
 
-    let cross_sections = CartoonCrossSections::canonical();
-    let mut normals_buf = Vec::with_capacity(n);
+    let mut scratch = CartoonScratch::default();
     let mut seg_start = 0usize;
     while seg_start < n {
         let mut seg_end = seg_start + 1;
@@ -340,8 +900,7 @@ pub(super) fn append_catmull_rom_cartoon_ribbon(
             append_contiguous_cartoon_segment(
                 &atoms[seg_start..seg_end],
                 &residue_styles[seg_start..seg_end],
-                &cross_sections,
-                &mut normals_buf,
+                &mut scratch,
                 vertices,
                 indices,
             );
