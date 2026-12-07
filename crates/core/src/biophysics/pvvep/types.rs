@@ -80,8 +80,8 @@ pub const PVVEP02_VERSION: u32 = 2;
 pub const PVVEP02_ALIGN: usize = 64;
 /// Exact fixed `PVVEP02` wire header size in bytes (`512 B`).
 pub const PVVEP02_HEADER_BYTES: usize = 512;
-/// Exact reserved tail bytes at `[280..512)` in `RawPvvep02Header` (`232 B`).
-pub const PVVEP02_HEADER_RESERVED_BYTES: usize = 232;
+/// Exact reserved tail bytes at `[288..512)` in `RawPvvep02Header` (`224 B`).
+pub const PVVEP02_HEADER_RESERVED_BYTES: usize = 224;
 /// Maximum supported ensemble members per tower in `PVVEP02` (`5` folds).
 pub const PVVEP02_MAX_MEMBERS: usize = 5;
 
@@ -93,15 +93,22 @@ pub const PVVEP02_FLAG_HAS_EVO: u32 = 1 << 1;
 pub const PVVEP02_FLAG_EVO_USE_PSSM_SKIP: u32 = 1 << 2;
 /// `PVVEP02` header flag bit 3: `EvoTowerV2` includes signed depth- & `t_jet`-gated clade skip.
 pub const PVVEP02_FLAG_EVO_USE_CLADE_SKIP: u32 = 1 << 3;
-/// Bitmask of all known `PVVEP02` header flags (`bits 0..=3`; bits `4..=31` must be 0).
+/// `PVVEP02` header flag bit 4: `EvoTowerV2.1` includes depth-adaptive `20x20` BLOSUM62 PSSM skip kernel.
+pub const PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM: u32 = 1 << 4;
+/// `PVVEP02` header flag bit 5: `EvoTowerV2.1` applies active-tier `N_eff` James–Stein shrinkage to `J_ij`.
+pub const PVVEP02_FLAG_EVO_USE_JS_SHRINK: u32 = 1 << 5;
+/// Bitmask of all known `PVVEP02` header flags (`bits 0..=5`, `0x3F`; bits `6..=31` must be 0).
 pub const PVVEP02_KNOWN_FLAGS_MASK: u32 = PVVEP02_FLAG_HAS_STRUCT3D
     | PVVEP02_FLAG_HAS_EVO
     | PVVEP02_FLAG_EVO_USE_PSSM_SKIP
-    | PVVEP02_FLAG_EVO_USE_CLADE_SKIP;
+    | PVVEP02_FLAG_EVO_USE_CLADE_SKIP
+    | PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM
+    | PVVEP02_FLAG_EVO_USE_JS_SHRINK;
 
 /// Canonical `PVVEP02` late-fusion mode wire tags.
 pub const PVVEP02_FUSION_GLOBAL: u32 = 0;
 pub const PVVEP02_FUSION_PER_RESIDUE_CONVEX: u32 = 1;
+pub const PVVEP02_FUSION_C3D_GATED_ADDITIVE: u32 = 2;
 /// Canonical `PVVEP02` ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
 pub const PVVEP02_ENSEMBLE_MEAN_POTTS: u32 = 0;
 /// Canonical `PVVEP02` weight dtype tag (`0` = `FP32_BLIS`).
@@ -141,6 +148,8 @@ pub const PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM: f32 = 22.0;
 pub const PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN: usize = 16;
 pub const PVVEP02_DEFAULT_PSSM_SKIP_EPS: f32 = 1.0e-3;
 pub const PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE: f32 = 2.0;
+pub const PVVEP02_DEFAULT_PSSM_BLOSUM_K: f32 = 16.0;
+pub const PVVEP02_DEFAULT_JS_SHRINK_K: f32 = 64.0;
 pub const PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN: usize = 16;
 pub const PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE: f32 = 2.0;
 pub const PVVEP02_MAX_PARTNER_K_NEIGHBORS: usize = 64;
@@ -267,6 +276,8 @@ pub enum Pvvep02FusionMode {
     /// Per-residue convex weighting using local 3D confidence (`pLDDT`/`coord_mask`) and local `N_eff`.
     #[default]
     PerResidueConvex = 1,
+    /// Protein-normalized `c_3d`-gated additive fusion (`alpha_3d[i] = c_3d[i]/(1+w*g_p)`, uniform `beta_evo = w*g_p/(1+w*g_p)`).
+    C3dGatedAdditive = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<Pvvep02FusionMode>() == 1);
@@ -280,6 +291,7 @@ impl Pvvep02FusionMode {
         match raw {
             PVVEP02_FUSION_GLOBAL => Some(Self::Global),
             PVVEP02_FUSION_PER_RESIDUE_CONVEX => Some(Self::PerResidueConvex),
+            PVVEP02_FUSION_C3D_GATED_ADDITIVE => Some(Self::C3dGatedAdditive),
             _ => None,
         }
     }
@@ -291,6 +303,7 @@ impl Pvvep02FusionMode {
         match self {
             Self::Global => "global",
             Self::PerResidueConvex => "per_residue_convex",
+            Self::C3dGatedAdditive => "c3d_gated_additive",
         }
     }
 }

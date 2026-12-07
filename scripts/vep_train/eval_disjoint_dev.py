@@ -34,6 +34,7 @@ from .constants import (
     ModalityRegime,
     MsaDepthTier,
     NUM_AA_CHANNELS,
+    StructureModality,
 )
 from .dataset import PvvshdCorpus
 from .export_pvvep import (
@@ -59,6 +60,10 @@ REGIME_SPECS: tuple[tuple[str, ModalityRegime], ...] = (
 
 S669_HIGH_NEFF_THRESHOLD: float = 32.0
 V12_MAX_3D_ONLY_REGRESSION: float = 0.02
+PM07_MIN_R_H_GNN_VS_SKIPS: float = -0.05
+PM07_MAX_J_RMS_SHARE: float = 0.60
+PM08_LOW_PLDDT_C3D_THRESHOLD: float = 0.70
+VALID_FUSION_MODES: tuple[str, ...] = ("global", "per_residue_convex", "c3d_gated_additive")
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +232,64 @@ class ClinVarMutation:
 
 
 @dataclass(frozen=True)
+class ClinVarV2Mutation:
+    accession: str
+    gene: str
+    wt_aa: str
+    pos_1based: int
+    mut_aa: str
+    label: int  # 1 = Pathogenic, 0 = Benign
+    star_tier: int
+    in_v1_clinvar_50: bool
+    is_multi_domain_idr: bool
+
+
+@dataclass(frozen=True)
+class MaveDbMutation:
+    accession: str
+    urn: str
+    target_name: str
+    license_spdx: str
+    wt_aa: str
+    pos_1based: int
+    mut_aa: str
+    fitness_score: float  # Oriented: higher = higher fitness/stability/activity
+    orientation_sign: int
+
+
+@dataclass(frozen=True)
+class DevV2GateVerdict:
+    """Typed Stage 1 / Stage 2 promotion gate verdict for `vep_disjoint_dev_v2`."""
+
+    r_h_gnn_vs_skips: float | None
+    j_rms_share: float | None
+    pm07_passed: bool | None
+    v1_metrics: dict[str, Any]
+    v2_idr_clinvar_metrics: dict[str, Any]
+    v2_mavedb_dms_metrics: dict[str, Any]
+    pm08_idr_calibration: dict[str, Any]
+    indels_dev_metrics: dict[str, Any] | None
+    giant_clinvar_metrics: dict[str, Any] | None
+    checks: dict[str, dict[str, Any]]
+    stage_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "r_h_gnn_vs_skips": self.r_h_gnn_vs_skips,
+            "j_rms_share": self.j_rms_share,
+            "pm07_passed": self.pm07_passed,
+            "v1_metrics": self.v1_metrics,
+            "v2_idr_clinvar_metrics": self.v2_idr_clinvar_metrics,
+            "v2_mavedb_dms_metrics": self.v2_mavedb_dms_metrics,
+            "pm08_idr_calibration": self.pm08_idr_calibration,
+            "indels_dev_metrics": self.indels_dev_metrics,
+            "giant_clinvar_metrics": self.giant_clinvar_metrics,
+            "checks": self.checks,
+            "stage_passed": self.stage_passed,
+        }
+
+
+@dataclass(frozen=True)
 class DisjointDevDataset:
     dev_dir: Path
     pvvshd01_dir: Path
@@ -235,6 +298,9 @@ class DisjointDevDataset:
     s669_mutations: tuple[S669Mutation, ...]
     clinvar_mutations: tuple[ClinVarMutation, ...]
     pvvshd_dir: Path | None = None
+    is_v2: bool = False
+    clinvar_v2_mutations: tuple[ClinVarV2Mutation, ...] = ()
+    mavedb_mutations: tuple[MaveDbMutation, ...] = ()
 
     def __post_init__(self) -> None:
         if self.pvvshd_dir is None:
@@ -245,13 +311,15 @@ def load_disjoint_dev_dataset(
     dev_dir: str | Path,
     pvvshd_subdir: str | None = None,
 ) -> DisjointDevDataset:
-    """Loads `manifest.json`, `dev_proteins.csv`, `s669_disjoint.csv`, and `clinvar_disjoint_50.csv`.
+    """Loads v1 (`manifest.json`, `dev_proteins.csv`, `s669_disjoint.csv`, `clinvar_disjoint_50.csv`)
+    and optional v2 (`manifest_v2.json`, `clinvar_v2_idr.csv`, `mavedb_dms_v2.csv`) dev panels.
 
     Resolves `pvvshd_subdir` (`pvvshd01` when `None`, or explicit e.g. `pvvshd02`) BEFORE validating
     `(shard_dir / "manifest.json").is_file()`, so `pvvshd02`-only workspaces succeed without `pvvshd01/`.
     """
     root = Path(dev_dir)
-    manifest_path = root / "manifest.json"
+    manifest_v2_path = root / "manifest_v2.json"
+    manifest_path = manifest_v2_path if manifest_v2_path.is_file() else (root / "manifest.json")
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing dev set manifest: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -310,6 +378,50 @@ def load_disjoint_dev_dataset(
                 )
             )
 
+    clin_v2_muts: list[ClinVarV2Mutation] = []
+    clin_v2_csv = root / "clinvar_v2_idr.csv"
+    if clin_v2_csv.is_file():
+        with clin_v2_csv.open(newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                clin_v2_muts.append(
+                    ClinVarV2Mutation(
+                        accession=row["accession"].strip(),
+                        gene=row["gene"].strip(),
+                        wt_aa=row["wt_aa"].strip().upper(),
+                        pos_1based=int(row["pos_1based"]),
+                        mut_aa=row["mut_aa"].strip().upper(),
+                        label=int(row["label"]),
+                        star_tier=int(row.get("star_tier", 1)),
+                        in_v1_clinvar_50=bool(int(row.get("in_v1_clinvar_50", 0))),
+                        is_multi_domain_idr=bool(int(row.get("is_multi_domain_idr", 0))),
+                    )
+                )
+
+    mavedb_muts: list[MaveDbMutation] = []
+    mavedb_csv = root / "mavedb_dms_v2.csv"
+    if mavedb_csv.is_file():
+        with mavedb_csv.open(newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                mavedb_muts.append(
+                    MaveDbMutation(
+                        accession=row["accession"].strip(),
+                        urn=row["urn"].strip(),
+                        target_name=row["target_name"].strip(),
+                        license_spdx=row["license_spdx"].strip(),
+                        wt_aa=row["wt_aa"].strip().upper(),
+                        pos_1based=int(row["pos_1based"]),
+                        mut_aa=row["mut_aa"].strip().upper(),
+                        fitness_score=float(row["fitness_score"]),
+                        orientation_sign=int(row.get("orientation_sign", 1)),
+                    )
+                )
+
+    is_v2 = (
+        manifest.get("schema_version") == "VEP_DISJOINT_DEV_MANIFEST_V2"
+        or bool(clin_v2_muts)
+        or bool(mavedb_muts)
+    )
+
     return DisjointDevDataset(
         dev_dir=root,
         pvvshd01_dir=pvvshd_dir,
@@ -318,6 +430,9 @@ def load_disjoint_dev_dataset(
         proteins=proteins,
         s669_mutations=tuple(s669_muts),
         clinvar_mutations=tuple(clin_muts),
+        is_v2=is_v2,
+        clinvar_v2_mutations=tuple(clin_v2_muts),
+        mavedb_mutations=tuple(mavedb_muts),
     )
 
 
@@ -465,6 +580,239 @@ def _score_samples_pytorch_model(
     return out
 
 
+def _score_evo_v2_samples_with_rms_and_pm07(
+    model: Any,
+    device: Any,
+    samples: list[Any],
+    *,
+    amp_mode: str = "none",
+    max_tokens: int = 8_192,
+    fusion_mode: str = "per_residue_convex",
+) -> tuple[
+    dict[str, tuple[np.ndarray, np.ndarray]],
+    dict[str, float],
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+    dict[str, Any],
+]:
+    """Single-pass `EvoTowerV2` evaluator returning:
+      - `score_map`: `{acc: (delta_e[L, 20], aa_u8[L])}`
+      - `sigma_map`: `{acc: sigma_evo}` (exact `V2FusionMode` site-weighted RMS)
+      - `de_h_gnn_map`: `{acc: delta_e_h_gnn[L, 20]}` (for exact variant-level `PM-07` `r_h_gnn_vs_skips`)
+      - `de_h_skip_map`: `{acc: delta_e_h_skip[L, 20]}`
+      - `site_pm07`: site-level `h_gnn_rms`, `h_skip_rms`, `h_i_rms`, `j_rms`, `cond_total_rms`,
+        `j_rms_share`, `j_rms_over_total`, `j_var_share`, `r_h_gnn_vs_skips_all_sites`.
+    """
+    import torch
+
+    from .model import potts_conditional_logits, score_single_mutant_delta_e
+    from .model_v2 import V2FusionMode, collate_evo_v2_batch, compute_tower_rms_scale
+
+    mode = V2FusionMode(str(fusion_mode))
+    use_conf_rms = mode is V2FusionMode.C3D_GATED_ADDITIVE
+
+    ordered = sorted(samples, key=lambda s: s.seq_len)
+    batches: list[list[Any]] = []
+    cur: list[Any] = []
+    for s in ordered:
+        new_max = max((x.seq_len for x in cur), default=0)
+        new_max = max(new_max, s.seq_len)
+        if cur and (len(cur) + 1) * new_max > max_tokens:
+            batches.append(cur)
+            cur = [s]
+        else:
+            cur.append(s)
+    if cur:
+        batches.append(cur)
+
+    use_bf16 = amp_mode == "bf16" and device.type == "cuda"
+    score_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    sigma_map: dict[str, float] = {}
+    de_h_gnn_map: dict[str, np.ndarray] = {}
+    de_h_skip_map: dict[str, np.ndarray] = {}
+
+    sum_sq_h_gnn = 0.0
+    sum_sq_h_skip = 0.0
+    sum_sq_h_i = 0.0
+    sum_sq_j = 0.0
+    sum_sq_total = 0.0
+    sum_prod_gnn_skip = 0.0
+    total_aa_entries = 0
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for b_samples in batches:
+                batch_cpu = collate_evo_v2_batch(b_samples)
+                batch = {
+                    k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                    for k, v in batch_cpu.items()
+                }
+                with torch.amp.autocast(
+                    device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16
+                ):
+                    outputs = model(batch, return_aux=False)
+
+                h_i = outputs.h_i.to(torch.float32)
+                j_ij = outputs.J_ij.to(torch.float32)
+                h_gnn = (
+                    outputs.h_gnn.to(torch.float32)
+                    if outputs.h_gnn is not None
+                    else h_i
+                )
+                h_skip = (
+                    outputs.h_skip.to(torch.float32)
+                    if outputs.h_skip is not None
+                    else torch.zeros_like(h_i)
+                )
+                nbr_idx = batch["nbr_idx"].to(torch.long)
+                edge_mask = batch["edge_mask"].to(torch.bool)
+                aa_u8 = batch["aa_u8"].to(torch.long)
+                res_mask = batch["res_mask"].to(torch.bool)
+
+                de_batch = score_single_mutant_delta_e(
+                    h_i, j_ij, nbr_idx, edge_mask, aa_u8
+                ).cpu().numpy()
+                site_w = (
+                    (batch["node_feat"][..., 71] > 0.5).to(torch.float32)
+                    if use_conf_rms
+                    else None
+                )
+                sigmas = compute_tower_rms_scale(
+                    h_i,
+                    j_ij,
+                    nbr_idx,
+                    edge_mask,
+                    aa_u8,
+                    res_mask,
+                    site_weights=site_w,
+                ).cpu().tolist()
+
+                # Exact PM-07 conditional logit decomposition in fp32
+                cond_total = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
+                z_total = cond_total - cond_total.mean(dim=-1, keepdim=True)
+                cond_j = cond_total - h_i
+                z_j = cond_j - cond_j.mean(dim=-1, keepdim=True)
+                z_gnn = h_gnn - h_gnn.mean(dim=-1, keepdim=True)
+                z_skip = h_skip - h_skip.mean(dim=-1, keepdim=True)
+                z_hi = h_i - h_i.mean(dim=-1, keepdim=True)
+
+                rm_f = res_mask.unsqueeze(-1).to(torch.float32)
+                sum_sq_h_gnn += float(((z_gnn * z_gnn) * rm_f).sum().item())
+                sum_sq_h_skip += float(((z_skip * z_skip) * rm_f).sum().item())
+                sum_sq_h_i += float(((z_hi * z_hi) * rm_f).sum().item())
+                sum_sq_j += float(((z_j * z_j) * rm_f).sum().item())
+                sum_sq_total += float(((z_total * z_total) * rm_f).sum().item())
+                sum_prod_gnn_skip += float(((z_gnn * z_skip) * rm_f).sum().item())
+                total_aa_entries += int(res_mask.sum().item()) * NUM_AA_CHANNELS
+
+                # Single-mutant delta-E for h_gnn and h_skip separately
+                wt_safe = aa_u8.clamp(0, NUM_AA_CHANNELS - 1).unsqueeze(-1)
+                wt_gnn = h_gnn.gather(dim=-1, index=wt_safe)
+                wt_skip = h_skip.gather(dim=-1, index=wt_safe)
+                de_gnn_b = (h_gnn - wt_gnn).cpu().numpy()
+                de_skip_b = (h_skip - wt_skip).cpu().numpy()
+
+                for bi, s in enumerate(b_samples):
+                    score_map[s.accession] = (de_batch[bi, : s.seq_len].copy(), s.aa_u8.copy())
+                    sigma_map[s.accession] = float(sigmas[bi])
+                    de_h_gnn_map[s.accession] = de_gnn_b[bi, : s.seq_len].copy()
+                    de_h_skip_map[s.accession] = de_skip_b[bi, : s.seq_len].copy()
+    finally:
+        if was_training:
+            model.train()
+
+    denom_n = float(max(total_aa_entries, 1))
+    h_gnn_rms = math.sqrt(sum_sq_h_gnn / denom_n)
+    h_skip_rms = math.sqrt(sum_sq_h_skip / denom_n)
+    h_i_rms = math.sqrt(sum_sq_h_i / denom_n)
+    j_rms = math.sqrt(sum_sq_j / denom_n)
+    cond_total_rms = math.sqrt(sum_sq_total / denom_n)
+
+    j_rms_share = (j_rms / (h_i_rms + j_rms)) if (h_i_rms + j_rms) > 1e-12 else 0.0
+    j_rms_over_total = (j_rms / cond_total_rms) if cond_total_rms > 1e-12 else 0.0
+    j_var_share = (
+        (j_rms * j_rms) / (h_i_rms * h_i_rms + j_rms * j_rms)
+        if (h_i_rms * h_i_rms + j_rms * j_rms) > 1e-12
+        else 0.0
+    )
+    if sum_sq_h_gnn > 1e-12 and sum_sq_h_skip > 1e-12:
+        r_all_sites: float | None = float(
+            np.clip(sum_prod_gnn_skip / math.sqrt(sum_sq_h_gnn * sum_sq_h_skip), -1.0, 1.0)
+        )
+    else:
+        r_all_sites = None
+
+    site_pm07: dict[str, Any] = {
+        "num_sites_evaluated": int(total_aa_entries // NUM_AA_CHANNELS),
+        "h_gnn_rms": round(h_gnn_rms, 6),
+        "h_skip_rms": round(h_skip_rms, 6),
+        "h_i_rms": round(h_i_rms, 6),
+        "j_rms": round(j_rms, 6),
+        "cond_total_rms": round(cond_total_rms, 6),
+        "j_rms_share": round(j_rms_share, 6),
+        "j_rms_over_total": round(j_rms_over_total, 6),
+        "j_var_share": round(j_var_share, 6),
+        "r_h_gnn_vs_skips_all_sites": round(r_all_sites, 6) if r_all_sites is not None else None,
+    }
+    return score_map, sigma_map, de_h_gnn_map, de_h_skip_map, site_pm07
+
+
+def compute_pm07_diagnostics(
+    ds: DisjointDevDataset,
+    allowed_accs: set[str],
+    de_h_gnn_map: dict[str, np.ndarray],
+    de_h_skip_map: dict[str, np.ndarray],
+    site_pm07: dict[str, Any],
+) -> dict[str, Any]:
+    """Computes variant-level `r_h_gnn_vs_skips` across evaluated dev variants and merges `PM-07` gate."""
+    gnn_vals: list[float] = []
+    skip_vals: list[float] = []
+    seen_muts: set[tuple[str, int, str]] = set()
+
+    def _collect(acc: str, pos_1based: int, mut_aa: str) -> None:
+        if acc not in allowed_accs or acc not in de_h_gnn_map or acc not in de_h_skip_map:
+            return
+        pos0 = pos_1based - 1
+        mi = AA_TO_IDX.get(mut_aa, -1)
+        if mi < 0 or not (0 <= pos0 < de_h_gnn_map[acc].shape[0]):
+            return
+        mkey = (acc, pos0, mut_aa)
+        if mkey in seen_muts:
+            return
+        seen_muts.add(mkey)
+        gnn_vals.append(float(de_h_gnn_map[acc][pos0, mi]))
+        skip_vals.append(float(de_h_skip_map[acc][pos0, mi]))
+
+    for m in ds.s669_mutations:
+        _collect(m.accession, m.pos_1based, m.mut_aa)
+    for m in ds.clinvar_mutations:
+        _collect(m.accession, m.pos_1based, m.mut_aa)
+    for m in ds.clinvar_v2_mutations:
+        _collect(m.accession, m.pos_1based, m.mut_aa)
+    for m in ds.mavedb_mutations:
+        _collect(m.accession, m.pos_1based, m.mut_aa)
+
+    r_var = compute_pearson_numpy(
+        np.asarray(gnn_vals, dtype=np.float64),
+        np.asarray(skip_vals, dtype=np.float64),
+    )
+    j_share = float(site_pm07["j_rms_share"])
+    r_ok = (r_var is not None) and (r_var >= PM07_MIN_R_H_GNN_VS_SKIPS)
+    j_ok = math.isfinite(j_share) and (j_share <= PM07_MAX_J_RMS_SHARE)
+    return {
+        **site_pm07,
+        "num_variants_evaluated": len(gnn_vals),
+        "r_h_gnn_vs_skips": round(r_var, 6) if r_var is not None else None,
+        "min_r_h_gnn_vs_skips_threshold": PM07_MIN_R_H_GNN_VS_SKIPS,
+        "max_j_rms_share_threshold": PM07_MAX_J_RMS_SHARE,
+        "r_h_gnn_vs_skips_passed": bool(r_ok),
+        "j_rms_share_passed": bool(j_ok),
+        "pm07_passed": bool(r_ok and j_ok),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Axis Scoring & Cohort Slicing
 # ---------------------------------------------------------------------------
@@ -597,6 +945,184 @@ def _evaluate_clinvar_slice(
         "auprc_pooled": compute_auprc_numpy(s_arr, y_arr),
         "spearman_per_gene_mean": float(np.mean(per_gene_rho)) if per_gene_rho else None,
         "spearman_pooled": compute_spearman_numpy(s_arr, y_arr),
+    }
+
+
+def _evaluate_mavedb_slice(
+    mutations: list[MaveDbMutation],
+    score_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    allowed_accs: set[str],
+) -> dict[str, Any]:
+    """Evaluates MaveDB DMS assays (`+delta_e` vs oriented `fitness_score`, higher = fitter)."""
+    by_assay: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    meta_by_assay: dict[str, tuple[str, str, str, int]] = {}
+    pooled_pred: list[float] = []
+    pooled_fit: list[float] = []
+    wt_mismatches = 0
+
+    for m in mutations:
+        if m.accession not in allowed_accs or m.accession not in score_map:
+            continue
+        de_mat, aa_u8 = score_map[m.accession]
+        pos0 = m.pos_1based - 1
+        wt_idx = AA_TO_IDX.get(m.wt_aa, -1)
+        mut_idx = AA_TO_IDX.get(m.mut_aa, -1)
+        if not (0 <= pos0 < de_mat.shape[0]) or wt_idx < 0 or mut_idx < 0:
+            wt_mismatches += 1
+            continue
+        if int(aa_u8[pos0]) != wt_idx:
+            wt_mismatches += 1
+            continue
+        pred = float(de_mat[pos0, mut_idx])
+        by_assay[m.accession].append((pred, m.fitness_score))
+        meta_by_assay[m.accession] = (m.urn, m.target_name, m.license_spdx, m.orientation_sign)
+        pooled_pred.append(pred)
+        pooled_fit.append(m.fitness_score)
+
+    if wt_mismatches > 0:
+        raise ValueError(f"MaveDB WT residue mismatch count={wt_mismatches} (must be 0)")
+
+    p_arr = np.asarray(pooled_pred, dtype=np.float64)
+    y_arr = np.asarray(pooled_fit, dtype=np.float64)
+
+    per_assay_rho: list[float] = []
+    per_assay_r: list[float] = []
+    per_assay_detail: list[dict[str, Any]] = []
+    for acc in sorted(by_assay.keys()):
+        pairs = by_assay[acc]
+        px = np.asarray([u[0] for u in pairs], dtype=np.float64)
+        py = np.asarray([u[1] for u in pairs], dtype=np.float64)
+        rho = compute_spearman_numpy(px, py)
+        rr = compute_pearson_numpy(px, py)
+        if rho is not None:
+            per_assay_rho.append(rho)
+        if rr is not None:
+            per_assay_r.append(rr)
+        urn, tname, lic, sign = meta_by_assay[acc]
+        per_assay_detail.append(
+            {
+                "accession": acc,
+                "urn": urn,
+                "target_name": tname,
+                "license_spdx": lic,
+                "orientation_sign": sign,
+                "num_variants": len(pairs),
+                "spearman": round(rho, 6) if rho is not None else None,
+                "pearson": round(rr, 6) if rr is not None else None,
+            }
+        )
+
+    return {
+        "num_assays": len(by_assay),
+        "num_assays_evaluable": len(per_assay_rho),
+        "num_variants": int(p_arr.size),
+        "spearman_per_assay_mean": float(np.mean(per_assay_rho)) if per_assay_rho else None,
+        "spearman_pooled": compute_spearman_numpy(p_arr, y_arr),
+        "pearson_per_assay_mean": float(np.mean(per_assay_r)) if per_assay_r else None,
+        "pearson_pooled": compute_pearson_numpy(p_arr, y_arr),
+        "per_assay": per_assay_detail,
+    }
+
+
+def _evaluate_pm08_idr_calibration(
+    mutations: list[ClinVarMutation] | list[ClinVarV2Mutation],
+    score_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    c3d_by_acc: dict[str, np.ndarray],
+    idr_accs: set[str],
+    *,
+    low_plddt_threshold: float = PM08_LOW_PLDDT_C3D_THRESHOLD,
+) -> dict[str, Any]:
+    """Computes mechanistic `PM-08` IDR-vs-domain `ΔE` calibration on multi-domain IDR ClinVar genes.
+
+    Measures mean/std `ΔE` across `(benign/pathogenic) x (low_plddt/high_c3d)` strata, the cross-region
+    gap `mean(ΔE | benign, low_plddt) - mean(ΔE | pathogenic, high_c3d)`, cross-region AUROC
+    separating pathogenic high-c3d from benign low-pLDDT using `-ΔE`, and per-gene/pooled AUROC
+    on the `multi_domain_idr` stratum.
+    """
+    buckets: dict[str, list[float]] = {
+        "benign_low_plddt": [],
+        "pathogenic_low_plddt": [],
+        "benign_high_c3d": [],
+        "pathogenic_high_c3d": [],
+    }
+    by_gene: dict[str, list[tuple[float, int]]] = defaultdict(list)
+    pooled_path_score: list[float] = []
+    pooled_label: list[int] = []
+
+    for m in mutations:
+        if m.accession not in idr_accs or m.accession not in score_map or m.accession not in c3d_by_acc:
+            continue
+        de_mat, aa_u8 = score_map[m.accession]
+        c3d_arr = c3d_by_acc[m.accession]
+        pos0 = m.pos_1based - 1
+        wt_idx = AA_TO_IDX.get(m.wt_aa, -1)
+        mut_idx = AA_TO_IDX.get(m.mut_aa, -1)
+        if not (0 <= pos0 < de_mat.shape[0]) or wt_idx < 0 or mut_idx < 0:
+            continue
+        if int(aa_u8[pos0]) != wt_idx:
+            continue
+        de_val = float(de_mat[pos0, mut_idx])
+        c3d_val = float(c3d_arr[pos0])
+        is_low = c3d_val < low_plddt_threshold
+        if m.label == 0:
+            buckets["benign_low_plddt" if is_low else "benign_high_c3d"].append(de_val)
+        else:
+            buckets["pathogenic_low_plddt" if is_low else "pathogenic_high_c3d"].append(de_val)
+        by_gene[m.accession].append((-de_val, m.label))
+        pooled_path_score.append(-de_val)
+        pooled_label.append(m.label)
+
+    def _bucket_stats(vals: list[float]) -> dict[str, Any]:
+        if not vals:
+            return {"count": 0, "mean_delta_e": None, "std_delta_e": None}
+        arr = np.asarray(vals, dtype=np.float64)
+        return {
+            "count": int(arr.size),
+            "mean_delta_e": round(float(arr.mean()), 6),
+            "std_delta_e": round(float(arr.std()), 6),
+        }
+
+    b_stats = {k: _bucket_stats(v) for k, v in buckets.items()}
+    m_ben_low = b_stats["benign_low_plddt"]["mean_delta_e"]
+    m_pat_hi = b_stats["pathogenic_high_c3d"]["mean_delta_e"]
+    gap = (
+        round(float(m_ben_low - m_pat_hi), 6)
+        if (m_ben_low is not None and m_pat_hi is not None)
+        else None
+    )
+
+    cross_scores = np.asarray(
+        [-x for x in buckets["benign_low_plddt"]] + [-x for x in buckets["pathogenic_high_c3d"]],
+        dtype=np.float64,
+    )
+    cross_labels = np.asarray(
+        [0] * len(buckets["benign_low_plddt"]) + [1] * len(buckets["pathogenic_high_c3d"]),
+        dtype=np.int64,
+    )
+    auroc_cross = compute_auroc_numpy(cross_scores, cross_labels)
+
+    per_gene_auroc: list[float] = []
+    for pairs in by_gene.values():
+        auc = compute_auroc_numpy(
+            np.asarray([u[0] for u in pairs], dtype=np.float64),
+            np.asarray([u[1] for u in pairs], dtype=np.int64),
+        )
+        if auc is not None:
+            per_gene_auroc.append(auc)
+
+    return {
+        "low_plddt_c3d_threshold": float(low_plddt_threshold),
+        "num_idr_genes": len(by_gene),
+        "num_idr_genes_evaluable_auroc": len(per_gene_auroc),
+        "num_variants": len(pooled_label),
+        "auroc_per_gene_mean": float(np.mean(per_gene_auroc)) if per_gene_auroc else None,
+        "auroc_pooled": compute_auroc_numpy(
+            np.asarray(pooled_path_score, dtype=np.float64),
+            np.asarray(pooled_label, dtype=np.int64),
+        ),
+        "benign_low_minus_path_high_delta_e": gap,
+        "auroc_benign_low_vs_path_high": round(auroc_cross, 6) if auroc_cross is not None else None,
+        "strata": b_stats,
     }
 
 
@@ -852,6 +1378,142 @@ def compute_v12_gate(
     }
 
 
+def compute_dev_v2_stage1_gate(
+    regime_results: dict[str, Any],
+    *,
+    pm07_diagnostics: dict[str, Any] | None = None,
+    baseline_v12_report: dict[str, Any] | None = None,
+    baseline_v20_report: dict[str, Any] | None = None,
+    indels_dev_metrics: dict[str, Any] | None = None,
+    giant_clinvar_metrics: dict[str, Any] | None = None,
+) -> DevV2GateVerdict:
+    """Computes typed `DevV2GateVerdict` for `vep_disjoint_dev_v2` Stage 1 / Stage 2 promotion."""
+    checks: dict[str, dict[str, Any]] = {}
+
+    r_gnn_skip: float | None = None
+    j_share: float | None = None
+    pm07_passed: bool | None = None
+    if pm07_diagnostics is not None:
+        r_raw = pm07_diagnostics.get("r_h_gnn_vs_skips")
+        j_raw = pm07_diagnostics.get("j_rms_share")
+        r_gnn_skip = float(r_raw) if isinstance(r_raw, (int, float)) and math.isfinite(float(r_raw)) else None
+        j_share = float(j_raw) if isinstance(j_raw, (int, float)) and math.isfinite(float(j_raw)) else None
+        r_ok = (r_gnn_skip is not None) and (r_gnn_skip >= PM07_MIN_R_H_GNN_VS_SKIPS)
+        j_ok = (j_share is not None) and (j_share <= PM07_MAX_J_RMS_SHARE)
+        checks["pm07_r_h_gnn_vs_skips"] = {
+            "status": "pass" if r_ok else "fail",
+            "value": r_gnn_skip,
+            "threshold_min": PM07_MIN_R_H_GNN_VS_SKIPS,
+        }
+        checks["pm07_j_rms_share"] = {
+            "status": "pass" if j_ok else "fail",
+            "value": j_share,
+            "threshold_max": PM07_MAX_J_RMS_SHARE,
+        }
+        pm07_passed = bool(r_ok and j_ok)
+    else:
+        checks["pm07_r_h_gnn_vs_skips"] = {"status": "not_applicable"}
+        checks["pm07_j_rms_share"] = {"status": "not_applicable"}
+
+    has_msa = "msa_only" in regime_results
+    has_dual = "3d_plus_msa" in regime_results
+
+    if baseline_v12_report is not None and has_msa:
+        base_v12_regimes = _walk_nested(baseline_v12_report, "regimes")
+        checks["stage1_msa_only_beats_v12_clinvar_50"] = _check_slice_strict_gt(
+            regime_results,
+            base_v12_regimes,
+            regime_a="msa_only",
+            regime_b="msa_only",
+            axis="clinvar_disjoint_50",
+            slice_name="all",
+            metric_key="auroc_per_gene_mean",
+            count_keys=("num_genes", "num_variants"),
+        )
+        checks["stage1_msa_only_beats_v12_s669"] = _check_slice_strict_gt(
+            regime_results,
+            base_v12_regimes,
+            regime_a="msa_only",
+            regime_b="msa_only",
+            axis="s669",
+            slice_name="all",
+            metric_key="spearman_per_protein_mean",
+            count_keys=("num_proteins", "num_mutations"),
+        )
+    else:
+        checks["stage1_msa_only_beats_v12_clinvar_50"] = {
+            "status": "not_provided" if baseline_v12_report is None else "skipped_single_tower"
+        }
+        checks["stage1_msa_only_beats_v12_s669"] = {
+            "status": "not_provided" if baseline_v12_report is None else "skipped_single_tower"
+        }
+
+    if baseline_v20_report is not None and has_dual:
+        base_v20_regimes = _walk_nested(baseline_v20_report, "regimes")
+        checks["stage1_fused_beats_v20_idr_clinvar"] = _check_slice_strict_gt(
+            regime_results,
+            base_v20_regimes,
+            regime_a="3d_plus_msa",
+            regime_b="3d_plus_msa",
+            axis="clinvar_v2_idr",
+            slice_name="multi_domain_idr",
+            metric_key="auroc_per_gene_mean",
+            count_keys=("num_genes", "num_variants"),
+        )
+    else:
+        checks["stage1_fused_beats_v20_idr_clinvar"] = {
+            "status": "not_provided" if baseline_v20_report is None else "skipped_single_tower"
+        }
+
+    primary_regime = "3d_plus_msa" if has_dual else ("msa_only" if has_msa else "3d_only")
+    prim = regime_results.get(primary_regime, {})
+
+    v1_summary = {
+        "primary_regime": primary_regime,
+        "s669_all_spearman_mean": _extract_finite_metric(prim, "s669", "all", "spearman_per_protein_mean"),
+        "s669_all_spearman_pooled": _extract_finite_metric(prim, "s669", "all", "spearman_pooled"),
+        "clinvar_50_all_auroc_gene": _extract_finite_metric(prim, "clinvar_disjoint_50", "all", "auroc_per_gene_mean"),
+        "clinvar_50_all_auroc_pooled": _extract_finite_metric(prim, "clinvar_disjoint_50", "all", "auroc_pooled"),
+    }
+    v2_idr_summary = {
+        "primary_regime": primary_regime,
+        "all_auroc_gene": _extract_finite_metric(prim, "clinvar_v2_idr", "all", "auroc_per_gene_mean"),
+        "all_auroc_pooled": _extract_finite_metric(prim, "clinvar_v2_idr", "all", "auroc_pooled"),
+        "net_new_auroc_gene": _extract_finite_metric(prim, "clinvar_v2_idr", "net_new", "auroc_per_gene_mean"),
+        "multi_domain_idr_auroc_gene": _extract_finite_metric(prim, "clinvar_v2_idr", "multi_domain_idr", "auroc_per_gene_mean"),
+        "multi_domain_idr_auroc_pooled": _extract_finite_metric(prim, "clinvar_v2_idr", "multi_domain_idr", "auroc_pooled"),
+    }
+    v2_mavedb_summary = {
+        "primary_regime": primary_regime,
+        "num_assays": _extract_positive_count(prim, "mavedb_dms_v2", "all", "num_assays"),
+        "num_variants": _extract_positive_count(prim, "mavedb_dms_v2", "all", "num_variants"),
+        "spearman_per_assay_mean": _extract_finite_metric(prim, "mavedb_dms_v2", "all", "spearman_per_assay_mean"),
+        "spearman_pooled": _extract_finite_metric(prim, "mavedb_dms_v2", "all", "spearman_pooled"),
+    }
+    pm08_cal = prim.get("pm08_idr_calibration", {}) if isinstance(prim, dict) else {}
+
+    required_statuses = [
+        ck["status"]
+        for ck in checks.values()
+        if ck["status"] not in ("not_provided", "not_applicable", "skipped_single_tower")
+    ]
+    stage_passed = bool(required_statuses) and all(st == "pass" for st in required_statuses)
+
+    return DevV2GateVerdict(
+        r_h_gnn_vs_skips=r_gnn_skip,
+        j_rms_share=j_share,
+        pm07_passed=pm07_passed,
+        v1_metrics=v1_summary,
+        v2_idr_clinvar_metrics=v2_idr_summary,
+        v2_mavedb_dms_metrics=v2_mavedb_summary,
+        pm08_idr_calibration=pm08_cal,
+        indels_dev_metrics=indels_dev_metrics,
+        giant_clinvar_metrics=giant_clinvar_metrics,
+        checks=checks,
+        stage_passed=stage_passed,
+    )
+
+
 def evaluate_disjoint_dev(
     *,
     dev_dir: str | Path,
@@ -867,13 +1529,16 @@ def evaluate_disjoint_dev(
     max_tokens: int = 8_192,
     out_preds_csv: str | Path | None = None,
     baseline_json: str | Path | None = None,
+    baseline_v20_json: str | Path | None = None,
     eval_json: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Runs disjoint-dev evaluation across S669 and Disjoint ClinVar 50 on the identical bimodal cohort.
+    """Runs disjoint-dev evaluation across v1 (S669 + Disjoint ClinVar 50) and optional v2
+    (`clinvar_v2_idr` + `mavedb_dms_v2` + mechanistic `PM-07/08` diagnostics) on the bimodal cohort.
 
     Supports `.pvvep` binaries (zero PyTorch), `v1` / `dual_tower_v2` `.pt` checkpoints, single-tower
     `pvvep02_struct3d` / `pvvep02_evo` checkpoints (zero score fabrication), and paired
-    `pvvep02_struct3d` + `--evo-checkpoint pvvep02_evo` WT-free RMS-normalized late fusion.
+    `pvvep02_struct3d` + `--evo-checkpoint pvvep02_evo` WT-free RMS-normalized late fusion
+    (`global`, `per_residue_convex`, and `c3d_gated_additive`).
     """
     if (pvvep_path is None) == (checkpoint_path is None):
         raise ValueError("Provide exactly one of `pvvep_path` or `checkpoint_path`")
@@ -881,8 +1546,8 @@ def evaluate_disjoint_dev(
         raise ValueError(f"pvvshd_subdir must be one of ('auto', 'pvvshd01', 'pvvshd02'), got {pvvshd_subdir!r}")
     if not math.isfinite(fusion_weight) or fusion_weight < 0.0:
         raise ValueError(f"fusion_weight must be finite >= 0.0, got {fusion_weight!r}")
-    if fusion_mode not in ("global", "per_residue_convex"):
-        raise ValueError(f"fusion_mode must be 'global' or 'per_residue_convex', got {fusion_mode!r}")
+    if fusion_mode not in VALID_FUSION_MODES:
+        raise ValueError(f"fusion_mode must be one of {VALID_FUSION_MODES}, got {fusion_mode!r}")
     if evo_checkpoint_path is not None and pvvep_path is not None:
         raise ValueError("--evo-checkpoint cannot be combined with --pvvep")
 
@@ -896,6 +1561,7 @@ def evaluate_disjoint_dev(
     mmap_model: MmapPvvepModel | None = None
     graph_cfg: DualGraphConfig | None = None
 
+    dev_root_path = Path(dev_dir)
     if pvvep_path is not None:
         mmap_model = MmapPvvepModel(pvvep_path)
         hdr = mmap_model.header
@@ -913,7 +1579,14 @@ def evaluate_disjoint_dev(
             "k_neighbors": hdr.k_neighbors,
             "payload_sha256_hex": hdr.payload_sha256.hex(),
         }
-        resolved_subdir = "pvvshd01" if pvvshd_subdir == "auto" else pvvshd_subdir
+        if pvvshd_subdir == "auto":
+            resolved_subdir = (
+                "pvvshd01"
+                if (dev_root_path / "pvvshd01" / "manifest.json").is_file()
+                else ("pvvshd02" if (dev_root_path / "pvvshd02" / "manifest.json").is_file() else "pvvshd01")
+            )
+        else:
+            resolved_subdir = pvvshd_subdir
     else:
         assert checkpoint_path is not None
         torch_model, torch_device, model_meta = _load_pytorch_checkpoint_model(
@@ -945,7 +1618,14 @@ def evaluate_disjoint_dev(
             model_meta["evo_model"] = evo_meta
 
         if pvvshd_subdir == "auto":
-            resolved_subdir = "pvvshd02" if arch in ("pvvep02_struct3d", "pvvep02_evo") else "pvvshd01"
+            if arch in ("pvvep02_struct3d", "pvvep02_evo"):
+                resolved_subdir = "pvvshd02"
+            elif (dev_root_path / "pvvshd01" / "manifest.json").is_file():
+                resolved_subdir = "pvvshd01"
+            elif (dev_root_path / "pvvshd02" / "manifest.json").is_file():
+                resolved_subdir = "pvvshd02"
+            else:
+                resolved_subdir = "pvvshd01"
         else:
             resolved_subdir = pvvshd_subdir
 
@@ -992,15 +1672,15 @@ def evaluate_disjoint_dev(
     v2_build_3d: Any = None
     v2_build_evo: Any = None
     v2_score_3d: Any = None
-    v2_score_evo: Any = None
     v2_fuse_fn: Any = None
     v2_local_weights_fn: Any = None
+    v2_c3d_additive_weights_fn: Any = None
     if is_v2:
         from .model_v2 import (
             build_evo_v2_sample_numpy as v2_build_evo,
             build_struct3d_v2_sample_numpy as v2_build_3d,
+            compute_v2_c3d_gated_additive_fusion_weights as v2_c3d_additive_weights_fn,
             compute_v2_per_residue_fusion_weights as v2_local_weights_fn,
-            score_evo_v2_samples_with_rms as v2_score_evo,
             score_independent_v2_late_fusion as v2_fuse_fn,
             score_struct3d_v2_samples_with_rms as v2_score_3d,
         )
@@ -1008,6 +1688,8 @@ def evaluate_disjoint_dev(
     bimodal_accs: set[str] = set()
     high_neff_accs: set[str] = set()
     neff_by_acc: dict[str, float] = {}
+    c3d_by_acc: dict[str, np.ndarray] = {}
+    idr_accs: set[str] = set()
     local_fusion_weights_by_acc: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     samples_by_regime: dict[str, list[Any]] = {r: [] for r in evaluated_regimes}
     v2_samples_3d: list[Any] = []
@@ -1015,6 +1697,8 @@ def evaluate_disjoint_dev(
     drop_cfg = ModalityDropoutConfig()
 
     shard_dir_active = ds.pvvshd_dir if ds.pvvshd_dir is not None else ds.pvvshd01_dir
+    pm07_diagnostics: dict[str, Any] | None = None
+
     try:
         with PvvshdCorpus(shard_dir_active) as corpus:
             if is_v2 and corpus.format_version != 2:
@@ -1035,6 +1719,29 @@ def evaluate_disjoint_dev(
                     if math.isfinite(n_eff_full) and n_eff_full >= S669_HIGH_NEFF_THRESHOLD:
                         high_neff_accs.add(acc)
 
+                    # Extract per-residue c_3d & AFDB multi-domain IDR status for PM-08 diagnostics
+                    cm = (np.asarray(view.coord_mask_u8, dtype=np.float32) > 0.5).astype(np.float32)
+                    modality = int(view.record["modality"])
+                    if modality == int(StructureModality.ALPHAFOLD) and view.coord_qual_f16 is not None:
+                        q_raw = np.nan_to_num(
+                            np.asarray(view.coord_qual_f16, dtype=np.float32),
+                            nan=0.0,
+                            posinf=100.0,
+                            neginf=0.0,
+                        )
+                        c3d = cm * np.clip(q_raw / 100.0, 0.0, 1.0)
+                        valid_q = q_raw[cm > 0.5]
+                        if valid_q.size > 0:
+                            q_clip = np.clip(valid_q, 0.0, 100.0)
+                            q_std = float(q_clip.std())
+                            frac_lo = float((q_clip < 70.0).mean())
+                            frac_hi = float((q_clip >= 70.0).mean())
+                            if q_std >= 15.0 or (frac_lo >= 0.15 and frac_hi >= 0.15):
+                                idr_accs.add(acc)
+                    else:
+                        c3d = cm
+                    c3d_by_acc[acc] = c3d
+
                     if is_v2:
                         if is_v2_paired and fusion_mode == "per_residue_convex":
                             sc_full = view.tier_scalars_f16(MsaDepthTier.FULL)
@@ -1042,8 +1749,17 @@ def evaluate_disjoint_dev(
                             local_fusion_weights_by_acc[acc] = v2_local_weights_fn(
                                 coord_mask=view.coord_mask_u8,
                                 coord_qual_f16=view.coord_qual_f16,
-                                modality=int(view.record["modality"]),
+                                modality=modality,
                                 gap_frac=gap_f,
+                                n_eff_full=neff_by_acc[acc],
+                                has_msa=True,
+                                fusion_weight=fusion_weight,
+                            )
+                        elif is_v2_paired and fusion_mode == "c3d_gated_additive":
+                            local_fusion_weights_by_acc[acc] = v2_c3d_additive_weights_fn(
+                                coord_mask=view.coord_mask_u8,
+                                coord_qual_f16=view.coord_qual_f16,
+                                modality=modality,
                                 n_eff_full=neff_by_acc[acc],
                                 has_msa=True,
                                 fusion_weight=fusion_weight,
@@ -1132,6 +1848,34 @@ def evaluate_disjoint_dev(
             },
         }
 
+        # Optional v2 ClinVar IDR & MaveDB DMS slices
+        clin_v2_accs_all = {m.accession for m in ds.clinvar_v2_mutations if m.accession in bimodal_accs}
+        clin_v2_accs_net_new = {
+            m.accession for m in ds.clinvar_v2_mutations if m.accession in bimodal_accs and not m.in_v1_clinvar_50
+        }
+        clin_v2_accs_idr = {
+            m.accession
+            for m in ds.clinvar_v2_mutations
+            if m.accession in bimodal_accs and (m.is_multi_domain_idr or m.accession in idr_accs)
+        }
+        clin_v2_accs_idr_net_new = clin_v2_accs_idr & clin_v2_accs_net_new
+        clin_v2_slices = {
+            "all": clin_v2_accs_all,
+            "net_new": clin_v2_accs_net_new,
+            "multi_domain_idr": clin_v2_accs_idr,
+            "multi_domain_idr_net_new": clin_v2_accs_idr_net_new,
+        }
+        mavedb_accs_bimodal = {m.accession for m in ds.mavedb_mutations if m.accession in bimodal_accs}
+
+        pm08_mutations: list[ClinVarMutation] | list[ClinVarV2Mutation] = (
+            list(ds.clinvar_v2_mutations) if ds.clinvar_v2_mutations else list(ds.clinvar_mutations)
+        )
+        pm08_idr_accs: set[str] = (
+            clin_v2_accs_idr
+            if ds.clinvar_v2_mutations
+            else (clin_slices["all"] & idr_accs)
+        )
+
         regime_results: dict[str, Any] = {}
         regime_score_maps: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
 
@@ -1139,7 +1883,7 @@ def evaluate_disjoint_dev(
             smap: dict[str, tuple[np.ndarray, np.ndarray]],
             elapsed: float,
         ) -> dict[str, Any]:
-            return {
+            packed: dict[str, Any] = {
                 "elapsed_secs": round(elapsed, 3),
                 "s669": {
                     sl_name: _evaluate_s669_slice(
@@ -1154,6 +1898,37 @@ def evaluate_disjoint_dev(
                     for sl_name, sl_accs in clin_slices.items()
                 },
             }
+            if ds.clinvar_v2_mutations:
+                packed["clinvar_v2_idr"] = {
+                    sl_name: _evaluate_clinvar_slice(
+                        [
+                            ClinVarMutation(
+                                accession=m.accession,
+                                gene=m.gene,
+                                wt_aa=m.wt_aa,
+                                pos_1based=m.pos_1based,
+                                mut_aa=m.mut_aa,
+                                label=m.label,
+                                star_tier=m.star_tier,
+                            )
+                            for m in ds.clinvar_v2_mutations
+                        ],
+                        smap,
+                        sl_accs,
+                    )
+                    for sl_name, sl_accs in clin_v2_slices.items()
+                }
+            if ds.mavedb_mutations:
+                packed["mavedb_dms_v2"] = {
+                    "all": _evaluate_mavedb_slice(
+                        list(ds.mavedb_mutations), smap, mavedb_accs_bimodal
+                    ),
+                }
+            if ds.is_v2 or pm08_idr_accs:
+                packed["pm08_idr_calibration"] = _evaluate_pm08_idr_calibration(
+                    pm08_mutations, smap, c3d_by_acc, pm08_idr_accs
+                )
+            return packed
 
         if is_v2:
             smap_3d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -1169,6 +1944,7 @@ def evaluate_disjoint_dev(
                     v2_samples_3d,
                     amp_mode=amp,
                     max_tokens=max_tokens,
+                    fusion_mode=fusion_mode,
                 )
                 dt_3d = time.perf_counter() - t_3d
                 regime_score_maps["3d_only"] = smap_3d
@@ -1177,12 +1953,22 @@ def evaluate_disjoint_dev(
             if is_v2_paired or is_v2_single_evo:
                 t_evo = time.perf_counter()
                 target_evo_model = evo_model if is_v2_paired else torch_model
-                smap_evo, sigma_evo_map = v2_score_evo(
+                (
+                    smap_evo,
+                    sigma_evo_map,
+                    de_h_gnn_map,
+                    de_h_skip_map,
+                    site_pm07,
+                ) = _score_evo_v2_samples_with_rms_and_pm07(
                     target_evo_model,
                     torch_device,
                     v2_samples_evo,
                     amp_mode=amp,
                     max_tokens=max_tokens,
+                    fusion_mode=fusion_mode,
+                )
+                pm07_diagnostics = compute_pm07_diagnostics(
+                    ds, bimodal_accs, de_h_gnn_map, de_h_skip_map, site_pm07
                 )
                 dt_evo = time.perf_counter() - t_evo
                 regime_score_maps["msa_only"] = smap_evo
@@ -1245,6 +2031,9 @@ def evaluate_disjoint_dev(
     baseline_report: dict[str, Any] | None = None
     if baseline_json is not None:
         baseline_report = json.loads(Path(baseline_json).read_text(encoding="utf-8"))
+    baseline_v20_report: dict[str, Any] | None = None
+    if baseline_v20_json is not None:
+        baseline_v20_report = json.loads(Path(baseline_v20_json).read_text(encoding="utf-8"))
     eval_report: dict[str, Any] | None = None
     if eval_json is not None:
         eval_report = json.loads(Path(eval_json).read_text(encoding="utf-8"))
@@ -1255,8 +2044,24 @@ def evaluate_disjoint_dev(
         evaluated_regimes=evaluated_regimes if single_tower_mode else None,
     )
 
-    return {
-        "schema_version": "VEP_DISJOINT_DEV_EVAL_V1",
+    cohort_counts: dict[str, int] = {
+        "s669_all": len(s669_slices["all"]),
+        "s669_high_neff": len(s669_slices["high_neff"]),
+        "s669_unseen_fold_only": len(s669_slices["unseen_fold_only"]),
+        "s669_unseen_strict_30pct": len(s669_slices["unseen_strict_30pct"]),
+        "clinvar_all": len(clin_slices["all"]),
+        "clinvar_unseen_fold_only": len(clin_slices["unseen_fold_only"]),
+        "clinvar_unseen_strict_30pct": len(clin_slices["unseen_strict_30pct"]),
+    }
+    if ds.is_v2:
+        cohort_counts["clinvar_v2_all"] = len(clin_v2_slices["all"])
+        cohort_counts["clinvar_v2_net_new"] = len(clin_v2_slices["net_new"])
+        cohort_counts["clinvar_v2_multi_domain_idr"] = len(clin_v2_slices["multi_domain_idr"])
+        cohort_counts["clinvar_v2_multi_domain_idr_net_new"] = len(clin_v2_slices["multi_domain_idr_net_new"])
+        cohort_counts["mavedb_dms_v2_bimodal"] = len(mavedb_accs_bimodal)
+
+    report: dict[str, Any] = {
+        "schema_version": "VEP_DISJOINT_DEV_EVAL_V2" if ds.is_v2 else "VEP_DISJOINT_DEV_EVAL_V1",
         "dev_dir": str(ds.dev_dir),
         "pvvshd_subdir": resolved_subdir,
         "model": model_meta,
@@ -1264,20 +2069,23 @@ def evaluate_disjoint_dev(
         "single_tower_mode": single_tower_mode,
         "strictly_non_proteingym": True,
         "max_id_to_proteingym_overall": ds.manifest.get("max_id_to_proteingym_overall"),
-        "bimodal_cohort_counts": {
-            "s669_all": len(s669_slices["all"]),
-            "s669_high_neff": len(s669_slices["high_neff"]),
-            "s669_unseen_fold_only": len(s669_slices["unseen_fold_only"]),
-            "s669_unseen_strict_30pct": len(s669_slices["unseen_strict_30pct"]),
-            "clinvar_all": len(clin_slices["all"]),
-            "clinvar_unseen_fold_only": len(clin_slices["unseen_fold_only"]),
-            "clinvar_unseen_strict_30pct": len(clin_slices["unseen_strict_30pct"]),
-        },
+        "bimodal_cohort_counts": cohort_counts,
         "sign_conventions": ds.manifest.get("sign_conventions", {}),
         "total_elapsed_secs": round(time.perf_counter() - t0, 3),
         "regimes": regime_results,
         "v12_gate": v12_gate,
     }
+    if pm07_diagnostics is not None:
+        report["pm07_diagnostics"] = pm07_diagnostics
+    if ds.is_v2 or pm07_diagnostics is not None:
+        verdict = compute_dev_v2_stage1_gate(
+            regime_results,
+            pm07_diagnostics=pm07_diagnostics,
+            baseline_v12_report=baseline_report,
+            baseline_v20_report=baseline_v20_report,
+        )
+        report["dev_v2_gate"] = verdict.to_dict()
+    return report
 
 
 def _write_predictions_csv(
@@ -1325,6 +2133,28 @@ def _write_predictions_csv(
             w.writerow([
                 "clinvar", m.accession, pm.gene_or_protein, f"{m.wt_aa}{m.pos_1based}{m.mut_aa}",
                 str(m.label), pm.pvvshd01_fold, int(pm.is_fold_held_out), int(pm.is_unseen_strict),
+                *_fmt_regime_vals(m.accession, pos0, mi),
+            ])
+        for m in ds.clinvar_v2_mutations:
+            if m.accession not in bimodal_accs or m.in_v1_clinvar_50:
+                continue
+            pm = ds.proteins[m.accession]
+            pos0 = m.pos_1based - 1
+            mi = AA_TO_IDX[m.mut_aa]
+            w.writerow([
+                "clinvar_v2", m.accession, pm.gene_or_protein, f"{m.wt_aa}{m.pos_1based}{m.mut_aa}",
+                str(m.label), pm.pvvshd01_fold, int(pm.is_fold_held_out), int(pm.is_unseen_strict),
+                *_fmt_regime_vals(m.accession, pos0, mi),
+            ])
+        for m in ds.mavedb_mutations:
+            if m.accession not in bimodal_accs:
+                continue
+            pm = ds.proteins[m.accession]
+            pos0 = m.pos_1based - 1
+            mi = AA_TO_IDX[m.mut_aa]
+            w.writerow([
+                "mavedb_dms_v2", m.accession, pm.gene_or_protein, f"{m.wt_aa}{m.pos_1based}{m.mut_aa}",
+                f"{m.fitness_score:.5f}", pm.pvvshd01_fold, int(pm.is_fold_held_out), int(pm.is_unseen_strict),
                 *_fmt_regime_vals(m.accession, pos0, mi),
             ])
 
@@ -1376,6 +2206,60 @@ def _print_summary_table(report: dict[str, Any]) -> None:
                 f"{_fmt(c['auprc_per_gene_mean']):>9} {_fmt(c['spearman_per_gene_mean']):>9}"
             )
 
+    if active_regimes and "clinvar_v2_idr" in report["regimes"][active_regimes[0]]:
+        print("\n--- Axis 2v2: Expanded Disjoint ClinVar Shard Tier (32<=L<=2048, Multi-Domain IDR) ---")
+        print(
+            f"{'Regime':<13} {'Slice':<24} {'Genes':>5} {'Vars':>5} "
+            f"{'AUROC(g)':>9} {'AUROC(p)':>9} {'AUPRC(g)':>9} {'Sp(g)':>9}"
+        )
+        for r_name in active_regimes:
+            for sl in ("all", "net_new", "multi_domain_idr", "multi_domain_idr_net_new"):
+                c = report["regimes"][r_name]["clinvar_v2_idr"][sl]
+                print(
+                    f"{r_name:<13} {sl:<24} {c['num_genes']:5d} {c['num_variants']:5d} "
+                    f"{_fmt(c['auroc_per_gene_mean']):>9} {_fmt(c['auroc_pooled']):>9} "
+                    f"{_fmt(c['auprc_per_gene_mean']):>9} {_fmt(c['spearman_per_gene_mean']):>9}"
+                )
+
+    if active_regimes and "mavedb_dms_v2" in report["regimes"][active_regimes[0]]:
+        print("\n--- Axis 3: Post-2023 Commercial-Permissive MaveDB DMS (+delta_e vs fitness) ---")
+        print(
+            f"{'Regime':<13} {'Assays':>6} {'Vars':>7} "
+            f"{'Sp(mean)':>9} {'Sp(pool)':>9} {'r(mean)':>9} {'r(pool)':>9}"
+        )
+        for r_name in active_regimes:
+            mv = report["regimes"][r_name]["mavedb_dms_v2"]["all"]
+            print(
+                f"{r_name:<13} {mv['num_assays']:6d} {mv['num_variants']:7d} "
+                f"{_fmt(mv['spearman_per_assay_mean']):>9} {_fmt(mv['spearman_pooled']):>9} "
+                f"{_fmt(mv['pearson_per_assay_mean']):>9} {_fmt(mv['pearson_pooled']):>9}"
+            )
+
+    if active_regimes and "pm08_idr_calibration" in report["regimes"][active_regimes[0]]:
+        print("\n--- Mechanistic PM-08 IDR-vs-Domain Calibration ---")
+        print(
+            f"{'Regime':<13} {'IDR-G':>5} {'AUROC(g)':>9} {'AUROC(p)':>9} "
+            f"{'BenLo-PatHi':>12} {'AUC(LoVsHi)':>12}"
+        )
+        for r_name in active_regimes:
+            p8 = report["regimes"][r_name]["pm08_idr_calibration"]
+            print(
+                f"{r_name:<13} {p8['num_idr_genes']:5d} "
+                f"{_fmt(p8['auroc_per_gene_mean']):>9} {_fmt(p8['auroc_pooled']):>9} "
+                f"{_fmt(p8['benign_low_minus_path_high_delta_e']):>12} "
+                f"{_fmt(p8['auroc_benign_low_vs_path_high']):>12}"
+            )
+
+    pm07 = report.get("pm07_diagnostics")
+    if isinstance(pm07, dict):
+        print(
+            f"\n--- Mechanistic PM-07 EvoTowerV2 Diagnostics (pm07_passed={pm07.get('pm07_passed')}) ---\n"
+            f"  r_h_gnn_vs_skips={_fmt(pm07.get('r_h_gnn_vs_skips'))} (min {PM07_MIN_R_H_GNN_VS_SKIPS:+.2f}), "
+            f"j_rms_share={_fmt(pm07.get('j_rms_share'))} (max {PM07_MAX_J_RMS_SHARE:.2f}), "
+            f"h_gnn_rms={_fmt(pm07.get('h_gnn_rms'))}, h_skip_rms={_fmt(pm07.get('h_skip_rms'))}, "
+            f"j_rms={_fmt(pm07.get('j_rms'))}"
+        )
+
     gate = report.get("v12_gate")
     if isinstance(gate, dict):
         print(
@@ -1383,6 +2267,12 @@ def _print_summary_table(report: dict[str, Any]) -> None:
             f"full_promotion_passed={gate.get('full_promotion_passed')} ---"
         )
         for ck_name, ck_info in gate.get("checks", {}).items():
+            print(f"  {ck_name:<52} {ck_info.get('status')}")
+
+    v2_gate = report.get("dev_v2_gate")
+    if isinstance(v2_gate, dict):
+        print(f"\n--- v2.1 Stage 1 Dev Gate: stage_passed={v2_gate.get('stage_passed')} ---")
+        for ck_name, ck_info in v2_gate.get("checks", {}).items():
             print(f"  {ck_name:<52} {ck_info.get('status')}")
 
 
@@ -1418,9 +2308,9 @@ def _cli() -> None:
     )
     parser.add_argument(
         "--fusion-mode",
-        choices=("global", "per_residue_convex"),
+        choices=VALID_FUSION_MODES,
         default="global",
-        help="Zero-parameter fusion mode for paired PVVEP02 scoring: global | per_residue_convex (default: global)",
+        help="Zero-parameter fusion mode for paired PVVEP02 scoring: global | per_residue_convex | c3d_gated_additive (default: global)",
     )
     parser.add_argument("--use-raw-weights", action="store_true", help="For .pt checkpoints: use raw weights instead of EMA")
     parser.add_argument("--device", default="auto", help="For .pt checkpoints: auto | cpu | cuda")
@@ -1430,6 +2320,11 @@ def _cli() -> None:
         "--baseline-json",
         default=None,
         help="Optional prior eval_disjoint_dev JSON report for v1.2 baseline dominance/regression checks",
+    )
+    parser.add_argument(
+        "--baseline-v20-json",
+        default=None,
+        help="Optional v2.0 eval_disjoint_dev JSON report for v2.1 Stage 1 IDR ClinVar comparison",
     )
     parser.add_argument(
         "--eval-json",
@@ -1463,6 +2358,7 @@ def _cli() -> None:
         max_tokens=args.max_tokens,
         out_preds_csv=args.out_preds_csv,
         baseline_json=args.baseline_json,
+        baseline_v20_json=args.baseline_v20_json,
         eval_json=args.eval_json,
     )
     if args.out_json is not None:

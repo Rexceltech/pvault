@@ -698,6 +698,7 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             &aa_u8,
             view.config().fusion.rms_eps,
             view.config().fusion.rms_min_scale,
+            None,
         );
 
         let ref_s3d_h = read_bin_f32(&cdir.join("s3d_h_i_f32.bin"));
@@ -758,6 +759,7 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             &aa_u8,
             view.config().fusion.rms_eps,
             view.config().fusion.rms_min_scale,
+            None,
         );
 
         let ref_evo_h = read_bin_f32(&cdir.join("evo_h_i_f32.bin"));
@@ -800,13 +802,17 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
         let ddee = max_abs_diff_f32(&rust_evo_de, &ref_evo_de);
         let dsige = (evo_sigma - meta["sigma_evo_pt"].as_f64().expect("sige") as f32).abs();
 
-        // 3. PerResidueConvex + Global Late Fusion & Double Mutants exact parity
+        // 3. PerResidueConvex + Global (+ optional v2.1 C3dGatedAdditive) Late Fusion & Double Mutants exact parity
+        let convex_cfg = Pvvep02FusionConfig {
+            fusion_mode: Pvvep02FusionMode::PerResidueConvex,
+            ..view.config().fusion
+        };
         let fused_convex = fuse_pvvep02_towers(
             Some(s3d_out.clone()),
             Some(evo_out.clone()),
             &aa_u8,
             &input,
-            view.config().fusion,
+            convex_cfg,
         )
         .expect("convex fusion");
         let ref_alpha = read_bin_f32(&cdir.join("fusion_alpha_3d_f32.bin"));
@@ -822,9 +828,14 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             fusion_mode: Pvvep02FusionMode::Global,
             ..view.config().fusion
         };
-        let fused_global =
-            fuse_pvvep02_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, global_cfg)
-                .expect("global fusion");
+        let fused_global = fuse_pvvep02_towers(
+            Some(s3d_out.clone()),
+            Some(evo_out.clone()),
+            &aa_u8,
+            &input,
+            global_cfg,
+        )
+        .expect("global fusion");
         let global_de = score_pvvep02_single_mutant(&fused_global, &aa_u8);
         let rust_global_de: Vec<f32> = global_de.iter().flat_map(|r| r.iter().copied()).collect();
         let ref_global_de = read_bin_f32(&cdir.join("fused_global_single_de_f32.bin"));
@@ -848,8 +859,63 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             dm2_glob = dm2_glob.max((got_g - ref_g).abs());
         }
 
+        let mut dc3d_summary = String::new();
+        if cdir.join("fused_c3d_single_de_f32.bin").exists() {
+            let c3d_cfg = Pvvep02FusionConfig {
+                fusion_mode: Pvvep02FusionMode::C3dGatedAdditive,
+                ..view.config().fusion
+            };
+            let fused_c3d =
+                fuse_pvvep02_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, c3d_cfg)
+                    .expect("c3d_gated_additive fusion");
+            let ref_c3d_alpha = read_bin_f32(&cdir.join("fused_c3d_alpha_3d_f32.bin"));
+            let ref_c3d_beta = read_bin_f32(&cdir.join("fused_c3d_beta_evo_f32.bin"));
+            let ref_c3d_de = read_bin_f32(&cdir.join("fused_c3d_single_de_f32.bin"));
+            let c3d_de = score_pvvep02_single_mutant(&fused_c3d, &aa_u8);
+            let rust_c3d_de: Vec<f32> = c3d_de.iter().flat_map(|r| r.iter().copied()).collect();
+            let da_c3d = max_abs_diff_f32(&fused_c3d.alpha_3d, &ref_c3d_alpha);
+            let db_c3d = max_abs_diff_f32(&fused_c3d.beta_evo, &ref_c3d_beta);
+            let dde_c3d = max_abs_diff_f32(&rust_c3d_de, &ref_c3d_de);
+            let dsig3_c3d = (fused_c3d.sigma_3d.expect("c3d sig3")
+                - meta["sigma_3d_c3d_pt"].as_f64().expect("sig3_c3d") as f32)
+                .abs();
+            let dsige_c3d = (fused_c3d.sigma_evo.expect("c3d sige")
+                - meta["sigma_evo_c3d_pt"].as_f64().expect("sige_c3d") as f32)
+                .abs();
+            let mut dm2_c3d = 0.0_f64;
+            for dm in meta["double_mutants"].as_array().expect("double_mutants") {
+                if let Some(ref_c) = dm["fused_c3d_delta_e"].as_f64() {
+                    let muts: Vec<(usize, u8)> = dm["mutations"]
+                        .as_array()
+                        .expect("muts")
+                        .iter()
+                        .map(|pair| {
+                            (
+                                pair[0].as_u64().expect("p") as usize,
+                                pair[1].as_u64().expect("a") as u8,
+                            )
+                        })
+                        .collect();
+                    let got_c = score_pvvep02_multi_mutant(&fused_c3d, &aa_u8, &c3d_de, &muts);
+                    dm2_c3d = dm2_c3d.max((got_c - ref_c).abs());
+                }
+            }
+            dc3d_summary = format!(
+                " | C3D_ADD(Δσ3={dsig3_c3d:.3e} Δσe={dsige_c3d:.3e} Δα={da_c3d:.3e} Δβ={db_c3d:.3e} ΔdE1={dde_c3d:.3e} Δm2={dm2_c3d:.3e})"
+            );
+            assert!(dsig3_c3d < tol, "{case_name}: c3d sigma_3d {dsig3_c3d}");
+            assert!(dsige_c3d < tol, "{case_name}: c3d sigma_evo {dsige_c3d}");
+            assert!(da_c3d < tol, "{case_name}: c3d alpha {da_c3d}");
+            assert!(db_c3d < tol, "{case_name}: c3d beta {db_c3d}");
+            assert!(dde_c3d < tol, "{case_name}: c3d single_de {dde_c3d}");
+            assert!(
+                dm2_c3d < f64::from(tol),
+                "{case_name}: c3d double_mutant {dm2_c3d}"
+            );
+        }
+
         println!(
-            "PARITY PVVEP02 {case_name}: S3D(swaps={swaps3} Δh={dh3:.3e} ΔJ={dj3:.3e} Δhmm={dhmm3:.3e} Δins={dins3:.3e} ΔdE1={dde3:.3e} Δσ={dsig3:.3e}) | EVO(swaps={swapse} Δh={dhe:.3e} ΔJ={dje:.3e} Δhmm={dhmme:.3e} Δins={dinse:.3e} ΔdE1={ddee:.3e} Δσ={dsige:.3e}) | FUSE(Δα={dalpha:.3e} Δβ={dbeta:.3e} Δconv={dconv:.3e} Δglob={dglob:.3e} Δm2_glob={dm2_glob:.3e})"
+            "PARITY PVVEP02 {case_name}: S3D(swaps={swaps3} Δh={dh3:.3e} ΔJ={dj3:.3e} Δhmm={dhmm3:.3e} Δins={dins3:.3e} ΔdE1={dde3:.3e} Δσ={dsig3:.3e}) | EVO(swaps={swapse} Δh={dhe:.3e} ΔJ={dje:.3e} Δhmm={dhmme:.3e} Δins={dinse:.3e} ΔdE1={ddee:.3e} Δσ={dsige:.3e}) | FUSE(Δα={dalpha:.3e} Δβ={dbeta:.3e} Δconv={dconv:.3e} Δglob={dglob:.3e} Δm2_glob={dm2_glob:.3e}){dc3d_summary}"
         );
 
         assert!(dh3 < tol, "{case_name}: s3d h_i {dh3}");
