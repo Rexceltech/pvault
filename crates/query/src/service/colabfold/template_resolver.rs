@@ -134,13 +134,10 @@ pub fn for_each_seq_hash_p3d_candidate(
         }
     };
     probe_slice(residues);
-    if matches!(
-        policy,
-        SeqHashProbePolicy::RawAndSpMature {
-            leading_trim: NeoNTermTrimProbe::TrimLeading1Aa,
-            ..
-        }
-    ) && residues.len() > MIN_SP_MATURE_PROBE_LEN
+    if let SeqHashProbePolicy::RawAndSpMature { leading_trim, .. } = policy
+        && residues.len() > MIN_SP_MATURE_PROBE_LEN
+        && (leading_trim == NeoNTermTrimProbe::TrimLeading1Aa
+            || residues.first() == Some(&Residue::M))
     {
         probe_slice(&residues[1..]);
     }

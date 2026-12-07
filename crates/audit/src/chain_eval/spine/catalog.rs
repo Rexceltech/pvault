@@ -724,14 +724,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         if !inc_is_exp {
             let solved_tier = (
-                best.rank_key.identity_tier,
-                best.rank_key.coverage_tier,
-                best.rank_key.accuracy_tier,
+                best.rank_key.authority.pre_species.identity_tier,
+                best.rank_key.authority.pre_species.coverage_tier,
+                best.rank_key.authority.pre_species.accuracy_tier,
             );
             let inc_tier = (
-                inc_key.identity_tier,
-                inc_key.coverage_tier,
-                inc_key.accuracy_tier,
+                inc_key.authority.pre_species.identity_tier,
+                inc_key.authority.pre_species.coverage_tier,
+                inc_key.authority.pre_species.accuracy_tier,
             );
             return solved_tier <= inc_tier;
         }
@@ -750,7 +750,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
             }
             SolvedPromotionOrigin::PerChainMonomerFallback => {
-                if best.rank_key.accuracy_tier > inc_key.accuracy_tier {
+                if best.rank_key.authority.pre_species.accuracy_tier
+                    > inc_key.authority.pre_species.accuracy_tier
+                {
                     return false;
                 }
                 let cov_ok = best

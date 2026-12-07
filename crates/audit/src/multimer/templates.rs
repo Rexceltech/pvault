@@ -35,6 +35,17 @@ use pvault_storage::taxonomy::TaxPvtaxView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+/// Cohesive input bundle for [`AuditSvc::union_resolved_template_catalog_into_novelty_hits`].
+pub(crate) struct NoveltyCatalogUnionInput<'a> {
+    pub(crate) p3d: &'a StructureVaultReader<LocalP3dMmapStorage>,
+    pub(crate) tax_opt: Option<&'a TaxPvtaxView>,
+    pub(crate) prepared: &'a [crate::chain_eval::PreparedChainState],
+    pub(crate) cargo_chains: &'a [ParsedFastaChain],
+    pub(crate) catalog: &'a ResolvedTemplateCatalog,
+    pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
+    pub(crate) novelty_core_spans: &'a [Option<pvault_core::types::ConstructSpan1>],
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn augment_multimer_hits_with_cluster_pdb_intersection(
         self,
@@ -42,6 +53,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         prepared: &[crate::chain_eval::PreparedChainState],
         chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
+        novelty_core_spans: &[Option<pvault_core::types::ConstructSpan1>],
         per_chain_hits: &mut ChainStructuralHitCsr,
     ) {
         let valid_indices: Vec<usize> = (0..chains.len().min(prepared.len()))
@@ -115,6 +127,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             chains,
             &classes,
             &proposed_cids,
+            novelty_core_spans,
             per_chain_hits,
         );
     }
@@ -130,33 +143,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ///   unique-entity sibling chains (`1N8Z_A` + `1N8Z_B`) into every class pool, evaluates missing
     ///   `cid`s, merges into `per_chain_hits`, and boosts shared quaternary hits.
     pub(crate) fn union_resolved_template_catalog_into_novelty_hits(
-        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-        tax_opt: Option<&TaxPvtaxView>,
-        prepared: &[crate::chain_eval::PreparedChainState],
-        cargo_chains: &[ParsedFastaChain],
-        catalog: &ResolvedTemplateCatalog,
-        per_chain_hits: &ChainStructuralHitCsr,
+        input: &NoveltyCatalogUnionInput<'_>,
     ) -> Option<ChainStructuralHitCsr> {
-        let valid_indices: Vec<usize> = (0..cargo_chains.len().min(prepared.len()))
+        let valid_indices: Vec<usize> = (0..input.cargo_chains.len().min(input.prepared.len()))
             .filter(|&idx| {
-                prepared[idx].is_full_protein()
-                    && !is_low_complexity_sequence(&cargo_chains[idx].residues)
+                input.prepared[idx].is_full_protein()
+                    && !is_low_complexity_sequence(&input.cargo_chains[idx].residues)
             })
             .collect();
         if valid_indices.is_empty() {
             return None;
         }
         if valid_indices.len() == 1 {
-            return union_monomer_catalog_hits(
-                p3d,
-                tax_opt,
-                cargo_chains,
-                valid_indices[0],
-                catalog,
-                per_chain_hits,
-            );
+            return union_monomer_catalog_hits(input, valid_indices[0]);
         }
-        union_multimer_catalog_hits(p3d, cargo_chains, &valid_indices, catalog, per_chain_hits)
+        union_multimer_catalog_hits(input, &valid_indices)
     }
 }
 
@@ -493,9 +494,34 @@ fn augment_class_pdb_maps_with_p1d_fallback(
     }
 }
 
+/// Closed 1-byte Phase-B monomer catalog solved tier replacing raw `Reverse<bool>` inside
+/// [`MonomerNoveltyHitRankKey`] (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-W4C-RANK-SSOT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum MonomerCatalogSolvedTier {
+    /// Meets monomer `AlreadySolved` bar (`pct_id_1d >= 85 && cov_query >= 80`).
+    Solved = 0,
+    /// Homolog or partial-domain hit below the monomer solved bar.
+    HomologOrPartial = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<MonomerCatalogSolvedTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MonomerCatalogSolvedTier>>() == 1);
+
+impl MonomerCatalogSolvedTier {
+    #[inline]
+    const fn from_hit(pct_id_1d: u8, cov_query: u8) -> Self {
+        if pct_id_1d >= 85 && cov_query >= 80 {
+            Self::Solved
+        } else {
+            Self::HomologOrPartial
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct MonomerNoveltyHitRankKey {
-    solved_tier: core::cmp::Reverse<bool>,
+    solved_tier: MonomerCatalogSolvedTier,
     authority: MonomerAuthorityTier,
     tie: TemplatePostIdentityTieKey,
     tm_milli: core::cmp::Reverse<i32>,
@@ -507,27 +533,15 @@ fn monomer_novelty_hit_rank_key(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     tax_opt: Option<&TaxPvtaxView>,
 ) -> MonomerNoveltyHitRankKey {
-    let solved_tier = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
-    let cid_opt = P3dChainId::new(hit.chain_id);
     let view = p3d.index_view();
     let policy = TemplateRankingPolicy {
         p3d_reader: p3d,
         tax_reader: tax_opt,
         monomer_pref: MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
     };
-    let base_rk = TemplateRankKey::from_structural_hit(
-        hit,
-        Some(&view),
-        u16::try_from(hit.aln_len).unwrap_or(u16::MAX),
-        hit.cov_query,
-        hit.cov_target,
-    );
-    let rk = match cid_opt {
-        Some(cid) => base_rk.with_ranking_policy_in_view(cid, &view, policy),
-        None => base_rk,
-    };
+    let rk = TemplateRankKey::from_novelty_structural_hit(hit, Some(&view), Some(policy));
     MonomerNoveltyHitRankKey {
-        solved_tier: core::cmp::Reverse(solved_tier),
+        solved_tier: MonomerCatalogSolvedTier::from_hit(hit.pct_id_1d, hit.cov_query),
         authority: rk.monomer_authority_tier(),
         tie: rk.post_identity_tie_key(),
         tm_milli: core::cmp::Reverse(tm_milli_i32(hit.tm_score)),
@@ -560,13 +574,15 @@ pub(crate) fn is_solved_experimental_hit(
 }
 
 fn union_monomer_catalog_hits(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    tax_opt: Option<&TaxPvtaxView>,
-    cargo_chains: &[ParsedFastaChain],
+    input: &NoveltyCatalogUnionInput<'_>,
     chain_idx: usize,
-    catalog: &ResolvedTemplateCatalog,
-    per_chain_hits: &ChainStructuralHitCsr,
 ) -> Option<ChainStructuralHitCsr> {
+    let p3d = input.p3d;
+    let tax_opt = input.tax_opt;
+    let cargo_chains = input.cargo_chains;
+    let catalog = input.catalog;
+    let per_chain_hits = input.per_chain_hits;
+    let core_span_opt = input.novelty_core_spans.get(chain_idx).copied().flatten();
     let entry = catalog.entries.get(chain_idx).and_then(Option::as_ref)?;
     if entry.experimental_cids.is_empty() {
         return None;
@@ -585,7 +601,7 @@ fn union_monomer_catalog_hits(
     // `primary_exp_cid` is already present (or absent), avoid redundant SW evaluations.
     let mut evaluated: Vec<P3dStructuralSearchHitDto> = Vec::new();
     if let Some(prim) = primary_missing {
-        let prim_hits: Vec<P3dStructuralSearchHitDto> = p3d
+        let mut prim_hits: Vec<P3dStructuralSearchHitDto> = p3d
             .evaluate_direct_template_candidates_with_3di(
                 &cargo_chains[chain_idx].residues,
                 None,
@@ -594,6 +610,9 @@ fn union_monomer_catalog_hits(
             .into_iter()
             .filter(passes_template_hit_gate)
             .collect();
+        if let Some(core_span) = core_span_opt {
+            crate::rebase_structural_hits_cov_query_to_core_span(&mut prim_hits, core_span);
+        }
         evaluated.extend(prim_hits);
     }
     let has_solved_after_primary = existing_has_solved
@@ -609,15 +628,19 @@ fn union_monomer_catalog_hits(
             .take(4)
             .collect();
         if !secondary_cids.is_empty() {
-            evaluated.extend(
-                p3d.evaluate_direct_template_candidates_with_3di(
+            let mut sec_hits: Vec<P3dStructuralSearchHitDto> = p3d
+                .evaluate_direct_template_candidates_with_3di(
                     &cargo_chains[chain_idx].residues,
                     None,
                     &secondary_cids,
                 )
                 .into_iter()
-                .filter(passes_template_hit_gate),
-            );
+                .filter(passes_template_hit_gate)
+                .collect();
+            if let Some(core_span) = core_span_opt {
+                crate::rebase_structural_hits_cov_query_to_core_span(&mut sec_hits, core_span);
+            }
+            evaluated.extend(sec_hits);
         }
     }
 
@@ -849,12 +872,13 @@ fn build_multimer_catalog_proposals(
 }
 
 fn union_multimer_catalog_hits(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    cargo_chains: &[ParsedFastaChain],
+    input: &NoveltyCatalogUnionInput<'_>,
     valid_indices: &[usize],
-    catalog: &ResolvedTemplateCatalog,
-    per_chain_hits: &ChainStructuralHitCsr,
 ) -> Option<ChainStructuralHitCsr> {
+    let p3d = input.p3d;
+    let cargo_chains = input.cargo_chains;
+    let catalog = input.catalog;
+    let per_chain_hits = input.per_chain_hits;
     let classes = valid_query_classes_for_indices(cargo_chains, valid_indices);
     if classes.is_empty()
         || has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
@@ -878,6 +902,7 @@ fn union_multimer_catalog_hits(
         cargo_chains,
         &classes,
         &proposals,
+        input.novelty_core_spans,
         &mut merged,
     ) {
         return None;
@@ -973,6 +998,7 @@ fn evaluate_and_merge_class_proposals_by_exact_cargo(
     chains: &[ParsedFastaChain],
     classes: &[Vec<usize>],
     proposed_cids: &[Vec<P3dChainId>],
+    novelty_core_spans: &[Option<pvault_core::types::ConstructSpan1>],
     per_chain_hits: &mut ChainStructuralHitCsr,
 ) -> bool {
     let num_chains = chains.len();
@@ -987,13 +1013,16 @@ fn evaluate_and_merge_class_proposals_by_exact_cargo(
                 chains[idx].residues.as_slice()
             });
         for (sub_rep, members) in sub_groups {
-            let evaluated: Vec<P3dStructuralSearchHitDto> = p3d
+            let mut evaluated: Vec<P3dStructuralSearchHitDto> = p3d
                 .evaluate_direct_template_candidates_with_3di(&chains[sub_rep].residues, None, cids)
                 .into_iter()
                 .filter(passes_template_hit_gate)
                 .collect();
             if evaluated.is_empty() {
                 continue;
+            }
+            if let Some(core_span) = novelty_core_spans.get(sub_rep).copied().flatten() {
+                crate::rebase_structural_hits_cov_query_to_core_span(&mut evaluated, core_span);
             }
             any_added = true;
             for &m in members.iter().skip(1) {

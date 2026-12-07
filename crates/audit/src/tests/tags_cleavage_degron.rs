@@ -729,7 +729,7 @@ fn rw3_audit_construct_batch_panel_with_tagged_primary_parent() {
             < 1e-4,
         "tagged ties WT"
     );
-    assert_eq!(r_tag.top_defect.as_deref(), Some("WT"));
+    assert_eq!(r_tag.primary_edit.as_deref(), None);
     assert_eq!(
         r_idr.effect_class,
         Some(MutationalEffectClass::NearlyNeutral)

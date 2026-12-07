@@ -133,7 +133,7 @@ pub(super) struct IndelRunSpan {
     pub(super) after_construct_pos: Option<ConstructPos1>,
 }
 
-/// Category of an indel defect tracked for `ConstructBatchRankEntry::top_defect`.
+/// Category of an indel edit tracked for `ConstructBatchRankEntry::primary_edit`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum IndelDefectKind {
     Deletion {

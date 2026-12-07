@@ -510,7 +510,7 @@ proptest! {
         // Non-synonymous changes never report mutated_sites == 0 or "WT"
         for row in [row_sub_in, row_sub_out, row_ins_out, row_del_in, row_ins_in] {
             prop_assert!(row.mutated_sites >= 1, "row {} had mutated_sites=0", row.construct_label);
-            prop_assert_ne!(row.top_defect.as_deref(), Some("WT"));
+            prop_assert_ne!(row.primary_edit.as_deref(), Some("WT"));
             if let Some(site) = &row.site {
                 prop_assert!(site.len() <= 128, "site exceeded 128 B: {site}");
             }
@@ -546,9 +546,12 @@ proptest! {
             vec![u16::try_from(overhang_pos1).expect("u16")]
         );
 
-        // Internal deletions never emit N-term/C-term clipping notation
-        if let Some(defect) = &row_del_in.top_defect {
-            prop_assert!(!defect.starts_with("DEL N-term<") && !defect.starts_with("DEL C-term>"), "bad del defect: {defect}");
+        // Internal deletions emit unified HGVS del{start}-{end} shorthand (never legacy N-term/C-term notation)
+        if let Some(edit) = &row_del_in.primary_edit {
+            prop_assert!(
+                !edit.starts_with("DEL ") && !edit.starts_with("del_core("),
+                "legacy deletion format leaked: {edit}"
+            );
         }
 
         // 4. Mode 2 unanchored divergent_ortholog must omit `site` on every row

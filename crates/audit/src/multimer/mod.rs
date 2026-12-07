@@ -18,8 +18,8 @@ pub(crate) use pairing_and_cofactors::{
 #[cfg(test)]
 pub(crate) use templates::{ClassPdbRepRank, has_all_class_distinct_rank0_stem};
 pub(crate) use templates::{
-    P3dExpChainQuality, is_solved_experimental_hit, multimer_hits_already_have_exact_shared_stem,
-    parse_pdb_id_4_upper,
+    NoveltyCatalogUnionInput, P3dExpChainQuality, is_solved_experimental_hit,
+    multimer_hits_already_have_exact_shared_stem, parse_pdb_id_4_upper,
 };
 
 use super::dto::{ConstructNoveltyStatus, SharedPdbAssemblyDto};

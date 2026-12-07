@@ -257,37 +257,55 @@ impl BidirectionalCompleteTier {
     }
 }
 
-/// Returns `not_any_bio_holo` (`false` iff the experimental chain carries at least one non-glycan,
-/// non-inhibitor biological cofactor), used strictly as an exact same-resolution tie-breaker
-/// (`INV-3D-TEMPLATE-TIER-RANK-1`).
-#[inline]
-fn classify_experimental_not_any_bio_holo_iter<I>(is_exp: bool, codes: I) -> bool
-where
-    I: IntoIterator<Item = CofactorCode>,
-{
-    if !is_exp {
-        return true;
-    }
-    for c in codes {
-        if c.is_covalent_glycan_monosaccharide() {
-            continue;
-        }
-        if matches!(
-            c.classify_cofactor(),
-            Some(cls) if cls != CofactorClass::SmallMoleculeLigandOrInhibitor
-        ) {
-            return false;
-        }
-    }
-    true
+/// Closed 1-byte biological cofactor tie-break priority (`BioHolo (0) < ApoOrInhibitorOnly (1)`)
+/// replacing inverted `not_any_bio_holo: bool` inside [`TemplatePostIdentityTieKey`]
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-W4C-RANK-SSOT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BioHoloPriority {
+    /// Experimental chain carrying at least one non-glycan, non-inhibitor biological cofactor.
+    BioHolo = 0,
+    /// Apo, inhibitor-only, glycan-only, or predicted chain.
+    #[default]
+    ApoOrInhibitorOnly = 1,
 }
 
-#[inline]
-fn classify_experimental_not_any_bio_holo(is_exp: bool, codes: &[CofactorCode]) -> bool {
-    if !is_exp || codes.is_empty() {
-        return true;
+const _: () = assert!(core::mem::size_of::<BioHoloPriority>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BioHoloPriority>>() == 1);
+
+impl BioHoloPriority {
+    /// Classifies an experimental chain's cofactor iterator into [`BioHoloPriority`].
+    #[inline]
+    #[must_use]
+    pub fn from_experimental_cofactors_iter<I>(is_exp: bool, codes: I) -> Self
+    where
+        I: IntoIterator<Item = CofactorCode>,
+    {
+        if !is_exp {
+            return Self::ApoOrInhibitorOnly;
+        }
+        for c in codes {
+            if c.is_covalent_glycan_monosaccharide() {
+                continue;
+            }
+            if matches!(
+                c.classify_cofactor(),
+                Some(cls) if cls != CofactorClass::SmallMoleculeLigandOrInhibitor
+            ) {
+                return Self::BioHolo;
+            }
+        }
+        Self::ApoOrInhibitorOnly
     }
-    classify_experimental_not_any_bio_holo_iter(true, codes.iter().copied())
+
+    #[inline]
+    #[must_use]
+    fn from_experimental_cofactors(is_exp: bool, codes: &[CofactorCode]) -> Self {
+        if !is_exp || codes.is_empty() {
+            return Self::ApoOrInhibitorOnly;
+        }
+        Self::from_experimental_cofactors_iter(true, codes.iter().copied())
+    }
 }
 
 /// Explicit policy governing which `PV3DASM2` Biological Assembly 1 partner chains are admitted
@@ -310,20 +328,25 @@ pub enum AssemblyPartnerFilter {
 const _: () = assert!(core::mem::size_of::<Option<AssemblyPartnerFilter>>() == 1);
 
 /// 1-byte niche-optimized Biological Assembly 1 partner-species classification for
-/// [`TemplateRankKey`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+/// [`TemplateRankKey`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-W4C-ASM1-EXCLUSION-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssemblyPartnerSpeciesClass {
-    /// Monomeric (`total_chains <= 1`), unannotated, predicted, neutral-policy, or pure homomer
-    /// (`homomer_copies >= total_chains`; preferred ahead of heteromeric complexes).
+    /// Monomeric (`in_assembly1 && total_chains <= 1`), unannotated (`!has_assembly1_meta()`),
+    /// predicted, neutral-policy, or pure homomer (`in_assembly1 && homomer_copies >= total_chains`;
+    /// preferred ahead of heteromeric complexes and out-of-Assembly-1 ASU copies).
     #[default]
     SameSpeciesOrMonomer = 0,
     /// Biological Assembly 1 heteromer whose partner chains are all same-species (e.g., `9PCQ_B00A`
-    /// Calmodulin+eEF2K, `6XRE_M` p53+Pol II).
+    /// Calmodulin+eEF2K, `6XRE_M` p53+Pol II, `1DXT_B` HBA+HBB tetramer).
     SameSpeciesHeteromer = 1,
+    /// Annotated experimental chain excluded from Biological Assembly 1 (`has_assembly1_meta()
+    /// && !in_assembly1()`, e.g., Assembly-2 ASU copy `1UIW_F`). Prevents out-of-Assembly-1 copies
+    /// from outranking Biological Assembly 1 monomers or same-species heteromers.
+    NonAssembly1AsuCopy = 2,
     /// Experimental Biological Assembly 1 heteromer containing at least one cross-species exogenous
     /// partner chain (e.g., `7DHI_R` camelid nanobody, `2BTO_T` T7 polymerase).
-    CrossSpeciesHeteromer = 2,
+    CrossSpeciesHeteromer = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<AssemblyPartnerSpeciesClass>() == 1);
@@ -446,9 +469,10 @@ pub fn chain_has_cross_species_assembly1_partner_in_view(
 /// Zero-copy, stack-only pinned-view classifier partitioning experimental Biological Assembly 1
 /// templates into [`AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer`] (monomers, unannotated, or
 /// pure homomers), [`AssemblyPartnerSpeciesClass::SameSpeciesHeteromer`] (same-species heteromers
-/// such as Calmodulin+eEF2K `9PCQ_B00A` or p53+Pol II `6XRE_M`), and
+/// such as `1DXT_B`, `9PCQ_B00A`, `6XRE_M`), [`AssemblyPartnerSpeciesClass::NonAssembly1AsuCopy`]
+/// (annotated ASU chains excluded from Biological Assembly 1 such as `1UIW_F`), and
 /// [`AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer`] (heteromers containing a cross-species
-/// exogenous partner such as `7DHI_R` or `2BTO_T`).
+/// exogenous partner such as `7DHI_R` or `2BTO_T`; `INV-W4C-ASM1-EXCLUSION-2`).
 #[must_use]
 pub fn classify_assembly1_partner_species_in_view(
     p3d_view: &P3dPinnedIndexView<'_>,
@@ -459,9 +483,13 @@ pub fn classify_assembly1_partner_species_in_view(
     let Some(meta) = p3d_view.chain_assembly_meta(chain_id) else {
         return AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
     };
-    if !meta.has_assembly1_meta()
-        || !meta.in_assembly1()
-        || meta.assembly1_total_chains <= 1
+    if !meta.has_assembly1_meta() {
+        return AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
+    }
+    if !meta.in_assembly1() {
+        return AssemblyPartnerSpeciesClass::NonAssembly1AsuCopy;
+    }
+    if meta.assembly1_total_chains <= 1
         || meta.assembly1_homomer_copies >= meta.assembly1_total_chains
     {
         return AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
@@ -555,17 +583,19 @@ pub struct MonomerAuthorityTier {
 }
 
 /// Shared post-authority identity, coverage, resolution, and biological-holo tie-breaker tuple
-/// shared across Phase B (`MonomerNoveltyHitRankKey`) and Stage 5 (`MonomerNoveltyRank`), placing
-/// continuous `neg_pct_id_1d` immediately after `MonomerAuthorityTier` (`assembly_partner_species_class`),
-/// followed by bidirectional completeness (`neg_min_bidir_cov_pct`, `neg_cov_pct`), sub-tier
-/// resolution, and `not_any_bio_holo`.
+/// embedded directly inside [`TemplateRankKey`] and shared identically across Phase A, Phase B
+/// (`MonomerNoveltyHitRankKey`), Stage 5 (`MonomerNoveltyRank`), and Phase C (`INV-W4C-RANK-SSOT-1`).
+///
+/// Places continuous `neg_pct_id_1d` immediately after [`MonomerAuthorityTier`], followed by
+/// bidirectional completeness (`neg_min_bidir_cov_pct`, `neg_cov_pct`) strictly ahead of sub-tier
+/// `resolution_hundredths_key` and [`BioHoloPriority`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplatePostIdentityTieKey {
     pub neg_pct_id_1d: core::cmp::Reverse<u8>,
     pub neg_min_bidir_cov_pct: core::cmp::Reverse<u8>,
     pub neg_cov_pct: core::cmp::Reverse<u8>,
     pub resolution_hundredths_key: u16,
-    pub not_any_bio_holo: bool,
+    pub bio_holo_priority: BioHoloPriority,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -573,7 +603,7 @@ struct TemplateRankAssembleInput {
     is_experimental: bool,
     res_hundredths: u16,
     mean_plddt: Option<u8>,
-    not_any_bio_holo: bool,
+    bio_holo_priority: BioHoloPriority,
     source_rank: u8,
     secondary_quality_key: u16,
     pct_id_1d: u8,
@@ -587,47 +617,20 @@ struct TemplateRankAssembleInput {
 /// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
 /// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
 /// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
-/// `INV-CORE-WT-RANK-1`).
+/// `INV-CORE-WT-RANK-1`, `INV-W4C-RANK-SSOT-1`).
 ///
-/// Lower keys compare better. Ranks primary coverage eligibility (`TemplateCoverageTier`) followed
-/// immediately by effective atomic geometry quality (`StructuralAccuracyTier`: `<= 2.50 Å` <
-/// `2.51..3.20 Å` < `AFDB pLDDT >= 70` < `> 3.20 Å / NMR` < `AFDB pLDDT < 70`), `TargetCompletenessTier`,
-/// `FoldedCoreCompleteTier` (`>= 70%`), `BidirectionalCompleteTier`, `ExactWtTier`, and 3-tier
-/// `AssemblyPartnerSpeciesClass` (`SameSpeciesOrMonomer < SameSpeciesHeteromer < CrossSpeciesHeteromer`).
+/// Lower keys compare better. Physically embeds [`MonomerAuthorityTier`] followed directly by
+/// [`TemplatePostIdentityTieKey`] so Phase A, Phase B, Stage 5, and Phase C share one canonical
+/// total order where coverage (`neg_min_bidir_cov_pct`, `neg_cov_pct`) strictly precedes sub-tier
+/// `resolution_hundredths_key` and [`BioHoloPriority`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplateRankKey {
-    pub identity_tier: TemplateIdentityTier,
-    pub coverage_tier: TemplateCoverageTier,
-    pub accuracy_tier: StructuralAccuracyTier,
-    /// Standalone match (`cov_target >= 70%`) ahead of larger fusion/multi-domain hosts (`P0-3a`).
-    pub target_completeness_tier: TargetCompletenessTier,
-    /// Complete folded core (`eff_cov >= 70%`) preferred within equal accuracy tier.
-    pub folded_core_complete_tier: FoldedCoreCompleteTier,
-    /// Full bidirectional match (`min(eff_cov, cov_target) >= 80%`) ahead of partial fragments (`P1-4`).
-    pub bidirectional_complete_tier: BidirectionalCompleteTier,
-    /// 1-bit exact-WT tier (`ExactWt` iff `pct_id_1d == 100`, `NonExact` for `< 100`), placed
-    /// strictly ahead of `assembly_partner_species_class` so `100%`-WT crystals always beat
-    /// `< 100%` mutants (`INV-CORE-WT-RANK-1`).
-    pub exact_wt_tier: ExactWtTier,
-    /// 3-tier Biological Assembly 1 partner-species class on single-chain monomer audits
-    /// (`SameSpeciesOrMonomer < SameSpeciesHeteromer < CrossSpeciesHeteromer`,
-    /// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
-    pub assembly_partner_species_class: AssemblyPartnerSpeciesClass,
-    /// Continuous 1D identity (`Reverse(clamped_id)`) immediately after
-    /// `assembly_partner_species_class` and strictly before sub-tier resolution.
-    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
-    /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `251..=320` in `MediumResExperimental`;
-    /// `> 320` or `u16::MAX` for NMR/unannotated/predicted).
-    pub resolution_hundredths_key: u16,
-    /// `false` (`0`) for experimental chains carrying any non-inhibitor biological cofactor,
-    /// breaking exact `(neg_pct_id_1d, resolution_hundredths_key)` ties ahead of apo chains.
-    pub not_any_bio_holo: bool,
+    /// Canonical 7-tier pre-species structural authority + Biological Assembly 1 partner-species class.
+    pub authority: MonomerAuthorityTier,
+    /// Canonical post-authority identity, coverage, sub-tier resolution, and bio-holo tie-breaker.
+    pub tie: TemplatePostIdentityTieKey,
     /// Dataset priority (`WwPdb (0) < AfdbSwissProt (1) < ...`).
     pub source_rank: u8,
-    /// Higher bidirectional `min(eff_cov, cov_target)` preferred within equal tier, identity & resolution.
-    pub neg_min_bidir_cov_pct: core::cmp::Reverse<u8>,
-    /// Higher effective coverage preferred within equal tier, identity & resolution.
-    pub neg_cov_pct: core::cmp::Reverse<u8>,
     /// Modality-pure quality tie-breaker: positive `mean_b_factor_half` (`1..=255`) or `u16::MAX`
     /// for experimental chains; `100 - mean_plddt` (`0..=100`) or `u16::MAX` for predicted chains.
     pub secondary_quality_key: u16,
@@ -643,23 +646,15 @@ impl TemplateRankKey {
     #[inline]
     #[must_use]
     pub const fn is_experimental(self) -> bool {
-        self.accuracy_tier.is_experimental()
+        self.authority.pre_species.accuracy_tier.is_experimental()
     }
 
     /// Extracts the canonical 7-tier pre-species structural authority tuple strictly preceding
-    /// `assembly_partner_species_class` (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-CORE-WT-RANK-1`).
+    /// `partner_species_class` (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-CORE-WT-RANK-1`).
     #[inline]
     #[must_use]
     pub const fn pre_species_authority_tier(self) -> PreSpeciesAuthorityTier {
-        PreSpeciesAuthorityTier {
-            identity_tier: self.identity_tier,
-            coverage_tier: self.coverage_tier,
-            accuracy_tier: self.accuracy_tier,
-            target_completeness_tier: self.target_completeness_tier,
-            folded_core_complete_tier: self.folded_core_complete_tier,
-            bidirectional_complete_tier: self.bidirectional_complete_tier,
-            exact_wt_tier: self.exact_wt_tier,
-        }
+        self.authority.pre_species
     }
 
     /// Extracts the canonical monomer template authority tuple shared across Phase A, Phase B,
@@ -667,24 +662,15 @@ impl TemplateRankKey {
     #[inline]
     #[must_use]
     pub const fn monomer_authority_tier(self) -> MonomerAuthorityTier {
-        MonomerAuthorityTier {
-            pre_species: self.pre_species_authority_tier(),
-            partner_species_class: self.assembly_partner_species_class,
-        }
+        self.authority
     }
 
-    /// Extracts the canonical post-authority identity, resolution, bio-holo, and coverage
+    /// Extracts the canonical post-authority identity, coverage, resolution, and bio-holo
     /// tie-breaker tuple.
     #[inline]
     #[must_use]
     pub const fn post_identity_tie_key(self) -> TemplatePostIdentityTieKey {
-        TemplatePostIdentityTieKey {
-            neg_pct_id_1d: self.neg_pct_id_1d,
-            resolution_hundredths_key: self.resolution_hundredths_key,
-            not_any_bio_holo: self.not_any_bio_holo,
-            neg_min_bidir_cov_pct: self.neg_min_bidir_cov_pct,
-            neg_cov_pct: self.neg_cov_pct,
-        }
+        self.tie
     }
 
     #[inline]
@@ -717,23 +703,29 @@ impl TemplateRankKey {
                 input.mean_plddt,
             );
         Self {
-            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
-            coverage_tier: TemplateCoverageTier::from_aligned_and_pct(
-                input.aligned_aa,
-                clamped_cov,
-            ),
-            accuracy_tier,
-            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
-            folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(clamped_cov),
-            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
-            exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
-            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
-            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
-            resolution_hundredths_key,
-            not_any_bio_holo: input.not_any_bio_holo,
+            authority: MonomerAuthorityTier {
+                pre_species: PreSpeciesAuthorityTier {
+                    identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
+                    coverage_tier: TemplateCoverageTier::from_aligned_and_pct(
+                        input.aligned_aa,
+                        clamped_cov,
+                    ),
+                    accuracy_tier,
+                    target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+                    folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(clamped_cov),
+                    bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+                    exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
+                },
+                partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+            },
+            tie: TemplatePostIdentityTieKey {
+                neg_pct_id_1d: core::cmp::Reverse(clamped_id),
+                neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
+                neg_cov_pct: core::cmp::Reverse(clamped_cov),
+                resolution_hundredths_key,
+                bio_holo_priority: input.bio_holo_priority,
+            },
             source_rank: input.source_rank,
-            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
-            neg_cov_pct: core::cmp::Reverse(clamped_cov),
             secondary_quality_key: input.secondary_quality_key,
             neg_tm_milli: input.neg_tm_milli,
             chain_id: input.chain_id,
@@ -760,13 +752,13 @@ impl TemplateRankKey {
         } else {
             0
         };
-        let not_any_bio_holo = if is_experimental {
-            classify_experimental_not_any_bio_holo_iter(
+        let bio_holo_priority = if is_experimental {
+            BioHoloPriority::from_experimental_cofactors_iter(
                 true,
                 soa.chain_ligand_entries_iter(c_idx).map(|e| e.code),
             )
         } else {
-            true
+            BioHoloPriority::ApoOrInhibitorOnly
         };
         let q0 = soa.mean_plddt_q(c_idx);
         let mean_plddt = (!is_experimental && q0 <= 100).then_some(q0);
@@ -781,7 +773,7 @@ impl TemplateRankKey {
             is_experimental,
             res_hundredths,
             mean_plddt,
-            not_any_bio_holo,
+            bio_holo_priority,
             source_rank: src.priority_rank(),
             secondary_quality_key,
             pct_id_1d,
@@ -846,7 +838,7 @@ impl TemplateRankKey {
             is_experimental,
             res_hundredths,
             mean_plddt,
-            not_any_bio_holo: true,
+            bio_holo_priority: BioHoloPriority::ApoOrInhibitorOnly,
             source_rank,
             secondary_quality_key,
             pct_id_1d: clamped_id,
@@ -856,6 +848,30 @@ impl TemplateRankKey {
             neg_tm_milli,
             chain_id: hit.chain_id,
         })
+    }
+
+    /// Single SSOT constructor for Phase-B and Stage-5 novelty hit ranking, combining
+    /// [`Self::from_structural_hit`] (with `hit.aln_len`, `hit.cov_query`, `hit.cov_target`) and
+    /// optional [`TemplateRankingPolicy`] resolution (`INV-W4C-RANK-SSOT-1`).
+    #[inline]
+    #[must_use]
+    pub fn from_novelty_structural_hit(
+        hit: &P3dStructuralSearchHitDto,
+        p3d_view: Option<&P3dPinnedIndexView<'_>>,
+        policy: Option<TemplateRankingPolicy<'_>>,
+    ) -> Self {
+        let base = Self::from_structural_hit(
+            hit,
+            p3d_view,
+            u16::try_from(hit.aln_len).unwrap_or(u16::MAX),
+            hit.cov_query,
+            hit.cov_target,
+        );
+        match (P3dChainId::new(hit.chain_id), p3d_view) {
+            (Some(cid), Some(view)) => base.with_optional_ranking_policy_in_view(cid, view, policy),
+            (Some(cid), None) => base.with_optional_ranking_policy(cid, policy),
+            (None, _) => base,
+        }
     }
 
     /// Constructs a `TemplateRankKey` from an already-loaded [`PrecomputedCluster3d`] and its
@@ -879,7 +895,7 @@ impl TemplateRankKey {
         } else {
             0
         };
-        let not_any_bio_holo = classify_experimental_not_any_bio_holo(
+        let bio_holo_priority = BioHoloPriority::from_experimental_cofactors(
             is_experimental,
             &p3d_ctx.resolved_3d.bound_cofactors,
         );
@@ -898,7 +914,7 @@ impl TemplateRankKey {
             is_experimental,
             res_hundredths,
             mean_plddt,
-            not_any_bio_holo,
+            bio_holo_priority,
             source_rank: src.priority_rank(),
             secondary_quality_key,
             pct_id_1d,
@@ -938,15 +954,19 @@ impl TemplateRankKey {
         } else {
             clamped_target
         };
-        self.identity_tier = TemplateIdentityTier::from_pct_id(clamped_id);
-        self.coverage_tier = TemplateCoverageTier::from_aligned_and_pct(aligned_aa, clamped_cov);
-        self.target_completeness_tier = TargetCompletenessTier::from_pct(clamped_target);
-        self.folded_core_complete_tier = FoldedCoreCompleteTier::from_pct(clamped_cov);
-        self.bidirectional_complete_tier = BidirectionalCompleteTier::from_min_pct(min_bidir);
-        self.exact_wt_tier = ExactWtTier::from_pct_id(clamped_id);
-        self.neg_min_bidir_cov_pct = core::cmp::Reverse(min_bidir);
-        self.neg_cov_pct = core::cmp::Reverse(clamped_cov);
-        self.neg_pct_id_1d = core::cmp::Reverse(clamped_id);
+        self.authority.pre_species.identity_tier = TemplateIdentityTier::from_pct_id(clamped_id);
+        self.authority.pre_species.coverage_tier =
+            TemplateCoverageTier::from_aligned_and_pct(aligned_aa, clamped_cov);
+        self.authority.pre_species.target_completeness_tier =
+            TargetCompletenessTier::from_pct(clamped_target);
+        self.authority.pre_species.folded_core_complete_tier =
+            FoldedCoreCompleteTier::from_pct(clamped_cov);
+        self.authority.pre_species.bidirectional_complete_tier =
+            BidirectionalCompleteTier::from_min_pct(min_bidir);
+        self.authority.pre_species.exact_wt_tier = ExactWtTier::from_pct_id(clamped_id);
+        self.tie.neg_pct_id_1d = core::cmp::Reverse(clamped_id);
+        self.tie.neg_min_bidir_cov_pct = core::cmp::Reverse(min_bidir);
+        self.tie.neg_cov_pct = core::cmp::Reverse(clamped_cov);
         self
     }
 
@@ -963,7 +983,7 @@ impl TemplateRankKey {
         if policy.monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
             && self.is_experimental()
         {
-            self.assembly_partner_species_class = classify_assembly1_partner_species_in_view(
+            self.authority.partner_species_class = classify_assembly1_partner_species_in_view(
                 p3d_view,
                 policy.p3d_reader.metadata(),
                 cid,

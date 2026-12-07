@@ -13,7 +13,7 @@
 //!    and Coherence Rule 36 (`BatchWtMpnnNotZero`).
 //! 4. `TP53 P72R` (`RMPEAAPPVAPAPA`) vs oncogenic `R175H` on a diverged centroid with proline-rich
 //!    repeat indel across `ContextualParent`, `ForcedVariantParent`, 3-construct `Auto`, leading-
-//!    empty `Auto`, and end-to-end `audit_construct` (`reanchor_parent_anchored_top_defects`).
+//!    empty `Auto`, and end-to-end `audit_construct` (parent-anchored `primary_edit` reanchoring).
 //! 5. True 1-aa/3-aa deletions & insertions, compensating 1-del + 1-ins same-length variants, and
 //!    short-domain `< 90%` conservative ortholog fallback parity.
 //! 6. Locked DMS window (`window_cols > 0`, `top_single_mutants.is_empty()`) emitting
@@ -775,16 +775,10 @@ fn canary_tp53_p72r_vs_r175h_end_to_end_and_auto_lockstep() {
     let p72r_e = lb.iter().find(|e| e.construct_label == "P72R").unwrap();
     let r175h_e = lb.iter().find(|e| e.construct_label == "R175H").unwrap();
     assert_eq!(wt_e.mutated_sites, 0);
-    assert_eq!(wt_e.top_defect.as_deref(), Some("WT"));
+    assert_eq!(wt_e.primary_edit.as_deref(), None);
     assert_eq!(p72r_e.mutated_sites, 1);
-    assert!(
-        !p72r_e
-            .top_defect
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("DEL")
-    );
-    assert!(p72r_e.top_defect.as_deref().unwrap_or("").contains("P72R"));
+    let p72r_edit = p72r_e.primary_edit.as_deref().unwrap_or("");
+    assert!(!p72r_edit.starts_with("del") && p72r_edit.contains("P72R"));
     assert!(p72r_e.composite_score > r175h_e.composite_score);
     assert!(check_report_coherence(&rep).is_empty());
 
@@ -911,28 +905,28 @@ fn canary_parent_anchored_true_indels_and_path1_floor_parity() {
     assert_eq!(del3_e.mutated_sites, 3);
     assert!(
         del1_e
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
-            .contains("DEL 120^121 (-1aa")
+            .contains("del121 (-1aa")
     );
     assert!(
         del3_e
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
-            .contains("DEL 120^121 (-3aa")
+            .contains("del121-123 (-3aa")
     );
     assert!(
         ins1_e
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
             .contains("INS 120+1")
     );
     assert!(
         ins3_e
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
             .contains("INS 120+3")
@@ -941,12 +935,12 @@ fn canary_parent_anchored_true_indels_and_path1_floor_parity() {
     assert!(ins3_e.composite_score < ins1_e.composite_score);
     assert!(
         comp_e
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
-            .starts_with("DEL")
+            .starts_with("del")
             || comp_e
-                .top_defect
+                .primary_edit
                 .as_deref()
                 .unwrap_or("")
                 .starts_with("INS")

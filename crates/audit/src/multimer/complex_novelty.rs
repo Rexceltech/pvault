@@ -38,12 +38,40 @@ use std::collections::{BTreeMap, BTreeSet};
 /// (`< 50%`), which rank by `(identity_tier, cov_query DESC, tm_score DESC)` ahead of resolution.
 const MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT: u8 = 50;
 
+/// Closed 1-byte Stage-5 majority-coverage solved tier replacing raw `(Reverse<bool>, Reverse<bool>)`
+/// flags inside [`MonomerNoveltyTierKey::MajorityCoverage`] (`INV-W4C-RANK-SSOT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum MajorityNoveltySolvedTier {
+    /// Exact solved PDB match (`pct_id_1d >= 95 && cov_query >= 80`).
+    ExactSolved = 0,
+    /// Solved PDB match (`pct_id_1d >= 70 && cov_query >= 80`).
+    Solved = 1,
+    /// Majority-coverage homolog (`cov_query >= 50`, below solved bar).
+    Homolog = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<MajorityNoveltySolvedTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MajorityNoveltySolvedTier>>() == 1);
+
+impl MajorityNoveltySolvedTier {
+    #[inline]
+    const fn from_hit(pct_id_1d: u8, cov_query: u8) -> Self {
+        if pct_id_1d >= 95 && cov_query >= 80 {
+            Self::ExactSolved
+        } else if pct_id_1d >= 70 && cov_query >= 80 {
+            Self::Solved
+        } else {
+            Self::Homolog
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
 enum MonomerNoveltyTierKey {
     /// Full/majority-coverage hits (`cov_query >= 50%`): strict lockstep with `TemplateRankKey`.
     MajorityCoverage {
-        is_exact_solved: core::cmp::Reverse<bool>,
-        is_solved: core::cmp::Reverse<bool>,
+        solved_tier: MajorityNoveltySolvedTier,
         authority: MonomerAuthorityTier,
         tie: TemplatePostIdentityTieKey,
     },
@@ -108,32 +136,16 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         {
             continue;
         }
-        let base_rk = TemplateRankKey::from_structural_hit(
-            hit,
-            view_opt.as_ref(),
-            u16::try_from(hit.aln_len).unwrap_or(u16::MAX),
-            hit.cov_query,
-            hit.cov_target,
-        );
-        let rk = match (cid_opt, view_opt.as_ref()) {
-            (Some(cid), Some(view)) => {
-                base_rk.with_optional_ranking_policy_in_view(cid, view, policy_opt)
-            }
-            (Some(cid), None) => base_rk.with_optional_ranking_policy(cid, policy_opt),
-            (None, _) => base_rk,
-        };
+        let rk = TemplateRankKey::from_novelty_structural_hit(hit, view_opt.as_ref(), policy_opt);
         let tier = if hit.cov_query >= MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT {
-            let is_exact_solved = hit.pct_id_1d >= 95 && hit.cov_query >= 80;
-            let is_solved = hit.pct_id_1d >= 70 && hit.cov_query >= 80;
             MonomerNoveltyTierKey::MajorityCoverage {
-                is_exact_solved: core::cmp::Reverse(is_exact_solved),
-                is_solved: core::cmp::Reverse(is_solved),
+                solved_tier: MajorityNoveltySolvedTier::from_hit(hit.pct_id_1d, hit.cov_query),
                 authority: rk.monomer_authority_tier(),
                 tie: rk.post_identity_tie_key(),
             }
         } else {
             MonomerNoveltyTierKey::PartialDomain {
-                identity_tier: rk.identity_tier,
+                identity_tier: rk.authority.pre_species.identity_tier,
                 neg_cov_query: core::cmp::Reverse(hit.cov_query),
                 neg_tm_milli: hit_neg_tm_milli(hit.tm_score),
                 neg_pct_id_1d: core::cmp::Reverse(hit.pct_id_1d),

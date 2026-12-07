@@ -617,6 +617,7 @@ fn template_rank_key_five_level_accuracy_tier_ordering() {
             tm: 0.90,
         })
     };
+    let k_x18_cov95 = mk(8, "pdb100", 95, Some(1.80), None);
     let k_x18 = mk(1, "pdb100", 90, Some(1.80), None);
     let k_x18_mut99 = k_x18.with_coverage_and_identity(99, 90, 90, 90);
     let k_x24 = mk(2, "pdb100", 95, Some(2.40), None);
@@ -627,36 +628,39 @@ fn template_rank_key_five_level_accuracy_tier_ordering() {
     let k_afdb_lo = mk(7, "afdb_swissprot", 100, None, Some(55));
 
     assert_eq!(
-        k_x18.accuracy_tier,
+        k_x18.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::HighResExperimental
     );
     assert_eq!(
-        k_x24.accuracy_tier,
+        k_x24.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::HighResExperimental
     );
     assert_eq!(
-        k_x30.accuracy_tier,
+        k_x30.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::MediumResExperimental
     );
     assert_eq!(
-        k_afdb_hi.accuracy_tier,
+        k_afdb_hi.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::HighConfidencePredicted
     );
     assert_eq!(
-        k_nmr.accuracy_tier,
+        k_nmr.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::LowResOrNmrExperimental
     );
     assert_eq!(
-        k_em46.accuracy_tier,
+        k_em46.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::LowResOrNmrExperimental
     );
     assert_eq!(
-        k_afdb_lo.accuracy_tier,
+        k_afdb_lo.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::LowConfidencePredicted
     );
+    // Within equal HighResExperimental + 100% identity: higher coverage (95% @ 2.40 A) beats
+    // lower coverage (90% @ 1.80 A), while equal coverage breaks ties by sharper resolution.
     assert!(
-        k_x18 < k_x24
-            && k_x24 < k_x18_mut99
+        k_x18_cov95 < k_x24
+            && k_x24 < k_x18
+            && k_x18 < k_x18_mut99
             && k_x18_mut99 < k_x30
             && k_x30 < k_afdb_hi
             && k_afdb_hi < k_nmr
@@ -679,7 +683,7 @@ fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
         plddt: None,
         tm: 0.90,
     });
-    k_wt100_cross.assembly_partner_species_class =
+    k_wt100_cross.authority.partner_species_class =
         super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
     let k_mut99_same = rank_test_hit(TestHitSpec {
         cid: 11,
@@ -718,7 +722,7 @@ fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
         plddt: None,
         tm: 0.90,
     });
-    k_7dhi.assembly_partner_species_class =
+    k_7dhi.authority.partner_species_class =
         super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
     assert!(
         k_6kr8 < k_7dhi,
@@ -773,10 +777,10 @@ fn template_rank_key_modality_pure_quality_and_degenerate_resolutions() {
             tm: 0.90,
         });
         assert_eq!(
-            k.accuracy_tier,
+            k.authority.pre_species.accuracy_tier,
             StructuralAccuracyTier::LowResOrNmrExperimental
         );
-        assert_eq!(k.resolution_hundredths_key, u16::MAX);
+        assert_eq!(k.tie.resolution_hundredths_key, u16::MAX);
     }
 }
 
@@ -1102,7 +1106,7 @@ fn template_rank_key_decouples_cofactor_from_geometry_and_breaks_same_res_ties()
         "Higher-res WT apo (1.8 A) must strictly beat lower-res ADP+MG co-crystal (2.1 A)"
     );
     assert!(
-        !k_gsh_20.not_any_bio_holo && k_apo_18 < k_gsh_20,
+        k_gsh_20.tie.bio_holo_priority == super::BioHoloPriority::BioHolo && k_apo_18 < k_gsh_20,
         "Lower-res GSH (2.0 A) must NOT outrank better-resolution WT apo (1.8 A)"
     );
     assert!(
@@ -1944,9 +1948,12 @@ fn wave3_pillar_a_template_rank_key_p53_fus_and_same_species_heteromer() {
         3,
         100,
     );
-    assert_eq!(k_6snj.coverage_tier, TemplateCoverageTier::FoldedSubdomain);
     assert_eq!(
-        k_4fdd.coverage_tier,
+        k_6snj.authority.pre_species.coverage_tier,
+        TemplateCoverageTier::FoldedSubdomain
+    );
+    assert_eq!(
+        k_4fdd.authority.pre_species.coverage_tier,
         TemplateCoverageTier::ShortPeptideOrFragment
     );
     assert!(
@@ -1954,14 +1961,68 @@ fn wave3_pillar_a_template_rank_key_p53_fus_and_same_species_heteromer() {
         "FUS 24% folded domain 6SNJ must beat 3% peptide 4FDD"
     );
 
-    // 3. 3-tier AssemblyPartnerSpeciesClass: Standalone monomer (1EXR_A) < SameSpeciesHeteromer (9PCQ_B00A) < CrossSpeciesHeteromer (7DHI_R).
+    // 3. 4-tier AssemblyPartnerSpeciesClass: Standalone monomer (1EXR_A) < SameSpeciesHeteromer
+    //    (1DXT_B / 9PCQ_B00A) < NonAssembly1AsuCopy (1UIW_F) < CrossSpeciesHeteromer (7DHI_R).
     let mut k_mono = k_2xwr;
-    k_mono.assembly_partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
+    k_mono.authority.partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer;
     let mut k_same_het = k_2xwr;
-    k_same_het.assembly_partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesHeteromer;
+    k_same_het.authority.partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesHeteromer;
+    let mut k_non_asm1 = k_2xwr;
+    k_non_asm1.authority.partner_species_class = AssemblyPartnerSpeciesClass::NonAssembly1AsuCopy;
     let mut k_cross_het = k_2xwr;
-    k_cross_het.assembly_partner_species_class = AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
-    assert!(k_mono < k_same_het && k_same_het < k_cross_het);
+    k_cross_het.authority.partner_species_class =
+        AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+    assert!(k_mono < k_same_het && k_same_het < k_non_asm1 && k_non_asm1 < k_cross_het);
+}
+
+#[test]
+fn wave4c_b1_template_rank_key_coverage_before_resolution_hbb_regression() {
+    use super::AssemblyPartnerSpeciesClass;
+
+    // B1 P68871 HBB regression: 1DXT_B (100% cov, 1.70 A, SameSpeciesHeteromer) must beat
+    // both 1UIW_B (99% cov, 1.50 A, SameSpeciesHeteromer) and 1UIW_F (98% cov, 1.50 A,
+    // NonAssembly1AsuCopy) in Phase A TemplateRankKey AND Phase B/Stage 5 TemplatePostIdentityTieKey.
+    let mut k_1dxt_b = rank_test_hit(TestHitSpec {
+        cid: 870_677,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 100,
+        res: Some(1.70),
+        b_fac: Some(18.0),
+        plddt: None,
+        tm: 1.0,
+    });
+    k_1dxt_b.authority.partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesHeteromer;
+    let mut k_1uiw_b = rank_test_hit(TestHitSpec {
+        cid: 509_827,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 99,
+        res: Some(1.50),
+        b_fac: Some(12.0),
+        plddt: None,
+        tm: 0.995,
+    });
+    k_1uiw_b.authority.partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesHeteromer;
+    let mut k_1uiw_f = rank_test_hit(TestHitSpec {
+        cid: 525_212,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 98,
+        res: Some(1.50),
+        b_fac: Some(12.0),
+        plddt: None,
+        tm: 0.994,
+    });
+    k_1uiw_f.authority.partner_species_class = AssemblyPartnerSpeciesClass::NonAssembly1AsuCopy;
+    assert!(
+        k_1dxt_b < k_1uiw_b && k_1uiw_b < k_1uiw_f,
+        "1DXT_B (100% cov, 1.70 A) must beat 1UIW_B (99% cov, 1.50 A) and 1UIW_F (NonAssembly1AsuCopy)"
+    );
+    assert!(
+        k_1dxt_b.post_identity_tie_key() < k_1uiw_b.post_identity_tie_key(),
+        "TemplatePostIdentityTieKey must agree strictly with TemplateRankKey (coverage before sub-tier resolution)"
+    );
 }
 
 fn mk_test_asm1_op(
@@ -2633,4 +2694,224 @@ fn pinned_view_ranking_and_with_coverage_and_identity_exact_parity() {
             "select_best_index must match sort_by_key winner for perm {perm:?}"
         );
     }
+}
+
+#[derive(Copy, Clone)]
+struct Wave4cAsmChainSpec<'a> {
+    acc: &'a str,
+    sec: &'a str,
+    seq: &'a [Residue],
+    tax: u32,
+    res: Option<f32>,
+    asm_meta: pvault_core::types::RawChainAssemblyMeta,
+    eid: Option<u32>,
+}
+
+fn push_wave4c_asm_chain(pw: &mut StructureVaultWriter, s: Wave4cAsmChainSpec<'_>) {
+    let mut input =
+        make_synthetic_p3d_chain(s.acc, s.sec, s.seq, StructureSource::WwPdb, s.res, 20);
+    input.tax_id = TaxId::new(s.tax);
+    let mut prep =
+        StructureVaultWriter::prepare_chain_input_with_license(input, None).expect("prep");
+    prep.common.assembly_meta = s.asm_meta;
+    if let Some(id) = s.eid {
+        prep.common.assembly_entry_id = id;
+    }
+    pw.add_prepared_chain(prep).expect("add");
+}
+
+fn build_wave4c_b1_assembly_p3d(
+    dir: &std::path::Path,
+) -> (StructureVaultReader, Vec<Residue>, Vec<Residue>) {
+    use crate::service::colabfold::template_resolver::MIN_SP_MATURE_PROBE_LEN;
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let p3d_path = dir.join("wave4c_b1_assembly.p3d");
+    let parse_aa =
+        |b: &[u8]| -> Vec<Residue> { b.iter().filter_map(|&c| Residue::from_ascii(c)).collect() };
+    let seq147 = parse_aa(b"MVHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH");
+    let mature_hewl = parse_aa(b"KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL");
+    let short_mature: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .take(MIN_SP_MATURE_PROBE_LEN.saturating_sub(1))
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+
+    let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    let eid_dxt = pw
+        .register_assembly_entry(&[
+            mk_test_asm1_op(0, id_rot, [0.0; 3], "A"),
+            mk_test_asm1_op(1, id_rot, [5.5, 0.0, 0.0], "B"),
+        ])
+        .expect("eid_dxt");
+    let eid_uiw = pw
+        .register_assembly_entry(&[mk_test_asm1_op(2, id_rot, [0.0; 3], "A")])
+        .expect("eid_uiw");
+
+    let mk_meta = |hom: u16, tot: u16, flags: u8| RawChainAssemblyMeta {
+        assembly1_homomer_copies: hom,
+        assembly1_total_chains: tot,
+        flags,
+        reserved: [0; 3],
+    };
+    let in_asm1 = mk_meta(
+        1,
+        2,
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+    );
+    let not_in_asm1 = mk_meta(0, 4, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META);
+    let no_meta = mk_meta(0, 0, 0);
+    let add = |pw: &mut StructureVaultWriter,
+               (acc, sec, seq, tax, res): (&str, &str, &[Residue], u32, Option<f32>),
+               asm_meta,
+               eid| {
+        push_wave4c_asm_chain(
+            pw,
+            Wave4cAsmChainSpec {
+                acc,
+                sec,
+                seq,
+                tax,
+                res,
+                asm_meta,
+                eid,
+            },
+        );
+    };
+    add(
+        &mut pw,
+        ("1DXT_A", "P69905", &seq147[..141], 9606, Some(1.70)),
+        in_asm1,
+        Some(eid_dxt),
+    );
+    add(
+        &mut pw,
+        ("1DXT_B", "P68871", &seq147, 9606, Some(1.70)),
+        in_asm1,
+        Some(eid_dxt),
+    );
+    add(
+        &mut pw,
+        ("1UIW_A", "P69905", &seq147[..141], 9606, Some(1.50)),
+        in_asm1,
+        Some(eid_uiw),
+    );
+    add(
+        &mut pw,
+        ("1UIW_F", "P68871", &seq147[2..], 9606, Some(1.50)),
+        not_in_asm1,
+        Some(eid_uiw),
+    );
+    add(
+        &mut pw,
+        ("2VB1_A", "P00698", &mature_hewl, 9031, Some(0.65)),
+        no_meta,
+        None,
+    );
+    add(
+        &mut pw,
+        ("9SHT_A", "P99999", &short_mature, 9606, Some(1.20)),
+        no_meta,
+        None,
+    );
+    pw.finish(&p3d_path).expect("finish p3d");
+    (
+        StructureVaultReader::open_path(&p3d_path).expect("open p3d"),
+        mature_hewl,
+        short_mature,
+    )
+}
+
+#[test]
+fn wave4c_b1_non_assembly1_asu_copy_demoted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (reader, _, _) = build_wave4c_b1_assembly_p3d(dir.path());
+    let view = reader.index_view();
+    let cid_of = |acc: &str| {
+        P3dChainId::new(reader.metadata().lookup_accession(acc).expect(acc).get()).expect("cid")
+    };
+    let (cid_dxt_b, cid_uiw_f, cid_2vb1) = (cid_of("1DXT_B"), cid_of("1UIW_F"), cid_of("2VB1_A"));
+
+    let policy = super::TemplateRankingPolicy::new(
+        &reader,
+        None,
+        super::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+    );
+    let k_dxt =
+        super::TemplateRankKey::from_p3d_chain_in_view(cid_dxt_b, &view, 100, 147, 100, 100)
+            .with_ranking_policy_in_view(cid_dxt_b, &view, policy);
+    let k_uiw_f =
+        super::TemplateRankKey::from_p3d_chain_in_view(cid_uiw_f, &view, 100, 145, 98, 100)
+            .with_ranking_policy_in_view(cid_uiw_f, &view, policy);
+    let k_2vb1_no_meta =
+        super::TemplateRankKey::from_p3d_chain_in_view(cid_2vb1, &view, 100, 129, 100, 100)
+            .with_ranking_policy_in_view(cid_2vb1, &view, policy);
+
+    assert_eq!(
+        k_dxt.authority.partner_species_class,
+        super::AssemblyPartnerSpeciesClass::SameSpeciesHeteromer
+    );
+    assert_eq!(
+        k_uiw_f.authority.partner_species_class,
+        super::AssemblyPartnerSpeciesClass::NonAssembly1AsuCopy,
+        "has_assembly1_meta() && !in_assembly1() must classify as NonAssembly1AsuCopy"
+    );
+    assert_eq!(
+        k_2vb1_no_meta.authority.partner_species_class,
+        super::AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+        "!has_assembly1_meta() must stay SameSpeciesOrMonomer"
+    );
+    assert!(
+        k_dxt < k_uiw_f,
+        "Assembly-1 full-coverage 1DXT_B (100% cov, 1.70 A) must strictly outrank non-Assembly-1 truncated 1UIW_F (98% cov, 1.50 A)"
+    );
+}
+
+#[test]
+fn wave4c_b1_initiator_met_seq_hash_probed() {
+    use crate::service::colabfold::template_resolver::{
+        MIN_SP_MATURE_PROBE_LEN, SeqHashProbePolicy, for_each_seq_hash_p3d_candidate,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (reader, mature_hewl, short_mature) = build_wave4c_b1_assembly_p3d(dir.path());
+    let cid_of = |acc: &str| {
+        P3dChainId::new(reader.metadata().lookup_accession(acc).expect(acc).get()).expect("cid")
+    };
+    let (cid_2vb1, cid_short) = (cid_of("2VB1_A"), cid_of("9SHT_A"));
+
+    let mut m_hewl = Vec::with_capacity(mature_hewl.len() + 1);
+    m_hewl.push(Residue::M);
+    m_hewl.extend_from_slice(&mature_hewl);
+    let mut found_raw_only = Vec::new();
+    for_each_seq_hash_p3d_candidate(&reader, &m_hewl, SeqHashProbePolicy::RawOnly, |cid| {
+        found_raw_only.push(cid);
+    });
+    assert!(!found_raw_only.contains(&cid_2vb1));
+
+    let mut found_mature = Vec::new();
+    for_each_seq_hash_p3d_candidate(
+        &reader,
+        &m_hewl,
+        SeqHashProbePolicy::raw_and_sp_mature(None),
+        |cid| found_mature.push(cid),
+    );
+    assert!(found_mature.contains(&cid_2vb1));
+
+    let mut m_short = Vec::with_capacity(short_mature.len() + 1);
+    m_short.push(Residue::M);
+    m_short.extend_from_slice(&short_mature);
+    assert!(m_short.len() <= MIN_SP_MATURE_PROBE_LEN);
+    let mut found_short = Vec::new();
+    for_each_seq_hash_p3d_candidate(
+        &reader,
+        &m_short,
+        SeqHashProbePolicy::raw_and_sp_mature(None),
+        |cid| found_short.push(cid),
+    );
+    assert!(!found_short.contains(&cid_short));
 }

@@ -960,9 +960,9 @@ fn test_durbin_hmm_deletions_affine_dampening_and_truncations() {
     assert_eq!(lb[0].construct_label, "wt");
     assert!(
         lb[1]
-            .top_defect
+            .primary_edit
             .as_deref()
-            .is_some_and(|s| s.starts_with("DEL "))
+            .is_some_and(|s| s.starts_with("del"))
     );
 }
 
@@ -1014,7 +1014,7 @@ fn test_durbin_hmm_internal_insertions_monotonicity_and_terminal_tag_exemption()
     assert_eq!(lb[0].construct_label, "wt");
     assert!(
         lb[1]
-            .top_defect
+            .primary_edit
             .as_deref()
             .is_some_and(|s| s.starts_with("INS "))
     );
@@ -1451,7 +1451,7 @@ fn build_leader_offset_core_fixture() -> (HoistedClusterEpistasisTable, Vec<Resi
 }
 
 #[test]
-fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
+fn test_wave3a_format_primary_edit_construct_coords_and_cassette_offset() {
     let (table, centroid, core) = build_leader_offset_core_fixture();
     let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
     let env = table.aligned_centroid_envelope(&core);
@@ -1480,7 +1480,7 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
         .expect("s28a");
     assert!(
         bare_row
-            .top_defect
+            .primary_edit
             .as_deref()
             .is_some_and(|s| s.starts_with("S28A "))
     );
@@ -1508,7 +1508,7 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
         .expect("tagged");
     assert!(
         tagged_row
-            .top_defect
+            .primary_edit
             .as_deref()
             .is_some_and(|s| s.starts_with("S42A "))
     );
@@ -1518,17 +1518,19 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
         preproj[20 + i] = Some(aa);
     }
     let scan = table.collect_mutated_sites_with_insertions(&preproj, &[]);
-    let defect = super::parsers::TopDefectCandidate::from_projected_scan(
+    let edit = super::parsers::PrimaryEditCandidate::from_projected_scan(
         &scan.sites,
         scan.worst_single,
+        scan.best_positive_single,
         None,
     )
+    .expect("primary edit")
     .render();
-    assert!(defect.starts_with("S48A "));
+    assert!(edit.starts_with("S48A "));
 }
 
 #[test]
-fn test_wave3a_format_top_defect_construct_frame_indels() {
+fn test_wave3a_format_primary_edit_construct_frame_indels() {
     let (table, _, core) = build_leader_offset_core_fixture();
     let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
     let env = table.aligned_centroid_envelope(&core);
@@ -1560,7 +1562,7 @@ fn test_wave3a_format_top_defect_construct_frame_indels() {
         .expect("ins");
     assert!(
         ins_row
-            .top_defect
+            .primary_edit
             .as_deref()
             .is_some_and(|s| s.starts_with("INS 10+2 ("))
     );
@@ -1572,9 +1574,9 @@ fn test_wave3a_format_top_defect_construct_frame_indels() {
         .expect("del");
     assert!(
         del_row
-            .top_defect
+            .primary_edit
             .as_deref()
-            .is_some_and(|s| s.starts_with("DEL 10^11 (-1aa, "))
+            .is_some_and(|s| s.starts_with("del11 (-1aa, "))
     );
     assert_eq!(del_row.mutated_sites, 1);
 }
@@ -1643,7 +1645,7 @@ fn test_wave3a_two_mode_batch_ranking_auto_and_outliers() {
         BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
     );
     assert_eq!(lb_m1.entries[3].effect_class, None);
-    assert_eq!(lb_m1.entries[3].top_defect, None);
+    assert_eq!(lb_m1.entries[3].primary_edit, None);
 
     let lb_m2 = table
         .evaluate_construct_batch(&[
@@ -1732,7 +1734,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
             ],
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&gfp),
-                reference_envelope: Some((0, 49)),
+                reference_envelope: super::types::span0_from_inclusive(0, 49),
                 mpnn_context: None,
                 ..BatchEvalOptions::default()
             },
@@ -2141,7 +2143,7 @@ fn test_p2_3_parent_anchored_batch_mutated_sites_and_nucleotide_like_defect() {
         BatchVariantStatus::Outlier(BatchOutlierKind::NucleotideLike),
         "P2-3: M-prefixed DNA batch candidate must be flagged NucleotideLike"
     );
-    assert_eq!(dna_row.top_defect, None);
+    assert_eq!(dna_row.primary_edit, None);
 }
 
 fn synthetic_dirichlet_for_flat_msa(
@@ -3337,9 +3339,9 @@ fn test_mpnn_3d_only_batch_indel_monotonicity_and_orphan_dms() {
     assert!(batch.entries[1].composite_score.expect("del") < -10.0);
     assert!(
         batch.entries[1]
-            .top_defect
+            .primary_edit
             .as_deref()
-            .is_some_and(|s| s.starts_with("del_core("))
+            .is_some_and(|s| s.starts_with("del") && s.contains(" (core, "))
     );
     assert_eq!(batch.entries[2].construct_label, "outlier");
     assert!(batch.entries[2].status.is_outlier());
@@ -3680,8 +3682,8 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
             r_wt.ultraconserved_violations
         );
         assert_eq!(r_tag.mutated_sites, 0);
-        assert_eq!(r_wt.top_defect.as_deref(), Some("WT"));
-        assert_eq!(r_tag.top_defect.as_deref(), Some("WT"));
+        assert_eq!(r_wt.primary_edit.as_deref(), None);
+        assert_eq!(r_tag.primary_edit.as_deref(), None);
         assert_eq!(
             r_tag.effect_class,
             Some(MutationalEffectClass::NearlyNeutral)
@@ -3782,7 +3784,7 @@ fn rw3_batch_kras_divergent_ortholog_fallback_and_mpnn3d_only_parity() {
     assert_eq!(lb_mpnn.meta.ranking_mode, BatchRankingMode::ParentAnchored);
     assert!(by_m("his6_tev_wt").composite_score.expect("wt").abs() < 1e-6);
     assert_eq!(by_m("his6_tev_wt").mutated_sites, 0);
-    assert_eq!(by_m("his6_tev_wt").top_defect.as_deref(), Some("WT"));
+    assert_eq!(by_m("his6_tev_wt").primary_edit.as_deref(), None);
     assert_eq!(
         by_m("idr_crop_1_80").effect_class,
         Some(MutationalEffectClass::NearlyNeutral)
@@ -5882,7 +5884,7 @@ fn rm171_r2_overhang_indels_with_indel_3d_and_terminal_insertions_abstain() -> a
     // 1. Parent with an 8-aa C-terminal overhang strictly outside the MSA centroid, WITH active
     //    `indel_3d_context: Some(...)` (`has_indel_3d == true`). Both an overhang deletion and an
     //    overhang insertion MUST abstain (`UnscoredOutsideCoverage`, `composite_score: None`,
-    //    `msa_delta_e: None`, `top_defect: None`, non-empty `unscored_positions`).
+    //    `msa_delta_e: None`, `primary_edit: None`, non-empty `unscored_positions`).
     let parent_with_overhang = format!("{full_centroid}PPPPPPPP");
     let parent_res = extract_construct_residues_clean(&parent_with_overhang);
     let col_to_atom: Vec<Option<usize>> = (0..c_len).map(Some).collect();
@@ -5927,7 +5929,7 @@ fn rm171_r2_overhang_indels_with_indel_3d_and_terminal_insertions_abstain() -> a
         );
         assert!(row.composite_score.is_none());
         assert!(row.msa_delta_e.is_none());
-        assert!(row.top_defect.is_none());
+        assert!(row.primary_edit.is_none());
         assert!(!row.unscored_positions.is_empty());
     }
 
@@ -5959,7 +5961,7 @@ fn rm171_r2_overhang_indels_with_indel_3d_and_terminal_insertions_abstain() -> a
         );
         assert!(row.composite_score.is_none());
         assert!(row.msa_delta_e.is_none());
-        assert!(row.top_defect.is_none());
+        assert!(row.primary_edit.is_none());
         assert!(!row.unscored_positions.is_empty());
     }
     Ok(())
@@ -6039,7 +6041,7 @@ fn rm171_r3_tagged_initiator_met1_symmetry_and_indel_guard() -> anyhow::Result<(
         "1-aa C-term insertion vs tagged parent with intact Met1 must abstain: {row_a:?}"
     );
     assert!(row_a.composite_score.is_none());
-    assert!(row_a.top_defect.is_none());
+    assert!(row_a.primary_edit.is_none());
 
     // (b) Untagged parent vs tagged candidate retaining intact Met1 + 1-aa internal deletion:
     //     MUST NOT fabricate an N-terminal Met1 insertion in unscored_positions.
@@ -6079,7 +6081,7 @@ fn rm171_r3_tagged_initiator_met1_symmetry_and_indel_guard() -> anyhow::Result<(
         "tagged Met1-replaced + overhang-only deletion must abstain: {row_c:?}"
     );
     assert!(row_c.composite_score.is_none());
-    assert!(row_c.top_defect.is_none());
+    assert!(row_c.primary_edit.is_none());
     Ok(())
 }
 
@@ -6124,7 +6126,7 @@ fn rm171_r3_mpnn_3d_only_indel_3d_sites_unmodeled_deletion_zero_penalty() -> any
     );
 
     // Hybrid (unmodeled del(1..=3) + modeled neutral A21V at 0.0 nats):
-    // composite_score MUST be 0.0 (not -3.2) and top_defect MUST NOT blame del(1..=3).
+    // composite_score MUST be 0.0 (not -3.2) and primary_edit MUST NOT blame del1-3.
     let mut hybrid_bytes = del_only.as_bytes().to_vec();
     hybrid_bytes[17] = b'V'; // ref pos 21 (0-based 20 -> 17 after 3-aa N-del)
     let hybrid_seq = String::from_utf8(hybrid_bytes).expect("utf8");
@@ -6157,8 +6159,8 @@ fn rm171_r3_mpnn_3d_only_indel_3d_sites_unmodeled_deletion_zero_penalty() -> any
         "unmodeled deletion must contribute 0.0 bits even with indel_3d_sites: {hyb:?}"
     );
     assert!(
-        !hyb.top_defect.as_deref().unwrap_or("").starts_with("del"),
-        "top_defect must not blame unscored deletion: {hyb:?}"
+        !hyb.primary_edit.as_deref().unwrap_or("").starts_with("del"),
+        "primary_edit must not blame unscored deletion: {hyb:?}"
     );
     assert_eq!(hyb.unscored_positions.len(), 3);
     Ok(())
@@ -6212,7 +6214,7 @@ fn rm171_r3_mpnn_3d_only_overhang_internal_insertion_abstains() -> anyhow::Resul
         );
         assert!(oh.composite_score.is_none());
         assert!(oh.mpnn_3d_delta_e.is_none());
-        assert!(oh.top_defect.is_none());
+        assert!(oh.primary_edit.is_none());
         assert!(!oh.unscored_positions.is_empty());
 
         let ci = by("core_ins");
@@ -6372,7 +6374,7 @@ fn assert_cassette_batch_rows(entries: &[ConstructBatchRankEntry], ctx: &str) {
     };
     assert_eq!(by("wt").status, BatchVariantStatus::Scored, "{ctx} wt");
     assert_eq!(by("wt").mutated_sites, 0, "{ctx} wt");
-    assert_eq!(by("wt").top_defect.as_deref(), Some("WT"), "{ctx} wt");
+    assert_eq!(by("wt").primary_edit.as_deref(), None, "{ctx} wt");
 
     for (lbl, pos) in [("h5a", 5u16), ("q19a", 19u16)] {
         let row = by(lbl);
@@ -6387,7 +6389,7 @@ fn assert_cassette_batch_rows(entries: &[ConstructBatchRankEntry], ctx: &str) {
             vec![ConstructPos1::new(pos).expect("pos")],
             "{ctx} {lbl}"
         );
-        assert!(row.top_defect.is_none(), "{ctx} {lbl}");
+        assert!(row.primary_edit.is_none(), "{ctx} {lbl}");
         assert!(row.composite_score.is_none(), "{ctx} {lbl}");
     }
 
@@ -6399,7 +6401,7 @@ fn assert_cassette_batch_rows(entries: &[ConstructBatchRankEntry], ctx: &str) {
         vec![ConstructPos1::new(5).expect("pos5")],
         "{ctx} hybrid"
     );
-    assert_ne!(hybrid.top_defect.as_deref(), Some("WT"), "{ctx} hybrid");
+    assert_ne!(hybrid.primary_edit.as_deref(), Some("WT"), "{ctx} hybrid");
 
     for intact_swap in ["untagged", "hrv3c"] {
         let row = by(intact_swap);
@@ -6409,7 +6411,7 @@ fn assert_cassette_batch_rows(entries: &[ConstructBatchRankEntry], ctx: &str) {
             "{ctx} {intact_swap}"
         );
         assert_eq!(row.mutated_sites, 0, "{ctx} {intact_swap}");
-        assert_eq!(row.top_defect.as_deref(), Some("WT"), "{ctx} {intact_swap}");
+        assert_eq!(row.primary_edit.as_deref(), None, "{ctx} {intact_swap}");
         assert!(row.unscored_positions.is_empty(), "{ctx} {intact_swap}");
     }
 }
@@ -6610,11 +6612,11 @@ fn parent_anchored_mpnn_3d_only_site_track_frame_parity() {
             "{label}"
         );
         assert!(
-            hyb.top_defect
+            hyb.primary_edit
                 .as_deref()
                 .is_some_and(|d| d.starts_with("E31A")),
-            "{label}: expected expressed-frame E31A top_defect, got {:?}",
-            hyb.top_defect
+            "{label}: expected expressed-frame E31A primary_edit, got {:?}",
+            hyb.primary_edit
         );
         let site = hyb.site.as_deref().unwrap_or("");
         assert!(
@@ -6660,7 +6662,7 @@ fn parent_anchored_alt_tag_replacing_met1_preserves_tag_peel_symmetry() {
             row.mutated_sites, 0,
             "{dir}: intact swap replacing Met1 must be WT"
         );
-        assert_eq!(row.top_defect.as_deref(), Some("WT"), "{dir}");
+        assert_eq!(row.primary_edit.as_deref(), None, "{dir}");
         assert!(row.unscored_positions.is_empty(), "{dir}");
     }
 }
@@ -7473,7 +7475,7 @@ fn build_nit1_idr_low_plddt_fixture() -> Nit1Fixture {
 }
 
 #[test]
-fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_parity() {
+fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_primary_edit_parity() {
     let fx = build_nit1_idr_low_plddt_fixture();
     let [alt0, alt1, alt2, alt3] = fx.alts;
     let batch_ctx = BatchMpnnContext {
@@ -7530,16 +7532,16 @@ fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_pari
     let e_idr = by("idr_mut");
     let idr_comp = e_idr.composite_score.expect("idr comp");
     assert_eq!(e_idr.delta_e_epistatic, Some(0.0));
-    assert!((parse_defect(e_idr.top_defect.as_deref().expect("td")) - idr_comp).abs() < 0.015);
+    assert!((parse_defect(e_idr.primary_edit.as_deref().expect("pe")) - idr_comp).abs() < 0.015);
 
     let e_low = by("low_plddt_mut");
     let low_comp = e_low.composite_score.expect("low comp");
     assert_eq!(e_low.delta_e_epistatic, Some(0.0));
-    assert!((parse_defect(e_low.top_defect.as_deref().expect("td")) - low_comp).abs() < 0.015);
+    assert!((parse_defect(e_low.primary_edit.as_deref().expect("pe")) - low_comp).abs() < 0.015);
 
     let e_core = by("core_mut");
     let core_comp = e_core.composite_score.expect("core comp");
-    assert!((parse_defect(e_core.top_defect.as_deref().expect("td")) - core_comp).abs() < 0.015);
+    assert!((parse_defect(e_core.primary_edit.as_deref().expect("pe")) - core_comp).abs() < 0.015);
 
     assert!(
         by("core_double")
@@ -7549,9 +7551,9 @@ fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_pari
     let expected_core_code = format!("{}6{}", fx.wt[5].to_char(), alt2.to_char());
     assert!(
         by("idr_plus_core")
-            .top_defect
+            .primary_edit
             .as_deref()
-            .is_some_and(|td| td.starts_with(&expected_core_code))
+            .is_some_and(|pe| pe.starts_with(&expected_core_code))
     );
 
     let dms_raw = fx
@@ -7618,11 +7620,11 @@ fn assert_tem1_c75a_disulfide_guardrail(
         "disulfide-breaking C75A_like must fold Pace/Betz penalty into composite_score: {c75a:?}"
     );
     assert!(
-        c75a.top_defect
+        c75a.primary_edit
             .as_deref()
-            .is_some_and(|td| td.contains("SS-break")),
-        "C75A_like top_defect must report SS-break: {:?}",
-        c75a.top_defect
+            .is_some_and(|pe| pe.contains("SS-break")),
+        "C75A_like primary_edit must report SS-break: {:?}",
+        c75a.primary_edit
     );
     assert!(
         c75a.mpnn_3d_delta_e
@@ -7975,4 +7977,177 @@ fn wave4b_req1_template_mismatch_abstains_mode2_batch_single_and_dms() {
     .expect("mode2 dms");
     assert_eq!(dms.unaligned_positions, vec![6]);
     assert!(dms.top_single_mutants.is_empty());
+}
+
+#[test]
+fn wave4c_a9f_primary_edit_wt_null_beneficial_and_mixed() {
+    let centroid = parse_test_aa("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+    // Parent differs from centroid at pos 10 (R->A) and pos 20 (S->A) so reverting back to
+    // centroid is strictly beneficial (+score), while mutating pos 15 (V->W) is strongly deleterious.
+    let mut parent = centroid.clone();
+    parent[9] = Residue::A;
+    parent[19] = Residue::A;
+
+    let rows = vec![centroid.clone(); 80];
+    let mut dms = vec![[-3.0f32; 20]; centroid.len()];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+    }
+    dms[9][Residue::A.as_usize()] = -1.20;
+    dms[19][Residue::A.as_usize()] = -2.40;
+    dms[14][Residue::W.as_usize()] = -4.50;
+
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[], Some(dms));
+    let to_s = |s: &[Residue]| -> String { s.iter().map(|r| r.to_char()).collect() };
+
+    let mut ben_single = parent.clone();
+    ben_single[19] = Residue::S;
+
+    let mut ben_double = parent.clone();
+    ben_double[9] = centroid[9];
+    ben_double[19] = centroid[19];
+
+    let mut mixed = ben_double.clone();
+    mixed[14] = Residue::W;
+
+    let candidates = vec![
+        format!("WT:{}", to_s(&parent)),
+        format!("BEN1:{}", to_s(&ben_single)),
+        format!("BEN2:{}", to_s(&ben_double)),
+        format!("MIXED:{}", to_s(&mixed)),
+    ];
+    let lb = table
+        .evaluate_construct_batch_with_options(
+            &candidates,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&parent),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("batch eval");
+
+    let by_label = |lbl: &str| {
+        lb.entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl)
+    };
+
+    let wt = by_label("WT");
+    assert_eq!(wt.mutated_sites, 0);
+    assert_eq!(wt.primary_edit, None);
+    let wt_json = serde_json::to_value(wt).expect("wt json");
+    assert!(
+        wt_json.get("primary_edit").is_none() && wt_json.get("top_defect").is_none(),
+        "WT JSON must omit primary_edit and never emit legacy top_defect: {wt_json}"
+    );
+
+    let b1 = by_label("BEN1");
+    let b1_score = b1.composite_score.expect("b1 score");
+    assert!(b1_score > 2.0, "expected beneficial score, got {b1_score}");
+    assert_eq!(
+        b1.primary_edit.as_deref(),
+        Some(format!("A20S ({b1_score:+.2})").as_str())
+    );
+
+    let b2 = by_label("BEN2");
+    assert!(
+        b2.primary_edit
+            .as_deref()
+            .is_some_and(|s| s.starts_with("A20S (+")),
+        "expected strongest positive A20S, got {:?}",
+        b2.primary_edit
+    );
+
+    let mx = by_label("MIXED");
+    assert!(
+        mx.primary_edit
+            .as_deref()
+            .is_some_and(|s| s.starts_with("V15W (-")),
+        "expected worst deleterious V15W on mixed variant, got {:?}",
+        mx.primary_edit
+    );
+}
+
+#[test]
+fn wave4c_a9f_primary_edit_unified_hgvs_deletions() {
+    let centroid = parse_test_aa("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+    let rows = vec![centroid.clone(); 80];
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[], None);
+    let to_s = |s: &[Residue]| -> String { s.iter().map(|r| r.to_char()).collect() };
+
+    let mut del1 = centroid.clone();
+    del1.remove(25);
+    let mut del4 = centroid.clone();
+    del4.drain(25..29);
+
+    let candidates = vec![
+        format!("WT:{}", to_s(&centroid)),
+        format!("DEL1:{}", to_s(&del1)),
+        format!("DEL4:{}", to_s(&del4)),
+    ];
+    let lb = table
+        .evaluate_construct_batch_with_options(
+            &candidates,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&centroid),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("batch eval");
+
+    let by_label = |lbl: &str| {
+        lb.entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl)
+    };
+    let d1 = by_label("DEL1");
+    assert!(
+        d1.primary_edit
+            .as_deref()
+            .is_some_and(|s| s.starts_with("del26 (-1aa, -")),
+        "expected HGVS single-aa deletion `del26 (-1aa, ...)`, got {:?}",
+        d1.primary_edit
+    );
+    let d4 = by_label("DEL4");
+    assert!(
+        d4.primary_edit
+            .as_deref()
+            .is_some_and(|s| s.starts_with("del26-29 (-4aa, -")),
+        "expected HGVS multi-aa deletion `del26-29 (-4aa, ...)`, got {:?}",
+        d4.primary_edit
+    );
+
+    let ss_del = PrimaryEditCandidate::DisulfideBreak {
+        site: DisulfideBreakSite::DelSpan {
+            span: ConstructSpan1::from_raw_1based(68, 71).expect("68..=71"),
+        },
+        penalized_score: -3.25,
+    };
+    assert_eq!(ss_del.render(), "del68-71 (SS-break, -3.25)");
+
+    let ss_del_1 = PrimaryEditCandidate::DisulfideBreak {
+        site: DisulfideBreakSite::DelSpan {
+            span: ConstructSpan1::from_raw_1based(68, 68).expect("68..=68"),
+        },
+        penalized_score: -3.25,
+    };
+    assert_eq!(ss_del_1.render(), "del68 (SS-break, -3.25)");
+
+    let core_del_1 = PrimaryEditCandidate::Indel {
+        kind: PrimaryEditIndelKind::MpnnCoreDel {
+            span: ConstructSpan1::from_raw_1based(68, 68).expect("68..=68"),
+        },
+        score_bits: -1.50,
+    };
+    assert_eq!(core_del_1.render(), "del68 (core, -1.50)");
+
+    let core_del_4 = PrimaryEditCandidate::Indel {
+        kind: PrimaryEditIndelKind::MpnnCoreDel {
+            span: ConstructSpan1::from_raw_1based(68, 71).expect("68..=71"),
+        },
+        score_bits: -5.25,
+    };
+    assert_eq!(core_del_4.render(), "del68-71 (core, -5.25)");
 }

@@ -176,14 +176,14 @@ fn bug_1_6_explicit_deletion_preserves_exact_span_without_gotoh_shift() {
         .find(|e| e.construct_label == "DEL25_34")
         .expect("DEL25_34");
     assert_eq!(del_row.mutated_sites, 10);
-    let top = del_row.top_defect.as_deref().unwrap_or("");
+    let top = del_row.primary_edit.as_deref().unwrap_or("");
     assert!(
-        top.contains("DEL 24^25 (-10aa"),
-        "Expected exact del(25..=34) junction DEL 24^25 (-10aa) without Gotoh shift, got {top:?}"
+        top.contains("del25-34 (-10aa"),
+        "Expected exact HGVS del25-34 (-10aa) without Gotoh shift, got {top:?}"
     );
     assert!(
         !top.contains("27^28") && !top.contains("H25D"),
-        "Gotoh fabricated shift/substitution leaked into top_defect: {top:?}"
+        "Gotoh fabricated shift/substitution leaked into primary_edit: {top:?}"
     );
 
     // 2. Orphan Mpnn3dOnly batch with explicit_edits preserves exact del(25..=34), mutated_sites == 10.
@@ -206,10 +206,10 @@ fn bug_1_6_explicit_deletion_preserves_exact_span_without_gotoh_shift() {
         .find(|e| e.construct_label == "DEL25_34")
         .expect("DEL25_34");
     assert_eq!(mpnn_del.mutated_sites, 10);
-    let mpnn_top = mpnn_del.top_defect.as_deref().unwrap_or("");
+    let mpnn_top = mpnn_del.primary_edit.as_deref().unwrap_or("");
     assert!(
-        mpnn_top.contains("24^25") || mpnn_top.contains("25..=34") || mpnn_top.contains("25-34"),
-        "Orphan MPNN batch must preserve exact del(25..=34), got {mpnn_top:?}"
+        mpnn_top.starts_with("del25-34 ("),
+        "Orphan MPNN batch must preserve exact HGVS del25-34, got {mpnn_top:?}"
     );
 }
 
@@ -255,12 +255,12 @@ fn bug_1_6_tagged_expressed_parent_rebases_cargo_and_cassette_edits() {
     assert_eq!(del.status, BatchVariantStatus::Scored);
     assert_eq!(del.mutated_sites, 10);
     assert!(
-        del.top_defect
+        del.primary_edit
             .as_deref()
             .unwrap_or("")
-            .contains("DEL 44^45 (-10aa"),
-        "Tagged expressed cargo deletion must report expressed junction DEL 44^45 (-10aa), got {:?}",
-        del.top_defect
+            .contains("del45-54 (-10aa"),
+        "Tagged expressed cargo deletion must report expressed HGVS del45-54 (-10aa), got {:?}",
+        del.primary_edit
     );
 }
 
@@ -705,10 +705,10 @@ fn bug_1_6_untagged_orphan_mpnn_preserves_terminal_insertions() {
             entry.mutated_sites, 3,
             "{lbl} must preserve all 3 inserted residues"
         );
-        assert_ne!(
-            entry.top_defect.as_deref(),
-            Some("WT"),
-            "{lbl} must never be misreported as WT"
+        assert_eq!(
+            entry.primary_edit.as_deref(),
+            None,
+            "{lbl} must never be misreported as WT or scored edit"
         );
     }
 }
@@ -916,7 +916,7 @@ fn wave2_req2_disulfide_penalty_monotonicity_orphan_mpnn_and_streaming_parity() 
         Some(MutationalEffectClass::Destabilizing3d)
     );
     let expected_td = format!("C7{} (SS-break, {c7_score:+.2})", centroid[6].to_char());
-    assert_eq!(c7.top_defect.as_deref(), Some(expected_td.as_str()));
+    assert_eq!(c7.primary_edit.as_deref(), Some(expected_td.as_str()));
     for w in res.entries.windows(2) {
         assert!(w[0].composite_score.expect("hi") >= w[1].composite_score.expect("lo"));
     }
@@ -950,7 +950,7 @@ fn wave2_req2_disulfide_penalty_monotonicity_orphan_mpnn_and_streaming_parity() 
     assert!(mc7.breaks_3d_disulfide);
     assert!(mc7.composite_score.expect("mpnn score") <= types::DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
     assert!(
-        mc7.top_defect
+        mc7.primary_edit
             .as_deref()
             .is_some_and(|t| t.contains("SS-break"))
     );
@@ -1011,11 +1011,11 @@ fn wave2_req2_del1_23_masked_indel_sign_coherence_merge_and_cliff_free_core_cros
     );
     let expected_s23_str = format!("{s23:+.2}");
     assert!(
-        d23.top_defect
+        d23.primary_edit
             .as_deref()
-            .is_some_and(|td| td.contains(&expected_s23_str)),
-        "del1-23 top_defect {:?} must match composite_score {expected_s23_str}",
-        d23.top_defect
+            .is_some_and(|pe| pe.starts_with("del1-23 (-23aa, ") && pe.contains(&expected_s23_str)),
+        "del1-23 primary_edit {:?} must match HGVS del1-23 and composite_score {expected_s23_str}",
+        d23.primary_edit
     );
 
     // Multi-deletion merge: parent has two disjoint deletions (cols 8..10 and 16..18); candidate
@@ -1044,11 +1044,11 @@ fn wave2_req2_del1_23_masked_indel_sign_coherence_merge_and_cliff_free_core_cros
     let bs_str = format!("{bs:+.2}");
     assert!(
         bridge
-            .top_defect
+            .primary_edit
             .as_deref()
-            .is_some_and(|t| t.contains(&bs_str)),
-        "bridge top_defect {:?} must equal composite_score {bs_str}",
-        bridge.top_defect
+            .is_some_and(|t| t.starts_with("del9-14 (-6aa, ") && t.contains(&bs_str)),
+        "bridge primary_edit {:?} must equal composite_score {bs_str}",
+        bridge.primary_edit
     );
 }
 

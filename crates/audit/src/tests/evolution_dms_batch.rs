@@ -2189,14 +2189,14 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
 }
 
 #[test]
-fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
+fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let models = write_tiny_mpnn_model(tmp.path());
     let core_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let core_res = parse_res(core_str);
     let p3d = Arc::new(synth_helix_p3d(&core_res, "1ORPH_A", false));
 
-    // Singleton-cluster Mpnn3dOnly batch retains MPNN top_defect across reanchoring
+    // Singleton-cluster Mpnn3dOnly batch retains MPNN primary_edit across reanchoring
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID ORPHAN_1ROW\n#=GF AC PF99999\nSINGLE1/1-{} {core_str}\n//\n",
         core_res.len()
@@ -2253,12 +2253,11 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
         .iter()
         .find(|e| e.construct_label == "del_core")
         .expect("del_core")
-        .top_defect
+        .primary_edit
         .clone();
     assert!(
-        matches!(
-            del_before.as_deref(),
-            Some("del(16..=22)" | "del_core(16..=22)")
+        del_before.as_deref().is_some_and(
+            |s| s.starts_with("del16-22 (") && (s.contains("core, ") || s.contains("-7aa, "))
         ),
         "got {del_before:?}"
     );
@@ -3467,7 +3466,7 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
         .unwrap_or("");
     assert!(!rem_un.contains("uniref30_2601"));
 
-    // 2. Two-mode batch & 1-based top_defect parity
+    // 2. Two-mode batch & 1-based primary_edit parity
     let (_tmp, svc, wt_seqs) = build_polymorphic_audit_test_service();
     let wt_seq = &wt_seqs[0];
     let mut_seq = flip_aa(wt_seq, &[11], b'W', b'A');
@@ -3502,7 +3501,7 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
             lb[2].construct_label.as_str(),
             lb[2].status,
             lb[2].effect_class,
-            lb[2].top_defect.as_deref()
+            lb[2].primary_edit.as_deref()
         ),
         (
             "gfp_out",
@@ -3517,7 +3516,7 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
         lb.iter()
             .find(|e| e.construct_label == "m12")
             .expect("m12")
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
             .contains("12")
@@ -5409,13 +5408,13 @@ fn audit_adt_trust_parent_seeded_unrelated_pin_and_tagged_sequence_batch() {
         BatchVariantStatus::UnscoredOutsideCoverage
     );
     assert_eq!(by("h5a").unscored_positions, vec![cpos(5)]);
-    assert!(by("h5a").top_defect.is_none());
+    assert!(by("h5a").primary_edit.is_none());
     assert_eq!(
         by("q19a").status,
         BatchVariantStatus::UnscoredOutsideCoverage
     );
     assert_eq!(by("q19a").unscored_positions, vec![cpos(19)]);
-    assert!(by("q19a").top_defect.is_none());
+    assert!(by("q19a").primary_edit.is_none());
     assert_eq!(by("hybrid").status, BatchVariantStatus::Scored);
     assert_eq!(by("hybrid").mutated_sites, 2);
     assert_eq!(by("hybrid").unscored_positions, vec![cpos(5)]);
@@ -5448,7 +5447,7 @@ fn new02_explicit_parent_preserves_parent_anchored_mode_with_large_deletion() {
         .find(|e| e.construct_label == "WT")
         .expect("WT row");
     assert_eq!(wt_row.mutated_sites, 0);
-    assert_eq!(wt_row.top_defect.as_deref(), Some("WT"));
+    assert_eq!(wt_row.primary_edit.as_deref(), None);
     assert_eq!(wt_row.delta_mass_da, Some(0.0));
     assert_coherent(&rep, "new02 explicit parent del50");
 

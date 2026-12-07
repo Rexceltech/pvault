@@ -1519,7 +1519,7 @@ mod tests {
         assert!(leaderboard[2].composite_score.expect("s2") < -1.0);
         assert!(
             leaderboard[2]
-                .top_defect
+                .primary_edit
                 .as_deref()
                 .is_some_and(|s| s.contains('-'))
         );
@@ -1527,9 +1527,9 @@ mod tests {
         assert!(leaderboard[3].composite_score.expect("s3") < -1.0);
         assert!(
             leaderboard[3]
-                .top_defect
+                .primary_edit
                 .as_deref()
-                .is_some_and(|s| s.starts_with("DEL "))
+                .is_some_and(|s| s.starts_with("del"))
         );
 
         let oversized: Vec<String> = (0..129)

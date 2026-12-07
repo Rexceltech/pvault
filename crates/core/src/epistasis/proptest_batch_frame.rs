@@ -164,9 +164,9 @@ fn assert_entry_universal_invariants(
                     "{ctx_label}: Scored non-WT row has all mutations unscored: {row:?}"
                 );
                 prop_assert_ne!(
-                    row.top_defect.as_deref(),
+                    row.primary_edit.as_deref(),
                     Some("WT"),
-                    "{}: non-WT row reported top_defect=WT: {:?}",
+                    "{}: non-WT row reported primary_edit=WT: {:?}",
                     ctx_label,
                     row
                 );
@@ -174,6 +174,10 @@ fn assert_entry_universal_invariants(
                 prop_assert!(
                     cs.expect("checked").abs() < 1e-5,
                     "{ctx_label}: WT row had non-zero composite_score: {row:?}"
+                );
+                prop_assert!(
+                    row.primary_edit.is_none(),
+                    "{ctx_label}: WT row emitted non-None primary_edit: {row:?}"
                 );
                 prop_assert!(
                     row.unscored_positions.is_empty(),
@@ -191,7 +195,7 @@ fn assert_entry_universal_invariants(
             prop_assert!(row.delta_e_epistatic.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.mpnn_3d_delta_e.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.effect_class.is_none(), "{ctx_label}: {row:?}");
-            prop_assert!(row.top_defect.is_none(), "{ctx_label}: {row:?}");
+            prop_assert!(row.primary_edit.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.site.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(
                 row.mutated_sites > 0
@@ -206,7 +210,7 @@ fn assert_entry_universal_invariants(
             prop_assert!(row.delta_e_epistatic.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.mpnn_3d_delta_e.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.effect_class.is_none(), "{ctx_label}: {row:?}");
-            prop_assert!(row.top_defect.is_none(), "{ctx_label}: {row:?}");
+            prop_assert!(row.primary_edit.is_none(), "{ctx_label}: {row:?}");
             prop_assert!(row.site.is_none(), "{ctx_label}: {row:?}");
         }
     }
@@ -398,9 +402,9 @@ fn assert_msa_regime_invariants(
             row
         );
         prop_assert_eq!(
-            row.top_defect.as_deref(),
-            Some("WT"),
-            "WT defect: {:?} -> {:?}",
+            row.primary_edit.as_deref(),
+            None,
+            "WT primary_edit must be None: {:?} -> {:?}",
             case,
             row
         );
@@ -665,8 +669,8 @@ fn assert_mpnn_regime_invariants(
         );
         prop_assert_eq!(cand_row.mutated_sites, 0, "{:?} -> {:?}", case, cand_row);
         prop_assert_eq!(
-            cand_row.top_defect.as_deref(),
-            Some("WT"),
+            cand_row.primary_edit.as_deref(),
+            None,
             "{:?} -> {:?}",
             case,
             cand_row
@@ -737,11 +741,11 @@ fn assert_mpnn_regime_invariants(
         );
         prop_assert!(
             !cand_row
-                .top_defect
+                .primary_edit
                 .as_deref()
                 .unwrap_or("")
                 .starts_with("del"),
-            "hybrid top_defect blamed unscored del: {case:?} -> {cand_row:?}"
+            "hybrid primary_edit blamed unscored del: {case:?} -> {cand_row:?}"
         );
         prop_assert_eq!(cand_row.unscored_positions.len(), 3, "{:?}", cand_row);
     }

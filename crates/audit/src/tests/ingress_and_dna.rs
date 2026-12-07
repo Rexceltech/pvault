@@ -1167,7 +1167,7 @@ fn syn3_batch_stage0_validation_and_unanchored_divergent_anchor() {
                 pvault_core::epistasis::BatchVariantStatus::Outlier(
                     pvault_core::epistasis::BatchOutlierKind::InvalidSequenceInput
                 )
-            ) && row.top_defect.is_none()
+            ) && row.primary_edit.is_none()
                 && row.mutated_sites == 0
                 && row.composite_score.is_none()
                 && row.rank >= 3
@@ -1183,7 +1183,7 @@ fn syn3_batch_stage0_validation_and_unanchored_divergent_anchor() {
             pvault_core::epistasis::BatchVariantStatus::Outlier(
                 pvault_core::epistasis::BatchOutlierKind::EmptySequence
             )
-        ) && emp.top_defect.is_none()
+        ) && emp.primary_edit.is_none()
     );
     assert_coherent(&rep, "syn3 cold batch");
 
@@ -1205,7 +1205,7 @@ fn syn3_batch_stage0_validation_and_unanchored_divergent_anchor() {
                 .batch_leaderboard_meta
                 .as_ref()
                 .map(|m| m.ranking_mode),
-            r1.top_defect.as_deref()
+            r1.primary_edit.as_deref()
         ),
         (
             "kras_g12d",

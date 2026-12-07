@@ -897,10 +897,13 @@ fn append_batch_and_dms_audit_text(
                 .site
                 .as_deref()
                 .map_or_else(String::new, |s| format!(", site={s}"));
-            let defect_disp = row.top_defect.as_deref().unwrap_or("-");
+            let edit_disp = row
+                .primary_edit
+                .as_deref()
+                .unwrap_or(if row.mutated_sites == 0 { "WT" } else { "-" });
             let _ = writeln!(
                 out,
-                "    #{:<3} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}{mass_clause}, muts={}, ultra_viol={}, top_defect={defect_disp}{site_clause})",
+                "    #{:<3} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
                 row.rank,
                 row.construct_label,
                 fmt_opt(row.composite_score),

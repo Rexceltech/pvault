@@ -397,6 +397,7 @@ pub(super) struct MutatedSitesScan {
     pub(super) indel_events: Vec<ScoredIndelEvent>,
     pub(super) ultraconserved_violations: u16,
     pub(super) worst_single: Option<ProjectedMutatedSite>,
+    pub(super) best_positive_single: Option<ProjectedMutatedSite>,
     pub(super) worst_indel: Option<ProjectedIndelDefect>,
 }
 
@@ -1369,7 +1370,7 @@ impl HoistedClusterEpistasisTable {
     pub fn aligned_centroid_envelope(
         &self,
         construct_residues: &[Residue],
-    ) -> Option<(usize, usize)> {
+    ) -> Option<Span0<CentroidCol>> {
         let c_len = self.centroid_residues.len();
         if c_len == 0 || construct_residues.is_empty() {
             return None;
@@ -1390,7 +1391,8 @@ impl HoistedClusterEpistasisTable {
                 .filter(|&(a, b)| a == b)
                 .count();
             return (pct_id_from_counts(exact, n) >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT)
-                .then_some((0, n - 1));
+                .then(|| span0_from_inclusive(0, n - 1))
+                .flatten();
         }
         let mut first: Option<usize> = None;
         let mut last: Option<usize> = None;
@@ -1411,7 +1413,9 @@ impl HoistedClusterEpistasisTable {
         if aligned >= usize::from(GLOCAL_MIN_DOMAIN_LEN)
             && pct_id_from_counts(exact, aligned) >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT
         {
-            first.zip(last)
+            first
+                .zip(last)
+                .and_then(|(lo, hi)| span0_from_inclusive(lo, hi))
         } else {
             None
         }
@@ -1822,6 +1826,7 @@ impl HoistedClusterEpistasisTable {
             indel_events: Vec::new(),
             ultraconserved_violations: 0,
             worst_single: None,
+            best_positive_single: None,
             worst_indel: None,
         }
     }
@@ -2033,6 +2038,7 @@ impl HoistedClusterEpistasisTable {
         let mut delta_e_epistatic = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
+        let mut best_positive_single: Option<ProjectedMutatedSite> = None;
 
         for (col_idx, (&wt_aa, &mut_aa)) in self
             .centroid_residues
@@ -2071,8 +2077,14 @@ impl HoistedClusterEpistasisTable {
                     mut_aa,
                     indep_delta_e: site_delta,
                 };
-                if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
-                    worst_single = Some(candidate_site);
+                if site_delta < 0.0 {
+                    if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                        worst_single = Some(candidate_site);
+                    }
+                } else if site_delta.is_finite()
+                    && best_positive_single.is_none_or(|b| site_delta > b.indep_delta_e)
+                {
+                    best_positive_single = Some(candidate_site);
                 }
                 sites.push(candidate_site);
             }
@@ -2091,6 +2103,7 @@ impl HoistedClusterEpistasisTable {
             indel_events: Vec::new(),
             ultraconserved_violations,
             worst_single,
+            best_positive_single,
             worst_indel: None,
         }
     }
@@ -2147,6 +2160,7 @@ impl HoistedClusterEpistasisTable {
         let mut delta_e_epistatic = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
+        let mut best_positive_single: Option<ProjectedMutatedSite> = None;
 
         for (col_idx, (&wt_aa, maybe_mut)) in self
             .centroid_residues
@@ -2191,8 +2205,14 @@ impl HoistedClusterEpistasisTable {
                 mut_aa,
                 indep_delta_e: site_delta,
             };
-            if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
-                worst_single = Some(candidate_site);
+            if site_delta < 0.0 {
+                if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                    worst_single = Some(candidate_site);
+                }
+            } else if site_delta.is_finite()
+                && best_positive_single.is_none_or(|b| site_delta > b.indep_delta_e)
+            {
+                best_positive_single = Some(candidate_site);
             }
             sites.push(candidate_site);
         }
@@ -2209,6 +2229,7 @@ impl HoistedClusterEpistasisTable {
             indel_events: Vec::new(),
             ultraconserved_violations,
             worst_single,
+            best_positive_single,
             worst_indel: None,
         }
     }
@@ -3147,11 +3168,11 @@ mod wave_d2_glocal_tests {
             );
             assert_eq!(b.effect_class, Some(MutationalEffectClass::Destabilizing3d));
             assert!(
-                b.top_defect
+                b.primary_edit
                     .as_deref()
-                    .is_some_and(|td| td.contains("SS-break")),
-                "disulfide-breaking {lbl} top_defect must report SS-break: {:?}",
-                b.top_defect
+                    .is_some_and(|pe| pe.contains("SS-break")),
+                "disulfide-breaking {lbl} primary_edit must report SS-break: {:?}",
+                b.primary_edit
             );
         } else {
             assert_eq!(

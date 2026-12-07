@@ -15,7 +15,7 @@ pub use pvault_storage::p3d::{
 pub(crate) use resolve::filter_biological_cofactors;
 pub use resolve::{
     AfdbDisorderRankKey, AssemblyPartnerFilter, AssemblyPartnerSpeciesClass,
-    BidirectionalCompleteTier, ExactWtTier, FoldedCoreCompleteTier,
+    BidirectionalCompleteTier, BioHoloPriority, ExactWtTier, FoldedCoreCompleteTier,
     MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A, MonomerAssemblyPreference, MonomerAuthorityTier,
     PreSpeciesAuthorityTier, Pv3dAsm2OligomerContext, StructuralAccuracyTier,
     TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier, TemplatePostIdentityTieKey,

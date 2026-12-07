@@ -3,7 +3,7 @@
 use super::evaluator::ProjectedMutatedSite;
 use super::indel_hmm::{IndelDefectKind, ProjectedIndelDefect};
 use super::{MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS};
-use crate::types::Residue;
+use crate::types::{ConstructPos1, ConstructSpan1, Residue};
 use std::borrow::Cow;
 
 /// Strips arbitrary leading/trailing UTF-8 BOM (`\u{feff}`, Unicode category `Cf`) and
@@ -282,9 +282,9 @@ pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<crate::types::Constru
     Ok(span)
 }
 
-/// Formatting style for a single-site substitution in [`TopDefectCandidate`].
+/// Formatting style for a single-site substitution in [`PrimaryEditCandidate`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum TopDefectSubStyle {
+pub(super) enum PrimaryEditSubStyle {
     /// Standard composite / MSA bits readout: `"{ref}{pos}{cand} ({score:+.2})"`.
     Bits,
     /// 3D-only overhang under dual MSA+3D scoring: `"{ref}{pos}{cand} (3D:{ddg:+.2} nats)"`.
@@ -293,77 +293,57 @@ pub(super) enum TopDefectSubStyle {
     MpnnOnlyNats,
 }
 
-/// Closed indel descriptor for [`TopDefectCandidate::Indel`], preserving exact canonical wire
-/// formatting without premature `String` allocation during alignment scanning.
+/// Closed indel descriptor for [`PrimaryEditCandidate::Indel`], unifying all deletion rendering
+/// onto HGVS parent-frame shorthand (`del{start1}-{end1}` / `del{pos1}`) with typed
+/// [`ConstructSpan1`] / [`ConstructPos1`] coordinates and zero formatting booleans
+/// (`INV-W4C-PRIMARY-EDIT-4`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum TopDefectIndelKind {
-    DelInternal {
-        after1: u16,
-        before1: u16,
-        deleted_len: u16,
-    },
-    DelBefore {
-        before1: u16,
-        deleted_len: u16,
-        n_term_label: bool,
-    },
-    DelAfter {
-        after1: u16,
-        deleted_len: u16,
-        c_term_label: bool,
-    },
-    DelSpan {
-        start1: u16,
-        end1: u16,
-        include_len: bool,
-    },
+pub(super) enum PrimaryEditIndelKind {
+    /// Parent-frame deletion span (`del{start1}-{end1} (-{len}aa, {score:+.2})` or
+    /// `del{pos1} (-1aa, {score:+.2})`).
+    Del { span: ConstructSpan1 },
+    /// MPNN-only 3D buried-core deletion span (`del{start1}-{end1} (core, {score:+.2})` or
+    /// `del{pos1} (core, {score:+.2})`).
+    MpnnCoreDel { span: ConstructSpan1 },
+    /// Insertion after 1-based position (`INS {after}+{inserted_len} ({score:+.2})`).
     Ins {
-        after1: u16,
-        inserted_len: u16,
-    },
-    MpnnDel {
-        start1: u16,
-        end1: u16,
-        is_core: bool,
-    },
-    MpnnIns {
-        after1: u16,
-        inserted_len: u16,
+        after: ConstructPos1,
+        inserted_len: core::num::NonZeroU16,
     },
 }
 
-/// Primary disulfide-breaking edit descriptor for [`TopDefectCandidate::DisulfideBreak`].
+/// Primary disulfide-breaking edit descriptor for [`PrimaryEditCandidate::DisulfideBreak`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum DisulfideBreakSite {
     Sub {
         ref_aa: Residue,
-        pos1: u16,
+        pos: ConstructPos1,
         cand_aa: Residue,
     },
     DelSpan {
-        start1: u16,
-        end1: u16,
+        span: ConstructSpan1,
     },
     Generic,
 }
 
-/// Typed internal worst-defect candidate resolved strictly AFTER [`super::batch_eval::VariantVerdict`]
-/// assembly and rendered once at serialization (`INV-4`, making sign contradictions between
-/// `composite_score`, `effect_class`, and `top_defect` unrepresentable by construction).
+/// Typed internal primary-edit candidate resolved strictly AFTER [`super::batch_eval::VariantVerdict`]
+/// assembly and rendered once at serialization (`INV-4`, `INV-W4C-PRIMARY-EDIT-4`).
+///
+/// Wild-type rows (`mutated_sites == 0` in `ParentAnchored` mode) are represented strictly as
+/// `Option::None` so literal `"WT"` emission on the wire is unrepresentable by construction.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub(super) enum TopDefectCandidate {
-    WildType,
+pub(super) enum PrimaryEditCandidate {
     DivergentAnchor,
     Substitution {
         ref_aa: Residue,
-        pos1: u16,
+        pos: ConstructPos1,
         cand_aa: Residue,
         score_bits: f32,
         display_score: f32,
-        style: TopDefectSubStyle,
+        style: PrimaryEditSubStyle,
     },
     Indel {
-        kind: TopDefectIndelKind,
+        kind: PrimaryEditIndelKind,
         score_bits: f32,
     },
     DisulfideBreak {
@@ -372,13 +352,69 @@ pub(super) enum TopDefectCandidate {
     },
 }
 
-impl TopDefectCandidate {
-    /// Comparable severity score in bits (lower is more deleterious).
+/// Stack-only accumulator tracking the primary driving edit across all scored sites and indels of
+/// a variant (`INV-W4C-PRIMARY-EDIT-4`):
+/// - If any finite edit has `score_bits < 0.0`, resolves to the **worst deleterious** edit
+///   (minimum `score_bits`).
+/// - Otherwise (all finite edits have `score_bits >= 0.0`), resolves to the **strongest positive**
+///   edit (maximum `score_bits`).
+/// - If no finite scored edit was observed (WT or all-unscored), resolves to `None`.
+#[derive(Copy, Clone, Debug, Default)]
+pub(super) struct PrimaryEditTracker {
+    worst_deleterious: Option<PrimaryEditCandidate>,
+    best_non_negative: Option<PrimaryEditCandidate>,
+}
+
+impl PrimaryEditTracker {
+    #[inline]
+    pub(super) fn observe(&mut self, cand: PrimaryEditCandidate) {
+        let score = cand.score_bits();
+        if !score.is_finite() {
+            return;
+        }
+        if score < 0.0 {
+            if self
+                .worst_deleterious
+                .is_none_or(|cur| score < cur.score_bits())
+            {
+                self.worst_deleterious = Some(cand);
+            }
+        } else if self
+            .best_non_negative
+            .is_none_or(|cur| score > cur.score_bits())
+        {
+            self.best_non_negative = Some(cand);
+        }
+    }
+
+    #[inline]
+    pub(super) fn merge(&mut self, other: Self) {
+        if let Some(c) = other.worst_deleterious {
+            self.observe(c);
+        }
+        if let Some(c) = other.best_non_negative {
+            self.observe(c);
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn resolve(self) -> Option<PrimaryEditCandidate> {
+        if self.worst_deleterious.is_some() {
+            self.worst_deleterious
+        } else {
+            self.best_non_negative
+        }
+    }
+}
+
+impl PrimaryEditCandidate {
+    /// Comparable severity/benefit score in bits (negative is deleterious, non-negative is beneficial/neutral).
     #[inline]
     #[must_use]
     pub(super) const fn score_bits(self) -> f32 {
         match self {
-            Self::WildType | Self::DivergentAnchor => 0.0,
+            Self::DivergentAnchor => 0.0,
             Self::Substitution { score_bits, .. } | Self::Indel { score_bits, .. } => score_bits,
             Self::DisulfideBreak {
                 penalized_score, ..
@@ -386,15 +422,8 @@ impl TopDefectCandidate {
         }
     }
 
-    /// Returns `true` iff this candidate is the wild-type sentinel.
-    #[inline]
-    #[must_use]
-    pub(super) const fn is_wild_type(self) -> bool {
-        matches!(self, Self::WildType)
-    }
-
-    /// Resolves a single-edit defect's displayed score from the final `ParentAnchored` verdict so
-    /// `top_defect` and `composite_score` are guaranteed algebraically identical on single-edit
+    /// Resolves a single-edit candidate's displayed score from the final `ParentAnchored` verdict so
+    /// `primary_edit` and `composite_score` are guaranteed algebraically identical on single-edit
     /// variants (`INV-4`).
     #[inline]
     #[must_use]
@@ -406,28 +435,29 @@ impl TopDefectCandidate {
         match self {
             Self::Substitution {
                 ref_aa,
-                pos1,
+                pos,
                 cand_aa,
-                style: TopDefectSubStyle::Bits,
+                style: PrimaryEditSubStyle::Bits,
                 ..
             } => Self::Substitution {
                 ref_aa,
-                pos1,
+                pos,
                 cand_aa,
                 score_bits: composite_score,
                 display_score: composite_score,
-                style: TopDefectSubStyle::Bits,
+                style: PrimaryEditSubStyle::Bits,
             },
             Self::Substitution {
                 ref_aa,
-                pos1,
+                pos,
                 cand_aa,
                 display_score,
-                style: style @ (TopDefectSubStyle::Overhang3dNats | TopDefectSubStyle::MpnnOnlyNats),
+                style:
+                    style @ (PrimaryEditSubStyle::Overhang3dNats | PrimaryEditSubStyle::MpnnOnlyNats),
                 ..
             } => Self::Substitution {
                 ref_aa,
-                pos1,
+                pos,
                 cand_aa,
                 score_bits: composite_score,
                 display_score: mpnn_3d_delta_e
@@ -443,140 +473,131 @@ impl TopDefectCandidate {
         }
     }
 
-    /// Constructs a [`TopDefectCandidate`] from centroid-projected mutated sites and indel scan
-    /// outputs (used on Mode 2 / `DivergentOrtholog` or standalone projected scans).
+    /// Constructs a [`PrimaryEditCandidate`] from centroid-projected mutated sites and indel scan
+    /// outputs (used on Mode 2 / `DivergentOrtholog` or standalone projected scans), selecting the
+    /// worst deleterious edit when any edit is `< 0.0`, else the strongest positive edit, or `None`
+    /// on WT (`INV-W4C-PRIMARY-EDIT-4`).
     #[must_use]
     pub(super) fn from_projected_scan(
         sites: &[ProjectedMutatedSite],
         worst_single: Option<ProjectedMutatedSite>,
+        best_positive_single: Option<ProjectedMutatedSite>,
         worst_indel: Option<ProjectedIndelDefect>,
-    ) -> Self {
-        let best_sub_score = worst_single.map_or(f32::INFINITY, |s| s.indep_delta_e);
+    ) -> Option<Self> {
+        let mut tracker = PrimaryEditTracker::default();
         if let Some(indel) = worst_indel
-            && (sites.is_empty() || indel.penalty_bits < best_sub_score)
+            && let Some(cand) = Self::from_projected_indel(indel)
         {
-            return Self::from_projected_indel(indel);
+            tracker.observe(cand);
         }
-        if sites.is_empty() {
-            return Self::WildType;
+        let mut observe_site = |site: ProjectedMutatedSite| {
+            let raw_pos1 = u16::try_from(site.display_pos_1based()).unwrap_or(u16::MAX);
+            if let Some(pos) = ConstructPos1::new(raw_pos1.max(1)) {
+                tracker.observe(Self::Substitution {
+                    ref_aa: site.wt_aa,
+                    pos,
+                    cand_aa: site.mut_aa,
+                    score_bits: site.indep_delta_e,
+                    display_score: site.indep_delta_e,
+                    style: PrimaryEditSubStyle::Bits,
+                });
+            }
+        };
+        if let Some(s) = worst_single {
+            observe_site(s);
         }
-        if let Some(single) = worst_single {
-            return Self::Substitution {
-                ref_aa: single.wt_aa,
-                pos1: u16::try_from(single.display_pos_1based()).unwrap_or(u16::MAX),
-                cand_aa: single.mut_aa,
-                score_bits: single.indep_delta_e,
-                display_score: single.indep_delta_e,
-                style: TopDefectSubStyle::Bits,
-            };
+        if let Some(s) = best_positive_single {
+            observe_site(s);
         }
-        Self::WildType
+        for &site in sites {
+            observe_site(site);
+        }
+        tracker.resolve()
     }
 
     #[must_use]
-    fn from_projected_indel(indel: ProjectedIndelDefect) -> Self {
+    fn from_projected_indel(indel: ProjectedIndelDefect) -> Option<Self> {
         let kind = match indel.kind {
             IndelDefectKind::Deletion {
                 start_col_1based,
                 end_col_1based,
-                construct_after_pos,
-                construct_before_pos,
+                ..
             } => {
-                let deleted_len = end_col_1based
-                    .saturating_sub(start_col_1based)
-                    .saturating_add(1);
-                match (construct_after_pos, construct_before_pos) {
-                    (Some(after), Some(before)) => TopDefectIndelKind::DelInternal {
-                        after1: after.get(),
-                        before1: before.get(),
-                        deleted_len,
-                    },
-                    (None, Some(before)) => TopDefectIndelKind::DelBefore {
-                        before1: before.get(),
-                        deleted_len,
-                        n_term_label: true,
-                    },
-                    (Some(after), None) => TopDefectIndelKind::DelAfter {
-                        after1: after.get(),
-                        deleted_len,
-                        c_term_label: true,
-                    },
-                    (None, None) => TopDefectIndelKind::DelSpan {
-                        start1: start_col_1based,
-                        end1: end_col_1based,
-                        include_len: false,
-                    },
-                }
+                let s1 = start_col_1based.max(1);
+                let e1 = end_col_1based.max(s1);
+                let span = ConstructSpan1::from_raw_1based(s1, e1)?;
+                PrimaryEditIndelKind::Del { span }
             }
             IndelDefectKind::Insertion {
                 after_col_1based,
                 after_construct_pos,
                 inserted_len,
-            } => TopDefectIndelKind::Ins {
-                after1: after_construct_pos
-                    .map_or(after_col_1based, crate::types::ConstructPos1::get),
-                inserted_len,
-            },
+            } => {
+                let after =
+                    after_construct_pos.or_else(|| ConstructPos1::new(after_col_1based.max(1)))?;
+                let len = core::num::NonZeroU16::new(inserted_len)?;
+                PrimaryEditIndelKind::Ins {
+                    after,
+                    inserted_len: len,
+                }
+            }
         };
-        Self::Indel {
+        Some(Self::Indel {
             kind,
             score_bits: indel.penalty_bits,
-        }
+        })
     }
 
     /// Single-point canonical wire renderer invoked strictly after final verdict assembly.
     #[must_use]
     pub(super) fn render(self) -> String {
         match self {
-            Self::WildType => "WT".to_owned(),
             Self::DivergentAnchor => "ANCHOR".to_owned(),
             Self::Substitution {
                 ref_aa,
-                pos1,
+                pos,
                 cand_aa,
                 display_score,
                 style,
                 ..
             } => match style {
-                TopDefectSubStyle::Bits => format!(
-                    "{}{}{} ({display_score:+.2})",
+                PrimaryEditSubStyle::Bits => format!(
+                    "{}{pos}{} ({display_score:+.2})",
                     ref_aa.to_char(),
-                    pos1,
                     cand_aa.to_char()
                 ),
-                TopDefectSubStyle::Overhang3dNats => format!(
-                    "{}{}{} (3D:{display_score:+.2} nats)",
+                PrimaryEditSubStyle::Overhang3dNats => format!(
+                    "{}{pos}{} (3D:{display_score:+.2} nats)",
                     ref_aa.to_char(),
-                    pos1,
                     cand_aa.to_char()
                 ),
-                TopDefectSubStyle::MpnnOnlyNats => format!(
-                    "{}{}{} (MPNN={display_score:+.2} nats)",
+                PrimaryEditSubStyle::MpnnOnlyNats => format!(
+                    "{}{pos}{} (MPNN={display_score:+.2} nats)",
                     ref_aa.to_char(),
-                    pos1,
                     cand_aa.to_char()
                 ),
             },
-            Self::Indel { kind, score_bits } => render_indel_defect(kind, score_bits),
+            Self::Indel { kind, score_bits } => render_indel_edit(kind, score_bits),
             Self::DisulfideBreak {
                 site,
                 penalized_score,
             } => match site {
                 DisulfideBreakSite::Sub {
                     ref_aa,
-                    pos1,
+                    pos,
                     cand_aa,
                 } => format!(
-                    "{}{}{} (SS-break, {penalized_score:+.2})",
+                    "{}{pos}{} (SS-break, {penalized_score:+.2})",
                     ref_aa.to_char(),
-                    pos1,
                     cand_aa.to_char()
                 ),
-                DisulfideBreakSite::DelSpan { start1, end1 } => {
-                    if start1 == end1 {
-                        format!("del{start1} (SS-break, {penalized_score:+.2})")
+                DisulfideBreakSite::DelSpan { span } => {
+                    let s1 = span.start_1based();
+                    let e1 = span.end_1based();
+                    if s1 == e1 {
+                        format!("del{s1} (SS-break, {penalized_score:+.2})")
                     } else {
-                        format!("del{start1}-{end1} (SS-break, {penalized_score:+.2})")
+                        format!("del{s1}-{e1} (SS-break, {penalized_score:+.2})")
                     }
                 }
                 DisulfideBreakSite::Generic => format!("SS-break ({penalized_score:+.2})"),
@@ -585,67 +606,30 @@ impl TopDefectCandidate {
     }
 }
 
-fn render_indel_defect(kind: TopDefectIndelKind, score_bits: f32) -> String {
+fn render_indel_edit(kind: PrimaryEditIndelKind, score_bits: f32) -> String {
     match kind {
-        TopDefectIndelKind::DelInternal {
-            after1,
-            before1,
-            deleted_len,
-        } => format!("DEL {after1}^{before1} (-{deleted_len}aa, {score_bits:+.2})"),
-        TopDefectIndelKind::DelBefore {
-            before1,
-            deleted_len,
-            n_term_label,
-        } => {
-            if n_term_label {
-                format!("DEL N-term<{before1} (-{deleted_len}aa, {score_bits:+.2})")
+        PrimaryEditIndelKind::Del { span } => {
+            let s1 = span.start_1based();
+            let e1 = span.end_1based();
+            let del_len = span.len();
+            if s1 == e1 {
+                format!("del{s1} (-1aa, {score_bits:+.2})")
             } else {
-                format!("DEL ^{before1} (-{deleted_len}aa, {score_bits:+.2})")
+                format!("del{s1}-{e1} (-{del_len}aa, {score_bits:+.2})")
             }
         }
-        TopDefectIndelKind::DelAfter {
-            after1,
-            deleted_len,
-            c_term_label,
-        } => {
-            if c_term_label {
-                format!("DEL C-term>{after1} (-{deleted_len}aa, {score_bits:+.2})")
+        PrimaryEditIndelKind::MpnnCoreDel { span } => {
+            let s1 = span.start_1based();
+            let e1 = span.end_1based();
+            if s1 == e1 {
+                format!("del{s1} (core, {score_bits:+.2})")
             } else {
-                format!("DEL {after1}^ (-{deleted_len}aa, {score_bits:+.2})")
+                format!("del{s1}-{e1} (core, {score_bits:+.2})")
             }
         }
-        TopDefectIndelKind::DelSpan {
-            start1,
-            end1,
-            include_len,
-        } => {
-            if include_len {
-                let del_len = end1.saturating_sub(start1).saturating_add(1);
-                format!("DEL {start1}..{end1} (-{del_len}aa, {score_bits:+.2})")
-            } else if start1 == end1 {
-                format!("DEL {start1} ({score_bits:+.2})")
-            } else {
-                format!("DEL {start1}..{end1} ({score_bits:+.2})")
-            }
-        }
-        TopDefectIndelKind::Ins {
-            after1,
+        PrimaryEditIndelKind::Ins {
+            after,
             inserted_len,
-        } => format!("INS {after1}+{inserted_len} ({score_bits:+.2})"),
-        TopDefectIndelKind::MpnnDel {
-            start1,
-            end1,
-            is_core,
-        } => {
-            if is_core {
-                format!("del_core({start1}..={end1})")
-            } else {
-                format!("del({start1}..={end1})")
-            }
-        }
-        TopDefectIndelKind::MpnnIns {
-            after1,
-            inserted_len,
-        } => format!("ins({after1}+{inserted_len})"),
+        } => format!("INS {after}+{inserted_len} ({score_bits:+.2})"),
     }
 }

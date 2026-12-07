@@ -19,7 +19,7 @@ use super::mpnn_ensemble::{
 use super::mutation_spec::ExplicitParentEditAlignment;
 use super::parent_projection::{ParentCentroidProjection, ParentMediatedProjectionMode};
 use super::parsers::{
-    DisulfideBreakSite, TopDefectCandidate, parse_labeled_construct_sequence_tolerant_into,
+    DisulfideBreakSite, PrimaryEditCandidate, parse_labeled_construct_sequence_tolerant_into,
 };
 use super::potts::{MAX_POTTS_ACTIVE_COLS, PottsDirectCouplingModel};
 use super::site_context::{
@@ -658,7 +658,7 @@ impl PreparedBatchEvaluator<'_> {
 
     /// Streams an arbitrary-length slice of candidate sequences under an active clade-valid
     /// [`BatchParentPolicy::ForcedVariantParent`] anchor, appending `f64::from(composite_score)` in
-    /// exact input index order into `out_scores` with zero per-variant `at_col`/`top_defect` retention.
+    /// exact input index order into `out_scores` with zero per-variant `at_col`/`primary_edit` retention.
     ///
     /// Fails closed with `Err` if [`Self::is_forced_parent_active`] is `false`.
     pub fn evaluate_forced_parent_scores_into(
@@ -918,7 +918,7 @@ struct ResolvedBatchParent<'a> {
     parent_raw_residues: Option<&'a [Residue]>,
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     effective_policy: BatchParentPolicy<'a>,
-    effective_env: Option<(usize, usize)>,
+    effective_env: Option<Span0<CentroidCol>>,
 }
 
 /// Minimal per-candidate scalar evaluation outcome shared by `evaluate_batch` and
@@ -938,7 +938,7 @@ struct CandidateCoreOutcome {
     stripped_len: usize,
     stripped_n_cassette: bool,
     stripped_c_cassette: bool,
-    top_defect: Option<TopDefectCandidate>,
+    primary_edit: Option<PrimaryEditCandidate>,
 }
 
 #[derive(Copy, Clone)]
@@ -981,7 +981,7 @@ struct EvaluatedBatchCandidate {
     indel_events: Vec<ScoredIndelEvent>,
     ultraconserved_violations: u16,
     outlier_kind: Option<BatchOutlierKind>,
-    top_defect: Option<TopDefectCandidate>,
+    primary_edit: Option<PrimaryEditCandidate>,
 }
 
 impl HoistedClusterEpistasisTable {
@@ -996,12 +996,12 @@ impl HoistedClusterEpistasisTable {
     }
 
     /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table using an
-    /// optional fixed primary-construct `reference_envelope = Some((first_col, last_col))`
-    /// (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`, `INV-W3A-3`).
+    /// optional fixed primary-construct `reference_envelope` (`Span0<CentroidCol>`,
+    /// `INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`, `INV-W3A-3`).
     pub fn evaluate_construct_batch_with_reference_envelope(
         &self,
         construct_seqs: &[String],
-        reference_envelope: Option<(usize, usize)>,
+        reference_envelope: Option<Span0<CentroidCol>>,
     ) -> anyhow::Result<BatchEvalResult> {
         self.evaluate_construct_batch_with_options(
             construct_seqs,
@@ -1040,14 +1040,13 @@ impl HoistedClusterEpistasisTable {
         );
 
         let (scope, ref_span_len) = match effective_env {
-            Some((first, last))
-                if last >= first && last - first + 1 >= usize::from(GLOCAL_MIN_DOMAIN_LEN) =>
-            {
-                (
-                    DeletionFrameScope::FixedReferenceEnvelope(first, last),
-                    last - first + 1,
-                )
-            }
+            Some(env) if env.len() >= usize::from(GLOCAL_MIN_DOMAIN_LEN) => (
+                DeletionFrameScope::FixedReferenceEnvelope(
+                    env.start_usize(),
+                    env.end_usize().saturating_sub(1),
+                ),
+                env.len(),
+            ),
             _ => (DeletionFrameScope::Global, c_len),
         };
         let min_aligned_cols = min_batch_aligned_cols(ref_span_len);
@@ -1196,7 +1195,9 @@ impl HoistedClusterEpistasisTable {
             .map(|(_, proj)| proj)
     }
 
-    fn resolved_auto_parent<'a>(effective_env: Option<(usize, usize)>) -> ResolvedBatchParent<'a> {
+    fn resolved_auto_parent<'a>(
+        effective_env: Option<Span0<CentroidCol>>,
+    ) -> ResolvedBatchParent<'a> {
         ResolvedBatchParent {
             validated_parent: None,
             parent_projection: None,
@@ -1218,10 +1219,11 @@ impl HoistedClusterEpistasisTable {
             BatchParentPolicy::ContextualParent(r) | BatchParentPolicy::ForcedVariantParent(r) => r,
         };
         let preliminary_scope = match opts.reference_envelope {
-            Some((first, last))
-                if last >= first && last - first + 1 >= usize::from(GLOCAL_MIN_DOMAIN_LEN) =>
-            {
-                DeletionFrameScope::FixedReferenceEnvelope(first, last)
+            Some(env) if env.len() >= usize::from(GLOCAL_MIN_DOMAIN_LEN) => {
+                DeletionFrameScope::FixedReferenceEnvelope(
+                    env.start_usize(),
+                    env.end_usize().saturating_sub(1),
+                )
             }
             _ => DeletionFrameScope::Global,
         };
@@ -1773,7 +1775,7 @@ impl HoistedClusterEpistasisTable {
             stripped_len: 0,
             stripped_n_cassette: false,
             stripped_c_cassette: false,
-            top_defect: None,
+            primary_edit: None,
         }
     }
 
@@ -1901,13 +1903,16 @@ impl HoistedClusterEpistasisTable {
             || (clade_pct_id < MIN_BATCH_CLADE_HOMOLOGY_PCT
                 && parent_pct_id.is_none_or(|p| p < MIN_BATCH_CLADE_HOMOLOGY_PCT));
         let outlier_kind = is_unaligned_outlier.then_some(BatchOutlierKind::UnalignedOutlier);
-        let top_defect = (!is_unaligned_outlier).then(|| {
-            TopDefectCandidate::from_projected_scan(
-                &scan.sites,
-                scan.worst_single,
-                scan.worst_indel,
-            )
-        });
+        let primary_edit = (!is_unaligned_outlier)
+            .then(|| {
+                PrimaryEditCandidate::from_projected_scan(
+                    &scan.sites,
+                    scan.worst_single,
+                    scan.best_positive_single,
+                    scan.worst_indel,
+                )
+            })
+            .flatten();
         let totals = self.resolve_batch_candidate_totals(
             is_unaligned_outlier,
             &scratch.at_col_buf,
@@ -1930,7 +1935,7 @@ impl HoistedClusterEpistasisTable {
             stripped_len: stripped.slice.len(),
             stripped_n_cassette: stripped.stripped_n_cassette,
             stripped_c_cassette: stripped.stripped_c_cassette,
-            top_defect,
+            primary_edit,
         }
     }
 
@@ -1999,7 +2004,7 @@ impl HoistedClusterEpistasisTable {
             indel_events: core.indel_events,
             ultraconserved_violations: core.ultraconserved_violations,
             outlier_kind: core.outlier_kind,
-            top_defect: core.top_defect,
+            primary_edit: core.primary_edit,
         }
     }
 }
@@ -2647,7 +2652,7 @@ pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> Constru
         ultraconserved_violations: spec.ultraconserved_violations,
         effect_class: None,
         unscored_positions: spec.unscored_positions,
-        top_defect: None,
+        primary_edit: None,
         site,
         delta_mass_da: spec.delta_mass_da,
         breaks_3d_disulfide: false,
@@ -2658,14 +2663,14 @@ pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> Constru
 
 /// Canonical post-scoring verdict assembled inside [`scored_batch_rank_entry`] (`INV-3`, `INV-4`),
 /// folding the Pace et al. (1988) / Betz (1993) 3D disulfide breakage penalty directly into
-/// `composite_score` and resolving typed [`TopDefectCandidate`] strictly after final verdict
+/// `composite_score` and resolving typed [`PrimaryEditCandidate`] strictly after final verdict
 /// assembly so leaderboard ordering is strictly monotonic in `composite_score DESC`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(super) struct VariantVerdict {
     pub(super) composite_score: Option<f32>,
     pub(super) effect_class: Option<MutationalEffectClass>,
     pub(super) breaks_3d_disulfide: bool,
-    pub(super) top_defect: Option<TopDefectCandidate>,
+    pub(super) primary_edit: Option<PrimaryEditCandidate>,
 }
 
 /// Cohesive specification for assembling a `Scored` [`ConstructBatchRankEntry`] shared across
@@ -2680,7 +2685,7 @@ pub(super) struct ScoredBatchEntrySpec {
     pub(super) ultraconserved_violations: u16,
     pub(super) effect_class: Option<MutationalEffectClass>,
     pub(super) unscored_positions: Vec<ConstructPos1>,
-    pub(super) top_defect: Option<TopDefectCandidate>,
+    pub(super) primary_edit: Option<PrimaryEditCandidate>,
     pub(super) disulfide_break_site: Option<DisulfideBreakSite>,
     pub(super) site_annotation: BatchSiteAnnotation,
     pub(super) delta_mass_da: Option<f64>,
@@ -2709,28 +2714,28 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
     let effect_class = spec
         .effect_class
         .map(|ec| ec.with_3d_disulfide_break(breaks_3d_disulfide));
-    let resolved_top_defect = if breaks_3d_disulfide {
+    let resolved_primary_edit = if breaks_3d_disulfide {
         let penalized_score = composite_score.unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
         let site = spec
             .disulfide_break_site
             .unwrap_or(DisulfideBreakSite::Generic);
-        Some(TopDefectCandidate::DisulfideBreak {
+        Some(PrimaryEditCandidate::DisulfideBreak {
             site,
             penalized_score,
         })
     } else if spec.ranking_mode == BatchRankingMode::ParentAnchored
         && spec.scored_edit_count == 1
-        && let (Some(td), Some(comp)) = (spec.top_defect, composite_score)
+        && let (Some(pe), Some(comp)) = (spec.primary_edit, composite_score)
     {
-        Some(td.with_resolved_verdict_score(comp, spec.scores.mpnn_3d_delta_e))
+        Some(pe.with_resolved_verdict_score(comp, spec.scores.mpnn_3d_delta_e))
     } else {
-        spec.top_defect
+        spec.primary_edit
     };
     let verdict = VariantVerdict {
         composite_score,
         effect_class,
         breaks_3d_disulfide,
-        top_defect: resolved_top_defect,
+        primary_edit: resolved_primary_edit,
     };
     ConstructBatchRankEntry {
         rank: 0,
@@ -2745,7 +2750,7 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
         ultraconserved_violations: spec.ultraconserved_violations,
         effect_class: verdict.effect_class,
         unscored_positions: spec.unscored_positions,
-        top_defect: verdict.top_defect.map(TopDefectCandidate::render),
+        primary_edit: verdict.primary_edit.map(PrimaryEditCandidate::render),
         site: spec.site_annotation.site,
         delta_mass_da: spec.delta_mass_da,
         breaks_3d_disulfide: verdict.breaks_3d_disulfide,
@@ -2995,7 +3000,7 @@ fn build_parent_anchored_entry(
             ultraconserved_violations: cand.ultraconserved_violations,
             effect_class,
             unscored_positions: diff.unscored_positions,
-            top_defect: diff.top_defect,
+            primary_edit: diff.primary_edit,
             disulfide_break_site: diff.disulfide_break_site,
             site_annotation,
             delta_mass_da,
@@ -3049,14 +3054,14 @@ fn build_unanchored_or_divergent_entry(
             guards: EffectClassStructuralGuards::EMPTY,
         })
     });
-    let top_defect = if ctx.ranking_mode == BatchRankingMode::DivergentOrtholog
+    let primary_edit = if ctx.ranking_mode == BatchRankingMode::DivergentOrtholog
         && ctx.auto_anchor_cand_idx == Some(usize::from(cand.construct_idx))
     {
-        Some(TopDefectCandidate::DivergentAnchor)
+        Some(PrimaryEditCandidate::DivergentAnchor)
     } else if cand.mutated_sites == 0 {
-        Some(TopDefectCandidate::WildType)
+        None
     } else {
-        cand.top_defect
+        cand.primary_edit
     };
     let delta_mass_da = (ctx.ranking_mode == BatchRankingMode::ParentAnchored)
         .then(|| compute_cand_delta_mass_da(&cand.raw_residues, ctx.expressed_parent_mono_da))
@@ -3076,7 +3081,7 @@ fn build_unanchored_or_divergent_entry(
         ultraconserved_violations: cand.ultraconserved_violations,
         effect_class,
         unscored_positions: Vec::new(),
-        top_defect,
+        primary_edit,
         disulfide_break_site: None,
         site_annotation: BatchSiteAnnotation::default(),
         delta_mass_da,
@@ -3178,7 +3183,7 @@ mod batch_eval_tests {
             indel_events: Vec::new(),
             ultraconserved_violations: 0,
             outlier_kind: None,
-            top_defect: None,
+            primary_edit: None,
         }
     }
 
@@ -3390,12 +3395,12 @@ mod batch_eval_tests {
             ultraconserved_violations: 0,
             effect_class: Some(ec),
             unscored_positions: Vec::new(),
-            top_defect: None,
+            primary_edit: None,
             disulfide_break_site: guards
                 .breaks_3d_disulfide()
                 .then_some(DisulfideBreakSite::Sub {
                     ref_aa: Residue::C,
-                    pos1: 75,
+                    pos: ConstructPos1::new(75).expect("pos 75"),
                     cand_aa: Residue::A,
                 }),
             site_annotation: BatchSiteAnnotation {
@@ -3503,11 +3508,11 @@ mod batch_eval_tests {
         );
         assert!(
             entries[0]
-                .top_defect
+                .primary_edit
                 .as_deref()
-                .is_some_and(|td| td.contains("C75A (SS-break, -5.18)")),
-            "C75A top_defect must reflect penalized score: {:?}",
-            entries[0].top_defect
+                .is_some_and(|pe| pe.contains("C75A (SS-break, -5.18)")),
+            "C75A primary_edit must reflect penalized score: {:?}",
+            entries[0].primary_edit
         );
 
         sort_and_rank_batch_entries(&mut entries);

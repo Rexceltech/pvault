@@ -46,6 +46,7 @@ pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
     parse_audit_chains_tolerant_with_dna,
 };
+pub use pvault_core::biophysics::ConstructCompartmentIntent;
 pub use pvault_core::types::CofactorClass;
 pub use search_seed::ClusterPin;
 pub use stage0::{is_stage0_invalid_batch_entry, validate_audit_request_stage0};
@@ -771,8 +772,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 cluster_pin,
                 &mut search_outcome,
             );
-        let per_chain_hits =
-            self.collect_audit_p3d_novelty_hits(&prepared, &partitions, &search_outcome.clusters);
+        let per_chain_hits = self.collect_audit_p3d_novelty_hits(
+            &prepared,
+            &partitions,
+            &search_outcome.clusters,
+            effective_query.intent,
+        );
         let paired_with_taxa = self.compute_audit_multimer_pairing(
             &partitions.cargo_chains,
             &prepared,
@@ -1148,12 +1153,77 @@ fn merge_pooled_p3d_hits(
     });
 }
 
+struct MultiCopyNoveltyHitsCtx<'a> {
+    p3d: &'a pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    cargo_chains: &'a [ParsedFastaChain],
+    primary_clusters: &'a ChainClusterHitCsr,
+    novelty_core_spans: &'a [Option<pvault_core::types::ConstructSpan1>],
+    is_multimer: bool,
+}
+
 impl<S: VaultStorage> AuditSvc<'_, S> {
+    fn populate_multi_copy_novelty_hits(
+        self,
+        ctx: &MultiCopyNoveltyHitsCtx<'_>,
+        active_members: &[usize],
+        hit_slots: &mut [Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>],
+    ) {
+        // INV-SEAM-5 / RW-13: pool member-header `.p3d` chain IDs deterministically across
+        // ALL active members of the `cargo_core_class`, then evaluate per exact distinct
+        // `cargo_chain.residues` sub-group so 1-aa `Met1`-delta copies never share
+        // mismatched-length `query_span` coordinates while staying permutation-invariant.
+        let mut member_header_cids: Vec<pvault_core::types::P3dChainId> = Vec::new();
+        for &m in active_members {
+            if let Some(tok) = ctx.cargo_chains[m].header.split_ascii_whitespace().next()
+                && let Some(cid) = ctx.p3d.resolve_primary_chain_id_for_selector(tok)
+            {
+                member_header_cids.push(cid);
+            }
+        }
+        member_header_cids.sort_unstable_by_key(|c| c.get());
+        member_header_cids.dedup();
+        let exact_subgroups =
+            sibling_assembly::group_indices_by_exact_residues(active_members, |idx| {
+                ctx.cargo_chains[idx].residues.as_slice()
+            });
+        for (sub_rep_idx, sub_members) in exact_subgroups {
+            let rep_residues = &ctx.cargo_chains[sub_rep_idx].residues;
+            let mut pooled_hits = self.resolve_audit_p3d_novelty_hits(
+                ctx.p3d,
+                "",
+                rep_residues,
+                ctx.primary_clusters.hits_for_chain(sub_rep_idx),
+                ctx.is_multimer,
+            );
+            let missing_cids: Vec<pvault_core::types::P3dChainId> = member_header_cids
+                .iter()
+                .copied()
+                .filter(|cid| !pooled_hits.iter().any(|h| h.chain_id == cid.get()))
+                .collect();
+            if !missing_cids.is_empty() {
+                let extra = ctx.p3d.evaluate_direct_template_candidates_with_3di(
+                    rep_residues,
+                    None,
+                    &missing_cids,
+                );
+                merge_pooled_p3d_hits(&mut pooled_hits, extra);
+            }
+            if let Some(core_span) = ctx.novelty_core_spans[sub_rep_idx] {
+                rebase_structural_hits_cov_query_to_core_span(&mut pooled_hits, core_span);
+            }
+            for &m in sub_members.iter().skip(1) {
+                hit_slots[m].clone_from(&pooled_hits);
+            }
+            hit_slots[sub_rep_idx] = pooled_hits;
+        }
+    }
+
     fn collect_audit_p3d_novelty_hits(
         self,
         prepared: &[PreparedChainState],
         partitions: &PreparedAuditPartitions,
         primary_clusters: &ChainClusterHitCsr,
+        intent: ConstructCompartmentIntent,
     ) -> ChainStructuralHitCsr {
         let Some(p3d) = self.structure_vault() else {
             return ChainStructuralHitCsr::default();
@@ -1162,6 +1232,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let valid_protein_count = prepared.iter().filter(|p| p.is_valid_protein()).count();
         let is_multimer = valid_protein_count >= 2;
         let cargo_chains = partitions.cargo_chains.as_slice();
+        let novelty_core_spans =
+            resolve_cargo_novelty_target_core_spans(prepared, cargo_chains, intent);
+        let multi_ctx = MultiCopyNoveltyHitsCtx {
+            p3d,
+            cargo_chains,
+            primary_clusters,
+            novelty_core_spans: &novelty_core_spans,
+            is_multimer,
+        };
         let cargo_partition = &partitions.partition.cargo_core_classes;
         let mut hit_slots: Vec<Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>> =
             vec![Vec::new(); n];
@@ -1180,51 +1259,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 continue;
             }
             if class.is_multi_copy() {
-                // INV-SEAM-5 / RW-13: pool member-header `.p3d` chain IDs deterministically across
-                // ALL active members of the `cargo_core_class`, then evaluate per exact distinct
-                // `cargo_chain.residues` sub-group so 1-aa `Met1`-delta copies never share
-                // mismatched-length `query_span` coordinates while staying permutation-invariant.
-                let mut member_header_cids: Vec<pvault_core::types::P3dChainId> = Vec::new();
-                for &m in &active_members {
-                    if let Some(tok) = cargo_chains[m].header.split_ascii_whitespace().next()
-                        && let Some(cid) = p3d.resolve_primary_chain_id_for_selector(tok)
-                    {
-                        member_header_cids.push(cid);
-                    }
-                }
-                member_header_cids.sort_unstable_by_key(|c| c.get());
-                member_header_cids.dedup();
-                let exact_subgroups =
-                    sibling_assembly::group_indices_by_exact_residues(&active_members, |idx| {
-                        cargo_chains[idx].residues.as_slice()
-                    });
-                for (sub_rep_idx, sub_members) in exact_subgroups {
-                    let rep_residues = &cargo_chains[sub_rep_idx].residues;
-                    let mut pooled_hits = self.resolve_audit_p3d_novelty_hits(
-                        p3d,
-                        "",
-                        rep_residues,
-                        primary_clusters.hits_for_chain(sub_rep_idx),
-                        is_multimer,
-                    );
-                    let missing_cids: Vec<pvault_core::types::P3dChainId> = member_header_cids
-                        .iter()
-                        .copied()
-                        .filter(|cid| !pooled_hits.iter().any(|h| h.chain_id == cid.get()))
-                        .collect();
-                    if !missing_cids.is_empty() {
-                        let extra = p3d.evaluate_direct_template_candidates_with_3di(
-                            rep_residues,
-                            None,
-                            &missing_cids,
-                        );
-                        merge_pooled_p3d_hits(&mut pooled_hits, extra);
-                    }
-                    for &m in sub_members.iter().skip(1) {
-                        hit_slots[m].clone_from(&pooled_hits);
-                    }
-                    hit_slots[sub_rep_idx] = pooled_hits;
-                }
+                self.populate_multi_copy_novelty_hits(&multi_ctx, &active_members, &mut hit_slots);
             } else {
                 let rep_idx = active_members[0];
                 let rep_chain = &cargo_chains[rep_idx];
@@ -1233,13 +1268,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     .split_ascii_whitespace()
                     .next()
                     .unwrap_or("query");
-                hit_slots[rep_idx] = self.resolve_audit_p3d_novelty_hits(
+                let mut hits = self.resolve_audit_p3d_novelty_hits(
                     p3d,
                     q_id,
                     &rep_chain.residues,
                     primary_clusters.hits_for_chain(rep_idx),
                     is_multimer,
                 );
+                if let Some(core_span) = novelty_core_spans[rep_idx] {
+                    rebase_structural_hits_cov_query_to_core_span(&mut hits, core_span);
+                }
+                hit_slots[rep_idx] = hits;
             }
         }
 
@@ -1253,6 +1292,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 prepared,
                 cargo_chains,
                 primary_clusters,
+                &novelty_core_spans,
                 &mut per_chain_hits,
             );
             boost_shared_quaternary_template_hits(&mut per_chain_hits);
@@ -1920,6 +1960,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         multimer::PdbNoveltyEvaluation,
         Vec<chain_eval::PrecomputedChainSpine>,
     ) {
+        let novelty_core_spans = resolve_cargo_novelty_target_core_spans(
+            input.prepared,
+            cargo_chains,
+            input.query.intent,
+        );
+        let rebased_input_hits: std::borrow::Cow<'_, ChainStructuralHitCsr> =
+            rebase_csr_hits_cov_query_for_core_spans(input.per_chain_hits, &novelty_core_spans);
         // INV-W4C-TEMPLATE-CATALOG-3 & INV-SEAM-5 (Phase A -> Phase B -> Stage-5 Novelty -> Phase C):
         // Resolve primary/disorder 3D templates and experimental candidate `.p3d` chain IDs once
         // per `cargo_partition` class, union them into the Stage-5 novelty hit pool, evaluate
@@ -1930,7 +1977,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             cargo_partition,
             primary_clusters: input.primary_clusters,
             exact_member_anchors: input.exact_member_anchors,
-            per_chain_hits: input.per_chain_hits,
+            per_chain_hits: rebased_input_hits.as_ref(),
             cluster_pin: input.cluster_pin,
         });
         let has_catalog_exp = template_catalog
@@ -1942,16 +1989,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let effective_hits: std::borrow::Cow<'_, ChainStructuralHitCsr> = if has_catalog_exp
             && let Some(p3d) = self.structure_vault()
             && let Some(merged) = Self::union_resolved_template_catalog_into_novelty_hits(
-                p3d,
-                active_tax,
-                input.prepared,
-                cargo_chains,
-                &template_catalog,
-                input.per_chain_hits,
+                &multimer::NoveltyCatalogUnionInput {
+                    p3d,
+                    tax_opt: active_tax,
+                    prepared: input.prepared,
+                    cargo_chains,
+                    catalog: &template_catalog,
+                    per_chain_hits: rebased_input_hits.as_ref(),
+                    novelty_core_spans: &novelty_core_spans,
+                },
             ) {
             std::borrow::Cow::Owned(merged)
         } else {
-            std::borrow::Cow::Borrowed(input.per_chain_hits)
+            rebased_input_hits
         };
 
         // INV-3 & INV-AUDIT-SHORT-CIRCUIT-5: Stage-5 PDB novelty runs BEFORE spine masking over
@@ -2447,15 +2497,200 @@ fn reconcile_homolog_complex_novelty_after_chains(
     }
 }
 
+/// Resolves the post-SP mature target-core span (`1-based` inclusive inside `cargo_chain`) via
+/// the exact Stage-2 `resolve_cleavage_bounds_with_options(..., SignalPeptideOverride::Predicted)`
+/// SSOT (`INV-W4C-SP-COV-SSOT-5`, `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+///
+/// Returns `Some(span)` strictly when endogenous Signal Peptidase I cleavage is active for
+/// `intent` (`Secreted | Membrane`), strips a non-zero N-terminal prefix (`core_s0 > 0`), and
+/// retains `>= MIN_MATURE_CORE_LEN` residues; returns `None` under `Cytosolic` or when no
+/// endogenous SP is cleaved.
+pub(crate) fn resolve_cargo_novelty_target_core_span(
+    cargo_chain: &ParsedFastaChain,
+    intent: ConstructCompartmentIntent,
+) -> Option<pvault_core::types::ConstructSpan1> {
+    if !matches!(
+        intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) {
+        return None;
+    }
+    let bounds = pvault_core::biophysics::resolve_cleavage_bounds_with_options(
+        cargo_chain.as_polypeptide_slice(),
+        intent,
+        pvault_core::biophysics::CleavageEvalOptions::default(),
+    )?;
+    if bounds.n_cleavage_mechanism
+        != pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase
+    {
+        return None;
+    }
+    let seq_len = cargo_chain.residues.len().min(usize::from(u16::MAX));
+    let core_s0 = bounds.core_s0.min(seq_len);
+    let core_e0 = bounds.core_e0.min(seq_len).max(core_s0);
+    if core_s0 == 0
+        || core_e0.saturating_sub(core_s0) < pvault_core::biophysics::MIN_MATURE_CORE_LEN
+    {
+        return None;
+    }
+    let s1 = u16::try_from(core_s0.saturating_add(1)).ok()?;
+    let e1 = u16::try_from(core_e0).ok()?;
+    pvault_core::types::ConstructSpan1::from_raw_1based(s1, e1)
+}
+
+fn resolve_cargo_novelty_target_core_spans(
+    prepared: &[PreparedChainState],
+    cargo_chains: &[ParsedFastaChain],
+    intent: ConstructCompartmentIntent,
+) -> Vec<Option<pvault_core::types::ConstructSpan1>> {
+    if !matches!(
+        intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) {
+        return vec![None; cargo_chains.len()];
+    }
+    cargo_chains
+        .iter()
+        .enumerate()
+        .map(|(idx, chain)| {
+            prepared
+                .get(idx)
+                .is_some_and(PreparedChainState::is_full_protein)
+                .then(|| resolve_cargo_novelty_target_core_span(chain, intent))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Idempotently rebases a structural search hit's `cov_query` onto the post-cleavage target-core
+/// denominator `core_span` while leaving `hit.query_span` strictly in `cargo_chain` 1-based
+/// coordinates (`INV-W4C-SP-COV-SSOT-5`).
+/// Counts exact aligned query residues (`M`/`=`/`X` CIGAR operations) falling inside
+/// `[core_start_1based, core_end_1based]` (`1-based` inclusive), following MMseqs2/SAM/PAF
+/// polarity (`M`/`=`/`X` advances query+target, `I` advances query only, `D` advances target
+/// only). Returns `None` if `cigar` is empty or malformed so callers fall back to span overlap.
+fn count_cigar_aligned_query_residues_in_span(
+    cigar: &str,
+    query_start_1based: usize,
+    core_start_1based: usize,
+    core_end_1based: usize,
+) -> Option<usize> {
+    if cigar.is_empty() {
+        return None;
+    }
+    let mut q_pos = query_start_1based;
+    let mut aligned_in_core = 0usize;
+    let mut run_len = 0usize;
+    let mut saw_digit = false;
+    let mut saw_op = false;
+    for b in cigar.bytes() {
+        if b.is_ascii_digit() {
+            run_len = run_len
+                .checked_mul(10)?
+                .checked_add(usize::from(b - b'0'))?;
+            saw_digit = true;
+            continue;
+        }
+        if !saw_digit || run_len == 0 {
+            return None;
+        }
+        saw_op = true;
+        match b {
+            b'M' | b'=' | b'X' => {
+                let run_end = q_pos.checked_add(run_len - 1)?;
+                if run_end >= core_start_1based && core_end_1based >= q_pos {
+                    let ov_s = q_pos.max(core_start_1based);
+                    let ov_e = run_end.min(core_end_1based);
+                    aligned_in_core = aligned_in_core.saturating_add(ov_e - ov_s + 1);
+                }
+                q_pos = q_pos.checked_add(run_len)?;
+            }
+            b'I' => {
+                q_pos = q_pos.checked_add(run_len)?;
+            }
+            b'D' | b'N' => {}
+            _ => return None,
+        }
+        run_len = 0;
+        saw_digit = false;
+    }
+    if saw_digit || !saw_op {
+        return None;
+    }
+    Some(aligned_in_core)
+}
+
+#[inline]
+pub(crate) fn rebase_structural_hit_cov_query_to_core_span(
+    hit: &mut pvault_storage::p3d::P3dStructuralSearchHitDto,
+    core_span: pvault_core::types::ConstructSpan1,
+) {
+    let q_s = usize::from(hit.query_span.start_1based());
+    let q_e = usize::from(hit.query_span.end_1based());
+    let c_s = usize::from(core_span.start_1based());
+    let c_e = usize::from(core_span.end_1based());
+    let aligned_in_core = count_cigar_aligned_query_residues_in_span(&hit.cigar, q_s, c_s, c_e)
+        .unwrap_or_else(|| {
+            let overlap = if q_e >= c_s && c_e >= q_s {
+                q_e.min(c_e) - q_s.max(c_s) + 1
+            } else {
+                0
+            };
+            let aligned_cols =
+                usize::from(hit.matches_1d).saturating_add(usize::from(hit.mismatches_1d));
+            let bound = if aligned_cols > 0 {
+                aligned_cols
+            } else {
+                hit.aln_len as usize
+            };
+            overlap.min(bound)
+        });
+    let core_len = core_span.len();
+    hit.cov_query =
+        u8::try_from(((aligned_in_core.saturating_mul(100)) / core_len).min(100)).unwrap_or(100);
+}
+
+#[inline]
+pub(crate) fn rebase_structural_hits_cov_query_to_core_span(
+    hits: &mut [pvault_storage::p3d::P3dStructuralSearchHitDto],
+    core_span: pvault_core::types::ConstructSpan1,
+) {
+    for hit in hits {
+        rebase_structural_hit_cov_query_to_core_span(hit, core_span);
+    }
+}
+
+fn rebase_csr_hits_cov_query_for_core_spans<'a>(
+    per_chain_hits: &'a ChainStructuralHitCsr,
+    core_spans: &[Option<pvault_core::types::ConstructSpan1>],
+) -> std::borrow::Cow<'a, ChainStructuralHitCsr> {
+    let any_active = core_spans
+        .iter()
+        .enumerate()
+        .any(|(idx, sp)| sp.is_some() && !per_chain_hits.hits_for_chain(idx).is_empty());
+    if !any_active {
+        return std::borrow::Cow::Borrowed(per_chain_hits);
+    }
+    let mut rebuilt = ChainStructuralHitCsr::with_chain_capacity(per_chain_hits.num_chains());
+    for idx in 0..per_chain_hits.num_chains() {
+        let mut hits = per_chain_hits.hits_for_chain(idx).to_vec();
+        if let Some(core_span) = core_spans.get(idx).copied().flatten() {
+            rebase_structural_hits_cov_query_to_core_span(&mut hits, core_span);
+        }
+        rebuilt.push_chain_hits(hits);
+    }
+    std::borrow::Cow::Owned(rebuilt)
+}
+
 /// Rebases `primary_chain.cleavage_profile.target_core_span.or(mature_span)` into `batch_ref`'s
-/// 0-based coordinate frame so Stage 4 `MpnnEnsembleScale` calibration evaluates both the
-/// mutant-backbone guard and the `>= 50%` 3D coverage denominator strictly over the same
-/// post-cleavage target core as Stage 2 (`INV-7`).
+/// 0-based typed [`pvault_core::types::Span0`] coordinate frame so Stage 4 `MpnnEnsembleScale`
+/// calibration evaluates both the mutant-backbone guard and the `>= 50%` 3D coverage denominator
+/// strictly over the same post-cleavage target core as Stage 2 (`INV-7`).
 fn compute_batch_ref_cal_span0(
     explicit_primary_cargo: Option<&[Residue]>,
     primary_prepared: Option<&ValidPreparedChain>,
     primary_chain: Option<&ChainViabilityDto>,
-) -> Option<(usize, usize)> {
+) -> Option<pvault_core::types::Span0<pvault_core::types::Construct>> {
     let batch_ref = explicit_primary_cargo?;
     let p = primary_prepared?;
     let core_span = primary_chain
@@ -2476,7 +2711,10 @@ fn compute_batch_ref_cal_span0(
     let e = core_e0
         .saturating_sub(ref_offset_in_exp)
         .min(batch_ref.len());
-    (e > s).then_some((s, e))
+    if e <= s {
+        return None;
+    }
+    pvault_core::epistasis::span0_from_inclusive(s, e - 1)
 }
 
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by

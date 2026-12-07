@@ -4521,13 +4521,13 @@ fn wave4c_req1_cold_modal_batch_parent_anchoring() {
                 .batch_leaderboard_meta
                 .as_ref()
                 .map(|m| m.ranking_mode),
-            wt_row.top_defect.as_deref()
+            wt_row.primary_edit.as_deref()
         ),
-        (Some(BatchRankingMode::ParentAnchored), Some("WT"))
+        (Some(BatchRankingMode::ParentAnchored), None)
     );
     assert!(
         y_row
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
             .starts_with("Y87A (")
@@ -4567,14 +4567,14 @@ fn wave4c_req1_batch_overhang_del_ins_and_piecewise_insertion() {
             .iter()
             .find(|e| e.construct_label == lbl)
             .expect(lbl)
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
     };
-    assert_eq!(def("WT"), "WT");
+    assert_eq!(def("WT"), "");
     assert!(
         def("Y67A").starts_with("Y87A (")
-            && def("DEL3").starts_with("DEL ")
+            && def("DEL3").starts_with("del")
             && def("INS2").starts_with("INS ")
     );
 
@@ -4597,16 +4597,16 @@ fn wave4c_req1_batch_overhang_del_ins_and_piecewise_insertion() {
             .iter()
             .find(|e| e.construct_label == "ParentIns2")
             .expect("p")
-            .top_defect
+            .primary_edit
             .as_deref(),
-        Some("WT")
+        None
     );
     assert!(
         ins_lb
             .iter()
             .find(|e| e.construct_label == "CandIns4")
             .expect("c")
-            .top_defect
+            .primary_edit
             .as_deref()
             .unwrap_or("")
             .contains("+2 (-2.00)")
@@ -5337,7 +5337,7 @@ fn commit11_his_tev_and_sumo_tagged_wt_batch_zero_penalty_and_chains0_anchor() {
                 row.msa_delta_e
             );
             if mode == "warm" {
-                assert_eq!(row.top_defect.as_deref(), Some("WT"), "{lbl}");
+                assert_eq!(row.primary_edit.as_deref(), None, "{lbl}");
             }
         }
     }

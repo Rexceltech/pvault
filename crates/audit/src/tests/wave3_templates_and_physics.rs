@@ -1451,3 +1451,152 @@ fn wave4b_req2_tandem_repeat_pdom_gap_fill_and_40aa_fragment_floor() {
         "35-aa (< 40 aa) pdom fragment must never be admitted into composite 3D"
     );
 }
+
+#[test]
+fn wave4c_req3_rebase_structural_hit_cov_query_cigar_gaps() {
+    use pvault_storage::p3d::P3dStructuralSearchHitDto;
+
+    let mk_hit =
+        |qs: u16, qe: u16, aln_len: u32, m1d: u16, cigar: &str| P3dStructuralSearchHitDto {
+            chain_id: 1,
+            accession: "2KQP_A".to_owned(),
+            secondary_accession: None,
+            description: String::new(),
+            tax_id: Some(9606),
+            span_len: m1d,
+            mean_plddt: None,
+            mean_b_factor: None,
+            resolution_angstroms: None,
+            source: "wwpdb".to_owned(),
+            license: String::new(),
+            alignment_score: 300,
+            bit_score: 150.0,
+            e_value: 1e-20,
+            pct_id_1d: 96,
+            pct_id_3di: 95,
+            cov_query: 78,
+            cov_target: 100,
+            query_span: ConstructSpan1::from_raw_1based(qs, qe).expect("qspan"),
+            target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, m1d.max(1))
+                .expect("tspan"),
+            aln_len,
+            matches_1d: m1d,
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: cigar.to_owned(),
+            tm_score: 0.90,
+            superposed_rmsd_angstroms: None,
+            lddt: None,
+            fold_similarity_class: "same_fold".to_owned(),
+        };
+    let core_25_110 = ConstructSpan1::from_raw_1based(25, 110).expect("25..=110");
+
+    let mut h_full = mk_hit(25, 110, 86, 86, "86M");
+    crate::rebase_structural_hit_cov_query_to_core_span(&mut h_full, core_25_110);
+    assert_eq!(h_full.cov_query, 100);
+    assert_eq!(h_full.query_span, core_25_110);
+    crate::rebase_structural_hit_cov_query_to_core_span(&mut h_full, core_25_110);
+    assert_eq!(
+        h_full.cov_query, 100,
+        "rebasing must be strictly idempotent"
+    );
+
+    let mut h_gapped = mk_hit(25, 110, 86, 53, "32M33I21M");
+    crate::rebase_structural_hit_cov_query_to_core_span(&mut h_gapped, core_25_110);
+    assert_eq!(
+        h_gapped.cov_query, 61,
+        "internal 33I C-peptide gap must not inflate rebased cov_query"
+    );
+
+    let mut h_sp_only = mk_hit(1, 24, 24, 24, "24M");
+    crate::rebase_structural_hit_cov_query_to_core_span(&mut h_sp_only, core_25_110);
+    assert_eq!(h_sp_only.cov_query, 0);
+
+    let mut h_no_cigar = mk_hit(25, 110, 86, 53, "");
+    crate::rebase_structural_hit_cov_query_to_core_span(&mut h_no_cigar, core_25_110);
+    assert_eq!(h_no_cigar.cov_query, 61);
+}
+
+#[test]
+fn wave4c_req3_end_to_end_sp_precursor_secreted_vs_cytosolic() {
+    use crate::VaultAuditExt;
+
+    let precursor_str = concat!(
+        "MALWMRLLPLLALLALWGPDPAAA",
+        "FVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN"
+    );
+    let mature_str = &precursor_str[24..];
+    let precursor_chain = crate::parse_audit_chains_tolerant(precursor_str)
+        .chains
+        .into_iter()
+        .next()
+        .expect("one chain");
+
+    assert_eq!(
+        crate::resolve_cargo_novelty_target_core_span(
+            &precursor_chain,
+            ConstructCompartmentIntent::Secreted,
+        ),
+        Some(ConstructSpan1::from_raw_1based(25, 110).expect("25..=110"))
+    );
+    assert_eq!(
+        crate::resolve_cargo_novelty_target_core_span(
+            &precursor_chain,
+            ConstructCompartmentIntent::Cytosolic,
+        ),
+        None
+    );
+
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID ProIns\nINS/1-110 {precursor_str}\n//\n");
+    let mut mat_chain = TestP3dChainSpec::new("2KQP_A", mature_str)
+        .secondary("INS")
+        .resolution(1.90)
+        .build();
+    mat_chain.span = pvault_core::types::CanonicalSpan0::from_raw(24, 86).expect("span");
+    let h = build_service_with_ref_entries(
+        &sto,
+        vec![RefAsmEntry {
+            chain: mat_chain,
+            asm: asm_standalone(1),
+            ref_segments: Vec::new(),
+        }],
+    );
+
+    let mut q_sec = crate::ConstructAuditQuery::new(precursor_str);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = h
+        .service
+        .audit_construct(&q_sec)
+        .expect("secreted precursor audit");
+    assert_eq!(
+        rep_sec.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_coverage_pct),
+        Some(100)
+    );
+    assert_eq!(rep_sec.shared_pdb_assemblies[0].max_cov_query, 100);
+    assert_eq!(
+        rep_sec.novelty_status,
+        crate::ConstructNoveltyStatus::AlreadySolved
+    );
+
+    let mut q_cyto = crate::ConstructAuditQuery::new(precursor_str);
+    q_cyto.intent = ConstructCompartmentIntent::Cytosolic;
+    let rep_cyto = h
+        .service
+        .audit_construct(&q_cyto)
+        .expect("cytosolic precursor audit");
+    assert_eq!(
+        rep_cyto.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_coverage_pct),
+        Some(78)
+    );
+    assert_eq!(rep_cyto.shared_pdb_assemblies[0].max_cov_query, 78);
+    assert_eq!(
+        rep_cyto.novelty_status,
+        crate::ConstructNoveltyStatus::HomologComplexKnown
+    );
+}

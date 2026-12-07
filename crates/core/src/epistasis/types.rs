@@ -629,7 +629,7 @@ const _: () = assert!(core::mem::size_of::<Option<BatchPairwiseEpistasisMode>>()
 #[derive(Copy, Clone, Debug, Default)]
 pub struct BatchEvalOptions<'a> {
     pub parent_policy: BatchParentPolicy<'a>,
-    pub reference_envelope: Option<(usize, usize)>,
+    pub reference_envelope: Option<Span0<CentroidCol>>,
     pub mpnn_context: Option<BatchMpnnContext<'a>>,
     pub indel_3d_context: Option<Indel3dContext<'a>>,
     pub parent_folded_core_cols: Option<Span0<CentroidCol>>,
@@ -677,9 +677,11 @@ pub struct ConstructBatchRankEntry {
     /// Mutated `1-based` construct positions covered by neither MSA nor reliable 3D (`omitted` when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unscored_positions: Vec<ConstructPos1>,
-    /// Construct-frame worst single-site or indel defect (`None` for `Outlier` / `UnscoredOutsideCoverage`).
+    /// Construct-frame primary driving edit: worst deleterious edit (`score_bits < 0.0` or
+    /// `SS-break`), or strongest positive edit when all scored edits are non-negative (`None` for
+    /// WT, `Outlier`, or `UnscoredOutsideCoverage`; `INV-W4C-PRIMARY-EDIT-4`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_defect: Option<String>,
+    pub primary_edit: Option<String>,
     /// Bounded `RM-171` 3D/1D site context (`<= 4` sites; strictly `None` on Mode 2, WT, or non-`Scored`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,

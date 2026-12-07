@@ -559,9 +559,9 @@ impl BatchParentAnchorOrigin {
 pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) batch_ref: Option<&'a [Residue]>,
     pub(crate) expressed_batch_ref: Option<&'a [Residue]>,
-    pub(crate) batch_ref_cal_span0: Option<(usize, usize)>,
+    pub(crate) batch_ref_cal_span0: Option<pvault_core::types::Span0<Construct>>,
     pub(crate) dms_frame: Option<DmsConstructFrame<'a>>,
-    pub(crate) parent_folded_core_cargo_span: Option<(usize, usize)>,
+    pub(crate) parent_folded_core_cargo_span: Option<pvault_core::types::Span0<Construct>>,
     pub(crate) site_track: Option<&'a PerResidue3dSiteTrack>,
     pub(crate) invalid_entry_indices: &'a [usize],
     pub(crate) explicit_pin_mismatch: Option<&'a crate::search_seed::ExplicitClusterPinMismatch>,
@@ -2896,7 +2896,7 @@ fn build_explicit_pin_mismatch_batch_dms_outcome(
 fn prepare_batch_mpnn_and_indel_3d_bundles(
     h_table: &HoistedClusterEpistasisTable,
     batch_ref: Option<&[Residue]>,
-    batch_ref_cal_span0: Option<(usize, usize)>,
+    batch_ref_cal_span0: Option<pvault_core::types::Span0<Construct>>,
     mpnn: &mut BatchDmsMpnnInput<'_>,
 ) -> (
     Option<mpnn::PreparedBatchMpnnBundle>,
@@ -2966,7 +2966,6 @@ fn build_batch_eval_options<'a>(
                 indel_3d_context: indel_3d_ctx,
                 parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(|span| {
                     project_cargo_span_to_centroid_cols(parent, &h_table.centroid_residues, span)
-                        .and_then(|(lo, hi)| pvault_core::epistasis::span0_from_inclusive(lo, hi))
                 }),
                 site_track: residues.site_track,
                 expressed_parent_residues: residues.expressed_batch_ref,
@@ -3016,8 +3015,7 @@ fn eval_orphan_mpnn_batch_leaderboard(
         .batch_ref
         .is_some_and(|r| r == ref_residues)
         .then_some(residues.parent_folded_core_cargo_span)
-        .flatten()
-        .and_then(|(lo, hi)| pvault_core::epistasis::span0_from_inclusive(lo, hi));
+        .flatten();
     let mut res = pvault_core::epistasis::evaluate_mpnn_3d_only_batch_with_3d_options(
         ref_residues,
         ref_to_atom,
@@ -3366,7 +3364,7 @@ fn rebase_expressed_span_to_cargo_0based(
 pub(crate) fn derive_parent_folded_core_cargo_span(
     prepared: &frames::ValidPreparedChain,
     primary_chain: &ChainViabilityDto,
-) -> Option<(usize, usize)> {
+) -> Option<pvault_core::types::Span0<Construct>> {
     const MIN_TERMINAL_FLANK_AA: usize = 15;
     let cargo_len = prepared.cargo_chain.residues.len();
     if cargo_len < pvault_core::biophysics::MIN_MATURE_CORE_LEN {
@@ -3434,7 +3432,7 @@ pub(crate) fn derive_parent_folded_core_cargo_span(
             cargo_len - 1
         };
         if core_q_lo <= core_q_hi && (core_q_lo > 0 || core_q_hi + 1 < cargo_len) {
-            return Some((core_q_lo, core_q_hi));
+            return pvault_core::epistasis::span0_from_inclusive(core_q_lo, core_q_hi);
         }
     }
 
@@ -3455,20 +3453,27 @@ pub(crate) fn derive_parent_folded_core_cargo_span(
         && (c_unmodeled_start - n_unmodeled_end) >= pvault_core::biophysics::MIN_MATURE_CORE_LEN
         && (n_unmodeled_end > 0 || c_unmodeled_start < cargo_len)
     {
-        return Some((n_unmodeled_end, c_unmodeled_start - 1));
+        return pvault_core::epistasis::span0_from_inclusive(
+            n_unmodeled_end,
+            c_unmodeled_start - 1,
+        );
     }
     None
 }
 
-/// Projects a 0-based inclusive cargo-frame folded-core interval `[core_q_lo..=core_q_hi]` onto
-/// aligned 0-based inclusive centroid column bounds `(core_first_col, core_last_col)` (`RW-3`).
+/// Projects a 0-based typed cargo-frame folded-core [`pvault_core::types::Span0`] onto aligned
+/// 0-based centroid column bounds (`Span0<CentroidCol>`, `RW-3`).
 fn project_cargo_span_to_centroid_cols(
     batch_ref: &[Residue],
     centroid: &[Residue],
-    core_cargo_span: (usize, usize),
-) -> Option<(usize, usize)> {
-    let (core_q_lo, core_q_hi) = core_cargo_span;
-    if batch_ref.is_empty() || centroid.is_empty() || core_q_lo > core_q_hi {
+    core_cargo_span: pvault_core::types::Span0<Construct>,
+) -> Option<pvault_core::types::Span0<pvault_core::types::CentroidCol>> {
+    if batch_ref.is_empty() || centroid.is_empty() {
+        return None;
+    }
+    let core_q_lo = core_cargo_span.start_usize();
+    let core_q_hi = core_cargo_span.end_usize().saturating_sub(1);
+    if core_q_lo > core_q_hi {
         return None;
     }
     let proj =
@@ -3487,7 +3492,9 @@ fn project_cargo_span_to_centroid_cols(
             }
         }
     }
-    first_col.zip(last_col)
+    first_col
+        .zip(last_col)
+        .and_then(|(lo, hi)| pvault_core::epistasis::span0_from_inclusive(lo, hi))
 }
 
 #[cfg(test)]

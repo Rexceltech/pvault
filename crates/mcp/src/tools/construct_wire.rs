@@ -144,7 +144,7 @@ pub(crate) struct CompactBatchRankRowDto {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) unscored_positions: Vec<ConstructPos1>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) top_defect: Option<String>,
+    pub(crate) primary_edit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) site: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
@@ -427,7 +427,7 @@ fn build_compact_leaderboard_rows(
             effect_class: entry.effect_class,
             ultraconserved_violations: entry.ultraconserved_violations,
             unscored_positions: entry.unscored_positions.clone(),
-            top_defect: entry.top_defect.clone(),
+            primary_edit: entry.primary_edit.clone(),
             site: entry.site.clone(),
             breaks_3d_disulfide: entry.breaks_3d_disulfide,
             mpnn_3d_status: entry.mpnn_3d_status,
@@ -1309,7 +1309,7 @@ mod tests {
                     ultraconserved_violations: 1,
                     effect_class: Some(MutationalEffectClass::Beneficial),
                     unscored_positions: Vec::new(),
-                    top_defect: None,
+                    primary_edit: None,
                     site: Some("100:buried".to_owned()),
                     delta_mass_da: Some(69.0691),
                     breaks_3d_disulfide: false,

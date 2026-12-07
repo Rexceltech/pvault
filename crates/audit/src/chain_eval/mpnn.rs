@@ -1748,16 +1748,16 @@ fn compute_mpnn_ensemble_scale_guarded(
     ref_residues: &[Residue],
     ctx: &PreparedConditionedRef,
     raw_ddg_log_odds: &[[f32; 20]],
-    cal_span0: Option<(usize, usize)>,
+    cal_span0: Option<pvault_core::types::Span0<Construct>>,
 ) -> Option<MpnnEnsembleScale> {
     let max_len = ref_residues
         .len()
         .min(ctx.ref_to_col.len())
         .min(ctx.ref_to_atom.len());
-    let (cal_ref, cal_col, cal_atom) = match cal_span0.filter(|&(s, e)| s < e) {
-        Some((raw_s, raw_e)) => {
-            let s = raw_s.min(max_len);
-            let e = raw_e.min(max_len);
+    let (cal_ref, cal_col, cal_atom) = match cal_span0 {
+        Some(span) => {
+            let s = span.start_usize().min(max_len);
+            let e = span.end_usize().min(max_len);
             if s < e {
                 (
                     &ref_residues[s..e],
@@ -2846,7 +2846,7 @@ impl PreparedBatchMpnnBundle {
 pub(super) fn prepare_batch_mpnn_bundle(
     table: &HoistedClusterEpistasisTable,
     ref_residues: &[Residue],
-    cal_span0: Option<(usize, usize)>,
+    cal_span0: Option<pvault_core::types::Span0<Construct>>,
     p3d: &PrecomputedCluster3d,
     mpnn_models: &MpnnModelSet,
     cache: &mut ChainMpnnCache,

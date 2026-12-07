@@ -772,7 +772,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         certified.sort_unstable_by_key(|c| (c.cid.get(), c.sort_key));
         certified.dedup_by_key(|c| c.cid);
 
+        let mut inc_sec_acc: Option<&str> = None;
         if let Some(inc) = incumbent {
+            inc_sec_acc = p3d.secondary_accession(PrecomputedCluster3d::chain_id(inc));
             for_each_by_accession_uncertified_cid(
                 p3d,
                 inc,
@@ -790,9 +792,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     );
                 },
             );
-        } else if let Some(top_cert) = certified.iter().min_by_key(|c| c.sort_key)
-            && top_cert.sort_key.neg_pct_id_1d.0 >= 90
+        }
+        if let Some(top_cert) = certified.iter().min_by_key(|c| c.sort_key)
+            && top_cert.sort_key.tie.neg_pct_id_1d.0 >= 90
             && let Some(sec_acc) = p3d.secondary_accession(top_cert.cid)
+            && inc_sec_acc != Some(sec_acc)
         {
             for_each_accession_join_chain(p3d, sec_acc, |cid| {
                 if certified
@@ -958,31 +962,34 @@ fn push_structural_hit_exp_candidates(
 
 /// Branch-and-bound soundness guard (`INV-W3-3`) for the zero-`NeRF` mismatch-budget pre-filter:
 /// returns `true` strictly when `cand_lb` cannot beat `bk` on any `TemplateRankKey` field
-/// preceding `exact_wt_tier` (fields 1–6) and cannot beat `bk` on `assembly_partner_species_class`
-/// (field 8), guaranteeing that only candidates with `pct_id_1d >= bk.neg_pct_id_1d.0` can beat `bk`.
+/// preceding `exact_wt_tier` (fields 1–6 of `PreSpeciesAuthorityTier`) and cannot beat `bk` on
+/// `partner_species_class`, guaranteeing that only candidates with `pct_id_1d >= bk.tie.neg_pct_id_1d.0`
+/// can beat `bk`.
 #[inline]
 const fn can_apply_identity_mismatch_prefilter(
     cand_lb: TemplateRankKey,
     bk: TemplateRankKey,
 ) -> bool {
+    let bk_pre = bk.authority.pre_species;
+    let cand_pre = cand_lb.authority.pre_species;
     let bk_is_exp = matches!(
-        bk.accuracy_tier,
+        bk_pre.accuracy_tier,
         StructuralAccuracyTier::HighResExperimental
             | StructuralAccuracyTier::MediumResExperimental
             | StructuralAccuracyTier::LowResOrNmrExperimental
     );
-    if !bk_is_exp || bk.neg_pct_id_1d.0 < 95 {
+    if !bk_is_exp || bk.tie.neg_pct_id_1d.0 < 95 {
         return false;
     }
-    let lb_prefix_eq_bk = (cand_lb.identity_tier as u8 == bk.identity_tier as u8)
-        && (cand_lb.coverage_tier as u8 == bk.coverage_tier as u8)
-        && (cand_lb.accuracy_tier as u8 == bk.accuracy_tier as u8)
-        && (cand_lb.target_completeness_tier as u8 == bk.target_completeness_tier as u8)
-        && (cand_lb.folded_core_complete_tier as u8 == bk.folded_core_complete_tier as u8)
-        && (cand_lb.bidirectional_complete_tier as u8 == bk.bidirectional_complete_tier as u8);
-    let species_cannot_beat_bk = bk.neg_pct_id_1d.0 == 100
-        || (cand_lb.assembly_partner_species_class as u8
-            >= bk.assembly_partner_species_class as u8);
+    let lb_prefix_eq_bk = (cand_pre.identity_tier as u8 == bk_pre.identity_tier as u8)
+        && (cand_pre.coverage_tier as u8 == bk_pre.coverage_tier as u8)
+        && (cand_pre.accuracy_tier as u8 == bk_pre.accuracy_tier as u8)
+        && (cand_pre.target_completeness_tier as u8 == bk_pre.target_completeness_tier as u8)
+        && (cand_pre.folded_core_complete_tier as u8 == bk_pre.folded_core_complete_tier as u8)
+        && (cand_pre.bidirectional_complete_tier as u8 == bk_pre.bidirectional_complete_tier as u8);
+    let species_cannot_beat_bk = bk.tie.neg_pct_id_1d.0 == 100
+        || (cand_lb.authority.partner_species_class as u8
+            >= bk.authority.partner_species_class as u8);
     lb_prefix_eq_bk && species_cannot_beat_bk
 }
 
@@ -1158,7 +1165,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         for cand in candidates {
             let has_exact_wt_exp = state
                 .best_key
-                .is_some_and(|bk| bk.is_experimental() && bk.neg_pct_id_1d.0 == 100);
+                .is_some_and(|bk| bk.is_experimental() && bk.tie.neg_pct_id_1d.0 == 100);
             let cap = if has_exact_wt_exp {
                 MAX_EXP_PROMOTION_CANDIDATES
             } else {
@@ -1180,7 +1187,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     packed_table.as_ref(),
                     cand.cid,
                     query.residues,
-                    bk.neg_pct_id_1d.0,
+                    bk.tie.neg_pct_id_1d.0,
                     &mut prefilter_buf,
                 )
             {
@@ -1698,7 +1705,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         let needs_afdb_promotion = promo_state.best_key.is_some_and(|bk| {
             matches!(
-                bk.accuracy_tier,
+                bk.authority.pre_species.accuracy_tier,
                 StructuralAccuracyTier::LowResOrNmrExperimental
                     | StructuralAccuracyTier::LowConfidencePredicted
             )
@@ -1733,8 +1740,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 mod tests {
     use super::*;
     use pvault_query::service::structure3d::{
-        AssemblyPartnerSpeciesClass, BidirectionalCompleteTier, ExactWtTier,
-        FoldedCoreCompleteTier, TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier,
+        AssemblyPartnerSpeciesClass, BidirectionalCompleteTier, BioHoloPriority, ExactWtTier,
+        FoldedCoreCompleteTier, MonomerAuthorityTier, PreSpeciesAuthorityTier,
+        TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier,
+        TemplatePostIdentityTieKey,
     };
 
     fn parse_res(s: &str) -> Vec<Residue> {
@@ -1755,20 +1764,26 @@ mod tests {
         let (accuracy_tier, resolution_hundredths_key) =
             StructuralAccuracyTier::from_modality_quality(true, res_hundredths, None);
         TemplateRankKey {
-            identity_tier: TemplateIdentityTier::from_pct_id(pct_id),
-            coverage_tier: TemplateCoverageTier::from_aligned_and_pct(aligned_aa, eff_cov),
-            accuracy_tier,
-            target_completeness_tier: TargetCompletenessTier::from_pct(cov_target),
-            folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(eff_cov),
-            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
-            exact_wt_tier: ExactWtTier::from_pct_id(pct_id),
-            assembly_partner_species_class: species_class,
-            neg_pct_id_1d: core::cmp::Reverse(pct_id),
-            resolution_hundredths_key,
-            not_any_bio_holo: true,
+            authority: MonomerAuthorityTier {
+                pre_species: PreSpeciesAuthorityTier {
+                    identity_tier: TemplateIdentityTier::from_pct_id(pct_id),
+                    coverage_tier: TemplateCoverageTier::from_aligned_and_pct(aligned_aa, eff_cov),
+                    accuracy_tier,
+                    target_completeness_tier: TargetCompletenessTier::from_pct(cov_target),
+                    folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(eff_cov),
+                    bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+                    exact_wt_tier: ExactWtTier::from_pct_id(pct_id),
+                },
+                partner_species_class: species_class,
+            },
+            tie: TemplatePostIdentityTieKey {
+                neg_pct_id_1d: core::cmp::Reverse(pct_id),
+                neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
+                neg_cov_pct: core::cmp::Reverse(eff_cov),
+                resolution_hundredths_key,
+                bio_holo_priority: BioHoloPriority::ApoOrInhibitorOnly,
+            },
             source_rank: 0,
-            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
-            neg_cov_pct: core::cmp::Reverse(eff_cov),
             secondary_quality_key: 40,
             neg_tm_milli: u16::MAX,
             chain_id: 1,
@@ -1811,11 +1826,11 @@ mod tests {
             AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
         );
         assert_eq!(
-            bk_partial.coverage_tier,
+            bk_partial.authority.pre_species.coverage_tier,
             TemplateCoverageTier::PrimaryConstructCover
         );
         assert_eq!(
-            bk_partial.folded_core_complete_tier,
+            bk_partial.authority.pre_species.folded_core_complete_tier,
             FoldedCoreCompleteTier::SubCoreCoverage
         );
         let cand_full = mk_exp_rank_key(
