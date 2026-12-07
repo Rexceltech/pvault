@@ -492,7 +492,10 @@ fn compare_tower_j_ij_by_nbr(
         for s in 0..k {
             let g_e = row_base + s;
             let r_m = out.graph.edge_mask[g_e];
-            assert_eq!(r_m, ref_mask[g_e], "{label}: edge_mask mismatch at ({i}, {s})");
+            assert_eq!(
+                r_m, ref_mask[g_e],
+                "{label}: edge_mask mismatch at ({i}, {s})"
+            );
             if !r_m {
                 continue;
             }
@@ -573,8 +576,9 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
 
         let seq_len = meta["seq_len"].as_u64().expect("seq_len") as usize;
         let partner_len = meta["partner_len"].as_u64().expect("partner_len") as usize;
-        let modality = PvvepStructureModality::from_u8(meta["modality"].as_u64().expect("mod") as u8)
-            .expect("valid modality");
+        let modality =
+            PvvepStructureModality::from_u8(meta["modality"].as_u64().expect("mod") as u8)
+                .expect("valid modality");
         let resolution_hundredths = meta["resolution_hundredths"].as_u64().expect("res") as u16;
         let tier_neff = meta["tier_neff"].as_f64().expect("tier_neff") as f32;
         let shell_log1p_arr = meta["shell_log1p_neff"].as_array().expect("shell_log1p");
@@ -864,7 +868,10 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
         assert!(dbeta < tol, "{case_name}: beta {dbeta}");
         assert!(dconv < tol, "{case_name}: convex single_de {dconv}");
         assert!(dglob < tol, "{case_name}: global single_de {dglob}");
-        assert!(dm2_glob < f64::from(tol), "{case_name}: global double_mutant {dm2_glob}");
+        assert!(
+            dm2_glob < f64::from(tol),
+            "{case_name}: global double_mutant {dm2_glob}"
+        );
     }
 
     run_pvvep02_l256_latency_bench(&view);

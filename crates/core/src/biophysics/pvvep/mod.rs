@@ -51,9 +51,8 @@ pub use kernel_v2::{
     Pvvep02FusedOutput, Pvvep02Scratch, Pvvep02TowerOutput, compute_pvvep02_tower_rms_scale,
     compute_v2_neff_gate, compute_v2_per_residue_fusion_weights, fuse_pvvep02_towers,
     infer_pvvep02, run_pvvep02_evo_forward, run_pvvep02_evo_from_precomputed,
-    run_pvvep02_struct3d_forward, run_pvvep02_struct3d_from_precomputed,
-    score_pvvep02_indel_edit, score_pvvep02_multi_mutant, score_pvvep02_single_mutant,
-    score_pvvep02_tower_single_delta_e,
+    run_pvvep02_struct3d_forward, run_pvvep02_struct3d_from_precomputed, score_pvvep02_indel_edit,
+    score_pvvep02_multi_mutant, score_pvvep02_single_mutant, score_pvvep02_tower_single_delta_e,
 };
 pub use optimize::{
     CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,

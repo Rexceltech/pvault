@@ -506,8 +506,7 @@ fn run_window_pvvep(
             run_window_pvvep_v1(ctx, &v1_view, prep, &mut vep_scratch.v1)?
         }
         PvvepAnyWeightsView::V2(v2_view) => {
-            let Some(tuple) = run_window_pvvep_v2(ctx, &v2_view, prep, &mut vep_scratch.v2)?
-            else {
+            let Some(tuple) = run_window_pvvep_v2(ctx, &v2_view, prep, &mut vep_scratch.v2)? else {
                 return Ok(None);
             };
             tuple
@@ -939,12 +938,7 @@ fn score_giant_indel_windows_vep(
     let indel_mode = ctx.task.indel_mode();
     let skip_3d = ctx.modality.is_force_msa_only() || !ctx.model.has_struct3d();
     let giant_3d_opt = resolve_giant_vep_assay_3d_with_indel(
-        ctx.cfg,
-        ctx.vaults,
-        ctx.entry,
-        ctx.wt,
-        skip_3d,
-        is_hybrid,
+        ctx.cfg, ctx.vaults, ctx.entry, ctx.wt, skip_3d, is_hybrid,
     );
     let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
 

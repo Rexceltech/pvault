@@ -2995,11 +2995,7 @@ fn summarize_full_tier_phylo_msa_inner(
     let (tier_scalars, has_msa_col) = summarize_full_tier_scalars_and_col_mask(&tier_input);
     let mut evo_clade_jump_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
     let mut evo_clade_depth_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
-    append_tier_clade_jump_and_depth(
-        &tier_input,
-        &mut evo_clade_jump_u8,
-        &mut evo_clade_depth_u8,
-    );
+    append_tier_clade_jump_and_depth(&tier_input, &mut evo_clade_jump_u8, &mut evo_clade_depth_u8);
 
     let mut apc_row_offsets = Vec::with_capacity(l_cols + 1);
     let mut apc_edge_dst = Vec::new();

@@ -1385,12 +1385,7 @@ fn score_dms_vep_model_end_to_end_tracks() {
     }
 }
 
-fn write_synthetic_v2_model(
-    path: &std::path::Path,
-    num_3d: usize,
-    num_evo: usize,
-    seed: u64,
-) {
+fn write_synthetic_v2_model(path: &std::path::Path, num_3d: usize, num_evo: usize, seed: u64) {
     use pvault_core::biophysics::pvvep::{SyntheticPvvep02Spec, build_synthetic_pvvep02_buf};
     let buf = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
         num_members_3d: num_3d,

@@ -139,9 +139,8 @@ impl SyntheticV2Fixture {
             for &v in &[0.8_f32, 0.25, 0.6, 0.4, 0.5] {
                 closure_3d_f16.push(f32_to_f16_bits(v));
             }
-            indel_ss_class.push(
-                u8::try_from(pos % 7).unwrap_or(0) | PVVEP02_INDEL_SS_CA_BRIDGE_VALID_BIT,
-            );
+            indel_ss_class
+                .push(u8::try_from(pos % 7).unwrap_or(0) | PVVEP02_INDEL_SS_CA_BRIDGE_VALID_BIT);
 
             let mut p0 = [0.015_f64; 20];
             p0[pos % 20] = 0.715;
@@ -196,7 +195,11 @@ impl SyntheticV2Fixture {
         }
     }
 
-    fn as_input(&self, modality: PvvepStructureModality, include_msa: bool) -> PvvepProteinInput<'_> {
+    fn as_input(
+        &self,
+        modality: PvvepStructureModality,
+        include_msa: bool,
+    ) -> PvvepProteinInput<'_> {
         PvvepProteinInput {
             seq_len: self.seq_len,
             crop_start: 0,
@@ -284,7 +287,10 @@ fn assert_v2_tower_potts_invariants(out: &Pvvep02TowerOutput) {
                 assert!(rs < k);
                 let rev_e = j * k + rs;
                 assert_eq!(out.graph.nbr_idx[rev_e] as usize, i);
-                assert_eq!(usize::try_from(out.graph.rev_edge_slot[rev_e]).ok(), Some(s));
+                assert_eq!(
+                    usize::try_from(out.graph.rev_edge_slot[rev_e]).ok(),
+                    Some(s)
+                );
                 for a in 0..20 {
                     let mut rsum = 0.0_f32;
                     let mut csum = 0.0_f32;
@@ -341,8 +347,7 @@ fn pvvep02_header_validation_and_unified_v1_v2_dispatch() {
     let any_v1 = validate_pvvep_any_bytes(v1_buf.as_bytes()).expect("V1 validates via any");
     assert!(matches!(any_v1, PvvepAnyWeightsProof::V1(_)));
     assert!(matches!(
-        PvvepAnyWeightsView::from_validated_bytes(v1_buf.as_bytes(), any_v1)
-            .expect("V1 O(1) view"),
+        PvvepAnyWeightsView::from_validated_bytes(v1_buf.as_bytes(), any_v1).expect("V1 O(1) view"),
         PvvepAnyWeightsView::V1(_)
     ));
 
@@ -522,14 +527,16 @@ fn pvvep02_struct3d_partner_cofactor_closure_and_potts_quarantine() {
     // Run with partners + cofactors + closure_3d
     let inp_with_msa = fix.as_input(PvvepStructureModality::Experimental, true);
     let extra_full = fix.s3d_extra(true);
-    let out_full = run_pvvep02_struct3d_forward(&view, &inp_with_msa, Some(&extra_full), &mut scratch)
-        .expect("s3d forward with partners");
+    let out_full =
+        run_pvvep02_struct3d_forward(&view, &inp_with_msa, Some(&extra_full), &mut scratch)
+            .expect("s3d forward with partners");
     assert_v2_tower_potts_invariants(&out_full);
 
     // Strict zero-MSA isolation: removing MSA must yield bit-identical Struct3d outputs!
     let inp_no_msa = fix.as_input(PvvepStructureModality::Experimental, false);
-    let out_no_msa = run_pvvep02_struct3d_forward(&view, &inp_no_msa, Some(&extra_full), &mut scratch)
-        .expect("s3d forward without msa");
+    let out_no_msa =
+        run_pvvep02_struct3d_forward(&view, &inp_no_msa, Some(&extra_full), &mut scratch)
+            .expect("s3d forward without msa");
     assert_eq!(out_full.h_i, out_no_msa.h_i);
     assert_eq!(out_full.j_ij, out_no_msa.j_ij);
     assert_eq!(out_full.indel_hmm_logits, out_no_msa.indel_hmm_logits);
@@ -543,7 +550,8 @@ fn pvvep02_struct3d_partner_cofactor_closure_and_potts_quarantine() {
     let mut max_partner_diff = 0.0_f32;
     for i in 0..fix.seq_len {
         for a in 0..20 {
-            max_partner_diff = max_partner_diff.max((out_full.h_i[i][a] - out_no_partner.h_i[i][a]).abs());
+            max_partner_diff =
+                max_partner_diff.max((out_full.h_i[i][a] - out_no_partner.h_i[i][a]).abs());
         }
     }
     assert!(
@@ -557,7 +565,8 @@ fn pvvep02_struct3d_partner_cofactor_closure_and_potts_quarantine() {
     let mut max_extra_diff = 0.0_f32;
     for i in 0..fix.seq_len {
         for a in 0..20 {
-            max_extra_diff = max_extra_diff.max((out_no_partner.h_i[i][a] - out_no_extra.h_i[i][a]).abs());
+            max_extra_diff =
+                max_extra_diff.max((out_no_partner.h_i[i][a] - out_no_extra.h_i[i][a]).abs());
         }
     }
     assert!(
@@ -733,7 +742,10 @@ fn pvvep02_end_to_end_dual_orphan_msa_fusion_and_multi_mutant_symmetry() {
     let perm_b = [(12usize, 19u8), (2, 7), (11, 5), (3, 14)];
     let sa = score_pvvep02_multi_mutant(&fused, &fix.wt_aa, &single_de, &perm_a);
     let sb = score_pvvep02_multi_mutant(&fused, &fix.wt_aa, &single_de, &perm_b);
-    assert!((sa - sb).abs() < 1e-12, "multi-mutant asymmetry: {sa} vs {sb}");
+    assert!(
+        (sa - sb).abs() < 1e-12,
+        "multi-mutant asymmetry: {sa} vs {sb}"
+    );
 
     // Orphan 3D-only: exact brute-force (E_3d(mut) - E_3d(wt)) / sigma_3d
     let inp_orphan = fix.as_input(PvvepStructureModality::AlphaFold, false);
@@ -837,7 +849,8 @@ fn pvvep02_affine_durbin_indel_monotonicity_and_aa_specificity() {
     sub_seq[7] = b'G';
     let s_indel_sub =
         score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &sub_seq);
-    let s_multi_sub = score_pvvep02_multi_mutant(&fused, &fix.wt_aa, &single_de, &[(6, 18), (7, 5)]);
+    let s_multi_sub =
+        score_pvvep02_multi_mutant(&fused, &fix.wt_aa, &single_de, &[(6, 18), (7, 5)]);
     assert!((s_indel_sub - s_multi_sub).abs() < 1e-12);
 
     // 3. Deletion length monotonicity: 0 > del(1) > del(2) > del(3), with affine extension cheaper than open
@@ -850,7 +863,10 @@ fn pvvep02_affine_durbin_indel_monotonicity_and_aa_specificity() {
     let sd1 = score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &del1);
     let sd2 = score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &del2);
     let sd3 = score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &del3);
-    assert!(0.0 > sd1 && sd1 > sd2 && sd2 > sd3, "del scores: {sd1}, {sd2}, {sd3}");
+    assert!(
+        0.0 > sd1 && sd1 > sd2 && sd2 > sd3,
+        "del scores: {sd1}, {sd2}, {sd3}"
+    );
     // Affine property: marginal penalty of 2nd deleted residue |sd2 - sd1| < opening penalty |sd1|
     assert!((sd1 - sd2) < -sd1);
 
@@ -862,10 +878,40 @@ fn pvvep02_affine_durbin_indel_monotonicity_and_aa_specificity() {
         s.extend_from_slice(&fix.wt_ascii[10..]);
         s
     };
-    let si1_g = score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &make_ins(b"G"));
-    let si2_gg = score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &make_ins(b"GG"));
-    let si3_ggg = score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &make_ins(b"GGG"));
-    let si1_w = score_pvvep02_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &make_ins(b"W"));
-    assert!(0.0 > si1_g && si1_g > si2_gg && si2_gg > si3_ggg, "ins len: {si1_g}, {si2_gg}, {si3_ggg}");
-    assert!(si1_g > si1_w + 5.0, "preferred Gly ({si1_g}) must beat disfavored Trp ({si1_w})");
+    let si1_g = score_pvvep02_indel_edit(
+        &fused,
+        &fix.wt_aa,
+        &single_de,
+        &fix.wt_ascii,
+        &make_ins(b"G"),
+    );
+    let si2_gg = score_pvvep02_indel_edit(
+        &fused,
+        &fix.wt_aa,
+        &single_de,
+        &fix.wt_ascii,
+        &make_ins(b"GG"),
+    );
+    let si3_ggg = score_pvvep02_indel_edit(
+        &fused,
+        &fix.wt_aa,
+        &single_de,
+        &fix.wt_ascii,
+        &make_ins(b"GGG"),
+    );
+    let si1_w = score_pvvep02_indel_edit(
+        &fused,
+        &fix.wt_aa,
+        &single_de,
+        &fix.wt_ascii,
+        &make_ins(b"W"),
+    );
+    assert!(
+        0.0 > si1_g && si1_g > si2_gg && si2_gg > si3_ggg,
+        "ins len: {si1_g}, {si2_gg}, {si3_ggg}"
+    );
+    assert!(
+        si1_g > si1_w + 5.0,
+        "preferred Gly ({si1_g}) must beat disfavored Trp ({si1_w})"
+    );
 }

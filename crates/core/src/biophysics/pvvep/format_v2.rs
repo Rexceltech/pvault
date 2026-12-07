@@ -426,11 +426,7 @@ impl<'a> Pvvep02WeightsView<'a> {
         let mut evo_members: [Option<Pvvep02EvoMemberView<'a>>; PVVEP02_MAX_MEMBERS] =
             core::array::from_fn(|_| None);
         if let Some(evo_cfg) = cfg.evo {
-            for (m_idx, slot) in evo_members
-                .iter_mut()
-                .enumerate()
-                .take(evo_cfg.num_members)
-            {
+            for (m_idx, slot) in evo_members.iter_mut().enumerate().take(evo_cfg.num_members) {
                 let base = evo_cfg
                     .payload_offset
                     .checked_add(
@@ -729,36 +725,7 @@ fn check_blis_5(
     ))
 }
 
-fn validate_s3d_header_block(hdr: &RawPvvep02Header) -> Result<Pvvep02Struct3dConfig, PvvepError> {
-    let num_members = check_u32_range(hdr.num_members_3d, 1, PVVEP02_MAX_MEMBERS, "num_members_3d")?;
-    let (hidden_dim, msg_dim, ffn_dim, j_head_hidden, global_ctx_bottleneck) = check_blis_5(
-        hdr.s3d_hidden_dim,
-        hdr.s3d_msg_dim,
-        hdr.s3d_ffn_dim,
-        hdr.s3d_j_head_hidden,
-        hdr.s3d_global_ctx_bottleneck,
-        "s3d BLIS dim must be % 16 in 16..=4096",
-    )?;
-    let num_layers = check_u32_range(hdr.s3d_num_layers, 1, PVVEP_MAX_LAYERS, "s3d_num_layers")?;
-    let k_neighbors = check_u32_range(hdr.s3d_k_neighbors, 4, PVVEP_MAX_K_NEIGHBORS, "s3d_k_neighbors")?;
-    let partner_k_neighbors = check_u32_range(hdr.s3d_partner_k_neighbors, 0, PVVEP02_MAX_PARTNER_K_NEIGHBORS, "s3d_partner_k_neighbors")?;
-    let max_partner_nodes = check_u32_range(hdr.s3d_max_partner_nodes, 0, PVVEP02_MAX_PARTNER_RESIDUES, "s3d_max_partner_nodes")?;
-    let node_in_dim = check_u32_range(hdr.s3d_node_in_dim, PVVEP02_STRUCT3D_NODE_IN_DIM, PVVEP02_STRUCT3D_NODE_IN_DIM, "s3d_node_in_dim != 76")?;
-    let num_rbf = check_u32_range(hdr.s3d_num_rbf, 4, PVVEP_MAX_NUM_RBF, "s3d_num_rbf")?;
-    let max_rel_pos = check_u32_range(hdr.s3d_max_rel_pos, 4, PVVEP_MAX_MAX_REL_POS, "s3d_max_rel_pos")?;
-    let exp_edge = compute_pvvep02_struct3d_edge_in_dim(num_rbf, max_rel_pos);
-    let edge_in_dim = check_u32_range(hdr.s3d_edge_in_dim, exp_edge, exp_edge, "s3d_edge_in_dim mismatch")?;
-    if !(hdr.s3d_ln_eps.is_finite()
-        && hdr.s3d_ln_eps > 0.0
-        && hdr.s3d_rbf_d_min.is_finite()
-        && hdr.s3d_rbf_d_max.is_finite()
-        && hdr.s3d_rbf_d_max > hdr.s3d_rbf_d_min
-        && hdr.s3d_partner_cutoff_angstrom.is_finite()
-        && hdr.s3d_partner_cutoff_angstrom > 0.0)
-    {
-        return Err(PvvepError::InvalidDimensions("invalid s3d float hyperparameters"));
-    }
-
+fn validate_s3d_stride_and_offsets(hdr: &RawPvvep02Header) -> Result<(usize, usize), PvvepError> {
     let expected_stride = compute_pvvep02_struct3d_member_stride_u64(
         hdr.s3d_hidden_dim,
         hdr.s3d_msg_dim,
@@ -770,7 +737,9 @@ fn validate_s3d_header_block(hdr: &RawPvvep02Header) -> Result<Pvvep02Struct3dCo
         hdr.s3d_edge_in_dim,
     )?;
     if hdr.s3d_member_stride_bytes != expected_stride
-        || !hdr.s3d_member_stride_bytes.is_multiple_of(PVVEP02_ALIGN as u64)
+        || !hdr
+            .s3d_member_stride_bytes
+            .is_multiple_of(PVVEP02_ALIGN as u64)
         || hdr.s3d_payload_offset != PVVEP02_HEADER_BYTES as u64
     {
         return Err(PvvepError::InvalidDimensions(
@@ -781,6 +750,73 @@ fn validate_s3d_header_block(hdr: &RawPvvep02Header) -> Result<Pvvep02Struct3dCo
         .map_err(|_| PvvepError::InvalidDimensions("s3d_payload_offset exceeds usize"))?;
     let member_stride_bytes = usize::try_from(expected_stride)
         .map_err(|_| PvvepError::InvalidDimensions("s3d_member_stride_bytes exceeds usize"))?;
+    Ok((payload_offset, member_stride_bytes))
+}
+
+fn validate_s3d_header_block(hdr: &RawPvvep02Header) -> Result<Pvvep02Struct3dConfig, PvvepError> {
+    let num_members =
+        check_u32_range(hdr.num_members_3d, 1, PVVEP02_MAX_MEMBERS, "num_members_3d")?;
+    let (hidden_dim, msg_dim, ffn_dim, j_head_hidden, global_ctx_bottleneck) = check_blis_5(
+        hdr.s3d_hidden_dim,
+        hdr.s3d_msg_dim,
+        hdr.s3d_ffn_dim,
+        hdr.s3d_j_head_hidden,
+        hdr.s3d_global_ctx_bottleneck,
+        "s3d BLIS dim must be % 16 in 16..=4096",
+    )?;
+    let num_layers = check_u32_range(hdr.s3d_num_layers, 1, PVVEP_MAX_LAYERS, "s3d_num_layers")?;
+    let k_neighbors = check_u32_range(
+        hdr.s3d_k_neighbors,
+        4,
+        PVVEP_MAX_K_NEIGHBORS,
+        "s3d_k_neighbors",
+    )?;
+    let partner_k_neighbors = check_u32_range(
+        hdr.s3d_partner_k_neighbors,
+        0,
+        PVVEP02_MAX_PARTNER_K_NEIGHBORS,
+        "s3d_partner_k_neighbors",
+    )?;
+    let max_partner_nodes = check_u32_range(
+        hdr.s3d_max_partner_nodes,
+        0,
+        PVVEP02_MAX_PARTNER_RESIDUES,
+        "s3d_max_partner_nodes",
+    )?;
+    let node_in_dim = check_u32_range(
+        hdr.s3d_node_in_dim,
+        PVVEP02_STRUCT3D_NODE_IN_DIM,
+        PVVEP02_STRUCT3D_NODE_IN_DIM,
+        "s3d_node_in_dim != 76",
+    )?;
+    let num_rbf = check_u32_range(hdr.s3d_num_rbf, 4, PVVEP_MAX_NUM_RBF, "s3d_num_rbf")?;
+    let max_rel_pos = check_u32_range(
+        hdr.s3d_max_rel_pos,
+        4,
+        PVVEP_MAX_MAX_REL_POS,
+        "s3d_max_rel_pos",
+    )?;
+    let exp_edge = compute_pvvep02_struct3d_edge_in_dim(num_rbf, max_rel_pos);
+    let edge_in_dim = check_u32_range(
+        hdr.s3d_edge_in_dim,
+        exp_edge,
+        exp_edge,
+        "s3d_edge_in_dim mismatch",
+    )?;
+    if !(hdr.s3d_ln_eps.is_finite()
+        && hdr.s3d_ln_eps > 0.0
+        && hdr.s3d_rbf_d_min.is_finite()
+        && hdr.s3d_rbf_d_max.is_finite()
+        && hdr.s3d_rbf_d_max > hdr.s3d_rbf_d_min
+        && hdr.s3d_partner_cutoff_angstrom.is_finite()
+        && hdr.s3d_partner_cutoff_angstrom > 0.0)
+    {
+        return Err(PvvepError::InvalidDimensions(
+            "invalid s3d float hyperparameters",
+        ));
+    }
+
+    let (payload_offset, member_stride_bytes) = validate_s3d_stride_and_offsets(hdr)?;
 
     Ok(Pvvep02Struct3dConfig {
         num_members,
@@ -817,7 +853,9 @@ fn validate_evo_skip_fields(
             || !hdr.evo_pssm_skip_max_scale.is_finite()
             || hdr.evo_pssm_skip_max_scale <= 0.0
         {
-            return Err(PvvepError::InvalidDimensions("invalid evo pssm skip params"));
+            return Err(PvvepError::InvalidDimensions(
+                "invalid evo pssm skip params",
+            ));
         }
         check_u32_range(
             hdr.evo_pssm_skip_hidden,
@@ -830,7 +868,9 @@ fn validate_evo_skip_fields(
     };
     let clade_skip_hidden = if use_clade_skip {
         if !hdr.evo_clade_skip_max_scale.is_finite() || hdr.evo_clade_skip_max_scale <= 0.0 {
-            return Err(PvvepError::InvalidDimensions("invalid evo clade skip params"));
+            return Err(PvvepError::InvalidDimensions(
+                "invalid evo clade skip params",
+            ));
         }
         check_u32_range(
             hdr.evo_clade_skip_hidden,
@@ -844,21 +884,61 @@ fn validate_evo_skip_fields(
     Ok((pssm_skip_hidden, clade_skip_hidden))
 }
 
+fn validate_evo_stride_and_offsets(
+    hdr: &RawPvvep02Header,
+    expected_evo_offset_u64: u64,
+    use_pssm_skip: bool,
+    use_clade_skip: bool,
+) -> Result<(usize, usize), PvvepError> {
+    let expected_stride = compute_pvvep02_evo_member_stride_u64(
+        hdr.evo_hidden_dim,
+        hdr.evo_msg_dim,
+        hdr.evo_ffn_dim,
+        hdr.evo_j_head_hidden,
+        hdr.evo_global_ctx_bottleneck,
+        hdr.evo_num_layers,
+        hdr.evo_node_in_dim,
+        hdr.evo_edge_in_dim,
+        use_pssm_skip,
+        hdr.evo_pssm_skip_hidden,
+        use_clade_skip,
+        hdr.evo_clade_skip_hidden,
+    )?;
+    if hdr.evo_member_stride_bytes != expected_stride
+        || !hdr
+            .evo_member_stride_bytes
+            .is_multiple_of(PVVEP02_ALIGN as u64)
+        || hdr.evo_payload_offset != expected_evo_offset_u64
+        || !hdr.evo_payload_offset.is_multiple_of(PVVEP02_ALIGN as u64)
+    {
+        return Err(PvvepError::InvalidDimensions(
+            "evo_payload_offset or evo_member_stride_bytes mismatch",
+        ));
+    }
+    let payload_offset = usize::try_from(hdr.evo_payload_offset)
+        .map_err(|_| PvvepError::InvalidDimensions("evo_payload_offset exceeds usize"))?;
+    let member_stride_bytes = usize::try_from(expected_stride)
+        .map_err(|_| PvvepError::InvalidDimensions("evo_member_stride_bytes exceeds usize"))?;
+    Ok((payload_offset, member_stride_bytes))
+}
+
 fn validate_evo_header_block(
     hdr: &RawPvvep02Header,
     expected_evo_offset_u64: u64,
 ) -> Result<Pvvep02EvoConfig, PvvepError> {
-    let num_members = check_u32_range(hdr.num_members_evo, 1, PVVEP02_MAX_MEMBERS, "num_members_evo")?;
-    let hidden_dim = check_blis_dim(hdr.evo_hidden_dim, "evo_hidden_dim % 16 in 16..=4096")?;
-    let msg_dim = check_blis_dim(hdr.evo_msg_dim, "evo_msg_dim % 16 in 16..=4096")?;
-    let ffn_dim = check_blis_dim(hdr.evo_ffn_dim, "evo_ffn_dim % 16 in 16..=4096")?;
-    let j_head_hidden = check_blis_dim(
-        hdr.evo_j_head_hidden,
-        "evo_j_head_hidden % 16 in 16..=4096",
+    let num_members = check_u32_range(
+        hdr.num_members_evo,
+        1,
+        PVVEP02_MAX_MEMBERS,
+        "num_members_evo",
     )?;
-    let global_ctx_bottleneck = check_blis_dim(
+    let (hidden_dim, msg_dim, ffn_dim, j_head_hidden, global_ctx_bottleneck) = check_blis_5(
+        hdr.evo_hidden_dim,
+        hdr.evo_msg_dim,
+        hdr.evo_ffn_dim,
+        hdr.evo_j_head_hidden,
         hdr.evo_global_ctx_bottleneck,
-        "evo_global_ctx_bottleneck % 16 in 16..=4096",
+        "evo BLIS dim must be % 16 in 16..=4096",
     )?;
     let num_layers = check_u32_range(hdr.evo_num_layers, 1, PVVEP_MAX_LAYERS, "evo_num_layers")?;
     let k_neighbors = check_u32_range(
@@ -887,7 +967,9 @@ fn validate_evo_header_block(
         "evo_edge_in_dim mismatch",
     )?;
     if !hdr.evo_ln_eps.is_finite() || hdr.evo_ln_eps <= 0.0 {
-        return Err(PvvepError::InvalidDimensions("evo_ln_eps must be finite > 0"));
+        return Err(PvvepError::InvalidDimensions(
+            "evo_ln_eps must be finite > 0",
+        ));
     }
 
     let use_pssm_skip = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_SKIP) != 0;
@@ -895,33 +977,12 @@ fn validate_evo_header_block(
     let (pssm_skip_hidden, clade_skip_hidden) =
         validate_evo_skip_fields(hdr, use_pssm_skip, use_clade_skip)?;
 
-    let expected_stride = compute_pvvep02_evo_member_stride_u64(
-        hdr.evo_hidden_dim,
-        hdr.evo_msg_dim,
-        hdr.evo_ffn_dim,
-        hdr.evo_j_head_hidden,
-        hdr.evo_global_ctx_bottleneck,
-        hdr.evo_num_layers,
-        hdr.evo_node_in_dim,
-        hdr.evo_edge_in_dim,
+    let (payload_offset, member_stride_bytes) = validate_evo_stride_and_offsets(
+        hdr,
+        expected_evo_offset_u64,
         use_pssm_skip,
-        hdr.evo_pssm_skip_hidden,
         use_clade_skip,
-        hdr.evo_clade_skip_hidden,
     )?;
-    if hdr.evo_member_stride_bytes != expected_stride
-        || !hdr.evo_member_stride_bytes.is_multiple_of(PVVEP02_ALIGN as u64)
-        || hdr.evo_payload_offset != expected_evo_offset_u64
-        || !hdr.evo_payload_offset.is_multiple_of(PVVEP02_ALIGN as u64)
-    {
-        return Err(PvvepError::InvalidDimensions(
-            "evo_payload_offset or evo_member_stride_bytes mismatch",
-        ));
-    }
-    let payload_offset = usize::try_from(hdr.evo_payload_offset)
-        .map_err(|_| PvvepError::InvalidDimensions("evo_payload_offset exceeds usize"))?;
-    let member_stride_bytes = usize::try_from(expected_stride)
-        .map_err(|_| PvvepError::InvalidDimensions("evo_member_stride_bytes exceeds usize"))?;
 
     Ok(Pvvep02EvoConfig {
         num_members,
@@ -986,7 +1047,9 @@ fn validate_v2_header_meta(hdr: &RawPvvep02Header) -> Result<Pvvep02FusionConfig
         || !hdr.rms_min_scale.is_finite()
         || hdr.rms_min_scale <= 0.0
     {
-        return Err(PvvepError::InvalidDimensions("invalid fusion hyperparameters"));
+        return Err(PvvepError::InvalidDimensions(
+            "invalid fusion hyperparameters",
+        ));
     }
     if hdr.payload_offset != PVVEP02_HEADER_BYTES as u64 {
         return Err(PvvepError::InvalidDimensions("payload_offset != 512"));
@@ -1005,7 +1068,12 @@ fn validate_v2_header_fields(hdr: &RawPvvep02Header) -> Result<Pvvep02Config, Pv
     let fusion = validate_v2_header_meta(hdr)?;
 
     let n_3d = check_u32_range(hdr.num_members_3d, 0, PVVEP02_MAX_MEMBERS, "num_members_3d")?;
-    let n_evo = check_u32_range(hdr.num_members_evo, 0, PVVEP02_MAX_MEMBERS, "num_members_evo")?;
+    let n_evo = check_u32_range(
+        hdr.num_members_evo,
+        0,
+        PVVEP02_MAX_MEMBERS,
+        "num_members_evo",
+    )?;
     if n_3d == 0 && n_evo == 0 {
         return Err(PvvepError::InvalidDimensions(
             "PVVEP02 requires at least one Struct3d or Evo member",
@@ -1371,6 +1439,67 @@ fn push_synthetic_v2_backbone_and_heads(
 }
 
 #[expect(
+    clippy::cast_possible_truncation,
+    reason = "Synthetic test builder dimensions are small (< 4096)"
+)]
+fn populate_synthetic_s3d_header_fields(
+    hdr: &mut RawPvvep02Header,
+    spec: SyntheticPvvep02Spec,
+    s3d_edge_in: usize,
+) {
+    let d = spec.hidden_dim as u32;
+    hdr.s3d_hidden_dim = d;
+    hdr.s3d_msg_dim = d * 2;
+    hdr.s3d_ffn_dim = d * 4;
+    hdr.s3d_j_head_hidden = d * 2;
+    hdr.s3d_global_ctx_bottleneck = 16;
+    hdr.s3d_num_layers = spec.s3d_num_layers as u32;
+    hdr.s3d_k_neighbors = spec.k_neighbors as u32;
+    hdr.s3d_partner_k_neighbors = spec.partner_k_neighbors as u32;
+    hdr.s3d_max_partner_nodes = PVVEP02_MAX_PARTNER_RESIDUES as u32;
+    hdr.s3d_node_in_dim = PVVEP02_STRUCT3D_NODE_IN_DIM as u32;
+    hdr.s3d_edge_in_dim = s3d_edge_in as u32;
+    hdr.s3d_num_rbf = VEP_DEFAULT_NUM_RBF as u32;
+    hdr.s3d_max_rel_pos = VEP_DEFAULT_MAX_REL_POS as u32;
+    hdr.s3d_ln_eps = PVVEP_DEFAULT_LN_EPS;
+    hdr.s3d_rbf_d_min = VEP_RBF_D_MIN;
+    hdr.s3d_rbf_d_max = VEP_RBF_D_MAX;
+    hdr.s3d_partner_cutoff_angstrom = PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM;
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Synthetic test builder dimensions are small (< 4096)"
+)]
+fn populate_synthetic_evo_header_fields(
+    hdr: &mut RawPvvep02Header,
+    spec: SyntheticPvvep02Spec,
+    evo_edge_in: usize,
+) {
+    let d = spec.hidden_dim as u32;
+    hdr.evo_hidden_dim = d;
+    hdr.evo_msg_dim = d * 2;
+    hdr.evo_ffn_dim = d * 4;
+    hdr.evo_j_head_hidden = d * 2;
+    hdr.evo_global_ctx_bottleneck = 16;
+    hdr.evo_num_layers = spec.evo_num_layers as u32;
+    hdr.evo_k_neighbors = spec.k_neighbors as u32;
+    hdr.evo_node_in_dim = PVVEP02_EVO_NODE_IN_DIM as u32;
+    hdr.evo_edge_in_dim = evo_edge_in as u32;
+    hdr.evo_max_rel_pos = VEP_DEFAULT_MAX_REL_POS as u32;
+    hdr.evo_ln_eps = PVVEP_DEFAULT_LN_EPS;
+    if spec.evo_use_pssm_skip {
+        hdr.evo_pssm_skip_hidden = PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN as u32;
+        hdr.evo_pssm_skip_eps = PVVEP02_DEFAULT_PSSM_SKIP_EPS;
+        hdr.evo_pssm_skip_max_scale = PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE;
+    }
+    if spec.evo_use_clade_skip {
+        hdr.evo_clade_skip_hidden = PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN as u32;
+        hdr.evo_clade_skip_max_scale = PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE;
+    }
+}
+
+#[expect(
     clippy::too_many_arguments,
     reason = "Populates RawPvvep02Header fields for deterministic synthetic test fixtures"
 )]
@@ -1388,11 +1517,6 @@ fn build_synthetic_pvvep02_header(
     s3d_edge_in: usize,
     evo_edge_in: usize,
 ) -> RawPvvep02Header {
-    let d = spec.hidden_dim as u32;
-    let m = (spec.hidden_dim * 2) as u32;
-    let ffn = (spec.hidden_dim * 4) as u32;
-    let jh = (spec.hidden_dim * 2) as u32;
-    let gb = 16u32;
     let has_3d = spec.num_members_3d > 0;
     let has_evo = spec.num_members_evo > 0;
     let use_pssm = has_evo && spec.evo_use_pssm_skip;
@@ -1428,45 +1552,9 @@ fn build_synthetic_pvvep02_header(
         evo_payload_offset: evo_off as u64,
         evo_member_stride_bytes: evo_stride as u64,
         payload_crc32c: payload_crc,
-        header_crc32c: 0,
         payload_sha256,
         num_members_3d: spec.num_members_3d as u32,
-        s3d_hidden_dim: if has_3d { d } else { 0 },
-        s3d_msg_dim: if has_3d { m } else { 0 },
-        s3d_ffn_dim: if has_3d { ffn } else { 0 },
-        s3d_j_head_hidden: if has_3d { jh } else { 0 },
-        s3d_global_ctx_bottleneck: if has_3d { gb } else { 0 },
-        s3d_num_layers: if has_3d { spec.s3d_num_layers as u32 } else { 0 },
-        s3d_k_neighbors: if has_3d { spec.k_neighbors as u32 } else { 0 },
-        s3d_partner_k_neighbors: if has_3d { spec.partner_k_neighbors as u32 } else { 0 },
-        s3d_max_partner_nodes: if has_3d { PVVEP02_MAX_PARTNER_RESIDUES as u32 } else { 0 },
-        s3d_node_in_dim: if has_3d { PVVEP02_STRUCT3D_NODE_IN_DIM as u32 } else { 0 },
-        s3d_edge_in_dim: if has_3d { s3d_edge_in as u32 } else { 0 },
-        s3d_num_rbf: if has_3d { VEP_DEFAULT_NUM_RBF as u32 } else { 0 },
-        s3d_max_rel_pos: if has_3d { VEP_DEFAULT_MAX_REL_POS as u32 } else { 0 },
-        s3d_aux_heads_exported: 0,
-        s3d_reserved_u32: 0,
-        s3d_ln_eps: if has_3d { PVVEP_DEFAULT_LN_EPS } else { 0.0 },
-        s3d_rbf_d_min: if has_3d { VEP_RBF_D_MIN } else { 0.0 },
-        s3d_rbf_d_max: if has_3d { VEP_RBF_D_MAX } else { 0.0 },
-        s3d_partner_cutoff_angstrom: if has_3d { PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM } else { 0.0 },
         num_members_evo: spec.num_members_evo as u32,
-        evo_hidden_dim: if has_evo { d } else { 0 },
-        evo_msg_dim: if has_evo { m } else { 0 },
-        evo_ffn_dim: if has_evo { ffn } else { 0 },
-        evo_j_head_hidden: if has_evo { jh } else { 0 },
-        evo_global_ctx_bottleneck: if has_evo { gb } else { 0 },
-        evo_num_layers: if has_evo { spec.evo_num_layers as u32 } else { 0 },
-        evo_k_neighbors: if has_evo { spec.k_neighbors as u32 } else { 0 },
-        evo_node_in_dim: if has_evo { PVVEP02_EVO_NODE_IN_DIM as u32 } else { 0 },
-        evo_edge_in_dim: if has_evo { evo_edge_in as u32 } else { 0 },
-        evo_max_rel_pos: if has_evo { VEP_DEFAULT_MAX_REL_POS as u32 } else { 0 },
-        evo_pssm_skip_hidden: if use_pssm { PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN as u32 } else { 0 },
-        evo_clade_skip_hidden: if use_clade { PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN as u32 } else { 0 },
-        evo_ln_eps: if has_evo { PVVEP_DEFAULT_LN_EPS } else { 0.0 },
-        evo_pssm_skip_eps: if use_pssm { PVVEP02_DEFAULT_PSSM_SKIP_EPS } else { 0.0 },
-        evo_pssm_skip_max_scale: if use_pssm { PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE } else { 0.0 },
-        evo_clade_skip_max_scale: if use_clade { PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE } else { 0.0 },
         fusion_mode: u32::from(spec.fusion_mode as u8),
         ensemble_combine_mode: PVVEP02_ENSEMBLE_MEAN_POTTS,
         weight_dtype: PVVEP02_WEIGHT_DTYPE_FP32_BLIS,
@@ -1474,8 +1562,14 @@ fn build_synthetic_pvvep02_header(
         neff_ramp_k: spec.neff_ramp_k,
         rms_eps: PVVEP02_DEFAULT_RMS_EPS,
         rms_min_scale: PVVEP02_DEFAULT_RMS_MIN_SCALE,
-        reserved: [0u8; PVVEP02_HEADER_RESERVED_BYTES],
+        ..bytemuck::Zeroable::zeroed()
     };
+    if has_3d {
+        populate_synthetic_s3d_header_fields(&mut hdr, spec, s3d_edge_in);
+    }
+    if has_evo {
+        populate_synthetic_evo_header_fields(&mut hdr, spec, evo_edge_in);
+    }
     hdr.header_crc32c = compute_pvvep02_header_crc32c(bytemuck::bytes_of(&hdr));
     hdr
 }
@@ -1542,9 +1636,7 @@ pub fn build_synthetic_pvvep02_buf(spec: SyntheticPvvep02Spec) -> AlignedPvvepBu
             evo_edge_in,
         );
         if spec.evo_use_pssm_skip {
-            let logits: Vec<f32> = (0..NUM_PHYLO_SHELLS)
-                .map(|_| rng.next_f32(0.15))
-                .collect();
+            let logits: Vec<f32> = (0..NUM_PHYLO_SHELLS).map(|_| rng.next_f32(0.15)).collect();
             SyntheticRng::push_f32_slab(&mut payload, &logits);
             rng.push_lin(
                 &mut payload,

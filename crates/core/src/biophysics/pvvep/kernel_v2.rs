@@ -2266,9 +2266,7 @@ fn write_evo_v2_node_features(
 ) {
     let l = input.seq_len;
     scratch.node_in.clear();
-    scratch
-        .node_in
-        .resize(l * PVVEP02_EVO_NODE_IN_DIM, 0.0_f32);
+    scratch.node_in.resize(l * PVVEP02_EVO_NODE_IN_DIM, 0.0_f32);
 
     if let Some(ref msa) = input.phylo_msa {
         let neff_clean = nan_to_num(msa.tier_neff, 0.0, 1.0e4, 0.0).max(0.0);
@@ -2284,8 +2282,8 @@ fn write_evo_v2_node_features(
         let inv_255 = 1.0_f32 / 255.0_f32;
 
         for i in 0..l {
-            let row =
-                &mut scratch.node_in[i * PVVEP02_EVO_NODE_IN_DIM..(i + 1) * PVVEP02_EVO_NODE_IN_DIM];
+            let row = &mut scratch.node_in
+                [i * PVVEP02_EVO_NODE_IN_DIM..(i + 1) * PVVEP02_EVO_NODE_IN_DIM];
             row[72] = 1.0_f32;
             if !msa.has_msa_col[i] {
                 continue;
@@ -2551,7 +2549,11 @@ pub fn run_pvvep02_evo_from_precomputed(
             "evo graph shape does not match model config",
         ));
     }
-    check_slice_len("is_local_seq", is_local_seq.len(), seq_len * cfg.k_neighbors)?;
+    check_slice_len(
+        "is_local_seq",
+        is_local_seq.len(),
+        seq_len * cfg.k_neighbors,
+    )?;
 
     scratch.node_in.clear();
     scratch.node_in.extend_from_slice(node_feat);
@@ -2908,7 +2910,9 @@ pub fn infer_pvvep02(
     };
 
     let s3d_out = if want_3d {
-        Some(run_pvvep02_struct3d_forward(weights, input, s3d_extra, scratch)?)
+        Some(run_pvvep02_struct3d_forward(
+            weights, input, s3d_extra, scratch,
+        )?)
     } else {
         None
     };
@@ -3238,7 +3242,10 @@ fn score_tower_insertion_span_f64(
     }
     let left = prefix.saturating_sub(1).min(l - 1);
     let right = prefix.min(l - 1);
-    let w_junc = f64::midpoint(f64::from(site_weights[left]), f64::from(site_weights[right]));
+    let w_junc = f64::midpoint(
+        f64::from(site_weights[left]),
+        f64::from(site_weights[right]),
+    );
     if w_junc == 0.0_f64 {
         return 0.0;
     }
