@@ -1289,6 +1289,86 @@ class TestV2IndependentDualTowers(unittest.TestCase):
             self.assertTrue(loaded_model.cfg.use_pssm_skip)
             self.assertEqual(loaded_meta["model_arch"], "pvvep02_evo")
 
+    def test_evo_clade_skip_anticopy_gauge_grad_and_compat(self) -> None:
+        import torch
+
+        from vep_train.dataset import PvvshdCorpus
+        from vep_train.features import ModalityDropoutConfig, make_sample_rng
+        from vep_train.model_v2 import (
+            EvoTowerV2,
+            EvoTowerV2Config,
+            IndependentTowerKind,
+            Struct3dTowerV2,
+            Struct3dTowerV2Config,
+            V2LossWeights,
+            build_evo_v2_sample_numpy,
+            collate_evo_v2_batch,
+            compute_v2_tower_losses,
+            count_v2_parameters,
+        )
+
+        # 1. Backward compatibility + exact +146 param / L3 budget check
+        legacy_dict = EvoTowerV2Config().to_dict()
+        legacy_dict.pop("use_clade_skip", None)
+        self.assertFalse(EvoTowerV2Config.from_dict(legacy_dict).use_clade_skip)
+
+        base_cnt = count_v2_parameters(EvoTowerV2(EvoTowerV2Config(use_pssm_skip=True, use_clade_skip=False)))
+        dual_cnt = count_v2_parameters(EvoTowerV2(EvoTowerV2Config(use_pssm_skip=True, use_clade_skip=True)))
+        self.assertEqual(dual_cnt["inference_params"] - base_cnt["inference_params"], 146)
+        s3d_cnt = count_v2_parameters(Struct3dTowerV2(Struct3dTowerV2Config()))
+        self.assertLessEqual(s3d_cnt["inference_mib_fp32"] + dual_cnt["inference_mib_fp32"], 16.0)
+
+        # 2. Exact masked/padded zeroing + zero-mean + gradient flow
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_root = _build_pvvshd02_only_dev_dir(Path(tmp), fold_ids=[0, 1, 0, 1])
+            corpus = PvvshdCorpus(dev_root / "pvvshd02")
+            try:
+                samples = [
+                    build_evo_v2_sample_numpy(
+                        corpus[i],
+                        is_training=True,
+                        model_cfg=EvoTowerV2Config.for_hidden_dim(
+                            16, num_layers=1, k_neighbors=8, use_pssm_skip=True, use_clade_skip=True
+                        ),
+                        dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.50, shallow_shell_drop_prob=0.50),
+                        rng=make_sample_rng(1001, 0, i),
+                    )
+                    for i in range(len(corpus))
+                ]
+            finally:
+                corpus.close()
+            batch = collate_evo_v2_batch(samples)
+            # Populate distinct clade-jump & clade-depth channels on active unmasked residues only
+            act = batch["res_mask"] & (batch["node_feat"][..., 71] > 0.5)
+            self.assertTrue(act.any().item())
+            ramp = torch.linspace(0.05, 0.95, 20, dtype=torch.float32)
+            batch["node_feat"][act, 73:93] = ramp
+            batch["node_feat"][act, 93:113] = ramp.flip(0)
+            # Masked/padded must remain zero
+            masked_or_pad = batch["msa_col_masked"] | (~batch["res_mask"])
+            self.assertTrue(masked_or_pad.any().item())
+
+            cfg = EvoTowerV2Config.for_hidden_dim(
+                16, num_layers=1, k_neighbors=8, use_pssm_skip=True, use_clade_skip=True
+            )
+            model = EvoTowerV2(cfg)
+            c_logits = model._compute_clade_skip_logits(batch["node_feat"], batch["res_mask"])
+            self.assertTrue(torch.isfinite(c_logits).all().item())
+            self.assertEqual(float(c_logits[masked_or_pad].abs().max().item()), 0.0)
+            self.assertLess(float(c_logits[act].mean(dim=-1).abs().max().item()), 1e-5)
+
+            out = model(batch)
+            self.assertLess(float(out.h_i[batch["res_mask"]].sum(dim=-1).abs().max().item()), 1e-4)
+            loss_bd = compute_v2_tower_losses(
+                out, batch, V2LossWeights.for_tower(IndependentTowerKind.EVO_MSA), tower_kind=IndependentTowerKind.EVO_MSA
+            )
+            loss_bd.total.backward()
+            for p_name in ("clade_gate_fc1.weight", "clade_gate_fc2.weight"):
+                param = dict(model.named_parameters())[p_name]
+                self.assertIsNotNone(param.grad, f"Missing grad for {p_name}")
+                self.assertTrue(torch.isfinite(param.grad).all().item())
+                self.assertGreater(float(param.grad.abs().max().item()), 0.0, f"Zero grad for {p_name}")
+
 
 if __name__ == "__main__":
     unittest.main()

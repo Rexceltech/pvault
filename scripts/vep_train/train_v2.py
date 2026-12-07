@@ -1984,6 +1984,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable depth- & t_jet-gated 3-shell E_indep log-profile skip into EvoTowerV2 h_raw",
     )
+    parser.add_argument(
+        "--evo-clade-skip",
+        action="store_true",
+        help="Enable signed depth- & t_jet-gated E_comb clade-jump/depth skip into EvoTowerV2 h_raw",
+    )
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--lr-min", type=float, default=2.0e-5)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -2056,6 +2061,7 @@ def _cli() -> None:
             k_neighbors=args.k_neighbors,
             dropout=args.dropout,
             use_pssm_skip=bool(args.evo_pssm_skip),
+            use_clade_skip=bool(args.evo_clade_skip),
         )
 
     base_lw = V2LossWeights.for_tower(tower_kind)

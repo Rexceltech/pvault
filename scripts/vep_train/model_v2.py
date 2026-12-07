@@ -407,6 +407,9 @@ class EvoTowerV2Config:
     pssm_skip_eps: float = 1.0e-3
     pssm_skip_max_scale: float = 2.0
     pssm_skip_hidden: int = 16
+    use_clade_skip: bool = False
+    clade_skip_max_scale: float = 2.0
+    clade_skip_hidden: int = 16
 
     def __post_init__(self) -> None:
         _validate_blis_dims(
@@ -432,6 +435,10 @@ class EvoTowerV2Config:
             raise ValueError(f"pssm_skip_max_scale must be finite > 0, got {self.pssm_skip_max_scale}")
         if self.pssm_skip_hidden < 1:
             raise ValueError(f"pssm_skip_hidden must be >= 1, got {self.pssm_skip_hidden}")
+        if not math.isfinite(self.clade_skip_max_scale) or self.clade_skip_max_scale <= 0.0:
+            raise ValueError(f"clade_skip_max_scale must be finite > 0, got {self.clade_skip_max_scale}")
+        if self.clade_skip_hidden < 1:
+            raise ValueError(f"clade_skip_hidden must be >= 1, got {self.clade_skip_hidden}")
 
     @classmethod
     def for_hidden_dim(
@@ -443,6 +450,7 @@ class EvoTowerV2Config:
         max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
         dropout: float = 0.1,
         use_pssm_skip: bool = False,
+        use_clade_skip: bool = False,
     ) -> EvoTowerV2Config:
         return cls(
             hidden_dim=hidden_dim,
@@ -455,6 +463,7 @@ class EvoTowerV2Config:
             max_rel_pos=max_rel_pos,
             dropout=dropout,
             use_pssm_skip=use_pssm_skip,
+            use_clade_skip=use_clade_skip,
         )
 
     @property
@@ -498,6 +507,9 @@ class EvoTowerV2Config:
             "pssm_skip_eps": self.pssm_skip_eps,
             "pssm_skip_max_scale": self.pssm_skip_max_scale,
             "pssm_skip_hidden": self.pssm_skip_hidden,
+            "use_clade_skip": self.use_clade_skip,
+            "clade_skip_max_scale": self.clade_skip_max_scale,
+            "clade_skip_hidden": self.clade_skip_hidden,
         }
 
     @classmethod
@@ -517,6 +529,9 @@ class EvoTowerV2Config:
             pssm_skip_eps=float(data.get("pssm_skip_eps", 1.0e-3)),
             pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", 2.0)),
             pssm_skip_hidden=int(data.get("pssm_skip_hidden", 16)),
+            use_clade_skip=bool(data.get("use_clade_skip", False)),
+            clade_skip_max_scale=float(data.get("clade_skip_max_scale", 2.0)),
+            clade_skip_hidden=int(data.get("clade_skip_hidden", 16)),
         )
 
 
@@ -1059,6 +1074,16 @@ class EvoTowerV2(nn.Module):
             self.pssm_gate_fc1 = None
             self.pssm_gate_fc2 = None
 
+        if cfg.use_clade_skip:
+            # Signed depth- & t_jet-gated GEMME-style E_comb clade-jump/depth skip (+146 params, +584 B fp32).
+            # Uses node_feat[73:93] (evo_clade_jump) and [93:113] (evo_clade_depth); strictly 0 on masked cols.
+            self.clade_gate_fc1: nn.Linear | None = nn.Linear(6, cfg.clade_skip_hidden)
+            self.clade_gate_fc2: nn.Linear | None = nn.Linear(cfg.clade_skip_hidden, 2)
+            nn.init.zeros_(self.clade_gate_fc2.bias)
+        else:
+            self.clade_gate_fc1 = None
+            self.clade_gate_fc2 = None
+
     def _compute_pssm_skip_logits(
         self,
         node_feat: Tensor,  # [B, L, 119]
@@ -1104,6 +1129,40 @@ class EvoTowerV2(nn.Module):
                 self.pssm_gate_fc2(F.gelu(self.pssm_gate_fc1(gate_in)))
             )
             return (gate * log_p_centered) * active.unsqueeze(-1).to(torch.float32)
+
+    def _compute_clade_skip_logits(
+        self,
+        node_feat: Tensor,  # [B, L, 119]
+        res_mask: Tensor,  # [B, L] bool
+    ) -> Tensor:
+        """Computes fp32 signed depth- & t_jet-gated clade-jump/depth skip (exact 0 on masked cols)."""
+        assert self.clade_gate_fc1 is not None
+        assert self.clade_gate_fc2 is not None
+        with torch.amp.autocast(device_type=node_feat.device.type, enabled=False):
+            nf32 = node_feat.to(torch.float32)
+            has_col = nf32[..., 71] > 0.5
+            c_jump = nf32[..., EVO_V2_MSA_SHELL_DIM : EVO_V2_MSA_SHELL_DIM + NUM_AA_CHANNELS]
+            c_depth = nf32[
+                ...,
+                EVO_V2_MSA_SHELL_DIM + EVO_V2_CLADE_JUMP_DIM : EVO_V2_MSA_SHELL_DIM
+                + EVO_V2_CLADE_JUMP_DIM
+                + NUM_AA_CHANNELS,
+            ]
+            has_jump = c_jump.abs().sum(dim=-1) > 1.0e-6
+            has_depth = c_depth.abs().sum(dim=-1) > 1.0e-6
+            active_j = (res_mask.to(torch.bool) & has_col & has_jump).unsqueeze(-1).to(torch.float32)
+            active_d = (res_mask.to(torch.bool) & has_col & has_depth).unsqueeze(-1).to(torch.float32)
+
+            jump_centered = (c_jump - c_jump.mean(dim=-1, keepdim=True)) * active_j
+            depth_centered = (c_depth - c_depth.mean(dim=-1, keepdim=True)) * active_d
+
+            gate_in = torch.cat((nf32[..., 63:68], nf32[..., 69:70]), dim=-1)
+            gates = float(self.cfg.clade_skip_max_scale) * torch.tanh(
+                self.clade_gate_fc2(F.gelu(self.clade_gate_fc1(gate_in)))
+            )
+            g_jump = gates[..., 0:1]
+            g_depth = gates[..., 1:2]
+            return g_jump * jump_centered + g_depth * depth_centered
 
     def encode_backbone(
         self,
@@ -1166,6 +1225,8 @@ class EvoTowerV2(nn.Module):
         h_raw = self.head_h(h_out)
         if self.cfg.use_pssm_skip:
             h_raw = h_raw.to(torch.float32) + self._compute_pssm_skip_logits(batch["node_feat"], res_mask)
+        if self.cfg.use_clade_skip:
+            h_raw = h_raw.to(torch.float32) + self._compute_clade_skip_logits(batch["node_feat"], res_mask)
         j_raw = self.head_j2(F.gelu(self.head_j1(e_out)))
         h_i, j_ij = symmetrize_and_gauge_potts(
             h_raw=h_raw,
