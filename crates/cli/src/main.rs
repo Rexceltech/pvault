@@ -1149,6 +1149,10 @@ impl From<CliVepIndelMode> for pvault_query::dms_scoring::VepIndelScoringMode {
 }
 
 #[derive(Args, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent clap CLI boolean flags (--allow-no-mpnn, --msa-only, --3d-only, --json)"
+)]
 pub(crate) struct ScoreDmsArgs {
     /// Evaluation mode (`standalone` = external `.a2m` + `.pdb`, `vault` = live `.pvault` + `.p3d`)
     #[arg(long, value_enum)]
@@ -1195,12 +1199,15 @@ pub(crate) struct ScoreDmsArgs {
     /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when 3D structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
     #[arg(long)]
     pub(crate) allow_no_mpnn: bool,
-    /// Optional `PVVEP01` neural multimodal VEP model file (`.pvvep`); opts into the pure-Rust `PVVEP01` engine while leaving legacy GEMME + 4x MPNN default untouched when omitted
+    /// Optional `PVVEP01` / `PVVEP02` neural multimodal VEP model file (`.pvvep`); opts into the pure-Rust neural VEP engine while leaving legacy GEMME + 4x MPNN default untouched when omitted
     #[arg(long = "vep-model")]
     pub(crate) vep_model: Option<PathBuf>,
     /// Force `MSA_ONLY` regime when `--vep-model` is active (opens zero 3D structure files)
     #[arg(long = "msa-only")]
     pub(crate) msa_only: bool,
+    /// Force `STRUCT_3D_ONLY` regime when `--vep-model` is active (opens zero MSA vaults or `.a2m` files)
+    #[arg(long = "3d-only", default_value_t = false)]
+    pub(crate) struct_3d_only: bool,
     /// Indel scoring mode when `--vep-model` is active (`pure-potts` or `hybrid`; rejected without `--vep-model`)
     #[arg(long = "vep-indel-mode", value_enum)]
     pub(crate) vep_indel_mode: Option<CliVepIndelMode>,

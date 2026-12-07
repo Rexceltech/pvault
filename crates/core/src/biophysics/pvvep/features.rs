@@ -14,7 +14,7 @@ use crate::simd::blis_gemm::exp_neg_f32;
 use core::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-const FRAME_EPS: f32 = 1.0e-6;
+pub(super) const FRAME_EPS: f32 = 1.0e-6;
 
 /// Exact Dauparas et al. (2022) 25 atom-pair source indices over `(N=0, CA=1, C=2, O=3, CB=4)`,
 /// matching `features.py::PAIR_25_SRC_ATOM` bit-for-bit.
@@ -105,17 +105,17 @@ pub struct DualGraphTensors {
 }
 
 #[inline]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(super) fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(super) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0].mul_add(b[0], a[1].mul_add(b[1], a[2] * b[2]))
 }
 
 #[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(super) fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -124,7 +124,7 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(super) fn dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
@@ -155,7 +155,7 @@ pub fn dauparas_virtual_cb_xyz(n: [f32; 3], ca: [f32; 3], c_xyz: [f32; 3]) -> [f
 }
 
 #[inline]
-fn nan_to_num(v: f32, nan_val: f32, posinf_val: f32, neginf_val: f32) -> f32 {
+pub(super) fn nan_to_num(v: f32, nan_val: f32, posinf_val: f32, neginf_val: f32) -> f32 {
     if v.is_nan() {
         nan_val
     } else if v.is_infinite() {
@@ -322,9 +322,9 @@ pub fn build_base_node_features_into(
 
 /// Ordered candidate for deterministic bounded max-heap 3D Cα k-NN (ties broken by smaller `idx`).
 #[derive(Copy, Clone, Debug)]
-struct CaKnnCandidate {
-    dist_sq: f32,
-    idx: u32,
+pub(super) struct CaKnnCandidate {
+    pub(super) dist_sq: f32,
+    pub(super) idx: u32,
 }
 
 impl PartialEq for CaKnnCandidate {
@@ -778,7 +778,12 @@ pub fn build_dual_graph(
 }
 
 #[inline]
-fn dihedral_sin_cos(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3]) -> (f32, f32) {
+pub(super) fn dihedral_sin_cos(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+) -> (f32, f32) {
     let b0 = sub3(p0, p1);
     let b1 = sub3(p2, p1);
     let b2 = sub3(p3, p2);
@@ -893,7 +898,7 @@ pub fn compute_backbone_torsions_and_frames(
     clippy::too_many_arguments,
     reason = "Hot inner helper computing 25-pair Gaussian RBFs + 15-dim SE(3) edge geometry"
 )]
-fn write_edge_3d_rbf_and_se3(
+pub(super) fn write_edge_3d_rbf_and_se3(
     a_i: &[[f32; 3]; 5],
     f_i: &[[f32; 3]; 3],
     a_j: &[[f32; 3]; 5],

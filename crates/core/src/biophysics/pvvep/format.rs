@@ -359,7 +359,7 @@ impl<'a> PvvepWeightsView<'a> {
 }
 
 #[inline]
-const fn align64_u64(n: u64) -> Option<u64> {
+pub(super) const fn align64_u64(n: u64) -> Option<u64> {
     let rem = n % (PVVEP_ALIGN as u64);
     if rem == 0 {
         Some(n)
@@ -369,7 +369,7 @@ const fn align64_u64(n: u64) -> Option<u64> {
 }
 
 #[inline]
-const fn align64_usize(n: usize) -> Option<usize> {
+pub(super) const fn align64_usize(n: usize) -> Option<usize> {
     let rem = n % PVVEP_ALIGN;
     if rem == 0 {
         Some(n)
@@ -379,7 +379,7 @@ const fn align64_usize(n: usize) -> Option<usize> {
 }
 
 #[inline]
-fn check_64b_ptr_alignment(bytes: &[u8]) -> Result<(), PvvepError> {
+pub(super) fn check_64b_ptr_alignment(bytes: &[u8]) -> Result<(), PvvepError> {
     let addr = bytes.as_ptr() as usize;
     if !addr.is_multiple_of(PVVEP_ALIGN) {
         return Err(PvvepError::UnalignedBuffer {
@@ -491,7 +491,7 @@ pub fn compute_member_stride_u64(
     Ok(total)
 }
 
-fn check_blis_dim(val: u32, label: &'static str) -> Result<usize, PvvepError> {
+pub(super) fn check_blis_dim(val: u32, label: &'static str) -> Result<usize, PvvepError> {
     let v = usize::try_from(val).map_err(|_| PvvepError::InvalidDimensions(label))?;
     if !(16..=PVVEP_MAX_DIM).contains(&v) || !v.is_multiple_of(16) {
         return Err(PvvepError::InvalidDimensions(label));
@@ -637,8 +637,8 @@ fn validate_header_fields(hdr: &RawPvvepHeader) -> Result<PvvepConfig, PvvepErro
     Ok(cfg)
 }
 
-/// Cursor walking 64-byte-aligned `f32` tensor slabs inside one `PVVEP01` member.
-struct MemberTensorCursor<'a> {
+/// Cursor walking 64-byte-aligned `f32` tensor slabs inside one `PVVEP01`/`PVVEP02` member.
+pub(super) struct MemberTensorCursor<'a> {
     bytes: &'a [u8],
     cursor: usize,
     member_idx: usize,
@@ -647,7 +647,7 @@ struct MemberTensorCursor<'a> {
 }
 
 impl<'a> MemberTensorCursor<'a> {
-    const fn new(bytes: &'a [u8], member_idx: usize, verify: bool) -> Self {
+    pub(super) const fn new(bytes: &'a [u8], member_idx: usize, verify: bool) -> Self {
         Self {
             bytes,
             cursor: 0,
@@ -657,7 +657,15 @@ impl<'a> MemberTensorCursor<'a> {
         }
     }
 
-    fn next_f32(&mut self, numel: usize) -> Result<&'a [f32], PvvepError> {
+    pub(super) const fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub(super) const fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn next_f32(&mut self, numel: usize) -> Result<&'a [f32], PvvepError> {
         let raw_bytes = numel
             .checked_mul(4)
             .ok_or(PvvepError::InvalidDimensions("tensor bytes overflow"))?;
@@ -706,7 +714,7 @@ impl<'a> MemberTensorCursor<'a> {
         Ok(floats)
     }
 
-    fn next_linear(
+    pub(super) fn next_linear(
         &mut self,
         out_dim: usize,
         in_dim: usize,
@@ -734,10 +742,40 @@ impl<'a> MemberTensorCursor<'a> {
         })
     }
 
-    fn next_ln(&mut self, width: usize) -> Result<PvvepLayerNormView<'a>, PvvepError> {
+    pub(super) fn next_ln(&mut self, width: usize) -> Result<PvvepLayerNormView<'a>, PvvepError> {
         let weight = self.next_f32(width)?;
         let bias = self.next_f32(width)?;
         Ok(PvvepLayerNormView { weight, bias })
+    }
+
+    pub(super) fn next_mpnn_layer(
+        &mut self,
+        d: usize,
+        m: usize,
+        ffn: usize,
+        gb: usize,
+    ) -> Result<PvvepLayerView<'a>, PvvepError> {
+        Ok(PvvepLayerView {
+            norm_node: self.next_ln(d)?,
+            norm_edge: self.next_ln(d)?,
+            w1_self: self.next_linear(m, d, true)?,
+            w1_nbr: self.next_linear(m, d, false)?,
+            w1_edge: self.next_linear(m, d, false)?,
+            w2: self.next_linear(m, m, true)?,
+            w3: self.next_linear(d, m, true)?,
+            w_gate: self.next_linear(d, m, true)?,
+            global_ctx_fc1: self.next_linear(gb, d * 2, true)?,
+            global_ctx_ln: self.next_ln(gb)?,
+            global_ctx_fc2: self.next_linear(d * 2, gb, true)?,
+            norm_ffn: self.next_ln(d)?,
+            ffn1: self.next_linear(ffn, d, true)?,
+            ffn2: self.next_linear(d, ffn, true)?,
+            norm_edge_node: self.next_ln(d)?,
+            e1_self: self.next_linear(m, d, true)?,
+            e1_nbr: self.next_linear(m, d, false)?,
+            e1_edge: self.next_linear(m, d, false)?,
+            e2: self.next_linear(d, m, true)?,
+        })
     }
 
     fn parse_member(mut self, cfg: PvvepConfig) -> Result<PvvepMemberView<'a>, PvvepError> {
@@ -755,27 +793,7 @@ impl<'a> MemberTensorCursor<'a> {
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for _ in 0..cfg.num_layers {
-            layers.push(PvvepLayerView {
-                norm_node: self.next_ln(d)?,
-                norm_edge: self.next_ln(d)?,
-                w1_self: self.next_linear(m, d, true)?,
-                w1_nbr: self.next_linear(m, d, false)?,
-                w1_edge: self.next_linear(m, d, false)?,
-                w2: self.next_linear(m, m, true)?,
-                w3: self.next_linear(d, m, true)?,
-                w_gate: self.next_linear(d, m, true)?,
-                global_ctx_fc1: self.next_linear(gb, d * 2, true)?,
-                global_ctx_ln: self.next_ln(gb)?,
-                global_ctx_fc2: self.next_linear(d * 2, gb, true)?,
-                norm_ffn: self.next_ln(d)?,
-                ffn1: self.next_linear(ffn, d, true)?,
-                ffn2: self.next_linear(d, ffn, true)?,
-                norm_edge_node: self.next_ln(d)?,
-                e1_self: self.next_linear(m, d, true)?,
-                e1_nbr: self.next_linear(m, d, false)?,
-                e1_edge: self.next_linear(m, d, false)?,
-                e2: self.next_linear(d, m, true)?,
-            });
+            layers.push(self.next_mpnn_layer(d, m, ffn, gb)?);
         }
 
         let out_node_ln = self.next_ln(d)?;
@@ -877,10 +895,10 @@ pub fn validate_pvvep_bytes(bytes: &[u8]) -> Result<PvvepWeightsProof, PvvepErro
     })
 }
 
-struct SyntheticRng(u64);
+pub(super) struct SyntheticRng(pub(super) u64);
 
 impl SyntheticRng {
-    fn next_f32(&mut self, scale: f32) -> f32 {
+    pub(super) fn next_f32(&mut self, scale: f32) -> f32 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -890,7 +908,7 @@ impl SyntheticRng {
         (u * 2.0 - 1.0) * scale
     }
 
-    fn push_f32_slab(buf: &mut Vec<u8>, vals: &[f32]) {
+    pub(super) fn push_f32_slab(buf: &mut Vec<u8>, vals: &[f32]) {
         buf.extend_from_slice(bytemuck::cast_slice(vals));
         let rem = buf.len() % PVVEP_ALIGN;
         if rem != 0 {
@@ -898,7 +916,13 @@ impl SyntheticRng {
         }
     }
 
-    fn push_lin(&mut self, buf: &mut Vec<u8>, out_d: usize, in_d: usize, has_bias: bool) {
+    pub(super) fn push_lin(
+        &mut self,
+        buf: &mut Vec<u8>,
+        out_d: usize,
+        in_d: usize,
+        has_bias: bool,
+    ) {
         let scale = 0.05 / (in_d as f32).sqrt();
         let w: Vec<f32> = (0..out_d * in_d).map(|_| self.next_f32(scale)).collect();
         Self::push_f32_slab(buf, &w);
@@ -908,11 +932,40 @@ impl SyntheticRng {
         }
     }
 
-    fn push_ln(&mut self, buf: &mut Vec<u8>, width: usize) {
+    pub(super) fn push_ln(&mut self, buf: &mut Vec<u8>, width: usize) {
         let w = vec![1.0_f32; width];
         let b: Vec<f32> = (0..width).map(|_| self.next_f32(0.01)).collect();
         Self::push_f32_slab(buf, &w);
         Self::push_f32_slab(buf, &b);
+    }
+
+    pub(super) fn push_mpnn_layer(
+        &mut self,
+        payload: &mut Vec<u8>,
+        hidden_dim: usize,
+        msg_dim: usize,
+        ffn_dim: usize,
+        gb: usize,
+    ) {
+        self.push_ln(payload, hidden_dim);
+        self.push_ln(payload, hidden_dim);
+        self.push_lin(payload, msg_dim, hidden_dim, true);
+        self.push_lin(payload, msg_dim, hidden_dim, false);
+        self.push_lin(payload, msg_dim, hidden_dim, false);
+        self.push_lin(payload, msg_dim, msg_dim, true);
+        self.push_lin(payload, hidden_dim, msg_dim, true);
+        self.push_lin(payload, hidden_dim, msg_dim, true);
+        self.push_lin(payload, gb, hidden_dim * 2, true);
+        self.push_ln(payload, gb);
+        self.push_lin(payload, hidden_dim * 2, gb, true);
+        self.push_ln(payload, hidden_dim);
+        self.push_lin(payload, ffn_dim, hidden_dim, true);
+        self.push_lin(payload, hidden_dim, ffn_dim, true);
+        self.push_ln(payload, hidden_dim);
+        self.push_lin(payload, msg_dim, hidden_dim, true);
+        self.push_lin(payload, msg_dim, hidden_dim, false);
+        self.push_lin(payload, msg_dim, hidden_dim, false);
+        self.push_lin(payload, hidden_dim, msg_dim, true);
     }
 
     fn push_member(
@@ -935,25 +988,7 @@ impl SyntheticRng {
         self.push_ln(payload, hidden_dim);
 
         for _ in 0..num_layers {
-            self.push_ln(payload, hidden_dim);
-            self.push_ln(payload, hidden_dim);
-            self.push_lin(payload, msg_dim, hidden_dim, true);
-            self.push_lin(payload, msg_dim, hidden_dim, false);
-            self.push_lin(payload, msg_dim, hidden_dim, false);
-            self.push_lin(payload, msg_dim, msg_dim, true);
-            self.push_lin(payload, hidden_dim, msg_dim, true);
-            self.push_lin(payload, hidden_dim, msg_dim, true);
-            self.push_lin(payload, gb, hidden_dim * 2, true);
-            self.push_ln(payload, gb);
-            self.push_lin(payload, hidden_dim * 2, gb, true);
-            self.push_ln(payload, hidden_dim);
-            self.push_lin(payload, ffn_dim, hidden_dim, true);
-            self.push_lin(payload, hidden_dim, ffn_dim, true);
-            self.push_ln(payload, hidden_dim);
-            self.push_lin(payload, msg_dim, hidden_dim, true);
-            self.push_lin(payload, msg_dim, hidden_dim, false);
-            self.push_lin(payload, msg_dim, hidden_dim, false);
-            self.push_lin(payload, hidden_dim, msg_dim, true);
+            self.push_mpnn_layer(payload, hidden_dim, msg_dim, ffn_dim, gb);
         }
 
         self.push_ln(payload, hidden_dim);
