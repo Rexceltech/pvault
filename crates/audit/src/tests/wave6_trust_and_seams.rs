@@ -99,10 +99,22 @@ fn wave6_p0_2_reverse_strand_orf_observation_vs_no_forward_start_codon_conflict(
     q_gtg.host = ExpressionHost::Mammalian;
     let rep_gtg = h.service.audit_construct(&q_gtg).expect("audit gtg");
     assert!(rep_gtg.has_observation_code(AuditObservationCode::ReverseStrandOrfSelected));
+    let no_fwd = rep_gtg
+        .conflicts
+        .iter()
+        .find(|c| c.code == AuditConflictCode::NoForwardStartCodon)
+        .expect(
+            "Mammalian GTG-start CDS jumping to antisense ORF must emit NO_FORWARD_START_CODON",
+        );
     assert!(
-        rep_gtg.has_conflict_code(AuditConflictCode::NoForwardStartCodon),
-        "Mammalian GTG-start CDS jumping to antisense ORF must emit NO_FORWARD_START_CODON: {:?}",
-        rep_gtg.conflicts
+        no_fwd.message.contains("host=\"e_coli\""),
+        "NO_FORWARD_START_CODON hint must suggest real parameter host=\"e_coli\": {}",
+        no_fwd.message
+    );
+    assert!(
+        !no_fwd.message.contains("transl_table="),
+        "NO_FORWARD_START_CODON hint must never suggest nonexistent parameter transl_table=: {}",
+        no_fwd.message
     );
 }
 

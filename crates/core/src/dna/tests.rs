@@ -1833,6 +1833,39 @@ fn wave6_dna_reading_frame_serde_and_reverse_strand_notes() {
     assert_eq!(cause.forward_frame, DnaReadingFrame::Plus1);
     assert_eq!(&cause.leading_codon, b"GTG");
     assert!(cause.forward_uninterrupted_aa_len > gtg_note.selected_aa_len);
+
+    // INV-DNA-CASE-RNA-NORM-4: short (18-aa, < 30 aa) bp-1 GTG/TTG CDS hitting strictly the
+    // `is_std1_bp1_alt_start` branch must yield identical `reverse_strand_note` across uppercase
+    // DNA, lowercase DNA, and lowercase RNA (`gug` / `uug`).
+    for (dna_start, rna_start, expected_lead) in [("GTG", "gug", *b"GTG"), ("TTG", "uug", *b"TTG")]
+    {
+        let short_body = format!("{}GCTCTGATCCGTCAT", "GCTCTGATCCGTAACTCA".repeat(2));
+        let upper_dna = format!("{dna_start}{short_body}TAA");
+        let lower_dna = upper_dna.to_ascii_lowercase();
+        let lower_rna = format!(
+            "{rna_start}{}uaa",
+            short_body.to_ascii_lowercase().replace('t', "u")
+        );
+        let base_note = translate_longest_orf(upper_dna.as_bytes(), DnaTranslTable::Standard1)
+            .expect("upper dna orf")
+            .reverse_strand_note
+            .expect("upper dna note");
+        let base_cause = base_note
+            .missing_forward_atg_cause
+            .expect("short bp-1 alt-start must set ForwardMissingAtgEvidence");
+        assert!(base_cause.forward_uninterrupted_aa_len < 30);
+        assert_eq!(base_cause.leading_codon, expected_lead);
+        for variant in [&lower_dna, &lower_rna] {
+            let var_note = translate_longest_orf(variant.as_bytes(), DnaTranslTable::Standard1)
+                .expect("variant orf")
+                .reverse_strand_note
+                .expect("variant note");
+            assert_eq!(
+                var_note, base_note,
+                "INV-DNA-CASE-RNA-NORM-4 parity failed for {variant}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -256,9 +256,9 @@ fn format_dna_no_forward_start_codon(
     let hint = if matches!(&evidence.leading_codon, b"GTG" | b"TTG")
         && transl_table == DnaTranslTable::Standard1
     {
-        " If this is a prokaryotic GTG/TTG alternative-start CDS, pass `host=\"e_coli\"` or `transl_table=\"bacterial_11\"`; otherwise supply a canonical forward ATG start codon or use `dna_input_mode=\"frame1\"`."
+        " If this is a prokaryotic GTG/TTG alternative-start CDS, pass `host=\"e_coli\"` (selects NCBI bacterial11); otherwise supply a canonical forward ATG start codon or use `dna_input_mode=\"frame1\"` (CLI/REST/SDK)."
     } else {
-        " Supply a canonical forward ATG start codon or use `dna_input_mode=\"frame1\"` if the forward reading frame is an N-terminally truncated CDS."
+        " Supply a canonical forward ATG start codon or use `dna_input_mode=\"frame1\"` (CLI/REST/SDK) if the forward reading frame is an N-terminally truncated CDS."
     };
     AuditConflictDto::for_chain_span(
         chain_id,

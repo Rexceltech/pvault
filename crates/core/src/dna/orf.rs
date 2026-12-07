@@ -901,10 +901,14 @@ fn detect_reverse_strand_orf_note(
             continue;
         }
         let fwd_aa_len = (eff_end - offset) / 3;
+        let norm_dna_base = |b: u8| match b.to_ascii_uppercase() {
+            b'U' => b'T',
+            u => u,
+        };
         let leading_codon = [
-            dna[offset].to_ascii_uppercase(),
-            dna[offset + 1].to_ascii_uppercase(),
-            dna[offset + 2].to_ascii_uppercase(),
+            norm_dna_base(dna[offset]),
+            norm_dna_base(dna[offset + 1]),
+            norm_dna_base(dna[offset + 2]),
         ];
         let is_std1_bp1_alt_start = table == DnaTranslTable::Standard1
             && offset == 0
