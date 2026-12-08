@@ -73,9 +73,10 @@ pub(crate) use self::outcomes::{
 pub(crate) use self::outcomes::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, DomainCompleteness,
     FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, LipoboxMatureCysStatus,
-    OneDDiagnosticsContext, ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment,
-    SurfaceCysEval, SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard,
-    VaultDepthClass, requires_interchain_disulfide_verification,
+    MembraneZeroTmPolicy, OneDDiagnosticsContext, PendingMultimerOddCysSecreted,
+    ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment, SurfaceCysEval,
+    SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
+    requires_interchain_disulfide_verification,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 #[cfg(test)]
@@ -2599,6 +2600,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pdom_znf_spans: &pdom_znf_spans,
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
                 has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
+                ig_class,
             },
         );
         (domains_and_linkers, motifs, ig_class)
@@ -2767,6 +2769,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ),
                 },
                 resolved_3d_mask,
+                is_parent_anchored: input.explicit_parent.is_some(),
                 #[cfg(test)]
                 single_track_fold_authority: None,
                 suite: AuditSuiteRequest::from_flags(
@@ -2933,20 +2936,7 @@ fn evaluate_optional_hoisted_batch(
     let Some(seqs) = query.batch_construct_seqs.filter(|s| !s.is_empty()) else {
         return Ok((None, None));
     };
-    let anchor_origin = BatchParentAnchorOrigin::from_query(query);
-    let pairwise_epistasis = if query.include_epistasis || query.dms_span.is_some() {
-        pvault_core::epistasis::BatchPairwiseEpistasisMode::PottsPairwise
-    } else {
-        pvault_core::epistasis::BatchPairwiseEpistasisMode::Disabled
-    };
-    let batch_opts = build_batch_eval_options(
-        h_table,
-        residues,
-        anchor_origin,
-        pairwise_epistasis,
-        mpnn_ctx,
-        indel_3d_ctx,
-    );
+    let batch_opts = build_batch_eval_options(h_table, residues, query, mpnn_ctx, indel_3d_ctx);
     let BatchEvalResult { meta, entries } =
         h_table.evaluate_construct_batch_with_options(seqs, batch_opts)?;
     Ok((Some(meta), Some(entries)))
@@ -3229,11 +3219,19 @@ fn prepare_batch_mpnn_and_indel_3d_bundles(
 fn build_batch_eval_options<'a>(
     h_table: &HoistedClusterEpistasisTable,
     residues: BatchDmsResidues<'a>,
-    anchor_origin: BatchParentAnchorOrigin,
-    pairwise_epistasis: pvault_core::epistasis::BatchPairwiseEpistasisMode,
+    query: &ConstructAuditQuery<'_>,
     mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
     indel_3d_ctx: Option<pvault_core::epistasis::Indel3dContext<'a>>,
 ) -> BatchEvalOptions<'a> {
+    let anchor_origin = BatchParentAnchorOrigin::from_query(query);
+    let pairwise_epistasis = if query.include_epistasis || query.dms_span.is_some() {
+        pvault_core::epistasis::BatchPairwiseEpistasisMode::PottsPairwise
+    } else {
+        pvault_core::epistasis::BatchPairwiseEpistasisMode::Disabled
+    };
+    let disulfide_redox = pvault_core::epistasis::DisulfideRedoxState::from_oxidizing(
+        query.intent != ConstructCompartmentIntent::Cytosolic,
+    );
     match residues.batch_ref.filter(|r| !r.is_empty()) {
         Some(parent) => {
             let parent_policy = match anchor_origin {
@@ -3257,6 +3255,7 @@ fn build_batch_eval_options<'a>(
                 invalid_entry_indices: residues.invalid_entry_indices,
                 pairwise_epistasis,
                 explicit_edits: residues.explicit_edits,
+                disulfide_redox,
             }
         }
         None => BatchEvalOptions {
@@ -3267,6 +3266,7 @@ fn build_batch_eval_options<'a>(
             invalid_entry_indices: residues.invalid_entry_indices,
             pairwise_epistasis,
             explicit_edits: residues.explicit_edits,
+            disulfide_redox,
             ..BatchEvalOptions::default()
         },
     }
@@ -3323,6 +3323,9 @@ fn eval_orphan_mpnn_batch_leaderboard(
                 redox_regime: pvault_core::epistasis::CompartmentRedoxRegime::ReducingCytosol,
             },
             explicit_edits: residues.explicit_edits,
+            disulfide_redox: pvault_core::epistasis::DisulfideRedoxState::from_oxidizing(
+                query.intent != ConstructCompartmentIntent::Cytosolic,
+            ),
         },
     )?;
     res.meta.mpnn_model = Some(inputs.mpnn_model.to_owned());

@@ -739,6 +739,20 @@ pub(super) fn format_audit_construct_text(
     append_skipped_checks_text(&mut out, &report.skipped, &report.chains);
     append_report_cofactors_text(&mut out, &report.cofactors);
     append_shared_pdb_assemblies_text(&mut out, &report.shared_pdb_assemblies);
+    if !report.covalent_complex_components.is_empty() {
+        for comp in &report.covalent_complex_components {
+            let chains_label = comp
+                .member_chain_ids
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = format!("Covalent Complex Buffer [{chains_label}]");
+            append_chain_buffer_audit_text(&mut out, &label, &comp.buffer_audit);
+        }
+    } else if let Some(ref buf) = report.complex_buffer_audit {
+        append_chain_buffer_audit_text(&mut out, "Covalent Complex Buffer", buf);
+    }
     for ch in &report.chains {
         append_audit_chain_text(&mut out, ch, n_chains > 1);
     }

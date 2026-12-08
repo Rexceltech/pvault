@@ -27,8 +27,9 @@ pub(crate) use sink::{DiagnosticSink, partition_check_emissions};
 
 use super::chain_eval::{
     AuditSuiteRequest, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
-    EvaluatedChainKind, FitnessEvalOutcome, OneDDiagnosticsContext, SpCleavedCysAdjustment,
-    StructuredLiabilityMotif, SurfaceCysEval, VaultDepthClass,
+    DomainCompleteness, EvaluatedChainKind, FitnessEvalOutcome, MembraneZeroTmPolicy,
+    OneDDiagnosticsContext, SpCleavedCysAdjustment, StructuredLiabilityMotif, SurfaceCysEval,
+    VaultDepthClass,
 };
 use super::dto::{AuditPolicyContext, ChainViabilityDto};
 use super::terminal_arch::TerminalArchitecture;
@@ -163,6 +164,9 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) clade_outcome: &'a CladeEvalOutcome,
     pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
     pub(crate) surface_cys_eval: &'a SurfaceCysEval,
+    pub(crate) domain_completeness: DomainCompleteness,
+    pub(crate) severed_pfam_domain_label: Option<&'a str>,
+    pub(crate) membrane_zero_tm_policy: MembraneZeroTmPolicy,
     pub(crate) mpnn_3d_skip: Mpnn3dAuditSkipState,
     pub(crate) primary_3d_atom_len: u16,
 }

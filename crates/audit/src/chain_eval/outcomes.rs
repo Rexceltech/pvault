@@ -202,6 +202,10 @@ pub(crate) enum DomainCompleteness {
         mapped_aa: u16,
         family_p10_aa: u16,
         family_p50_aa: u16,
+        /// `true` when the truncation fired against a near-exact (`>= 85%` identity) canonical
+        /// reference sequence (e.g., `GFP 1..120` vs `P42212` `PF01353`), where Pfam fragment
+        /// `p10` values must NOT excuse a severed core against `family_p50_aa`.
+        near_exact: bool,
     },
     InteriorSseDeletion {
         deleted_ss_aa: u16,
@@ -228,6 +232,41 @@ impl DomainCompleteness {
                 | Self::InteriorSseDeletion { .. }
                 | Self::TruncatedTemplateFallback { .. }
         )
+    }
+
+    /// Returns `true` iff this truncation represents a severe globular domain excision warranting
+    /// `TRUNCATED_GLOBULAR_DOMAIN` conflict emission and `structure_3d: "partial"` coverage
+    /// downgrade (`INV-W8-8`).
+    ///
+    /// Guards `TruncatedPdom` against natural shorter isoforms sitting near the family's natural
+    /// 10th-percentile length (`mapped_aa >= 85% * family_p10_aa`, e.g., wild-type `KINB3_ARATH`
+    /// `106 aa` vs `p10 = 114 aa` in a bimodal `114..289 aa` `SnRK1` beta cluster), while firing
+    /// cleanly on genuinely severed cores (`GFP 1..120`, `InteriorSseDeletion`,
+    /// `TruncatedTemplateFallback`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_severe_globular_truncation(self) -> bool {
+        match self {
+            Self::InteriorSseDeletion { .. } | Self::TruncatedTemplateFallback { .. } => true,
+            Self::TruncatedPdom {
+                mapped_aa,
+                family_p10_aa,
+                family_p50_aa,
+                near_exact,
+            } => {
+                if near_exact {
+                    (mapped_aa as usize).saturating_mul(100)
+                        < (family_p50_aa as usize).saturating_mul(80)
+                } else if family_p10_aa > 0 {
+                    (mapped_aa as usize).saturating_mul(100)
+                        < (family_p10_aa as usize).saturating_mul(85)
+                } else {
+                    (mapped_aa as usize).saturating_mul(100)
+                        < (family_p50_aa as usize).saturating_mul(70)
+                }
+            }
+            Self::Complete | Self::NotApplicable => false,
+        }
     }
 }
 
@@ -1962,6 +2001,67 @@ impl TradeoffStabilitySignal {
             Self::Mpnn3dOnlyBits(v) => format!("{v:+.2} bits"),
         }
     }
+}
+
+/// Closed 1-byte policy governing zero-TM, non-OMP chains under `Membrane` intent across BOTH
+/// monomer (`diagnostics::one_d_and_topology`) and multimer Stage-4 (`diagnostics::multimer`)
+/// emission (`INV-W8-10`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum MembraneZeroTmPolicy {
+    /// Non-eukaryotic construct carrying a prokaryotic `Sec/SPII` lipobox (`[LVI][ASTVI][GAS]C`):
+    /// lipid-anchored to bacterial outer/inner membrane; abstain from `NO_TM_IN_MEMBRANE_INTENT`.
+    AbstainProkaryoticLipobox = 1,
+    /// Zero-TM protein with extracellular/secretory/periplasm/outer-membrane/GPI cues (e.g.
+    /// GPI-anchored `CD59 P13987`): emit `NO_TM_IN_MEMBRANE_INTENT` with `SwitchIntent(Secreted)`.
+    ConflictSwitchToSecreted = 2,
+    /// Soluble cytosolic protein with zero secretory or prokaryotic lipobox cues:
+    /// emit `NO_TM_IN_MEMBRANE_INTENT` with `SwitchIntent(Cytosolic)`.
+    #[default]
+    ConflictSwitchToCytosolic = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<MembraneZeroTmPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MembraneZeroTmPolicy>>() == 1);
+
+impl MembraneZeroTmPolicy {
+    /// Classifies a zero-TM, non-OMP chain deterministically from taxonomic kingdom, expressed
+    /// sequence, active Sec/SPI signal peptide, verified 3D disulfide pairs, and compartment hints.
+    #[inline]
+    #[must_use]
+    pub(crate) fn classify(
+        kingdom: super::biology::TaxonomicKingdom,
+        expressed_residues: &[pvault_core::types::Residue],
+        has_signal_peptide: bool,
+        has_verified_3d_disulfides: bool,
+        compartment_flags: super::biology::CompartmentHintFlags,
+    ) -> Self {
+        if !kingdom.is_eukaryotic()
+            && pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(
+                expressed_residues,
+            )
+            .is_some()
+        {
+            return Self::AbstainProkaryoticLipobox;
+        }
+        if has_signal_peptide
+            || has_verified_3d_disulfides
+            || compartment_flags.is_extracellular_or_secretory_anchor_cue()
+        {
+            return Self::ConflictSwitchToSecreted;
+        }
+        Self::ConflictSwitchToCytosolic
+    }
+}
+
+/// Deferred Stage-3 -> Stage-4 multimer odd-unmodeled-cysteine payload (`INV-W8-9`,
+/// `INV-AUDIT-WRITEONLY-SINK-1`): held on [`crate::ChainEvaluatedSummary`] without writing to
+/// [`crate::diagnostics::DiagnosticSink`] until Stage-4 `diagnostics::multimer` resolves
+/// covalent and `>= 80%`-ID shared-assembly inter-chain Cys parity conservation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingMultimerOddCysSecreted {
+    pub(crate) unmodeled_cys_count: u16,
+    pub(crate) observation: crate::dto::AuditObservationDto,
 }
 
 #[cfg(test)]

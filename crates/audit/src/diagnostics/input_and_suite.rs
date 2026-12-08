@@ -96,6 +96,15 @@ pub(crate) enum InputValidationFinding {
         cds_start_bp1: u32,
         cds_end_bp1: u32,
     },
+    DnaAltStartCodonUsed {
+        chain_id: u32,
+        header: String,
+        residues_len: usize,
+        start_codon: [u8; 3],
+        transl_table: DnaTranslTable,
+        cds_start_bp1: u32,
+        frame: DnaReadingFrame,
+    },
     DnaNoForwardStartCodon {
         chain_id: u32,
         header: String,
@@ -224,9 +233,16 @@ fn format_dna_premature_stop_truncation(
     frame: DnaReadingFrame,
 ) -> AuditConflictDto {
     let (cds_start_bp1, cds_end_bp1) = cds_span_bp1;
-    let span_pos1 = trunc
-        .stop_codon_pos1
-        .clamp(1, u16::try_from(residues_len.max(1)).unwrap_or(u16::MAX));
+    // Emit an empty span whenever `longest_orf` shifted to a downstream ORF or the stop codon
+    // lies past the truncated translated polypeptide length (`INV-W8-10`).
+    let span = if trunc.shifted_to_downstream_orf
+        || trunc.stop_codon_pos1 == 0
+        || usize::from(trunc.stop_codon_pos1) > residues_len
+    {
+        None
+    } else {
+        point_span(Some(trunc.stop_codon_pos1))
+    };
     let frame_i8 = frame.as_i8();
     let detail = if trunc.shifted_to_downstream_orf {
         format!(
@@ -239,12 +255,7 @@ fn format_dna_premature_stop_truncation(
             trunc.stop_bp1, trunc.stop_codon_pos1,
         )
     };
-    AuditConflictDto::for_chain_span(
-        chain_id,
-        point_span(Some(span_pos1)),
-        AuditConflictCode::InternalStopCodon,
-        detail,
-    )
+    AuditConflictDto::for_chain_span(chain_id, span, AuditConflictCode::InternalStopCodon, detail)
 }
 
 fn format_dna_no_forward_start_codon(
@@ -293,6 +304,33 @@ fn format_dna_reverse_strand_orf_obs(
         AuditObservationCode::ReverseStrandOrfSelected,
         format!(
             "Translated DNA chain '{header}' from reverse-complement reading frame {frame_i8:+} (bp {cds_start_bp1}..={cds_end_bp1}, {residues_len} aa). Verify strand orientation if a forward-strand CDS was intended."
+        ),
+    )
+}
+
+fn format_dna_alt_start_codon_used_obs(
+    chain_id: u32,
+    header: &str,
+    residues_len: usize,
+    start_codon: [u8; 3],
+    transl_table: DnaTranslTable,
+    cds_start_bp1: u32,
+    frame: DnaReadingFrame,
+) -> AuditObservationDto {
+    let codon_str = core::str::from_utf8(&start_codon).unwrap_or("???");
+    let frame_i8 = frame.as_i8();
+    let span = if residues_len > 0 {
+        point_span(Some(1))
+    } else {
+        None
+    };
+    AuditObservationDto::for_chain_span(
+        chain_id,
+        span,
+        AuditObservationCode::AltStartCodonUsed,
+        format!(
+            "Translated DNA chain '{header}' initiated at prokaryotic alternative start codon '{codon_str}' -> Met1 under table '{}' (frame {frame_i8:+}, bp {cds_start_bp1}).",
+            transl_table.as_str(),
         ),
     )
 }
@@ -773,6 +811,23 @@ fn format_input_validation_observation(
             *cds_start_bp1,
             *cds_end_bp1,
         )),
+        InputValidationFinding::DnaAltStartCodonUsed {
+            chain_id,
+            header,
+            residues_len,
+            start_codon,
+            transl_table,
+            cds_start_bp1,
+            frame,
+        } => Some(format_dna_alt_start_codon_used_obs(
+            *chain_id,
+            header,
+            *residues_len,
+            *start_codon,
+            *transl_table,
+            *cds_start_bp1,
+            *frame,
+        )),
         InputValidationFinding::AuditInputTruncated { raw_chain_count } => {
             Some(format_audit_input_truncated_obs(*raw_chain_count))
         }
@@ -801,6 +856,7 @@ fn format_input_validation_finding(finding: &InputValidationFinding) -> Material
         | InputValidationFinding::PartialAmbiguity { .. }
         | InputValidationFinding::TooShortPeptide { .. }
         | InputValidationFinding::DnaReverseStrandOrfSelected { .. }
+        | InputValidationFinding::DnaAltStartCodonUsed { .. }
         | InputValidationFinding::AlignmentGapsStripped { .. }
         | InputValidationFinding::FastaColonSeparatorIgnored { .. }
         | InputValidationFinding::NonIupacCharactersStripped { .. }

@@ -1518,7 +1518,7 @@ fn read_where_dsl_overview() -> Value {
 /// oracle metrics and predictor caveats never drift across MCP resources.
 const CAVEAT_SIGNAL_PEPTIDE: &str = "1D Sec/SPI SignalP-HMM (MCC=0.879, 4.4% TM1 FPR, 3.4% mTP FPR; excludes Sec/SPII Lipo & Tat). Query DSL retains ingested Swiss-Prot annotations on sprot2503; Construct Audit runs de novo 1D HMM uniformly across all vaults.";
 const CAVEAT_COILED_COILS: &str = "MARCOIL-64 + Paircoil2/Multicoil2 MRF-HMM (blind-718 prec=91.1%, rec=35.8%, MCC=0.377, negative FPR=4.4%). Because true coils are ~2-5% of proteomes, use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.";
-const CAVEAT_LONGEST_IDR: &str = "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags polar/charged repeats, misses ~90% of high-complexity IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D F1=0.764 / 1D TOP-IDP25+SEG-20 AUC=0.823) for full disorder.";
+const CAVEAT_LONGEST_IDR: &str = "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags polar/charged repeats, misses ~90% of high-complexity IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D F1=0.809) for full disorder.";
 const CAVEAT_TM_HELICES: &str = "SP-gated Hessa (2007) alpha-TM only (MCC=0.827). Misses outer-membrane beta-barrel OMPs (1.4%).";
 
 fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {

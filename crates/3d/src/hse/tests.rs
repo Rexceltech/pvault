@@ -583,7 +583,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
 
     // 2. Verify all public constants & re-exports resolve via crate::hse::*
     assert_eq!(crate::hse::MAX_REPORTED_HOTSPOTS, 8);
-    assert_eq!(crate::hse::MAX_REPORTED_CYS_AUDIT_ENTRIES, 16);
+    assert_eq!(crate::hse::MAX_REPORTED_CYS_AUDIT_ENTRIES, 32);
     assert_eq!(crate::hse::MAX_REPORTED_PROSS_MUTATIONS, 6);
     assert_eq!(crate::hse::MAX_REPORTED_SERP_PATCHES, 4);
     assert!((crate::hse::HOTSPOT_ENTROPY_THRESHOLD_BITS - 1.20).abs() < 1e-6);
@@ -1378,14 +1378,14 @@ fn test_oracle_surface_sap_profile_retains_convex_folded_protrusion_and_excludes
 
 #[test]
 fn rca2_disulfide_pairs_total_count_exceeds_inline_cap_of_16() {
-    // 18 well-separated disulfide pairs (C-C at 4.0 A CB-CB; pairs separated by 30 A in X,
+    // 36 well-separated disulfide pairs (C-C at 4.0 A CB-CB; pairs separated by 30 A in X,
     // sequence separation >= 5 via 4 inert Alanines between paired Cysteines).
     let mut seq = Vec::new();
     let mut atoms = Vec::new();
-    for pair_idx in 0..18usize {
+    for pair_idx in 0..36usize {
         #[expect(
             clippy::cast_precision_loss,
-            reason = "pair_idx < 18 fits exactly in f32"
+            reason = "pair_idx < 36 fits exactly in f32"
         )]
         let base_x = (pair_idx as f32) * 30.0;
         // First Cys of pair
@@ -1426,13 +1426,24 @@ fn rca2_disulfide_pairs_total_count_exceeds_inline_cap_of_16() {
     });
     assert_eq!(
         summary.disulfide_pairs.len(),
-        16,
-        "Inline disulfide_pairs must cap at MAX_REPORTED_CYS_AUDIT_ENTRIES (16)"
+        32,
+        "Default WireCapped disulfide_pairs must cap at MAX_REPORTED_CYS_AUDIT_ENTRIES (32)"
     );
     assert_eq!(
-        summary.disulfide_pairs_total_count, 18,
-        "disulfide_pairs_total_count must report the full 18 detected disulfide pairs"
+        summary.disulfide_pairs_total_count, 36,
+        "disulfide_pairs_total_count must report the full 36 detected disulfide pairs"
     );
+    let (_, untruncated) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        cys_list_limit: CysAuditListLimit::Untruncated,
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(
+        untruncated.disulfide_pairs.len(),
+        36,
+        "Untruncated channel must deliver all 36 intra-chain disulfide pairs"
+    );
+    assert_eq!(untruncated.disulfide_pairs_total_count, 36);
 }
 
 #[test]
@@ -2628,33 +2639,78 @@ fn wave5a_req7a_find_excised_native_disulfide_partners_exact_matching_and_contro
     native_residues[1] = Residue::C;
     native_residues[8] = Residue::C;
 
-    // 1. Excised partner (atom 8 unmapped): must report `(1, 8)`.
+    let check = |atoms: &[BackboneResidueAtoms],
+                 native: &[Residue],
+                 unpaired: &[usize],
+                 unmapped: &[bool],
+                 construct_res: Option<&[Option<Residue>]>| {
+        find_excised_native_disulfide_partners(&ExcisedDisulfidePartnerInput {
+            atoms,
+            native_residues: native,
+            gap_runs: &[],
+            chi_frame: None,
+            mapped_unpaired_cys_atoms: unpaired,
+            unmapped_atom_mask: unmapped,
+            construct_residue_at_atom: construct_res,
+        })
+    };
+
+    // 1. Excised partner (atom 8 unmapped): must report `ExcisedByTruncation` for `(1, 8)`.
     let mut unmapped_excised = vec![false; 10];
     unmapped_excised[8] = true;
     unmapped_excised[9] = true;
-    let found = find_excised_native_disulfide_partners(&ExcisedDisulfidePartnerInput {
-        atoms: &atoms,
-        native_residues: &native_residues,
-        gap_runs: &[],
-        chi_frame: None,
-        mapped_unpaired_cys_atoms: &[1],
-        unmapped_atom_mask: &unmapped_excised,
-    });
-    assert_eq!(found, vec![(1, 8)]);
+    assert_eq!(
+        check(&atoms, &native_residues, &[1], &unmapped_excised, None),
+        vec![BrokenNativeDisulfidePartner {
+            retained_cys_atom_idx: 1,
+            partner_atom_idx: 8,
+            cause: BrokenDisulfideCause::ExcisedByTruncation,
+            mutant_residue: None,
+        }]
+    );
 
-    // 2. Intact / point-mutated C->S (atom 8 IS mapped in construct): must abstain.
+    // 2a. Unanchored / low-ID ortholog (`construct_residue_at_atom = None`) with mapped partner:
+    //     must abstain cleanly (`INV-W8-1`).
     let unmapped_none = vec![false; 10];
-    let intact = find_excised_native_disulfide_partners(&ExcisedDisulfidePartnerInput {
-        atoms: &atoms,
-        native_residues: &native_residues,
-        gap_runs: &[],
-        chi_frame: None,
-        mapped_unpaired_cys_atoms: &[1],
-        unmapped_atom_mask: &unmapped_none,
-    });
     assert!(
-        intact.is_empty(),
-        "Mapped partner must NOT be flagged as excised"
+        check(&atoms, &native_residues, &[1], &unmapped_none, None).is_empty(),
+        "Mapped partner without high-ID/parent construct residues must NOT be flagged"
+    );
+
+    // 2b. High-ID / parent-anchored point substitution (`C->A` at atom 8 leaving Cys at atom 1
+    //     orphaned): must report `MutatedToNonCys { mutant_residue: Some(Residue::A) }`.
+    let mut construct_at_atom: Vec<Option<Residue>> =
+        native_residues.iter().copied().map(Some).collect();
+    construct_at_atom[8] = Some(Residue::A);
+    assert_eq!(
+        check(
+            &atoms,
+            &native_residues,
+            &[1],
+            &unmapped_none,
+            Some(&construct_at_atom)
+        ),
+        vec![BrokenNativeDisulfidePartner {
+            retained_cys_atom_idx: 1,
+            partner_atom_idx: 8,
+            cause: BrokenDisulfideCause::MutatedToNonCys,
+            mutant_residue: Some(Residue::A),
+        }]
+    );
+
+    // 2c. Double knockout of BOTH partners of the same bond (`C->A` at both 1 and 8): neither is
+    //     in `mapped_unpaired_cys_atoms`, so zero orphaned thiol fires (`INV-W8-1`).
+    construct_at_atom[1] = Some(Residue::A);
+    assert!(
+        check(
+            &atoms,
+            &native_residues,
+            &[],
+            &unmapped_none,
+            Some(&construct_at_atom)
+        )
+        .is_empty(),
+        "Double knockout of both partners must emit zero orphaned-thiol conflict"
     );
 
     // 3. Exact 1-to-1 matching guard: if native template has a third Cys at atom 5 strictly
@@ -2663,14 +2719,7 @@ fn wave5a_req7a_find_excised_native_disulfide_partners_exact_matching_and_contro
     atoms[1] = mk_atom([0.0, 0.0, 0.0], [0.3, 0.0, 0.0]); // CB dist to atom 8 = 4.50 Å
     atoms[5] = mk_atom([5.2, 5.0, 0.0], [4.8, 3.8, 0.0]); // CB dist to atom 8 = 3.80 Å (ideal)
     native_residues[5] = Residue::C;
-    let contested = find_excised_native_disulfide_partners(&ExcisedDisulfidePartnerInput {
-        atoms: &atoms,
-        native_residues: &native_residues,
-        gap_runs: &[],
-        chi_frame: None,
-        mapped_unpaired_cys_atoms: &[1],
-        unmapped_atom_mask: &unmapped_excised,
-    });
+    let contested = check(&atoms, &native_residues, &[1], &unmapped_excised, None);
     assert!(
         contested.is_empty(),
         "Native partner already covalently paired to a closer native Cys must NOT falsely match atom 1: {contested:?}"

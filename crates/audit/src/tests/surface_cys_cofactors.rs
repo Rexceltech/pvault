@@ -4639,6 +4639,9 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
         clade_outcome: &CladeEvalOutcome::NoCluster,
         fitness_outcome: &FitnessEvalOutcome::NotApplicable,
         surface_cys_eval: &surface_cys,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+        severed_pfam_domain_label: None,
+        membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
         mpnn_3d_skip: Mpnn3dAuditSkipState::ExceedsResidueLimit,
         primary_3d_atom_len: 2527,
     })
@@ -4668,6 +4671,8 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             construct_cys_1based: cpos(24),
             template_partner_atom_1based: 127,
             template_accession: "2VB1_A".to_owned(),
+            cause: pvault_3d::BrokenDisulfideCause::ExcisedByTruncation,
+            mutant_residue: None,
         }],
         ..ChainStructuralModel::default()
     };
@@ -4721,6 +4726,10 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             clade_outcome: &CladeEvalOutcome::NoCluster,
             fitness_outcome: &FitnessEvalOutcome::NotApplicable,
             surface_cys_eval: &surface_cys,
+            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+            severed_pfam_domain_label: None,
+            membrane_zero_tm_policy:
+                crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             mpnn_3d_skip: Mpnn3dAuditSkipState::ActiveOrNotApplicable,
             primary_3d_atom_len: 82,
         })

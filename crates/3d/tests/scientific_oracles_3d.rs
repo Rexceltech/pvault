@@ -1619,15 +1619,15 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
 /// while inline `SpatialConservationSummary::disulfide_pairs` stays bounded at `16`.
 #[test]
 fn test_wave4_disulfide_anchor_spans_never_truncated_at_16() {
-    let mut seq = vec![Residue::A; 200];
+    let mut seq = vec![Residue::A; 360];
     let mut atoms = spaced_coil_scaffold(&seq);
-    for k in 0..20usize {
+    for k in 0..36usize {
         let i = k * 10 + 1;
         let j = k * 10 + 6;
         seq[i] = Residue::C;
         seq[j] = Residue::C;
         let base_x = (k as f32) * 50.0;
-        let cb_gap = 3.60 + (k as f32) * 0.02;
+        let cb_gap = 3.60 + (k as f32) * 0.01;
         atoms[i].ca = [base_x, 0.0, 0.0];
         atoms[i].cb = [base_x, 0.85, 0.0];
         atoms[j].ca = [base_x, 5.55, 0.0];
@@ -1638,16 +1638,17 @@ fn test_wave4_disulfide_anchor_spans_never_truncated_at_16() {
     assert!(holo_metal_spans.is_empty());
     assert_eq!(
         disulfide_spans.len(),
-        20,
-        "All 20 3D disulfide spans must be returned for core-anchor protection without truncation at 16"
+        36,
+        "All 36 3D disulfide spans must be returned for core-anchor protection without truncation at 32"
     );
     assert!(
         disulfide_spans
-            .contains(&pvault_core::types::ModelAtomSpan1::from_raw_1based(192, 197).unwrap())
+            .contains(&pvault_core::types::ModelAtomSpan1::from_raw_1based(352, 357).unwrap())
     );
 
     let (_, sum) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
-    assert_eq!(sum.disulfide_pairs.len(), 16);
+    assert_eq!(sum.disulfide_pairs.len(), 32);
+    assert_eq!(sum.disulfide_pairs_total_count, 36);
 }
 
 #[test]

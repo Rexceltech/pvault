@@ -1142,6 +1142,18 @@ impl SkippedCheckDto {
     }
 }
 
+/// Disjoint multi-chain oxidizing covalent complex buffer audit component (`INV-W8-9`).
+///
+/// Each entry represents one connected component of `>= 2` disulfide-linked chains (or a covalent
+/// homodimer/homomer) with its sorted 1-based `member_chain_ids` and exact stoichiometry-weighted
+/// [`IsoelectricBufferAuditDto`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CovalentComplexBufferComponentDto {
+    pub member_chain_ids: Vec<u32>,
+    pub buffer_audit: IsoelectricBufferAuditDto,
+}
+
 /// Unified Pre-Flight Construct Audit report returned across REST, CLI, MCP, Python SDK, and Web Workbench.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1166,6 +1178,14 @@ pub struct ConstructAuditReportDto {
     pub compartment_conflict: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compartment_summary: String,
+    /// Canonical primary multi-chain covalent complex buffer audit (lowest canonical `member_chain_ids`;
+    /// omitted on monomers, non-covalent complexes, reducing audits, or `summary` detail; `INV-W8-9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complex_buffer_audit: Option<IsoelectricBufferAuditDto>,
+    /// All disjoint multi-chain oxidizing covalent complex components with their exact sorted
+    /// `member_chain_ids` and stoichiometry-weighted buffer audits (`INV-W8-9`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covalent_complex_components: Vec<CovalentComplexBufferComponentDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactors: Vec<CofactorAnnotationDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

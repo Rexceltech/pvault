@@ -6,8 +6,9 @@ use super::biology::{ChainBiologyClass, TractHazards};
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
 use super::motifs::{StructuredLiabilityMotif, is_position_lumenal_extracellular};
 use super::outcomes::{
-    AuditSuiteRequest, OneDDiagnosticsContext, ResolvedDisulfideState, SpCleavedCysAdjustment,
-    SurfaceCysEval, SurfaceCysEvalContext, UnmodeledSecretedCysGuard,
+    AuditSuiteRequest, MembraneZeroTmPolicy, OneDDiagnosticsContext, PendingMultimerOddCysSecreted,
+    ResolvedDisulfideState, SpCleavedCysAdjustment, SurfaceCysEval, SurfaceCysEvalContext,
+    UnmodeledSecretedCysGuard,
 };
 use crate::ChainEvaluatedSummary;
 use crate::diagnostics::{
@@ -296,6 +297,44 @@ fn compute_chain_exact_mass_profile(
     )
 }
 
+/// Single post-cleavage 1D biophysical summary SSOT for `ChainViabilityDto` (`INV-W8-10`).
+#[derive(Copy, Clone, Debug)]
+struct MatureBioSummary {
+    gravy: f32,
+    aliphatic_index: f32,
+    cys_count: u16,
+    max_hydro_19: f32,
+}
+
+impl MatureBioSummary {
+    #[must_use]
+    fn from_chain(
+        expressed_residues: &[Residue],
+        cleavage_profile: &CleavageMatureProfileDto,
+        expressed_bio: &BiophysicsSummaryDto,
+    ) -> Self {
+        if let Some(mature_slice) =
+            resolve_cleaved_mature_slice(expressed_residues, cleavage_profile)
+        {
+            let comp = pvault_core::biophysics::AaComposition::from_residues(mature_slice);
+            let max_hydro = pvault_core::biophysics::max_hydropathy_window_19(mature_slice);
+            Self {
+                gravy: (comp.gravy() * 1000.0).round() / 1000.0,
+                aliphatic_index: (comp.aliphatic_index() * 100.0).round() / 100.0,
+                cys_count: comp.cys_count(),
+                max_hydro_19: (max_hydro * 1000.0).round() / 1000.0,
+            }
+        } else {
+            Self {
+                gravy: expressed_bio.gravy,
+                aliphatic_index: expressed_bio.aliphatic_index,
+                cys_count: expressed_bio.cys_count,
+                max_hydro_19: expressed_bio.max_hydro_19,
+            }
+        }
+    }
+}
+
 fn build_initial_chain_viability_dto(
     parts: &mut ChainViabilityBuildParts<'_>,
     liability_motif_strings: Vec<String>,
@@ -321,26 +360,27 @@ fn build_initial_chain_viability_dto(
         .stage3
         .structural_model
         .compute_unmodeled_3d_spans(chain.residues.len(), cargo_span_opt);
-    let (effective_gravy, effective_aliphatic_index) = if let Some(mature_slice) =
-        resolve_cleaved_mature_slice(&chain.residues, &parts.cleavage_profile)
-    {
-        let comp = pvault_core::biophysics::AaComposition::from_residues(mature_slice);
-        (
-            (comp.gravy() * 1000.0).round() / 1000.0,
-            (comp.aliphatic_index() * 100.0).round() / 100.0,
-        )
-    } else {
-        (bio.gravy, bio.aliphatic_index)
-    };
+    let mature_bio = MatureBioSummary::from_chain(&chain.residues, &parts.cleavage_profile, bio);
     let wire_cleavage = std::mem::take(&mut parts.cleavage_profile);
     let domains = std::mem::take(&mut parts.domains);
     let surface_audit = parts.stage3.structural_model.surface_audit.take();
-    let evidence_coverage = EvidenceCoverageDto::from_chain_parts(
+    let mut evidence_coverage = EvidenceCoverageDto::from_chain_parts(
         parts.homolog_count,
         Some(parts.neff),
         !domains.is_empty(),
         surface_audit.as_ref().and_then(|s| s.template_coverage_pct),
     );
+    // INV-W8-8: A severed globular domain (`domain_completeness.is_truncated()`) must never claim
+    // `structure_3d: "full"`; downgrade `Full` to `Partial`.
+    if parts
+        .stage3
+        .structural_model
+        .domain_completeness
+        .is_severe_globular_truncation()
+        && evidence_coverage.structure_3d == crate::dto::Structure3dCoverageTier::Full
+    {
+        evidence_coverage.structure_3d = crate::dto::Structure3dCoverageTier::Partial;
+    }
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -356,10 +396,10 @@ fn build_initial_chain_viability_dto(
         signal_peptide_cleavage_pos: parts.biology.signal_peptide.cleavage_pos(),
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
-        max_hydro_19: Some(bio.max_hydro_19),
-        gravy: Some(effective_gravy),
-        cys_count: bio.cys_count,
-        aliphatic_index: Some(effective_aliphatic_index),
+        max_hydro_19: Some(mature_bio.max_hydro_19),
+        gravy: Some(mature_bio.gravy),
+        cys_count: mature_bio.cys_count,
+        aliphatic_index: Some(mature_bio.aliphatic_index),
         primary_template: None,
         evidence_coverage,
         liability_motifs: liability_motif_strings,
@@ -461,6 +501,20 @@ fn build_chain_evaluated_summary(
             parts.buffer_audit.non_titratable_cys_masked,
         )
     });
+    let has_verified_3d_disulfides = surf.is_some_and(|s| {
+        s.disulfide_pairs_total_count > 0
+            || !s.disulfide_pairs.is_empty()
+            || s.interchain_disulfide_cysteines_count > 0
+    });
+    let membrane_zero_tm_policy = MembraneZeroTmPolicy::classify(
+        parts.biology.taxonomic_kingdom,
+        &parts.input.expressed_chain.residues,
+        parts.biology.signal_peptide.is_active(),
+        has_verified_3d_disulfides,
+        parts.biology.compartment_flags,
+    );
+    let interchain_disulfide_cys_count =
+        surf.map_or(0u16, |s| s.interchain_disulfide_cysteines_count);
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
@@ -483,6 +537,10 @@ fn build_chain_evaluated_summary(
         cofactors: parts.cofactors.clone(),
         buffer_audit: parts.buffer_audit,
         covalent_charge_input,
+        membrane_zero_tm_policy,
+        mature_non_metal_non_lipobox_cys_count: 0,
+        interchain_disulfide_cys_count,
+        pending_unmodeled_odd_cys_secreted: None,
     }
 }
 
@@ -800,14 +858,7 @@ fn compute_lipobox_mature_cys_status(
     raw_mature_view: Option<MatureCargoView<'_>>,
 ) -> super::outcomes::LipoboxMatureCysStatus {
     use super::outcomes::LipoboxMatureCysStatus;
-    let is_eukaryotic = matches!(
-        parts.biology.taxonomic_kingdom,
-        super::biology::TaxonomicKingdom::Metazoa
-            | super::biology::TaxonomicKingdom::Fungi
-            | super::biology::TaxonomicKingdom::Viridiplantae
-            | super::biology::TaxonomicKingdom::OtherEukaryota
-    );
-    if is_eukaryotic {
+    if parts.biology.taxonomic_kingdom.is_eukaryotic() {
         return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
     }
     let Some(lipo_cys) =
@@ -895,6 +946,37 @@ fn append_chain_secreted_furin_motifs(parts: &mut ChainViabilityBuildParts<'_>) 
     );
 }
 
+fn resolve_pending_multimer_odd_cys_secreted(
+    parts: &ChainViabilityBuildParts<'_>,
+    chain_id: u32,
+    raw_post_sp_cys_count: u16,
+    surface_cys_eval: &SurfaceCysEval,
+    unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
+    sp_cys_adjustment: &SpCleavedCysAdjustment,
+) -> Option<PendingMultimerOddCysSecreted> {
+    if !parts.input.stoichiometry.is_multimer()
+        || parts.input.query.intent != ConstructCompartmentIntent::Secreted
+    {
+        return None;
+    }
+    let (Some(1), observation) =
+        crate::diagnostics::surface_and_evolution::build_unmodeled_odd_cys_secreted_observation(
+            chain_id,
+            parts.input.query.intent,
+            raw_post_sp_cys_count,
+            surface_cys_eval,
+            unmodeled_secreted_cys_guard,
+            sp_cys_adjustment,
+        )?
+    else {
+        return None;
+    };
+    Some(PendingMultimerOddCysSecreted {
+        unmodeled_cys_count: 1,
+        observation,
+    })
+}
+
 pub(super) fn assemble_and_finalize_chain_viability(
     mut parts: ChainViabilityBuildParts<'_>,
     nglyc_sequon_spans: Vec<ConstructSpan1>,
@@ -917,7 +999,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         MatureCargoView::from_cleavage_profile(expressed_poly, &parts.cleavage_profile);
     // Materialize Stage 3->4 `ChainEvaluatedSummary` directly from frozen Stage 1/2/3 producer
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
-    let summary =
+    let mut summary =
         build_chain_evaluated_summary(&parts, raw_mature_view.map(MatureCargoView::residues));
     let dto =
         build_initial_chain_viability_dto(&mut parts, liability_motif_strings, nglyc_sequon_spans);
@@ -961,6 +1043,21 @@ pub(super) fn assemble_and_finalize_chain_viability(
         lipobox_cys_status,
         raw_membrane_n_term_topology,
     );
+    let metal_cys_count = dto
+        .surface_audit
+        .as_ref()
+        .map_or(0u16, |s| s.metal_coordinated_cysteines_count);
+    summary.mature_non_metal_non_lipobox_cys_count = raw_post_sp_cys_count
+        .saturating_sub(metal_cys_count)
+        .saturating_sub(lipobox_cys_status.non_bonded_count_u16());
+    summary.pending_unmodeled_odd_cys_secreted = resolve_pending_multimer_odd_cys_secreted(
+        &parts,
+        dto.chain_id,
+        raw_post_sp_cys_count,
+        &surface_cys_eval,
+        unmodeled_secreted_cys_guard,
+        &sp_cys_adjustment,
+    );
     let tm_spans: Vec<ConstructSpan1> = parts
         .topology_spans
         .iter()
@@ -984,6 +1081,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
             clade_outcome: parts.stage2.anchor.clade_outcome(),
             fitness_outcome: &parts.stage2.fitness_outcome,
             surface_cys_eval: &surface_cys_eval,
+            severed_pfam_domain_label: summary.severed_pfam_domain_label.as_deref(),
+            membrane_zero_tm_policy: summary.membrane_zero_tm_policy,
         },
     );
     let site_track = std::mem::take(&mut parts.stage3.structural_model.site_track);
@@ -1148,6 +1247,8 @@ struct SliceEmissionSpec<'a> {
     clade_outcome: &'a super::outcomes::CladeEvalOutcome,
     fitness_outcome: &'a super::outcomes::FitnessEvalOutcome,
     surface_cys_eval: &'a SurfaceCysEval,
+    severed_pfam_domain_label: Option<&'a str>,
+    membrane_zero_tm_policy: MembraneZeroTmPolicy,
 }
 
 /// Pure single-pass diagnostic emitter (`INV-W4-1`, `INV-AUDIT-WRITEONLY-SINK-1`).
@@ -1211,6 +1312,9 @@ fn emit_slice_for_parts(
         clade_outcome: spec.clade_outcome,
         fitness_outcome: spec.fitness_outcome,
         surface_cys_eval: spec.surface_cys_eval,
+        domain_completeness: parts.stage3.structural_model.domain_completeness,
+        severed_pfam_domain_label: spec.severed_pfam_domain_label,
+        membrane_zero_tm_policy: spec.membrane_zero_tm_policy,
         mpnn_3d_skip,
         primary_3d_atom_len,
     })

@@ -205,6 +205,7 @@ define_closed_code_enum! {
             SignalPeptideInCytosolic => ("SIGNAL_PEPTIDE_IN_CYTOSOLIC", TopologyAndIntent),
             TmAnchorInSecreted => ("TM_ANCHOR_IN_SECRETED", TopologyAndIntent),
             TmInCytosolic => ("TM_IN_CYTOSOLIC", TopologyAndIntent),
+            TruncatedGlobularDomain => ("TRUNCATED_GLOBULAR_DOMAIN", TopologyAndIntent),
         ]
     }
 }
@@ -219,6 +220,7 @@ define_closed_code_enum! {
         expecting: "a canonical SCREAMING_SNAKE_CASE AuditObservationCode token",
         finding_variants: [
             AlignmentGapsStripped => ("ALIGNMENT_GAPS_STRIPPED", InputValidation),
+            AltStartCodonUsed => ("ALT_START_CODON_USED", InputValidation),
             AmbiguousResidueDetected => ("AMBIGUOUS_RESIDUE_DETECTED", InputValidation),
             AmbiguousResidueSequence => ("AMBIGUOUS_RESIDUE_SEQUENCE", InputValidation),
             AuditInputTruncatedWarn => ("AUDIT_INPUT_TRUNCATED_WARN", InputValidation),
@@ -294,8 +296,8 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditConflictCode::ALL.len(), 23);
-        assert_eq!(AuditObservationCode::ALL.len(), 39);
+        assert_eq!(AuditConflictCode::ALL.len(), 24);
+        assert_eq!(AuditObservationCode::ALL.len(), 40);
         assert_eq!(AuditSkippedCode::ALL.len(), 14);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -347,6 +349,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 76);
+        assert_eq!(seen.len(), 78);
     }
 }

@@ -73,6 +73,12 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     out: &mut DiagnosticSink,
 ) {
     let chain = slice.chain;
+    append_truncated_globular_domain_conflict(
+        chain,
+        slice.domain_completeness,
+        slice.severed_pfam_domain_label,
+        out,
+    );
     match slice.surface_cys_eval {
         SurfaceCysEval::Audited {
             structural_disulfide_pairs,
@@ -261,48 +267,75 @@ fn append_multidomain_composite_projection_obs(
     ));
 }
 
+/// Builds the `ODD_CYSTEINE_COUNT_SECRETED` observation (after `SpCleavedCysAdjustment`),
+/// returning `(Some(unmodeled_cys_u16), obs)` for unmodeled parity and `(None, obs)` for
+/// fully-modeled unpaired parity (`INV-W8-9`, `INV-W8-10`).
+pub(crate) fn build_unmodeled_odd_cys_secreted_observation(
+    chain_id: u32,
+    intent: ConstructCompartmentIntent,
+    post_sp_cys_count: u16,
+    surface_cys_eval: &SurfaceCysEval,
+    unmodeled_guard: UnmodeledSecretedCysGuard,
+    sp_cys_adjustment: &SpCleavedCysAdjustment,
+) -> Option<(Option<u16>, AuditObservationDto)> {
+    let parity = surface_cys_eval.evaluate_secreted_odd_cys_parity(intent, post_sp_cys_count)?;
+    let (unmodeled_cys_opt, message) = match parity {
+        crate::chain_eval::outcomes::SecretedOddCysParity::Unmodeled {
+            accounted_3d_cys,
+            unmodeled_cys,
+        } => {
+            let msg = match unmodeled_guard {
+                UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop => format!(
+                    "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled monomeric loop or Ig-constant/hinge region) under Secreted intent; quaternary partner pairing is not resolved on a monomeric template."
+                ),
+                UnmodeledSecretedCysGuard::None => format!(
+                    "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
+                ),
+            };
+            (Some(u16::try_from(unmodeled_cys).unwrap_or(u16::MAX)), msg)
+        }
+        crate::chain_eval::outcomes::SecretedOddCysParity::FullyModeledUnpaired {
+            unaccounted_cys,
+            disulfide_pairs_total,
+            free_cys_3d,
+        } => (
+            None,
+            format!(
+                "Odd mature cysteine parity ({unaccounted_cys} mature Cys; {disulfide_pairs_total} disulfide pair(s), {free_cys_3d} unpaired free Cys modeled in 3D) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
+            ),
+        ),
+    };
+    let base_obs = AuditObservationDto::for_chain(
+        chain_id,
+        Vec::new(),
+        AuditObservationCode::OddCysteineCountSecreted,
+        message,
+    );
+    let adjusted = apply_sp_cys_adjustment_to_odd_obs(base_obs, sp_cys_adjustment)?;
+    Some((unmodeled_cys_opt, adjusted))
+}
+
 fn append_unmodeled_odd_cys_secreted_diagnostic(
     slice: &AuditedSlice<'_>,
     unmodeled_guard: UnmodeledSecretedCysGuard,
     out: &mut DiagnosticSink,
 ) -> bool {
-    let Some(parity) = slice
-        .surface_cys_eval
-        .evaluate_secreted_odd_cys_parity(slice.policy.intent, slice.post_sp_cys_count)
-    else {
-        return false;
-    };
-    let post_sp_cys_count = slice.post_sp_cys_count;
-    let message = match parity {
-        crate::chain_eval::outcomes::SecretedOddCysParity::Unmodeled {
-            accounted_3d_cys,
-            unmodeled_cys,
-        } => match unmodeled_guard {
-            UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop => format!(
-                "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled monomeric loop or Ig-constant/hinge region) under Secreted intent; quaternary partner pairing is not resolved on a monomeric template."
-            ),
-            UnmodeledSecretedCysGuard::None => format!(
-                "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
-            ),
-        },
-        crate::chain_eval::outcomes::SecretedOddCysParity::FullyModeledUnpaired {
-            unaccounted_cys,
-            disulfide_pairs_total,
-            free_cys_3d,
-        } => format!(
-            "Odd mature cysteine parity ({unaccounted_cys} unaccounted Cys; {disulfide_pairs_total} disulfide pair(s), {free_cys_3d} unpaired free Cys modeled in 3D) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
-        ),
-    };
-    let base_obs = AuditObservationDto::for_chain(
+    let Some((unmodeled_cys_opt, adjusted)) = build_unmodeled_odd_cys_secreted_observation(
         slice.chain.chain_id,
-        Vec::new(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        message,
-    );
-    let Some(adjusted) = apply_sp_cys_adjustment_to_odd_obs(base_obs, slice.sp_cys_adjustment)
-    else {
+        slice.policy.intent,
+        slice.post_sp_cys_count,
+        slice.surface_cys_eval,
+        unmodeled_guard,
+        slice.sp_cys_adjustment,
+    ) else {
         return false;
     };
+    // INV-W8-9 & INV-AUDIT-WRITEONLY-SINK-1: Under multimer Secreted intent, defer single
+    // unmodeled Cys (`unmodeled_cys == 1`) to Stage-4 `diagnostics::multimer` rather than
+    // emitting prematurely and mutating/removing from `DiagnosticSink`.
+    if slice.stoichiometry.is_multimer() && unmodeled_cys_opt == Some(1) {
+        return true;
+    }
     out.emit_observation(adjusted);
     true
 }
@@ -403,12 +436,21 @@ fn append_exposed_free_cysteine_3d_obs(
     } else {
         String::new()
     };
+    let ss_trunc_note = if counts.disulfide_pairs_total > surf.disulfide_pairs.len() {
+        format!(
+            " ({} listed, +{} more)",
+            surf.disulfide_pairs.len(),
+            counts.disulfide_pairs_total - surf.disulfide_pairs.len()
+        )
+    } else {
+        String::new()
+    };
     out.emit_observation(AuditObservationDto::for_chain(
         chain.chain_id,
         spans,
         AuditObservationCode::ExposedFreeCysteine3d,
         format!(
-            "{total} solvent-exposed free cysteine(s) observed in 3D ({preview}; {} disulfide pair(s){metal_note}, {} buried free Cys){modeled_note}; exposed thiols can undergo oxidation, covalent dimerization, or unintended modification depending on redox conditions.",
+            "{total} solvent-exposed free cysteine(s) observed in 3D ({preview}; {} disulfide pair(s){ss_trunc_note}{metal_note}, {} buried free Cys){modeled_note}; exposed thiols can undergo oxidation, covalent dimerization, or unintended modification depending on redox conditions.",
             counts.disulfide_pairs_total, counts.buried_free,
         ),
     ));
@@ -448,11 +490,72 @@ fn append_long_unmodeled_3d_spans_obs(chain: &ChainViabilityDto, out: &mut Diagn
     ));
 }
 
+fn append_truncated_globular_domain_conflict(
+    chain: &ChainViabilityDto,
+    completeness: crate::chain_eval::DomainCompleteness,
+    severed_pfam_label: Option<&str>,
+    out: &mut DiagnosticSink,
+) {
+    if !completeness.is_severe_globular_truncation() {
+        return;
+    }
+    let tpl_label = chain
+        .surface_audit
+        .as_ref()
+        .and_then(|s| s.template_accession.as_deref())
+        .or(chain.primary_template.as_deref())
+        .filter(|s| !s.is_empty());
+    let detail = match completeness {
+        crate::chain_eval::DomainCompleteness::TruncatedPdom {
+            mapped_aa,
+            family_p10_aa,
+            family_p50_aa,
+            ..
+        } => {
+            let fam = severed_pfam_label
+                .or(tpl_label)
+                .unwrap_or("canonical globular domain");
+            format!(
+                "Globular domain '{fam}' is severely truncated ({mapped_aa} aa retained vs. {family_p50_aa} aa family median, p10 = {family_p10_aa} aa); severed globular cores expose hydrophobic interior surfaces and fail to fold autonomously."
+            )
+        }
+        crate::chain_eval::DomainCompleteness::InteriorSseDeletion {
+            deleted_ss_aa,
+            deleted_run_aa,
+        } => {
+            let tpl = tpl_label.unwrap_or("structural template");
+            format!(
+                "Globular domain in template '{tpl}' has an interior secondary-structure deletion ({deleted_ss_aa} helix/strand core residue(s) removed across a {deleted_run_aa}-aa unaligned deletion); internal structural core excisions disrupt fold topology and stability."
+            )
+        }
+        crate::chain_eval::DomainCompleteness::TruncatedTemplateFallback {
+            retained_aa,
+            domain_aa,
+        } => {
+            let tpl = tpl_label.unwrap_or("structural template");
+            format!(
+                "Globular domain in template '{tpl}' is truncated ({retained_aa}/{domain_aa} aa retained); partial globular domains lack a closed hydrophobic core and risk misfolding or aggregation."
+            )
+        }
+        crate::chain_eval::DomainCompleteness::Complete
+        | crate::chain_eval::DomainCompleteness::NotApplicable => return,
+    };
+    let span = ConstructSpan1::from_raw_1based(1, u16::try_from(chain.seq_len).unwrap_or(u16::MAX));
+    out.emit_conflict(AuditConflictDto::for_chain_span(
+        chain.chain_id,
+        span,
+        AuditConflictCode::TruncatedGlobularDomain,
+        detail,
+    ));
+}
+
 fn append_excised_disulfide_partner_conflict(
     chain: &ChainViabilityDto,
     excised_partners: &[crate::structural_model::ExcisedDisulfidePartnerEntry],
     out: &mut DiagnosticSink,
 ) {
+    use pvault_3d::BrokenDisulfideCause;
+
     if excised_partners.is_empty() {
         return;
     }
@@ -460,18 +563,36 @@ fn append_excised_disulfide_partner_conflict(
         .iter()
         .filter_map(|e| ConstructSpan1::try_new(e.construct_cys_1based, e.construct_cys_1based))
         .collect();
+    let has_excised = excised_partners
+        .iter()
+        .any(|e| e.cause == BrokenDisulfideCause::ExcisedByTruncation);
+    let has_mutated = excised_partners
+        .iter()
+        .any(|e| e.cause == BrokenDisulfideCause::MutatedToNonCys);
+    let cause_phrase = match (has_excised, has_mutated) {
+        (true, true) => "due to construct truncation/deletion and substitution",
+        (false, true) => "via substitution",
+        _ => "due to construct truncation/deletion",
+    };
     let preview = format_capped_preview(excised_partners, 4, |buf, entry| {
+        let mut_clause = match (entry.cause, entry.mutant_residue) {
+            (BrokenDisulfideCause::MutatedToNonCys, Some(res)) => {
+                format!(" mutated to {}", res.to_char())
+            }
+            (BrokenDisulfideCause::MutatedToNonCys, None) => " mutated to non-Cys".to_owned(),
+            (BrokenDisulfideCause::ExcisedByTruncation, _) => String::new(),
+        };
         if entry.template_accession.is_empty() {
             let _ = write!(
                 buf,
-                "Cys{} (native partner template Cys{})",
+                "Cys{} (native partner template Cys{}{mut_clause})",
                 entry.construct_cys_1based.get(),
                 entry.template_partner_atom_1based,
             );
         } else {
             let _ = write!(
                 buf,
-                "Cys{} (native partner template Cys{} in {})",
+                "Cys{} (native partner template Cys{}{mut_clause} in {})",
                 entry.construct_cys_1based.get(),
                 entry.template_partner_atom_1based,
                 entry.template_accession,
@@ -483,7 +604,7 @@ fn append_excised_disulfide_partner_conflict(
         spans,
         AuditConflictCode::ExcisedDisulfidePartner,
         format!(
-            "{} modeled cysteine(s) lost their covalent native 3D disulfide partner due to construct truncation/deletion ({preview}); orphaned structural thiol(s) risk misfolding and intermolecular disulfide scrambling.",
+            "{} modeled cysteine(s) lost their covalent native 3D disulfide partner {cause_phrase} ({preview}); orphaned structural thiol(s) risk misfolding and intermolecular disulfide scrambling.",
             excised_partners.len(),
         ),
     ));

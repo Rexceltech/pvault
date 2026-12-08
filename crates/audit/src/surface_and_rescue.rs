@@ -1204,6 +1204,8 @@ pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     #[cfg(test)]
     pub(crate) single_track_fold_authority: Option<GlobularFoldAuthority>,
     pub(crate) suite: crate::chain_eval::AuditSuiteRequest,
+    /// `true` iff this chain is anchored to an explicit user-supplied wild-type parent (`INV-W8-1`).
+    pub(crate) is_parent_anchored: bool,
 }
 
 /// Unified Stage 3.3 output replacing separate single-template and `composite_3d.rs` paths.
@@ -1320,12 +1322,12 @@ impl CompositeSurfaceAccumulator {
     ) -> ChainSurfaceAuditDto {
         self.disulfide_pairs
             .sort_unstable_by_key(|p| (p.res_i_1based, p.res_j_1based));
-        self.disulfide_pairs
-            .truncate(pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES);
         self.exposed_free_cysteines
             .sort_unstable_by_key(|c| c.residue_1based);
-        self.exposed_free_cysteines
-            .truncate(pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES);
+        pvault_3d::truncate_cys_audit_lists(
+            &mut self.disulfide_pairs,
+            &mut self.exposed_free_cysteines,
+        );
         self.metal_coordinated_residues.sort_unstable();
         self.metal_coordinated_residues.dedup();
         self.projected_domains
@@ -1449,11 +1451,13 @@ pub(crate) fn merge_domain_completeness(
                 mapped_aa: m1,
                 family_p10_aa: p10_1,
                 family_p50_aa: p50_1,
+                near_exact: ne_1,
             },
             DomainCompleteness::TruncatedPdom {
                 mapped_aa: m2,
                 family_p10_aa: p10_2,
                 family_p50_aa: p50_2,
+                near_exact: ne_2,
             },
         ) => {
             let lhs = u32::from(m2) * u32::from(p50_1.max(1));
@@ -1461,7 +1465,10 @@ pub(crate) fn merge_domain_completeness(
             if lhs < rhs
                 || (lhs == rhs
                     && (p50_2 > p50_1
-                        || (p50_2 == p50_1 && (m2 < m1 || (m2 == m1 && p10_2 < p10_1)))))
+                        || (p50_2 == p50_1
+                            && (m2 < m1
+                                || (m2 == m1
+                                    && (p10_2 < p10_1 || (p10_2 == p10_1 && ne_2 && !ne_1)))))))
             {
                 incoming
             } else {
@@ -1574,6 +1581,7 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
     pub(crate) is_composite_windows: bool,
     pub(crate) bounds: ChainSpanBounds,
     pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) is_parent_anchored: bool,
 }
 
 struct WindowHseOutput {
@@ -2002,6 +2010,7 @@ fn run_domain_window_hse_sap(
             apo_metal_trilateration_mode: apo_mode,
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
             min_predicted_plddt,
+            cys_list_limit: pvault_3d::CysAuditListLimit::Untruncated,
         });
     let excised_disulfide_partners = collect_domain_excised_disulfide_partners(
         dom,
@@ -2060,6 +2069,37 @@ fn collect_unpaired_domain_cys_atoms(
     mapped_unpaired_cys_atoms
 }
 
+fn build_construct_residue_at_atom_map(
+    dom: &AdmittedDomainTemplate<'_>,
+    native_residues: &[Residue],
+    win_slice: &[Residue],
+    shared: &UnifiedWindowEvalShared<'_>,
+    full_proj: Option<&AtomConstructProjection<Construct>>,
+    n: usize,
+) -> Option<Vec<Option<Residue>>> {
+    // INV-W8-1: enable non-Cys point-substitution detection (`MutatedToNonCys`) strictly on
+    // high-identity (`>= 80%`) or explicitly parent-anchored templates so natural ortholog
+    // substitutions on unanchored queries never false-fire (`wt_specificity` 0.0000 WT FPR).
+    let proj_cov = dom
+        .proj
+        .projected_identity_and_coverage(native_residues, win_slice, 0);
+    (shared.is_parent_anchored || proj_cov.pct_id_1d >= 80).then(|| {
+        (0..n)
+            .map(|b| {
+                dom.proj
+                    .atom_to_construct_usize(b)
+                    .and_then(|q0| win_slice.get(q0).copied())
+                    .or_else(|| {
+                        full_proj.and_then(|fp| {
+                            fp.atom_to_construct_usize(b)
+                                .and_then(|q0| shared.construct_residues.get(q0).copied())
+                        })
+                    })
+            })
+            .collect()
+    })
+}
+
 fn collect_domain_excised_disulfide_partners(
     dom: &AdmittedDomainTemplate<'_>,
     win_slice: &[Residue],
@@ -2089,11 +2129,6 @@ fn collect_domain_excised_disulfide_partners(
     if mapped_unpaired_cys_atoms.is_empty() {
         return Vec::new();
     }
-    let has_unmapped_native_cys = (0..n)
-        .any(|b| native_residues[b] == Residue::C && dom.proj.atom_to_construct_usize(b).is_none());
-    if !has_unmapped_native_cys {
-        return Vec::new();
-    }
     let full_proj = shared
         .is_composite_windows
         .then(|| AtomConstructProjection::<Construct>::build(p3d, shared.construct_residues));
@@ -2105,7 +2140,25 @@ fn collect_domain_excised_disulfide_partners(
                     .is_none_or(|fp| fp.atom_to_construct_usize(b).is_none())
         })
         .collect();
-    let pairs = pvault_3d::hse::find_excised_native_disulfide_partners(
+    let construct_res_at_atom_buf = build_construct_residue_at_atom_map(
+        dom,
+        native_residues,
+        win_slice,
+        shared,
+        full_proj.as_ref(),
+        n,
+    );
+    let has_broken_native_cys = (0..n).any(|b| {
+        native_residues[b] == Residue::C
+            && (unmapped_atom_mask[b]
+                || construct_res_at_atom_buf
+                    .as_ref()
+                    .is_some_and(|m| m.get(b).copied().flatten().is_some_and(|r| r != Residue::C)))
+    });
+    if !has_broken_native_cys {
+        return Vec::new();
+    }
+    let broken = pvault_3d::hse::find_excised_native_disulfide_partners(
         &pvault_3d::hse::ExcisedDisulfidePartnerInput {
             atoms: &p3d.atoms0,
             native_residues,
@@ -2113,9 +2166,10 @@ fn collect_domain_excised_disulfide_partners(
             chi_frame: dom.modality.trusted_chi_frame(p3d),
             mapped_unpaired_cys_atoms: &mapped_unpaired_cys_atoms,
             unmapped_atom_mask: &unmapped_atom_mask,
+            construct_residue_at_atom: construct_res_at_atom_buf.as_deref(),
         },
     );
-    if pairs.is_empty() {
+    if broken.is_empty() {
         return Vec::new();
     }
     let template_accession = p3d
@@ -2123,9 +2177,9 @@ fn collect_domain_excised_disulfide_partners(
         .primary_accession
         .clone()
         .unwrap_or_default();
-    let mut entries = Vec::with_capacity(pairs.len());
-    for (atom_a, atom_b) in pairs {
-        let Some(local_q0) = dom.proj.atom_to_construct_usize(atom_a) else {
+    let mut entries = Vec::with_capacity(broken.len());
+    for item in broken {
+        let Some(local_q0) = dom.proj.atom_to_construct_usize(item.retained_cys_atom_idx) else {
             continue;
         };
         let construct_q0 = if dom.from_primary_spine {
@@ -2140,7 +2194,7 @@ fn collect_domain_excised_disulfide_partners(
             construct_q0
                 .checked_add(1)
                 .and_then(ConstructPos1::try_from_usize),
-            u16::try_from(atom_b.saturating_add(1)),
+            u16::try_from(item.partner_atom_idx.saturating_add(1)),
         ) else {
             continue;
         };
@@ -2148,6 +2202,8 @@ fn collect_domain_excised_disulfide_partners(
             construct_cys_1based,
             template_partner_atom_1based,
             template_accession: template_accession.clone(),
+            cause: item.cause,
+            mutant_residue: item.mutant_residue,
         });
     }
     entries
@@ -2423,6 +2479,65 @@ fn is_domain_globular_compact(
     }
 }
 
+fn update_window_domain_completeness<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
+    dom: &AdmittedDomainTemplate<'_>,
+    win_slice: &[Residue],
+    shared: &UnifiedWindowEvalShared<'_>,
+    acc: &mut Domain3dEvalAccumulators,
+) {
+    let p3d = dom.p3d.as_ref();
+    let pdom_non_severe_trunc = matches!(
+        acc.domain_completeness,
+        DomainCompleteness::TruncatedPdom { .. }
+    ) && !acc.domain_completeness.is_severe_globular_truncation();
+    let high_id_3d_corroborates = pdom_non_severe_trunc
+        && dom
+            .proj
+            .projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0)
+            .pct_id_1d
+            >= 80;
+    let suppress_template_fallback = if high_id_3d_corroborates {
+        false
+    } else if shared.is_composite_windows {
+        window_covered_by_bounded_pdom(shared.labeled_domains, &dom.residue_map)
+    } else {
+        shared.pdom_bounds.is_present()
+    };
+    let afdb_for_domak = dom
+        .from_primary_spine
+        .then_some(shared.spine.core.afdb_disorder_track.as_ref())
+        .flatten();
+    let win_comp = evaluate_window_domain_completeness(
+        p3d,
+        afdb_for_domak,
+        &dom.proj,
+        win_slice,
+        suppress_template_fallback,
+    );
+    if !shared.is_composite_windows
+        && evaluate_mature_experimental_pdb_pdom_exemption(
+            p3d_reader,
+            p3d,
+            &dom.proj,
+            win_slice,
+            acc.domain_completeness,
+            win_comp,
+        ) == MaturePdbExemptionVerdict::ExemptPrecursorPfam
+    {
+        acc.domain_completeness = DomainCompleteness::Complete;
+    } else if high_id_3d_corroborates
+        && matches!(
+            win_comp,
+            DomainCompleteness::TruncatedTemplateFallback { .. }
+        )
+    {
+        acc.domain_completeness = win_comp;
+    } else {
+        acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
+    }
+}
+
 pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     mut dom: AdmittedDomainTemplate<'_>,
@@ -2450,36 +2565,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     acc.excised_disulfide_partners
         .extend(hse.excised_disulfide_partners);
 
-    let suppress_template_fallback = if shared.is_composite_windows {
-        window_covered_by_bounded_pdom(shared.labeled_domains, &dom.residue_map)
-    } else {
-        shared.pdom_bounds.is_present()
-    };
-    let afdb_for_domak = dom
-        .from_primary_spine
-        .then_some(shared.spine.core.afdb_disorder_track.as_ref())
-        .flatten();
-    let win_comp = evaluate_window_domain_completeness(
-        p3d,
-        afdb_for_domak,
-        &dom.proj,
-        win_slice,
-        suppress_template_fallback,
-    );
-    if !shared.is_composite_windows
-        && evaluate_mature_experimental_pdb_pdom_exemption(
-            p3d_reader,
-            p3d,
-            &dom.proj,
-            win_slice,
-            acc.domain_completeness,
-            win_comp,
-        ) == MaturePdbExemptionVerdict::ExemptPrecursorPfam
-    {
-        acc.domain_completeness = DomainCompleteness::Complete;
-    } else {
-        acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
-    }
+    update_window_domain_completeness(p3d_reader, &dom, win_slice, shared, acc);
     let mut win_surf = dom.proj.project_surface_summary(hse.summary, win_slice);
     apply_low_res_sidechain_guard_to_domain_surface(dom.modality, p3d, &mut win_surf, acc);
     let single_meta = dom
@@ -2644,6 +2730,7 @@ fn apply_1d_topology_and_disulfide_flags(
     track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
     topology_spans: &[TopologySpanDto],
     disulfide_bonded_cys_1based: &[ConstructPos1],
+    intrachain_disulfide_pairs: &[(ConstructPos1, ConstructPos1)],
     metal_coordinated_residues_1based: &[ConstructPos1],
 ) {
     use pvault_core::epistasis::Site1dFlags;
@@ -2668,6 +2755,17 @@ fn apply_1d_topology_and_disulfide_flags(
             slot.flags.set(Site1dFlags::DISULFIDE);
         }
     }
+    // INV-W8-3: record symmetric intra-chain disulfide partners from the untruncated pair set
+    // (prior to MAX_REPORTED_CYS_AUDIT_ENTRIES = 32 wire capping); inter-chain disulfide Cys keep
+    // `disulfide_partner_pos1 = None`.
+    for &(a1, b1) in intrachain_disulfide_pairs {
+        let a0 = usize::from(a1.get().saturating_sub(1));
+        let b0 = usize::from(b1.get().saturating_sub(1));
+        if a0 < seq_len && b0 < seq_len && a0 != b0 {
+            track.entries[a0].disulfide_partner_pos1 = Some(b1);
+            track.entries[b0].disulfide_partner_pos1 = Some(a1);
+        }
+    }
     for &pos1 in metal_coordinated_residues_1based {
         let q0 = usize::from(pos1.get().saturating_sub(1));
         if let Some(slot) = track.entries.get_mut(q0) {
@@ -2687,6 +2785,7 @@ struct SiteTrackInputs<'a> {
     domains: &'a [ProjectedDomain3d],
     verified_3d_cofactors: &'a [CofactorCode],
     disulfide_bonded_cys_1based: &'a [ConstructPos1],
+    intrachain_disulfide_pairs: &'a [(ConstructPos1, ConstructPos1)],
     metal_coordinated_residues_1based: &'a [ConstructPos1],
 }
 
@@ -2795,6 +2894,7 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
         &mut track,
         inp.topology_spans,
         inp.disulfide_bonded_cys_1based,
+        inp.intrachain_disulfide_pairs,
         inp.metal_coordinated_residues_1based,
     );
     if domains.is_empty() || construct_len == 0 {
@@ -2979,6 +3079,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
         inp.topology_spans,
         &disulfide_bonded_cys_1based,
         &[],
+        &[],
     );
 
     UnifiedDomain3dOutcome {
@@ -3014,10 +3115,20 @@ fn assemble_unified_structural_model<S: VaultStorage>(
     inp: &UnifiedDomain3dEvalInput<'_>,
     cover_kind: TemplateCoverKind,
     domains: Vec<ProjectedDomain3d>,
-    surface_audit: ChainSurfaceAuditDto,
-    acc: Domain3dEvalAccumulators,
+    single_meta: Option<(&PrecomputedCluster3d, Option<u8>)>,
+    mut acc: Domain3dEvalAccumulators,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> ChainStructuralModel {
+    let intrachain_disulfide_pairs: Vec<(ConstructPos1, ConstructPos1)> = if inp.suite.has_batch() {
+        acc.surf_acc
+            .disulfide_pairs
+            .iter()
+            .map(|p| (p.res_i_1based, p.res_j_1based))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let surface_audit = std::mem::take(&mut acc.surf_acc).finalize_with_single_meta(single_meta);
     let construct_len = inp.construct_slice.len();
     let is_single_spine = cover_kind == TemplateCoverKind::SingleSpine;
     let primary_template = if is_single_spine {
@@ -3063,6 +3174,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
                 domains: &domains,
                 verified_3d_cofactors: &acc.verified_3d_cofactors,
                 disulfide_bonded_cys_1based: &acc.disulfide_bonded_cys_1based,
+                intrachain_disulfide_pairs: &intrachain_disulfide_pairs,
                 metal_coordinated_residues_1based: &surface_audit.metal_coordinated_residues,
             },
             mpnn_cache,
@@ -3115,6 +3227,7 @@ fn build_unified_window_eval_shared<'a>(
             inp.cargo_cleavage_profile,
         ),
         intent: inp.intent,
+        is_parent_anchored: inp.is_parent_anchored,
     }
 }
 
@@ -3171,14 +3284,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
 
         finalize_domain_accumulators(inp.spine, is_single_spine, &mut acc);
-        let surface_audit = std::mem::take(&mut acc.surf_acc)
-            .finalize_with_single_meta(single_meta.as_ref().map(|(arc, cov)| (arc.as_ref(), *cov)));
         let structural_model = assemble_unified_structural_model(
             p3d_reader,
             inp,
             cover_kind,
             domains,
-            surface_audit,
+            single_meta.as_ref().map(|(arc, cov)| (arc.as_ref(), *cov)),
             acc,
             mpnn_cache,
         );

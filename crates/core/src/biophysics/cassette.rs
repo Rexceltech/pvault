@@ -326,6 +326,28 @@ const IL2_LEADER: [Residue; 20] = [
     Residue::N,
     Residue::S,
 ];
+/// Canonical human serum albumin (`HSA`, `UniProt` `P02768`) 18-aa mammalian secretion leader
+/// (`MKWVTFISLLFLFSSAYS`, cleaves after `SAYS`).
+const HSA_LEADER: [Residue; 18] = [
+    Residue::M,
+    Residue::K,
+    Residue::W,
+    Residue::V,
+    Residue::T,
+    Residue::F,
+    Residue::I,
+    Residue::S,
+    Residue::L,
+    Residue::L,
+    Residue::F,
+    Residue::L,
+    Residue::F,
+    Residue::S,
+    Residue::S,
+    Residue::A,
+    Residue::Y,
+    Residue::S,
+];
 /// Canonical *Erwinia carotovora* `pelB` (`pET-22b`) 22-aa *E. coli* periplasmic leader (cleaves after `QPAMA`).
 const PELB_LEADER: [Residue; 22] = [
     Residue::M,
@@ -506,6 +528,8 @@ pub enum ExpressionLeaderKind {
     Cd33 = 7,
     /// Human `IL-2` mammalian secretion leader (`20 aa`, `MYRMQLLSCIALSLALVTNS`).
     Il2 = 8,
+    /// Human Serum Albumin (`HSA`) mammalian secretion leader (`18 aa`, `MKWVTFISLLFLFSSAYS`, cleaves after `SAYS`).
+    HumanSerumAlbumin = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<ExpressionLeaderKind>() == 1);
@@ -525,6 +549,7 @@ impl ExpressionLeaderKind {
             Self::YeastMfAlphaPrepro => "yeast MFα prepro (Kex2/Ste13)",
             Self::Cd33 => "mammalian CD33",
             Self::Il2 => "mammalian IL-2",
+            Self::HumanSerumAlbumin => "mammalian Human Serum Albumin (HSA)",
         }
     }
 
@@ -534,7 +559,9 @@ impl ExpressionLeaderKind {
     pub const fn expected_host(self) -> ExpressionHost {
         match self {
             Self::PelB | Self::OmpA => ExpressionHost::EColi,
-            Self::IgK | Self::Cd33 | Self::Il2 => ExpressionHost::Mammalian,
+            Self::IgK | Self::Cd33 | Self::Il2 | Self::HumanSerumAlbumin => {
+                ExpressionHost::Mammalian
+            }
             Self::Gp67 | Self::HoneybeeMelittin => ExpressionHost::Insect,
             Self::YeastMfAlphaPrepro => ExpressionHost::Yeast,
         }
@@ -551,6 +578,7 @@ impl ExpressionLeaderKind {
             | Self::IgK
             | Self::Cd33
             | Self::Il2
+            | Self::HumanSerumAlbumin
             | Self::PelB
             | Self::OmpA => "Signal peptidase I",
         }
@@ -562,7 +590,7 @@ impl ExpressionLeaderKind {
     pub const fn recommended_leaders_for_host(host: ExpressionHost) -> &'static str {
         match host {
             ExpressionHost::EColi => "pelB or OmpA",
-            ExpressionHost::Mammalian => "IgK, CD33, or IL-2 SP",
+            ExpressionHost::Mammalian => "IgK, CD33, IL-2, or Human Serum Albumin SP",
             ExpressionHost::Insect => "baculovirus gp67 or honeybee melittin",
             ExpressionHost::Yeast => "yeast MFα prepro (Kex2/Ste13)",
             ExpressionHost::Auto => "a host-matched secretory leader",
@@ -698,6 +726,14 @@ pub fn detect_canonical_expression_leader(
             kind: ExpressionLeaderKind::Il2,
             cleavage_end: 20,
             pre_signal_end: 20,
+            has_ste13_spacer: false,
+        });
+    }
+    if matches_prefix(residues, &HSA_LEADER) {
+        return Some(CanonicalExpressionLeaderHit {
+            kind: ExpressionLeaderKind::HumanSerumAlbumin,
+            cleavage_end: 18,
+            pre_signal_end: 18,
             has_ste13_spacer: false,
         });
     }
@@ -2202,15 +2238,24 @@ fn is_n_short_protease_anchored(
     anchor_base: usize,
     n_tags: &[CandidateTagSpan],
 ) -> bool {
-    let preceded_by_tag = n_tags
-        .iter()
-        .any(|t| t.end <= pos && (pos - t.end) <= MAX_INTRA_CASSETTE_POLYLINKER);
+    let preceded_by_tag = n_tags.iter().any(|t| {
+        // INV-W8-6: native zymogens (e.g., bovine trypsinogen P00760 `SP-VPL-DDDDK-...`) carry a
+        // natural activation peptide ending in `DDDDK` directly downstream of a bare Sec/SPI
+        // signal peptide; require an actual engineered affinity/fusion tag (not bare
+        // `SignalPeptide`) to anchor `Enterokinase`.
+        let tag_allowed =
+            kind != ProteaseKind::Enterokinase || t.kind != TerminalTagKind::SignalPeptide;
+        tag_allowed && t.end <= pos && (pos - t.end) <= MAX_INTRA_CASSETTE_POLYLINKER
+    });
     let max_lead = if kind == ProteaseKind::Welqut { 4 } else { 6 };
     let lead_clean = pos <= max_lead
         && residues[..pos]
             .iter()
             .all(|&r| matches!(r, Residue::M | Residue::G | Residue::S | Residue::A));
-    let sp_anchored = anchor_base > 0 && pos >= anchor_base && pos <= anchor_base + max_lead;
+    let sp_anchored = kind != ProteaseKind::Enterokinase
+        && anchor_base > 0
+        && pos >= anchor_base
+        && pos <= anchor_base + max_lead;
     preceded_by_tag || lead_clean || sp_anchored
 }
 
@@ -3458,5 +3503,98 @@ mod tests {
             assert_eq!(self_chained, ProteaseChainKind::Single(kind));
             assert_eq!(self_chained.label(), kind.label());
         }
+    }
+
+    #[test]
+    fn wave8_b7_hsa_leader_b6_natural_zymogen_ddddk_and_b2_transl_table() {
+        use crate::biophysics::{
+            ConstructCompartmentIntent, ExpressionHost, evaluate_cleavage_and_mature_profile,
+        };
+        use crate::dna::DnaTranslTable;
+
+        // B7: Canonical Human Serum Albumin 18-aa leader (`MKWVTFISLLFLFSSAYS`).
+        let hsa_seq = crate::test_helpers::parse_seq(&format!(
+            "MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCPFEDHVK{}",
+            "A".repeat(40)
+        ));
+        let hit = detect_canonical_expression_leader(&hsa_seq).expect("HSA canonical leader");
+        assert_eq!(hit.kind, ExpressionLeaderKind::HumanSerumAlbumin);
+        assert_eq!(hit.cleavage_end, 18);
+        assert_eq!(hit.kind.expected_host(), ExpressionHost::Mammalian);
+        assert_eq!(core::mem::size_of::<ExpressionLeaderKind>(), 1);
+        assert_eq!(core::mem::size_of::<Option<ExpressionLeaderKind>>(), 1);
+
+        // B6: Native Trypsinogen (`SP + VPL + DDDDK + IVGG...`) must cleave ONLY at SP (1..15),
+        // NOT at the native zymogen activation peptide `DDDDK`.
+        let trypsinogen = crate::test_helpers::parse_seq(
+            "MKTFIFLALLGAAVAFPVDDDDKIVGGYTCGANTVPYQVSLNSGYHFCGGSLINSQWVVSAAHCYKSGIQVRLGEDNINVVEGNEQFISASKSIVHPSYNSNTLNNDIMLIKLKSAASLNSRVASISLPTSCASAGTQCLISGWGNTKSSGTSYPDVLKCLKAPILSDSSCKSAYPGQITSNMFCAGYLEGGKDSCQGDSGGPVVCSGKLQGIVSWGSGCAQKNKPGVYTKVCNYVSWIKQTIASN",
+        );
+        let cp_zym = evaluate_cleavage_and_mature_profile(
+            PolypeptideSlice::full_length(&trypsinogen),
+            ConstructCompartmentIntent::Secreted,
+        );
+        assert_eq!(
+            cp_zym.cleavage_pos.map(crate::types::ConstructPos1::get),
+            Some(15),
+            "Native Trypsinogen must cleave strictly at Sec/SPI (1..15), not at zymogen DDDDK: {cp_zym:?}"
+        );
+        assert_eq!(
+            cp_zym.n_protease_site.as_deref(),
+            Some("Signal peptidase I"),
+            "Native Trypsinogen zymogen DDDDK must cleave strictly at Signal peptidase I, not Enterokinase: {:?}",
+            cp_zym.n_protease_site
+        );
+
+        // Engineered `His6-DDDDK-Cargo`, `SP-His6-DDDDK-Cargo`, and `MDDDDK-Cargo` MUST still cleave!
+        let cargo = "IVGGYTCGANTVPYQVSLNSGYHFCGGSLINSQWVVSAAHCYKSGIQVRLGEDNINVVEGNEQFISASKSIVH";
+        for (label, seq_str, intent) in [
+            (
+                "His6-DDDDK",
+                format!("MHHHHHHGSGSDDDDK{cargo}"),
+                ConstructCompartmentIntent::Cytosolic,
+            ),
+            (
+                "SP-His6-DDDDK",
+                format!("MKWVTFISLLFLFSSAYSHHHHHHGSGSDDDDK{cargo}"),
+                ConstructCompartmentIntent::Secreted,
+            ),
+            (
+                "MDDDDK",
+                format!("MDDDDK{cargo}"),
+                ConstructCompartmentIntent::Cytosolic,
+            ),
+        ] {
+            let res = crate::test_helpers::parse_seq(&seq_str);
+            let cp =
+                evaluate_cleavage_and_mature_profile(PolypeptideSlice::full_length(&res), intent);
+            assert!(
+                cp.n_protease_site
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Enterokinase")),
+                "{label} must preserve engineered Enterokinase cleavage: {cp:?}"
+            );
+        }
+
+        // B2: `DnaTranslTable::from_requested_host`: `Bacterial11` iff explicit `EColi`.
+        assert_eq!(
+            DnaTranslTable::from_requested_host(ExpressionHost::Auto),
+            DnaTranslTable::Standard1
+        );
+        assert_eq!(
+            DnaTranslTable::from_requested_host(ExpressionHost::EColi),
+            DnaTranslTable::Bacterial11
+        );
+        assert_eq!(
+            DnaTranslTable::from_requested_host(ExpressionHost::Mammalian),
+            DnaTranslTable::Standard1
+        );
+        assert_eq!(
+            DnaTranslTable::from_requested_host(ExpressionHost::Insect),
+            DnaTranslTable::Standard1
+        );
+        assert_eq!(
+            DnaTranslTable::from_requested_host(ExpressionHost::Yeast),
+            DnaTranslTable::Standard1
+        );
     }
 }

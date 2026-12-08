@@ -97,6 +97,7 @@ fn mature_pdb_exempts_unsliced_1ben_a_and_b_with_nonzero_sifts_span_start() {
         mapped_aa: 20,
         family_p10_aa: 30,
         family_p50_aa: 63,
+        near_exact: true,
     };
     for (acc, seq, sifts_start) in [("1BEN_A", INS_A, 89u16), ("1BEN_B", INS_B, 24u16)] {
         let (_dir, reader, p3d) = build_p3d_with_chain(
@@ -132,6 +133,7 @@ fn mature_pdb_rejects_subsliced_window_afdb_low_id_interior_del_and_long_polymer
         mapped_aa: 27,
         family_p10_aa: 30,
         family_p50_aa: 63,
+        near_exact: true,
     };
     let (_dir, reader, mut p3d) = build_p3d_with_chain(
         "1BEN_B",
@@ -566,6 +568,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             domains: &[],
             verified_3d_cofactors: &[],
             disulfide_bonded_cys_1based: &[],
+            intrachain_disulfide_pairs: &[],
             metal_coordinated_residues_1based: &[],
         },
         &mut mpnn_cache,
@@ -589,6 +592,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             domains: std::slice::from_ref(&dom_exp),
             verified_3d_cofactors: &[],
             disulfide_bonded_cys_1based: &[],
+            intrachain_disulfide_pairs: &[],
             metal_coordinated_residues_1based: &[],
         },
         &mut mpnn_cache,
@@ -619,6 +623,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             domains: std::slice::from_ref(&dom_af),
             verified_3d_cofactors: &[],
             disulfide_bonded_cys_1based: &[],
+            intrachain_disulfide_pairs: &[],
             metal_coordinated_residues_1based: &[],
         },
         &mut mpnn_cache,

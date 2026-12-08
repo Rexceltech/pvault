@@ -441,7 +441,7 @@ fn wave1_high10_and_low3_pairs_1based_and_secreted_sp_cys() {
         ">secreted_sp_cys\nMKTIIALSYIFCLVFADDEKTAYIAKQRQICFVKSHFSRQLEERLGLICVQAPILSRVG",
         ConstructCompartmentIntent::Secreted,
     );
-    assert!(rep_sec.chains[0].has_signal_peptide && rep_sec.chains[0].cys_count == 3);
+    assert!(rep_sec.chains[0].has_signal_peptide && rep_sec.chains[0].cys_count == 2);
     assert_no_code(
         &rep_sec.all_diagnostics(),
         AuditObservationCode::OddCysteineCountSecreted,
@@ -466,7 +466,7 @@ fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
             rep.chains[0].signal_peptide_cleavage_pos,
             rep.chains[0].cys_count
         ),
-        (Some(cpos(19)), 4)
+        (Some(cpos(19)), 2)
     );
     let diags = rep.all_diagnostics();
     assert_no_code(

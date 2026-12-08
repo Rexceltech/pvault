@@ -104,6 +104,7 @@ fn make_dense_site_track(len: usize) -> PerResidue3dSiteTrack {
         cofactor_prefix: crate::epistasis::SiteLigandPrefix::Cofactor,
         interface_partner: SmallAsciiTag::from_ascii_str("PARTNERB"),
         interface_dist_tenths: 42,
+        disulfide_partner_pos1: None,
         flags,
     };
     PerResidue3dSiteTrack {

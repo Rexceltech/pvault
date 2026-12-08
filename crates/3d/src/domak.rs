@@ -77,6 +77,9 @@ const DOMAK_NEAR_PEAK_FRAC: f64 = 0.98;
 const DOMAK_CORE_MIN_COORD_8A: u16 = 6;
 const MIN_LINKER_CONNECTOR_AA: u16 = 4;
 const MAX_LINKER_CONNECTOR_AA: u16 = 60;
+/// Maximum internal unmodeled/low-pLDDT construct gap tolerated inside any emitted `domak3d`
+/// domain span before splitting/trimming (`INV-W8-2`).
+const MAX_DOMAK_INTERNAL_VOID_AA: u16 = 40;
 
 // Domain coverage & interior DSSP SSE-deletion bounds (no stacked DOMAK contact heuristics).
 const MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS: usize = 35;
@@ -1549,6 +1552,63 @@ fn select_contiguous_run_cut(
     })
 }
 
+/// Enforces `INV-W8-2` on a candidate `domak3d` construct span `[start_1b..=end_1b]`:
+/// splits the mapped globular-structured atoms inside `[start_1b..=end_1b]` at any internal void
+/// `> MAX_DOMAK_INTERNAL_VOID_AA` (`40 aa`) and returns the densest qualifying sub-run satisfying:
+/// 1. `structured_atoms >= MIN_DOMAK_GLOBULE_ATOMS` (`40`),
+/// 2. `structured_atoms * 2 >= span_len` (`>= 50%` globular-structured density), and
+/// 3. max consecutive internal gap `<= 40 aa`.
+fn validate_or_trim_domak_domain_span(
+    mapped: &[MappedGlobularAtom],
+    start_1b: u16,
+    end_1b: u16,
+) -> Option<ConstructSpan1> {
+    if start_1b == 0 || end_1b < start_1b {
+        return None;
+    }
+    let lo = mapped.partition_point(|m| m.construct_pos1.get() < start_1b);
+    let hi = mapped.partition_point(|m| m.construct_pos1.get() <= end_1b);
+    let slice = &mapped[lo..hi];
+    if slice.len() < MIN_DOMAK_GLOBULE_ATOMS {
+        return None;
+    }
+    let mut best: Option<(usize, usize, ConstructSpan1)> = None;
+    let mut run_lo = 0usize;
+    while run_lo < slice.len() {
+        let mut run_hi = run_lo + 1;
+        while run_hi < slice.len() {
+            let prev = slice[run_hi - 1].construct_pos1.get();
+            let cur = slice[run_hi].construct_pos1.get();
+            let gap = cur.saturating_sub(prev).saturating_sub(1);
+            if gap > MAX_DOMAK_INTERNAL_VOID_AA {
+                break;
+            }
+            run_hi += 1;
+        }
+        let structured_count = run_hi - run_lo;
+        if structured_count >= MIN_DOMAK_GLOBULE_ATOMS {
+            let s1 = slice[run_lo].construct_pos1.get();
+            let e1 = slice[run_hi - 1].construct_pos1.get();
+            let span_len = usize::from(e1.saturating_sub(s1)) + 1;
+            if structured_count.saturating_mul(2) >= span_len
+                && let Some(span) = ConstructSpan1::from_raw_1based(s1, e1)
+            {
+                let cand = (structured_count, span_len, span);
+                let replace = best.is_none_or(|(p_cnt, p_len, p_sp)| {
+                    (structured_count, span_len) > (p_cnt, p_len)
+                        || ((structured_count, span_len) == (p_cnt, p_len)
+                            && span.start_1based() < p_sp.start_1based())
+                });
+                if replace {
+                    best = Some(cand);
+                }
+            }
+        }
+        run_lo = run_hi;
+    }
+    best.map(|(_, _, span)| span)
+}
+
 fn project_domak_cuts_to_construct_domains(
     mapped: &[MappedGlobularAtom],
     coord_8a: &[u16],
@@ -1621,13 +1681,12 @@ fn project_domak_cuts_to_construct_domains(
     let mut domains: Vec<ConstructSpan1> = Vec::with_capacity(valid_boundaries.len() + 1);
     let mut cur_start = first_c1;
     for &(left_end, right_start) in &valid_boundaries {
-        let Some(span) = ConstructSpan1::from_raw_1based(cur_start, left_end) else {
-            return Vec::new();
-        };
-        domains.push(span);
+        if let Some(span) = validate_or_trim_domak_domain_span(mapped, cur_start, left_end) {
+            domains.push(span);
+        }
         cur_start = right_start;
     }
-    if let Some(span) = ConstructSpan1::from_raw_1based(cur_start, last_c1) {
+    if let Some(span) = validate_or_trim_domak_domain_span(mapped, cur_start, last_c1) {
         domains.push(span);
     }
     if domains.len() < 2 {
@@ -2317,5 +2376,68 @@ mod tests {
                 "Two-deletion construct must return InteriorSseDeletion monotonically for run_fb={run_fb}"
             );
         }
+    }
+
+    #[test]
+    fn test_wave8_inv2_domak_rejects_disordered_void_bridging_and_sub_40_islands() {
+        let mk_atom = |pos1: u16, y: f32| MappedGlobularAtom {
+            ca: [f32::from(pos1) * 3.8, y, 0.0],
+            construct_pos1: ConstructPos1::new(pos1).expect("nonzero pos1"),
+            polymer_pos1: u32::from(pos1),
+            ss: SecondaryStructure::Helix,
+            preceded_by_gap: false,
+        };
+        // GCN4-like construct (281 aa): tiny structured islands (1..=3, 89..=99, 122..=141, 198..=206)
+        // separated by >40 aa disordered voids (~80% disordered across 4..206), plus a coiled-coil tail
+        // at 220..=281 (62 structured atoms). Must NEVER emit a phantom domain spanning 4..=206.
+        let construct_len = 281usize;
+        let mut mapped: Vec<MappedGlobularAtom> = Vec::new();
+        for pos1 in 1u16..=3 {
+            mapped.push(mk_atom(pos1, 0.0));
+        }
+        for pos1 in 89u16..=99 {
+            mapped.push(mk_atom(pos1, 0.0));
+        }
+        for pos1 in 122u16..=141 {
+            mapped.push(mk_atom(pos1, 0.0));
+        }
+        for pos1 in 198u16..=206 {
+            mapped.push(mk_atom(pos1, 0.0));
+        }
+        let split_idx = mapped.len();
+        for pos1 in 220u16..=281 {
+            mapped.push(mk_atom(pos1, 50.0));
+        }
+        let coord_8a = vec![DOMAK_CORE_MIN_COORD_8A; mapped.len()];
+        let spans = project_domak_cuts_to_construct_domains(
+            &mapped,
+            &coord_8a,
+            &[split_idx],
+            construct_len,
+        );
+        assert!(
+            spans.is_empty(),
+            "Disordered N-terminal islands (<40 atoms, >40 aa voids) must not produce phantom domak3d spans: {spans:?}"
+        );
+
+        // Two intact globular domains (1..=80 and 100..=180, each 80 structured atoms, 100% density,
+        // 0 internal voids > 40 aa): both domains MUST be preserved cleanly.
+        let mut two_doms: Vec<MappedGlobularAtom> = Vec::new();
+        for pos1 in 1u16..=80 {
+            two_doms.push(mk_atom(pos1, 0.0));
+        }
+        let dom_split = two_doms.len();
+        for pos1 in 100u16..=180 {
+            two_doms.push(mk_atom(pos1, 80.0));
+        }
+        let coord_two = vec![DOMAK_CORE_MIN_COORD_8A; two_doms.len()];
+        let intact =
+            project_domak_cuts_to_construct_domains(&two_doms, &coord_two, &[dom_split], 180);
+        assert_eq!(intact.len(), 2);
+        assert_eq!((intact[0].start_1based(), intact[0].end_1based()), (1, 80));
+        assert_eq!(
+            (intact[1].start_1based(), intact[1].end_1based()),
+            (100, 180)
+        );
     }
 }

@@ -44,6 +44,7 @@ impl CompartmentHintFlags {
     pub(crate) const SYNAPTIC: u32 = 1 << 19;
     pub(crate) const METAZOAN_EXPLICIT: u32 = 1 << 20;
     pub(crate) const PROKARYOTIC_EXPLICIT: u32 = 1 << 21;
+    pub(crate) const GPI_ANCHORED: u32 = 1 << 22;
 
     /// Parses canonical vault / `UniProt` compartment hint strings once into a 4-byte bitmask.
     #[must_use]
@@ -123,6 +124,9 @@ impl CompartmentHintFlags {
             if s.contains("bacterial") || s.contains("archaeal") || s.contains("prokaryot") {
                 bits |= Self::PROKARYOTIC_EXPLICIT;
             }
+            if s.contains("gpi") || s.contains("lipid-anchor") || s.contains("lipid_anchor") {
+                bits |= Self::GPI_ANCHORED;
+            }
         }
         Self(bits)
     }
@@ -149,6 +153,15 @@ impl CompartmentHintFlags {
     #[must_use]
     pub(crate) const fn has_outer_membrane(self) -> bool {
         self.contains(Self::OUTER_MEMBRANE)
+    }
+
+    /// Returns `true` iff hints carry extracellular, secreted, periplasmic, outer-membrane, or
+    /// GPI/lipid-anchor cues (`INV-W8-10`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_extracellular_or_secretory_anchor_cue(self) -> bool {
+        (self.0 & (Self::SECRETED | Self::PERIPLASM | Self::OUTER_MEMBRANE | Self::GPI_ANCHORED))
+            != 0
     }
 
     #[inline]
@@ -314,6 +327,18 @@ const _: () = assert!(core::mem::size_of::<TaxonomicKingdom>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TaxonomicKingdom>>() == 1);
 
 impl TaxonomicKingdom {
+    /// Returns `true` iff this kingdom is explicitly eukaryotic (`Metazoa`, `Fungi`,
+    /// `Viridiplantae`, `OtherEukaryota`), guarding prokaryotic-only Sec/SPII lipobox rules
+    /// (`INV-W8-10`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_eukaryotic(self) -> bool {
+        matches!(
+            self,
+            Self::Metazoa | Self::Fungi | Self::Viridiplantae | Self::OtherEukaryota
+        )
+    }
+
     /// Resolves native evolutionary kingdom from `tax.pvtax` (when attached), with deterministic
     /// fallback on canonical model-organism `TaxIDs` and Swiss-Prot organism mnemonics.
     #[must_use]

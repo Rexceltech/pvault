@@ -377,7 +377,11 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
         .iter()
         .find(|d| d.code == AuditConflictCode::InternalStopCodon)
         .expect("stop");
-    assert_eq!(stop.spans, vec![cspan(7, 7)]);
+    assert!(
+        stop.spans.is_empty(),
+        "Truncated protein stop lies past seq_len=7 so spans must be empty (`INV-W8-10`): {:?}",
+        stop.spans
+    );
     assert!(
         stop.message.contains("position(s) 11")
             && stop.message.contains("7-aa pre-stop translated product"),
@@ -1505,7 +1509,7 @@ fn rw14_summary_detail_compacts_report_dna_preserving_qc_primers_and_translation
     let cds_ch = &rep_cds.dna.as_ref().expect("dna").chains[0];
     assert_eq!(
         cds_ch.translation.as_ref().expect("tr").transl_table,
-        DnaTranslTable::Bacterial11
+        DnaTranslTable::Standard1
     );
     assert!(
         cds_ch

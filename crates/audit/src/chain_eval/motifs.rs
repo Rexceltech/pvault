@@ -258,6 +258,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
+    pub(crate) ig_class: super::biology::IgBiologyClass,
     pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
 }
 
@@ -389,6 +390,7 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) pdom_znf_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
+    pub(super) ig_class: super::biology::IgBiologyClass,
 }
 
 pub(super) fn partition_and_merge_chain_motifs(
@@ -443,6 +445,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         pdom_znf_spans: pdom.pdom_znf_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
+        ig_class: pdom.ig_class,
         domains: &model.domains,
     };
     let mut motifs = partition_chain_motifs(&input.spine.matched_motifs, &ctx);
@@ -633,6 +636,26 @@ fn is_span_strictly_reducing_cytosolic(
 }
 
 #[inline]
+fn is_exempt_igg_hinge_cx2c(
+    residues: &[Residue],
+    span: ConstructSpan1,
+    intent: ConstructCompartmentIntent,
+    ig_class: super::biology::IgBiologyClass,
+) -> bool {
+    if intent == ConstructCompartmentIntent::Cytosolic
+        && ig_class == super::biology::IgBiologyClass::None
+    {
+        return false;
+    }
+    let s0 = usize::from(span.start_1based().saturating_sub(1));
+    let e0 = usize::from(span.end_1based());
+    matches!(
+        residues.get(s0..e0),
+        Some([Residue::C, Residue::P, Residue::P | Residue::S, Residue::C])
+    )
+}
+
+#[inline]
 fn is_span_refuted_in_3d(
     refuted_3d_metal_spans: &[(&'static str, ConstructSpan1)],
     motif_id: &str,
@@ -711,6 +734,17 @@ fn append_curated_liability_motifs(
                         .binary_search(&sp.end())
                         .is_ok();
                 if both_cys_occupied {
+                    continue;
+                }
+                // INV-W8-4: Exempt canonical IgG inter-heavy-chain core hinge motifs (`CPPC`
+                // IgG1/IgG2/IgG4-S228P and `CPSC` IgG4) under non-cytosolic or Ig biology
+                // context without suppressing catalytic/free dithiol `CXXC` (`CGPC`, `CAVC`).
+                if is_exempt_igg_hinge_cx2c(
+                    ctx.construct_slice.residues(),
+                    sp,
+                    ctx.intent,
+                    ctx.ig_class,
+                ) {
                     continue;
                 }
             }

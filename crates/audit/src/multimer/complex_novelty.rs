@@ -590,8 +590,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         let novelty_note = if top.max_pct_id_1d >= 85 {
             format!(
-                "Experimental PDB template {} covers partial domain ({}% query coverage at {}% sequence identity; unmodeled domains/regions remain novel).",
-                top.pdb_id, top.max_cov_query, top.max_pct_id_1d
+                "Experimental PDB template {} available ({}% sequence identity, {}% query coverage).",
+                top.pdb_id, top.max_pct_id_1d, top.max_cov_query
             )
         } else {
             format!(

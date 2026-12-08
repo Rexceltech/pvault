@@ -623,9 +623,43 @@ pub enum BatchPairwiseEpistasisMode {
 const _: () = assert!(core::mem::size_of::<BatchPairwiseEpistasisMode>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<BatchPairwiseEpistasisMode>>() == 1);
 
+/// Closed 1-byte parent disulfide redox state for monoisotopic `batch_leaderboard.delta_mass_da`
+/// (`INV-W8-3`): breaking `k` distinct oxidized intra-chain 3D disulfide bonds restores `+k * H2`
+/// (`+k * DISULFIDE_BOND_H2_MONO_DA`) relative to the oxidized parent mass.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DisulfideRedoxState {
+    /// Reducing compartment (e.g., `Cytosolic`) or zero active oxidized intra-chain disulfides.
+    #[default]
+    Reduced = 0,
+    /// Oxidizing compartment (e.g., `Secreted`, `Membrane`) where native intra-chain 3D disulfides
+    /// are oxidized (`-2 H` per bond in the parent).
+    Oxidized = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideRedoxState>() == 1);
+
+impl DisulfideRedoxState {
+    #[inline]
+    #[must_use]
+    pub const fn from_oxidizing(oxidizing: bool) -> Self {
+        if oxidizing {
+            Self::Oxidized
+        } else {
+            Self::Reduced
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_oxidized(self) -> bool {
+        matches!(self, Self::Oxidized)
+    }
+}
+
 /// Cohesive domain options for [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`]
 /// (`INV-W3A-3`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-INDEL-3D-PHYSICS-1`, `RW-3`, `RM-171`,
-/// `Bug 1.6`, `Gap 2.1`).
+/// `Bug 1.6`, `Gap 2.1`, `INV-W8-3`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct BatchEvalOptions<'a> {
     pub parent_policy: BatchParentPolicy<'a>,
@@ -643,6 +677,8 @@ pub struct BatchEvalOptions<'a> {
     /// Optional 1:1 structured explicit edit alignments materialized from `mutations` shorthand,
     /// bypassing Gotoh DP re-alignment (`Bug 1.6`).
     pub explicit_edits: Option<&'a [ExplicitParentEditAlignment]>,
+    /// Parent intra-chain disulfide redox state governing `+k * H2` mass restoration (`INV-W8-3`).
+    pub disulfide_redox: DisulfideRedoxState,
 }
 
 use crate::wire::serde_skip::is_false;

@@ -64,6 +64,7 @@ pub(crate) struct PdomDomainTruncation {
     pub(crate) canon_len_aa: u16,
     pub(crate) family_p10_aa: u16,
     pub(crate) family_p50_aa: u16,
+    pub(crate) near_exact: bool,
     pub(crate) family_label: Option<String>,
 }
 
@@ -886,9 +887,9 @@ fn evaluate_pdom_record_truncation(
         return (false, None);
     }
     let missing = sample.canon_len.saturating_sub(sample.mapped);
-    let floor_aa = if sample.exact.saturating_mul(100)
-        >= sample.mapped.saturating_mul(PDOM_TRUNC_NEAR_EXACT_ID_PCT)
-    {
+    let near_exact = sample.exact.saturating_mul(100)
+        >= sample.mapped.saturating_mul(PDOM_TRUNC_NEAR_EXACT_ID_PCT);
+    let floor_aa = if near_exact {
         usize::from(p50)
     } else {
         pdom_full_length_floor_aa(p10, p50)
@@ -900,6 +901,7 @@ fn evaluate_pdom_record_truncation(
             canon_len_aa: u16::try_from(sample.canon_len).unwrap_or(u16::MAX),
             family_p10_aa: p10,
             family_p50_aa: p50,
+            near_exact,
             family_label: sample.family_name.map(str::to_owned),
         })
     } else {
@@ -1328,6 +1330,7 @@ impl PreDomakPdomResult {
                 mapped_aa: t.mapped_aa,
                 family_p10_aa: t.family_p10_aa,
                 family_p50_aa: t.family_p50_aa,
+                near_exact: t.near_exact,
             }
         } else if self.has_canonical_bounds {
             crate::chain_eval::DomainCompleteness::Complete

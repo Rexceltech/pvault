@@ -2720,6 +2720,7 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
             mapped_aa: 110,
             family_p10_aa: 145,
             family_p50_aa: 160,
+            near_exact: false,
         },
         DomainCompleteness::Complete
     );
@@ -2782,17 +2783,18 @@ fn wave3_glassbox_sp_and_tm_posterior_evidence_terms() {
     let svc = open_tiny_glassbox_vault();
 
     // 1. Predicted SP in Cytosolic exposes calibrated posterior + signalp_hmm evidence terms
-    let hsa_prepro = concat!(
-        "MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCPFEDHVKLVNEVTEFAKT",
+    //    (use non-allowlisted Lysozyme Sec/SPI leader rather than canonical allowlisted HSA).
+    let pred_sp_seq = concat!(
+        "MRSLLILVLCFLPLAALGRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCPFEDHVKLVNEVTEFAKT",
         "CVADESAENCDKSLHTLFGDKLCTVATLRETYGEMADCCAKQEPERNECFLQHKDDNPNLPRLVRPEVDVMCTAFH",
         "DNEETFLKKYLYEIARRHPYFYAPELLFFAKRYKAAFTECCQAADKAACLLPKLDELRDEGKASSAKQRLKCASLQ"
     );
     let r_sp = svc
         .audit_construct(&glassbox_query(
-            hsa_prepro,
+            pred_sp_seq,
             ConstructCompartmentIntent::Cytosolic,
         ))
-        .expect("hsa");
+        .expect("pred sp");
     let sp_i = r_sp
         .conflicts
         .iter()
@@ -3915,11 +3917,13 @@ fn phase2_domain_completeness_merge_order_and_no_3d_severed_regime() {
         mapped_aa: 100,
         family_p10_aa: 140,
         family_p50_aa: 160,
+        near_exact: false,
     };
     let pdom_b = DomainCompleteness::TruncatedPdom {
         mapped_aa: 80,
         family_p10_aa: 140,
         family_p50_aa: 160,
+        near_exact: false,
     };
     let sse = DomainCompleteness::InteriorSseDeletion {
         deleted_ss_aa: 10,
@@ -5133,6 +5137,10 @@ fn make_req5_summary(
         cofactors: Vec::new(),
         buffer_audit,
         covalent_charge_input,
+        membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+        mature_non_metal_non_lipobox_cys_count: dto.cys_count,
+        interchain_disulfide_cys_count: 0,
+        pending_unmodeled_odd_cys_secreted: None,
     }
 }
 
@@ -5173,6 +5181,7 @@ fn eval_req5_covalent_buffer_diags(
             cargo_core_classes: &cargo_part,
             expressed_identity_classes: &exp_part,
             covalent_disulfide_edges: edges,
+            shared_pdb_assemblies: &[],
             intent,
         },
         &mut sink,

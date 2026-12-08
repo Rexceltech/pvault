@@ -237,10 +237,21 @@ pub(crate) fn apply_default_mcp_inline_trim(
             ch.epistasis = None;
         }
     }
+    if let Some(ref mut buf) = report.complex_buffer_audit {
+        buf.strip_titration_curves();
+    }
+    for comp in &mut report.covalent_complex_components {
+        comp.buffer_audit.strip_titration_curves();
+    }
     if !cfg.compact_batch_or_dms_parent {
         return false;
     }
     let mut stripped_parent = false;
+    stripped_parent |= report.complex_buffer_audit.take().is_some();
+    if !report.covalent_complex_components.is_empty() {
+        report.covalent_complex_components.clear();
+        stripped_parent = true;
+    }
     for ch in &mut report.chains {
         if let Some(surf) = ch.surface_audit.take() {
             if ch.primary_template.is_none() {
@@ -899,6 +910,8 @@ mod tests {
             operon_pair_count: 0,
             compartment_conflict: false,
             compartment_summary: String::new(),
+            complex_buffer_audit: None,
+            covalent_complex_components: Vec::new(),
             cofactors: Vec::new(),
             shared_pdb_assemblies: Vec::new(),
             conflicts,
@@ -1534,5 +1547,55 @@ mod tests {
             Some(48)
         );
         assert_eq!(dms_body["has_more"], json!(false));
+    }
+
+    #[test]
+    fn wave8_inline_trim_strips_complex_buffer_curves_and_compacts_batch_parent() {
+        use pvault_audit::CovalentComplexBufferComponentDto;
+        use pvault_core::biophysics::evaluate_isoelectric_buffer_audit;
+
+        let mut rep = make_synthetic_report(2, 16);
+        let buf = evaluate_isoelectric_buffer_audit(&[
+            pvault_core::types::Residue::K,
+            pvault_core::types::Residue::D,
+            pvault_core::types::Residue::A,
+        ]);
+        assert!(buf.charge_curve_ph55_95.is_some());
+        rep.complex_buffer_audit = Some(buf);
+        rep.covalent_complex_components = vec![CovalentComplexBufferComponentDto {
+            member_chain_ids: vec![1, 2],
+            buffer_audit: buf,
+        }];
+
+        let stripped_non_batch = apply_default_mcp_inline_trim(
+            &mut rep,
+            McpAuditInlineTrimConfig {
+                explicit_include_epistasis: false,
+                compact_batch_or_dms_parent: false,
+            },
+        );
+        assert!(!stripped_non_batch);
+        assert!(
+            rep.complex_buffer_audit
+                .as_ref()
+                .is_some_and(|b| b.charge_curve_ph55_95.is_none())
+        );
+        assert!(
+            rep.covalent_complex_components[0]
+                .buffer_audit
+                .charge_curve_ph55_95
+                .is_none()
+        );
+
+        let stripped_batch = apply_default_mcp_inline_trim(
+            &mut rep,
+            McpAuditInlineTrimConfig {
+                explicit_include_epistasis: false,
+                compact_batch_or_dms_parent: true,
+            },
+        );
+        assert!(stripped_batch);
+        assert!(rep.complex_buffer_audit.is_none());
+        assert!(rep.covalent_complex_components.is_empty());
     }
 }

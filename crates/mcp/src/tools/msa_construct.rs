@@ -511,8 +511,7 @@ impl<S: VaultStorage> McpServer<S> {
         let intent = params.resolve_intent()?;
         let host = params.resolve_host()?;
         let dna_input_mode = params.resolve_dna_input_mode();
-        let effective_host = host.resolve_effective(intent);
-        let transl_table = pvault_core::dna::DnaTranslTable::from_effective_host(effective_host);
+        let transl_table = pvault_core::dna::DnaTranslTable::from_requested_host(host);
         let validated_batch_seqs = params.validate_construct_seqs()?;
         let validated_mutations = params.validate_mutations()?;
         let parent_opt = params

@@ -252,6 +252,10 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             clade_outcome: &clade_outcome,
             fitness_outcome: &fitness_outcome,
             surface_cys_eval: &surface_cys_eval,
+            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+            severed_pfam_domain_label: None,
+            membrane_zero_tm_policy:
+                crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
             primary_3d_atom_len: 0,
         })
@@ -296,6 +300,13 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         cofactors: chain.cofactors.clone(),
         buffer_audit: chain.buffer_audit.unwrap_or_default(),
         covalent_charge_input: None,
+        membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+        mature_non_metal_non_lipobox_cys_count: chain.cys_count,
+        interchain_disulfide_cys_count: chain
+            .surface_audit
+            .as_ref()
+            .map_or(0, |s| s.interchain_disulfide_cysteines_count),
+        pending_unmodeled_odd_cys_secreted: None,
     }
 }
 
@@ -605,6 +616,8 @@ pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAu
         operon_pair_count: 0,
         compartment_conflict: false,
         compartment_summary: String::new(),
+        complex_buffer_audit: None,
+        covalent_complex_components: Vec::new(),
         cofactors: Vec::new(),
         shared_pdb_assemblies: Vec::new(),
         conflicts: Vec::new(),
@@ -1224,6 +1237,10 @@ impl<'a> TestDiagFixtureSpec<'a> {
             clade_outcome: &clade,
             fitness_outcome: &fitness,
             surface_cys_eval: &surface_cys,
+            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+            severed_pfam_domain_label: None,
+            membrane_zero_tm_policy:
+                crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
             primary_3d_atom_len: 0,
         })
@@ -1366,6 +1383,7 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
             is_composite_windows: false,
             bounds,
             intent,
+            is_parent_anchored: false,
         };
         let modality = crate::structural_model::Domain3dModality::classify(&p3d_arc, false);
         let dom = AdmittedDomainTemplate {
@@ -1531,6 +1549,7 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
             pdom_znf_spans: &[],
             pdom_cofactors: &[],
             has_cytochrome_c_pdom: false,
+            ig_class: crate::chain_eval::IgBiologyClass::None,
             domains: &[],
         }
     }

@@ -3,7 +3,7 @@
 //!
 //! All lookup tables reside in `.rodata` with zero heap allocation (`INV-DNA-CODON-OPT-1`).
 
-use crate::biophysics::EffectiveExpressionHost;
+use crate::biophysics::{EffectiveExpressionHost, ExpressionHost};
 use crate::types::Residue;
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +88,22 @@ impl DnaTranslTable {
         match self {
             Self::Standard1 => "standard1",
             Self::Bacterial11 => "bacterial11",
+        }
+    }
+
+    /// Deterministically selects `Bacterial11` strictly when the caller explicitly requested
+    /// `ExpressionHost::EColi`, and `Standard1` (`ATG`-only) for `Auto`, `Mammalian`, `Insect`,
+    /// and `Yeast` so eukaryotic cDNAs under `host: "auto"` are never silently initiated at
+    /// upstream `GTG`/`TTG` codons (`INV-W8-5`).
+    #[inline]
+    #[must_use]
+    pub const fn from_requested_host(host: ExpressionHost) -> Self {
+        match host {
+            ExpressionHost::EColi => Self::Bacterial11,
+            ExpressionHost::Auto
+            | ExpressionHost::Mammalian
+            | ExpressionHost::Insect
+            | ExpressionHost::Yeast => Self::Standard1,
         }
     }
 

@@ -10,8 +10,47 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
 pub const MAX_REPORTED_HOTSPOTS: usize = 8;
-/// Maximum number of exposed free cysteines or disulfide pairs reported inline (`INV-5.1`).
-pub const MAX_REPORTED_CYS_AUDIT_ENTRIES: usize = 16;
+/// Maximum number of exposed free cysteines or disulfide pairs reported inline (`INV-5.1`, `INV-W8-10`).
+pub const MAX_REPORTED_CYS_AUDIT_ENTRIES: usize = 32;
+
+/// Closed 1-byte list-truncation policy for 3D cysteine/disulfide audit vectors (`INV-W8-3`, `INV-W8-10`).
+///
+/// Defaults to [`Self::WireCapped`] (`<= MAX_REPORTED_CYS_AUDIT_ENTRIES`) so all non-audit 3D wire
+/// surfaces (`pvault_measure_3d_geometry`, cluster inspection, WASM) remain bounded under `INV-5.1`.
+/// `pvault-audit` opts into [`Self::Untruncated`] to populate untruncated per-residue disulfide
+/// partner links before invoking [`truncate_cys_audit_lists`] at wire DTO finalization.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CysAuditListLimit {
+    #[default]
+    WireCapped = 0,
+    Untruncated = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<CysAuditListLimit>() == 1);
+
+impl CysAuditListLimit {
+    #[inline]
+    #[must_use]
+    pub const fn max_entries(self) -> usize {
+        match self {
+            Self::WireCapped => MAX_REPORTED_CYS_AUDIT_ENTRIES,
+            Self::Untruncated => usize::MAX,
+        }
+    }
+}
+
+/// Shared single-authority wire truncation helper capping `disulfide_pairs` and
+/// `exposed_free_cysteines` to [`MAX_REPORTED_CYS_AUDIT_ENTRIES`] (`32`) while preserving exact
+/// `*_total_count` totals (`INV-W8-10`).
+#[inline]
+pub fn truncate_cys_audit_lists<S>(
+    disulfide_pairs: &mut Vec<DisulfideCysPairDto<S>>,
+    exposed_free_cysteines: &mut Vec<ExposedFreeCysDto<S>>,
+) {
+    disulfide_pairs.truncate(MAX_REPORTED_CYS_AUDIT_ENTRIES);
+    exposed_free_cysteines.truncate(MAX_REPORTED_CYS_AUDIT_ENTRIES);
+}
 /// Clade Shannon entropy threshold (in bits) separating conserved (`<= 1.2`) from variable (`> 1.2`) columns.
 pub const HOTSPOT_ENTROPY_THRESHOLD_BITS: f32 = 1.20;
 /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold separating
@@ -350,6 +389,10 @@ pub struct HseSapInput<'a> {
     /// Minimum predicted-structure `pLDDT` required for cysteine 3D auditing (`50` on globular
     /// folds, `70` on `NonGlobularExtended` AFDB models matching `unmodeled_3d_spans`; `INV-W7-2`).
     pub min_predicted_plddt: u8,
+    /// Reporting list cap policy (`WireCapped` default for bounded non-audit wire DTOs;
+    /// `Untruncated` opt-in for `pvault-audit` partner tracking prior to final DTO truncation;
+    /// `INV-W8-3`, `INV-W8-10`).
+    pub cys_list_limit: CysAuditListLimit,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -375,6 +418,7 @@ impl<'a> HseSapInput<'a> {
             disulfide_register_untrusted_mask: None,
             apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
             min_predicted_plddt: 50,
+            cys_list_limit: CysAuditListLimit::WireCapped,
         }
     }
 

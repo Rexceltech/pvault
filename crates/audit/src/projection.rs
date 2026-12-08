@@ -739,13 +739,11 @@ impl<F> AtomConstructProjection<F> {
                 .collect();
             let ss_total = reconcile_projected_total_count(
                 raw_ss_len,
-                pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES,
                 disulfide_pairs.len(),
                 s.disulfide_pairs_total_count,
             );
             let cys_total = reconcile_projected_total_count(
                 raw_cys_len,
-                pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES,
                 exposed_free_cysteines.len(),
                 s.exposed_free_cysteines_total_count,
             );
@@ -837,14 +835,9 @@ impl<F> AtomConstructProjection<F> {
     }
 }
 
-fn reconcile_projected_total_count(
-    raw_len: usize,
-    cap: usize,
-    projected_len: usize,
-    orig_total: u16,
-) -> u16 {
+fn reconcile_projected_total_count(raw_len: usize, projected_len: usize, orig_total: u16) -> u16 {
     let proj_u16 = u16::try_from(projected_len).unwrap_or(u16::MAX);
-    if raw_len < cap {
+    if raw_len >= usize::from(orig_total) {
         proj_u16
     } else {
         orig_total.max(proj_u16)

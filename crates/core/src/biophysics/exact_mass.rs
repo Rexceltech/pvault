@@ -40,6 +40,15 @@ pub const ATOMIC_AVG_O_DA: f64 = 15.999_4;
 pub const ATOMIC_AVG_S_DA: f64 = 32.06;
 pub const ATOMIC_AVG_SE_DA: f64 = 78.971;
 
+/// Exact monoisotopic H2 mass delta (`2 * ATOMIC_MONO_H_DA = 2.01565006446 Da`) lost per oxidized
+/// intra-chain disulfide bond (`2 Cys-SH -> Cys-S-S-Cys + 2H`) and restored upon bond breakage
+/// (`INV-W8-3`).
+pub const DISULFIDE_BOND_H2_MONO_DA: f64 = 2.0 * ATOMIC_MONO_H_DA;
+
+/// Exact IUPAC/`ExPASy` average H2 mass delta (`2 * ATOMIC_AVG_H_DA = 2.01588 Da`) lost per
+/// oxidized intra-chain disulfide bond (`INV-W8-3`).
+pub const DISULFIDE_BOND_H2_AVERAGE_DA: f64 = 2.0 * ATOMIC_AVG_H_DA;
+
 /// Dehydrated residue elemental counts `[C, H, N, O, S]` for the 20 canonical amino acids (`A..=Y`).
 const CANONICAL_RESIDUE_ATOMS: [[u32; 5]; 20] = [
     [3, 5, 1, 1, 0],   // A (Ala): C3H5NO

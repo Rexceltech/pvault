@@ -844,6 +844,7 @@ fn run_apo_znf_eval_fixture(
             pdom: PdomCompletenessContext::default(),
             resolved_3d_mask: pvault_core::types::FrameMask::from_vec(vec![true; residues.len()]),
             single_track_fold_authority: None,
+            is_parent_anchored: false,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
@@ -1048,14 +1049,12 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
         evaluate_cleavage_and_mature_profile_with_options,
     };
     use pvault_core::types::PolypeptideSlice;
-
     let fc = "APELLGGPSVFLFPPKPKDTLMISRTPEVTCVVVDVSHEDPEVKFNWYVDGVEVHNAKTKPREEQYNSTYRVVSVLTVLHQDWLNGKEYKCKVSNKALPAPIEKTISKAKGQPR";
     let full_str = format!(
         "GSGSGSGSGSGSGSGSGSGSASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTEPKSCDKTHTCPPCP{fc}"
     );
-    let full_res = parse_res(&full_str);
+    let (full_res, fc_res) = (parse_res(&full_str), parse_res(fc));
     let len = full_res.len();
-    let fc_res = parse_res(fc);
     let fc_p3d = make_precomputed_with_quality(
         30,
         "5JII_B",
@@ -1126,6 +1125,7 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: pvault_core::types::FrameMask::from_vec(vec![true; len]),
             single_track_fold_authority: None,
+            is_parent_anchored: false,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,

@@ -962,6 +962,7 @@ struct TranslatedDnaAnomalyMeta {
     internal_stop_positions1: Vec<u16>,
     premature_stop_truncation: Option<pvault_core::dna::PrematureStopTruncation>,
     reverse_strand_note: Option<pvault_core::dna::ReverseStrandOrfNote>,
+    alt_start_codon: Option<[u8; 3]>,
     cds_start_bp1: u32,
     cds_end_bp1: u32,
     frame: pvault_core::dna::DnaReadingFrame,
@@ -982,10 +983,22 @@ fn decompose_translated_dna_orf(
     Vec<Residue>,
     RawToExpressedCoordMap,
 ) {
+    let alt_start_codon = if tr.metadata.alt_start_used {
+        let codon = tr
+            .metadata
+            .original_cds_dna
+            .as_deref()
+            .and_then(|dna| dna.as_bytes().get(0..3))
+            .map_or(*b"???", |s| [s[0], s[1], s[2]]);
+        Some(codon)
+    } else {
+        None
+    };
     let meta = TranslatedDnaAnomalyMeta {
         internal_stop_positions1: tr.internal_stop_positions1,
         premature_stop_truncation: tr.premature_stop_truncation,
         reverse_strand_note: tr.reverse_strand_note,
+        alt_start_codon,
         cds_start_bp1: tr.metadata.cds_bp_span.start_bp1,
         cds_end_bp1: tr.metadata.cds_bp_span.end_bp1,
         frame: tr.metadata.frame,
@@ -1239,6 +1252,47 @@ fn collect_translated_dna_anomaly_stats(
     stats
 }
 
+fn append_translated_dna_start_and_strand_findings(
+    chain_id_1based: u32,
+    hdr: &str,
+    residues_len: usize,
+    meta: &TranslatedDnaAnomalyMeta,
+    findings: &mut Vec<InputValidationFinding>,
+) {
+    if let Some(start_codon) = meta.alt_start_codon {
+        findings.push(InputValidationFinding::DnaAltStartCodonUsed {
+            chain_id: chain_id_1based,
+            header: hdr.to_owned(),
+            residues_len,
+            start_codon,
+            transl_table: meta.transl_table,
+            cds_start_bp1: meta.cds_start_bp1,
+            frame: meta.frame,
+        });
+    }
+    if let Some(note) = meta.reverse_strand_note {
+        findings.push(InputValidationFinding::DnaReverseStrandOrfSelected {
+            chain_id: chain_id_1based,
+            header: hdr.to_owned(),
+            residues_len,
+            frame: note.selected_frame,
+            cds_start_bp1: meta.cds_start_bp1,
+            cds_end_bp1: meta.cds_end_bp1,
+        });
+        if let Some(evidence) = note.missing_forward_atg_cause {
+            findings.push(InputValidationFinding::DnaNoForwardStartCodon {
+                chain_id: chain_id_1based,
+                header: hdr.to_owned(),
+                residues_len,
+                selected_frame: note.selected_frame,
+                selected_aa_len: note.selected_aa_len,
+                evidence,
+                transl_table: meta.transl_table,
+            });
+        }
+    }
+}
+
 fn append_translated_dna_anomaly_findings(
     chain_id_1based: u32,
     hdr: &str,
@@ -1278,27 +1332,13 @@ fn append_translated_dna_anomaly_findings(
             positions_label: stats.internal_stop_positions_label(),
         });
     }
-    if let Some(note) = meta.reverse_strand_note {
-        findings.push(InputValidationFinding::DnaReverseStrandOrfSelected {
-            chain_id: chain_id_1based,
-            header: hdr.to_owned(),
-            residues_len,
-            frame: note.selected_frame,
-            cds_start_bp1: meta.cds_start_bp1,
-            cds_end_bp1: meta.cds_end_bp1,
-        });
-        if let Some(evidence) = note.missing_forward_atg_cause {
-            findings.push(InputValidationFinding::DnaNoForwardStartCodon {
-                chain_id: chain_id_1based,
-                header: hdr.to_owned(),
-                residues_len,
-                selected_frame: note.selected_frame,
-                selected_aa_len: note.selected_aa_len,
-                evidence,
-                transl_table: meta.transl_table,
-            });
-        }
-    }
+    append_translated_dna_start_and_strand_findings(
+        chain_id_1based,
+        hdr,
+        residues_len,
+        meta,
+        findings,
+    );
     if is_excessively_ambiguous(
         residues_len,
         stats.ambiguous_count,
@@ -1679,27 +1719,23 @@ fn append_parsed_chain_sequence_anomalies(
     chain_id_1based: u32,
     hdr: &str,
     residues: &[Residue],
-    coord_map: &RawToExpressedCoordMap,
+    _coord_map: &RawToExpressedCoordMap,
     stats: &ParsedChainAnomalyStats,
     findings: &mut Vec<InputValidationFinding>,
 ) {
     let residues_len = residues.len();
     if stats.internal_stop_count > 0 {
-        let mut spans: Vec<ConstructSpan1> = stats
-            .internal_stop_raw_positions
-            .iter()
-            .filter_map(|&raw| coord_map.raw_to_expressed_anchor(raw))
-            .filter_map(|pos| ConstructSpan1::try_new(pos, pos))
-            .collect();
-        spans.sort_unstable();
-        spans.dedup();
+        // Protein inputs with internal `*` are truncated strictly before the first stop codon,
+        // so every stop codon position lies past `chain.seq_len`. Emit empty `spans` rather than
+        // mis-anchoring to the last expressed residue while preserving exact raw coordinates in
+        // prose (`INV-W8-10`).
         findings.push(InputValidationFinding::InternalStopCodons {
             origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
             truncated_pre_stop_len: Some(residues_len),
-            spans,
+            spans: Vec::new(),
             positions_label: stats.internal_stop_positions_label(),
         });
         if residues_len == 0 {
@@ -2201,9 +2237,19 @@ pub(super) fn finalize_normalized_report(
     for chain in &mut report.chains {
         project_chain_for_detail(chain, detail, effective_include_curves);
     }
-    if detail == AuditDetailLevel::Summary
-        && let Some(ref mut dna_report) = report.dna
-    {
-        crate::dna::compact_dna_report_for_summary(dna_report);
+    if !effective_include_curves {
+        if let Some(ref mut buf) = report.complex_buffer_audit {
+            buf.strip_titration_curves();
+        }
+        for comp in &mut report.covalent_complex_components {
+            comp.buffer_audit.strip_titration_curves();
+        }
+    }
+    if detail == AuditDetailLevel::Summary {
+        report.complex_buffer_audit = None;
+        report.covalent_complex_components.clear();
+        if let Some(ref mut dna_report) = report.dna {
+            crate::dna::compact_dna_report_for_summary(dna_report);
+        }
     }
 }

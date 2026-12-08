@@ -142,6 +142,7 @@ fn mk_trunc(mapped: u16, canon: u16, p10: u16, p50: u16, fam: &str) -> PdomDomai
         canon_len_aa: canon,
         family_p10_aa: p10,
         family_p50_aa: p50,
+        near_exact: false,
         family_label: Some(fam.to_owned()),
     }
 }
@@ -522,6 +523,7 @@ fn pdom_batch_ranker_merge_two_and_case_b_c_truncation_parity() {
         canon_len_aa: p50,
         family_p10_aa: p10,
         family_p50_aa: p50,
+        near_exact: false,
         family_label: Some("PF00069".to_owned()),
     };
     let cand_a = PdomProjectionResult {

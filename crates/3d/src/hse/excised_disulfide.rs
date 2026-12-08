@@ -1,9 +1,10 @@
-//! Excised Native 3D Disulfide Partner Detection (`pvault_3d::hse::excised_disulfide`).
+//! Broken Native 3D Disulfide Partner Detection (`pvault_3d::hse::excised_disulfide`).
 //!
 //! Identifies modeled unpaired construct cysteines whose covalent native 3D disulfide partner in
-//! an intact experimental template was excised by construct truncation/deletion, reusing the exact
-//! canonical Petersen et al. (1999) geometry check (`evaluate_disulfide_pair_candidate`) and
-//! 1-to-1 graph matching (`solve_optimal_disulfide_matching`).
+//! an intact experimental template was either excised by construct truncation/deletion
+//! (`ExcisedByTruncation`) or substituted to a non-cysteine residue (`MutatedToNonCys`), reusing
+//! the exact canonical Petersen et al. (1999) geometry check (`evaluate_disulfide_pair_candidate`)
+//! and 1-to-1 graph matching (`solve_optimal_disulfide_matching`, `INV-W8-1`).
 
 use super::cys_matching_and_sasa::{
     DisulfideCandidateEdge, disulfide_candidate_cost_milli_a, evaluate_disulfide_pair_candidate,
@@ -14,6 +15,35 @@ use crate::math::is_finite_xyz;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use crate::sidechain::{frame_has_authentic_sidechain_chis, try_reconstruct_cys_sg_from_frame};
 use pvault_core::types::{PolymerGapRun, Residue};
+
+/// Closed 1-byte cause classifying why a native 3D disulfide partner is missing from the construct
+/// (`INV-W8-1`; `size_of::<BrokenDisulfideCause>() == 1`, `size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BrokenDisulfideCause {
+    /// Native partner template atom is absent/unmapped in the full construct (truncation/deletion).
+    ExcisedByTruncation = 1,
+    /// Native partner template atom is mapped in the construct to a non-cysteine substitution.
+    MutatedToNonCys = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<BrokenDisulfideCause>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BrokenDisulfideCause>>() == 1);
+
+/// Typed record of a modeled unpaired construct cysteine whose covalent native 3D disulfide
+/// partner in the intact template was broken (`INV-W8-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BrokenNativeDisulfidePartner {
+    /// 0-based template atom index of the retained unpaired construct cysteine.
+    pub retained_cys_atom_idx: usize,
+    /// 0-based template atom index of the broken native disulfide partner cysteine.
+    pub partner_atom_idx: usize,
+    /// Closed cause (`ExcisedByTruncation` vs. `MutatedToNonCys`).
+    pub cause: BrokenDisulfideCause,
+    /// Substituted construct residue when `cause == BrokenDisulfideCause::MutatedToNonCys`
+    /// (guaranteed `Some(r)` with `r != Residue::C`); `None` for `ExcisedByTruncation`.
+    pub mutant_residue: Option<Residue>,
+}
 
 /// Input parameters for [`find_excised_native_disulfide_partners`].
 pub struct ExcisedDisulfidePartnerInput<'a> {
@@ -32,6 +62,11 @@ pub struct ExcisedDisulfidePartnerInput<'a> {
     /// Per-template-atom boolean mask (`len >= atoms.len()`) where `true` indicates the native
     /// template atom is absent/unmapped from the full construct (excised by truncation/deletion).
     pub unmapped_atom_mask: &'a [bool],
+    /// Optional per-template-atom mapped construct residue slice (`len >= atoms.len()`), populated
+    /// strictly when the template alignment is high-identity (`>= 80%`) or explicitly
+    /// parent-anchored so natural ortholog substitutions on unanchored queries never false-fire
+    /// (`INV-W8-1`).
+    pub construct_residue_at_atom: Option<&'a [Option<Residue>]>,
 }
 
 fn collect_native_disulfide_candidates(
@@ -77,8 +112,24 @@ fn collect_native_disulfide_candidates(
     candidates
 }
 
+#[inline]
+fn classify_broken_partner_atom(
+    input: &ExcisedDisulfidePartnerInput<'_>,
+    partner_idx: usize,
+) -> Option<(BrokenDisulfideCause, Option<Residue>)> {
+    if input.unmapped_atom_mask[partner_idx] {
+        return Some((BrokenDisulfideCause::ExcisedByTruncation, None));
+    }
+    let mutant = input
+        .construct_residue_at_atom
+        .and_then(|map| map.get(partner_idx).copied().flatten())
+        .filter(|&r| r != Residue::C)?;
+    Some((BrokenDisulfideCause::MutatedToNonCys, Some(mutant)))
+}
+
 /// Identifies modeled unpaired construct cysteines whose covalent native 3D disulfide partner in
-/// the intact template was excised from the construct (`unmapped_atom_mask[partner] == true`).
+/// the intact template was either excised (`unmapped_atom_mask[partner] == true`) or substituted
+/// to a non-cysteine residue (`construct_residue_at_atom[partner] == Some(r != C)`).
 ///
 /// Runs the exact canonical Petersen et al. (1999) geometry check
 /// ([`evaluate_disulfide_pair_candidate`]) and 1-to-1 graph matching
@@ -86,11 +137,11 @@ fn collect_native_disulfide_candidates(
 /// template cysteine already covalently paired to a closer third native cysteine can never falsely
 /// match a construct cysteine.
 ///
-/// Returns sorted, deduplicated `(mapped_unpaired_atom_idx, excised_partner_atom_idx)` pairs.
+/// Returns sorted, deduplicated [`BrokenNativeDisulfidePartner`] entries (`INV-W8-1`).
 #[must_use]
 pub fn find_excised_native_disulfide_partners(
     input: &ExcisedDisulfidePartnerInput<'_>,
-) -> Vec<(usize, usize)> {
+) -> Vec<BrokenNativeDisulfidePartner> {
     let n = input.atoms.len();
     if n < 2
         || input.mapped_unpaired_cys_atoms.is_empty()
@@ -99,12 +150,12 @@ pub fn find_excised_native_disulfide_partners(
     {
         return Vec::new();
     }
-    let has_unmapped_native_cys = (0..n).any(|idx| {
+    let has_broken_native_cys = (0..n).any(|idx| {
         input.native_residues[idx] == Residue::C
-            && input.unmapped_atom_mask[idx]
             && is_finite_xyz(input.atoms[idx].ca)
+            && classify_broken_partner_atom(input, idx).is_some()
     });
-    if !has_unmapped_native_cys {
+    if !has_broken_native_cys {
         return Vec::new();
     }
     let valid_chi = input
@@ -147,9 +198,14 @@ pub fn find_excised_native_disulfide_partners(
         if a < n
             && input.native_residues[a] == Residue::C
             && let Some(b) = paired[a]
-            && input.unmapped_atom_mask[b]
+            && let Some((cause, mutant_residue)) = classify_broken_partner_atom(input, b)
         {
-            out.push((a, b));
+            out.push(BrokenNativeDisulfidePartner {
+                retained_cys_atom_idx: a,
+                partner_atom_idx: b,
+                cause,
+                mutant_residue,
+            });
         }
     }
     out.sort_unstable();

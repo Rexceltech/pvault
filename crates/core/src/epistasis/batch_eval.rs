@@ -28,6 +28,7 @@ use super::site_context::{
     events_break_3d_disulfide_aligned, events_hit_site_flag_aligned,
     format_bounded_site_context_aligned,
 };
+use super::types::DisulfideRedoxState;
 use super::types::{
     BatchDeletionPolicy, BatchEvalOptions, BatchPairwiseEpistasisMode, BatchParentPolicy,
     BatchRankingMode, ConstructBatchRankEntry, DISULFIDE_BREAK_MAX_COMPOSITE_BITS,
@@ -322,6 +323,7 @@ pub struct PreparedBatchEvaluator<'a> {
     invalid_entry_indices: &'a [usize],
     potts_model: Option<&'a PottsDirectCouplingModel>,
     explicit_edits: Option<&'a [ExplicitParentEditAlignment]>,
+    disulfide_redox: DisulfideRedoxState,
     initiator_col: usize,
     ref_initiator_aa: Option<Residue>,
 }
@@ -506,6 +508,7 @@ impl PreparedBatchEvaluator<'_> {
             hoisted_mpnn_coeffs: self.hoisted_mpnn_coeffs.as_deref(),
             site_track: rank_surfaces.site_track,
             expressed_parent_mono_da,
+            disulfide_redox: self.disulfide_redox,
             anchor_mask: anchor_mask_ctx,
             potts_model: (ranking_mode == BatchRankingMode::ParentAnchored)
                 .then_some(self.potts_model)
@@ -1093,6 +1096,7 @@ impl HoistedClusterEpistasisTable {
             invalid_entry_indices: opts.invalid_entry_indices,
             potts_model,
             explicit_edits: opts.explicit_edits,
+            disulfide_redox: opts.disulfide_redox,
             initiator_col,
             ref_initiator_aa,
         }
@@ -2488,6 +2492,7 @@ struct BatchRankBuildCtx<'a> {
     hoisted_mpnn_coeffs: Option<&'a [SiteFusionBaseline]>,
     site_track: Option<&'a PerResidue3dSiteTrack>,
     expressed_parent_mono_da: Option<f64>,
+    disulfide_redox: DisulfideRedoxState,
     anchor_mask: BatchAnchorMaskCtx<'a>,
     potts_model: Option<&'a PottsDirectCouplingModel>,
     explicit_edits: Option<&'a [ExplicitParentEditAlignment]>,
@@ -2502,13 +2507,36 @@ pub(super) fn monoisotopic_mass_da_for_residues(residues: &[Residue]) -> Option<
 
 #[inline]
 #[must_use]
-pub(super) fn compute_delta_mass_da_from_mono(
+pub(super) fn compute_delta_mass_da_from_mono_with_redox(
     cand_mono_da: Option<f64>,
     expressed_parent_mono_da: Option<f64>,
+    broken_intrachain_disulfides: u16,
+    redox: DisulfideRedoxState,
 ) -> Option<f64> {
+    let h2_restore_da = if redox.is_oxidized() && broken_intrachain_disulfides > 0 {
+        f64::from(broken_intrachain_disulfides) * crate::biophysics::DISULFIDE_BOND_H2_MONO_DA
+    } else {
+        0.0
+    };
     cand_mono_da
         .zip(expressed_parent_mono_da)
-        .map(|(cm, pm)| crate::biophysics::round_mass_da_4dp(cm - pm))
+        .map(|(cm, pm)| crate::biophysics::round_mass_da_4dp((cm - pm) + h2_restore_da))
+}
+
+#[inline]
+#[must_use]
+pub(super) fn compute_cand_delta_mass_da_with_redox(
+    cand_raw: &[Residue],
+    expressed_parent_mono_da: Option<f64>,
+    broken_intrachain_disulfides: u16,
+    redox: DisulfideRedoxState,
+) -> Option<f64> {
+    compute_delta_mass_da_from_mono_with_redox(
+        monoisotopic_mass_da_for_residues(cand_raw),
+        expressed_parent_mono_da,
+        broken_intrachain_disulfides,
+        redox,
+    )
 }
 
 #[inline]
@@ -2517,11 +2545,12 @@ pub(super) fn compute_cand_delta_mass_da(
     cand_raw: &[Residue],
     expressed_parent_mono_da: Option<f64>,
 ) -> Option<f64> {
-    let parent_mono = expressed_parent_mono_da?;
-    let cand_mono = monoisotopic_mass_da_for_residues(cand_raw)?;
-    Some(crate::biophysics::round_mass_da_4dp(
-        cand_mono - parent_mono,
-    ))
+    compute_cand_delta_mass_da_with_redox(
+        cand_raw,
+        expressed_parent_mono_da,
+        0,
+        DisulfideRedoxState::Reduced,
+    )
 }
 
 /// Parent raw/cargo coordinate frame bounds for bounded `RM-171` site-context formatting and
@@ -2929,18 +2958,32 @@ fn build_parent_anchored_entry(
     let eff_anchor = masked.map(|m| m.anchor);
     let retained_parent_indel_bits = masked.map_or(0.0, |m| m.retained_indel_bits);
     let diff = diff_parent_anchored_cand(table, &cand, frame, retained_parent_indel_bits, ctx);
-    let site_annotation = resolve_batch_site_annotation(
-        ctx.site_track,
-        &diff.events,
-        diff.mutated_sites,
-        SiteTrackFrameSpan {
-            raw_parent_len: frame.raw.len(),
-            cargo_offset0: frame.strip_offset0,
-            cargo_len: frame.stripped.len(),
-        },
+    let site_span = SiteTrackFrameSpan {
+        raw_parent_len: frame.raw.len(),
+        cargo_offset0: frame.strip_offset0,
+        cargo_len: frame.stripped.len(),
+    };
+    let site_annotation =
+        resolve_batch_site_annotation(ctx.site_track, &diff.events, diff.mutated_sites, site_span);
+    let broken_intrachain_ss = if ctx.disulfide_redox.is_oxidized() && diff.mutated_sites > 0 {
+        ctx.site_track.map_or(0, |t| {
+            super::site_context::count_distinct_broken_intrachain_disulfides_aligned(
+                t,
+                &diff.events,
+                site_span.raw_parent_len,
+                site_span.cargo_offset0,
+                site_span.cargo_len,
+            )
+        })
+    } else {
+        0
+    };
+    let delta_mass_da = compute_cand_delta_mass_da_with_redox(
+        &cand.raw_residues,
+        ctx.expressed_parent_mono_da,
+        broken_intrachain_ss,
+        ctx.disulfide_redox,
     );
-    let delta_mass_da =
-        compute_cand_delta_mass_da(&cand.raw_residues, ctx.expressed_parent_mono_da);
     if diff.mutated_sites > 0 && diff.s_msa_count == 0 && diff.s_3d_count == 0 {
         return unscored_parent_anchored_entry(
             cand,
@@ -3310,7 +3353,12 @@ mod batch_eval_tests {
         let mut_mono = monoisotopic_mass_da_for_residues(&mut_seq);
         assert_eq!(
             compute_cand_delta_mass_da(&mut_seq, wt_mono),
-            compute_delta_mass_da_from_mono(mut_mono, wt_mono)
+            compute_delta_mass_da_from_mono_with_redox(
+                mut_mono,
+                wt_mono,
+                0,
+                DisulfideRedoxState::Reduced,
+            )
         );
 
         let mut entries = vec![
@@ -3648,6 +3696,175 @@ mod batch_eval_tests {
         assert!(
             wire_unscored.get("rank").is_none(),
             "rank: None must be omitted on wire"
+        );
+    }
+
+    #[test]
+    fn wave8_a11_disulfide_h2_mass_ssot_slice_rebasing_and_bond_dedup() {
+        use crate::biophysics::exact_mass::{
+            DISULFIDE_BOND_H2_AVERAGE_DA, DISULFIDE_BOND_H2_MONO_DA,
+        };
+        use crate::epistasis::site_context::{
+            ConstructMutationEvent, count_distinct_broken_intrachain_disulfides_aligned,
+        };
+        use crate::types::ConstructPos1;
+
+        assert!((DISULFIDE_BOND_H2_MONO_DA - 2.015_650_064_46).abs() < 1e-6);
+        assert!((DISULFIDE_BOND_H2_AVERAGE_DA - 2.015_88).abs() < 1e-5);
+        assert_eq!(core::mem::size_of::<DisulfideRedoxState>(), 1);
+        assert_eq!(core::mem::size_of::<Option<DisulfideRedoxState>>(), 1);
+
+        // Build a 100-aa sequence with:
+        // - Bond 1: Cys10 <-> Cys30 (intra-chain)
+        // - Bond 2: Cys15 <-> Cys40 (intra-chain)
+        // - Inter-chain half-cystine: Cys50 (DISULFIDE flag, partner = None)
+        // - Cross-boundary bond: Cys3 <-> Cys60 (will cross slice_range(5, 95))
+        let mut wt = vec![Residue::A; 100];
+        for &p1 in &[3usize, 10, 15, 30, 40, 50, 60] {
+            wt[p1 - 1] = Residue::C;
+        }
+        let mut track = PerResidue3dSiteTrack::empty(100);
+        let set_bond = |t: &mut PerResidue3dSiteTrack, a: u16, b: u16| {
+            t.entries[usize::from(a - 1)]
+                .flags
+                .set(Site1dFlags::DISULFIDE);
+            t.entries[usize::from(a - 1)].disulfide_partner_pos1 = ConstructPos1::new(b);
+            t.entries[usize::from(b - 1)]
+                .flags
+                .set(Site1dFlags::DISULFIDE);
+            t.entries[usize::from(b - 1)].disulfide_partner_pos1 = ConstructPos1::new(a);
+        };
+        set_bond(&mut track, 10, 30);
+        set_bond(&mut track, 15, 40);
+        set_bond(&mut track, 3, 60);
+        track.entries[49].flags.set(Site1dFlags::DISULFIDE); // inter-chain: partner = None
+
+        let sub = |p: u16| ConstructMutationEvent::Sub {
+            pos1: ConstructPos1::new(p).expect("nonzero pos1"),
+        };
+        let count = |evs: &[ConstructMutationEvent]| {
+            count_distinct_broken_intrachain_disulfides_aligned(&track, evs, 100, 0, 100)
+        };
+        let wt_mono = monoisotopic_mass_da_for_residues(&wt);
+        // Single C10A: -31.9721 Da reduced, -29.9564 Da oxidized (+1 * H2_MONO).
+        let mut c10a = wt.clone();
+        c10a[9] = Residue::A;
+        let k_c10a = count(&[sub(10)]);
+        assert_eq!(k_c10a, 1);
+        assert_eq!(
+            compute_cand_delta_mass_da_with_redox(
+                &c10a,
+                wt_mono,
+                k_c10a,
+                DisulfideRedoxState::Reduced
+            ),
+            Some(-31.9721)
+        );
+        assert_eq!(
+            compute_cand_delta_mass_da_with_redox(
+                &c10a,
+                wt_mono,
+                k_c10a,
+                DisulfideRedoxState::Oxidized
+            ),
+            Some(-29.9564)
+        );
+        // Same-bond double knockout C10A+C30A -> k == 1 (+1 * H2, NOT +2).
+        assert_eq!(count(&[sub(10), sub(30)]), 1);
+        // Cross-bond double knockout C10A+C15A -> k == 2 (+2 * H2).
+        assert_eq!(count(&[sub(10), sub(15)]), 2);
+        // Multi-bond DelSpan(9..=16) covers BOTH Cys10 and Cys15 -> k == 2!
+        assert_eq!(
+            count(&[ConstructMutationEvent::DelSpan {
+                start1: 9,
+                end1: 16
+            }]),
+            2
+        );
+        // DelSpan(9..=11) + Sub(C30A) hit the SAME bond (10, 30) -> k == 1!
+        assert_eq!(
+            count(&[
+                ConstructMutationEvent::DelSpan {
+                    start1: 9,
+                    end1: 11
+                },
+                sub(30),
+            ]),
+            1
+        );
+        // Inter-chain Cys50 (disulfide_partner_pos1 == None) -> k == 0 (0 Da H2 delta).
+        assert_eq!(count(&[sub(50)]), 0);
+    }
+
+    #[test]
+    fn wave8_a11_site_track_slice_rebasing_and_over_32_bonds() {
+        use crate::epistasis::site_context::{
+            ConstructMutationEvent, count_distinct_broken_intrachain_disulfides_aligned,
+        };
+        use crate::types::ConstructPos1;
+
+        let mut track = PerResidue3dSiteTrack::empty(100);
+        let set_bond = |t: &mut PerResidue3dSiteTrack, a: u16, b: u16| {
+            t.entries[usize::from(a - 1)]
+                .flags
+                .set(Site1dFlags::DISULFIDE);
+            t.entries[usize::from(a - 1)].disulfide_partner_pos1 = ConstructPos1::new(b);
+            t.entries[usize::from(b - 1)]
+                .flags
+                .set(Site1dFlags::DISULFIDE);
+            t.entries[usize::from(b - 1)].disulfide_partner_pos1 = ConstructPos1::new(a);
+        };
+        set_bond(&mut track, 10, 30);
+        set_bond(&mut track, 3, 60);
+        let sub = |p: u16| ConstructMutationEvent::Sub {
+            pos1: ConstructPos1::new(p).expect("nonzero pos1"),
+        };
+
+        // `slice_range(5, 95)`: rebases (10, 30) -> (5, 25), clears cross-boundary (3, 60) -> None!
+        let sliced = track.slice_range(5, 95);
+        assert_eq!(sliced.entries.len(), 90);
+        assert_eq!(
+            sliced.entries[4].disulfide_partner_pos1,
+            ConstructPos1::new(25)
+        );
+        assert_eq!(
+            sliced.entries[24].disulfide_partner_pos1,
+            ConstructPos1::new(5)
+        );
+        assert_eq!(
+            sliced.entries[54].disulfide_partner_pos1, None,
+            "Cross-boundary Cys60 (partner Cys3 excised by slice) must clear partner to None"
+        );
+        let ev_same_bond = [sub(10), sub(30)];
+        assert_eq!(
+            count_distinct_broken_intrachain_disulfides_aligned(&sliced, &ev_same_bond, 100, 5, 90),
+            1,
+            "Same-bond double knockout on sliced track with offset0=5 must deduplicate to k=1"
+        );
+        let ev_cross_boundary = [sub(60)];
+        assert_eq!(
+            count_distinct_broken_intrachain_disulfides_aligned(
+                &sliced,
+                &ev_cross_boundary,
+                100,
+                5,
+                90,
+            ),
+            0,
+            "Cross-boundary sliced Cys60 must contribute 0 Da H2 delta"
+        );
+
+        // > 32 intra-chain disulfide pairs (36 bonds): bond #36 deduplicates cleanly.
+        let mut rich_track = PerResidue3dSiteTrack::empty(200);
+        for k in 0u16..36 {
+            let a = k * 5 + 1;
+            let b = k * 5 + 4;
+            set_bond(&mut rich_track, a, b);
+        }
+        let ev_36th = [sub(176), sub(179)];
+        assert_eq!(
+            count_distinct_broken_intrachain_disulfides_aligned(&rich_track, &ev_36th, 200, 0, 200),
+            1
         );
     }
 }

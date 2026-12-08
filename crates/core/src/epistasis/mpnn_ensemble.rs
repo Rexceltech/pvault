@@ -8,7 +8,7 @@
 
 use super::batch_eval::{
     BatchSiteAnnotation, ParentAnchoredAxisScores, ScoredBatchEntrySpec, SiteTrackFrameSpan,
-    UnscoredBatchEntrySpec, clean_zero_f32, compute_delta_mass_da_from_mono,
+    UnscoredBatchEntrySpec, clean_zero_f32, compute_delta_mass_da_from_mono_with_redox,
     detect_batch_multi_mutant_mode, fallback_unscored_batch_status, median_f32_slice,
     monoisotopic_mass_da_for_residues, resolve_batch_site_annotation, scored_batch_rank_entry,
     sort_and_rank_batch_entries, subtract_finite_mpnn_nats, unscored_batch_rank_entry,
@@ -32,6 +32,7 @@ use super::site_context::{
     ConstructMutationEvent, PerResidue3dSiteTrack, Site1dFlags, event_hits_site_flag_with_offset,
     site_track_offset0_aligned,
 };
+use super::types::DisulfideRedoxState;
 use super::types::{
     BatchRankingMode, ConstructBatchRankEntry, ConstructFitnessSummary, DmsSingleMutantEntry,
     DmsWindowTarget, EffectClassStructuralGuards, MutationalEffectClass,
@@ -2280,6 +2281,8 @@ pub struct Mpnn3dOnlyOptions<'a> {
     /// Optional explicit parent-edit alignments (`Bug 1.6`, `INV-1`), 1:1 indexed with
     /// `construct_seqs`, bypassing Gotoh DP re-alignment when lengths match the expressed parent.
     pub explicit_edits: Option<&'a [ExplicitParentEditAlignment]>,
+    /// Parent intra-chain disulfide redox state governing `+k * H2` mass restoration (`INV-W8-3`).
+    pub disulfide_redox: DisulfideRedoxState,
 }
 
 /// Evaluates `query_residues` directly against `ref_residues` using pure Dutton (2024)
@@ -3753,6 +3756,50 @@ pub fn evaluate_mpnn_3d_only_batch_with_options(
     )
 }
 
+fn resolve_mpnn_batch_delta_mass_and_sites(
+    c: &RawMpnnBatchCand,
+    is_parent_anchored: bool,
+    status: BatchVariantStatus,
+    parent_frame: MpnnBatchParentFrame<'_>,
+    site_track: Option<&PerResidue3dSiteTrack>,
+    expressed_parent_mono_da: Option<f64>,
+    disulfide_redox: DisulfideRedoxState,
+) -> (Option<f64>, BatchSiteAnnotation) {
+    if !is_parent_anchored || status.is_outlier() {
+        return (None, BatchSiteAnnotation::default());
+    }
+    let raw_parent_len = parent_frame
+        .cassette_spec
+        .map_or(parent_frame.cargo_ref.len(), |s| s.raw.len());
+    let site_span = SiteTrackFrameSpan {
+        raw_parent_len,
+        cargo_offset0: parent_frame.cargo_pos_offset0,
+        cargo_len: parent_frame.cargo_ref.len(),
+    };
+    let broken_intrachain_ss = if disulfide_redox.is_oxidized() && c.mutated_sites > 0 {
+        site_track.map_or(0, |t| {
+            super::site_context::count_distinct_broken_intrachain_disulfides_aligned(
+                t,
+                &c.events,
+                site_span.raw_parent_len,
+                site_span.cargo_offset0,
+                site_span.cargo_len,
+            )
+        })
+    } else {
+        0
+    };
+    let delta_mass_da = compute_delta_mass_da_from_mono_with_redox(
+        c.raw_mono_da,
+        expressed_parent_mono_da,
+        broken_intrachain_ss,
+        disulfide_redox,
+    );
+    let site_annotation =
+        resolve_batch_site_annotation(site_track, &c.events, c.mutated_sites, site_span);
+    (delta_mass_da, site_annotation)
+}
+
 /// Evaluates `1..=128` batch candidate constructs under orphan `Mpnn3dOnly` scoring with optional
 /// physics-grounded 3D indel scoring ([`Mpnn3dOnlyOptions`], `INV-INDEL-3D-PHYSICS-1`).
 fn finalize_mpnn_batch_entry(
@@ -3761,6 +3808,7 @@ fn finalize_mpnn_batch_entry(
     parent_frame: MpnnBatchParentFrame<'_>,
     site_track: Option<&PerResidue3dSiteTrack>,
     expressed_parent_mono_da: Option<f64>,
+    disulfide_redox: DisulfideRedoxState,
 ) -> ConstructBatchRankEntry {
     let is_parent_anchored = anchor.ranking_mode == BatchRankingMode::ParentAnchored;
     let composite_score = (c.status == BatchVariantStatus::Scored)
@@ -3775,26 +3823,15 @@ fn finalize_mpnn_batch_entry(
     } else {
         c.status
     };
-    let delta_mass_da = (is_parent_anchored && !status.is_outlier())
-        .then(|| compute_delta_mass_da_from_mono(c.raw_mono_da, expressed_parent_mono_da))
-        .flatten();
-    let raw_parent_len = parent_frame
-        .cassette_spec
-        .map_or(parent_frame.cargo_ref.len(), |s| s.raw.len());
-    let site_annotation = if is_parent_anchored && !status.is_outlier() {
-        resolve_batch_site_annotation(
-            site_track,
-            &c.events,
-            c.mutated_sites,
-            SiteTrackFrameSpan {
-                raw_parent_len,
-                cargo_offset0: parent_frame.cargo_pos_offset0,
-                cargo_len: parent_frame.cargo_ref.len(),
-            },
-        )
-    } else {
-        BatchSiteAnnotation::default()
-    };
+    let (delta_mass_da, site_annotation) = resolve_mpnn_batch_delta_mass_and_sites(
+        &c,
+        is_parent_anchored,
+        status,
+        parent_frame,
+        site_track,
+        expressed_parent_mono_da,
+        disulfide_redox,
+    );
     if status != BatchVariantStatus::Scored {
         return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
             construct_idx: c.construct_idx,
@@ -3923,6 +3960,7 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
                 parent_frame,
                 opts.site_track,
                 expressed_parent_mono_da,
+                opts.disulfide_redox,
             )
         })
         .collect();

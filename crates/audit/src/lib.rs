@@ -38,10 +38,10 @@ pub use dto::{
     ChainViabilityDto, CleavageMatureProfileDto, CofactorAnnotationDto, CofactorProvenance,
     ComplexViabilityReportDto, ConstructAuditDefaults, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    DiagnosticActionKind, DnaEmitMode, DomainCoverageTier, EpistasisResolutionInput,
-    EvidenceCoverageDto, HomologyCoverageTier, MAX_FINDING_SPANS, PdbSubunitMappingDto,
-    ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto, Structure3dCoverageTier,
-    VaultLabel, opt_structure_source_wire,
+    CovalentComplexBufferComponentDto, DiagnosticActionKind, DnaEmitMode, DomainCoverageTier,
+    EpistasisResolutionInput, EvidenceCoverageDto, HomologyCoverageTier, MAX_FINDING_SPANS,
+    PdbSubunitMappingDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
+    Structure3dCoverageTier, VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -504,8 +504,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     fn parse_chains_for_audit(query: &ConstructAuditQuery<'_>) -> TolerantParsedChains {
-        let transl_table =
-            pvault_core::dna::DnaTranslTable::from_effective_host(query.policy().effective_host);
+        let transl_table = pvault_core::dna::DnaTranslTable::from_requested_host(query.host);
         parse_audit_chains_tolerant_with_dna(query.fasta_or_seq, query.dna_input_mode, transl_table)
     }
 
@@ -1664,6 +1663,11 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
     pub(crate) buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
     pub(crate) covalent_charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
+    pub(crate) membrane_zero_tm_policy: chain_eval::MembraneZeroTmPolicy,
+    pub(crate) mature_non_metal_non_lipobox_cys_count: u16,
+    pub(crate) interchain_disulfide_cys_count: u16,
+    pub(crate) pending_unmodeled_odd_cys_secreted:
+        Option<chain_eval::PendingMultimerOddCysSecreted>,
 }
 
 /// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
@@ -1705,6 +1709,10 @@ impl ChainEvaluatedSummary {
             cofactors: self.cofactors.clone(),
             buffer_audit: self.buffer_audit,
             covalent_charge_input: self.covalent_charge_input,
+            membrane_zero_tm_policy: self.membrane_zero_tm_policy,
+            mature_non_metal_non_lipobox_cys_count: self.mature_non_metal_non_lipobox_cys_count,
+            interchain_disulfide_cys_count: self.interchain_disulfide_cys_count,
+            pending_unmodeled_odd_cys_secreted: None,
         }
     }
 
@@ -1727,6 +1735,10 @@ impl ChainEvaluatedSummary {
             cofactors: Vec::new(),
             buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto::default(),
             covalent_charge_input: None,
+            membrane_zero_tm_policy: chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+            mature_non_metal_non_lipobox_cys_count: 0,
+            interchain_disulfide_cys_count: 0,
+            pending_unmodeled_odd_cys_secreted: None,
         }
     }
 }
@@ -1745,7 +1757,7 @@ struct ComplexEvalInputs<'a> {
 struct ComplexEvalOutcome {
     pairing_eval: multimer::ComplexPairingEvaluation,
     cofactors: Vec<dto::CofactorAnnotationDto>,
-    covalent_chain_buffer_audits: Vec<(usize, pvault_core::biophysics::IsoelectricBufferAuditDto)>,
+    buffer_eval: diagnostics::multimer::ComplexBufferEvalOutcome,
 }
 
 impl<S: VaultStorage> AuditSvc<'_, S> {
@@ -1767,7 +1779,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     },
                 },
                 cofactors: Vec::new(),
-                covalent_chain_buffer_audits: Vec::new(),
+                buffer_eval: diagnostics::multimer::ComplexBufferEvalOutcome::default(),
             };
         }
         let valid_summaries_owned = (!ctx.valid_subset.all_chains_valid).then(|| {
@@ -1788,19 +1800,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             policy,
             raw_sink,
         );
-        let covalent_chain_buffer_audits =
-            diagnostics::multimer::emit_complex_isoelectric_and_buffer_diagnostics(
-                &diagnostics::multimer::ComplexBufferEvalInput {
-                    chain_summaries: ctx.chain_summaries,
-                    valid_indices: &ctx.valid_subset.valid_indices,
-                    stoichiometry: ctx.valid_subset.stoichiometry,
-                    cargo_core_classes: ctx.full_partition,
-                    expressed_identity_classes: ctx.expressed_partition,
-                    covalent_disulfide_edges: ctx.covalent_disulfide_edges,
-                    intent: policy.intent,
-                },
-                raw_sink,
-            );
+        let buffer_eval = diagnostics::multimer::emit_complex_isoelectric_and_buffer_diagnostics(
+            &diagnostics::multimer::ComplexBufferEvalInput {
+                chain_summaries: ctx.chain_summaries,
+                valid_indices: &ctx.valid_subset.valid_indices,
+                stoichiometry: ctx.valid_subset.stoichiometry,
+                cargo_core_classes: ctx.full_partition,
+                expressed_identity_classes: ctx.expressed_partition,
+                covalent_disulfide_edges: ctx.covalent_disulfide_edges,
+                shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
+                intent: policy.intent,
+            },
+            raw_sink,
+        );
         let pairing_ctx = MultimerPairingContext {
             vault_name: ctx.audit.query.vault_name,
             vault_depth: ctx.vault_depth,
@@ -1829,7 +1841,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         ComplexEvalOutcome {
             pairing_eval,
             cofactors,
-            covalent_chain_buffer_audits,
+            buffer_eval,
         }
     }
 
@@ -1900,9 +1912,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 let s0 = p.cargo_offset_in_expressed();
                 let e0 = s0.saturating_add(batch_ref.len());
                 if e0 <= track.entries.len() {
-                    return Some(pvault_core::epistasis::PerResidue3dSiteTrack {
-                        entries: track.entries[s0..e0].to_vec(),
-                    });
+                    return Some(track.slice_range(s0, e0));
                 }
             }
             None
@@ -2079,15 +2089,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut novelty_eval,
             &mut raw_sink,
         );
-        // INV-W7-10: Reconcile canonical non-stub member chains' full `buffer_audit` (including
-        // `charge_curve_ph55_95`, prior to `finalize_normalized_report` detail projection) to the
-        // covalently disulfide-linked component's `IsoelectricBufferAuditDto`, preserving monomer
-        // `cleavage_profile.mature_pi` untouched.
-        for &(rep_idx, comp_audit) in &complex_eval.covalent_chain_buffer_audits {
+        // INV-W8-9: Keep `chains[i].buffer_audit` strictly per-chain (preserving chain `active_pi`,
+        // `net_charge_ph74`, and per-chain `non_titratable_cys_masked`) while clearing
+        // `in_precipitation_zone = false` on canonical members of a safe multi-chain covalent
+        // component so individual chains never contradict their governing `complex_buffer_audit`.
+        for &rep_idx in &complex_eval.buffer_eval.safe_covalent_member_rep_indices {
             if let Some(ch) = chains.get_mut(rep_idx)
                 && ch.identical_to_chain_id.is_none()
+                && let Some(ref mut buf) = ch.buffer_audit
             {
-                ch.buffer_audit = Some(comp_audit);
+                buf.in_precipitation_zone = false;
             }
         }
 
@@ -2106,6 +2117,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 novelty_eval,
                 pairing_eval: complex_eval.pairing_eval,
                 cofactors: complex_eval.cofactors,
+                complex_buffer_audit: complex_eval.buffer_eval.complex_buffer_audit,
+                covalent_complex_components: complex_eval.buffer_eval.covalent_complex_components,
                 chains,
                 raw_sink,
             },
@@ -2754,6 +2767,8 @@ struct NormalizedReportAssembly {
     novelty_eval: multimer::PdbNoveltyEvaluation,
     pairing_eval: multimer::ComplexPairingEvaluation,
     cofactors: Vec<CofactorAnnotationDto>,
+    complex_buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
+    covalent_complex_components: Vec<dto::CovalentComplexBufferComponentDto>,
     chains: Vec<ChainViabilityDto>,
     raw_sink: DiagnosticSink,
 }
@@ -2820,7 +2835,22 @@ fn finalize_diagnostics_and_assemble_report(
     );
     emit_batch_validation_findings(input.batch_findings, &mut parts.raw_sink);
     diagnostics::emit_secreted_signal_peptide_deleted_conflicts(input, &mut parts.raw_sink);
-    diagnostics::emit_host_compatibility_skipped(input.query.host, &mut parts.raw_sink);
+    let has_secretory_processing_context = parts.chains.iter().any(|c| {
+        c.has_signal_peptide
+            || c.cleavage_profile
+                .as_ref()
+                .is_some_and(|cp| cp.canonical_leader.is_some())
+            || c.compartment_hints.iter().any(|h| {
+                let lower = h.to_ascii_lowercase();
+                lower.contains("secreted") || lower.contains("extracellular")
+            })
+    });
+    diagnostics::emit_host_compatibility_skipped(
+        input.query.host,
+        input.query.intent,
+        has_secretory_processing_context,
+        &mut parts.raw_sink,
+    );
     let dna_report = dna::build_construct_dna_report(
         input.query,
         input.prepared,
@@ -2856,6 +2886,8 @@ fn assemble_and_finalize_audit_report(
         operon_pair_count: parts.pairing_eval.operon_pair_count,
         compartment_conflict: parts.pairing_eval.compartment_conflict,
         compartment_summary: parts.pairing_eval.compartment_summary,
+        complex_buffer_audit: parts.complex_buffer_audit,
+        covalent_complex_components: parts.covalent_complex_components,
         cofactors: parts.cofactors,
         shared_pdb_assemblies: multimer::select_subset_diverse_wire_assemblies(
             parts.novelty_eval.shared_pdb_assemblies,

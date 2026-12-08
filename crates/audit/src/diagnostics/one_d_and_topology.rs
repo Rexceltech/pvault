@@ -7,8 +7,8 @@ use super::{
 };
 use crate::chain_eval::biology::CompartmentHintFlags;
 use crate::chain_eval::{
-    ChainBiologyClass, ComplexStoichiometryKind, LowComplexityPresentation, OneDDiagnosticsContext,
-    SequenceComplexityClass, StructuredLiabilityMotif,
+    ChainBiologyClass, ComplexStoichiometryKind, LowComplexityPresentation, MembraneZeroTmPolicy,
+    OneDDiagnosticsContext, SequenceComplexityClass, StructuredLiabilityMotif,
 };
 use crate::dto::{
     AuditConflictDto, AuditObservationDto, AuditPolicyContext, ChainViabilityDto,
@@ -721,62 +721,73 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     term_arch: &TerminalArchitecture<'_>,
     out: &mut DiagnosticSink,
 ) {
-    let chain = slice.chain;
-    let policy = slice.policy;
-    let biology = slice.biology;
-    let bayesian_evidence = &slice.bayesian_evidence;
     append_signal_peptide_diagnostics(
-        chain,
+        slice.chain,
         term_arch,
-        biology.compartment_flags,
-        bayesian_evidence.sp_vs_tm1.as_ref(),
+        slice.biology.compartment_flags,
+        slice.bayesian_evidence.sp_vs_tm1.as_ref(),
         out,
     );
-    append_chain_tm_diagnostics(
-        chain,
-        policy,
-        slice.stoichiometry,
-        biology,
-        slice.tm_spans,
-        bayesian_evidence.strongest_tm_helix.as_ref(),
-        out,
-    );
+    append_chain_tm_diagnostics(slice, out);
 }
 
 /// Shared single-authority constructor for `NO_TM_IN_MEMBRANE_INTENT` conflict, called inline for
-/// monomers and deferred post-Stage-3 in `diagnostics::multimer` for multimers (`INV-AUDIT-ADT-TRUST-7`).
+/// monomers and deferred post-Stage-3 in `diagnostics::multimer` for multimers (`INV-AUDIT-ADT-TRUST-7`,
+/// `INV-W8-10`). Returns `None` strictly for prokaryotic Sec/SPII lipobox lipoproteins.
 #[must_use]
-pub(super) fn build_no_tm_in_membrane_intent_conflict(chain_id: u32) -> AuditConflictDto {
-    AuditConflictDto::for_chain(
-        chain_id,
-        Vec::new(),
-        AuditConflictCode::NoTmInMembraneIntent,
-        "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
-    )
-    .with_typed_action(DiagnosticAction::SwitchIntent(
-        ConstructCompartmentIntent::Cytosolic,
-    ))
+pub(super) fn build_no_tm_in_membrane_intent_conflict(
+    chain_id: u32,
+    zero_tm_policy: MembraneZeroTmPolicy,
+) -> Option<AuditConflictDto> {
+    match zero_tm_policy {
+        MembraneZeroTmPolicy::AbstainProkaryoticLipobox => None,
+        MembraneZeroTmPolicy::ConflictSwitchToSecreted => Some(
+            AuditConflictDto::for_chain(
+                chain_id,
+                Vec::new(),
+                AuditConflictCode::NoTmInMembraneIntent,
+                "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; secretory signal peptide, disulfide, or extracellular/GPI-anchor cues indicate an extracellular or lipid-anchored secreted protein rather than an integral transmembrane protein.".to_owned(),
+            )
+            .with_typed_action(DiagnosticAction::SwitchIntent(
+                ConstructCompartmentIntent::Secreted,
+            )),
+        ),
+        MembraneZeroTmPolicy::ConflictSwitchToCytosolic => Some(
+            AuditConflictDto::for_chain(
+                chain_id,
+                Vec::new(),
+                AuditConflictCode::NoTmInMembraneIntent,
+                "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
+            )
+            .with_typed_action(DiagnosticAction::SwitchIntent(
+                ConstructCompartmentIntent::Cytosolic,
+            )),
+        ),
+    }
 }
 
-fn append_chain_tm_diagnostics(
-    chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
-    stoichiometry: ComplexStoichiometryKind,
-    biology: ChainBiologyClass,
-    tm_spans: &[ConstructSpan1],
-    tm_posterior: Option<&pvault_core::biophysics::TmHelixPosterior>,
-    out: &mut DiagnosticSink,
-) {
-    let intent = policy.intent;
-    let tm_evidence =
-        tm_posterior.map(pvault_core::biophysics::project_tm_helix_diagnostic_evidence);
+fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
+    let chain = slice.chain;
+    let intent = slice.policy.intent;
+    let tm_evidence = slice
+        .bayesian_evidence
+        .strongest_tm_helix
+        .as_ref()
+        .map(pvault_core::biophysics::project_tm_helix_diagnostic_evidence);
     match (intent, chain.tm_helices) {
-        (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, stoichiometry, biology, out),
+        (_, 0) => append_zero_tm_intent_diagnostics(
+            chain,
+            intent,
+            slice.stoichiometry,
+            slice.biology,
+            slice.membrane_zero_tm_policy,
+            out,
+        ),
         (ConstructCompartmentIntent::Cytosolic, tm) => {
             out.emit_conflict(
                 AuditConflictDto::for_chain(
                     chain.chain_id,
-                    tm_spans.to_vec(),
+                    slice.tm_spans.to_vec(),
                     AuditConflictCode::TmInCytosolic,
                     format!(
                         "{tm} α-helical transmembrane helix/helices detected (Hessa ΔG_app <= 0 kcal/mol) under Cytosolic expression intent."
@@ -792,7 +803,7 @@ fn append_chain_tm_diagnostics(
             out.emit_conflict(
                 AuditConflictDto::for_chain(
                     chain.chain_id,
-                    tm_spans.to_vec(),
+                    slice.tm_spans.to_vec(),
                     AuditConflictCode::TmAnchorInSecreted,
                     format!(
                         "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
@@ -813,6 +824,7 @@ fn append_zero_tm_intent_diagnostics(
     intent: ConstructCompartmentIntent,
     stoichiometry: ComplexStoichiometryKind,
     biology: ChainBiologyClass,
+    zero_tm_policy: MembraneZeroTmPolicy,
     out: &mut DiagnosticSink,
 ) {
     if biology.topology.is_outer_membrane_beta_barrel() {
@@ -843,8 +855,12 @@ fn append_zero_tm_intent_diagnostics(
         }
         return;
     }
-    if intent == ConstructCompartmentIntent::Membrane && !stoichiometry.is_multimer() {
-        out.emit_conflict(build_no_tm_in_membrane_intent_conflict(chain.chain_id));
+    if intent == ConstructCompartmentIntent::Membrane
+        && !stoichiometry.is_multimer()
+        && let Some(conflict) =
+            build_no_tm_in_membrane_intent_conflict(chain.chain_id, zero_tm_policy)
+    {
+        out.emit_conflict(conflict);
     }
 }
 
@@ -919,14 +935,21 @@ pub(super) fn append_low_complexity_homopolymer_diagnostic(
 }
 
 /// Emits `HOST_COMPATIBILITY_SKIPPED` once per report whenever an explicit `host != Auto` was
-/// requested (`B2`), stating exact modeling boundaries (codon tables + canonical prokaryotic/eukaryotic
-/// leaders only; host-specific PTMs, disulfide isomerases, chaperones, and prohormone processing
-/// are not modeled).
+/// requested (`B2`) OR under `host == Auto && intent == Secreted` when a secretory processing
+/// context (active signal peptide or secreted proprotein context) is present (`B4`, `INV-W8-10`).
 pub(crate) fn emit_host_compatibility_skipped(
     host: pvault_core::biophysics::ExpressionHost,
+    intent: ConstructCompartmentIntent,
+    has_secretory_processing_context: bool,
     out: &mut DiagnosticSink,
 ) {
     if host == pvault_core::biophysics::ExpressionHost::Auto {
+        if intent == ConstructCompartmentIntent::Secreted && has_secretory_processing_context {
+            out.emit_skipped_complex(
+                AuditSkippedCode::HostCompatibilitySkipped,
+                "Secretory propeptide/prohormone proteolytic processing (Furin, PC1/3, PC2, carboxypeptidase E) and host-specific secretory PTMs are not modeled under host 'auto'; specify an explicit expression host to enable canonical leader compatibility checks.".to_owned(),
+            );
+        }
         return;
     }
     out.emit_skipped_complex(

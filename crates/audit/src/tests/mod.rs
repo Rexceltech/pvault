@@ -14,6 +14,7 @@ mod wave3_templates_and_physics;
 mod wave5b_epistemic_invariants;
 mod wave6_trust_and_seams;
 mod wave7_consistency_and_guardrails;
+mod wave8_consistency_and_composite;
 
 use crate::diagnostics::CheckEmission;
 use crate::{

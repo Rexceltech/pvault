@@ -27,8 +27,8 @@ use pvault_3d::GlobularFoldAuthority;
 use pvault_3d::math::is_finite_xyz;
 use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
-    CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
-    PolypeptideSlice, Residue, StructureSource,
+    CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan0,
+    ConstructSpan1, FrameMask, PolypeptideSlice, Residue, StructureSource,
 };
 use pvault_query::reader::CladeConservationProfile;
 use pvault_query::reader::search::spans1_overlap;
@@ -1160,12 +1160,15 @@ impl AdmittedDomainTemplate<'_> {
 }
 
 /// Modeled construct cysteine whose covalent native 3D disulfide partner in an experimental
-/// template was excised by construct truncation/deletion (`INV-S1B-COORD-REBASE-TOTALITY-3`).
+/// template was broken by truncation/deletion or point substitution (`INV-W8-1`,
+/// `INV-S1B-COORD-REBASE-TOTALITY-3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExcisedDisulfidePartnerEntry {
     pub(crate) construct_cys_1based: ConstructPos1,
     pub(crate) template_partner_atom_1based: u16,
     pub(crate) template_accession: String,
+    pub(crate) cause: pvault_3d::BrokenDisulfideCause,
+    pub(crate) mutant_residue: Option<Residue>,
 }
 
 /// Unified Stage 3 structural model owning `0..=N` [`ProjectedDomain3d`] entries and all derived
@@ -1858,16 +1861,26 @@ fn composite_domains_meet_coverage_floor(
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct PdomGapSpan {
-    padded_span: (usize, usize),
-    unpadded_span: (usize, usize),
+    padded_span: ConstructSpan0,
+    unpadded_span: ConstructSpan0,
 }
 
 impl PdomGapSpan {
     #[inline]
     const fn unpadded_len(self) -> usize {
-        self.unpadded_span.1.saturating_sub(self.unpadded_span.0)
+        self.unpadded_span.len()
     }
 }
+
+/// Primary whole-construct 1D identity ceiling (`< 65%`) below which a multi-domain experimental
+/// PDB composite (`>= 85%` weighted ID, strictly improving every primary-covered domain) overrides
+/// a low-identity single-chain primary template (e.g., `7PKL_L` 42% vs. `6BI2` + `9CXL_B` on
+/// Trastuzumab HC:LC; `INV-W8-7`).
+const LOW_ID_PRIMARY_COMPOSITE_OVERRIDE_PCT: u8 = 65;
+const HIGH_ID_COMPOSITE_OVERRIDE_MIN_WEIGHTED_ID_PCT: usize = 85;
+/// Minimum template 1D identity (`>= 80%`) for reusing an already-admitted experimental domain
+/// template across an uncovered tandem repeat (`INV-W8-7`).
+const TANDEM_REPEAT_REUSE_MIN_ID_PCT: u8 = 80;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum WindowAdmissionPolicy {
@@ -2027,10 +2040,62 @@ fn template_rank_key_for_domain(
     .with_optional_ranking_policy(chain_id, policy)
 }
 
+/// Returns `true` iff `admitted` is an all-experimental multi-domain composite with mapped-weighted
+/// 1D identity `>= 85%` that strictly beats `primary` on every domain covered by `primary` when
+/// `primary` has `< 65%` whole-construct identity (`INV-W8-7`).
+fn high_id_exp_composite_overrides_low_id_primary(
+    admitted: &[AdmittedDomainTemplate<'_>],
+    primary: &PrecomputedCluster3d,
+    primary_proj: &AtomConstructProjection,
+    construct_residues: &[Residue],
+) -> bool {
+    if admitted.len() < 2 {
+        return false;
+    }
+    let mut total_mapped = 0usize;
+    let mut weighted_id_sum = 0usize;
+    for dom in admitted {
+        if !dom.modality.is_experimental() || dom.provenance_segments.is_empty() {
+            return false;
+        }
+        let dom_mapped: usize = dom
+            .provenance_segments
+            .iter()
+            .map(|s| usize::from(s.mapped_residues))
+            .sum();
+        if dom_mapped == 0 {
+            return false;
+        }
+        let dom_id_sum: usize = dom
+            .provenance_segments
+            .iter()
+            .map(|s| usize::from(s.identity_pct) * usize::from(s.mapped_residues))
+            .sum();
+        let dom_weighted_id = dom_id_sum / dom_mapped;
+        let prim_cov = PrimaryDomainCoverage::compute(
+            primary,
+            primary_proj,
+            construct_residues,
+            &dom.residue_map,
+        );
+        if prim_cov.mapped >= MIN_COMPOSITE_DOMAIN_LEN
+            && dom_weighted_id <= usize::from(prim_cov.pct_id_1d())
+        {
+            return false;
+        }
+        total_mapped = total_mapped.saturating_add(dom_mapped);
+        weighted_id_sum = weighted_id_sum.saturating_add(dom_id_sum);
+    }
+    total_mapped > 0
+        && weighted_id_sum
+            >= total_mapped.saturating_mul(HIGH_ID_COMPOSITE_OVERRIDE_MIN_WEIGHTED_ID_PCT)
+}
+
 /// Stage B non-circular dominance check (reflexive + dimensionally homogeneous): when
 /// `spine.pre_resolved_3d` already covers all eligible domains at `>= 40%` id and `>= 50%`
 /// coverage, admit composite 3D iff it strictly improves `TemplateRankKey` on at least one domain
-/// with zero `TemplateRankKey` regression on any other domain.
+/// with zero `TemplateRankKey` regression on any other domain — OR overrides a low-identity
+/// (`< 65%`) primary with an all-experimental `>= 85%`-ID multi-domain PDB composite (`INV-W8-7`).
 fn composite_dominates_primary_40_to_84(
     spine: &PrecomputedChainSpine,
     construct_residues: &[Residue],
@@ -2044,6 +2109,19 @@ fn composite_dominates_primary_40_to_84(
         return true;
     };
     let primary = primary_arc.as_ref();
+    let prim_whole_id = primary_proj
+        .projected_identity_and_coverage(primary.active_3d_residues(), construct_residues, 0)
+        .pct_id_1d;
+    if prim_whole_id < LOW_ID_PRIMARY_COMPOSITE_OVERRIDE_PCT
+        && high_id_exp_composite_overrides_low_id_primary(
+            admitted,
+            primary,
+            primary_proj,
+            construct_residues,
+        )
+    {
+        return true;
+    }
     let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
         chain_id: primary_cid,
     } = primary.resolved_3d.source;
@@ -2200,21 +2278,6 @@ fn evaluate_window_template_admission_with_policy(
 }
 
 #[inline]
-fn evaluate_window_template_admission(
-    p3d: &PrecomputedCluster3d,
-    win_slice: &[Residue],
-    residue_map: &DomainResidueMap,
-) -> Option<(AtomConstructProjection, Vec<ProjectedDomainTemplateDto>)> {
-    evaluate_window_template_admission_with_policy(
-        p3d,
-        win_slice,
-        residue_map,
-        WindowAdmissionPolicy::Standard,
-        false,
-    )
-}
-
-#[inline]
 fn needs_composite_p1d_fallback(admitted: Option<&AdmittedWindowMatch>) -> bool {
     match admitted {
         None => true,
@@ -2289,25 +2352,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Some((arc_p3d, proj, provenance_segments))
     }
 
-    #[inline]
-    fn resolve_window_primary_match(
-        self,
-        win_slice: &[Residue],
-        residue_map: &DomainResidueMap,
-        target_cid: Option<ClusterId>,
-        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
-        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
-    ) -> Option<AdmittedWindowMatch> {
-        self.resolve_window_primary_match_with_policy(
-            win_slice,
-            residue_map,
-            target_cid,
-            structural_hits,
-            monomer_pref,
-            WindowAdmissionPolicy::Standard,
-        )
-    }
-
     pub(crate) fn resolve_window_best_match(
         self,
         win_slice: &[Residue],
@@ -2316,12 +2360,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spine: &PrecomputedChainSpine,
         monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
     ) -> Option<AdmittedWindowMatch> {
-        let mut admitted_match = self.resolve_window_primary_match(
+        let mut admitted_match = self.resolve_window_primary_match_with_policy(
             win_slice,
             residue_map,
             Some(cluster_id),
             &[],
             monomer_pref,
+            WindowAdmissionPolicy::Standard,
         );
         if needs_composite_p1d_fallback(admitted_match.as_ref())
             && self.structure_vault().is_some()
@@ -2334,12 +2379,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
             && !p1d_hits.is_empty()
         {
-            let p1d_match = self.resolve_window_primary_match(
+            let p1d_match = self.resolve_window_primary_match_with_policy(
                 win_slice,
                 residue_map,
                 None,
                 &p1d_hits,
                 monomer_pref,
+                WindowAdmissionPolicy::Standard,
             );
             let policy = self.template_ranking_policy(monomer_pref);
             admitted_match =
@@ -2349,7 +2395,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && let Some(primary) = spine.pre_resolved_3d.as_ref()
             && !crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(primary)
             && let Some((proj, provenance_segments)) =
-                evaluate_window_template_admission(primary, win_slice, residue_map)
+                evaluate_window_template_admission_with_policy(
+                    primary,
+                    win_slice,
+                    residue_map,
+                    WindowAdmissionPolicy::Standard,
+                    false,
+                )
         {
             admitted_match = Some((Arc::clone(primary), proj, provenance_segments));
         }
@@ -2560,36 +2612,71 @@ fn window_template_passes_fold_authority_with_policy(
     }
 }
 
-#[inline]
-fn window_template_passes_fold_authority(
-    p3d: &PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
-    win_len: usize,
-    residue_map: &DomainResidueMap,
-    heteromeric: bool,
-    afdb_track: Option<&AfdbDisorderTrack>,
+/// Zero-allocation $O(L)$ fast-path check returning `true` iff `primary_proj` leaves at least one
+/// maximal contiguous unmapped construct run of length `>= MIN_COMPOSITE_DOMAIN_LEN` (`40 aa`)
+/// (`INV-W8-7`). Keeps full-coverage experimental chains (`CAH2 P00918`) at zero extra `.p3d` I/O.
+fn has_unmapped_construct_gap_ge_min(
+    primary_proj: &AtomConstructProjection,
+    construct_len: usize,
 ) -> bool {
-    window_template_passes_fold_authority_with_policy(
-        p3d,
-        proj,
-        win_len,
-        residue_map,
-        heteromeric,
-        afdb_track,
-        WindowAdmissionPolicy::Standard,
-    )
+    let mut run_len = 0usize;
+    for q0 in 0..construct_len {
+        if primary_proj.construct_to_atom_usize(q0).is_none() {
+            run_len += 1;
+            if run_len >= MIN_COMPOSITE_DOMAIN_LEN {
+                return true;
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    false
+}
+
+/// Collects sorted, pairwise disjoint maximal construct intervals of length
+/// `>= MIN_COMPOSITE_DOMAIN_LEN` (`40 aa`) that are unmapped by `primary_proj` AND outside every
+/// span in `already_admitted` (`INV-W8-7`, `INV-5`).
+fn collect_remaining_unmapped_tandem_gaps(
+    primary_proj: &AtomConstructProjection,
+    construct_len: usize,
+    already_admitted: &[ConstructSpan0],
+) -> Vec<ConstructSpan0> {
+    let mut out = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut flush = |rs: usize, re: usize| {
+        if re.saturating_sub(rs) >= MIN_COMPOSITE_DOMAIN_LEN
+            && let Some(sp) = ConstructSpan0::from_half_open_usize(rs, re)
+        {
+            out.push(sp);
+        }
+    };
+    for q0 in 0..construct_len {
+        let covered = primary_proj.construct_to_atom_usize(q0).is_some()
+            || already_admitted
+                .iter()
+                .any(|sp| q0 >= sp.start_usize() && q0 < sp.end_usize());
+        if !covered {
+            run_start.get_or_insert(q0);
+        } else if let Some(rs) = run_start.take() {
+            flush(rs, q0);
+        }
+    }
+    if let Some(rs) = run_start {
+        flush(rs, construct_len);
+    }
+    out
 }
 
 /// Zero-allocation fast-path scan over Stage-1 `.pdom` spans returning sorted,
-/// non-overlapping 0-based [`PdomGapSpan`]s (`unpadded_span` + padded `[s0, e0)`) for folded
-/// domains (`len >= 40 aa`) with `< 25%` coverage by `primary_proj`, strictly disjoint from all
-/// `primary_proj`-mapped positions.
+/// non-overlapping 0-based [`PdomGapSpan`]s (`unpadded_span` + padded [`ConstructSpan0`]) for
+/// folded domains (`len >= 40 aa`) with `< 25%` coverage by `primary_proj`, strictly disjoint
+/// from all `primary_proj`-mapped positions.
 fn collect_uncovered_pdom_gap_spans(
     pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
     primary_proj: &AtomConstructProjection,
     construct_len: usize,
 ) -> Vec<PdomGapSpan> {
-    let mut raw: Vec<(usize, usize)> = Vec::new();
+    let mut raw: Vec<ConstructSpan0> = Vec::new();
     for sp in pdom_spans {
         let s0 = usize::from(sp.span.start_1based().saturating_sub(1)).min(construct_len);
         let e0 = usize::from(sp.span.end_1based()).min(construct_len);
@@ -2600,30 +2687,39 @@ fn collect_uncovered_pdom_gap_spans(
         let mapped = (s0..e0)
             .filter(|&q0| primary_proj.construct_to_atom_usize(q0).is_some())
             .count();
-        if mapped.saturating_mul(4) < dom_len {
-            raw.push((s0, e0));
+        if mapped.saturating_mul(4) < dom_len
+            && let Some(cs) = ConstructSpan0::from_half_open_usize(s0, e0)
+        {
+            raw.push(cs);
         }
     }
     if raw.is_empty() {
         return Vec::new();
     }
     raw.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| (b.1.saturating_sub(b.0)).cmp(&(a.1.saturating_sub(a.0))))
+        a.start_usize()
+            .cmp(&b.start_usize())
+            .then_with(|| b.len().cmp(&a.len()))
     });
-    let mut non_overlapping: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
-    for (s0, e0) in raw {
-        if non_overlapping.last().is_some_and(|prev| s0 < prev.1) {
+    let mut non_overlapping: Vec<ConstructSpan0> = Vec::with_capacity(raw.len());
+    for sp in raw {
+        if non_overlapping
+            .last()
+            .is_some_and(|prev| sp.start_usize() < prev.end_usize())
+        {
             continue;
         }
-        non_overlapping.push((s0, e0));
+        non_overlapping.push(sp);
     }
     let mut out = Vec::with_capacity(non_overlapping.len());
-    for (idx, &(s0, e0)) in non_overlapping.iter().enumerate() {
-        let prev_limit = out.last().map_or(0, |g: &PdomGapSpan| g.padded_span.1);
+    for (idx, &sp) in non_overlapping.iter().enumerate() {
+        let (s0, e0) = (sp.start_usize(), sp.end_usize());
+        let prev_limit = out
+            .last()
+            .map_or(0, |g: &PdomGapSpan| g.padded_span.end_usize());
         let next_limit = non_overlapping
             .get(idx + 1)
-            .map_or(construct_len, |&(ns, _)| ns);
+            .map_or(construct_len, |ns| ns.start_usize());
         // Select the longest contiguous sub-run inside `[s0, e0)` strictly excluding every
         // `primary_proj`-mapped residue (trims mapped boundary residues and excludes any stray
         // interior mapped island BEFORE flank padding, upholding `INV-5` disjointness).
@@ -2645,10 +2741,9 @@ fn collect_uncovered_pdom_gap_spans(
             adj_s0 = rs;
             adj_e0 = e0;
         }
-        if adj_s0 >= adj_e0 {
+        let Some(unpadded_span) = ConstructSpan0::from_half_open_usize(adj_s0, adj_e0) else {
             continue;
-        }
-        let unpadded_span = (adj_s0, adj_e0);
+        };
         // Only pad outward across unmapped flanks when the respective `.pdom` edge was NOT clipped
         // against a `primary_proj`-mapped boundary residue (`adj_s0 == s0` / `adj_e0 == e0`).
         if adj_s0 == s0 {
@@ -2667,9 +2762,11 @@ fn collect_uncovered_pdom_gap_spans(
                 adj_e0 += 1;
             }
         }
-        if adj_e0.saturating_sub(adj_s0) >= MIN_COMPOSITE_DOMAIN_LEN {
+        if adj_e0.saturating_sub(adj_s0) >= MIN_COMPOSITE_DOMAIN_LEN
+            && let Some(padded_span) = ConstructSpan0::from_half_open_usize(adj_s0, adj_e0)
+        {
             out.push(PdomGapSpan {
-                padded_span: (adj_s0, adj_e0),
+                padded_span,
                 unpadded_span,
             });
         }
@@ -2683,34 +2780,40 @@ fn collect_uncovered_pdom_gap_spans(
 fn collect_disjoint_padded_pdom_spans(
     pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
     construct_len: usize,
-) -> Vec<(usize, usize)> {
-    let mut raw: Vec<(usize, usize)> = pdom_spans
+) -> Vec<ConstructSpan0> {
+    let mut raw: Vec<ConstructSpan0> = pdom_spans
         .iter()
         .filter_map(|d| {
             let s0 = usize::from(d.span.start_1based().saturating_sub(1)).min(construct_len);
             let e0 = usize::from(d.span.end_1based()).min(construct_len);
-            (e0.saturating_sub(s0) >= MIN_COMPOSITE_DOMAIN_LEN).then_some((s0, e0))
+            (e0.saturating_sub(s0) >= MIN_COMPOSITE_DOMAIN_LEN)
+                .then(|| ConstructSpan0::from_half_open_usize(s0, e0))
+                .flatten()
         })
         .collect();
-    raw.sort_unstable_by_key(|&(s0, e0)| (s0, core::cmp::Reverse(e0)));
-    let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
-    for (s0, e0) in raw {
-        if disjoint.last().is_none_or(|&(_, prev_e)| s0 >= prev_e) {
-            disjoint.push((s0, e0));
+    raw.sort_unstable_by_key(|sp| (sp.start_usize(), core::cmp::Reverse(sp.end_usize())));
+    let mut disjoint: Vec<ConstructSpan0> = Vec::with_capacity(raw.len());
+    for sp in raw {
+        if disjoint
+            .last()
+            .is_none_or(|prev| sp.start_usize() >= prev.end_usize())
+        {
+            disjoint.push(sp);
         }
     }
     let mut padded = Vec::with_capacity(disjoint.len());
-    for (idx, &(s0, e0)) in disjoint.iter().enumerate() {
+    for (idx, &sp) in disjoint.iter().enumerate() {
+        let (s0, e0) = (sp.start_usize(), sp.end_usize());
         let left_bound = if idx == 0 {
             0
         } else {
-            let prev_e = disjoint[idx - 1].1;
+            let prev_e = disjoint[idx - 1].end_usize();
             prev_e.saturating_add(s0.saturating_sub(prev_e) / 2)
         };
         let right_bound = if idx + 1 == disjoint.len() {
             construct_len
         } else {
-            let next_s = disjoint[idx + 1].0;
+            let next_s = disjoint[idx + 1].start_usize();
             e0.saturating_add(next_s.saturating_sub(e0) / 2)
         };
         let pad_s0 = s0
@@ -2719,7 +2822,9 @@ fn collect_disjoint_padded_pdom_spans(
         let pad_e0 = e0
             .saturating_add(PDOM_GAP_FILL_MAX_FLANK_AA)
             .min(right_bound);
-        padded.push((pad_s0, pad_e0));
+        if let Some(p) = ConstructSpan0::from_half_open_usize(pad_s0, pad_e0) {
+            padded.push(p);
+        }
     }
     padded
 }
@@ -2730,8 +2835,8 @@ fn collect_disjoint_padded_pdom_spans(
 fn subtract_spans_from_primary_mapped_extent(
     primary_proj: &AtomConstructProjection,
     construct_len: usize,
-    excluded: &[(usize, usize)],
-) -> Vec<(usize, usize)> {
+    excluded: &[ConstructSpan0],
+) -> Vec<ConstructSpan0> {
     let mut first_mapped: Option<usize> = None;
     let mut last_mapped: usize = 0;
     for q0 in 0..construct_len {
@@ -2746,20 +2851,25 @@ fn subtract_spans_from_primary_mapped_extent(
     let end0 = last_mapped.saturating_add(1).min(construct_len);
     let mut cur = start0;
     let mut out = Vec::with_capacity(excluded.len() + 1);
-    for &(ex_s, ex_e) in excluded {
+    for &ex in excluded {
+        let (ex_s, ex_e) = (ex.start_usize(), ex.end_usize());
         if ex_e <= cur {
             continue;
         }
         if ex_s >= end0 {
             break;
         }
-        if ex_s > cur {
-            out.push((cur, ex_s));
+        if ex_s > cur
+            && let Some(sp) = ConstructSpan0::from_half_open_usize(cur, ex_s)
+        {
+            out.push(sp);
         }
         cur = ex_e.max(cur);
     }
-    if cur < end0 {
-        out.push((cur, end0));
+    if cur < end0
+        && let Some(sp) = ConstructSpan0::from_half_open_usize(cur, end0)
+    {
+        out.push(sp);
     }
     out
 }
@@ -2826,17 +2936,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(primary_arc) {
             return None;
         }
-        let (proj, provenance_segments) =
-            evaluate_window_template_admission(primary_arc, win_res, residue_map)?;
+        let (proj, provenance_segments) = evaluate_window_template_admission_with_policy(
+            primary_arc,
+            win_res,
+            residue_map,
+            WindowAdmissionPolicy::Standard,
+            false,
+        )?;
         let p3d_reader = self.structure_vault().map(Arc::as_ref);
         let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, primary_arc);
-        if !window_template_passes_fold_authority(
+        if !window_template_passes_fold_authority_with_policy(
             primary_arc,
             &proj,
             win_res.len(),
             residue_map,
             heteromeric,
             gap_fill_afdb,
+            WindowAdmissionPolicy::Standard,
         ) {
             return None;
         }
@@ -2877,7 +2993,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return None;
         }
         let unpad_map = DomainResidueMap::from_segments_0based(
-            &[gap.unpadded_span],
+            &[(
+                gap.unpadded_span.start_usize(),
+                gap.unpadded_span.end_usize(),
+            )],
             ctx.construct_residues.len(),
         );
         let unpad_res = unpad_map.extract_residues(ctx.construct_residues);
@@ -2903,8 +3022,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let policy_gap = WindowAdmissionPolicy::PdomAnchoredGapFill {
             unpadded_pdom_len: gap.unpadded_len(),
         };
-        let mut residue_map =
-            DomainResidueMap::from_segments_0based(&[gap.padded_span], construct_len);
+        let mut residue_map = DomainResidueMap::from_segments_0based(
+            &[(gap.padded_span.start_usize(), gap.padded_span.end_usize())],
+            construct_len,
+        );
         let padded_win_res = residue_map.extract_residues(ctx.construct_residues);
         let tandem_primary = primary_arc.and_then(|arc| {
             self.resolve_tandem_primary_gap_fill_candidate(
@@ -2946,8 +3067,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             None
         } else {
             gap_fill_afdb.and_then(|track| {
-                let (proj, provenance_segments) =
-                    evaluate_window_template_admission(&track.p3d, &win_res, &residue_map)?;
+                let (proj, provenance_segments) = evaluate_window_template_admission_with_policy(
+                    &track.p3d,
+                    &win_res,
+                    &residue_map,
+                    WindowAdmissionPolicy::Standard,
+                    false,
+                )?;
                 if !predicted_window_meets_plddt70_floor(&track.p3d, &proj, win_res.len()) {
                     return None;
                 }
@@ -2987,36 +3113,94 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         })
     }
 
+    fn resolve_tandem_reuse_for_unmapped_gap<'evo>(
+        self,
+        gap_span: ConstructSpan0,
+        candidate_templates: &[Arc<PrecomputedCluster3d>],
+        ctx: &PdomGapFillCtx<'_, 'evo>,
+        gap_fill_afdb: Option<&AfdbDisorderTrack>,
+    ) -> Option<AdmittedDomainTemplate<'evo>> {
+        let construct_len = ctx.construct_residues.len();
+        let residue_map = DomainResidueMap::from_segments_0based(
+            &[(gap_span.start_usize(), gap_span.end_usize())],
+            construct_len,
+        );
+        let topology = residue_map.to_topology_span(construct_len)?;
+        let win_res = residue_map.extract_residues(ctx.construct_residues);
+        let rank_policy = self.template_ranking_policy(ctx.monomer_pref);
+        let mut best: Option<(
+            pvault_query::service::structure3d::TemplateRankKey,
+            AdmittedWindowMatch,
+            Domain3dModality,
+        )> = None;
+        for cand_arc in candidate_templates {
+            let Some((m, modality)) = self.resolve_tandem_primary_gap_fill_candidate(
+                cand_arc,
+                &win_res,
+                &residue_map,
+                gap_fill_afdb,
+            ) else {
+                continue;
+            };
+            let key = template_rank_key_for_domain(&m.0, &m.1, &win_res, rank_policy);
+            if best.as_ref().is_none_or(|(prev_k, _, _)| key < *prev_k) {
+                best = Some((key, m, modality));
+            }
+        }
+        let (_, (p3d, proj, provenance_segments), modality) = best?;
+        Some(AdmittedDomainTemplate {
+            topology,
+            residue_map: residue_map.clone(),
+            p3d,
+            modality,
+            proj,
+            provenance_segments,
+            evo: DomainEvoView::from_primary_stage2_for_window(ctx.stage2, &residue_map),
+            holo: None,
+            from_primary_spine: false,
+            surface_eligible: true,
+        })
+    }
+
     fn build_trimmed_primary_gap_fill_domain<'evo>(
         self,
         primary_arc: &Arc<PrecomputedCluster3d>,
         primary_proj: &AtomConstructProjection,
-        admitted_spans: &[(usize, usize)],
+        admitted_spans: &[ConstructSpan0],
         primary_surface_eligible: bool,
         ctx: &PdomGapFillCtx<'_, 'evo>,
         gap_fill_afdb: Option<&AfdbDisorderTrack>,
     ) -> Option<AdmittedDomainTemplate<'evo>> {
         let construct_len = ctx.construct_residues.len();
-        let primary_segs =
-            subtract_spans_from_primary_mapped_extent(primary_proj, construct_len, admitted_spans);
+        let primary_segs: Vec<(usize, usize)> =
+            subtract_spans_from_primary_mapped_extent(primary_proj, construct_len, admitted_spans)
+                .into_iter()
+                .map(|sp| (sp.start_usize(), sp.end_usize()))
+                .collect();
         if primary_segs.is_empty() {
             return None;
         }
         let primary_map = DomainResidueMap::from_segments_0based(&primary_segs, construct_len);
         let primary_topology = primary_map.to_topology_span(construct_len)?;
         let primary_win = primary_map.extract_residues(ctx.construct_residues);
-        let (trimmed_proj, trimmed_prov) =
-            evaluate_window_template_admission(primary_arc, &primary_win, &primary_map)?;
+        let (trimmed_proj, trimmed_prov) = evaluate_window_template_admission_with_policy(
+            primary_arc,
+            &primary_win,
+            &primary_map,
+            WindowAdmissionPolicy::Standard,
+            false,
+        )?;
         let p3d_reader = self.structure_vault().map(Arc::as_ref);
         let primary_heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, primary_arc);
         if !primary_surface_eligible
-            && !window_template_passes_fold_authority(
+            && !window_template_passes_fold_authority_with_policy(
                 primary_arc,
                 &trimmed_proj,
                 primary_win.len(),
                 &primary_map,
                 primary_heteromeric,
                 gap_fill_afdb,
+                WindowAdmissionPolicy::Standard,
             )
         {
             return None;
@@ -3035,6 +3219,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         })
     }
 
+    fn collect_tandem_reuse_candidates(
+        primary_arc: &Arc<PrecomputedCluster3d>,
+        gap_domains: &[AdmittedDomainTemplate<'_>],
+    ) -> Vec<Arc<PrecomputedCluster3d>> {
+        let mut templates: Vec<Arc<PrecomputedCluster3d>> =
+            Vec::with_capacity(gap_domains.len() + 1);
+        templates.push(Arc::clone(primary_arc));
+        for dom in gap_domains {
+            let high_id_exp = dom.modality.is_experimental()
+                && dom
+                    .provenance_segments
+                    .iter()
+                    .any(|seg| seg.identity_pct >= TANDEM_REPEAT_REUSE_MIN_ID_PCT);
+            if high_id_exp && !templates.iter().any(|t| is_same_p3d_template(t, &dom.p3d)) {
+                templates.push(Arc::clone(&dom.p3d));
+            }
+        }
+        templates
+    }
+
     fn try_admit_pdom_gap_fill_domains<'evo>(
         self,
         pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
@@ -3051,12 +3255,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return None;
         }
         let uncovered = collect_uncovered_pdom_gap_spans(pdom_spans, primary_proj, construct_len);
-        if uncovered.is_empty() {
+        // INV-W8-7 zero-I/O fast path: return immediately strictly before any lazy `.p3d` AFDB
+        // lookup whenever BOTH `.pdom` gap-fill is empty AND `primary_proj` has zero `>= 40 aa`
+        // unmapped construct gaps.
+        if uncovered.is_empty() && !has_unmapped_construct_gap_ge_min(primary_proj, construct_len) {
             return None;
         }
-        // Single-lookup lazy AFDB fallback strictly scoped to `.pdom` gap-fill (`INV-3`): reuse
-        // any spine auxiliary AFDB track if already present, else resolve at most once per chain
-        // and share across all gap-fill windows and primary segment validation.
+        // Single-lookup lazy AFDB fallback strictly scoped to `.pdom`/tandem gap-fill (`INV-3`).
         let owned_lazy_afdb = if ctx.spine.core.afdb_disorder_track.is_some() {
             None
         } else {
@@ -3077,22 +3282,47 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .or(owned_lazy_afdb.as_ref());
 
         let mut gap_domains: Vec<AdmittedDomainTemplate<'evo>> =
-            Vec::with_capacity(uncovered.len() + 1);
-        let mut admitted_spans: Vec<(usize, usize)> = Vec::with_capacity(uncovered.len());
+            Vec::with_capacity(uncovered.len() + 2);
+        let mut admitted_spans: Vec<ConstructSpan0> = Vec::with_capacity(uncovered.len() + 1);
         for gap in uncovered {
             if let Some(dom) =
                 self.resolve_pdom_gap_fill_window(gap, Some(primary_arc), ctx, gap_fill_afdb)
             {
-                if let Some(seg) = dom.residue_map.segments().first() {
-                    admitted_spans.push((seg.construct_start0, seg.construct_end0()));
+                if let Some(seg) = dom.residue_map.segments().first()
+                    && let Some(sp) = ConstructSpan0::from_half_open_usize(
+                        seg.construct_start0,
+                        seg.construct_end0(),
+                    )
+                {
+                    admitted_spans.push(sp);
                 }
                 gap_domains.push(dom);
+            }
+        }
+        // INV-W8-7 pre-trim disjoint tandem-repeat gap-fill: reuse `primary_arc` plus any
+        // already-admitted high-identity (`>= 80%`) experimental templates across remaining
+        // `>= 40 aa` unmapped gaps (e.g., Haptoglobin-2 `P00738` repeat `82..147`) strictly BEFORE
+        // `build_trimmed_primary_gap_fill_domain` so `INV-5` pairwise disjointness holds.
+        let tandem_gaps =
+            collect_remaining_unmapped_tandem_gaps(primary_proj, construct_len, &admitted_spans);
+        if !tandem_gaps.is_empty() {
+            let reuse_templates = Self::collect_tandem_reuse_candidates(primary_arc, &gap_domains);
+            for tandem_span in tandem_gaps {
+                if let Some(dom) = self.resolve_tandem_reuse_for_unmapped_gap(
+                    tandem_span,
+                    &reuse_templates,
+                    ctx,
+                    gap_fill_afdb,
+                ) {
+                    admitted_spans.push(tandem_span);
+                    gap_domains.push(dom);
+                }
             }
         }
         if gap_domains.is_empty() {
             return None;
         }
-        admitted_spans.sort_unstable_by_key(|&(s0, _)| s0);
+        admitted_spans.sort_unstable_by_key(|sp| sp.start_usize());
         let primary_dom = self.build_trimmed_primary_gap_fill_domain(
             primary_arc,
             primary_proj,
@@ -3246,13 +3476,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             };
             let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, &p3d);
-            if !window_template_passes_fold_authority(
+            if !window_template_passes_fold_authority_with_policy(
                 &p3d,
                 &proj,
                 win_res.len(),
                 &seg.residue_map,
                 heteromeric,
                 afdb_track,
+                WindowAdmissionPolicy::Standard,
             ) {
                 continue;
             }
@@ -3310,6 +3541,40 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     /// **Stage 3.1**: Unified `0..=N` 3D domain admission strictly BEFORE `.pdom` backfill,
     /// Stage 3.2 `resolve_4layer_3d_soluble_core_crop`, and Stage 3.3 surface/rescue
+    fn try_admit_pdom_override_or_gap_fill<'evo>(
+        self,
+        pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
+        p3d_arc: &Arc<PrecomputedCluster3d>,
+        proj: &AtomConstructProjection<Construct>,
+        surface_eligible: bool,
+        gap_ctx: &PdomGapFillCtx<'_, 'evo>,
+    ) -> Option<Vec<AdmittedDomainTemplate<'evo>>> {
+        // INV-W8-7 (`A5`): when the primary template has low whole-construct identity (`< 65%`,
+        // e.g., `7PKL_L` 42% on Trastuzumab HC:LC) and `.pdom` resolves `>= 2` domains, let an
+        // all-experimental `>= 85%`-ID standalone `.pdom` composite override the low-ID primary.
+        let primary_whole_id = proj
+            .projected_identity_and_coverage(
+                p3d_arc.active_3d_residues(),
+                gap_ctx.construct_residues,
+                0,
+            )
+            .pct_id_1d;
+        if primary_whole_id < LOW_ID_PRIMARY_COMPOSITE_OVERRIDE_PCT
+            && pdom_spans.len() >= 2
+            && let Some(pdom_composite) =
+                self.try_admit_pdom_standalone_composite_domains(pdom_spans, gap_ctx)
+            && high_id_exp_composite_overrides_low_id_primary(
+                &pdom_composite,
+                p3d_arc,
+                proj,
+                gap_ctx.construct_residues,
+            )
+        {
+            return Some(pdom_composite);
+        }
+        self.try_admit_pdom_gap_fill_domains(pdom_spans, p3d_arc, proj, surface_eligible, gap_ctx)
+    }
+
     /// (`INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-UNIFIED-N1-NGE2-5`, `INV-W3B-PDOM-GAPFILL-4`).
     pub(crate) fn admit_chain_3d_domains<'evo>(
         self,
@@ -3377,7 +3642,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .unwrap_or_else(|| AtomConstructProjection::build(p3d_arc, construct_residues));
         let surface_eligible = proj.has_sufficient_surface_3d_coverage(p3d_arc, construct_residues);
         if query.cluster_selector.is_none()
-            && let Some(gap_filled) = self.try_admit_pdom_gap_fill_domains(
+            && let Some(pdom_domains) = self.try_admit_pdom_override_or_gap_fill(
                 pdom_spans,
                 p3d_arc,
                 &proj,
@@ -3387,7 +3652,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             return AdmittedChainDomains {
                 cover_kind: TemplateCoverKind::CompositePdomGapFill,
-                domains: gap_filled,
+                domains: pdom_domains,
             };
         }
         let residue_map = DomainResidueMap::identity(construct_len);
@@ -3459,25 +3724,33 @@ mod gap_fill_disjointness_tests {
         //   left edge 20..25 is mapped by primary_proj right after unmapped 0..20!
         //   Must trim 20..25 -> [25, 90), MUST NOT pad left across 20..25, MAY pad right -> [25, 100).
         let proj_left = mk_proj(260, &[(20, 25), (110, 240)]);
-        let gaps_left: Vec<(usize, usize)> =
+        let gaps_left: Vec<ConstructSpan0> =
             collect_uncovered_pdom_gap_spans(&[mk_pdom(21, 90)], &proj_left, 260)
                 .into_iter()
                 .map(|g| g.padded_span)
                 .collect();
+        let gaps_left_pairs: Vec<(usize, usize)> = gaps_left
+            .iter()
+            .map(|sp| (sp.start_usize(), sp.end_usize()))
+            .collect();
         assert_eq!(
-            gaps_left,
+            gaps_left_pairs,
             vec![(25, 100)],
             "mapped left boundary 20..25 must be trimmed before flank padding (never padded over)"
         );
-        for &(gs, ge) in &gaps_left {
-            for q0 in gs..ge {
+        for &sp in &gaps_left {
+            for q0 in sp.start_usize()..sp.end_usize() {
                 assert!(
                     proj_left.construct_to_atom_usize(q0).is_none(),
                     "INV-5 violation: gap-fill span contains primary_proj-mapped q0={q0}"
                 );
             }
         }
-        let primary_kept = subtract_spans_from_primary_mapped_extent(&proj_left, 260, &gaps_left);
+        let primary_kept: Vec<(usize, usize)> =
+            subtract_spans_from_primary_mapped_extent(&proj_left, 260, &gaps_left)
+                .into_iter()
+                .map(|sp| (sp.start_usize(), sp.end_usize()))
+                .collect();
         assert_eq!(primary_kept, vec![(20, 25), (100, 240)]);
         for q0 in 0..260 {
             if proj_left.construct_to_atom_usize(q0).is_some() {
@@ -3497,7 +3770,7 @@ mod gap_fill_disjointness_tests {
         let gaps_right: Vec<(usize, usize)> =
             collect_uncovered_pdom_gap_spans(&[mk_pdom(131, 200)], &proj_right, 260)
                 .into_iter()
-                .map(|g| g.padded_span)
+                .map(|g| (g.padded_span.start_usize(), g.padded_span.end_usize()))
                 .collect();
         assert_eq!(
             gaps_right,
@@ -3516,7 +3789,7 @@ mod gap_fill_disjointness_tests {
         let gaps_mid: Vec<(usize, usize)> =
             collect_uncovered_pdom_gap_spans(&[mk_pdom(11, 90)], &proj_mid, 260)
                 .into_iter()
-                .map(|g| g.padded_span)
+                .map(|g| (g.padded_span.start_usize(), g.padded_span.end_usize()))
                 .collect();
         assert_eq!(gaps_mid, vec![(18, 100)]);
         for &(gs, ge) in &gaps_mid {
@@ -3538,10 +3811,10 @@ mod gap_fill_disjointness_tests {
         let padded = collect_disjoint_padded_pdom_spans(&spans, 303);
         assert_eq!(padded.len(), 2);
         // Copy 1 pads right across Cys127 (0-based 126) without crossing midpoint 135.
-        assert_eq!(padded[0].0, 0);
-        assert!(padded[0].1 >= 129 && padded[0].1 <= 135);
+        assert_eq!(padded[0].start_usize(), 0);
+        assert!(padded[0].end_usize() >= 129 && padded[0].end_usize() <= 135);
         // Copy 2 stays strictly disjoint from copy 1 and pads right to capture C-terminal Cys271/273.
-        assert!(padded[1].0 >= padded[0].1);
-        assert!(padded[1].1 >= 273);
+        assert!(padded[1].start_usize() >= padded[0].end_usize());
+        assert!(padded[1].end_usize() >= 273);
     }
 }

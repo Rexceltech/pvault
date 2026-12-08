@@ -5737,6 +5737,7 @@ fn rm171_r1_site_context_enforces_128b_ceiling_with_overflow_suffix() {
         cofactor_prefix: SiteLigandPrefix::Cofactor,
         interface_partner: SmallAsciiTag::from_ascii_str("ABCDEFGH"),
         interface_dist_tenths: 80,
+        disulfide_partner_pos1: None,
         flags,
     };
     let track = PerResidue3dSiteTrack {

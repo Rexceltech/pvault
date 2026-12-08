@@ -14,7 +14,7 @@ use super::cys_metal_solver::{
 };
 use super::dto::{
     ApoMetalTrilaterationMode, CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto,
-    HseCoordinateMode, HseSapInput, MAX_REPORTED_CYS_AUDIT_ENTRIES, SURFACE_LIABILITY_HSE_UP_MAX,
+    HseCoordinateMode, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX,
 };
 use serde::{Deserialize, Serialize};
 
@@ -733,6 +733,7 @@ pub(super) fn audit_3d_cysteines(
     let chi_frame = valid_chi_frame_for_input(input);
     let cys_entries = collect_indexed_cysteines(input, seq, len, chi_frame);
 
+    let max_reported = input.cys_list_limit.max_entries();
     let out = run_disulfide_and_metal_pipeline(
         input,
         Some(frames),
@@ -740,7 +741,7 @@ pub(super) fn audit_3d_cysteines(
         chi_frame,
         &cys_entries,
         &mut per_residue_state,
-        MAX_REPORTED_CYS_AUDIT_ENTRIES,
+        max_reported,
     );
     let metal_coordinated_residues = out
         .metal_coordinated_atoms
@@ -795,7 +796,7 @@ pub(super) fn audit_3d_cysteines(
             per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
             exposed_free_cysteines_total_count =
                 exposed_free_cysteines_total_count.saturating_add(1);
-            if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES
+            if exposed_free_cysteines.len() < max_reported
                 && let Some(residue_1based) = input.atom_pos1_opt(i)
             {
                 exposed_free_cysteines.push(ExposedFreeCysDto {

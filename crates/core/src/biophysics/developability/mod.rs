@@ -526,8 +526,9 @@ pub use self::protein_sol::*;
 pub use self::terminal_caps::*;
 
 /// Standard average mass loss (`2 * H_avg = 2.01588 Da`) per oxidized intra-chain disulfide bond
-/// (`2 Cys-SH -> Cys-S-S-Cys + 2H`), matching [`super::exact_mass::ATOMIC_AVG_H_DA`].
-pub const DISULFIDE_BOND_AVG_MASS_LOSS_DA: f64 = 2.0 * super::exact_mass::ATOMIC_AVG_H_DA;
+/// (`2 Cys-SH -> Cys-S-S-Cys + 2H`), reusing [`super::exact_mass::DISULFIDE_BOND_H2_AVERAGE_DA`]
+/// (`INV-W8-3`).
+pub const DISULFIDE_BOND_AVG_MASS_LOSS_DA: f64 = super::exact_mass::DISULFIDE_BOND_H2_AVERAGE_DA;
 
 /// Resolves the active intra-chain disulfide bond count (`n_ss`) governing both Pace et al. (1995)
 /// $\varepsilon_{280}$ and oxidized polypeptide molecular weight under `(intent, proven_disulfide_pairs)`.

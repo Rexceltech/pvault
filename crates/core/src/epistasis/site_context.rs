@@ -518,6 +518,10 @@ pub struct Residue3dSiteEntry {
     pub interface_dist_tenths: u16,
     /// Conditional site flags (`ss`, `TM`, `SP`, `idr`).
     pub flags: Site1dFlags,
+    /// Verified intra-chain 3D disulfide partner position (`1..=track.len()` in this track's own
+    /// coordinate frame; `None` for non-disulfide residues, inter-chain disulfide cysteines, and
+    /// cross-boundary partners cleared by [`PerResidue3dSiteTrack::slice_range`]; `INV-W8-3`).
+    pub disulfide_partner_pos1: Option<ConstructPos1>,
 }
 
 impl Residue3dSiteEntry {
@@ -637,6 +641,26 @@ impl PerResidue3dSiteTrack {
     #[must_use]
     pub fn get_1based(&self, pos1: ConstructPos1) -> Option<&Residue3dSiteEntry> {
         self.entries.get(pos1.to_0based().as_usize())
+    }
+
+    /// Slices this track to `[start0..end0]` (clamped to `self.entries.len()`), rebasing every
+    /// retained intra-chain `disulfide_partner_pos1` by `-start0` and clearing cross-boundary
+    /// partners falling outside `start0..end0` to `None` (`INV-W8-3`).
+    #[must_use]
+    pub fn slice_range(&self, start0: usize, end0: usize) -> Self {
+        let len = self.entries.len();
+        let s0 = start0.min(len);
+        let e0 = end0.min(len).max(s0);
+        let mut entries = self.entries[s0..e0].to_vec();
+        for entry in &mut entries {
+            if let Some(partner1) = entry.disulfide_partner_pos1 {
+                let p0 = partner1.to_0based().as_usize();
+                entry.disulfide_partner_pos1 = (p0 >= s0 && p0 < e0)
+                    .then(|| p0 - s0 + 1)
+                    .and_then(ConstructPos1::try_from_usize);
+            }
+        }
+        Self { entries }
     }
 
     /// Summarizes a multi-residue deletion span `[start1..=end1]` into one representative
@@ -841,6 +865,55 @@ pub(super) fn event_hits_site_flag_with_offset(
         }
         ConstructMutationEvent::InsJunction { .. } => false,
     }
+}
+
+/// Counts the exact number of distinct **intra-chain** 3D disulfide bonds broken by `events`
+/// (scanning every residue in both `Sub` and `DelSpan`, deduplicating canonical unordered bond
+/// pairs `(min(t_pos1, partner), max(t_pos1, partner))` in `track`'s coordinate frame;
+/// `INV-W8-3`). Inter-chain disulfide cysteines and cross-boundary sliced cysteines carry
+/// `disulfide_partner_pos1 == None` and contribute `0`.
+#[must_use]
+pub(super) fn count_distinct_broken_intrachain_disulfides_aligned(
+    track: &PerResidue3dSiteTrack,
+    events: &[ConstructMutationEvent],
+    parent_raw_len: usize,
+    cargo_offset0: usize,
+    cargo_len: usize,
+) -> u16 {
+    let Some(offset0) = site_track_offset0_aligned(track, parent_raw_len, cargo_offset0, cargo_len)
+    else {
+        return 0;
+    };
+    let Ok(off) = u16::try_from(offset0) else {
+        return 0;
+    };
+    let mut broken_bonds: Vec<(u16, u16)> = Vec::new();
+    let mut record_pos = |pos1: u16| {
+        let Some(local1) = pos1.checked_sub(off).and_then(ConstructPos1::new) else {
+            return;
+        };
+        if let Some(entry) = track.get_1based(local1)
+            && let Some(partner1) = entry.disulfide_partner_pos1
+        {
+            let a = local1.get();
+            let b = partner1.get();
+            broken_bonds.push((a.min(b), a.max(b)));
+        }
+    };
+    for &ev in events {
+        match ev {
+            ConstructMutationEvent::Sub { pos1 } => record_pos(pos1.get()),
+            ConstructMutationEvent::DelSpan { start1, end1 } => {
+                for p in start1..=end1 {
+                    record_pos(p);
+                }
+            }
+            ConstructMutationEvent::InsJunction { .. } => {}
+        }
+    }
+    broken_bonds.sort_unstable();
+    broken_bonds.dedup();
+    u16::try_from(broken_bonds.len()).unwrap_or(u16::MAX)
 }
 
 /// Returns `true` iff any substitution or deletion in `events` mutates away or deletes a verified
