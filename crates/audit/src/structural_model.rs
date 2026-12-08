@@ -2882,6 +2882,73 @@ struct PdomGapFillCtx<'a, 'evo> {
     monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
 
+enum GapFillAfdbSlot<'a, 'evo, S: VaultStorage> {
+    Borrowed(Option<&'a AfdbDisorderTrack>),
+    Unresolved {
+        svc: crate::AuditSvc<'a, S>,
+        primary_arc: &'a Arc<PrecomputedCluster3d>,
+        ctx: &'a PdomGapFillCtx<'a, 'evo>,
+    },
+    Resolved(AfdbDisorderTrack),
+    Absent,
+}
+
+impl<'a, 'evo, S: VaultStorage> GapFillAfdbSlot<'a, 'evo, S> {
+    #[inline]
+    fn lazy(
+        svc: crate::AuditSvc<'a, S>,
+        primary_arc: &'a Arc<PrecomputedCluster3d>,
+        ctx: &'a PdomGapFillCtx<'a, 'evo>,
+    ) -> Self {
+        if let Some(track) = ctx.spine.core.afdb_disorder_track.as_ref() {
+            Self::Borrowed(Some(track))
+        } else {
+            Self::Unresolved {
+                svc,
+                primary_arc,
+                ctx,
+            }
+        }
+    }
+
+    /// Resolves and caches the fallback AFDB disorder track at most once on demand (`INV-W8-7`).
+    fn get(&mut self) -> Option<&AfdbDisorderTrack> {
+        if let Self::Unresolved {
+            svc,
+            primary_arc,
+            ctx,
+        } = *self
+        {
+            let ann = ctx.stage2.anchor.annotations();
+            let exact_sid = ann.matched_seq_id.and_then(pvault_core::types::SeqId::new);
+            *self = match svc.resolve_gap_fill_afdb_track(
+                ctx.construct_residues,
+                primary_arc,
+                ann.cluster_id.and_then(pvault_core::types::ClusterId::new),
+                exact_sid,
+            ) {
+                Some(track) => Self::Resolved(track),
+                None => Self::Absent,
+            };
+        }
+        match self {
+            Self::Borrowed(opt) => *opt,
+            Self::Resolved(track) => Some(track),
+            Self::Absent | Self::Unresolved { .. } => None,
+        }
+    }
+}
+
+#[inline]
+fn standard_fold_authority_needs_afdb(p3d: &PrecomputedCluster3d, heteromeric: bool) -> bool {
+    heteromeric
+        && p3d
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        && classify_3d_fold_authority(p3d) == GlobularFoldAuthority::GlobularCompact
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_p1d_gap_fill_candidate(
         self,
@@ -2931,7 +2998,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         primary_arc: &Arc<PrecomputedCluster3d>,
         win_res: &[Residue],
         residue_map: &DomainResidueMap,
-        gap_fill_afdb: Option<&AfdbDisorderTrack>,
+        lazy_afdb: &mut GapFillAfdbSlot<'_, '_, S>,
     ) -> Option<(AdmittedWindowMatch, Domain3dModality)> {
         if crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(primary_arc) {
             return None;
@@ -2945,6 +3012,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )?;
         let p3d_reader = self.structure_vault().map(Arc::as_ref);
         let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, primary_arc);
+        let gap_fill_afdb = if standard_fold_authority_needs_afdb(primary_arc, heteromeric) {
+            lazy_afdb.get()
+        } else {
+            None
+        };
         if !window_template_passes_fold_authority_with_policy(
             primary_arc,
             &proj,
@@ -3028,11 +3100,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let padded_win_res = residue_map.extract_residues(ctx.construct_residues);
         let tandem_primary = primary_arc.and_then(|arc| {
+            let mut slot = GapFillAfdbSlot::Borrowed(gap_fill_afdb);
             self.resolve_tandem_primary_gap_fill_candidate(
                 arc,
                 &padded_win_res,
                 &residue_map,
-                gap_fill_afdb,
+                &mut slot,
             )
         });
         let p1d_candidate = self.resolve_p1d_gap_fill_with_unpadded_fallback(
@@ -3118,7 +3191,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         gap_span: ConstructSpan0,
         candidate_templates: &[Arc<PrecomputedCluster3d>],
         ctx: &PdomGapFillCtx<'_, 'evo>,
-        gap_fill_afdb: Option<&AfdbDisorderTrack>,
+        lazy_afdb: &mut GapFillAfdbSlot<'_, '_, S>,
     ) -> Option<AdmittedDomainTemplate<'evo>> {
         let construct_len = ctx.construct_residues.len();
         let residue_map = DomainResidueMap::from_segments_0based(
@@ -3138,7 +3211,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 cand_arc,
                 &win_res,
                 &residue_map,
-                gap_fill_afdb,
+                lazy_afdb,
             ) else {
                 continue;
             };
@@ -3169,7 +3242,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         admitted_spans: &[ConstructSpan0],
         primary_surface_eligible: bool,
         ctx: &PdomGapFillCtx<'_, 'evo>,
-        gap_fill_afdb: Option<&AfdbDisorderTrack>,
+        lazy_afdb: &mut GapFillAfdbSlot<'_, '_, S>,
     ) -> Option<AdmittedDomainTemplate<'evo>> {
         let construct_len = ctx.construct_residues.len();
         let primary_segs: Vec<(usize, usize)> =
@@ -3192,8 +3265,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )?;
         let p3d_reader = self.structure_vault().map(Arc::as_ref);
         let primary_heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, primary_arc);
-        if !primary_surface_eligible
-            && !window_template_passes_fold_authority_with_policy(
+        if !primary_surface_eligible {
+            let gap_fill_afdb =
+                if standard_fold_authority_needs_afdb(primary_arc, primary_heteromeric) {
+                    lazy_afdb.get()
+                } else {
+                    None
+                };
+            if !window_template_passes_fold_authority_with_policy(
                 primary_arc,
                 &trimmed_proj,
                 primary_win.len(),
@@ -3201,9 +3280,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 primary_heteromeric,
                 gap_fill_afdb,
                 WindowAdmissionPolicy::Standard,
-            )
-        {
-            return None;
+            ) {
+                return None;
+            }
         }
         Some(AdmittedDomainTemplate {
             topology: primary_topology,
@@ -3261,42 +3340,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if uncovered.is_empty() && !has_unmapped_construct_gap_ge_min(primary_proj, construct_len) {
             return None;
         }
-        // Single-lookup lazy AFDB fallback strictly scoped to `.pdom`/tandem gap-fill (`INV-3`).
-        let owned_lazy_afdb = if ctx.spine.core.afdb_disorder_track.is_some() {
-            None
-        } else {
-            let ann = ctx.stage2.anchor.annotations();
-            let exact_sid = ann.matched_seq_id.and_then(pvault_core::types::SeqId::new);
-            self.resolve_gap_fill_afdb_track(
-                ctx.construct_residues,
-                primary_arc,
-                ann.cluster_id.and_then(pvault_core::types::ClusterId::new),
-                exact_sid,
-            )
-        };
-        let gap_fill_afdb = ctx
-            .spine
-            .core
-            .afdb_disorder_track
-            .as_ref()
-            .or(owned_lazy_afdb.as_ref());
+        // Single-lookup on-demand AFDB fallback (`INV-W8-7`): never triggers `.p3d` I/O on
+        // non-tandem disordered tails when `uncovered.is_empty()` and tandem admission rejects.
+        let mut lazy_afdb = GapFillAfdbSlot::lazy(self, primary_arc, ctx);
 
         let mut gap_domains: Vec<AdmittedDomainTemplate<'evo>> =
             Vec::with_capacity(uncovered.len() + 2);
         let mut admitted_spans: Vec<ConstructSpan0> = Vec::with_capacity(uncovered.len() + 1);
-        for gap in uncovered {
-            if let Some(dom) =
-                self.resolve_pdom_gap_fill_window(gap, Some(primary_arc), ctx, gap_fill_afdb)
-            {
-                if let Some(seg) = dom.residue_map.segments().first()
-                    && let Some(sp) = ConstructSpan0::from_half_open_usize(
-                        seg.construct_start0,
-                        seg.construct_end0(),
-                    )
+        if !uncovered.is_empty() {
+            let gap_fill_afdb = lazy_afdb.get();
+            for gap in uncovered {
+                if let Some(dom) =
+                    self.resolve_pdom_gap_fill_window(gap, Some(primary_arc), ctx, gap_fill_afdb)
                 {
-                    admitted_spans.push(sp);
+                    if let Some(seg) = dom.residue_map.segments().first()
+                        && let Some(sp) = ConstructSpan0::from_half_open_usize(
+                            seg.construct_start0,
+                            seg.construct_end0(),
+                        )
+                    {
+                        admitted_spans.push(sp);
+                    }
+                    gap_domains.push(dom);
                 }
-                gap_domains.push(dom);
             }
         }
         // INV-W8-7 pre-trim disjoint tandem-repeat gap-fill: reuse `primary_arc` plus any
@@ -3312,7 +3378,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     tandem_span,
                     &reuse_templates,
                     ctx,
-                    gap_fill_afdb,
+                    &mut lazy_afdb,
                 ) {
                     admitted_spans.push(tandem_span);
                     gap_domains.push(dom);
@@ -3329,7 +3395,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &admitted_spans,
             primary_surface_eligible,
             ctx,
-            gap_fill_afdb,
+            &mut lazy_afdb,
         )?;
         gap_domains.push(primary_dom);
         if !primary_surface_eligible

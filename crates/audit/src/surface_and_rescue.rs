@@ -1460,6 +1460,11 @@ pub(crate) fn merge_domain_completeness(
                 near_exact: ne_2,
             },
         ) => {
+            let sev1 = cur.is_severe_globular_truncation();
+            let sev2 = incoming.is_severe_globular_truncation();
+            if sev2 != sev1 {
+                return if sev2 { incoming } else { cur };
+            }
             let lhs = u32::from(m2) * u32::from(p50_1.max(1));
             let rhs = u32::from(m1) * u32::from(p50_2.max(1));
             if lhs < rhs
@@ -2479,6 +2484,31 @@ fn is_domain_globular_compact(
     }
 }
 
+#[inline]
+#[must_use]
+pub(crate) fn reconcile_window_domain_completeness(
+    cur: DomainCompleteness,
+    win_comp: DomainCompleteness,
+    high_id_3d_corroborates: bool,
+) -> DomainCompleteness {
+    let pdom_non_severe_trunc = matches!(cur, DomainCompleteness::TruncatedPdom { .. })
+        && !cur.is_severe_globular_truncation();
+    if pdom_non_severe_trunc
+        && (matches!(win_comp, DomainCompleteness::InteriorSseDeletion { .. })
+            || (high_id_3d_corroborates
+                && matches!(
+                    win_comp,
+                    DomainCompleteness::TruncatedTemplateFallback { .. }
+                )))
+    {
+        // INV-W8-8: never allow a non-severe `TruncatedPdom` (`!is_severe_globular_truncation()`)
+        // to shadow a 3D-DSSP-verified `InteriorSseDeletion` or high-ID `TruncatedTemplateFallback`.
+        win_comp
+    } else {
+        merge_domain_completeness(cur, win_comp)
+    }
+}
+
 fn update_window_domain_completeness<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     dom: &AdmittedDomainTemplate<'_>,
@@ -2526,15 +2556,12 @@ fn update_window_domain_completeness<S: VaultStorage>(
         ) == MaturePdbExemptionVerdict::ExemptPrecursorPfam
     {
         acc.domain_completeness = DomainCompleteness::Complete;
-    } else if high_id_3d_corroborates
-        && matches!(
-            win_comp,
-            DomainCompleteness::TruncatedTemplateFallback { .. }
-        )
-    {
-        acc.domain_completeness = win_comp;
     } else {
-        acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
+        acc.domain_completeness = reconcile_window_domain_completeness(
+            acc.domain_completeness,
+            win_comp,
+            high_id_3d_corroborates,
+        );
     }
 }
 

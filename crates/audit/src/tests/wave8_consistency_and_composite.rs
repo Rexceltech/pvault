@@ -223,6 +223,56 @@ fn wave8_b3_severe_globular_truncation_predicate_vs_natural_p10() {
         }
         .is_severe_globular_truncation()
     );
+    // R1 regression: severe TruncatedPdom MUST beat non-severe TruncatedPdom commutatively in
+    // `merge_domain_completeness` even when the non-severe variant has a lower `mapped/p50` ratio.
+    let non_severe_low_ratio = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 106,
+        family_p10_aa: 114,
+        family_p50_aa: 289,
+        near_exact: false,
+    };
+    let severe_higher_ratio = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 150,
+        family_p10_aa: 78,
+        family_p50_aa: 211,
+        near_exact: true,
+    };
+    assert!(!non_severe_low_ratio.is_severe_globular_truncation());
+    assert!(severe_higher_ratio.is_severe_globular_truncation());
+    assert_eq!(
+        crate::surface_and_rescue::merge_domain_completeness(
+            non_severe_low_ratio,
+            severe_higher_ratio,
+        ),
+        severe_higher_ratio
+    );
+    assert_eq!(
+        crate::surface_and_rescue::merge_domain_completeness(
+            severe_higher_ratio,
+            non_severe_low_ratio,
+        ),
+        severe_higher_ratio
+    );
+    // R1 regression: non-severe `TruncatedPdom` (e.g., 25-aa interior SSE deletion in a 220-aa
+    // domain where `195 >= 80% * 220`) MUST promote 3D-DSSP-verified `InteriorSseDeletion`.
+    let non_severe_near_exact = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 195,
+        family_p10_aa: 180,
+        family_p50_aa: 220,
+        near_exact: true,
+    };
+    let sse_del = DomainCompleteness::InteriorSseDeletion {
+        deleted_ss_aa: 18,
+        deleted_run_aa: 25,
+    };
+    assert!(!non_severe_near_exact.is_severe_globular_truncation());
+    let reconciled = crate::surface_and_rescue::reconcile_window_domain_completeness(
+        non_severe_near_exact,
+        sse_del,
+        false,
+    );
+    assert_eq!(reconciled, sse_del);
+    assert!(reconciled.is_severe_globular_truncation());
 }
 
 #[test]
