@@ -363,8 +363,9 @@ fn syn2_pyrrolysine_uag_recoding_warning() {
 
 #[test]
 fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
-    // Internal stop '*', trailing '*', X/B/Z vs U, alignment gaps, all-empty stops/gaps
-    let parsed = parse_audit_chains_tolerant(">q1\n---MK*LXBZU***---");
+    // Internal stop '*' truncates strictly before first '*' (INV-W7-7); pre-stop X/B/Z/U and
+    // alignment gaps are reported, while post-stop untranslated garbage is isolated.
+    let parsed = parse_audit_chains_tolerant(">q1\n---MKLXBZU*VWAX***---");
     let ascii: String = parsed.chains[0]
         .residues
         .iter()
@@ -376,7 +377,13 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
         .iter()
         .find(|d| d.code == AuditConflictCode::InternalStopCodon)
         .expect("stop");
-    assert_eq!(stop.spans, vec![cspan(3, 3)]);
+    assert_eq!(stop.spans, vec![cspan(7, 7)]);
+    assert!(
+        stop.message.contains("position(s) 11")
+            && stop.message.contains("7-aa pre-stop translated product"),
+        "{}",
+        stop.message
+    );
     let amb = parsed
         .observations
         .iter()
@@ -389,6 +396,16 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
             .observations
             .iter()
             .any(|d| d.code == AuditObservationCode::AlignmentGapsStripped)
+    );
+    // Post-stop X must NOT trigger AmbiguousResidueDetected when pre-stop prefix is clean.
+    let post_stop_clean = parse_audit_chains_tolerant(">q_clean\n---MK*LXBZU***---");
+    assert_eq!(post_stop_clean.chains[0].residues.len(), 2);
+    assert!(
+        !post_stop_clean
+            .observations
+            .iter()
+            .any(|d| d.code == AuditObservationCode::AmbiguousResidueDetected),
+        "post-stop ambiguous residues must be isolated from pre-stop anomaly counters"
     );
     assert!(
         !parse_audit_chains_tolerant(">q2\nMKLAVW*")

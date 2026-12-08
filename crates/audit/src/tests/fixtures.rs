@@ -241,6 +241,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             biology,
             one_d_ctx: OneDDiagnosticsContext::default(),
             post_sp_cys_count: chain.cys_count,
+            lipobox_cys_in_mature_unaccounted: 0,
             tm_spans: &[],
             liability_motifs,
             selenocysteine_positions: &[],
@@ -1212,6 +1213,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             biology,
             one_d_ctx: self.one_d_ctx,
             post_sp_cys_count: self.post_sp_cys_count.unwrap_or(self.chain.cys_count),
+            lipobox_cys_in_mature_unaccounted: 0,
             tm_spans: &self.tm_spans,
             liability_motifs: self.liability_motifs,
             selenocysteine_positions: self.selenocysteine_positions,
@@ -1276,7 +1278,7 @@ fn build_test_surface_eval_masks(
         cleavage_opts,
     );
     let has_sp = active_crop.signal_peptide_cleavage_pos.is_some();
-    let masks = crate::surface_and_rescue::build_surface_and_dipole_masks_for_bounds(
+    let masks = crate::surface_and_rescue::build_surface_topology_masks_for_bounds(
         &active_crop.topology_spans,
         active_crop.signal_peptide_cleavage_pos,
         seq_len,
@@ -1359,7 +1361,6 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
             spine: &spine,
             full_excised_mask: &topo_masks.excised,
             full_membrane_tm_mask: &topo_masks.membrane_tm,
-            full_dipole_mask: &topo_masks.dipole,
             labeled_domains: &[],
             pdom_bounds: PdomBoundsPresence::Absent,
             is_composite_windows: false,
@@ -1508,6 +1509,7 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
         Self {
             construct_slice: pvault_core::types::PolypeptideSlice::full_length(&[]),
             intent: ConstructCompartmentIntent::Cytosolic,
+            effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
             has_signal_peptide: false,
             sp_cleavage_pos: None,
             tm_helices: 0,
@@ -1596,6 +1598,9 @@ impl crate::chain_eval::SurfaceCysEval {
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
                 sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
                 excised_disulfide_partners: &[],
+                total_mature_cys_count: 0,
+                lipobox_cys_in_mature_unaccounted: 0,
+                active_site_free_cys_labels: &[],
             },
         )
     }

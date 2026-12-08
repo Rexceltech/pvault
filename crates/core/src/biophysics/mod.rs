@@ -28,43 +28,50 @@ use crate::types::{
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
-/// Standard IUPAC average isotopic amino acid residue masses in Daltons indexed by canonical `Residue` (`0..20`, `A..=Y`).
-pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
-    71.0788,  // A (0)
-    103.1388, // C (1)
-    115.0886, // D (2)
-    129.1155, // E (3)
-    147.1766, // F (4)
-    57.0519,  // G (5)
-    137.1411, // H (6)
-    113.1594, // I (7)
-    128.1741, // K (8)
-    113.1594, // L (9)
-    131.1926, // M (10)
-    114.1038, // N (11)
-    97.1167,  // P (12)
-    128.1307, // Q (13)
-    156.1875, // R (14)
-    87.0782,  // S (15)
-    101.1051, // T (16)
-    99.1326,  // V (17)
-    186.2132, // W (18)
-    163.176,  // Y (19)
-];
+/// Standard IUPAC average isotopic amino acid residue masses in Daltons indexed by canonical `Residue` (`0..20`, `A..=Y`),
+/// derived directly from the atomic-formula SSOT in [`exact_mass`] (`INV-W7-6`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Canonical amino acid average residue masses are in [57.0, 187.0] Da, exact to <= 1e-5 Da in f32"
+)]
+pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = {
+    let mut out = [0.0_f32; 20];
+    let mut i = 0usize;
+    while i < 20 {
+        out[i] = exact_mass::CANONICAL_RESIDUE_AVERAGE_MASS_F64[i] as f32;
+        i += 1;
+    }
+    out
+};
 
-/// Exact IUPAC average mass of terminal water ($\text{H}_2\text{O}$) in Daltons added to non-empty polypeptides.
-pub const TERMINAL_WATER_MASS_DA: f32 = 18.01528;
+/// Exact IUPAC average mass of terminal water ($\text{H}_2\text{O}$) in Daltons added to non-empty polypeptides,
+/// derived from the atomic-formula SSOT in [`exact_mass`] (`INV-W7-6`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Terminal H2O average mass (18.01528 Da) fits cleanly in finite f32"
+)]
+pub const TERMINAL_WATER_MASS_DA: f32 = exact_mass::TERMINAL_WATER_AVERAGE_MASS_F64 as f32;
 pub(super) const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
-/// Exact IUPAC average residue mass for Selenocysteine (`U`: `168.05 - 18.015 = 150.035 Da`, rounds to `150.04 Da`).
-pub const SELENOCYSTEINE_RESIDUE_MASS_DA: f32 = 150.035;
-/// Exact IUPAC average residue mass for Pyrrolysine (`O`: `255.313 - 18.015 = 237.298 Da`).
-pub const PYRROLYSINE_RESIDUE_MASS_DA: f32 = 237.298;
+/// Exact IUPAC average residue mass for Selenocysteine (`U`, `C3H5NOSe` = `150.0498 Da`),
+/// derived from [`exact_mass::SELENOCYSTEINE_AVERAGE_MASS_F64`] (`INV-W7-6`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Selenocysteine average residue mass (~150.0498 Da) fits cleanly in finite f32"
+)]
+pub const SELENOCYSTEINE_RESIDUE_MASS_DA: f32 = exact_mass::SELENOCYSTEINE_AVERAGE_MASS_F64 as f32;
+/// Exact IUPAC average residue mass for Pyrrolysine (`O`, `C12H19N3O2` = `237.30176 Da`),
+/// derived from [`exact_mass::PYRROLYSINE_AVERAGE_MASS_F64`] (`INV-W7-6`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Pyrrolysine average residue mass (~237.30176 Da) fits cleanly in finite f32"
+)]
+pub const PYRROLYSINE_RESIDUE_MASS_DA: f32 = exact_mass::PYRROLYSINE_AVERAGE_MASS_F64 as f32;
 /// Minimum possible IUPAC average residue mass in Daltons across all canonical and non-canonical residues (Glycine `G`).
-pub const MIN_RESIDUE_MASS_DA: f32 = 57.0519;
+pub const MIN_RESIDUE_MASS_DA: f32 = RESIDUE_AVERAGE_MASS_DA[5];
 /// Maximum possible IUPAC average residue mass in Daltons across all canonical and non-canonical residues (Pyrrolysine `O`).
 pub const MAX_RESIDUE_MASS_DA: f32 = PYRROLYSINE_RESIDUE_MASS_DA;
 /// Conservative upper bound in Daltons on any valid sequence up to `u16::MAX` (`65,535` aa),
-/// strictly `>= TERMINAL_WATER_MASS_DA + (u16::MAX as f32) * MAX_RESIDUE_MASS_DA` (`15,551,342.45 Da`)
+/// strictly `>= TERMINAL_WATER_MASS_DA + (u16::MAX as f32) * MAX_RESIDUE_MASS_DA` (`15,551,589.6 Da`)
 /// and `< 2^24` (`16,777,216.0`, exact in IEEE-754 `f32`, `INV-PYL-MW-SOUNDNESS-7`).
 pub const MAX_SEQ_MW_DA: f32 = 16_000_000.0;
 
@@ -72,10 +79,35 @@ const _: () = {
     let mut i = 0usize;
     while i < RESIDUE_AVERAGE_MASS_DA.len() {
         let m = RESIDUE_AVERAGE_MASS_DA[i];
+        let m_f64 = exact_mass::CANONICAL_RESIDUE_AVERAGE_MASS_F64[i];
+        let diff = (m as f64) - m_f64;
+        assert!(diff > -1e-4 && diff < 1e-4);
         assert!(m >= MIN_RESIDUE_MASS_DA);
         assert!(m <= MAX_RESIDUE_MASS_DA);
+        assert!((RESIDUE_MASS_TENTHS_FLOOR[i] as f64) <= m_f64 * 10.0);
+        assert!(m_f64 * 10.0 <= (RESIDUE_MASS_TENTHS_CEIL[i] as f64));
         i += 1;
     }
+    let u_diff =
+        (SELENOCYSTEINE_RESIDUE_MASS_DA as f64) - exact_mass::SELENOCYSTEINE_AVERAGE_MASS_F64;
+    assert!(u_diff > -1e-4 && u_diff < 1e-4);
+    let o_diff = (PYRROLYSINE_RESIDUE_MASS_DA as f64) - exact_mass::PYRROLYSINE_AVERAGE_MASS_F64;
+    assert!(o_diff > -1e-4 && o_diff < 1e-4);
+    let w_diff = (TERMINAL_WATER_MASS_DA as f64) - exact_mass::TERMINAL_WATER_AVERAGE_MASS_F64;
+    assert!(w_diff > -1e-4 && w_diff < 1e-4);
+    assert!(
+        (RESIDUE_MASS_TENTHS_FLOOR[23] as f64)
+            <= exact_mass::SELENOCYSTEINE_AVERAGE_MASS_F64 * 10.0
+    );
+    assert!(
+        exact_mass::SELENOCYSTEINE_AVERAGE_MASS_F64 * 10.0 <= (RESIDUE_MASS_TENTHS_CEIL[23] as f64)
+    );
+    assert!(
+        (RESIDUE_MASS_TENTHS_FLOOR[24] as f64) <= exact_mass::PYRROLYSINE_AVERAGE_MASS_F64 * 10.0
+    );
+    assert!(
+        exact_mass::PYRROLYSINE_AVERAGE_MASS_F64 * 10.0 <= (RESIDUE_MASS_TENTHS_CEIL[24] as f64)
+    );
     assert!(NON_CANONICAL_RESIDUE_MASS_DA >= MIN_RESIDUE_MASS_DA);
     assert!(NON_CANONICAL_RESIDUE_MASS_DA <= MAX_RESIDUE_MASS_DA);
     assert!(SELENOCYSTEINE_RESIDUE_MASS_DA >= MIN_RESIDUE_MASS_DA);
@@ -145,8 +177,8 @@ pub const RESIDUE_MASS_TENTHS_CEIL: [u32; Residue::COUNT] = [
     1100, // B
     1100, // Z
     1100, // J
-    1501, // U (150.035 Da exact Selenocysteine residue mass)
-    2373, // O (237.298 Da exact Pyrrolysine residue mass)
+    1501, // U (150.0498 Da exact Selenocysteine residue mass)
+    2374, // O (237.30176 Da exact Pyrrolysine residue mass; strictly sound for legacy 237.298 Da too)
     1100, // X
 ];
 

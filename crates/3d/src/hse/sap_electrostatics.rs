@@ -179,8 +179,7 @@ fn classify_sap_globular_statuses(
     for i in 0..len {
         let is_surface_excluded = input.is_surface_excluded_atom(i);
         let is_interface = is_mask_set(input.quaternary_interface_mask, i);
-        let is_dipole_excluded = is_surface_excluded || is_mask_set(input.dipole_exclude_mask, i);
-        if is_dipole_excluded
+        if is_surface_excluded
             || is_interface
             || !input
                 .quality_track

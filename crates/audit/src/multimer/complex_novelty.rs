@@ -12,8 +12,9 @@ use crate::chain_eval::frames::{
 use crate::dto::canonical_f32_bits;
 use crate::dto::{ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto};
 use crate::sibling_assembly::{
-    EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext, State0CaCache,
-    chains_belong_to_same_polymer_entity, select_physically_connected_assembly_chains,
+    EntityCandidateChains, MAX_UNMAPPED_HETEROMER_CONTACT_CHAINS, ResolvedAssemblyChain,
+    SiblingMatchContext, State0CaCache, chains_belong_to_same_polymer_entity,
+    select_physically_connected_assembly_chains_with_heteromer_veto,
 };
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ExperimentalResolution,
@@ -1403,12 +1404,107 @@ fn ingest_hits_by_stem(
     by_stem
 }
 
+fn collect_unmapped_assembly1_chains_for_homomer(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: &str,
+    mapped_ent: &StemPolymerEntity,
+    match_ctx: &mut SiblingMatchContext,
+) -> Vec<ResolvedAssemblyChain> {
+    let mapped_cids: BTreeSet<P3dChainId> = mapped_ent
+        .pdb_chains
+        .values()
+        .filter_map(|rec| rec.resolved.map(|rc| rc.source_cid))
+        .collect();
+    let seed_cid = mapped_cids.iter().next().copied();
+    let shared_entry_id = mapped_cids.iter().find_map(|&cid| {
+        let eid = p3d.assembly_entry_id(cid)?;
+        p3d.assembly_ops_for_entry(eid)
+            .iter()
+            .take(MAX_ASSEMBLY1_OPS_PER_ENTRY)
+            .any(is_valid_biomt_assembly1_op)
+            .then_some(eid)
+    });
+
+    if let Some(entry_id) = shared_entry_id {
+        let ops = p3d.assembly_ops_for_entry(entry_id);
+        let mut seen_keys: Vec<CanonicalSe3OpKey> = Vec::new();
+        let mut rows: Vec<(String, usize, ResolvedAssemblyChain)> = Vec::new();
+        for (op_idx, op) in ops.iter().take(MAX_ASSEMBLY1_OPS_PER_ENTRY).enumerate() {
+            if !is_valid_biomt_assembly1_op(op) {
+                continue;
+            }
+            let Some(src_cid) = P3dChainId::new(op.source_chain_id) else {
+                continue;
+            };
+            if mapped_cids.contains(&src_cid)
+                || seed_cid.is_some_and(|seed| {
+                    chains_belong_to_same_polymer_entity(p3d, seed, src_cid, match_ctx)
+                })
+            {
+                continue;
+            }
+            let key = CanonicalSe3OpKey::from_op(op);
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            seen_keys.push(key);
+            let raw_label = op.mate_chain_label_str();
+            let label = if raw_label.is_empty() {
+                pvault_core::types::SeqId::new(src_cid.get())
+                    .and_then(|sid| p3d.metadata().get_accession(sid).ok())
+                    .map_or_else(String::new, |acc| {
+                        split_colabfold_template_and_chain(&acc, src_cid.get()).1
+                    })
+            } else {
+                raw_label.to_owned()
+            };
+            let resolved = if op.is_exact_identity() {
+                ResolvedAssemblyChain::stored(src_cid)
+            } else {
+                ResolvedAssemblyChain::virtual_mate(src_cid, *op)
+            };
+            rows.push((label, op_idx, resolved));
+        }
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return rows
+            .into_iter()
+            .take(MAX_UNMAPPED_HETEROMER_CONTACT_CHAINS)
+            .map(|(_, _, rc)| rc)
+            .collect();
+    }
+
+    let mut candidates = enumerate_stem_prefix_chains(p3d, pdb_id);
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.get().cmp(&b.1.get())));
+    let mut out = Vec::with_capacity(MAX_UNMAPPED_HETEROMER_CONTACT_CHAINS);
+    for (_, cid, _) in candidates {
+        if out.len() >= MAX_UNMAPPED_HETEROMER_CONTACT_CHAINS {
+            break;
+        }
+        if p3d
+            .chain_assembly_meta(cid)
+            .is_some_and(|m| m.has_assembly1_meta() && !m.in_assembly1())
+        {
+            continue;
+        }
+        if mapped_cids.contains(&cid)
+            || seed_cid
+                .is_some_and(|seed| chains_belong_to_same_polymer_entity(p3d, seed, cid, match_ctx))
+        {
+            continue;
+        }
+        out.push(ResolvedAssemblyChain::stored(cid));
+    }
+    out
+}
+
 fn filter_homomer_crystal_packing_chains(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: &str,
     classes: &[QueryEquivalenceClass],
     entities: &[StemPolymerEntity],
     assignment: &[(usize, usize)],
     ca_cache: &mut State0CaCache,
+    match_ctx: &mut SiblingMatchContext,
 ) -> Option<BTreeMap<usize, BTreeSet<String>>> {
     let total_mappable: usize = assignment
         .iter()
@@ -1458,11 +1554,26 @@ fn filter_homomer_crystal_packing_chains(
             })
         })
         .collect();
-    Some(select_physically_connected_assembly_chains(
-        p3d,
-        &candidates,
-        ca_cache,
-    ))
+    let is_pure_homomer_query =
+        classes.len() == 1 && assignment.len() == 1 && classes[0].chain_indices.len() >= 2;
+    let mapped_ent_for_veto = is_pure_homomer_query
+        .then(|| assignment.first().and_then(|&(_, e)| entities.get(e)))
+        .flatten();
+    Some(
+        select_physically_connected_assembly_chains_with_heteromer_veto(
+            p3d,
+            &candidates,
+            ca_cache,
+            mapped_ent_for_veto.is_some(),
+            || {
+                mapped_ent_for_veto.map_or_else(Vec::new, |mapped_ent| {
+                    collect_unmapped_assembly1_chains_for_homomer(
+                        p3d, pdb_id, mapped_ent, match_ctx,
+                    )
+                })
+            },
+        ),
+    )
 }
 
 struct BipartiteAssembliesOutcome {
@@ -1641,10 +1752,12 @@ fn collect_bipartite_shared_pdb_assemblies(
         let allowed_opt = p3d_opt.and_then(|p3d| {
             filter_homomer_crystal_packing_chains(
                 p3d,
+                &pdb_id,
                 &classes,
                 &entities,
                 &assignment,
                 &mut ca_cache,
+                &mut match_ctx,
             )
         });
         let materialized = materialize_stem_subunit_mappings(

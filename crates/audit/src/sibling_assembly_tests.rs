@@ -299,6 +299,42 @@ fn contact_graph_compact_ca_cache_handles_nan_and_matches_backbone_contacts() {
     assert_ne!(uf.find(0), uf.find(3));
 }
 
+#[test]
+fn wave7_distinct_residue_quaternary_interface_floor_rejects_terminal_kiss() {
+    let mk_chain = |contact_count: usize, y_off: f32, tail_sign: f32| -> CachedChainCa {
+        let mut atoms = Vec::with_capacity(40);
+        for i in 0..40 {
+            let ca = if i < contact_count {
+                // Cluster `contact_count` residues tightly within 2.5 A so every pair is <= 8 A.
+                [(i as f32) * 0.5, y_off, 0.0]
+            } else {
+                // Place remaining residues far apart along opposite axes so tails cannot contact.
+                [tail_sign * (100.0 + (i as f32) * 3.8), y_off, 0.0]
+            };
+            atoms.push(BackboneResidueAtoms {
+                n: ca,
+                ca,
+                c: ca,
+                o: ca,
+                cb: ca,
+            });
+        }
+        CachedChainCa::from_backbone(&atoms).expect("finite")
+    };
+    let mut scratch = InterfaceContactScratch::default();
+    // 5 contacting residues on A vs 9 on B -> 45 pairs (>= 10), but min(5, 9) = 5 < 8 -> rejected!
+    let a5 = mk_chain(5, 0.0, 1.0);
+    let b9 = mk_chain(9, 4.0, -1.0);
+    assert!(!has_quaternary_interface_cached(&a5, &b9, &mut scratch));
+    let m59 = measure_interchain_ca_interface_cached(&a5, &b9, 100, 20, &mut scratch);
+    assert!(m59.pair_count >= MIN_QUATERNARY_CA_CONTACTS && m59.distinct_min() == 5);
+
+    // 8 contacting residues on both A and B -> >= 10 pairs AND min(8, 8) >= 8 -> accepted!
+    let a8 = mk_chain(8, 0.0, 1.0);
+    let b8 = mk_chain(8, 4.0, -1.0);
+    assert!(has_quaternary_interface_cached(&a8, &b8, &mut scratch));
+}
+
 use proptest::prelude::*;
 
 proptest! {

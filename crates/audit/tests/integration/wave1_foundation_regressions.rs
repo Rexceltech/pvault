@@ -400,11 +400,13 @@ fn wave1_req3_fail_closed_parent_parsing_and_ambiguous_residue_with_stop_and_o()
     let rep_ok = svc.audit_construct(&q_ok).expect("25-aa canonical parent");
     assert_eq!(rep_ok.chains[0].seq_len, 25);
 
-    let seq_mixed = format!("MACDE*XBFGHO{}", "ADEFGHI".repeat(8));
+    // Pre-stop X/B/O are retained and audited; internal `*` truncates before `*` (`INV-W7-7`).
+    let seq_mixed = format!("MACDEXBFGHO*{}", "ADEFGHI".repeat(8));
     let rep_mix = svc
         .audit_construct(&ConstructAuditQuery::new(&seq_mixed))
         .expect("mixed special chars");
     assert_coherent("wave1_req3_mixed", &rep_mix);
+    assert_eq!(rep_mix.chains[0].seq_len, 11);
     assert!(
         rep_mix.has_conflict_code(AuditConflictCode::InternalStopCodon),
         "{:?}",
@@ -429,11 +431,14 @@ fn wave1_req4_coord_map_zero_drift_consecutive_stops_high_gap_and_truncation() {
     let sto = build_deep_stockholm_cluster("REQ4_FAM", "P44444", &wt, &[]);
     let svc = build_sto_vault_service(tmp.path(), "req4", &sto);
 
-    let seq1 = format!("MACDE*XFGHO{}", "ADEFGHIKLM".repeat(5));
+    // Pre-stop `X` and `O` retain exact raw/expressed positions; internal `*` truncates strictly
+    // before `*` (`INV-W7-7`), isolating post-stop untranslated residues (`X` after `*` ignored).
+    let seq1 = format!("MACDEXFGHO*X{}", "ADEFGHIKLM".repeat(5));
     let rep1 = svc
         .audit_construct(&ConstructAuditQuery::new(&seq1))
         .expect("coord map audit");
     assert_coherent("wave1_req4_coord_map", &rep1);
+    assert_eq!(rep1.chains[0].seq_len, 10);
     let stop = rep1
         .conflicts
         .iter()
@@ -449,15 +454,14 @@ fn wave1_req4_coord_map_zero_drift_consecutive_stops_high_gap_and_truncation() {
         .iter()
         .find(|i| i.code == AuditConflictCode::PyrrolysineUagRecodingRisk)
         .expect("pyl");
-    assert!(stop.message.contains(" 6"), "{}", stop.message);
-    assert!(ambig.message.contains(" 7"), "{}", ambig.message);
-    // MACDE*XFGHO: `*` at raw 6 is stripped, `X` at raw 7 is retained as Residue::X (expressed 6),
-    // so `O` is raw 11 and expressed 10 -> `Pyl11 (expressed 10)`.
+    assert!(stop.message.contains(" 11"), "{}", stop.message);
+    assert!(ambig.message.contains(" 6"), "{}", ambig.message);
     assert!(
-        pyl.message.contains("Pyl11") && pyl.message.contains("expressed 10"),
-        "{}",
-        pyl.message
+        !ambig.message.contains(" 12"),
+        "post-stop X at raw 12 must be isolated: {}",
+        ambig.message
     );
+    assert!(pyl.message.contains("Pyl10"), "{}", pyl.message);
 
     let seq2 = format!("MACDE**FGHI{}", "ADEFGHIKLM".repeat(5));
     let rep2 = svc

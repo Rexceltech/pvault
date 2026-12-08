@@ -772,24 +772,36 @@ pub(crate) struct ChainTopologyClassifyInput<'a> {
     pub(crate) compartment_flags: CompartmentHintFlags,
 }
 
+/// Detects a canonical bacterial Signal Peptidase II (`LspA`) lipobox (`[LVI][ASTVI][GAS]C`;
+/// Juncker et al. 2003, *Protein Sci.* 12:1652–1662; PROSITE `PS51257`) completely within 1-based
+/// positions `12..=35` (e.g., `Lpp` `P69776` `LAGC` at `18..=21`), returning the 1-based position
+/// of the lipid-anchored `Cys` (`+1` lipobox thiol, `INV-W7-11`).
+#[must_use]
+pub(crate) fn detect_sp2_lipobox_cys_pos1(residues: &[Residue]) -> Option<ConstructPos1> {
+    let hi = residues.len().min(SP2_LIPOBOX_WIN_END0_EXCL);
+    let win = residues.get(SP2_LIPOBOX_WIN_START0..hi)?;
+    for (rel, w) in win.windows(4).enumerate() {
+        if matches!(w[0], Residue::L | Residue::V | Residue::I)
+            && matches!(
+                w[1],
+                Residue::A | Residue::S | Residue::T | Residue::V | Residue::I
+            )
+            && matches!(w[2], Residue::G | Residue::A | Residue::S)
+            && w[3] == Residue::C
+        {
+            let cys_pos1 = SP2_LIPOBOX_WIN_START0 + rel + 4;
+            return ConstructPos1::try_from_usize(cys_pos1);
+        }
+    }
+    None
+}
+
 /// Returns `true` iff `residues` contains a canonical bacterial Signal Peptidase II (`LspA`)
-/// lipobox (`[LVI][ASTVI][GAS]C`; Juncker et al. 2003, *Protein Sci.* 12:1652–1662; PROSITE
-/// `PS51257`) completely within 1-based positions `12..=35` (e.g., `Lpp` `P69776` `LAGC` at
-/// `18..=21`).
+/// lipobox (`[LVI][ASTVI][GAS]C`) completely within 1-based positions `12..=35`.
+#[inline]
 #[must_use]
 pub(crate) fn has_sp2_lipobox_in_n_term_window(residues: &[Residue]) -> bool {
-    let hi = residues.len().min(SP2_LIPOBOX_WIN_END0_EXCL);
-    residues.get(SP2_LIPOBOX_WIN_START0..hi).is_some_and(|win| {
-        win.windows(4).any(|w| {
-            matches!(w[0], Residue::L | Residue::V | Residue::I)
-                && matches!(
-                    w[1],
-                    Residue::A | Residue::S | Residue::T | Residue::V | Residue::I
-                )
-                && matches!(w[2], Residue::G | Residue::A | Residue::S)
-                && w[3] == Residue::C
-        })
-    })
+    detect_sp2_lipobox_cys_pos1(residues).is_some()
 }
 
 /// Closed 1-byte niche classification of chain membrane topology (`INV-W0-6`).
@@ -840,9 +852,29 @@ impl ChainTopologyClass {
     }
 }
 
+/// Single-authority Stage-1 classifier identifying whether a construct with an N-terminal
+/// Sec/SPI HMM hit belongs to a non-secretory eukaryotic organelle (mitochondrion/chloroplast
+/// transit peptide without secretory/ER/Golgi/periplasmic provenance and without a canonical
+/// engineered secretory leader; `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`, shared across `Secreted`
+/// `GPX4` and `Cytosolic` `RuBisCO P10795`).
+#[inline]
+#[must_use]
+pub(crate) const fn is_non_secretory_organelle_leader(
+    flags: CompartmentHintFlags,
+    has_homologous_provenance: bool,
+    has_pin_mismatch: bool,
+    has_canonical_leader: bool,
+) -> bool {
+    !has_pin_mismatch
+        && !has_canonical_leader
+        && has_homologous_provenance
+        && flags.is_organelle_non_secretory()
+}
+
 /// Single-authority signal-peptide classification resolved strictly via de novo 1D `SignalP-HMM`
-/// and `Hessa TM1`, homology/3D-anchored clamping, and Secreted-intent organelle transit-peptide
-/// conflict gating (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+/// and `Hessa TM1`, homology/3D-anchored clamping, von Heijne (1986) `SPase` I `(-3, -1)`
+/// cleavage-block detection (`INV-W7-8`), and organelle transit-peptide conflict gating
+/// (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ResolvedSignalPeptide {
     #[default]
@@ -854,9 +886,18 @@ pub(crate) enum ResolvedSignalPeptide {
     /// provenance) under `Secreted` intent; ER Signal Peptidase I cleavage is suppressed and
     /// `raw_span` records the exact expressed-frame cargo presequence span.
     OrganelleTransitConflict { raw_span: ConstructSpan1 },
+    /// Signal Peptidase I (`SPase` I) cleavage site is sterically/electrostatically blocked at
+    /// `-1` (`P1`) or `-3` (`P3`) under von Heijne (1986) (`INV-W7-8`); SP cleavage is withheld
+    /// and the intact uncleaved preprotein is retained.
+    CleavageBlocked {
+        raw_span: ConstructSpan1,
+        blocked_pos: ConstructPos1,
+        blocked_residue: Residue,
+        cleavage_slot: pvault_core::biophysics::SpCleavageBlockSlot,
+    },
 }
 
-const _: () = assert!(core::mem::size_of::<ResolvedSignalPeptide>() <= 8);
+const _: () = assert!(core::mem::size_of::<ResolvedSignalPeptide>() <= 12);
 
 impl ResolvedSignalPeptide {
     /// Builds [`Self`] from a localized cleavage coordinate (`None` -> [`Self::Absent`]).
@@ -880,9 +921,44 @@ impl ResolvedSignalPeptide {
     pub(crate) const fn cleavage_pos(self) -> Option<ConstructPos1> {
         match self {
             Self::Active { cleavage_pos } => Some(cleavage_pos),
-            Self::Absent | Self::OrganelleTransitConflict { .. } => None,
+            Self::Absent | Self::OrganelleTransitConflict { .. } | Self::CleavageBlocked { .. } => {
+                None
+            }
         }
     }
+}
+
+/// Checks whether `construct` retains `>= 60%` positional identity over WT Sec/SPI signal peptide
+/// `1..=wt_sp_end` (`>= 15`) while introducing a von Heijne (1986) forbidden residue at `-1` (`P1`)
+/// or `-3` (`P3`) that was NOT present in `wt` (`INV-W7-8`).
+#[must_use]
+pub(crate) fn detect_wt_anchored_spase_i_cleavage_block(
+    wt_residues: &[Residue],
+    construct_residues: &[Residue],
+    wt_sp_end: u16,
+) -> Option<(
+    ConstructPos1,
+    Residue,
+    pvault_core::biophysics::SpCleavageBlockSlot,
+)> {
+    let end = usize::from(wt_sp_end);
+    if end < 15 || wt_residues.len() < end || construct_residues.len() < end {
+        return None;
+    }
+    if pvault_core::biophysics::detect_spase_i_cleavage_block_at(wt_residues, wt_sp_end).is_some() {
+        return None;
+    }
+    let matches = wt_residues[..end]
+        .iter()
+        .zip(&construct_residues[..end])
+        .filter(|(a, b)| a == b)
+        .count();
+    if matches.saturating_mul(100) < end.saturating_mul(60) {
+        return None;
+    }
+    let (pos1, res, slot) =
+        pvault_core::biophysics::detect_spase_i_cleavage_block_at(construct_residues, wt_sp_end)?;
+    Some((ConstructPos1::new(pos1)?, res, slot))
 }
 
 /// Closed 1-byte immunoglobulin and engineered-antibody biology classification (`INV-1B-2`,

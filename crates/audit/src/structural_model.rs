@@ -1365,8 +1365,36 @@ impl ChainStructuralModel {
             None => (0, seq_len),
         };
         let mut modeled = vec![false; seq_len];
+        let mut low_plddt_finite = vec![false; seq_len];
         for dom in &self.domains {
-            mark_domain_modeled_residues(dom, &mut modeled);
+            if matches!(
+                dom.modality.disorder_overlay_policy(),
+                DisorderOverlayPolicy::PredictedSelf { .. }
+            ) {
+                low_plddt_finite.fill(false);
+                mark_domain_modeled_residues(dom, &mut modeled, Some(&mut low_plddt_finite));
+                for seg in dom.residue_map.segments() {
+                    let seg_s = seg.construct_start0.max(core_start0);
+                    let seg_e = seg.construct_start0.saturating_add(seg.len).min(core_end0);
+                    if seg_s < seg_e {
+                        bridge_isolated_predicted_plddt_flickers(
+                            &mut modeled,
+                            &low_plddt_finite,
+                            seg_s,
+                            seg_e,
+                            MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
+                        );
+                    }
+                }
+            }
+        }
+        for dom in &self.domains {
+            if matches!(
+                dom.modality.disorder_overlay_policy(),
+                DisorderOverlayPolicy::ExperimentalLiteralCoordinates
+            ) {
+                mark_domain_modeled_residues(dom, &mut modeled, None);
+            }
         }
         Some((modeled, core_start0, core_end0))
     }
@@ -1518,7 +1546,52 @@ const PLDDT_MODELED_FLOOR_GLOBULAR: u8 = 50;
 /// positives on globular loops.
 const PLDDT_MODELED_FLOOR_NON_GLOBULAR: u8 = 70;
 
-fn mark_domain_modeled_residues(dom: &ProjectedDomain3d, modeled: &mut [bool]) {
+/// Maximum contiguous predicted-model `pLDDT` flicker run (`<= 3 aa`) strictly flanked on BOTH
+/// sides by unmodeled/low-`pLDDT` residues that is bridged into the enclosing disordered span
+/// (`INV-W7-3`; prevents 1–3 aa AFDB flickers from shattering continuous IDRs like `FUS P35637`).
+const MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA: usize = 3;
+
+/// In-place $O(N)$ bridging of strictly interior `1..=max_flicker_aa` modeled flickers flanked on
+/// BOTH sides by finite low-`pLDDT` residues within `modeled[core_start0..core_end0]` (`INV-W7-3`).
+/// Never bridges across corrupted `NaN`/`Inf` atoms, inter-domain linker gaps, terminal anchors,
+/// or `>= max_flicker_aa + 1` folded elements.
+fn bridge_isolated_predicted_plddt_flickers(
+    modeled: &mut [bool],
+    low_plddt_finite: &[bool],
+    core_start0: usize,
+    core_end0: usize,
+    max_flicker_aa: usize,
+) {
+    let end = core_end0.min(modeled.len()).min(low_plddt_finite.len());
+    let start = core_start0.min(end);
+    let mut i = start;
+    while i < end {
+        if !modeled[i] {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < end && modeled[i] {
+            i += 1;
+        }
+        let run_end = i;
+        let run_len = run_end - run_start;
+        if run_len <= max_flicker_aa
+            && run_start > start
+            && run_end < end
+            && low_plddt_finite[run_start - 1]
+            && low_plddt_finite[run_end]
+        {
+            modeled[run_start..run_end].fill(false);
+        }
+    }
+}
+
+fn mark_domain_modeled_residues(
+    dom: &ProjectedDomain3d,
+    modeled: &mut [bool],
+    mut low_plddt_finite: Option<&mut [bool]>,
+) {
     let seq_len = modeled.len();
     let policy = dom.modality.disorder_overlay_policy();
     let quality = dom.template.quality_track();
@@ -1543,34 +1616,17 @@ fn mark_domain_modeled_residues(dom: &ProjectedDomain3d, modeled: &mut [bool]) {
             let is_modeled = match policy {
                 DisorderOverlayPolicy::ExperimentalLiteralCoordinates => true,
                 DisorderOverlayPolicy::PredictedSelf { floor } => {
-                    is_predicted_atom_modeled_with_floor(quality, a_idx, floor)
+                    quality.is_predicted_modeled_at(a_idx, floor)
                 }
             };
             if is_modeled {
                 modeled[q0] = true;
+            } else if let Some(low_mask) = low_plddt_finite.as_deref_mut()
+                && q0 < low_mask.len()
+            {
+                low_mask[q0] = true;
             }
         }
-    }
-}
-
-/// Checks whether a predicted atom meets `plddt >= min_plddt` (`50` on compact globular folds per
-/// Jumper et al. 2021; `70` on `NonGlobularExtended` chains per Piovesan et al. 2022).
-/// `UNANNOTATED_PLDDT_SENTINEL` (`> 100`), truncated `quality_q`, and `Unannotated` are treated
-/// as coordinate-present modeled (`INV-2`).
-#[inline]
-#[must_use]
-fn is_predicted_atom_modeled_with_floor(
-    quality: pvault_3d::PerResidue3dQuality<'_>,
-    a_idx: usize,
-    min_plddt: u8,
-) -> bool {
-    match quality {
-        pvault_3d::PerResidue3dQuality::PredictedPlddt(q) => q
-            .get(a_idx)
-            .and_then(|&raw| pvault_core::types::decode_predicted_plddt_q(raw))
-            .is_none_or(|plddt| plddt >= min_plddt),
-        pvault_3d::PerResidue3dQuality::Unannotated
-        | pvault_3d::PerResidue3dQuality::ExperimentalHalfBFactor(_) => true,
     }
 }
 
@@ -2327,17 +2383,15 @@ fn predicted_window_meets_plddt70_floor(
     proj: &AtomConstructProjection,
     win_len: usize,
 ) -> bool {
-    if win_len == 0 {
+    let quality = p3d.quality_track();
+    if win_len == 0 || !quality.is_predicted() {
         return false;
     }
-    let pvault_3d::PerResidue3dQuality::PredictedPlddt(q) = p3d.quality_track() else {
-        return false;
-    };
     let mut high_conf = 0usize;
     for local_q0 in 0..win_len {
         if let Some(a_idx) = proj.construct_to_atom_usize(local_q0)
-            && let Some(&raw) = q.get(a_idx)
-            && pvault_core::types::decode_predicted_plddt_q(raw)
+            && quality
+                .decoded_predicted_plddt_at(a_idx)
                 .is_some_and(|plddt| plddt >= PLDDT_MODELED_FLOOR_NON_GLOBULAR)
         {
             high_conf += 1;
@@ -2354,19 +2408,16 @@ fn afdb_track_contradicts_folded_residue_map(
     residue_map: &DomainResidueMap,
 ) -> bool {
     let span_len = residue_map.domain_len();
-    if span_len == 0 {
+    let quality = afdb_track.p3d.quality_track();
+    if span_len == 0 || !quality.is_predicted() {
         return false;
     }
-    let pvault_3d::PerResidue3dQuality::PredictedPlddt(q) = afdb_track.p3d.quality_track() else {
-        return false;
-    };
     let mut mapped = 0usize;
     let mut high_conf = 0usize;
     for seg in residue_map.segments() {
         for q0 in seg.construct_start0..seg.construct_end0() {
             if let Some(a_idx) = afdb_track.projection.construct_to_atom_usize(q0)
-                && let Some(&raw) = q.get(a_idx)
-                && let Some(plddt) = pvault_core::types::decode_predicted_plddt_q(raw)
+                && let Some(plddt) = quality.decoded_predicted_plddt_at(a_idx)
             {
                 mapped += 1;
                 if plddt >= PLDDT_MODELED_FLOOR_NON_GLOBULAR {
@@ -2387,9 +2438,10 @@ fn afdb_track_contradicts_mapped_residues(
     residue_map: &DomainResidueMap,
     proj: &AtomConstructProjection,
 ) -> bool {
-    let pvault_3d::PerResidue3dQuality::PredictedPlddt(q) = afdb_track.p3d.quality_track() else {
+    let quality = afdb_track.p3d.quality_track();
+    if !quality.is_predicted() {
         return false;
-    };
+    }
     let mut mapped = 0usize;
     let mut high_conf = 0usize;
     for seg in residue_map.segments() {
@@ -2400,8 +2452,7 @@ fn afdb_track_contradicts_mapped_residues(
             }
             let q0 = seg.construct_start0 + rel;
             if let Some(a_idx) = afdb_track.projection.construct_to_atom_usize(q0)
-                && let Some(&raw) = q.get(a_idx)
-                && let Some(plddt) = pvault_core::types::decode_predicted_plddt_q(raw)
+                && let Some(plddt) = quality.decoded_predicted_plddt_at(a_idx)
             {
                 mapped += 1;
                 if plddt >= PLDDT_MODELED_FLOOR_NON_GLOBULAR {
@@ -2468,10 +2519,7 @@ fn window_template_passes_fold_authority_with_policy(
                 heteromeric,
                 afdb_track,
             )
-    } else if matches!(
-        p3d.quality_track(),
-        pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
-    ) {
+    } else if p3d.quality_track().is_predicted() {
         predicted_window_meets_plddt70_floor(p3d, proj, win_len)
     } else {
         false

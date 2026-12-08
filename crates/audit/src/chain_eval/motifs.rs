@@ -234,6 +234,7 @@ pub(crate) use crate::structural_model::ExpPdbCoverageAuthority;
 pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) construct_slice: PolypeptideSlice<'a>,
     pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) effective_host: pvault_core::biophysics::EffectiveExpressionHost,
     pub(crate) has_signal_peptide: bool,
     pub(crate) sp_cleavage_pos: Option<ConstructPos1>,
     pub(crate) tm_helices: u8,
@@ -413,6 +414,7 @@ pub(super) fn partition_and_merge_chain_motifs(
     let ctx = ContextualMotifContext {
         construct_slice: input.chain.as_polypeptide_slice(),
         intent: input.query.intent,
+        effective_host: input.query.policy().effective_host,
         has_signal_peptide: bio.has_signal_peptide,
         sp_cleavage_pos,
         tm_helices: bio.tm_helices,
@@ -661,6 +663,11 @@ fn append_curated_liability_motifs(
         if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
             continue;
         }
+        // INV-W7-9: suppress strictly eukaryotic Golgi/secretory/ECM liability motifs
+        // (`@furin_cleavage`, `@c_term_lys_clipping`, `@integrin_rgd`) in prokaryotic `E. coli`.
+        if ctx.effective_host.is_ecoli() && hit.motif_id.is_eukaryotic_host_only() {
+            continue;
+        }
         let prefix = format!("@{} (", hit.motif_id.as_str());
         if liability_motifs
             .iter()
@@ -684,9 +691,16 @@ fn append_curated_liability_motifs(
                 if overlaps_metal {
                     continue;
                 }
-                // INV-COF-SSOT-REDOX-3: suppress any `CxxC` span whose both thiol endpoints
-                // (`start` and `end`) are proven 3D redox-occupied (disulfide-bridged or
-                // metal-coordinated) so genuine secondary free `CxxC` sites can still surface.
+                // INV-COF-SSOT-REDOX-3 & INV-W7-9: suppress any `CxxC` span when EITHER endpoint
+                // (`start` or `end`) is metal-coordinated (e.g., `FDX1 P10109` `[2Fe-2S]` Cys152
+                // adjacent to free Cys155), OR when both thiol endpoints are proven 3D
+                // redox-occupied (disulfide-bridged or metal-coordinated).
+                let either_cys_metal = !ctx.metal_coordinated_residues.is_empty()
+                    && (ctx.metal_coordinated_residues.contains(&sp.start())
+                        || ctx.metal_coordinated_residues.contains(&sp.end()));
+                if either_cys_metal {
+                    continue;
+                }
                 let both_cys_occupied = !ctx.redox_occupied_cys_1based.is_empty()
                     && ctx
                         .redox_occupied_cys_1based
@@ -1031,6 +1045,14 @@ fn collect_matched_catalog_motif(
         // Single `@free_dithiol_cx2c`, `@n_glycosylation`, and `@hydrophobic_patch_6` emitter
         // (`INV-COF-SSOT-REDOX-3`, `P1-4`): defer all three to `append_curated_liability_motifs`.
         if m.id == "free_dithiol_cx2c" || m.id == "n_glycosylation" || m.id == "hydrophobic_patch_6"
+        {
+            return;
+        }
+        if ctx.effective_host.is_ecoli()
+            && matches!(
+                m.id.as_str(),
+                "furin_cleavage" | "furin_linker" | "c_term_lys_clipping" | "integrin_rgd"
+            )
         {
             return;
         }
@@ -1385,6 +1407,7 @@ const SECRETED_FURIN_LINKER_MAX_LEN: usize = 60;
 pub(super) struct SecretedFurinScanCtx<'a> {
     pub(super) expressed_residues: &'a [Residue],
     pub(super) intent: ConstructCompartmentIntent,
+    pub(super) effective_host: pvault_core::biophysics::EffectiveExpressionHost,
     pub(super) domains: &'a [crate::dto::ConstructDomainSpanDto],
     pub(super) projected_domains_3d: &'a [crate::structural_model::ProjectedDomain3d],
     /// Expressed-frame Stage-2 alignment columns (already rebased by `rebase_stage2_and_stage3`
@@ -1854,6 +1877,7 @@ pub(super) fn append_secreted_synthetic_linker_furin_motifs(
     out: &mut Vec<StructuredLiabilityMotif>,
 ) {
     if ctx.intent != ConstructCompartmentIntent::Secreted
+        || ctx.effective_host.is_ecoli()
         || ctx.expressed_residues.len() < SECRETED_FURIN_LINKER_MIN_LEN
     {
         return;

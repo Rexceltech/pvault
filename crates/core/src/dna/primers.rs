@@ -691,8 +691,67 @@ fn cross_dimer_3prime_penalty(fwd: &PrimerCandidate, rev: &PrimerCandidate) -> f
     stem_dimer_penalty(max_stem, both_3p)
 }
 
-/// Computes single-primer quality adjustments (3' GC clamp, 40–60% GC band, 3' self-dimer, and
-/// 3' intramolecular hairpin) strictly on the annealing core.
+/// Returns `true` iff a candidate primer annealing core (`<= 32 bp` encoded `0..4`) contains a
+/// low-complexity or tandem-repeat slippage hazard (`>= 4 bp` homopolymer run, `>= 3` tandem
+/// copies of any 2-bp or 3-bp repeat unit, or single-base dominance `>= 60%`, `INV-W7-14`).
+#[must_use]
+pub fn primer_has_low_complexity_or_tandem_repeat(codes: &[u8]) -> bool {
+    let n = codes.len();
+    if n < 4 {
+        return false;
+    }
+    let mut counts = [0usize; 4];
+    let mut run = 1usize;
+    let first = usize::from(codes[0]);
+    if first < 4 {
+        counts[first] += 1;
+    }
+    for i in 1..n {
+        let c = usize::from(codes[i]);
+        if c < 4 {
+            counts[c] += 1;
+        }
+        if codes[i] == codes[i - 1] {
+            run += 1;
+            if run >= 4 {
+                return true;
+            }
+        } else {
+            run = 1;
+        }
+    }
+    let max_base = counts.into_iter().max().unwrap_or(0);
+    if max_base.saturating_mul(5) >= n.saturating_mul(3) {
+        return true;
+    }
+    // Dinucleotide tandem repeat: >= 3 consecutive copies (`>= 6 bp`, e.g., `ACACAC`).
+    for i in 0..n.saturating_sub(5) {
+        if codes[i] == codes[i + 2]
+            && codes[i + 1] == codes[i + 3]
+            && codes[i] == codes[i + 4]
+            && codes[i + 1] == codes[i + 5]
+        {
+            return true;
+        }
+    }
+    // Trinucleotide tandem repeat: >= 3 consecutive copies (`>= 9 bp`, e.g., `CAGCAGCAG`).
+    for i in 0..n.saturating_sub(8) {
+        if codes[i] == codes[i + 3]
+            && codes[i + 1] == codes[i + 4]
+            && codes[i + 2] == codes[i + 5]
+            && codes[i] == codes[i + 6]
+            && codes[i + 1] == codes[i + 7]
+            && codes[i + 2] == codes[i + 8]
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes single-primer quality adjustments (3' GC clamp, 40–60% GC band, 3' self-dimer,
+/// 3' intramolecular hairpin, and low-complexity / tandem-repeat slippage penalty) strictly on the
+/// annealing core (`INV-W7-14`).
 fn single_primer_quality_penalty(codes: &[u8], gc_pct: f32) -> f64 {
     let len = codes.len();
     let mut pen = 0.0f64;
@@ -706,6 +765,27 @@ fn single_primer_quality_penalty(codes: &[u8], gc_pct: f32) -> f64 {
     }
     if !(40.0..=60.0).contains(&gc_pct) {
         pen += 0.25;
+    }
+    if primer_has_low_complexity_or_tandem_repeat(codes) {
+        pen += 1.25;
+    }
+    // Penalize tandem/homopolymer slippage specifically anchored at the 3' priming end (`>= 4 bp`
+    // homopolymer, `>= 3x` dinucleotide, or `>= 3x` trinucleotide repeat) so extension steers
+    // onto a unique 3' anchor without perturbing ordinary coding sequences (`INV-W7-14`).
+    let tail_homopol4 = len >= 4
+        && codes[len - 4] == codes[len - 3]
+        && codes[len - 3] == codes[len - 2]
+        && codes[len - 2] == codes[len - 1];
+    let tail_dinuc3 = len >= 6 && {
+        let t = &codes[len - 6..];
+        t[0] == t[2] && t[1] == t[3] && t[0] == t[4] && t[1] == t[5]
+    };
+    let tail_trinuc3 = len >= 9 && {
+        let t = &codes[len - 9..];
+        t[0] == t[3] && t[1] == t[4] && t[2] == t[5] && t[0] == t[6] && t[1] == t[7] && t[2] == t[8]
+    };
+    if tail_homopol4 || tail_dinuc3 || tail_trinuc3 {
+        pen += 6.0;
     }
     let (self_stem, self_both_3p) = max_3prime_duplex_stem(codes, codes);
     pen += stem_dimer_penalty(self_stem, self_both_3p);

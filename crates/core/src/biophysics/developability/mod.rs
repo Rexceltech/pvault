@@ -566,7 +566,7 @@ pub fn compute_molecular_weight_da_with_disulfides(
     intent: ConstructCompartmentIntent,
     proven_disulfide_pairs: u16,
 ) -> f32 {
-    let reduced_mw = f64::from(comp.molecular_weight_da());
+    let reduced_mw = comp.molecular_weight_da_f64();
     if reduced_mw <= 0.0 {
         return 0.0;
     }
@@ -1158,11 +1158,13 @@ fn initial_n_term_cleavage_state(
     reason = "seq_len is clamped to <= u16::MAX so all cleavage indices fit u16"
 )]
 fn resolve_cleavage_and_core_bounds(
-    seq_len: usize,
+    slice: &[crate::types::Residue],
     cassette: super::cassette::TerminalCassetteScan,
     secreted_localized_sp: LocalizedSignalPeptide,
     large_n_fusion_tag: Option<LargeFusionTagHit>,
 ) -> ResolvedCleavageBounds {
+    let seq_len = slice.len();
+    let search_bounds = cassette.search_cargo_bounds(slice);
     let mut detected_tags = cassette.detected_tags;
     let native_secreted_sp = insert_localized_sp_tag(&mut detected_tags, secreted_localized_sp);
     let canonical_leader = cassette.canonical_leader;
@@ -1212,11 +1214,15 @@ fn resolve_cleavage_and_core_bounds(
     } else {
         None
     };
-    let mut core_s0 = cassette
-        .n_synthetic_end
+    // INV-W7-5: derive target_core_span directly from `cassette.search_cargo_bounds(slice)` so
+    // `target_core_span`, `surface_audit.template_coverage_pct`, `unmodeled_3d_spans`, and
+    // `PDB_ALREADY_SOLVED` remain 100% synchronized even when an N- or C-terminal protease site is
+    // sterically blocked (`P1' == Pro`), while keeping `mature_span` uncleaved.
+    let mut core_s0 = search_bounds
+        .start
         .max(n_state.mature_start)
         .max(n_state.large_n_core_end);
-    let mut core_e0 = cassette.c_synthetic_start.min(mature_end);
+    let mut core_e0 = search_bounds.end.min(mature_end);
     let min_core = MIN_MATURE_CORE_LEN.min(mature_end.saturating_sub(n_state.mature_start));
     if core_e0.saturating_sub(core_s0) < min_core {
         core_s0 = n_state.mature_start;
@@ -1321,7 +1327,7 @@ pub fn resolve_cleavage_bounds_with_options(
         super::fusion_tags::detect_blocked_builtin_fusion_site(clamped_poly, options.sp_override)
     });
     Some(resolve_cleavage_and_core_bounds(
-        seq_len,
+        slice,
         cassette,
         secreted_localized_sp,
         effective_large_n_fusion,

@@ -835,7 +835,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let is_monomer = parsed.chains.len() == 1;
         let mut items = Vec::with_capacity(parsed.chains.len());
         for (idx, chain) in parsed.chains.iter().enumerate() {
-            Self::validate_chain_residue_len(chain.residues.len())?;
             let ingress = parsed
                 .chain_ingress
                 .get(idx)
@@ -843,12 +842,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .unwrap_or(ChainIngressClass::ValidProtein);
             match ingress {
                 ChainIngressClass::ShortCircuited(reason) => {
+                    if reason != crate::chain_eval::ShortCircuitReason::LeadingInternalStopCodon {
+                        Self::validate_chain_residue_len(chain.residues.len())?;
+                    }
                     items.push(PreparedChainState::ShortCircuited {
                         expressed_chain: chain.clone(),
                         reason,
                     });
                 }
                 ChainIngressClass::ValidProtein => {
+                    Self::validate_chain_residue_len(chain.residues.len())?;
                     let coord_map = parsed.coord_maps.get(idx).cloned().unwrap_or_else(|| {
                         fasta_input::RawToExpressedCoordMap::identity(chain.residues.len())
                     });
@@ -1742,6 +1745,7 @@ struct ComplexEvalInputs<'a> {
 struct ComplexEvalOutcome {
     pairing_eval: multimer::ComplexPairingEvaluation,
     cofactors: Vec<dto::CofactorAnnotationDto>,
+    covalent_chain_buffer_audits: Vec<(usize, pvault_core::biophysics::IsoelectricBufferAuditDto)>,
 }
 
 impl<S: VaultStorage> AuditSvc<'_, S> {
@@ -1763,6 +1767,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     },
                 },
                 cofactors: Vec::new(),
+                covalent_chain_buffer_audits: Vec::new(),
             };
         }
         let valid_summaries_owned = (!ctx.valid_subset.all_chains_valid).then(|| {
@@ -1783,18 +1788,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             policy,
             raw_sink,
         );
-        diagnostics::multimer::emit_complex_isoelectric_and_buffer_diagnostics(
-            &diagnostics::multimer::ComplexBufferEvalInput {
-                chain_summaries: ctx.chain_summaries,
-                valid_indices: &ctx.valid_subset.valid_indices,
-                stoichiometry: ctx.valid_subset.stoichiometry,
-                cargo_core_classes: ctx.full_partition,
-                expressed_identity_classes: ctx.expressed_partition,
-                covalent_disulfide_edges: ctx.covalent_disulfide_edges,
-                intent: policy.intent,
-            },
-            raw_sink,
-        );
+        let covalent_chain_buffer_audits =
+            diagnostics::multimer::emit_complex_isoelectric_and_buffer_diagnostics(
+                &diagnostics::multimer::ComplexBufferEvalInput {
+                    chain_summaries: ctx.chain_summaries,
+                    valid_indices: &ctx.valid_subset.valid_indices,
+                    stoichiometry: ctx.valid_subset.stoichiometry,
+                    cargo_core_classes: ctx.full_partition,
+                    expressed_identity_classes: ctx.expressed_partition,
+                    covalent_disulfide_edges: ctx.covalent_disulfide_edges,
+                    intent: policy.intent,
+                },
+                raw_sink,
+            );
         let pairing_ctx = MultimerPairingContext {
             vault_name: ctx.audit.query.vault_name,
             vault_depth: ctx.vault_depth,
@@ -1823,6 +1829,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         ComplexEvalOutcome {
             pairing_eval,
             cofactors,
+            covalent_chain_buffer_audits,
         }
     }
 
@@ -2072,6 +2079,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut novelty_eval,
             &mut raw_sink,
         );
+        // INV-W7-10: Reconcile canonical non-stub member chains' full `buffer_audit` (including
+        // `charge_curve_ph55_95`, prior to `finalize_normalized_report` detail projection) to the
+        // covalently disulfide-linked component's `IsoelectricBufferAuditDto`, preserving monomer
+        // `cleavage_profile.mature_pi` untouched.
+        for &(rep_idx, comp_audit) in &complex_eval.covalent_chain_buffer_audits {
+            if let Some(ch) = chains.get_mut(rep_idx)
+                && ch.identical_to_chain_id.is_none()
+            {
+                ch.buffer_audit = Some(comp_audit);
+            }
+        }
 
         let batch_dms = self.finalize_optional_primary_batch_and_dms(
             input,

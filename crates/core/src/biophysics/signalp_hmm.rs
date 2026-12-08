@@ -563,6 +563,74 @@ pub fn detect_prokaryotic_lipobox_cys_pos1_residues(
     detect_prokaryotic_lipobox_cys_pos1(&codes[..lim])
 }
 
+/// Closed 1-byte cleavage-motif slot identifying which position of the von Heijne (1986)
+/// `(-3, -1)` Signal Peptidase I recognition rule was disrupted (`INV-W7-8`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SpCleavageBlockSlot {
+    /// Position `-1` (`P1`, immediately upstream of the scissile bond; requires small neutral residue).
+    MinusOneP1 = 1,
+    /// Position `-3` (`P3`, three residues upstream of the scissile bond; forbids charged/aromatic/Pro).
+    MinusThreeP3 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SpCleavageBlockSlot>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SpCleavageBlockSlot>>() == 1);
+
+impl SpCleavageBlockSlot {
+    #[inline]
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::MinusOneP1 => "-1 (P1)",
+            Self::MinusThreeP3 => "-3 (P3)",
+        }
+    }
+}
+
+/// Returns `true` iff `r` is biochemically forbidden at the Signal Peptidase I `-1` (`P1`) or `-3`
+/// (`P3`) cleavage-recognition position under the von Heijne (1986) `(-3, -1)` rule (*Nucleic Acids
+/// Res.* 14(11):4683–4690; charged `{R, K, D, E}`, bulky aromatic `{W, Y, F, H}`, or helix-breaking
+/// `{P}` sidechains abolish `SPase` I cleavage).
+#[inline]
+#[must_use]
+pub const fn is_spase_i_forbidden_cleavage_residue(r: crate::types::Residue) -> bool {
+    use crate::types::Residue as R;
+    matches!(
+        r,
+        R::R | R::K | R::D | R::E | R::W | R::Y | R::F | R::H | R::P
+    )
+}
+
+/// Checks whether a candidate 1-based Sec/SPI cleavage position `sp_end_1based` (`>= 15`) on
+/// `residues` is sterically/electrostatically blocked at `-1` (`P1`) or `-3` (`P3`) under
+/// von Heijne's (1986) Signal Peptidase I rule (`INV-W7-8`).
+///
+/// Checks `-1` (`P1`) before `-3` (`P3`), returning `Some((blocked_pos_1based, residue, slot))`.
+#[must_use]
+pub fn detect_spase_i_cleavage_block_at(
+    residues: &[crate::types::Residue],
+    sp_end_1based: u16,
+) -> Option<(u16, crate::types::Residue, SpCleavageBlockSlot)> {
+    let end = usize::from(sp_end_1based);
+    if end < SIGNALP_HMM_MIN_CLEAVAGE_POS || end > residues.len() {
+        return None;
+    }
+    let p1_res = residues[end - 1];
+    if is_spase_i_forbidden_cleavage_residue(p1_res) {
+        return Some((sp_end_1based, p1_res, SpCleavageBlockSlot::MinusOneP1));
+    }
+    let p3_res = residues[end - 3];
+    if is_spase_i_forbidden_cleavage_residue(p3_res) {
+        return Some((
+            sp_end_1based.saturating_sub(2),
+            p3_res,
+            SpCleavageBlockSlot::MinusThreeP3,
+        ));
+    }
+    None
+}
+
 fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
     let lim = codes.len();
     let mut sp = SpBranchState::new();

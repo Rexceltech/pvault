@@ -1562,6 +1562,18 @@ impl CuratedLiabilityMotifId {
             Self::NLinkedGlycosylation | Self::IntegrinRgd | Self::CTermLysClipping
         )
     }
+
+    /// Returns `true` iff this liability motif reflects strictly eukaryotic ER/Golgi/ECM biology
+    /// (OST N-glycosylation, mammalian carboxypeptidase B C-term Lys clipping, metazoan RGD
+    /// integrin binding) and must be suppressed under prokaryotic *E. coli* expression (`INV-W7-9`).
+    #[inline]
+    #[must_use]
+    pub const fn is_eukaryotic_host_only(self) -> bool {
+        matches!(
+            self,
+            Self::NLinkedGlycosylation | Self::IntegrinRgd | Self::CTermLysClipping
+        )
+    }
 }
 
 /// Matched curated construct liability entry returned by [`scan_curated_construct_liability_motifs`].

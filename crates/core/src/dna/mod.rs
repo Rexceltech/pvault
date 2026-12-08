@@ -37,7 +37,8 @@ pub use primers::{
     DuplexAnnealingMode, MAX_CUSTOM_OVERHANG_LEN, MAX_PRIMER_LEN, MAX_PRIMER_TM_DIFF_C,
     MIN_PRIMER_LEN, PcrBufferConditions, PrimerDirection, PrimerOverhangPreset,
     SANTALUCIA_NN_DH_Q10, SANTALUCIA_NN_DS_Q10, TARGET_PRIMER_TM_C, design_cloning_primers,
-    owczarzy_2008_tm_c, santalucia_1998_tm_c, validate_custom_overhang,
+    owczarzy_2008_tm_c, primer_has_low_complexity_or_tandem_repeat, santalucia_1998_tm_c,
+    validate_custom_overhang,
 };
 use transl_tables::{
     AA_SYNONYM_COUNT, AA_SYNONYMOUS_CODONS, BASE_DEC_LUT, BASE_ENC_LUT, CODON_STR_TABLE,

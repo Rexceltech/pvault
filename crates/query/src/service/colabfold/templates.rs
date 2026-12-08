@@ -794,6 +794,28 @@ pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
     meets_global_cov || meets_local_domain || meets_short_high_id
 }
 
+/// Extends [`passes_template_hit_gate`] with the Wave 7 low-complexity aligned-region admission
+/// gate (`INV-W7-13`), rejecting homopolymer/poly-Ala PDB hits (`1WFB`/`1Y03`) whose aligned
+/// query region has Shannon entropy `< 1.2 bits` or single-residue dominance `>= 65%`.
+#[inline]
+#[must_use]
+fn passes_template_hit_gate_for_query(
+    h: &P3dStructuralSearchHitDto,
+    query_residues: &[Residue],
+) -> bool {
+    if !passes_template_hit_gate(h) {
+        return false;
+    }
+    let s0 = usize::from(h.query_span.start_1based().saturating_sub(1)).min(query_residues.len());
+    let e0 = usize::from(h.query_span.end_1based()).min(query_residues.len());
+    let aligned_slice = if s0 < e0 {
+        &query_residues[s0..e0]
+    } else {
+        query_residues
+    };
+    !pvault_core::biophysics::is_low_complexity_template_region(aligned_slice)
+}
+
 #[inline]
 fn resolve_with_experimental_fallback(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
@@ -1488,7 +1510,7 @@ impl<S: VaultStorage> VaultService<S> {
                     proj_atoms,
                     &eval_cids,
                 );
-                mode1_hits.retain(passes_template_hit_gate);
+                mode1_hits.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
 
                 if !pssm_candidates.is_empty() {
                     let surviving_cids: HashSet<u32> =
@@ -1514,7 +1536,7 @@ impl<S: VaultStorage> VaultService<S> {
                     None,
                     direct_cids,
                 );
-                direct_hits.retain(passes_template_hit_gate);
+                direct_hits.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
                 let pssm_hits = p3d.materialize_pssm_template_hits(&pssm_candidates, None);
                 merge_mode2_direct_and_pssm_hits(direct_hits, pssm_hits)
             }
@@ -1530,6 +1552,9 @@ impl<S: VaultStorage> VaultService<S> {
         source_filter: P3dSourceFilter,
         is_multimer: bool,
     ) -> Vec<P3dStructuralSearchHitDto> {
+        if pvault_core::biophysics::is_low_complexity_template_region(query_residues) {
+            return Vec::new();
+        }
         let max_templates = MAX_COLABFOLD_M8_HITS_PER_CHAIN as usize;
         let direct_cids = self.collect_direct_p3d_template_candidates(
             p3d,
@@ -1578,10 +1603,11 @@ impl<S: VaultStorage> VaultService<S> {
                 source_filter,
                 !is_multimer,
             ) {
-                extra_hits.retain(passes_template_hit_gate);
+                extra_hits.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
                 candidates.extend(extra_hits);
             }
         }
+        candidates.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
         let ranked = Self::rank_and_filter_template_candidates(candidates);
         Self::dedup_template_hits_by_sequence(
             Some(p3d),
@@ -1620,6 +1646,9 @@ impl<S: VaultStorage> VaultService<S> {
         is_multimer: bool,
         source_filter: P3dSourceFilter,
     ) -> Vec<P3dStructuralSearchHitDto> {
+        if pvault_core::biophysics::is_low_complexity_template_region(query_residues) {
+            return Vec::new();
+        }
         let max_templates: usize = if is_multimer { 16 } else { 8 };
         let direct_cids = self.collect_audit_direct_p3d_candidates(
             p3d,
@@ -1639,7 +1668,7 @@ impl<S: VaultStorage> VaultService<S> {
                 None,
                 &direct_cids,
             );
-            h.retain(passes_template_hit_gate);
+            h.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
             h
         };
         // Cold-path bounded `.p3d.p1d` subsequence Syncmer fallback (`P0-1`,
@@ -1648,7 +1677,7 @@ impl<S: VaultStorage> VaultService<S> {
         // bounds, evaluating all `<= 64` candidates directly with zero prefix truncation.
         if candidates.is_empty()
             && query_residues.len() >= pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
-            && !pvault_core::biophysics::is_extreme_low_complexity_homopolymer(query_residues)
+            && !pvault_core::biophysics::is_low_complexity_template_region(query_residues)
         {
             let subseq_spec =
                 SubsequenceP1dSearchSpec::for_query(query_residues, source_filter, 64);
@@ -1663,7 +1692,7 @@ impl<S: VaultStorage> VaultService<S> {
                     None,
                     &subseq_cids,
                 );
-                subseq_hits.retain(passes_template_hit_gate);
+                subseq_hits.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
                 candidates.extend(subseq_hits);
             }
         }
@@ -1690,7 +1719,7 @@ impl<S: VaultStorage> VaultService<S> {
                     projected_atoms,
                     &direct_cids,
                 );
-                candidates.retain(passes_template_hit_gate);
+                candidates.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
             }
             if candidates.is_empty() {
                 let limit = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
@@ -1702,11 +1731,13 @@ impl<S: VaultStorage> VaultService<S> {
                     source_filter,
                     false,
                 ) {
-                    extra_hits.retain(passes_template_hit_gate);
+                    extra_hits
+                        .retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
                     candidates.extend(extra_hits);
                 }
             }
         }
+        candidates.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
         let ranked = Self::rank_and_filter_template_candidates(candidates);
         let view = p3d.index_view();
         Self::dedup_template_hits_by_sequence(

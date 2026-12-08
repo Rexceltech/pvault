@@ -1917,3 +1917,78 @@ fn wave3_holo_metal_k2_knuckle_termination() {
     });
     assert!(nonlocal_rej.verified_atom_indices.is_empty());
 }
+
+#[test]
+fn wave7_predicted_low_plddt_cys_mask_and_alkali_ion_guard() {
+    use crate::hse::holo_metal::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use crate::hse::{
+        HseSapInput, PerResidue3dQuality, compute_spatial_conservation_hse_sap_with_input,
+    };
+    use pvault_core::types::CofactorCode;
+
+    // 1. PerResidue3dQuality SSOT methods (predicted < 50 vs >= 50 vs > 100 sentinel vs experimental)
+    let plddt = [32u8, 49, 50, 88, 255];
+    let pred = PerResidue3dQuality::PredictedPlddt(&plddt);
+    assert!(pred.is_predicted());
+    assert_eq!(pred.decoded_predicted_plddt_at(0), Some(32));
+    assert_eq!(pred.decoded_predicted_plddt_at(4), None);
+    assert!(pred.is_predicted_low_plddt_at(0));
+    assert!(pred.is_predicted_low_plddt_at(1));
+    assert!(!pred.is_predicted_low_plddt_at(2));
+    assert!(!pred.is_predicted_low_plddt_at(3));
+    assert!(!pred.is_predicted_low_plddt_at(4));
+    assert!(!pred.is_predicted_modeled_at(1, 50));
+    assert!(pred.is_predicted_modeled_at(2, 50));
+    assert!(pred.is_predicted_modeled_at(4, 70));
+
+    let exp = PerResidue3dQuality::ExperimentalHalfBFactor(&[40u8, 120]);
+    assert!(!exp.is_predicted());
+    assert_eq!(exp.decoded_predicted_plddt_at(0), None);
+    assert!(!exp.is_predicted_low_plddt_at(0));
+
+    // 2. AFDB pLDDT < 50 exposed Cys (Tau P10636) is masked out of exposed_free_cysteines,
+    //    whereas experimental B-factor retains exposed Cys!
+    let mut seq = vec![Residue::A; 20];
+    seq[10] = Residue::C;
+    let atoms = scaffold_atoms(20);
+    let mut low_plddt = vec![90u8; 20];
+    low_plddt[10] = 38;
+    let (_, afdb_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&low_plddt),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(afdb_sum.exposed_free_cysteines_total_count, 0);
+    assert_eq!(afdb_sum.buried_free_cysteines_count, 0);
+
+    let exp_bfac = vec![40u8; 20];
+    let (_, exp_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quality_track: PerResidue3dQuality::ExperimentalHalfBFactor(&exp_bfac),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(exp_sum.exposed_free_cysteines_total_count, 1);
+
+    // 3. Monovalent alkali ions (NA, K, LI, RB, CS) never trigger holo metal Cys masking.
+    let mut alkali_seq = vec![Residue::A; 20];
+    alkali_seq[4] = Residue::C;
+    alkali_seq[7] = Residue::C;
+    let alkali_atoms = scaffold_atoms(20);
+    for ion in ["NA", "K", "LI", "RB", "CS"] {
+        let code = CofactorCode::from_ascii_trimmed(ion).expect(ion);
+        let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &alkali_atoms,
+            template_residues: &alkali_seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[code],
+            raw_cofactor_contacts_0based: &[4, 7],
+            chi_frame: None,
+        });
+        assert!(
+            masks.verified_atom_indices.is_empty(),
+            "Monovalent alkali ion {ion} must never mark Cys as MetalCoordinated"
+        );
+    }
+}

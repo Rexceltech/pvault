@@ -393,8 +393,14 @@ fn canary_heg_cai_vs_cocoputs_and_owczarzy_2008_pcr_tm_properties() {
     let cds = encode_ubiq_cds_ecoli();
     let (fwd, rev) = design_cloning_primers(&cds, PrimerOverhangPreset::GoldenGateBsaI, None, None)
         .expect("primers");
-    assert!(fwd.expect("fwd").annealing_length_bp <= 24);
-    assert!(rev.expect("rev").annealing_length_bp <= 24);
+    let fwd = fwd.expect("fwd");
+    let rev = rev.expect("rev");
+    assert!(
+        fwd.annealing_length_bp <= 24,
+        "cds[..40]={} fwd={fwd:?}",
+        &cds[..40.min(cds.len())]
+    );
+    assert!(rev.annealing_length_bp <= 24, "rev={rev:?}");
 }
 
 #[test]

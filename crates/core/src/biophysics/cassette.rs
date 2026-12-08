@@ -1314,17 +1314,29 @@ fn trim_n_junction_gs_spacer(residues: &[Residue], tag_end: usize, min_remaining
     }
 }
 
-/// Uniform `>= 2`-residue `{G, S}` C-terminal junction spacer trimmer (`INV-SEAM-3`).
+/// Uniform C-terminal `{G, S}` junction spacer trimmer (`INV-SEAM-3`, `INV-W7-5`).
+///
+/// Trims `>= 3` consecutive `{G, S}` residues (e.g., `GGS`, `GGGS`, `GGGGS`, `GSGS`, `GSSG`) OR
+/// a mixed 2-residue `{G, S}` spacer (`GS` / `SG`), while preserving native 2-residue C-terminal
+/// homodipeptides such as Ubiquitin's native C-terminal `GG` (`...LRLRGG`).
 #[inline]
 fn trim_c_junction_gs_spacer(residues: &[Residue], tag_start: usize, min_floor: usize) -> usize {
     let gs_floor = tag_start
         .saturating_sub(MAX_JUNCTION_GS_LINKER)
         .max(min_floor);
     let mut cursor = tag_start;
+    let mut has_g = false;
+    let mut has_s = false;
     while cursor > gs_floor && matches!(residues[cursor - 1], Residue::G | Residue::S) {
         cursor -= 1;
+        if residues[cursor] == Residue::G {
+            has_g = true;
+        } else {
+            has_s = true;
+        }
     }
-    if tag_start.saturating_sub(cursor) >= 2 {
+    let run_len = tag_start.saturating_sub(cursor);
+    if run_len >= 3 || (run_len == 2 && has_g && has_s) {
         cursor
     } else {
         tag_start

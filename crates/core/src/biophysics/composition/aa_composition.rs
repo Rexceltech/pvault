@@ -1001,7 +1001,7 @@ impl AaComposition {
             .saturating_add(u32::from(self.pyl_count).saturating_mul(2372));
         let mut ceil_sum = non_canon_mass
             .saturating_add(u32::from(self.sec_count).saturating_mul(1501))
-            .saturating_add(u32::from(self.pyl_count).saturating_mul(2373));
+            .saturating_add(u32::from(self.pyl_count).saturating_mul(2374));
         for (i, &cnt) in self.counts.iter().enumerate() {
             if cnt != 0 {
                 let c = u32::from(cnt);
@@ -1016,8 +1016,31 @@ impl AaComposition {
         (floor_sum, ceil_sum)
     }
 
+    /// Computes exact IEEE-754 `f64` reduced average molecular weight in Daltons (`mw_da`) using
+    /// the single IUPAC/ExPASy atomic-formula residue-mass SSOT (`INV-W7-6`), eliminating `f32`
+    /// summation drift on large polypeptides (`BRCA2`).
+    #[inline]
+    #[must_use]
+    pub fn molecular_weight_da_f64(&self) -> f64 {
+        let tot = self.total_len();
+        if tot == 0 {
+            return 0.0;
+        }
+        let mut mass = crate::biophysics::exact_mass::TERMINAL_WATER_AVERAGE_MASS_F64
+            + f64::from(self.sec_count)
+                * crate::biophysics::exact_mass::SELENOCYSTEINE_AVERAGE_MASS_F64
+            + f64::from(self.pyl_count)
+                * crate::biophysics::exact_mass::PYRROLYSINE_AVERAGE_MASS_F64
+            + f64::from(self.non_canonical) * f64::from(NON_CANONICAL_RESIDUE_MASS_DA);
+        for (i, &cnt) in self.counts.iter().enumerate() {
+            mass += f64::from(cnt)
+                * crate::biophysics::exact_mass::CANONICAL_RESIDUE_AVERAGE_MASS_F64[i];
+        }
+        mass
+    }
+
     /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic
-    /// residue masses (including exact Selenocysteine `150.035 Da` and Pyrrolysine `237.298 Da`)
+    /// residue masses (including exact Selenocysteine `150.0498 Da` and Pyrrolysine `237.30176 Da`)
     /// plus terminal water ($18.01528\text{ Da}$) when `total_len() > 0`.
     #[inline]
     #[must_use]
@@ -1026,18 +1049,15 @@ impl AaComposition {
     }
 
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Bounded polypeptide average molecular weight <= MAX_SEQ_MW_DA fits finite f32"
+    )]
     pub(in crate::biophysics) fn molecular_weight_da_with_total(&self, tot: u32) -> f32 {
         if tot == 0 {
             return 0.0;
         }
-        let mut mass = TERMINAL_WATER_MASS_DA
-            + f32::from(self.sec_count) * SELENOCYSTEINE_RESIDUE_MASS_DA
-            + f32::from(self.pyl_count) * PYRROLYSINE_RESIDUE_MASS_DA
-            + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
-        for (i, &cnt) in self.counts.iter().enumerate() {
-            mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
-        }
-        mass
+        self.molecular_weight_da_f64() as f32
     }
 
     /// Computes Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$):
@@ -1584,6 +1604,39 @@ pub fn shannon_sequence_entropy_bits(residues: &[Residue]) -> f64 {
     }
     let counts = count_residues_26(residues);
     shannon_entropy_from_counts(&counts)
+}
+
+/// Minimum Wootton & Federhen (1993) Shannon sequence entropy (bits) required for PDB structural
+/// template admission (`INV-W7-13`), rejecting degenerate poly-Ala / homopolymer regions while
+/// preserving coiled-coils (~3.2–3.8 bits), collagen (~2.5 bits), and globular folds (~3.8–4.2 bits).
+pub const TEMPLATE_ADMISSION_MIN_ENTROPY_BITS: f64 = 1.2;
+
+/// Maximum single-residue fractional composition (`65%`) permitted for PDB structural template
+/// admission (`INV-W7-13`), rejecting Ala-rich homopolymer fragments (e.g. `1WFB`/`1Y03`) without
+/// filtering collagen (`~33%` Gly) or coiled-coils.
+pub const TEMPLATE_ADMISSION_MAX_SINGLE_AA_PCT: u64 = 65;
+
+/// Returns `true` iff `residues` (e.g. a full query or an aligned query region) is too
+/// low-complexity for structural PDB template / novelty admission (`H < 1.2 bits` OR max single-AA
+/// composition `>= 65%`, `INV-W7-13`). Single-pass $O(N)$ stack histogram, zero heap allocations.
+#[must_use]
+pub fn is_low_complexity_template_region(residues: &[Residue]) -> bool {
+    if residues.is_empty() {
+        return true;
+    }
+    let counts = count_residues_26(residues);
+    let mut total = 0u64;
+    let mut max_count = 0u32;
+    for &c in &counts {
+        total += u64::from(c);
+        if c > max_count {
+            max_count = c;
+        }
+    }
+    if total == 0 || u64::from(max_count) * 100 >= total * TEMPLATE_ADMISSION_MAX_SINGLE_AA_PCT {
+        return true;
+    }
+    shannon_entropy_from_counts(&counts) < TEMPLATE_ADMISSION_MIN_ENTROPY_BITS
 }
 
 /// Returns `true` iff `residues` is empty or has Wootton & Federhen (1993) Shannon entropy

@@ -201,6 +201,7 @@ define_closed_code_enum! {
             PyrrolysineUagRecodingRisk => ("PYRROLYSINE_UAG_RECODING_RISK", InputValidation),
             SecretedSignalPeptideDeleted => ("SECRETED_SIGNAL_PEPTIDE_DELETED", TopologyAndIntent),
             SelenocysteineUgaStopRisk => ("SELENOCYSTEINE_UGA_STOP_RISK", InputValidation),
+            SignalPeptideCleavageBlocked => ("SIGNAL_PEPTIDE_CLEAVAGE_BLOCKED", TopologyAndIntent),
             SignalPeptideInCytosolic => ("SIGNAL_PEPTIDE_IN_CYTOSOLIC", TopologyAndIntent),
             TmAnchorInSecreted => ("TM_ANCHOR_IN_SECRETED", TopologyAndIntent),
             TmInCytosolic => ("TM_IN_CYTOSOLIC", TopologyAndIntent),
@@ -293,7 +294,7 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditConflictCode::ALL.len(), 22);
+        assert_eq!(AuditConflictCode::ALL.len(), 23);
         assert_eq!(AuditObservationCode::ALL.len(), 39);
         assert_eq!(AuditSkippedCode::ALL.len(), 14);
         assert!(
@@ -346,6 +347,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 75);
+        assert_eq!(seen.len(), 76);
     }
 }

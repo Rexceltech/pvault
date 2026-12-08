@@ -827,9 +827,11 @@ fn corroborate_3d_hx3h_metal_spans(
         ) else {
             continue;
         };
-        for a in [a_h0, a_h4, a_third] {
-            if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
-                *slot = true;
+        if !is_exp_non_metal {
+            for a in [a_h0, a_h4, a_third] {
+                if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
+                    *slot = true;
+                }
             }
         }
         let e_1b = s_1b.saturating_add(4);
@@ -1555,12 +1557,11 @@ fn count_window_non_titratable_cys_in_bounds(
 }
 
 /// Cohesive construct-frame topology masks separating excised/non-physical residues (signal
-/// peptides / cleaved flanks) from modeled lipid-bilayer transmembrane helices and dipole-excluded
-/// regions (`INV-AUDIT-STAGE-SSOT-2`).
+/// peptides / cleaved flanks) from modeled lipid-bilayer transmembrane helices
+/// (`INV-AUDIT-STAGE-SSOT-2`).
 pub(crate) struct SurfaceTopologyMasks {
     pub(crate) excised: Vec<bool>,
     pub(crate) membrane_tm: Vec<bool>,
-    pub(crate) dipole: Vec<bool>,
 }
 
 pub(crate) struct UnifiedWindowEvalShared<'a> {
@@ -1568,7 +1569,6 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
     pub(crate) spine: &'a PrecomputedChainSpine,
     pub(crate) full_excised_mask: &'a [bool],
     pub(crate) full_membrane_tm_mask: &'a [bool],
-    pub(crate) full_dipole_mask: &'a [bool],
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) pdom_bounds: PdomBoundsPresence,
     pub(crate) is_composite_windows: bool,
@@ -1587,7 +1587,6 @@ struct WindowAtomMasks {
     ic_ss: Option<FrameMask<ModelAtom>>,
     excised: FrameMask<ModelAtom>,
     membrane_tm: FrameMask<ModelAtom>,
-    dipole: FrameMask<ModelAtom>,
 }
 
 fn project_window_atom_masks(
@@ -1613,14 +1612,11 @@ fn project_window_atom_masks(
             FrameMaskRef::new(shared.full_membrane_tm_mask),
             false,
         );
-        let dipole =
-            proj.project_construct_mask_to_atoms(FrameMaskRef::new(shared.full_dipole_mask), true);
         return WindowAtomMasks {
             iface,
             ic_ss,
             excised,
             membrane_tm,
-            dipole,
         };
     }
     let local_iface = residue_map
@@ -1630,14 +1626,12 @@ fn project_window_atom_masks(
     let local_excised = residue_map.gather_construct_mask_to_local(shared.full_excised_mask);
     let local_membrane_tm =
         residue_map.gather_construct_mask_to_local(shared.full_membrane_tm_mask);
-    let local_dipole = residue_map.gather_construct_mask_to_local(shared.full_dipole_mask);
     WindowAtomMasks {
         iface: proj.project_construct_mask_to_atoms(FrameMaskRef::new(&local_iface), false),
         ic_ss: Some(proj.project_construct_mask_to_atoms(FrameMaskRef::new(&local_ic_ss), false)),
         excised: proj.project_construct_mask_to_atoms(FrameMaskRef::new(&local_excised), true),
         membrane_tm: proj
             .project_construct_mask_to_atoms(FrameMaskRef::new(&local_membrane_tm), false),
-        dipole: proj.project_construct_mask_to_atoms(FrameMaskRef::new(&local_dipole), true),
     }
 }
 
@@ -1984,6 +1978,10 @@ fn run_domain_window_hse_sap(
         dom.modality.is_experimental(),
         &p3d.resolved_3d.bound_cofactors,
     );
+    let min_predicted_plddt = match dom.modality.disorder_overlay_policy() {
+        crate::structural_model::DisorderOverlayPolicy::PredictedSelf { floor } => floor,
+        crate::structural_model::DisorderOverlayPolicy::ExperimentalLiteralCoordinates => 50,
+    };
     let (per_res, summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_in::<ModelAtom>(&pvault_3d::HseSapInput {
             atoms: &p3d.atoms0,
@@ -1993,7 +1991,6 @@ fn run_domain_window_hse_sap(
             quaternary_interface_mask: Some(atom_masks.iface.as_bool_slice()),
             excised_atom_mask: Some(atom_masks.excised.as_bool_slice()),
             membrane_tm_atom_mask: Some(atom_masks.membrane_tm.as_bool_slice()),
-            dipole_exclude_mask: Some(atom_masks.dipole.as_bool_slice()),
             motif_metal_ligand_mask: motif_metal_mask,
             motif_binuclear_ligand_mask: motif_binuclear_mask,
             polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
@@ -2004,6 +2001,7 @@ fn run_domain_window_hse_sap(
             interchain_disulfide_mask: atom_masks.ic_ss.as_ref().map(FrameMask::as_bool_slice),
             apo_metal_trilateration_mode: apo_mode,
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
+            min_predicted_plddt,
         });
     let excised_disulfide_partners = collect_domain_excised_disulfide_partners(
         dom,
@@ -2602,8 +2600,8 @@ fn finalize_domain_accumulators(
     acc.excised_disulfide_partners.dedup();
 }
 
-/// Shared single-authority raw 3D surface/dipole exclusion mask builder (`INV-AUDIT-STAGE-SSOT-2`).
-pub(crate) fn build_surface_and_dipole_masks_for_bounds(
+/// Shared single-authority raw 3D surface exclusion mask builder (`INV-AUDIT-STAGE-SSOT-2`).
+pub(crate) fn build_surface_topology_masks_for_bounds(
     topology_spans: &[TopologySpanDto],
     signal_peptide_cleavage_pos: Option<ConstructPos1>,
     seq_len: usize,
@@ -2611,7 +2609,6 @@ pub(crate) fn build_surface_and_dipole_masks_for_bounds(
 ) -> SurfaceTopologyMasks {
     let mut excised_mask = vec![false; seq_len];
     let mut membrane_tm_mask = vec![false; seq_len];
-    let mut dipole_mask = vec![false; seq_len];
     for span in topology_spans {
         let start_idx = usize::from(span.span.start_1based().saturating_sub(1)).min(seq_len);
         let end_idx = usize::from(span.span.end_1based()).min(seq_len);
@@ -2621,17 +2618,11 @@ pub(crate) fn build_surface_and_dipole_masks_for_bounds(
         match span.kind {
             TopologySpanKind::SignalPeptide => {
                 excised_mask[start_idx..end_idx].fill(true);
-                dipole_mask[start_idx..end_idx].fill(true);
             }
             TopologySpanKind::TransmembraneHelix => {
                 membrane_tm_mask[start_idx..end_idx].fill(true);
-                let dipole_end = end_idx.saturating_add(6).min(seq_len);
-                dipole_mask[start_idx..dipole_end].fill(true);
             }
-            TopologySpanKind::LowComplexityIdr => {
-                dipole_mask[start_idx..end_idx].fill(true);
-            }
-            TopologySpanKind::CoiledCoil => {}
+            TopologySpanKind::LowComplexityIdr | TopologySpanKind::CoiledCoil => {}
         }
     }
     if bounds == SurfaceEvalBounds::MaturePostSp
@@ -2639,12 +2630,10 @@ pub(crate) fn build_surface_and_dipole_masks_for_bounds(
     {
         let end0 = usize::from(sp_end.get()).min(seq_len);
         excised_mask[..end0].fill(true);
-        dipole_mask[..end0].fill(true);
     }
     SurfaceTopologyMasks {
         excised: excised_mask,
         membrane_tm: membrane_tm_mask,
-        dipole: dipole_mask,
     }
 }
 
@@ -3118,7 +3107,6 @@ fn build_unified_window_eval_shared<'a>(
         spine: inp.spine,
         full_excised_mask: &masks.excised,
         full_membrane_tm_mask: &masks.membrane_tm,
-        full_dipole_mask: &masks.dipole,
         labeled_domains: inp.labeled_domains,
         pdom_bounds: inp.pdom.bounds_presence,
         is_composite_windows,
@@ -3152,7 +3140,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let construct_len = construct_residues.len();
         let is_single_spine = admitted.len() == 1 && admitted[0].from_primary_spine;
         let eval_bounds = SurfaceEvalBounds::from_has_signal_peptide(inp.has_signal_peptide);
-        let topo_masks = build_surface_and_dipole_masks_for_bounds(
+        let topo_masks = build_surface_topology_masks_for_bounds(
             inp.topology_spans,
             inp.signal_peptide_cleavage_pos,
             construct_len,

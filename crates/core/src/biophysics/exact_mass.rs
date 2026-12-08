@@ -68,6 +68,42 @@ const CANONICAL_RESIDUE_ATOMS: [[u32; 5]; 20] = [
 const SEC_RESIDUE_ATOMS: [u32; 6] = [3, 5, 1, 1, 0, 1];
 /// Dehydrated Pyrrolysine (`O`) stoichiometry: `C12H19N3O2`.
 const PYL_RESIDUE_ATOMS: [u32; 6] = [12, 19, 3, 2, 0, 0];
+
+/// Compile-time exact IUPAC/ExPASy average residue mass (`f64`, Daltons) from `[C, H, N, O, S, Se]`
+/// stoichiometry (`INV-W7-6` single source of truth).
+#[inline]
+#[must_use]
+pub(super) const fn residue_avg_mass_f64_from_atoms(atoms: [u32; 6]) -> f64 {
+    (atoms[0] as f64) * ATOMIC_AVG_C_DA
+        + (atoms[1] as f64) * ATOMIC_AVG_H_DA
+        + (atoms[2] as f64) * ATOMIC_AVG_N_DA
+        + (atoms[3] as f64) * ATOMIC_AVG_O_DA
+        + (atoms[4] as f64) * ATOMIC_AVG_S_DA
+        + (atoms[5] as f64) * ATOMIC_AVG_SE_DA
+}
+
+/// Exact IUPAC/ExPASy average residue masses (`f64`, Daltons) for the 20 canonical amino acids
+/// (`A..=Y`), derived directly from [`CANONICAL_RESIDUE_ATOMS`] (`INV-W7-6`).
+pub(super) const CANONICAL_RESIDUE_AVERAGE_MASS_F64: [f64; 20] = {
+    let mut out = [0.0_f64; 20];
+    let mut i = 0usize;
+    while i < 20 {
+        let a = CANONICAL_RESIDUE_ATOMS[i];
+        out[i] = residue_avg_mass_f64_from_atoms([a[0], a[1], a[2], a[3], a[4], 0]);
+        i += 1;
+    }
+    out
+};
+
+/// Exact IUPAC/ExPASy average residue mass (`f64`, Daltons) for Selenocysteine (`U`, `C3H5NOSe`).
+pub(super) const SELENOCYSTEINE_AVERAGE_MASS_F64: f64 =
+    residue_avg_mass_f64_from_atoms(SEC_RESIDUE_ATOMS);
+/// Exact IUPAC/ExPASy average residue mass (`f64`, Daltons) for Pyrrolysine (`O`, `C12H19N3O2`).
+pub(super) const PYRROLYSINE_AVERAGE_MASS_F64: f64 =
+    residue_avg_mass_f64_from_atoms(PYL_RESIDUE_ATOMS);
+/// Exact IUPAC/ExPASy average mass (`f64`, Daltons) of terminal water (`H2O`).
+pub(super) const TERMINAL_WATER_AVERAGE_MASS_F64: f64 =
+    residue_avg_mass_f64_from_atoms([0, 2, 0, 1, 0, 0]);
 /// Terminal water (`H2O`) stoichiometry added once per polypeptide chain.
 const WATER_ATOMS: ElementalFormula = ElementalFormula {
     c: 0,

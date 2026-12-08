@@ -197,11 +197,14 @@ pub(crate) enum ShortCircuitReason {
     NucleotideLikeSequence = 1,
     /// Chain flagged `AMBIGUOUS_RESIDUE_SEQUENCE`.
     AmbiguousResidueSequence = 2,
+    /// Leading internal stop codon at raw position 1 (`*MKVL...`) truncated expressed polypeptide
+    /// to `0 aa` (`INV-W7-7`).
+    LeadingInternalStopCodon = 3,
 }
 
 impl ShortCircuitReason {
     /// Monotonic precedence rank for short-circuit conflict resolution:
-    /// `AmbiguousResidueSequence > NucleotideLikeSequence > TooShortPeptide`.
+    /// `LeadingInternalStopCodon > AmbiguousResidueSequence > NucleotideLikeSequence > TooShortPeptide`.
     #[inline]
     #[must_use]
     pub(crate) const fn precedence_rank(self) -> u8 {
@@ -209,6 +212,7 @@ impl ShortCircuitReason {
             Self::TooShortPeptide => 1,
             Self::NucleotideLikeSequence => 2,
             Self::AmbiguousResidueSequence => 3,
+            Self::LeadingInternalStopCodon => 4,
         }
     }
 }

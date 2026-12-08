@@ -2763,7 +2763,7 @@ fn test_pyrrolysine_mw_packed_bounds_and_pvovf1() {
     assert_eq!(from_packed, comp);
     let (lo_t, hi_t) = comp.residue_mass_tenths_bounds();
     assert_eq!(lo_t, 100 * 2_372);
-    assert_eq!(hi_t, 100 * 2_373);
+    assert_eq!(hi_t, 100 * 2_374);
 
     // O_3000 has exact MW ~ 711,912 Da > 655,350 Da despite len=3000 < old 3491 threshold
     let pyl_3000 = vec![Residue::O; 3_000];
@@ -3213,4 +3213,132 @@ fn wave3b_isoelectric_buffer_strict_pi_polarity_guard() {
     assert!(nan_buf.in_precipitation_zone);
     assert_eq!(nan_buf.recommended_acidic_buffer, None);
     assert_eq!(nan_buf.recommended_basic_buffer, None);
+}
+
+#[test]
+fn test_wave7_iupac_mass_ssot_and_pyl_bounds_parity() {
+    use crate::biophysics::exact_mass::ElementalFormula;
+    use crate::types::Residue;
+
+    // 1. Exact IUPAC parity (< 1e-3 Da f64, <= 0.01 Da f32 wire) across canonical + U + O + BRCA2-scale chain
+    let brca2_like: Vec<Residue> = parse_seq(
+        "MPIGSKERPTFFEIFKTRCNKADLGPISLNWFEELSSEAPPYNSEPAEESEHKNNNYEPNLFKTPQRKPSYNQLASTPIIFKEQGLTLPLYQSPVKELDKFKLDLGRNVPNSRHKSLRTVKTKMDQADDVSCPLLNSCLSESPVVLQCTHVTPQRDKSVVCGSLFHTPKFVKGRQTPKHISESLGAEVDPDMSWSSSLATPPTLSSTVLIVRNEEASETVFPHDTTANVKSYFSNHDESLKKNDRFIASVTDSENTNQREAASHGFGKTSGNSFKVNSCKDHIGKSMPNVLEDEVYETVVDTSEEDSFSLCFSKCRTKNLQKVRTSKTRKKIFHEANADECEKSKNQVKEKYSFVSEVEPNDTDPLDSNVANQKPFESGSDKISKEVVPSLACEWSQLTLSGLNGAQMEKIPLLHISSCDQNISEKDLLDTENKRKKDFLTSENSLPRISSLPKSEKPLNEETVVNKRDEEQHLESHTDCILAVKQAISGTSPVASSFQGIKKSIFRIRESPKETFNASFSGHMTDPNFKKETEASESGLEIHTVCSQKEDSLCPNLIDNGSWPATTTQNSVALKNAGLISTLKKKTNKFIYAIHDETSYKGKKIPKDQKSELINCSAQFEANAFEAPLTFANADSGLLHSSVKRSCSQNDSEEPTLSLTSSFGTILRKCSRNETCSNNTVISQDLDYKEAKCNKEKLQLFITPEADSLSCLQEGQCENDPKSKKVSDIKEEVLAAACHPVQHSKVEYSDTDFQSQKSLLYDHENASTLILTPTSKDVLSNLVMISRGKESYKMSDKLKGNNYESDVELTKNIPMEKNQDVCALNENYKNVELLPPEKYMRVASPSRKVQFNQNTNLRVIQKNQEETTSISKITVNPDSEELFSDNENNFVFQVANERNNLALGNTKELHETDLTCVNEPIFKNSTMVLYGDTGDKQATQVSIKKDLVYVLAEENKNSVKQHIKMTLGQDLKSDISLNIDKIPEKNNDYMNKWAGLLGPISNHSFGGSFRTASNKEIKLSEHNIKKSKMFFKDIEEQYPTSLACVEIVNTLALDNQKKLSKPQSINTVSAHLQSSVVVSDCKNSHITPQMLFSKQDFNSNHNLTPSQKAEITELSTILEESGSQFEFTQFRKPSYILQKSTFEVPENQMTILKTTSEECRDADLHVIMNAPSIGQVDSSKQFEGTVEIKRKFAGLLKNDCNKSASGYLTDENEVGFRGFYSAHGTKLNVSTEALQKAVKLFSDIENISEETSAEVHPISLSSSKCHDSVVSMFKIENHNDKTVSEKNNKCQLILQNNIEMTTGTFVEEITENYKRNTENEDNKYTAASRNSHNLEFDGSDSSKNDTVCIHKDETDLLFTDQHNICLKLSGQFMKEGNTQIKEDLSDLTFLEVAKAQEACHGNTSNKEQLTATKTEQNIKDFETSDTFFQTASGKNISVAKESFNKIVNFFDQKPEELHNFSLNSELHSDIRKNKMDILSYEETDIVKHKILKESVPVGTGNQLVTFQGQPERDEKIKEPTLLGFHTASGKKVKIAKESLDKVKNLFDEKEQGTSEITSFSHQWAKTLKYREACKDLELACETIEITAAPKCKEMQNSLNNDKNLVSIETVVPPKLLSDNLCRQTENLKTSKSIFLKVKVHENVEKETAKSPATCYTNQSPYSVIENSALAFYTSCSRKTSVSQTSLLEAKKWLREGIFDGQPERINTADYVGNYLYENNSNSTIAENDKNHLSEKQDTYLSNSSMSNSYSYHSDEVYNDSGYLSKNKLDSGIEPVLKNVEDQKNTSFSKVISNVKDANAYPQTVNEDICVEELVTSSSPCKNKNAAIKLSISNSNNFEVGPPAFRIASGKIVCVSHETIKKVKDIFTDSFSKVIKENNENKSKICQTKIMAGCYEALDDSEDILHNSLDNDECSTHSHKVFADIQSEEILQHNQNMSGLEKVSKISPCDVSLETSDICKCSIGKLHKSVSSANTCGIFSTASGKSVQVSDASLQNARQVFSEIEDSTKQVFSKVLFKSNEHSDQLTREENTAIRTPEHLISQKGFSYNVVNSSAFSGFSTASGKQVSILESSLHKVKGVLEEFDLIRTEHSLHYSPTSRQNVSKILPRVDKRNPEHCVNSEMEKTCSKEFKLSNNLNVEGGSSENNHSIKVSPYLSQFQQDKQQLVLGTKVSLVENIHVLGKEQASPKNVKMEIGKTETFSDVPVKTNIEVCSTYSKDSENYFETEAVEIAKAFMEDDELTDSKLPSHATHSLFTCPENEEMVLSNSRIGKRRGEPLILVGEPSIKRNLLNEFDRIIENQEKSLKASKSTPDGTIKDRRLFMHHVSLEPITCVPFRTTKERQEIQNPNFTAPGQEFLSKSHLYEHLTLEKSSSNLAVSGHPFYQVSATRNEKMRHLITTGRPTKVFVPPFKTKSHFHRVEQCVRNINLEENRQKQNIDGHGSDDSKNKINDNEIHQFNKNNSNQAVAVTFTKCEEEPLDLITSLQNARDIQDMRIKKKQRQRVFPQPGSLYLAKTSTLPRISLKAAVGGQVPSACSHKQLYTYGVSKHCIKINSKNAESFQFHTEDYFGKESLWTGKGIQLADGGWLIPSNDGKAGKEEFYRALCDTPGVDPKLISRIWVYNHYRWIIWKLAAMECAFPKEFANRCLSPERVLLQLKYRYDTEIDRSRRSAIKKIMERDDTAAKTLVLCVSDIISLSANISETSSNKTSSADTQKVAIIELTDGWYAVKAQLDPPLLAVLKNGRLTVGQKIILHGAELVGSPDACTPLEAPESLMLKISANSTRPARWYTKLGFFPDPRPFPLPLSSLFSDGGNVGCVDVIIQRAYPIQWMEKTSSGLYIFRNEREEEKEAAKYVEAQQKRLEALFTKIQEEFEEHEENTTKPYLPSRALTRQQVRALQDGAELYEAVKNAADPAYLEGYFSEEQLRALNNHRQMLNDKKQAQIQLEIRKAMESAEQKEQGLSRDVTTVWKLRIVSYSKKEKDSVILSIWRPSSDLYSLLTEGKRYRIYHLATSKSKSKSERANIQLAATKKTQYQQLPVSDEILFQIYQPREPLHFSKFLDPDFQPSCSEVDLIGFVVSVVKKTGLAPFVYLSDECYNLLAIKFWIDLNEDIIKPHMLIAASNLQWRPESKSGLLTLFAGDFSVFSASPKEGHFQETFNKMKNTVENIDILCNEAENKLMHILHANDPKWSTPTKDCTSGPYTAQIIPGTGNKLLMSSPNCEIYYQSPLSLCMAKRKSVSTPVSAQMTSKSCKGEKEIDDQKNCKKRRALDFLSRLPLPPPVSPICTFVSPAAQKAFQPPRSCGTKYETPIKKKELNSPQMTPFKKFNEISLLESNSIADEELALINTQALLSGSTGEKQFISVSESTRTAPTSSEDYLRLKRRCTTSLIKEQESSQASTEECEKNKQDTITTKKYI",
+    );
+    let comp_big = AaComposition::from_residues(&brca2_like);
+    let exact_big = ElementalFormula::from_residues(&brca2_like).expect("exact mass");
+    let mw_big_f64 = comp_big.molecular_weight_da_f64();
+    assert!(
+        (mw_big_f64 - exact_big.average_mass_da()).abs() < 1e-3,
+        "BRCA2-scale f64 MW parity failed: {mw_big_f64} vs {}",
+        exact_big.average_mass_da()
+    );
+
+    // 2. Selenocysteine (U) and Pyrrolysine (O) exact parity (both reduced and oxidized)
+    let uo_seq = parse_seq("MACUODCGG");
+    let uo_comp = AaComposition::from_residues(&uo_seq);
+    let exact_uo_red = ElementalFormula::from_residues(&uo_seq).expect("U/O reduced");
+    let exact_uo_ox = exact_uo_red
+        .with_disulfide_bonds(1, 2)
+        .expect("U/O oxidized");
+    let mw_uo_red = compute_molecular_weight_da_with_disulfides(
+        &uo_comp,
+        ConstructCompartmentIntent::Cytosolic,
+        0,
+    );
+    let mw_uo_ox = compute_molecular_weight_da_with_disulfides(
+        &uo_comp,
+        ConstructCompartmentIntent::Secreted,
+        1,
+    );
+    let expected_red = (exact_uo_red.average_mass_da() * 100.0).round() / 100.0;
+    let expected_ox = (exact_uo_ox.average_mass_da() * 100.0).round() / 100.0;
+    assert!((f64::from(mw_uo_red) - expected_red).abs() <= 0.01);
+    assert!((f64::from(mw_uo_ox) - expected_ox).abs() <= 0.01);
+    assert_eq!(RESIDUE_MASS_TENTHS_CEIL[Residue::O.as_usize()], 2374);
+
+    // 3. Ambiguous residues (B/Z/J/X) still return None fail-closed on MolecularFormula
+    for amb in ["MAB", "MAZ", "MAJ", "MAX", ""] {
+        let s = parse_seq(amb);
+        assert!(ElementalFormula::from_residues(&s).is_none());
+    }
+}
+
+#[test]
+fn test_wave7_blocked_protease_target_core_and_ubq_cterm_gg() {
+    use crate::biophysics::cassette::scan_terminal_engineering_cassettes;
+    use crate::types::{ConstructSpan1, PolypeptideSlice};
+
+    // 1. His6-TEV-P-Ubiquitin (P1' = Pro blocks TEV cleavage): target_core_span == search_cargo_bounds
+    let his6_tev_p_ubq = parse_seq(
+        "MGSSHHHHHHSSGENLYFQPMQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+    );
+    let cassette = scan_terminal_engineering_cassettes(&his6_tev_p_ubq, None);
+    let cargo_bounds = cassette.search_cargo_bounds(&his6_tev_p_ubq);
+    let prof = evaluate_cleavage_and_mature_profile(
+        PolypeptideSlice::full_length(&his6_tev_p_ubq),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(
+        prof.mature_span,
+        ConstructSpan1::from_raw_1based(1, u16::try_from(his6_tev_p_ubq.len()).expect("len u16"))
+    );
+    assert_eq!(
+        prof.target_core_span,
+        ConstructSpan1::from_raw_1based(
+            u16::try_from(cargo_bounds.start + 1).expect("start u16"),
+            u16::try_from(cargo_bounds.end).expect("end u16")
+        )
+    );
+
+    // 2. Ubiquitin-His6: native C-terminal LRLRGG must NOT be clipped into cassette linker!
+    let ubq_his6 = parse_seq(
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGGHHHHHH",
+    );
+    let ubq_cass = scan_terminal_engineering_cassettes(&ubq_his6, None);
+    assert_eq!(
+        ubq_cass.c_synthetic_start, 76,
+        "Native Ubiquitin C-terminal GG (pos 75..=76) must remain in cargo, not trimmed as GS spacer"
+    );
+    // Mixed GS and >=3-aa GGGS linkers still trim before C-term His6
+    let ubq_gs_his6 = parse_seq(
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGGSHHHHHH",
+    );
+    let ubq_gs_cass = scan_terminal_engineering_cassettes(&ubq_gs_his6, None);
+    assert_eq!(ubq_gs_cass.c_synthetic_start, 74);
+
+    // 3. Low-complexity template admission gate: poly-Ala rejected, coiled-coil & collagen accepted
+    let poly_ala = parse_seq("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    assert!(is_low_complexity_template_region(&poly_ala));
+    let coiled_coil = parse_seq("LEDKVEELLSKNYHLENEVARLKKLVGERLEDKVEELLSKNYHLENEVARLKKLVGER");
+    assert!(!is_low_complexity_template_region(&coiled_coil));
+    let collagen = parse_seq("GPPGPAGPQGPRGDKGETGEQGDRGIKGHRGFSGLQGPPGPPGSPGEQGPSGASGPAGPR");
+    assert!(!is_low_complexity_template_region(&collagen));
+    let globular = parse_seq("MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ");
+    assert!(!is_low_complexity_template_region(&globular));
+
+    // 4. von Heijne (1986) SPase I (-3, -1) cleavage block detector
+    let lyz_wt = parse_seq(
+        "MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL",
+    );
+    assert_eq!(detect_spase_i_cleavage_block_at(&lyz_wt, 18), None);
+    let mut lyz_g18r = lyz_wt.clone();
+    lyz_g18r[17] = crate::types::Residue::R;
+    assert_eq!(
+        detect_spase_i_cleavage_block_at(&lyz_g18r, 18),
+        Some((
+            18,
+            crate::types::Residue::R,
+            SpCleavageBlockSlot::MinusOneP1
+        ))
+    );
+    let mut lyz_a16p = lyz_wt;
+    lyz_a16p[15] = crate::types::Residue::P;
+    assert_eq!(
+        detect_spase_i_cleavage_block_at(&lyz_a16p, 18),
+        Some((
+            16,
+            crate::types::Residue::P,
+            SpCleavageBlockSlot::MinusThreeP3
+        ))
+    );
 }

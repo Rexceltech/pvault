@@ -1107,8 +1107,8 @@ const SYM_BIO_SEQ_W: &str =
 
 fn sym_bio_asu_and_t2_shifts(seq: &str) -> ([f32; 3], [f32; 3]) {
     let atoms_w = synthesize_compact_globular_backbone(&parse_res(seq));
-    let asu_shift = tangent_surface_dock_shift(&atoms_w, 5, 4.8);
-    let bio_shift = tangent_surface_dock_shift(&atoms_w, 50, 4.8);
+    let asu_shift = tangent_surface_dock_shift(&atoms_w, 5, 2.0);
+    let bio_shift = tangent_surface_dock_shift(&atoms_w, 50, 2.0);
     let t2 = [
         bio_shift[0] - asu_shift[0],
         bio_shift[1] - asu_shift[1],

@@ -345,10 +345,12 @@ pub fn partition_metal_positions_into_knuckle_spans(positions_1based: &[u16]) ->
 
 /// Returns `true` for non-porphyrin transition metals and metalloclusters capable of coordinating
 /// soft Cysteine thiolates ($S_\gamma$) or Histidine imidazoles, excluding hard alkaline-earth
-/// cations (`CA`, `MG`) that coordinate oxygen donors under Pearson HSAB theory (Harding 2004/2006).
+/// cations (`CA`, `MG`) and monovalent alkali ions (`NA`, `K`, `LI`, `RB`, `CS`) that coordinate
+/// oxygen donors under Pearson HSAB theory (Harding 2004/2006; `INV-W7-4`).
 #[inline]
 fn is_thiolate_or_imidazole_metal(code: CofactorCode) -> bool {
-    code.is_non_porphyrin_metal_or_cluster() && !matches!(code.as_str(), "CA" | "MG")
+    code.is_non_porphyrin_metal_or_cluster()
+        && !matches!(code.as_str(), "CA" | "MG" | "NA" | "K" | "LI" | "RB" | "CS")
 }
 
 fn select_verified_holo_subcores(

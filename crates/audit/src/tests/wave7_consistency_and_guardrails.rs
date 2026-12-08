@@ -1,0 +1,393 @@
+//! Wave 7 Construct Audit Consistency & Guardrails unit & regression tests
+//! (`INV-W7-1` through `INV-W7-14`).
+
+use super::fixtures::{
+    TestDiagFixtureSpec, assert_has_code, assert_no_code, cpos, default_surface_audit, find_code,
+    make_minimal_chain_dto, open_sto_vault, parse_res,
+};
+use crate::chain_eval::outcomes::SecretedOddCysParity;
+use crate::chain_eval::{
+    ChainBiologyClass, CladeEvalOutcome, ContextualMotifContext, FitnessEvalOutcome,
+    InterchainDisulfideCoverage, SurfaceCysEval, SurfaceCysEvalContext, UnmodeledSecretedCysGuard,
+    partition_chain_motifs,
+};
+use crate::dto::ChainSurfaceAuditDto;
+use crate::fasta_input::parse_audit_chains_tolerant;
+use crate::sibling_assembly::{
+    MIN_QUATERNARY_INTERFACE_RESIDUES, required_quaternary_interface_residues,
+};
+use crate::structural_model::{LowResGuardScope, SidechainGuardState};
+use crate::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
+use pvault_3d::hse::{DisulfideCysPairDto, ExposedFreeCysDto};
+use pvault_core::biophysics::{ConstructCompartmentIntent, EffectiveExpressionHost};
+use pvault_core::types::{ConstructSpan1, PolypeptideSlice, StructureSource};
+use std::num::NonZeroU16;
+
+#[test]
+fn wave7_inv7_internal_stop_leading_stop_vs_lone_stop_and_post_stop_isolation() {
+    // 1. Leading stop (`*MKVL...`) retains a 0-aa chain record, emits INTERNAL_STOP_CODON with
+    //    empty spans (`span.end <= seq_len`), short-circuits Stages 1-5 (`MW = None`), and NEVER
+    //    emits EMPTY_SEQUENCE.
+    let leading = parse_audit_chains_tolerant(">lead_stop\n*MKVLAFGHIKLMNPQRSTVWY");
+    assert_eq!(leading.chains.len(), 1);
+    assert_eq!(leading.chains[0].residues.len(), 0);
+    let stop = leading
+        .conflicts
+        .iter()
+        .find(|d| d.code == AuditConflictCode::InternalStopCodon)
+        .expect("leading stop must emit INTERNAL_STOP_CODON");
+    assert!(
+        stop.spans.is_empty(),
+        "0-aa leading stop must emit empty spans: {:?}",
+        stop.spans
+    );
+    assert!(
+        stop.message.contains("position(s) 1") && stop.message.contains("0 aa"),
+        "{}",
+        stop.message
+    );
+    assert!(
+        !leading
+            .conflicts
+            .iter()
+            .any(|d| d.code == AuditConflictCode::EmptySequence)
+    );
+
+    // End-to-end audit on `*MKVL...` short-circuits cleanly with MW=None & exact_mass=None.
+    let sto = "# STOCKHOLM 1.0\n#=GF ID DummyFam\nDUM_1 MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE\n//\n";
+    let h = open_sto_vault(sto);
+    let rep_lead = h
+        .service
+        .audit_construct(&ConstructAuditQuery::new(">lead\n*MKVLAFGHIKLMNPQRSTVWY"))
+        .expect("leading stop audit");
+    assert_eq!(rep_lead.chains.len(), 1);
+    assert_eq!(rep_lead.chains[0].seq_len, 0);
+    assert!(
+        rep_lead.chains[0]
+            .cleavage_profile
+            .as_ref()
+            .is_none_or(|cp| cp.expressed_mw_da.is_none())
+    );
+    assert!(rep_lead.chains[0].exact_mass.is_none());
+    assert_has_code(
+        &rep_lead.all_diagnostics(),
+        AuditConflictCode::InternalStopCodon,
+        "lead_e2e",
+    );
+    assert_no_code(
+        &rep_lead.all_diagnostics(),
+        AuditConflictCode::EmptySequence,
+        "lead_e2e",
+    );
+
+    // 2. Internal `*` followed by untranslated X/B/Z garbage truncates strictly to pre-stop prefix
+    //    and isolates post-stop garbage from AmbiguousResidueDetected / AmbiguousResidueSequence.
+    let pre = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let rep_trunc = h
+        .service
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">trunc\n{pre}*XXXXXXXXXXXX"
+        )))
+        .expect("internal stop truncation audit");
+    assert_eq!(rep_trunc.chains[0].seq_len, pre.len());
+    assert_has_code(
+        &rep_trunc.all_diagnostics(),
+        AuditConflictCode::InternalStopCodon,
+        "trunc_e2e",
+    );
+    assert_no_code(
+        &rep_trunc.all_diagnostics(),
+        AuditObservationCode::AmbiguousResidueDetected,
+        "trunc_e2e",
+    );
+    assert_no_code(
+        &rep_trunc.all_diagnostics(),
+        AuditObservationCode::AmbiguousResidueSequence,
+        "trunc_e2e",
+    );
+
+    // 3. Lone stop-only input (`*`, `**`) still yields EmptySequence with 0 chains.
+    for lone in ["*", "**"] {
+        let p = parse_audit_chains_tolerant(&format!(">lone\n{lone}"));
+        assert!(p.chains.is_empty());
+        assert!(
+            p.conflicts
+                .iter()
+                .any(|d| d.code == AuditConflictCode::EmptySequence)
+        );
+    }
+
+    // 4. Trailing `*` strips silently with zero conflicts.
+    let trail = parse_audit_chains_tolerant(&format!(">trail\n{pre}*"));
+    assert_eq!(trail.chains[0].residues.len(), pre.len());
+    assert!(trail.conflicts.is_empty());
+}
+
+#[test]
+fn wave7_inv8_spase_i_cleavage_blocked_mutual_exclusivity_with_sp_deleted() {
+    // Hen egg-white lysozyme P00698 (SP 1..=18 `MRSLLILVLCFLPLAALG`, mature 19..=147).
+    let wt_hewl = "MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL";
+    let g18r_hewl = format!("{}R{}", &wt_hewl[..17], &wt_hewl[18..]);
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID LysozymeFam\nP00698 {wt_hewl}\n//\n");
+    let h = open_sto_vault(&sto);
+
+    let q_fasta = format!(">P00698_G18R\n{g18r_hewl}");
+    let mut q = ConstructAuditQuery::new(&q_fasta);
+    q.intent = ConstructCompartmentIntent::Secreted;
+    q.parent = Some(wt_hewl);
+    let rep = h.service.audit_construct(&q).expect("G18R audit");
+
+    assert_has_code(
+        &rep.all_diagnostics(),
+        AuditConflictCode::SignalPeptideCleavageBlocked,
+        "hewl_g18r",
+    );
+    assert_no_code(
+        &rep.all_diagnostics(),
+        AuditConflictCode::SecretedSignalPeptideDeleted,
+        "hewl_g18r_mutex",
+    );
+    assert!(
+        rep.chains[0].signal_peptide_cleavage_pos.is_none(),
+        "cleavage-blocked SP must withhold endogenous cleavage"
+    );
+    let cp = rep.chains[0].cleavage_profile.as_ref().expect("cp");
+    assert_eq!(
+        cp.mature_span,
+        ConstructSpan1::from_raw_1based(1, u16::try_from(g18r_hewl.len()).expect("len")),
+        "cleavage-blocked SP must keep intact preprotein mature_span"
+    );
+}
+
+#[test]
+fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_motif_gate() {
+    // 1. Cytosolic disulfide reconciliation explicitly notes excluded catalytic CXXC pairs.
+    let seq = parse_res(&format!(
+        "M{}C{}C{}C{}C{}A",
+        "A".repeat(10),
+        "A".repeat(2),
+        "V".repeat(20),
+        "L".repeat(15),
+        "G".repeat(10)
+    ));
+    let mut chain = make_minimal_chain_dto(&seq);
+    let surf = ChainSurfaceAuditDto {
+        folded_surface_residues_count: u16::try_from(seq.len()).expect("len"),
+        disulfide_pairs_total_count: 2,
+        disulfide_pairs: vec![
+            DisulfideCysPairDto {
+                res_i_1based: cpos(12),
+                res_j_1based: cpos(15), // vicinal CXXC catalytic pair
+                cb_distance_a: 3.8,
+                ca_distance_a: 5.1,
+            },
+            DisulfideCysPairDto {
+                res_i_1based: cpos(36),
+                res_j_1based: cpos(52), // structural disulfide
+                cb_distance_a: 3.9,
+                ca_distance_a: 5.5,
+            },
+        ],
+        exposed_free_cysteines_total_count: 1,
+        exposed_free_cysteines: vec![ExposedFreeCysDto {
+            residue_1based: cpos(36),
+            hse_up: 8, // Boundary (6..=12), NOT Surface (<= 5)
+            coord_8a: 10,
+        }],
+        template_accession: Some("1ABC_A".to_owned()),
+        template_source: Some(StructureSource::WwPdb),
+        ..default_surface_audit()
+    };
+    chain.surface_audit = Some(surf.clone());
+    let active_labels = [(cpos(36), "PS01122 CASPASE_CYS".to_owned())];
+    let eval = SurfaceCysEval::from_surface_audit_with_context(
+        Some(&surf),
+        &SurfaceCysEvalContext {
+            intent: ConstructCompartmentIntent::Cytosolic,
+            cofactors: &[],
+            interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
+            expressed_residues: &seq,
+            unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+            sidechain_guard: SidechainGuardState::AllTrusted,
+            excised_disulfide_partners: &[],
+            total_mature_cys_count: 10, // > modeled (4) to verify (M/T Cys modeled; U unmodeled)
+            lipobox_cys_in_mature_unaccounted: 0,
+            active_site_free_cys_labels: &active_labels,
+        },
+    );
+    let diags = TestDiagFixtureSpec::new(&chain)
+        .intent(ConstructCompartmentIntent::Cytosolic)
+        .biology(ChainBiologyClass::default())
+        .post_sp_cys(10)
+        .clade(CladeEvalOutcome::NoCluster)
+        .fitness(FitnessEvalOutcome::NotApplicable)
+        .surface_cys(eval)
+        .emit();
+
+    let ss_diag = find_code(&diags, AuditConflictCode::DisulfideInCytosolic).expect("disulfide");
+    assert!(
+        ss_diag.message.contains("catalytic CXXC"),
+        "expected catalytic CXXC reconciliation note: {}",
+        ss_diag.message
+    );
+    let free_diag =
+        find_code(&diags, AuditObservationCode::ExposedFreeCysteine3d).expect("free cys");
+    assert!(
+        free_diag.message.contains("boundary")
+            && free_diag.message.contains("PS01122 CASPASE_CYS")
+            && free_diag.message.contains("Cys modeled")
+            && free_diag.message.contains("unmodeled"),
+        "expected boundary + active-site tag + modeled/total Cys suffix: {}",
+        free_diag.message
+    );
+}
+
+#[test]
+fn wave7_inv9_metal_cys_suppresses_free_dithiol_and_ecoli_suppresses_eukaryotic_motifs() {
+    let motif_seq = parse_res(&format!(
+        "{}CGAC{}RGD{}KK",
+        "A".repeat(20),
+        "V".repeat(15),
+        "L".repeat(15)
+    ));
+    let slice = PolypeptideSlice::full_length(&motif_seq);
+    let metal_pos = [cpos(21)]; // first Cys of CGAC at 21..=24
+    let matched_motifs = pvault_query::prosite::scan_sequence_motifs(slice, None, false);
+    let ctx_ecoli = ContextualMotifContext {
+        construct_slice: slice,
+        intent: ConstructCompartmentIntent::Secreted,
+        effective_host: EffectiveExpressionHost::EColi,
+        metal_coordinated_residues: &metal_pos,
+        ..ContextualMotifContext::default()
+    };
+    let part_ecoli = partition_chain_motifs(&matched_motifs, &ctx_ecoli);
+    assert!(
+        !part_ecoli
+            .liability_motifs
+            .iter()
+            .any(crate::chain_eval::StructuredLiabilityMotif::is_free_dithiol_cx2c),
+        "metal-coordinated Cys endpoint must suppress @free_dithiol_cx2c: {:?}",
+        part_ecoli.liability_motifs
+    );
+    assert!(
+        !part_ecoli
+            .liability_motifs
+            .iter()
+            .any(|m| m.display.contains("@integrin_rgd")
+                || m.display.contains("@c_term_lys_clipping")),
+        "E. coli host must suppress eukaryotic-only @integrin_rgd / @c_term_lys_clipping: {:?}",
+        part_ecoli.liability_motifs
+    );
+
+    let ctx_mamm = ContextualMotifContext {
+        construct_slice: slice,
+        intent: ConstructCompartmentIntent::Secreted,
+        effective_host: EffectiveExpressionHost::Mammalian,
+        ..ContextualMotifContext::default()
+    };
+    let part_mamm = partition_chain_motifs(&matched_motifs, &ctx_mamm);
+    assert!(
+        part_mamm
+            .liability_motifs
+            .iter()
+            .any(|m| m.display.contains("@integrin_rgd")),
+        "Mammalian secreted host must retain @integrin_rgd: {:?}",
+        part_mamm.liability_motifs
+    );
+}
+
+#[test]
+fn wave7_inv11_secreted_odd_cys_full_3d_lipobox_and_abstention_guards() {
+    let seq = parse_res(&format!(
+        "M{}C{}C{}C{}C{}C{}C{}C{}",
+        "A".repeat(10),
+        "V".repeat(5),
+        "L".repeat(5),
+        "I".repeat(5),
+        "G".repeat(5),
+        "S".repeat(5),
+        "T".repeat(5),
+        "D".repeat(10)
+    ));
+    let surf = ChainSurfaceAuditDto {
+        folded_surface_residues_count: u16::try_from(seq.len()).expect("len"),
+        disulfide_pairs_total_count: 3,
+        buried_free_cysteines_count: 1,
+        template_accession: Some("2VB1_A".to_owned()),
+        template_source: Some(StructureSource::WwPdb),
+        ..default_surface_audit()
+    };
+    let eval_case = |lipobox: u16, cov: InterchainDisulfideCoverage, guard: SidechainGuardState| {
+        SurfaceCysEval::from_surface_audit_with_context(
+            Some(&surf),
+            &SurfaceCysEvalContext {
+                intent: ConstructCompartmentIntent::Secreted,
+                cofactors: &[],
+                interchain_disulfide_coverage: cov,
+                expressed_residues: &seq,
+                unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
+                sidechain_guard: guard,
+                excised_disulfide_partners: &[],
+                total_mature_cys_count: 7,
+                lipobox_cys_in_mature_unaccounted: lipobox,
+                active_site_free_cys_labels: &[],
+            },
+        )
+        .evaluate_secreted_odd_cys_parity(ConstructCompartmentIntent::Secreted, 7)
+    };
+
+    // 1. Full 3D (7 Cys = 3 disulfides + 1 buried free Cys, high-res) -> FullyModeledUnpaired.
+    assert!(matches!(
+        eval_case(
+            0,
+            InterchainDisulfideCoverage::MonomerNotApplicable,
+            SidechainGuardState::AllTrusted
+        ),
+        Some(SecretedOddCysParity::FullyModeledUnpaired {
+            unaccounted_cys: 7,
+            ..
+        })
+    ));
+    // 2. Disjoint lipobox Cys exclusion (`Lpp P69776` 1 Cys -> even) -> abstains.
+    assert!(
+        eval_case(
+            1,
+            InterchainDisulfideCoverage::MonomerNotApplicable,
+            SidechainGuardState::AllTrusted
+        )
+        .is_none()
+    );
+    // 3. Low-res (> 3.50 A) abstains (`INV-1B-5`).
+    assert!(
+        eval_case(
+            0,
+            InterchainDisulfideCoverage::MonomerNotApplicable,
+            SidechainGuardState::LowResGuarded {
+                scope: LowResGuardScope::AllDomains,
+                abstained_free_cys: 0,
+                worst_res_x100: NonZeroU16::new(410),
+            }
+        )
+        .is_none()
+    );
+    // 4. Multimer without co-complex template abstains.
+    assert!(
+        eval_case(
+            0,
+            InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
+            SidechainGuardState::AllTrusted
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn wave7_inv12_quaternary_distinct_residue_floor_scaling() {
+    assert_eq!(
+        required_quaternary_interface_residues(141, 141),
+        MIN_QUATERNARY_INTERFACE_RESIDUES
+    );
+    assert_eq!(required_quaternary_interface_residues(21, 30), 7);
+    assert_eq!(required_quaternary_interface_residues(12, 12), 4);
+    assert_eq!(required_quaternary_interface_residues(6, 100), 3);
+}

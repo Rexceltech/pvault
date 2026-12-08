@@ -13,6 +13,7 @@ mod variant_epistasis_honesty;
 mod wave3_templates_and_physics;
 mod wave5b_epistemic_invariants;
 mod wave6_trust_and_seams;
+mod wave7_consistency_and_guardrails;
 
 use crate::diagnostics::CheckEmission;
 use crate::{

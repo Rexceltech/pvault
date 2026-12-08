@@ -110,6 +110,7 @@ pub(crate) enum InputValidationFinding {
         chain_id: u32,
         header: String,
         stop_count: usize,
+        truncated_pre_stop_len: Option<usize>,
         spans: Vec<ConstructSpan1>,
         positions_label: String,
     },
@@ -189,6 +190,11 @@ impl InputValidationFinding {
     #[must_use]
     pub(crate) const fn short_circuit_trigger(&self) -> Option<(u32, ShortCircuitReason)> {
         match *self {
+            Self::InternalStopCodons {
+                chain_id,
+                truncated_pre_stop_len: Some(0),
+                ..
+            } => Some((chain_id, ShortCircuitReason::LeadingInternalStopCodon)),
             Self::ExcessiveAmbiguity { chain_id, .. } => {
                 Some((chain_id, ShortCircuitReason::AmbiguousResidueSequence))
             }
@@ -296,17 +302,29 @@ fn format_internal_stop_codons(
     chain_id: u32,
     header: &str,
     stop_count: usize,
+    truncated_pre_stop_len: Option<usize>,
     spans: &[ConstructSpan1],
     positions_label: &str,
 ) -> AuditConflictDto {
-    let chain_kind = origin.select("translated DNA chain", "chain");
+    let message = match (origin, truncated_pre_stop_len) {
+        (SequenceOrigin::Protein, Some(0)) => format!(
+            "Detected {stop_count} internal stop codon ('*') in chain '{header}' at residue position(s) {positions_label}; ribosome translation terminates before residue 1 (0 aa expressed polypeptide)."
+        ),
+        (SequenceOrigin::Protein, Some(pre_len)) => format!(
+            "Detected {stop_count} internal stop codon ('*') in chain '{header}' at residue position(s) {positions_label}; truncated audited polypeptide to the {pre_len}-aa pre-stop translated product before the first '*'."
+        ),
+        _ => {
+            let chain_kind = origin.select("translated DNA chain", "chain");
+            format!(
+                "Detected {stop_count} internal stop codon ('*') in {chain_kind} '{header}' at residue position(s) {positions_label}; stripped '*' to continue evaluating downstream sequence."
+            )
+        }
+    };
     AuditConflictDto::for_chain(
         chain_id,
         spans.to_vec(),
         AuditConflictCode::InternalStopCodon,
-        format!(
-            "Detected {stop_count} internal stop codon ('*') in {chain_kind} '{header}' at residue position(s) {positions_label}; stripped '*' to continue evaluating downstream sequence."
-        ),
+        message,
     )
 }
 
@@ -581,6 +599,7 @@ fn format_input_validation_conflict(finding: &InputValidationFinding) -> Option<
             chain_id,
             header,
             stop_count,
+            truncated_pre_stop_len,
             spans,
             positions_label,
         } => Some(format_internal_stop_codons(
@@ -588,6 +607,7 @@ fn format_input_validation_conflict(finding: &InputValidationFinding) -> Option<
             *chain_id,
             header,
             *stop_count,
+            *truncated_pre_stop_len,
             spans,
             positions_label,
         )),
@@ -1049,6 +1069,7 @@ mod tests {
                 stop_count: 2,
                 spans: stop_spans.clone(),
                 positions_label: "12, 34".to_owned(),
+                truncated_pre_stop_len: None,
             })
         else {
             panic!("expected conflict");

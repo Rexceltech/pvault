@@ -62,6 +62,19 @@ pub(crate) fn transform_backbone_atoms(
 /// to accept an ASU-discovered homomer pair or project inter-chain 3D interface masks (`INV-2`).
 pub(crate) const MIN_QUATERNARY_CA_CONTACTS: usize = 10;
 
+/// Minimum distinct contacting residues on BOTH chains within [`QUATERNARY_CA_CONTACT_DIST_A`]
+/// required to admit a physical quaternary interface edge (clamped to `(min_chain_len / 3).max(3)`
+/// for short peptides; `INV-W7-12`).
+pub(crate) const MIN_QUATERNARY_INTERFACE_RESIDUES: usize = 8;
+
+/// Obligate homodimer distinct-residue floor (`14` distinct contacting residues per chain) at or
+/// above which a pure homomer contact pair never inspects unmapped heteromer chains (`INV-W7-12`).
+pub(crate) const OBLIGATE_HOMOMER_MIN_DISTINCT_RESIDUES: usize = 14;
+
+/// Maximum unmapped `assembly1` polymer chains inspected when disambiguating a weak homomer pair
+/// (`homomer_distinct_min < OBLIGATE_HOMOMER_MIN_DISTINCT_RESIDUES`, `INV-W7-12`).
+pub(crate) const MAX_UNMAPPED_HETEROMER_CONTACT_CHAINS: usize = 8;
+
 /// Inter-chain $C_\alpha$ distance cutoff (`8.0 Å`) for physical quaternary interface validation (`INV-2`).
 pub(crate) const QUATERNARY_CA_CONTACT_DIST_A: f32 = 8.0;
 
@@ -362,6 +375,100 @@ fn point_in_inflated_aabb(
         && p[1] <= max_b[1] + max_dist_a
         && p[2] >= min_b[2] - max_dist_a
         && p[2] <= max_b[2] + max_dist_a
+}
+
+#[derive(Default)]
+pub(crate) struct InterfaceContactScratch {
+    b_pts: Vec<[f32; 3]>,
+    b_hit: Vec<bool>,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InterchainInterfaceMetrics {
+    pub(crate) pair_count: usize,
+    pub(crate) distinct_a: usize,
+    pub(crate) distinct_b: usize,
+}
+
+impl InterchainInterfaceMetrics {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn distinct_min(self) -> usize {
+        if self.distinct_a < self.distinct_b {
+            self.distinct_a
+        } else {
+            self.distinct_b
+        }
+    }
+}
+
+/// Scales the required distinct contacting residue floor for short chains (`INV-W7-12`).
+#[inline]
+#[must_use]
+pub(crate) fn required_quaternary_interface_residues(len_a: usize, len_b: usize) -> usize {
+    let min_len = len_a.min(len_b);
+    MIN_QUATERNARY_INTERFACE_RESIDUES.min(min_len / 3).max(3)
+}
+
+fn measure_interchain_ca_interface_sliced(
+    a: FiniteCaSlice<'_>,
+    b: FiniteCaSlice<'_>,
+    max_dist_a: f32,
+    stop_at_pairs: usize,
+    stop_at_distinct: usize,
+    scratch: &mut InterfaceContactScratch,
+) -> InterchainInterfaceMetrics {
+    if a.pts.is_empty() || b.pts.is_empty() || !max_dist_a.is_finite() || max_dist_a < 0.0 {
+        return InterchainInterfaceMetrics::default();
+    }
+    if !aabbs_within_dist(a.aabb, b.aabb, max_dist_a) {
+        return InterchainInterfaceMetrics::default();
+    }
+    scratch.b_pts.clear();
+    for &pb in b.pts {
+        if point_in_inflated_aabb(pb, a.aabb, max_dist_a) {
+            scratch.b_pts.push(pb);
+        }
+    }
+    if scratch.b_pts.is_empty() {
+        return InterchainInterfaceMetrics::default();
+    }
+    scratch.b_hit.clear();
+    scratch.b_hit.resize(scratch.b_pts.len(), false);
+    let max_dist_sq = max_dist_a * max_dist_a;
+    let mut pair_count = 0usize;
+    let mut distinct_a = 0usize;
+    let mut distinct_b = 0usize;
+    for &pa in a.pts {
+        if !point_in_inflated_aabb(pa, b.aabb, max_dist_a) {
+            continue;
+        }
+        let mut a_contacted = false;
+        for (bi, &pb) in scratch.b_pts.iter().enumerate() {
+            if dist_sq(pb, pa) <= max_dist_sq {
+                pair_count += 1;
+                a_contacted = true;
+                if !scratch.b_hit[bi] {
+                    scratch.b_hit[bi] = true;
+                    distinct_b += 1;
+                }
+            }
+        }
+        if a_contacted {
+            distinct_a += 1;
+        }
+        if pair_count >= stop_at_pairs
+            && distinct_a >= stop_at_distinct
+            && distinct_b >= stop_at_distinct
+        {
+            break;
+        }
+    }
+    InterchainInterfaceMetrics {
+        pair_count,
+        distinct_a,
+        distinct_b,
+    }
 }
 
 fn has_min_ca_contacts_sliced(
@@ -1263,6 +1370,7 @@ impl DisjointSet {
     }
 }
 
+#[cfg(test)]
 fn has_min_interchain_ca_contacts_cached(
     a: &CachedChainCa,
     b: &CachedChainCa,
@@ -1285,17 +1393,149 @@ fn has_min_interchain_ca_contacts_cached(
     )
 }
 
-/// Selects the deterministic best physically connected component (edges defined by `>= 10`
-/// inter-chain $C_\alpha$ pairs within `8.0 Å`) across the matched entities of a PDB stem (`INV-2`,
-/// `INV-L6-CONTACT-UF-2`).
+fn measure_interchain_ca_interface_cached(
+    a: &CachedChainCa,
+    b: &CachedChainCa,
+    stop_at_pairs: usize,
+    stop_at_distinct: usize,
+    scratch: &mut InterfaceContactScratch,
+) -> InterchainInterfaceMetrics {
+    measure_interchain_ca_interface_sliced(
+        FiniteCaSlice {
+            pts: &a.finite_ca,
+            aabb: a.aabb,
+        },
+        FiniteCaSlice {
+            pts: &b.finite_ca,
+            aabb: b.aabb,
+        },
+        QUATERNARY_CA_CONTACT_DIST_A,
+        stop_at_pairs,
+        stop_at_distinct,
+        scratch,
+    )
+}
+
+fn has_quaternary_interface_cached(
+    a: &CachedChainCa,
+    b: &CachedChainCa,
+    scratch: &mut InterfaceContactScratch,
+) -> bool {
+    let required_distinct =
+        required_quaternary_interface_residues(a.finite_ca.len(), b.finite_ca.len());
+    let metrics = measure_interchain_ca_interface_cached(
+        a,
+        b,
+        MIN_QUATERNARY_CA_CONTACTS,
+        required_distinct,
+        scratch,
+    );
+    metrics.pair_count >= MIN_QUATERNARY_CA_CONTACTS && metrics.distinct_min() >= required_distinct
+}
+
+fn component_max_homomer_distinct_min(
+    nodes: &[ContactGraphNode<'_>],
+    comp: &[usize],
+    scratch: &mut InterfaceContactScratch,
+) -> usize {
+    let mut best_distinct = 0usize;
+    for (ci, &idx_a) in comp.iter().enumerate() {
+        for &idx_b in &comp[(ci + 1)..] {
+            let metrics = measure_interchain_ca_interface_cached(
+                nodes[idx_a].ca.as_ref(),
+                nodes[idx_b].ca.as_ref(),
+                0,
+                OBLIGATE_HOMOMER_MIN_DISTINCT_RESIDUES,
+                scratch,
+            );
+            best_distinct = best_distinct.max(metrics.distinct_min());
+            if best_distinct >= OBLIGATE_HOMOMER_MIN_DISTINCT_RESIDUES {
+                return best_distinct;
+            }
+        }
+    }
+    best_distinct
+}
+
+fn component_is_heteromer_bridged(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    nodes: &[ContactGraphNode<'_>],
+    comp: &[usize],
+    homomer_distinct_min: usize,
+    unmapped_assembly1_chains: &[ResolvedAssemblyChain],
+    ca_cache: &State0CaCache,
+    scratch: &mut InterfaceContactScratch,
+) -> bool {
+    let veto_threshold = homomer_distinct_min.saturating_mul(3).saturating_add(1) / 2;
+    if veto_threshold == 0 || unmapped_assembly1_chains.is_empty() {
+        return false;
+    }
+    for &unmapped in unmapped_assembly1_chains
+        .iter()
+        .take(MAX_UNMAPPED_HETEROMER_CONTACT_CHAINS)
+    {
+        let Some(unmapped_ca) = ca_cache.resolve_node_ca(p3d, unmapped) else {
+            continue;
+        };
+        for &node_idx in comp {
+            let metrics = measure_interchain_ca_interface_cached(
+                nodes[node_idx].ca.as_ref(),
+                unmapped_ca.as_ref(),
+                0,
+                veto_threshold,
+                scratch,
+            );
+            if metrics.distinct_min() >= veto_threshold {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_connected_components(
+    nodes: &[ContactGraphNode<'_>],
+    scratch: &mut InterfaceContactScratch,
+) -> BTreeMap<usize, Vec<usize>> {
+    let n = nodes.len();
+    let mut uf = DisjointSet::new(n);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if uf.find(i) == uf.find(j) {
+                continue;
+            }
+            if has_quaternary_interface_cached(nodes[i].ca.as_ref(), nodes[j].ca.as_ref(), scratch)
+            {
+                uf.union(i, j);
+            }
+        }
+    }
+    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..n {
+        components.entry(uf.find(idx)).or_default().push(idx);
+    }
+    components
+}
+
+/// Selects the deterministic best physically connected component with bounded pure-homomer-in-
+/// heteromer disambiguation (`INV-W7-12`).
 ///
-/// Returns `BTreeMap<entity_idx, BTreeSet<pdb_chain>>` containing only chains belonging to the
-/// winning connected component. If no component maps `>= 2` query subunits, returns an empty map.
-pub(crate) fn select_physically_connected_assembly_chains(
+/// Strictly when `enable_homomer_heteromer_veto` is true (`classes.len() == 1` and
+/// `required_copies >= 2`) and a candidate component's max pairwise distinct contacting residue
+/// count is `< OBLIGATE_HOMOMER_MIN_DISTINCT_RESIDUES` (`14`), lazily collects up to
+/// `MAX_UNMAPPED_HETEROMER_CONTACT_CHAINS` (`8`) unmapped `assembly1` polymer chains and vetoes
+/// the component if any unmapped chain forms `>= ceil(1.5 * homomer_distinct_min)` distinct
+/// contacts with a mapped member chain (e.g., hemoglobin `7K4M`, `5SW7`, `4YU3` bridged by `HBB`).
+pub(crate) fn select_physically_connected_assembly_chains_with_heteromer_veto<F>(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     assigned_entities: &[EntityCandidateChains<'_>],
     ca_cache: &mut State0CaCache,
-) -> BTreeMap<usize, BTreeSet<String>> {
+    enable_homomer_heteromer_veto: bool,
+    mut collect_unmapped_assembly1_chains: F,
+) -> BTreeMap<usize, BTreeSet<String>>
+where
+    F: FnMut() -> Vec<ResolvedAssemblyChain>,
+{
     for ent in assigned_entities {
         for &(_, resolved_opt) in ent.chains.iter().take(MAX_ENTITY_CONTACT_CHAINS) {
             if let Some(resolved) = resolved_opt {
@@ -1319,34 +1559,16 @@ pub(crate) fn select_physically_connected_assembly_chains(
             }
         }
     }
-    let n = nodes.len();
-    if n < 2 {
+    if nodes.len() < 2 {
         return BTreeMap::new();
     }
-    let mut uf = DisjointSet::new(n);
-    let mut b_scratch: Vec<[f32; 3]> = Vec::new();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if uf.find(i) == uf.find(j) {
-                continue;
-            }
-            if has_min_interchain_ca_contacts_cached(
-                nodes[i].ca.as_ref(),
-                nodes[j].ca.as_ref(),
-                QUATERNARY_CA_CONTACT_DIST_A,
-                MIN_QUATERNARY_CA_CONTACTS,
-                &mut b_scratch,
-            ) {
-                uf.union(i, j);
-            }
-        }
-    }
+    let mut scratch = InterfaceContactScratch::default();
+    let components = build_connected_components(&nodes, &mut scratch);
 
-    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for idx in 0..n {
-        components.entry(uf.find(idx)).or_default().push(idx);
-    }
-
+    let is_pure_homomer = enable_homomer_heteromer_veto
+        && assigned_entities.len() == 1
+        && assigned_entities[0].required_copies >= 2;
+    let mut unmapped_chains_loaded: Option<Vec<ResolvedAssemblyChain>> = None;
     let mut best_score = 0usize;
     let mut best_key: Option<Vec<&str>> = None;
     let mut best_comp: Option<Vec<usize>> = None;
@@ -1360,22 +1582,37 @@ pub(crate) fn select_physically_connected_assembly_chains(
         }
         let mappable: usize = counts_by_entity
             .iter()
-            .map(|(&e_idx, &cnt)| {
-                let req = required_by_entity.get(&e_idx).copied().unwrap_or(0);
-                cnt.min(req)
-            })
+            .map(|(&e_idx, &cnt)| cnt.min(required_by_entity.get(&e_idx).copied().unwrap_or(0)))
             .sum();
         if mappable < 2 {
             continue;
         }
+        if is_pure_homomer {
+            let homomer_distinct = component_max_homomer_distinct_min(&nodes, &comp, &mut scratch);
+            if homomer_distinct < OBLIGATE_HOMOMER_MIN_DISTINCT_RESIDUES {
+                let unmapped = unmapped_chains_loaded
+                    .get_or_insert_with(&mut collect_unmapped_assembly1_chains);
+                if component_is_heteromer_bridged(
+                    p3d,
+                    &nodes,
+                    &comp,
+                    homomer_distinct,
+                    unmapped,
+                    ca_cache,
+                    &mut scratch,
+                ) {
+                    continue;
+                }
+            }
+        }
         let mut chain_key: Vec<&str> = comp.iter().map(|&idx| nodes[idx].pdb_chain).collect();
         chain_key.sort_unstable();
-        let is_better = mappable > best_score
+        if mappable > best_score
             || (mappable == best_score
                 && best_key
                     .as_ref()
-                    .is_none_or(|prev| chain_key.as_slice() < prev.as_slice()));
-        if is_better {
+                    .is_none_or(|prev| chain_key.as_slice() < prev.as_slice()))
+        {
             best_score = mappable;
             best_key = Some(chain_key);
             best_comp = Some(comp);

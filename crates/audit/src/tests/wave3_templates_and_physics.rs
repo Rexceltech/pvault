@@ -222,10 +222,13 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
                 worst_res_x100: NonZeroU16::new(460),
             },
             excised_disulfide_partners: &[],
+            total_mature_cys_count: 1,
+            lipobox_cys_in_mature_unaccounted: 0,
+            active_site_free_cys_labels: &[],
         },
     );
     assert!(
-        eval.evaluate_unmodeled_odd_cys_parity(ConstructCompartmentIntent::Secreted, 1)
+        eval.evaluate_secreted_odd_cys_parity(ConstructCompartmentIntent::Secreted, 1)
             .is_none(),
         "INV-1B-5 parity must count abstained_low_res_free_cys_count inside accounted_3d_cys"
     );

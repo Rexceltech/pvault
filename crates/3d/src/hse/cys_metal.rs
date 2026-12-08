@@ -302,7 +302,13 @@ fn collect_metal_ligand_nodes(
             if !is_cys && !is_his {
                 return false;
             }
-            if !ctx.input.includes_atom(i) || is_mask_set(ctx.input.excised_atom_mask, i) {
+            if !ctx.input.includes_atom(i)
+                || is_mask_set(ctx.input.excised_atom_mask, i)
+                || ctx
+                    .input
+                    .quality_track
+                    .is_predicted_below_plddt_at(i, ctx.input.min_predicted_plddt)
+            {
                 return false;
             }
             // Exclude every Step-1 reserved ligand (both Cys and His) and every DisulfideBridged Cys.
@@ -347,6 +353,9 @@ fn collect_indexed_cysteines(
             seq[i] == Residue::C
                 && input.includes_atom(i)
                 && !is_mask_set(input.excised_atom_mask, i)
+                && !input
+                    .quality_track
+                    .is_predicted_below_plddt_at(i, input.min_predicted_plddt)
         })
         .map(|i| IndexedCys {
             atom_idx: i,
@@ -558,6 +567,9 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
             seq[i] == Residue::C
                 && input.includes_atom(i)
                 && !is_mask_set(input.excised_atom_mask, i)
+                && !input
+                    .quality_track
+                    .is_predicted_below_plddt_at(i, input.min_predicted_plddt)
                 && !is_mask_set(input.disulfide_register_untrusted_mask, i)
                 && !is_mask_set(holo_exclude_mask, i)
         })

@@ -310,6 +310,7 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             target_core_span: None,
             sp_cleavage_pos: None,
             has_canonical_leader: false,
+            effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
         },
         &mut out_sec,
     );
@@ -329,6 +330,7 @@ fn item8_secreted_synthetic_and_chimeric_linker_furin_positive_and_negative_gate
             target_core_span: None,
             sp_cleavage_pos: None,
             has_canonical_leader: false,
+            effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
         },
         &mut out_cyto,
     );
@@ -367,6 +369,7 @@ fn item8_secreted_chimeric_junction_and_negative_furin_gates() {
                 target_core_span: None,
                 sp_cleavage_pos: None,
                 has_canonical_leader: false,
+                effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
             },
             &mut out,
         );
@@ -466,6 +469,7 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             target_core_span: None,
             sp_cleavage_pos: None,
             has_canonical_leader: false,
+            effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
         },
         &mut out_nat,
     );
@@ -494,6 +498,7 @@ fn item8_secreted_natural_loop_and_over60aa_furin_negative_gates() {
             target_core_span: None,
             sp_cleavage_pos: None,
             has_canonical_leader: false,
+            effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
         },
         &mut out_wide,
     );
@@ -538,6 +543,7 @@ fn wave1_secreted_cterm_tag_linker_furin_positive_negative_and_dedup() {
                 target_core_span: ConstructSpan1::from_raw_1based(1, core_end1),
                 sp_cleavage_pos: None,
                 has_canonical_leader: false,
+                effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
             },
             &mut out,
         );
@@ -650,6 +656,7 @@ fn wave1_secreted_cterm_tag_linker_furin_sw_soft_extension_synthetic_vs_native()
             target_core_span: ConstructSpan1::from_raw_1based(1, 114),
             sp_cleavage_pos: None,
             has_canonical_leader: false,
+            effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
         },
         &mut out_sw_syn,
     );
@@ -676,6 +683,7 @@ fn wave1_secreted_cterm_tag_linker_furin_sw_soft_extension_synthetic_vs_native()
             target_core_span: ConstructSpan1::from_raw_1based(1, 112),
             sp_cleavage_pos: None,
             has_canonical_leader: false,
+            effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
         },
         &mut out_sw_nat,
     );
@@ -717,6 +725,7 @@ fn wave5a_req6_secreted_nterm_sp_linker_furin_positive_and_negative_gates() {
                 target_core_span: ConstructSpan1::from_raw_1based(19, 130),
                 sp_cleavage_pos: ConstructPos1::new(18),
                 has_canonical_leader: canon_leader,
+                effective_host: pvault_core::biophysics::EffectiveExpressionHost::Mammalian,
             },
             &mut out,
         );

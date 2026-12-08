@@ -708,24 +708,33 @@ fn emit_colysis_band_conflict_for_components(
 /// Emits deferred multimer `ISOELECTRIC_CRASH_PH74` (after oxidizing-intent covalent
 /// disulfide-linked connected-component partitioning) and complex-level
 /// `COMPLEX_BUFFER_PH_CONFLICT` observations (`INV-7`, `INV-SEAM-5`, `INV-W1-REDOX-SSOT-1`,
-/// `INV-W3B-COMPLEX-BUFFER-BANDS-2`, bit-identical to `web/src/views/multimer/ph_window.ts`).
+/// `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-W7-10`, bit-identical to `web/src/views/multimer/ph_window.ts`).
+///
+/// Returns `(rep_chain_idx0, covalent_component_buffer_audit)` pairs for every canonical non-stub
+/// representative chain belonging to a multi-chain covalently disulfide-linked component so
+/// `ChainViabilityDto::buffer_audit` reconciles to the active covalent complex (`INV-W7-10`)
+/// while preserving monomer `cleavage_profile.mature_pi`.
 pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
     spec: &ComplexBufferEvalInput<'_>,
     raw_sink: &mut DiagnosticSink,
-) {
+) -> Vec<(usize, pvault_core::biophysics::IsoelectricBufferAuditDto)> {
     use std::collections::BTreeMap;
 
     if !spec.stoichiometry.is_multimer() {
-        return;
+        return Vec::new();
     }
     let (active_classes, components) = partition_active_covalent_components(spec);
     if components.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let mut subunits: Vec<pvault_core::biophysics::ComplexSubunitPiInput> =
         Vec::with_capacity(components.len());
     let mut rep_to_members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut reconciled_covalent_audits: Vec<(
+        usize,
+        pvault_core::biophysics::IsoelectricBufferAuditDto,
+    )> = Vec::new();
 
     for comp_es in &components {
         let (comp_audit, is_covalent_multichain) =
@@ -743,6 +752,9 @@ pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
             .unwrap_or(active_classes[comp_es[0]].rep_chain_id);
 
         if is_covalent_multichain {
+            for &e in comp_es {
+                reconciled_covalent_audits.push((active_classes[e].rep_idx, comp_audit));
+            }
             if comp_audit.crashes_1d_at_ph74() {
                 raw_sink.emit_observation(
                     AuditObservationDto::for_complex(
@@ -774,4 +786,5 @@ pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
     }
 
     emit_colysis_band_conflict_for_components(&subunits, &rep_to_members, raw_sink);
+    reconciled_covalent_audits
 }

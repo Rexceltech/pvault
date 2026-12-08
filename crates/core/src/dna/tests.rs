@@ -1940,3 +1940,74 @@ fn wave6_yeast_dna_qc_honesty_and_rare_codon_predicate() {
     assert!(!qc.synthesis_ready);
     assert!(!qc.is_synthesis_ready());
 }
+
+#[test]
+fn test_wave7_pro_gly_codon_rotation_and_primer_tandem_repeat_guard() {
+    // 1. Pro/Gly-rich peptide rotates across non-rare synonyms without introducing rare stalls
+    //    or direct repeats (both E. coli linker-bearing cargo and HEK293 Pro/Gly-rich domain).
+    let linker_aa = parse_aa(
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGGGGSGGGGSGGGGSPPPGPPGPPGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+    );
+    let opt_ecoli = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &linker_aa,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::EColiK12,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .expect("ecoli linker optimize");
+    assert_eq!(opt_ecoli.after_qc.rare_codon_stalls, 0);
+    assert_eq!(
+        opt_ecoli.after_qc.direct_repeat_hits, 0,
+        "Expected zero direct repeat hits on E. coli (GGGGS)3+PPGPPG construct, got {} in {:?}",
+        opt_ecoli.after_qc.direct_repeat_hits, opt_ecoli.optimized_dna
+    );
+
+    let pro_gly_aa = parse_aa("MPPPPPPPPGGGGGGGGPPPPGGGGPPPPGGGGPPPPGGGG");
+    let opt_hek = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &pro_gly_aa,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::Hek293,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .expect("hek293 pro/gly optimize");
+    assert_eq!(opt_hek.after_qc.rare_codon_stalls, 0);
+    assert_eq!(
+        opt_hek.after_qc.direct_repeat_hits, 0,
+        "Expected zero direct repeat hits on HEK293 Pro/Gly-rich construct, got {} in {:?}",
+        opt_hek.after_qc.direct_repeat_hits, opt_hek.optimized_dna
+    );
+
+    // 2. Primer low-complexity / tandem-repeat detector catches homopolymers, dinuc/trinuc repeats,
+    //    and single-base dominance while passing balanced cloning primers.
+    assert!(primer_has_low_complexity_or_tandem_repeat(
+        b"ATGTGTGTGTGCGTACGT"
+    ));
+    assert!(primer_has_low_complexity_or_tandem_repeat(
+        b"ATGGCCGCCGCCGTACGT"
+    ));
+    assert!(primer_has_low_complexity_or_tandem_repeat(
+        b"ATGAAAACGTACGTACGT"
+    ));
+    assert!(!primer_has_low_complexity_or_tandem_repeat(
+        b"ATGCAGATCTTCGTGAAGAC"
+    ));
+
+    // 3. Primer design avoids choosing a tandem-repeat 3' end when a longer non-repetitive length
+    //    remains within the 18..=32 bp window.
+    let cds = "ATGGCCGCCGCCGCCGCCACCGACCTGATCAAGGAGCTGACCAAGCAGATCCAGGAGCTGACCGACCTGATCAAGACCCTGACCGGCAAGACCATCACC";
+    let (fwd, rev) =
+        design_cloning_primers(cds, PrimerOverhangPreset::None, None, None).expect("primers");
+    let fwd = fwd.expect("fwd");
+    let _rev = rev.expect("rev");
+    assert!(
+        !fwd.annealing_seq.ends_with("GCCGCC"),
+        "Forward primer should steer away from tandem-repeat 3' end, got {}",
+        fwd.annealing_seq
+    );
+}

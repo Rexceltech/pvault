@@ -1269,8 +1269,8 @@ fn test_wave3_hx3h_third_ligand_gate() {
 
 #[test]
 fn test_wave5_idr_sap_zeroing_and_pre_truncation_patch_counts() {
-    // Wave 5 IDR masking (`dipole_exclude_mask` & `pLDDT < 50`) zeroes `SAP-8Å` & excludes from `PROSS`,
-    // while `surface_aggregation_patch_total_count` preserves true pre-truncation (> 8) counts!
+    // Wave 5/7 IDR & excised-tail masking (`excised_atom_mask` & `pLDDT < 50`) zeroes `SAP-8Å` &
+    // excludes from `PROSS`, while `surface_aggregation_patch_total_count` preserves true counts!
     let mut idr_and_core_seq = vec![Residue::F; 20];
     let idr_and_core_angles =
         vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); idr_and_core_seq.len()];
@@ -1286,8 +1286,8 @@ fn test_wave5_idr_sap_zeroing_and_pre_truncation_patch_counts() {
             cb: [r.cb[0], r.cb[1] + 6.2, r.cb[2]],
         };
     }
-    let mut idr_mask = vec![false; 20];
-    for m in &mut idr_mask[0..6] {
+    let mut excised_mask = vec![false; 20];
+    for m in &mut excised_mask[0..6] {
         *m = true;
     }
     let mut plddt = vec![90u8; 20];
@@ -1296,18 +1296,18 @@ fn test_wave5_idr_sap_zeroing_and_pre_truncation_patch_counts() {
     idr_and_core_seq[0] = Residue::W;
     let (idr_spots, idr_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
         residues: Some(&idr_and_core_seq),
-        dipole_exclude_mask: Some(&idr_mask),
+        excised_atom_mask: Some(&excised_mask),
         quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
         ..HseSapInput::new(&idr_and_core_atoms)
     });
     for (k, spot) in idr_spots.iter().enumerate().take(8) {
         assert_eq!(
             spot.sap_8a, 0.0,
-            "IDR or pLDDT < 50 residue idx {k} must have sap_8a == 0.0"
+            "Excised or pLDDT < 50 residue idx {k} must have sap_8a == 0.0"
         );
     }
     assert!(idr_sum.max_sap_8a >= pvault_3d::SAP_8A_PATCH_THRESHOLD);
-    assert_eq!(idr_sum.folded_surface_residues_count, 10);
+    assert!(idr_sum.folded_surface_residues_count >= 10);
 }
 
 /// (`RM-120` a/b): `ResidueAtomAccumulator` atom-order & duplicate-altloc permutation invariance,

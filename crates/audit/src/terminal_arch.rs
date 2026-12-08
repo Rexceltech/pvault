@@ -8,12 +8,12 @@
 
 use crate::chain_eval::ResolvedSignalPeptide;
 use crate::dto::{AuditPolicyContext, ChainViabilityDto};
-use pvault_core::biophysics::{BlockedProteaseSiteDto, TerminalTagKind};
-use pvault_core::types::ConstructSpan1;
+use pvault_core::biophysics::{BlockedProteaseSiteDto, SpCleavageBlockSlot, TerminalTagKind};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
 /// Closed classification of a chain's secretory signal peptide and its ordering relative to
 /// N-terminal engineering tags / built-in fusions (`INV-SEAM-4`,
-/// `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+/// `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`, `INV-W7-8`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SignalPeptideOrderStatus {
     Absent,
@@ -26,6 +26,12 @@ pub(crate) enum SignalPeptideOrderStatus {
     },
     OrganelleTransitConflict {
         raw_span: ConstructSpan1,
+    },
+    CleavageBlocked {
+        raw_span: ConstructSpan1,
+        blocked_pos: ConstructPos1,
+        blocked_residue: Residue,
+        cleavage_slot: SpCleavageBlockSlot,
     },
 }
 
@@ -68,6 +74,17 @@ fn resolve_signal_peptide_order_status(
         ResolvedSignalPeptide::OrganelleTransitConflict { raw_span } => {
             SignalPeptideOrderStatus::OrganelleTransitConflict { raw_span }
         }
+        ResolvedSignalPeptide::CleavageBlocked {
+            raw_span,
+            blocked_pos,
+            blocked_residue,
+            cleavage_slot,
+        } => SignalPeptideOrderStatus::CleavageBlocked {
+            raw_span,
+            blocked_pos,
+            blocked_residue,
+            cleavage_slot,
+        },
         ResolvedSignalPeptide::Active { cleavage_pos } => {
             let raw_sp_span = chain
                 .cleavage_profile

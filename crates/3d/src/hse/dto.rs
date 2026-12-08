@@ -27,8 +27,10 @@ pub(super) struct ResidueExposure {
 }
 
 /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold (`<= 12`)
-/// for solvent-exposed free-thiol cysteines and surface aggregation patches (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
-pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 = 12;
+/// for solvent-exposed free-thiol cysteines and surface aggregation patches
+/// (`INV-CYS-DISULFIDE-EXPOSED-3D-1`, unified with `ResidueBurialClass::BOUNDARY_MAX_HSE_UP`).
+pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 =
+    pvault_core::epistasis::ResidueBurialClass::BOUNDARY_MAX_HSE_UP;
 /// Minimum $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`, shifted Black & Mould 1991 scale)
 /// score to flag a surface hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const SAP_8A_PATCH_THRESHOLD: f32 = 0.85;
@@ -219,146 +221,7 @@ pub struct ExposedFreeCysDto<S = Construct> {
     pub coord_8a: u8,
 }
 
-/// Modality-pure per-residue 3D coordinate quality track (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum PerResidue3dQuality<'a> {
-    /// Unannotated structure (e.g. Solution NMR ensemble or coordinate-only model).
-    #[default]
-    Unannotated,
-    /// Predicted structure per-residue `pLDDT` (`0..=100`, higher = more confident; `< 50` = disordered).
-    PredictedPlddt(&'a [u8]),
-    /// Experimental structure per-residue crystallographic / cryo-EM `0.5 Å²` half-step $B$-factor
-    /// (`0` = unannotated/zero-occupancy residue; `1..=255` = `0.5..=127.5 Å²`, higher = more mobile).
-    ExperimentalHalfBFactor(&'a [u8]),
-}
-
-impl<'a> PerResidue3dQuality<'a> {
-    /// Constructs a modality-pure quality track directly from `AnchoredTorsionFrame::quality_q`
-    /// (`Vec::new()` maps cleanly to [`Self::Unannotated`]).
-    #[inline]
-    #[must_use]
-    pub const fn from_quality_q(is_experimental: bool, quality_q: &'a [u8]) -> Self {
-        if quality_q.is_empty() {
-            Self::Unannotated
-        } else if is_experimental {
-            Self::ExperimentalHalfBFactor(quality_q)
-        } else {
-            Self::PredictedPlddt(quality_q)
-        }
-    }
-
-    /// Returns `true` when residue `idx` is explicitly annotated as low-confidence/disordered
-    /// (`PredictedPlddt < 50`) or mobile crystal loop (`z > 3.5 && B >= 80.0 Å²`).
-    #[inline]
-    #[must_use]
-    pub fn is_mobile_or_disordered_at(self, exp_z_scores: Option<&[f32]>, idx: usize) -> bool {
-        match self {
-            Self::Unannotated => false,
-            Self::PredictedPlddt(ps) => ps.get(idx).copied().is_some_and(|p| p < 50),
-            Self::ExperimentalHalfBFactor(qs) => {
-                let q = qs.get(idx).copied().unwrap_or(0);
-                if q == 0 {
-                    false
-                } else {
-                    let b_ang = f32::from(q) * 0.5;
-                    let z = exp_z_scores
-                        .and_then(|zs| zs.get(idx).copied())
-                        .unwrap_or(0.0);
-                    z > 3.5 && b_ang >= 80.0
-                }
-            }
-        }
-    }
-
-    /// Returns `true` when residue `idx` is structured (`PredictedPlddt >= 50`, non-mobile
-    /// `ExperimentalHalfBFactor`, or `Unannotated`).
-    #[inline]
-    #[must_use]
-    pub fn is_structured_at(self, exp_z_scores: Option<&[f32]>, idx: usize) -> bool {
-        !self.is_mobile_or_disordered_at(exp_z_scores, idx)
-    }
-
-    /// Returns `true` when residue `idx` belongs to a high-confidence globular fold
-    /// (`PredictedPlddt >= 70`, non-mobile `ExperimentalHalfBFactor` excluding `z > 3.5 && B >= 80.0 Å²`,
-    /// or `Unannotated` experimental NMR backbone) for multi-globule DOMAK 3D segmentation.
-    #[inline]
-    #[must_use]
-    pub fn is_globular_structured_at(self, exp_z_scores: Option<&[f32]>, idx: usize) -> bool {
-        match self {
-            Self::Unannotated => true,
-            Self::PredictedPlddt(ps) => ps.get(idx).copied().is_none_or(|p| p >= 70),
-            Self::ExperimentalHalfBFactor(_) => !self.is_mobile_or_disordered_at(exp_z_scores, idx),
-        }
-    }
-
-    /// Computes Carugo & Argos (1997) within-chain normalized $B'$-factor $z$-scores over `len`
-    /// residues iff `self` is [`Self::ExperimentalHalfBFactor`], returning `None` for
-    /// [`Self::Unannotated`] and [`Self::PredictedPlddt`].
-    #[inline]
-    #[must_use]
-    pub fn exp_bfactor_z_scores(self, len: usize) -> Option<Vec<f32>> {
-        match self {
-            Self::ExperimentalHalfBFactor(qs) => {
-                Some(compute_experimental_bfactor_z_scores(qs, len))
-            }
-            Self::Unannotated | Self::PredictedPlddt(_) => None,
-        }
-    }
-}
-
-/// Computes Carugo & Argos (1997) within-chain normalized $B'$-factor $z$-scores
-/// (`z_i = (B_i - mu_B) / sigma_B`) strictly over the positive subset (`q_i >= 1`,
-/// `B_i = 0.5 * q_i` in square angstroms).
-///
-/// Guards against short or artificially flat temperature-factor chains (`pos_count < 10` or
-/// `sigma_B < 1.0` square angstroms) by returning `0.0` across all residues, and assigns `z_i = 0.0`
-/// to unannotated/zero-occupancy `q_i == 0` residues.
-#[must_use]
-pub fn compute_experimental_bfactor_z_scores(half_bfactors: &[u8], len: usize) -> Vec<f32> {
-    let mut z_scores = vec![0.0_f32; len];
-    let limit = len.min(half_bfactors.len());
-    let mut sum_b = 0.0_f64;
-    let mut pos_count = 0usize;
-    for &q in &half_bfactors[..limit] {
-        if q >= 1 {
-            sum_b += f64::from(q) * 0.5;
-            pos_count += 1;
-        }
-    }
-    if pos_count < 10 {
-        return z_scores;
-    }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Chain length pos_count <= 65535 < 2^53 is exact in IEEE-754 f64 mantissa"
-    )]
-    let inv_n = 1.0 / (pos_count as f64);
-    let mean_b = sum_b * inv_n;
-    let mut var_sum = 0.0_f64;
-    for &q in &half_bfactors[..limit] {
-        if q >= 1 {
-            let diff = f64::from(q) * 0.5 - mean_b;
-            var_sum += diff * diff;
-        }
-    }
-    let std_b = (var_sum * inv_n).sqrt();
-    if std_b < 1.0 {
-        return z_scores;
-    }
-    let inv_std = 1.0 / std_b;
-    for (z_out, &q) in z_scores[..limit].iter_mut().zip(&half_bfactors[..limit]) {
-        if q >= 1 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "q in 1..=255 gives B_i in 0.5..=127.5 and std_b >= 1.0, so |z_i| <= 127.0 fits cleanly in finite f32"
-            )]
-            {
-                *z_out = ((f64::from(q) * 0.5 - mean_b) * inv_std) as f32;
-            }
-        }
-    }
-    z_scores
-}
+pub use super::quality::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
 
 /// Borrowed clade `{Cys, His}` conservation descriptor gating geometry-only (`Geometry3d`)
 /// metal-coordination cliques without penalizing unaligned or low-coverage columns (`INV-A2-4`).
@@ -459,10 +322,9 @@ pub struct HseSapInput<'a> {
     /// cysteine redox accounting, SAP, and dipole scoring.
     pub excised_atom_mask: Option<&'a [bool]>,
     /// Modeled lipid-bilayer transmembrane helix atoms excluded from aqueous surface alerts
-    /// (`max_sap_8a`, globular SAP/dipole, and aqueous `ExposedFreeThiol` flagging), while
+    /// (`max_sap_8a`, globular SAP, and aqueous `ExposedFreeThiol` flagging), while
     /// remaining included in disulfide pairing, metal coordination, and `buried_free_cysteines_count`.
     pub membrane_tm_atom_mask: Option<&'a [bool]>,
-    pub dipole_exclude_mask: Option<&'a [bool]>,
     pub motif_metal_ligand_mask: Option<&'a [bool]>,
     pub motif_binuclear_ligand_mask: Option<&'a [bool]>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
@@ -485,6 +347,9 @@ pub struct HseSapInput<'a> {
     pub disulfide_register_untrusted_mask: Option<&'a [bool]>,
     /// Policy gating geometry-only apo metal-shell trilateration (`INV-S3B-COFACTOR-STEREOCHEM-2`).
     pub apo_metal_trilateration_mode: ApoMetalTrilaterationMode,
+    /// Minimum predicted-structure `pLDDT` required for cysteine 3D auditing (`50` on globular
+    /// folds, `70` on `NonGlobularExtended` AFDB models matching `unmodeled_3d_spans`; `INV-W7-2`).
+    pub min_predicted_plddt: u8,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -499,7 +364,6 @@ impl<'a> HseSapInput<'a> {
             quaternary_interface_mask: None,
             excised_atom_mask: None,
             membrane_tm_atom_mask: None,
-            dipole_exclude_mask: None,
             motif_metal_ligand_mask: None,
             motif_binuclear_ligand_mask: None,
             polymer_gap_runs: &[],
@@ -510,6 +374,7 @@ impl<'a> HseSapInput<'a> {
             interchain_disulfide_mask: None,
             disulfide_register_untrusted_mask: None,
             apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
+            min_predicted_plddt: 50,
         }
     }
 

@@ -22,6 +22,7 @@ mod fold_authority;
 mod holo_metal;
 mod holo_metal_sg;
 mod interchain_disulfide;
+mod quality;
 mod rescue;
 mod rescue_serp;
 mod sap_electrostatics;

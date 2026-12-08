@@ -1273,6 +1273,7 @@ fn append_translated_dna_anomaly_findings(
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
+            truncated_pre_stop_len: None,
             spans,
             positions_label: stats.internal_stop_positions_label(),
         });
@@ -1684,20 +1685,26 @@ fn append_parsed_chain_sequence_anomalies(
 ) {
     let residues_len = residues.len();
     if stats.internal_stop_count > 0 {
-        let spans: Vec<ConstructSpan1> = stats
+        let mut spans: Vec<ConstructSpan1> = stats
             .internal_stop_raw_positions
             .iter()
             .filter_map(|&raw| coord_map.raw_to_expressed_anchor(raw))
             .filter_map(|pos| ConstructSpan1::try_new(pos, pos))
             .collect();
+        spans.sort_unstable();
+        spans.dedup();
         findings.push(InputValidationFinding::InternalStopCodons {
             origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
+            truncated_pre_stop_len: Some(residues_len),
             spans,
             positions_label: stats.internal_stop_positions_label(),
         });
+        if residues_len == 0 {
+            return;
+        }
     }
     if is_excessively_ambiguous(
         residues_len,
@@ -1880,6 +1887,13 @@ struct ChainParseAccumulator<'a> {
     coord_map: RawToExpressedCoordMap,
     stats: ParsedChainAnomalyStats,
     pending_stop_raw_pos1: Vec<u32>,
+    /// Set once a residue appears after `*`, freezing `residues`, `coord_map`, and prefix anomaly
+    /// counters at the ribosome-terminated pre-stop polypeptide (`INV-W7-7`).
+    truncated_at_stop: bool,
+    /// Running 1-based raw non-whitespace character counter after `truncated_at_stop == true`
+    /// so additional internal stop positions remain recorded in `stats` without mutating
+    /// `coord_map` or prefix anomaly counters.
+    post_stop_raw_pos1: u32,
     budget_truncated: &'a mut bool,
 }
 
@@ -1887,6 +1901,20 @@ impl ChainParseAccumulator<'_> {
     fn parse_token(&mut self, token: &str) {
         for ch in token.chars() {
             if ch.is_ascii_whitespace() {
+                continue;
+            }
+            if self.truncated_at_stop {
+                self.post_stop_raw_pos1 = self.post_stop_raw_pos1.saturating_add(1);
+                if ch == '*' {
+                    self.pending_stop_raw_pos1.push(self.post_stop_raw_pos1);
+                } else if ch.is_ascii()
+                    && Residue::from_ascii(ch as u8).is_some()
+                    && !self.pending_stop_raw_pos1.is_empty()
+                {
+                    for raw_stop in self.pending_stop_raw_pos1.drain(..) {
+                        self.stats.record_internal_stop_raw_pos(raw_stop);
+                    }
+                }
                 continue;
             }
             if !ch.is_ascii() {
@@ -1920,14 +1948,20 @@ impl ChainParseAccumulator<'_> {
             }
             let upper = b.to_ascii_uppercase();
             if let Some(res) = Residue::from_ascii(b) {
-                if self.residues.len() >= self.max_residues {
-                    *self.budget_truncated = true;
-                    continue;
-                }
                 if !self.pending_stop_raw_pos1.is_empty() {
+                    // Confirmed internal stop codon (`*` followed by downstream residue): freeze
+                    // expressed polypeptide, `coord_map`, and prefix anomaly counters here
+                    // (`INV-W7-7`).
                     for raw_stop in self.pending_stop_raw_pos1.drain(..) {
                         self.stats.record_internal_stop_raw_pos(raw_stop);
                     }
+                    self.truncated_at_stop = true;
+                    self.post_stop_raw_pos1 = self.coord_map.raw_len.saturating_add(1);
+                    continue;
+                }
+                if self.residues.len() >= self.max_residues {
+                    *self.budget_truncated = true;
+                    continue;
                 }
                 let raw_pos1 = self.coord_map.record_kept();
                 if res.as_u8() < 20 {
@@ -1978,6 +2012,8 @@ fn parse_single_audit_chain_record(
         coord_map: RawToExpressedCoordMap::default(),
         stats: ParsedChainAnomalyStats::new(),
         pending_stop_raw_pos1: Vec::new(),
+        truncated_at_stop: false,
+        post_stop_raw_pos1: 0,
         budget_truncated,
     };
     let parsed_lines: Vec<ParsedNumberedLine<'_>> =
@@ -2025,7 +2061,7 @@ fn parse_single_audit_chain_record(
             }
         }
     }
-    if acc.residues.is_empty() {
+    if acc.residues.is_empty() && acc.stats.internal_stop_count == 0 {
         findings.push(InputValidationFinding::EmptyRecord {
             raw_record_idx,
             header: hdr.to_owned(),

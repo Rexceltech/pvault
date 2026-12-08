@@ -1791,7 +1791,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "cofactors_3d_vs_apo": "3D BioLiP2 holo: 90.9% prec, 93.8% rec, F1=0.923, 9.4% FPR. Apo Pfam-EB+PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR (absence never rules out binding).",
             "sap_8a": "Black & Mould surface hydrophobic patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a standalone mAb HIC/viscosity classifier.",
             "domak_3d": "Contiguous single-cut domains only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
-            "evolution_and_indels": "Demand-gated GEMME + Durbin HMM + ProteinMPNN 3D tied_ddg (msa_only|mpnn_3d_only|msa_plus_mpnn_3d; <=2,048 aa) + mfDCA contacts; abstains without 3D+MSA.",
+            "evolution_and_indels": "Demand-gated GEMME + Durbin HMM + ProteinMPNN 3D tied_ddg (msa_only|mpnn_3d_only|msa_plus_mpnn_3d; <=2,048 aa) + mfDCA contacts; abstains without 3D+MSA. batch_leaderboard (mutations/construct_seqs <=128) scores fast evolutionary/3D fitness only — run single-construct sequence/parent audit for full cleavage, motif, and biophysics checks.",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
             "host_and_compartments": "host sets codon/transl tables & canonical leaders only (PTMs/chaperones/prohormone processing unmodeled). Multimer compartment_conflict uses coarse UniProt labels and cannot prove co-localization."
         },

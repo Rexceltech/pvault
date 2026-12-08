@@ -1049,7 +1049,9 @@ impl<'a> OptimizerState<'a> {
                     i + 1
                 ));
             };
-            let chosen = choose_initial_codon(res, host, top_c, &dna, total_gc, ideal_gc);
+            let in_pg_stretch = is_in_pg_stretch(residues, i);
+            let chosen =
+                choose_initial_codon(res, host, top_c, &dna, total_gc, ideal_gc, in_pg_stretch);
             let bytes = decode_codon(chosen);
             if chosen != top_c {
                 let detail = if i == 0 && host.default_transl_table().is_alt_start_codon(top_c) {
@@ -1159,7 +1161,10 @@ impl<'a> OptimizerState<'a> {
                 let orig_gc = i32::from(codon_gc_count(orig));
                 let orig_pen = self.local_hazard_penalty(idx);
                 for &cand in synonymous_codons_for_residue(self.residues[idx]) {
-                    if cand == orig || self.host.weight_q10000(cand) < 3_500 {
+                    if cand == orig
+                        || self.host.weight_q10000(cand) < 3_500
+                        || self.creates_triple_verbatim_codon_run(idx, cand)
+                    {
                         continue;
                     }
                     self.set_codon(idx, cand, None);
@@ -1276,6 +1281,18 @@ impl<'a> OptimizerState<'a> {
         }
     }
 
+    #[inline]
+    fn creates_triple_verbatim_codon_run(&self, idx: usize, cand: u8) -> bool {
+        (idx >= 2 && self.codons[idx - 1] == cand && self.codons[idx - 2] == cand)
+            || (idx + 2 < self.codons.len()
+                && self.codons[idx + 1] == cand
+                && self.codons[idx + 2] == cand)
+            || (idx >= 1
+                && idx + 1 < self.codons.len()
+                && self.codons[idx - 1] == cand
+                && self.codons[idx + 1] == cand)
+    }
+
     /// Smooths any 50-bp sliding window with GC `< 25%` (`< 13/50`) or `> 65%` (`> 32/50`).
     fn repair_extreme_gc_windows(&mut self) -> bool {
         if self.dna.len() < LOCAL_GC_WINDOW_BP {
@@ -1324,7 +1341,9 @@ impl<'a> OptimizerState<'a> {
                     if delta_gc <= 0 {
                         continue;
                     }
-                    if self.host.is_rare_codon(cand) {
+                    if self.host.is_rare_codon(cand)
+                        || self.creates_triple_verbatim_codon_run(idx, cand)
+                    {
                         continue;
                     }
                     let w = i32::from(self.host.weight_q10000(cand));
@@ -1508,15 +1527,16 @@ impl<'a> OptimizerState<'a> {
                     .iter()
                     .filter(|c| c.quality.is_non_rare())
                     .count();
-                // Prefer non-rare synonyms with diversity across top_k <= 4; when no non-rare
-                // synonym can break the repeat (e.g. E. coli HEG `N-L-I` or `L-Q-N`), fall back
-                // deterministically to the single highest-weight synonym (`top_k = 1`, matching
-                // `try_repair_span`) so ultra-rare codons are never selected unnecessarily.
+                // Prefer non-rare synonyms with diversity across all non-rare choices (including
+                // all 4 non-rare Pro/Gly codons when available so Pro/Gly-rich linkers break
+                // tandem repeats cleanly without rare-codon stalls, `INV-W7-14`); when no non-rare
+                // synonym can break the repeat, fall back deterministically to the single
+                // highest-weight synonym (`top_k = 1`).
                 let pick = if non_rare_gc_cnt > 0 {
-                    let top_k = non_rare_gc_cnt.min(4);
+                    let top_k = non_rare_gc_cnt.min(8);
                     ((hit.second_pos / 3).wrapping_mul(7).wrapping_add(pass_idx)) % top_k
                 } else if non_rare_cnt > 0 {
-                    let top_k = non_rare_cnt.min(4);
+                    let top_k = non_rare_cnt.min(8);
                     ((hit.second_pos / 3).wrapping_mul(7).wrapping_add(pass_idx)) % top_k
                 } else {
                     0
@@ -1587,6 +1607,22 @@ impl<'a> OptimizerState<'a> {
     }
 }
 
+#[inline]
+fn is_in_pg_stretch(residues: &[Residue], idx: usize) -> bool {
+    if !matches!(residues.get(idx), Some(Residue::P | Residue::G)) {
+        return false;
+    }
+    let mut s = idx;
+    while s > 0 && matches!(residues[s - 1], Residue::P | Residue::G) {
+        s -= 1;
+    }
+    let mut e = idx + 1;
+    while e < residues.len() && matches!(residues[e], Residue::P | Residue::G) {
+        e += 1;
+    }
+    e - s >= 3
+}
+
 fn choose_initial_codon(
     res: Residue,
     host: DnaCodonHost,
@@ -1594,6 +1630,7 @@ fn choose_initial_codon(
     prefix_dna: &[u8],
     total_gc: usize,
     ideal_gc: f32,
+    in_pg_stretch: bool,
 ) -> u8 {
     let syns = synonymous_codons_for_residue(res);
     if syns.len() <= 1 {
@@ -1605,16 +1642,45 @@ fn choose_initial_codon(
     let mut best_c: Option<u8> = None;
     let mut best_score = f32::NEG_INFINITY;
 
+    let prev1_pg = if in_pg_stretch && cur_len >= 3 {
+        encode_codon(
+            prefix_dna[cur_len - 3],
+            prefix_dna[cur_len - 2],
+            prefix_dna[cur_len - 1],
+        )
+    } else {
+        None
+    };
+    let prev2_pg = if in_pg_stretch && cur_len >= 6 {
+        encode_codon(
+            prefix_dna[cur_len - 6],
+            prefix_dna[cur_len - 5],
+            prefix_dna[cur_len - 4],
+        )
+    } else {
+        None
+    };
+
     for &cand in syns {
         if is_codon0 && transl_table.is_alt_start_codon(cand) {
             continue;
         }
         let w_q = host.weight_q10000(cand);
-        if w_q < 3_000 {
+        // On Pro/Gly stretches (>= 3 consecutive P/G residues, where all 4 codons are `CC*`/`GG*`
+        // and homopolymer/tandem-repeat risk is elevated), admit every host-non-rare synonym
+        // (`!host.is_rare_codon`) so the initializer rotates across all 4 non-rare codons while
+        // preserving optimal HEG codons on isolated `GG`/`PP` dipeptides (`INV-W7-14`).
+        let min_init_ok = if in_pg_stretch {
+            !host.is_rare_codon(cand)
+        } else {
+            w_q >= 3_000
+        };
+        if !min_init_ok {
             continue;
         }
         let b = decode_codon(cand);
-        // Check if appending `b` creates a >= 5-bp homopolymer tail.
+        // Check if appending `b` creates a >= 5-bp homopolymer tail or repeats the immediately
+        // preceding Pro/Gly codon verbatim.
         let mut homopolymer_pen = 0.0f32;
         if cur_len >= 3 {
             let mut tail = [0u8; 7];
@@ -1626,6 +1692,12 @@ fn choose_initial_codon(
             if has_run_ge(&tail[..tail_take + 3], 5) {
                 homopolymer_pen = 4.0;
             }
+        }
+        if prev1_pg == Some(cand) {
+            homopolymer_pen += 1.25;
+        }
+        if prev2_pg == Some(cand) {
+            homopolymer_pen += 0.60;
         }
         let new_gc_pct = ((total_gc + usize::from(codon_gc_count(cand))) as f32) * 100.0
             / ((cur_len + 3) as f32);

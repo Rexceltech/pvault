@@ -2530,7 +2530,9 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
         "mito_secreted",
     );
 
-    // 2. Cytosolic unchanged; 3. Dual-compartment ["mitochondrion","secreted"] keeps SP.
+    // 2. Cytosolic also suppresses fabricated Sec/SPI on pure mitochondrial transit peptides
+    //    (shared Stage-1 organelle leader classifier, emitting NON_SEC_SPI_LEADER_SKIPPED instead
+    //    of SIGNAL_PEPTIDE_IN_CYTOSOLIC); 3. Dual-compartment ["mitochondrion","secreted"] keeps SP.
     let rep_cyto = audit_req4_mito(
         &svc_mito,
         &gpx4_mtp_full,
@@ -2538,7 +2540,12 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
         ExpressionHost::Auto,
         0,
     );
-    assert!(rep_cyto.chains[0].has_signal_peptide);
+    assert!(!rep_cyto.chains[0].has_signal_peptide);
+    assert_no_code(
+        &rep_cyto.all_diagnostics(),
+        AuditConflictCode::SignalPeptideInCytosolic,
+        "mito_cytosolic",
+    );
     assert_no_code(
         &rep_cyto.all_diagnostics(),
         AuditObservationCode::OrganelleTransitPeptideConflict,

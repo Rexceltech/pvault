@@ -542,7 +542,7 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 19] = [
+    let prod_files: [(&str, &str); 20] = [
         ("mod.rs", include_str!("mod.rs")),
         ("apo_metal.rs", include_str!("apo_metal.rs")),
         ("fold_authority.rs", include_str!("fold_authority.rs")),
@@ -568,6 +568,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
         ("cys_metal.rs", include_str!("cys_metal.rs")),
         ("cys_metal_solver.rs", include_str!("cys_metal_solver.rs")),
         ("thiolate_cluster.rs", include_str!("thiolate_cluster.rs")),
+        ("quality.rs", include_str!("quality.rs")),
         ("rescue.rs", include_str!("rescue.rs")),
         ("rescue_serp.rs", include_str!("rescue_serp.rs")),
         ("workbench_profile.rs", include_str!("workbench_profile.rs")),

@@ -2199,6 +2199,65 @@ struct FamilyCofactorAgg {
     best_prosthetic_rep: Option<(u16, u32, CofactorCode)>,
 }
 
+/// Closed 1-byte policy governing Stage-3 same-accession sibling prosthetic cofactor recovery
+/// (`INV-W7-1`, `size_of == 1`, `size_of::<Option<_>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SiblingConsensusPolicy {
+    /// Experimental primary template (PDB / cryo-EM / NMR): enforces multi-PDB consensus (`>= 2`
+    /// covering PDB entries, `>= 2` holo entries) so apo experimental crystals resist single-soak
+    /// carrier artifacts.
+    ExperimentalPrimary = 1,
+    /// Non-experimental primary template (AFDB / `ESMFold`, zero negative apo evidence): permits
+    /// unanimous `1/1` single-PDB prosthetic/folding-essential holo recovery (`Cytochrome b5 P00167`
+    /// `2I96_A` `HEM`) while enforcing identical multi-PDB consensus whenever `total_entries >= 2`
+    /// (preserving `apo_cofactor_fpr = 0.0000` on multi-PDB carriers like HSA `1N5U`).
+    NonExperimentalPrimary = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SiblingConsensusPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SiblingConsensusPolicy>>() == 1);
+
+impl SiblingConsensusPolicy {
+    #[inline]
+    #[must_use]
+    const fn min_pdb_entries(self) -> usize {
+        match self {
+            Self::ExperimentalPrimary => 2,
+            Self::NonExperimentalPrimary => 1,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn accepts_sibling_occupancy(self, occ: PdbHoloOccupancy, rep_code: CofactorCode) -> bool {
+        match self {
+            Self::ExperimentalPrimary => {
+                occ.holo_entries >= 2
+                    && passes_sibling_prosthetic_consensus(occ.holo_entries, occ.total_entries)
+            }
+            Self::NonExperimentalPrimary => {
+                if occ.total_entries <= 1 {
+                    // Unanimous 1/1 recovery from a lone sibling PDB is restricted strictly to
+                    // polyatomic prosthetic redox/covalent cofactors (`ProstheticMetalOrRedox`
+                    // excluding monoatomic metals: `HEM`/`HEC`, `SF4`/`FES`, `FAD`/`FMN`, `PLP`,
+                    // `BTN`, `B12`, `TPP`, `PQQ`, `MGD`, `H4B`) so single-PDB crystallographic
+                    // metal-salt (`ZN`/`CA`/`MG`) or nucleotide soaks never inflate
+                    // `holo3d_cofactor_fpr`.
+                    occ.total_entries == 1
+                        && occ.holo_entries == 1
+                        && rep_code.classify_cofactor()
+                            == Some(CofactorClass::ProstheticMetalOrRedox)
+                        && !rep_code.is_structural_transition_metal()
+                } else {
+                    occ.holo_entries >= 2
+                        && passes_sibling_prosthetic_consensus(occ.holo_entries, occ.total_entries)
+                }
+            }
+        }
+    }
+}
+
 struct SiblingConsensusCandidate {
     code: CofactorCode,
     occupancy: PdbHoloOccupancy,
@@ -2265,6 +2324,7 @@ impl SameAccessionCofactorCensus {
     fn finalize_sibling_candidates(
         &self,
         already_verified: &VerifiedFamilyMask,
+        policy: SiblingConsensusPolicy,
     ) -> Vec<SiblingConsensusCandidate> {
         let mut passing: Vec<SiblingConsensusCandidate> = Vec::new();
         for agg in &self.family_aggs {
@@ -2274,13 +2334,9 @@ impl SameAccessionCofactorCensus {
             let Some((_, rep_raw, rep_code)) = agg.best_prosthetic_rep else {
                 continue;
             };
-            if agg.holo_entries < 2 {
-                continue;
-            }
             let occupancy =
                 self.family_occupancy_for_parts(agg.family, agg.holo_entries, agg.canon_span);
-            if !passes_sibling_prosthetic_consensus(occupancy.holo_entries, occupancy.total_entries)
-            {
+            if !policy.accepts_sibling_occupancy(occupancy, rep_code) {
                 continue;
             }
             if let Some(rep_cid) = P3dChainId::new(rep_raw) {
@@ -2424,9 +2480,11 @@ fn collect_same_accession_cofactor_census(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     target_acc_str: &str,
     scope: &SiblingCensusScope<'_>,
+    policy: SiblingConsensusPolicy,
 ) -> Option<SameAccessionCofactorCensus> {
+    let min_pdb_entries = policy.min_pdb_entries();
     let raw_cids = p3d.resolve_join(CrossTableJoinKey::ByAccession(target_acc_str));
-    if raw_cids.len() < 2 {
+    if raw_cids.len() < min_pdb_entries {
         return None;
     }
     let view = p3d.index_view();
@@ -2495,7 +2553,7 @@ fn collect_same_accession_cofactor_census(
         );
     }
 
-    if pdb_entries.len() < 2 {
+    if pdb_entries.len() < min_pdb_entries {
         return None;
     }
     Some(SameAccessionCofactorCensus {
@@ -2597,23 +2655,33 @@ fn merge_verified_sibling_cofactor_into_primary(
     }
 }
 
+struct SiblingProstheticAugmentSpec<'a> {
+    p3d_reader: &'a StructureVaultReader<LocalP3dMmapStorage>,
+    primary_proj: &'a AtomConstructProjection,
+    census: &'a SameAccessionCofactorCensus,
+    policy: SiblingConsensusPolicy,
+    construct_residues: &'a [Residue],
+    redox_ctx: SecretoryRedoxContext,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn augment_with_same_accession_sibling_prosthetic_cofactors(
         self,
-        p3d_reader: &StructureVaultReader<LocalP3dMmapStorage>,
-        primary_proj: &AtomConstructProjection,
-        census: &SameAccessionCofactorCensus,
-        construct_residues: &[Residue],
-        redox_ctx: SecretoryRedoxContext,
+        spec: &SiblingProstheticAugmentSpec<'_>,
         out: &mut ValidatedHoloCofactorResult,
     ) {
         let already_verified = VerifiedFamilyMask::from_verified_codes(&out.verified_cofactors);
-        let consensus = census.finalize_sibling_candidates(&already_verified);
+        let consensus = spec
+            .census
+            .finalize_sibling_candidates(&already_verified, spec.policy);
         if consensus.is_empty() {
             return;
         }
-        let mut metal_occupancy =
-            OccupiedMetalConstructState::from_primary(primary_proj, out, construct_residues.len());
+        let mut metal_occupancy = OccupiedMetalConstructState::from_primary(
+            spec.primary_proj,
+            out,
+            spec.construct_residues.len(),
+        );
         for cand in consensus {
             let Some(rep_p3d) = self.load_p3d_chain_as_precomputed(cand.rep_cid) else {
                 continue;
@@ -2623,10 +2691,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let rep_holo =
                 validate_direct_template_cofactors_scoped(&DirectTemplateValidationSpec {
                     holo_ctx: &rep_p3d,
-                    p3d_opt: Some(p3d_reader),
-                    construct_residues,
+                    p3d_opt: Some(spec.p3d_reader),
+                    construct_residues: spec.construct_residues,
                     proj_override: None,
-                    redox_ctx,
+                    redox_ctx: spec.redox_ctx,
                     biotin_pdom_corroborated: biotin_ok,
                     target_code: Some(cand.code),
                     census: None,
@@ -2635,8 +2703,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &cand,
                 &rep_p3d,
                 &rep_holo,
-                construct_residues,
-                primary_proj,
+                spec.construct_residues,
+                spec.primary_proj,
                 &mut metal_occupancy,
                 out,
             );
@@ -2678,6 +2746,52 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         false
     }
 
+    /// Standalone accession-scoped holo-PDB prosthetic/folding-essential cofactor resolver
+    /// decoupled from whether `primary_3d` is experimental or AFDB (`Cytochrome b5 P00167` `2I96_A`).
+    pub(crate) fn resolve_accession_holo_cofactors(
+        self,
+        p3d_reader: &StructureVaultReader<LocalP3dMmapStorage>,
+        primary_3d: &PrecomputedCluster3d,
+        primary_proj: &AtomConstructProjection,
+        construct_residues: &[Residue],
+        redox_ctx: SecretoryRedoxContext,
+        out: &mut ValidatedHoloCofactorResult,
+    ) {
+        let policy = if primary_3d
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        {
+            SiblingConsensusPolicy::ExperimentalPrimary
+        } else {
+            SiblingConsensusPolicy::NonExperimentalPrimary
+        };
+        let Some(target) = resolve_sibling_target_accession_and_span(primary_3d, primary_proj)
+        else {
+            return;
+        };
+        let scope = SiblingCensusScope {
+            target_acc_bytes: target.acc_bytes.as_ref(),
+            primary_canon_span: target.canonical_span,
+            primary_atoms_len: primary_3d.atoms0.len(),
+        };
+        if let Some(census) =
+            collect_same_accession_cofactor_census(p3d_reader, &target.accession, &scope, policy)
+        {
+            self.augment_with_same_accession_sibling_prosthetic_cofactors(
+                &SiblingProstheticAugmentSpec {
+                    p3d_reader,
+                    primary_proj,
+                    census: &census,
+                    policy,
+                    construct_residues,
+                    redox_ctx,
+                },
+                out,
+            );
+        }
+    }
+
     /// Unified 3-stage holo cofactor validation SSOT (`INV-CORE-METAL-INHIBITOR-ISO-4`, `INV-3`,
     /// Requirement 4): computes ONE zero-copy `soa_3d()` chemical-family census per chain audit
     /// and validates both primary-template ligands (Stage 1 organics before co-assistance, Stage 2
@@ -2699,6 +2813,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         let p3d_opt = self.structure_vault().map(std::sync::Arc::as_ref);
         let primary_proj = AtomConstructProjection::<Construct>::build(p3d_ctx, construct_residues);
+        if p3d_ctx.resolved_3d.bound_cofactors.is_empty() {
+            let mut out = ValidatedHoloCofactorResult::empty(construct_residues.len());
+            if let Some(p3d_reader) = p3d_opt {
+                self.resolve_accession_holo_cofactors(
+                    p3d_reader,
+                    p3d_ctx,
+                    &primary_proj,
+                    construct_residues,
+                    redox_ctx,
+                    &mut out,
+                );
+            }
+            return out;
+        }
+        let policy = if p3d_ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        {
+            SiblingConsensusPolicy::ExperimentalPrimary
+        } else {
+            SiblingConsensusPolicy::NonExperimentalPrimary
+        };
         let census = p3d_opt.and_then(|p3d_reader| {
             let target = resolve_sibling_target_accession_and_span(p3d_ctx, &primary_proj)?;
             let scope = SiblingCensusScope {
@@ -2706,35 +2843,34 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 primary_canon_span: target.canonical_span,
                 primary_atoms_len: p3d_ctx.atoms0.len(),
             };
-            collect_same_accession_cofactor_census(p3d_reader, &target.accession, &scope)
+            collect_same_accession_cofactor_census(p3d_reader, &target.accession, &scope, policy)
         });
-        let mut out = if p3d_ctx.resolved_3d.bound_cofactors.is_empty() {
-            ValidatedHoloCofactorResult::empty(construct_residues.len())
-        } else {
-            let biotin_ok = p3d_ctx
-                .resolved_3d
-                .bound_cofactors
-                .iter()
-                .any(|c| c.as_str() == "BTN")
-                && self.has_biotin_pdom_corroboration(p3d_ctx);
-            validate_direct_template_cofactors_scoped(&DirectTemplateValidationSpec {
-                holo_ctx: p3d_ctx,
-                p3d_opt,
-                construct_residues,
-                proj_override: Some(&primary_proj),
-                redox_ctx,
-                biotin_pdom_corroborated: biotin_ok,
-                target_code: None,
-                census: census.as_ref(),
-            })
-        };
+        let biotin_ok = p3d_ctx
+            .resolved_3d
+            .bound_cofactors
+            .iter()
+            .any(|c| c.as_str() == "BTN")
+            && self.has_biotin_pdom_corroboration(p3d_ctx);
+        let mut out = validate_direct_template_cofactors_scoped(&DirectTemplateValidationSpec {
+            holo_ctx: p3d_ctx,
+            p3d_opt,
+            construct_residues,
+            proj_override: Some(&primary_proj),
+            redox_ctx,
+            biotin_pdom_corroborated: biotin_ok,
+            target_code: None,
+            census: census.as_ref(),
+        });
         if let (Some(p3d_reader), Some(c)) = (p3d_opt, census.as_ref()) {
             self.augment_with_same_accession_sibling_prosthetic_cofactors(
-                p3d_reader,
-                &primary_proj,
-                c,
-                construct_residues,
-                redox_ctx,
+                &SiblingProstheticAugmentSpec {
+                    p3d_reader,
+                    primary_proj: &primary_proj,
+                    census: c,
+                    policy,
+                    construct_residues,
+                    redox_ctx,
+                },
                 &mut out,
             );
         }

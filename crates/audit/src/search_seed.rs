@@ -2331,6 +2331,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let n = prepared.len();
         let is_monomer = n == 1;
         for state in prepared {
+            if !state.is_valid_protein() {
+                continue;
+            }
             let cargo_chain = state.cargo_chain();
             if cargo_chain.residues.is_empty() {
                 anyhow::bail!("Query sequence cannot be empty");

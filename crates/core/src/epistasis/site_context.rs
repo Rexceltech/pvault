@@ -300,13 +300,20 @@ pub enum ResidueBurialClass {
 const _: () = assert!(core::mem::size_of::<Option<ResidueBurialClass>>() == 1);
 
 impl ResidueBurialClass {
+    /// Maximum upper-half-sphere exposure neighbor count (`HSE-up <= 5`) for fully exposed
+    /// `Surface` residues (`INV-W7-9`).
+    pub const SURFACE_MAX_HSE_UP: u8 = 5;
+    /// Maximum upper-half-sphere exposure neighbor count (`HSE-up <= 12`) for `Boundary`
+    /// (partially exposed) residues; residues with `HSE-up > 12` classify as `Core` (`INV-W7-9`).
+    pub const BOUNDARY_MAX_HSE_UP: u8 = 12;
+
     /// Classifies a Hamelryck (2005) upper-half-sphere exposure neighbor count (`HSE-up`).
     #[inline]
     #[must_use]
     pub const fn from_hse_up(hse_up: u16) -> Self {
-        if hse_up > 12 {
+        if hse_up > Self::BOUNDARY_MAX_HSE_UP as u16 {
             Self::Core
-        } else if hse_up >= 6 {
+        } else if hse_up > Self::SURFACE_MAX_HSE_UP as u16 {
             Self::Boundary
         } else {
             Self::Surface
@@ -418,6 +425,8 @@ impl Site1dFlags {
     pub const IDR: Self = Self(1 << 3);
     pub const METAL_LIGAND: Self = Self(1 << 4);
     pub const COVALENT_PTM_CHROMOPHORE: Self = Self(1 << 5);
+    /// Residue lies inside a matched PROSITE catalytic / active-site motif (`INV-W7-9`).
+    pub const ACTIVE_SITE: Self = Self(1 << 6);
 
     #[inline]
     pub fn set(&mut self, bit: Self) {
@@ -570,6 +579,10 @@ impl Residue3dSiteEntry {
         if self.flags.contains(Site1dFlags::METAL_LIGAND) {
             push_sep(out);
             out.push_str("metal");
+        }
+        if self.flags.contains(Site1dFlags::ACTIVE_SITE) {
+            push_sep(out);
+            out.push_str("active_site");
         }
         if self.flags.contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE) {
             push_sep(out);

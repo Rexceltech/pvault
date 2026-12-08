@@ -2994,6 +2994,10 @@ fn eval_cytosolic_surface_cys_diags(
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
+            total_mature_cys_count: u16::try_from(seq.iter().filter(|&&r| r == Residue::C).count())
+                .unwrap_or(u16::MAX),
+            lipobox_cys_in_mature_unaccounted: 0,
+            active_site_free_cys_labels: &[],
         },
     );
     run_surface_diag_fixture(&ch, Intent::Cytosolic, ChainBiologyClass::default(), &sc)
@@ -4624,6 +4628,7 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
         biology: derive_test_biology_class(&chain),
         one_d_ctx: OneDDiagnosticsContext::default(),
         post_sp_cys_count: chain.cys_count,
+        lipobox_cys_in_mature_unaccounted: 0,
         tm_spans: &[],
         liability_motifs: &[],
         selenocysteine_positions: &[],
@@ -4705,6 +4710,7 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             biology: derive_test_biology_class(&chain),
             one_d_ctx: OneDDiagnosticsContext::default(),
             post_sp_cys_count: 0,
+            lipobox_cys_in_mature_unaccounted: 0,
             tm_spans: &[],
             liability_motifs: &[],
             selenocysteine_positions: &[],

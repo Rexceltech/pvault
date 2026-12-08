@@ -48,7 +48,11 @@ fn apply_sp_cys_adjustment_to_odd_obs(
 struct AuditedSurfaceCysView<'a> {
     structural_disulfide_pairs: &'a [pvault_3d::DisulfideCysPairDto],
     structural_ss: usize,
+    catalytic_cxxc_pairs: usize,
     counts: SurfaceCysCounts,
+    modeled_cys_count: usize,
+    total_mature_cys_count: usize,
+    active_site_free_cys_labels: &'a [(ConstructPos1, String)],
     disulfide_in_cytosolic_actionable: bool,
     unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
@@ -73,6 +77,10 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         SurfaceCysEval::Audited {
             structural_disulfide_pairs,
             structural_disulfide_pairs_count,
+            catalytic_cxxc_pairs_count,
+            modeled_cys_count,
+            total_mature_cys_count,
+            active_site_free_cys_labels,
             disulfide_in_cytosolic_actionable,
             unmodeled_secreted_cys_guard,
             interchain_disulfide_coverage,
@@ -94,7 +102,11 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             let view = AuditedSurfaceCysView {
                 structural_disulfide_pairs,
                 structural_ss: usize::from(*structural_disulfide_pairs_count),
+                catalytic_cxxc_pairs: usize::from(*catalytic_cxxc_pairs_count),
                 counts,
+                modeled_cys_count: usize::from(*modeled_cys_count),
+                total_mature_cys_count: usize::from(*total_mature_cys_count),
+                active_site_free_cys_labels,
                 disulfide_in_cytosolic_actionable: *disulfide_in_cytosolic_actionable,
                 unmodeled_secreted_cys_guard: *unmodeled_secreted_cys_guard,
                 interchain_disulfide_coverage: *interchain_disulfide_coverage,
@@ -117,7 +129,9 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
 fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
     let chain = slice.chain;
     let intent = slice.policy.intent;
-    let post_sp_cys_count = slice.post_sp_cys_count;
+    let post_sp_cys_count = slice
+        .post_sp_cys_count
+        .saturating_sub(slice.lipobox_cys_in_mature_unaccounted);
     if post_sp_cys_count % 2 == 1 && intent == ConstructCompartmentIntent::Secreted {
         let base_obs = AuditObservationDto::for_chain(
             chain.chain_id,
@@ -140,7 +154,7 @@ fn append_disulfide_in_cytosolic_diagnostic(
     effective_host: EffectiveExpressionHost,
     biology: ChainBiologyClass,
     structural_pairs: &[pvault_3d::DisulfideCysPairDto],
-    (structural_ss, interchain_ss_cys): (usize, usize),
+    (structural_ss, interchain_ss_cys, catalytic_cxxc_pairs): (usize, usize, usize),
     out: &mut DiagnosticSink,
 ) {
     let spans: Vec<ConstructSpan1> = structural_pairs
@@ -174,8 +188,13 @@ fn append_disulfide_in_cytosolic_diagnostic(
         } else {
             String::new()
         };
+        let cxxc_clause = if catalytic_cxxc_pairs > 0 {
+            format!(", excluding {catalytic_cxxc_pairs} catalytic CXXC redox pair(s)")
+        } else {
+            String::new()
+        };
         format!(
-            "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_preview}){inter_clause} under reducing Cytosolic intent; native disulfides will not oxidize in {cyto_env}."
+            "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_preview}){inter_clause}{cxxc_clause} under reducing Cytosolic intent; native disulfides will not oxidize in {cyto_env}."
         )
     } else {
         format!(
@@ -249,19 +268,29 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
 ) -> bool {
     let Some(parity) = slice
         .surface_cys_eval
-        .evaluate_unmodeled_odd_cys_parity(slice.policy.intent, slice.post_sp_cys_count)
+        .evaluate_secreted_odd_cys_parity(slice.policy.intent, slice.post_sp_cys_count)
     else {
         return false;
     };
     let post_sp_cys_count = slice.post_sp_cys_count;
-    let accounted_3d_cys = parity.accounted_3d_cys;
-    let unmodeled_cys = parity.unmodeled_cys;
-    let message = match unmodeled_guard {
-        UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop => format!(
-            "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled monomeric loop or Ig-constant/hinge region) under Secreted intent; quaternary partner pairing is not resolved on a monomeric template."
-        ),
-        UnmodeledSecretedCysGuard::None => format!(
-            "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
+    let message = match parity {
+        crate::chain_eval::outcomes::SecretedOddCysParity::Unmodeled {
+            accounted_3d_cys,
+            unmodeled_cys,
+        } => match unmodeled_guard {
+            UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop => format!(
+                "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled monomeric loop or Ig-constant/hinge region) under Secreted intent; quaternary partner pairing is not resolved on a monomeric template."
+            ),
+            UnmodeledSecretedCysGuard::None => format!(
+                "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
+            ),
+        },
+        crate::chain_eval::outcomes::SecretedOddCysParity::FullyModeledUnpaired {
+            unaccounted_cys,
+            disulfide_pairs_total,
+            free_cys_3d,
+        } => format!(
+            "Odd mature cysteine parity ({unaccounted_cys} unaccounted Cys; {disulfide_pairs_total} disulfide pair(s), {free_cys_3d} unpaired free Cys modeled in 3D) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
         ),
     };
     let base_obs = AuditObservationDto::for_chain(
@@ -312,12 +341,15 @@ const LONG_UNMODELED_3D_MIN_LEN_AA: u16 = 50;
 
 fn append_exposed_free_cysteine_3d_obs(
     chain: &ChainViabilityDto,
-    counts: SurfaceCysCounts,
+    view: &AuditedSurfaceCysView<'_>,
     out: &mut DiagnosticSink,
 ) {
+    use pvault_core::epistasis::ResidueBurialClass;
+
     let Some(surf) = chain.surface_audit.as_ref() else {
         return;
     };
+    let counts = view.counts;
     let total =
         usize::from(surf.exposed_free_cysteines_total_count).max(surf.exposed_free_cysteines.len());
     if total == 0 {
@@ -333,11 +365,41 @@ fn append_exposed_free_cysteine_3d_obs(
         6,
         PreviewOverflow::FromTotal(total),
         |buf, c| {
+            let is_boundary = ResidueBurialClass::from_hse_up(u16::from(c.hse_up))
+                == ResidueBurialClass::Boundary;
+            let active_lbl = view
+                .active_site_free_cys_labels
+                .iter()
+                .find(|(p, _)| *p == c.residue_1based)
+                .map(|(_, lbl)| lbl.as_str());
             let _ = write!(buf, "Cys{}", c.residue_1based.get());
+            match (is_boundary, active_lbl) {
+                (true, Some(lbl)) => {
+                    let _ = write!(buf, " [boundary, active site {lbl}]");
+                }
+                (true, None) => {
+                    let _ = write!(buf, " [boundary]");
+                }
+                (false, Some(lbl)) => {
+                    let _ = write!(buf, " [active site {lbl}]");
+                }
+                (false, None) => {}
+            }
         },
     );
     let metal_note = if counts.metal_coordinated_cys > 0 {
         format!(", {} metal-coordinated Cys", counts.metal_coordinated_cys)
+    } else {
+        String::new()
+    };
+    let modeled_note = if view.total_mature_cys_count > view.modeled_cys_count {
+        let unmodeled = view
+            .total_mature_cys_count
+            .saturating_sub(view.modeled_cys_count);
+        format!(
+            " ({}/{} Cys modeled; {unmodeled} unmodeled)",
+            view.modeled_cys_count, view.total_mature_cys_count
+        )
     } else {
         String::new()
     };
@@ -346,7 +408,7 @@ fn append_exposed_free_cysteine_3d_obs(
         spans,
         AuditObservationCode::ExposedFreeCysteine3d,
         format!(
-            "{total} solvent-exposed free cysteine(s) observed in 3D ({preview}; {} disulfide pair(s){metal_note}, {} buried free Cys); exposed thiols can undergo oxidation, covalent dimerization, or unintended modification depending on redox conditions.",
+            "{total} solvent-exposed free cysteine(s) observed in 3D ({preview}; {} disulfide pair(s){metal_note}, {} buried free Cys){modeled_note}; exposed thiols can undergo oxidation, covalent dimerization, or unintended modification depending on redox conditions.",
             counts.disulfide_pairs_total, counts.buried_free,
         ),
     ));
@@ -440,7 +502,11 @@ fn append_chain_3d_surface_diagnostics(
             policy.effective_host,
             slice.biology,
             view.structural_disulfide_pairs,
-            (view.structural_ss, view.counts.interchain_disulfide_cys),
+            (
+                view.structural_ss,
+                view.counts.interchain_disulfide_cys,
+                view.catalytic_cxxc_pairs,
+            ),
             out,
         );
     }
@@ -450,7 +516,7 @@ fn append_chain_3d_surface_diagnostics(
     }
     let unmodeled_odd_cys =
         append_unmodeled_odd_cys_secreted_diagnostic(slice, view.unmodeled_secreted_cys_guard, out);
-    append_exposed_free_cysteine_3d_obs(chain, view.counts, out);
+    append_exposed_free_cysteine_3d_obs(chain, view, out);
     append_long_unmodeled_3d_spans_obs(chain, out);
     append_multidomain_composite_projection_obs(chain, chain.surface_audit.as_ref(), out);
     if view.sidechain_guard.is_guarded() {

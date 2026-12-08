@@ -599,6 +599,38 @@ pub(crate) fn append_signal_peptide_diagnostics(
         } => {
             emit_present_sp_diagnostic(chain, Some(leading_tag_span), sp_span, &ctx, out);
         }
+        SignalPeptideOrderStatus::CleavageBlocked {
+            raw_span,
+            blocked_pos,
+            blocked_residue,
+            cleavage_slot,
+        } => {
+            if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
+                emit_host_expression_incompatibility_conflict(
+                    chain.chain_id,
+                    leader,
+                    term_arch.policy,
+                    Some(raw_span),
+                    out,
+                );
+            }
+            let slot_label = match cleavage_slot {
+                pvault_core::biophysics::SpCleavageBlockSlot::MinusOneP1 => "-1 (P1)",
+                pvault_core::biophysics::SpCleavageBlockSlot::MinusThreeP3 => "-3 (P3)",
+            };
+            out.emit_conflict(AuditConflictDto::for_chain_span(
+                chain.chain_id,
+                Some(raw_span),
+                AuditConflictCode::SignalPeptideCleavageBlocked,
+                format!(
+                    "Signal Peptidase I (SPase I) cleavage of Sec/SPI signal peptide ({}..={}) is blocked by '{}' at position {} ({slot_label}, violating the von Heijne 1986 (-3, -1) small-neutral rule); signal peptide cleavage was withheld and the uncleaved preprotein was retained.",
+                    raw_span.start_1based(),
+                    raw_span.end_1based(),
+                    blocked_residue.to_char(),
+                    blocked_pos.get(),
+                ),
+            ));
+        }
         SignalPeptideOrderStatus::OrganelleTransitConflict { raw_span } => {
             if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
                 emit_host_expression_incompatibility_conflict(
@@ -951,6 +983,12 @@ fn emit_single_construct_sp_deleted_conflicts(
             continue;
         }
         if active_secreted_sp_end(seq).is_some()
+            || crate::chain_eval::biology::detect_wt_anchored_spase_i_cleavage_block(
+                &parent.residues,
+                seq,
+                sp_end,
+            )
+            .is_some()
             || !crate::linkers_orthologs::are_sequences_homologous_blosum62(&parent.residues, seq)
         {
             continue;
@@ -1010,7 +1048,14 @@ fn emit_batch_sp_deleted_conflicts(input: &crate::AuditCoreRequest<'_>, out: &mu
         {
             continue;
         }
-        if active_secreted_sp_end(&var_res).is_some() {
+        if active_secreted_sp_end(&var_res).is_some()
+            || crate::chain_eval::biology::detect_wt_anchored_spase_i_cleavage_block(
+                ref_residues,
+                &var_res,
+                sp_end,
+            )
+            .is_some()
+        {
             continue;
         }
         if !mature_ref.is_empty()
