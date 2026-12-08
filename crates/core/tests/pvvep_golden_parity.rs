@@ -21,10 +21,10 @@ use pvault_core::biophysics::pvvep::{
     Pvvep02WeightsView, PvvepAnyWeightsProof, PvvepApcMiCsr, PvvepModalityRegime,
     PvvepPhyloMsaInput, PvvepProteinInput, PvvepScratch, PvvepStruct3dInput,
     PvvepStructureModality, PvvepWeightsView, compute_pvvep02_tower_rms_scale, f32_to_f16_bits,
-    fuse_pvvep02_towers, infer_pvvep, run_pvvep02_evo_forward, run_pvvep02_struct3d_forward,
-    score_multi_mutant_delta_e, score_pvvep02_multi_mutant, score_pvvep02_single_mutant,
-    score_pvvep02_tower_single_delta_e, score_single_mutant_delta_e, validate_pvvep_any_bytes,
-    validate_pvvep_bytes, validate_pvvep02_bytes,
+    fuse_pvvep02_towers, fuse_pvvep02_towers_with_gemme, infer_pvvep, run_pvvep02_evo_forward,
+    run_pvvep02_struct3d_forward, score_multi_mutant_delta_e, score_pvvep02_multi_mutant,
+    score_pvvep02_single_mutant, score_pvvep02_tower_single_delta_e, score_single_mutant_delta_e,
+    validate_pvvep_any_bytes, validate_pvvep_bytes, validate_pvvep02_bytes,
 };
 use std::path::Path;
 use std::time::Instant;
@@ -697,6 +697,7 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             evo_clade_depth_u8: Some(&clade_depth),
             gemme_epi_wtfree_f16: gemme_epi_f16.as_deref(),
             gemme_ind_wtfree_f16: gemme_ind_f16.as_deref(),
+            prod_gemme_delta_e: None,
         };
 
         // 1. Struct3dTowerV2 exact parity
@@ -934,11 +935,17 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             let c3d_cons_cfg = Pvvep02FusionConfig {
                 fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
                 fusion_cons_lambda: cons_lam,
+                fusion_gemme_alpha: 0.0,
                 ..view.config().fusion
             };
-            let fused_cons =
-                fuse_pvvep02_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, c3d_cons_cfg)
-                    .expect("c3d_gated_additive_cons fusion");
+            let fused_cons = fuse_pvvep02_towers(
+                Some(s3d_out.clone()),
+                Some(evo_out.clone()),
+                &aa_u8,
+                &input,
+                c3d_cons_cfg,
+            )
+            .expect("c3d_gated_additive_cons fusion");
             let ref_alpha = read_bin_f32(&cdir.join("fused_c3d_cons_alpha_3d_f32.bin"));
             let ref_beta = read_bin_f32(&cdir.join("fused_c3d_cons_beta_evo_f32.bin"));
             let ref_de = read_bin_f32(&cdir.join("fused_c3d_cons_single_de_f32.bin"));
@@ -950,6 +957,108 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             assert!(da < tol, "{case_name}: c3d_cons alpha {da}");
             assert!(db < tol, "{case_name}: c3d_cons beta {db}");
             assert!(dde < tol, "{case_name}: c3d_cons single_de {dde}");
+        }
+        if cdir.join("prod_gemme_delta_e_f32.bin").exists() {
+            let prod_gemme = read_bin_f32(&cdir.join("prod_gemme_delta_e_f32.bin"));
+            let alpha = meta["fusion_gemme_alpha"]
+                .as_f64()
+                .unwrap_or(f64::from(view.config().fusion.fusion_gemme_alpha))
+                as f32;
+            let cons_lam = meta["fusion_cons_lambda"]
+                .as_f64()
+                .unwrap_or(f64::from(view.config().fusion.fusion_cons_lambda))
+                as f32;
+            let gemme_cfg = Pvvep02FusionConfig {
+                fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
+                fusion_cons_lambda: cons_lam,
+                fusion_gemme_alpha: alpha,
+                ..view.config().fusion
+            };
+
+            let fused_dual_g = fuse_pvvep02_towers_with_gemme(
+                Some(s3d_out),
+                Some(evo_out.clone()),
+                &aa_u8,
+                &input,
+                gemme_cfg,
+                Some(&prod_gemme),
+            )
+            .expect("v3.1 dual gemme fusion");
+            let dual_g_de = score_pvvep02_single_mutant(&fused_dual_g, &aa_u8);
+            let rust_dual_g_de: Vec<f32> =
+                dual_g_de.iter().flat_map(|r| r.iter().copied()).collect();
+            let ref_dual_g_de = read_bin_f32(&cdir.join("fused_v31_dual_single_de_f32.bin"));
+            let dde_dual_g = max_abs_diff_f32(&rust_dual_g_de, &ref_dual_g_de);
+            let blend_dual = fused_dual_g.gemme_blend.as_ref().expect("dual gemme blend");
+            let dsig_g = (blend_dual.sigma_gemme
+                - meta["sigma_gemme_ref"].as_f64().expect("sigma_gemme_ref") as f32)
+                .abs();
+            let dsig_eff = (blend_dual.sigma_evo_eff
+                - meta["sigma_evo_eff_ref"]
+                    .as_f64()
+                    .expect("sigma_evo_eff_ref") as f32)
+                .abs();
+
+            let fused_msa_g = fuse_pvvep02_towers_with_gemme(
+                None,
+                Some(evo_out),
+                &aa_u8,
+                &input,
+                gemme_cfg,
+                Some(&prod_gemme),
+            )
+            .expect("v3.1 msa_only gemme fusion");
+            let msa_g_de = score_pvvep02_single_mutant(&fused_msa_g, &aa_u8);
+            let rust_msa_g_de: Vec<f32> = msa_g_de.iter().flat_map(|r| r.iter().copied()).collect();
+            let ref_msa_g_de = read_bin_f32(&cdir.join("fused_v31_msa_only_single_de_f32.bin"));
+            let dde_msa_g = max_abs_diff_f32(&rust_msa_g_de, &ref_msa_g_de);
+
+            let mut dm_dual_g = 0.0_f64;
+            let mut dm_msa_g = 0.0_f64;
+            for dm in meta["double_mutants"].as_array().expect("double_mutants") {
+                let muts: Vec<(usize, u8)> = dm["mutations"]
+                    .as_array()
+                    .expect("muts")
+                    .iter()
+                    .map(|pair| {
+                        (
+                            pair[0].as_u64().expect("p") as usize,
+                            pair[1].as_u64().expect("a") as u8,
+                        )
+                    })
+                    .collect();
+                if let Some(ref_d) = dm["fused_v31_dual_delta_e"].as_f64() {
+                    let got_d =
+                        score_pvvep02_multi_mutant(&fused_dual_g, &aa_u8, &dual_g_de, &muts);
+                    dm_dual_g = dm_dual_g.max((got_d - ref_d).abs());
+                }
+                if let Some(ref_m) = dm["fused_v31_msa_only_delta_e"].as_f64() {
+                    let got_m = score_pvvep02_multi_mutant(&fused_msa_g, &aa_u8, &msa_g_de, &muts);
+                    dm_msa_g = dm_msa_g.max((got_m - ref_m).abs());
+                }
+            }
+
+            println!(
+                "PARITY PVVEP02 v3.1 GEMME {case_name} (alpha={alpha:.2}): Δσ_g={dsig_g:.3e} Δσ_eff={dsig_eff:.3e} ΔdE1_dual={dde_dual_g:.3e} ΔdE1_msa={dde_msa_g:.3e} Δm_dual={dm_dual_g:.3e} Δm_msa={dm_msa_g:.3e}"
+            );
+            assert!(dsig_g < tol, "{case_name}: v3.1 sigma_gemme {dsig_g}");
+            assert!(dsig_eff < tol, "{case_name}: v3.1 sigma_evo_eff {dsig_eff}");
+            assert!(
+                dde_dual_g < tol,
+                "{case_name}: v3.1 dual single_de {dde_dual_g}"
+            );
+            assert!(
+                dde_msa_g < tol,
+                "{case_name}: v3.1 msa_only single_de {dde_msa_g}"
+            );
+            assert!(
+                dm_dual_g < f64::from(tol),
+                "{case_name}: v3.1 dual multi_mutant {dm_dual_g}"
+            );
+            assert!(
+                dm_msa_g < f64::from(tol),
+                "{case_name}: v3.1 msa_only multi_mutant {dm_msa_g}"
+            );
         }
 
         println!(

@@ -105,7 +105,9 @@ pub struct RawPvvep02Header {
     pub evo_gemme_skip_max_scale: f32,
     pub evo_j_low_rank: u32,
     pub fusion_cons_lambda: f32,
-    // Zero reserved tail [308..512)
+    // EvoTowerV3.1 extension block [308..312) (f32 = 4 B)
+    pub fusion_gemme_alpha: f32,
+    // Zero reserved tail [312..512)
     pub reserved: [u8; PVVEP02_HEADER_RESERVED_BYTES],
 }
 
@@ -135,7 +137,8 @@ const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_gemme_skip_hid
 const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_gemme_skip_max_scale) == 296);
 const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_j_low_rank) == 300);
 const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, fusion_cons_lambda) == 304);
-const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, reserved) == 308);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, fusion_gemme_alpha) == 308);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, reserved) == 312);
 
 /// Computes exact 508-byte `header_crc32c` over `header[0..68] || header[72..512]` matching
 /// `export_pvvep.py` (`crc32c(buf[72:512], init=crc32c(buf[0:68]))`).
@@ -236,6 +239,8 @@ pub struct Pvvep02FusionConfig {
     pub rms_min_scale: f32,
     /// Conservation gating coefficient in `[0.0, 1.0]` for `C3dGatedAdditiveCons` (`0.0` otherwise).
     pub fusion_cons_lambda: f32,
+    /// `v3.1` hybrid Prod Rust GEMME + `EvoTower` blend weight in `[0.0, 1.0]` (`0.0` = pure `EvoTower`).
+    pub fusion_gemme_alpha: f32,
 }
 
 /// Validated full `PVVEP02` dual-tower model configuration.
@@ -1326,6 +1331,14 @@ fn validate_v2_header_meta(hdr: &RawPvvep02Header) -> Result<Pvvep02FusionConfig
             "fusion_cons_lambda bits must be 0u32 when fusion_mode != 3",
         ));
     }
+    if !hdr.fusion_gemme_alpha.is_finite()
+        || !(0.0_f32..=1.0_f32).contains(&hdr.fusion_gemme_alpha)
+        || (hdr.fusion_gemme_alpha == 0.0_f32 && hdr.fusion_gemme_alpha.to_bits() != 0u32)
+    {
+        return Err(PvvepError::InvalidDimensions(
+            "fusion_gemme_alpha must be finite in [0.0, 1.0] (with canonical +0.0 bits when zero)",
+        ));
+    }
     let ensemble_mode = PvvepEnsembleMode::from_u32(hdr.ensemble_combine_mode).ok_or(
         PvvepError::UnsupportedEnsembleMode(hdr.ensemble_combine_mode),
     )?;
@@ -1356,6 +1369,7 @@ fn validate_v2_header_meta(hdr: &RawPvvep02Header) -> Result<Pvvep02FusionConfig
         rms_eps: hdr.rms_eps,
         rms_min_scale: hdr.rms_min_scale,
         fusion_cons_lambda: hdr.fusion_cons_lambda,
+        fusion_gemme_alpha: hdr.fusion_gemme_alpha,
     })
 }
 
@@ -1473,6 +1487,11 @@ fn validate_v2_header_fields(hdr: &RawPvvep02Header) -> Result<Pvvep02Config, Pv
     let has_evo_flag = (hdr.flags & PVVEP02_FLAG_HAS_EVO) != 0;
     if has_s3d_flag != (n_3d > 0) || has_evo_flag != (n_evo > 0) {
         return Err(PvvepError::UnsupportedFlags(hdr.flags));
+    }
+    if n_evo == 0 && hdr.fusion_gemme_alpha > 0.0_f32 {
+        return Err(PvvepError::InvalidDimensions(
+            "fusion_gemme_alpha > 0.0 requires PVVEP02_FLAG_HAS_EVO",
+        ));
     }
     validate_evo_extension_flags(hdr, n_evo)?;
 
@@ -1853,6 +1872,7 @@ pub struct SyntheticPvvep02Spec {
     pub fusion_weight: f32,
     pub neff_ramp_k: f32,
     pub fusion_cons_lambda: f32,
+    pub fusion_gemme_alpha: f32,
     pub seed: u64,
 }
 
@@ -1881,6 +1901,7 @@ impl Default for SyntheticPvvep02Spec {
             fusion_weight: PVVEP02_DEFAULT_FUSION_WEIGHT,
             neff_ramp_k: PVVEP02_DEFAULT_NEFF_RAMP_K,
             fusion_cons_lambda: 0.0,
+            fusion_gemme_alpha: 0.0,
             seed: 42,
         }
     }
@@ -2222,6 +2243,11 @@ fn build_synthetic_pvvep02_header(
         },
         fusion_cons_lambda: if spec.fusion_mode == Pvvep02FusionMode::C3dGatedAdditiveCons {
             spec.fusion_cons_lambda
+        } else {
+            0.0
+        },
+        fusion_gemme_alpha: if has_evo {
+            spec.fusion_gemme_alpha
         } else {
             0.0
         },

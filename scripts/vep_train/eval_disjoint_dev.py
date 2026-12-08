@@ -40,6 +40,7 @@ from .dataset import PvvshdCorpus
 from .export_pvvep import (
     MmapPvvepModel,
     load_checkpoint_weights_for_export,
+    numpy_blend_evo_with_prod_gemme,
     numpy_infer_pvvep,
     numpy_single_mutant_delta_e,
 )
@@ -1532,6 +1533,8 @@ def evaluate_disjoint_dev(
     fusion_weight: float = 0.75,
     fusion_mode: str = "global",
     fusion_cons_lambda: float = 0.5,
+    fusion_gemme_alpha: float = 0.0,
+    prod_gemme_npz: str | Path | None = None,
     use_raw_weights: bool = False,
     device: str = "auto",
     amp: str = "none",
@@ -1561,8 +1564,16 @@ def evaluate_disjoint_dev(
         raise ValueError(f"fusion_mode must be one of {VALID_FUSION_MODES}, got {fusion_mode!r}")
     if not math.isfinite(fusion_cons_lambda) or fusion_cons_lambda < 0.0 or fusion_cons_lambda > 1.0:
         raise ValueError(f"fusion_cons_lambda must be finite in [0.0, 1.0], got {fusion_cons_lambda!r}")
+    if not math.isfinite(fusion_gemme_alpha) or fusion_gemme_alpha < 0.0 or fusion_gemme_alpha > 1.0:
+        raise ValueError(f"fusion_gemme_alpha must be finite in [0.0, 1.0], got {fusion_gemme_alpha!r}")
     if evo_checkpoint_path is not None and pvvep_path is not None:
         raise ValueError("--evo-checkpoint cannot be combined with --pvvep")
+
+    prod_gemme_by_acc: dict[str, np.ndarray] = {}
+    if prod_gemme_npz is not None:
+        with np.load(Path(prod_gemme_npz), allow_pickle=False) as zf:
+            for k in zf.files:
+                prod_gemme_by_acc[str(k)] = np.asarray(zf[k], dtype=np.float32)
 
     t0 = time.perf_counter()
 
@@ -1630,6 +1641,8 @@ def evaluate_disjoint_dev(
             model_meta["fusion_mode"] = str(fusion_mode)
             if fusion_mode == "c3d_gated_additive_cons":
                 model_meta["fusion_cons_lambda"] = float(fusion_cons_lambda)
+            if fusion_gemme_alpha > 0.0:
+                model_meta["fusion_gemme_alpha"] = float(fusion_gemme_alpha)
             model_meta["evo_model"] = evo_meta
 
         if pvvshd_subdir == "auto":
@@ -2016,9 +2029,34 @@ def evaluate_disjoint_dev(
                 pm07_diagnostics = compute_pm07_diagnostics(
                     ds, bimodal_accs, de_h_gnn_map, de_h_skip_map, site_pm07
                 )
+                smap_msa_eval = smap_evo
+                if fusion_gemme_alpha > 0.0 and prod_gemme_by_acc:
+                    use_conf_rms = fusion_mode in ("c3d_gated_additive", "c3d_gated_additive_cons")
+                    smap_msa_eval = {}
+                    for s in v2_samples_evo:
+                        acc = s.accession
+                        de_e, aa_u8 = smap_evo[acc]
+                        sig_e = sigma_evo_map[acc]
+                        evo_sw = (
+                            (np.asarray(s.node_feat, dtype=np.float32)[:, 71] > 0.5).astype(np.float32)
+                            if use_conf_rms
+                            else None
+                        )
+                        de_eff, sig_eff, _, _ = numpy_blend_evo_with_prod_gemme(
+                            de_e,
+                            sig_e,
+                            prod_gemme_by_acc.get(acc),
+                            aa_u8,
+                            fusion_gemme_alpha=fusion_gemme_alpha,
+                            site_weights=evo_sw,
+                        )
+                        smap_evo[acc] = (de_eff, aa_u8)
+                        sigma_evo_map[acc] = sig_eff
+                        z_eff = (de_eff / np.float32(max(sig_eff, 1.0e-3))).astype(np.float32)
+                        smap_msa_eval[acc] = (z_eff, aa_u8)
                 dt_evo = time.perf_counter() - t_evo
-                regime_score_maps["msa_only"] = smap_evo
-                regime_results["msa_only"] = _pack_regime_result(smap_evo, dt_evo)
+                regime_score_maps["msa_only"] = smap_msa_eval
+                regime_results["msa_only"] = _pack_regime_result(smap_msa_eval, dt_evo)
 
             if is_v2_paired:
                 t_fus = time.perf_counter()
@@ -2364,6 +2402,17 @@ def _cli() -> None:
         default=0.5,
         help="Conservation-gating lambda in [0.0, 1.0] for fusion_mode=c3d_gated_additive_cons (default: 0.5)",
     )
+    parser.add_argument(
+        "--fusion-gemme-alpha",
+        type=float,
+        default=0.0,
+        help="v3.1 hybrid Prod Rust GEMME + EvoTower blend weight alpha in [0.0, 1.0] (default: 0.0)",
+    )
+    parser.add_argument(
+        "--prod-gemme-npz",
+        default=None,
+        help="Optional .npz mapping accession -> [L, 20] float32 Prod Rust GEMME delta_e_combined for --fusion-gemme-alpha",
+    )
     parser.add_argument("--use-raw-weights", action="store_true", help="For .pt checkpoints: use raw weights instead of EMA")
     parser.add_argument("--device", default="auto", help="For .pt checkpoints: auto | cpu | cuda")
     parser.add_argument("--amp", choices=("none", "bf16"), default="none", help="For .pt checkpoints: autocast mode")
@@ -2405,6 +2454,8 @@ def _cli() -> None:
         fusion_weight=args.fusion_weight,
         fusion_mode=args.fusion_mode,
         fusion_cons_lambda=args.fusion_cons_lambda,
+        fusion_gemme_alpha=args.fusion_gemme_alpha,
+        prod_gemme_npz=args.prod_gemme_npz,
         use_raw_weights=args.use_raw_weights,
         device=args.device,
         amp=args.amp,

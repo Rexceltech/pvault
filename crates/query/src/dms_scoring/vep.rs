@@ -28,7 +28,7 @@ use super::{
 use crate::service::MappedPvvepModel;
 use pvault_core::biophysics::pvvep::{
     MAX_VEP_SEQ_LEN, Pvvep02FusedOutput, Pvvep02Scratch, PvvepAnyWeightsView, PvvepModalityRegime,
-    PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep02_towers, infer_pvvep,
+    PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep02_towers_with_gemme, infer_pvvep,
     resolve_pvvep_regime, run_pvvep02_evo_forward, run_pvvep02_struct3d_forward, score_indel_edit,
     score_multi_mutant_delta_e, score_pvvep02_indel_edit, score_pvvep02_multi_mutant,
     score_pvvep02_single_mutant, score_single_mutant_delta_e,
@@ -405,14 +405,20 @@ fn run_window_pvvep_v2(
     } else {
         None
     };
-    let fused = fuse_pvvep02_towers(s3d_out, evo_out, prep.wt_aa, &input, v2_cfg.fusion).map_err(
-        |err| {
-            anyhow::anyhow!(
-                "PVVEP02 dual-tower fusion failed for '{}': {err}",
-                ctx.entry.dms_id
-            )
-        },
-    )?;
+    let fused = fuse_pvvep02_towers_with_gemme(
+        s3d_out,
+        evo_out,
+        prep.wt_aa,
+        &input,
+        v2_cfg.fusion,
+        evo_extra.as_ref().and_then(|e| e.prod_gemme_delta_e),
+    )
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "PVVEP02 dual-tower fusion failed for '{}': {err}",
+            ctx.entry.dms_id
+        )
+    })?;
     scratch.release_oversized(win_len);
     let single_de = score_pvvep02_single_mutant(&fused, prep.wt_aa);
     Ok(Some((
@@ -1481,6 +1487,7 @@ mod tests {
             evo_clade_depth_u8: clade_depth,
             gemme_epi_wtfree_f16: gemme_epi_f16,
             gemme_ind_wtfree_f16: gemme_ind_f16,
+            prod_gemme_delta_e: Vec::new(),
         };
         let extra = owned.as_v2_clade_extra();
         assert_eq!(extra.gemme_epi_wtfree_f16.map(<[u16]>::len), Some(l * 20));

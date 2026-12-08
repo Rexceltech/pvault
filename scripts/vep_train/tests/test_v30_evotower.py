@@ -1044,9 +1044,9 @@ class TestPvvshd03AndEvoTowerV3(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Pvvep02Header.from_bytes(_rehash_header(b_both))
 
-            # (c) Non-zero byte in reserved[204] ([308..512)) -> rejected
+            # (c) Non-zero byte in reserved[200] ([312..512)) -> rejected
             b_res = bytearray(raw_b[:PVVEP02_HEADER_BYTES])
-            b_res[308] = 0x01
+            b_res[312] = 0x01
             with self.assertRaisesRegex(ValueError, "reserved"):
                 Pvvep02Header.from_bytes(_rehash_header(b_res))
 
@@ -1056,6 +1056,164 @@ class TestPvvshd03AndEvoTowerV3(unittest.TestCase):
             struct.pack_into("<I", b_neg0, 304, 0x8000_0000)  # -0.0
             with self.assertRaises(ValueError):
                 Pvvep02Header.from_bytes(_rehash_header(b_neg0))
+
+    def test_pvvep02_v31_fusion_gemme_alpha_export_parse_and_parity(self) -> None:
+        from vep_train.export_pvvep import (
+            numpy_blend_evo_with_prod_gemme,
+            numpy_fuse_pvvep02_multi_mutant,
+            numpy_fuse_pvvep02_single_mutant,
+            numpy_infer_pvvep02_evo,
+            numpy_infer_pvvep02_struct3d,
+            numpy_single_mutant_delta_e,
+            numpy_tower_rms_scale,
+            quarantine_struct3d_query_edges_numpy,
+        )
+
+        torch.manual_seed(3100)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s3d_cfg = Struct3dTowerV2Config.for_hidden_dim(32, num_layers=1, k_neighbors=16, dropout=0.0)
+            s3d_ckpt = root / "s3d_d32.pt"
+            torch.save(
+                {
+                    "model_arch": STRUCT3D_V2_MODEL_ARCH,
+                    "model_config": s3d_cfg.to_dict(),
+                    "model_state_dict": Struct3dTowerV2(s3d_cfg).state_dict(),
+                },
+                s3d_ckpt,
+            )
+            evo_cfg = EvoTowerV2Config.for_hidden_dim(
+                32,
+                num_layers=1,
+                k_neighbors=16,
+                dropout=0.0,
+                use_pssm_skip=True,
+                use_pssm_blosum=True,
+                use_clade_skip=True,
+                use_js_shrink=True,
+            )
+            evo_ckpt = root / "evo_v21_d32.pt"
+            torch.save(
+                {
+                    "model_arch": EVO_V2_MODEL_ARCH,
+                    "model_config": evo_cfg.to_dict(),
+                    "model_state_dict": EvoTowerV2(evo_cfg).state_dict(),
+                },
+                evo_ckpt,
+            )
+
+            out_v31 = root / "pvvep03_v31_alpha070.pvvep"
+            meta = export_pvvep02_binary(
+                struct3d_checkpoints=[s3d_ckpt],
+                evo_checkpoints=[evo_ckpt],
+                out_path=out_v31,
+                fusion_mode="c3d_gated_additive_cons",
+                fusion_weight=2.0,
+                fusion_cons_lambda=0.5,
+                fusion_gemme_alpha=0.70,
+                parity_tol=1.0e-5,
+            )
+            self.assertAlmostEqual(meta["fusion"]["fusion_gemme_alpha"], 0.70, places=6)
+            self.assertLess(meta["parity"]["overall_max_abs_diff"], 1.0e-5)
+
+            raw = out_v31.read_bytes()
+            wire_alpha = struct.unpack_from("<f", raw, 308)[0]
+            self.assertAlmostEqual(wire_alpha, 0.70, places=6)
+            self.assertEqual(raw[312:512], b"\x00" * 200)
+
+            with MmapPvvep02Model(out_v31) as mm:
+                self.assertAlmostEqual(mm.header.fusion_gemme_alpha, 0.70, places=6)
+
+            # Fail-closed rejections: alpha < 0, > 1, NaN, -0.0, and alpha > 0 without Evo
+            def _rehash(buf: bytearray) -> bytes:
+                hdr_crc = crc32c(memoryview(buf)[72:PVVEP02_HEADER_BYTES], init=crc32c(memoryview(buf)[0:68]))
+                struct.pack_into("<I", buf, 68, hdr_crc)
+                return bytes(buf)
+
+            for bad_alpha in (-0.01, 1.01, float("nan"), float("inf")):
+                b = bytearray(raw[:PVVEP02_HEADER_BYTES])
+                struct.pack_into("<f", b, 308, bad_alpha)
+                with self.assertRaises(ValueError):
+                    Pvvep02Header.from_bytes(_rehash(b))
+
+            b_neg0 = bytearray(raw[:PVVEP02_HEADER_BYTES])
+            struct.pack_into("<I", b_neg0, 308, 0x8000_0000)
+            with self.assertRaises(ValueError):
+                Pvvep02Header.from_bytes(_rehash(b_neg0))
+
+            with self.assertRaises(ValueError):
+                export_pvvep02_binary(
+                    struct3d_checkpoints=[s3d_ckpt],
+                    evo_checkpoints=None,
+                    out_path=root / "bad_s3d_only.pvvep",
+                    fusion_gemme_alpha=0.70,
+                )
+
+            # Verify NumPy single + multi-mutant + msa_only + fallback invariants
+            rng = np.random.default_rng(3105)
+            l_len = 20
+            wt_aa = (np.arange(l_len, dtype=np.uint8) * 3) % 20
+            de_3d = rng.normal(0.0, 1.5, size=(l_len, 20)).astype(np.float32)
+            de_evo = rng.normal(0.0, 1.2, size=(l_len, 20)).astype(np.float32)
+            prod_g = rng.normal(-1.0, 0.8, size=(l_len, 20)).astype(np.float32)
+            for i in range(l_len):
+                de_3d[i, wt_aa[i]] = 0.0
+                de_evo[i, wt_aa[i]] = 0.0
+                prod_g[i, wt_aa[i]] = 0.0
+            a3 = np.full(l_len, 0.35, dtype=np.float32)
+            be = np.full(l_len, 0.65, dtype=np.float32)
+            sw = np.ones(l_len, dtype=np.float32)
+            sw[4] = 0.0
+
+            # Fallback when prod_gemme_delta_e is None or all-zero matches alpha=0.0 bit-identically
+            s_zero, sg0, se0, ae0 = numpy_fuse_pvvep02_single_mutant(
+                de_3d=de_3d, sigma_3d=1.5, de_evo=de_evo, sigma_evo=1.2,
+                alpha_3d=a3, beta_evo=be, wt_aa=wt_aa, prod_gemme_delta_e=prod_g,
+                fusion_gemme_alpha=0.0, evo_site_weights=sw,
+            )
+            self.assertIsNone(sg0)
+            self.assertEqual(ae0, 0.0)
+            s_none, sgn, _, aen = numpy_fuse_pvvep02_single_mutant(
+                de_3d=de_3d, sigma_3d=1.5, de_evo=de_evo, sigma_evo=1.2,
+                alpha_3d=a3, beta_evo=be, wt_aa=wt_aa, prod_gemme_delta_e=None,
+                fusion_gemme_alpha=0.70, evo_site_weights=sw,
+            )
+            self.assertIsNone(sgn)
+            self.assertEqual(aen, 0.0)
+            np.testing.assert_array_equal(s_zero, s_none)
+
+            s_all0, sg_all0, _, ae_all0 = numpy_fuse_pvvep02_single_mutant(
+                de_3d=de_3d, sigma_3d=1.5, de_evo=de_evo, sigma_evo=1.2,
+                alpha_3d=a3, beta_evo=be, wt_aa=wt_aa, prod_gemme_delta_e=np.zeros_like(prod_g),
+                fusion_gemme_alpha=0.70, evo_site_weights=sw,
+            )
+            self.assertIsNone(sg_all0)
+            self.assertEqual(ae_all0, 0.0)
+            np.testing.assert_array_equal(s_zero, s_all0)
+
+            # Active alpha=0.70 single + multi-mutant k=1 identity
+            s_act, sg_act, se_act, ae_act = numpy_fuse_pvvep02_single_mutant(
+                de_3d=de_3d, sigma_3d=1.5, de_evo=de_evo, sigma_evo=1.2,
+                alpha_3d=a3, beta_evo=be, wt_aa=wt_aa, prod_gemme_delta_e=prod_g,
+                fusion_gemme_alpha=0.70, evo_site_weights=sw,
+            )
+            self.assertIsNotNone(sg_act)
+            self.assertIsNotNone(se_act)
+            self.assertAlmostEqual(ae_act, 0.70, places=6)
+            self.assertGreater(float(np.max(np.abs(s_act - s_zero))), 1.0e-2)
+            m1 = numpy_fuse_pvvep02_multi_mutant(
+                single_delta_e=s_act, wt_aa=wt_aa, mutations=[(3, 7)],
+                alpha_3d=a3, beta_evo=be, alpha_eff=ae_act, sigma_evo_eff=se_act,
+            )
+            self.assertAlmostEqual(m1, float(s_act[3, 7]), places=6)
+
+            # Keep helper imports exercised
+            self.assertIsNotNone(numpy_blend_evo_with_prod_gemme)
+            self.assertIsNotNone(numpy_infer_pvvep02_evo)
+            self.assertIsNotNone(numpy_infer_pvvep02_struct3d)
+            self.assertIsNotNone(numpy_single_mutant_delta_e)
+            self.assertIsNotNone(numpy_tower_rms_scale)
+            self.assertIsNotNone(quarantine_struct3d_query_edges_numpy)
 
     def test_python_310_ast_compatibility_all_vep_train_files(self) -> None:
         vep_dir = Path(__file__).resolve().parents[1]

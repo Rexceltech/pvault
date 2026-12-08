@@ -49,13 +49,15 @@ pub use kernel::{
     score_single_mutant_delta_e,
 };
 pub use kernel_v2::{
-    Pvvep02FusedOutput, Pvvep02Scratch, Pvvep02TowerOutput, compute_pvvep02_tower_rms_scale,
+    Pvvep02FusedOutput, Pvvep02GemmeBlend, Pvvep02Scratch, Pvvep02TowerOutput,
+    compute_pvvep02_matrix_rms_scale, compute_pvvep02_tower_rms_scale,
     compute_v2_c3d_gated_additive_cons_fusion_weights,
     compute_v2_c3d_gated_additive_fusion_weights, compute_v2_neff_gate,
     compute_v2_per_residue_fusion_weights, compute_v2_shell_conservation, fuse_pvvep02_towers,
-    infer_pvvep02, run_pvvep02_evo_forward, run_pvvep02_evo_from_precomputed,
-    run_pvvep02_struct3d_forward, run_pvvep02_struct3d_from_precomputed, score_pvvep02_indel_edit,
-    score_pvvep02_multi_mutant, score_pvvep02_single_mutant, score_pvvep02_tower_single_delta_e,
+    fuse_pvvep02_towers_with_gemme, infer_pvvep02, run_pvvep02_evo_forward,
+    run_pvvep02_evo_from_precomputed, run_pvvep02_struct3d_forward,
+    run_pvvep02_struct3d_from_precomputed, score_pvvep02_indel_edit, score_pvvep02_multi_mutant,
+    score_pvvep02_single_mutant, score_pvvep02_tower_single_delta_e,
 };
 pub use optimize::{
     CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,
@@ -67,7 +69,8 @@ pub use types::{
     PVVEP_HEADER_BYTES, PVVEP_MAGIC, PVVEP_MAX_DIM, PVVEP_MAX_K_NEIGHBORS, PVVEP_MAX_LAYERS,
     PVVEP_MAX_MAX_REL_POS, PVVEP_MAX_MEMBERS, PVVEP_MAX_NUM_RBF, PVVEP_VERSION, PVVEP02_ALIGN,
     PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN, PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
-    PVVEP02_DEFAULT_EVO_CTMC_K, PVVEP02_DEFAULT_FUSION_CONS_LAMBDA, PVVEP02_DEFAULT_FUSION_WEIGHT,
+    PVVEP02_DEFAULT_EVO_CTMC_K, PVVEP02_DEFAULT_FUSION_CONS_LAMBDA,
+    PVVEP02_DEFAULT_FUSION_GEMME_ALPHA, PVVEP02_DEFAULT_FUSION_WEIGHT,
     PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN, PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
     PVVEP02_DEFAULT_JS_SHRINK_K, PVVEP02_DEFAULT_NEFF_RAMP_K,
     PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM, PVVEP02_DEFAULT_PARTNER_K_NEIGHBORS,

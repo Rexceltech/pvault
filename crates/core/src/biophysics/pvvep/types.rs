@@ -80,8 +80,8 @@ pub const PVVEP02_VERSION: u32 = 2;
 pub const PVVEP02_ALIGN: usize = 64;
 /// Exact fixed `PVVEP02` wire header size in bytes (`512 B`).
 pub const PVVEP02_HEADER_BYTES: usize = 512;
-/// Exact reserved tail bytes at `[308..512)` in `RawPvvep02Header` (`204 B`).
-pub const PVVEP02_HEADER_RESERVED_BYTES: usize = 204;
+/// Exact reserved tail bytes at `[312..512)` in `RawPvvep02Header` (`200 B`).
+pub const PVVEP02_HEADER_RESERVED_BYTES: usize = 200;
 /// Maximum supported ensemble members per tower in `PVVEP02` (`5` folds).
 pub const PVVEP02_MAX_MEMBERS: usize = 5;
 
@@ -130,6 +130,7 @@ pub const PVVEP02_DEFAULT_NEFF_RAMP_K: f32 = 8.0;
 pub const PVVEP02_DEFAULT_RMS_EPS: f32 = 1.0e-6;
 pub const PVVEP02_DEFAULT_RMS_MIN_SCALE: f32 = 1.0e-3;
 pub const PVVEP02_DEFAULT_FUSION_CONS_LAMBDA: f32 = 0.5;
+pub const PVVEP02_DEFAULT_FUSION_GEMME_ALPHA: f32 = 0.0;
 
 /// `Struct3dTowerV2` exact node & edge channel widths (`67` base + `9` torsions = `76`).
 pub const PVVEP02_STRUCT3D_BASE_NODE_DIM: usize = 67;
@@ -561,6 +562,9 @@ pub struct Pvvep02EvoCladeExtra<'a> {
     pub gemme_epi_wtfree_f16: Option<&'a [u16]>,
     /// Flat `[L * 20]` IEEE-754 binary16 bits for strictly WT-free homolog-only GEMME independent potential (`v3.0`).
     pub gemme_ind_wtfree_f16: Option<&'a [u16]>,
+    /// Flat `[L * 20]` row-major Prod Rust GEMME combined `ΔE` (`WT->WT = 0.0`, higher = fitter)
+    /// for `v3.1` hybrid `EvoTower` + Prod GEMME late fusion (`fusion_gemme_alpha > 0.0`).
+    pub prod_gemme_delta_e: Option<&'a [f32]>,
 }
 
 /// Fail-closed validation & inference errors for `PVVEP01`.

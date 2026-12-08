@@ -262,6 +262,7 @@ impl SyntheticV2Fixture {
             evo_clade_depth_u8: Some(&self.clade_depth),
             gemme_epi_wtfree_f16: Some(&self.gemme_epi_f16),
             gemme_ind_wtfree_f16: Some(&self.gemme_ind_f16),
+            prod_gemme_delta_e: None,
         }
     }
 }
@@ -1529,7 +1530,7 @@ fn pvvep02_v30_header_fail_closed_rejections() {
             Err(PvvepError::InvalidDimensions(_))
         ));
     }
-    let bad_reserved = mutate_v2_header(&arm_a_buf, |h| h.reserved[203] = 1);
+    let bad_reserved = mutate_v2_header(&arm_a_buf, |h| h.reserved[199] = 1);
     assert!(matches!(
         validate_pvvep02_bytes(bad_reserved.as_bytes()),
         Err(PvvepError::NonZeroReservedBytes)
@@ -1950,4 +1951,276 @@ fn pvvep02_v30_c3d_gated_additive_cons_dual_tower_end_to_end() {
     del_seq.drain(4..6);
     let del_s = score_pvvep02_indel_edit(&fused_cons, &fix.wt_aa, &sde, &fix.wt_ascii, &del_seq);
     assert!(del_s.is_finite());
+}
+
+#[test]
+fn pvvep02_v31_fusion_gemme_alpha_header_roundtrip_and_fail_closed() {
+    let spec = SyntheticPvvep02Spec {
+        fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
+        fusion_cons_lambda: 0.5,
+        fusion_gemme_alpha: 0.70,
+        seed: 3101,
+        ..SyntheticPvvep02Spec::default()
+    };
+    let buf = build_synthetic_pvvep02_buf(spec);
+    let proof = validate_pvvep02_bytes(buf.as_bytes()).expect("valid v3.1 alpha=0.70");
+    assert!((proof.config().fusion.fusion_gemme_alpha - 0.70_f32).abs() < 1e-6);
+    // Exact wire offset [308..312) and zero reserved [312..512)
+    let raw = buf.as_bytes();
+    let wire_alpha = f32::from_le_bytes([raw[308], raw[309], raw[310], raw[311]]);
+    assert!((wire_alpha - 0.70_f32).abs() < 1e-6);
+    assert!(raw[312..512].iter().all(|&b| b == 0));
+
+    // Default v2.0/v3.0 zero bits parse cleanly as fusion_gemme_alpha == 0.0
+    let zero_buf = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec::default());
+    let proof_zero = validate_pvvep02_bytes(zero_buf.as_bytes()).expect("valid alpha=0.0");
+    assert_eq!(proof_zero.config().fusion.fusion_gemme_alpha.to_bits(), 0);
+
+    // Fail-closed invalid values: < 0, > 1, NaN, Inf, -0.0
+    for bad in [
+        mutate_v2_header(&buf, |h| h.fusion_gemme_alpha = -0.01),
+        mutate_v2_header(&buf, |h| h.fusion_gemme_alpha = -0.0),
+        mutate_v2_header(&buf, |h| h.fusion_gemme_alpha = 1.01),
+        mutate_v2_header(&buf, |h| h.fusion_gemme_alpha = f32::NAN),
+        mutate_v2_header(&buf, |h| h.fusion_gemme_alpha = f32::INFINITY),
+    ] {
+        assert!(matches!(
+            validate_pvvep02_bytes(bad.as_bytes()),
+            Err(PvvepError::InvalidDimensions(_))
+        ));
+    }
+
+    // Fail-closed: fusion_gemme_alpha > 0.0 without FLAG_HAS_EVO (Struct3d-only)
+    let s3d_only = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        num_members_3d: 1,
+        num_members_evo: 0,
+        evo_use_pssm_skip: false,
+        evo_use_clade_skip: false,
+        ..SyntheticPvvep02Spec::default()
+    });
+    let bad_s3d = mutate_v2_header(&s3d_only, |h| h.fusion_gemme_alpha = 0.70);
+    assert!(matches!(
+        validate_pvvep02_bytes(bad_s3d.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+}
+
+fn make_v31_synth_prod_gemme(wt_aa: &[u8]) -> Vec<f32> {
+    let l = wt_aa.len();
+    let mut prod_gemme = vec![0.0_f32; l * 20];
+    for i in 0..l {
+        let wt = usize::from(wt_aa[i]);
+        for a in 0..20 {
+            if a == wt {
+                continue;
+            }
+            prod_gemme[i * 20 + a] = -1.5_f32 - 0.25_f32 * ((i * 7 + a * 11) % 17) as f32;
+        }
+    }
+    prod_gemme
+}
+
+fn make_v31_dual_bufs(seed: u64) -> (AlignedPvvepBuf, AlignedPvvepBuf) {
+    let base = SyntheticPvvep02Spec {
+        fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
+        fusion_weight: 2.0,
+        fusion_cons_lambda: 0.5,
+        fusion_gemme_alpha: 0.0,
+        seed,
+        ..SyntheticPvvep02Spec::default()
+    };
+    let blend = SyntheticPvvep02Spec {
+        fusion_gemme_alpha: 0.70,
+        ..base
+    };
+    (
+        build_synthetic_pvvep02_buf(base),
+        build_synthetic_pvvep02_buf(blend),
+    )
+}
+
+#[test]
+fn pvvep02_v31_fusion_gemme_alpha_bimodal_and_fallback() {
+    let mut fix = SyntheticV2Fixture::new(28, 0);
+    fix.has_msa[5] = false;
+    let l = fix.seq_len;
+    let prod_gemme = make_v31_synth_prod_gemme(&fix.wt_aa);
+    let (buf_zero, buf_blend) = make_v31_dual_bufs(3102);
+    let view_zero = Pvvep02WeightsView::from_bytes(buf_zero.as_bytes()).expect("view alpha=0");
+    let view_blend = Pvvep02WeightsView::from_bytes(buf_blend.as_bytes()).expect("view alpha=0.7");
+    let mut scratch = Pvvep02Scratch::new();
+    let inp = fix.as_input(PvvepStructureModality::AlphaFold, true);
+    let s3d_ex = fix.s3d_extra(false);
+    let evo_ex_no_g = fix.evo_extra();
+    let mut evo_ex_with_g = fix.evo_extra();
+    evo_ex_with_g.prod_gemme_delta_e = Some(&prod_gemme);
+
+    // 1. alpha == 0.0 is strictly bit-identical with or without prod_gemme_delta_e
+    let fused_z0 = infer_pvvep02(
+        &view_zero,
+        &inp,
+        Some(&s3d_ex),
+        Some(&evo_ex_no_g),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("z0");
+    let fused_zg = infer_pvvep02(
+        &view_zero,
+        &inp,
+        Some(&s3d_ex),
+        Some(&evo_ex_with_g),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("zg");
+    assert!(fused_z0.gemme_blend.is_none() && fused_zg.gemme_blend.is_none());
+    let sde_z0 = score_pvvep02_single_mutant(&fused_z0, &fix.wt_aa);
+    assert_eq!(sde_z0, score_pvvep02_single_mutant(&fused_zg, &fix.wt_aa));
+
+    // 2. Graceful fallback: alpha = 0.70 with prod_gemme_delta_e = None or all-zero matches alpha = 0.0 bit-identically
+    let fused_fb_none = infer_pvvep02(
+        &view_blend,
+        &inp,
+        Some(&s3d_ex),
+        Some(&evo_ex_no_g),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("fb none");
+    assert!(fused_fb_none.gemme_blend.is_none());
+    assert_eq!(
+        score_pvvep02_single_mutant(&fused_fb_none, &fix.wt_aa),
+        sde_z0
+    );
+
+    let all_zero_g = vec![0.0_f32; l * 20];
+    let mut evo_ex_zero_g = fix.evo_extra();
+    evo_ex_zero_g.prod_gemme_delta_e = Some(&all_zero_g);
+    let fused_fb_zero = infer_pvvep02(
+        &view_blend,
+        &inp,
+        Some(&s3d_ex),
+        Some(&evo_ex_zero_g),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("fb zero");
+    assert!(fused_fb_zero.gemme_blend.is_none());
+    assert_eq!(
+        score_pvvep02_single_mutant(&fused_fb_zero, &fix.wt_aa),
+        sde_z0
+    );
+
+    // 3. Active alpha = 0.70 bimodal single & multi-mutant verification
+    let fused_b = infer_pvvep02(
+        &view_blend,
+        &inp,
+        Some(&s3d_ex),
+        Some(&evo_ex_with_g),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("blend bimodal");
+    let blend = fused_b.gemme_blend.as_ref().expect("active gemme_blend");
+    assert!((blend.alpha - 0.70_f32).abs() < 1e-6);
+    assert!(blend.sigma_gemme > 0.0 && blend.sigma_gemme.is_finite());
+    assert!(blend.sigma_evo_eff > 0.0 && blend.sigma_evo_eff.is_finite());
+
+    let sde_b = score_pvvep02_single_mutant(&fused_b, &fix.wt_aa);
+    let mut max_diff_vs_pure = 0.0_f32;
+    for i in 0..l {
+        assert_eq!(sde_b[i][usize::from(fix.wt_aa[i])].to_bits(), 0);
+        for a in 0..20 {
+            assert!(sde_b[i][a].is_finite());
+            max_diff_vs_pure = max_diff_vs_pure.max((sde_b[i][a] - sde_z0[i][a]).abs());
+        }
+    }
+    assert!(
+        max_diff_vs_pure > 1e-2,
+        "alpha=0.70 blend must visibly alter scores ({max_diff_vs_pure})"
+    );
+    let m1 = score_pvvep02_multi_mutant(&fused_b, &fix.wt_aa, &sde_b, &[(3, 7)]);
+    assert!((m1 - f64::from(sde_b[3][7])).abs() < 1e-12);
+    let m2_a = score_pvvep02_multi_mutant(&fused_b, &fix.wt_aa, &sde_b, &[(3, 7), (10, 14)]);
+    let m2_b = score_pvvep02_multi_mutant(&fused_b, &fix.wt_aa, &sde_b, &[(10, 14), (3, 7)]);
+    assert!((m2_a - m2_b).abs() < 1e-12);
+}
+
+#[test]
+fn pvvep02_v31_fusion_gemme_alpha_msa_only_single_and_multi() {
+    let mut fix = SyntheticV2Fixture::new(28, 0);
+    fix.has_msa[5] = false;
+    let l = fix.seq_len;
+    let prod_gemme = make_v31_synth_prod_gemme(&fix.wt_aa);
+    let (buf_zero, buf_blend) = make_v31_dual_bufs(3102);
+    let view_zero = Pvvep02WeightsView::from_bytes(buf_zero.as_bytes()).expect("view alpha=0");
+    let view_blend = Pvvep02WeightsView::from_bytes(buf_blend.as_bytes()).expect("view alpha=0.7");
+    let mut scratch = Pvvep02Scratch::new();
+    let mut inp_msa = fix.as_input(PvvepStructureModality::AlphaFold, true);
+    inp_msa.regime_override = Some(PvvepModalityRegime::MsaOnly);
+    let mut evo_ex_with_g = fix.evo_extra();
+    evo_ex_with_g.prod_gemme_delta_e = Some(&prod_gemme);
+    let evo_ex_no_g = fix.evo_extra();
+
+    let fused_msa = infer_pvvep02(
+        &view_blend,
+        &inp_msa,
+        None,
+        Some(&evo_ex_with_g),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("blend msa_only");
+    assert!(fused_msa.struct3d.is_none());
+    assert!(
+        fused_msa
+            .beta_evo
+            .iter()
+            .all(|&b| (b - 1.0_f32).abs() < 1e-7)
+    );
+    let blend_msa = fused_msa.gemme_blend.as_ref().expect("msa gemme_blend");
+    let sde_msa = score_pvvep02_single_mutant(&fused_msa, &fix.wt_aa);
+
+    let evo_t = fused_msa.evo.as_ref().expect("evo tower");
+    let sig_evo = fused_msa.sigma_evo.expect("sigma_evo");
+    let de_evo_only = score_pvvep02_tower_single_delta_e(evo_t, &fix.wt_aa);
+    for i in 0..l {
+        for a in 0..20 {
+            let expected = (0.30_f32 * (de_evo_only[i][a] / sig_evo)
+                + 0.70_f32 * (prod_gemme[i * 20 + a] / blend_msa.sigma_gemme))
+                / blend_msa.sigma_evo_eff;
+            assert!(
+                (sde_msa[i][a] - expected).abs() < 1e-5,
+                "msa_only single mismatch at ({i},{a}): got {} vs {expected}",
+                sde_msa[i][a]
+            );
+        }
+    }
+
+    let fused_msa_pure = infer_pvvep02(
+        &view_zero,
+        &inp_msa,
+        None,
+        Some(&evo_ex_no_g),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("pure msa_only");
+    let sde_msa_pure = score_pvvep02_single_mutant(&fused_msa_pure, &fix.wt_aa);
+    let muts = [(2usize, 9u8), (4usize, 15u8), (11usize, 3u8)];
+    let de_evo_multi_over_sig =
+        score_pvvep02_multi_mutant(&fused_msa_pure, &fix.wt_aa, &sde_msa_pure, &muts);
+    let g_sum: f64 = muts
+        .iter()
+        .map(|&(p, a)| f64::from(prod_gemme[p * 20 + usize::from(a)]))
+        .sum();
+    let expected_multi = (0.30_f64 * de_evo_multi_over_sig
+        + 0.70_f64 * (g_sum / f64::from(blend_msa.sigma_gemme)))
+        / f64::from(blend_msa.sigma_evo_eff);
+    let got_multi = score_pvvep02_multi_mutant(&fused_msa, &fix.wt_aa, &sde_msa, &muts);
+    assert!(
+        (got_multi - expected_multi).abs() < 1e-5,
+        "msa_only multi mismatch: got {got_multi} vs {expected_multi}"
+    );
 }

@@ -33,6 +33,7 @@ from .constants import (
     PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
     PVVEP02_DEFAULT_EVO_CTMC_K,
     PVVEP02_DEFAULT_FUSION_CONS_LAMBDA,
+    PVVEP02_DEFAULT_FUSION_GEMME_ALPHA,
     PVVEP02_DEFAULT_FUSION_WEIGHT,
     PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
     PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
@@ -125,8 +126,9 @@ _ZERO_RESERVED_108 = b"\x00" * 108
 #   [288..308) EvoTowerV3.0 extension block (f32, u32, f32, u32, f32 = 20 B:
 #              evo_ctmc_k, evo_gemme_skip_hidden, evo_gemme_skip_max_scale,
 #              evo_j_low_rank, fusion_cons_lambda; all zero-when-unset fail-closed)
-#   [308..512) reserved: [u8; 204] (all zeros)
-_PVVEP02_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f13I4f3I4f2ffIfIf204s")
+#   [308..312) EvoTowerV3.1 extension block (f32 = 4 B: fusion_gemme_alpha in [0.0, 1.0])
+#   [312..512) reserved: [u8; 200] (all zeros)
+_PVVEP02_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f13I4f3I4f2ffIfIff200s")
 assert _PVVEP02_HEADER_STRUCT.size == PVVEP02_HEADER_BYTES
 assert struct.calcsize("<8sIIQQQQQQI") == 68
 assert struct.calcsize("<8sIIQQQQQQII") == 72
@@ -136,7 +138,8 @@ assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f") == 252
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f") == 280
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f2f") == 288
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f2ffIfIf") == 308
-_ZERO_RESERVED_204 = b"\x00" * PVVEP02_HEADER_RESERVED_BYTES
+assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f2ffIfIff") == 312
+_ZERO_RESERVED_200 = b"\x00" * PVVEP02_HEADER_RESERVED_BYTES
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _VEC_ERF = np.frompyfunc(math.erf, 1, 1)
 _NEG_POOL_FILL = np.float32(-1.0e9)
@@ -991,6 +994,8 @@ class Pvvep02Header:
     evo_gemme_skip_max_scale: float = 0.0
     evo_j_low_rank: int = 0
     fusion_cons_lambda: float = 0.0
+    # EvoTowerV3.1 extension block [308..312) (f32 in [0.0, 1.0], 0.0 = pure EvoTower)
+    fusion_gemme_alpha: float = 0.0
 
     @property
     def has_struct3d(self) -> bool:
@@ -1140,6 +1145,10 @@ class Pvvep02Header:
                 raise ValueError(
                     f"PVVEP02 fusion_cons_lambda must be 0.0 when fusion_mode != 3, got {self.fusion_cons_lambda!r}"
                 )
+        if not math.isfinite(self.fusion_gemme_alpha) or self.fusion_gemme_alpha < 0.0 or self.fusion_gemme_alpha > 1.0:
+            raise ValueError(f"PVVEP02 invalid fusion_gemme_alpha {self.fusion_gemme_alpha!r} (expected [0.0, 1.0])")
+        if self.fusion_gemme_alpha > 0.0 and not self.has_evo:
+            raise ValueError("PVVEP02 fusion_gemme_alpha > 0.0 requires FLAG_HAS_EVO (num_members_evo > 0)")
         if self.ensemble_combine_mode != PVVEP02_ENSEMBLE_MEAN_POTTS:
             raise ValueError(f"PVVEP02 unsupported ensemble_combine_mode {self.ensemble_combine_mode}")
         if self.weight_dtype != PVVEP02_WEIGHT_DTYPE_FP32_BLIS:
@@ -1382,7 +1391,9 @@ class Pvvep02Header:
             _nz(self.evo_gemme_skip_max_scale),
             self.evo_j_low_rank,
             _nz(self.fusion_cons_lambda),
-            _ZERO_RESERVED_204,
+            # EvoTowerV3.1 extension block (f32)
+            _nz(self.fusion_gemme_alpha),
+            _ZERO_RESERVED_200,
         )
         # header_crc32c sits at [68..72) and spans [0..68) || [72..512)
         hdr_crc = crc32c(raw_zero[72:PVVEP02_HEADER_BYTES], init=crc32c(raw_zero[0:68]))
@@ -1402,9 +1413,9 @@ class Pvvep02Header:
             raise ValueError(
                 f"PVVEP02 header CRC-32C mismatch (stored {stored_hdr_crc:#010x}, actual {actual_hdr_crc:#010x})"
             )
-        reserved = bytes(f[63])
-        if reserved != _ZERO_RESERVED_204:
-            raise ValueError("PVVEP02 header reserved[204] bytes must all be zero")
+        reserved = bytes(f[64])
+        if reserved != _ZERO_RESERVED_200:
+            raise ValueError("PVVEP02 header reserved[200] bytes must all be zero")
         flags_raw = int(f[2])
         fusion_mode_raw = int(f[49])
         # Strict bit-level zero check (`0u32`, rejecting `-0.0`) on unset f32 extension fields
@@ -1414,6 +1425,8 @@ class Pvvep02Header:
             raise ValueError("PVVEP02 evo_gemme_skip_max_scale bits must be 0u32 when EVO_USE_GEMME_WTFREE is unset")
         if fusion_mode_raw != PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS and struct.unpack_from("<I", buf, 304)[0] != 0:
             raise ValueError("PVVEP02 fusion_cons_lambda bits must be 0u32 when fusion_mode != 3")
+        if struct.unpack_from("<I", buf, 308)[0] == 0x8000_0000:
+            raise ValueError("PVVEP02 fusion_gemme_alpha bits must not be -0.0")
         return cls(
             version=int(f[1]),
             flags=flags_raw,
@@ -1477,6 +1490,7 @@ class Pvvep02Header:
             evo_gemme_skip_max_scale=float(f[60]),
             evo_j_low_rank=int(f[61]),
             fusion_cons_lambda=float(f[62]),
+            fusion_gemme_alpha=float(f[63]),
         )
 
     def to_metadata_dict(self) -> dict[str, Any]:
@@ -1565,6 +1579,7 @@ class Pvvep02Header:
                 "rms_eps": self.rms_eps,
                 "rms_min_scale": self.rms_min_scale,
                 "fusion_cons_lambda": self.fusion_cons_lambda,
+                "fusion_gemme_alpha": self.fusion_gemme_alpha,
             },
         }
 
@@ -1985,6 +2000,213 @@ def numpy_tower_rms_scale(
     else:
         mean_sq = float(np.mean(z_c * z_c, dtype=np.float32))
     return float(max(math.sqrt(mean_sq + float(eps)), float(min_scale)))
+
+
+def numpy_matrix_rms_scale(
+    mat: np.ndarray,  # [L, 20]
+    *,
+    eps: float = PVVEP02_DEFAULT_RMS_EPS,
+    min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE,
+    site_weights: np.ndarray | None = None,
+) -> float:
+    """Pure-NumPy WT-free centered RMS scale over an `[L, 20]` matrix matching Rust `compute_pvvep02_matrix_rms_scale`."""
+    arr = np.asarray(mat, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] != NUM_AA_CHANNELS:
+        return float(min_scale)
+    z_c = arr - arr.mean(axis=-1, keepdims=True)
+    if site_weights is not None:
+        sq_site = np.mean(z_c * z_c, axis=-1, dtype=np.float32)
+        sw = np.nan_to_num(np.asarray(site_weights, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        sw = np.maximum(sw, np.float32(0.0))
+        sw_sum = float(np.sum(sw, dtype=np.float32))
+        if sw_sum > 0.0:
+            mean_sq = float(np.sum(sq_site * sw, dtype=np.float32)) / sw_sum
+        else:
+            mean_sq = float(np.mean(sq_site, dtype=np.float32))
+    else:
+        mean_sq = float(np.mean(z_c * z_c, dtype=np.float32))
+    return float(max(math.sqrt(mean_sq + float(eps)), float(min_scale)))
+
+
+def numpy_blend_evo_with_prod_gemme(
+    de_evo: np.ndarray,  # [L, 20]
+    sigma_evo: float,
+    prod_gemme_delta_e: np.ndarray | None,  # [L, 20] or [L*20]
+    wt_aa: np.ndarray,  # [L] uint8
+    *,
+    fusion_gemme_alpha: float = 0.0,
+    eps: float = PVVEP02_DEFAULT_RMS_EPS,
+    min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE,
+    site_weights: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float | None, float]:
+    """Pure-NumPy `v3.1` hybrid Prod Rust GEMME + EvoTower blend matching Rust `build_pvvep02_gemme_blend`.
+
+    Returns `(de_evo_eff [L, 20], sigma_evo_eff, sigma_gemme_or_none, alpha_eff)`.
+    Falls back cleanly to `(de_evo, sigma_evo, None, 0.0)` when `fusion_gemme_alpha <= 0.0`
+    or `prod_gemme_delta_e` is `None` / shape-mismatched / all-zero.
+    """
+    de_e = np.asarray(de_evo, dtype=np.float32)
+    alpha = float(fusion_gemme_alpha)
+    if (
+        not math.isfinite(alpha)
+        or alpha <= 0.0
+        or alpha > 1.0
+        or prod_gemme_delta_e is None
+        or de_e.ndim != 2
+        or de_e.shape[1] != NUM_AA_CHANNELS
+    ):
+        return de_e, float(sigma_evo), None, 0.0
+
+    seq_len = int(de_e.shape[0])
+    g_raw = np.asarray(prod_gemme_delta_e, dtype=np.float32)
+    if g_raw.size != seq_len * NUM_AA_CHANNELS:
+        return de_e, float(sigma_evo), None, 0.0
+    g = g_raw.reshape(seq_len, NUM_AA_CHANNELS).copy()
+    g[~np.isfinite(g)] = 0.0
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    valid_wt = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+    g[~valid_wt, :] = 0.0
+    valid_rows = np.nonzero(valid_wt)[0]
+    g[valid_rows, wt[valid_rows]] = 0.0
+    if not bool(np.any(g != 0.0)):
+        return de_e, float(sigma_evo), None, 0.0
+
+    sigma_gemme = numpy_matrix_rms_scale(g, eps=eps, min_scale=min_scale, site_weights=site_weights)
+    inv_sig_e = np.float32(1.0 / max(float(sigma_evo), float(min_scale)))
+    inv_sig_g = np.float32(1.0 / max(float(sigma_gemme), float(min_scale)))
+    de_blend = (
+        np.float32(1.0 - alpha) * (de_e * inv_sig_e) + np.float32(alpha) * (g * inv_sig_g)
+    ).astype(np.float32)
+    de_blend[~valid_wt, :] = 0.0
+    de_blend[valid_rows, wt[valid_rows]] = 0.0
+    sigma_evo_eff = numpy_matrix_rms_scale(de_blend, eps=eps, min_scale=min_scale, site_weights=site_weights)
+    return de_blend, float(sigma_evo_eff), float(sigma_gemme), float(alpha)
+
+
+def numpy_fuse_pvvep02_single_mutant(
+    *,
+    de_3d: np.ndarray | None,
+    sigma_3d: float | None,
+    de_evo: np.ndarray | None,
+    sigma_evo: float | None,
+    alpha_3d: np.ndarray,
+    beta_evo: np.ndarray,
+    wt_aa: np.ndarray,
+    prod_gemme_delta_e: np.ndarray | None = None,
+    fusion_gemme_alpha: float = 0.0,
+    rms_eps: float = PVVEP02_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE,
+    evo_site_weights: np.ndarray | None = None,
+) -> tuple[np.ndarray, float | None, float | None, float]:
+    """Pure-NumPy single-mutant fusion reference matching Rust `score_pvvep02_single_mutant` (`3D+MSA` & `msa_only`)."""
+    seq_len = int(len(wt_aa))
+    out = np.zeros((seq_len, NUM_AA_CHANNELS), dtype=np.float32)
+    a3 = np.asarray(alpha_3d, dtype=np.float32)
+    be = np.asarray(beta_evo, dtype=np.float32)
+    if de_3d is not None and sigma_3d is not None:
+        inv_s3 = np.float32(1.0 / max(float(sigma_3d), float(rms_min_scale)))
+        out = out + a3[:, None] * (np.asarray(de_3d, dtype=np.float32) * inv_s3)
+
+    sigma_gemme: float | None = None
+    sigma_evo_eff: float | None = None
+    alpha_eff = 0.0
+    if de_evo is not None and sigma_evo is not None:
+        de_eff, sig_eff, sigma_gemme, alpha_eff = numpy_blend_evo_with_prod_gemme(
+            de_evo,
+            float(sigma_evo),
+            prod_gemme_delta_e,
+            wt_aa,
+            fusion_gemme_alpha=fusion_gemme_alpha,
+            eps=rms_eps,
+            min_scale=rms_min_scale,
+            site_weights=evo_site_weights,
+        )
+        sigma_evo_eff = sig_eff
+        inv_se = np.float32(1.0 / max(float(sig_eff), float(rms_min_scale)))
+        out = out + be[:, None] * (de_eff * inv_se)
+    return out.astype(np.float32), sigma_gemme, sigma_evo_eff, alpha_eff
+
+
+def _numpy_tower_multi_epistasis(
+    J_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    sigma: float,
+    rms_min_scale: float,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    dedup: list[tuple[int, int]],
+) -> float:
+    inv_sig = 1.0 / float(max(float(sigma), float(rms_min_scale)))
+    mut_map = {pos: aa for pos, aa in dedup}
+    epi = 0.0
+    for pos_i, m_i in dedup:
+        w_i = int(wt_aa[pos_i])
+        if w_i < 0 or w_i >= NUM_AA_CHANNELS:
+            continue
+        ai = float(site_weights[pos_i])
+        for slot in range(nbr_idx.shape[1]):
+            if not bool(edge_mask[pos_i, slot]):
+                continue
+            pos_j = int(nbr_idx[pos_i, slot])
+            if pos_j not in mut_map:
+                continue
+            w_j = int(wt_aa[pos_j])
+            if w_j < 0 or w_j >= NUM_AA_CHANNELS:
+                continue
+            m_j = mut_map[pos_j]
+            w_ij = 0.5 * (ai + float(site_weights[pos_j]))
+            if w_ij == 0.0:
+                continue
+            d_ep = (
+                float(J_ij[pos_i, slot, m_i, m_j])
+                - float(J_ij[pos_i, slot, m_i, w_j])
+                - float(J_ij[pos_i, slot, w_i, m_j])
+                + float(J_ij[pos_i, slot, w_i, w_j])
+            )
+            epi += w_ij * (d_ep * inv_sig)
+    return 0.5 * epi
+
+
+def numpy_fuse_pvvep02_multi_mutant(
+    *,
+    single_delta_e: np.ndarray,
+    wt_aa: np.ndarray,
+    mutations: list[tuple[int, int]],
+    alpha_3d: np.ndarray,
+    beta_evo: np.ndarray,
+    s3d_potts: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None,  # (J_ij, nbr_idx, edge_mask, sigma_3d)
+    evo_potts: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None,  # (J_ij, nbr_idx, edge_mask, sigma_evo)
+    alpha_eff: float = 0.0,
+    sigma_evo_eff: float | None = None,
+    rms_min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE,
+) -> float:
+    """Pure-NumPy multi-mutant fusion reference matching Rust `score_pvvep02_multi_mutant`."""
+    if not mutations:
+        return 0.0
+    seq_len = int(len(wt_aa))
+    dedup_map: dict[int, int] = {}
+    for pos, aa in mutations:
+        p, a = int(pos), int(aa)
+        if 0 <= p < seq_len and 0 <= a < NUM_AA_CHANNELS:
+            dedup_map[p] = a
+    dedup = list(dedup_map.items())
+    if not dedup:
+        return 0.0
+    total = sum(float(single_delta_e[p, a]) for p, a in dedup)
+    if len(dedup) == 1:
+        return total
+    if s3d_potts is not None:
+        j3, nbr3, em3, sig3 = s3d_potts
+        total += _numpy_tower_multi_epistasis(j3, nbr3, em3, sig3, rms_min_scale, alpha_3d, wt_aa, dedup)
+    if evo_potts is not None:
+        je, nbre, eme, sige = evo_potts
+        epi_e = _numpy_tower_multi_epistasis(je, nbre, eme, sige, rms_min_scale, beta_evo, wt_aa, dedup)
+        if alpha_eff > 0.0 and sigma_evo_eff is not None:
+            total += ((1.0 - float(alpha_eff)) / max(float(sigma_evo_eff), float(rms_min_scale))) * epi_e
+        else:
+            total += epi_e
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -3687,11 +3909,12 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
                 m = EvoTowerV2(cfg_e)
                 missing, unexpected = m.load_state_dict(
                     {k: torch.from_numpy(v.copy()) for k, v in sd.items()},
-                    strict=True,
+                    strict=False,
                 )
-                if missing or unexpected:
+                non_aux_missing = [k for k in missing if not k.startswith("aux_")]
+                if non_aux_missing or unexpected:
                     raise ValueError(
-                        f"PVVEP02 Evo parity state_dict mismatch: missing={missing}, unexpected={unexpected}"
+                        f"PVVEP02 Evo parity state_dict mismatch: missing={non_aux_missing}, unexpected={unexpected}"
                     )
                 m.eval()
                 torch_evo_models.append(m)
@@ -3760,6 +3983,41 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
                     dm_np = numpy_multi_mutant_delta_e(h_np, j_np, sample.nbr_idx, sample.edge_mask, sample.aa_u8, muts)
                     max_dde_m = max(max_dde_m, abs(dm_pt - dm_np))
 
+                if hdr.fusion_gemme_alpha > 0.0:
+                    g_rng = np.random.default_rng(3100 + int(sample.seq_len))
+                    synth_g = g_rng.normal(-1.2, 0.9, size=(sample.seq_len, NUM_AA_CHANNELS)).astype(np.float32)
+                    de_b_pt, sig_eff_pt, sig_g_pt, a_eff_pt = numpy_blend_evo_with_prod_gemme(
+                        de_pt, sig_pt, synth_g, sample.aa_u8,
+                        fusion_gemme_alpha=hdr.fusion_gemme_alpha,
+                        eps=hdr.rms_eps, min_scale=hdr.rms_min_scale, site_weights=evo_sw_np,
+                    )
+                    de_b_np, sig_eff_np, sig_g_np, a_eff_np = numpy_blend_evo_with_prod_gemme(
+                        de_np, sig_np, synth_g, sample.aa_u8,
+                        fusion_gemme_alpha=hdr.fusion_gemme_alpha,
+                        eps=hdr.rms_eps, min_scale=hdr.rms_min_scale, site_weights=evo_sw_np,
+                    )
+                    assert sig_g_pt is not None and sig_g_np is not None
+                    max_dsig = max(max_dsig, abs(sig_g_pt - sig_g_np), abs(sig_eff_pt - sig_eff_np))
+                    z_pt = de_b_pt / np.float32(max(sig_eff_pt, hdr.rms_min_scale))
+                    z_np = de_b_np / np.float32(max(sig_eff_np, hdr.rms_min_scale))
+                    max_dde_s = max(max_dde_s, float(np.max(np.abs(z_pt - z_np))))
+                    if len(valid_pos) >= 2:
+                        ones_w = np.ones(sample.seq_len, dtype=np.float32)
+                        zeros_w = np.zeros(sample.seq_len, dtype=np.float32)
+                        bm_pt = numpy_fuse_pvvep02_multi_mutant(
+                            single_delta_e=z_pt, wt_aa=sample.aa_u8, mutations=muts,
+                            alpha_3d=zeros_w, beta_evo=ones_w,
+                            evo_potts=(j_pt_f.numpy(), sample.nbr_idx, sample.edge_mask, sig_pt),
+                            alpha_eff=a_eff_pt, sigma_evo_eff=sig_eff_pt, rms_min_scale=hdr.rms_min_scale,
+                        )
+                        bm_np = numpy_fuse_pvvep02_multi_mutant(
+                            single_delta_e=z_np, wt_aa=sample.aa_u8, mutations=muts,
+                            alpha_3d=zeros_w, beta_evo=ones_w,
+                            evo_potts=(j_np, sample.nbr_idx, sample.edge_mask, sig_np),
+                            alpha_eff=a_eff_np, sigma_evo_eff=sig_eff_np, rms_min_scale=hdr.rms_min_scale,
+                        )
+                        max_dde_m = max(max_dde_m, abs(bm_pt - bm_np))
+
             evo_max = max(max_dh, max_dj, max_dind, max_dins, max_dde_s, max_dde_m, max_dsig)
             overall_max = max(overall_max, evo_max)
             report["evo"] = {
@@ -3795,6 +4053,7 @@ def export_pvvep02_binary(
     rms_eps: float = PVVEP02_DEFAULT_RMS_EPS,
     rms_min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE,
     fusion_cons_lambda: float | None = None,
+    fusion_gemme_alpha: float = PVVEP02_DEFAULT_FUSION_GEMME_ALPHA,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
     verify_evo_samples: list[Any] | None = None,
@@ -3827,6 +4086,12 @@ def export_pvvep02_binary(
                 f"got {fusion_cons_lambda!r}"
             )
         resolved_cons_lambda = 0.0
+
+    resolved_gemme_alpha = float(fusion_gemme_alpha)
+    if not math.isfinite(resolved_gemme_alpha) or resolved_gemme_alpha < 0.0 or resolved_gemme_alpha > 1.0:
+        raise ValueError(f"fusion_gemme_alpha must be finite in [0.0, 1.0], got {fusion_gemme_alpha!r}")
+    if resolved_gemme_alpha > 0.0 and not evo_paths:
+        raise ValueError("fusion_gemme_alpha > 0.0 requires at least one --evo-checkpoints path")
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -4130,6 +4395,7 @@ def export_pvvep02_binary(
         evo_gemme_skip_max_scale=float(evo_gemme_max),
         evo_j_low_rank=int(evo_j_low_rank),
         fusion_cons_lambda=float(resolved_cons_lambda),
+        fusion_gemme_alpha=float(resolved_gemme_alpha),
     )
     packed_hdr = header.pack()
 
@@ -4217,6 +4483,12 @@ def _cli() -> None:
         type=float,
         default=None,
         help=f"PVVEP02 conservation-gating lambda in [0, 1] for fusion_mode=c3d_gated_additive_cons (default: {PVVEP02_DEFAULT_FUSION_CONS_LAMBDA} when mode 3, else 0.0)",
+    )
+    parser.add_argument(
+        "--fusion-gemme-alpha",
+        type=float,
+        default=PVVEP02_DEFAULT_FUSION_GEMME_ALPHA,
+        help=f"PVVEP02 v3.1 hybrid Prod Rust GEMME + EvoTower blend weight alpha in [0, 1] (default: {PVVEP02_DEFAULT_FUSION_GEMME_ALPHA})",
     )
     parser.add_argument(
         "--fusion-weight",
@@ -4358,6 +4630,7 @@ def _cli() -> None:
             rms_eps=args.rms_eps,
             rms_min_scale=args.rms_min_scale,
             fusion_cons_lambda=args.fusion_cons_lambda,
+            fusion_gemme_alpha=args.fusion_gemme_alpha,
             use_raw_weights=args.use_raw_weights,
             verify_struct3d_samples=s3d_samples or None,
             verify_evo_samples=evo_samples or None,

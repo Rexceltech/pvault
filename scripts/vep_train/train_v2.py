@@ -1408,7 +1408,10 @@ def run_v2_smoke_step(
     optimizer = build_optimizer(model, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
     amp_enabled = (train_cfg.amp == "bf16") and (device.type == "cuda")
     lw = train_cfg.resolved_loss_weights
-    use_aux = (tower_kind is IndependentTowerKind.STRUCT_3D) and lw.any_aux_enabled()
+    use_aux = (
+        ((tower_kind is IndependentTowerKind.STRUCT_3D) or bool(getattr(model_cfg, "use_priv3d_aux", False)))
+        and lw.any_aux_enabled()
+    )
 
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -1627,7 +1630,10 @@ def train_v2_model(
         signal.signal(signal.SIGTERM, _handle_sigterm)
 
     amp_enabled = (train_cfg.amp == "bf16") and (device.type == "cuda")
-    use_aux = (tower_kind is IndependentTowerKind.STRUCT_3D) and lw.any_aux_enabled()
+    use_aux = (
+        ((tower_kind is IndependentTowerKind.STRUCT_3D) or bool(getattr(model_cfg, "use_priv3d_aux", False)))
+        and lw.any_aux_enabled()
+    )
     dev_eval_set = set(int(e) for e in train_cfg.dev_eval_epochs)
     snapshot_epoch_set = set(int(e) for e in train_cfg.save_snapshot_epochs)
     consecutive_nonfinite = 0
@@ -2087,6 +2093,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Enable Speedup C low-rank reciprocal bilinear J_ij (0=dense, 8=Arm B r=8)",
     )
+    parser.add_argument(
+        "--evo-priv3d-aux",
+        action="store_true",
+        help="Enable EvoTowerV3.1 7 training-only privileged 3D aux heads (dropped at .pvvep export -> 0 B runtime)",
+    )
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--lr-min", type=float, default=2.0e-5)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -2173,9 +2184,11 @@ def _cli() -> None:
             ctmc_k=float(args.evo_ctmc_k),
             use_fast_potts=bool(args.evo_fast_potts),
             j_low_rank=int(args.evo_j_low_rank),
+            use_priv3d_aux=bool(args.evo_priv3d_aux),
         )
 
     base_lw = V2LossWeights.for_tower(tower_kind)
+    evo_priv_aux = (tower_kind is IndependentTowerKind.EVO_MSA) and bool(args.evo_priv3d_aux) and (not args.disable_all_aux)
     lw = V2LossWeights(
         w_potts_wt=base_lw.w_potts_wt if args.w_potts_wt is None else args.w_potts_wt,
         wt_label_smoothing=(
@@ -2192,11 +2205,13 @@ def _cli() -> None:
         w_unmasked_wt_kl=base_lw.w_unmasked_wt_kl if args.w_unmasked_wt_kl is None else args.w_unmasked_wt_kl,
         tjet_loss_alpha=base_lw.tjet_loss_alpha if args.tjet_loss_alpha is None else args.tjet_loss_alpha,
         msa_supervision_policy=base_lw.msa_supervision_policy,
-        w_aux_interface=0.0 if args.disable_all_aux else base_lw.w_aux_interface,
-        w_aux_func_sites=0.0 if args.disable_all_aux else base_lw.w_aux_func_sites,
-        w_aux_dynamics=0.0 if args.disable_all_aux else base_lw.w_aux_dynamics,
-        w_aux_pvtopo=0.0 if args.disable_all_aux else base_lw.w_aux_pvtopo,
-        w_aux_phylo_rate=0.0 if args.disable_all_aux else base_lw.w_aux_phylo_rate,
+        w_aux_interface=0.0 if args.disable_all_aux else (0.10 if evo_priv_aux else base_lw.w_aux_interface),
+        w_aux_func_sites=0.0 if args.disable_all_aux else (0.15 if evo_priv_aux else base_lw.w_aux_func_sites),
+        w_aux_dynamics=0.0 if args.disable_all_aux else (0.10 if evo_priv_aux else base_lw.w_aux_dynamics),
+        w_aux_pvtopo=0.0 if args.disable_all_aux else (0.10 if evo_priv_aux else base_lw.w_aux_pvtopo),
+        w_aux_phylo_rate=0.0 if args.disable_all_aux else (0.05 if evo_priv_aux else base_lw.w_aux_phylo_rate),
+        w_aux_burial_hse=0.20 if evo_priv_aux else 0.0,
+        w_aux_dssp_ss=0.10 if evo_priv_aux else 0.0,
     )
 
     select_metric = (

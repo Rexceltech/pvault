@@ -65,6 +65,21 @@ pub struct Pvvep02TowerOutput {
     pub graph: DualGraphTensors,
 }
 
+/// Precomputed `v3.1` hybrid Prod Rust GEMME + `EvoTowerV2/V3` blend payload attached to
+/// [`Pvvep02FusedOutput`] iff `fusion_gemme_alpha > 0.0`, `evo` is `Some`, and valid non-zero
+/// `prod_gemme_delta_e` was provided.
+#[derive(Clone, Debug)]
+pub struct Pvvep02GemmeBlend {
+    /// Active hybrid blend weight `alpha in (0.0, 1.0]`.
+    pub alpha: f32,
+    /// Site-weighted WT-free centered RMS scale of `prod_gemme_delta_e`.
+    pub sigma_gemme: f32,
+    /// Site-weighted WT-free centered RMS scale of `de_evo_blend`.
+    pub sigma_evo_eff: f32,
+    /// Blended Evo + Prod GEMME single-mutant matrix `[L, 20]` (`WT->WT = 0.0`).
+    pub de_evo_blend: Vec<[f32; NUM_AA_CHANNELS]>,
+}
+
 /// Fused independent dual-tower `PVVEP02` output bundling both tower Potts/HMM models, per-tower
 /// WT-free centered conditional-logit RMS scales, and per-residue fusion weights `(alpha_3d, beta_evo)`.
 #[derive(Clone, Debug)]
@@ -82,6 +97,9 @@ pub struct Pvvep02FusedOutput {
     pub alpha_3d: Vec<f32>,
     /// Per-residue `EvoTowerV2` fusion weight `[L]`.
     pub beta_evo: Vec<f32>,
+    /// Optional `v3.1` hybrid Prod Rust GEMME + `EvoTower` blend (`None` when `fusion_gemme_alpha == 0.0`
+    /// or `prod_gemme_delta_e` is absent/all-zero).
+    pub gemme_blend: Option<Pvvep02GemmeBlend>,
 }
 
 /// Reusable flat 1D scratch workspace eliminating per-layer jagged allocations across repeated
@@ -341,6 +359,15 @@ fn validate_evo_inputs(
             return Err(PvvepError::FeatureShapeMismatch {
                 field: "evo_clade_extra.gemme_ind_wtfree_f16",
                 actual: ind.len(),
+                expected: l * NUM_AA_CHANNELS,
+            });
+        }
+        if let Some(g) = ce.prod_gemme_delta_e
+            && g.len() != l * NUM_AA_CHANNELS
+        {
+            return Err(PvvepError::FeatureShapeMismatch {
+                field: "evo_clade_extra.prod_gemme_delta_e",
+                actual: g.len(),
                 expected: l * NUM_AA_CHANNELS,
             });
         }
@@ -3616,6 +3643,139 @@ pub fn compute_pvvep02_tower_rms_scale(
     sigma.max(rms_min_scale)
 }
 
+/// Computes exact per-protein WT-free centered RMS scale over an `[L, 20]` score matrix using the
+/// same site-weighting, `rms_eps`, and `rms_min_scale` contract as [`compute_pvvep02_tower_rms_scale`].
+#[must_use]
+pub fn compute_pvvep02_matrix_rms_scale(
+    mat: &[[f32; NUM_AA_CHANNELS]],
+    rms_eps: f32,
+    rms_min_scale: f32,
+    site_weights: Option<&[f32]>,
+) -> f32 {
+    let l = mat.len();
+    if l == 0 {
+        return rms_min_scale;
+    }
+    let inv_20 = 1.0_f32 / 20.0_f32;
+    let mut u_sq_total = 0.0_f64;
+    let mut w_sq_total = 0.0_f64;
+    let mut w_sum = 0.0_f64;
+    for (i, row) in mat.iter().enumerate() {
+        let mean_a = row.iter().sum::<f32>() * inv_20;
+        let mut site_sq = 0.0_f64;
+        for &v in row {
+            let d = f64::from(v - mean_a);
+            site_sq += d * d;
+        }
+        let site_mean_sq = site_sq * (1.0_f64 / 20.0_f64);
+        u_sq_total += site_mean_sq;
+        if let Some(sw) = site_weights {
+            let raw_w = sw.get(i).copied().unwrap_or(0.0_f32);
+            let w = if raw_w.is_finite() {
+                raw_w.max(0.0_f32)
+            } else {
+                0.0_f32
+            };
+            let wf = f64::from(w);
+            w_sum += wf;
+            w_sq_total += site_mean_sq * wf;
+        }
+    }
+    let mean_sq = if site_weights.is_some() && w_sum > 0.0_f64 {
+        w_sq_total / w_sum
+    } else {
+        u_sq_total / (l as f64)
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Positive finite RMS scale intentionally returned in f32 matching export_pvvep.py"
+    )]
+    let sigma = (mean_sq + f64::from(rms_eps)).sqrt() as f32;
+    sigma.max(rms_min_scale)
+}
+
+fn build_pvvep02_gemme_blend(
+    evo: &Pvvep02TowerOutput,
+    sigma_evo: f32,
+    wt_aa_u8: &[u8],
+    prod_gemme_delta_e: &[f32],
+    evo_site_weights: Option<&[f32]>,
+    fusion_cfg: Pvvep02FusionConfig,
+) -> Option<Pvvep02GemmeBlend> {
+    let alpha = fusion_cfg.fusion_gemme_alpha;
+    let seq_len = evo.seq_len;
+    if !alpha.is_finite()
+        || alpha <= 0.0_f32
+        || alpha > 1.0_f32
+        || seq_len == 0
+        || prod_gemme_delta_e.len() != seq_len * NUM_AA_CHANNELS
+    {
+        return None;
+    }
+
+    let mut g_clean = vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len];
+    let mut has_nonzero = false;
+    for (i, g_row) in g_clean.iter_mut().enumerate().take(seq_len) {
+        let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
+        if usize::from(wt_i) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        let base = i * NUM_AA_CHANNELS;
+        for (a, dst) in g_row.iter_mut().enumerate().take(NUM_AA_CHANNELS) {
+            if a == usize::from(wt_i) {
+                continue;
+            }
+            let v = prod_gemme_delta_e[base + a];
+            if v.is_finite() && v != 0.0_f32 {
+                *dst = v;
+                has_nonzero = true;
+            }
+        }
+    }
+    if !has_nonzero {
+        return None;
+    }
+
+    let sigma_gemme = compute_pvvep02_matrix_rms_scale(
+        &g_clean,
+        fusion_cfg.rms_eps,
+        fusion_cfg.rms_min_scale,
+        evo_site_weights,
+    );
+    let de_evo = score_pvvep02_tower_single_delta_e(evo, wt_aa_u8);
+    let inv_sigma_evo = sigma_evo.max(fusion_cfg.rms_min_scale).recip();
+    let inv_sigma_gemme = sigma_gemme.max(fusion_cfg.rms_min_scale).recip();
+    let one_minus_alpha = 1.0_f32 - alpha;
+
+    let mut de_evo_blend = vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len];
+    for i in 0..seq_len {
+        let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
+        if usize::from(wt_i) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        for a in 0..NUM_AA_CHANNELS {
+            if a == usize::from(wt_i) {
+                continue;
+            }
+            de_evo_blend[i][a] = one_minus_alpha * (de_evo[i][a] * inv_sigma_evo)
+                + alpha * (g_clean[i][a] * inv_sigma_gemme);
+        }
+    }
+
+    let sigma_evo_eff = compute_pvvep02_matrix_rms_scale(
+        &de_evo_blend,
+        fusion_cfg.rms_eps,
+        fusion_cfg.rms_min_scale,
+        evo_site_weights,
+    );
+    Some(Pvvep02GemmeBlend {
+        alpha,
+        sigma_gemme,
+        sigma_evo_eff,
+        de_evo_blend,
+    })
+}
+
 /// Parameter-free depth gate `g_p = neff / (neff + k)` with exact `g(0) == 0.0`,
 /// matching `model_v2.py::compute_v2_neff_gate`.
 #[inline]
@@ -4040,14 +4200,15 @@ fn compute_dual_tower_fusion_weights(
     )
 }
 
-/// Fuses optional `Struct3dTowerV2` and `EvoTowerV2` outputs with exact WT-free centered
-/// conditional-logit RMS scaling and `per_residue_convex`, `c3d_gated_additive`, or `global` late fusion.
-pub fn fuse_pvvep02_towers(
+/// Fuses optional `Struct3dTowerV2` and `EvoTowerV2/V3` outputs with exact WT-free centered
+/// conditional-logit RMS scaling, late fusion, and optional `v3.1` Prod Rust GEMME hybrid blending.
+pub fn fuse_pvvep02_towers_with_gemme(
     struct3d: Option<Pvvep02TowerOutput>,
     evo: Option<Pvvep02TowerOutput>,
     wt_aa_u8: &[u8],
     input: &PvvepProteinInput<'_>,
     fusion_cfg: Pvvep02FusionConfig,
+    prod_gemme_delta_e: Option<&[f32]>,
 ) -> Result<Pvvep02FusedOutput, PvvepError> {
     let seq_len = match (&struct3d, &evo) {
         (Some(s), Some(e)) => {
@@ -4108,6 +4269,19 @@ pub fn fuse_pvvep02_towers(
             evo_site_weights.as_deref(),
         )
     });
+    let gemme_blend = match (&evo, sigma_evo, prod_gemme_delta_e) {
+        (Some(e), Some(sig_e), Some(g)) if fusion_cfg.fusion_gemme_alpha > 0.0_f32 => {
+            build_pvvep02_gemme_blend(
+                e,
+                sig_e,
+                wt_aa_u8,
+                g,
+                evo_site_weights.as_deref(),
+                fusion_cfg,
+            )
+        }
+        _ => None,
+    };
 
     let (alpha_3d, beta_evo) = match (&struct3d, &evo) {
         (Some(_), None) => (vec![1.0_f32; seq_len], vec![0.0_f32; seq_len]),
@@ -4126,7 +4300,20 @@ pub fn fuse_pvvep02_towers(
         sigma_evo,
         alpha_3d,
         beta_evo,
+        gemme_blend,
     })
+}
+
+/// Fuses optional `Struct3dTowerV2` and `EvoTowerV2` outputs with exact WT-free centered
+/// conditional-logit RMS scaling and `per_residue_convex`, `c3d_gated_additive`, or `global` late fusion.
+pub fn fuse_pvvep02_towers(
+    struct3d: Option<Pvvep02TowerOutput>,
+    evo: Option<Pvvep02TowerOutput>,
+    wt_aa_u8: &[u8],
+    input: &PvvepProteinInput<'_>,
+    fusion_cfg: Pvvep02FusionConfig,
+) -> Result<Pvvep02FusedOutput, PvvepError> {
+    fuse_pvvep02_towers_with_gemme(struct3d, evo, wt_aa_u8, input, fusion_cfg, None)
 }
 
 /// High-level one-call `PVVEP02` independent dual-tower inference & late fusion.
@@ -4173,7 +4360,14 @@ pub fn infer_pvvep02(
         None
     };
 
-    fuse_pvvep02_towers(s3d_out, evo_out, wt_aa_u8, input, cfg.fusion)
+    fuse_pvvep02_towers_with_gemme(
+        s3d_out,
+        evo_out,
+        wt_aa_u8,
+        input,
+        cfg.fusion,
+        evo_extra.and_then(|e| e.prod_gemme_delta_e),
+    )
 }
 
 /// Exact $O(L \cdot K)$ single-tower single-mutant Potts `ΔE[i, a] = z[i, a] - z[i, wt_i]`.
@@ -4222,7 +4416,18 @@ pub fn score_pvvep02_single_mutant(
         }
     }
 
-    if let (Some(evo), Some(sig)) = (&fused.evo, fused.sigma_evo) {
+    if let Some(blend) = &fused.gemme_blend {
+        let inv_s = blend.sigma_evo_eff.max(fused.rms_min_scale).recip();
+        for i in 0..l {
+            let b_w = fused.beta_evo[i];
+            if b_w == 0.0_f32 {
+                continue;
+            }
+            for a in 0..NUM_AA_CHANNELS {
+                out[i][a] = b_w.mul_add(blend.de_evo_blend[i][a] * inv_s, out[i][a]);
+            }
+        }
+    } else if let (Some(evo), Some(sig)) = (&fused.evo, fused.sigma_evo) {
         let inv_s = sig.max(fused.rms_min_scale).recip();
         let de = score_pvvep02_tower_single_delta_e(evo, wt_aa_u8);
         for i in 0..l {
@@ -4338,7 +4543,7 @@ pub fn score_pvvep02_multi_mutant(
         );
     }
     if let (Some(evo), Some(sig)) = (&fused.evo, fused.sigma_evo) {
-        total += tower_multi_mutant_epistasis_f64(
+        let epi = tower_multi_mutant_epistasis_f64(
             evo,
             sig,
             fused.rms_min_scale,
@@ -4346,6 +4551,13 @@ pub fn score_pvvep02_multi_mutant(
             wt_aa_u8,
             &dedup,
         );
+        if let Some(blend) = &fused.gemme_blend {
+            let scale = (1.0_f64 - f64::from(blend.alpha))
+                / f64::from(blend.sigma_evo_eff.max(fused.rms_min_scale));
+            total += scale * epi;
+        } else {
+            total += epi;
+        }
     }
     total
 }

@@ -347,6 +347,8 @@ pub struct OwnedPvvepPhyloMsa {
     pub gemme_epi_wtfree_f16: Vec<u16>,
     /// `PVVSHD03` / `PVVEP02` v3.0 strictly WT-free homolog-only GEMME independent potential `[L * 20]` (`f16` bits).
     pub gemme_ind_wtfree_f16: Vec<u16>,
+    /// `PVVEP02` v3.1 Prod Rust GEMME combined `ΔE` `[L * 20]` (row-major `L × 20`, WT->WT = 0.0, higher = fitter).
+    pub prod_gemme_delta_e: Vec<f32>,
 }
 
 impl OwnedPvvepPhyloMsa {
@@ -391,6 +393,12 @@ impl OwnedPvvepPhyloMsa {
                 .then_some(self.gemme_epi_wtfree_f16.as_slice()),
             gemme_ind_wtfree_f16: (self.gemme_ind_wtfree_f16.len() == expected)
                 .then_some(self.gemme_ind_wtfree_f16.as_slice()),
+            prod_gemme_delta_e: (self.prod_gemme_delta_e.len() == expected
+                && self
+                    .prod_gemme_delta_e
+                    .iter()
+                    .any(|&v| v.is_finite() && v != 0.0_f32))
+            .then_some(self.prod_gemme_delta_e.as_slice()),
         }
     }
 }
@@ -2958,9 +2966,17 @@ fn summarize_full_tier_shells(
     (sink.shell_log1p_neff, sink.shell_profiles_u8)
 }
 
+struct FullTierScalarsAndGemme {
+    scalars: Vec<f32>,
+    has_msa_col: Vec<bool>,
+    gemme_epi_wtfree_f16: Vec<u16>,
+    gemme_ind_wtfree_f16: Vec<u16>,
+    prod_gemme_delta_e: Vec<f32>,
+}
+
 fn summarize_full_tier_scalars_and_gemme(
     input: &TierPhyloSummaryInput<'_>,
-) -> (Vec<f32>, Vec<bool>, Vec<u16>, Vec<u16>) {
+) -> FullTierScalarsAndGemme {
     let l_cols = input.anchor.len();
     let mut scalars = vec![0.0_f32; l_cols * NUM_TIER_SCALAR_CHANNELS];
     let mut has_msa_col = vec![false; l_cols];
@@ -2979,20 +2995,32 @@ fn summarize_full_tier_scalars_and_gemme(
         &mut gemme_epi_wtfree_f16,
         &mut gemme_ind_wtfree_f16,
     );
-    (
+    let mut prod_gemme_delta_e = vec![0.0_f32; l_cols * NUM_AA_CHANNELS];
+    if let Some(ref g) = gemme
+        && g.dms_delta_e_combined.len() == l_cols
+    {
+        for (c, row) in g.dms_delta_e_combined.iter().enumerate() {
+            let dst = &mut prod_gemme_delta_e[c * NUM_AA_CHANNELS..(c + 1) * NUM_AA_CHANNELS];
+            for (d, &v) in dst.iter_mut().zip(row.iter()) {
+                *d = if v.is_finite() { v } else { 0.0_f32 };
+            }
+        }
+    }
+    FullTierScalarsAndGemme {
         scalars,
         has_msa_col,
         gemme_epi_wtfree_f16,
         gemme_ind_wtfree_f16,
-    )
+        prod_gemme_delta_e,
+    }
 }
 
 #[cfg(test)]
 fn summarize_full_tier_scalars_and_col_mask(
     input: &TierPhyloSummaryInput<'_>,
 ) -> (Vec<f32>, Vec<bool>) {
-    let (scalars, has_msa_col, _, _) = summarize_full_tier_scalars_and_gemme(input);
-    (scalars, has_msa_col)
+    let res = summarize_full_tier_scalars_and_gemme(input);
+    (res.scalars, res.has_msa_col)
 }
 
 #[derive(Copy, Clone)]
@@ -3090,8 +3118,13 @@ fn summarize_full_tier_phylo_msa_inner(
     };
     let (shell_log1p_neff, shell_profiles_u8) =
         summarize_full_tier_shells(&tier_input, input.anchor_policy);
-    let (tier_scalars, has_msa_col, gemme_epi_wtfree_f16, gemme_ind_wtfree_f16) =
-        summarize_full_tier_scalars_and_gemme(&tier_input);
+    let FullTierScalarsAndGemme {
+        scalars: tier_scalars,
+        has_msa_col,
+        gemme_epi_wtfree_f16,
+        gemme_ind_wtfree_f16,
+        prod_gemme_delta_e,
+    } = summarize_full_tier_scalars_and_gemme(&tier_input);
     let mut evo_clade_jump_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
     let mut evo_clade_depth_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
     append_tier_clade_jump_and_depth(&tier_input, &mut evo_clade_jump_u8, &mut evo_clade_depth_u8);
@@ -3125,6 +3158,7 @@ fn summarize_full_tier_phylo_msa_inner(
             evo_clade_depth_u8,
             gemme_epi_wtfree_f16,
             gemme_ind_wtfree_f16,
+            prod_gemme_delta_e,
         },
         analytical,
     ))
@@ -3210,6 +3244,11 @@ fn embed_partial_span_phylo_msa(
         gemme_ind_wtfree_f16[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
             .copy_from_slice(&sub.gemme_ind_wtfree_f16[..copy_len * NUM_AA_CHANNELS]);
     }
+    let mut prod_gemme_delta_e = vec![0.0_f32; full_len * NUM_AA_CHANNELS];
+    if sub.prod_gemme_delta_e.len() >= copy_len * NUM_AA_CHANNELS {
+        prod_gemme_delta_e[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
+            .copy_from_slice(&sub.prod_gemme_delta_e[..copy_len * NUM_AA_CHANNELS]);
+    }
 
     let mut apc_row_offsets = vec![0u32; full_len + 1];
     let mut apc_edge_dst = Vec::with_capacity(sub.apc_edge_dst.len());
@@ -3249,6 +3288,7 @@ fn embed_partial_span_phylo_msa(
         evo_clade_depth_u8,
         gemme_epi_wtfree_f16,
         gemme_ind_wtfree_f16,
+        prod_gemme_delta_e,
     }
 }
 
@@ -4597,6 +4637,22 @@ mod tests {
         );
     }
 
+    fn assert_embedded_track_eq_and_zero_outside<T: Copy + PartialEq + core::fmt::Debug>(
+        embedded: &[T],
+        sub_ref: &[T],
+        span_start: usize,
+        sub_len: usize,
+        full_len: usize,
+        zero: T,
+    ) {
+        assert_eq!(embedded.len(), full_len * NUM_AA_CHANNELS);
+        let lo = span_start * NUM_AA_CHANNELS;
+        let hi = (span_start + sub_len) * NUM_AA_CHANNELS;
+        assert_eq!(&embedded[lo..hi], sub_ref);
+        assert!(embedded[..lo].iter().all(|&v| v == zero));
+        assert!(embedded[hi..].iter().all(|&v| v == zero));
+    }
+
     #[test]
     fn embed_partial_span_phylo_msa_propagates_and_zeros_gemme_wtfree() {
         let sub_len = 24usize;
@@ -4633,51 +4689,53 @@ mod tests {
         .expect("sub msa");
         assert_eq!(sub.gemme_epi_wtfree_f16.len(), sub_len * NUM_AA_CHANNELS);
         assert_eq!(sub.gemme_ind_wtfree_f16.len(), sub_len * NUM_AA_CHANNELS);
+        assert_eq!(sub.prod_gemme_delta_e.len(), sub_len * NUM_AA_CHANNELS);
         assert!(
             sub.gemme_epi_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0)
-                && sub.gemme_ind_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0),
-            "expected non-zero hoisted WT-free GEMME tracks"
+                && sub.gemme_ind_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0)
+                && sub
+                    .prod_gemme_delta_e
+                    .iter()
+                    .any(|&v| v.is_finite() && v != 0.0_f32),
+            "expected non-zero hoisted WT-free and prod GEMME tracks"
         );
+        for (c, res) in anchor.iter().enumerate() {
+            assert_eq!(
+                sub.prod_gemme_delta_e[c * NUM_AA_CHANNELS + usize::from(res.as_u8())].to_bits(),
+                0.0_f32.to_bits()
+            );
+        }
+        assert!(sub.as_v2_clade_extra().prod_gemme_delta_e.is_some());
 
         let sub_epi_ref = sub.gemme_epi_wtfree_f16.clone();
         let sub_ind_ref = sub.gemme_ind_wtfree_f16.clone();
+        let sub_prod_ref = sub.prod_gemme_delta_e.clone();
         let embedded = embed_partial_span_phylo_msa(sub, span_start, full_len);
         assert_eq!(embedded.seq_len, full_len);
-        assert_eq!(
-            embedded.gemme_epi_wtfree_f16.len(),
-            full_len * NUM_AA_CHANNELS
+        assert!(embedded.as_v2_clade_extra().prod_gemme_delta_e.is_some());
+        assert_embedded_track_eq_and_zero_outside(
+            &embedded.gemme_epi_wtfree_f16,
+            &sub_epi_ref,
+            span_start,
+            sub_len,
+            full_len,
+            0u16,
         );
-        assert_eq!(
-            embedded.gemme_ind_wtfree_f16.len(),
-            full_len * NUM_AA_CHANNELS
+        assert_embedded_track_eq_and_zero_outside(
+            &embedded.gemme_ind_wtfree_f16,
+            &sub_ind_ref,
+            span_start,
+            sub_len,
+            full_len,
+            0u16,
         );
-        // Inside span: bit-exact match.
-        assert_eq!(
-            &embedded.gemme_epi_wtfree_f16
-                [span_start * NUM_AA_CHANNELS..(span_start + sub_len) * NUM_AA_CHANNELS],
-            sub_epi_ref.as_slice()
-        );
-        assert_eq!(
-            &embedded.gemme_ind_wtfree_f16
-                [span_start * NUM_AA_CHANNELS..(span_start + sub_len) * NUM_AA_CHANNELS],
-            sub_ind_ref.as_slice()
-        );
-        // Outside span: strictly zero.
-        assert!(
-            embedded.gemme_epi_wtfree_f16[..span_start * NUM_AA_CHANNELS]
-                .iter()
-                .all(|&b| b == 0)
-                && embedded.gemme_epi_wtfree_f16[(span_start + sub_len) * NUM_AA_CHANNELS..]
-                    .iter()
-                    .all(|&b| b == 0)
-        );
-        assert!(
-            embedded.gemme_ind_wtfree_f16[..span_start * NUM_AA_CHANNELS]
-                .iter()
-                .all(|&b| b == 0)
-                && embedded.gemme_ind_wtfree_f16[(span_start + sub_len) * NUM_AA_CHANNELS..]
-                    .iter()
-                    .all(|&b| b == 0)
+        assert_embedded_track_eq_and_zero_outside(
+            &embedded.prod_gemme_delta_e,
+            &sub_prod_ref,
+            span_start,
+            sub_len,
+            full_len,
+            0.0_f32,
         );
     }
 }

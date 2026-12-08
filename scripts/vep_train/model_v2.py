@@ -173,6 +173,8 @@ V2_LOSS_TERM_KEYS: tuple[str, ...] = (
     "aux_dynamics",
     "aux_pvtopo",
     "aux_phylo_rate",
+    "aux_burial_hse",
+    "aux_dssp_ss",
 )
 
 
@@ -438,6 +440,8 @@ class EvoTowerV2Config:
     ctmc_k: float = PVVEP02_DEFAULT_EVO_CTMC_K
     use_fast_potts: bool = False
     j_low_rank: int = 0
+    # EvoTowerV3.1 training-only privileged 3D auxiliary heads (dropped at .pvvep export, 0 B binary cost)
+    use_priv3d_aux: bool = False
 
     def __post_init__(self) -> None:
         _validate_blis_dims(
@@ -508,6 +512,7 @@ class EvoTowerV2Config:
         ctmc_k: float = PVVEP02_DEFAULT_EVO_CTMC_K,
         use_fast_potts: bool = False,
         j_low_rank: int = 0,
+        use_priv3d_aux: bool = False,
     ) -> EvoTowerV2Config:
         return cls(
             hidden_dim=hidden_dim,
@@ -532,6 +537,7 @@ class EvoTowerV2Config:
             ctmc_k=ctmc_k,
             use_fast_potts=use_fast_potts,
             j_low_rank=j_low_rank,
+            use_priv3d_aux=use_priv3d_aux,
         )
 
     @property
@@ -589,6 +595,7 @@ class EvoTowerV2Config:
             "ctmc_k": self.ctmc_k,
             "use_fast_potts": self.use_fast_potts,
             "j_low_rank": self.j_low_rank,
+            "use_priv3d_aux": self.use_priv3d_aux,
         }
 
     @classmethod
@@ -622,6 +629,7 @@ class EvoTowerV2Config:
             ctmc_k=float(data.get("ctmc_k", PVVEP02_DEFAULT_EVO_CTMC_K)),
             use_fast_potts=bool(data.get("use_fast_potts", False)),
             j_low_rank=int(data.get("j_low_rank", 0)),
+            use_priv3d_aux=bool(data.get("use_priv3d_aux", False)),
         )
 
 
@@ -1705,6 +1713,24 @@ class EvoTowerV2(nn.Module):
             self.gemme_gate_fc1 = None
             self.gemme_gate_fc2 = None
 
+        if cfg.use_priv3d_aux:
+            # 7 training-only privileged 3D auxiliary heads (strictly dropped at .pvvep export -> 0 B runtime).
+            self.aux_interface: nn.Linear | None = nn.Linear(d, 1)
+            self.aux_func_sites: nn.Linear | None = nn.Linear(d, VEP_NUM_FUNC_SITE_CHANNELS)
+            self.aux_dynamics: nn.Linear | None = nn.Linear(d, 2)
+            self.aux_pvtopo: nn.Linear | None = nn.Linear(d, NUM_PVTOPO_STATES)
+            self.aux_phylo_rate: nn.Linear | None = nn.Linear(d, NUM_KINGDOM_RATE_CHANNELS)
+            self.aux_burial_hse: nn.Linear | None = nn.Linear(d, 2)
+            self.aux_dssp_ss: nn.Linear | None = nn.Linear(d, 4)
+        else:
+            self.aux_interface = None
+            self.aux_func_sites = None
+            self.aux_dynamics = None
+            self.aux_pvtopo = None
+            self.aux_phylo_rate = None
+            self.aux_burial_hse = None
+            self.aux_dssp_ss = None
+
     def _compute_pssm_skip_logits(
         self,
         node_feat: Tensor,  # [B, L, 119] or [B, L, 159]
@@ -1979,7 +2005,6 @@ class EvoTowerV2(nn.Module):
         materialize_dense_j: bool | None = None,
     ) -> TowerV2Outputs:
         """Pure-MSA forward strictly isolated from 3D coordinates, `aa_u8`, and all targets."""
-        del return_aux  # EvoTowerV2 has no 3D auxiliary heads
         res_mask = batch["res_mask"].to(torch.bool)
         nbr_idx = batch["nbr_idx"]
         edge_mask = batch["edge_mask"].to(torch.bool)
@@ -2128,12 +2153,31 @@ class EvoTowerV2(nn.Module):
             indel_hmm_logits = self.head_indel_hmm(h32) * rm_f
             ins_aa_logits = self.head_ins_aa(h32) * rm_f
 
+            aux_dict: dict[str, Tensor] = {}
+            if return_aux and self.cfg.use_priv3d_aux:
+                assert self.aux_interface is not None
+                assert self.aux_func_sites is not None
+                assert self.aux_dynamics is not None
+                assert self.aux_pvtopo is not None
+                assert self.aux_phylo_rate is not None
+                assert self.aux_burial_hse is not None
+                assert self.aux_dssp_ss is not None
+                aux_dict = {
+                    "interface_logits": self.aux_interface(h32).squeeze(-1) * res_mask.to(torch.float32),
+                    "func_site_logits": self.aux_func_sites(h32) * rm_f,
+                    "dynamics_pred": self.aux_dynamics(h32) * rm_f,
+                    "pvtopo_logits": self.aux_pvtopo(h32) * rm_f,
+                    "phylo_rate_pred": self.aux_phylo_rate(h32) * rm_f,
+                    "burial_hse_pred": self.aux_burial_hse(h32) * rm_f,
+                    "dssp_ss_logits": self.aux_dssp_ss(h32) * rm_f,
+                }
+
         return TowerV2Outputs(
             h_i=h_i,
             J_ij=j_ij,
             indel_hmm_logits=indel_hmm_logits,
             ins_aa_logits=ins_aa_logits,
-            aux={},
+            aux=aux_dict,
             h_gnn=h_gnn,
             h_skip=h_skip,
             j_ij_unshrunk=j_ij_unshrunk,
@@ -2234,6 +2278,13 @@ class EvoV2SampleRecord:
     aux_site_flags: np.ndarray  # [L] uint16
     msa_col_masked: np.ndarray  # [L] bool
     is_superres_tier: bool
+    # Optional training-only privileged 3D supervision targets (NEVER fed into EvoTower inputs!)
+    aux_cont: np.ndarray | None = None  # [L, 4] float32
+    pvtopo_target: np.ndarray | None = None  # [L, 13] float32
+    phylo_kingdom_rate: np.ndarray | None = None  # [L, 2] float32
+    burial_hse_target: np.ndarray | None = None  # [L, 2] float32
+    dssp_ss_target: np.ndarray | None = None  # [L] uint8
+    coord_mask_3d: np.ndarray | None = None  # [L] bool
 
 
 def _extract_v2_targets(
@@ -2919,6 +2970,23 @@ def build_evo_v2_sample_numpy(
     is_local_seq = (edge_mask & (np.abs(nbr_idx - row_i) <= local_radius)).astype(np.float32)
 
     tgt = _extract_v2_targets(sample, sl, crop_len, aux_flags)
+    has_3d_coords = (aux_flags & int(AuxPresenceFlags.HAS_3D_COORDS)) != 0
+    if has_3d_coords and sample.coord_mask_u8 is not None:
+        coord_mask_3d = sample.coord_mask_u8[sl] > 0
+    else:
+        coord_mask_3d = np.zeros(crop_len, dtype=np.bool_)
+    if has_3d_coords and sample.hse_up_down_f16 is not None:
+        burial_hse_target = np.clip(
+            np.nan_to_num(sample.hse_up_down_f16[sl].astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0),
+            0.0,
+            1.0,
+        )
+    else:
+        burial_hse_target = np.zeros((crop_len, 2), dtype=np.float32)
+    if has_3d_coords and sample.dssp_3di_u8 is not None:
+        dssp_ss_target = (sample.dssp_3di_u8[sl] & 0x03).astype(np.uint8)
+    else:
+        dssp_ss_target = np.zeros(crop_len, dtype=np.uint8)
     return EvoV2SampleRecord(
         accession=sample.accession,
         stratum=stratum,
@@ -2944,6 +3012,12 @@ def build_evo_v2_sample_numpy(
         aux_site_flags=tgt["aux_site_flags"],
         msa_col_masked=msa_col_masked,
         is_superres_tier=is_superres_tier,
+        aux_cont=tgt["aux_cont"],
+        pvtopo_target=tgt["pvtopo_target"],
+        phylo_kingdom_rate=tgt["phylo_kingdom_rate"],
+        burial_hse_target=burial_hse_target,
+        dssp_ss_target=dssp_ss_target,
+        coord_mask_3d=coord_mask_3d,
     )
 
 
@@ -3096,6 +3170,12 @@ def collate_evo_v2_batch(items: list[EvoV2SampleRecord]) -> dict[str, Any]:
     indel_hmm_valid = np.zeros((bsz, l_max), dtype=np.int64)
     indel_ins_aa = np.zeros((bsz, l_max, NUM_AA_CHANNELS), dtype=np.int64)
     aux_site_flags = np.zeros((bsz, l_max), dtype=np.int32)
+    aux_cont = np.zeros((bsz, l_max, NUM_AUX_CONT_CHANNELS), dtype=np.float32)
+    pvtopo_target = np.zeros((bsz, l_max, NUM_PVTOPO_STATES), dtype=np.float32)
+    phylo_krate = np.zeros((bsz, l_max, NUM_KINGDOM_RATE_CHANNELS), dtype=np.float32)
+    burial_hse_target = np.zeros((bsz, l_max, 2), dtype=np.float32)
+    dssp_ss_target = np.zeros((bsz, l_max), dtype=np.int64)
+    coord_mask_3d = np.zeros((bsz, l_max), dtype=np.bool_)
     msa_col_masked = np.zeros((bsz, l_max), dtype=np.bool_)
     is_superres_tier = np.zeros(bsz, dtype=np.bool_)
 
@@ -3126,6 +3206,18 @@ def collate_evo_v2_batch(items: list[EvoV2SampleRecord]) -> dict[str, Any]:
         indel_hmm_valid[b, :l] = it.indel_hmm_valid
         indel_ins_aa[b, :l] = it.indel_ins_aa_u8
         aux_site_flags[b, :l] = it.aux_site_flags.astype(np.int32)
+        if it.aux_cont is not None:
+            aux_cont[b, :l] = it.aux_cont
+        if it.pvtopo_target is not None:
+            pvtopo_target[b, :l] = it.pvtopo_target
+        if it.phylo_kingdom_rate is not None:
+            phylo_krate[b, :l] = it.phylo_kingdom_rate
+        if it.burial_hse_target is not None:
+            burial_hse_target[b, :l] = it.burial_hse_target
+        if it.dssp_ss_target is not None:
+            dssp_ss_target[b, :l] = it.dssp_ss_target.astype(np.int64)
+        if it.coord_mask_3d is not None:
+            coord_mask_3d[b, :l] = it.coord_mask_3d
         msa_col_masked[b, :l] = it.msa_col_masked
         is_superres_tier[b] = it.is_superres_tier
 
@@ -3161,6 +3253,12 @@ def collate_evo_v2_batch(items: list[EvoV2SampleRecord]) -> dict[str, Any]:
         "indel_hmm_valid": torch.from_numpy(indel_hmm_valid),
         "indel_ins_aa_u8": torch.from_numpy(indel_ins_aa),
         "aux_site_flags": torch.from_numpy(aux_site_flags),
+        "aux_cont": torch.from_numpy(aux_cont),
+        "pvtopo_target": torch.from_numpy(pvtopo_target),
+        "phylo_kingdom_rate": torch.from_numpy(phylo_krate),
+        "burial_hse_target": torch.from_numpy(burial_hse_target),
+        "dssp_ss_target": torch.from_numpy(dssp_ss_target),
+        "coord_mask_3d": torch.from_numpy(coord_mask_3d),
         "msa_col_masked": torch.from_numpy(msa_col_masked),
         "is_superres_tier": torch.from_numpy(is_superres_tier),
         **canon_pairs,
@@ -3198,6 +3296,8 @@ class V2LossWeights:
     w_aux_dynamics: float = 0.10
     w_aux_pvtopo: float = 0.10
     w_aux_phylo_rate: float = 0.05
+    w_aux_burial_hse: float = 0.0
+    w_aux_dssp_ss: float = 0.0
     interface_pos_weight: float = 4.0
     func_site_pos_weight: float = 8.0
 
@@ -3272,6 +3372,8 @@ class V2LossWeights:
             or self.w_aux_dynamics > 0.0
             or self.w_aux_pvtopo > 0.0
             or self.w_aux_phylo_rate > 0.0
+            or self.w_aux_burial_hse > 0.0
+            or self.w_aux_dssp_ss > 0.0
         )
 
     def to_dict(self) -> dict[str, float | str]:
@@ -3298,6 +3400,8 @@ class V2LossBreakdown:
     aux_dynamics: Tensor
     aux_pvtopo: Tensor
     aux_phylo_rate: Tensor
+    aux_burial_hse: Tensor
+    aux_dssp_ss: Tensor
 
     def as_detached_tensor(self) -> Tensor:
         return torch.stack(
@@ -3316,6 +3420,8 @@ class V2LossBreakdown:
                 self.aux_dynamics.detach(),
                 self.aux_pvtopo.detach(),
                 self.aux_phylo_rate.detach(),
+                self.aux_burial_hse.detach(),
+                self.aux_dssp_ss.detach(),
             ]
         ).to(torch.float32)
 
@@ -3626,14 +3732,16 @@ def compute_v2_tower_losses(
             unmasked_wt_kl = _zero_grad_scalar(h_i)
             weighted_unmasked_wt_kl = _zero_grad_scalar(h_i)
 
-        # 7. Five Training-Only Privileged Auxiliary Heads (Struct3dTowerV2 only)
+        # 7. Training-Only Privileged Auxiliary Heads (Struct3dTowerV2 & EvoTowerV3.1)
         aux_interface = _zero_grad_scalar(h_i)
         aux_func_sites = _zero_grad_scalar(h_i)
         aux_dynamics = _zero_grad_scalar(h_i)
         aux_pvtopo = _zero_grad_scalar(h_i)
         aux_phylo_rate = _zero_grad_scalar(h_i)
+        aux_burial_hse = _zero_grad_scalar(h_i)
+        aux_dssp_ss = _zero_grad_scalar(h_i)
 
-        if tower_kind is IndependentTowerKind.STRUCT_3D and outputs.aux:
+        if outputs.aux:
             aux = outputs.aux
             aux_cont = batch["aux_cont"].to(device=device, dtype=torch.float32)
 
@@ -3719,6 +3827,40 @@ def compute_v2_tower_losses(
                 mf = krm.to(torch.float32)
                 aux_phylo_rate = (lmap * mf).sum() / (mf.sum() * 2.0).clamp_min(1.0)
 
+            if weights.w_aux_burial_hse > 0.0 and "burial_hse_pred" in aux and "burial_hse_target" in batch:
+                hse_raw = batch["burial_hse_target"].to(device=device, dtype=torch.float32)
+                cm3d = batch["coord_mask_3d"].to(device=device, dtype=torch.bool)
+                m_hse = (
+                    res_mask
+                    & cm3d
+                    & ((aux_flags & int(AuxPresenceFlags.HAS_3D_GEOM_TRACKS)) != 0).unsqueeze(1)
+                    & torch.all(torch.isfinite(hse_raw), dim=-1)
+                )
+                hsem = m_hse.unsqueeze(-1)
+                safe_hse = torch.where(hsem, hse_raw.clamp(0.0, 1.0), torch.zeros_like(hse_raw))
+                lmap = F.smooth_l1_loss(aux["burial_hse_pred"].to(torch.float32), safe_hse, beta=0.1, reduction="none")
+                mf = hsem.to(torch.float32)
+                aux_burial_hse = (lmap * mf).sum() / (mf.sum() * 2.0).clamp_min(1.0)
+
+            if weights.w_aux_dssp_ss > 0.0 and "dssp_ss_logits" in aux and "dssp_ss_target" in batch:
+                ss_tgt = batch["dssp_ss_target"].to(device=device, dtype=torch.long)
+                cm3d = batch["coord_mask_3d"].to(device=device, dtype=torch.bool)
+                m_ss = (
+                    res_mask
+                    & cm3d
+                    & ((aux_flags & int(AuxPresenceFlags.HAS_3D_GEOM_TRACKS)) != 0).unsqueeze(1)
+                    & (ss_tgt >= 0)
+                    & (ss_tgt < 4)
+                )
+                safe_ss = torch.where(m_ss, ss_tgt, torch.zeros_like(ss_tgt))
+                ss_ce = F.cross_entropy(
+                    aux["dssp_ss_logits"].to(torch.float32).reshape(-1, 4),
+                    safe_ss.reshape(-1),
+                    reduction="none",
+                ).reshape_as(ss_tgt)
+                mf = m_ss.to(torch.float32)
+                aux_dssp_ss = (ss_ce * mf).sum() / mf.sum().clamp_min(1.0)
+
         total = (
             weighted_wt
             + weights.w_homolog_nll * potts_homolog_nll
@@ -3733,6 +3875,8 @@ def compute_v2_tower_losses(
             + weights.w_aux_dynamics * aux_dynamics
             + weights.w_aux_pvtopo * aux_pvtopo
             + weights.w_aux_phylo_rate * aux_phylo_rate
+            + weights.w_aux_burial_hse * aux_burial_hse
+            + weights.w_aux_dssp_ss * aux_dssp_ss
         )
         return V2LossBreakdown(
             total=total,
@@ -3749,6 +3893,8 @@ def compute_v2_tower_losses(
             aux_dynamics=aux_dynamics,
             aux_pvtopo=aux_pvtopo,
             aux_phylo_rate=aux_phylo_rate,
+            aux_burial_hse=aux_burial_hse,
+            aux_dssp_ss=aux_dssp_ss,
         )
 
 
