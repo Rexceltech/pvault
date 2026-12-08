@@ -1,6 +1,6 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides **19 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, and `score-dms`) for building, inspecting, searching, slicing, training, and serving `.pvault` and `.p3d` containers.
+The `pvault` binary provides **21 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, and `score-dms`) for building, inspecting, searching, slicing, training, and serving `.pvault` and `.p3d` containers.
 
 ---
 
@@ -184,15 +184,24 @@ pvault export-pdb \
 ## 7. ColabFold Monomer & Multimer Synthesis (`colabfold`) & MCP Server (`serve-mcp`)
 
 ```bash
-# Synthesize a ColabFold-compatible .tar.gz bundle (uniref.a3m, pair.a3m, pdb70.m8;
-# --mode paired requires >= 2 FASTA chains and suppresses template search;
-# --pass-mode defaults to two_pass [or fast | adaptive | three_pass])
+# Synthesize a ColabFold-compatible .tar.gz bundle (uniref.a3m, optional
+# bfd.mgnify30.metaeuk30.smag30.a3m, optional pair.a3m, pdb70.m8, up to 4
+# <pdb4_lower>.cif templates/chain, and msa.sh; output format auto-selects
+# standalone NUL-free .a3m when --output ends in .a3m, else POSIX USTAR .tar.gz).
+# Flags:
+#   --mode all|unpaired|paired     (default: all; see CLI vs HTTP note below)
+#   --max-seqs <N>                 (default: 10000; capped at 16384 filtered)
+#   --pairing greedy|operon        (default: greedy; alias: best)
+#   --subsample <SPEC>             (optional: top, diverse, hhfilter:90:128, afcluster:4:0)
+#   --pass-mode fast|adaptive|two_pass|three_pass  (default: two_pass; conflicts with --two-pass)
+#   --two-pass                     (forces two-pass PSSM expansion; conflicts with --pass-mode)
 pvault colabfold \
   --vault uniref30.pvault \
-  --env-vault colabfold_envdb.pvault \
+  --env-vault colabfold_envdb_2023.pvault \
   --p3d structures.p3d \
   --fasta complex_query.fasta \
   --output colabfold_msa.tar.gz \
+  --max-seqs 10000 \
   --pairing operon \
   --pass-mode two_pass \
   --mode all
@@ -202,6 +211,8 @@ pvault serve-mcp \
   --vault pfam_seed.pvault \
   --p3d structures.p3d
 ```
+
+> **CLI `--mode all` vs. HTTP `mode=all` Note**: On the local `pvault colabfold` CLI, `--mode all` intuitively enables both unpaired and paired synthesis whenever `--fasta` contains `>= 2` chains and includes environmental synthesis whenever `--env-vault` (or a second `--vault` path) is provided; `--mode unpaired` forces unpaired primary-vault synthesis only, and `--mode paired` requires `>= 2` chains and suppresses templates and envdb (`pair.a3m` + `pair.sh` only). By contrast, HTTP `POST /ticket/msa` and `POST /api/v1/colabfold/msa` follow upstream `api.colabfold.com` wire semantics where `mode=all` means UniRef30-only unpaired synthesis (and `mode=env` requests environmental MSAs).
 
 ---
 

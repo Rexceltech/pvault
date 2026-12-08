@@ -36,7 +36,7 @@
 | `crates/query` | `pvault-query` | 4-tier `WHERE` DSL optimizer, Open Syncmer + SWAR Gotoh & `State3Di-v2` homology search, clade conservation, phylogenetic trees & ASR, epistasis, ColabFold pairing, `.a3m` export, `.p3djoin` sidecars, and `VaultService<S>` |
 | `crates/audit` | `pvault-audit` | Multi-chain construct & wet-lab developability audit engine (cleavage, topology, pH/buffer stability, chemical liabilities, 3D surface/cofactors/disulfides, epistasis, windowed DMS, rescue panels) |
 | `crates/mcp` | `pvault-mcp` | JSON-RPC 2.0 Model Context Protocol (`stdio`) server enforcing the `< 16,384 B` (`16 KiB`) bounded agentic response ceiling across 8 consolidated tools and discovery resources |
-| `crates/cli` | `pvault-cli` | Single-node `pvault` CLI with 19 subcommands (`ingest`, `refresh-pdom`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, `score-dms`) |
+| `crates/cli` | `pvault-cli` | Single-node `pvault` CLI with 21 subcommands (`ingest`, `refresh-pdom`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, `score-dms`) |
 | `crates/test-utils` | `pvault-test-utils` | Deterministic synthetic corpus and structure generators for unit and integration testing |
 
 ---

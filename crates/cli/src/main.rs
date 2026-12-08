@@ -933,7 +933,7 @@ pub(crate) struct ColabfoldArgs {
     /// Path(s) to `.pvault` file(s) (accepts comma-separated paths or primary + `--env-vault`)
     #[arg(short, long, value_delimiter = ',', required = true)]
     pub(crate) vault: Vec<PathBuf>,
-    /// Optional auxiliary environmental `.pvault` database (e.g. `colabfold_envdb_202108.pvault`)
+    /// Optional auxiliary environmental `.pvault` database (e.g. `colabfold_envdb_2023.pvault`)
     #[arg(long)]
     pub(crate) env_vault: Option<PathBuf>,
     /// Input FASTA file path or inline FASTA string (`>chainA\nACDEF...`)
