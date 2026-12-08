@@ -809,7 +809,10 @@ fn compute_lipobox_cys_in_mature_unaccounted(
     if is_eukaryotic {
         return 0;
     }
-    let Some(lipo_cys) = super::biology::detect_sp2_lipobox_cys_pos1(expressed_residues) else {
+    let Some(lipo_cys) =
+        pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(expressed_residues)
+            .and_then(ConstructPos1::try_from_usize)
+    else {
         return 0;
     };
     let sp_end = parts
@@ -867,7 +870,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
     mut parts: ChainViabilityBuildParts<'_>,
     nglyc_sequon_spans: Vec<ConstructSpan1>,
     raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> (ChainViabilityDto, ChainEvaluatedSummary, DiagnosticSink) {
+) -> (
+    ChainViabilityDto,
+    ChainEvaluatedSummary,
+    DiagnosticSink,
+    pvault_core::epistasis::PerResidue3dSiteTrack,
+) {
     append_chain_secreted_furin_motifs(&mut parts);
     let chain = parts.input.expressed_chain;
     let liability_motif_strings = parts
@@ -953,7 +961,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
             surface_cys_eval: &surface_cys_eval,
         },
     );
-    (dto, summary, sink)
+    let site_track = std::mem::take(&mut parts.stage3.structural_model.site_track);
+    (dto, summary, sink, site_track)
 }
 
 pub(super) fn evaluate_chain_mature_buffer_and_cleavage(

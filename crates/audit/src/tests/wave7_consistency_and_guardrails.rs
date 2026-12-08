@@ -2,7 +2,8 @@
 //! (`INV-W7-1` through `INV-W7-14`).
 
 use super::fixtures::{
-    TestDiagFixtureSpec, assert_has_code, assert_no_code, cpos, default_surface_audit, find_code,
+    TestBackboneGeometry, TestDiagFixtureSpec, TestP3dChainSpec, TestP3dChainSpecExt,
+    assert_has_code, assert_no_code, build_service_in_dir, cpos, default_surface_audit, find_code,
     make_minimal_chain_dto, open_sto_vault, parse_res,
 };
 use crate::chain_eval::outcomes::SecretedOddCysParity;
@@ -390,4 +391,88 @@ fn wave7_inv12_quaternary_distinct_residue_floor_scaling() {
     assert_eq!(required_quaternary_interface_residues(21, 30), 7);
     assert_eq!(required_quaternary_interface_residues(12, 12), 4);
     assert_eq!(required_quaternary_interface_residues(6, 100), 3);
+}
+
+#[test]
+fn wave7_r1_site_track_preserves_active_site_flag_in_batch_context() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // 60 aa synthetic globular construct containing canonical PROSITE PS01122 CASPASE_CYS
+    // active-site motif `KPKLFFIQACRG` at 1-based positions 25..=36 (catalytic Cys at pos 34).
+    let wt_str = "MKTAYIAKQRQISFVKSHFSRQLEKPKLFFIQACRGILSRVGDGTQDNLSGAEKAVQVKV";
+    assert_eq!(wt_str.len(), 60);
+    assert_eq!(wt_str.as_bytes()[33], b'C');
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID CASP_TEST\n#=GF AC PF99701\n\
+         P99701/1-60 {wt_str}\nS2/1-60 {wt_str}\nS3/1-60 {wt_str}\n\
+         S4/1-60 {wt_str}\nS5/1-60 {wt_str}\nS6/1-60 {wt_str}\n//\n"
+    );
+    let p3d_chain = TestP3dChainSpec::new("7CAS_A", wt_str)
+        .secondary("P99701")
+        .geometry(TestBackboneGeometry::CompactGlobular)
+        .build();
+    let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d_chain], true);
+    let mutations = ["c34a=C34A".to_owned()];
+    let mut query = ConstructAuditQuery::new(wt_str);
+    query.mutations = Some(&mutations);
+    let report = svc.audit_construct(&query).expect("batch mutation audit");
+    let entries = report
+        .batch_leaderboard
+        .as_ref()
+        .expect("batch leaderboard");
+    let c34a = entries
+        .iter()
+        .find(|e| e.construct_label == "c34a")
+        .expect("c34a entry");
+    assert!(
+        c34a.site
+            .as_deref()
+            .is_some_and(|s| s.contains("active_site")),
+        "SingleChainAuditOutput::site_track must retain Site1dFlags::ACTIVE_SITE so batch/DMS context emits 'active_site', got {:?}",
+        c34a.site
+    );
+}
+
+#[test]
+fn wave7_r1_lipobox_ssot_rejects_hydrophilic_incidental_4mer_and_accepts_lpp() {
+    // 1. Canonical bacterial lipoprotein Lpp (`P69776`) has basic n-region + hydrophobic h-region
+    //    upstream of `LAGC` (Cys21) -> detected by biophysical SSOT and suppresses odd-Cys.
+    let lpp_str = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
+    let lpp_res = parse_res(lpp_str);
+    assert_eq!(
+        pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(&lpp_res),
+        Some(21)
+    );
+
+    // 2. Hydrophilic / non-lipoprotein sequence with an incidental `VAGC` 4-mer at residues 18..=21
+    //    lacks a basic n-region + hydrophobic h-region -> MUST NOT be classified as a lipobox.
+    let fake_lipo_str =
+        "MDEQSTGNEQSTGNEQSVAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
+    let fake_lipo_res = parse_res(fake_lipo_str);
+    assert_eq!(
+        pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(&fake_lipo_res),
+        None
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dummy_sto = "# STOCKHOLM 1.0\n#=GF ID DUMMY\n#=GF AC PF99702\n\
+         S1/1-40 MWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\n//\n";
+    let svc = build_service_in_dir(tmp.path(), dummy_sto, Vec::new(), false);
+
+    let mut fake_q = ConstructAuditQuery::new(fake_lipo_str);
+    fake_q.intent = ConstructCompartmentIntent::Secreted;
+    let fake_rep = svc.audit_construct(&fake_q).expect("fake lipo audit");
+    assert_has_code(
+        &fake_rep.all_diagnostics(),
+        AuditObservationCode::OddCysteineCountSecreted,
+        "hydrophilic construct with incidental VAGC 4-mer must NOT suppress ODD_CYSTEINE_COUNT_SECRETED",
+    );
+
+    let mut lpp_q = ConstructAuditQuery::new(lpp_str);
+    lpp_q.intent = ConstructCompartmentIntent::Secreted;
+    let lpp_rep = svc.audit_construct(&lpp_q).expect("lpp audit");
+    assert_no_code(
+        &lpp_rep.all_diagnostics(),
+        AuditObservationCode::OddCysteineCountSecreted,
+        "canonical bacterial Lpp lipoprotein must suppress ODD_CYSTEINE_COUNT_SECRETED",
+    );
 }

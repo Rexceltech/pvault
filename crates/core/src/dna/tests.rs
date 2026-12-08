@@ -1994,6 +1994,24 @@ fn test_wave7_pro_gly_codon_rotation_and_primer_tandem_repeat_guard() {
     assert!(primer_has_low_complexity_or_tandem_repeat(
         b"ATGAAAACGTACGTACGT"
     ));
+    // Single-base dominance (>= 60% A: 12/18 = 66.7%) with max homopolymer 3 and zero 2-/3-bp
+    // tandem repeats must be flagged on ASCII (upper/lower) and 0..4 encoded inputs alike.
+    assert!(primer_has_low_complexity_or_tandem_repeat(
+        b"AACATGACAGAATAAAGA"
+    ));
+    assert!(primer_has_low_complexity_or_tandem_repeat(
+        b"aacatgacagaataaaga"
+    ));
+    let encoded_a_heavy: Vec<u8> = b"AACATGACAGAATAAAGA"
+        .iter()
+        .map(|&b| match b {
+            b'A' => 0,
+            b'C' => 1,
+            b'T' => 2,
+            _ => 3,
+        })
+        .collect();
+    assert!(primer_has_low_complexity_or_tandem_repeat(&encoded_a_heavy));
     assert!(!primer_has_low_complexity_or_tandem_repeat(
         b"ATGCAGATCTTCGTGAAGAC"
     ));

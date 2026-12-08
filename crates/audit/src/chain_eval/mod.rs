@@ -2132,7 +2132,6 @@ fn assemble_stage4_chain_output(
         ),
     );
     let primary_3d = stage3.structural_model.primary_template();
-    let site_track = std::mem::take(&mut stage3.structural_model.site_track);
     let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
         bundle.hoisted.as_ref(),
         input.query.include_epistasis,
@@ -2152,7 +2151,7 @@ fn assemble_stage4_chain_output(
         input.spine.has_shared_3d_co_complex,
     );
     let annotations = stage2.anchor.take_annotations();
-    let (dto, summary, diagnostics) = assemble_and_finalize_chain_viability(
+    let (dto, summary, diagnostics, site_track) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
             bio: &stage1.bio,

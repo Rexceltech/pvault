@@ -691,11 +691,24 @@ fn cross_dimer_3prime_penalty(fwd: &PrimerCandidate, rev: &PrimerCandidate) -> f
     stem_dimer_penalty(max_stem, both_3p)
 }
 
-/// Returns `true` iff a candidate primer annealing core (`<= 32 bp` encoded `0..4`) contains a
-/// low-complexity or tandem-repeat slippage hazard (`>= 4 bp` homopolymer run, `>= 3` tandem
-/// copies of any 2-bp or 3-bp repeat unit, or single-base dominance `>= 60%`, `INV-W7-14`).
+/// Normalizes either an encoded `0..4` DNA code or an ASCII DNA byte (`A`/`C`/`T`/`G`,
+/// case-insensitive) into `0..4`, mapping any unknown/ambiguous byte to `4`.
+#[inline]
+const fn normalize_dna_code(b: u8) -> u8 {
+    if b < 4 {
+        b
+    } else if let Some(c) = encode_base(b) {
+        c
+    } else {
+        4
+    }
+}
+
+/// Internal zero-allocation low-complexity / tandem-repeat check on `0..4` encoded annealing cores
+/// (`>= 4 bp` homopolymer run, `>= 3` tandem copies of any 2-bp or 3-bp repeat unit, or
+/// single-base dominance `>= 60%`, `INV-W7-14`).
 #[must_use]
-pub fn primer_has_low_complexity_or_tandem_repeat(codes: &[u8]) -> bool {
+fn primer_codes_have_low_complexity_or_tandem_repeat(codes: &[u8]) -> bool {
     let n = codes.len();
     if n < 4 {
         return false;
@@ -749,6 +762,31 @@ pub fn primer_has_low_complexity_or_tandem_repeat(codes: &[u8]) -> bool {
     false
 }
 
+/// Returns `true` iff a candidate primer annealing sequence (either ASCII DNA bytes or `0..4`
+/// encoded base codes) contains a low-complexity or tandem-repeat slippage hazard (`>= 4 bp`
+/// homopolymer run, `>= 3` tandem copies of any 2-bp or 3-bp repeat unit, or single-base
+/// dominance `>= 60%`, `INV-W7-14`).
+#[must_use]
+pub fn primer_has_low_complexity_or_tandem_repeat(seq_or_codes: &[u8]) -> bool {
+    let n = seq_or_codes.len();
+    if n < 4 {
+        return false;
+    }
+    if n <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &b) in buf[..n].iter_mut().zip(seq_or_codes) {
+            *dst = normalize_dna_code(b);
+        }
+        return primer_codes_have_low_complexity_or_tandem_repeat(&buf[..n]);
+    }
+    let normalized: Vec<u8> = seq_or_codes
+        .iter()
+        .copied()
+        .map(normalize_dna_code)
+        .collect();
+    primer_codes_have_low_complexity_or_tandem_repeat(&normalized)
+}
+
 /// Computes single-primer quality adjustments (3' GC clamp, 40–60% GC band, 3' self-dimer,
 /// 3' intramolecular hairpin, and low-complexity / tandem-repeat slippage penalty) strictly on the
 /// annealing core (`INV-W7-14`).
@@ -766,7 +804,7 @@ fn single_primer_quality_penalty(codes: &[u8], gc_pct: f32) -> f64 {
     if !(40.0..=60.0).contains(&gc_pct) {
         pen += 0.25;
     }
-    if primer_has_low_complexity_or_tandem_repeat(codes) {
+    if primer_codes_have_low_complexity_or_tandem_repeat(codes) {
         pen += 1.25;
     }
     // Penalize tandem/homopolymer slippage specifically anchored at the 3' priming end (`>= 4 bp`
