@@ -5864,6 +5864,7 @@ def build_evo_v4_sample_numpy(
     decoupled_masking: bool = True,
     masked_view_prob: float = 0.50,
     boltz_wt_gamma0: float = 0.0,
+    eval_msa_col_mask_prob: float = 0.0,
 ) -> EvoV4SampleRecord:
     """Builds a pure-MSA `PVVSHD04` `EvoV4SampleRecord` (`238` node / `71` edge, WA-2 decoupled masking)."""
     rec = sample.record
@@ -5907,6 +5908,10 @@ def build_evo_v4_sample_numpy(
                 )
             else:
                 msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
+    elif (not is_training) and has_msa and rng is not None and float(eval_msa_col_mask_prob) > 0.0:
+        has_msa_col_pre = (sample.aux_site_flags_u16[sl] & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+        is_masked_view = True
+        msa_col_masked = has_msa_col_pre & (rng.random(crop_len) < float(eval_msa_col_mask_prob))
     else:
         is_masked_view = False
         msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
@@ -7157,10 +7162,19 @@ def compute_evo_v4_losses(
                     & coord_mask_3d
                     & ((aux_flags_n & int(AuxPresenceFlags.HAS_GNM_DYNAMICS)) != 0)
                     & torch.all(torch.isfinite(gnm_dyn), dim=-1)
+                    & (gnm_dyn[:, 1] > 0.0)
                 )
                 if bool(m_gnm.any()):
                     gnmm = m_gnm.unsqueeze(-1)
-                    safe_gnm = torch.where(gnmm, gnm_dyn, torch.zeros_like(gnm_dyn)).clamp(-10.0, 10.0)
+                    gnm_scaled = torch.stack(
+                        [
+                            gnm_dyn[:, 0],
+                            torch.log1p(gnm_dyn[:, 1].clamp_min(0.0)),
+                            gnm_dyn[:, 2],
+                        ],
+                        dim=-1,
+                    )
+                    safe_gnm = torch.where(gnmm, gnm_scaled, torch.zeros_like(gnm_scaled)).clamp(-10.0, 10.0)
                     lmap = F.smooth_l1_loss(
                         aux_flat["gnm_dynamics_pred"].to(torch.float32), safe_gnm, beta=0.25, reduction="none"
                     )

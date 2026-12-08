@@ -637,6 +637,111 @@ def test_evo_v4_packed_torch_compile_zero_recompile_on_varying_num_proteins(tmp_
     assert frame_counts[4] == frame_counts[0], f"Dynamo recompiled on B=6: {frame_counts}"
 
 
+def test_evo_v4_gnm_log1p_stiffness_fragment_mask_and_val_probe_full_tier(tmp_path: Path) -> None:
+    """R2 regression: GNM fast_stiffness >10 must not saturate, zero fragments must have 0 grad, and val probe stays FULL."""
+    from vep_train.model_v2 import TowerV2Outputs
+    from vep_train.train_v2 import EpochSampleIndex, IndependentTowerKind, V2TowerShardDataset
+
+    shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "shd_r2")
+    cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=2, dropout=0.0, use_priv3d_aux=True)
+    with PvvshdCorpus(shard_dir) as corpus:
+        item = build_evo_v4_sample_numpy(
+            corpus[0],
+            is_training=True,
+            model_cfg=cfg,
+            dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.0),
+            rng=np.random.Generator(np.random.PCG64(42)),
+            homolog_k_sub=4,
+            decoupled_masking=False,
+        )
+    # Set realistic Kirchhoff degrees (> 10.0) on residues 0..20 and a disconnected [0,0,0] fragment at residue -1.
+    item.gnm_dynamics_target[:, 0] = 0.8
+    item.gnm_dynamics_target[:, 1] = 12.0
+    item.gnm_dynamics_target[:, 2] = 0.4
+    item.gnm_dynamics_target[-1] = 0.0
+    item.coord_mask_3d[:] = True
+
+    b_lo = collate_evo_v4_batch([item])
+    b_hi = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b_lo.items()}
+    b_hi["gnm_dynamics_target"][0, :-1, 1] = 24.0
+
+    n_pairs = int(b_lo["pair_mask"].shape[0])
+    gnm_pred = torch.zeros((1, item.seq_len, 3), dtype=torch.float32, requires_grad=True)
+    out = TowerV2Outputs(
+        h_i=torch.zeros((1, item.seq_len, 20)),
+        J_ij=None,
+        indel_hmm_logits=torch.zeros((1, item.seq_len, 4)),
+        ins_aa_logits=torch.zeros((1, item.seq_len, 20)),
+        aux={"gnm_dynamics_pred": gnm_pred},
+        h_gnn=torch.zeros((1, item.seq_len, 20)),
+        h_skip=torch.zeros((1, item.seq_len, 20)),
+        j_u_dc=torch.zeros((20, 8)),
+        j_c_p=torch.zeros((n_pairs, 8, 8)),
+        j_c_p_unshrunk=torch.zeros((n_pairs, 8, 8)),
+        hopfield_w=torch.zeros((1, item.seq_len, 20, 8)),
+        hopfield_gamma_eff=torch.zeros((1, 8)),
+        is_packed=False,
+    )
+    lw = V2LossWeights(
+        w_potts_wt=0.0,
+        w_homolog_nll=0.0,
+        w_deep_msa_kl=0.0,
+        w_indel_hmm=0.0,
+        w_ins_aa=0.0,
+        w_gauge_l2=0.0,
+        w_h_gnn_l2=0.0,
+        w_aux_interface=0.0,
+        w_aux_func_sites=0.0,
+        w_aux_dynamics=0.0,
+        w_aux_pvtopo=0.0,
+        w_aux_phylo_rate=0.0,
+        w_aux_burial_hse=0.0,
+        w_aux_dssp_ss=0.0,
+        w_aux_gnm_dynamics=1.0,
+        w_aux_phys_ddg=0.0,
+    )
+    bd_lo = compute_evo_v4_losses(out, b_lo, lw, decoupled_masking=False)
+    bd_lo.total.backward()
+    assert gnm_pred.grad is not None
+    # Disconnected fragment residue (-1) must have exact 0 gradient, active residues non-zero.
+    assert float(torch.max(torch.abs(gnm_pred.grad[0, -1])).item()) == 0.0
+    assert float(torch.max(torch.abs(gnm_pred.grad[0, 0])).item()) > 0.0
+
+    bd_hi = compute_evo_v4_losses(out, b_hi, lw, decoupled_masking=False)
+    # fast_stiffness=24 vs 12 must NOT saturate flat at 10.0!
+    assert float(bd_hi.aux_gnm_dynamics.item()) > float(bd_lo.aux_gnm_dynamics.item()) + 0.05
+
+    # Val masked-MSA probe must stay deterministically on MsaDepthTier.FULL even with default tier_probs.
+    from vep_train.train_v2 import scan_v2_corpus_metadata
+
+    shard_files, metas = scan_v2_corpus_metadata(
+        shard_dir,
+        tower_kind=IndependentTowerKind.EVO_V4,
+        folds={0, 1, 2},
+    )
+    ds = V2TowerShardDataset(
+        shard_dir=shard_dir,
+        shard_files=shard_files,
+        metas=metas,
+        tower_kind=IndependentTowerKind.EVO_V4,
+        model_cfg=cfg,
+        dropout_cfg=ModalityDropoutConfig(),  # default tier_probs=(0.25, 0.35, 0.40)
+        is_training=False,
+        eval_msa_col_mask_prob=0.25,
+        base_seed=1234,
+    )
+    try:
+        any_masked = False
+        for idx in range(len(ds)):
+            rec = ds[EpochSampleIndex(idx, 0)]
+            assert rec.is_superres_tier is False, "Validation probe downgraded to thinned tier!"
+            if bool(rec.msa_col_masked.any()):
+                any_masked = True
+        assert any_masked, "Validation probe failed to mask any columns"
+    finally:
+        ds.close()
+
+
 def test_discrete_gamma4_ctmc_conservation_and_gradcheck() -> None:
     # 1. Exact Yang (1994) unit-mean rates & analytical alpha=1.0 check
     for alpha in (0.15, 0.5, 1.0, 2.5, 40.0):

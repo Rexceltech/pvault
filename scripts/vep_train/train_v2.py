@@ -484,18 +484,6 @@ class V2TowerShardDataset:
             )
         if self.tower_kind is IndependentTowerKind.EVO_V4:
             assert isinstance(self.model_cfg, EvoTowerV4Config)
-            if (not self.is_training) and self.eval_msa_col_mask_prob > 0.0:
-                probe_drop = replace(eff_dropout_cfg, msa_col_mask_prob=self.eval_msa_col_mask_prob)
-                rec = build_evo_v4_sample_numpy(
-                    sample,
-                    is_training=True,
-                    model_cfg=self.model_cfg,
-                    dropout_cfg=replace(probe_drop, max_train_crop_len=max(meta.seq_len, 2048), shallow_shell_drop_prob=0.0, msa_depth_thin_prob=0.0),
-                    rng=rng,
-                    homolog_k_sub=self.homolog_k_sub,
-                    decoupled_masking=False,
-                )
-                return rec
             return build_evo_v4_sample_numpy(
                 sample,
                 is_training=self.is_training,
@@ -505,6 +493,7 @@ class V2TowerShardDataset:
                 homolog_k_sub=self.homolog_k_sub,
                 decoupled_masking=self.decoupled_masking,
                 masked_view_prob=self.masked_view_prob,
+                eval_msa_col_mask_prob=self.eval_msa_col_mask_prob,
             )
         assert isinstance(self.model_cfg, EvoTowerV2Config)
         return build_evo_v2_sample_numpy(
