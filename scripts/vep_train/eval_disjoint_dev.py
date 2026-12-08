@@ -63,7 +63,12 @@ V12_MAX_3D_ONLY_REGRESSION: float = 0.02
 PM07_MIN_R_H_GNN_VS_SKIPS: float = -0.05
 PM07_MAX_J_RMS_SHARE: float = 0.60
 PM08_LOW_PLDDT_C3D_THRESHOLD: float = 0.70
-VALID_FUSION_MODES: tuple[str, ...] = ("global", "per_residue_convex", "c3d_gated_additive")
+VALID_FUSION_MODES: tuple[str, ...] = (
+    "global",
+    "per_residue_convex",
+    "c3d_gated_additive",
+    "c3d_gated_additive_cons",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -609,7 +614,10 @@ def _score_evo_v2_samples_with_rms_and_pm07(
     from .model_v2 import V2FusionMode, collate_evo_v2_batch, compute_tower_rms_scale
 
     mode = V2FusionMode(str(fusion_mode))
-    use_conf_rms = mode is V2FusionMode.C3D_GATED_ADDITIVE
+    use_conf_rms = mode in (
+        V2FusionMode.C3D_GATED_ADDITIVE,
+        V2FusionMode.C3D_GATED_ADDITIVE_CONS,
+    )
 
     ordered = sorted(samples, key=lambda s: s.seq_len)
     batches: list[list[Any]] = []
@@ -1523,6 +1531,7 @@ def evaluate_disjoint_dev(
     pvvshd_subdir: str = "auto",
     fusion_weight: float = 0.75,
     fusion_mode: str = "global",
+    fusion_cons_lambda: float = 0.5,
     use_raw_weights: bool = False,
     device: str = "auto",
     amp: str = "none",
@@ -1542,12 +1551,16 @@ def evaluate_disjoint_dev(
     """
     if (pvvep_path is None) == (checkpoint_path is None):
         raise ValueError("Provide exactly one of `pvvep_path` or `checkpoint_path`")
-    if pvvshd_subdir not in ("auto", "pvvshd01", "pvvshd02"):
-        raise ValueError(f"pvvshd_subdir must be one of ('auto', 'pvvshd01', 'pvvshd02'), got {pvvshd_subdir!r}")
+    if pvvshd_subdir not in ("auto", "pvvshd01", "pvvshd02", "pvvshd03"):
+        raise ValueError(
+            f"pvvshd_subdir must be one of ('auto', 'pvvshd01', 'pvvshd02', 'pvvshd03'), got {pvvshd_subdir!r}"
+        )
     if not math.isfinite(fusion_weight) or fusion_weight < 0.0:
         raise ValueError(f"fusion_weight must be finite >= 0.0, got {fusion_weight!r}")
     if fusion_mode not in VALID_FUSION_MODES:
         raise ValueError(f"fusion_mode must be one of {VALID_FUSION_MODES}, got {fusion_mode!r}")
+    if not math.isfinite(fusion_cons_lambda) or fusion_cons_lambda < 0.0 or fusion_cons_lambda > 1.0:
+        raise ValueError(f"fusion_cons_lambda must be finite in [0.0, 1.0], got {fusion_cons_lambda!r}")
     if evo_checkpoint_path is not None and pvvep_path is not None:
         raise ValueError("--evo-checkpoint cannot be combined with --pvvep")
 
@@ -1615,15 +1628,32 @@ def evaluate_disjoint_dev(
             model_meta["backend"] = "pytorch_pvvep02_paired_late_fusion"
             model_meta["fusion_weight"] = float(fusion_weight)
             model_meta["fusion_mode"] = str(fusion_mode)
+            if fusion_mode == "c3d_gated_additive_cons":
+                model_meta["fusion_cons_lambda"] = float(fusion_cons_lambda)
             model_meta["evo_model"] = evo_meta
 
         if pvvshd_subdir == "auto":
             if arch in ("pvvep02_struct3d", "pvvep02_evo"):
-                resolved_subdir = "pvvshd02"
+                target_evo_cfg = (
+                    evo_model.cfg if evo_model is not None else (torch_model.cfg if arch == "pvvep02_evo" else None)
+                )
+                wants_v3 = bool(getattr(target_evo_cfg, "use_gemme_wtfree", False))
+                has_v3_dir = (dev_root_path / "pvvshd03" / "manifest.json").is_file()
+                has_v2_dir = (dev_root_path / "pvvshd02" / "manifest.json").is_file()
+                if wants_v3 and has_v3_dir:
+                    resolved_subdir = "pvvshd03"
+                elif has_v2_dir:
+                    resolved_subdir = "pvvshd02"
+                elif has_v3_dir:
+                    resolved_subdir = "pvvshd03"
+                else:
+                    resolved_subdir = "pvvshd02"
             elif (dev_root_path / "pvvshd01" / "manifest.json").is_file():
                 resolved_subdir = "pvvshd01"
             elif (dev_root_path / "pvvshd02" / "manifest.json").is_file():
                 resolved_subdir = "pvvshd02"
+            elif (dev_root_path / "pvvshd03" / "manifest.json").is_file():
+                resolved_subdir = "pvvshd03"
             else:
                 resolved_subdir = "pvvshd01"
         else:
@@ -1675,10 +1705,14 @@ def evaluate_disjoint_dev(
     v2_fuse_fn: Any = None
     v2_local_weights_fn: Any = None
     v2_c3d_additive_weights_fn: Any = None
+    v2_c3d_additive_cons_weights_fn: Any = None
+    v2_shell_cons_fn: Any = None
     if is_v2:
         from .model_v2 import (
             build_evo_v2_sample_numpy as v2_build_evo,
             build_struct3d_v2_sample_numpy as v2_build_3d,
+            compute_shell_conservation_from_sample_numpy as v2_shell_cons_fn,
+            compute_v2_c3d_gated_additive_cons_fusion_weights as v2_c3d_additive_cons_weights_fn,
             compute_v2_c3d_gated_additive_fusion_weights as v2_c3d_additive_weights_fn,
             compute_v2_per_residue_fusion_weights as v2_local_weights_fn,
             score_independent_v2_late_fusion as v2_fuse_fn,
@@ -1701,9 +1735,9 @@ def evaluate_disjoint_dev(
 
     try:
         with PvvshdCorpus(shard_dir_active) as corpus:
-            if is_v2 and corpus.format_version != 2:
+            if is_v2 and corpus.format_version not in (2, 3):
                 raise ValueError(
-                    f"PVVEP02 independent towers require PVVSHD02 (format_version=2) shards, "
+                    f"PVVEP02 independent towers require PVVSHD02/PVVSHD03 (format_version in (2, 3)) shards, "
                     f"got format_version={corpus.format_version} in {shard_dir_active}"
                 )
             for idx in range(len(corpus)):
@@ -1763,6 +1797,18 @@ def evaluate_disjoint_dev(
                                 n_eff_full=neff_by_acc[acc],
                                 has_msa=True,
                                 fusion_weight=fusion_weight,
+                            )
+                        elif is_v2_paired and fusion_mode == "c3d_gated_additive_cons":
+                            shell_cons = v2_shell_cons_fn(view)
+                            local_fusion_weights_by_acc[acc] = v2_c3d_additive_cons_weights_fn(
+                                coord_mask=view.coord_mask_u8,
+                                coord_qual_f16=view.coord_qual_f16,
+                                modality=modality,
+                                shell_cons=shell_cons,
+                                n_eff_full=neff_by_acc[acc],
+                                has_msa=True,
+                                fusion_weight=fusion_weight,
+                                fusion_cons_lambda=fusion_cons_lambda,
                             )
                         if is_v2_paired or is_v2_single_3d:
                             v2_samples_3d.append(
@@ -2296,9 +2342,9 @@ def _cli() -> None:
     )
     parser.add_argument(
         "--pvvshd-subdir",
-        choices=("auto", "pvvshd01", "pvvshd02"),
+        choices=("auto", "pvvshd01", "pvvshd02", "pvvshd03"),
         default="auto",
-        help="Shard subdirectory inside --dev-dir (auto resolves pvvshd02 for pvvep02_* and pvvshd01 otherwise)",
+        help="Shard subdirectory inside --dev-dir (auto resolves pvvshd03/pvvshd02 for pvvep02_* and pvvshd01 otherwise)",
     )
     parser.add_argument(
         "--fusion-weight",
@@ -2310,7 +2356,13 @@ def _cli() -> None:
         "--fusion-mode",
         choices=VALID_FUSION_MODES,
         default="global",
-        help="Zero-parameter fusion mode for paired PVVEP02 scoring: global | per_residue_convex | c3d_gated_additive (default: global)",
+        help="Zero-parameter fusion mode for paired PVVEP02 scoring: global | per_residue_convex | c3d_gated_additive | c3d_gated_additive_cons (default: global)",
+    )
+    parser.add_argument(
+        "--fusion-cons-lambda",
+        type=float,
+        default=0.5,
+        help="Conservation-gating lambda in [0.0, 1.0] for fusion_mode=c3d_gated_additive_cons (default: 0.5)",
     )
     parser.add_argument("--use-raw-weights", action="store_true", help="For .pt checkpoints: use raw weights instead of EMA")
     parser.add_argument("--device", default="auto", help="For .pt checkpoints: auto | cpu | cuda")
@@ -2352,6 +2404,7 @@ def _cli() -> None:
         pvvshd_subdir=args.pvvshd_subdir,
         fusion_weight=args.fusion_weight,
         fusion_mode=args.fusion_mode,
+        fusion_cons_lambda=args.fusion_cons_lambda,
         use_raw_weights=args.use_raw_weights,
         device=args.device,
         amp=args.amp,

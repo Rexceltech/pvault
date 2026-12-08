@@ -183,22 +183,34 @@ pub struct GemmeEpistasisResult {
     pub dms_delta_e_epistatic: Vec<[f32; 20]>,
     /// Per-column combined GEMME effect $\Delta E_{\text{total}}(i, a) = \Delta E_{\text{indep}} + \Delta E_{\text{epi}}$.
     pub dms_delta_e_combined: Vec<[f32; 20]>,
+    /// Strictly WT-free leave-one-column-out zero-mean-gauged epistatic potential
+    /// (`INV-V30-WTFREE-GEMME`; `[0.0; 20]` when `!has_epi` or column inactive).
+    pub e_epi_wtfree: Vec<[f32; 20]>,
+    /// Strictly WT-free homolog-only un-ratioed zero-mean-gauged independent potential
+    /// (`INV-V30-WTFREE-GEMME`; `[0.0; 20]` when column inactive).
+    pub e_ind_wtfree: Vec<[f32; 20]>,
 }
+
+/// Fixed-point quantum scale ($2^{44}$) for associative leave-one-column-out `T_JET^2` sums
+/// (`u16::MAX * 2^44 < 2^60 < u64::MAX`), guaranteeing bit-exact `q[c]` invariance with zero
+/// floating-point cancellation or non-associativity drift (`INV-V30-WTFREE-GEMME`).
+const LOO_T2_FIXED_SCALE: f64 = (1u64 << 44) as f64;
+const LOO_T2_FIXED_INV_SCALE: f64 = 1.0 / LOO_T2_FIXED_SCALE;
 
 /// Bounded `O(20 * L)` single-pass streaming accumulator for canonical Laine et al. (2019) Eqs. 2–8
 /// `PE_Ind` (exact 20-AA Laplace-smoothed log-odds, `INV-T1-7`) and `PE_Epi` (20-AA $D_{\text{evol}}$)
-/// up to [`MAX_GEMME_STREAMING_ROWS`] (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
-///
-/// Exact memory footprint: `255 B/col` (`~76 KiB` at `L = 300`, `~255 KiB` at `L = 1,024`,
-/// `~1.02 MiB` worst-case at `L = 4,096`) with zero `N × L` matrix storage and exact `f32` precision.
+/// plus strictly WT-free LOO accumulators (`INV-V30-WTFREE-GEMME`) up to [`MAX_GEMME_STREAMING_ROWS`]
+/// (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
 #[derive(Clone, Debug)]
 pub struct GemmeStreamingStats {
     c_len: usize,
     q_norm: Vec<u8>,
     t_jet: Vec<f32>,
     t_jet_sq: Vec<f32>,
+    t_jet_sq_q: Vec<u64>,
     active_cols: Vec<u16>,
     sum_active_t_jet_sq: f64,
+    sum_active_t_jet_sq_q: u64,
     min_overlap: usize,
     min_aligned_non_gap: usize,
     distance_scope: GemmeDistanceScope,
@@ -209,6 +221,12 @@ pub struct GemmeStreamingStats {
     col_non_gap: Vec<u32>,
     min_dist_1: Vec<[f32; 20]>,
     min_dist_2: Vec<[f32; 20]>,
+    /// Unseeded homolog-only 20-AA counts (strictly excludes query seed `q_norm[c]`).
+    aa20_counts_hom: Vec<[u32; 20]>,
+    /// Unseeded homolog-only leave-one-column-out minimum evolutionary distance per `(c, aa)`.
+    min_dist_1_loo: Vec<[f32; 20]>,
+    /// Unseeded homolog-only leave-one-column-out 2nd-minimum evolutionary distance per `(c, aa)`.
+    min_dist_2_loo: Vec<[f32; 20]>,
 }
 
 /// Canonical unique homolog entry sorted by intrinsic query-divergence order (`INV-GEMME-PERMUTATION-INVARIANT-3`).
@@ -288,7 +306,8 @@ impl GemmeStreamingStats {
     /// weight in `D_evol` and all-hypervariable alignments abstain cleanly as `None`).
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "c_len <= u16::MAX is enforced upfront before casting column indices to u16"
+        clippy::cast_sign_loss,
+        reason = "c_len <= u16::MAX and t2 in [0.0, 1.0] scaled by 2^44 fits losslessly in u64"
     )]
     fn from_t_jet(
         q_norm: Vec<u8>,
@@ -306,16 +325,21 @@ impl GemmeStreamingStats {
             return None;
         }
         let mut t_jet_sq = vec![0.0f32; c_len];
+        let mut t_jet_sq_q = vec![0u64; c_len];
         let mut active_cols = Vec::with_capacity(c_len);
         let mut sum_active_t_jet_sq = 0.0f64;
+        let mut sum_active_t_jet_sq_q = 0u64;
         for c in 0..c_len {
             let t = t_jet[c];
             if q_norm[c] < FLAT_MSA_GAP_BYTE && col_non_gap_occ[c] > 0.0 && t.is_finite() {
                 let t_raw = t.clamp(0.0, 1.0);
                 let t2 = t_raw * t_raw;
+                let t2_q = (f64::from(t2) * LOO_T2_FIXED_SCALE).round() as u64;
                 t_jet_sq[c] = t2;
+                t_jet_sq_q[c] = t2_q;
                 active_cols.push(c as u16);
                 sum_active_t_jet_sq += f64::from(t2);
+                sum_active_t_jet_sq_q = sum_active_t_jet_sq_q.saturating_add(t2_q);
             }
         }
         if active_cols.is_empty() || !sum_active_t_jet_sq.is_finite() || sum_active_t_jet_sq <= 1e-6
@@ -338,6 +362,10 @@ impl GemmeStreamingStats {
         let mut col_non_gap = vec![0u32; c_len];
         let mut min_dist_1 = vec![[f32::INFINITY; 20]; c_len];
         let mut min_dist_2 = vec![[f32::INFINITY; 20]; c_len];
+        // Unseeded homolog-only LOO accumulators (`INV-V30-WTFREE-GEMME`): never pre-seeded with `q_norm[c]`.
+        let aa20_counts_hom = vec![[0u32; 20]; c_len];
+        let min_dist_1_loo = vec![[f32::INFINITY; 20]; c_len];
+        let min_dist_2_loo = vec![[f32::INFINITY; 20]; c_len];
         for &c_u16 in &active_cols {
             let c = usize::from(c_u16);
             let q_aa = usize::from(q_norm[c]);
@@ -352,8 +380,10 @@ impl GemmeStreamingStats {
             q_norm,
             t_jet,
             t_jet_sq,
+            t_jet_sq_q,
             active_cols,
             sum_active_t_jet_sq,
+            sum_active_t_jet_sq_q,
             min_overlap,
             min_aligned_non_gap,
             distance_scope,
@@ -364,6 +394,9 @@ impl GemmeStreamingStats {
             col_non_gap,
             min_dist_1,
             min_dist_2,
+            aa20_counts_hom,
+            min_dist_1_loo,
+            min_dist_2_loo,
         })
     }
 
@@ -405,15 +438,20 @@ impl GemmeStreamingStats {
         let mut row_non_gap = 0usize;
         let mut aligned_t2 = 0.0f64;
         let mut matched_t2 = 0.0f64;
+        let mut aligned_t2_q = 0u64;
+        let mut matched_t2_q = 0u64;
         for &c_u16 in &self.active_cols {
             let c = usize::from(c_u16);
             let b = normalize_aa_byte(raw_row[c]);
             if b < FLAT_MSA_GAP_BYTE {
                 let t2 = f64::from(self.t_jet_sq[c]);
+                let t2_q = self.t_jet_sq_q[c];
                 row_non_gap += 1;
                 aligned_t2 += t2;
+                aligned_t2_q = aligned_t2_q.saturating_add(t2_q);
                 if b == self.q_norm[c] {
                     matched_t2 += t2;
+                    matched_t2_q = matched_t2_q.saturating_add(t2_q);
                 }
             }
         }
@@ -427,6 +465,7 @@ impl GemmeStreamingStats {
             if b < FLAT_MSA_GAP_BYTE {
                 let aa_idx = usize::from(b);
                 self.aa20_counts[c][aa_idx] = self.aa20_counts[c][aa_idx].saturating_add(1);
+                self.aa20_counts_hom[c][aa_idx] = self.aa20_counts_hom[c][aa_idx].saturating_add(1);
                 self.col_non_gap[c] = self.col_non_gap[c].saturating_add(1);
             }
         }
@@ -434,8 +473,10 @@ impl GemmeStreamingStats {
         if row_non_gap < self.min_aligned_non_gap {
             return;
         }
-        let d_s_f64 = match self.distance_scope {
-            GemmeDistanceScope::FullQuery => (self.sum_active_t_jet_sq - matched_t2).max(0.0),
+        let (d_s_f64, aligned_loo_params) = match self.distance_scope {
+            GemmeDistanceScope::FullQuery => {
+                ((self.sum_active_t_jet_sq - matched_t2).max(0.0), None)
+            }
             GemmeDistanceScope::AlignedDomainColumns => {
                 if !aligned_t2.is_finite() || aligned_t2 <= 1e-6 {
                     return;
@@ -444,7 +485,9 @@ impl GemmeStreamingStats {
                 let mismatched_t2 = (aligned_t2 - matched_t2).max(0.0);
                 let prior_w = 0.25 * missing_t2;
                 let p_adj = (mismatched_t2 + prior_w * 0.50) / (aligned_t2 + prior_w);
-                (p_adj * self.sum_active_t_jet_sq).clamp(0.0, self.sum_active_t_jet_sq)
+                let d = (p_adj * self.sum_active_t_jet_sq).clamp(0.0, self.sum_active_t_jet_sq);
+                let row_scale = self.sum_active_t_jet_sq / (aligned_t2 + prior_w);
+                (d, Some((prior_w, row_scale)))
             }
         };
         if !d_s_f64.is_finite() {
@@ -452,6 +495,29 @@ impl GemmeStreamingStats {
         }
         self.n_qualifying_rows += 1;
         let d_s = d_s_f64 as f32;
+        let full_mismatch_q = self.sum_active_t_jet_sq_q.saturating_sub(matched_t2_q);
+        let aligned_mismatch_q = aligned_t2_q.saturating_sub(matched_t2_q);
+        self.update_min_dists_for_row(
+            raw_row,
+            d_s,
+            full_mismatch_q,
+            aligned_mismatch_q,
+            aligned_loo_params,
+        );
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "d_s_loo_f64 is clamped to [0, sum_active_t_jet_sq] and fits finitely in f32"
+    )]
+    fn update_min_dists_for_row(
+        &mut self,
+        raw_row: &[u8],
+        d_s: f32,
+        full_mismatch_q: u64,
+        aligned_mismatch_q: u64,
+        aligned_loo_params: Option<(f64, f64)>,
+    ) {
         for &c_u16 in &self.active_cols {
             let c = usize::from(c_u16);
             let s_aa = usize::from(normalize_aa_byte(raw_row[c]));
@@ -462,8 +528,134 @@ impl GemmeStreamingStats {
                 } else if d_s < self.min_dist_2[c][s_aa] {
                     self.min_dist_2[c][s_aa] = d_s;
                 }
+
+                // Leave-one-column-out distance (`INV-V30-WTFREE-GEMME`): subtract exact
+                // `I[s[c] != q[c]] * t_c^2` in associative fixed-point before scaling.
+                let sub_q = if s_aa == usize::from(self.q_norm[c]) {
+                    0
+                } else {
+                    self.t_jet_sq_q[c]
+                };
+                let d_s_loo_f64 = match aligned_loo_params {
+                    None => {
+                        let num_full_loo =
+                            (full_mismatch_q.saturating_sub(sub_q) as f64) * LOO_T2_FIXED_INV_SCALE;
+                        num_full_loo.clamp(0.0, self.sum_active_t_jet_sq)
+                    }
+                    Some((prior_w, row_scale)) => {
+                        let num_aligned_loo = (aligned_mismatch_q.saturating_sub(sub_q) as f64)
+                            * LOO_T2_FIXED_INV_SCALE;
+                        ((num_aligned_loo + 0.50 * prior_w) * row_scale)
+                            .clamp(0.0, self.sum_active_t_jet_sq)
+                    }
+                };
+                let d_s_loo = d_s_loo_f64 as f32;
+                if d_s_loo.is_finite() {
+                    if d_s_loo < self.min_dist_1_loo[c][s_aa] {
+                        self.min_dist_2_loo[c][s_aa] = self.min_dist_1_loo[c][s_aa];
+                        self.min_dist_1_loo[c][s_aa] = d_s_loo;
+                    } else if d_s_loo < self.min_dist_2_loo[c][s_aa] {
+                        self.min_dist_2_loo[c][s_aa] = d_s_loo;
+                    }
+                }
             }
         }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "centered WT-free potentials and log2 counts fit finitely in f32"
+    )]
+    fn finalize_wtfree_column(
+        &self,
+        c: usize,
+        t_c: f32,
+        has_epi: bool,
+        d_ceil: f32,
+        tau: f32,
+        log2_max_ng: f32,
+    ) -> ([f32; 20], [f32; 20]) {
+        let mut epi_out = [0.0f32; 20];
+        if has_epi {
+            let d1_loo_row = &self.min_dist_1_loo[c];
+            let d2_loo_row = &self.min_dist_2_loo[c];
+            let mut u_epi = [0.0f32; 20];
+            let mut sum_epi = 0.0f64;
+            for a in 0..20 {
+                let d1_loo = d1_loo_row[a];
+                let val = if d1_loo.is_finite() {
+                    let d_eff_loo =
+                        effective_gemme_min_dist_with_params(d1_loo, d2_loo_row[a], d_ceil, tau);
+                    -t_c * (d_eff_loo / d_ceil).min(1.0) * log2_max_ng
+                } else {
+                    -t_c * log2_max_ng
+                };
+                u_epi[a] = val;
+                sum_epi += f64::from(val);
+            }
+            let mean_epi = (sum_epi / 20.0) as f32;
+            for a in 0..20 {
+                let centered = u_epi[a] - mean_epi;
+                if centered.is_finite() {
+                    epi_out[a] = centered;
+                }
+            }
+        }
+
+        let mut lw7_hom = [0u32; LW7_CLASS_COUNT];
+        for (aa_idx, &cnt) in self.aa20_counts_hom[c].iter().enumerate() {
+            let cls = usize::from(LW7_CLASS_LUT[aa_idx]);
+            lw7_hom[cls] = lw7_hom[cls].saturating_add(cnt);
+        }
+        let mut u_ind = [0.0f32; 20];
+        let mut sum_ind = 0.0f64;
+        for a in 0..20 {
+            let cls_a = usize::from(LW7_CLASS_LUT[a]);
+            let log_lw7 = (f64::from(lw7_hom[cls_a]) + 1.0).log2() as f32;
+            let log_aa20 = (f64::from(self.aa20_counts_hom[c][a]) + 1.0).log2() as f32;
+            let val = t_c
+                * ((1.0 - GEMME_PE_IND_AA20_WEIGHT) * log_lw7
+                    + GEMME_PE_IND_AA20_WEIGHT * log_aa20);
+            u_ind[a] = val;
+            sum_ind += f64::from(val);
+        }
+        let mean_ind = (sum_ind / 20.0) as f32;
+        let mut ind_out = [0.0f32; 20];
+        for a in 0..20 {
+            let centered = u_ind[a] - mean_ind;
+            if centered.is_finite() {
+                ind_out[a] = centered;
+            }
+        }
+        (epi_out, ind_out)
+    }
+
+    fn compute_canonical_eff_dist(&self, d_ceil: f32, tau: f32) -> (Vec<[f32; 20]>, f32) {
+        let mut eff_dist = vec![[f32::INFINITY; 20]; self.c_len];
+        let mut d_max = 0.0f32;
+        for &c_u16 in &self.active_cols {
+            let c = usize::from(c_u16);
+            let q_aa = usize::from(self.q_norm[c]);
+            let eff_row = &mut eff_dist[c];
+            let d1_row = &self.min_dist_1[c];
+            let d2_row = &self.min_dist_2[c];
+            for (a, eff_slot) in eff_row.iter_mut().enumerate() {
+                if a == q_aa {
+                    *eff_slot = 0.0;
+                    continue;
+                }
+                let d1 = d1_row[a];
+                if !d1.is_finite() {
+                    continue;
+                }
+                let d_eff = effective_gemme_min_dist_with_params(d1, d2_row[a], d_ceil, tau);
+                *eff_slot = d_eff;
+                if d_eff > d_max {
+                    d_max = d_eff;
+                }
+            }
+        }
+        (eff_dist, d_max)
     }
 
     /// Finalizes accumulated `LW-I-7` counts and `(min_dist_1, min_dist_2)` into a canonical
@@ -487,37 +679,11 @@ impl GemmeStreamingStats {
         let has_epi = self.n_qualifying_rows >= MIN_GEMME_GLOBAL_COV_ROWS;
         let d_ceil = (self.sum_active_t_jet_sq as f32).max(1e-6);
         let tau = GEMME_SECOND_MIN_OUTLIER_GAP * d_ceil;
-
-        let mut eff_dist = if has_epi {
-            vec![[f32::INFINITY; 20]; self.c_len]
+        let (eff_dist, d_max) = if has_epi {
+            self.compute_canonical_eff_dist(d_ceil, tau)
         } else {
-            Vec::new()
+            (Vec::new(), 0.0f32)
         };
-        let mut d_max = 0.0f32;
-        if has_epi {
-            for &c_u16 in &self.active_cols {
-                let c = usize::from(c_u16);
-                let q_aa = usize::from(self.q_norm[c]);
-                let eff_row = &mut eff_dist[c];
-                let d1_row = &self.min_dist_1[c];
-                let d2_row = &self.min_dist_2[c];
-                for (a, eff_slot) in eff_row.iter_mut().enumerate() {
-                    if a == q_aa {
-                        *eff_slot = 0.0;
-                        continue;
-                    }
-                    let d1 = d1_row[a];
-                    if !d1.is_finite() {
-                        continue;
-                    }
-                    let d_eff = effective_gemme_min_dist_with_params(d1, d2_row[a], d_ceil, tau);
-                    *eff_slot = d_eff;
-                    if d_eff > d_max {
-                        d_max = d_eff;
-                    }
-                }
-            }
-        }
         let d_max_safe = if d_max > 1e-6 { d_max } else { d_ceil };
         let (w_indep, w_epi) = if has_epi {
             (GEMME_EQ8_INDEP_WEIGHT, GEMME_EQ8_EPI_WEIGHT)
@@ -528,6 +694,8 @@ impl GemmeStreamingStats {
         let mut dms_delta_e_indep = vec![[0.0f32; 20]; self.c_len];
         let mut dms_delta_e_epistatic = vec![[0.0f32; 20]; self.c_len];
         let mut dms_delta_e_combined = vec![[0.0f32; 20]; self.c_len];
+        let mut e_epi_wtfree = vec![[0.0f32; 20]; self.c_len];
+        let mut e_ind_wtfree = vec![[0.0f32; 20]; self.c_len];
         for &c_u16 in &self.active_cols {
             let c = usize::from(c_u16);
             let q_aa = usize::from(self.q_norm[c]);
@@ -568,6 +736,12 @@ impl GemmeStreamingStats {
                     dms_delta_e_combined[c][a] = total;
                 }
             }
+
+            // Strictly WT-free LOO epistatic & homolog-only independent potentials (`INV-V30-WTFREE-GEMME`).
+            let (wtfree_epi, wtfree_ind) =
+                self.finalize_wtfree_column(c, t_c, has_epi, d_ceil, tau, log2_max_ng);
+            e_epi_wtfree[c] = wtfree_epi;
+            e_ind_wtfree[c] = wtfree_ind;
         }
 
         Some(GemmeEpistasisResult {
@@ -575,6 +749,8 @@ impl GemmeStreamingStats {
             dms_delta_e_indep,
             dms_delta_e_epistatic,
             dms_delta_e_combined,
+            e_epi_wtfree,
+            e_ind_wtfree,
         })
     }
 }
@@ -2307,6 +2483,158 @@ mod tests {
         assert!(
             e_intra_cast < -0.10 && e_intra_cast > e_unobserved,
             "unobserved S must be strictly negative and milder than cross-class P: s={e_intra_cast}, p={e_unobserved}"
+        );
+    }
+
+    fn build_wtfree_invariance_fixture() -> (Vec<u8>, Vec<f32>, Vec<Vec<u8>>) {
+        let l = 16usize;
+        let base_q: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).expect("aa")).collect();
+        let t_jet: Vec<f32> = (0..l)
+            .map(|i| {
+                if i == 15 {
+                    0.0
+                } else {
+                    (0.17 + 0.053 * (i as f32)).min(1.0)
+                }
+            })
+            .collect();
+        let mut homologs: Vec<Vec<u8>> = Vec::new();
+        for r in 0..10usize {
+            let mut row = base_q.clone();
+            if r == 0 {
+                row[5] = 11;
+            } else {
+                for c in 0..l {
+                    if (r + c) % 5 == 0 {
+                        row[c] = u8::try_from((usize::from(base_q[c]) + r + 1) % 20).expect("aa");
+                    }
+                }
+                if r == 2 {
+                    row[0] = FLAT_MSA_GAP_BYTE;
+                    row[1] = FLAT_MSA_GAP_BYTE;
+                    row[14] = FLAT_MSA_GAP_BYTE;
+                } else if r == 5 {
+                    row[12] = FLAT_MSA_GAP_BYTE;
+                    row[13] = FLAT_MSA_GAP_BYTE;
+                    row[5] = FLAT_MSA_GAP_BYTE;
+                } else if r == 8 {
+                    row[2] = FLAT_MSA_GAP_BYTE;
+                    row[3] = FLAT_MSA_GAP_BYTE;
+                }
+            }
+            homologs.push(row);
+        }
+        (base_q, t_jet, homologs)
+    }
+
+    fn assert_row_bit_identical(actual: &[f32; 20], expected: &[f32; 20], label: &str) {
+        let max_diff = actual
+            .iter()
+            .zip(expected.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_diff, 0.0, "{label}: max |Δ|={max_diff}");
+        for a in 0..20 {
+            assert_eq!(actual[a].to_bits(), expected[a].to_bits(), "{label} a={a}");
+        }
+    }
+
+    #[test]
+    fn gemme_wtfree_loo_bit_exact_q_invariance_both_scopes_with_gaps() {
+        let (base_q, t_jet, homologs) = build_wtfree_invariance_fixture();
+        let l = base_q.len();
+        let col_occ = vec![1.0f32; l];
+        for scope in [
+            GemmeDistanceScope::FullQuery,
+            GemmeDistanceScope::AlignedDomainColumns,
+        ] {
+            for &c_test in &[0usize, 5, 11, 15] {
+                let mut ref_epi: Option<[f32; 20]> = None;
+                let mut ref_ind: Option<[f32; 20]> = None;
+                for q_aa in 0u8..20u8 {
+                    let mut q_mut = base_q.clone();
+                    q_mut[c_test] = q_aa;
+                    let mut stats = GemmeStreamingStats::from_t_jet(
+                        q_mut,
+                        &col_occ,
+                        t_jet.clone(),
+                        scope,
+                        GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+                    )
+                    .expect("stats");
+                    for row in &homologs {
+                        stats.push_row(row);
+                    }
+                    let res = stats.finish().expect("finish");
+                    for c in 0..l {
+                        let m_epi = res.e_epi_wtfree[c].iter().copied().sum::<f32>() / 20.0;
+                        let m_ind = res.e_ind_wtfree[c].iter().copied().sum::<f32>() / 20.0;
+                        assert!(
+                            res.e_epi_wtfree[c].iter().all(|v| v.is_finite()) && m_epi.abs() < 1e-6
+                        );
+                        assert!(
+                            res.e_ind_wtfree[c].iter().all(|v| v.is_finite()) && m_ind.abs() < 1e-6
+                        );
+                    }
+                    if let Some(ref exp) = ref_epi {
+                        assert_row_bit_identical(
+                            &res.e_epi_wtfree[c_test],
+                            exp,
+                            &format!("{scope:?} col={c_test} q={q_aa} epi"),
+                        );
+                    } else {
+                        ref_epi = Some(res.e_epi_wtfree[c_test]);
+                    }
+                    if let Some(ref exp) = ref_ind {
+                        assert_row_bit_identical(
+                            &res.e_ind_wtfree[c_test],
+                            exp,
+                            &format!("{scope:?} col={c_test} q={q_aa} ind"),
+                        );
+                    } else {
+                        ref_ind = Some(res.e_ind_wtfree[c_test]);
+                    }
+                }
+                assert!(ref_epi.unwrap().iter().any(|&v| v.abs() > 1e-4));
+                assert!(ref_ind.unwrap().iter().any(|&v| v.abs() > 1e-4));
+            }
+        }
+    }
+
+    #[test]
+    fn gemme_wtfree_no_epi_emits_exact_zeros_while_preserving_ind() {
+        // Only 3 qualifying rows (< MIN_GEMME_GLOBAL_COV_ROWS = 4) -> !has_epi.
+        let q_norm = vec![0u8, 1, 2, 3, 4, 5];
+        let col_occ = vec![1.0f32; 6];
+        let t_jet = vec![0.8f32; 6];
+        let mut stats = GemmeStreamingStats::from_t_jet(
+            q_norm.clone(),
+            &col_occ,
+            t_jet,
+            GemmeDistanceScope::AlignedDomainColumns,
+            GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+        )
+        .expect("stats");
+        for r in 0..3usize {
+            let mut row = q_norm.clone();
+            row[0] = u8::try_from(7 + (r % 2)).expect("aa");
+            stats.push_row(&row);
+        }
+        let res = stats.finish().expect("finish");
+        for c in 0..6 {
+            assert_eq!(
+                res.e_epi_wtfree[c], [0.0f32; 20],
+                "col {c}: !has_epi must emit exact zero e_epi_wtfree"
+            );
+            let mean_ind: f32 = res.e_ind_wtfree[c].iter().copied().sum::<f32>() / 20.0;
+            assert!(
+                mean_ind.abs() < 1e-6,
+                "col {c}: e_ind_wtfree must remain zero-mean under !has_epi"
+            );
+        }
+        assert!(
+            res.e_ind_wtfree[0].iter().any(|&v| v.abs() > 1e-3),
+            "col 0: e_ind_wtfree must still carry homolog-only signal when !has_epi"
         );
     }
 }

@@ -1333,6 +1333,8 @@ pub(crate) enum VepShardFormatArg {
     V1,
     /// Multimodal 33-section `PVVSHD02` binary shard format
     V2,
+    /// Multimodal 35-section `PVVSHD03` binary shard format (`+2` WT-free LOO GEMME `f16` sections)
+    V3,
 }
 
 impl From<VepShardFormatArg> for pvault_vep_train::types::VepShardFormatVersion {
@@ -1340,6 +1342,7 @@ impl From<VepShardFormatArg> for pvault_vep_train::types::VepShardFormatVersion 
         match arg {
             VepShardFormatArg::V1 => Self::V1,
             VepShardFormatArg::V2 => Self::V2,
+            VepShardFormatArg::V3 => Self::V3,
         }
     }
 }
@@ -1412,7 +1415,7 @@ pub(crate) struct ExtractVepTrainArgs {
     /// Worker thread count for bounded Rayon feature extraction waves (default `6`)
     #[arg(long, default_value_t = 6)]
     pub(crate) threads: usize,
-    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`; default `v1`)
+    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`, `v3` = `PVVSHD03`; default `v1`)
     #[arg(long, value_enum, default_value_t = VepShardFormatArg::V1)]
     pub(crate) format: VepShardFormatArg,
     /// Emit structured JSON manifest summary to stdout
@@ -1449,7 +1452,7 @@ pub(crate) struct ExtractVepTargetsArgs {
     /// Worker thread count for parallel feature extraction (default `6`)
     #[arg(long, default_value_t = 6)]
     pub(crate) threads: usize,
-    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`; default `v1`)
+    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`, `v3` = `PVVSHD03`; default `v1`)
     #[arg(long, value_enum, default_value_t = VepShardFormatArg::V1)]
     pub(crate) format: VepShardFormatArg,
     /// Emit structured JSON resolution report to stdout

@@ -63,9 +63,13 @@ from .constants import (
     NUM_AA_CHANNELS,
     NUM_CV_FOLDS,
     NUM_INDEL_HMM_CHANNELS,
+    PVVEP02_DEFAULT_EVO_CTMC_K,
+    PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+    PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
     PVVEP02_DEFAULT_JS_SHRINK_K,
     PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVSHD_V2_VERSION,
+    PVVSHD_V3_VERSION,
     ResidueAuxBits,
 )
 from .dataset import PvvshdCorpus, PvvshdShard
@@ -182,13 +186,14 @@ def scan_v2_corpus_metadata(
     max_partner_nodes: int = MAX_PARTNER_RESIDUES,
     verify_checksums: bool = False,
 ) -> tuple[tuple[str, ...], list[V2SampleIndexMeta]]:
-    """Reads `PVVSHD02` record headers in a single pass, failing closed on `PVVSHD01` shards."""
+    """Reads `PVVSHD02`/`PVVSHD03` record headers in a single pass, failing closed on `PVVSHD01` shards."""
     root = Path(shard_dir)
     manifest_path = root / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("format_version") is not None and int(manifest["format_version"]) != PVVSHD_V2_VERSION:
+    allowed_versions = (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION)
+    if manifest.get("format_version") is not None and int(manifest["format_version"]) not in allowed_versions:
         raise ValueError(
-            f"train_v2 requires PVVSHD02 (format_version={PVVSHD_V2_VERSION}), "
+            f"train_v2 requires PVVSHD02/PVVSHD03 (format_version in {allowed_versions}), "
             f"got manifest format_version={manifest.get('format_version')} in {manifest_path}"
         )
     shard_files = tuple(str(entry["filename"]) for entry in manifest["shards"])
@@ -196,9 +201,9 @@ def scan_v2_corpus_metadata(
 
     for s_idx, fname in enumerate(shard_files):
         with PvvshdShard(root / fname, verify_checksums=verify_checksums) as shard:
-            if shard.format_version != PVVSHD_V2_VERSION:
+            if shard.format_version not in allowed_versions:
                 raise ValueError(
-                    f"train_v2 requires PVVSHD02 (format_version={PVVSHD_V2_VERSION}), "
+                    f"train_v2 requires PVVSHD02/PVVSHD03 (format_version in {allowed_versions}), "
                     f"got format_version={shard.format_version} in shard {fname!r}"
                 )
             n_rec = len(shard)
@@ -463,8 +468,18 @@ def preload_v2_dev_panel(
     tower_kind: IndependentTowerKind,
     model_cfg: Struct3dTowerV2Config | EvoTowerV2Config,
 ) -> PreloadedV2DevPanel:
-    """Loads `pvvshd02` disjoint dev records once at startup (fail-fast before Epoch 1)."""
-    ds = load_disjoint_dev_dataset(dev_dir, pvvshd_subdir="pvvshd02")
+    """Loads `pvvshd03`/`pvvshd02` disjoint dev records once at startup (fail-fast before Epoch 1)."""
+    dev_root = Path(dev_dir)
+    prefer_v3 = isinstance(model_cfg, EvoTowerV2Config) and model_cfg.use_gemme_wtfree
+    if prefer_v3 and (dev_root / "pvvshd03" / "manifest.json").is_file():
+        chosen_subdir = "pvvshd03"
+    elif (dev_root / "pvvshd02" / "manifest.json").is_file():
+        chosen_subdir = "pvvshd02"
+    elif (dev_root / "pvvshd03" / "manifest.json").is_file():
+        chosen_subdir = "pvvshd03"
+    else:
+        chosen_subdir = "pvvshd02"
+    ds = load_disjoint_dev_dataset(dev_dir, pvvshd_subdir=chosen_subdir)
     shard_dir = ds.pvvshd_dir if ds.pvvshd_dir is not None else ds.pvvshd01_dir
     drop_cfg = ModalityDropoutConfig()
 
@@ -473,9 +488,9 @@ def preload_v2_dev_panel(
     samples: list[Struct3dV2SampleRecord | EvoV2SampleRecord] = []
 
     with PvvshdCorpus(shard_dir) as corpus:
-        if corpus.format_version != PVVSHD_V2_VERSION:
+        if corpus.format_version not in (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION):
             raise ValueError(
-                f"--dev-dir pvvshd02 requires PVVSHD02 (format_version=2), "
+                f"--dev-dir {chosen_subdir} requires PVVSHD02/PVVSHD03 (format_version in (2, 3)), "
                 f"got format_version={corpus.format_version} in {shard_dir}"
             )
         for idx in range(len(corpus)):
@@ -1171,12 +1186,25 @@ def validate_v2_resume_compat(
                 f"--resume model_config mismatch on {key}: checkpoint has {saved_m.get(key)}, current has {cur_m[key]}"
             )
     if train_cfg.tower_kind is IndependentTowerKind.EVO_MSA:
-        for bkey in ("use_pssm_skip", "use_clade_skip", "use_pssm_blosum", "use_js_shrink"):
+        for bkey in (
+            "use_pssm_skip",
+            "use_clade_skip",
+            "use_pssm_blosum",
+            "use_js_shrink",
+            "use_gemme_wtfree",
+            "use_pssm_ctmc",
+            "use_fast_potts",
+        ):
             if bool(saved_m.get(bkey, False)) != bool(cur_m.get(bkey, False)):
                 raise ValueError(
                     f"--resume model_config mismatch on {bkey}: "
                     f"checkpoint has {saved_m.get(bkey, False)}, current has {cur_m.get(bkey, False)}"
                 )
+        if int(saved_m.get("j_low_rank", 0)) != int(cur_m.get("j_low_rank", 0)):
+            raise ValueError(
+                f"--resume model_config mismatch on j_low_rank: "
+                f"checkpoint has {saved_m.get('j_low_rank', 0)}, current has {cur_m.get('j_low_rank', 0)}"
+            )
 
     saved_t = ckpt.get("train_config", {})
     if int(saved_t.get("val_fold", -1)) != train_cfg.val_fold:
@@ -2020,6 +2048,45 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable signed depth- & t_jet-gated E_comb clade-jump/depth skip into EvoTowerV2 h_raw",
     )
+    parser.add_argument(
+        "--evo-gemme-wtfree",
+        action="store_true",
+        help="Enable EvoTowerV3 WT-free LOO GEMME inputs (119->159 dims) + non-negative bounded gemme_skip",
+    )
+    parser.add_argument(
+        "--evo-gemme-skip-hidden",
+        type=int,
+        default=PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+        help=f"Hidden width for EvoTowerV3 gemme_skip gate MLP (default: {PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN})",
+    )
+    parser.add_argument(
+        "--evo-gemme-skip-max-scale",
+        type=float,
+        default=PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
+        help=f"Max scale for EvoTowerV3 gemme_skip gate (default: {PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE})",
+    )
+    parser.add_argument(
+        "--evo-pssm-ctmc",
+        action="store_true",
+        help="Enable EvoTowerV3 per-site reversible CTMC exp(t_i Q) prior in pssm_skip (mutually exclusive with --evo-pssm-blosum)",
+    )
+    parser.add_argument(
+        "--evo-ctmc-k",
+        type=float,
+        default=PVVEP02_DEFAULT_EVO_CTMC_K,
+        help=f"Site-local effective depth scale k_ctmc for t_i = k/(N_eff_i + k) (default: {PVVEP02_DEFAULT_EVO_CTMC_K})",
+    )
+    parser.add_argument(
+        "--evo-fast-potts",
+        action="store_true",
+        help="Enable Speedup A+B canonical 210+190 pre-DC head_j2 + fused (1+H) Potts loss (zero dense J_ij in train)",
+    )
+    parser.add_argument(
+        "--evo-j-low-rank",
+        type=int,
+        default=0,
+        help="Enable Speedup C low-rank reciprocal bilinear J_ij (0=dense, 8=Arm B r=8)",
+    )
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--lr-min", type=float, default=2.0e-5)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -2099,6 +2166,13 @@ def _cli() -> None:
             use_js_shrink=bool(args.evo_js_shrink),
             js_shrink_k=float(args.evo_js_shrink_k),
             use_clade_skip=bool(args.evo_clade_skip),
+            use_gemme_wtfree=bool(args.evo_gemme_wtfree),
+            gemme_skip_hidden=int(args.evo_gemme_skip_hidden),
+            gemme_skip_max_scale=float(args.evo_gemme_skip_max_scale),
+            use_pssm_ctmc=bool(args.evo_pssm_ctmc),
+            ctmc_k=float(args.evo_ctmc_k),
+            use_fast_potts=bool(args.evo_fast_potts),
+            j_low_rank=int(args.evo_j_low_rank),
         )
 
     base_lw = V2LossWeights.for_tower(tower_kind)

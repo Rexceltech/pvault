@@ -584,6 +584,8 @@ fn extract_one_candidate(
         cofactor_geom_f16: s_aux.cofactor_pocket.geom_f16,
         closure_3d_f16: s_aux.closure_geom.closure_3d_f16,
         indel_ss_class_u8: s_aux.closure_geom.indel_ss_class_u8,
+        evo_gemme_epi_f16: msa.evo_gemme_epi_f16,
+        evo_gemme_ind_f16: msa.evo_gemme_ind_f16,
     }))
 }
 

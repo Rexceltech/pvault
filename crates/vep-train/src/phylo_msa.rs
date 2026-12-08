@@ -21,10 +21,10 @@ use pvault_core::types::{
 };
 use pvault_query::dms_scoring::vep_features::{
     BitmaskMiScratch, Shell0AnchorPolicy, TierPhyloShellSink, TierPhyloSummaryInput,
-    append_bitmask_apc_mi_csr, append_tier_clade_jump_and_depth, build_centroid_to_anchor_map,
-    compute_row_identity_to_anchor, decode_delta_record_cols_and_ins,
+    append_bitmask_apc_mi_csr, append_gemme_wtfree_f16, append_tier_clade_jump_and_depth,
+    build_centroid_to_anchor_map, compute_row_identity_to_anchor, decode_delta_record_cols_and_ins,
     deterministic_homolog_permutation, stride_sample_member_ids,
-    summarize_tier_per_residue_scalars_into, summarize_tier_phylo_shells_into,
+    summarize_tier_per_residue_scalars_with_gemme_into, summarize_tier_phylo_shells_into,
 };
 use pvault_query::reader::conservation::compute_ekeberg_weights_and_neff;
 use pvault_storage::backend::VaultStorage;
@@ -161,6 +161,14 @@ pub struct ExtractedPhyloMsa {
     pub evo_clade_depth_u8: Vec<u8>,
     /// `PVVSHD02` sections `#24..#26`: Full-tier clade-weighted affine Durbin indel targets. Empty in `V1`.
     pub affine_indel: AffineIndelSiteTargets,
+    /// `PVVSHD03` section `#33`: `[num_distinct_tiers * L * 20]` `f16` strictly WT-free LOO GEMME
+    /// epistatic potential (zeros when GEMME abstains). Empty in `V1`/`V2`.
+    pub evo_gemme_epi_f16: Vec<u16>,
+    /// `PVVSHD03` section `#34`: `[num_distinct_tiers * L * 20]` `f16` strictly WT-free homolog-only
+    /// GEMME independent potential (zeros when GEMME abstains). Empty in `V1`/`V2`.
+    pub evo_gemme_ind_f16: Vec<u16>,
+    /// `true` iff at least one distinct tier produced non-zero WT-free GEMME tracks (`PVVSHD03`).
+    pub has_gemme_wtfree: bool,
 }
 
 impl ExtractedPhyloMsa {
@@ -180,6 +188,9 @@ impl ExtractedPhyloMsa {
         }
         if self.affine_indel.has_any_valid {
             aux_flags.insert(AuxPresenceFlags::HAS_INDEL_HMM);
+        }
+        if self.has_gemme_wtfree {
+            aux_flags.insert(AuxPresenceFlags::HAS_GEMME_WTFREE);
         }
     }
 }
@@ -634,7 +645,7 @@ fn commit_or_rollback_projected_row(
         if scratch.ins_buf[c_col] != 0 {
             scratch.proj_ins_buf[qi] = 1;
         }
-        if format == VepShardFormatVersion::V2 {
+        if format.has_v2_tracks() {
             let rlen = scratch.ins_run_len_buf[c_col];
             if rlen > 0 {
                 scratch.proj_ins_run_len_buf[qi] =
@@ -659,7 +670,7 @@ fn commit_or_rollback_projected_row(
     scratch
         .flat_ins
         .extend_from_slice(&scratch.proj_ins_buf[..anchor_row_len]);
-    if format == VepShardFormatVersion::V2 {
+    if format.has_v2_tracks() {
         scratch
             .row_ins_run_len
             .extend_from_slice(&scratch.proj_ins_run_len_buf[..anchor_row_len]);
@@ -711,16 +722,18 @@ fn decode_and_push_member_row<S: VaultStorage>(
                         &mut scratch.ins_buf,
                     )
                     .is_ok(),
-                    VepShardFormatVersion::V2 => decode_delta_record_cols_and_ins_v2(
-                        &ctx,
-                        rec,
-                        dctx.c_to_q,
-                        &mut scratch.col_buf,
-                        &mut scratch.ins_buf,
-                        &mut scratch.ins_run_len_buf,
-                        &mut scratch.row_ins_events,
-                    )
-                    .is_ok(),
+                    VepShardFormatVersion::V2 | VepShardFormatVersion::V3 => {
+                        decode_delta_record_cols_and_ins_v2(
+                            &ctx,
+                            rec,
+                            dctx.c_to_q,
+                            &mut scratch.col_buf,
+                            &mut scratch.ins_buf,
+                            &mut scratch.ins_run_len_buf,
+                            &mut scratch.row_ins_events,
+                        )
+                        .is_ok()
+                    }
                 }
             } else {
                 false
@@ -967,7 +980,7 @@ fn extract_tier_shells_and_scalars(
 ) {
     let anchor_policy = match format {
         VepShardFormatVersion::V1 => Shell0AnchorPolicy::IncludeAnchorForLegacyShards,
-        VepShardFormatVersion::V2 => Shell0AnchorPolicy::ExcludeAnchor,
+        VepShardFormatVersion::V2 | VepShardFormatVersion::V3 => Shell0AnchorPolicy::ExcludeAnchor,
     };
     let summary_in = TierPhyloSummaryInput {
         anchor: inp.anchor,
@@ -988,16 +1001,28 @@ fn extract_tier_shells_and_scalars(
     let scalar_base = out.phylo_tier_scalars_f16.len();
     out.phylo_tier_scalars_f16
         .resize(scalar_base + l_cols * NUM_TIER_SCALAR_CHANNELS, 0);
-    summarize_tier_per_residue_scalars_into(&summary_in, |c, col_f16, _has_col| {
-        let dst = scalar_base + c * NUM_TIER_SCALAR_CHANNELS;
-        out.phylo_tier_scalars_f16[dst..dst + NUM_TIER_SCALAR_CHANNELS].copy_from_slice(&col_f16);
-    });
-    if format == VepShardFormatVersion::V2 {
+    let gemme_res =
+        summarize_tier_per_residue_scalars_with_gemme_into(&summary_in, |c, col_f16, _has_col| {
+            let dst = scalar_base + c * NUM_TIER_SCALAR_CHANNELS;
+            out.phylo_tier_scalars_f16[dst..dst + NUM_TIER_SCALAR_CHANNELS]
+                .copy_from_slice(&col_f16);
+        });
+    if format.has_v2_tracks() {
         append_tier_clade_jump_and_depth(
             &summary_in,
             &mut out.evo_clade_jump_u8,
             &mut out.evo_clade_depth_u8,
         );
+    }
+    if format.has_v3_gemme_wtfree()
+        && append_gemme_wtfree_f16(
+            l_cols,
+            gemme_res.as_ref(),
+            &mut out.evo_gemme_epi_f16,
+            &mut out.evo_gemme_ind_f16,
+        )
+    {
+        out.has_gemme_wtfree = true;
     }
 }
 
@@ -1103,7 +1128,7 @@ fn compute_clade_balanced_deep_targets_and_kingdom_rate(
         summarize_deep_target_column(c, inp, &clade_w, &row_kingdom, out);
     }
 
-    if inp.format == VepShardFormatVersion::V2 {
+    if inp.format.has_v2_tracks() {
         out.affine_indel = compute_full_tier_affine_indel_targets(inp, &clade_w);
     }
 }
@@ -1664,6 +1689,45 @@ mod tests {
         (anchor, flat_msa, flat_ins, tax_ids)
     }
 
+    fn assert_v3_gemme_wtfree_train_inf_parity(
+        train_res: &ExtractedPhyloMsa,
+        inf_res: &pvault_query::dms_scoring::vep_features::OwnedPvvepPhyloMsa,
+        dt_full: usize,
+        l: usize,
+        n_rows: usize,
+    ) {
+        let g_base = dt_full * l * NUM_AA_CHANNELS;
+        assert_eq!(
+            inf_res.gemme_epi_wtfree_f16.as_slice(),
+            &train_res.evo_gemme_epi_f16[g_base..g_base + l * NUM_AA_CHANNELS],
+            "V3 n_rows={n_rows}: full-tier WT-free GEMME epi f16 bits mismatch"
+        );
+        assert_eq!(
+            inf_res.gemme_ind_wtfree_f16.as_slice(),
+            &train_res.evo_gemme_ind_f16[g_base..g_base + l * NUM_AA_CHANNELS],
+            "V3 n_rows={n_rows}: full-tier WT-free GEMME ind f16 bits mismatch"
+        );
+        if n_rows < 8 {
+            assert!(!train_res.has_gemme_wtfree);
+            assert!(train_res.evo_gemme_epi_f16.iter().all(|&b| b == 0));
+            assert!(train_res.evo_gemme_ind_f16.iter().all(|&b| b == 0));
+        } else {
+            assert!(train_res.has_gemme_wtfree);
+            assert!(
+                inf_res
+                    .gemme_epi_wtfree_f16
+                    .iter()
+                    .any(|&b| (b & 0x7FFF) != 0)
+            );
+            assert!(
+                inf_res
+                    .gemme_ind_wtfree_f16
+                    .iter()
+                    .any(|&b| (b & 0x7FFF) != 0)
+            );
+        }
+    }
+
     #[test]
     fn train_vs_inference_full_tier_shells_and_scalars_are_bit_exact() {
         use pvault_query::dms_scoring::vep_features::{
@@ -1672,13 +1736,14 @@ mod tests {
 
         // Test both entropy-fallback (`n_rows = 6 < MIN_GEMME_SAMPLED_ROWS`) and full GEMME
         // `t_jet` (`n_rows = 40 >= MIN_GEMME_SAMPLED_ROWS`) across all 3 identity shells, gaps,
-        // and insertions for BOTH V1 (`IncludeAnchorForLegacyShards`) and V2 (`ExcludeAnchor`).
+        // and insertions for V1, V2, and V3.
         for (format, policy) in [
             (
                 VepShardFormatVersion::V1,
                 Shell0AnchorPolicy::IncludeAnchorForLegacyShards,
             ),
             (VepShardFormatVersion::V2, Shell0AnchorPolicy::ExcludeAnchor),
+            (VepShardFormatVersion::V3, Shell0AnchorPolicy::ExcludeAnchor),
         ] {
             for n_rows in [6usize, 40usize] {
                 let l = 24usize;
@@ -1701,16 +1766,10 @@ mod tests {
                 )
                 .expect("inference summary");
 
-                // Full tier is always the last distinct tier (`dt_full = num_distinct_tiers - 1`).
                 let dt_full = usize::from(train_res.num_distinct_tiers) - 1;
                 let full_neff_f16 = train_res.n_eff_tier_f16[MsaDepthTier::Full as usize];
-                assert_eq!(
-                    f32_to_f16_bits(inf_res.n_eff_full),
-                    full_neff_f16,
-                    "format={format:?}, n_rows={n_rows}: full-tier n_eff f16 bits must match bit-for-bit"
-                );
+                assert_eq!(f32_to_f16_bits(inf_res.n_eff_full), full_neff_f16);
 
-                // Walk populated shell blocks in `train_res.phylo_shells_u8` up to `dt_full`.
                 let mut train_block_idx = 0usize;
                 for bit in 0..(dt_full * NUM_PHYLO_SHELLS) {
                     if (train_res.shell_present_mask & (1u16 << bit)) != 0 {
@@ -1720,31 +1779,22 @@ mod tests {
                 for s_idx in 0..NUM_PHYLO_SHELLS {
                     let bit = dt_full * NUM_PHYLO_SHELLS + s_idx;
                     let train_present = (train_res.shell_present_mask & (1u16 << bit)) != 0;
-                    assert_eq!(
-                        inf_res.shell_profiles_u8[s_idx].is_some(),
-                        train_present,
-                        "format={format:?}, n_rows={n_rows}, shell={s_idx}: presence mismatch"
-                    );
+                    assert_eq!(inf_res.shell_profiles_u8[s_idx].is_some(), train_present);
                     if train_present {
                         assert_eq!(
                             f32_to_f16_bits(inf_res.shell_log1p_neff[s_idx]),
                             train_res.shell_log1p_neff_f16[bit],
-                            "format={format:?}, n_rows={n_rows}, shell={s_idx}: log1p(neff) f16 bits mismatch"
                         );
                         let off = train_block_idx * l * NUM_AA_CHANNELS;
                         let train_prof = &train_res.phylo_shells_u8[off..off + l * NUM_AA_CHANNELS];
                         let inf_prof = inf_res.shell_profiles_u8[s_idx]
                             .as_deref()
                             .expect("present shell profile");
-                        assert_eq!(
-                            inf_prof, train_prof,
-                            "format={format:?}, n_rows={n_rows}, shell={s_idx}: quantized u8 simplex profile mismatch"
-                        );
+                        assert_eq!(inf_prof, train_prof);
                         train_block_idx += 1;
                     }
                 }
 
-                // Per-residue scalars must match bit-for-bit in IEEE-754 f16 representation.
                 let scalar_base = dt_full * l * NUM_TIER_SCALAR_CHANNELS;
                 let train_scalars_f16 = &train_res.phylo_tier_scalars_f16
                     [scalar_base..scalar_base + l * NUM_TIER_SCALAR_CHANNELS];
@@ -1753,10 +1803,12 @@ mod tests {
                     .iter()
                     .map(|&v| f32_to_f16_bits(v))
                     .collect();
-                assert_eq!(
-                    inf_scalars_f16, train_scalars_f16,
-                    "format={format:?}, n_rows={n_rows}: per-residue scalar f16 bits mismatch"
-                );
+                assert_eq!(inf_scalars_f16, train_scalars_f16);
+                if format == VepShardFormatVersion::V3 {
+                    assert_v3_gemme_wtfree_train_inf_parity(
+                        &train_res, &inf_res, dt_full, l, n_rows,
+                    );
+                }
             }
         }
     }

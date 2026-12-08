@@ -10,8 +10,9 @@ use super::features::{
 };
 use super::format::{PvvepLayerNormView, PvvepLayerView, PvvepLinearView};
 use super::format_v2::{
-    Pvvep02CladeSkipView, Pvvep02EvoConfig, Pvvep02EvoMemberView, Pvvep02FusionConfig,
-    Pvvep02PssmSkipView, Pvvep02Struct3dConfig, Pvvep02Struct3dMemberView, Pvvep02WeightsView,
+    Pvvep02CladeSkipView, Pvvep02CouplingHeadView, Pvvep02EvoConfig, Pvvep02EvoMemberView,
+    Pvvep02FusionConfig, Pvvep02GemmeSkipView, Pvvep02PssmPriorView, Pvvep02PssmSkipView,
+    Pvvep02Struct3dConfig, Pvvep02Struct3dMemberView, Pvvep02WeightsView,
 };
 use super::kernel::{
     EDGE_TILE_RESIDUES, OVERSIZED_SCRATCH_SEQ_LEN, RECIP_PAIR_BATCH, add_row_in_place_8,
@@ -21,18 +22,20 @@ use super::kernel::{
 use super::types::{
     CofactorPocketBits, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS,
     NUM_TIER_SCALAR_CHANNELS, PVVEP02_EVO_CLADE_DEPTH_DIM, PVVEP02_EVO_CLADE_JUMP_DIM,
-    PVVEP02_EVO_EDGE_SCALAR_DIM, PVVEP02_EVO_MSA_ALL_DIM, PVVEP02_EVO_MSA_SHELL_DIM,
-    PVVEP02_EVO_NODE_IN_DIM, PVVEP02_EVO_SKIP_GATE_IN_DIM, PVVEP02_INDEL_SS_CA_BRIDGE_VALID_BIT,
-    PVVEP02_INDEL_SS_CLASS_MAX, PVVEP02_NUM_CLOSURE_3D_CHANNELS,
-    PVVEP02_NUM_COFACTOR_GEOM_CHANNELS, PVVEP02_NUM_INDEL_HMM_CHANNELS,
-    PVVEP02_STRUCT3D_BASE_NODE_DIM, PVVEP02_STRUCT3D_EDGE_SCALAR_DIM, PVVEP02_STRUCT3D_NODE_IN_DIM,
-    Pvvep02EvoCladeExtra, Pvvep02FusionMode, Pvvep02Struct3dExtra, PvvepError, PvvepModalityRegime,
+    PVVEP02_EVO_EDGE_SCALAR_DIM, PVVEP02_EVO_GEMME_CLAMP_ABS, PVVEP02_EVO_MSA_ALL_DIM,
+    PVVEP02_EVO_MSA_SHELL_DIM, PVVEP02_EVO_NODE_IN_DIM, PVVEP02_EVO_SKIP_GATE_IN_DIM,
+    PVVEP02_INDEL_SS_CA_BRIDGE_VALID_BIT, PVVEP02_INDEL_SS_CLASS_MAX,
+    PVVEP02_NUM_CLOSURE_3D_CHANNELS, PVVEP02_NUM_COFACTOR_GEOM_CHANNELS,
+    PVVEP02_NUM_INDEL_HMM_CHANNELS, PVVEP02_STRUCT3D_BASE_NODE_DIM,
+    PVVEP02_STRUCT3D_EDGE_SCALAR_DIM, PVVEP02_STRUCT3D_NODE_IN_DIM, Pvvep02EvoCladeExtra,
+    Pvvep02FusionMode, Pvvep02Struct3dExtra, PvvepError, PvvepModalityRegime, PvvepPhyloMsaInput,
     PvvepProteinInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE, VEP_DEFAULT_NUM_RBF,
     VEP_NUM_PAIR_ATOMS, VEP_SE3_EDGE_DIM, f16_bits_to_f32, unpack_dssp_3di_u8,
 };
 use crate::simd::blis_gemm::{
     gelu_in_place, layer_norm_in_place_eps, matmul_nt_packed, sigmoid_f32, sigmoid_in_place,
 };
+use core::num::NonZeroU8;
 use std::collections::BinaryHeap;
 
 const S3D_OFF_COORD_MASK: usize = 34;
@@ -136,6 +139,10 @@ pub struct Pvvep02Scratch {
     j_e_batch: Vec<f32>,
     j_mid_batch: Vec<f32>,
     j_raw_batch: Vec<f32>,
+    j_pair_plus: Vec<f32>,
+    j_pair_minus: Vec<f32>,
+    j_c_sym_batch: Vec<f32>,
+    j_c_anti_batch: Vec<f32>,
     // Multi-member f64 accumulators (allocated strictly when num_members > 1)
     h_acc: Vec<f64>,
     j_acc: Vec<f64>,
@@ -317,6 +324,24 @@ fn validate_evo_inputs(
                 field: "evo_clade_extra.evo_clade_depth_u8",
                 actual: d.len(),
                 expected: l * PVVEP02_EVO_CLADE_DEPTH_DIM,
+            });
+        }
+        if let Some(epi) = ce.gemme_epi_wtfree_f16
+            && epi.len() != l * NUM_AA_CHANNELS
+        {
+            return Err(PvvepError::FeatureShapeMismatch {
+                field: "evo_clade_extra.gemme_epi_wtfree_f16",
+                actual: epi.len(),
+                expected: l * NUM_AA_CHANNELS,
+            });
+        }
+        if let Some(ind) = ce.gemme_ind_wtfree_f16
+            && ind.len() != l * NUM_AA_CHANNELS
+        {
+            return Err(PvvepError::FeatureShapeMismatch {
+                field: "evo_clade_extra.gemme_ind_wtfree_f16",
+                actual: ind.len(),
+                expected: l * NUM_AA_CHANNELS,
             });
         }
     }
@@ -1263,6 +1288,223 @@ fn eval_v2_reciprocal_j_head(
     }
 }
 
+/// Reconstructs one canonical pair `J_ij = U_dc @ C @ U_dc^T` on stack into `j_out_f32` or `j_acc`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Zero-alloc stack-only low-rank bilinear reconstruction per canonical pair"
+)]
+fn reconstruct_low_rank_pair_into_j(
+    r: usize,
+    u_dc: &[f32],
+    c_sym_row: &[f32],
+    c_anti_row: Option<&[f32]>,
+    off_fwd: usize,
+    off_rev: usize,
+    j_scale: Option<f32>,
+    accumulate_f64: bool,
+    j_acc: &mut [f64],
+    j_out_f32: &mut [f32],
+) {
+    let mut c_mat = [[0.0_f32; NUM_AA_CHANNELS]; NUM_AA_CHANNELS];
+    let mut pos = 0usize;
+    for a in 0..r {
+        for b in a..r {
+            let v = c_sym_row[pos];
+            c_mat[a][b] = v;
+            c_mat[b][a] = v;
+            pos += 1;
+        }
+    }
+    if let Some(anti_row) = c_anti_row {
+        let mut pos_a = 0usize;
+        for a in 0..r {
+            for b in (a + 1)..r {
+                let v = anti_row[pos_a];
+                c_mat[a][b] += v;
+                c_mat[b][a] -= v;
+                pos_a += 1;
+            }
+        }
+    }
+
+    let mut tmp = [[0.0_f32; NUM_AA_CHANNELS]; NUM_AA_CHANNELS];
+    for a in 0..NUM_AA_CHANNELS {
+        let u_row = &u_dc[a * r..(a + 1) * r];
+        for k in 0..r {
+            let mut acc = 0.0_f32;
+            for m in 0..r {
+                acc = u_row[m].mul_add(c_mat[m][k], acc);
+            }
+            tmp[a][k] = acc;
+        }
+    }
+
+    for a in 0..NUM_AA_CHANNELS {
+        for b in 0..NUM_AA_CHANNELS {
+            let ub = &u_dc[b * r..(b + 1) * r];
+            let mut acc = 0.0_f32;
+            for k in 0..r {
+                acc = tmp[a][k].mul_add(ub[k], acc);
+            }
+            let s_val = j_scale.map_or(acc, |s| acc * s);
+            if accumulate_f64 {
+                let v = f64::from(s_val);
+                j_acc[off_fwd + a * NUM_AA_CHANNELS + b] += v;
+                j_acc[off_rev + b * NUM_AA_CHANNELS + a] += v;
+            } else {
+                j_out_f32[off_fwd + a * NUM_AA_CHANNELS + b] = s_val;
+                j_out_f32[off_rev + b * NUM_AA_CHANNELS + a] = s_val;
+            }
+        }
+    }
+}
+
+/// Evaluates `v3.0` low-rank reciprocal bilinear coupling head (`U_dc C_ij U_dc^T`) strictly over
+/// canonical reciprocal pairs `(i < j)` in `scratch.recip_pairs` using stack `[20x20]` temporaries,
+/// preserving exact `J_ji = J_ij^T` reciprocity and exact double-centering by construction.
+fn split_recip_pair_midpoints(
+    j_mid_batch: &[f32],
+    bp: usize,
+    jh: usize,
+    has_anti: bool,
+    j_pair_plus: &mut [f32],
+    j_pair_minus: &mut [f32],
+) {
+    for idx in 0..bp {
+        let u_fwd = &j_mid_batch[(2 * idx) * jh..(2 * idx + 1) * jh];
+        let u_rev = &j_mid_batch[(2 * idx + 1) * jh..(2 * idx + 2) * jh];
+        let plus = &mut j_pair_plus[idx * jh..(idx + 1) * jh];
+        for c in 0..jh {
+            plus[c] = f32::midpoint(u_fwd[c], u_rev[c]);
+        }
+        if has_anti {
+            let minus = &mut j_pair_minus[idx * jh..(idx + 1) * jh];
+            for c in 0..jh {
+                minus[c] = 0.5_f32 * (u_fwd[c] - u_rev[c]);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Reciprocal-pair batched low-rank bilinear Potts J_ij head for EvoTowerV3"
+)]
+fn eval_v2_reciprocal_j_head_low_rank(
+    out_edge_ln: PvvepLayerNormView<'_>,
+    head_j1: PvvepLinearView<'_>,
+    rank: NonZeroU8,
+    u_dc: &[f32],
+    head_c_sym: PvvepLinearView<'_>,
+    head_c_anti: Option<PvvepLinearView<'_>>,
+    dims: MpnnLayerDims,
+    e_row_stride_k: usize,
+    out_k: usize,
+    j_scale: Option<f32>,
+    accumulate_f64: bool,
+    scratch: &mut Pvvep02Scratch,
+    j_out_f32: &mut [f32],
+) {
+    let n_pairs = scratch.recip_pairs.len();
+    if n_pairs == 0 || j_scale.is_some_and(|s| s == 0.0_f32) {
+        return;
+    }
+    let (d, jh, eps) = (dims.hidden_dim, dims.j_head_hidden, dims.ln_eps);
+    let r = usize::from(rank.get());
+    let (sym_dim, anti_dim) = (r * (r + 1) / 2, r * (r - 1) / 2);
+
+    let max_bp = RECIP_PAIR_BATCH.min(n_pairs);
+    scratch.j_e_batch.resize(max_bp * 2 * d, 0.0_f32);
+    scratch.j_mid_batch.resize(max_bp * 2 * jh, 0.0_f32);
+    scratch.j_pair_plus.resize(max_bp * jh, 0.0_f32);
+    scratch.j_c_sym_batch.resize(max_bp * sym_dim, 0.0_f32);
+    if anti_dim > 0 {
+        scratch.j_pair_minus.resize(max_bp * jh, 0.0_f32);
+        scratch.j_c_anti_batch.resize(max_bp * anti_dim, 0.0_f32);
+    }
+
+    let mut p0 = 0usize;
+    while p0 < n_pairs {
+        let p1 = (p0 + RECIP_PAIR_BATCH).min(n_pairs);
+        let bp = p1 - p0;
+        let rows = bp * 2;
+
+        for idx in 0..bp {
+            let (i_u32, s_u16, j_u32, t_u16) = scratch.recip_pairs[p0 + idx];
+            let e_fwd = (i_u32 as usize) * e_row_stride_k + usize::from(s_u16);
+            let e_rev = (j_u32 as usize) * e_row_stride_k + usize::from(t_u16);
+            let dst_fwd = &mut scratch.j_e_batch[(2 * idx) * d..(2 * idx + 1) * d];
+            dst_fwd.copy_from_slice(&scratch.e[e_fwd * d..(e_fwd + 1) * d]);
+            layer_norm_in_place_eps(dst_fwd, out_edge_ln.weight, out_edge_ln.bias, eps);
+            let dst_rev = &mut scratch.j_e_batch[(2 * idx + 1) * d..(2 * idx + 2) * d];
+            dst_rev.copy_from_slice(&scratch.e[e_rev * d..(e_rev + 1) * d]);
+            layer_norm_in_place_eps(dst_rev, out_edge_ln.weight, out_edge_ln.bias, eps);
+        }
+
+        matmul_nt_packed(
+            &scratch.j_e_batch[..rows * d],
+            head_j1.as_packed(),
+            head_j1.bias,
+            &mut scratch.j_mid_batch[..rows * jh],
+            rows,
+            false,
+        );
+        gelu_in_place(&mut scratch.j_mid_batch[..rows * jh]);
+        split_recip_pair_midpoints(
+            &scratch.j_mid_batch,
+            bp,
+            jh,
+            anti_dim > 0,
+            &mut scratch.j_pair_plus,
+            &mut scratch.j_pair_minus,
+        );
+
+        matmul_nt_packed(
+            &scratch.j_pair_plus[..bp * jh],
+            head_c_sym.as_packed(),
+            head_c_sym.bias,
+            &mut scratch.j_c_sym_batch[..bp * sym_dim],
+            bp,
+            false,
+        );
+        let has_anti = head_c_anti.is_some() && anti_dim > 0;
+        if let Some(c_anti_lin) = head_c_anti
+            && anti_dim > 0
+        {
+            matmul_nt_packed(
+                &scratch.j_pair_minus[..bp * jh],
+                c_anti_lin.as_packed(),
+                None,
+                &mut scratch.j_c_anti_batch[..bp * anti_dim],
+                bp,
+                false,
+            );
+        }
+
+        for idx in 0..bp {
+            let (i_u32, s_u16, j_u32, t_u16) = scratch.recip_pairs[p0 + idx];
+            let off_fwd = ((i_u32 as usize) * out_k + usize::from(s_u16)) * 400;
+            let off_rev = ((j_u32 as usize) * out_k + usize::from(t_u16)) * 400;
+            let c_sym_row = &scratch.j_c_sym_batch[idx * sym_dim..(idx + 1) * sym_dim];
+            let c_anti_row =
+                has_anti.then(|| &scratch.j_c_anti_batch[idx * anti_dim..(idx + 1) * anti_dim]);
+            reconstruct_low_rank_pair_into_j(
+                r,
+                u_dc,
+                c_sym_row,
+                c_anti_row,
+                off_fwd,
+                off_rev,
+                j_scale,
+                accumulate_f64,
+                &mut scratch.j_acc,
+                j_out_f32,
+            );
+        }
+        p0 = p1;
+    }
+}
+
 /// Single source of truth for per-column active-tier `N_eff` (`INV-V21-NEFF-PARITY`).
 ///
 /// Matches `model_v2.py::_compute_active_tier_neff_torch`:
@@ -1283,10 +1525,10 @@ fn compute_active_tier_neff_col(nf: &[f32]) -> f32 {
 
 /// Single source of truth for protein-level active-tier `N_eff = max_i neff_col[i]` (`0.0` on orphans).
 #[inline]
-fn compute_active_tier_neff_prot(seq_len: usize, node_in: &[f32]) -> f32 {
+fn compute_active_tier_neff_prot(seq_len: usize, node_in_dim: usize, node_in: &[f32]) -> f32 {
     let mut neff_prot = 0.0_f32;
     for q in 0..seq_len {
-        let nf = &node_in[q * PVVEP02_EVO_NODE_IN_DIM..(q + 1) * PVVEP02_EVO_NODE_IN_DIM];
+        let nf = &node_in[q * node_in_dim..(q + 1) * node_in_dim];
         let nc = compute_active_tier_neff_col(nf);
         if nc > neff_prot {
             neff_prot = nc;
@@ -1297,6 +1539,7 @@ fn compute_active_tier_neff_prot(seq_len: usize, node_in: &[f32]) -> f32 {
 
 fn eval_evo_skip_gate_mlp(
     seq_len: usize,
+    node_in_dim: usize,
     hidden: usize,
     out_dim: usize,
     fc1: PvvepLinearView<'_>,
@@ -1309,7 +1552,7 @@ fn eval_evo_skip_gate_mlp(
     scratch.skip_gate_mid.resize(seq_len * hidden, 0.0_f32);
     scratch.skip_gate_out.resize(seq_len * out_dim, 0.0_f32);
     for q in 0..seq_len {
-        let nf = &scratch.node_in[q * PVVEP02_EVO_NODE_IN_DIM..(q + 1) * PVVEP02_EVO_NODE_IN_DIM];
+        let nf = &scratch.node_in[q * node_in_dim..(q + 1) * node_in_dim];
         let gi = &mut scratch.skip_gate_in
             [q * PVVEP02_EVO_SKIP_GATE_IN_DIM..(q + 1) * PVVEP02_EVO_SKIP_GATE_IN_DIM];
         gi[0] = nf[63];
@@ -1391,18 +1634,114 @@ fn blend_pssm_blosum(
     ps
 }
 
-/// Adds `EvoTowerV2` depth- & `t_jet`-gated 3-shell log-profile PSSM skip directly into `h_raw`
-/// (`[L * 20]`) strictly in `f32`, with optional stack-allocated `v2.1` `20x20` row-stochastic
-/// BLOSUM62 transition blending (`model_v2.py::_compute_pssm_skip_logits`), zeroed on masked cols.
+struct PrecomputedCtmc<'a> {
+    k_ctmc: f32,
+    eigvecs_v: &'a [f32],
+    eigvals_lambda: &'a [f32],
+    pi_sqrt: [f32; NUM_AA_CHANNELS],
+    pi_inv_sqrt: [f32; NUM_AA_CHANNELS],
+}
+
+/// Zero-alloc stack-only per-site reversible CTMC transition `p_smooth = max((p_norm * pi^{-1/2} V exp(t_i lam) V^T) * pi^{1/2}, 0)`.
+#[inline]
+fn apply_reversible_ctmc_prior(
+    p_norm: &[f32; NUM_AA_CHANNELS],
+    neff_col: f32,
+    gap_frac_raw: f32,
+    ctmc: &PrecomputedCtmc<'_>,
+) -> [f32; NUM_AA_CHANNELS] {
+    let gap_frac = if gap_frac_raw.is_finite() {
+        gap_frac_raw.clamp(0.0_f32, 1.0_f32)
+    } else {
+        0.0_f32
+    };
+    let neff_site = neff_col * (1.0_f32 - gap_frac);
+    let t_i = ctmc.k_ctmc / (neff_site + ctmc.k_ctmc);
+
+    // c = V^T @ (p_norm * pi^{-1/2}), i.e. c[k] = sum_a u[a] * V[a, k]
+    let mut c = [0.0_f32; NUM_AA_CHANNELS];
+    for a in 0..NUM_AA_CHANNELS {
+        let ua = p_norm[a] * ctmc.pi_inv_sqrt[a];
+        let v_row = &ctmc.eigvecs_v[a * NUM_AA_CHANNELS..(a + 1) * NUM_AA_CHANNELS];
+        for k in 0..NUM_AA_CHANNELS {
+            c[k] = ua.mul_add(v_row[k], c[k]);
+        }
+    }
+    for k in 0..NUM_AA_CHANNELS {
+        c[k] *= (t_i * ctmc.eigvals_lambda[k]).exp();
+    }
+
+    // p_smooth[b] = max((sum_k c[k] * V[b, k]) * pi^{1/2}[b], 0.0)
+    let mut p_smooth = [0.0_f32; NUM_AA_CHANNELS];
+    for b in 0..NUM_AA_CHANNELS {
+        let v_row = &ctmc.eigvecs_v[b * NUM_AA_CHANNELS..(b + 1) * NUM_AA_CHANNELS];
+        let mut yb = 0.0_f32;
+        for k in 0..NUM_AA_CHANNELS {
+            yb = c[k].mul_add(v_row[k], yb);
+        }
+        p_smooth[b] = (yb * ctmc.pi_sqrt[b]).max(0.0_f32);
+    }
+    p_smooth
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Short-lived stack-only enum precomputed once per protein to keep inference strictly zero-alloc"
+)]
+enum PrecomputedPssmPrior<'a> {
+    None,
+    Blosum {
+        k_pssm: f32,
+        s_mat: [f32; NUM_AA_CHANNELS * NUM_AA_CHANNELS],
+    },
+    Ctmc(PrecomputedCtmc<'a>),
+}
+
+fn prepare_pssm_prior_state(pssm_prior: Pvvep02PssmPriorView<'_>) -> PrecomputedPssmPrior<'_> {
+    match pssm_prior {
+        Pvvep02PssmPriorView::None => PrecomputedPssmPrior::None,
+        Pvvep02PssmPriorView::BlosumLogits { logits, k_pssm } => PrecomputedPssmPrior::Blosum {
+            k_pssm,
+            s_mat: precompute_blosum_transition_matrix(logits),
+        },
+        Pvvep02PssmPriorView::ReversibleCtmc {
+            eigvecs_v,
+            eigvals_lambda,
+            pi,
+            k_ctmc,
+        } => {
+            let mut pi_sqrt = [0.0_f32; NUM_AA_CHANNELS];
+            let mut pi_inv_sqrt = [0.0_f32; NUM_AA_CHANNELS];
+            for a in 0..NUM_AA_CHANNELS {
+                let sq = pi[a].max(1.0e-6_f32).sqrt();
+                pi_sqrt[a] = sq;
+                pi_inv_sqrt[a] = sq.recip();
+            }
+            PrecomputedPssmPrior::Ctmc(PrecomputedCtmc {
+                k_ctmc,
+                eigvecs_v,
+                eigvals_lambda,
+                pi_sqrt,
+                pi_inv_sqrt,
+            })
+        }
+    }
+}
+
+/// Adds `EvoTowerV2/V3` depth- & `t_jet`-gated 3-shell log-profile PSSM skip directly into `h_raw`
+/// (`[L * 20]`) strictly in `f32`, with optional `v2.1` BLOSUM62 or `v3.0` per-site reversible
+/// CTMC transition prior (`model_v2.py::_compute_pssm_skip_logits`), zeroed on masked cols.
 fn add_evo_pssm_skip_in_place(
     seq_len: usize,
     pssm: Pvvep02PssmSkipView<'_>,
-    pssm_blosum_logits: Option<&[f32]>,
+    pssm_prior: Pvvep02PssmPriorView<'_>,
     cfg: Pvvep02EvoConfig,
     scratch: &mut Pvvep02Scratch,
 ) {
+    let node_in_dim = cfg.node_in_dim;
     eval_evo_skip_gate_mlp(
         seq_len,
+        node_in_dim,
         cfg.pssm_skip_hidden,
         1,
         pssm.gate_fc1,
@@ -1410,16 +1749,12 @@ fn add_evo_pssm_skip_in_place(
         scratch,
     );
 
-    let blosum_state = cfg
-        .pssm_blosum
-        .zip(pssm_blosum_logits)
-        .map(|(b_cfg, b_logits)| (b_cfg.k_pssm, precompute_blosum_transition_matrix(b_logits)));
-
+    let prior_state = prepare_pssm_prior_state(pssm_prior);
     let inv_20 = 1.0_f32 / 20.0_f32;
     let eps = cfg.pssm_skip_eps;
     let max_scale = cfg.pssm_skip_max_scale;
     for q in 0..seq_len {
-        let nf = &scratch.node_in[q * PVVEP02_EVO_NODE_IN_DIM..(q + 1) * PVVEP02_EVO_NODE_IN_DIM];
+        let nf = &scratch.node_in[q * node_in_dim..(q + 1) * node_in_dim];
         if nf[71] <= 0.5_f32 {
             continue;
         }
@@ -1469,10 +1804,14 @@ fn add_evo_pssm_skip_in_place(
                 p_norm[a] = p_bar[a] * inv_p;
             }
         }
-        let p_smooth = if let Some((k_pssm, ref s_mat)) = blosum_state {
-            blend_pssm_blosum(&p_norm, k_pssm, compute_active_tier_neff_col(nf), s_mat)
-        } else {
-            p_norm
+        let p_smooth = match &prior_state {
+            PrecomputedPssmPrior::None => p_norm,
+            PrecomputedPssmPrior::Blosum { k_pssm, s_mat } => {
+                blend_pssm_blosum(&p_norm, *k_pssm, compute_active_tier_neff_col(nf), s_mat)
+            }
+            PrecomputedPssmPrior::Ctmc(ctmc) => {
+                apply_reversible_ctmc_prior(&p_norm, compute_active_tier_neff_col(nf), nf[69], ctmc)
+            }
         };
 
         let mut log_p = [0.0_f32; NUM_AA_CHANNELS];
@@ -1493,16 +1832,18 @@ fn add_evo_pssm_skip_in_place(
     }
 }
 
-/// Adds `EvoTowerV2` signed depth- & `t_jet`-gated clade-jump/depth skip directly into `h_raw`
-/// (`[L * 20]`) strictly in `f32`, zeroed on masked/absent columns (`model_v2.py:1133-1166`).
+/// Adds `EvoTowerV2/V3` signed depth- & `t_jet`-gated clade-jump/depth skip directly into `h_raw`
+/// (`[L * 20]`) strictly in `f32`, zeroed on masked/absent columns (`model_v2.py::_compute_clade_skip_logits`).
 fn add_evo_clade_skip_in_place(
     seq_len: usize,
     clade: Pvvep02CladeSkipView<'_>,
     cfg: Pvvep02EvoConfig,
     scratch: &mut Pvvep02Scratch,
 ) {
+    let node_in_dim = cfg.node_in_dim;
     eval_evo_skip_gate_mlp(
         seq_len,
+        node_in_dim,
         cfg.clade_skip_hidden,
         2,
         clade.gate_fc1,
@@ -1516,7 +1857,7 @@ fn add_evo_clade_skip_in_place(
     let d_off = PVVEP02_EVO_MSA_SHELL_DIM + PVVEP02_EVO_CLADE_JUMP_DIM;
 
     for q in 0..seq_len {
-        let nf = &scratch.node_in[q * PVVEP02_EVO_NODE_IN_DIM..(q + 1) * PVVEP02_EVO_NODE_IN_DIM];
+        let nf = &scratch.node_in[q * node_in_dim..(q + 1) * node_in_dim];
         if nf[71] <= 0.5_f32 {
             continue;
         }
@@ -1541,6 +1882,67 @@ fn add_evo_clade_skip_in_place(
             let d_mean = c_depth.iter().sum::<f32>() * inv_20;
             for a in 0..NUM_AA_CHANNELS {
                 dst[a] = g_depth.mul_add(c_depth[a] - d_mean, dst[a]);
+            }
+        }
+    }
+}
+
+/// Adds `EvoTowerV3` non-negative bounded depth- & `t_jet`-gated WT-free GEMME (`E_epi + E_ind`)
+/// skip directly into `h_raw` (`[L * 20]`) strictly in `f32`, zeroed on masked/absent columns
+/// (`model_v2.py::_compute_gemme_skip_logits`).
+fn add_evo_gemme_skip_in_place(
+    seq_len: usize,
+    gemme: Pvvep02GemmeSkipView<'_>,
+    cfg: Pvvep02EvoConfig,
+    scratch: &mut Pvvep02Scratch,
+) {
+    let node_in_dim = cfg.node_in_dim;
+    if node_in_dim < PVVEP02_EVO_NODE_IN_DIM + 2 * NUM_AA_CHANNELS {
+        return;
+    }
+    eval_evo_skip_gate_mlp(
+        seq_len,
+        node_in_dim,
+        cfg.gemme_skip_hidden,
+        2,
+        gemme.gate_fc1,
+        gemme.gate_fc2,
+        scratch,
+    );
+
+    let inv_20 = 1.0_f32 / 20.0_f32;
+    let max_scale = cfg.gemme_skip_max_scale;
+    let epi_off = PVVEP02_EVO_NODE_IN_DIM;
+    let ind_off = PVVEP02_EVO_NODE_IN_DIM + NUM_AA_CHANNELS;
+
+    for q in 0..seq_len {
+        let nf = &scratch.node_in[q * node_in_dim..(q + 1) * node_in_dim];
+        if nf[71] <= 0.5_f32 {
+            continue;
+        }
+        let e_epi = &nf[epi_off..epi_off + NUM_AA_CHANNELS];
+        let e_ind = &nf[ind_off..ind_off + NUM_AA_CHANNELS];
+        let has_epi = e_epi.iter().map(|v| v.abs()).sum::<f32>() > 1.0e-6_f32;
+        let has_ind = e_ind.iter().map(|v| v.abs()).sum::<f32>() > 1.0e-6_f32;
+        if !(has_epi || has_ind) {
+            continue;
+        }
+
+        let g0 = scratch.skip_gate_out[q * 2].clamp(-60.0_f32, 60.0_f32);
+        let g1 = scratch.skip_gate_out[q * 2 + 1].clamp(-60.0_f32, 60.0_f32);
+        let g_epi = max_scale * (1.0_f32 / (1.0_f32 + (-g0).exp()));
+        let g_ind = max_scale * (1.0_f32 / (1.0_f32 + (-g1).exp()));
+        let dst = &mut scratch.h_raw_buf[q * NUM_AA_CHANNELS..(q + 1) * NUM_AA_CHANNELS];
+        if has_epi {
+            let epi_mean = e_epi.iter().sum::<f32>() * inv_20;
+            for a in 0..NUM_AA_CHANNELS {
+                dst[a] = g_epi.mul_add(e_epi[a] - epi_mean, dst[a]);
+            }
+        }
+        if has_ind {
+            let ind_mean = e_ind.iter().sum::<f32>() * inv_20;
+            for a in 0..NUM_AA_CHANNELS {
+                dst[a] = g_ind.mul_add(e_ind[a] - ind_mean, dst[a]);
             }
         }
     }
@@ -1966,8 +2368,9 @@ impl V2TowerOutputBuffers {
 struct EvoSkipContext<'a> {
     cfg: &'a Pvvep02EvoConfig,
     pssm: Option<&'a Pvvep02PssmSkipView<'a>>,
-    pssm_blosum_logits: Option<&'a [f32]>,
+    pssm_prior: Pvvep02PssmPriorView<'a>,
     clade: Option<&'a Pvvep02CladeSkipView<'a>>,
+    gemme: Option<&'a Pvvep02GemmeSkipView<'a>>,
 }
 
 #[expect(
@@ -2008,12 +2411,17 @@ fn eval_v2_node_output_heads(
         if skips.cfg.use_pssm_skip
             && let Some(&pssm) = skips.pssm
         {
-            add_evo_pssm_skip_in_place(l_q, pssm, skips.pssm_blosum_logits, *skips.cfg, scratch);
+            add_evo_pssm_skip_in_place(l_q, pssm, skips.pssm_prior, *skips.cfg, scratch);
         }
         if skips.cfg.use_clade_skip
             && let Some(&clade) = skips.clade
         {
             add_evo_clade_skip_in_place(l_q, clade, *skips.cfg, scratch);
+        }
+        if skips.cfg.use_gemme_wtfree
+            && let Some(&gemme) = skips.gemme
+        {
+            add_evo_gemme_skip_in_place(l_q, gemme, *skips.cfg, scratch);
         }
     }
 
@@ -2631,14 +3039,60 @@ fn run_s3d_members_over_prepared(
     ))
 }
 
+#[inline]
+fn write_evo_clade_and_gemme_row(
+    row: &mut [f32],
+    i: usize,
+    inv_255: f32,
+    use_gemme_wtfree: bool,
+    ce: &Pvvep02EvoCladeExtra<'_>,
+) {
+    if let Some(jump) = ce.evo_clade_jump_u8 {
+        let src = &jump[i * NUM_AA_CHANNELS..(i + 1) * NUM_AA_CHANNELS];
+        for a in 0..NUM_AA_CHANNELS {
+            row[PVVEP02_EVO_MSA_SHELL_DIM + a] = f32::from(src[a]) * inv_255;
+        }
+    }
+    if let Some(depth) = ce.evo_clade_depth_u8 {
+        let src = &depth[i * NUM_AA_CHANNELS..(i + 1) * NUM_AA_CHANNELS];
+        let off = PVVEP02_EVO_MSA_SHELL_DIM + PVVEP02_EVO_CLADE_JUMP_DIM;
+        for a in 0..NUM_AA_CHANNELS {
+            row[off + a] = f32::from(src[a]) * inv_255;
+        }
+    }
+    if use_gemme_wtfree && row.len() >= PVVEP02_EVO_NODE_IN_DIM + 2 * NUM_AA_CHANNELS {
+        for (src_opt, off) in [
+            (ce.gemme_epi_wtfree_f16, PVVEP02_EVO_NODE_IN_DIM),
+            (
+                ce.gemme_ind_wtfree_f16,
+                PVVEP02_EVO_NODE_IN_DIM + NUM_AA_CHANNELS,
+            ),
+        ] {
+            if let Some(src_all) = src_opt {
+                let src = &src_all[i * NUM_AA_CHANNELS..(i + 1) * NUM_AA_CHANNELS];
+                for a in 0..NUM_AA_CHANNELS {
+                    let raw = f16_bits_to_f32(src[a]);
+                    row[off + a] = if raw.is_finite() {
+                        raw.clamp(-PVVEP02_EVO_GEMME_CLAMP_ABS, PVVEP02_EVO_GEMME_CLAMP_ABS)
+                    } else {
+                        0.0_f32
+                    };
+                }
+            }
+        }
+    }
+}
+
 fn write_evo_v2_node_features(
     input: &PvvepProteinInput<'_>,
     clade_extra: Option<&Pvvep02EvoCladeExtra<'_>>,
+    cfg: Pvvep02EvoConfig,
     scratch: &mut Pvvep02Scratch,
 ) {
     let l = input.seq_len;
+    let node_in_dim = cfg.node_in_dim;
     scratch.node_in.clear();
-    scratch.node_in.resize(l * PVVEP02_EVO_NODE_IN_DIM, 0.0_f32);
+    scratch.node_in.resize(l * node_in_dim, 0.0_f32);
 
     if let Some(ref msa) = input.phylo_msa {
         let neff_clean = nan_to_num(msa.tier_neff, 0.0, 1.0e4, 0.0).max(0.0);
@@ -2654,8 +3108,7 @@ fn write_evo_v2_node_features(
         let inv_255 = 1.0_f32 / 255.0_f32;
 
         for i in 0..l {
-            let row = &mut scratch.node_in
-                [i * PVVEP02_EVO_NODE_IN_DIM..(i + 1) * PVVEP02_EVO_NODE_IN_DIM];
+            let row = &mut scratch.node_in[i * node_in_dim..(i + 1) * node_in_dim];
             row[72] = 1.0_f32;
             if !msa.has_msa_col[i] {
                 continue;
@@ -2685,19 +3138,7 @@ fn write_evo_v2_node_features(
             }
             row[71] = 1.0_f32;
             if let Some(ce) = clade_extra {
-                if let Some(jump) = ce.evo_clade_jump_u8 {
-                    let src = &jump[i * NUM_AA_CHANNELS..(i + 1) * NUM_AA_CHANNELS];
-                    for a in 0..NUM_AA_CHANNELS {
-                        row[PVVEP02_EVO_MSA_SHELL_DIM + a] = f32::from(src[a]) * inv_255;
-                    }
-                }
-                if let Some(depth) = ce.evo_clade_depth_u8 {
-                    let src = &depth[i * NUM_AA_CHANNELS..(i + 1) * NUM_AA_CHANNELS];
-                    let off = PVVEP02_EVO_MSA_SHELL_DIM + PVVEP02_EVO_CLADE_JUMP_DIM;
-                    for a in 0..NUM_AA_CHANNELS {
-                        row[off + a] = f32::from(src[a]) * inv_255;
-                    }
-                }
+                write_evo_clade_and_gemme_row(row, i, inv_255, cfg.use_gemme_wtfree, ce);
             }
         }
     }
@@ -2709,8 +3150,7 @@ fn write_evo_v2_node_features(
     )]
     let log_len_feat = ((input.orig_len as f64).ln_1p() / 8.0) as f32;
     for i in 0..l {
-        let row =
-            &mut scratch.node_in[i * PVVEP02_EVO_NODE_IN_DIM..(i + 1) * PVVEP02_EVO_NODE_IN_DIM];
+        let row = &mut scratch.node_in[i * node_in_dim..(i + 1) * node_in_dim];
         let pos_orig = (input.crop_start + i) as f32;
         let dist_c = denom - pos_orig;
         row[PVVEP02_EVO_MSA_ALL_DIM] = (-pos_orig / 10.0_f32).exp();
@@ -2722,14 +3162,14 @@ fn write_evo_v2_node_features(
     }
 }
 
-/// Builds `EvoTowerV2` 119-dim node features (zero 3D inputs!) and pure evolutionary `G_evo_msa`.
+/// Builds `EvoTowerV2/V3` 119- or 159-dim node features (zero 3D inputs!) and pure evolutionary `G_evo_msa`.
 fn prepare_evo_v2_inputs(
     input: &PvvepProteinInput<'_>,
     clade_extra: Option<&Pvvep02EvoCladeExtra<'_>>,
     cfg: Pvvep02EvoConfig,
     scratch: &mut Pvvep02Scratch,
 ) -> DualGraphTensors {
-    write_evo_v2_node_features(input, clade_extra, scratch);
+    write_evo_v2_node_features(input, clade_extra, cfg, scratch);
 
     let l = input.seq_len;
     let graph_cfg = DualGraphConfig::for_k(cfg.k_neighbors, VEP_DEFAULT_NUM_RBF, cfg.max_rel_pos);
@@ -2775,7 +3215,7 @@ fn embed_evo_member_nodes_and_edges(
 
     scratch.h.resize(l * d, 0.0_f32);
     matmul_nt_packed(
-        &scratch.node_in[..l * PVVEP02_EVO_NODE_IN_DIM],
+        &scratch.node_in[..l * cfg.node_in_dim],
         member.node_proj.as_packed(),
         member.node_proj.bias,
         &mut scratch.h[..l * d],
@@ -2825,6 +3265,55 @@ fn embed_evo_member_nodes_and_edges(
     }
 }
 
+fn eval_evo_coupling_head(
+    member: &Pvvep02EvoMemberView<'_>,
+    dims: MpnnLayerDims,
+    k: usize,
+    j_scale: Option<f32>,
+    accumulate_f64: bool,
+    scratch: &mut Pvvep02Scratch,
+    j_out_f32: &mut [f32],
+) {
+    match member.coupling_head {
+        Pvvep02CouplingHeadView::Dense { head_j2 } => {
+            eval_v2_reciprocal_j_head(
+                member.out_edge_ln,
+                member.head_j1,
+                head_j2,
+                dims,
+                k,
+                k,
+                j_scale,
+                accumulate_f64,
+                scratch,
+                j_out_f32,
+            );
+        }
+        Pvvep02CouplingHeadView::LowRankBilinear {
+            rank,
+            u_dc,
+            head_c_sym,
+            head_c_anti,
+        } => {
+            eval_v2_reciprocal_j_head_low_rank(
+                member.out_edge_ln,
+                member.head_j1,
+                rank,
+                u_dc,
+                head_c_sym,
+                head_c_anti,
+                dims,
+                k,
+                k,
+                j_scale,
+                accumulate_f64,
+                scratch,
+                j_out_f32,
+            );
+        }
+    }
+}
+
 fn forward_single_evo_member(
     member: &Pvvep02EvoMemberView<'_>,
     cfg: Pvvep02EvoConfig,
@@ -2849,7 +3338,7 @@ fn forward_single_evo_member(
     embed_evo_member_nodes_and_edges(member, cfg, graph, scratch);
 
     let j_scale: Option<f32> = cfg.js_shrink_k.map(|k_j| {
-        let neff_prot = compute_active_tier_neff_prot(l, &scratch.node_in);
+        let neff_prot = compute_active_tier_neff_prot(l, cfg.node_in_dim, &scratch.node_in);
         if neff_prot <= 0.0_f32 {
             0.0_f32
         } else {
@@ -2905,19 +3394,17 @@ fn forward_single_evo_member(
         Some(EvoSkipContext {
             cfg: &cfg,
             pssm: member.pssm_skip.as_ref(),
-            pssm_blosum_logits: member.pssm_blosum_logits,
+            pssm_prior: member.pssm_prior,
             clade: member.clade_skip.as_ref(),
+            gemme: member.gemme_skip.as_ref(),
         }),
         accumulate_f64,
         scratch,
         out,
     );
-    eval_v2_reciprocal_j_head(
-        member.out_edge_ln,
-        member.head_j1,
-        member.head_j2,
+    eval_evo_coupling_head(
+        member,
         dims,
-        k,
         k,
         j_scale,
         accumulate_f64,
@@ -2964,11 +3451,7 @@ pub fn run_pvvep02_evo_from_precomputed(
             max: MAX_VEP_SEQ_LEN,
         });
     }
-    check_slice_len(
-        "node_feat",
-        node_feat.len(),
-        seq_len * PVVEP02_EVO_NODE_IN_DIM,
-    )?;
+    check_slice_len("node_feat", node_feat.len(), seq_len * cfg.node_in_dim)?;
     if graph.seq_len != seq_len || graph.k_neighbors != cfg.k_neighbors {
         return Err(PvvepError::InvalidDimensions(
             "evo graph shape does not match model config",
@@ -3286,6 +3769,158 @@ pub fn compute_v2_c3d_gated_additive_fusion_weights(
     (alpha_3d, vec![beta_val; seq_len])
 }
 
+/// Computes strictly WT-free per-residue 3-shell conservation
+/// `shell_cons[i] = clamp(1.0 - H(p_bar_i) / ln(20), 0.0, 1.0)` matching
+/// `model_v2.py::compute_shell_conservation_from_sample_numpy` (`INV-V30-CONS-LIVE-PARITY`).
+///
+/// Weights the 3 shells by `expm1(clamp(shell_log1p_neff[sh], 0.0, 12.0)) * shell_present`,
+/// falling back to equal weights over present shells when `sum(w_sh) <= 1e-6`, and emitting
+/// `0.0` whenever `!has_msa_col[i]` or all 3 shell profiles are empty (`sum(p_bar_i) <= 1e-6`).
+#[must_use]
+pub fn compute_v2_shell_conservation(
+    seq_len: usize,
+    msa: Option<&PvvepPhyloMsaInput<'_>>,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; seq_len];
+    let Some(msa) = msa else {
+        return out;
+    };
+    if seq_len == 0 {
+        return out;
+    }
+
+    let sh_neff_w: [f32; NUM_PHYLO_SHELLS] = core::array::from_fn(|sh| {
+        let raw_log = nan_to_num(msa.shell_log1p_neff[sh], 0.0, 12.0, 0.0).clamp(0.0_f32, 12.0_f32);
+        raw_log.exp_m1()
+    });
+    let inv_255 = 1.0_f32 / 255.0_f32;
+    let inv_ln20 = (NUM_AA_CHANNELS as f32).ln().recip();
+
+    for (i, dst) in out.iter_mut().enumerate().take(seq_len) {
+        if !msa.has_msa_col.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut sh_pres = [false; NUM_PHYLO_SHELLS];
+        let mut w_sh = [0.0_f32; NUM_PHYLO_SHELLS];
+        let mut w_sum = 0.0_f32;
+        let mut pres_cnt = 0u32;
+        for sh in 0..NUM_PHYLO_SHELLS {
+            if let Some(prof) = msa.shell_profiles_u8[sh]
+                && let Some(slice) = prof.get(i * NUM_AA_CHANNELS..(i + 1) * NUM_AA_CHANNELS)
+                && slice.iter().map(|&b| u32::from(b)).sum::<u32>() > 0
+            {
+                sh_pres[sh] = true;
+                w_sh[sh] = sh_neff_w[sh];
+                w_sum += sh_neff_w[sh];
+                pres_cnt += 1;
+            }
+        }
+        if pres_cnt == 0 {
+            continue;
+        }
+        let eff_w: [f32; NUM_PHYLO_SHELLS] = if w_sum > 1.0e-6_f32 {
+            let inv_w = w_sum.recip();
+            core::array::from_fn(|sh| {
+                if sh_pres[sh] {
+                    w_sh[sh] * inv_w
+                } else {
+                    0.0_f32
+                }
+            })
+        } else {
+            let inv_cnt = (pres_cnt as f32).recip();
+            core::array::from_fn(|sh| if sh_pres[sh] { inv_cnt } else { 0.0_f32 })
+        };
+
+        let mut p_bar = [0.0_f32; NUM_AA_CHANNELS];
+        let mut p_sum = 0.0_f32;
+        for a in 0..NUM_AA_CHANNELS {
+            let mut val = 0.0_f32;
+            for sh in 0..NUM_PHYLO_SHELLS {
+                if sh_pres[sh]
+                    && let Some(prof) = msa.shell_profiles_u8[sh]
+                {
+                    let b = prof[i * NUM_AA_CHANNELS + a];
+                    val = eff_w[sh].mul_add(f32::from(b) * inv_255, val);
+                }
+            }
+            let clamped = val.max(0.0_f32);
+            p_bar[a] = clamped;
+            p_sum += clamped;
+        }
+        if p_sum <= 1.0e-6_f32 {
+            continue;
+        }
+        let inv_p = p_sum.recip();
+        let mut ent = 0.0_f32;
+        for &pb in &p_bar {
+            let pn = pb * inv_p;
+            if pn > 0.0_f32 {
+                ent -= pn * pn.max(1.0e-30_f32).ln();
+            }
+        }
+        *dst = (1.0_f32 - ent * inv_ln20).clamp(0.0_f32, 1.0_f32);
+    }
+    out
+}
+
+/// Computes `v3.0` conservation-gated additive fusion weights `(alpha_3d [L], beta_evo [L])`
+/// matching `model_v2.py::compute_v2_c3d_gated_additive_cons_fusion_weights` (`fusion_mode = 3`).
+///
+/// - `alpha_3d[i] = c_3d[i] / (1 + w * g_p)`
+/// - `beta_evo[i] = ((w * g_p) / (1 + w * g_p)) * ((1 - cons_lambda) + cons_lambda * shell_cons[i])`
+/// - Reduces bit-identically to [`compute_v2_c3d_gated_additive_fusion_weights`] when
+///   `fusion_cons_lambda == 0.0` or on orphan proteins (`!has_msa`, `n_eff_full <= 0`, `w <= 0`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches model_v2.py::compute_v2_c3d_gated_additive_cons_fusion_weights signature directly"
+)]
+#[must_use]
+pub fn compute_v2_c3d_gated_additive_cons_fusion_weights(
+    seq_len: usize,
+    coord_mask: Option<&[bool]>,
+    plddt: Option<&[f32]>,
+    modality: PvvepStructureModality,
+    shell_cons: Option<&[f32]>,
+    n_eff_full: f32,
+    has_msa: bool,
+    fusion_weight: f32,
+    neff_ramp_k: f32,
+    fusion_cons_lambda: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let (alpha_3d, mut beta_evo) = compute_v2_c3d_gated_additive_fusion_weights(
+        seq_len,
+        coord_mask,
+        plddt,
+        modality,
+        n_eff_full,
+        has_msa,
+        fusion_weight,
+        neff_ramp_k,
+    );
+    let lam = if fusion_cons_lambda.is_finite() {
+        fusion_cons_lambda.clamp(0.0_f32, 1.0_f32)
+    } else {
+        0.0_f32
+    };
+    if lam == 0.0_f32 {
+        return (alpha_3d, beta_evo);
+    }
+    let one_minus_lam = 1.0_f32 - lam;
+    for (i, b_slot) in beta_evo.iter_mut().enumerate().take(seq_len) {
+        if *b_slot == 0.0_f32 {
+            continue;
+        }
+        let cons = shell_cons
+            .and_then(|s| s.get(i).copied())
+            .map_or(0.0_f32, |raw| {
+                nan_to_num(raw, 0.0, 1.0, 0.0).clamp(0.0_f32, 1.0_f32)
+            });
+        *b_slot *= lam.mul_add(cons, one_minus_lam);
+    }
+    (alpha_3d, beta_evo)
+}
+
 fn extract_clean_s3d_cmask(seq_len: usize, input: &PvvepProteinInput<'_>) -> Option<Vec<bool>> {
     input.struct_3d.map(|s3d| {
         let mut cm = vec![false; seq_len];
@@ -3361,6 +3996,21 @@ fn compute_dual_tower_fusion_weights(
             fusion_cfg.neff_ramp_k,
         );
     }
+    if fusion_cfg.fusion_mode == Pvvep02FusionMode::C3dGatedAdditiveCons {
+        let shell_cons = compute_v2_shell_conservation(seq_len, input.phylo_msa.as_ref());
+        return compute_v2_c3d_gated_additive_cons_fusion_weights(
+            seq_len,
+            clean_cmask.as_deref(),
+            plddt,
+            modality,
+            Some(&shell_cons),
+            n_eff_full,
+            has_msa,
+            fusion_cfg.fusion_weight,
+            fusion_cfg.neff_ramp_k,
+            fusion_cfg.fusion_cons_lambda,
+        );
+    }
 
     let gap_vec: Option<Vec<f32>> = input.phylo_msa.map(|m| {
         (0..seq_len)
@@ -3417,7 +4067,10 @@ pub fn fuse_pvvep02_towers(
         }
     };
 
-    let use_conf_rms = fusion_cfg.fusion_mode == Pvvep02FusionMode::C3dGatedAdditive;
+    let use_conf_rms = matches!(
+        fusion_cfg.fusion_mode,
+        Pvvep02FusionMode::C3dGatedAdditive | Pvvep02FusionMode::C3dGatedAdditiveCons
+    );
     let s3d_site_weights =
         (use_conf_rms && struct3d.is_some()).then(|| compute_s3d_c3d_site_weights(seq_len, input));
     let evo_site_weights = (use_conf_rms && evo.is_some()).then(|| {

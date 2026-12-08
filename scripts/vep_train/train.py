@@ -616,6 +616,8 @@ def build_optimizer(
             param.ndim < 2
             or name.endswith(".bias")
             or name.endswith("pssm_blosum_logits")
+            or name.endswith("ctmc_pi_logits")
+            or name.endswith("ctmc_s_raw_sym")
             or "ln" in name
             or "norm" in name
             or "emb" in name

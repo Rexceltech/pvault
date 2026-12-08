@@ -640,6 +640,14 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
             .collect();
         let clade_jump = std::fs::read(cdir.join("evo_clade_jump_u8.bin")).expect("clade_jump");
         let clade_depth = std::fs::read(cdir.join("evo_clade_depth_u8.bin")).expect("clade_depth");
+        let gemme_epi_f16 = cdir
+            .join("evo_gemme_epi_f16.bin")
+            .exists()
+            .then(|| read_bin_u16(&cdir.join("evo_gemme_epi_f16.bin")));
+        let gemme_ind_f16 = cdir
+            .join("evo_gemme_ind_f16.bin")
+            .exists()
+            .then(|| read_bin_u16(&cdir.join("evo_gemme_ind_f16.bin")));
         let apc_row_offsets = read_bin_u32(&cdir.join("apc_row_offsets_u32.bin"));
         let apc_edge_dst = read_bin_u16(&cdir.join("apc_edge_dst_u16.bin"));
         let apc_edge_val = read_bin_f32(&cdir.join("apc_edge_val_f32.bin"));
@@ -687,6 +695,8 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
         let evo_extra = Pvvep02EvoCladeExtra {
             evo_clade_jump_u8: Some(&clade_jump),
             evo_clade_depth_u8: Some(&clade_depth),
+            gemme_epi_wtfree_f16: gemme_epi_f16.as_deref(),
+            gemme_ind_wtfree_f16: gemme_ind_f16.as_deref(),
         };
 
         // 1. Struct3dTowerV2 exact parity
@@ -863,11 +873,17 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
         if cdir.join("fused_c3d_single_de_f32.bin").exists() {
             let c3d_cfg = Pvvep02FusionConfig {
                 fusion_mode: Pvvep02FusionMode::C3dGatedAdditive,
+                fusion_cons_lambda: 0.0,
                 ..view.config().fusion
             };
-            let fused_c3d =
-                fuse_pvvep02_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, c3d_cfg)
-                    .expect("c3d_gated_additive fusion");
+            let fused_c3d = fuse_pvvep02_towers(
+                Some(s3d_out.clone()),
+                Some(evo_out.clone()),
+                &aa_u8,
+                &input,
+                c3d_cfg,
+            )
+            .expect("c3d_gated_additive fusion");
             let ref_c3d_alpha = read_bin_f32(&cdir.join("fused_c3d_alpha_3d_f32.bin"));
             let ref_c3d_beta = read_bin_f32(&cdir.join("fused_c3d_beta_evo_f32.bin"));
             let ref_c3d_de = read_bin_f32(&cdir.join("fused_c3d_single_de_f32.bin"));
@@ -912,6 +928,28 @@ fn pvvep02_real_model_golden_parity_and_l256_bench() {
                 dm2_c3d < f64::from(tol),
                 "{case_name}: c3d double_mutant {dm2_c3d}"
             );
+        }
+        if cdir.join("fused_c3d_cons_single_de_f32.bin").exists() {
+            let cons_lam = meta["fusion_cons_lambda"].as_f64().unwrap_or(0.5) as f32;
+            let c3d_cons_cfg = Pvvep02FusionConfig {
+                fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
+                fusion_cons_lambda: cons_lam,
+                ..view.config().fusion
+            };
+            let fused_cons =
+                fuse_pvvep02_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, c3d_cons_cfg)
+                    .expect("c3d_gated_additive_cons fusion");
+            let ref_alpha = read_bin_f32(&cdir.join("fused_c3d_cons_alpha_3d_f32.bin"));
+            let ref_beta = read_bin_f32(&cdir.join("fused_c3d_cons_beta_evo_f32.bin"));
+            let ref_de = read_bin_f32(&cdir.join("fused_c3d_cons_single_de_f32.bin"));
+            let cons_de = score_pvvep02_single_mutant(&fused_cons, &aa_u8);
+            let rust_cons_de: Vec<f32> = cons_de.iter().flat_map(|r| r.iter().copied()).collect();
+            let da = max_abs_diff_f32(&fused_cons.alpha_3d, &ref_alpha);
+            let db = max_abs_diff_f32(&fused_cons.beta_evo, &ref_beta);
+            let dde = max_abs_diff_f32(&rust_cons_de, &ref_de);
+            assert!(da < tol, "{case_name}: c3d_cons alpha {da}");
+            assert!(db < tol, "{case_name}: c3d_cons beta {db}");
+            assert!(dde < tol, "{case_name}: c3d_cons single_de {dde}");
         }
 
         println!(

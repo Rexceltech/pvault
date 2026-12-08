@@ -351,7 +351,7 @@ fn extract_anchor_3d_and_exp_aux(
     out.aux_flags.insert(AuxPresenceFlags::HAS_3D_COORDS);
     populate_canonical_3d_geom_tracks(l, &atoms, &map, &chain, out);
 
-    if format == VepShardFormatVersion::V2 {
+    if format.has_v2_tracks() {
         out.closure_geom = compute_sequence_free_closure_and_indel_geom(
             l,
             &atoms,
@@ -372,7 +372,7 @@ fn extract_anchor_3d_and_exp_aux(
             out,
         );
         extract_biolip2_ligand_metal(inputs.p3d_reader, anchor_cid, &map, out);
-        if format == VepShardFormatVersion::V2 {
+        if format.has_v2_tracks() {
             let pocket = extract_aa_agnostic_cofactor_pocket(
                 l,
                 inputs.p3d_reader.chain_ligand_entries_iter(anchor_cid),
@@ -540,7 +540,9 @@ fn extract_bioassembly_interfaces_and_partners(
 ) {
     let max_total_residues = match format {
         VepShardFormatVersion::V1 => anchor_atoms.len(),
-        VepShardFormatVersion::V2 => anchor_atoms.len().saturating_add(MAX_PARTNER_RESIDUES),
+        VepShardFormatVersion::V2 | VepShardFormatVersion::V3 => {
+            anchor_atoms.len().saturating_add(MAX_PARTNER_RESIDUES)
+        }
     };
     let Some(ctx) =
         resolve_pv3dasm2_oligomer_context(p3d_reader, anchor_cid, anchor_atoms, max_total_residues)
@@ -569,7 +571,7 @@ fn extract_bioassembly_interfaces_and_partners(
         }
     }
 
-    if format == VepShardFormatVersion::V2
+    if format.has_v2_tracks()
         && let Some(partner) = ctx.partner_context.as_ref()
     {
         let crop = PartnerBackboneCrop::from_mpnn_partner_context(partner);

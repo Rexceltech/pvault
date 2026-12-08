@@ -1439,4 +1439,106 @@ mod tests {
             "giant windowed hybrid deletion in helix interior must add negative 3D penalty: g_hyb={g_hyb}, g_pure={g_pure}"
         );
     }
+
+    #[test]
+    fn pvvep02_v30_live_query_wires_gemme_wtfree_and_cons_fusion() {
+        use pvault_core::biophysics::pvvep::{
+            Pvvep02FusionMode, SyntheticPvvep02Spec, build_synthetic_pvvep02_buf, f32_to_f16_bits,
+            infer_pvvep02, quantize_simplex_20_u8,
+        };
+
+        let l = 24usize;
+        let mut shell0 = Vec::with_capacity(l * 20);
+        let mut scalars = Vec::with_capacity(l * 4);
+        let mut clade_jump = vec![80u8; l * 20];
+        let mut clade_depth = vec![120u8; l * 20];
+        let mut gemme_epi_f16 = Vec::with_capacity(l * 20);
+        let mut gemme_ind_f16 = Vec::with_capacity(l * 20);
+        for i in 0..l {
+            let mut p = [0.01_f64; 20];
+            p[i % 20] = 0.81;
+            shell0.extend_from_slice(&quantize_simplex_20_u8(&p));
+            scalars.extend_from_slice(&[0.75, 0.15, 0.05, 0.01]);
+            for a in 0..20 {
+                let centered = (a as f32) - 9.5_f32;
+                gemme_epi_f16.push(f32_to_f16_bits(0.4_f32 * centered));
+                gemme_ind_f16.push(f32_to_f16_bits(-0.3_f32 * centered));
+                clade_jump[i * 20 + a] = u8::try_from((i * 3 + a * 7) % 200 + 20).unwrap_or(50);
+                clade_depth[i * 20 + a] = u8::try_from((i * 5 + a * 9) % 200 + 10).unwrap_or(50);
+            }
+        }
+        let owned = OwnedPvvepPhyloMsa {
+            seq_len: l,
+            n_eff_full: 64.0,
+            shell_log1p_neff: [4.0, 0.0, 0.0],
+            shell_profiles_u8: [Some(shell0), None, None],
+            tier_scalars: scalars,
+            has_msa_col: vec![true; l],
+            apc_row_offsets: vec![0u32; l + 1],
+            apc_edge_dst: Vec::new(),
+            apc_edge_val: Vec::new(),
+            evo_clade_jump_u8: clade_jump,
+            evo_clade_depth_u8: clade_depth,
+            gemme_epi_wtfree_f16: gemme_epi_f16,
+            gemme_ind_wtfree_f16: gemme_ind_f16,
+        };
+        let extra = owned.as_v2_clade_extra();
+        assert_eq!(extra.gemme_epi_wtfree_f16.map(<[u16]>::len), Some(l * 20));
+        assert_eq!(extra.gemme_ind_wtfree_f16.map(<[u16]>::len), Some(l * 20));
+
+        let buf = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+            num_members_3d: 0,
+            num_members_evo: 1,
+            evo_use_pssm_skip: true,
+            evo_use_ctmc_prior: true,
+            evo_ctmc_k: 16.0,
+            evo_use_js_shrink: true,
+            evo_js_shrink_k: 64.0,
+            evo_use_clade_skip: true,
+            evo_use_gemme_wtfree: true,
+            evo_j_low_rank: 8,
+            fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
+            fusion_cons_lambda: 0.5,
+            ..SyntheticPvvep02Spec::default()
+        });
+        let view = pvault_core::biophysics::pvvep::Pvvep02WeightsView::from_bytes(buf.as_bytes())
+            .expect("valid v3.0 view");
+        let input = PvvepProteinInput {
+            seq_len: l,
+            crop_start: 0,
+            orig_len: l,
+            struct_3d: None,
+            phylo_msa: Some(owned.as_input()),
+            regime_override: None,
+        };
+        let wt_aa: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).unwrap_or(0)).collect();
+        let mut scratch = Pvvep02Scratch::new();
+        let fused_with_gemme =
+            infer_pvvep02(&view, &input, None, Some(&extra), &wt_aa, &mut scratch)
+                .expect("v3.0 infer with gemme");
+        let mut extra_no_gemme = extra;
+        extra_no_gemme.gemme_epi_wtfree_f16 = None;
+        extra_no_gemme.gemme_ind_wtfree_f16 = None;
+        let fused_no_gemme = infer_pvvep02(
+            &view,
+            &input,
+            None,
+            Some(&extra_no_gemme),
+            &wt_aa,
+            &mut scratch,
+        )
+        .expect("v3.0 infer without gemme");
+        let de_with = score_pvvep02_single_mutant(&fused_with_gemme, &wt_aa);
+        let de_without = score_pvvep02_single_mutant(&fused_no_gemme, &wt_aa);
+        let mut max_diff = 0.0_f32;
+        for i in 0..l {
+            for a in 0..20 {
+                max_diff = max_diff.max((de_with[i][a] - de_without[i][a]).abs());
+            }
+        }
+        assert!(
+            max_diff > 1e-2,
+            "live OwnedPvvepPhyloMsa GEMME tracks must visibly influence v3.0 EvoTower scores (max_diff={max_diff})"
+        );
+    }
 }

@@ -52,8 +52,14 @@ from .constants import (
     NUM_PHYLO_SHELLS,
     NUM_PVTOPO_STATES,
     NUM_TIER_SCALAR_CHANNELS,
+    PVVEP02_DEFAULT_EVO_CTMC_K,
+    PVVEP02_DEFAULT_FUSION_CONS_LAMBDA,
+    PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+    PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
     PVVEP02_DEFAULT_JS_SHRINK_K,
     PVVEP02_DEFAULT_PSSM_BLOSUM_K,
+    PVVEP02_EVO_GEMME_WTFREE_DIM,
+    PVVEP02_EVO_NODE_IN_DIM_V3,
     PVVEP_DEFAULT_LN_EPS,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
@@ -139,6 +145,11 @@ EVO_V2_CLADE_DEPTH_DIM: int = NUM_AA_CHANNELS  # 20
 EVO_V2_MSA_ALL_DIM: int = EVO_V2_MSA_SHELL_DIM + EVO_V2_CLADE_JUMP_DIM + EVO_V2_CLADE_DEPTH_DIM  # 113
 EVO_V2_POS_DIM: int = 6
 EVO_V2_NODE_IN_DIM: int = EVO_V2_MSA_ALL_DIM + EVO_V2_POS_DIM  # 119
+EVO_V3_GEMME_EPI_OFF: int = EVO_V2_NODE_IN_DIM  # 119..139
+EVO_V3_GEMME_IND_OFF: int = EVO_V2_NODE_IN_DIM + NUM_AA_CHANNELS  # 139..159
+EVO_V3_GEMME_WTFREE_DIM: int = PVVEP02_EVO_GEMME_WTFREE_DIM  # 40
+EVO_V3_NODE_IN_DIM: int = PVVEP02_EVO_NODE_IN_DIM_V3  # 159
+EVO_V3_GEMME_CLAMP_ABS: float = 20.0
 EVO_V2_EDGE_SCALAR_DIM: int = 4  # [apc_mi_val, has_apc_mi, is_local_seq, is_reciprocal]
 
 V2_DEFAULT_PARTNER_K_NEIGHBORS: int = 8
@@ -419,6 +430,14 @@ class EvoTowerV2Config:
     use_clade_skip: bool = False
     clade_skip_max_scale: float = 2.0
     clade_skip_hidden: int = 16
+    # EvoTowerV3 extensions (100% backward-compatible defaults)
+    use_gemme_wtfree: bool = False
+    gemme_skip_hidden: int = PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN
+    gemme_skip_max_scale: float = PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE
+    use_pssm_ctmc: bool = False
+    ctmc_k: float = PVVEP02_DEFAULT_EVO_CTMC_K
+    use_fast_potts: bool = False
+    j_low_rank: int = 0
 
     def __post_init__(self) -> None:
         _validate_blis_dims(
@@ -446,14 +465,26 @@ class EvoTowerV2Config:
             raise ValueError(f"pssm_skip_hidden must be >= 1, got {self.pssm_skip_hidden}")
         if self.use_pssm_blosum and not self.use_pssm_skip:
             raise ValueError("use_pssm_blosum=True requires use_pssm_skip=True")
+        if self.use_pssm_ctmc and not self.use_pssm_skip:
+            raise ValueError("use_pssm_ctmc=True requires use_pssm_skip=True")
+        if self.use_pssm_ctmc and self.use_pssm_blosum:
+            raise ValueError("use_pssm_ctmc=True is mutually exclusive with use_pssm_blosum=True")
         if not math.isfinite(self.pssm_blosum_k) or self.pssm_blosum_k <= 0.0:
             raise ValueError(f"pssm_blosum_k must be finite > 0, got {self.pssm_blosum_k}")
+        if not math.isfinite(self.ctmc_k) or self.ctmc_k <= 0.0:
+            raise ValueError(f"ctmc_k must be finite > 0, got {self.ctmc_k}")
         if not math.isfinite(self.js_shrink_k) or self.js_shrink_k <= 0.0:
             raise ValueError(f"js_shrink_k must be finite > 0, got {self.js_shrink_k}")
         if not math.isfinite(self.clade_skip_max_scale) or self.clade_skip_max_scale <= 0.0:
             raise ValueError(f"clade_skip_max_scale must be finite > 0, got {self.clade_skip_max_scale}")
         if self.clade_skip_hidden < 1:
             raise ValueError(f"clade_skip_hidden must be >= 1, got {self.clade_skip_hidden}")
+        if not math.isfinite(self.gemme_skip_max_scale) or self.gemme_skip_max_scale <= 0.0:
+            raise ValueError(f"gemme_skip_max_scale must be finite > 0, got {self.gemme_skip_max_scale}")
+        if self.gemme_skip_hidden < 1:
+            raise ValueError(f"gemme_skip_hidden must be >= 1, got {self.gemme_skip_hidden}")
+        if self.j_low_rank < 0 or self.j_low_rank > NUM_AA_CHANNELS:
+            raise ValueError(f"j_low_rank must be in 0..={NUM_AA_CHANNELS}, got {self.j_low_rank}")
 
     @classmethod
     def for_hidden_dim(
@@ -470,6 +501,13 @@ class EvoTowerV2Config:
         use_js_shrink: bool = False,
         js_shrink_k: float = PVVEP02_DEFAULT_JS_SHRINK_K,
         use_clade_skip: bool = False,
+        use_gemme_wtfree: bool = False,
+        gemme_skip_hidden: int = PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+        gemme_skip_max_scale: float = PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
+        use_pssm_ctmc: bool = False,
+        ctmc_k: float = PVVEP02_DEFAULT_EVO_CTMC_K,
+        use_fast_potts: bool = False,
+        j_low_rank: int = 0,
     ) -> EvoTowerV2Config:
         return cls(
             hidden_dim=hidden_dim,
@@ -487,11 +525,18 @@ class EvoTowerV2Config:
             use_js_shrink=use_js_shrink,
             js_shrink_k=js_shrink_k,
             use_clade_skip=use_clade_skip,
+            use_gemme_wtfree=use_gemme_wtfree,
+            gemme_skip_hidden=gemme_skip_hidden,
+            gemme_skip_max_scale=gemme_skip_max_scale,
+            use_pssm_ctmc=use_pssm_ctmc,
+            ctmc_k=ctmc_k,
+            use_fast_potts=use_fast_potts,
+            j_low_rank=j_low_rank,
         )
 
     @property
     def node_in_dim(self) -> int:
-        return EVO_V2_NODE_IN_DIM
+        return EVO_V3_NODE_IN_DIM if self.use_gemme_wtfree else EVO_V2_NODE_IN_DIM
 
     @property
     def edge_in_dim(self) -> int:
@@ -537,6 +582,13 @@ class EvoTowerV2Config:
             "use_clade_skip": self.use_clade_skip,
             "clade_skip_max_scale": self.clade_skip_max_scale,
             "clade_skip_hidden": self.clade_skip_hidden,
+            "use_gemme_wtfree": self.use_gemme_wtfree,
+            "gemme_skip_hidden": self.gemme_skip_hidden,
+            "gemme_skip_max_scale": self.gemme_skip_max_scale,
+            "use_pssm_ctmc": self.use_pssm_ctmc,
+            "ctmc_k": self.ctmc_k,
+            "use_fast_potts": self.use_fast_potts,
+            "j_low_rank": self.j_low_rank,
         }
 
     @classmethod
@@ -563,6 +615,13 @@ class EvoTowerV2Config:
             use_clade_skip=bool(data.get("use_clade_skip", False)),
             clade_skip_max_scale=float(data.get("clade_skip_max_scale", 2.0)),
             clade_skip_hidden=int(data.get("clade_skip_hidden", 16)),
+            use_gemme_wtfree=bool(data.get("use_gemme_wtfree", False)),
+            gemme_skip_hidden=int(data.get("gemme_skip_hidden", PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN)),
+            gemme_skip_max_scale=float(data.get("gemme_skip_max_scale", PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE)),
+            use_pssm_ctmc=bool(data.get("use_pssm_ctmc", False)),
+            ctmc_k=float(data.get("ctmc_k", PVVEP02_DEFAULT_EVO_CTMC_K)),
+            use_fast_potts=bool(data.get("use_fast_potts", False)),
+            j_low_rank=int(data.get("j_low_rank", 0)),
         )
 
 
@@ -571,13 +630,19 @@ class TowerV2Outputs:
     """Complete fp32 Potts, affine Profile-HMM, insertion emission, and optional aux outputs."""
 
     h_i: Tensor  # [B, L_q, 20] fp32 zero-sum site fields
-    J_ij: Tensor  # [B, L_q, K_q, 20, 20] fp32 zero-sum exact reciprocal-symmetric couplings
+    J_ij: Tensor | None  # [B, L_q, K_q, 20, 20] fp32 (None in fast-Potts training mode)
     indel_hmm_logits: Tensor  # [B, L_q, 4] fp32 [M->D, D->D, M->I, I->I]
     ins_aa_logits: Tensor  # [B, L_q, 20] fp32 insertion emission logits
     aux: dict[str, Tensor]  # train-only privileged aux predictions (empty for EvoTowerV2 / eval)
     h_gnn: Tensor | None = None  # [B, L_q, 20] fp32 gauge-centered head_h(h_out) BEFORE skips (EvoTowerV2)
-    h_skip: Tensor | None = None  # [B, L_q, 20] fp32 gauge-centered pssm_skip + clade_skip (EvoTowerV2)
+    h_skip: Tensor | None = None  # [B, L_q, 20] fp32 gauge-centered pssm_skip + clade_skip + gemme_skip (EvoTowerV2)
     j_ij_unshrunk: Tensor | None = None  # [B, L_q, K_q, 20, 20] fp32 pre-shrink J_ij (EvoTowerV2)
+    # Canonical-pair / low-rank fast-Potts representations (Speedups A/B/C; zero dense [B,L,K,20,20] in train!)
+    j_p: Tensor | None = None  # [P, 20, 20] fp32 shrunk canonical couplings (Arm A fast-Potts)
+    j_p_unshrunk: Tensor | None = None  # [P, 20, 20] fp32 pre-shrink canonical couplings (Arm A fast-Potts)
+    j_u_dc: Tensor | None = None  # [20, r] fp32 zero-sum shared AA factors (Arm B low-rank)
+    j_c_p: Tensor | None = None  # [P, r, r] fp32 shrunk canonical edge cores (Arm B low-rank)
+    j_c_p_unshrunk: Tensor | None = None  # [P, r, r] fp32 pre-shrink canonical edge cores (Arm B low-rank)
 
 
 # ---------------------------------------------------------------------------
@@ -1067,7 +1132,7 @@ def compute_evo_v2_edge_features_torch(
 
 
 def _compute_active_tier_neff_torch(
-    node_feat: Tensor,  # [B, L, 119]
+    node_feat: Tensor,  # [B, L, 119] or [B, L, 159]
     res_mask: Tensor,  # [B, L] bool
 ) -> tuple[Tensor, Tensor]:
     """Single source of truth for active-tier `N_eff` (`INV-V21-NEFF-PARITY`).
@@ -1086,8 +1151,454 @@ def _compute_active_tier_neff_torch(
         return neff_col, neff_prot
 
 
+# ---------------------------------------------------------------------------
+# EvoTowerV3 Reversible CTMC Prior & Degeneracy-Safe Fréchet Backward
+# ---------------------------------------------------------------------------
+
+
+def _build_blosum62_ctmc_init() -> tuple[Tensor, Tensor]:
+    """Builds empirical non-degenerate BLOSUM62-derived `(pi_logits [20], s_raw_sym [190])` init."""
+    b62 = np.asarray(BLOSUM62_20X20_SCORES, dtype=np.float64)
+    s_target = np.exp(b62 * (math.log(2.0) / 2.0))
+    triu_r, triu_c = np.triu_indices(NUM_AA_CHANNELS, k=1)
+    s_vals = np.maximum(s_target[triu_r, triu_c], 1.0e-5)
+    # Exact inverse of softplus(x) = log(1 + exp(x)) = s_val -> x = log(expm1(s_val))
+    s_raw = np.log(np.expm1(s_vals)).astype(np.float32)
+    pi_logits = np.zeros((NUM_AA_CHANNELS,), dtype=np.float32)
+    return torch.from_numpy(pi_logits), torch.from_numpy(s_raw)
+
+
+def _build_ctmc_offdiag_buffers() -> tuple[Tensor, Tensor]:
+    """Precomputes branchless `[400]` scatter-free gather index & zero-diag mask for symmetric `S`."""
+    idx_mat = torch.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=torch.long)
+    mask_mat = torch.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=torch.float32)
+    triu_r, triu_c = torch.triu_indices(NUM_AA_CHANNELS, NUM_AA_CHANNELS, offset=1)
+    for k in range(int(triu_r.numel())):
+        r = int(triu_r[k])
+        c = int(triu_c[k])
+        idx_mat[r, c] = k
+        idx_mat[c, r] = k
+        mask_mat[r, c] = 1.0
+        mask_mat[c, r] = 1.0
+    return idx_mat.reshape(-1), mask_mat.reshape(-1)
+
+
+class _SymExpmMatvecFn(torch.autograd.Function):
+    """Exact degeneracy-safe symmetric matrix-exponential matvec `y_n = x_n exp(t_n M)` (`INV-V30-CTMC-REVERSIBILITY`).
+
+    Eigendecomposes symmetric `M = V diag(lam) V^T` (`lam <= 0`) in forward and computes exact reverse-mode
+    Fréchet derivative via the divided-difference kernel `K_ab(t) = (exp(t*lam_a) - exp(t*lam_b)) / (lam_a - lam_b)`
+    collapsing smoothly to `t * exp(t * 0.5*(lam_a + lam_b))` whenever `|lam_a - lam_b| < 1e-5` using
+    rank-1 separable BLAS GEMMs (zero `[N, 20, 20]` tensor allocation, `0` TorchDynamo graph breaks).
+    """
+
+    @staticmethod
+    def forward(ctx: Any, x: Tensor, mat_m: Tensor, t: Tensor) -> Tensor:
+        m_sym = 0.5 * (mat_m + mat_m.transpose(-1, -2))
+        lam, vecs = torch.linalg.eigh(m_sym)
+        lam = lam.clamp_max(0.0)
+        x_tilde = x @ vecs  # [N, A]
+        exp_t = torch.exp(t.unsqueeze(-1) * lam.unsqueeze(0))  # [N, A]
+        y = (x_tilde * exp_t) @ vecs.transpose(-1, -2)  # [N, A]
+        ctx.save_for_backward(vecs, lam, x_tilde, exp_t, t)
+        return y
+
+    @staticmethod
+    def backward(ctx: Any, grad_y: Tensor) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+        vecs, lam, x_tilde, exp_t, t = ctx.saved_tensors
+        g_tilde = grad_y @ vecs  # [N, A]
+
+        grad_x: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            grad_x = (g_tilde * exp_t) @ vecs.transpose(-1, -2)
+
+        grad_m: Tensor | None = None
+        if ctx.needs_input_grad[1]:
+            diff_lam = lam.unsqueeze(1) - lam.unsqueeze(0)  # [A, A]
+            near_deg = diff_lam.abs() < 1.0e-5
+            safe_diff = torch.where(near_deg, torch.ones_like(diff_lam), diff_lam)
+            w_off = (
+                ((x_tilde * exp_t).transpose(0, 1) @ g_tilde)
+                - (x_tilde.transpose(0, 1) @ (g_tilde * exp_t))
+            ) / safe_diff
+            exp_half = torch.exp(0.5 * t.unsqueeze(-1) * lam.unsqueeze(0))
+            w_deg = (t.unsqueeze(-1) * x_tilde * exp_half).transpose(0, 1) @ (g_tilde * exp_half)
+            w_mat = torch.where(near_deg, w_deg, w_off)
+            w_sym = 0.5 * (w_mat + w_mat.transpose(0, 1))
+            grad_m = vecs @ w_sym @ vecs.transpose(0, 1)
+
+        grad_t: Tensor | None = None
+        if ctx.needs_input_grad[2]:
+            grad_t = (x_tilde * g_tilde * lam.unsqueeze(0) * exp_t).sum(dim=-1)
+
+        return grad_x, grad_m, grad_t
+
+
+def _build_ctmc_pi_and_m(
+    pi_logits: Tensor,  # [20]
+    s_raw_sym: Tensor,  # [190]
+    offdiag_idx: Tensor,  # [400] long
+    offdiag_mask: Tensor,  # [400] fp32
+) -> tuple[Tensor, Tensor]:
+    """Constructs stationary `pi [20]` and unit-rate symmetric similarity matrix `M = D^{1/2} Q D^{-1/2}` `[20, 20]`."""
+    pi_raw = F.softmax(pi_logits.to(torch.float32), dim=-1)
+    pi = pi_raw.clamp_min(1.0e-6)
+    pi = pi / pi.sum()
+
+    s_pos = F.softplus(s_raw_sym.to(torch.float32)).clamp_min(1.0e-6)
+    s_mat = (s_pos.index_select(0, offdiag_idx) * offdiag_mask).reshape(NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+
+    q_off = s_mat * pi.unsqueeze(0)
+    q_diag = -q_off.sum(dim=1)
+    rate = (-(pi * q_diag).sum()).clamp_min(1.0e-6)
+
+    sqrt_pi = torch.sqrt(pi)
+    m_off = (sqrt_pi.unsqueeze(1) * s_mat * sqrt_pi.unsqueeze(0)) / rate
+    m_mat = m_off + torch.diag(q_diag / rate)
+    return pi, m_mat
+
+
+# ---------------------------------------------------------------------------
+# GPU Speedups A, B, and C: Canonical Pairs, Fused (1+H) Potts & Low-Rank J
+# ---------------------------------------------------------------------------
+
+
+class TriuSymSkewIndex(nn.Module):
+    """Constant index buffers mapping compact upper-triangular `(n*(n+1)/2, n*(n-1)/2)` <-> `[n, n]`."""
+
+    def __init__(self, n: int) -> None:
+        super().__init__()
+        self.n = int(n)
+        sym_r, sym_c = torch.triu_indices(self.n, self.n, offset=0)
+        skew_r, skew_c = torch.triu_indices(self.n, self.n, offset=1)
+        self.register_buffer("sym_r", sym_r, persistent=False)
+        self.register_buffer("sym_c", sym_c, persistent=False)
+        self.register_buffer("skew_r", skew_r, persistent=False)
+        self.register_buffer("skew_c", skew_c, persistent=False)
+
+        sym_lookup = torch.empty((self.n, self.n), dtype=torch.long)
+        for idx in range(int(sym_r.numel())):
+            r, c = int(sym_r[idx]), int(sym_c[idx])
+            sym_lookup[r, c] = idx
+            sym_lookup[c, r] = idx
+
+        skew_lookup = torch.zeros((self.n, self.n), dtype=torch.long)
+        skew_sign = torch.zeros((self.n, self.n), dtype=torch.float32)
+        for idx in range(int(skew_r.numel())):
+            r, c = int(skew_r[idx]), int(skew_c[idx])
+            skew_lookup[r, c] = idx
+            skew_lookup[c, r] = idx
+            skew_sign[r, c] = 1.0
+            skew_sign[c, r] = -1.0
+
+        self.register_buffer("sym_expand_flat", sym_lookup.reshape(-1), persistent=False)
+        self.register_buffer("skew_expand_flat", skew_lookup.reshape(-1), persistent=False)
+        self.register_buffer("skew_sign_flat", skew_sign.reshape(-1), persistent=False)
+
+    def reconstruct(self, y_sym: Tensor, y_skew: Tensor | None = None) -> Tensor:
+        """Reconstructs `[..., n, n]` matrix from `y_sym [..., n*(n+1)/2]` and optional `y_skew [..., n*(n-1)/2]`."""
+        lead = y_sym.shape[:-1]
+        full = y_sym.index_select(-1, self.sym_expand_flat)
+        if y_skew is not None and int(self.skew_r.numel()) > 0:
+            skew_part = y_skew.index_select(-1, self.skew_expand_flat) * self.skew_sign_flat.to(y_skew.dtype)
+            full = full + skew_part
+        return full.reshape(*lead, self.n, self.n)
+
+
+def extract_canonical_reciprocal_pairs_numpy(
+    nbr_idx: np.ndarray,  # [B, L, K] int
+    rev_edge_slot: np.ndarray,  # [B, L, K] int (-1 if non-reciprocal)
+    edge_mask: np.ndarray,  # [B, L, K] bool
+) -> dict[str, Tensor]:
+    """Pre-extracts canonical undirected reciprocal pairs `(i < j)` on CPU with `P >= 1` dummy fallback.
+
+    When no reciprocal edges exist (`P == 0`), emits a single masked entry (`pair_mask = [False]`)
+    so `P >= 1` is always a backed SymInt (`0` TorchDynamo graph breaks under `dynamic=True`).
+    """
+    _, seq_len, k = nbr_idx.shape
+    i_grid = np.arange(seq_len, dtype=np.int64)[None, :, None]
+    canon_mask = (rev_edge_slot >= 0) & edge_mask & (i_grid < nbr_idx)
+    flat_e_fwd = np.flatnonzero(canon_mask)
+
+    if flat_e_fwd.size == 0:
+        return {
+            "pair_u": torch.zeros((1,), dtype=torch.long),
+            "pair_v": torch.zeros((1,), dtype=torch.long),
+            "pair_e_fwd": torch.zeros((1,), dtype=torch.long),
+            "pair_e_rev": torch.zeros((1,), dtype=torch.long),
+            "pair_b": torch.zeros((1,), dtype=torch.long),
+            "pair_mask": torch.zeros((1,), dtype=torch.bool),
+        }
+
+    lk = seq_len * k
+    b_idx = flat_e_fwd // lk
+    i_idx = (flat_e_fwd % lk) // k
+    j_idx = nbr_idx.reshape(-1)[flat_e_fwd].astype(np.int64, copy=False)
+    s_rev = rev_edge_slot.reshape(-1)[flat_e_fwd].astype(np.int64, copy=False)
+
+    pair_u = b_idx * seq_len + i_idx
+    pair_v = b_idx * seq_len + j_idx
+    pair_e_rev = pair_v * k + s_rev
+    pair_mask = np.ones((flat_e_fwd.size,), dtype=np.bool_)
+
+    return {
+        "pair_u": torch.from_numpy(pair_u),
+        "pair_v": torch.from_numpy(pair_v),
+        "pair_e_fwd": torch.from_numpy(flat_e_fwd),
+        "pair_e_rev": torch.from_numpy(pair_e_rev),
+        "pair_b": torch.from_numpy(b_idx),
+        "pair_mask": torch.from_numpy(pair_mask),
+    }
+
+
+def _extract_canonical_reciprocal_pairs_torch(
+    nbr_idx: Tensor,  # [B, L, K]
+    rev_edge_slot: Tensor,  # [B, L, K]
+    edge_mask: Tensor,  # [B, L, K]
+) -> dict[str, Tensor]:
+    """On-device fallback pair extractor for callers constructing raw dicts outside `collate_evo_v2_batch`."""
+    device = nbr_idx.device
+    _, seq_len, k = nbr_idx.shape
+    nbr_l = nbr_idx.to(torch.long)
+    rev_l = rev_edge_slot.to(torch.long)
+    em = edge_mask.to(torch.bool)
+    i_grid = torch.arange(seq_len, device=device, dtype=torch.long)[None, :, None]
+    canon_mask = (rev_l >= 0) & em & (i_grid < nbr_l)
+    b_idx, i_idx, s_fwd = torch.nonzero(canon_mask, as_tuple=True)
+    if b_idx.numel() == 0:
+        return {
+            "pair_u": torch.zeros((1,), device=device, dtype=torch.long),
+            "pair_v": torch.zeros((1,), device=device, dtype=torch.long),
+            "pair_e_fwd": torch.zeros((1,), device=device, dtype=torch.long),
+            "pair_e_rev": torch.zeros((1,), device=device, dtype=torch.long),
+            "pair_b": torch.zeros((1,), device=device, dtype=torch.long),
+            "pair_mask": torch.zeros((1,), device=device, dtype=torch.bool),
+        }
+    j_idx = nbr_l[b_idx, i_idx, s_fwd]
+    s_rev = rev_l[b_idx, i_idx, s_fwd]
+    pair_u = b_idx * seq_len + i_idx
+    pair_v = b_idx * seq_len + j_idx
+    return {
+        "pair_u": pair_u,
+        "pair_v": pair_v,
+        "pair_e_fwd": pair_u * k + s_fwd,
+        "pair_e_rev": pair_v * k + s_rev,
+        "pair_b": b_idx,
+        "pair_mask": torch.ones_like(pair_u, dtype=torch.bool),
+    }
+
+
+def scatter_canonical_j_to_dense_masked(
+    j_p: Tensor,  # [P, 20, 20] fp32
+    pair_e_fwd: Tensor,  # [P] long
+    pair_e_rev: Tensor,  # [P] long
+    pair_mask: Tensor,  # [P] bool
+    bsz: int,
+    seq_len: int,
+    k: int,
+) -> Tensor:
+    """Scatters canonical `J_p [P, 20, 20]` back to dense `[B, L, K, 20, 20]` (safe when `pair_mask` is all-False)."""
+    j_m = j_p.to(torch.float32) * pair_mask.to(torch.float32)[:, None, None]
+    j_flat = j_m.new_zeros((bsz * seq_len * k, NUM_AA_CHANNELS, NUM_AA_CHANNELS))
+    j_flat = j_flat.index_add(0, pair_e_fwd, j_m)
+    j_flat = j_flat.index_add(0, pair_e_rev, j_m.transpose(-1, -2))
+    return j_flat.reshape(bsz, seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+
+
+def potts_conditional_logits_multi(
+    h_i: Tensor,  # [B, L, 20] fp32
+    J_ij: Tensor,  # [B, L, K, 20, 20] fp32
+    nbr_idx: Tensor,  # [B, L, K] long
+    edge_mask: Tensor,  # [B, L, K] bool
+    all_seqs: Tensor,  # [B, S, L] long (`S = 1 + H`)
+) -> Tensor:
+    """Speedup A: single-pass fused `(1 + H)` conditional Potts logits `[B, S, L, 20]` from dense `J_ij`."""
+    device = h_i.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        bsz, seq_len, k = nbr_idx.shape
+        num_slots = all_seqs.shape[1]
+        em = edge_mask.to(torch.bool)
+        batch_offsets = (torch.arange(bsz, device=device, dtype=torch.long) * seq_len)[:, None, None]
+        safe_flat_j = torch.where(em, batch_offsets + nbr_idx.to(torch.long), batch_offsets)
+
+        seqs_bls = all_seqs.transpose(1, 2).reshape(bsz * seq_len, num_slots)
+        nbr_aa = seqs_bls[safe_flat_j]  # [B, L, K, S]
+        valid_nbr_aa = em.unsqueeze(-1) & (nbr_aa >= 0) & (nbr_aa < NUM_AA_CHANNELS)
+        safe_aa = torch.where(valid_nbr_aa, nbr_aa.to(torch.long), torch.zeros_like(nbr_aa, dtype=torch.long))
+
+        gather_idx = safe_aa.unsqueeze(3).expand(bsz, seq_len, k, NUM_AA_CHANNELS, num_slots)
+        j_cols = torch.gather(J_ij.to(torch.float32), dim=-1, index=gather_idx)
+        j_sum = (j_cols * valid_nbr_aa.unsqueeze(3).to(torch.float32)).sum(dim=2)
+        return h_i.to(torch.float32).unsqueeze(1) + j_sum.permute(0, 3, 1, 2)
+
+
+def potts_conditional_logits_canonical_multi(
+    h_i: Tensor,  # [B, L, 20] fp32
+    j_p: Tensor,  # [P, 20, 20] fp32 (already zeroed on `~pair_mask`)
+    pair_u: Tensor,  # [P] long
+    pair_v: Tensor,  # [P] long
+    all_seqs: Tensor,  # [B, S, L] long
+) -> Tensor:
+    """Combined A+B: fused `(1 + H)` conditional Potts logits directly from canonical `J_p [P, 20, 20]`."""
+    device = h_i.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        bsz, seq_len, _ = h_i.shape
+        num_slots = all_seqs.shape[1]
+        p_cnt = j_p.shape[0]
+        j32 = j_p.to(torch.float32)
+
+        seqs_bls = all_seqs.transpose(1, 2).reshape(bsz * seq_len, num_slots)
+        aa_u = seqs_bls[pair_u]  # [P, S]
+        aa_v = seqs_bls[pair_v]  # [P, S]
+
+        valid_u = (aa_u >= 0) & (aa_u < NUM_AA_CHANNELS)
+        valid_v = (aa_v >= 0) & (aa_v < NUM_AA_CHANNELS)
+        safe_u = torch.where(valid_u, aa_u.to(torch.long), torch.zeros_like(aa_u, dtype=torch.long))
+        safe_v = torch.where(valid_v, aa_v.to(torch.long), torch.zeros_like(aa_v, dtype=torch.long))
+
+        idx_v = safe_v.unsqueeze(1).expand(p_cnt, NUM_AA_CHANNELS, num_slots)
+        contrib_u = torch.gather(j32, dim=2, index=idx_v) * valid_v.unsqueeze(1).to(torch.float32)
+
+        idx_u = safe_u.unsqueeze(2).expand(p_cnt, num_slots, NUM_AA_CHANNELS)
+        contrib_v = (
+            torch.gather(j32, dim=1, index=idx_u) * valid_u.unsqueeze(2).to(torch.float32)
+        ).transpose(1, 2)
+
+        j_sum = j32.new_zeros((bsz * seq_len, NUM_AA_CHANNELS, num_slots))
+        j_sum = j_sum.index_add(0, pair_u, contrib_u)
+        j_sum = j_sum.index_add(0, pair_v, contrib_v)
+
+        j_sum_bsla = j_sum.reshape(bsz, seq_len, NUM_AA_CHANNELS, num_slots).permute(0, 3, 1, 2)
+        return h_i.to(torch.float32).unsqueeze(1) + j_sum_bsla
+
+
+def potts_conditional_logits_lowrank_multi(
+    h_i: Tensor,  # [B, L, 20] fp32
+    u_dc: Tensor,  # [20, r] fp32 zero-sum factors
+    c_p: Tensor,  # [P, r, r] fp32 (already zeroed on `~pair_mask`)
+    pair_u: Tensor,  # [P] long
+    pair_v: Tensor,  # [P] long
+    all_seqs: Tensor,  # [B, S, L] long
+) -> Tensor:
+    """Speedup C: direct `O(r)` fused `(1 + H)` conditional Potts logits without materializing `[P, 20, 20]`."""
+    device = h_i.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        bsz, seq_len, _ = h_i.shape
+        num_slots = all_seqs.shape[1]
+        r = u_dc.shape[1]
+        u32 = u_dc.to(torch.float32)
+        c32 = c_p.to(torch.float32)
+
+        u_pad = torch.cat([u32, u32.new_zeros((1, r))], dim=0)  # [21, r]
+        seqs_bls = all_seqs.transpose(1, 2).reshape(bsz * seq_len, num_slots)
+        valid_seq = (seqs_bls >= 0) & (seqs_bls < NUM_AA_CHANNELS)
+        safe_seq = torch.where(
+            valid_seq, seqs_bls.to(torch.long), torch.full_like(seqs_bls, NUM_AA_CHANNELS, dtype=torch.long)
+        )
+
+        node_u = F.embedding(safe_seq, u_pad)  # [B*L, S, r]
+        node_u_flat = node_u.reshape(bsz * seq_len, num_slots * r)
+        eu = F.embedding(pair_u, node_u_flat).reshape(-1, num_slots, r)
+        ev = F.embedding(pair_v, node_u_flat).reshape(-1, num_slots, r)
+
+        msg_to_u = torch.bmm(ev, c32.transpose(-1, -2))  # [P, S, r]
+        msg_to_v = torch.bmm(eu, c32)  # [P, S, r]
+
+        z_node = c32.new_zeros((bsz * seq_len, num_slots, r))
+        z_node = z_node.index_add(0, pair_u, msg_to_u)
+        z_node = z_node.index_add(0, pair_v, msg_to_v)
+
+        j_sum = (
+            torch.matmul(z_node, u32.transpose(0, 1))
+            .reshape(bsz, seq_len, num_slots, NUM_AA_CHANNELS)
+            .permute(0, 2, 1, 3)
+        )
+        return h_i.to(torch.float32).unsqueeze(1) + j_sum
+
+
+def canonical_j_l2_masked(j_p_unshrunk: Tensor, pair_mask: Tensor) -> Tensor:
+    """Exact Potts coupling L2 over canonical pairs matching dense `(j_ij**2).sum() / (recip_cnt * 400)`."""
+    pm_f = pair_mask.to(torch.float32)
+    j32 = j_p_unshrunk.to(torch.float32) * pm_f[:, None, None]
+    p_valid = pm_f.sum()
+    return (j32 * j32).sum() / (p_valid * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)).clamp_min(1.0)
+
+
+def lowrank_exact_j_l2_masked(u_dc: Tensor, c_p_unshrunk: Tensor, pair_mask: Tensor) -> Tensor:
+    """Exact `||U_dc C_p U_dc^T||_F^2 / (P * 400)` via `O(r^3)` Gram trace `tr(G C_p G C_p^T)`."""
+    pm_f = pair_mask.to(torch.float32)
+    u32 = u_dc.to(torch.float32)
+    c32 = c_p_unshrunk.to(torch.float32) * pm_f[:, None, None]
+    gram = u32.transpose(0, 1) @ u32  # [r, r]
+    cg = torch.matmul(c32, gram)  # [P, r, r]
+    gc = torch.matmul(gram, c32)  # [P, r, r]
+    frob_sq_sum = (cg * gc).sum()
+    p_valid = pm_f.sum()
+    return frob_sq_sum / (p_valid * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)).clamp_min(1.0)
+
+
+def potts_wt_and_homolog_nll_from_cond_multi(
+    cond_all: Tensor,  # [B, 1+H_sel, L, 20] fp32
+    res_mask: Tensor,  # [B, L] bool
+    aa_u8: Tensor,  # [B, L] long
+    homolog_aa: Tensor,  # [B, H_sel, L] long
+    homolog_valid: Tensor,  # [B, H_sel] bool
+    has_msa: Tensor,  # [B] bool
+    site_weight: Tensor | None = None,
+    w_potts_wt: float = 1.0,
+    wt_label_smoothing: float = 0.0,
+    w_homolog_nll: float = 0.5,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Exact fp32 WT + Multi-Homolog Potts pseudolikelihood from fused `[B, 1+H_sel, L, 20]` logits."""
+    device = cond_all.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        log_p_all = F.log_softmax(cond_all.to(torch.float32), dim=-1)
+
+        wt_log_p = log_p_all[:, 0, :, :]
+        wt_valid = res_mask & (aa_u8 >= 0) & (aa_u8 < NUM_AA_CHANNELS)
+        safe_wt = torch.where(wt_valid, aa_u8, torch.zeros_like(aa_u8))
+        wt_nll_tok = -torch.gather(wt_log_p, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+        wt_vf = wt_valid.to(torch.float32)
+        wt_cnt = wt_vf.sum().clamp_min(1.0)
+        potts_wt_nll = (wt_nll_tok * wt_vf).sum() / wt_cnt
+
+        if w_potts_wt > 0.0:
+            if wt_label_smoothing > 0.0:
+                eps_ls = float(wt_label_smoothing)
+                uniform_nll = -wt_log_p.mean(dim=-1)
+                wt_tok_loss = (1.0 - eps_ls) * wt_nll_tok + eps_ls * uniform_nll
+                weighted_wt = float(w_potts_wt) * ((wt_tok_loss * wt_vf).sum() / wt_cnt)
+            else:
+                weighted_wt = float(w_potts_wt) * potts_wt_nll
+        else:
+            weighted_wt = cond_all.sum() * 0.0
+
+        if w_homolog_nll > 0.0 and homolog_aa.shape[1] > 0:
+            hom_log_p = log_p_all[:, 1:, :, :]
+            row_ok = homolog_valid & has_msa.unsqueeze(1)
+            n_valid_hom_slots = row_ok.to(torch.float32).sum(dim=1)
+            inv_hom_slots = (1.0 / n_valid_hom_slots.clamp_min(1.0)).view(-1, 1, 1)
+
+            h_valid = (
+                res_mask.unsqueeze(1)
+                & row_ok.unsqueeze(2)
+                & (homolog_aa >= 0)
+                & (homolog_aa < NUM_AA_CHANNELS)
+            )
+            safe_h = torch.where(h_valid, homolog_aa, torch.zeros_like(homolog_aa))
+            h_nll = -torch.gather(hom_log_p, dim=-1, index=safe_h.unsqueeze(-1)).squeeze(-1)
+            hf = h_valid.to(torch.float32) * inv_hom_slots
+            if site_weight is not None:
+                hf = hf * site_weight.unsqueeze(1)
+            potts_homolog_nll = (h_nll * hf).sum() / hf.sum().clamp_min(1.0)
+        else:
+            potts_homolog_nll = cond_all.sum() * 0.0
+
+        return wt_log_p, potts_wt_nll, weighted_wt, potts_homolog_nll
+
+
 class EvoTowerV2(nn.Module):
-    """Pure-MSA independent Potts GNN (`pvvep02_evo`, `1,675,340` base inference params at `d=128, 3L`).
+    """Pure-MSA independent Potts GNN (`pvvep02_evo`, `v2.0` / `v2.1` / `v3.0` `EvoTowerV3`).
 
     Consumes ZERO 3D coordinates, ZERO 3D RBFs, ZERO `compute_geom_features_torch` calls,
     and has ZERO 3D auxiliary heads.
@@ -1112,7 +1623,34 @@ class EvoTowerV2(nn.Module):
 
         self.head_h = nn.Linear(d, NUM_AA_CHANNELS)
         self.head_j1 = nn.Linear(d, cfg.j_head_hidden)
-        self.head_j2 = nn.Linear(cfg.j_head_hidden, NUM_AA_CHANNELS * NUM_AA_CHANNELS)
+
+        # Coupling projection head: Legacy dense | Arm A fast canonical (210+190) | Arm B low-rank bilinear
+        self.head_j2: nn.Linear | None = None
+        self.head_j2_sym: nn.Linear | None = None
+        self.head_j2_anti: nn.Linear | None = None
+        self.triu_20: TriuSymSkewIndex | None = None
+        self.j_u: nn.Parameter | None = None
+        self.head_c_sym: nn.Linear | None = None
+        self.head_c_anti: nn.Linear | None = None
+        self.triu_r: TriuSymSkewIndex | None = None
+
+        if cfg.j_low_rank > 0:
+            r = int(cfg.j_low_rank)
+            sym_dim = (r * (r + 1)) // 2
+            anti_dim = (r * (r - 1)) // 2
+            self.j_u = nn.Parameter(torch.randn(NUM_AA_CHANNELS, r) * (float(r) ** -0.5))
+            self.head_c_sym = nn.Linear(cfg.j_head_hidden, sym_dim, bias=True)
+            self.head_c_anti = nn.Linear(cfg.j_head_hidden, anti_dim, bias=False) if anti_dim > 0 else None
+            self.triu_r = TriuSymSkewIndex(r)
+        elif cfg.use_fast_potts:
+            sym_dim_20 = (NUM_AA_CHANNELS * (NUM_AA_CHANNELS + 1)) // 2  # 210
+            anti_dim_20 = (NUM_AA_CHANNELS * (NUM_AA_CHANNELS - 1)) // 2  # 190
+            self.head_j2_sym = nn.Linear(cfg.j_head_hidden, sym_dim_20, bias=True)
+            self.head_j2_anti = nn.Linear(cfg.j_head_hidden, anti_dim_20, bias=False)
+            self.triu_20 = TriuSymSkewIndex(NUM_AA_CHANNELS)
+        else:
+            self.head_j2 = nn.Linear(cfg.j_head_hidden, NUM_AA_CHANNELS * NUM_AA_CHANNELS)
+
         self.head_indel_hmm = nn.Linear(d, NUM_INDEL_HMM_CHANNELS)
         self.head_ins_aa = nn.Linear(d, NUM_AA_CHANNELS)
 
@@ -1135,6 +1673,18 @@ class EvoTowerV2(nn.Module):
         else:
             self.pssm_blosum_logits = None
 
+        if cfg.use_pssm_ctmc:
+            # Per-site reversible CTMC exp(t_i Q) prior (20 stationary + 190 symmetric exchangeability params).
+            pi_init, s_raw_init = _build_blosum62_ctmc_init()
+            self.ctmc_pi_logits: nn.Parameter | None = nn.Parameter(pi_init)
+            self.ctmc_s_raw_sym: nn.Parameter | None = nn.Parameter(s_raw_init)
+            off_idx, off_mask = _build_ctmc_offdiag_buffers()
+            self.register_buffer("_ctmc_offdiag_idx", off_idx, persistent=False)
+            self.register_buffer("_ctmc_offdiag_mask", off_mask, persistent=False)
+        else:
+            self.ctmc_pi_logits = None
+            self.ctmc_s_raw_sym = None
+
         if cfg.use_clade_skip:
             # Signed depth- & t_jet-gated GEMME-style E_comb clade-jump/depth skip (+146 params, +584 B fp32).
             # Uses node_feat[73:93] (evo_clade_jump) and [93:113] (evo_clade_depth); strictly 0 on masked cols.
@@ -1145,9 +1695,19 @@ class EvoTowerV2(nn.Module):
             self.clade_gate_fc1 = None
             self.clade_gate_fc2 = None
 
+        if cfg.use_gemme_wtfree:
+            # Non-negative bounded depth- & t_jet-gated WT-free GEMME (E_epi + E_ind) skip (+146 params).
+            # Uses node_feat[119:139] (e_epi_wtfree) and [139:159] (e_ind_wtfree); strictly 0 on masked/missing cols.
+            self.gemme_gate_fc1: nn.Linear | None = nn.Linear(6, cfg.gemme_skip_hidden)
+            self.gemme_gate_fc2: nn.Linear | None = nn.Linear(cfg.gemme_skip_hidden, 2)
+            nn.init.constant_(self.gemme_gate_fc2.bias, -1.1)
+        else:
+            self.gemme_gate_fc1 = None
+            self.gemme_gate_fc2 = None
+
     def _compute_pssm_skip_logits(
         self,
-        node_feat: Tensor,  # [B, L, 119]
+        node_feat: Tensor,  # [B, L, 119] or [B, L, 159]
         res_mask: Tensor,  # [B, L] bool
         neff_col: Tensor | None = None,  # [B, L] fp32 active-tier N_eff
     ) -> Tensor:
@@ -1190,6 +1750,27 @@ class EvoTowerV2(nn.Module):
                 lam = (k_blosum / (neff_col.to(torch.float32) + k_blosum)).unsqueeze(-1)
                 s_mat = F.softmax(self.pssm_blosum_logits.to(torch.float32), dim=-1)
                 p_smooth = (1.0 - lam) * p_norm + lam * torch.matmul(p_norm, s_mat)
+            elif self.cfg.use_pssm_ctmc:
+                assert self.ctmc_pi_logits is not None
+                assert self.ctmc_s_raw_sym is not None
+                if neff_col is None:
+                    neff_col, _ = _compute_active_tier_neff_torch(nf32, res_mask)
+                gap_frac_i = nf32[..., 69].clamp(0.0, 1.0)
+                neff_site = neff_col.to(torch.float32) * (1.0 - gap_frac_i)
+                k_ctmc = float(self.cfg.ctmc_k)
+                t_i = k_ctmc / (neff_site + k_ctmc)  # [B, L]
+                pi, m_mat = _build_ctmc_pi_and_m(
+                    self.ctmc_pi_logits,
+                    self.ctmc_s_raw_sym,
+                    self._ctmc_offdiag_idx,
+                    self._ctmc_offdiag_mask,
+                )
+                pi_sqrt = torch.sqrt(pi)
+                pi_inv_sqrt = torch.rsqrt(pi)
+                x_flat = (p_norm * pi_inv_sqrt).reshape(-1, NUM_AA_CHANNELS)
+                t_flat = t_i.reshape(-1)
+                y_flat = _SymExpmMatvecFn.apply(x_flat, m_mat, t_flat)
+                p_smooth = (y_flat.reshape(b_sz, l_sz, NUM_AA_CHANNELS) * pi_sqrt).clamp_min(0.0)
             else:
                 p_smooth = p_norm
             log_p = torch.log(p_smooth + float(self.cfg.pssm_skip_eps))
@@ -1204,7 +1785,7 @@ class EvoTowerV2(nn.Module):
 
     def _compute_clade_skip_logits(
         self,
-        node_feat: Tensor,  # [B, L, 119]
+        node_feat: Tensor,  # [B, L, 119] or [B, L, 159]
         res_mask: Tensor,  # [B, L] bool
     ) -> Tensor:
         """Computes fp32 signed depth- & t_jet-gated clade-jump/depth skip (exact 0 on masked cols)."""
@@ -1236,9 +1817,128 @@ class EvoTowerV2(nn.Module):
             g_depth = gates[..., 1:2]
             return g_jump * jump_centered + g_depth * depth_centered
 
+    def _compute_gemme_skip_logits(
+        self,
+        node_feat: Tensor,  # [B, L, 159]
+        res_mask: Tensor,  # [B, L] bool
+    ) -> Tensor:
+        """Computes fp32 non-negative bounded depth- & t_jet-gated WT-free GEMME skip (exact 0 on masked/missing cols)."""
+        assert self.gemme_gate_fc1 is not None
+        assert self.gemme_gate_fc2 is not None
+        with torch.amp.autocast(device_type=node_feat.device.type, enabled=False):
+            nf32 = node_feat.to(torch.float32)
+            has_col = nf32[..., 71] > 0.5
+            e_epi = nf32[..., EVO_V3_GEMME_EPI_OFF : EVO_V3_GEMME_EPI_OFF + NUM_AA_CHANNELS]
+            e_ind = nf32[..., EVO_V3_GEMME_IND_OFF : EVO_V3_GEMME_IND_OFF + NUM_AA_CHANNELS]
+            has_epi = e_epi.abs().sum(dim=-1) > 1.0e-6
+            has_ind = e_ind.abs().sum(dim=-1) > 1.0e-6
+            active_epi = (res_mask.to(torch.bool) & has_col & has_epi).unsqueeze(-1).to(torch.float32)
+            active_ind = (res_mask.to(torch.bool) & has_col & has_ind).unsqueeze(-1).to(torch.float32)
+
+            epi_centered = (e_epi - e_epi.mean(dim=-1, keepdim=True)) * active_epi
+            ind_centered = (e_ind - e_ind.mean(dim=-1, keepdim=True)) * active_ind
+
+            gate_in = torch.cat((nf32[..., 63:68], nf32[..., 69:70]), dim=-1)
+            gates = float(self.cfg.gemme_skip_max_scale) * torch.sigmoid(
+                self.gemme_gate_fc2(F.gelu(self.gemme_gate_fc1(gate_in)))
+            )
+            g_epi = gates[..., 0:1]
+            g_ind = gates[..., 1:2]
+            return g_epi * epi_centered + g_ind * ind_centered
+
+    def _compute_canonical_j_arm_a(
+        self,
+        e_out: Tensor,  # [B, L, K, D]
+        pair_e_fwd: Tensor,  # [P] long
+        pair_e_rev: Tensor,  # [P] long
+        pair_mask: Tensor,  # [P] bool
+    ) -> Tensor:
+        """Speedup B (Arm A): canonical `210+190` pre-double-centered `head_j2` -> `J_p [P, 20, 20]`."""
+        assert self.head_j2_sym is not None
+        assert self.head_j2_anti is not None
+        assert self.triu_20 is not None
+        with torch.amp.autocast(device_type=e_out.device.type, enabled=False):
+            d = e_out.shape[-1]
+            h_j = self.head_j1.out_features
+            e_flat = e_out.reshape(-1, d).to(torch.float32)
+            e_both = F.embedding(torch.cat([pair_e_fwd, pair_e_rev], dim=0), e_flat)  # [2*P, D]
+            u_both = F.gelu(self.head_j1(e_both))  # [2*P, H_j]
+            p_cnt = pair_e_fwd.shape[0]
+            u_fwd = u_both[:p_cnt]
+            u_rev = u_both[p_cnt:]
+
+            u_plus = 0.5 * (u_fwd + u_rev)
+            u_minus = 0.5 * (u_fwd - u_rev)
+
+            # Pre-double-center symmetric (210) & skew-symmetric (190) weights ONCE per batch
+            w_sym_full = (
+                self.head_j2_sym.weight.to(torch.float32)
+                .index_select(0, self.triu_20.sym_expand_flat)
+                .reshape(NUM_AA_CHANNELS, NUM_AA_CHANNELS, h_j)
+            )
+            w_sym_dc = w_sym_full - w_sym_full.mean(dim=1, keepdim=True)
+            w_sym_dc = w_sym_dc - w_sym_dc.mean(dim=0, keepdim=True)
+            w_sym_dc_210 = w_sym_dc[self.triu_20.sym_r, self.triu_20.sym_c]
+
+            assert self.head_j2_sym.bias is not None
+            b_sym_full = (
+                self.head_j2_sym.bias.to(torch.float32)
+                .index_select(0, self.triu_20.sym_expand_flat)
+                .reshape(NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+            )
+            b_sym_dc = b_sym_full - b_sym_full.mean(dim=1, keepdim=True)
+            b_sym_dc = b_sym_dc - b_sym_dc.mean(dim=0, keepdim=True)
+            b_sym_dc_210 = b_sym_dc[self.triu_20.sym_r, self.triu_20.sym_c]
+
+            w_anti_full = (
+                self.head_j2_anti.weight.to(torch.float32).index_select(0, self.triu_20.skew_expand_flat)
+                * self.triu_20.skew_sign_flat.unsqueeze(1)
+            ).reshape(NUM_AA_CHANNELS, NUM_AA_CHANNELS, h_j)
+            w_anti_dc = w_anti_full - w_anti_full.mean(dim=1, keepdim=True)
+            w_anti_dc = w_anti_dc - w_anti_dc.mean(dim=0, keepdim=True)
+            w_anti_dc_190 = w_anti_dc[self.triu_20.skew_r, self.triu_20.skew_c]
+
+            y_sym = F.linear(u_plus, w_sym_dc_210, b_sym_dc_210)
+            y_anti = F.linear(u_minus, w_anti_dc_190, None)
+            j_p = self.triu_20.reconstruct(y_sym, y_anti)
+            return j_p * pair_mask.to(torch.float32)[:, None, None]
+
+    def _compute_canonical_j_arm_b(
+        self,
+        e_out: Tensor,  # [B, L, K, D]
+        pair_e_fwd: Tensor,  # [P] long
+        pair_e_rev: Tensor,  # [P] long
+        pair_mask: Tensor,  # [P] bool
+    ) -> tuple[Tensor, Tensor]:
+        """Speedup C (Arm B): low-rank centered bilinear `(U_dc [20, r], C_p [P, r, r])`."""
+        assert self.j_u is not None
+        assert self.head_c_sym is not None
+        assert self.triu_r is not None
+        with torch.amp.autocast(device_type=e_out.device.type, enabled=False):
+            d = e_out.shape[-1]
+            e_flat = e_out.reshape(-1, d).to(torch.float32)
+            e_both = F.embedding(torch.cat([pair_e_fwd, pair_e_rev], dim=0), e_flat)
+            u_both = F.gelu(self.head_j1(e_both))
+            p_cnt = pair_e_fwd.shape[0]
+            u_fwd = u_both[:p_cnt]
+            u_rev = u_both[p_cnt:]
+
+            u_plus = 0.5 * (u_fwd + u_rev)
+            c_sym = self.head_c_sym(u_plus)
+            if self.head_c_anti is not None:
+                u_minus = 0.5 * (u_fwd - u_rev)
+                c_anti: Tensor | None = self.head_c_anti(u_minus)
+            else:
+                c_anti = None
+
+            c_p = self.triu_r.reconstruct(c_sym, c_anti) * pair_mask.to(torch.float32)[:, None, None]
+            u_raw = self.j_u.to(torch.float32)
+            u_dc = u_raw - u_raw.mean(dim=0, keepdim=True)
+            return u_dc, c_p
+
     def encode_backbone(
         self,
-        node_feat: Tensor,  # [B, L, 119]
+        node_feat: Tensor,  # [B, L, 119] or [B, L, 159]
         nbr_idx: Tensor,  # [B, L, K] long
         res_mask: Tensor,  # [B, L] bool
         edge_mask: Tensor,  # [B, L, K] bool
@@ -1276,6 +1976,7 @@ class EvoTowerV2(nn.Module):
         batch: dict[str, Any],
         *,
         return_aux: bool = False,
+        materialize_dense_j: bool | None = None,
     ) -> TowerV2Outputs:
         """Pure-MSA forward strictly isolated from 3D coordinates, `aa_u8`, and all targets."""
         del return_aux  # EvoTowerV2 has no 3D auxiliary heads
@@ -1283,6 +1984,7 @@ class EvoTowerV2(nn.Module):
         nbr_idx = batch["nbr_idx"]
         edge_mask = batch["edge_mask"].to(torch.bool)
         rev_edge_slot = batch["rev_edge_slot"]
+        bsz, seq_len, k = nbr_idx.shape
 
         h_out, e_out = self.encode_backbone(
             node_feat=batch["node_feat"],
@@ -1295,22 +1997,115 @@ class EvoTowerV2(nn.Module):
         )
 
         h_gnn_raw = self.head_h(h_out)
-        j_raw = self.head_j2(F.gelu(self.head_j1(e_out)))
-        h_gnn, j_ij_unshrunk = symmetrize_and_gauge_potts(
-            h_raw=h_gnn_raw,
-            j_raw=j_raw,
-            nbr_idx=nbr_idx,
-            rev_edge_slot=rev_edge_slot,
-            res_mask=res_mask,
-            edge_mask=edge_mask,
-        )
+        use_canonical_j = (self.cfg.j_low_rank > 0) or self.cfg.use_fast_potts
+        do_materialize = (not self.training) if materialize_dense_j is None else bool(materialize_dense_j)
+
+        j_ij: Tensor | None = None
+        j_ij_unshrunk: Tensor | None = None
+        j_p: Tensor | None = None
+        j_p_unshrunk: Tensor | None = None
+        j_u_dc: Tensor | None = None
+        j_c_p: Tensor | None = None
+        j_c_p_unshrunk: Tensor | None = None
 
         with torch.amp.autocast(device_type=h_out.device.type, enabled=False):
             rm_f = res_mask.unsqueeze(-1).to(torch.float32)
             neff_col: Tensor | None = None
             neff_prot: Tensor | None = None
-            if self.cfg.use_pssm_blosum or self.cfg.use_js_shrink:
+            if self.cfg.use_pssm_blosum or self.cfg.use_pssm_ctmc or self.cfg.use_js_shrink:
                 neff_col, neff_prot = _compute_active_tier_neff_torch(batch["node_feat"], res_mask)
+
+            if use_canonical_j:
+                h_gnn_32 = h_gnn_raw.to(torch.float32)
+                h_gnn = (h_gnn_32 - h_gnn_32.mean(dim=-1, keepdim=True)) * rm_f
+
+                if (
+                    "pair_e_fwd" in batch
+                    and "pair_e_rev" in batch
+                    and "pair_b" in batch
+                    and "pair_mask" in batch
+                ):
+                    pair_e_fwd = batch["pair_e_fwd"].to(torch.long)
+                    pair_e_rev = batch["pair_e_rev"].to(torch.long)
+                    pair_b = batch["pair_b"].to(torch.long)
+                    pair_mask = batch["pair_mask"].to(torch.bool)
+                else:
+                    pairs = _extract_canonical_reciprocal_pairs_torch(nbr_idx, rev_edge_slot, edge_mask)
+                    pair_e_fwd = pairs["pair_e_fwd"]
+                    pair_e_rev = pairs["pair_e_rev"]
+                    pair_b = pairs["pair_b"]
+                    pair_mask = pairs["pair_mask"]
+
+                if self.cfg.j_low_rank > 0:
+                    j_u_dc, j_c_p_unshrunk = self._compute_canonical_j_arm_b(
+                        e_out, pair_e_fwd, pair_e_rev, pair_mask
+                    )
+                    if self.cfg.use_js_shrink:
+                        assert neff_prot is not None
+                        k_js = float(self.cfg.js_shrink_k)
+                        s_j_b = neff_prot / (neff_prot + k_js)
+                        s_j_p = s_j_b.index_select(0, pair_b)
+                        j_c_p = j_c_p_unshrunk * s_j_p[:, None, None]
+                    else:
+                        j_c_p = j_c_p_unshrunk
+
+                    if do_materialize:
+                        j_p_mat = torch.matmul(
+                            torch.matmul(j_u_dc.unsqueeze(0), j_c_p),
+                            j_u_dc.transpose(0, 1).unsqueeze(0),
+                        )
+                        j_ij = scatter_canonical_j_to_dense_masked(
+                            j_p_mat, pair_e_fwd, pair_e_rev, pair_mask, bsz, seq_len, k
+                        )
+                        if self.cfg.use_js_shrink:
+                            j_p_un_mat = torch.matmul(
+                                torch.matmul(j_u_dc.unsqueeze(0), j_c_p_unshrunk),
+                                j_u_dc.transpose(0, 1).unsqueeze(0),
+                            )
+                            j_ij_unshrunk = scatter_canonical_j_to_dense_masked(
+                                j_p_un_mat, pair_e_fwd, pair_e_rev, pair_mask, bsz, seq_len, k
+                            )
+                        else:
+                            j_ij_unshrunk = j_ij
+                else:
+                    j_p_unshrunk = self._compute_canonical_j_arm_a(e_out, pair_e_fwd, pair_e_rev, pair_mask)
+                    if self.cfg.use_js_shrink:
+                        assert neff_prot is not None
+                        k_js = float(self.cfg.js_shrink_k)
+                        s_j_b = neff_prot / (neff_prot + k_js)
+                        s_j_p = s_j_b.index_select(0, pair_b)
+                        j_p = j_p_unshrunk * s_j_p[:, None, None]
+                    else:
+                        j_p = j_p_unshrunk
+
+                    if do_materialize:
+                        j_ij = scatter_canonical_j_to_dense_masked(
+                            j_p, pair_e_fwd, pair_e_rev, pair_mask, bsz, seq_len, k
+                        )
+                        if self.cfg.use_js_shrink:
+                            j_ij_unshrunk = scatter_canonical_j_to_dense_masked(
+                                j_p_unshrunk, pair_e_fwd, pair_e_rev, pair_mask, bsz, seq_len, k
+                            )
+                        else:
+                            j_ij_unshrunk = j_ij
+            else:
+                assert self.head_j2 is not None
+                j_raw = self.head_j2(F.gelu(self.head_j1(e_out)))
+                h_gnn, j_ij_unshrunk = symmetrize_and_gauge_potts(
+                    h_raw=h_gnn_raw,
+                    j_raw=j_raw,
+                    nbr_idx=nbr_idx,
+                    rev_edge_slot=rev_edge_slot,
+                    res_mask=res_mask,
+                    edge_mask=edge_mask,
+                )
+                if self.cfg.use_js_shrink:
+                    assert neff_prot is not None
+                    k_js = float(self.cfg.js_shrink_k)
+                    s_j = (neff_prot / (neff_prot + k_js)).view(-1, 1, 1, 1, 1)
+                    j_ij = s_j * j_ij_unshrunk
+                else:
+                    j_ij = j_ij_unshrunk
 
             h_skip_raw: Tensor | None = None
             if self.cfg.use_pssm_skip:
@@ -1318,6 +2113,9 @@ class EvoTowerV2(nn.Module):
             if self.cfg.use_clade_skip:
                 clade_skip = self._compute_clade_skip_logits(batch["node_feat"], res_mask)
                 h_skip_raw = clade_skip if h_skip_raw is None else (h_skip_raw + clade_skip)
+            if self.cfg.use_gemme_wtfree:
+                gemme_skip = self._compute_gemme_skip_logits(batch["node_feat"], res_mask)
+                h_skip_raw = gemme_skip if h_skip_raw is None else (h_skip_raw + gemme_skip)
 
             if h_skip_raw is not None:
                 h_skip = (h_skip_raw - h_skip_raw.mean(dim=-1, keepdim=True)) * rm_f
@@ -1325,14 +2123,6 @@ class EvoTowerV2(nn.Module):
             else:
                 h_skip = torch.zeros_like(h_gnn)
                 h_i = h_gnn
-
-            if self.cfg.use_js_shrink:
-                assert neff_prot is not None
-                k_js = float(self.cfg.js_shrink_k)
-                s_j = (neff_prot / (neff_prot + k_js)).view(-1, 1, 1, 1, 1)
-                j_ij = s_j * j_ij_unshrunk
-            else:
-                j_ij = j_ij_unshrunk
 
             h32 = h_out.to(torch.float32)
             indel_hmm_logits = self.head_indel_hmm(h32) * rm_f
@@ -1347,6 +2137,11 @@ class EvoTowerV2(nn.Module):
             h_gnn=h_gnn,
             h_skip=h_skip,
             j_ij_unshrunk=j_ij_unshrunk,
+            j_p=j_p,
+            j_p_unshrunk=j_p_unshrunk,
+            j_u_dc=j_u_dc,
+            j_c_p=j_c_p,
+            j_c_p_unshrunk=j_c_p_unshrunk,
         )
 
 
@@ -1922,10 +2717,13 @@ def build_evo_v2_sample_numpy(
     crop_end = crop_start + crop_len
     sl = slice(crop_start, crop_end)
 
-    node_feat = np.zeros((crop_len, EVO_V2_NODE_IN_DIM), dtype=np.float32)
+    node_dim = int(model_cfg.node_in_dim)
+    node_feat = np.zeros((crop_len, node_dim), dtype=np.float32)
     msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
     is_superres_tier = False
     apc_csr: ApcMiCsrView | None = None
+    col_f = np.zeros(crop_len, dtype=np.float32)
+    msa_tier: MsaDepthTier = MsaDepthTier.FULL
 
     off = 0
     if has_msa:
@@ -2076,6 +2874,31 @@ def build_evo_v2_sample_numpy(
     node_feat[:, off + 5] = np.float32(math.log1p(orig_len) / 8.0)
     off += EVO_V2_POS_DIM
     assert off == EVO_V2_NODE_IN_DIM
+
+    # Optional EvoTowerV3 WT-free LOO GEMME features [119..139) e_epi_wtfree + [139..159) e_ind_wtfree
+    # Strictly zeroed on masked MSA columns (`msa_col_masked == True`) AND missing columns (`!has_msa_col`).
+    if model_cfg.use_gemme_wtfree:
+        if has_msa:
+            g_epi = sample.gemme_epi_wtfree_f16(msa_tier)
+            if g_epi is not None:
+                epi_f = np.nan_to_num(
+                    g_epi[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0
+                )
+                node_feat[:, EVO_V3_GEMME_EPI_OFF : EVO_V3_GEMME_EPI_OFF + NUM_AA_CHANNELS] = (
+                    np.clip(epi_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+                )
+            g_ind = sample.gemme_ind_wtfree_f16(msa_tier)
+            if g_ind is not None:
+                ind_f = np.nan_to_num(
+                    g_ind[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0
+                )
+                node_feat[:, EVO_V3_GEMME_IND_OFF : EVO_V3_GEMME_IND_OFF + NUM_AA_CHANNELS] = (
+                    np.clip(ind_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+                )
+            if np.any(msa_col_masked):
+                node_feat[msa_col_masked, EVO_V3_GEMME_EPI_OFF:EVO_V3_NODE_IN_DIM] = 0.0
+        off += EVO_V3_GEMME_WTFREE_DIM
+    assert off == node_dim
 
     # Pure evolutionary graph G_evo_msa (`12` local seq + `20` top APC-MI; ZERO 3D!)
     graph_cfg = DualGraphConfig.for_k(
@@ -2253,8 +3076,9 @@ def collate_evo_v2_batch(items: list[EvoV2SampleRecord]) -> dict[str, Any]:
         raise ValueError("Cannot collate empty EvoV2 batch")
     l_max = max(it.seq_len for it in items)
     k = int(items[0].nbr_idx.shape[1])
+    node_dim = int(items[0].node_feat.shape[1])
 
-    node_feat = np.zeros((bsz, l_max, EVO_V2_NODE_IN_DIM), dtype=np.float32)
+    node_feat = np.zeros((bsz, l_max, node_dim), dtype=np.float32)
     res_mask = np.zeros((bsz, l_max), dtype=np.bool_)
     nbr_idx = np.zeros((bsz, l_max, k), dtype=np.int64)
     edge_mask = np.zeros((bsz, l_max, k), dtype=np.bool_)
@@ -2312,6 +3136,7 @@ def collate_evo_v2_batch(items: list[EvoV2SampleRecord]) -> dict[str, Any]:
         strata[b] = int(it.stratum)
         accessions.append(it.accession)
 
+    canon_pairs = extract_canonical_reciprocal_pairs_numpy(nbr_idx, rev_edge_slot, edge_mask)
     return {
         "accessions": accessions,
         "lengths": torch.from_numpy(lengths),
@@ -2338,6 +3163,7 @@ def collate_evo_v2_batch(items: list[EvoV2SampleRecord]) -> dict[str, Any]:
         "aux_site_flags": torch.from_numpy(aux_site_flags),
         "msa_col_masked": torch.from_numpy(msa_col_masked),
         "is_superres_tier": torch.from_numpy(is_superres_tier),
+        **canon_pairs,
     }
 
 
@@ -2525,13 +3351,25 @@ def compute_v2_tower_losses(
     device = outputs.h_i.device
     with torch.amp.autocast(device_type=device.type, enabled=False):
         h_i = outputs.h_i.to(torch.float32)
-        j_ij = outputs.J_ij.to(torch.float32)
         indel_hmm_logits = outputs.indel_hmm_logits.to(torch.float32)
         ins_aa_logits = outputs.ins_aa_logits.to(torch.float32)
-        k_q = int(j_ij.shape[2])
+
+        use_lowrank_fast = (
+            outputs.J_ij is None
+            and outputs.j_u_dc is not None
+            and outputs.j_c_p is not None
+        )
+        use_canon_dense_fast = (
+            outputs.J_ij is None
+            and (not use_lowrank_fast)
+            and outputs.j_p is not None
+        )
+        j_ij: Tensor | None = outputs.J_ij.to(torch.float32) if outputs.J_ij is not None else None
 
         res_mask = batch["res_mask"].to(device=device, dtype=torch.bool)
         if tower_kind is IndependentTowerKind.STRUCT_3D:
+            assert j_ij is not None
+            k_q = int(j_ij.shape[2])
             nbr_idx, edge_mask, rev_edge_slot = quarantine_struct3d_query_edges(
                 nbr_idx=batch["nbr_idx"].to(device=device),
                 edge_mask=batch["edge_mask"].to(device=device),
@@ -2544,6 +3382,21 @@ def compute_v2_tower_losses(
             nbr_idx = batch["nbr_idx"].to(device=device, dtype=torch.long)
             edge_mask = batch["edge_mask"].to(device=device, dtype=torch.bool)
             rev_edge_slot = batch["rev_edge_slot"].to(device=device, dtype=torch.long)
+
+        if use_lowrank_fast or use_canon_dense_fast:
+            if "pair_u" in batch and "pair_v" in batch and "pair_mask" in batch:
+                pair_u: Tensor | None = batch["pair_u"].to(device=device, dtype=torch.long)
+                pair_v: Tensor | None = batch["pair_v"].to(device=device, dtype=torch.long)
+                pair_mask: Tensor | None = batch["pair_mask"].to(device=device, dtype=torch.bool)
+            else:
+                pairs = _extract_canonical_reciprocal_pairs_torch(nbr_idx, rev_edge_slot, edge_mask)
+                pair_u = pairs["pair_u"]
+                pair_v = pairs["pair_v"]
+                pair_mask = pairs["pair_mask"]
+        else:
+            pair_u = None
+            pair_v = None
+            pair_mask = None
 
         aa_u8 = batch["aa_u8"].to(device=device, dtype=torch.long)
         has_msa = batch["has_msa"].to(device=device, dtype=torch.bool)
@@ -2568,61 +3421,61 @@ def compute_v2_tower_losses(
         else:
             site_weight = None
 
-        # 1. WT Potts Conditional Logits (reused by deep_msa_kl; zero loss contribution on EvoTowerV2!)
-        wt_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, aa_u8)
-        wt_log_p = F.log_softmax(wt_cond, dim=-1)
-        wt_valid = res_mask & (aa_u8 >= 0) & (aa_u8 < NUM_AA_CHANNELS)
-        safe_wt = torch.where(wt_valid, aa_u8, torch.zeros_like(aa_u8))
-        wt_nll_tok = -torch.gather(wt_log_p, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
-        wt_vf = wt_valid.to(torch.float32)
-        wt_cnt = wt_vf.sum().clamp_min(1.0)
-        potts_wt_nll = (wt_nll_tok * wt_vf).sum() / wt_cnt
-
-        if weights.w_potts_wt > 0.0:
-            if weights.wt_label_smoothing > 0.0:
-                eps_ls = float(weights.wt_label_smoothing)
-                uniform_nll = -wt_log_p.mean(dim=-1)
-                wt_tok_loss = (1.0 - eps_ls) * wt_nll_tok + eps_ls * uniform_nll
-                weighted_wt = weights.w_potts_wt * ((wt_tok_loss * wt_vf).sum() / wt_cnt)
-            else:
-                weighted_wt = weights.w_potts_wt * potts_wt_nll
-        else:
-            weighted_wt = _zero_grad_scalar(h_i)
-
-        # 2. Multi-Homolog Potts Pseudolikelihood (`has_msa` proteins, equal per-protein slot weight & `t_jet`-weighted)
-        homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)
-        homolog_valid = batch["homolog_valid"].to(device=device, dtype=torch.bool)
-        hom_loss_sum = _zero_grad_scalar(h_i)
-        hom_cnt_sum = h_i.new_tensor(0.0)
+        # 1 + 2. Fused `(1 + H)` WT + Multi-Homolog Potts Pseudolikelihood (Speedups A / A+B / C)
+        homolog_aa_full = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)
+        homolog_valid_full = batch["homolog_valid"].to(device=device, dtype=torch.bool)
         if weights.w_homolog_nll > 0.0:
-            slots = (
-                active_homolog_slots
-                if active_homolog_slots is not None
-                else tuple(range(int(homolog_aa.shape[1])))
+            if active_homolog_slots is None:
+                hom_aa_sel = homolog_aa_full
+                hom_val_sel = homolog_valid_full
+            elif len(active_homolog_slots) == 0:
+                hom_aa_sel = homolog_aa_full[:, :0, :]
+                hom_val_sel = homolog_valid_full[:, :0]
+            elif tuple(active_homolog_slots) == tuple(range(int(homolog_aa_full.shape[1]))):
+                hom_aa_sel = homolog_aa_full
+                hom_val_sel = homolog_valid_full
+            else:
+                slot_idx = list(active_homolog_slots)
+                hom_aa_sel = homolog_aa_full[:, slot_idx, :]
+                hom_val_sel = homolog_valid_full[:, slot_idx]
+        else:
+            hom_aa_sel = homolog_aa_full[:, :0, :]
+            hom_val_sel = homolog_valid_full[:, :0]
+
+        if hom_aa_sel.shape[1] > 0:
+            all_seqs = torch.cat([aa_u8.unsqueeze(1), hom_aa_sel], dim=1)  # [B, 1+H_sel, L]
+        else:
+            all_seqs = aa_u8.unsqueeze(1)  # [B, 1, L]
+
+        if use_lowrank_fast:
+            assert outputs.j_u_dc is not None and outputs.j_c_p is not None
+            assert pair_u is not None and pair_v is not None
+            cond_all = potts_conditional_logits_lowrank_multi(
+                h_i, outputs.j_u_dc, outputs.j_c_p, pair_u, pair_v, all_seqs
             )
-            if slots:
-                if active_homolog_slots is None:
-                    n_valid_hom_slots = (homolog_valid & has_msa.unsqueeze(1)).to(torch.float32).sum(dim=1)
-                else:
-                    n_valid_hom_slots = torch.stack(
-                        [(homolog_valid[:, s] & has_msa).to(torch.float32) for s in slots],
-                        dim=1,
-                    ).sum(dim=1)
-                inv_hom_slots = (1.0 / n_valid_hom_slots.clamp_min(1.0)).unsqueeze(1)
-                for slot in slots:
-                    row_ok = homolog_valid[:, slot] & has_msa
-                    h_seq = homolog_aa[:, slot, :]
-                    h_valid = res_mask & row_ok.unsqueeze(1) & (h_seq >= 0) & (h_seq < NUM_AA_CHANNELS)
-                    safe_h = torch.where(h_valid, h_seq, torch.zeros_like(h_seq))
-                    h_cond = potts_conditional_logits(h_i, j_ij, nbr_idx, edge_mask, h_seq)
-                    h_lp = F.log_softmax(h_cond, dim=-1)
-                    h_nll = -torch.gather(h_lp, dim=-1, index=safe_h.unsqueeze(-1)).squeeze(-1)
-                    hf = h_valid.to(torch.float32) * inv_hom_slots
-                    if site_weight is not None:
-                        hf = hf * site_weight
-                    hom_loss_sum = hom_loss_sum + (h_nll * hf).sum()
-                    hom_cnt_sum = hom_cnt_sum + hf.sum()
-        potts_homolog_nll = hom_loss_sum / hom_cnt_sum.clamp_min(1.0)
+        elif use_canon_dense_fast:
+            assert outputs.j_p is not None
+            assert pair_u is not None and pair_v is not None
+            cond_all = potts_conditional_logits_canonical_multi(
+                h_i, outputs.j_p, pair_u, pair_v, all_seqs
+            )
+        else:
+            assert j_ij is not None
+            cond_all = potts_conditional_logits_multi(h_i, j_ij, nbr_idx, edge_mask, all_seqs)
+
+        wt_cond = cond_all[:, 0, :, :]
+        wt_log_p, potts_wt_nll, weighted_wt, potts_homolog_nll = potts_wt_and_homolog_nll_from_cond_multi(
+            cond_all=cond_all,
+            res_mask=res_mask,
+            aa_u8=aa_u8,
+            homolog_aa=hom_aa_sel,
+            homolog_valid=hom_val_sel,
+            has_msa=has_msa,
+            site_weight=site_weight,
+            w_potts_wt=weights.w_potts_wt,
+            wt_label_smoothing=weights.wt_label_smoothing,
+            w_homolog_nll=weights.w_homolog_nll,
+        )
 
         # 3. Clade-Balanced Deep-MSA KL Divergence (`has_msa`; strictly masked/superres on EvoTowerV2)
         deep_aa_raw = batch["deep_aa_target"].to(device=device, dtype=torch.float32)
@@ -2695,10 +3548,24 @@ def compute_v2_tower_losses(
         if eff_w_h > 0.0 or eff_w_j > 0.0:
             rf = res_mask.to(torch.float32)
             h_l2 = ((h_i * h_i) * rf.unsqueeze(-1)).sum() / (rf.sum() * float(NUM_AA_CHANNELS)).clamp_min(1.0)
-            recip_mask = (rev_edge_slot >= 0) & edge_mask
-            recip_cnt = recip_mask.to(torch.float32).sum()
-            j_for_l2 = outputs.j_ij_unshrunk.to(torch.float32) if outputs.j_ij_unshrunk is not None else j_ij
-            j_l2 = (j_for_l2 * j_for_l2).sum() / (recip_cnt * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)).clamp_min(1.0)
+            if use_lowrank_fast:
+                assert outputs.j_u_dc is not None and pair_mask is not None
+                c_for_l2 = outputs.j_c_p_unshrunk if outputs.j_c_p_unshrunk is not None else outputs.j_c_p
+                assert c_for_l2 is not None
+                j_l2 = lowrank_exact_j_l2_masked(outputs.j_u_dc, c_for_l2, pair_mask)
+            elif use_canon_dense_fast:
+                assert pair_mask is not None
+                jp_for_l2 = outputs.j_p_unshrunk if outputs.j_p_unshrunk is not None else outputs.j_p
+                assert jp_for_l2 is not None
+                j_l2 = canonical_j_l2_masked(jp_for_l2, pair_mask)
+            else:
+                assert j_ij is not None
+                recip_mask = (rev_edge_slot >= 0) & edge_mask
+                recip_cnt = recip_mask.to(torch.float32).sum()
+                j_for_l2 = outputs.j_ij_unshrunk.to(torch.float32) if outputs.j_ij_unshrunk is not None else j_ij
+                j_l2 = (j_for_l2 * j_for_l2).sum() / (
+                    recip_cnt * float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)
+                ).clamp_min(1.0)
             gauge_l2 = h_l2 + j_l2
             weighted_gauge_l2 = _zero_grad_scalar(h_i)
             if eff_w_h > 0.0:
@@ -2709,7 +3576,7 @@ def compute_v2_tower_losses(
             gauge_l2 = _zero_grad_scalar(h_i)
             weighted_gauge_l2 = gauge_l2
 
-        # 6b. Residual-only `h_gnn` L2 (`EvoTowerV2.1`: leaves pssm_skip & clade_skip unpenalized!)
+        # 6b. Residual-only `h_gnn` L2 (`EvoTowerV2.1/V3`: leaves pssm_skip, clade_skip, gemme_skip unpenalized!)
         if weights.w_h_gnn_l2 > 0.0 and outputs.h_gnn is not None:
             h_gnn32 = outputs.h_gnn.to(torch.float32)
             rf_g = res_mask.to(torch.float32)
@@ -2731,7 +3598,21 @@ def compute_v2_tower_losses(
             m_unmasked = res_mask & has_msa.unsqueeze(1) & has_msa_col & (~anti_copy_mask)
             h_skip_det = outputs.h_skip.detach().to(torch.float32)
             h_det_skip = outputs.h_gnn.to(torch.float32) + h_skip_det
-            cond_wt_det_skip = potts_conditional_logits(h_det_skip, j_ij, nbr_idx, edge_mask, aa_u8)
+            if use_lowrank_fast:
+                assert outputs.j_u_dc is not None and outputs.j_c_p is not None
+                assert pair_u is not None and pair_v is not None
+                cond_wt_det_skip = potts_conditional_logits_lowrank_multi(
+                    h_det_skip, outputs.j_u_dc, outputs.j_c_p, pair_u, pair_v, aa_u8.unsqueeze(1)
+                )[:, 0, :, :]
+            elif use_canon_dense_fast:
+                assert outputs.j_p is not None
+                assert pair_u is not None and pair_v is not None
+                cond_wt_det_skip = potts_conditional_logits_canonical_multi(
+                    h_det_skip, outputs.j_p, pair_u, pair_v, aa_u8.unsqueeze(1)
+                )[:, 0, :, :]
+            else:
+                assert j_ij is not None
+                cond_wt_det_skip = potts_conditional_logits(h_det_skip, j_ij, nbr_idx, edge_mask, aa_u8)
             log_q_skip = F.log_softmax(h_skip_det, dim=-1)
             q_skip = log_q_skip.exp()
             log_p_cond = F.log_softmax(cond_wt_det_skip, dim=-1)
@@ -2949,6 +3830,111 @@ class V2FusionMode(str, Enum):
     GLOBAL = "global"
     PER_RESIDUE_CONVEX = "per_residue_convex"
     C3D_GATED_ADDITIVE = "c3d_gated_additive"
+    C3D_GATED_ADDITIVE_CONS = "c3d_gated_additive_cons"
+
+
+def compute_shell_conservation_from_node_feat_numpy(node_feat: np.ndarray) -> np.ndarray:
+    """Computes WT-free 3-shell conservation `shell_cons[i] = clamp(1 - H(p_bar_i)/ln(20), 0, 1)` (`INV-V30-CONS-LIVE-PARITY`).
+
+    Weights the 3 shells by `w_sh = expm1(6.0 * clamp(nf[:, 63:66], 0.0, 2.0)) * shell_present`,
+    with equal-present fallback when `sum(w_sh) <= 1e-6`, and explicit `0.0` when `!has_msa_col`
+    or all 3 shell profiles are empty (`sum(p_bar_i) <= 1e-6`).
+    """
+    nf32 = np.asarray(node_feat, dtype=np.float32)
+    seq_len = int(nf32.shape[0])
+    if seq_len == 0:
+        return np.zeros((0,), dtype=np.float32)
+    shells = np.maximum(
+        nf32[:, : NUM_PHYLO_SHELLS * NUM_AA_CHANNELS].reshape(seq_len, NUM_PHYLO_SHELLS, NUM_AA_CHANNELS),
+        np.float32(0.0),
+    )
+    has_col = nf32[:, 71] > 0.5
+    sh_pres = (nf32[:, 60:63] > 0.5) & has_col[:, None]
+    sh_pres_f = sh_pres.astype(np.float32)
+    raw_log = np.clip(
+        np.nan_to_num(nf32[:, 63:66], nan=0.0, posinf=2.0, neginf=0.0),
+        np.float32(0.0),
+        np.float32(2.0),
+    )
+    w_sh = np.expm1(np.float32(6.0) * raw_log).astype(np.float32) * sh_pres_f
+    w_sum = w_sh.sum(axis=-1, keepdims=True)
+    pres_cnt = sh_pres_f.sum(axis=-1, keepdims=True)
+    use_neff = w_sum > np.float32(1.0e-6)
+    eff_w = np.where(
+        use_neff,
+        w_sh / np.maximum(w_sum, np.float32(1.0e-6)),
+        np.where(pres_cnt > np.float32(0.0), sh_pres_f / np.maximum(pres_cnt, np.float32(1.0)), np.float32(0.0)),
+    )
+    p_bar = np.maximum((shells * eff_w[:, :, None]).sum(axis=1), np.float32(0.0))
+    p_sum = p_bar.sum(axis=-1)
+    valid = has_col & (p_sum > np.float32(1.0e-6))
+    p_norm = np.where(valid[:, None], p_bar / np.maximum(p_sum[:, None], np.float32(1.0e-6)), np.float32(0.0))
+    ent = -np.where(
+        p_norm > np.float32(0.0),
+        p_norm * np.log(np.maximum(p_norm, np.float32(1.0e-30))),
+        np.float32(0.0),
+    ).sum(axis=-1)
+    inv_ln20 = np.float32(1.0 / math.log(float(NUM_AA_CHANNELS)))
+    cons = np.clip(np.float32(1.0) - ent * inv_ln20, np.float32(0.0), np.float32(1.0))
+    return np.where(valid, cons, np.float32(0.0)).astype(np.float32)
+
+
+def compute_shell_conservation_from_sample_numpy(
+    sample: PvvshdSampleView,
+    *,
+    tier: MsaDepthTier = MsaDepthTier.FULL,
+) -> np.ndarray:
+    """Computes exact `shell_cons[i]` directly from `PvvshdSampleView` 3-shell profiles (`INV-V30-CONS-LIVE-PARITY`)."""
+    rec = sample.record
+    seq_len = int(rec["seq_len"])
+    aux_flags = int(rec["aux_flags"])
+    has_msa = (sample.deep_aa_target_f16 is not None) and ((aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0)
+    if (not has_msa) or seq_len == 0:
+        return np.zeros((seq_len,), dtype=np.float32)
+    dt_idx = int(rec["tier_dedup_map"][int(tier)])
+    if dt_idx == NO_TIER_SLOT or not (0 <= dt_idx < NUM_DEPTH_TIERS):
+        return np.zeros((seq_len,), dtype=np.float32)
+
+    has_col = (sample.aux_site_flags_u16 & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+    shell_log1p_all = np.nan_to_num(
+        np.asarray(rec["shell_log1p_neff_f16"], dtype=np.float32),
+        nan=0.0,
+        posinf=12.0,
+        neginf=0.0,
+    )
+    shells = np.zeros((seq_len, NUM_PHYLO_SHELLS, NUM_AA_CHANNELS), dtype=np.float32)
+    sh_pres = np.zeros((seq_len, NUM_PHYLO_SHELLS), dtype=np.bool_)
+    w_sh = np.zeros((seq_len, NUM_PHYLO_SHELLS), dtype=np.float32)
+    for sh in range(NUM_PHYLO_SHELLS):
+        prof = sample.shell_profile_u8(tier, sh)
+        if prof is not None:
+            pres = (prof.sum(axis=1) > 0) & has_col
+            shells[:, sh, :] = prof.astype(np.float32) * (1.0 / 255.0) * pres[:, None].astype(np.float32)
+            sh_pres[:, sh] = pres
+            raw_log = float(np.clip(shell_log1p_all[dt_idx * NUM_PHYLO_SHELLS + sh], 0.0, 12.0))
+            w_sh[:, sh] = np.float32(math.expm1(raw_log)) * pres.astype(np.float32)
+
+    sh_pres_f = sh_pres.astype(np.float32)
+    w_sum = w_sh.sum(axis=-1, keepdims=True)
+    pres_cnt = sh_pres_f.sum(axis=-1, keepdims=True)
+    use_neff = w_sum > np.float32(1.0e-6)
+    eff_w = np.where(
+        use_neff,
+        w_sh / np.maximum(w_sum, np.float32(1.0e-6)),
+        np.where(pres_cnt > np.float32(0.0), sh_pres_f / np.maximum(pres_cnt, np.float32(1.0)), np.float32(0.0)),
+    )
+    p_bar = np.maximum((shells * eff_w[:, :, None]).sum(axis=1), np.float32(0.0))
+    p_sum = p_bar.sum(axis=-1)
+    valid = has_col & (p_sum > np.float32(1.0e-6))
+    p_norm = np.where(valid[:, None], p_bar / np.maximum(p_sum[:, None], np.float32(1.0e-6)), np.float32(0.0))
+    ent = -np.where(
+        p_norm > np.float32(0.0),
+        p_norm * np.log(np.maximum(p_norm, np.float32(1.0e-30))),
+        np.float32(0.0),
+    ).sum(axis=-1)
+    inv_ln20 = np.float32(1.0 / math.log(float(NUM_AA_CHANNELS)))
+    cons = np.clip(np.float32(1.0) - ent * inv_ln20, np.float32(0.0), np.float32(1.0))
+    return np.where(valid, cons, np.float32(0.0)).astype(np.float32)
 
 
 def compute_v2_neff_gate(
@@ -3071,6 +4057,53 @@ def compute_v2_c3d_gated_additive_fusion_weights(
     return alpha_3d, beta_evo
 
 
+def compute_v2_c3d_gated_additive_cons_fusion_weights(
+    coord_mask: np.ndarray,
+    coord_qual_f16: np.ndarray | None,
+    modality: int,
+    shell_cons: np.ndarray | None,
+    n_eff_full: float,
+    has_msa: bool,
+    *,
+    fusion_weight: float = V2_DEFAULT_FUSION_WEIGHT,
+    neff_ramp_k: float = V2_DEFAULT_NEFF_RAMP_K,
+    fusion_cons_lambda: float = PVVEP02_DEFAULT_FUSION_CONS_LAMBDA,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes conservation-gated additive fusion weights `(alpha_3d [L], beta_evo [L])` (`fusion_mode = 3`).
+
+    - `alpha_3d[i] = c_3d[i] / (1 + w * g_p)`
+    - `beta_evo[i] = ((w * g_p) / (1 + w * g_p)) * ((1 - cons_lambda) + cons_lambda * shell_cons[i])`
+    - Exact orphan fallback `(1.0, 0.0)` when `!has_msa`, `n_eff_full <= 0`, non-finite, or `w <= 0`.
+    - Reduces bit-identically to `C3dGatedAdditive` (`fusion_mode = 2`) when `fusion_cons_lambda == 0.0`.
+    """
+    lam = float(fusion_cons_lambda)
+    if (not math.isfinite(lam)) or lam < 0.0 or lam > 1.0:
+        raise ValueError(f"fusion_cons_lambda must be finite in [0.0, 1.0], got {fusion_cons_lambda!r}")
+    alpha_3d, beta_base = compute_v2_c3d_gated_additive_fusion_weights(
+        coord_mask=coord_mask,
+        coord_qual_f16=coord_qual_f16,
+        modality=modality,
+        n_eff_full=n_eff_full,
+        has_msa=has_msa,
+        fusion_weight=fusion_weight,
+        neff_ramp_k=neff_ramp_k,
+    )
+    if lam == 0.0:
+        return alpha_3d, beta_base
+    seq_len = int(alpha_3d.shape[0])
+    if shell_cons is None:
+        cons_clean = np.zeros((seq_len,), dtype=np.float32)
+    else:
+        cons_clean = np.clip(
+            np.nan_to_num(np.asarray(shell_cons, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0),
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+    gate_cons = (np.float32(1.0 - lam) + np.float32(lam) * cons_clean).astype(np.float32)
+    beta_evo = (beta_base * gate_cons).astype(np.float32)
+    return alpha_3d, beta_evo
+
+
 def score_independent_v2_late_fusion(
     delta_e_3d: Any,
     sigma_3d: float | Tensor,
@@ -3106,7 +4139,11 @@ def score_independent_v2_late_fusion(
         return norm_3d
     sevo = max(float(sigma_evo.item() if isinstance(sigma_evo, Tensor) else sigma_evo), float(min_scale))
     norm_evo = delta_e_evo / sevo
-    if mode in (V2FusionMode.PER_RESIDUE_CONVEX, V2FusionMode.C3D_GATED_ADDITIVE):
+    if mode in (
+        V2FusionMode.PER_RESIDUE_CONVEX,
+        V2FusionMode.C3D_GATED_ADDITIVE,
+        V2FusionMode.C3D_GATED_ADDITIVE_CONS,
+    ):
         if alpha_3d is not None and beta_evo is not None:
             a3 = np.asarray(alpha_3d, dtype=np.float32)[:, None]
             be = np.asarray(beta_evo, dtype=np.float32)[:, None]
@@ -3214,7 +4251,7 @@ def score_struct3d_v2_samples_with_rms(
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
     """Scores `Struct3dV2SampleRecord`s returning `({acc: (delta_e[L,20], aa_u8[L])}, {acc: sigma_3d})`."""
     mode = fusion_mode if isinstance(fusion_mode, V2FusionMode) else V2FusionMode(str(fusion_mode))
-    use_conf_rms = mode is V2FusionMode.C3D_GATED_ADDITIVE
+    use_conf_rms = mode in (V2FusionMode.C3D_GATED_ADDITIVE, V2FusionMode.C3D_GATED_ADDITIVE_CONS)
     ordered = sorted(samples, key=lambda s: s.query_len + s.partner_len)
     batches: list[list[Struct3dV2SampleRecord]] = []
     cur: list[Struct3dV2SampleRecord] = []
@@ -3291,7 +4328,7 @@ def score_evo_v2_samples_with_rms(
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
     """Scores `EvoV2SampleRecord`s returning `({acc: (delta_e[L,20], aa_u8[L])}, {acc: sigma_evo})`."""
     mode = fusion_mode if isinstance(fusion_mode, V2FusionMode) else V2FusionMode(str(fusion_mode))
-    use_conf_rms = mode is V2FusionMode.C3D_GATED_ADDITIVE
+    use_conf_rms = mode in (V2FusionMode.C3D_GATED_ADDITIVE, V2FusionMode.C3D_GATED_ADDITIVE_CONS)
     ordered = sorted(samples, key=lambda s: s.seq_len)
     batches: list[list[EvoV2SampleRecord]] = []
     cur: list[EvoV2SampleRecord] = []

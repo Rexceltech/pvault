@@ -80,8 +80,8 @@ pub const PVVEP02_VERSION: u32 = 2;
 pub const PVVEP02_ALIGN: usize = 64;
 /// Exact fixed `PVVEP02` wire header size in bytes (`512 B`).
 pub const PVVEP02_HEADER_BYTES: usize = 512;
-/// Exact reserved tail bytes at `[288..512)` in `RawPvvep02Header` (`224 B`).
-pub const PVVEP02_HEADER_RESERVED_BYTES: usize = 224;
+/// Exact reserved tail bytes at `[308..512)` in `RawPvvep02Header` (`204 B`).
+pub const PVVEP02_HEADER_RESERVED_BYTES: usize = 204;
 /// Maximum supported ensemble members per tower in `PVVEP02` (`5` folds).
 pub const PVVEP02_MAX_MEMBERS: usize = 5;
 
@@ -97,18 +97,28 @@ pub const PVVEP02_FLAG_EVO_USE_CLADE_SKIP: u32 = 1 << 3;
 pub const PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM: u32 = 1 << 4;
 /// `PVVEP02` header flag bit 5: `EvoTowerV2.1` applies active-tier `N_eff` James–Stein shrinkage to `J_ij`.
 pub const PVVEP02_FLAG_EVO_USE_JS_SHRINK: u32 = 1 << 5;
-/// Bitmask of all known `PVVEP02` header flags (`bits 0..=5`, `0x3F`; bits `6..=31` must be 0).
+/// `PVVEP02` header flag bit 6: `EvoTowerV3` uses 159-dim input with WT-free LOO GEMME (`E_epi + E_ind`) + `gemme_skip`.
+pub const PVVEP02_FLAG_EVO_USE_GEMME_WTFREE: u32 = 1 << 6;
+/// `PVVEP02` header flag bit 7: `EvoTowerV3` replaces BLOSUM62 skip kernel with per-site reversible CTMC `exp(t_i Q)`.
+pub const PVVEP02_FLAG_EVO_USE_CTMC_PRIOR: u32 = 1 << 7;
+/// `PVVEP02` header flag bit 8: `EvoTowerV3` replaces dense `head_j2` with low-rank reciprocal bilinear `U_dc C_ij U_dc^T`.
+pub const PVVEP02_FLAG_EVO_USE_LOW_RANK_J: u32 = 1 << 8;
+/// Bitmask of all known `PVVEP02` header flags (`bits 0..=8`, `0x1FF`; bits `9..=31` must be 0).
 pub const PVVEP02_KNOWN_FLAGS_MASK: u32 = PVVEP02_FLAG_HAS_STRUCT3D
     | PVVEP02_FLAG_HAS_EVO
     | PVVEP02_FLAG_EVO_USE_PSSM_SKIP
     | PVVEP02_FLAG_EVO_USE_CLADE_SKIP
     | PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM
-    | PVVEP02_FLAG_EVO_USE_JS_SHRINK;
+    | PVVEP02_FLAG_EVO_USE_JS_SHRINK
+    | PVVEP02_FLAG_EVO_USE_GEMME_WTFREE
+    | PVVEP02_FLAG_EVO_USE_CTMC_PRIOR
+    | PVVEP02_FLAG_EVO_USE_LOW_RANK_J;
 
 /// Canonical `PVVEP02` late-fusion mode wire tags.
 pub const PVVEP02_FUSION_GLOBAL: u32 = 0;
 pub const PVVEP02_FUSION_PER_RESIDUE_CONVEX: u32 = 1;
 pub const PVVEP02_FUSION_C3D_GATED_ADDITIVE: u32 = 2;
+pub const PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS: u32 = 3;
 /// Canonical `PVVEP02` ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
 pub const PVVEP02_ENSEMBLE_MEAN_POTTS: u32 = 0;
 /// Canonical `PVVEP02` weight dtype tag (`0` = `FP32_BLIS`).
@@ -119,13 +129,15 @@ pub const PVVEP02_DEFAULT_FUSION_WEIGHT: f32 = 2.0;
 pub const PVVEP02_DEFAULT_NEFF_RAMP_K: f32 = 8.0;
 pub const PVVEP02_DEFAULT_RMS_EPS: f32 = 1.0e-6;
 pub const PVVEP02_DEFAULT_RMS_MIN_SCALE: f32 = 1.0e-3;
+pub const PVVEP02_DEFAULT_FUSION_CONS_LAMBDA: f32 = 0.5;
 
 /// `Struct3dTowerV2` exact node & edge channel widths (`67` base + `9` torsions = `76`).
 pub const PVVEP02_STRUCT3D_BASE_NODE_DIM: usize = 67;
 pub const PVVEP02_STRUCT3D_NODE_IN_DIM: usize = PVVEP02_STRUCT3D_BASE_NODE_DIM + VEP_TORSION_DIM;
 pub const PVVEP02_STRUCT3D_EDGE_SCALAR_DIM: usize = 3;
 
-/// `EvoTowerV2` exact node & edge channel widths (`73` shells + `20` jump + `20` depth + `6` pos = `119`).
+/// `EvoTowerV2` exact node & edge channel widths (`73` shells + `20` jump + `20` depth + `6` pos = `119`),
+/// extended in `v3.0` with `+40` WT-free LOO GEMME (`20` `e_epi_wtfree` + `20` `e_ind_wtfree` = `159`).
 pub const PVVEP02_EVO_MSA_SHELL_DIM: usize = 73;
 pub const PVVEP02_EVO_CLADE_JUMP_DIM: usize = NUM_AA_CHANNELS;
 pub const PVVEP02_EVO_CLADE_DEPTH_DIM: usize = NUM_AA_CHANNELS;
@@ -133,6 +145,10 @@ pub const PVVEP02_EVO_MSA_ALL_DIM: usize =
     PVVEP02_EVO_MSA_SHELL_DIM + PVVEP02_EVO_CLADE_JUMP_DIM + PVVEP02_EVO_CLADE_DEPTH_DIM;
 pub const PVVEP02_EVO_POS_DIM: usize = 6;
 pub const PVVEP02_EVO_NODE_IN_DIM: usize = PVVEP02_EVO_MSA_ALL_DIM + PVVEP02_EVO_POS_DIM;
+pub const PVVEP02_EVO_GEMME_WTFREE_DIM: usize = 2 * NUM_AA_CHANNELS;
+pub const PVVEP02_EVO_NODE_IN_DIM_V3: usize =
+    PVVEP02_EVO_NODE_IN_DIM + PVVEP02_EVO_GEMME_WTFREE_DIM;
+pub const PVVEP02_EVO_GEMME_CLAMP_ABS: f32 = 20.0;
 pub const PVVEP02_EVO_EDGE_SCALAR_DIM: usize = 4;
 pub const PVVEP02_EVO_SKIP_GATE_IN_DIM: usize = 6;
 
@@ -149,9 +165,12 @@ pub const PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN: usize = 16;
 pub const PVVEP02_DEFAULT_PSSM_SKIP_EPS: f32 = 1.0e-3;
 pub const PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE: f32 = 2.0;
 pub const PVVEP02_DEFAULT_PSSM_BLOSUM_K: f32 = 16.0;
+pub const PVVEP02_DEFAULT_EVO_CTMC_K: f32 = 16.0;
 pub const PVVEP02_DEFAULT_JS_SHRINK_K: f32 = 64.0;
 pub const PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN: usize = 16;
 pub const PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE: f32 = 2.0;
+pub const PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN: usize = 16;
+pub const PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE: f32 = 3.0;
 pub const PVVEP02_MAX_PARTNER_K_NEIGHBORS: usize = 64;
 pub const PVVEP02_MAX_SKIP_HIDDEN: usize = 256;
 
@@ -278,6 +297,9 @@ pub enum Pvvep02FusionMode {
     PerResidueConvex = 1,
     /// Protein-normalized `c_3d`-gated additive fusion (`alpha_3d[i] = c_3d[i]/(1+w*g_p)`, uniform `beta_evo = w*g_p/(1+w*g_p)`).
     C3dGatedAdditive = 2,
+    /// Conservation-gated additive fusion (`alpha_3d[i] = c_3d[i]/(1+w*g_p)`,
+    /// `beta_evo[i] = (w*g_p/(1+w*g_p)) * ((1 - cons_lambda) + cons_lambda * shell_cons[i])`).
+    C3dGatedAdditiveCons = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Pvvep02FusionMode>() == 1);
@@ -292,6 +314,7 @@ impl Pvvep02FusionMode {
             PVVEP02_FUSION_GLOBAL => Some(Self::Global),
             PVVEP02_FUSION_PER_RESIDUE_CONVEX => Some(Self::PerResidueConvex),
             PVVEP02_FUSION_C3D_GATED_ADDITIVE => Some(Self::C3dGatedAdditive),
+            PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS => Some(Self::C3dGatedAdditiveCons),
             _ => None,
         }
     }
@@ -304,6 +327,7 @@ impl Pvvep02FusionMode {
             Self::Global => "global",
             Self::PerResidueConvex => "per_residue_convex",
             Self::C3dGatedAdditive => "c3d_gated_additive",
+            Self::C3dGatedAdditiveCons => "c3d_gated_additive_cons",
         }
     }
 }
@@ -526,13 +550,17 @@ pub struct Pvvep02Struct3dExtra<'a> {
     pub partners: Option<Pvvep02PartnerInput<'a>>,
 }
 
-/// Optional `PVVEP02` `EvoTowerV2` phylogenetic clade-jump & clade-depth inputs (`[L * 20]` `u8`).
+/// Optional `PVVEP02` `EvoTowerV2/V3` phylogenetic clade-jump, clade-depth, and WT-free LOO GEMME inputs.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Pvvep02EvoCladeExtra<'a> {
     /// Flat `[L * 20]` quantized `0..=255` evolutionary clade-jump signal per AA.
     pub evo_clade_jump_u8: Option<&'a [u8]>,
     /// Flat `[L * 20]` quantized `0..=255` evolutionary clade-depth signal per AA.
     pub evo_clade_depth_u8: Option<&'a [u8]>,
+    /// Flat `[L * 20]` IEEE-754 binary16 bits for strictly WT-free LOO GEMME epistatic potential (`v3.0`).
+    pub gemme_epi_wtfree_f16: Option<&'a [u16]>,
+    /// Flat `[L * 20]` IEEE-754 binary16 bits for strictly WT-free homolog-only GEMME independent potential (`v3.0`).
+    pub gemme_ind_wtfree_f16: Option<&'a [u16]>,
 }
 
 /// Fail-closed validation & inference errors for `PVVEP01`.

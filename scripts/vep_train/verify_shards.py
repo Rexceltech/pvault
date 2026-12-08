@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Standalone zero-copy PVVSHD01/PVVSHD02 shard integrity, numerical, and zero-leakage CV verifier."""
+"""Standalone zero-copy PVVSHD01/PVVSHD02/PVVSHD03 shard integrity, numerical, and zero-leakage CV verifier."""
 
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ if __package__ in (None, ""):
         PVVSHD_SECTION_ALIGN,
         PVVSHD_V2_MAGIC,
         PVVSHD_V2_VERSION,
+        PVVSHD_V3_MAGIC,
+        PVVSHD_V3_VERSION,
         PVVSHD_VERSION,
         ResidueAuxBits,
         UNMAPPED_CLUSTER_ID,
@@ -47,6 +49,8 @@ else:
         PVVSHD_SECTION_ALIGN,
         PVVSHD_V2_MAGIC,
         PVVSHD_V2_VERSION,
+        PVVSHD_V3_MAGIC,
+        PVVSHD_V3_VERSION,
         PVVSHD_VERSION,
         ResidueAuxBits,
         UNMAPPED_CLUSTER_ID,
@@ -214,6 +218,34 @@ def _verify_v2_shard_sections(shard: PvvshdShard, shard_path: Path) -> None:
             raise ValueError(f"{shard_path}: closure_3d_f16 bridge channels non-zero when ca_bridge_valid == 0")
 
 
+def _verify_v3_shard_sections(shard: PvvshdShard, shard_path: Path) -> None:
+    """Validates PVVSHD03 sections #33-#34 (`evo_gemme_epi_f16`, `evo_gemme_ind_f16`)."""
+    gemme_epi = shard.evo_gemme_epi_f16
+    gemme_ind = shard.evo_gemme_ind_f16
+    for name, arr in (
+        ("evo_gemme_epi_f16", gemme_epi),
+        ("evo_gemme_ind_f16", gemme_ind),
+    ):
+        if arr is None:
+            raise ValueError(f"{shard_path}: missing PVVSHD03 section {name}")
+        if arr.flags.owndata:
+            raise AssertionError(f"{shard_path}: expected zero-copy mmap (owndata == False) for {name}")
+        if arr.size > 0 and not np.all(np.isfinite(arr)):
+            raise ValueError(f"{shard_path}: non-finite values detected in {name}")
+
+    assert gemme_epi is not None and gemme_ind is not None
+    assert shard.evo_clade_jump_u8 is not None
+    expected_shape = shard.evo_clade_jump_u8.shape
+    if gemme_epi.shape != expected_shape:
+        raise ValueError(
+            f"{shard_path}: evo_gemme_epi_f16 shape {gemme_epi.shape} != evo_clade_jump_u8 {expected_shape}"
+        )
+    if gemme_ind.shape != expected_shape:
+        raise ValueError(
+            f"{shard_path}: evo_gemme_ind_f16 shape {gemme_ind.shape} != evo_clade_jump_u8 {expected_shape}"
+        )
+
+
 def _verify_v2_record_offsets(shard: PvvshdShard, shard_path: Path, r_idx: int, rec: np.void) -> None:
     """Validates per-record PVVSHD02 offsets, bounds, partner_count cap, and partner ordering."""
     l_len = int(rec["seq_len"])
@@ -349,9 +381,12 @@ def _verify_open_shard(
         if not np.all(np.abs(pv_sums - 1.0) <= 2e-2):
             raise ValueError(f"{shard_path}: pvtopo_posteriors_f16 probability sum out of tolerance")
 
-    is_v2 = shard.format_version == PVVSHD_V2_VERSION
-    if is_v2:
+    is_v2_plus = shard.format_version in (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION)
+    is_v3 = shard.format_version == PVVSHD_V3_VERSION
+    if is_v2_plus:
         _verify_v2_shard_sections(shard, shard_path)
+    if is_v3:
+        _verify_v3_shard_sections(shard, shard_path)
 
     for r_idx in range(len(shard)):
         rec = shard.records[r_idx]
@@ -375,7 +410,7 @@ def _verify_open_shard(
         if fam != 0 and fam not in hub_fams:
             _check_fold_map(seen_fam, leaked_fam, fam, fold)
 
-        if is_v2:
+        if is_v2_plus:
             _verify_v2_record_offsets(shard, shard_path, r_idx, rec)
 
         if r_idx < 64:
@@ -394,8 +429,8 @@ def _verify_open_shard(
                 assert not csr.edge_dst.flags.owndata
                 assert not csr.edge_val_f16.flags.owndata
                 assert csr.base_offset == int(csr.row_offsets[0])
-            if is_v2:
-                for view in (
+            if is_v2_plus:
+                v2_views = [
                     sample.evo_clade_jump_u8(MsaDepthTier.FULL),
                     sample.evo_clade_depth_u8(MsaDepthTier.FULL),
                     sample.indel_hmm_trans_f16,
@@ -407,32 +442,44 @@ def _verify_open_shard(
                     sample.cofactor_geom_f16,
                     sample.closure_3d_f16,
                     sample.indel_ss_class_u8,
-                ):
+                ]
+                if is_v3:
+                    v2_views.extend(
+                        (
+                            sample.gemme_epi_wtfree_f16(MsaDepthTier.FULL),
+                            sample.gemme_ind_wtfree_f16(MsaDepthTier.FULL),
+                        )
+                    )
+                for view in v2_views:
                     if view is not None and view.flags.owndata:
                         raise AssertionError(
-                            f"{shard_path}: record {r_idx} PVVSHD02 sample view violated zero-copy (owndata == True)"
+                            f"{shard_path}: record {r_idx} PVVSHD0{shard.format_version} sample view violated zero-copy (owndata == True)"
                         )
 
     return len(shard), int(shard.total_residues)
 
 
 def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
-    """Independently verifies every PVVSHD01 or PVVSHD02 shard sequentially one-by-one."""
+    """Independently verifies every PVVSHD01, PVVSHD02, or PVVSHD03 shard sequentially one-by-one."""
     root = Path(shard_dir)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     manifest_version = manifest.get("format_version")
     manifest_magic = manifest.get("format_magic")
+    version_to_magic = {
+        PVVSHD_VERSION: PVVSHD_MAGIC.decode("ascii"),
+        PVVSHD_V2_VERSION: PVVSHD_V2_MAGIC.decode("ascii"),
+        PVVSHD_V3_VERSION: PVVSHD_V3_MAGIC.decode("ascii"),
+    }
+    magic_to_version = {v: k for k, v in version_to_magic.items()}
     expected_version: int | None = None
     if manifest_version is not None:
         expected_version = int(manifest_version)
-        if expected_version not in (PVVSHD_VERSION, PVVSHD_V2_VERSION):
+        if expected_version not in version_to_magic:
             raise ValueError(f"{root}: unsupported manifest format_version={expected_version}")
     if manifest_magic is not None:
-        if manifest_magic not in (PVVSHD_MAGIC.decode("ascii"), PVVSHD_V2_MAGIC.decode("ascii")):
+        if manifest_magic not in magic_to_version:
             raise ValueError(f"{root}: unsupported manifest format_magic={manifest_magic!r}")
-        magic_ver = (
-            PVVSHD_V2_VERSION if manifest_magic == PVVSHD_V2_MAGIC.decode("ascii") else PVVSHD_VERSION
-        )
+        magic_ver = magic_to_version[manifest_magic]
         if expected_version is not None and expected_version != magic_ver:
             raise ValueError(
                 f"{root}: manifest format_magic={manifest_magic!r} mismatches format_version={expected_version}"
@@ -548,7 +595,7 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify PVVSHD01/PVVSHD02 multimodal VEP training shards.")
+    parser = argparse.ArgumentParser(description="Verify PVVSHD01/PVVSHD02/PVVSHD03 multimodal VEP training shards.")
     parser.add_argument("shard_dir", type=Path, help="Directory containing manifest.json and shard_*.pvvshd")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     args = parser.parse_args(argv)
@@ -556,7 +603,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(asdict(summary), indent=2))
     else:
-        fmt_label = "PVVSHD02" if summary.format_version == PVVSHD_V2_VERSION else "PVVSHD01"
+        fmt_label = (
+            "PVVSHD03"
+            if summary.format_version == PVVSHD_V3_VERSION
+            else ("PVVSHD02" if summary.format_version == PVVSHD_V2_VERSION else "PVVSHD01")
+        )
         print(
             f"[PASS] {fmt_label} verified: {summary.shards_verified} shards, "
             f"{summary.total_records} clusters, {summary.total_residues} residues, "

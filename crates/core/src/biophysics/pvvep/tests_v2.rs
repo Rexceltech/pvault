@@ -25,6 +25,8 @@ struct SyntheticV2Fixture {
     has_msa: Vec<bool>,
     clade_jump: Vec<u8>,
     clade_depth: Vec<u8>,
+    gemme_epi_f16: Vec<u16>,
+    gemme_ind_f16: Vec<u16>,
     row_offsets: Vec<u32>,
     edge_dst: Vec<u16>,
     edge_val: Vec<f32>,
@@ -105,6 +107,8 @@ impl SyntheticV2Fixture {
         let mut has_msa = Vec::with_capacity(seq_len);
         let mut clade_jump = Vec::with_capacity(seq_len * 20);
         let mut clade_depth = Vec::with_capacity(seq_len * 20);
+        let mut gemme_epi_f16 = Vec::with_capacity(seq_len * 20);
+        let mut gemme_ind_f16 = Vec::with_capacity(seq_len * 20);
         let mut wt_aa = Vec::with_capacity(seq_len);
         let mut wt_ascii = Vec::with_capacity(seq_len);
 
@@ -153,10 +157,11 @@ impl SyntheticV2Fixture {
             has_msa.push(true);
 
             for a in 0..20 {
-                let jv = u8::try_from((pos * 7 + a * 11) % 200 + 20).unwrap_or(100);
-                let dv = u8::try_from((pos * 5 + a * 13) % 200 + 10).unwrap_or(100);
-                clade_jump.push(jv);
-                clade_depth.push(dv);
+                clade_jump.push(u8::try_from((pos * 7 + a * 11) % 200 + 20).unwrap_or(100));
+                clade_depth.push(u8::try_from((pos * 5 + a * 13) % 200 + 10).unwrap_or(100));
+                let centered = (((pos * 3 + a * 7) % 20) as f32) - 9.5_f32;
+                gemme_epi_f16.push(f32_to_f16_bits(0.35_f32 * centered));
+                gemme_ind_f16.push(f32_to_f16_bits(-0.25_f32 * centered));
             }
 
             let aa = u8::try_from(pos % 20).unwrap_or(0);
@@ -187,6 +192,8 @@ impl SyntheticV2Fixture {
             has_msa,
             clade_jump,
             clade_depth,
+            gemme_epi_f16,
+            gemme_ind_f16,
             row_offsets: extra.row_offsets,
             edge_dst: extra.edge_dst,
             edge_val: extra.edge_val,
@@ -253,6 +260,8 @@ impl SyntheticV2Fixture {
         Pvvep02EvoCladeExtra {
             evo_clade_jump_u8: Some(&self.clade_jump),
             evo_clade_depth_u8: Some(&self.clade_depth),
+            gemme_epi_wtfree_f16: Some(&self.gemme_epi_f16),
+            gemme_ind_wtfree_f16: Some(&self.gemme_ind_f16),
         }
     }
 }
@@ -432,7 +441,7 @@ fn pvvep02_fail_closed_corruption_rejection() {
     {
         let raw = bad_flag.as_bytes_mut();
         let mut hdr: RawPvvep02Header = *bytemuck::from_bytes(&raw[..PVVEP02_HEADER_BYTES]);
-        hdr.flags |= 1 << 6;
+        hdr.flags |= 1 << 9;
         hdr.header_crc32c = compute_pvvep02_header_crc32c(bytemuck::bytes_of(&hdr));
         raw[..PVVEP02_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
     }
@@ -943,7 +952,6 @@ fn pvvep02_v21_header_fail_closed_validation() {
         ..SyntheticPvvep02Spec::default()
     });
     let proof = validate_pvvep02_bytes(v21_buf.as_bytes()).expect("valid v2.1 0x3F image");
-    assert_eq!(proof.config().flags, PVVEP02_KNOWN_FLAGS_MASK);
     assert_eq!(proof.config().flags, 0x3F);
     assert_eq!(
         proof.config().fusion.fusion_mode,
@@ -963,7 +971,13 @@ fn pvvep02_v21_header_fail_closed_validation() {
     let view = Pvvep02WeightsView::from_validated_bytes(v21_buf.as_bytes(), proof)
         .expect("O(1) v2.1 view");
     let evo_m = view.evo_member(0).expect("evo member 0");
-    assert_eq!(evo_m.pssm_blosum_logits.expect("blosum logits").len(), 400);
+    match evo_m.pssm_prior {
+        Pvvep02PssmPriorView::BlosumLogits { logits, k_pssm } => {
+            assert_eq!(logits.len(), 400);
+            assert!((k_pssm - 16.0).abs() < 1e-6);
+        }
+        other => panic!("expected BlosumLogits prior, got {other:?}"),
+    }
 
     // 2. Fail-closed: 0x10 set without 0x04
     let no_pssm_skip = mutate_v2_header(&v21_buf, |h| {
@@ -1352,4 +1366,588 @@ fn pvvep02_zero_partner_active_k_fast_path_is_bit_identical() {
     assert_eq!(out_fast.j_ij, out_full_ktot.j_ij);
     assert_eq!(out_fast.indel_hmm_logits, out_full_ktot.indel_hmm_logits);
     assert_eq!(out_fast.ins_aa_logits, out_full_ktot.ins_aa_logits);
+}
+
+fn make_v30_test_spec(j_low_rank: u32) -> SyntheticPvvep02Spec {
+    SyntheticPvvep02Spec {
+        evo_use_pssm_skip: true,
+        evo_use_ctmc_prior: true,
+        evo_ctmc_k: 16.0,
+        evo_use_js_shrink: true,
+        evo_js_shrink_k: 64.0,
+        evo_use_clade_skip: true,
+        evo_use_gemme_wtfree: true,
+        evo_gemme_skip_max_scale: 3.0,
+        evo_j_low_rank: j_low_rank,
+        fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
+        fusion_cons_lambda: 0.5,
+        ..SyntheticPvvep02Spec::default()
+    }
+}
+
+#[test]
+fn pvvep02_v30_header_valid_layouts() {
+    // 1. Valid v3.0 Arm A (Dense + CTMC + GEMME + JS + C3dGatedAdditiveCons)
+    let arm_a_buf = build_synthetic_pvvep02_buf(make_v30_test_spec(0));
+    let proof_a = validate_pvvep02_bytes(arm_a_buf.as_bytes()).expect("valid v3.0 Arm A");
+    assert_eq!(proof_a.config().flags, 0x0EF);
+    assert_eq!(
+        proof_a.config().fusion.fusion_mode,
+        Pvvep02FusionMode::C3dGatedAdditiveCons
+    );
+    assert_eq!(
+        proof_a.config().fusion.fusion_mode.as_str(),
+        "c3d_gated_additive_cons"
+    );
+    assert!((proof_a.config().fusion.fusion_cons_lambda - 0.5).abs() < 1e-6);
+    let evo_a = proof_a.config().evo.expect("evo cfg");
+    assert_eq!(evo_a.node_in_dim, PVVEP02_EVO_NODE_IN_DIM_V3);
+    assert_eq!(evo_a.pssm_ctmc_k, Some(16.0));
+    assert!(evo_a.use_gemme_wtfree);
+    assert_eq!(evo_a.gemme_skip_hidden, PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN);
+    assert_eq!(evo_a.j_low_rank, None);
+
+    let view_a = Pvvep02WeightsView::from_validated_bytes(arm_a_buf.as_bytes(), proof_a)
+        .expect("O(1) Arm A view");
+    let em_a = view_a.evo_member(0).expect("evo member 0");
+    assert!(matches!(
+        em_a.coupling_head,
+        Pvvep02CouplingHeadView::Dense { .. }
+    ));
+    assert!(matches!(
+        em_a.pssm_prior,
+        Pvvep02PssmPriorView::ReversibleCtmc {
+            eigvecs_v,
+            eigvals_lambda,
+            pi,
+            ..
+        } if eigvecs_v.len() == 400 && eigvals_lambda.len() == 20 && pi.len() == 20
+    ));
+    assert!(em_a.gemme_skip.is_some());
+
+    // 2. Valid v3.0 Arm B (Low-Rank r=8 + CTMC + GEMME + JS + C3dGatedAdditiveCons)
+    let arm_b_buf = build_synthetic_pvvep02_buf(make_v30_test_spec(8));
+    let proof_b = validate_pvvep02_bytes(arm_b_buf.as_bytes()).expect("valid v3.0 Arm B");
+    assert_eq!(proof_b.config().flags, 0x1EF);
+    assert!(arm_b_buf.as_bytes().len() < arm_a_buf.as_bytes().len());
+    let view_b = Pvvep02WeightsView::from_validated_bytes(arm_b_buf.as_bytes(), proof_b)
+        .expect("O(1) Arm B view");
+    match view_b.evo_member(0).expect("evo member 0").coupling_head {
+        Pvvep02CouplingHeadView::LowRankBilinear {
+            rank,
+            u_dc,
+            head_c_sym,
+            head_c_anti,
+        } => {
+            assert_eq!(rank.get(), 8);
+            assert_eq!(u_dc.len(), 20 * 8);
+            assert_eq!(head_c_sym.out_dim, 36);
+            let anti = head_c_anti.expect("r=8 has anti head");
+            assert_eq!(anti.out_dim, 28);
+            assert!(anti.bias.is_none());
+        }
+        Pvvep02CouplingHeadView::Dense { .. } => panic!("expected LowRankBilinear, got Dense"),
+    }
+
+    // 3. Valid v3.0 Low-Rank r=1 omits head_c_anti cleanly
+    let r1_buf = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        num_members_3d: 0,
+        num_members_evo: 1,
+        evo_j_low_rank: 1,
+        ..SyntheticPvvep02Spec::default()
+    });
+    let view_r1 = Pvvep02WeightsView::from_bytes(r1_buf.as_bytes()).expect("valid r=1");
+    assert!(matches!(
+        view_r1.evo_member(0).expect("m0").coupling_head,
+        Pvvep02CouplingHeadView::LowRankBilinear {
+            rank,
+            head_c_anti: None,
+            ..
+        } if rank.get() == 1
+    ));
+}
+
+#[test]
+fn pvvep02_v30_header_fail_closed_rejections() {
+    let arm_a_buf = build_synthetic_pvvep02_buf(make_v30_test_spec(0));
+    let arm_b_buf = build_synthetic_pvvep02_buf(make_v30_test_spec(8));
+
+    // Unknown flags (bits 9..=31), CTMC without PSSM_SKIP, and CTMC + BLOSUM mutual exclusion
+    for bad in [
+        mutate_v2_header(&arm_a_buf, |h| h.flags |= 1u32 << 9),
+        mutate_v2_header(&arm_a_buf, |h| h.flags |= 1u32 << 15),
+        mutate_v2_header(&arm_a_buf, |h| h.flags |= 1u32 << 31),
+        mutate_v2_header(&arm_a_buf, |h| h.flags &= !PVVEP02_FLAG_EVO_USE_PSSM_SKIP),
+        mutate_v2_header(&arm_a_buf, |h| {
+            h.flags |= PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM;
+            h.evo_pssm_blosum_k = 16.0;
+        }),
+    ] {
+        assert!(matches!(
+            validate_pvvep02_bytes(bad.as_bytes()),
+            Err(PvvepError::UnsupportedFlags(_))
+        ));
+    }
+
+    // Invalid set v3.0 params: ctmc_k, gemme_skip_hidden/max_scale, node_in_dim, j_low_rank, cons_lambda
+    let node_in_v2 = u32::try_from(PVVEP02_EVO_NODE_IN_DIM).expect("119 fits in u32");
+    for bad in [
+        mutate_v2_header(&arm_a_buf, |h| h.evo_ctmc_k = 0.0),
+        mutate_v2_header(&arm_a_buf, |h| h.evo_ctmc_k = -1.0),
+        mutate_v2_header(&arm_a_buf, |h| h.evo_ctmc_k = f32::NAN),
+        mutate_v2_header(&arm_a_buf, |h| h.evo_gemme_skip_hidden = 0),
+        mutate_v2_header(&arm_a_buf, |h| h.evo_gemme_skip_max_scale = 0.0),
+        mutate_v2_header(&arm_a_buf, |h| h.evo_gemme_skip_max_scale = f32::INFINITY),
+        mutate_v2_header(&arm_a_buf, |h| h.evo_node_in_dim = node_in_v2),
+        mutate_v2_header(&arm_b_buf, |h| h.evo_j_low_rank = 0),
+        mutate_v2_header(&arm_b_buf, |h| h.evo_j_low_rank = 21),
+        mutate_v2_header(&arm_a_buf, |h| h.fusion_cons_lambda = -0.01),
+        mutate_v2_header(&arm_a_buf, |h| h.fusion_cons_lambda = 1.01),
+        mutate_v2_header(&arm_a_buf, |h| h.fusion_cons_lambda = f32::NAN),
+    ] {
+        assert!(matches!(
+            validate_pvvep02_bytes(bad.as_bytes()),
+            Err(PvvepError::InvalidDimensions(_))
+        ));
+    }
+
+    // Non-zero (and -0.0 bit-level) unset v3.0 fields on a v2.0 image + non-zero reserved[204]
+    let v20_buf = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec::default());
+    for edit in [
+        (|h: &mut RawPvvep02Header| h.evo_ctmc_k = 16.0) as fn(&mut RawPvvep02Header),
+        |h| h.evo_ctmc_k = -0.0_f32,
+        |h| h.evo_gemme_skip_hidden = 16,
+        |h| h.evo_gemme_skip_max_scale = 3.0,
+        |h| h.evo_gemme_skip_max_scale = -0.0_f32,
+        |h| h.evo_j_low_rank = 8,
+        |h| h.fusion_cons_lambda = 0.5,
+        |h| h.fusion_cons_lambda = -0.0_f32,
+    ] {
+        let bad = mutate_v2_header(&v20_buf, edit);
+        assert!(matches!(
+            validate_pvvep02_bytes(bad.as_bytes()),
+            Err(PvvepError::InvalidDimensions(_))
+        ));
+    }
+    let bad_reserved = mutate_v2_header(&arm_a_buf, |h| h.reserved[203] = 1);
+    assert!(matches!(
+        validate_pvvep02_bytes(bad_reserved.as_bytes()),
+        Err(PvvepError::NonZeroReservedBytes)
+    ));
+
+    // Struct3d-only rejects v3.0 Evo flags
+    let s3d_only = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        num_members_3d: 1,
+        num_members_evo: 0,
+        evo_use_pssm_skip: false,
+        evo_use_clade_skip: false,
+        ..SyntheticPvvep02Spec::default()
+    });
+    for flag in [
+        PVVEP02_FLAG_EVO_USE_GEMME_WTFREE,
+        PVVEP02_FLAG_EVO_USE_CTMC_PRIOR,
+        PVVEP02_FLAG_EVO_USE_LOW_RANK_J,
+    ] {
+        let bad = mutate_v2_header(&s3d_only, |h| h.flags |= flag);
+        assert!(matches!(
+            validate_pvvep02_bytes(bad.as_bytes()),
+            Err(PvvepError::UnsupportedFlags(_))
+        ));
+    }
+}
+
+#[test]
+fn pvvep02_v30_dense_ctmc_gemme_forward_and_masked_isolation() {
+    let mut fix = SyntheticV2Fixture::new(32, 0);
+    fix.has_msa[6] = false;
+
+    let buf_arm_a = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        num_members_3d: 0,
+        num_members_evo: 2,
+        evo_use_pssm_skip: true,
+        evo_use_ctmc_prior: true,
+        evo_ctmc_k: 16.0,
+        evo_use_js_shrink: true,
+        evo_js_shrink_k: 64.0,
+        evo_use_clade_skip: true,
+        evo_use_gemme_wtfree: true,
+        evo_gemme_skip_max_scale: 3.0,
+        evo_j_low_rank: 0,
+        fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
+        fusion_cons_lambda: 0.5,
+        seed: 3001,
+        ..SyntheticPvvep02Spec::default()
+    });
+    let view = Pvvep02WeightsView::from_bytes(buf_arm_a.as_bytes()).expect("valid v3.0 Arm A");
+    let mut scratch = Pvvep02Scratch::new();
+
+    let mut inp_shallow = fix.as_input(PvvepStructureModality::None, true);
+    inp_shallow.struct_3d = None;
+    if let Some(ref mut msa) = inp_shallow.phylo_msa {
+        msa.tier_neff = 2.0;
+    }
+    let evo_ex = fix.evo_extra();
+    let out_shallow =
+        run_pvvep02_evo_forward(&view, &inp_shallow, Some(&evo_ex), &mut scratch).expect("shallow");
+    assert_v2_tower_potts_invariants(&out_shallow);
+
+    // Deeper MSA shifts CTMC transition time t_i -> distinct h_i
+    let mut inp_deep = fix.as_input(PvvepStructureModality::None, true);
+    inp_deep.struct_3d = None;
+    if let Some(ref mut msa) = inp_deep.phylo_msa {
+        msa.tier_neff = 500.0;
+    }
+    let out_deep =
+        run_pvvep02_evo_forward(&view, &inp_deep, Some(&evo_ex), &mut scratch).expect("deep");
+    assert_v2_tower_potts_invariants(&out_deep);
+    let mut diff_depth = 0.0_f32;
+    for i in 0..fix.seq_len {
+        for a in 0..20 {
+            diff_depth = diff_depth.max((out_shallow.h_i[i][a] - out_deep.h_i[i][a]).abs());
+        }
+    }
+    assert!(
+        diff_depth > 1e-3,
+        "CTMC + JS must adapt to active-tier N_eff (diff={diff_depth})"
+    );
+
+    // Higher per-site gap_frac at col 3 increases t_3 = k/(N_eff*(1-gap) + k) -> distinct h_i[3]
+    let mut fix_gap = SyntheticV2Fixture::new(32, 0);
+    fix_gap.has_msa[6] = false;
+    fix_gap.scalars[3 * 4 + 2] = 0.90;
+    let mut inp_gap = fix_gap.as_input(PvvepStructureModality::None, true);
+    inp_gap.struct_3d = None;
+    if let Some(ref mut msa) = inp_gap.phylo_msa {
+        msa.tier_neff = 2.0;
+    }
+    let out_gap =
+        run_pvvep02_evo_forward(&view, &inp_gap, Some(&fix_gap.evo_extra()), &mut scratch)
+            .expect("gap");
+    let gap_diff_col3: f32 = (0..20)
+        .map(|a| (out_shallow.h_i[3][a] - out_gap.h_i[3][a]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        gap_diff_col3 > 1e-4,
+        "site-local gap_frac must shift CTMC time t_i (diff={gap_diff_col3})"
+    );
+
+    // GEMME skip responds to e_epi_wtfree / e_ind_wtfree on unmasked columns
+    let out_no_gemme =
+        run_pvvep02_evo_forward(&view, &inp_shallow, None, &mut scratch).expect("without gemme");
+    let mut diff_gemme = 0.0_f32;
+    for i in 0..fix.seq_len {
+        for a in 0..20 {
+            diff_gemme = diff_gemme.max((out_shallow.h_i[i][a] - out_no_gemme.h_i[i][a]).abs());
+        }
+    }
+    assert!(
+        diff_gemme > 1e-2,
+        "GEMME skip + 159-dim input must visibly affect h_i (diff={diff_gemme})"
+    );
+
+    // Perturbing masked column 6 GEMME & shell values must leave output strictly bit-identical!
+    let mut fix_masked = SyntheticV2Fixture::new(32, 0);
+    fix_masked.has_msa[6] = false;
+    for a in 0..20 {
+        fix_masked.shell0[6 * 20 + a] = 240;
+        fix_masked.gemme_epi_f16[6 * 20 + a] = f32_to_f16_bits(15.0);
+        fix_masked.gemme_ind_f16[6 * 20 + a] = f32_to_f16_bits(-15.0);
+    }
+    let mut inp_masked = fix_masked.as_input(PvvepStructureModality::None, true);
+    inp_masked.struct_3d = None;
+    if let Some(ref mut msa) = inp_masked.phylo_msa {
+        msa.tier_neff = 2.0;
+    }
+    let out_masked = run_pvvep02_evo_forward(
+        &view,
+        &inp_masked,
+        Some(&fix_masked.evo_extra()),
+        &mut scratch,
+    )
+    .expect("masked");
+    assert_eq!(out_shallow.h_i, out_masked.h_i);
+    assert_eq!(out_shallow.j_ij, out_masked.j_ij);
+}
+
+#[test]
+fn pvvep02_v30_low_rank_r8_potts_symmetry_gauge_and_js() {
+    let fix = SyntheticV2Fixture::new(32, 0);
+    let buf_r8 = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        num_members_3d: 0,
+        num_members_evo: 2,
+        evo_use_js_shrink: false,
+        seed: 3008,
+        ..make_v30_test_spec(8)
+    });
+    let buf_r8_js = mutate_v2_header(&buf_r8, |h| {
+        h.flags |= PVVEP02_FLAG_EVO_USE_JS_SHRINK;
+        h.evo_js_shrink_k = 64.0;
+    });
+    let view_r8 = Pvvep02WeightsView::from_bytes(buf_r8.as_bytes()).expect("valid r=8 view");
+    let view_r8_js =
+        Pvvep02WeightsView::from_bytes(buf_r8_js.as_bytes()).expect("valid r=8 JS view");
+    let mut scratch = Pvvep02Scratch::new();
+
+    let mut inp = fix.as_input(PvvepStructureModality::None, true);
+    inp.struct_3d = None;
+    let evo_ex = fix.evo_extra();
+    let out_base =
+        run_pvvep02_evo_forward(&view_r8, &inp, Some(&evo_ex), &mut scratch).expect("r=8 base");
+    let out_js =
+        run_pvvep02_evo_forward(&view_r8_js, &inp, Some(&evo_ex), &mut scratch).expect("r=8 js");
+    assert_v2_tower_potts_invariants(&out_base);
+    assert_v2_tower_potts_invariants(&out_js);
+
+    // Stronger double-centering & non-triviality assertion for LowRankBilinear r=8
+    let mut max_j_abs = 0.0_f32;
+    let mut max_row_col_sum = 0.0_f32;
+    let l = out_base.seq_len;
+    let k = out_base.k_neighbors;
+    for i in 0..l {
+        for s in 0..k {
+            let e = i * k + s;
+            if out_base.graph.edge_mask[e] && out_base.graph.rev_edge_slot[e] >= 0 {
+                for a in 0..20 {
+                    let mut rsum = 0.0_f32;
+                    let mut csum = 0.0_f32;
+                    for b in 0..20 {
+                        let v = out_base.j_ij[e * 400 + a * 20 + b];
+                        max_j_abs = max_j_abs.max(v.abs());
+                        rsum += v;
+                        csum += out_base.j_ij[e * 400 + b * 20 + a];
+                    }
+                    max_row_col_sum = max_row_col_sum.max(rsum.abs()).max(csum.abs());
+                }
+            }
+        }
+    }
+    assert!(max_j_abs > 1e-4, "r=8 low-rank J_ij must be non-trivial");
+    assert!(
+        max_row_col_sum < 1e-5,
+        "r=8 low-rank J_ij must be double-centered < 1e-5 (got {max_row_col_sum})"
+    );
+
+    // Exact JS shrinkage ratio 0.5 at tier_neff = 64, k_j = 64
+    assert_eq!(out_base.h_i, out_js.h_i);
+    let max_js_err: f32 = out_base
+        .j_ij
+        .iter()
+        .zip(&out_js.j_ij)
+        .map(|(&jb, &jj)| (jj - 0.5_f32 * jb).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_js_err < 1e-6,
+        "low-rank JS shrinkage mismatch: {max_js_err}"
+    );
+
+    // Brute-force multi-mutant Potts energy exact parity on Low-Rank r=8
+    let fused_evo = fuse_pvvep02_towers(
+        None,
+        Some(out_base.clone()),
+        &fix.wt_aa,
+        &inp,
+        view_r8.config().fusion,
+    )
+    .expect("evo-only fuse");
+    let sde = score_pvvep02_single_mutant(&fused_evo, &fix.wt_aa);
+    let muts = [(2usize, 11u8), (5usize, 17u8), (11usize, 3u8)];
+    let fast_de = score_pvvep02_multi_mutant(&fused_evo, &fix.wt_aa, &sde, &muts);
+    let mut mut_seq = fix.wt_aa.clone();
+    for &(p, a) in &muts {
+        mut_seq[p] = a;
+    }
+    let sig_e = f64::from(fused_evo.sigma_evo.expect("sig_evo"));
+    let brute_de = (brute_force_v2_tower_energy(&out_base, &mut_seq)
+        - brute_force_v2_tower_energy(&out_base, &fix.wt_aa))
+        / sig_e;
+    assert!(
+        (fast_de - brute_de).abs() < 1e-4,
+        "r=8 multi-mutant mismatch: fast={fast_de}, brute={brute_de}"
+    );
+}
+
+#[test]
+fn pvvep02_v30_low_rank_r1_and_precomputed_159_dim() {
+    let fix = SyntheticV2Fixture::new(32, 0);
+    let buf_r1 = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        num_members_3d: 0,
+        num_members_evo: 1,
+        evo_use_pssm_skip: true,
+        evo_use_ctmc_prior: true,
+        evo_use_gemme_wtfree: true,
+        evo_j_low_rank: 1,
+        seed: 3009,
+        ..SyntheticPvvep02Spec::default()
+    });
+    let view_r1 = Pvvep02WeightsView::from_bytes(buf_r1.as_bytes()).expect("valid r=1 view");
+    let mut scratch = Pvvep02Scratch::new();
+    let mut inp = fix.as_input(PvvepStructureModality::None, true);
+    inp.struct_3d = None;
+    let evo_ex = fix.evo_extra();
+    let out_r1 = run_pvvep02_evo_forward(&view_r1, &inp, Some(&evo_ex), &mut scratch).expect("r=1");
+    assert_v2_tower_potts_invariants(&out_r1);
+
+    let precomp_nf = vec![0.0_f32; fix.seq_len * PVVEP02_EVO_NODE_IN_DIM_V3];
+    let is_local = vec![true; fix.seq_len * out_r1.k_neighbors];
+    let out_pre = run_pvvep02_evo_from_precomputed(
+        &view_r1,
+        fix.seq_len,
+        &precomp_nf,
+        out_r1.graph,
+        &is_local,
+        &mut scratch,
+    )
+    .expect("159-dim precomputed");
+    assert_v2_tower_potts_invariants(&out_pre);
+}
+
+#[test]
+fn pvvep02_v30_shell_conservation_and_cons_fusion_weights() {
+    let l = 4usize;
+    let mut sh0 = vec![0u8; l * 20];
+    let mut sh1 = vec![0u8; l * 20];
+    sh0[0] = 255;
+    for a in 0..20 {
+        sh0[20 + a] = if a < 15 { 13 } else { 12 };
+        sh1[2 * 20 + a] = if a < 15 { 13 } else { 12 };
+    }
+    sh0[2 * 20 + 3] = 255;
+    sh0[3 * 20 + 1] = 255;
+    let has_col = [true, true, true, false];
+
+    let msa_weighted = PvvepPhyloMsaInput {
+        shell_profiles_u8: [Some(&sh0), Some(&sh1), None],
+        shell_log1p_neff: [1.0, 5.0, 0.0],
+        tier_neff: 150.0,
+        tier_scalars: None,
+        has_msa_col: &has_col,
+        apc_mi: None,
+    };
+    let cons_w = compute_v2_shell_conservation(l, Some(&msa_weighted));
+    assert!(
+        (cons_w[0] - 1.0_f32).abs() < 1e-5,
+        "site 0 peaked: {}",
+        cons_w[0]
+    );
+    assert!(cons_w[1] < 0.02_f32, "site 1 uniform: {}", cons_w[1]);
+    assert!(
+        cons_w[2] < 0.15_f32,
+        "site 2 dominated by deep uniform shell: {}",
+        cons_w[2]
+    );
+    assert_eq!(cons_w[3].to_bits(), 0.0_f32.to_bits());
+
+    let mut msa_eq = msa_weighted;
+    msa_eq.shell_log1p_neff = [0.0, 0.0, 0.0];
+    let cons_eq = compute_v2_shell_conservation(l, Some(&msa_eq));
+    assert!(cons_eq[2] > cons_w[2] + 0.15_f32);
+
+    let cm = [true, true, false, true];
+    let plddt = [95.0_f32, 40.0, 80.0, 90.0];
+    let (a_base, b_base) = compute_v2_c3d_gated_additive_fusion_weights(
+        l,
+        Some(&cm),
+        Some(&plddt),
+        PvvepStructureModality::AlphaFold,
+        64.0,
+        true,
+        2.0,
+        8.0,
+    );
+    let (a_lam0, b_lam0) = compute_v2_c3d_gated_additive_cons_fusion_weights(
+        l,
+        Some(&cm),
+        Some(&plddt),
+        PvvepStructureModality::AlphaFold,
+        Some(&cons_w),
+        64.0,
+        true,
+        2.0,
+        8.0,
+        0.0,
+    );
+    assert_eq!(a_base, a_lam0);
+    assert_eq!(b_base, b_lam0);
+
+    let (a_lam05, b_lam05) = compute_v2_c3d_gated_additive_cons_fusion_weights(
+        l,
+        Some(&cm),
+        Some(&plddt),
+        PvvepStructureModality::AlphaFold,
+        Some(&cons_w),
+        64.0,
+        true,
+        2.0,
+        8.0,
+        0.5,
+    );
+    assert_eq!(a_base, a_lam05);
+    for i in 0..l {
+        let expected = b_base[i] * (0.5_f32 + 0.5_f32 * cons_w[i]);
+        assert!((b_lam05[i] - expected).abs() < 1e-6);
+    }
+    assert!(b_lam05[0] > b_lam05[1] * 1.9_f32);
+}
+
+#[test]
+fn pvvep02_v30_c3d_gated_additive_cons_dual_tower_end_to_end() {
+    let fix = SyntheticV2Fixture::new(32, 0);
+    let buf_cons = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+        seed: 3010,
+        ..make_v30_test_spec(8)
+    });
+    let view = Pvvep02WeightsView::from_bytes(buf_cons.as_bytes()).expect("valid v3.0 dual");
+    let mut scratch = Pvvep02Scratch::new();
+    let inp = fix.as_input(PvvepStructureModality::AlphaFold, true);
+    let fused_cons = infer_pvvep02(
+        &view,
+        &inp,
+        Some(&fix.s3d_extra(false)),
+        Some(&fix.evo_extra()),
+        &fix.wt_aa,
+        &mut scratch,
+    )
+    .expect("v3.0 cons dual infer");
+    assert_eq!(
+        fused_cons.fusion_mode,
+        Pvvep02FusionMode::C3dGatedAdditiveCons
+    );
+
+    // Compare sigma_3d & sigma_evo against C3dGatedAdditive (mode=2): must be bit-identical (use_conf_rms=true for both)
+    let mut c3d_cfg = view.config().fusion;
+    c3d_cfg.fusion_mode = Pvvep02FusionMode::C3dGatedAdditive;
+    c3d_cfg.fusion_cons_lambda = 0.0;
+    let fused_c3d = fuse_pvvep02_towers(
+        fused_cons.struct3d.clone(),
+        fused_cons.evo.clone(),
+        &fix.wt_aa,
+        &inp,
+        c3d_cfg,
+    )
+    .expect("c3d fuse");
+    assert_eq!(
+        fused_cons.sigma_3d.map(f32::to_bits),
+        fused_c3d.sigma_3d.map(f32::to_bits)
+    );
+    assert_eq!(
+        fused_cons.sigma_evo.map(f32::to_bits),
+        fused_c3d.sigma_evo.map(f32::to_bits)
+    );
+    assert_eq!(fused_cons.alpha_3d, fused_c3d.alpha_3d);
+    assert!(
+        fused_cons
+            .beta_evo
+            .iter()
+            .zip(&fused_c3d.beta_evo)
+            .all(|(&bc, &b2)| bc <= b2 + 1e-6 && bc >= 0.5_f32 * b2 - 1e-6)
+    );
+
+    let sde = score_pvvep02_single_mutant(&fused_cons, &fix.wt_aa);
+    let m2_a = score_pvvep02_multi_mutant(&fused_cons, &fix.wt_aa, &sde, &[(2, 7), (11, 14)]);
+    let m2_b = score_pvvep02_multi_mutant(&fused_cons, &fix.wt_aa, &sde, &[(11, 14), (2, 7)]);
+    assert!((m2_a - m2_b).abs() < 1e-12);
+    let mut del_seq = fix.wt_ascii.clone();
+    del_seq.drain(4..6);
+    let del_s = score_pvvep02_indel_edit(&fused_cons, &fix.wt_aa, &sde, &fix.wt_ascii, &del_seq);
+    assert!(del_s.is_finite());
 }

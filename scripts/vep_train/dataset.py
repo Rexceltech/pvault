@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Zero-copy mmap PVVSHD01/PVVSHD02 shard reader and optional PyTorch Dataset wrapper."""
+"""Zero-copy mmap PVVSHD01/PVVSHD02/PVVSHD03 shard reader and optional PyTorch Dataset wrapper."""
 
 from __future__ import annotations
 
@@ -37,6 +37,10 @@ from .constants import (
     PVVSHD_V2_NUM_SECTIONS,
     PVVSHD_V2_RECORD_BYTES,
     PVVSHD_V2_VERSION,
+    PVVSHD_V3_MAGIC,
+    PVVSHD_V3_NUM_SECTIONS,
+    PVVSHD_V3_RECORD_BYTES,
+    PVVSHD_V3_VERSION,
     PVVSHD_VERSION,
     RAW_VEP_RECORD_DTYPE,
     RAW_VEP_RECORD_V2_DTYPE,
@@ -164,6 +168,38 @@ class PvvshdSampleView:
         base = evo_off + dt * l_len
         return arr[base : base + l_len]
 
+    def gemme_epi_wtfree_f16(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` float16 WT-free LOO GEMME epistatic view for `tier`, or `None` on v1/v2/absent."""
+        arr = self._shard.evo_gemme_epi_f16
+        if arr is None:
+            return None
+        rec = self.record
+        evo_off = int(rec["evo_tier_res_offset"])
+        if evo_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        base = evo_off + dt * l_len
+        return arr[base : base + l_len]
+
+    def gemme_ind_wtfree_f16(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` float16 WT-free homolog-only GEMME independent view for `tier`, or `None` on v1/v2/absent."""
+        arr = self._shard.evo_gemme_ind_f16
+        if arr is None:
+            return None
+        rec = self.record
+        evo_off = int(rec["evo_tier_res_offset"])
+        if evo_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        base = evo_off + dt * l_len
+        return arr[base : base + l_len]
+
     @property
     def indel_hmm_trans_f16(self) -> np.ndarray | None:
         """Returns zero-copy `[L, 4]` float16 Durbin affine indel transitions `[p_md, p_dd, p_mi, p_ii]`, or `None`."""
@@ -274,7 +310,7 @@ class PvvshdSampleView:
 
 
 class PvvshdShard:
-    """Zero-copy read-only `mmap` handle over a single 64B-aligned `PVVSHD01` or `PVVSHD02` shard."""
+    """Zero-copy read-only `mmap` handle over a single 64B-aligned `PVVSHD01`, `PVVSHD02`, or `PVVSHD03` shard."""
 
     def __init__(self, path: str | Path, verify_checksums: bool = False) -> None:
         self.path = Path(path)
@@ -322,6 +358,8 @@ class PvvshdShard:
             "cofactor_geom_f16",
             "closure_3d_f16",
             "indel_ss_class_u8",
+            "evo_gemme_epi_f16",
+            "evo_gemme_ind_f16",
         ):
             if hasattr(self, attr):
                 delattr(self, attr)
@@ -379,9 +417,15 @@ class PvvshdShard:
             expected_sections = PVVSHD_V2_NUM_SECTIONS
             expected_record_bytes = PVVSHD_V2_RECORD_BYTES
             record_dtype = RAW_VEP_RECORD_V2_DTYPE
+        elif magic == PVVSHD_V3_MAGIC:
+            expected_version = PVVSHD_V3_VERSION
+            expected_sections = PVVSHD_V3_NUM_SECTIONS
+            expected_record_bytes = PVVSHD_V3_RECORD_BYTES
+            record_dtype = RAW_VEP_RECORD_V2_DTYPE
         else:
             raise ValueError(
-                f"{self.path}: bad magic {magic!r} (expected {PVVSHD_MAGIC!r} or {PVVSHD_V2_MAGIC!r})"
+                f"{self.path}: bad magic {magic!r} "
+                f"(expected {PVVSHD_MAGIC!r}, {PVVSHD_V2_MAGIC!r}, or {PVVSHD_V3_MAGIC!r})"
             )
 
         if version != expected_version:
@@ -472,7 +516,7 @@ class PvvshdShard:
         self.dssp_3di_u8 = _arr(20, np.uint8)
         self.hse_up_down_f16 = _arr(21, "<f2").reshape(-1, NUM_HSE_CHANNELS)
 
-        if self.format_version == PVVSHD_V2_VERSION:
+        if self.format_version in (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION):
             self.evo_clade_jump_u8: np.ndarray | None = _arr(22, np.uint8).reshape(-1, NUM_AA_CHANNELS)
             self.evo_clade_depth_u8: np.ndarray | None = _arr(23, np.uint8).reshape(-1, NUM_AA_CHANNELS)
             self.indel_hmm_trans_f16: np.ndarray | None = _arr(24, "<f2").reshape(-1, NUM_INDEL_HMM_CHANNELS)
@@ -496,6 +540,13 @@ class PvvshdShard:
             self.cofactor_geom_f16 = None
             self.closure_3d_f16 = None
             self.indel_ss_class_u8 = None
+
+        if self.format_version == PVVSHD_V3_VERSION:
+            self.evo_gemme_epi_f16: np.ndarray | None = _arr(33, "<f2").reshape(-1, NUM_AA_CHANNELS)
+            self.evo_gemme_ind_f16: np.ndarray | None = _arr(34, "<f2").reshape(-1, NUM_AA_CHANNELS)
+        else:
+            self.evo_gemme_epi_f16 = None
+            self.evo_gemme_ind_f16 = None
 
     def __len__(self) -> int:
         return int(self.num_records)
@@ -569,7 +620,7 @@ class PvvshdShard:
 
 
 class PvvshdCorpus:
-    """Multi-shard zero-copy `mmap` corpus indexed by CV fold (`PVVSHD01` or `PVVSHD02`)."""
+    """Multi-shard zero-copy `mmap` corpus indexed by CV fold (`PVVSHD01`, `PVVSHD02`, or `PVVSHD03`)."""
 
     def __init__(
         self,
@@ -582,34 +633,29 @@ class PvvshdCorpus:
         self.manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest_version = self.manifest.get("format_version")
         manifest_magic = self.manifest.get("format_magic")
+        version_to_magic = {
+            PVVSHD_VERSION: PVVSHD_MAGIC.decode("ascii"),
+            PVVSHD_V2_VERSION: PVVSHD_V2_MAGIC.decode("ascii"),
+            PVVSHD_V3_VERSION: PVVSHD_V3_MAGIC.decode("ascii"),
+        }
+        magic_to_version = {v: k for k, v in version_to_magic.items()}
         expected_version: int | None = None
         if manifest_version is not None:
             expected_version = int(manifest_version)
-            if expected_version not in (PVVSHD_VERSION, PVVSHD_V2_VERSION):
+            if expected_version not in version_to_magic:
                 raise ValueError(
                     f"{manifest_path}: unsupported manifest format_version={expected_version}"
                 )
         if manifest_magic is not None:
-            expected_magic = (
-                PVVSHD_MAGIC.decode("ascii")
-                if expected_version == PVVSHD_VERSION
-                else PVVSHD_V2_MAGIC.decode("ascii")
-                if expected_version == PVVSHD_V2_VERSION
-                else None
-            )
-            if manifest_magic not in (PVVSHD_MAGIC.decode("ascii"), PVVSHD_V2_MAGIC.decode("ascii")):
+            if manifest_magic not in magic_to_version:
                 raise ValueError(f"{manifest_path}: unsupported manifest format_magic={manifest_magic!r}")
-            if expected_magic is not None and manifest_magic != expected_magic:
+            magic_ver = magic_to_version[manifest_magic]
+            if expected_version is not None and expected_version != magic_ver:
                 raise ValueError(
                     f"{manifest_path}: mismatched manifest format_magic={manifest_magic!r} "
                     f"for format_version={expected_version}"
                 )
-            if expected_version is None:
-                expected_version = (
-                    PVVSHD_V2_VERSION
-                    if manifest_magic == PVVSHD_V2_MAGIC.decode("ascii")
-                    else PVVSHD_VERSION
-                )
+            expected_version = magic_ver
 
         self.shards: list[PvvshdShard] = []
         self.index: list[tuple[int, int]] = []

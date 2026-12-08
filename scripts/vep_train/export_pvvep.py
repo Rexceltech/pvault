@@ -31,7 +31,11 @@ from .constants import (
     PVVEP02_ALIGN,
     PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
     PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
+    PVVEP02_DEFAULT_EVO_CTMC_K,
+    PVVEP02_DEFAULT_FUSION_CONS_LAMBDA,
     PVVEP02_DEFAULT_FUSION_WEIGHT,
+    PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+    PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
     PVVEP02_DEFAULT_JS_SHRINK_K,
     PVVEP02_DEFAULT_NEFF_RAMP_K,
     PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
@@ -44,14 +48,19 @@ from .constants import (
     PVVEP02_DEFAULT_RMS_MIN_SCALE,
     PVVEP02_ENSEMBLE_MEAN_POTTS,
     PVVEP02_EVO_NODE_IN_DIM,
+    PVVEP02_EVO_NODE_IN_DIM_V3,
     PVVEP02_EVO_SKIP_GATE_IN_DIM,
     PVVEP02_FLAG_EVO_USE_CLADE_SKIP,
+    PVVEP02_FLAG_EVO_USE_CTMC_PRIOR,
+    PVVEP02_FLAG_EVO_USE_GEMME_WTFREE,
     PVVEP02_FLAG_EVO_USE_JS_SHRINK,
+    PVVEP02_FLAG_EVO_USE_LOW_RANK_J,
     PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM,
     PVVEP02_FLAG_EVO_USE_PSSM_SKIP,
     PVVEP02_FLAG_HAS_EVO,
     PVVEP02_FLAG_HAS_STRUCT3D,
     PVVEP02_FUSION_C3D_GATED_ADDITIVE,
+    PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS,
     PVVEP02_FUSION_GLOBAL,
     PVVEP02_FUSION_PER_RESIDUE_CONVEX,
     PVVEP02_HEADER_BYTES,
@@ -113,8 +122,11 @@ _ZERO_RESERVED_108 = b"\x00" * 108
 #   [184..252) EvoTowerV2 block (13*u32 + 4*f32 = 68 B)
 #   [252..280) Fusion & Metadata block (3*u32 + 4*f32 = 28 B)
 #   [280..288) EvoTowerV2.1 extension block (2*f32 = 8 B: evo_pssm_blosum_k, evo_js_shrink_k)
-#   [288..512) reserved: [u8; 224] (all zeros)
-_PVVEP02_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f13I4f3I4f2f224s")
+#   [288..308) EvoTowerV3.0 extension block (f32, u32, f32, u32, f32 = 20 B:
+#              evo_ctmc_k, evo_gemme_skip_hidden, evo_gemme_skip_max_scale,
+#              evo_j_low_rank, fusion_cons_lambda; all zero-when-unset fail-closed)
+#   [308..512) reserved: [u8; 204] (all zeros)
+_PVVEP02_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f13I4f3I4f2ffIfIf204s")
 assert _PVVEP02_HEADER_STRUCT.size == PVVEP02_HEADER_BYTES
 assert struct.calcsize("<8sIIQQQQQQI") == 68
 assert struct.calcsize("<8sIIQQQQQQII") == 72
@@ -123,7 +135,8 @@ assert struct.calcsize("<8sIIQQQQQQII32s16I4f") == 184
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f") == 252
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f") == 280
 assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f2f") == 288
-_ZERO_RESERVED_224 = b"\x00" * PVVEP02_HEADER_RESERVED_BYTES
+assert struct.calcsize("<8sIIQQQQQQII32s16I4f13I4f3I4f2ffIfIf") == 308
+_ZERO_RESERVED_204 = b"\x00" * PVVEP02_HEADER_RESERVED_BYTES
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _VEC_ERF = np.frompyfunc(math.erf, 1, 1)
 _NEG_POOL_FILL = np.float32(-1.0e9)
@@ -388,18 +401,30 @@ def _tensor_specs_for_pvvep02_evo(
     use_pssm_skip: bool = False,
     pssm_skip_hidden: int = PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
     use_pssm_blosum: bool = False,
+    use_ctmc_prior: bool = False,
     use_clade_skip: bool = False,
     clade_skip_hidden: int = PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
+    use_gemme_wtfree: bool = False,
+    gemme_skip_hidden: int = PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+    j_low_rank: int = 0,
 ) -> tuple[TensorSpec, ...]:
-    """Canonical ordered tensor specs for one inference-only `EvoTowerV2` member."""
+    """Canonical ordered tensor specs for one inference-only `EvoTowerV2/V3` member (Section 2.2 pinned cursor)."""
     if use_pssm_blosum and not use_pssm_skip:
         raise ValueError("PVVEP02 Evo tensor layout requires use_pssm_skip=True when use_pssm_blosum=True")
+    if use_ctmc_prior and not use_pssm_skip:
+        raise ValueError("PVVEP02 Evo tensor layout requires use_pssm_skip=True when use_ctmc_prior=True")
+    if use_pssm_blosum and use_ctmc_prior:
+        raise ValueError("PVVEP02 Evo tensor layout forbids both use_pssm_blosum and use_ctmc_prior")
+    if j_low_rank < 0 or j_low_rank > NUM_AA_CHANNELS:
+        raise ValueError(f"PVVEP02 Evo j_low_rank must be in 0..={NUM_AA_CHANNELS}, got {j_low_rank}")
+
     d = hidden_dim
     m = msg_dim
     ffn = ffn_dim
     jh = j_head_hidden
     gb = global_ctx_bottleneck
 
+    # (1) Input projections, MPNN layers 0..L, head_h, head_j1
     specs: list[TensorSpec] = []
     specs.extend(_lin_specs("node_proj", d, node_in_dim, True))
     specs.extend(_ln_specs("node_ln", d))
@@ -413,10 +438,24 @@ def _tensor_specs_for_pvvep02_evo(
     specs.extend(_ln_specs("out_edge_ln", d))
     specs.extend(_lin_specs("head_h", NUM_AA_CHANNELS, d, True))
     specs.extend(_lin_specs("head_j1", jh, d, True))
-    specs.extend(_lin_specs("head_j2", NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, True))
+
+    # (2) Coupling projection slot (mid-slab): Dense head_j2 OR Low-Rank Bilinear
+    if j_low_rank > 0:
+        r = int(j_low_rank)
+        sym_dim = (r * (r + 1)) // 2
+        anti_dim = (r * (r - 1)) // 2
+        specs.append(TensorSpec("j_u_dc", NUM_AA_CHANNELS * r, raw_shape=(NUM_AA_CHANNELS, r)))
+        specs.extend(_lin_specs("head_c_sym", sym_dim, jh, True))
+        if anti_dim > 0:
+            specs.extend(_lin_specs("head_c_anti", anti_dim, jh, False))
+    else:
+        specs.extend(_lin_specs("head_j2", NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, True))
+
+    # (3) Indel HMM and insertion AA heads
     specs.extend(_lin_specs("head_indel_hmm", NUM_INDEL_HMM_CHANNELS, d, True))
     specs.extend(_lin_specs("head_ins_aa", NUM_AA_CHANNELS, d, True))
 
+    # (4) pssm_skip + prior slot (BLOSUM logits OR pre-eigendecomposed reversible CTMC)
     if use_pssm_skip:
         specs.append(TensorSpec("pssm_shell_logits", NUM_PHYLO_SHELLS, raw_shape=(NUM_PHYLO_SHELLS,)))
         specs.extend(_lin_specs("pssm_gate_fc1", pssm_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, True))
@@ -429,10 +468,26 @@ def _tensor_specs_for_pvvep02_evo(
                     raw_shape=(NUM_AA_CHANNELS, NUM_AA_CHANNELS),
                 )
             )
+        elif use_ctmc_prior:
+            specs.append(
+                TensorSpec(
+                    "ctmc_v",
+                    NUM_AA_CHANNELS * NUM_AA_CHANNELS,
+                    raw_shape=(NUM_AA_CHANNELS, NUM_AA_CHANNELS),
+                )
+            )
+            specs.append(TensorSpec("ctmc_lambda", NUM_AA_CHANNELS, raw_shape=(NUM_AA_CHANNELS,)))
+            specs.append(TensorSpec("ctmc_pi", NUM_AA_CHANNELS, raw_shape=(NUM_AA_CHANNELS,)))
 
+    # (5) clade_skip
     if use_clade_skip:
         specs.extend(_lin_specs("clade_gate_fc1", clade_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, True))
         specs.extend(_lin_specs("clade_gate_fc2", 2, clade_skip_hidden, True))
+
+    # (6) gemme_skip tail slot (v3.0)
+    if use_gemme_wtfree:
+        specs.extend(_lin_specs("gemme_gate_fc1", gemme_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, True))
+        specs.extend(_lin_specs("gemme_gate_fc2", 2, gemme_skip_hidden, True))
 
     return tuple(specs)
 
@@ -476,10 +531,14 @@ def compute_pvvep02_evo_member_stride_bytes(
     use_pssm_skip: bool = False,
     pssm_skip_hidden: int = PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
     use_pssm_blosum: bool = False,
+    use_ctmc_prior: bool = False,
     use_clade_skip: bool = False,
     clade_skip_hidden: int = PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
+    use_gemme_wtfree: bool = False,
+    gemme_skip_hidden: int = PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+    j_low_rank: int = 0,
 ) -> int:
-    """Computes exact 64B-aligned byte stride for one PVVEP02 `EvoTowerV2` member."""
+    """Computes exact 64B-aligned byte stride for one PVVEP02 `EvoTowerV2/V3` member."""
     return _specs_stride_bytes(
         _tensor_specs_for_pvvep02_evo(
             hidden_dim=hidden_dim,
@@ -493,8 +552,12 @@ def compute_pvvep02_evo_member_stride_bytes(
             use_pssm_skip=use_pssm_skip,
             pssm_skip_hidden=pssm_skip_hidden,
             use_pssm_blosum=use_pssm_blosum,
+            use_ctmc_prior=use_ctmc_prior,
             use_clade_skip=use_clade_skip,
             clade_skip_hidden=clade_skip_hidden,
+            use_gemme_wtfree=use_gemme_wtfree,
+            gemme_skip_hidden=gemme_skip_hidden,
+            j_low_rank=j_low_rank,
         )
     )
 
@@ -922,6 +985,12 @@ class Pvvep02Header:
     # EvoTowerV2.1 extension block [280..288)
     evo_pssm_blosum_k: float = 0.0
     evo_js_shrink_k: float = 0.0
+    # EvoTowerV3.0 extension block [288..308) (all zero-when-unset fail-closed)
+    evo_ctmc_k: float = 0.0
+    evo_gemme_skip_hidden: int = 0
+    evo_gemme_skip_max_scale: float = 0.0
+    evo_j_low_rank: int = 0
+    fusion_cons_lambda: float = 0.0
 
     @property
     def has_struct3d(self) -> bool:
@@ -948,11 +1017,25 @@ class Pvvep02Header:
         return (self.flags & PVVEP02_FLAG_EVO_USE_JS_SHRINK) != 0
 
     @property
+    def evo_use_gemme_wtfree(self) -> bool:
+        return (self.flags & PVVEP02_FLAG_EVO_USE_GEMME_WTFREE) != 0
+
+    @property
+    def evo_use_ctmc_prior(self) -> bool:
+        return (self.flags & PVVEP02_FLAG_EVO_USE_CTMC_PRIOR) != 0
+
+    @property
+    def evo_use_low_rank_j(self) -> bool:
+        return (self.flags & PVVEP02_FLAG_EVO_USE_LOW_RANK_J) != 0
+
+    @property
     def fusion_mode_name(self) -> str:
         if self.fusion_mode == PVVEP02_FUSION_PER_RESIDUE_CONVEX:
             return "per_residue_convex"
         if self.fusion_mode == PVVEP02_FUSION_C3D_GATED_ADDITIVE:
             return "c3d_gated_additive"
+        if self.fusion_mode == PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS:
+            return "c3d_gated_additive_cons"
         return "global"
 
     def __post_init__(self) -> None:
@@ -979,10 +1062,17 @@ class Pvvep02Header:
             or self.evo_use_clade_skip
             or self.evo_use_pssm_blosum
             or self.evo_use_js_shrink
+            or self.evo_use_gemme_wtfree
+            or self.evo_use_ctmc_prior
+            or self.evo_use_low_rank_j
         ):
             raise ValueError("PVVEP02 Evo feature flags cannot be set when num_members_evo == 0")
         if self.evo_use_pssm_blosum and not self.evo_use_pssm_skip:
             raise ValueError("PVVEP02 EVO_USE_PSSM_BLOSUM flag requires EVO_USE_PSSM_SKIP flag")
+        if self.evo_use_ctmc_prior and not self.evo_use_pssm_skip:
+            raise ValueError("PVVEP02 EVO_USE_CTMC_PRIOR flag requires EVO_USE_PSSM_SKIP flag")
+        if self.evo_use_ctmc_prior and self.evo_use_pssm_blosum:
+            raise ValueError("PVVEP02 EVO_USE_CTMC_PRIOR and EVO_USE_PSSM_BLOSUM flags are mutually exclusive")
         if self.evo_use_pssm_blosum:
             if not math.isfinite(self.evo_pssm_blosum_k) or self.evo_pssm_blosum_k <= 0.0:
                 raise ValueError(f"PVVEP02 invalid evo_pssm_blosum_k {self.evo_pssm_blosum_k!r}")
@@ -999,6 +1089,36 @@ class Pvvep02Header:
                 raise ValueError(
                     f"PVVEP02 evo_js_shrink_k must be 0.0 when EVO_USE_JS_SHRINK is unset, got {self.evo_js_shrink_k!r}"
                 )
+        if self.evo_use_ctmc_prior:
+            if not math.isfinite(self.evo_ctmc_k) or self.evo_ctmc_k <= 0.0:
+                raise ValueError(f"PVVEP02 invalid evo_ctmc_k {self.evo_ctmc_k!r}")
+        else:
+            if self.evo_ctmc_k != 0.0:
+                raise ValueError(
+                    f"PVVEP02 evo_ctmc_k must be 0.0 when EVO_USE_CTMC_PRIOR is unset, got {self.evo_ctmc_k!r}"
+                )
+        if self.evo_use_gemme_wtfree:
+            if self.evo_gemme_skip_hidden < 1:
+                raise ValueError(f"PVVEP02 invalid evo_gemme_skip_hidden {self.evo_gemme_skip_hidden}")
+            if not math.isfinite(self.evo_gemme_skip_max_scale) or self.evo_gemme_skip_max_scale <= 0.0:
+                raise ValueError(f"PVVEP02 invalid evo_gemme_skip_max_scale {self.evo_gemme_skip_max_scale!r}")
+        else:
+            if self.evo_gemme_skip_hidden != 0:
+                raise ValueError(
+                    f"PVVEP02 evo_gemme_skip_hidden must be 0 when EVO_USE_GEMME_WTFREE is unset, got {self.evo_gemme_skip_hidden}"
+                )
+            if self.evo_gemme_skip_max_scale != 0.0:
+                raise ValueError(
+                    f"PVVEP02 evo_gemme_skip_max_scale must be 0.0 when EVO_USE_GEMME_WTFREE is unset, got {self.evo_gemme_skip_max_scale!r}"
+                )
+        if self.evo_use_low_rank_j:
+            if self.evo_j_low_rank < 1 or self.evo_j_low_rank > NUM_AA_CHANNELS:
+                raise ValueError(f"PVVEP02 evo_j_low_rank must be in 1..={NUM_AA_CHANNELS}, got {self.evo_j_low_rank}")
+        else:
+            if self.evo_j_low_rank != 0:
+                raise ValueError(
+                    f"PVVEP02 evo_j_low_rank must be 0 when EVO_USE_LOW_RANK_J is unset, got {self.evo_j_low_rank}"
+                )
         if self.s3d_aux_heads_exported != 0:
             raise ValueError(
                 f"PVVEP02 invariant violated: s3d_aux_heads_exported must be 0, got {self.s3d_aux_heads_exported}"
@@ -1009,8 +1129,17 @@ class Pvvep02Header:
             PVVEP02_FUSION_GLOBAL,
             PVVEP02_FUSION_PER_RESIDUE_CONVEX,
             PVVEP02_FUSION_C3D_GATED_ADDITIVE,
+            PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS,
         ):
             raise ValueError(f"PVVEP02 unsupported fusion_mode {self.fusion_mode}")
+        if self.fusion_mode == PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS:
+            if not math.isfinite(self.fusion_cons_lambda) or self.fusion_cons_lambda < 0.0 or self.fusion_cons_lambda > 1.0:
+                raise ValueError(f"PVVEP02 invalid fusion_cons_lambda {self.fusion_cons_lambda!r} (expected [0.0, 1.0])")
+        else:
+            if self.fusion_cons_lambda != 0.0:
+                raise ValueError(
+                    f"PVVEP02 fusion_cons_lambda must be 0.0 when fusion_mode != 3, got {self.fusion_cons_lambda!r}"
+                )
         if self.ensemble_combine_mode != PVVEP02_ENSEMBLE_MEAN_POTTS:
             raise ValueError(f"PVVEP02 unsupported ensemble_combine_mode {self.ensemble_combine_mode}")
         if self.weight_dtype != PVVEP02_WEIGHT_DTYPE_FP32_BLIS:
@@ -1100,8 +1229,9 @@ class Pvvep02Header:
                 raise ValueError(f"PVVEP02 evo_k_neighbors must be >= 4, got {self.evo_k_neighbors}")
             if self.evo_max_rel_pos < 4:
                 raise ValueError(f"PVVEP02 evo_max_rel_pos must be >= 4, got {self.evo_max_rel_pos}")
-            if self.evo_node_in_dim != PVVEP02_EVO_NODE_IN_DIM:
-                raise ValueError(f"PVVEP02 evo_node_in_dim {self.evo_node_in_dim} != {PVVEP02_EVO_NODE_IN_DIM}")
+            exp_evo_node_in = PVVEP02_EVO_NODE_IN_DIM_V3 if self.evo_use_gemme_wtfree else PVVEP02_EVO_NODE_IN_DIM
+            if self.evo_node_in_dim != exp_evo_node_in:
+                raise ValueError(f"PVVEP02 evo_node_in_dim {self.evo_node_in_dim} != {exp_evo_node_in}")
             exp_evo_edge = compute_pvvep02_evo_edge_in_dim(self.evo_max_rel_pos)
             if self.evo_edge_in_dim != exp_evo_edge:
                 raise ValueError(f"PVVEP02 evo_edge_in_dim {self.evo_edge_in_dim} != {exp_evo_edge}")
@@ -1171,11 +1301,18 @@ class Pvvep02Header:
             use_pssm_skip=self.evo_use_pssm_skip,
             pssm_skip_hidden=self.evo_pssm_skip_hidden,
             use_pssm_blosum=self.evo_use_pssm_blosum,
+            use_ctmc_prior=self.evo_use_ctmc_prior,
             use_clade_skip=self.evo_use_clade_skip,
             clade_skip_hidden=self.evo_clade_skip_hidden,
+            use_gemme_wtfree=self.evo_use_gemme_wtfree,
+            gemme_skip_hidden=self.evo_gemme_skip_hidden,
+            j_low_rank=self.evo_j_low_rank,
         )
 
     def pack(self) -> bytes:
+        def _nz(val: float) -> float:
+            return 0.0 if val == 0.0 else float(val)
+
         raw_zero = _PVVEP02_HEADER_STRUCT.pack(
             PVVEP02_MAGIC,
             self.version,
@@ -1237,9 +1374,15 @@ class Pvvep02Header:
             self.rms_eps,
             self.rms_min_scale,
             # EvoTowerV2.1 extension block (2*f32)
-            self.evo_pssm_blosum_k,
-            self.evo_js_shrink_k,
-            _ZERO_RESERVED_224,
+            _nz(self.evo_pssm_blosum_k),
+            _nz(self.evo_js_shrink_k),
+            # EvoTowerV3.0 extension block (f32, u32, f32, u32, f32)
+            _nz(self.evo_ctmc_k),
+            self.evo_gemme_skip_hidden,
+            _nz(self.evo_gemme_skip_max_scale),
+            self.evo_j_low_rank,
+            _nz(self.fusion_cons_lambda),
+            _ZERO_RESERVED_204,
         )
         # header_crc32c sits at [68..72) and spans [0..68) || [72..512)
         hdr_crc = crc32c(raw_zero[72:PVVEP02_HEADER_BYTES], init=crc32c(raw_zero[0:68]))
@@ -1259,12 +1402,21 @@ class Pvvep02Header:
             raise ValueError(
                 f"PVVEP02 header CRC-32C mismatch (stored {stored_hdr_crc:#010x}, actual {actual_hdr_crc:#010x})"
             )
-        reserved = bytes(f[58])
-        if reserved != _ZERO_RESERVED_224:
-            raise ValueError("PVVEP02 header reserved[224] bytes must all be zero")
+        reserved = bytes(f[63])
+        if reserved != _ZERO_RESERVED_204:
+            raise ValueError("PVVEP02 header reserved[204] bytes must all be zero")
+        flags_raw = int(f[2])
+        fusion_mode_raw = int(f[49])
+        # Strict bit-level zero check (`0u32`, rejecting `-0.0`) on unset f32 extension fields
+        if (flags_raw & PVVEP02_FLAG_EVO_USE_CTMC_PRIOR) == 0 and struct.unpack_from("<I", buf, 288)[0] != 0:
+            raise ValueError("PVVEP02 evo_ctmc_k bits must be 0u32 when EVO_USE_CTMC_PRIOR is unset")
+        if (flags_raw & PVVEP02_FLAG_EVO_USE_GEMME_WTFREE) == 0 and struct.unpack_from("<I", buf, 296)[0] != 0:
+            raise ValueError("PVVEP02 evo_gemme_skip_max_scale bits must be 0u32 when EVO_USE_GEMME_WTFREE is unset")
+        if fusion_mode_raw != PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS and struct.unpack_from("<I", buf, 304)[0] != 0:
+            raise ValueError("PVVEP02 fusion_cons_lambda bits must be 0u32 when fusion_mode != 3")
         return cls(
             version=int(f[1]),
-            flags=int(f[2]),
+            flags=flags_raw,
             payload_offset=int(f[3]),
             payload_bytes=int(f[4]),
             s3d_payload_offset=int(f[5]),
@@ -1311,7 +1463,7 @@ class Pvvep02Header:
             evo_pssm_skip_eps=float(f[46]),
             evo_pssm_skip_max_scale=float(f[47]),
             evo_clade_skip_max_scale=float(f[48]),
-            fusion_mode=int(f[49]),
+            fusion_mode=fusion_mode_raw,
             ensemble_combine_mode=int(f[50]),
             weight_dtype=int(f[51]),
             fusion_weight=float(f[52]),
@@ -1320,6 +1472,11 @@ class Pvvep02Header:
             rms_min_scale=float(f[55]),
             evo_pssm_blosum_k=float(f[56]),
             evo_js_shrink_k=float(f[57]),
+            evo_ctmc_k=float(f[58]),
+            evo_gemme_skip_hidden=int(f[59]),
+            evo_gemme_skip_max_scale=float(f[60]),
+            evo_j_low_rank=int(f[61]),
+            fusion_cons_lambda=float(f[62]),
         )
 
     def to_metadata_dict(self) -> dict[str, Any]:
@@ -1333,6 +1490,9 @@ class Pvvep02Header:
             "evo_use_clade_skip": self.evo_use_clade_skip,
             "evo_use_pssm_blosum": self.evo_use_pssm_blosum,
             "evo_use_js_shrink": self.evo_use_js_shrink,
+            "evo_use_gemme_wtfree": self.evo_use_gemme_wtfree,
+            "evo_use_ctmc_prior": self.evo_use_ctmc_prior,
+            "evo_use_low_rank_j": self.evo_use_low_rank_j,
             "payload_offset": self.payload_offset,
             "payload_bytes": self.payload_bytes,
             "s3d_payload_offset": self.s3d_payload_offset,
@@ -1381,11 +1541,18 @@ class Pvvep02Header:
                 "pssm_skip_max_scale": self.evo_pssm_skip_max_scale,
                 "use_pssm_blosum": self.evo_use_pssm_blosum,
                 "pssm_blosum_k": self.evo_pssm_blosum_k,
+                "use_ctmc_prior": self.evo_use_ctmc_prior,
+                "ctmc_k": self.evo_ctmc_k,
                 "use_js_shrink": self.evo_use_js_shrink,
                 "js_shrink_k": self.evo_js_shrink_k,
                 "use_clade_skip": self.evo_use_clade_skip,
                 "clade_skip_hidden": self.evo_clade_skip_hidden,
                 "clade_skip_max_scale": self.evo_clade_skip_max_scale,
+                "use_gemme_wtfree": self.evo_use_gemme_wtfree,
+                "gemme_skip_hidden": self.evo_gemme_skip_hidden,
+                "gemme_skip_max_scale": self.evo_gemme_skip_max_scale,
+                "use_low_rank_j": self.evo_use_low_rank_j,
+                "j_low_rank": self.evo_j_low_rank,
                 "ln_eps": self.evo_ln_eps,
             },
             "fusion": {
@@ -1397,6 +1564,7 @@ class Pvvep02Header:
                 "neff_ramp_k": self.neff_ramp_k,
                 "rms_eps": self.rms_eps,
                 "rms_min_scale": self.rms_min_scale,
+                "fusion_cons_lambda": self.fusion_cons_lambda,
             },
         }
 
@@ -1475,8 +1643,12 @@ class MmapPvvep02Model:
                         use_pssm_skip=header.evo_use_pssm_skip,
                         pssm_skip_hidden=header.evo_pssm_skip_hidden,
                         use_pssm_blosum=header.evo_use_pssm_blosum,
+                        use_ctmc_prior=header.evo_use_ctmc_prior,
                         use_clade_skip=header.evo_use_clade_skip,
                         clade_skip_hidden=header.evo_clade_skip_hidden,
+                        use_gemme_wtfree=header.evo_use_gemme_wtfree,
+                        gemme_skip_hidden=header.evo_gemme_skip_hidden,
+                        j_low_rank=header.evo_j_low_rank,
                     )
                     for m_idx in range(header.num_members_evo):
                         base = header.evo_payload_offset + m_idx * header.evo_member_stride_bytes
@@ -2161,6 +2333,21 @@ def _compute_evo_pssm_skip_numpy(
         b_exp = np.exp((b_logits - b_max).astype(np.float32))
         s_mat = (b_exp / b_exp.sum(axis=-1, keepdims=True)).astype(np.float32)
         p_smooth = ((np.float32(1.0) - lam) * p_norm + lam * (p_norm @ s_mat)).astype(np.float32)
+    elif hdr.evo_use_ctmc_prior:
+        if neff_col is None:
+            neff_col, _ = _compute_active_tier_neff_numpy(nf32)
+        gap_frac = np.clip(nf32[:, 69], np.float32(0.0), np.float32(1.0))
+        neff_site = neff_col.astype(np.float32) * (np.float32(1.0) - gap_frac)
+        k_ctmc = np.float32(hdr.evo_ctmc_k)
+        t_i = (k_ctmc / (neff_site + k_ctmc)).astype(np.float32)
+        v_mat = t["ctmc_v"].astype(np.float32)
+        lam = t["ctmc_lambda"].astype(np.float32)
+        pi = np.maximum(t["ctmc_pi"].astype(np.float32), np.float32(1.0e-6))
+        pi_sqrt = np.sqrt(pi).astype(np.float32)
+        pi_inv_sqrt = (np.float32(1.0) / pi_sqrt).astype(np.float32)
+        x_tilde = (p_norm * pi_inv_sqrt[None, :]) @ v_mat
+        e_t = np.exp(t_i[:, None] * lam[None, :]).astype(np.float32)
+        p_smooth = np.maximum(((x_tilde * e_t) @ v_mat.T) * pi_sqrt[None, :], np.float32(0.0)).astype(np.float32)
     else:
         p_smooth = p_norm
     log_p = np.log(p_smooth + np.float32(hdr.evo_pssm_skip_eps)).astype(np.float32)
@@ -2207,6 +2394,87 @@ def _compute_evo_clade_skip_numpy(
     g2 = blis_linear_numpy(g1, t["clade_gate_fc2.weight"], t["clade_gate_fc2.bias"], 2, hdr.evo_clade_skip_hidden)
     gates = np.float32(hdr.evo_clade_skip_max_scale) * np.tanh(g2).astype(np.float32)
     return (gates[:, 0:1] * jump_centered + gates[:, 1:2] * depth_centered).astype(np.float32)
+
+
+def _compute_evo_gemme_skip_numpy(
+    node_feat: np.ndarray,  # [L, 159]
+    t: dict[str, np.ndarray],
+    hdr: Pvvep02Header,
+) -> np.ndarray:
+    nf32 = np.asarray(node_feat, dtype=np.float32)
+    has_col = nf32[:, 71] > 0.5
+    e_epi = nf32[:, 119:139]
+    e_ind = nf32[:, 139:159]
+    has_epi = np.abs(e_epi).sum(axis=-1) > 1.0e-6
+    has_ind = np.abs(e_ind).sum(axis=-1) > 1.0e-6
+    active_epi = (has_col & has_epi).astype(np.float32)[:, None]
+    active_ind = (has_col & has_ind).astype(np.float32)[:, None]
+
+    epi_centered = (e_epi - e_epi.mean(axis=-1, keepdims=True)) * active_epi
+    ind_centered = (e_ind - e_ind.mean(axis=-1, keepdims=True)) * active_ind
+
+    gate_in = np.concatenate([nf32[:, 63:68], nf32[:, 69:70]], axis=-1)
+    g1 = _gelu_exact_numpy(
+        blis_linear_numpy(
+            gate_in,
+            t["gemme_gate_fc1.weight"],
+            t["gemme_gate_fc1.bias"],
+            hdr.evo_gemme_skip_hidden,
+            PVVEP02_EVO_SKIP_GATE_IN_DIM,
+        )
+    )
+    g2 = blis_linear_numpy(g1, t["gemme_gate_fc2.weight"], t["gemme_gate_fc2.bias"], 2, hdr.evo_gemme_skip_hidden)
+    gates = np.float32(hdr.evo_gemme_skip_max_scale) * _sigmoid_numpy(g2).astype(np.float32)
+    return (gates[:, 0:1] * epi_centered + gates[:, 1:2] * ind_centered).astype(np.float32)
+
+
+def _reconstruct_low_rank_j_numpy(
+    j_mid: np.ndarray,  # [L, K, jh]
+    t: dict[str, np.ndarray],
+    hdr: Pvvep02Header,
+    nbr_idx: np.ndarray,  # [L, K]
+    edge_mask: np.ndarray,  # [L, K] bool
+    rev_edge_slot: np.ndarray,  # [L, K] int
+) -> np.ndarray:
+    """Exact pure-NumPy low-rank bilinear coupling reconstruction `[L, K, 20, 20]`."""
+    seq_len, k, jh = j_mid.shape
+    r = int(hdr.evo_j_low_rank)
+    sym_dim = (r * (r + 1)) // 2
+    anti_dim = (r * (r - 1)) // 2
+    j_out = np.zeros((seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+
+    i_grid = np.arange(seq_len, dtype=np.int64)[:, None]
+    nbr_i64 = np.asarray(nbr_idx, dtype=np.int64)
+    rev_i64 = np.asarray(rev_edge_slot, dtype=np.int64)
+    canon_mask = edge_mask & (rev_i64 >= 0) & (i_grid < nbr_i64)
+    i_idx, s_fwd = np.nonzero(canon_mask)
+    if i_idx.size == 0:
+        return j_out
+
+    j_idx = nbr_i64[i_idx, s_fwd]
+    s_rev = rev_i64[i_idx, s_fwd]
+    u_fwd = j_mid[i_idx, s_fwd]
+    u_rev = j_mid[j_idx, s_rev]
+    u_plus = (np.float32(0.5) * (u_fwd + u_rev)).astype(np.float32)
+    c_sym = blis_linear_numpy(u_plus, t["head_c_sym.weight"], t["head_c_sym.bias"], sym_dim, jh)
+
+    c_p = np.zeros((i_idx.size, r, r), dtype=np.float32)
+    sym_r, sym_c = np.triu_indices(r, k=0)
+    c_p[:, sym_r, sym_c] = c_sym
+    c_p[:, sym_c, sym_r] = c_sym
+
+    if anti_dim > 0:
+        u_minus = (np.float32(0.5) * (u_fwd - u_rev)).astype(np.float32)
+        c_anti = blis_linear_numpy(u_minus, t["head_c_anti.weight"], None, anti_dim, jh)
+        anti_r, anti_c = np.triu_indices(r, k=1)
+        c_p[:, anti_r, anti_c] += c_anti
+        c_p[:, anti_c, anti_r] -= c_anti
+
+    u_dc = t["j_u_dc"].astype(np.float32)  # [20, r]
+    j_p = np.matmul(np.matmul(u_dc[None, :, :], c_p), u_dc.T[None, :, :]).astype(np.float32)
+    j_out[i_idx, s_fwd] = j_p
+    j_out[j_idx, s_rev] = np.transpose(j_p, (0, 2, 1))
+    return j_out
 
 
 def _infer_single_pvvep02_evo_member_numpy(
@@ -2290,7 +2558,7 @@ def _infer_single_pvvep02_evo_member_numpy(
 
     neff_col: np.ndarray | None = None
     neff_prot = 0.0
-    if hdr.evo_use_pssm_blosum or hdr.evo_use_js_shrink:
+    if hdr.evo_use_pssm_blosum or hdr.evo_use_ctmc_prior or hdr.evo_use_js_shrink:
         neff_col, neff_prot = _compute_active_tier_neff_numpy(node_feat)
 
     h_raw = blis_linear_numpy(h_out, t["head_h.weight"], t["head_h.bias"], NUM_AA_CHANNELS, d)
@@ -2298,11 +2566,18 @@ def _infer_single_pvvep02_evo_member_numpy(
         h_raw = (h_raw + _compute_evo_pssm_skip_numpy(node_feat, t, hdr, neff_col=neff_col)).astype(np.float32)
     if hdr.evo_use_clade_skip:
         h_raw = (h_raw + _compute_evo_clade_skip_numpy(node_feat, t, hdr)).astype(np.float32)
+    if hdr.evo_use_gemme_wtfree:
+        h_raw = (h_raw + _compute_evo_gemme_skip_numpy(node_feat, t, hdr)).astype(np.float32)
     h_i = (h_raw - h_raw.mean(axis=-1, keepdims=True)).astype(np.float32)
 
     j_mid = _gelu_exact_numpy(blis_linear_numpy(e_out, t["head_j1.weight"], t["head_j1.bias"], jh, d))
-    j_raw = blis_linear_numpy(j_mid, t["head_j2.weight"], t["head_j2.bias"], NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh)
-    j_ij = _symmetrize_and_gauge_j_numpy(j_raw.reshape(seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), nbr_idx, em, rev_edge_slot)
+    if hdr.evo_use_low_rank_j:
+        j_ij = _reconstruct_low_rank_j_numpy(j_mid, t, hdr, nbr_idx, em, rev_edge_slot)
+    else:
+        j_raw = blis_linear_numpy(j_mid, t["head_j2.weight"], t["head_j2.bias"], NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh)
+        j_ij = _symmetrize_and_gauge_j_numpy(
+            j_raw.reshape(seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), nbr_idx, em, rev_edge_slot
+        )
     if hdr.evo_use_js_shrink:
         s_j = np.float32(neff_prot / (neff_prot + float(hdr.evo_js_shrink_k)))
         j_ij = (j_ij * s_j).astype(np.float32)
@@ -2896,12 +3171,90 @@ def _verify_pytorch_vs_numpy_parity(
 # ---------------------------------------------------------------------------
 
 
+def _prepare_evo_export_state_dict(
+    sd: dict[str, np.ndarray],
+    *,
+    use_ctmc_prior: bool,
+    j_low_rank: int,
+) -> dict[str, np.ndarray]:
+    """Derives zero-eigendecomposition CTMC (`fp64`), folded Arm A dense `head_j2`, or Arm B `j_u_dc`."""
+    out = dict(sd)
+
+    # 1. Arm A lossless fold: head_j2_sym (210) + head_j2_anti (190, no bias) -> standard dense head_j2 (400)
+    if j_low_rank == 0 and ("head_j2_sym.weight" in out) and ("head_j2.weight" not in out):
+        w_sym_210 = out["head_j2_sym.weight"].astype(np.float64)  # [210, H_j]
+        b_sym_210 = out["head_j2_sym.bias"].astype(np.float64)  # [210]
+        w_anti_190 = out["head_j2_anti.weight"].astype(np.float64)  # [190, H_j]
+        h_j = int(w_sym_210.shape[1])
+
+        w_sym_full = np.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS, h_j), dtype=np.float64)
+        b_sym_full = np.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float64)
+        sym_r, sym_c = np.triu_indices(NUM_AA_CHANNELS, k=0)
+        w_sym_full[sym_r, sym_c, :] = w_sym_210
+        w_sym_full[sym_c, sym_r, :] = w_sym_210
+        b_sym_full[sym_r, sym_c] = b_sym_210
+        b_sym_full[sym_c, sym_r] = b_sym_210
+
+        w_sym_dc = w_sym_full - w_sym_full.mean(axis=1, keepdims=True)
+        w_sym_dc = w_sym_dc - w_sym_dc.mean(axis=0, keepdims=True)
+        b_sym_dc = b_sym_full - b_sym_full.mean(axis=1, keepdims=True)
+        b_sym_dc = b_sym_dc - b_sym_dc.mean(axis=0, keepdims=True)
+
+        w_anti_full = np.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS, h_j), dtype=np.float64)
+        anti_r, anti_c = np.triu_indices(NUM_AA_CHANNELS, k=1)
+        w_anti_full[anti_r, anti_c, :] = w_anti_190
+        w_anti_full[anti_c, anti_r, :] = -w_anti_190
+        w_anti_dc = w_anti_full - w_anti_full.mean(axis=1, keepdims=True)
+        w_anti_dc = w_anti_dc - w_anti_dc.mean(axis=0, keepdims=True)
+
+        out["head_j2.weight"] = (w_sym_dc + w_anti_dc).reshape(NUM_AA_CHANNELS * NUM_AA_CHANNELS, h_j).astype(np.float32)
+        out["head_j2.bias"] = b_sym_dc.reshape(NUM_AA_CHANNELS * NUM_AA_CHANNELS).astype(np.float32)
+
+    # 2. Arm B low-rank: center shared AA factors U_dc = U - mean_row(U) in fp64 -> fp32
+    if j_low_rank > 0 and ("j_u" in out) and ("j_u_dc" not in out):
+        u_raw = out["j_u"].astype(np.float64)
+        out["j_u_dc"] = (u_raw - u_raw.mean(axis=0, keepdims=True)).astype(np.float32)
+
+    # 3. Reversible CTMC: fp64 eigendecomposition M = D^{1/2} Q D^{-1/2} = V diag(lambda) V^T -> (ctmc_v, ctmc_lambda, ctmc_pi)
+    if use_ctmc_prior and ("ctmc_v" not in out):
+        pi_logits = out["ctmc_pi_logits"].astype(np.float64)
+        pi_logits = pi_logits - float(np.max(pi_logits))
+        pi = np.exp(pi_logits)
+        pi = pi / float(np.sum(pi))
+        pi = np.maximum(pi, 1.0e-6)
+        pi = pi / float(np.sum(pi))
+
+        s_raw = out["ctmc_s_raw_sym"].astype(np.float64)
+        s_pos = np.maximum(np.log1p(np.exp(-np.abs(s_raw))) + np.maximum(s_raw, 0.0), 1.0e-6)
+        s_mat = np.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float64)
+        triu_r, triu_c = np.triu_indices(NUM_AA_CHANNELS, k=1)
+        s_mat[triu_r, triu_c] = s_pos
+        s_mat[triu_c, triu_r] = s_pos
+
+        q_off = s_mat * pi[None, :]
+        q_diag = -q_off.sum(axis=1)
+        rate = max(-float(np.sum(pi * q_diag)), 1.0e-6)
+        sqrt_pi = np.sqrt(pi)
+        m_mat = (sqrt_pi[:, None] * s_mat * sqrt_pi[None, :]) / rate
+        np.fill_diagonal(m_mat, q_diag / rate)
+        m_mat = 0.5 * (m_mat + m_mat.T)
+
+        eigvals, eigvecs = np.linalg.eigh(m_mat)
+        eigvals = np.minimum(eigvals, 0.0)
+        out["ctmc_v"] = eigvecs.astype(np.float32)
+        out["ctmc_lambda"] = eigvals.astype(np.float32)
+        out["ctmc_pi"] = pi.astype(np.float32)
+
+    return out
+
+
 def _parse_pvvep02_fusion_mode(fusion_mode: str | int) -> int:
     if isinstance(fusion_mode, int) and not isinstance(fusion_mode, bool):
         if fusion_mode in (
             PVVEP02_FUSION_GLOBAL,
             PVVEP02_FUSION_PER_RESIDUE_CONVEX,
             PVVEP02_FUSION_C3D_GATED_ADDITIVE,
+            PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS,
         ):
             return fusion_mode
         raise ValueError(f"Unsupported PVVEP02 fusion_mode code {fusion_mode}")
@@ -2912,9 +3265,11 @@ def _parse_pvvep02_fusion_mode(fusion_mode: str | int) -> int:
         return PVVEP02_FUSION_PER_RESIDUE_CONVEX
     if mode_s == "c3d_gated_additive":
         return PVVEP02_FUSION_C3D_GATED_ADDITIVE
+    if mode_s == "c3d_gated_additive_cons":
+        return PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS
     raise ValueError(
         f"Unsupported PVVEP02 fusion_mode {fusion_mode!r} "
-        "(expected 'global', 'per_residue_convex', or 'c3d_gated_additive')"
+        "(expected 'global', 'per_residue_convex', 'c3d_gated_additive', or 'c3d_gated_additive_cons')"
     )
 
 
@@ -3083,7 +3438,7 @@ def _build_synthetic_pvvep02_evo_sample(ref_cfg: dict[str, Any]) -> Any:
     cfg = EvoTowerV2Config.from_dict(ref_cfg)
     l_len = max(40, int(cfg.k_neighbors) + 6)
     rng = np.random.default_rng(888)
-    node_feat = np.zeros((l_len, EVO_V2_NODE_IN_DIM), dtype=np.float32)
+    node_feat = np.zeros((l_len, int(cfg.node_in_dim)), dtype=np.float32)
 
     active = np.ones(l_len, dtype=np.bool_)
     active[5] = False  # Exercise masked / absent MSA column
@@ -3111,6 +3466,13 @@ def _build_synthetic_pvvep02_evo_sample(ref_cfg: dict[str, Any]) -> Any:
     node_feat[:, 116] = np.exp(-dist_c / 40.0)
     node_feat[:, 117] = pos / np.float32(l_len - 1)
     node_feat[:, 118] = np.float32(math.log1p(l_len) / 8.0)
+    if cfg.use_gemme_wtfree:
+        raw_epi = rng.normal(0.0, 2.5, size=(l_len, NUM_AA_CHANNELS)).astype(np.float32)
+        raw_epi -= raw_epi.mean(axis=-1, keepdims=True)
+        raw_ind = rng.normal(0.0, 1.8, size=(l_len, NUM_AA_CHANNELS)).astype(np.float32)
+        raw_ind -= raw_ind.mean(axis=-1, keepdims=True)
+        node_feat[:, 119:139] = raw_epi * active[:, None].astype(np.float32)
+        node_feat[:, 139:159] = raw_ind * active[:, None].astype(np.float32)
 
     # Synthetic symmetric APC-MI CSR
     row_offsets = [0]
@@ -3200,7 +3562,10 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
     )
 
     hdr = mmap_model.header
-    use_conf_rms = hdr.fusion_mode == PVVEP02_FUSION_C3D_GATED_ADDITIVE
+    use_conf_rms = hdr.fusion_mode in (
+        PVVEP02_FUSION_C3D_GATED_ADDITIVE,
+        PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS,
+    )
     report: dict[str, Any] = {"tolerance": parity_tol, "passed": True}
     overall_max = 0.0
 
@@ -3429,6 +3794,7 @@ def export_pvvep02_binary(
     neff_ramp_k: float = PVVEP02_DEFAULT_NEFF_RAMP_K,
     rms_eps: float = PVVEP02_DEFAULT_RMS_EPS,
     rms_min_scale: float = PVVEP02_DEFAULT_RMS_MIN_SCALE,
+    fusion_cons_lambda: float | None = None,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
     verify_evo_samples: list[Any] | None = None,
@@ -3437,7 +3803,7 @@ def export_pvvep02_binary(
     parity_tol: float = 1.0e-4,
     model_license: str = "CC-BY-NC-4.0",
 ) -> dict[str, Any]:
-    """Atomically exports independent `Struct3dTowerV2` and/or `EvoTowerV2` ensembles to `PVVEP02`."""
+    """Atomically exports independent `Struct3dTowerV2` and/or `EvoTowerV2/V3` ensembles to `PVVEP02`."""
     s3d_paths = list(struct3d_checkpoints) if struct3d_checkpoints else []
     evo_paths = list(evo_checkpoints) if evo_checkpoints else []
     if not s3d_paths and not evo_paths:
@@ -3448,6 +3814,19 @@ def export_pvvep02_binary(
         raise ValueError(f"PVVEP02 supports at most {PVVEP02_MAX_MEMBERS} Evo members, got {len(evo_paths)}")
 
     fusion_mode_code = _parse_pvvep02_fusion_mode(fusion_mode)
+    if fusion_mode_code == PVVEP02_FUSION_C3D_GATED_ADDITIVE_CONS:
+        resolved_cons_lambda = (
+            float(PVVEP02_DEFAULT_FUSION_CONS_LAMBDA)
+            if fusion_cons_lambda is None
+            else float(fusion_cons_lambda)
+        )
+    else:
+        if fusion_cons_lambda is not None and float(fusion_cons_lambda) != 0.0:
+            raise ValueError(
+                f"fusion_cons_lambda must be 0.0 (or omitted) when fusion_mode != 'c3d_gated_additive_cons', "
+                f"got {fusion_cons_lambda!r}"
+            )
+        resolved_cons_lambda = 0.0
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -3539,6 +3918,10 @@ def export_pvvep02_binary(
     evo_ln_eps = evo_pssm_eps = evo_pssm_max = evo_clade_max = 0.0
     evo_pssm_blosum_k = 0.0
     evo_js_shrink_k = 0.0
+    evo_ctmc_k = 0.0
+    evo_gemme_h = 0
+    evo_gemme_max = 0.0
+    evo_j_low_rank = 0
 
     if evo_paths:
         flags |= PVVEP02_FLAG_HAS_EVO
@@ -3556,11 +3939,17 @@ def export_pvvep02_binary(
             "pssm_skip_hidden": PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
             "use_pssm_blosum": False,
             "pssm_blosum_k": PVVEP02_DEFAULT_PSSM_BLOSUM_K,
+            "use_pssm_ctmc": False,
+            "ctmc_k": PVVEP02_DEFAULT_EVO_CTMC_K,
             "use_js_shrink": False,
             "js_shrink_k": PVVEP02_DEFAULT_JS_SHRINK_K,
             "use_clade_skip": False,
             "clade_skip_max_scale": PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
             "clade_skip_hidden": PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
+            "use_gemme_wtfree": False,
+            "gemme_skip_hidden": PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+            "gemme_skip_max_scale": PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
+            "j_low_rank": 0,
         }
         for idx, c in enumerate(evo_cfgs[1:], start=1):
             for key in (
@@ -3579,11 +3968,17 @@ def export_pvvep02_binary(
                 "pssm_skip_hidden",
                 "use_pssm_blosum",
                 "pssm_blosum_k",
+                "use_pssm_ctmc",
+                "ctmc_k",
                 "use_js_shrink",
                 "js_shrink_k",
                 "use_clade_skip",
                 "clade_skip_max_scale",
                 "clade_skip_hidden",
+                "use_gemme_wtfree",
+                "gemme_skip_hidden",
+                "gemme_skip_max_scale",
+                "j_low_rank",
             ):
                 dflt = evo_defaults.get(key)
                 if c.get(key, dflt) != evo_ref_cfg.get(key, dflt):
@@ -3593,10 +3988,17 @@ def export_pvvep02_binary(
                     )
         evo_use_pssm = bool(evo_ref_cfg.get("use_pssm_skip", False))
         evo_use_pssm_blosum = bool(evo_ref_cfg.get("use_pssm_blosum", False))
+        evo_use_ctmc = bool(evo_ref_cfg.get("use_pssm_ctmc", False))
         evo_use_js_shrink = bool(evo_ref_cfg.get("use_js_shrink", False))
         evo_use_clade = bool(evo_ref_cfg.get("use_clade_skip", False))
+        evo_use_gemme = bool(evo_ref_cfg.get("use_gemme_wtfree", False))
+        evo_j_low_rank = int(evo_ref_cfg.get("j_low_rank", 0))
         if evo_use_pssm_blosum and not evo_use_pssm:
             raise ValueError("PVVEP02 Evo checkpoint has use_pssm_blosum=True without use_pssm_skip=True")
+        if evo_use_ctmc and not evo_use_pssm:
+            raise ValueError("PVVEP02 Evo checkpoint has use_pssm_ctmc=True without use_pssm_skip=True")
+        if evo_use_ctmc and evo_use_pssm_blosum:
+            raise ValueError("PVVEP02 Evo checkpoint has both use_pssm_ctmc=True and use_pssm_blosum=True")
         if evo_use_pssm:
             flags |= PVVEP02_FLAG_EVO_USE_PSSM_SKIP
         if evo_use_clade:
@@ -3607,6 +4009,15 @@ def export_pvvep02_binary(
         if evo_use_js_shrink:
             flags |= PVVEP02_FLAG_EVO_USE_JS_SHRINK
             evo_js_shrink_k = float(evo_ref_cfg.get("js_shrink_k", PVVEP02_DEFAULT_JS_SHRINK_K))
+        if evo_use_gemme:
+            flags |= PVVEP02_FLAG_EVO_USE_GEMME_WTFREE
+            evo_gemme_h = int(evo_ref_cfg.get("gemme_skip_hidden", PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN))
+            evo_gemme_max = float(evo_ref_cfg.get("gemme_skip_max_scale", PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE))
+        if evo_use_ctmc:
+            flags |= PVVEP02_FLAG_EVO_USE_CTMC_PRIOR
+            evo_ctmc_k = float(evo_ref_cfg.get("ctmc_k", PVVEP02_DEFAULT_EVO_CTMC_K))
+        if evo_j_low_rank > 0:
+            flags |= PVVEP02_FLAG_EVO_USE_LOW_RANK_J
 
         evo_hidden = int(evo_ref_cfg["hidden_dim"])
         evo_msg = int(evo_ref_cfg["msg_dim"])
@@ -3616,7 +4027,7 @@ def export_pvvep02_binary(
         evo_layers = int(evo_ref_cfg["num_layers"])
         evo_k = int(evo_ref_cfg["k_neighbors"])
         evo_rel = int(evo_ref_cfg["max_rel_pos"])
-        evo_node_in = PVVEP02_EVO_NODE_IN_DIM
+        evo_node_in = PVVEP02_EVO_NODE_IN_DIM_V3 if evo_use_gemme else PVVEP02_EVO_NODE_IN_DIM
         evo_edge_in = compute_pvvep02_evo_edge_in_dim(evo_rel)
         evo_pssm_h = int(evo_ref_cfg.get("pssm_skip_hidden", PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN))
         evo_clade_h = int(evo_ref_cfg.get("clade_skip_hidden", PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN))
@@ -3637,13 +4048,20 @@ def export_pvvep02_binary(
             use_pssm_skip=evo_use_pssm,
             pssm_skip_hidden=evo_pssm_h,
             use_pssm_blosum=evo_use_pssm_blosum,
+            use_ctmc_prior=evo_use_ctmc,
             use_clade_skip=evo_use_clade,
             clade_skip_hidden=evo_clade_h,
+            use_gemme_wtfree=evo_use_gemme,
+            gemme_skip_hidden=evo_gemme_h,
+            j_low_rank=evo_j_low_rank,
         )
         evo_member_stride = _specs_stride_bytes(evo_specs)
         evo_payload_offset = PVVEP02_HEADER_BYTES + len(payload)
         for m_idx, sd in enumerate(evo_sds):
-            _pack_member_into_payload(payload, sd, evo_specs, evo_member_stride, f"PVVEP02 Evo member {m_idx}")
+            export_sd = _prepare_evo_export_state_dict(
+                sd, use_ctmc_prior=evo_use_ctmc, j_low_rank=evo_j_low_rank
+            )
+            _pack_member_into_payload(payload, export_sd, evo_specs, evo_member_stride, f"PVVEP02 Evo member {m_idx}")
 
     payload_bytes = bytes(payload)
     payload_crc = crc32c(payload_bytes)
@@ -3707,6 +4125,11 @@ def export_pvvep02_binary(
         rms_min_scale=float(rms_min_scale),
         evo_pssm_blosum_k=float(evo_pssm_blosum_k),
         evo_js_shrink_k=float(evo_js_shrink_k),
+        evo_ctmc_k=float(evo_ctmc_k),
+        evo_gemme_skip_hidden=int(evo_gemme_h),
+        evo_gemme_skip_max_scale=float(evo_gemme_max),
+        evo_j_low_rank=int(evo_j_low_rank),
+        fusion_cons_lambda=float(resolved_cons_lambda),
     )
     packed_hdr = header.pack()
 
@@ -3785,9 +4208,15 @@ def _cli() -> None:
     parser.add_argument("--out", required=True, help="Output .pvvep binary path")
     parser.add_argument(
         "--fusion-mode",
-        choices=("per_residue_convex", "global", "c3d_gated_additive"),
+        choices=("per_residue_convex", "global", "c3d_gated_additive", "c3d_gated_additive_cons"),
         default="per_residue_convex",
         help="PVVEP02 late-fusion mode (default: per_residue_convex)",
+    )
+    parser.add_argument(
+        "--fusion-cons-lambda",
+        type=float,
+        default=None,
+        help=f"PVVEP02 conservation-gating lambda in [0, 1] for fusion_mode=c3d_gated_additive_cons (default: {PVVEP02_DEFAULT_FUSION_CONS_LAMBDA} when mode 3, else 0.0)",
     )
     parser.add_argument(
         "--fusion-weight",
@@ -3928,6 +4357,7 @@ def _cli() -> None:
             neff_ramp_k=args.neff_ramp_k,
             rms_eps=args.rms_eps,
             rms_min_scale=args.rms_min_scale,
+            fusion_cons_lambda=args.fusion_cons_lambda,
             use_raw_weights=args.use_raw_weights,
             verify_struct3d_samples=s3d_samples or None,
             verify_evo_samples=evo_samples or None,

@@ -11,22 +11,25 @@ use super::types::{
     NUM_AA_CHANNELS, NUM_PHYLO_SHELLS, PVVEP_DEFAULT_LN_EPS, PVVEP_HEADER_BYTES, PVVEP_MAGIC,
     PVVEP_MAX_K_NEIGHBORS, PVVEP_MAX_LAYERS, PVVEP_MAX_MAX_REL_POS, PVVEP_MAX_NUM_RBF,
     PVVEP02_ALIGN, PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN, PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
-    PVVEP02_DEFAULT_FUSION_WEIGHT, PVVEP02_DEFAULT_JS_SHRINK_K, PVVEP02_DEFAULT_NEFF_RAMP_K,
+    PVVEP02_DEFAULT_EVO_CTMC_K, PVVEP02_DEFAULT_FUSION_WEIGHT, PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+    PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE, PVVEP02_DEFAULT_JS_SHRINK_K, PVVEP02_DEFAULT_NEFF_RAMP_K,
     PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM, PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVEP02_DEFAULT_PSSM_SKIP_EPS, PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN,
     PVVEP02_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP02_DEFAULT_RMS_EPS, PVVEP02_DEFAULT_RMS_MIN_SCALE,
-    PVVEP02_ENSEMBLE_MEAN_POTTS, PVVEP02_EVO_NODE_IN_DIM, PVVEP02_EVO_SKIP_GATE_IN_DIM,
-    PVVEP02_FLAG_EVO_USE_CLADE_SKIP, PVVEP02_FLAG_EVO_USE_JS_SHRINK,
-    PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM, PVVEP02_FLAG_EVO_USE_PSSM_SKIP, PVVEP02_FLAG_HAS_EVO,
-    PVVEP02_FLAG_HAS_STRUCT3D, PVVEP02_HEADER_BYTES, PVVEP02_HEADER_RESERVED_BYTES,
-    PVVEP02_KNOWN_FLAGS_MASK, PVVEP02_MAGIC, PVVEP02_MAX_MEMBERS, PVVEP02_MAX_PARTNER_K_NEIGHBORS,
-    PVVEP02_MAX_PARTNER_RESIDUES, PVVEP02_MAX_SKIP_HIDDEN, PVVEP02_NUM_INDEL_HMM_CHANNELS,
-    PVVEP02_STRUCT3D_NODE_IN_DIM, PVVEP02_VERSION, PVVEP02_WEIGHT_DTYPE_FP32_BLIS,
-    Pvvep02FusionMode, PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF,
-    VEP_RBF_D_MAX, VEP_RBF_D_MIN, compute_pvvep02_evo_edge_in_dim,
-    compute_pvvep02_struct3d_edge_in_dim,
+    PVVEP02_ENSEMBLE_MEAN_POTTS, PVVEP02_EVO_NODE_IN_DIM, PVVEP02_EVO_NODE_IN_DIM_V3,
+    PVVEP02_EVO_SKIP_GATE_IN_DIM, PVVEP02_FLAG_EVO_USE_CLADE_SKIP, PVVEP02_FLAG_EVO_USE_CTMC_PRIOR,
+    PVVEP02_FLAG_EVO_USE_GEMME_WTFREE, PVVEP02_FLAG_EVO_USE_JS_SHRINK,
+    PVVEP02_FLAG_EVO_USE_LOW_RANK_J, PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM,
+    PVVEP02_FLAG_EVO_USE_PSSM_SKIP, PVVEP02_FLAG_HAS_EVO, PVVEP02_FLAG_HAS_STRUCT3D,
+    PVVEP02_HEADER_BYTES, PVVEP02_HEADER_RESERVED_BYTES, PVVEP02_KNOWN_FLAGS_MASK, PVVEP02_MAGIC,
+    PVVEP02_MAX_MEMBERS, PVVEP02_MAX_PARTNER_K_NEIGHBORS, PVVEP02_MAX_PARTNER_RESIDUES,
+    PVVEP02_MAX_SKIP_HIDDEN, PVVEP02_NUM_INDEL_HMM_CHANNELS, PVVEP02_STRUCT3D_NODE_IN_DIM,
+    PVVEP02_VERSION, PVVEP02_WEIGHT_DTYPE_FP32_BLIS, Pvvep02FusionMode, PvvepEnsembleMode,
+    PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
+    compute_pvvep02_evo_edge_in_dim, compute_pvvep02_struct3d_edge_in_dim,
 };
 use crate::sha256::Sha256Hasher;
+use core::num::NonZeroU8;
 
 /// Exact 512-byte naturally aligned `#[repr(C, align(64))]` wire header matching
 /// `pvault/scripts/vep_train/export_pvvep.py` (`_PVVEP02_HEADER_STRUCT`) byte-for-byte.
@@ -96,7 +99,13 @@ pub struct RawPvvep02Header {
     // EvoTowerV2.1 extension block [280..288) (2*f32 = 8 B)
     pub evo_pssm_blosum_k: f32,
     pub evo_js_shrink_k: f32,
-    // Zero reserved tail [288..512)
+    // EvoTowerV3.0 extension block [288..308) (f32, u32, f32, u32, f32 = 20 B)
+    pub evo_ctmc_k: f32,
+    pub evo_gemme_skip_hidden: u32,
+    pub evo_gemme_skip_max_scale: f32,
+    pub evo_j_low_rank: u32,
+    pub fusion_cons_lambda: f32,
+    // Zero reserved tail [308..512)
     pub reserved: [u8; PVVEP02_HEADER_RESERVED_BYTES],
 }
 
@@ -121,7 +130,12 @@ const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, fusion_mode) == 25
 const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, fusion_weight) == 264);
 const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_pssm_blosum_k) == 280);
 const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_js_shrink_k) == 284);
-const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, reserved) == 288);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_ctmc_k) == 288);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_gemme_skip_hidden) == 292);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_gemme_skip_max_scale) == 296);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, evo_j_low_rank) == 300);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, fusion_cons_lambda) == 304);
+const _: () = assert!(core::mem::offset_of!(RawPvvep02Header, reserved) == 308);
 
 /// Computes exact 508-byte `header_crc32c` over `header[0..68] || header[72..512]` matching
 /// `export_pvvep.py` (`crc32c(buf[72:512], init=crc32c(buf[0:68]))`).
@@ -173,7 +187,7 @@ pub struct Pvvep02PssmBlosumConfig {
     pub k_pssm: f32,
 }
 
-/// Validated `EvoTowerV2` architectural hyperparameters extracted from [`RawPvvep02Header`].
+/// Validated `EvoTowerV2/V3` architectural hyperparameters extracted from [`RawPvvep02Header`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Pvvep02EvoConfig {
     pub num_members: usize,
@@ -193,11 +207,19 @@ pub struct Pvvep02EvoConfig {
     pub pssm_skip_max_scale: f32,
     /// Optional `v2.1` depth-adaptive `20x20` BLOSUM62 `pssm_skip` transition config (`0x10`).
     pub pssm_blosum: Option<Pvvep02PssmBlosumConfig>,
+    /// Optional `v3.0` per-site reversible CTMC `exp(t_i Q)` prior constant `k_ctmc > 0` (`0x80`).
+    pub pssm_ctmc_k: Option<f32>,
     /// Optional `v2.1` active-tier `N_eff` James–Stein `J_ij` shrinkage constant `k_j > 0` (`0x20`).
     pub js_shrink_k: Option<f32>,
     pub use_clade_skip: bool,
     pub clade_skip_hidden: usize,
     pub clade_skip_max_scale: f32,
+    /// `v3.0` WT-free LOO GEMME input (`159`-dim) + gated `gemme_skip` residual branch (`0x40`).
+    pub use_gemme_wtfree: bool,
+    pub gemme_skip_hidden: usize,
+    pub gemme_skip_max_scale: f32,
+    /// Optional `v3.0` low-rank reciprocal bilinear coupling rank `r in 1..=20` (`0x100`).
+    pub j_low_rank: Option<NonZeroU8>,
     pub ln_eps: f32,
     pub payload_offset: usize,
     pub member_stride_bytes: usize,
@@ -212,6 +234,8 @@ pub struct Pvvep02FusionConfig {
     pub neff_ramp_k: f32,
     pub rms_eps: f32,
     pub rms_min_scale: f32,
+    /// Conservation gating coefficient in `[0.0, 1.0]` for `C3dGatedAdditiveCons` (`0.0` otherwise).
+    pub fusion_cons_lambda: f32,
 }
 
 /// Validated full `PVVEP02` dual-tower model configuration.
@@ -366,7 +390,55 @@ pub struct Pvvep02CladeSkipView<'a> {
     pub gate_fc2: PvvepLinearView<'a>,
 }
 
-/// Zero-copy read-only view of one `PVVEP02` `EvoTowerV2` ensemble member.
+/// Closed zero-copy view of `EvoTowerV2/V3` Potts coupling projection (`Dense` vs `LowRankBilinear`).
+#[derive(Copy, Clone, Debug)]
+pub enum Pvvep02CouplingHeadView<'a> {
+    /// Standard dense `400 x j_head_hidden` coupling projection (`head_j2`).
+    Dense { head_j2: PvvepLinearView<'a> },
+    /// `v3.0` low-rank reciprocal bilinear coupling (`U_dc [20, r]`, `head_c_sym`, optional zero-bias `head_c_anti`).
+    LowRankBilinear {
+        rank: NonZeroU8,
+        /// Row-major double-centered AA factor matrix `[20, r]` (`20 * r` `f32`).
+        u_dc: &'a [f32],
+        /// `[r*(r+1)/2, j_head_hidden]` symmetric upper-triangle bilinear projection (with bias).
+        head_c_sym: PvvepLinearView<'a>,
+        /// `[r*(r-1)/2, j_head_hidden]` skew-symmetric strict upper-triangle projection (zero bias; `None` iff `r == 1`).
+        head_c_anti: Option<PvvepLinearView<'a>>,
+    },
+}
+
+/// Closed zero-copy view of `EvoTowerV2/V3` `pssm_skip` substitution prior (`None`, `BlosumLogits`, or `ReversibleCtmc`).
+#[derive(Copy, Clone, Debug)]
+pub enum Pvvep02PssmPriorView<'a> {
+    None,
+    /// `v2.1` `[20, 20]` (`400` `f32`, 64B-aligned) BLOSUM62 transition logits (`0x10`).
+    BlosumLogits {
+        logits: &'a [f32],
+        k_pssm: f32,
+    },
+    /// `v3.0` pre-eigendecomposed reversible CTMC `M = D^{1/2} Q D^{-1/2} = V diag(lambda) V^T` (`0x80`).
+    ReversibleCtmc {
+        /// Row-major orthogonal eigenvectors `V [20, 20]` (`400` `f32`).
+        eigvecs_v: &'a [f32],
+        /// Non-positive eigenvalues `lambda [20]` (`20` `f32`).
+        eigvals_lambda: &'a [f32],
+        /// Stationary distribution `pi [20]` (`20` `f32`).
+        pi: &'a [f32],
+        /// Site-local time constant `k_ctmc > 0` (`t_i = k_ctmc / (N_eff_i + k_ctmc)`).
+        k_ctmc: f32,
+    },
+}
+
+/// Zero-copy view of `EvoTowerV3` optional non-negative depth- & `t_jet`-gated WT-free GEMME skip weights (`0x40`).
+#[derive(Copy, Clone, Debug)]
+pub struct Pvvep02GemmeSkipView<'a> {
+    /// `[gemme_skip_hidden, 6]` gate MLP input layer.
+    pub gate_fc1: PvvepLinearView<'a>,
+    /// `[2, gemme_skip_hidden]` gate MLP output layer (`[g_epi, g_ind]`).
+    pub gate_fc2: PvvepLinearView<'a>,
+}
+
+/// Zero-copy read-only view of one `PVVEP02` `EvoTowerV2/V3` ensemble member.
 #[derive(Clone, Debug)]
 pub struct Pvvep02EvoMemberView<'a> {
     pub node_proj: PvvepLinearView<'a>,
@@ -378,13 +450,13 @@ pub struct Pvvep02EvoMemberView<'a> {
     pub out_edge_ln: PvvepLayerNormView<'a>,
     pub head_h: PvvepLinearView<'a>,
     pub head_j1: PvvepLinearView<'a>,
-    pub head_j2: PvvepLinearView<'a>,
+    pub coupling_head: Pvvep02CouplingHeadView<'a>,
     pub head_indel_hmm: PvvepLinearView<'a>,
     pub head_ins_aa: PvvepLinearView<'a>,
     pub pssm_skip: Option<Pvvep02PssmSkipView<'a>>,
-    /// Optional `v2.1` `[20, 20]` (`400` `f32`, 64B-aligned `1,600 B`) BLOSUM62 transition logits (`0x10`).
-    pub pssm_blosum_logits: Option<&'a [f32]>,
+    pub pssm_prior: Pvvep02PssmPriorView<'a>,
     pub clade_skip: Option<Pvvep02CladeSkipView<'a>>,
+    pub gemme_skip: Option<Pvvep02GemmeSkipView<'a>>,
 }
 
 /// Zero-copy view over a validated 64-byte-aligned `PVVEP02` independent dual-tower weight image.
@@ -583,7 +655,7 @@ fn add_ln_bytes(acc: u64, width: u64) -> Result<u64, PvvepError> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Matches shared backbone tensor layout across Struct3dTowerV2 and EvoTowerV2"
+    reason = "Matches shared backbone tensor layout across Struct3dTowerV2 and EvoTowerV2/V3"
 )]
 fn compute_v2_backbone_and_heads_stride_u64(
     hidden_dim: u32,
@@ -594,6 +666,7 @@ fn compute_v2_backbone_and_heads_stride_u64(
     num_layers: u32,
     node_in_dim: u32,
     edge_in_dim: u32,
+    j_low_rank: u32,
 ) -> Result<u64, PvvepError> {
     let d = u64::from(hidden_dim);
     let m = u64::from(msg_dim);
@@ -640,7 +713,18 @@ fn compute_v2_backbone_and_heads_stride_u64(
     total = add_ln_bytes(total, d)?;
     total = add_linear_bytes(total, aa, d, true)?;
     total = add_linear_bytes(total, jh, d, true)?;
-    total = add_linear_bytes(total, aa * aa, jh, true)?;
+    if j_low_rank > 0 {
+        let r = u64::from(j_low_rank);
+        let sym_dim = r * (r + 1) / 2;
+        let anti_dim = r * (r - 1) / 2;
+        total = add_tensor_bytes(total, aa * r)?;
+        total = add_linear_bytes(total, sym_dim, jh, true)?;
+        if anti_dim > 0 {
+            total = add_linear_bytes(total, anti_dim, jh, false)?;
+        }
+    } else {
+        total = add_linear_bytes(total, aa * aa, jh, true)?;
+    }
     total = add_linear_bytes(total, ind_hmm, d, true)?;
     total = add_linear_bytes(total, aa, d, true)?;
     Ok(total)
@@ -671,14 +755,16 @@ pub fn compute_pvvep02_struct3d_member_stride_u64(
         num_layers,
         node_in_dim,
         edge_in_dim,
+        0,
     )
 }
 
-/// Computes exact 64B-aligned byte stride for one inference-only `PVVEP02` `EvoTowerV2`
+/// Computes exact 64B-aligned byte stride for one inference-only `PVVEP02` `EvoTowerV2/V3`
 /// member (matches `export_pvvep.py::compute_pvvep02_evo_member_stride_bytes` byte-for-byte).
 #[expect(
     clippy::too_many_arguments,
-    reason = "Explicit raw u32 wire hyperparameters before Pvvep02EvoConfig construction"
+    clippy::fn_params_excessive_bools,
+    reason = "Explicit raw wire hyperparameters matching export_pvvep.py::compute_pvvep02_evo_member_stride_bytes"
 )]
 pub fn compute_pvvep02_evo_member_stride_u64(
     hidden_dim: u32,
@@ -692,12 +778,31 @@ pub fn compute_pvvep02_evo_member_stride_u64(
     use_pssm_skip: bool,
     pssm_skip_hidden: u32,
     use_pssm_blosum: bool,
+    use_ctmc_prior: bool,
     use_clade_skip: bool,
     clade_skip_hidden: u32,
+    use_gemme_wtfree: bool,
+    gemme_skip_hidden: u32,
+    j_low_rank: u32,
 ) -> Result<u64, PvvepError> {
     if use_pssm_blosum && !use_pssm_skip {
         return Err(PvvepError::InvalidDimensions(
             "use_pssm_blosum requires use_pssm_skip",
+        ));
+    }
+    if use_ctmc_prior && !use_pssm_skip {
+        return Err(PvvepError::InvalidDimensions(
+            "use_ctmc_prior requires use_pssm_skip",
+        ));
+    }
+    if use_pssm_blosum && use_ctmc_prior {
+        return Err(PvvepError::InvalidDimensions(
+            "use_pssm_blosum and use_ctmc_prior are mutually exclusive",
+        ));
+    }
+    if usize::try_from(j_low_rank).is_err_and(|_| true) || (j_low_rank as usize) > NUM_AA_CHANNELS {
+        return Err(PvvepError::InvalidDimensions(
+            "j_low_rank must be in 0..=20",
         ));
     }
     let mut total = compute_v2_backbone_and_heads_stride_u64(
@@ -709,21 +814,32 @@ pub fn compute_pvvep02_evo_member_stride_u64(
         num_layers,
         node_in_dim,
         edge_in_dim,
+        j_low_rank,
     )?;
     let gate_in = PVVEP02_EVO_SKIP_GATE_IN_DIM as u64;
+    let aa = NUM_AA_CHANNELS as u64;
     if use_pssm_skip {
         let ph = u64::from(pssm_skip_hidden);
         total = add_tensor_bytes(total, NUM_PHYLO_SHELLS as u64)?;
         total = add_linear_bytes(total, ph, gate_in, true)?;
         total = add_linear_bytes(total, 1, ph, true)?;
         if use_pssm_blosum {
-            total = add_tensor_bytes(total, (NUM_AA_CHANNELS * NUM_AA_CHANNELS) as u64)?;
+            total = add_tensor_bytes(total, aa * aa)?;
+        } else if use_ctmc_prior {
+            total = add_tensor_bytes(total, aa * aa)?;
+            total = add_tensor_bytes(total, aa)?;
+            total = add_tensor_bytes(total, aa)?;
         }
     }
     if use_clade_skip {
         let ch = u64::from(clade_skip_hidden);
         total = add_linear_bytes(total, ch, gate_in, true)?;
         total = add_linear_bytes(total, 2, ch, true)?;
+    }
+    if use_gemme_wtfree {
+        let gh = u64::from(gemme_skip_hidden);
+        total = add_linear_bytes(total, gh, gate_in, true)?;
+        total = add_linear_bytes(total, 2, gh, true)?;
     }
     Ok(total)
 }
@@ -984,12 +1100,18 @@ fn validate_evo_skip_fields(
     Ok((pssm_skip_hidden, clade_skip_hidden))
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Explicitly mirrors independent EvoTowerV2/V3 feature flags during header layout validation"
+)]
 fn validate_evo_payload_layout(
     hdr: &RawPvvep02Header,
     expected_evo_offset_u64: u64,
     use_pssm_skip: bool,
     use_pssm_blosum: bool,
+    use_ctmc_prior: bool,
     use_clade_skip: bool,
+    use_gemme_wtfree: bool,
 ) -> Result<(usize, usize), PvvepError> {
     let expected_stride = compute_pvvep02_evo_member_stride_u64(
         hdr.evo_hidden_dim,
@@ -1003,8 +1125,12 @@ fn validate_evo_payload_layout(
         use_pssm_skip,
         hdr.evo_pssm_skip_hidden,
         use_pssm_blosum,
+        use_ctmc_prior,
         use_clade_skip,
         hdr.evo_clade_skip_hidden,
+        use_gemme_wtfree,
+        hdr.evo_gemme_skip_hidden,
+        hdr.evo_j_low_rank,
     )?;
     if hdr.evo_member_stride_bytes != expected_stride
         || !hdr
@@ -1022,6 +1148,45 @@ fn validate_evo_payload_layout(
     let member_stride_bytes = usize::try_from(expected_stride)
         .map_err(|_| PvvepError::InvalidDimensions("evo_member_stride_bytes exceeds usize"))?;
     Ok((payload_offset, member_stride_bytes))
+}
+
+fn validate_evo_v3_dims(
+    hdr: &RawPvvep02Header,
+    use_gemme_wtfree: bool,
+    use_low_rank_j: bool,
+) -> Result<(usize, usize, Option<NonZeroU8>), PvvepError> {
+    let (expected_node_in, node_in_err) = if use_gemme_wtfree {
+        (PVVEP02_EVO_NODE_IN_DIM_V3, "evo_node_in_dim != 159")
+    } else {
+        (PVVEP02_EVO_NODE_IN_DIM, "evo_node_in_dim != 119")
+    };
+    let node_in_dim = check_u32_range(
+        hdr.evo_node_in_dim,
+        expected_node_in,
+        expected_node_in,
+        node_in_err,
+    )?;
+    let gemme_skip_hidden = if use_gemme_wtfree {
+        check_u32_range(
+            hdr.evo_gemme_skip_hidden,
+            1,
+            PVVEP02_MAX_SKIP_HIDDEN,
+            "evo_gemme_skip_hidden",
+        )?
+    } else {
+        0
+    };
+    let j_low_rank = if use_low_rank_j {
+        let r = check_u32_range(hdr.evo_j_low_rank, 1, NUM_AA_CHANNELS, "evo_j_low_rank")?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "evo_j_low_rank validated in 1..=20 immediately above"
+        )]
+        NonZeroU8::new(r as u8)
+    } else {
+        None
+    };
+    Ok((node_in_dim, gemme_skip_hidden, j_low_rank))
 }
 
 fn validate_evo_header_block(
@@ -1055,12 +1220,17 @@ fn validate_evo_header_block(
         PVVEP_MAX_MAX_REL_POS,
         "evo_max_rel_pos",
     )?;
-    let node_in_dim = check_u32_range(
-        hdr.evo_node_in_dim,
-        PVVEP02_EVO_NODE_IN_DIM,
-        PVVEP02_EVO_NODE_IN_DIM,
-        "evo_node_in_dim != 119",
-    )?;
+
+    let use_pssm_skip = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_SKIP) != 0;
+    let use_pssm_blosum = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM) != 0;
+    let use_ctmc_prior = (hdr.flags & PVVEP02_FLAG_EVO_USE_CTMC_PRIOR) != 0;
+    let use_js_shrink = (hdr.flags & PVVEP02_FLAG_EVO_USE_JS_SHRINK) != 0;
+    let use_clade_skip = (hdr.flags & PVVEP02_FLAG_EVO_USE_CLADE_SKIP) != 0;
+    let use_gemme_wtfree = (hdr.flags & PVVEP02_FLAG_EVO_USE_GEMME_WTFREE) != 0;
+    let use_low_rank_j = (hdr.flags & PVVEP02_FLAG_EVO_USE_LOW_RANK_J) != 0;
+
+    let (node_in_dim, gemme_skip_hidden, j_low_rank) =
+        validate_evo_v3_dims(hdr, use_gemme_wtfree, use_low_rank_j)?;
     let exp_edge = compute_pvvep02_evo_edge_in_dim(max_rel_pos);
     let edge_in_dim = check_u32_range(
         hdr.evo_edge_in_dim,
@@ -1074,23 +1244,16 @@ fn validate_evo_header_block(
         ));
     }
 
-    let use_pssm_skip = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_SKIP) != 0;
-    let use_pssm_blosum = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM) != 0;
-    let use_js_shrink = (hdr.flags & PVVEP02_FLAG_EVO_USE_JS_SHRINK) != 0;
-    let use_clade_skip = (hdr.flags & PVVEP02_FLAG_EVO_USE_CLADE_SKIP) != 0;
     let (pssm_skip_hidden, clade_skip_hidden) =
         validate_evo_skip_fields(hdr, use_pssm_skip, use_clade_skip)?;
-
-    let pssm_blosum = use_pssm_blosum.then_some(Pvvep02PssmBlosumConfig {
-        k_pssm: hdr.evo_pssm_blosum_k,
-    });
-    let js_shrink_k = use_js_shrink.then_some(hdr.evo_js_shrink_k);
     let (payload_offset, member_stride_bytes) = validate_evo_payload_layout(
         hdr,
         expected_evo_offset_u64,
         use_pssm_skip,
         use_pssm_blosum,
+        use_ctmc_prior,
         use_clade_skip,
+        use_gemme_wtfree,
     )?;
 
     Ok(Pvvep02EvoConfig {
@@ -1109,11 +1272,18 @@ fn validate_evo_header_block(
         pssm_skip_hidden,
         pssm_skip_eps: hdr.evo_pssm_skip_eps,
         pssm_skip_max_scale: hdr.evo_pssm_skip_max_scale,
-        pssm_blosum,
-        js_shrink_k,
+        pssm_blosum: use_pssm_blosum.then_some(Pvvep02PssmBlosumConfig {
+            k_pssm: hdr.evo_pssm_blosum_k,
+        }),
+        pssm_ctmc_k: use_ctmc_prior.then_some(hdr.evo_ctmc_k),
+        js_shrink_k: use_js_shrink.then_some(hdr.evo_js_shrink_k),
         use_clade_skip,
         clade_skip_hidden,
         clade_skip_max_scale: hdr.evo_clade_skip_max_scale,
+        use_gemme_wtfree,
+        gemme_skip_hidden,
+        gemme_skip_max_scale: hdr.evo_gemme_skip_max_scale,
+        j_low_rank,
         ln_eps: hdr.evo_ln_eps,
         payload_offset,
         member_stride_bytes,
@@ -1143,6 +1313,19 @@ fn validate_v2_header_meta(hdr: &RawPvvep02Header) -> Result<Pvvep02FusionConfig
     }
     let fusion_mode = Pvvep02FusionMode::from_u32(hdr.fusion_mode)
         .ok_or(PvvepError::UnsupportedFusionMode(hdr.fusion_mode))?;
+    if fusion_mode == Pvvep02FusionMode::C3dGatedAdditiveCons {
+        if !hdr.fusion_cons_lambda.is_finite()
+            || !(0.0_f32..=1.0_f32).contains(&hdr.fusion_cons_lambda)
+        {
+            return Err(PvvepError::InvalidDimensions(
+                "fusion_cons_lambda must be finite in [0.0, 1.0] when fusion_mode == 3",
+            ));
+        }
+    } else if hdr.fusion_cons_lambda.to_bits() != 0u32 {
+        return Err(PvvepError::InvalidDimensions(
+            "fusion_cons_lambda bits must be 0u32 when fusion_mode != 3",
+        ));
+    }
     let ensemble_mode = PvvepEnsembleMode::from_u32(hdr.ensemble_combine_mode).ok_or(
         PvvepError::UnsupportedEnsembleMode(hdr.ensemble_combine_mode),
     )?;
@@ -1172,49 +1355,100 @@ fn validate_v2_header_meta(hdr: &RawPvvep02Header) -> Result<Pvvep02FusionConfig
         neff_ramp_k: hdr.neff_ramp_k,
         rms_eps: hdr.rms_eps,
         rms_min_scale: hdr.rms_min_scale,
+        fusion_cons_lambda: hdr.fusion_cons_lambda,
     })
 }
 
-fn validate_evo_v21_extension_flags(
-    hdr: &RawPvvep02Header,
-    n_evo: usize,
-) -> Result<(), PvvepError> {
-    if n_evo == 0
-        && (hdr.flags
-            & (PVVEP02_FLAG_EVO_USE_PSSM_SKIP
-                | PVVEP02_FLAG_EVO_USE_CLADE_SKIP
-                | PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM
-                | PVVEP02_FLAG_EVO_USE_JS_SHRINK))
-            != 0
+fn validate_evo_extension_flags(hdr: &RawPvvep02Header, n_evo: usize) -> Result<(), PvvepError> {
+    const ALL_EVO_FEATURE_FLAGS: u32 = PVVEP02_FLAG_EVO_USE_PSSM_SKIP
+        | PVVEP02_FLAG_EVO_USE_CLADE_SKIP
+        | PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM
+        | PVVEP02_FLAG_EVO_USE_JS_SHRINK
+        | PVVEP02_FLAG_EVO_USE_GEMME_WTFREE
+        | PVVEP02_FLAG_EVO_USE_CTMC_PRIOR
+        | PVVEP02_FLAG_EVO_USE_LOW_RANK_J;
+    if n_evo == 0 && (hdr.flags & ALL_EVO_FEATURE_FLAGS) != 0 {
+        return Err(PvvepError::UnsupportedFlags(hdr.flags));
+    }
+    let use_pssm_skip = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_SKIP) != 0;
+    let use_pssm_blosum = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM) != 0;
+    let use_js_shrink = (hdr.flags & PVVEP02_FLAG_EVO_USE_JS_SHRINK) != 0;
+    let use_gemme_wtfree = (hdr.flags & PVVEP02_FLAG_EVO_USE_GEMME_WTFREE) != 0;
+    let use_ctmc_prior = (hdr.flags & PVVEP02_FLAG_EVO_USE_CTMC_PRIOR) != 0;
+    let use_low_rank_j = (hdr.flags & PVVEP02_FLAG_EVO_USE_LOW_RANK_J) != 0;
+
+    if ((use_pssm_blosum || use_ctmc_prior) && !use_pssm_skip)
+        || (use_ctmc_prior && use_pssm_blosum)
     {
         return Err(PvvepError::UnsupportedFlags(hdr.flags));
     }
-    let use_pssm_skip_flag = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_SKIP) != 0;
-    let use_pssm_blosum_flag = (hdr.flags & PVVEP02_FLAG_EVO_USE_PSSM_BLOSUM) != 0;
-    let use_js_shrink_flag = (hdr.flags & PVVEP02_FLAG_EVO_USE_JS_SHRINK) != 0;
-    if use_pssm_blosum_flag && !use_pssm_skip_flag {
-        return Err(PvvepError::UnsupportedFlags(hdr.flags));
-    }
-    if use_pssm_blosum_flag {
+
+    if use_pssm_blosum {
         if !hdr.evo_pssm_blosum_k.is_finite() || hdr.evo_pssm_blosum_k <= 0.0_f32 {
             return Err(PvvepError::InvalidDimensions(
                 "evo_pssm_blosum_k must be finite > 0 when EVO_USE_PSSM_BLOSUM is set",
             ));
         }
-    } else if hdr.evo_pssm_blosum_k != 0.0_f32 {
+    } else if hdr.evo_pssm_blosum_k.to_bits() != 0u32 {
         return Err(PvvepError::InvalidDimensions(
             "evo_pssm_blosum_k must be 0.0 when EVO_USE_PSSM_BLOSUM is unset",
         ));
     }
-    if use_js_shrink_flag {
+
+    if use_js_shrink {
         if !hdr.evo_js_shrink_k.is_finite() || hdr.evo_js_shrink_k <= 0.0_f32 {
             return Err(PvvepError::InvalidDimensions(
                 "evo_js_shrink_k must be finite > 0 when EVO_USE_JS_SHRINK is set",
             ));
         }
-    } else if hdr.evo_js_shrink_k != 0.0_f32 {
+    } else if hdr.evo_js_shrink_k.to_bits() != 0u32 {
         return Err(PvvepError::InvalidDimensions(
             "evo_js_shrink_k must be 0.0 when EVO_USE_JS_SHRINK is unset",
+        ));
+    }
+
+    if use_ctmc_prior {
+        if !hdr.evo_ctmc_k.is_finite() || hdr.evo_ctmc_k <= 0.0_f32 {
+            return Err(PvvepError::InvalidDimensions(
+                "evo_ctmc_k must be finite > 0 when EVO_USE_CTMC_PRIOR is set",
+            ));
+        }
+    } else if hdr.evo_ctmc_k.to_bits() != 0u32 {
+        return Err(PvvepError::InvalidDimensions(
+            "evo_ctmc_k bits must be 0u32 when EVO_USE_CTMC_PRIOR is unset",
+        ));
+    }
+
+    if use_gemme_wtfree {
+        let _ = check_u32_range(
+            hdr.evo_gemme_skip_hidden,
+            1,
+            PVVEP02_MAX_SKIP_HIDDEN,
+            "evo_gemme_skip_hidden",
+        )?;
+        if !hdr.evo_gemme_skip_max_scale.is_finite() || hdr.evo_gemme_skip_max_scale <= 0.0_f32 {
+            return Err(PvvepError::InvalidDimensions(
+                "evo_gemme_skip_max_scale must be finite > 0 when EVO_USE_GEMME_WTFREE is set",
+            ));
+        }
+    } else {
+        if hdr.evo_gemme_skip_hidden != 0 {
+            return Err(PvvepError::InvalidDimensions(
+                "evo_gemme_skip_hidden must be 0 when EVO_USE_GEMME_WTFREE is unset",
+            ));
+        }
+        if hdr.evo_gemme_skip_max_scale.to_bits() != 0u32 {
+            return Err(PvvepError::InvalidDimensions(
+                "evo_gemme_skip_max_scale bits must be 0u32 when EVO_USE_GEMME_WTFREE is unset",
+            ));
+        }
+    }
+
+    if use_low_rank_j {
+        let _ = check_u32_range(hdr.evo_j_low_rank, 1, NUM_AA_CHANNELS, "evo_j_low_rank")?;
+    } else if hdr.evo_j_low_rank != 0 {
+        return Err(PvvepError::InvalidDimensions(
+            "evo_j_low_rank must be 0 when EVO_USE_LOW_RANK_J is unset",
         ));
     }
     Ok(())
@@ -1240,7 +1474,7 @@ fn validate_v2_header_fields(hdr: &RawPvvep02Header) -> Result<Pvvep02Config, Pv
     if has_s3d_flag != (n_3d > 0) || has_evo_flag != (n_evo > 0) {
         return Err(PvvepError::UnsupportedFlags(hdr.flags));
     }
-    validate_evo_v21_extension_flags(hdr, n_evo)?;
+    validate_evo_extension_flags(hdr, n_evo)?;
 
     let s3d_cfg = if n_3d > 0 {
         Some(validate_s3d_header_block(hdr)?)
@@ -1346,6 +1580,102 @@ fn parse_s3d_member(
     })
 }
 
+fn parse_evo_coupling_head<'a>(
+    cur: &mut MemberTensorCursor<'a>,
+    cfg: Pvvep02EvoConfig,
+) -> Result<Pvvep02CouplingHeadView<'a>, PvvepError> {
+    let jh = cfg.j_head_hidden;
+    if let Some(rank) = cfg.j_low_rank {
+        let r = usize::from(rank.get());
+        let sym_dim = r * (r + 1) / 2;
+        let anti_dim = r * (r - 1) / 2;
+        let u_dc = cur.next_f32(NUM_AA_CHANNELS * r)?;
+        let head_c_sym = cur.next_linear(sym_dim, jh, true)?;
+        let head_c_anti = if anti_dim > 0 {
+            Some(cur.next_linear(anti_dim, jh, false)?)
+        } else {
+            None
+        };
+        Ok(Pvvep02CouplingHeadView::LowRankBilinear {
+            rank,
+            u_dc,
+            head_c_sym,
+            head_c_anti,
+        })
+    } else {
+        Ok(Pvvep02CouplingHeadView::Dense {
+            head_j2: cur.next_linear(NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, true)?,
+        })
+    }
+}
+
+type EvoSkipsTuple<'a> = (
+    Option<Pvvep02PssmSkipView<'a>>,
+    Pvvep02PssmPriorView<'a>,
+    Option<Pvvep02CladeSkipView<'a>>,
+    Option<Pvvep02GemmeSkipView<'a>>,
+);
+
+fn parse_evo_skips<'a>(
+    cur: &mut MemberTensorCursor<'a>,
+    cfg: Pvvep02EvoConfig,
+) -> Result<EvoSkipsTuple<'a>, PvvepError> {
+    let (pssm_skip, pssm_prior) = if cfg.use_pssm_skip {
+        let shell_logits = cur.next_f32(NUM_PHYLO_SHELLS)?;
+        let gate_fc1 = cur.next_linear(cfg.pssm_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, true)?;
+        let gate_fc2 = cur.next_linear(1, cfg.pssm_skip_hidden, true)?;
+        let prior = if let Some(b_cfg) = cfg.pssm_blosum {
+            let logits = cur.next_f32(NUM_AA_CHANNELS * NUM_AA_CHANNELS)?;
+            Pvvep02PssmPriorView::BlosumLogits {
+                logits,
+                k_pssm: b_cfg.k_pssm,
+            }
+        } else if let Some(k_ctmc) = cfg.pssm_ctmc_k {
+            let eigvecs_v = cur.next_f32(NUM_AA_CHANNELS * NUM_AA_CHANNELS)?;
+            let eigvals_lambda = cur.next_f32(NUM_AA_CHANNELS)?;
+            let pi = cur.next_f32(NUM_AA_CHANNELS)?;
+            Pvvep02PssmPriorView::ReversibleCtmc {
+                eigvecs_v,
+                eigvals_lambda,
+                pi,
+                k_ctmc,
+            }
+        } else {
+            Pvvep02PssmPriorView::None
+        };
+        (
+            Some(Pvvep02PssmSkipView {
+                shell_logits,
+                gate_fc1,
+                gate_fc2,
+            }),
+            prior,
+        )
+    } else {
+        (None, Pvvep02PssmPriorView::None)
+    };
+
+    let clade_skip = if cfg.use_clade_skip {
+        let gate_fc1 =
+            cur.next_linear(cfg.clade_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, true)?;
+        let gate_fc2 = cur.next_linear(2, cfg.clade_skip_hidden, true)?;
+        Some(Pvvep02CladeSkipView { gate_fc1, gate_fc2 })
+    } else {
+        None
+    };
+
+    let gemme_skip = if cfg.use_gemme_wtfree {
+        let gate_fc1 =
+            cur.next_linear(cfg.gemme_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, true)?;
+        let gate_fc2 = cur.next_linear(2, cfg.gemme_skip_hidden, true)?;
+        Some(Pvvep02GemmeSkipView { gate_fc1, gate_fc2 })
+    } else {
+        None
+    };
+
+    Ok((pssm_skip, pssm_prior, clade_skip, gemme_skip))
+}
+
 fn parse_evo_member(
     bytes: &[u8],
     member_idx: usize,
@@ -1373,39 +1703,10 @@ fn parse_evo_member(
     let out_edge_ln = cur.next_ln(d)?;
     let head_h = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
     let head_j1 = cur.next_linear(jh, d, true)?;
-    let head_j2 = cur.next_linear(NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, true)?;
+    let coupling_head = parse_evo_coupling_head(&mut cur, cfg)?;
     let head_indel_hmm = cur.next_linear(PVVEP02_NUM_INDEL_HMM_CHANNELS, d, true)?;
     let head_ins_aa = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
-
-    let (pssm_skip, pssm_blosum_logits) = if cfg.use_pssm_skip {
-        let shell_logits = cur.next_f32(NUM_PHYLO_SHELLS)?;
-        let gate_fc1 = cur.next_linear(cfg.pssm_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, true)?;
-        let gate_fc2 = cur.next_linear(1, cfg.pssm_skip_hidden, true)?;
-        let blosum_logits = if cfg.pssm_blosum.is_some() {
-            Some(cur.next_f32(NUM_AA_CHANNELS * NUM_AA_CHANNELS)?)
-        } else {
-            None
-        };
-        (
-            Some(Pvvep02PssmSkipView {
-                shell_logits,
-                gate_fc1,
-                gate_fc2,
-            }),
-            blosum_logits,
-        )
-    } else {
-        (None, None)
-    };
-
-    let clade_skip = if cfg.use_clade_skip {
-        let gate_fc1 =
-            cur.next_linear(cfg.clade_skip_hidden, PVVEP02_EVO_SKIP_GATE_IN_DIM, true)?;
-        let gate_fc2 = cur.next_linear(2, cfg.clade_skip_hidden, true)?;
-        Some(Pvvep02CladeSkipView { gate_fc1, gate_fc2 })
-    } else {
-        None
-    };
+    let (pssm_skip, pssm_prior, clade_skip, gemme_skip) = parse_evo_skips(&mut cur, cfg)?;
 
     if cur.cursor() != cur.bytes_len() {
         return Err(PvvepError::InvalidDimensions("evo member cursor != stride"));
@@ -1421,12 +1722,13 @@ fn parse_evo_member(
         out_edge_ln,
         head_h,
         head_j1,
-        head_j2,
+        coupling_head,
         head_indel_hmm,
         head_ins_aa,
         pssm_skip,
-        pssm_blosum_logits,
+        pssm_prior,
         clade_skip,
+        gemme_skip,
     })
 }
 
@@ -1539,12 +1841,18 @@ pub struct SyntheticPvvep02Spec {
     pub evo_use_pssm_skip: bool,
     pub evo_use_pssm_blosum: bool,
     pub evo_pssm_blosum_k: f32,
+    pub evo_use_ctmc_prior: bool,
+    pub evo_ctmc_k: f32,
     pub evo_use_js_shrink: bool,
     pub evo_js_shrink_k: f32,
     pub evo_use_clade_skip: bool,
+    pub evo_use_gemme_wtfree: bool,
+    pub evo_gemme_skip_max_scale: f32,
+    pub evo_j_low_rank: u32,
     pub fusion_mode: Pvvep02FusionMode,
     pub fusion_weight: f32,
     pub neff_ramp_k: f32,
+    pub fusion_cons_lambda: f32,
     pub seed: u64,
 }
 
@@ -1561,12 +1869,18 @@ impl Default for SyntheticPvvep02Spec {
             evo_use_pssm_skip: true,
             evo_use_pssm_blosum: false,
             evo_pssm_blosum_k: PVVEP02_DEFAULT_PSSM_BLOSUM_K,
+            evo_use_ctmc_prior: false,
+            evo_ctmc_k: PVVEP02_DEFAULT_EVO_CTMC_K,
             evo_use_js_shrink: false,
             evo_js_shrink_k: PVVEP02_DEFAULT_JS_SHRINK_K,
             evo_use_clade_skip: true,
+            evo_use_gemme_wtfree: false,
+            evo_gemme_skip_max_scale: PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
+            evo_j_low_rank: 0,
             fusion_mode: Pvvep02FusionMode::PerResidueConvex,
             fusion_weight: PVVEP02_DEFAULT_FUSION_WEIGHT,
             neff_ramp_k: PVVEP02_DEFAULT_NEFF_RAMP_K,
+            fusion_cons_lambda: 0.0,
             seed: 42,
         }
     }
@@ -1587,6 +1901,7 @@ fn push_synthetic_v2_backbone_and_heads(
     num_layers: usize,
     node_in_dim: usize,
     edge_in_dim: usize,
+    j_low_rank: u32,
 ) {
     rng.push_lin(payload, hidden_dim, node_in_dim, true);
     rng.push_ln(payload, hidden_dim);
@@ -1601,12 +1916,40 @@ fn push_synthetic_v2_backbone_and_heads(
     rng.push_ln(payload, hidden_dim);
     rng.push_lin(payload, NUM_AA_CHANNELS, hidden_dim, true);
     rng.push_lin(payload, j_head_hidden, hidden_dim, true);
-    rng.push_lin(
-        payload,
-        NUM_AA_CHANNELS * NUM_AA_CHANNELS,
-        j_head_hidden,
-        true,
-    );
+    if j_low_rank > 0 {
+        let r = j_low_rank as usize;
+        let sym_dim = r * (r + 1) / 2;
+        let anti_dim = r * (r - 1) / 2;
+        let scale = 0.25_f32 / (r as f32).sqrt();
+        let mut u_dc = vec![0.0_f32; NUM_AA_CHANNELS * r];
+        for v in &mut u_dc {
+            *v = rng.next_f32(scale);
+        }
+        // Center each rank column across the 20 amino acids so U_dc @ C @ U_dc^T is double-centered.
+        let inv_20 = 1.0_f32 / (NUM_AA_CHANNELS as f32);
+        for k in 0..r {
+            let mut sum = 0.0_f32;
+            for a in 0..NUM_AA_CHANNELS {
+                sum += u_dc[a * r + k];
+            }
+            let mean = sum * inv_20;
+            for a in 0..NUM_AA_CHANNELS {
+                u_dc[a * r + k] -= mean;
+            }
+        }
+        SyntheticRng::push_f32_slab(payload, &u_dc);
+        rng.push_lin(payload, sym_dim, j_head_hidden, true);
+        if anti_dim > 0 {
+            rng.push_lin(payload, anti_dim, j_head_hidden, false);
+        }
+    } else {
+        rng.push_lin(
+            payload,
+            NUM_AA_CHANNELS * NUM_AA_CHANNELS,
+            j_head_hidden,
+            true,
+        );
+    }
     rng.push_lin(payload, PVVEP02_NUM_INDEL_HMM_CHANNELS, hidden_dim, true);
     rng.push_lin(payload, NUM_AA_CHANNELS, hidden_dim, true);
 }
@@ -1694,9 +2037,12 @@ fn build_synthetic_pvvep02_header(
     let has_3d = spec.num_members_3d > 0;
     let has_evo = spec.num_members_evo > 0;
     let use_pssm = has_evo && spec.evo_use_pssm_skip;
-    let use_blosum = use_pssm && spec.evo_use_pssm_blosum;
+    let use_blosum = use_pssm && spec.evo_use_pssm_blosum && !spec.evo_use_ctmc_prior;
+    let use_ctmc = use_pssm && spec.evo_use_ctmc_prior;
     let use_js = has_evo && spec.evo_use_js_shrink;
     let use_clade = has_evo && spec.evo_use_clade_skip;
+    let use_gemme = has_evo && spec.evo_use_gemme_wtfree;
+    let use_low_rank_j = has_evo && spec.evo_j_low_rank > 0;
 
     let mut flags = 0u32;
     if has_3d {
@@ -1716,6 +2062,15 @@ fn build_synthetic_pvvep02_header(
     }
     if use_js {
         flags |= PVVEP02_FLAG_EVO_USE_JS_SHRINK;
+    }
+    if use_gemme {
+        flags |= PVVEP02_FLAG_EVO_USE_GEMME_WTFREE;
+    }
+    if use_ctmc {
+        flags |= PVVEP02_FLAG_EVO_USE_CTMC_PRIOR;
+    }
+    if use_low_rank_j {
+        flags |= PVVEP02_FLAG_EVO_USE_LOW_RANK_J;
     }
 
     let payload_crc = crc32c::crc32c(payload);
@@ -1796,7 +2151,11 @@ fn build_synthetic_pvvep02_header(
         },
         evo_k_neighbors: if has_evo { spec.k_neighbors as u32 } else { 0 },
         evo_node_in_dim: if has_evo {
-            PVVEP02_EVO_NODE_IN_DIM as u32
+            if use_gemme {
+                PVVEP02_EVO_NODE_IN_DIM_V3 as u32
+            } else {
+                PVVEP02_EVO_NODE_IN_DIM as u32
+            }
         } else {
             0
         },
@@ -1845,6 +2204,27 @@ fn build_synthetic_pvvep02_header(
             0.0
         },
         evo_js_shrink_k: if use_js { spec.evo_js_shrink_k } else { 0.0 },
+        evo_ctmc_k: if use_ctmc { spec.evo_ctmc_k } else { 0.0 },
+        evo_gemme_skip_hidden: if use_gemme {
+            PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN as u32
+        } else {
+            0
+        },
+        evo_gemme_skip_max_scale: if use_gemme {
+            spec.evo_gemme_skip_max_scale
+        } else {
+            0.0
+        },
+        evo_j_low_rank: if use_low_rank_j {
+            spec.evo_j_low_rank
+        } else {
+            0
+        },
+        fusion_cons_lambda: if spec.fusion_mode == Pvvep02FusionMode::C3dGatedAdditiveCons {
+            spec.fusion_cons_lambda
+        } else {
+            0.0
+        },
         reserved: [0u8; PVVEP02_HEADER_RESERVED_BYTES],
     };
     if has_3d {
@@ -1855,6 +2235,37 @@ fn build_synthetic_pvvep02_header(
     }
     hdr.header_crc32c = compute_pvvep02_header_crc32c(bytemuck::bytes_of(&hdr));
     hdr
+}
+
+fn push_synthetic_ctmc_prior(payload: &mut Vec<u8>) {
+    // Exact reversible orthogonal Householder basis H mapping e_19 -> [1/sqrt(20); 20]
+    // with uniform stationary distribution pi = [1/20; 20] and strictly non-positive eigenvalues
+    // (lambda[19] == 0.0) so p * exp(t Q) is exact row-stochastic for all t >= 0.
+    let inv_sqrt_20 = (NUM_AA_CHANNELS as f64).sqrt().recip();
+    let mut w = [-inv_sqrt_20; NUM_AA_CHANNELS];
+    w[NUM_AA_CHANNELS - 1] += 1.0_f64;
+    let w_norm_sq: f64 = w.iter().map(|v| v * v).sum();
+    let mut v_mat = Vec::with_capacity(NUM_AA_CHANNELS * NUM_AA_CHANNELS);
+    for r in 0..NUM_AA_CHANNELS {
+        for c in 0..NUM_AA_CHANNELS {
+            let eye = if r == c { 1.0_f64 } else { 0.0_f64 };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Orthogonal eigenvector entries in [-1, 1] intentionally stored as f32"
+            )]
+            let val = (eye - 2.0_f64 * w[r] * w[c] / w_norm_sq) as f32;
+            v_mat.push(val);
+        }
+    }
+    let mut lambda = Vec::with_capacity(NUM_AA_CHANNELS);
+    for k in 0..(NUM_AA_CHANNELS - 1) {
+        lambda.push(-2.0_f32 + 0.1_f32 * (k as f32));
+    }
+    lambda.push(0.0_f32);
+    let pi = vec![1.0_f32 / (NUM_AA_CHANNELS as f32); NUM_AA_CHANNELS];
+    SyntheticRng::push_f32_slab(payload, &v_mat);
+    SyntheticRng::push_f32_slab(payload, &lambda);
+    SyntheticRng::push_f32_slab(payload, &pi);
 }
 
 fn push_synthetic_evo_skips(
@@ -1872,7 +2283,9 @@ fn push_synthetic_evo_skips(
             true,
         );
         rng.push_lin(payload, 1, PVVEP02_DEFAULT_PSSM_SKIP_HIDDEN, true);
-        if spec.evo_use_pssm_blosum {
+        if spec.evo_use_ctmc_prior {
+            push_synthetic_ctmc_prior(payload);
+        } else if spec.evo_use_pssm_blosum {
             let mut blosum_logits = Vec::with_capacity(NUM_AA_CHANNELS * NUM_AA_CHANNELS);
             for a in 0..NUM_AA_CHANNELS {
                 for b in 0..NUM_AA_CHANNELS {
@@ -1892,10 +2305,20 @@ fn push_synthetic_evo_skips(
         );
         rng.push_lin(payload, 2, PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN, true);
     }
+    if spec.evo_use_gemme_wtfree {
+        rng.push_lin(
+            payload,
+            PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
+            PVVEP02_EVO_SKIP_GATE_IN_DIM,
+            true,
+        );
+        rng.push_lin(payload, 2, PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN, true);
+    }
 }
 
 /// Builds a deterministic, valid 64B-aligned `PVVEP02` synthetic buffer for unit tests covering
-/// Struct3d-only, Evo-only, dual-tower ensembles, PSSM/Clade/BLOSUM skips, JS shrinkage, and fail-closed corruption.
+/// Struct3d-only, Evo-only, dual-tower ensembles, PSSM/Clade/BLOSUM/CTMC/GEMME skips, low-rank J,
+/// JS shrinkage, conservation-gated fusion, and fail-closed corruption.
 #[must_use]
 pub fn build_synthetic_pvvep02_buf(spec: SyntheticPvvep02Spec) -> AlignedPvvepBuf {
     let d = spec.hidden_dim;
@@ -1906,6 +2329,11 @@ pub fn build_synthetic_pvvep02_buf(spec: SyntheticPvvep02Spec) -> AlignedPvvepBu
     let s3d_edge_in =
         compute_pvvep02_struct3d_edge_in_dim(VEP_DEFAULT_NUM_RBF, VEP_DEFAULT_MAX_REL_POS);
     let evo_edge_in = compute_pvvep02_evo_edge_in_dim(VEP_DEFAULT_MAX_REL_POS);
+    let evo_node_in = if spec.evo_use_gemme_wtfree {
+        PVVEP02_EVO_NODE_IN_DIM_V3
+    } else {
+        PVVEP02_EVO_NODE_IN_DIM
+    };
 
     let mut rng = SyntheticRng(spec.seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut payload: Vec<u8> = Vec::new();
@@ -1929,6 +2357,7 @@ pub fn build_synthetic_pvvep02_buf(spec: SyntheticPvvep02Spec) -> AlignedPvvepBu
             spec.s3d_num_layers,
             PVVEP02_STRUCT3D_NODE_IN_DIM,
             s3d_edge_in,
+            0,
         );
         if idx == 0 {
             s3d_stride = payload.len() - start;
@@ -1952,8 +2381,9 @@ pub fn build_synthetic_pvvep02_buf(spec: SyntheticPvvep02Spec) -> AlignedPvvepBu
             jh,
             gb,
             spec.evo_num_layers,
-            PVVEP02_EVO_NODE_IN_DIM,
+            evo_node_in,
             evo_edge_in,
+            spec.evo_j_low_rank,
         );
         push_synthetic_evo_skips(spec, &mut rng, &mut payload);
         if idx == 0 {

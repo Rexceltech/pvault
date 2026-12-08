@@ -144,6 +144,12 @@ fn print_vep_extract_summary(manifest: &VepTrainManifest, args: &ExtractVepTrain
             manifest.coverage.with_indel_hmm
         );
     }
+    if manifest.format_version >= 3 {
+        println!(
+            "  PVVSHD03 Tracks:     GemmeWtFree={}",
+            manifest.coverage.with_gemme_wtfree
+        );
+    }
     println!(
         "  CV Leakage Gate:     u30={} sprot={} seq_hash={} cath={} pfam_clan={} pfam_fam={} (hub_capped_clans={}, fams={}, cath={})",
         manifest.cross_fold_leakage.overlap_u30_cid,

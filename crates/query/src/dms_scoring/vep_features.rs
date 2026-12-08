@@ -52,10 +52,11 @@ use pvault_core::biophysics::pvvep::{
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::epistasis::{
     ColumnIndelProfile, ColumnInsertionCounts, FLAT_MSA_GAP_BYTE, FlatMsaInsertionInput,
-    Indel3dAtomSite, Indel3dBundle, MI_COVERAGE_DAMPING_KAPPA, MIN_EPISTASIS_SEQ_SEP,
-    MIN_GEMME_SAMPLED_ROWS, MsaFusionContext, PottsSolvePolicy, SampledRowBitmask,
-    TRANS_PEPTIDE_CA_CONTOUR_A, build_tm_helix_mask, compute_gemme_epistasis_from_flat_msa,
-    hoist_column_indel_profiles_from_flat_msa, project_seq_mask_to_atoms,
+    GemmeEpistasisResult, Indel3dAtomSite, Indel3dBundle, MI_COVERAGE_DAMPING_KAPPA,
+    MIN_EPISTASIS_SEQ_SEP, MIN_GEMME_SAMPLED_ROWS, MsaFusionContext, PottsSolvePolicy,
+    SampledRowBitmask, TRANS_PEPTIDE_CA_CONTOUR_A, build_tm_helix_mask,
+    compute_gemme_epistasis_from_flat_msa, hoist_column_indel_profiles_from_flat_msa,
+    project_seq_mask_to_atoms,
 };
 use pvault_core::types::{
     CentroidCol, Construct, ConstructPos0, FrameProjection, LIGAND_MIN_DIST_UNKNOWN,
@@ -342,6 +343,10 @@ pub struct OwnedPvvepPhyloMsa {
     pub evo_clade_jump_u8: Vec<u8>,
     /// `PVVSHD02` / `PVVEP02` Ekeberg-weighted evolutionary depth support `[L * 20]` (`0..=255`).
     pub evo_clade_depth_u8: Vec<u8>,
+    /// `PVVSHD03` / `PVVEP02` v3.0 strictly WT-free LOO GEMME epistatic potential `[L * 20]` (`f16` bits).
+    pub gemme_epi_wtfree_f16: Vec<u16>,
+    /// `PVVSHD03` / `PVVEP02` v3.0 strictly WT-free homolog-only GEMME independent potential `[L * 20]` (`f16` bits).
+    pub gemme_ind_wtfree_f16: Vec<u16>,
 }
 
 impl OwnedPvvepPhyloMsa {
@@ -372,7 +377,8 @@ impl OwnedPvvepPhyloMsa {
         }
     }
 
-    /// Borrows the `PVVEP02` clade-jump and clade-depth auxiliary tracks as [`Pvvep02EvoCladeExtra`].
+    /// Borrows the `PVVEP02` clade-jump/depth and `v3.0` WT-free GEMME auxiliary tracks as
+    /// [`Pvvep02EvoCladeExtra`].
     #[must_use]
     pub fn as_v2_clade_extra(&self) -> Pvvep02EvoCladeExtra<'_> {
         let expected = self.seq_len * NUM_AA_CHANNELS;
@@ -381,6 +387,10 @@ impl OwnedPvvepPhyloMsa {
                 .then_some(self.evo_clade_jump_u8.as_slice()),
             evo_clade_depth_u8: (self.evo_clade_depth_u8.len() == expected)
                 .then_some(self.evo_clade_depth_u8.as_slice()),
+            gemme_epi_wtfree_f16: (self.gemme_epi_wtfree_f16.len() == expected)
+                .then_some(self.gemme_epi_wtfree_f16.as_slice()),
+            gemme_ind_wtfree_f16: (self.gemme_ind_wtfree_f16.len() == expected)
+                .then_some(self.gemme_ind_wtfree_f16.as_slice()),
         }
     }
 }
@@ -2818,50 +2828,103 @@ fn compute_tier_column_scalars_f16(
     (col_f16, has_col)
 }
 
+/// Appends `l_cols * NUM_AA_CHANNELS` IEEE-754 `f16` bits for strictly WT-free LOO GEMME
+/// epistatic (`evo_gemme_epi_f16_out`) and homolog-only independent (`evo_gemme_ind_f16_out`)
+/// potentials (`PVVSHD03` sections `#33..#34`). Emits exact zero `f16` rows whenever `gemme` is
+/// `None` or length-mismatched; returns `true` iff any non-zero `f16` value was written.
+pub fn append_gemme_wtfree_f16(
+    l_cols: usize,
+    gemme: Option<&GemmeEpistasisResult>,
+    evo_gemme_epi_f16_out: &mut Vec<u16>,
+    evo_gemme_ind_f16_out: &mut Vec<u16>,
+) -> bool {
+    let base_epi = evo_gemme_epi_f16_out.len();
+    let base_ind = evo_gemme_ind_f16_out.len();
+    let Some(n_elems) = l_cols.checked_mul(NUM_AA_CHANNELS) else {
+        return false;
+    };
+    evo_gemme_epi_f16_out.resize(base_epi + n_elems, 0);
+    evo_gemme_ind_f16_out.resize(base_ind + n_elems, 0);
+
+    let Some(g) = gemme else {
+        return false;
+    };
+    if g.e_epi_wtfree.len() != l_cols || g.e_ind_wtfree.len() != l_cols {
+        return false;
+    }
+
+    let mut any_nonzero = false;
+    for c in 0..l_cols {
+        let epi_dst = base_epi + c * NUM_AA_CHANNELS;
+        let ind_dst = base_ind + c * NUM_AA_CHANNELS;
+        let epi_row = &g.e_epi_wtfree[c];
+        let ind_row = &g.e_ind_wtfree[c];
+        for a in 0..NUM_AA_CHANNELS {
+            let eb = f32_to_f16_bits(epi_row[a]);
+            let ib = f32_to_f16_bits(ind_row[a]);
+            evo_gemme_epi_f16_out[epi_dst + a] = eb;
+            evo_gemme_ind_f16_out[ind_dst + a] = ib;
+            if (eb & 0x7FFF) != 0 || (ib & 0x7FFF) != 0 {
+                any_nonzero = true;
+            }
+        }
+    }
+    any_nonzero
+}
+
 /// Zero-allocation canonical per-residue phylogenetic scalar summarizer emitting IEEE-754 `f16`
 /// `[t_jet, branch_rate, gap_frac, ins_rate]` channels and column validity `has_msa_col` directly
-/// to `on_col(col_idx, scalars_f16, has_msa_col)`.
-pub fn summarize_tier_per_residue_scalars_into<F>(input: &TierPhyloSummaryInput<'_>, mut on_col: F)
+/// to `on_col(col_idx, scalars_f16, has_msa_col)`, returning the already-computed
+/// [`GemmeEpistasisResult`] so callers (`PVVSHD03` & live `PVVEP02` v3.0) reuse WT-free LOO GEMME
+/// potentials with zero duplicate GEMME passes.
+pub fn summarize_tier_per_residue_scalars_with_gemme_into<F>(
+    input: &TierPhyloSummaryInput<'_>,
+    mut on_col: F,
+) -> Option<GemmeEpistasisResult>
 where
     F: FnMut(usize, [u16; NUM_TIER_SCALAR_CHANNELS], bool),
 {
     let l_cols = input.anchor.len();
     let take_rows = input.n_rows.min(MAX_VEP_POOL_ROWS);
-    let Some(req_cells) = take_rows.checked_mul(l_cols) else {
-        return;
-    };
+    let req_cells = take_rows.checked_mul(l_cols)?;
     if l_cols == 0
         || take_rows <= 1
         || input.msa.len() < req_cells
         || input.ins.len() < req_cells
         || input.identities.len() < take_rows
     {
-        return;
+        return None;
     }
 
-    let gemme_t_jet = if take_rows >= MIN_GEMME_SAMPLED_ROWS {
+    let gemme = if take_rows >= MIN_GEMME_SAMPLED_ROWS {
         compute_gemme_epistasis_from_flat_msa(
             input.anchor,
             input.msa,
             take_rows,
             input.effective_neff,
         )
-        .map(|g| g.t_jet)
     } else {
         None
     };
 
     let inv_log2_20 = 1.0f64 / 20.0f64.log2();
+    let gemme_t_jet = gemme.as_ref().map(|g| g.t_jet.as_slice());
     for c in 0..l_cols {
-        let (col_f16, has_col) = compute_tier_column_scalars_f16(
-            input,
-            take_rows,
-            c,
-            gemme_t_jet.as_deref(),
-            inv_log2_20,
-        );
+        let (col_f16, has_col) =
+            compute_tier_column_scalars_f16(input, take_rows, c, gemme_t_jet, inv_log2_20);
         on_col(c, col_f16, has_col);
     }
+    gemme
+}
+
+/// Zero-allocation canonical per-residue phylogenetic scalar summarizer emitting IEEE-754 `f16`
+/// `[t_jet, branch_rate, gap_frac, ins_rate]` channels and column validity `has_msa_col` directly
+/// to `on_col(col_idx, scalars_f16, has_msa_col)`.
+pub fn summarize_tier_per_residue_scalars_into<F>(input: &TierPhyloSummaryInput<'_>, on_col: F)
+where
+    F: FnMut(usize, [u16; NUM_TIER_SCALAR_CHANNELS], bool),
+{
+    let _ = summarize_tier_per_residue_scalars_with_gemme_into(input, on_col);
 }
 
 struct OwnedShellSink {
@@ -2895,19 +2958,40 @@ fn summarize_full_tier_shells(
     (sink.shell_log1p_neff, sink.shell_profiles_u8)
 }
 
-fn summarize_full_tier_scalars_and_col_mask(
+fn summarize_full_tier_scalars_and_gemme(
     input: &TierPhyloSummaryInput<'_>,
-) -> (Vec<f32>, Vec<bool>) {
+) -> (Vec<f32>, Vec<bool>, Vec<u16>, Vec<u16>) {
     let l_cols = input.anchor.len();
     let mut scalars = vec![0.0_f32; l_cols * NUM_TIER_SCALAR_CHANNELS];
     let mut has_msa_col = vec![false; l_cols];
-    summarize_tier_per_residue_scalars_into(input, |c, col_f16, has_col| {
+    let gemme = summarize_tier_per_residue_scalars_with_gemme_into(input, |c, col_f16, has_col| {
         has_msa_col[c] = has_col;
         let dst = c * NUM_TIER_SCALAR_CHANNELS;
         for (k, bits) in col_f16.into_iter().enumerate() {
             scalars[dst + k] = f16_bits_to_f32(bits);
         }
     });
+    let mut gemme_epi_wtfree_f16 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
+    let mut gemme_ind_wtfree_f16 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
+    let _ = append_gemme_wtfree_f16(
+        l_cols,
+        gemme.as_ref(),
+        &mut gemme_epi_wtfree_f16,
+        &mut gemme_ind_wtfree_f16,
+    );
+    (
+        scalars,
+        has_msa_col,
+        gemme_epi_wtfree_f16,
+        gemme_ind_wtfree_f16,
+    )
+}
+
+#[cfg(test)]
+fn summarize_full_tier_scalars_and_col_mask(
+    input: &TierPhyloSummaryInput<'_>,
+) -> (Vec<f32>, Vec<bool>) {
+    let (scalars, has_msa_col, _, _) = summarize_full_tier_scalars_and_gemme(input);
     (scalars, has_msa_col)
 }
 
@@ -2920,6 +3004,31 @@ struct FullTierPhyloSummaryInput<'a> {
     seq_hash64: u64,
     anchor_policy: Shell0AnchorPolicy,
     analytical_ins: Option<FlatMsaInsertionInput<'a>>,
+}
+
+fn permute_full_tier_pool_into_scratch(
+    flat_msa: &[u8],
+    flat_ins: &[u8],
+    l_cols: usize,
+    take_rows: usize,
+    seq_hash64: u64,
+    scratch: &mut VepPhyloMsaScratch,
+) {
+    let perm = deterministic_homolog_permutation(take_rows, seq_hash64);
+    scratch.tier_msa.clear();
+    scratch.tier_ins.clear();
+    scratch.tier_identities.clear();
+    scratch.tier_msa.extend_from_slice(&flat_msa[..l_cols]);
+    scratch.tier_ins.extend_from_slice(&flat_ins[..l_cols]);
+    scratch.tier_identities.push(1.0);
+    for &src_r in &perm {
+        let row = &flat_msa[src_r * l_cols..(src_r + 1) * l_cols];
+        let ins_row = &flat_ins[src_r * l_cols..(src_r + 1) * l_cols];
+        let id = compute_row_identity_to_anchor(&flat_msa[..l_cols], row);
+        scratch.tier_msa.extend_from_slice(row);
+        scratch.tier_ins.extend_from_slice(ins_row);
+        scratch.tier_identities.push(id);
+    }
 }
 
 fn summarize_full_tier_phylo_msa_inner(
@@ -2936,25 +3045,14 @@ fn summarize_full_tier_phylo_msa_inner(
         return None;
     }
 
-    let perm = deterministic_homolog_permutation(take_rows, input.seq_hash64);
-    scratch.tier_msa.clear();
-    scratch.tier_ins.clear();
-    scratch.tier_identities.clear();
-    scratch
-        .tier_msa
-        .extend_from_slice(&input.flat_msa[..l_cols]);
-    scratch
-        .tier_ins
-        .extend_from_slice(&input.flat_ins[..l_cols]);
-    scratch.tier_identities.push(1.0);
-    for &src_r in &perm {
-        let row = &input.flat_msa[src_r * l_cols..(src_r + 1) * l_cols];
-        let ins_row = &input.flat_ins[src_r * l_cols..(src_r + 1) * l_cols];
-        let id = compute_row_identity_to_anchor(&input.flat_msa[..l_cols], row);
-        scratch.tier_msa.extend_from_slice(row);
-        scratch.tier_ins.extend_from_slice(ins_row);
-        scratch.tier_identities.push(id);
-    }
+    permute_full_tier_pool_into_scratch(
+        input.flat_msa,
+        input.flat_ins,
+        l_cols,
+        take_rows,
+        input.seq_hash64,
+        scratch,
+    );
 
     let ekeberg = compute_ekeberg_weights_and_neff(&scratch.tier_msa, take_rows, l_cols);
     let raw_neff = if ekeberg.neff.is_finite() && ekeberg.neff >= 1.0 {
@@ -2992,7 +3090,8 @@ fn summarize_full_tier_phylo_msa_inner(
     };
     let (shell_log1p_neff, shell_profiles_u8) =
         summarize_full_tier_shells(&tier_input, input.anchor_policy);
-    let (tier_scalars, has_msa_col) = summarize_full_tier_scalars_and_col_mask(&tier_input);
+    let (tier_scalars, has_msa_col, gemme_epi_wtfree_f16, gemme_ind_wtfree_f16) =
+        summarize_full_tier_scalars_and_gemme(&tier_input);
     let mut evo_clade_jump_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
     let mut evo_clade_depth_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
     append_tier_clade_jump_and_depth(&tier_input, &mut evo_clade_jump_u8, &mut evo_clade_depth_u8);
@@ -3024,6 +3123,8 @@ fn summarize_full_tier_phylo_msa_inner(
             apc_edge_val,
             evo_clade_jump_u8,
             evo_clade_depth_u8,
+            gemme_epi_wtfree_f16,
+            gemme_ind_wtfree_f16,
         },
         analytical,
     ))
@@ -3099,6 +3200,16 @@ fn embed_partial_span_phylo_msa(
         evo_clade_depth_u8[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
             .copy_from_slice(&sub.evo_clade_depth_u8[..copy_len * NUM_AA_CHANNELS]);
     }
+    let mut gemme_epi_wtfree_f16 = vec![0u16; full_len * NUM_AA_CHANNELS];
+    if sub.gemme_epi_wtfree_f16.len() >= copy_len * NUM_AA_CHANNELS {
+        gemme_epi_wtfree_f16[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
+            .copy_from_slice(&sub.gemme_epi_wtfree_f16[..copy_len * NUM_AA_CHANNELS]);
+    }
+    let mut gemme_ind_wtfree_f16 = vec![0u16; full_len * NUM_AA_CHANNELS];
+    if sub.gemme_ind_wtfree_f16.len() >= copy_len * NUM_AA_CHANNELS {
+        gemme_ind_wtfree_f16[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
+            .copy_from_slice(&sub.gemme_ind_wtfree_f16[..copy_len * NUM_AA_CHANNELS]);
+    }
 
     let mut apc_row_offsets = vec![0u32; full_len + 1];
     let mut apc_edge_dst = Vec::with_capacity(sub.apc_edge_dst.len());
@@ -3136,6 +3247,8 @@ fn embed_partial_span_phylo_msa(
         apc_edge_val,
         evo_clade_jump_u8,
         evo_clade_depth_u8,
+        gemme_epi_wtfree_f16,
+        gemme_ind_wtfree_f16,
     }
 }
 
@@ -4481,6 +4594,90 @@ mod tests {
         assert!(
             proj_hse_sum > naive_hse_sum,
             "full-chain HSE at cut boundary ({proj_hse_sum}) must exceed truncated-slice HSE ({naive_hse_sum})"
+        );
+    }
+
+    #[test]
+    fn embed_partial_span_phylo_msa_propagates_and_zeros_gemme_wtfree() {
+        let sub_len = 24usize;
+        let full_len = 40usize;
+        let span_start = 7usize;
+        let anchor: Vec<Residue> = (0..sub_len)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).expect("aa")).expect("res"))
+            .collect();
+        let n_rows = 32usize;
+        let mut flat_msa = vec![0u8; n_rows * sub_len];
+        for c in 0..sub_len {
+            flat_msa[c] = anchor[c].as_u8();
+        }
+        for r in 1..n_rows {
+            for c in 0..sub_len {
+                flat_msa[r * sub_len + c] = if (r + c) % 4 == 0 {
+                    u8::try_from((usize::from(anchor[c].as_u8()) + r) % 20).expect("aa")
+                } else {
+                    anchor[c].as_u8()
+                };
+            }
+        }
+        let flat_ins = vec![0u8; n_rows * sub_len];
+        let mut scratch = VepPhyloMsaScratch::new();
+        let sub = summarize_full_tier_phylo_msa(
+            &anchor,
+            &flat_msa,
+            &flat_ins,
+            n_rows,
+            0xBEEF,
+            Shell0AnchorPolicy::ExcludeAnchor,
+            &mut scratch,
+        )
+        .expect("sub msa");
+        assert_eq!(sub.gemme_epi_wtfree_f16.len(), sub_len * NUM_AA_CHANNELS);
+        assert_eq!(sub.gemme_ind_wtfree_f16.len(), sub_len * NUM_AA_CHANNELS);
+        assert!(
+            sub.gemme_epi_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0)
+                && sub.gemme_ind_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0),
+            "expected non-zero hoisted WT-free GEMME tracks"
+        );
+
+        let sub_epi_ref = sub.gemme_epi_wtfree_f16.clone();
+        let sub_ind_ref = sub.gemme_ind_wtfree_f16.clone();
+        let embedded = embed_partial_span_phylo_msa(sub, span_start, full_len);
+        assert_eq!(embedded.seq_len, full_len);
+        assert_eq!(
+            embedded.gemme_epi_wtfree_f16.len(),
+            full_len * NUM_AA_CHANNELS
+        );
+        assert_eq!(
+            embedded.gemme_ind_wtfree_f16.len(),
+            full_len * NUM_AA_CHANNELS
+        );
+        // Inside span: bit-exact match.
+        assert_eq!(
+            &embedded.gemme_epi_wtfree_f16
+                [span_start * NUM_AA_CHANNELS..(span_start + sub_len) * NUM_AA_CHANNELS],
+            sub_epi_ref.as_slice()
+        );
+        assert_eq!(
+            &embedded.gemme_ind_wtfree_f16
+                [span_start * NUM_AA_CHANNELS..(span_start + sub_len) * NUM_AA_CHANNELS],
+            sub_ind_ref.as_slice()
+        );
+        // Outside span: strictly zero.
+        assert!(
+            embedded.gemme_epi_wtfree_f16[..span_start * NUM_AA_CHANNELS]
+                .iter()
+                .all(|&b| b == 0)
+                && embedded.gemme_epi_wtfree_f16[(span_start + sub_len) * NUM_AA_CHANNELS..]
+                    .iter()
+                    .all(|&b| b == 0)
+        );
+        assert!(
+            embedded.gemme_ind_wtfree_f16[..span_start * NUM_AA_CHANNELS]
+                .iter()
+                .all(|&b| b == 0)
+                && embedded.gemme_ind_wtfree_f16[(span_start + sub_len) * NUM_AA_CHANNELS..]
+                    .iter()
+                    .all(|&b| b == 0)
         );
     }
 }

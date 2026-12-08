@@ -12,20 +12,28 @@ pub const PVVSHD_VERSION: u32 = 1;
 pub const PVVSHD02_MAGIC: [u8; 8] = *b"PVVSHD02";
 /// Supported `PVVSHD02` binary wire format version.
 pub const PVVSHD02_VERSION: u32 = 2;
+/// 8-byte `PVVSHD03` binary shard magic.
+pub const PVVSHD03_MAGIC: [u8; 8] = *b"PVVSHD03";
+/// Supported `PVVSHD03` binary wire format version.
+pub const PVVSHD03_VERSION: u32 = 3;
 /// Required 64-byte cache-line alignment for header and every CSR section.
 pub const PVVSHD_SECTION_ALIGN: usize = 64;
-/// Fixed header size in bytes (`1,024 B`, exact multiple of 64; shared across v1 and v2).
+/// Fixed header size in bytes (`1,024 B`, exact multiple of 64; shared across v1, v2, and v3).
 pub const PVVSHD_HEADER_BYTES: usize = 1_024;
 /// Fixed per-record descriptor size in bytes for `PVVSHD01` (`192 B = 3 × 64 B`).
 pub const PVVSHD_RECORD_BYTES: usize = 192;
-/// Fixed per-record descriptor size in bytes for `PVVSHD02` (`256 B = 4 × 64 B`).
+/// Fixed per-record descriptor size in bytes for `PVVSHD02` / `PVVSHD03` (`256 B = 4 × 64 B`).
 pub const PVVSHD02_RECORD_BYTES: usize = 256;
+/// Fixed per-record descriptor size in bytes for `PVVSHD03` (`256 B`, reuses `RawVepRecordV2`).
+pub const PVVSHD03_RECORD_BYTES: usize = PVVSHD02_RECORD_BYTES;
 /// Fixed section descriptor size in bytes (`24 B`).
 pub const PVVSHD_SECTION_DESC_BYTES: usize = 24;
 /// Total number of flat 64B-aligned CSR sections in a `PVVSHD01` shard.
 pub const PVVSHD_NUM_SECTIONS: usize = 22;
 /// Total number of flat 64B-aligned CSR sections in a `PVVSHD02` shard.
 pub const PVVSHD02_NUM_SECTIONS: usize = 33;
+/// Total number of flat 64B-aligned CSR sections in a `PVVSHD03` shard (`+2` WT-free GEMME sections).
+pub const PVVSHD03_NUM_SECTIONS: usize = 35;
 /// Maximum nearest `BioAssembly` 1 partner backbone residues (`<= 15.0 Å Cα`) retained per record in `PVVSHD02`.
 pub const MAX_PARTNER_RESIDUES: usize = 256;
 /// Number of affine Durbin indel HMM transition channels (`p_md`, `p_dd`, `p_mi`, `p_ii`).
@@ -35,7 +43,7 @@ pub const NUM_COFACTOR_GEOM_CHANNELS: usize = 2;
 /// Number of sequence-free 3D closure & H-bond channels (`ca_bridge_dist`, `ca_bridge_excess`, `cv`, `hb_don`, `hb_acc`).
 pub const NUM_CLOSURE_3D_CHANNELS: usize = 5;
 
-/// Closed binary shard wire-format version selector (`PVVSHD01` vs. `PVVSHD02`).
+/// Closed binary shard wire-format version selector (`PVVSHD01`, `PVVSHD02`, `PVVSHD03`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VepShardFormatVersion {
@@ -44,6 +52,8 @@ pub enum VepShardFormatVersion {
     V1 = 1,
     /// Multimodal `PVVSHD02` (`version = 2`, `33` sections, `256 B` record).
     V2 = 2,
+    /// Multimodal `PVVSHD03` (`version = 3`, `35` sections, `256 B` record, `+2` WT-free GEMME `f16` sections).
+    V3 = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<VepShardFormatVersion>() == 1);
@@ -56,6 +66,7 @@ impl VepShardFormatVersion {
         match self {
             Self::V1 => PVVSHD_MAGIC,
             Self::V2 => PVVSHD02_MAGIC,
+            Self::V3 => PVVSHD03_MAGIC,
         }
     }
 
@@ -65,6 +76,7 @@ impl VepShardFormatVersion {
         match self {
             Self::V1 => "PVVSHD01",
             Self::V2 => "PVVSHD02",
+            Self::V3 => "PVVSHD03",
         }
     }
 
@@ -74,6 +86,7 @@ impl VepShardFormatVersion {
         match self {
             Self::V1 => PVVSHD_VERSION,
             Self::V2 => PVVSHD02_VERSION,
+            Self::V3 => PVVSHD03_VERSION,
         }
     }
 
@@ -83,6 +96,7 @@ impl VepShardFormatVersion {
         match self {
             Self::V1 => PVVSHD_NUM_SECTIONS,
             Self::V2 => PVVSHD02_NUM_SECTIONS,
+            Self::V3 => PVVSHD03_NUM_SECTIONS,
         }
     }
 
@@ -92,7 +106,22 @@ impl VepShardFormatVersion {
         match self {
             Self::V1 => PVVSHD_RECORD_BYTES,
             Self::V2 => PVVSHD02_RECORD_BYTES,
+            Self::V3 => PVVSHD03_RECORD_BYTES,
         }
+    }
+
+    /// Returns `true` for formats carrying the 11 `PVVSHD02` multimodal sections (`V2` and `V3`).
+    #[inline]
+    #[must_use]
+    pub const fn has_v2_tracks(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
+    }
+
+    /// Returns `true` for formats carrying the 2 `PVVSHD03` WT-free LOO GEMME `f16` sections (`V3`).
+    #[inline]
+    #[must_use]
+    pub const fn has_v3_gemme_wtfree(self) -> bool {
+        matches!(self, Self::V3)
     }
 
     #[inline]
@@ -102,6 +131,8 @@ impl VepShardFormatVersion {
             Some(Self::V1)
         } else if magic == PVVSHD02_MAGIC {
             Some(Self::V2)
+        } else if magic == PVVSHD03_MAGIC {
+            Some(Self::V3)
         } else {
             None
         }
@@ -338,6 +369,8 @@ impl AuxPresenceFlags {
     pub const HAS_CLADE_JUMP: u32 = 1 << 19;
     /// Record carries `>= 1` valid Full-tier affine Durbin indel HMM column (`indel_hmm_trans_f16` / `indel_hmm_valid_u8` / `indel_ins_aa_u8`, `PVVSHD02`).
     pub const HAS_INDEL_HMM: u32 = 1 << 20;
+    /// Record carries non-zero strictly WT-free LOO GEMME tracks (`evo_gemme_epi_f16` / `evo_gemme_ind_f16`, `PVVSHD03`).
+    pub const HAS_GEMME_WTFREE: u32 = 1 << 21;
 
     #[inline]
     #[must_use]
@@ -537,6 +570,46 @@ const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV2, sections) == 12
 const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV2, reserved_tail) == 920);
 
 impl RawVepShardHeaderV2 {
+    /// Computes the Castagnoli CRC-32C over the 1,024-byte header with `header_crc32c` zeroed.
+    #[must_use]
+    pub fn compute_header_crc32c(&self) -> u32 {
+        let mut copy = *self;
+        copy.header_crc32c = 0;
+        crc32c::crc32c(bytemuck::bytes_of(&copy))
+    }
+}
+
+/// 1,024-byte `#[repr(C)]` 64B-aligned `PVVSHD03` shard file header (`35` sections).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct RawVepShardHeaderV3 {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub shard_index: u32,
+    pub num_records: u32,
+    pub num_sections: u32,
+    pub flags: u32,
+    pub record_bytes: u32,
+    pub total_residues: u64,
+    pub total_3d_residues: u64,
+    pub total_msa_residues: u64,
+    pub total_apc_edges: u64,
+    /// SHA-256 digest of all aligned payload bytes `[1024..EOF]` (non-self-referential).
+    pub payload_sha256: [u8; 32],
+    pub reserved_prefix: [u8; 28],
+    /// Castagnoli CRC-32C over the 1,024-byte header with `header_crc32c` zeroed.
+    pub header_crc32c: u32,
+    pub sections: [RawVepSectionDesc; PVVSHD03_NUM_SECTIONS],
+    pub reserved_tail: [u8; 56],
+}
+
+const _: () = assert!(core::mem::size_of::<RawVepShardHeaderV3>() == PVVSHD_HEADER_BYTES);
+const _: () = assert!(core::mem::align_of::<RawVepShardHeaderV3>() == 8);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV3, header_crc32c) == 124);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV3, sections) == 128);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV3, reserved_tail) == 968);
+
+impl RawVepShardHeaderV3 {
     /// Computes the Castagnoli CRC-32C over the 1,024-byte header with `header_crc32c` zeroed.
     #[must_use]
     pub fn compute_header_crc32c(&self) -> u32 {
@@ -773,6 +846,9 @@ mod tests {
         use core::mem::{offset_of, size_of};
         assert_eq!(size_of::<RawVepShardHeader>(), 1_024);
         assert_eq!(size_of::<RawVepShardHeaderV2>(), 1_024);
+        assert_eq!(size_of::<RawVepShardHeaderV3>(), 1_024);
+        assert_eq!(offset_of!(RawVepShardHeaderV3, sections), 128);
+        assert_eq!(offset_of!(RawVepShardHeaderV3, reserved_tail), 968);
         assert_eq!(size_of::<RawVepRecord>(), 192);
         assert_eq!(size_of::<RawVepRecordV2>(), 256);
 
