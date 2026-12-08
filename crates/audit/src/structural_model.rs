@@ -1255,6 +1255,40 @@ impl ChainStructuralModel {
         None
     }
 
+    /// Returns `true` iff 0-based construct residue `q0` maps onto a finite template atom that
+    /// passes its domain's [`DisorderOverlayPolicy`] predicted-pLDDT floor (so it entered
+    /// `audit_3d_cysteines` as a modeled cysteine rather than being masked into unmodeled spans;
+    /// `INV-W7-11`).
+    #[must_use]
+    pub(crate) fn is_construct_residue_audited_in_3d(&self, q0: usize) -> bool {
+        let Some((dom, local_q0)) = self.resolve_domain_at_construct0(q0) else {
+            return false;
+        };
+        let Some(atom_pos) = dom
+            .projection
+            .construct_to_atom
+            .get(local_q0)
+            .copied()
+            .flatten()
+        else {
+            return false;
+        };
+        let atom_idx = atom_pos.as_usize();
+        let Some(atom) = dom.template.atoms0.get(atom_idx) else {
+            return false;
+        };
+        if !atom.ca.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let min_plddt = match dom.modality.disorder_overlay_policy() {
+            DisorderOverlayPolicy::PredictedSelf { floor } => floor,
+            DisorderOverlayPolicy::ExperimentalLiteralCoordinates => 50,
+        };
+        !dom.template
+            .quality_track()
+            .is_predicted_below_plddt_at(atom_idx, min_plddt)
+    }
+
     /// Computes [`ExpPdbCoverageAuthority`] for a single resolved template with `mapped` aligned
     /// residues over `construct_len` (`>= 70%` experimental PDB coverage, deriving apo-negative
     /// resolution authority strictly via [`Domain3dModality::can_assert_apo_negative_cofactor`]).

@@ -1082,13 +1082,71 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
         &'a [crate::structural_model::ExcisedDisulfidePartnerEntry],
     /// Total post-SP mature cysteine count used to partition modeled vs unmodeled Cys (`INV-W7-9`).
     pub(crate) total_mature_cys_count: u16,
-    /// `1` strictly iff a prokaryotic `Sec/SPII` lipobox `+1` `Cys` lies inside the post-SP mature
-    /// span and is NOT already counted in `metal_coordinated_residues` or `interchain_disulfide_cys`
-    /// (`INV-W7-11`).
-    pub(crate) lipobox_cys_in_mature_unaccounted: u16,
+    /// Disjoint 3D/1D accounting state of a prokaryotic `Sec/SPII` lipobox `+1` `Cys` inside the
+    /// post-SP mature span (`INV-W7-11`, `INV-1B-5`).
+    pub(crate) lipobox_cys_status: LipoboxMatureCysStatus,
     /// Matched catalytic / PROSITE active-site annotations overlapping exposed free cysteines
     /// (e.g., `Caspase-3 P42574 Cys163` -> `"PS01122 CASPASE_CYS"`, `INV-W7-9`).
     pub(crate) active_site_free_cys_labels: &'a [(ConstructPos1, String)],
+}
+
+/// Closed 1-byte disjoint accounting state for a prokaryotic `Sec/SPII` lipobox `+1` `Cys`
+/// (`INV-W7-11`, `INV-1B-5`), guaranteeing exact cysteine-partition conservation across
+/// 3D-modeled free/abstained, unmodeled, and bonded cysteines without double-subtraction.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LipoboxMatureCysStatus {
+    /// No prokaryotic `Sec/SPII` lipobox `+1` `Cys` in the post-SP mature span, OR the lipobox
+    /// `Cys` is already bonded in `metal_coordinated_residues`, `interchain_disulfide_mask`, or
+    /// 3D `disulfide_pairs`.
+    #[default]
+    AbsentOrAlreadyBonded = 0,
+    /// Lipobox `+1` `Cys` lies in the post-SP mature span, is not bonded, and is NOT audited in
+    /// 3D (including when `surface_audit.is_none()`).
+    UnmodeledIn3d = 1,
+    /// Lipobox `+1` `Cys` lies in the post-SP mature span, is not bonded, and IS already counted
+    /// inside `accounted_3d_cys` (as exposed/buried/abstained free Cys).
+    ModeledFreeIn3d = 2,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<LipoboxMatureCysStatus>() == 1);
+    assert!(core::mem::size_of::<Option<LipoboxMatureCysStatus>>() == 1);
+};
+
+impl LipoboxMatureCysStatus {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn unmodeled_count(self) -> usize {
+        match self {
+            Self::UnmodeledIn3d => 1,
+            Self::AbsentOrAlreadyBonded | Self::ModeledFreeIn3d => 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn modeled_free_count(self) -> usize {
+        match self {
+            Self::ModeledFreeIn3d => 1,
+            Self::AbsentOrAlreadyBonded | Self::UnmodeledIn3d => 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn non_bonded_count_u16(self) -> u16 {
+        match self {
+            Self::AbsentOrAlreadyBonded => 0,
+            Self::UnmodeledIn3d | Self::ModeledFreeIn3d => 1,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn non_bonded_count(self) -> usize {
+        self.non_bonded_count_u16() as usize
+    }
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
@@ -1109,7 +1167,7 @@ pub(crate) enum SurfaceCysEval {
         buried_free_cys_count: u16,
         modeled_cys_count: u16,
         total_mature_cys_count: u16,
-        lipobox_cys_in_mature_unaccounted: u16,
+        lipobox_cys_status: LipoboxMatureCysStatus,
         active_site_free_cys_labels: Vec<(ConstructPos1, String)>,
         sidechain_guard: crate::structural_model::SidechainGuardState,
         disulfide_in_cytosolic_actionable: bool,
@@ -1330,7 +1388,7 @@ impl SurfaceCysEval {
             buried_free_cys_count: s.buried_free_cysteines_count,
             modeled_cys_count,
             total_mature_cys_count,
-            lipobox_cys_in_mature_unaccounted: ctx.lipobox_cys_in_mature_unaccounted,
+            lipobox_cys_status: ctx.lipobox_cys_status,
             active_site_free_cys_labels: ctx.active_site_free_cys_labels.to_vec(),
             sidechain_guard: ctx.sidechain_guard,
             disulfide_in_cytosolic_actionable,
@@ -1785,7 +1843,7 @@ impl SurfaceCysEval {
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count,
             buried_free_cys_count,
-            lipobox_cys_in_mature_unaccounted,
+            lipobox_cys_status,
             sidechain_guard,
             interchain_disulfide_coverage,
             ..
@@ -1793,7 +1851,9 @@ impl SurfaceCysEval {
         else {
             return None;
         };
-        let lipo_cys = usize::from(*lipobox_cys_in_mature_unaccounted);
+        let lipo_unmodeled = lipobox_cys_status.unmodeled_count();
+        let lipo_modeled_free = lipobox_cys_status.modeled_free_count();
+        let lipo_non_bonded = lipobox_cys_status.non_bonded_count();
         let inter_cys = usize::from(*interchain_disulfide_cys_count);
         let metal_cys = usize::from(*metal_coordinated_cys_count);
         let bonded_3d_cys = usize::from(*disulfide_pairs_total_count)
@@ -1808,15 +1868,15 @@ impl SurfaceCysEval {
         let post_sp_total = usize::from(post_sp_cys_count);
         let unmodeled_cys = post_sp_total
             .saturating_sub(accounted_3d_cys)
-            .saturating_sub(lipo_cys);
+            .saturating_sub(lipo_unmodeled);
         let unaccounted_cys = post_sp_total
             .saturating_sub(metal_cys)
-            .saturating_sub(lipo_cys)
+            .saturating_sub(lipo_non_bonded)
             .saturating_sub(inter_cys);
         if unmodeled_cys > 0 {
             let unpaired_or_unmodeled_cys = post_sp_total
                 .saturating_sub(bonded_3d_cys)
-                .saturating_sub(lipo_cys);
+                .saturating_sub(lipo_non_bonded);
             return (unmodeled_cys % 2 == 1 && unpaired_or_unmodeled_cys % 2 == 1).then_some(
                 SecretedOddCysParity::Unmodeled {
                     accounted_3d_cys,
@@ -1836,7 +1896,7 @@ impl SurfaceCysEval {
             return Some(SecretedOddCysParity::FullyModeledUnpaired {
                 unaccounted_cys,
                 disulfide_pairs_total: usize::from(*disulfide_pairs_total_count),
-                free_cys_3d: free_3d_cys,
+                free_cys_3d: free_3d_cys.saturating_sub(lipo_modeled_free),
             });
         }
         None

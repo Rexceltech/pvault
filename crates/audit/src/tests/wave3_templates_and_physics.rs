@@ -223,7 +223,7 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
             },
             excised_disulfide_partners: &[],
             total_mature_cys_count: 1,
-            lipobox_cys_in_mature_unaccounted: 0,
+            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &[],
         },
     );

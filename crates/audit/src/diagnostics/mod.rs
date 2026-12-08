@@ -152,7 +152,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) biology: ChainBiologyClass,
     pub(crate) one_d_ctx: OneDDiagnosticsContext,
     pub(crate) post_sp_cys_count: u16,
-    pub(crate) lipobox_cys_in_mature_unaccounted: u16,
+    pub(crate) lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus,
     pub(crate) tm_spans: &'a [ConstructSpan1],
     pub(crate) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(crate) selenocysteine_positions: &'a [ConstructPos1],

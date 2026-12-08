@@ -241,7 +241,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             biology,
             one_d_ctx: OneDDiagnosticsContext::default(),
             post_sp_cys_count: chain.cys_count,
-            lipobox_cys_in_mature_unaccounted: 0,
+            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             tm_spans: &[],
             liability_motifs,
             selenocysteine_positions: &[],
@@ -1213,7 +1213,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             biology,
             one_d_ctx: self.one_d_ctx,
             post_sp_cys_count: self.post_sp_cys_count.unwrap_or(self.chain.cys_count),
-            lipobox_cys_in_mature_unaccounted: 0,
+            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             tm_spans: &self.tm_spans,
             liability_motifs: self.liability_motifs,
             selenocysteine_positions: self.selenocysteine_positions,
@@ -1599,7 +1599,8 @@ impl crate::chain_eval::SurfaceCysEval {
                 sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
                 excised_disulfide_partners: &[],
                 total_mature_cys_count: 0,
-                lipobox_cys_in_mature_unaccounted: 0,
+                lipobox_cys_status:
+                    crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
                 active_site_free_cys_labels: &[],
             },
         )

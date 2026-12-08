@@ -613,7 +613,7 @@ fn compute_sp_cleaved_cys_adjustment(
     expressed_poly: ExpressedPolypeptide<'_>,
     surface_cys_eval: &SurfaceCysEval,
     post_sp_cys_count: u16,
-    lipobox_cys_in_mature_unaccounted: u16,
+    lipobox_cys_status: super::outcomes::LipoboxMatureCysStatus,
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> SpCleavedCysAdjustment {
     let intent = parts.input.query.intent;
@@ -622,7 +622,7 @@ fn compute_sp_cleaved_cys_adjustment(
     }
     let would_emit_odd = match surface_cys_eval {
         SurfaceCysEval::Skipped => {
-            post_sp_cys_count.saturating_sub(lipobox_cys_in_mature_unaccounted) % 2 == 1
+            post_sp_cys_count.saturating_sub(lipobox_cys_status.non_bonded_count_u16()) % 2 == 1
         }
         SurfaceCysEval::Audited { .. } => surface_cys_eval
             .evaluate_secreted_odd_cys_parity(intent, post_sp_cys_count)
@@ -793,12 +793,13 @@ fn tag_active_sites_and_collect_free_cys_labels(
     out
 }
 
-fn compute_lipobox_cys_in_mature_unaccounted(
+fn compute_lipobox_mature_cys_status(
     parts: &ChainViabilityBuildParts<'_>,
     dto: &ChainViabilityDto,
     expressed_residues: &[Residue],
     raw_mature_view: Option<MatureCargoView<'_>>,
-) -> u16 {
+) -> super::outcomes::LipoboxMatureCysStatus {
+    use super::outcomes::LipoboxMatureCysStatus;
     let is_eukaryotic = matches!(
         parts.biology.taxonomic_kingdom,
         super::biology::TaxonomicKingdom::Metazoa
@@ -807,13 +808,13 @@ fn compute_lipobox_cys_in_mature_unaccounted(
             | super::biology::TaxonomicKingdom::OtherEukaryota
     );
     if is_eukaryotic {
-        return 0;
+        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
     }
     let Some(lipo_cys) =
         pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(expressed_residues)
             .and_then(ConstructPos1::try_from_usize)
     else {
-        return 0;
+        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
     };
     let sp_end = parts
         .biology
@@ -825,7 +826,7 @@ fn compute_lipobox_cys_in_mature_unaccounted(
         lipo_cys.get() >= sp.start_1based() && lipo_cys.get() <= sp.end_1based()
     });
     if !in_mature || lipo_cys.get() <= sp_end {
-        return 0;
+        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
     }
     let already_metal = dto
         .surface_audit
@@ -840,7 +841,35 @@ fn compute_lipobox_cys_in_mature_unaccounted(
         .get(lipo_idx0)
         .copied()
         .unwrap_or(false);
-    u16::from(!already_metal && !already_interchain)
+    let already_disulfide = parts
+        .stage3
+        .structural_model
+        .disulfide_bonded_cys_1based
+        .contains(&lipo_cys)
+        || dto.surface_audit.as_ref().is_some_and(|s| {
+            s.disulfide_pairs
+                .iter()
+                .any(|p| p.res_i_1based == lipo_cys || p.res_j_1based == lipo_cys)
+        });
+    if already_metal || already_interchain || already_disulfide {
+        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
+    }
+    let Some(surf) = dto.surface_audit.as_ref() else {
+        return LipoboxMatureCysStatus::UnmodeledIn3d;
+    };
+    let modeled_free = surf
+        .exposed_free_cysteines
+        .iter()
+        .any(|c| c.residue_1based == lipo_cys)
+        || parts
+            .stage3
+            .structural_model
+            .is_construct_residue_audited_in_3d(lipo_idx0);
+    if modeled_free {
+        LipoboxMatureCysStatus::ModeledFreeIn3d
+    } else {
+        LipoboxMatureCysStatus::UnmodeledIn3d
+    }
 }
 
 fn append_chain_secreted_furin_motifs(parts: &mut ChainViabilityBuildParts<'_>) {
@@ -901,12 +930,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
         parts.input.query.intent,
         raw_membrane_n_term_topology,
     );
-    let lipobox_cys_in_mature_unaccounted = compute_lipobox_cys_in_mature_unaccounted(
-        &parts,
-        &dto,
-        expressed_poly.residues(),
-        raw_mature_view,
-    );
+    let lipobox_cys_status =
+        compute_lipobox_mature_cys_status(&parts, &dto, expressed_poly.residues(), raw_mature_view);
     let unmodeled_secreted_cys_guard =
         compute_unmodeled_secreted_cys_guard(&parts, &dto, expressed_poly.residues());
     let surface_cys_eval = SurfaceCysEval::from_resolved_disulfide_state(
@@ -921,7 +946,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             sidechain_guard: parts.stage3.structural_model.evidence.sidechain_guard,
             excised_disulfide_partners: &parts.stage3.structural_model.excised_disulfide_partners,
             total_mature_cys_count: raw_post_sp_cys_count,
-            lipobox_cys_in_mature_unaccounted,
+            lipobox_cys_status,
             active_site_free_cys_labels: &active_site_free_cys_labels,
         },
     );
@@ -933,7 +958,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         expressed_poly,
         &surface_cys_eval,
         raw_post_sp_cys_count,
-        lipobox_cys_in_mature_unaccounted,
+        lipobox_cys_status,
         raw_membrane_n_term_topology,
     );
     let tm_spans: Vec<ConstructSpan1> = parts
@@ -949,7 +974,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             biology: parts.biology,
             mature_view: raw_mature_view,
             post_sp_cys_count: raw_post_sp_cys_count,
-            lipobox_cys_in_mature_unaccounted,
+            lipobox_cys_status,
             sp_cys_adjustment: &sp_cys_adjustment,
             tm_spans: &tm_spans,
             liability_motifs: &parts.liability_motifs,
@@ -1113,7 +1138,7 @@ struct SliceEmissionSpec<'a> {
     biology: ChainBiologyClass,
     mature_view: Option<MatureCargoView<'a>>,
     post_sp_cys_count: u16,
-    lipobox_cys_in_mature_unaccounted: u16,
+    lipobox_cys_status: super::outcomes::LipoboxMatureCysStatus,
     sp_cys_adjustment: &'a SpCleavedCysAdjustment,
     tm_spans: &'a [ConstructSpan1],
     liability_motifs: &'a [StructuredLiabilityMotif],
@@ -1172,7 +1197,7 @@ fn emit_slice_for_parts(
         biology: spec.biology,
         one_d_ctx,
         post_sp_cys_count: spec.post_sp_cys_count,
-        lipobox_cys_in_mature_unaccounted: spec.lipobox_cys_in_mature_unaccounted,
+        lipobox_cys_status: spec.lipobox_cys_status,
         tm_spans: spec.tm_spans,
         liability_motifs: spec.liability_motifs,
         selenocysteine_positions: spec.selenocysteine_positions,

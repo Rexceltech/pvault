@@ -131,7 +131,7 @@ fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut D
     let intent = slice.policy.intent;
     let post_sp_cys_count = slice
         .post_sp_cys_count
-        .saturating_sub(slice.lipobox_cys_in_mature_unaccounted);
+        .saturating_sub(slice.lipobox_cys_status.non_bonded_count_u16());
     if post_sp_cys_count % 2 == 1 && intent == ConstructCompartmentIntent::Secreted {
         let base_obs = AuditObservationDto::for_chain(
             chain.chain_id,
