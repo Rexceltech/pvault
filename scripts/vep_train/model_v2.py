@@ -4828,6 +4828,12 @@ class _YangGamma4RatesFn(torch.autograd.Function):
         return g_alpha
 
 
+@torch.compiler.disable
+def _compute_yang_gamma4_rates_tensor(alpha: Tensor) -> Tensor:
+    """Invokes `_YangGamma4RatesFn` outside TorchDynamo to prevent host-sync trace errors."""
+    return _YangGamma4RatesFn.apply(alpha)
+
+
 class _SymExpmGamma4MatvecFn(torch.autograd.Function):
     """Exact fp64-eigh Discrete-Gamma4 reversible CTMC matvec `y_n = 0.25 * sum_q x_n exp(t_n r_q M)`.
 
@@ -5245,7 +5251,7 @@ class EvoTowerV4(nn.Module):
             t_i = (k_ctmc / (neff_site + k_ctmc)) * tau_scale
 
             alpha = F.softplus(self.ctmc_alpha_raw.to(torch.float32)) + 0.1
-            rates = _YangGamma4RatesFn.apply(alpha)
+            rates = _compute_yang_gamma4_rates_tensor(alpha)
 
             pi, m_mat = _build_ctmc_pi_and_m(
                 self.ctmc_pi_logits,
@@ -5441,9 +5447,9 @@ class EvoTowerV4(nn.Module):
         res_mask = batch["res_mask"].to(torch.bool)
         edge_mask = batch["edge_mask"].to(torch.bool)
         batch_id = batch["batch_id"].to(torch.long)
-        num_proteins = int(batch["num_proteins"])
-        k = int(batch["nbr_local_idx"].shape[1])
-        n_pad = int(res_mask.shape[0])
+        num_proteins = batch["lengths"].shape[0]
+        k = batch["nbr_local_idx"].shape[1]
+        n_pad = res_mask.shape[0]
 
         h_out, e_out = self.encode_backbone_packed(
             node_feat=batch["node_feat"],
@@ -5479,7 +5485,7 @@ class EvoTowerV4(nn.Module):
             )
             k_js = float(self.cfg.js_shrink_k)
             s_j_b = neff_prot / (neff_prot + k_js)  # [B]
-            s_j_p = s_j_b.index_select(0, pair_b) if pair_b.numel() > 0 else s_j_b.new_zeros((0,))
+            s_j_p = s_j_b.index_select(0, pair_b)
             j_c_p = j_c_p_unshrunk * s_j_p[:, None, None]
 
             h_skip, gate_in = self._compute_all_site_skips(nf32, res_mask, neff_col)
@@ -5500,11 +5506,8 @@ class EvoTowerV4(nn.Module):
                 gdca_u = batch["gdca_u"].to(torch.long)
                 gdca_v = batch["gdca_v"].to(torch.long)
                 gdca_b = batch["gdca_b"].to(torch.long)
-                if gdca_u.numel() > 0:
-                    g_pair = 0.5 * (g_site.index_select(0, gdca_u) + g_site.index_select(0, gdca_v))
-                    gdca_pair_scale_eff = g_pair * s_j_b.index_select(0, gdca_b)
-                else:
-                    gdca_pair_scale_eff = g_site.new_zeros((0,))
+                g_pair = 0.5 * (g_site.index_select(0, gdca_u) + g_site.index_select(0, gdca_v))
+                gdca_pair_scale_eff = g_pair * s_j_b.index_select(0, gdca_b)
 
             j_ij: Tensor | None = None
             if materialize_dense_j:
@@ -5601,7 +5604,7 @@ class EvoTowerV4(nn.Module):
             )
             k_js = float(self.cfg.js_shrink_k)
             s_j_b = neff_prot / (neff_prot + k_js)  # [B]
-            s_j_p = s_j_b.index_select(0, pair_b) if pair_b.numel() > 0 else s_j_b.new_zeros((0,))
+            s_j_p = s_j_b.index_select(0, pair_b)
             j_c_p = j_c_p_unshrunk * s_j_p[:, None, None]
 
             h_skip, gate_in = self._compute_all_site_skips(nf32, res_mask, neff_col)
@@ -7046,11 +7049,11 @@ def compute_evo_v4_losses(
                 fs_bits = (
                     (int(AuxPresenceFlags.BIOLIP2_LIGAND_METAL), int(ResidueAuxBits.BIOLIP2_LIGAND)),
                     (int(AuxPresenceFlags.BIOLIP2_LIGAND_METAL), int(ResidueAuxBits.BIOLIP2_METAL)),
-                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_ACT_SITE)),
-                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_BINDING)),
-                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_DISULFID)),
-                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_PTM)),
-                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_NUCLEIC_BIND)),
+                    (int(AuxPresenceFlags.SPROT_ACTIVE_SITE), int(ResidueAuxBits.SPROT_ACT_SITE)),
+                    (int(AuxPresenceFlags.SPROT_ACTIVE_SITE), int(ResidueAuxBits.SPROT_BINDING)),
+                    (int(AuxPresenceFlags.SPROT_ACTIVE_SITE), int(ResidueAuxBits.SPROT_DISULFID)),
+                    (int(AuxPresenceFlags.SPROT_ACTIVE_SITE), int(ResidueAuxBits.SPROT_PTM)),
+                    (int(AuxPresenceFlags.SPROT_ACTIVE_SITE), int(ResidueAuxBits.SPROT_NUCLEIC_BIND)),
                 )
                 ch_m = torch.stack([aux_view_mask & ((aux_flags_n & fb) != 0) for fb, _ in fs_bits], dim=-1)
                 if bool(ch_m.any()):
@@ -7066,13 +7069,13 @@ def compute_evo_v4_losses(
                 dyn_tgt = aux_cont[:, :2]
                 m_rmsf = (
                     aux_view_mask
-                    & ((aux_flags_n & int(AuxPresenceFlags.RMSF_DYNAMICS)) != 0)
+                    & ((aux_flags_n & int(AuxPresenceFlags.CONFORMER_RMSF)) != 0)
                     & ((aux_site_flags & int(ResidueAuxBits.RMSF_VALID)) != 0)
                     & torch.isfinite(dyn_tgt[:, 0])
                 )
                 m_bfac = (
                     aux_view_mask
-                    & ((aux_flags_n & int(AuxPresenceFlags.BFACTOR_DYNAMICS)) != 0)
+                    & ((aux_flags_n & int(AuxPresenceFlags.NORM_BFACTOR)) != 0)
                     & ((aux_site_flags & int(ResidueAuxBits.BFACTOR_VALID)) != 0)
                     & torch.isfinite(dyn_tgt[:, 1])
                 )

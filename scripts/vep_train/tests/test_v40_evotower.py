@@ -200,6 +200,11 @@ def _write_synthetic_pvvshd04_corpus(
             | AuxPresenceFlags.HAS_PHYS_DDG
             | AuxPresenceFlags.PVTOPO_V2
             | AuxPresenceFlags.PHYLO_KINGDOM_RATE
+            | AuxPresenceFlags.BIOASSEMBLY_INTERFACE
+            | AuxPresenceFlags.BIOLIP2_LIGAND_METAL
+            | AuxPresenceFlags.SPROT_ACTIVE_SITE
+            | AuxPresenceFlags.CONFORMER_RMSF
+            | AuxPresenceFlags.NORM_BFACTOR
         )
         rec["u30_cid"] = 1000 + idx
         rec["sprot_cid"] = 2000 + idx
@@ -228,9 +233,15 @@ def _write_synthetic_pvvshd04_corpus(
 
         aa = rng.integers(0, 20, size=seq_len, dtype=np.uint8)
         aa_list.append(aa)
-        sf = np.full(seq_len, int(ResidueAuxBits.HAS_MSA_COL), dtype=np.uint16)
+        sf = np.full(
+            seq_len,
+            int(ResidueAuxBits.HAS_MSA_COL | ResidueAuxBits.RMSF_VALID | ResidueAuxBits.BFACTOR_VALID),
+            dtype=np.uint16,
+        )
+        sf[0] |= int(ResidueAuxBits.BIOASSEMBLY_INTERFACE | ResidueAuxBits.SPROT_ACT_SITE)
+        sf[1] |= int(ResidueAuxBits.BIOLIP2_LIGAND)
         aux_sf_list.append(sf)
-        aux_cont_list.append(np.zeros((seq_len, 4), dtype=np.float16))
+        aux_cont_list.append(rng.normal(0.0, 0.3, size=(seq_len, 4)).astype(np.float16))
 
         # Simple helical C-alpha coordinates for valid 3D geometry
         t = np.arange(seq_len, dtype=np.float32)
@@ -544,9 +555,9 @@ def test_evo_v4_packed_vs_padded_forward_and_grad_parity(tmp_path: Path, use_gau
         w_gauge_l2=1.0e-3,
         w_h_gnn_l2=1.0e-3,
         msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
-        w_aux_interface=0.0,
-        w_aux_func_sites=0.0,
-        w_aux_dynamics=0.0,
+        w_aux_interface=0.10,
+        w_aux_func_sites=0.15,
+        w_aux_dynamics=0.10,
         w_aux_pvtopo=0.1,
         w_aux_phylo_rate=0.05,
         w_aux_burial_hse=0.2,
@@ -575,6 +586,55 @@ def test_evo_v4_packed_vs_padded_forward_and_grad_parity(tmp_path: Path, use_gau
     out_mut = m_pck(b_pck_wt_mut, return_aux=True, materialize_dense_j=False)
     bd_mut = compute_evo_v4_losses(out_mut, b_pck_wt_mut, lw, decoupled_masking=False)
     assert float(bd_mut.total.item()) == pytest.approx(float(bd_pck.total.item()), abs=1.0e-7)
+
+
+def test_evo_v4_packed_torch_compile_zero_recompile_on_varying_num_proteins(tmp_path: Path) -> None:
+    """INV-V40-PACKED-PARITY-8: varying num_proteins under torch.compile(dynamic=True) must not thrash."""
+    specs = [(f"P0000{i}", 20 + 2 * i, 0, 256.0) for i in range(1, 7)]
+    shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "shd_compile", specs=specs)
+    cfg = EvoTowerV4Config.for_hidden_dim(
+        32,
+        num_layers=2,
+        dropout=0.0,
+        j_low_rank=8,
+        hopfield_rank=8,
+        use_gauss_dca_skip=True,
+        use_priv3d_aux=True,
+    )
+    items = []
+    with PvvshdCorpus(shard_dir) as corpus:
+        for i in range(len(specs)):
+            rng = np.random.Generator(np.random.PCG64(700 + i))
+            items.append(
+                build_evo_v4_sample_numpy(
+                    corpus[i],
+                    is_training=True,
+                    model_cfg=cfg,
+                    dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.15),
+                    rng=rng,
+                    homolog_k_sub=4,
+                    decoupled_masking=False,
+                )
+            )
+
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+    model = EvoTowerV4(cfg)
+    model.train()
+    compiled = torch.compile(model, backend="eager", dynamic=True)
+
+    # Run 5 distinct num_proteins counts (B=2,3,4,5,6); after initial dynamic trace, B=3..6 must add 0 graphs.
+    frame_counts: list[int] = []
+    for n_b in (2, 3, 4, 5, 6):
+        b_pck = collate_evo_v4_packed(items[:n_b], pad_multiple=256)
+        out = compiled(b_pck, return_aux=True, materialize_dense_j=False)
+        assert torch.all(torch.isfinite(out.h_i))
+        assert torch.all(torch.isfinite(out.hopfield_w))
+        frame_counts.append(int(torch._dynamo.utils.counters["stats"]["unique_graphs"]))
+    assert frame_counts[1] == frame_counts[0], f"Dynamo recompiled on B=3: {frame_counts}"
+    assert frame_counts[2] == frame_counts[0], f"Dynamo recompiled on B=4: {frame_counts}"
+    assert frame_counts[3] == frame_counts[0], f"Dynamo recompiled on B=5: {frame_counts}"
+    assert frame_counts[4] == frame_counts[0], f"Dynamo recompiled on B=6: {frame_counts}"
 
 
 def test_discrete_gamma4_ctmc_conservation_and_gradcheck() -> None:

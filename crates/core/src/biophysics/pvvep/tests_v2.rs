@@ -850,3 +850,92 @@ fn pvvep04_s2_thermodynamic_indel_invariants() {
     let s_delins = score_pvvep04_indel_edit(&fused, &fix.wt_aa, &single_de, &fix.wt_ascii, &delins);
     assert!(s_delins.is_finite());
 }
+
+#[test]
+fn pvvep04_fail_closed_rejects_invalid_ctmc_hopfield_signs_and_oversized_file() {
+    use super::format_v2::{
+        RawPvvep04Header, compute_pvvep04_header_crc32c, validate_pvvep04_bytes,
+    };
+    use super::types::{PVVEP04_HEADER_BYTES, PVVEP04_MAX_FILE_BYTES};
+    use crate::sha256::Sha256Hasher;
+
+    let base = build_synthetic_pvvep04_buf(SyntheticPvvep04Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        evo_use_gauss_dca_skip: true,
+        seed: 0x5EED_BAD1,
+        ..SyntheticPvvep04Spec::default()
+    });
+    let view = Pvvep04WeightsView::from_bytes(base.as_bytes()).expect("valid base");
+    let evo = view.evo_member(0).expect("evo member 0");
+    let base_ptr = base.as_bytes().as_ptr() as usize;
+
+    let rehash = |bytes: &mut [u8]| {
+        let payload_crc = crc32c::crc32c(&bytes[PVVEP04_HEADER_BYTES..]);
+        let mut sha = Sha256Hasher::new();
+        sha.update(&bytes[PVVEP04_HEADER_BYTES..]);
+        let payload_sha = sha.finalize_raw();
+        let mut hdr: RawPvvep04Header =
+            bytemuck::pod_read_unaligned(&bytes[..PVVEP04_HEADER_BYTES]);
+        hdr.payload_crc32c = payload_crc;
+        hdr.payload_sha256 = payload_sha;
+        bytes[..PVVEP04_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+        let hdr_crc = compute_pvvep04_header_crc32c(&bytes[..PVVEP04_HEADER_BYTES]);
+        hdr.header_crc32c = hdr_crc;
+        bytes[..PVVEP04_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+    };
+
+    let corrupt_f32 = |slice: &[f32], bad_val: f32| {
+        let off = (slice.as_ptr() as usize) - base_ptr;
+        let mut raw = base.as_bytes().to_vec();
+        raw[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
+        rehash(&mut raw);
+        AlignedPvvepBuf::from_slice(&raw)
+    };
+
+    // 1. ctmc_pi <= 0.0 must fail closed.
+    let bad_pi_zero = corrupt_f32(evo.hetero_ctmc_skip.ctmc_pi, 0.0);
+    assert!(matches!(
+        validate_pvvep04_bytes(bad_pi_zero.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+    let bad_pi_neg = corrupt_f32(evo.hetero_ctmc_skip.ctmc_pi, -0.05);
+    assert!(matches!(
+        validate_pvvep04_bytes(bad_pi_neg.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+
+    // 2. ctmc_lambda > 1e-5 must fail closed.
+    let bad_lam = corrupt_f32(evo.hetero_ctmc_skip.ctmc_lambda, 0.25);
+    assert!(matches!(
+        validate_pvvep04_bytes(bad_lam.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+
+    // 3. ctmc_gamma_rates <= 0.0 must fail closed.
+    let bad_gamma = corrupt_f32(evo.hetero_ctmc_skip.ctmc_gamma_rates, 0.0);
+    assert!(matches!(
+        validate_pvvep04_bytes(bad_gamma.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+
+    // 4. hopfield_gamma < 0.0 must fail closed.
+    let bad_hop = corrupt_f32(evo.hopfield_head.hopfield_gamma, -0.01);
+    assert!(matches!(
+        validate_pvvep04_bytes(bad_hop.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+
+    // 5. Oversized > 16 MiB file must fail closed.
+    let mut raw_big = vec![0_u8; PVVEP04_MAX_FILE_BYTES + 64];
+    raw_big[..base.as_bytes().len()].copy_from_slice(base.as_bytes());
+    let mut hdr_big: RawPvvep04Header =
+        bytemuck::pod_read_unaligned(&raw_big[..PVVEP04_HEADER_BYTES]);
+    hdr_big.header_crc32c = compute_pvvep04_header_crc32c(&raw_big[..PVVEP04_HEADER_BYTES]);
+    raw_big[..PVVEP04_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr_big));
+    let oversized = AlignedPvvepBuf::from_slice(&raw_big);
+    assert!(matches!(
+        validate_pvvep04_bytes(oversized.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+}

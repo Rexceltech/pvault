@@ -23,11 +23,11 @@ use super::types::{
     PVVEP04_ENSEMBLE_MEAN_POTTS, PVVEP04_EVO_CTMC_NUM_GAMMA_RATES, PVVEP04_EVO_NODE_IN_DIM,
     PVVEP04_EVO_SKIP_GATE_IN_DIM, PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP, PVVEP04_FLAG_HAS_EVO,
     PVVEP04_FLAG_HAS_STRUCT3D, PVVEP04_HEADER_BYTES, PVVEP04_HEADER_RESERVED_BYTES, PVVEP04_MAGIC,
-    PVVEP04_MAX_HOPFIELD_RANK, PVVEP04_MAX_INDEL_REG_HALF_WIN, PVVEP04_MAX_MEMBERS,
-    PVVEP04_MAX_PARTNER_K_NEIGHBORS, PVVEP04_MAX_PARTNER_RESIDUES, PVVEP04_MAX_SKIP_HIDDEN,
-    PVVEP04_NUM_INDEL_HMM_CHANNELS, PVVEP04_STRUCT3D_NODE_IN_DIM, PVVEP04_VERSION,
-    PVVEP04_WEIGHT_DTYPE_FP32_BLIS, Pvvep04HeaderFlags, PvvepEnsembleMode, PvvepError,
-    VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
+    PVVEP04_MAX_FILE_BYTES, PVVEP04_MAX_HOPFIELD_RANK, PVVEP04_MAX_INDEL_REG_HALF_WIN,
+    PVVEP04_MAX_MEMBERS, PVVEP04_MAX_PARTNER_K_NEIGHBORS, PVVEP04_MAX_PARTNER_RESIDUES,
+    PVVEP04_MAX_SKIP_HIDDEN, PVVEP04_NUM_INDEL_HMM_CHANNELS, PVVEP04_STRUCT3D_NODE_IN_DIM,
+    PVVEP04_VERSION, PVVEP04_WEIGHT_DTYPE_FP32_BLIS, Pvvep04HeaderFlags, PvvepEnsembleMode,
+    PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
     compute_pvvep04_evo_edge_in_dim, compute_pvvep04_struct3d_edge_in_dim,
 };
 use crate::sha256::Sha256Hasher;
@@ -1384,6 +1384,7 @@ struct ParsedEvoV4Skips<'a> {
 fn parse_evo_v4_skip_heads<'a>(
     cur: &mut MemberTensorCursor<'a>,
     cfg: Pvvep04EvoConfig,
+    verify: bool,
 ) -> Result<ParsedEvoV4Skips<'a>, PvvepError> {
     let pssm_shell_logits = cur.next_f32(NUM_PHYLO_SHELLS_V4)?;
     let pssm_fc1 = cur.next_linear(cfg.pssm_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM, true)?;
@@ -1393,6 +1394,23 @@ fn parse_evo_v4_skip_heads<'a>(
     let ctmc_pi = cur.next_f32(NUM_AA_CHANNELS)?;
     let ctmc_gamma_rates = cur.next_f32(PVVEP04_EVO_CTMC_NUM_GAMMA_RATES)?;
     let ctmc_tau = cur.next_f32(3)?;
+    if verify {
+        if ctmc_pi.iter().any(|&v| v <= 0.0) {
+            return Err(PvvepError::InvalidDimensions(
+                "ctmc_pi stationary distribution must be strictly positive",
+            ));
+        }
+        if ctmc_lambda.iter().any(|&v| v > 1.0e-5) {
+            return Err(PvvepError::InvalidDimensions(
+                "ctmc_lambda eigenvalues must be non-positive (<= 1e-5)",
+            ));
+        }
+        if ctmc_gamma_rates.iter().any(|&v| v <= 0.0) {
+            return Err(PvvepError::InvalidDimensions(
+                "ctmc_gamma_rates must be strictly positive",
+            ));
+        }
+    }
     let hetero_ctmc = Pvvep04HeteroCtmcSkipView {
         pssm_shell_logits,
         gate_fc1: pssm_fc1,
@@ -1475,6 +1493,11 @@ fn parse_evo_v4_member(
     let r_phy = usize::from(cfg.hopfield_rank.get());
     let head_hopfield = cur.next_linear(NUM_AA_CHANNELS * r_phy, d, true)?;
     let hopfield_gamma = cur.next_f32(r_phy)?;
+    if verify && hopfield_gamma.iter().any(|&v| v < 0.0) {
+        return Err(PvvepError::InvalidDimensions(
+            "hopfield_gamma scales must be non-negative",
+        ));
+    }
     let hopfield_head = Pvvep04HopfieldHeadView {
         rank: cfg.hopfield_rank,
         head_hopfield,
@@ -1483,7 +1506,7 @@ fn parse_evo_v4_member(
 
     let head_indel_hmm = cur.next_linear(PVVEP04_NUM_INDEL_HMM_CHANNELS, d, true)?;
     let head_ins_aa = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
-    let skips = parse_evo_v4_skip_heads(&mut cur, cfg)?;
+    let skips = parse_evo_v4_skip_heads(&mut cur, cfg, verify)?;
 
     if cur.cursor() != cur.bytes_len() {
         return Err(PvvepError::InvalidDimensions("evo member cursor != stride"));
@@ -1538,6 +1561,11 @@ pub fn validate_pvvep04_bytes(bytes: &[u8]) -> Result<Pvvep04WeightsProof, Pvvep
         .ok_or(PvvepError::InvalidDimensions("total file size overflow"))?;
     let expected_len = usize::try_from(expected_total_u64)
         .map_err(|_| PvvepError::InvalidDimensions("total size exceeds platform usize"))?;
+    if expected_len > PVVEP04_MAX_FILE_BYTES || bytes.len() > PVVEP04_MAX_FILE_BYTES {
+        return Err(PvvepError::InvalidDimensions(
+            "PVVEP04 binary exceeds 16 MiB L3 file budget",
+        ));
+    }
     if bytes.len() != expected_len {
         return Err(PvvepError::LengthMismatch {
             actual: bytes.len(),
