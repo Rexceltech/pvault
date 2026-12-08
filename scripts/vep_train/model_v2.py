@@ -34,9 +34,11 @@ from .constants import (
     AuxPresenceFlags,
     BLOSUM62_20X20_SCORES,
     CofactorPocketBits,
+    GAUSS_DCA_MIN_NEFF,
     INDEL_SS_CA_BRIDGE_VALID_BIT,
     INDEL_SS_CLASS_MAX,
     MAX_HOMOLOGS,
+    MAX_HOMOLOGS_V4,
     MAX_PARTNER_RESIDUES,
     ModalityRegime,
     MsaDepthTier,
@@ -47,11 +49,14 @@ from .constants import (
     NUM_CLOSURE_3D_CHANNELS,
     NUM_COFACTOR_GEOM_CHANNELS,
     NUM_DEPTH_TIERS,
+    NUM_GNM_DYNAMICS_CHANNELS,
     NUM_INDEL_HMM_CHANNELS,
     NUM_KINGDOM_RATE_CHANNELS,
     NUM_PHYLO_SHELLS,
+    NUM_PHYLO_SHELLS_V4,
     NUM_PVTOPO_STATES,
     NUM_TIER_SCALAR_CHANNELS,
+    NUM_TKF91_INDEL_CHANNELS,
     PVVEP02_DEFAULT_EVO_CTMC_K,
     PVVEP02_DEFAULT_FUSION_CONS_LAMBDA,
     PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN,
@@ -60,6 +65,22 @@ from .constants import (
     PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVEP02_EVO_GEMME_WTFREE_DIM,
     PVVEP02_EVO_NODE_IN_DIM_V3,
+    PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
+    PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE,
+    PVVEP04_DEFAULT_CTMC_K,
+    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
+    PVVEP04_DEFAULT_HOPFIELD_RANK,
+    PVVEP04_DEFAULT_J_LOW_RANK,
+    PVVEP04_DEFAULT_JS_SHRINK_K,
+    PVVEP04_DEFAULT_PSSM_SKIP_EPS,
+    PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE,
+    PVVEP04_EVO_EDGE_SCALAR_DIM,
+    PVVEP04_EVO_NODE_IN_DIM,
+    PVVEP04_EVO_SKIP_GATE_IN_DIM,
     PVVEP_DEFAULT_LN_EPS,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
@@ -75,6 +96,12 @@ from .constants import (
     VEP_RBF_D_MIN,
     VEP_SE3_EDGE_DIM,
     VEP_TORSION_DIM,
+    apply_boltz_wt_gamma0_numpy,
+    compute_evo_v4_cross_shell_jsd_dh_numpy,
+    compute_evo_v4_shell_conservation_from_node_feat_numpy,
+    compute_pvvep04_evo_edge_in_dim,
+    compute_yang_gamma4_rates_numpy,
+    dequantize_gauss_dca_j_pair,
 )
 from .dataset import ApcMiCsrView, PvvshdSampleView
 from .features import (
@@ -107,7 +134,9 @@ from .model import (
 
 STRUCT3D_V2_MODEL_ARCH: str = "pvvep02_struct3d"
 EVO_V2_MODEL_ARCH: str = "pvvep02_evo"
-V2_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V2_MODEL_ARCH, EVO_V2_MODEL_ARCH)
+EVO_V4_MODEL_ARCH: str = "pvvep04_evo"
+V2_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V2_MODEL_ARCH, EVO_V2_MODEL_ARCH, EVO_V4_MODEL_ARCH)
+V4_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V2_MODEL_ARCH, EVO_V4_MODEL_ARCH)
 
 # Struct3dTowerV2 exact channel layout (zero MSA inputs!)
 STRUCT3D_V2_GEOM_DIM: int = 35
@@ -152,6 +181,31 @@ EVO_V3_NODE_IN_DIM: int = PVVEP02_EVO_NODE_IN_DIM_V3  # 159
 EVO_V3_GEMME_CLAMP_ABS: float = 20.0
 EVO_V2_EDGE_SCALAR_DIM: int = 4  # [apc_mi_val, has_apc_mi, is_local_seq, is_reciprocal]
 
+# EvoTowerV4 (`PVVEP04`) exact channel layout (`238` node / `71` edge / `10` skip-gate)
+EVO_V4_NODE_IN_DIM: int = PVVEP04_EVO_NODE_IN_DIM  # 238
+EVO_V4_EDGE_SCALAR_DIM: int = PVVEP04_EVO_EDGE_SCALAR_DIM  # 6
+EVO_V4_EDGE_IN_DIM: int = compute_pvvep04_evo_edge_in_dim(VEP_DEFAULT_MAX_REL_POS)  # 71
+EVO_V4_SKIP_GATE_IN_DIM: int = PVVEP04_EVO_SKIP_GATE_IN_DIM  # 10
+EVO_V4_MSA_ALL_DIM: int = 232  # [0..232) atomically zeroed on msa_col_masked; [232..238) 6 pos channels
+EVO_V4_OFF_SHELLS: int = 0  # [0..100) Hellinger 5-shell sqrt(p)
+EVO_V4_OFF_SHELL_PRESENT: int = 100  # [100..105)
+EVO_V4_OFF_SHELL_NEFF: int = 105  # [105..110)
+EVO_V4_OFF_TIER_NEFF: int = 110  # [110]
+EVO_V4_OFF_TIER_SCALARS: int = 111  # [111..115) (t_jet=111, ent=112, gap_frac=113, neff_col_norm=114)
+EVO_V4_OFF_HAS_MSA_COL: int = 115  # [115]
+EVO_V4_OFF_HAS_MSA_PROT: int = 116  # [116]
+EVO_V4_OFF_CROSS_JSD: int = 117  # [117..121) 4 adjacent base-2 JSD in [0, 1]
+EVO_V4_OFF_CROSS_DH: int = 121  # [121..125) 4 adjacent ΔH in [-1, 1]
+EVO_V4_OFF_TKF91: int = 125  # [125..129) 4 TKF91 indel channels
+EVO_V4_OFF_CLADE_JUMP: int = 129  # [129..149)
+EVO_V4_OFF_CLADE_DEPTH: int = 149  # [149..169)
+EVO_V4_OFF_BOLTZ_B4: int = 169  # [169..189)
+EVO_V4_OFF_BOLTZ_B16: int = 189  # [189..209)
+EVO_V4_OFF_E_IND: int = 209  # [209..229)
+EVO_V4_OFF_GAUSS_DCA_SUMMARY: int = 229  # [229..232) [has_gauss_dca, max_frob_apc, mean_top5_frob_apc]
+EVO_V4_OFF_POS: int = 232  # [232..238) 6 positional channels
+assert EVO_V4_OFF_POS + EVO_V2_POS_DIM == EVO_V4_NODE_IN_DIM
+
 V2_DEFAULT_PARTNER_K_NEIGHBORS: int = 8
 V2_DEFAULT_PARTNER_CUTOFF_ANGSTROM: float = VEP_RBF_D_MAX
 V2_DEFAULT_NEFF_RAMP_K: float = 8.0
@@ -175,18 +229,29 @@ V2_LOSS_TERM_KEYS: tuple[str, ...] = (
     "aux_phylo_rate",
     "aux_burial_hse",
     "aux_dssp_ss",
+    "aux_gnm_dynamics",
+    "aux_phys_ddg",
 )
 
 
 class IndependentTowerKind(str, Enum):
-    """Closed discriminant for strictly independent `PVVEP02` towers."""
+    """Closed discriminant for strictly independent `PVVEP02` / `PVVEP04` towers."""
 
     STRUCT_3D = "struct3d"
     EVO_MSA = "evo"
+    EVO_V4 = "evo_v4"
 
     @property
     def model_arch(self) -> str:
-        return STRUCT3D_V2_MODEL_ARCH if self is IndependentTowerKind.STRUCT_3D else EVO_V2_MODEL_ARCH
+        if self is IndependentTowerKind.STRUCT_3D:
+            return STRUCT3D_V2_MODEL_ARCH
+        if self is IndependentTowerKind.EVO_V4:
+            return EVO_V4_MODEL_ARCH
+        return EVO_V2_MODEL_ARCH
+
+    @property
+    def is_evo(self) -> bool:
+        return self in (IndependentTowerKind.EVO_MSA, IndependentTowerKind.EVO_V4)
 
 
 TOWER_KIND_CHOICES: tuple[str, ...] = tuple(k.value for k in IndependentTowerKind)
@@ -224,12 +289,12 @@ def validate_select_metric_for_tower(
             f"{(V2SelectMetric.STRUCT3D_WT_NLL.value, V2SelectMetric.STRUCT3D_HOMOLOG_PLUS_KL.value)}, "
             f"got {metric.value!r}"
         )
-    if tower_kind is IndependentTowerKind.EVO_MSA and metric not in (
+    if tower_kind.is_evo and metric not in (
         V2SelectMetric.EVO_MASKED_COMPOSITE,
         V2SelectMetric.EVO_HOMOLOG_NLL,
     ):
         raise ValueError(
-            f"EvoTowerV2 requires select_metric in "
+            f"{tower_kind.value} requires select_metric in "
             f"{(V2SelectMetric.EVO_MASKED_COMPOSITE.value, V2SelectMetric.EVO_HOMOLOG_NLL.value)}, "
             f"got {metric.value!r}"
         )
@@ -651,6 +716,11 @@ class TowerV2Outputs:
     j_u_dc: Tensor | None = None  # [20, r] fp32 zero-sum shared AA factors (Arm B low-rank)
     j_c_p: Tensor | None = None  # [P, r, r] fp32 shrunk canonical edge cores (Arm B low-rank)
     j_c_p_unshrunk: Tensor | None = None  # [P, r, r] fp32 pre-shrink canonical edge cores (Arm B low-rank)
+    # EvoTowerV4 Global Rank-8 Hopfield & Arm B GaussDCA skip outputs
+    hopfield_w: Tensor | None = None  # [B, L, 20, r_phy] or [N_pad, 20, r_phy] fp32 zero-sum loadings
+    hopfield_gamma_eff: Tensor | None = None  # [B, r_phy] fp32 positive effective coupling gamma*s_j/sqrt(L_b)
+    gdca_pair_scale_eff: Tensor | None = None  # [G] fp32 pair-averaged gate * s_j for Arm B GaussDCA skip
+    is_packed: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -3298,6 +3368,8 @@ class V2LossWeights:
     w_aux_phylo_rate: float = 0.05
     w_aux_burial_hse: float = 0.0
     w_aux_dssp_ss: float = 0.0
+    w_aux_gnm_dynamics: float = 0.0
+    w_aux_phys_ddg: float = 0.0
     interface_pos_weight: float = 4.0
     func_site_pos_weight: float = 8.0
 
@@ -3374,6 +3446,8 @@ class V2LossWeights:
             or self.w_aux_phylo_rate > 0.0
             or self.w_aux_burial_hse > 0.0
             or self.w_aux_dssp_ss > 0.0
+            or self.w_aux_gnm_dynamics > 0.0
+            or self.w_aux_phys_ddg > 0.0
         )
 
     def to_dict(self) -> dict[str, float | str]:
@@ -3402,8 +3476,11 @@ class V2LossBreakdown:
     aux_phylo_rate: Tensor
     aux_burial_hse: Tensor
     aux_dssp_ss: Tensor
+    aux_gnm_dynamics: Tensor | None = None
+    aux_phys_ddg: Tensor | None = None
 
     def as_detached_tensor(self) -> Tensor:
+        z = self.total.detach() * 0.0
         return torch.stack(
             [
                 self.total.detach(),
@@ -3422,6 +3499,8 @@ class V2LossBreakdown:
                 self.aux_phylo_rate.detach(),
                 self.aux_burial_hse.detach(),
                 self.aux_dssp_ss.detach(),
+                self.aux_gnm_dynamics.detach() if self.aux_gnm_dynamics is not None else z,
+                self.aux_phys_ddg.detach() if self.aux_phys_ddg is not None else z,
             ]
         ).to(torch.float32)
 
@@ -4325,8 +4404,8 @@ def load_v2_tower_checkpoint_for_eval(
     use_raw_weights: bool = False,
     device_str: str = "auto",
     amp_mode: str = "none",
-) -> tuple[Struct3dTowerV2 | EvoTowerV2, torch.device, dict[str, Any]]:
-    """Loads an independent `pvvep02_struct3d` or `pvvep02_evo` checkpoint (EMA weights by default)."""
+) -> tuple[Struct3dTowerV2 | EvoTowerV2 | EvoTowerV4, torch.device, dict[str, Any]]:
+    """Loads an independent `pvvep02_struct3d`, `pvvep02_evo`, or `pvvep04_evo` checkpoint (EMA weights by default)."""
     cp = Path(ckpt_path)
     if payload is None:
         payload = torch.load(cp, map_location="cpu", weights_only=False)
@@ -4342,9 +4421,13 @@ def load_v2_tower_checkpoint_for_eval(
 
     raw_cfg = payload["model_config"]
     if arch == STRUCT3D_V2_MODEL_ARCH:
-        cfg: Struct3dTowerV2Config | EvoTowerV2Config = Struct3dTowerV2Config.from_dict(raw_cfg)
-        model: Struct3dTowerV2 | EvoTowerV2 = Struct3dTowerV2(cfg)
+        cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config = Struct3dTowerV2Config.from_dict(raw_cfg)
+        model: Struct3dTowerV2 | EvoTowerV2 | EvoTowerV4 = Struct3dTowerV2(cfg)
         tower_kind = IndependentTowerKind.STRUCT_3D
+    elif arch == EVO_V4_MODEL_ARCH:
+        cfg = EvoTowerV4Config.from_dict(raw_cfg)
+        model = EvoTowerV4(cfg)
+        tower_kind = IndependentTowerKind.EVO_V4
     else:
         cfg = EvoTowerV2Config.from_dict(raw_cfg)
         model = EvoTowerV2(cfg)
@@ -4523,3 +4606,2717 @@ def score_evo_v2_samples_with_rms(
         if was_training:
             model.train()
     return score_map, sigma_map
+
+
+# ===========================================================================
+# EvoTowerV4 (`PVVEP04`) — 5-Shell Hellinger, Discrete-Gamma4 CTMC,
+# Global Rank-8 Hopfield, Optional Arm B GaussDCA Skip, WA-1/2 Packing
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class EvoTowerV4Config:
+    """Typed BLIS-aligned configuration for `EvoTowerV4` (`model_arch = 'pvvep04_evo'`)."""
+
+    hidden_dim: int = 128
+    msg_dim: int = 256
+    ffn_dim: int = 512
+    j_head_hidden: int = 256
+    global_ctx_bottleneck: int = 16
+    num_layers: int = 3
+    k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS
+    dropout: float = 0.1
+    ln_eps: float = PVVEP_DEFAULT_LN_EPS
+    j_low_rank: int = PVVEP04_DEFAULT_J_LOW_RANK  # 8
+    hopfield_rank: int = PVVEP04_DEFAULT_HOPFIELD_RANK  # 8
+    pssm_skip_eps: float = PVVEP04_DEFAULT_PSSM_SKIP_EPS  # 1e-3
+    pssm_skip_max_scale: float = PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE  # 2.0
+    pssm_skip_hidden: int = PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN  # 16
+    clade_skip_max_scale: float = PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE  # 2.0
+    clade_skip_hidden: int = PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN  # 16
+    boltz_skip_max_scale: float = PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE  # 3.0
+    boltz_skip_hidden: int = PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN  # 16
+    use_gauss_dca_skip: bool = False  # False = Arm A, True = Arm B
+    gauss_dca_skip_hidden: int = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN  # 16
+    gauss_dca_skip_max_scale: float = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE  # 1.0
+    ctmc_k: float = PVVEP04_DEFAULT_CTMC_K  # 16.0
+    js_shrink_k: float = PVVEP04_DEFAULT_JS_SHRINK_K  # 64.0
+    use_priv3d_aux: bool = True
+
+    def __post_init__(self) -> None:
+        _validate_blis_dims(
+            self.hidden_dim,
+            self.msg_dim,
+            self.ffn_dim,
+            self.j_head_hidden,
+            self.global_ctx_bottleneck,
+        )
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
+        if self.k_neighbors < 1:
+            raise ValueError(f"k_neighbors must be >= 1, got {self.k_neighbors}")
+        if self.max_rel_pos < 1:
+            raise ValueError(f"max_rel_pos must be >= 1, got {self.max_rel_pos}")
+        if not (1 <= self.j_low_rank <= NUM_AA_CHANNELS):
+            raise ValueError(f"EvoTowerV4 j_low_rank must be in 1..={NUM_AA_CHANNELS}, got {self.j_low_rank}")
+        if self.hopfield_rank < 1:
+            raise ValueError(f"EvoTowerV4 hopfield_rank must be >= 1, got {self.hopfield_rank}")
+        for name, val in (
+            ("pssm_skip_eps", self.pssm_skip_eps),
+            ("pssm_skip_max_scale", self.pssm_skip_max_scale),
+            ("clade_skip_max_scale", self.clade_skip_max_scale),
+            ("boltz_skip_max_scale", self.boltz_skip_max_scale),
+            ("gauss_dca_skip_max_scale", self.gauss_dca_skip_max_scale),
+            ("ctmc_k", self.ctmc_k),
+            ("js_shrink_k", self.js_shrink_k),
+        ):
+            if (not math.isfinite(val)) or val <= 0.0:
+                raise ValueError(f"{name} must be finite > 0, got {val!r}")
+        for name, val in (
+            ("pssm_skip_hidden", self.pssm_skip_hidden),
+            ("clade_skip_hidden", self.clade_skip_hidden),
+            ("boltz_skip_hidden", self.boltz_skip_hidden),
+            ("gauss_dca_skip_hidden", self.gauss_dca_skip_hidden),
+        ):
+            if val < 1:
+                raise ValueError(f"{name} must be >= 1, got {val!r}")
+
+    @classmethod
+    def for_hidden_dim(
+        cls,
+        hidden_dim: int = 128,
+        *,
+        num_layers: int = 3,
+        k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS,
+        max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+        dropout: float = 0.1,
+        j_low_rank: int = PVVEP04_DEFAULT_J_LOW_RANK,
+        hopfield_rank: int = PVVEP04_DEFAULT_HOPFIELD_RANK,
+        use_gauss_dca_skip: bool = False,
+        use_priv3d_aux: bool = True,
+        ctmc_k: float = PVVEP04_DEFAULT_CTMC_K,
+        js_shrink_k: float = PVVEP04_DEFAULT_JS_SHRINK_K,
+    ) -> EvoTowerV4Config:
+        return cls(
+            hidden_dim=hidden_dim,
+            msg_dim=hidden_dim * 2,
+            ffn_dim=hidden_dim * 4,
+            j_head_hidden=hidden_dim * 2,
+            global_ctx_bottleneck=16,
+            num_layers=num_layers,
+            k_neighbors=k_neighbors,
+            max_rel_pos=max_rel_pos,
+            dropout=dropout,
+            j_low_rank=j_low_rank,
+            hopfield_rank=hopfield_rank,
+            use_gauss_dca_skip=use_gauss_dca_skip,
+            use_priv3d_aux=use_priv3d_aux,
+            ctmc_k=ctmc_k,
+            js_shrink_k=js_shrink_k,
+        )
+
+    @property
+    def node_in_dim(self) -> int:
+        return EVO_V4_NODE_IN_DIM
+
+    @property
+    def edge_in_dim(self) -> int:
+        return compute_pvvep04_evo_edge_in_dim(self.max_rel_pos)
+
+    def as_mpnn_cfg(self) -> VepModelConfig:
+        return VepModelConfig(
+            hidden_dim=self.hidden_dim,
+            msg_dim=self.msg_dim,
+            ffn_dim=self.ffn_dim,
+            j_head_hidden=self.j_head_hidden,
+            global_ctx_bottleneck=self.global_ctx_bottleneck,
+            num_layers=self.num_layers,
+            k_neighbors=self.k_neighbors,
+            num_rbf=VEP_DEFAULT_NUM_RBF,
+            max_rel_pos=self.max_rel_pos,
+            dropout=self.dropout,
+            ln_eps=self.ln_eps,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_arch": EVO_V4_MODEL_ARCH,
+            "tower_kind": IndependentTowerKind.EVO_V4.value,
+            "hidden_dim": self.hidden_dim,
+            "msg_dim": self.msg_dim,
+            "ffn_dim": self.ffn_dim,
+            "j_head_hidden": self.j_head_hidden,
+            "global_ctx_bottleneck": self.global_ctx_bottleneck,
+            "num_layers": self.num_layers,
+            "k_neighbors": self.k_neighbors,
+            "max_rel_pos": self.max_rel_pos,
+            "dropout": self.dropout,
+            "ln_eps": self.ln_eps,
+            "j_low_rank": self.j_low_rank,
+            "hopfield_rank": self.hopfield_rank,
+            "pssm_skip_eps": self.pssm_skip_eps,
+            "pssm_skip_max_scale": self.pssm_skip_max_scale,
+            "pssm_skip_hidden": self.pssm_skip_hidden,
+            "clade_skip_max_scale": self.clade_skip_max_scale,
+            "clade_skip_hidden": self.clade_skip_hidden,
+            "boltz_skip_max_scale": self.boltz_skip_max_scale,
+            "boltz_skip_hidden": self.boltz_skip_hidden,
+            "use_gauss_dca_skip": self.use_gauss_dca_skip,
+            "gauss_dca_skip_hidden": self.gauss_dca_skip_hidden,
+            "gauss_dca_skip_max_scale": self.gauss_dca_skip_max_scale,
+            "ctmc_k": self.ctmc_k,
+            "js_shrink_k": self.js_shrink_k,
+            "use_priv3d_aux": self.use_priv3d_aux,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EvoTowerV4Config:
+        return cls(
+            hidden_dim=int(data["hidden_dim"]),
+            msg_dim=int(data["msg_dim"]),
+            ffn_dim=int(data["ffn_dim"]),
+            j_head_hidden=int(data["j_head_hidden"]),
+            global_ctx_bottleneck=int(data["global_ctx_bottleneck"]),
+            num_layers=int(data["num_layers"]),
+            k_neighbors=int(data["k_neighbors"]),
+            max_rel_pos=int(data["max_rel_pos"]),
+            dropout=float(data.get("dropout", 0.1)),
+            ln_eps=float(data.get("ln_eps", PVVEP_DEFAULT_LN_EPS)),
+            j_low_rank=int(data.get("j_low_rank", PVVEP04_DEFAULT_J_LOW_RANK)),
+            hopfield_rank=int(data.get("hopfield_rank", PVVEP04_DEFAULT_HOPFIELD_RANK)),
+            pssm_skip_eps=float(data.get("pssm_skip_eps", PVVEP04_DEFAULT_PSSM_SKIP_EPS)),
+            pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE)),
+            pssm_skip_hidden=int(data.get("pssm_skip_hidden", PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN)),
+            clade_skip_max_scale=float(data.get("clade_skip_max_scale", PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE)),
+            clade_skip_hidden=int(data.get("clade_skip_hidden", PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN)),
+            boltz_skip_max_scale=float(data.get("boltz_skip_max_scale", PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE)),
+            boltz_skip_hidden=int(data.get("boltz_skip_hidden", PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN)),
+            use_gauss_dca_skip=bool(data.get("use_gauss_dca_skip", False)),
+            gauss_dca_skip_hidden=int(data.get("gauss_dca_skip_hidden", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
+            gauss_dca_skip_max_scale=float(
+                data.get("gauss_dca_skip_max_scale", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE)
+            ),
+            ctmc_k=float(data.get("ctmc_k", PVVEP04_DEFAULT_CTMC_K)),
+            js_shrink_k=float(data.get("js_shrink_k", PVVEP04_DEFAULT_JS_SHRINK_K)),
+            use_priv3d_aux=bool(data.get("use_priv3d_aux", True)),
+        )
+
+
+class _YangGamma4RatesFn(torch.autograd.Function):
+    """Differentiable Yang (1994) 4-category discrete Gamma rates in fp64 (`INV-V40-HETERO-CTMC-4`)."""
+
+    @staticmethod
+    def forward(ctx: Any, alpha: Tensor) -> Tensor:
+        a_val = float(alpha.detach().item())
+        rates_np = compute_yang_gamma4_rates_numpy(a_val)
+        ctx.alpha_val = a_val
+        ctx.out_dtype = alpha.dtype
+        ctx.out_device = alpha.device
+        return torch.tensor(rates_np, device=alpha.device, dtype=alpha.dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_rates: Tensor) -> Tensor:
+        a_val = float(ctx.alpha_val)
+        h = max(1.0e-5 * a_val, 1.0e-6)
+        r_plus = compute_yang_gamma4_rates_numpy(a_val + h)
+        r_minus = compute_yang_gamma4_rates_numpy(max(a_val - h, 1.0e-4))
+        denom = (a_val + h) - max(a_val - h, 1.0e-4)
+        dr_da = (r_plus - r_minus) / denom
+        dr_t = torch.tensor(dr_da, device=grad_rates.device, dtype=torch.float64)
+        g_alpha = (grad_rates.to(torch.float64) * dr_t).sum().to(ctx.out_dtype)
+        return g_alpha
+
+
+class _SymExpmGamma4MatvecFn(torch.autograd.Function):
+    """Exact fp64-eigh Discrete-Gamma4 reversible CTMC matvec `y_n = 0.25 * sum_q x_n exp(t_n r_q M)`.
+
+    Performs eigendecomposition of symmetric `20x20` `M` and Fréchet backward strictly in `fp64`
+    so PyTorch <-> NumPy <-> Rust parity stays `< 1e-5` (`INV-V40-HETERO-CTMC-4`).
+    """
+
+    @staticmethod
+    def forward(ctx: Any, x: Tensor, mat_m: Tensor, t: Tensor, rates: Tensor) -> Tensor:
+        x64 = x.to(torch.float64)
+        m64 = 0.5 * (mat_m.to(torch.float64) + mat_m.to(torch.float64).transpose(-1, -2))
+        t64 = t.to(torch.float64)
+        r64 = rates.to(torch.float64)
+
+        lam, vecs = torch.linalg.eigh(m64)
+        lam = lam.clamp_max(0.0)
+        x_tilde = x64 @ vecs  # [N, 20]
+        tr = t64.unsqueeze(-1) * r64.unsqueeze(0)  # [N, 4]
+        exp_q = torch.exp(tr.unsqueeze(-1) * lam.view(1, 1, NUM_AA_CHANNELS))  # [N, 4, 20]
+        exp_avg = 0.25 * exp_q.sum(dim=1)  # [N, 20]
+        y = ((x_tilde * exp_avg) @ vecs.transpose(-1, -2)).to(x.dtype)
+
+        ctx.save_for_backward(vecs, lam, x_tilde, exp_q, exp_avg, t64, r64)
+        ctx.x_dtype = x.dtype
+        ctx.m_dtype = mat_m.dtype
+        ctx.t_dtype = t.dtype
+        ctx.r_dtype = rates.dtype
+        return y
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_y: Tensor
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
+        vecs, lam, x_tilde, exp_q, exp_avg, t64, r64 = ctx.saved_tensors
+        g_tilde = grad_y.to(torch.float64) @ vecs  # [N, 20]
+
+        grad_x: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            grad_x = ((g_tilde * exp_avg) @ vecs.transpose(-1, -2)).to(ctx.x_dtype)
+
+        grad_m: Tensor | None = None
+        if ctx.needs_input_grad[1]:
+            diff_lam = lam.unsqueeze(1) - lam.unsqueeze(0)  # [20, 20]
+            near_deg = diff_lam.abs() < 1.0e-7
+            safe_diff = torch.where(near_deg, torch.ones_like(diff_lam), diff_lam)
+            w_acc = torch.zeros_like(diff_lam)
+            for q in range(4):
+                tq = t64 * r64[q]  # [N]
+                eq = exp_q[:, q, :]  # [N, 20]
+                w_off = (
+                    ((x_tilde * eq).transpose(0, 1) @ g_tilde)
+                    - (x_tilde.transpose(0, 1) @ (g_tilde * eq))
+                ) / safe_diff
+                exp_half = torch.exp(0.5 * tq.unsqueeze(-1) * lam.unsqueeze(0))
+                w_deg = (tq.unsqueeze(-1) * x_tilde * exp_half).transpose(0, 1) @ (g_tilde * exp_half)
+                w_acc = w_acc + 0.25 * torch.where(near_deg, w_deg, w_off)
+            w_sym = 0.5 * (w_acc + w_acc.transpose(0, 1))
+            grad_m = (vecs @ w_sym @ vecs.transpose(0, 1)).to(ctx.m_dtype)
+
+        grad_t: Tensor | None = None
+        if ctx.needs_input_grad[2]:
+            xg_lam = (x_tilde * g_tilde) * lam.unsqueeze(0)  # [N, 20]
+            grad_t = (0.25 * xg_lam.unsqueeze(1) * r64.view(1, 4, 1) * exp_q).sum(dim=(1, 2)).to(ctx.t_dtype)
+
+        grad_r: Tensor | None = None
+        if ctx.needs_input_grad[3]:
+            xg_lam = (x_tilde * g_tilde) * lam.unsqueeze(0)  # [N, 20]
+            grad_r = (0.25 * xg_lam.unsqueeze(1) * t64.view(-1, 1, 1) * exp_q).sum(dim=(0, 2)).to(ctx.r_dtype)
+
+        return grad_x, grad_m, grad_t, grad_r
+
+
+def compute_evo_v4_edge_features_torch(
+    nbr_idx: Tensor,  # [B, L, K] long
+    edge_mask: Tensor,  # [B, L, K] bool
+    rev_edge_slot: Tensor,  # [B, L, K] long
+    apc_mi_val: Tensor,  # [B, L, K] float32
+    gauss_dca_frob: Tensor,  # [B, L, K] float32
+    is_local_seq: Tensor,  # [B, L, K] float32
+    *,
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> Tensor:
+    """Computes fp32 `EvoTowerV4` edge features `[B, L, K, 71]` (`65` rel-pos + `6` evo scalars)."""
+    device = nbr_idx.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        _, seq_len, _ = nbr_idx.shape
+        em = edge_mask.to(torch.bool)
+        em_f = em.to(torch.float32)
+        safe_j = torch.where(em, nbr_idx.to(torch.long), torch.zeros_like(nbr_idx, dtype=torch.long))
+        safe_j = safe_j.clamp(0, max(seq_len - 1, 0))
+
+        n_pos_bins = 2 * int(max_rel_pos) + 1
+        pos_i = torch.arange(seq_len, device=device, dtype=torch.long)[None, :, None]
+        rel_pos = (safe_j - pos_i).clamp(-max_rel_pos, max_rel_pos) + max_rel_pos
+        rel_onehot = F.one_hot(rel_pos, num_classes=n_pos_bins).to(torch.float32) * em_f.unsqueeze(-1)
+
+        zero_f = torch.zeros((), device=device, dtype=torch.float32)
+        apc_clean = torch.where(em, apc_mi_val.to(torch.float32), zero_f)
+        has_apc = ((apc_clean > 0.0) & em).to(torch.float32)
+        gdca_clean = torch.where(em, gauss_dca_frob.to(torch.float32), zero_f)
+        has_gdca = ((gdca_clean > 0.0) & em).to(torch.float32)
+        local_f = torch.where(em, is_local_seq.to(torch.float32), zero_f)
+        is_recip = ((rev_edge_slot >= 0) & em).to(torch.float32)
+        scalars = torch.stack([apc_clean, has_apc, gdca_clean, has_gdca, local_f, is_recip], dim=-1)
+        return torch.cat([rel_onehot, scalars], dim=-1)
+
+
+def compute_evo_v4_edge_features_packed_torch(
+    local_pos: Tensor,  # [N_pad] long (0..L_b-1 within protein, 0 on tail)
+    nbr_local_idx: Tensor,  # [N_pad, K] long (local index in protein)
+    edge_mask: Tensor,  # [N_pad, K] bool
+    rev_edge_slot: Tensor,  # [N_pad, K] long
+    apc_mi_val: Tensor,  # [N_pad, K] float32
+    gauss_dca_frob: Tensor,  # [N_pad, K] float32
+    is_local_seq: Tensor,  # [N_pad, K] float32
+    *,
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> Tensor:
+    """Computes fp32 packed `EvoTowerV4` edge features `[N_pad, K, 71]` matching padded bit-for-bit."""
+    device = nbr_local_idx.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        em = edge_mask.to(torch.bool)
+        em_f = em.to(torch.float32)
+        n_pos_bins = 2 * int(max_rel_pos) + 1
+        rel_pos = (nbr_local_idx.to(torch.long) - local_pos.to(torch.long).unsqueeze(1)).clamp(
+            -max_rel_pos, max_rel_pos
+        ) + max_rel_pos
+        rel_pos = torch.where(em, rel_pos, torch.zeros_like(rel_pos))
+        rel_onehot = F.one_hot(rel_pos, num_classes=n_pos_bins).to(torch.float32) * em_f.unsqueeze(-1)
+
+        zero_f = torch.zeros((), device=device, dtype=torch.float32)
+        apc_clean = torch.where(em, apc_mi_val.to(torch.float32), zero_f)
+        has_apc = ((apc_clean > 0.0) & em).to(torch.float32)
+        gdca_clean = torch.where(em, gauss_dca_frob.to(torch.float32), zero_f)
+        has_gdca = ((gdca_clean > 0.0) & em).to(torch.float32)
+        local_f = torch.where(em, is_local_seq.to(torch.float32), zero_f)
+        is_recip = ((rev_edge_slot >= 0) & em).to(torch.float32)
+        scalars = torch.stack([apc_clean, has_apc, gdca_clean, has_gdca, local_f, is_recip], dim=-1)
+        return torch.cat([rel_onehot, scalars], dim=-1)
+
+
+def _segmented_global_context_gate(
+    gc: Any,
+    h: Tensor,  # [N_pad, D]
+    res_mask: Tensor,  # [N_pad] bool
+    batch_id: Tensor,  # [N_pad] long in [0, num_proteins] (tail == num_proteins)
+    num_proteins: int,
+) -> Tensor:
+    """Packed segmented `MaskedGlobalContextGate` matching padded `[B, L, D]` to `< 1e-6`."""
+    orig_dtype = h.dtype
+    with torch.amp.autocast(device_type=h.device.type, enabled=False):
+        h32 = h.to(torch.float32)
+        d = h32.shape[-1]
+        mask_f = res_mask.unsqueeze(-1).to(torch.float32)
+        bid = batch_id.to(torch.long)
+
+        sum_buf = torch.zeros((num_proteins + 1, d), device=h.device, dtype=torch.float32)
+        sum_buf.index_add_(0, bid, h32 * mask_f)
+        cnt_buf = torch.zeros((num_proteins + 1, 1), device=h.device, dtype=torch.float32)
+        cnt_buf.index_add_(0, bid, mask_f)
+        g_mean = sum_buf[:num_proteins] / cnt_buf[:num_proteins].clamp_min(1.0)
+
+        neg_fill = -1.0e9
+        h_for_max = torch.where(res_mask.unsqueeze(-1), h32, torch.full_like(h32, neg_fill))
+        max_buf = torch.full((num_proteins + 1, d), neg_fill, device=h.device, dtype=torch.float32)
+        max_buf.scatter_reduce_(0, bid.unsqueeze(-1).expand(-1, d), h_for_max, reduce="amax", include_self=True)
+        has_any = (cnt_buf[:num_proteins] > 0.5).to(torch.float32)
+        g_max = max_buf[:num_proteins] * has_any
+
+        ctx = torch.cat([g_mean, g_max], dim=-1)  # [B, 2*D]
+        gamma_raw, beta = gc.fc2(F.gelu(gc.ln(gc.fc1(ctx)))).chunk(2, dim=-1)
+        gate = 2.0 * torch.sigmoid(gamma_raw)
+
+        z_row = torch.zeros((1, d), device=h.device, dtype=torch.float32)
+        gate_ext = torch.cat([gate, z_row], dim=0)
+        beta_ext = torch.cat([beta, z_row], dim=0)
+        out = (h32 * F.embedding(bid, gate_ext) + F.embedding(bid, beta_ext)) * mask_f
+        return out.to(orig_dtype)
+
+
+def _mpnn_layer_forward_packed(
+    layer: EdgeGatedMpnnLayer,
+    h: Tensor,  # [N_pad, D]
+    e: Tensor,  # [N_pad, K, D]
+    flat_edge_idx: Tensor,  # [N_pad, K] long in [0, N_pad)
+    res_mask: Tensor,  # [N_pad] bool
+    edge_mask: Tensor,  # [N_pad, K] bool
+    batch_id: Tensor,  # [N_pad] long in [0, num_proteins]
+    num_proteins: int,
+) -> tuple[Tensor, Tensor]:
+    """Runs `EdgeGatedMpnnLayer` over WA-1 block-diagonal packed tensors with zero cross-protein bleed."""
+    res_mask_f = res_mask.unsqueeze(-1).to(h.dtype)
+    edge_mask_f = edge_mask.unsqueeze(-1).to(e.dtype)
+
+    h_n = layer.norm_node(h)
+    e_n = layer.norm_edge(e)
+    m_self = layer.w1_self(h_n).unsqueeze(1)  # [N_pad, 1, M]
+    m_nbr = F.embedding(flat_edge_idx, layer.w1_nbr(h_n))  # [N_pad, K, M]
+    m_edge = layer.w1_edge(e_n)  # [N_pad, K, M]
+    m_mid = F.gelu(layer.w2(F.gelu(m_self + m_nbr + m_edge)))
+    m_val = layer.w3(m_mid)
+    m_gate = torch.sigmoid(layer.w_gate(m_mid))
+
+    deg = edge_mask_f.sum(dim=1).clamp_min(1.0)  # [N_pad, 1]
+    dh = ((m_gate * m_val) * edge_mask_f).sum(dim=1) / deg
+    h = (h + layer.drop(dh)) * res_mask_f
+
+    h = _segmented_global_context_gate(layer.global_ctx, h, res_mask, batch_id, num_proteins)
+
+    h_ffn = layer.ffn2(layer.drop(F.gelu(layer.ffn1(layer.norm_ffn(h)))))
+    h = (h + layer.drop(h_ffn)) * res_mask_f
+
+    h_e = layer.norm_edge_node(h)
+    e_self = layer.e1_self(h_e).unsqueeze(1)
+    e_nbr = F.embedding(flat_edge_idx, layer.e1_nbr(h_e))
+    e_edge = layer.e1_edge(e_n)
+    de = layer.e2(F.gelu(e_self + e_nbr + e_edge))
+    e = (e + layer.drop(de)) * edge_mask_f
+    return h, e
+
+
+def _compute_active_tier_neff_v4_padded(node_feat: Tensor, res_mask: Tensor) -> tuple[Tensor, Tensor]:
+    """Extracts per-column `neff_col [B, L]` and protein-level `neff_prot [B]` from `EvoTowerV4` `[B, L, 238]`."""
+    with torch.amp.autocast(device_type=node_feat.device.type, enabled=False):
+        nf32 = node_feat.to(torch.float32)
+        valid_col = res_mask.to(torch.bool) & (nf32[..., EVO_V4_OFF_HAS_MSA_COL] > 0.5)
+        zeros = torch.zeros_like(nf32[..., EVO_V4_OFF_TIER_NEFF])
+        raw_log = torch.where(valid_col, nf32[..., EVO_V4_OFF_TIER_NEFF], zeros).clamp(0.0, 2.0)
+        neff_col = torch.where(valid_col, torch.expm1(6.0 * raw_log), zeros)
+        neff_prot = neff_col.max(dim=1).values
+        return neff_col, neff_prot
+
+
+def _compute_active_tier_neff_v4_packed(
+    node_feat: Tensor,  # [N_pad, 238]
+    res_mask: Tensor,  # [N_pad] bool
+    batch_id: Tensor,  # [N_pad] long in [0, num_proteins]
+    num_proteins: int,
+) -> tuple[Tensor, Tensor]:
+    """Extracts per-column `neff_col [N_pad]` and protein-level `neff_prot [B]` from packed `EvoTowerV4`."""
+    with torch.amp.autocast(device_type=node_feat.device.type, enabled=False):
+        nf32 = node_feat.to(torch.float32)
+        valid_col = res_mask.to(torch.bool) & (nf32[:, EVO_V4_OFF_HAS_MSA_COL] > 0.5)
+        zeros = torch.zeros_like(nf32[:, EVO_V4_OFF_TIER_NEFF])
+        raw_log = torch.where(valid_col, nf32[:, EVO_V4_OFF_TIER_NEFF], zeros).clamp(0.0, 2.0)
+        neff_col = torch.where(valid_col, torch.expm1(6.0 * raw_log), zeros)
+        prot_buf = torch.zeros((num_proteins + 1,), device=node_feat.device, dtype=torch.float32)
+        prot_buf.scatter_reduce_(0, batch_id.to(torch.long), neff_col, reduce="amax", include_self=True)
+        return neff_col, prot_buf[:num_proteins]
+
+
+class EvoTowerV4(nn.Module):
+    """`PVVEP04` EvoTowerV4: 5-shell Hellinger, Discrete-Gamma4 CTMC, Global Rank-8 Hopfield, & optional Arm B GaussDCA."""
+
+    def __init__(self, cfg: EvoTowerV4Config) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.hidden_dim
+        eps = cfg.ln_eps
+        mpnn_cfg = cfg.as_mpnn_cfg()
+
+        self.node_proj = nn.Linear(cfg.node_in_dim, d)
+        self.node_ln = Fp32LayerNorm(d, eps=eps)
+        self.edge_proj = nn.Linear(cfg.edge_in_dim, d)
+        self.edge_ln = Fp32LayerNorm(d, eps=eps)
+
+        self.layers = nn.ModuleList([EdgeGatedMpnnLayer(mpnn_cfg) for _ in range(cfg.num_layers)])
+
+        self.out_node_ln = Fp32LayerNorm(d, eps=eps)
+        self.out_edge_ln = Fp32LayerNorm(d, eps=eps)
+
+        # Site field + Low-Rank r=8 local bilinear Potts head
+        self.head_h = nn.Linear(d, NUM_AA_CHANNELS)
+        self.head_j1 = nn.Linear(d, cfg.j_head_hidden)
+        r = int(cfg.j_low_rank)
+        sym_dim = (r * (r + 1)) // 2
+        anti_dim = (r * (r - 1)) // 2
+        self.j_u = nn.Parameter(torch.randn(NUM_AA_CHANNELS, r) * (float(r) ** -0.5))
+        self.head_c_sym = nn.Linear(cfg.j_head_hidden, sym_dim, bias=True)
+        self.head_c_anti = nn.Linear(cfg.j_head_hidden, anti_dim, bias=False) if anti_dim > 0 else None
+        self.triu_r = TriuSymSkewIndex(r)
+
+        # Global Rank-8 Hopfield / RBM mode (`INV-V40-HOPFIELD-GAUGE-5`)
+        self.head_hopfield = nn.Linear(d, NUM_AA_CHANNELS * int(cfg.hopfield_rank))
+        self.hopfield_gamma_raw = nn.Parameter(torch.full((int(cfg.hopfield_rank),), -2.0))
+
+        # Affine Durbin indel HMM & 20-AA insertion heads
+        self.head_indel_hmm = nn.Linear(d, NUM_INDEL_HMM_CHANNELS)
+        self.head_ins_aa = nn.Linear(d, NUM_AA_CHANNELS)
+
+        # 1. Discrete-Gamma4 heterotachy reversible CTMC 5-shell skip (`INV-V40-HETERO-CTMC-4`)
+        self.pssm_shell_logits = nn.Parameter(torch.zeros(NUM_PHYLO_SHELLS_V4))
+        self.pssm_gate_fc1 = nn.Linear(EVO_V4_SKIP_GATE_IN_DIM, cfg.pssm_skip_hidden)
+        self.pssm_gate_fc2 = nn.Linear(cfg.pssm_skip_hidden, 1)
+        nn.init.constant_(self.pssm_gate_fc2.bias, -1.1)
+
+        pi_init, s_raw_init = _build_blosum62_ctmc_init()
+        self.ctmc_pi_logits = nn.Parameter(pi_init)
+        self.ctmc_s_raw_sym = nn.Parameter(s_raw_init)
+        # alpha = softplus(ctmc_alpha_raw) + 0.1 -> 1.0 at init; tau = [log(expm1(1.0)), 0, 0] -> softplus=1.0
+        self.ctmc_alpha_raw = nn.Parameter(torch.tensor(math.log(math.expm1(0.9)), dtype=torch.float32))
+        self.ctmc_tau = nn.Parameter(torch.tensor([math.log(math.expm1(1.0)), 0.0, 0.0], dtype=torch.float32))
+        off_idx, off_mask = _build_ctmc_offdiag_buffers()
+        self.register_buffer("_ctmc_offdiag_idx", off_idx, persistent=False)
+        self.register_buffer("_ctmc_offdiag_mask", off_mask, persistent=False)
+
+        # 2. Clade-jump / clade-depth skip (`10 -> 16 -> 2`, tanh)
+        self.clade_gate_fc1 = nn.Linear(EVO_V4_SKIP_GATE_IN_DIM, cfg.clade_skip_hidden)
+        self.clade_gate_fc2 = nn.Linear(cfg.clade_skip_hidden, 2)
+        nn.init.zeros_(self.clade_gate_fc2.bias)
+
+        # 3. Boltzmann-LOO (b4, b16) + E_ind skip (`10 -> 16 -> 3`, sigmoid)
+        self.boltz_gate_fc1 = nn.Linear(EVO_V4_SKIP_GATE_IN_DIM, cfg.boltz_skip_hidden)
+        self.boltz_gate_fc2 = nn.Linear(cfg.boltz_skip_hidden, 3)
+        nn.init.constant_(self.boltz_gate_fc2.bias, -1.1)
+
+        # 4. Optional Arm B GaussDCA analytical pairwise skip (`10 -> 16 -> 1`, sigmoid)
+        if cfg.use_gauss_dca_skip:
+            self.gauss_dca_gate_fc1: nn.Linear | None = nn.Linear(EVO_V4_SKIP_GATE_IN_DIM, cfg.gauss_dca_skip_hidden)
+            self.gauss_dca_gate_fc2: nn.Linear | None = nn.Linear(cfg.gauss_dca_skip_hidden, 1)
+            nn.init.constant_(self.gauss_dca_gate_fc2.bias, -1.1)
+        else:
+            self.gauss_dca_gate_fc1 = None
+            self.gauss_dca_gate_fc2 = None
+
+        # 9 training-only privileged 3D/biophysical aux heads (dropped at .pvvep export -> 0 B runtime)
+        if cfg.use_priv3d_aux:
+            self.aux_interface: nn.Linear | None = nn.Linear(d, 1)
+            self.aux_func_sites: nn.Linear | None = nn.Linear(d, VEP_NUM_FUNC_SITE_CHANNELS)
+            self.aux_dynamics: nn.Linear | None = nn.Linear(d, 2)
+            self.aux_pvtopo: nn.Linear | None = nn.Linear(d, NUM_PVTOPO_STATES)
+            self.aux_phylo_rate: nn.Linear | None = nn.Linear(d, NUM_KINGDOM_RATE_CHANNELS)
+            self.aux_burial_hse: nn.Linear | None = nn.Linear(d, 2)
+            self.aux_dssp_ss: nn.Linear | None = nn.Linear(d, 4)
+            self.aux_gnm_dynamics: nn.Linear | None = nn.Linear(d, NUM_GNM_DYNAMICS_CHANNELS)
+            self.aux_phys_ddg: nn.Linear | None = nn.Linear(d, NUM_AA_CHANNELS)
+        else:
+            self.aux_interface = None
+            self.aux_func_sites = None
+            self.aux_dynamics = None
+            self.aux_pvtopo = None
+            self.aux_phylo_rate = None
+            self.aux_burial_hse = None
+            self.aux_dssp_ss = None
+            self.aux_gnm_dynamics = None
+            self.aux_phys_ddg = None
+
+    def _compute_skip_gate_in_and_cross_means(self, nf32: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Builds 10-dim skip-gate input `[shell_neff(5), tier_neff(1), t_jet(1), gap_frac(1), mean_jsd, mean_dH]`."""
+        sh_pres = nf32[..., EVO_V4_OFF_SHELL_PRESENT : EVO_V4_OFF_SHELL_PRESENT + NUM_PHYLO_SHELLS_V4] > 0.5
+        pair_pres = (sh_pres[..., :-1] & sh_pres[..., 1:]).to(torch.float32)  # [..., 4]
+        pair_cnt = pair_pres.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        jsd = nf32[..., EVO_V4_OFF_CROSS_JSD : EVO_V4_OFF_CROSS_JSD + 4]
+        dh = nf32[..., EVO_V4_OFF_CROSS_DH : EVO_V4_OFF_CROSS_DH + 4]
+        mean_jsd = (jsd * pair_pres).sum(dim=-1, keepdim=True) / pair_cnt
+        mean_dh = (dh * pair_pres).sum(dim=-1, keepdim=True) / pair_cnt
+        gate_in = torch.cat(
+            (
+                nf32[..., EVO_V4_OFF_SHELL_NEFF : EVO_V4_OFF_SHELL_NEFF + NUM_PHYLO_SHELLS_V4],  # 5
+                nf32[..., EVO_V4_OFF_TIER_NEFF : EVO_V4_OFF_TIER_NEFF + 1],  # 1
+                nf32[..., EVO_V4_OFF_TIER_SCALARS : EVO_V4_OFF_TIER_SCALARS + 1],  # t_jet (1)
+                nf32[..., EVO_V4_OFF_TIER_SCALARS + 2 : EVO_V4_OFF_TIER_SCALARS + 3],  # gap_frac (1)
+                mean_jsd,  # 1
+                mean_dh,  # 1
+            ),
+            dim=-1,
+        )
+        return gate_in, mean_jsd.squeeze(-1), mean_dh.squeeze(-1)
+
+    def _compute_all_site_skips(
+        self,
+        node_feat: Tensor,  # [..., 238]
+        res_mask: Tensor,  # [...] bool
+        neff_col: Tensor,  # [...] fp32
+    ) -> tuple[Tensor, Tensor]:
+        """Computes combined fp32 site skips (Discrete-Gamma4 CTMC + Clade + Boltz+E_ind) & gate_in."""
+        with torch.amp.autocast(device_type=node_feat.device.type, enabled=False):
+            nf32 = node_feat.to(torch.float32)
+            rm = res_mask.to(torch.bool)
+            has_col = nf32[..., EVO_V4_OFF_HAS_MSA_COL] > 0.5
+            gate_in, mean_jsd, mean_dh = self._compute_skip_gate_in_and_cross_means(nf32)
+
+            # 1. Discrete-Gamma4 Heterotachy Reversible CTMC skip on Hellinger 5-shell simplex p = (sqrt_p)^2
+            lead_shape = nf32.shape[:-1]
+            shells_sqrt = nf32[..., : NUM_PHYLO_SHELLS_V4 * NUM_AA_CHANNELS].reshape(
+                *lead_shape, NUM_PHYLO_SHELLS_V4, NUM_AA_CHANNELS
+            )
+            shells = (shells_sqrt * shells_sqrt).clamp_min(0.0)
+            shell_present = nf32[..., EVO_V4_OFF_SHELL_PRESENT : EVO_V4_OFF_SHELL_PRESENT + NUM_PHYLO_SHELLS_V4] > 0.5
+            any_shell = shell_present.any(dim=-1)
+            active_ctmc = rm & has_col & any_shell
+
+            sh_logits = self.pssm_shell_logits.to(torch.float32).view(*([1] * len(lead_shape)), NUM_PHYLO_SHELLS_V4)
+            masked_logits = torch.where(
+                shell_present,
+                sh_logits.expand(*lead_shape, NUM_PHYLO_SHELLS_V4),
+                torch.full((*lead_shape, NUM_PHYLO_SHELLS_V4), -1.0e9, device=nf32.device, dtype=torch.float32),
+            )
+            w_sh = F.softmax(masked_logits, dim=-1) * shell_present.to(torch.float32)
+            w_sh = w_sh / w_sh.sum(dim=-1, keepdim=True).clamp_min(1.0e-8)
+
+            p_bar = (shells * w_sh.unsqueeze(-1)).sum(dim=-2).clamp_min(0.0)
+            p_sum = p_bar.sum(dim=-1, keepdim=True)
+            p_norm = torch.where(
+                p_sum > 1.0e-6,
+                p_bar / p_sum.clamp_min(1.0e-6),
+                torch.full_like(p_bar, 1.0 / float(NUM_AA_CHANNELS)),
+            )
+
+            gap_frac = nf32[..., EVO_V4_OFF_TIER_SCALARS + 2].clamp(0.0, 1.0)
+            neff_site = neff_col.to(torch.float32) * (1.0 - gap_frac)
+            k_ctmc = float(self.cfg.ctmc_k)
+            tau = self.ctmc_tau.to(torch.float32)
+            tau_scale = F.softplus(tau[0] + tau[1] * mean_jsd + tau[2] * mean_dh)
+            t_i = (k_ctmc / (neff_site + k_ctmc)) * tau_scale
+
+            alpha = F.softplus(self.ctmc_alpha_raw.to(torch.float32)) + 0.1
+            rates = _YangGamma4RatesFn.apply(alpha)
+
+            pi, m_mat = _build_ctmc_pi_and_m(
+                self.ctmc_pi_logits,
+                self.ctmc_s_raw_sym,
+                self._ctmc_offdiag_idx,
+                self._ctmc_offdiag_mask,
+            )
+            pi_sqrt = torch.sqrt(pi)
+            pi_inv_sqrt = torch.rsqrt(pi)
+            x_flat = (p_norm * pi_inv_sqrt).reshape(-1, NUM_AA_CHANNELS)
+            t_flat = t_i.reshape(-1)
+            y_flat = _SymExpmGamma4MatvecFn.apply(x_flat, m_mat, t_flat, rates)
+            p_smooth = (y_flat.reshape(*lead_shape, NUM_AA_CHANNELS) * pi_sqrt).clamp_min(0.0)
+
+            log_p = torch.log(p_smooth + float(self.cfg.pssm_skip_eps))
+            log_p_c = log_p - log_p.mean(dim=-1, keepdim=True)
+            g_pssm = float(self.cfg.pssm_skip_max_scale) * torch.sigmoid(
+                self.pssm_gate_fc2(F.gelu(self.pssm_gate_fc1(gate_in)))
+            )
+            ctmc_skip = (g_pssm * log_p_c) * active_ctmc.unsqueeze(-1).to(torch.float32)
+
+            # 2. Clade-jump + Clade-depth signed skip
+            c_jump = nf32[..., EVO_V4_OFF_CLADE_JUMP : EVO_V4_OFF_CLADE_JUMP + NUM_AA_CHANNELS]
+            c_depth = nf32[..., EVO_V4_OFF_CLADE_DEPTH : EVO_V4_OFF_CLADE_DEPTH + NUM_AA_CHANNELS]
+            act_j = (rm & has_col & (c_jump.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
+            act_d = (rm & has_col & (c_depth.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
+            g_clade = float(self.cfg.clade_skip_max_scale) * torch.tanh(
+                self.clade_gate_fc2(F.gelu(self.clade_gate_fc1(gate_in)))
+            )
+            clade_skip = (
+                g_clade[..., 0:1] * ((c_jump - c_jump.mean(dim=-1, keepdim=True)) * act_j)
+                + g_clade[..., 1:2] * ((c_depth - c_depth.mean(dim=-1, keepdim=True)) * act_d)
+            )
+
+            # 3. Boltzmann-LOO (b4, b16) + E_ind non-negative bounded skip
+            b4 = nf32[..., EVO_V4_OFF_BOLTZ_B4 : EVO_V4_OFF_BOLTZ_B4 + NUM_AA_CHANNELS]
+            b16 = nf32[..., EVO_V4_OFF_BOLTZ_B16 : EVO_V4_OFF_BOLTZ_B16 + NUM_AA_CHANNELS]
+            e_ind = nf32[..., EVO_V4_OFF_E_IND : EVO_V4_OFF_E_IND + NUM_AA_CHANNELS]
+            act_b4 = (rm & has_col & (b4.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
+            act_b16 = (rm & has_col & (b16.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
+            act_ind = (rm & has_col & (e_ind.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
+            g_boltz = float(self.cfg.boltz_skip_max_scale) * torch.sigmoid(
+                self.boltz_gate_fc2(F.gelu(self.boltz_gate_fc1(gate_in)))
+            )
+            boltz_skip = (
+                g_boltz[..., 0:1] * ((b4 - b4.mean(dim=-1, keepdim=True)) * act_b4)
+                + g_boltz[..., 1:2] * ((b16 - b16.mean(dim=-1, keepdim=True)) * act_b16)
+                + g_boltz[..., 2:3] * ((e_ind - e_ind.mean(dim=-1, keepdim=True)) * act_ind)
+            )
+
+            h_skip_raw = ctmc_skip + clade_skip + boltz_skip
+            h_skip = (h_skip_raw - h_skip_raw.mean(dim=-1, keepdim=True)) * rm.unsqueeze(-1).to(torch.float32)
+            return h_skip, gate_in
+
+    def _compute_gauss_dca_site_gate(self, nf32: Tensor, res_mask: Tensor, gate_in: Tensor) -> Tensor:
+        """Computes per-site Arm B GaussDCA gate `[...]` in `[0, gauss_dca_skip_max_scale]`."""
+        assert self.gauss_dca_gate_fc1 is not None and self.gauss_dca_gate_fc2 is not None
+        active = (
+            res_mask.to(torch.bool)
+            & (nf32[..., EVO_V4_OFF_HAS_MSA_COL] > 0.5)
+            & (nf32[..., EVO_V4_OFF_GAUSS_DCA_SUMMARY] > 0.5)
+        )
+        g = float(self.cfg.gauss_dca_skip_max_scale) * torch.sigmoid(
+            self.gauss_dca_gate_fc2(F.gelu(self.gauss_dca_gate_fc1(gate_in))).squeeze(-1)
+        )
+        return g * active.to(torch.float32)
+
+    def _compute_canonical_lowrank_j(
+        self,
+        e_flat: Tensor,  # [N_edges, D]
+        pair_e_fwd: Tensor,  # [P] long
+        pair_e_rev: Tensor,  # [P] long
+        pair_mask: Tensor,  # [P] bool
+    ) -> tuple[Tensor, Tensor]:
+        """Computes low-rank centered bilinear `(U_dc [20, r], C_p [P, r, r])` in fp32."""
+        with torch.amp.autocast(device_type=e_flat.device.type, enabled=False):
+            e32 = e_flat.to(torch.float32)
+            p_cnt = int(pair_e_fwd.shape[0])
+            u_raw = self.j_u.to(torch.float32)
+            u_dc = u_raw - u_raw.mean(dim=0, keepdim=True)
+            if p_cnt == 0:
+                r = int(self.cfg.j_low_rank)
+                return u_dc, torch.zeros((0, r, r), device=e_flat.device, dtype=torch.float32)
+            e_both = F.embedding(torch.cat([pair_e_fwd, pair_e_rev], dim=0), e32)
+            u_both = F.gelu(self.head_j1(e_both))
+            u_fwd = u_both[:p_cnt]
+            u_rev = u_both[p_cnt:]
+            u_plus = 0.5 * (u_fwd + u_rev)
+            c_sym = self.head_c_sym(u_plus)
+            c_anti = self.head_c_anti(0.5 * (u_fwd - u_rev)) if self.head_c_anti is not None else None
+            c_p = self.triu_r.reconstruct(c_sym, c_anti) * pair_mask.to(torch.float32)[:, None, None]
+            return u_dc, c_p
+
+    def _compute_aux_heads(self, h32: Tensor, res_mask: Tensor) -> dict[str, Tensor]:
+        assert self.aux_interface is not None
+        assert self.aux_func_sites is not None
+        assert self.aux_dynamics is not None
+        assert self.aux_pvtopo is not None
+        assert self.aux_phylo_rate is not None
+        assert self.aux_burial_hse is not None
+        assert self.aux_dssp_ss is not None
+        assert self.aux_gnm_dynamics is not None
+        assert self.aux_phys_ddg is not None
+        rm_f = res_mask.unsqueeze(-1).to(torch.float32)
+        return {
+            "interface_logits": self.aux_interface(h32).squeeze(-1) * res_mask.to(torch.float32),
+            "func_site_logits": self.aux_func_sites(h32) * rm_f,
+            "dynamics_pred": self.aux_dynamics(h32) * rm_f,
+            "pvtopo_logits": self.aux_pvtopo(h32) * rm_f,
+            "phylo_rate_pred": self.aux_phylo_rate(h32) * rm_f,
+            "burial_hse_pred": self.aux_burial_hse(h32) * rm_f,
+            "dssp_ss_logits": self.aux_dssp_ss(h32) * rm_f,
+            "gnm_dynamics_pred": self.aux_gnm_dynamics(h32) * rm_f,
+            "phys_ddg_pred": self.aux_phys_ddg(h32) * rm_f,
+        }
+
+    def encode_backbone(
+        self,
+        node_feat: Tensor,  # [B, L, 238]
+        nbr_idx: Tensor,  # [B, L, K] long
+        res_mask: Tensor,  # [B, L] bool
+        edge_mask: Tensor,  # [B, L, K] bool
+        rev_edge_slot: Tensor,  # [B, L, K] long
+        apc_mi_val: Tensor,  # [B, L, K] float32
+        gauss_dca_frob: Tensor,  # [B, L, K] float32
+        is_local_seq: Tensor,  # [B, L, K] float32
+    ) -> tuple[Tensor, Tensor]:
+        rm = res_mask.to(torch.bool)
+        em = edge_mask.to(torch.bool)
+        node_in = node_feat.to(torch.float32) * rm.unsqueeze(-1).to(torch.float32)
+        edge_in = compute_evo_v4_edge_features_torch(
+            nbr_idx=nbr_idx,
+            edge_mask=em,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            max_rel_pos=self.cfg.max_rel_pos,
+        )
+        h = self.node_ln(self.node_proj(node_in)) * rm.unsqueeze(-1).to(torch.float32)
+        e = self.edge_ln(self.edge_proj(edge_in)) * em.unsqueeze(-1).to(torch.float32)
+        flat_edge_idx = _build_flat_edge_idx(nbr_idx, em)
+        for layer in self.layers:
+            h, e = layer(h, e, nbr_idx, rm, em, flat_edge_idx=flat_edge_idx)
+        h_out = self.out_node_ln(h) * rm.unsqueeze(-1).to(h.dtype)
+        e_out = self.out_edge_ln(e) * em.unsqueeze(-1).to(e.dtype)
+        return h_out, e_out
+
+    def encode_backbone_packed(
+        self,
+        node_feat: Tensor,  # [N_pad, 238]
+        local_pos: Tensor,  # [N_pad] long
+        nbr_local_idx: Tensor,  # [N_pad, K] long
+        flat_edge_idx: Tensor,  # [N_pad, K] long
+        res_mask: Tensor,  # [N_pad] bool
+        edge_mask: Tensor,  # [N_pad, K] bool
+        rev_edge_slot: Tensor,  # [N_pad, K] long
+        apc_mi_val: Tensor,  # [N_pad, K] float32
+        gauss_dca_frob: Tensor,  # [N_pad, K] float32
+        is_local_seq: Tensor,  # [N_pad, K] float32
+        batch_id: Tensor,  # [N_pad] long in [0, num_proteins]
+        num_proteins: int,
+    ) -> tuple[Tensor, Tensor]:
+        rm = res_mask.to(torch.bool)
+        em = edge_mask.to(torch.bool)
+        node_in = node_feat.to(torch.float32) * rm.unsqueeze(-1).to(torch.float32)
+        edge_in = compute_evo_v4_edge_features_packed_torch(
+            local_pos=local_pos,
+            nbr_local_idx=nbr_local_idx,
+            edge_mask=em,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            max_rel_pos=self.cfg.max_rel_pos,
+        )
+        h = self.node_ln(self.node_proj(node_in)) * rm.unsqueeze(-1).to(torch.float32)
+        e = self.edge_ln(self.edge_proj(edge_in)) * em.unsqueeze(-1).to(torch.float32)
+        for layer in self.layers:
+            h, e = _mpnn_layer_forward_packed(layer, h, e, flat_edge_idx, rm, em, batch_id, num_proteins)
+        h_out = self.out_node_ln(h) * rm.unsqueeze(-1).to(h.dtype)
+        e_out = self.out_edge_ln(e) * em.unsqueeze(-1).to(e.dtype)
+        return h_out, e_out
+
+    def forward_packed(
+        self,
+        batch: dict[str, Any],
+        *,
+        return_aux: bool = False,
+        materialize_dense_j: bool = False,
+    ) -> TowerV2Outputs:
+        """WA-1 uncapped block-diagonal packed forward (`[N_pad, ...]`, zero padding waste)."""
+        res_mask = batch["res_mask"].to(torch.bool)
+        edge_mask = batch["edge_mask"].to(torch.bool)
+        batch_id = batch["batch_id"].to(torch.long)
+        num_proteins = int(batch["num_proteins"])
+        k = int(batch["nbr_local_idx"].shape[1])
+        n_pad = int(res_mask.shape[0])
+
+        h_out, e_out = self.encode_backbone_packed(
+            node_feat=batch["node_feat"],
+            local_pos=batch["local_pos"],
+            nbr_local_idx=batch["nbr_local_idx"],
+            flat_edge_idx=batch["flat_edge_idx"],
+            res_mask=res_mask,
+            edge_mask=edge_mask,
+            rev_edge_slot=batch["rev_edge_slot"],
+            apc_mi_val=batch["apc_mi_val"],
+            gauss_dca_frob=batch["gauss_dca_frob"],
+            is_local_seq=batch["is_local_seq"],
+            batch_id=batch_id,
+            num_proteins=num_proteins,
+        )
+
+        with torch.amp.autocast(device_type=h_out.device.type, enabled=False):
+            rm_f = res_mask.unsqueeze(-1).to(torch.float32)
+            h32 = h_out.to(torch.float32)
+            nf32 = batch["node_feat"].to(torch.float32)
+            neff_col, neff_prot = _compute_active_tier_neff_v4_packed(nf32, res_mask, batch_id, num_proteins)
+
+            h_gnn_raw = self.head_h(h32)
+            h_gnn = (h_gnn_raw - h_gnn_raw.mean(dim=-1, keepdim=True)) * rm_f
+
+            pair_e_fwd = batch["pair_e_fwd"].to(torch.long)
+            pair_e_rev = batch["pair_e_rev"].to(torch.long)
+            pair_b = batch["pair_b"].to(torch.long)
+            pair_mask = batch["pair_mask"].to(torch.bool)
+
+            j_u_dc, j_c_p_unshrunk = self._compute_canonical_lowrank_j(
+                e_out.reshape(n_pad * k, -1), pair_e_fwd, pair_e_rev, pair_mask
+            )
+            k_js = float(self.cfg.js_shrink_k)
+            s_j_b = neff_prot / (neff_prot + k_js)  # [B]
+            s_j_p = s_j_b.index_select(0, pair_b) if pair_b.numel() > 0 else s_j_b.new_zeros((0,))
+            j_c_p = j_c_p_unshrunk * s_j_p[:, None, None]
+
+            h_skip, gate_in = self._compute_all_site_skips(nf32, res_mask, neff_col)
+            h_i = h_gnn + h_skip
+
+            # Global Rank-8 Hopfield loadings & per-protein gamma_eff = gamma * s_j / sqrt(L_b)
+            r_phy = int(self.cfg.hopfield_rank)
+            w_raw = self.head_hopfield(h32).reshape(n_pad, NUM_AA_CHANNELS, r_phy)
+            hopfield_w = (w_raw - w_raw.mean(dim=-2, keepdim=True)) * rm_f.unsqueeze(-1)
+            lengths_f = batch["lengths"].to(device=h_out.device, dtype=torch.float32).clamp_min(1.0)
+            gamma = F.softplus(self.hopfield_gamma_raw.to(torch.float32))  # [r_phy]
+            hopfield_gamma_eff = gamma.unsqueeze(0) * (s_j_b / torch.sqrt(lengths_f)).unsqueeze(-1)  # [B, r_phy]
+
+            # Optional Arm B GaussDCA pair-averaged gate * s_j
+            gdca_pair_scale_eff: Tensor | None = None
+            if self.cfg.use_gauss_dca_skip:
+                g_site = self._compute_gauss_dca_site_gate(nf32, res_mask, gate_in)  # [N_pad]
+                gdca_u = batch["gdca_u"].to(torch.long)
+                gdca_v = batch["gdca_v"].to(torch.long)
+                gdca_b = batch["gdca_b"].to(torch.long)
+                if gdca_u.numel() > 0:
+                    g_pair = 0.5 * (g_site.index_select(0, gdca_u) + g_site.index_select(0, gdca_v))
+                    gdca_pair_scale_eff = g_pair * s_j_b.index_select(0, gdca_b)
+                else:
+                    gdca_pair_scale_eff = g_site.new_zeros((0,))
+
+            j_ij: Tensor | None = None
+            if materialize_dense_j:
+                j_ij = torch.zeros((n_pad * k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), device=h_out.device, dtype=torch.float32)
+                if pair_e_fwd.numel() > 0:
+                    j_p_mat = torch.matmul(
+                        torch.matmul(j_u_dc.unsqueeze(0), j_c_p),
+                        j_u_dc.transpose(0, 1).unsqueeze(0),
+                    ) * pair_mask.to(torch.float32)[:, None, None]
+                    j_ij.index_add_(0, pair_e_fwd, j_p_mat)
+                    j_ij.index_add_(0, pair_e_rev, j_p_mat.transpose(-1, -2))
+                if self.cfg.use_gauss_dca_skip and gdca_pair_scale_eff is not None and gdca_pair_scale_eff.numel() > 0:
+                    gdca_e_fwd = batch["gdca_e_fwd"].to(torch.long)
+                    gdca_e_rev = batch["gdca_e_rev"].to(torch.long)
+                    gdca_j = batch["gdca_j"].to(torch.float32) * gdca_pair_scale_eff[:, None, None]
+                    j_ij.index_add_(0, gdca_e_fwd, gdca_j)
+                    j_ij.index_add_(0, gdca_e_rev, gdca_j.transpose(-1, -2))
+                j_ij = j_ij.reshape(n_pad, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+
+            indel_hmm_logits = self.head_indel_hmm(h32) * rm_f
+            ins_aa_logits = self.head_ins_aa(h32) * rm_f
+            aux_dict = self._compute_aux_heads(h32, res_mask) if (return_aux and self.cfg.use_priv3d_aux) else {}
+
+        return TowerV2Outputs(
+            h_i=h_i,
+            J_ij=j_ij,
+            indel_hmm_logits=indel_hmm_logits,
+            ins_aa_logits=ins_aa_logits,
+            aux=aux_dict,
+            h_gnn=h_gnn,
+            h_skip=h_skip,
+            j_u_dc=j_u_dc,
+            j_c_p=j_c_p,
+            j_c_p_unshrunk=j_c_p_unshrunk,
+            hopfield_w=hopfield_w,
+            hopfield_gamma_eff=hopfield_gamma_eff,
+            gdca_pair_scale_eff=gdca_pair_scale_eff,
+            is_packed=True,
+        )
+
+    def forward(
+        self,
+        batch: dict[str, Any],
+        *,
+        return_aux: bool = False,
+        materialize_dense_j: bool | None = None,
+    ) -> TowerV2Outputs:
+        """Pure-MSA `EvoTowerV4` forward (auto-dispatches packed vs padded `[B, L]`)."""
+        if bool(batch.get("is_packed", False)):
+            do_mat = False if materialize_dense_j is None else bool(materialize_dense_j)
+            return self.forward_packed(batch, return_aux=return_aux, materialize_dense_j=do_mat)
+
+        res_mask = batch["res_mask"].to(torch.bool)
+        nbr_idx = batch["nbr_idx"]
+        edge_mask = batch["edge_mask"].to(torch.bool)
+        rev_edge_slot = batch["rev_edge_slot"]
+        bsz, seq_len, k = nbr_idx.shape
+
+        h_out, e_out = self.encode_backbone(
+            node_feat=batch["node_feat"],
+            nbr_idx=nbr_idx,
+            res_mask=res_mask,
+            edge_mask=edge_mask,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=batch["apc_mi_val"],
+            gauss_dca_frob=batch["gauss_dca_frob"],
+            is_local_seq=batch["is_local_seq"],
+        )
+
+        do_materialize = (not self.training) if materialize_dense_j is None else bool(materialize_dense_j)
+        with torch.amp.autocast(device_type=h_out.device.type, enabled=False):
+            rm_f = res_mask.unsqueeze(-1).to(torch.float32)
+            h32 = h_out.to(torch.float32)
+            nf32 = batch["node_feat"].to(torch.float32)
+            neff_col, neff_prot = _compute_active_tier_neff_v4_padded(nf32, res_mask)
+
+            h_gnn_raw = self.head_h(h32)
+            h_gnn = (h_gnn_raw - h_gnn_raw.mean(dim=-1, keepdim=True)) * rm_f
+
+            if "pair_e_fwd" in batch and "pair_e_rev" in batch and "pair_b" in batch and "pair_mask" in batch:
+                pair_e_fwd = batch["pair_e_fwd"].to(torch.long)
+                pair_e_rev = batch["pair_e_rev"].to(torch.long)
+                pair_b = batch["pair_b"].to(torch.long)
+                pair_mask = batch["pair_mask"].to(torch.bool)
+            else:
+                pairs = _extract_canonical_reciprocal_pairs_torch(nbr_idx, rev_edge_slot, edge_mask)
+                pair_e_fwd = pairs["pair_e_fwd"]
+                pair_e_rev = pairs["pair_e_rev"]
+                pair_b = pairs["pair_b"]
+                pair_mask = pairs["pair_mask"]
+
+            j_u_dc, j_c_p_unshrunk = self._compute_canonical_lowrank_j(
+                e_out.reshape(bsz * seq_len * k, -1), pair_e_fwd, pair_e_rev, pair_mask
+            )
+            k_js = float(self.cfg.js_shrink_k)
+            s_j_b = neff_prot / (neff_prot + k_js)  # [B]
+            s_j_p = s_j_b.index_select(0, pair_b) if pair_b.numel() > 0 else s_j_b.new_zeros((0,))
+            j_c_p = j_c_p_unshrunk * s_j_p[:, None, None]
+
+            h_skip, gate_in = self._compute_all_site_skips(nf32, res_mask, neff_col)
+            h_i = h_gnn + h_skip
+
+            # Global Rank-8 Hopfield loadings & per-protein gamma_eff
+            r_phy = int(self.cfg.hopfield_rank)
+            w_raw = self.head_hopfield(h32).reshape(bsz, seq_len, NUM_AA_CHANNELS, r_phy)
+            hopfield_w = (w_raw - w_raw.mean(dim=-2, keepdim=True)) * rm_f.unsqueeze(-1)
+            lengths_f = res_mask.to(torch.float32).sum(dim=1).clamp_min(1.0)
+            gamma = F.softplus(self.hopfield_gamma_raw.to(torch.float32))
+            hopfield_gamma_eff = gamma.unsqueeze(0) * (s_j_b / torch.sqrt(lengths_f)).unsqueeze(-1)  # [B, r_phy]
+
+            gdca_pair_scale_eff: Tensor | None = None
+            if self.cfg.use_gauss_dca_skip:
+                g_site = self._compute_gauss_dca_site_gate(nf32, res_mask, gate_in)  # [B, L]
+                g_flat = g_site.reshape(-1)
+                gdca_u = batch["gdca_u"].to(torch.long) if "gdca_u" in batch else g_flat.new_zeros((0,), dtype=torch.long)
+                gdca_v = batch["gdca_v"].to(torch.long) if "gdca_v" in batch else g_flat.new_zeros((0,), dtype=torch.long)
+                gdca_b = batch["gdca_b"].to(torch.long) if "gdca_b" in batch else g_flat.new_zeros((0,), dtype=torch.long)
+                if gdca_u.numel() > 0:
+                    g_pair = 0.5 * (g_flat.index_select(0, gdca_u) + g_flat.index_select(0, gdca_v))
+                    gdca_pair_scale_eff = g_pair * s_j_b.index_select(0, gdca_b)
+                else:
+                    gdca_pair_scale_eff = g_site.new_zeros((0,))
+
+            j_ij: Tensor | None = None
+            j_ij_unshrunk: Tensor | None = None
+            if do_materialize:
+                if pair_e_fwd.numel() > 0:
+                    j_p_mat = torch.matmul(
+                        torch.matmul(j_u_dc.unsqueeze(0), j_c_p),
+                        j_u_dc.transpose(0, 1).unsqueeze(0),
+                    )
+                    j_ij = scatter_canonical_j_to_dense_masked(
+                        j_p_mat, pair_e_fwd, pair_e_rev, pair_mask, bsz, seq_len, k
+                    )
+                    j_p_un = torch.matmul(
+                        torch.matmul(j_u_dc.unsqueeze(0), j_c_p_unshrunk),
+                        j_u_dc.transpose(0, 1).unsqueeze(0),
+                    )
+                    j_ij_unshrunk = scatter_canonical_j_to_dense_masked(
+                        j_p_un, pair_e_fwd, pair_e_rev, pair_mask, bsz, seq_len, k
+                    )
+                else:
+                    j_ij = torch.zeros((bsz, seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), device=h_out.device, dtype=torch.float32)
+                    j_ij_unshrunk = j_ij
+
+                if self.cfg.use_gauss_dca_skip and gdca_pair_scale_eff is not None and gdca_pair_scale_eff.numel() > 0:
+                    gdca_e_fwd = batch["gdca_e_fwd"].to(torch.long)
+                    gdca_e_rev = batch["gdca_e_rev"].to(torch.long)
+                    gdca_j = batch["gdca_j"].to(torch.float32) * gdca_pair_scale_eff[:, None, None]
+                    j_flat = j_ij.reshape(bsz * seq_len * k, NUM_AA_CHANNELS, NUM_AA_CHANNELS).clone()
+                    j_flat.index_add_(0, gdca_e_fwd, gdca_j)
+                    j_flat.index_add_(0, gdca_e_rev, gdca_j.transpose(-1, -2))
+                    j_ij = j_flat.reshape(bsz, seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+
+            indel_hmm_logits = self.head_indel_hmm(h32) * rm_f
+            ins_aa_logits = self.head_ins_aa(h32) * rm_f
+            aux_dict = self._compute_aux_heads(h32, res_mask) if (return_aux and self.cfg.use_priv3d_aux) else {}
+
+        return TowerV2Outputs(
+            h_i=h_i,
+            J_ij=j_ij,
+            indel_hmm_logits=indel_hmm_logits,
+            ins_aa_logits=ins_aa_logits,
+            aux=aux_dict,
+            h_gnn=h_gnn,
+            h_skip=h_skip,
+            j_ij_unshrunk=j_ij_unshrunk,
+            j_u_dc=j_u_dc,
+            j_c_p=j_c_p,
+            j_c_p_unshrunk=j_c_p_unshrunk,
+            hopfield_w=hopfield_w,
+            hopfield_gamma_eff=hopfield_gamma_eff,
+            gdca_pair_scale_eff=gdca_pair_scale_eff,
+            is_packed=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# EvoTowerV4 Graph Builder, Sample Builder, Collators (Padded & WA-1 Packed)
+# ---------------------------------------------------------------------------
+
+
+def build_evo_v4_graph_numpy(
+    *,
+    seq_len: int,
+    apc_csr: ApcMiCsrView | None,
+    gdca_csr: ApcMiCsrView | None,
+    gdca_active: bool,
+    crop_start: int = 0,
+    k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS,
+    local_k: int = 12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Builds `EvoTowerV4` `G_evo_msa` (`12` local + `20` GaussDCA-preferred w/ APC-MI fallback) + node summary.
+
+    Returns:
+        `(nbr_idx [L,K], edge_mask [L,K], rev_edge_slot [L,K], apc_mi_val [L,K],
+          gauss_dca_frob [L,K], is_local_seq [L,K], gdca_node_summary [L,3])`.
+    """
+    nbr_idx = np.zeros((seq_len, k_neighbors), dtype=np.int32)
+    edge_mask = np.zeros((seq_len, k_neighbors), dtype=np.bool_)
+    rev_edge_slot = np.full((seq_len, k_neighbors), -1, dtype=np.int16)
+    apc_mi_val = np.zeros((seq_len, k_neighbors), dtype=np.float32)
+    gdca_frob = np.zeros((seq_len, k_neighbors), dtype=np.float32)
+    is_local_seq = np.zeros((seq_len, k_neighbors), dtype=np.float32)
+    gdca_node_summary = np.zeros((seq_len, 3), dtype=np.float32)
+    if seq_len == 0:
+        return nbr_idx, edge_mask, rev_edge_slot, apc_mi_val, gdca_frob, is_local_seq, gdca_node_summary
+
+    local_radius = max(int(local_k) // 2, 1)
+    crop_end = crop_start + seq_len
+
+    # Helper to extract in-crop neighbor map for row `orig_i`
+    def _row_map(csr: ApcMiCsrView | None, orig_i: int, local_i: int) -> dict[int, float]:
+        if csr is None or orig_i + 1 >= len(csr.row_offsets):
+            return {}
+        s0 = int(csr.row_offsets[orig_i]) - csr.base_offset
+        s1 = int(csr.row_offsets[orig_i + 1]) - csr.base_offset
+        if s1 <= s0:
+            return {}
+        dsts = csr.edge_dst[s0:s1]
+        vals = csr.edge_val_f16[s0:s1].astype(np.float32)
+        out: dict[int, float] = {}
+        for d_u, v_f in zip(dsts, vals):
+            d_orig = int(d_u)
+            if crop_start <= d_orig < crop_end:
+                d_loc = d_orig - crop_start
+                if d_loc != local_i and math.isfinite(float(v_f)) and float(v_f) > 0.0:
+                    out[d_loc] = float(v_f)
+        return out
+
+    row_slot_maps: list[dict[int, int]] = []
+    for i in range(seq_len):
+        orig_i = crop_start + i
+        apc_map = _row_map(apc_csr, orig_i, i)
+        gdca_map = _row_map(gdca_csr, orig_i, i) if gdca_active else {}
+
+        if gdca_active:
+            gdca_node_summary[i, 0] = 1.0
+            if gdca_map:
+                vals_sorted = sorted(gdca_map.values(), reverse=True)
+                gdca_node_summary[i, 1] = min(vals_sorted[0], 20.0)
+                top5 = vals_sorted[:5]
+                gdca_node_summary[i, 2] = min(float(sum(top5)) / float(len(top5)), 20.0)
+
+        chosen: list[int] = []
+        chosen_set: set[int] = set()
+        # 1. Local sequence neighbors |i - j| <= local_radius
+        for dist in range(1, local_radius + 1):
+            for cand in (i - dist, i + dist):
+                if 0 <= cand < seq_len and len(chosen) < k_neighbors:
+                    chosen.append(cand)
+                    chosen_set.add(cand)
+
+        # 2. Coevolution neighbors: prefer GaussDCA CSR, deterministically fill remainder from APC-MI CSR
+        rem = k_neighbors - len(chosen)
+        if rem > 0 and gdca_map:
+            gdca_cands = sorted(
+                ((v, j) for j, v in gdca_map.items() if j not in chosen_set),
+                key=lambda x: (-x[0], x[1]),
+            )
+            for _, j in gdca_cands[:rem]:
+                chosen.append(j)
+                chosen_set.add(j)
+
+        rem = k_neighbors - len(chosen)
+        if rem > 0 and apc_map:
+            apc_cands = sorted(
+                ((v, j) for j, v in apc_map.items() if j not in chosen_set),
+                key=lambda x: (-x[0], x[1]),
+            )
+            for _, j in apc_cands[:rem]:
+                chosen.append(j)
+                chosen_set.add(j)
+
+        slot_map: dict[int, int] = {}
+        for k_slot, j in enumerate(chosen):
+            nbr_idx[i, k_slot] = j
+            edge_mask[i, k_slot] = True
+            apc_mi_val[i, k_slot] = np.float32(apc_map.get(j, 0.0))
+            gdca_frob[i, k_slot] = np.float32(gdca_map.get(j, 0.0))
+            if abs(j - i) <= local_radius:
+                is_local_seq[i, k_slot] = np.float32(1.0)
+            slot_map[j] = k_slot
+        row_slot_maps.append(slot_map)
+
+    for i in range(seq_len):
+        for k_slot in range(k_neighbors):
+            if not edge_mask[i, k_slot]:
+                break
+            j = int(nbr_idx[i, k_slot])
+            rev = row_slot_maps[j].get(i, -1)
+            if rev >= 0:
+                rev_edge_slot[i, k_slot] = np.int16(rev)
+
+    return nbr_idx, edge_mask, rev_edge_slot, apc_mi_val, gdca_frob, is_local_seq, gdca_node_summary
+
+
+@dataclass(frozen=True)
+class EvoV4SampleRecord:
+    """Pure-MSA `PVVSHD04` sample record for `EvoTowerV4` (`238` node / `71` edge, WA-1/2)."""
+
+    accession: str
+    stratum: int
+    aux_flags: int
+    has_msa: bool
+    n_eff_full: float
+    seq_len: int
+    node_feat: np.ndarray  # [L, 238] float32
+    nbr_idx: np.ndarray  # [L, K] int32
+    edge_mask: np.ndarray  # [L, K] bool
+    rev_edge_slot: np.ndarray  # [L, K] int16
+    apc_mi_val: np.ndarray  # [L, K] float32
+    gauss_dca_frob: np.ndarray  # [L, K] float32
+    is_local_seq: np.ndarray  # [L, K] float32
+    # Sparse Arm B GaussDCA canonical reciprocal pairs (empty if Arm A or unavailable)
+    gdca_u: np.ndarray  # [G] int32 local u < v
+    gdca_v: np.ndarray  # [G] int32 local v
+    gdca_k_fwd: np.ndarray  # [G] int16 slot at u
+    gdca_k_rev: np.ndarray  # [G] int16 slot at v
+    gdca_j: np.ndarray  # [G, 20, 20] float32 double-centered J_gauss
+    # Targets & WA-2 decoupled masking metadata
+    aa_u8: np.ndarray  # [L] uint8
+    homolog_aa_u8: np.ndarray  # [K_sub, L] uint8
+    homolog_valid: np.ndarray  # [K_sub] bool
+    deep_aa_target: np.ndarray  # [L, 20] float32
+    deep_msa_valid: np.ndarray  # [L] bool
+    deep_t_jet: np.ndarray  # [L] float32
+    indel_hmm_trans: np.ndarray  # [L, 4] float32
+    indel_hmm_valid: np.ndarray  # [L] uint8
+    indel_ins_aa_u8: np.ndarray  # [L, 20] uint8
+    aux_site_flags: np.ndarray  # [L] uint16
+    msa_col_masked: np.ndarray  # [L] bool
+    is_superres_tier: bool
+    is_masked_view: bool
+    # 9 privileged aux targets (never passed to EvoTowerV4 inputs!)
+    aux_cont: np.ndarray  # [L, 4] float32
+    pvtopo_target: np.ndarray  # [L, 13] float32
+    phylo_kingdom_rate: np.ndarray  # [L, 2] float32
+    burial_hse_target: np.ndarray  # [L, 2] float32
+    dssp_ss_target: np.ndarray  # [L] uint8
+    coord_mask_3d: np.ndarray  # [L] bool
+    gnm_dynamics_target: np.ndarray  # [L, 3] float32
+    phys_ddg_target: np.ndarray  # [L, 20] float32
+
+
+def build_evo_v4_sample_numpy(
+    sample: PvvshdSampleView,
+    *,
+    is_training: bool,
+    model_cfg: EvoTowerV4Config = EvoTowerV4Config(),
+    dropout_cfg: ModalityDropoutConfig = ModalityDropoutConfig(),
+    rng: np.random.Generator | None = None,
+    homolog_k_sub: int = 8,
+    decoupled_masking: bool = True,
+    masked_view_prob: float = 0.50,
+    boltz_wt_gamma0: float = 0.0,
+) -> EvoV4SampleRecord:
+    """Builds a pure-MSA `PVVSHD04` `EvoV4SampleRecord` (`238` node / `71` edge, WA-2 decoupled masking)."""
+    rec = sample.record
+    orig_len = int(rec["seq_len"])
+    aux_flags = int(rec["aux_flags"])
+    stratum = int(rec["stratum"])
+    has_msa = (sample.deep_aa_target_f16 is not None) and ((aux_flags & int(AuxPresenceFlags.HAS_MSA)) != 0)
+    n_eff_full = float(
+        np.nan_to_num(np.float32(rec["n_eff_tier_f16"][int(MsaDepthTier.FULL)]), nan=0.0, posinf=1.0e4, neginf=0.0)
+    )
+    if not has_msa:
+        n_eff_full = 0.0
+
+    if is_training and orig_len > dropout_cfg.max_train_crop_len:
+        crop_len = int(dropout_cfg.max_train_crop_len)
+        crop_start = int(rng.integers(0, orig_len - crop_len + 1)) if rng is not None else 0
+    else:
+        crop_len = orig_len
+        crop_start = 0
+    crop_end = crop_start + crop_len
+    sl = slice(crop_start, crop_end)
+
+    msa_tier = _select_msa_tier(rec, is_training, dropout_cfg, rng)
+    is_superres_tier = bool(msa_tier != MsaDepthTier.FULL)
+
+    # WA-2 Decoupled 0% vs 15% protein-level masking split
+    if is_training and has_msa:
+        if decoupled_masking:
+            is_masked_view = bool(rng is not None and float(rng.random()) < float(masked_view_prob))
+            if is_masked_view and rng is not None:
+                msa_col_masked = _sample_msa_col_mask_numpy(
+                    crop_len, dropout_cfg.msa_col_mask_prob, dropout_cfg.msa_span_mask_frac, rng
+                )
+            else:
+                msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
+        else:
+            is_masked_view = True
+            if rng is not None:
+                msa_col_masked = _sample_msa_col_mask_numpy(
+                    crop_len, dropout_cfg.msa_col_mask_prob, dropout_cfg.msa_span_mask_frac, rng
+                )
+            else:
+                msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
+    else:
+        is_masked_view = False
+        msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
+
+    node_feat = np.zeros((crop_len, EVO_V4_NODE_IN_DIM), dtype=np.float32)
+    apc_csr: ApcMiCsrView | None = None
+    gdca_csr: ApcMiCsrView | None = None
+    gdca_active = False
+    col_active = np.zeros(crop_len, dtype=np.bool_)
+
+    if has_msa:
+        has_msa_col = (sample.aux_site_flags_u16[sl] & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+        col_active = has_msa_col & (~msa_col_masked)
+        col_f = col_active.astype(np.float32)
+
+        tier_neff_raw = float(
+            np.nan_to_num(np.float32(rec["n_eff_tier_f16"][int(msa_tier)]), nan=0.0, posinf=1.0e4, neginf=0.0)
+        )
+        tier_neff_eff = max(tier_neff_raw, 0.0)
+        sh_log1p_raw = sample.shell_log1p_neff_f16_for_tier(msa_tier)
+        if sh_log1p_raw is not None:
+            shell_log1p_eff = np.clip(
+                np.nan_to_num(sh_log1p_raw.astype(np.float32), nan=0.0, posinf=12.0, neginf=0.0), 0.0, 12.0
+            )
+            has_shell_neff = True
+        else:
+            shell_log1p_eff = np.zeros(NUM_PHYLO_SHELLS_V4, dtype=np.float32)
+            has_shell_neff = False
+
+        drop_shallow_shell = bool(
+            is_training
+            and rng is not None
+            and dropout_cfg.shallow_shell_drop_prob > 0.0
+            and float(rng.random()) < dropout_cfg.shallow_shell_drop_prob
+        )
+        thin_shell_draws: list[int] | None = None
+        if (
+            is_training
+            and rng is not None
+            and has_shell_neff
+            and dropout_cfg.msa_depth_thin_prob > 0.0
+            and tier_neff_eff > 4.0
+            and float(rng.random()) < dropout_cfg.msa_depth_thin_prob
+        ):
+            lo_t = 2.0
+            hi_t = max(min(32.0, tier_neff_eff), lo_t)
+            target_neff = float(math.exp(rng.uniform(math.log(lo_t), math.log(hi_t))))
+            ratio = min(max(target_neff / max(tier_neff_eff, 1.0e-6), 0.0), 1.0)
+            tier_neff_eff = target_neff
+            thin_shell_draws = []
+            for sh in range(NUM_PHYLO_SHELLS_V4):
+                n_orig = float(math.expm1(max(float(shell_log1p_eff[sh]), 0.0)))
+                n_sub = n_orig * ratio
+                n_draw = max(int(round(n_sub)), 1) if n_orig >= 1.0 and n_sub > 0.0 else 0
+                thin_shell_draws.append(n_draw)
+                shell_log1p_eff[sh] = math.log1p(float(n_draw)) if n_draw > 0 else 0.0
+
+        tier_log1p_scaled = min(math.log1p(max(tier_neff_eff, 0.0)) / 6.0, 2.0)
+
+        # [0..100) Hellinger 5-shell sqrt(p_{s,i,a}) & [100..105) shell_present
+        shell_probs = np.zeros((crop_len, NUM_PHYLO_SHELLS_V4, NUM_AA_CHANNELS), dtype=np.float32)
+        shell_pres_mat = np.zeros((crop_len, NUM_PHYLO_SHELLS_V4), dtype=np.bool_)
+        n_stored_shells = sample.num_phylo_shells
+        for sh in range(NUM_PHYLO_SHELLS_V4):
+            if drop_shallow_shell and sh == SHALLOWEST_PHYLO_SHELL_IDX:
+                continue
+            if sh >= n_stored_shells:
+                continue
+            sh_prof = sample.shell_profile_u8(msa_tier, sh)
+            if sh_prof is not None:
+                prof_f = sh_prof[sl].astype(np.float32) * (1.0 / 255.0)
+                sh_has = (sh_prof[sl].sum(axis=1) > 0) & col_active
+                if thin_shell_draws is not None and rng is not None and thin_shell_draws[sh] > 0:
+                    prof_f = _thin_shell_profile_multinomial_numpy(prof_f, sh_has, thin_shell_draws[sh], rng)
+                prof_clean = np.maximum(prof_f, np.float32(0.0)) * sh_has[:, None].astype(np.float32)
+                shell_probs[:, sh, :] = prof_clean
+                shell_pres_mat[:, sh] = sh_has
+                node_feat[:, EVO_V4_OFF_SHELLS + sh * NUM_AA_CHANNELS : EVO_V4_OFF_SHELLS + (sh + 1) * NUM_AA_CHANNELS] = (
+                    np.sqrt(prof_clean).astype(np.float32)
+                )
+                node_feat[:, EVO_V4_OFF_SHELL_PRESENT + sh] = sh_has.astype(np.float32)
+
+        # [105..110) shell_log1p_neff / 6.0
+        if has_shell_neff:
+            for sh in range(NUM_PHYLO_SHELLS_V4):
+                if drop_shallow_shell and sh == SHALLOWEST_PHYLO_SHELL_IDX:
+                    continue
+                node_feat[:, EVO_V4_OFF_SHELL_NEFF + sh] = min(max(float(shell_log1p_eff[sh]), 0.0) / 6.0, 2.0) * col_f
+
+        # [110] tier_log1p_neff / 6.0
+        node_feat[:, EVO_V4_OFF_TIER_NEFF] = tier_log1p_scaled * col_f
+
+        # [111..115) tier_scalars (t_jet=111, ent=112, gap_frac=113, neff_col_norm=114)
+        t_jet_local = np.zeros(crop_len, dtype=np.float32)
+        t_scalars = sample.tier_scalars_f16(msa_tier)
+        if t_scalars is not None:
+            sc_f = np.nan_to_num(t_scalars[sl].astype(np.float32), nan=0.0, posinf=5.0, neginf=0.0)
+            sc_c = np.clip(sc_f, -5.0, 5.0) * col_f[:, None]
+            node_feat[:, EVO_V4_OFF_TIER_SCALARS : EVO_V4_OFF_TIER_SCALARS + NUM_TIER_SCALAR_CHANNELS] = sc_c
+            t_jet_local = np.clip(sc_c[:, 0], 0.0, 1.0)
+
+        # [115..117) has_msa_col, has_msa_protein
+        node_feat[:, EVO_V4_OFF_HAS_MSA_COL] = col_f
+        node_feat[:, EVO_V4_OFF_HAS_MSA_PROT] = (~msa_col_masked).astype(np.float32)
+
+        # [117..125) Cross-shell 4 JSD + 4 ΔH
+        jsd_4, dh_4 = compute_evo_v4_cross_shell_jsd_dh_numpy(shell_probs, shell_pres_mat)
+        node_feat[:, EVO_V4_OFF_CROSS_JSD : EVO_V4_OFF_CROSS_JSD + 4] = jsd_4 * col_f[:, None]
+        node_feat[:, EVO_V4_OFF_CROSS_DH : EVO_V4_OFF_CROSS_DH + 4] = dh_4 * col_f[:, None]
+
+        # [125..129) TKF91 indel rates (4)
+        tkf = sample.tkf91_indel_f16(msa_tier)
+        if tkf is not None and ((aux_flags & int(AuxPresenceFlags.HAS_TKF91_INDEL)) != 0):
+            tkf_f = np.nan_to_num(tkf[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            node_feat[:, EVO_V4_OFF_TKF91 : EVO_V4_OFF_TKF91 + NUM_TKF91_INDEL_CHANNELS] = (
+                np.clip(tkf_f, -10.0, 10.0) * col_f[:, None]
+            )
+
+        # [129..149) clade_jump(20), [149..169) clade_depth(20)
+        c_jump = sample.evo_clade_jump_u8(msa_tier)
+        if c_jump is not None:
+            node_feat[:, EVO_V4_OFF_CLADE_JUMP : EVO_V4_OFF_CLADE_JUMP + NUM_AA_CHANNELS] = (
+                c_jump[sl].astype(np.float32) * (1.0 / 255.0) * col_f[:, None]
+            )
+        c_depth = sample.evo_clade_depth_u8(msa_tier)
+        if c_depth is not None:
+            node_feat[:, EVO_V4_OFF_CLADE_DEPTH : EVO_V4_OFF_CLADE_DEPTH + NUM_AA_CHANNELS] = (
+                c_depth[sl].astype(np.float32) * (1.0 / 255.0) * col_f[:, None]
+            )
+
+        # [169..189) boltz_loo_b4(20), [189..209) boltz_loo_b16(20), [209..229) e_ind(20)
+        aa_sl = sample.aa_u8[sl]
+        b4_raw = sample.boltz_loo_b4_f16(msa_tier)
+        if b4_raw is not None and ((aux_flags & int(AuxPresenceFlags.HAS_BOLTZ_LOO)) != 0):
+            b4_f = np.nan_to_num(b4_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            if (not is_training) and float(boltz_wt_gamma0) > 0.0:
+                b4_f = apply_boltz_wt_gamma0_numpy(b4_f, aa_sl, t_jet_local, beta=4.0, gamma0=boltz_wt_gamma0)
+            node_feat[:, EVO_V4_OFF_BOLTZ_B4 : EVO_V4_OFF_BOLTZ_B4 + NUM_AA_CHANNELS] = (
+                np.clip(b4_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+            )
+        b16_raw = sample.boltz_loo_b16_f16(msa_tier)
+        if b16_raw is not None and ((aux_flags & int(AuxPresenceFlags.HAS_BOLTZ_LOO)) != 0):
+            b16_f = np.nan_to_num(b16_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            if (not is_training) and float(boltz_wt_gamma0) > 0.0:
+                b16_f = apply_boltz_wt_gamma0_numpy(b16_f, aa_sl, t_jet_local, beta=16.0, gamma0=boltz_wt_gamma0)
+            node_feat[:, EVO_V4_OFF_BOLTZ_B16 : EVO_V4_OFF_BOLTZ_B16 + NUM_AA_CHANNELS] = (
+                np.clip(b16_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+            )
+        e_ind_raw = sample.gemme_ind_wtfree_f16(msa_tier)
+        if e_ind_raw is not None:
+            ind_f = np.nan_to_num(e_ind_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            node_feat[:, EVO_V4_OFF_E_IND : EVO_V4_OFF_E_IND + NUM_AA_CHANNELS] = (
+                np.clip(ind_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+            )
+
+        apc_csr = sample.apc_mi_csr(msa_tier)
+        gdca_csr = sample.gauss_dca_csr(msa_tier)
+        gdca_active = bool(
+            ((aux_flags & int(AuxPresenceFlags.HAS_GAUSS_DCA)) != 0)
+            and (tier_neff_eff >= float(GAUSS_DCA_MIN_NEFF))
+            and (gdca_csr is not None)
+        )
+
+    # Graph G_evo_msa (K=32: 12 local + 20 GaussDCA-preferred w/ APC-MI fallback)
+    nbr_idx, edge_mask, rev_edge_slot, apc_mi_val, gdca_frob, is_local_seq, gdca_summary = build_evo_v4_graph_numpy(
+        seq_len=crop_len,
+        apc_csr=apc_csr,
+        gdca_csr=gdca_csr,
+        gdca_active=gdca_active,
+        crop_start=crop_start,
+        k_neighbors=model_cfg.k_neighbors,
+        local_k=12,
+    )
+    if has_msa:
+        node_feat[:, EVO_V4_OFF_GAUSS_DCA_SUMMARY : EVO_V4_OFF_GAUSS_DCA_SUMMARY + 3] = (
+            gdca_summary * col_active.astype(np.float32)[:, None]
+        )
+        # Defensive atomic zero guarantee on [0..232) for masked columns (`INV-V2-ANTI-COPY-3`)
+        if np.any(msa_col_masked):
+            node_feat[msa_col_masked, :EVO_V4_MSA_ALL_DIM] = 0.0
+
+    # [232..238) 6 positional channels (preserved on masked columns)
+    pos_orig = np.arange(crop_start, crop_end, dtype=np.float32)
+    dist_c = np.float32(max(orig_len - 1, 1)) - pos_orig
+    node_feat[:, EVO_V4_OFF_POS + 0] = np.exp(-pos_orig / 10.0)
+    node_feat[:, EVO_V4_OFF_POS + 1] = np.exp(-pos_orig / 40.0)
+    node_feat[:, EVO_V4_OFF_POS + 2] = np.exp(-dist_c / 10.0)
+    node_feat[:, EVO_V4_OFF_POS + 3] = np.exp(-dist_c / 40.0)
+    node_feat[:, EVO_V4_OFF_POS + 4] = pos_orig / np.float32(max(orig_len - 1, 1))
+    node_feat[:, EVO_V4_OFF_POS + 5] = np.float32(math.log1p(orig_len) / 8.0)
+
+    # Optional Arm B sparse GaussDCA canonical reciprocal pairs matching #41 gauss_dca_j_pairs
+    gdca_u_list: list[int] = []
+    gdca_v_list: list[int] = []
+    gdca_kf_list: list[int] = []
+    gdca_kr_list: list[int] = []
+    gdca_j_list: list[np.ndarray] = []
+    if (
+        model_cfg.use_gauss_dca_skip
+        and gdca_active
+        and sample.gauss_dca_j_pairs is not None
+        and len(sample.gauss_dca_j_pairs) > 0
+    ):
+        canon_slots: dict[tuple[int, int], tuple[int, int]] = {}
+        for i in range(crop_len):
+            if not col_active[i]:
+                continue
+            for ks in range(model_cfg.k_neighbors):
+                if not edge_mask[i, ks]:
+                    break
+                j = int(nbr_idx[i, ks])
+                rev = int(rev_edge_slot[i, ks])
+                if rev >= 0 and i < j and col_active[j]:
+                    canon_slots[(i, j)] = (ks, rev)
+        if canon_slots:
+            jpairs = sample.gauss_dca_j_pairs
+            for p_idx in range(len(jpairs)):
+                u_loc = int(jpairs["src"][p_idx]) - crop_start
+                v_loc = int(jpairs["dst"][p_idx]) - crop_start
+                slots = canon_slots.get((u_loc, v_loc))
+                if slots is not None:
+                    kf, kr = slots
+                    gdca_u_list.append(u_loc)
+                    gdca_v_list.append(v_loc)
+                    gdca_kf_list.append(kf)
+                    gdca_kr_list.append(kr)
+                    gdca_j_list.append(
+                        dequantize_gauss_dca_j_pair(jpairs["j_i8"][p_idx], float(jpairs["scale_f16"][p_idx]))
+                    )
+
+    if gdca_u_list:
+        gdca_u = np.asarray(gdca_u_list, dtype=np.int32)
+        gdca_v = np.asarray(gdca_v_list, dtype=np.int32)
+        gdca_k_fwd = np.asarray(gdca_kf_list, dtype=np.int16)
+        gdca_k_rev = np.asarray(gdca_kr_list, dtype=np.int16)
+        gdca_j = np.stack(gdca_j_list, axis=0).astype(np.float32)
+    else:
+        gdca_u = np.zeros((0,), dtype=np.int32)
+        gdca_v = np.zeros((0,), dtype=np.int32)
+        gdca_k_fwd = np.zeros((0,), dtype=np.int16)
+        gdca_k_rev = np.zeros((0,), dtype=np.int16)
+        gdca_j = np.zeros((0, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+
+    # Targets + WA-2 K_sub without-replacement homolog sampling from up to 32 stored
+    tgt = _extract_v2_targets(sample, sl, crop_len, aux_flags)
+    k_sub = max(int(homolog_k_sub), 1)
+    homolog_aa = np.full((k_sub, crop_len), UNKNOWN_OR_GAP_AA_U8, dtype=np.uint8)
+    homolog_valid = np.zeros((k_sub,), dtype=np.bool_)
+    if sample.homolog_aa_u8 is not None and sample.homolog_aa_u8.shape[0] > 0:
+        n_avail = min(int(sample.homolog_aa_u8.shape[0]), MAX_HOMOLOGS_V4)
+        if is_training and rng is not None and n_avail > k_sub:
+            chosen_h = rng.choice(n_avail, size=k_sub, replace=False)
+            homolog_aa[:k_sub] = sample.homolog_aa_u8[chosen_h, sl]
+            homolog_valid[:k_sub] = True
+        else:
+            n_take = min(n_avail, k_sub)
+            homolog_aa[:n_take] = sample.homolog_aa_u8[:n_take, sl]
+            homolog_valid[:n_take] = True
+
+    has_3d_coords = (aux_flags & int(AuxPresenceFlags.HAS_3D_COORDS)) != 0
+    if has_3d_coords and sample.coord_mask_u8 is not None:
+        coord_mask_3d = sample.coord_mask_u8[sl] > 0
+    else:
+        coord_mask_3d = np.zeros(crop_len, dtype=np.bool_)
+    if has_3d_coords and sample.hse_up_down_f16 is not None:
+        burial_hse_target = np.clip(
+            np.nan_to_num(sample.hse_up_down_f16[sl].astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0),
+            0.0,
+            1.0,
+        )
+    else:
+        burial_hse_target = np.zeros((crop_len, 2), dtype=np.float32)
+    if has_3d_coords and sample.dssp_3di_u8 is not None:
+        dssp_ss_target = (sample.dssp_3di_u8[sl] & 0x03).astype(np.uint8)
+    else:
+        dssp_ss_target = np.zeros(crop_len, dtype=np.uint8)
+    if sample.gnm_dynamics_f16 is not None and ((aux_flags & int(AuxPresenceFlags.HAS_GNM_DYNAMICS)) != 0):
+        gnm_dynamics_target = np.nan_to_num(
+            sample.gnm_dynamics_f16[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+    else:
+        gnm_dynamics_target = np.zeros((crop_len, NUM_GNM_DYNAMICS_CHANNELS), dtype=np.float32)
+    if sample.phys_ddg_f16 is not None and ((aux_flags & int(AuxPresenceFlags.HAS_PHYS_DDG)) != 0):
+        phys_ddg_target = np.nan_to_num(
+            sample.phys_ddg_f16[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+    else:
+        phys_ddg_target = np.zeros((crop_len, NUM_AA_CHANNELS), dtype=np.float32)
+
+    return EvoV4SampleRecord(
+        accession=sample.accession,
+        stratum=stratum,
+        aux_flags=aux_flags,
+        has_msa=has_msa,
+        n_eff_full=n_eff_full,
+        seq_len=crop_len,
+        node_feat=node_feat,
+        nbr_idx=nbr_idx,
+        edge_mask=edge_mask,
+        rev_edge_slot=rev_edge_slot,
+        apc_mi_val=apc_mi_val,
+        gauss_dca_frob=gdca_frob,
+        is_local_seq=is_local_seq,
+        gdca_u=gdca_u,
+        gdca_v=gdca_v,
+        gdca_k_fwd=gdca_k_fwd,
+        gdca_k_rev=gdca_k_rev,
+        gdca_j=gdca_j,
+        aa_u8=tgt["aa_u8"],
+        homolog_aa_u8=homolog_aa,
+        homolog_valid=homolog_valid,
+        deep_aa_target=tgt["deep_aa_target"],
+        deep_msa_valid=tgt["deep_msa_valid"],
+        deep_t_jet=tgt["deep_t_jet"],
+        indel_hmm_trans=tgt["indel_hmm_trans"],
+        indel_hmm_valid=tgt["indel_hmm_valid"],
+        indel_ins_aa_u8=tgt["indel_ins_aa_u8"],
+        aux_site_flags=tgt["aux_site_flags"],
+        msa_col_masked=msa_col_masked,
+        is_superres_tier=is_superres_tier,
+        is_masked_view=is_masked_view,
+        aux_cont=tgt["aux_cont"],
+        pvtopo_target=tgt["pvtopo_target"],
+        phylo_kingdom_rate=tgt["phylo_kingdom_rate"],
+        burial_hse_target=burial_hse_target,
+        dssp_ss_target=dssp_ss_target,
+        coord_mask_3d=coord_mask_3d,
+        gnm_dynamics_target=gnm_dynamics_target,
+        phys_ddg_target=phys_ddg_target,
+    )
+
+
+def collate_evo_v4_batch(items: list[EvoV4SampleRecord]) -> dict[str, Any]:
+    """Collates `EvoV4SampleRecord`s into contiguous padded `[B, L_max, ...]` tensors."""
+    bsz = len(items)
+    if bsz == 0:
+        raise ValueError("Cannot collate empty EvoV4 batch")
+    l_max = max(it.seq_len for it in items)
+    k = int(items[0].nbr_idx.shape[1])
+    k_hom = int(items[0].homolog_aa_u8.shape[0])
+
+    node_feat = np.zeros((bsz, l_max, EVO_V4_NODE_IN_DIM), dtype=np.float32)
+    res_mask = np.zeros((bsz, l_max), dtype=np.bool_)
+    nbr_idx = np.zeros((bsz, l_max, k), dtype=np.int64)
+    edge_mask = np.zeros((bsz, l_max, k), dtype=np.bool_)
+    rev_edge_slot = np.full((bsz, l_max, k), -1, dtype=np.int64)
+    apc_mi_val = np.zeros((bsz, l_max, k), dtype=np.float32)
+    gauss_dca_frob = np.zeros((bsz, l_max, k), dtype=np.float32)
+    is_local_seq = np.zeros((bsz, l_max, k), dtype=np.float32)
+
+    aa_u8 = np.full((bsz, l_max), UNKNOWN_OR_GAP_AA_U8, dtype=np.int64)
+    homolog_aa = np.full((bsz, k_hom, l_max), UNKNOWN_OR_GAP_AA_U8, dtype=np.int64)
+    homolog_valid = np.zeros((bsz, k_hom), dtype=np.bool_)
+    deep_aa = np.zeros((bsz, l_max, NUM_AA_CHANNELS), dtype=np.float32)
+    deep_msa_valid = np.zeros((bsz, l_max), dtype=np.bool_)
+    deep_t_jet = np.zeros((bsz, l_max), dtype=np.float32)
+    indel_hmm_trans = np.zeros((bsz, l_max, NUM_INDEL_HMM_CHANNELS), dtype=np.float32)
+    indel_hmm_valid = np.zeros((bsz, l_max), dtype=np.int64)
+    indel_ins_aa = np.zeros((bsz, l_max, NUM_AA_CHANNELS), dtype=np.int64)
+    aux_site_flags = np.zeros((bsz, l_max), dtype=np.int32)
+    aux_cont = np.zeros((bsz, l_max, NUM_AUX_CONT_CHANNELS), dtype=np.float32)
+    pvtopo_target = np.zeros((bsz, l_max, NUM_PVTOPO_STATES), dtype=np.float32)
+    phylo_krate = np.zeros((bsz, l_max, NUM_KINGDOM_RATE_CHANNELS), dtype=np.float32)
+    burial_hse = np.zeros((bsz, l_max, 2), dtype=np.float32)
+    dssp_ss = np.zeros((bsz, l_max), dtype=np.int64)
+    coord_mask_3d = np.zeros((bsz, l_max), dtype=np.bool_)
+    gnm_dyn = np.zeros((bsz, l_max, NUM_GNM_DYNAMICS_CHANNELS), dtype=np.float32)
+    phys_ddg = np.zeros((bsz, l_max, NUM_AA_CHANNELS), dtype=np.float32)
+    msa_col_masked = np.zeros((bsz, l_max), dtype=np.bool_)
+
+    lengths = np.zeros(bsz, dtype=np.int64)
+    has_msa = np.zeros(bsz, dtype=np.bool_)
+    n_eff_full = np.zeros(bsz, dtype=np.float32)
+    aux_flags = np.zeros(bsz, dtype=np.int64)
+    strata = np.zeros(bsz, dtype=np.int64)
+    is_superres = np.zeros(bsz, dtype=np.bool_)
+    is_masked_view = np.zeros(bsz, dtype=np.bool_)
+    accessions: list[str] = []
+
+    gdca_u_all: list[np.ndarray] = []
+    gdca_v_all: list[np.ndarray] = []
+    gdca_b_all: list[np.ndarray] = []
+    gdca_ef_all: list[np.ndarray] = []
+    gdca_er_all: list[np.ndarray] = []
+    gdca_j_all: list[np.ndarray] = []
+
+    for b, it in enumerate(items):
+        lq = it.seq_len
+        node_feat[b, :lq] = it.node_feat
+        res_mask[b, :lq] = True
+        nbr_idx[b, :lq] = it.nbr_idx
+        edge_mask[b, :lq] = it.edge_mask
+        rev_edge_slot[b, :lq] = it.rev_edge_slot
+        apc_mi_val[b, :lq] = it.apc_mi_val
+        gauss_dca_frob[b, :lq] = it.gauss_dca_frob
+        is_local_seq[b, :lq] = it.is_local_seq
+
+        aa_u8[b, :lq] = it.aa_u8
+        homolog_aa[b, :, :lq] = it.homolog_aa_u8
+        homolog_valid[b] = it.homolog_valid
+        deep_aa[b, :lq] = it.deep_aa_target
+        deep_msa_valid[b, :lq] = it.deep_msa_valid
+        deep_t_jet[b, :lq] = it.deep_t_jet
+        indel_hmm_trans[b, :lq] = it.indel_hmm_trans
+        indel_hmm_valid[b, :lq] = it.indel_hmm_valid
+        indel_ins_aa[b, :lq] = it.indel_ins_aa_u8
+        aux_site_flags[b, :lq] = it.aux_site_flags.astype(np.int32)
+        aux_cont[b, :lq] = it.aux_cont
+        pvtopo_target[b, :lq] = it.pvtopo_target
+        phylo_krate[b, :lq] = it.phylo_kingdom_rate
+        burial_hse[b, :lq] = it.burial_hse_target
+        dssp_ss[b, :lq] = it.dssp_ss_target.astype(np.int64)
+        coord_mask_3d[b, :lq] = it.coord_mask_3d
+        gnm_dyn[b, :lq] = it.gnm_dynamics_target
+        phys_ddg[b, :lq] = it.phys_ddg_target
+        msa_col_masked[b, :lq] = it.msa_col_masked
+
+        lengths[b] = lq
+        has_msa[b] = it.has_msa
+        n_eff_full[b] = it.n_eff_full
+        aux_flags[b] = int(it.aux_flags)
+        strata[b] = int(it.stratum)
+        is_superres[b] = it.is_superres_tier
+        is_masked_view[b] = it.is_masked_view
+        accessions.append(it.accession)
+
+        if len(it.gdca_u) > 0:
+            base_node = b * l_max
+            u_g = base_node + it.gdca_u.astype(np.int64)
+            v_g = base_node + it.gdca_v.astype(np.int64)
+            gdca_u_all.append(u_g)
+            gdca_v_all.append(v_g)
+            gdca_b_all.append(np.full(len(u_g), b, dtype=np.int64))
+            gdca_ef_all.append(u_g * k + it.gdca_k_fwd.astype(np.int64))
+            gdca_er_all.append(v_g * k + it.gdca_k_rev.astype(np.int64))
+            gdca_j_all.append(it.gdca_j)
+
+    nbr_idx_t = torch.from_numpy(nbr_idx)
+    rev_edge_slot_t = torch.from_numpy(rev_edge_slot)
+    edge_mask_t = torch.from_numpy(edge_mask)
+    canon_pairs = _extract_canonical_reciprocal_pairs_torch(nbr_idx_t, rev_edge_slot_t, edge_mask_t)
+
+    if gdca_u_all:
+        gdca_u_arr = np.concatenate(gdca_u_all, axis=0)
+        gdca_v_arr = np.concatenate(gdca_v_all, axis=0)
+        gdca_b_arr = np.concatenate(gdca_b_all, axis=0)
+        gdca_ef_arr = np.concatenate(gdca_ef_all, axis=0)
+        gdca_er_arr = np.concatenate(gdca_er_all, axis=0)
+        gdca_j_arr = np.concatenate(gdca_j_all, axis=0)
+    else:
+        gdca_u_arr = np.zeros((0,), dtype=np.int64)
+        gdca_v_arr = np.zeros((0,), dtype=np.int64)
+        gdca_b_arr = np.zeros((0,), dtype=np.int64)
+        gdca_ef_arr = np.zeros((0,), dtype=np.int64)
+        gdca_er_arr = np.zeros((0,), dtype=np.int64)
+        gdca_j_arr = np.zeros((0, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+
+    return {
+        "is_packed": False,
+        "num_proteins": bsz,
+        "accessions": accessions,
+        "lengths": torch.from_numpy(lengths),
+        "strata": torch.from_numpy(strata),
+        "aux_flags": torch.from_numpy(aux_flags),
+        "has_msa": torch.from_numpy(has_msa),
+        "n_eff_full": torch.from_numpy(n_eff_full),
+        "res_mask": torch.from_numpy(res_mask),
+        "node_feat": torch.from_numpy(node_feat),
+        "nbr_idx": nbr_idx_t,
+        "edge_mask": edge_mask_t,
+        "rev_edge_slot": rev_edge_slot_t,
+        "apc_mi_val": torch.from_numpy(apc_mi_val),
+        "gauss_dca_frob": torch.from_numpy(gauss_dca_frob),
+        "is_local_seq": torch.from_numpy(is_local_seq),
+        "gdca_u": torch.from_numpy(gdca_u_arr),
+        "gdca_v": torch.from_numpy(gdca_v_arr),
+        "gdca_b": torch.from_numpy(gdca_b_arr),
+        "gdca_e_fwd": torch.from_numpy(gdca_ef_arr),
+        "gdca_e_rev": torch.from_numpy(gdca_er_arr),
+        "gdca_j": torch.from_numpy(gdca_j_arr),
+        "aa_u8": torch.from_numpy(aa_u8),
+        "homolog_aa_u8": torch.from_numpy(homolog_aa),
+        "homolog_valid": torch.from_numpy(homolog_valid),
+        "deep_aa_target": torch.from_numpy(deep_aa),
+        "deep_msa_valid": torch.from_numpy(deep_msa_valid),
+        "deep_t_jet": torch.from_numpy(deep_t_jet),
+        "indel_hmm_trans": torch.from_numpy(indel_hmm_trans),
+        "indel_hmm_valid": torch.from_numpy(indel_hmm_valid),
+        "indel_ins_aa_u8": torch.from_numpy(indel_ins_aa),
+        "aux_site_flags": torch.from_numpy(aux_site_flags),
+        "aux_cont": torch.from_numpy(aux_cont),
+        "pvtopo_target": torch.from_numpy(pvtopo_target),
+        "phylo_kingdom_rate": torch.from_numpy(phylo_krate),
+        "burial_hse_target": torch.from_numpy(burial_hse),
+        "dssp_ss_target": torch.from_numpy(dssp_ss),
+        "coord_mask_3d": torch.from_numpy(coord_mask_3d),
+        "gnm_dynamics_target": torch.from_numpy(gnm_dyn),
+        "phys_ddg_target": torch.from_numpy(phys_ddg),
+        "msa_col_masked": torch.from_numpy(msa_col_masked),
+        "is_superres_tier": torch.from_numpy(is_superres),
+        "is_masked_view": torch.from_numpy(is_masked_view),
+        **canon_pairs,
+    }
+
+
+def collate_evo_v4_packed(
+    items: list[EvoV4SampleRecord],
+    *,
+    pad_multiple: int = 256,
+) -> dict[str, Any]:
+    """WA-1 block-diagonal packed collator (`[N_pad, ...]`, tail padded to multiple of `256`)."""
+    bsz = len(items)
+    if bsz == 0:
+        raise ValueError("Cannot collate empty packed EvoV4 batch")
+    k = int(items[0].nbr_idx.shape[1])
+    k_hom = int(items[0].homolog_aa_u8.shape[0])
+    n_tot = sum(int(it.seq_len) for it in items)
+    mult = max(int(pad_multiple), 1)
+    n_pad = ((n_tot + mult - 1) // mult) * mult if n_tot > 0 else mult
+
+    node_feat = np.zeros((n_pad, EVO_V4_NODE_IN_DIM), dtype=np.float32)
+    res_mask = np.zeros((n_pad,), dtype=np.bool_)
+    batch_id = np.full((n_pad,), bsz, dtype=np.int64)  # tail bucket == bsz (isolated!)
+    local_pos = np.zeros((n_pad,), dtype=np.int64)
+    nbr_local_idx = np.zeros((n_pad, k), dtype=np.int64)
+    flat_edge_idx = np.repeat(np.arange(n_pad, dtype=np.int64)[:, None], k, axis=1)
+    edge_mask = np.zeros((n_pad, k), dtype=np.bool_)
+    rev_edge_slot = np.full((n_pad, k), -1, dtype=np.int64)
+    apc_mi_val = np.zeros((n_pad, k), dtype=np.float32)
+    gauss_dca_frob = np.zeros((n_pad, k), dtype=np.float32)
+    is_local_seq = np.zeros((n_pad, k), dtype=np.float32)
+
+    aa_u8 = np.full((n_pad,), UNKNOWN_OR_GAP_AA_U8, dtype=np.int64)
+    homolog_aa = np.full((k_hom, n_pad), UNKNOWN_OR_GAP_AA_U8, dtype=np.int64)
+    homolog_valid = np.zeros((bsz, k_hom), dtype=np.bool_)
+    deep_aa = np.zeros((n_pad, NUM_AA_CHANNELS), dtype=np.float32)
+    deep_msa_valid = np.zeros((n_pad,), dtype=np.bool_)
+    deep_t_jet = np.zeros((n_pad,), dtype=np.float32)
+    indel_hmm_trans = np.zeros((n_pad, NUM_INDEL_HMM_CHANNELS), dtype=np.float32)
+    indel_hmm_valid = np.zeros((n_pad,), dtype=np.int64)
+    indel_ins_aa = np.zeros((n_pad, NUM_AA_CHANNELS), dtype=np.int64)
+    aux_site_flags = np.zeros((n_pad,), dtype=np.int32)
+    aux_cont = np.zeros((n_pad, NUM_AUX_CONT_CHANNELS), dtype=np.float32)
+    pvtopo_target = np.zeros((n_pad, NUM_PVTOPO_STATES), dtype=np.float32)
+    phylo_krate = np.zeros((n_pad, NUM_KINGDOM_RATE_CHANNELS), dtype=np.float32)
+    burial_hse = np.zeros((n_pad, 2), dtype=np.float32)
+    dssp_ss = np.zeros((n_pad,), dtype=np.int64)
+    coord_mask_3d = np.zeros((n_pad,), dtype=np.bool_)
+    gnm_dyn = np.zeros((n_pad, NUM_GNM_DYNAMICS_CHANNELS), dtype=np.float32)
+    phys_ddg = np.zeros((n_pad, NUM_AA_CHANNELS), dtype=np.float32)
+    msa_col_masked = np.zeros((n_pad,), dtype=np.bool_)
+
+    lengths = np.zeros(bsz, dtype=np.int64)
+    offsets = np.zeros(bsz, dtype=np.int64)
+    has_msa = np.zeros(bsz, dtype=np.bool_)
+    n_eff_full = np.zeros(bsz, dtype=np.float32)
+    aux_flags = np.zeros(bsz, dtype=np.int64)
+    strata = np.zeros(bsz, dtype=np.int64)
+    is_superres = np.zeros(bsz, dtype=np.bool_)
+    is_masked_view = np.zeros(bsz, dtype=np.bool_)
+    accessions: list[str] = []
+
+    pair_u_list: list[np.ndarray] = []
+    pair_v_list: list[np.ndarray] = []
+    pair_ef_list: list[np.ndarray] = []
+    pair_er_list: list[np.ndarray] = []
+    pair_b_list: list[np.ndarray] = []
+
+    gdca_u_all: list[np.ndarray] = []
+    gdca_v_all: list[np.ndarray] = []
+    gdca_b_all: list[np.ndarray] = []
+    gdca_ef_all: list[np.ndarray] = []
+    gdca_er_all: list[np.ndarray] = []
+    gdca_j_all: list[np.ndarray] = []
+
+    cur = 0
+    for b, it in enumerate(items):
+        lq = int(it.seq_len)
+        sl = slice(cur, cur + lq)
+        offsets[b] = cur
+        lengths[b] = lq
+        node_feat[sl] = it.node_feat
+        res_mask[sl] = True
+        batch_id[sl] = b
+        local_pos[sl] = np.arange(lq, dtype=np.int64)
+        nbr_local_idx[sl] = it.nbr_idx
+        self_g = np.arange(cur, cur + lq, dtype=np.int64)[:, None]
+        flat_edge_idx[sl] = np.where(it.edge_mask, cur + it.nbr_idx.astype(np.int64), self_g)
+        edge_mask[sl] = it.edge_mask
+        rev_edge_slot[sl] = it.rev_edge_slot
+        apc_mi_val[sl] = it.apc_mi_val
+        gauss_dca_frob[sl] = it.gauss_dca_frob
+        is_local_seq[sl] = it.is_local_seq
+
+        aa_u8[sl] = it.aa_u8
+        homolog_aa[:, sl] = it.homolog_aa_u8
+        homolog_valid[b] = it.homolog_valid
+        deep_aa[sl] = it.deep_aa_target
+        deep_msa_valid[sl] = it.deep_msa_valid
+        deep_t_jet[sl] = it.deep_t_jet
+        indel_hmm_trans[sl] = it.indel_hmm_trans
+        indel_hmm_valid[sl] = it.indel_hmm_valid
+        indel_ins_aa[sl] = it.indel_ins_aa_u8
+        aux_site_flags[sl] = it.aux_site_flags.astype(np.int32)
+        aux_cont[sl] = it.aux_cont
+        pvtopo_target[sl] = it.pvtopo_target
+        phylo_krate[sl] = it.phylo_kingdom_rate
+        burial_hse[sl] = it.burial_hse_target
+        dssp_ss[sl] = it.dssp_ss_target.astype(np.int64)
+        coord_mask_3d[sl] = it.coord_mask_3d
+        gnm_dyn[sl] = it.gnm_dynamics_target
+        phys_ddg[sl] = it.phys_ddg_target
+        msa_col_masked[sl] = it.msa_col_masked
+
+        has_msa[b] = it.has_msa
+        n_eff_full[b] = it.n_eff_full
+        aux_flags[b] = int(it.aux_flags)
+        strata[b] = int(it.stratum)
+        is_superres[b] = it.is_superres_tier
+        is_masked_view[b] = it.is_masked_view
+        accessions.append(it.accession)
+
+        # Canonical reciprocal pairs (u < v) inside protein b
+        row_i = np.arange(lq, dtype=np.int64)[:, None]
+        is_canon = it.edge_mask & (it.rev_edge_slot >= 0) & (row_i < it.nbr_idx.astype(np.int64))
+        u_loc, k_fwd = np.nonzero(is_canon)
+        if len(u_loc) > 0:
+            v_loc = it.nbr_idx[u_loc, k_fwd].astype(np.int64)
+            k_rev = it.rev_edge_slot[u_loc, k_fwd].astype(np.int64)
+            u_g = cur + u_loc.astype(np.int64)
+            v_g = cur + v_loc
+            pair_u_list.append(u_g)
+            pair_v_list.append(v_g)
+            pair_ef_list.append(u_g * k + k_fwd.astype(np.int64))
+            pair_er_list.append(v_g * k + k_rev)
+            pair_b_list.append(np.full(len(u_g), b, dtype=np.int64))
+
+        if len(it.gdca_u) > 0:
+            u_g = cur + it.gdca_u.astype(np.int64)
+            v_g = cur + it.gdca_v.astype(np.int64)
+            gdca_u_all.append(u_g)
+            gdca_v_all.append(v_g)
+            gdca_b_all.append(np.full(len(u_g), b, dtype=np.int64))
+            gdca_ef_all.append(u_g * k + it.gdca_k_fwd.astype(np.int64))
+            gdca_er_all.append(v_g * k + it.gdca_k_rev.astype(np.int64))
+            gdca_j_all.append(it.gdca_j)
+
+        cur += lq
+
+    if pair_u_list:
+        p_u = np.concatenate(pair_u_list, axis=0)
+        p_v = np.concatenate(pair_v_list, axis=0)
+        p_ef = np.concatenate(pair_ef_list, axis=0)
+        p_er = np.concatenate(pair_er_list, axis=0)
+        p_b = np.concatenate(pair_b_list, axis=0)
+        p_m = np.ones(len(p_u), dtype=np.bool_)
+    else:
+        p_u = np.zeros((0,), dtype=np.int64)
+        p_v = np.zeros((0,), dtype=np.int64)
+        p_ef = np.zeros((0,), dtype=np.int64)
+        p_er = np.zeros((0,), dtype=np.int64)
+        p_b = np.zeros((0,), dtype=np.int64)
+        p_m = np.zeros((0,), dtype=np.bool_)
+
+    if gdca_u_all:
+        gdca_u_arr = np.concatenate(gdca_u_all, axis=0)
+        gdca_v_arr = np.concatenate(gdca_v_all, axis=0)
+        gdca_b_arr = np.concatenate(gdca_b_all, axis=0)
+        gdca_ef_arr = np.concatenate(gdca_ef_all, axis=0)
+        gdca_er_arr = np.concatenate(gdca_er_all, axis=0)
+        gdca_j_arr = np.concatenate(gdca_j_all, axis=0)
+    else:
+        gdca_u_arr = np.zeros((0,), dtype=np.int64)
+        gdca_v_arr = np.zeros((0,), dtype=np.int64)
+        gdca_b_arr = np.zeros((0,), dtype=np.int64)
+        gdca_ef_arr = np.zeros((0,), dtype=np.int64)
+        gdca_er_arr = np.zeros((0,), dtype=np.int64)
+        gdca_j_arr = np.zeros((0, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+
+    return {
+        "is_packed": True,
+        "num_proteins": bsz,
+        "n_tot": n_tot,
+        "n_pad": n_pad,
+        "accessions": accessions,
+        "lengths": torch.from_numpy(lengths),
+        "offsets": torch.from_numpy(offsets),
+        "strata": torch.from_numpy(strata),
+        "aux_flags": torch.from_numpy(aux_flags),
+        "has_msa": torch.from_numpy(has_msa),
+        "n_eff_full": torch.from_numpy(n_eff_full),
+        "res_mask": torch.from_numpy(res_mask),
+        "batch_id": torch.from_numpy(batch_id),
+        "local_pos": torch.from_numpy(local_pos),
+        "node_feat": torch.from_numpy(node_feat),
+        "nbr_local_idx": torch.from_numpy(nbr_local_idx),
+        "flat_edge_idx": torch.from_numpy(flat_edge_idx),
+        "edge_mask": torch.from_numpy(edge_mask),
+        "rev_edge_slot": torch.from_numpy(rev_edge_slot),
+        "apc_mi_val": torch.from_numpy(apc_mi_val),
+        "gauss_dca_frob": torch.from_numpy(gauss_dca_frob),
+        "is_local_seq": torch.from_numpy(is_local_seq),
+        "pair_u": torch.from_numpy(p_u),
+        "pair_v": torch.from_numpy(p_v),
+        "pair_e_fwd": torch.from_numpy(p_ef),
+        "pair_e_rev": torch.from_numpy(p_er),
+        "pair_b": torch.from_numpy(p_b),
+        "pair_mask": torch.from_numpy(p_m),
+        "gdca_u": torch.from_numpy(gdca_u_arr),
+        "gdca_v": torch.from_numpy(gdca_v_arr),
+        "gdca_b": torch.from_numpy(gdca_b_arr),
+        "gdca_e_fwd": torch.from_numpy(gdca_ef_arr),
+        "gdca_e_rev": torch.from_numpy(gdca_er_arr),
+        "gdca_j": torch.from_numpy(gdca_j_arr),
+        "aa_u8": torch.from_numpy(aa_u8),
+        "homolog_aa_u8": torch.from_numpy(homolog_aa),
+        "homolog_valid": torch.from_numpy(homolog_valid),
+        "deep_aa_target": torch.from_numpy(deep_aa),
+        "deep_msa_valid": torch.from_numpy(deep_msa_valid),
+        "deep_t_jet": torch.from_numpy(deep_t_jet),
+        "indel_hmm_trans": torch.from_numpy(indel_hmm_trans),
+        "indel_hmm_valid": torch.from_numpy(indel_hmm_valid),
+        "indel_ins_aa_u8": torch.from_numpy(indel_ins_aa),
+        "aux_site_flags": torch.from_numpy(aux_site_flags),
+        "aux_cont": torch.from_numpy(aux_cont),
+        "pvtopo_target": torch.from_numpy(pvtopo_target),
+        "phylo_kingdom_rate": torch.from_numpy(phylo_krate),
+        "burial_hse_target": torch.from_numpy(burial_hse),
+        "dssp_ss_target": torch.from_numpy(dssp_ss),
+        "coord_mask_3d": torch.from_numpy(coord_mask_3d),
+        "gnm_dynamics_target": torch.from_numpy(gnm_dyn),
+        "phys_ddg_target": torch.from_numpy(phys_ddg),
+        "msa_col_masked": torch.from_numpy(msa_col_masked),
+        "is_superres_tier": torch.from_numpy(is_superres),
+        "is_masked_view": torch.from_numpy(is_masked_view),
+    }
+
+
+# ---------------------------------------------------------------------------
+# EvoTowerV4 Hopfield + Low-Rank + Arm B Conditional Logits, Loss & Scoring
+# ---------------------------------------------------------------------------
+
+
+def hopfield_conditional_logits_padded(
+    hopfield_w: Tensor,  # [B, L, 20, r_phy]
+    hopfield_gamma_eff: Tensor,  # [B, r_phy]
+    seq_aa: Tensor,  # [B, S, L] or [B, L] long
+    res_mask: Tensor,  # [B, L] bool
+) -> Tensor:
+    """Exact zero-diagonal O(L * r_phy) Global Hopfield conditional logit contribution (`INV-V40-HOPFIELD-GAUGE-5`)."""
+    single_seq = seq_aa.ndim == 2
+    seqs = seq_aa.unsqueeze(1) if single_seq else seq_aa  # [B, S, L]
+    bsz, n_s, seq_len = seqs.shape
+    r_phy = hopfield_w.shape[-1]
+    valid = (seqs >= 0) & (seqs < NUM_AA_CHANNELS) & res_mask.unsqueeze(1)
+    safe = torch.where(valid, seqs, torch.zeros_like(seqs))
+    w_exp = hopfield_w.unsqueeze(1).expand(bsz, n_s, seq_len, NUM_AA_CHANNELS, r_phy)
+    w_x = torch.gather(w_exp, 3, safe.unsqueeze(-1).unsqueeze(-1).expand(bsz, n_s, seq_len, 1, r_phy)).squeeze(3)
+    w_x = w_x * valid.unsqueeze(-1).to(torch.float32)  # [B, S, L, r_phy]
+    s_prot = w_x.sum(dim=2, keepdim=True)  # [B, S, 1, r_phy]
+    s_minus = (s_prot - w_x) * hopfield_gamma_eff[:, None, None, :]
+    delta = torch.einsum("blar,bslr->bsla", hopfield_w, s_minus)
+    return delta[:, 0] if single_seq else delta
+
+
+def hopfield_conditional_logits_packed(
+    hopfield_w: Tensor,  # [N_pad, 20, r_phy]
+    hopfield_gamma_eff: Tensor,  # [B, r_phy]
+    seq_aa: Tensor,  # [S, N_pad] long
+    res_mask: Tensor,  # [N_pad] bool
+    batch_id: Tensor,  # [N_pad] long in [0, B]
+    num_proteins: int,
+) -> Tensor:
+    """Exact zero-diagonal packed Global Hopfield conditional logit contribution `[S, N_pad, 20]`."""
+    n_s, n_pad = seq_aa.shape
+    r_phy = hopfield_w.shape[-1]
+    valid = (seq_aa >= 0) & (seq_aa < NUM_AA_CHANNELS) & res_mask.unsqueeze(0)
+    safe = torch.where(valid, seq_aa, torch.zeros_like(seq_aa))
+    w_exp = hopfield_w.unsqueeze(0).expand(n_s, n_pad, NUM_AA_CHANNELS, r_phy)
+    w_x = torch.gather(w_exp, 2, safe.unsqueeze(-1).unsqueeze(-1).expand(n_s, n_pad, 1, r_phy)).squeeze(2)
+    w_x = w_x * valid.unsqueeze(-1).to(torch.float32)  # [S, N_pad, r_phy]
+    s_prot = torch.zeros((n_s, num_proteins + 1, r_phy), device=hopfield_w.device, dtype=torch.float32)
+    s_prot.index_add_(1, batch_id, w_x)
+    s_node = s_prot[:, batch_id, :]  # [S, N_pad, r_phy]
+    gamma_ext = torch.cat(
+        [hopfield_gamma_eff, torch.zeros((1, r_phy), device=hopfield_w.device, dtype=torch.float32)], dim=0
+    )
+    gamma_node = F.embedding(batch_id, gamma_ext)  # [N_pad, r_phy]
+    s_minus = (s_node - w_x) * gamma_node.unsqueeze(0)
+    return torch.einsum("nar,snr->sna", hopfield_w, s_minus)
+
+
+def _packed_lowrank_and_gdca_cond_logits(
+    h_i: Tensor,  # [N_pad, 20]
+    j_u_dc: Tensor,  # [20, r]
+    j_c_p: Tensor,  # [P, r, r]
+    pair_u: Tensor,  # [P] long
+    pair_v: Tensor,  # [P] long
+    seqs: Tensor,  # [S, N_pad] long
+    res_mask: Tensor,  # [N_pad] bool
+    *,
+    hopfield_w: Tensor | None = None,
+    hopfield_gamma_eff: Tensor | None = None,
+    batch_id: Tensor | None = None,
+    num_proteins: int = 0,
+    gdca_u: Tensor | None = None,
+    gdca_v: Tensor | None = None,
+    gdca_j: Tensor | None = None,
+    gdca_scale_eff: Tensor | None = None,
+) -> Tensor:
+    """Computes exact `[S, N_pad, 20]` conditional logits (local low-rank Potts + Hopfield + Arm B GaussDCA)."""
+    n_s, n_pad = seqs.shape
+    r = j_u_dc.shape[1]
+    valid = (seqs >= 0) & (seqs < NUM_AA_CHANNELS) & res_mask.unsqueeze(0)
+    safe = torch.where(valid, seqs, torch.zeros_like(seqs))
+
+    u_seq = F.embedding(safe, j_u_dc) * valid.unsqueeze(-1).to(torch.float32)  # [S, N_pad, r]
+    if pair_u.numel() > 0:
+        u_node = u_seq.transpose(0, 1)  # [N_pad, S, r]
+        z_u = u_node.index_select(0, pair_u)  # [P, S, r]
+        z_v = u_node.index_select(0, pair_v)  # [P, S, r]
+        msg_to_u = torch.bmm(z_v, j_c_p.transpose(1, 2))  # [P, S, r]
+        msg_to_v = torch.bmm(z_u, j_c_p)  # [P, S, r]
+        acc_r = torch.zeros((n_pad, n_s, r), device=h_i.device, dtype=torch.float32)
+        acc_r.index_add_(0, pair_u, msg_to_u)
+        acc_r.index_add_(0, pair_v, msg_to_v)
+        pair_logits = torch.matmul(acc_r, j_u_dc.transpose(0, 1)).transpose(0, 1)  # [S, N_pad, 20]
+    else:
+        pair_logits = torch.zeros((n_s, n_pad, NUM_AA_CHANNELS), device=h_i.device, dtype=torch.float32)
+
+    cond = h_i.unsqueeze(0) + pair_logits
+
+    if hopfield_w is not None and hopfield_gamma_eff is not None and batch_id is not None:
+        cond = cond + hopfield_conditional_logits_packed(
+            hopfield_w, hopfield_gamma_eff, seqs, res_mask, batch_id, num_proteins
+        )
+
+    if (
+        gdca_u is not None
+        and gdca_v is not None
+        and gdca_j is not None
+        and gdca_scale_eff is not None
+        and gdca_u.numel() > 0
+    ):
+        j_eff = gdca_j.to(torch.float32) * gdca_scale_eff[:, None, None]  # [G, 20, 20]
+        g_cnt = int(gdca_u.shape[0])
+        xu = safe[:, gdca_u].transpose(0, 1)  # [G, S]
+        vu = valid[:, gdca_u].transpose(0, 1).to(torch.float32)  # [G, S]
+        xv = safe[:, gdca_v].transpose(0, 1)  # [G, S]
+        vv = valid[:, gdca_v].transpose(0, 1).to(torch.float32)  # [G, S]
+        # m_to_u[g, s, a] = j_eff[g, a, xv[g, s]] * vv[g, s]
+        j_t = j_eff.transpose(1, 2)  # [G, 20(b), 20(a)]
+        idx_v = xv.unsqueeze(-1).expand(g_cnt, n_s, NUM_AA_CHANNELS)
+        m_to_u = torch.gather(j_t, 1, idx_v) * vv.unsqueeze(-1)  # [G, S, 20]
+        # m_to_v[g, s, b] = j_eff[g, xu[g, s], b] * vu[g, s]
+        idx_u = xu.unsqueeze(-1).expand(g_cnt, n_s, NUM_AA_CHANNELS)
+        m_to_v = torch.gather(j_eff, 1, idx_u) * vu.unsqueeze(-1)  # [G, S, 20]
+        gdca_acc = torch.zeros((n_pad, n_s, NUM_AA_CHANNELS), device=h_i.device, dtype=torch.float32)
+        gdca_acc.index_add_(0, gdca_u, m_to_u)
+        gdca_acc.index_add_(0, gdca_v, m_to_v)
+        cond = cond + gdca_acc.transpose(0, 1)
+
+    return cond
+
+
+def compute_evo_v4_losses(
+    outputs: TowerV2Outputs,
+    batch: dict[str, Any],
+    weights: V2LossWeights,
+    *,
+    decoupled_masking: bool = True,
+) -> V2LossBreakdown:
+    """Computes exact fp32 `EvoTowerV4` losses on BOTH WA-1 packed and padded batches (WA-2 dead-WT skip)."""
+    if weights.w_potts_wt != 0.0:
+        raise ValueError(f"INV-V2-ANTI-COPY-3 violation: EvoTowerV4 requires w_potts_wt == 0.0, got {weights.w_potts_wt}")
+
+    is_packed = bool(outputs.is_packed or batch.get("is_packed", False))
+    device = outputs.h_i.device
+
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        num_proteins = int(batch["num_proteins"])
+        res_mask_raw = batch["res_mask"].to(device=device, dtype=torch.bool)
+        aux_flags_b = batch["aux_flags"].to(device=device, dtype=torch.long)  # [B]
+        is_superres_b = batch["is_superres_tier"].to(device=device, dtype=torch.bool)  # [B]
+        is_masked_view_b = batch["is_masked_view"].to(device=device, dtype=torch.bool)  # [B]
+        homolog_valid_b = batch["homolog_valid"].to(device=device, dtype=torch.bool)  # [B, K_hom]
+
+        if is_packed:
+            n_pad = int(res_mask_raw.shape[0])
+            res_mask = res_mask_raw  # [N_pad]
+            batch_id = batch["batch_id"].to(device=device, dtype=torch.long)  # [N_pad] in [0..B]
+            h_i = outputs.h_i.to(torch.float32)  # [N_pad, 20]
+            h_gnn = outputs.h_gnn.to(torch.float32) if outputs.h_gnn is not None else h_i
+            hopfield_w = outputs.hopfield_w.to(torch.float32) if outputs.hopfield_w is not None else None
+            indel_logits = outputs.indel_hmm_logits.to(torch.float32)
+            ins_logits = outputs.ins_aa_logits.to(torch.float32)
+            aux_flat = outputs.aux
+
+            pair_u = batch["pair_u"].to(device=device, dtype=torch.long)
+            pair_v = batch["pair_v"].to(device=device, dtype=torch.long)
+            gdca_u = batch["gdca_u"].to(device=device, dtype=torch.long)
+            gdca_v = batch["gdca_v"].to(device=device, dtype=torch.long)
+            gdca_j = batch["gdca_j"].to(device=device, dtype=torch.float32)
+
+            homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)  # [K_hom, N_pad]
+            deep_aa = batch["deep_aa_target"].to(device=device, dtype=torch.float32)
+            deep_msa_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool)
+            deep_t_jet = batch["deep_t_jet"].to(device=device, dtype=torch.float32)
+            indel_hmm_trans = batch["indel_hmm_trans"].to(device=device, dtype=torch.float32)
+            indel_hmm_valid = batch["indel_hmm_valid"].to(device=device, dtype=torch.long)
+            indel_ins_aa = batch["indel_ins_aa_u8"].to(device=device, dtype=torch.float32)
+            aux_site_flags = batch["aux_site_flags"].to(device=device, dtype=torch.long)
+            msa_col_masked = batch["msa_col_masked"].to(device=device, dtype=torch.bool)
+            aux_cont = batch["aux_cont"].to(device=device, dtype=torch.float32)
+            pvtopo_target = batch["pvtopo_target"].to(device=device, dtype=torch.float32)
+            phylo_krate = batch["phylo_kingdom_rate"].to(device=device, dtype=torch.float32)
+            burial_hse = batch["burial_hse_target"].to(device=device, dtype=torch.float32)
+            dssp_ss = batch["dssp_ss_target"].to(device=device, dtype=torch.long)
+            coord_mask_3d = batch["coord_mask_3d"].to(device=device, dtype=torch.bool)
+            gnm_dyn = batch["gnm_dynamics_target"].to(device=device, dtype=torch.float32)
+            phys_ddg = batch["phys_ddg_target"].to(device=device, dtype=torch.float32)
+        else:
+            # Flatten padded [B, L, ...] into identical [B*L, ...] representation for exact packed/padded parity!
+            bsz, seq_len = res_mask_raw.shape
+            n_pad = bsz * seq_len
+            res_mask = res_mask_raw.reshape(n_pad)
+            b_idx = torch.arange(bsz, device=device, dtype=torch.long).unsqueeze(1).expand(bsz, seq_len).reshape(n_pad)
+            batch_id = torch.where(res_mask, b_idx, torch.full_like(b_idx, num_proteins))
+            h_i = outputs.h_i.to(torch.float32).reshape(n_pad, NUM_AA_CHANNELS)
+            h_gnn = (
+                outputs.h_gnn.to(torch.float32).reshape(n_pad, NUM_AA_CHANNELS)
+                if outputs.h_gnn is not None
+                else h_i
+            )
+            hopfield_w = (
+                outputs.hopfield_w.to(torch.float32).reshape(n_pad, NUM_AA_CHANNELS, -1)
+                if outputs.hopfield_w is not None
+                else None
+            )
+            indel_logits = outputs.indel_hmm_logits.to(torch.float32).reshape(n_pad, NUM_INDEL_HMM_CHANNELS)
+            ins_logits = outputs.ins_aa_logits.to(torch.float32).reshape(n_pad, NUM_AA_CHANNELS)
+            aux_flat = {
+                k: (v.reshape(n_pad) if v.ndim == 2 else v.reshape(n_pad, v.shape[-1]))
+                for k, v in outputs.aux.items()
+            }
+
+            pair_u = batch["pair_u"].to(device=device, dtype=torch.long)
+            pair_v = batch["pair_v"].to(device=device, dtype=torch.long)
+            gdca_u = batch["gdca_u"].to(device=device, dtype=torch.long)
+            gdca_v = batch["gdca_v"].to(device=device, dtype=torch.long)
+            gdca_j = batch["gdca_j"].to(device=device, dtype=torch.float32)
+
+            # [B, K_hom, L] -> [K_hom, B*L]
+            homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long).transpose(0, 1).reshape(-1, n_pad)
+            deep_aa = batch["deep_aa_target"].to(device=device, dtype=torch.float32).reshape(n_pad, NUM_AA_CHANNELS)
+            deep_msa_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool).reshape(n_pad)
+            deep_t_jet = batch["deep_t_jet"].to(device=device, dtype=torch.float32).reshape(n_pad)
+            indel_hmm_trans = batch["indel_hmm_trans"].to(device=device, dtype=torch.float32).reshape(
+                n_pad, NUM_INDEL_HMM_CHANNELS
+            )
+            indel_hmm_valid = batch["indel_hmm_valid"].to(device=device, dtype=torch.long).reshape(n_pad)
+            indel_ins_aa = batch["indel_ins_aa_u8"].to(device=device, dtype=torch.float32).reshape(
+                n_pad, NUM_AA_CHANNELS
+            )
+            aux_site_flags = batch["aux_site_flags"].to(device=device, dtype=torch.long).reshape(n_pad)
+            msa_col_masked = batch["msa_col_masked"].to(device=device, dtype=torch.bool).reshape(n_pad)
+            aux_cont = batch["aux_cont"].to(device=device, dtype=torch.float32).reshape(n_pad, NUM_AUX_CONT_CHANNELS)
+            pvtopo_target = batch["pvtopo_target"].to(device=device, dtype=torch.float32).reshape(
+                n_pad, NUM_PVTOPO_STATES
+            )
+            phylo_krate = batch["phylo_kingdom_rate"].to(device=device, dtype=torch.float32).reshape(
+                n_pad, NUM_KINGDOM_RATE_CHANNELS
+            )
+            burial_hse = batch["burial_hse_target"].to(device=device, dtype=torch.float32).reshape(n_pad, 2)
+            dssp_ss = batch["dssp_ss_target"].to(device=device, dtype=torch.long).reshape(n_pad)
+            coord_mask_3d = batch["coord_mask_3d"].to(device=device, dtype=torch.bool).reshape(n_pad)
+            gnm_dyn = batch["gnm_dynamics_target"].to(device=device, dtype=torch.float32).reshape(
+                n_pad, NUM_GNM_DYNAMICS_CHANNELS
+            )
+            phys_ddg = batch["phys_ddg_target"].to(device=device, dtype=torch.float32).reshape(n_pad, NUM_AA_CHANNELS)
+
+        # Broadcast protein-level flags onto [N_pad] using tail-safe [B+1] lookup
+        aux_flags_ext = torch.cat([aux_flags_b, torch.zeros((1,), device=device, dtype=torch.long)], dim=0)
+        aux_flags_n = aux_flags_ext.index_select(0, batch_id)
+        superres_ext = torch.cat([is_superres_b, torch.zeros((1,), device=device, dtype=torch.bool)], dim=0)
+        is_superres_n = superres_ext.index_select(0, batch_id)
+        mv_ext = torch.cat([is_masked_view_b, torch.zeros((1,), device=device, dtype=torch.bool)], dim=0)
+        is_masked_view_n = mv_ext.index_select(0, batch_id)
+
+        if decoupled_masking:
+            hom_view_mask = res_mask & (~is_masked_view_n)
+            kl_view_mask = res_mask & is_masked_view_n
+            aux_view_mask = res_mask & (~is_masked_view_n)
+        else:
+            hom_view_mask = res_mask
+            kl_view_mask = res_mask
+            aux_view_mask = res_mask
+
+        site_weight = 1.0 + float(weights.tjet_loss_alpha) * deep_t_jet.clamp(0.0, 1.0)
+        zero = _zero_grad_scalar(h_i)
+        potts_wt_nll = zero
+        unmasked_wt_kl = zero
+
+        # 1. WA-2 Dead-WT Skip Homolog NLL (local low-rank r=8 + Global Rank-8 Hopfield + Arm B GaussDCA)
+        assert outputs.j_u_dc is not None and outputs.j_c_p is not None
+        k_hom = int(homolog_aa.shape[0])
+        hom_valid_ext = torch.cat(
+            [homolog_valid_b, torch.zeros((1, k_hom), device=device, dtype=torch.bool)], dim=0
+        )  # [B+1, K_hom]
+        hom_valid_n = hom_valid_ext.index_select(0, batch_id).transpose(0, 1)  # [K_hom, N_pad]
+        hom_mask = (homolog_aa >= 0) & (homolog_aa < NUM_AA_CHANNELS) & hom_valid_n & hom_view_mask.unsqueeze(0)
+
+        if weights.w_homolog_nll > 0.0 and bool(hom_mask.any()):
+            cond_hom = _packed_lowrank_and_gdca_cond_logits(
+                h_i=h_i,
+                j_u_dc=outputs.j_u_dc.to(torch.float32),
+                j_c_p=outputs.j_c_p.to(torch.float32),
+                pair_u=pair_u,
+                pair_v=pair_v,
+                seqs=homolog_aa,
+                res_mask=res_mask,
+                hopfield_w=hopfield_w,
+                hopfield_gamma_eff=outputs.hopfield_gamma_eff,
+                batch_id=batch_id,
+                num_proteins=num_proteins,
+                gdca_u=gdca_u if outputs.gdca_pair_scale_eff is not None else None,
+                gdca_v=gdca_v if outputs.gdca_pair_scale_eff is not None else None,
+                gdca_j=gdca_j if outputs.gdca_pair_scale_eff is not None else None,
+                gdca_scale_eff=outputs.gdca_pair_scale_eff,
+            )  # [K_hom, N_pad, 20]
+            log_p_hom = F.log_softmax(cond_hom, dim=-1)
+            safe_hom = torch.where(hom_mask, homolog_aa, torch.zeros_like(homolog_aa))
+            nll_hom = -torch.gather(log_p_hom, -1, safe_hom.unsqueeze(-1)).squeeze(-1)  # [K_hom, N_pad]
+            hf = hom_mask.to(torch.float32) * site_weight.unsqueeze(0)
+            potts_homolog_nll = (nll_hom * hf).sum() / hf.sum().clamp_min(1.0)
+        else:
+            potts_homolog_nll = zero
+
+        # 2. Deep MSA KL on h_i strictly under INV-V2-ANTI-COPY-3
+        if weights.msa_supervision_policy is MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY:
+            anti_copy = msa_col_masked | is_superres_n
+        else:
+            anti_copy = torch.ones_like(res_mask, dtype=torch.bool)
+        kl_mask = kl_view_mask & deep_msa_valid & anti_copy
+        if weights.w_deep_msa_kl > 0.0 and bool(kl_mask.any()):
+            lp_h = F.log_softmax(h_i, dim=-1)
+            q_clean = torch.where(kl_mask.unsqueeze(-1), deep_aa.clamp(0.0, 1.0), torch.zeros_like(deep_aa))
+            q_c = q_clean.clamp_min(_KL_EPS)
+            kl_site = torch.where(q_clean > 0.0, q_clean * (torch.log(q_c) - lp_h), torch.zeros_like(lp_h)).sum(dim=-1)
+            kf = kl_mask.to(torch.float32) * site_weight
+            deep_msa_kl = (kl_site * kf).sum() / kf.sum().clamp_min(1.0)
+        else:
+            deep_msa_kl = zero
+
+        # 3. Indel HMM BCE & Insertion AA KL (gated on anti_copy in decoupled mode because TKF91 is in node_feat!)
+        indel_scope = kl_view_mask & (anti_copy if decoupled_masking else torch.ones_like(res_mask, dtype=torch.bool))
+        if weights.w_indel_hmm > 0.0:
+            bit_shifts = torch.arange(NUM_INDEL_HMM_CHANNELS, device=device, dtype=torch.long).view(1, NUM_INDEL_HMM_CHANNELS)
+            ch_valid = ((indel_hmm_valid.unsqueeze(-1) >> bit_shifts) & 1).to(torch.bool) & indel_scope.unsqueeze(-1)
+            if bool(ch_valid.any()):
+                bce = F.binary_cross_entropy_with_logits(
+                    indel_logits, indel_hmm_trans.clamp(0.0, 1.0), reduction="none"
+                )
+                cf = ch_valid.to(torch.float32)
+                indel_hmm_bce = (bce * cf).sum() / cf.sum().clamp_min(1.0)
+            else:
+                indel_hmm_bce = zero
+        else:
+            indel_hmm_bce = zero
+
+        if weights.w_ins_aa > 0.0:
+            ins_sum = indel_ins_aa.sum(dim=-1)
+            ins_mask = indel_scope & (ins_sum > 127.0)
+            if bool(ins_mask.any()):
+                q_ins = torch.where(
+                    ins_mask.unsqueeze(-1),
+                    indel_ins_aa / ins_sum.unsqueeze(-1).clamp_min(1.0),
+                    torch.zeros_like(indel_ins_aa),
+                )
+                lp_ins = F.log_softmax(ins_logits, dim=-1)
+                q_c = q_ins.clamp_min(_KL_EPS)
+                ins_kl = torch.where(q_ins > 0.0, q_ins * (torch.log(q_c) - lp_ins), torch.zeros_like(lp_ins)).sum(dim=-1)
+                inf_w = ins_mask.to(torch.float32)
+                ins_aa_kl = (ins_kl * inf_w).sum() / inf_w.sum().clamp_min(1.0)
+            else:
+                ins_aa_kl = zero
+        else:
+            ins_aa_kl = zero
+
+        # 4. Gauge L2 (h_i + low-rank J + Hopfield W) & Residual h_gnn L2
+        rm_f = res_mask.to(torch.float32)
+        h_l2 = ((h_i * h_i).mean(dim=-1) * rm_f).sum() / rm_f.sum().clamp_min(1.0)
+        h_gnn_l2 = ((h_gnn * h_gnn).mean(dim=-1) * rm_f).sum() / rm_f.sum().clamp_min(1.0)
+
+        c_reg = outputs.j_c_p_unshrunk if outputs.j_c_p_unshrunk is not None else outputs.j_c_p
+        assert c_reg is not None
+        pair_mask = batch["pair_mask"].to(device=device, dtype=torch.bool)
+        if pair_mask.numel() > 0 and bool(pair_mask.any()):
+            u_gram = outputs.j_u_dc.to(torch.float32).transpose(0, 1) @ outputs.j_u_dc.to(torch.float32)  # [r, r]
+            c_g = torch.matmul(c_reg.to(torch.float32), u_gram.unsqueeze(0))
+            gc_g = torch.matmul(u_gram.unsqueeze(0), c_g)
+            j_sq_per_pair = (c_reg.to(torch.float32) * gc_g).sum(dim=(-1, -2)) / float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)
+            pm_f = pair_mask.to(torch.float32)
+            j_l2 = (j_sq_per_pair * pm_f).sum() / pm_f.sum().clamp_min(1.0)
+        else:
+            j_l2 = zero
+        if hopfield_w is not None:
+            hop_l2 = ((hopfield_w * hopfield_w).mean(dim=(-1, -2)) * rm_f).sum() / rm_f.sum().clamp_min(1.0)
+            j_l2 = j_l2 + hop_l2
+
+        gauge_l2 = h_l2 + j_l2
+        weighted_gauge_l2 = weights.effective_w_h_l2 * h_l2 + weights.effective_w_j_l2 * j_l2
+        weighted_h_gnn_l2 = weights.w_h_gnn_l2 * h_gnn_l2
+
+        # 5. 9 Privileged Aux Heads (supervised strictly on aux_view_mask)
+        aux_interface = zero
+        aux_func_sites = zero
+        aux_dynamics = zero
+        aux_pvtopo = zero
+        aux_phylo_rate = zero
+        aux_burial_hse = zero
+        aux_dssp_ss = zero
+        aux_gnm_dynamics = zero
+        aux_phys_ddg = zero
+
+        if aux_flat:
+            has_msa_col_n = (aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+            if weights.w_aux_interface > 0.0 and "interface_logits" in aux_flat:
+                m_int = aux_view_mask & ((aux_flags_n & int(AuxPresenceFlags.BIOASSEMBLY_INTERFACE)) != 0)
+                if bool(m_int.any()):
+                    y_int = ((aux_site_flags & int(ResidueAuxBits.BIOASSEMBLY_INTERFACE)) != 0).to(torch.float32)
+                    pw = torch.tensor(weights.interface_pos_weight, device=device, dtype=torch.float32)
+                    lmap = F.binary_cross_entropy_with_logits(
+                        aux_flat["interface_logits"].to(torch.float32), y_int, pos_weight=pw, reduction="none"
+                    )
+                    mf = m_int.to(torch.float32)
+                    aux_interface = (lmap * mf).sum() / mf.sum().clamp_min(1.0)
+
+            if weights.w_aux_func_sites > 0.0 and "func_site_logits" in aux_flat:
+                fs_bits = (
+                    (int(AuxPresenceFlags.BIOLIP2_LIGAND_METAL), int(ResidueAuxBits.BIOLIP2_LIGAND)),
+                    (int(AuxPresenceFlags.BIOLIP2_LIGAND_METAL), int(ResidueAuxBits.BIOLIP2_METAL)),
+                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_ACT_SITE)),
+                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_BINDING)),
+                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_DISULFID)),
+                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_PTM)),
+                    (int(AuxPresenceFlags.SPROT_SITE_ANNOTATED), int(ResidueAuxBits.SPROT_NUCLEIC_BIND)),
+                )
+                ch_m = torch.stack([aux_view_mask & ((aux_flags_n & fb) != 0) for fb, _ in fs_bits], dim=-1)
+                if bool(ch_m.any()):
+                    y_fs = torch.stack([((aux_site_flags & rb) != 0).to(torch.float32) for _, rb in fs_bits], dim=-1)
+                    pw = torch.tensor(weights.func_site_pos_weight, device=device, dtype=torch.float32)
+                    lmap = F.binary_cross_entropy_with_logits(
+                        aux_flat["func_site_logits"].to(torch.float32), y_fs, pos_weight=pw, reduction="none"
+                    )
+                    mf = ch_m.to(torch.float32)
+                    aux_func_sites = (lmap * mf).sum() / mf.sum().clamp_min(1.0)
+
+            if weights.w_aux_dynamics > 0.0 and "dynamics_pred" in aux_flat:
+                dyn_tgt = aux_cont[:, :2]
+                m_rmsf = (
+                    aux_view_mask
+                    & ((aux_flags_n & int(AuxPresenceFlags.RMSF_DYNAMICS)) != 0)
+                    & ((aux_site_flags & int(ResidueAuxBits.RMSF_VALID)) != 0)
+                    & torch.isfinite(dyn_tgt[:, 0])
+                )
+                m_bfac = (
+                    aux_view_mask
+                    & ((aux_flags_n & int(AuxPresenceFlags.BFACTOR_DYNAMICS)) != 0)
+                    & ((aux_site_flags & int(ResidueAuxBits.BFACTOR_VALID)) != 0)
+                    & torch.isfinite(dyn_tgt[:, 1])
+                )
+                m_dyn = torch.stack([m_rmsf, m_bfac], dim=-1)
+                if bool(m_dyn.any()):
+                    safe_dyn = torch.where(m_dyn, dyn_tgt, torch.zeros_like(dyn_tgt)).clamp(-10.0, 10.0)
+                    lmap = F.smooth_l1_loss(
+                        aux_flat["dynamics_pred"].to(torch.float32), safe_dyn, beta=0.5, reduction="none"
+                    )
+                    mf = m_dyn.to(torch.float32)
+                    aux_dynamics = (lmap * mf).sum() / mf.sum().clamp_min(1.0)
+
+            if weights.w_aux_pvtopo > 0.0 and "pvtopo_logits" in aux_flat:
+                pv_fin = torch.all(torch.isfinite(pvtopo_target), dim=-1)
+                safe_pre = torch.where(pv_fin.unsqueeze(-1), pvtopo_target, torch.zeros_like(pvtopo_target))
+                m_pv = (
+                    aux_view_mask
+                    & ((aux_flags_n & int(AuxPresenceFlags.PVTOPO_V2)) != 0)
+                    & pv_fin
+                    & (safe_pre.sum(dim=-1) > 0.5)
+                )
+                if bool(m_pv.any()):
+                    safe_pv = torch.where(m_pv.unsqueeze(-1), safe_pre.clamp(0.0, 1.0), torch.zeros_like(pvtopo_target))
+                    lp = F.log_softmax(aux_flat["pvtopo_logits"].to(torch.float32), dim=-1)
+                    q_c = safe_pv.clamp_min(_KL_EPS)
+                    kl = torch.where(safe_pv > 0.0, safe_pv * (torch.log(q_c) - lp), torch.zeros_like(lp)).sum(dim=-1)
+                    mf = m_pv.to(torch.float32)
+                    aux_pvtopo = (kl * mf).sum() / mf.sum().clamp_min(1.0)
+
+            if weights.w_aux_phylo_rate > 0.0 and "phylo_rate_pred" in aux_flat:
+                m_kr = (
+                    aux_view_mask
+                    & ((aux_flags_n & int(AuxPresenceFlags.PHYLO_KINGDOM_RATE)) != 0)
+                    & has_msa_col_n
+                    & torch.all(torch.isfinite(phylo_krate), dim=-1)
+                )
+                if bool(m_kr.any()):
+                    krm = m_kr.unsqueeze(-1)
+                    safe_kr = torch.where(krm, phylo_krate, torch.zeros_like(phylo_krate)).clamp(-10.0, 10.0)
+                    lmap = F.smooth_l1_loss(
+                        aux_flat["phylo_rate_pred"].to(torch.float32), safe_kr, beta=0.5, reduction="none"
+                    )
+                    mf = krm.to(torch.float32)
+                    aux_phylo_rate = (lmap * mf).sum() / (mf.sum() * 2.0).clamp_min(1.0)
+
+            if weights.w_aux_burial_hse > 0.0 and "burial_hse_pred" in aux_flat:
+                m_hse = (
+                    aux_view_mask
+                    & coord_mask_3d
+                    & ((aux_flags_n & int(AuxPresenceFlags.HAS_3D_GEOM_TRACKS)) != 0)
+                    & torch.all(torch.isfinite(burial_hse), dim=-1)
+                )
+                if bool(m_hse.any()):
+                    hsem = m_hse.unsqueeze(-1)
+                    safe_hse = torch.where(hsem, burial_hse.clamp(0.0, 1.0), torch.zeros_like(burial_hse))
+                    lmap = F.smooth_l1_loss(
+                        aux_flat["burial_hse_pred"].to(torch.float32), safe_hse, beta=0.1, reduction="none"
+                    )
+                    mf = hsem.to(torch.float32)
+                    aux_burial_hse = (lmap * mf).sum() / (mf.sum() * 2.0).clamp_min(1.0)
+
+            if weights.w_aux_dssp_ss > 0.0 and "dssp_ss_logits" in aux_flat:
+                m_ss = (
+                    aux_view_mask
+                    & coord_mask_3d
+                    & ((aux_flags_n & int(AuxPresenceFlags.HAS_3D_GEOM_TRACKS)) != 0)
+                    & (dssp_ss >= 0)
+                    & (dssp_ss < 4)
+                )
+                if bool(m_ss.any()):
+                    safe_ss = torch.where(m_ss, dssp_ss, torch.zeros_like(dssp_ss))
+                    ss_ce = F.cross_entropy(aux_flat["dssp_ss_logits"].to(torch.float32), safe_ss, reduction="none")
+                    mf = m_ss.to(torch.float32)
+                    aux_dssp_ss = (ss_ce * mf).sum() / mf.sum().clamp_min(1.0)
+
+            if weights.w_aux_gnm_dynamics > 0.0 and "gnm_dynamics_pred" in aux_flat:
+                m_gnm = (
+                    aux_view_mask
+                    & coord_mask_3d
+                    & ((aux_flags_n & int(AuxPresenceFlags.HAS_GNM_DYNAMICS)) != 0)
+                    & torch.all(torch.isfinite(gnm_dyn), dim=-1)
+                )
+                if bool(m_gnm.any()):
+                    gnmm = m_gnm.unsqueeze(-1)
+                    safe_gnm = torch.where(gnmm, gnm_dyn, torch.zeros_like(gnm_dyn)).clamp(-10.0, 10.0)
+                    lmap = F.smooth_l1_loss(
+                        aux_flat["gnm_dynamics_pred"].to(torch.float32), safe_gnm, beta=0.25, reduction="none"
+                    )
+                    mf = gnmm.to(torch.float32)
+                    aux_gnm_dynamics = (lmap * mf).sum() / (mf.sum() * float(NUM_GNM_DYNAMICS_CHANNELS)).clamp_min(1.0)
+
+            if weights.w_aux_phys_ddg > 0.0 and "phys_ddg_pred" in aux_flat:
+                m_ddg = (
+                    aux_view_mask
+                    & coord_mask_3d
+                    & ((aux_flags_n & int(AuxPresenceFlags.HAS_PHYS_DDG)) != 0)
+                    & torch.all(torch.isfinite(phys_ddg), dim=-1)
+                )
+                if bool(m_ddg.any()):
+                    ddgm = m_ddg.unsqueeze(-1)
+                    safe_ddg = torch.where(ddgm, phys_ddg, torch.zeros_like(phys_ddg)).clamp(-20.0, 20.0)
+                    lmap = F.smooth_l1_loss(
+                        aux_flat["phys_ddg_pred"].to(torch.float32), safe_ddg, beta=0.5, reduction="none"
+                    )
+                    mf = ddgm.to(torch.float32)
+                    aux_phys_ddg = (lmap * mf).sum() / (mf.sum() * float(NUM_AA_CHANNELS)).clamp_min(1.0)
+
+        total = (
+            weights.w_homolog_nll * potts_homolog_nll
+            + weights.w_deep_msa_kl * deep_msa_kl
+            + weights.w_indel_hmm * indel_hmm_bce
+            + weights.w_ins_aa * ins_aa_kl
+            + weighted_gauge_l2
+            + weighted_h_gnn_l2
+            + weights.w_aux_interface * aux_interface
+            + weights.w_aux_func_sites * aux_func_sites
+            + weights.w_aux_dynamics * aux_dynamics
+            + weights.w_aux_pvtopo * aux_pvtopo
+            + weights.w_aux_phylo_rate * aux_phylo_rate
+            + weights.w_aux_burial_hse * aux_burial_hse
+            + weights.w_aux_dssp_ss * aux_dssp_ss
+            + weights.w_aux_gnm_dynamics * aux_gnm_dynamics
+            + weights.w_aux_phys_ddg * aux_phys_ddg
+        )
+        return V2LossBreakdown(
+            total=total,
+            potts_wt_nll=potts_wt_nll,
+            potts_homolog_nll=potts_homolog_nll,
+            deep_msa_kl=deep_msa_kl,
+            indel_hmm_bce=indel_hmm_bce,
+            ins_aa_kl=ins_aa_kl,
+            gauge_l2=gauge_l2,
+            h_gnn_l2=h_gnn_l2,
+            unmasked_wt_kl=unmasked_wt_kl,
+            aux_interface=aux_interface,
+            aux_func_sites=aux_func_sites,
+            aux_dynamics=aux_dynamics,
+            aux_pvtopo=aux_pvtopo,
+            aux_phylo_rate=aux_phylo_rate,
+            aux_burial_hse=aux_burial_hse,
+            aux_dssp_ss=aux_dssp_ss,
+            aux_gnm_dynamics=aux_gnm_dynamics,
+            aux_phys_ddg=aux_phys_ddg,
+        )
+
+
+def compute_evo_v4_conditional_and_rms_padded(
+    outputs: TowerV2Outputs,
+    batch: dict[str, Any],
+    *,
+    eps: float = 1.0e-6,
+    min_scale: float = 1.0e-3,
+    site_weights: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Computes `(cond_logits [B,L,20], delta_e [B,L,20], sigma_evo [B])` including Hopfield & Arm B GaussDCA."""
+    assert outputs.J_ij is not None
+    with torch.amp.autocast(device_type=outputs.h_i.device.type, enabled=False):
+        h_b = outputs.h_i.to(torch.float32)
+        j_b = outputs.J_ij.to(torch.float32)
+        nbr = batch["nbr_idx"].to(torch.long)
+        em = batch["edge_mask"].to(torch.bool)
+        wt = batch["aa_u8"].to(torch.long)
+        rm = batch["res_mask"].to(torch.bool)
+        cond = potts_conditional_logits(h_b, j_b, nbr, em, wt)
+        if outputs.hopfield_w is not None and outputs.hopfield_gamma_eff is not None:
+            cond = cond + hopfield_conditional_logits_padded(
+                outputs.hopfield_w.to(torch.float32),
+                outputs.hopfield_gamma_eff.to(torch.float32),
+                wt,
+                rm,
+            )
+        valid_wt = (wt >= 0) & (wt < NUM_AA_CHANNELS) & rm
+        safe_wt = torch.where(valid_wt, wt, torch.zeros_like(wt))
+        wt_logit = torch.gather(cond, -1, safe_wt.unsqueeze(-1))
+        delta_e = torch.where(valid_wt.unsqueeze(-1), cond - wt_logit, torch.zeros_like(cond))
+
+        z_c = cond - cond.mean(dim=-1, keepdim=True)
+        sq_site = (z_c * z_c).mean(dim=-1)
+        rf = rm.to(torch.float32)
+        u_mean_sq = (sq_site * rf).sum(dim=-1) / rf.sum(dim=-1).clamp_min(1.0)
+        if site_weights is not None:
+            sw32 = site_weights.to(device=h_b.device, dtype=torch.float32)
+            sw_clean = torch.where(torch.isfinite(sw32), sw32, torch.zeros_like(sw32)).clamp_min(0.0) * rf
+            sw_sum = sw_clean.sum(dim=-1)
+            w_mean_sq = (sq_site * sw_clean).sum(dim=-1) / sw_sum.clamp_min(1.0e-12)
+            mean_sq = torch.where(sw_sum > 0.0, w_mean_sq, u_mean_sq)
+        else:
+            mean_sq = u_mean_sq
+        sigma = torch.sqrt(mean_sq + float(eps)).clamp_min(float(min_scale))
+        return cond, delta_e, sigma
+
+
+@torch.no_grad()
+def score_evo_v4_samples_with_rms(
+    model: EvoTowerV4,
+    device: torch.device,
+    samples: list[EvoV4SampleRecord],
+    *,
+    amp_mode: str = "none",
+    max_tokens: int = 8_192,
+    fusion_mode: V2FusionMode | str = V2FusionMode.C3D_GATED_ADDITIVE_CONS,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
+    """Scores `EvoV4SampleRecord`s returning `({acc: (delta_e[L,20], aa_u8[L])}, {acc: sigma_evo})`."""
+    mode = fusion_mode if isinstance(fusion_mode, V2FusionMode) else V2FusionMode(str(fusion_mode))
+    use_conf_rms = mode in (V2FusionMode.C3D_GATED_ADDITIVE, V2FusionMode.C3D_GATED_ADDITIVE_CONS)
+    ordered = sorted(samples, key=lambda s: s.seq_len)
+    batches: list[list[EvoV4SampleRecord]] = []
+    cur: list[EvoV4SampleRecord] = []
+    for s in ordered:
+        new_max = max((x.seq_len for x in cur), default=0)
+        new_max = max(new_max, s.seq_len)
+        if cur and (len(cur) + 1) * new_max > max_tokens:
+            batches.append(cur)
+            cur = [s]
+        else:
+            cur.append(s)
+    if cur:
+        batches.append(cur)
+
+    use_bf16 = amp_mode == "bf16" and device.type == "cuda"
+    score_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    sigma_map: dict[str, float] = {}
+    was_training = model.training
+    model.eval()
+    try:
+        for b_samples in batches:
+            batch_cpu = collate_evo_v4_batch(b_samples)
+            batch = {
+                k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                for k, v in batch_cpu.items()
+            }
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                outputs = model(batch, return_aux=False, materialize_dense_j=True)
+            site_w = (batch["node_feat"][..., EVO_V4_OFF_HAS_MSA_COL] > 0.5).to(torch.float32) if use_conf_rms else None
+            _, de_batch, sigmas = compute_evo_v4_conditional_and_rms_padded(
+                outputs, batch, site_weights=site_w
+            )
+            de_np = de_batch.cpu().numpy()
+            sig_list = sigmas.cpu().tolist()
+            for bi, s in enumerate(b_samples):
+                score_map[s.accession] = (de_np[bi, : s.seq_len].copy(), s.aa_u8.copy())
+                sigma_map[s.accession] = float(sig_list[bi])
+    finally:
+        if was_training:
+            model.train()
+    return score_map, sigma_map
+

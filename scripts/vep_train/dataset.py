@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Zero-copy mmap PVVSHD01/PVVSHD02/PVVSHD03 shard reader and optional PyTorch Dataset wrapper."""
+"""Zero-copy mmap PVVSHD01/PVVSHD02/PVVSHD03/PVVSHD04 shard reader and optional PyTorch Dataset wrapper."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import numpy as np
 
 from .constants import (
     BACKBONE_COORD_FLOATS,
+    GAUSS_DCA_J_PAIR_DTYPE,
     HEADER_PREFIX_STRUCT,
     MsaDepthTier,
     NO_OFFSET,
@@ -22,12 +23,15 @@ from .constants import (
     NUM_AUX_CONT_CHANNELS,
     NUM_CLOSURE_3D_CHANNELS,
     NUM_COFACTOR_GEOM_CHANNELS,
+    NUM_GNM_DYNAMICS_CHANNELS,
     NUM_HSE_CHANNELS,
     NUM_INDEL_HMM_CHANNELS,
     NUM_KINGDOM_RATE_CHANNELS,
     NUM_PHYLO_SHELLS,
+    NUM_PHYLO_SHELLS_V4,
     NUM_PVTOPO_STATES,
     NUM_TIER_SCALAR_CHANNELS,
+    NUM_TKF91_INDEL_CHANNELS,
     PVVSHD_HEADER_BYTES,
     PVVSHD_MAGIC,
     PVVSHD_NUM_SECTIONS,
@@ -41,9 +45,15 @@ from .constants import (
     PVVSHD_V3_NUM_SECTIONS,
     PVVSHD_V3_RECORD_BYTES,
     PVVSHD_V3_VERSION,
+    PVVSHD_V4_HEADER_BYTES,
+    PVVSHD_V4_MAGIC,
+    PVVSHD_V4_NUM_SECTIONS,
+    PVVSHD_V4_RECORD_BYTES,
+    PVVSHD_V4_VERSION,
     PVVSHD_VERSION,
     RAW_VEP_RECORD_DTYPE,
     RAW_VEP_RECORD_V2_DTYPE,
+    RAW_VEP_RECORD_V4_DTYPE,
     SECTION_DESC_STRUCT,
     crc32c,
 )
@@ -95,7 +105,10 @@ class PvvshdSampleView:
         dt = int(rec["tier_dedup_map"][int(tier)])
         if dt == NO_TIER_SLOT:
             return None
-        bit = dt * NUM_PHYLO_SHELLS + int(shell)
+        n_shells = NUM_PHYLO_SHELLS_V4 if self._shard.format_version == PVVSHD_V4_VERSION else NUM_PHYLO_SHELLS
+        if int(shell) < 0 or int(shell) >= n_shells:
+            return None
+        bit = dt * n_shells + int(shell)
         mask = int(rec["shell_present_mask"])
         if ((mask >> bit) & 1) == 0:
             return None
@@ -103,6 +116,26 @@ class PvvshdSampleView:
         l_len = int(rec["seq_len"])
         base = int(rec["shell_block_offset"]) + slot * l_len
         return self._shard.phylo_shells_u8[base : base + l_len]
+
+    @property
+    def format_version(self) -> int:
+        return int(self._shard.format_version)
+
+    @property
+    def num_phylo_shells(self) -> int:
+        return NUM_PHYLO_SHELLS_V4 if self._shard.format_version == PVVSHD_V4_VERSION else NUM_PHYLO_SHELLS
+
+    def shell_log1p_neff_f16_for_tier(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[3]` (v1-v3) or `[5]` (v4) `shell_log1p_neff` slice for `tier`."""
+        rec = self.record
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        if self._shard.format_version == PVVSHD_V4_VERSION:
+            arr = rec["shell_log1p_neff_v4_f16"]
+            return arr[dt * NUM_PHYLO_SHELLS_V4 : (dt + 1) * NUM_PHYLO_SHELLS_V4]
+        arr = rec["shell_log1p_neff_f16"]
+        return arr[dt * NUM_PHYLO_SHELLS : (dt + 1) * NUM_PHYLO_SHELLS]
 
     def tier_scalars_f16(self, tier: MsaDepthTier | int) -> np.ndarray | None:
         """Returns zero-copy `[L, 4]` float16 view `[t_jet, branch_rate, gap_frac, ins_rate]`."""
@@ -199,6 +232,119 @@ class PvvshdSampleView:
         l_len = int(rec["seq_len"])
         base = evo_off + dt * l_len
         return arr[base : base + l_len]
+
+    def boltz_loo_b4_f16(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` float16 Boltzmann-LOO (beta=4) view for `tier`, or `None` on v1-v3/absent."""
+        arr = self._shard.evo_boltz_loo_b4_f16
+        if arr is None:
+            return None
+        rec = self.record
+        evo_off = int(rec["evo_tier_res_offset"])
+        if evo_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        base = evo_off + dt * l_len
+        return arr[base : base + l_len]
+
+    def boltz_loo_b16_f16(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` float16 Boltzmann-LOO (beta=16) view for `tier`, or `None` on v1-v3/absent."""
+        arr = self._shard.evo_boltz_loo_b16_f16
+        if arr is None:
+            return None
+        rec = self.record
+        evo_off = int(rec["evo_tier_res_offset"])
+        if evo_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        base = evo_off + dt * l_len
+        return arr[base : base + l_len]
+
+    def tkf91_indel_f16(self, tier: MsaDepthTier | int) -> np.ndarray | None:
+        """Returns zero-copy `[L, 4]` float16 TKF91 phylogenetic indel persistence view for `tier`, or `None`."""
+        arr = self._shard.evo_tkf91_indel_f16
+        if arr is None:
+            return None
+        rec = self.record
+        evo_off = int(rec["evo_tier_res_offset"])
+        if evo_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        base = evo_off + dt * l_len
+        return arr[base : base + l_len]
+
+    def gauss_dca_csr(self, tier: MsaDepthTier | int) -> ApcMiCsrView | None:
+        """Returns zero-copy `ApcMiCsrView` over `PVVSHD04` GaussDCA(lambda=0.8) direct-contact CSR for `tier`."""
+        row_all = self._shard.gauss_dca_row_offsets_u32
+        dst_all = self._shard.gauss_dca_edge_dst_u16
+        val_all = self._shard.gauss_dca_edge_frob_f16
+        if row_all is None or dst_all is None or val_all is None:
+            return None
+        rec = self.record
+        g_off = int(rec["gauss_dca_row_offset"])
+        if g_off == NO_OFFSET:
+            return None
+        dt = int(rec["tier_dedup_map"][int(tier)])
+        if dt == NO_TIER_SLOT:
+            return None
+        l_len = int(rec["seq_len"])
+        r_base = g_off + dt * (l_len + 1)
+        if r_base + l_len + 1 > len(row_all):
+            return None
+        row_offsets = row_all[r_base : r_base + l_len + 1]
+        e_start = int(row_offsets[0])
+        e_end = int(row_offsets[-1])
+        return ApcMiCsrView(
+            row_offsets=row_offsets,
+            edge_dst=dst_all[e_start:e_end],
+            edge_val_f16=val_all[e_start:e_end],
+            base_offset=e_start,
+        )
+
+    @property
+    def gauss_dca_j_pairs(self) -> np.ndarray | None:
+        """Returns zero-copy `[G]` structured `GAUSS_DCA_J_PAIR_DTYPE` slice (Full tier only), or `None`."""
+        arr = self._shard.gauss_dca_j_pairs
+        if arr is None:
+            return None
+        rec = self.record
+        j_off = int(rec["gauss_dca_j_offset"])
+        j_cnt = int(rec["gauss_dca_j_count"])
+        if j_off == NO_OFFSET or j_cnt == 0:
+            return None
+        return arr[j_off : j_off + j_cnt]
+
+    @property
+    def gnm_dynamics_f16(self) -> np.ndarray | None:
+        """Returns zero-copy `[L, 3]` float16 GNM spectral mechanics `[msf, fast_stiffness, mean_reff]`, or `None`."""
+        arr = self._shard.gnm_dynamics_f16
+        if arr is None:
+            return None
+        c_off = int(self.record["coord_offset"])
+        if c_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[c_off : c_off + l_len]
+
+    @property
+    def phys_ddg_f16(self) -> np.ndarray | None:
+        """Returns zero-copy `[L, 20]` float16 pure-physics side-chain ddG proxy, or `None`."""
+        arr = self._shard.phys_ddg_f16
+        if arr is None:
+            return None
+        c_off = int(self.record["coord_offset"])
+        if c_off == NO_OFFSET:
+            return None
+        l_len = int(self.record["seq_len"])
+        return arr[c_off : c_off + l_len]
 
     @property
     def indel_hmm_trans_f16(self) -> np.ndarray | None:
@@ -360,6 +506,15 @@ class PvvshdShard:
             "indel_ss_class_u8",
             "evo_gemme_epi_f16",
             "evo_gemme_ind_f16",
+            "evo_boltz_loo_b4_f16",
+            "evo_boltz_loo_b16_f16",
+            "evo_tkf91_indel_f16",
+            "gauss_dca_row_offsets_u32",
+            "gauss_dca_edge_dst_u16",
+            "gauss_dca_edge_frob_f16",
+            "gauss_dca_j_pairs",
+            "gnm_dynamics_f16",
+            "phys_ddg_f16",
         ):
             if hasattr(self, attr):
                 delattr(self, attr)
@@ -409,25 +564,39 @@ class PvvshdShard:
 
         if magic == PVVSHD_MAGIC:
             expected_version = PVVSHD_VERSION
+            expected_header_bytes = PVVSHD_HEADER_BYTES
             expected_sections = PVVSHD_NUM_SECTIONS
             expected_record_bytes = PVVSHD_RECORD_BYTES
             record_dtype = RAW_VEP_RECORD_DTYPE
         elif magic == PVVSHD_V2_MAGIC:
             expected_version = PVVSHD_V2_VERSION
+            expected_header_bytes = PVVSHD_HEADER_BYTES
             expected_sections = PVVSHD_V2_NUM_SECTIONS
             expected_record_bytes = PVVSHD_V2_RECORD_BYTES
             record_dtype = RAW_VEP_RECORD_V2_DTYPE
         elif magic == PVVSHD_V3_MAGIC:
             expected_version = PVVSHD_V3_VERSION
+            expected_header_bytes = PVVSHD_HEADER_BYTES
             expected_sections = PVVSHD_V3_NUM_SECTIONS
             expected_record_bytes = PVVSHD_V3_RECORD_BYTES
             record_dtype = RAW_VEP_RECORD_V2_DTYPE
+        elif magic == PVVSHD_V4_MAGIC:
+            expected_version = PVVSHD_V4_VERSION
+            expected_header_bytes = PVVSHD_V4_HEADER_BYTES
+            expected_sections = PVVSHD_V4_NUM_SECTIONS
+            expected_record_bytes = PVVSHD_V4_RECORD_BYTES
+            record_dtype = RAW_VEP_RECORD_V4_DTYPE
         else:
             raise ValueError(
                 f"{self.path}: bad magic {magic!r} "
-                f"(expected {PVVSHD_MAGIC!r}, {PVVSHD_V2_MAGIC!r}, or {PVVSHD_V3_MAGIC!r})"
+                f"(expected {PVVSHD_MAGIC!r}, {PVVSHD_V2_MAGIC!r}, {PVVSHD_V3_MAGIC!r}, or {PVVSHD_V4_MAGIC!r})"
             )
 
+        if nbytes < expected_header_bytes:
+            raise ValueError(
+                f"{self.path}: invalid shard size {nbytes} for v{expected_version} "
+                f"(must be >= {expected_header_bytes})"
+            )
         if version != expected_version:
             raise ValueError(
                 f"{self.path}: mismatched version {version} for magic {magic!r} (expected {expected_version})"
@@ -438,14 +607,15 @@ class PvvshdShard:
                 f"record_bytes={record_bytes} (expected {expected_record_bytes})"
             )
 
-        # Always verify header CRC-32C (only 1,024 bytes, < 10 us).
-        hdr_copy = bytearray(self._mv[:PVVSHD_HEADER_BYTES])
+        # Always verify header CRC-32C (1,024 B for v1-v3, 2,048 B for v4; < 15 us).
+        hdr_copy = bytearray(self._mv[:expected_header_bytes])
         hdr_copy[124:128] = b"\x00\x00\x00\x00"
         actual_hdr_crc = crc32c(hdr_copy)
         if actual_hdr_crc != header_crc:
             raise ValueError(f"{self.path}: header CRC-32C mismatch ({actual_hdr_crc:#x} != {header_crc:#x})")
 
         self.format_version: int = expected_version
+        self.header_bytes: int = expected_header_bytes
         self.shard_index = shard_index
         self.num_records = num_records
         self.flags = flags
@@ -461,7 +631,7 @@ class PvvshdShard:
             off, byte_len, sec_crc, elem_size = SECTION_DESC_STRUCT.unpack_from(
                 self._mv, 128 + idx * 24
             )
-            if off < PVVSHD_HEADER_BYTES or (off % PVVSHD_SECTION_ALIGN) != 0 or off + byte_len > nbytes:
+            if off < expected_header_bytes or (off % PVVSHD_SECTION_ALIGN) != 0 or off + byte_len > nbytes:
                 raise ValueError(f"{self.path}: section {idx} unaligned or out of bounds ({off}+{byte_len})")
             if verify_checksums:
                 with self._mv[off : off + byte_len] as sec_mv:
@@ -473,7 +643,7 @@ class PvvshdShard:
             self.sections.append((off, byte_len, sec_crc, elem_size))
 
         if verify_checksums:
-            with self._mv[PVVSHD_HEADER_BYTES:] as payload_mv:
+            with self._mv[expected_header_bytes:] as payload_mv:
                 actual_payload_sha = hashlib.sha256(payload_mv).digest()
             if actual_payload_sha != payload_sha256:
                 raise ValueError(f"{self.path}: payload_sha256 mismatch")
@@ -516,7 +686,7 @@ class PvvshdShard:
         self.dssp_3di_u8 = _arr(20, np.uint8)
         self.hse_up_down_f16 = _arr(21, "<f2").reshape(-1, NUM_HSE_CHANNELS)
 
-        if self.format_version in (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION):
+        if self.format_version in (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION, PVVSHD_V4_VERSION):
             self.evo_clade_jump_u8: np.ndarray | None = _arr(22, np.uint8).reshape(-1, NUM_AA_CHANNELS)
             self.evo_clade_depth_u8: np.ndarray | None = _arr(23, np.uint8).reshape(-1, NUM_AA_CHANNELS)
             self.indel_hmm_trans_f16: np.ndarray | None = _arr(24, "<f2").reshape(-1, NUM_INDEL_HMM_CHANNELS)
@@ -541,12 +711,33 @@ class PvvshdShard:
             self.closure_3d_f16 = None
             self.indel_ss_class_u8 = None
 
-        if self.format_version == PVVSHD_V3_VERSION:
+        if self.format_version in (PVVSHD_V3_VERSION, PVVSHD_V4_VERSION):
             self.evo_gemme_epi_f16: np.ndarray | None = _arr(33, "<f2").reshape(-1, NUM_AA_CHANNELS)
             self.evo_gemme_ind_f16: np.ndarray | None = _arr(34, "<f2").reshape(-1, NUM_AA_CHANNELS)
         else:
             self.evo_gemme_epi_f16 = None
             self.evo_gemme_ind_f16 = None
+
+        if self.format_version == PVVSHD_V4_VERSION:
+            self.evo_boltz_loo_b4_f16: np.ndarray | None = _arr(35, "<f2").reshape(-1, NUM_AA_CHANNELS)
+            self.evo_boltz_loo_b16_f16: np.ndarray | None = _arr(36, "<f2").reshape(-1, NUM_AA_CHANNELS)
+            self.evo_tkf91_indel_f16: np.ndarray | None = _arr(37, "<f2").reshape(-1, NUM_TKF91_INDEL_CHANNELS)
+            self.gauss_dca_row_offsets_u32: np.ndarray | None = _arr(38, "<u4")
+            self.gauss_dca_edge_dst_u16: np.ndarray | None = _arr(39, "<u2")
+            self.gauss_dca_edge_frob_f16: np.ndarray | None = _arr(40, "<f2")
+            self.gauss_dca_j_pairs: np.ndarray | None = _arr(41, GAUSS_DCA_J_PAIR_DTYPE)
+            self.gnm_dynamics_f16: np.ndarray | None = _arr(42, "<f2").reshape(-1, NUM_GNM_DYNAMICS_CHANNELS)
+            self.phys_ddg_f16: np.ndarray | None = _arr(43, "<f2").reshape(-1, NUM_AA_CHANNELS)
+        else:
+            self.evo_boltz_loo_b4_f16 = None
+            self.evo_boltz_loo_b16_f16 = None
+            self.evo_tkf91_indel_f16 = None
+            self.gauss_dca_row_offsets_u32 = None
+            self.gauss_dca_edge_dst_u16 = None
+            self.gauss_dca_edge_frob_f16 = None
+            self.gauss_dca_j_pairs = None
+            self.gnm_dynamics_f16 = None
+            self.phys_ddg_f16 = None
 
     def __len__(self) -> int:
         return int(self.num_records)
@@ -637,6 +828,7 @@ class PvvshdCorpus:
             PVVSHD_VERSION: PVVSHD_MAGIC.decode("ascii"),
             PVVSHD_V2_VERSION: PVVSHD_V2_MAGIC.decode("ascii"),
             PVVSHD_V3_VERSION: PVVSHD_V3_MAGIC.decode("ascii"),
+            PVVSHD_V4_VERSION: PVVSHD_V4_MAGIC.decode("ascii"),
         }
         magic_to_version = {v: k for k, v in version_to_magic.items()}
         expected_version: int | None = None

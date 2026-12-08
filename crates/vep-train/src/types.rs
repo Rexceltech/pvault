@@ -16,16 +16,24 @@ pub const PVVSHD02_VERSION: u32 = 2;
 pub const PVVSHD03_MAGIC: [u8; 8] = *b"PVVSHD03";
 /// Supported `PVVSHD03` binary wire format version.
 pub const PVVSHD03_VERSION: u32 = 3;
+/// 8-byte `PVVSHD04` binary shard magic (`INV-V40-SHARD-V4-2`).
+pub const PVVSHD_V4_MAGIC: [u8; 8] = *b"PVVSHD04";
+/// Supported `PVVSHD04` binary wire format version.
+pub const PVVSHD_V4_VERSION: u32 = 4;
 /// Required 64-byte cache-line alignment for header and every CSR section.
 pub const PVVSHD_SECTION_ALIGN: usize = 64;
 /// Fixed header size in bytes (`1,024 B`, exact multiple of 64; shared across v1, v2, and v3).
 pub const PVVSHD_HEADER_BYTES: usize = 1_024;
+/// Fixed header size in bytes for `PVVSHD04` (`2,048 B = 32 × 64 B`).
+pub const PVVSHD_V4_HEADER_BYTES: usize = 2_048;
 /// Fixed per-record descriptor size in bytes for `PVVSHD01` (`192 B = 3 × 64 B`).
 pub const PVVSHD_RECORD_BYTES: usize = 192;
 /// Fixed per-record descriptor size in bytes for `PVVSHD02` / `PVVSHD03` (`256 B = 4 × 64 B`).
 pub const PVVSHD02_RECORD_BYTES: usize = 256;
 /// Fixed per-record descriptor size in bytes for `PVVSHD03` (`256 B`, reuses `RawVepRecordV2`).
 pub const PVVSHD03_RECORD_BYTES: usize = PVVSHD02_RECORD_BYTES;
+/// Fixed per-record descriptor size in bytes for `PVVSHD04` (`320 B = 5 × 64 B`).
+pub const PVVSHD_V4_RECORD_BYTES: usize = 320;
 /// Fixed section descriptor size in bytes (`24 B`).
 pub const PVVSHD_SECTION_DESC_BYTES: usize = 24;
 /// Total number of flat 64B-aligned CSR sections in a `PVVSHD01` shard.
@@ -34,6 +42,8 @@ pub const PVVSHD_NUM_SECTIONS: usize = 22;
 pub const PVVSHD02_NUM_SECTIONS: usize = 33;
 /// Total number of flat 64B-aligned CSR sections in a `PVVSHD03` shard (`+2` WT-free GEMME sections).
 pub const PVVSHD03_NUM_SECTIONS: usize = 35;
+/// Total number of flat 64B-aligned CSR sections in a `PVVSHD04` shard (`#0..#43`, `+9` v4.0 sections).
+pub const PVVSHD_V4_NUM_SECTIONS: usize = 44;
 /// Maximum nearest `BioAssembly` 1 partner backbone residues (`<= 15.0 Å Cα`) retained per record in `PVVSHD02`.
 pub const MAX_PARTNER_RESIDUES: usize = 256;
 /// Number of affine Durbin indel HMM transition channels (`p_md`, `p_dd`, `p_mi`, `p_ii`).
@@ -42,8 +52,18 @@ pub const NUM_INDEL_HMM_CHANNELS: usize = 4;
 pub const NUM_COFACTOR_GEOM_CHANNELS: usize = 2;
 /// Number of sequence-free 3D closure & H-bond channels (`ca_bridge_dist`, `ca_bridge_excess`, `cv`, `hb_don`, `hb_acc`).
 pub const NUM_CLOSURE_3D_CHANNELS: usize = 5;
+/// Number of `PVVSHD04` phylogenetic identity shells (`>90%`, `70-90%`, `50-70%`, `30-50%`, `<30%`).
+pub const NUM_PHYLO_SHELLS_V4: usize = 5;
+/// Number of `PVVSHD04` TKF91 indel persistence channels (`[del_persist, ins_persist, span_gap_open, span_ins_open]`).
+pub const NUM_TKF91_INDEL_CHANNELS: usize = 4;
+/// Number of `PVVSHD04` bounded GNM spectral dynamics channels (`[gnm_msf, gnm_fast_stiffness, gnm_mean_reff]`).
+pub const NUM_GNM_DYNAMICS_CHANNELS: usize = 3;
+/// Maximum diverse aligned homolog sequences stored per MSA protein in `PVVSHD04`.
+pub const MAX_HOMOLOGS_V4: usize = 32;
+/// Fixed byte size of [`pvault_core::epistasis::GaussDcaPairRecord`] (`408 B`).
+pub const GAUSS_DCA_PAIR_RECORD_BYTES: usize = pvault_core::epistasis::GAUSS_DCA_PAIR_RECORD_BYTES;
 
-/// Closed binary shard wire-format version selector (`PVVSHD01`, `PVVSHD02`, `PVVSHD03`).
+/// Closed binary shard wire-format version selector (`PVVSHD01`, `PVVSHD02`, `PVVSHD03`, `PVVSHD04`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VepShardFormatVersion {
@@ -54,6 +74,8 @@ pub enum VepShardFormatVersion {
     V2 = 2,
     /// Multimodal `PVVSHD03` (`version = 3`, `35` sections, `256 B` record, `+2` WT-free GEMME `f16` sections).
     V3 = 3,
+    /// `EvoTowerV4` / `PVVSHD04` (`version = 4`, `2048 B` header, `44` sections, `320 B` record).
+    V4 = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<VepShardFormatVersion>() == 1);
@@ -67,6 +89,7 @@ impl VepShardFormatVersion {
             Self::V1 => PVVSHD_MAGIC,
             Self::V2 => PVVSHD02_MAGIC,
             Self::V3 => PVVSHD03_MAGIC,
+            Self::V4 => PVVSHD_V4_MAGIC,
         }
     }
 
@@ -77,6 +100,7 @@ impl VepShardFormatVersion {
             Self::V1 => "PVVSHD01",
             Self::V2 => "PVVSHD02",
             Self::V3 => "PVVSHD03",
+            Self::V4 => "PVVSHD04",
         }
     }
 
@@ -87,6 +111,16 @@ impl VepShardFormatVersion {
             Self::V1 => PVVSHD_VERSION,
             Self::V2 => PVVSHD02_VERSION,
             Self::V3 => PVVSHD03_VERSION,
+            Self::V4 => PVVSHD_V4_VERSION,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header_bytes(self) -> usize {
+        match self {
+            Self::V1 | Self::V2 | Self::V3 => PVVSHD_HEADER_BYTES,
+            Self::V4 => PVVSHD_V4_HEADER_BYTES,
         }
     }
 
@@ -97,6 +131,7 @@ impl VepShardFormatVersion {
             Self::V1 => PVVSHD_NUM_SECTIONS,
             Self::V2 => PVVSHD02_NUM_SECTIONS,
             Self::V3 => PVVSHD03_NUM_SECTIONS,
+            Self::V4 => PVVSHD_V4_NUM_SECTIONS,
         }
     }
 
@@ -107,21 +142,29 @@ impl VepShardFormatVersion {
             Self::V1 => PVVSHD_RECORD_BYTES,
             Self::V2 => PVVSHD02_RECORD_BYTES,
             Self::V3 => PVVSHD03_RECORD_BYTES,
+            Self::V4 => PVVSHD_V4_RECORD_BYTES,
         }
     }
 
-    /// Returns `true` for formats carrying the 11 `PVVSHD02` multimodal sections (`V2` and `V3`).
+    /// Returns `true` for formats carrying the 11 `PVVSHD02` multimodal sections (`V2`, `V3`, `V4`).
     #[inline]
     #[must_use]
     pub const fn has_v2_tracks(self) -> bool {
-        matches!(self, Self::V2 | Self::V3)
+        matches!(self, Self::V2 | Self::V3 | Self::V4)
     }
 
-    /// Returns `true` for formats carrying the 2 `PVVSHD03` WT-free LOO GEMME `f16` sections (`V3`).
+    /// Returns `true` for formats carrying the 2 `PVVSHD03` WT-free LOO GEMME `f16` sections (`V3`, `V4`).
     #[inline]
     #[must_use]
     pub const fn has_v3_gemme_wtfree(self) -> bool {
-        matches!(self, Self::V3)
+        matches!(self, Self::V3 | Self::V4)
+    }
+
+    /// Returns `true` for `PVVSHD04` (`V4`) carrying sections `#35..#43`, 5 shells, and 32 homologs.
+    #[inline]
+    #[must_use]
+    pub const fn has_v4_tracks(self) -> bool {
+        matches!(self, Self::V4)
     }
 
     #[inline]
@@ -133,6 +176,8 @@ impl VepShardFormatVersion {
             Some(Self::V2)
         } else if magic == PVVSHD03_MAGIC {
             Some(Self::V3)
+        } else if magic == PVVSHD_V4_MAGIC {
+            Some(Self::V4)
         } else {
             None
         }
@@ -371,6 +416,16 @@ impl AuxPresenceFlags {
     pub const HAS_INDEL_HMM: u32 = 1 << 20;
     /// Record carries non-zero strictly WT-free LOO GEMME tracks (`evo_gemme_epi_f16` / `evo_gemme_ind_f16`, `PVVSHD03`).
     pub const HAS_GEMME_WTFREE: u32 = 1 << 21;
+    /// Record carries non-zero Multi-$\beta$ Boltzmann-LOO tracks (`#35..#36`, `PVVSHD04`).
+    pub const HAS_BOLTZ_LOO: u32 = 1 << 22;
+    /// Record carries flank-spanning TKF91 indel persistence tracks (`#37`, `PVVSHD04`).
+    pub const HAS_TKF91_INDEL: u32 = 1 << 23;
+    /// Record carries solved homolog-only `GaussDCA(λ=0.8)` direct-contact CSR (`#38..#40`, optional `#41`, `PVVSHD04`).
+    pub const HAS_GAUSS_DCA: u32 = 1 << 24;
+    /// Record carries bounded pure-Rust GNM spectral dynamics (`#42`, `n_c <= 384`, `PVVSHD04`).
+    pub const HAS_GNM_DYNAMICS: u32 = 1 << 25;
+    /// Record carries pure-physics side-chain `ΔΔG` (`#43`, `MJ+solv+steric+bb`, `PVVSHD04`).
+    pub const HAS_PHYS_DDG: u32 = 1 << 26;
 
     #[inline]
     #[must_use]
@@ -619,6 +674,48 @@ impl RawVepShardHeaderV3 {
     }
 }
 
+/// 2,048-byte (`32 × 64 B`) `#[repr(C)]` 64B-aligned `PVVSHD04` shard file header (`44` sections,
+/// `#0..#43`; `INV-V40-SHARD-V4-2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct RawVepShardHeaderV4 {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub shard_index: u32,
+    pub num_records: u32,
+    pub num_sections: u32,
+    pub flags: u32,
+    pub record_bytes: u32,
+    pub total_residues: u64,
+    pub total_3d_residues: u64,
+    pub total_msa_residues: u64,
+    pub total_apc_edges: u64,
+    /// SHA-256 digest of all aligned payload bytes `[2048..EOF]` (non-self-referential).
+    pub payload_sha256: [u8; 32],
+    pub reserved_prefix: [u8; 28],
+    /// Castagnoli CRC-32C over the 2,048-byte header with `header_crc32c` zeroed.
+    pub header_crc32c: u32,
+    pub sections: [RawVepSectionDesc; PVVSHD_V4_NUM_SECTIONS],
+    pub reserved_tail: [u8; 864],
+}
+
+const _: () = assert!(core::mem::size_of::<RawVepShardHeaderV4>() == PVVSHD_V4_HEADER_BYTES);
+const _: () = assert!(PVVSHD_V4_HEADER_BYTES.is_multiple_of(PVVSHD_SECTION_ALIGN));
+const _: () = assert!(core::mem::align_of::<RawVepShardHeaderV4>() == 8);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV4, header_crc32c) == 124);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV4, sections) == 128);
+const _: () = assert!(core::mem::offset_of!(RawVepShardHeaderV4, reserved_tail) == 1_184);
+
+impl RawVepShardHeaderV4 {
+    /// Computes the Castagnoli CRC-32C over the 2,048-byte header with `header_crc32c` zeroed.
+    #[must_use]
+    pub fn compute_header_crc32c(&self) -> u32 {
+        let mut copy = *self;
+        copy.header_crc32c = 0;
+        crc32c::crc32c(bytemuck::bytes_of(&copy))
+    }
+}
+
 /// 192-byte (`3 × 64 B`) `#[repr(C)]` per-protein record header stored in Section 0 (`records`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -751,6 +848,85 @@ impl From<RawVepRecord> for RawVepRecordV2 {
     fn from(base: RawVepRecord) -> Self {
         Self {
             base,
+            ..Self::default()
+        }
+    }
+}
+
+/// 320-byte (`5 × 64 B`) `#[repr(C)]` per-protein record header stored in Section 0 (`records`)
+/// of `PVVSHD04` shards (`INV-V40-SHARD-V4-2`).
+///
+/// Bytes `[0..210)` match [`RawVepRecordV2`] prefix exactly.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct RawVepRecordV4 {
+    /// Exact 192-byte `PVVSHD01` prefix (`bytes 0..192`).
+    pub base: RawVepRecord,
+    /// Starting partner-residue index into sections `#27..#28`, or `NO_OFFSET` (`bytes 192..200`).
+    pub partner_offset: u64,
+    /// Starting tier-residue index into sections `#22`, `#23`, `#33..#37`, or `NO_OFFSET` (`bytes 200..208`).
+    pub evo_tier_res_offset: u64,
+    /// Number of retained nearest `BioAssembly` 1 partner backbone residues (`0..=256`, `bytes 208..210`).
+    pub partner_count: u16,
+    /// Per-`(distinct_tier, shell)` `log1p(shell_neff)` in `f16` bits (`3 × 5 = 15`, `bytes 210..240`).
+    pub shell_log1p_neff_v4_f16: [u16; NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS_V4],
+    /// Starting CSR row offset index into `#38` (`dt * (L + 1)` entries), or `NO_OFFSET` (`bytes 240..248`).
+    pub gauss_dca_row_offset: u64,
+    /// Starting pair index into `#41` (`[P_dca * 408 B]`), or `NO_OFFSET` (`bytes 248..256`).
+    pub gauss_dca_j_offset: u64,
+    /// Count of canonical undirected reciprocal `GaussDcaPairRecord`s for `Full` tier (`bytes 256..260`).
+    pub gauss_dca_j_count: u32,
+    /// Explicit zeroed 64B-alignment tail (`bytes 260..320`).
+    pub reserved_v4: [u8; 60],
+}
+
+const _: () = assert!(core::mem::size_of::<RawVepRecordV4>() == PVVSHD_V4_RECORD_BYTES);
+const _: () = assert!(PVVSHD_V4_RECORD_BYTES.is_multiple_of(PVVSHD_SECTION_ALIGN));
+const _: () = assert!(core::mem::align_of::<RawVepRecordV4>() == 8);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, base) == 0);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, partner_offset) == 192);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, evo_tier_res_offset) == 200);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, partner_count) == 208);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, shell_log1p_neff_v4_f16) == 210);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, gauss_dca_row_offset) == 240);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, gauss_dca_j_offset) == 248);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, gauss_dca_j_count) == 256);
+const _: () = assert!(core::mem::offset_of!(RawVepRecordV4, reserved_v4) == 260);
+
+impl Default for RawVepRecordV4 {
+    fn default() -> Self {
+        Self {
+            base: RawVepRecord::default(),
+            partner_offset: NO_OFFSET,
+            evo_tier_res_offset: NO_OFFSET,
+            partner_count: 0,
+            shell_log1p_neff_v4_f16: [0u16; NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS_V4],
+            gauss_dca_row_offset: NO_OFFSET,
+            gauss_dca_j_offset: NO_OFFSET,
+            gauss_dca_j_count: 0,
+            reserved_v4: [0u8; 60],
+        }
+    }
+}
+
+impl From<RawVepRecord> for RawVepRecordV4 {
+    #[inline]
+    fn from(base: RawVepRecord) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<RawVepRecordV2> for RawVepRecordV4 {
+    #[inline]
+    fn from(v2: RawVepRecordV2) -> Self {
+        Self {
+            base: v2.base,
+            partner_offset: v2.partner_offset,
+            evo_tier_res_offset: v2.evo_tier_res_offset,
+            partner_count: v2.partner_count,
             ..Self::default()
         }
     }
@@ -895,6 +1071,22 @@ mod tests {
         assert_eq!(offset_of!(RawVepRecordV2, evo_tier_res_offset), 200);
         assert_eq!(offset_of!(RawVepRecordV2, partner_count), 208);
         assert_eq!(offset_of!(RawVepRecordV2, reserved_v2), 210);
+
+        // Verify exact PVVSHD04 header (2048 B) and RawVepRecordV4 (320 B) offsets.
+        assert_eq!(size_of::<RawVepShardHeaderV4>(), 2_048);
+        assert_eq!(offset_of!(RawVepShardHeaderV4, header_crc32c), 124);
+        assert_eq!(offset_of!(RawVepShardHeaderV4, sections), 128);
+        assert_eq!(offset_of!(RawVepShardHeaderV4, reserved_tail), 1_184);
+        assert_eq!(size_of::<RawVepRecordV4>(), 320);
+        assert_eq!(offset_of!(RawVepRecordV4, base), 0);
+        assert_eq!(offset_of!(RawVepRecordV4, partner_offset), 192);
+        assert_eq!(offset_of!(RawVepRecordV4, evo_tier_res_offset), 200);
+        assert_eq!(offset_of!(RawVepRecordV4, partner_count), 208);
+        assert_eq!(offset_of!(RawVepRecordV4, shell_log1p_neff_v4_f16), 210);
+        assert_eq!(offset_of!(RawVepRecordV4, gauss_dca_row_offset), 240);
+        assert_eq!(offset_of!(RawVepRecordV4, gauss_dca_j_offset), 248);
+        assert_eq!(offset_of!(RawVepRecordV4, gauss_dca_j_count), 256);
+        assert_eq!(offset_of!(RawVepRecordV4, reserved_v4), 260);
     }
 
     #[test]

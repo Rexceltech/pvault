@@ -1195,7 +1195,7 @@ pub(crate) struct ScoreDmsArgs {
     /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when 3D structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
     #[arg(long)]
     pub(crate) allow_no_mpnn: bool,
-    /// Optional `PVVEP01` / `PVVEP02` neural multimodal VEP model file (`.pvvep`); opts into the pure-Rust neural VEP engine while leaving legacy GEMME + 4x MPNN default untouched when omitted
+    /// Optional `PVVEP01` / `PVVEP04` neural multimodal VEP model file (`.pvvep`); opts into the pure-Rust neural VEP engine while leaving legacy GEMME + 4x MPNN default untouched when omitted
     #[arg(long = "vep-model")]
     pub(crate) vep_model: Option<PathBuf>,
     /// Force `MSA_ONLY` regime when `--vep-model` is active (opens zero 3D structure files)
@@ -1204,7 +1204,7 @@ pub(crate) struct ScoreDmsArgs {
     /// Force `STRUCT_3D_ONLY` regime when `--vep-model` is active (opens zero MSA vaults or `.a2m` files)
     #[arg(long = "3d-only", default_value_t = false)]
     pub(crate) struct_3d_only: bool,
-    /// Indel scoring mode when `--vep-model` is active (`pure-potts` or `hybrid`; rejected without `--vep-model`)
+    /// Indel scoring mode when `--vep-model` is active (`pure-potts` or `hybrid`; defaults to `hybrid` on `PVVEP01` and `pure-potts` `S2` on `PVVEP04`; rejected without `--vep-model`)
     #[arg(long = "vep-indel-mode", value_enum)]
     pub(crate) vep_indel_mode: Option<CliVepIndelMode>,
     /// Output column name for the model score
@@ -1335,6 +1335,8 @@ pub(crate) enum VepShardFormatArg {
     V2,
     /// Multimodal 35-section `PVVSHD03` binary shard format (`+2` WT-free LOO GEMME `f16` sections)
     V3,
+    /// Multimodal 44-section `PVVSHD04` binary shard format (`EvoTowerV4` 5-shell + Boltzmann-LOO + TKF91 + `GaussDCA` + GNM + Phys-ddG)
+    V4,
 }
 
 impl From<VepShardFormatArg> for pvault_vep_train::types::VepShardFormatVersion {
@@ -1343,6 +1345,7 @@ impl From<VepShardFormatArg> for pvault_vep_train::types::VepShardFormatVersion 
             VepShardFormatArg::V1 => Self::V1,
             VepShardFormatArg::V2 => Self::V2,
             VepShardFormatArg::V3 => Self::V3,
+            VepShardFormatArg::V4 => Self::V4,
         }
     }
 }
@@ -1415,8 +1418,8 @@ pub(crate) struct ExtractVepTrainArgs {
     /// Worker thread count for bounded Rayon feature extraction waves (default `6`)
     #[arg(long, default_value_t = 6)]
     pub(crate) threads: usize,
-    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`, `v3` = `PVVSHD03`; default `v1`)
-    #[arg(long, value_enum, default_value_t = VepShardFormatArg::V1)]
+    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`, `v3` = `PVVSHD03`, `v4` = `PVVSHD04`; default `v1`)
+    #[arg(long, alias = "shard-format", value_enum, default_value_t = VepShardFormatArg::V1)]
     pub(crate) format: VepShardFormatArg,
     /// Emit structured JSON manifest summary to stdout
     #[arg(long)]
@@ -1452,8 +1455,8 @@ pub(crate) struct ExtractVepTargetsArgs {
     /// Worker thread count for parallel feature extraction (default `6`)
     #[arg(long, default_value_t = 6)]
     pub(crate) threads: usize,
-    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`, `v3` = `PVVSHD03`; default `v1`)
-    #[arg(long, value_enum, default_value_t = VepShardFormatArg::V1)]
+    /// Binary shard wire format (`v1` = `PVVSHD01`, `v2` = `PVVSHD02`, `v3` = `PVVSHD03`, `v4` = `PVVSHD04`; default `v1`)
+    #[arg(long, alias = "shard-format", value_enum, default_value_t = VepShardFormatArg::V1)]
     pub(crate) format: VepShardFormatArg,
     /// Emit structured JSON resolution report to stdout
     #[arg(long)]

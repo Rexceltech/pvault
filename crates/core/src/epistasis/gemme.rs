@@ -189,6 +189,62 @@ pub struct GemmeEpistasisResult {
     /// Strictly WT-free homolog-only un-ratioed zero-mean-gauged independent potential
     /// (`INV-V30-WTFREE-GEMME`; `[0.0; 20]` when column inactive).
     pub e_ind_wtfree: Vec<[f32; 20]>,
+    /// Strictly WT-free (when `wt_gamma0 == 0.0`) Multi-$\beta$ Boltzmann-LOO potential at
+    /// $\beta = 4.0$, zero-mean-gauged and clamped to `[-20.0, 20.0]` (`INV-V40-SHARD-V4-2`).
+    pub boltz_loo_b4: Vec<[f32; 20]>,
+    /// Strictly WT-free (when `wt_gamma0 == 0.0`) Multi-$\beta$ Boltzmann-LOO potential at
+    /// $\beta = 16.0$, zero-mean-gauged and clamped to `[-20.0, 20.0]` (`INV-V40-SHARD-V4-2`).
+    pub boltz_loo_b16: Vec<[f32; 20]>,
+}
+
+/// Low-temperature inverse-distance scale $\beta = 4.0$ for Multi-$\beta$ Boltzmann-LOO.
+pub const BOLTZMANN_LOO_BETA_LOW: f64 = 4.0;
+
+/// High-temperature (local-neighborhood) inverse-distance scale $\beta = 16.0$ for Multi-$\beta$ Boltzmann-LOO.
+pub const BOLTZMANN_LOO_BETA_HIGH: f64 = 16.0;
+
+/// Positive partition-function floor (`1e-6`) inside `ln(Z_LOO + 1e-6)`.
+pub const BOLTZMANN_LOO_Z_EPS: f64 = 1e-6;
+
+/// Symmetric `f16`-safe clamp bound (`[-20.0, 20.0]`) applied to zero-mean Boltzmann-LOO potentials.
+pub const BOLTZMANN_LOO_PHI_CLAMP: f32 = 20.0;
+
+/// Cohesive parameter struct for strictly homolog-only Multi-$\beta$ Boltzmann-LOO + $E_{\text{ind}}$
+/// computation (`INV-V40-SHARD-V4-2`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BoltzmannLooParams {
+    /// Distance normalization scope (`AlignedDomainColumns` or `FullQuery`).
+    pub distance_scope: GemmeDistanceScope,
+    /// Optional inference-only Bayesian WT survival weight (`>= 0.0`; strictly `0.0` during shard extraction).
+    pub wt_gamma0: f32,
+}
+
+impl Default for BoltzmannLooParams {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            distance_scope: GemmeDistanceScope::AlignedDomainColumns,
+            wt_gamma0: 0.0,
+        }
+    }
+}
+
+/// Output of strictly homolog-only Multi-$\beta$ Boltzmann-LOO + $E_{\text{ind}}$ extraction
+/// (`INV-V40-SHARD-V4-2`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoltzmannLooResult {
+    /// Homolog-only conservation trace $T_{\text{hom}}(c) \in [0.0, 1.0]$ (strictly independent of query).
+    pub t_hom: Vec<f32>,
+    /// Zero-mean centered $\phi^{\text{LOO}}(i, a; \beta = 4.0)$ clamped to `[-20.0, 20.0]`.
+    pub phi_b4: Vec<[f32; 20]>,
+    /// Zero-mean centered $\phi^{\text{LOO}}(i, a; \beta = 16.0)$ clamped to `[-20.0, 20.0]`.
+    pub phi_b16: Vec<[f32; 20]>,
+    /// Strictly WT-free LOO minimum-distance epistatic potential (zero-mean gauged).
+    pub e_epi_wtfree: Vec<[f32; 20]>,
+    /// Strictly WT-free homolog-only independent potential (zero-mean gauged).
+    pub e_ind_wtfree: Vec<[f32; 20]>,
+    /// Count of qualifying homolog rows participating in $D_{\text{evol}}^{(-i)}$.
+    pub n_qualifying_rows: usize,
 }
 
 /// Fixed-point quantum scale ($2^{44}$) for associative leave-one-column-out `T_JET^2` sums
@@ -199,8 +255,8 @@ const LOO_T2_FIXED_INV_SCALE: f64 = 1.0 / LOO_T2_FIXED_SCALE;
 
 /// Bounded `O(20 * L)` single-pass streaming accumulator for canonical Laine et al. (2019) Eqs. 2–8
 /// `PE_Ind` (exact 20-AA Laplace-smoothed log-odds, `INV-T1-7`) and `PE_Epi` (20-AA $D_{\text{evol}}$)
-/// plus strictly WT-free LOO accumulators (`INV-V30-WTFREE-GEMME`) up to [`MAX_GEMME_STREAMING_ROWS`]
-/// (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
+/// plus strictly WT-free LOO and Multi-$\beta$ Boltzmann-LOO accumulators (`INV-V30-WTFREE-GEMME`,
+/// `INV-V40-SHARD-V4-2`) up to [`MAX_GEMME_STREAMING_ROWS`] (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
 #[derive(Clone, Debug)]
 pub struct GemmeStreamingStats {
     c_len: usize,
@@ -227,6 +283,12 @@ pub struct GemmeStreamingStats {
     min_dist_1_loo: Vec<[f32; 20]>,
     /// Unseeded homolog-only leave-one-column-out 2nd-minimum evolutionary distance per `(c, aa)`.
     min_dist_2_loo: Vec<[f32; 20]>,
+    /// Optional strictly `q_i`-independent per-column $d_{95}^{(-i)}$ normalizer for Boltzmann-LOO.
+    boltz_d95_col: Option<Vec<f64>>,
+    /// Homolog-only weighted Boltzmann partition function `Z_i^{LOO}(a; beta=4.0)`.
+    boltz_z_b4: Vec<[f64; 20]>,
+    /// Homolog-only weighted Boltzmann partition function `Z_i^{LOO}(a; beta=16.0)`.
+    boltz_z_b16: Vec<[f64; 20]>,
 }
 
 /// Canonical unique homolog entry sorted by intrinsic query-divergence order (`INV-GEMME-PERMUTATION-INVARIANT-3`).
@@ -366,6 +428,8 @@ impl GemmeStreamingStats {
         let aa20_counts_hom = vec![[0u32; 20]; c_len];
         let min_dist_1_loo = vec![[f32::INFINITY; 20]; c_len];
         let min_dist_2_loo = vec![[f32::INFINITY; 20]; c_len];
+        let boltz_z_b4 = vec![[0.0f64; 20]; c_len];
+        let boltz_z_b16 = vec![[0.0f64; 20]; c_len];
         for &c_u16 in &active_cols {
             let c = usize::from(c_u16);
             let q_aa = usize::from(q_norm[c]);
@@ -397,7 +461,20 @@ impl GemmeStreamingStats {
             aa20_counts_hom,
             min_dist_1_loo,
             min_dist_2_loo,
+            boltz_d95_col: None,
+            boltz_z_b4,
+            boltz_z_b16,
         })
+    }
+
+    /// Attaches a strictly $q_i$-independent per-column $d_{95}^{(-i)}$ normalizer (`len == c_len`)
+    /// for Multi-$\beta$ Boltzmann-LOO accumulation (`INV-V40-SHARD-V4-2`).
+    #[must_use]
+    pub fn with_boltz_d95_per_col(mut self, d95_per_col: Vec<f64>) -> Self {
+        if d95_per_col.len() == self.c_len {
+            self.boltz_d95_col = Some(d95_per_col);
+        }
+        self
     }
 
     /// Returns the precomputed per-column $T_{\text{JET}}(c) \in [0.0, 1.0]$ slice.
@@ -414,13 +491,22 @@ impl GemmeStreamingStats {
         self.active_cols.len()
     }
 
-    /// Streams one canonical/raw aligned row (`len() == c_len`) into `LW-I-7` column counts and
-    /// 20-AA `(min_dist_1, min_dist_2)` order statistics in a single $O(L)$ pass.
+    /// Streams one canonical/raw aligned row (`len() == c_len`) with uniform weight `1.0` into
+    /// `LW-I-7` column counts, 20-AA `(min_dist_1, min_dist_2)`, and Multi-$\beta$ Boltzmann-LOO
+    /// accumulators in a single $O(L)$ pass.
+    #[inline]
+    pub fn push_row(&mut self, raw_row: &[u8]) {
+        self.push_weighted_row(raw_row, 1.0);
+    }
+
+    /// Streams one canonical/raw aligned row (`len() == c_len`) with explicit sequence weight
+    /// `row_weight` (e.g. homolog-only Ekeberg weight) into `LW-I-7` column counts, 20-AA
+    /// `(min_dist_1, min_dist_2)`, and Multi-$\beta$ Boltzmann-LOO accumulators in a single $O(L)$ pass.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "D_evol in [0, sum_active_t_jet_sq] is bounded and finite in IEEE-754 f32"
     )]
-    pub fn push_row(&mut self, raw_row: &[u8]) {
+    pub fn push_weighted_row(&mut self, raw_row: &[u8], row_weight: f64) {
         if raw_row.len() != self.c_len {
             return;
         }
@@ -497,12 +583,18 @@ impl GemmeStreamingStats {
         let d_s = d_s_f64 as f32;
         let full_mismatch_q = self.sum_active_t_jet_sq_q.saturating_sub(matched_t2_q);
         let aligned_mismatch_q = aligned_t2_q.saturating_sub(matched_t2_q);
+        let safe_w = if row_weight.is_finite() && row_weight > 0.0 {
+            row_weight
+        } else {
+            0.0
+        };
         self.update_min_dists_for_row(
             raw_row,
             d_s,
             full_mismatch_q,
             aligned_mismatch_q,
             aligned_loo_params,
+            safe_w,
         );
     }
 
@@ -517,7 +609,9 @@ impl GemmeStreamingStats {
         full_mismatch_q: u64,
         aligned_mismatch_q: u64,
         aligned_loo_params: Option<(f64, f64)>,
+        row_weight: f64,
     ) {
+        let fallback_d_norm = self.sum_active_t_jet_sq.max(1e-6);
         for &c_u16 in &self.active_cols {
             let c = usize::from(c_u16);
             let s_aa = usize::from(normalize_aa_byte(raw_row[c]));
@@ -557,9 +651,67 @@ impl GemmeStreamingStats {
                     } else if d_s_loo < self.min_dist_2_loo[c][s_aa] {
                         self.min_dist_2_loo[c][s_aa] = d_s_loo;
                     }
+                    if row_weight > 0.0 {
+                        let d_norm = self
+                            .boltz_d95_col
+                            .as_ref()
+                            .and_then(|v| v.get(c).copied())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(fallback_d_norm)
+                            .max(1e-6);
+                        let u_loo = d_s_loo_f64 / d_norm;
+                        self.boltz_z_b4[c][s_aa] +=
+                            row_weight * (-BOLTZMANN_LOO_BETA_LOW * u_loo).exp();
+                        self.boltz_z_b16[c][s_aa] +=
+                            row_weight * (-BOLTZMANN_LOO_BETA_HIGH * u_loo).exp();
+                    }
                 }
             }
         }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Boltzmann-LOO potentials are centered and clamped to [-20.0, 20.0] before cast to f32"
+    )]
+    fn finalize_boltz_loo_column(
+        &self,
+        c: usize,
+        t_c: f32,
+        q_aa: usize,
+        has_boltz: bool,
+        wt_gamma0: f64,
+    ) -> ([f32; 20], [f32; 20]) {
+        if !has_boltz {
+            return ([0.0f32; 20], [0.0f32; 20]);
+        }
+        let center_beta = |z_row: &[f64; 20], beta: f64| -> [f32; 20] {
+            let scale = f64::from(t_c) / beta;
+            let mut raw = [0.0f64; 20];
+            let mut sum = 0.0f64;
+            for (a, raw_slot) in raw.iter_mut().enumerate() {
+                let mut z = z_row[a];
+                if wt_gamma0 > 0.0 && a == q_aa {
+                    z += wt_gamma0;
+                }
+                let val = scale * (z.max(0.0) + BOLTZMANN_LOO_Z_EPS).ln();
+                *raw_slot = val;
+                sum += val;
+            }
+            let mean = sum / 20.0;
+            let mut out = [0.0f32; 20];
+            for (a, slot) in out.iter_mut().enumerate() {
+                let centered = (raw[a] - mean) as f32;
+                if centered.is_finite() {
+                    *slot = centered.clamp(-BOLTZMANN_LOO_PHI_CLAMP, BOLTZMANN_LOO_PHI_CLAMP);
+                }
+            }
+            out
+        };
+        (
+            center_beta(&self.boltz_z_b4[c], BOLTZMANN_LOO_BETA_LOW),
+            center_beta(&self.boltz_z_b16[c], BOLTZMANN_LOO_BETA_HIGH),
+        )
     }
 
     #[expect(
@@ -658,14 +810,24 @@ impl GemmeStreamingStats {
         (eff_dist, d_max)
     }
 
-    /// Finalizes accumulated `LW-I-7` counts and `(min_dist_1, min_dist_2)` into a canonical
+    /// Finalizes accumulated `LW-I-7` counts, `(min_dist_1, min_dist_2)`, and Multi-$\beta$
+    /// Boltzmann-LOO (at strictly WT-free `wt_gamma0 == 0.0`) into a canonical
     /// Laine et al. (2019) Eqs. 2–8 [`GemmeEpistasisResult`] on base-2 bit scale.
+    #[inline]
+    #[must_use]
+    pub fn finish(self) -> Option<GemmeEpistasisResult> {
+        self.finish_with_boltz_gamma0(0.0)
+    }
+
+    /// Finalizes accumulated `LW-I-7` counts, `(min_dist_1, min_dist_2)`, and Multi-$\beta$
+    /// Boltzmann-LOO with optional inference-only Bayesian WT survival weight `boltz_wt_gamma0 >= 0.0`
+    /// (`0.0` strictly during shard extraction; `INV-V40-SHARD-V4-2`).
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "log2_max_ng in [1, 32], pe_ind in [-32, +32], and sum_active_t_jet_sq <= u16::MAX fit losslessly/finitely in f32"
     )]
-    pub fn finish(self) -> Option<GemmeEpistasisResult> {
+    pub fn finish_with_boltz_gamma0(self, boltz_wt_gamma0: f32) -> Option<GemmeEpistasisResult> {
         let max_col_ng = self
             .active_cols
             .iter()
@@ -675,8 +837,14 @@ impl GemmeStreamingStats {
         if max_col_ng < 2 {
             return None;
         }
+        let gamma0_f64 = if boltz_wt_gamma0.is_finite() && boltz_wt_gamma0 > 0.0 {
+            f64::from(boltz_wt_gamma0)
+        } else {
+            0.0
+        };
         let log2_max_ng = f64::from(max_col_ng).log2() as f32;
         let has_epi = self.n_qualifying_rows >= MIN_GEMME_GLOBAL_COV_ROWS;
+        let has_boltz = self.n_qualifying_rows >= 2;
         let d_ceil = (self.sum_active_t_jet_sq as f32).max(1e-6);
         let tau = GEMME_SECOND_MIN_OUTLIER_GAP * d_ceil;
         let (eff_dist, d_max) = if has_epi {
@@ -696,6 +864,8 @@ impl GemmeStreamingStats {
         let mut dms_delta_e_combined = vec![[0.0f32; 20]; self.c_len];
         let mut e_epi_wtfree = vec![[0.0f32; 20]; self.c_len];
         let mut e_ind_wtfree = vec![[0.0f32; 20]; self.c_len];
+        let mut boltz_loo_b4 = vec![[0.0f32; 20]; self.c_len];
+        let mut boltz_loo_b16 = vec![[0.0f32; 20]; self.c_len];
         for &c_u16 in &self.active_cols {
             let c = usize::from(c_u16);
             let q_aa = usize::from(self.q_norm[c]);
@@ -742,6 +912,12 @@ impl GemmeStreamingStats {
                 self.finalize_wtfree_column(c, t_c, has_epi, d_ceil, tau, log2_max_ng);
             e_epi_wtfree[c] = wtfree_epi;
             e_ind_wtfree[c] = wtfree_ind;
+
+            // Multi-beta Boltzmann-LOO potentials (`INV-V40-SHARD-V4-2`).
+            let (phi_b4, phi_b16) =
+                self.finalize_boltz_loo_column(c, t_c, q_aa, has_boltz, gamma0_f64);
+            boltz_loo_b4[c] = phi_b4;
+            boltz_loo_b16[c] = phi_b16;
         }
 
         Some(GemmeEpistasisResult {
@@ -751,8 +927,273 @@ impl GemmeStreamingStats {
             dms_delta_e_combined,
             e_epi_wtfree,
             e_ind_wtfree,
+            boltz_loo_b4,
+            boltz_loo_b16,
         })
     }
+}
+
+/// Computes strictly homolog-only per-column conservation trace $T_{\text{hom}}(c) \in [0.0, 1.0]$
+/// (`(1 - H(c)/log2(20)) * clamp(occ(c)/0.5, 0, 1)`, zero when `col_ng == 0`) with zero dependence
+/// on query/anchor Row 0 (`INV-V40-SHARD-V4-2`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Conservation trace in [0.0, 1.0] fits cleanly in f32"
+)]
+pub fn compute_homolog_conservation_trace(
+    homolog_msa: &[u8],
+    n_homologs: usize,
+    c_len: usize,
+) -> Vec<f32> {
+    if c_len == 0 || n_homologs == 0 || n_homologs.checked_mul(c_len) != Some(homolog_msa.len()) {
+        return vec![0.0f32; c_len];
+    }
+    let mut counts = vec![[0u32; 20]; c_len];
+    let mut col_ng = vec![0u32; c_len];
+    for r in 0..n_homologs {
+        let row = &homolog_msa[r * c_len..(r + 1) * c_len];
+        for (c, &raw_b) in row.iter().enumerate() {
+            let b = normalize_aa_byte(raw_b);
+            if b < FLAT_MSA_GAP_BYTE {
+                counts[c][usize::from(b)] += 1;
+                col_ng[c] += 1;
+            }
+        }
+    }
+    let inv_log2_20 = 1.0 / 20.0f64.log2();
+    let inv_m = 1.0 / (n_homologs as f64);
+    let mut t_hom = vec![0.0f32; c_len];
+    for c in 0..c_len {
+        let ng = col_ng[c];
+        if ng == 0 {
+            continue;
+        }
+        let occ = (f64::from(ng) * inv_m).clamp(0.0, 1.0);
+        let inv_ng = 1.0 / f64::from(ng);
+        let mut h = 0.0f64;
+        for &cnt in &counts[c] {
+            if cnt > 0 {
+                let p = f64::from(cnt) * inv_ng;
+                h -= p * p.log2();
+            }
+        }
+        let cons = (1.0 - h * inv_log2_20).clamp(0.0, 1.0);
+        let occ_factor = (occ / 0.5).clamp(0.0, 1.0);
+        t_hom[c] = (cons * occ_factor).clamp(0.0, 1.0) as f32;
+    }
+    t_hom
+}
+
+/// Compact per-qualifying-row associative fixed-point distance record for exact column-wise
+/// $d_{95}^{(-i)}$ computation (`O(Q)` memory, `<= 20 KiB` at `Q <= 512`).
+struct QualifyingLooRowMeta {
+    row_idx: usize,
+    full_mismatch_q: u64,
+    aligned_mismatch_q: u64,
+    aligned_params: Option<(f64, f64)>,
+}
+
+/// Computes exact, strictly $q_i$-independent per-column 95th-percentile LOO evolutionary distance
+/// $d_{95}^{(-i)}$ over qualifying homolog rows (`INV-V40-SHARD-V4-2`).
+fn compute_exact_loo_d95_per_col(
+    stats: &GemmeStreamingStats,
+    homolog_msa: &[u8],
+    n_homologs: usize,
+) -> (Vec<f64>, usize) {
+    let c_len = stats.c_len;
+    let fallback = stats.sum_active_t_jet_sq.max(1e-6);
+    let mut qual_rows: Vec<QualifyingLooRowMeta> = Vec::with_capacity(n_homologs);
+
+    for r in 0..n_homologs {
+        let raw_row = &homolog_msa[r * c_len..(r + 1) * c_len];
+        let mut row_non_gap = 0usize;
+        let mut aligned_t2 = 0.0f64;
+        let mut aligned_t2_q = 0u64;
+        let mut matched_t2_q = 0u64;
+        for &c_u16 in &stats.active_cols {
+            let c = usize::from(c_u16);
+            let b = normalize_aa_byte(raw_row[c]);
+            if b < FLAT_MSA_GAP_BYTE {
+                let t2 = f64::from(stats.t_jet_sq[c]);
+                let t2_q = stats.t_jet_sq_q[c];
+                row_non_gap += 1;
+                aligned_t2 += t2;
+                aligned_t2_q = aligned_t2_q.saturating_add(t2_q);
+                if b == stats.q_norm[c] {
+                    matched_t2_q = matched_t2_q.saturating_add(t2_q);
+                }
+            }
+        }
+        if row_non_gap < stats.min_overlap || row_non_gap < stats.min_aligned_non_gap {
+            continue;
+        }
+        let aligned_params = match stats.distance_scope {
+            GemmeDistanceScope::FullQuery => None,
+            GemmeDistanceScope::AlignedDomainColumns => {
+                if !aligned_t2.is_finite() || aligned_t2 <= 1e-6 {
+                    continue;
+                }
+                let missing_t2 = (stats.sum_active_t_jet_sq - aligned_t2).max(0.0);
+                let prior_w = 0.25 * missing_t2;
+                let row_scale = stats.sum_active_t_jet_sq / (aligned_t2 + prior_w);
+                if !row_scale.is_finite() {
+                    continue;
+                }
+                Some((prior_w, row_scale))
+            }
+        };
+        qual_rows.push(QualifyingLooRowMeta {
+            row_idx: r,
+            full_mismatch_q: stats.sum_active_t_jet_sq_q.saturating_sub(matched_t2_q),
+            aligned_mismatch_q: aligned_t2_q.saturating_sub(matched_t2_q),
+            aligned_params,
+        });
+    }
+
+    let n_qual = qual_rows.len();
+    let mut d95_per_col = vec![fallback; c_len];
+    if n_qual < 2 {
+        return (d95_per_col, n_qual);
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "0.95 * (n_qual - 1) is strictly in [0, n_qual - 1]"
+    )]
+    let k95 = ((0.95 * ((n_qual - 1) as f64)).floor() as usize).min(n_qual - 1);
+    let mut col_dists = vec![0.0f64; n_qual];
+
+    for &c_u16 in &stats.active_cols {
+        let c = usize::from(c_u16);
+        let q_c = stats.q_norm[c];
+        let t2_q_c = stats.t_jet_sq_q[c];
+        for (dst, qr) in col_dists.iter_mut().zip(qual_rows.iter()) {
+            let s_b = normalize_aa_byte(homolog_msa[qr.row_idx * c_len + c]);
+            *dst = match qr.aligned_params {
+                None => {
+                    let sub_q = if s_b == q_c { 0 } else { t2_q_c };
+                    ((qr.full_mismatch_q.saturating_sub(sub_q) as f64) * LOO_T2_FIXED_INV_SCALE)
+                        .clamp(0.0, stats.sum_active_t_jet_sq)
+                }
+                Some((prior_w, row_scale)) => {
+                    let sub_q = if s_b < FLAT_MSA_GAP_BYTE && s_b != q_c {
+                        t2_q_c
+                    } else {
+                        0
+                    };
+                    let num_aligned_loo = (qr.aligned_mismatch_q.saturating_sub(sub_q) as f64)
+                        * LOO_T2_FIXED_INV_SCALE;
+                    ((num_aligned_loo + 0.50 * prior_w) * row_scale)
+                        .clamp(0.0, stats.sum_active_t_jet_sq)
+                }
+            };
+        }
+        let (_, nth, _) = col_dists.select_nth_unstable_by(k95, f64::total_cmp);
+        d95_per_col[c] = (*nth).max(1e-6);
+    }
+
+    (d95_per_col, n_qual)
+}
+
+/// Computes strictly homolog-only Multi-$\beta$ Boltzmann-LOO ($\beta \in \{4.0, 16.0\}$) and
+/// homolog-only $E_{\text{ind}}$ using homolog-only conservation trace $T_{\text{hom}}$, exact
+/// per-column $d_{95}^{(-i)}$, and associative $2^{44}$ fixed-point $d_s^{(-i)}$
+/// (`INV-V40-SHARD-V4-2`).
+///
+/// `homolog_msa` MUST strictly exclude Row 0 (`len == n_homologs * anchor_residues.len()`), and
+/// `homolog_weights` MUST be computed strictly over `homolog_msa` (`len == n_homologs`).
+/// When `params.wt_gamma0 == 0.0`, guarantees bit-exact `max |Δ| == 0.0` under arbitrary
+/// single-site mutation of `anchor_residues[i]`.
+#[must_use]
+pub fn compute_boltzmann_loo_from_homologs(
+    anchor_residues: &[Residue],
+    homolog_msa: &[u8],
+    homolog_weights: &[f32],
+    n_homologs: usize,
+    params: BoltzmannLooParams,
+) -> Option<BoltzmannLooResult> {
+    let c_len = anchor_residues.len();
+    if c_len < 2
+        || c_len > usize::from(u16::MAX)
+        || n_homologs < 2
+        || n_homologs.checked_mul(c_len) != Some(homolog_msa.len())
+        || homolog_weights.len() != n_homologs
+    {
+        return None;
+    }
+
+    let mut q_norm = Vec::with_capacity(c_len);
+    for &res in anchor_residues {
+        if let Some(idx) = canonical_aa_index(res) {
+            q_norm.push(u8::try_from(idx).unwrap_or(FLAT_MSA_GAP_BYTE));
+        } else {
+            q_norm.push(FLAT_MSA_GAP_BYTE);
+        }
+    }
+
+    let mut col_ng = vec![0u32; c_len];
+    for r in 0..n_homologs {
+        let row = &homolog_msa[r * c_len..(r + 1) * c_len];
+        for (c, &b) in row.iter().enumerate() {
+            if normalize_aa_byte(b) < FLAT_MSA_GAP_BYTE {
+                col_ng[c] += 1;
+            }
+        }
+    }
+    let inv_m = 1.0 / (n_homologs as f32);
+    let col_occ: Vec<f32> = col_ng
+        .iter()
+        .map(|&cnt| ((cnt as f32) * inv_m).clamp(0.0, 1.0))
+        .collect();
+    let t_hom = compute_homolog_conservation_trace(homolog_msa, n_homologs, c_len);
+
+    // If all covered columns are hypervariable (`sum t_hom^2 <= 1e-6`), fall back to uniform 1.0
+    // on covered active columns so Boltzmann-LOO remains well-conditioned.
+    let sum_t2: f64 = (0..c_len)
+        .filter(|&c| q_norm[c] < FLAT_MSA_GAP_BYTE && col_occ[c] > 0.0)
+        .map(|c| {
+            let t = f64::from(t_hom[c].clamp(0.0, 1.0));
+            t * t
+        })
+        .sum();
+    let t_for_stats = if sum_t2 > 1e-6 {
+        t_hom.clone()
+    } else {
+        (0..c_len)
+            .map(|c| {
+                if q_norm[c] < FLAT_MSA_GAP_BYTE && col_occ[c] > 0.0 {
+                    1.0f32
+                } else {
+                    0.0f32
+                }
+            })
+            .collect()
+    };
+
+    let stats = GemmeStreamingStats::from_t_jet(
+        q_norm,
+        &col_occ,
+        t_for_stats,
+        params.distance_scope,
+        GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+    )?;
+    let (d95_per_col, n_qualifying_rows) =
+        compute_exact_loo_d95_per_col(&stats, homolog_msa, n_homologs);
+    let mut stats = stats.with_boltz_d95_per_col(d95_per_col);
+    for (r, &w_f32) in homolog_weights.iter().enumerate().take(n_homologs) {
+        stats.push_weighted_row(&homolog_msa[r * c_len..(r + 1) * c_len], f64::from(w_f32));
+    }
+    let res = stats.finish_with_boltz_gamma0(params.wt_gamma0)?;
+    Some(BoltzmannLooResult {
+        t_hom,
+        phi_b4: res.boltz_loo_b4,
+        phi_b16: res.boltz_loo_b16,
+        e_epi_wtfree: res.e_epi_wtfree,
+        e_ind_wtfree: res.e_ind_wtfree,
+        n_qualifying_rows,
+    })
 }
 
 /// Evaluates whether GEMME activation preconditions hold before preparing the normalized MSA
@@ -2635,6 +3076,138 @@ mod tests {
         assert!(
             res.e_ind_wtfree[0].iter().any(|&v| v.abs() > 1e-3),
             "col 0: e_ind_wtfree must still carry homolog-only signal when !has_epi"
+        );
+    }
+
+    #[test]
+    fn boltzmann_loo_bit_exact_q_invariance_with_d95_and_weighted_homologs() {
+        let (base_q_u8, _, homolog_rows) = build_wtfree_invariance_fixture();
+        let l = base_q_u8.len();
+        let n_hom = homolog_rows.len();
+        let mut homolog_msa = Vec::with_capacity(n_hom * l);
+        for row in &homolog_rows {
+            homolog_msa.extend_from_slice(row);
+        }
+        let weights: Vec<f32> = (0..n_hom).map(|r| 0.25 + 0.1 * ((r % 5) as f32)).collect();
+        let base_anchor: Vec<Residue> = base_q_u8
+            .iter()
+            .map(|&b| Residue::from_u8(b).expect("canonical residue"))
+            .collect();
+
+        for scope in [
+            GemmeDistanceScope::FullQuery,
+            GemmeDistanceScope::AlignedDomainColumns,
+        ] {
+            for &c_test in &[0usize, 5, 11, 14] {
+                let mut ref_b4: Option<[f32; 20]> = None;
+                let mut ref_b16: Option<[f32; 20]> = None;
+                let mut ref_ind: Option<[f32; 20]> = None;
+                for q_aa in 0u8..20u8 {
+                    let mut mut_anchor = base_anchor.clone();
+                    mut_anchor[c_test] = Residue::from_u8(q_aa).expect("aa");
+                    let res = compute_boltzmann_loo_from_homologs(
+                        &mut_anchor,
+                        &homolog_msa,
+                        &weights,
+                        n_hom,
+                        BoltzmannLooParams {
+                            distance_scope: scope,
+                            wt_gamma0: 0.0,
+                        },
+                    )
+                    .expect("boltzmann loo result");
+
+                    for c in 0..l {
+                        for row in [&res.phi_b4[c], &res.phi_b16[c]] {
+                            let mean = row.iter().copied().sum::<f32>() / 20.0;
+                            assert!(
+                                row.iter()
+                                    .all(|v| v.is_finite() && v.abs() <= BOLTZMANN_LOO_PHI_CLAMP)
+                                    && mean.abs() < 1e-5,
+                                "scope={scope:?} col={c} mean={mean}"
+                            );
+                        }
+                    }
+
+                    if let Some(ref exp) = ref_b4 {
+                        assert_row_bit_identical(
+                            &res.phi_b4[c_test],
+                            exp,
+                            &format!("{scope:?} col={c_test} q={q_aa} phi_b4"),
+                        );
+                    } else {
+                        ref_b4 = Some(res.phi_b4[c_test]);
+                    }
+                    if let Some(ref exp) = ref_b16 {
+                        assert_row_bit_identical(
+                            &res.phi_b16[c_test],
+                            exp,
+                            &format!("{scope:?} col={c_test} q={q_aa} phi_b16"),
+                        );
+                    } else {
+                        ref_b16 = Some(res.phi_b16[c_test]);
+                    }
+                    if let Some(ref exp) = ref_ind {
+                        assert_row_bit_identical(
+                            &res.e_ind_wtfree[c_test],
+                            exp,
+                            &format!("{scope:?} col={c_test} q={q_aa} e_ind"),
+                        );
+                    } else {
+                        ref_ind = Some(res.e_ind_wtfree[c_test]);
+                    }
+                }
+                assert!(ref_b4.unwrap().iter().any(|&v| v.abs() > 1e-4));
+                assert!(ref_b16.unwrap().iter().any(|&v| v.abs() > 1e-4));
+            }
+        }
+    }
+
+    #[test]
+    fn boltzmann_loo_bayesian_wt_gamma0_boosts_wt_slot() {
+        let (base_q_u8, _, homolog_rows) = build_wtfree_invariance_fixture();
+        let l = base_q_u8.len();
+        let n_hom = homolog_rows.len();
+        let mut homolog_msa = Vec::with_capacity(n_hom * l);
+        for row in &homolog_rows {
+            homolog_msa.extend_from_slice(row);
+        }
+        let weights: Vec<f32> = (0..n_hom).map(|r| 0.25 + 0.1 * ((r % 5) as f32)).collect();
+        let base_anchor: Vec<Residue> = base_q_u8
+            .iter()
+            .map(|&b| Residue::from_u8(b).expect("canonical residue"))
+            .collect();
+
+        let res_wt0 = compute_boltzmann_loo_from_homologs(
+            &base_anchor,
+            &homolog_msa,
+            &weights,
+            n_hom,
+            BoltzmannLooParams {
+                distance_scope: GemmeDistanceScope::AlignedDomainColumns,
+                wt_gamma0: 0.0,
+            },
+        )
+        .expect("wt0");
+        let res_wt_boost = compute_boltzmann_loo_from_homologs(
+            &base_anchor,
+            &homolog_msa,
+            &weights,
+            n_hom,
+            BoltzmannLooParams {
+                distance_scope: GemmeDistanceScope::AlignedDomainColumns,
+                wt_gamma0: 0.5,
+            },
+        )
+        .expect("wt_boost");
+        let wt_aa_5 = base_anchor[5].as_usize();
+        assert!(
+            res_wt_boost.phi_b4[5][wt_aa_5] > res_wt0.phi_b4[5][wt_aa_5],
+            "Bayesian WT gamma_0 > 0 must raise WT slot potential"
+        );
+        assert!(
+            res_wt_boost.phi_b16[5][wt_aa_5] > res_wt0.phi_b16[5][wt_aa_5],
+            "Bayesian WT gamma_0 > 0 must raise WT slot beta=16 potential"
         );
     }
 }

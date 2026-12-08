@@ -3,10 +3,10 @@
 //! and Diverse Homolog Sampling (`INV-VEP-PHYLO-MSA-1`, `INV-VEP-GRAPH-EDGES-1`).
 
 use crate::types::{
-    AuxPresenceFlags, MAX_HOMOLOGS, MsaDepthTier, MsaSourceKind, NUM_AA_CHANNELS, NUM_DEPTH_TIERS,
-    NUM_INDEL_HMM_CHANNELS, NUM_KINGDOM_RATE_CHANNELS, NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS,
-    UNKNOWN_OR_GAP_AA_U8, VepShardFormatVersion, f32_to_f16_bits, kingdom_bits,
-    quantize_simplex_20_u8,
+    AuxPresenceFlags, MAX_HOMOLOGS, MAX_HOMOLOGS_V4, MsaDepthTier, MsaSourceKind, NUM_AA_CHANNELS,
+    NUM_DEPTH_TIERS, NUM_INDEL_HMM_CHANNELS, NUM_KINGDOM_RATE_CHANNELS, NUM_PHYLO_SHELLS,
+    NUM_PHYLO_SHELLS_V4, NUM_TIER_SCALAR_CHANNELS, UNKNOWN_OR_GAP_AA_U8, VepShardFormatVersion,
+    f32_to_f16_bits, kingdom_bits, quantize_simplex_20_u8,
 };
 use core::ops::ControlFlow;
 use pvault_codec::delta_codec::{
@@ -15,25 +15,30 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::biophysics::pvtopo::PVTOPO_MSA_CHANNELS;
 use pvault_core::blosum::decode_sub_rank;
-use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+use pvault_core::epistasis::{FLAT_MSA_GAP_BYTE, GaussDcaPairRecord};
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, ConstructPos0, RawClusterMeta, Residue, SeqId, SubRank, TaxId,
 };
 use pvault_query::dms_scoring::vep_features::{
-    BitmaskMiScratch, Shell0AnchorPolicy, TierPhyloShellSink, TierPhyloSummaryInput,
+    BitmaskMiScratch, EvoV4RawPoolInput, EvoV4TierSummary, EvoV4TrackPresence,
+    MAX_VEP_V4_POOL_ROWS, Shell0AnchorPolicy, TierPhyloShellSink, TierPhyloSummaryInput,
     append_bitmask_apc_mi_csr, append_gemme_wtfree_f16, append_tier_clade_jump_and_depth,
     build_centroid_to_anchor_map, compute_row_identity_to_anchor, decode_delta_record_cols_and_ins,
     deterministic_homolog_permutation, stride_sample_member_ids,
-    summarize_tier_per_residue_scalars_with_gemme_into, summarize_tier_phylo_shells_into,
+    summarize_evo_v4_tier_from_raw_pool, summarize_tier_per_residue_scalars_with_gemme_into,
+    summarize_tier_phylo_shells_into,
 };
 use pvault_query::reader::conservation::compute_ekeberg_weights_and_neff;
+use pvault_query::reader::export::{compute_henikoff_weights, compute_homolog_pool_digest};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::taxonomy::TaxPvtaxView;
 use std::collections::HashMap;
 
-/// Maximum aligned rows materialized per protein (Row 0 = anchor + up to 511 homologs).
+/// Maximum aligned rows materialized per protein in `V1..V3` (Row 0 = anchor + up to 511 homologs).
 pub const MAX_POOL_ROWS: usize = 512;
+/// Maximum raw aligned rows materialized per protein in `PVVSHD04` (`INV-V40-POOLING-ORDER-3`).
+pub const MAX_POOL_ROWS_V4: usize = MAX_VEP_V4_POOL_ROWS;
 /// Hard per-homolog cap on staged canonical insertion events (`PVVSHD02` bounded-heap guard).
 pub const MAX_INS_EVENTS_PER_ROW: usize = 512;
 /// Hard per-protein cap on staged canonical insertion events (`<= 256 KiB` per worker).
@@ -52,7 +57,7 @@ pub struct PhyloMsaScratch {
     flat_ins: Vec<u8>,
     row_ins_run_len: Vec<u16>,
     row_ins_events: Vec<(u16, u8)>,
-    row_ins_event_offsets: [u32; MAX_POOL_ROWS + 1],
+    row_ins_event_offsets: Vec<u32>,
     row_tax_ids: Vec<u32>,
     row_identities: Vec<f32>,
     col_buf: Vec<u8>,
@@ -76,7 +81,7 @@ impl Default for PhyloMsaScratch {
             flat_ins: Vec::new(),
             row_ins_run_len: Vec::new(),
             row_ins_events: Vec::new(),
-            row_ins_event_offsets: [0u32; MAX_POOL_ROWS + 1],
+            row_ins_event_offsets: vec![0u32; 2],
             row_tax_ids: Vec::new(),
             row_identities: Vec::new(),
             col_buf: Vec::new(),
@@ -169,6 +174,24 @@ pub struct ExtractedPhyloMsa {
     pub evo_gemme_ind_f16: Vec<u16>,
     /// `true` iff at least one distinct tier produced non-zero WT-free GEMME tracks (`PVVSHD03`).
     pub has_gemme_wtfree: bool,
+    /// `PVVSHD04` 5-shell `log1p(Neff)` `[NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS_V4]` (`f16` bits).
+    pub shell_log1p_neff_v4_f16: [u16; NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS_V4],
+    /// `PVVSHD04` section `#35`: `[num_distinct_tiers * L * 20]` `f16` Boltzmann-LOO (`β=4.0`).
+    pub evo_boltz_loo_b4_f16: Vec<u16>,
+    /// `PVVSHD04` section `#36`: `[num_distinct_tiers * L * 20]` `f16` Boltzmann-LOO (`β=16.0`).
+    pub evo_boltz_loo_b16_f16: Vec<u16>,
+    /// `PVVSHD04` section `#37`: `[num_distinct_tiers * L * 4]` `f16` TKF91 indel persistence.
+    pub evo_tkf91_indel_f16: Vec<u16>,
+    /// `PVVSHD04` section `#38`: `[num_distinct_tiers * (L + 1)]` local CSR offsets into `gauss_dca_edge_*`.
+    pub gauss_dca_local_row_offsets: Vec<u32>,
+    /// `PVVSHD04` section `#39`: directed top-20 long-range `GaussDCA` edge destinations.
+    pub gauss_dca_edge_dst_u16: Vec<u16>,
+    /// `PVVSHD04` section `#40`: directed `GaussDCA` APC-corrected Frobenius weights (`f16` bits).
+    pub gauss_dca_edge_frob_f16: Vec<u16>,
+    /// `PVVSHD04` section `#41`: canonical undirected (`src < dst`) top-8 reciprocal `J_Gauss` blocks (Full tier only).
+    pub gauss_dca_j_pairs: Vec<GaussDcaPairRecord>,
+    /// Presence bitflags for `PVVSHD04` tracks (`Boltzmann-LOO`, `TKF91`, `GaussDCA`).
+    pub v4_presence: EvoV4TrackPresence,
 }
 
 impl ExtractedPhyloMsa {
@@ -191,6 +214,15 @@ impl ExtractedPhyloMsa {
         }
         if self.has_gemme_wtfree {
             aux_flags.insert(AuxPresenceFlags::HAS_GEMME_WTFREE);
+        }
+        if self.v4_presence.has_boltz_loo() {
+            aux_flags.insert(AuxPresenceFlags::HAS_BOLTZ_LOO);
+        }
+        if self.v4_presence.has_tkf91_indel() {
+            aux_flags.insert(AuxPresenceFlags::HAS_TKF91_INDEL);
+        }
+        if self.v4_presence.has_gauss_dca() {
+            aux_flags.insert(AuxPresenceFlags::HAS_GAUSS_DCA);
         }
     }
 }
@@ -227,6 +259,11 @@ pub fn extract_phylo_msa<S: VaultStorage>(
     }
 
     reset_pool_with_anchor(inputs.anchor, inputs.anchor_tax_id, scratch);
+    let pool_cap = if format.has_v4_tracks() {
+        MAX_POOL_ROWS_V4
+    } else {
+        MAX_POOL_ROWS
+    };
     let mut used_u30 = false;
     let mut used_pfam = false;
 
@@ -239,21 +276,22 @@ pub fn extract_phylo_msa<S: VaultStorage>(
             inputs.anchor,
             cid,
             inputs.u30_seq_id,
-            MAX_POOL_ROWS.saturating_sub(before),
+            pool_cap.saturating_sub(before),
             format,
             scratch,
         );
         used_u30 = scratch.row_tax_ids.len() > before;
     }
 
-    let primary_neff = if scratch.row_tax_ids.len() <= 1 {
+    let primary_check_rows = scratch.row_tax_ids.len().min(MAX_POOL_ROWS);
+    let primary_neff = if primary_check_rows <= 1 {
         1.0
     } else {
-        compute_ekeberg_weights_and_neff(&scratch.flat_msa, scratch.row_tax_ids.len(), l_cols).neff
+        compute_ekeberg_weights_and_neff(&scratch.flat_msa, primary_check_rows, l_cols).neff
     };
 
     if primary_neff < PFAM_FALLBACK_NEFF_THRESHOLD
-        && scratch.row_tax_ids.len() < MAX_POOL_ROWS
+        && scratch.row_tax_ids.len() < pool_cap
         && let Some(pfam_reader) = inputs.pfam_reader
         && let Some(pfam_cid_raw) = inputs.pfam_cid
         && let Some(pfam_cid) = ClusterId::new(pfam_cid_raw)
@@ -264,7 +302,7 @@ pub fn extract_phylo_msa<S: VaultStorage>(
             inputs.anchor,
             pfam_cid,
             None,
-            MAX_POOL_ROWS.saturating_sub(before),
+            pool_cap.saturating_sub(before),
             format,
             scratch,
         );
@@ -333,7 +371,12 @@ pub fn summarize_aligned_pool_with_ins_for_test(
 ) -> ExtractedPhyloMsa {
     let mut scratch = PhyloMsaScratch::new();
     let l_cols = anchor.len();
-    let n_rows = row_tax_ids.len().min(MAX_POOL_ROWS);
+    let pool_cap = if format.has_v4_tracks() {
+        MAX_POOL_ROWS_V4
+    } else {
+        MAX_POOL_ROWS
+    };
+    let n_rows = row_tax_ids.len().min(pool_cap);
     scratch
         .flat_msa
         .extend_from_slice(&flat_msa[..n_rows * l_cols]);
@@ -350,7 +393,8 @@ pub fn summarize_aligned_pool_with_ins_for_test(
             .extend(flat_ins[..n_rows * l_cols].iter().map(|&v| u16::from(v)));
     }
     scratch.row_ins_events.clear();
-    scratch.row_ins_event_offsets[0] = 0;
+    scratch.row_ins_event_offsets.clear();
+    scratch.row_ins_event_offsets.resize(n_rows + 1, 0);
     for r in 0..n_rows {
         if let Some(by_row) = row_ins_events_by_row
             && let Some(evs) = by_row.get(r)
@@ -398,8 +442,9 @@ fn reset_pool_with_anchor(anchor: &[Residue], anchor_tax_id: u32, scratch: &mut 
     scratch.flat_ins.clear();
     scratch.row_ins_run_len.clear();
     scratch.row_ins_events.clear();
-    scratch.row_ins_event_offsets[0] = 0;
-    scratch.row_ins_event_offsets[1] = 0;
+    scratch.row_ins_event_offsets.clear();
+    scratch.row_ins_event_offsets.push(0);
+    scratch.row_ins_event_offsets.push(0);
     scratch.row_tax_ids.clear();
     scratch.row_identities.clear();
 
@@ -545,7 +590,12 @@ fn append_cluster_rows<S: VaultStorage>(
     format: VepShardFormatVersion,
     scratch: &mut PhyloMsaScratch,
 ) {
-    if quota == 0 || scratch.row_tax_ids.len() >= MAX_POOL_ROWS {
+    let pool_cap = if format.has_v4_tracks() {
+        MAX_POOL_ROWS_V4
+    } else {
+        MAX_POOL_ROWS
+    };
+    if quota == 0 || scratch.row_tax_ids.len() >= pool_cap {
         return;
     }
     let view = reader.index_view();
@@ -599,7 +649,7 @@ fn append_cluster_rows<S: VaultStorage>(
         format,
     };
     for raw_id in sampled_ids {
-        if scratch.row_tax_ids.len() >= MAX_POOL_ROWS {
+        if scratch.row_tax_ids.len() >= pool_cap {
             break;
         }
         decode_and_push_member_row(&ctx, raw_id, scratch);
@@ -674,6 +724,9 @@ fn commit_or_rollback_projected_row(
         scratch
             .row_ins_run_len
             .extend_from_slice(&scratch.proj_ins_run_len_buf[..anchor_row_len]);
+        if scratch.row_ins_event_offsets.len() <= row_idx + 1 {
+            scratch.row_ins_event_offsets.resize(row_idx + 2, 0);
+        }
         scratch.row_ins_event_offsets[row_idx + 1] =
             u32::try_from(scratch.row_ins_events.len()).unwrap_or(u32::MAX);
     }
@@ -722,18 +775,18 @@ fn decode_and_push_member_row<S: VaultStorage>(
                         &mut scratch.ins_buf,
                     )
                     .is_ok(),
-                    VepShardFormatVersion::V2 | VepShardFormatVersion::V3 => {
-                        decode_delta_record_cols_and_ins_v2(
-                            &ctx,
-                            rec,
-                            dctx.c_to_q,
-                            &mut scratch.col_buf,
-                            &mut scratch.ins_buf,
-                            &mut scratch.ins_run_len_buf,
-                            &mut scratch.row_ins_events,
-                        )
-                        .is_ok()
-                    }
+                    VepShardFormatVersion::V2
+                    | VepShardFormatVersion::V3
+                    | VepShardFormatVersion::V4 => decode_delta_record_cols_and_ins_v2(
+                        &ctx,
+                        rec,
+                        dctx.c_to_q,
+                        &mut scratch.col_buf,
+                        &mut scratch.ins_buf,
+                        &mut scratch.ins_run_len_buf,
+                        &mut scratch.row_ins_events,
+                    )
+                    .is_ok(),
                 }
             } else {
                 false
@@ -810,10 +863,13 @@ fn permute_pool_deterministically(
     }
 }
 
-fn build_dedup_tier_schedule(n_rows: usize) -> (Vec<usize>, [u8; NUM_DEPTH_TIERS]) {
+fn build_dedup_tier_schedule(
+    n_rows: usize,
+    full_cap: usize,
+) -> (Vec<usize>, [u8; NUM_DEPTH_TIERS]) {
     let shallow_n = n_rows.min(MsaDepthTier::Shallow.max_rows());
     let mid_n = n_rows.min(MsaDepthTier::Mid.max_rows());
-    let full_n = n_rows.min(MsaDepthTier::Full.max_rows());
+    let full_n = n_rows.min(full_cap);
     let mut distinct_counts = vec![shallow_n];
     let mut tier_dedup_map = [0u8; NUM_DEPTH_TIERS];
     if mid_n > shallow_n {
@@ -837,6 +893,9 @@ fn summarize_pool_with_opt_tax(
     format: VepShardFormatVersion,
     scratch: &mut PhyloMsaScratch,
 ) -> ExtractedPhyloMsa {
+    if format.has_v4_tracks() {
+        return summarize_pool_v4_with_opt_tax(anchor, msa_source, tax_view, format, scratch);
+    }
     let l_cols = anchor.len();
     let n_rows = scratch.row_tax_ids.len();
     if n_rows <= 1 {
@@ -852,7 +911,8 @@ fn summarize_pool_with_opt_tax(
     }
 
     permute_pool_deterministically(l_cols, n_rows, seq_hash64, scratch);
-    let (distinct_counts, tier_dedup_map) = build_dedup_tier_schedule(n_rows);
+    let (distinct_counts, tier_dedup_map) =
+        build_dedup_tier_schedule(n_rows, MsaDepthTier::Full.max_rows());
     let full_n = distinct_counts[distinct_counts.len() - 1];
 
     let mut out = ExtractedPhyloMsa {
@@ -980,7 +1040,9 @@ fn extract_tier_shells_and_scalars(
 ) {
     let anchor_policy = match format {
         VepShardFormatVersion::V1 => Shell0AnchorPolicy::IncludeAnchorForLegacyShards,
-        VepShardFormatVersion::V2 | VepShardFormatVersion::V3 => Shell0AnchorPolicy::ExcludeAnchor,
+        VepShardFormatVersion::V2 | VepShardFormatVersion::V3 | VepShardFormatVersion::V4 => {
+            Shell0AnchorPolicy::ExcludeAnchor
+        }
     };
     let summary_in = TierPhyloSummaryInput {
         anchor: inp.anchor,
@@ -1059,7 +1121,7 @@ struct DeepTargetInput<'a> {
     tier_src_row: &'a [usize],
     row_ins_run_len: &'a [u16],
     row_ins_events: &'a [(u16, u8)],
-    row_ins_event_offsets: &'a [u32; MAX_POOL_ROWS + 1],
+    row_ins_event_offsets: &'a [u32],
 }
 
 fn resolve_clade_weights_and_kingdoms(
@@ -1270,7 +1332,7 @@ fn compute_full_tier_affine_indel_targets(
             }
         }
 
-        if src_r < MAX_POOL_ROWS {
+        if src_r + 1 < inp.row_ins_event_offsets.len() {
             let ev_s = inp.row_ins_event_offsets[src_r] as usize;
             let ev_e = inp.row_ins_event_offsets[src_r + 1] as usize;
             if ev_s <= ev_e && ev_e <= inp.row_ins_events.len() {
@@ -1453,6 +1515,348 @@ fn write_clade_deep_target_col(stats: &CladeDeepTargetColStats<'_>, out: &mut Ex
         let kb_base = c * NUM_KINGDOM_RATE_CHANNELS;
         out.phylo_kingdom_rate_f16[kb_base] = f32_to_f16_bits(k_cons as f32);
         out.phylo_kingdom_rate_f16[kb_base + 1] = f32_to_f16_bits(evol_rate as f32);
+    }
+}
+
+fn append_evo_v4_tier_summary(
+    dt_idx: usize,
+    is_full: bool,
+    summary: EvoV4TierSummary,
+    out: &mut ExtractedPhyloMsa,
+) -> (Vec<usize>, Vec<f32>) {
+    for (s_idx, prof_opt) in summary.shell_profiles_u8.iter().enumerate() {
+        let bit_idx = dt_idx * NUM_PHYLO_SHELLS_V4 + s_idx;
+        if let Some(prof) = prof_opt {
+            out.shell_present_mask |= 1u16 << bit_idx;
+            out.shell_log1p_neff_v4_f16[bit_idx] = summary.shell_log1p_neff_f16[s_idx];
+            out.phylo_shells_u8.extend_from_slice(prof);
+        }
+    }
+    out.phylo_tier_scalars_f16
+        .extend_from_slice(&summary.tier_scalars_f16);
+    out.evo_clade_jump_u8
+        .extend_from_slice(&summary.evo_clade_jump_u8);
+    out.evo_clade_depth_u8
+        .extend_from_slice(&summary.evo_clade_depth_u8);
+    out.evo_gemme_epi_f16
+        .extend_from_slice(&summary.evo_gemme_epi_f16);
+    out.evo_gemme_ind_f16
+        .extend_from_slice(&summary.evo_gemme_ind_f16);
+    out.evo_boltz_loo_b4_f16
+        .extend_from_slice(&summary.evo_boltz_loo_b4_f16);
+    out.evo_boltz_loo_b16_f16
+        .extend_from_slice(&summary.evo_boltz_loo_b16_f16);
+    out.evo_tkf91_indel_f16
+        .extend_from_slice(&summary.evo_tkf91_indel_f16);
+    out.v4_presence.0 |= summary.presence.0;
+    out.has_gemme_wtfree |= summary.presence.has_gemme_wtfree();
+
+    let apc_base = u32::try_from(out.apc_edge_dst_u16.len()).unwrap_or(u32::MAX);
+    for off in summary.apc_row_offsets {
+        out.apc_local_row_offsets.push(apc_base.saturating_add(off));
+    }
+    out.apc_edge_dst_u16
+        .extend_from_slice(&summary.apc_edge_dst);
+    out.apc_edge_val_f16
+        .extend_from_slice(&summary.apc_edge_val_f16);
+
+    let dca_base = u32::try_from(out.gauss_dca_edge_dst_u16.len()).unwrap_or(u32::MAX);
+    for off in summary.gauss_dca_row_offsets {
+        out.gauss_dca_local_row_offsets
+            .push(dca_base.saturating_add(off));
+    }
+    out.gauss_dca_edge_dst_u16
+        .extend_from_slice(&summary.gauss_dca_edge_dst);
+    out.gauss_dca_edge_frob_f16
+        .extend_from_slice(&summary.gauss_dca_edge_frob_f16);
+    if is_full {
+        out.gauss_dca_j_pairs = summary.gauss_dca_j_pairs;
+    }
+    (summary.selected_raw_hom_indices, summary.comp_hom_weights)
+}
+
+struct V4CompressedFullPool {
+    msa: Vec<u8>,
+    ins: Vec<u8>,
+    tax_ids: Vec<u32>,
+    src_row: Vec<usize>,
+    weights: Vec<f32>,
+    n_rows: usize,
+}
+
+fn assemble_v4_compressed_full_pool(
+    scratch: &PhyloMsaScratch,
+    selected_raw_hom_indices: &[usize],
+    comp_hom_weights: &[f32],
+    l_cols: usize,
+) -> V4CompressedFullPool {
+    let n_comp = 1 + selected_raw_hom_indices.len();
+    let mut msa = Vec::with_capacity(n_comp * l_cols);
+    let mut ins = Vec::with_capacity(n_comp * l_cols);
+    let mut tax_ids = Vec::with_capacity(n_comp);
+    let mut src_row = Vec::with_capacity(n_comp);
+    let mut weights = Vec::with_capacity(n_comp);
+
+    msa.extend_from_slice(&scratch.tier_msa[..l_cols]);
+    ins.extend_from_slice(&scratch.tier_ins[..l_cols]);
+    tax_ids.push(scratch.tier_tax_ids[0]);
+    src_row.push(scratch.tier_src_row[0]);
+    // Anchor carries weight 0.0 so deep AA & indel targets remain strictly homolog-only.
+    weights.push(0.0f32);
+
+    for (k, &hom_idx) in selected_raw_hom_indices.iter().enumerate() {
+        let tier_r = hom_idx + 1;
+        let base = tier_r * l_cols;
+        msa.extend_from_slice(&scratch.tier_msa[base..base + l_cols]);
+        ins.extend_from_slice(&scratch.tier_ins[base..base + l_cols]);
+        tax_ids.push(scratch.tier_tax_ids[tier_r]);
+        src_row.push(scratch.tier_src_row[tier_r]);
+        weights.push(comp_hom_weights.get(k).copied().unwrap_or(0.0));
+    }
+
+    V4CompressedFullPool {
+        msa,
+        ins,
+        tax_ids,
+        src_row,
+        weights,
+        n_rows: n_comp,
+    }
+}
+
+fn summarize_pool_v4_with_opt_tax(
+    anchor: &[Residue],
+    msa_source: MsaSourceKind,
+    tax_view: Option<&TaxPvtaxView>,
+    format: VepShardFormatVersion,
+    scratch: &mut PhyloMsaScratch,
+) -> ExtractedPhyloMsa {
+    let l_cols = anchor.len();
+    let n_rows = scratch.row_tax_ids.len();
+    if n_rows <= 1 {
+        return ExtractedPhyloMsa {
+            has_msa: false,
+            msa_source: MsaSourceKind::None,
+            msa_depth_full: u32::try_from(n_rows).unwrap_or(1),
+            tier_dedup_map: [crate::types::NO_TIER_SLOT; NUM_DEPTH_TIERS],
+            has_msa_col: vec![false; l_cols],
+            pvtopo_msa_profile_f32: vec![0.0; l_cols * PVTOPO_MSA_CHANNELS],
+            ..ExtractedPhyloMsa::default()
+        };
+    }
+
+    // Strictly homolog-only digest (rows 1..n_rows, Row 0 stripped): ZERO seq_hash64 / anchor dependence.
+    let pool_digest = compute_homolog_pool_digest(
+        &scratch.flat_msa[l_cols..n_rows * l_cols],
+        n_rows - 1,
+        l_cols,
+    );
+    permute_pool_deterministically(l_cols, n_rows, pool_digest, scratch);
+    let (distinct_counts, tier_dedup_map) = build_dedup_tier_schedule(n_rows, MAX_POOL_ROWS_V4);
+    let full_raw_n = distinct_counts[distinct_counts.len() - 1];
+
+    let mut out = ExtractedPhyloMsa {
+        has_msa: true,
+        msa_source,
+        msa_depth_full: u32::try_from(full_raw_n).unwrap_or(u32::MAX),
+        num_distinct_tiers: u8::try_from(distinct_counts.len()).unwrap_or(1),
+        tier_dedup_map,
+        has_msa_col: vec![false; l_cols],
+        deep_aa_target_f16: vec![0u16; l_cols * NUM_AA_CHANNELS],
+        deep_del_prob_f16: vec![0u16; l_cols],
+        deep_ins_prob_f16: vec![0u16; l_cols],
+        phylo_kingdom_rate_f16: vec![0u16; l_cols * NUM_KINGDOM_RATE_CHANNELS],
+        pvtopo_msa_profile_f32: vec![0.0; l_cols * PVTOPO_MSA_CHANNELS],
+        ..ExtractedPhyloMsa::default()
+    };
+
+    let mut distinct_neff = [1.0f32; NUM_DEPTH_TIERS];
+    let mut full_selected_raw: Vec<usize> = Vec::new();
+    let mut full_comp_weights: Vec<f32> = Vec::new();
+
+    for (dt_idx, &tier_n) in distinct_counts.iter().enumerate() {
+        let is_full = dt_idx + 1 == distinct_counts.len();
+        let Some(summary) = summarize_evo_v4_tier_from_raw_pool(
+            &EvoV4RawPoolInput {
+                anchor,
+                raw_msa: &scratch.tier_msa[..tier_n * l_cols],
+                raw_ins: &scratch.tier_ins[..tier_n * l_cols],
+                raw_identities: &scratch.tier_identities[..tier_n],
+                n_raw_rows: tier_n,
+                emit_gauss_dca_j_pairs: is_full,
+                boltz_wt_gamma0: 0.0,
+            },
+            &mut scratch.mi,
+        ) else {
+            continue;
+        };
+        distinct_neff[dt_idx] = if summary.n_eff.is_finite() && summary.n_eff >= 1.0 {
+            summary.n_eff
+        } else {
+            1.0
+        };
+        let (sel_raw, comp_w) = append_evo_v4_tier_summary(dt_idx, is_full, summary, &mut out);
+        if is_full {
+            full_selected_raw = sel_raw;
+            full_comp_weights = comp_w;
+        }
+    }
+
+    for logical_t in 0..NUM_DEPTH_TIERS {
+        let dt = usize::from(tier_dedup_map[logical_t]);
+        out.n_eff_tier_f16[logical_t] = f32_to_f16_bits(distinct_neff[dt]);
+    }
+
+    let full_neff = distinct_neff[distinct_counts.len() - 1];
+    let comp_full =
+        assemble_v4_compressed_full_pool(scratch, &full_selected_raw, &full_comp_weights, l_cols);
+    compute_clade_balanced_deep_targets_and_kingdom_rate(
+        &DeepTargetInput {
+            msa: &comp_full.msa,
+            ins: &comp_full.ins,
+            tax_ids: &comp_full.tax_ids,
+            ekeberg_weights: &comp_full.weights,
+            n_rows: comp_full.n_rows,
+            l_cols,
+            full_neff,
+            tax_view,
+            format,
+            tier_src_row: &comp_full.src_row,
+            row_ins_run_len: &scratch.row_ins_run_len,
+            row_ins_events: &scratch.row_ins_events,
+            row_ins_event_offsets: &scratch.row_ins_event_offsets,
+        },
+        &mut out,
+    );
+    sample_diverse_homologs_v4(
+        &comp_full.msa,
+        comp_full.n_rows,
+        l_cols,
+        pool_digest,
+        &mut out,
+    );
+    out
+}
+
+#[inline]
+fn hash_homolog_row(row: &[u8], seed: u64) -> u64 {
+    let mut h = seed ^ 0x9E37_79B9_7F4A_7C15_u64;
+    for &b in row {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9_u64);
+        h ^= h >> 31;
+    }
+    h
+}
+
+/// Greedily samples up to `MAX_HOMOLOGS_V4 = 32` diverse homologs strictly from post-compression
+/// `rows 1..n_rows` using Henikoff sequence weights + pairwise Hamming diversity, seeded strictly
+/// by the homolog-only `pool_digest` (`INV-V40-SHARD-V4-2`, zero Row 0 / `seq_hash64` dependence).
+fn sample_diverse_homologs_v4(
+    msa: &[u8],
+    n_rows: usize,
+    l_cols: usize,
+    pool_digest: u64,
+    out: &mut ExtractedPhyloMsa,
+) {
+    if n_rows <= 1 || l_cols == 0 {
+        return;
+    }
+    let n_hom = n_rows - 1;
+    let hom_msa = &msa[l_cols..n_rows * l_cols];
+    let min_cov = l_cols.div_ceil(2);
+    let mut eligible: Vec<usize> = (0..n_hom)
+        .filter(|&h| {
+            let row = &hom_msa[h * l_cols..(h + 1) * l_cols];
+            row.iter().filter(|&&b| b < FLAT_MSA_GAP_BYTE).count() >= min_cov
+        })
+        .collect();
+    if eligible.is_empty() {
+        eligible = (0..n_hom)
+            .filter(|&h| {
+                let row = &hom_msa[h * l_cols..(h + 1) * l_cols];
+                row.iter().any(|&b| b < FLAT_MSA_GAP_BYTE)
+            })
+            .collect();
+    }
+    if eligible.is_empty() {
+        return;
+    }
+
+    let henikoff = compute_henikoff_weights(hom_msa, n_hom, l_cols);
+    let row_keys: Vec<u64> = eligible
+        .iter()
+        .map(|&h| hash_homolog_row(&hom_msa[h * l_cols..(h + 1) * l_cols], pool_digest))
+        .collect();
+
+    let first_idx = eligible
+        .iter()
+        .enumerate()
+        .max_by(|&(ia, &ha), &(ib, &hb)| {
+            henikoff[ha]
+                .total_cmp(&henikoff[hb])
+                .then_with(|| row_keys[ib].cmp(&row_keys[ia]))
+                .then_with(|| hb.cmp(&ha))
+        })
+        .map_or(0, |(idx, _)| idx);
+
+    let target = eligible.len().min(MAX_HOMOLOGS_V4);
+    let mut chosen: Vec<usize> = Vec::with_capacity(target);
+    let mut picked = vec![false; eligible.len()];
+    let mut min_dist = vec![usize::MAX; eligible.len()];
+    let mut last_idx = first_idx;
+
+    while chosen.len() < target {
+        picked[last_idx] = true;
+        let last_h = eligible[last_idx];
+        chosen.push(last_h);
+        if chosen.len() >= target {
+            break;
+        }
+        let last_slice = &hom_msa[last_h * l_cols..(last_h + 1) * l_cols];
+        let mut best_next: Option<usize> = None;
+        for (i, &cand_h) in eligible.iter().enumerate() {
+            if picked[i] {
+                continue;
+            }
+            let cand_slice = &hom_msa[cand_h * l_cols..(cand_h + 1) * l_cols];
+            let d = last_slice
+                .iter()
+                .zip(cand_slice.iter())
+                .filter(|&(&a, &b)| a != b)
+                .count();
+            if d < min_dist[i] {
+                min_dist[i] = d;
+            }
+            let is_better = match best_next {
+                None => true,
+                Some(bi) => {
+                    let bh = eligible[bi];
+                    min_dist[i]
+                        .cmp(&min_dist[bi])
+                        .then_with(|| henikoff[cand_h].total_cmp(&henikoff[bh]))
+                        .then_with(|| row_keys[bi].cmp(&row_keys[i]))
+                        .is_gt()
+                }
+            };
+            if is_better {
+                best_next = Some(i);
+            }
+        }
+        let Some(next_i) = best_next else {
+            break;
+        };
+        last_idx = next_i;
+    }
+
+    out.homolog_count = u8::try_from(chosen.len()).unwrap_or(0);
+    out.homolog_aa_u8.reserve(chosen.len() * l_cols);
+    for h in chosen {
+        let row = &hom_msa[h * l_cols..(h + 1) * l_cols];
+        for &b in row {
+            out.homolog_aa_u8
+                .push(if b < 20 { b } else { UNKNOWN_OR_GAP_AA_U8 });
+        }
     }
 }
 
@@ -2048,5 +2452,135 @@ mod tests {
             "rejected row events must be truncated"
         );
         assert_eq!(scratch.row_ins_run_len.len(), 2 * 8);
+    }
+
+    fn build_synthetic_v4_test_pool(
+        n_rows: usize,
+        l: usize,
+    ) -> (Vec<Residue>, Vec<u8>, Vec<u8>, Vec<u32>) {
+        let anchor: Vec<Residue> = (0..l)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).expect("aa")).expect("res"))
+            .collect();
+        let mut flat_msa = vec![0u8; n_rows * l];
+        let mut flat_ins = vec![0u8; n_rows * l];
+        let tax_ids = vec![9606u32; n_rows];
+
+        for c in 0..l {
+            flat_msa[c] = anchor[c].as_u8();
+        }
+        for r in 1..n_rows {
+            let bucket = r % 5;
+            for c in 0..l {
+                let base = anchor[c].as_u8();
+                let h = pvault_core::hash::splitmix64(
+                    ((r as u64) << 16) ^ (c as u64) ^ 0x517C_C1B7_2722_0A95,
+                );
+                let alt = (base + u8::try_from((h % 19) + 1).expect("u8")) % 20;
+                flat_msa[r * l + c] = match bucket {
+                    0 if c == (r % 20) || c == ((r + 7) % 20) => (base + 1) % 20,
+                    1 if c % 5 == 0 => alt,
+                    2 if c % 3 == 0 || (c % 7 == 1) => alt,
+                    3 if c % 2 == 0 => alt,
+                    4 => alt,
+                    _ => base,
+                };
+            }
+            if r % 2 == 0 {
+                flat_msa[r * l + 15] = FLAT_MSA_GAP_BYTE;
+                flat_ins[r * l + 20] = 1;
+            }
+            let st = u8::try_from(r % 6).expect("aa");
+            flat_msa[r * l + 2] = st;
+            flat_msa[r * l + 28] = if r % 10 != 0 { st } else { (st + 1) % 6 };
+        }
+        (anchor, flat_msa, flat_ins, tax_ids)
+    }
+
+    #[test]
+    fn v4_depth_tier_isolation_32_homologs_and_wt_invariance() {
+        let l = 40usize;
+        let n_rows = 600usize;
+        let (anchor, flat_msa, flat_ins, tax_ids) = build_synthetic_v4_test_pool(n_rows, l);
+
+        let res = summarize_aligned_pool_with_ins_for_test(
+            &anchor,
+            &flat_msa,
+            &flat_ins,
+            None,
+            None,
+            &tax_ids,
+            0x1111_2222_3333_4444,
+            None,
+            VepShardFormatVersion::V4,
+        );
+        assert!(res.has_msa);
+        assert_eq!(res.msa_depth_full, 600);
+        assert_eq!(res.num_distinct_tiers, 3);
+        assert_eq!(res.tier_dedup_map, [0, 1, 2]);
+        assert_eq!(
+            res.homolog_count,
+            u8::try_from(MAX_HOMOLOGS_V4).expect("32")
+        );
+        assert_eq!(res.homolog_aa_u8.len(), MAX_HOMOLOGS_V4 * l);
+        assert!(res.v4_presence.has_boltz_loo());
+        assert!(res.v4_presence.has_tkf91_indel());
+        assert!(res.v4_presence.has_gauss_dca());
+        assert!(!res.gauss_dca_j_pairs.is_empty());
+        assert_eq!(res.evo_boltz_loo_b4_f16.len(), 3 * l * NUM_AA_CHANNELS);
+        assert_eq!(res.evo_boltz_loo_b16_f16.len(), 3 * l * NUM_AA_CHANNELS);
+        assert_eq!(res.evo_tkf91_indel_f16.len(), 3 * l * 4);
+        assert_eq!(res.gauss_dca_local_row_offsets.len(), 3 * (l + 1));
+
+        // Shallow (<= 16 rows) and Mid (<= 64 rows) must strictly abstain from GaussDCA (Neff < 64)!
+        assert_eq!(res.gauss_dca_local_row_offsets[0], 0);
+        assert_eq!(res.gauss_dca_local_row_offsets[l], 0);
+        assert_eq!(res.gauss_dca_local_row_offsets[l + 1], 0);
+        assert_eq!(res.gauss_dca_local_row_offsets[2 * l + 1], 0);
+        assert!(res.gauss_dca_local_row_offsets[3 * (l + 1) - 1] > 0);
+
+        let site = 10usize;
+        let mut mut_anchor = anchor.clone();
+        mut_anchor[site] = Residue::from_u8((anchor[site].as_u8() + 7) % 20).expect("aa");
+        let mut mut_msa = flat_msa.clone();
+        mut_msa[site] = mut_anchor[site].as_u8();
+        let mutated = summarize_aligned_pool_with_ins_for_test(
+            &mut_anchor,
+            &mut_msa,
+            &flat_ins,
+            None,
+            None,
+            &tax_ids,
+            0xDEAD_BEEF_CAFE_BABE,
+            None,
+            VepShardFormatVersion::V4,
+        );
+
+        assert_eq!(res.homolog_aa_u8, mutated.homolog_aa_u8);
+        assert_eq!(res.apc_local_row_offsets, mutated.apc_local_row_offsets);
+        assert_eq!(res.apc_edge_dst_u16, mutated.apc_edge_dst_u16);
+        assert_eq!(res.apc_edge_val_f16, mutated.apc_edge_val_f16);
+        assert_eq!(
+            res.gauss_dca_local_row_offsets,
+            mutated.gauss_dca_local_row_offsets
+        );
+        assert_eq!(res.gauss_dca_edge_dst_u16, mutated.gauss_dca_edge_dst_u16);
+        assert_eq!(res.gauss_dca_edge_frob_f16, mutated.gauss_dca_edge_frob_f16);
+        assert_eq!(res.gauss_dca_j_pairs, mutated.gauss_dca_j_pairs);
+        for t in 0..3 {
+            let s0 = (t * l + site) * NUM_AA_CHANNELS;
+            let s1 = s0 + NUM_AA_CHANNELS;
+            assert_eq!(
+                res.evo_boltz_loo_b4_f16[s0..s1],
+                mutated.evo_boltz_loo_b4_f16[s0..s1]
+            );
+            assert_eq!(
+                res.evo_boltz_loo_b16_f16[s0..s1],
+                mutated.evo_boltz_loo_b16_f16[s0..s1]
+            );
+            assert_eq!(
+                res.evo_gemme_ind_f16[s0..s1],
+                mutated.evo_gemme_ind_f16[s0..s1]
+            );
+        }
     }
 }

@@ -150,6 +150,20 @@ impl VepIndelScoringMode {
             Self::Hybrid => "hybrid",
         }
     }
+
+    /// Resolves an optional explicit `--vep-indel-mode` override against the wire format version:
+    /// - `Some(mode)` respects the explicit caller override on both `PVVEP01` and `PVVEP04`.
+    /// - `None` defaults to `Hybrid` on `PVVEP01` (`INV-VEP-INDEL-HYBRID-1`) and `PurePotts`
+    ///   (`S2` Thermodynamic Indels, `INV-V40-INDEL-S2-6`) on `PVVEP04`.
+    #[inline]
+    #[must_use]
+    pub const fn resolve_for_model(explicit: Option<Self>, is_v4: bool) -> Self {
+        match explicit {
+            Some(mode) => mode,
+            None if is_v4 => Self::PurePotts,
+            None => Self::Hybrid,
+        }
+    }
 }
 
 /// Closed 3-variant modality policy for [`DmsScoringBackend::NeuralPvvep`]
@@ -160,9 +174,9 @@ pub enum VepModalityPolicy {
     /// Automatic modality routing based on available 3D/MSA inputs and model towers.
     #[default]
     Auto = 1,
-    /// Force `MSA_ONLY` regime (`EvoTowerV2` only on `PVVEP02`); skips all 3D structure sources.
+    /// Force `MSA_ONLY` regime (`EvoTowerV4` only on `PVVEP04`); skips all 3D structure sources.
     ForceMsaOnly = 2,
-    /// Force `STRUCT_3D_ONLY` regime (`Struct3dTowerV2` only on `PVVEP02`); skips all MSA sources.
+    /// Force `STRUCT_3D_ONLY` regime (`Struct3dTowerV2` only on `PVVEP04`); skips all MSA sources.
     Force3dOnly = 3,
 }
 
@@ -191,13 +205,13 @@ pub enum DmsScoringBackend {
     /// Legacy GEMME + 4× `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` pipeline (default).
     #[default]
     LegacyGemmeMpnn,
-    /// Pure-Rust zero-copy `PVVEP01` / `PVVEP02` multimodal neural Potts + native indel engine.
+    /// Pure-Rust zero-copy `PVVEP01` / `PVVEP04` multimodal neural Potts + native indel engine.
     NeuralPvvep {
         model: Arc<MappedPvvepModel>,
         /// Modality policy (`Auto`, `ForceMsaOnly`, or `Force3dOnly`).
         modality: VepModalityPolicy,
-        /// Indel scoring mode (`PurePotts` vs `Hybrid`); ignored on substitution tracks (`0 ms` overhead).
-        indel_mode: VepIndelScoringMode,
+        /// Optional indel scoring mode override (`None` -> `Hybrid` on `PVVEP01`, `PurePotts` `S2` on `PVVEP04`).
+        indel_mode: Option<VepIndelScoringMode>,
     },
 }
 
@@ -1349,7 +1363,9 @@ fn dispatch_assay_scoring(
                 out_csv,
             };
             if cfg.track.is_indel() {
-                vep::score_indel_assay_vep(dispatch, *indel_mode)
+                let resolved_indel_mode =
+                    VepIndelScoringMode::resolve_for_model(*indel_mode, model.is_v4());
+                vep::score_indel_assay_vep(dispatch, resolved_indel_mode)
             } else {
                 vep::score_substitution_assay_vep(dispatch)
             }

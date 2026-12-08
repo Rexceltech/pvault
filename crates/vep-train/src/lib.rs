@@ -38,8 +38,8 @@ use crate::shard_io::{
 use crate::struct_aux::{StructAuxInputs, StructAuxScratch, extract_struct_and_aux};
 use crate::types::{
     AuxPresenceFlags, DEFAULT_MAX_SHARD_BYTES, FoldSplitPolicy, NUM_AUX_CONT_CHANNELS,
-    PVVSHD_HEADER_BYTES, RawVepRecord, StructureModality, UNKNOWN_OR_GAP_AA_U8,
-    UNMAPPED_CLUSTER_ID, VepCorpusStratum, VepShardFormatVersion, residue_aux_bits,
+    RawVepRecord, StructureModality, UNKNOWN_OR_GAP_AA_U8, UNMAPPED_CLUSTER_ID, VepCorpusStratum,
+    VepShardFormatVersion, residue_aux_bits,
 };
 use anyhow::{Context, Result, bail};
 use pvault_core::biophysics::pvtopo::{AlignedPvTopoBuf, PvTopoWeightsView, validate_pvtopo_bytes};
@@ -270,8 +270,9 @@ fn run_phase_b_extraction(
             match outcome {
                 WaveItemOutcome::Ready(item) => {
                     let apc_edges = item.apc_edge_dst_u16.len() as u64;
+                    let gauss_dca_edges = item.gauss_dca_edge_dst_u16.len() as u64;
                     let pushed_rec = builder.push(&item)?;
-                    coverage.observe_record_v2(&pushed_rec, apc_edges);
+                    coverage.observe_record_v4(&pushed_rec, apc_edges, gauss_dca_edges);
                     if builder.estimated_bytes() >= max_shard_bytes && builder.num_records() > 0 {
                         let entry = staging.stage_shard(&builder)?;
                         shard_manifests.push(entry);
@@ -390,7 +391,7 @@ pub fn run_vep_extract_pipeline(cfg: &VepExtractConfig<'_>) -> Result<VepTrainMa
     let manifest = VepTrainManifest {
         format_magic: cfg.format.magic_str().to_owned(),
         format_version: cfg.format.version_u32(),
-        header_bytes: PVVSHD_HEADER_BYTES,
+        header_bytes: cfg.format.header_bytes(),
         record_bytes: cfg.format.record_bytes(),
         num_sections: cfg.format.num_sections(),
         unsupervised_only: true,
@@ -586,6 +587,16 @@ fn extract_one_candidate(
         indel_ss_class_u8: s_aux.closure_geom.indel_ss_class_u8,
         evo_gemme_epi_f16: msa.evo_gemme_epi_f16,
         evo_gemme_ind_f16: msa.evo_gemme_ind_f16,
+        shell_log1p_neff_v4_f16: msa.shell_log1p_neff_v4_f16,
+        evo_boltz_loo_b4_f16: msa.evo_boltz_loo_b4_f16,
+        evo_boltz_loo_b16_f16: msa.evo_boltz_loo_b16_f16,
+        evo_tkf91_indel_f16: msa.evo_tkf91_indel_f16,
+        gauss_dca_local_row_offsets: msa.gauss_dca_local_row_offsets,
+        gauss_dca_edge_dst_u16: msa.gauss_dca_edge_dst_u16,
+        gauss_dca_edge_frob_f16: msa.gauss_dca_edge_frob_f16,
+        gauss_dca_j_pairs: msa.gauss_dca_j_pairs,
+        gnm_dynamics_f16: s_aux.gnm_dynamics_f16,
+        phys_ddg_f16: s_aux.phys_ddg_f16,
     }))
 }
 

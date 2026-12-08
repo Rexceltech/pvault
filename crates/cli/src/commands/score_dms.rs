@@ -180,17 +180,21 @@ fn resolve_vep_model_preflight(
     let vep_model = Arc::new(MappedPvvepModel::open(vep_model_path)?);
     if vep_modality.is_force_msa_only() && !vep_model.has_evo() {
         anyhow::bail!(
-            "--msa-only cannot be used with PVVEP02 model '{}' because it contains no EvoTower weights",
+            "--msa-only cannot be used with PVVEP04 model '{}' because it contains no EvoTower weights",
             vep_model_path.display()
         );
     }
     if vep_modality.is_force_3d_only() && !vep_model.has_struct3d() {
         anyhow::bail!(
-            "--3d-only cannot be used with PVVEP02 model '{}' because it contains no Struct3dTower weights",
+            "--3d-only cannot be used with PVVEP04 model '{}' because it contains no Struct3dTower weights",
             vep_model_path.display()
         );
     }
 
+    let vep_indel_mode = VepIndelScoringMode::resolve_for_model(
+        args.vep_indel_mode.map(Into::into),
+        vep_model.is_v4(),
+    );
     Ok(ScoreDmsPreflight {
         mode,
         effective_msa_dir: (!vep_modality.is_force_3d_only())
@@ -205,9 +209,7 @@ fn resolve_vep_model_preflight(
         mpnn_bundle: ResolvedMpnnBundle::not_required_no_3d(),
         vep_model: Some(vep_model),
         vep_modality,
-        vep_indel_mode: args
-            .vep_indel_mode
-            .map_or_else(VepIndelScoringMode::default, Into::into),
+        vep_indel_mode,
     })
 }
 
@@ -392,7 +394,7 @@ fn open_dms_vault_bundle(
         Some(model) => DmsScoringBackend::NeuralPvvep {
             model,
             modality: pre.vep_modality,
-            indel_mode: pre.vep_indel_mode,
+            indel_mode: Some(pre.vep_indel_mode),
         },
         None => DmsScoringBackend::LegacyGemmeMpnn,
     };

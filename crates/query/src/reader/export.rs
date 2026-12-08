@@ -55,6 +55,328 @@ pub enum MsaHeaderFormat {
     AccessionOnly,
 }
 
+/// Closed MSA pooling strategy ADT (`INV-V40-POOLING-ORDER-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MsaPoolingStrategy {
+    /// Retain the unpruned homolog pool verbatim (used when `N_raw <= 512`).
+    RawFullPool,
+    /// Pure-Rust Steinegger `HHfilter -diff`-style tile-coverage-balanced diversity compression
+    /// operating strictly on homolog-only rows (`rows 1..N_raw`).
+    HhfilterTileBalanced {
+        max_id: Percentage,
+        target_depth: NonZeroU16,
+        tile_len: NonZeroU16,
+    },
+}
+
+impl MsaPoolingStrategy {
+    /// Canonical `PVVSHD04` / `EvoTowerV4` compression strategy: `<90%` pairwise ID, `512` target
+    /// depth, `32`-aa non-overlapping tiles (`INV-V40-POOLING-ORDER-3`).
+    #[inline]
+    #[must_use]
+    pub const fn v4_default() -> Self {
+        let max_id = match Percentage::new(90) {
+            Some(p) => p,
+            None => Percentage::FULL,
+        };
+        let target_depth = match NonZeroU16::new(512) {
+            Some(d) => d,
+            None => NonZeroU16::MIN,
+        };
+        let tile_len = match NonZeroU16::new(32) {
+            Some(t) => t,
+            None => NonZeroU16::MIN,
+        };
+        Self::HhfilterTileBalanced {
+            max_id,
+            target_depth,
+            tile_len,
+        }
+    }
+}
+
+/// Computes an order-invariant 64-bit FNV-1a digest strictly over `n_homologs` aligned homolog
+/// rows (`homolog_msa[0..n_homologs * l_cols]`, NEVER reading anchor Row 0; `INV-V40-SHARD-V4-2`).
+#[must_use]
+pub fn compute_homolog_pool_digest(homolog_msa: &[u8], n_homologs: usize, l_cols: usize) -> u64 {
+    if n_homologs == 0 || l_cols == 0 || n_homologs.checked_mul(l_cols) != Some(homolog_msa.len()) {
+        return 0;
+    }
+    let mut row_hashes = Vec::with_capacity(n_homologs);
+    for r in 0..n_homologs {
+        let row = &homolog_msa[r * l_cols..(r + 1) * l_cols];
+        row_hashes.push(pvault_core::hash::Fnv1a64::hash_bytes(row));
+    }
+    row_hashes.sort_unstable();
+    let mut hasher = pvault_core::hash::Fnv1a64::new();
+    hasher.update_u64_le(n_homologs as u64);
+    hasher.update_u64_le(l_cols as u64);
+    for h in row_hashes {
+        hasher.update_u64_le(h);
+    }
+    hasher.finish()
+}
+
+/// Computes permutation-invariant, zero-division-guarded Henikoff & Henikoff (1994) position-based
+/// sequence weights normalized to `sum_s w_s == 1.0` in `f64` over a flat canonical row-major MSA
+/// (`0..20` = AA, `>= 20` = gap).
+#[must_use]
+pub fn compute_henikoff_weights(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> Vec<f64> {
+    const CANON_AA: usize = 20;
+    if n_rows == 0 || n_rows.checked_mul(l_cols) != Some(flat_msa.len()) {
+        return Vec::new();
+    }
+    if n_rows == 1 {
+        return vec![1.0];
+    }
+    if l_cols == 0 {
+        let uniform = 1.0 / (n_rows as f64);
+        return vec![uniform; n_rows];
+    }
+
+    let mut col_counts = vec![0u32; l_cols.saturating_mul(CANON_AA)];
+    let mut col_distinct = vec![0u32; l_cols];
+    let mut row_canon_len = vec![0u32; n_rows];
+
+    for (r, canon_slot) in row_canon_len.iter_mut().enumerate().take(n_rows) {
+        let row = &flat_msa[r * l_cols..(r + 1) * l_cols];
+        let mut canon = 0u32;
+        for (col, &code) in row.iter().enumerate() {
+            let aa = usize::from(code);
+            if aa < CANON_AA {
+                canon = canon.saturating_add(1);
+                let slot = col * CANON_AA + aa;
+                if col_counts[slot] == 0 {
+                    col_distinct[col] = col_distinct[col].saturating_add(1);
+                }
+                col_counts[slot] = col_counts[slot].saturating_add(1);
+            }
+        }
+        *canon_slot = canon;
+    }
+
+    let mut weights = vec![0.0f64; n_rows];
+    let mut total_w = 0.0f64;
+    for r in 0..n_rows {
+        let l_s = row_canon_len[r];
+        if l_s == 0 {
+            continue;
+        }
+        let row = &flat_msa[r * l_cols..(r + 1) * l_cols];
+        let mut sum_inv = 0.0f64;
+        for (col, &code) in row.iter().enumerate() {
+            let aa = usize::from(code);
+            if aa < CANON_AA {
+                let r_i = f64::from(col_distinct[col]);
+                let n_ia = f64::from(col_counts[col * CANON_AA + aa]);
+                let denom = r_i * n_ia;
+                if denom > 0.0 {
+                    sum_inv += 1.0 / denom;
+                }
+            }
+        }
+        let w = sum_inv / f64::from(l_s);
+        if w.is_finite() && w > 0.0 {
+            weights[r] = w;
+            total_w += w;
+        }
+    }
+
+    if total_w > 0.0 && total_w.is_finite() {
+        let inv_total = 1.0 / total_w;
+        for w in &mut weights {
+            *w *= inv_total;
+        }
+    } else {
+        let uniform = 1.0 / (n_rows as f64);
+        weights.fill(uniform);
+    }
+    weights
+}
+
+struct TilePoolMetadata {
+    n_tiles: usize,
+    tile_has: Vec<u8>,
+    row_cov_frac: Vec<f64>,
+    row_tie_keys: Vec<u64>,
+}
+
+fn build_tile_pool_metadata(
+    homolog_msa: &[u8],
+    n_homologs: usize,
+    l_cols: usize,
+    tile_w: usize,
+) -> TilePoolMetadata {
+    let gap = pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+    let pool_digest = compute_homolog_pool_digest(homolog_msa, n_homologs, l_cols);
+    let n_tiles = l_cols.div_ceil(tile_w).max(1);
+    let mut tile_has = vec![0u8; n_homologs * n_tiles];
+    let mut row_cov_frac = vec![0.0f64; n_homologs];
+    let mut row_tie_keys = vec![0u64; n_homologs];
+    let inv_l = 1.0 / (l_cols as f64);
+
+    for r in 0..n_homologs {
+        let row = &homolog_msa[r * l_cols..(r + 1) * l_cols];
+        let mut total_ng = 0usize;
+        for t in 0..n_tiles {
+            let s = t * tile_w;
+            let e = (s + tile_w).min(l_cols);
+            let t_len = e - s;
+            let ng = row[s..e].iter().filter(|&&b| b < gap).count();
+            total_ng += ng;
+            if ng.saturating_mul(4) >= t_len {
+                tile_has[r * n_tiles + t] = 1;
+            }
+        }
+        row_cov_frac[r] = (total_ng as f64) * inv_l;
+        let rh = pvault_core::hash::Fnv1a64::hash_bytes(row);
+        row_tie_keys[r] = pvault_core::hash::splitmix64(pool_digest ^ rh);
+    }
+
+    TilePoolMetadata {
+        n_tiles,
+        tile_has,
+        row_cov_frac,
+        row_tie_keys,
+    }
+}
+
+fn suppress_redundant_neighbors(
+    homolog_msa: &[u8],
+    n_homologs: usize,
+    l_cols: usize,
+    chosen: usize,
+    max_id_pct: u64,
+    available: &[bool],
+    suppressed: &mut [bool],
+) {
+    let gap = pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+    let chosen_row = &homolog_msa[chosen * l_cols..(chosen + 1) * l_cols];
+    for j in 0..n_homologs {
+        if !available[j] || suppressed[j] {
+            continue;
+        }
+        let cand_row = &homolog_msa[j * l_cols..(j + 1) * l_cols];
+        let (mismatches, shared) =
+            pvault_core::simd::count_pairwise_mismatches_and_shared(chosen_row, cand_row, gap);
+        if shared >= 10 {
+            let matches = u64::from(shared.saturating_sub(mismatches));
+            if matches.saturating_mul(100) >= max_id_pct.saturating_mul(u64::from(shared)) {
+                suppressed[j] = true;
+            }
+        }
+    }
+}
+
+/// Pure-Rust Steinegger `HHfilter -diff` tile-coverage-balanced diversity selection operating
+/// strictly on **homolog-only** rows (`homolog_msa` = `n_homologs × l_cols`, Row 0 already
+/// stripped) with deterministic tie-breaking seeded strictly by [`compute_homolog_pool_digest`]
+/// (NEVER anchor `seq_hash64`; `INV-V40-POOLING-ORDER-3`, `INV-V40-SHARD-V4-2`).
+///
+/// Returns selected 0-based row indices into `homolog_msa` (`len <= target_depth`).
+#[must_use]
+pub fn hhfilter_diff_tile_balanced_select(
+    homolog_msa: &[u8],
+    n_homologs: usize,
+    l_cols: usize,
+    strategy: MsaPoolingStrategy,
+) -> Vec<usize> {
+    if n_homologs == 0 || n_homologs.checked_mul(l_cols) != Some(homolog_msa.len()) {
+        return Vec::new();
+    }
+    let (max_id_pct, target_depth, tile_w) = match strategy {
+        MsaPoolingStrategy::RawFullPool => return (0..n_homologs).collect(),
+        MsaPoolingStrategy::HhfilterTileBalanced {
+            max_id,
+            target_depth,
+            tile_len,
+        } => (
+            u64::from(max_id.get()),
+            usize::from(target_depth.get()),
+            usize::from(tile_len.get()).max(1),
+        ),
+    };
+    if l_cols == 0 || n_homologs <= target_depth {
+        return (0..n_homologs).collect();
+    }
+
+    let meta = build_tile_pool_metadata(homolog_msa, n_homologs, l_cols, tile_w);
+    let cap = n_homologs.min(target_depth);
+    let diff_per_col = ((target_depth / 4).max(16)) as f64;
+    let mut selected = Vec::with_capacity(cap);
+    let mut available = vec![true; n_homologs];
+    let mut suppressed = vec![false; n_homologs];
+    let mut tile_counts = vec![0.0f64; meta.n_tiles];
+    let mut deficit = vec![0.0f64; meta.n_tiles];
+
+    while selected.len() < cap {
+        let use_suppressed_fallback = !(0..n_homologs).any(|r| available[r] && !suppressed[r]);
+        for t in 0..meta.n_tiles {
+            let base = 1.0 / (1.0 + tile_counts[t]);
+            deficit[t] = if tile_counts[t] < diff_per_col {
+                base * 4.0
+            } else {
+                base
+            };
+        }
+
+        let mut best_row: Option<usize> = None;
+        let mut best_gain = f64::NEG_INFINITY;
+        let mut best_tie = u64::MAX;
+        for r in 0..n_homologs {
+            if !available[r] || (!use_suppressed_fallback && suppressed[r]) {
+                continue;
+            }
+            let th_row = &meta.tile_has[r * meta.n_tiles..(r + 1) * meta.n_tiles];
+            let mut gain = 1e-4 * meta.row_cov_frac[r];
+            for (t, &has_t) in th_row.iter().enumerate() {
+                if has_t != 0 {
+                    gain += deficit[t];
+                }
+            }
+            let tie = meta.row_tie_keys[r];
+            let better = match best_row {
+                None => true,
+                Some(_) if (gain - best_gain).abs() > 1e-12 => gain > best_gain,
+                Some(_) if tie != best_tie => tie < best_tie,
+                Some(prev_r) => {
+                    homolog_msa[r * l_cols..(r + 1) * l_cols]
+                        < homolog_msa[prev_r * l_cols..(prev_r + 1) * l_cols]
+                }
+            };
+            if better {
+                best_row = Some(r);
+                best_gain = gain;
+                best_tie = tie;
+            }
+        }
+
+        let Some(chosen) = best_row else {
+            break;
+        };
+        selected.push(chosen);
+        available[chosen] = false;
+        let th_chosen = &meta.tile_has[chosen * meta.n_tiles..(chosen + 1) * meta.n_tiles];
+        for (cnt, &has_t) in tile_counts.iter_mut().zip(th_chosen.iter()) {
+            if has_t != 0 {
+                *cnt += 1.0;
+            }
+        }
+        if max_id_pct < 100 && !use_suppressed_fallback {
+            suppress_redundant_neighbors(
+                homolog_msa,
+                n_homologs,
+                l_cols,
+                chosen,
+                max_id_pct,
+                &available,
+                &mut suppressed,
+            );
+        }
+    }
+    selected
+}
+
 /// Diversity-maximizing (`hhfilter`) and AF-Cluster sub-clade MSA subsampling modes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3206,5 +3528,72 @@ mod tests {
             "Rebased member start must advance by 4 clipped leading residues (1 + 4 = 5)"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_hhfilter_diff_tile_balanced_and_henikoff_homolog_only() {
+        let gap = pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+        let l_cols = 96usize; // 3 tiles of 32 aa
+        // 40 sequences covering only Domain A (tiles 0..2), plus 8 sequences covering only Domain B (tile 2).
+        let n_hom = 48usize;
+        let mut hom_msa = vec![gap; n_hom * l_cols];
+        for r in 0..40usize {
+            for c in 0..64usize {
+                hom_msa[r * l_cols + c] = u8::try_from((c + (r % 5)) % 20).expect("aa");
+            }
+        }
+        for r in 40..48usize {
+            for c in 64..96usize {
+                hom_msa[r * l_cols + c] = u8::try_from((c + r * 3) % 20).expect("aa");
+            }
+        }
+
+        let strat = MsaPoolingStrategy::HhfilterTileBalanced {
+            max_id: Percentage::new(90).expect("90%"),
+            target_depth: NonZeroU16::new(16).expect("16"),
+            tile_len: NonZeroU16::new(32).expect("32"),
+        };
+        let sel = hhfilter_diff_tile_balanced_select(&hom_msa, n_hom, l_cols, strat);
+        assert_eq!(sel.len(), 16);
+        let domain_b_count = sel.iter().filter(|&&r| r >= 40).count();
+        assert!(
+            domain_b_count >= 4,
+            "32-aa tile-balanced HHfilter -diff must preserve sparse Domain B alongside deep Domain A (got {domain_b_count}/16)"
+        );
+
+        // Digest & selection must be permutation-invariant to row order.
+        let mut rev_msa = vec![gap; n_hom * l_cols];
+        for r in 0..n_hom {
+            let src = n_hom - 1 - r;
+            rev_msa[r * l_cols..(r + 1) * l_cols]
+                .copy_from_slice(&hom_msa[src * l_cols..(src + 1) * l_cols]);
+        }
+        assert_eq!(
+            compute_homolog_pool_digest(&hom_msa, n_hom, l_cols),
+            compute_homolog_pool_digest(&rev_msa, n_hom, l_cols)
+        );
+
+        // Henikoff weights: sum to 1.0, downweight redundant clones, safe on all-gap row.
+        let mut h_msa = vec![gap; 6 * 8];
+        for r in 0..4usize {
+            for c in 0..8usize {
+                h_msa[r * 8 + c] = 0; // 4 identical clones
+            }
+        }
+        for c in 0..8usize {
+            h_msa[4 * 8 + c] = 1; // 1 unique sequence
+        }
+        // row 5 stays all-gap
+        let w = compute_henikoff_weights(&h_msa, 6, 8);
+        assert_eq!(w.len(), 6);
+        let sum: f64 = w.iter().copied().sum();
+        assert!((sum - 1.0).abs() < 1e-12);
+        assert_eq!(w[5], 0.0, "all-gap row must have 0.0 Henikoff weight");
+        assert!(
+            w[4] > w[0] * 3.5,
+            "unique sequence weight ({}) must strongly exceed redundant clone weight ({})",
+            w[4],
+            w[0]
+        );
     }
 }

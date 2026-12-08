@@ -76,6 +76,131 @@ pub const MIN_POTTS_PSEUDOCOUNT_LAMBDA: f32 = 0.01;
 /// Canonical Morcos et al. (2011) `mfDCA` pseudocount shrinkage weight ($\lambda = 0.5$).
 pub const DEFAULT_POTTS_PSEUDOCOUNT_LAMBDA: f32 = 0.5;
 
+/// Canonical Baldassi et al. (2014) `GaussDCA` pseudocount shrinkage weight ($\lambda = 0.8$).
+pub const GAUSS_DCA_DEFAULT_LAMBDA: f32 = 0.8;
+
+/// Minimum long-range sequence separation (`|i - j| >= 6`) for `PVVSHD04` / `EvoTowerV4` `GaussDCA`
+/// direct-contact edges (`INV-V40-POOLING-ORDER-3`).
+pub const GAUSS_DCA_MIN_SEQ_SEP: usize = 6;
+
+/// Maximum directed long-range `GaussDCA` CSR edges retained per residue (`top-20`).
+pub const GAUSS_DCA_TOP_K_CSR: usize = 20;
+
+/// Maximum reciprocal `GaussDCA` partners per active residue for canonical `J_Gauss` blocks (`top-8`).
+pub const GAUSS_DCA_TOP_K_RECIP_PAIRS: usize = 8;
+
+/// Maximum homolog rows admitted into bounded homolog-only `GaussDCA` (`R <= 513`).
+pub const GAUSS_DCA_MAX_HOMOLOG_ROWS: usize = 512;
+
+/// Fixed byte size of [`GaussDcaPairRecord`] (`408 B`, 8-byte aligned).
+pub const GAUSS_DCA_PAIR_RECORD_BYTES: usize = 408;
+
+/// Canonical undirected (`src < dst`) quantized zero-sum $20 \times 20$ `GaussDCA` coupling block
+/// (`408 B` exact `bytemuck::Pod`, 8-byte aligned; `INV-V40-SHARD-V4-2`).
+///
+/// Encoding: `max_abs = max(|J|)`, `scale_f16 = f16(max_abs)`, `j_i8 = round((J / scale) * 127.0)`.
+/// Decoding: `J_deq = (j_i8 as f32) * (scale_f16.to_f32() / 127.0)`.
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GaussDcaPairRecord {
+    pub src: u16,
+    pub dst: u16,
+    pub scale_f16: u16,
+    pub pad: u16,
+    pub j_i8: [i8; POTTS_BLOCK_LEN],
+}
+
+const _: () = assert!(core::mem::size_of::<GaussDcaPairRecord>() == GAUSS_DCA_PAIR_RECORD_BYTES);
+const _: () = assert!(core::mem::align_of::<GaussDcaPairRecord>() == 8);
+const _: () = assert!(core::mem::offset_of!(GaussDcaPairRecord, src) == 0);
+const _: () = assert!(core::mem::offset_of!(GaussDcaPairRecord, dst) == 2);
+const _: () = assert!(core::mem::offset_of!(GaussDcaPairRecord, scale_f16) == 4);
+const _: () = assert!(core::mem::offset_of!(GaussDcaPairRecord, pad) == 6);
+const _: () = assert!(core::mem::offset_of!(GaussDcaPairRecord, j_i8) == 8);
+
+impl GaussDcaPairRecord {
+    /// Quantizes a zero-sum $20 \times 20$ coupling block (`row-major [a * 20 + b]`) for canonical
+    /// undirected pair `src < dst` into `i8 + f16` scale (`scale_f16 = f16(max_abs)`) with `< 1%`
+    /// max relative error.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Quantized i8 entries are explicitly clamped to [-127.0, 127.0]"
+    )]
+    pub fn quantize_zero_sum_block(src: u16, dst: u16, j_block: &[f32; POTTS_BLOCK_LEN]) -> Self {
+        let mut max_abs = 0.0f32;
+        for &v in j_block {
+            if v.is_finite() {
+                max_abs = max_abs.max(v.abs());
+            }
+        }
+        if !max_abs.is_finite() || max_abs <= 1e-8 {
+            return Self {
+                src,
+                dst,
+                scale_f16: 0,
+                pad: 0,
+                j_i8: [0i8; POTTS_BLOCK_LEN],
+            };
+        }
+        let scale_f16 = crate::biophysics::pvvep::f32_to_f16_bits(max_abs);
+        let scale = crate::biophysics::pvvep::f16_bits_to_f32(scale_f16);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Self {
+                src,
+                dst,
+                scale_f16: 0,
+                pad: 0,
+                j_i8: [0i8; POTTS_BLOCK_LEN],
+            };
+        }
+        let inv_step = 127.0 / scale;
+        let mut j_i8 = [0i8; POTTS_BLOCK_LEN];
+        for (dst_slot, &v) in j_i8.iter_mut().zip(j_block.iter()) {
+            let clean = if v.is_finite() { v } else { 0.0 };
+            *dst_slot = (clean * inv_step).round().clamp(-127.0, 127.0) as i8;
+        }
+        Self {
+            src,
+            dst,
+            scale_f16,
+            pad: 0,
+            j_i8,
+        }
+    }
+
+    /// Reconstructs the approximate $20 \times 20$ zero-sum coupling block in `f32`.
+    #[must_use]
+    pub fn dequantize(&self) -> [f32; POTTS_BLOCK_LEN] {
+        let scale = crate::biophysics::pvvep::f16_bits_to_f32(self.scale_f16);
+        let mut out = [0.0f32; POTTS_BLOCK_LEN];
+        if !scale.is_finite() || scale == 0.0 {
+            return out;
+        }
+        let step = scale * (1.0 / 127.0);
+        for (dst, &q) in out.iter_mut().zip(self.j_i8.iter()) {
+            *dst = f32::from(q) * step;
+        }
+        out
+    }
+}
+
+/// Output of bounded homolog-only `GaussDCA(λ=0.8)` direct-contact & reciprocal coupling extraction
+/// (`INV-V40-POOLING-ORDER-3`, `INV-V40-SHARD-V4-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomologGaussDcaResult {
+    /// Directed CSR row offsets (`len == c_len + 1`).
+    pub row_offsets: Vec<u32>,
+    /// Directed top-20 long-range (`|i - j| >= 6`) neighbor indices.
+    pub edge_dst: Vec<u16>,
+    /// IEEE-754 `f16` bits of Dunn APC-corrected Frobenius norm $F_{ij}^{\text{APC}} > 0$ per edge.
+    pub edge_frob_apc_f16: Vec<u16>,
+    /// Canonical undirected (`src < dst`) top-8 reciprocal pairs with quantized `i8 + f16` zero-sum `J_Gauss`.
+    pub j_pairs: Vec<GaussDcaPairRecord>,
+    /// Number of active polymorphic columns (`<= 256`).
+    pub active_col_count: usize,
+}
+
 /// Strict SPD Cholesky pivot threshold (`1e-10`).
 const POTTS_CHOLESKY_PIVOT_EPS: f64 = 1e-10;
 
@@ -2493,6 +2618,154 @@ pub fn solve_potts_from_bitmasks(
     solve_potts_on_active_matrix(&active_msa, n_rows, c_len, effective_neff, cols, cfg)
 }
 
+/// Solves bounded **homolog-only (`rows 1..n_rows`, Row 0 stripped!)** `GaussDCA` ($\lambda = 0.8$,
+/// $R \le 513$, $K_{\text{active}} \le 256$, $N_{\text{eff}} \ge 64.0$) from a flat row-major
+/// `n_rows × c_len` MSA matrix (`INV-V40-POOLING-ORDER-3`, `INV-V40-SHARD-V4-2`).
+///
+/// Row 0 (query/anchor WT) is strictly stripped before active-column selection and covariance
+/// inversion, guaranteeing bit-exact `max |Δ| == 0.0` invariance under arbitrary mutations to Row 0.
+///
+/// Returns:
+/// - Directed top-20 long-range (`|i - j| >= 6`) CSR `(row_offsets, edge_dst, edge_frob_apc_f16)`
+/// - When `emit_j_pairs == true`: canonical undirected (`src < dst`) top-8 reciprocal pairs with
+///   zero-sum `J_Gauss [20×20]` quantized to 408 B [`GaussDcaPairRecord`].
+#[must_use]
+pub fn solve_homolog_gauss_dca_from_flat_msa(
+    flat_msa: &[u8],
+    n_rows: usize,
+    c_len: usize,
+    effective_neff: f32,
+    emit_j_pairs: bool,
+) -> Option<HomologGaussDcaResult> {
+    if !effective_neff.is_finite()
+        || effective_neff < MIN_POTTS_EFFECTIVE_NEFF
+        || c_len <= GAUSS_DCA_MIN_SEQ_SEP
+        || n_rows < 3
+        || n_rows.checked_mul(c_len) != Some(flat_msa.len())
+    {
+        return None;
+    }
+    // Strip Row 0 (query WT) unconditionally so Row 0 bytes are never read.
+    let n_hom = (n_rows - 1).min(GAUSS_DCA_MAX_HOMOLOG_ROWS);
+    let hom_msa = &flat_msa[c_len..c_len + n_hom * c_len];
+
+    let cfg = PottsSolverConfig {
+        pseudocount_lambda: GAUSS_DCA_DEFAULT_LAMBDA,
+        max_active_cols: MAX_POTTS_ACTIVE_COLS,
+        backend: PottsSolverBackend::Auto,
+        column_scope: PottsColumnScope::FullOccupancyFiltered,
+    };
+    let outcome = solve_potts_from_flat_msa(hom_msa, n_hom, c_len, effective_neff, cfg);
+    let model = outcome.model?;
+    Some(extract_gauss_dca_csr_and_pairs(&model, c_len, emit_j_pairs))
+}
+
+fn extract_gauss_dca_csr_and_pairs(
+    model: &PottsDirectCouplingModel,
+    c_len: usize,
+    emit_j_pairs: bool,
+) -> HomologGaussDcaResult {
+    let active_cols = model.active_cols();
+    let k = active_cols.len();
+    let mut row_offsets = Vec::with_capacity(c_len + 1);
+    let mut edge_dst: Vec<u16> = Vec::new();
+    let mut edge_frob_apc_f16: Vec<u16> = Vec::new();
+
+    // Per-active-slot top-8 long-range partner slots for reciprocal pair intersection.
+    let mut top8_slots: Vec<[u16; GAUSS_DCA_TOP_K_RECIP_PAIRS]> = if emit_j_pairs {
+        vec![[u16::MAX; GAUSS_DCA_TOP_K_RECIP_PAIRS]; k]
+    } else {
+        Vec::new()
+    };
+    let mut top8_lens: Vec<usize> = if emit_j_pairs {
+        vec![0usize; k]
+    } else {
+        Vec::new()
+    };
+
+    let mut cand: Vec<(f32, f32, u16, usize)> = Vec::with_capacity(k);
+    for col_i in 0..c_len {
+        row_offsets.push(u32::try_from(edge_dst.len()).unwrap_or(u32::MAX));
+        let Some(u) = model.active_slot(col_i) else {
+            continue;
+        };
+        cand.clear();
+        for (v, &col_j_u16) in active_cols.iter().enumerate() {
+            let col_j = usize::from(col_j_u16);
+            if col_i.abs_diff(col_j) < GAUSS_DCA_MIN_SEQ_SEP {
+                continue;
+            }
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            let pair_idx = upper_pair_index(lo, hi, k);
+            let f_apc = model.frob_apc[pair_idx];
+            let f_raw = model.frob_raw[pair_idx];
+            if f_apc.is_finite() && f_apc > 0.0 {
+                cand.push((f_apc, f_raw, col_j_u16, v));
+            }
+        }
+        cand.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        cand.truncate(GAUSS_DCA_TOP_K_CSR);
+        for (rank, &(f_apc, _, dst_u16, v_slot)) in cand.iter().enumerate() {
+            edge_dst.push(dst_u16);
+            edge_frob_apc_f16.push(crate::biophysics::pvvep::f32_to_f16_bits(f_apc));
+            if emit_j_pairs
+                && rank < GAUSS_DCA_TOP_K_RECIP_PAIRS
+                && let Ok(v_u16) = u16::try_from(v_slot)
+            {
+                top8_slots[u][rank] = v_u16;
+                top8_lens[u] = rank + 1;
+            }
+        }
+    }
+    row_offsets.push(u32::try_from(edge_dst.len()).unwrap_or(u32::MAX));
+
+    let mut j_pairs: Vec<GaussDcaPairRecord> = Vec::new();
+    if emit_j_pairs {
+        let mut j_block = [0.0f32; POTTS_BLOCK_LEN];
+        for (u, &src_u16) in active_cols.iter().enumerate() {
+            let u_u16 = u16::try_from(u).unwrap_or(u16::MAX);
+            let mut recip_vs: [usize; GAUSS_DCA_TOP_K_RECIP_PAIRS] =
+                [0; GAUSS_DCA_TOP_K_RECIP_PAIRS];
+            let mut n_recip = 0usize;
+            for &v_u16 in &top8_slots[u][..top8_lens[u]] {
+                let v = usize::from(v_u16);
+                if v <= u {
+                    continue;
+                }
+                if top8_slots[v][..top8_lens[v]].contains(&u_u16) {
+                    recip_vs[n_recip] = v;
+                    n_recip += 1;
+                }
+            }
+            recip_vs[..n_recip].sort_unstable();
+            for &v in &recip_vs[..n_recip] {
+                let dst_u16 = active_cols[v];
+                for a in 0..POTTS_NON_GAP_STATES {
+                    let row_off = a * POTTS_NON_GAP_STATES;
+                    for b in 0..POTTS_NON_GAP_STATES {
+                        j_block[row_off + b] = model.coupling_entry_by_slot(u, a, v, b);
+                    }
+                }
+                j_pairs.push(GaussDcaPairRecord::quantize_zero_sum_block(
+                    src_u16, dst_u16, &j_block,
+                ));
+            }
+        }
+    }
+
+    HomologGaussDcaResult {
+        row_offsets,
+        edge_dst,
+        edge_frob_apc_f16,
+        j_pairs,
+        active_col_count: k,
+    }
+}
+
 #[cfg(test)]
 mod potts_unit_tests {
     use super::*;
@@ -3172,5 +3445,101 @@ mod potts_unit_tests {
         assert!(PottsSolverRegime::from_u8(6).is_none());
         assert!(super::super::EpistaticFitnessModel::from_u8(3).is_none());
         assert!(super::super::EpistaticFitnessModel::from_u8(4).is_none());
+    }
+
+    #[test]
+    fn test_homolog_gauss_dca_wt_invariance_and_quantization_fidelity() {
+        let c_len = 24usize;
+        let n_rows = 129usize; // Row 0 + 128 homologs
+        let mut flat = build_markov_chain_msa(n_rows, c_len, 0xCAFE_BABE);
+        // Inject strong long-range (|i - j| >= 6) direct coupling between col 2 and col 18.
+        let mut rng = SplitMix64(0x1234_5678);
+        for r in 1..n_rows {
+            let s = (rng.next_u64() % 6) as u8;
+            flat[r * c_len + 2] = s;
+            flat[r * c_len + 18] = if rng.next_f64() < 0.90 {
+                s
+            } else {
+                (s + 1) % 6
+            };
+        }
+
+        // Neff < 64.0 must abstain cleanly.
+        assert!(solve_homolog_gauss_dca_from_flat_msa(&flat, n_rows, c_len, 63.9, true).is_none());
+
+        let base = solve_homolog_gauss_dca_from_flat_msa(&flat, n_rows, c_len, 128.0, true)
+            .expect("solved homolog GaussDCA");
+        assert_eq!(base.row_offsets.len(), c_len + 1);
+        assert!(!base.edge_dst.is_empty());
+        assert!(!base.j_pairs.is_empty());
+
+        // Mutate Row 0 completely across all columns -> output MUST be bit-identical (`max |Δ| == 0.0`).
+        let mut mut_flat = flat.clone();
+        for slot in mut_flat.iter_mut().take(c_len) {
+            *slot = (*slot + 7) % 20;
+        }
+        let mutated = solve_homolog_gauss_dca_from_flat_msa(&mut_flat, n_rows, c_len, 128.0, true)
+            .expect("solved mutated Row 0 GaussDCA");
+        assert_eq!(
+            base, mutated,
+            "Homolog-only GaussDCA must be bit-invariant to Row 0 mutations"
+        );
+
+        // Verify canonical undirected ordering, |src - dst| >= 6, and < 1% i8 quantization fidelity.
+        let hom_only = &flat[c_len..];
+        let direct_model = solve_potts_from_flat_msa(
+            hom_only,
+            n_rows - 1,
+            c_len,
+            128.0,
+            PottsSolverConfig {
+                pseudocount_lambda: GAUSS_DCA_DEFAULT_LAMBDA,
+                ..PottsSolverConfig::default()
+            },
+        )
+        .model
+        .expect("direct model");
+
+        let mut found_2_18 = false;
+        for w in base.j_pairs.windows(2) {
+            assert!((w[0].src, w[0].dst) < (w[1].src, w[1].dst));
+        }
+        for rec in &base.j_pairs {
+            assert!(rec.src < rec.dst);
+            assert!(usize::from(rec.dst - rec.src) >= GAUSS_DCA_MIN_SEQ_SEP);
+            assert_eq!(rec.pad, 0);
+            if rec.src == 2 && rec.dst == 18 {
+                found_2_18 = true;
+            }
+            let deq = rec.dequantize();
+            let mut max_abs = 0.0f32;
+            let mut max_err = 0.0f32;
+            for a in 0..POTTS_NON_GAP_STATES {
+                for b in 0..POTTS_NON_GAP_STATES {
+                    let exact = direct_model.coupling_entry(
+                        usize::from(rec.src),
+                        a,
+                        usize::from(rec.dst),
+                        b,
+                    );
+                    let approx = deq[a * POTTS_NON_GAP_STATES + b];
+                    max_abs = max_abs.max(exact.abs());
+                    max_err = max_err.max((exact - approx).abs());
+                }
+            }
+            if max_abs > 1e-4 {
+                let rel_err = max_err / max_abs;
+                assert!(
+                    rel_err < 0.01,
+                    "pair ({}, {}): i8 quantization rel_err={rel_err:.5} >= 1% (max_err={max_err}, max_abs={max_abs})",
+                    rec.src,
+                    rec.dst
+                );
+            }
+        }
+        assert!(
+            found_2_18,
+            "strongly coupled long-range pair (2, 18) must appear in top-8 reciprocal J_Gauss pairs"
+        );
     }
 }

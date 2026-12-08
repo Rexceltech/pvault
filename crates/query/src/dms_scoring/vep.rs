@@ -15,11 +15,12 @@ use super::scorers::{
     seq_str_to_residues, slice_variant_to_window, write_score_csv_row,
 };
 use super::vep_features::{
-    OwnedAnalyticalIndel3d, OwnedPvvepPhyloMsa, OwnedPvvepStruct3d, OwnedVepAnalyticalMsa,
-    ResolvedVepBackbone, VepPhyloMsaScratch, build_vep_struct_3d_and_indel_from_backbone,
-    build_vep_struct_3d_from_backbone, extract_standalone_a2m_phylo_msa_for_vep_with_analytical,
-    extract_vault_phylo_msa_for_vep_with_analytical, resolve_giant_vep_assay_3d,
-    resolve_giant_vep_assay_3d_with_indel, resolve_vep_assay_backbone,
+    EvoV4FeatureBundle, OwnedAnalyticalIndel3d, OwnedPvvepPhyloMsa, OwnedPvvepStruct3d,
+    OwnedVepAnalyticalMsa, ResolvedVepBackbone, StandaloneEvoV4MsaSpec, VepPhyloMsaScratch,
+    build_vep_struct_3d_and_indel_from_backbone, build_vep_struct_3d_from_backbone,
+    extract_standalone_a2m_phylo_msa_for_vep_with_analytical, extract_standalone_evo_v4_features,
+    extract_vault_evo_v4_features, extract_vault_phylo_msa_for_vep_with_analytical,
+    resolve_giant_vep_assay_3d, resolve_giant_vep_assay_3d_with_indel, resolve_vep_assay_backbone,
 };
 use super::{
     AssayScoringDiag, DmsScoreConfig, DmsScoringMode, DmsVaultBundle, ManifestEntry,
@@ -27,11 +28,11 @@ use super::{
 };
 use crate::service::MappedPvvepModel;
 use pvault_core::biophysics::pvvep::{
-    MAX_VEP_SEQ_LEN, Pvvep02FusedOutput, Pvvep02Scratch, PvvepAnyWeightsView, PvvepModalityRegime,
-    PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep02_towers_with_gemme, infer_pvvep,
-    resolve_pvvep_regime, run_pvvep02_evo_forward, run_pvvep02_struct3d_forward, score_indel_edit,
-    score_multi_mutant_delta_e, score_pvvep02_indel_edit, score_pvvep02_multi_mutant,
-    score_pvvep02_single_mutant, score_single_mutant_delta_e,
+    MAX_VEP_SEQ_LEN, Pvvep04FusedOutput, Pvvep04ProteinInput, Pvvep04Scratch, PvvepAnyWeightsView,
+    PvvepModalityRegime, PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep04_towers,
+    infer_pvvep, resolve_pvvep_regime, run_pvvep04_evo_forward, run_pvvep04_struct3d_forward,
+    score_indel_edit, score_multi_mutant_delta_e, score_pvvep04_indel_edit,
+    score_pvvep04_multi_mutant, score_pvvep04_single_mutant, score_single_mutant_delta_e,
 };
 use pvault_core::epistasis::{Indel3dBundle, score_analytical_indel_edit_bits};
 use pvault_core::types::Residue;
@@ -40,28 +41,28 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// Fixed power-of-two scale factor converting canonical analytical indel bits (`LN_2 * bits`)
-/// into `PVVEP01` / `PVVEP02` Potts nat units under [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
+/// into `PVVEP01` / `PVVEP04` Potts nat units under [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
 pub const VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT: f64 = 2.0;
 
-/// Per-worker reusable inference scratch bundle covering both `PVVEP01` and `PVVEP02`.
+/// Per-worker reusable inference scratch bundle covering both `PVVEP01` and `PVVEP04`.
 struct VepModelScratch {
     v1: PvvepScratch,
-    v2: Pvvep02Scratch,
+    v4: Pvvep04Scratch,
 }
 
 impl VepModelScratch {
     fn new() -> Self {
         Self {
             v1: PvvepScratch::new(),
-            v2: Pvvep02Scratch::new(),
+            v4: Pvvep04Scratch::new(),
         }
     }
 }
 
-/// Closed 2-variant per-window neural output unifying `PVVEP01` and `PVVEP02` dual-tower scoring.
+/// Closed 2-variant per-window neural output unifying `PVVEP01` and `PVVEP04` dual-tower scoring.
 enum WindowNeuralOutput {
     V1(Box<PvvepPottsOutput>),
-    V2(Box<Pvvep02FusedOutput>),
+    V4(Box<Pvvep04FusedOutput>),
 }
 
 impl WindowNeuralOutput {
@@ -69,7 +70,7 @@ impl WindowNeuralOutput {
     fn seq_len(&self) -> usize {
         match self {
             Self::V1(p) => p.seq_len,
-            Self::V2(f) => f.seq_len,
+            Self::V4(f) => f.seq_len,
         }
     }
 }
@@ -148,7 +149,7 @@ struct ParsedSubRow {
     parsed: Option<(Vec<(usize, u8)>, f64)>,
 }
 
-/// Output of a single `PVVEP01` / `PVVEP02` window forward pass.
+/// Output of a single `PVVEP01` / `PVVEP04` window forward pass.
 struct WindowPottsResult {
     wt_aa: Vec<u8>,
     output: WindowNeuralOutput,
@@ -271,6 +272,68 @@ fn resolve_window_msa(
     }
 }
 
+fn resolve_window_msa_v4(
+    ctx: VepRunContext<'_>,
+    span: VepWindowSpan,
+    anchor_cid: Option<pvault_core::types::P3dChainId>,
+    msa_scratch: &mut VepPhyloMsaScratch,
+) -> Option<(EvoV4FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
+    // Pass `boltz_wt_gamma0 = 0.0` into live MSA extraction so `kernel_v2.rs` applies
+    // `header.boltz_wt_gamma0` post-hoc on the `f16`-rounded `b4`/`b16` tracks (exact Stage 1
+    // Python <-> Live Rust parity for both `gamma0 = 0.0` and `gamma0 > 0.0`).
+    let bundle = match ctx.cfg.mode {
+        DmsScoringMode::Standalone => {
+            let msa_dir = ctx.cfg.msa_dir.as_deref()?;
+            let msa_filename = ctx.entry.msa_filename.as_deref()?;
+            let win_override = if span.start == 0 && span.end == ctx.wt.len() {
+                None
+            } else {
+                Some((span.start, span.end))
+            };
+            extract_standalone_evo_v4_features(
+                StandaloneEvoV4MsaSpec {
+                    msa_dir,
+                    msa_filename,
+                    msa_start_1based: ctx.entry.msa_start_1based,
+                    msa_end_1based: ctx.entry.msa_end_1based,
+                },
+                ctx.wt,
+                win_override,
+                0.0_f32,
+                msa_scratch.mi_scratch_mut(),
+            )
+        }
+        DmsScoringMode::Vault => {
+            let win_wt = &ctx.wt[span.start..span.end];
+            extract_vault_evo_v4_features(win_wt, ctx.vaults, 0.0_f32, msa_scratch.mi_scratch_mut())
+        }
+    }?;
+    // Only hoist Durbin profile-HMM analytical MSA params when `--vep-indel-mode hybrid` is
+    // explicitly active on an indel track (zero overhead on subs and default `S2` indels).
+    let analytical_msa = if ctx.task.hoist_analytical() {
+        resolve_window_msa(ctx, span, anchor_cid, msa_scratch).and_then(|(_, a)| a)
+    } else {
+        None
+    };
+    Some((bundle, analytical_msa))
+}
+
+/// Wire-version-dispatched window MSA payload (`PVVEP01` 3-shell vs `PVVEP04` 5-shell `EvoV4`).
+enum WindowResolvedMsa {
+    V1(OwnedPvvepPhyloMsa),
+    V4(EvoV4FeatureBundle),
+}
+
+impl WindowResolvedMsa {
+    #[inline]
+    fn n_eff_full(&self) -> f32 {
+        match self {
+            Self::V1(m) => m.n_eff_full,
+            Self::V4(b) => b.n_eff_full,
+        }
+    }
+}
+
 /// Per-window 3D input discriminator preserving the exact normal-length (`L <= MAX_VEP_SEQ_LEN`)
 /// unwindowed path while allowing giant-protein (`L > MAX_VEP_SEQ_LEN`) windows to consume
 /// $O(L_{\text{win}})$ pre-projected single-fragment 3D payloads directly.
@@ -289,6 +352,7 @@ struct WindowPreparedInputs<'a> {
     span: VepWindowSpan,
     struct_3d: Option<&'a OwnedPvvepStruct3d>,
     phylo_msa: Option<&'a OwnedPvvepPhyloMsa>,
+    evo_v4: Option<&'a EvoV4FeatureBundle>,
     has_3d: bool,
     has_msa: bool,
     wt_aa: &'a [u8],
@@ -331,24 +395,24 @@ fn run_window_pvvep_v1(
     ))
 }
 
-fn run_window_pvvep_v2(
+fn run_window_pvvep_v4(
     ctx: VepRunContext<'_>,
-    v2_view: &pvault_core::biophysics::pvvep::Pvvep02WeightsView<'_>,
+    v4_view: &pvault_core::biophysics::pvvep::Pvvep04WeightsView<'_>,
     prep: WindowPreparedInputs<'_>,
-    scratch: &mut Pvvep02Scratch,
+    scratch: &mut Pvvep04Scratch,
 ) -> anyhow::Result<Option<WindowInferenceTuple>> {
     let win_len = prep.span.end - prep.span.start;
-    let v2_cfg = v2_view.config();
+    let v4_cfg = v4_view.config();
     let run_3d = match ctx.modality {
         VepModalityPolicy::ForceMsaOnly => false,
         VepModalityPolicy::Force3dOnly | VepModalityPolicy::Auto => {
-            v2_cfg.has_struct3d() && prep.has_3d
+            v4_cfg.has_struct3d() && prep.has_3d
         }
     };
     let run_evo = match ctx.modality {
         VepModalityPolicy::Force3dOnly => false,
         VepModalityPolicy::ForceMsaOnly | VepModalityPolicy::Auto => {
-            v2_cfg.has_evo() && prep.has_msa
+            v4_cfg.has_evo() && prep.has_msa
         }
     };
     if !run_3d && !run_evo {
@@ -359,74 +423,97 @@ fn run_window_pvvep_v2(
         .then(|| prep.struct_3d.map(OwnedPvvepStruct3d::as_input))
         .flatten();
     let s3d_extra = run_3d
-        .then(|| prep.struct_3d.map(OwnedPvvepStruct3d::as_v2_extra))
+        .then(|| prep.struct_3d.map(OwnedPvvepStruct3d::as_v4_extra))
         .flatten();
-    let msa_input = run_evo
-        .then(|| prep.phylo_msa.map(OwnedPvvepPhyloMsa::as_input))
-        .flatten();
-    let evo_extra = run_evo
-        .then(|| prep.phylo_msa.map(OwnedPvvepPhyloMsa::as_v2_clade_extra))
+    let evo_input = run_evo
+        .then(|| prep.evo_v4.map(EvoV4FeatureBundle::as_v4_input))
         .flatten();
 
-    let input = PvvepProteinInput {
+    let input = Pvvep04ProteinInput {
         seq_len: win_len,
         crop_start: prep.span.start,
         orig_len: ctx.wt.len(),
         struct_3d: s3d_input,
-        phylo_msa: msa_input,
+        struct_3d_extra: s3d_extra,
+        evo_msa: evo_input,
         regime_override: None,
     };
 
     let s3d_out = if run_3d {
         Some(
-            run_pvvep02_struct3d_forward(v2_view, &input, s3d_extra.as_ref(), scratch).map_err(
-                |err| {
-                    anyhow::anyhow!(
-                        "PVVEP02 Struct3dTowerV2 inference failed for '{}': {err}",
-                        ctx.entry.dms_id
-                    )
-                },
-            )?,
+            run_pvvep04_struct3d_forward(v4_view, &input, scratch).map_err(|err| {
+                anyhow::anyhow!(
+                    "PVVEP04 Struct3dTowerV2 inference failed for '{}': {err}",
+                    ctx.entry.dms_id
+                )
+            })?,
         )
     } else {
         None
     };
     let evo_out = if run_evo {
         Some(
-            run_pvvep02_evo_forward(v2_view, &input, evo_extra.as_ref(), scratch).map_err(
-                |err| {
-                    anyhow::anyhow!(
-                        "PVVEP02 EvoTowerV2 inference failed for '{}': {err}",
-                        ctx.entry.dms_id
-                    )
-                },
-            )?,
+            run_pvvep04_evo_forward(v4_view, &input, Some(prep.wt_aa), scratch).map_err(|err| {
+                anyhow::anyhow!(
+                    "PVVEP04 EvoTowerV4 inference failed for '{}': {err}",
+                    ctx.entry.dms_id
+                )
+            })?,
         )
     } else {
         None
     };
-    let fused = fuse_pvvep02_towers_with_gemme(
-        s3d_out,
-        evo_out,
-        prep.wt_aa,
-        &input,
-        v2_cfg.fusion,
-        evo_extra.as_ref().and_then(|e| e.prod_gemme_delta_e),
-    )
-    .map_err(|err| {
-        anyhow::anyhow!(
-            "PVVEP02 dual-tower fusion failed for '{}': {err}",
-            ctx.entry.dms_id
-        )
-    })?;
+    let fused = fuse_pvvep04_towers(s3d_out, evo_out, prep.wt_aa, &input, v4_cfg.fusion).map_err(
+        |err| {
+            anyhow::anyhow!(
+                "PVVEP04 dual-tower fusion failed for '{}': {err}",
+                ctx.entry.dms_id
+            )
+        },
+    )?;
     scratch.release_oversized(win_len);
-    let single_de = score_pvvep02_single_mutant(&fused, prep.wt_aa);
+    let single_de = score_pvvep04_single_mutant(&fused, prep.wt_aa);
     Ok(Some((
-        WindowNeuralOutput::V2(Box::new(fused)),
+        WindowNeuralOutput::V4(Box::new(fused)),
         single_de,
         run_evo,
         run_3d,
     )))
+}
+
+fn resolve_window_struct_3d(
+    ctx: VepRunContext<'_>,
+    win_wt: &[Residue],
+    struct_source: WindowStruct3dSource<'_>,
+) -> (
+    Option<OwnedPvvepStruct3d>,
+    Option<pvault_core::types::P3dChainId>,
+    Option<OwnedAnalyticalIndel3d>,
+) {
+    if ctx.modality.is_force_msa_only() || !ctx.model.has_struct3d() {
+        return (None, None, None);
+    }
+    match struct_source {
+        WindowStruct3dSource::NormalBackbone(bb_opt) => {
+            let anchor_cid = bb_opt.and_then(|bb| bb.p3d_chain_id);
+            if ctx.task.hoist_analytical() {
+                let (s3d, a3d) = bb_opt
+                    .and_then(|bb| build_vep_struct_3d_and_indel_from_backbone(win_wt, bb))
+                    .map_or((None, None), |(s, a)| (Some(s), Some(a)));
+                (s3d, anchor_cid, a3d)
+            } else {
+                (
+                    bb_opt.and_then(|bb| build_vep_struct_3d_from_backbone(win_wt, bb)),
+                    anchor_cid,
+                    None,
+                )
+            }
+        }
+        WindowStruct3dSource::GiantPreprojected {
+            struct_3d,
+            p3d_chain_id,
+        } => (struct_3d.map(|b| *b), p3d_chain_id, None),
+    }
 }
 
 fn run_window_pvvep(
@@ -442,46 +529,25 @@ fn run_window_pvvep(
         return Ok(None);
     }
 
-    let skip_3d = ctx.modality.is_force_msa_only() || !ctx.model.has_struct3d();
+    let (struct_3d, anchor_cid, analytical_3d) =
+        resolve_window_struct_3d(ctx, win_wt, struct_source);
     let skip_msa = ctx.modality.is_force_3d_only() || !ctx.model.has_evo();
-    let (struct_3d, anchor_cid, analytical_3d) = if skip_3d {
-        (None, None, None)
-    } else {
-        match struct_source {
-            WindowStruct3dSource::NormalBackbone(bb_opt) => {
-                let anchor_cid = bb_opt.and_then(|bb| bb.p3d_chain_id);
-                if ctx.task.hoist_analytical() {
-                    let (s3d, a3d) = bb_opt
-                        .and_then(|bb| build_vep_struct_3d_and_indel_from_backbone(win_wt, bb))
-                        .map_or((None, None), |(s, a)| (Some(s), Some(a)));
-                    (s3d, anchor_cid, a3d)
-                } else {
-                    (
-                        bb_opt.and_then(|bb| build_vep_struct_3d_from_backbone(win_wt, bb)),
-                        anchor_cid,
-                        None,
-                    )
-                }
-            }
-            WindowStruct3dSource::GiantPreprojected {
-                struct_3d,
-                p3d_chain_id,
-            } => (struct_3d.map(|b| *b), p3d_chain_id, None),
-        }
-    };
-    let (phylo_msa, analytical_msa) = if skip_msa {
+    let (resolved_msa, analytical_msa) = if skip_msa {
         (None, None)
+    } else if ctx.model.is_v4() {
+        resolve_window_msa_v4(ctx, span, anchor_cid, msa_scratch)
+            .map_or((None, None), |(b, a)| (Some(WindowResolvedMsa::V4(b)), a))
     } else {
         resolve_window_msa(ctx, span, anchor_cid, msa_scratch)
-            .map_or((None, None), |(m, a)| (Some(m), a))
+            .map_or((None, None), |(m, a)| (Some(WindowResolvedMsa::V1(m)), a))
     };
 
     let has_3d = struct_3d
         .as_ref()
         .is_some_and(|s| s.coord_mask.iter().any(|&m| m));
-    let has_msa = phylo_msa
+    let has_msa = resolved_msa
         .as_ref()
-        .is_some_and(|m| m.n_eff_full.is_finite() && m.n_eff_full > 0.0_f32);
+        .is_some_and(|m| m.n_eff_full().is_finite() && m.n_eff_full() > 0.0_f32);
 
     // Zero-modality fail-safe: NEVER run a sequence-blind neural pass.
     let modality_ready = match ctx.modality {
@@ -494,10 +560,16 @@ fn run_window_pvvep(
     }
 
     let wt_aa = residues_to_aa_u8(win_wt);
+    let (phylo_msa_ref, evo_v4_ref) = match resolved_msa.as_ref() {
+        Some(WindowResolvedMsa::V1(m)) => (Some(m), None),
+        Some(WindowResolvedMsa::V4(b)) => (None, Some(b)),
+        None => (None, None),
+    };
     let prep = WindowPreparedInputs {
         span,
         struct_3d: struct_3d.as_ref(),
-        phylo_msa: phylo_msa.as_ref(),
+        phylo_msa: phylo_msa_ref,
+        evo_v4: evo_v4_ref,
         has_3d,
         has_msa,
         wt_aa: &wt_aa,
@@ -511,8 +583,8 @@ fn run_window_pvvep(
         PvvepAnyWeightsView::V1(v1_view) => {
             run_window_pvvep_v1(ctx, &v1_view, prep, &mut vep_scratch.v1)?
         }
-        PvvepAnyWeightsView::V2(v2_view) => {
-            let Some(tuple) = run_window_pvvep_v2(ctx, &v2_view, prep, &mut vep_scratch.v2)? else {
+        PvvepAnyWeightsView::V4(v4_view) => {
+            let Some(tuple) = run_window_pvvep_v4(ctx, &v4_view, prep, &mut vep_scratch.v4)? else {
                 return Ok(None);
             };
             tuple
@@ -520,7 +592,9 @@ fn run_window_pvvep(
     };
 
     let neff = if used_msa {
-        phylo_msa.as_ref().map_or(0.0, |m| m.n_eff_full)
+        resolved_msa
+            .as_ref()
+            .map_or(0.0, WindowResolvedMsa::n_eff_full)
     } else {
         0.0
     };
@@ -553,8 +627,8 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
             WindowNeuralOutput::V1(potts) => {
                 score_multi_mutant_delta_e(potts, &win.wt_aa, &win.single_de, local_muts)
             }
-            WindowNeuralOutput::V2(fused) => {
-                score_pvvep02_multi_mutant(fused, &win.wt_aa, &win.single_de, local_muts)
+            WindowNeuralOutput::V4(fused) => {
+                score_pvvep04_multi_mutant(fused, &win.wt_aa, &win.single_de, local_muts)
             }
         }
     };
@@ -893,8 +967,8 @@ fn score_single_indel_in_potts(
         WindowNeuralOutput::V1(potts) => {
             score_indel_edit(potts, eval.wt_aa, eval.single_de, wb, mb)
         }
-        WindowNeuralOutput::V2(fused) => {
-            score_pvvep02_indel_edit(fused, eval.wt_aa, eval.single_de, wb, mb)
+        WindowNeuralOutput::V4(fused) => {
+            score_pvvep04_indel_edit(fused, eval.wt_aa, eval.single_de, wb, mb)
         }
     };
     if !score_potts_nats.is_finite() {
@@ -1446,97 +1520,116 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pvvep02_v30_live_query_wires_gemme_wtfree_and_cons_fusion() {
-        use pvault_core::biophysics::pvvep::{
-            Pvvep02FusionMode, SyntheticPvvep02Spec, build_synthetic_pvvep02_buf, f32_to_f16_bits,
-            infer_pvvep02, quantize_simplex_20_u8,
-        };
+    fn build_synthetic_evo_v4_test_bundle(l: usize) -> EvoV4FeatureBundle {
+        use pvault_core::biophysics::pvvep::{f32_to_f16_bits, quantize_simplex_20_u8};
 
-        let l = 24usize;
         let mut shell0 = Vec::with_capacity(l * 20);
+        let mut shell2 = Vec::with_capacity(l * 20);
         let mut scalars = Vec::with_capacity(l * 4);
         let mut clade_jump = vec![80u8; l * 20];
         let mut clade_depth = vec![120u8; l * 20];
-        let mut gemme_epi_f16 = Vec::with_capacity(l * 20);
-        let mut gemme_ind_f16 = Vec::with_capacity(l * 20);
+        let mut b4_f16 = Vec::with_capacity(l * 20);
+        let mut b16_f16 = Vec::with_capacity(l * 20);
+        let mut eind_f16 = Vec::with_capacity(l * 20);
+        let mut tkf91_f16 = Vec::with_capacity(l * 4);
         for i in 0..l {
-            let mut p = [0.01_f64; 20];
-            p[i % 20] = 0.81;
-            shell0.extend_from_slice(&quantize_simplex_20_u8(&p));
+            let mut p0 = [0.01_f64; 20];
+            p0[i % 20] = 0.81;
+            shell0.extend_from_slice(&quantize_simplex_20_u8(&p0));
+            let mut p2 = [0.02_f64; 20];
+            p2[(i + 3) % 20] = 0.62;
+            shell2.extend_from_slice(&quantize_simplex_20_u8(&p2));
             scalars.extend_from_slice(&[0.75, 0.15, 0.05, 0.01]);
+            tkf91_f16.extend_from_slice(&[
+                f32_to_f16_bits(-0.5),
+                f32_to_f16_bits(-0.8),
+                f32_to_f16_bits(0.1),
+                f32_to_f16_bits(0.05),
+            ]);
             for a in 0..20 {
                 let centered = (a as f32) - 9.5_f32;
-                gemme_epi_f16.push(f32_to_f16_bits(0.4_f32 * centered));
-                gemme_ind_f16.push(f32_to_f16_bits(-0.3_f32 * centered));
+                b4_f16.push(f32_to_f16_bits(0.4_f32 * centered));
+                b16_f16.push(f32_to_f16_bits(0.25_f32 * centered));
+                eind_f16.push(f32_to_f16_bits(-0.3_f32 * centered));
                 clade_jump[i * 20 + a] = u8::try_from((i * 3 + a * 7) % 200 + 20).unwrap_or(50);
                 clade_depth[i * 20 + a] = u8::try_from((i * 5 + a * 9) % 200 + 10).unwrap_or(50);
             }
         }
-        let owned = OwnedPvvepPhyloMsa {
+        EvoV4FeatureBundle {
             seq_len: l,
             n_eff_full: 64.0,
-            shell_log1p_neff: [4.0, 0.0, 0.0],
-            shell_profiles_u8: [Some(shell0), None, None],
+            msa_depth_raw: 128,
+            msa_depth_compressed: 96,
+            shell_log1p_neff: [4.0, 0.0, 3.2, 0.0, 0.0],
+            shell_profiles_u8: [Some(shell0), None, Some(shell2), None, None],
             tier_scalars: scalars,
             has_msa_col: vec![true; l],
+            evo_clade_jump_u8: clade_jump,
+            evo_clade_depth_u8: clade_depth,
+            boltz_loo_b4_f16: b4_f16,
+            boltz_loo_b16_f16: b16_f16,
+            e_ind_wtfree_f16: eind_f16,
+            tkf91_indel_f16: tkf91_f16,
+            has_boltz_loo: true,
+            has_tkf91_indel: true,
             apc_row_offsets: vec![0u32; l + 1],
             apc_edge_dst: Vec::new(),
             apc_edge_val: Vec::new(),
-            evo_clade_jump_u8: clade_jump,
-            evo_clade_depth_u8: clade_depth,
-            gemme_epi_wtfree_f16: gemme_epi_f16,
-            gemme_ind_wtfree_f16: gemme_ind_f16,
-            prod_gemme_delta_e: Vec::new(),
-        };
-        let extra = owned.as_v2_clade_extra();
-        assert_eq!(extra.gemme_epi_wtfree_f16.map(<[u16]>::len), Some(l * 20));
-        assert_eq!(extra.gemme_ind_wtfree_f16.map(<[u16]>::len), Some(l * 20));
+            gauss_dca_row_offsets: vec![0u32; l + 1],
+            gauss_dca_edge_dst: Vec::new(),
+            gauss_dca_edge_frob_f16: Vec::new(),
+            gauss_dca_j_pairs: Vec::new(),
+            has_gauss_dca: false,
+        }
+    }
 
-        let buf = build_synthetic_pvvep02_buf(SyntheticPvvep02Spec {
+    #[test]
+    fn pvvep04_live_query_wires_evo_v4_bundle_boltz_loo_hopfield_and_s2_indels() {
+        use pvault_core::biophysics::pvvep::{
+            Pvvep04WeightsView, SyntheticPvvep04Spec, build_synthetic_pvvep04_buf, infer_pvvep04,
+        };
+
+        let l = 24usize;
+        let bundle = build_synthetic_evo_v4_test_bundle(l);
+        let evo_in = bundle.as_v4_input();
+        assert_eq!(evo_in.boltz_loo_b4_f16.map(<[u16]>::len), Some(l * 20));
+        assert_eq!(evo_in.boltz_loo_b16_f16.map(<[u16]>::len), Some(l * 20));
+        assert_eq!(evo_in.e_ind_wtfree_f16.map(<[u16]>::len), Some(l * 20));
+        assert_eq!(evo_in.tkf91_indel_f16.map(<[u16]>::len), Some(l * 4));
+
+        let buf = build_synthetic_pvvep04_buf(SyntheticPvvep04Spec {
             num_members_3d: 0,
             num_members_evo: 1,
-            evo_use_pssm_skip: true,
-            evo_use_ctmc_prior: true,
-            evo_ctmc_k: 16.0,
-            evo_use_js_shrink: true,
-            evo_js_shrink_k: 64.0,
-            evo_use_clade_skip: true,
-            evo_use_gemme_wtfree: true,
-            evo_j_low_rank: 8,
-            fusion_mode: Pvvep02FusionMode::C3dGatedAdditiveCons,
-            fusion_cons_lambda: 0.5,
-            ..SyntheticPvvep02Spec::default()
+            evo_use_gauss_dca_skip: false,
+            boltz_wt_gamma0: 0.25,
+            ..SyntheticPvvep04Spec::default()
         });
-        let view = pvault_core::biophysics::pvvep::Pvvep02WeightsView::from_bytes(buf.as_bytes())
-            .expect("valid v3.0 view");
-        let input = PvvepProteinInput {
+        let view = Pvvep04WeightsView::from_bytes(buf.as_bytes()).expect("valid v4 view");
+        let wt_aa: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).unwrap_or(0)).collect();
+        let input = Pvvep04ProteinInput {
             seq_len: l,
             crop_start: 0,
             orig_len: l,
             struct_3d: None,
-            phylo_msa: Some(owned.as_input()),
+            struct_3d_extra: None,
+            evo_msa: Some(evo_in),
             regime_override: None,
         };
-        let wt_aa: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).unwrap_or(0)).collect();
-        let mut scratch = Pvvep02Scratch::new();
-        let fused_with_gemme =
-            infer_pvvep02(&view, &input, None, Some(&extra), &wt_aa, &mut scratch)
-                .expect("v3.0 infer with gemme");
-        let mut extra_no_gemme = extra;
-        extra_no_gemme.gemme_epi_wtfree_f16 = None;
-        extra_no_gemme.gemme_ind_wtfree_f16 = None;
-        let fused_no_gemme = infer_pvvep02(
-            &view,
-            &input,
-            None,
-            Some(&extra_no_gemme),
-            &wt_aa,
-            &mut scratch,
-        )
-        .expect("v3.0 infer without gemme");
-        let de_with = score_pvvep02_single_mutant(&fused_with_gemme, &wt_aa);
-        let de_without = score_pvvep02_single_mutant(&fused_no_gemme, &wt_aa);
+        let mut scratch = Pvvep04Scratch::new();
+        let fused_with_boltz =
+            infer_pvvep04(&view, &input, &wt_aa, &mut scratch).expect("v4 infer with boltz");
+        let mut evo_no_boltz = evo_in;
+        evo_no_boltz.boltz_loo_b4_f16 = None;
+        evo_no_boltz.boltz_loo_b16_f16 = None;
+        evo_no_boltz.e_ind_wtfree_f16 = None;
+        let input_no_boltz = Pvvep04ProteinInput {
+            evo_msa: Some(evo_no_boltz),
+            ..input
+        };
+        let fused_no_boltz = infer_pvvep04(&view, &input_no_boltz, &wt_aa, &mut scratch)
+            .expect("v4 infer without boltz");
+        let de_with = score_pvvep04_single_mutant(&fused_with_boltz, &wt_aa);
+        let de_without = score_pvvep04_single_mutant(&fused_no_boltz, &wt_aa);
         let mut max_diff = 0.0_f32;
         for i in 0..l {
             for a in 0..20 {
@@ -1545,7 +1638,29 @@ mod tests {
         }
         assert!(
             max_diff > 1e-2,
-            "live OwnedPvvepPhyloMsa GEMME tracks must visibly influence v3.0 EvoTower scores (max_diff={max_diff})"
+            "live EvoV4FeatureBundle Boltz-LOO/E_ind tracks must visibly influence EvoTowerV4 scores (max_diff={max_diff})"
         );
+        let wt_str: String = wt_aa
+            .iter()
+            .map(|&a| b"ACDEFGHIKLMNPQRSTVWY"[usize::from(a)] as char)
+            .collect();
+        let del_str = format!("{}{}", &wt_str[..8], &wt_str[10..]);
+        let ins_str = format!("{}AG{}", &wt_str[..8], &wt_str[8..]);
+        let s_del = score_pvvep04_indel_edit(
+            &fused_with_boltz,
+            &wt_aa,
+            &de_with,
+            wt_str.as_bytes(),
+            del_str.as_bytes(),
+        );
+        let s_ins = score_pvvep04_indel_edit(
+            &fused_with_boltz,
+            &wt_aa,
+            &de_with,
+            wt_str.as_bytes(),
+            ins_str.as_bytes(),
+        );
+        assert!(s_del.is_finite() && s_del != 0.0, "S2 deletion={s_del}");
+        assert!(s_ins.is_finite() && s_ins != 0.0, "S2 insertion={s_ins}");
     }
 }

@@ -21,6 +21,9 @@ use crate::reader::epistasis_pool::{
     POOLED_EPISTASIS_MAX_QUERY_LEN, PooledEpistasisParams, StagedSequenceMsaView,
     StagedSequencePool, excised_domain_host_bounds, stage_pooled_sequence_msa_with_env_vaults,
 };
+use crate::reader::export::{
+    MsaPoolingStrategy, compute_henikoff_weights, hhfilter_diff_tile_balanced_select,
+};
 use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use core::ops::ControlFlow;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
@@ -42,21 +45,23 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::biophysics::pvvep::{
     CofactorPocketBits, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS,
-    NUM_TIER_SCALAR_CHANNELS, PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
-    PVVEP02_MAX_PARTNER_RESIDUES, PVVEP02_NUM_CLOSURE_3D_CHANNELS,
-    PVVEP02_NUM_COFACTOR_GEOM_CHANNELS, Pvvep02EvoCladeExtra, Pvvep02PartnerInput,
-    Pvvep02Struct3dExtra, PvvepApcMiCsr, PvvepPhyloMsaInput, PvvepStruct3dInput,
-    PvvepStructureModality, STATE3DI_UNMODELED_CODE, f16_bits_to_f32, f32_to_f16_bits,
-    pack_dssp_3di_u8, quantize_simplex_20_u8,
+    NUM_TIER_SCALAR_CHANNELS, PVVEP04_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+    PVVEP04_MAX_PARTNER_RESIDUES, PVVEP04_NUM_CLOSURE_3D_CHANNELS,
+    PVVEP04_NUM_COFACTOR_GEOM_CHANNELS, Pvvep04EvoMsaInput, Pvvep04GaussDcaCsr,
+    Pvvep04PartnerInput, Pvvep04Struct3dExtra, PvvepApcMiCsr, PvvepPhyloMsaInput,
+    PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE, f16_bits_to_f32,
+    f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
 };
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::epistasis::{
-    ColumnIndelProfile, ColumnInsertionCounts, FLAT_MSA_GAP_BYTE, FlatMsaInsertionInput,
-    GemmeEpistasisResult, Indel3dAtomSite, Indel3dBundle, MI_COVERAGE_DAMPING_KAPPA,
-    MIN_EPISTASIS_SEQ_SEP, MIN_GEMME_SAMPLED_ROWS, MsaFusionContext, PottsSolvePolicy,
+    BoltzmannLooParams, ColumnIndelProfile, ColumnInsertionCounts, FLAT_MSA_GAP_BYTE,
+    FlatMsaInsertionInput, GaussDcaPairRecord, GemmeDistanceScope, GemmeEpistasisResult,
+    Indel3dAtomSite, Indel3dBundle, MI_COVERAGE_DAMPING_KAPPA, MIN_EPISTASIS_SEQ_SEP,
+    MIN_GEMME_SAMPLED_ROWS, MIN_POTTS_EFFECTIVE_NEFF, MsaFusionContext, PottsSolvePolicy,
     SampledRowBitmask, TRANS_PEPTIDE_CA_CONTOUR_A, build_tm_helix_mask,
-    compute_gemme_epistasis_from_flat_msa, hoist_column_indel_profiles_from_flat_msa,
-    project_seq_mask_to_atoms,
+    compute_boltzmann_loo_from_homologs, compute_gemme_epistasis_from_flat_msa,
+    compute_homolog_conservation_trace, hoist_column_indel_profiles_from_flat_msa,
+    project_seq_mask_to_atoms, solve_homolog_gauss_dca_from_flat_msa,
 };
 use pvault_core::types::{
     CentroidCol, Construct, ConstructPos0, FrameProjection, LIGAND_MIN_DIST_UNKNOWN,
@@ -74,6 +79,24 @@ use std::path::Path;
 /// Maximum aligned rows materialized for Full-tier `PVVEP01` phylogenetic MSA summarization
 /// (Row 0 = anchor + up to 511 homologs; matches `PVVSHD01` `MAX_POOL_ROWS`).
 pub const MAX_VEP_POOL_ROWS: usize = 512;
+
+/// Maximum raw aligned rows materialized for `PVVEP04` / `PVVSHD04` `EvoTowerV4` pooling
+/// before `HHfilter -diff` compression down to `512` (`INV-V40-POOLING-ORDER-3`).
+pub const MAX_VEP_V4_POOL_ROWS: usize = 2_048;
+
+/// Number of phylogenetic sequence-identity shells in `PVVSHD04` / `EvoTowerV4`:
+/// `0: >90%` (unpruned vertebrate), `1: 70-90%`, `2: 50-70%`, `3: 30-50%`, `4: <30%`.
+pub const NUM_PHYLO_SHELLS_V4: usize = 5;
+
+/// Number of per-residue TKF91 phylogenetic indel persistence channels (`PVVSHD04` section `#37`):
+/// `[del_persist, ins_persist, span_gap_open, span_ins_open]`.
+pub const NUM_TKF91_INDEL_CHANNELS: usize = 4;
+
+/// Compressed post-`HHfilter -diff` total row cap (`1` anchor + `511` homologs) for `EvoTowerV4`.
+pub const V4_COMPRESSED_POOL_ROWS: usize = MAX_VEP_POOL_ROWS;
+
+/// Compressed post-`HHfilter -diff` homolog cap (`511`) for `EvoTowerV4`.
+pub const V4_COMPRESSED_MAX_HOMOLOGS: usize = V4_COMPRESSED_POOL_ROWS - 1;
 
 /// Maximum active columns evaluated for bounded bitmask APC-MI coevolution CSR.
 pub const VEP_APC_MI_MAX_ACTIVE_COLS: usize = 384;
@@ -121,9 +144,9 @@ impl PartnerBackboneCrop {
             return Self::default();
         }
         let mut entries: Vec<(u16, u16, usize)> =
-            Vec::with_capacity(n.min(PVVEP02_MAX_PARTNER_RESIDUES));
+            Vec::with_capacity(n.min(PVVEP04_MAX_PARTNER_RESIDUES));
         for idx in 0..n {
-            if entries.len() >= PVVEP02_MAX_PARTNER_RESIDUES {
+            if entries.len() >= PVVEP04_MAX_PARTNER_RESIDUES {
                 break;
             }
             let chain_id = partner.chain_ids[idx];
@@ -266,7 +289,7 @@ impl CofactorPocketTrack {
     pub fn zeros(l: usize) -> Self {
         Self {
             class_mask_u16: vec![0u16; l],
-            geom_f16: vec![0u16; l * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS],
+            geom_f16: vec![0u16; l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS],
             has_any_cofactor: false,
         }
     }
@@ -324,10 +347,16 @@ impl VepPhyloMsaScratch {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Borrows the reusable bounded APC-MI bitmask scratch for `EvoTowerV4` extraction.
+    #[inline]
+    pub fn mi_scratch_mut(&mut self) -> &mut BitmaskMiScratch {
+        &mut self.mi
+    }
 }
 
 /// Owned Full-tier phylogenetic MSA feature payload ready to borrow into [`PvvepPhyloMsaInput`]
-/// and `PVVEP02` [`Pvvep02EvoCladeExtra`].
+/// for untouched `PVVEP01` inference.
 #[derive(Clone, Debug)]
 pub struct OwnedPvvepPhyloMsa {
     pub seq_len: usize,
@@ -378,33 +407,10 @@ impl OwnedPvvepPhyloMsa {
             apc_mi,
         }
     }
-
-    /// Borrows the `PVVEP02` clade-jump/depth and `v3.0` WT-free GEMME auxiliary tracks as
-    /// [`Pvvep02EvoCladeExtra`].
-    #[must_use]
-    pub fn as_v2_clade_extra(&self) -> Pvvep02EvoCladeExtra<'_> {
-        let expected = self.seq_len * NUM_AA_CHANNELS;
-        Pvvep02EvoCladeExtra {
-            evo_clade_jump_u8: (self.evo_clade_jump_u8.len() == expected)
-                .then_some(self.evo_clade_jump_u8.as_slice()),
-            evo_clade_depth_u8: (self.evo_clade_depth_u8.len() == expected)
-                .then_some(self.evo_clade_depth_u8.as_slice()),
-            gemme_epi_wtfree_f16: (self.gemme_epi_wtfree_f16.len() == expected)
-                .then_some(self.gemme_epi_wtfree_f16.as_slice()),
-            gemme_ind_wtfree_f16: (self.gemme_ind_wtfree_f16.len() == expected)
-                .then_some(self.gemme_ind_wtfree_f16.as_slice()),
-            prod_gemme_delta_e: (self.prod_gemme_delta_e.len() == expected
-                && self
-                    .prod_gemme_delta_e
-                    .iter()
-                    .any(|&v| v.is_finite() && v != 0.0_f32))
-            .then_some(self.prod_gemme_delta_e.as_slice()),
-        }
-    }
 }
 
-/// Owned 3D backbone + canonical `DSSP`/`State3Di-v2`/`HSE_up,down` + `PVVEP02` closure/cofactor/
-/// partner feature payload ready to borrow into [`PvvepStruct3dInput`] and [`Pvvep02Struct3dExtra`].
+/// Owned 3D backbone + canonical `DSSP`/`State3Di-v2`/`HSE_up,down` + `PVVEP04` closure/cofactor/
+/// partner feature payload ready to borrow into [`PvvepStruct3dInput`] and [`Pvvep04Struct3dExtra`].
 #[derive(Clone, Debug)]
 pub struct OwnedPvvepStruct3d {
     pub modality: PvvepStructureModality,
@@ -414,15 +420,15 @@ pub struct OwnedPvvepStruct3d {
     pub dssp_3di_u8: Vec<u8>,
     pub hse_up_down: Vec<f32>,
     pub plddt: Option<Vec<f32>>,
-    /// Sequence-free `[L * 5]` `f16` 3D closure & H-bond tracks (`PVVEP02`).
+    /// Sequence-free `[L * 5]` `f16` 3D closure & H-bond tracks (`PVVEP04`).
     pub closure_3d_f16: Vec<u16>,
-    /// Sequence-free `[L]` `u8` break-aware `IndelSsClass` | `ca_bridge_valid` (`PVVEP02`).
+    /// Sequence-free `[L]` `u8` break-aware `IndelSsClass` | `ca_bridge_valid` (`PVVEP04`).
     pub indel_ss_class_u8: Vec<u8>,
-    /// Optional AA-agnostic `[L]` `u16` `PV3DCOF2` pocket bitmask (`PVVEP02`).
+    /// Optional AA-agnostic `[L]` `u16` `PV3DCOF2` pocket bitmask (`PVVEP04`).
     pub cofactor_class_mask_u16: Option<Vec<u16>>,
-    /// Optional AA-agnostic `[L * 2]` `f16` `PV3DCOF2` pocket geometry (`PVVEP02`).
+    /// Optional AA-agnostic `[L * 2]` `f16` `PV3DCOF2` pocket geometry (`PVVEP04`).
     pub cofactor_geom_f16: Option<Vec<u16>>,
-    /// Optional `[P * 12]` `f32` `BioAssembly` 1 partner backbone coordinates (`PVVEP02`).
+    /// Optional `[P * 12]` `f32` `BioAssembly` 1 partner backbone coordinates (`PVVEP04`).
     pub partner_coords_n_ca_c_o_f32: Vec<f32>,
     /// Per-partner-residue validity mask `[P]` (`1u8` for finite partner backbones).
     pub partner_coord_mask_u8: Vec<u8>,
@@ -445,22 +451,22 @@ impl OwnedPvvepStruct3d {
         }
     }
 
-    /// Borrows the `PVVEP02` auxiliary 3D geometric tracks (cofactor pocket, sequence-free 3D
-    /// closure/H-bonds, break-aware `IndelSsClass`, and `BioAssembly` 1 partner backbones) as
-    /// [`Pvvep02Struct3dExtra`].
+    /// Borrows the `PVVEP04` frozen `Struct3dTowerV2` auxiliary 3D geometric tracks (cofactor
+    /// pocket, sequence-free 3D closure/H-bonds, break-aware `IndelSsClass`, and `BioAssembly` 1
+    /// partner backbones) as [`Pvvep04Struct3dExtra`].
     #[must_use]
-    pub fn as_v2_extra(&self) -> Pvvep02Struct3dExtra<'_> {
+    pub fn as_v4_extra(&self) -> Pvvep04Struct3dExtra<'_> {
         let l = self.coord_mask.len();
         let partners = (!self.partner_meta_u32.is_empty()
             && self.partner_coord_mask_u8.len() == self.partner_meta_u32.len()
             && self.partner_coords_n_ca_c_o_f32.len()
                 == self.partner_meta_u32.len() * BACKBONE_COORD_FLOATS)
-            .then_some(Pvvep02PartnerInput {
+            .then_some(Pvvep04PartnerInput {
                 coords_n_ca_c_o_f32: &self.partner_coords_n_ca_c_o_f32,
                 coord_mask_u8: &self.partner_coord_mask_u8,
                 partner_meta_u32: &self.partner_meta_u32,
             });
-        Pvvep02Struct3dExtra {
+        Pvvep04Struct3dExtra {
             cofactor_class_mask_u16: self
                 .cofactor_class_mask_u16
                 .as_deref()
@@ -468,8 +474,8 @@ impl OwnedPvvepStruct3d {
             cofactor_geom_f16: self
                 .cofactor_geom_f16
                 .as_deref()
-                .filter(|s| s.len() == l * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS),
-            closure_3d_f16: (self.closure_3d_f16.len() == l * PVVEP02_NUM_CLOSURE_3D_CHANNELS)
+                .filter(|s| s.len() == l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS),
+            closure_3d_f16: (self.closure_3d_f16.len() == l * PVVEP04_NUM_CLOSURE_3D_CHANNELS)
                 .then_some(self.closure_3d_f16.as_slice()),
             indel_ss_class_u8: (self.indel_ss_class_u8.len() == l)
                 .then_some(self.indel_ss_class_u8.as_slice()),
@@ -1083,7 +1089,7 @@ pub fn compute_sequence_free_closure_and_indel_geom(
     map: &[Option<usize>],
     coord_mask_u8: &[u8],
 ) -> ClosureAndIndelGeomTrack {
-    let mut closure_3d_f16 = vec![0u16; l * PVVEP02_NUM_CLOSURE_3D_CHANNELS];
+    let mut closure_3d_f16 = vec![0u16; l * PVVEP04_NUM_CLOSURE_3D_CHANNELS];
     let mut indel_ss_class_u8 = vec![0u8; l];
     if l == 0 || atoms.is_empty() {
         return ClosureAndIndelGeomTrack {
@@ -1141,7 +1147,7 @@ pub fn compute_sequence_free_closure_and_indel_geom(
         let hb_don = (f32::from(hb.donor) / 2.0).clamp(0.0, 1.0);
         let hb_acc = (f32::from(hb.acceptor) / 2.0).clamp(0.0, 1.0);
 
-        let base = q_idx * PVVEP02_NUM_CLOSURE_3D_CHANNELS;
+        let base = q_idx * PVVEP04_NUM_CLOSURE_3D_CHANNELS;
         closure_3d_f16[base] = f32_to_f16_bits(dist_norm);
         closure_3d_f16[base + 1] = f32_to_f16_bits(excess_norm);
         closure_3d_f16[base + 2] = f32_to_f16_bits(cv_i);
@@ -1203,14 +1209,14 @@ where
         }
     }
 
-    let mut geom_f16 = vec![0u16; l * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut geom_f16 = vec![0u16; l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS];
     let mut has_any_cofactor = false;
     for i in 0..l {
         if class_mask_u16[i] != 0 {
             has_any_cofactor = true;
             let min_dist_norm = best_min_dist[i].unwrap_or(COFACTOR_UNKNOWN_DIST_FALLBACK_NORM);
-            geom_f16[i * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS] = f32_to_f16_bits(min_dist_norm);
-            geom_f16[i * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS + 1] =
+            geom_f16[i * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS] = f32_to_f16_bits(min_dist_norm);
+            geom_f16[i * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS + 1] =
                 f32_to_f16_bits(best_donor_density[i]);
         }
     }
@@ -1232,12 +1238,12 @@ fn project_cofactor_pocket_onto_anchor(
     };
     if !src.has_any_cofactor
         || src.class_mask_u16.len() < map.len()
-        || src.geom_f16.len() < map.len() * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS
+        || src.geom_f16.len() < map.len() * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS
     {
         return (None, None);
     }
     let mut class_mask = vec![0u16; l];
-    let mut geom_f16 = vec![0u16; l * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut geom_f16 = vec![0u16; l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS];
     let mut any = false;
     for (c_idx, &q_opt) in map.iter().enumerate() {
         let Some(q_idx) = q_opt else {
@@ -1250,8 +1256,8 @@ fn project_cofactor_pocket_onto_anchor(
         if bits == 0 {
             continue;
         }
-        let src_g = c_idx * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS;
-        let dst_g = q_idx * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS;
+        let src_g = c_idx * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
+        let dst_g = q_idx * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
         if class_mask[q_idx] == 0 {
             class_mask[q_idx] = bits;
             geom_f16[dst_g] = src.geom_f16[src_g];
@@ -1478,7 +1484,7 @@ fn resolved_vep_backbone_from_p3d_chain(
     let is_experimental = chain.source.is_experimental();
 
     let (oligomer_interface_mask, oligomer_partner_context, cofactor_pocket) = if is_experimental {
-        let max_total_residues = n_res.saturating_add(PVVEP02_MAX_PARTNER_RESIDUES);
+        let max_total_residues = n_res.saturating_add(PVVEP04_MAX_PARTNER_RESIDUES);
         let (iface, partner) =
             match resolve_pv3dasm2_oligomer_context(p3d, cid, &atoms0, max_total_residues) {
                 Some(ctx) => (ctx.interface_mask, ctx.partner_context),
@@ -2066,7 +2072,7 @@ pub fn build_resolved_vep_fragment_with_indel_3d(
         .filter(|p| {
             p.has_any_cofactor
                 && p.class_mask_u16.len() == n_frag
-                && p.geom_f16.len() == n_frag * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS
+                && p.geom_f16.len() == n_frag * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS
         })
         .cloned();
     let partner_crop = bb
@@ -2129,7 +2135,7 @@ fn project_fragment_cofactor_window(
     }
     let win_len = win_map.len();
     let mut dst_mask = vec![0u16; win_len];
-    let mut dst_geom = vec![0u16; win_len * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut dst_geom = vec![0u16; win_len * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS];
     let mut any = false;
     for (local_i, &mapped_opt) in win_map.iter().enumerate() {
         let Some(frag_idx_u32) = mapped_opt else {
@@ -2142,8 +2148,8 @@ fn project_fragment_cofactor_window(
         let bits = src.class_mask_u16.get(frag_idx).copied().unwrap_or(0);
         if bits != 0 {
             dst_mask[local_i] = bits;
-            let sg = frag_idx * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS;
-            let dg = local_i * PVVEP02_NUM_COFACTOR_GEOM_CHANNELS;
+            let sg = frag_idx * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
+            let dg = local_i * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
             dst_geom[dg] = src.geom_f16[sg];
             dst_geom[dg + 1] = src.geom_f16[sg + 1];
             any = true;
@@ -2206,7 +2212,7 @@ impl ResolvedGiantVep3d {
         let mut hse_up_down = vec![0.0_f32; win_len * 2];
         let mut plddt =
             (frag.modality == PvvepStructureModality::AlphaFold).then(|| vec![0.0_f32; win_len]);
-        let mut closure_3d_f16 = vec![0u16; win_len * PVVEP02_NUM_CLOSURE_3D_CHANNELS];
+        let mut closure_3d_f16 = vec![0u16; win_len * PVVEP04_NUM_CLOSURE_3D_CHANNELS];
         let mut indel_ss_class_u8 = vec![0u8; win_len];
         let mut win_wt_to_atom = frag.indel_3d_sites.is_some().then(|| vec![None; win_len]);
 
@@ -2229,11 +2235,11 @@ impl ResolvedGiantVep3d {
             if let (Some(dst_p), Some(src_p)) = (plddt.as_mut(), frag.plddt.as_deref()) {
                 dst_p[local_i] = src_p[frag_idx];
             }
-            let src_cl = frag_idx * PVVEP02_NUM_CLOSURE_3D_CHANNELS;
-            let dst_cl = local_i * PVVEP02_NUM_CLOSURE_3D_CHANNELS;
-            if src_cl + PVVEP02_NUM_CLOSURE_3D_CHANNELS <= frag.closure_3d_f16.len() {
-                closure_3d_f16[dst_cl..dst_cl + PVVEP02_NUM_CLOSURE_3D_CHANNELS].copy_from_slice(
-                    &frag.closure_3d_f16[src_cl..src_cl + PVVEP02_NUM_CLOSURE_3D_CHANNELS],
+            let src_cl = frag_idx * PVVEP04_NUM_CLOSURE_3D_CHANNELS;
+            let dst_cl = local_i * PVVEP04_NUM_CLOSURE_3D_CHANNELS;
+            if src_cl + PVVEP04_NUM_CLOSURE_3D_CHANNELS <= frag.closure_3d_f16.len() {
+                closure_3d_f16[dst_cl..dst_cl + PVVEP04_NUM_CLOSURE_3D_CHANNELS].copy_from_slice(
+                    &frag.closure_3d_f16[src_cl..src_cl + PVVEP04_NUM_CLOSURE_3D_CHANNELS],
                 );
             }
             if let Some(&ss) = frag.indel_ss_class_u8.get(frag_idx) {
@@ -2255,7 +2261,7 @@ impl ResolvedGiantVep3d {
             frag.partner_crop.filter_within_ca_cutoff(
                 &coord_n_ca_c_o,
                 &coord_mask,
-                PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+                PVVEP04_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
             )
         };
         let partner_coord_mask_u8 = vec![1u8; win_partners.len()];
@@ -3643,6 +3649,1337 @@ pub fn extract_vault_phylo_msa_for_vep(
     .map(|(msa, _)| msa)
 }
 
+// ---------------------------------------------------------------------------
+// PVVEP04 / PVVSHD04 Shared Canonical EvoV4 Feature Extraction (`INV-V40-POOLING-ORDER-3`,
+// `INV-V40-LIVE-TRAIN-PARITY-9`) — Strictly Partitioned From Untouched PVVEP01!
+// ---------------------------------------------------------------------------
+
+/// Flanking window radius (`±10` columns) used for overhang-safe TKF91 indel persistence.
+const TKF91_FLANK_WINDOW: usize = 10;
+
+/// Inverse-distance Boltzmann temperature ($\beta = 8.0$) for TKF91 phylogenetic indel persistence.
+const TKF91_BOLTZ_BETA: f64 = 8.0;
+
+/// Borrowed raw aligned pool input for canonical single-tier `EvoTowerV4` summarization
+/// shared identically between `pvault-vep-train::phylo_msa` (`PVVSHD04`) and live
+/// `pvault-query::dms_scoring::vep_features` (`INV-V40-LIVE-TRAIN-PARITY-9`).
+#[derive(Copy, Clone)]
+pub struct EvoV4RawPoolInput<'a> {
+    pub anchor: &'a [Residue],
+    /// Row-major `n_raw_rows × anchor.len()` canonical bytes (`0..20` AA, `20` gap); Row 0 = anchor.
+    pub raw_msa: &'a [u8],
+    /// Row-major `n_raw_rows × anchor.len()` binary insertion-open flags; Row 0 = anchor zeros.
+    pub raw_ins: &'a [u8],
+    /// Length `n_raw_rows` alignment-time query identities (`identities[0] = 1.0`, `1..` = homologs).
+    pub raw_identities: &'a [f32],
+    pub n_raw_rows: usize,
+    /// When `true`, emit top-8 reciprocal canonical `J_Gauss` blocks (`Full` tier & live inference).
+    pub emit_gauss_dca_j_pairs: bool,
+    /// Optional inference-only Bayesian WT survival weight (`0.0` strictly during shard extraction).
+    pub boltz_wt_gamma0: f32,
+}
+
+/// Typed bitflag summary of active `EvoTowerV4` auxiliary feature tracks in a single MSA tier.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EvoV4TrackPresence(pub u8);
+
+impl EvoV4TrackPresence {
+    pub const HAS_BOLTZ_LOO: u8 = 1 << 0;
+    pub const HAS_GEMME_WTFREE: u8 = 1 << 1;
+    pub const HAS_TKF91_INDEL: u8 = 1 << 2;
+    pub const HAS_GAUSS_DCA: u8 = 1 << 3;
+
+    #[inline]
+    #[must_use]
+    pub const fn has_boltz_loo(self) -> bool {
+        (self.0 & Self::HAS_BOLTZ_LOO) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_gemme_wtfree(self) -> bool {
+        (self.0 & Self::HAS_GEMME_WTFREE) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_tkf91_indel(self) -> bool {
+        (self.0 & Self::HAS_TKF91_INDEL) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_gauss_dca(self) -> bool {
+        (self.0 & Self::HAS_GAUSS_DCA) != 0
+    }
+}
+
+/// Canonical single-tier `EvoTowerV4` feature summary produced by
+/// [`summarize_evo_v4_tier_from_raw_pool`] and reused verbatim by `PVVSHD04` extraction and live
+/// [`EvoV4FeatureBundle`] inference.
+#[derive(Clone, Debug)]
+pub struct EvoV4TierSummary {
+    pub seq_len: usize,
+    pub n_eff: f32,
+    pub n_raw_rows: usize,
+    pub n_compressed_rows: usize,
+    /// 0-based indices into the raw homolog slice (`0..n_raw_homologs`) retained after `HHfilter -diff`.
+    pub selected_raw_hom_indices: Vec<usize>,
+    /// Homolog-only Ekeberg-80% weights for the compressed homologs (`len == n_compressed_rows - 1`).
+    pub comp_hom_weights: Vec<f32>,
+    /// Populated 5-shell `log1p(shell_neff)` in IEEE-754 `f16` bits (`0` if shell absent).
+    pub shell_log1p_neff_f16: [u16; NUM_PHYLO_SHELLS_V4],
+    /// Populated 5-shell AA simplexes (`[L * 20]` `u8`, sum `0` or `255` per column).
+    pub shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS_V4],
+    /// `[L * 4]` `f16` bits: `[t_hom, hom_div_rate, gap_frac, ins_rate]`.
+    pub tier_scalars_f16: Vec<u16>,
+    /// `[L]` homolog-only column coverage validity mask.
+    pub has_msa_col: Vec<bool>,
+    /// `[L * 20]` `u8` strictly non-anchor closest-homolog identity.
+    pub evo_clade_jump_u8: Vec<u8>,
+    /// `[L * 20]` `u8` strictly non-anchor Ekeberg-weighted evolutionary depth support.
+    pub evo_clade_depth_u8: Vec<u8>,
+    /// `[L * 20]` `f16` bits strictly WT-free LOO minimum-distance GEMME (`#33`).
+    pub evo_gemme_epi_f16: Vec<u16>,
+    /// `[L * 20]` `f16` bits strictly WT-free homolog-only GEMME independent (`#34`).
+    pub evo_gemme_ind_f16: Vec<u16>,
+    /// `[L * 20]` `f16` bits Multi-$\beta$ Boltzmann-LOO at $\beta = 4.0$ (`#35`).
+    pub evo_boltz_loo_b4_f16: Vec<u16>,
+    /// `[L * 20]` `f16` bits Multi-$\beta$ Boltzmann-LOO at $\beta = 16.0$ (`#36`).
+    pub evo_boltz_loo_b16_f16: Vec<u16>,
+    /// `[L * 4]` `f16` bits TKF91 indel persistence `[del_persist, ins_persist, span_gap_open, span_ins_open]` (`#37`).
+    pub evo_tkf91_indel_f16: Vec<u16>,
+    /// Homolog-only bitmask APC-MI CSR (`L + 1` local row offsets).
+    pub apc_row_offsets: Vec<u32>,
+    pub apc_edge_dst: Vec<u16>,
+    pub apc_edge_val_f16: Vec<u16>,
+    /// Homolog-only `GaussDCA(λ=0.8)` top-20 long-range (`|i-j| >= 6`) CSR (`L + 1` local row offsets).
+    pub gauss_dca_row_offsets: Vec<u32>,
+    pub gauss_dca_edge_dst: Vec<u16>,
+    pub gauss_dca_edge_frob_f16: Vec<u16>,
+    /// Canonical undirected (`src < dst`) top-8 reciprocal `J_Gauss` blocks (`408 B` each).
+    pub gauss_dca_j_pairs: Vec<GaussDcaPairRecord>,
+    /// Bitmask of active `EvoTowerV4` feature tracks (`Boltzmann-LOO`, `GEMME`, `TKF91`, `GaussDCA`).
+    pub presence: EvoV4TrackPresence,
+}
+
+/// Owned Full-tier `PVVEP04` `EvoTowerV4` feature bundle for live standalone and vault inference
+/// (`INV-V40-LIVE-TRAIN-PARITY-9`, strictly separate from untouched `PVVEP01` [`OwnedPvvepPhyloMsa`]).
+#[derive(Clone, Debug)]
+pub struct EvoV4FeatureBundle {
+    pub seq_len: usize,
+    pub n_eff_full: f32,
+    pub msa_depth_raw: u32,
+    pub msa_depth_compressed: u32,
+    pub shell_log1p_neff: [f32; NUM_PHYLO_SHELLS_V4],
+    pub shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS_V4],
+    pub tier_scalars: Vec<f32>,
+    pub has_msa_col: Vec<bool>,
+    pub evo_clade_jump_u8: Vec<u8>,
+    pub evo_clade_depth_u8: Vec<u8>,
+    pub boltz_loo_b4_f16: Vec<u16>,
+    pub boltz_loo_b16_f16: Vec<u16>,
+    pub e_ind_wtfree_f16: Vec<u16>,
+    pub tkf91_indel_f16: Vec<u16>,
+    pub has_boltz_loo: bool,
+    pub has_tkf91_indel: bool,
+    pub apc_row_offsets: Vec<u32>,
+    pub apc_edge_dst: Vec<u16>,
+    pub apc_edge_val: Vec<f32>,
+    pub gauss_dca_row_offsets: Vec<u32>,
+    pub gauss_dca_edge_dst: Vec<u16>,
+    pub gauss_dca_edge_frob_f16: Vec<u16>,
+    pub gauss_dca_j_pairs: Vec<GaussDcaPairRecord>,
+    pub has_gauss_dca: bool,
+}
+
+impl EvoV4FeatureBundle {
+    /// Borrows this owned `EvoTowerV4` feature bundle as a zero-copy [`Pvvep04EvoMsaInput`]
+    /// (`INV-V40-LIVE-TRAIN-PARITY-9`).
+    #[must_use]
+    pub fn as_v4_input(&self) -> Pvvep04EvoMsaInput<'_> {
+        let expected_aa = self.seq_len * NUM_AA_CHANNELS;
+        let apc_mi = (self.apc_row_offsets.len() == self.seq_len + 1
+            && self.apc_edge_dst.len() == self.apc_edge_val.len()
+            && !self.apc_edge_dst.is_empty())
+        .then_some(PvvepApcMiCsr {
+            row_offsets: &self.apc_row_offsets,
+            base_offset: 0,
+            edge_dst: &self.apc_edge_dst,
+            edge_val: &self.apc_edge_val,
+            is_window_local: true,
+        });
+        let gauss_dca = (self.has_gauss_dca
+            && self.gauss_dca_row_offsets.len() == self.seq_len + 1
+            && self.gauss_dca_edge_dst.len() == self.gauss_dca_edge_frob_f16.len()
+            && !self.gauss_dca_edge_dst.is_empty())
+        .then_some(Pvvep04GaussDcaCsr {
+            row_offsets: &self.gauss_dca_row_offsets,
+            base_offset: 0,
+            edge_dst: &self.gauss_dca_edge_dst,
+            edge_frob_f16: &self.gauss_dca_edge_frob_f16,
+            is_window_local: true,
+        });
+        let gauss_dca_j_pairs = (self.has_gauss_dca && !self.gauss_dca_j_pairs.is_empty())
+            .then_some(self.gauss_dca_j_pairs.as_slice());
+        Pvvep04EvoMsaInput {
+            shell_profiles_u8: [
+                self.shell_profiles_u8[0].as_deref(),
+                self.shell_profiles_u8[1].as_deref(),
+                self.shell_profiles_u8[2].as_deref(),
+                self.shell_profiles_u8[3].as_deref(),
+                self.shell_profiles_u8[4].as_deref(),
+            ],
+            shell_log1p_neff: self.shell_log1p_neff,
+            tier_neff: self.n_eff_full,
+            tier_scalars: (self.tier_scalars.len() == self.seq_len * NUM_TIER_SCALAR_CHANNELS)
+                .then_some(self.tier_scalars.as_slice()),
+            has_msa_col: &self.has_msa_col,
+            tkf91_indel_f16: (self.has_tkf91_indel
+                && self.tkf91_indel_f16.len() == self.seq_len * NUM_TKF91_INDEL_CHANNELS)
+                .then_some(self.tkf91_indel_f16.as_slice()),
+            evo_clade_jump_u8: (self.evo_clade_jump_u8.len() == expected_aa)
+                .then_some(self.evo_clade_jump_u8.as_slice()),
+            evo_clade_depth_u8: (self.evo_clade_depth_u8.len() == expected_aa)
+                .then_some(self.evo_clade_depth_u8.as_slice()),
+            boltz_loo_b4_f16: (self.has_boltz_loo && self.boltz_loo_b4_f16.len() == expected_aa)
+                .then_some(self.boltz_loo_b4_f16.as_slice()),
+            boltz_loo_b16_f16: (self.has_boltz_loo && self.boltz_loo_b16_f16.len() == expected_aa)
+                .then_some(self.boltz_loo_b16_f16.as_slice()),
+            e_ind_wtfree_f16: (self.e_ind_wtfree_f16.len() == expected_aa
+                && (self.has_boltz_loo
+                    || self.e_ind_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0)))
+            .then_some(self.e_ind_wtfree_f16.as_slice()),
+            apc_mi,
+            gauss_dca,
+            gauss_dca_j_pairs,
+            has_gauss_dca: self.has_gauss_dca,
+        }
+    }
+}
+
+impl From<EvoV4TierSummary> for EvoV4FeatureBundle {
+    fn from(s: EvoV4TierSummary) -> Self {
+        let mut shell_log1p_neff = [0.0f32; NUM_PHYLO_SHELLS_V4];
+        for (dst, &bits) in shell_log1p_neff
+            .iter_mut()
+            .zip(s.shell_log1p_neff_f16.iter())
+        {
+            *dst = f16_bits_to_f32(bits);
+        }
+        let tier_scalars: Vec<f32> = s
+            .tier_scalars_f16
+            .into_iter()
+            .map(f16_bits_to_f32)
+            .collect();
+        let apc_edge_val: Vec<f32> = s
+            .apc_edge_val_f16
+            .into_iter()
+            .map(f16_bits_to_f32)
+            .collect();
+        Self {
+            seq_len: s.seq_len,
+            n_eff_full: f16_bits_to_f32(f32_to_f16_bits(s.n_eff)),
+            msa_depth_raw: u32::try_from(s.n_raw_rows).unwrap_or(u32::MAX),
+            msa_depth_compressed: u32::try_from(s.n_compressed_rows).unwrap_or(u32::MAX),
+            shell_log1p_neff,
+            shell_profiles_u8: s.shell_profiles_u8,
+            tier_scalars,
+            has_msa_col: s.has_msa_col,
+            evo_clade_jump_u8: s.evo_clade_jump_u8,
+            evo_clade_depth_u8: s.evo_clade_depth_u8,
+            boltz_loo_b4_f16: s.evo_boltz_loo_b4_f16,
+            boltz_loo_b16_f16: s.evo_boltz_loo_b16_f16,
+            e_ind_wtfree_f16: s.evo_gemme_ind_f16,
+            tkf91_indel_f16: s.evo_tkf91_indel_f16,
+            has_boltz_loo: s.presence.has_boltz_loo(),
+            has_tkf91_indel: s.presence.has_tkf91_indel(),
+            apc_row_offsets: s.apc_row_offsets,
+            apc_edge_dst: s.apc_edge_dst,
+            apc_edge_val,
+            gauss_dca_row_offsets: s.gauss_dca_row_offsets,
+            gauss_dca_edge_dst: s.gauss_dca_edge_dst,
+            gauss_dca_edge_frob_f16: s.gauss_dca_edge_frob_f16,
+            gauss_dca_j_pairs: s.gauss_dca_j_pairs,
+            has_gauss_dca: s.presence.has_gauss_dca(),
+        }
+    }
+}
+
+/// Computes strictly homolog-only overhang-safe TKF91 phylogenetic indel persistence tracks
+/// `[del_persist, ins_persist, span_gap_open, span_ins_open]` (`[L * 4]` `f16` bits) in
+/// $O(N_{\text{hom}} \cdot L)$ (`INV-V40-POOLING-ORDER-3`, `INV-V40-SHARD-V4-2`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Clamped TKF91 persistence in [-4.0, 4.0] and spanning frequencies in [0.0, 1.0] fit cleanly in f32/f16"
+)]
+pub fn compute_tkf91_indel_persistence_f16(
+    hom_msa: &[u8],
+    hom_ins: &[u8],
+    hom_identities: &[f32],
+    t_hom: &[f32],
+    n_hom: usize,
+    l_cols: usize,
+) -> (Vec<u16>, bool) {
+    let mut out = vec![0u16; l_cols * NUM_TKF91_INDEL_CHANNELS];
+    if n_hom == 0
+        || l_cols == 0
+        || hom_msa.len() < n_hom * l_cols
+        || hom_ins.len() < n_hom * l_cols
+        || hom_identities.len() < n_hom
+        || t_hom.len() < l_cols
+    {
+        return (out, false);
+    }
+
+    let mut n_span = vec![0u32; l_cols];
+    let mut n_del = vec![0u32; l_cols];
+    let mut n_ins = vec![0u32; l_cols];
+    let mut z_del = vec![0.0f64; l_cols];
+    let mut z_nodel = vec![0.0f64; l_cols];
+    let mut z_ins = vec![0.0f64; l_cols];
+    let mut z_noins = vec![0.0f64; l_cols];
+    let mut has_left = vec![false; l_cols];
+
+    for r in 0..n_hom {
+        let id = hom_identities[r];
+        if !id.is_finite() {
+            continue;
+        }
+        let d_ham = f64::from((1.0 - id).clamp(0.0, 1.0));
+        let exp_d = (-TKF91_BOLTZ_BETA * d_ham).exp();
+        let row = &hom_msa[r * l_cols..(r + 1) * l_cols];
+        let ins_row = &hom_ins[r * l_cols..(r + 1) * l_cols];
+
+        // Forward pass: does row have a non-gap residue within left flank `[c - 10 .. c)`?
+        let mut last_ng: Option<usize> = None;
+        for (c, &b) in row.iter().enumerate() {
+            has_left[c] = c == 0 || last_ng.is_some_and(|pos| c - pos <= TKF91_FLANK_WINDOW);
+            if b < FLAT_MSA_GAP_BYTE {
+                last_ng = Some(c);
+            }
+        }
+
+        // Backward pass: combine with right flank `(c .. c + 10]` and accumulate TKF91 sums.
+        let mut next_ng: Option<usize> = None;
+        for c in (0..l_cols).rev() {
+            let right_ok =
+                c + 1 == l_cols || next_ng.is_some_and(|pos| pos - c <= TKF91_FLANK_WINDOW);
+            if row[c] < FLAT_MSA_GAP_BYTE {
+                next_ng = Some(c);
+            }
+            if has_left[c] && right_ok {
+                n_span[c] += 1;
+                if row[c] >= FLAT_MSA_GAP_BYTE {
+                    n_del[c] += 1;
+                    z_del[c] += exp_d;
+                } else {
+                    z_nodel[c] += exp_d;
+                }
+                if ins_row[c] != 0 {
+                    n_ins[c] += 1;
+                    z_ins[c] += exp_d;
+                } else {
+                    z_noins[c] += exp_d;
+                }
+            }
+        }
+    }
+
+    let eps = (-TKF91_BOLTZ_BETA).exp();
+    let mut has_any = false;
+    for c in 0..l_cols {
+        if n_span[c] == 0 {
+            continue;
+        }
+        has_any = true;
+        let t_loc = f64::from(t_hom[c].clamp(0.0, 1.0)).max(0.05);
+        let scale = t_loc / TKF91_BOLTZ_BETA;
+        let del_persist =
+            (scale * ((z_del[c] + eps) / (1.0 + z_nodel[c])).ln()).clamp(-4.0, 4.0) as f32;
+        let ins_persist =
+            (scale * ((z_ins[c] + eps) / (1.0 + z_noins[c])).ln()).clamp(-4.0, 4.0) as f32;
+        let inv_span = 1.0 / f64::from(n_span[c]);
+        let span_gap_open = (f64::from(n_del[c]) * inv_span).clamp(0.0, 1.0) as f32;
+        let span_ins_open = (f64::from(n_ins[c]) * inv_span).clamp(0.0, 1.0) as f32;
+        let base = c * NUM_TKF91_INDEL_CHANNELS;
+        out[base] = f32_to_f16_bits(del_persist);
+        out[base + 1] = f32_to_f16_bits(ins_persist);
+        out[base + 2] = f32_to_f16_bits(span_gap_open);
+        out[base + 3] = f32_to_f16_bits(span_ins_open);
+    }
+    (out, has_any)
+}
+
+/// Computes the unpruned `>90%` vertebrate shell (`shell 0`) strictly on raw homolog rows using
+/// $O(M_{90} \cdot L)$ Henikoff weights (preventing Ekeberg-80% collapse on close vertebrate clades).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "log1p(unique_count) for <= 2048 rows fits cleanly in f32/f16"
+)]
+fn summarize_v4_gt90_shell(
+    raw_hom_msa: &[u8],
+    raw_hom_ids: &[f32],
+    n_raw_hom: usize,
+    l_cols: usize,
+) -> Option<(u16, Vec<u8>)> {
+    let mut gt90_rows: Vec<usize> = Vec::new();
+    for (r, &id) in raw_hom_ids.iter().enumerate().take(n_raw_hom) {
+        if id.is_finite() && id > 0.90 {
+            gt90_rows.push(r);
+        }
+    }
+    if gt90_rows.is_empty() {
+        return None;
+    }
+
+    let m90 = gt90_rows.len();
+    let mut sub_msa = Vec::with_capacity(m90 * l_cols);
+    let mut row_hashes: Vec<(u64, usize)> = Vec::with_capacity(m90);
+    for (sub_i, &orig_r) in gt90_rows.iter().enumerate() {
+        let row = &raw_hom_msa[orig_r * l_cols..(orig_r + 1) * l_cols];
+        sub_msa.extend_from_slice(row);
+        row_hashes.push((pvault_core::hash::Fnv1a64::hash_bytes(row), sub_i));
+    }
+
+    // Count exact unique >90% homologs so shell Neff reflects genuine vertebrate depth without
+    // collapsing under Ekeberg-80%.
+    row_hashes.sort_unstable_by(|&(ha, ia), &(hb, ib)| {
+        ha.cmp(&hb).then_with(|| {
+            sub_msa[ia * l_cols..(ia + 1) * l_cols].cmp(&sub_msa[ib * l_cols..(ib + 1) * l_cols])
+        })
+    });
+    let mut unique_cnt = 0usize;
+    let mut prev: Option<(u64, usize)> = None;
+    for (h, idx) in row_hashes {
+        let is_dup = prev.is_some_and(|(ph, pi)| {
+            ph == h
+                && sub_msa[pi * l_cols..(pi + 1) * l_cols]
+                    == sub_msa[idx * l_cols..(idx + 1) * l_cols]
+        });
+        if !is_dup {
+            unique_cnt += 1;
+            prev = Some((h, idx));
+        }
+    }
+
+    let weights = compute_henikoff_weights(&sub_msa, m90, l_cols);
+    let log_neff_f16 = f32_to_f16_bits((unique_cnt.max(1) as f64).ln_1p() as f32);
+    let mut profile = vec![0u8; l_cols * NUM_AA_CHANNELS];
+    for c in 0..l_cols {
+        let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
+        for (r, &w) in weights.iter().enumerate().take(m90) {
+            let b = sub_msa[r * l_cols + c];
+            if b < FLAT_MSA_GAP_BYTE && w.is_finite() && w > 0.0 {
+                aa_w[usize::from(b)] += w;
+            }
+        }
+        let q = quantize_simplex_20_u8(&aa_w);
+        profile[c * NUM_AA_CHANNELS..(c + 1) * NUM_AA_CHANNELS].copy_from_slice(&q);
+    }
+    Some((log_neff_f16, profile))
+}
+
+/// Computes `EvoTowerV4` shells `1..=4` (`70-90%`, `50-70%`, `30-50%`, `<30%`) strictly on
+/// compressed homolog rows with homolog-only Ekeberg-80% weights.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "log1p(shell_neff) for <= 512 rows fits cleanly in f32/f16"
+)]
+fn populate_v4_shells_1_to_4(
+    comp_hom_msa: &[u8],
+    comp_hom_ids: &[f32],
+    comp_hom_weights: &[f32],
+    n_comp_hom: usize,
+    l_cols: usize,
+    shell_log1p_neff_f16: &mut [u16; NUM_PHYLO_SHELLS_V4],
+    shell_profiles_u8: &mut [Option<Vec<u8>>; NUM_PHYLO_SHELLS_V4],
+) {
+    let mut bins: [Vec<usize>; 4] = Default::default();
+    for (r, &id) in comp_hom_ids.iter().enumerate().take(n_comp_hom) {
+        if !id.is_finite() || id > 0.90 {
+            continue;
+        }
+        let b_idx = if id > 0.70 {
+            0 // shell 1: (0.70, 0.90]
+        } else if id > 0.50 {
+            1 // shell 2: (0.50, 0.70]
+        } else if id >= 0.30 {
+            2 // shell 3: [0.30, 0.50]
+        } else {
+            3 // shell 4: < 0.30
+        };
+        bins[b_idx].push(r);
+    }
+
+    for (b_idx, rows) in bins.iter().enumerate() {
+        if rows.is_empty() {
+            continue;
+        }
+        let shell_idx = b_idx + 1;
+        let shell_neff: f64 = rows
+            .iter()
+            .map(|&r| f64::from(comp_hom_weights.get(r).copied().unwrap_or(0.0).max(0.0)))
+            .sum();
+        if !(shell_neff.is_finite() && shell_neff > 0.0) {
+            continue;
+        }
+        shell_log1p_neff_f16[shell_idx] = f32_to_f16_bits(shell_neff.ln_1p() as f32);
+        let mut prof = vec![0u8; l_cols * NUM_AA_CHANNELS];
+        for c in 0..l_cols {
+            let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
+            for &r in rows {
+                let b = comp_hom_msa[r * l_cols + c];
+                if b < FLAT_MSA_GAP_BYTE {
+                    let w = f64::from(comp_hom_weights[r]);
+                    if w.is_finite() && w > 0.0 {
+                        aa_w[usize::from(b)] += w;
+                    }
+                }
+            }
+            let q = quantize_simplex_20_u8(&aa_w);
+            prof[c * NUM_AA_CHANNELS..(c + 1) * NUM_AA_CHANNELS].copy_from_slice(&q);
+        }
+        shell_profiles_u8[shell_idx] = Some(prof);
+    }
+}
+
+/// Computes strictly homolog-only per-residue scalar tracks `[t_hom, hom_div_rate, gap_frac, ins_rate]`
+/// (`[L * 4]` `f16` bits) and column validity mask `has_msa_col`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Normalized conservation, entropy, gap, and insertion rates are strictly in [0.0, 1.0]"
+)]
+fn compute_v4_homolog_tier_scalars_f16(
+    comp_hom_msa: &[u8],
+    comp_hom_ins: &[u8],
+    comp_hom_weights: &[f32],
+    t_hom: &[f32],
+    n_comp_hom: usize,
+    l_cols: usize,
+) -> (Vec<u16>, Vec<bool>) {
+    let mut scalars = vec![0u16; l_cols * NUM_TIER_SCALAR_CHANNELS];
+    let mut has_col = vec![false; l_cols];
+    let inv_log2_20 = 1.0f64 / 20.0f64.log2();
+    let min_eligible = if n_comp_hom >= 2 { 2usize } else { 1usize };
+
+    for c in 0..l_cols {
+        let mut eligible = 0usize;
+        let mut total_w = 0.0f64;
+        let mut non_gap_w = 0.0f64;
+        let mut ins_w = 0.0f64;
+        let mut aa_w = [0.0f64; NUM_AA_CHANNELS];
+
+        for r in 0..n_comp_hom {
+            let w = f64::from(comp_hom_weights[r]);
+            if !(w.is_finite() && w > 0.0) {
+                continue;
+            }
+            eligible += 1;
+            total_w += w;
+            if comp_hom_ins[r * l_cols + c] != 0 {
+                ins_w += w;
+            }
+            let b = comp_hom_msa[r * l_cols + c];
+            if b < FLAT_MSA_GAP_BYTE {
+                aa_w[usize::from(b)] += w;
+                non_gap_w += w;
+            }
+        }
+
+        has_col[c] = eligible >= min_eligible && total_w > 0.0 && non_gap_w > 0.0;
+        let gap_frac = if total_w > 0.0 {
+            (1.0 - non_gap_w / total_w).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let ins_rate = if total_w > 0.0 {
+            (ins_w / total_w).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let div_rate = if non_gap_w > 0.0 {
+            let inv_ng = 1.0 / non_gap_w;
+            let mut h = 0.0f64;
+            for &wa in &aa_w {
+                if wa > 0.0 {
+                    let p = wa * inv_ng;
+                    h -= p * p.log2();
+                }
+            }
+            (h * inv_log2_20).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let t_c = t_hom.get(c).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let dst = c * NUM_TIER_SCALAR_CHANNELS;
+        scalars[dst] = f32_to_f16_bits(t_c);
+        scalars[dst + 1] = f32_to_f16_bits(div_rate);
+        scalars[dst + 2] = f32_to_f16_bits(gap_frac);
+        scalars[dst + 3] = f32_to_f16_bits(ins_rate);
+    }
+
+    (scalars, has_col)
+}
+
+/// Encodes `[L][20]` `f32` potentials into IEEE-754 `f16` bits (`[L * 20]`), returning `true`
+/// iff at least one non-zero finite value was written.
+fn encode_aa20_potentials_f16(src: &[[f32; NUM_AA_CHANNELS]], l_cols: usize) -> (Vec<u16>, bool) {
+    let mut out = vec![0u16; l_cols * NUM_AA_CHANNELS];
+    if src.len() != l_cols {
+        return (out, false);
+    }
+    let mut any_nz = false;
+    for (c, row) in src.iter().enumerate() {
+        let base = c * NUM_AA_CHANNELS;
+        for (a, &v) in row.iter().enumerate() {
+            let bits = f32_to_f16_bits(if v.is_finite() { v } else { 0.0 });
+            out[base + a] = bits;
+            if (bits & 0x7FFF) != 0 {
+                any_nz = true;
+            }
+        }
+    }
+    (out, any_nz)
+}
+
+struct EvoV4CompressedHomPool {
+    selected_raw_hom_indices: Vec<usize>,
+    comp_hom_msa: Vec<u8>,
+    comp_hom_ins: Vec<u8>,
+    comp_hom_ids: Vec<f32>,
+    comp_full_msa: Vec<u8>,
+    comp_full_ins: Vec<u8>,
+    comp_full_ids: Vec<f32>,
+    comp_full_weights: Vec<f32>,
+    comp_hom_weights: Vec<f32>,
+    n_eff: f32,
+}
+
+fn compress_and_weight_v4_pool(
+    input: &EvoV4RawPoolInput<'_>,
+    n_raw: usize,
+    l_cols: usize,
+) -> Option<EvoV4CompressedHomPool> {
+    let n_raw_hom = n_raw - 1;
+    let raw_hom_msa = &input.raw_msa[l_cols..n_raw * l_cols];
+    let raw_hom_ins = &input.raw_ins[l_cols..n_raw * l_cols];
+    let raw_hom_ids = &input.raw_identities[1..n_raw];
+
+    let selected_raw_hom_indices = if n_raw_hom <= V4_COMPRESSED_MAX_HOMOLOGS {
+        (0..n_raw_hom).collect()
+    } else {
+        let strategy = MsaPoolingStrategy::HhfilterTileBalanced {
+            max_id: pvault_core::types::Percentage::new(90)
+                .unwrap_or(pvault_core::types::Percentage::FULL),
+            target_depth: std::num::NonZeroU16::new(
+                u16::try_from(V4_COMPRESSED_MAX_HOMOLOGS).unwrap_or(511),
+            )
+            .unwrap_or(std::num::NonZeroU16::MIN),
+            tile_len: std::num::NonZeroU16::new(32).unwrap_or(std::num::NonZeroU16::MIN),
+        };
+        hhfilter_diff_tile_balanced_select(raw_hom_msa, n_raw_hom, l_cols, strategy)
+    };
+
+    let n_comp_hom = selected_raw_hom_indices.len();
+    if n_comp_hom == 0 {
+        return None;
+    }
+    let n_comp_rows = 1 + n_comp_hom;
+
+    let mut comp_hom_msa = Vec::with_capacity(n_comp_hom * l_cols);
+    let mut comp_hom_ins = Vec::with_capacity(n_comp_hom * l_cols);
+    let mut comp_hom_ids = Vec::with_capacity(n_comp_hom);
+    for &hr in &selected_raw_hom_indices {
+        comp_hom_msa.extend_from_slice(&raw_hom_msa[hr * l_cols..(hr + 1) * l_cols]);
+        comp_hom_ins.extend_from_slice(&raw_hom_ins[hr * l_cols..(hr + 1) * l_cols]);
+        comp_hom_ids.push(raw_hom_ids[hr]);
+    }
+
+    let ekeberg = compute_ekeberg_weights_and_neff(&comp_hom_msa, n_comp_hom, l_cols);
+    let n_eff = if ekeberg.neff.is_finite() && ekeberg.neff >= 1.0 {
+        ekeberg.neff
+    } else {
+        1.0
+    };
+
+    let mut comp_full_msa = Vec::with_capacity(n_comp_rows * l_cols);
+    comp_full_msa.extend_from_slice(&input.raw_msa[..l_cols]);
+    comp_full_msa.extend_from_slice(&comp_hom_msa);
+    let mut comp_full_ins = Vec::with_capacity(n_comp_rows * l_cols);
+    comp_full_ins.extend_from_slice(&input.raw_ins[..l_cols]);
+    comp_full_ins.extend_from_slice(&comp_hom_ins);
+    let mut comp_full_ids = Vec::with_capacity(n_comp_rows);
+    comp_full_ids.push(1.0f32);
+    comp_full_ids.extend_from_slice(&comp_hom_ids);
+    let mut comp_full_weights = Vec::with_capacity(n_comp_rows);
+    comp_full_weights.push(0.0f32);
+    comp_full_weights.extend_from_slice(&ekeberg.weights);
+
+    Some(EvoV4CompressedHomPool {
+        selected_raw_hom_indices,
+        comp_hom_msa,
+        comp_hom_ins,
+        comp_hom_ids,
+        comp_full_msa,
+        comp_full_ins,
+        comp_full_ids,
+        comp_full_weights,
+        comp_hom_weights: ekeberg.weights,
+        n_eff,
+    })
+}
+
+struct EvoV4BoltzAndDcaOutputs {
+    evo_boltz_loo_b4_f16: Vec<u16>,
+    evo_boltz_loo_b16_f16: Vec<u16>,
+    evo_gemme_epi_f16: Vec<u16>,
+    evo_gemme_ind_f16: Vec<u16>,
+    apc_row_offsets: Vec<u32>,
+    apc_edge_dst: Vec<u16>,
+    apc_edge_val_f16: Vec<u16>,
+    gauss_dca_row_offsets: Vec<u32>,
+    gauss_dca_edge_dst: Vec<u16>,
+    gauss_dca_edge_frob_f16: Vec<u16>,
+    gauss_dca_j_pairs: Vec<GaussDcaPairRecord>,
+    presence_bits: u8,
+}
+
+fn compute_v4_boltz_apc_and_gauss_dca(
+    input: &EvoV4RawPoolInput<'_>,
+    pool: &EvoV4CompressedHomPool,
+    l_cols: usize,
+    mi_scratch: &mut BitmaskMiScratch,
+) -> EvoV4BoltzAndDcaOutputs {
+    let n_comp_hom = pool.comp_hom_weights.len();
+    let n_comp_rows = 1 + n_comp_hom;
+    let boltz_opt = compute_boltzmann_loo_from_homologs(
+        input.anchor,
+        &pool.comp_hom_msa,
+        &pool.comp_hom_weights,
+        n_comp_hom,
+        BoltzmannLooParams {
+            distance_scope: GemmeDistanceScope::AlignedDomainColumns,
+            wt_gamma0: input.boltz_wt_gamma0,
+        },
+    );
+    let mut presence_bits = 0u8;
+    let (evo_boltz_loo_b4_f16, evo_boltz_loo_b16_f16, evo_gemme_epi_f16, evo_gemme_ind_f16) =
+        if let Some(b) = boltz_opt {
+            let (b4, nz4) = encode_aa20_potentials_f16(&b.phi_b4, l_cols);
+            let (b16, nz16) = encode_aa20_potentials_f16(&b.phi_b16, l_cols);
+            let (epi, nz_epi) = encode_aa20_potentials_f16(&b.e_epi_wtfree, l_cols);
+            let (ind, nz_ind) = encode_aa20_potentials_f16(&b.e_ind_wtfree, l_cols);
+            if nz4 || nz16 {
+                presence_bits |= EvoV4TrackPresence::HAS_BOLTZ_LOO;
+            }
+            if nz_epi || nz_ind {
+                presence_bits |= EvoV4TrackPresence::HAS_GEMME_WTFREE;
+            }
+            (b4, b16, epi, ind)
+        } else {
+            let z = vec![0u16; l_cols * NUM_AA_CHANNELS];
+            (z.clone(), z.clone(), z.clone(), z)
+        };
+
+    let mut apc_row_offsets = Vec::with_capacity(l_cols + 1);
+    let mut apc_edge_dst = Vec::new();
+    let mut apc_edge_val_f16 = Vec::new();
+    append_bitmask_apc_mi_csr(
+        &pool.comp_hom_msa,
+        n_comp_hom,
+        l_cols,
+        mi_scratch,
+        &mut apc_row_offsets,
+        &mut apc_edge_dst,
+        &mut apc_edge_val_f16,
+    );
+
+    let (gauss_dca_row_offsets, gauss_dca_edge_dst, gauss_dca_edge_frob_f16, gauss_dca_j_pairs) =
+        if pool.n_eff >= MIN_POTTS_EFFECTIVE_NEFF
+            && let Some(dca) = solve_homolog_gauss_dca_from_flat_msa(
+                &pool.comp_full_msa,
+                n_comp_rows,
+                l_cols,
+                pool.n_eff,
+                input.emit_gauss_dca_j_pairs,
+            )
+        {
+            if !dca.edge_dst.is_empty() {
+                presence_bits |= EvoV4TrackPresence::HAS_GAUSS_DCA;
+            }
+            (
+                dca.row_offsets,
+                dca.edge_dst,
+                dca.edge_frob_apc_f16,
+                dca.j_pairs,
+            )
+        } else {
+            (vec![0u32; l_cols + 1], Vec::new(), Vec::new(), Vec::new())
+        };
+
+    EvoV4BoltzAndDcaOutputs {
+        evo_boltz_loo_b4_f16,
+        evo_boltz_loo_b16_f16,
+        evo_gemme_epi_f16,
+        evo_gemme_ind_f16,
+        apc_row_offsets,
+        apc_edge_dst,
+        apc_edge_val_f16,
+        gauss_dca_row_offsets,
+        gauss_dca_edge_dst,
+        gauss_dca_edge_frob_f16,
+        gauss_dca_j_pairs,
+        presence_bits,
+    }
+}
+
+/// Canonical single-tier `EvoTowerV4` feature summarizer implementing `INV-V40-POOLING-ORDER-3`
+/// and `INV-V40-SHARD-V4-2`, called identically by `PVVSHD04` training extraction (`phylo_msa.rs`)
+/// and live `PVVEP04` inference (`vep_features.rs`).
+#[must_use]
+pub fn summarize_evo_v4_tier_from_raw_pool(
+    input: &EvoV4RawPoolInput<'_>,
+    mi_scratch: &mut BitmaskMiScratch,
+) -> Option<EvoV4TierSummary> {
+    let l_cols = input.anchor.len();
+    let n_raw = input.n_raw_rows.min(MAX_VEP_V4_POOL_ROWS);
+    if l_cols == 0
+        || n_raw <= 1
+        || input.raw_msa.len() < n_raw * l_cols
+        || input.raw_ins.len() < n_raw * l_cols
+        || input.raw_identities.len() < n_raw
+    {
+        return None;
+    }
+
+    let n_raw_hom = n_raw - 1;
+    let raw_hom_msa = &input.raw_msa[l_cols..n_raw * l_cols];
+    let raw_hom_ins = &input.raw_ins[l_cols..n_raw * l_cols];
+    let raw_hom_ids = &input.raw_identities[1..n_raw];
+
+    // Step 1 (on unpruned raw homolog pool): unpruned >90% vertebrate shell + TKF91 indel persistence.
+    let t_hom_raw = compute_homolog_conservation_trace(raw_hom_msa, n_raw_hom, l_cols);
+    let mut shell_log1p_neff_f16 = [0u16; NUM_PHYLO_SHELLS_V4];
+    let mut shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS_V4] =
+        [None, None, None, None, None];
+    if let Some((log_neff_90, prof_90)) =
+        summarize_v4_gt90_shell(raw_hom_msa, raw_hom_ids, n_raw_hom, l_cols)
+    {
+        shell_log1p_neff_f16[0] = log_neff_90;
+        shell_profiles_u8[0] = Some(prof_90);
+    }
+    let (evo_tkf91_indel_f16, has_tkf91_indel) = compute_tkf91_indel_persistence_f16(
+        raw_hom_msa,
+        raw_hom_ins,
+        raw_hom_ids,
+        &t_hom_raw,
+        n_raw_hom,
+        l_cols,
+    );
+
+    // Steps 2-3: INV-V40-POOLING-ORDER-3 compression (>512 -> 512) + homolog-only Ekeberg weights.
+    let pool = compress_and_weight_v4_pool(input, n_raw, l_cols)?;
+    let n_comp_hom = pool.comp_hom_weights.len();
+    let n_comp_rows = 1 + n_comp_hom;
+
+    // Step 4: Shells 1..4 (`70-90%`, `50-70%`, `30-50%`, `<30%`), scalars, and clade-jump/depth.
+    populate_v4_shells_1_to_4(
+        &pool.comp_hom_msa,
+        &pool.comp_hom_ids,
+        &pool.comp_hom_weights,
+        n_comp_hom,
+        l_cols,
+        &mut shell_log1p_neff_f16,
+        &mut shell_profiles_u8,
+    );
+    let t_hom_comp = compute_homolog_conservation_trace(&pool.comp_hom_msa, n_comp_hom, l_cols);
+    let (tier_scalars_f16, has_msa_col) = compute_v4_homolog_tier_scalars_f16(
+        &pool.comp_hom_msa,
+        &pool.comp_hom_ins,
+        &pool.comp_hom_weights,
+        &t_hom_comp,
+        n_comp_hom,
+        l_cols,
+    );
+    let mut evo_clade_jump_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
+    let mut evo_clade_depth_u8 = Vec::with_capacity(l_cols * NUM_AA_CHANNELS);
+    append_tier_clade_jump_and_depth(
+        &TierPhyloSummaryInput {
+            anchor: input.anchor,
+            msa: &pool.comp_full_msa,
+            ins: &pool.comp_full_ins,
+            identities: &pool.comp_full_ids,
+            weights: &pool.comp_full_weights,
+            n_rows: n_comp_rows,
+            effective_neff: pool.n_eff,
+        },
+        &mut evo_clade_jump_u8,
+        &mut evo_clade_depth_u8,
+    );
+
+    // Steps 5-7: Homolog-only Boltzmann-LOO (b4, b16), APC-MI CSR, and GaussDCA(lambda=0.8).
+    let dca_out = compute_v4_boltz_apc_and_gauss_dca(input, &pool, l_cols, mi_scratch);
+    let mut presence_bits = dca_out.presence_bits;
+    if has_tkf91_indel {
+        presence_bits |= EvoV4TrackPresence::HAS_TKF91_INDEL;
+    }
+
+    Some(EvoV4TierSummary {
+        seq_len: l_cols,
+        n_eff: pool.n_eff,
+        n_raw_rows: n_raw,
+        n_compressed_rows: n_comp_rows,
+        selected_raw_hom_indices: pool.selected_raw_hom_indices,
+        comp_hom_weights: pool.comp_hom_weights,
+        shell_log1p_neff_f16,
+        shell_profiles_u8,
+        tier_scalars_f16,
+        has_msa_col,
+        evo_clade_jump_u8,
+        evo_clade_depth_u8,
+        evo_gemme_epi_f16: dca_out.evo_gemme_epi_f16,
+        evo_gemme_ind_f16: dca_out.evo_gemme_ind_f16,
+        evo_boltz_loo_b4_f16: dca_out.evo_boltz_loo_b4_f16,
+        evo_boltz_loo_b16_f16: dca_out.evo_boltz_loo_b16_f16,
+        evo_tkf91_indel_f16,
+        apc_row_offsets: dca_out.apc_row_offsets,
+        apc_edge_dst: dca_out.apc_edge_dst,
+        apc_edge_val_f16: dca_out.apc_edge_val_f16,
+        gauss_dca_row_offsets: dca_out.gauss_dca_row_offsets,
+        gauss_dca_edge_dst: dca_out.gauss_dca_edge_dst,
+        gauss_dca_edge_frob_f16: dca_out.gauss_dca_edge_frob_f16,
+        gauss_dca_j_pairs: dca_out.gauss_dca_j_pairs,
+        presence: EvoV4TrackPresence(presence_bits),
+    })
+}
+
+/// Summarizes a raw aligned homolog pool (`n_rows × anchor.len()`, Row 0 = anchor) directly into
+/// a Full-tier [`EvoV4FeatureBundle`] (`INV-V40-POOLING-ORDER-3`, `INV-V40-LIVE-TRAIN-PARITY-9`).
+#[must_use]
+pub fn summarize_evo_v4_from_raw_pool(
+    anchor: &[Residue],
+    raw_msa: &[u8],
+    raw_ins: &[u8],
+    n_raw_rows: usize,
+    boltz_wt_gamma0: f32,
+    mi_scratch: &mut BitmaskMiScratch,
+) -> Option<EvoV4FeatureBundle> {
+    let l_cols = anchor.len();
+    let take_rows = n_raw_rows.min(MAX_VEP_V4_POOL_ROWS);
+    if l_cols == 0
+        || take_rows <= 1
+        || raw_msa.len() < take_rows * l_cols
+        || raw_ins.len() < take_rows * l_cols
+    {
+        return None;
+    }
+    let mut raw_identities = Vec::with_capacity(take_rows);
+    raw_identities.push(1.0f32);
+    for r in 1..take_rows {
+        let row = &raw_msa[r * l_cols..(r + 1) * l_cols];
+        raw_identities.push(compute_row_identity_to_anchor(&raw_msa[..l_cols], row));
+    }
+    let summary = summarize_evo_v4_tier_from_raw_pool(
+        &EvoV4RawPoolInput {
+            anchor,
+            raw_msa: &raw_msa[..take_rows * l_cols],
+            raw_ins: &raw_ins[..take_rows * l_cols],
+            raw_identities: &raw_identities,
+            n_raw_rows: take_rows,
+            emit_gauss_dca_j_pairs: true,
+            boltz_wt_gamma0,
+        },
+        mi_scratch,
+    )?;
+    Some(EvoV4FeatureBundle::from(summary))
+}
+
+fn rebase_csr_for_partial_span<T: Copy>(
+    rows: &[u32],
+    dst_in: &[u16],
+    val_in: &[T],
+    sub_len: usize,
+    span_start: usize,
+    span_end: usize,
+    full_len: usize,
+) -> (Vec<u32>, Vec<u16>, Vec<T>) {
+    let mut out_rows = vec![0u32; full_len + 1];
+    let mut out_dst = Vec::with_capacity(dst_in.len());
+    let mut out_val = Vec::with_capacity(val_in.len());
+    if rows.len() == sub_len + 1 {
+        for (r, off_slot) in out_rows.iter_mut().enumerate().take(full_len) {
+            *off_slot = u32::try_from(out_dst.len()).unwrap_or(u32::MAX);
+            if r >= span_start && r < span_end {
+                let lr = r - span_start;
+                let s0 = rows[lr] as usize;
+                let s1 = rows[lr + 1] as usize;
+                for idx in s0..s1.min(dst_in.len()) {
+                    let shifted = usize::from(dst_in[idx]) + span_start;
+                    if let Ok(dst_u16) = u16::try_from(shifted)
+                        && shifted < full_len
+                    {
+                        out_dst.push(dst_u16);
+                        out_val.push(val_in[idx]);
+                    }
+                }
+            }
+        }
+        out_rows[full_len] = u32::try_from(out_dst.len()).unwrap_or(u32::MAX);
+    }
+    (out_rows, out_dst, out_val)
+}
+
+fn embed_partial_span_evo_v4_bundle(
+    sub: EvoV4FeatureBundle,
+    span_start: usize,
+    full_len: usize,
+) -> EvoV4FeatureBundle {
+    let sub_len = sub.seq_len;
+    if span_start == 0 && sub_len == full_len {
+        return sub;
+    }
+    let span_end = (span_start + sub_len).min(full_len);
+    let copy_len = span_end.saturating_sub(span_start);
+
+    let mut shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS_V4] =
+        [None, None, None, None, None];
+    for (s, opt) in sub.shell_profiles_u8.into_iter().enumerate() {
+        if let Some(src) = opt {
+            let mut dst = vec![0u8; full_len * NUM_AA_CHANNELS];
+            dst[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
+                .copy_from_slice(&src[..copy_len * NUM_AA_CHANNELS]);
+            shell_profiles_u8[s] = Some(dst);
+        }
+    }
+
+    let embed_slice = |src: &[u16], width: usize| -> Vec<u16> {
+        let mut dst = vec![0u16; full_len * width];
+        if src.len() >= copy_len * width {
+            dst[span_start * width..span_end * width].copy_from_slice(&src[..copy_len * width]);
+        }
+        dst
+    };
+    let embed_u8 = |src: &[u8], width: usize| -> Vec<u8> {
+        let mut dst = vec![0u8; full_len * width];
+        if src.len() >= copy_len * width {
+            dst[span_start * width..span_end * width].copy_from_slice(&src[..copy_len * width]);
+        }
+        dst
+    };
+
+    let mut tier_scalars = vec![0.0_f32; full_len * NUM_TIER_SCALAR_CHANNELS];
+    tier_scalars[span_start * NUM_TIER_SCALAR_CHANNELS..span_end * NUM_TIER_SCALAR_CHANNELS]
+        .copy_from_slice(&sub.tier_scalars[..copy_len * NUM_TIER_SCALAR_CHANNELS]);
+    let mut has_msa_col = vec![false; full_len];
+    has_msa_col[span_start..span_end].copy_from_slice(&sub.has_msa_col[..copy_len]);
+
+    let (apc_row_offsets, apc_edge_dst, apc_edge_val) = rebase_csr_for_partial_span(
+        &sub.apc_row_offsets,
+        &sub.apc_edge_dst,
+        &sub.apc_edge_val,
+        sub_len,
+        span_start,
+        span_end,
+        full_len,
+    );
+    let (gauss_dca_row_offsets, gauss_dca_edge_dst, gauss_dca_edge_frob_f16) =
+        rebase_csr_for_partial_span(
+            &sub.gauss_dca_row_offsets,
+            &sub.gauss_dca_edge_dst,
+            &sub.gauss_dca_edge_frob_f16,
+            sub_len,
+            span_start,
+            span_end,
+            full_len,
+        );
+
+    let mut gauss_dca_j_pairs = Vec::with_capacity(sub.gauss_dca_j_pairs.len());
+    for mut rec in sub.gauss_dca_j_pairs {
+        let s = usize::from(rec.src) + span_start;
+        let d = usize::from(rec.dst) + span_start;
+        if let (Ok(su), Ok(du)) = (u16::try_from(s), u16::try_from(d))
+            && s < full_len
+            && d < full_len
+        {
+            rec.src = su;
+            rec.dst = du;
+            gauss_dca_j_pairs.push(rec);
+        }
+    }
+
+    EvoV4FeatureBundle {
+        seq_len: full_len,
+        n_eff_full: sub.n_eff_full,
+        msa_depth_raw: sub.msa_depth_raw,
+        msa_depth_compressed: sub.msa_depth_compressed,
+        shell_log1p_neff: sub.shell_log1p_neff,
+        shell_profiles_u8,
+        tier_scalars,
+        has_msa_col,
+        evo_clade_jump_u8: embed_u8(&sub.evo_clade_jump_u8, NUM_AA_CHANNELS),
+        evo_clade_depth_u8: embed_u8(&sub.evo_clade_depth_u8, NUM_AA_CHANNELS),
+        boltz_loo_b4_f16: embed_slice(&sub.boltz_loo_b4_f16, NUM_AA_CHANNELS),
+        boltz_loo_b16_f16: embed_slice(&sub.boltz_loo_b16_f16, NUM_AA_CHANNELS),
+        e_ind_wtfree_f16: embed_slice(&sub.e_ind_wtfree_f16, NUM_AA_CHANNELS),
+        tkf91_indel_f16: embed_slice(&sub.tkf91_indel_f16, NUM_TKF91_INDEL_CHANNELS),
+        has_boltz_loo: sub.has_boltz_loo,
+        has_tkf91_indel: sub.has_tkf91_indel,
+        apc_row_offsets,
+        apc_edge_dst,
+        apc_edge_val,
+        gauss_dca_row_offsets,
+        gauss_dca_edge_dst,
+        gauss_dca_edge_frob_f16,
+        gauss_dca_j_pairs,
+        has_gauss_dca: sub.has_gauss_dca,
+    }
+}
+
+/// Standalone `.a2m`/`.a3m` MSA file coordinates for [`extract_standalone_evo_v4_features`].
+#[derive(Copy, Clone, Debug)]
+pub struct StandaloneEvoV4MsaSpec<'a> {
+    pub msa_dir: &'a Path,
+    pub msa_filename: &'a str,
+    pub msa_start_1based: Option<usize>,
+    pub msa_end_1based: Option<usize>,
+}
+
+/// Extracts a Full-tier [`EvoV4FeatureBundle`] from a standalone `.a2m`/`.a3m` file (pulling up
+/// to `MAX_VEP_V4_POOL_ROWS = 2,048` raw rows and applying `INV-V40-POOLING-ORDER-3`).
+#[must_use]
+pub fn extract_standalone_evo_v4_features(
+    spec: StandaloneEvoV4MsaSpec<'_>,
+    wt: &[Residue],
+    window_override: Option<(usize, usize)>,
+    boltz_wt_gamma0: f32,
+    mi_scratch: &mut BitmaskMiScratch,
+) -> Option<EvoV4FeatureBundle> {
+    let msa_path = resolve_existing_file(spec.msa_dir, spec.msa_filename)?;
+    let raw_start0 = spec
+        .msa_start_1based
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .min(wt.len());
+    let raw_end0 = spec
+        .msa_end_1based
+        .unwrap_or(wt.len())
+        .min(wt.len())
+        .max(raw_start0);
+    if raw_end0 <= raw_start0 {
+        return None;
+    }
+
+    let (target_start0, target_end0) = window_override.unwrap_or((0, wt.len()));
+    let target_len = target_end0.saturating_sub(target_start0);
+    if target_len == 0 {
+        return None;
+    }
+    let overlap_s = target_start0.max(raw_start0);
+    let overlap_e = target_end0.min(raw_end0);
+    if overlap_e <= overlap_s {
+        return None;
+    }
+    let col_win = A2mColumnWindow {
+        start_col: overlap_s - raw_start0,
+        end_col: overlap_e - raw_start0,
+    };
+    let span_len = overlap_e - overlap_s;
+    let anchor_slice = &wt[overlap_s..overlap_e];
+    let summary = parse_a2m_file_with_summary(&msa_path, anchor_slice, col_win).ok()?;
+    let mat = summary.matrix;
+    let take_rows = mat.n_rows.min(MAX_VEP_V4_POOL_ROWS);
+    if take_rows <= 1 || mat.anchor_residues.len() != span_len {
+        return None;
+    }
+
+    let mut flat_ins = vec![0u8; take_rows * span_len];
+    for r in 0..take_rows {
+        let off0 = mat.row_ins_offsets.get(r).copied().unwrap_or(0) as usize;
+        let off1 = mat.row_ins_offsets.get(r + 1).copied().unwrap_or(0) as usize;
+        let row_base = r * span_len;
+        for &(col, len) in &mat.row_ins_events[off0..off1.min(mat.row_ins_events.len())] {
+            let c = usize::from(col);
+            if len > 0 && c < span_len {
+                flat_ins[row_base + c] = 1;
+            }
+        }
+    }
+
+    let sub = summarize_evo_v4_from_raw_pool(
+        anchor_slice,
+        &mat.flat_msa[..take_rows * span_len],
+        &flat_ins,
+        take_rows,
+        boltz_wt_gamma0,
+        mi_scratch,
+    )?;
+    let embed_start = overlap_s - target_start0;
+    Some(embed_partial_span_evo_v4_bundle(
+        sub,
+        embed_start,
+        target_len,
+    ))
+}
+
+fn copy_staged_msa_view_up_to_cap(
+    view: &StagedSequenceMsaView<'_>,
+    max_rows: usize,
+) -> Option<(Vec<u8>, Vec<u8>, usize)> {
+    let l_cols = view.seq_len;
+    let total_rows = view.n_rows;
+    let expected_cells = total_rows.checked_mul(l_cols)?;
+    if l_cols == 0
+        || total_rows <= 1
+        || view.flat_msa.len() < expected_cells
+        || view.row_ins_offsets.len() <= total_rows
+    {
+        return None;
+    }
+
+    let take_rows = total_rows.min(max_rows);
+    let out_cells = take_rows * l_cols;
+    let mut flat_msa = Vec::with_capacity(out_cells);
+    let mut flat_ins = vec![0u8; out_cells];
+    let avail_homologs = total_rows - 1;
+    let take_homologs = take_rows - 1;
+    for out_r in 0..take_rows {
+        let src_r = if out_r == 0 {
+            0
+        } else if avail_homologs <= take_homologs {
+            out_r
+        } else {
+            1 + ((out_r - 1) * avail_homologs) / take_homologs
+        };
+        let src_off = src_r * l_cols;
+        flat_msa.extend_from_slice(&view.flat_msa[src_off..src_off + l_cols]);
+        let ins_start = view.row_ins_offsets[src_r] as usize;
+        let ins_end = (view.row_ins_offsets[src_r + 1] as usize).min(view.row_ins_events.len());
+        if ins_start < ins_end {
+            let dst_base = out_r * l_cols;
+            for &(col_u16, ins_len) in &view.row_ins_events[ins_start..ins_end] {
+                let col = usize::from(col_u16);
+                if ins_len > 0 && col < l_cols {
+                    flat_ins[dst_base + col] = 1;
+                }
+            }
+        }
+    }
+    Some((flat_msa, flat_ins, take_rows))
+}
+
+/// Extracts a Full-tier [`EvoV4FeatureBundle`] live from attached `.pvault`s (pulling up to
+/// `MAX_VEP_V4_POOL_ROWS = 2,048` raw aligned rows and applying `INV-V40-POOLING-ORDER-3`,
+/// `INV-V40-LIVE-TRAIN-PARITY-9`).
+#[must_use]
+pub fn extract_vault_evo_v4_features(
+    anchor: &[Residue],
+    vaults: &DmsVaultBundle,
+    boltz_wt_gamma0: f32,
+    mi_scratch: &mut BitmaskMiScratch,
+) -> Option<EvoV4FeatureBundle> {
+    let l_cols = anchor.len();
+    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
+        return None;
+    }
+
+    let sources = VaultEpistasisSources::from_bundle(vaults);
+    let is_excised_query = excised_domain_host_bounds(l_cols).is_some();
+    let selected = select_primary_vault_cluster(sources, anchor);
+    let env_arr: [&VaultReader<LocalMmapStorage>; 1];
+    let env_slice: &[&VaultReader<LocalMmapStorage>] = match sources.env {
+        Some(env) => {
+            env_arr = [env];
+            &env_arr
+        }
+        None => &[],
+    };
+    let curated_pfam_cid = is_excised_query
+        .then(|| {
+            sources
+                .pfam
+                .and_then(|pfam| search_curated_pfam_domain_cluster(pfam, anchor))
+        })
+        .flatten();
+    let excised_host_policy = if curated_pfam_cid.is_some() {
+        ExcisedHostSearchPolicy::NativeLengthBoundsOnly
+    } else {
+        ExcisedHostSearchPolicy::ExpandIfShallow
+    };
+
+    let primary_cid = selected.map(|s| s.cluster_id);
+    let base_params = vep_pool_params(primary_cid, excised_host_policy);
+    let fb_params = vep_pool_params(None, excised_host_policy);
+    let exp_params = vep_pool_params(primary_cid, ExcisedHostSearchPolicy::ExpandIfShallow);
+
+    let mut staged = stage_vault_sequence_pool(sources, env_slice, anchor, selected, &base_params)
+        .map(|(_, s)| s);
+
+    if staged.as_ref().is_none_or(|s| s.msa_view().n_rows <= 1)
+        && let Some((_, fallback)) = sources.fallback
+        && selected.is_some_and(|s| !core::ptr::eq(s.vault, fallback))
+        && let Some(fb_staged) =
+            stage_pooled_sequence_msa_with_env_vaults(fallback, env_slice, anchor, &fb_params)
+        && fb_staged.msa_view().n_rows > 1
+    {
+        staged = Some(fb_staged);
+    }
+
+    let mut seq_neff = staged
+        .as_ref()
+        .filter(|s| s.msa_view().n_rows > 1)
+        .map_or(0.0, StagedSequencePool::seq_neff);
+
+    let pfam_cid = (seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR)
+        .then(|| {
+            sources.pfam.and_then(|pfam| {
+                curated_pfam_cid.or_else(|| search_best_pfam_fallback_cluster(pfam, anchor))
+            })
+        })
+        .flatten();
+    let pfam_params = PooledEpistasisParams {
+        primary_cluster_id: pfam_cid,
+        max_clusters: 1,
+        max_seqs_per_cluster: MAX_VEP_V4_POOL_ROWS - 1,
+        potts_policy: PottsSolvePolicy::Skip,
+        pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+        ..PooledEpistasisParams::default()
+    };
+    if let (Some(pfam), Some(_)) = (sources.pfam, pfam_cid)
+        && let Some(pfam_staged) =
+            stage_pooled_sequence_msa_with_env_vaults(pfam, &[], anchor, &pfam_params)
+        && pfam_staged.msa_view().n_rows > 1
+        && pfam_staged.seq_neff() > seq_neff
+    {
+        seq_neff = pfam_staged.seq_neff();
+        staged = Some(pfam_staged);
+    }
+
+    if curated_pfam_cid.is_some()
+        && seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
+        && let Some((_, staged_exp)) =
+            stage_vault_sequence_pool(sources, env_slice, anchor, selected, &exp_params)
+        && staged_exp.msa_view().n_rows > 1
+        && staged_exp.seq_neff() > seq_neff
+    {
+        staged = Some(staged_exp);
+    }
+
+    let pool = staged?;
+    let msa_view = pool.msa_view();
+    let (flat_msa, flat_ins, take_rows) =
+        copy_staged_msa_view_up_to_cap(&msa_view, MAX_VEP_V4_POOL_ROWS)?;
+    summarize_evo_v4_from_raw_pool(
+        anchor,
+        &flat_msa,
+        &flat_ins,
+        take_rows,
+        boltz_wt_gamma0,
+        mi_scratch,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4705,14 +6042,23 @@ mod tests {
                 0.0_f32.to_bits()
             );
         }
-        assert!(sub.as_v2_clade_extra().prod_gemme_delta_e.is_some());
+        assert!(
+            sub.prod_gemme_delta_e
+                .iter()
+                .any(|&v| v.is_finite() && v != 0.0_f32)
+        );
 
         let sub_epi_ref = sub.gemme_epi_wtfree_f16.clone();
         let sub_ind_ref = sub.gemme_ind_wtfree_f16.clone();
         let sub_prod_ref = sub.prod_gemme_delta_e.clone();
         let embedded = embed_partial_span_phylo_msa(sub, span_start, full_len);
         assert_eq!(embedded.seq_len, full_len);
-        assert!(embedded.as_v2_clade_extra().prod_gemme_delta_e.is_some());
+        assert!(
+            embedded
+                .prod_gemme_delta_e
+                .iter()
+                .any(|&v| v.is_finite() && v != 0.0_f32)
+        );
         assert_embedded_track_eq_and_zero_outside(
             &embedded.gemme_epi_wtfree_f16,
             &sub_epi_ref,
@@ -4736,6 +6082,128 @@ mod tests {
             sub_len,
             full_len,
             0.0_f32,
+        );
+    }
+
+    fn build_synthetic_evo_v4_pool(
+        n_rows: usize,
+        l: usize,
+    ) -> (Vec<Residue>, Vec<u8>, Vec<u8>, Vec<f32>) {
+        let anchor: Vec<Residue> = (0..l)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).expect("aa")).expect("res"))
+            .collect();
+        let mut raw_msa = vec![0u8; n_rows * l];
+        let mut raw_ins = vec![0u8; n_rows * l];
+        let mut raw_ids = vec![1.0f32; n_rows];
+        for c in 0..l {
+            raw_msa[c] = anchor[c].as_u8();
+        }
+        for r in 1..n_rows {
+            let bucket = r % 5;
+            for c in 0..l {
+                let base = anchor[c].as_u8();
+                let h = pvault_core::hash::splitmix64(
+                    ((r as u64) << 16) ^ (c as u64) ^ 0x517C_C1B7_2722_0A95,
+                );
+                let alt = (base + u8::try_from((h % 19) + 1).expect("u8")) % 20;
+                raw_msa[r * l + c] = match bucket {
+                    0 if c == (r % 20) || c == ((r + 7) % 20) => (base + 1) % 20,
+                    1 if c % 5 == 0 => alt,
+                    2 if c % 3 == 0 || (c % 7 == 1) => alt,
+                    3 if c % 2 == 0 => alt,
+                    4 => alt,
+                    _ => base,
+                };
+            }
+            if r % 2 == 0 {
+                raw_msa[r * l + 15] = FLAT_MSA_GAP_BYTE;
+                raw_ins[r * l + 20] = 1;
+            }
+            let state = u8::try_from(r % 6).expect("aa");
+            raw_msa[r * l + 2] = state;
+            raw_msa[r * l + 28] = if r % 10 != 0 { state } else { (state + 1) % 6 };
+            raw_ids[r] =
+                compute_row_identity_to_anchor(&raw_msa[..l], &raw_msa[r * l..(r + 1) * l]);
+        }
+        (anchor, raw_msa, raw_ins, raw_ids)
+    }
+
+    #[test]
+    fn evo_v4_pooling_order_5shell_tkf91_boltz_and_wt_invariance() {
+        let l = 40usize;
+        let n_rows = 600usize;
+        let (anchor, raw_msa, raw_ins, raw_ids) = build_synthetic_evo_v4_pool(n_rows, l);
+
+        let mut mi = BitmaskMiScratch::default();
+        let base = summarize_evo_v4_tier_from_raw_pool(
+            &EvoV4RawPoolInput {
+                anchor: &anchor,
+                raw_msa: &raw_msa,
+                raw_ins: &raw_ins,
+                raw_identities: &raw_ids,
+                n_raw_rows: n_rows,
+                emit_gauss_dca_j_pairs: true,
+                boltz_wt_gamma0: 0.0,
+            },
+            &mut mi,
+        )
+        .expect("EvoV4 summary");
+
+        assert_eq!(base.n_raw_rows, 600);
+        assert_eq!(base.n_compressed_rows, V4_COMPRESSED_POOL_ROWS);
+        assert!(
+            base.shell_profiles_u8[0].is_some(),
+            "unpruned >90% shell must be populated"
+        );
+        assert!(base.presence.has_boltz_loo());
+        assert!(base.presence.has_tkf91_indel());
+        assert!(
+            base.presence.has_gauss_dca(),
+            "deep synthetic pool (Neff >= 64) must solve GaussDCA"
+        );
+        assert!(!base.gauss_dca_j_pairs.is_empty());
+
+        let site = 10usize;
+        let mut mut_anchor = anchor.clone();
+        mut_anchor[site] = Residue::from_u8((anchor[site].as_u8() + 5) % 20).expect("res");
+        let mut mut_msa = raw_msa.clone();
+        mut_msa[site] = mut_anchor[site].as_u8();
+        let mutated = summarize_evo_v4_tier_from_raw_pool(
+            &EvoV4RawPoolInput {
+                anchor: &mut_anchor,
+                raw_msa: &mut_msa,
+                raw_ins: &raw_ins,
+                raw_identities: &raw_ids,
+                n_raw_rows: n_rows,
+                emit_gauss_dca_j_pairs: true,
+                boltz_wt_gamma0: 0.0,
+            },
+            &mut mi,
+        )
+        .expect("mutated EvoV4 summary");
+
+        assert_eq!(base.shell_log1p_neff_f16, mutated.shell_log1p_neff_f16);
+        assert_eq!(base.shell_profiles_u8, mutated.shell_profiles_u8);
+        assert_eq!(base.tier_scalars_f16, mutated.tier_scalars_f16);
+        assert_eq!(base.evo_tkf91_indel_f16, mutated.evo_tkf91_indel_f16);
+        assert_eq!(base.evo_clade_jump_u8, mutated.evo_clade_jump_u8);
+        assert_eq!(base.evo_clade_depth_u8, mutated.evo_clade_depth_u8);
+        assert_eq!(base.apc_edge_dst, mutated.apc_edge_dst);
+        assert_eq!(base.gauss_dca_edge_dst, mutated.gauss_dca_edge_dst);
+        assert_eq!(base.gauss_dca_j_pairs, mutated.gauss_dca_j_pairs);
+        let s0 = site * NUM_AA_CHANNELS;
+        let s1 = s0 + NUM_AA_CHANNELS;
+        assert_eq!(
+            base.evo_boltz_loo_b4_f16[s0..s1],
+            mutated.evo_boltz_loo_b4_f16[s0..s1]
+        );
+        assert_eq!(
+            base.evo_boltz_loo_b16_f16[s0..s1],
+            mutated.evo_boltz_loo_b16_f16[s0..s1]
+        );
+        assert_eq!(
+            base.evo_gemme_ind_f16[s0..s1],
+            mutated.evo_gemme_ind_f16[s0..s1]
         );
     }
 }

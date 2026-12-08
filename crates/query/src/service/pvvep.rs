@@ -1,10 +1,10 @@
-//! Zero-Copy `Arc<Mmap>` `PVVEP01` / `PVVEP02` Multimodal Variant-Effect Predictor Weight Handle
-//! (`pvault_query::service::pvvep`, `INV-VEP-RUST-WIRE-1`).
+//! Zero-Copy `Arc<Mmap>` `PVVEP01` / `PVVEP04` Multimodal Variant-Effect Predictor Weight Handle
+//! (`pvault_query::service::pvvep`, `INV-VEP-RUST-WIRE-1`, `INV-V40-WIRE-CLEANBREAK-1`).
 //!
 //! Maps an immutable `.pvvep` binary weight snapshot read-only via `memmap2::Mmap`, runs
 //! fail-closed Castagnoli CRC-32C + SHA-256 + `aux_heads_exported == 0` + tensor finiteness
 //! validation once at startup via [`pvault_core::biophysics::pvvep::validate_pvvep_any_bytes`],
-//! seamlessly opening both `PVVEP01` and `PVVEP02` dual-tower snapshots and handing out `< 1 µs`
+//! seamlessly opening both `PVVEP01` and `PVVEP04` dual-tower snapshots and handing out `< 1 µs`
 //! zero-copy [`PvvepAnyWeightsView`] borrows across Rayon worker threads.
 
 use memmap2::Mmap;
@@ -16,7 +16,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Zero-copy read-only `Arc<Mmap>` handle to a validated `PVVEP01` or `PVVEP02` neural VEP model file.
+/// Zero-copy read-only `Arc<Mmap>` handle to a validated `PVVEP01` or `PVVEP04` neural VEP model file.
 #[derive(Clone, Debug)]
 pub struct MappedPvvepModel {
     mmap: Arc<Mmap>,
@@ -24,7 +24,7 @@ pub struct MappedPvvepModel {
 }
 
 impl MappedPvvepModel {
-    /// Maps an immutable `.pvvep` file read-only and performs full fail-closed `PVVEP01` / `PVVEP02`
+    /// Maps an immutable `.pvvep` file read-only and performs full fail-closed `PVVEP01` / `PVVEP04`
     /// validation once upfront (`INV-VEP-RUST-WIRE-1`).
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let file = File::open(path).map_err(|err| {
@@ -69,32 +69,32 @@ impl MappedPvvepModel {
         PvvepAnyWeightsView::from_validated_bytes(&self.mmap, self.proof)
     }
 
-    /// Returns `true` iff the mapped snapshot uses the `PVVEP02` independent dual-tower wire format.
+    /// Returns `true` iff the mapped snapshot uses the `PVVEP04` independent dual-tower wire format.
     #[inline]
     #[must_use]
-    pub const fn is_v2(&self) -> bool {
-        matches!(self.proof, PvvepAnyWeightsProof::V2(_))
+    pub const fn is_v4(&self) -> bool {
+        matches!(self.proof, PvvepAnyWeightsProof::V4(_))
     }
 
     /// Returns `true` iff this model supports 3D structure scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP02`).
+    /// tower-specific for `PVVEP04`).
     #[inline]
     #[must_use]
     pub const fn has_struct3d(&self) -> bool {
         match self.proof {
             PvvepAnyWeightsProof::V1(_) => true,
-            PvvepAnyWeightsProof::V2(p) => p.config().has_struct3d(),
+            PvvepAnyWeightsProof::V4(p) => p.config().has_struct3d(),
         }
     }
 
     /// Returns `true` iff this model supports evolutionary MSA scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP02`).
+    /// tower-specific for `PVVEP04`).
     #[inline]
     #[must_use]
     pub const fn has_evo(&self) -> bool {
         match self.proof {
             PvvepAnyWeightsProof::V1(_) => true,
-            PvvepAnyWeightsProof::V2(p) => p.config().has_evo(),
+            PvvepAnyWeightsProof::V4(p) => p.config().has_evo(),
         }
     }
 
@@ -105,13 +105,13 @@ impl MappedPvvepModel {
         self.proof
     }
 
-    /// Legacy `PVVEP01`-only view accessor; returns `Err(UnsupportedVersion)` on `PVVEP02` files.
+    /// Legacy `PVVEP01`-only view accessor; returns `Err(UnsupportedVersion)` on `PVVEP04` files.
     #[inline]
     pub fn as_view(&self) -> Result<PvvepWeightsView<'_>, PvvepError> {
         match self.proof {
             PvvepAnyWeightsProof::V1(p) => PvvepWeightsView::from_validated_bytes(&self.mmap, p),
-            PvvepAnyWeightsProof::V2(_) => Err(PvvepError::UnsupportedVersion {
-                found: 2,
+            PvvepAnyWeightsProof::V4(_) => Err(PvvepError::UnsupportedVersion {
+                found: 4,
                 expected: 1,
             }),
         }

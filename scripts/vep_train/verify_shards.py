@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Standalone zero-copy PVVSHD01/PVVSHD02/PVVSHD03 shard integrity, numerical, and zero-leakage CV verifier."""
+"""Standalone zero-copy PVVSHD01/PVVSHD02/PVVSHD03/PVVSHD04 shard integrity, numerical, and zero-leakage CV verifier."""
 
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ if __package__ in (None, ""):
         PVVSHD_V2_VERSION,
         PVVSHD_V3_MAGIC,
         PVVSHD_V3_VERSION,
+        PVVSHD_V4_MAGIC,
+        PVVSHD_V4_VERSION,
         PVVSHD_VERSION,
         ResidueAuxBits,
         UNMAPPED_CLUSTER_ID,
@@ -51,6 +53,8 @@ else:
         PVVSHD_V2_VERSION,
         PVVSHD_V3_MAGIC,
         PVVSHD_V3_VERSION,
+        PVVSHD_V4_MAGIC,
+        PVVSHD_V4_VERSION,
         PVVSHD_VERSION,
         ResidueAuxBits,
         UNMAPPED_CLUSTER_ID,
@@ -130,9 +134,14 @@ def _verify_v2_shard_sections(shard: PvvshdShard, shard_path: Path) -> None:
     assert cofactor_mask is not None and cofactor_geom is not None
     assert closure_3d is not None and indel_ss is not None
 
-    # Record reserved_v2 bytes must be strictly zeroed.
-    if shard.records.size > 0 and np.any(shard.records["reserved_v2"] != 0):
-        raise ValueError(f"{shard_path}: non-zero reserved_v2 bytes in PVVSHD02 records")
+    # Record reserved_v2 bytes must be strictly zeroed on v2/v3 records.
+    if (
+        shard.records.size > 0
+        and shard.records.dtype.names is not None
+        and "reserved_v2" in shard.records.dtype.names
+        and np.any(shard.records["reserved_v2"] != 0)
+    ):
+        raise ValueError(f"{shard_path}: non-zero reserved_v2 bytes in PVVSHD02/03 records")
 
     # Sections #22-#23: evo_clade_jump_u8 == 0 => evo_clade_depth_u8 == 0.
     if evo_jump.shape != evo_depth.shape:
@@ -244,6 +253,96 @@ def _verify_v3_shard_sections(shard: PvvshdShard, shard_path: Path) -> None:
         raise ValueError(
             f"{shard_path}: evo_gemme_ind_f16 shape {gemme_ind.shape} != evo_clade_jump_u8 {expected_shape}"
         )
+
+
+def _verify_v4_shard_sections(shard: PvvshdShard, shard_path: Path) -> None:
+    """Validates PVVSHD04 sections #35-#43 and reserved_v4 bytes."""
+    v4_arrays = (
+        ("evo_boltz_loo_b4_f16", shard.evo_boltz_loo_b4_f16),
+        ("evo_boltz_loo_b16_f16", shard.evo_boltz_loo_b16_f16),
+        ("evo_tkf91_indel_f16", shard.evo_tkf91_indel_f16),
+        ("gauss_dca_row_offsets_u32", shard.gauss_dca_row_offsets_u32),
+        ("gauss_dca_edge_dst_u16", shard.gauss_dca_edge_dst_u16),
+        ("gauss_dca_edge_frob_f16", shard.gauss_dca_edge_frob_f16),
+        ("gauss_dca_j_pairs", shard.gauss_dca_j_pairs),
+        ("gnm_dynamics_f16", shard.gnm_dynamics_f16),
+        ("phys_ddg_f16", shard.phys_ddg_f16),
+    )
+    for name, arr in v4_arrays:
+        if arr is None:
+            raise ValueError(f"{shard_path}: missing PVVSHD04 section {name}")
+        if arr.flags.owndata:
+            raise AssertionError(f"{shard_path}: expected zero-copy mmap (owndata == False) for {name}")
+        if name != "gauss_dca_j_pairs" and arr.size > 0 and np.issubdtype(arr.dtype, np.floating):
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"{shard_path}: non-finite values detected in {name}")
+
+    if shard.records.size > 0 and np.any(shard.records["reserved_v4"] != 0):
+        raise ValueError(f"{shard_path}: non-zero reserved_v4 bytes in PVVSHD04 records")
+
+    assert shard.evo_clade_jump_u8 is not None
+    expected_evo_shape = shard.evo_clade_jump_u8.shape
+    assert shard.evo_boltz_loo_b4_f16 is not None and shard.evo_boltz_loo_b16_f16 is not None
+    assert shard.evo_tkf91_indel_f16 is not None
+    if shard.evo_boltz_loo_b4_f16.shape != expected_evo_shape:
+        raise ValueError(
+            f"{shard_path}: evo_boltz_loo_b4_f16 shape {shard.evo_boltz_loo_b4_f16.shape} != {expected_evo_shape}"
+        )
+    if shard.evo_boltz_loo_b16_f16.shape != expected_evo_shape:
+        raise ValueError(
+            f"{shard_path}: evo_boltz_loo_b16_f16 shape {shard.evo_boltz_loo_b16_f16.shape} != {expected_evo_shape}"
+        )
+    if shard.evo_tkf91_indel_f16.shape[0] != expected_evo_shape[0]:
+        raise ValueError(
+            f"{shard_path}: evo_tkf91_indel_f16 rows {shard.evo_tkf91_indel_f16.shape[0]} != {expected_evo_shape[0]}"
+        )
+    assert shard.gauss_dca_edge_dst_u16 is not None and shard.gauss_dca_edge_frob_f16 is not None
+    if len(shard.gauss_dca_edge_dst_u16) != len(shard.gauss_dca_edge_frob_f16):
+        raise ValueError(
+            f"{shard_path}: gauss_dca_edge_dst_u16 len {len(shard.gauss_dca_edge_dst_u16)} != "
+            f"gauss_dca_edge_frob_f16 len {len(shard.gauss_dca_edge_frob_f16)}"
+        )
+    assert shard.gauss_dca_j_pairs is not None
+    if shard.gauss_dca_j_pairs.size > 0:
+        if not np.all(np.isfinite(shard.gauss_dca_j_pairs["scale_f16"])):
+            raise ValueError(f"{shard_path}: non-finite scale_f16 in gauss_dca_j_pairs")
+        if np.any(shard.gauss_dca_j_pairs["src"] >= shard.gauss_dca_j_pairs["dst"]):
+            raise ValueError(f"{shard_path}: gauss_dca_j_pairs must satisfy canonical src < dst")
+    n_3d = len(shard.coord_mask_u8)
+    assert shard.gnm_dynamics_f16 is not None and shard.phys_ddg_f16 is not None
+    if len(shard.gnm_dynamics_f16) != n_3d or len(shard.phys_ddg_f16) != n_3d:
+        raise ValueError(
+            f"{shard_path}: PVVSHD04 3D aux lengths ({len(shard.gnm_dynamics_f16)}, {len(shard.phys_ddg_f16)}) "
+            f"!= coord_mask_u8 ({n_3d})"
+        )
+
+
+def _verify_v4_record_offsets(shard: PvvshdShard, shard_path: Path, r_idx: int, rec: np.void) -> None:
+    """Validates per-record PVVSHD04 GaussDCA offsets and bounds."""
+    l_len = int(rec["seq_len"])
+    gdca_row_off = int(rec["gauss_dca_row_offset"])
+    gdca_j_off = int(rec["gauss_dca_j_offset"])
+    gdca_j_cnt = int(rec["gauss_dca_j_count"])
+    if gdca_row_off != NO_OFFSET:
+        assert shard.gauss_dca_row_offsets_u32 is not None
+        n_dt = int(rec["num_distinct_tiers"])
+        need = gdca_row_off + n_dt * (l_len + 1)
+        if need > len(shard.gauss_dca_row_offsets_u32):
+            raise ValueError(
+                f"{shard_path}: record {r_idx} gauss_dca_row_offset={gdca_row_off} out of range "
+                f"(need {need}, len {len(shard.gauss_dca_row_offsets_u32)})"
+            )
+    if gdca_j_cnt == 0:
+        if gdca_j_off != NO_OFFSET:
+            raise ValueError(
+                f"{shard_path}: record {r_idx} gauss_dca_j_count == 0 requires gauss_dca_j_offset == NO_OFFSET"
+            )
+    else:
+        assert shard.gauss_dca_j_pairs is not None
+        if gdca_j_off == NO_OFFSET or gdca_j_off + gdca_j_cnt > len(shard.gauss_dca_j_pairs):
+            raise ValueError(
+                f"{shard_path}: record {r_idx} gauss_dca_j_offset/count ({gdca_j_off}, {gdca_j_cnt}) out of bounds"
+            )
 
 
 def _verify_v2_record_offsets(shard: PvvshdShard, shard_path: Path, r_idx: int, rec: np.void) -> None:
@@ -381,12 +480,15 @@ def _verify_open_shard(
         if not np.all(np.abs(pv_sums - 1.0) <= 2e-2):
             raise ValueError(f"{shard_path}: pvtopo_posteriors_f16 probability sum out of tolerance")
 
-    is_v2_plus = shard.format_version in (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION)
-    is_v3 = shard.format_version == PVVSHD_V3_VERSION
+    is_v2_plus = shard.format_version in (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION, PVVSHD_V4_VERSION)
+    is_v3_plus = shard.format_version in (PVVSHD_V3_VERSION, PVVSHD_V4_VERSION)
+    is_v4 = shard.format_version == PVVSHD_V4_VERSION
     if is_v2_plus:
         _verify_v2_shard_sections(shard, shard_path)
-    if is_v3:
+    if is_v3_plus:
         _verify_v3_shard_sections(shard, shard_path)
+    if is_v4:
+        _verify_v4_shard_sections(shard, shard_path)
 
     for r_idx in range(len(shard)):
         rec = shard.records[r_idx]
@@ -412,6 +514,8 @@ def _verify_open_shard(
 
         if is_v2_plus:
             _verify_v2_record_offsets(shard, shard_path, r_idx, rec)
+        if is_v4:
+            _verify_v4_record_offsets(shard, shard_path, r_idx, rec)
 
         if r_idx < 64:
             sample = shard.sample(r_idx)
@@ -443,13 +547,29 @@ def _verify_open_shard(
                     sample.closure_3d_f16,
                     sample.indel_ss_class_u8,
                 ]
-                if is_v3:
+                if is_v3_plus:
                     v2_views.extend(
                         (
                             sample.gemme_epi_wtfree_f16(MsaDepthTier.FULL),
                             sample.gemme_ind_wtfree_f16(MsaDepthTier.FULL),
                         )
                     )
+                if is_v4:
+                    v2_views.extend(
+                        (
+                            sample.boltz_loo_b4_f16(MsaDepthTier.FULL),
+                            sample.boltz_loo_b16_f16(MsaDepthTier.FULL),
+                            sample.tkf91_indel_f16(MsaDepthTier.FULL),
+                            sample.gauss_dca_j_pairs,
+                            sample.gnm_dynamics_f16,
+                            sample.phys_ddg_f16,
+                        )
+                    )
+                    g_csr = sample.gauss_dca_csr(MsaDepthTier.FULL)
+                    if g_csr is not None:
+                        assert not g_csr.row_offsets.flags.owndata
+                        assert not g_csr.edge_dst.flags.owndata
+                        assert not g_csr.edge_val_f16.flags.owndata
                 for view in v2_views:
                     if view is not None and view.flags.owndata:
                         raise AssertionError(
@@ -460,7 +580,7 @@ def _verify_open_shard(
 
 
 def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
-    """Independently verifies every PVVSHD01, PVVSHD02, or PVVSHD03 shard sequentially one-by-one."""
+    """Independently verifies every PVVSHD01, PVVSHD02, PVVSHD03, or PVVSHD04 shard sequentially one-by-one."""
     root = Path(shard_dir)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     manifest_version = manifest.get("format_version")
@@ -469,6 +589,7 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
         PVVSHD_VERSION: PVVSHD_MAGIC.decode("ascii"),
         PVVSHD_V2_VERSION: PVVSHD_V2_MAGIC.decode("ascii"),
         PVVSHD_V3_VERSION: PVVSHD_V3_MAGIC.decode("ascii"),
+        PVVSHD_V4_VERSION: PVVSHD_V4_MAGIC.decode("ascii"),
     }
     magic_to_version = {v: k for k, v in version_to_magic.items()}
     expected_version: int | None = None
@@ -595,7 +716,9 @@ def verify_pvvshd_corpus(shard_dir: str | Path) -> ShardVerificationSummary:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify PVVSHD01/PVVSHD02/PVVSHD03 multimodal VEP training shards.")
+    parser = argparse.ArgumentParser(
+        description="Verify PVVSHD01/PVVSHD02/PVVSHD03/PVVSHD04 multimodal VEP training shards."
+    )
     parser.add_argument("shard_dir", type=Path, help="Directory containing manifest.json and shard_*.pvvshd")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     args = parser.parse_args(argv)
@@ -604,9 +727,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(asdict(summary), indent=2))
     else:
         fmt_label = (
-            "PVVSHD03"
-            if summary.format_version == PVVSHD_V3_VERSION
-            else ("PVVSHD02" if summary.format_version == PVVSHD_V2_VERSION else "PVVSHD01")
+            "PVVSHD04"
+            if summary.format_version == PVVSHD_V4_VERSION
+            else (
+                "PVVSHD03"
+                if summary.format_version == PVVSHD_V3_VERSION
+                else ("PVVSHD02" if summary.format_version == PVVSHD_V2_VERSION else "PVVSHD01")
+            )
         )
         print(
             f"[PASS] {fmt_label} verified: {summary.shards_verified} shards, "

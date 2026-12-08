@@ -28,6 +28,7 @@ from .constants import (
     NUM_AA_CHANNELS,
     NUM_INDEL_HMM_CHANNELS,
     NUM_PHYLO_SHELLS,
+    NUM_PHYLO_SHELLS_V4,
     PVVEP02_ALIGN,
     PVVEP02_DEFAULT_CLADE_SKIP_HIDDEN,
     PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE,
@@ -72,6 +73,41 @@ from .constants import (
     PVVEP02_STRUCT3D_NODE_IN_DIM,
     PVVEP02_VERSION,
     PVVEP02_WEIGHT_DTYPE_FP32_BLIS,
+    PVVEP04_ALIGN,
+    PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
+    PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
+    PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE,
+    PVVEP04_DEFAULT_CTMC_K,
+    PVVEP04_DEFAULT_FUSION_CONS_LAMBDA,
+    PVVEP04_DEFAULT_FUSION_WEIGHT,
+    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
+    PVVEP04_DEFAULT_HOPFIELD_RANK,
+    PVVEP04_DEFAULT_INDEL_REG_BETA,
+    PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
+    PVVEP04_DEFAULT_J_LOW_RANK,
+    PVVEP04_DEFAULT_JS_SHRINK_K,
+    PVVEP04_DEFAULT_NEFF_RAMP_K,
+    PVVEP04_DEFAULT_PSSM_SKIP_EPS,
+    PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE,
+    PVVEP04_DEFAULT_RMS_EPS,
+    PVVEP04_DEFAULT_RMS_MIN_SCALE,
+    PVVEP04_ENSEMBLE_MEAN_POTTS,
+    PVVEP04_EVO_NODE_IN_DIM,
+    PVVEP04_EVO_SKIP_GATE_IN_DIM,
+    PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP,
+    PVVEP04_FLAG_HAS_EVO,
+    PVVEP04_FLAG_HAS_STRUCT3D,
+    PVVEP04_HEADER_BYTES,
+    PVVEP04_HEADER_RESERVED_BYTES,
+    PVVEP04_KNOWN_FLAGS_MASK,
+    PVVEP04_MAGIC,
+    PVVEP04_MAX_MEMBERS,
+    PVVEP04_VERSION,
+    PVVEP04_WEIGHT_DTYPE_FP32_BLIS,
     PVVEP_ALIGN,
     PVVEP_DEFAULT_LN_EPS,
     PVVEP_ENSEMBLE_MEAN_POTTS,
@@ -86,7 +122,9 @@ from .constants import (
     VEP_RBF_D_MIN,
     compute_pvvep02_evo_edge_in_dim,
     compute_pvvep02_struct3d_edge_in_dim,
+    compute_pvvep04_evo_edge_in_dim,
     compute_vep_edge_in_dim,
+    compute_yang_gamma4_rates_numpy,
     crc32c,
 )
 from .features import (
@@ -4454,6 +4492,2129 @@ def export_pvvep02_binary(
     return meta
 
 
+# ===========================================================================
+# Clean-Break PVVEP04 (`v4`) Binary Format, Pure-NumPy Reference & S2 Indels
+# ===========================================================================
+
+# Exact 512-byte #[repr(C, align(64))] naturally aligned PVVEP04 header (0 implicit padding):
+#   [0..8)     magic: [u8; 8] = b"PVVEP04\x00"
+#   [8..12)    version: u32 = 4
+#   [12..16)   flags: u32 (bit0=HAS_STRUCT3D, bit1=HAS_EVO, bit2=EVO_USE_GAUSS_DCA_SKIP)
+#   [16..24)   payload_offset: u64 = 512
+#   [24..32)   payload_bytes: u64
+#   [32..40)   s3d_payload_offset: u64 (64B-aligned file-relative; 0 if num_members_3d == 0)
+#   [40..48)   s3d_member_stride_bytes: u64 (64B-aligned; 0 if num_members_3d == 0)
+#   [48..56)   evo_payload_offset: u64 (64B-aligned file-relative; 0 if num_members_evo == 0)
+#   [56..64)   evo_member_stride_bytes: u64 (64B-aligned; 0 if num_members_evo == 0)
+#   [64..68)   payload_crc32c: u32 (CRC-32C over [512..512+payload_bytes))
+#   [68..72)   header_crc32c: u32 (CRC-32C over [0..68) || [72..512))
+#   [72..104)  payload_sha256: [u8; 32]
+#   [104..168) 16*u32 Struct3dTowerV2 dims (identical to PVVEP02)
+#   [168..184) 4*f32 Struct3dTowerV2 floats (rbf_d_min, rbf_d_max, partner_cutoff, ln_eps)
+#   [184..256) 18*u32 EvoTowerV4 dims (num_members_evo, hidden, msg, ffn, jh, gb, layers, k,
+#              node_in=238, edge_in=71, max_rel=32, j_low_rank=8, hopfield_rank=8,
+#              pssm_h=16, clade_h=16, boltz_h=16, gdca_h, evo_aux_exported=0)
+#   [256..292) 9*f32 EvoTowerV4 floats (ln_eps, pssm_eps, pssm_max, clade_max, boltz_max,
+#              gdca_max, ctmc_k=16.0, js_shrink_k=64.0, evo_reserved_f32=0.0)
+#   [292..304) 3*u32 Fusion/Indel ints (ensemble_combine_mode=0, weight_dtype=0, indel_reg_half_win=3)
+#   [304..332) 7*f32 Fusion/Indel floats (fusion_weight, neff_ramp_k, rms_eps, rms_min_scale,
+#              fusion_cons_lambda, boltz_wt_gamma0, indel_reg_beta)
+#   [332..512) reserved: [u8; 180] (all zeros, fail-closed)
+_PVVEP04_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f18I9f3I7f180s")
+assert _PVVEP04_HEADER_STRUCT.size == PVVEP04_HEADER_BYTES
+_ZERO_RESERVED_180 = b"\x00" * PVVEP04_HEADER_RESERVED_BYTES
+PVVEP04_MAX_FILE_BYTES: int = 16 * 1024 * 1024  # 16.0 MiB budget
+
+
+def compute_member_layout(specs: tuple[TensorSpec, ...]) -> tuple[list[int], int]:
+    """Returns `(relative_byte_offsets, total_64b_aligned_member_stride)` for `specs`."""
+    offsets: list[int] = []
+    cur = 0
+    for spec in specs:
+        offsets.append(cur)
+        cur += align64(spec.numel * 4)
+    return offsets, cur
+
+
+def _tensor_specs_for_pvvep04_evo(
+    *,
+    hidden_dim: int,
+    msg_dim: int,
+    ffn_dim: int,
+    j_head_hidden: int,
+    global_ctx_bottleneck: int,
+    num_layers: int,
+    node_in_dim: int = PVVEP04_EVO_NODE_IN_DIM,
+    edge_in_dim: int = compute_pvvep04_evo_edge_in_dim(),
+    j_low_rank: int = PVVEP04_DEFAULT_J_LOW_RANK,
+    hopfield_rank: int = PVVEP04_DEFAULT_HOPFIELD_RANK,
+    pssm_skip_hidden: int = PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
+    clade_skip_hidden: int = PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN,
+    boltz_skip_hidden: int = PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    use_gauss_dca_skip: bool = False,
+    gauss_dca_skip_hidden: int = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+) -> tuple[TensorSpec, ...]:
+    """Canonical ordered tensor specs for one inference-only `EvoTowerV4` member (strictly 0 aux heads)."""
+    d = int(hidden_dim)
+    m = int(msg_dim)
+    ffn = int(ffn_dim)
+    jh = int(j_head_hidden)
+    gb = int(global_ctx_bottleneck)
+    r = int(j_low_rank)
+    r_phy = int(hopfield_rank)
+    sym_r = (r * (r + 1)) // 2
+    anti_r = (r * (r - 1)) // 2
+
+    specs: list[TensorSpec] = []
+    specs.extend(_lin_specs("node_proj", d, int(node_in_dim), True))
+    specs.extend(_ln_specs("node_ln", d))
+    specs.extend(_lin_specs("edge_proj", d, int(edge_in_dim), True))
+    specs.extend(_ln_specs("edge_ln", d))
+
+    for l in range(int(num_layers)):
+        specs.extend(_mpnn_layer_specs(f"layers.{l}", d, m, ffn, gb))
+
+    specs.extend(_ln_specs("out_node_ln", d))
+    specs.extend(_ln_specs("out_edge_ln", d))
+    specs.extend(_lin_specs("head_h", NUM_AA_CHANNELS, d, True))
+    specs.extend(_lin_specs("head_j1", jh, d, True))
+
+    # Low-rank r=8 local bilinear Potts
+    specs.append(TensorSpec("j_u_dc", NUM_AA_CHANNELS * r, raw_shape=(NUM_AA_CHANNELS, r)))
+    specs.extend(_lin_specs("head_c_sym", sym_r, jh, True))
+    if anti_r > 0:
+        specs.extend(_lin_specs("head_c_anti", anti_r, jh, False))
+
+    # Global Rank-8 Hopfield / RBM mode
+    specs.extend(_lin_specs("head_hopfield", NUM_AA_CHANNELS * r_phy, d, True))
+    specs.append(TensorSpec("hopfield_gamma", r_phy, raw_shape=(r_phy,)))
+
+    # Indel heads
+    specs.extend(_lin_specs("head_indel_hmm", NUM_INDEL_HMM_CHANNELS, d, True))
+    specs.extend(_lin_specs("head_ins_aa", NUM_AA_CHANNELS, d, True))
+
+    # 1. Discrete-Gamma4 Heterotachy Reversible CTMC skip
+    specs.append(TensorSpec("pssm_shell_logits", NUM_PHYLO_SHELLS_V4, raw_shape=(NUM_PHYLO_SHELLS_V4,)))
+    specs.extend(_lin_specs("pssm_gate_fc1", int(pssm_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+    specs.extend(_lin_specs("pssm_gate_fc2", 1, int(pssm_skip_hidden), True))
+    specs.append(TensorSpec("ctmc_v", NUM_AA_CHANNELS * NUM_AA_CHANNELS, raw_shape=(NUM_AA_CHANNELS, NUM_AA_CHANNELS)))
+    specs.append(TensorSpec("ctmc_lambda", NUM_AA_CHANNELS, raw_shape=(NUM_AA_CHANNELS,)))
+    specs.append(TensorSpec("ctmc_pi", NUM_AA_CHANNELS, raw_shape=(NUM_AA_CHANNELS,)))
+    specs.append(TensorSpec("ctmc_gamma_rates", 4, raw_shape=(4,)))
+    specs.append(TensorSpec("ctmc_tau", 3, raw_shape=(3,)))
+
+    # 2. Clade skip
+    specs.extend(_lin_specs("clade_gate_fc1", int(clade_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+    specs.extend(_lin_specs("clade_gate_fc2", 2, int(clade_skip_hidden), True))
+
+    # 3. Boltzmann-LOO + E_ind skip
+    specs.extend(_lin_specs("boltz_gate_fc1", int(boltz_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+    specs.extend(_lin_specs("boltz_gate_fc2", 3, int(boltz_skip_hidden), True))
+
+    # 4. Optional Arm B GaussDCA pairwise skip
+    if use_gauss_dca_skip:
+        specs.extend(_lin_specs("gauss_dca_gate_fc1", int(gauss_dca_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+        specs.extend(_lin_specs("gauss_dca_gate_fc2", 1, int(gauss_dca_skip_hidden), True))
+
+    return tuple(specs)
+
+
+def _prepare_evo_v4_export_state_dict(raw_sd: dict[str, np.ndarray], *, use_gauss_dca_skip: bool) -> dict[str, np.ndarray]:
+    """Converts training `EvoTowerV4` state dict to inference-only `PVVEP04` export dict (`fp64`-eigh CTMC, 0 aux)."""
+    sd: dict[str, np.ndarray] = {}
+    for k, v in raw_sd.items():
+        if _is_aux_key(k):
+            continue
+        sd[k] = np.asarray(v, dtype=np.float32)
+
+    # Pre-zero-sum j_u -> j_u_dc
+    if "j_u" in sd:
+        u_raw = sd.pop("j_u").astype(np.float32)
+        sd["j_u_dc"] = (u_raw - u_raw.mean(axis=0, keepdims=True)).astype(np.float32)
+
+    # Softplus hopfield_gamma_raw -> hopfield_gamma
+    if "hopfield_gamma_raw" in sd:
+        g_raw = sd.pop("hopfield_gamma_raw").astype(np.float64)
+        sd["hopfield_gamma"] = np.where(g_raw > 20.0, g_raw, np.log1p(np.exp(g_raw))).astype(np.float32)
+
+    # Exact fp64-eigh CTMC spectral decomposition + Yang (1994) discrete Gamma4 rates
+    pi_logits = sd.pop("ctmc_pi_logits").astype(np.float64)
+    s_raw = sd.pop("ctmc_s_raw_sym").astype(np.float64)
+    alpha_raw = float(np.asarray(sd.pop("ctmc_alpha_raw")).reshape(()))
+    tau_arr = sd["ctmc_tau"].astype(np.float32).reshape(3)
+    sd["ctmc_tau"] = tau_arr
+
+    pi_shift = pi_logits - np.max(pi_logits)
+    pi_exp = np.exp(pi_shift)
+    pi64 = np.maximum(pi_exp / np.sum(pi_exp), 1.0e-6)
+    pi64 /= np.sum(pi64)
+
+    s_pos = np.maximum(np.where(s_raw > 20.0, s_raw, np.log1p(np.exp(s_raw))), 1.0e-6)
+    s_mat = np.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float64)
+    triu_r, triu_c = np.triu_indices(NUM_AA_CHANNELS, k=1)
+    s_mat[triu_r, triu_c] = s_pos
+    s_mat[triu_c, triu_r] = s_pos
+
+    q_off = s_mat * pi64[None, :]
+    q_diag = -q_off.sum(axis=1)
+    rate = max(-float(np.sum(pi64 * q_diag)), 1.0e-6)
+    sqrt_pi = np.sqrt(pi64)
+    m_mat = (sqrt_pi[:, None] * s_mat * sqrt_pi[None, :]) / rate + np.diag(q_diag / rate)
+    m_mat = 0.5 * (m_mat + m_mat.T)
+    lam64, v64 = np.linalg.eigh(m_mat)
+    lam64 = np.minimum(lam64, 0.0)
+
+    alpha = (alpha_raw if alpha_raw > 20.0 else math.log1p(math.exp(alpha_raw))) + 0.1
+    rates64 = compute_yang_gamma4_rates_numpy(alpha)
+
+    sd["ctmc_v"] = np.ascontiguousarray(v64, dtype=np.float32)
+    sd["ctmc_lambda"] = np.ascontiguousarray(lam64, dtype=np.float32)
+    sd["ctmc_pi"] = np.ascontiguousarray(pi64, dtype=np.float32)
+    sd["ctmc_gamma_rates"] = np.ascontiguousarray(rates64, dtype=np.float32)
+
+    if not use_gauss_dca_skip:
+        for k in list(sd.keys()):
+            if k.startswith("gauss_dca_gate_"):
+                sd.pop(k, None)
+    return sd
+
+
+@dataclass(frozen=True)
+class Pvvep04Header:
+    """Clean-break 512-byte 64B-aligned `PVVEP04` header (`Struct3dTowerV2` + `EvoTowerV4`)."""
+
+    flags: int
+    payload_offset: int
+    payload_bytes: int
+    s3d_payload_offset: int
+    s3d_member_stride_bytes: int
+    evo_payload_offset: int
+    evo_member_stride_bytes: int
+    payload_crc32c: int
+    header_crc32c: int
+    payload_sha256: bytes
+    # Struct3dTowerV2 block [104..184)
+    num_members_3d: int
+    s3d_hidden_dim: int
+    s3d_msg_dim: int
+    s3d_ffn_dim: int
+    s3d_j_head_hidden: int
+    s3d_global_ctx_bottleneck: int
+    s3d_num_layers: int
+    s3d_k_neighbors: int
+    s3d_partner_k_neighbors: int
+    s3d_max_partner_nodes: int
+    s3d_num_rbf: int
+    s3d_max_rel_pos: int
+    s3d_node_in_dim: int
+    s3d_edge_in_dim: int
+    s3d_num_indel_hmm_channels: int
+    s3d_aux_exported: int
+    s3d_rbf_d_min: float
+    s3d_rbf_d_max: float
+    s3d_partner_cutoff_angstrom: float
+    s3d_ln_eps: float
+    # EvoTowerV4 block [184..292)
+    num_members_evo: int
+    evo_hidden_dim: int
+    evo_msg_dim: int
+    evo_ffn_dim: int
+    evo_j_head_hidden: int
+    evo_global_ctx_bottleneck: int
+    evo_num_layers: int
+    evo_k_neighbors: int
+    evo_node_in_dim: int
+    evo_edge_in_dim: int
+    evo_max_rel_pos: int
+    evo_j_low_rank: int
+    evo_hopfield_rank: int
+    evo_pssm_skip_hidden: int
+    evo_clade_skip_hidden: int
+    evo_boltz_skip_hidden: int
+    evo_gauss_dca_skip_hidden: int
+    evo_aux_exported: int
+    evo_ln_eps: float
+    evo_pssm_skip_eps: float
+    evo_pssm_skip_max_scale: float
+    evo_clade_skip_max_scale: float
+    evo_boltz_skip_max_scale: float
+    evo_gauss_dca_skip_max_scale: float
+    evo_ctmc_k: float
+    evo_js_shrink_k: float
+    evo_reserved_f32: float
+    # Fusion & S2 Indel block [292..332)
+    ensemble_combine_mode: int
+    weight_dtype: int
+    indel_reg_half_win: int
+    fusion_weight: float
+    neff_ramp_k: float
+    rms_eps: float
+    rms_min_scale: float
+    fusion_cons_lambda: float
+    boltz_wt_gamma0: float
+    indel_reg_beta: float
+
+    @property
+    def has_struct3d(self) -> bool:
+        return (self.flags & PVVEP04_FLAG_HAS_STRUCT3D) != 0
+
+    @property
+    def has_evo(self) -> bool:
+        return (self.flags & PVVEP04_FLAG_HAS_EVO) != 0
+
+    @property
+    def evo_use_gauss_dca_skip(self) -> bool:
+        return (self.flags & PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP) != 0
+
+    def pack(self) -> bytes:
+        raw_zero_crc = _PVVEP04_HEADER_STRUCT.pack(
+            PVVEP04_MAGIC,
+            PVVEP04_VERSION,
+            self.flags,
+            self.payload_offset,
+            self.payload_bytes,
+            self.s3d_payload_offset,
+            self.s3d_member_stride_bytes,
+            self.evo_payload_offset,
+            self.evo_member_stride_bytes,
+            self.payload_crc32c,
+            0,
+            self.payload_sha256,
+            self.num_members_3d,
+            self.s3d_hidden_dim,
+            self.s3d_msg_dim,
+            self.s3d_ffn_dim,
+            self.s3d_j_head_hidden,
+            self.s3d_global_ctx_bottleneck,
+            self.s3d_num_layers,
+            self.s3d_k_neighbors,
+            self.s3d_partner_k_neighbors,
+            self.s3d_max_partner_nodes,
+            self.s3d_num_rbf,
+            self.s3d_max_rel_pos,
+            self.s3d_node_in_dim,
+            self.s3d_edge_in_dim,
+            self.s3d_num_indel_hmm_channels,
+            self.s3d_aux_exported,
+            self.s3d_rbf_d_min,
+            self.s3d_rbf_d_max,
+            self.s3d_partner_cutoff_angstrom,
+            self.s3d_ln_eps,
+            self.num_members_evo,
+            self.evo_hidden_dim,
+            self.evo_msg_dim,
+            self.evo_ffn_dim,
+            self.evo_j_head_hidden,
+            self.evo_global_ctx_bottleneck,
+            self.evo_num_layers,
+            self.evo_k_neighbors,
+            self.evo_node_in_dim,
+            self.evo_edge_in_dim,
+            self.evo_max_rel_pos,
+            self.evo_j_low_rank,
+            self.evo_hopfield_rank,
+            self.evo_pssm_skip_hidden,
+            self.evo_clade_skip_hidden,
+            self.evo_boltz_skip_hidden,
+            self.evo_gauss_dca_skip_hidden,
+            self.evo_aux_exported,
+            self.evo_ln_eps,
+            self.evo_pssm_skip_eps,
+            self.evo_pssm_skip_max_scale,
+            self.evo_clade_skip_max_scale,
+            self.evo_boltz_skip_max_scale,
+            self.evo_gauss_dca_skip_max_scale,
+            self.evo_ctmc_k,
+            self.evo_js_shrink_k,
+            self.evo_reserved_f32,
+            self.ensemble_combine_mode,
+            self.weight_dtype,
+            self.indel_reg_half_win,
+            self.fusion_weight,
+            self.neff_ramp_k,
+            self.rms_eps,
+            self.rms_min_scale,
+            self.fusion_cons_lambda,
+            self.boltz_wt_gamma0,
+            self.indel_reg_beta,
+            _ZERO_RESERVED_180,
+        )
+        h_crc = crc32c(raw_zero_crc[:68] + raw_zero_crc[72:])
+        return raw_zero_crc[:68] + struct.pack("<I", h_crc) + raw_zero_crc[72:]
+
+    @classmethod
+    def unpack_and_validate(cls, data: bytes | memoryview) -> Pvvep04Header:
+        if len(data) < PVVEP04_HEADER_BYTES:
+            raise ValueError(f"PVVEP04 header truncated: {len(data)} < {PVVEP04_HEADER_BYTES}")
+        raw = bytes(data[:PVVEP04_HEADER_BYTES])
+        vals = _PVVEP04_HEADER_STRUCT.unpack(raw)
+        magic, ver, flags = vals[0], vals[1], vals[2]
+        if magic != PVVEP04_MAGIC:
+            raise ValueError(f"Invalid PVVEP04 magic: {magic!r}")
+        if ver != PVVEP04_VERSION:
+            raise ValueError(f"Unsupported PVVEP04 version: {ver} (expected {PVVEP04_VERSION})")
+        if (flags & ~PVVEP04_KNOWN_FLAGS_MASK) != 0:
+            raise ValueError(f"Unknown PVVEP04 flags bits: {flags:#x} (known={PVVEP04_KNOWN_FLAGS_MASK:#x})")
+        reserved = vals[-1]
+        if any(b != 0 for b in reserved):
+            raise ValueError("PVVEP04 header reserved tail [332..512) contains non-zero bytes")
+        h_crc_stored = int(vals[10])
+        h_crc_calc = crc32c(raw[:68] + raw[72:])
+        if h_crc_stored != h_crc_calc:
+            raise ValueError(f"PVVEP04 header CRC-32C mismatch: stored={h_crc_stored:#x}, calc={h_crc_calc:#x}")
+
+        hdr = cls(
+            flags=int(flags),
+            payload_offset=int(vals[3]),
+            payload_bytes=int(vals[4]),
+            s3d_payload_offset=int(vals[5]),
+            s3d_member_stride_bytes=int(vals[6]),
+            evo_payload_offset=int(vals[7]),
+            evo_member_stride_bytes=int(vals[8]),
+            payload_crc32c=int(vals[9]),
+            header_crc32c=h_crc_stored,
+            payload_sha256=bytes(vals[11]),
+            num_members_3d=int(vals[12]),
+            s3d_hidden_dim=int(vals[13]),
+            s3d_msg_dim=int(vals[14]),
+            s3d_ffn_dim=int(vals[15]),
+            s3d_j_head_hidden=int(vals[16]),
+            s3d_global_ctx_bottleneck=int(vals[17]),
+            s3d_num_layers=int(vals[18]),
+            s3d_k_neighbors=int(vals[19]),
+            s3d_partner_k_neighbors=int(vals[20]),
+            s3d_max_partner_nodes=int(vals[21]),
+            s3d_num_rbf=int(vals[22]),
+            s3d_max_rel_pos=int(vals[23]),
+            s3d_node_in_dim=int(vals[24]),
+            s3d_edge_in_dim=int(vals[25]),
+            s3d_num_indel_hmm_channels=int(vals[26]),
+            s3d_aux_exported=int(vals[27]),
+            s3d_rbf_d_min=float(vals[28]),
+            s3d_rbf_d_max=float(vals[29]),
+            s3d_partner_cutoff_angstrom=float(vals[30]),
+            s3d_ln_eps=float(vals[31]),
+            num_members_evo=int(vals[32]),
+            evo_hidden_dim=int(vals[33]),
+            evo_msg_dim=int(vals[34]),
+            evo_ffn_dim=int(vals[35]),
+            evo_j_head_hidden=int(vals[36]),
+            evo_global_ctx_bottleneck=int(vals[37]),
+            evo_num_layers=int(vals[38]),
+            evo_k_neighbors=int(vals[39]),
+            evo_node_in_dim=int(vals[40]),
+            evo_edge_in_dim=int(vals[41]),
+            evo_max_rel_pos=int(vals[42]),
+            evo_j_low_rank=int(vals[43]),
+            evo_hopfield_rank=int(vals[44]),
+            evo_pssm_skip_hidden=int(vals[45]),
+            evo_clade_skip_hidden=int(vals[46]),
+            evo_boltz_skip_hidden=int(vals[47]),
+            evo_gauss_dca_skip_hidden=int(vals[48]),
+            evo_aux_exported=int(vals[49]),
+            evo_ln_eps=float(vals[50]),
+            evo_pssm_skip_eps=float(vals[51]),
+            evo_pssm_skip_max_scale=float(vals[52]),
+            evo_clade_skip_max_scale=float(vals[53]),
+            evo_boltz_skip_max_scale=float(vals[54]),
+            evo_gauss_dca_skip_max_scale=float(vals[55]),
+            evo_ctmc_k=float(vals[56]),
+            evo_js_shrink_k=float(vals[57]),
+            evo_reserved_f32=float(vals[58]),
+            ensemble_combine_mode=int(vals[59]),
+            weight_dtype=int(vals[60]),
+            indel_reg_half_win=int(vals[61]),
+            fusion_weight=float(vals[62]),
+            neff_ramp_k=float(vals[63]),
+            rms_eps=float(vals[64]),
+            rms_min_scale=float(vals[65]),
+            fusion_cons_lambda=float(vals[66]),
+            boltz_wt_gamma0=float(vals[67]),
+            indel_reg_beta=float(vals[68]),
+        )
+        if hdr.payload_offset != PVVEP04_HEADER_BYTES:
+            raise ValueError(f"PVVEP04 payload_offset must be {PVVEP04_HEADER_BYTES}, got {hdr.payload_offset}")
+        if (hdr.payload_bytes % PVVEP04_ALIGN) != 0:
+            raise ValueError(f"PVVEP04 payload_bytes {hdr.payload_bytes} not 64B-aligned")
+        if hdr.s3d_aux_exported != 0 or hdr.evo_aux_exported != 0:
+            raise ValueError(f"PVVEP04 forbids exported aux heads (s3d={hdr.s3d_aux_exported}, evo={hdr.evo_aux_exported})")
+        if hdr.evo_reserved_f32 != 0.0:
+            raise ValueError(f"PVVEP04 evo_reserved_f32 must be 0.0, got {hdr.evo_reserved_f32}")
+        if hdr.ensemble_combine_mode != PVVEP04_ENSEMBLE_MEAN_POTTS:
+            raise ValueError(f"Unsupported PVVEP04 ensemble_combine_mode={hdr.ensemble_combine_mode}")
+        if hdr.weight_dtype != PVVEP04_WEIGHT_DTYPE_FP32_BLIS:
+            raise ValueError(f"Unsupported PVVEP04 weight_dtype={hdr.weight_dtype}")
+        if not (hdr.has_struct3d or hdr.has_evo):
+            raise ValueError("PVVEP04 must contain at least one tower (HAS_STRUCT3D or HAS_EVO)")
+        if hdr.has_struct3d:
+            if not (1 <= hdr.num_members_3d <= PVVEP04_MAX_MEMBERS):
+                raise ValueError(f"Invalid num_members_3d={hdr.num_members_3d}")
+            if hdr.s3d_node_in_dim != PVVEP02_STRUCT3D_NODE_IN_DIM:
+                raise ValueError(f"Invalid s3d_node_in_dim={hdr.s3d_node_in_dim}")
+        elif hdr.num_members_3d != 0 or hdr.s3d_payload_offset != 0 or hdr.s3d_member_stride_bytes != 0:
+            raise ValueError("PVVEP04 HAS_STRUCT3D=0 requires zero s3d counts/offsets")
+        if hdr.has_evo:
+            if not (1 <= hdr.num_members_evo <= PVVEP04_MAX_MEMBERS):
+                raise ValueError(f"Invalid num_members_evo={hdr.num_members_evo}")
+            if hdr.evo_node_in_dim != PVVEP04_EVO_NODE_IN_DIM:
+                raise ValueError(f"Invalid evo_node_in_dim={hdr.evo_node_in_dim}")
+            exp_edge = compute_pvvep04_evo_edge_in_dim(hdr.evo_max_rel_pos)
+            if hdr.evo_edge_in_dim != exp_edge:
+                raise ValueError(f"Invalid evo_edge_in_dim={hdr.evo_edge_in_dim} (expected {exp_edge})")
+            if hdr.evo_j_low_rank < 1 or hdr.evo_hopfield_rank < 1:
+                raise ValueError(f"Invalid evo ranks j={hdr.evo_j_low_rank}, hop={hdr.evo_hopfield_rank}")
+        elif hdr.num_members_evo != 0 or hdr.evo_payload_offset != 0 or hdr.evo_member_stride_bytes != 0 or hdr.evo_use_gauss_dca_skip:
+            raise ValueError("PVVEP04 HAS_EVO=0 requires zero evo counts/offsets/flags")
+        if not (0.0 <= hdr.fusion_cons_lambda <= 1.0):
+            raise ValueError(f"fusion_cons_lambda out of [0, 1]: {hdr.fusion_cons_lambda}")
+        if (not math.isfinite(hdr.boltz_wt_gamma0)) or hdr.boltz_wt_gamma0 < 0.0:
+            raise ValueError(f"boltz_wt_gamma0 must be finite >= 0: {hdr.boltz_wt_gamma0}")
+        if (not math.isfinite(hdr.indel_reg_beta)) or hdr.indel_reg_beta <= 0.0:
+            raise ValueError(f"indel_reg_beta must be finite > 0: {hdr.indel_reg_beta}")
+        return hdr
+
+    def to_metadata_dict(self) -> dict[str, Any]:
+        return {
+            "format": "PVVEP04",
+            "version": PVVEP04_VERSION,
+            "flags": self.flags,
+            "has_struct3d": self.has_struct3d,
+            "has_evo": self.has_evo,
+            "evo_use_gauss_dca_skip": self.evo_use_gauss_dca_skip,
+            "payload_offset": self.payload_offset,
+            "payload_bytes": self.payload_bytes,
+            "s3d_payload_offset": self.s3d_payload_offset,
+            "s3d_member_stride_bytes": self.s3d_member_stride_bytes,
+            "evo_payload_offset": self.evo_payload_offset,
+            "evo_member_stride_bytes": self.evo_member_stride_bytes,
+            "payload_crc32c": self.payload_crc32c,
+            "header_crc32c": self.header_crc32c,
+            "payload_sha256_hex": self.payload_sha256.hex(),
+            "num_members_3d": self.num_members_3d,
+            "num_members_evo": self.num_members_evo,
+            "evo_hidden_dim": self.evo_hidden_dim,
+            "evo_num_layers": self.evo_num_layers,
+            "evo_node_in_dim": self.evo_node_in_dim,
+            "evo_edge_in_dim": self.evo_edge_in_dim,
+            "evo_j_low_rank": self.evo_j_low_rank,
+            "evo_hopfield_rank": self.evo_hopfield_rank,
+            "evo_ctmc_k": self.evo_ctmc_k,
+            "evo_js_shrink_k": self.evo_js_shrink_k,
+            "fusion_weight": self.fusion_weight,
+            "neff_ramp_k": self.neff_ramp_k,
+            "rms_eps": self.rms_eps,
+            "rms_min_scale": self.rms_min_scale,
+            "fusion_cons_lambda": self.fusion_cons_lambda,
+            "boltz_wt_gamma0": self.boltz_wt_gamma0,
+            "indel_reg_beta": self.indel_reg_beta,
+            "indel_reg_half_win": self.indel_reg_half_win,
+            "s3d_aux_exported": self.s3d_aux_exported,
+            "evo_aux_exported": self.evo_aux_exported,
+        }
+
+
+class MmapPvvep04Model:
+    """Zero-copy mmap reader & verifier for clean-break `PVVEP04` dual-tower binaries (zero PyTorch dep)."""
+
+    def __init__(self, path: str | Path, *, verify_checksums: bool = True) -> None:
+        self.path = Path(path)
+        self._fh = self.path.open("rb")
+        self._mm: mmap.mmap | None = None
+        self._closed = False
+        self.s3d_members: tuple[PvvepMemberView, ...] = ()
+        self.evo_members: tuple[PvvepMemberView, ...] = ()
+        try:
+            file_size = os.fstat(self._fh.fileno()).st_size
+            if file_size < PVVEP04_HEADER_BYTES:
+                raise ValueError(f"{self.path}: file too short ({file_size} B < {PVVEP04_HEADER_BYTES} B)")
+            mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+            self._mm = mm
+            view = memoryview(mm)
+            try:
+                self.header = Pvvep04Header.unpack_and_validate(view)
+                expected_size = self.header.payload_offset + self.header.payload_bytes
+                if file_size != expected_size:
+                    raise ValueError(f"{self.path}: file length {file_size} != expected {expected_size}")
+                if verify_checksums:
+                    payload_mv = view[self.header.payload_offset : expected_size]
+                    p_crc = crc32c(payload_mv)
+                    if p_crc != self.header.payload_crc32c:
+                        raise ValueError(
+                            f"{self.path}: payload CRC-32C mismatch (stored={self.header.payload_crc32c:#x}, calc={p_crc:#x})"
+                        )
+                    p_sha = hashlib.sha256(payload_mv).digest()
+                    if p_sha != self.header.payload_sha256:
+                        raise ValueError(f"{self.path}: payload SHA-256 mismatch")
+
+                if self.header.has_struct3d:
+                    s3d_specs = _tensor_specs_for_pvvep02_struct3d(
+                        hidden_dim=self.header.s3d_hidden_dim,
+                        msg_dim=self.header.s3d_msg_dim,
+                        ffn_dim=self.header.s3d_ffn_dim,
+                        j_head_hidden=self.header.s3d_j_head_hidden,
+                        global_ctx_bottleneck=self.header.s3d_global_ctx_bottleneck,
+                        num_layers=self.header.s3d_num_layers,
+                        node_in_dim=self.header.s3d_node_in_dim,
+                        edge_in_dim=self.header.s3d_edge_in_dim,
+                    )
+                    _, s3d_stride = compute_member_layout(s3d_specs)
+                    if s3d_stride != self.header.s3d_member_stride_bytes:
+                        raise ValueError(
+                            f"{self.path}: s3d_member_stride_bytes {self.header.s3d_member_stride_bytes} != expected {s3d_stride}"
+                        )
+                    s3d_list: list[PvvepMemberView] = []
+                    for m_idx in range(self.header.num_members_3d):
+                        base = self.header.s3d_payload_offset + m_idx * s3d_stride
+                        s3d_list.append(
+                            _read_member_view(
+                                mm,
+                                view,
+                                base,
+                                s3d_stride,
+                                s3d_specs,
+                                self.path.name,
+                                f"struct3d member {m_idx}",
+                            )
+                        )
+                    self.s3d_members = tuple(s3d_list)
+
+                if self.header.has_evo:
+                    evo_specs = _tensor_specs_for_pvvep04_evo(
+                        hidden_dim=self.header.evo_hidden_dim,
+                        msg_dim=self.header.evo_msg_dim,
+                        ffn_dim=self.header.evo_ffn_dim,
+                        j_head_hidden=self.header.evo_j_head_hidden,
+                        global_ctx_bottleneck=self.header.evo_global_ctx_bottleneck,
+                        num_layers=self.header.evo_num_layers,
+                        node_in_dim=self.header.evo_node_in_dim,
+                        edge_in_dim=self.header.evo_edge_in_dim,
+                        j_low_rank=self.header.evo_j_low_rank,
+                        hopfield_rank=self.header.evo_hopfield_rank,
+                        pssm_skip_hidden=self.header.evo_pssm_skip_hidden,
+                        clade_skip_hidden=self.header.evo_clade_skip_hidden,
+                        boltz_skip_hidden=self.header.evo_boltz_skip_hidden,
+                        use_gauss_dca_skip=self.header.evo_use_gauss_dca_skip,
+                        gauss_dca_skip_hidden=self.header.evo_gauss_dca_skip_hidden,
+                    )
+                    _, evo_stride = compute_member_layout(evo_specs)
+                    if evo_stride != self.header.evo_member_stride_bytes:
+                        raise ValueError(
+                            f"{self.path}: evo_member_stride_bytes {self.header.evo_member_stride_bytes} != expected {evo_stride}"
+                        )
+                    evo_list: list[PvvepMemberView] = []
+                    for m_idx in range(self.header.num_members_evo):
+                        base = self.header.evo_payload_offset + m_idx * evo_stride
+                        evo_list.append(
+                            _read_member_view(
+                                mm,
+                                view,
+                                base,
+                                evo_stride,
+                                evo_specs,
+                                self.path.name,
+                                f"evo member {m_idx}",
+                            )
+                        )
+                    self.evo_members = tuple(evo_list)
+            finally:
+                view.release()
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.s3d_members = ()
+            self.evo_members = ()
+            if not self._fh.closed:
+                self._fh.close()
+            if self._mm is not None and not self._mm.closed:
+                try:
+                    self._mm.close()
+                except BufferError:
+                    pass
+            self._mm = None
+
+    def __enter__(self) -> MmapPvvep04Model:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def compute_evo_v4_edge_features_numpy(
+    nbr_idx: np.ndarray,  # [L, K] int
+    edge_mask: np.ndarray,  # [L, K] bool
+    rev_edge_slot: np.ndarray,  # [L, K] int
+    apc_mi_val: np.ndarray,  # [L, K] float32
+    gauss_dca_frob: np.ndarray,  # [L, K] float32
+    is_local_seq: np.ndarray,  # [L, K] float32
+    *,
+    max_rel_pos: int = 32,
+) -> np.ndarray:
+    """Pure-NumPy fp32 `EvoTowerV4` edge features `[L, K, 71]` matching `compute_evo_v4_edge_features_torch`."""
+    seq_len, k = nbr_idx.shape
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    em_f = em.astype(np.float32)
+    safe_j = np.clip(np.where(em, np.asarray(nbr_idx, dtype=np.int64), 0), 0, max(seq_len - 1, 0))
+    n_pos_bins = 2 * int(max_rel_pos) + 1
+    rel_pos = np.clip(safe_j - np.arange(seq_len, dtype=np.int64)[:, None], -max_rel_pos, max_rel_pos) + max_rel_pos
+    rel_onehot = np.zeros((seq_len, k, n_pos_bins), dtype=np.float32)
+    ii, kk = np.meshgrid(np.arange(seq_len), np.arange(k), indexing="ij")
+    rel_onehot[ii, kk, rel_pos] = em_f
+
+    apc_clean = np.where(em, np.asarray(apc_mi_val, dtype=np.float32), np.float32(0.0))
+    has_apc = ((apc_clean > 0.0) & em).astype(np.float32)
+    gdca_clean = np.where(em, np.asarray(gauss_dca_frob, dtype=np.float32), np.float32(0.0))
+    has_gdca = ((gdca_clean > 0.0) & em).astype(np.float32)
+    local_f = np.where(em, np.asarray(is_local_seq, dtype=np.float32), np.float32(0.0))
+    is_recip = ((np.asarray(rev_edge_slot, dtype=np.int64) >= 0) & em).astype(np.float32)
+    scalars = np.stack([apc_clean, has_apc, gdca_clean, has_gdca, local_f, is_recip], axis=-1).astype(np.float32)
+    return np.concatenate([rel_onehot, scalars], axis=-1).astype(np.float32)
+
+
+def _softplus_f32_numpy(x: np.ndarray) -> np.ndarray:
+    x64 = np.asarray(x, dtype=np.float64)
+    return np.where(x64 > 20.0, x64, np.log1p(np.exp(x64))).astype(np.float32)
+
+
+def _compute_active_tier_neff_v4_numpy(node_feat: np.ndarray) -> tuple[np.ndarray, float]:
+    nf32 = np.asarray(node_feat, dtype=np.float32)
+    seq_len = int(nf32.shape[0])
+    has_col = nf32[:, 115] > 0.5
+    raw_log = np.where(has_col, np.clip(nf32[:, 110], np.float32(0.0), np.float32(2.0)), np.float32(0.0))
+    neff_col = np.where(has_col, np.expm1(np.float32(6.0) * raw_log), np.float32(0.0)).astype(np.float32)
+    neff_prot = float(np.max(neff_col)) if seq_len > 0 else 0.0
+    return neff_col, neff_prot
+
+
+def _infer_single_pvvep04_evo_member_numpy(
+    member: PvvepMemberView,
+    hdr: Pvvep04Header,
+    node_feat: np.ndarray,  # [L, 238]
+    nbr_idx: np.ndarray,  # [L, K]
+    edge_mask: np.ndarray,  # [L, K] bool
+    rev_edge_slot: np.ndarray,  # [L, K] int
+    apc_mi_val: np.ndarray,  # [L, K] float32
+    gauss_dca_frob: np.ndarray,  # [L, K] float32
+    is_local_seq: np.ndarray,  # [L, K] float32
+    *,
+    gdca_u: np.ndarray | None = None,
+    gdca_v: np.ndarray | None = None,
+    gdca_k_fwd: np.ndarray | None = None,
+    gdca_k_rev: np.ndarray | None = None,
+    gdca_j: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy single-member `EvoTowerV4` inference -> `(h_i, J_ij, hop_w, hop_gamma_eff, indel_hmm, ins_aa)`."""
+    t = member.tensors
+    d = hdr.evo_hidden_dim
+    m = hdr.evo_msg_dim
+    ffn = hdr.evo_ffn_dim
+    jh = hdr.evo_j_head_hidden
+    gb = hdr.evo_global_ctx_bottleneck
+    eps = hdr.evo_ln_eps
+    r = hdr.evo_j_low_rank
+    r_phy = hdr.evo_hopfield_rank
+
+    nf32 = np.asarray(node_feat, dtype=np.float32)
+    seq_len, k = nbr_idx.shape
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    em_f = em.astype(np.float32)[:, :, None]
+    safe_nbr = np.clip(np.where(em, np.asarray(nbr_idx, dtype=np.int64), 0), 0, max(seq_len - 1, 0))
+    deg = np.maximum(em.astype(np.float32).sum(axis=1, keepdims=True), np.float32(1.0))
+
+    edge_in = compute_evo_v4_edge_features_numpy(
+        nbr_idx=nbr_idx,
+        edge_mask=em,
+        rev_edge_slot=rev_edge_slot,
+        apc_mi_val=apc_mi_val,
+        gauss_dca_frob=gauss_dca_frob,
+        is_local_seq=is_local_seq,
+        max_rel_pos=hdr.evo_max_rel_pos,
+    )
+    h = _layer_norm_numpy(
+        blis_linear_numpy(nf32, t["node_proj.weight"], t["node_proj.bias"], d, hdr.evo_node_in_dim),
+        t["node_ln.weight"],
+        t["node_ln.bias"],
+        eps,
+    )
+    e = (
+        _layer_norm_numpy(
+            blis_linear_numpy(edge_in * em_f, t["edge_proj.weight"], t["edge_proj.bias"], d, hdr.evo_edge_in_dim),
+            t["edge_ln.weight"],
+            t["edge_ln.bias"],
+            eps,
+        )
+        * em_f
+    )
+
+    for l in range(hdr.evo_num_layers):
+        p = f"layers.{l}"
+        h_n = _layer_norm_numpy(h, t[f"{p}.norm_node.weight"], t[f"{p}.norm_node.bias"], eps)
+        e_n = _layer_norm_numpy(e, t[f"{p}.norm_edge.weight"], t[f"{p}.norm_edge.bias"], eps)
+
+        m_self = blis_linear_numpy(h_n, t[f"{p}.w1_self.weight"], t[f"{p}.w1_self.bias"], m, d)[:, None, :]
+        m_nbr = blis_linear_numpy(h_n, t[f"{p}.w1_nbr.weight"], None, m, d)[safe_nbr]
+        m_edge = blis_linear_numpy(e_n, t[f"{p}.w1_edge.weight"], None, m, d)
+        m_mid = _gelu_exact_numpy(
+            blis_linear_numpy(_gelu_exact_numpy(m_self + m_nbr + m_edge), t[f"{p}.w2.weight"], t[f"{p}.w2.bias"], m, m)
+        )
+        m_val = blis_linear_numpy(m_mid, t[f"{p}.w3.weight"], t[f"{p}.w3.bias"], d, m)
+        m_gate = _sigmoid_numpy(blis_linear_numpy(m_mid, t[f"{p}.w_gate.weight"], t[f"{p}.w_gate.bias"], d, m))
+        dh = ((m_gate * m_val) * em_f).sum(axis=1) / deg
+        h = (h + dh).astype(np.float32)
+
+        g_mean = h.mean(axis=0, keepdims=True)
+        g_max = h.max(axis=0, keepdims=True) if seq_len > 0 else np.zeros((1, d), dtype=np.float32)
+        ctx = np.concatenate([g_mean, g_max], axis=-1)
+        gc1 = blis_linear_numpy(ctx, t[f"{p}.global_ctx.fc1.weight"], t[f"{p}.global_ctx.fc1.bias"], gb, d * 2)
+        gc1 = _gelu_exact_numpy(_layer_norm_numpy(gc1, t[f"{p}.global_ctx.ln.weight"], t[f"{p}.global_ctx.ln.bias"], eps))
+        gc2 = blis_linear_numpy(gc1, t[f"{p}.global_ctx.fc2.weight"], t[f"{p}.global_ctx.fc2.bias"], d * 2, gb)
+        h = (h * (2.0 * _sigmoid_numpy(gc2[:, :d])) + gc2[:, d:]).astype(np.float32)
+
+        h_ffn = _layer_norm_numpy(h, t[f"{p}.norm_ffn.weight"], t[f"{p}.norm_ffn.bias"], eps)
+        h_ffn = _gelu_exact_numpy(blis_linear_numpy(h_ffn, t[f"{p}.ffn1.weight"], t[f"{p}.ffn1.bias"], ffn, d))
+        h_ffn = blis_linear_numpy(h_ffn, t[f"{p}.ffn2.weight"], t[f"{p}.ffn2.bias"], d, ffn)
+        h = (h + h_ffn).astype(np.float32)
+
+        h_en = _layer_norm_numpy(h, t[f"{p}.norm_edge_node.weight"], t[f"{p}.norm_edge_node.bias"], eps)
+        e_self = blis_linear_numpy(h_en, t[f"{p}.e1_self.weight"], t[f"{p}.e1_self.bias"], m, d)[:, None, :]
+        e_nbr = blis_linear_numpy(h_en, t[f"{p}.e1_nbr.weight"], None, m, d)[safe_nbr]
+        e_edge = blis_linear_numpy(e_n, t[f"{p}.e1_edge.weight"], None, m, d)
+        de = blis_linear_numpy(_gelu_exact_numpy(e_self + e_nbr + e_edge), t[f"{p}.e2.weight"], t[f"{p}.e2.bias"], d, m)
+        e = ((e + de) * em_f).astype(np.float32)
+
+    h_out = _layer_norm_numpy(h, t["out_node_ln.weight"], t["out_node_ln.bias"], eps)
+    e_out = _layer_norm_numpy(e, t["out_edge_ln.weight"], t["out_edge_ln.bias"], eps) * em_f
+
+    neff_col, neff_prot = _compute_active_tier_neff_v4_numpy(nf32)
+    s_j = float(neff_prot / (neff_prot + float(hdr.evo_js_shrink_k)))
+
+    # Site field h_gnn + 3 analytical skips
+    h_raw = blis_linear_numpy(h_out, t["head_h.weight"], t["head_h.bias"], NUM_AA_CHANNELS, d)
+    h_gnn = (h_raw - h_raw.mean(axis=-1, keepdims=True)).astype(np.float32)
+
+    sh_pres = nf32[:, 100:105] > 0.5
+    pair_pres = (sh_pres[:, :-1] & sh_pres[:, 1:]).astype(np.float32)
+    pair_cnt = np.maximum(pair_pres.sum(axis=-1, keepdims=True), np.float32(1.0))
+    mean_jsd = (nf32[:, 117:121] * pair_pres).sum(axis=-1, keepdims=True) / pair_cnt
+    mean_dh = (nf32[:, 121:125] * pair_pres).sum(axis=-1, keepdims=True) / pair_cnt
+    gate_in = np.concatenate(
+        [nf32[:, 105:110], nf32[:, 110:111], nf32[:, 111:112], nf32[:, 113:114], mean_jsd, mean_dh],
+        axis=-1,
+    ).astype(np.float32)
+
+    has_col = nf32[:, 115] > 0.5
+    # 1. Discrete-Gamma4 CTMC skip (fp64 spectral matvec!)
+    shells_sqrt = nf32[:, :100].reshape(seq_len, NUM_PHYLO_SHELLS_V4, NUM_AA_CHANNELS)
+    shells = np.maximum(shells_sqrt * shells_sqrt, np.float32(0.0))
+    any_shell = sh_pres.any(axis=-1)
+    active_ctmc = (has_col & any_shell).astype(np.float32)[:, None]
+
+    sh_logits = np.broadcast_to(t["pssm_shell_logits"].astype(np.float32)[None, :], (seq_len, NUM_PHYLO_SHELLS_V4))
+    masked_l = np.where(sh_pres, sh_logits, np.float32(-1.0e9))
+    ex = np.exp((masked_l - masked_l.max(axis=-1, keepdims=True)).astype(np.float32))
+    w_sh = (ex / ex.sum(axis=-1, keepdims=True)) * sh_pres.astype(np.float32)
+    w_sh = w_sh / np.maximum(w_sh.sum(axis=-1, keepdims=True), np.float32(1.0e-8))
+    p_bar = np.maximum((shells * w_sh[:, :, None]).sum(axis=1), np.float32(0.0))
+    p_sum = p_bar.sum(axis=-1, keepdims=True)
+    p_norm = np.where(p_sum > 1.0e-6, p_bar / np.maximum(p_sum, np.float32(1.0e-6)), np.float32(1.0 / NUM_AA_CHANNELS))
+
+    gap_frac = np.clip(nf32[:, 113], np.float32(0.0), np.float32(1.0))
+    neff_site = neff_col * (np.float32(1.0) - gap_frac)
+    tau = t["ctmc_tau"].astype(np.float32)
+    tau_scale = _softplus_f32_numpy(tau[0] + tau[1] * mean_jsd[:, 0] + tau[2] * mean_dh[:, 0])
+    k_ctmc = np.float32(hdr.evo_ctmc_k)
+    t_i = ((k_ctmc / (neff_site + k_ctmc)) * tau_scale).astype(np.float64)
+
+    pi64 = t["ctmc_pi"].astype(np.float64)
+    v64 = t["ctmc_v"].astype(np.float64)
+    lam64 = t["ctmc_lambda"].astype(np.float64)
+    rates64 = t["ctmc_gamma_rates"].astype(np.float64)
+    x64 = p_norm.astype(np.float64) / np.sqrt(pi64)[None, :]
+    x_tilde = x64 @ v64  # [L, 20]
+    tr = t_i[:, None] * rates64[None, :]  # [L, 4]
+    exp_avg = 0.25 * np.exp(tr[:, :, None] * lam64[None, None, :]).sum(axis=1)  # [L, 20]
+    p_smooth = np.maximum(((x_tilde * exp_avg) @ v64.T) * np.sqrt(pi64)[None, :], 0.0).astype(np.float32)
+
+    log_p = np.log(p_smooth + np.float32(hdr.evo_pssm_skip_eps))
+    log_p_c = log_p - log_p.mean(axis=-1, keepdims=True)
+    pg1 = _gelu_exact_numpy(
+        blis_linear_numpy(gate_in, t["pssm_gate_fc1.weight"], t["pssm_gate_fc1.bias"], hdr.evo_pssm_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM)
+    )
+    g_pssm = np.float32(hdr.evo_pssm_skip_max_scale) * _sigmoid_numpy(
+        blis_linear_numpy(pg1, t["pssm_gate_fc2.weight"], t["pssm_gate_fc2.bias"], 1, hdr.evo_pssm_skip_hidden)
+    )
+    ctmc_skip = (g_pssm * log_p_c) * active_ctmc
+
+    # 2. Clade skip
+    c_jump = nf32[:, 129:149]
+    c_depth = nf32[:, 149:169]
+    act_j = (has_col & (np.abs(c_jump).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
+    act_d = (has_col & (np.abs(c_depth).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
+    cg1 = _gelu_exact_numpy(
+        blis_linear_numpy(gate_in, t["clade_gate_fc1.weight"], t["clade_gate_fc1.bias"], hdr.evo_clade_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM)
+    )
+    g_clade = np.float32(hdr.evo_clade_skip_max_scale) * np.tanh(
+        blis_linear_numpy(cg1, t["clade_gate_fc2.weight"], t["clade_gate_fc2.bias"], 2, hdr.evo_clade_skip_hidden)
+    ).astype(np.float32)
+    clade_skip = (
+        g_clade[:, 0:1] * ((c_jump - c_jump.mean(axis=-1, keepdims=True)) * act_j)
+        + g_clade[:, 1:2] * ((c_depth - c_depth.mean(axis=-1, keepdims=True)) * act_d)
+    )
+
+    # 3. Boltzmann-LOO + E_ind skip
+    b4 = nf32[:, 169:189]
+    b16 = nf32[:, 189:209]
+    e_ind = nf32[:, 209:229]
+    act_b4 = (has_col & (np.abs(b4).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
+    act_b16 = (has_col & (np.abs(b16).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
+    act_ind = (has_col & (np.abs(e_ind).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
+    bg1 = _gelu_exact_numpy(
+        blis_linear_numpy(gate_in, t["boltz_gate_fc1.weight"], t["boltz_gate_fc1.bias"], hdr.evo_boltz_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM)
+    )
+    g_boltz = np.float32(hdr.evo_boltz_skip_max_scale) * _sigmoid_numpy(
+        blis_linear_numpy(bg1, t["boltz_gate_fc2.weight"], t["boltz_gate_fc2.bias"], 3, hdr.evo_boltz_skip_hidden)
+    )
+    boltz_skip = (
+        g_boltz[:, 0:1] * ((b4 - b4.mean(axis=-1, keepdims=True)) * act_b4)
+        + g_boltz[:, 1:2] * ((b16 - b16.mean(axis=-1, keepdims=True)) * act_b16)
+        + g_boltz[:, 2:3] * ((e_ind - e_ind.mean(axis=-1, keepdims=True)) * act_ind)
+    )
+
+    h_skip_raw = ctmc_skip + clade_skip + boltz_skip
+    h_skip = (h_skip_raw - h_skip_raw.mean(axis=-1, keepdims=True)).astype(np.float32)
+    h_i = (h_gnn + h_skip).astype(np.float32)
+
+    # Low-rank r=8 local bilinear J_ij
+    u_dc = t["j_u_dc"].astype(np.float32)  # [20, r]
+    sym_r = (r * (r + 1)) // 2
+    anti_r = (r * (r - 1)) // 2
+    sym_idx_r, sym_idx_c = np.triu_indices(r, k=0)
+    skew_idx_r, skew_idx_c = np.triu_indices(r, k=1)
+
+    j_ij = np.zeros((seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+    row_i = np.arange(seq_len, dtype=np.int64)[:, None]
+    rev_arr = np.asarray(rev_edge_slot, dtype=np.int64)
+    is_canon = em & (rev_arr >= 0) & (row_i < safe_nbr)
+    u_loc, kf_loc = np.nonzero(is_canon)
+    if len(u_loc) > 0:
+        v_loc = safe_nbr[u_loc, kf_loc]
+        kr_loc = rev_arr[u_loc, kf_loc]
+        e_fwd = e_out[u_loc, kf_loc]
+        e_rev = e_out[v_loc, kr_loc]
+        u_fwd = _gelu_exact_numpy(blis_linear_numpy(e_fwd, t["head_j1.weight"], t["head_j1.bias"], jh, d))
+        u_rev = _gelu_exact_numpy(blis_linear_numpy(e_rev, t["head_j1.weight"], t["head_j1.bias"], jh, d))
+        u_plus = np.float32(0.5) * (u_fwd + u_rev)
+        c_sym = blis_linear_numpy(u_plus, t["head_c_sym.weight"], t["head_c_sym.bias"], sym_r, jh)
+        c_p = np.zeros((len(u_loc), r, r), dtype=np.float32)
+        c_p[:, sym_idx_r, sym_idx_c] = c_sym
+        c_p[:, sym_idx_c, sym_idx_r] = c_sym
+        if anti_r > 0:
+            u_minus = np.float32(0.5) * (u_fwd - u_rev)
+            c_anti = blis_linear_numpy(u_minus, t["head_c_anti.weight"], None, anti_r, jh)
+            c_p[:, skew_idx_r, skew_idx_c] += c_anti
+            c_p[:, skew_idx_c, skew_idx_r] -= c_anti
+        c_p *= np.float32(s_j)
+        j_p = np.einsum("ap,npq,bq->nab", u_dc, c_p, u_dc).astype(np.float32)  # [P, 20, 20]
+        j_ij[u_loc, kf_loc] = j_p
+        j_ij[v_loc, kr_loc] = j_p.transpose(0, 2, 1)
+
+    # Optional Arm B GaussDCA analytical pairwise skip added directly into J_ij
+    if (
+        hdr.evo_use_gauss_dca_skip
+        and gdca_u is not None
+        and gdca_v is not None
+        and gdca_k_fwd is not None
+        and gdca_k_rev is not None
+        and gdca_j is not None
+        and len(gdca_u) > 0
+    ):
+        act_gdca = (has_col & (nf32[:, 229] > 0.5)).astype(np.float32)
+        gg1 = _gelu_exact_numpy(
+            blis_linear_numpy(
+                gate_in,
+                t["gauss_dca_gate_fc1.weight"],
+                t["gauss_dca_gate_fc1.bias"],
+                hdr.evo_gauss_dca_skip_hidden,
+                PVVEP04_EVO_SKIP_GATE_IN_DIM,
+            )
+        )
+        g_site = (
+            np.float32(hdr.evo_gauss_dca_skip_max_scale)
+            * _sigmoid_numpy(
+                blis_linear_numpy(gg1, t["gauss_dca_gate_fc2.weight"], t["gauss_dca_gate_fc2.bias"], 1, hdr.evo_gauss_dca_skip_hidden)
+            )[:, 0]
+            * act_gdca
+        )
+        u_a = np.asarray(gdca_u, dtype=np.int64)
+        v_a = np.asarray(gdca_v, dtype=np.int64)
+        kf_a = np.asarray(gdca_k_fwd, dtype=np.int64)
+        kr_a = np.asarray(gdca_k_rev, dtype=np.int64)
+        g_pair = np.float32(0.5) * (g_site[u_a] + g_site[v_a]) * np.float32(s_j)
+        j_add = np.asarray(gdca_j, dtype=np.float32) * g_pair[:, None, None]
+        j_ij[u_a, kf_a] += j_add
+        j_ij[v_a, kr_a] += j_add.transpose(0, 2, 1)
+
+    # Global Rank-8 Hopfield / RBM mode
+    w_raw = blis_linear_numpy(
+        h_out, t["head_hopfield.weight"], t["head_hopfield.bias"], NUM_AA_CHANNELS * r_phy, d
+    ).reshape(seq_len, NUM_AA_CHANNELS, r_phy)
+    hop_w = (w_raw - w_raw.mean(axis=-2, keepdims=True)).astype(np.float32)
+    gamma_eff = (t["hopfield_gamma"].astype(np.float32) * np.float32(s_j / math.sqrt(max(seq_len, 1)))).astype(
+        np.float32
+    )
+
+    indel_hmm = blis_linear_numpy(
+        h_out, t["head_indel_hmm.weight"], t["head_indel_hmm.bias"], NUM_INDEL_HMM_CHANNELS, d
+    ).astype(np.float32)
+    ins_aa = blis_linear_numpy(h_out, t["head_ins_aa.weight"], t["head_ins_aa.bias"], NUM_AA_CHANNELS, d).astype(
+        np.float32
+    )
+    return h_i, j_ij, hop_w, gamma_eff, indel_hmm, ins_aa
+
+
+def numpy_infer_pvvep04_struct3d(
+    model: MmapPvvep04Model,
+    *,
+    base_node_feat: np.ndarray,
+    coord_n_ca_c_o: np.ndarray,
+    coord_mask: np.ndarray,
+    torsion_pair_contig: np.ndarray,
+    query_len: int,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    has_3d_edge: np.ndarray,
+    rev_edge_slot: np.ndarray,
+    same_chain: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy zero-PyTorch `PVVEP04` `Struct3dTowerV2` inference (ensemble average)."""
+    hdr = model.header
+    if not hdr.has_struct3d:
+        raise ValueError("PVVEP04 binary does not contain a Struct3dTowerV2 tower")
+    torsions, edge_in = compute_struct3d_v2_geom_numpy(
+        coord_n_ca_c_o=coord_n_ca_c_o,
+        coord_mask=coord_mask,
+        torsion_pair_contig=torsion_pair_contig,
+        nbr_idx=nbr_idx,
+        edge_mask=edge_mask,
+        has_3d_edge=has_3d_edge,
+        rev_edge_slot=rev_edge_slot,
+        same_chain=same_chain,
+        num_rbf=hdr.s3d_num_rbf,
+        max_rel_pos=hdr.s3d_max_rel_pos,
+        rbf_d_min=hdr.s3d_rbf_d_min,
+        rbf_d_max=hdr.s3d_rbf_d_max,
+    )
+    node_in = np.concatenate([np.asarray(base_node_feat, dtype=np.float32), torsions], axis=-1).astype(np.float32)
+
+    h_acc = None
+    j_acc = None
+    hmm_acc = None
+    ins_acc = None
+    for member in model.s3d_members:
+        hm, jm, hmmm, insm = _infer_single_pvvep02_struct3d_member_numpy(
+            member,
+            hdr,  # type: ignore[arg-type]  # duck-typed identical s3d_* header fields
+            node_in=node_in,
+            edge_in=edge_in,
+            query_len=query_len,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            rev_edge_slot=rev_edge_slot,
+            same_chain=same_chain,
+        )
+        if h_acc is None:
+            h_acc = hm.astype(np.float64)
+            j_acc = jm.astype(np.float64)
+            hmm_acc = hmmm.astype(np.float64)
+            ins_acc = insm.astype(np.float64)
+        else:
+            h_acc += hm
+            j_acc += jm
+            hmm_acc += hmmm
+            ins_acc += insm
+    inv_m = 1.0 / float(len(model.s3d_members))
+    assert h_acc is not None and j_acc is not None and hmm_acc is not None and ins_acc is not None
+    return (
+        (h_acc * inv_m).astype(np.float32),
+        (j_acc * inv_m).astype(np.float32),
+        (hmm_acc * inv_m).astype(np.float32),
+        (ins_acc * inv_m).astype(np.float32),
+    )
+
+
+def numpy_infer_pvvep04_evo(
+    model: MmapPvvep04Model,
+    *,
+    node_feat: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    rev_edge_slot: np.ndarray,
+    apc_mi_val: np.ndarray,
+    gauss_dca_frob: np.ndarray,
+    is_local_seq: np.ndarray,
+    gdca_u: np.ndarray | None = None,
+    gdca_v: np.ndarray | None = None,
+    gdca_k_fwd: np.ndarray | None = None,
+    gdca_k_rev: np.ndarray | None = None,
+    gdca_j: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy zero-PyTorch `PVVEP04` `EvoTowerV4` inference -> `(h_i, J_ij, hop_w, hop_gamma_eff, indel_hmm, ins_aa)`."""
+    hdr = model.header
+    if not hdr.has_evo:
+        raise ValueError("PVVEP04 binary does not contain an EvoTowerV4 tower")
+    n_m = len(model.evo_members)
+    if n_m == 1:
+        return _infer_single_pvvep04_evo_member_numpy(
+            model.evo_members[0],
+            hdr,
+            node_feat=node_feat,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            gdca_u=gdca_u,
+            gdca_v=gdca_v,
+            gdca_k_fwd=gdca_k_fwd,
+            gdca_k_rev=gdca_k_rev,
+            gdca_j=gdca_j,
+        )
+    h_acc = None
+    j_acc = None
+    hmm_acc = None
+    ins_acc = None
+    hop_w_list: list[np.ndarray] = []
+    hop_g_list: list[np.ndarray] = []
+    inv_m = 1.0 / float(n_m)
+    for member in model.evo_members:
+        hm, jm, hw, hg, hmmm, insm = _infer_single_pvvep04_evo_member_numpy(
+            member,
+            hdr,
+            node_feat=node_feat,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            gdca_u=gdca_u,
+            gdca_v=gdca_v,
+            gdca_k_fwd=gdca_k_fwd,
+            gdca_k_rev=gdca_k_rev,
+            gdca_j=gdca_j,
+        )
+        if h_acc is None:
+            h_acc = hm.astype(np.float64)
+            j_acc = jm.astype(np.float64)
+            hmm_acc = hmmm.astype(np.float64)
+            ins_acc = insm.astype(np.float64)
+        else:
+            h_acc += hm
+            j_acc += jm
+            hmm_acc += hmmm
+            ins_acc += insm
+        hop_w_list.append(hw)
+        hop_g_list.append((hg.astype(np.float64) * inv_m).astype(np.float32))
+    assert h_acc is not None and j_acc is not None and hmm_acc is not None and ins_acc is not None
+    return (
+        (h_acc * inv_m).astype(np.float32),
+        (j_acc * inv_m).astype(np.float32),
+        np.concatenate(hop_w_list, axis=-1).astype(np.float32),
+        np.concatenate(hop_g_list, axis=0).astype(np.float32),
+        (hmm_acc * inv_m).astype(np.float32),
+        (ins_acc * inv_m).astype(np.float32),
+    )
+
+
+def numpy_pvvep04_conditional_logits(
+    h_i: np.ndarray,  # [L, 20]
+    j_ij: np.ndarray,  # [L, K, 20, 20]
+    nbr_idx: np.ndarray,  # [L, K]
+    edge_mask: np.ndarray,  # [L, K] bool
+    wt_aa: np.ndarray,  # [L] int
+    *,
+    hopfield_w: np.ndarray | None = None,  # [L, 20, R]
+    hopfield_gamma_eff: np.ndarray | None = None,  # [R]
+) -> np.ndarray:
+    """Pure-NumPy fp32 conditional logits `[L, 20]` including local Potts `J_ij` + Global Hopfield mode."""
+    seq_len = int(h_i.shape[0])
+    cond = np.array(h_i, dtype=np.float32, copy=True)
+    if seq_len == 0:
+        return cond
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    safe_nbr = np.clip(np.where(em, np.asarray(nbr_idx, dtype=np.int64), 0), 0, seq_len - 1)
+    nbr_aa = wt[safe_nbr]
+    nbr_ok = em & (nbr_aa >= 0) & (nbr_aa < NUM_AA_CHANNELS)
+    safe_aa = np.where(nbr_ok, nbr_aa, 0)
+    ii, kk = np.meshgrid(np.arange(seq_len), np.arange(j_ij.shape[1]), indexing="ij")
+    j_sel = j_ij[ii, kk, :, safe_aa]  # [L, K, 20]
+    cond += (j_sel * nbr_ok[:, :, None].astype(np.float32)).sum(axis=1)
+
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w = np.asarray(hopfield_w, dtype=np.float32)  # [L, 20, R]
+        g = np.asarray(hopfield_gamma_eff, dtype=np.float32)  # [R]
+        valid = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+        safe_wt = np.where(valid, wt, 0)
+        w_x = w[np.arange(seq_len), safe_wt, :] * valid[:, None].astype(np.float32)  # [L, R]
+        s_tot = w_x.sum(axis=0, keepdims=True)  # [1, R]
+        s_minus = (s_tot - w_x) * g[None, :]  # [L, R]
+        cond += np.einsum("lar,lr->la", w, s_minus).astype(np.float32)
+    return cond
+
+
+def numpy_pvvep04_single_mutant_delta_e(
+    h_i: np.ndarray,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    wt_aa: np.ndarray,
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Returns `(cond_logits [L, 20], delta_e [L, 20])` in fp32 with exact `delta_e[i, wt_i] == 0.0`."""
+    cond = numpy_pvvep04_conditional_logits(
+        h_i, j_ij, nbr_idx, edge_mask, wt_aa, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
+    )
+    seq_len = int(h_i.shape[0])
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    valid = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+    safe_wt = np.where(valid, wt, 0)
+    wt_val = cond[np.arange(seq_len), safe_wt][:, None]
+    delta_e = np.where(valid[:, None], cond - wt_val, np.float32(0.0)).astype(np.float32)
+    return cond, delta_e
+
+
+def numpy_pvvep04_multi_mutant_delta_e(
+    h_i: np.ndarray,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    wt_aa: np.ndarray,
+    mutations: list[tuple[int, int]],  # [(pos, alt_aa), ...]
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+    cond_logits: np.ndarray | None = None,
+) -> float:
+    """Exact multi-mutant Potts + Global Hopfield ΔE in fp64 (`INV-V40-HOPFIELD-GAUGE-5`)."""
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    seq_len = int(h_i.shape[0])
+    dedup: dict[int, int] = {}
+    for pos, alt in mutations:
+        p = int(pos)
+        a = int(alt)
+        if 0 <= p < seq_len and 0 <= a < NUM_AA_CHANNELS and int(wt[p]) < NUM_AA_CHANNELS and a != int(wt[p]):
+            dedup[p] = a
+    if not dedup:
+        return 0.0
+    if cond_logits is None:
+        cond_logits = numpy_pvvep04_conditional_logits(
+            h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
+        )
+    # Sum of single-mutant conditional changes
+    de = 0.0
+    for p, a in dedup.items():
+        de += float(cond_logits[p, a]) - float(cond_logits[p, int(wt[p])])
+
+    # Local Potts pairwise epistasis for unordered pairs {u < v} in dedup
+    mut_positions = sorted(dedup.keys())
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    for idx_u, u in enumerate(mut_positions):
+        wu = int(wt[u])
+        au = dedup[u]
+        for k_s in range(nbr.shape[1]):
+            if not em[u, k_s]:
+                continue
+            v = int(nbr[u, k_s])
+            if v > u and v in dedup:
+                wv = int(wt[v])
+                av = dedup[v]
+                j_mat = j_ij[u, k_s]
+                de += (
+                    float(j_mat[au, av])
+                    - float(j_mat[au, wv])
+                    - float(j_mat[wu, av])
+                    + float(j_mat[wu, wv])
+                )
+
+    # Exact Global Hopfield pairwise epistasis O(|M| * R):
+    # 0.5 * sum_m gamma_m * [(sum_{p in M} dW_p)^2 - sum_{p in M} dW_p^2]
+    if hopfield_w is not None and hopfield_gamma_eff is not None and len(mut_positions) >= 2:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        dw_sum = np.zeros_like(g64)
+        dw_sq_sum = np.zeros_like(g64)
+        for p in mut_positions:
+            dw = w64[p, dedup[p], :] - w64[p, int(wt[p]), :]
+            dw_sum += dw
+            dw_sq_sum += dw * dw
+        de += 0.5 * float(np.sum(g64 * (dw_sum * dw_sum - dw_sq_sum)))
+    return float(de)
+
+
+def numpy_pvvep04_tower_rms_scale(
+    cond_logits: np.ndarray,  # [L, 20]
+    *,
+    site_weights: np.ndarray | None = None,
+    eps: float = PVVEP04_DEFAULT_RMS_EPS,
+    min_scale: float = PVVEP04_DEFAULT_RMS_MIN_SCALE,
+) -> float:
+    """Computes WT-free centered conditional-logit RMS scale `sigma` strictly in fp32/fp64."""
+    c64 = np.asarray(cond_logits, dtype=np.float64)
+    if c64.shape[0] == 0:
+        return float(min_scale)
+    z_c = c64 - c64.mean(axis=-1, keepdims=True)
+    sq_site = (z_c * z_c).mean(axis=-1)
+    if site_weights is not None:
+        sw = np.maximum(np.where(np.isfinite(site_weights), site_weights, 0.0), 0.0)
+        sw_sum = float(sw.sum())
+        mean_sq = float((sq_site * sw).sum() / sw_sum) if sw_sum > 0.0 else float(sq_site.mean())
+    else:
+        mean_sq = float(sq_site.mean())
+    return max(math.sqrt(mean_sq + float(eps)), float(min_scale))
+
+
+def _log_sigmoid_f64(x: float) -> float:
+    if x >= 0.0:
+        return -math.log1p(math.exp(-x))
+    return x - math.log1p(math.exp(x))
+
+
+def _log_softmax_20_f64(logits: np.ndarray) -> np.ndarray:
+    x = np.asarray(logits, dtype=np.float64)
+    if not np.all(np.isfinite(x)):
+        return np.full(NUM_AA_CHANNELS, -math.log(float(NUM_AA_CHANNELS)), dtype=np.float64)
+    m = float(np.max(x))
+    return x - (m + math.log(float(np.sum(np.exp(x - m)))))
+
+
+def _score_pvvep04_tower_deletion_span(
+    h_i: np.ndarray,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    indel_hmm_logits: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    sigma: float,
+    del_s: int,
+    del_e: int,
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> float:
+    """S2 exact weighted deletion span score with D->M close & exact O(|D|*R) Hopfield span removal."""
+    seq_len = int(h_i.shape[0])
+    inv_sigma = 1.0 / max(float(sigma), 1.0e-3)
+    del_hmm_ll = 0.0
+    potts_e_sum = 0.0
+    internal_j_sum = 0.0
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+
+    for i in range(del_s, del_e):
+        w_i = float(site_weights[i])
+        if w_i != 0.0:
+            hmm_logit = float(indel_hmm_logits[i, 0 if i == del_s else 1])
+            del_hmm_ll += w_i * _log_sigmoid_f64(hmm_logit)
+        wi = int(wt[i])
+        if wi < 0 or wi >= NUM_AA_CHANNELS:
+            continue
+        potts_e_sum += w_i * float(h_i[i, wi])
+        for s in range(nbr.shape[1]):
+            if not em[i, s]:
+                continue
+            j = int(nbr[i, s])
+            if j < 0 or j >= seq_len:
+                continue
+            wj = int(wt[j])
+            if wj < 0 or wj >= NUM_AA_CHANNELS:
+                continue
+            j_val = float(j_ij[i, s, wi, wj])
+            if del_s <= j < del_e:
+                w_ij = 0.5 * (w_i + float(site_weights[j]))
+                potts_e_sum += w_ij * j_val
+                internal_j_sum += w_ij * j_val
+            else:
+                potts_e_sum += w_i * j_val
+
+    # Exact D->M close term when deletion ends before C-terminus
+    if del_e < seq_len:
+        w_e = float(site_weights[del_e])
+        if w_e != 0.0:
+            del_hmm_ll += w_e * _log_sigmoid_f64(-float(indel_hmm_logits[del_e, 1]))
+
+    # Exact O(|D|*R) weighted Global Hopfield span removal (`INV-V40-HOPFIELD-GAUGE-5`)
+    hop_rem = 0.0
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        valid_all = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+        safe_all = np.where(valid_all, wt, 0)
+        wx_all = w64[np.arange(seq_len), safe_all, :] * valid_all[:, None].astype(np.float64)  # [L, R]
+        s_m = wx_all.sum(axis=0)  # [R]
+        d_slice = wx_all[del_s:del_e]  # [|D|, R]
+        sw_d = np.asarray(site_weights[del_s:del_e], dtype=np.float64)[:, None]  # [|D|, 1]
+        d_m = d_slice.sum(axis=0)
+        wd_m = (sw_d * d_slice).sum(axis=0)
+        qw_m = (sw_d * d_slice * d_slice).sum(axis=0)
+        hop_rem = float(np.sum(g64 * (wd_m * s_m - 0.5 * wd_m * d_m - 0.5 * qw_m)))
+
+    return float(del_hmm_ll - (potts_e_sum - 0.5 * internal_j_sum + hop_rem) * inv_sigma)
+
+
+def _score_pvvep04_tower_insertion_span(
+    cond_logits: np.ndarray,
+    indel_hmm_logits: np.ndarray,
+    ins_aa_logits: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    sigma: float,
+    prefix: int,
+    ins_aa: np.ndarray,
+) -> float:
+    """S2 insertion span score with exact zero-sum centered insertion log-odds & junction WT energy."""
+    seq_len = int(cond_logits.shape[0])
+    ins_len = int(len(ins_aa))
+    if seq_len == 0 or ins_len == 0:
+        return 0.0
+    left = min(max(prefix - 1, 0), seq_len - 1)
+    right = min(prefix, seq_len - 1)
+    w_junc = 0.5 * (float(site_weights[left]) + float(site_weights[right]))
+    if w_junc == 0.0:
+        return 0.0
+
+    logit_mi = float(indel_hmm_logits[left, 2])
+    logit_ii = float(indel_hmm_logits[left, 3])
+    trans_ll = (
+        _log_sigmoid_f64(logit_mi)
+        + float(ins_len - 1) * _log_sigmoid_f64(logit_ii)
+        + _log_sigmoid_f64(-logit_ii)
+    )
+    log_probs = _log_softmax_20_f64(ins_aa_logits[left])
+    mean_lp = float(np.mean(log_probs))
+    emit_ll = 0.0
+    for a_raw in ins_aa:
+        a = int(a_raw)
+        if 0 <= a < NUM_AA_CHANNELS:
+            emit_ll += float(log_probs[a]) - mean_lp
+
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    e_left = float(cond_logits[left, int(wt[left])]) if 0 <= int(wt[left]) < NUM_AA_CHANNELS else 0.0
+    e_right = (
+        e_left
+        if right == left
+        else (float(cond_logits[right, int(wt[right])]) if 0 <= int(wt[right]) < NUM_AA_CHANNELS else 0.0)
+    )
+    inv_sigma = 1.0 / max(float(sigma), 1.0e-3)
+    e_junc_norm = 0.5 * (e_left + e_right) * inv_sigma
+    return float(w_junc * (trans_ll + emit_ll - e_junc_norm))
+
+
+def score_pvvep04_indel_edit_numpy(
+    *,
+    wt_aa: np.ndarray,  # [L] int
+    del_start: int,
+    del_end: int,
+    ins_aa: np.ndarray,  # [M] int
+    h_i: np.ndarray,  # [L, 20]
+    j_ij: np.ndarray,  # [L, K, 20, 20]
+    nbr_idx: np.ndarray,  # [L, K]
+    edge_mask: np.ndarray,  # [L, K] bool
+    indel_hmm_logits: np.ndarray,  # [L, 4]
+    ins_aa_logits: np.ndarray,  # [L, 20]
+    sigma: float,
+    site_weights: np.ndarray | None = None,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+    indel_reg_beta: float = PVVEP04_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
+) -> float:
+    """S2 exact thermodynamic single-tower indel scorer (`INV-V40-INDEL-S2-6`).
+
+    Guarantees:
+    - Exact `0.0` for WT no-op edits.
+    - Equal-length edits reduce to exact multi-mutant Potts + Hopfield ΔE / sigma (weighted by site_weights).
+    - Bounded 7-pt Boltzmann register log-mean-exp (`min S(δ) <= S_S2 <= max S(δ)`) for pure deletions & insertions.
+    - Includes `D->M` close, zero-sum centered insertion log-odds, and exact weighted Hopfield span removal.
+    """
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    ins = np.asarray(ins_aa, dtype=np.int64)
+    seq_len = int(len(wt))
+    ds0 = max(min(int(del_start), seq_len), 0)
+    de0 = max(min(int(del_end), seq_len), ds0)
+    del_len = de0 - ds0
+    ins_len = int(len(ins))
+
+    if del_len == ins_len and (del_len == 0 or np.array_equal(wt[ds0:de0], ins)):
+        return 0.0
+
+    sw = np.ones(seq_len, dtype=np.float64) if site_weights is None else np.asarray(site_weights, dtype=np.float64)
+    cond, de_mat = numpy_pvvep04_single_mutant_delta_e(
+        h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
+    )
+    inv_sigma = 1.0 / max(float(sigma), 1.0e-3)
+
+    if del_len == ins_len:
+        muts = [(ds0 + t, int(ins[t])) for t in range(del_len) if int(ins[t]) != int(wt[ds0 + t])]
+        if not muts:
+            return 0.0
+        w_eff = float(np.mean([sw[p] for p, _ in muts]))
+        return float(
+            w_eff
+            * numpy_pvvep04_multi_mutant_delta_e(
+                h_i,
+                j_ij,
+                nbr_idx,
+                edge_mask,
+                wt,
+                muts,
+                hopfield_w=hopfield_w,
+                hopfield_gamma_eff=hopfield_gamma_eff,
+                cond_logits=cond,
+            )
+            * inv_sigma
+        )
+
+    def _eval_del(ds: int, de: int) -> float:
+        return _score_pvvep04_tower_deletion_span(
+            h_i,
+            j_ij,
+            nbr_idx,
+            edge_mask,
+            indel_hmm_logits,
+            sw,
+            wt,
+            sigma,
+            ds,
+            de,
+            hopfield_w=hopfield_w,
+            hopfield_gamma_eff=hopfield_gamma_eff,
+        )
+
+    def _eval_ins(pref: int, ins_slice: np.ndarray) -> float:
+        return _score_pvvep04_tower_insertion_span(
+            cond, indel_hmm_logits, ins_aa_logits, sw, wt, sigma, pref, ins_slice
+        )
+
+    radius = max(int(indel_reg_half_win), 0)
+    beta = float(indel_reg_beta)
+    if radius <= 0 or (del_len > 0 and ins_len > 0):
+        sc = 0.0
+        if del_len > 0:
+            sc += _eval_del(ds0, de0)
+        if ins_len > 0:
+            sc += _eval_ins(ds0, ins)
+        return float(sc)
+
+    cand_scores: list[float] = []
+    if del_len > 0 and ins_len == 0:
+        for delta in range(-radius, radius + 1):
+            ds = ds0 + delta
+            de = de0 + delta
+            if ds < 0 or de > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(wt[de0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = de0 - k_sh + t
+                    alt_aa = int(wt[ds0 - k_sh + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+            cand_scores.append(_eval_del(ds, de) + sub_cost)
+    elif ins_len > 0 and del_len == 0:
+        mut_seq = np.concatenate([wt[:ds0], ins, wt[de0:]], axis=0)
+        for delta in range(-radius, radius + 1):
+            p = ds0 + delta
+            if p < 0 or p > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(mut_seq[ds0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = ds0 - k_sh + t
+                    alt_aa = int(mut_seq[ds0 - k_sh + ins_len + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+            ins_slice = mut_seq[p : p + ins_len]
+            cand_scores.append(_eval_ins(p, ins_slice) + sub_cost)
+
+    if not cand_scores:
+        return 0.0
+    arr = np.asarray(cand_scores, dtype=np.float64)
+    scaled = beta * arr
+    m_max = float(np.max(scaled))
+    # Log-mean-exp guarantees strict boundedness: min(arr) <= S_S2 <= max(arr)
+    return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / beta)
+
+
+def _build_synthetic_pvvep04_evo_sample(evo_cfg_dict: dict[str, Any]) -> Any:
+    """Deterministic small synthetic `EvoV4SampleRecord` for fail-closed PyTorch<->NumPy parity."""
+    from .model_v2 import EvoV4SampleRecord
+
+    rng = np.random.Generator(np.random.PCG64(20260404))
+    seq_len = 24
+    k = int(evo_cfg_dict["k_neighbors"])
+    nf = np.zeros((seq_len, PVVEP04_EVO_NODE_IN_DIM), dtype=np.float32)
+    # 5-shell Hellinger sqrt(p)
+    probs = rng.dirichlet(np.ones(NUM_AA_CHANNELS), size=(seq_len, NUM_PHYLO_SHELLS_V4)).astype(np.float32)
+    nf[:, :100] = np.sqrt(probs).reshape(seq_len, 100)
+    nf[:, 100:105] = 1.0
+    nf[:, 105:110] = np.array([0.4, 0.5, 0.7, 0.9, 1.0], dtype=np.float32)
+    nf[:, 110] = 1.15  # N_eff ~= 992
+    nf[:, 111:115] = np.array([0.75, 0.4, 0.05, 0.9], dtype=np.float32)
+    nf[:, 115:117] = 1.0
+    from .constants import compute_evo_v4_cross_shell_jsd_dh_numpy
+
+    jsd4, dh4 = compute_evo_v4_cross_shell_jsd_dh_numpy(probs, np.ones((seq_len, NUM_PHYLO_SHELLS_V4), dtype=np.bool_))
+    nf[:, 117:121] = jsd4
+    nf[:, 121:125] = dh4
+    nf[:, 125:129] = rng.normal(0.0, 0.5, size=(seq_len, 4)).astype(np.float32)
+    nf[:, 129:149] = rng.uniform(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
+    nf[:, 149:169] = rng.uniform(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
+    nf[:, 169:189] = rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
+    nf[:, 189:209] = rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
+    nf[:, 209:229] = rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
+    nf[:, 229] = 1.0
+    nf[:, 230:232] = np.array([0.8, 0.5], dtype=np.float32)
+    pos = np.arange(seq_len, dtype=np.float32)
+    nf[:, 232] = np.exp(-pos / 10.0)
+    nf[:, 233] = np.exp(-pos / 40.0)
+    nf[:, 234] = np.exp(-(seq_len - 1 - pos) / 10.0)
+    nf[:, 235] = np.exp(-(seq_len - 1 - pos) / 40.0)
+    nf[:, 236] = pos / max(seq_len - 1, 1)
+    nf[:, 237] = math.log1p(seq_len) / 8.0
+
+    nbr_idx = np.zeros((seq_len, k), dtype=np.int32)
+    edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+    rev_slot = np.full((seq_len, k), -1, dtype=np.int16)
+    apc_mi = np.zeros((seq_len, k), dtype=np.float32)
+    gdca_frob = np.zeros((seq_len, k), dtype=np.float32)
+    is_local = np.zeros((seq_len, k), dtype=np.float32)
+    slot_maps: list[dict[int, int]] = []
+    for i in range(seq_len):
+        nbrs = [j for j in range(seq_len) if j != i][:k]
+        sm: dict[int, int] = {}
+        for ks, j in enumerate(nbrs):
+            nbr_idx[i, ks] = j
+            edge_mask[i, ks] = True
+            if abs(j - i) <= 6:
+                is_local[i, ks] = 1.0
+            else:
+                apc_mi[i, ks] = 0.25
+                gdca_frob[i, ks] = 0.40
+            sm[j] = ks
+        slot_maps.append(sm)
+    for i in range(seq_len):
+        for ks in range(k):
+            if edge_mask[i, ks]:
+                j = int(nbr_idx[i, ks])
+                rev_slot[i, ks] = np.int16(slot_maps[j].get(i, -1))
+
+    if bool(evo_cfg_dict.get("use_gauss_dca_skip", False)):
+        u_l, v_l, kf_l, kr_l, j_l = [], [], [], [], []
+        for i in range(0, seq_len - 7, 3):
+            j = i + 7
+            kf = slot_maps[i].get(j, -1)
+            kr = slot_maps[j].get(i, -1)
+            if kf >= 0 and kr >= 0:
+                u_l.append(i)
+                v_l.append(j)
+                kf_l.append(kf)
+                kr_l.append(kr)
+                jm = rng.normal(0.0, 0.2, size=(20, 20)).astype(np.float32)
+                jm -= jm.mean(axis=-1, keepdims=True)
+                jm -= jm.mean(axis=-2, keepdims=True)
+                j_l.append(jm)
+        gdca_u = np.asarray(u_l, dtype=np.int32)
+        gdca_v = np.asarray(v_l, dtype=np.int32)
+        gdca_kf = np.asarray(kf_l, dtype=np.int16)
+        gdca_kr = np.asarray(kr_l, dtype=np.int16)
+        gdca_j = np.stack(j_l, axis=0) if j_l else np.zeros((0, 20, 20), dtype=np.float32)
+    else:
+        gdca_u = np.zeros((0,), dtype=np.int32)
+        gdca_v = np.zeros((0,), dtype=np.int32)
+        gdca_kf = np.zeros((0,), dtype=np.int16)
+        gdca_kr = np.zeros((0,), dtype=np.int16)
+        gdca_j = np.zeros((0, 20, 20), dtype=np.float32)
+
+    aa = rng.integers(0, 20, size=seq_len, dtype=np.uint8)
+    return EvoV4SampleRecord(
+        accession="SYN_PVVEP04_EVO",
+        stratum=0,
+        aux_flags=0,
+        has_msa=True,
+        n_eff_full=992.0,
+        seq_len=seq_len,
+        node_feat=nf,
+        nbr_idx=nbr_idx,
+        edge_mask=edge_mask,
+        rev_edge_slot=rev_slot,
+        apc_mi_val=apc_mi,
+        gauss_dca_frob=gdca_frob,
+        is_local_seq=is_local,
+        gdca_u=gdca_u,
+        gdca_v=gdca_v,
+        gdca_k_fwd=gdca_kf,
+        gdca_k_rev=gdca_kr,
+        gdca_j=gdca_j,
+        aa_u8=aa,
+        homolog_aa_u8=np.full((8, seq_len), 20, dtype=np.uint8),
+        homolog_valid=np.zeros((8,), dtype=np.bool_),
+        deep_aa_target=np.zeros((seq_len, 20), dtype=np.float32),
+        deep_msa_valid=np.zeros(seq_len, dtype=np.bool_),
+        deep_t_jet=np.zeros(seq_len, dtype=np.float32),
+        indel_hmm_trans=np.zeros((seq_len, 4), dtype=np.float32),
+        indel_hmm_valid=np.zeros(seq_len, dtype=np.uint8),
+        indel_ins_aa_u8=np.zeros((seq_len, 20), dtype=np.uint8),
+        aux_site_flags=np.zeros(seq_len, dtype=np.uint16),
+        msa_col_masked=np.zeros(seq_len, dtype=np.bool_),
+        is_superres_tier=False,
+        is_masked_view=False,
+        aux_cont=np.zeros((seq_len, 4), dtype=np.float32),
+        pvtopo_target=np.zeros((seq_len, 13), dtype=np.float32),
+        phylo_kingdom_rate=np.zeros((seq_len, 2), dtype=np.float32),
+        burial_hse_target=np.zeros((seq_len, 2), dtype=np.float32),
+        dssp_ss_target=np.zeros(seq_len, dtype=np.uint8),
+        coord_mask_3d=np.zeros(seq_len, dtype=np.bool_),
+        gnm_dynamics_target=np.zeros((seq_len, 3), dtype=np.float32),
+        phys_ddg_target=np.zeros((seq_len, 20), dtype=np.float32),
+    )
+
+
+def _verify_pvvep04_pytorch_vs_numpy_parity(
+    *,
+    mmap_model: MmapPvvep04Model,
+    s3d_ref_cfg: dict[str, Any] | None,
+    s3d_state_dicts: list[dict[str, np.ndarray]],
+    s3d_samples: list[Any],
+    evo_ref_cfg: dict[str, Any] | None,
+    evo_state_dicts: list[dict[str, np.ndarray]],
+    evo_samples: list[Any],
+    parity_tol: float,
+) -> dict[str, Any]:
+    import torch
+    from .model_v2 import (
+        EvoTowerV4,
+        EvoTowerV4Config,
+        Struct3dTowerV2,
+        Struct3dTowerV2Config,
+        collate_evo_v4_batch,
+        collate_struct3d_v2_batch,
+    )
+
+    report: dict[str, Any] = {"parity_tol": float(parity_tol)}
+    if s3d_ref_cfg is not None and s3d_samples:
+        cfg_s = Struct3dTowerV2Config.from_dict(s3d_ref_cfg)
+        models_s: list[Struct3dTowerV2] = []
+        for sd in s3d_state_dicts:
+            m = Struct3dTowerV2(cfg_s)
+            m.load_state_dict({k: torch.from_numpy(v.copy()) for k, v in sd.items()}, strict=False)
+            m.eval()
+            models_s.append(m)
+        max_h, max_j, max_hmm, max_ins = 0.0, 0.0, 0.0, 0.0
+        for s in s3d_samples:
+            b = collate_struct3d_v2_batch([s])
+            with torch.no_grad():
+                outs = [m(b, return_aux=False) for m in models_s]
+            h_pt = np.mean([o.h_i[0, : s.query_len].numpy() for o in outs], axis=0)
+            j_pt = np.mean([o.J_ij[0, : s.query_len].numpy() for o in outs], axis=0)
+            hmm_pt = np.mean([o.indel_hmm_logits[0, : s.query_len].numpy() for o in outs], axis=0)
+            ins_pt = np.mean([o.ins_aa_logits[0, : s.query_len].numpy() for o in outs], axis=0)
+            h_np, j_np, hmm_np, ins_np = numpy_infer_pvvep04_struct3d(
+                mmap_model,
+                base_node_feat=s.base_node_feat,
+                coord_n_ca_c_o=s.coord_n_ca_c_o,
+                coord_mask=s.coord_mask,
+                torsion_pair_contig=s.torsion_pair_contig,
+                query_len=s.query_len,
+                nbr_idx=s.nbr_idx,
+                edge_mask=s.edge_mask,
+                has_3d_edge=s.has_3d_edge,
+                rev_edge_slot=s.rev_edge_slot,
+                same_chain=s.same_chain,
+            )
+            max_h = max(max_h, float(np.max(np.abs(h_pt - h_np))))
+            max_j = max(max_j, float(np.max(np.abs(j_pt - j_np))))
+            max_hmm = max(max_hmm, float(np.max(np.abs(hmm_pt - hmm_np))))
+            max_ins = max(max_ins, float(np.max(np.abs(ins_pt - ins_np))))
+        report["struct3d"] = {
+            "max_abs_h_diff": max_h,
+            "max_abs_j_diff": max_j,
+            "max_abs_indel_hmm_diff": max_hmm,
+            "max_abs_ins_aa_diff": max_ins,
+        }
+        if max(max_h, max_j, max_hmm, max_ins) > parity_tol:
+            raise AssertionError(f"PVVEP04 Struct3D parity exceeded {parity_tol}: {report['struct3d']}")
+
+    if evo_ref_cfg is not None and evo_samples:
+        cfg_e = EvoTowerV4Config.from_dict(evo_ref_cfg)
+        models_e: list[EvoTowerV4] = []
+        for sd in evo_state_dicts:
+            m = EvoTowerV4(cfg_e)
+            m.load_state_dict({k: torch.from_numpy(v.copy()) for k, v in sd.items()}, strict=False)
+            m.eval()
+            models_e.append(m)
+        max_h, max_j, max_hop, max_de, max_hmm, max_ins = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        for s in evo_samples:
+            b = collate_evo_v4_batch([s])
+            with torch.no_grad():
+                outs = [m(b, return_aux=False, materialize_dense_j=True) for m in models_e]
+            h_pt = np.mean([o.h_i[0, : s.seq_len].numpy() for o in outs], axis=0)
+            j_pt = np.mean([o.J_ij[0, : s.seq_len].numpy() for o in outs], axis=0)
+            hmm_pt = np.mean([o.indel_hmm_logits[0, : s.seq_len].numpy() for o in outs], axis=0)
+            ins_pt = np.mean([o.ins_aa_logits[0, : s.seq_len].numpy() for o in outs], axis=0)
+            from .model_v2 import compute_evo_v4_conditional_and_rms_padded
+
+            de_pt_list = [compute_evo_v4_conditional_and_rms_padded(o, b)[1][0, : s.seq_len].numpy() for o in outs]
+            de_pt = np.mean(de_pt_list, axis=0)
+
+            h_np, j_np, hop_w_np, hop_g_np, hmm_np, ins_np = numpy_infer_pvvep04_evo(
+                mmap_model,
+                node_feat=s.node_feat,
+                nbr_idx=s.nbr_idx,
+                edge_mask=s.edge_mask,
+                rev_edge_slot=s.rev_edge_slot,
+                apc_mi_val=s.apc_mi_val,
+                gauss_dca_frob=s.gauss_dca_frob,
+                is_local_seq=s.is_local_seq,
+                gdca_u=s.gdca_u,
+                gdca_v=s.gdca_v,
+                gdca_k_fwd=s.gdca_k_fwd,
+                gdca_k_rev=s.gdca_k_rev,
+                gdca_j=s.gdca_j,
+            )
+            _, de_np = numpy_pvvep04_single_mutant_delta_e(
+                h_np,
+                j_np,
+                s.nbr_idx,
+                s.edge_mask,
+                s.aa_u8,
+                hopfield_w=hop_w_np,
+                hopfield_gamma_eff=hop_g_np,
+            )
+            max_h = max(max_h, float(np.max(np.abs(h_pt - h_np))))
+            max_j = max(max_j, float(np.max(np.abs(j_pt - j_np))))
+            max_de = max(max_de, float(np.max(np.abs(de_pt - de_np))))
+            max_hmm = max(max_hmm, float(np.max(np.abs(hmm_pt - hmm_np))))
+            max_ins = max(max_ins, float(np.max(np.abs(ins_pt - ins_np))))
+            if len(outs) == 1:
+                hw_pt = outs[0].hopfield_w[0, : s.seq_len].numpy()
+                max_hop = max(max_hop, float(np.max(np.abs(hw_pt - hop_w_np))))
+        report["evo_v4"] = {
+            "max_abs_h_diff": max_h,
+            "max_abs_j_diff": max_j,
+            "max_abs_hopfield_w_diff": max_hop,
+            "max_abs_delta_e_diff": max_de,
+            "max_abs_indel_hmm_diff": max_hmm,
+            "max_abs_ins_aa_diff": max_ins,
+        }
+        if max(max_h, max_j, max_hop, max_de, max_hmm, max_ins) > parity_tol:
+            raise AssertionError(f"PVVEP04 EvoTowerV4 parity exceeded {parity_tol}: {report['evo_v4']}")
+    return report
+
+
+def export_pvvep04_binary(
+    *,
+    struct3d_checkpoints: list[str | Path] | None = None,
+    evo_checkpoints: list[str | Path] | None = None,
+    out_path: str | Path,
+    fusion_weight: float = PVVEP04_DEFAULT_FUSION_WEIGHT,
+    neff_ramp_k: float = PVVEP04_DEFAULT_NEFF_RAMP_K,
+    rms_eps: float = PVVEP04_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP04_DEFAULT_RMS_MIN_SCALE,
+    fusion_cons_lambda: float = PVVEP04_DEFAULT_FUSION_CONS_LAMBDA,
+    boltz_wt_gamma0: float = PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
+    indel_reg_beta: float = PVVEP04_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
+    use_raw_weights: bool = False,
+    verify_struct3d_samples: list[Any] | None = None,
+    verify_evo_samples: list[Any] | None = None,
+    auto_synthetic_verify: bool = True,
+    out_meta_json: str | Path | None = None,
+    parity_tol: float = 5.0e-5,
+    max_file_bytes: int = PVVEP04_MAX_FILE_BYTES,
+    model_license: str = "CC-BY-NC-4.0",
+) -> dict[str, Any]:
+    """Exports clean-break 64B-aligned `PVVEP04` (`Struct3dTowerV2` + `EvoTowerV4`, 0 aux heads, <= 16 MiB)."""
+    s3d_paths = [Path(p) for p in (struct3d_checkpoints or ())]
+    evo_paths = [Path(p) for p in (evo_checkpoints or ())]
+    if not s3d_paths and not evo_paths:
+        raise ValueError("export_pvvep04_binary requires at least one struct3d or evo checkpoint")
+    if len(s3d_paths) > PVVEP04_MAX_MEMBERS or len(evo_paths) > PVVEP04_MAX_MEMBERS:
+        raise ValueError(f"PVVEP04 supports at most {PVVEP04_MAX_MEMBERS} members per tower")
+
+    flags = 0
+    payload = bytearray()
+
+    s3d_ref_cfg: dict[str, Any] | None = None
+    s3d_raw_sds: list[dict[str, np.ndarray]] = []
+    s3d_payload_offset = 0
+    s3d_stride = 0
+    if s3d_paths:
+        flags |= PVVEP04_FLAG_HAS_STRUCT3D
+        for idx, p in enumerate(s3d_paths):
+            cfg, sd = load_checkpoint_weights_for_export(
+                p, use_raw_weights=use_raw_weights, expected_arch="pvvep02_struct3d"
+            )
+            if s3d_ref_cfg is None:
+                s3d_ref_cfg = cfg
+            else:
+                for k in ("hidden_dim", "msg_dim", "ffn_dim", "j_head_hidden", "global_ctx_bottleneck", "num_layers", "k_neighbors", "partner_k_neighbors", "max_partner_nodes", "num_rbf", "max_rel_pos"):
+                    if int(cfg[k]) != int(s3d_ref_cfg[k]):
+                        raise ValueError(f"Struct3d member {idx} mismatch on {k}")
+            s3d_raw_sds.append(sd)
+        assert s3d_ref_cfg is not None
+        s3d_edge_in = compute_pvvep02_struct3d_edge_in_dim(int(s3d_ref_cfg["num_rbf"]), int(s3d_ref_cfg["max_rel_pos"]))
+        s3d_specs = _tensor_specs_for_pvvep02_struct3d(
+            hidden_dim=int(s3d_ref_cfg["hidden_dim"]),
+            msg_dim=int(s3d_ref_cfg["msg_dim"]),
+            ffn_dim=int(s3d_ref_cfg["ffn_dim"]),
+            j_head_hidden=int(s3d_ref_cfg["j_head_hidden"]),
+            global_ctx_bottleneck=int(s3d_ref_cfg["global_ctx_bottleneck"]),
+            num_layers=int(s3d_ref_cfg["num_layers"]),
+            node_in_dim=PVVEP02_STRUCT3D_NODE_IN_DIM,
+            edge_in_dim=s3d_edge_in,
+        )
+        _, s3d_stride = compute_member_layout(s3d_specs)
+        s3d_payload_offset = PVVEP04_HEADER_BYTES + len(payload)
+        for idx, sd in enumerate(s3d_raw_sds):
+            _pack_member_into_payload(payload, sd, s3d_specs, s3d_stride, f"s3d[{idx}]")
+
+    evo_ref_cfg: dict[str, Any] | None = None
+    evo_raw_sds: list[dict[str, np.ndarray]] = []
+    evo_payload_offset = 0
+    evo_stride = 0
+    use_gdca_skip = False
+    if evo_paths:
+        flags |= PVVEP04_FLAG_HAS_EVO
+        for idx, p in enumerate(evo_paths):
+            cfg, sd = load_checkpoint_weights_for_export(
+                p, use_raw_weights=use_raw_weights, expected_arch="pvvep04_evo"
+            )
+            if evo_ref_cfg is None:
+                evo_ref_cfg = cfg
+            else:
+                for k in ("hidden_dim", "msg_dim", "ffn_dim", "j_head_hidden", "global_ctx_bottleneck", "num_layers", "k_neighbors", "max_rel_pos", "j_low_rank", "hopfield_rank"):
+                    if int(cfg[k]) != int(evo_ref_cfg[k]):
+                        raise ValueError(f"EvoV4 member {idx} mismatch on {k}")
+                if bool(cfg.get("use_gauss_dca_skip", False)) != bool(evo_ref_cfg.get("use_gauss_dca_skip", False)):
+                    raise ValueError(f"EvoV4 member {idx} mismatch on use_gauss_dca_skip")
+            evo_raw_sds.append(sd)
+        assert evo_ref_cfg is not None
+        use_gdca_skip = bool(evo_ref_cfg.get("use_gauss_dca_skip", False))
+        if use_gdca_skip:
+            flags |= PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP
+        evo_edge_in = compute_pvvep04_evo_edge_in_dim(int(evo_ref_cfg["max_rel_pos"]))
+        evo_specs = _tensor_specs_for_pvvep04_evo(
+            hidden_dim=int(evo_ref_cfg["hidden_dim"]),
+            msg_dim=int(evo_ref_cfg["msg_dim"]),
+            ffn_dim=int(evo_ref_cfg["ffn_dim"]),
+            j_head_hidden=int(evo_ref_cfg["j_head_hidden"]),
+            global_ctx_bottleneck=int(evo_ref_cfg["global_ctx_bottleneck"]),
+            num_layers=int(evo_ref_cfg["num_layers"]),
+            node_in_dim=PVVEP04_EVO_NODE_IN_DIM,
+            edge_in_dim=evo_edge_in,
+            j_low_rank=int(evo_ref_cfg.get("j_low_rank", PVVEP04_DEFAULT_J_LOW_RANK)),
+            hopfield_rank=int(evo_ref_cfg.get("hopfield_rank", PVVEP04_DEFAULT_HOPFIELD_RANK)),
+            pssm_skip_hidden=int(evo_ref_cfg.get("pssm_skip_hidden", PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN)),
+            clade_skip_hidden=int(evo_ref_cfg.get("clade_skip_hidden", PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN)),
+            boltz_skip_hidden=int(evo_ref_cfg.get("boltz_skip_hidden", PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN)),
+            use_gauss_dca_skip=use_gdca_skip,
+            gauss_dca_skip_hidden=int(evo_ref_cfg.get("gauss_dca_skip_hidden", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
+        )
+        _, evo_stride = compute_member_layout(evo_specs)
+        evo_payload_offset = PVVEP04_HEADER_BYTES + len(payload)
+        for idx, sd in enumerate(evo_raw_sds):
+            export_sd = _prepare_evo_v4_export_state_dict(sd, use_gauss_dca_skip=use_gdca_skip)
+            _pack_member_into_payload(payload, export_sd, evo_specs, evo_stride, f"evo_v4[{idx}]")
+
+    payload_bytes = bytes(payload)
+    total_file_bytes = PVVEP04_HEADER_BYTES + len(payload_bytes)
+    if max_file_bytes > 0 and total_file_bytes > max_file_bytes:
+        raise ValueError(
+            f"PVVEP04 binary size {total_file_bytes} B ({total_file_bytes / (1024**2):.2f} MiB) "
+            f"exceeds budget {max_file_bytes} B ({max_file_bytes / (1024**2):.2f} MiB)"
+        )
+
+    header = Pvvep04Header(
+        flags=flags,
+        payload_offset=PVVEP04_HEADER_BYTES,
+        payload_bytes=len(payload_bytes),
+        s3d_payload_offset=s3d_payload_offset,
+        s3d_member_stride_bytes=s3d_stride,
+        evo_payload_offset=evo_payload_offset,
+        evo_member_stride_bytes=evo_stride,
+        payload_crc32c=crc32c(payload_bytes),
+        header_crc32c=0,
+        payload_sha256=hashlib.sha256(payload_bytes).digest(),
+        num_members_3d=len(s3d_paths),
+        s3d_hidden_dim=int(s3d_ref_cfg["hidden_dim"]) if s3d_ref_cfg else 0,
+        s3d_msg_dim=int(s3d_ref_cfg["msg_dim"]) if s3d_ref_cfg else 0,
+        s3d_ffn_dim=int(s3d_ref_cfg["ffn_dim"]) if s3d_ref_cfg else 0,
+        s3d_j_head_hidden=int(s3d_ref_cfg["j_head_hidden"]) if s3d_ref_cfg else 0,
+        s3d_global_ctx_bottleneck=int(s3d_ref_cfg["global_ctx_bottleneck"]) if s3d_ref_cfg else 0,
+        s3d_num_layers=int(s3d_ref_cfg["num_layers"]) if s3d_ref_cfg else 0,
+        s3d_k_neighbors=int(s3d_ref_cfg["k_neighbors"]) if s3d_ref_cfg else 0,
+        s3d_partner_k_neighbors=int(s3d_ref_cfg["partner_k_neighbors"]) if s3d_ref_cfg else 0,
+        s3d_max_partner_nodes=int(s3d_ref_cfg["max_partner_nodes"]) if s3d_ref_cfg else 0,
+        s3d_num_rbf=int(s3d_ref_cfg["num_rbf"]) if s3d_ref_cfg else 0,
+        s3d_max_rel_pos=int(s3d_ref_cfg["max_rel_pos"]) if s3d_ref_cfg else 0,
+        s3d_node_in_dim=PVVEP02_STRUCT3D_NODE_IN_DIM if s3d_ref_cfg else 0,
+        s3d_edge_in_dim=(
+            compute_pvvep02_struct3d_edge_in_dim(int(s3d_ref_cfg["num_rbf"]), int(s3d_ref_cfg["max_rel_pos"]))
+            if s3d_ref_cfg
+            else 0
+        ),
+        s3d_num_indel_hmm_channels=NUM_INDEL_HMM_CHANNELS if s3d_ref_cfg else 0,
+        s3d_aux_exported=0,
+        s3d_rbf_d_min=float(s3d_ref_cfg.get("rbf_d_min", VEP_RBF_D_MIN)) if s3d_ref_cfg else 0.0,
+        s3d_rbf_d_max=float(s3d_ref_cfg.get("rbf_d_max", VEP_RBF_D_MAX)) if s3d_ref_cfg else 0.0,
+        s3d_partner_cutoff_angstrom=(
+            float(s3d_ref_cfg.get("partner_cutoff_angstrom", PVVEP02_DEFAULT_PARTNER_CUTOFF_ANGSTROM))
+            if s3d_ref_cfg
+            else 0.0
+        ),
+        s3d_ln_eps=float(s3d_ref_cfg.get("ln_eps", PVVEP_DEFAULT_LN_EPS)) if s3d_ref_cfg else 0.0,
+        num_members_evo=len(evo_paths),
+        evo_hidden_dim=int(evo_ref_cfg["hidden_dim"]) if evo_ref_cfg else 0,
+        evo_msg_dim=int(evo_ref_cfg["msg_dim"]) if evo_ref_cfg else 0,
+        evo_ffn_dim=int(evo_ref_cfg["ffn_dim"]) if evo_ref_cfg else 0,
+        evo_j_head_hidden=int(evo_ref_cfg["j_head_hidden"]) if evo_ref_cfg else 0,
+        evo_global_ctx_bottleneck=int(evo_ref_cfg["global_ctx_bottleneck"]) if evo_ref_cfg else 0,
+        evo_num_layers=int(evo_ref_cfg["num_layers"]) if evo_ref_cfg else 0,
+        evo_k_neighbors=int(evo_ref_cfg["k_neighbors"]) if evo_ref_cfg else 0,
+        evo_node_in_dim=PVVEP04_EVO_NODE_IN_DIM if evo_ref_cfg else 0,
+        evo_edge_in_dim=(
+            compute_pvvep04_evo_edge_in_dim(int(evo_ref_cfg["max_rel_pos"])) if evo_ref_cfg else 0
+        ),
+        evo_max_rel_pos=int(evo_ref_cfg["max_rel_pos"]) if evo_ref_cfg else 0,
+        evo_j_low_rank=int(evo_ref_cfg.get("j_low_rank", PVVEP04_DEFAULT_J_LOW_RANK)) if evo_ref_cfg else 0,
+        evo_hopfield_rank=int(evo_ref_cfg.get("hopfield_rank", PVVEP04_DEFAULT_HOPFIELD_RANK)) if evo_ref_cfg else 0,
+        evo_pssm_skip_hidden=(
+            int(evo_ref_cfg.get("pssm_skip_hidden", PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN)) if evo_ref_cfg else 0
+        ),
+        evo_clade_skip_hidden=(
+            int(evo_ref_cfg.get("clade_skip_hidden", PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN)) if evo_ref_cfg else 0
+        ),
+        evo_boltz_skip_hidden=(
+            int(evo_ref_cfg.get("boltz_skip_hidden", PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN)) if evo_ref_cfg else 0
+        ),
+        evo_gauss_dca_skip_hidden=(
+            int(evo_ref_cfg.get("gauss_dca_skip_hidden", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN))
+            if (evo_ref_cfg and use_gdca_skip)
+            else 0
+        ),
+        evo_aux_exported=0,
+        evo_ln_eps=float(evo_ref_cfg.get("ln_eps", PVVEP_DEFAULT_LN_EPS)) if evo_ref_cfg else 0.0,
+        evo_pssm_skip_eps=(
+            float(evo_ref_cfg.get("pssm_skip_eps", PVVEP04_DEFAULT_PSSM_SKIP_EPS)) if evo_ref_cfg else 0.0
+        ),
+        evo_pssm_skip_max_scale=(
+            float(evo_ref_cfg.get("pssm_skip_max_scale", PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
+        ),
+        evo_clade_skip_max_scale=(
+            float(evo_ref_cfg.get("clade_skip_max_scale", PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
+        ),
+        evo_boltz_skip_max_scale=(
+            float(evo_ref_cfg.get("boltz_skip_max_scale", PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
+        ),
+        evo_gauss_dca_skip_max_scale=(
+            float(evo_ref_cfg.get("gauss_dca_skip_max_scale", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE))
+            if (evo_ref_cfg and use_gdca_skip)
+            else 0.0
+        ),
+        evo_ctmc_k=float(evo_ref_cfg.get("ctmc_k", PVVEP04_DEFAULT_CTMC_K)) if evo_ref_cfg else 0.0,
+        evo_js_shrink_k=float(evo_ref_cfg.get("js_shrink_k", PVVEP04_DEFAULT_JS_SHRINK_K)) if evo_ref_cfg else 0.0,
+        evo_reserved_f32=0.0,
+        ensemble_combine_mode=PVVEP04_ENSEMBLE_MEAN_POTTS,
+        weight_dtype=PVVEP04_WEIGHT_DTYPE_FP32_BLIS,
+        indel_reg_half_win=int(indel_reg_half_win),
+        fusion_weight=float(fusion_weight),
+        neff_ramp_k=float(neff_ramp_k),
+        rms_eps=float(rms_eps),
+        rms_min_scale=float(rms_min_scale),
+        fusion_cons_lambda=float(fusion_cons_lambda),
+        boltz_wt_gamma0=float(boltz_wt_gamma0),
+        indel_reg_beta=float(indel_reg_beta),
+    )
+    packed_hdr = header.pack()
+
+    s3d_verify = list(verify_struct3d_samples) if verify_struct3d_samples else []
+    evo_verify = list(verify_evo_samples) if verify_evo_samples else []
+    if auto_synthetic_verify:
+        if s3d_ref_cfg is not None and not s3d_verify:
+            s3d_verify = [_build_synthetic_pvvep02_struct3d_sample(s3d_ref_cfg)]
+        if evo_ref_cfg is not None and not evo_verify:
+            evo_verify = [_build_synthetic_pvvep04_evo_sample(evo_ref_cfg)]
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f".tmp_{out_p.name}.{os.getpid()}")
+    parity_report: dict[str, Any] = {}
+    try:
+        with open(tmp_p, "wb") as fh:
+            fh.write(packed_hdr)
+            fh.write(payload_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with MmapPvvep04Model(tmp_p, verify_checksums=True) as mmap_model:
+            if s3d_verify or evo_verify:
+                parity_report = _verify_pvvep04_pytorch_vs_numpy_parity(
+                    mmap_model=mmap_model,
+                    s3d_ref_cfg=s3d_ref_cfg,
+                    s3d_state_dicts=s3d_raw_sds,
+                    s3d_samples=s3d_verify,
+                    evo_ref_cfg=evo_ref_cfg,
+                    evo_state_dicts=evo_raw_sds,
+                    evo_samples=evo_verify,
+                    parity_tol=parity_tol,
+                )
+        os.replace(tmp_p, out_p)
+        _fsync_parent_dir(out_p)
+    except BaseException:
+        if tmp_p.exists():
+            tmp_p.unlink(missing_ok=True)
+        raise
+
+    full_sha256 = _sha256_file_stream(out_p)
+    with MmapPvvep04Model(out_p, verify_checksums=True) as final_m:
+        meta = final_m.header.to_metadata_dict()
+    meta["file_bytes"] = out_p.stat().st_size
+    meta["file_sha256_hex"] = full_sha256
+    meta["weights_source"] = "raw" if use_raw_weights else "ema_if_present"
+    meta["struct3d_checkpoints"] = [str(p) for p in s3d_paths]
+    meta["evo_checkpoints"] = [str(p) for p in evo_paths]
+    meta["model_license"] = model_license
+    meta["license_document"] = "LICENSE-MODEL.md"
+    meta["commercial_license_contact"] = "support@rexceltech.com"
+    meta["parity"] = parity_report
+    if out_meta_json is not None:
+        _write_json_atomic(out_meta_json, meta)
+    return meta
+
+
 def _cli() -> None:
     parser = argparse.ArgumentParser(
         description="Export PVVEP01 (--checkpoints) or PVVEP02 (--struct3d-checkpoints / --evo-checkpoints) to 64B-aligned BLIS binary."
@@ -4529,16 +6690,155 @@ def _cli() -> None:
         default="CC-BY-NC-4.0",
         help="SPDX license identifier stamped into exported metadata JSON (default: CC-BY-NC-4.0)",
     )
+    parser.add_argument(
+        "--format",
+        choices=("auto", "pvvep02", "pvvep04"),
+        default="auto",
+        help="Output dual-tower binary format (default: auto-detect pvvep04 when evo_checkpoints has pvvep04_evo)",
+    )
+    parser.add_argument(
+        "--boltz-wt-gamma0",
+        type=float,
+        default=PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
+        help=f"PVVEP04 Bayesian WT prior gamma0 (default: {PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0})",
+    )
+    parser.add_argument(
+        "--indel-reg-beta",
+        type=float,
+        default=PVVEP04_DEFAULT_INDEL_REG_BETA,
+        help=f"PVVEP04 S2 indel Boltzmann register inverse temperature beta (default: {PVVEP04_DEFAULT_INDEL_REG_BETA})",
+    )
+    parser.add_argument(
+        "--indel-reg-half-win",
+        type=int,
+        default=PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
+        help=f"PVVEP04 S2 indel register shift half-window R (default: {PVVEP04_DEFAULT_INDEL_REG_HALF_WIN})",
+    )
     args = parser.parse_args()
 
     is_v1 = bool(args.checkpoints)
     is_v2 = bool(args.struct3d_checkpoints or args.evo_checkpoints)
     if is_v1 == is_v2:
         parser.error(
-            "Specify either --checkpoints (for PVVEP01) OR --struct3d-checkpoints / --evo-checkpoints (for PVVEP02), not both or neither."
+            "Specify either --checkpoints (for PVVEP01) OR --struct3d-checkpoints / --evo-checkpoints (for PVVEP02/04), not both or neither."
         )
 
     if is_v2:
+        # Auto-detect PVVEP04 when --format pvvep04 or when evo checkpoint has model_arch == pvvep04_evo
+        use_v4 = args.format == "pvvep04"
+        if args.format == "auto" and args.evo_checkpoints:
+            first_evo_cfg, _ = load_checkpoint_weights_for_export(
+                args.evo_checkpoints[0], use_raw_weights=args.use_raw_weights
+            )
+            if first_evo_cfg.get("model_arch") == "pvvep04_evo":
+                use_v4 = True
+
+        if use_v4:
+            s3d_samples_v4: list[Any] = []
+            evo_samples_v4: list[Any] = []
+            if args.shards_dir is not None:
+                from .constants import AuxPresenceFlags
+                from .dataset import PvvshdCorpus
+                from .features import ModalityDropoutConfig
+                from .model_v2 import (
+                    EvoTowerV4Config,
+                    Struct3dTowerV2Config,
+                    build_evo_v4_sample_numpy,
+                    build_struct3d_v2_sample_numpy,
+                )
+
+                s3d_cfg_v4 = (
+                    Struct3dTowerV2Config.from_dict(
+                        load_checkpoint_weights_for_export(
+                            args.struct3d_checkpoints[0],
+                            use_raw_weights=args.use_raw_weights,
+                            expected_arch="pvvep02_struct3d",
+                        )[0]
+                    )
+                    if args.struct3d_checkpoints
+                    else None
+                )
+                evo_cfg_v4 = (
+                    EvoTowerV4Config.from_dict(
+                        load_checkpoint_weights_for_export(
+                            args.evo_checkpoints[0],
+                            use_raw_weights=args.use_raw_weights,
+                            expected_arch="pvvep04_evo",
+                        )[0]
+                    )
+                    if args.evo_checkpoints
+                    else None
+                )
+                folds_arg = {args.val_fold} if args.val_fold >= 0 else None
+                drop_cfg = ModalityDropoutConfig()
+                with PvvshdCorpus(args.shards_dir, folds=folds_arg) as corpus:
+                    chosen_s3d = None
+                    chosen_evo = None
+                    for i in range(min(len(corpus), 256)):
+                        s = corpus[i]
+                        rec = s.record
+                        flags_r = int(rec["aux_flags"])
+                        has_3d = (flags_r & int(AuxPresenceFlags.HAS_3D_COORDS)) != 0
+                        has_msa = (flags_r & int(AuxPresenceFlags.HAS_MSA)) != 0
+                        seq_len = int(rec["seq_len"])
+                        if s3d_cfg_v4 is not None and has_3d and seq_len <= 256 and chosen_s3d is None:
+                            chosen_s3d = s
+                        if evo_cfg_v4 is not None and has_msa and seq_len <= 256 and chosen_evo is None:
+                            chosen_evo = s
+                        if (s3d_cfg_v4 is None or chosen_s3d is not None) and (
+                            evo_cfg_v4 is None or chosen_evo is not None
+                        ):
+                            break
+                    if s3d_cfg_v4 is not None and chosen_s3d is not None:
+                        s3d_samples_v4.append(
+                            build_struct3d_v2_sample_numpy(
+                                chosen_s3d,
+                                is_training=False,
+                                model_cfg=s3d_cfg_v4,
+                                dropout_cfg=drop_cfg,
+                                partner_dropout_prob=0.0,
+                                pocket_dropout_prob=0.0,
+                            )
+                        )
+                    if evo_cfg_v4 is not None and chosen_evo is not None:
+                        evo_samples_v4.append(
+                            build_evo_v4_sample_numpy(
+                                chosen_evo,
+                                is_training=False,
+                                model_cfg=evo_cfg_v4,
+                                dropout_cfg=drop_cfg,
+                                boltz_wt_gamma0=args.boltz_wt_gamma0,
+                            )
+                        )
+                    del chosen_s3d, chosen_evo
+
+            cons_lam = (
+                PVVEP04_DEFAULT_FUSION_CONS_LAMBDA
+                if args.fusion_cons_lambda is None
+                else float(args.fusion_cons_lambda)
+            )
+            meta_v4 = export_pvvep04_binary(
+                struct3d_checkpoints=args.struct3d_checkpoints,
+                evo_checkpoints=args.evo_checkpoints,
+                out_path=args.out,
+                fusion_weight=args.fusion_weight,
+                neff_ramp_k=args.neff_ramp_k,
+                rms_eps=args.rms_eps,
+                rms_min_scale=args.rms_min_scale,
+                fusion_cons_lambda=cons_lam,
+                boltz_wt_gamma0=args.boltz_wt_gamma0,
+                indel_reg_beta=args.indel_reg_beta,
+                indel_reg_half_win=args.indel_reg_half_win,
+                use_raw_weights=args.use_raw_weights,
+                verify_struct3d_samples=s3d_samples_v4 or None,
+                verify_evo_samples=evo_samples_v4 or None,
+                out_meta_json=args.out_meta_json,
+                parity_tol=args.parity_tol,
+                model_license=args.model_license,
+            )
+            print(json.dumps(meta_v4, indent=2))
+            return
+
         s3d_samples: list[Any] = []
         evo_samples: list[Any] = []
         if args.shards_dir is not None:

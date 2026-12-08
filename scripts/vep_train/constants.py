@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Bit-exact PVVSHD01/PVVSHD02/PVVSHD03 binary layout constants, numpy dtypes, domain enums, and CRC-32C."""
+"""Bit-exact PVVSHD01/PVVSHD02/PVVSHD03/PVVSHD04 binary layout constants, numpy dtypes, domain enums, and CRC-32C."""
 
 from __future__ import annotations
 
 from enum import Enum, IntEnum, IntFlag
+import math
 import struct
 from typing import Any
 import numpy as np
@@ -14,26 +15,38 @@ PVVSHD_V2_MAGIC: bytes = b"PVVSHD02"
 PVVSHD_V2_VERSION: int = 2
 PVVSHD_V3_MAGIC: bytes = b"PVVSHD03"
 PVVSHD_V3_VERSION: int = 3
+PVVSHD_V4_MAGIC: bytes = b"PVVSHD04"
+PVVSHD_V4_VERSION: int = 4
 PVVSHD_SECTION_ALIGN: int = 64
 PVVSHD_HEADER_BYTES: int = 1024
+PVVSHD_V4_HEADER_BYTES: int = 2048
 PVVSHD_RECORD_BYTES: int = 192
 PVVSHD_V2_RECORD_BYTES: int = 256
 PVVSHD_V3_RECORD_BYTES: int = PVVSHD_V2_RECORD_BYTES
+PVVSHD_V4_RECORD_BYTES: int = 320
 PVVSHD_SECTION_DESC_BYTES: int = 24
 PVVSHD_NUM_SECTIONS: int = 22
 PVVSHD_V2_NUM_SECTIONS: int = 33
 PVVSHD_V2_RESERVED_TAIL_BYTES: int = 104
 PVVSHD_V3_NUM_SECTIONS: int = 35
 PVVSHD_V3_RESERVED_TAIL_BYTES: int = 56
+PVVSHD_V4_NUM_SECTIONS: int = 44
+PVVSHD_V4_RESERVED_TAIL_BYTES: int = 864
 
 MIN_VEP_SEQ_LEN: int = 32
 MAX_VEP_SEQ_LEN: int = 2048
 MAX_CONFORMERS: int = 4
 MAX_HOMOLOGS: int = 8
+MAX_HOMOLOGS_V4: int = 32
 MAX_PARTNER_RESIDUES: int = 256
 TOP_K_APCMI: int = 32
 NUM_DEPTH_TIERS: int = 3
 NUM_PHYLO_SHELLS: int = 3
+NUM_PHYLO_SHELLS_V4: int = 5
+NUM_TKF91_INDEL_CHANNELS: int = 4
+NUM_GNM_DYNAMICS_CHANNELS: int = 3
+GAUSS_DCA_MIN_NEFF: float = 64.0
+GAUSS_DCA_J_PAIR_BYTES: int = 408
 # Exact shell identity ordering verified in `pvault/crates/vep-train/src/phylo_msa.rs:append_tier_phylo_shells`:
 #   shell 0 (SHALLOWEST): id > 0.70 homologs (+ anchor row 0 in v1; strictly non-anchor in v2)
 #   shell 1 (MID):        0.40 <= id <= 0.70 homologs only
@@ -166,6 +179,56 @@ PVVEP02_DEFAULT_CLADE_SKIP_MAX_SCALE: float = 2.0
 PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN: int = 16
 PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE: float = 3.0
 
+# ---------------------------------------------------------------------------
+# Stage 4 PVVEP04 Clean-Break EvoTowerV4 + Frozen Struct3dTowerV2 Constants
+# ---------------------------------------------------------------------------
+
+PVVEP04_MAGIC: bytes = b"PVVEP04\x00"
+PVVEP04_VERSION: int = 4
+PVVEP04_ALIGN: int = 64
+PVVEP04_HEADER_BYTES: int = 512
+PVVEP04_MAX_MEMBERS: int = 5
+PVVEP04_HEADER_RESERVED_BYTES: int = 180
+PVVEP04_MAX_FILE_BYTES: int = 16 * 1024 * 1024  # 16.0 MiB strict L3 footprint ceiling
+
+PVVEP04_FLAG_HAS_STRUCT3D: int = 1 << 0
+PVVEP04_FLAG_HAS_EVO: int = 1 << 1
+PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP: int = 1 << 2
+PVVEP04_KNOWN_FLAGS_MASK: int = (
+    PVVEP04_FLAG_HAS_STRUCT3D
+    | PVVEP04_FLAG_HAS_EVO
+    | PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP
+)
+
+PVVEP04_ENSEMBLE_MEAN_POTTS: int = 0
+PVVEP04_WEIGHT_DTYPE_FP32_BLIS: int = 0
+
+PVVEP04_EVO_NODE_IN_DIM: int = 238
+PVVEP04_EVO_EDGE_SCALAR_DIM: int = 6
+PVVEP04_EVO_SKIP_GATE_IN_DIM: int = 10
+PVVEP04_EVO_CTMC_NUM_GAMMA_RATES: int = 4
+PVVEP04_DEFAULT_J_LOW_RANK: int = 8
+PVVEP04_DEFAULT_HOPFIELD_RANK: int = 8
+PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN: int = 16
+PVVEP04_DEFAULT_PSSM_SKIP_EPS: float = 1.0e-3
+PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE: float = 2.0
+PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN: int = 16
+PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE: float = 2.0
+PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN: int = 16
+PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE: float = 3.0
+PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN: int = 16
+PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE: float = 1.0
+PVVEP04_DEFAULT_CTMC_K: float = 16.0
+PVVEP04_DEFAULT_JS_SHRINK_K: float = 64.0
+PVVEP04_DEFAULT_FUSION_WEIGHT: float = 2.0
+PVVEP04_DEFAULT_NEFF_RAMP_K: float = 8.0
+PVVEP04_DEFAULT_RMS_EPS: float = 1.0e-6
+PVVEP04_DEFAULT_RMS_MIN_SCALE: float = 1.0e-3
+PVVEP04_DEFAULT_FUSION_CONS_LAMBDA: float = 0.5
+PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0: float = 0.0
+PVVEP04_DEFAULT_INDEL_REG_BETA: float = 0.5
+PVVEP04_DEFAULT_INDEL_REG_HALF_WIN: int = 3
+
 VEP_DEFAULT_K_NEIGHBORS: int = 32
 VEP_DUAL_3D_NEIGHBORS: int = 24
 VEP_DUAL_APCMI_NEIGHBORS: int = 8
@@ -236,6 +299,13 @@ def compute_pvvep02_evo_edge_in_dim(
     """Computes exact `EvoTowerV2` edge feature width (`69` at `max_rel_pos=32`)."""
     return (2 * int(max_rel_pos) + 1) + PVVEP02_EVO_EDGE_SCALAR_DIM
 
+
+def compute_pvvep04_evo_edge_in_dim(
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> int:
+    """Computes exact `EvoTowerV4` edge feature width (`71` at `max_rel_pos=32`)."""
+    return (2 * int(max_rel_pos) + 1) + PVVEP04_EVO_EDGE_SCALAR_DIM
+
 HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIIIQQQQ32s28sI")
 SECTION_DESC_STRUCT = struct.Struct("<QQII")
 assert HEADER_PREFIX_STRUCT.size == 128
@@ -248,6 +318,10 @@ assert (
 assert (
     128 + PVVSHD_V3_NUM_SECTIONS * PVVSHD_SECTION_DESC_BYTES + PVVSHD_V3_RESERVED_TAIL_BYTES
     == PVVSHD_HEADER_BYTES
+)
+assert (
+    128 + PVVSHD_V4_NUM_SECTIONS * PVVSHD_SECTION_DESC_BYTES + PVVSHD_V4_RESERVED_TAIL_BYTES
+    == PVVSHD_V4_HEADER_BYTES
 )
 
 SECTION_NAMES: tuple[str, ...] = (
@@ -296,6 +370,31 @@ SECTION_NAMES_V3: tuple[str, ...] = SECTION_NAMES_V2 + (
     "evo_gemme_ind_f16",
 )
 assert len(SECTION_NAMES_V3) == PVVSHD_V3_NUM_SECTIONS
+
+SECTION_NAMES_V4: tuple[str, ...] = SECTION_NAMES_V3 + (
+    "evo_boltz_loo_b4_f16",
+    "evo_boltz_loo_b16_f16",
+    "evo_tkf91_indel_f16",
+    "gauss_dca_row_offsets_u32",
+    "gauss_dca_edge_dst_u16",
+    "gauss_dca_edge_frob_f16",
+    "gauss_dca_j_pairs",
+    "gnm_dynamics_f16",
+    "phys_ddg_f16",
+)
+assert len(SECTION_NAMES_V4) == PVVSHD_V4_NUM_SECTIONS
+
+GAUSS_DCA_J_PAIR_DTYPE = np.dtype(
+    [
+        ("src", "<u2"),
+        ("dst", "<u2"),
+        ("scale_f16", "<f2"),
+        ("pad", "<u2"),
+        ("j_i8", "i1", (NUM_AA_CHANNELS * NUM_AA_CHANNELS,)),
+    ],
+    align=False,
+)
+assert GAUSS_DCA_J_PAIR_DTYPE.itemsize == GAUSS_DCA_J_PAIR_BYTES
 
 _RAW_VEP_RECORD_V1_FIELDS: list[tuple[Any, ...]] = [
     ("res_offset", "<u8"),
@@ -355,6 +454,31 @@ assert RAW_VEP_RECORD_V2_DTYPE.fields["evo_tier_res_offset"][1] == 200
 assert RAW_VEP_RECORD_V2_DTYPE.fields["partner_count"][1] == 208
 assert RAW_VEP_RECORD_V2_DTYPE.fields["reserved_v2"][1] == 210
 
+RAW_VEP_RECORD_V4_DTYPE = np.dtype(
+    _RAW_VEP_RECORD_V1_FIELDS
+    + [
+        ("partner_offset", "<u8"),
+        ("evo_tier_res_offset", "<u8"),
+        ("partner_count", "<u2"),
+        ("shell_log1p_neff_v4_f16", "<f2", (NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS_V4,)),
+        ("gauss_dca_row_offset", "<u8"),
+        ("gauss_dca_j_offset", "<u8"),
+        ("gauss_dca_j_count", "<u4"),
+        ("reserved_v4", "u1", (60,)),
+    ],
+    align=False,
+)
+assert RAW_VEP_RECORD_V4_DTYPE.itemsize == PVVSHD_V4_RECORD_BYTES
+assert RAW_VEP_RECORD_V4_DTYPE.fields is not None
+assert RAW_VEP_RECORD_V4_DTYPE.fields["partner_offset"][1] == 192
+assert RAW_VEP_RECORD_V4_DTYPE.fields["evo_tier_res_offset"][1] == 200
+assert RAW_VEP_RECORD_V4_DTYPE.fields["partner_count"][1] == 208
+assert RAW_VEP_RECORD_V4_DTYPE.fields["shell_log1p_neff_v4_f16"][1] == 210
+assert RAW_VEP_RECORD_V4_DTYPE.fields["gauss_dca_row_offset"][1] == 240
+assert RAW_VEP_RECORD_V4_DTYPE.fields["gauss_dca_j_offset"][1] == 248
+assert RAW_VEP_RECORD_V4_DTYPE.fields["gauss_dca_j_count"][1] == 256
+assert RAW_VEP_RECORD_V4_DTYPE.fields["reserved_v4"][1] == 260
+
 
 class VepCorpusStratum(IntEnum):
     PDB100 = 1
@@ -405,6 +529,11 @@ class AuxPresenceFlags(IntFlag):
     HAS_CLADE_JUMP = 1 << 19
     HAS_INDEL_HMM = 1 << 20
     HAS_GEMME_WTFREE = 1 << 21
+    HAS_BOLTZ_LOO = 1 << 22
+    HAS_TKF91_INDEL = 1 << 23
+    HAS_GAUSS_DCA = 1 << 24
+    HAS_GNM_DYNAMICS = 1 << 25
+    HAS_PHYS_DDG = 1 << 26
 
 
 class CofactorPocketBits(IntFlag):
@@ -490,3 +619,247 @@ def crc32c(data: bytes | bytearray | memoryview, init: int = 0) -> int:
     for b in view[n8:]:
         crc = t0[(crc ^ b) & 0xFF] ^ (crc >> 8)
     return (~crc) & 0xFFFF_FFFF
+
+
+# ---------------------------------------------------------------------------
+# PVVEP04 Pure-NumPy Mathematical Primitives (Zero Torch Dependency)
+# ---------------------------------------------------------------------------
+
+
+def _reg_lower_gamma_f64(a: float, x: float) -> float:
+    """Regularized lower incomplete gamma P(a, x) in fp64 (exact to < 1e-14, zero scipy dep)."""
+    if x <= 0.0:
+        return 0.0
+    if a <= 0.0:
+        raise ValueError(f"Gamma shape a must be > 0, got {a}")
+    log_pref = -x + a * math.log(x) - math.lgamma(a)
+    if x < a + 1.0:
+        ap = a
+        term = 1.0 / a
+        total = term
+        for _ in range(300):
+            ap += 1.0
+            term *= x / ap
+            total += term
+            if abs(term) <= abs(total) * 1.0e-15:
+                break
+        val = total * math.exp(log_pref)
+        return min(max(val, 0.0), 1.0)
+    fpmin = 1.0e-300
+    b = x + 1.0 - a
+    c = 1.0 / fpmin
+    d = 1.0 / b if abs(b) >= fpmin else 1.0 / fpmin
+    h = d
+    for i in range(1, 301):
+        an = -float(i) * (float(i) - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < fpmin:
+            d = fpmin
+        c = b + an / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) <= 1.0e-15:
+            break
+    q = math.exp(log_pref) * h
+    return min(max(1.0 - q, 0.0), 1.0)
+
+
+def _reg_lower_gamma_inv_f64(a: float, p: float) -> float:
+    """Inverse regularized lower incomplete gamma P^{-1}(a, p) in fp64 via safeguarded Newton."""
+    if not (0.0 < p < 1.0):
+        raise ValueError(f"Quantile p must be in (0, 1), got {p}")
+    lo = 0.0
+    hi = max(a, 1.0)
+    for _ in range(120):
+        if _reg_lower_gamma_f64(a, hi) >= p:
+            break
+        lo = hi
+        hi *= 2.0
+    x = 0.5 * (lo + hi)
+    if x <= 0.0:
+        x = 0.5 * hi
+    lgamma_a = math.lgamma(a)
+    for _ in range(80):
+        f = _reg_lower_gamma_f64(a, x) - p
+        if abs(f) <= 1.0e-14:
+            break
+        if f < 0.0:
+            lo = x
+        else:
+            hi = x
+        log_df = (a - 1.0) * math.log(max(x, 1.0e-300)) - x - lgamma_a
+        if log_df > -690.0:
+            df = math.exp(log_df)
+            x_new = x - f / df if df > 1.0e-300 else 0.5 * (lo + hi)
+        else:
+            x_new = 0.5 * (lo + hi)
+        if not (lo < x_new < hi):
+            x_new = 0.5 * (lo + hi)
+        if abs(x_new - x) <= 1.0e-14 * max(1.0, x):
+            x = x_new
+            break
+        x = x_new
+    return float(x)
+
+
+def compute_yang_gamma4_rates_numpy(alpha: float) -> np.ndarray:
+    """Yang (1994) exact unit-mean 4-category discrete Gamma rates in fp64 (`INV-V40-HETERO-CTMC-4`)."""
+    a = float(alpha)
+    if (not math.isfinite(a)) or a <= 0.0:
+        raise ValueError(f"Discrete-Gamma alpha must be finite > 0, got {alpha!r}")
+    b1 = _reg_lower_gamma_inv_f64(a, 0.25)
+    b2 = _reg_lower_gamma_inv_f64(a, 0.50)
+    b3 = _reg_lower_gamma_inv_f64(a, 0.75)
+    c1 = _reg_lower_gamma_f64(a + 1.0, b1)
+    c2 = _reg_lower_gamma_f64(a + 1.0, b2)
+    c3 = _reg_lower_gamma_f64(a + 1.0, b3)
+    rates = np.array([4.0 * c1, 4.0 * (c2 - c1), 4.0 * (c3 - c2), 4.0 * (1.0 - c3)], dtype=np.float64)
+    rates = np.maximum(rates, 1.0e-12)
+    rates *= 4.0 / float(rates.sum())
+    return rates
+
+
+def dequantize_gauss_dca_j_pair(j_i8: np.ndarray, scale_f16: np.ndarray | float) -> np.ndarray:
+    """Dequantizes `#41 gauss_dca_j_pairs` int8 coupling block(s) to double-centered fp32 `[..., 20, 20]`."""
+    arr = np.asarray(j_i8, dtype=np.float32)
+    if arr.shape[-1] == NUM_AA_CHANNELS * NUM_AA_CHANNELS:
+        arr = arr.reshape(*arr.shape[:-1], NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+    sc = np.nan_to_num(np.asarray(scale_f16, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    sc = sc * np.float32(1.0 / 127.0)
+    while sc.ndim < arr.ndim:
+        sc = sc[..., None]
+    j = arr * sc
+    j = j - j.mean(axis=-1, keepdims=True)
+    j = j - j.mean(axis=-2, keepdims=True)
+    return j.astype(np.float32)
+
+
+def apply_boltz_wt_gamma0_numpy(
+    phi0: np.ndarray,  # [L, 20] float32 WT-free Boltzmann-LOO potential
+    wt_aa_u8: np.ndarray,  # [L] uint8
+    t_jet: np.ndarray,  # [L] float32 in [0, 1]
+    *,
+    beta: float,
+    gamma0: float = 0.0,
+) -> np.ndarray:
+    """Applies optional inference-time Bayesian WT prior `gamma0` to WT-free Boltzmann-LOO `phi0`.
+
+    Exact no-op when `gamma0 <= 0.0` (`PVVEP04` default). When `gamma0 > 0.0`, updates only the
+    WT entry at each valid AA site via `logaddexp(s * phi0[i, wt_i], log(gamma0)) / s` with
+    `s = beta / max(t_jet[i], 1/33)` (`INV-V40-BOLTZ-WT-PRIOR`).
+    """
+    out = np.array(phi0, dtype=np.float32, copy=True)
+    g0 = float(gamma0)
+    if g0 <= 0.0 or out.shape[0] == 0:
+        return out
+    log_g0 = math.log(g0)
+    t_eff = np.maximum(
+        np.clip(np.nan_to_num(np.asarray(t_jet, dtype=np.float64), nan=0.0), 0.0, 1.0),
+        1.0 / 33.0,
+    )
+    scale = float(beta) / t_eff
+    wt = np.asarray(wt_aa_u8, dtype=np.int64)
+    valid = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+    if np.any(valid):
+        idx = np.nonzero(valid)[0]
+        w_aa = wt[idx]
+        s_val = scale[idx]
+        z_wt = s_val * out[idx, w_aa].astype(np.float64)
+        out[idx, w_aa] = (np.logaddexp(z_wt, log_g0) / s_val).astype(np.float32)
+    return out
+
+
+def compute_evo_v4_cross_shell_jsd_dh_numpy(
+    shell_probs: np.ndarray,  # [L, 5, 20] float32 simplex probabilities (NOT sqrt!)
+    shell_present: np.ndarray,  # [L, 5] bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes adjacent 5-shell base-2 JSD `[L, 4]` in `[0, 1]` and ΔH `[L, 4]` in `[-1, 1]`."""
+    seq_len = int(shell_probs.shape[0])
+    jsd_out = np.zeros((seq_len, NUM_PHYLO_SHELLS_V4 - 1), dtype=np.float32)
+    dh_out = np.zeros((seq_len, NUM_PHYLO_SHELLS_V4 - 1), dtype=np.float32)
+    if seq_len == 0:
+        return jsd_out, dh_out
+
+    p = np.maximum(np.asarray(shell_probs, dtype=np.float32), np.float32(0.0))
+    pres = np.asarray(shell_present, dtype=np.bool_)
+    p_sum = p.sum(axis=-1, keepdims=True)
+    p_valid = pres & (p_sum[..., 0] > np.float32(1.0e-6))
+    p_norm = np.where(p_valid[..., None], p / np.maximum(p_sum, np.float32(1.0e-6)), np.float32(0.0))
+
+    inv_log2_20 = np.float32(1.0 / math.log2(float(NUM_AA_CHANNELS)))
+    h_bits = -np.where(
+        p_norm > np.float32(0.0),
+        p_norm * np.log2(np.maximum(p_norm, np.float32(1.0e-30))),
+        np.float32(0.0),
+    ).sum(axis=-1)
+    h_norm = np.clip(h_bits * inv_log2_20, np.float32(0.0), np.float32(1.0))
+
+    for s in range(NUM_PHYLO_SHELLS_V4 - 1):
+        both = p_valid[:, s] & p_valid[:, s + 1]
+        if not np.any(both):
+            continue
+        p0 = p_norm[:, s, :]
+        p1 = p_norm[:, s + 1, :]
+        m = np.float32(0.5) * (p0 + p1)
+        m_safe = np.maximum(m, np.float32(1.0e-30))
+        kl0 = np.where(
+            p0 > np.float32(0.0),
+            p0 * np.log2(np.maximum(p0, np.float32(1.0e-30)) / m_safe),
+            np.float32(0.0),
+        ).sum(axis=-1)
+        kl1 = np.where(
+            p1 > np.float32(0.0),
+            p1 * np.log2(np.maximum(p1, np.float32(1.0e-30)) / m_safe),
+            np.float32(0.0),
+        ).sum(axis=-1)
+        jsd = np.clip(np.float32(0.5) * (kl0 + kl1), np.float32(0.0), np.float32(1.0))
+        dh = np.clip(h_norm[:, s + 1] - h_norm[:, s], np.float32(-1.0), np.float32(1.0))
+        jsd_out[:, s] = np.where(both, jsd, np.float32(0.0))
+        dh_out[:, s] = np.where(both, dh, np.float32(0.0))
+    return jsd_out, dh_out
+
+
+def compute_evo_v4_shell_conservation_from_node_feat_numpy(node_feat: np.ndarray) -> np.ndarray:
+    """Computes WT-free 5-shell conservation `shell_cons[i] = clamp(1 - H(p_bar_i)/ln(20), 0, 1)` from v4 Hellinger features."""
+    nf32 = np.asarray(node_feat, dtype=np.float32)
+    seq_len = int(nf32.shape[0])
+    if seq_len == 0:
+        return np.zeros((0,), dtype=np.float32)
+    shells_sqrt = np.maximum(
+        nf32[:, : NUM_PHYLO_SHELLS_V4 * NUM_AA_CHANNELS].reshape(seq_len, NUM_PHYLO_SHELLS_V4, NUM_AA_CHANNELS),
+        np.float32(0.0),
+    )
+    shells = shells_sqrt * shells_sqrt
+    has_col = nf32[:, 115] > 0.5
+    sh_pres = (nf32[:, 100:105] > 0.5) & has_col[:, None]
+    sh_pres_f = sh_pres.astype(np.float32)
+    raw_log = np.clip(
+        np.nan_to_num(nf32[:, 105:110], nan=0.0, posinf=2.0, neginf=0.0),
+        np.float32(0.0),
+        np.float32(2.0),
+    )
+    w_sh = np.expm1(np.float32(6.0) * raw_log).astype(np.float32) * sh_pres_f
+    w_sum = w_sh.sum(axis=-1, keepdims=True)
+    pres_cnt = sh_pres_f.sum(axis=-1, keepdims=True)
+    use_neff = w_sum > np.float32(1.0e-6)
+    eff_w = np.where(
+        use_neff,
+        w_sh / np.maximum(w_sum, np.float32(1.0e-6)),
+        np.where(pres_cnt > np.float32(0.0), sh_pres_f / np.maximum(pres_cnt, np.float32(1.0)), np.float32(0.0)),
+    )
+    p_bar = np.maximum((shells * eff_w[:, :, None]).sum(axis=1), np.float32(0.0))
+    p_sum = p_bar.sum(axis=-1)
+    valid = has_col & (p_sum > np.float32(1.0e-6))
+    p_norm = np.where(valid[:, None], p_bar / np.maximum(p_sum[:, None], np.float32(1.0e-6)), np.float32(0.0))
+    ent = -np.where(
+        p_norm > np.float32(0.0),
+        p_norm * np.log(np.maximum(p_norm, np.float32(1.0e-30))),
+        np.float32(0.0),
+    ).sum(axis=-1)
+    inv_ln20 = np.float32(1.0 / math.log(float(NUM_AA_CHANNELS)))
+    cons = np.clip(np.float32(1.0) - ent * inv_ln20, np.float32(0.0), np.float32(1.0))
+    return np.where(valid, cons, np.float32(0.0)).astype(np.float32)
