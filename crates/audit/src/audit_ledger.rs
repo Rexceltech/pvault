@@ -58,6 +58,7 @@ pub enum AuditCheckModality {
     LeaderAndHost = 2,
     CleavageAndProteases = 3,
     TopologyAndFold = 4,
+    #[serde(rename = "disulfides_and_surface_3d")]
     DisulfidesAndSurface3d = 5,
     CofactorsAndMetals = 6,
     VariantBiophysics = 7,
@@ -639,4 +640,66 @@ pub(crate) fn finalize_epistemic_ledger(
     report.skipped_count = report.skipped.len();
     report.partial_checks = ledger.partial_checks();
     report.not_evaluated_checks = ledger.not_evaluated_checks();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_enums_serde_wire_strings_match_as_str_and_ledger_keys() {
+        let ledger_obj = serde_json::to_value(AuditChecksLedgerDto::default())
+            .expect("serialize ledger")
+            .as_object()
+            .expect("ledger must serialize as JSON object")
+            .clone();
+        assert_eq!(ledger_obj.len(), AuditCheckModality::ALL.len());
+        for modality in AuditCheckModality::ALL {
+            let wire = serde_json::to_value(modality).expect("serialize modality");
+            assert_eq!(
+                wire,
+                serde_json::Value::String(modality.as_str().to_owned()),
+                "AuditCheckModality::{modality:?} serde wire mismatch"
+            );
+            assert!(
+                ledger_obj.contains_key(modality.as_str()),
+                "AuditChecksLedgerDto missing serialized key '{}'",
+                modality.as_str()
+            );
+        }
+        for scope in [
+            AuditScope::SingleConstructFull,
+            AuditScope::BatchFitnessOnly,
+            AuditScope::OneDBiophysicsOnly,
+            AuditScope::AbortedAmbiguousInput,
+        ] {
+            assert_eq!(
+                serde_json::to_value(scope).expect("serialize scope"),
+                serde_json::Value::String(scope.as_str().to_owned())
+            );
+        }
+        for status in [
+            AuditCheckStatus::NoModeledFlags,
+            AuditCheckStatus::Observation,
+            AuditCheckStatus::Conflict,
+            AuditCheckStatus::Partial,
+            AuditCheckStatus::NotEvaluated,
+        ] {
+            assert_eq!(
+                serde_json::to_value(status).expect("serialize status"),
+                serde_json::Value::String(status.as_str().to_owned())
+            );
+        }
+        for caveat in [
+            TemplateCaveatKind::ApoPredictedTemplate,
+            TemplateCaveatKind::NmrOrBoundStateTemplate,
+            TemplateCaveatKind::ComplexInterfacePartnerAbsent,
+            TemplateCaveatKind::LowResolutionSidechainsUnresolved,
+        ] {
+            assert_eq!(
+                serde_json::to_value(caveat).expect("serialize caveat"),
+                serde_json::Value::String(caveat.as_str().to_owned())
+            );
+        }
+    }
 }
