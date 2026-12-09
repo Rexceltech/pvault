@@ -513,9 +513,12 @@ fn resolve_variant_biophysics_skipped_status(report: &ConstructAuditReportDto) -
         })
         .any(|s| match s.code {
             S::ParentMutationsOutsideScoredDomainSkipped => true,
-            S::Mpnn3dLengthLimitSkipped
-            | S::Mpnn3dDisabledByFlagSkipped
-            | S::EpistasisFitnessSkipped => any_chain_has_fitness || has_batch || has_dms,
+            S::Mpnn3dLengthLimitSkipped | S::Mpnn3dDisabledByFlagSkipped => {
+                any_chain_has_fitness || has_batch || has_dms
+            }
+            S::EpistasisFitnessSkipped => {
+                any_chain_has_fitness || has_batch || has_dms || has_homolog
+            }
             S::BatchRankingSkipped => any_chain_has_fitness || has_dms,
             S::DmsSkipped => any_chain_has_fitness || has_batch,
             S::ShortPeptideHomologySkipped => any_chain_has_fitness || has_homolog,

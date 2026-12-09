@@ -507,3 +507,38 @@ fn wave9_suite4_lookup_vs_evaluate_live_sp_parity_on_predicted_vault() {
         }
     );
 }
+
+#[test]
+fn wave9_r1_mixed_multimer_short_circuited_chain_downgrades_all_downstream_modalities() {
+    let fix = multimer_independence_fixture();
+    let fasta = format!(">ValidChain\n{SIBLING_DOMAIN_110}\n>AbortedChain\nMAWYGCKDRHEUOXBZJ\n");
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.host = Some(ExpressionHost::EColi);
+    let rep = fix.service.audit_construct(&q).expect("mixed multimer");
+    assert_coherent(&rep, "mixed_multimer_short_circuit");
+    assert_eq!(rep.audit_scope, AuditScope::SingleConstructFull);
+    for modality in [
+        crate::audit_ledger::AuditCheckModality::LeaderAndHost,
+        crate::audit_ledger::AuditCheckModality::CleavageAndProteases,
+        crate::audit_ledger::AuditCheckModality::TopologyAndFold,
+        crate::audit_ledger::AuditCheckModality::DisulfidesAndSurface3d,
+        crate::audit_ledger::AuditCheckModality::CofactorsAndMetals,
+        crate::audit_ledger::AuditCheckModality::VariantBiophysics,
+    ] {
+        let status = rep.audit_checks.get(modality);
+        assert!(
+            matches!(
+                status,
+                AuditCheckStatus::Partial
+                    | AuditCheckStatus::NotEvaluated
+                    | AuditCheckStatus::Conflict
+            ),
+            "mixed multimer with short-circuited chain must downgrade {modality:?} (got {status:?})"
+        );
+    }
+    assert_eq!(
+        rep.audit_checks.leader_and_host,
+        AuditCheckStatus::Partial,
+        "valid chain + aborted chain under explicit host must mark leader_and_host as Partial"
+    );
+}

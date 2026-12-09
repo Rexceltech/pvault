@@ -2879,6 +2879,13 @@ fn finalize_diagnostics_and_assemble_report(
         for (idx, prep) in input.prepared.iter().enumerate() {
             if !prep.is_valid_protein() {
                 let cid = u32::try_from(idx.saturating_add(1)).unwrap_or(1);
+                if input.query.host.is_some() {
+                    parts.raw_sink.emit_skipped_chain(
+                        cid,
+                        AuditSkippedCode::HostCompatibilitySkipped,
+                        "Chain failed Stage-0 sequence validation; expression host compatibility check skipped.",
+                    );
+                }
                 parts.raw_sink.emit_skipped_chain(
                     cid,
                     AuditSkippedCode::CleavageCheckSkipped,
@@ -2888,6 +2895,21 @@ fn finalize_diagnostics_and_assemble_report(
                     cid,
                     AuditSkippedCode::TopologyCheckSkipped,
                     "Chain failed Stage-0 sequence validation; 1D/3D topology and fold checks skipped.",
+                );
+                parts.raw_sink.emit_skipped_chain(
+                    cid,
+                    AuditSkippedCode::Surface3dSkipped,
+                    "Chain failed Stage-0 sequence validation; 3D surface and disulfide checks skipped.",
+                );
+                parts.raw_sink.emit_skipped_chain(
+                    cid,
+                    AuditSkippedCode::CofactorCheckSkipped,
+                    "Chain failed Stage-0 sequence validation; cofactor and metal coordination checks skipped.",
+                );
+                parts.raw_sink.emit_skipped_chain(
+                    cid,
+                    AuditSkippedCode::EpistasisFitnessSkipped,
+                    "Chain failed Stage-0 sequence validation; homology search and evolutionary fitness scoring skipped.",
                 );
             }
         }

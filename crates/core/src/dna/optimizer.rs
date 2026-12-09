@@ -1059,6 +1059,7 @@ fn collect_gc_window_hazard_codon_spans(
     protein_len: usize,
     raw: &mut Vec<crate::types::ConstructSpan1>,
 ) {
+    let before_len = raw.len();
     if dna.len() >= LOCAL_GC_WINDOW_BP {
         let mut win_gc = dna[..LOCAL_GC_WINDOW_BP]
             .iter()
@@ -1082,7 +1083,11 @@ fn collect_gc_window_hazard_codon_spans(
                 );
             }
         }
-    } else {
+    }
+    // Always enforce overall GC bounds `[25.0%, 65.0%]` even when `dna.len() >= 50` and every
+    // sliding 50-bp window stayed inside `[26%, 64%]` (e.g., 60-bp CDS with 13/60 = 21.7% GC
+    // concentrated in `10..50` so all 50-bp windows hold `13/50 = 26.0%`; `INV-W9-DNA-FINALIZER-10`).
+    if raw.len() == before_len {
         let (gc_pct, _, _) = compute_gc_window_stats(dna);
         let rounded_gc = (gc_pct * 10.0).round() / 10.0;
         if !(25.0..=65.0).contains(&rounded_gc) {
@@ -2269,5 +2274,40 @@ mod tests {
         assert!(ordered[4..].iter().all(|q| q.is_non_rare()));
         assert!(ordered[..6].iter().all(|q| !q.is_non_rare_gc_safe()));
         assert!(ordered[6..].iter().all(|q| q.is_non_rare_gc_safe()));
+    }
+
+    #[test]
+    fn overall_gc_failure_on_60bp_cds_with_passing_50bp_windows_emits_hazard_span() {
+        // 60 bp (20 codons): 10 bp AT-only + 40 bp with 13 GC + 10 bp AT-only.
+        // Every 50-bp window holds 13/50 = 26.0% GC (passes `13..=32`), yet overall GC is
+        // 13/60 = 21.7% < 25.0%, so `is_synthesis_ready()` is false and hazard spans must be non-empty.
+        let mut dna: Vec<u8> = (0..60)
+            .map(|i| if i % 2 == 0 { b'A' } else { b'T' })
+            .collect();
+        for i in 0..13usize {
+            dna[10 + i * 3] = if i % 2 == 0 { b'G' } else { b'C' };
+        }
+        let (gc_pct, min_w, max_w) = compute_gc_window_stats(&dna);
+        assert!(gc_pct < 25.0, "overall gc_pct={gc_pct} must be < 25%");
+        assert!(
+            min_w >= 25.0 && max_w <= 65.0,
+            "all 50-bp windows must stay inside [25, 65]%: [{min_w}, {max_w}]"
+        );
+        let qc = evaluate_dna_qc(&dna, DnaCodonHost::EColiK12, DnaTranslTable::Standard1, &[]);
+        assert!(!qc.is_synthesis_ready());
+        let mut gc_only_spans = Vec::new();
+        collect_gc_window_hazard_codon_spans(&dna, 20, &mut gc_only_spans);
+        assert!(
+            !gc_only_spans.is_empty(),
+            "overall GC violation on >=50bp CDS must emit bounded GC codon hazard span even when all 50bp windows pass"
+        );
+        let spans = collect_unresolved_qc_hazard_codon_spans(
+            &dna,
+            20,
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Standard1,
+            &[],
+        );
+        assert!(!spans.is_empty());
     }
 }
