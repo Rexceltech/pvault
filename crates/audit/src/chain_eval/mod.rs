@@ -2196,15 +2196,27 @@ fn collect_chain_metal_coordinated_positions(
 /// over the aligned parent core (aligned substitutions plus strictly internal indels between the
 /// first and last aligned positions), excluding unaligned N/C-terminal tag/leader overhangs so
 /// tagged constructs (`His6-TEV-GFP_Y66A`) match untagged constructs (`A6`, `INV-W9B-2`).
-fn emit_expressed_aligned_core_mutation_events(
+/// Expressed-construct-frame mutation events between aligned `expressed` and `parent` cores.
+///
+/// Internal parent deletions (`p0 > prev_p0 + 1`) have no coordinates in `expressed` (and their
+/// flanking expressed residues `prev_q0` and `q0` are **retained**, not deleted), so they are
+/// recorded via [`Self::has_internal_deletion`] rather than synthesizing a false `DelSpan` over
+/// unmutated flanking residues in `site_track`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AlignedCoreMutationEvents {
+    pub(crate) events: Vec<pvault_core::epistasis::ConstructMutationEvent>,
+    pub(crate) has_internal_deletion: bool,
+}
+
+pub(crate) fn emit_expressed_aligned_core_mutation_events(
     expressed: &[Residue],
     parent: &[Residue],
-) -> Vec<pvault_core::epistasis::ConstructMutationEvent> {
+) -> AlignedCoreMutationEvents {
     use pvault_core::epistasis::ConstructMutationEvent;
     use pvault_core::types::{Construct, FrameProjection, Pos0};
 
     if expressed.is_empty() || parent.is_empty() {
-        return Vec::new();
+        return AlignedCoreMutationEvents::default();
     }
     let proj = FrameProjection::<Construct, Construct>::build(expressed, parent);
     let mut first_q0: Option<usize> = None;
@@ -2218,9 +2230,10 @@ fn emit_expressed_aligned_core_mutation_events(
         }
     }
     let Some(start_q0) = first_q0 else {
-        return Vec::new();
+        return AlignedCoreMutationEvents::default();
     };
     let mut events = Vec::new();
+    let mut has_internal_deletion = false;
     let mut prev_aligned: Option<(usize, usize)> = None;
     let mut pending_ins_len = 0usize;
     for (q0, &expr_res) in expressed
@@ -2247,17 +2260,10 @@ fn emit_expressed_aligned_core_mutation_events(
             }
             pending_ins_len = 0;
         }
-        if let Some((prev_q0, prev_p0)) = prev_aligned
+        if let Some((_, prev_p0)) = prev_aligned
             && p0 > prev_p0.saturating_add(1)
-            && let (Ok(s1), Ok(e1)) = (
-                u16::try_from(prev_q0.saturating_add(1)),
-                u16::try_from(q0.saturating_add(1)),
-            )
         {
-            events.push(ConstructMutationEvent::DelSpan {
-                start1: s1,
-                end1: e1,
-            });
+            has_internal_deletion = true;
         }
         if let Some(&parent_res) = parent.get(p0)
             && expr_res != parent_res
@@ -2267,44 +2273,36 @@ fn emit_expressed_aligned_core_mutation_events(
         }
         prev_aligned = Some((q0, p0));
     }
-    events
+    AlignedCoreMutationEvents {
+        events,
+        has_internal_deletion,
+    }
 }
 
-/// Reconciles single-construct (`parent + sequence`) `CovalentPtmGap` classification against the
-/// expressed-construct-frame [`pvault_core::epistasis::PerResidue3dSiteTrack`] using the exact
-/// shared `extract_structural_guards_for_events` helper and refreshing [`outcomes::FitnessVerdict`]
-/// in lockstep (`A6`, `INV-W4A-3`).
-fn reconcile_single_construct_covalent_ptm_gap(
-    input: &SingleChainAuditInput<'_>,
+/// Pure reconciliation kernel shared by [`reconcile_single_construct_covalent_ptm_gap`] and unit
+/// tests: updates `summary` and `verdict` in lockstep when aligned substitutions hit
+/// `COVALENT_PTM_CHROMOPHORE` without erasing finite `mpnn_3d_delta_e` across internal deletions
+/// or mixed non-chromophore edits (`A6`, `INV-W4A-3`).
+pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
+    expressed: &[Residue],
+    parent: &[Residue],
     site_track: &pvault_core::epistasis::PerResidue3dSiteTrack,
-    fitness_outcome: &mut FitnessEvalOutcome,
+    summary: &mut pvault_core::epistasis::ConstructFitnessSummary,
+    verdict: &mut outcomes::FitnessVerdict,
 ) {
     use pvault_core::epistasis::{
         FitnessSource, MutationalEffectClass, MutationalEffectClassInput, Site1dFlags,
     };
 
-    let Some(explicit_parent) = input.explicit_parent else {
-        return;
-    };
-    if site_track.is_empty() {
+    if site_track.is_empty() || summary.mutated_positions == 0 {
         return;
     }
-    let FitnessEvalOutcome::Scored {
-        summary, verdict, ..
-    } = fitness_outcome
-    else {
-        return;
-    };
-    if summary.mutated_positions == 0 {
-        return;
-    }
-    let expressed = &input.expressed_chain.residues;
-    let events = emit_expressed_aligned_core_mutation_events(expressed, &explicit_parent.residues);
-    if events.is_empty() {
+    let core_muts = emit_expressed_aligned_core_mutation_events(expressed, parent);
+    if core_muts.events.is_empty() {
         return;
     }
     let guards = site_track.extract_structural_guards_for_events(
-        &events,
+        &core_muts.events,
         expressed.len(),
         0,
         expressed.len(),
@@ -2312,13 +2310,15 @@ fn reconcile_single_construct_covalent_ptm_gap(
     if !guards.hits_covalent_ptm_gap() {
         return;
     }
-    if site_track.all_events_hit_site_flag_aligned(
-        &events,
-        expressed.len(),
-        0,
-        expressed.len(),
-        Site1dFlags::COVALENT_PTM_CHROMOPHORE,
-    ) {
+    if !core_muts.has_internal_deletion
+        && site_track.all_events_hit_site_flag_aligned(
+            &core_muts.events,
+            expressed.len(),
+            0,
+            expressed.len(),
+            Site1dFlags::COVALENT_PTM_CHROMOPHORE,
+        )
+    {
         summary.mpnn_3d_delta_e = None;
     }
     let fitness_source = summary.fitness_source.unwrap_or(FitnessSource::MsaOnly);
@@ -2342,6 +2342,33 @@ fn reconcile_single_construct_covalent_ptm_gap(
         },
     ));
     *verdict = outcomes::FitnessVerdict::from_evaluated_summary(summary);
+}
+
+/// Reconciles single-construct (`parent + sequence`) `CovalentPtmGap` classification against the
+/// expressed-construct-frame [`pvault_core::epistasis::PerResidue3dSiteTrack`] using the exact
+/// shared `extract_structural_guards_for_events` helper and refreshing [`outcomes::FitnessVerdict`]
+/// in lockstep (`A6`, `INV-W4A-3`).
+fn reconcile_single_construct_covalent_ptm_gap(
+    input: &SingleChainAuditInput<'_>,
+    site_track: &pvault_core::epistasis::PerResidue3dSiteTrack,
+    fitness_outcome: &mut FitnessEvalOutcome,
+) {
+    let Some(explicit_parent) = input.explicit_parent else {
+        return;
+    };
+    let FitnessEvalOutcome::Scored {
+        summary, verdict, ..
+    } = fitness_outcome
+    else {
+        return;
+    };
+    reconcile_single_construct_covalent_ptm_gap_core(
+        &input.expressed_chain.residues,
+        &explicit_parent.residues,
+        site_track,
+        summary,
+        verdict,
+    );
 }
 
 /// Runs the single-authority disjoint 7-role [`crate::cys_partition::Cysteine3dPartition`] over

@@ -663,3 +663,144 @@ fn wave9b_a9_1_afdb_auxiliary_membrane_slab_channel_label() {
     assert!(Tm3dSlabEvidence::CorroboratedByBundleSlab.is_corroborated());
     assert!(!Tm3dSlabEvidence::Unmodeled.is_corroborated());
 }
+
+#[test]
+fn wave9b_a6_flanking_deletions_do_not_corrupt_chromophore_or_mpnn_delta_e() {
+    use crate::chain_eval::outcomes::FitnessVerdict;
+    use crate::chain_eval::reconcile_single_construct_covalent_ptm_gap_core;
+    use pvault_core::epistasis::{ConstructFitnessSummary, FitnessSource, MutationalEffectClass};
+
+    // 40-aa parent with intact `SYG` chromophore at 0-based 15..18 (`L15` immediately upstream).
+    let parent = parse_res("MSKGEELFTGVVPILSYGLVQCFSRYPDHMKQHDFFKSAM");
+    assert_eq!(parent.len(), 40);
+
+    // Case 1: Deletion immediately flanking intact `SYG` (`L15del`, removing 0-based index 14)
+    // must NOT hit `COVALENT_PTM_CHROMOPHORE` on retained `S` and must preserve `mpnn_3d_delta_e`
+    // and `Destabilizing3d`.
+    let mut del_flank = parent.clone();
+    del_flank.remove(14);
+    let mut track_del = PerResidue3dSiteTrack::empty(del_flank.len());
+    for entry in &mut track_del.entries[14..17] {
+        entry.flags = Site1dFlags::COVALENT_PTM_CHROMOPHORE;
+    }
+    let mut sum_del = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_indep: -1.5,
+        delta_e_total: -2.2,
+        mpnn_3d_delta_e: Some(-2.4),
+        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        effect_class: Some(MutationalEffectClass::Destabilizing3d),
+        ..ConstructFitnessSummary::default()
+    };
+    let mut verdict_del = FitnessVerdict::from_evaluated_summary(&sum_del);
+    reconcile_single_construct_covalent_ptm_gap_core(
+        &del_flank,
+        &parent,
+        &track_del,
+        &mut sum_del,
+        &mut verdict_del,
+    );
+    assert_eq!(sum_del.mpnn_3d_delta_e, Some(-2.4));
+    assert_eq!(
+        sum_del.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+
+    // Case 2: Mixed `Y17A` + flanking deletion (`L15del`): hits `COVALENT_PTM_CHROMOPHORE` on `Y17A`,
+    // MUST NOT erase finite `mpnn_3d_delta_e`, so `Destabilizing3d` stays authoritative.
+    let mut mixed_y_del = del_flank;
+    mixed_y_del[15] = pvault_core::types::Residue::A;
+    let mut sum_mixed = ConstructFitnessSummary {
+        mutated_positions: 2,
+        delta_e_indep: -1.5,
+        delta_e_total: -2.2,
+        mpnn_3d_delta_e: Some(-2.4),
+        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        effect_class: Some(MutationalEffectClass::Destabilizing3d),
+        ..ConstructFitnessSummary::default()
+    };
+    let mut verdict_mixed = FitnessVerdict::from_evaluated_summary(&sum_mixed);
+    reconcile_single_construct_covalent_ptm_gap_core(
+        &mixed_y_del,
+        &parent,
+        &track_del,
+        &mut sum_mixed,
+        &mut verdict_mixed,
+    );
+    assert_eq!(
+        sum_mixed.mpnn_3d_delta_e,
+        Some(-2.4),
+        "Y66A + flanking deletion must NOT erase finite mpnn_3d_delta_e"
+    );
+    assert_eq!(
+        sum_mixed.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+}
+
+#[test]
+fn wave9b_a6_disulfide_flanking_deletion_and_pure_chromophore_sub() {
+    use crate::chain_eval::outcomes::FitnessVerdict;
+    use crate::chain_eval::{
+        emit_expressed_aligned_core_mutation_events,
+        reconcile_single_construct_covalent_ptm_gap_core,
+    };
+    use pvault_core::epistasis::{ConstructFitnessSummary, FitnessSource, MutationalEffectClass};
+
+    let parent = parse_res("MSKGEELFTGVVPILSYGLVQCFSRYPDHMKQHDFFKSAM");
+
+    // Case 3: `Y17A` + internal deletion immediately adjacent to an intact disulfide Cys (`Q21del`
+    // next to retained `C22`) must NOT set `guards.breaks_3d_disulfide()`.
+    let mut y_plus_c_flank = parent.clone();
+    y_plus_c_flank[16] = pvault_core::types::Residue::A;
+    y_plus_c_flank.remove(20);
+    let mut track_cys = PerResidue3dSiteTrack::empty(y_plus_c_flank.len());
+    for entry in &mut track_cys.entries[15..18] {
+        entry.flags = Site1dFlags::COVALENT_PTM_CHROMOPHORE;
+    }
+    track_cys.entries[20].flags = Site1dFlags::DISULFIDE;
+    let core_muts = emit_expressed_aligned_core_mutation_events(&y_plus_c_flank, &parent);
+    assert!(core_muts.has_internal_deletion);
+    let guards = track_cys.extract_structural_guards_for_events(
+        &core_muts.events,
+        y_plus_c_flank.len(),
+        0,
+        y_plus_c_flank.len(),
+    );
+    assert!(guards.hits_covalent_ptm_gap());
+    assert!(
+        !guards.breaks_3d_disulfide(),
+        "deletion flanking an intact disulfide Cys must NOT falsely trigger breaks_3d_disulfide"
+    );
+
+    // Case 4: Pure chromophore substitution (`Y17A`, no internal deletion) clears `mpnn_3d_delta_e`
+    // and classifies as `CovalentPtmGap`.
+    let mut pure_y = parent.clone();
+    pure_y[16] = pvault_core::types::Residue::A;
+    let mut track_pure = PerResidue3dSiteTrack::empty(pure_y.len());
+    for entry in &mut track_pure.entries[15..18] {
+        entry.flags = Site1dFlags::COVALENT_PTM_CHROMOPHORE;
+    }
+    let mut sum_pure = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_indep: -0.2,
+        delta_e_total: -0.2,
+        mpnn_3d_delta_e: Some(-0.1),
+        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        effect_class: Some(MutationalEffectClass::NearlyNeutral),
+        ..ConstructFitnessSummary::default()
+    };
+    let mut verdict_pure = FitnessVerdict::from_evaluated_summary(&sum_pure);
+    reconcile_single_construct_covalent_ptm_gap_core(
+        &pure_y,
+        &parent,
+        &track_pure,
+        &mut sum_pure,
+        &mut verdict_pure,
+    );
+    assert_eq!(sum_pure.mpnn_3d_delta_e, None);
+    assert_eq!(
+        sum_pure.effect_class,
+        Some(MutationalEffectClass::CovalentPtmGap)
+    );
+}
