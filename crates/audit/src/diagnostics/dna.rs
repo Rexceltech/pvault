@@ -1,12 +1,13 @@
 //! Stage-4 DNA Synthesis, Start-Codon & Skip Diagnostic Emission (`pvault_audit::diagnostics::dna`,
 //! `INV-AUDIT-WRITEONLY-SINK-1`, `INV-DNA-SYNTHESIS-ISSUE-SYNC`).
 
-use super::codes::{AuditConflictCode, AuditObservationCode};
+use super::codes::{AuditConflictCode, AuditSkippedCode};
 use super::sink::DiagnosticSink;
 use crate::dna::{ChainDnaReportDto, ConstructDnaReportDto};
-use crate::dto::{AuditConflictDto, AuditObservationDto, ChainViabilityDto};
+use crate::dto::{AuditConflictDto, ChainViabilityDto};
 use pvault_core::dna::{
-    DnaEditReason, DnaOptimizationResultDto, DnaQcMetricsDto, translate_triplet,
+    DnaEditReason, DnaOptimizationResultDto, DnaQcMetricsDto, RestrictionSiteSpec,
+    collect_unresolved_qc_hazard_codon_spans, translate_triplet,
 };
 use pvault_core::types::{ConstructSpan1, Residue};
 
@@ -70,114 +71,141 @@ fn collect_homomer_affected_ids(
     Some(affected)
 }
 
-fn emit_dna_skipped_observation(
-    ch: &ChainDnaReportDto,
-    reason: &str,
-    report_chains: &[ChainViabilityDto],
-    sink: &mut DiagnosticSink,
-) {
-    let mut obs = AuditObservationDto::for_chain(
+fn emit_dna_skipped(ch: &ChainDnaReportDto, reason: &str, sink: &mut DiagnosticSink) {
+    sink.emit_skipped_chain(
         ch.chain_id,
-        Vec::new(),
-        AuditObservationCode::DnaOptimizationSkipped,
+        AuditSkippedCode::DnaOptimizationSkipped,
         format!(
             "Codon optimization skipped for chain '{}' (#{}): {reason}",
             ch.header, ch.chain_id
         ),
     );
-    if let Some(ids) = collect_homomer_affected_ids(ch.chain_id, report_chains) {
-        obs = obs.with_chain_ids(ids);
-    }
-    sink.emit_observation(obs);
 }
 
+/// Emits `DNA_MISSING_START_CODON` conflict when `optimized_dna` lacks a valid initiator codon;
+/// returns `true` iff the conflict fired (`INV-W9-DNA-FINALIZER-10`).
 fn emit_dna_missing_start_codon_conflict(
-    ch: &ChainDnaReportDto,
+    chain_id: u32,
+    header: &str,
     opt: &DnaOptimizationResultDto,
     report_chains: &[ChainViabilityDto],
     sink: &mut DiagnosticSink,
-) {
+) -> bool {
     let Some(dna) = opt.optimized_dna.as_deref() else {
-        return;
+        return false;
     };
     let bytes = dna.as_bytes();
     if bytes.len() < 3 {
-        return;
+        return false;
     }
     let triplet = [bytes[0], bytes[1], bytes[2]];
     if opt.transl_table.is_start_triplet(triplet) {
-        return;
+        return false;
     }
     let codon_txt = &dna[..3];
     let aa_char = translate_triplet(opt.transl_table, triplet, false).map_or('?', Residue::to_char);
     let mut conflict = AuditConflictDto::for_chain_span(
-        ch.chain_id,
+        chain_id,
         ConstructSpan1::from_raw_1based(1, 1),
         AuditConflictCode::DnaMissingStartCodon,
         format!(
-            "Codon-optimized DNA for chain '{}' begins with '{}' ({aa_char}) rather than a start codon (ATG); valid as a cloning insert for an N-terminal leader/fusion vector, but lacks a standalone initiation codon.",
-            ch.header, codon_txt
+            "Codon-optimized DNA for chain '{header}' begins with '{codon_txt}' ({aa_char}) rather than a start codon (ATG); valid as a cloning insert for an N-terminal leader/fusion vector, but lacks a standalone initiation codon.",
         ),
     );
-    if let Some(ids) = collect_homomer_affected_ids(ch.chain_id, report_chains) {
+    if let Some(ids) = collect_homomer_affected_ids(chain_id, report_chains) {
         conflict = conflict.with_chain_ids(ids);
     }
     sink.emit_conflict(conflict);
+    true
 }
 
+/// Emits `DNA_SYNTHESIS_HAZARD_UNRESOLVED` conflict with real bounded failing QC hazard codon
+/// intervals from [`collect_unresolved_qc_hazard_codon_spans`] (`INV-W9-DNA-FINALIZER-10`);
+/// returns `true` iff the conflict fired.
 fn emit_dna_unresolved_hazard_conflict(
-    ch: &ChainDnaReportDto,
+    chain_id: u32,
+    header: &str,
     opt: &DnaOptimizationResultDto,
     report_chains: &[ChainViabilityDto],
+    avoid_enzymes: &[RestrictionSiteSpec],
     sink: &mut DiagnosticSink,
-) {
+) -> bool {
     if opt.after_qc.synthesis_ready && opt.after_qc.restriction_hits == 0 {
-        return;
+        return false;
     }
     let summary = summarize_unresolved_dna_hazards(&opt.after_qc);
-    let spans: Vec<ConstructSpan1> = opt
-        .edits
+    let protein_len = report_chains
         .iter()
-        .filter(|e| e.reason == DnaEditReason::UnresolvedHazard)
-        .filter_map(|e| ConstructSpan1::from_raw_1based(e.codon_pos1, e.codon_pos1))
-        .collect();
+        .find(|c| c.chain_id == chain_id)
+        .map_or(0usize, |c| c.seq_len);
+    let mut spans: Vec<ConstructSpan1> = opt.optimized_dna.as_deref().map_or_default(|dna| {
+        collect_unresolved_qc_hazard_codon_spans(
+            dna.as_bytes(),
+            protein_len,
+            opt.host,
+            opt.transl_table,
+            avoid_enzymes,
+        )
+    });
+    if spans.is_empty() {
+        spans = opt
+            .edits
+            .iter()
+            .filter(|e| e.reason == DnaEditReason::UnresolvedHazard)
+            .filter_map(|e| ConstructSpan1::from_raw_1based(e.codon_pos1, e.codon_pos1))
+            .collect();
+    }
     let mut conflict = AuditConflictDto::for_chain(
-        ch.chain_id,
+        chain_id,
         spans,
         AuditConflictCode::DnaSynthesisHazardUnresolved,
         format!(
-            "Codon-optimized DNA for chain '{}' ({}) has unresolved synthesis hazards: {summary}.",
-            ch.header,
+            "Codon-optimized DNA for chain '{header}' ({}) has unresolved synthesis hazards: {summary}.",
             opt.host.display_label()
         ),
     );
-    if let Some(ids) = collect_homomer_affected_ids(ch.chain_id, report_chains) {
+    if let Some(ids) = collect_homomer_affected_ids(chain_id, report_chains) {
         conflict = conflict.with_chain_ids(ids);
     }
     sink.emit_conflict(conflict);
+    true
 }
 
-/// Emits Stage-4 DNA diagnostics (`DnaOptimizationSkipped` observation, `DnaMissingStartCodon`
-/// and `DnaSynthesisHazardUnresolved` conflicts) into `sink` strictly BEFORE
-/// `compact_dna_report_for_summary` clears `optimized_dna`/`edits` and BEFORE Stage-5 report
-/// normalization (`INV-DNA-SYNTHESIS-ISSUE-SYNC`, `INV-W1B-6`, `INV-AUDIT-WRITEONLY-SINK-1`).
+/// Emits Stage-4 DNA diagnostics (`DnaOptimizationSkipped` in `skipped[]`, `DnaMissingStartCodon`
+/// and `DnaSynthesisHazardUnresolved` in `conflicts[]`) AND reconciles
+/// `opt.after_qc.synthesis_ready = false` whenever ANY `DNA_*` conflict fires for that chain
+/// (`INV-W9-DNA-FINALIZER-10`, `INV-DNA-SYNTHESIS-ISSUE-SYNC`, `INV-AUDIT-WRITEONLY-SINK-1`).
 pub(crate) fn emit_dna_synthesis_hazard_diagnostics(
-    dna_report: &ConstructDnaReportDto,
+    dna_report: &mut ConstructDnaReportDto,
     report_chains: &[ChainViabilityDto],
+    avoid_enzymes: &[RestrictionSiteSpec],
     sink: &mut DiagnosticSink,
 ) {
-    for ch in &dna_report.chains {
-        let Some(ref opt) = ch.optimization else {
+    for ch in &mut dna_report.chains {
+        let chain_id = ch.chain_id;
+        let Some(ref mut opt) = ch.optimization else {
             let is_homomer_copy = report_chains
                 .iter()
-                .find(|c| c.chain_id == ch.chain_id)
+                .find(|c| c.chain_id == chain_id)
                 .is_some_and(|c| c.identical_to_chain_id.is_some());
             if !is_homomer_copy && let Some(ref reason) = ch.skipped_reason {
-                emit_dna_skipped_observation(ch, reason, report_chains, sink);
+                emit_dna_skipped(ch, reason, sink);
             }
             continue;
         };
-        emit_dna_missing_start_codon_conflict(ch, opt, report_chains, sink);
-        emit_dna_unresolved_hazard_conflict(ch, opt, report_chains, sink);
+        let header = ch.header.as_str();
+        let missing_start =
+            emit_dna_missing_start_codon_conflict(chain_id, header, opt, report_chains, sink);
+        let unresolved_hazard = emit_dna_unresolved_hazard_conflict(
+            chain_id,
+            header,
+            opt,
+            report_chains,
+            avoid_enzymes,
+            sink,
+        );
+        if missing_start || unresolved_hazard {
+            opt.after_qc.synthesis_ready = false;
+        }
     }
 }

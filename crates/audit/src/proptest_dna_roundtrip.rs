@@ -68,13 +68,13 @@ fn codon_host_from_u8(v: u8) -> DnaCodonHost {
     }
 }
 
-fn expr_host_from_u8(v: u8) -> ExpressionHost {
+fn expr_host_from_u8(v: u8) -> Option<ExpressionHost> {
     match v % 5 {
-        0 => ExpressionHost::Auto,
-        1 => ExpressionHost::EColi,
-        2 => ExpressionHost::Mammalian,
-        3 => ExpressionHost::Insect,
-        _ => ExpressionHost::Yeast,
+        0 => None,
+        1 => Some(ExpressionHost::EColi),
+        2 => Some(ExpressionHost::Mammalian),
+        3 => Some(ExpressionHost::Insect),
+        _ => Some(ExpressionHost::Yeast),
     }
 }
 
@@ -237,6 +237,17 @@ proptest! {
         let report = svc.audit_construct(&q).expect("audit with emit_dna");
 
         let dna_sec = report.dna.as_ref().expect("dna section emitted");
+        if q.host.is_none() {
+            prop_assert!(dna_sec.chains[0].optimization.is_none());
+            prop_assert!(
+                report
+                    .skipped
+                    .iter()
+                    .any(|s| s.code == crate::AuditSkippedCode::DnaOptimizationSkipped),
+                "emit_dna=true with host=None must abstain via DnaOptimizationSkipped in skipped[]"
+            );
+            return Ok(());
+        }
         let opt = dna_sec.chains[0]
             .optimization
             .as_ref()
@@ -245,15 +256,18 @@ proptest! {
         let translated = translate_coding_dna_exact(dna).expect("audit dna round-trip");
         prop_assert_eq!(translated, protein);
 
-        // Honesty invariant: DNA_SYNTHESIS_HAZARD_UNRESOLVED iff !after_qc.synthesis_ready
-        let has_hazard_conflict = report
-            .conflicts
-            .iter()
-            .any(|c| c.code == AuditConflictCode::DnaSynthesisHazardUnresolved);
+        // Honesty invariant: any DNA_* conflict forces !after_qc.synthesis_ready
+        let has_dna_conflict = report.conflicts.iter().any(|c| {
+            matches!(
+                c.code,
+                AuditConflictCode::DnaSynthesisHazardUnresolved
+                    | AuditConflictCode::DnaMissingStartCodon
+            )
+        });
         prop_assert_eq!(
-            has_hazard_conflict,
+            has_dna_conflict,
             !opt.after_qc.synthesis_ready,
-            "DNA_SYNTHESIS_HAZARD_UNRESOLVED must exactly mirror !after_qc.synthesis_ready"
+            "DNA_* conflict must exactly mirror !after_qc.synthesis_ready"
         );
         for c in &report.conflicts {
             for &sp in &c.spans {

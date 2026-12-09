@@ -593,7 +593,6 @@ impl ExpressionLeaderKind {
             ExpressionHost::Mammalian => "IgK, CD33, IL-2, or Human Serum Albumin SP",
             ExpressionHost::Insect => "baculovirus gp67 or honeybee melittin",
             ExpressionHost::Yeast => "yeast MFα prepro (Kex2/Ste13)",
-            ExpressionHost::Auto => "a host-matched secretory leader",
         }
     }
 }
@@ -3575,25 +3574,25 @@ mod tests {
             );
         }
 
-        // B2: `DnaTranslTable::from_requested_host`: `Bacterial11` iff explicit `EColi`.
+        // B2: `DnaTranslTable::from_requested_host`: `Bacterial11` iff explicit `Some(EColi)`.
         assert_eq!(
-            DnaTranslTable::from_requested_host(ExpressionHost::Auto),
+            DnaTranslTable::from_requested_host(None),
             DnaTranslTable::Standard1
         );
         assert_eq!(
-            DnaTranslTable::from_requested_host(ExpressionHost::EColi),
+            DnaTranslTable::from_requested_host(Some(ExpressionHost::EColi)),
             DnaTranslTable::Bacterial11
         );
         assert_eq!(
-            DnaTranslTable::from_requested_host(ExpressionHost::Mammalian),
+            DnaTranslTable::from_requested_host(Some(ExpressionHost::Mammalian)),
             DnaTranslTable::Standard1
         );
         assert_eq!(
-            DnaTranslTable::from_requested_host(ExpressionHost::Insect),
+            DnaTranslTable::from_requested_host(Some(ExpressionHost::Insect)),
             DnaTranslTable::Standard1
         );
         assert_eq!(
-            DnaTranslTable::from_requested_host(ExpressionHost::Yeast),
+            DnaTranslTable::from_requested_host(Some(ExpressionHost::Yeast)),
             DnaTranslTable::Standard1
         );
     }

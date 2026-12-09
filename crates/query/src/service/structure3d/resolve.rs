@@ -971,7 +971,12 @@ impl TemplateRankKey {
     }
 
     /// Applies an optional monomer assembly-partner preference using a caller-pinned
-    /// [`P3dPinnedIndexView`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-L6-RESOLVE-RANK-4`).
+    /// [`P3dPinnedIndexView`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-L6-RESOLVE-RANK-4`,
+    /// `INV-W9-TEMPLATE-RANK-ISOLATION-6`).
+    ///
+    /// For `UnresolvedSidechainLowResExperimental` (`> 3.50 Å`, static `.p3d` metadata), keeps
+    /// `partner_species_class = SameSpeciesOrMonomer` so coverage/resolution/TM dominate cleanly
+    /// while preserving strict `Ord` transitivity and `lb_key <= exact_key` admissibility.
     #[inline]
     #[must_use]
     pub fn with_ranking_policy_in_view(
@@ -982,6 +987,8 @@ impl TemplateRankKey {
     ) -> Self {
         if policy.monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
             && self.is_experimental()
+            && self.authority.pre_species.accuracy_tier
+                != StructuralAccuracyTier::UnresolvedSidechainLowResExperimental
         {
             self.authority.partner_species_class = classify_assembly1_partner_species_in_view(
                 p3d_view,

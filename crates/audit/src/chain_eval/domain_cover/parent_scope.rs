@@ -49,7 +49,9 @@ pub(in crate::chain_eval) fn aligned_coverage_pct(aligned_cols: usize, mature_le
 
 /// Counts aligned mature columns and computes their 1-based inclusive expressed/eval-frame
 /// envelope strictly inside `mature_bounds` (`scored_span ⊆ mature_span`, `INV-PR4-FITNESS-SCOPE-1`),
-/// translating domain-local indices exclusively through `residue_map`.
+/// splitting across any internal `>= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN` (`45 aa`) unaligned gap so
+/// short aligned micro-islands cannot stretch `scored_span` across an emitted
+/// `UNAUDITED_UNALIGNED_SEGMENT` (`INV-W9-SPAN-DISJOINT-8`, fixing `ADH1B P00325`).
 pub(super) fn compute_mature_scored_span_and_count_with_map(
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
     residue_map: &DomainResidueMap,
@@ -59,25 +61,49 @@ pub(super) fn compute_mature_scored_span_and_count_with_map(
         return (0, None);
     };
     let (mat_s0, mat_e0) = mature_bounds;
-    let mut count = 0usize;
-    let mut first_mat: Option<usize> = None;
-    let mut last_mat: usize = 0;
+    let mut aligned_pos: Vec<usize> = Vec::new();
     for (rel_i, opt_col) in cols.iter().enumerate() {
         let Some(full_i) = residue_map.local_to_construct0(rel_i) else {
             continue;
         };
         if opt_col.is_some() && full_i >= mat_s0 && full_i < mat_e0 {
-            count += 1;
-            first_mat = Some(first_mat.map_or(full_i, |prev| prev.min(full_i)));
-            last_mat = last_mat.max(full_i);
+            aligned_pos.push(full_i);
         }
     }
-    let span = first_mat.and_then(|lo| {
-        ConstructSpan1::from_raw_1based(
-            u16::try_from(lo.saturating_add(1)).unwrap_or(u16::MAX),
-            u16::try_from(last_mat.saturating_add(1)).unwrap_or(u16::MAX),
-        )
-    });
+    if aligned_pos.is_empty() {
+        return (0, None);
+    }
+    aligned_pos.sort_unstable();
+    aligned_pos.dedup();
+    // Split aligned columns across any internal unaligned gap of length
+    // `>= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN` (`45 aa`) and bound `scored_span` strictly to the
+    // primary aligned block so `scored_span ∩ UNAUDITED_UNALIGNED_SEGMENT == ∅` unconditionally.
+    let mut best_block = (0usize, 0usize, 0usize); // (count, first_pos, last_pos)
+    let mut cur_start = aligned_pos[0];
+    let mut cur_end = aligned_pos[0];
+    let mut cur_count = 1usize;
+    for &p in &aligned_pos[1..] {
+        let gap = p.saturating_sub(cur_end).saturating_sub(1);
+        if gap >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
+            if cur_count > best_block.0 {
+                best_block = (cur_count, cur_start, cur_end);
+            }
+            cur_start = p;
+            cur_end = p;
+            cur_count = 1;
+        } else {
+            cur_end = p;
+            cur_count += 1;
+        }
+    }
+    if cur_count > best_block.0 {
+        best_block = (cur_count, cur_start, cur_end);
+    }
+    let (count, lo, hi) = best_block;
+    let span = ConstructSpan1::from_raw_1based(
+        u16::try_from(lo.saturating_add(1)).unwrap_or(u16::MAX),
+        u16::try_from(hi.saturating_add(1)).unwrap_or(u16::MAX),
+    );
     (count, span)
 }
 

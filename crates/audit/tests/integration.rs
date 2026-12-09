@@ -48,5 +48,8 @@ mod wave5_adversarial_regression;
 #[path = "integration/wave5_public_corpus.rs"]
 mod wave5_public_corpus;
 
+#[path = "integration/wave9_corpus_regressions.rs"]
+mod wave9_corpus_regressions;
+
 #[path = "integration/wave_a2_holdout_polish.rs"]
 mod wave_a2_holdout_polish;

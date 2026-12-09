@@ -839,6 +839,39 @@ impl Domain3dModality {
             Self::PredictedApo { .. } => false,
         }
     }
+
+    /// Appends construct-specific [`crate::audit_ledger::TemplateCaveatKind`] entries derived
+    /// purely from this domain's modality and whether its native Assembly-1 heteromeric partner
+    /// is co-present in the audited multimer (`INV-W9-LEDGER-DERIVED-1`).
+    pub(crate) fn push_template_caveats(
+        self,
+        partner_present_in_multimer: bool,
+        out: &mut Vec<crate::audit_ledger::TemplateCaveatKind>,
+    ) {
+        use crate::audit_ledger::TemplateCaveatKind;
+        match self {
+            Self::PredictedApo { .. } => {
+                out.push(TemplateCaveatKind::ApoPredictedTemplate);
+            }
+            Self::ExperimentalNmr { .. } => {
+                out.push(TemplateCaveatKind::NmrOrBoundStateTemplate);
+            }
+            Self::ExperimentalLowRes {
+                above_sidechain_cutoff: true,
+                ..
+            } => {
+                out.push(TemplateCaveatKind::LowResolutionSidechainsUnresolved);
+            }
+            Self::ExperimentalAtomic { .. }
+            | Self::ExperimentalLowRes {
+                above_sidechain_cutoff: false,
+                ..
+            } => {}
+        }
+        if self.is_heteromeric_assembly1() && !partner_present_in_multimer {
+            out.push(TemplateCaveatKind::ComplexInterfacePartnerAbsent);
+        }
+    }
 }
 
 /// Single shared `PV3DASM2` Biological Assembly 1 heteromer check reused across Stage 3.1 domain
@@ -1030,6 +1063,22 @@ impl ProjectedDomain3d {
             .count()
     }
 
+    /// Returns the number of distinct template atoms mapped onto construct residues in this domain.
+    #[must_use]
+    pub(crate) fn mapped_template_atom_count(&self) -> usize {
+        let denom = self.template.atoms0.len();
+        if self.projection.atom_to_construct.is_empty() {
+            self.mapped_residue_count().min(denom)
+        } else {
+            self.projection
+                .atom_to_construct
+                .iter()
+                .take(denom)
+                .filter(|slot| slot.is_some())
+                .count()
+        }
+    }
+
     /// Returns `true` iff this domain's template is an experimental PDB structure covering at least
     /// `50%` of its domain residues.
     #[must_use]
@@ -1198,6 +1247,10 @@ pub(crate) struct ChainStructuralModel {
     /// Sorted, deduplicated modeled unpaired cysteines whose covalent native 3D disulfide partner
     /// in an experimental (`<= 3.50 Å` / NMR) template was excised by truncation/deletion.
     pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
+    /// Template-side excised/mutated bio-metal coordination sites and DOMAK-scoped catalytic
+    /// motifs (`EXCISED_METAL_OR_CATALYTIC_SITE`).
+    pub(crate) excised_active_sites:
+        Vec<crate::chain_eval::excised_active_site::ExcisedActiveSiteEntry>,
     /// Cohesive 5-layer chain-level 3D evidence SSOT (`TemplateCoverKind`,
     /// `ExpPdbCoverageAuthority`, `SidechainGuardState`, `any_heteromeric_assembly1`).
     pub(crate) evidence: Chain3dEvidence,
@@ -1378,6 +1431,103 @@ impl ChainStructuralModel {
         FrameMask::from_vec(mask)
     }
 
+    /// Fail-closed minimum template-target coverage percentage (`0..=100`) across all admitted
+    /// domains: `min_d floor(mapped_template_atoms_d * 100 / template_atom_len_d)` (`None` when
+    /// `domains` is empty or any template has zero atoms; `INV-W9-SOLVED-TIER-BIDIR-4`).
+    #[must_use]
+    pub(crate) fn compute_template_target_coverage_pct(
+        domains: &[ProjectedDomain3d],
+    ) -> Option<u8> {
+        if domains.is_empty() {
+            return None;
+        }
+        let mut min_pct = 100u8;
+        for dom in domains {
+            let denom = dom.template.atoms0.len();
+            if denom == 0 {
+                return None;
+            }
+            let mapped = dom.mapped_template_atom_count();
+            let pct = u8::try_from(mapped.min(denom).saturating_mul(100) / denom).unwrap_or(100);
+            min_pct = min_pct.min(pct);
+        }
+        Some(min_pct)
+    }
+
+    /// Shared post-flicker-bridged `modeled` mask and per-position `abstained_low_res` mask over
+    /// `bridge_span` (`1..=seq_len` when `None`), consumed identically by `Cysteine3dPartition`,
+    /// `reconcile_surface_template_coverage_for_spans`, and `compute_unmodeled_3d_spans`
+    /// (`INV-W9-CYS-DISJOINT-5`, `INV-6`).
+    #[must_use]
+    pub(crate) fn compute_modeled_and_abstained_masks(
+        domains: &[ProjectedDomain3d],
+        seq_len: usize,
+        bridge_span: Option<ConstructSpan1>,
+    ) -> (Vec<bool>, Vec<bool>) {
+        if seq_len == 0 || domains.is_empty() {
+            return (vec![false; seq_len], vec![false; seq_len]);
+        }
+        let (span_s0, span_e0) = match bridge_span {
+            Some(sp) => {
+                let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
+                let e0 = usize::from(sp.end_1based()).min(seq_len).max(s0);
+                (s0, e0)
+            }
+            None => (0, seq_len),
+        };
+        let mut modeled = vec![false; seq_len];
+        let mut low_plddt_finite = vec![false; seq_len];
+        for dom in domains {
+            if matches!(
+                dom.modality.disorder_overlay_policy(),
+                DisorderOverlayPolicy::PredictedSelf { .. }
+            ) {
+                low_plddt_finite.fill(false);
+                mark_domain_modeled_residues(dom, &mut modeled, Some(&mut low_plddt_finite));
+                for seg in dom.residue_map.segments() {
+                    let seg_s = seg.construct_start0.max(span_s0);
+                    let seg_e = seg.construct_start0.saturating_add(seg.len).min(span_e0);
+                    if seg_s < seg_e {
+                        bridge_isolated_predicted_plddt_flickers(
+                            &mut modeled,
+                            &low_plddt_finite,
+                            seg_s,
+                            seg_e,
+                            MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
+                        );
+                    }
+                }
+            }
+        }
+        let mut abstained_low_res = vec![false; seq_len];
+        let mut trusted_exp = vec![false; seq_len];
+        for dom in domains {
+            if matches!(
+                dom.modality.disorder_overlay_policy(),
+                DisorderOverlayPolicy::ExperimentalLiteralCoordinates
+            ) {
+                let is_low_res =
+                    dom.modality.sidechain_authority() == SidechainAuthority::AbstainLowRes;
+                let mut dom_modeled = vec![false; seq_len];
+                mark_domain_modeled_residues(dom, &mut dom_modeled, None);
+                for q0 in 0..seq_len {
+                    if dom_modeled[q0] {
+                        modeled[q0] = true;
+                        if is_low_res {
+                            if !trusted_exp[q0] {
+                                abstained_low_res[q0] = true;
+                            }
+                        } else {
+                            trusted_exp[q0] = true;
+                            abstained_low_res[q0] = false;
+                        }
+                    }
+                }
+            }
+        }
+        (modeled, abstained_low_res)
+    }
+
     /// Shared post-cleavage target-core modeled mask (`compute_target_core_modeled_mask`) used
     /// identically by `reconcile_surface_template_coverage_for_spans` and `compute_unmodeled_3d_spans`
     /// so `template_coverage_pct == Some(100) <==> unmodeled_3d_spans.is_empty()` across both
@@ -1386,6 +1536,7 @@ impl ChainStructuralModel {
         &self,
         seq_len: usize,
         target_core_span: Option<ConstructSpan1>,
+        mature_bridge_span: Option<ConstructSpan1>,
     ) -> Option<(Vec<bool>, usize, usize)> {
         if seq_len == 0 || self.domains.is_empty() || self.surface_audit.is_none() {
             return None;
@@ -1401,55 +1552,28 @@ impl ChainStructuralModel {
             }
             None => (0, seq_len),
         };
-        let mut modeled = vec![false; seq_len];
-        let mut low_plddt_finite = vec![false; seq_len];
-        for dom in &self.domains {
-            if matches!(
-                dom.modality.disorder_overlay_policy(),
-                DisorderOverlayPolicy::PredictedSelf { .. }
-            ) {
-                low_plddt_finite.fill(false);
-                mark_domain_modeled_residues(dom, &mut modeled, Some(&mut low_plddt_finite));
-                for seg in dom.residue_map.segments() {
-                    let seg_s = seg.construct_start0.max(core_start0);
-                    let seg_e = seg.construct_start0.saturating_add(seg.len).min(core_end0);
-                    if seg_s < seg_e {
-                        bridge_isolated_predicted_plddt_flickers(
-                            &mut modeled,
-                            &low_plddt_finite,
-                            seg_s,
-                            seg_e,
-                            MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
-                        );
-                    }
-                }
-            }
-        }
-        for dom in &self.domains {
-            if matches!(
-                dom.modality.disorder_overlay_policy(),
-                DisorderOverlayPolicy::ExperimentalLiteralCoordinates
-            ) {
-                mark_domain_modeled_residues(dom, &mut modeled, None);
-            }
-        }
+        let bridge_span = mature_bridge_span.or(target_core_span);
+        let (modeled, _) =
+            Self::compute_modeled_and_abstained_masks(&self.domains, seq_len, bridge_span);
         Some((modeled, core_start0, core_end0))
     }
 
-    /// Reconciles `surface_audit.template_coverage_pct` strictly on the post-cleavage target-core
-    /// denominator (`target_core_span`, or `1..=expressed_len` when `None`) across all projected
-    /// domains (`N = 1` and `N >= 2`), guaranteeing exact bijection
-    /// `template_coverage_pct == Some(100) <==> unmodeled_3d_spans.is_empty()` (`INV-6`).
+    /// Reconciles `surface_audit.template_coverage_pct` and `template_target_coverage_pct` strictly
+    /// on the post-cleavage target-core denominator (`target_core_span`, or `1..=expressed_len`
+    /// when `None`) across all projected domains (`N = 1` and `N >= 2`), guaranteeing exact
+    /// bijection `template_coverage_pct == Some(100) <==> unmodeled_3d_spans.is_empty()`
+    /// (`INV-6`, `INV-W9-SOLVED-TIER-BIDIR-4`).
     pub(crate) fn reconcile_surface_template_coverage_for_spans(
         &mut self,
         expressed_len: usize,
         cargo_span_opt: Option<ConstructSpan1>,
+        mature_bridge_span: Option<ConstructSpan1>,
     ) {
         if self.surface_audit.is_none() {
             return;
         }
         let next_pct = self
-            .compute_target_core_modeled_mask(expressed_len, cargo_span_opt)
+            .compute_target_core_modeled_mask(expressed_len, cargo_span_opt, mature_bridge_span)
             .and_then(|(modeled, core_start0, core_end0)| {
                 let cargo_len = core_end0.saturating_sub(core_start0);
                 let mapped_cargo = modeled[core_start0..core_end0]
@@ -1458,8 +1582,10 @@ impl ChainStructuralModel {
                     .count();
                 cargo_coverage_pct_u8(mapped_cargo, cargo_len)
             });
+        let next_target_pct = Self::compute_template_target_coverage_pct(&self.domains);
         if let Some(ref mut surf) = self.surface_audit {
             surf.template_coverage_pct = next_pct;
+            surf.template_target_coverage_pct = next_target_pct;
         }
     }
 
@@ -1527,6 +1653,9 @@ impl ChainStructuralModel {
                 false
             }
         });
+        for entry in &mut self.excised_active_sites {
+            entry.rebase_spans(offset0, max_len);
+        }
         rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, offset0, max_len);
         rebase_construct_frame_mask(&mut self.resolved_3d_mask, offset0, max_len);
         rebase_site_track(&mut self.site_track, offset0, max_len);
@@ -1547,9 +1676,10 @@ impl ChainStructuralModel {
         &self,
         seq_len: usize,
         target_core_span: Option<ConstructSpan1>,
+        mature_bridge_span: Option<ConstructSpan1>,
     ) -> Vec<ConstructSpan1> {
         let Some((modeled, core_start0, core_end0)) =
-            self.compute_target_core_modeled_mask(seq_len, target_core_span)
+            self.compute_target_core_modeled_mask(seq_len, target_core_span, mature_bridge_span)
         else {
             return Vec::new();
         };
@@ -2939,6 +3069,356 @@ impl<'a, 'evo, S: VaultStorage> GapFillAfdbSlot<'a, 'evo, S> {
     }
 }
 
+/// Maximum unmapped template terminal overhang (`<= 25 aa`) eligible for terminal-template
+/// unclipping into unowned adjacent construct residues (`INV-W9-TANDEM-COMPOSITE-7`).
+const MAX_TERMINAL_TEMPLATE_UNCLIP_AA: usize = 25;
+/// Minimum 1D sequence identity (`>= 85%`) required on both the base domain and newly unclipped
+/// terminal overhang residues so linkers/unrelated flanks are never swallowed.
+const MIN_TERMINAL_TEMPLATE_UNCLIP_ID_PCT: u8 = 85;
+
+fn compute_unowned_flank_limits(
+    admitted: &[AdmittedDomainTemplate<'_>],
+    self_idx: usize,
+    mapped_bounds: (usize, usize),
+    construct_len: usize,
+) -> (usize, usize) {
+    let (self_s0, self_e0) = mapped_bounds;
+    let mut left_limit = 0usize;
+    let mut right_limit = construct_len;
+    for (j, other) in admitted.iter().enumerate() {
+        if j == self_idx {
+            continue;
+        }
+        if other.provenance_segments.is_empty() {
+            for oseg in other.residue_map.segments() {
+                if oseg.construct_end0() <= self_s0 {
+                    left_limit = left_limit.max(oseg.construct_end0());
+                }
+                if oseg.construct_start0 >= self_e0 {
+                    right_limit = right_limit.min(oseg.construct_start0);
+                }
+            }
+        } else {
+            for prov in &other.provenance_segments {
+                let os0 = usize::from(prov.query_span.start_1based().saturating_sub(1));
+                let oe0 = usize::from(prov.query_span.end_1based());
+                if oe0 <= self_s0 {
+                    left_limit = left_limit.max(oe0);
+                }
+                if os0 >= self_e0 {
+                    right_limit = right_limit.min(os0);
+                }
+            }
+        }
+    }
+    (left_limit, right_limit)
+}
+
+/// Releases unmapped `±10 aa` padding slack on a contiguous composite domain before overhang
+/// unclipping so neighboring clipped domains can reclaim genuinely unowned terminal residues
+/// (`INV-W9-TANDEM-COMPOSITE-7`).
+fn tighten_unmapped_flank_slack<'evo>(
+    dom: &mut AdmittedDomainTemplate<'evo>,
+    construct_residues: &[Residue],
+    stage2: &'evo ChainHomologyStage2,
+) {
+    if dom.residue_map.segments().len() != 1 || dom.provenance_segments.len() != 1 {
+        return;
+    }
+    let seg = dom.residue_map.segments()[0];
+    let prov = &dom.provenance_segments[0];
+    let ms0 = usize::from(prov.query_span.start_1based().saturating_sub(1));
+    let me0 = usize::from(prov.query_span.end_1based());
+    if ms0 <= seg.construct_start0 && me0 >= seg.construct_end0() {
+        return;
+    }
+    if ms0 < seg.construct_start0 || me0 > seg.construct_end0() || ms0 >= me0 {
+        return;
+    }
+    let tight_map = DomainResidueMap::contiguous(ms0, me0);
+    let Some(tight_topo) = tight_map.to_topology_span(construct_residues.len()) else {
+        return;
+    };
+    let tight_win = &construct_residues[ms0..me0];
+    let heteromeric = dom.modality.is_heteromeric_assembly1();
+    if let Some((tight_proj, tight_prov)) = evaluate_window_template_admission_with_policy(
+        &dom.p3d,
+        tight_win,
+        &tight_map,
+        WindowAdmissionPolicy::Standard,
+        heteromeric,
+    ) && tight_prov
+        .first()
+        .is_some_and(|p| p.mapped_residues >= prov.mapped_residues)
+    {
+        dom.topology = tight_topo;
+        dom.residue_map = tight_map.clone();
+        dom.proj = tight_proj;
+        dom.provenance_segments = tight_prov;
+        dom.evo = DomainEvoView::from_primary_stage2_for_window(stage2, &tight_map);
+    }
+}
+
+fn try_unclip_single_domain_overhang<'evo>(
+    dom: &mut AdmittedDomainTemplate<'evo>,
+    seg: DomainResidueSegment,
+    orig_prov: &ProjectedDomainTemplateDto,
+    cand_bounds: (usize, usize),
+    construct_residues: &[Residue],
+    stage2: &'evo ChainHomologyStage2,
+) {
+    let (cand_s0, cand_e0) = cand_bounds;
+    let cand_map = DomainResidueMap::contiguous(cand_s0, cand_e0);
+    let cand_win = &construct_residues[cand_s0..cand_e0];
+    let heteromeric = dom.modality.is_heteromeric_assembly1();
+    let Some((cand_proj, cand_prov)) = evaluate_window_template_admission_with_policy(
+        &dom.p3d,
+        cand_win,
+        &cand_map,
+        WindowAdmissionPolicy::Standard,
+        heteromeric,
+    ) else {
+        return;
+    };
+    let Some(new_seg_prov) = cand_prov.first() else {
+        return;
+    };
+    if new_seg_prov.mapped_residues <= orig_prov.mapped_residues {
+        return;
+    }
+    let tpl_res = dom.p3d.active_3d_residues();
+    let mut extra_mapped = 0usize;
+    let mut extra_exact = 0usize;
+    for (rel, &q_res) in cand_win.iter().enumerate() {
+        let q0 = cand_s0 + rel;
+        if q0 >= seg.construct_start0 && q0 < seg.construct_end0() {
+            continue;
+        }
+        if let Some(a_idx) = cand_proj.construct_to_atom_usize(rel)
+            && let Some(&t_res) = tpl_res.get(a_idx)
+        {
+            extra_mapped += 1;
+            if t_res == q_res {
+                extra_exact += 1;
+            }
+        }
+    }
+    if extra_mapped == 0
+        || extra_exact.saturating_mul(100)
+            < extra_mapped.saturating_mul(usize::from(MIN_TERMINAL_TEMPLATE_UNCLIP_ID_PCT))
+    {
+        return;
+    }
+    // Re-tighten to the exact mapped query_span so unmapped linker residues remain unowned.
+    let tight_s0 = usize::from(new_seg_prov.query_span.start_1based().saturating_sub(1))
+        .max(cand_s0)
+        .min(cand_e0);
+    let tight_e0 = usize::from(new_seg_prov.query_span.end_1based())
+        .max(tight_s0)
+        .min(cand_e0);
+    let tight_map = DomainResidueMap::contiguous(tight_s0, tight_e0);
+    let Some(tight_topo) = tight_map.to_topology_span(construct_residues.len()) else {
+        return;
+    };
+    let tight_win = &construct_residues[tight_s0..tight_e0];
+    let Some((tight_proj, tight_prov)) = evaluate_window_template_admission_with_policy(
+        &dom.p3d,
+        tight_win,
+        &tight_map,
+        WindowAdmissionPolicy::Standard,
+        heteromeric,
+    ) else {
+        return;
+    };
+    if tight_prov
+        .first()
+        .is_some_and(|p| p.mapped_residues > orig_prov.mapped_residues)
+    {
+        dom.topology = tight_topo;
+        dom.residue_map = tight_map.clone();
+        dom.proj = tight_proj;
+        dom.provenance_segments = tight_prov;
+        dom.evo = DomainEvoView::from_primary_stage2_for_window(stage2, &tight_map);
+    }
+}
+
+/// Expands clipped contiguous composite `.pdom` windows into unowned adjacent construct residues
+/// whenever a high-identity (`>= 85%`) template has `<= 25 aa` unmapped terminal atoms that match
+/// the adjacent construct residues at `>= 85%` identity (`INV-W9-TANDEM-COMPOSITE-7`).
+fn unclip_composite_terminal_overhangs<'evo>(
+    admitted: &mut [AdmittedDomainTemplate<'evo>],
+    construct_residues: &[Residue],
+    stage2: &'evo ChainHomologyStage2,
+) {
+    let construct_len = construct_residues.len();
+    for dom in admitted.iter_mut() {
+        tighten_unmapped_flank_slack(dom, construct_residues, stage2);
+    }
+    admitted.sort_unstable_by_key(|d| {
+        d.residue_map
+            .segments()
+            .first()
+            .map_or(usize::MAX, |s| s.construct_start0)
+    });
+    for i in 0..admitted.len() {
+        let Some(&seg) = (admitted[i].residue_map.segments().len() == 1)
+            .then(|| admitted[i].residue_map.segments().first())
+            .flatten()
+        else {
+            continue;
+        };
+        let Some(orig_prov) = (admitted[i].provenance_segments.len() == 1)
+            .then(|| admitted[i].provenance_segments.first())
+            .flatten()
+            .cloned()
+        else {
+            continue;
+        };
+        if orig_prov.identity_pct < MIN_TERMINAL_TEMPLATE_UNCLIP_ID_PCT {
+            continue;
+        }
+        let atoms_len = admitted[i].p3d.atoms0.len();
+        let mut first_atom: Option<usize> = None;
+        let mut last_atom: usize = 0;
+        for local_q in 0..seg.len {
+            if let Some(a_idx) = admitted[i].proj.construct_to_atom_usize(local_q) {
+                first_atom = Some(first_atom.map_or(a_idx, |cur| cur.min(a_idx)));
+                last_atom = last_atom.max(a_idx);
+            }
+        }
+        let Some(fa) = first_atom else {
+            continue;
+        };
+        let n_overhang = fa.min(MAX_TERMINAL_TEMPLATE_UNCLIP_AA);
+        let c_overhang = atoms_len
+            .saturating_sub(last_atom.saturating_add(1))
+            .min(MAX_TERMINAL_TEMPLATE_UNCLIP_AA);
+        if n_overhang == 0 && c_overhang == 0 {
+            continue;
+        }
+        let mapped_s0 = usize::from(orig_prov.query_span.start_1based().saturating_sub(1));
+        let mapped_e0 = usize::from(orig_prov.query_span.end_1based());
+        let (left_limit, right_limit) =
+            compute_unowned_flank_limits(admitted, i, (mapped_s0, mapped_e0), construct_len);
+        let cand_s0 = mapped_s0.saturating_sub(n_overhang).max(left_limit);
+        let cand_e0 = mapped_e0.saturating_add(c_overhang).min(right_limit);
+        if cand_s0 == seg.construct_start0 && cand_e0 == seg.construct_end0() {
+            continue;
+        }
+        try_unclip_single_domain_overhang(
+            &mut admitted[i],
+            seg,
+            &orig_prov,
+            (cand_s0, cand_e0),
+            construct_residues,
+            stage2,
+        );
+    }
+}
+
+#[inline]
+fn mapped_contiguous_residue_slice<'a>(
+    dom: &AdmittedDomainTemplate<'_>,
+    construct_residues: &'a [Residue],
+) -> Option<&'a [Residue]> {
+    if dom.residue_map.segments().len() != 1 || dom.provenance_segments.len() != 1 {
+        return None;
+    }
+    let sp = dom.provenance_segments[0].query_span;
+    let s0 = usize::from(sp.start_1based().saturating_sub(1));
+    let e0 = usize::from(sp.end_1based());
+    (s0 < e0 && e0 <= construct_residues.len()).then(|| &construct_residues[s0..e0])
+}
+
+/// Deduplicates composite domain windows with identical mapped residue sequences so every copy of
+/// a tandem repeat reuses the single highest-ranked `TemplateRankKey` template
+/// (`INV-W9-TANDEM-COMPOSITE-7`, e.g., `2NWD_X` `100%` ID across all 4 copies of `4× Lysozyme`).
+fn harmonize_identical_tandem_repeat_templates(
+    admitted: &mut [AdmittedDomainTemplate<'_>],
+    construct_residues: &[Residue],
+    rank_policy: Option<pvault_query::service::structure3d::TemplateRankingPolicy<'_>>,
+) {
+    let n = admitted.len();
+    if n < 2 {
+        return;
+    }
+    let mut visited = vec![false; n];
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        let Some(slice_i) = mapped_contiguous_residue_slice(&admitted[i], construct_residues)
+        else {
+            continue;
+        };
+        if slice_i.len() < MIN_COMPOSITE_DOMAIN_LEN {
+            continue;
+        }
+        let mut group = vec![i];
+        visited[i] = true;
+        for (j, dom_j) in admitted.iter().enumerate().skip(i + 1) {
+            if !visited[j]
+                && mapped_contiguous_residue_slice(dom_j, construct_residues) == Some(slice_i)
+            {
+                group.push(j);
+                visited[j] = true;
+            }
+        }
+        if group.len() < 2 {
+            continue;
+        }
+        let best_idx = group
+            .iter()
+            .copied()
+            .min_by_key(|&idx| {
+                let win = admitted[idx]
+                    .residue_map
+                    .extract_residues(construct_residues);
+                template_rank_key_for_domain(
+                    &admitted[idx].p3d,
+                    &admitted[idx].proj,
+                    &win,
+                    rank_policy,
+                )
+            })
+            .unwrap_or(i);
+        let best_p3d = Arc::clone(&admitted[best_idx].p3d);
+        let best_mod = admitted[best_idx].modality;
+        for &idx in &group {
+            if idx == best_idx || is_same_p3d_template(&admitted[idx].p3d, &best_p3d) {
+                continue;
+            }
+            let cur_mapped = admitted[idx].total_mapped_residues();
+            let cur_id = admitted[idx]
+                .provenance_segments
+                .first()
+                .map_or(0, |s| s.identity_pct);
+            let win = admitted[idx]
+                .residue_map
+                .extract_residues(construct_residues);
+            if let Some((new_proj, new_prov)) = evaluate_window_template_admission_with_policy(
+                &best_p3d,
+                &win,
+                &admitted[idx].residue_map,
+                WindowAdmissionPolicy::Standard,
+                best_mod.is_heteromeric_assembly1(),
+            ) {
+                let new_mapped: usize = new_prov
+                    .iter()
+                    .map(|s| usize::from(s.mapped_residues))
+                    .sum();
+                let new_id = new_prov.first().map_or(0, |s| s.identity_pct);
+                if new_mapped >= cur_mapped && new_id >= cur_id {
+                    admitted[idx].p3d = Arc::clone(&best_p3d);
+                    admitted[idx].modality = best_mod;
+                    admitted[idx].proj = new_proj;
+                    admitted[idx].provenance_segments = new_prov;
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn standard_fold_authority_needs_afdb(p3d: &PrecomputedCluster3d, heteromeric: bool) -> bool {
     heteromeric
@@ -3409,6 +3889,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .first()
                 .map_or(usize::MAX, |s| s.construct_start0)
         });
+        let rank_policy = self.template_ranking_policy(ctx.monomer_pref);
+        unclip_composite_terminal_overhangs(&mut gap_domains, ctx.construct_residues, ctx.stage2);
+        harmonize_identical_tandem_repeat_templates(
+            &mut gap_domains,
+            ctx.construct_residues,
+            rank_policy,
+        );
         for dom in &mut gap_domains {
             let win_res = dom.residue_map.extract_residues(ctx.construct_residues);
             dom.holo = Some(self.resolve_window_holo_vetting(
@@ -3460,6 +3947,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if admitted.len() < 2 {
             return None;
         }
+        let rank_policy = self.template_ranking_policy(ctx.monomer_pref);
+        unclip_composite_terminal_overhangs(&mut admitted, ctx.construct_residues, ctx.stage2);
+        harmonize_identical_tandem_repeat_templates(
+            &mut admitted,
+            ctx.construct_residues,
+            rank_policy,
+        );
         if !composite_domains_meet_coverage_floor(&admitted, construct_len) {
             return None;
         }
@@ -3575,6 +4069,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if admitted.len() < 2 {
             return None;
         }
+        let policy = self.template_ranking_policy(monomer_pref);
+        unclip_composite_terminal_overhangs(&mut admitted, construct_residues, stage2);
+        harmonize_identical_tandem_repeat_templates(&mut admitted, construct_residues, policy);
         if !composite_domains_meet_coverage_floor(&admitted, construct_len) {
             return None;
         }
@@ -3584,7 +4081,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             segments,
             usize::from(MIN_COMPOSITE_DOMAIN_IDENTITY_PCT),
         );
-        let policy = self.template_ranking_policy(monomer_pref);
         if primary_validly_covers_40
             && !composite_dominates_primary_40_to_84(spine, construct_residues, &admitted, policy)
         {

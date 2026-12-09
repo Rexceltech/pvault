@@ -2026,6 +2026,21 @@ fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> a
         "unexpected host error: {err_host}"
     );
 
+    let err_auto = mcp
+        .tool_evaluate_construct_for_id(
+            &json!({
+                "cluster": 0,
+                "sequence": "ACDEFGHIKLMNPQRSTVWY",
+                "host": "auto",
+            }),
+            &json!("host-auto-1"),
+        )
+        .expect_err("MCP must reject retired 'auto' host string");
+    assert!(
+        err_auto.to_string().contains("Invalid host"),
+        "unexpected retired-auto host error: {err_auto}"
+    );
+
     let ok_ecoli_sec = mcp.tool_evaluate_construct_for_id(
         &json!({
             "sequence": "MDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA",
@@ -2036,6 +2051,18 @@ fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> a
     )?;
     assert_eq!(ok_ecoli_sec["host"].as_str(), Some("e_coli"));
     assert_eq!(ok_ecoli_sec["intent"].as_str(), Some("secreted"));
+
+    let ok_omitted_host = mcp.tool_evaluate_construct_for_id(
+        &json!({
+            "sequence": "MDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA",
+        }),
+        &json!("host-omitted-1"),
+    )?;
+    assert!(ok_omitted_host.get("host").is_none());
+    assert_eq!(
+        ok_omitted_host["audit_checks"]["leader_and_host"].as_str(),
+        Some("not_evaluated")
+    );
     Ok(())
 }
 
@@ -2265,6 +2292,7 @@ fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -
         "pvault_evaluate_construct",
         &serde_json::json!({
             "sequence": q60,
+            "host": "e_coli",
             "emit_dna": true,
         }),
     )?;

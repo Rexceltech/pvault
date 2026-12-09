@@ -86,14 +86,35 @@ struct FreshChainSpineBuildSpec<'a> {
     monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
 
+/// Computes post-Stage-5 per-chain [`MonomerAssemblyPreference`] (`INV-W9-TEMPLATE-RANK-ISOLATION-6`):
+/// `Neutral` strictly when a chain in a `>= 2`-valid-chain multimer participates in a co-resolved
+/// `>= 2`-chain `SharedAssembly`; `PreferSameSpeciesOrMonomer` otherwise (preserving exact
+/// standalone monomer template invariance for unrelated chains in `NovelComplex` multimers).
 #[inline]
-pub(super) fn monomer_pref_for_prepared(
-    prepared: &[super::frames::PreparedChainState],
+fn monomer_pref_for_chain_post_stage5(
+    asm_input: &AssemblyInterfaceMaskInput<'_>,
+    chain_idx: usize,
 ) -> pvault_query::service::structure3d::MonomerAssemblyPreference {
-    if prepared.iter().filter(|p| p.is_valid_protein()).count() <= 1 {
-        pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
-    } else {
+    let valid_chains = asm_input
+        .prepared
+        .iter()
+        .filter(|p| p.is_valid_protein())
+        .count();
+    if valid_chains < 2 {
+        return pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer;
+    }
+    let chain_id_1based = u32::try_from(chain_idx.saturating_add(1)).unwrap_or(u32::MAX);
+    let in_shared_multimer_asm = asm_input.shared_pdb_assemblies.iter().any(|asm| {
+        asm.subunit_mappings.len() >= 2
+            && asm
+                .subunit_mappings
+                .iter()
+                .any(|m| m.query_chain_id == chain_id_1based)
+    });
+    if in_shared_multimer_asm {
         pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral
+    } else {
+        pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
     }
 }
 
@@ -217,6 +238,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             verified_3d_cofactors: holo.verified_cofactors,
             verified_3d_cofactor_spans: holo.verified_cofactor_spans,
             has_shared_3d_co_complex: false,
+            monomer_pref: spec.monomer_pref,
         }
     }
 
@@ -280,11 +302,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> PrecomputedChainSpines {
         let n = asm_input.prepared.len();
         let is_monomer = n == 1;
-        let monomer_pref = monomer_pref_for_prepared(asm_input.prepared);
-        let solved_targets = extract_solved_promotion_targets(
-            asm_input,
-            self.structure_vault().map(std::sync::Arc::as_ref),
-        );
+        let solved_targets = extract_solved_promotion_targets(asm_input);
         let mut p3d_cache = seed_phase_c_p3d_cache(asm_input.template_catalog);
         let mut spine_slots: Vec<Option<PrecomputedChainSpine>> = (0..n).map(|_| None).collect();
 
@@ -332,6 +350,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 } else {
                     pvault_query::service::colabfold::NeoNTermTrimProbe::None
                 };
+                let chain_monomer_pref = monomer_pref_for_chain_post_stage5(asm_input, idx);
                 let spine = self.build_fresh_chain_spine(
                     &FreshChainSpineBuildSpec {
                         eval_chain: &valid.eval_chain,
@@ -346,7 +365,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
                         catalog_entry,
                         solved_targets: &class_solved_targets,
-                        monomer_pref,
+                        monomer_pref: chain_monomer_pref,
                     },
                     &mut p3d_cache,
                 );

@@ -16,6 +16,7 @@ use crate::sibling_assembly::{
     SiblingMatchContext, State0CaCache, chains_belong_to_same_polymer_entity,
     select_physically_connected_assembly_chains_with_heteromer_veto,
 };
+use crate::solved_tier::{SolvedTemplateTier, TemplateCoverageMetrics};
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ExperimentalResolution,
     MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta, Residue,
@@ -39,40 +40,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// (`< 50%`), which rank by `(identity_tier, cov_query DESC, tm_score DESC)` ahead of resolution.
 const MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT: u8 = 50;
 
-/// Closed 1-byte Stage-5 majority-coverage solved tier replacing raw `(Reverse<bool>, Reverse<bool>)`
-/// flags inside [`MonomerNoveltyTierKey::MajorityCoverage`] (`INV-W4C-RANK-SSOT-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum MajorityNoveltySolvedTier {
-    /// Exact solved PDB match (`pct_id_1d >= 95 && cov_query >= 80`).
-    ExactSolved = 0,
-    /// Solved PDB match (`pct_id_1d >= 70 && cov_query >= 80`).
-    Solved = 1,
-    /// Majority-coverage homolog (`cov_query >= 50`, below solved bar).
-    Homolog = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<MajorityNoveltySolvedTier>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<MajorityNoveltySolvedTier>>() == 1);
-
-impl MajorityNoveltySolvedTier {
-    #[inline]
-    const fn from_hit(pct_id_1d: u8, cov_query: u8) -> Self {
-        if pct_id_1d >= 95 && cov_query >= 80 {
-            Self::ExactSolved
-        } else if pct_id_1d >= 70 && cov_query >= 80 {
-            Self::Solved
-        } else {
-            Self::Homolog
-        }
-    }
-}
-
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
 enum MonomerNoveltyTierKey {
-    /// Full/majority-coverage hits (`cov_query >= 50%`): strict lockstep with `TemplateRankKey`.
+    /// Full/majority-coverage hits (`cov_query >= 50%`): strict lockstep with `TemplateRankKey`
+    /// and bidirectional [`SolvedTemplateTier`] (`INV-W9-SOLVED-TIER-BIDIR-4`).
     MajorityCoverage {
-        solved_tier: MajorityNoveltySolvedTier,
+        solved_tier: SolvedTemplateTier,
         authority: MonomerAuthorityTier,
         tie: TemplatePostIdentityTieKey,
     },
@@ -140,7 +113,9 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         let rk = TemplateRankKey::from_novelty_structural_hit(hit, view_opt.as_ref(), policy_opt);
         let tier = if hit.cov_query >= MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT {
             MonomerNoveltyTierKey::MajorityCoverage {
-                solved_tier: MajorityNoveltySolvedTier::from_hit(hit.pct_id_1d, hit.cov_query),
+                solved_tier: SolvedTemplateTier::classify_experimental(
+                    TemplateCoverageMetrics::from_p3d_hit(hit),
+                ),
                 authority: rk.monomer_authority_tier(),
                 tie: rk.post_identity_tie_key(),
             }
@@ -463,79 +438,27 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 submitted_total,
             );
         }
-        let BipartiteAssembliesOutcome {
-            shared,
-            resolved_assembly_chains,
-            paralog_competitions,
-        } = collect_bipartite_shared_pdb_assemblies(
+        let outcome = collect_bipartite_shared_pdb_assemblies(
             parsed_chains,
             per_chain_hits,
             p3d_opt,
             orig_chain_ids,
         );
+        Self::classify_multimer_pdb_novelty(outcome, num_chains, submitted_total)
+    }
 
-        if let Some(top) = shared.first() {
-            let min_pct_id_1d = top
-                .subunit_mappings
-                .iter()
-                .map(|m| m.pct_id_1d)
-                .min()
-                .unwrap_or(0);
-            let min_cov_query = top
-                .subunit_mappings
-                .iter()
-                .map(|m| m.cov_query)
-                .min()
-                .unwrap_or(0);
-            if top.subunit_mappings.len() == num_chains
-                && min_pct_id_1d >= 70
-                && min_cov_query >= 80
-            {
-                let id_prefix = if min_pct_id_1d == 100 { "" } else { ">= " };
-                let cov_prefix = if min_cov_query == 100 { "" } else { ">= " };
-                let span_clause = if num_chains == submitted_total {
-                    format!("all {num_chains} chains")
-                } else {
-                    format!(
-                        "all {num_chains} valid protein chains ({num_chains}/{submitted_total} submitted chains)"
-                    )
-                };
-                PdbNoveltyEvaluation {
-                    novelty_status: ConstructNoveltyStatus::AlreadySolved,
-                    novelty_note: format!(
-                        "Experimental PDB co-complex {} already spans {span_clause} at {id_prefix}{min_pct_id_1d}% sequence identity ({cov_prefix}{min_cov_query}% query coverage).",
-                        top.pdb_id
-                    ),
-                    homolog_denom_clause: None,
-                    shared_pdb_assemblies: shared,
-                    resolved_assembly_chains,
-                    paralog_competitions,
-                    monomer_assembly_outcome: MonomerAssemblyOutcome::None,
-                }
-            } else {
-                let denom_clause = if num_chains == submitted_total {
-                    format!("{}/{num_chains} chains", top.subunit_mappings.len())
-                } else {
-                    format!(
-                        "{}/{num_chains} valid protein chains ({}/{submitted_total} submitted chains)",
-                        top.subunit_mappings.len(),
-                        top.subunit_mappings.len()
-                    )
-                };
-                let novelty_note =
-                    format_homolog_complex_novelty_note(shared.len(), top, &denom_clause);
-                PdbNoveltyEvaluation {
-                    novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
-                    novelty_note,
-                    homolog_denom_clause: Some(denom_clause),
-                    shared_pdb_assemblies: shared,
-                    resolved_assembly_chains,
-                    paralog_competitions,
-                    monomer_assembly_outcome: MonomerAssemblyOutcome::None,
-                }
-            }
-        } else {
-            PdbNoveltyEvaluation {
+    fn classify_multimer_pdb_novelty(
+        outcome: BipartiteAssembliesOutcome,
+        num_chains: usize,
+        submitted_total: usize,
+    ) -> PdbNoveltyEvaluation {
+        let BipartiteAssembliesOutcome {
+            shared,
+            resolved_assembly_chains,
+            paralog_competitions,
+        } = outcome;
+        let Some(top) = shared.first() else {
+            return PdbNoveltyEvaluation {
                 novelty_status: ConstructNoveltyStatus::NovelComplex,
                 novelty_note:
                     "No shared experimental PDB assembly spans multiple query chains (novel quaternary interface candidate)."
@@ -545,7 +468,74 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 resolved_assembly_chains,
                 paralog_competitions,
                 monomer_assembly_outcome: MonomerAssemblyOutcome::None,
-            }
+            };
+        };
+        let min_pct_id_1d = top
+            .subunit_mappings
+            .iter()
+            .map(|m| m.pct_id_1d)
+            .min()
+            .unwrap_or(0);
+        let min_cov_query = top
+            .subunit_mappings
+            .iter()
+            .map(|m| m.cov_query)
+            .min()
+            .unwrap_or(0);
+        let min_cov_target = top
+            .subunit_mappings
+            .iter()
+            .map(|m| m.cov_target)
+            .min()
+            .unwrap_or(0);
+        let is_already_solved = top.subunit_mappings.len() == num_chains
+            && SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+                min_pct_id_1d,
+                min_cov_query,
+                min_cov_target,
+            ))
+            .is_already_solved();
+        if is_already_solved {
+            let id_prefix = if min_pct_id_1d == 100 { "" } else { ">= " };
+            let cov_prefix = if min_cov_query == 100 { "" } else { ">= " };
+            let span_clause = if num_chains == submitted_total {
+                format!("all {num_chains} chains")
+            } else {
+                format!(
+                    "all {num_chains} valid protein chains ({num_chains}/{submitted_total} submitted chains)"
+                )
+            };
+            return PdbNoveltyEvaluation {
+                novelty_status: ConstructNoveltyStatus::AlreadySolved,
+                novelty_note: format!(
+                    "Experimental PDB co-complex {} already spans {span_clause} at {id_prefix}{min_pct_id_1d}% sequence identity ({cov_prefix}{min_cov_query}% query coverage).",
+                    top.pdb_id
+                ),
+                homolog_denom_clause: None,
+                shared_pdb_assemblies: shared,
+                resolved_assembly_chains,
+                paralog_competitions,
+                monomer_assembly_outcome: MonomerAssemblyOutcome::None,
+            };
+        }
+        let denom_clause = if num_chains == submitted_total {
+            format!("{}/{num_chains} chains", top.subunit_mappings.len())
+        } else {
+            format!(
+                "{}/{num_chains} valid protein chains ({}/{submitted_total} submitted chains)",
+                top.subunit_mappings.len(),
+                top.subunit_mappings.len()
+            )
+        };
+        let novelty_note = format_homolog_complex_novelty_note(shared.len(), top, &denom_clause);
+        PdbNoveltyEvaluation {
+            novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
+            novelty_note,
+            homolog_denom_clause: Some(denom_clause),
+            shared_pdb_assemblies: shared,
+            resolved_assembly_chains,
+            paralog_competitions,
+            monomer_assembly_outcome: MonomerAssemblyOutcome::None,
         }
     }
 
@@ -566,7 +556,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
         };
-        if top.max_pct_id_1d >= 85 && top.max_cov_query >= 80 {
+        let cov_target = top.subunit_mappings.first().map_or(0, |m| m.cov_target);
+        if SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+            top.max_pct_id_1d,
+            top.max_cov_query,
+            cov_target,
+        ))
+        .is_already_solved()
+        {
             let novelty_note = if total_submitted_chains > 1 {
                 format!(
                     "Experimental PDB structure {} already covers the 1 valid protein chain (1/{total_submitted_chains} submitted chains) at {}% sequence identity ({}% query coverage).",
@@ -677,6 +674,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     template_accession: hit.accession.clone(),
                     pct_id_1d: hit.pct_id_1d,
                     cov_query: hit.cov_query,
+                    cov_target: hit.cov_target,
                     tm_score: hit.tm_score,
                 }],
                 max_pct_id_1d: hit.pct_id_1d,
@@ -1605,12 +1603,15 @@ struct RankedSharedAssembly {
 }
 
 impl RankedSharedAssembly {
-    /// Bidirectional exact-solved tier (`min_id >= 90 && min_cov_query >= 70 && min_cov_target >= 70`)
-    /// preventing crystallization fusion chimeras (`cov_target < 70%`) or severed domains from
-    /// entering the exact-solved tier (`INV-W3C-SHARED-PDB-RANK-2`).
+    /// Single-authority bidirectional exact-solved classification via [`SolvedTemplateTier`]
+    /// (`min_id >= 95 && min_cov_query >= 80 && min_cov_target >= 80`, `INV-W9-SOLVED-TIER-BIDIR-4`).
     #[inline]
-    const fn is_exact_solved(&self) -> bool {
-        self.min_id >= 90 && self.min_cov_query >= 70 && self.min_cov_target >= 70
+    const fn solved_tier(&self) -> SolvedTemplateTier {
+        SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+            self.min_id,
+            self.min_cov_query,
+            self.min_cov_target,
+        ))
     }
 }
 
@@ -1830,7 +1831,7 @@ fn sort_ranked_shared_assemblies(
             .subunit_mappings
             .len()
             .cmp(&a.dto.subunit_mappings.len())
-            .then_with(|| b.is_exact_solved().cmp(&a.is_exact_solved()))
+            .then_with(|| a.solved_tier().cmp(&b.solved_tier()))
             .then_with(|| b.sum_cov_weighted_tm.cmp(&a.sum_cov_weighted_tm))
             .then_with(|| b.sum_tm_micro.cmp(&a.sum_tm_micro))
             .then_with(|| b.sum_cov_query.cmp(&a.sum_cov_query))
@@ -2058,6 +2059,7 @@ fn materialize_stem_subunit_mappings(
                 template_accession: rec.accession.clone(),
                 pct_id_1d: hit.pct_id_1d,
                 cov_query: hit.cov_query,
+                cov_target: hit.cov_target,
                 tm_score: hit.tm_score,
             });
         };

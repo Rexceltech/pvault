@@ -491,7 +491,7 @@ fn read_audit_chain_view(
         "truncated_reason": "Single full-detail chain exceeded 16 KiB; use paginated sub-views.",
         "header": resolved_chain.get("header").cloned().unwrap_or(Value::Null),
         "evidence_coverage": resolved_chain.get("evidence_coverage").cloned().unwrap_or(Value::Null),
-        "conflict_count": conflicts.len(),
+        "detected_conflicts": conflicts.len(),
         "observation_count": observations.len(),
         "skipped_count": skipped.len(),
         "drilldown_uris": [
@@ -1775,10 +1775,10 @@ fn read_workflows_guide() -> Value {
 fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
-            "tier1_exact": "Exact sequence physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY/aliphatic, Cys-masked mature_charge_ph74 vs raw expressed_charge_ph74 via Bjellqvist pKa), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
-            "tier2_3d_template": "WT .p3d template solvers (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764/AUC=0.939). Bound-NMR/fibril IDPs (e.g. a-synuclein 1XQ8/9CK3) are structured in PDB coords; no mutant refolding.",
-            "tier3_cpu_prescreen": "Millisecond CPU sequence/MSA/3Di pre-screens with calibrated FPR guards and explicit ceilings.",
-            "explicit_skipped": "skipped[] records missing template, inapplicable compartment, non-Sec/SPI leader, unmodeled host biology, or low Neff — never silent pass."
+            "tier1_exact": "Exact physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Cys-masked mature_charge_ph74 via Bjellqvist pKa), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
+            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764/AUC=0.939). AlreadySolved requires exp PDB >=95% ID, >=80% query & target cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
+            "tier3_cpu_prescreen": "Millisecond CPU pre-screens with FPR guards. lookup_accession reconciles predicted SPs live via pvtopo01 v2; WHERE has_signal_peptide scans Section-6 bits.",
+            "epistemic_ledger": "audit_scope + 7-key audit_checks (no_modeled_flags|observation|conflict|partial|not_evaluated) + paired detected_conflicts/partial_checks/not_evaluated_checks. Bijection: partial/not_evaluated <=> skipped[]."
         },
         "dsl_field_caveats": {
             "coiled_coils": CAVEAT_COILED_COILS,
@@ -1788,16 +1788,16 @@ fn read_scientific_accuracy_guide() -> Value {
             "precision_mode": "Default PRECISION QUANTIZED uses 8-bit SoA bins; PRECISION EXACT refines f32 boundaries."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "3D BioLiP2 holo: 90.9% prec, 93.8% rec, F1=0.923, 9.4% FPR. Apo Pfam-EB+PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR (absence never rules out binding).",
-            "sap_8a": "Black & Mould surface hydrophobic patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a standalone mAb HIC/viscosity classifier.",
-            "domak_3d": "Contiguous single-cut domains only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
-            "evolution_and_indels": "Demand-gated GEMME + Durbin HMM + ProteinMPNN 3D tied_ddg (msa_only|mpnn_3d_only|msa_plus_mpnn_3d; <=2,048 aa) + mfDCA contacts; abstains without 3D+MSA. batch_leaderboard (mutations/construct_seqs <=128) scores fast evolutionary/3D fitness only — run single-construct sequence/parent audit for full cleavage, motif, and biophysics checks.",
+            "cofactors_3d_vs_apo": "3D BioLiP2 holo: 90.9% prec, 93.8% rec, F1=0.923 (drugs dropped). Apo Pfam-EB+PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR (absence never rules out binding).",
+            "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a mAb viscosity classifier.",
+            "domak_3d": "Contiguous single-cut domains (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
+            "evolution_and_indels": "GEMME + Durbin HMM + ProteinMPNN tied_ddg (<=2,048 aa) + mfDCA; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
-            "host_and_compartments": "host sets codon/transl tables & canonical leaders only (PTMs/chaperones/prohormone processing unmodeled). Multimer compartment_conflict uses coarse UniProt labels and cannot prove co-localization."
+            "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
         },
         "interpretation_rules": {
-            "coverage_and_effect": "evidence_coverage={homology: none|shallow|deep, domains: none|mapped, structure_3d: none|partial|full}; disjoint conflicts[], observations[], skipped[]. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
-            "intentionally_omitted": "No traffic-light status/severity/remediation prose; no continuum 3D electrostatics, 3D pKa shifts, opt-in @motifs (NG/DG/Met-Trp), bare KR/RR proteolysis (Furin on secretory synthetic linkers only), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, organelle compartment-hint prescriptions, AFDB-over-PDB disorder erasure on experimental coordinates, template_mutations diffs, DMS top_double_mutants (use batch_leaderboard), or monomer PDB Assembly-1 oligomer guesses."
+            "coverage_and_effect": "evidence_coverage={homology, domains, structure_3d (bidirectional cov)}; audit_checks 7-key ledger; disjoint conflicts[], observations[], skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE on BioLiP2 metal/catalytic loss. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "intentionally_omitted": "No status/severity prose, continuum 3D electrostatics, drug ligands in cofactors[], opt-in @motifs, bare KR/RR (Furin on eukaryotic secretory synthetic linkers only), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, compartment-hint prescriptions, AFDB-over-PDB erasure, or Assembly-1 oligomer guesses."
         }
     })
 }

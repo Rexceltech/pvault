@@ -187,7 +187,9 @@ define_closed_code_enum! {
             DnaMissingStartCodon => ("DNA_MISSING_START_CODON", InputValidation),
             DnaSynthesisHazardUnresolved => ("DNA_SYNTHESIS_HAZARD_UNRESOLVED", InputValidation),
             EmptySequence => ("EMPTY_SEQUENCE", InputValidation),
+            EndogenousProteaseCleavageSite => ("ENDOGENOUS_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
             ExcisedDisulfidePartner => ("EXCISED_DISULFIDE_PARTNER", SurfaceAndDisulfide),
+            ExcisedMetalOrCatalyticSite => ("EXCISED_METAL_OR_CATALYTIC_SITE", ChemicalLiability),
             HostExpressionIncompatibility => ("HOST_EXPRESSION_INCOMPATIBILITY", TopologyAndIntent),
             InternalStopCodon => ("INTERNAL_STOP_CODON", InputValidation),
             InvalidSequenceInput => ("INVALID_SEQUENCE_INPUT", InputValidation),
@@ -231,9 +233,7 @@ define_closed_code_enum! {
             CofactorSupplementationHint => ("COFACTOR_SUPPLEMENTATION_HINT", ChemicalLiability),
             ComplexBufferPhConflict => ("COMPLEX_BUFFER_PH_CONFLICT", BufferAndIsoelectric),
             DmsWindowUnaligned => ("DMS_WINDOW_UNALIGNED", EvolutionaryEpistasis),
-            DnaOptimizationSkipped => ("DNA_OPTIMIZATION_SKIPPED", InputValidation),
             DuplicateChainHeader => ("DUPLICATE_CHAIN_HEADER", InputValidation),
-            EndogenousProteaseCleavageSite => ("ENDOGENOUS_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
             EvolutionaryFitnessDestabilizing => ("EVOLUTIONARY_FITNESS_DESTABILIZING", EvolutionaryEpistasis),
             ExposedFreeCysteine3d => ("EXPOSED_FREE_CYSTEINE_3D", SurfaceAndDisulfide),
             FastaColonSeparatorIgnored => ("FASTA_COLON_SEPARATOR_IGNORED", InputValidation),
@@ -244,6 +244,7 @@ define_closed_code_enum! {
             MissingInitiatorMet => ("MISSING_INITIATOR_MET", CleavageAndTermini),
             MultidomainComposite3dProjection => ("MULTIDOMAIN_COMPOSITE_3D_PROJECTION", SurfaceAndDisulfide),
             MultimerZeroPairedSpecies => ("MULTIMER_ZERO_PAIRED_SPECIES", MultimerCoEvolution),
+            NativeAutoproteolyticMotif => ("NATIVE_AUTOPROTEOLYTIC_MOTIF", CleavageAndTermini),
             NeoNtermPyroglutamate => ("NEO_NTERM_PYROGLUTAMATE", CleavageAndTermini),
             NonIupacCharactersStripped => ("NON_IUPAC_CHARACTERS_STRIPPED", InputValidation),
             OddCysteineCountSecreted => ("ODD_CYSTEINE_COUNT_SECRETED", SurfaceAndDisulfide),
@@ -272,8 +273,10 @@ define_closed_code_enum! {
         expecting: "a canonical SCREAMING_SNAKE_CASE AuditSkippedCode token",
         variants: [
             BatchRankingSkipped => "BATCH_RANKING_SKIPPED",
+            CleavageCheckSkipped => "CLEAVAGE_CHECK_SKIPPED",
             CofactorCheckSkipped => "COFACTOR_CHECK_SKIPPED",
             DmsSkipped => "DMS_SKIPPED",
+            DnaOptimizationSkipped => "DNA_OPTIMIZATION_SKIPPED",
             EpistasisFitnessSkipped => "EPISTASIS_FITNESS_SKIPPED",
             HomomerCoevolutionSkipped => "HOMOMER_COEVOLUTION_SKIPPED",
             HostCompatibilitySkipped => "HOST_COMPATIBILITY_SKIPPED",
@@ -285,6 +288,8 @@ define_closed_code_enum! {
             PdbNoveltySkipped => "PDB_NOVELTY_SKIPPED",
             ShortPeptideHomologySkipped => "SHORT_PEPTIDE_HOMOLOGY_SKIPPED",
             Surface3dSkipped => "SURFACE_3D_SKIPPED",
+            TemplateCaveatSkipped => "TEMPLATE_CAVEAT_SKIPPED",
+            TopologyCheckSkipped => "TOPOLOGY_CHECK_SKIPPED",
         ]
     }
 }
@@ -296,9 +301,9 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditConflictCode::ALL.len(), 24);
-        assert_eq!(AuditObservationCode::ALL.len(), 40);
-        assert_eq!(AuditSkippedCode::ALL.len(), 14);
+        assert_eq!(AuditConflictCode::ALL.len(), 26);
+        assert_eq!(AuditObservationCode::ALL.len(), 39);
+        assert_eq!(AuditSkippedCode::ALL.len(), 18);
         assert!(
             AuditConflictCode::WIRE_NAMES
                 .windows(2)
@@ -333,6 +338,11 @@ mod tests {
                 serde_json::from_str(&wire).expect("deserialize observation code");
             assert_eq!(parsed, code);
             let _ = code.category();
+            assert!(
+                !code.as_str().ends_with("_SKIPPED"),
+                "observation code {} must never end with _SKIPPED",
+                code.as_str()
+            );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
         for (idx, code) in AuditSkippedCode::ALL.into_iter().enumerate() {
@@ -349,6 +359,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 78);
+        assert_eq!(seen.len(), 83);
     }
 }

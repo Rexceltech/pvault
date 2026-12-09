@@ -161,12 +161,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     intent: ConstructCompartmentIntent,
     liability_motifs: &[super::super::chain_eval::StructuredLiabilityMotif],
 ) -> Vec<TestDiagnosticItem> {
-    build_test_chain_diagnostics_with_motifs_and_host(
-        chain,
-        intent,
-        pvault_core::biophysics::ExpressionHost::Auto,
-        liability_motifs,
-    )
+    build_test_chain_diagnostics_with_motifs_and_host(chain, intent, None, liability_motifs)
 }
 
 fn derive_test_clade_and_fitness(
@@ -217,9 +212,10 @@ fn derive_test_clade_and_fitness(
 pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
-    host: pvault_core::biophysics::ExpressionHost,
+    host: impl Into<Option<pvault_core::biophysics::ExpressionHost>>,
     liability_motifs: &[super::super::chain_eval::StructuredLiabilityMotif],
 ) -> Vec<TestDiagnosticItem> {
+    let host = host.into();
     let (clade_outcome, fitness_outcome) = derive_test_clade_and_fitness(chain);
     let surface_cys_eval = crate::chain_eval::SurfaceCysEval::from_surface_audit(
         chain.surface_audit.as_ref(),
@@ -258,6 +254,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
             primary_3d_atom_len: 0,
+            excised_active_sites: &[],
         })
         .into_emissions(),
         std::slice::from_ref(chain),
@@ -307,6 +304,8 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
             .as_ref()
             .map_or(0, |s| s.interchain_disulfide_cysteines_count),
         pending_unmodeled_odd_cys_secreted: None,
+        template_caveats: Vec::new(),
+        has_cofactor_authority: false,
     }
 }
 
@@ -606,11 +605,11 @@ pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAu
     ConstructAuditReportDto {
         vault: None,
         evidence_coverage,
-        conflict_count: 0,
+        detected_conflicts: 0,
         observation_count: 0,
         skipped_count: 0,
         intent: ConstructCompartmentIntent::Cytosolic,
-        host: pvault_core::biophysics::ExpressionHost::Auto,
+        host: None,
         novelty_status: ConstructNoveltyStatus::None,
         paired_species_count: 0,
         operon_pair_count: 0,
@@ -628,6 +627,7 @@ pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAu
         batch_leaderboard: None,
         dms_window: None,
         dna: None,
+        ..ConstructAuditReportDto::default()
     }
 }
 
@@ -812,11 +812,11 @@ pub(super) fn assert_no_code(
     );
 }
 
-pub(super) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
+pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
     assert_eq!(
-        rep.conflict_count,
+        rep.detected_conflicts,
         rep.conflicts.len(),
-        "{ctx}: conflict_count mismatch"
+        "{ctx}: detected_conflicts mismatch"
     );
     assert_eq!(
         rep.observation_count,
@@ -828,6 +828,143 @@ pub(super) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
         rep.skipped.len(),
         "{ctx}: skipped_count mismatch"
     );
+    let exp_partial = rep.audit_checks.partial_checks();
+    let exp_not_eval = rep.audit_checks.not_evaluated_checks();
+    assert_eq!(
+        rep.partial_checks, exp_partial,
+        "{ctx}: partial_checks mismatch"
+    );
+    assert_eq!(
+        rep.not_evaluated_checks, exp_not_eval,
+        "{ctx}: not_evaluated_checks mismatch"
+    );
+    // Epistemic ledger bijection: Partial/NotEvaluated <=> skipped[] entry for that modality.
+    for modality in crate::audit_ledger::AuditCheckModality::ALL {
+        let status = rep.audit_checks.get(modality);
+        let has_skip = rep.skipped.iter().any(|s| {
+            crate::audit_ledger::skipped_ledger_scope(s.code)
+                == crate::audit_ledger::SkippedLedgerScope::Modality(modality)
+        });
+        if matches!(
+            status,
+            crate::audit_ledger::AuditCheckStatus::Partial
+                | crate::audit_ledger::AuditCheckStatus::NotEvaluated
+        ) {
+            assert!(
+                has_skip,
+                "{ctx}: modality {modality:?} is {status:?} without matching skipped[] witness: {:?}",
+                rep.skipped
+            );
+        }
+        if has_skip {
+            assert!(
+                matches!(
+                    status,
+                    crate::audit_ledger::AuditCheckStatus::Conflict
+                        | crate::audit_ledger::AuditCheckStatus::Partial
+                        | crate::audit_ledger::AuditCheckStatus::NotEvaluated
+                ),
+                "{ctx}: modality {modality:?} has skipped[] witness but ledger status is {status:?}"
+            );
+        }
+    }
+    // Zero SmallMoleculeLigandOrInhibitor in cofactors[] (INV-W9-COF-NO-DRUGS).
+    assert!(
+        !rep.cofactors.iter().any(|c| c.cofactor_class
+            == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor),
+        "{ctx}: SmallMoleculeLigandOrInhibitor leaked into report.cofactors"
+    );
+    assert_coherent_chains_and_dna(rep, ctx);
+    assert_coherent_finding_spans(rep, ctx);
+}
+
+fn assert_coherent_chains_and_dna(rep: &ConstructAuditReportDto, ctx: &str) {
+    for ch in &rep.chains {
+        assert!(
+            !ch.cofactors.iter().any(|c| {
+                c.cofactor_class
+                    == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
+            }),
+            "{ctx}: SmallMoleculeLigandOrInhibitor leaked into chain #{} cofactors",
+            ch.chain_id
+        );
+        if let Some(ref surf) = ch.surface_audit {
+            // Disjoint unmodeled_3d_spans vs modeled 3D cysteines (INV-W9-CYS-DISJOINT-5).
+            for sp in &ch.unmodeled_3d_spans {
+                let s1 = sp.start_1based();
+                let e1 = sp.end_1based();
+                for p in &surf.disulfide_pairs {
+                    assert!(
+                        !(s1..=e1).contains(&p.res_i_1based.get())
+                            && !(s1..=e1).contains(&p.res_j_1based.get()),
+                        "{ctx}: disulfide pair {p:?} overlaps unmodeled_3d_span {sp:?}"
+                    );
+                }
+                for fc in &surf.exposed_free_cysteines {
+                    assert!(
+                        !(s1..=e1).contains(&fc.residue_1based.get()),
+                        "{ctx}: exposed free cys {fc:?} overlaps unmodeled_3d_span {sp:?}"
+                    );
+                }
+                for mc in &surf.metal_coordinated_residues {
+                    assert!(
+                        !(s1..=e1).contains(&mc.get()),
+                        "{ctx}: metal residue {mc:?} overlaps unmodeled_3d_span {sp:?}"
+                    );
+                }
+            }
+            if surf.mature_cys_count > 0 {
+                let accounted = surf
+                    .disulfide_pairs_total_count
+                    .saturating_mul(2)
+                    .saturating_add(surf.interchain_disulfide_cysteines_count)
+                    .saturating_add(surf.metal_coordinated_cysteines_count)
+                    .saturating_add(surf.exposed_free_cysteines_total_count)
+                    .saturating_add(surf.buried_free_cysteines_count)
+                    .saturating_add(surf.abstained_free_cysteines_count)
+                    .saturating_add(surf.unmodeled_mature_cys_count);
+                assert_eq!(
+                    accounted, surf.mature_cys_count,
+                    "{ctx}: chain #{} 7-bucket cysteine conservation violated: accounted={accounted} != mature_cys_count={}",
+                    ch.chain_id, surf.mature_cys_count
+                );
+            }
+            if ch.evidence_coverage.structure_3d == crate::dto::Structure3dCoverageTier::Full
+                && let Some(t_cov) = surf.template_target_coverage_pct
+            {
+                assert!(
+                    t_cov >= 80 && surf.template_coverage_pct.unwrap_or(0) >= 80,
+                    "{ctx}: chain #{} structure_3d=Full requires bidirectional >=80% cov (q={:?}, t={t_cov})",
+                    ch.chain_id,
+                    surf.template_coverage_pct
+                );
+            }
+        }
+    }
+    // DNA finalizer consistency (INV-W9-DNA-FINALIZER-10).
+    if let Some(ref dna) = rep.dna {
+        for ch_dna in &dna.chains {
+            if let Some(ref opt) = ch_dna.optimization {
+                let has_dna_conflict = rep.conflicts.iter().any(|c| {
+                    matches!(
+                        c.code,
+                        AuditConflictCode::DnaMissingStartCodon
+                            | AuditConflictCode::DnaSynthesisHazardUnresolved
+                    ) && c.affects_chain(ch_dna.chain_id)
+                });
+                if has_dna_conflict {
+                    assert!(
+                        !opt.after_qc.synthesis_ready,
+                        "{ctx}: chain #{} has DNA conflict but synthesis_ready=true",
+                        ch_dna.chain_id
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_coherent_finding_spans(rep: &ConstructAuditReportDto, ctx: &str) {
     let check_spans = |cid: Option<u32>, spans: &[ConstructSpan1], code_str: &str| {
         assert!(
             spans.len() <= MAX_FINDING_SPANS,
@@ -900,21 +1037,8 @@ pub(super) fn default_stub_chain(header: &str, seq_len: usize) -> ChainViability
 
 pub(super) fn default_surface_audit() -> ChainSurfaceAuditDto {
     ChainSurfaceAuditDto {
-        max_sap_8a: 0.0,
         folded_surface_residues_count: 60,
-        disulfide_pairs: Vec::new(),
-        disulfide_pairs_total_count: 0,
-        interchain_disulfide_cysteines_count: 0,
-        exposed_free_cysteines: Vec::new(),
-        exposed_free_cysteines_total_count: 0,
-        buried_free_cysteines_count: 0,
-        metal_coordinated_cysteines_count: 0,
-        metal_coordinated_residues: Vec::new(),
-        protected_interface_residues_count: 0,
-        template_accession: None,
-        template_source: None,
-        template_coverage_pct: None,
-        projected_domains: Vec::new(),
+        ..ChainSurfaceAuditDto::default()
     }
 }
 
@@ -1101,7 +1225,7 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) vault_name: Option<&'a str>,
     pub(super) chain_kind: crate::chain_eval::EvaluatedChainKind,
     pub(super) intent: ConstructCompartmentIntent,
-    pub(super) host: pvault_core::biophysics::ExpressionHost,
+    pub(super) host: Option<pvault_core::biophysics::ExpressionHost>,
     pub(super) stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
     pub(super) suite: AuditSuiteRequest,
     pub(super) biology: Option<crate::chain_eval::ChainBiologyClass>,
@@ -1124,7 +1248,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             vault_name: None,
             chain_kind: crate::chain_eval::EvaluatedChainKind::FullProtein,
             intent: ConstructCompartmentIntent::Cytosolic,
-            host: pvault_core::biophysics::ExpressionHost::Auto,
+            host: None,
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
             suite: AuditSuiteRequest::default(),
             biology: None,
@@ -1146,8 +1270,11 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn host(mut self, host: pvault_core::biophysics::ExpressionHost) -> Self {
-        self.host = host;
+    pub(super) fn host(
+        mut self,
+        host: impl Into<Option<pvault_core::biophysics::ExpressionHost>>,
+    ) -> Self {
+        self.host = host.into();
         self
     }
 
@@ -1243,6 +1370,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
             primary_3d_atom_len: 0,
+            excised_active_sites: &[],
         })
         .into_emissions()
     }
@@ -1427,21 +1555,10 @@ pub(crate) fn make_surface_audit(
     metal_cys: u16,
 ) -> crate::dto::ChainSurfaceAuditDto {
     crate::dto::ChainSurfaceAuditDto {
-        max_sap_8a: 0.0,
         folded_surface_residues_count: 100,
-        disulfide_pairs: Vec::new(),
         disulfide_pairs_total_count: disulfides,
-        interchain_disulfide_cysteines_count: 0,
-        exposed_free_cysteines: Vec::new(),
-        exposed_free_cysteines_total_count: 0,
-        buried_free_cysteines_count: 0,
         metal_coordinated_cysteines_count: metal_cys,
-        metal_coordinated_residues: Vec::new(),
-        protected_interface_residues_count: 0,
-        template_accession: None,
-        template_source: None,
-        template_coverage_pct: None,
-        projected_domains: Vec::new(),
+        ..crate::dto::ChainSurfaceAuditDto::default()
     }
 }
 
@@ -1469,7 +1586,7 @@ impl crate::dto::AuditPolicyContext {
     #[inline]
     #[must_use]
     pub(crate) const fn for_intent(intent: ConstructCompartmentIntent) -> Self {
-        Self::new(intent, pvault_core::biophysics::ExpressionHost::Auto, false)
+        Self::new(intent, None, false)
     }
 }
 

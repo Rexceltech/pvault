@@ -427,14 +427,11 @@ fn pv3dcof2_cah2_separates_zn_and_b22_binding_spans_and_rejects_abl1_crystal_sal
         .iter()
         .find(|c| c.label == "ZN")
         .expect("ZN");
-    let b22 = rep.chains[0]
-        .cofactors
-        .iter()
-        .find(|c| c.label == "B22")
-        .expect("B22");
+    assert!(
+        !rep.chains[0].cofactors.iter().any(|c| c.label == "B22"),
+        "SmallMoleculeLigandOrInhibitor B22 must be dropped at source"
+    );
     assert_eq!(zn.binding_span, Some(cspan(21, 31)));
-    assert_eq!(b22.binding_span, Some(cspan(5, 33)));
-    assert_ne!(zn.binding_span, b22.binding_span);
 
     let salt_ligs = vec![mk_lig_contact(b"ZN", (2, 0, 1), 24, 0, vec![20, 24, 30])];
     let svc_salt = build_service_with_pv3dcof2(&sto, vec![(chain, salt_ligs)]);
@@ -516,8 +513,14 @@ fn build_test_dag1_chain_dto_with_motifs(
     dto.cluster_id = Some(1);
     dto.neff = Some(64.0);
     dto.homolog_count = 120;
-    dto.evidence_coverage =
-        EvidenceCoverageDto::from_chain_parts(120, Some(64.0), !dto.domains.is_empty(), None);
+    dto.evidence_coverage = EvidenceCoverageDto::from_chain_parts(
+        120,
+        Some(64.0),
+        !dto.domains.is_empty(),
+        None,
+        None,
+        false,
+    );
     dto.liability_motifs = dag1_motifs
         .liability_motifs
         .iter()
@@ -558,7 +561,7 @@ fn wave1_dag1_human_factual_diagnostics() {
         build_test_chain_diagnostics_with_motifs(&dag1_dto, Intent::Cytosolic, &dag1_motifs);
     for code in [
         TestDiagCode::Conflict(AuditConflictCode::TmInCytosolic),
-        TestDiagCode::Observation(AuditObservationCode::EndogenousProteaseCleavageSite),
+        TestDiagCode::Observation(AuditObservationCode::NativeAutoproteolyticMotif),
         TestDiagCode::Conflict(AuditConflictCode::DisulfideInCytosolic),
     ] {
         assert_has_code(&diags, code, "dag1_wave1");
@@ -820,7 +823,10 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
             .any(|m| m.starts_with("@n_term_pyro_gln") || m.starts_with("@c_term_lys_clipping"))
     );
 
-    let rep_raw1 = audit_with_intent(&svc, anchored_motif_dom, Intent::Secreted);
+    let mut q_raw1 = ConstructAuditQuery::new(anchored_motif_dom);
+    q_raw1.intent = Intent::Secreted;
+    q_raw1.host = Some(ExpressionHost::Mammalian);
+    let rep_raw1 = svc.audit_construct(&q_raw1).expect("raw1");
     assert!(
         rep_raw1.chains[0]
             .liability_motifs
@@ -1171,7 +1177,7 @@ fn wave5_info_tier_rollup_cofactor_hint() {
         &svc,
         &format!(">unanchored_ortholog [COFACTOR=Zn(2+)]\n{div}"),
     );
-    assert_eq!(rep.conflict_count, 0);
+    assert_eq!(rep.detected_conflicts, 0);
     assert!(rep.observation_count >= 1);
     assert_has_code(
         &rep.all_diagnostics(),
@@ -1716,7 +1722,7 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
         let rep = audit_with_intent(&svc, fasta, intent);
         assert_no_code(
             &rep.all_diagnostics(),
-            AuditObservationCode::EndogenousProteaseCleavageSite,
+            AuditConflictCode::EndogenousProteaseCleavageSite,
             "furin",
         );
     }
@@ -2384,16 +2390,12 @@ fn req3_small_molecule_inhibitor_populates_pocket_mask_without_coassisting_salt_
     ];
     p3d.resolved_3d.cofactor_contact_positions = vec![5, 6];
     let res = validate_holo_chain_cofactors(&p3d, &seq40, false);
-    // Gap 2.4 (`INV-CORE-METAL-INHIBITOR-ISO-4`): small-molecule inhibitor `VDO` still populates
-    // `verified_cofactors` and `cofactor_pocket_mask`, but MUST NOT co-assist a 2-donor salt `MG`.
+    // Wave 9 Q3 (`INV-W9-COF-NO-DRUGS`): SmallMoleculeLigandOrInhibitor (`VDO`) is dropped at the
+    // source (zero drug ligands in `verified_cofactors`, zero salt `MG` co-assist).
     assert!(
-        res.verified_cofactors.iter().any(|c| c.as_str() == "VDO")
-            && !res.verified_cofactors.iter().any(|c| c.as_str() == "MG"),
-        "SmallMoleculeLigandOrInhibitor VDO must not co-assist 2-donor MG: {:?}",
+        res.verified_cofactors.is_empty(),
+        "SmallMoleculeLigandOrInhibitor VDO must be dropped at source and never co-assist 2-donor MG: {:?}",
         res.verified_cofactors
-    );
-    assert!(
-        res.cofactor_pocket_mask.as_bool_slice()[5] && res.cofactor_pocket_mask.as_bool_slice()[6]
     );
     // Conversely, a genuine nucleotide cofactor (`ATP`) DOES co-assist `MG` in the same pocket.
     let mut p3d_atp = build_synthetic_precomputed_3d(&seq40, atoms, None);
@@ -3547,7 +3549,7 @@ fn make_sprot_report(
     let mut rep = make_minimal_report(vec![chain]);
     rep.vault = Some("sprot2503".to_owned());
     rep.novelty_status = ConstructNoveltyStatus::NovelMonomer;
-    rep.host = host;
+    rep.host = Some(host);
     rep.conflicts = conflicts;
     rep.observations = observations;
     crate::fasta_input::recompute_normalized_report_counts_and_sort(&mut rep);
@@ -3643,7 +3645,7 @@ fn wave2_pr4_req3b_missing_initiator_met_reconciliation() {
         ExpressionHost::Mammalian,
         ExpressionHost::Yeast,
     ] {
-        let host = expr_host.resolve_effective(Intent::Cytosolic);
+        let host = expr_host.into_effective();
         for first_ch in [
             'R', 'K', 'H', 'L', 'F', 'W', 'Y', 'I', 'D', 'E', 'N', 'Q', 'C', 'P', 'G',
         ] {
@@ -4644,6 +4646,7 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
         membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
         mpnn_3d_skip: Mpnn3dAuditSkipState::ExceedsResidueLimit,
         primary_3d_atom_len: 2527,
+        excised_active_sites: &[],
     })
     .into_emissions();
     let flat = flatten_check_emissions(&emissions, std::slice::from_ref(&chain));
@@ -4732,6 +4735,7 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             mpnn_3d_skip: Mpnn3dAuditSkipState::ActiveOrNotApplicable,
             primary_3d_atom_len: 82,
+            excised_active_sites: &[],
         })
         .into_emissions();
         flatten_check_emissions(&emissions, std::slice::from_ref(&chain))
@@ -4795,7 +4799,7 @@ fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
     for (label, seq_str, cid) in [("lpp", lpp_seq, 0u32), ("tora", tora_seq, 1u32)] {
         let mut q = ConstructAuditQuery::new(seq_str);
         q.intent = Intent::Secreted;
-        q.host = ExpressionHost::EColi;
+        q.host = Some(ExpressionHost::EColi);
         q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(cid).expect("cid")));
         let rep = svc.audit_construct(&q).expect(label);
         assert_has_code(
@@ -4809,7 +4813,7 @@ fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
     // unmodeled N-term, and (3) canonical Sec/SPI OmpA.
     let mut q_cyto = ConstructAuditQuery::new(cyto_seq);
     q_cyto.intent = Intent::Secreted;
-    q_cyto.host = ExpressionHost::EColi;
+    q_cyto.host = Some(ExpressionHost::EColi);
     q_cyto.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(3).expect("c3")));
     assert_no_code(
         &svc.audit_construct(&q_cyto)
@@ -4821,7 +4825,7 @@ fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
 
     let mut q_mature = ConstructAuditQuery::new(&lpp_seq[20..]);
     q_mature.intent = Intent::Secreted;
-    q_mature.host = ExpressionHost::EColi;
+    q_mature.host = Some(ExpressionHost::EColi);
     q_mature.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     assert_no_code(
         &svc.audit_construct(&q_mature)
@@ -4833,7 +4837,7 @@ fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
 
     let mut q_ompa = ConstructAuditQuery::new(ompa_cargo);
     q_ompa.intent = Intent::Secreted;
-    q_ompa.host = ExpressionHost::EColi;
+    q_ompa.host = Some(ExpressionHost::EColi);
     q_ompa.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(2).expect("c2")));
     let rep_ompa = svc.audit_construct(&q_ompa).expect("ompa");
     assert!(rep_ompa.chains[0].signal_peptide_cleavage_pos.is_some());

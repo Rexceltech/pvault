@@ -164,6 +164,8 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) clade_outcome: &'a CladeEvalOutcome,
     pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
     pub(crate) surface_cys_eval: &'a SurfaceCysEval,
+    pub(crate) excised_active_sites:
+        &'a [crate::chain_eval::excised_active_site::ExcisedActiveSiteEntry],
     pub(crate) domain_completeness: DomainCompleteness,
     pub(crate) severed_pfam_domain_label: Option<&'a str>,
     pub(crate) membrane_zero_tm_policy: MembraneZeroTmPolicy,

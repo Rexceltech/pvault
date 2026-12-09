@@ -181,7 +181,7 @@ pub(super) fn build_cli_audit_report_and_json(
         parent: parent_opt,
         candidate_seqs: None,
         intent: args.intent.into(),
-        host: args.host.into(),
+        host: args.host.map(Into::into),
         pairing_strategy: args.pairing.into(),
         pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
         max_active_cols,
@@ -658,33 +658,37 @@ fn append_skipped_checks_text(
     }
 }
 
-pub(super) fn format_audit_construct_text(
+fn append_audit_header_and_ledger_text(
+    out: &mut String,
     args: &crate::AuditArgs,
     resolved_cid: Option<u32>,
     report: &ConstructAuditReportDto,
-) -> String {
+) {
     use std::fmt::Write as _;
 
-    let mut out = String::with_capacity(1536);
     let n_chains = report.chains.len();
     let scope_label = match resolved_cid {
         Some(cid) => format!("Cluster {cid} in {}", args.vault.display()),
         None if n_chains > 1 => format!("{n_chains}-Chain Complex in {}", args.vault.display()),
         None => format!("De Novo in {}", args.vault.display()),
     };
-    let host_suffix = if report.host == pvault_core::biophysics::ExpressionHost::Auto {
-        String::new()
-    } else {
-        format!(
+    let host_suffix = match report.host {
+        None => String::new(),
+        Some(host) => format!(
             " | Host: {} ({})",
-            report.host.display_label(),
+            host.display_label(),
             report.intent.as_str()
-        )
+        ),
     };
     let _ = writeln!(
         out,
-        "Pre-Flight Construct Audit ({scope_label}){host_suffix} [conflicts={}, observations={}, skipped={}]",
-        report.conflict_count, report.observation_count, report.skipped_count
+        "Pre-Flight Construct Audit ({scope_label}){host_suffix} [scope={}, detected_conflicts={}, partial={}, not_evaluated={}, observations={}, skipped={}]",
+        report.audit_scope.as_str(),
+        report.detected_conflicts,
+        report.partial_checks,
+        report.not_evaluated_checks,
+        report.observation_count,
+        report.skipped_count
     );
     let cov = report.evidence_coverage;
     let _ = writeln!(
@@ -694,6 +698,32 @@ pub(super) fn format_audit_construct_text(
         cov.domains.as_str(),
         cov.structure_3d.as_str(),
     );
+    let chk = report.audit_checks;
+    let _ = writeln!(
+        out,
+        "  Audit Checks: input={}, leader_host={}, cleavage={}, topology={}, surface_3d={}, cofactors={}, variant={}",
+        chk.input_and_translation.as_str(),
+        chk.leader_and_host.as_str(),
+        chk.cleavage_and_proteases.as_str(),
+        chk.topology_and_fold.as_str(),
+        chk.disulfides_and_surface_3d.as_str(),
+        chk.cofactors_and_metals.as_str(),
+        chk.variant_biophysics.as_str(),
+    );
+    if !report.template_caveats.is_empty() {
+        let caveats: Vec<&str> = report.template_caveats.iter().map(|c| c.as_str()).collect();
+        let _ = writeln!(out, "  Template Caveats: {}", caveats.join(", "));
+    }
+}
+
+pub(super) fn format_audit_construct_text(
+    args: &crate::AuditArgs,
+    resolved_cid: Option<u32>,
+    report: &ConstructAuditReportDto,
+) -> String {
+    let n_chains = report.chains.len();
+    let mut out = String::with_capacity(1536);
+    append_audit_header_and_ledger_text(&mut out, args, resolved_cid, report);
     let conflict_entries: Vec<FindingRenderEntry<'_>> = report
         .conflicts
         .iter()
@@ -1383,7 +1413,7 @@ mod tests {
             construct_seq: None,
             fasta: None,
             intent: crate::CliCompartmentIntent::Cytosolic,
-            host: crate::CliExpressionHost::Auto,
+            host: None,
             pairing: crate::CliPairingStrategy::Greedy,
             batch_fasta: None,
             mutations: None,
@@ -1439,7 +1469,7 @@ mod tests {
             "Internal stop codon '*' found.".to_owned(),
         );
         let report = ConstructAuditReportDto {
-            conflict_count: 2,
+            detected_conflicts: 2,
             conflicts: vec![det_conflict, prob_conflict],
             ..ConstructAuditReportDto::default()
         };
@@ -1487,7 +1517,7 @@ mod tests {
         chain.unmodeled_3d_spans = vec![ConstructSpan1::from_raw_1based(1, 18).expect("span")];
         chain.nglyc_sequon_spans = vec![ConstructSpan1::from_raw_1based(42, 44).expect("span")];
         let report = ConstructAuditReportDto {
-            conflict_count: 1,
+            detected_conflicts: 1,
             conflicts: vec![AuditConflictDto::for_chain(
                 1,
                 Vec::new(),
@@ -1688,6 +1718,7 @@ mod tests {
         args.vault = vault_path;
         args.construct_seq = Some(format!("\u{feff}>CAH2_frag\n{seq}"));
         args.detail = crate::CliAuditDetail::Summary;
+        args.host = Some(crate::CliExpressionHost::EColi);
         args.emit_dna = true;
         args.emit_dna_gb = Some(gb_path.clone());
         args.emit_dna_csv = Some(csv_path.clone());

@@ -20,7 +20,7 @@
 use super::common::{
     build_sto_vault_service, check_report_invariants as check_report_coherence, parse_res,
 };
-use pvault_audit::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
+use pvault_audit::{AuditConflictCode, ConstructAuditQuery, VaultAuditExt};
 use pvault_core::biophysics::ExpressionHost;
 use pvault_core::dna::{
     COCOPUTS_FREQ_Q10, CaiReferenceBasis, DnaCodonHost, DnaInputMode, DnaOptimizeConfig,
@@ -134,7 +134,7 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
         .iter()
         .find(|i| i.code == AuditConflictCode::InternalStopCodon)
         .expect("R8_04 must emit INTERNAL_STOP_CODON conflict instead of silently shifting");
-    assert!(report_shift.conflict_count >= 1);
+    assert!(report_shift.detected_conflicts >= 1);
     assert_eq!(
         report_shift.dna.as_ref().expect("dna").chains[0]
             .translation
@@ -297,7 +297,7 @@ fn canary_dna_synthesis_hazard_surfaces_in_issues_and_homomer_status() {
         hazard_issue.affects_chain(2),
         "Homomer copy Chain #2 reusing Chain #1 DNA must be covered by chain_ids"
     );
-    assert!(report.conflict_count >= 1);
+    assert!(report.detected_conflicts >= 1);
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
         .optimization
         .as_ref()
         .expect("opt");
-    assert!(nomet_opt.after_qc.synthesis_ready);
+    assert!(!nomet_opt.after_qc.synthesis_ready);
     assert!(
         !nomet_opt
             .edits
@@ -442,7 +442,7 @@ fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
         .expect("DNA_MISSING_START_CODON conflict must be emitted");
     assert!(missing_start.message.contains("(A)"));
     assert!(missing_start.message.contains("ATG"));
-    assert!(rep_nomet.conflict_count >= 1);
+    assert!(rep_nomet.detected_conflicts >= 1);
 
     // 2. Selenocysteine ('U') homodimer with emit_dna=true emits DNA_OPTIMIZATION_SKIPPED
     //    Warning covering both representative Chain #1 and homomer copy Chain #2.
@@ -469,14 +469,13 @@ fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
             .is_some_and(|r| r.contains("'U'") && r.contains("31"))
     );
     let skip_issue = rep_sec
-        .observations
+        .skipped
         .iter()
-        .find(|i| i.code == AuditObservationCode::DnaOptimizationSkipped)
-        .expect("DNA_OPTIMIZATION_SKIPPED observation must be emitted for selenocysteine");
-    assert!(skip_issue.affects_chain(1));
-    assert!(skip_issue.affects_chain(2));
-    assert!(skip_issue.message.contains("'U'"));
-    assert!(skip_issue.message.contains("31"));
+        .find(|i| i.code == pvault_audit::AuditSkippedCode::DnaOptimizationSkipped)
+        .expect("DNA_OPTIMIZATION_SKIPPED skipped entry must be emitted for selenocysteine");
+    assert_eq!(skip_issue.chain_id, Some(1));
+    assert!(skip_issue.reason.contains("'U'"));
+    assert!(skip_issue.reason.contains("31"));
 
     // 3. Clean Met homodimer must NOT emit DNA_OPTIMIZATION_SKIPPED for homomer copy Chain #2.
     let clean_hom = format!(">Ubiq_A\n{UBIQ_76}\n>Ubiq_B\n{UBIQ_76}");
@@ -488,6 +487,11 @@ fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
         )
         .expect("audit clean homodimer emit_dna");
     assert!(check_report_coherence(&rep_hom).is_empty());
-    assert!(!rep_hom.has_observation_code(AuditObservationCode::DnaOptimizationSkipped));
+    assert!(
+        !rep_hom
+            .skipped
+            .iter()
+            .any(|s| s.code == pvault_audit::AuditSkippedCode::DnaOptimizationSkipped)
+    );
     assert!(!rep_hom.has_conflict_code(AuditConflictCode::DnaMissingStartCodon));
 }

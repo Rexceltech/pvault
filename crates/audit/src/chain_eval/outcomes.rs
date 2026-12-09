@@ -4,9 +4,7 @@
 //! (`INV-W0-3`, `INV-W0-4`, `INV-W3-1`).
 
 use super::domain_cover::fitness_guards::{InternalConservationDefect, TradeoffConservationSignal};
-use super::holo_propagate::{
-    has_flavin_prosthetic_cofactor, has_nad_cofactor, has_soft_thiolate_metal_cage,
-};
+use super::holo_propagate::{has_flavin_prosthetic_cofactor, has_nad_cofactor};
 use super::motifs::matches_class1_oxidoreductase_cxxxxc_hexapeptide;
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto};
 use crate::linkers_orthologs::ChainVaultAnnotations;
@@ -1216,7 +1214,7 @@ pub(crate) enum SurfaceCysEval {
 }
 
 #[inline]
-fn resolve_pair_disulfide_redox_context(
+pub(super) fn resolve_pair_disulfide_redox_context(
     has_flavin: bool,
     has_nad: bool,
     expressed_residues: &[Residue],
@@ -1389,18 +1387,28 @@ impl SurfaceCysEval {
         let (structural_disulfide_pairs_count, structural_disulfide_pairs) =
             disulfide_state.classify_structural_pairs(s, ctx.cofactors, ctx.expressed_residues);
         let interchain_disulfide_cys_count = disulfide_state.raw_interchain_disulfide_cys_count;
-        let has_fes = ctx
-            .cofactors
-            .iter()
-            .any(crate::dto::CofactorAnnotationDto::is_actionable_o2_labile_fes);
-        let disulfide_in_cytosolic_actionable = (structural_disulfide_pairs_count > 0
-            || interchain_disulfide_cys_count > 0)
-            && ctx.intent == ConstructCompartmentIntent::Cytosolic
-            && !has_fes
-            && !has_soft_thiolate_metal_cage(ctx.cofactors, s);
-        let catalytic_cxxc_pairs_count = disulfide_state
+        // INV-W9-CYS-DISJOINT-5: `Cysteine3dPartition` classifies Fe-S, PF00131 metallothionein,
+        // and soft-thiolate metal-cage cysteines into `MetalCoordinated` strictly BEFORE
+        // `IntrachainDisulfide`, so every remaining structural disulfide or interchain disulfide
+        // under Cytosolic intent unconditionally triggers `DISULFIDE_IN_CYTOSOLIC` (retiring
+        // blanket `!has_fes && !has_soft_thiolate_metal_cage` suppressions).
+        let catalytic_cxxc_pairs_count = if s.catalytic_cxxc_pairs_count > 0 {
+            s.catalytic_cxxc_pairs_count
+                .min(disulfide_state.disulfide_pairs_total_count)
+        } else {
+            disulfide_state
+                .disulfide_pairs_total_count
+                .saturating_sub(structural_disulfide_pairs_count)
+        };
+        let effective_structural_ss = disulfide_state
             .disulfide_pairs_total_count
-            .saturating_sub(structural_disulfide_pairs_count);
+            .saturating_sub(catalytic_cxxc_pairs_count);
+        let disulfide_in_cytosolic_actionable = (effective_structural_ss > 0
+            || interchain_disulfide_cys_count > 0)
+            && ctx.intent == ConstructCompartmentIntent::Cytosolic;
+        let abstained_free_cys = s
+            .abstained_free_cysteines_count
+            .max(ctx.sidechain_guard.abstained_free_cys());
         let raw_modeled_cys = disulfide_state
             .disulfide_pairs_total_count
             .saturating_mul(2)
@@ -1408,7 +1416,7 @@ impl SurfaceCysEval {
             .saturating_add(s.metal_coordinated_cysteines_count)
             .saturating_add(exposed_free_cys_total_count)
             .saturating_add(s.buried_free_cysteines_count)
-            .saturating_add(ctx.sidechain_guard.abstained_free_cys());
+            .saturating_add(abstained_free_cys);
         let total_mature_cys_count = ctx.total_mature_cys_count;
         let modeled_cys_count = if total_mature_cys_count > 0 {
             raw_modeled_cys.min(total_mature_cys_count)
@@ -1419,7 +1427,7 @@ impl SurfaceCysEval {
             exposed_free_cys_total_count,
             unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
             disulfide_pairs_total_count: disulfide_state.disulfide_pairs_total_count,
-            structural_disulfide_pairs_count,
+            structural_disulfide_pairs_count: effective_structural_ss,
             catalytic_cxxc_pairs_count,
             structural_disulfide_pairs,
             interchain_disulfide_cys_count,

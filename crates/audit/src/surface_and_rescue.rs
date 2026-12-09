@@ -1316,7 +1316,11 @@ impl CompositeSurfaceAccumulator {
             .extend_from_slice(provenance_segments);
     }
 
-    pub(crate) fn finalize_with_single_meta(
+    /// Finalizes `ChainSurfaceAuditDto` WITHOUT truncating `disulfide_pairs` or
+    /// `exposed_free_cysteines` so Stage 4's `Cysteine3dPartition` operates on the complete
+    /// untruncated set before applying `truncate_cys_audit_lists` at wire finalization
+    /// (`INV-W9-CYS-DISJOINT-5`).
+    pub(crate) fn finalize_untruncated_with_single_meta(
         mut self,
         single_meta: Option<(&PrecomputedCluster3d, Option<u8>)>,
     ) -> ChainSurfaceAuditDto {
@@ -1324,10 +1328,6 @@ impl CompositeSurfaceAccumulator {
             .sort_unstable_by_key(|p| (p.res_i_1based, p.res_j_1based));
         self.exposed_free_cysteines
             .sort_unstable_by_key(|c| c.residue_1based);
-        pvault_3d::truncate_cys_audit_lists(
-            &mut self.disulfide_pairs,
-            &mut self.exposed_free_cysteines,
-        );
         self.metal_coordinated_residues.sort_unstable();
         self.metal_coordinated_residues.dedup();
         self.projected_domains
@@ -1359,18 +1359,36 @@ impl CompositeSurfaceAccumulator {
             folded_surface_residues_count: self.folded_surface_residues_count,
             disulfide_pairs: self.disulfide_pairs,
             disulfide_pairs_total_count: self.disulfide_pairs_total_count,
+            catalytic_cxxc_pairs_count: 0,
             interchain_disulfide_cysteines_count: self.interchain_disulfide_cysteines_count,
             exposed_free_cysteines: self.exposed_free_cysteines,
             exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,
             buried_free_cysteines_count: self.buried_free_cysteines_count,
+            abstained_free_cysteines_count: 0,
+            unmodeled_mature_cys_count: 0,
+            mature_cys_count: 0,
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues: self.metal_coordinated_residues,
             protected_interface_residues_count: self.protected_interface_residues_count,
             template_accession,
             template_source,
             template_coverage_pct,
+            template_target_coverage_pct: None,
             projected_domains,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finalize_with_single_meta(
+        self,
+        single_meta: Option<(&PrecomputedCluster3d, Option<u8>)>,
+    ) -> ChainSurfaceAuditDto {
+        let mut dto = self.finalize_untruncated_with_single_meta(single_meta);
+        pvault_3d::truncate_cys_audit_lists(
+            &mut dto.disulfide_pairs,
+            &mut dto.exposed_free_cysteines,
+        );
+        dto
     }
 }
 
@@ -1386,6 +1404,8 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
     pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
+    pub(crate) excised_active_sites:
+        Vec<crate::chain_eval::excised_active_site::ExcisedActiveSiteEntry>,
     pub(crate) znf_suppressed_cys_1based: Vec<ConstructPos1>,
     pub(crate) trusted_domain_count: u16,
     pub(crate) low_res_guarded_domain_count: u16,
@@ -2521,13 +2541,18 @@ fn update_window_domain_completeness<S: VaultStorage>(
         acc.domain_completeness,
         DomainCompleteness::TruncatedPdom { .. }
     ) && !acc.domain_completeness.is_severe_globular_truncation();
-    let high_id_3d_corroborates = pdom_non_severe_trunc
-        && dom
-            .proj
-            .projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0)
-            .pct_id_1d
-            >= 80;
-    let suppress_template_fallback = if high_id_3d_corroborates {
+    let proj_cov = dom
+        .proj
+        .projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
+    let high_id_3d_corroborates = pdom_non_severe_trunc && proj_cov.pct_id_1d >= 80;
+    // INV-W9-SPAN-DISJOINT-8: when a high-identity (`>= 80%`) match retains `< 75%` of a
+    // full-length `.p3d` template (e.g., `CA2 1..98` on `4QK3_A` at `36%` target cov whose vault
+    // hit landed on a fragment cluster), ALWAYS run DOMAK `TruncatedTemplateFallback` even when
+    // `.pdom` bounds are present.
+    let template_severely_under_covered = proj_cov.pct_id_1d >= 80
+        && !p3d.atoms0.is_empty()
+        && proj_cov.aligned_pairs.saturating_mul(100) < p3d.atoms0.len().saturating_mul(75);
+    let suppress_template_fallback = if high_id_3d_corroborates || template_severely_under_covered {
         false
     } else if shared.is_composite_windows {
         window_covered_by_bounded_pdom(shared.labeled_domains, &dom.residue_map)
@@ -2591,6 +2616,16 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     record_domain_cys_and_disulfides(&dom, win_slice, shared, &hse, acc);
     acc.excised_disulfide_partners
         .extend(hse.excised_disulfide_partners);
+    let opt_res_map = (!dom.from_primary_spine).then_some(&dom.residue_map);
+    acc.excised_active_sites.extend(
+        crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites(
+            p3d_reader,
+            p3d,
+            &dom.proj,
+            win_slice,
+            opt_res_map,
+        ),
+    );
 
     update_window_domain_completeness(p3d_reader, &dom, win_slice, shared, acc);
     let mut win_surf = dom.proj.project_surface_summary(hse.summary, win_slice);
@@ -3075,28 +3110,54 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
     redox_occupied_cys_1based.sort_unstable();
     redox_occupied_cys_1based.dedup();
 
-    let (exp_pdb_authority, any_heteromeric_assembly1) =
+    let (exp_pdb_authority, any_heteromeric_assembly1, domain_completeness, excised_active_sites) =
         if let Some(p3d) = spine.pre_resolved_3d.as_deref() {
-            let mapped = if let Some(p) = spine.core.projection.as_ref() {
-                p.construct_to_atom
-                    .iter()
-                    .filter(|slot| slot.is_some())
-                    .count()
+            let owned_proj;
+            let proj_ref = if let Some(p) = spine.core.projection.as_ref() {
+                p
             } else {
-                p3d.atoms0.len().min(seq_len)
+                owned_proj = AtomConstructProjection::build(p3d, inp.construct_slice.residues());
+                &owned_proj
             };
+            let mapped = proj_ref
+                .construct_to_atom
+                .iter()
+                .filter(|slot| slot.is_some())
+                .count();
             let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d);
             let modality = Domain3dModality::classify(p3d, heteromeric);
+            // INV-W9-SPAN-DISJOINT-8: evaluate DOMAK template completeness & excised active sites
+            // even on short high-identity globular stubs (`12..=19 aa`, e.g., `19-aa CA2 stub` on
+            // `6S9Z_A`) that are too short for full 3D surface evaluation (`surface_eligible == false`).
+            let win_comp = crate::domak_3d::evaluate_construct_template_completeness(
+                p3d,
+                proj_ref,
+                inp.construct_slice.residues(),
+                true,
+            );
+            let merged_comp = merge_domain_completeness(inp.pdom.completeness, win_comp);
+            let excised_sites =
+                crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites(
+                    p3d_reader,
+                    p3d,
+                    proj_ref,
+                    inp.construct_slice.residues(),
+                    None,
+                );
             (
                 ChainStructuralModel::compute_single_template_exp_pdb_authority(
                     modality, mapped, seq_len,
                 ),
                 modality.is_heteromeric_assembly1(),
+                merged_comp,
+                excised_sites,
             )
         } else {
             (
                 crate::structural_model::ExpPdbCoverageAuthority::None,
                 false,
+                inp.pdom.completeness,
+                Vec::new(),
             )
         };
 
@@ -3122,15 +3183,16 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
             disulfide_bonded_cys_1based,
             redox_occupied_cys_1based,
             excised_disulfide_partners: Vec::new(),
+            excised_active_sites,
             evidence: Chain3dEvidence {
                 cover_kind: TemplateCoverKind::None,
                 exp_pdb_authority,
                 sidechain_guard: SidechainGuardState::AllTrusted,
                 any_heteromeric_assembly1,
             },
-            domain_completeness: inp.pdom.completeness,
+            domain_completeness,
             #[cfg(test)]
-            structural_regime: Structural3dRegime::resolve(false, 0, inp.pdom.completeness, None),
+            structural_regime: Structural3dRegime::resolve(false, 0, domain_completeness, None),
             site_track,
             raw_non_titratable_cys_masked: 0,
         },
@@ -3155,7 +3217,8 @@ fn assemble_unified_structural_model<S: VaultStorage>(
     } else {
         Vec::new()
     };
-    let surface_audit = std::mem::take(&mut acc.surf_acc).finalize_with_single_meta(single_meta);
+    let surface_audit =
+        std::mem::take(&mut acc.surf_acc).finalize_untruncated_with_single_meta(single_meta);
     let construct_len = inp.construct_slice.len();
     let is_single_spine = cover_kind == TemplateCoverKind::SingleSpine;
     let primary_template = if is_single_spine {
@@ -3221,6 +3284,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         disulfide_bonded_cys_1based: acc.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
         excised_disulfide_partners: acc.excised_disulfide_partners,
+        excised_active_sites: acc.excised_active_sites,
         evidence: Chain3dEvidence {
             cover_kind,
             exp_pdb_authority,

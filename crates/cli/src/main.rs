@@ -323,11 +323,8 @@ impl From<CliCompartmentIntent> for ConstructCompartmentIntent {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliExpressionHost {
-    #[default]
-    #[value(name = "auto")]
-    Auto,
     #[value(name = "e_coli")]
     EColi,
     #[value(name = "mammalian")]
@@ -341,7 +338,6 @@ pub(crate) enum CliExpressionHost {
 impl From<CliExpressionHost> for pvault_core::biophysics::ExpressionHost {
     fn from(h: CliExpressionHost) -> Self {
         match h {
-            CliExpressionHost::Auto => Self::Auto,
             CliExpressionHost::EColi => Self::EColi,
             CliExpressionHost::Mammalian => Self::Mammalian,
             CliExpressionHost::Insect => Self::Insect,
@@ -677,9 +673,9 @@ pub(crate) struct AuditArgs {
     /// Expression compartment intent (`cytosolic`, `secreted`, or `membrane`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliCompartmentIntent::Cytosolic)]
     pub(crate) intent: CliCompartmentIntent,
-    /// Target expression host (`auto`, `e_coli`, `mammalian`, `insect`, or `yeast`)
-    #[arg(long, value_enum, ignore_case = true, default_value_t = CliExpressionHost::Auto)]
-    pub(crate) host: CliExpressionHost,
+    /// Optional target expression host (`e_coli`, `mammalian`, `insect`, or `yeast`; omitted skips host compatibility & codon optimization)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub(crate) host: Option<CliExpressionHost>,
     /// Taxonomic paralog pairing strategy for multi-chain constructs (`greedy` [alias: `best`] or `operon`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliPairingStrategy::Greedy)]
     pub(crate) pairing: CliPairingStrategy,

@@ -1102,7 +1102,8 @@ const fn can_apply_identity_mismatch_prefilter(
         bk_pre.accuracy_tier,
         StructuralAccuracyTier::HighResExperimental
             | StructuralAccuracyTier::MediumResExperimental
-            | StructuralAccuracyTier::LowResOrNmrExperimental
+            | StructuralAccuracyTier::UsableSidechainLowResOrNmrExperimental
+            | StructuralAccuracyTier::UnresolvedSidechainLowResExperimental
     );
     if !bk_is_exp || bk.tie.neg_pct_id_1d.0 < 95 {
         return false;
@@ -1847,7 +1848,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let needs_afdb_promotion = promo_state.best_key.is_some_and(|bk| {
             matches!(
                 bk.authority.pre_species.accuracy_tier,
-                StructuralAccuracyTier::LowResOrNmrExperimental
+                StructuralAccuracyTier::UsableSidechainLowResOrNmrExperimental
+                    | StructuralAccuracyTier::UnresolvedSidechainLowResExperimental
                     | StructuralAccuracyTier::LowConfidencePredicted
             )
         });

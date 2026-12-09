@@ -1,6 +1,7 @@
 //! Canonical Construct Audit DTOs, Closed String-Backed Enums, and Query Specification
 //! (`pvault_query::service::audit::dto`).
 
+use crate::audit_ledger::{AuditChecksLedgerDto, AuditScope, TemplateCaveatKind};
 use crate::diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, EffectiveExpressionHost,
@@ -327,13 +328,25 @@ impl Structure3dCoverageTier {
     /// Minimum target-core 3D coverage percentage (`80%`) defining [`Self::Full`] 3D coverage.
     pub const FULL_COVERAGE_PCT: u8 = 80;
 
+    /// Classifies 3D coverage strictly requiring BOTH query target-core coverage (`>= 80%`) AND
+    /// template target coverage (`>= 80%`) for [`Self::Full`] (`INV-W9-SOLVED-TIER-BIDIR-4`).
     #[inline]
     #[must_use]
-    pub const fn from_coverage_pct(template_coverage_pct: Option<u8>) -> Self {
+    pub const fn from_bidirectional_coverage_pct(
+        template_coverage_pct: Option<u8>,
+        template_target_coverage_pct: Option<u8>,
+        is_severe_truncation: bool,
+    ) -> Self {
         match template_coverage_pct {
-            Some(pct) if pct >= Self::FULL_COVERAGE_PCT => Self::Full,
-            Some(1..=79) => Self::Partial,
-            _ => Self::None,
+            None | Some(0) => Self::None,
+            Some(cov_q)
+                if cov_q >= Self::FULL_COVERAGE_PCT
+                    && !is_severe_truncation
+                    && matches!(template_target_coverage_pct, Some(cov_t) if cov_t >= Self::FULL_COVERAGE_PCT) =>
+            {
+                Self::Full
+            }
+            Some(_) => Self::Partial,
         }
     }
 
@@ -376,7 +389,7 @@ impl EvidenceCoverageDto {
         }
     }
 
-    /// Derives [`Self`] from live unstripped chain evidence inputs.
+    /// Derives [`Self`] from live unstripped chain evidence inputs (`INV-W9-SOLVED-TIER-BIDIR-4`).
     #[inline]
     #[must_use]
     pub fn from_chain_parts(
@@ -384,11 +397,17 @@ impl EvidenceCoverageDto {
         neff: Option<f32>,
         has_domains: bool,
         template_coverage_pct: Option<u8>,
+        template_target_coverage_pct: Option<u8>,
+        is_severe_truncation: bool,
     ) -> Self {
         Self {
             homology: HomologyCoverageTier::from_stats(homolog_count, neff),
             domains: DomainCoverageTier::from_has_domains(has_domains),
-            structure_3d: Structure3dCoverageTier::from_coverage_pct(template_coverage_pct),
+            structure_3d: Structure3dCoverageTier::from_bidirectional_coverage_pct(
+                template_coverage_pct,
+                template_target_coverage_pct,
+                is_severe_truncation,
+            ),
         }
     }
 
@@ -404,6 +423,11 @@ impl EvidenceCoverageDto {
                 .surface_audit
                 .as_ref()
                 .and_then(|s| s.template_coverage_pct),
+            chain
+                .surface_audit
+                .as_ref()
+                .and_then(|s| s.template_target_coverage_pct),
+            false,
         )
     }
 
@@ -463,6 +487,10 @@ pub struct ChainSurfaceAuditDto {
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub disulfide_pairs_total_count: u16,
+    /// Number of pairs in `disulfide_pairs_total_count` that are reversible catalytic `CXXC` /
+    /// flavoprotein `CxxxxC` redox active-site pairs (not structural disulfides; `INV-W9-CYS-DISJOINT-5`).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub catalytic_cxxc_pairs_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub interchain_disulfide_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -471,6 +499,18 @@ pub struct ChainSurfaceAuditDto {
     pub exposed_free_cysteines_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
+    /// Modeled free cysteines on domains with `SidechainAuthority::AbstainLowRes` (`> 3.50 Å`)
+    /// where exposed vs. buried sidechain classification abstained (`INV-W9-CYS-DISJOINT-5`).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub abstained_free_cysteines_count: u16,
+    /// Mature-span cysteines excluded from 3D coordinates (unmapped, uncleaved tag, or Layer-2
+    /// predicted-model `pLDDT < 50` disorder mask; `INV-W9-CYS-DISJOINT-5`).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub unmodeled_mature_cys_count: u16,
+    /// Total cysteines inside `mature_span` partitioned across all 7 disjoint `Cysteine3dRole`
+    /// buckets (`INV-W9-CYS-DISJOINT-5`).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub mature_cys_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
     #[serde(skip)]
@@ -492,6 +532,12 @@ pub struct ChainSurfaceAuditDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(max = 100)))]
     pub template_coverage_pct: Option<u8>,
+    /// Fail-closed minimum template-target coverage percentage (`0..=100`) across all admitted
+    /// projected domains: `min_d floor(mapped_template_atoms_d * 100 / template_atom_len_d)`
+    /// (`INV-W9-SOLVED-TIER-BIDIR-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(range(max = 100)))]
+    pub template_target_coverage_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projected_domains: Vec<ProjectedDomainTemplateDto>,
 }
@@ -912,6 +958,8 @@ pub struct PdbSubunitMappingDto {
     pub template_accession: String,
     pub pct_id_1d: u8,
     pub cov_query: u8,
+    #[serde(default)]
+    pub cov_target: u8,
     pub tm_score: f32,
 }
 
@@ -1160,15 +1208,24 @@ pub struct CovalentComplexBufferComponentDto {
 pub struct ConstructAuditReportDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
+    /// Execution scope of this audit report (`INV-W9-LEDGER-DERIVED-1`).
+    pub audit_scope: AuditScope,
+    /// Always-present 7-modality epistemic check ledger mechanically derived by the single-pass
+    /// post-assembly reducer (`INV-W9-LEDGER-DERIVED-1`, `INV-W9-SKIPPED-BIJECTION-2`).
+    pub audit_checks: AuditChecksLedgerDto,
     /// Rolled-up 3-axis empirical evidence coverage across all chains (fail-closed componentwise
     /// minimum; `{ none, none, none }` on empty/0-chain reports).
     pub evidence_coverage: EvidenceCoverageDto,
-    pub conflict_count: usize,
+    pub detected_conflicts: usize,
+    pub partial_checks: usize,
+    pub not_evaluated_checks: usize,
     pub observation_count: usize,
     pub skipped_count: usize,
     pub intent: ConstructCompartmentIntent,
-    #[serde(default)]
-    pub host: ExpressionHost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<ExpressionHost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_caveats: Vec<TemplateCaveatKind>,
     pub novelty_status: ConstructNoveltyStatus,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub paired_species_count: usize,
@@ -1296,31 +1353,32 @@ impl ConstructAuditReportDto {
 pub type ComplexViabilityReportDto = ConstructAuditReportDto;
 
 /// Cohesive stack-only `Copy` expression and audit policy context derived once from
-/// [`ConstructAuditQuery`] (`RM-144`, `INV-HOST-1`, `INV-HOST-2`).
+/// [`ConstructAuditQuery`] (`RM-144`, `INV-HOST-1`, `INV-W9-EXPLICIT-HOST-3`).
 ///
-/// Guarantees by construction that `effective_host == host.resolve_effective(intent)` across
-/// all diagnostic, DTO gating, wire normalization, and multimer stages.
+/// Guarantees by construction that `effective_host == ExpressionHost::resolve_effective_opt(host)`
+/// across all diagnostic, DTO gating, wire normalization, and multimer stages.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AuditPolicyContext {
     pub intent: ConstructCompartmentIntent,
-    pub host: ExpressionHost,
+    pub host: Option<ExpressionHost>,
     pub effective_host: EffectiveExpressionHost,
     pub include_epistasis: bool,
 }
 
 impl AuditPolicyContext {
-    /// Constructs a policy context deriving `effective_host` deterministically from `(host, intent)`.
+    /// Constructs a policy context deriving `effective_host` deterministically from `host`
+    /// (`None` -> `EffectiveExpressionHost::Unspecified`, `INV-W9-EXPLICIT-HOST-3`).
     #[inline]
     #[must_use]
     pub(crate) const fn new(
         intent: ConstructCompartmentIntent,
-        host: ExpressionHost,
+        host: Option<ExpressionHost>,
         include_epistasis: bool,
     ) -> Self {
         Self {
             intent,
             host,
-            effective_host: host.resolve_effective(intent),
+            effective_host: ExpressionHost::resolve_effective_opt(host),
             include_epistasis,
         }
     }
@@ -1371,7 +1429,7 @@ pub struct ConstructAuditQuery<'a> {
     pub parent: Option<&'a str>,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
     pub intent: ConstructCompartmentIntent,
-    pub host: ExpressionHost,
+    pub host: Option<ExpressionHost>,
     pub pairing_strategy: ParalogPairingStrategy,
     pub pass_mode: HomologSearchPassMode,
     pub max_active_cols: usize,
@@ -1482,7 +1540,7 @@ pub struct ConstructAuditDefaults;
 
 impl ConstructAuditDefaults {
     pub const INTENT: ConstructCompartmentIntent = ConstructCompartmentIntent::Cytosolic;
-    pub const HOST: ExpressionHost = ExpressionHost::Auto;
+    pub const HOST: Option<ExpressionHost> = None;
     pub const PAIRING_STRATEGY: ParalogPairingStrategy = ParalogPairingStrategy::BestIdentity;
     pub const PASS_MODE: HomologSearchPassMode = HomologSearchPassMode::TwoPassAdaptive;
     pub const MAX_ACTIVE_COLS: usize = 48;
@@ -1677,10 +1735,18 @@ impl<'a> ConstructAuditQuery<'a> {
         self
     }
 
-    /// Sets the target expression host (`Auto`, `EColi`, `Mammalian`, `Insect`, `Yeast`).
+    /// Sets the explicit target expression host (`EColi`, `Mammalian`, `Insect`, `Yeast`).
     #[inline]
     #[must_use]
     pub const fn with_host(mut self, host: ExpressionHost) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    /// Sets an optional target expression host (`None` skips host-specific leader & codon checks).
+    #[inline]
+    #[must_use]
+    pub const fn with_opt_host(mut self, host: Option<ExpressionHost>) -> Self {
         self.host = host;
         self
     }

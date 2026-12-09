@@ -83,7 +83,11 @@ const MAX_DOMAK_INTERNAL_VOID_AA: u16 = 40;
 
 // Domain coverage & interior DSSP SSE-deletion bounds (no stacked DOMAK contact heuristics).
 const MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS: usize = 35;
-const MIN_COMPLETENESS_RETAINED_ATOMS: usize = 20;
+pub const MIN_COMPLETENESS_RETAINED_ATOMS: usize = 20;
+/// Lowered retained-atom floor strictly for high-identity (`>= 85%`) single-domain globular
+/// templates (`partition.domain_count <= 1`), preserving strict monotonicity down to `12 aa` stubs
+/// (`INV-W9-SPAN-DISJOINT-8`).
+const MIN_COMPLETENESS_STUB_RETAINED_ATOMS: usize = 12;
 const MIN_COMPLETENESS_MISSING_ATOMS: usize = 15;
 const FALLBACK_TRUNCATION_COVERAGE_PCT: usize = 75;
 // Internal buried DSSP secondary-structure deletion check (e.g., GFP 12-aa buried beta-strand
@@ -601,12 +605,16 @@ fn partition_template_globular_atoms(dom_atoms: &[TemplateGlobularAtom]) -> Doma
 }
 
 /// Evaluates whether a single DOMAK-partitioned domain exhibits monotonic coverage truncation
-/// (`dom_len >= 35 && retained >= 20 && missing >= 15 && retained * 100 < dom_len * 75`).
+/// (`dom_len >= 35 && retained >= min_retained && missing >= 15 && retained * 100 < dom_len * 75`).
 #[inline]
-const fn domain_counts_are_truncated_fallback(dom_len: usize, retained: usize) -> bool {
+const fn domain_counts_are_truncated_fallback(
+    dom_len: usize,
+    retained: usize,
+    min_retained: usize,
+) -> bool {
     let missing = dom_len.saturating_sub(retained);
     dom_len >= MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
-        && retained >= MIN_COMPLETENESS_RETAINED_ATOMS
+        && retained >= min_retained
         && missing >= MIN_COMPLETENESS_MISSING_ATOMS
         && retained.saturating_mul(100) < dom_len.saturating_mul(FALLBACK_TRUNCATION_COVERAGE_PCT)
 }
@@ -614,6 +622,7 @@ const fn domain_counts_are_truncated_fallback(dom_len: usize, retained: usize) -
 fn evaluate_single_domain_coverage_fallback(
     dom_atoms: &[TemplateGlobularAtom],
     membership: DomainMembership<'_>,
+    min_retained: usize,
 ) -> Option<DomakTemplateCompleteness> {
     let mut dom_len = 0usize;
     let mut retained_n = 0usize;
@@ -625,7 +634,7 @@ fn evaluate_single_domain_coverage_fallback(
             }
         }
     }
-    if !domain_counts_are_truncated_fallback(dom_len, retained_n) {
+    if !domain_counts_are_truncated_fallback(dom_len, retained_n, min_retained) {
         return None;
     }
     Some(DomakTemplateCompleteness::TruncatedTemplateFallback {
@@ -667,7 +676,13 @@ fn find_best_interior_dssp_sse_deletion(
 fn find_worst_domain_coverage_fallback(
     dom_atoms: &[TemplateGlobularAtom],
     partition: &DomakPartition,
+    is_high_identity_template: bool,
 ) -> DomakTemplateCompleteness {
+    let min_retained = if partition.domain_count <= 1 && is_high_identity_template {
+        MIN_COMPLETENESS_STUB_RETAINED_ATOMS
+    } else {
+        MIN_COMPLETENESS_RETAINED_ATOMS
+    };
     let mut worst: Option<(u16, u16)> = None;
     for dom_id in 0..partition.domain_count {
         let membership = DomainMembership {
@@ -677,7 +692,7 @@ fn find_worst_domain_coverage_fallback(
         if let Some(DomakTemplateCompleteness::TruncatedTemplateFallback {
             retained_aa,
             domain_aa,
-        }) = evaluate_single_domain_coverage_fallback(dom_atoms, membership)
+        }) = evaluate_single_domain_coverage_fallback(dom_atoms, membership, min_retained)
         {
             let replace = match worst {
                 None => true,
@@ -726,8 +741,13 @@ pub fn evaluate_template_completeness(
     // Zero-contact O(N_atoms) fast pre-scan (`INV-W4A-5`).
     let scan = prescan_template_globular_atoms(input, exp_z.as_deref(), gaps);
     let total_glob = scan.retained_count + scan.missing_count;
+    let min_prescan_retained = if run_coverage_fallback && scan.is_high_identity_template {
+        MIN_COMPLETENESS_STUB_RETAINED_ATOMS
+    } else {
+        MIN_COMPLETENESS_RETAINED_ATOMS
+    };
     if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
-        || scan.retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
+        || scan.retained_count < min_prescan_retained
     {
         return DomakTemplateCompleteness::NotApplicable;
     }
@@ -763,7 +783,60 @@ pub fn evaluate_template_completeness(
     if scan.missing_count < MIN_COMPLETENESS_MISSING_ATOMS {
         return DomakTemplateCompleteness::Complete;
     }
-    find_worst_domain_coverage_fallback(&dom_atoms, &partition)
+    find_worst_domain_coverage_fallback(&dom_atoms, &partition, scan.is_high_identity_template)
+}
+
+/// Template-level DOMAK globular domain partition mapping each template atom index (`0..atoms.len()`)
+/// to its 0-based DOMAK domain ID (`None` for non-globular/unstructured atoms), used for
+/// multi-domain active-site / metal-site excision scoping (`INV-W9-SPAN-DISJOINT-8`).
+#[derive(Clone, Debug)]
+pub struct TemplateDomakAtomDomains {
+    pub domain_count: u16,
+    pub atom_domain: Vec<Option<u16>>,
+}
+
+/// Partitions a template's own full globular atoms via DOMAK (`SV >= 50.0`), independent of
+/// construct alignment coverage, so unaligned sibling domains on multi-domain enzyme crystals
+/// remain cleanly separated from construct-overlapped domains.
+#[must_use]
+pub fn partition_template_atom_domains(
+    input: &Domak3dInput<'_>,
+    dssp_source: DomakDsspProvider<'_>,
+) -> TemplateDomakAtomDomains {
+    let n_atoms = input.atoms.len();
+    let mut atom_domain = vec![None; n_atoms];
+    if n_atoms < MIN_DOMAK_MAPPED_ATOMS {
+        return TemplateDomakAtomDomains {
+            domain_count: u16::from(n_atoms > 0),
+            atom_domain: vec![(n_atoms > 0).then_some(0); n_atoms],
+        };
+    }
+    let exp_z = input.quality.exp_bfactor_z_scores(n_atoms);
+    let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
+    let dom_atoms = collect_template_globular_atoms(
+        input,
+        exp_z.as_deref(),
+        canon_gaps.as_ref(),
+        n_atoms,
+        dssp_source,
+    );
+    if dom_atoms.is_empty() {
+        return TemplateDomakAtomDomains {
+            domain_count: 1,
+            atom_domain: vec![Some(0); n_atoms],
+        };
+    }
+    let partition = partition_template_globular_atoms(&dom_atoms);
+    for (idx, atom) in dom_atoms.iter().enumerate() {
+        let a_idx = usize::from(atom.template_pos1.get().saturating_sub(1));
+        if let Some(slot) = atom_domain.get_mut(a_idx) {
+            *slot = partition.domain_of.get(idx).copied();
+        }
+    }
+    TemplateDomakAtomDomains {
+        domain_count: partition.domain_count.max(1),
+        atom_domain,
+    }
 }
 
 #[must_use]
@@ -925,7 +998,11 @@ pub fn template_crop_induces_domain_truncation(
     (0..dom_count).any(|d| {
         ret_crop[d] < ret_base[d]
             && broken_contacts[d] >= MIN_DOMAK_DISCONT_STITCH_CONTACTS
-            && domain_counts_are_truncated_fallback(dom_len[d], ret_crop[d])
+            && domain_counts_are_truncated_fallback(
+                dom_len[d],
+                ret_crop[d],
+                MIN_COMPLETENESS_RETAINED_ATOMS,
+            )
     })
 }
 
@@ -2162,6 +2239,7 @@ mod tests {
                     domain_of: &part.domain_of,
                     dom_id,
                 },
+                MIN_COMPLETENESS_RETAINED_ATOMS,
             );
             assert!(
                 trunc.is_none(),
@@ -2178,6 +2256,7 @@ mod tests {
                 domain_of: &part.domain_of,
                 dom_id: 0,
             },
+            MIN_COMPLETENESS_RETAINED_ATOMS,
         );
         assert_eq!(
             trunc_host,

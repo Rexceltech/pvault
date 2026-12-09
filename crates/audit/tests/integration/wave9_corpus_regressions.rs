@@ -1,0 +1,367 @@
+//! Wave 9 Real-Corpus 15-Case Regression Suite (`INV-W9-LEDGER-DERIVED-1` through
+//! `INV-W9-DNA-FINALIZER-10`).
+//!
+//! Runs against a local production corpus (`sprot2503.pvault`, `structures.p3d`, `pfam_a.pvault`,
+//! and optionally `uniref30_2601.pvault`) when `PVAULT_RUN_CORPUS_TESTS` is set and the datasets
+//! exist under `PVAULT_DATA_DIR` (default `../../../data`). Skips cleanly in CI environments
+//! without multi-GB production vaults.
+
+use crate::common::assert_coherent;
+use pvault_audit::{
+    AuditCheckStatus, AuditConflictCode, AuditScope, AuditSkippedCode, CofactorClass,
+    ConstructAuditQuery, ConstructNoveltyStatus, DnaEmitMode, Structure3dCoverageTier,
+    VaultAuditExt,
+};
+use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
+use pvault_query::reader::{LookupQuery, VaultReader};
+use pvault_query::service::{LookupEnrichment, VaultService};
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct ProdCorpusHandle {
+    svc: VaultService<LocalMmapStorage>,
+    p3d: Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    pfam: Option<Arc<VaultReader<LocalMmapStorage>>>,
+}
+
+fn resolve_data_dir() -> Option<PathBuf> {
+    std::env::var_os("PVAULT_RUN_CORPUS_TESTS")?;
+    let dir = std::env::var_os("PVAULT_DATA_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data"),
+        PathBuf::from,
+    );
+    (dir.join("sprot2503.pvault").is_file() && dir.join("structures.p3d").is_file()).then_some(dir)
+}
+
+fn fetch_seq(svc: &VaultService<LocalMmapStorage>, acc: &str) -> String {
+    let rows = svc
+        .lookup(
+            LookupQuery::ExactAccession(acc),
+            LookupEnrichment::ExactBiophysics,
+        )
+        .expect("lookup accession");
+    assert!(!rows.is_empty(), "expected accession {acc} in sprot2503");
+    rows[0].sequence.clone()
+}
+
+fn open_prod_service(data_dir: &Path) -> ProdCorpusHandle {
+    let sprot = Arc::new(
+        VaultReader::open(
+            LocalMmapStorage::open(&data_dir.join("sprot2503.pvault")).expect("mmap sprot"),
+        )
+        .expect("open sprot"),
+    );
+    let p3d = Arc::new(
+        StructureVaultReader::open(
+            LocalP3dMmapStorage::open(&data_dir.join("structures.p3d")).expect("mmap p3d"),
+        )
+        .expect("open p3d"),
+    );
+    let pfam = data_dir.join("pfam_a.pvault").is_file().then(|| {
+        Arc::new(
+            VaultReader::open(
+                LocalMmapStorage::open(&data_dir.join("pfam_a.pvault")).expect("mmap pfam"),
+            )
+            .expect("open pfam"),
+        )
+    });
+    let mut svc = VaultService::new(sprot)
+        .with_vault_name("sprot2503")
+        .with_structure_vault(Arc::clone(&p3d));
+    if let Some(ref pf) = pfam {
+        svc = svc.with_domain_vault(Arc::clone(pf));
+    }
+    ProdCorpusHandle { svc, p3d, pfam }
+}
+
+fn check_cases_1_to_3_truncations(svc: &VaultService<LocalMmapStorage>) {
+    let ca2 = fetch_seq(svc, "P00918");
+
+    // Case 1: CA2 1..98 — excised Zn2+ active site, truncated globular domain, NOT Full / AlreadySolved.
+    let ca2_98 = format!(">CA2_1_98\n{}\n", &ca2[..98]);
+    let rep1 = svc
+        .audit_construct(&ConstructAuditQuery::new(&ca2_98))
+        .expect("CA2 1..98");
+    assert_coherent("case1_ca2_1_98", &rep1);
+    assert!(
+        rep1.has_conflict_code(AuditConflictCode::ExcisedMetalOrCatalyticSite),
+        "Case 1 (CA2 1..98) must fire EXCISED_METAL_OR_CATALYTIC_SITE: {:?}",
+        rep1.conflicts
+    );
+    assert!(
+        rep1.has_conflict_code(AuditConflictCode::TruncatedGlobularDomain),
+        "Case 1 (CA2 1..98) must fire TRUNCATED_GLOBULAR_DOMAIN: {:?}",
+        rep1.conflicts
+    );
+    assert_ne!(
+        rep1.chains[0].evidence_coverage.structure_3d,
+        Structure3dCoverageTier::Full
+    );
+    assert_ne!(rep1.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+
+    // Case 2: CA2 1..150 — truncated globular domain reports ~150 aa retained (never 53 aa).
+    let ca2_150 = format!(">CA2_1_150\n{}\n", &ca2[..150]);
+    let rep2 = svc
+        .audit_construct(&ConstructAuditQuery::new(&ca2_150))
+        .expect("CA2 1..150");
+    assert_coherent("case2_ca2_1_150", &rep2);
+    let trunc2 = rep2
+        .conflicts
+        .iter()
+        .find(|c| c.code == AuditConflictCode::TruncatedGlobularDomain)
+        .expect("Case 2 (CA2 1..150) must fire TRUNCATED_GLOBULAR_DOMAIN");
+    assert!(
+        !trunc2.message.contains("53/"),
+        "Case 2 (CA2 1..150) must not misreport 53 aa retained: {}",
+        trunc2.message
+    );
+
+    // Case 3: 19-aa CA2 stub — flags severe truncation / active-site loss, never Full/AlreadySolved.
+    let ca2_19 = format!(">CA2_1_19\n{}\n", &ca2[..19]);
+    let rep3 = svc
+        .audit_construct(&ConstructAuditQuery::new(&ca2_19))
+        .expect("CA2 1..19");
+    assert_coherent("case3_ca2_1_19", &rep3);
+    assert!(
+        rep3.has_conflict_code(AuditConflictCode::TruncatedGlobularDomain)
+            || rep3.has_conflict_code(AuditConflictCode::ExcisedMetalOrCatalyticSite),
+        "Case 3 (19-aa CA2 stub) must flag globular truncation or active-site excision: {:?}",
+        rep3.conflicts
+    );
+    assert_ne!(
+        rep3.chains[0].evidence_coverage.structure_3d,
+        Structure3dCoverageTier::Full
+    );
+    assert_ne!(rep3.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+}
+
+fn check_cases_4_to_7_composite_and_multimer(svc: &VaultService<LocalMmapStorage>) {
+    let lyz = fetch_seq(svc, "P61626");
+    let cd4 = fetch_seq(svc, "P01730");
+    let tpm = fetch_seq(svc, "P09493");
+    let p53 = fetch_seq(svc, "P04637");
+
+    // Case 4: 4x tandem repeat of mature Human Lysozyme (Secreted) — 4 domains, 16 disulfides, >=90% cov.
+    let mature_lyz = &lyz[18..];
+    let lyz_4x = format!(
+        ">Lyz4x\n{}\n",
+        [mature_lyz, mature_lyz, mature_lyz, mature_lyz].join("GGGGS")
+    );
+    let mut q4 = ConstructAuditQuery::new(&lyz_4x);
+    q4.intent = ConstructCompartmentIntent::Secreted;
+    let rep4 = svc.audit_construct(&q4).expect("4x Lysozyme");
+    assert_coherent("case4_4x_lysozyme", &rep4);
+    let surf4 = rep4.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("4x Lysozyme surface_audit");
+    assert_eq!(surf4.projected_domains.len(), 4);
+    assert_eq!(surf4.disulfide_pairs_total_count, 16);
+    assert!(surf4.template_coverage_pct.unwrap_or(0) >= 90);
+
+    // Case 5: CD4 P01730 (Membrane & Secreted) — zero overlap between unmodeled_3d_spans & modeled Cys.
+    let cd4_fa = format!(">P01730\n{cd4}\n");
+    for intent in [
+        ConstructCompartmentIntent::Membrane,
+        ConstructCompartmentIntent::Secreted,
+    ] {
+        let mut q5 = ConstructAuditQuery::new(&cd4_fa);
+        q5.intent = intent;
+        let rep5 = svc.audit_construct(&q5).expect("CD4");
+        assert_coherent(&format!("case5_cd4_{intent:?}"), &rep5);
+    }
+
+    // Case 6: Tropomyosin P09493 (Cytosolic) — coherent spans and ledger bijection.
+    let tpm_fa = format!(">P09493\n{tpm}\n");
+    let rep6 = svc
+        .audit_construct(&ConstructAuditQuery::new(&tpm_fa))
+        .expect("Tropomyosin");
+    assert_coherent("case6_tropomyosin", &rep6);
+
+    // Case 7: p53 P04637 solo vs Lysozyme:p53 heterodimer — zero Phase-C template contamination.
+    let p53_fa = format!(">P04637\n{p53}\n");
+    let rep7_solo = svc
+        .audit_construct(&ConstructAuditQuery::new(&p53_fa))
+        .expect("p53 solo");
+    assert_coherent("case7_p53_solo", &rep7_solo);
+    let pair_fa = format!(">P61626\n{lyz}\n>P04637\n{p53}\n");
+    let rep7_pair = svc
+        .audit_construct(&ConstructAuditQuery::new(&pair_fa))
+        .expect("Lyz:p53 pair");
+    assert_coherent("case7_lyz_p53", &rep7_pair);
+    let solo_tpl = rep7_solo.chains[0]
+        .surface_audit
+        .as_ref()
+        .and_then(|s| s.template_accession.as_deref());
+    let pair_tpl = rep7_pair.chains[1]
+        .surface_audit
+        .as_ref()
+        .and_then(|s| s.template_accession.as_deref());
+    assert_eq!(solo_tpl, pair_tpl);
+}
+
+fn check_cases_8_to_11_edge_and_parity(corpus: &ProdCorpusHandle, data_dir: &Path) {
+    let svc = &corpus.svc;
+
+    // Case 8: MAWYGCKDRHEUOXBZJ — AbortedAmbiguousInput with >=5 skipped witnesses.
+    let rep8 = svc
+        .audit_construct(&ConstructAuditQuery::new("MAWYGCKDRHEUOXBZJ"))
+        .expect("ambiguous sequence");
+    assert_coherent("case8_ambiguous", &rep8);
+    assert_eq!(rep8.audit_scope, AuditScope::AbortedAmbiguousInput);
+    assert!(rep8.skipped_count >= 5);
+
+    // Case 9: OmpF P02931 (Membrane) — zero SmallMoleculeLigandOrInhibitor (QLB).
+    let ompf = fetch_seq(svc, "P02931");
+    let mut q9 = ConstructAuditQuery::new(&ompf);
+    q9.intent = ConstructCompartmentIntent::Membrane;
+    let rep9 = svc.audit_construct(&q9).expect("OmpF");
+    assert_coherent("case9_ompf", &rep9);
+    assert!(
+        !rep9
+            .cofactors
+            .iter()
+            .any(|c| c.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor)
+    );
+
+    // Case 10: BRCA2 P51587 (3,418 aa, include_epistasis: true) — MPNN_3D_LENGTH_LIMIT_SKIPPED.
+    let brca2 = fetch_seq(svc, "P51587");
+    let mut q10 = ConstructAuditQuery::new(&brca2);
+    q10.include_epistasis = true;
+    let rep10 = svc.audit_construct(&q10).expect("BRCA2");
+    assert_coherent("case10_brca2", &rep10);
+    assert!(rep10.has_skipped_code(AuditSkippedCode::Mpnn3dLengthLimitSkipped));
+    assert!(matches!(
+        rep10.audit_checks.variant_biophysics,
+        AuditCheckStatus::Partial | AuditCheckStatus::NotEvaluated
+    ));
+
+    // Case 11: P00918 / P07203 / P61626 lookup vs evaluate SP parity (+ optional UniRef30 seeding).
+    for acc in ["P00918", "P07203", "P61626"] {
+        let rows = svc
+            .lookup(
+                LookupQuery::ExactAccession(acc),
+                LookupEnrichment::ExactBiophysics,
+            )
+            .expect("lookup exact biophysics");
+        let rep11 = svc
+            .audit_construct(&ConstructAuditQuery::new(&rows[0].sequence))
+            .expect("eval exact acc");
+        assert_coherent(&format!("case11_{acc}"), &rep11);
+        assert_eq!(
+            rows[0].biophysics.has_signal_peptide,
+            rep11.chains[0].has_signal_peptide
+        );
+    }
+    if data_dir.join("uniref30_2601.pvault").is_file() {
+        let ur30 = Arc::new(
+            VaultReader::open(
+                LocalMmapStorage::open(&data_dir.join("uniref30_2601.pvault"))
+                    .expect("mmap uniref30"),
+            )
+            .expect("open uniref30"),
+        );
+        let mut ur_svc = VaultService::new(ur30)
+            .with_vault_name("uniref30_2601")
+            .with_structure_vault(Arc::clone(&corpus.p3d));
+        if let Some(ref pf) = corpus.pfam {
+            ur_svc = ur_svc.with_domain_vault(Arc::clone(pf));
+        }
+        for acc in ["P00918", "P07203"] {
+            let seq = fetch_seq(svc, acc);
+            let ur_rows = ur_svc
+                .lookup(
+                    LookupQuery::ExactAccession(acc),
+                    LookupEnrichment::ExactBiophysics,
+                )
+                .expect("uniref30 lookup");
+            if let Some(row) = ur_rows.first() {
+                let fa = format!(">{acc}\n{seq}\n");
+                let mut q_ur = ConstructAuditQuery::new(&fa);
+                q_ur.parent = Some(acc);
+                let rep_ur = ur_svc.audit_construct(&q_ur).expect("uniref30 audit");
+                assert_coherent(&format!("case11_uniref30_{acc}"), &rep_ur);
+                assert_eq!(rep_ur.chains[0].cluster_id, Some(row.cluster_id));
+            }
+        }
+    }
+}
+
+fn check_cases_12_to_15_metallothionein_and_dna(svc: &VaultService<LocalMmapStorage>) {
+    // Case 12: MT2 P02795 (Cytosolic) — rat 4MT2 (88% ID) demoted from AlreadySolved, 0 disulfides.
+    let mt2 = fetch_seq(svc, "P02795");
+    let rep12 = svc
+        .audit_construct(&ConstructAuditQuery::new(&mt2))
+        .expect("MT2");
+    assert_coherent("case12_mt2", &rep12);
+    assert_ne!(rep12.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    assert!(!rep12.has_conflict_code(AuditConflictCode::DisulfideInCytosolic));
+    if let Some(ref surf12) = rep12.chains[0].surface_audit {
+        assert_eq!(surf12.disulfide_pairs_total_count, 0);
+    }
+
+    // Case 13: Insulin B:A with emit_dna=true (host=EColi -> DNA_MISSING_START_CODON + !synthesis_ready;
+    // host=None -> DNA_OPTIMIZATION_SKIPPED + optimization=None).
+    let insulin_ba = ">InsB\nFVNQHLCGSHLVEALYLVCGERGFFYTPKT\n>InsA\nGIVEQCCTSICSLYQLENYCN\n";
+    let mut q13_ecoli = ConstructAuditQuery::new(insulin_ba);
+    q13_ecoli.host = Some(ExpressionHost::EColi);
+    q13_ecoli.emit_dna = DnaEmitMode::from_bool(true);
+    let rep13_ecoli = svc.audit_construct(&q13_ecoli).expect("Insulin B:A EColi");
+    assert_coherent("case13_insulin_ecoli", &rep13_ecoli);
+    assert!(rep13_ecoli.has_conflict_code(AuditConflictCode::DnaMissingStartCodon));
+    let dna13 = rep13_ecoli.dna.as_ref().expect("dna report");
+    assert!(dna13.chains.iter().all(|c| {
+        c.optimization
+            .as_ref()
+            .is_some_and(|o| !o.after_qc.synthesis_ready)
+    }));
+
+    let mut q13_none = ConstructAuditQuery::new(insulin_ba);
+    q13_none.host = None;
+    q13_none.emit_dna = DnaEmitMode::from_bool(true);
+    let rep13_none = svc.audit_construct(&q13_none).expect("Insulin B:A None");
+    assert_coherent("case13_insulin_none", &rep13_none);
+    assert!(rep13_none.has_skipped_code(AuditSkippedCode::DnaOptimizationSkipped));
+    assert!(
+        rep13_none
+            .dna
+            .as_ref()
+            .is_none_or(|d| d.chains.iter().all(|c| c.optimization.is_none()))
+    );
+
+    // Case 14: polyKGPFE with emit_dna=true & host=EColi — unresolved DNA synthesis hazard emits real spans[].
+    let poly_repeat = format!(">polyKGPFE\nM{}\n", "KGPFE".repeat(16));
+    let mut q14 = ConstructAuditQuery::new(&poly_repeat);
+    q14.host = Some(ExpressionHost::EColi);
+    q14.emit_dna = DnaEmitMode::from_bool(true);
+    let rep14 = svc.audit_construct(&q14).expect("polyKGPFE");
+    assert_coherent("case14_polykgpfe", &rep14);
+    for c in rep14
+        .conflicts
+        .iter()
+        .filter(|c| c.code == AuditConflictCode::DnaSynthesisHazardUnresolved)
+    {
+        assert!(!c.spans.is_empty());
+    }
+
+    // Case 15: ADH1B P00325 (Cytosolic) — coherent spans, metal Cys disjointness, zero drugs.
+    let adh1b = fetch_seq(svc, "P00325");
+    let rep15 = svc
+        .audit_construct(&ConstructAuditQuery::new(&adh1b))
+        .expect("ADH1B");
+    assert_coherent("case15_adh1b", &rep15);
+}
+
+#[test]
+fn wave9_real_corpus_15_case_regressions() {
+    let Some(data_dir) = resolve_data_dir() else {
+        return;
+    };
+    let corpus = open_prod_service(&data_dir);
+    check_cases_1_to_3_truncations(&corpus.svc);
+    check_cases_4_to_7_composite_and_multimer(&corpus.svc);
+    check_cases_8_to_11_edge_and_parity(&corpus, &data_dir);
+    check_cases_12_to_15_metallothionein_and_dna(&corpus.svc);
+}

@@ -215,7 +215,7 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("tagged audit succeeds");
-        prop_assert_eq!(rep.conflict_count, 0);
+        prop_assert_eq!(rep.detected_conflicts, 0);
         let ch = &rep.chains[0];
         let core_span = ch
             .cleavage_profile.as_ref().expect("cp")
@@ -275,12 +275,12 @@ const ALL_INTENTS: [ConstructCompartmentIntent; 3] = [
     ConstructCompartmentIntent::Membrane,
 ];
 
-const ALL_HOSTS: [ExpressionHost; 5] = [
-    ExpressionHost::Auto,
-    ExpressionHost::EColi,
-    ExpressionHost::Yeast,
-    ExpressionHost::Insect,
-    ExpressionHost::Mammalian,
+const ALL_HOSTS: [Option<ExpressionHost>; 5] = [
+    None,
+    Some(ExpressionHost::EColi),
+    Some(ExpressionHost::Yeast),
+    Some(ExpressionHost::Insect),
+    Some(ExpressionHost::Mammalian),
 ];
 
 fn archetype_sequence(arch: ProteinArchetype) -> String {

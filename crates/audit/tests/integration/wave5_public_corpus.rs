@@ -127,7 +127,7 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     q_otsa.intent = ConstructCompartmentIntent::Cytosolic;
     let rep_otsa = svc.audit_construct(&q_otsa).expect("audit OtsA");
     assert_eq!(rep_otsa.chains.len(), 2);
-    assert_eq!(rep_otsa.conflict_count, 0, "{:?}", rep_otsa.conflicts);
+    assert_eq!(rep_otsa.detected_conflicts, 0, "{:?}", rep_otsa.conflicts);
     assert_eq!(rep_otsa.chains[1].identical_to_chain_id, Some(1));
     assert!(
         !rep_otsa
@@ -143,7 +143,7 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     let rep_nif = svc.audit_construct(&q_nif).expect("audit NEOGA nifABDENQ");
     assert_eq!(rep_nif.chains.len(), 6);
     assert_eq!(
-        rep_nif.conflict_count, 0,
+        rep_nif.detected_conflicts, 0,
         "Zero false-positive Conflicts on wild-type nifABDENQ: {:?}",
         rep_nif.conflicts
     );
@@ -229,10 +229,10 @@ fn wave5_public_corpus_optional_production_vault_regression() {
     let rep_otsa = svc
         .audit_construct(&ConstructAuditQuery::new(ECOLI_OTSA_FASTA))
         .expect("prod OtsA");
-    assert_eq!(rep_otsa.conflict_count, 0);
+    assert_eq!(rep_otsa.detected_conflicts, 0);
 
     let rep_nif = svc
         .audit_construct(&ConstructAuditQuery::new(NEOGA_NIF_FASTA))
         .expect("prod NEOGA");
-    assert_eq!(rep_nif.conflict_count, 0);
+    assert_eq!(rep_nif.detected_conflicts, 0);
 }

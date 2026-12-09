@@ -220,17 +220,14 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
     let mut out = ValidatedHoloCofactorResult::empty(seq.len());
     finalize_accepted_sites(&sites, &accepted, &env, &mut out);
     assert!(out.verified_cofactors.contains(&zn));
-    assert!(out.verified_cofactors.contains(&b22));
+    assert!(!out.verified_cofactors.contains(&b22));
     assert!(!out.verified_cofactors.contains(&cu));
     assert_eq!(
         out.vetted_primary_metal_atom_contacts.as_slice(),
         &[6, 7, 8],
         "vetted_primary_metal_atom_contacts must contain ONLY catalytic ZN atoms [6, 7, 8], excluding B22 atoms [0, 1, 2]"
     );
-    assert_eq!(
-        out.vetted_construct_contacts.as_slice(),
-        &[0, 1, 2, 6, 7, 8]
-    );
+    assert_eq!(out.vetted_construct_contacts.as_slice(), &[6, 7, 8]);
 }
 
 #[test]

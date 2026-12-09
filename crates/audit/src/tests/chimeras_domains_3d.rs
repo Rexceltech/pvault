@@ -690,8 +690,8 @@ fn batch4_multimer_already_solved_requires_all_subunits_and_operon_ignores_raw_s
     );
 
     let mut csr2 = ChainStructuralHitCsr::with_chain_capacity(2);
-    csr2.push_chain_hits(vec![mk_h(1, "1XYZ_A", 95, 95), mk_h(3, "2XYZ_A", 88, 88)]);
-    csr2.push_chain_hits(vec![mk_h(2, "1XYZ_B", 25, 30), mk_h(4, "2XYZ_B", 85, 85)]);
+    csr2.push_chain_hits(vec![mk_h(1, "1XYZ_A", 95, 95), mk_h(3, "2XYZ_A", 96, 88)]);
+    csr2.push_chain_hits(vec![mk_h(2, "1XYZ_B", 25, 30), mk_h(4, "2XYZ_B", 95, 85)]);
     let eval2 =
         crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr2, None);
     assert_eq!(
@@ -2611,7 +2611,7 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     let (gtm, gkn, gsol) = (
         mk_hit(1, "1ABC_A", 22, 65, 35, 0.55),
         mk_hit(1, "1INS_A", 58, 70, 24, 0.42),
-        mk_hit(1, "2SOL_A", 92, 90, 16, 0.40),
+        mk_hit(1, "2SOL_A", 96, 90, 16, 0.40),
     );
     assert!(
         passes_monomer_pdb_novelty_floor(&gtm)
@@ -6268,10 +6268,10 @@ fn ki11a_stage5_monomer_novelty_rank_preserves_identity_coverage_and_resolution_
     );
     let svc = &h.service;
 
-    // 1. Identity-tier dominance: 90% ID cross-species beats 75% ID monomer & preserves AlreadySolved.
+    // 1. Identity-tier dominance: 96% ID cross-species beats 75% ID monomer & preserves AlreadySolved.
     let id_hits = vec![
         stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (75, 95), (1, 114), 120),
-        stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (90, 95), (1, 114), 120),
+        stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (96, 95), (1, 114), 120),
     ];
     assert_eq!(
         rank_monomer_hits_prefer_clean(&id_hits, &p3d_reader),

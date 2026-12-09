@@ -1382,7 +1382,7 @@ mod pass1_batch_tests {
         dna: Option<pvault_audit::ConstructDnaReportDto>,
     ) -> super::McpAuditInlineResponse {
         let mut report = super::ConstructAuditReportDto {
-            conflict_count: conflicts.len(),
+            detected_conflicts: conflicts.len(),
             conflicts,
             dna,
             ..super::ConstructAuditReportDto::default()

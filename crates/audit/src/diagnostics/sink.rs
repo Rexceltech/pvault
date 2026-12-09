@@ -196,7 +196,7 @@ impl DiagnosticSink {
     }
 
     #[inline]
-    pub(in crate::diagnostics) fn emit_skipped_chain(
+    pub(crate) fn emit_skipped_chain(
         &mut self,
         chain_id: u32,
         code: AuditSkippedCode,

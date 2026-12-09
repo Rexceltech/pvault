@@ -541,7 +541,7 @@ fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> Construc
         parent: None,
         candidate_seqs: None,
         intent: ConstructCompartmentIntent::Cytosolic,
-        host: pvault_core::biophysics::ExpressionHost::Auto,
+        host: None,
         pairing_strategy: ParalogPairingStrategy::BestIdentity,
         pass_mode: HomologSearchPassMode::SinglePassFast,
         max_active_cols: 32,

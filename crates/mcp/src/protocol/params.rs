@@ -820,8 +820,8 @@ impl EvaluateConstructParams {
         pvault_query::service::catalog::parse_strict_compartment_intent(self.intent.as_deref())
     }
 
-    /// Strictly resolves the requested expression host (defaulting to `Auto`).
-    pub fn resolve_host(&self) -> anyhow::Result<pvault_core::biophysics::ExpressionHost> {
+    /// Strictly resolves the optional expression host (`None` when omitted; rejects `"auto"`).
+    pub fn resolve_host(&self) -> anyhow::Result<Option<pvault_core::biophysics::ExpressionHost>> {
         pvault_core::biophysics::ExpressionHost::parse_strict(self.host.as_deref())
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
@@ -1141,8 +1141,8 @@ fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::
 fn schema_expression_host(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"],
-        "description": "Expression host (codon tables & canonical leaders only; PTMs/chaperones unmodeled; default: auto)."
+        "enum": ["e_coli", "mammalian", "insect", "yeast"],
+        "description": "Optional expression host (codon tables & canonical leaders only; omit to skip host checks)."
     })
 }
 

@@ -2050,19 +2050,20 @@ fn rm144_expression_host_niche_parse_and_resolution_matrix() {
     assert_eq!(std::mem::size_of::<EffectiveExpressionHost>(), 1);
     assert_eq!(std::mem::size_of::<Option<EffectiveExpressionHost>>(), 1);
 
-    assert_eq!(ExpressionHost::parse_strict(None), Ok(ExpressionHost::Auto));
+    assert_eq!(ExpressionHost::parse_strict(None), Ok(None));
+    assert_eq!(ExpressionHost::parse_strict(Some("  ")), Ok(None));
     for (raw, expected) in [
-        ("auto", ExpressionHost::Auto),
-        ("AUTO", ExpressionHost::Auto),
         (" e_coli ", ExpressionHost::EColi),
         ("mammalian", ExpressionHost::Mammalian),
         ("insect", ExpressionHost::Insect),
         ("yeast", ExpressionHost::Yeast),
     ] {
-        assert_eq!(ExpressionHost::parse_strict(Some(raw)), Ok(expected));
+        assert_eq!(ExpressionHost::parse_strict(Some(raw)), Ok(Some(expected)));
         assert_eq!(expected.as_str(), raw.trim().to_ascii_lowercase());
     }
     for bad in [
+        "auto",
+        "AUTO",
         "ecoli",
         "e-coli",
         "cho",
@@ -2076,29 +2077,29 @@ fn rm144_expression_host_niche_parse_and_resolution_matrix() {
         );
     }
 
-    // Verify complete 5x3 (ExpressionHost x ConstructCompartmentIntent) resolution matrix
+    // Verify complete Option<ExpressionHost> x ConstructCompartmentIntent resolution matrix
     for host in [
-        Host::Auto,
-        Host::EColi,
-        Host::Mammalian,
-        Host::Insect,
-        Host::Yeast,
+        None,
+        Some(Host::EColi),
+        Some(Host::Mammalian),
+        Some(Host::Insect),
+        Some(Host::Yeast),
     ] {
         for intent in [Cytosolic, Secreted, Membrane] {
-            let eff = host.resolve_effective(intent);
-            let expected = match (host, intent) {
-                (Host::Auto, Cytosolic) | (Host::EColi, _) => Eff::EColi,
-                (Host::Auto, Secreted) | (Host::Mammalian, _) => Eff::Mammalian,
-                (Host::Auto, Membrane) => Eff::Unspecified,
-                (Host::Insect, _) => Eff::Insect,
-                (Host::Yeast, _) => Eff::Yeast,
+            let eff = Host::resolve_effective_opt(host);
+            let expected = match host {
+                None => Eff::Unspecified,
+                Some(Host::EColi) => Eff::EColi,
+                Some(Host::Mammalian) => Eff::Mammalian,
+                Some(Host::Insect) => Eff::Insect,
+                Some(Host::Yeast) => Eff::Yeast,
             };
-            assert_eq!(eff, expected, "resolve_effective({host:?}, {intent:?})");
+            assert_eq!(eff, expected, "resolve_effective_opt({host:?})");
             assert_eq!(
                 eff.runs_ecoli_protein_sol(intent),
                 intent == Cytosolic && eff == Eff::EColi
             );
-            assert_eq!(eff.has_eukaryotic_er_ost(), eff != Eff::EColi);
+            assert_eq!(eff.has_eukaryotic_er_ost(), eff.is_eukaryotic());
         }
     }
 }

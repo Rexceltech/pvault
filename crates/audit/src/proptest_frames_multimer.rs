@@ -360,7 +360,7 @@ proptest! {
 
         // 1. Complex-level invariants preserved across chain-order permutation
         prop_assert_eq!(rep_orig.evidence_coverage, rep_perm.evidence_coverage);
-        prop_assert_eq!(rep_orig.conflict_count, rep_perm.conflict_count);
+        prop_assert_eq!(rep_orig.detected_conflicts, rep_perm.detected_conflicts);
         prop_assert_eq!(rep_orig.observation_count, rep_perm.observation_count);
         prop_assert_eq!(rep_orig.skipped_count, rep_perm.skipped_count);
         prop_assert_eq!(rep_orig.compartment_conflict, rep_perm.compartment_conflict);

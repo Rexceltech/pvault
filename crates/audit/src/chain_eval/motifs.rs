@@ -686,9 +686,10 @@ fn append_curated_liability_motifs(
         if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
             continue;
         }
-        // INV-W7-9: suppress strictly eukaryotic Golgi/secretory/ECM liability motifs
-        // (`@furin_cleavage`, `@c_term_lys_clipping`, `@integrin_rgd`) in prokaryotic `E. coli`.
-        if ctx.effective_host.is_ecoli() && hit.motif_id.is_eukaryotic_host_only() {
+        // INV-W7-9 & INV-W9-EXPLICIT-HOST-3: gate strictly eukaryotic Golgi/secretory/ECM
+        // liability motifs (`@furin_cleavage`, `@c_term_lys_clipping`, `@integrin_rgd`) on an
+        // explicit eukaryotic host (`is_eukaryotic()`), never leaking under `Unspecified` or `EColi`.
+        if !ctx.effective_host.is_eukaryotic() && hit.motif_id.is_eukaryotic_host_only() {
             continue;
         }
         let prefix = format!("@{} (", hit.motif_id.as_str());
@@ -1082,7 +1083,7 @@ fn collect_matched_catalog_motif(
         {
             return;
         }
-        if ctx.effective_host.is_ecoli()
+        if !ctx.effective_host.is_eukaryotic()
             && matches!(
                 m.id.as_str(),
                 "furin_cleavage" | "furin_linker" | "c_term_lys_clipping" | "integrin_rgd"
@@ -1911,7 +1912,7 @@ pub(super) fn append_secreted_synthetic_linker_furin_motifs(
     out: &mut Vec<StructuredLiabilityMotif>,
 ) {
     if ctx.intent != ConstructCompartmentIntent::Secreted
-        || ctx.effective_host.is_ecoli()
+        || !ctx.effective_host.is_eukaryotic()
         || ctx.expressed_residues.len() < SECRETED_FURIN_LINKER_MIN_LEN
     {
         return;

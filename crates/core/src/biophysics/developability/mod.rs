@@ -63,19 +63,16 @@ impl ConstructCompartmentIntent {
     }
 }
 
-/// Closed 1-byte target expression host for orthogonal 2D construct auditing (`RM-144`).
+/// Closed 1-byte target expression host for orthogonal 2D construct auditing (`RM-144`, `INV-W9-EXPLICIT-HOST-3`).
 ///
 /// Niche-optimized (`size_of::<ExpressionHost>() == 1`, `size_of::<Option<ExpressionHost>>() == 1`).
-/// Pairs orthogonally with [`ConstructCompartmentIntent`] via [`ExpressionHost::resolve_effective`].
+/// Explicit expression host only (`Auto` retired); omitting `host` (`None`) maps strictly to
+/// [`EffectiveExpressionHost::Unspecified`] across every compartment intent.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExpressionHost {
-    /// Automatically resolves host from compartment intent (`Cytosolic -> EColi`,
-    /// `Secreted -> Mammalian`, `Membrane -> Unspecified`).
-    #[default]
-    Auto = 0,
     /// Prokaryotic *E. coli* expression (reducing cytoplasm or oxidizing DsbA/DsbC periplasm;
     /// no eukaryotic ER OST N-glycosylation).
     EColi = 1,
@@ -90,8 +87,8 @@ pub enum ExpressionHost {
 const _: () = assert!(core::mem::size_of::<ExpressionHost>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ExpressionHost>>() == 1);
 
-/// Concrete resolved expression host derived deterministically from
-/// `(ExpressionHost, ConstructCompartmentIntent)` (`size_of::<Option<Self>>() == 1`).
+/// Concrete resolved expression host derived deterministically from `Option<ExpressionHost>`
+/// (`size_of::<Option<Self>>() == 1`, `INV-W9-EXPLICIT-HOST-3`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EffectiveExpressionHost {
@@ -99,7 +96,7 @@ pub enum EffectiveExpressionHost {
     Mammalian = 2,
     Insect = 3,
     Yeast = 4,
-    /// Neutral membrane host when `host == ExpressionHost::Auto` under `Membrane` intent.
+    /// Neutral unspecified host when `host` is omitted (`None`).
     Unspecified = 5,
 }
 
@@ -112,7 +109,6 @@ impl ExpressionHost {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
             Self::EColi => "e_coli",
             Self::Mammalian => "mammalian",
             Self::Insect => "insect",
@@ -125,7 +121,6 @@ impl ExpressionHost {
     #[must_use]
     pub const fn display_label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
             Self::EColi => "E. coli",
             Self::Mammalian => "Mammalian",
             Self::Insect => "Insect",
@@ -133,54 +128,52 @@ impl ExpressionHost {
         }
     }
 
-    /// Strict fail-closed parser mapping `None`/blank to [`Self::Auto`] and accepting exact
-    /// ASCII case-insensitive wire tokens (`auto`, `e_coli`, `mammalian`, `insect`, `yeast`).
+    /// Strict fail-closed parser mapping `None`/blank to `Ok(None)` and accepting exact
+    /// ASCII case-insensitive wire tokens (`e_coli`, `mammalian`, `insect`, `yeast`).
+    /// Explicitly rejects retired `"auto"` (`INV-W9-EXPLICIT-HOST-3`).
     ///
     /// # Errors
-    /// Returns a descriptive error enumerating all 5 valid tokens when `raw` is non-empty and
+    /// Returns a descriptive error enumerating all 4 valid tokens when `raw` is non-empty and
     /// does not match a canonical wire token.
-    pub fn parse_strict(raw: Option<&str>) -> Result<Self, String> {
+    pub fn parse_strict(raw: Option<&str>) -> Result<Option<Self>, String> {
         let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(Self::Auto);
+            return Ok(None);
         };
-        if trimmed.eq_ignore_ascii_case("auto") {
-            Ok(Self::Auto)
-        } else if trimmed.eq_ignore_ascii_case("e_coli") {
-            Ok(Self::EColi)
+        if trimmed.eq_ignore_ascii_case("e_coli") {
+            Ok(Some(Self::EColi))
         } else if trimmed.eq_ignore_ascii_case("mammalian") {
-            Ok(Self::Mammalian)
+            Ok(Some(Self::Mammalian))
         } else if trimmed.eq_ignore_ascii_case("insect") {
-            Ok(Self::Insect)
+            Ok(Some(Self::Insect))
         } else if trimmed.eq_ignore_ascii_case("yeast") {
-            Ok(Self::Yeast)
+            Ok(Some(Self::Yeast))
         } else {
             Err(format!(
-                "Invalid host '{trimmed}'; expected 'auto', 'e_coli', 'mammalian', 'insect', or 'yeast'"
+                "Invalid host '{trimmed}'; expected 'e_coli', 'mammalian', 'insect', or 'yeast' (or omit host to skip host-specific leader & codon checks)"
             ))
         }
     }
 
-    /// Deterministically resolves the effective expression host given `intent`:
-    /// - `Auto + Cytosolic -> EColi`
-    /// - `Auto + Secreted -> Mammalian`
-    /// - `Auto + Membrane -> Unspecified`
-    /// - Explicit host -> exact host regardless of compartment intent.
+    /// Converts an explicit [`ExpressionHost`] into its matching [`EffectiveExpressionHost`].
     #[inline]
     #[must_use]
-    pub const fn resolve_effective(
-        self,
-        intent: ConstructCompartmentIntent,
-    ) -> EffectiveExpressionHost {
+    pub const fn into_effective(self) -> EffectiveExpressionHost {
         match self {
-            Self::Auto => match intent {
-                ConstructCompartmentIntent::Cytosolic => EffectiveExpressionHost::EColi,
-                ConstructCompartmentIntent::Secreted => EffectiveExpressionHost::Mammalian,
-                ConstructCompartmentIntent::Membrane => EffectiveExpressionHost::Unspecified,
-            },
             Self::EColi => EffectiveExpressionHost::EColi,
             Self::Mammalian => EffectiveExpressionHost::Mammalian,
             Self::Insect => EffectiveExpressionHost::Insect,
             Self::Yeast => EffectiveExpressionHost::Yeast,
+        }
+    }
+
+    /// Deterministically resolves `Option<ExpressionHost>` into [`EffectiveExpressionHost`]
+    /// (`None -> Unspecified` across every compartment intent; `INV-W9-EXPLICIT-HOST-3`).
+    #[inline]
+    #[must_use]
+    pub const fn resolve_effective_opt(host: Option<Self>) -> EffectiveExpressionHost {
+        match host {
+            Some(h) => h.into_effective(),
+            None => EffectiveExpressionHost::Unspecified,
         }
     }
 }
@@ -201,19 +194,19 @@ impl EffectiveExpressionHost {
         matches!(self, Self::Mammalian | Self::Insect | Self::Yeast)
     }
 
-    /// Returns `true` iff no specific host was resolved (`Auto + Membrane`).
+    /// Returns `true` iff no explicit host was supplied (`host == None`).
     #[inline]
     #[must_use]
     pub const fn is_unspecified(self) -> bool {
         matches!(self, Self::Unspecified)
     }
 
-    /// Returns `true` iff eukaryotic ER/Golgi OST N-glycosylation applies
-    /// (every host except prokaryotic *E. coli*).
+    /// Returns `true` iff an explicit eukaryotic host with ER/Golgi OST N-glycosylation applies
+    /// (`false` for both `EColi` and `Unspecified`; `INV-W9-EXPLICIT-HOST-3`).
     #[inline]
     #[must_use]
     pub const fn has_eukaryotic_er_ost(self) -> bool {
-        !self.is_ecoli()
+        self.is_eukaryotic()
     }
 
     /// Returns `true` iff the Hebditch et al. (2017) *E. coli* cell-free `Protein-Sol` model
@@ -227,7 +220,7 @@ impl EffectiveExpressionHost {
         )
     }
 
-    /// Canonical lowercase `snake_case` wire token (`"auto"` for `Unspecified`).
+    /// Canonical lowercase `snake_case` wire token (`"unspecified"` for `Unspecified`).
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -236,7 +229,7 @@ impl EffectiveExpressionHost {
             Self::Mammalian => "mammalian",
             Self::Insect => "insect",
             Self::Yeast => "yeast",
-            Self::Unspecified => "auto",
+            Self::Unspecified => "unspecified",
         }
     }
 

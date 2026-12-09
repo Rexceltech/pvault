@@ -1021,6 +1021,163 @@ pub fn evaluate_dna_qc(
     dto
 }
 
+/// Converts a half-open DNA base-pair interval `[s_bp, e_bp)` into a 1-based inclusive amino-acid
+/// codon span strictly clamped to `1..=protein_len` (`INV-W9-DNA-FINALIZER-10`), guaranteeing
+/// trailing stop-codon overlap never produces `end_1based > protein_len`.
+#[inline]
+#[must_use]
+fn bp_half_open_to_codon_span1(
+    s_bp: usize,
+    e_bp: usize,
+    protein_len: usize,
+) -> Option<crate::types::ConstructSpan1> {
+    if protein_len == 0 || s_bp >= e_bp {
+        return None;
+    }
+    let start1 = (s_bp / 3).saturating_add(1).min(protein_len);
+    let end1 = (e_bp.saturating_sub(1) / 3)
+        .saturating_add(1)
+        .min(protein_len);
+    let lo = u16::try_from(start1.min(end1)).ok()?;
+    let hi = u16::try_from(start1.max(end1)).ok()?;
+    crate::types::ConstructSpan1::from_raw_1based(lo, hi)
+}
+
+fn push_bp_hazard_span(
+    raw: &mut Vec<crate::types::ConstructSpan1>,
+    s_bp: usize,
+    e_bp: usize,
+    protein_len: usize,
+) {
+    if let Some(sp) = bp_half_open_to_codon_span1(s_bp, e_bp, protein_len) {
+        raw.push(sp);
+    }
+}
+
+fn collect_gc_window_hazard_codon_spans(
+    dna: &[u8],
+    protein_len: usize,
+    raw: &mut Vec<crate::types::ConstructSpan1>,
+) {
+    if dna.len() >= LOCAL_GC_WINDOW_BP {
+        let mut win_gc = dna[..LOCAL_GC_WINDOW_BP]
+            .iter()
+            .filter(|&&b| b == b'G' || b == b'C')
+            .count();
+        for start in 0..=(dna.len() - LOCAL_GC_WINDOW_BP) {
+            if start > 0 {
+                if matches!(dna[start + LOCAL_GC_WINDOW_BP - 1], b'G' | b'C') {
+                    win_gc += 1;
+                }
+                if matches!(dna[start - 1], b'G' | b'C') {
+                    win_gc -= 1;
+                }
+            }
+            if !(13..=32).contains(&win_gc) {
+                push_bp_hazard_span(
+                    raw,
+                    start,
+                    start.saturating_add(LOCAL_GC_WINDOW_BP),
+                    protein_len,
+                );
+            }
+        }
+    } else {
+        let (gc_pct, _, _) = compute_gc_window_stats(dna);
+        let rounded_gc = (gc_pct * 10.0).round() / 10.0;
+        if !(25.0..=65.0).contains(&rounded_gc) {
+            push_bp_hazard_span(raw, 0, dna.len(), protein_len);
+        }
+    }
+}
+
+fn merge_adjacent_codon_spans(
+    mut raw: Vec<crate::types::ConstructSpan1>,
+) -> Vec<crate::types::ConstructSpan1> {
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_unstable();
+    let mut merged: Vec<crate::types::ConstructSpan1> = Vec::with_capacity(raw.len());
+    for sp in raw {
+        if let Some(last) = merged.last_mut()
+            && sp.start_1based() <= last.end_1based().saturating_add(1)
+        {
+            let new_end = last.end_1based().max(sp.end_1based());
+            if let Some(combined) =
+                crate::types::ConstructSpan1::from_raw_1based(last.start_1based(), new_end)
+            {
+                *last = combined;
+            }
+        } else {
+            merged.push(sp);
+        }
+    }
+    merged
+}
+
+/// Collects merged, sorted, 1-based inclusive amino-acid codon spans covering every unresolved
+/// gene-synthesis QC hazard on `dna` (forbidden restriction sites, cryptic motifs, `>= 6 bp`
+/// homopolymer runs, `>= 10 bp` direct repeats, failing 50-bp GC windows `< 25%` or `> 65%`,
+/// overall GC bounds violation, and rare-codon stalls), strictly clamped to `1..=protein_len`
+/// (`INV-W9-DNA-FINALIZER-10`).
+#[must_use]
+pub fn collect_unresolved_qc_hazard_codon_spans(
+    dna: &[u8],
+    protein_len: usize,
+    host: DnaCodonHost,
+    transl_table: DnaTranslTable,
+    enzymes: &[RestrictionSiteSpec],
+) -> Vec<crate::types::ConstructSpan1> {
+    if protein_len == 0 || dna.is_empty() {
+        return Vec::new();
+    }
+    let norm = normalize_dna_upper_cow(dna);
+    let dna = norm.as_ref();
+    let mut raw: Vec<crate::types::ConstructSpan1> = Vec::new();
+
+    for (pos, e_idx) in find_restriction_hits(dna, enzymes) {
+        let len = enzymes.get(e_idx).map_or(1, |s| s.forward.len().max(1));
+        push_bp_hazard_span(&mut raw, pos, pos.saturating_add(len), protein_len);
+    }
+    for hit in find_cryptic_motifs(dna, host) {
+        push_bp_hazard_span(
+            &mut raw,
+            hit.start_bp,
+            hit.start_bp.saturating_add(hit.len_bp.max(1)),
+            protein_len,
+        );
+    }
+    for (pos, len) in find_homopolymer_runs(dna) {
+        push_bp_hazard_span(&mut raw, pos, pos.saturating_add(len), protein_len);
+    }
+    for hit in find_direct_repeats(dna) {
+        push_bp_hazard_span(
+            &mut raw,
+            hit.first_pos,
+            hit.first_pos.saturating_add(hit.len_bp),
+            protein_len,
+        );
+        push_bp_hazard_span(
+            &mut raw,
+            hit.second_pos,
+            hit.second_pos.saturating_add(hit.len_bp),
+            protein_len,
+        );
+    }
+    let n_codons = (dna.len() / 3).min(protein_len);
+    for i in 0..n_codons {
+        if let Some(c) = encode_codon(dna[i * 3], dna[i * 3 + 1], dna[i * 3 + 2]) {
+            let is_init_met = i == 0 && transl_table.is_start_codon(c);
+            if !is_init_met && host.is_rare_codon(c) {
+                push_bp_hazard_span(&mut raw, i * 3, i * 3 + 3, protein_len);
+            }
+        }
+    }
+    collect_gc_window_hazard_codon_spans(dna, protein_len, &mut raw);
+    merge_adjacent_codon_spans(raw)
+}
+
 /// Mutable optimizer workspace keeping codons and flat DNA bytes strictly synchronized.
 struct OptimizerState<'a> {
     residues: &'a [Residue],

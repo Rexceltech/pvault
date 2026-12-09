@@ -403,7 +403,7 @@ fn wave4_arath_6chain_complex_apo_znf_crop_cys_mask_and_kinb3_tolerance() {
     let rep = svc.audit_construct(&query).expect("6-chain audit");
 
     assert_eq!(
-        rep.conflict_count, 0,
+        rep.detected_conflicts, 0,
         "Wild-type 6-chain ARATH complex must emit 0 Conflicts, got: {:?}",
         rep.conflicts
     );
@@ -843,7 +843,7 @@ fn req6_arath_afdb_low_plddt_tails_populate_factual_unmodeled_3d_spans() {
     );
     assert!(rep.chains[1].surface_audit.is_some());
     // 1:1 count invariant on raw normalized conflicts, observations, and skipped
-    assert_eq!(rep.conflict_count, rep.conflicts.len());
+    assert_eq!(rep.detected_conflicts, rep.conflicts.len());
     assert_eq!(rep.observation_count, rep.observations.len());
     assert_eq!(rep.skipped_count, rep.skipped.len());
     for (chain, acc) in [

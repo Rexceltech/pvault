@@ -2121,6 +2121,15 @@ pub(super) fn finalize_empty_audit_report(
         observations,
         ..Default::default()
     };
+    crate::audit_ledger::finalize_epistemic_ledger(
+        &mut rep,
+        Vec::new(),
+        crate::audit_ledger::EpistemicLedgerContext {
+            scope: crate::audit_ledger::AuditScope::AbortedAmbiguousInput,
+            valid_1d_chain_count: 0,
+            any_experimental_cofactor_authority: false,
+        },
+    );
     recompute_normalized_report_counts_and_sort(&mut rep);
     rep
 }
@@ -2162,9 +2171,11 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
     sort_observations_slice(&mut report.observations);
     sort_and_dedup_skipped_slice(&mut report.skipped);
 
-    report.conflict_count = report.conflicts.len();
+    report.detected_conflicts = report.conflicts.len();
     report.observation_count = report.observations.len();
     report.skipped_count = report.skipped.len();
+    report.partial_checks = report.audit_checks.partial_checks();
+    report.not_evaluated_checks = report.audit_checks.not_evaluated_checks();
 
     // Compute per-chain orthogonal evidence coverage from resolved (homomer-representative)
     // live unstripped fields BEFORE `project_chain_for_detail` strips `domains`/`surface_audit`

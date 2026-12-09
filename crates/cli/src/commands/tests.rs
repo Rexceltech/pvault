@@ -91,7 +91,7 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         construct_seq: None,
         fasta: None,
         intent: crate::CliCompartmentIntent::Cytosolic,
-        host: crate::CliExpressionHost::Auto,
+        host: None,
         pairing: crate::CliPairingStrategy::Greedy,
         batch_fasta: None,
         mutations: None,
@@ -372,27 +372,31 @@ fn cmd_audit_host_flag_sets_dto_host_and_formats_non_default_header() {
     let mut args = default_audit_args(vault_path.clone());
     args.construct_seq = Some(seq.clone());
     args.intent = crate::CliCompartmentIntent::Secreted;
-    args.host = crate::CliExpressionHost::EColi;
+    args.host = Some(crate::CliExpressionHost::EColi);
     let (_cid, report, val) =
         build_cli_audit_report_and_json(&args, None, None).expect("ecoli secreted audit");
     assert_eq!(val["host"].as_str(), Some("e_coli"));
-    assert_eq!(report.host, pvault_core::biophysics::ExpressionHost::EColi);
+    assert_eq!(
+        report.host,
+        Some(pvault_core::biophysics::ExpressionHost::EColi)
+    );
     let rendered = format_audit_construct_text(&args, None, &report);
     assert!(
         rendered.contains("| Host: E. coli (secreted)"),
         "CLI header must display non-default host: {rendered}"
     );
 
-    // Default Auto host keeps header clean without redundant Host tag
-    let mut auto_args = default_audit_args(vault_path);
-    auto_args.construct_seq = Some(seq);
-    let (_cid2, auto_rep, auto_val) =
-        build_cli_audit_report_and_json(&auto_args, None, None).expect("auto audit");
-    assert_eq!(auto_val["host"].as_str(), Some("auto"));
-    let auto_rendered = format_audit_construct_text(&auto_args, None, &auto_rep);
+    // Omitted host omits JSON host key and keeps header clean without redundant Host tag
+    let mut omitted_args = default_audit_args(vault_path);
+    omitted_args.construct_seq = Some(seq);
+    let (_cid2, omitted_rep, omitted_val) =
+        build_cli_audit_report_and_json(&omitted_args, None, None).expect("omitted host audit");
+    assert!(omitted_val.get("host").is_none());
+    assert_eq!(omitted_rep.host, None);
+    let omitted_rendered = format_audit_construct_text(&omitted_args, None, &omitted_rep);
     assert!(
-        !auto_rendered.contains("| Host:"),
-        "Default auto host should not clutter CLI header: {auto_rendered}"
+        !omitted_rendered.contains("| Host:"),
+        "Omitted host should not clutter CLI header: {omitted_rendered}"
     );
 }
 
@@ -407,7 +411,7 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
         args.construct_seq = Some(empty_input.to_owned());
         let (_cid, rep, val) =
             build_cli_audit_report_and_json(&args, None, None).expect("SYN-5 structured report");
-        assert_eq!(rep.conflict_count, 1);
+        assert_eq!(rep.detected_conflicts, 1);
         assert!(val.get("status").is_none());
         assert_eq!(val["conflicts"][0]["code"].as_str(), Some("EMPTY_SEQUENCE"));
         let vlabel = val["vault"].as_str().expect("sanitized vault string");

@@ -58,7 +58,7 @@ pub(crate) fn build_construct_dna_report(
         return None;
     }
 
-    let host = DnaCodonHost::from_effective_host(query.policy().effective_host);
+    let explicit_codon_host = query.host.map(DnaCodonHost::from_host);
 
     let mut out_chains = Vec::with_capacity(report_chains.len());
     for (idx, chain_dto) in report_chains.iter().enumerate() {
@@ -80,36 +80,46 @@ pub(crate) fn build_construct_dna_report(
                     "Sequence-identical homomer copy of Chain #{rep_id}; reuse Chain #{rep_id} DNA."
                 )),
             )
-        } else if let Some(prep) = prepared.get(idx) {
-            if let Some((_, valid)) = prep.as_valid() {
-                let orig_cds = translation
-                    .as_ref()
-                    .and_then(|t| t.original_cds_dna.as_deref());
-                match optimize_coding_dna(&DnaOptimizeInput {
-                    protein_residues: &valid.expressed_chain.residues,
-                    original_cds_dna: orig_cds,
-                    wt_protein_residues: None,
-                    config: DnaOptimizeConfig {
-                        host,
-                        avoid_enzymes: avoid_enzymes.to_vec(),
-                        include_stop_codon: true,
-                        ..DnaOptimizeConfig::default()
-                    },
-                }) {
-                    Ok(opt) => (Some(opt), None),
-                    Err(msg) => (None, Some(msg)),
+        } else if let Some(host) = explicit_codon_host {
+            if let Some(prep) = prepared.get(idx) {
+                if let Some((_, valid)) = prep.as_valid() {
+                    let orig_cds = translation
+                        .as_ref()
+                        .and_then(|t| t.original_cds_dna.as_deref());
+                    match optimize_coding_dna(&DnaOptimizeInput {
+                        protein_residues: &valid.expressed_chain.residues,
+                        original_cds_dna: orig_cds,
+                        wt_protein_residues: None,
+                        config: DnaOptimizeConfig {
+                            host,
+                            avoid_enzymes: avoid_enzymes.to_vec(),
+                            include_stop_codon: true,
+                            ..DnaOptimizeConfig::default()
+                        },
+                    }) {
+                        Ok(opt) => (Some(opt), None),
+                        Err(msg) => (None, Some(msg)),
+                    }
+                } else {
+                    (
+                        None,
+                        Some(
+                            "Chain failed pre-flight sequence validation; DNA synthesis skipped."
+                                .to_owned(),
+                        ),
+                    )
                 }
             } else {
-                (
-                    None,
-                    Some(
-                        "Chain failed pre-flight sequence validation; DNA synthesis skipped."
-                            .to_owned(),
-                    ),
-                )
+                (None, None)
             }
         } else {
-            (None, None)
+            (
+                None,
+                Some(
+                    "specify an explicit expression host ('e_coli', 'mammalian', 'insect', or 'yeast') for codon optimization."
+                        .to_owned(),
+                ),
+            )
         };
 
         out_chains.push(ChainDnaReportDto {

@@ -79,6 +79,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         slice.severed_pfam_domain_label,
         out,
     );
+    append_excised_metal_or_catalytic_site_conflict(chain, slice.excised_active_sites, out);
     match slice.surface_cys_eval {
         SurfaceCysEval::Audited {
             structural_disulfide_pairs,
@@ -173,8 +174,10 @@ fn append_disulfide_in_cytosolic_diagnostic(
         .collect();
     let cyto_env = if effective_host.is_ecoli() {
         "standard E. coli cytoplasm (trxB+/gor+)"
-    } else {
+    } else if effective_host.is_eukaryotic() {
         "reducing eukaryotic cytoplasm (GSH/GSSG redox buffer)"
+    } else {
+        "reducing cytoplasm"
     };
     let message = if structural_ss > 0 {
         let pairs_preview = format_capped_preview_with_policy(
@@ -610,6 +613,49 @@ fn append_excised_disulfide_partner_conflict(
     ));
 }
 
+fn append_excised_metal_or_catalytic_site_conflict(
+    chain: &ChainViabilityDto,
+    entries: &[crate::chain_eval::excised_active_site::ExcisedActiveSiteEntry],
+    out: &mut DiagnosticSink,
+) {
+    use crate::chain_eval::excised_active_site::ExcisedActiveSiteKind;
+    if entries.is_empty() {
+        return;
+    }
+    let mut spans: Vec<ConstructSpan1> = Vec::new();
+    for entry in entries {
+        spans.extend_from_slice(&entry.spans);
+    }
+    let preview = format_capped_preview(entries, 4, |buf, entry| match entry.kind {
+        ExcisedActiveSiteKind::HoloMetalSite => {
+            let _ = write!(
+                buf,
+                "{} metal site in {} ({}/{} template donors retained)",
+                entry.site_label,
+                entry.template_accession,
+                entry.retained_donors,
+                entry.total_donors
+            );
+        }
+        ExcisedActiveSiteKind::CatalyticMotif => {
+            let _ = write!(
+                buf,
+                "catalytic motif {} in {} (0/{} residues retained)",
+                entry.site_label, entry.template_accession, entry.total_donors
+            );
+        }
+    });
+    out.emit_conflict(AuditConflictDto::for_chain(
+        chain.chain_id,
+        spans,
+        AuditConflictCode::ExcisedMetalOrCatalyticSite,
+        format!(
+            "{} 3D-verified metal-coordinating or catalytic active site(s) disrupted/excised relative to the matched experimental template ({preview}); active-site loss abolishes native metal binding or catalysis.",
+            entries.len(),
+        ),
+    ));
+}
+
 fn append_chain_3d_surface_diagnostics(
     slice: &AuditedSlice<'_>,
     view: &AuditedSurfaceCysView<'_>,
@@ -802,13 +848,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         }
         CladeEvalOutcome::UnalignedMismatch | CladeEvalOutcome::ShallowClade { .. } => {}
     }
-    if matches!(
-        slice.fitness_outcome,
-        FitnessEvalOutcome::ExplicitParentMismatch(_)
-    ) || !matches!(slice.clade_outcome, CladeEvalOutcome::EmptyWhereFilter)
-    {
-        append_chain_fitness_track(slice, out);
-    }
+    append_chain_fitness_track(slice, out);
     match slice.mpnn_3d_skip {
         super::Mpnn3dAuditSkipState::DisabledByFlagOn3dEval => {
             out.emit_skipped_chain(
@@ -822,7 +862,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                 chain.chain_id,
                 AuditSkippedCode::Mpnn3dLengthLimitSkipped,
                 format!(
-                    "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) skipped because the resolved 3D template backbone ({} modeled residues) exceeds the {}-residue ProteinMPNN ceiling (MAX_MPNN_RESIDUES); fitness and DMS evaluation fell back to 1D/MSA-only scoring.",
+                    "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) skipped because the construct/template length ({} residues) exceeds the {}-residue ProteinMPNN ceiling (MAX_MPNN_RESIDUES); fitness and DMS evaluation fell back to 1D/MSA-only scoring.",
                     slice.primary_3d_atom_len,
                     pvault_3d::mpnn::MAX_MPNN_RESIDUES,
                 ),
@@ -834,37 +874,72 @@ pub(super) fn append_chain_evolutionary_diagnostics(
 
 fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
     let chain = slice.chain;
-    if matches!(slice.fitness_outcome, FitnessEvalOutcome::NotApplicable)
-        && let CladeEvalOutcome::ShallowClade {
+    if matches!(slice.fitness_outcome, FitnessEvalOutcome::NotApplicable) {
+        if let CladeEvalOutcome::ShallowClade {
             neff,
             aligned_pct_id,
             reason,
             ..
         } = slice.clade_outcome
-    {
-        append_shallow_clade_fitness_skipped(
-            chain,
-            CladeEvalOutcome::sanitize_aligned_neff(*neff),
-            *aligned_pct_id,
-            *reason,
-            out,
-        );
-    } else {
-        append_fitness_outcome_diagnostic(
-            chain,
-            slice.fitness_outcome,
-            slice.clade_outcome.has_confirmed_active_site_defect(),
-            slice.vault_depth,
-            slice.suite,
-            out,
-        );
-        append_stability_function_tradeoff_diagnostic(
-            chain,
-            slice.fitness_outcome,
-            slice.clade_outcome,
-            out,
-        );
+        {
+            append_shallow_clade_fitness_skipped(
+                chain,
+                CladeEvalOutcome::sanitize_aligned_neff(*neff),
+                *aligned_pct_id,
+                *reason,
+                out,
+            );
+            return;
+        }
+        if slice.chain_kind == EvaluatedChainKind::FullProtein
+            && matches!(
+                slice.clade_outcome,
+                CladeEvalOutcome::NoCluster
+                    | CladeEvalOutcome::UnalignedMismatch
+                    | CladeEvalOutcome::UnrelatedExplicitPin(_)
+                    | CladeEvalOutcome::EmptyWhereFilter
+            )
+            && slice.mpnn_3d_skip == super::Mpnn3dAuditSkipState::ActiveOrNotApplicable
+        {
+            let reason = match slice.clade_outcome {
+                CladeEvalOutcome::NoCluster => {
+                    "Evolutionary mutational ΔE fitness scoring skipped: no homologous cluster matched in the active vault (orphan/unmatched sequence)."
+                }
+                CladeEvalOutcome::UnalignedMismatch => {
+                    "Evolutionary mutational ΔE fitness scoring skipped: construct sequence did not align onto the matched cluster centroid."
+                }
+                CladeEvalOutcome::UnrelatedExplicitPin(_) => {
+                    "Evolutionary mutational ΔE fitness scoring skipped: explicit cluster pin is unrelated to the construct sequence."
+                }
+                CladeEvalOutcome::EmptyWhereFilter => {
+                    "Evolutionary mutational ΔE fitness scoring skipped: WHERE filter matched 0 candidate sequences."
+                }
+                CladeEvalOutcome::Audited { .. } | CladeEvalOutcome::ShallowClade { .. } => "",
+            };
+            if !reason.is_empty() {
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::EpistasisFitnessSkipped,
+                    reason,
+                );
+            }
+            return;
+        }
     }
+    append_fitness_outcome_diagnostic(
+        chain,
+        slice.fitness_outcome,
+        slice.clade_outcome.has_confirmed_active_site_defect(),
+        slice.vault_depth,
+        slice.suite,
+        out,
+    );
+    append_stability_function_tradeoff_diagnostic(
+        chain,
+        slice.fitness_outcome,
+        slice.clade_outcome,
+        out,
+    );
 }
 
 /// Emits `STABILITY_FUNCTION_TRADEOFF` observation whenever apo-backbone `ProteinMPNN` strongly

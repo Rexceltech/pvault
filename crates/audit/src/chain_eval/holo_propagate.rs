@@ -48,7 +48,7 @@ const PRIMARY_PROSTHETIC_CONSENSUS_MIN_PDBS: u16 = 4;
 /// gate to `ReversibleCatalyticSubstrate` primary-template organic cofactors.
 const PRIMARY_SUBSTRATE_CONSENSUS_MIN_PDBS: u16 = 5;
 
-const COMPACT_METAL_SHELL_CB_MAX_SQ: f32 = 10.50 * 10.50;
+pub(super) const COMPACT_METAL_SHELL_CB_MAX_SQ: f32 = 10.50 * 10.50;
 const ALKALINE_BURIAL_CA_RADIUS_SQ: f32 = 10.0 * 10.0;
 /// Conservative AABB prune threshold absorbing up to 2 ULPs (~1.53e-5 at 100.0) of rounding
 /// difference between non-FMA `CaBlockAabb::min_dist_sq_to_point` and FMA `pvault_3d::math::dist_sq`
@@ -508,7 +508,7 @@ impl SecretoryRedoxContext {
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum MetalValenceDecision {
+pub(super) enum MetalValenceDecision {
     VerifiedHeavyAtom = 1,
     VerifiedFeS3Cys = 2,
     CoAssistedHeavyAtom = 3,
@@ -543,8 +543,14 @@ fn is_colocalized_molybdopterin_mo_center(code: CofactorCode) -> bool {
 }
 
 #[inline]
-fn is_organic_non_heme_cofactor(code: CofactorCode) -> bool {
-    code.classify_cofactor().is_some()
+fn is_audit_cofactor_class(class: CofactorClass) -> bool {
+    class != CofactorClass::SmallMoleculeLigandOrInhibitor
+}
+
+#[inline]
+pub(super) fn is_organic_non_heme_cofactor(code: CofactorCode) -> bool {
+    code.classify_cofactor()
+        .is_some_and(is_audit_cofactor_class)
         && !is_excluded_glycan_or_buffer_sugar(code)
         && !is_colocalized_molybdopterin_mo_center(code)
         && pvault_3d::MetalClass::from_code(code).is_none()
@@ -564,7 +570,7 @@ fn sorted_u16_slices_intersect(a: &[u16], b: &[u16]) -> bool {
     false
 }
 
-fn classify_metal_valence(
+pub(super) fn classify_metal_valence(
     code: CofactorCode,
     chem: RawLigandChemistryDesc,
     co_assisted: bool,
@@ -943,7 +949,7 @@ impl SiteEvalEnv<'_> {
     }
 }
 
-fn has_compact_3donor_shell(
+pub(super) fn has_compact_3donor_shell(
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     donors: &[usize],
 ) -> bool {
@@ -971,7 +977,7 @@ fn has_compact_3donor_shell(
     clippy::cast_possible_truncation,
     reason = "neighbor totals <= 65535^2 fit losslessly in f64; mean in [0.0, 65535.0] fits in f32"
 )]
-fn compute_alkaline_mean_ca_neighbors_10a(
+pub(super) fn compute_alkaline_mean_ca_neighbors_10a(
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     donors: &[usize],
     ca_blocks: Option<&[pvault_3d::state3di::CaBlockAabb]>,
@@ -1242,7 +1248,7 @@ impl SiteResidueStats {
     }
 }
 
-fn sites_spatially_colocalized(
+pub(super) fn sites_spatially_colocalized(
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     a: &[u16],
     b: &[u16],
@@ -1299,7 +1305,7 @@ const fn grade_rank(g: ApoDonorShellGeometryGrade) -> u8 {
 }
 
 #[inline]
-const fn passes_chain_local_contact_dist(chem: RawLigandChemistryDesc) -> bool {
+pub(super) const fn passes_chain_local_contact_dist(chem: RawLigandChemistryDesc) -> bool {
     chem.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN
         || chem.min_dist_tenth_a <= MAX_CHAIN_LOCAL_CONTACT_TENTH_A
 }
@@ -1348,10 +1354,7 @@ fn evaluate_organic_sites(
             || env.redox_ctx != SecretoryRedoxContext::OxidizingSecretory
             || !st.has_unpaired_template_cys;
         if st.passes_organic() && gtp_ok && gsh_ok {
-            if site.code.classify_cofactor() != Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
-            {
-                validated_coassist_organic_indices.push(idx);
-            }
+            validated_coassist_organic_indices.push(idx);
             accepted.push(AcceptedSite {
                 site_idx: idx,
                 code: site.code,
@@ -1768,8 +1771,7 @@ fn validate_direct_template_cofactors_scoped(
         .filter(|c| {
             if let Some(tc) = spec.target_code
                 && *c != tc
-                && !(is_organic_non_heme_cofactor(*c)
-                    && c.classify_cofactor() != Some(CofactorClass::SmallMoleculeLigandOrInhibitor))
+                && !is_organic_non_heme_cofactor(*c)
             {
                 return false;
             }
@@ -1781,7 +1783,8 @@ fn validate_direct_template_cofactors_scoped(
             {
                 return false;
             }
-            c.classify_cofactor().is_some() && !is_excluded_glycan_or_buffer_sugar(*c)
+            c.classify_cofactor().is_some_and(is_audit_cofactor_class)
+                && !is_excluded_glycan_or_buffer_sugar(*c)
         })
         .collect();
     if bio_cofactors.is_empty()
@@ -2267,7 +2270,7 @@ struct SiblingConsensusCandidate {
 /// Single-pass zero-copy `soa_3d()` multi-PDB cofactor census shared by Stage 1 (organic vetting),
 /// Stage 2 (metal/heme vetting), and Stage 3 (pooled chemical-family prosthetic/folding sibling
 /// recovery) with zero duplicate `.p3d` scans (`INV-W3-2`, Requirement 4).
-struct SameAccessionCofactorCensus {
+pub(super) struct SameAccessionCofactorCensus {
     pdb_entries: BTreeMap<[u8; 4], SiblingPdbEntryAcc>,
     family_aggs: Vec<FamilyCofactorAgg>,
 }
@@ -2301,12 +2304,12 @@ impl SameAccessionCofactorCensus {
         self.family_occupancy_for_parts(fam, holo_entries, fam_span)
     }
 
-    fn passes_primary_consensus(&self, code: CofactorCode) -> bool {
+    pub(crate) fn passes_primary_consensus(&self, code: CofactorCode) -> bool {
         let Some(class) = code.classify_cofactor() else {
             return true;
         };
         match class {
-            CofactorClass::SmallMoleculeLigandOrInhibitor => true,
+            CofactorClass::SmallMoleculeLigandOrInhibitor => false,
             CofactorClass::ProstheticMetalOrRedox | CofactorClass::FoldingEssentialLigand => {
                 let occ = self.family_occupancy(code);
                 occ.total_entries < PRIMARY_PROSTHETIC_CONSENSUS_MIN_PDBS
@@ -2411,9 +2414,7 @@ fn scan_sibling_chain_ligands(
         return;
     }
     let has_non_inhibitor_organic = soa.chain_ligand_entries_iter(c_idx).any(|e| {
-        is_organic_non_heme_cofactor(e.code)
-            && e.code.classify_cofactor() != Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
-            && passes_chain_local_contact_dist(e.chemistry)
+        is_organic_non_heme_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
     });
     let mut cached_gap_runs: Option<&[pvault_core::types::PolymerGapRun]> = None;
     for lig in soa.chain_ligand_entries_iter(c_idx) {
@@ -2422,12 +2423,13 @@ fn scan_sibling_chain_ligands(
         {
             continue;
         }
-        let Some(class) = lig.code.classify_cofactor() else {
+        let Some(class) = lig
+            .code
+            .classify_cofactor()
+            .filter(|&c| is_audit_cofactor_class(c))
+        else {
             continue;
         };
-        if class == CofactorClass::SmallMoleculeLigandOrInhibitor {
-            continue;
-        }
         if pvault_3d::MetalClass::from_code(lig.code).is_some()
             && classify_metal_valence(lig.code, lig.chemistry, has_non_inhibitor_organic)
                 == MetalValenceDecision::RejectedCrystalSalt
@@ -2476,8 +2478,30 @@ fn scan_sibling_chain_ligands(
 /// coordinate/sequence unpacking, tallying all 3 non-inhibitor classes by
 /// [`CofactorOccupancyFamily`] for primary-template vetting AND pooled-family Stage-3 sibling
 /// recovery restricted to `ProstheticMetalOrRedox | FoldingEssentialLigand`.
-fn collect_same_accession_cofactor_census(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+/// Builds a zero-copy same-accession primary cofactor census for `primary_3d` (when available)
+/// so template-side metal site vetting shares the exact `SameAccessionCofactorCensus` consensus
+/// gate (`INV-CMM-1`, `INV-W9-EXCISED-SITE`).
+pub(super) fn build_template_primary_census<S: VaultStorage>(
+    p3d_reader: &StructureVaultReader<S>,
+    primary_3d: &PrecomputedCluster3d,
+    primary_proj: &AtomConstructProjection,
+) -> Option<SameAccessionCofactorCensus> {
+    let target = resolve_sibling_target_accession_and_span(primary_3d, primary_proj)?;
+    let scope = SiblingCensusScope {
+        target_acc_bytes: target.acc_bytes.as_ref(),
+        primary_canon_span: target.canonical_span,
+        primary_atoms_len: primary_3d.atoms0.len(),
+    };
+    collect_same_accession_cofactor_census_generic(
+        p3d_reader,
+        &target.accession,
+        &scope,
+        SiblingConsensusPolicy::ExperimentalPrimary,
+    )
+}
+
+fn collect_same_accession_cofactor_census_generic<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
     target_acc_str: &str,
     scope: &SiblingCensusScope<'_>,
     policy: SiblingConsensusPolicy,
@@ -2560,6 +2584,15 @@ fn collect_same_accession_cofactor_census(
         pdb_entries,
         family_aggs,
     })
+}
+
+fn collect_same_accession_cofactor_census(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    target_acc_str: &str,
+    scope: &SiblingCensusScope<'_>,
+    policy: SiblingConsensusPolicy,
+) -> Option<SameAccessionCofactorCensus> {
+    collect_same_accession_cofactor_census_generic(p3d, target_acc_str, scope, policy)
 }
 
 fn merge_verified_sibling_cofactor_into_primary(
@@ -3152,7 +3185,10 @@ pub(crate) fn annotation_from_verified_3d_code(
 pub(super) fn annotation_from_verified_3d_entry(
     entry: VerifiedHoloCofactor,
 ) -> Option<crate::dto::CofactorAnnotationDto> {
-    let cofactor_class = entry.code.classify_cofactor()?;
+    let cofactor_class = entry
+        .code
+        .classify_cofactor()
+        .filter(|&c| is_audit_cofactor_class(c))?;
     let provenance = crate::dto::CofactorProvenance::PdbHolo;
     Some(crate::dto::CofactorAnnotationDto {
         label: entry.code.as_str().to_owned(),

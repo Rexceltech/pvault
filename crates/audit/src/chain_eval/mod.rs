@@ -4,6 +4,7 @@
 pub(crate) mod biology;
 mod diagnostics_view;
 mod domain_cover;
+pub(crate) mod excised_active_site;
 pub(crate) mod frames;
 pub(crate) mod holo_propagate;
 #[cfg(test)]
@@ -197,6 +198,7 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
     pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
     pub(super) has_shared_3d_co_complex: bool,
+    pub(super) monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
 
 impl PrecomputedChainSpine {
@@ -216,6 +218,8 @@ impl PrecomputedChainSpine {
             verified_3d_cofactors: Vec::new(),
             verified_3d_cofactor_spans: Vec::new(),
             has_shared_3d_co_complex: false,
+            monomer_pref:
+                pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
         }
     }
 
@@ -2108,6 +2112,218 @@ fn finalize_explicit_parent_mismatch_outcome(
     };
 }
 
+/// Collects all metal-coordinating positions (vetted 3D holo contacts, direct Fe-S ligation Cys,
+/// `PF00131` metallothionein domains, and predicted-apo Fe-S / soft-thiolate metal-cage Cys) for
+/// Pass 2 of [`crate::cys_partition::Cysteine3dPartition`] (`INV-W9-CYS-DISJOINT-5`).
+fn collect_chain_metal_coordinated_positions(
+    expressed_residues: &[Residue],
+    cargo_offset0: usize,
+    structural_model: &ChainStructuralModel,
+    domains: &[ConstructDomainSpanDto],
+    cofactors: &[CofactorAnnotationDto],
+    surf: &crate::dto::ChainSurfaceAuditDto,
+) -> Vec<ConstructPos1> {
+    let seq_len = expressed_residues.len();
+    let mut positions = surf.metal_coordinated_residues.clone();
+    for dom in &structural_model.domains {
+        for &q0 in &dom.direct_fes_cys_construct_indices {
+            if let Some(p1) = ConstructPos1::try_from_usize(q0.saturating_add(1)) {
+                positions.push(p1);
+            }
+        }
+    }
+    // `PF00131` Metallothionein (`Zn7Cys20`): all cysteines inside the metallothionein domain
+    // coordinate Zn/Cd clusters and must never be mis-paired as intrachain disulfides (`MT2 P02795`).
+    for dom in domains {
+        let lbl = dom.label.to_ascii_lowercase();
+        if lbl.contains("pf00131") || lbl.contains("metallothionein") {
+            let s0 = usize::from(dom.span.start_1based().saturating_sub(1)).min(seq_len);
+            let e0 = usize::from(dom.span.end_1based()).min(seq_len);
+            for (q0, &res) in expressed_residues.iter().enumerate().take(e0).skip(s0) {
+                if res == Residue::C
+                    && let Some(p1) = ConstructPos1::try_from_usize(q0.saturating_add(1))
+                {
+                    positions.push(p1);
+                }
+            }
+        }
+    }
+    let has_fes = cofactors
+        .iter()
+        .any(CofactorAnnotationDto::is_actionable_o2_labile_fes);
+    let has_soft_cage = holo_propagate::has_soft_thiolate_metal_cage(cofactors, surf);
+    if has_fes || has_soft_cage {
+        let pocket = structural_model.cofactor_pocket_mask.as_bool_slice();
+        for (q0, &in_pocket) in pocket.iter().enumerate() {
+            if in_pocket
+                && expressed_residues.get(q0) == Some(&Residue::C)
+                && let Some(p1) = ConstructPos1::try_from_usize(q0.saturating_add(1))
+            {
+                positions.push(p1);
+            }
+        }
+        // On apo predicted domains (lacking crystallographic HETATM metal coordinates), cysteines
+        // falsely paired as disulfides on an actionable Fe-S or soft-thiolate metal-cage protein
+        // represent metal-coordinating thiolates rather than oxidizing disulfides.
+        let any_predicted_apo = structural_model
+            .domains
+            .iter()
+            .any(|d| !d.modality.is_experimental());
+        if any_predicted_apo {
+            for pair in &surf.disulfide_pairs {
+                let qi = usize::from(pair.res_i_1based.get().saturating_sub(1));
+                let qj = usize::from(pair.res_j_1based.get().saturating_sub(1));
+                let on_apo = |q0: usize| {
+                    structural_model
+                        .resolve_domain_at_construct0(q0)
+                        .is_some_and(|(d, _)| !d.modality.is_experimental())
+                };
+                if on_apo(qi) && on_apo(qj) {
+                    positions.push(pair.res_i_1based);
+                    positions.push(pair.res_j_1based);
+                }
+            }
+        }
+    }
+    let _ = cargo_offset0;
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
+/// Runs the single-authority disjoint 7-role [`crate::cys_partition::Cysteine3dPartition`] over
+/// finalized `mature_span` and refreshes `cleavage_profile`/`buffer_audit`/`disulfide_state` if
+/// disulfide or metal-masked cysteine counts changed (`INV-W9-CYS-DISJOINT-5`).
+fn reconcile_chain_cys_partition_and_buffer(
+    input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
+    stage3: &mut ChainStructureStage3,
+    domains: &[ConstructDomainSpanDto],
+    cofactors: &[CofactorAnnotationDto],
+    buf_state: &mut ChainNeffAndBufferState,
+) {
+    let expressed_residues = &input.expressed_chain.residues;
+    let seq_len = expressed_residues.len();
+    if seq_len == 0 {
+        return;
+    }
+    let Some(surf_ref) = stage3.structural_model.surface_audit.as_ref() else {
+        return;
+    };
+    let mature_span = buf_state
+        .cleavage_profile
+        .mature_span
+        .or_else(|| ConstructSpan1::from_raw_1based(1, u16::try_from(seq_len).unwrap_or(u16::MAX)));
+    let Some(mature_span) = mature_span else {
+        return;
+    };
+    let (modeled_mask, abstained_low_res_mask) =
+        ChainStructuralModel::compute_modeled_and_abstained_masks(
+            &stage3.structural_model.domains,
+            seq_len,
+            Some(mature_span),
+        );
+    let cargo_offset0 = stage1.frame.cargo_offset0();
+    let metal_positions = collect_chain_metal_coordinated_positions(
+        expressed_residues,
+        cargo_offset0,
+        &stage3.structural_model,
+        domains,
+        cofactors,
+        surf_ref,
+    );
+    let Some(ref mut surf) = stage3.structural_model.surface_audit else {
+        return;
+    };
+    let raw_inter = input.spine.interchain_disulfide_mask.as_bool_slice();
+    let mut inter_mask = vec![false; seq_len];
+    for (idx, &flag) in raw_inter.iter().enumerate() {
+        let dst = idx.saturating_add(cargo_offset0);
+        if flag && dst < seq_len {
+            inter_mask[dst] = true;
+        }
+    }
+    let has_flavin = holo_propagate::has_flavin_prosthetic_cofactor(cofactors);
+    let has_nad = holo_propagate::has_nad_cofactor(cofactors);
+    let prev_ss = surf.disulfide_pairs_total_count;
+    let prev_inter = surf.interchain_disulfide_cysteines_count;
+    let prev_masked = stage3.structural_model.raw_non_titratable_cys_masked;
+
+    let partition = crate::cys_partition::Cysteine3dPartition::partition(
+        &crate::cys_partition::Cysteine3dPartitionInput {
+            expressed_residues,
+            mature_span,
+            modeled_mask: &modeled_mask,
+            abstained_low_res_mask: &abstained_low_res_mask,
+            metal_coordinated_positions: &metal_positions,
+            interchain_disulfide_mask: &inter_mask,
+            raw_disulfide_pairs: &surf.disulfide_pairs,
+            raw_exposed_free_cys: &surf.exposed_free_cysteines,
+        },
+        |ri, rj| {
+            let redox_ctx = outcomes::resolve_pair_disulfide_redox_context(
+                has_flavin,
+                has_nad,
+                expressed_residues,
+                ri.get(),
+                rj.get(),
+            );
+            matches!(
+                outcomes::classify_disulfide_pair_with_context(ri.get(), rj.get(), redox_ctx),
+                outcomes::DisulfideClass::CatalyticVicinalCxxC
+                    | outcomes::DisulfideClass::CatalyticFlavoproteinCxxxxC
+            )
+        },
+    );
+    partition.apply_to_surface_audit(surf);
+    let new_masked = if input.query.intent == ConstructCompartmentIntent::Cytosolic {
+        partition.metal_coordinated_cysteines_count
+    } else {
+        partition
+            .disulfide_pairs_total_count
+            .saturating_mul(2)
+            .saturating_add(partition.interchain_disulfide_cysteines_count)
+            .saturating_add(partition.metal_coordinated_cysteines_count)
+    };
+    let changed = surf.disulfide_pairs_total_count != prev_ss
+        || surf.interchain_disulfide_cysteines_count != prev_inter
+        || new_masked != prev_masked;
+    stage3.structural_model.disulfide_bonded_cys_1based = partition.disulfide_bonded_cys_1based;
+    stage3.structural_model.raw_non_titratable_cys_masked = new_masked;
+
+    if changed {
+        refresh_reconciled_chain_buffer_state(input, stage1, stage3, buf_state);
+    }
+}
+
+fn refresh_reconciled_chain_buffer_state(
+    input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
+    stage3: &ChainStructureStage3,
+    buf_state: &mut ChainNeffAndBufferState,
+) {
+    let expressed_residues = &input.expressed_chain.residues;
+    let expressed_slice = input.expressed_chain.as_polypeptide_slice();
+    let expressed_cys_count = u16::try_from(
+        expressed_residues
+            .iter()
+            .filter(|&&r| r == Residue::C)
+            .count(),
+    )
+    .unwrap_or(u16::MAX);
+    let (mut cp, buf, ds) = evaluate_chain_mature_buffer_and_cleavage(
+        (expressed_slice, expressed_cys_count),
+        input.query.intent,
+        stage1.expressed_cleavage_opts,
+        input.builtin_fusion,
+        &stage3.structural_model,
+    );
+    sync_rebased_sp_tag_into_cleavage(stage1.resolved_sp, &stage3.topology_spans, &mut cp);
+    buf_state.cleavage_profile = cp;
+    buf_state.buffer_audit = buf;
+    buf_state.disulfide_state = ds;
+}
+
 fn assemble_stage4_chain_output(
     input: &SingleChainAuditInput<'_>,
     stage1: &ChainBiologyStage1<'_>,
@@ -2132,6 +2348,15 @@ fn assemble_stage4_chain_output(
             bundle.taxonomic_kingdom,
         ),
     );
+    let domains = bundle.domains_and_linkers.domains;
+    reconcile_chain_cys_partition_and_buffer(
+        input,
+        stage1,
+        &mut stage3,
+        &domains,
+        &bundle.motifs.cofactors,
+        &mut bundle.buf_state,
+    );
     let primary_3d = stage3.structural_model.primary_template();
     let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
         bundle.hoisted.as_ref(),
@@ -2144,7 +2369,6 @@ fn assemble_stage4_chain_output(
         &stage3.structural_model,
         cleared_cofactor_pocket_mask,
     );
-    let domains = bundle.domains_and_linkers.domains;
     let topology_spans = std::mem::take(&mut stage3.topology_spans);
     let interchain_disulfide_coverage = InterchainDisulfideCoverage::resolve(
         input.stoichiometry,
@@ -2736,11 +2960,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // Stage 3.1: Admit `0..=N` 3D domains + resolve per-domain holo (`N >= 2`) + backfill
         // `.pdom` + classify topology/Ig + materialize primary `resolved_3d_mask` STRICTLY BEFORE
         // cropping and rescue (`RW-6`, deleting `refresh_evo_crop_3d_ctx_from_pdom`).
-        let monomer_pref = if input.stoichiometry.is_multimer() {
-            pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral
-        } else {
-            pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
-        };
+        let monomer_pref = spine.monomer_pref;
         let admitted =
             self.admit_chain_3d_domains(chain_slice, query, spine, stage1, stage2, monomer_pref);
         let resolved_3d_mask =

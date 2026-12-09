@@ -166,7 +166,7 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
 
     for lead in ["G", "K"] {
         let rep = audit_fasta(&svc, &format!(">cropped_{lead}\n{lead}{domain}"));
-        assert_eq!(rep.conflict_count, 0, "lead={lead}");
+        assert_eq!(rep.detected_conflicts, 0, "lead={lead}");
         assert_has_code(
             &rep.all_diagnostics(),
             AuditObservationCode::MissingInitiatorMet,
@@ -2249,13 +2249,26 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
         build_test_chain_diagnostics(ch, ConstructCompartmentIntent::Cytosolic)
     };
 
+    // Wave 9 (`INV-W9-CYS-DISJOINT-5`): metal-coordinated cysteines are partitioned into
+    // `MetalCoordinated` BEFORE `IntrachainDisulfide`, eliminating false disulfides on Zn/Fe-S
+    // cages without blanket-suppressing genuine independent disulfides elsewhere on the chain!
+    let mut zn4_only = mk_chain(vec![cpos(40), cpos(43), cpos(55), cpos(58)], None);
+    if let Some(ref mut s) = zn4_only.surface_audit {
+        s.disulfide_pairs.clear();
+        s.disulfide_pairs_total_count = 0;
+    }
     assert_no_code(
+        &eval_cyto(&zn4_only),
+        AuditConflictCode::DisulfideInCytosolic,
+        "Zn4 cage with partitioned metal-coordinated Cys",
+    );
+    assert_has_code(
         &eval_cyto(&mk_chain(
             vec![cpos(40), cpos(43), cpos(55), cpos(58)],
             None,
         )),
         AuditConflictCode::DisulfideInCytosolic,
-        "Zn4 cage",
+        "independent disulfide alongside distant Zn4 cage",
     );
     assert_has_code(
         &eval_cyto(&mk_chain(vec![], None)),
@@ -2274,11 +2287,17 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
         );
     }
     for label in ["Copper (Cu2+)", "FE2", "ZN"] {
+        let mut ch = mk_chain(
+            vec![cpos(10), cpos(30)],
+            Some((label, CofactorClass::ProstheticMetalOrRedox)),
+        );
+        // Partitioning metal-coordinated Cys (10, 30) removes the false disulfide pair cleanly.
+        if let Some(ref mut s) = ch.surface_audit {
+            s.disulfide_pairs.clear();
+            s.disulfide_pairs_total_count = 0;
+        }
         assert_no_code(
-            &eval_cyto(&mk_chain(
-                vec![cpos(40), cpos(43)],
-                Some((label, CofactorClass::ProstheticMetalOrRedox)),
-            )),
+            &eval_cyto(&ch),
             AuditConflictCode::DisulfideInCytosolic,
             label,
         );

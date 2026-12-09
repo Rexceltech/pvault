@@ -505,12 +505,12 @@ fn audit_with_host(
     svc: &VaultService<LocalMmapStorage>,
     fasta: &str,
     intent: ConstructCompartmentIntent,
-    host: ExpressionHost,
+    host: impl Into<Option<ExpressionHost>>,
     detail: AuditDetailLevel,
 ) -> ConstructAuditReportDto {
     let mut q = ConstructAuditQuery::new(fasta);
     q.intent = intent;
-    q.host = host;
+    q.host = host.into();
     q.detail = detail;
     svc.audit_construct(&q).expect("audit_construct")
 }
@@ -520,11 +520,11 @@ fn rm144_full_5x3_host_compartment_matrix_and_coherence_pass() {
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let fasta = ">target_a\nMDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA";
     for host in [
-        ExpressionHost::Auto,
-        ExpressionHost::EColi,
-        ExpressionHost::Mammalian,
-        ExpressionHost::Insect,
-        ExpressionHost::Yeast,
+        None,
+        Some(ExpressionHost::EColi),
+        Some(ExpressionHost::Mammalian),
+        Some(ExpressionHost::Insect),
+        Some(ExpressionHost::Yeast),
     ] {
         for intent in [
             ConstructCompartmentIntent::Cytosolic,
@@ -661,9 +661,9 @@ fn rw6_his6_tev_gfp_internal_enlyfqs_emits_endogenous_protease_site_not_cterm_te
         .expect("cleavage_profile");
     assert_eq!(cp.c_cleavage_pos, None);
     assert_eq!(cp.n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
-    assert_has_observation(
-        &report,
-        AuditObservationCode::EndogenousProteaseCleavageSite,
+    assert_has_code(
+        &report.all_diagnostics(),
+        AuditConflictCode::EndogenousProteaseCleavageSite,
         "rw6",
     );
 }
@@ -2343,12 +2343,12 @@ const CANONICAL_LEADER_MATRIX: [(
 
 #[test]
 fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
-    const HOSTS: [ExpressionHost; 5] = [
-        ExpressionHost::Auto,
-        ExpressionHost::EColi,
-        ExpressionHost::Mammalian,
-        ExpressionHost::Insect,
-        ExpressionHost::Yeast,
+    const HOSTS: [Option<ExpressionHost>; 5] = [
+        None,
+        Some(ExpressionHost::EColi),
+        Some(ExpressionHost::Mammalian),
+        Some(ExpressionHost::Insect),
+        Some(ExpressionHost::Yeast),
     ];
     const INTENTS: [ConstructCompartmentIntent; 3] = [
         ConstructCompartmentIntent::Cytosolic,
@@ -2377,8 +2377,7 @@ fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
                     "{name} ({host:?}, {intent:?}) canonical_leader"
                 );
                 let diags = rep.all_diagnostics();
-                let is_mismatched =
-                    host != ExpressionHost::Auto && host != expected_kind.expected_host();
+                let is_mismatched = host.is_some_and(|h| h != expected_kind.expected_host());
                 if intent == ConstructCompartmentIntent::Cytosolic {
                     assert_has_code(
                         &diags,
@@ -2443,7 +2442,7 @@ fn misordered_and_native_mf_alpha_kex2_label() {
     let misordered_fasta = format!(">HIS6_MFA\nMGSSHHHHHHSSG{MFA}{CLEAN_CARGO}\n");
     let mut q_mis = ConstructAuditQuery::new(&misordered_fasta);
     q_mis.intent = ConstructCompartmentIntent::Secreted;
-    q_mis.host = ExpressionHost::EColi;
+    q_mis.host = Some(ExpressionHost::EColi);
     let rep_mis = svc.audit_construct(&q_mis).expect("misordered MFα");
     assert_has_code(
         &rep_mis.all_diagnostics(),
@@ -2454,9 +2453,9 @@ fn misordered_and_native_mf_alpha_kex2_label() {
     // Native S. cerevisiae MFα1 (WHWLQLKPGQPMY) reports Kex2 / Ste13 (trans-Golgi)
     let native_mfa1 = format!("{MFA}WHWLQLKPGQPMYKR{CLEAN_CARGO}");
     for host in [
-        ExpressionHost::Yeast,
-        ExpressionHost::Auto,
-        ExpressionHost::EColi,
+        Some(ExpressionHost::Yeast),
+        None,
+        Some(ExpressionHost::EColi),
     ] {
         let fasta = format!(">NATIVE_MFA1\n{native_mfa1}\n");
         let mut q = ConstructAuditQuery::new(&fasta);
@@ -2490,12 +2489,12 @@ fn audit_req4_mito(
     svc: &VaultService<LocalMmapStorage>,
     seq: &str,
     intent: ConstructCompartmentIntent,
-    host: ExpressionHost,
+    host: impl Into<Option<ExpressionHost>>,
     cid: u32,
 ) -> ConstructAuditReportDto {
     let mut q = ConstructAuditQuery::new(seq);
     q.intent = intent;
-    q.host = host;
+    q.host = host.into();
     q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(cid).expect("cid")));
     svc.audit_construct(&q).expect("audit")
 }
@@ -2509,7 +2508,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
         &svc_mito,
         &gpx4_mtp_full,
         ConstructCompartmentIntent::Secreted,
-        ExpressionHost::Auto,
+        None,
         0,
     );
     assert_coherent(&rep_sec, "mito_secreted");
@@ -2537,7 +2536,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
         &svc_mito,
         &gpx4_mtp_full,
         ConstructCompartmentIntent::Cytosolic,
-        ExpressionHost::Auto,
+        None,
         0,
     );
     assert!(!rep_cyto.chains[0].has_signal_peptide);
@@ -2555,7 +2554,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
         &svc_mito,
         &gpx4_mtp_full,
         ConstructCompartmentIntent::Secreted,
-        ExpressionHost::Auto,
+        None,
         1,
     );
     assert!(rep_dual.chains[0].has_signal_peptide);
@@ -2575,7 +2574,7 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
         &svc_mito,
         &format!("METDTLLLWVLLLWVPGSTG{gpx4_mature_core}"),
         ConstructCompartmentIntent::Secreted,
-        ExpressionHost::Auto,
+        None,
         0,
     );
     assert!(
@@ -2595,7 +2594,7 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
         &svc_mito,
         &format!("MGSSHHHHHHSSG{CANONICAL_MBP}GGGGSENLYFQG{gpx4_mtp_full}"),
         ConstructCompartmentIntent::Secreted,
-        ExpressionHost::Auto,
+        None,
         0,
     );
     assert!(!rep_mbp.chains[0].has_signal_peptide);

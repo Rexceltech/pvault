@@ -127,10 +127,14 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ShortPeptideHomologySkipped => ConstructDiagnosticCategory::EvolutionaryEpistasis,
         S::CofactorCheckSkipped => ConstructDiagnosticCategory::ChemicalLiability,
-        S::Surface3dSkipped => ConstructDiagnosticCategory::SurfaceAndDisulfide,
-        S::NonSecSpiLeaderSkipped | S::HostCompatibilitySkipped => {
-            ConstructDiagnosticCategory::TopologyAndIntent
+        S::Surface3dSkipped | S::TemplateCaveatSkipped => {
+            ConstructDiagnosticCategory::SurfaceAndDisulfide
         }
+        S::NonSecSpiLeaderSkipped
+        | S::HostCompatibilitySkipped
+        | S::CleavageCheckSkipped
+        | S::TopologyCheckSkipped => ConstructDiagnosticCategory::TopologyAndIntent,
+        S::DnaOptimizationSkipped => ConstructDiagnosticCategory::InputValidation,
         S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped | S::PdbNoveltySkipped => {
             ConstructDiagnosticCategory::MultimerCoEvolution
         }

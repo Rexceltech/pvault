@@ -659,7 +659,7 @@ fn defaults_vault_label_and_explicit_invalid_input_no_centroid_sub() {
         let mut q = ConstructAuditQuery::new(invalid_raw);
         q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
         let rep = svc.audit_construct(&q).expect("error report");
-        assert!(rep.conflict_count >= 1);
+        assert!(rep.detected_conflicts >= 1);
         assert!(rep.chains.is_empty());
         assert_has_code(
             &rep.all_diagnostics(),
@@ -854,17 +854,27 @@ fn nucleotide_short_circuit_monomer_and_multimer() {
         .expect("mono dna");
     assert_eq!(
         (
-            mono.conflict_count,
+            mono.detected_conflicts,
             mono.novelty_status,
             mono.observation_count,
-            mono.skipped_count
+            mono.audit_scope,
         ),
-        (1, ConstructNoveltyStatus::None, 0, 0)
+        (
+            1,
+            ConstructNoveltyStatus::None,
+            0,
+            crate::AuditScope::AbortedAmbiguousInput,
+        )
     );
+    assert!(
+        mono.skipped_count >= 5,
+        "aborted DNA input must emit downstream skipped[] entries"
+    );
+    assert_coherent(&mono, "mono_dna_aborted");
     assert!(mono.cofactors.is_empty() && mono.chains[0].cofactors.is_empty());
     assert!(mono.chains[0].cleavage_profile.is_none() && mono.chains[0].buffer_audit.is_none());
     assert!(
-        mono.all_diagnostics()
+        mono.conflicts
             .iter()
             .all(|d| d.category == ConstructDiagnosticCategory::InputValidation)
     );
@@ -891,10 +901,22 @@ fn nucleotide_short_circuit_monomer_and_multimer() {
     assert!(plus_one.has_conflict_code(AuditConflictCode::NucleotideLikeSequence));
     assert!(
         plus_one
-            .all_diagnostics()
-            .into_iter()
+            .conflicts
+            .iter()
             .filter(|d| d.chain_id == Some(1))
             .all(|d| d.category == ConstructDiagnosticCategory::InputValidation)
+    );
+    assert!(
+        plus_one
+            .skipped
+            .iter()
+            .any(|s| s.chain_id == Some(1) && s.code == AuditSkippedCode::CleavageCheckSkipped)
+    );
+    assert!(
+        plus_one
+            .skipped
+            .iter()
+            .any(|s| s.chain_id == Some(1) && s.code == AuditSkippedCode::TopologyCheckSkipped)
     );
     assert_no_code(
         &plus_one.all_diagnostics(),
@@ -1455,10 +1477,12 @@ fn rw14_summary_detail_compacts_report_dna_preserving_qc_primers_and_translation
         .build();
     let fasta = format!(">CAH2_WT\n{CANONICAL_CAH2_260}\n");
     let mut q_std = ConstructAuditQuery::new(&fasta);
+    q_std.host = Some(ExpressionHost::EColi);
     q_std.detail = AuditDetailLevel::Standard;
     q_std.emit_dna = DnaEmitMode::from_bool(true);
     let rep_std = svc_cah2.audit_construct(&q_std).expect("std");
     let mut q_sum = ConstructAuditQuery::new(&fasta);
+    q_sum.host = Some(ExpressionHost::EColi);
     q_sum.detail = AuditDetailLevel::Summary;
     q_sum.emit_dna = DnaEmitMode::from_bool(true);
     let rep_sum = svc_cah2.audit_construct(&q_sum).expect("sum");
@@ -1502,6 +1526,7 @@ fn rw14_summary_detail_compacts_report_dna_preserving_qc_primers_and_translation
         std_opt.optimized_dna.as_deref().expect("cds")
     );
     let mut q_cds = ConstructAuditQuery::new(&cds_fa);
+    q_cds.host = Some(ExpressionHost::Mammalian);
     q_cds.dna_input_mode = DnaInputMode::LongestOrf;
     q_cds.detail = AuditDetailLevel::Summary;
     q_cds.emit_dna = DnaEmitMode::from_bool(true);

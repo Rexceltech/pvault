@@ -34,28 +34,17 @@ use std::collections::BTreeMap;
 /// (`primary_exp_cid` unconditionally reserved in slot 0, `INV-W4C-TEMPLATE-CATALOG-3`).
 const MAX_CATALOG_EXP_CIDS_PER_CHAIN: usize = 16;
 
-/// Provenance of a Phase C solved experimental `.p3d` promotion target
-/// (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-NOVELCOMPLEX-SOLVED-3`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum SolvedPromotionOrigin {
-    /// Derived from Stage-5 `AlreadySolved` `top_asm.subunit_mappings` (enforces full Rule 27 authority).
-    SharedAssembly = 1,
-    /// Derived per chain in a `NovelComplex` multimer from `per_chain_hits` ranked via monomer
-    /// solved-PDB criteria (promotes strictly on higher 1D identity or equal-identity coverage win).
-    PerChainMonomerFallback = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<SolvedPromotionOrigin>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<SolvedPromotionOrigin>>() == 1);
-
-/// Winning Stage-5 experimental `.p3d` chain candidate for Phase C template reconciliation
-/// (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-NOVELCOMPLEX-SOLVED-3`).
+/// Winning Stage-5 `AlreadySolved` experimental `.p3d` chain candidate for Phase C template
+/// reconciliation (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-W9-TEMPLATE-RANK-ISOLATION-6`).
+///
+/// Strictly sourced from Stage-5 `AlreadySolved` `top_asm.subunit_mappings`: preserves single-chain
+/// monomer full-length solved promotion (`INV-W6-NOVELTY-SSOT-3`) and co-resolved `>= 2`-chain
+/// multimer `SharedAssembly` promotion while retiring `PerChainMonomerFallback` so unrelated chains
+/// in `NovelComplex` multimers (e.g. `Lysozyme:p53`) never drift from their Phase-A monomer template.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct SolvedTemplatePromotionTarget {
     pub(super) source_cid: P3dChainId,
     pub(super) pdb_id: [u8; 4],
-    pub(super) origin: SolvedPromotionOrigin,
 }
 
 impl SolvedTemplatePromotionTarget {
@@ -105,82 +94,45 @@ struct CatalogExpChainRank {
 
 pub(super) fn extract_solved_promotion_targets(
     asm_input: &AssemblyInterfaceMaskInput<'_>,
-    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
 ) -> Vec<Option<SolvedTemplatePromotionTarget>> {
     let n = asm_input.prepared.len();
     let mut targets = vec![None; n];
-    if asm_input.novelty_status == ConstructNoveltyStatus::AlreadySolved {
-        let Some(top_asm) = asm_input.shared_pdb_assemblies.first() else {
-            return targets;
-        };
-        let Some(pdb_id) = parse_pdb_id_4_upper(&top_asm.pdb_id) else {
-            return targets;
-        };
-        for mapping in &top_asm.subunit_mappings {
-            let Some(q_idx) = mapping
-                .query_chain_id
-                .checked_sub(1)
-                .and_then(|v| usize::try_from(v).ok())
-            else {
-                continue;
-            };
-            if q_idx >= n {
-                continue;
-            }
-            if let Some(&resolved) = asm_input
-                .resolved_assembly_chains
-                .get(&(top_asm.pdb_id.clone(), mapping.pdb_chain.clone()))
-            {
-                targets[q_idx] = Some(SolvedTemplatePromotionTarget {
-                    source_cid: resolved.source_cid,
-                    pdb_id,
-                    origin: SolvedPromotionOrigin::SharedAssembly,
-                });
-            }
-        }
+    if asm_input.novelty_status != ConstructNoveltyStatus::AlreadySolved {
         return targets;
     }
-
-    // INV-SEAM-NOVELCOMPLEX-SOLVED-3: in `NovelComplex` multimers (`n >= 2`), each valid chain
-    // independently extracts its top monomer `AlreadySolved`-grade experimental PDB target so a
-    // solved subunit (e.g. WT CAH2 `2FOU_A`) does not drift to a mutant homolog crystal (`4YWP_A`).
-    if asm_input.novelty_status == ConstructNoveltyStatus::NovelComplex && n >= 2 {
-        for (idx, prep) in asm_input.prepared.iter().enumerate() {
-            let Some(valid) = prep.as_full_protein() else {
-                continue;
-            };
-            let query_low_complexity = is_low_complexity_sequence(&valid.cargo_chain.residues);
-            let hits = asm_input.per_chain_hits.hits_for_chain(idx);
-            let ranked = crate::multimer::rank_monomer_pdb_novelty_hit_indices(
-                hits,
-                p3d_opt,
-                None,
-                MonomerAssemblyPreference::Neutral,
-                query_low_complexity,
-            );
-            for orig_idx in ranked {
-                let hit = &hits[orig_idx];
-                if hit.pct_id_1d < 85 || hit.cov_query < 80 {
-                    continue;
-                }
-                let raw_acc = pvault_query::service::colabfold::hit_raw_accession_source(hit);
-                let norm_stem = pvault_query::service::colabfold::normalize_colabfold_template_id(
-                    raw_acc,
-                    hit.chain_id,
-                );
-                let (Some(source_cid), Some(pdb_id)) = (
-                    P3dChainId::new(hit.chain_id),
-                    parse_pdb_id_4_upper(&norm_stem),
-                ) else {
-                    continue;
-                };
-                targets[idx] = Some(SolvedTemplatePromotionTarget {
-                    source_cid,
-                    pdb_id,
-                    origin: SolvedPromotionOrigin::PerChainMonomerFallback,
-                });
-                break;
-            }
+    let Some(top_asm) = asm_input.shared_pdb_assemblies.first() else {
+        return targets;
+    };
+    let valid_chains = asm_input
+        .prepared
+        .iter()
+        .filter(|p| p.is_valid_protein())
+        .count();
+    if valid_chains >= 2 && top_asm.subunit_mappings.len() < 2 {
+        return targets;
+    }
+    let Some(pdb_id) = parse_pdb_id_4_upper(&top_asm.pdb_id) else {
+        return targets;
+    };
+    for mapping in &top_asm.subunit_mappings {
+        let Some(q_idx) = mapping
+            .query_chain_id
+            .checked_sub(1)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        if q_idx >= n {
+            continue;
+        }
+        if let Some(&resolved) = asm_input
+            .resolved_assembly_chains
+            .get(&(top_asm.pdb_id.clone(), mapping.pdb_chain.clone()))
+        {
+            targets[q_idx] = Some(SolvedTemplatePromotionTarget {
+                source_cid: resolved.source_cid,
+                pdb_id,
+            });
         }
     }
     targets
@@ -429,7 +381,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return ResolvedTemplateCatalog { entries };
         }
         let is_monomer = n == 1;
-        let monomer_pref = super::monomer_pref_for_prepared(input.prepared);
+        // Acyclic Phase A (`INV-W9-TEMPLATE-RANK-ISOLATION-6`): ALWAYS resolve each chain's
+        // independent `primary_3d` with `PreferSameSpeciesOrMonomer` so unrelated chains in
+        // multimers (e.g. `Lysozyme:p53`) preserve exact standalone monomer invariance (`5MCT_A`),
+        // while `experimental_cids` collection stays partner-species-neutral for Stage 5.
+        let monomer_pref = MonomerAssemblyPreference::PreferSameSpeciesOrMonomer;
         let multimer_has_shared_exact = n > 1
             && crate::multimer::multimer_hits_already_have_exact_shared_stem(
                 p3d,
@@ -735,49 +691,32 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
             return solved_tier <= inc_tier;
         }
-        match best.target.origin {
-            SolvedPromotionOrigin::SharedAssembly => {
-                // `P1-5` (`INV-W6-NOVELTY-SSOT-3`): when Stage-5 `AlreadySolved` identifies a
-                // full-length solved monomer (`eff_cov >= 80% && pct_id >= 85%`, non-worse
-                // partner species class, e.g., α-synuclein `1XQ8_A` at 100% cov) against a
-                // partial-coverage incumbent (`< 80%`, e.g., `9CK3_A` fibril core at 50% cov),
-                // promote the full-length solved structure so `surface_audit`,
-                // `evidence_coverage.structure_3d`, and `PDB_ALREADY_SOLVED` remain coherent.
-                let full_solved_replaces_partial_monomer = monomer_pref
-                    == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
-                    && best.eff_cov >= 80
-                    && best.pct_id_1d >= 85
-                    && inc_eff_cov < 80
-                    && best.eff_cov >= inc_eff_cov.saturating_add(25)
-                    && best.rank_key.authority.partner_species_class
-                        <= inc_key.authority.partner_species_class;
-                if full_solved_replaces_partial_monomer {
-                    true
-                } else if monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
-                    && best.rank_key.monomer_authority_tier() > inc_key.monomer_authority_tier()
-                {
-                    false
-                } else if precomputed_template_matches_pdb_id(inc, best.target.pdb_id_str()) {
-                    best.eff_cov > inc_eff_cov
-                } else {
-                    best.eff_cov
-                        .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
-                        >= inc_eff_cov
-                }
-            }
-            SolvedPromotionOrigin::PerChainMonomerFallback => {
-                if best.rank_key.authority.pre_species.accuracy_tier
-                    > inc_key.authority.pre_species.accuracy_tier
-                {
-                    return false;
-                }
-                let cov_ok = best
-                    .eff_cov
-                    .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
-                    >= inc_eff_cov;
-                (best.pct_id_1d > inc_cov.pct_id_1d && cov_ok)
-                    || (best.pct_id_1d == inc_cov.pct_id_1d && best.eff_cov > inc_eff_cov)
-            }
+        // `P1-5` (`INV-W6-NOVELTY-SSOT-3`, `INV-W9-SOLVED-TIER-BIDIR-4`): when Stage-5
+        // `AlreadySolved` identifies a full-length solved monomer (`eff_cov >= 80% && pct_id >= 95%`,
+        // non-worse partner species class, e.g. α-synuclein `1XQ8_A` at 100% cov) against a
+        // partial-coverage incumbent (`< 80%`, e.g. `9CK3_A` fibril core at 50% cov), promote the
+        // full-length solved structure so `surface_audit`, `evidence_coverage.structure_3d`, and
+        // `PDB_ALREADY_SOLVED` remain coherent.
+        let full_solved_replaces_partial_monomer = monomer_pref
+            == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+            && best.eff_cov >= crate::solved_tier::SolvedTemplateTier::MIN_COV_QUERY_PCT
+            && best.pct_id_1d >= crate::solved_tier::SolvedTemplateTier::MIN_PCT_ID_1D
+            && inc_eff_cov < crate::solved_tier::SolvedTemplateTier::MIN_COV_QUERY_PCT
+            && best.eff_cov >= inc_eff_cov.saturating_add(25)
+            && best.rank_key.authority.partner_species_class
+                <= inc_key.authority.partner_species_class;
+        if full_solved_replaces_partial_monomer {
+            true
+        } else if monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+            && best.rank_key.monomer_authority_tier() > inc_key.monomer_authority_tier()
+        {
+            false
+        } else if precomputed_template_matches_pdb_id(inc, best.target.pdb_id_str()) {
+            best.eff_cov > inc_eff_cov
+        } else {
+            best.eff_cov
+                .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
+                >= inc_eff_cov
         }
     }
 }

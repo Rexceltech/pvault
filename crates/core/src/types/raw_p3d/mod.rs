@@ -875,7 +875,7 @@ impl CofactorCode {
         {
             Some(CofactorClass::ProstheticMetalOrRedox)
         } else if self.is_catalytic_alkaline_earth_cation()
-            || matches!(self.as_str(), "GDP" | "GTP" | "GNP" | "GSP" | "GCP")
+            || matches!(self.as_str(), "GDP" | "GTP" | "GNP" | "GSP" | "GCP" | "IHP")
         {
             Some(CofactorClass::FoldingEssentialLigand)
         } else if ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(self).is_ok() {

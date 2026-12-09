@@ -354,12 +354,34 @@ impl LookupBiophysHydrationCtx<'_> {
         {
             return dto.with_sp_provenance(self.sp_prov);
         }
-        crate::dsl::eval::hydrate_biophysics_for_vault_seq(
+        let mut dto = crate::dsl::eval::hydrate_biophysics_for_vault_seq(
             poly,
             self.soa_opt.as_ref(),
             seq_idx,
             self.curated_sp,
-        )
+        );
+        // INV-W9-EXACT-VAULT-PARITY-9: Under `ExactBiophysics | WithMotifs` (never `FastSoa`,
+        // zero cardinality cutoff), reconcile `Predicted`-provenance `has_signal_peptide` against
+        // live terminus-aware `pvtopo01` v2 SP HMM (`<= 70 aa` N-terminal prefix, O(1)) and
+        // recompute the full SP-coupled topology tuple whenever the SP verdict flips.
+        if !self.curated_sp && !poly.residues().is_empty() {
+            let live_sp = pvault_core::biophysics::resolve_signal_peptide_residues(
+                poly,
+                pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            )
+            .has_signal_peptide;
+            if live_sp != dto.has_signal_peptide {
+                let live_topo = pvault_core::biophysics::eval_construct_topology_residues_with_sp(
+                    poly,
+                    pvault_core::biophysics::SignalPeptideOverride::Predicted,
+                );
+                dto.has_signal_peptide = live_topo.has_signal_peptide;
+                dto.tm_helices = live_topo.tm_helices;
+                dto.coiled_coils = live_topo.coiled_coils;
+                dto.longest_idr = live_topo.longest_idr;
+            }
+        }
+        dto
     }
 }
 

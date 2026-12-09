@@ -1,0 +1,734 @@
+//! Template-Side Excised/Mutated Metal-Coordinating & Catalytic Active-Site Detector
+//! (`pvault_audit::chain_eval::excised_active_site`).
+//!
+//! Enforces `EXCISED_METAL_OR_CATALYTIC_SITE` (Section 4 Item 1, `INV-CMM-1`, `INV-SCI-EXTERNAL-ORACLE-1`):
+//! - **Template-Atom DOMAK Domain Scoping**: partitions the matched experimental `.p3d` template's
+//!   own globular atoms (`pvault_3d::domak::partition_template_atom_domains`). On single-domain
+//!   templates (`domain_count <= 1`), any aligned construct (`>= 1` mapped atom) scopes to that
+//!   domain (preserving short globular stubs such as `19-aa CA2 stub` and `CA2 1..98`). On
+//!   multi-domain templates (`domain_count >= 2`), domain `d` is scoped iff `aligned_in_d >= 20`
+//!   (`MIN_COMPLETENESS_RETAINED_ATOMS`) OR the construct maps `>= 1` residue directly onto the
+//!   candidate site's donor/motif atoms (preventing `1..=19 aa` inter-domain linker-bleed false
+//!   positives on intact standalone domains).
+//! - **Source A (`BioLiP2` `PV3DCOF2` Metal Sites via `INV-CMM-1`)**: delegates both template site
+//!   admission (`template_verdict.is_accepted()`) and construct loss detection
+//!   (`!construct_verdict.is_accepted()`) directly to `pvault_3d::evaluate_holo_metal_coordination`
+//!   over spatially connected `d_{Cβ} <= 10.50 Å` components of template-side vetted biological
+//!   metals (`MetalClass::from_code`, `pct_id_1d >= 85%`).
+//! - **Source B (3D-Corroborated DOMAK-Scoped Catalytic Motif Excision)**: fires on curated
+//!   `MotifCategory::Catalytic` PROSITE motifs corroborated on the experimental template
+//!   (`pct_id_1d >= 90%`) strictly when truncation/deletion completely excises the motif span
+//!   (`0` template motif positions mapped) inside a scoped DOMAK domain.
+
+use super::holo_propagate::{
+    COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, SameAccessionCofactorCensus,
+    build_template_primary_census, classify_metal_valence, compute_alkaline_mean_ca_neighbors_10a,
+    has_compact_3donor_shell, is_organic_non_heme_cofactor, passes_chain_local_contact_dist,
+    sites_spatially_colocalized,
+};
+use crate::projection::AtomConstructProjection;
+use crate::structural_model::DomainResidueMap;
+use pvault_3d::domak::{
+    Domak3dInput, DomakDsspProvider, MIN_COMPLETENESS_RETAINED_ATOMS, TemplateDomakAtomDomains,
+    partition_template_atom_domains,
+};
+use pvault_3d::math::dist_sq;
+use pvault_core::types::{
+    CofactorCode, ConstructSpan1, PolypeptideSlice, RawLigandChemistryDesc, Residue,
+    SecondaryStructure, StructureSource,
+};
+use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::StructureVaultReader;
+
+/// Minimum experimental template 1D identity (`>= 85%`) for Source A holo metal-site loss checks.
+const MIN_EXCISED_METAL_TEMPLATE_ID_PCT: u8 = 85;
+/// Minimum experimental template 1D identity (`>= 90%`) for Source B catalytic motif excision checks.
+const MIN_EXCISED_CATALYTIC_MOTIF_TEMPLATE_ID_PCT: u8 = 90;
+
+/// Closed 1-byte source provenance for [`ExcisedActiveSiteEntry`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ExcisedActiveSiteKind {
+    HoloMetalSite = 1,
+    CatalyticMotif = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ExcisedActiveSiteKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExcisedActiveSiteKind>>() == 1);
+
+/// Structured active-site excision/substitution record driving `EXCISED_METAL_OR_CATALYTIC_SITE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExcisedActiveSiteEntry {
+    pub(crate) kind: ExcisedActiveSiteKind,
+    pub(crate) template_accession: String,
+    pub(crate) site_label: String,
+    pub(crate) retained_donors: u16,
+    pub(crate) total_donors: u16,
+    pub(crate) spans: Vec<ConstructSpan1>,
+}
+
+impl ExcisedActiveSiteEntry {
+    /// Shifts construct-frame spans forward by `offset0` clamped to `max_len` during bifurcated
+    /// `CargoToExpressedFrame` rebasing.
+    pub(crate) fn rebase_spans(&mut self, offset0: usize, max_len: usize) {
+        self.spans.retain_mut(|sp| {
+            let s1 = u16::try_from(
+                usize::from(sp.start_1based())
+                    .saturating_add(offset0)
+                    .min(max_len),
+            )
+            .ok();
+            let e1 = u16::try_from(
+                usize::from(sp.end_1based())
+                    .saturating_add(offset0)
+                    .min(max_len),
+            )
+            .ok();
+            if let (Some(s1), Some(e1)) = (s1, e1)
+                && let Some(shifted) = ConstructSpan1::from_raw_1based(s1, e1)
+            {
+                *sp = shifted;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+struct DomakSiteScope {
+    part: TemplateDomakAtomDomains,
+    aligned_per_dom: Vec<usize>,
+    total_aligned: usize,
+}
+
+impl DomakSiteScope {
+    fn build(p3d: &PrecomputedCluster3d, proj: &AtomConstructProjection) -> Self {
+        let active = p3d.active_3d_residues();
+        let dssp = || p3d.dssp().states.as_slice();
+        let domak_input = Domak3dInput {
+            atoms: &p3d.atoms0,
+            residues: (active.len() == p3d.atoms0.len()).then_some(active),
+            quality: p3d.quality_track(),
+            gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
+            atom_to_construct: &proj.atom_to_construct,
+            construct_len: proj.construct_to_atom.len(),
+            construct_residues: None,
+        };
+        let part = partition_template_atom_domains(&domak_input, DomakDsspProvider::Lazy(&dssp));
+        let dom_count = usize::from(part.domain_count.max(1));
+        let mut aligned_per_dom = vec![0usize; dom_count];
+        let mut total_aligned = 0usize;
+        for (a_idx, slot) in proj
+            .atom_to_construct
+            .iter()
+            .take(p3d.atoms0.len())
+            .enumerate()
+        {
+            if slot.is_some() {
+                total_aligned += 1;
+                if let Some(d) = part.atom_domain.get(a_idx).copied().flatten()
+                    && let Some(cnt) = aligned_per_dom.get_mut(usize::from(d))
+                {
+                    *cnt += 1;
+                }
+            }
+        }
+        Self {
+            part,
+            aligned_per_dom,
+            total_aligned,
+        }
+    }
+
+    fn is_site_scoped(&self, site_atoms: &[u16], proj: &AtomConstructProjection) -> bool {
+        if self.total_aligned == 0 || site_atoms.is_empty() {
+            return false;
+        }
+        if self.part.domain_count <= 1 {
+            return true;
+        }
+        for &raw_a in site_atoms {
+            let a_idx = usize::from(raw_a);
+            if proj.atom_to_construct_usize(a_idx).is_some() {
+                return true;
+            }
+            if let Some(d) = self.part.atom_domain.get(a_idx).copied().flatten()
+                && self
+                    .aligned_per_dom
+                    .get(usize::from(d))
+                    .copied()
+                    .is_some_and(|cnt| cnt >= MIN_COMPLETENESS_RETAINED_ATOMS)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Splits template atom indices into spatial connected components under template $C_\beta$ distance
+/// `d^2 <= 10.50^2 Å^2` (`COMPACT_METAL_SHELL_CB_MAX_SQ`).
+fn split_cb_spatial_components(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    raw_atoms: &[u16],
+) -> Vec<Vec<u16>> {
+    let valid: Vec<u16> = raw_atoms
+        .iter()
+        .copied()
+        .filter(|&a| {
+            atoms0
+                .get(usize::from(a))
+                .is_some_and(|at| pvault_3d::math::is_finite_xyz(at.cb))
+        })
+        .collect();
+    let n = valid.len();
+    let mut visited = vec![false; n];
+    let mut components = Vec::new();
+    let mut queue = Vec::new();
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        queue.clear();
+        queue.push(i);
+        let mut comp = Vec::new();
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let a_cur = valid[cur];
+            comp.push(a_cur);
+            let cb_cur = atoms0[usize::from(a_cur)].cb;
+            for j in 0..n {
+                if visited[j] {
+                    continue;
+                }
+                let sq = dist_sq(cb_cur, atoms0[usize::from(valid[j])].cb);
+                if sq.is_finite() && sq <= COMPACT_METAL_SHELL_CB_MAX_SQ {
+                    visited[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        comp.sort_unstable();
+        comp.dedup();
+        components.push(comp);
+    }
+    components
+}
+
+struct MetalSiteComponentEval<'a> {
+    p3d: &'a PrecomputedCluster3d,
+    template_res: &'a [Residue],
+    template_sg_mask: &'a [bool],
+    proj: &'a AtomConstructProjection,
+    win_slice: &'a [Residue],
+    residue_map: Option<&'a DomainResidueMap>,
+}
+
+fn tally_template_cmm_donors(
+    tpl_ms: &mut pvault_3d::MetalShellGeometrySummary,
+    qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
+    t_res: Residue,
+    is_ss: bool,
+    a_idx: usize,
+    tpl_idx: &mut [Vec<usize>; 3],
+) {
+    use pvault_3d::MetalClass;
+    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss {
+        tpl_ms.template_transition_donors = tpl_ms.template_transition_donors.saturating_add(1);
+        tpl_ms.query_transition_donors = tpl_ms.query_transition_donors.saturating_add(1);
+        qry_ms.template_transition_donors = qry_ms.template_transition_donors.saturating_add(1);
+        tpl_idx[0].push(a_idx);
+    }
+    if matches!(t_res, Residue::C | Residue::H) && !is_ss {
+        tpl_ms.template_soft_ch_donors = tpl_ms.template_soft_ch_donors.saturating_add(1);
+        tpl_ms.query_soft_ch_donors = tpl_ms.query_soft_ch_donors.saturating_add(1);
+        qry_ms.template_soft_ch_donors = qry_ms.template_soft_ch_donors.saturating_add(1);
+    }
+    if MetalClass::AlkalineEarthHard.accepts_donor(t_res) {
+        tpl_ms.template_alkaline_donors = tpl_ms.template_alkaline_donors.saturating_add(1);
+        tpl_ms.query_alkaline_donors = tpl_ms.query_alkaline_donors.saturating_add(1);
+        qry_ms.template_alkaline_donors = qry_ms.template_alkaline_donors.saturating_add(1);
+        tpl_idx[2].push(a_idx);
+    }
+    if matches!(t_res, Residue::D | Residue::E) {
+        tpl_ms.template_acidic_de_donors = tpl_ms.template_acidic_de_donors.saturating_add(1);
+        tpl_ms.query_acidic_de_donors = tpl_ms.query_acidic_de_donors.saturating_add(1);
+        qry_ms.template_acidic_de_donors = qry_ms.template_acidic_de_donors.saturating_add(1);
+    }
+    if MetalClass::ManganeseRedox.accepts_donor(t_res) {
+        tpl_ms.template_mn_donors = tpl_ms.template_mn_donors.saturating_add(1);
+        tpl_ms.query_mn_donors = tpl_ms.query_mn_donors.saturating_add(1);
+        qry_ms.template_mn_donors = qry_ms.template_mn_donors.saturating_add(1);
+        tpl_idx[1].push(a_idx);
+    }
+    if matches!(t_res, Residue::H | Residue::D | Residue::E) {
+        tpl_ms.template_mn_strong_donors = tpl_ms.template_mn_strong_donors.saturating_add(1);
+        tpl_ms.query_mn_strong_donors = tpl_ms.query_mn_strong_donors.saturating_add(1);
+        qry_ms.template_mn_strong_donors = qry_ms.template_mn_strong_donors.saturating_add(1);
+    }
+}
+
+fn tally_query_cmm_donors(
+    qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
+    t_res: Residue,
+    q_res: Residue,
+    is_ss: bool,
+    a_idx: usize,
+    qry_idx: &mut [Vec<usize>; 3],
+) {
+    use pvault_3d::MetalClass;
+    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
+        && !is_ss
+        && MetalClass::TransitionThiolateImidazole.accepts_donor(q_res)
+    {
+        qry_ms.query_transition_donors = qry_ms.query_transition_donors.saturating_add(1);
+        qry_idx[0].push(a_idx);
+    }
+    if matches!(t_res, Residue::C | Residue::H)
+        && !is_ss
+        && matches!(q_res, Residue::C | Residue::H)
+    {
+        qry_ms.query_soft_ch_donors = qry_ms.query_soft_ch_donors.saturating_add(1);
+    }
+    if MetalClass::AlkalineEarthHard.accepts_donor(t_res)
+        && MetalClass::AlkalineEarthHard.accepts_donor(q_res)
+    {
+        qry_ms.query_alkaline_donors = qry_ms.query_alkaline_donors.saturating_add(1);
+        qry_idx[2].push(a_idx);
+    }
+    if matches!(t_res, Residue::D | Residue::E) && matches!(q_res, Residue::D | Residue::E) {
+        qry_ms.query_acidic_de_donors = qry_ms.query_acidic_de_donors.saturating_add(1);
+    }
+    if MetalClass::ManganeseRedox.accepts_donor(t_res)
+        && MetalClass::ManganeseRedox.accepts_donor(q_res)
+    {
+        qry_ms.query_mn_donors = qry_ms.query_mn_donors.saturating_add(1);
+        qry_idx[1].push(a_idx);
+    }
+    if matches!(t_res, Residue::H | Residue::D | Residue::E)
+        && matches!(q_res, Residue::H | Residue::D | Residue::E)
+    {
+        qry_ms.query_mn_strong_donors = qry_ms.query_mn_strong_donors.saturating_add(1);
+    }
+}
+
+#[inline]
+fn accepts_donor_for_metal(mc: pvault_3d::MetalClass, res: Residue, is_ss: bool) -> bool {
+    use pvault_3d::MetalClass;
+    match mc {
+        MetalClass::TransitionThiolateImidazole | MetalClass::IronSulfurCluster => {
+            MetalClass::TransitionThiolateImidazole.accepts_donor(res) && !is_ss
+        }
+        MetalClass::ManganeseRedox => MetalClass::ManganeseRedox.accepts_donor(res),
+        MetalClass::AlkalineEarthHard => MetalClass::AlkalineEarthHard.accepts_donor(res),
+    }
+}
+
+struct ComponentCmmStats {
+    tpl_ms: pvault_3d::MetalShellGeometrySummary,
+    qry_ms: pvault_3d::MetalShellGeometrySummary,
+    any_donor_changed: bool,
+    retained_donors: u16,
+    total_donors: u16,
+    spans: Vec<ConstructSpan1>,
+}
+
+fn build_cmm_summaries_for_component(
+    comp: &[u16],
+    mc: pvault_3d::MetalClass,
+    ctx: &MetalSiteComponentEval<'_>,
+) -> ComponentCmmStats {
+    let mut tpl_ms = pvault_3d::MetalShellGeometrySummary::default();
+    let mut qry_ms = pvault_3d::MetalShellGeometrySummary::default();
+    let mut tpl_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut qry_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut any_donor_changed = false;
+    let mut total_donors = 0u16;
+    let mut retained_donors = 0u16;
+    let mut spans = Vec::new();
+
+    for &raw_a in comp {
+        let a_idx = usize::from(raw_a);
+        let Some(&t_res) = ctx.template_res.get(a_idx) else {
+            continue;
+        };
+        let is_ss =
+            t_res == Residue::C && ctx.template_sg_mask.get(a_idx).copied().unwrap_or(false);
+        let is_donor = accepts_donor_for_metal(mc, t_res, is_ss);
+        tally_template_cmm_donors(&mut tpl_ms, &mut qry_ms, t_res, is_ss, a_idx, &mut tpl_idx);
+        if is_donor {
+            total_donors = total_donors.saturating_add(1);
+        }
+        if let Some(local_q) = ctx.proj.atom_to_construct_usize(a_idx)
+            && let Some(&q_res) = ctx.win_slice.get(local_q)
+        {
+            if is_donor {
+                if q_res != t_res {
+                    any_donor_changed = true;
+                    let construct_q = ctx
+                        .residue_map
+                        .and_then(|m| m.local_to_construct0(local_q))
+                        .unwrap_or(local_q);
+                    if let Ok(p1) = u16::try_from(construct_q.saturating_add(1))
+                        && let Some(sp) = ConstructSpan1::from_raw_1based(p1, p1)
+                    {
+                        spans.push(sp);
+                    }
+                }
+                if accepts_donor_for_metal(mc, q_res, false) {
+                    retained_donors = retained_donors.saturating_add(1);
+                }
+            }
+            tally_query_cmm_donors(&mut qry_ms, t_res, q_res, is_ss, a_idx, &mut qry_idx);
+        } else if is_donor {
+            any_donor_changed = true;
+        }
+    }
+
+    let atoms0 = &ctx.p3d.atoms0;
+    tpl_ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
+        .with_transition(has_compact_3donor_shell(atoms0, &tpl_idx[0]))
+        .with_manganese(has_compact_3donor_shell(atoms0, &tpl_idx[1]))
+        .with_alkaline_earth(has_compact_3donor_shell(atoms0, &tpl_idx[2]));
+    qry_ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
+        .with_transition(has_compact_3donor_shell(atoms0, &qry_idx[0]))
+        .with_manganese(has_compact_3donor_shell(atoms0, &qry_idx[1]))
+        .with_alkaline_earth(has_compact_3donor_shell(atoms0, &qry_idx[2]));
+    if mc == pvault_3d::MetalClass::AlkalineEarthHard {
+        tpl_ms.alkaline_mean_ca_neighbors_10a =
+            compute_alkaline_mean_ca_neighbors_10a(atoms0, &tpl_idx[2], None);
+        qry_ms.alkaline_mean_ca_neighbors_10a =
+            compute_alkaline_mean_ca_neighbors_10a(atoms0, &qry_idx[2], None);
+    }
+    ComponentCmmStats {
+        tpl_ms,
+        qry_ms,
+        any_donor_changed,
+        retained_donors,
+        total_donors,
+        spans,
+    }
+}
+
+type TemplateMetalEntry = (CofactorCode, RawLigandChemistryDesc, Vec<u16>);
+type TemplateMetalAndOrganicEntries = (Vec<TemplateMetalEntry>, Vec<Vec<u16>>);
+
+fn collect_template_metal_entries<S: VaultStorage>(
+    p3d_reader: Option<&StructureVaultReader<S>>,
+    p3d: &PrecomputedCluster3d,
+) -> TemplateMetalAndOrganicEntries {
+    let mut metals = Vec::new();
+    let mut organics = Vec::new();
+    let Some(reader) = p3d_reader else {
+        return (metals, organics);
+    };
+    let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+        p3d.resolved_3d.source;
+    let view = reader.index_view();
+    let soa = view.soa_3d();
+    let c_idx = chain_id.get() as usize;
+    if c_idx >= soa.num_chains() {
+        return (metals, organics);
+    }
+    for lig in soa.chain_ligand_entries_iter(c_idx) {
+        if !passes_chain_local_contact_dist(lig.chemistry) || lig.contact_positions.is_empty() {
+            continue;
+        }
+        if is_organic_non_heme_cofactor(lig.code) {
+            organics.push(lig.contact_positions.to_vec());
+        } else if pvault_3d::MetalClass::from_code(lig.code).is_some() {
+            metals.push((lig.code, lig.chemistry, lig.contact_positions.to_vec()));
+        }
+    }
+    (metals, organics)
+}
+
+struct LazyActiveSiteResources<'a, S: VaultStorage> {
+    p3d_reader: Option<&'a StructureVaultReader<S>>,
+    p3d: &'a PrecomputedCluster3d,
+    template_res: &'a [Residue],
+    proj: &'a AtomConstructProjection,
+    scope: std::cell::OnceCell<DomakSiteScope>,
+    sg_mask: std::cell::OnceCell<Vec<bool>>,
+    census: std::cell::OnceCell<Option<SameAccessionCofactorCensus>>,
+}
+
+impl<'a, S: VaultStorage> LazyActiveSiteResources<'a, S> {
+    fn new(
+        p3d_reader: Option<&'a StructureVaultReader<S>>,
+        p3d: &'a PrecomputedCluster3d,
+        template_res: &'a [Residue],
+        proj: &'a AtomConstructProjection,
+    ) -> Self {
+        Self {
+            p3d_reader,
+            p3d,
+            template_res,
+            proj,
+            scope: std::cell::OnceCell::new(),
+            sg_mask: std::cell::OnceCell::new(),
+            census: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn scope(&self) -> &DomakSiteScope {
+        self.scope
+            .get_or_init(|| DomakSiteScope::build(self.p3d, self.proj))
+    }
+
+    fn sg_mask(&self) -> &[bool] {
+        self.sg_mask.get_or_init(|| {
+            let chi_frame =
+                crate::structural_model::Domain3dModality::trusted_chi_frame_for_template(self.p3d);
+            pvault_3d::hse::detect_covalent_sg_disulfide_cys_mask(
+                &pvault_3d::HseSapInput {
+                    residues: Some(self.template_res),
+                    polymer_gap_runs: &self.p3d.resolved_3d.ensemble.state0.gap_runs,
+                    chi_frame,
+                    ..pvault_3d::HseSapInput::new(&self.p3d.atoms0)
+                },
+                None,
+            )
+        })
+    }
+
+    fn census(&self) -> Option<&SameAccessionCofactorCensus> {
+        self.census
+            .get_or_init(|| {
+                self.p3d_reader
+                    .and_then(|r| build_template_primary_census(r, self.p3d, self.proj))
+            })
+            .as_ref()
+    }
+}
+
+/// $O(k)$ cheap pre-check returning `true` iff at least one contact atom in `raw_contacts` is
+/// unmapped (excised) or substituted relative to `template_res`. Avoids DOMAK, DSSP, SG-disulfide,
+/// and 1,000-crystal sibling census overhead on intact WT constructs.
+fn any_raw_contact_changed(
+    raw_contacts: &[u16],
+    proj: &AtomConstructProjection,
+    template_res: &[Residue],
+    win_slice: &[Residue],
+) -> bool {
+    raw_contacts.iter().any(|&raw_a| {
+        let a_idx = usize::from(raw_a);
+        let Some(&t_res) = template_res.get(a_idx) else {
+            return false;
+        };
+        match proj.atom_to_construct_usize(a_idx) {
+            None => true,
+            Some(q0) => win_slice.get(q0).copied() != Some(t_res),
+        }
+    })
+}
+
+fn detect_source_a_excised_metals<S: VaultStorage>(
+    res: &LazyActiveSiteResources<'_, S>,
+    win_slice: &[Residue],
+    residue_map: Option<&DomainResidueMap>,
+    template_accession: &str,
+    out: &mut Vec<ExcisedActiveSiteEntry>,
+) {
+    let (metals, organics) = collect_template_metal_entries(res.p3d_reader, res.p3d);
+    if metals.is_empty() {
+        return;
+    }
+    let has_non_inhibitor_organic = !organics.is_empty();
+    for (code, chem, raw_contacts) in metals {
+        let Some(mc) = pvault_3d::MetalClass::from_code(code) else {
+            continue;
+        };
+        if classify_metal_valence(code, chem, has_non_inhibitor_organic)
+            == MetalValenceDecision::RejectedCrystalSalt
+        {
+            continue;
+        }
+        if !any_raw_contact_changed(&raw_contacts, res.proj, res.template_res, win_slice) {
+            continue;
+        }
+        if res
+            .census()
+            .is_some_and(|c| !c.passes_primary_consensus(code))
+        {
+            continue;
+        }
+        let scope = res.scope();
+        let eval_ctx = MetalSiteComponentEval {
+            p3d: res.p3d,
+            template_res: res.template_res,
+            template_sg_mask: res.sg_mask(),
+            proj: res.proj,
+            win_slice,
+            residue_map,
+        };
+        for comp in split_cb_spatial_components(&res.p3d.atoms0, &raw_contacts) {
+            if !scope.is_site_scoped(&comp, res.proj) {
+                continue;
+            }
+            let co_assisted = organics
+                .iter()
+                .any(|org| sites_spatially_colocalized(&res.p3d.atoms0, &comp, org));
+            let support = if co_assisted {
+                pvault_3d::ClusterOrganicSupport::CoLocalizedValidatedOrganic
+            } else {
+                pvault_3d::ClusterOrganicSupport::Absent
+            };
+            let stats = build_cmm_summaries_for_component(&comp, mc, &eval_ctx);
+            if !stats.any_donor_changed {
+                continue;
+            }
+            let tpl_verdict =
+                pvault_3d::evaluate_holo_metal_coordination(mc, &stats.tpl_ms, support);
+            if !tpl_verdict.is_accepted() {
+                continue;
+            }
+            let qry_verdict =
+                pvault_3d::evaluate_holo_metal_coordination(mc, &stats.qry_ms, support);
+            if !qry_verdict.is_accepted() {
+                out.push(ExcisedActiveSiteEntry {
+                    kind: ExcisedActiveSiteKind::HoloMetalSite,
+                    template_accession: template_accession.to_owned(),
+                    site_label: code.as_str().to_owned(),
+                    retained_donors: stats.retained_donors,
+                    total_donors: stats.total_donors,
+                    spans: stats.spans,
+                });
+            }
+        }
+    }
+}
+
+/// Minimum mean `10 Å` `Cα` neighbor count corroborating a folded 3D catalytic pocket when a
+/// catalytic loop motif lacks direct α-helix/β-sheet DSSP assignment (rejects extended solvent-
+/// exposed `(G4S)n` linkers whose `mean_ca_10a <= 6`).
+const MIN_CATALYTIC_POCKET_CA_NEIGHBORS_10A: f32 = 12.0;
+
+fn is_3d_folded_catalytic_motif(p3d: &PrecomputedCluster3d, motif_atoms: &[u16]) -> bool {
+    let motif_indices: Vec<usize> = motif_atoms.iter().map(|&a| usize::from(a)).collect();
+    if compute_alkaline_mean_ca_neighbors_10a(&p3d.atoms0, &motif_indices, None)
+        >= MIN_CATALYTIC_POCKET_CA_NEIGHBORS_10A
+    {
+        return true;
+    }
+    let dssp_states = &p3d.dssp().states;
+    motif_atoms.iter().any(|&a| {
+        matches!(
+            dssp_states.get(usize::from(a)).copied(),
+            Some(SecondaryStructure::Helix | SecondaryStructure::Sheet)
+        )
+    })
+}
+
+fn detect_source_b_excised_catalytic_motifs<S: VaultStorage>(
+    res: &LazyActiveSiteResources<'_, S>,
+    template_accession: &str,
+    out: &mut Vec<ExcisedActiveSiteEntry>,
+) {
+    let slice = PolypeptideSlice::full_length(res.template_res);
+    let hits = pvault_query::prosite::scan_sequence_motifs(slice, None, false);
+    for hit in hits {
+        if hit.category != pvault_query::prosite::MotifCategory::Catalytic {
+            continue;
+        }
+        for span in &hit.spans {
+            let s0 = usize::from(span.start_1based().saturating_sub(1));
+            let e0 = usize::from(span.end_1based()).min(res.p3d.atoms0.len());
+            if s0 >= e0 {
+                continue;
+            }
+            let motif_atoms: Vec<u16> = (s0..e0).filter_map(|a| u16::try_from(a).ok()).collect();
+            let any_mapped = motif_atoms
+                .iter()
+                .any(|&a| res.proj.atom_to_construct_usize(usize::from(a)).is_some());
+            if any_mapped {
+                continue;
+            }
+            let scope = res.scope();
+            let all_in_globular_domain = motif_atoms.iter().all(|&a| {
+                scope
+                    .part
+                    .atom_domain
+                    .get(usize::from(a))
+                    .copied()
+                    .flatten()
+                    .is_some()
+            });
+            if !all_in_globular_domain
+                || !scope.is_site_scoped(&motif_atoms, res.proj)
+                || !is_3d_folded_catalytic_motif(res.p3d, &motif_atoms)
+            {
+                continue;
+            }
+            let motif_len = u16::try_from(motif_atoms.len()).unwrap_or(u16::MAX);
+            out.push(ExcisedActiveSiteEntry {
+                kind: ExcisedActiveSiteKind::CatalyticMotif,
+                template_accession: template_accession.to_owned(),
+                site_label: format!("{} ({})", hit.name, hit.id),
+                retained_donors: 0,
+                total_donors: motif_len,
+                spans: Vec::new(),
+            });
+        }
+    }
+}
+
+/// Detects template-side excised/mutated bio-metal coordination sites (Source A, `pct_id >= 85%`)
+/// and completely excised 3D-corroborated catalytic motifs (Source B, `pct_id >= 90%`) inside
+/// DOMAK-overlapped domains of an experimental `.p3d` template (`INV-CMM-1`, `0.0000` WT FPR).
+#[must_use]
+pub(crate) fn detect_excised_metal_or_catalytic_sites<S: VaultStorage>(
+    p3d_reader: Option<&StructureVaultReader<S>>,
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    win_slice: &[Residue],
+    residue_map: Option<&DomainResidueMap>,
+) -> Vec<ExcisedActiveSiteEntry> {
+    if !p3d
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental)
+        || p3d.atoms0.is_empty()
+        || win_slice.is_empty()
+    {
+        return Vec::new();
+    }
+    let active = p3d.active_3d_residues();
+    let template_res = &active[..p3d.atoms0.len().min(active.len())];
+    let cov = proj.projected_identity_and_coverage(template_res, win_slice, 0);
+    if cov.aligned_pairs == 0 || cov.pct_id_1d < MIN_EXCISED_METAL_TEMPLATE_ID_PCT {
+        return Vec::new();
+    }
+    // Zero-overhead O(1) WT fast-path: an intact 100%-ID alignment covering every template atom
+    // has zero excised or mutated template residues (`0.0000` WT FPR by monotonicity).
+    if cov.aligned_pairs >= template_res.len() && cov.pct_id_1d == 100 {
+        return Vec::new();
+    }
+    let template_accession = p3d
+        .resolved_3d
+        .primary_accession
+        .as_deref()
+        .unwrap_or("PDB");
+    let lazy_res = LazyActiveSiteResources::new(p3d_reader, p3d, template_res, proj);
+    let mut out = Vec::new();
+    detect_source_a_excised_metals(
+        &lazy_res,
+        win_slice,
+        residue_map,
+        template_accession,
+        &mut out,
+    );
+    // Source B only fires when a catalytic motif has 0 mapped atoms, impossible when every
+    // template residue is aligned (`aligned_pairs >= template_res.len()`).
+    if cov.pct_id_1d >= MIN_EXCISED_CATALYTIC_MOTIF_TEMPLATE_ID_PCT
+        && cov.aligned_pairs < template_res.len()
+    {
+        detect_source_b_excised_catalytic_motifs(&lazy_res, template_accession, &mut out);
+    }
+    out
+}

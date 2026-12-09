@@ -281,10 +281,15 @@ fn collect_class_experimental_pdb_map<S: VaultStorage>(
                 && let Some(pdb_id) =
                     parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
             {
-                // INV-TEMPLATE-UNIFIED-RESOLVER-1: restrict `cluster_rank == 0` strictly to
-                // exact/solved (`>= 95% ID, >= 90% cov`) direct hits so `< 95%`-ID homologs
-                // (rank 1) never falsely short-circuit bounded `.p3d.p1d` fallback.
-                let hit_rank = u16::from(!(hit.pct_id_1d >= 95 && hit.cov_query >= 90));
+                // INV-W9-SOLVED-TIER-BIDIR-4: restrict `cluster_rank == 0` strictly to
+                // bidirectional `AlreadySolved` direct hits so homologs/fragments (rank 1)
+                // never falsely short-circuit bounded `.p3d.p1d` fallback.
+                let hit_rank = u16::from(
+                    !crate::solved_tier::SolvedTemplateTier::classify_experimental(
+                        crate::solved_tier::TemplateCoverageMetrics::from_p3d_hit(hit),
+                    )
+                    .is_already_solved(),
+                );
                 upsert_class_pdb_rep(
                     p3d,
                     packed_table.as_ref(),
@@ -494,34 +499,9 @@ fn augment_class_pdb_maps_with_p1d_fallback(
     }
 }
 
-/// Closed 1-byte Phase-B monomer catalog solved tier replacing raw `Reverse<bool>` inside
-/// [`MonomerNoveltyHitRankKey`] (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-W4C-RANK-SSOT-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum MonomerCatalogSolvedTier {
-    /// Meets monomer `AlreadySolved` bar (`pct_id_1d >= 85 && cov_query >= 80`).
-    Solved = 0,
-    /// Homolog or partial-domain hit below the monomer solved bar.
-    HomologOrPartial = 1,
-}
-
-const _: () = assert!(core::mem::size_of::<MonomerCatalogSolvedTier>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<MonomerCatalogSolvedTier>>() == 1);
-
-impl MonomerCatalogSolvedTier {
-    #[inline]
-    const fn from_hit(pct_id_1d: u8, cov_query: u8) -> Self {
-        if pct_id_1d >= 85 && cov_query >= 80 {
-            Self::Solved
-        } else {
-            Self::HomologOrPartial
-        }
-    }
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct MonomerNoveltyHitRankKey {
-    solved_tier: MonomerCatalogSolvedTier,
+    solved_tier: crate::solved_tier::SolvedTemplateTier,
     authority: MonomerAuthorityTier,
     tie: TemplatePostIdentityTieKey,
     tm_milli: core::cmp::Reverse<i32>,
@@ -541,7 +521,9 @@ fn monomer_novelty_hit_rank_key(
     };
     let rk = TemplateRankKey::from_novelty_structural_hit(hit, Some(&view), Some(policy));
     MonomerNoveltyHitRankKey {
-        solved_tier: MonomerCatalogSolvedTier::from_hit(hit.pct_id_1d, hit.cov_query),
+        solved_tier: crate::solved_tier::SolvedTemplateTier::classify_experimental(
+            crate::solved_tier::TemplateCoverageMetrics::from_p3d_hit(hit),
+        ),
         authority: rk.monomer_authority_tier(),
         tie: rk.post_identity_tie_key(),
         tm_milli: core::cmp::Reverse(tm_milli_i32(hit.tm_score)),
@@ -550,14 +532,19 @@ fn monomer_novelty_hit_rank_key(
 }
 
 /// Returns `true` iff `hit` is a valid, clean (experimental, non-unmodeled, non-low-complexity)
-/// wwPDB chain meeting the monomer `AlreadySolved` identity and coverage bar
-/// (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-W1A-X-GUARD-3LAYER-2`, `INV-W4C-POLYALA-ENTROPY-4`).
+/// wwPDB chain meeting the bidirectional [`crate::solved_tier::SolvedTemplateTier::AlreadySolved`]
+/// bar (`INV-W9-SOLVED-TIER-BIDIR-4`, `INV-W4C-TEMPLATE-CATALOG-3`).
 pub(crate) fn is_solved_experimental_hit(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     packed_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
     hit: &P3dStructuralSearchHitDto,
 ) -> bool {
-    if !passes_monomer_pdb_novelty_floor(hit) || hit.pct_id_1d < 85 || hit.cov_query < 80 {
+    if !passes_monomer_pdb_novelty_floor(hit)
+        || !crate::solved_tier::SolvedTemplateTier::classify_experimental(
+            crate::solved_tier::TemplateCoverageMetrics::from_p3d_hit(hit),
+        )
+        .is_already_solved()
+    {
         return false;
     }
     if parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id).is_none() {
@@ -732,8 +719,10 @@ fn has_already_solved_exact_shared_stem_in_hits(
     has_shared_stem_with_distinct_cids(classes.len(), |cls_idx, emit| {
         for &c_idx in &classes[cls_idx] {
             for hit in per_chain_hits.hits_for_chain(c_idx) {
-                if hit.pct_id_1d >= 95
-                    && hit.cov_query >= 90
+                if crate::solved_tier::SolvedTemplateTier::classify_experimental(
+                    crate::solved_tier::TemplateCoverageMetrics::from_p3d_hit(hit),
+                )
+                .is_already_solved()
                     && let Some(pdb_id) =
                         parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
                     && let Some(cid) = P3dChainId::new(hit.chain_id)

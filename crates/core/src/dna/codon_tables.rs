@@ -21,7 +21,6 @@ use super::transl_tables::{
     CODON_IDX_TGG, CODON_STOP_BYTE, DnaTranslTable, TRANSL_TABLE_1, canonical_aa_index_const,
     encode_codon, is_stop_codon,
 };
-use crate::biophysics::EffectiveExpressionHost;
 use crate::types::Residue;
 use serde::{Deserialize, Serialize};
 
@@ -162,17 +161,16 @@ impl DnaCodonHost {
         }
     }
 
-    /// Maps an audit [`EffectiveExpressionHost`] onto its canonical default `CoCoPUTs` host table.
+    /// Maps an explicit [`crate::biophysics::ExpressionHost`] onto its canonical default
+    /// `CoCoPUTs` host table (`INV-W9-EXPLICIT-HOST-3`; omits `Unspecified` fallback).
     #[inline]
     #[must_use]
-    pub const fn from_effective_host(host: EffectiveExpressionHost) -> Self {
+    pub const fn from_host(host: crate::biophysics::ExpressionHost) -> Self {
         match host {
-            EffectiveExpressionHost::EColi => Self::EColiK12,
-            EffectiveExpressionHost::Mammalian | EffectiveExpressionHost::Unspecified => {
-                Self::Hek293
-            }
-            EffectiveExpressionHost::Insect => Self::Sf9,
-            EffectiveExpressionHost::Yeast => Self::SCerevisiae,
+            crate::biophysics::ExpressionHost::EColi => Self::EColiK12,
+            crate::biophysics::ExpressionHost::Mammalian => Self::Hek293,
+            crate::biophysics::ExpressionHost::Insect => Self::Sf9,
+            crate::biophysics::ExpressionHost::Yeast => Self::SCerevisiae,
         }
     }
 

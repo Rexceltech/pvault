@@ -24,8 +24,8 @@ pub use optimizer::{
     DIRECT_REPEAT_MIN_LEN, DnaEditReason, DnaEditSpanDto, DnaOptimizationResultDto,
     DnaOptimizeConfig, DnaOptimizeInput, DnaQcMetricsDto, EXTRA_KNOWN_ENZYMES,
     FIVE_PRIME_REGION_BP, HOMOPOLYMER_HAZARD_LEN, LOCAL_GC_WINDOW_BP, MAX_DNA_OPTIMIZE_AA,
-    RestrictionSiteSpec, default_restriction_sites, evaluate_dna_qc, optimize_coding_dna,
-    resolve_avoid_enzymes,
+    RestrictionSiteSpec, collect_unresolved_qc_hazard_codon_spans, default_restriction_sites,
+    evaluate_dna_qc, optimize_coding_dna, resolve_avoid_enzymes,
 };
 pub use orf::{
     CleanedNucleotideInput, DnaBpSpan1, DnaReadingFrame, DnaTranslationMetadataDto,

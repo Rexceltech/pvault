@@ -445,7 +445,6 @@ const STAGE2_EXACT_PROBE_CLUSTER_WINDOW: usize = 64;
 /// intact higher-identity Syncmer leader (`matched[0]`) to a fragment/degraded-centroid cluster
 /// solely because the exact wild-type member was clustered under a truncated representative.
 const FRAGMENT_GUARD_COV_LOSS_PP: u8 = 10;
-const FRAGMENT_GUARD_ID_LOSS_PP: u8 = 15;
 const FRAGMENT_GUARD_EXACT_MIN_COV: u8 = 80;
 const FRAGMENT_GUARD_SYNCMER_INTACT_COV: u8 = 85;
 
@@ -1095,9 +1094,12 @@ fn seed_empty_chains_from_parent(
     Ok(false)
 }
 
-/// Returns `true` iff `exact_hit`'s cluster centroid is strictly fragmented or severely degraded
-/// relative to `syncmer_top` (`INV-SEAM-STAGE1C-BRIDGE-4`).
+/// Returns `true` iff `exact_hit`'s cluster centroid is strictly fragmented relative to
+/// `syncmer_top` (`INV-SEAM-STAGE1C-BRIDGE-4`, `INV-W9-EXACT-VAULT-PARITY-9`).
 ///
+/// Restricted strictly to coverage/fragment degradation so an intact full-length exact-member
+/// cluster (e.g. `P00918` cluster `8005399` or `P07203` cluster `6142567`) is never displaced by
+/// a sister cluster solely because an arbitrary `UniRef30` centroid has higher 1D identity.
 /// Harmonizes with `RW-14` (`INV-PR4-TIEBAND-STAB-2`): never blocks promoting a deep evolutionary
 /// exact-member cluster (`member_count >= 16` and `>= 4x` leader depth) over a shallow
 /// (`member_count < 16`) Syncmer leader so WT and 1-aa mutants converge onto the same deep cluster.
@@ -1118,10 +1120,6 @@ fn is_fragment_or_degraded_centroid_relative_to(
         .cov_query
         .saturating_add(FRAGMENT_GUARD_COV_LOSS_PP)
         < syncmer_top.cov_query
-        || exact_hit
-            .pct_id_to_query
-            .saturating_add(FRAGMENT_GUARD_ID_LOSS_PP)
-            < syncmer_top.pct_id_to_query
         || (exact_hit.cov_query < FRAGMENT_GUARD_EXACT_MIN_COV
             && syncmer_top.cov_query >= FRAGMENT_GUARD_SYNCMER_INTACT_COV)
 }

@@ -5,12 +5,14 @@ mod complex_novelty;
 mod pairing_and_cofactors;
 mod templates;
 
-#[cfg(test)]
-pub(crate) use complex_novelty::format_homolog_complex_novelty_note;
 pub(crate) use complex_novelty::{
     MAX_WIRE_SHARED_PDB_ASSEMBLIES, assembly_covered_chain_subset,
-    find_unbridged_membrane_soluble_chains, rank_monomer_pdb_novelty_hit_indices,
-    reconcile_post_stage2_novelty, select_subset_diverse_wire_assemblies,
+    find_unbridged_membrane_soluble_chains, reconcile_post_stage2_novelty,
+    select_subset_diverse_wire_assemblies,
+};
+#[cfg(test)]
+pub(crate) use complex_novelty::{
+    format_homolog_complex_novelty_note, rank_monomer_pdb_novelty_hit_indices,
 };
 #[cfg(test)]
 pub(crate) use pairing_and_cofactors::classify_chain_conflict_compartment_from_summary;
@@ -57,16 +59,19 @@ const MONOMER_NOVELTY_SHORT_MIN_PCT_ID: u8 = 50;
 pub(super) const MIN_PDB_NOVELTY_COV_QUERY: u8 = 1;
 
 /// Returns `true` iff a monomer experimental PDB hit meets the non-zero query-coverage floor
-/// (`cov_query >= 1%`) AND either the `AlreadySolved` identity/coverage bar
-/// (`pct_id >= 85 && cov >= 80`), the `Xu & Zhang (2010)` same-fold structural threshold
-/// (`tm_score >= 0.50 && aln_len >= 30`), or the `Rost (1999)` high-identity short-alignment
-/// threshold (`aln_len >= 20 && pct_id >= 50`).
+/// (`cov_query >= 1%`) AND either the bidirectional [`crate::solved_tier::SolvedTemplateTier`]
+/// `AlreadySolved` bar (`pct_id >= 95 && cov_query >= 80 && cov_target >= 80`), the
+/// `Xu & Zhang (2010)` same-fold structural threshold (`tm_score >= 0.50 && aln_len >= 30`), or
+/// the `Rost (1999)` high-identity short-alignment threshold (`aln_len >= 20 && pct_id >= 50`).
 #[inline]
 pub(crate) fn passes_monomer_pdb_novelty_floor(hit: &P3dStructuralSearchHitDto) -> bool {
     if hit.cov_query < MIN_PDB_NOVELTY_COV_QUERY {
         return false;
     }
-    let already_solved = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
+    let already_solved = crate::solved_tier::SolvedTemplateTier::classify_experimental(
+        crate::solved_tier::TemplateCoverageMetrics::from_p3d_hit(hit),
+    )
+    .is_already_solved();
     let same_fold_tm = hit.tm_score.is_finite()
         && hit.tm_score >= MONOMER_NOVELTY_MIN_TM_SCORE
         && hit.aln_len >= MONOMER_NOVELTY_MIN_ALIGNED_LEN;

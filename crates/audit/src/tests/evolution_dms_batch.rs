@@ -558,6 +558,7 @@ fn complex_cov_range_formatting() {
                 template_accession: "1FIN_A".to_owned(),
                 pct_id_1d: 99,
                 cov_query: 100,
+                cov_target: 100,
                 tm_score: 0.98,
             },
             PdbSubunitMappingDto {
@@ -566,6 +567,7 @@ fn complex_cov_range_formatting() {
                 template_accession: "1FIN_B".to_owned(),
                 pct_id_1d: 99,
                 cov_query: 60,
+                cov_target: 60,
                 tm_score: 0.96,
             },
         ],
@@ -5775,6 +5777,7 @@ fn chainsaw_item19_shared_pdb_assembly_coverage_weighted_ranking_and_diversity()
                 template_accession: format!("{pdb_id}_A"),
                 pct_id_1d: 95,
                 cov_query: cov,
+                cov_target: cov,
                 tm_score: tm,
             },
             PdbSubunitMappingDto {
@@ -5783,6 +5786,7 @@ fn chainsaw_item19_shared_pdb_assembly_coverage_weighted_ranking_and_diversity()
                 template_accession: format!("{pdb_id}_B"),
                 pct_id_1d: 95,
                 cov_query: cov,
+                cov_target: cov,
                 tm_score: tm,
             },
         ],

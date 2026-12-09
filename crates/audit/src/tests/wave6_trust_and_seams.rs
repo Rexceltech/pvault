@@ -82,7 +82,7 @@ fn wave6_p0_2_reverse_strand_orf_observation_vs_no_forward_start_codon_conflict(
     let rc_fasta = format!(">RC_INSERT\n{rc_str}\n");
     let mut q_rc = ConstructAuditQuery::new(&rc_fasta);
     q_rc.dna_input_mode = DnaInputMode::LongestOrf;
-    q_rc.host = ExpressionHost::Mammalian;
+    q_rc.host = Some(ExpressionHost::Mammalian);
     let rep_rc = h.service.audit_construct(&q_rc).expect("audit rc");
     assert!(rep_rc.has_observation_code(AuditObservationCode::ReverseStrandOrfSelected));
     assert!(
@@ -96,7 +96,7 @@ fn wave6_p0_2_reverse_strand_orf_observation_vs_no_forward_start_codon_conflict(
     let gtg_cds = format!(">GTG_START\nGTG{gtg_body}TAA\n");
     let mut q_gtg = ConstructAuditQuery::new(&gtg_cds);
     q_gtg.dna_input_mode = DnaInputMode::LongestOrf;
-    q_gtg.host = ExpressionHost::Mammalian;
+    q_gtg.host = Some(ExpressionHost::Mammalian);
     let rep_gtg = h.service.audit_construct(&q_gtg).expect("audit gtg");
     assert!(rep_gtg.has_observation_code(AuditObservationCode::ReverseStrandOrfSelected));
     let no_fwd = rep_gtg
@@ -293,6 +293,7 @@ fn wave6_p1_5_and_p1_6_novelty_ssot_composite_note_and_homology_tier() {
                 template_accession: "1GFL_A".to_owned(),
                 pct_id_1d: 99,
                 cov_query: 70,
+                cov_target: 70,
                 tm_score: 0.98,
             }],
             max_pct_id_1d: 99,
@@ -385,8 +386,8 @@ fn wave6_b2_b3_b4_and_p2_9_host_skip_organelle_leader_wording_and_post_cleavage_
 
     let tem_fasta = format!(">T\n{TEM1_FULL_286}\n");
     let q_auto = ConstructAuditQuery::new(&tem_fasta);
-    let rep_auto = h.service.audit_construct(&q_auto).expect("auto");
-    assert!(!rep_auto.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped));
+    let rep_auto = h.service.audit_construct(&q_auto).expect("omitted host");
+    assert!(rep_auto.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped));
     if let Some(mp) = rep_auto
         .skipped
         .iter()
@@ -400,9 +401,9 @@ fn wave6_b2_b3_b4_and_p2_9_host_skip_organelle_leader_wording_and_post_cleavage_
     }
 
     let mut q_yeast = ConstructAuditQuery::new(&tem_fasta);
-    q_yeast.host = ExpressionHost::Yeast;
+    q_yeast.host = Some(ExpressionHost::Yeast);
     let rep_yeast = h.service.audit_construct(&q_yeast).expect("yeast");
-    assert!(rep_yeast.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped));
+    assert!(!rep_yeast.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped));
 
     let mut q_sec = ConstructAuditQuery::new(&tem_fasta);
     q_sec.intent = ConstructCompartmentIntent::Secreted;

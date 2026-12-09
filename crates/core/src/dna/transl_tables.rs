@@ -92,18 +92,17 @@ impl DnaTranslTable {
     }
 
     /// Deterministically selects `Bacterial11` strictly when the caller explicitly requested
-    /// `ExpressionHost::EColi`, and `Standard1` (`ATG`-only) for `Auto`, `Mammalian`, `Insect`,
-    /// and `Yeast` so eukaryotic cDNAs under `host: "auto"` are never silently initiated at
-    /// upstream `GTG`/`TTG` codons (`INV-W8-5`).
+    /// `Some(ExpressionHost::EColi)`, and `Standard1` (`ATG`-only) when `host` is omitted (`None`)
+    /// or eukaryotic (`Mammalian`, `Insect`, `Yeast`) (`INV-W8-5`, `INV-W9-EXPLICIT-HOST-3`).
     #[inline]
     #[must_use]
-    pub const fn from_requested_host(host: ExpressionHost) -> Self {
+    pub const fn from_requested_host(host: Option<ExpressionHost>) -> Self {
         match host {
-            ExpressionHost::EColi => Self::Bacterial11,
-            ExpressionHost::Auto
-            | ExpressionHost::Mammalian
-            | ExpressionHost::Insect
-            | ExpressionHost::Yeast => Self::Standard1,
+            Some(ExpressionHost::EColi) => Self::Bacterial11,
+            None
+            | Some(ExpressionHost::Mammalian | ExpressionHost::Insect | ExpressionHost::Yeast) => {
+                Self::Standard1
+            }
         }
     }
 

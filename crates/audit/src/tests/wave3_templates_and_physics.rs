@@ -153,7 +153,7 @@ fn wave4a_cut1_literal_experimental_coordinates_and_predicted_self_floors() {
         q_non_glob.clone(),
     );
     let model_ext = make_domain_model(&seq, pred_ext, false);
-    let spans_ext = model_ext.compute_unmodeled_3d_spans(len, None);
+    let spans_ext = model_ext.compute_unmodeled_3d_spans(len, None, None);
     assert_eq!(
         spans_ext,
         vec![ConstructSpan1::from_raw_1based(61, 120).expect("span")],
@@ -173,7 +173,9 @@ fn wave4a_cut1_literal_experimental_coordinates_and_predicted_self_floors() {
     );
     let model_glob = make_domain_model(&seq, pred_glob, false);
     assert!(
-        model_glob.compute_unmodeled_3d_spans(len, None).is_empty(),
+        model_glob
+            .compute_unmodeled_3d_spans(len, None, None)
+            .is_empty(),
         "GlobularCompact predicted chain must preserve canonical pLDDT < 50 cutoff"
     );
 
@@ -190,7 +192,9 @@ fn wave4a_cut1_literal_experimental_coordinates_and_predicted_self_floors() {
     );
     let model_nmr = make_domain_model(&seq, nmr_ext, false);
     assert!(
-        model_nmr.compute_unmodeled_3d_spans(len, None).is_empty(),
+        model_nmr
+            .compute_unmodeled_3d_spans(len, None, None)
+            .is_empty(),
         "Experimental NMR template with all finite Cα mapped must have 0 unmodeled_3d_spans"
     );
 }
@@ -750,7 +754,7 @@ fn wave4a_cut1_disulfide_locked_nmr_core_preserves_intact_folded_regime() {
     );
     assert!(
         out.structural_model
-            .compute_unmodeled_3d_spans(seq.len(), None)
+            .compute_unmodeled_3d_spans(seq.len(), None, None)
             .is_empty(),
         "ExperimentalNmr with all finite Cα mapped must emit zero unmodeled_3d_spans"
     );
@@ -1132,7 +1136,7 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
     );
     let unmodeled = unified
         .structural_model
-        .compute_unmodeled_3d_spans(len, None);
+        .compute_unmodeled_3d_spans(len, None, None);
     assert!(
         !unmodeled
             .iter()

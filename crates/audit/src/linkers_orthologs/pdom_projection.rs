@@ -554,6 +554,51 @@ impl PdomBatchRanker {
         }
     }
 
+    fn same_truncation_locus(
+        a: &FullLengthParentTruncation,
+        b: &FullLengthParentTruncation,
+    ) -> bool {
+        match (a.locus, b.locus) {
+            (Some(la), Some(lb)) => la.overlaps(lb),
+            _ => {
+                a.truncation.family_label.is_some()
+                    && a.truncation.family_label == b.truncation.family_label
+            }
+        }
+    }
+
+    /// Aggregates per-member full-length truncations by construct domain locus / Pfam family,
+    /// retaining the highest-authority, maximum-retained (`mapped_aa`) representative per locus
+    /// so a divergent cluster member's partial match never overwrites a high-identity parent's
+    /// true retained length (`INV-W9-SPAN-DISJOINT-8`, e.g., `CA2 1..150`).
+    fn collapse_per_locus_best_truncations(
+        entries: &[FullLengthParentTruncation],
+    ) -> Vec<FullLengthParentTruncation> {
+        let mut grouped: Vec<FullLengthParentTruncation> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(slot) = grouped
+                .iter_mut()
+                .find(|cur| Self::same_truncation_locus(cur, entry))
+            {
+                let incoming_better = (
+                    entry.parent_authority,
+                    entry.truncation.mapped_aa,
+                    entry.truncation.family_p50_aa,
+                ) > (
+                    slot.parent_authority,
+                    slot.truncation.mapped_aa,
+                    slot.truncation.family_p50_aa,
+                );
+                if incoming_better {
+                    *slot = entry.clone();
+                }
+            } else {
+                grouped.push(entry.clone());
+            }
+        }
+        grouped
+    }
+
     fn adopt_truncation(
         winner: &mut PdomProjectionResult,
         locus: Option<ConstructSpan1>,
@@ -572,15 +617,18 @@ impl PdomBatchRanker {
         let Some((_, mut winner)) = self.best else {
             return PdomProjectionResult::default();
         };
-        // Case A: all candidates produced 0 spans — preserve worst full-length-parent truncation.
+        let collapsed = Self::collapse_per_locus_best_truncations(&self.full_length_truncations);
+        // Case A: all candidates produced 0 spans — preserve worst distinct-locus truncation
+        // using per-locus max retained `mapped_aa` (`INV-W9-SPAN-DISJOINT-8`).
         if winner.spans.is_empty() {
             winner.has_canonical_bounds |= self.any_has_canonical_bounds;
-            let mut adopted = false;
-            for entry in &self.full_length_truncations {
-                Self::adopt_truncation(&mut winner, entry.locus, &entry.truncation);
-                adopted = true;
-            }
-            if !adopted && let Some((loc, tr)) = self.fallback_any_truncation {
+            if !collapsed.is_empty() {
+                winner.truncated_domain = None;
+                winner.truncated_locus = None;
+                for entry in &collapsed {
+                    Self::adopt_truncation(&mut winner, entry.locus, &entry.truncation);
+                }
+            } else if let Some((loc, tr)) = self.fallback_any_truncation {
                 Self::adopt_truncation(&mut winner, loc, &tr);
             }
             return winner;
@@ -598,7 +646,7 @@ impl PdomBatchRanker {
                     && entry.parent_authority > winner_auth
                     && sp.span.len() < usize::from(entry.truncation.family_p50_aa))
         };
-        for entry in &self.full_length_truncations {
+        for entry in &collapsed {
             let retain = match entry.locus {
                 Some(loc) => {
                     let mut overlapped_any = false;

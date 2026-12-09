@@ -862,7 +862,9 @@ impl ChainCoverageTier {
 
 /// 5-level effective structural accuracy tier decoupling atomic geometry quality from experimental
 /// vs. predicted origin (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-P3D-COVERAGE-TIER-PRIORITY`):
-/// `HighResExperimental (<= 2.50 Å) < MediumResExperimental (2.51..3.20 Å) < HighConfidencePredicted (pLDDT >= 70) < LowResOrNmrExperimental (> 3.20 Å / NMR) < LowConfidencePredicted (pLDDT < 70)`.
+/// `HighResExperimental (<= 2.50 Å) < MediumResExperimental (2.51..3.20 Å) < HighConfidencePredicted (pLDDT >= 70) < UsableSidechainLowResOrNmrExperimental (3.21..3.50 Å / NMR) < UnresolvedSidechainLowResExperimental (> 3.50 Å) < LowConfidencePredicted (pLDDT < 70)`.
+///
+/// Strictly runtime-only ranking enum (never persisted on disk in `.p3d`; `re_ingest_required = false`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StructuralAccuracyTier {
@@ -872,10 +874,14 @@ pub enum StructuralAccuracyTier {
     MediumResExperimental = 1,
     /// High-confidence predicted model (AFDB / `AlphaFold` / Boltz / `ESMFold`, `mean_plddt >= 70`).
     HighConfidencePredicted = 2,
-    /// Low-resolution experimental (`> 3.20 Å`, e.g., `6XRE_M`) or NMR / unannotated (`res == 0`, e.g., `1XQ8_A`).
-    LowResOrNmrExperimental = 3,
+    /// Experimental structure with usable sidechain authority (`3.20 < resolution <= 3.50 Å` or
+    /// NMR / unannotated `res == 0`, e.g., `1XQ8_A`; Pintilie et al. 2020).
+    UsableSidechainLowResOrNmrExperimental = 3,
+    /// Low-resolution experimental cryo-EM / X-ray (`> 3.50 Å`, e.g., `6KN8_P`, `7UTL_a`) where
+    /// sidechain rotamers are unresolved (`SidechainAuthority::AbstainLowRes`).
+    UnresolvedSidechainLowResExperimental = 4,
     /// Low-confidence or unannotated predicted model (`mean_plddt < 70`).
-    LowConfidencePredicted = 4,
+    LowConfidencePredicted = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<StructuralAccuracyTier>() == 1);
@@ -886,6 +892,9 @@ impl StructuralAccuracyTier {
     pub const HIGH_RES_MAX_HUNDREDTHS: u16 = 250;
     /// Maximum experimental resolution (`3.20 Å = 320` hundredths) qualifying for [`Self::MediumResExperimental`].
     pub const MEDIUM_RES_MAX_HUNDREDTHS: u16 = 320;
+    /// Maximum experimental resolution (`3.50 Å = 350` hundredths) retaining atomic sidechain authority
+    /// (`Pintilie et al. 2020`, `INV-W9-TEMPLATE-RANK-ISOLATION-6`).
+    pub const USABLE_SIDECHAIN_MAX_HUNDREDTHS: u16 = 350;
     /// Minimum predicted `mean_plddt` (`70`) qualifying for [`Self::HighConfidencePredicted`].
     pub const HIGH_CONF_PLDDT_MIN: u8 = 70;
 
@@ -905,10 +914,14 @@ impl StructuralAccuracyTier {
                 && res_hundredths <= Self::MEDIUM_RES_MAX_HUNDREDTHS
             {
                 (Self::MediumResExperimental, res_hundredths)
-            } else if res_hundredths > Self::MEDIUM_RES_MAX_HUNDREDTHS {
-                (Self::LowResOrNmrExperimental, res_hundredths)
+            } else if res_hundredths > Self::MEDIUM_RES_MAX_HUNDREDTHS
+                && res_hundredths <= Self::USABLE_SIDECHAIN_MAX_HUNDREDTHS
+            {
+                (Self::UsableSidechainLowResOrNmrExperimental, res_hundredths)
+            } else if res_hundredths > Self::USABLE_SIDECHAIN_MAX_HUNDREDTHS {
+                (Self::UnresolvedSidechainLowResExperimental, res_hundredths)
             } else {
-                (Self::LowResOrNmrExperimental, u16::MAX)
+                (Self::UsableSidechainLowResOrNmrExperimental, u16::MAX)
             }
         } else {
             match mean_plddt {
@@ -926,7 +939,10 @@ impl StructuralAccuracyTier {
     pub const fn is_experimental(self) -> bool {
         matches!(
             self,
-            Self::HighResExperimental | Self::MediumResExperimental | Self::LowResOrNmrExperimental
+            Self::HighResExperimental
+                | Self::MediumResExperimental
+                | Self::UsableSidechainLowResOrNmrExperimental
+                | Self::UnresolvedSidechainLowResExperimental
         )
     }
 }

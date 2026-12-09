@@ -276,12 +276,13 @@ fn append_endogenous_protease_liability_diagnostics(
             .map(|m| m.display.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        // Native wild-type SEA-domain autoproteolysis stays an observation (`0.0000` WT FPR).
         out.emit_observation(AuditObservationDto::for_chain(
             chain.chain_id,
             spans,
-            AuditObservationCode::EndogenousProteaseCleavageSite,
+            AuditObservationCode::NativeAutoproteolyticMotif,
             format!(
-                "{} internal autoproteolytic processing motif(s) detected: {summary}.",
+                "{} native autoproteolytic processing motif(s) detected: {summary}.",
                 actionable_hits.len()
             ),
         ));
@@ -297,12 +298,12 @@ fn append_endogenous_protease_liability_diagnostics(
             .map(|m| m.display.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        out.emit_observation(AuditObservationDto::for_chain(
+        out.emit_conflict(AuditConflictDto::for_chain(
             chain.chain_id,
             spans,
-            AuditObservationCode::EndogenousProteaseCleavageSite,
+            AuditConflictCode::EndogenousProteaseCleavageSite,
             format!(
-                "{} secretory Furin/PCSK endoprotease cleavage motif(s) (R-x-[RK]-R-{{P}}; Duckert et al., 2004) detected in engineered linker: {summary}.",
+                "{} secretory Furin/PCSK endoprotease cleavage motif(s) (R-x-[RK]-R-{{P}}; Duckert et al., 2004) detected in engineered linker under explicit eukaryotic host: {summary}; Golgi cleavage will sever the fusion.",
                 furin_hits.len()
             ),
         ));
@@ -345,10 +346,10 @@ fn append_internal_tag_protease_collision_diagnostics(
         .collect::<Vec<_>>()
         .join(", ");
     let protease_names = colliding_proteases.join(" / ");
-    out.emit_observation(AuditObservationDto::for_chain(
+    out.emit_conflict(AuditConflictDto::for_chain(
         chain.chain_id,
         spans,
-        AuditObservationCode::EndogenousProteaseCleavageSite,
+        AuditConflictCode::EndogenousProteaseCleavageSite,
         format!(
             "Internal cargo protease motif {summary} collides with engineered {protease_names} tag cleavage ({active_protease_site}); enzymatic tag removal will cleave inside the mature polypeptide."
         ),
@@ -423,9 +424,8 @@ fn incompatible_canonical_leader(
     policy: AuditPolicyContext,
 ) -> Option<ExpressionLeaderKind> {
     let leader = chain.cleavage_profile.as_ref()?.canonical_leader?;
-    let host = policy.host;
-    (host != pvault_core::biophysics::ExpressionHost::Auto && host != leader.expected_host())
-        .then_some(leader)
+    let host = policy.host?;
+    (host != leader.expected_host()).then_some(leader)
 }
 
 fn emit_host_expression_incompatibility_conflict(
@@ -435,6 +435,9 @@ fn emit_host_expression_incompatibility_conflict(
     span: Option<ConstructSpan1>,
     out: &mut DiagnosticSink,
 ) {
+    let Some(host) = policy.host else {
+        return;
+    };
     let expected = leader.expected_host();
     out.emit_conflict(AuditConflictDto::for_chain_span(
         chain_id,
@@ -444,7 +447,7 @@ fn emit_host_expression_incompatibility_conflict(
             "Canonical {} secretory leader ({} host) is incompatible with explicit target expression host {}; translocation and signal-peptidase processing are host-specific.",
             leader.display_label(),
             expected.display_label(),
-            policy.host.display_label(),
+            host.display_label(),
         ),
     ));
 }
@@ -934,31 +937,19 @@ pub(super) fn append_low_complexity_homopolymer_diagnostic(
     }
 }
 
-/// Emits `HOST_COMPATIBILITY_SKIPPED` once per report whenever an explicit `host != Auto` was
-/// requested (`B2`) OR under `host == Auto && intent == Secreted` when a secretory processing
-/// context (active signal peptide or secreted proprotein context) is present (`B4`, `INV-W8-10`).
+/// Emits `HOST_COMPATIBILITY_SKIPPED` strictly when `host` was omitted (`None`), guaranteeing
+/// `audit_checks.leader_and_host == NotEvaluated` with zero permanent PTM boilerplate when an
+/// explicit `host` is supplied (`INV-W9-EXPLICIT-HOST-3`, `INV-W9-SKIPPED-BIJECTION-2`).
 pub(crate) fn emit_host_compatibility_skipped(
-    host: pvault_core::biophysics::ExpressionHost,
-    intent: ConstructCompartmentIntent,
-    has_secretory_processing_context: bool,
+    host: Option<pvault_core::biophysics::ExpressionHost>,
     out: &mut DiagnosticSink,
 ) {
-    if host == pvault_core::biophysics::ExpressionHost::Auto {
-        if intent == ConstructCompartmentIntent::Secreted && has_secretory_processing_context {
-            out.emit_skipped_complex(
-                AuditSkippedCode::HostCompatibilitySkipped,
-                "Secretory propeptide/prohormone proteolytic processing (Furin, PC1/3, PC2, carboxypeptidase E) and host-specific secretory PTMs are not modeled under host 'auto'; specify an explicit expression host to enable canonical leader compatibility checks.".to_owned(),
-            );
-        }
-        return;
+    if host.is_none() {
+        out.emit_skipped_complex(
+            AuditSkippedCode::HostCompatibilitySkipped,
+            "Expression host was not specified; host-specific bacterial/eukaryotic leader compatibility and codon optimization checks were skipped (specify host 'e_coli', 'mammalian', 'insect', or 'yeast' to evaluate).".to_owned(),
+        );
     }
-    out.emit_skipped_complex(
-        AuditSkippedCode::HostCompatibilitySkipped,
-        format!(
-            "Host '{host_label}' governs codon optimization, translation table selection, and canonical bacterial/eukaryotic leader checks only; host-specific PTM/glycosylation patterns, disulfide isomerase capacity, chaperone folding, and prohormone proteolytic processing are not modeled.",
-            host_label = host.as_str(),
-        ),
-    );
 }
 
 /// Returns the 1-based cleavage end of an active Sec/SPI signal peptide (either a canonical

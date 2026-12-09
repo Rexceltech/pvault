@@ -129,11 +129,11 @@ fn make_ideal_p3d_chain(
 fn make_query(
     fasta: &str,
     intent: ConstructCompartmentIntent,
-    host: ExpressionHost,
+    host: impl Into<Option<ExpressionHost>>,
 ) -> ConstructAuditQuery<'_> {
     let mut q = ConstructAuditQuery::new(fasta);
     q.intent = intent;
-    q.host = host;
+    q.host = host.into();
     q
 }
 
@@ -495,7 +495,7 @@ fn canary_req3_experimental_3d_overhang_reports_factual_unmodeled_3d_spans() {
         .audit_construct(&make_query(
             &format!(">SOD2_apo\n{sod2_full}"),
             ConstructCompartmentIntent::Cytosolic,
-            ExpressionHost::Auto,
+            None,
         ))
         .expect("audit apo");
     assert_coherent("sod2_apo", &rep_apo);

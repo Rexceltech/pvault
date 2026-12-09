@@ -922,7 +922,9 @@ fn canary_rw5_rw14_spcas9_repeats_primers_and_summary_dna_compaction() {
         rev.tm_c
     );
 
-    let mut q_sum = ConstructAuditQuery::new(&cas9_fa).with_emit_dna(true);
+    let mut q_sum = ConstructAuditQuery::new(&cas9_fa)
+        .with_host(ExpressionHost::EColi)
+        .with_emit_dna(true);
     q_sum.detail = AuditDetailLevel::Summary;
     q_sum.dna_input_mode = DnaInputMode::Off;
     q_sum.emit_dna = DnaEmitMode::from_bool(true);

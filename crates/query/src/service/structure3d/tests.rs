@@ -645,11 +645,11 @@ fn template_rank_key_five_level_accuracy_tier_ordering() {
     );
     assert_eq!(
         k_nmr.authority.pre_species.accuracy_tier,
-        StructuralAccuracyTier::LowResOrNmrExperimental
+        StructuralAccuracyTier::UsableSidechainLowResOrNmrExperimental
     );
     assert_eq!(
         k_em46.authority.pre_species.accuracy_tier,
-        StructuralAccuracyTier::LowResOrNmrExperimental
+        StructuralAccuracyTier::UnresolvedSidechainLowResExperimental
     );
     assert_eq!(
         k_afdb_lo.authority.pre_species.accuracy_tier,
@@ -664,8 +664,8 @@ fn template_rank_key_five_level_accuracy_tier_ordering() {
             && k_x18_mut99 < k_x30
             && k_x30 < k_afdb_hi
             && k_afdb_hi < k_nmr
-            && k_nmr < k_afdb_lo
-            && k_afdb_hi < k_em46
+            && k_nmr < k_em46
+            && k_em46 < k_afdb_lo
     );
 }
 
@@ -778,7 +778,7 @@ fn template_rank_key_modality_pure_quality_and_degenerate_resolutions() {
         });
         assert_eq!(
             k.authority.pre_species.accuracy_tier,
-            StructuralAccuracyTier::LowResOrNmrExperimental
+            StructuralAccuracyTier::UsableSidechainLowResOrNmrExperimental
         );
         assert_eq!(k.tie.resolution_hundredths_key, u16::MAX);
     }

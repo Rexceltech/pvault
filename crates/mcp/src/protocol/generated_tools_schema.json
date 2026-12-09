@@ -329,9 +329,8 @@
             "type": "boolean"
           },
           "host": {
-            "description": "Expression host (codon tables & canonical leaders only; PTMs/chaperones unmodeled; default: auto).",
+            "description": "Optional expression host (codon tables & canonical leaders only; omit to skip host checks).",
             "enum": [
-              "auto",
               "e_coli",
               "mammalian",
               "insect",

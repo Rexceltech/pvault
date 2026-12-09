@@ -31,10 +31,10 @@ pub(crate) fn cpos(v: u16) -> ConstructPos1 {
 
 pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<String> {
     let mut errs = Vec::new();
-    if rep.conflicts.len() != rep.conflict_count {
+    if rep.conflicts.len() != rep.detected_conflicts {
         errs.push(format!(
-            "conflict_count {} != {}",
-            rep.conflict_count,
+            "detected_conflicts {} != {}",
+            rep.detected_conflicts,
             rep.conflicts.len()
         ));
     }
@@ -52,6 +52,26 @@ pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<Stri
             rep.skipped.len()
         ));
     }
+    let exp_partial = rep.audit_checks.partial_checks();
+    if rep.partial_checks != exp_partial {
+        errs.push(format!(
+            "partial_checks {} != ledger {}",
+            rep.partial_checks, exp_partial
+        ));
+    }
+    let exp_not_eval = rep.audit_checks.not_evaluated_checks();
+    if rep.not_evaluated_checks != exp_not_eval {
+        errs.push(format!(
+            "not_evaluated_checks {} != ledger {}",
+            rep.not_evaluated_checks, exp_not_eval
+        ));
+    }
+    if rep.cofactors.iter().any(|c| {
+        c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
+    }) {
+        errs.push("SmallMoleculeLigandOrInhibitor leaked into report.cofactors".to_owned());
+    }
+    check_chain_cys_and_cofactor_invariants(rep, &mut errs);
     let mut check_spans =
         |cid: Option<u32>, spans: &[pvault_core::types::ConstructSpan1], code: &str| {
             if spans.len() > MAX_FINDING_SPANS {
@@ -96,6 +116,52 @@ pub(crate) fn assert_coherent(label: &str, rep: &ConstructAuditReportDto) {
         violations.is_empty(),
         "{label}: report invariant violations: {violations:?}"
     );
+}
+
+fn check_chain_cys_and_cofactor_invariants(rep: &ConstructAuditReportDto, errs: &mut Vec<String>) {
+    for ch in &rep.chains {
+        if ch.cofactors.iter().any(|c| {
+            c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
+        }) {
+            errs.push(format!(
+                "SmallMoleculeLigandOrInhibitor leaked into chain #{} cofactors",
+                ch.chain_id
+            ));
+        }
+        let Some(ref surf) = ch.surface_audit else {
+            continue;
+        };
+        for sp in &ch.unmodeled_3d_spans {
+            let s1 = sp.start_1based();
+            let e1 = sp.end_1based();
+            for p in &surf.disulfide_pairs {
+                if (s1..=e1).contains(&p.res_i_1based.get())
+                    || (s1..=e1).contains(&p.res_j_1based.get())
+                {
+                    errs.push(format!(
+                        "chain #{}: disulfide pair {p:?} overlaps unmodeled_3d_span {sp:?}",
+                        ch.chain_id
+                    ));
+                }
+            }
+            for fc in &surf.exposed_free_cysteines {
+                if (s1..=e1).contains(&fc.residue_1based.get()) {
+                    errs.push(format!(
+                        "chain #{}: exposed free cys {fc:?} overlaps unmodeled_3d_span {sp:?}",
+                        ch.chain_id
+                    ));
+                }
+            }
+            for mc in &surf.metal_coordinated_residues {
+                if (s1..=e1).contains(&mc.get()) {
+                    errs.push(format!(
+                        "chain #{}: metal cys {mc:?} overlaps unmodeled_3d_span {sp:?}",
+                        ch.chain_id
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn build_deep_stockholm_cluster(

@@ -6,7 +6,9 @@
 //! multimer species/operon pairing, and PDB novelty into a single fast pre-flight pass
 //! (`INV-AUDIT-NO-A3M-1`, `INV-AUDIT-DEVELOPABILITY-2`, `INV-AUDIT-PARITY-3`).
 
+mod audit_ledger;
 mod chain_eval;
+mod cys_partition;
 mod diagnostics;
 mod dna;
 mod domak_3d;
@@ -17,6 +19,7 @@ mod multimer;
 mod projection;
 mod search_seed;
 mod sibling_assembly;
+mod solved_tier;
 mod stage0;
 mod structural_model;
 mod surface_and_rescue;
@@ -29,8 +32,13 @@ mod proptest_frames_multimer;
 #[cfg(test)]
 mod proptest_metamorphic;
 #[cfg(test)]
+mod proptest_wave9_p3d;
+#[cfg(test)]
 mod tests;
 
+pub use audit_ledger::{
+    AuditCheckModality, AuditCheckStatus, AuditChecksLedgerDto, AuditScope, TemplateCaveatKind,
+};
 pub use diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use dto::{
@@ -1668,6 +1676,8 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) interchain_disulfide_cys_count: u16,
     pub(crate) pending_unmodeled_odd_cys_secreted:
         Option<chain_eval::PendingMultimerOddCysSecreted>,
+    pub(crate) template_caveats: Vec<audit_ledger::TemplateCaveatKind>,
+    pub(crate) has_cofactor_authority: bool,
 }
 
 /// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
@@ -1713,6 +1723,8 @@ impl ChainEvaluatedSummary {
             mature_non_metal_non_lipobox_cys_count: self.mature_non_metal_non_lipobox_cys_count,
             interchain_disulfide_cys_count: self.interchain_disulfide_cys_count,
             pending_unmodeled_odd_cys_secreted: None,
+            template_caveats: self.template_caveats.clone(),
+            has_cofactor_authority: self.has_cofactor_authority,
         }
     }
 
@@ -1739,6 +1751,8 @@ impl ChainEvaluatedSummary {
             mature_non_metal_non_lipobox_cys_count: 0,
             interchain_disulfide_cys_count: 0,
             pending_unmodeled_odd_cys_secreted: None,
+            template_caveats: Vec::new(),
+            has_cofactor_authority: false,
         }
     }
 }
@@ -2110,6 +2124,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chains.first(),
             primary_mpnn_handoff.as_mut(),
         )?;
+        let (template_caveats, any_experimental_cofactor_authority) =
+            collect_report_template_caveats_and_cofactor_authority(&chain_summaries);
         Ok(finalize_diagnostics_and_assemble_report(
             input,
             batch_dms,
@@ -2121,6 +2137,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 covalent_complex_components: complex_eval.buffer_eval.covalent_complex_components,
                 chains,
                 raw_sink,
+                template_caveats,
+                any_experimental_cofactor_authority,
             },
         ))
     }
@@ -2771,6 +2789,8 @@ struct NormalizedReportAssembly {
     covalent_complex_components: Vec<dto::CovalentComplexBufferComponentDto>,
     chains: Vec<ChainViabilityDto>,
     raw_sink: DiagnosticSink,
+    template_caveats: Vec<audit_ledger::TemplateCaveatKind>,
+    any_experimental_cofactor_authority: bool,
 }
 
 fn ensure_single_chain_for_batch_or_dms(
@@ -2819,6 +2839,20 @@ fn populate_evaluated_class_slots(
     targets.chain_slots[rep_idx] = Some(rep_dto);
 }
 
+fn collect_report_template_caveats_and_cofactor_authority(
+    chain_summaries: &[ChainEvaluatedSummary],
+) -> (Vec<audit_ledger::TemplateCaveatKind>, bool) {
+    let mut caveats: Vec<audit_ledger::TemplateCaveatKind> = chain_summaries
+        .iter()
+        .flat_map(|s| s.template_caveats.iter().copied())
+        .collect();
+    caveats.sort_unstable();
+    caveats.dedup();
+    let any_experimental_cofactor_authority =
+        chain_summaries.iter().any(|s| s.has_cofactor_authority);
+    (caveats, any_experimental_cofactor_authority)
+}
+
 fn finalize_diagnostics_and_assemble_report(
     input: &AuditCoreRequest<'_>,
     batch_dms: chain_eval::BatchAndDmsEvalOutcome,
@@ -2835,45 +2869,73 @@ fn finalize_diagnostics_and_assemble_report(
     );
     emit_batch_validation_findings(input.batch_findings, &mut parts.raw_sink);
     diagnostics::emit_secreted_signal_peptide_deleted_conflicts(input, &mut parts.raw_sink);
-    let has_secretory_processing_context = parts.chains.iter().any(|c| {
-        c.has_signal_peptide
-            || c.cleavage_profile
-                .as_ref()
-                .is_some_and(|cp| cp.canonical_leader.is_some())
-            || c.compartment_hints.iter().any(|h| {
-                let lower = h.to_ascii_lowercase();
-                lower.contains("secreted") || lower.contains("extracellular")
-            })
-    });
-    diagnostics::emit_host_compatibility_skipped(
-        input.query.host,
-        input.query.intent,
-        has_secretory_processing_context,
-        &mut parts.raw_sink,
-    );
-    let dna_report = dna::build_construct_dna_report(
+    diagnostics::emit_host_compatibility_skipped(input.query.host, &mut parts.raw_sink);
+    let valid_1d_count = input
+        .prepared
+        .iter()
+        .filter(|p| p.is_valid_protein())
+        .count();
+    if valid_1d_count > 0 {
+        for (idx, prep) in input.prepared.iter().enumerate() {
+            if !prep.is_valid_protein() {
+                let cid = u32::try_from(idx.saturating_add(1)).unwrap_or(1);
+                parts.raw_sink.emit_skipped_chain(
+                    cid,
+                    AuditSkippedCode::CleavageCheckSkipped,
+                    "Chain failed Stage-0 sequence validation; protease cleavage and termini checks skipped.",
+                );
+                parts.raw_sink.emit_skipped_chain(
+                    cid,
+                    AuditSkippedCode::TopologyCheckSkipped,
+                    "Chain failed Stage-0 sequence validation; 1D/3D topology and fold checks skipped.",
+                );
+            }
+        }
+    }
+    let mut dna_report = dna::build_construct_dna_report(
         input.query,
         input.prepared,
         &parts.chains,
         input.dna_translations,
         input.avoid_enzymes,
     );
-    if let Some(ref dna) = dna_report {
+    if let Some(ref mut dna) = dna_report {
         diagnostics::dna::emit_dna_synthesis_hazard_diagnostics(
             dna,
             &parts.chains,
+            input.avoid_enzymes,
             &mut parts.raw_sink,
         );
     }
-    assemble_and_finalize_audit_report(input.query, parts, batch_dms, dna_report)
+    assemble_and_finalize_audit_report(input, parts, batch_dms, dna_report)
 }
 
 fn assemble_and_finalize_audit_report(
-    query: &ConstructAuditQuery<'_>,
+    input: &AuditCoreRequest<'_>,
     parts: NormalizedReportAssembly,
     batch_dms: chain_eval::BatchAndDmsEvalOutcome,
     dna_report: Option<ConstructDnaReportDto>,
 ) -> ConstructAuditReportDto {
+    let query = input.query;
+    let valid_1d_chain_count = input
+        .prepared
+        .iter()
+        .filter(|p| p.is_valid_protein())
+        .count();
+    let full_protein_chain_count = input
+        .prepared
+        .iter()
+        .filter(|p| p.is_full_protein())
+        .count();
+    let scope = if batch_dms.batch_leaderboard.is_some() {
+        audit_ledger::AuditScope::BatchFitnessOnly
+    } else if valid_1d_chain_count == 0 {
+        audit_ledger::AuditScope::AbortedAmbiguousInput
+    } else if full_protein_chain_count == 0 {
+        audit_ledger::AuditScope::OneDBiophysicsOnly
+    } else {
+        audit_ledger::AuditScope::SingleConstructFull
+    };
     let (conflicts, observations, skipped) =
         partition_check_emissions(parts.raw_sink.into_emissions());
     let mut report = ConstructAuditReportDto {
@@ -2903,6 +2965,15 @@ fn assemble_and_finalize_audit_report(
         dna: dna_report,
         ..Default::default()
     };
+    audit_ledger::finalize_epistemic_ledger(
+        &mut report,
+        parts.template_caveats,
+        audit_ledger::EpistemicLedgerContext {
+            scope,
+            valid_1d_chain_count,
+            any_experimental_cofactor_authority: parts.any_experimental_cofactor_authority,
+        },
+    );
     finalize_normalized_report(&mut report, query.detail, query.include_curves);
     report
 }

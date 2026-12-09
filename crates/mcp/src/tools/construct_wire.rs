@@ -21,8 +21,9 @@ use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId};
 #[cfg(test)]
 use pvault_audit::AuditDetailLevel;
 use pvault_audit::{
-    AuditConflictCode, AuditObservationCode, ConstructAuditReportDto, ConstructNoveltyStatus,
-    EvidenceCoverageDto,
+    AuditCheckModality, AuditChecksLedgerDto, AuditConflictCode, AuditObservationCode, AuditScope,
+    AuditSkippedCode, ConstructAuditReportDto, ConstructNoveltyStatus, EvidenceCoverageDto,
+    TemplateCaveatKind,
 };
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::dna::DnaEditReason;
@@ -59,11 +60,13 @@ pub(crate) enum AuditSummaryReason {
 const _: () = assert!(core::mem::size_of::<AuditSummaryReason>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<AuditSummaryReason>>() == 1);
 
-/// Exact finding and skipped count rollup emitted on [`McpAuditExecutiveSummaryResponse`].
+/// Exact finding, partial/not-evaluated, and skipped count rollup emitted on [`McpAuditExecutiveSummaryResponse`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct AuditSummaryCountsDto {
-    #[serde(rename = "conflict_count")]
+    #[serde(rename = "detected_conflicts")]
     pub(crate) conflicts: usize,
+    pub(crate) partial_checks: usize,
+    pub(crate) not_evaluated_checks: usize,
     #[serde(rename = "observation_count")]
     pub(crate) observations: usize,
     #[serde(rename = "skipped_count")]
@@ -80,7 +83,7 @@ pub(crate) struct AuditChainSummaryDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) identical_to_chain_id: Option<u32>,
     #[serde(skip_serializing_if = "is_zero_usize")]
-    pub(crate) conflict_count: usize,
+    pub(crate) detected_conflicts: usize,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) observation_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,9 +169,16 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cluster_id: Option<u32>,
     pub(crate) summary_reason: AuditSummaryReason,
+    pub(crate) audit_scope: AuditScope,
+    pub(crate) audit_checks: AuditChecksLedgerDto,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unchecked_modalities: Vec<AuditCheckModality>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) template_caveats: Vec<TemplateCaveatKind>,
     pub(crate) evidence_coverage: EvidenceCoverageDto,
     pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) host: pvault_core::biophysics::ExpressionHost,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host: Option<pvault_core::biophysics::ExpressionHost>,
     pub(crate) novelty_status: ConstructNoveltyStatus,
     pub(crate) chain_count: usize,
     pub(crate) summary_counts: AuditSummaryCountsDto,
@@ -176,6 +186,8 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     pub(crate) top_conflict_codes: Vec<AuditConflictCode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) top_observation_codes: Vec<AuditObservationCode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) top_skipped_codes: Vec<AuditSkippedCode>,
     pub(crate) chains: Vec<AuditChainSummaryDto>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) omitted_chains_count: usize,
@@ -387,13 +399,29 @@ fn collect_top_observation_codes(
     codes
 }
 
+fn collect_top_skipped_codes(
+    report: &ConstructAuditReportDto,
+    limit: usize,
+) -> Vec<AuditSkippedCode> {
+    let mut codes = Vec::new();
+    for finding in &report.skipped {
+        if !codes.contains(&finding.code) {
+            codes.push(finding.code);
+            if codes.len() >= limit {
+                return codes;
+            }
+        }
+    }
+    codes
+}
+
 fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSummaryDto> {
     report
         .chains
         .iter()
         .map(|ch| {
             let resolved = report.resolve_chain(ch.chain_id).unwrap_or(ch);
-            let conflict_count = report
+            let detected_conflicts = report
                 .conflicts
                 .iter()
                 .filter(|c| c.affects_chain(ch.chain_id))
@@ -415,7 +443,7 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
                 seq_len: ch.seq_len,
                 evidence_coverage: ch.evidence_coverage,
                 identical_to_chain_id: ch.identical_to_chain_id,
-                conflict_count,
+                detected_conflicts,
                 observation_count,
                 primary_template,
                 top_conflict_codes: collect_top_conflict_codes(
@@ -488,6 +516,9 @@ fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryRespon
     if summary.top_observation_codes.pop().is_some() {
         return true;
     }
+    if summary.top_skipped_codes.pop().is_some() {
+        return true;
+    }
     summary.top_conflict_codes.pop().is_some()
 }
 
@@ -509,13 +540,19 @@ pub(crate) fn build_executive_summary_under_budget(
         vault: report.vault.clone(),
         cluster_id,
         summary_reason,
+        audit_scope: report.audit_scope,
+        audit_checks: report.audit_checks,
+        unchecked_modalities: report.audit_checks.unchecked_modalities(),
+        template_caveats: report.template_caveats.clone(),
         evidence_coverage: report.evidence_coverage,
         intent: report.intent,
         host: report.host,
         novelty_status: report.novelty_status,
         chain_count: report.chains.len(),
         summary_counts: AuditSummaryCountsDto {
-            conflicts: report.conflict_count,
+            conflicts: report.detected_conflicts,
+            partial_checks: report.partial_checks,
+            not_evaluated_checks: report.not_evaluated_checks,
             observations: report.observation_count,
             skipped: report.skipped_count,
         },
@@ -525,6 +562,7 @@ pub(crate) fn build_executive_summary_under_budget(
             None,
             MAX_REPORT_TOP_ISSUE_CODES,
         ),
+        top_skipped_codes: collect_top_skipped_codes(report, MAX_REPORT_TOP_ISSUE_CODES),
         chains: build_chain_summaries(report),
         omitted_chains_count: 0,
         batch_leaderboard_meta: report.batch_leaderboard_meta.clone(),
@@ -857,7 +895,7 @@ pub(crate) fn maybe_register_audit_handle(
 mod tests {
     use super::*;
     use crate::handle_store::AuditReportStore;
-    use pvault_audit::{AuditConflictDto, AuditObservationDto, ChainViabilityDto};
+    use pvault_audit::{AuditConflictDto, ChainViabilityDto};
     use serde_json::json;
 
     fn make_synthetic_report(
@@ -900,11 +938,11 @@ mod tests {
         ConstructAuditReportDto {
             vault: Some("sprot2503".to_owned()),
             evidence_coverage: EvidenceCoverageDto::default(),
-            conflict_count: conflicts.len(),
+            detected_conflicts: conflicts.len(),
             observation_count: 0,
             skipped_count: 0,
             intent: ConstructCompartmentIntent::Cytosolic,
-            host: pvault_core::biophysics::ExpressionHost::Auto,
+            host: None,
             novelty_status: ConstructNoveltyStatus::None,
             paired_species_count: 0,
             operon_pair_count: 0,
@@ -922,6 +960,7 @@ mod tests {
             batch_leaderboard: None,
             dms_window: None,
             dna: None,
+            ..ConstructAuditReportDto::default()
         }
     }
 
@@ -1064,7 +1103,7 @@ mod tests {
                 }),
             );
         }
-        rep.conflict_count = rep.conflicts.len();
+        rep.detected_conflicts = rep.conflicts.len();
         rep
     }
 
@@ -1272,12 +1311,11 @@ mod tests {
     fn mcp_executive_summary_surfaces_dna_optimization_skipped_and_omits_empty_dna_drilldown() {
         let mut rep = make_synthetic_report(1, 0);
         rep.conflicts.clear();
-        rep.conflict_count = 0;
-        rep.observation_count = 1;
-        rep.observations.push(AuditObservationDto::for_chain(
+        rep.detected_conflicts = 0;
+        rep.skipped_count = 1;
+        rep.skipped.push(pvault_audit::SkippedCheckDto::for_chain(
             1,
-            Vec::new(),
-            AuditObservationCode::DnaOptimizationSkipped,
+            AuditSkippedCode::DnaOptimizationSkipped,
             "Codon optimization skipped for chain 'GPX4' (#1): Cannot codon-optimize non-canonical residue 'U' at position 46".to_owned(),
         ));
         rep.dna = Some(pvault_audit::ConstructDnaReportDto {
@@ -1315,11 +1353,11 @@ mod tests {
         )
         .expect("executive summary");
         assert!(summary_val.get("status").is_none());
-        assert_eq!(summary_val["summary_counts"]["observation_count"], json!(1));
+        assert_eq!(summary_val["summary_counts"]["skipped_count"], json!(1));
         assert!(
-            summary_val["top_observation_codes"]
+            summary_val["top_skipped_codes"]
                 .as_array()
-                .expect("top_observation_codes")
+                .expect("top_skipped_codes")
                 .contains(&json!("DNA_OPTIMIZATION_SKIPPED")),
             "Executive summary must surface DNA_OPTIMIZATION_SKIPPED: {summary_val}"
         );

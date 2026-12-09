@@ -142,6 +142,7 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
         membrane_zero_tm_policy: MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
         mpnn_3d_skip: Mpnn3dAuditSkipState::ActiveOrNotApplicable,
         primary_3d_atom_len: 129,
+        excised_active_sites: &[],
     })
     .into_emissions();
     let flat = flatten_check_emissions(&emissions, std::slice::from_ref(&chain));
@@ -469,7 +470,7 @@ fn wave8_b2_alt_start_codon_obs_and_b4_auto_secreted_host_skipped() {
     );
     let mut q_ecoli = ConstructAuditQuery::new(gtg_cds);
     q_ecoli.dna_input_mode = DnaInputMode::LongestOrf;
-    q_ecoli.host = ExpressionHost::EColi;
+    q_ecoli.host = Some(ExpressionHost::EColi);
     let rep_ecoli = h.service.audit_construct(&q_ecoli).expect("e_coli gtg");
     let tr = rep_ecoli.dna.as_ref().expect("dna").chains[0]
         .translation
@@ -488,31 +489,25 @@ fn wave8_b2_alt_start_codon_obs_and_b4_auto_secreted_host_skipped() {
         alt_obs.message
     );
 
-    // B4: `host: "auto"` + `Secreted` with secretory context emits `HOST_COMPATIBILITY_SKIPPED`;
-    // `host: "auto"` + `Cytosolic` emits nothing.
-    let mut sink_sec = DiagnosticSink::new();
-    emit_host_compatibility_skipped(
-        ExpressionHost::Auto,
-        ConstructCompartmentIntent::Secreted,
-        true,
-        &mut sink_sec,
-    );
-    let sec_flat = flatten_check_emissions(&sink_sec.into_emissions(), &[]);
-    assert_eq!(sec_flat.len(), 1);
+    // Wave 9 (`INV-W9-HOST-EXPLICIT-3`): omitted `host: None` emits `HOST_COMPATIBILITY_SKIPPED`;
+    // explicit `host: Some(...)` emits nothing.
+    let mut sink_omitted = DiagnosticSink::new();
+    emit_host_compatibility_skipped(None, &mut sink_omitted);
+    let omitted_flat = flatten_check_emissions(&sink_omitted.into_emissions(), &[]);
+    assert_eq!(omitted_flat.len(), 1);
     assert_eq!(
-        sec_flat[0].code,
+        omitted_flat[0].code,
         TestDiagCode::Skipped(AuditSkippedCode::HostCompatibilitySkipped)
     );
-    assert!(sec_flat[0].message.contains("propeptide/prohormone"));
-
-    let mut sink_cyto = DiagnosticSink::new();
-    emit_host_compatibility_skipped(
-        ExpressionHost::Auto,
-        ConstructCompartmentIntent::Cytosolic,
-        true,
-        &mut sink_cyto,
+    assert!(
+        omitted_flat[0]
+            .message
+            .contains("Expression host was not specified")
     );
-    assert!(sink_cyto.into_emissions().is_empty());
+
+    let mut sink_explicit = DiagnosticSink::new();
+    emit_host_compatibility_skipped(Some(ExpressionHost::EColi), &mut sink_explicit);
+    assert!(sink_explicit.into_emissions().is_empty());
 }
 
 fn mk_b5_chain_summary(
@@ -581,6 +576,7 @@ fn mk_shared_asm(pdb_id: &str, pairs: &[(u32, u8)]) -> SharedPdbAssemblyDto {
                     pdb_chain,
                     pct_id_1d: pid,
                     cov_query: 95,
+                    cov_target: 95,
                     tm_score: 0.95,
                 }
             })

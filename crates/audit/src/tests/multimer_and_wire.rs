@@ -115,6 +115,7 @@ fn mk_shared_pdb(pdb_id: &str, mappings: &[(u32, &str, u8, u8, f32)]) -> SharedP
                         template_accession: format!("{pdb_id}_{pdb_chain}"),
                         pct_id_1d,
                         cov_query,
+                        cov_target: cov_query,
                         tm_score,
                     }
                 },
@@ -1738,7 +1739,7 @@ fn pr2_rw9_multimer_zero_paired_species_cargo_core_partition_invariance() {
 }
 
 fn assert_count_conservation(r: &ConstructAuditReportDto) {
-    assert_eq!(r.conflict_count, r.conflicts.len());
+    assert_eq!(r.detected_conflicts, r.conflicts.len());
     assert_eq!(r.observation_count, r.observations.len());
     assert_eq!(r.skipped_count, r.skipped.len());
 }
@@ -1981,6 +1982,12 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     );
     assert!(nov_p.novelty_note.contains("44% query coverage"));
     hit.cov_query = 88;
+    assert_eq!(
+        eval_single(hit.clone()).novelty_status,
+        ConstructNoveltyStatus::HomologTemplateKnown,
+        "93% ID (< 95% bar) stays HomologTemplateKnown"
+    );
+    hit.pct_id_1d = 96;
     assert_eq!(
         eval_single(hit).novelty_status,
         ConstructNoveltyStatus::AlreadySolved
@@ -2963,8 +2970,9 @@ fn wrap_report(
     diagnostics: Vec<TestDiagnosticItem>,
     shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     compartment_conflict: bool,
-    host: ExpressionHost,
+    host: impl Into<Option<ExpressionHost>>,
 ) -> ConstructAuditReportDto {
+    let host = host.into();
     let emissions: Vec<CheckEmission> = diagnostics
         .into_iter()
         .map(|d| match d.code {
@@ -3014,6 +3022,16 @@ fn wrap_report(
         compartment_conflict,
         ..ConstructAuditReportDto::default()
     };
+    let valid_1d_chain_count = report.chains.len();
+    crate::audit_ledger::finalize_epistemic_ledger(
+        &mut report,
+        Vec::new(),
+        crate::audit_ledger::EpistemicLedgerContext {
+            scope: crate::audit_ledger::AuditScope::SingleConstructFull,
+            valid_1d_chain_count,
+            any_experimental_cofactor_authority: false,
+        },
+    );
     sync_counts(&mut report);
     report
 }
@@ -3037,13 +3055,7 @@ fn lane1b_req1_signal_peptide_tag_cassette_isolation() {
     let d1 = build_test_chain_diagnostics(&ch, ConstructCompartmentIntent::Cytosolic);
     assert_has_code(&d1, AuditConflictCode::SignalPeptideInCytosolic, "req1");
     assert_coherent(
-        &wrap_report(
-            vec![ch.clone()],
-            d1,
-            Vec::new(),
-            false,
-            ExpressionHost::Auto,
-        ),
+        &wrap_report(vec![ch.clone()], d1, Vec::new(), false, None),
         "req1",
     );
 
@@ -3074,7 +3086,7 @@ fn lane1b_req1_signal_peptide_tag_cassette_isolation() {
         AuditConflictCode::MisorderedTagBeforeSignalPeptide,
         "c-term his6 ok",
     );
-    let mut r_his = wrap_report(vec![sec], d_his, Vec::new(), false, ExpressionHost::Auto);
+    let mut r_his = wrap_report(vec![sec], d_his, Vec::new(), false, None);
     r_his.intent = ConstructCompartmentIntent::Secreted;
     assert_coherent(&r_his, "req1 his");
 }
@@ -3091,8 +3103,8 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
     let coll = d_int
         .iter()
         .find(|d| {
-            d.code == AuditObservationCode::EndogenousProteaseCleavageSite
-                && d.kind == super::TestFindingKind::Observation
+            d.code == AuditConflictCode::EndogenousProteaseCleavageSite
+                && d.kind == super::TestFindingKind::Conflict
                 && d.message.contains("@tev_protease")
                 && d.message.contains("TEV")
         })
@@ -3106,7 +3118,7 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
     ] {
         assert_no_code(
             &audit_fasta(&svc, neg_fasta).all_diagnostics(),
-            AuditObservationCode::EndogenousProteaseCleavageSite,
+            AuditConflictCode::EndogenousProteaseCleavageSite,
             "req2 neg",
         );
     }
@@ -3133,14 +3145,11 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
             &[motif],
         );
         assert!(d.iter().any(
-            |x| x.code == AuditObservationCode::EndogenousProteaseCleavageSite
-                && x.kind == super::TestFindingKind::Observation
+            |x| x.code == AuditConflictCode::EndogenousProteaseCleavageSite
+                && x.kind == super::TestFindingKind::Conflict
                 && x.message.contains(exp_tag)
         ));
-        assert_coherent(
-            &wrap_report(vec![c], d, Vec::new(), false, ExpressionHost::Auto),
-            handle,
-        );
+        assert_coherent(&wrap_report(vec![c], d, Vec::new(), false, None), handle);
     }
 }
 
@@ -3197,14 +3206,8 @@ fn lane1b_req5_compartment_conflict_table() {
     let cd = find_code(&d_ok, AuditConflictCode::MultimerCompartmentConflict).expect("conflict");
     assert_eq!(cd.kind, super::TestFindingKind::Conflict);
     assert!(cd.message.contains("3DA7"));
-    let r_ok = wrap_report(
-        vec![barnase, barstar],
-        d_ok,
-        ver_asms,
-        conflict_ok,
-        ExpressionHost::Auto,
-    );
-    assert_eq!(r_ok.conflict_count, 1);
+    let r_ok = wrap_report(vec![barnase, barstar], d_ok, ver_asms, conflict_ok, None);
+    assert_eq!(r_ok.detected_conflicts, 1);
     assert_coherent(&r_ok, "req5 verified");
 
     let low_asms = vec![mk_shared_pdb(
@@ -3532,7 +3535,7 @@ fn d1_1_dms_batch_unanchored_and_d1_4_exact_member_anchoring() -> anyhow::Result
     let wt_str = std::str::from_utf8(&wt_var).expect("utf8").to_owned();
     let wt_fasta = format!(">wt_var\n{wt_str}");
     let r_plain = audit_fasta(&svc_w12, &wt_fasta);
-    assert_eq!(r_plain.conflict_count, 0);
+    assert_eq!(r_plain.detected_conflicts, 0);
     assert!(r_plain.chains[0].construct_fitness.is_none());
     assert_has_code(
         &r_plain.all_diagnostics(),
@@ -3543,14 +3546,14 @@ fn d1_1_dms_batch_unanchored_and_d1_4_exact_member_anchoring() -> anyhow::Result
     let mut q_dms = ConstructAuditQuery::new(&wt_fasta);
     q_dms.dms_span = Some(cspan(1, 20));
     let r_dms = svc_w12.audit_construct(&q_dms)?;
-    assert_eq!(r_dms.conflict_count, r_plain.conflict_count);
+    assert_eq!(r_dms.detected_conflicts, r_plain.detected_conflicts);
 
     let batch = [format!("wt:{wt_str}")];
     let mut q_bat = ConstructAuditQuery::new(&wt_fasta);
     q_bat.batch_construct_seqs = Some(&batch);
     assert_eq!(
-        svc_w12.audit_construct(&q_bat)?.conflict_count,
-        r_plain.conflict_count
+        svc_w12.audit_construct(&q_bat)?.detected_conflicts,
+        r_plain.detected_conflicts
     );
 
     // D1.4: Exact member anchoring, U->X selenoprotein, His6-TEV curated SP frame safety & anchored effect_class
@@ -3737,6 +3740,7 @@ fn audit_adt_trust_complex_membrane_intent_permutation_invariance() {
                     template_accession: "1HLA_A".to_owned(),
                     pct_id_1d: 99,
                     cov_query: 92,
+                    cov_target: 92,
                     tm_score: 0.95,
                 },
                 PdbSubunitMappingDto {
@@ -3745,6 +3749,7 @@ fn audit_adt_trust_complex_membrane_intent_permutation_invariance() {
                     template_accession: "1HLA_B".to_owned(),
                     pct_id_1d: 100,
                     cov_query: 98,
+                    cov_target: 98,
                     tm_score: 0.97,
                 },
             ],
@@ -3989,7 +3994,7 @@ fn p2_3b_multimer_compartment_conflict_preserves_chain_coverage() {
     };
     sync_counts(&mut rep);
 
-    assert_eq!(rep.conflict_count, 1);
+    assert_eq!(rep.detected_conflicts, 1);
     assert!(rep.has_conflict_code(AuditConflictCode::MultimerCompartmentConflict));
     assert_coherent(&rep, "p2-3b 15 cyto + 1 secreted compartment conflict");
 }
@@ -4282,6 +4287,7 @@ fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
                 template_accession: format!("{pdb_id}_A"),
                 pct_id_1d: pid,
                 cov_query: cov,
+                cov_target: cov,
                 tm_score: 0.90,
             },
             PdbSubunitMappingDto {
@@ -4290,6 +4296,7 @@ fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
                 template_accession: format!("{pdb_id}_B"),
                 pct_id_1d: pid,
                 cov_query: cov,
+                cov_target: cov,
                 tm_score: 0.90,
             },
         ],
@@ -4395,6 +4402,7 @@ fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies
         template_accession: format!("{pdb}_{ch}"),
         pct_id_1d: 100,
         cov_query: 100,
+        cov_target: 100,
         tm_score: 0.99,
     };
     for k in 0..24u32 {
@@ -4653,7 +4661,7 @@ fn audit_ki13_honest_4state_preflight_status_unverified_verified_homomer_and_sum
             ">GIBBERISH_119AA\n{gibberish_119}"
         )))
         .expect("gibberish audit");
-    assert_eq!(rep_gib.conflict_count, 0);
+    assert_eq!(rep_gib.detected_conflicts, 0);
     assert!(rep_gib.chains[0].matched_accession.is_none());
     assert!(rep_gib.chains[0].surface_audit.is_none());
     assert_eq!(
@@ -4672,7 +4680,8 @@ fn audit_ki13_honest_4state_preflight_status_unverified_verified_homomer_and_sum
         template_coverage_pct: Some(92),
         ..crate::dto::ChainSurfaceAuditDto::default()
     });
-    ch_3d_only.evidence_coverage = EvidenceCoverageDto::from_chain_parts(0, None, false, Some(92));
+    ch_3d_only.evidence_coverage =
+        EvidenceCoverageDto::from_chain_parts(0, None, false, Some(92), Some(92), false);
     let mut ch_homomer = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_homomer.chain_id = 2;
     ch_homomer.identical_to_chain_id = Some(1);
@@ -4721,7 +4730,8 @@ fn audit_ki13_mixed_multimer_coverage_rollup_and_empty_rollup() {
     ch_v.matched_accession = Some("P00720".to_owned());
     ch_v.homolog_count = 120;
     ch_v.neff = Some(64.0);
-    ch_v.evidence_coverage = EvidenceCoverageDto::from_chain_parts(120, Some(64.0), false, None);
+    ch_v.evidence_coverage =
+        EvidenceCoverageDto::from_chain_parts(120, Some(64.0), false, None, None, false);
     let mut ch_u = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_u.chain_id = 2;
     ch_u.matched_accession = None;
@@ -4912,6 +4922,7 @@ fn chainsaw_items_15_18_rollup_and_pdb_cov() {
             template_accession: acc.to_owned(),
             pct_id_1d: 100,
             cov_query: 100,
+            cov_target: 100,
             tm_score: 0.99,
         }],
         max_pct_id_1d: 100,
@@ -5141,6 +5152,8 @@ fn make_req5_summary(
         mature_non_metal_non_lipobox_cys_count: dto.cys_count,
         interchain_disulfide_cys_count: 0,
         pending_unmodeled_odd_cys_secreted: None,
+        template_caveats: Vec::new(),
+        has_cofactor_authority: false,
     }
 }
 

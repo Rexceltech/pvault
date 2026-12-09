@@ -343,44 +343,48 @@ fn build_initial_chain_viability_dto(
     let input = parts.input;
     let chain = input.expressed_chain;
     let bio = &parts.bio;
+    let mature_bridge_span = parts.cleavage_profile.mature_span;
     let cargo_span_opt = parts
         .cleavage_profile
         .target_core_span
-        .or(parts.cleavage_profile.mature_span);
+        .or(mature_bridge_span);
     parts
         .stage3
         .structural_model
-        .reconcile_surface_template_coverage_for_spans(chain.residues.len(), cargo_span_opt);
+        .reconcile_surface_template_coverage_for_spans(
+            chain.residues.len(),
+            cargo_span_opt,
+            mature_bridge_span,
+        );
     let exact_mass = compute_chain_exact_mass_profile(
         &chain.residues,
         &parts.cleavage_profile,
         parts.disulfide_state,
     );
-    let unmodeled_3d_spans = parts
-        .stage3
-        .structural_model
-        .compute_unmodeled_3d_spans(chain.residues.len(), cargo_span_opt);
+    let unmodeled_3d_spans = parts.stage3.structural_model.compute_unmodeled_3d_spans(
+        chain.residues.len(),
+        cargo_span_opt,
+        mature_bridge_span,
+    );
     let mature_bio = MatureBioSummary::from_chain(&chain.residues, &parts.cleavage_profile, bio);
     let wire_cleavage = std::mem::take(&mut parts.cleavage_profile);
     let domains = std::mem::take(&mut parts.domains);
     let surface_audit = parts.stage3.structural_model.surface_audit.take();
-    let mut evidence_coverage = EvidenceCoverageDto::from_chain_parts(
+    let is_severe_trunc = parts
+        .stage3
+        .structural_model
+        .domain_completeness
+        .is_severe_globular_truncation();
+    let evidence_coverage = EvidenceCoverageDto::from_chain_parts(
         parts.homolog_count,
         Some(parts.neff),
         !domains.is_empty(),
         surface_audit.as_ref().and_then(|s| s.template_coverage_pct),
+        surface_audit
+            .as_ref()
+            .and_then(|s| s.template_target_coverage_pct),
+        is_severe_trunc,
     );
-    // INV-W8-8: A severed globular domain (`domain_completeness.is_truncated()`) must never claim
-    // `structure_3d: "full"`; downgrade `Full` to `Partial`.
-    if parts
-        .stage3
-        .structural_model
-        .domain_completeness
-        .is_severe_globular_truncation()
-        && evidence_coverage.structure_3d == crate::dto::Structure3dCoverageTier::Full
-    {
-        evidence_coverage.structure_3d = crate::dto::Structure3dCoverageTier::Partial;
-    }
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -421,11 +425,20 @@ fn build_initial_chain_viability_dto(
 fn compute_composite_high_id_exp_pdb_coverage(
     surf: Option<&crate::dto::ChainSurfaceAuditDto>,
     seq_len: usize,
+    cargo_span_opt: Option<ConstructSpan1>,
 ) -> (u8, u8) {
     let Some(s) = surf else {
         return (0, 0);
     };
     if seq_len == 0 || s.projected_domains.len() < 2 {
+        return (0, 0);
+    }
+    let (denom_s1, denom_e1) = cargo_span_opt
+        .map_or((1u16, u16::try_from(seq_len).unwrap_or(u16::MAX)), |sp| {
+            (sp.start_1based(), sp.end_1based())
+        });
+    let denom_len = usize::from(denom_e1.saturating_sub(denom_s1)).saturating_add(1);
+    if denom_len == 0 {
         return (0, 0);
     }
     let mut intervals: Vec<(u16, u16)> = s
@@ -436,7 +449,11 @@ fn compute_composite_high_id_exp_pdb_coverage(
                 .is_some_and(pvault_core::types::StructureSource::is_experimental)
                 && d.identity_pct >= 85
         })
-        .map(|d| (d.query_span.start_1based(), d.query_span.end_1based()))
+        .filter_map(|d| {
+            let lo = d.query_span.start_1based().max(denom_s1);
+            let hi = d.query_span.end_1based().min(denom_e1);
+            (lo <= hi).then_some((lo, hi))
+        })
         .collect();
     let count = u8::try_from(intervals.len()).unwrap_or(u8::MAX);
     if count < 2 {
@@ -458,10 +475,10 @@ fn compute_composite_high_id_exp_pdb_coverage(
     covered_aa += usize::from(cur_e.saturating_sub(cur_s)) + 1;
     let cov_pct = u8::try_from(
         covered_aa
-            .min(seq_len)
+            .min(denom_len)
             .saturating_mul(100)
-            .saturating_add(seq_len / 2)
-            / seq_len,
+            .saturating_add(denom_len / 2)
+            / denom_len,
     )
     .unwrap_or(100)
     .min(100);
@@ -478,8 +495,12 @@ fn build_chain_evaluated_summary(
         (s.template_source, s.template_accession.clone())
     });
     let seq_len = parts.input.expressed_chain.residues.len();
+    let cargo_span_opt = parts
+        .cleavage_profile
+        .target_core_span
+        .or(parts.cleavage_profile.mature_span);
     let (composite_pdb_domain_count, composite_pdb_coverage_pct) =
-        compute_composite_high_id_exp_pdb_coverage(surf, seq_len);
+        compute_composite_high_id_exp_pdb_coverage(surf, seq_len, cargo_span_opt);
     let severed_pfam_domain_label =
         parts
             .stage3
@@ -515,6 +536,25 @@ fn build_chain_evaluated_summary(
     );
     let interchain_disulfide_cys_count =
         surf.map_or(0u16, |s| s.interchain_disulfide_cysteines_count);
+    let partner_present = parts.input.spine.has_shared_3d_co_complex;
+    let mut template_caveats = Vec::new();
+    for dom in &parts.stage3.structural_model.domains {
+        dom.modality
+            .push_template_caveats(partner_present, &mut template_caveats);
+    }
+    template_caveats.sort_unstable();
+    template_caveats.dedup();
+    let has_cofactor_authority = parts
+        .stage3
+        .structural_model
+        .evidence
+        .exp_pdb_authority
+        .has_high_res_apo_authority()
+        || !parts
+            .stage3
+            .structural_model
+            .verified_3d_cofactors
+            .is_empty();
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
@@ -541,6 +581,8 @@ fn build_chain_evaluated_summary(
         mature_non_metal_non_lipobox_cys_count: 0,
         interchain_disulfide_cys_count,
         pending_unmodeled_odd_cys_secreted: None,
+        template_caveats,
+        has_cofactor_authority,
     }
 }
 
@@ -1271,7 +1313,8 @@ fn emit_slice_for_parts(
         .structural_model
         .primary_template()
         .map_or(0usize, |p3d| p3d.atoms0.len());
-    let primary_3d_atom_len = u16::try_from(primary_3d_atom_len_usize).unwrap_or(u16::MAX);
+    let effective_mpnn_len_usize = primary_3d_atom_len_usize.max(spec.chain.seq_len);
+    let primary_3d_atom_len = u16::try_from(effective_mpnn_len_usize).unwrap_or(u16::MAX);
     // Single-chain construct audits now run `FullAdaptive` + ProteinMPNN 3D unconditionally
     // whenever a 3D template is resolved (`INV-CORE-UNIFIED-PIPELINE-7`).
     let requests_mpnn_eval = true;
@@ -1279,7 +1322,9 @@ fn emit_slice_for_parts(
         Mpnn3dAuditSkipState::ActiveOrNotApplicable
     } else if parts.input.mpnn_status.is_disabled_by_flag() {
         Mpnn3dAuditSkipState::DisabledByFlagOn3dEval
-    } else if primary_3d_atom_len_usize > pvault_3d::mpnn::MAX_MPNN_RESIDUES {
+    } else if primary_3d_atom_len_usize > pvault_3d::mpnn::MAX_MPNN_RESIDUES
+        || spec.chain.seq_len > pvault_3d::mpnn::MAX_MPNN_RESIDUES
+    {
         Mpnn3dAuditSkipState::ExceedsResidueLimit
     } else {
         Mpnn3dAuditSkipState::ActiveOrNotApplicable
@@ -1312,6 +1357,7 @@ fn emit_slice_for_parts(
         clade_outcome: spec.clade_outcome,
         fitness_outcome: spec.fitness_outcome,
         surface_cys_eval: spec.surface_cys_eval,
+        excised_active_sites: &parts.stage3.structural_model.excised_active_sites,
         domain_completeness: parts.stage3.structural_model.domain_completeness,
         severed_pfam_domain_label: spec.severed_pfam_domain_label,
         membrane_zero_tm_policy: spec.membrane_zero_tm_policy,

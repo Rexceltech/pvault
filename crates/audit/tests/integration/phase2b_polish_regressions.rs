@@ -542,7 +542,7 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
     let svc_sp = build_sto_vault_service(tmp.path(), "native_sp", &sto_sp);
     let mut q_sp = ConstructAuditQuery::new(&native_sp_seq);
     q_sp.intent = ConstructCompartmentIntent::Secreted;
-    q_sp.host = ExpressionHost::EColi;
+    q_sp.host = Some(ExpressionHost::EColi);
     let rep_sp = svc_sp.audit_construct(&q_sp).expect("native sp audit");
     assert!(
         !rep_sp

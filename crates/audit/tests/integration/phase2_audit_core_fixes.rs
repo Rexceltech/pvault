@@ -177,7 +177,7 @@ fn bug1_1_wt_2nwd_beats_mutant_1hnl_gsh_and_igk_tem1_escapes_mutant_starvation()
     let igk_fasta = format!(">IgK_TEM1\n{igk_tem1}\n");
     let mut q_b = ConstructAuditQuery::new(&igk_fasta);
     q_b.intent = ConstructCompartmentIntent::Secreted;
-    q_b.host = ExpressionHost::Mammalian;
+    q_b.host = Some(ExpressionHost::Mammalian);
     let rep_b = svc_b.audit_construct(&q_b).expect("IgK-TEM-1 audit");
     assert_coherent("igk_tem1_starvation", &rep_b);
     assert_eq!(
