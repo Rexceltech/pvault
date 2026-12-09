@@ -5719,30 +5719,53 @@ def build_evo_v4_graph_numpy(
     local_radius = max(int(local_k) // 2, 1)
     crop_end = crop_start + seq_len
 
-    # Helper to extract in-crop neighbor map for row `orig_i`
-    def _row_map(csr: ApcMiCsrView | None, orig_i: int, local_i: int) -> dict[int, float]:
-        if csr is None or orig_i + 1 >= len(csr.row_offsets):
-            return {}
-        s0 = int(csr.row_offsets[orig_i]) - csr.base_offset
-        s1 = int(csr.row_offsets[orig_i + 1]) - csr.base_offset
-        if s1 <= s0:
-            return {}
-        dsts = csr.edge_dst[s0:s1]
-        vals = csr.edge_val_f16[s0:s1].astype(np.float32)
-        out: dict[int, float] = {}
-        for d_u, v_f in zip(dsts, vals):
-            d_orig = int(d_u)
-            if crop_start <= d_orig < crop_end:
-                d_loc = d_orig - crop_start
-                if d_loc != local_i and math.isfinite(float(v_f)) and float(v_f) > 0.0:
-                    out[d_loc] = float(v_f)
-        return out
+    # Pre-convert CSR slices for the whole crop ONCE in C/NumPy (avoids ~50k scalar boxes/protein).
+    def _prep_csr(csr: ApcMiCsrView | None) -> tuple[list[int], list[int], list[float]] | None:
+        if csr is None or crop_end >= len(csr.row_offsets):
+            return None
+        row_off = csr.row_offsets[crop_start : crop_end + 1].astype(np.int64) - int(csr.base_offset)
+        p0 = int(row_off[0])
+        p1 = int(row_off[-1])
+        if p1 <= p0:
+            return None
+        d_all = csr.edge_dst[p0:p1].astype(np.int32) - crop_start
+        v_all = csr.edge_val_f16[p0:p1].astype(np.float32)
+        # Mark invalid entries with -1.0 so the inner row loop needs only a single float comparison.
+        bad = (d_all < 0) | (d_all >= seq_len) | (~np.isfinite(v_all)) | (v_all <= 0.0)
+        if np.any(bad):
+            v_all = np.where(bad, np.float32(-1.0), v_all)
+        return (row_off - p0).tolist(), d_all.tolist(), v_all.tolist()
 
+    apc_prep = _prep_csr(apc_csr)
+    gdca_prep = _prep_csr(gdca_csr) if gdca_active else None
+
+    nbr_rows = [[0] * k_neighbors for _ in range(seq_len)]
+    mask_rows = [[False] * k_neighbors for _ in range(seq_len)]
+    apc_rows = [[0.0] * k_neighbors for _ in range(seq_len)]
+    gdca_rows = [[0.0] * k_neighbors for _ in range(seq_len)]
+    loc_rows = [[0.0] * k_neighbors for _ in range(seq_len)]
     row_slot_maps: list[dict[int, int]] = []
+
     for i in range(seq_len):
-        orig_i = crop_start + i
-        apc_map = _row_map(apc_csr, orig_i, i)
-        gdca_map = _row_map(gdca_csr, orig_i, i) if gdca_active else {}
+        apc_map: dict[int, float] = {}
+        if apc_prep is not None:
+            a_off, a_d, a_v = apc_prep
+            for idx in range(a_off[i], a_off[i + 1]):
+                v = a_v[idx]
+                if v > 0.0:
+                    d_loc = a_d[idx]
+                    if d_loc != i:
+                        apc_map[d_loc] = v
+
+        gdca_map: dict[int, float] = {}
+        if gdca_prep is not None:
+            g_off, g_d, g_v = gdca_prep
+            for idx in range(g_off[i], g_off[i + 1]):
+                v = g_v[idx]
+                if v > 0.0:
+                    d_loc = g_d[idx]
+                    if d_loc != i:
+                        gdca_map[d_loc] = v
 
         if gdca_active:
             gdca_node_summary[i, 0] = 1.0
@@ -5750,57 +5773,74 @@ def build_evo_v4_graph_numpy(
                 vals_sorted = sorted(gdca_map.values(), reverse=True)
                 gdca_node_summary[i, 1] = min(vals_sorted[0], 20.0)
                 top5 = vals_sorted[:5]
-                gdca_node_summary[i, 2] = min(float(sum(top5)) / float(len(top5)), 20.0)
+                gdca_node_summary[i, 2] = min(sum(top5) / len(top5), 20.0)
 
         chosen: list[int] = []
         chosen_set: set[int] = set()
         # 1. Local sequence neighbors |i - j| <= local_radius
         for dist in range(1, local_radius + 1):
-            for cand in (i - dist, i + dist):
-                if 0 <= cand < seq_len and len(chosen) < k_neighbors:
-                    chosen.append(cand)
-                    chosen_set.add(cand)
+            c1 = i - dist
+            if c1 >= 0 and len(chosen) < k_neighbors:
+                chosen.append(c1)
+                chosen_set.add(c1)
+            c2 = i + dist
+            if c2 < seq_len and len(chosen) < k_neighbors:
+                chosen.append(c2)
+                chosen_set.add(c2)
 
         # 2. Coevolution neighbors: prefer GaussDCA CSR, deterministically fill remainder from APC-MI CSR
         rem = k_neighbors - len(chosen)
         if rem > 0 and gdca_map:
-            gdca_cands = sorted(
-                ((v, j) for j, v in gdca_map.items() if j not in chosen_set),
-                key=lambda x: (-x[0], x[1]),
-            )
+            gdca_cands = [(-v, j) for j, v in gdca_map.items() if j not in chosen_set]
+            gdca_cands.sort()
             for _, j in gdca_cands[:rem]:
                 chosen.append(j)
                 chosen_set.add(j)
 
         rem = k_neighbors - len(chosen)
         if rem > 0 and apc_map:
-            apc_cands = sorted(
-                ((v, j) for j, v in apc_map.items() if j not in chosen_set),
-                key=lambda x: (-x[0], x[1]),
-            )
+            apc_cands = [(-v, j) for j, v in apc_map.items() if j not in chosen_set]
+            apc_cands.sort()
             for _, j in apc_cands[:rem]:
                 chosen.append(j)
                 chosen_set.add(j)
 
+        nr = nbr_rows[i]
+        mr = mask_rows[i]
+        ar = apc_rows[i]
+        gr = gdca_rows[i]
+        lr = loc_rows[i]
         slot_map: dict[int, int] = {}
         for k_slot, j in enumerate(chosen):
-            nbr_idx[i, k_slot] = j
-            edge_mask[i, k_slot] = True
-            apc_mi_val[i, k_slot] = np.float32(apc_map.get(j, 0.0))
-            gdca_frob[i, k_slot] = np.float32(gdca_map.get(j, 0.0))
+            nr[k_slot] = j
+            mr[k_slot] = True
+            if apc_map:
+                ar[k_slot] = apc_map.get(j, 0.0)
+            if gdca_map:
+                gr[k_slot] = gdca_map.get(j, 0.0)
             if abs(j - i) <= local_radius:
-                is_local_seq[i, k_slot] = np.float32(1.0)
+                lr[k_slot] = 1.0
             slot_map[j] = k_slot
         row_slot_maps.append(slot_map)
 
+    nbr_idx = np.asarray(nbr_rows, dtype=np.int32)
+    edge_mask = np.asarray(mask_rows, dtype=np.bool_)
+    apc_mi_val = np.asarray(apc_rows, dtype=np.float32)
+    gdca_frob = np.asarray(gdca_rows, dtype=np.float32)
+    is_local_seq = np.asarray(loc_rows, dtype=np.float32)
+
+    rev_rows = [[-1] * k_neighbors for _ in range(seq_len)]
     for i in range(seq_len):
+        nr = nbr_rows[i]
+        mr = mask_rows[i]
+        rr = rev_rows[i]
         for k_slot in range(k_neighbors):
-            if not edge_mask[i, k_slot]:
+            if not mr[k_slot]:
                 break
-            j = int(nbr_idx[i, k_slot])
-            rev = row_slot_maps[j].get(i, -1)
+            rev = row_slot_maps[nr[k_slot]].get(i, -1)
             if rev >= 0:
-                rev_edge_slot[i, k_slot] = np.int16(rev)
+                rr[k_slot] = rev
+    rev_edge_slot = np.asarray(rev_rows, dtype=np.int16)
 
     return nbr_idx, edge_mask, rev_edge_slot, apc_mi_val, gdca_frob, is_local_seq, gdca_node_summary
 
@@ -6108,29 +6148,31 @@ def build_evo_v4_sample_numpy(
     gdca_v_list: list[int] = []
     gdca_kf_list: list[int] = []
     gdca_kr_list: list[int] = []
-    gdca_j_list: list[np.ndarray] = []
+    gdca_keep_idx: list[int] = []
     if (
         model_cfg.use_gauss_dca_skip
         and gdca_active
         and sample.gauss_dca_j_pairs is not None
         and len(sample.gauss_dca_j_pairs) > 0
     ):
-        canon_slots: dict[tuple[int, int], tuple[int, int]] = {}
-        for i in range(crop_len):
-            if not col_active[i]:
-                continue
-            for ks in range(model_cfg.k_neighbors):
-                if not edge_mask[i, ks]:
-                    break
-                j = int(nbr_idx[i, ks])
-                rev = int(rev_edge_slot[i, ks])
-                if rev >= 0 and i < j and col_active[j]:
-                    canon_slots[(i, j)] = (ks, rev)
-        if canon_slots:
+        # Vectorized canonical reciprocal active pair lookup
+        ii_grid = np.broadcast_to(np.arange(crop_len, dtype=np.int32)[:, None], nbr_idx.shape)
+        valid_canon = (
+            edge_mask
+            & (rev_edge_slot >= 0)
+            & (ii_grid < nbr_idx)
+            & col_active[:, None]
+            & col_active[nbr_idx]
+        )
+        ci, ck = np.nonzero(valid_canon)
+        if len(ci) > 0:
+            cj = nbr_idx[ci, ck]
+            cr = rev_edge_slot[ci, ck]
+            canon_slots = dict(zip(zip(ci.tolist(), cj.tolist()), zip(ck.tolist(), cr.tolist())))
             jpairs = sample.gauss_dca_j_pairs
-            for p_idx in range(len(jpairs)):
-                u_loc = int(jpairs["src"][p_idx]) - crop_start
-                v_loc = int(jpairs["dst"][p_idx]) - crop_start
+            u_arr = (jpairs["src"].astype(np.int32) - crop_start).tolist()
+            v_arr = (jpairs["dst"].astype(np.int32) - crop_start).tolist()
+            for p_idx, (u_loc, v_loc) in enumerate(zip(u_arr, v_arr)):
                 slots = canon_slots.get((u_loc, v_loc))
                 if slots is not None:
                     kf, kr = slots
@@ -6138,16 +6180,18 @@ def build_evo_v4_sample_numpy(
                     gdca_v_list.append(v_loc)
                     gdca_kf_list.append(kf)
                     gdca_kr_list.append(kr)
-                    gdca_j_list.append(
-                        dequantize_gauss_dca_j_pair(jpairs["j_i8"][p_idx], float(jpairs["scale_f16"][p_idx]))
-                    )
+                    gdca_keep_idx.append(p_idx)
 
     if gdca_u_list:
         gdca_u = np.asarray(gdca_u_list, dtype=np.int32)
         gdca_v = np.asarray(gdca_v_list, dtype=np.int32)
         gdca_k_fwd = np.asarray(gdca_kf_list, dtype=np.int16)
         gdca_k_rev = np.asarray(gdca_kr_list, dtype=np.int16)
-        gdca_j = np.stack(gdca_j_list, axis=0).astype(np.float32)
+        keep_np = np.asarray(gdca_keep_idx, dtype=np.intp)
+        gdca_j = dequantize_gauss_dca_j_pair(
+            sample.gauss_dca_j_pairs["j_i8"][keep_np],
+            sample.gauss_dca_j_pairs["scale_f16"][keep_np],
+        )
     else:
         gdca_u = np.zeros((0,), dtype=np.int32)
         gdca_v = np.zeros((0,), dtype=np.int32)
