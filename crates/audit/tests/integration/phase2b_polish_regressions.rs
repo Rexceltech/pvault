@@ -10,7 +10,7 @@
 //!   deterministic repeatability.
 //! - Items 7–11: `HOST_EXPRESSION_INCOMPATIBILITY` (canonical leaders only, zero native-SP guessing),
 //!   `EXPOSED_FREE_CYSTEINE_3D` (`Info` all intents), `ISOELECTRIC_CRASH_PH74` (`Info`) +
-//!   `COMPLEX_BUFFER_PH_CONFLICT` (`Warning`), and `LONG_UNMODELED_OR_DISORDERED_3D` (`Info`,
+//!   `COMPLEX_BUFFER_PH_MISMATCH` (`Warning`), and `LONG_UNMODELED_OR_DISORDERED_3D` (`Info`,
 //!   `>= 50 aa`, zero 1D fallback).
 
 use crate::common::{
@@ -554,7 +554,7 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
 
     // Item 10: Single-chain near-pH-7.4 pI emits `ISOELECTRIC_CRASH_PH74`, and 3-subunit
     // heteromer spanning pIs ~6.45, ~7.40, ~8.25 (covering all of [6.00, 8.50]) emits
-    // `COMPLEX_BUFFER_PH_CONFLICT`. Use interspersed `H` residues to avoid poly-His tag/SEG hits.
+    // `COMPLEX_BUFFER_PH_MISMATCH`. Use interspersed `H` residues to avoid poly-His tag/SEG hits.
     let pi_low = format!("M{}{}", "AAALLLVVVGGG".repeat(5), "EEEDDDHKKKRRR");
     let pi_mid = format!("M{}{}", "AALHVGAALHVG".repeat(10), "EEEDDDKKKRRR");
     let pi_high = format!("M{}{}", "AAALLLVVVGGG".repeat(5), "EEDDDKKKRRR");
@@ -589,7 +589,7 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
     assert_eq!(
         conflict_issues.len(),
         1,
-        "3-subunit complex covering [6.00..8.50] must emit COMPLEX_BUFFER_PH_CONFLICT (pIs: {:?})",
+        "3-subunit complex covering [6.00..8.50] must emit COMPLEX_BUFFER_PH_MISMATCH (pIs: {:?})",
         rep_3
             .chains
             .iter()
@@ -597,7 +597,7 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
             .collect::<Vec<_>>()
     );
 
-    // Homomer MUST NOT emit COMPLEX_BUFFER_PH_CONFLICT
+    // Homomer MUST NOT emit COMPLEX_BUFFER_PH_MISMATCH
     let fasta_homo = format!(">h1\n{pi_mid}\n>h2\n{pi_mid}\n");
     let rep_homo = svc_sp
         .audit_construct(&ConstructAuditQuery::new(&fasta_homo))
@@ -607,7 +607,7 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
             .observations
             .iter()
             .any(|i| i.code == AuditObservationCode::ComplexBufferPhMismatch),
-        "Homomer must NOT emit COMPLEX_BUFFER_PH_CONFLICT"
+        "Homomer must NOT emit COMPLEX_BUFFER_PH_MISMATCH"
     );
 }
 

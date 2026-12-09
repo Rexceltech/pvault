@@ -12,7 +12,7 @@
 //!    cryo-EM template rejection, and `Q*50` / `His6-TEV-Q*50` expressed-frame `POLY_GLN_AMYLOID_RISK`.
 //! 5. Unified `ResolvedTemplateCatalog` (`AlreadySolved` + `surface_audit.template_coverage_pct`)
 //!    on neutral-header monomers and heterodimers (permutation-invariant).
-//! 6. 12-copy flat-titration homomer `COMPLEX_BUFFER_PH_CONFLICT` homomer-safe remediation and
+//! 6. 12-copy flat-titration homomer `COMPLEX_BUFFER_PH_MISMATCH` homomer-safe remediation and
 //!    12-chain `MULTIMER_COMPARTMENT_CONFLICT` (`Error`).
 
 use super::common::{
@@ -367,7 +367,7 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     );
     let svc = build_synthetic_service(dir.path(), &sto, vec![gfp_p3d]);
 
-    // 1. 12-copy flat-titration homomer MUST NOT emit COMPLEX_BUFFER_PH_CONFLICT (`INV-3`).
+    // 1. 12-copy flat-titration homomer MUST NOT emit COMPLEX_BUFFER_PH_MISMATCH (`INV-3`).
     let mut homomer_fasta = String::new();
     for i in 1..=12 {
         let _ = writeln!(homomer_fasta, ">ubq_{i}\n{UBQ_MONOMER_76}");
@@ -384,8 +384,8 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
         !hom_rep
             .observations
             .iter()
-            .any(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT"),
-        "12x homomer must NEVER emit COMPLEX_BUFFER_PH_CONFLICT"
+            .any(|d| d.code == pvault_audit::AuditObservationCode::ComplexBufferPhMismatch),
+        "12x homomer must NEVER emit COMPLEX_BUFFER_PH_MISMATCH"
     );
 
     // 2. 12-chain complex (11 cytosolic + 1 SP+ secreted chain) -> MULTIMER_COMPARTMENT_CONFLICT
