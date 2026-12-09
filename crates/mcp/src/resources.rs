@@ -1778,7 +1778,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "tier1_exact": "Exact physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Cys-masked mature_charge_ph74 via Bjellqvist pKa), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
             "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764/AUC=0.939). AlreadySolved requires exp PDB >=95% ID, >=80% query & target cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
             "tier3_cpu_prescreen": "Millisecond CPU pre-screens with FPR guards. lookup_accession reconciles predicted SPs live via pvtopo01 v2; WHERE has_signal_peptide scans Section-6 bits.",
-            "epistemic_ledger": "audit_scope + 7-key audit_checks (no_modeled_flags|observation|conflict|partial|not_evaluated) + paired detected_conflicts/partial_checks/not_evaluated_checks. Bijection: partial/not_evaluated <=> skipped[]."
+            "epistemic_ledger": "audit_scope + audit_checks (7 core keys + optional quaternary_and_assembly on multimers: no_modeled_flags|observation|conflict|partial|not_evaluated) + paired detected_conflicts/partial_checks/not_evaluated_checks. Bijection: partial/not_evaluated <=> skipped[]."
         },
         "dsl_field_caveats": {
             "coiled_coils": CAVEAT_COILED_COILS,
@@ -1796,7 +1796,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
         },
         "interpretation_rules": {
-            "coverage_and_effect": "evidence_coverage={homology, domains, structure_3d (bidirectional cov)}; audit_checks 7-key ledger; disjoint conflicts[], observations[], skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE on BioLiP2 metal/catalytic loss. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "coverage_and_effect": "evidence_coverage={homology, domains, structure_3d (bidirectional cov)}; audit_checks ledger (7 core + optional quaternary_and_assembly); disjoint conflicts[], observations[], skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE on BioLiP2 metal/catalytic loss. effect_class: destabilizing_3d | evolutionarily_intolerant | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
             "intentionally_omitted": "No status/severity prose, continuum 3D electrostatics, drug ligands in cofactors[], opt-in @motifs, bare KR/RR (Furin on eukaryotic secretory synthetic linkers only), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, compartment-hint prescriptions, AFDB-over-PDB erasure, or Assembly-1 oligomer guesses."
         }
     })

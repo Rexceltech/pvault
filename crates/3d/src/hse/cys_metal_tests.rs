@@ -1946,20 +1946,33 @@ fn wave7_predicted_low_plddt_cys_mask_and_alkali_ion_guard() {
     assert_eq!(exp.decoded_predicted_plddt_at(0), None);
     assert!(!exp.is_predicted_low_plddt_at(0));
 
-    // 2. AFDB pLDDT < 50 exposed Cys (Tau P10636) is masked out of exposed_free_cysteines,
-    //    whereas experimental B-factor retains exposed Cys!
+    // 2. AFDB >= 3 aa low-pLDDT disordered span (Tau P10636) masks Cys out of exposed_free_cysteines,
+    //    while an isolated 1-aa interior dip (FLZ13 Cys87) is closed by the morphological smoother
+    //    (`INV-W9C-PLDDT-SMOOTH-1`), and experimental B-factor retains exposed Cys!
     let mut seq = vec![Residue::A; 20];
     seq[10] = Residue::C;
     let atoms = scaffold_atoms(20);
-    let mut low_plddt = vec![90u8; 20];
-    low_plddt[10] = 38;
-    let (_, afdb_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+    let mut low_plddt_span = vec![90u8; 20];
+    low_plddt_span[9..=11].fill(38);
+    let (_, afdb_span_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
         residues: Some(&seq),
-        quality_track: PerResidue3dQuality::PredictedPlddt(&low_plddt),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&low_plddt_span),
         ..HseSapInput::new(&atoms)
     });
-    assert_eq!(afdb_sum.exposed_free_cysteines_total_count, 0);
-    assert_eq!(afdb_sum.buried_free_cysteines_count, 0);
+    assert_eq!(afdb_span_sum.exposed_free_cysteines_total_count, 0);
+    assert_eq!(afdb_span_sum.buried_free_cysteines_count, 0);
+
+    let mut low_plddt_1aa_dip = vec![90u8; 20];
+    low_plddt_1aa_dip[10] = 38;
+    let (_, afdb_dip_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&low_plddt_1aa_dip),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(
+        afdb_dip_sum.exposed_free_cysteines_total_count, 1,
+        "Isolated 1-aa interior AFDB pLDDT dip (FLZ13 Cys87) must stay modeled and exposed"
+    );
 
     let exp_bfac = vec![40u8; 20];
     let (_, exp_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
@@ -1991,4 +2004,154 @@ fn wave7_predicted_low_plddt_cys_mask_and_alkali_ion_guard() {
             "Monovalent alkali ion {ion} must never mark Cys as MetalCoordinated"
         );
     }
+}
+
+#[test]
+fn wave9c_smooth_predicted_plddt_modeled_mask_invariants() {
+    use super::super::quality::{
+        MAX_PREDICTED_PLDDT_DIP_CLOSE_AA, MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
+        PerResidue3dQuality, smooth_predicted_plddt_modeled_mask,
+    };
+    assert_eq!(MAX_PREDICTED_PLDDT_DIP_CLOSE_AA, 2);
+    assert_eq!(MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA, 3);
+
+    // 1. Non-predicted tracks return None (zero allocation).
+    let atoms20 = scaffold_atoms(20);
+    assert!(
+        PerResidue3dQuality::Unannotated
+            .build_predicted_modeled_mask(&atoms20, None, &[], 50)
+            .is_none()
+    );
+    assert!(
+        PerResidue3dQuality::ExperimentalHalfBFactor(&[40u8; 20])
+            .build_predicted_modeled_mask(&atoms20, None, &[], 50)
+            .is_none()
+    );
+
+    // 2. Interior 1-aa and 2-aa dips closed; interior 3-aa dip NOT closed; terminal 1-2 aa dips NOT closed.
+    let mut plddt = vec![90u8; 25];
+    plddt[0] = 35; // N-term 1-aa dip -> stays false
+    plddt[4] = 42; // 1-aa interior dip -> closed to true
+    plddt[9] = 44;
+    plddt[10] = 45; // 2-aa interior dip -> closed to true
+    plddt[14..=16].fill(40); // 3-aa interior dip -> stays false
+    plddt[23] = 35;
+    plddt[24] = 35; // C-term 2-aa dip -> stays false
+    let atoms25 = scaffold_atoms(25);
+    let mask = PerResidue3dQuality::PredictedPlddt(&plddt)
+        .build_predicted_modeled_mask(&atoms25, None, &[], 50)
+        .expect("predicted mask");
+    assert!(!mask[0], "N-terminal 1-aa dip must stay unmodeled");
+    assert!(mask[4], "1-aa interior dip must close");
+    assert!(mask[9] && mask[10], "2-aa interior dip must close");
+    assert!(
+        !mask[14] && !mask[15] && !mask[16],
+        "3-aa interior dip must remain unmodeled"
+    );
+    assert!(
+        !mask[23] && !mask[24],
+        "C-terminal 2-aa dip must stay unmodeled"
+    );
+
+    // 3. KIN10 pattern: 48 aa low + 2 aa modeled + 1 aa low dip + 20 aa modeled -> dip closes first,
+    //    so the 48 aa low span stays strictly 48 aa (never bridges onto the 1-aa dip to 51 aa!).
+    let mut kin_modeled = vec![true; 80];
+    let mut kin_low = vec![false; 80];
+    for idx in 10..58 {
+        kin_modeled[idx] = false;
+        kin_low[idx] = true;
+    }
+    // 58..60 modeled (2 aa); 60 is 1-aa low dip; 61..80 modeled.
+    kin_modeled[60] = false;
+    kin_low[60] = true;
+    smooth_predicted_plddt_modeled_mask(&mut kin_modeled, &kin_low, 0, 80);
+    assert!(kin_modeled[58] && kin_modeled[59] && kin_modeled[60]);
+    let unmodeled_cnt = kin_modeled.iter().filter(|&&m| !m).count();
+    assert_eq!(
+        unmodeled_cnt, 48,
+        "KIN10 48-aa IDR must not bridge to 51 aa"
+    );
+
+    // 4. FUS P35637 pattern (INV-W7-3): 30 aa low + 3 aa folded flicker + 30 aa low coalesces to 63 aa.
+    let mut fus_modeled = vec![false; 63];
+    let mut fus_low = vec![true; 63];
+    for idx in 30..33 {
+        fus_modeled[idx] = true;
+        fus_low[idx] = false;
+    }
+    smooth_predicted_plddt_modeled_mask(&mut fus_modeled, &fus_low, 0, 63);
+    assert!(
+        fus_modeled.iter().all(|&m| !m),
+        "INV-W7-3: 1..=3 aa interior flicker must still coalesce into continuous IDR"
+    );
+
+    // 5. Never closes across NaN Ca atom, excised_atom_mask boundary, or PolymerGapRun break.
+    let mut nan_atoms = scaffold_atoms(10);
+    nan_atoms[5].ca = [f32::NAN; 3];
+    let plddt10 = vec![90u8; 10];
+    let nan_mask = PerResidue3dQuality::PredictedPlddt(&plddt10)
+        .build_predicted_modeled_mask(&nan_atoms, None, &[], 50)
+        .expect("nan mask");
+    assert!(!nan_mask[5], "NaN Ca atom must never be closed");
+
+    let mut excised = vec![false; 10];
+    excised[0..3].fill(true);
+    let mut dip_at_excised = vec![90u8; 10];
+    dip_at_excised[3] = 35; // right next to excised SP boundary -> terminal in mature segment
+    let ex_mask = PerResidue3dQuality::PredictedPlddt(&dip_at_excised)
+        .build_predicted_modeled_mask(&scaffold_atoms(10), Some(&excised), &[], 50)
+        .expect("excised mask");
+    assert!(
+        !ex_mask[3],
+        "1-aa dip adjacent to excised_atom_mask must not close"
+    );
+
+    let mut gap_plddt = vec![90u8; 10];
+    gap_plddt[5] = 35; // right after PolymerGapRun at atom_idx = 5 -> terminal in second segment
+    let gap_mask = PerResidue3dQuality::PredictedPlddt(&gap_plddt)
+        .build_predicted_modeled_mask(&scaffold_atoms(10), None, &[PolymerGapRun::new(5, 4)], 50)
+        .expect("gap mask");
+    assert!(
+        !gap_mask[5],
+        "1-aa dip at PolymerGapRun boundary must not close"
+    );
+}
+
+#[test]
+fn wave9c_smooth_predicted_plddt_non_cascading_and_palindrome_symmetry() {
+    use super::super::quality::smooth_predicted_plddt_modeled_mask;
+
+    // 6. Oscillating IDR flickers (`<= 3 aa` modeled runs separated by `1..=2 aa` dips) must NOT
+    //    cascade-fuse in Pass 1, and must coalesce completely into a continuous IDR in Pass 2.
+    let mut osc_modeled = vec![false; 30];
+    let mut osc_low = vec![true; 30];
+    for idx in [10usize, 11, 13, 14, 15, 18, 19] {
+        osc_modeled[idx] = true;
+        osc_low[idx] = false;
+    }
+    smooth_predicted_plddt_modeled_mask(&mut osc_modeled, &osc_low, 0, 30);
+    assert!(
+        osc_modeled.iter().all(|&m| !m),
+        "Oscillating <=3 aa IDR flickers must not cascade-fuse across 1..=2 aa dips"
+    );
+
+    // 7. Non-cascading palindrome symmetry: `[M: 10] [L: 1] [M: 2] [L: 1] [M: 2] [L: 10]` closes
+    //    only the dip adjacent to the >=4 aa folded domain and bridges the outer 2-aa flicker.
+    let mut asym_fwd = vec![false; 26];
+    let mut asym_low_fwd = vec![true; 26];
+    for idx in (0..10).chain([11, 12, 14, 15]) {
+        asym_fwd[idx] = true;
+        asym_low_fwd[idx] = false;
+    }
+    let mut asym_rev: Vec<bool> = asym_fwd.iter().copied().rev().collect();
+    let asym_low_rev: Vec<bool> = asym_low_fwd.iter().copied().rev().collect();
+    smooth_predicted_plddt_modeled_mask(&mut asym_fwd, &asym_low_fwd, 0, 26);
+    smooth_predicted_plddt_modeled_mask(&mut asym_rev, &asym_low_rev, 0, 26);
+    assert!(asym_fwd[10] && asym_fwd[11] && asym_fwd[12]);
+    assert!(!asym_fwd[13] && !asym_fwd[14] && !asym_fwd[15]);
+    let asym_rev_unrev: Vec<bool> = asym_rev.into_iter().rev().collect();
+    assert_eq!(
+        asym_fwd, asym_rev_unrev,
+        "smooth_predicted_plddt_modeled_mask must be strictly palindrome-symmetric"
+    );
 }

@@ -2962,6 +2962,8 @@ fn assemble_and_finalize_audit_report(
         audit_ledger::AuditScope::AbortedAmbiguousInput
     } else if full_protein_chain_count == 0 {
         audit_ledger::AuditScope::OneDBiophysicsOnly
+    } else if parts.chains.len() >= 2 {
+        audit_ledger::AuditScope::MultimerConstructFull
     } else {
         audit_ledger::AuditScope::SingleConstructFull
     };

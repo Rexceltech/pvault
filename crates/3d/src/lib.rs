@@ -52,7 +52,8 @@ pub use crate::hse::{
     EXTREME_SAP_8A_WARNING_THRESHOLD, ExposedFreeCysDto, GlobularFoldAuthority,
     HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, HotspotQuadrant, HotspotQuadrantCounts,
     HotspotResidueDto, HseCoordinateMode, HseSapInput, InterchainDisulfideChainInput,
-    MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
+    MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA, MAX_PREDICTED_PLDDT_DIP_CLOSE_AA,
+    MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
     MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES, MIN_FOLDED_CORE_AA, MetalClass,
     MetalCoordinationVerdict, MetalLigandClass, MetalShellGeometrySummary, PerResidue3dQuality,
     ProssBackboneFilter, ProssColloidalChargeSignPolicy, ProssGateRejectionCounts,
@@ -89,7 +90,8 @@ pub use crate::hse::{
     partition_metal_positions_into_knuckle_spans, propose_pross_surface_rescue,
     propose_pross_surface_rescue_ranked, propose_pross_surface_rescue_ranked_with_filter,
     propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
-    select_apo_metal_span_3d_atoms, truncate_cys_audit_lists, valid_apo_metal_tetrad_cb_variance,
+    select_apo_metal_span_3d_atoms, smooth_predicted_plddt_modeled_mask, truncate_cys_audit_lists,
+    valid_apo_metal_tetrad_cb_variance,
 };
 pub use crate::indel_3d::{
     BaseIndel3dAtomGeom, Indel3dProfileInput, build_base_indel_3d_geom, build_indel_3d_atom_sites,

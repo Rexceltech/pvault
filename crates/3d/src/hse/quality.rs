@@ -1,5 +1,21 @@
-//! Modality-pure per-residue 3D coordinate quality track (`PerResidue3dQuality`) and Carugo &
-//! Argos (1997) within-chain normalized $B'$-factor $z$-scores (`RM-120`, `INV-W7-2`).
+//! Modality-pure per-residue 3D coordinate quality track (`PerResidue3dQuality`), Carugo &
+//! Argos (1997) within-chain normalized $B'$-factor $z$-scores (`RM-120`, `INV-W7-2`), and the
+//! shared two-pass morphological predicted-`pLDDT` smoother (`INV-W9C-PLDDT-SMOOTH-1`).
+
+use crate::nerf::BackboneResidueAtoms;
+use pvault_core::types::{PolymerGapRun, canonicalize_polymer_gap_runs};
+
+/// Maximum contiguous strictly-interior predicted-model low-`pLDDT` dip (`<= 2 aa`) flanked on
+/// BOTH sides by modeled residues that is closed before flicker bridging (`INV-W9C-PLDDT-SMOOTH-1`;
+/// prevents isolated 1–2 aa AFDB dips such as `FLZ13 Cys87` or `KIN10 388..388` from hiding real
+/// exposed cysteines or falsely bridging adjacent `< 50 aa` disordered spans).
+pub const MAX_PREDICTED_PLDDT_DIP_CLOSE_AA: usize = 2;
+
+/// Maximum contiguous strictly-interior predicted-model `pLDDT` flicker run (`<= 3 aa`) flanked on
+/// BOTH sides by remaining unmodeled finite low-`pLDDT` residues that is bridged into the enclosing
+/// disordered span (`INV-W7-3`, `INV-W9C-PLDDT-SMOOTH-1`; prevents 1–3 aa AFDB flickers from
+/// shattering continuous IDRs like `FUS P35637`).
+pub const MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA: usize = 3;
 
 /// Modality-pure per-residue 3D coordinate quality track (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +154,163 @@ impl<'a> PerResidue3dQuality<'a> {
                 Some(compute_experimental_bfactor_z_scores(qs, len))
             }
             Self::Unannotated | Self::PredictedPlddt(_) => None,
+        }
+    }
+
+    /// Builds the smoothed per-atom predicted-`pLDDT` modeled mask over `atoms` iff `self` is
+    /// [`Self::PredictedPlddt`], returning `None` (zero heap allocation) for [`Self::Unannotated`]
+    /// and [`Self::ExperimentalHalfBFactor`] (`INV-W9C-PLDDT-SMOOTH-1`).
+    ///
+    /// Respects `excised_atom_mask`, non-finite $C_\alpha$ coordinates, and `polymer_gap_runs`
+    /// boundaries so morphological closing/bridging never crosses cleavage borders, corrupt atoms,
+    /// or chain breaks.
+    #[must_use]
+    pub fn build_predicted_modeled_mask(
+        self,
+        atoms: &[BackboneResidueAtoms],
+        excised_atom_mask: Option<&[bool]>,
+        polymer_gap_runs: &[PolymerGapRun],
+        min_plddt: u8,
+    ) -> Option<Vec<bool>> {
+        if !self.is_predicted() {
+            return None;
+        }
+        let n = atoms.len();
+        let mut modeled = vec![false; n];
+        if n == 0 {
+            return Some(modeled);
+        }
+        let mut low_plddt_finite = vec![false; n];
+        for (i, atom) in atoms.iter().enumerate() {
+            if excised_atom_mask
+                .and_then(|m| m.get(i))
+                .copied()
+                .unwrap_or(false)
+                || !atom.ca.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            if self.is_predicted_modeled_at(i, min_plddt) {
+                modeled[i] = true;
+            } else {
+                low_plddt_finite[i] = true;
+            }
+        }
+        let canon_gaps = canonicalize_polymer_gap_runs(polymer_gap_runs, n);
+        let mut seg_start = 0usize;
+        for gap in canon_gaps.as_ref() {
+            let seg_end = usize::from(gap.atom_idx).min(n);
+            if seg_start < seg_end {
+                smooth_predicted_plddt_modeled_mask(
+                    &mut modeled,
+                    &low_plddt_finite,
+                    seg_start,
+                    seg_end,
+                );
+            }
+            seg_start = seg_end.max(seg_start);
+        }
+        if seg_start < n {
+            smooth_predicted_plddt_modeled_mask(&mut modeled, &low_plddt_finite, seg_start, n);
+        }
+        Some(modeled)
+    }
+}
+
+/// Shared two-pass $O(N)$ morphological predicted-`pLDDT` mask smoother over `modeled[start..end]`
+/// (`INV-W9C-PLDDT-SMOOTH-1`, `INV-W7-3`):
+/// 1. **Pass 1 (Non-Cascading Dip Closing, `<= 2 aa`)**: Closes strictly interior `1..=2 aa` runs
+///    of `!modeled` whose positions are all finite low-`pLDDT` (`low_plddt_finite[k] == true`),
+///    strictly flanked on BOTH sides within `[start..end)` by `modeled == true`, AND where at
+///    least one **original** (pre-Pass-1, non-cascading) flanking modeled run has length
+///    `> MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA` (`>= 4 aa`). Requiring genuine folded flank support
+///    prevents noisy IDR flickers (`<= 3 aa` modeled runs separated by `1..=2 aa` dips) from
+///    fusing into false folded spans while still closing isolated dips inside folded domains
+///    (`FLZ13 Cys87`) and domain-edge dips (`KIN10 388..388`).
+/// 2. **Pass 2 (Flicker Bridging, `<= 3 aa`)**: Bridges strictly interior `1..=3 aa` runs of
+///    `modeled == true` strictly flanked on BOTH sides within `[start..end)` by remaining unmodeled
+///    finite low-`pLDDT` residues (`!modeled && low_plddt_finite`).
+///
+/// Never closes or bridges across terminal boundaries (`start`/`end`), non-finite `NaN`/`Inf`
+/// atoms, unmapped gaps, or excised residues (where `low_plddt_finite == false`).
+pub fn smooth_predicted_plddt_modeled_mask(
+    modeled: &mut [bool],
+    low_plddt_finite: &[bool],
+    start: usize,
+    end: usize,
+) {
+    let clamped_end = end.min(modeled.len()).min(low_plddt_finite.len());
+    let clamped_start = start.min(clamped_end);
+
+    // Pass 1: non-cascading close of strictly interior 1..=2 aa finite low-pLDDT dips with
+    // >= 4 aa original folded flank support on at least one side.
+    let mut i = clamped_start;
+    let mut prev_orig_modeled_len = 0usize;
+    while i < clamped_end {
+        if modeled[i] {
+            let run_start = i;
+            while i < clamped_end && modeled[i] {
+                i += 1;
+            }
+            prev_orig_modeled_len = i - run_start;
+            continue;
+        }
+        let run_start = i;
+        let mut all_low_finite = true;
+        while i < clamped_end && !modeled[i] {
+            if !low_plddt_finite[i] {
+                all_low_finite = false;
+            }
+            i += 1;
+        }
+        let run_end = i;
+        let run_len = run_end - run_start;
+        if all_low_finite
+            && run_len <= MAX_PREDICTED_PLDDT_DIP_CLOSE_AA
+            && prev_orig_modeled_len > 0
+            && run_end < clamped_end
+            && modeled[run_end]
+        {
+            let mut k = run_end;
+            while k < clamped_end && modeled[k] {
+                k += 1;
+            }
+            let next_orig_modeled_len = k - run_end;
+            if prev_orig_modeled_len > MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA
+                || next_orig_modeled_len > MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA
+            {
+                modeled[run_start..run_end].fill(true);
+            }
+            prev_orig_modeled_len = next_orig_modeled_len;
+            i = k;
+        } else {
+            prev_orig_modeled_len = 0;
+        }
+    }
+
+    // Pass 2: bridge strictly interior 1..=3 aa modeled flickers flanked by remaining finite
+    // low-pLDDT residues (`INV-W7-3`).
+    let mut j = clamped_start;
+    while j < clamped_end {
+        if !modeled[j] {
+            j += 1;
+            continue;
+        }
+        let run_start = j;
+        while j < clamped_end && modeled[j] {
+            j += 1;
+        }
+        let run_end = j;
+        let run_len = run_end - run_start;
+        if run_len <= MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA
+            && run_start > clamped_start
+            && run_end < clamped_end
+            && !modeled[run_start - 1]
+            && low_plddt_finite[run_start - 1]
+            && !modeled[run_end]
+            && low_plddt_finite[run_end]
+        {
+            modeled[run_start..run_end].fill(false);
         }
     }
 }

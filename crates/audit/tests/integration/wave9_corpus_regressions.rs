@@ -19,6 +19,7 @@ use pvault_query::reader::{LookupQuery, VaultReader};
 use pvault_query::service::{LookupEnrichment, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -694,4 +695,105 @@ fn wave9b_real_corpus_12_case_regressions() {
     check_wave9b_a3_a4(&corpus.svc);
     check_wave9b_a5_a6_a8_a9(&corpus);
     check_wave9b_a9_uniref30(&corpus, &data_dir);
+}
+
+#[test]
+fn wave9c_real_corpus_arath_6chain_multimer_ledger_plddt_and_wire_hygiene() {
+    let Some(data_dir) = resolve_data_dir() else {
+        return;
+    };
+    let corpus = open_prod_service(&data_dir);
+    let svc = &corpus.svc;
+
+    let arath_accs = [
+        ("TPS11_ARATH", "Q9ZV48"),
+        ("KINB2_ARATH", "Q9SCY5"),
+        ("KINB3_ARATH", "Q9ZUU8"),
+        ("KIN10_ARATH", "Q38997"),
+        ("FLZ1_ARATH", "Q9FGQ9"),
+        ("FLZ13_ARATH", "Q8GRN0"),
+    ];
+    let mut fasta = String::new();
+    for (name, acc) in arath_accs {
+        let seq = fetch_seq(svc, acc);
+        let _ = writeln!(fasta, ">sp|{acc}|{name} OX=3702\n{seq}");
+    }
+
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.intent = ConstructCompartmentIntent::Cytosolic;
+    let rep = svc.audit_construct(&q).expect("6-chain ARATH audit");
+    assert_coherent("wave9c_arath_6chain", &rep);
+
+    // 1. Multimer scope + 8th ledger key `quaternary_and_assembly` present.
+    assert_eq!(rep.audit_scope, AuditScope::MultimerConstructFull);
+    assert!(
+        rep.audit_checks.quaternary_and_assembly.is_some(),
+        "6-chain ARATH must populate audit_checks.quaternary_and_assembly"
+    );
+
+    // 2. Cytosolic intent omits all `nglyc_sequon_spans`.
+    for ch in &rep.chains {
+        assert!(
+            ch.nglyc_sequon_spans.is_empty(),
+            "Cytosolic ARATH chain #{} ({}) must omit nglyc_sequon_spans: {:?}",
+            ch.chain_id,
+            ch.header,
+            ch.nglyc_sequon_spans
+        );
+    }
+
+    // 3. FLZ13 (chain 6, index 5): isolated 1-aa pLDDT dip at Cys87 stays modeled & exposed
+    //    (never silently dropped into `unmodeled_mature_cys_count`).
+    let flz13 = &rep.chains[5];
+    let flz13_surf = flz13
+        .surface_audit
+        .as_ref()
+        .expect("FLZ13 must have 3D surface_audit");
+    assert_eq!(
+        flz13_surf.unmodeled_mature_cys_count, 0,
+        "FLZ13 Cys87 1-aa pLDDT dip must be closed (unmodeled_mature_cys_count == 0), got spans={:?}",
+        flz13.unmodeled_3d_spans
+    );
+    assert!(
+        flz13_surf
+            .exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based.get() == 87),
+        "FLZ13 Cys87 must be reported in exposed_free_cysteines: {:?}",
+        flz13_surf.exposed_free_cysteines
+    );
+
+    // 4. KIN10 (chain 4, index 3): 48-aa unmodeled span 338..385 must NOT bridge across 1-aa dip
+    //    388..388 into >= 50 aa LONG_UNMODELED_OR_DISORDERED_3D.
+    let kin10 = &rep.chains[3];
+    for sp in &kin10.unmodeled_3d_spans {
+        if sp.start_1based() >= 330 && sp.end_1based() <= 395 {
+            assert!(
+                sp.len() < 50,
+                "KIN10 span {sp:?} must stay < 50 aa (no false bridge across 1-aa dip 388..388)"
+            );
+        }
+    }
+    assert!(
+        !rep.observations.iter().any(|o| {
+            o.code == AuditObservationCode::LongUnmodeledOrDisordered3d && o.chain_id == Some(4)
+        }),
+        "KIN10 must not emit false LONG_UNMODELED_OR_DISORDERED_3D: {:?}",
+        rep.observations
+    );
+
+    // 5. Wire JSON hygiene: clean 2dp/3dp floats on shared_pdb_assemblies and zero `_CONFLICT`
+    //    buffer observation codes.
+    let wire_json = serde_json::to_string(&rep).expect("serialize ARATH report");
+    assert!(
+        !wire_json.contains("COMPLEX_BUFFER_PH_CONFLICT"),
+        "Retired COMPLEX_BUFFER_PH_CONFLICT must never appear on wire"
+    );
+    let asm_json = serde_json::to_string(&rep.shared_pdb_assemblies).expect("serialize assemblies");
+    for bad_tail in ["99998", "99999", "00002", "00001"] {
+        assert!(
+            !asm_json.contains(bad_tail),
+            "shared_pdb_assemblies JSON contained raw f32 decimal tail '{bad_tail}': {asm_json}"
+        );
+    }
 }

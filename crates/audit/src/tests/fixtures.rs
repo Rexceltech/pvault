@@ -812,36 +812,44 @@ pub(super) fn assert_no_code(
     );
 }
 
-pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
+fn assert_coherent_ledger_and_caveats(rep: &ConstructAuditReportDto, ctx: &str) {
+    match rep.audit_scope {
+        crate::audit_ledger::AuditScope::SingleConstructFull => {
+            assert_eq!(
+                rep.chains.len(),
+                1,
+                "{ctx}: SingleConstructFull requires chains.len() == 1, got {}",
+                rep.chains.len()
+            );
+        }
+        crate::audit_ledger::AuditScope::MultimerConstructFull => {
+            assert!(
+                rep.chains.len() >= 2,
+                "{ctx}: MultimerConstructFull requires chains.len() >= 2, got {}",
+                rep.chains.len()
+            );
+        }
+        _ => {}
+    }
     assert_eq!(
-        rep.detected_conflicts,
-        rep.conflicts.len(),
-        "{ctx}: detected_conflicts mismatch"
+        rep.audit_checks.quaternary_and_assembly.is_some(),
+        rep.chains.len() >= 2,
+        "{ctx}: quaternary_and_assembly presence must match chains.len() >= 2 (chains={})",
+        rep.chains.len()
     );
-    assert_eq!(
-        rep.observation_count,
-        rep.observations.len(),
-        "{ctx}: observation_count mismatch"
-    );
-    assert_eq!(
-        rep.skipped_count,
-        rep.skipped.len(),
-        "{ctx}: skipped_count mismatch"
-    );
-    let exp_partial = rep.audit_checks.partial_checks();
-    let exp_not_eval = rep.audit_checks.not_evaluated_checks();
-    assert_eq!(
-        rep.partial_checks, exp_partial,
-        "{ctx}: partial_checks mismatch"
-    );
-    assert_eq!(
-        rep.not_evaluated_checks, exp_not_eval,
-        "{ctx}: not_evaluated_checks mismatch"
-    );
-    // Exception-free epistemic ledger bijection (`INV-W9B-1`): Partial/NotEvaluated <=> skipped[]
-    // witness for that modality across all 18 `AuditSkippedCode` variants.
     for modality in crate::audit_ledger::AuditCheckModality::ALL {
-        let status = rep.audit_checks.get(modality);
+        let Some(status) = rep.audit_checks.get(modality) else {
+            let has_skip = rep
+                .skipped
+                .iter()
+                .any(|s| crate::audit_ledger::skipped_ledger_modality(s.code) == modality);
+            assert!(
+                !has_skip,
+                "{ctx}: absent modality {modality:?} must not have skipped[] witness: {:?}",
+                rep.skipped
+            );
+            continue;
+        };
         let has_skip = rep
             .skipped
             .iter()
@@ -869,6 +877,67 @@ pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
             );
         }
     }
+    let has_surface_skip = rep
+        .skipped
+        .iter()
+        .any(|s| s.code == crate::AuditSkippedCode::Surface3dSkipped);
+    let caveat_skip = rep
+        .skipped
+        .iter()
+        .find(|s| s.code == crate::AuditSkippedCode::TemplateCaveatSkipped);
+    if let Some(skip) = caveat_skip {
+        assert!(
+            !rep.template_caveats.is_empty(),
+            "{ctx}: TEMPLATE_CAVEAT_SKIPPED emitted with empty root template_caveats[]"
+        );
+        let expected_joined = rep
+            .template_caveats
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let expected_reason = format!(
+            "3D surface/disulfide evaluation is partial due to construct template caveat(s): {expected_joined}."
+        );
+        assert_eq!(
+            skip.reason, expected_reason,
+            "{ctx}: TEMPLATE_CAVEAT_SKIPPED diverged from root template_caveats[]"
+        );
+    } else if !rep.template_caveats.is_empty() && !has_surface_skip {
+        panic!(
+            "{ctx}: non-empty template_caveats {:?} without Surface3dSkipped or TEMPLATE_CAVEAT_SKIPPED",
+            rep.template_caveats
+        );
+    }
+}
+
+pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
+    assert_eq!(
+        rep.detected_conflicts,
+        rep.conflicts.len(),
+        "{ctx}: detected_conflicts mismatch"
+    );
+    assert_eq!(
+        rep.observation_count,
+        rep.observations.len(),
+        "{ctx}: observation_count mismatch"
+    );
+    assert_eq!(
+        rep.skipped_count,
+        rep.skipped.len(),
+        "{ctx}: skipped_count mismatch"
+    );
+    let exp_partial = rep.audit_checks.partial_checks();
+    let exp_not_eval = rep.audit_checks.not_evaluated_checks();
+    assert_eq!(
+        rep.partial_checks, exp_partial,
+        "{ctx}: partial_checks mismatch"
+    );
+    assert_eq!(
+        rep.not_evaluated_checks, exp_not_eval,
+        "{ctx}: not_evaluated_checks mismatch"
+    );
+    assert_coherent_ledger_and_caveats(rep, ctx);
     // A8 #1: single-chain monomers must never emit MULTIMER_PAIRING_SKIPPED.
     if rep.chains.len() == 1 {
         assert!(
@@ -919,6 +988,14 @@ pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
 
 fn assert_coherent_chains_and_dna(rep: &ConstructAuditReportDto, ctx: &str) {
     for ch in &rep.chains {
+        if rep.intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
+            assert!(
+                ch.nglyc_sequon_spans.is_empty(),
+                "{ctx}: Cytosolic chain #{} must omit nglyc_sequon_spans, got {:?}",
+                ch.chain_id,
+                ch.nglyc_sequon_spans
+            );
+        }
         assert!(
             !ch.cofactors.iter().any(|c| {
                 c.cofactor_class

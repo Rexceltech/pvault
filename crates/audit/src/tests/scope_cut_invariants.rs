@@ -230,15 +230,19 @@ fn test_unmodeled_3d_spans_empty_exp_and_afdb() {
     );
 
     // (c) AFDB-only model: exact pLDDT 49 (unmodeled) vs 50 (modeled), sentinel 255 (modeled),
-    //     and PerResidue3dQuality::Unannotated (empty quality_q -> modeled).
+    //     interior 1..=2 aa dips closed (`INV-W9C-PLDDT-SMOOTH-1`), terminal dips & >=3 aa interior
+    //     dips preserved as unmodeled, and PerResidue3dQuality::Unannotated -> modeled.
     let mut afdb_q = vec![85u8; 20];
-    afdb_q[0] = 49; // pos 1 unmodeled
-    afdb_q[1] = 49; // pos 2 unmodeled
+    afdb_q[0] = 49; // pos 1 unmodeled (terminal -> stays unmodeled)
+    afdb_q[1] = 49; // pos 2 unmodeled (terminal -> stays unmodeled)
     afdb_q[2] = 50; // pos 3 modeled (exact boundary!)
     afdb_q[3] = UNANNOTATED_PLDDT_SENTINEL; // pos 4 modeled (sentinel 255)
-    afdb_q[10] = 0; // pos 11 unmodeled
-    afdb_q[11] = 49; // pos 12 unmodeled
-    afdb_q[12] = 50; // pos 13 modeled
+    afdb_q[6] = 42; // pos 7-8: isolated 2-aa interior dip -> closed to modeled!
+    afdb_q[7] = 48;
+    afdb_q[10] = 0; // pos 11..=13: 3-aa interior dip -> stays unmodeled!
+    afdb_q[11] = 49;
+    afdb_q[12] = 49;
+    afdb_q[13] = 50; // pos 14 modeled
     let afdb_tpl = make_synthetic_p3d_template(&seq20, StructureSource::AfdbSwissProt, afdb_q, &[]);
     model.domains = vec![make_projected_domain(
         0,
@@ -248,7 +252,7 @@ fn test_unmodeled_3d_spans_empty_exp_and_afdb() {
     )];
     assert_eq!(
         model.compute_unmodeled_3d_spans(20, None, None),
-        vec![cspan(1, 2), cspan(11, 12)]
+        vec![cspan(1, 2), cspan(11, 13)]
     );
 
     // PerResidue3dQuality::Unannotated (empty quality_q) -> all mapped positions modeled!
@@ -270,14 +274,15 @@ fn test_unmodeled_3d_spans_composite_nan_and_summary() {
         ..ChainStructuralModel::default()
     };
 
-    // (d) Mixed experimental (1..=10) + AFDB (13..=22, with pLDDT < 50 loop at local 3..=4 -> 16..=17)
-    //     composite domain projection -> linker gap 11..=12 AND AFDB low-pLDDT loop 16..=17 unmodeled!
+    // (d) Mixed experimental (1..=10) + AFDB (13..=22, with >=3 aa pLDDT < 50 loop at local 3..=5 -> 16..=18)
+    //     composite domain projection -> linker gap 11..=12 AND AFDB low-pLDDT loop 16..=18 unmodeled!
     let seq10 = vec![Residue::A; 10];
     let exp_dom_tpl =
         make_synthetic_p3d_template(&seq10, StructureSource::WwPdb, vec![10u8; 10], &[]);
     let mut afdb_dom_q = vec![90u8; 10];
     afdb_dom_q[3] = 42;
     afdb_dom_q[4] = 48;
+    afdb_dom_q[5] = 45;
     let afdb_dom_tpl =
         make_synthetic_p3d_template(&seq10, StructureSource::AfdbSwissProt, afdb_dom_q, &[]);
     model.domains = vec![
@@ -286,7 +291,7 @@ fn test_unmodeled_3d_spans_composite_nan_and_summary() {
     ];
     assert_eq!(
         model.compute_unmodeled_3d_spans(22, None, None),
-        vec![cspan(11, 12), cspan(16, 17)]
+        vec![cspan(11, 12), cspan(16, 18)]
     );
 
     // (e) Corrupted NaN (idx 2 -> pos 3) / Inf (idx 5 -> pos 6) ca atoms fail-closed as unmodeled

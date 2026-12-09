@@ -29,6 +29,61 @@ pub(crate) fn cpos(v: u16) -> ConstructPos1 {
     ConstructPos1::new(v).expect("valid 1-based construct pos")
 }
 
+fn check_scope_and_caveat_invariants(rep: &ConstructAuditReportDto, errs: &mut Vec<String>) {
+    match rep.audit_scope {
+        pvault_audit::AuditScope::SingleConstructFull if rep.chains.len() != 1 => {
+            errs.push(format!(
+                "SingleConstructFull requires chains.len() == 1, got {}",
+                rep.chains.len()
+            ));
+        }
+        pvault_audit::AuditScope::MultimerConstructFull if rep.chains.len() < 2 => {
+            errs.push(format!(
+                "MultimerConstructFull requires chains.len() >= 2, got {}",
+                rep.chains.len()
+            ));
+        }
+        _ => {}
+    }
+    if rep.audit_checks.quaternary_and_assembly.is_some() != (rep.chains.len() >= 2) {
+        errs.push(format!(
+            "quaternary_and_assembly presence ({}) != (chains.len() >= 2) ({})",
+            rep.audit_checks.quaternary_and_assembly.is_some(),
+            rep.chains.len()
+        ));
+    }
+    let has_surface_skip = rep
+        .skipped
+        .iter()
+        .any(|s| s.code == pvault_audit::AuditSkippedCode::Surface3dSkipped);
+    let caveat_skip = rep
+        .skipped
+        .iter()
+        .find(|s| s.code == pvault_audit::AuditSkippedCode::TemplateCaveatSkipped);
+    if let Some(skip) = caveat_skip {
+        let expected_joined = rep
+            .template_caveats
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let expected_reason = format!(
+            "3D surface/disulfide evaluation is partial due to construct template caveat(s): {expected_joined}."
+        );
+        if rep.template_caveats.is_empty() || skip.reason != expected_reason {
+            errs.push(format!(
+                "TEMPLATE_CAVEAT_SKIPPED '{}' diverged from root template_caveats {:?}",
+                skip.reason, rep.template_caveats
+            ));
+        }
+    } else if !rep.template_caveats.is_empty() && !has_surface_skip {
+        errs.push(format!(
+            "non-empty template_caveats {:?} without Surface3dSkipped or TEMPLATE_CAVEAT_SKIPPED",
+            rep.template_caveats
+        ));
+    }
+}
+
 pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<String> {
     let mut errs = Vec::new();
     if rep.conflicts.len() != rep.detected_conflicts {
@@ -66,6 +121,7 @@ pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<Stri
             rep.not_evaluated_checks, exp_not_eval
         ));
     }
+    check_scope_and_caveat_invariants(rep, &mut errs);
     if rep.chains.len() == 1
         && rep
             .skipped
@@ -158,6 +214,14 @@ pub(crate) fn assert_coherent(label: &str, rep: &ConstructAuditReportDto) {
 
 fn check_chain_cys_and_cofactor_invariants(rep: &ConstructAuditReportDto, errs: &mut Vec<String>) {
     for ch in &rep.chains {
+        if rep.intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
+            && !ch.nglyc_sequon_spans.is_empty()
+        {
+            errs.push(format!(
+                "Cytosolic chain #{} emitted non-empty nglyc_sequon_spans: {:?}",
+                ch.chain_id, ch.nglyc_sequon_spans
+            ));
+        }
         if ch.cofactors.iter().any(|c| {
             c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
         }) {

@@ -1,9 +1,11 @@
 //! Epistemic Audit Ledger, Scope, Template Caveats & Hard `skipped[]` Bijection Reducer
-//! (`pvault_audit::audit_ledger`, `INV-W9-LEDGER-DERIVED-1`, `INV-W9-SKIPPED-BIJECTION-2`).
+//! (`pvault_audit::audit_ledger`, `INV-W9-LEDGER-DERIVED-1`, `INV-W9-SKIPPED-BIJECTION-2`,
+//! `INV-W9C-MULTIMER-LEDGER-2`, `INV-W9C-TEMPLATE-CAVEATS-SSOT-3`).
 //!
-//! Computes `audit_scope`, the always-present 7-key `audit_checks` ledger, `template_caveats`,
-//! `detected_conflicts`, `partial_checks`, and `not_evaluated_checks` in one deterministic
-//! post-assembly pass across every report exit path (normal, batch, 1D-only, empty, short-circuit).
+//! Computes `audit_scope`, the 7-key (+ optional `quaternary_and_assembly` on multimers)
+//! `audit_checks` ledger, `template_caveats`, `detected_conflicts`, `partial_checks`, and
+//! `not_evaluated_checks` in one deterministic post-assembly pass across every report exit path
+//! (normal, multimer, batch, 1D-only, empty, short-circuit).
 
 use crate::diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 use crate::dto::{ConstructAuditReportDto, SkippedCheckDto};
@@ -16,20 +18,23 @@ use serde::{Deserialize, Serialize};
 )]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AuditScope {
-    /// Full single-chain or multi-chain construct audit with vault homology/3D pipeline.
+    /// Full single-chain monomer construct audit with vault homology/3D pipeline.
     #[default]
     #[serde(rename = "single_construct_full")]
     SingleConstructFull = 1,
+    /// Full multi-chain (`>= 2` chains) construct audit with vault homology/3D + quaternary pipeline.
+    #[serde(rename = "multimer_construct_full")]
+    MultimerConstructFull = 2,
     /// Batch variant leaderboard evaluation (`batch_leaderboard` rows scored for fitness only).
     #[serde(rename = "batch_fitness_only")]
-    BatchFitnessOnly = 2,
+    BatchFitnessOnly = 3,
     /// 1D biophysics-only pass (`10..=15 aa` short peptide or no-vault 1D evaluation).
     #[serde(rename = "1d_biophysics_only")]
-    OneDBiophysicsOnly = 3,
+    OneDBiophysicsOnly = 4,
     /// Early-exit Stage-0 abort (`AMBIGUOUS_RESIDUE_SEQUENCE`, empty/invalid/nucleotide/stop/`< 10 aa`)
     /// where zero chains reached 1D cleavage/topology or downstream stages.
     #[serde(rename = "aborted_ambiguous_input")]
-    AbortedAmbiguousInput = 4,
+    AbortedAmbiguousInput = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditScope>() == 1);
@@ -41,6 +46,7 @@ impl AuditScope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SingleConstructFull => "single_construct_full",
+            Self::MultimerConstructFull => "multimer_construct_full",
             Self::BatchFitnessOnly => "batch_fitness_only",
             Self::OneDBiophysicsOnly => "1d_biophysics_only",
             Self::AbortedAmbiguousInput => "aborted_ambiguous_input",
@@ -48,7 +54,8 @@ impl AuditScope {
     }
 }
 
-/// Closed 1-byte enumeration of the 7 always-present modalities in [`AuditChecksLedgerDto`].
+/// Closed 1-byte enumeration of the 7 always-present modalities plus optional multimer
+/// `QuaternaryAndAssembly` in [`AuditChecksLedgerDto`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -62,13 +69,14 @@ pub enum AuditCheckModality {
     DisulfidesAndSurface3d = 5,
     CofactorsAndMetals = 6,
     VariantBiophysics = 7,
+    QuaternaryAndAssembly = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditCheckModality>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<AuditCheckModality>>() == 1);
 
 impl AuditCheckModality {
-    pub const ALL: [Self; 7] = [
+    pub const CORE_SEVEN: [Self; 7] = [
         Self::InputAndTranslation,
         Self::LeaderAndHost,
         Self::CleavageAndProteases,
@@ -76,6 +84,17 @@ impl AuditCheckModality {
         Self::DisulfidesAndSurface3d,
         Self::CofactorsAndMetals,
         Self::VariantBiophysics,
+    ];
+
+    pub const ALL: [Self; 8] = [
+        Self::InputAndTranslation,
+        Self::LeaderAndHost,
+        Self::CleavageAndProteases,
+        Self::TopologyAndFold,
+        Self::DisulfidesAndSurface3d,
+        Self::CofactorsAndMetals,
+        Self::VariantBiophysics,
+        Self::QuaternaryAndAssembly,
     ];
 
     #[inline]
@@ -89,6 +108,7 @@ impl AuditCheckModality {
             Self::DisulfidesAndSurface3d => "disulfides_and_surface_3d",
             Self::CofactorsAndMetals => "cofactors_and_metals",
             Self::VariantBiophysics => "variant_biophysics",
+            Self::QuaternaryAndAssembly => "quaternary_and_assembly",
         }
     }
 }
@@ -139,10 +159,9 @@ impl AuditCheckStatus {
     }
 }
 
-/// Always-present 7-key epistemic check ledger (`INV-W9-LEDGER-DERIVED-1`).
-///
-/// Every key is serialized unconditionally (zero `skip_serializing_if`) so callers and LLMs
-/// always observe exact per-modality evaluation status alongside `detected_conflicts`.
+/// Epistemic check ledger: 7 always-present core keys + optional `quaternary_and_assembly` on
+/// multimers (`chains.len() >= 2`, omitted on monomers; `INV-W9-LEDGER-DERIVED-1`,
+/// `INV-W9C-MULTIMER-LEDGER-2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AuditChecksLedgerDto {
@@ -153,22 +172,25 @@ pub struct AuditChecksLedgerDto {
     pub disulfides_and_surface_3d: AuditCheckStatus,
     pub cofactors_and_metals: AuditCheckStatus,
     pub variant_biophysics: AuditCheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quaternary_and_assembly: Option<AuditCheckStatus>,
 }
 
-const _: () = assert!(core::mem::size_of::<AuditChecksLedgerDto>() == 7);
+const _: () = assert!(core::mem::size_of::<AuditChecksLedgerDto>() == 8);
 
 impl AuditChecksLedgerDto {
     #[inline]
     #[must_use]
-    pub const fn get(self, modality: AuditCheckModality) -> AuditCheckStatus {
+    pub const fn get(self, modality: AuditCheckModality) -> Option<AuditCheckStatus> {
         match modality {
-            AuditCheckModality::InputAndTranslation => self.input_and_translation,
-            AuditCheckModality::LeaderAndHost => self.leader_and_host,
-            AuditCheckModality::CleavageAndProteases => self.cleavage_and_proteases,
-            AuditCheckModality::TopologyAndFold => self.topology_and_fold,
-            AuditCheckModality::DisulfidesAndSurface3d => self.disulfides_and_surface_3d,
-            AuditCheckModality::CofactorsAndMetals => self.cofactors_and_metals,
-            AuditCheckModality::VariantBiophysics => self.variant_biophysics,
+            AuditCheckModality::InputAndTranslation => Some(self.input_and_translation),
+            AuditCheckModality::LeaderAndHost => Some(self.leader_and_host),
+            AuditCheckModality::CleavageAndProteases => Some(self.cleavage_and_proteases),
+            AuditCheckModality::TopologyAndFold => Some(self.topology_and_fold),
+            AuditCheckModality::DisulfidesAndSurface3d => Some(self.disulfides_and_surface_3d),
+            AuditCheckModality::CofactorsAndMetals => Some(self.cofactors_and_metals),
+            AuditCheckModality::VariantBiophysics => Some(self.variant_biophysics),
+            AuditCheckModality::QuaternaryAndAssembly => self.quaternary_and_assembly,
         }
     }
 
@@ -182,6 +204,9 @@ impl AuditChecksLedgerDto {
             AuditCheckModality::DisulfidesAndSurface3d => self.disulfides_and_surface_3d = status,
             AuditCheckModality::CofactorsAndMetals => self.cofactors_and_metals = status,
             AuditCheckModality::VariantBiophysics => self.variant_biophysics = status,
+            AuditCheckModality::QuaternaryAndAssembly => {
+                self.quaternary_and_assembly = Some(status);
+            }
         }
     }
 
@@ -190,7 +215,7 @@ impl AuditChecksLedgerDto {
     pub fn partial_checks(self) -> usize {
         AuditCheckModality::ALL
             .into_iter()
-            .filter(|&m| self.get(m) == AuditCheckStatus::Partial)
+            .filter(|&m| self.get(m) == Some(AuditCheckStatus::Partial))
             .count()
     }
 
@@ -199,7 +224,7 @@ impl AuditChecksLedgerDto {
     pub fn not_evaluated_checks(self) -> usize {
         AuditCheckModality::ALL
             .into_iter()
-            .filter(|&m| self.get(m) == AuditCheckStatus::NotEvaluated)
+            .filter(|&m| self.get(m) == Some(AuditCheckStatus::NotEvaluated))
             .count()
     }
 
@@ -207,13 +232,14 @@ impl AuditChecksLedgerDto {
     pub fn unchecked_modalities(self) -> Vec<AuditCheckModality> {
         AuditCheckModality::ALL
             .into_iter()
-            .filter(|&m| self.get(m).is_unchecked())
+            .filter(|&m| self.get(m).is_some_and(AuditCheckStatus::is_unchecked))
             .collect()
     }
 }
 
 /// Closed 1-byte construct-specific 3D template caveat derived directly from
-/// [`crate::structural_model::Domain3dModality`] + multimer Assembly-1 partner context.
+/// [`crate::structural_model::Domain3dModality`], multimer Assembly-1 partner context, and
+/// rolled-up 3D coverage (`INV-W9C-TEMPLATE-CAVEATS-SSOT-3`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -227,6 +253,9 @@ pub enum TemplateCaveatKind {
     ComplexInterfacePartnerAbsent = 3,
     /// Experimental template exceeding `3.50 Å` (`SidechainAuthority::AbstainLowRes`; Pintilie et al. 2020).
     LowResolutionSidechainsUnresolved = 4,
+    /// Construct or complex has partial 3D coverage (`evidence_coverage.structure_3d == Partial`).
+    #[serde(rename = "partial_3d_coverage")]
+    Partial3dCoverage = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<TemplateCaveatKind>() == 1);
@@ -241,6 +270,7 @@ impl TemplateCaveatKind {
             Self::NmrOrBoundStateTemplate => "nmr_or_bound_state_template",
             Self::ComplexInterfacePartnerAbsent => "complex_interface_partner_absent",
             Self::LowResolutionSidechainsUnresolved => "low_resolution_sidechains_unresolved",
+            Self::Partial3dCoverage => "partial_3d_coverage",
         }
     }
 }
@@ -272,8 +302,7 @@ pub(crate) const fn conflict_ledger_modality(code: AuditConflictCode) -> AuditCh
             M::CleavageAndProteases
         }
 
-        C::MultimerCompartmentConflict
-        | C::NoTmInMembraneIntent
+        C::NoTmInMembraneIntent
         | C::OmpBetaBarrelInCytosolic
         | C::OmpBetaBarrelInSecreted
         | C::TmAnchorInSecreted
@@ -283,6 +312,8 @@ pub(crate) const fn conflict_ledger_modality(code: AuditConflictCode) -> AuditCh
         C::DisulfideInCytosolic | C::ExcisedDisulfidePartner => M::DisulfidesAndSurface3d,
 
         C::ExcisedMetalOrCatalyticSite => M::CofactorsAndMetals,
+
+        C::MultimerCompartmentConflict => M::QuaternaryAndAssembly,
     }
 }
 
@@ -314,9 +345,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
 
         O::LongUnmodeledOrDisordered3d
         | O::LowComplexityHomopolymer
-        | O::MultimerZeroPairedSpecies
         | O::OrphanUnverifiedNovelFold
-        | O::ParalogousSubunitCompetition
         | O::PdbAlreadySolved
         | O::PdbHomologTemplateAvailable => M::TopologyAndFold,
 
@@ -331,7 +360,6 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
 
         O::BatchHeterogeneousFamiliesWarn
         | O::ClusterHomologyMismatch
-        | O::ComplexBufferPhConflict
         | O::DmsWindowUnaligned
         | O::EvolutionaryFitnessDestabilizing
         | O::IsoelectricCrashPh74
@@ -339,11 +367,15 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::StabilityFunctionTradeoff
         | O::UnauditedUnalignedSegment
         | O::WhereFilterEmpty => M::VariantBiophysics,
+
+        O::ComplexBufferPhMismatch
+        | O::MultimerZeroPairedSpecies
+        | O::ParalogousSubunitCompetition => M::QuaternaryAndAssembly,
     }
 }
 
 /// Total compile-time bijection from every [`AuditSkippedCode`] to its owning
-/// [`AuditCheckModality`] (`INV-W9B-1`, zero `QuaternaryNotApplicable` escape hatch).
+/// [`AuditCheckModality`] (`INV-W9B-1`, `INV-W9C-MULTIMER-LEDGER-2`).
 #[inline]
 #[must_use]
 pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditCheckModality {
@@ -353,10 +385,7 @@ pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditChec
         S::DnaOptimizationSkipped => M::InputAndTranslation,
         S::HostCompatibilitySkipped | S::NonSecSpiLeaderSkipped => M::LeaderAndHost,
         S::CleavageCheckSkipped => M::CleavageAndProteases,
-        S::TopologyCheckSkipped
-        | S::PdbNoveltySkipped
-        | S::HomomerCoevolutionSkipped
-        | S::MultimerPairingSkipped => M::TopologyAndFold,
+        S::TopologyCheckSkipped | S::PdbNoveltySkipped => M::TopologyAndFold,
         S::Surface3dSkipped | S::TemplateCaveatSkipped => M::DisulfidesAndSurface3d,
         S::CofactorCheckSkipped => M::CofactorsAndMetals,
         S::BatchRankingSkipped
@@ -366,6 +395,7 @@ pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditChec
         | S::Mpnn3dLengthLimitSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ShortPeptideHomologySkipped => M::VariantBiophysics,
+        S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped => M::QuaternaryAndAssembly,
     }
 }
 
@@ -426,17 +456,14 @@ fn ensure_template_caveat_skips(
     caveats: &[TemplateCaveatKind],
     has_cofactors: bool,
     has_excised_metal_or_catalytic_conflict: bool,
-    has_partial_3d_coverage: bool,
     skipped: &mut Vec<SkippedCheckDto>,
 ) {
-    let has_surface_skip = skipped
+    let mut has_surface_skip = skipped
         .iter()
         .any(|s| s.code == AuditSkippedCode::Surface3dSkipped);
-    let mut surface_caveat_labels: Vec<&'static str> = Vec::new();
     for &c in caveats {
         match c {
             TemplateCaveatKind::ApoPredictedTemplate => {
-                surface_caveat_labels.push("apo_predicted_template");
                 if !has_excised_metal_or_catalytic_conflict
                     && !skipped
                         .iter()
@@ -453,27 +480,26 @@ fn ensure_template_caveat_skips(
                     ));
                 }
             }
-            TemplateCaveatKind::NmrOrBoundStateTemplate => {
-                surface_caveat_labels.push("nmr_or_bound_state_template");
-            }
-            TemplateCaveatKind::ComplexInterfacePartnerAbsent => {
-                surface_caveat_labels.push("complex_interface_partner_absent");
-            }
             TemplateCaveatKind::LowResolutionSidechainsUnresolved => {
                 if !has_surface_skip {
                     skipped.push(SkippedCheckDto::for_complex(
                         AuditSkippedCode::Surface3dSkipped,
                         "Low-resolution experimental template (> 3.50 Å): sidechain rotamers are unresolved; 3D free-thiol exposure classification skipped.",
                     ));
+                    has_surface_skip = true;
                 }
             }
+            TemplateCaveatKind::NmrOrBoundStateTemplate
+            | TemplateCaveatKind::ComplexInterfacePartnerAbsent
+            | TemplateCaveatKind::Partial3dCoverage => {}
         }
     }
-    if has_partial_3d_coverage && !has_surface_skip {
-        surface_caveat_labels.push("partial_3d_coverage");
-    }
-    if !surface_caveat_labels.is_empty() && !has_surface_skip {
-        let joined = surface_caveat_labels.join(", ");
+    if !caveats.is_empty() && !has_surface_skip {
+        let joined = caveats
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         ensure_skipped_present(
             skipped,
             AuditSkippedCode::TemplateCaveatSkipped,
@@ -569,77 +595,110 @@ fn resolve_skipped_modality_status(
             }
         }
         M::VariantBiophysics => resolve_variant_biophysics_skipped_status(report),
+        M::QuaternaryAndAssembly => {
+            if ctx.valid_1d_chain_count >= 2 {
+                St::Partial
+            } else {
+                St::NotEvaluated
+            }
+        }
     }
 }
 
-/// Finalizes `audit_scope`, `template_caveats`, `skipped[]` witnesses, the 7-key `audit_checks`
-/// ledger, and all paired summary counters in a single post-assembly reducer pass
-/// (`INV-W9-LEDGER-DERIVED-1`, `INV-W9-SKIPPED-BIJECTION-2`).
+fn reduce_modality_status(
+    modality: AuditCheckModality,
+    report: &ConstructAuditReportDto,
+    ctx: EpistemicLedgerContext,
+) -> AuditCheckStatus {
+    if report
+        .conflicts
+        .iter()
+        .any(|c| conflict_ledger_modality(c.code) == modality)
+    {
+        return AuditCheckStatus::Conflict;
+    }
+    if report
+        .skipped
+        .iter()
+        .any(|s| skipped_ledger_modality(s.code) == modality)
+    {
+        return resolve_skipped_modality_status(modality, report, ctx);
+    }
+    if report
+        .observations
+        .iter()
+        .any(|o| observation_ledger_modality(o.code) == modality)
+    {
+        AuditCheckStatus::Observation
+    } else {
+        AuditCheckStatus::NoModeledFlags
+    }
+}
+
+/// Finalizes `audit_scope`, `template_caveats`, `skipped[]` witnesses, the `audit_checks`
+/// ledger (7 core keys + optional `quaternary_and_assembly` on multimers), and all paired summary
+/// counters in a single post-assembly reducer pass (`INV-W9-LEDGER-DERIVED-1`,
+/// `INV-W9-SKIPPED-BIJECTION-2`, `INV-W9C-MULTIMER-LEDGER-2`, `INV-W9C-TEMPLATE-CAVEATS-SSOT-3`).
 pub(crate) fn finalize_epistemic_ledger(
     report: &mut ConstructAuditReportDto,
     mut template_caveats: Vec<TemplateCaveatKind>,
     ctx: EpistemicLedgerContext,
 ) {
-    template_caveats.sort_unstable();
-    template_caveats.dedup();
     report.audit_scope = ctx.scope;
-    report.template_caveats = template_caveats;
 
-    // Roll up per-chain & report-level `evidence_coverage` strictly BEFORE partial-3D skip
-    // synthesis and 7-key ledger computation (`A8 #4`, `INV-W9B-1`), keeping normalization
-    // idempotent across all exit paths.
+    // Roll up per-chain & report-level `evidence_coverage` strictly BEFORE partial-3D caveat
+    // population, skip synthesis, and ledger computation (`A8 #4`, `INV-W9B-1`), keeping
+    // normalization idempotent across all exit paths.
     crate::fasta_input::rollup_report_evidence_coverage(report);
 
     if ctx.scope == AuditScope::AbortedAmbiguousInput {
         ensure_aborted_downstream_skips(&mut report.skipped);
     }
-    let has_excised_metal_or_catalytic_conflict = report
-        .conflicts
+    let is_multimer = report.chains.len() >= 2;
+    if is_multimer && ctx.valid_1d_chain_count < 2 {
+        ensure_skipped_present(
+            &mut report.skipped,
+            AuditSkippedCode::MultimerPairingSkipped,
+            "Fewer than 2 chains passed Stage-0 sequence validation; quaternary assembly and multimer pairing checks skipped.",
+        );
+    }
+
+    let has_surface_skip = report
+        .skipped
         .iter()
-        .any(|c| c.code == AuditConflictCode::ExcisedMetalOrCatalyticSite);
+        .any(|s| s.code == AuditSkippedCode::Surface3dSkipped);
     let has_partial_3d_coverage = report.evidence_coverage.structure_3d
         == crate::dto::Structure3dCoverageTier::Partial
         || report.chains.iter().any(|c| {
             c.evidence_coverage.structure_3d == crate::dto::Structure3dCoverageTier::Partial
         });
+    if has_partial_3d_coverage && !has_surface_skip {
+        template_caveats.push(TemplateCaveatKind::Partial3dCoverage);
+    }
+    template_caveats.sort_unstable();
+    template_caveats.dedup();
+    report.template_caveats = template_caveats;
+
+    let has_excised_metal_or_catalytic_conflict = report
+        .conflicts
+        .iter()
+        .any(|c| c.code == AuditConflictCode::ExcisedMetalOrCatalyticSite);
     ensure_template_caveat_skips(
         &report.template_caveats,
         !report.cofactors.is_empty(),
         has_excised_metal_or_catalytic_conflict,
-        has_partial_3d_coverage,
         &mut report.skipped,
     );
 
     let mut ledger = AuditChecksLedgerDto::default();
-    for modality in AuditCheckModality::ALL {
-        let has_conflict = report
-            .conflicts
-            .iter()
-            .any(|c| conflict_ledger_modality(c.code) == modality);
-        if has_conflict {
-            ledger.set(modality, AuditCheckStatus::Conflict);
-            continue;
-        }
-        let has_skip = report
-            .skipped
-            .iter()
-            .any(|s| skipped_ledger_modality(s.code) == modality);
-        if has_skip {
-            ledger.set(
-                modality,
-                resolve_skipped_modality_status(modality, report, ctx),
-            );
-            continue;
-        }
-        let has_obs = report
-            .observations
-            .iter()
-            .any(|o| observation_ledger_modality(o.code) == modality);
-        if has_obs {
-            ledger.set(modality, AuditCheckStatus::Observation);
-        } else {
-            ledger.set(modality, AuditCheckStatus::NoModeledFlags);
-        }
+    for modality in AuditCheckModality::CORE_SEVEN {
+        ledger.set(modality, reduce_modality_status(modality, report, ctx));
+    }
+    if is_multimer {
+        ledger.set(
+            AuditCheckModality::QuaternaryAndAssembly,
+            reduce_modality_status(AuditCheckModality::QuaternaryAndAssembly, report, ctx),
+        );
     }
 
     report.audit_checks = ledger;
@@ -656,12 +715,34 @@ mod tests {
 
     #[test]
     fn ledger_enums_serde_wire_strings_match_as_str_and_ledger_keys() {
-        let ledger_obj = serde_json::to_value(AuditChecksLedgerDto::default())
-            .expect("serialize ledger")
+        let monomer_obj = serde_json::to_value(AuditChecksLedgerDto::default())
+            .expect("serialize monomer ledger")
             .as_object()
-            .expect("ledger must serialize as JSON object")
+            .expect("monomer ledger must serialize as JSON object")
             .clone();
-        assert_eq!(ledger_obj.len(), AuditCheckModality::ALL.len());
+        assert_eq!(monomer_obj.len(), AuditCheckModality::CORE_SEVEN.len());
+        assert!(
+            !monomer_obj.contains_key(AuditCheckModality::QuaternaryAndAssembly.as_str()),
+            "monomer ledger must omit quaternary_and_assembly"
+        );
+        for modality in AuditCheckModality::CORE_SEVEN {
+            assert!(
+                monomer_obj.contains_key(modality.as_str()),
+                "AuditChecksLedgerDto missing serialized key '{}'",
+                modality.as_str()
+            );
+        }
+
+        let multimer_ledger = AuditChecksLedgerDto {
+            quaternary_and_assembly: Some(AuditCheckStatus::NoModeledFlags),
+            ..AuditChecksLedgerDto::default()
+        };
+        let multimer_obj = serde_json::to_value(multimer_ledger)
+            .expect("serialize multimer ledger")
+            .as_object()
+            .expect("multimer ledger must serialize as JSON object")
+            .clone();
+        assert_eq!(multimer_obj.len(), AuditCheckModality::ALL.len());
         for modality in AuditCheckModality::ALL {
             let wire = serde_json::to_value(modality).expect("serialize modality");
             assert_eq!(
@@ -670,13 +751,14 @@ mod tests {
                 "AuditCheckModality::{modality:?} serde wire mismatch"
             );
             assert!(
-                ledger_obj.contains_key(modality.as_str()),
-                "AuditChecksLedgerDto missing serialized key '{}'",
+                multimer_obj.contains_key(modality.as_str()),
+                "Multimer AuditChecksLedgerDto missing serialized key '{}'",
                 modality.as_str()
             );
         }
         for scope in [
             AuditScope::SingleConstructFull,
+            AuditScope::MultimerConstructFull,
             AuditScope::BatchFitnessOnly,
             AuditScope::OneDBiophysicsOnly,
             AuditScope::AbortedAmbiguousInput,
@@ -703,6 +785,7 @@ mod tests {
             TemplateCaveatKind::NmrOrBoundStateTemplate,
             TemplateCaveatKind::ComplexInterfacePartnerAbsent,
             TemplateCaveatKind::LowResolutionSidechainsUnresolved,
+            TemplateCaveatKind::Partial3dCoverage,
         ] {
             assert_eq!(
                 serde_json::to_value(caveat).expect("serialize caveat"),

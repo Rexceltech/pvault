@@ -231,7 +231,7 @@ define_closed_code_enum! {
             CofactorBufferStabilityHint => ("COFACTOR_BUFFER_STABILITY_HINT", ChemicalLiability),
             CofactorSubstrateNote => ("COFACTOR_SUBSTRATE_NOTE", ChemicalLiability),
             CofactorSupplementationHint => ("COFACTOR_SUPPLEMENTATION_HINT", ChemicalLiability),
-            ComplexBufferPhConflict => ("COMPLEX_BUFFER_PH_CONFLICT", BufferAndIsoelectric),
+            ComplexBufferPhMismatch => ("COMPLEX_BUFFER_PH_MISMATCH", BufferAndIsoelectric),
             DmsWindowUnaligned => ("DMS_WINDOW_UNALIGNED", EvolutionaryEpistasis),
             DuplicateChainHeader => ("DUPLICATE_CHAIN_HEADER", InputValidation),
             EvolutionaryFitnessDestabilizing => ("EVOLUTIONARY_FITNESS_DESTABILIZING", EvolutionaryEpistasis),

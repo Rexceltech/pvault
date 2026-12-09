@@ -1404,9 +1404,15 @@ impl ChainStructuralModel {
             DisorderOverlayPolicy::PredictedSelf { floor } => floor,
             DisorderOverlayPolicy::ExperimentalLiteralCoordinates => 50,
         };
-        !dom.template
+        dom.template
             .quality_track()
-            .is_predicted_below_plddt_at(atom_idx, min_plddt)
+            .build_predicted_modeled_mask(
+                &dom.template.atoms0,
+                None,
+                dom.template.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+                min_plddt,
+            )
+            .is_none_or(|mask| mask.get(atom_idx).copied().unwrap_or(true))
     }
 
     /// Computes [`ExpPdbCoverageAuthority`] for a single resolved template with `mapped` aligned
@@ -1552,12 +1558,11 @@ impl ChainStructuralModel {
                     let seg_s = seg.construct_start0.max(span_s0);
                     let seg_e = seg.construct_start0.saturating_add(seg.len).min(span_e0);
                     if seg_s < seg_e {
-                        bridge_isolated_predicted_plddt_flickers(
+                        pvault_3d::hse::smooth_predicted_plddt_modeled_mask(
                             &mut modeled,
                             &low_plddt_finite,
                             seg_s,
                             seg_e,
-                            MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
                         );
                     }
                 }
@@ -1776,47 +1781,6 @@ const PLDDT_MODELED_FLOOR_GLOBULAR: u8 = 50;
 /// al. 2008), capturing micelle-/partner-induced α-helices and flexible IDR tails without false
 /// positives on globular loops.
 const PLDDT_MODELED_FLOOR_NON_GLOBULAR: u8 = 70;
-
-/// Maximum contiguous predicted-model `pLDDT` flicker run (`<= 3 aa`) strictly flanked on BOTH
-/// sides by unmodeled/low-`pLDDT` residues that is bridged into the enclosing disordered span
-/// (`INV-W7-3`; prevents 1–3 aa AFDB flickers from shattering continuous IDRs like `FUS P35637`).
-const MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA: usize = 3;
-
-/// In-place $O(N)$ bridging of strictly interior `1..=max_flicker_aa` modeled flickers flanked on
-/// BOTH sides by finite low-`pLDDT` residues within `modeled[core_start0..core_end0]` (`INV-W7-3`).
-/// Never bridges across corrupted `NaN`/`Inf` atoms, inter-domain linker gaps, terminal anchors,
-/// or `>= max_flicker_aa + 1` folded elements.
-fn bridge_isolated_predicted_plddt_flickers(
-    modeled: &mut [bool],
-    low_plddt_finite: &[bool],
-    core_start0: usize,
-    core_end0: usize,
-    max_flicker_aa: usize,
-) {
-    let end = core_end0.min(modeled.len()).min(low_plddt_finite.len());
-    let start = core_start0.min(end);
-    let mut i = start;
-    while i < end {
-        if !modeled[i] {
-            i += 1;
-            continue;
-        }
-        let run_start = i;
-        while i < end && modeled[i] {
-            i += 1;
-        }
-        let run_end = i;
-        let run_len = run_end - run_start;
-        if run_len <= max_flicker_aa
-            && run_start > start
-            && run_end < end
-            && low_plddt_finite[run_start - 1]
-            && low_plddt_finite[run_end]
-        {
-            modeled[run_start..run_end].fill(false);
-        }
-    }
-}
 
 fn mark_domain_modeled_residues(
     dom: &ProjectedDomain3d,

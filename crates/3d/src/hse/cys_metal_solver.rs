@@ -805,3 +805,85 @@ pub(super) fn has_adjacent_untrusted_disulfide_partner(
     }
     false
 }
+
+pub(super) struct FreeCysClassification {
+    pub(super) exposed_free_cysteines:
+        Vec<super::dto::ExposedFreeCysDto<pvault_core::types::ModelAtom>>,
+    pub(super) exposed_free_cysteines_total_count: u16,
+    pub(super) buried_free_cysteines_count: u16,
+}
+
+pub(super) fn classify_remaining_free_cysteines(
+    input: &super::dto::HseSapInput<'_>,
+    frames: &[super::exposure::ResidueHseFrame],
+    seq: &[pvault_core::types::Residue],
+    chi_frame: Option<&crate::nerf::AnchoredTorsionFrame>,
+    cys_entries: &[IndexedCys],
+    per_residue_state: &mut [Option<CysRedoxState>],
+    max_reported: usize,
+) -> FreeCysClassification {
+    use super::cys_matching_and_sasa::{
+        CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX, CYS_EXPOSED_SG_SASA_MIN_A2,
+        compute_cys_sg_sasa_a2, count_backbone_cb_contacts_55a,
+    };
+    use super::dto::{ExposedFreeCysDto, SURFACE_LIABILITY_HSE_UP_MAX};
+    use crate::state3di::{CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
+    use pvault_core::types::canonicalize_polymer_gap_runs;
+
+    let len = frames.len().min(seq.len());
+    let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, input.atoms.len());
+    let mut exposed_free_cysteines = Vec::new();
+    let (mut exposed_free_cysteines_total_count, mut buried_free_cysteines_count) = (0u16, 0u16);
+    let mut ca_blocks: Option<Vec<CaBlockAabb>> = None;
+    for entry in cys_entries {
+        let i = entry.atom_idx;
+        if per_residue_state[i].is_some()
+            || is_mask_set(input.disulfide_register_untrusted_mask, i)
+            || has_adjacent_untrusted_disulfide_partner(
+                input.atoms,
+                canon_gaps.as_ref(),
+                *entry,
+                cys_entries,
+                input.disulfide_register_untrusted_mask,
+            )
+        {
+            continue;
+        }
+        let up = frames[i].up;
+        let is_exposed = !is_mask_set(input.quaternary_interface_mask, i)
+            && !is_mask_set(input.membrane_tm_atom_mask, i)
+            && up <= SURFACE_LIABILITY_HSE_UP_MAX
+            && if let (Some(sg), Some(frame)) = (entry.sg, chi_frame) {
+                if ca_blocks.is_none() && len >= CA_BLOCK_MIN_CHAIN_LEN {
+                    ca_blocks = Some(CaBlockAabb::from_points_with(&input.atoms[..len], |a| a.ca));
+                }
+                compute_cys_sg_sasa_a2(input, seq, frame, i, sg, ca_blocks.as_deref())
+                    >= CYS_EXPOSED_SG_SASA_MIN_A2
+            } else {
+                count_backbone_cb_contacts_55a(input.atoms, seq, i)
+                    <= CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX
+            };
+        if is_exposed {
+            per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
+            exposed_free_cysteines_total_count =
+                exposed_free_cysteines_total_count.saturating_add(1);
+            if exposed_free_cysteines.len() < max_reported
+                && let Some(residue_1based) = input.atom_pos1_opt(i)
+            {
+                exposed_free_cysteines.push(ExposedFreeCysDto {
+                    residue_1based,
+                    hse_up: up,
+                    coord_8a: frames[i].c8,
+                });
+            }
+        } else {
+            per_residue_state[i] = Some(CysRedoxState::BuriedFreeThiol);
+            buried_free_cysteines_count = buried_free_cysteines_count.saturating_add(1);
+        }
+    }
+    FreeCysClassification {
+        exposed_free_cysteines,
+        exposed_free_cysteines_total_count,
+        buried_free_cysteines_count,
+    }
+}

@@ -699,9 +699,12 @@ fn append_audit_header_and_ledger_text(
         cov.structure_3d.as_str(),
     );
     let chk = report.audit_checks;
+    let quaternary_suffix = chk
+        .quaternary_and_assembly
+        .map_or_else(String::new, |q| format!(", quaternary={}", q.as_str()));
     let _ = writeln!(
         out,
-        "  Audit Checks: input={}, leader_host={}, cleavage={}, topology={}, surface_3d={}, cofactors={}, variant={}",
+        "  Audit Checks: input={}, leader_host={}, cleavage={}, topology={}, surface_3d={}, cofactors={}, variant={}{quaternary_suffix}",
         chk.input_and_translation.as_str(),
         chk.leader_and_host.as_str(),
         chk.cleavage_and_proteases.as_str(),

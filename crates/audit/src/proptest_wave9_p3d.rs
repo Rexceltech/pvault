@@ -514,7 +514,7 @@ fn wave9_r1_mixed_multimer_short_circuited_chain_downgrades_all_downstream_modal
     q.host = Some(ExpressionHost::EColi);
     let rep = fix.service.audit_construct(&q).expect("mixed multimer");
     assert_coherent(&rep, "mixed_multimer_short_circuit");
-    assert_eq!(rep.audit_scope, AuditScope::SingleConstructFull);
+    assert_eq!(rep.audit_scope, AuditScope::MultimerConstructFull);
     for modality in [
         crate::audit_ledger::AuditCheckModality::LeaderAndHost,
         crate::audit_ledger::AuditCheckModality::CleavageAndProteases,
@@ -522,8 +522,12 @@ fn wave9_r1_mixed_multimer_short_circuited_chain_downgrades_all_downstream_modal
         crate::audit_ledger::AuditCheckModality::DisulfidesAndSurface3d,
         crate::audit_ledger::AuditCheckModality::CofactorsAndMetals,
         crate::audit_ledger::AuditCheckModality::VariantBiophysics,
+        crate::audit_ledger::AuditCheckModality::QuaternaryAndAssembly,
     ] {
-        let status = rep.audit_checks.get(modality);
+        let status = rep
+            .audit_checks
+            .get(modality)
+            .expect("multimer ledger modality present");
         assert!(
             matches!(
                 status,
@@ -534,6 +538,11 @@ fn wave9_r1_mixed_multimer_short_circuited_chain_downgrades_all_downstream_modal
             "mixed multimer with short-circuited chain must downgrade {modality:?} (got {status:?})"
         );
     }
+    assert_eq!(
+        rep.audit_checks.quaternary_and_assembly,
+        Some(AuditCheckStatus::NotEvaluated),
+        "valid chain + aborted chain (<2 valid 1D chains) must mark quaternary_and_assembly as NotEvaluated"
+    );
     assert_eq!(
         rep.audit_checks.leader_and_host,
         AuditCheckStatus::Partial,

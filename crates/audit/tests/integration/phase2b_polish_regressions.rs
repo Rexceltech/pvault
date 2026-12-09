@@ -584,7 +584,7 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
     let conflict_issues: Vec<_> = rep_3
         .observations
         .iter()
-        .filter(|i| i.code == AuditObservationCode::ComplexBufferPhConflict)
+        .filter(|i| i.code == AuditObservationCode::ComplexBufferPhMismatch)
         .collect();
     assert_eq!(
         conflict_issues.len(),
@@ -606,7 +606,7 @@ fn items7_and_10_native_sp_negative_and_isoelectric_buffer_hazards() {
         !rep_homo
             .observations
             .iter()
-            .any(|i| i.code == AuditObservationCode::ComplexBufferPhConflict),
+            .any(|i| i.code == AuditObservationCode::ComplexBufferPhMismatch),
         "Homomer must NOT emit COMPLEX_BUFFER_PH_CONFLICT"
     );
 }

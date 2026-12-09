@@ -1024,8 +1024,11 @@ pub(crate) fn partition_chain_motifs(
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
     let sorted_tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
-    let nglyc_sequon_spans =
-        scan_mature_nglyc_sequon_spans(residues, ctx.sp_cleavage_pos, ctx.mature_span);
+    let nglyc_sequon_spans = if ctx.intent == ConstructCompartmentIntent::Cytosolic {
+        Vec::new()
+    } else {
+        scan_mature_nglyc_sequon_spans(residues, ctx.sp_cleavage_pos, ctx.mature_span)
+    };
     let mut ploop_spans: Vec<ConstructSpan1> = Vec::new();
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =

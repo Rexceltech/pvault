@@ -804,3 +804,276 @@ fn wave9b_a6_disulfide_flanking_deletion_and_pure_chromophore_sub() {
         Some(MutationalEffectClass::CovalentPtmGap)
     );
 }
+
+#[test]
+fn wave9c_multimer_ledger_bijection() {
+    use crate::audit_ledger::{AuditCheckModality, TemplateCaveatKind};
+
+    // 1. Multimer ledger: optional 8th key `quaternary_and_assembly` omitted on monomer, present
+    //    on multimer, and included in `partial_checks` / `not_evaluated_checks` / `unchecked_modalities`.
+    let seq_a = parse_res(&"ALEK".repeat(25));
+    let mut monomer_rep = ConstructAuditReportDto::default();
+    monomer_rep.chains.push(make_minimal_chain_dto(&seq_a));
+    finalize_epistemic_ledger(
+        &mut monomer_rep,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::SingleConstructFull,
+            valid_1d_chain_count: 1,
+            any_experimental_cofactor_authority: false,
+        },
+    );
+    assert_coherent(&monomer_rep, "wave9c_monomer_ledger");
+    assert_eq!(monomer_rep.audit_checks.quaternary_and_assembly, None);
+    let monomer_json = serde_json::to_value(monomer_rep.audit_checks).expect("monomer json");
+    assert!(monomer_json.get("quaternary_and_assembly").is_none());
+
+    let mut ch1 = make_minimal_chain_dto(&seq_a);
+    ch1.chain_id = 1;
+    let mut ch2 = make_minimal_chain_dto(&seq_a);
+    ch2.chain_id = 2;
+    let mut multimer_rep = ConstructAuditReportDto::default();
+    multimer_rep.chains.push(ch1);
+    multimer_rep.chains.push(ch2);
+    multimer_rep
+        .observations
+        .push(crate::AuditObservationDto::for_complex(
+            AuditObservationCode::ComplexBufferPhMismatch,
+            "No joint safe co-lysis pH window".to_owned(),
+        ));
+    finalize_epistemic_ledger(
+        &mut multimer_rep,
+        vec![TemplateCaveatKind::ApoPredictedTemplate],
+        EpistemicLedgerContext {
+            scope: AuditScope::MultimerConstructFull,
+            valid_1d_chain_count: 2,
+            any_experimental_cofactor_authority: false,
+        },
+    );
+    assert_coherent(&multimer_rep, "wave9c_multimer_buffer_mismatch");
+    assert_eq!(multimer_rep.audit_scope, AuditScope::MultimerConstructFull);
+    assert_eq!(
+        multimer_rep.audit_checks.quaternary_and_assembly,
+        Some(AuditCheckStatus::Observation)
+    );
+    assert_eq!(
+        multimer_rep.audit_checks.variant_biophysics,
+        AuditCheckStatus::NoModeledFlags
+    );
+    let multimer_json = serde_json::to_value(multimer_rep.audit_checks).expect("multimer json");
+    assert_eq!(
+        multimer_json["quaternary_and_assembly"].as_str(),
+        Some("observation")
+    );
+
+    // Homomer skip on multimer rolls into `quaternary_and_assembly = Partial` and `unchecked_modalities`.
+    let mut homomer_rep = ConstructAuditReportDto::default();
+    homomer_rep.chains.push(make_minimal_chain_dto(&seq_a));
+    let mut ch2_h = make_minimal_chain_dto(&seq_a);
+    ch2_h.chain_id = 2;
+    homomer_rep.chains.push(ch2_h);
+    homomer_rep
+        .skipped
+        .push(crate::SkippedCheckDto::for_complex(
+            AuditSkippedCode::HomomerCoevolutionSkipped,
+            "Homodimer coevolution skipped.",
+        ));
+    finalize_epistemic_ledger(
+        &mut homomer_rep,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::MultimerConstructFull,
+            valid_1d_chain_count: 2,
+            any_experimental_cofactor_authority: false,
+        },
+    );
+    assert_coherent(&homomer_rep, "wave9c_homomer_partial_quaternary");
+    assert_eq!(
+        homomer_rep.audit_checks.quaternary_and_assembly,
+        Some(AuditCheckStatus::Partial)
+    );
+    assert_eq!(homomer_rep.partial_checks, 1);
+    assert!(
+        homomer_rep
+            .audit_checks
+            .unchecked_modalities()
+            .contains(&AuditCheckModality::QuaternaryAndAssembly)
+    );
+}
+
+#[test]
+fn wave9c_template_caveats_ssot_parity() {
+    use crate::audit_ledger::TemplateCaveatKind;
+
+    let seq_a = parse_res(&"ALEK".repeat(25));
+    // `template_caveats` SSOT parity: `Partial3dCoverage` included before `ensure_template_caveat_skips`
+    // and rendered verbatim via `c.as_str()`, while `LowResolutionSidechainsUnresolved` emits
+    // `Surface3dSkipped` superseding `TEMPLATE_CAVEAT_SKIPPED`.
+    let mut partial_rep = ConstructAuditReportDto::default();
+    let mut ch_part = make_minimal_chain_dto(&seq_a);
+    ch_part.evidence_coverage.structure_3d = Structure3dCoverageTier::Partial;
+    ch_part.surface_audit = Some(ChainSurfaceAuditDto {
+        template_coverage_pct: Some(60),
+        ..default_surface_audit()
+    });
+    partial_rep.chains.push(ch_part);
+    finalize_epistemic_ledger(
+        &mut partial_rep,
+        vec![TemplateCaveatKind::ApoPredictedTemplate],
+        EpistemicLedgerContext {
+            scope: AuditScope::SingleConstructFull,
+            valid_1d_chain_count: 1,
+            any_experimental_cofactor_authority: false,
+        },
+    );
+    assert_coherent(&partial_rep, "wave9c_partial_caveats_ssot");
+    assert_eq!(
+        partial_rep.template_caveats,
+        vec![
+            TemplateCaveatKind::ApoPredictedTemplate,
+            TemplateCaveatKind::Partial3dCoverage,
+        ]
+    );
+    let caveat_skip = partial_rep
+        .skipped
+        .iter()
+        .find(|s| s.code == AuditSkippedCode::TemplateCaveatSkipped)
+        .expect("TemplateCaveatSkipped must exist");
+    assert_eq!(
+        caveat_skip.reason,
+        "3D surface/disulfide evaluation is partial due to construct template caveat(s): apo_predicted_template, partial_3d_coverage."
+    );
+
+    let mut lowres_rep = ConstructAuditReportDto::default();
+    let mut ch_lr = make_minimal_chain_dto(&seq_a);
+    ch_lr.evidence_coverage.structure_3d = Structure3dCoverageTier::Partial;
+    ch_lr.surface_audit = Some(ChainSurfaceAuditDto {
+        template_coverage_pct: Some(70),
+        ..default_surface_audit()
+    });
+    lowres_rep.chains.push(ch_lr);
+    finalize_epistemic_ledger(
+        &mut lowres_rep,
+        vec![
+            TemplateCaveatKind::ApoPredictedTemplate,
+            TemplateCaveatKind::LowResolutionSidechainsUnresolved,
+        ],
+        EpistemicLedgerContext {
+            scope: AuditScope::SingleConstructFull,
+            valid_1d_chain_count: 1,
+            any_experimental_cofactor_authority: false,
+        },
+    );
+    assert_coherent(&lowres_rep, "wave9c_lowres_supersedes_template_caveat_skip");
+    assert!(lowres_rep.has_skipped_code(AuditSkippedCode::Surface3dSkipped));
+    assert!(!lowres_rep.has_skipped_code(AuditSkippedCode::TemplateCaveatSkipped));
+}
+
+#[test]
+fn wave9c_cytosolic_nglyc_gating_and_assembly_f32_wire_rounding() {
+    use crate::dto::{PdbSubunitMappingDto, SharedPdbAssemblyDto};
+
+    // 3. `nglyc_sequon_spans` gated off under `Cytosolic`, preserved under `Secreted` & `Membrane`.
+    let nglyc_seq = parse_res("MAAAAANATAAAAANSTAAAA");
+    let slice = PolypeptideSlice::full_length(&nglyc_seq);
+    for (intent, expected_len) in [
+        (ConstructCompartmentIntent::Cytosolic, 0usize),
+        (ConstructCompartmentIntent::Secreted, 2usize),
+        (ConstructCompartmentIntent::Membrane, 2usize),
+    ] {
+        let ctx = ContextualMotifContext {
+            construct_slice: slice,
+            intent,
+            effective_host: EffectiveExpressionHost::Unspecified,
+            has_signal_peptide: false,
+            sp_cleavage_pos: None,
+            tm_helices: 0,
+            raw_membrane_n_term_topology: MembraneNTermTopology::default(),
+            target_core_bounds: None,
+            mature_span: None,
+            topology_spans: &[],
+            atoms0: None,
+            gap_runs: &[],
+            projection: None,
+            refuted_3d_metal_spans: &[],
+            metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            redox_occupied_cys_1based: &[],
+            exp_pdb_authority: ExpPdbCoverageAuthority::None,
+            verified_3d_cofactors: &[],
+            pdom_sea_spans: &[],
+            pdom_znf_spans: &[],
+            pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
+            has_kinase_domain_pdom: false,
+            ig_class: IgBiologyClass::default(),
+            domains: &[],
+        };
+        let part = partition_chain_motifs(&[], &ctx);
+        assert_eq!(
+            part.nglyc_sequon_spans.len(),
+            expected_len,
+            "intent={intent:?} expected {expected_len} nglyc_sequon_spans, got {:?}",
+            part.nglyc_sequon_spans
+        );
+    }
+
+    // 4. Clean 2dp / 3dp `f32` wire rounding on `SharedPdbAssemblyDto` & `PdbSubunitMappingDto`.
+    let asm_a = SharedPdbAssemblyDto {
+        pdb_id: "8BIK".to_owned(),
+        subunit_mappings: vec![PdbSubunitMappingDto {
+            query_chain_id: 1,
+            pdb_chain: "A".to_owned(),
+            template_accession: "8BIK_A".to_owned(),
+            pct_id_1d: 99,
+            cov_query: 95,
+            cov_target: 95,
+            tm_score: 0.466_000_02_f32,
+        }],
+        max_pct_id_1d: 99,
+        max_cov_query: 95,
+        max_tm_score: 0.466_000_02_f32,
+        resolution_angstroms: Some(3.919_999_8_f32),
+    };
+    let asm_a_json = serde_json::to_string(&asm_a).expect("serialize asm_a");
+    assert!(
+        asm_a_json.contains("\"resolution_angstroms\":3.92"),
+        "{asm_a_json}"
+    );
+    assert!(
+        asm_a_json.contains("\"max_tm_score\":0.466"),
+        "{asm_a_json}"
+    );
+    assert!(asm_a_json.contains("\"tm_score\":0.466"), "{asm_a_json}");
+    assert!(
+        !asm_a_json.contains("99998") && !asm_a_json.contains("00002"),
+        "{asm_a_json}"
+    );
+
+    let asm_b = SharedPdbAssemblyDto {
+        pdb_id: "7MYJ".to_owned(),
+        subunit_mappings: Vec::new(),
+        max_pct_id_1d: 90,
+        max_cov_query: 90,
+        max_tm_score: -0.0_f32,
+        resolution_angstroms: Some(2.649_999_9_f32),
+    };
+    let asm_b_json = serde_json::to_string(&asm_b).expect("serialize asm_b");
+    assert!(
+        asm_b_json.contains("\"resolution_angstroms\":2.65"),
+        "{asm_b_json}"
+    );
+    assert!(asm_b_json.contains("\"max_tm_score\":0.0"), "{asm_b_json}");
+
+    let asm_nan = SharedPdbAssemblyDto {
+        pdb_id: "9NAN".to_owned(),
+        subunit_mappings: Vec::new(),
+        max_pct_id_1d: 50,
+        max_cov_query: 50,
+        max_tm_score: f32::NAN,
+        resolution_angstroms: Some(f32::INFINITY),
+    };
+    let asm_nan_val = serde_json::to_value(&asm_nan).expect("serialize non-finite asm");
+    assert!(asm_nan_val["resolution_angstroms"].is_null());
+    assert_eq!(asm_nan_val["max_tm_score"].as_f64(), Some(0.0));
+}

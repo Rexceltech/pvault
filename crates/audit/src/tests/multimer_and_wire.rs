@@ -3031,11 +3031,18 @@ fn wrap_report(
         ..ConstructAuditReportDto::default()
     };
     let valid_1d_chain_count = report.chains.len();
+    let scope = if valid_1d_chain_count >= 2 {
+        crate::audit_ledger::AuditScope::MultimerConstructFull
+    } else if valid_1d_chain_count == 0 {
+        crate::audit_ledger::AuditScope::AbortedAmbiguousInput
+    } else {
+        crate::audit_ledger::AuditScope::SingleConstructFull
+    };
     crate::audit_ledger::finalize_epistemic_ledger(
         &mut report,
         Vec::new(),
         crate::audit_ledger::EpistemicLedgerContext {
-            scope: crate::audit_ledger::AuditScope::SingleConstructFull,
+            scope,
             valid_1d_chain_count,
             any_experimental_cofactor_authority: false,
         },
@@ -4014,6 +4021,15 @@ fn p2_3b_multimer_compartment_conflict_preserves_chain_coverage() {
         compartment_conflict: true,
         ..ConstructAuditReportDto::default()
     };
+    crate::audit_ledger::finalize_epistemic_ledger(
+        &mut rep,
+        Vec::new(),
+        crate::audit_ledger::EpistemicLedgerContext {
+            scope: crate::audit_ledger::AuditScope::MultimerConstructFull,
+            valid_1d_chain_count: 16,
+            any_experimental_cofactor_authority: false,
+        },
+    );
     sync_counts(&mut rep);
 
     assert_eq!(rep.detected_conflicts, 1);
@@ -4720,6 +4736,11 @@ fn audit_ki13_honest_4state_preflight_status_unverified_verified_homomer_and_sum
     ch_homomer.evidence_coverage = ch_3d_only.evidence_coverage;
 
     let mut rep_verified = ConstructAuditReportDto {
+        audit_scope: crate::audit_ledger::AuditScope::MultimerConstructFull,
+        audit_checks: crate::audit_ledger::AuditChecksLedgerDto {
+            quaternary_and_assembly: Some(crate::audit_ledger::AuditCheckStatus::NoModeledFlags),
+            ..crate::audit_ledger::AuditChecksLedgerDto::default()
+        },
         chains: vec![ch_3d_only, ch_homomer],
         ..ConstructAuditReportDto::default()
     };
@@ -4768,6 +4789,11 @@ fn audit_ki13_mixed_multimer_coverage_rollup_and_empty_rollup() {
     ch_u.surface_audit = None;
     ch_u.evidence_coverage = EvidenceCoverageDto::none();
     let mut rep_mixed = ConstructAuditReportDto {
+        audit_scope: crate::audit_ledger::AuditScope::MultimerConstructFull,
+        audit_checks: crate::audit_ledger::AuditChecksLedgerDto {
+            quaternary_and_assembly: Some(crate::audit_ledger::AuditCheckStatus::NoModeledFlags),
+            ..crate::audit_ledger::AuditChecksLedgerDto::default()
+        },
         chains: vec![ch_v, ch_u],
         ..ConstructAuditReportDto::default()
     };
@@ -4785,6 +4811,15 @@ fn audit_ki13_mixed_multimer_coverage_rollup_and_empty_rollup() {
 
     // 4. 0-chain report rolls up to EvidenceCoverageDto::none().
     let mut rep_empty = ConstructAuditReportDto::default();
+    crate::audit_ledger::finalize_epistemic_ledger(
+        &mut rep_empty,
+        Vec::new(),
+        crate::audit_ledger::EpistemicLedgerContext {
+            scope: crate::audit_ledger::AuditScope::AbortedAmbiguousInput,
+            valid_1d_chain_count: 0,
+            any_experimental_cofactor_authority: false,
+        },
+    );
     recompute_normalized_report_counts_and_sort(&mut rep_empty);
     assert_eq!(rep_empty.evidence_coverage, EvidenceCoverageDto::none());
     assert_coherent(&rep_empty, "ki13 0-chain none");
@@ -5261,7 +5296,7 @@ fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
     );
     assert_no_code(
         &diags_sec,
-        AuditObservationCode::ComplexBufferPhConflict,
+        AuditObservationCode::ComplexBufferPhMismatch,
         "ins_sec",
     );
 

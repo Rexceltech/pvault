@@ -2,11 +2,11 @@
 //! `INV-A2-1`, `INV-A2-2`) and `{Cys, His}` Donor-Shell Trilateration / Disjoint Metal Coordination
 //! Clique Detection (`INV-WAVE3-METAL-COORD-3D-1`, `INV-WAVE4-CORE-ANCHOR-UNION-1`, `INV-A2-3`, `INV-A2-4`).
 
+#[cfg(test)]
+use super::cys_matching_and_sasa::CYS_EXPOSED_SG_SASA_MIN_A2;
 pub(super) use super::cys_matching_and_sasa::evaluate_disulfide_pair_candidate;
 use super::cys_matching_and_sasa::{
-    CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX, CYS_EXPOSED_SG_SASA_MIN_A2, DisulfideCandidateEdge,
-    compute_cys_sg_sasa_a2, count_backbone_cb_contacts_55a, disulfide_candidate_cost_milli_a,
-    solve_optimal_disulfide_matching,
+    DisulfideCandidateEdge, disulfide_candidate_cost_milli_a, solve_optimal_disulfide_matching,
 };
 use super::cys_metal_solver::{
     LigandDonorAtoms, MetalCliqueCommitState, MetalLigandNode, build_ligand_adjacency_csr,
@@ -14,7 +14,7 @@ use super::cys_metal_solver::{
 };
 use super::dto::{
     ApoMetalTrilaterationMode, CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto,
-    HseCoordinateMode, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX,
+    HseCoordinateMode, HseSapInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,7 +58,7 @@ use crate::sidechain::{
     HisDonorAtoms, frame_has_authentic_sidechain_chis, try_reconstruct_cys_sg_from_frame,
     try_reconstruct_his_nd1_ne2_from_frame,
 };
-use crate::state3di::{CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, resolve_residue_cb};
+use crate::state3di::resolve_residue_cb;
 use pvault_core::types::{
     ModelAtom, ModelAtomPos1, ModelAtomSpan1, PolymerGapRun, Residue,
     canonicalize_polymer_gap_runs, has_gap_run_at_slice, polymer_sep_slice,
@@ -255,6 +255,12 @@ struct MetalCliqueDetectCtx<'a> {
     seq: &'a [Residue],
     chi_frame: Option<&'a AnchoredTorsionFrame>,
     step1_reserved_atoms: &'a [usize],
+    predicted_modeled_mask: Option<&'a [bool]>,
+}
+
+#[inline]
+fn is_predicted_modeled_atom(predicted_modeled_mask: Option<&[bool]>, idx: usize) -> bool {
+    predicted_modeled_mask.is_none_or(|mask| mask.get(idx).copied().unwrap_or(true))
 }
 
 fn build_ligand_donor_atoms(
@@ -304,10 +310,7 @@ fn collect_metal_ligand_nodes(
             }
             if !ctx.input.includes_atom(i)
                 || is_mask_set(ctx.input.excised_atom_mask, i)
-                || ctx
-                    .input
-                    .quality_track
-                    .is_predicted_below_plddt_at(i, ctx.input.min_predicted_plddt)
+                || !is_predicted_modeled_atom(ctx.predicted_modeled_mask, i)
             {
                 return false;
             }
@@ -347,15 +350,14 @@ fn collect_indexed_cysteines(
     seq: &[Residue],
     len: usize,
     chi_frame: Option<&AnchoredTorsionFrame>,
+    predicted_modeled_mask: Option<&[bool]>,
 ) -> Vec<IndexedCys> {
     (0..len)
         .filter(|&i| {
             seq[i] == Residue::C
                 && input.includes_atom(i)
                 && !is_mask_set(input.excised_atom_mask, i)
-                && !input
-                    .quality_track
-                    .is_predicted_below_plddt_at(i, input.min_predicted_plddt)
+                && is_predicted_modeled_atom(predicted_modeled_mask, i)
         })
         .map(|i| IndexedCys {
             atom_idx: i,
@@ -425,6 +427,16 @@ fn run_apo_metal_cliques_and_remaining_disulfides<F>(
     }
 }
 
+struct DisulfideMetalPipelineCtx<'a> {
+    input: &'a HseSapInput<'a>,
+    frames: Option<&'a [ResidueHseFrame]>,
+    seq: &'a [Residue],
+    chi_frame: Option<&'a AnchoredTorsionFrame>,
+    cys_entries: &'a [IndexedCys],
+    predicted_modeled_mask: Option<&'a [bool]>,
+    max_reported_disulfides: usize,
+}
+
 /// Unified Step 1a (verified inter-chain disulfides) -> Step 1b (holo/motif metal ligands) ->
 /// Step 2a (`SG`-verified disulfides) -> Step 3a (4-ligand metal cliques) -> Step 2b ($C_\beta$-fallback
 /// disulfides) -> Step 3b (3-ligand metal cliques) -> Step 3c (3D multi-knuckle metal-thiolate
@@ -432,14 +444,12 @@ fn run_apo_metal_cliques_and_remaining_disulfides<F>(
 /// [`audit_3d_cysteines`] and [`detect_3d_metal_and_disulfide_anchor_spans_with_input`]
 /// (`INV-A2-1`..`INV-A2-4`, `INV-D3-INTERCHAIN-DISULFIDE-1`, `INV-S1B-3`, `INV-S3B-COFACTOR-STEREOCHEM-2`).
 fn run_disulfide_and_metal_pipeline(
-    input: &HseSapInput<'_>,
-    frames: Option<&[ResidueHseFrame]>,
-    seq: &[Residue],
-    chi_frame: Option<&AnchoredTorsionFrame>,
-    cys_entries: &[IndexedCys],
+    pipe: &DisulfideMetalPipelineCtx<'_>,
     per_residue_state: &mut [Option<CysRedoxState>],
-    max_reported_disulfides: usize,
 ) -> PipelineOutcome {
+    let input = pipe.input;
+    let seq = pipe.seq;
+    let cys_entries = pipe.cys_entries;
     let mut interchain_disulfide_cysteines_count = 0u16;
     if let Some(ic_mask) = input.interchain_disulfide_mask {
         for entry in cys_entries {
@@ -485,7 +495,7 @@ fn run_disulfide_and_metal_pipeline(
                     per_residue_state: states,
                     disulfide_pairs: &mut disulfide_pairs,
                     disulfide_pairs_total_count: &mut disulfide_pairs_total_count,
-                    max_reported: max_reported_disulfides,
+                    max_reported: pipe.max_reported_disulfides,
                     coord_mode: input.coord_mode,
                     register_untrusted_mask: input.disulfide_register_untrusted_mask,
                 },
@@ -504,10 +514,11 @@ fn run_disulfide_and_metal_pipeline(
     // -> Step 3c/3d (dense metallothionein thiolate cages on unmasked cysteines).
     let ctx = MetalCliqueDetectCtx {
         input,
-        frames,
+        frames: pipe.frames,
         seq,
-        chi_frame,
+        chi_frame: pipe.chi_frame,
         step1_reserved_atoms: &metal_coordinated_atoms,
+        predicted_modeled_mask: pipe.predicted_modeled_mask,
     };
     run_apo_metal_cliques_and_remaining_disulfides(
         &ctx,
@@ -562,14 +573,18 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
     };
     let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, len);
     let gap_runs = canon_gaps.as_ref();
+    let predicted_modeled_mask = input.quality_track.build_predicted_modeled_mask(
+        input.atoms,
+        input.excised_atom_mask,
+        gap_runs,
+        input.min_predicted_plddt,
+    );
     let sg_cys: Vec<IndexedCys> = (0..len)
         .filter(|&i| {
             seq[i] == Residue::C
                 && input.includes_atom(i)
                 && !is_mask_set(input.excised_atom_mask, i)
-                && !input
-                    .quality_track
-                    .is_predicted_below_plddt_at(i, input.min_predicted_plddt)
+                && is_predicted_modeled_atom(predicted_modeled_mask.as_deref(), i)
                 && !is_mask_set(input.disulfide_register_untrusted_mask, i)
                 && !is_mask_set(holo_exclude_mask, i)
         })
@@ -638,19 +653,34 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_input(
         ..*input
     };
     let chi_frame = valid_chi_frame_for_input(&canon_input);
-    let cys_entries = collect_indexed_cysteines(&canon_input, seq, len, chi_frame);
+    let predicted_modeled_mask = canon_input.quality_track.build_predicted_modeled_mask(
+        canon_input.atoms,
+        canon_input.excised_atom_mask,
+        canon_input.polymer_gap_runs,
+        canon_input.min_predicted_plddt,
+    );
+    let cys_entries = collect_indexed_cysteines(
+        &canon_input,
+        seq,
+        len,
+        chi_frame,
+        predicted_modeled_mask.as_deref(),
+    );
     if cys_entries.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let mut per_residue_state = vec![None; len];
     let out = run_disulfide_and_metal_pipeline(
-        &canon_input,
-        None,
-        seq,
-        chi_frame,
-        &cys_entries,
+        &DisulfideMetalPipelineCtx {
+            input: &canon_input,
+            frames: None,
+            seq,
+            chi_frame,
+            cys_entries: &cys_entries,
+            predicted_modeled_mask: predicted_modeled_mask.as_deref(),
+            max_reported_disulfides: usize::MAX,
+        },
         &mut per_residue_state,
-        usize::MAX,
     );
     let disulfide_spans = out
         .disulfide_pairs
@@ -731,17 +761,32 @@ pub(super) fn audit_3d_cysteines(
     };
     let len = n.min(seq.len());
     let chi_frame = valid_chi_frame_for_input(input);
-    let cys_entries = collect_indexed_cysteines(input, seq, len, chi_frame);
+    let predicted_modeled_mask = input.quality_track.build_predicted_modeled_mask(
+        input.atoms,
+        input.excised_atom_mask,
+        input.polymer_gap_runs,
+        input.min_predicted_plddt,
+    );
+    let cys_entries = collect_indexed_cysteines(
+        input,
+        seq,
+        len,
+        chi_frame,
+        predicted_modeled_mask.as_deref(),
+    );
 
     let max_reported = input.cys_list_limit.max_entries();
     let out = run_disulfide_and_metal_pipeline(
-        input,
-        Some(frames),
-        seq,
-        chi_frame,
-        &cys_entries,
+        &DisulfideMetalPipelineCtx {
+            input,
+            frames: Some(frames),
+            seq,
+            chi_frame,
+            cys_entries: &cys_entries,
+            predicted_modeled_mask: predicted_modeled_mask.as_deref(),
+            max_reported_disulfides: max_reported,
+        },
         &mut per_residue_state,
-        max_reported,
     );
     let metal_coordinated_residues = out
         .metal_coordinated_atoms
@@ -757,68 +802,26 @@ pub(super) fn audit_3d_cysteines(
         };
     }
 
-    let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, input.atoms.len());
-
     // Step 4: Classify remaining unassigned cysteines into ExposedFreeThiol vs. BuriedFreeThiol,
     // abstaining on register-untrusted Cys and their candidate disulfide partners (`INV-CORE-TEMPLATE-MUT-COMP-3`).
-    let mut exposed_free_cysteines = Vec::new();
-    let (mut exposed_free_cysteines_total_count, mut buried_free_cysteines_count) = (0u16, 0u16);
-    let mut ca_blocks: Option<Vec<CaBlockAabb>> = None;
-    for entry in &cys_entries {
-        let i = entry.atom_idx;
-        if per_residue_state[i].is_some()
-            || is_mask_set(input.disulfide_register_untrusted_mask, i)
-            || super::cys_metal_solver::has_adjacent_untrusted_disulfide_partner(
-                input.atoms,
-                canon_gaps.as_ref(),
-                *entry,
-                &cys_entries,
-                input.disulfide_register_untrusted_mask,
-            )
-        {
-            continue;
-        }
-        let up = frames[i].up;
-        let is_exposed = !is_mask_set(input.quaternary_interface_mask, i)
-            && !is_mask_set(input.membrane_tm_atom_mask, i)
-            && up <= SURFACE_LIABILITY_HSE_UP_MAX
-            && if let (Some(sg), Some(frame)) = (entry.sg, chi_frame) {
-                if ca_blocks.is_none() && len >= CA_BLOCK_MIN_CHAIN_LEN {
-                    ca_blocks = Some(CaBlockAabb::from_points_with(&input.atoms[..len], |a| a.ca));
-                }
-                compute_cys_sg_sasa_a2(input, seq, frame, i, sg, ca_blocks.as_deref())
-                    >= CYS_EXPOSED_SG_SASA_MIN_A2
-            } else {
-                count_backbone_cb_contacts_55a(input.atoms, seq, i)
-                    <= CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX
-            };
-        if is_exposed {
-            per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
-            exposed_free_cysteines_total_count =
-                exposed_free_cysteines_total_count.saturating_add(1);
-            if exposed_free_cysteines.len() < max_reported
-                && let Some(residue_1based) = input.atom_pos1_opt(i)
-            {
-                exposed_free_cysteines.push(ExposedFreeCysDto {
-                    residue_1based,
-                    hse_up: up,
-                    coord_8a: frames[i].c8,
-                });
-            }
-        } else {
-            per_residue_state[i] = Some(CysRedoxState::BuriedFreeThiol);
-            buried_free_cysteines_count = buried_free_cysteines_count.saturating_add(1);
-        }
-    }
+    let free_cys = super::cys_metal_solver::classify_remaining_free_cysteines(
+        input,
+        frames,
+        seq,
+        chi_frame,
+        &cys_entries,
+        &mut per_residue_state,
+        max_reported,
+    );
 
     CysAuditOutcome {
         per_residue_state,
         disulfide_pairs: out.disulfide_pairs,
         disulfide_pairs_total_count: out.disulfide_pairs_total_count,
         interchain_disulfide_cysteines_count: out.interchain_disulfide_cysteines_count,
-        exposed_free_cysteines,
-        exposed_free_cysteines_total_count,
-        buried_free_cysteines_count,
+        exposed_free_cysteines: free_cys.exposed_free_cysteines,
+        exposed_free_cysteines_total_count: free_cys.exposed_free_cysteines_total_count,
+        buried_free_cysteines_count: free_cys.buried_free_cysteines_count,
         metal_coordinated_cysteines_count: out.metal_cys_count,
         metal_coordinated_residues,
     }

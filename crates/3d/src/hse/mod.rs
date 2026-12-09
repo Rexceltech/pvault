@@ -108,6 +108,10 @@ pub use self::holo_metal_sg::prune_holo_metal_component_by_sg_geometry;
 pub use self::interchain_disulfide::{
     InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair,
 };
+pub use self::quality::{
+    MAX_PREDICTED_PLDDT_DIP_CLOSE_AA, MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
+    smooth_predicted_plddt_modeled_mask,
+};
 pub use self::rescue::{
     PROSS_MPNN_MODE_A_MIN_DDG_NATS, PROSS_MPNN_MODE_B_MIN_DDG_NATS,
     PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF,

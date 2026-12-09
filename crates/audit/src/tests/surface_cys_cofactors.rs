@@ -1076,7 +1076,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_inventory() {
     ));
 
     let kin10_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&kin10));
-    for intent in [Intent::Cytosolic, Intent::Secreted] {
+    for (intent, expected_nglyc) in [(Intent::Cytosolic, 0usize), (Intent::Secreted, 2usize)] {
         let m = scan_and_partition_chain_motifs(
             &kin10,
             intent,
@@ -1090,11 +1090,11 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_inventory() {
                 .iter()
                 .any(|s| s.display.contains("sea_autoproteolysis"))
         );
-        assert_eq!(m.nglyc_sequon_spans.len(), 2);
+        assert_eq!(m.nglyc_sequon_spans.len(), expected_nglyc);
     }
 
     let flz1_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&flz1));
-    let flz1_m = scan_and_partition_chain_motifs(
+    let flz1_cyto = scan_and_partition_chain_motifs(
         &flz1,
         Intent::Cytosolic,
         false,
@@ -1102,7 +1102,16 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_inventory() {
         &flz1_crop.topology_spans,
         None,
     );
-    assert_eq!(flz1_m.nglyc_sequon_spans.len(), 3);
+    assert!(flz1_cyto.nglyc_sequon_spans.is_empty());
+    let flz1_sec = scan_and_partition_chain_motifs(
+        &flz1,
+        Intent::Secreted,
+        false,
+        0,
+        &flz1_crop.topology_spans,
+        None,
+    );
+    assert_eq!(flz1_sec.nglyc_sequon_spans.len(), 3);
 }
 
 #[test]

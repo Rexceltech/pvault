@@ -1052,14 +1052,14 @@ fn emit_colysis_band_conflict_for_components(
             )
         };
         raw_sink.emit_observation(
-            AuditObservationDto::for_complex(AuditObservationCode::ComplexBufferPhConflict, detail)
+            AuditObservationDto::for_complex(AuditObservationCode::ComplexBufferPhMismatch, detail)
                 .with_chain_ids(expanded_crashed_ids),
         );
     }
 }
 
 /// Emits deferred multimer `ISOELECTRIC_CRASH_PH74` (after oxidizing-intent covalent
-/// disulfide-linked connected-component partitioning), complex-level `COMPLEX_BUFFER_PH_CONFLICT`,
+/// disulfide-linked connected-component partitioning), complex-level `COMPLEX_BUFFER_PH_MISMATCH`,
 /// and two-phase permutation-invariant Stage-4 odd-Cys deferral resolution (`INV-7`, `INV-SEAM-5`,
 /// `INV-W1-REDOX-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-W8-9`, bit-identical to
 /// `web/src/views/multimer/ph_window.ts`).
