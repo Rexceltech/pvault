@@ -3805,6 +3805,7 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
     evo_state_dicts: list[dict[str, np.ndarray]],
     evo_samples: list[Any],
     parity_tol: float,
+    drop_hopfield: bool = False,
 ) -> dict[str, Any]:
     import torch
 
@@ -4465,6 +4466,7 @@ def export_pvvep02_binary(
                     evo_state_dicts=evo_sds,
                     evo_samples=evo_verify,
                     parity_tol=parity_tol,
+                    drop_hopfield=drop_hopfield,
                 )
         os.replace(tmp_p, out_p)
         _fsync_parent_dir(out_p)
@@ -4481,6 +4483,7 @@ def export_pvvep02_binary(
     meta["weights_source"] = "raw" if use_raw_weights else "ema_if_present"
     meta["struct3d_checkpoints"] = [str(p) for p in s3d_paths]
     meta["evo_checkpoints"] = [str(p) for p in evo_paths]
+    meta["evo_drop_hopfield"] = bool(drop_hopfield)
     meta["model_license"] = model_license
     meta["license_document"] = "LICENSE-MODEL.md"
     meta["commercial_license_contact"] = "support@rexceltech.com"
@@ -4619,7 +4622,12 @@ def _tensor_specs_for_pvvep04_evo(
     return tuple(specs)
 
 
-def _prepare_evo_v4_export_state_dict(raw_sd: dict[str, np.ndarray], *, use_gauss_dca_skip: bool) -> dict[str, np.ndarray]:
+def _prepare_evo_v4_export_state_dict(
+    raw_sd: dict[str, np.ndarray],
+    *,
+    use_gauss_dca_skip: bool,
+    drop_hopfield: bool = False,
+) -> dict[str, np.ndarray]:
     """Converts training `EvoTowerV4` state dict to inference-only `PVVEP04` export dict (`fp64`-eigh CTMC, 0 aux)."""
     sd: dict[str, np.ndarray] = {}
     for k, v in raw_sd.items():
@@ -4632,10 +4640,15 @@ def _prepare_evo_v4_export_state_dict(raw_sd: dict[str, np.ndarray], *, use_gaus
         u_raw = sd.pop("j_u").astype(np.float32)
         sd["j_u_dc"] = (u_raw - u_raw.mean(axis=0, keepdims=True)).astype(np.float32)
 
-    # Softplus hopfield_gamma_raw -> hopfield_gamma
+    # Softplus hopfield_gamma_raw -> hopfield_gamma (or exact 0.0 when Hopfield is training-only clade de-confounder)
     if "hopfield_gamma_raw" in sd:
         g_raw = sd.pop("hopfield_gamma_raw").astype(np.float64)
-        sd["hopfield_gamma"] = np.where(g_raw > 20.0, g_raw, np.log1p(np.exp(g_raw))).astype(np.float32)
+        if drop_hopfield:
+            sd["hopfield_gamma"] = np.zeros_like(g_raw, dtype=np.float32)
+        else:
+            sd["hopfield_gamma"] = np.where(g_raw > 20.0, g_raw, np.log1p(np.exp(g_raw))).astype(np.float32)
+    elif drop_hopfield and "hopfield_gamma" in sd:
+        sd["hopfield_gamma"] = np.zeros_like(sd["hopfield_gamma"], dtype=np.float32)
 
     # Exact fp64-eigh CTMC spectral decomposition + Yang (1994) discrete Gamma4 rates
     pi_logits = sd.pop("ctmc_pi_logits").astype(np.float64)
@@ -6213,6 +6226,7 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
     evo_state_dicts: list[dict[str, np.ndarray]],
     evo_samples: list[Any],
     parity_tol: float,
+    drop_hopfield: bool = False,
 ) -> dict[str, Any]:
     import torch
     from .model_v2 import (
@@ -6287,7 +6301,10 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
             ins_pt = np.mean([o.ins_aa_logits[0, : s.seq_len].numpy() for o in outs], axis=0)
             from .model_v2 import compute_evo_v4_conditional_and_rms_padded
 
-            de_pt_list = [compute_evo_v4_conditional_and_rms_padded(o, b)[1][0, : s.seq_len].numpy() for o in outs]
+            de_pt_list = [
+                compute_evo_v4_conditional_and_rms_padded(o, b, drop_hopfield=drop_hopfield)[1][0, : s.seq_len].numpy()
+                for o in outs
+            ]
             de_pt = np.mean(de_pt_list, axis=0)
 
             h_np, j_np, hop_w_np, hop_g_np, hmm_np, ins_np = numpy_infer_pvvep04_evo(
@@ -6348,6 +6365,7 @@ def export_pvvep04_binary(
     boltz_wt_gamma0: float = PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
     indel_reg_beta: float = PVVEP04_DEFAULT_INDEL_REG_BETA,
     indel_reg_half_win: int = PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
+    drop_hopfield: bool = False,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
     verify_evo_samples: list[Any] | None = None,
@@ -6447,7 +6465,9 @@ def export_pvvep04_binary(
         _, evo_stride = compute_member_layout(evo_specs)
         evo_payload_offset = PVVEP04_HEADER_BYTES + len(payload)
         for idx, sd in enumerate(evo_raw_sds):
-            export_sd = _prepare_evo_v4_export_state_dict(sd, use_gauss_dca_skip=use_gdca_skip)
+            export_sd = _prepare_evo_v4_export_state_dict(
+                sd, use_gauss_dca_skip=use_gdca_skip, drop_hopfield=drop_hopfield
+            )
             _pack_member_into_payload(payload, export_sd, evo_specs, evo_stride, f"evo_v4[{idx}]")
 
     payload_bytes = bytes(payload)
@@ -6590,6 +6610,7 @@ def export_pvvep04_binary(
                     evo_state_dicts=evo_raw_sds,
                     evo_samples=evo_verify,
                     parity_tol=parity_tol,
+                    drop_hopfield=drop_hopfield,
                 )
         os.replace(tmp_p, out_p)
         _fsync_parent_dir(out_p)
@@ -6606,6 +6627,7 @@ def export_pvvep04_binary(
     meta["weights_source"] = "raw" if use_raw_weights else "ema_if_present"
     meta["struct3d_checkpoints"] = [str(p) for p in s3d_paths]
     meta["evo_checkpoints"] = [str(p) for p in evo_paths]
+    meta["evo_drop_hopfield"] = bool(drop_hopfield)
     meta["model_license"] = model_license
     meta["license_document"] = "LICENSE-MODEL.md"
     meta["commercial_license_contact"] = "support@rexceltech.com"
@@ -6713,6 +6735,11 @@ def _cli() -> None:
         type=int,
         default=PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
         help=f"PVVEP04 S2 indel register shift half-window R (default: {PVVEP04_DEFAULT_INDEL_REG_HALF_WIN})",
+    )
+    parser.add_argument(
+        "--drop-hopfield",
+        action="store_true",
+        help="PVVEP04: export exact hopfield_gamma=0.0 when Hopfield acts as a training-only clade de-confounder",
     )
     args = parser.parse_args()
 
@@ -6829,6 +6856,7 @@ def _cli() -> None:
                 boltz_wt_gamma0=args.boltz_wt_gamma0,
                 indel_reg_beta=args.indel_reg_beta,
                 indel_reg_half_win=args.indel_reg_half_win,
+                drop_hopfield=args.drop_hopfield,
                 use_raw_weights=args.use_raw_weights,
                 verify_struct3d_samples=s3d_samples_v4 or None,
                 verify_evo_samples=evo_samples_v4 or None,

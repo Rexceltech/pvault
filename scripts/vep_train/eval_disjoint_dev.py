@@ -602,6 +602,7 @@ def _score_evo_v2_samples_with_rms_and_pm07(
     amp_mode: str = "none",
     max_tokens: int = 8_192,
     fusion_mode: str = "per_residue_convex",
+    drop_hopfield: bool = False,
 ) -> tuple[
     dict[str, tuple[np.ndarray, np.ndarray]],
     dict[str, float],
@@ -709,7 +710,7 @@ def _score_evo_v2_samples_with_rms_and_pm07(
                 )
                 if is_v4_evo:
                     cond_total, de_t, sig_t = compute_evo_v4_conditional_and_rms_padded(
-                        outputs, batch, site_weights=site_w
+                        outputs, batch, site_weights=site_w, drop_hopfield=drop_hopfield
                     )
                     de_batch = de_t.cpu().numpy()
                     sigmas = sig_t.cpu().tolist()
@@ -1564,6 +1565,7 @@ def evaluate_disjoint_dev(
     fusion_cons_lambda: float = 0.5,
     fusion_gemme_alpha: float = 0.0,
     boltz_wt_gamma0: float | None = None,
+    drop_hopfield: bool = False,
     prod_gemme_npz: str | Path | None = None,
     use_raw_weights: bool = False,
     device: str = "auto",
@@ -2236,7 +2238,13 @@ def evaluate_disjoint_dev(
                             gdca_j=s.gdca_j,
                         )
                         cond_e, de_e = numpy_pvvep04_single_mutant_delta_e(
-                            h_np, j_np, s.nbr_idx, s.edge_mask, s.aa_u8, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
+                            h_np,
+                            j_np,
+                            s.nbr_idx,
+                            s.edge_mask,
+                            s.aa_u8,
+                            hopfield_w=None if drop_hopfield else hop_w,
+                            hopfield_gamma_eff=None if drop_hopfield else hop_g,
                         )
                         sw_e = (s.node_feat[:, 115] > 0.5).astype(np.float32) if use_conf_rms else None
                         sig_e = numpy_pvvep04_tower_rms_scale(
@@ -2302,6 +2310,7 @@ def evaluate_disjoint_dev(
                         amp_mode=amp,
                         max_tokens=max_tokens,
                         fusion_mode=fusion_mode,
+                        drop_hopfield=drop_hopfield,
                     )
                     pm07_diagnostics = compute_pm07_diagnostics(
                         ds, bimodal_accs, de_h_gnn_map, de_h_skip_map, site_pm07
@@ -2699,6 +2708,11 @@ def _cli() -> None:
         help="Optional comma-separated gamma0 values to sweep on disjoint dev (e.g. '0.0,0.25,0.5,1.0,2.0')",
     )
     parser.add_argument(
+        "--drop-hopfield",
+        action="store_true",
+        help="For PVVEP04 EvoTowerV4: zero global Hopfield clade de-confounder at inference (dHop=0)",
+    )
+    parser.add_argument(
         "--prod-gemme-npz",
         default=None,
         help="Optional .npz mapping accession -> [L, 20] float32 Prod Rust GEMME delta_e_combined for --fusion-gemme-alpha",
@@ -2750,6 +2764,7 @@ def _cli() -> None:
                 fusion_cons_lambda=args.fusion_cons_lambda,
                 fusion_gemme_alpha=args.fusion_gemme_alpha,
                 boltz_wt_gamma0=g0,
+                drop_hopfield=args.drop_hopfield,
                 prod_gemme_npz=args.prod_gemme_npz,
                 use_raw_weights=args.use_raw_weights,
                 device=args.device,
@@ -2793,6 +2808,7 @@ def _cli() -> None:
         fusion_cons_lambda=args.fusion_cons_lambda,
         fusion_gemme_alpha=args.fusion_gemme_alpha,
         boltz_wt_gamma0=args.boltz_wt_gamma0,
+        drop_hopfield=args.drop_hopfield,
         prod_gemme_npz=args.prod_gemme_npz,
         use_raw_weights=args.use_raw_weights,
         device=args.device,

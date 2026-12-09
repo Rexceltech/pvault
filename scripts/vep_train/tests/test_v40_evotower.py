@@ -1243,6 +1243,44 @@ def test_boltz_wt_gamma0_and_eval_disjoint_dev_pvvshd04(tmp_path: Path) -> None:
         - rep_pt["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
     ) < 1.0e-5
 
+    # Verify drop_hopfield=True (training-only clade de-confounder) matches PyTorch <-> PVVEP04 binary
+    rep_pt_dh0 = evaluate_disjoint_dev(
+        dev_dir=dev_dir,
+        checkpoint_path=s3d_ckpt,
+        evo_checkpoint_path=evo_ckpt,
+        pvvshd_subdir="auto",
+        fusion_mode="c3d_gated_additive_cons",
+        boltz_wt_gamma0=0.5,
+        drop_hopfield=True,
+        device="cpu",
+    )
+    out_bin_dh0 = tmp_path / "dev_model_dh0.pvvep"
+    meta_dh0 = export_pvvep04_binary(
+        struct3d_checkpoints=[s3d_ckpt],
+        evo_checkpoints=[evo_ckpt],
+        out_path=out_bin_dh0,
+        boltz_wt_gamma0=0.5,
+        drop_hopfield=True,
+        parity_tol=5.0e-5,
+    )
+    assert meta_dh0["evo_drop_hopfield"] is True
+    with MmapPvvep04Model(out_bin_dh0, verify_checksums=True) as m_dh0:
+        assert np.all(m_dh0.evo_members[0].tensors["hopfield_gamma"] == 0.0)
+    rep_bin_dh0 = evaluate_disjoint_dev(
+        dev_dir=dev_dir,
+        pvvep_path=out_bin_dh0,
+        pvvshd_subdir="auto",
+        fusion_mode="c3d_gated_additive_cons",
+    )
+    assert abs(
+        rep_bin_dh0["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
+        - rep_pt_dh0["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
+    ) < 1.0e-5
+    assert abs(
+        rep_bin_dh0["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"]
+        - rep_pt_dh0["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"]
+    ) < 1.0e-5
+
 
 def test_ast_py310_compatibility_and_zero_top_level_torch() -> None:
     pkg_root = Path(__file__).resolve().parents[1]

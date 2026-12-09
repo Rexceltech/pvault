@@ -7287,6 +7287,7 @@ def compute_evo_v4_conditional_and_rms_padded(
     eps: float = 1.0e-6,
     min_scale: float = 1.0e-3,
     site_weights: Tensor | None = None,
+    drop_hopfield: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Computes `(cond_logits [B,L,20], delta_e [B,L,20], sigma_evo [B])` including Hopfield & Arm B GaussDCA."""
     assert outputs.J_ij is not None
@@ -7298,7 +7299,7 @@ def compute_evo_v4_conditional_and_rms_padded(
         wt = batch["aa_u8"].to(torch.long)
         rm = batch["res_mask"].to(torch.bool)
         cond = potts_conditional_logits(h_b, j_b, nbr, em, wt)
-        if outputs.hopfield_w is not None and outputs.hopfield_gamma_eff is not None:
+        if (not drop_hopfield) and outputs.hopfield_w is not None and outputs.hopfield_gamma_eff is not None:
             cond = cond + hopfield_conditional_logits_padded(
                 outputs.hopfield_w.to(torch.float32),
                 outputs.hopfield_gamma_eff.to(torch.float32),
