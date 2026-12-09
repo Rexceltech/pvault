@@ -258,6 +258,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
+    pub(crate) has_kinase_domain_pdom: bool,
     pub(crate) ig_class: super::biology::IgBiologyClass,
     pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
 }
@@ -390,6 +391,7 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) pdom_znf_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
+    pub(super) has_kinase_domain_pdom: bool,
     pub(super) ig_class: super::biology::IgBiologyClass,
 }
 
@@ -445,6 +447,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         pdom_znf_spans: pdom.pdom_znf_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
+        has_kinase_domain_pdom: pdom.has_kinase_domain_pdom,
         ig_class: pdom.ig_class,
         domains: &model.domains,
     };
@@ -927,6 +930,90 @@ struct CatalogMotifCollectEnv<'a> {
     seg_low_complexity_cargo: bool,
 }
 
+/// Returns `true` iff a `.pdom` Pfam domain label corresponds to a canonical eukaryotic/prokaryotic
+/// protein kinase catalytic domain (`PF00069` `Pkinase`, `PF07714` `PK_Tyr_Ser-Thr`, or `PF01636`
+/// `APH`) gating `PS00107` ATP-binding motif emission (`A2`, `INV-W9B-5`).
+#[must_use]
+pub(crate) fn is_kinase_pfam_domain_label(label: &str) -> bool {
+    label
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .any(|tok| {
+            let base = tok.split('.').next().unwrap_or(tok);
+            base.eq_ignore_ascii_case("PF00069")
+                || base.eq_ignore_ascii_case("PF07714")
+                || base.eq_ignore_ascii_case("PF01636")
+        })
+}
+
+#[inline]
+fn is_ps00107_kinase_atp_motif(m: &pvault_query::prosite::MatchedCatalogMotifDto) -> bool {
+    m.id == "kinase_gly_loop"
+        || m.id.eq_ignore_ascii_case("PS00107")
+        || m.secondary_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PS00107"))
+}
+
+#[inline]
+fn is_active_kinase_catalytic_motif(m: &pvault_query::prosite::MatchedCatalogMotifDto) -> bool {
+    matches!(
+        m.id.as_str(),
+        "kinase_hrd" | "kinase_tyr_hrd" | "kinase_dfg"
+    ) || m.id.eq_ignore_ascii_case("PS00108")
+        || m.id.eq_ignore_ascii_case("PS00109")
+        || m.secondary_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PS00108") || s.eq_ignore_ascii_case("PS00109"))
+}
+
+/// Wires PROSITE `PS00107` (`kinase_gly_loop`) into `ReversibleCatalyticSubstrate` `"ATP"`
+/// (`CofactorProvenance::Motif1d`) strictly when corroborated by BOTH a canonical protein kinase
+/// Pfam domain (`PF00069`/`PF07714`/`PF01636`) AND an active catalytic kinase motif
+/// (`HRD`/`PS00108`, `Tyr-HRD`/`PS00109`, or `DFG`), excluding catalytically dead pseudokinases
+/// and respecting unoccupied high-resolution experimental apo-PDB authority (`A2`, `INV-W9B-5`).
+fn append_active_kinase_atp_cofactor_if_eligible(
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    env: &CatalogMotifCollectEnv<'_>,
+    cofactors: &mut Vec<CofactorAnnotationDto>,
+) {
+    let ctx = env.ctx;
+    if env.seg_low_complexity_cargo || !ctx.has_kinase_domain_pdom {
+        return;
+    }
+    let Some(ps00107_hit) = matched_motifs
+        .iter()
+        .find(|m| is_ps00107_kinase_atp_motif(m))
+    else {
+        return;
+    };
+    if !matched_motifs.iter().any(is_active_kinase_catalytic_motif) {
+        return;
+    }
+    if ctx.exp_pdb_authority.has_high_res_apo_authority()
+        && !has_matching_verified_3d_cofactor(
+            ctx.verified_3d_cofactors,
+            "ATP",
+            pvault_core::types::CofactorClass::ReversibleCatalyticSubstrate,
+        )
+    {
+        return;
+    }
+    upsert_cofactor_annotation_canonical(
+        cofactors,
+        CofactorAnnotationDto {
+            label: "ATP".to_owned(),
+            cofactor_class: pvault_core::types::CofactorClass::ReversibleCatalyticSubstrate,
+            provenance: CofactorProvenance::Motif1d,
+            verified_3d: false,
+            chain_ids: Vec::new(),
+            binding_span: ps00107_hit.spans.first().copied(),
+            bayesian_posterior: None,
+            pdb_holo_occupancy: None,
+            fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
+        },
+    );
+}
+
 pub(crate) fn partition_chain_motifs(
     matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
     ctx: &ContextualMotifContext<'_>,
@@ -974,6 +1061,7 @@ pub(crate) fn partition_chain_motifs(
     // INV-D2-PFAM-PDOM-COFACTOR-2: fuse curated obligate prosthetic-cofactor Pfam `.pdom` EB
     // priors with optional experimental-apo negative evidence via `fuse_cofactor_posterior`.
     append_bayesian_pdom_cofactors(&env, &mut cofactors);
+    append_active_kinase_atp_cofactor_if_eligible(matched_motifs, &env, &mut cofactors);
 
     for span in &active_metal_spans {
         if span.motif_id == "nifq_mofes" {
@@ -1386,7 +1474,7 @@ fn append_sea_autoproteolysis_if_eligible(
 /// Argyrou & Blanchard 2004, *Prog. Nucleic Acid Res. Mol. Biol.* 78:89–142).
 #[inline]
 #[must_use]
-pub(super) fn matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+pub(crate) fn matches_class1_oxidoreductase_cxxxxc_hexapeptide(
     residues: &[Residue],
     res_i_1based: u16,
     res_j_1based: u16,

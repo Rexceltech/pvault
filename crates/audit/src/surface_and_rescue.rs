@@ -20,9 +20,9 @@ use crate::structural_model::{
 use pvault_3d::GlobularFoldAuthority;
 use pvault_3d::math::{dist_sq, is_finite_xyz};
 use pvault_core::biophysics::{
-    CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind, ProtectedCoreAnchor,
-    SignalPeptideOverride, SolubleCoreCropDto, SolubleCoreCropRequest, TopologySpanDto,
-    TopologySpanKind, compute_soluble_core_crop_with_request,
+    ConstructCompartmentIntent, CoreAnchorKind, ProtectedCoreAnchor, SignalPeptideOverride,
+    SolubleCoreCropDto, SolubleCoreCropRequest, TopologySpanDto, TopologySpanKind,
+    compute_soluble_core_crop_with_request,
 };
 use pvault_core::types::{
     CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
@@ -711,8 +711,9 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
         if membrane_slabs.span_contradicted_by_beta_barrel(span.span) {
             continue;
         }
-        let slab_corroborated =
-            membrane_slabs.span_corroborated_by_alpha_slab(span.span, primary_track);
+        let slab_corroborated = membrane_slabs
+            .span_corroborated_by_alpha_slab(span.span, primary_track)
+            .is_corroborated();
         if slab_corroborated {
             kept.push(span);
             continue;
@@ -1192,9 +1193,7 @@ pub(crate) struct PdomCompletenessContext {
 /// (`INV-W3-UNIFIED-N1-NGE2-5`, `INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-CLEAVAGE-CROP-SSOT-6`).
 pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     pub(crate) construct_slice: PolypeptideSlice<'a>,
-    pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) spine: &'a PrecomputedChainSpine,
-    pub(crate) cargo_cleavage_profile: &'a CleavageMatureProfileDto,
     pub(crate) topology_spans: &'a [TopologySpanDto],
     pub(crate) signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub(crate) has_signal_peptide: bool,
@@ -1204,38 +1203,13 @@ pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     #[cfg(test)]
     pub(crate) single_track_fold_authority: Option<GlobularFoldAuthority>,
     pub(crate) suite: crate::chain_eval::AuditSuiteRequest,
-    /// `true` iff this chain is anchored to an explicit user-supplied wild-type parent (`INV-W8-1`).
-    pub(crate) is_parent_anchored: bool,
+    /// Explicit user-supplied wild-type parent residues when parent-anchored (`INV-W8-1`, `A6`).
+    pub(crate) explicit_parent_residues: Option<&'a [Residue]>,
 }
 
 /// Unified Stage 3.3 output replacing separate single-template and `composite_3d.rs` paths.
 pub(crate) struct UnifiedDomain3dOutcome {
     pub(crate) structural_model: ChainStructuralModel,
-}
-
-#[derive(Copy, Clone)]
-pub(crate) struct ChainSpanBounds {
-    mature_raw: (usize, usize),
-}
-
-fn span_to_0based_bounds(span: Option<ConstructSpan1>, seq_len: usize) -> (usize, usize) {
-    let Some(sp) = span else {
-        return (0, seq_len);
-    };
-    let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
-    let e0 = usize::from(sp.end_1based()).min(seq_len).max(s0);
-    if e0 > s0 { (s0, e0) } else { (0, seq_len) }
-}
-
-/// Resolves mature raw bounds directly from Stage 1's `cargo_cleavage_profile` without
-/// re-evaluating uncropped cargo cleavage (`INV-W3-CLEAVAGE-CROP-SSOT-6`).
-pub(crate) fn resolve_chain_span_bounds_from_stage1(
-    construct_slice: PolypeptideSlice<'_>,
-    cargo_cleavage_profile: &CleavageMatureProfileDto,
-) -> ChainSpanBounds {
-    let seq_len = construct_slice.len();
-    let mature_raw = span_to_0based_bounds(cargo_cleavage_profile.mature_span, seq_len);
-    ChainSpanBounds { mature_raw }
 }
 
 #[derive(Default)]
@@ -1400,7 +1374,6 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) cofactor_pocket_mask: Vec<bool>,
     pub(crate) surf_acc: CompositeSurfaceAccumulator,
     pub(crate) domain_completeness: DomainCompleteness,
-    pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
     pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
@@ -1538,56 +1511,6 @@ pub(crate) fn merge_domain_completeness(
     }
 }
 
-/// Returns `true` iff a cysteine with 3D redox state `state` is non-titratable in Bjellqvist
-/// `pI` under `intent` (`INV-TRUST-REDOX-1`): cytosolic reducing compartments leave structural
-/// disulfides free/titratable and mask only metal-coordinated Cys (`Zn`-fingers, `Fe-S`), while
-/// oxidizing `Secreted`/`Membrane` compartments mask both disulfide-bridged and metal-coordinated Cys.
-#[inline]
-pub(crate) const fn is_cys_non_titratable_for_intent(
-    intent: ConstructCompartmentIntent,
-    state: Option<pvault_3d::CysRedoxState>,
-) -> bool {
-    matches!(
-        (intent, state),
-        (_, Some(pvault_3d::CysRedoxState::MetalCoordinated))
-            | (
-                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane,
-                Some(pvault_3d::CysRedoxState::DisulfideBridged),
-            )
-    )
-}
-
-fn count_window_non_titratable_cys_in_bounds(
-    construct_residues: &[Residue],
-    residue_map: &DomainResidueMap,
-    bounds: (usize, usize),
-    proj: &AtomConstructProjection,
-    per_res: &[pvault_3d::ResidueSpatialHotspot],
-    intent: ConstructCompartmentIntent,
-) -> u16 {
-    let mut masked = 0u16;
-    for seg in residue_map.segments() {
-        let lo = seg.construct_start0.max(bounds.0);
-        let hi = seg.construct_end0().min(bounds.1);
-        if hi <= lo {
-            continue;
-        }
-        for (full_q, &res) in construct_residues.iter().enumerate().take(hi).skip(lo) {
-            if res != Residue::C {
-                continue;
-            }
-            let local_q = seg.local_start0 + (full_q - seg.construct_start0);
-            if let Some(a_idx) = proj.construct_to_atom_usize(local_q)
-                && let Some(spot) = per_res.get(a_idx)
-                && is_cys_non_titratable_for_intent(intent, spot.cys_redox_state)
-            {
-                masked = masked.saturating_add(1);
-            }
-        }
-    }
-    masked
-}
-
 /// Cohesive construct-frame topology masks separating excised/non-physical residues (signal
 /// peptides / cleaved flanks) from modeled lipid-bilayer transmembrane helices
 /// (`INV-AUDIT-STAGE-SSOT-2`).
@@ -1604,8 +1527,6 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) pdom_bounds: PdomBoundsPresence,
     pub(crate) is_composite_windows: bool,
-    pub(crate) bounds: ChainSpanBounds,
-    pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) is_parent_anchored: bool,
 }
 
@@ -2328,20 +2249,9 @@ pub(crate) struct EvaluatedDomainStep {
 fn record_domain_cys_and_disulfides(
     dom: &AdmittedDomainTemplate<'_>,
     win_slice: &[Residue],
-    shared: &UnifiedWindowEvalShared<'_>,
     hse: &WindowHseOutput,
     acc: &mut Domain3dEvalAccumulators,
 ) {
-    acc.raw_non_titratable_cys_masked = acc.raw_non_titratable_cys_masked.saturating_add(
-        count_window_non_titratable_cys_in_bounds(
-            shared.construct_residues,
-            &dom.residue_map,
-            shared.bounds.mature_raw,
-            &dom.proj,
-            &hse.per_res,
-            shared.intent,
-        ),
-    );
     let opt_map = (!dom.from_primary_spine).then_some(&dom.residue_map);
     append_untruncated_3d_cys_with_map(
         win_slice,
@@ -2613,7 +2523,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     );
     acc.any_globular_compact_domain |=
         is_domain_globular_compact(dom.modality, p3d, hse.summary.disulfide_pairs_total_count);
-    record_domain_cys_and_disulfides(&dom, win_slice, shared, &hse, acc);
+    record_domain_cys_and_disulfides(&dom, win_slice, &hse, acc);
     acc.excised_disulfide_partners
         .extend(hse.excised_disulfide_partners);
     let opt_res_map = (!dom.from_primary_spine).then_some(&dom.residue_map);
@@ -2836,12 +2746,41 @@ fn apply_1d_topology_and_disulfide_flags(
     }
 }
 
+/// Closed 1-byte Stage-3 [`pvault_core::epistasis::PerResidue3dSiteTrack`] materialization mode
+/// (`A6`, `INV-W9B-2`): keeps unparented single-construct audits at zero extra work while enabling
+/// lightweight $O(L)$ covalent PTM chromophore-gap guards for explicit `parent + sequence` audits.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SiteTrackBuildMode {
+    Skip = 1,
+    SingleConstructGuardOnly = 2,
+    FullBatch = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<SiteTrackBuildMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SiteTrackBuildMode>>() == 1);
+
+impl SiteTrackBuildMode {
+    #[inline]
+    #[must_use]
+    const fn resolve(has_batch: bool, has_explicit_parent: bool) -> Self {
+        if has_batch {
+            Self::FullBatch
+        } else if has_explicit_parent {
+            Self::SingleConstructGuardOnly
+        } else {
+            Self::Skip
+        }
+    }
+}
+
 /// Builds the flat 1D per-residue 3D site track (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`, `INV-T1-7`)
 /// in one linear pass over evaluated Stage-3 domains using `.p3d` v5 ground truth (`HSE-up`,
 /// Kabsch–Sander DSSP, vetted `PV3DCOF2` `cof:<CCD>`, `PV3DASM2` `iface:<partner>@<d:.1>A`,
 /// disulfides, verified metal ligands, and Stage-1 `TM`/`SP`/`idr`).
 struct SiteTrackInputs<'a> {
     construct_residues: &'a [Residue],
+    explicit_parent_residues: Option<&'a [Residue]>,
     topology_spans: &'a [TopologySpanDto],
     labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     domains: &'a [ProjectedDomain3d],
@@ -2849,6 +2788,7 @@ struct SiteTrackInputs<'a> {
     disulfide_bonded_cys_1based: &'a [ConstructPos1],
     intrachain_disulfide_pairs: &'a [(ConstructPos1, ConstructPos1)],
     metal_coordinated_residues_1based: &'a [ConstructPos1],
+    mode: SiteTrackBuildMode,
 }
 
 fn is_gfp_chromophore_family_label(label: &str) -> bool {
@@ -2859,18 +2799,31 @@ fn is_gfp_chromophore_family_label(label: &str) -> bool {
         || trimmed.to_ascii_lowercase().contains("pf01353")
 }
 
+#[inline]
+const fn is_gfp_chromophore_triplet(r0: Residue, r1: Residue, r2: Residue) -> bool {
+    matches!(r0, Residue::S | Residue::T | Residue::G)
+        && matches!(r1, Residue::Y)
+        && matches!(r2, Residue::G)
+}
+
 /// Detects runtime experimental 3-residue covalent chromophore backbone gaps (`[STG]YG` dropped
 /// as `CRO` in PDB coordinates) corroborated by `PF01353`/GFP family identity or GFP-like
 /// $\beta$-barrel DSSP fold (`modeled_len >= 150`, $\beta$-sheet fraction `>= 0.35`) and sets
-/// [`Site1dFlags::COVALENT_PTM_CHROMOPHORE`] on the 3 gap positions (`INV-5`, `Gap 2.2`).
+/// [`Site1dFlags::COVALENT_PTM_CHROMOPHORE`] on the 3 gap positions (`INV-5`, `Gap 2.2`, `A6`).
+///
+/// When `explicit_parent_residues` is provided (e.g., single-construct `GFP Y66A` with
+/// `parent = "P42212"`), aligns `construct_residues` onto `explicit_parent_residues` via
+/// [`pvault_core::types::FrameProjection`] so a mutated chromophore triplet (`SAG` vs. parent
+/// `SYG`) is still flagged on the exact construct-frame gap coordinates.
 pub(crate) fn apply_covalent_ptm_chromophore_gap_flags(
     dom: &ProjectedDomain3d,
     construct_residues: &[Residue],
+    explicit_parent_residues: Option<&[Residue]>,
     labeled_domains: &[crate::linkers_orthologs::LabeledDomainSpan],
     track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
 ) {
     use pvault_core::epistasis::Site1dFlags;
-    use pvault_core::types::SecondaryStructure;
+    use pvault_core::types::{FrameProjection, Pos0, SecondaryStructure};
 
     if !dom.modality.is_experimental() {
         return;
@@ -2891,6 +2844,11 @@ pub(crate) fn apply_covalent_ptm_chromophore_gap_flags(
             return;
         }
     }
+    let parent_proj = explicit_parent_residues
+        .filter(|p| !p.is_empty())
+        .map(|parent_res| {
+            FrameProjection::<Construct, Construct>::build(construct_residues, parent_res)
+        });
     let construct_len = construct_residues.len().min(track.entries.len());
     for seg in dom.residue_map.segments() {
         if seg.len < 5 {
@@ -2922,12 +2880,33 @@ pub(crate) fn apply_covalent_ptm_chromophore_gap_flags(
             if !is_exact_3aa_gap {
                 continue;
             }
-            if matches!(
+            let construct_is_cro = is_gfp_chromophore_triplet(
                 construct_residues[c_q],
-                Residue::S | Residue::T | Residue::G
-            ) && construct_residues[c_q + 1] == Residue::Y
-                && construct_residues[c_q + 2] == Residue::G
-            {
+                construct_residues[c_q + 1],
+                construct_residues[c_q + 2],
+            );
+            let parent_is_cro = !construct_is_cro
+                && parent_proj
+                    .as_ref()
+                    .zip(explicit_parent_residues)
+                    .is_some_and(|(proj, parent_res)| {
+                        let (Some(p0), Some(p1), Some(p2)) = (
+                            proj.project_raw_0based(c_q).map(Pos0::as_usize),
+                            proj.project_raw_0based(c_q + 1).map(Pos0::as_usize),
+                            proj.project_raw_0based(c_q + 2).map(Pos0::as_usize),
+                        ) else {
+                            return false;
+                        };
+                        p1 == p0.saturating_add(1)
+                            && p2 == p0.saturating_add(2)
+                            && p2 < parent_res.len()
+                            && is_gfp_chromophore_triplet(
+                                parent_res[p0],
+                                parent_res[p1],
+                                parent_res[p2],
+                            )
+                    });
+            if construct_is_cro || parent_is_cro {
                 for k in 0..3 {
                     track.entries[c_q + k]
                         .flags
@@ -2948,6 +2927,9 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
     };
     use pvault_core::types::LigandSiteRankKey;
 
+    if inp.mode == SiteTrackBuildMode::Skip {
+        return PerResidue3dSiteTrack::default();
+    }
     let construct_len = inp.construct_residues.len();
     let domains = inp.domains;
     let verified_3d_cofactors = inp.verified_3d_cofactors;
@@ -2960,6 +2942,18 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
         inp.metal_coordinated_residues_1based,
     );
     if domains.is_empty() || construct_len == 0 {
+        return track;
+    }
+    if inp.mode == SiteTrackBuildMode::SingleConstructGuardOnly {
+        for dom in domains {
+            apply_covalent_ptm_chromophore_gap_flags(
+                dom,
+                inp.construct_residues,
+                inp.explicit_parent_residues,
+                inp.labeled_domains,
+                &mut track,
+            );
+        }
         return track;
     }
 
@@ -3009,6 +3003,7 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
         apply_covalent_ptm_chromophore_gap_flags(
             dom,
             inp.construct_residues,
+            inp.explicit_parent_residues,
             inp.labeled_domains,
             &mut track,
         );
@@ -3194,7 +3189,6 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
             #[cfg(test)]
             structural_regime: Structural3dRegime::resolve(false, 0, domain_completeness, None),
             site_track,
-            raw_non_titratable_cys_masked: 0,
         },
     }
 }
@@ -3208,15 +3202,20 @@ fn assemble_unified_structural_model<S: VaultStorage>(
     mut acc: Domain3dEvalAccumulators,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> ChainStructuralModel {
-    let intrachain_disulfide_pairs: Vec<(ConstructPos1, ConstructPos1)> = if inp.suite.has_batch() {
-        acc.surf_acc
-            .disulfide_pairs
-            .iter()
-            .map(|p| (p.res_i_1based, p.res_j_1based))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let site_track_mode = SiteTrackBuildMode::resolve(
+        inp.suite.has_batch(),
+        inp.explicit_parent_residues.is_some(),
+    );
+    let intrachain_disulfide_pairs: Vec<(ConstructPos1, ConstructPos1)> =
+        if site_track_mode == SiteTrackBuildMode::Skip {
+            Vec::new()
+        } else {
+            acc.surf_acc
+                .disulfide_pairs
+                .iter()
+                .map(|p| (p.res_i_1based, p.res_j_1based))
+                .collect()
+        };
     let surface_audit =
         std::mem::take(&mut acc.surf_acc).finalize_untruncated_with_single_meta(single_meta);
     let construct_len = inp.construct_slice.len();
@@ -3254,24 +3253,22 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         acc.domain_completeness,
         effective_fold_authority,
     );
-    let site_track = if inp.suite.has_batch() {
-        build_per_residue_3d_site_track(
-            p3d_reader,
-            &SiteTrackInputs {
-                construct_residues: inp.construct_slice.residues(),
-                topology_spans: inp.topology_spans,
-                labeled_domains: inp.labeled_domains,
-                domains: &domains,
-                verified_3d_cofactors: &acc.verified_3d_cofactors,
-                disulfide_bonded_cys_1based: &acc.disulfide_bonded_cys_1based,
-                intrachain_disulfide_pairs: &intrachain_disulfide_pairs,
-                metal_coordinated_residues_1based: &surface_audit.metal_coordinated_residues,
-            },
-            mpnn_cache,
-        )
-    } else {
-        pvault_core::epistasis::PerResidue3dSiteTrack::default()
-    };
+    let site_track = build_per_residue_3d_site_track(
+        p3d_reader,
+        &SiteTrackInputs {
+            construct_residues: inp.construct_slice.residues(),
+            explicit_parent_residues: inp.explicit_parent_residues,
+            topology_spans: inp.topology_spans,
+            labeled_domains: inp.labeled_domains,
+            domains: &domains,
+            verified_3d_cofactors: &acc.verified_3d_cofactors,
+            disulfide_bonded_cys_1based: &acc.disulfide_bonded_cys_1based,
+            intrachain_disulfide_pairs: &intrachain_disulfide_pairs,
+            metal_coordinated_residues_1based: &surface_audit.metal_coordinated_residues,
+            mode: site_track_mode,
+        },
+        mpnn_cache,
+    );
     ChainStructuralModel {
         primary_template,
         domains,
@@ -3295,7 +3292,6 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         #[cfg(test)]
         structural_regime,
         site_track,
-        raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
     }
 }
 
@@ -3313,12 +3309,7 @@ fn build_unified_window_eval_shared<'a>(
         labeled_domains: inp.labeled_domains,
         pdom_bounds: inp.pdom.bounds_presence,
         is_composite_windows,
-        bounds: resolve_chain_span_bounds_from_stage1(
-            inp.construct_slice,
-            inp.cargo_cleavage_profile,
-        ),
-        intent: inp.intent,
-        is_parent_anchored: inp.is_parent_anchored,
+        is_parent_anchored: inp.explicit_parent_residues.is_some(),
     }
 }
 

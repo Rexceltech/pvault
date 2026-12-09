@@ -1677,7 +1677,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) pending_unmodeled_odd_cys_secreted:
         Option<chain_eval::PendingMultimerOddCysSecreted>,
     pub(crate) template_caveats: Vec<audit_ledger::TemplateCaveatKind>,
-    pub(crate) has_cofactor_authority: bool,
+    pub(crate) cofactor_diag_ctx: diagnostics::multimer::ComplexCofactorDiagContext,
 }
 
 /// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
@@ -1724,7 +1724,7 @@ impl ChainEvaluatedSummary {
             interchain_disulfide_cys_count: self.interchain_disulfide_cys_count,
             pending_unmodeled_odd_cys_secreted: None,
             template_caveats: self.template_caveats.clone(),
-            has_cofactor_authority: self.has_cofactor_authority,
+            cofactor_diag_ctx: self.cofactor_diag_ctx,
         }
     }
 
@@ -1752,7 +1752,7 @@ impl ChainEvaluatedSummary {
             interchain_disulfide_cys_count: 0,
             pending_unmodeled_odd_cys_secreted: None,
             template_caveats: Vec::new(),
-            has_cofactor_authority: false,
+            cofactor_diag_ctx: diagnostics::multimer::ComplexCofactorDiagContext::default(),
         }
     }
 }
@@ -1788,9 +1788,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     compartment_summary: String::new(),
                     paired_species_count: 0,
                     operon_pair_count: 0,
-                    diag_outcome: multimer::ComplexPairingDiagOutcome::MonomerSkipped {
-                        chain_id: None,
-                    },
+                    diag_outcome: multimer::ComplexPairingDiagOutcome::MonomerSkipped,
                 },
                 cofactors: Vec::new(),
                 buffer_eval: diagnostics::multimer::ComplexBufferEvalOutcome::default(),
@@ -1845,7 +1843,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         );
         diagnostics::multimer::emit_complex_pairing_diagnostic(&pairing_eval, raw_sink);
         let cofactors = Self::collect_complex_cofactors_aggregated(valid_summaries);
-        diagnostics::multimer::emit_complex_cofactor_diagnostics(&cofactors, raw_sink);
+        let cofactor_diag_ctx = valid_summaries.iter().fold(
+            diagnostics::multimer::ComplexCofactorDiagContext::default(),
+            |acc, s| acc.merge(s.cofactor_diag_ctx),
+        );
+        diagnostics::multimer::emit_complex_cofactor_diagnostics(
+            &cofactors,
+            cofactor_diag_ctx,
+            raw_sink,
+        );
         multimer::reconcile_post_stage2_novelty(
             ctx.valid_subset.stoichiometry,
             valid_summaries,
@@ -2848,8 +2854,9 @@ fn collect_report_template_caveats_and_cofactor_authority(
         .collect();
     caveats.sort_unstable();
     caveats.dedup();
-    let any_experimental_cofactor_authority =
-        chain_summaries.iter().any(|s| s.has_cofactor_authority);
+    let any_experimental_cofactor_authority = chain_summaries
+        .iter()
+        .any(|s| s.cofactor_diag_ctx.has_experimental_apo_authority());
     (caveats, any_experimental_cofactor_authority)
 }
 

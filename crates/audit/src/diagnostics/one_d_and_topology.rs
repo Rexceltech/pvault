@@ -524,6 +524,24 @@ fn emit_present_sp_diagnostic(
                     Some(sp_span),
                     out,
                 );
+            } else if let Some(host) = ctx.term_arch.policy.host
+                && chain
+                    .cleavage_profile
+                    .as_ref()
+                    .and_then(|cp| cp.canonical_leader)
+                    .is_none()
+            {
+                // A8 #3 (`INV-W9B-1`): native non-canonical SP cross-host translocation
+                // compatibility is unmodeled — surface `HOST_COMPATIBILITY_SKIPPED` (`partial`)
+                // instead of silent `no_modeled_flags` (e.g., human EPO `P01588` in `e_coli`).
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::HostCompatibilitySkipped,
+                    format!(
+                        "Native non-canonical signal peptide (aa {sp_start}..={sp_end_u16}) compatibility with explicit expression host {} is unmodeled (host leader checks validate canonical recombinant leaders only: pelB, OmpA, IgK, gp67, melittin, yeast MFα prepro).",
+                        host.display_label(),
+                    ),
+                );
             }
         }
     }

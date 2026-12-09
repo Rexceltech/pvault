@@ -121,7 +121,7 @@ pub(crate) struct PdbNoveltyEvaluation {
 /// `diagnostics::multimer` (`INV-AUDIT-WRITEONLY-SINK-1`).
 #[derive(Clone, Debug)]
 pub(crate) enum ComplexPairingDiagOutcome {
-    MonomerSkipped { chain_id: Option<u32> },
+    MonomerSkipped,
     HomomerSkipped { total_chain_count: usize },
     CompartmentConflictVerifiedPdb { chain_ids: Vec<u32> },
     CompartmentConflictError { chain_ids: Vec<u32> },

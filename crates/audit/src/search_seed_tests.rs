@@ -440,3 +440,163 @@ fn wave5a_req1_parent_vs_sequence_fragment_centroid_guard_parity() {
         Some(ExactAnchorClusterScope::InPrimaryCluster)
     );
 }
+
+#[test]
+fn wave9b_a9_2_sp_bearing_exact_member_retains_canonical_cluster_id() {
+    // Full 150-aa pre-protein (26-aa N-terminal Sec/SPI signal peptide + 124-aa mature RNase-like
+    // cargo) lives in canonical cluster `CANON_FAM` whose centroid is the 124-aa mature form
+    // (82.7% of full-length query, 100% of mature span), alongside an alternate full-length
+    // diverged cluster `ALT_FAM`. SP-aware `is_fragment_or_degraded_centroid_relative_to` must
+    // recognize `CANON_FAM` as full-mature-domain coverage and retain `CANON_FAM` (`InPrimaryCluster`).
+    let sp26 = "MALKSLVLLSLLVLVLLLVRVQPSLG";
+    let mature124 = concat!(
+        "KETAAAKFERQHMDSSTSAASSSNYCNQMMKSRNLTKDRCKPVNTFVHESLADVQAVCSQKNVACKNGQTNCYQSYSTMSITDCRE",
+        "TGSSKYPNCAYKTTQANKHIIVACEGNPYVPVHFDASV"
+    );
+    let full150 = format!("{sp26}{mature124}");
+    assert_eq!(full150.len(), 150);
+    let mut alt_bytes = full150.as_bytes().to_vec();
+    alt_bytes[40] = b'V';
+    alt_bytes[80] = b'I';
+    alt_bytes[120] = b'L';
+    let alt_cent = String::from_utf8(alt_bytes).expect("utf8");
+    let sp_pad = "-".repeat(sp26.len());
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID ALT_FAM\nALT_CENT {alt_cent}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID CANON_FAM\nCANON_CENT {sp_pad}{mature124}\nRNASE_MEM {full150}\n//\n"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse sto");
+    let vault_path = tmp.path().join("a9_2_sp_parity.pvault");
+    writer.finish(&vault_path).expect("finish pv");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open reader"),
+    );
+    let svc = VaultService::new(reader);
+
+    let mem_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("RNASE_MEM")
+        .expect("RNASE_MEM sid");
+    let canon_cid = svc
+        .reader()
+        .index_view()
+        .cluster_id_for_seq(mem_sid)
+        .expect("canon cid");
+
+    let res = parse_res_test(&full150);
+    let (hits, anchor, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
+        &res,
+        ExactProbeScarHints::default(),
+        ClusterResolutionAnchor::Unanchored,
+        HomologSearchPassMode::TwoPassAdaptive,
+        None,
+    );
+    assert_eq!(
+        hits.first().map(|h| h.cluster_id),
+        Some(canon_cid),
+        "A9 #2: SP-bearing exact member must retain its canonical vault cluster_id"
+    );
+    assert_eq!(
+        anchor,
+        Some(ExactMemberAnchor {
+            seq_id: mem_sid,
+            match_frame: ExactMemberMatchFrame::FullLengthVerbatim,
+            scope: ExactAnchorClusterScope::InPrimaryCluster,
+        })
+    );
+}
+
+#[test]
+fn wave9b_a9_3_chimeric_leader_swap_promotes_full_length_cargo_and_honors_tenant_mask() {
+    // `pelB` (22 aa) + 200-aa mature TEM-1-like beta-lactamase cargo.
+    // `FRAG_FAM` is a 160-aa C-terminally truncated fragment cluster (80% of cargo);
+    // `FULL_FAM` contains a full-length 223-aa native-SP member (`NATIVE_TEM`) with identical
+    // 200-aa mature cargo suffix. The bounded mature-cargo suffix pass must promote `FULL_FAM`
+    // cleanly while respecting `candidate_seqs` tenant isolation.
+    let pelb = "MKYLLPTAAAGLLLLAAQPAMA";
+    let native_sp = "MSIQHFRVALIPFFAAFCLPVFA";
+    let cargo200 = concat!(
+        "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVDAGQEQLGRRIHYSQNDLVEYSPVTEK",
+        "HLTDGMTVRELCSAAITMSDNTAANLLLTTIGGPKELTAFLHNMGDHVTRLDRWEPELNEAIPNDERDTTMPAAMATTLRKLLTGE",
+        "LLTLASRQQLIDWMEADKVAGPLLRSAL"
+    );
+    assert_eq!(cargo200.len(), 200);
+    let pelb_query = format!("{pelb}{cargo200}");
+    let native_full = format!("{native_sp}{cargo200}");
+    let mut full_cent_bytes = native_full.as_bytes().to_vec();
+    full_cent_bytes[50] = b'V';
+    full_cent_bytes[110] = b'I';
+    full_cent_bytes[170] = b'L';
+    let full_cent = String::from_utf8(full_cent_bytes).expect("utf8");
+    let frag_cent = &cargo200[..155];
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FRAG_FAM\nFRAG_CENT {frag_cent}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FULL_FAM\nFULL_CENT {full_cent}\nNATIVE_TEM {native_full}\n//\n"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse sto");
+    let vault_path = tmp.path().join("a9_3_pelb_swap.pvault");
+    writer.finish(&vault_path).expect("finish pv");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open reader"),
+    );
+    let svc = VaultService::new(reader);
+
+    let full_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("NATIVE_TEM")
+        .expect("NATIVE_TEM sid");
+    let full_cid = svc
+        .reader()
+        .index_view()
+        .cluster_id_for_seq(full_sid)
+        .expect("full cid");
+    let frag_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("FRAG_CENT")
+        .expect("FRAG_CENT sid");
+    let frag_cid = svc
+        .reader()
+        .index_view()
+        .cluster_id_for_seq(frag_sid)
+        .expect("frag cid");
+
+    let query_res = parse_res_test(&pelb_query);
+    let (hits, _, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
+        &query_res,
+        ExactProbeScarHints::default(),
+        ClusterResolutionAnchor::Unanchored,
+        HomologSearchPassMode::TwoPassAdaptive,
+        None,
+    );
+    assert_eq!(
+        hits.first().map(|h| h.cluster_id),
+        Some(full_cid),
+        "A9 #3: pelB leader-swapped construct must promote full-length cargo cluster over truncated fragment"
+    );
+
+    // Tenant mask excluding `FULL_FAM` must never leak `full_cid`.
+    let mut frag_only = RoaringBitmap::new();
+    frag_only.insert(frag_sid.get());
+    let (hits_masked, _, _) = AuditSvc(&svc).search_single_audit_chain_clusters(
+        &query_res,
+        ExactProbeScarHints::default(),
+        ClusterResolutionAnchor::Unanchored,
+        HomologSearchPassMode::TwoPassAdaptive,
+        Some(&frag_only),
+    );
+    assert!(
+        hits_masked.iter().all(|h| h.cluster_id == frag_cid),
+        "A9 #3: mature-cargo suffix promotion must strictly honor candidate_seqs tenant mask"
+    );
+}

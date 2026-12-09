@@ -537,6 +537,16 @@ fn is_excluded_glycan_or_buffer_sugar(code: CofactorCode) -> bool {
     code.is_covalent_glycan_monosaccharide() || is_crystallographic_buffer_sugar(code)
 }
 
+/// Shared SSOT predicate (`INV-W9B-3`, `B2`): returns `true` iff `code` is a genuine bound
+/// synthetic small-molecule drug/inhibitor ligand occupying a binding pocket, strictly excluding
+/// covalent N/O-linked glycan monosaccharides and crystallographic buffer sugars (`FRU`, `TRE`).
+#[inline]
+#[must_use]
+pub(crate) fn is_genuine_small_molecule_inhibitor(code: CofactorCode) -> bool {
+    code.classify_cofactor() == Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
+        && !is_excluded_glycan_or_buffer_sugar(code)
+}
+
 #[inline]
 fn is_colocalized_molybdopterin_mo_center(code: CofactorCode) -> bool {
     code.as_str() == "6MO"
@@ -2141,6 +2151,12 @@ struct SiblingPdbEntryAcc {
     /// Fallback list for rare non-grouped `CofactorOccupancyFamily::Exact` codes (stays empty /
     /// zero-allocation for all standard metals, hemes, Fe-S, nucleotides, flavins, etc.).
     holo_exact_codes: Vec<CofactorCode>,
+    /// Canonical contact spans of genuine synthetic small-molecule inhibitors bound in this PDB
+    /// entry (stays empty / zero-allocation on all apo and native-cofactor-only PDB entries),
+    /// used strictly under [`SiblingConsensusPolicy::ExperimentalInhibitorOccupied`] for
+    /// orthosteric pocket-competition denominator censoring (`B2`).
+    inhibitor_spans: Vec<(u16, u16)>,
+    has_inhibitor_unscoped: bool,
 }
 
 impl SiblingPdbEntryAcc {
@@ -2150,6 +2166,42 @@ impl SiblingPdbEntryAcc {
             Some(sp) => self.high_res_span = union_span_opt(self.high_res_span, Some(sp)),
             None => self.has_high_res_unscoped = true,
         }
+    }
+
+    #[inline]
+    fn record_inhibitor_span(&mut self, span: Option<(u16, u16)>) {
+        match span {
+            Some(sp) => {
+                if let Some(existing) = self
+                    .inhibitor_spans
+                    .iter_mut()
+                    .find(|cur| spans_overlap_1based(**cur, sp))
+                {
+                    existing.0 = existing.0.min(sp.0);
+                    existing.1 = existing.1.max(sp.1);
+                } else if self.inhibitor_spans.len() < 8 {
+                    self.inhibitor_spans.push(sp);
+                }
+            }
+            None => self.has_inhibitor_unscoped = true,
+        }
+    }
+
+    #[inline]
+    fn has_orthosteric_inhibitor_for(
+        &self,
+        fam_span: Option<(u16, u16)>,
+        allow_unscoped: bool,
+    ) -> bool {
+        if let Some(f_sp) = fam_span
+            && !self.inhibitor_spans.is_empty()
+        {
+            return self
+                .inhibitor_spans
+                .iter()
+                .any(|&isp| spans_overlap_1based(isp, f_sp));
+        }
+        allow_unscoped && (self.has_inhibitor_unscoped || !self.inhibitor_spans.is_empty())
     }
 
     #[inline]
@@ -2200,22 +2252,32 @@ struct FamilyCofactorAgg {
     /// Best `(res_hundredths, cid_raw, code)` representative across `ProstheticMetalOrRedox |
     /// FoldingEssentialLigand` observations in this chemical family for Stage-3 sibling recovery.
     best_prosthetic_rep: Option<(u16, u32, CofactorCode)>,
+    /// Best `(res_hundredths, cid_raw, code)` representative across `ReversibleCatalyticSubstrate`
+    /// observations in this chemical family, consumed strictly under
+    /// [`SiblingConsensusPolicy::ExperimentalInhibitorOccupied`] (`B2`).
+    best_substrate_rep: Option<(u16, u32, CofactorCode)>,
 }
 
 /// Closed 1-byte policy governing Stage-3 same-accession sibling prosthetic cofactor recovery
-/// (`INV-W7-1`, `size_of == 1`, `size_of::<Option<_>>() == 1`).
+/// (`INV-W7-1`, `B2`, `size_of == 1`, `size_of::<Option<_>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SiblingConsensusPolicy {
-    /// Experimental primary template (PDB / cryo-EM / NMR): enforces multi-PDB consensus (`>= 2`
-    /// covering PDB entries, `>= 2` holo entries) so apo experimental crystals resist single-soak
-    /// carrier artifacts.
-    ExperimentalPrimary = 1,
+    /// Experimental primary template (PDB / cryo-EM / NMR) with an unoccupied pocket: enforces
+    /// multi-PDB consensus (`>= 2` covering PDB entries, `>= 2` holo entries) over prosthetic and
+    /// folding-essential cofactors so apo experimental crystals resist single-soak carrier artifacts.
+    ExperimentalApoUnoccupied = 1,
     /// Non-experimental primary template (AFDB / `ESMFold`, zero negative apo evidence): permits
     /// unanimous `1/1` single-PDB prosthetic/folding-essential holo recovery (`Cytochrome b5 P00167`
     /// `2I96_A` `HEM`) while enforcing identical multi-PDB consensus whenever `total_entries >= 2`
     /// (preserving `apo_cofactor_fpr = 0.0000` on multi-PDB carriers like HSA `1N5U`).
-    NonExperimentalPrimary = 2,
+    NonExperimentalTemplate = 2,
+    /// Experimental primary template occupied by a genuine synthetic small-molecule drug/inhibitor
+    /// (`PocketOccupancyAuthority::InhibitorOccupied`, e.g., `3AGL` on PKA `P17612` or inhibitor-bound
+    /// kinases): censors orthosteric inhibitor-occupied sibling crystals from the candidate's
+    /// denominator and admits multi-PDB consensus `ReversibleCatalyticSubstrate` (`ATP`/`ANP`/`ADP`)
+    /// alongside prosthetic/folding-essential cofactors (`MG`/`MN`).
+    ExperimentalInhibitorOccupied = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<SiblingConsensusPolicy>() == 1);
@@ -2224,10 +2286,31 @@ const _: () = assert!(core::mem::size_of::<Option<SiblingConsensusPolicy>>() == 
 impl SiblingConsensusPolicy {
     #[inline]
     #[must_use]
+    fn from_primary_template(primary_3d: &PrecomputedCluster3d) -> Self {
+        if primary_3d
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        {
+            if crate::structural_model::PocketOccupancyAuthority::from_bound_cofactors(
+                &primary_3d.resolved_3d.bound_cofactors,
+            ) == crate::structural_model::PocketOccupancyAuthority::InhibitorOccupied
+            {
+                Self::ExperimentalInhibitorOccupied
+            } else {
+                Self::ExperimentalApoUnoccupied
+            }
+        } else {
+            Self::NonExperimentalTemplate
+        }
+    }
+
+    #[inline]
+    #[must_use]
     const fn min_pdb_entries(self) -> usize {
         match self {
-            Self::ExperimentalPrimary => 2,
-            Self::NonExperimentalPrimary => 1,
+            Self::ExperimentalApoUnoccupied | Self::ExperimentalInhibitorOccupied => 2,
+            Self::NonExperimentalTemplate => 1,
         }
     }
 
@@ -2235,11 +2318,11 @@ impl SiblingConsensusPolicy {
     #[must_use]
     fn accepts_sibling_occupancy(self, occ: PdbHoloOccupancy, rep_code: CofactorCode) -> bool {
         match self {
-            Self::ExperimentalPrimary => {
+            Self::ExperimentalApoUnoccupied | Self::ExperimentalInhibitorOccupied => {
                 occ.holo_entries >= 2
                     && passes_sibling_prosthetic_consensus(occ.holo_entries, occ.total_entries)
             }
-            Self::NonExperimentalPrimary => {
+            Self::NonExperimentalTemplate => {
                 if occ.total_entries <= 1 {
                     // Unanimous 1/1 recovery from a lone sibling PDB is restricted strictly to
                     // polyatomic prosthetic redox/covalent cofactors (`ProstheticMetalOrRedox`
@@ -2324,6 +2407,31 @@ impl SameAccessionCofactorCensus {
         }
     }
 
+    fn family_occupancy_excluding_orthosteric_inhibitors(
+        &self,
+        fam: CofactorOccupancyFamily,
+        holo_entries: u16,
+        fam_span: Option<(u16, u16)>,
+        rep_code: CofactorCode,
+    ) -> PdbHoloOccupancy {
+        let allow_unscoped = rep_code.classify_cofactor()
+            == Some(CofactorClass::ReversibleCatalyticSubstrate)
+            || matches!(rep_code.as_str(), "MG" | "MN");
+        let mut total_entries = 0u16;
+        for entry in self.pdb_entries.values() {
+            if entry.contains_family(fam)
+                || (entry.covers_high_res_for_span(fam_span)
+                    && !entry.has_orthosteric_inhibitor_for(fam_span, allow_unscoped))
+            {
+                total_entries = total_entries.saturating_add(1);
+            }
+        }
+        PdbHoloOccupancy {
+            holo_entries,
+            total_entries,
+        }
+    }
+
     fn finalize_sibling_candidates(
         &self,
         already_verified: &VerifiedFamilyMask,
@@ -2334,11 +2442,29 @@ impl SameAccessionCofactorCensus {
             if already_verified.contains_family(agg.family) {
                 continue;
             }
-            let Some((_, rep_raw, rep_code)) = agg.best_prosthetic_rep else {
+            let rep = match policy {
+                SiblingConsensusPolicy::ExperimentalInhibitorOccupied => {
+                    agg.best_prosthetic_rep.or(agg.best_substrate_rep)
+                }
+                SiblingConsensusPolicy::ExperimentalApoUnoccupied
+                | SiblingConsensusPolicy::NonExperimentalTemplate => agg.best_prosthetic_rep,
+            };
+            let Some((_, rep_raw, rep_code)) = rep else {
                 continue;
             };
-            let occupancy =
-                self.family_occupancy_for_parts(agg.family, agg.holo_entries, agg.canon_span);
+            let occupancy = match policy {
+                SiblingConsensusPolicy::ExperimentalInhibitorOccupied => self
+                    .family_occupancy_excluding_orthosteric_inhibitors(
+                        agg.family,
+                        agg.holo_entries,
+                        agg.canon_span,
+                        rep_code,
+                    ),
+                SiblingConsensusPolicy::ExperimentalApoUnoccupied
+                | SiblingConsensusPolicy::NonExperimentalTemplate => {
+                    self.family_occupancy_for_parts(agg.family, agg.holo_entries, agg.canon_span)
+                }
+            };
             if !policy.accepts_sibling_occupancy(occupancy, rep_code) {
                 continue;
             }
@@ -2367,6 +2493,7 @@ fn upsert_family_cofactor_agg(
     canon_span: Option<(u16, u16)>,
     is_new_pdb_for_family: bool,
     prosthetic_rep: Option<(u16, u32, CofactorCode)>,
+    substrate_rep: Option<(u16, u32, CofactorCode)>,
 ) {
     if let Some(slot) = aggs.iter_mut().find(|a| a.family == family) {
         slot.canon_span = union_span_opt(slot.canon_span, canon_span);
@@ -2380,12 +2507,20 @@ fn upsert_family_cofactor_agg(
         {
             slot.best_prosthetic_rep = Some(cand);
         }
+        if let Some(cand) = substrate_rep
+            && slot
+                .best_substrate_rep
+                .is_none_or(|cur| (cand.0, cand.1) < (cur.0, cur.1))
+        {
+            slot.best_substrate_rep = Some(cand);
+        }
     } else {
         aggs.push(FamilyCofactorAgg {
             family,
             canon_span,
             holo_entries: u16::from(is_new_pdb_for_family),
             best_prosthetic_rep: prosthetic_rep,
+            best_substrate_rep: substrate_rep,
         });
     }
 }
@@ -2421,6 +2556,25 @@ fn scan_sibling_chain_ligands(
         if is_excluded_glycan_or_buffer_sugar(lig.code)
             || !passes_chain_local_contact_dist(lig.chemistry)
         {
+            continue;
+        }
+        if is_genuine_small_molecule_inhibitor(lig.code) {
+            if let (Some(acc_b), false) = (scope.target_acc_bytes, item.segs.is_empty()) {
+                let gap_runs = *cached_gap_runs.get_or_insert_with(|| soa.chain_gap_runs(c_idx));
+                if let Some(i_sp) = project_atoms_to_target_acc_canonical_span(
+                    item.segs,
+                    gap_runs,
+                    acc_b,
+                    lig.contact_positions,
+                ) && scope
+                    .primary_canon_span
+                    .is_none_or(|p_sp| spans_overlap_1based(i_sp, p_sp))
+                {
+                    pdb_entry.record_inhibitor_span(Some(i_sp));
+                }
+            } else {
+                pdb_entry.record_inhibitor_span(None);
+            }
             continue;
         }
         let Some(class) = lig
@@ -2463,12 +2617,18 @@ fn scan_sibling_chain_ligands(
             CofactorClass::ProstheticMetalOrRedox | CofactorClass::FoldingEssentialLigand
         )
         .then_some((item.rep_key.0, item.rep_key.1, lig.code));
+        let substrate_rep = (class == CofactorClass::ReversibleCatalyticSubstrate).then_some((
+            item.rep_key.0,
+            item.rep_key.1,
+            lig.code,
+        ));
         upsert_family_cofactor_agg(
             family_aggs,
             family,
             lig_span,
             is_new_pdb_for_family,
             prosthetic_rep,
+            substrate_rep,
         );
     }
 }
@@ -2496,7 +2656,7 @@ pub(super) fn build_template_primary_census<S: VaultStorage>(
         p3d_reader,
         &target.accession,
         &scope,
-        SiblingConsensusPolicy::ExperimentalPrimary,
+        SiblingConsensusPolicy::ExperimentalApoUnoccupied,
     )
 }
 
@@ -2790,15 +2950,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         redox_ctx: SecretoryRedoxContext,
         out: &mut ValidatedHoloCofactorResult,
     ) {
-        let policy = if primary_3d
-            .resolved_3d
-            .structure_source
-            .is_some_and(pvault_core::types::StructureSource::is_experimental)
-        {
-            SiblingConsensusPolicy::ExperimentalPrimary
-        } else {
-            SiblingConsensusPolicy::NonExperimentalPrimary
-        };
+        let policy = SiblingConsensusPolicy::from_primary_template(primary_3d);
         let Some(target) = resolve_sibling_target_accession_and_span(primary_3d, primary_proj)
         else {
             return;
@@ -2860,15 +3012,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             return out;
         }
-        let policy = if p3d_ctx
-            .resolved_3d
-            .structure_source
-            .is_some_and(pvault_core::types::StructureSource::is_experimental)
-        {
-            SiblingConsensusPolicy::ExperimentalPrimary
-        } else {
-            SiblingConsensusPolicy::NonExperimentalPrimary
-        };
+        let policy = SiblingConsensusPolicy::from_primary_template(p3d_ctx);
         let census = p3d_opt.and_then(|p3d_reader| {
             let target = resolve_sibling_target_accession_and_span(p3d_ctx, &primary_proj)?;
             let scope = SiblingCensusScope {
@@ -3287,7 +3431,7 @@ pub(super) fn has_soft_thiolate_metal_cage(
 /// `"flavin"`) via canonical chemical-group matching (`RW-7`).
 #[inline]
 #[must_use]
-pub(super) fn has_flavin_prosthetic_cofactor(
+pub(crate) fn has_flavin_prosthetic_cofactor(
     cofactors: &[crate::dto::CofactorAnnotationDto],
 ) -> bool {
     cofactors.iter().any(|cf| {
@@ -3300,7 +3444,7 @@ pub(super) fn has_flavin_prosthetic_cofactor(
 /// `NDP`, or `"NAD(P)"`) via canonical chemical-group matching (`RW-7`).
 #[inline]
 #[must_use]
-pub(super) fn has_nad_cofactor(cofactors: &[crate::dto::CofactorAnnotationDto]) -> bool {
+pub(crate) fn has_nad_cofactor(cofactors: &[crate::dto::CofactorAnnotationDto]) -> bool {
     cofactors.iter().any(|cf| {
         canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
             == Some(CanonicalCofactorGroup::Nad)

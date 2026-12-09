@@ -2934,7 +2934,11 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         summary_from_test_chain(&cof_ch),
     ]);
     assert_eq!(cof_agg.len(), 1);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cof_agg, &mut cof_d);
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &cof_agg,
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &mut cof_d,
+    );
     let cof_flat = flatten_check_emissions(&cof_d.into_emissions(), std::slice::from_ref(&cof_ch));
     let cd = find_code(&cof_flat, AuditObservationCode::CofactorSupplementationHint).expect("cof");
     assert!(
@@ -2957,7 +2961,11 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         summary_from_test_chain(&lig_ch),
     ]);
     assert_eq!(lig_agg.len(), 1);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&lig_agg, &mut lig_d);
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &lig_agg,
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &mut lig_d,
+    );
     let lig_flat = flatten_check_emissions(&lig_d.into_emissions(), std::slice::from_ref(&lig_ch));
     assert!(
         lig_flat.is_empty(),
@@ -3294,7 +3302,13 @@ fn test_biophysical_compartment_fallback_and_cxxc_exclusion() {
     };
     let sp_ch = mk_syn(1, vec![], true, 0, &[]);
     let dis_ch = mk_syn(2, vec![], false, 0, &[(10, 45), (22, 88)]);
-    let trx_ch = mk_syn(3, vec![], false, 0, &[(32, 35), (60, 63)]);
+    let mut trx_ch = mk_syn(3, vec![], false, 0, &[(32, 35), (60, 63)]);
+    trx_ch
+        .surface_audit
+        .as_mut()
+        .expect("trx surf")
+        .catalytic_cxxc_pairs_count = 2;
+    let non_redox_cxxc_ch = mk_syn(31, vec![], false, 0, &[(32, 35), (60, 63)]);
     let mut cyto_ch = mk_syn(4, vec![], false, 0, &[]);
     cyto_ch.surface_audit = Some(default_surface_audit());
     let no3d_ch = mk_syn(40, vec![], false, 0, &[]);
@@ -3313,6 +3327,10 @@ fn test_biophysical_compartment_fallback_and_cxxc_exclusion() {
     assert_eq!(
         classify_chain_conflict_compartment(&trx_ch),
         ChainConflictCompartment::PureIntracellular
+    );
+    assert_eq!(
+        classify_chain_conflict_compartment(&non_redox_cxxc_ch),
+        ChainConflictCompartment::PureExtracellular
     );
     assert_eq!(
         classify_chain_conflict_compartment(&cyto_ch),
@@ -3898,7 +3916,11 @@ fn phase2_pdb_holo_occupancy_prose_ratio_formatting() {
     mg_zero.chain_ids = vec![1];
     mg_zero.pdb_holo_occupancy = zero;
     let mut sink = DiagnosticSink::new();
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&[zn_ok, mg_zero], &mut sink);
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &[zn_ok, mg_zero],
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &mut sink,
+    );
     let flat = flatten_check_emissions(&sink.into_emissions(), &[]);
     let zn_msg = &find_code(&flat, AuditObservationCode::CofactorSupplementationHint)
         .expect("zn")
@@ -4484,7 +4506,11 @@ fn wave3c_part3_hygiene_cofactor_clade_idr_cytosolic_and_organelle_rollup() {
         CofactorProvenance::Geometry3d,
         false,
     )];
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&geo_only, &mut sink_geo);
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &geo_only,
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &mut sink_geo,
+    );
     let d_geo = sink_geo.into_emissions();
     let geo_msg = &d_geo
         .iter()
@@ -4520,7 +4546,11 @@ fn wave3c_part3_hygiene_cofactor_clade_idr_cytosolic_and_organelle_rollup() {
             false,
         ),
     ];
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&mix, &mut sink_mix);
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &mix,
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &mut sink_mix,
+    );
     let d_mix = sink_mix.into_emissions();
     let mix_msg = &d_mix
         .iter()
@@ -4856,23 +4886,27 @@ fn chainsaw_items_1_3_5_11_21_23_24_25_trust_gates_and_bloat_cuts() {
 
 #[test]
 fn chainsaw_items_6_9_redox_parity_and_multi_hit_motifs() {
-    use crate::surface_and_rescue::is_cys_non_titratable_for_intent;
-    use pvault_3d::CysRedoxState;
-
-    // 1. Item 6a: Cytosolic reducing intent leaves structural disulfides titratable in pI (masking
-    //    only metal-coordinated Cys), so human lysozyme (4 SS = 8 Cys) matches reduced pI ~9.38.
-    assert!(!is_cys_non_titratable_for_intent(
-        ConstructCompartmentIntent::Cytosolic,
-        Some(CysRedoxState::DisulfideBridged)
-    ));
-    assert!(is_cys_non_titratable_for_intent(
-        ConstructCompartmentIntent::Cytosolic,
-        Some(CysRedoxState::MetalCoordinated)
-    ));
-    assert!(is_cys_non_titratable_for_intent(
-        ConstructCompartmentIntent::Secreted,
-        Some(CysRedoxState::DisulfideBridged)
-    ));
+    // 1. Item 6a / A5: Cytosolic reducing intent leaves structural disulfides titratable in pI
+    //    (0 masked Cys), and metal-coordinated thiolates are NEVER masked to neutral charge `0`;
+    //    only oxidized covalent disulfides under Secreted/Membrane intent are masked.
+    let part_disulfide_and_metal = crate::cys_partition::Cysteine3dPartition {
+        disulfide_pairs_total_count: 4,
+        interchain_disulfide_cysteines_count: 0,
+        metal_coordinated_cysteines_count: 6,
+        ..crate::cys_partition::Cysteine3dPartition::default()
+    };
+    assert_eq!(
+        part_disulfide_and_metal.disulfide_cys_masked_count(ConstructCompartmentIntent::Cytosolic),
+        0
+    );
+    assert_eq!(
+        part_disulfide_and_metal.disulfide_cys_masked_count(ConstructCompartmentIntent::Secreted),
+        8
+    );
+    assert_eq!(
+        part_disulfide_and_metal.disulfide_cys_masked_count(ConstructCompartmentIntent::Membrane),
+        8
+    );
     let lys_mature = "KVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
     let lys_res = parse_res(lys_mature);
     let buf_cyto =
@@ -5153,7 +5187,7 @@ fn make_req5_summary(
         interchain_disulfide_cys_count: 0,
         pending_unmodeled_odd_cys_secreted: None,
         template_caveats: Vec::new(),
-        has_cofactor_authority: false,
+        cofactor_diag_ctx: crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
     }
 }
 

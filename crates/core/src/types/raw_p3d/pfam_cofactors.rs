@@ -6925,6 +6925,77 @@ pub fn is_pfam_physiological_ni_family(family_name: &str) -> bool {
         .any(|&(_, short_id)| trimmed.eq_ignore_ascii_case(short_id))
 }
 
+/// Sorted allowlist of 19 Pfam-A verified thioredoxin-clan (`CL0172`), disulfide-bond oxidase,
+/// and pyridine nucleotide-disulfide oxidoreductase redox-fold families whose vicinal `C-x-x-C` /
+/// flavoprotein `C-x-x-x-x-C` disulfides act as catalytic thiol-disulfide redox active sites
+/// (`A3`, `INV-W9B-5`). Strictly excludes non-redox folds (e.g., `DPP4` `PF18811`/`PF00930`/
+/// `PF00326`, `Glyco_hydro_4` `PF02056`, `CdhC` `PF03598`).
+const PFAM_REDOX_CXXC_FOLD_FAMILIES: &[(&str, &str)] = &[
+    ("PF00070", "Pyr_redox"),
+    ("PF00085", "Thioredoxin"),
+    ("PF00462", "Glutaredoxin"),
+    ("PF00578", "AhpC-TSA"),
+    ("PF01323", "DSBA"),
+    ("PF02600", "DsbB"),
+    ("PF02852", "Pyr_redox_dim"),
+    ("PF04777", "Erv1_Alr"),
+    ("PF05768", "Glutaredoxin2"),
+    ("PF07992", "Pyr_redox_2"),
+    ("PF08534", "Redoxin"),
+    ("PF10417", "1-cysPrx_C"),
+    ("PF13098", "Thioredoxin_2"),
+    ("PF13192", "Thioredoxin_3"),
+    ("PF13462", "Thioredoxin_4"),
+    ("PF13848", "Thioredoxin_6"),
+    ("PF13899", "Thioredoxin_7"),
+    ("PF13905", "Thioredoxin_8"),
+    ("PF14595", "Thioredoxin_9"),
+];
+
+fn is_pfam_redox_cxxc_token(tok: &str) -> bool {
+    let base = tok.split('.').next().unwrap_or(tok);
+    if base.is_empty() {
+        return false;
+    }
+    if base.eq_ignore_ascii_case("CL0172") {
+        return true;
+    }
+    if base.len() == 7
+        && base.as_bytes()[0].eq_ignore_ascii_case(&b'P')
+        && base.as_bytes()[1].eq_ignore_ascii_case(&b'F')
+        && base.as_bytes()[2..].iter().all(u8::is_ascii_digit)
+    {
+        let mut upper = [0u8; 7];
+        upper[0] = b'P';
+        upper[1] = b'F';
+        upper[2..7].copy_from_slice(&base.as_bytes()[2..7]);
+        let Ok(key) = core::str::from_utf8(&upper) else {
+            return false;
+        };
+        return PFAM_REDOX_CXXC_FOLD_FAMILIES
+            .binary_search_by_key(&key, |&(acc, _)| acc)
+            .is_ok();
+    }
+    PFAM_REDOX_CXXC_FOLD_FAMILIES
+        .iter()
+        .any(|&(_, short_id)| tok.eq_ignore_ascii_case(short_id))
+}
+
+/// Returns `true` iff `family_name` (accession, versioned accession, Pfam short ID, or formatted
+/// `"PFxxxxx (Name)"` label) matches Pfam clan `CL0172` or one of the 19 verified Pfam-A
+/// catalytic thiol-disulfide redox-fold families (`A3`, `INV-W9B-5`).
+#[must_use]
+pub fn is_pfam_redox_cxxc_fold(family_name: &str) -> bool {
+    let trimmed = family_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    is_pfam_redox_cxxc_token(trimmed)
+        || trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-')
+            .any(is_pfam_redox_cxxc_token)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

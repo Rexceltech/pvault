@@ -1,0 +1,665 @@
+//! Wave 9b deterministic unit tests covering `A1`, `A8 #1–4`, `A4`, `B2`, `A2`, `A3`, `A5`,
+//! `A6`, and `A9 #1` (`INV-W9B-1` through `INV-W9B-6`).
+
+use crate::audit_ledger::{
+    AuditCheckStatus, AuditScope, EpistemicLedgerContext, finalize_epistemic_ledger,
+};
+use crate::chain_eval::biology::IgBiologyClass;
+use crate::chain_eval::motifs::{
+    ContextualMotifContext, ExpPdbCoverageAuthority, partition_chain_motifs,
+};
+use crate::cys_partition::{Cysteine3dPartition, Cysteine3dPartitionInput, RedoxCxxcPolicy};
+use crate::diagnostics::multimer::{
+    CofactorApoAuthority, ComplexCofactorDiagContext, ExcisedActiveSiteState,
+    emit_complex_cofactor_diagnostics,
+};
+use crate::diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
+use crate::dto::{
+    ChainSurfaceAuditDto, CofactorProvenance, ConstructAuditReportDto, ConstructDomainSource,
+    ConstructDomainSpanDto, Structure3dCoverageTier,
+};
+use crate::structural_model::{Domain3dModality, ExpAtomicTier, PocketOccupancyAuthority};
+use crate::tests::fixtures::{
+    assert_coherent, cspan, default_surface_audit, make_minimal_chain_dto, parse_res,
+};
+use crate::{CofactorClass, ConstructAuditQuery, VaultAuditExt};
+use pvault_core::biophysics::{
+    ConstructCompartmentIntent, EffectiveExpressionHost, ExpressionHost, MembraneNTermTopology,
+    Tm3dSlabEvidence,
+};
+use pvault_core::dna::DnaInputMode;
+use pvault_core::epistasis::{
+    ConstructMutationEvent, PerResidue3dSiteTrack, Residue3dSiteEntry, Site1dFlags,
+};
+use pvault_core::prosite::{MatchedCatalogMotifDto, MotifCatalogSource, MotifCategory};
+use pvault_core::types::{CofactorCode, ConstructPos1, PolypeptideSlice, TopologyMode};
+use pvault_query::reader::VaultReader;
+use pvault_query::service::VaultService;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
+use std::io::Cursor;
+use std::sync::Arc;
+
+fn make_domain(id: &str, name: &str, start: u16, end: u16) -> ConstructDomainSpanDto {
+    ConstructDomainSpanDto {
+        span: cspan(start, end),
+        source: ConstructDomainSource::PfamPdom,
+        label: format!("{id} ({name})"),
+    }
+}
+
+fn make_tiny_vault_service(seq: &str) -> (tempfile::TempDir, VaultService<LocalMmapStorage>) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID W9B_TEST\nW9B_CENT {seq}\n//\n");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse sto");
+    let vault_path = tmp.path().join("w9b.pvault");
+    writer.finish(&vault_path).expect("finish pv");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open reader"),
+    );
+    (tmp, VaultService::new(reader))
+}
+
+#[test]
+fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
+    // 1. A1 + A8 #2: `COFACTOR_CHECK_SKIPPED` wording distinguishes `ExperimentalHighResApo`
+    //    vs. `UnverifiedOrPredicted`, and `ExcisedActiveSiteState::Disrupted` suppresses it.
+    let mut sink_apo = crate::diagnostics::DiagnosticSink::new();
+    emit_complex_cofactor_diagnostics(
+        &[],
+        ComplexCofactorDiagContext {
+            apo_authority: CofactorApoAuthority::ExperimentalHighResApo,
+            excised_active_site: ExcisedActiveSiteState::None,
+        },
+        &mut sink_apo,
+    );
+    let apo_skips: Vec<_> = sink_apo
+        .into_emissions()
+        .into_iter()
+        .filter_map(|e| e.as_skipped().cloned())
+        .collect();
+    assert_eq!(apo_skips.len(), 1);
+    assert_eq!(apo_skips[0].code, AuditSkippedCode::CofactorCheckSkipped);
+    assert!(
+        apo_skips[0]
+            .reason
+            .contains("Experimental high-resolution apo crystal"),
+        "ExperimentalHighResApo must use distinct apo-crystal wording: {}",
+        apo_skips[0].reason
+    );
+
+    let mut sink_unver = crate::diagnostics::DiagnosticSink::new();
+    emit_complex_cofactor_diagnostics(
+        &[],
+        ComplexCofactorDiagContext {
+            apo_authority: CofactorApoAuthority::UnverifiedOrPredicted,
+            excised_active_site: ExcisedActiveSiteState::None,
+        },
+        &mut sink_unver,
+    );
+    let unver_skips: Vec<_> = sink_unver
+        .into_emissions()
+        .into_iter()
+        .filter_map(|e| e.as_skipped().cloned())
+        .collect();
+    assert_eq!(unver_skips.len(), 1);
+    assert!(
+        unver_skips[0]
+            .reason
+            .contains("no high-resolution unoccupied experimental apo crystal"),
+        "UnverifiedOrPredicted must use distinct unverified wording: {}",
+        unver_skips[0].reason
+    );
+
+    // Disrupted active site suppresses COFACTOR_CHECK_SKIPPED (`A1`).
+    let mut sink_disrupted = crate::diagnostics::DiagnosticSink::new();
+    emit_complex_cofactor_diagnostics(
+        &[],
+        ComplexCofactorDiagContext {
+            apo_authority: CofactorApoAuthority::ExperimentalHighResApo,
+            excised_active_site: ExcisedActiveSiteState::Disrupted,
+        },
+        &mut sink_disrupted,
+    );
+    assert!(
+        sink_disrupted.into_emissions().is_empty(),
+        "A1: disrupted active site must suppress COFACTOR_CHECK_SKIPPED"
+    );
+}
+
+#[test]
+fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
+    // 2. A8 #3: Explicit `host: Some(EColi)` + native non-canonical Sec/SPI SP (human EPO-like)
+    //    sets `leader_and_host == Partial` + emits chain-scoped `HOST_COMPATIBILITY_SKIPPED`.
+    let epo_like = "MGVHECPAWLWLLLSLLSLPLGLPVLGAPPRLICDSRVLERYLLEAKEAENITTGCAEHCSLNENITVPDTKVNFYAWKRMEVGQQAVEVWQGLALLSEAVLRGQALLVNSSQPWEPLQLHVDKAVSGLRSLTTLLRALGAQKEAISPPDAASAAPLRTITADTFRKLFRVYSNFLRGKLKLYTGEACRTGDR";
+    let (_tmp, svc) = make_tiny_vault_service(epo_like);
+    let mut q_epo = ConstructAuditQuery::new(epo_like);
+    q_epo.intent = ConstructCompartmentIntent::Secreted;
+    q_epo.host = Some(ExpressionHost::EColi);
+    let rep_epo = svc.audit_construct(&q_epo).expect("epo-like audit");
+    assert_coherent(&rep_epo, "wave9b_a8_3_native_sp_ecoli");
+    assert!(
+        rep_epo.chains[0].has_signal_peptide,
+        "EPO-like sequence must have detected native SP"
+    );
+    assert_eq!(
+        rep_epo.audit_checks.leader_and_host,
+        AuditCheckStatus::Partial,
+        "A8 #3: explicit host + native non-canonical SP must set leader_and_host = Partial"
+    );
+    assert!(
+        rep_epo.skipped.iter().any(|s| {
+            s.code == AuditSkippedCode::HostCompatibilitySkipped && s.chain_id == Some(1)
+        }),
+        "A8 #3: explicit host + native non-canonical SP must emit chain-scoped HOST_COMPATIBILITY_SKIPPED: {:?}",
+        rep_epo.skipped
+    );
+
+    // 3. A8 #4: Partial 3D coverage upgrades `disulfides_and_surface_3d` to `Partial` + emits
+    //    `TemplateCaveatSkipped` while preserving `EXPOSED_FREE_CYSTEINE_3D` in `observations[]`.
+    let p53_res = parse_res(&"A".repeat(200));
+    let mut ch_p53 = make_minimal_chain_dto(&p53_res);
+    ch_p53.evidence_coverage.structure_3d = Structure3dCoverageTier::Partial;
+    ch_p53.surface_audit = Some(ChainSurfaceAuditDto {
+        template_coverage_pct: Some(59),
+        ..default_surface_audit()
+    });
+    let mut report = ConstructAuditReportDto::default();
+    report.chains.push(ch_p53);
+    report
+        .observations
+        .push(crate::AuditObservationDto::for_chain(
+            0,
+            vec![cspan(120, 120)],
+            AuditObservationCode::ExposedFreeCysteine3d,
+            "1 exposed free cysteine".to_owned(),
+        ));
+    finalize_epistemic_ledger(
+        &mut report,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::SingleConstructFull,
+            valid_1d_chain_count: 1,
+            any_experimental_cofactor_authority: false,
+        },
+    );
+    assert_eq!(
+        report.audit_checks.disulfides_and_surface_3d,
+        AuditCheckStatus::Partial,
+        "A8 #4: Partial 3D coverage must set disulfides_and_surface_3d = Partial"
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::TemplateCaveatSkipped),
+        "A8 #4: Partial 3D coverage must emit TemplateCaveatSkipped witness"
+    );
+    assert!(
+        report
+            .observations
+            .iter()
+            .any(|o| o.code == AuditObservationCode::ExposedFreeCysteine3d),
+        "A8 #4: Partial 3D ledger must preserve EXPOSED_FREE_CYSTEINE_3D observations"
+    );
+    assert!(
+        !report
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::MultimerPairingSkipped),
+        "A8 #1: Monomer must never emit MULTIMER_PAIRING_SKIPPED"
+    );
+    assert_coherent(&report, "wave9b_partial_3d_ledger");
+}
+
+#[test]
+fn wave9b_a4_dna_partial_orf_coverage_frameshift_vs_negative_controls() {
+    let mut cds = String::from("ATG");
+    for i in 0..92 {
+        cds.push_str(match i % 4 {
+            0 => "GCT",
+            1 => "CTG",
+            2 => "GAA",
+            _ => "AAA",
+        });
+    }
+    cds.push_str("TAA");
+    assert_eq!(cds.len(), 282);
+
+    let (_tmp, svc) = make_tiny_vault_service(&"ALEK".repeat(23));
+
+    // Positive control: true frameshift (1-bp deletion at bp 90 followed by multiple shifted stops
+    // so there is NO uninterrupted coding continuation -> no INTERNAL_STOP_CODON, discards >60%
+    // of >=150 bp DNA under `LongestOrf` -> emits `PARTIAL_DNA_ORF_COVERAGE`).
+    let mut frameshifted = String::new();
+    frameshifted.push_str(&cds[..90]);
+    frameshifted.push_str("TAGGCTTAAGCTTGA"); // multiple shifted stops
+    frameshifted.push_str(&"GCTTAAGCTGCT".repeat(14)); // 168 bp frameshifted junk with periodic stops
+    let mut q_fs = ConstructAuditQuery::new(&frameshifted);
+    q_fs.dna_input_mode = DnaInputMode::LongestOrf;
+    let rep_fs = svc.audit_construct(&q_fs).expect("frameshift audit");
+    assert_coherent(&rep_fs, "wave9b_a4_frameshift");
+    assert!(
+        rep_fs.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage),
+        "A4: frameshift discarding >35% of >=150 bp DNA must emit PARTIAL_DNA_ORF_COVERAGE: obs={:?} conf={:?}",
+        rep_fs.observations,
+        rep_fs.conflicts
+    );
+    assert!(
+        !rep_fs.has_conflict_code(AuditConflictCode::InternalStopCodon),
+        "A4: frameshift under LongestOrf must not simultaneously emit INTERNAL_STOP_CODON"
+    );
+
+    // Negative control 0: in-frame single premature stop before uninterrupted continuation fires
+    // `INTERNAL_STOP_CODON` and MUST NOT double-fire `PARTIAL_DNA_ORF_COVERAGE`.
+    let mut single_stop = String::new();
+    single_stop.push_str(&cds[..90]);
+    single_stop.push_str("TAG");
+    single_stop.push_str(&"GCT".repeat(62));
+    let mut q_stop = ConstructAuditQuery::new(&single_stop);
+    q_stop.dna_input_mode = DnaInputMode::LongestOrf;
+    let rep_stop = svc.audit_construct(&q_stop).expect("single stop audit");
+    assert_coherent(&rep_stop, "wave9b_a4_single_stop");
+    assert!(rep_stop.has_conflict_code(AuditConflictCode::InternalStopCodon));
+    assert!(!rep_stop.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+
+    // Negative control 1: full-length CDS (100% retained).
+    let mut q_full = ConstructAuditQuery::new(&cds);
+    q_full.dna_input_mode = DnaInputMode::LongestOrf;
+    let rep_full = svc.audit_construct(&q_full).expect("full cds audit");
+    assert_coherent(&rep_full, "wave9b_a4_full_cds");
+    assert!(!rep_full.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+
+    // Negative control 2: short < 150 bp DNA.
+    let short_dna = format!("ATG{}TAG{}", "GCT".repeat(15), "CCC".repeat(25));
+    assert!(short_dna.len() < 150);
+    let mut q_short = ConstructAuditQuery::new(&short_dna);
+    q_short.dna_input_mode = DnaInputMode::LongestOrf;
+    let rep_short = svc.audit_construct(&q_short).expect("short dna audit");
+    assert_coherent(&rep_short, "wave9b_a4_short_dna");
+    assert!(!rep_short.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+
+    // Negative control 3: `Frame1` mode.
+    let mut q_f1 = ConstructAuditQuery::new(&frameshifted);
+    q_f1.dna_input_mode = DnaInputMode::Frame1;
+    let rep_f1 = svc.audit_construct(&q_f1).expect("frame1 audit");
+    assert_coherent(&rep_f1, "wave9b_a4_frame1");
+    assert!(!rep_f1.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+}
+
+#[test]
+fn wave9b_b2_a2_pocket_occupancy_authority_and_ps00107_kinase_atp_gating() {
+    assert_eq!(core::mem::size_of::<PocketOccupancyAuthority>(), 1);
+    assert_eq!(core::mem::size_of::<ExpAtomicTier>(), 1);
+
+    let drug = CofactorCode::from_ascii_const(b"STI");
+    let sugar = CofactorCode::from_ascii_const(b"NAG");
+    assert_eq!(
+        PocketOccupancyAuthority::from_bound_cofactors(&[drug]),
+        PocketOccupancyAuthority::InhibitorOccupied
+    );
+    assert_eq!(
+        PocketOccupancyAuthority::from_bound_cofactors(&[sugar]),
+        PocketOccupancyAuthority::ApoUnoccupied
+    );
+    let mod_drug = Domain3dModality::ExperimentalAtomic {
+        tier: ExpAtomicTier::ApoNegativeCapable(PocketOccupancyAuthority::InhibitorOccupied),
+        heteromeric: false,
+    };
+    let mod_apo = Domain3dModality::ExperimentalAtomic {
+        tier: ExpAtomicTier::ApoNegativeCapable(PocketOccupancyAuthority::ApoUnoccupied),
+        heteromeric: false,
+    };
+    assert!(
+        !mod_drug.can_assert_apo_negative_cofactor(),
+        "B2: inhibitor-occupied crystal must NOT assert apo-negative cofactor authority"
+    );
+    assert!(
+        mod_apo.can_assert_apo_negative_cofactor(),
+        "B2: truly unoccupied apo crystal must keep apo-negative cofactor authority"
+    );
+}
+
+#[test]
+fn wave9b_a2_ps00107_active_kinase_atp_gating_and_controls() {
+    // A2: `PS00107` (`kinase_gly_loop`) requires kinase Pfam + active catalytic motif + no high-res apo veto.
+    let seq = parse_res(&"ACDEFGHIKLMNPQRSTVWY".repeat(13));
+    let poly = PolypeptideSlice::full_length(&seq);
+    let matched_active = vec![
+        MatchedCatalogMotifDto {
+            handle: "kinase_gly_loop".to_owned(),
+            id: "PS00107".to_owned(),
+            secondary_id: None,
+            name: "PROTEIN_KINASE_ATP".to_owned(),
+            pattern: "[LIV]-G-{P}-G-{P}-[FYWMGSTNH]-[SGA]-{PW}-[LIVCAT]-{PD}-x-[GSTACLIVMFY]-x(5,18)-[LIVMFYWCSTAR]-[AIVP]-[LIVMFAGCKR]-K".to_owned(),
+            category: MotifCategory::Catalytic,
+            category_label: "Catalytic".to_owned(),
+            source: MotifCatalogSource::Prosite,
+            description: "Protein kinases ATP-binding region signature".to_owned(),
+            is_3di: false,
+            high_frequency: false,
+            spans: vec![cspan(20, 45)],
+        },
+        MatchedCatalogMotifDto {
+            handle: "kinase_tyr_hrd".to_owned(),
+            id: "PS00109".to_owned(),
+            secondary_id: None,
+            name: "PROTEIN_KINASE_TYR".to_owned(),
+            pattern: "[LIVMFYC]-x-[HY]-x-D-[LIVMFY]-K-x(2)-N-[LIVMFYCT](3)".to_owned(),
+            category: MotifCategory::Catalytic,
+            category_label: "Catalytic".to_owned(),
+            source: MotifCatalogSource::Prosite,
+            description: "Tyrosine protein kinases specific active-site signature".to_owned(),
+            is_3di: false,
+            high_frequency: false,
+            spans: vec![cspan(130, 142)],
+        },
+    ];
+    let ctx_active = ContextualMotifContext {
+        construct_slice: poly,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        effective_host: EffectiveExpressionHost::Unspecified,
+        has_signal_peptide: false,
+        sp_cleavage_pos: None,
+        tm_helices: 0,
+        raw_membrane_n_term_topology: MembraneNTermTopology::default(),
+        target_core_bounds: None,
+        mature_span: None,
+        topology_spans: &[],
+        atoms0: None,
+        gap_runs: &[],
+        projection: None,
+        refuted_3d_metal_spans: &[],
+        metal_coordinated_residues: &[],
+        disulfide_bonded_residues: &[],
+        redox_occupied_cys_1based: &[],
+        exp_pdb_authority: ExpPdbCoverageAuthority::None,
+        verified_3d_cofactors: &[],
+        pdom_sea_spans: &[],
+        pdom_znf_spans: &[],
+        pdom_cofactors: &[],
+        has_cytochrome_c_pdom: false,
+        has_kinase_domain_pdom: true,
+        ig_class: IgBiologyClass::None,
+        domains: &[],
+    };
+    let part_active = partition_chain_motifs(&matched_active, &ctx_active);
+    assert!(
+        part_active.cofactors.iter().any(|c| {
+            c.label == "ATP"
+                && c.cofactor_class == CofactorClass::ReversibleCatalyticSubstrate
+                && c.provenance == CofactorProvenance::Motif1d
+        }),
+        "A2: active kinase (has_kinase_domain_pdom + PS00107 + PS00109) must emit Motif1d ATP: {:?}",
+        part_active.cofactors
+    );
+
+    // Negative control A: catalytically dead pseudokinase (PS00107 only, NO HRD/DFG).
+    let part_pseudo = partition_chain_motifs(&matched_active[..1], &ctx_active);
+    assert!(
+        !part_pseudo.cofactors.iter().any(|c| c.label == "ATP"),
+        "A2: pseudokinase without HRD/DFG must NOT emit ATP"
+    );
+
+    // Negative control B: non-kinase Pfam.
+    let ctx_non_kinase = ContextualMotifContext {
+        has_kinase_domain_pdom: false,
+        ..ctx_active
+    };
+    let part_non_kinase = partition_chain_motifs(&matched_active, &ctx_non_kinase);
+    assert!(
+        !part_non_kinase.cofactors.iter().any(|c| c.label == "ATP"),
+        "A2: non-kinase Pfam must NOT emit ATP"
+    );
+
+    // Negative control C: high-res unoccupied apo crystal vetoes 1D ATP hint.
+    let ctx_apo = ContextualMotifContext {
+        exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
+        ..ctx_active
+    };
+    let part_apo = partition_chain_motifs(&matched_active, &ctx_apo);
+    assert!(
+        !part_apo.cofactors.iter().any(|c| c.label == "ATP"),
+        "A2: HighResApoAuthority must veto 1D PS00107 ATP hint"
+    );
+}
+
+#[test]
+fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
+    assert_eq!(core::mem::size_of::<RedoxCxxcPolicy>(), 1);
+
+    let trx_dom = [make_domain("PF00085", "Thioredoxin", 1, 108)];
+    assert_eq!(
+        RedoxCxxcPolicy::resolve(&trx_dom, &[], &[], &[]),
+        RedoxCxxcPolicy::RedoxFoldAnnotated
+    );
+    let flavo_dom = [make_domain("PF00070", "Pyr_redox", 1, 200)];
+    assert_eq!(
+        RedoxCxxcPolicy::resolve(&flavo_dom, &[], &[], &[]),
+        RedoxCxxcPolicy::FlavoproteinRedoxFold
+    );
+    let dpp4_dom = [
+        make_domain("PF18811", "DPP_IV_N", 1, 200),
+        make_domain("PF00930", "DPPIV_N", 201, 500),
+        make_domain("PF00326", "Peptidase_S9", 501, 760),
+    ];
+    assert_eq!(
+        RedoxCxxcPolicy::resolve(&dpp4_dom, &[], &[], &[]),
+        RedoxCxxcPolicy::NonRedoxFold
+    );
+    let wcgpc = parse_res("AAAAWCGPCAAAA");
+    let clsc = parse_res("AAAACLSCAAAA");
+    assert_eq!(
+        RedoxCxxcPolicy::resolve(&[], &[], &[], &wcgpc),
+        RedoxCxxcPolicy::RedoxFoldAnnotated
+    );
+    assert_eq!(
+        RedoxCxxcPolicy::resolve(&[], &[], &[], &clsc),
+        RedoxCxxcPolicy::NonRedoxFold
+    );
+
+    let mut dpp4_seq = "A".repeat(40);
+    dpp4_seq.replace_range(9..13, "CLSC");
+    let dpp4_res = parse_res(&dpp4_seq);
+    let modeled = vec![true; dpp4_res.len()];
+    let not_abstained = vec![false; dpp4_res.len()];
+    let no_inter = vec![false; dpp4_res.len()];
+    let dpp4_pair = pvault_3d::DisulfideCysPairDto {
+        res_i_1based: ConstructPos1::new(10).expect("10"),
+        res_j_1based: ConstructPos1::new(13).expect("13"),
+        cb_distance_a: 3.9,
+        ca_distance_a: 5.5,
+    };
+    let part_dpp4 = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+        expressed_residues: &dpp4_res,
+        mature_span: cspan(1, 40),
+        modeled_mask: &modeled,
+        abstained_low_res_mask: &not_abstained,
+        metal_coordinated_positions: &[],
+        interchain_disulfide_mask: &no_inter,
+        raw_disulfide_pairs: &[dpp4_pair],
+        raw_exposed_free_cys: &[],
+        redox_policy: RedoxCxxcPolicy::NonRedoxFold,
+    });
+    assert_eq!(part_dpp4.catalytic_cxxc_pairs_count, 0);
+    assert_eq!(part_dpp4.disulfide_pairs.len(), 1);
+    assert_eq!(
+        part_dpp4.disulfide_cys_masked_count(ConstructCompartmentIntent::Secreted),
+        2
+    );
+    assert_eq!(
+        part_dpp4.disulfide_cys_masked_count(ConstructCompartmentIntent::Cytosolic),
+        0
+    );
+
+    let part_trx = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+        expressed_residues: &dpp4_res,
+        mature_span: cspan(1, 40),
+        modeled_mask: &modeled,
+        abstained_low_res_mask: &not_abstained,
+        metal_coordinated_positions: &[],
+        interchain_disulfide_mask: &no_inter,
+        raw_disulfide_pairs: &[dpp4_pair],
+        raw_exposed_free_cys: &[],
+        redox_policy: RedoxCxxcPolicy::RedoxFoldAnnotated,
+    });
+    assert_eq!(part_trx.catalytic_cxxc_pairs_count, 1);
+}
+
+#[test]
+fn wave9b_a5_disulfide_only_non_titratable_cys_excludes_metal_thiolates() {
+    // A5: 6 metal-coordinated Cys (`ADH1B`-like) -> `disulfide_cys_masked_count == 0` under all intents.
+    let adh_res = parse_res("ACAAACAAACAAACAAACAAACAAA");
+    let adh_modeled = vec![true; adh_res.len()];
+    let adh_false = vec![false; adh_res.len()];
+    let metal_cys: Vec<ConstructPos1> = [2u16, 6, 10, 14, 18, 22]
+        .into_iter()
+        .map(|p| ConstructPos1::new(p).expect("pos"))
+        .collect();
+    let part_adh = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+        expressed_residues: &adh_res,
+        mature_span: cspan(1, 25),
+        modeled_mask: &adh_modeled,
+        abstained_low_res_mask: &adh_false,
+        metal_coordinated_positions: &metal_cys,
+        interchain_disulfide_mask: &adh_false,
+        raw_disulfide_pairs: &[],
+        raw_exposed_free_cys: &[],
+        redox_policy: RedoxCxxcPolicy::NonRedoxFold,
+    });
+    assert_eq!(part_adh.metal_coordinated_cysteines_count, 6);
+    assert_eq!(
+        part_adh.disulfide_cys_masked_count(ConstructCompartmentIntent::Cytosolic),
+        0
+    );
+    assert_eq!(
+        part_adh.disulfide_cys_masked_count(ConstructCompartmentIntent::Secreted),
+        0
+    );
+    assert_eq!(
+        part_adh.disulfide_cys_masked_count(ConstructCompartmentIntent::Membrane),
+        0
+    );
+}
+
+#[test]
+fn wave9b_a6_rebase_site_track_preserves_disulfide_partners_and_chromophore_flag() {
+    let mut entries = vec![Residue3dSiteEntry::default(); 20];
+    entries[4].flags = Site1dFlags::DISULFIDE;
+    entries[4].disulfide_partner_pos1 = ConstructPos1::new(12);
+    entries[11].flags = Site1dFlags::DISULFIDE;
+    entries[11].disulfide_partner_pos1 = ConstructPos1::new(5);
+    entries[18].flags = Site1dFlags::COVALENT_PTM_CHROMOPHORE;
+    entries[18].disulfide_partner_pos1 = ConstructPos1::new(20);
+    let mut track = PerResidue3dSiteTrack { entries };
+    crate::structural_model::rebase_site_track(&mut track, 10, 29);
+    assert_eq!(track.entries.len(), 29);
+    assert_eq!(
+        track.entries[14].disulfide_partner_pos1,
+        ConstructPos1::new(22),
+        "A6: partner pos 12 + offset 10 must shift to 22"
+    );
+    assert_eq!(
+        track.entries[21].disulfide_partner_pos1,
+        ConstructPos1::new(15),
+        "A6: symmetric partner pos 5 + offset 10 must shift to 15"
+    );
+    assert_eq!(
+        track.entries[28].disulfide_partner_pos1, None,
+        "A6: partner pos 20 + offset 10 = 30 > max_len(29) must clear to None"
+    );
+    assert!(
+        track.entries[28]
+            .flags
+            .contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)
+    );
+
+    let ev_y66a = [ConstructMutationEvent::Sub {
+        pos1: ConstructPos1::new(29).expect("29"),
+    }];
+    assert!(track.all_events_hit_site_flag_aligned(
+        &ev_y66a,
+        29,
+        0,
+        29,
+        Site1dFlags::COVALENT_PTM_CHROMOPHORE,
+    ));
+    let ev_mixed = [
+        ev_y66a[0],
+        ConstructMutationEvent::Sub {
+            pos1: ConstructPos1::new(15).expect("15"),
+        },
+    ];
+    assert!(!track.all_events_hit_site_flag_aligned(
+        &ev_mixed,
+        29,
+        0,
+        29,
+        Site1dFlags::COVALENT_PTM_CHROMOPHORE,
+    ));
+    let ev_ins_only = [ConstructMutationEvent::InsJunction {
+        after_pos1: 28,
+        inserted_len: 1,
+    }];
+    assert!(!track.all_events_hit_site_flag_aligned(
+        &ev_ins_only,
+        29,
+        0,
+        29,
+        Site1dFlags::COVALENT_PTM_CHROMOPHORE,
+    ));
+}
+
+#[test]
+fn wave9b_a9_1_afdb_auxiliary_membrane_slab_channel_label() {
+    use pvault_core::biophysics::{
+        DecisionCostProfile, TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext,
+        fuse_single_tm_helix_posterior, project_tm_helix_diagnostic_evidence,
+    };
+
+    let primary_eval = fuse_single_tm_helix_posterior(
+        TmHelixEvidenceInput {
+            hessa_dg_kcal: -1.5,
+            domain_context: TmHelixDomainContext::default(),
+            slab_3d: Tm3dSlabEvidence::CorroboratedByBundleSlab,
+            insertion_context: TmInsertionContext::Standalone,
+        },
+        DecisionCostProfile::default(),
+    );
+    let afdb_eval = fuse_single_tm_helix_posterior(
+        TmHelixEvidenceInput {
+            hessa_dg_kcal: -1.5,
+            domain_context: TmHelixDomainContext::default(),
+            slab_3d: Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab,
+            insertion_context: TmInsertionContext::Standalone,
+        },
+        DecisionCostProfile::default(),
+    );
+    assert!((primary_eval.p_tm - afdb_eval.p_tm).abs() < 1e-6);
+    let primary_dto = project_tm_helix_diagnostic_evidence(&primary_eval);
+    let afdb_dto = project_tm_helix_diagnostic_evidence(&afdb_eval);
+    assert!(
+        primary_dto
+            .evidence_terms
+            .iter()
+            .any(|t| t.source == "3d_lipid_belt")
+    );
+    assert!(
+        afdb_dto
+            .evidence_terms
+            .iter()
+            .any(|t| t.source == "afdb_3d_lipid_belt")
+    );
+    assert!(
+        !afdb_dto
+            .evidence_terms
+            .iter()
+            .any(|t| t.source == "3d_lipid_belt")
+    );
+    assert!(Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab.is_corroborated());
+    assert!(Tm3dSlabEvidence::CorroboratedByBundleSlab.is_corroborated());
+    assert!(!Tm3dSlabEvidence::Unmodeled.is_corroborated());
+}

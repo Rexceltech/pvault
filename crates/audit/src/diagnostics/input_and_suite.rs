@@ -114,6 +114,15 @@ pub(crate) enum InputValidationFinding {
         evidence: ForwardMissingAtgEvidence,
         transl_table: DnaTranslTable,
     },
+    DnaPartialOrfCoverage {
+        chain_id: u32,
+        header: String,
+        residues_len: usize,
+        coverage: pvault_core::dna::DnaOrfCoverageSummary,
+        cds_start_bp1: u32,
+        cds_end_bp1: u32,
+        frame: DnaReadingFrame,
+    },
     InternalStopCodons {
         origin: SequenceOrigin,
         chain_id: u32,
@@ -730,10 +739,71 @@ fn format_ambiguity_or_length_obs(finding: &InputValidationFinding) -> Option<Au
     }
 }
 
+fn format_dna_input_observation(finding: &InputValidationFinding) -> Option<AuditObservationDto> {
+    match finding {
+        InputValidationFinding::DnaReverseStrandOrfSelected {
+            chain_id,
+            header,
+            residues_len,
+            frame,
+            cds_start_bp1,
+            cds_end_bp1,
+        } => Some(format_dna_reverse_strand_orf_obs(
+            *chain_id,
+            header,
+            *residues_len,
+            *frame,
+            *cds_start_bp1,
+            *cds_end_bp1,
+        )),
+        InputValidationFinding::DnaAltStartCodonUsed {
+            chain_id,
+            header,
+            residues_len,
+            start_codon,
+            transl_table,
+            cds_start_bp1,
+            frame,
+        } => Some(format_dna_alt_start_codon_used_obs(
+            *chain_id,
+            header,
+            *residues_len,
+            *start_codon,
+            *transl_table,
+            *cds_start_bp1,
+            *frame,
+        )),
+        InputValidationFinding::DnaPartialOrfCoverage {
+            chain_id,
+            header,
+            residues_len,
+            coverage,
+            cds_start_bp1,
+            cds_end_bp1,
+            frame,
+        } => Some(AuditObservationDto::for_chain(
+            *chain_id,
+            Vec::new(),
+            AuditObservationCode::PartialDnaOrfCoverage,
+            format!(
+                "Translated longest ORF for DNA chain '{header}' ({residues_len} aa, frame {:+}, bp {cds_start_bp1}..={cds_end_bp1}) retained only {}/{} bp ({}% coverage; {}% discarded); verify for a frameshift insertion/deletion or unannotated flanking plasmid/UTR sequence.",
+                frame.as_i8(),
+                coverage.cds_bp_len,
+                coverage.input_dna_bp,
+                coverage.retained_pct,
+                coverage.discarded_pct,
+            ),
+        )),
+        _ => None,
+    }
+}
+
 fn format_input_validation_observation(
     finding: &InputValidationFinding,
 ) -> Option<AuditObservationDto> {
-    if let Some(obs) = format_ambiguity_or_length_obs(finding) {
+    if let Some(obs) =
+        format_ambiguity_or_length_obs(finding).or_else(|| format_dna_input_observation(finding))
+    {
         return Some(obs);
     }
     match finding {
@@ -796,38 +866,6 @@ fn format_input_validation_observation(
             *dup_len,
             *first_len,
         )),
-        InputValidationFinding::DnaReverseStrandOrfSelected {
-            chain_id,
-            header,
-            residues_len,
-            frame,
-            cds_start_bp1,
-            cds_end_bp1,
-        } => Some(format_dna_reverse_strand_orf_obs(
-            *chain_id,
-            header,
-            *residues_len,
-            *frame,
-            *cds_start_bp1,
-            *cds_end_bp1,
-        )),
-        InputValidationFinding::DnaAltStartCodonUsed {
-            chain_id,
-            header,
-            residues_len,
-            start_codon,
-            transl_table,
-            cds_start_bp1,
-            frame,
-        } => Some(format_dna_alt_start_codon_used_obs(
-            *chain_id,
-            header,
-            *residues_len,
-            *start_codon,
-            *transl_table,
-            *cds_start_bp1,
-            *frame,
-        )),
         InputValidationFinding::AuditInputTruncated { raw_chain_count } => {
             Some(format_audit_input_truncated_obs(*raw_chain_count))
         }
@@ -857,6 +895,7 @@ fn format_input_validation_finding(finding: &InputValidationFinding) -> Material
         | InputValidationFinding::TooShortPeptide { .. }
         | InputValidationFinding::DnaReverseStrandOrfSelected { .. }
         | InputValidationFinding::DnaAltStartCodonUsed { .. }
+        | InputValidationFinding::DnaPartialOrfCoverage { .. }
         | InputValidationFinding::AlignmentGapsStripped { .. }
         | InputValidationFinding::FastaColonSeparatorIgnored { .. }
         | InputValidationFinding::NonIupacCharactersStripped { .. }

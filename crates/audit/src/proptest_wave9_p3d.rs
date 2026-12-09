@@ -427,28 +427,26 @@ fn wave9_suite2_mixed_resolution_abstained_low_res_cys_partition_exact_conservat
     let mut abstained = vec![false; 35];
     abstained[24] = true; // pos 25 low-res abstained
 
-    let part = Cysteine3dPartition::partition(
-        &Cysteine3dPartitionInput {
-            expressed_residues: &seq,
-            mature_span: ConstructSpan1::from_raw_1based(1, 35).expect("span"),
-            modeled_mask: &modeled,
-            abstained_low_res_mask: &abstained,
-            metal_coordinated_positions: &[],
-            interchain_disulfide_mask: &[false; 35],
-            raw_disulfide_pairs: &[DisulfideCysPairDto {
-                res_i_1based: ConstructPos1::new(10).expect("p"),
-                res_j_1based: ConstructPos1::new(15).expect("p"),
-                cb_distance_a: 3.8,
-                ca_distance_a: 5.4,
-            }],
-            raw_exposed_free_cys: &[ExposedFreeCysDto {
-                residue_1based: ConstructPos1::new(20).expect("p"),
-                hse_up: 3,
-                coord_8a: 6,
-            }],
-        },
-        |_, _| false,
-    );
+    let part = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+        expressed_residues: &seq,
+        mature_span: ConstructSpan1::from_raw_1based(1, 35).expect("span"),
+        modeled_mask: &modeled,
+        abstained_low_res_mask: &abstained,
+        metal_coordinated_positions: &[],
+        interchain_disulfide_mask: &[false; 35],
+        raw_disulfide_pairs: &[DisulfideCysPairDto {
+            res_i_1based: ConstructPos1::new(10).expect("p"),
+            res_j_1based: ConstructPos1::new(15).expect("p"),
+            cb_distance_a: 3.8,
+            ca_distance_a: 5.4,
+        }],
+        raw_exposed_free_cys: &[ExposedFreeCysDto {
+            residue_1based: ConstructPos1::new(20).expect("p"),
+            hse_up: 3,
+            coord_8a: 6,
+        }],
+        redox_policy: crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+    });
     assert_eq!(part.mature_cys_count, 6);
     assert_eq!(part.unmodeled_mature_cys_count, 1);
     assert_eq!(part.disulfide_pairs_total_count, 1);

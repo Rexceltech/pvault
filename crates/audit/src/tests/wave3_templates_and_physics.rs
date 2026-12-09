@@ -216,7 +216,6 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
         Some(&surf),
         &SurfaceCysEvalContext {
             intent: ConstructCompartmentIntent::Secreted,
-            cofactors: &[],
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
             expressed_residues: &seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
@@ -229,6 +228,7 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
             total_mature_cys_count: 1,
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &[],
+            redox_policy: crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
         },
     );
     assert!(
@@ -644,7 +644,9 @@ fn wave3b_req1_domain3d_modality_exhaustive_capabilities_and_boundaries() {
     assert_eq!(
         m_300,
         Domain3dModality::ExperimentalAtomic {
-            tier: ExpAtomicTier::ApoNegativeCapable,
+            tier: ExpAtomicTier::ApoNegativeCapable(
+                crate::structural_model::PocketOccupancyAuthority::ApoUnoccupied,
+            ),
             heteromeric: false,
         }
     );
@@ -773,10 +775,7 @@ fn run_apo_znf_eval_fixture(
     use crate::surface_and_rescue::{
         PdomCompletenessContext, PrecomputedChainSpineCore, UnifiedDomain3dEvalInput,
     };
-    use pvault_core::biophysics::{
-        CleavageEvalOptions, compute_soluble_core_crop,
-        evaluate_cleavage_and_mature_profile_with_options,
-    };
+    use pvault_core::biophysics::compute_soluble_core_crop;
     use pvault_core::types::PolypeptideSlice;
 
     let acc = if source.is_experimental() {
@@ -795,11 +794,6 @@ fn run_apo_znf_eval_fixture(
     );
     let poly = PolypeptideSlice::full_length(residues);
     let crop = compute_soluble_core_crop(poly);
-    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
-        poly,
-        ConstructCompartmentIntent::Cytosolic,
-        CleavageEvalOptions::default(),
-    );
     let mut spine = crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(residues.len());
     spine.pre_resolved_3d = Some(Arc::clone(&p3d));
     spine.core = PrecomputedChainSpineCore::build(poly, Some(p3d.as_ref()));
@@ -838,9 +832,7 @@ fn run_apo_znf_eval_fixture(
         },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
-            intent: ConstructCompartmentIntent::Cytosolic,
             spine: &spine,
-            cargo_cleavage_profile: &cleavage,
             topology_spans: &crop.topology_spans,
             signal_peptide_cleavage_pos: crop.signal_peptide_cleavage_pos,
             has_signal_peptide: false,
@@ -848,7 +840,7 @@ fn run_apo_znf_eval_fixture(
             pdom: PdomCompletenessContext::default(),
             resolved_3d_mask: pvault_core::types::FrameMask::from_vec(vec![true; residues.len()]),
             single_track_fold_authority: None,
-            is_parent_anchored: false,
+            explicit_parent_residues: None,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
@@ -1048,10 +1040,7 @@ fn pdom_gap_fill_igg_spans() -> [crate::linkers_orthologs::LabeledDomainSpan; 2]
 #[test]
 fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
     use crate::structural_model::TemplateCoverKind;
-    use pvault_core::biophysics::{
-        CleavageEvalOptions, compute_soluble_core_crop,
-        evaluate_cleavage_and_mature_profile_with_options,
-    };
+    use pvault_core::biophysics::compute_soluble_core_crop;
     use pvault_core::types::PolypeptideSlice;
     let fc = "APELLGGPSVFLFPPKPKDTLMISRTPEVTCVVVDVSHEDPEVKFNWYVDGVEVHNAKTKPREEQYNSTYRVVSVLTVLHQDWLNGKEYKCKVSNKALPAPIEKTISKAKGQPR";
     let full_str = format!(
@@ -1106,11 +1095,6 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
     );
     let poly = PolypeptideSlice::full_length(&full_res);
     let crop = compute_soluble_core_crop(poly);
-    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
-        poly,
-        ConstructCompartmentIntent::Secreted,
-        CleavageEvalOptions::default(),
-    );
     let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     let unified = audit.evaluate_chain_domains_surface_and_rescue(
         crate::structural_model::AdmittedChainDomains {
@@ -1119,9 +1103,7 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
         },
         &crate::surface_and_rescue::UnifiedDomain3dEvalInput {
             construct_slice: poly,
-            intent: ConstructCompartmentIntent::Secreted,
             spine: &spine,
-            cargo_cleavage_profile: &cleavage,
             topology_spans: &crop.topology_spans,
             signal_peptide_cleavage_pos: crop.signal_peptide_cleavage_pos,
             has_signal_peptide: false,
@@ -1129,7 +1111,7 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: pvault_core::types::FrameMask::from_vec(vec![true; len]),
             single_track_fold_authority: None,
-            is_parent_anchored: false,
+            explicit_parent_residues: None,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,

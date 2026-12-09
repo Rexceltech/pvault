@@ -305,7 +305,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
             .map_or(0, |s| s.interchain_disulfide_cysteines_count),
         pending_unmodeled_odd_cys_secreted: None,
         template_caveats: Vec::new(),
-        has_cofactor_authority: false,
+        cofactor_diag_ctx: crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
     }
 }
 
@@ -838,13 +838,14 @@ pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
         rep.not_evaluated_checks, exp_not_eval,
         "{ctx}: not_evaluated_checks mismatch"
     );
-    // Epistemic ledger bijection: Partial/NotEvaluated <=> skipped[] entry for that modality.
+    // Exception-free epistemic ledger bijection (`INV-W9B-1`): Partial/NotEvaluated <=> skipped[]
+    // witness for that modality across all 18 `AuditSkippedCode` variants.
     for modality in crate::audit_ledger::AuditCheckModality::ALL {
         let status = rep.audit_checks.get(modality);
-        let has_skip = rep.skipped.iter().any(|s| {
-            crate::audit_ledger::skipped_ledger_scope(s.code)
-                == crate::audit_ledger::SkippedLedgerScope::Modality(modality)
-        });
+        let has_skip = rep
+            .skipped
+            .iter()
+            .any(|s| crate::audit_ledger::skipped_ledger_modality(s.code) == modality);
         if matches!(
             status,
             crate::audit_ledger::AuditCheckStatus::Partial
@@ -867,6 +868,44 @@ pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
                 "{ctx}: modality {modality:?} has skipped[] witness but ledger status is {status:?}"
             );
         }
+    }
+    // A8 #1: single-chain monomers must never emit MULTIMER_PAIRING_SKIPPED.
+    if rep.chains.len() == 1 {
+        assert!(
+            !rep.skipped
+                .iter()
+                .any(|s| s.code == crate::AuditSkippedCode::MultimerPairingSkipped),
+            "{ctx}: single-chain monomer must not emit MULTIMER_PAIRING_SKIPPED: {:?}",
+            rep.skipped
+        );
+    }
+    // A1: EXCISED_METAL_OR_CATALYTIC_SITE forbids complex-level or same-chain COFACTOR_CHECK_SKIPPED.
+    for conflict in rep
+        .conflicts
+        .iter()
+        .filter(|c| c.code == crate::AuditConflictCode::ExcisedMetalOrCatalyticSite)
+    {
+        assert!(
+            !rep.skipped.iter().any(|s| {
+                s.code == crate::AuditSkippedCode::CofactorCheckSkipped
+                    && (s.chain_id.is_none() || s.chain_id == conflict.chain_id)
+            }),
+            "{ctx}: EXCISED_METAL_OR_CATALYTIC_SITE (chain {:?}) contradicts COFACTOR_CHECK_SKIPPED: {:?}",
+            conflict.chain_id,
+            rep.skipped
+        );
+    }
+    // A8 #4: partial 3D coverage must surface disulfides_and_surface_3d in {Partial, Conflict}.
+    if rep.evidence_coverage.structure_3d == crate::dto::Structure3dCoverageTier::Partial {
+        assert!(
+            matches!(
+                rep.audit_checks.disulfides_and_surface_3d,
+                crate::audit_ledger::AuditCheckStatus::Partial
+                    | crate::audit_ledger::AuditCheckStatus::Conflict
+            ),
+            "{ctx}: evidence_coverage.structure_3d == Partial requires disulfides_and_surface_3d in {{Partial, Conflict}}, got {:?}",
+            rep.audit_checks.disulfides_and_surface_3d
+        );
     }
     // Zero SmallMoleculeLigandOrInhibitor in cofactors[] (INV-W9-COF-NO-DRUGS).
     assert!(
@@ -1405,35 +1444,17 @@ pub(crate) struct Chain3dSurfaceAndContacts {
 
 fn build_test_surface_eval_masks(
     construct_slice: pvault_core::types::PolypeptideSlice<'_>,
-    intent: ConstructCompartmentIntent,
     spine_core: &crate::surface_and_rescue::PrecomputedChainSpineCore,
-) -> (
-    crate::surface_and_rescue::SurfaceTopologyMasks,
-    crate::surface_and_rescue::ChainSpanBounds,
-) {
+) -> crate::surface_and_rescue::SurfaceTopologyMasks {
     let seq_len = construct_slice.residues().len();
     let active_crop = &spine_core.soluble_core_crop;
-    let cleavage_opts = pvault_core::biophysics::CleavageEvalOptions {
-        sp_override: spine_core.sp_override,
-        ..pvault_core::biophysics::CleavageEvalOptions::default()
-    };
-    let cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
-        construct_slice,
-        intent,
-        cleavage_opts,
-    );
     let has_sp = active_crop.signal_peptide_cleavage_pos.is_some();
-    let masks = crate::surface_and_rescue::build_surface_topology_masks_for_bounds(
+    crate::surface_and_rescue::build_surface_topology_masks_for_bounds(
         &active_crop.topology_spans,
         active_crop.signal_peptide_cleavage_pos,
         seq_len,
         crate::chain_eval::SurfaceEvalBounds::from_has_signal_peptide(has_sp),
-    );
-    let bounds = crate::surface_and_rescue::resolve_chain_span_bounds_from_stage1(
-        construct_slice,
-        &cleavage,
-    );
-    (masks, bounds)
+    )
 }
 
 impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
@@ -1462,7 +1483,7 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn compute_chain_3d_surface_and_contacts_with_spine(
         precomputed_3d: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
         construct_slice: pvault_core::types::PolypeptideSlice<'_>,
-        intent: ConstructCompartmentIntent,
+        _intent: ConstructCompartmentIntent,
         spine_core: &crate::surface_and_rescue::PrecomputedChainSpineCore,
         quaternary_interface_mask: &[bool],
     ) -> Chain3dSurfaceAndContacts {
@@ -1494,8 +1515,7 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
         else {
             return Chain3dSurfaceAndContacts::default();
         };
-        let (topo_masks, bounds) =
-            build_test_surface_eval_masks(construct_slice, intent, spine_core);
+        let topo_masks = build_test_surface_eval_masks(construct_slice, spine_core);
         let p3d_arc = clone_p3d_for_test(p3d_ctx);
         let mut spine = PrecomputedChainSpine::empty_short_circuit(seq_len);
         spine.pre_resolved_3d = Some(Arc::clone(&p3d_arc));
@@ -1509,8 +1529,6 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
             labeled_domains: &[],
             pdom_bounds: PdomBoundsPresence::Absent,
             is_composite_windows: false,
-            bounds,
-            intent,
             is_parent_anchored: false,
         };
         let modality = crate::structural_model::Domain3dModality::classify(&p3d_arc, false);
@@ -1666,6 +1684,7 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
             pdom_znf_spans: &[],
             pdom_cofactors: &[],
             has_cytochrome_c_pdom: false,
+            has_kinase_domain_pdom: false,
             ig_class: crate::chain_eval::IgBiologyClass::None,
             domains: &[],
         }
@@ -1728,7 +1747,6 @@ impl crate::chain_eval::SurfaceCysEval {
             surf,
             &crate::chain_eval::SurfaceCysEvalContext {
                 intent,
-                cofactors,
                 interchain_disulfide_coverage,
                 expressed_residues: &[],
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
@@ -1738,6 +1756,17 @@ impl crate::chain_eval::SurfaceCysEval {
                 lipobox_cys_status:
                     crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
                 active_site_free_cys_labels: &[],
+                redox_policy: {
+                    let resolved =
+                        crate::cys_partition::RedoxCxxcPolicy::resolve(&[], cofactors, &[], &[]);
+                    if resolved == crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold
+                        && surf.is_some_and(|s| s.catalytic_cxxc_pairs_count > 0)
+                    {
+                        crate::cys_partition::RedoxCxxcPolicy::RedoxFoldAnnotated
+                    } else {
+                        resolved
+                    }
+                },
             },
         )
     }

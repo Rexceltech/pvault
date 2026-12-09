@@ -563,6 +563,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         None,
         &SiteTrackInputs {
             construct_residues: &res,
+            explicit_parent_residues: None,
             topology_spans: &idr_spans,
             labeled_domains: &[],
             domains: &[],
@@ -570,6 +571,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             disulfide_bonded_cys_1based: &[],
             intrachain_disulfide_pairs: &[],
             metal_coordinated_residues_1based: &[],
+            mode: SiteTrackBuildMode::FullBatch,
         },
         &mut mpnn_cache,
     );
@@ -587,6 +589,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         None,
         &SiteTrackInputs {
             construct_residues: &res,
+            explicit_parent_residues: None,
             topology_spans: &idr_spans,
             labeled_domains: &[],
             domains: std::slice::from_ref(&dom_exp),
@@ -594,6 +597,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             disulfide_bonded_cys_1based: &[],
             intrachain_disulfide_pairs: &[],
             metal_coordinated_residues_1based: &[],
+            mode: SiteTrackBuildMode::FullBatch,
         },
         &mut mpnn_cache,
     );
@@ -618,6 +622,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         None,
         &SiteTrackInputs {
             construct_residues: &res,
+            explicit_parent_residues: None,
             topology_spans: &idr_spans,
             labeled_domains: &[],
             domains: std::slice::from_ref(&dom_af),
@@ -625,6 +630,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             disulfide_bonded_cys_1based: &[],
             intrachain_disulfide_pairs: &[],
             metal_coordinated_residues_1based: &[],
+            mode: SiteTrackBuildMode::FullBatch,
         },
         &mut mpnn_cache,
     );

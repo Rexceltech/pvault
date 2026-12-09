@@ -245,14 +245,6 @@ impl TemplateCaveatKind {
     }
 }
 
-/// Closed 1-byte classification of whether an [`AuditSkippedCode`] maps to one of the 7
-/// single-construct ledger modalities or is a quaternary-only N/A notice (`INV-W9-SKIPPED-BIJECTION-2`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SkippedLedgerScope {
-    Modality(AuditCheckModality),
-    QuaternaryNotApplicable,
-}
-
 /// Total compile-time mapping from every [`AuditConflictCode`] to its owning [`AuditCheckModality`].
 #[inline]
 #[must_use]
@@ -310,6 +302,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::FastaColonSeparatorIgnored
         | O::NonIupacCharactersStripped
         | O::ParentDomainSliceOffset
+        | O::PartialDnaOrfCoverage
         | O::ReverseStrandOrfSelected
         | O::TooShortPeptide => M::InputAndTranslation,
 
@@ -349,35 +342,30 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
     }
 }
 
-/// Total compile-time mapping from every [`AuditSkippedCode`] to its [`SkippedLedgerScope`].
+/// Total compile-time bijection from every [`AuditSkippedCode`] to its owning
+/// [`AuditCheckModality`] (`INV-W9B-1`, zero `QuaternaryNotApplicable` escape hatch).
 #[inline]
 #[must_use]
-pub(crate) const fn skipped_ledger_scope(code: AuditSkippedCode) -> SkippedLedgerScope {
+pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditCheckModality {
     use AuditCheckModality as M;
     use AuditSkippedCode as S;
     match code {
-        S::DnaOptimizationSkipped => SkippedLedgerScope::Modality(M::InputAndTranslation),
-        S::HostCompatibilitySkipped | S::NonSecSpiLeaderSkipped => {
-            SkippedLedgerScope::Modality(M::LeaderAndHost)
-        }
-        S::CleavageCheckSkipped => SkippedLedgerScope::Modality(M::CleavageAndProteases),
-        S::TopologyCheckSkipped | S::PdbNoveltySkipped => {
-            SkippedLedgerScope::Modality(M::TopologyAndFold)
-        }
-        S::Surface3dSkipped | S::TemplateCaveatSkipped => {
-            SkippedLedgerScope::Modality(M::DisulfidesAndSurface3d)
-        }
-        S::CofactorCheckSkipped => SkippedLedgerScope::Modality(M::CofactorsAndMetals),
+        S::DnaOptimizationSkipped => M::InputAndTranslation,
+        S::HostCompatibilitySkipped | S::NonSecSpiLeaderSkipped => M::LeaderAndHost,
+        S::CleavageCheckSkipped => M::CleavageAndProteases,
+        S::TopologyCheckSkipped
+        | S::PdbNoveltySkipped
+        | S::HomomerCoevolutionSkipped
+        | S::MultimerPairingSkipped => M::TopologyAndFold,
+        S::Surface3dSkipped | S::TemplateCaveatSkipped => M::DisulfidesAndSurface3d,
+        S::CofactorCheckSkipped => M::CofactorsAndMetals,
         S::BatchRankingSkipped
         | S::DmsSkipped
         | S::EpistasisFitnessSkipped
         | S::Mpnn3dDisabledByFlagSkipped
         | S::Mpnn3dLengthLimitSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
-        | S::ShortPeptideHomologySkipped => SkippedLedgerScope::Modality(M::VariantBiophysics),
-        S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped => {
-            SkippedLedgerScope::QuaternaryNotApplicable
-        }
+        | S::ShortPeptideHomologySkipped => M::VariantBiophysics,
     }
 }
 
@@ -437,11 +425,10 @@ fn ensure_aborted_downstream_skips(skipped: &mut Vec<SkippedCheckDto>) {
 fn ensure_template_caveat_skips(
     caveats: &[TemplateCaveatKind],
     has_cofactors: bool,
+    has_excised_metal_or_catalytic_conflict: bool,
+    has_partial_3d_coverage: bool,
     skipped: &mut Vec<SkippedCheckDto>,
 ) {
-    if caveats.is_empty() {
-        return;
-    }
     let has_surface_skip = skipped
         .iter()
         .any(|s| s.code == AuditSkippedCode::Surface3dSkipped);
@@ -450,9 +437,10 @@ fn ensure_template_caveat_skips(
         match c {
             TemplateCaveatKind::ApoPredictedTemplate => {
                 surface_caveat_labels.push("apo_predicted_template");
-                if !skipped
-                    .iter()
-                    .any(|s| s.code == AuditSkippedCode::CofactorCheckSkipped)
+                if !has_excised_metal_or_catalytic_conflict
+                    && !skipped
+                        .iter()
+                        .any(|s| s.code == AuditSkippedCode::CofactorCheckSkipped)
                 {
                     let msg = if has_cofactors {
                         "Resolved 3D template is an apo predicted model (no crystallographic holo ligands); cofactor audit is partial (1D/geometry annotations unverified in experimental holo 3D)."
@@ -480,6 +468,9 @@ fn ensure_template_caveat_skips(
                 }
             }
         }
+    }
+    if has_partial_3d_coverage && !has_surface_skip {
+        surface_caveat_labels.push("partial_3d_coverage");
     }
     if !surface_caveat_labels.is_empty() && !has_surface_skip {
         let joined = surface_caveat_labels.join(", ");
@@ -509,9 +500,7 @@ fn resolve_variant_biophysics_skipped_status(report: &ConstructAuditReportDto) -
     let is_partial = report
         .skipped
         .iter()
-        .filter(|s| {
-            skipped_ledger_scope(s.code) == SkippedLedgerScope::Modality(M::VariantBiophysics)
-        })
+        .filter(|s| skipped_ledger_modality(s.code) == M::VariantBiophysics)
         .any(|s| match s.code {
             S::ParentMutationsOutsideScoredDomainSkipped => true,
             S::Mpnn3dLengthLimitSkipped | S::Mpnn3dDisabledByFlagSkipped => {
@@ -563,7 +552,10 @@ fn resolve_skipped_modality_status(
             }
         }
         M::DisulfidesAndSurface3d => {
-            if report.chains.iter().any(|c| c.surface_audit.is_some()) {
+            if report.chains.iter().any(|c| c.surface_audit.is_some())
+                || report.evidence_coverage.structure_3d
+                    == crate::dto::Structure3dCoverageTier::Partial
+            {
                 St::Partial
             } else {
                 St::NotEvaluated
@@ -593,12 +585,28 @@ pub(crate) fn finalize_epistemic_ledger(
     report.audit_scope = ctx.scope;
     report.template_caveats = template_caveats;
 
+    // Roll up per-chain & report-level `evidence_coverage` strictly BEFORE partial-3D skip
+    // synthesis and 7-key ledger computation (`A8 #4`, `INV-W9B-1`), keeping normalization
+    // idempotent across all exit paths.
+    crate::fasta_input::rollup_report_evidence_coverage(report);
+
     if ctx.scope == AuditScope::AbortedAmbiguousInput {
         ensure_aborted_downstream_skips(&mut report.skipped);
     }
+    let has_excised_metal_or_catalytic_conflict = report
+        .conflicts
+        .iter()
+        .any(|c| c.code == AuditConflictCode::ExcisedMetalOrCatalyticSite);
+    let has_partial_3d_coverage = report.evidence_coverage.structure_3d
+        == crate::dto::Structure3dCoverageTier::Partial
+        || report.chains.iter().any(|c| {
+            c.evidence_coverage.structure_3d == crate::dto::Structure3dCoverageTier::Partial
+        });
     ensure_template_caveat_skips(
         &report.template_caveats,
         !report.cofactors.is_empty(),
+        has_excised_metal_or_catalytic_conflict,
+        has_partial_3d_coverage,
         &mut report.skipped,
     );
 
@@ -615,7 +623,7 @@ pub(crate) fn finalize_epistemic_ledger(
         let has_skip = report
             .skipped
             .iter()
-            .any(|s| skipped_ledger_scope(s.code) == SkippedLedgerScope::Modality(modality));
+            .any(|s| skipped_ledger_modality(s.code) == modality);
         if has_skip {
             ledger.set(
                 modality,

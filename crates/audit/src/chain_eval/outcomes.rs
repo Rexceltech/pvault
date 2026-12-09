@@ -4,9 +4,8 @@
 //! (`INV-W0-3`, `INV-W0-4`, `INV-W3-1`).
 
 use super::domain_cover::fitness_guards::{InternalConservationDefect, TradeoffConservationSignal};
-use super::holo_propagate::{has_flavin_prosthetic_cofactor, has_nad_cofactor};
-use super::motifs::matches_class1_oxidoreductase_cxxxxc_hexapeptide;
-use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto};
+use crate::cys_partition::RedoxCxxcPolicy;
+use crate::dto::ChainSurfaceAuditDto;
 use crate::linkers_orthologs::ChainVaultAnnotations;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
 #[cfg(test)]
@@ -17,7 +16,9 @@ use pvault_core::biophysics::{
     BlockedProteaseSiteDto, CleavageMatureProfileDto, DetectedTerminalTagDto, TerminalTagKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
-use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
+#[cfg(test)]
+use pvault_core::types::Residue;
+use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1};
 use pvault_query::reader::CladeConservationProfile;
 
 /// Stack-`Copy` per-chain Bayesian glass-box posterior evidence carrier threaded from
@@ -1106,12 +1107,12 @@ pub(crate) enum UnmodeledSecretedCysGuard {
 const _: () = assert!(core::mem::size_of::<UnmodeledSecretedCysGuard>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<UnmodeledSecretedCysGuard>>() == 1);
 
-/// Cohesive borrowed input context for [`SurfaceCysEval::from_surface_audit_with_context`].
+/// Cohesive borrowed input context for [`SurfaceCysEval::from_resolved_disulfide_state`].
 #[derive(Copy, Clone)]
 pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) cofactors: &'a [CofactorAnnotationDto],
     pub(crate) interchain_disulfide_coverage: InterchainDisulfideCoverage,
+    #[cfg(test)]
     pub(crate) expressed_residues: &'a [Residue],
     pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     pub(crate) sidechain_guard: crate::structural_model::SidechainGuardState,
@@ -1125,6 +1126,9 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     /// Matched catalytic / PROSITE active-site annotations overlapping exposed free cysteines
     /// (e.g., `Caspase-3 P42574 Cys163` -> `"PS01122 CASPASE_CYS"`, `INV-W7-9`).
     pub(crate) active_site_free_cys_labels: &'a [(ConstructPos1, String)],
+    /// Single chain-level redox-fold policy shared with [`crate::cys_partition::Cysteine3dPartition`]
+    /// (`A3`, `INV-W9B-5`).
+    pub(crate) redox_policy: RedoxCxxcPolicy,
 }
 
 /// Closed 1-byte disjoint accounting state for a prokaryotic `Sec/SPII` lipobox `+1` `Cys`
@@ -1213,33 +1217,11 @@ pub(crate) enum SurfaceCysEval {
     },
 }
 
-#[inline]
-pub(super) fn resolve_pair_disulfide_redox_context(
-    has_flavin: bool,
-    has_nad: bool,
-    expressed_residues: &[Residue],
-    res_i_1based: u16,
-    res_j_1based: u16,
-) -> DisulfideRedoxContext {
-    if has_flavin
-        || (has_nad
-            && matches_class1_oxidoreductase_cxxxxc_hexapeptide(
-                expressed_residues,
-                res_i_1based,
-                res_j_1based,
-            ))
-    {
-        DisulfideRedoxContext::FlavoproteinOxidoreductase
-    } else {
-        DisulfideRedoxContext::Standard
-    }
-}
-
 /// Single-authority per-chain disulfide redox and counting state (`INV-W1-REDOX-SSOT-1`).
 ///
 /// Computed once in Stage-4A immediately after cleavage bounds finalize `mature_span`, then
 /// shared identically across `cleavage_profile.mature_*`, `exact_mass`, `ChainEvaluatedSummary`,
-/// and `SurfaceCysEval` (with cofactor-conditioned catalytic `CxxC`/`CxxxxC` classification
+/// and `SurfaceCysEval` (with redox-fold-conditioned catalytic `CxxC`/`CxxxxC` classification
 /// projected in Stage-4B via [`Self::classify_structural_pairs`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedDisulfideState {
@@ -1254,15 +1236,29 @@ pub(crate) struct ResolvedDisulfideState {
     pub(crate) active_interchain_disulfide_cys_count: u16,
     /// Raw 3D inter-chain disulfide cysteine count for structural/compartment diagnostics.
     pub(crate) raw_interchain_disulfide_cys_count: u16,
-    /// Overflow-preserving `Some(non_cxxc_pairs + interchain_cys)` for compartment conflict
-    /// classification (`None` when `!has_3d_surface`).
+    /// Overflow-preserving `Some(structural_pairs + interchain_cys)` derived from
+    /// `RedoxCxxcPolicy`-governed `catalytic_cxxc_pairs_count` for compartment conflict
+    /// classification (`None` when `!has_3d_surface`, `A3`, `INV-W9B-5`).
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
 }
 
 impl ResolvedDisulfideState {
-    /// Computes overflow-preserving `Some(non_cxxc_pairs + interchain_cys)` from a 3D surface
-    /// audit (`None` when absent), serving as the single canonical counter shared by
-    /// [`Self::from_surface_and_span`] and wire-level compartment conflict adapters.
+    /// Single-authority disulfide-only non-titratable cysteine count for Bjellqvist `pI` / buffer
+    /// evaluation (`A5`, `INV-W9B-5`): counts strictly oxidized covalent disulfide cysteines
+    /// (`2 * active_mature_disulfide_bonds + active_interchain_disulfide_cys_count`, already `0`
+    /// under `Cytosolic` intent) and never masks metal-coordinated thiolates.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn disulfide_cys_masked_count(self) -> u16 {
+        self.active_mature_disulfide_bonds
+            .saturating_mul(2)
+            .saturating_add(self.active_interchain_disulfide_cys_count)
+    }
+
+    /// Computes overflow-preserving `Some((total - catalytic_cxxc) + interchain_cys)` from a 3D
+    /// surface audit (`None` when absent), serving as the single canonical counter shared by
+    /// [`Self::from_surface_and_span`] and wire-level compartment conflict adapters (`A3`,
+    /// `INV-W9B-5`).
     #[must_use]
     pub(crate) fn oxidizing_3d_disulfides_from_surface(
         surface_audit: Option<&ChainSurfaceAuditDto>,
@@ -1270,16 +1266,9 @@ impl ResolvedDisulfideState {
         let surf = surface_audit?;
         let shown_len_u16 = u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX);
         let total = surf.disulfide_pairs_total_count.max(shown_len_u16);
-        let unshown_overflow = total.saturating_sub(shown_len_u16);
-        let non_cxxc_shown = surf
-            .disulfide_pairs
-            .iter()
-            .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
-            .count();
-        let non_cxxc_total = u16::try_from(non_cxxc_shown)
-            .unwrap_or(u16::MAX)
-            .saturating_add(unshown_overflow);
-        Some(non_cxxc_total.saturating_add(surf.interchain_disulfide_cysteines_count))
+        let catalytic = surf.catalytic_cxxc_pairs_count.min(total);
+        let structural_total = total.saturating_sub(catalytic);
+        Some(structural_total.saturating_add(surf.interchain_disulfide_cysteines_count))
     }
 
     /// Resolves the single authoritative per-chain disulfide state from finalized cleavage bounds
@@ -1333,34 +1322,18 @@ impl ResolvedDisulfideState {
         }
     }
 
-    /// Projects cofactor-conditioned catalytic `CxxC` / flavoprotein `CxxxxC` filtering onto
-    /// shown 3D disulfide pairs while preserving `self.unshown_overflow` (`> 16` pairs).
+    /// Projects redox-fold-conditioned catalytic `CxxC` / flavoprotein `CxxxxC` filtering onto
+    /// shown 3D disulfide pairs using the single chain [`RedoxCxxcPolicy`] while preserving
+    /// `self.unshown_overflow` (`> 16` pairs) (`A3`, `INV-W9B-5`).
     #[must_use]
     pub(crate) fn classify_structural_pairs(
         self,
         surf: &ChainSurfaceAuditDto,
-        cofactors: &[CofactorAnnotationDto],
-        expressed_residues: &[Residue],
+        redox_policy: RedoxCxxcPolicy,
     ) -> (u16, Vec<pvault_3d::DisulfideCysPairDto>) {
-        let has_flavin = has_flavin_prosthetic_cofactor(cofactors);
-        let has_nad = has_nad_cofactor(cofactors);
         let mut structural_disulfide_pairs = Vec::new();
         for pair in &surf.disulfide_pairs {
-            let redox_ctx = resolve_pair_disulfide_redox_context(
-                has_flavin,
-                has_nad,
-                expressed_residues,
-                pair.res_i_1based.get(),
-                pair.res_j_1based.get(),
-            );
-            if matches!(
-                classify_disulfide_pair_with_context(
-                    pair.res_i_1based.get(),
-                    pair.res_j_1based.get(),
-                    redox_ctx,
-                ),
-                DisulfideClass::Structural
-            ) {
+            if !redox_policy.is_catalytic_pair(pair.res_i_1based, pair.res_j_1based) {
                 structural_disulfide_pairs.push(*pair);
             }
         }
@@ -1385,7 +1358,7 @@ impl SurfaceCysEval {
             .exposed_free_cysteines_total_count
             .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
         let (structural_disulfide_pairs_count, structural_disulfide_pairs) =
-            disulfide_state.classify_structural_pairs(s, ctx.cofactors, ctx.expressed_residues);
+            disulfide_state.classify_structural_pairs(s, ctx.redox_policy);
         let interchain_disulfide_cys_count = disulfide_state.raw_interchain_disulfide_cys_count;
         // INV-W9-CYS-DISJOINT-5: `Cysteine3dPartition` classifies Fe-S, PF00131 metallothionein,
         // and soft-thiolate metal-cage cysteines into `MetalCoordinated` strictly BEFORE
@@ -1475,6 +1448,7 @@ impl SurfaceCysEval {
 ///   `C-x(4)-C` (`|i - j| == 5`, e.g. glutathione reductase `CVNVGC`, Pai & Schulz 1983,
 ///   *J. Biol. Chem.* 258(3):1752–1757; Argyrou & Blanchard 2004,
 ///   *Prog. Nucleic Acid Res. Mol. Biol.* 78:89–142), strictly gated on flavoprotein context.
+#[cfg(test)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DisulfideClass {
@@ -1487,13 +1461,16 @@ pub(crate) enum DisulfideClass {
     CatalyticFlavoproteinCxxxxC = 2,
 }
 
+#[cfg(test)]
 const _: () = assert!(core::mem::size_of::<DisulfideClass>() == 1);
+#[cfg(test)]
 const _: () = assert!(core::mem::size_of::<Option<DisulfideClass>>() == 1);
 
 /// Closed 1-byte enzymatic redox context gating [`DisulfideClass::CatalyticFlavoproteinCxxxxC`]
 /// so arbitrary `|i - j| == 5` structural disulfides in non-flavoprotein folds (knottins, toxins,
 /// EGF domains) remain classified as [`DisulfideClass::Structural`]
 /// (`size_of::<Option<DisulfideRedoxContext>>() == 1`).
+#[cfg(test)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum DisulfideRedoxContext {
@@ -1505,7 +1482,9 @@ pub(crate) enum DisulfideRedoxContext {
     FlavoproteinOxidoreductase = 1,
 }
 
+#[cfg(test)]
 const _: () = assert!(core::mem::size_of::<DisulfideRedoxContext>() == 1);
+#[cfg(test)]
 const _: () = assert!(core::mem::size_of::<Option<DisulfideRedoxContext>>() == 1);
 
 /// Classifies an intra-chain 1-based cysteine disulfide pair `(res_i_1based, res_j_1based)` under
@@ -1516,6 +1495,7 @@ const _: () = assert!(core::mem::size_of::<Option<DisulfideRedoxContext>>() == 1
 /// - [`DisulfideClass::Structural`] otherwise.
 ///
 /// Strictly order-invariant and overflow-free across all `u16` inputs.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) const fn classify_disulfide_pair_with_context(

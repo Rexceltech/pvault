@@ -22,7 +22,7 @@ pub use self::pfam_cofactors::{
     CofactorEvidenceClass, PFAM_CYTOCHROME_C_FAMILIES, PFAM_OBLIGATE_COFACTOR_FAMILIES,
     PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES, PFAM_PHYSIOLOGICAL_NI_FAMILIES, PfamObligateCofactor,
     is_pfam_cytochrome_c_family, is_pfam_outer_membrane_beta_barrel,
-    is_pfam_physiological_ni_family, lookup_pfam_obligate_cofactor,
+    is_pfam_physiological_ni_family, is_pfam_redox_cxxc_fold, lookup_pfam_obligate_cofactor,
 };
 
 // Orthogonal 3D Structural Vault (`.p3d`) & Cross-Table Biological Identity Join Types

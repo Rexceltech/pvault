@@ -322,8 +322,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spec: &HomologTmRefuteSpec<'_, 's>,
         tm_3d_cache: &mut Option<Tm3dChainEvalCache<'s>>,
     ) -> Option<Vec<TopologySpanDto>> {
-        use pvault_core::biophysics::Tm3dSlabEvidence;
-
         if spec.top_hit.pct_id_aligned < 35 || spec.top_hit.cov_query < 70 {
             return None;
         }
@@ -343,8 +341,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     spec.tm_spans,
                     spec.spine,
                 );
-                classify_tm_helix_3d_slab_evidence(i, spec.rescued_tm_spans, cache)
-                    != Tm3dSlabEvidence::CorroboratedByBundleSlab
+                !classify_tm_helix_3d_slab_evidence(i, spec.rescued_tm_spans, cache)
+                    .is_corroborated()
             } else {
                 false
             };

@@ -61,9 +61,7 @@ fn build_homomer_coevolution_skipped(
     }
 }
 
-fn build_monomer_pairing_skipped(
-    summaries: &[crate::ChainEvaluatedSummary],
-) -> ComplexPairingEvaluation {
+fn build_monomer_pairing_skipped() -> ComplexPairingEvaluation {
     ComplexPairingEvaluation {
         compartment_conflict: false,
         compartment_summary:
@@ -71,9 +69,7 @@ fn build_monomer_pairing_skipped(
                 .to_owned(),
         paired_species_count: 0,
         operon_pair_count: 0,
-        diag_outcome: ComplexPairingDiagOutcome::MonomerSkipped {
-            chain_id: summaries.first().map(|first| first.chain_id),
-        },
+        diag_outcome: ComplexPairingDiagOutcome::MonomerSkipped,
     }
 }
 
@@ -516,7 +512,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ctx: MultimerPairingContext<'_>,
     ) -> ComplexPairingEvaluation {
         if summaries.len() <= 1 {
-            return build_monomer_pairing_skipped(summaries);
+            return build_monomer_pairing_skipped();
         }
         if ctx.unique_subunit_count == 1 && ctx.total_chain_count >= 2 {
             return build_homomer_coevolution_skipped(summaries, ctx.total_chain_count);

@@ -550,17 +550,58 @@ const AFDB_DISORDER_OVERLAY_EXP_RES_A: f32 = 3.20;
 /// (`INV-W3-5`).
 pub(crate) const LOW_RESOLUTION_SIDECHAIN_GUARD_A: f32 = 3.50;
 
-/// Closed 1-byte experimental atomic resolution sub-tier (`<= 3.20 Å`) separating apo-negative
-/// cofactor-capable crystals (`<= 3.00 Å`) from ion-blind medium-atomic maps (`3.01..=3.20 Å`).
+/// Closed 1-byte orthosteric pocket occupancy discriminator at `.p3d` admission (`B2`, `INV-W9B-2`).
+///
+/// Separates genuinely unoccupied high-resolution experimental apo crystals from inhibitor/drug-
+/// soaked structures (`SmallMoleculeLigandOrInhibitor`, excluding covalent glycans and buffer
+/// sugars — e.g., `3AGL` on PKA `P17612` or `6JFB` on PKM `P14618`), preventing synthetic drugs
+/// from asserting false apo-negative refutation against endogenous cofactors/substrates.
 #[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PocketOccupancyAuthority {
+    /// No genuine synthetic small-molecule drug/inhibitor occupies the crystal pocket.
+    #[default]
+    ApoUnoccupied = 1,
+    /// A crystal-soaked synthetic small-molecule ligand/inhibitor (`SmallMoleculeLigandOrInhibitor`)
+    /// occupies the pocket, disabling apo-negative refutation and enabling scoped sibling holo
+    /// recovery.
+    InhibitorOccupied = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PocketOccupancyAuthority>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PocketOccupancyAuthority>>() == 1);
+
+impl PocketOccupancyAuthority {
+    /// Classifies `.p3d` bound ligands into [`Self`] using the canonical shared inhibitor predicate
+    /// (excluding covalent glycans and crystallographic buffer sugars).
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_bound_cofactors(
+        bound_cofactors: &[pvault_core::types::CofactorCode],
+    ) -> Self {
+        if bound_cofactors
+            .iter()
+            .copied()
+            .any(crate::chain_eval::holo_propagate::is_genuine_small_molecule_inhibitor)
+        {
+            Self::InhibitorOccupied
+        } else {
+            Self::ApoUnoccupied
+        }
+    }
+}
+
+/// Closed 1-byte experimental atomic resolution sub-tier (`<= 3.20 Å`) separating apo-negative
+/// cofactor-capable crystals (`<= 3.00 Å`, parameterized by [`PocketOccupancyAuthority`]) from
+/// ion-blind medium-atomic maps (`3.01..=3.20 Å`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ExpAtomicTier {
-    /// Experimental structure with finite `0.0 < res <= 3.00 Å` capable of asserting negative
-    /// experimental-apo cofactor evidence.
-    ApoNegativeCapable = 1,
+    /// Experimental structure with finite `0.0 < res <= 3.00 Å`, capable of asserting negative
+    /// experimental-apo cofactor evidence strictly when `PocketOccupancyAuthority::ApoUnoccupied`.
+    ApoNegativeCapable(PocketOccupancyAuthority),
     /// Experimental structure with finite `3.00 < res <= 3.20 Å`: atomic coordinates and trusted
     /// sidechains, but `> 3.00 Å` ion-blind for apo cofactor refutation.
-    MediumAtomic = 2,
+    MediumAtomic,
 }
 
 const _: () = assert!(core::mem::size_of::<ExpAtomicTier>() == 1);
@@ -637,14 +678,15 @@ const _: () = assert!(core::mem::size_of::<Domain3dModality>() <= 4);
 
 impl Domain3dModality {
     /// Classifies [`Self`] from canonical template metadata, pre-computed `heteromeric` Assembly-1
-    /// status, and 3D `fold` authority (`INV-W3B-MODALITY-SSOT-1`).
+    /// status, `pocket_occupancy`, and 3D `fold` authority (`INV-W3B-MODALITY-SSOT-1`, `B2`).
     #[inline]
     #[must_use]
-    pub(crate) fn classify_with_fold(
+    pub(crate) fn classify_with_fold_and_pocket(
         source: Option<StructureSource>,
         resolution_angstroms: Option<f32>,
         heteromeric: bool,
         fold: GlobularFoldAuthority,
+        pocket_occupancy: PocketOccupancyAuthority,
     ) -> Self {
         if !source.is_some_and(StructureSource::is_experimental) {
             return Self::PredictedApo { fold };
@@ -653,7 +695,7 @@ impl Domain3dModality {
             Some(r) if r.is_finite() && r > 0.0 => {
                 if r <= EXP_APO_NEGATIVE_MAX_RESOLUTION_A {
                     Self::ExperimentalAtomic {
-                        tier: ExpAtomicTier::ApoNegativeCapable,
+                        tier: ExpAtomicTier::ApoNegativeCapable(pocket_occupancy),
                         heteromeric,
                     }
                 } else if r <= AFDB_DISORDER_OVERLAY_EXP_RES_A {
@@ -672,6 +714,25 @@ impl Domain3dModality {
         }
     }
 
+    /// Classifies [`Self`] from canonical template metadata with default
+    /// [`PocketOccupancyAuthority::ApoUnoccupied`] (for auxiliary/test metadata callers).
+    #[inline]
+    #[must_use]
+    pub(crate) fn classify_with_fold(
+        source: Option<StructureSource>,
+        resolution_angstroms: Option<f32>,
+        heteromeric: bool,
+        fold: GlobularFoldAuthority,
+    ) -> Self {
+        Self::classify_with_fold_and_pocket(
+            source,
+            resolution_angstroms,
+            heteromeric,
+            fold,
+            PocketOccupancyAuthority::ApoUnoccupied,
+        )
+    }
+
     /// Classifies [`Self`] once from `p3d` and its single-lookup `heteromeric` Assembly-1 status.
     #[inline]
     #[must_use]
@@ -685,11 +746,14 @@ impl Domain3dModality {
         } else {
             classify_3d_fold_authority(p3d)
         };
-        Self::classify_with_fold(
+        let pocket_occupancy =
+            PocketOccupancyAuthority::from_bound_cofactors(&p3d.resolved_3d.bound_cofactors);
+        Self::classify_with_fold_and_pocket(
             p3d.resolved_3d.structure_source,
             p3d.resolved_3d.resolution_angstroms,
             heteromeric,
             fold,
+            pocket_occupancy,
         )
     }
 
@@ -802,14 +866,15 @@ impl Domain3dModality {
     }
 
     /// Returns `true` iff this domain's experimental template has finite resolution `<= 3.00 Å`
-    /// capable of asserting negative experimental-apo cofactor evidence (`INV-3`).
+    /// AND an unoccupied pocket (`PocketOccupancyAuthority::ApoUnoccupied`) capable of asserting
+    /// negative experimental-apo cofactor evidence (`INV-3`, `B2`).
     #[inline]
     #[must_use]
     pub(crate) const fn can_assert_apo_negative_cofactor(self) -> bool {
         matches!(
             self,
             Self::ExperimentalAtomic {
-                tier: ExpAtomicTier::ApoNegativeCapable,
+                tier: ExpAtomicTier::ApoNegativeCapable(PocketOccupancyAuthority::ApoUnoccupied),
                 ..
             }
         )
@@ -1261,7 +1326,6 @@ pub(crate) struct ChainStructuralModel {
     /// Flat 1D per-residue 3D site context track (`1` entry per construct residue, zero nested
     /// allocations) driving `RM-171` compact `site` annotation (`INV-AUDIT-STAGE-SSOT-3`).
     pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
-    pub(crate) raw_non_titratable_cys_masked: u16,
 }
 
 impl ChainStructuralModel {
@@ -1835,7 +1899,7 @@ pub(crate) fn classify_3d_fold_authority(p3d_ctx: &PrecomputedCluster3d) -> Glob
     p3d_ctx.disorder_contacts().fold_authority
 }
 
-fn rebase_site_track(
+pub(crate) fn rebase_site_track(
     track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
     offset0: usize,
     max_len: usize,
@@ -1844,11 +1908,20 @@ fn rebase_site_track(
         return;
     }
     let mut shifted = vec![pvault_core::epistasis::Residue3dSiteEntry::default(); max_len];
-    for (idx, entry) in track.entries.iter().copied().enumerate() {
-        let dst = idx.saturating_add(offset0);
-        if dst < max_len {
-            shifted[dst] = entry;
-        }
+    for (idx, mut entry) in track.entries.iter().copied().enumerate() {
+        let Some(dst) = idx.checked_add(offset0).filter(|&d| d < max_len) else {
+            continue;
+        };
+        // Enforce `INV-W8-3` partner-coordinate referential integrity (`1..=max_len`) on
+        // bifurcated / N-tagged constructs by shifting `disulfide_partner_pos1` by `+offset0`
+        // and clearing out-of-bounds partners to `None`.
+        entry.disulfide_partner_pos1 = entry.disulfide_partner_pos1.and_then(|partner| {
+            let shifted_partner = usize::from(partner.get()).checked_add(offset0)?;
+            (shifted_partner <= max_len)
+                .then(|| ConstructPos1::try_from_usize(shifted_partner))
+                .flatten()
+        });
+        shifted[dst] = entry;
     }
     track.entries = shifted;
 }

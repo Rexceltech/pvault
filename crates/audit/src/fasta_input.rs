@@ -903,7 +903,8 @@ pub fn parse_audit_chains_tolerant_with_dna(
         );
         let Some((mut residues, mut coord_map, pending_anomalies)) = (match dna_outcome {
             DnaIntakeOutcome::Translated(tr) => {
-                let (meta, rec, res, cmap) = decompose_translated_dna_orf(next_chain_id, tr);
+                let (meta, rec, res, cmap) =
+                    decompose_translated_dna_orf(next_chain_id, dna_mode, tr);
                 dna_translations.push(rec);
                 Some((res, cmap, PendingChainAnomalies::TranslatedDna(meta)))
             }
@@ -959,6 +960,8 @@ pub fn parse_audit_chains_tolerant_with_dna(
 /// (`LongestOrf` or `Frame1`) receives unambiguous protein amino-acid letters, low-entropy
 /// nucleotide repeats, or non-coding DNA with zero valid ORFs.
 struct TranslatedDnaAnomalyMeta {
+    dna_mode: pvault_core::dna::DnaInputMode,
+    orf_coverage: pvault_core::dna::DnaOrfCoverageSummary,
     internal_stop_positions1: Vec<u16>,
     premature_stop_truncation: Option<pvault_core::dna::PrematureStopTruncation>,
     reverse_strand_note: Option<pvault_core::dna::ReverseStrandOrfNote>,
@@ -976,6 +979,7 @@ enum PendingChainAnomalies {
 
 fn decompose_translated_dna_orf(
     chain_id: u32,
+    dna_mode: pvault_core::dna::DnaInputMode,
     tr: pvault_core::dna::TranslatedDnaOrf,
 ) -> (
     TranslatedDnaAnomalyMeta,
@@ -983,6 +987,7 @@ fn decompose_translated_dna_orf(
     Vec<Residue>,
     RawToExpressedCoordMap,
 ) {
+    let orf_coverage = tr.orf_coverage();
     let alt_start_codon = if tr.metadata.alt_start_used {
         let codon = tr
             .metadata
@@ -995,6 +1000,8 @@ fn decompose_translated_dna_orf(
         None
     };
     let meta = TranslatedDnaAnomalyMeta {
+        dna_mode,
+        orf_coverage,
         internal_stop_positions1: tr.internal_stop_positions1,
         premature_stop_truncation: tr.premature_stop_truncation,
         reverse_strand_note: tr.reverse_strand_note,
@@ -1330,6 +1337,21 @@ fn append_translated_dna_anomaly_findings(
             truncated_pre_stop_len: None,
             spans,
             positions_label: stats.internal_stop_positions_label(),
+        });
+    } else if meta.dna_mode == pvault_core::dna::DnaInputMode::LongestOrf
+        && meta.orf_coverage.is_partial_frameshift_or_flank_risk()
+    {
+        // A4: longest_orf discarded >= 35% of cleaned input DNA (>= 150 bp) without an already
+        // reported single-stop `INTERNAL_STOP_CODON` truncation — flag potential frameshift indel
+        // or unannotated flanking sequence.
+        findings.push(InputValidationFinding::DnaPartialOrfCoverage {
+            chain_id: chain_id_1based,
+            header: hdr.to_owned(),
+            residues_len,
+            coverage: meta.orf_coverage,
+            cds_start_bp1: meta.cds_start_bp1,
+            cds_end_bp1: meta.cds_end_bp1,
+            frame: meta.frame,
         });
     }
     append_translated_dna_start_and_strand_findings(
@@ -2166,21 +2188,10 @@ pub(crate) fn sort_and_dedup_skipped_slice(skipped: &mut Vec<SkippedCheckDto>) {
     skipped.dedup();
 }
 
-pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
-    sort_conflicts_slice(&mut report.conflicts);
-    sort_observations_slice(&mut report.observations);
-    sort_and_dedup_skipped_slice(&mut report.skipped);
-
-    report.detected_conflicts = report.conflicts.len();
-    report.observation_count = report.observations.len();
-    report.skipped_count = report.skipped.len();
-    report.partial_checks = report.audit_checks.partial_checks();
-    report.not_evaluated_checks = report.audit_checks.not_evaluated_checks();
-
-    // Compute per-chain orthogonal evidence coverage from resolved (homomer-representative)
-    // live unstripped fields BEFORE `project_chain_for_detail` strips `domains`/`surface_audit`
-    // (`INV-W5B-COVERAGE-SUMMARY-INVARIANT-2`). Preserve an already-materialized coverage
-    // snapshot so re-projecting an already-projected `Summary` report stays strictly idempotent.
+/// Idempotently backfills per-chain [`EvidenceCoverageDto`] from live unstripped fields (honoring
+/// homomer representatives and already-materialized coverage snapshots) and rolls up
+/// `report.evidence_coverage` (`INV-W5B-COVERAGE-SUMMARY-INVARIANT-2`, `A8 #4`).
+pub(crate) fn rollup_report_evidence_coverage(report: &mut ConstructAuditReportDto) {
     let coverages: Vec<EvidenceCoverageDto> = report
         .chains
         .iter()
@@ -2197,6 +2208,20 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
         chain.evidence_coverage = cov;
     }
     report.evidence_coverage = EvidenceCoverageDto::rollup_min(coverages);
+}
+
+pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
+    sort_conflicts_slice(&mut report.conflicts);
+    sort_observations_slice(&mut report.observations);
+    sort_and_dedup_skipped_slice(&mut report.skipped);
+
+    report.detected_conflicts = report.conflicts.len();
+    report.observation_count = report.observations.len();
+    report.skipped_count = report.skipped.len();
+    report.partial_checks = report.audit_checks.partial_checks();
+    report.not_evaluated_checks = report.audit_checks.not_evaluated_checks();
+
+    rollup_report_evidence_coverage(report);
 }
 
 fn project_chain_for_detail(

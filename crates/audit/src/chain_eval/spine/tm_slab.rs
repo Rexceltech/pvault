@@ -68,6 +68,44 @@ pub(crate) struct ProjectedMembraneSlab3d {
     pub(crate) spans: Vec<ProjectedSlabSpan>,
 }
 
+/// Closed 1-byte provenance of 3D `AlphaTm` bilayer-slab corroboration (`A9 #1`, `INV-W9B-2`):
+/// distinguishes primary-template lipid-belt support (`"3d_lipid_belt"`) from auxiliary AFDB
+/// support outside an experimental template (`"afdb_3d_lipid_belt"`, e.g. `CYP3A4 P08684` `1TQN_A`
+/// unmodeled `1..27`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum AlphaSlabCorroboration {
+    #[default]
+    None = 1,
+    PrimaryTemplate = 2,
+    AuxiliaryAfdb = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<AlphaSlabCorroboration>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AlphaSlabCorroboration>>() == 1);
+
+impl AlphaSlabCorroboration {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_corroborated(self) -> bool {
+        matches!(self, Self::PrimaryTemplate | Self::AuxiliaryAfdb)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn to_tm_3d_slab_evidence(self) -> pvault_core::biophysics::Tm3dSlabEvidence {
+        match self {
+            Self::None => pvault_core::biophysics::Tm3dSlabEvidence::Unmodeled,
+            Self::PrimaryTemplate => {
+                pvault_core::biophysics::Tm3dSlabEvidence::CorroboratedByBundleSlab
+            }
+            Self::AuxiliaryAfdb => {
+                pvault_core::biophysics::Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab
+            }
+        }
+    }
+}
+
 /// Dual-track (`primary` experimental/resolved + `afdb` full-length fallback) cached 3D bilayer
 /// slab authority (`INV-AUDIT-3D-SLAB-SSOT-3`). Computed once per chain spine and reused across
 /// all `pvault-audit` stages with zero parallel 3D bilayer-bundle estimators.
@@ -392,14 +430,14 @@ impl DualTrackMembraneSlabs3d {
             })
     }
 
-    /// Returns `true` iff `span` is corroborated by an `AlphaTm` slab span under experimental-first
-    /// coverage-gated dual-track precedence (`INV-AUDIT-3D-SLAB-SSOT-3`).
+    /// Classifies `AlphaTm` bilayer-slab corroboration provenance for `span` under experimental-first
+    /// coverage-gated dual-track precedence (`INV-AUDIT-3D-SLAB-SSOT-3`, `A9 #1`).
     #[must_use]
     pub(crate) fn span_corroborated_by_alpha_slab(
         &self,
         span: ConstructSpan1,
         primary_track: Option<Tm3dTemplateTrack<'_>>,
-    ) -> bool {
+    ) -> AlphaSlabCorroboration {
         if let Some(ref p) = self.primary
             && p.class == MembraneSlabClass::AlphaTm
             && p.spans.iter().any(|s| {
@@ -407,10 +445,10 @@ impl DualTrackMembraneSlabs3d {
                     .overlaps_min_residues(span, TM_3D_SLAB_OVERLAP_MIN_AA)
             })
         {
-            return true;
+            return AlphaSlabCorroboration::PrimaryTemplate;
         }
         let Some(ref a) = self.afdb else {
-            return false;
+            return AlphaSlabCorroboration::None;
         };
         if a.class != MembraneSlabClass::AlphaTm
             || !a.spans.iter().any(|s| {
@@ -418,22 +456,26 @@ impl DualTrackMembraneSlabs3d {
                     .overlaps_min_residues(span, TM_3D_SLAB_OVERLAP_MIN_AA)
             })
         {
-            return false;
+            return AlphaSlabCorroboration::None;
         }
         let Some(prim_t) = primary_track else {
-            return true;
+            return AlphaSlabCorroboration::AuxiliaryAfdb;
         };
         if !track_models_span_70pct_ungapped(prim_t, span) {
-            return true;
+            return AlphaSlabCorroboration::AuxiliaryAfdb;
         }
         // Cryo-EM kinked NPxxY TM7 rescue exception (`7DHI_R`): allow AFDB corroboration when
         // primary is already `AlphaTm`, has no β-sheet contradiction on `span`, and `span` packs
         // against the primary TM bundle.
-        self.primary.as_ref().is_some_and(|p| {
+        if self.primary.as_ref().is_some_and(|p| {
             p.class == MembraneSlabClass::AlphaTm
                 && !track_span_has_beta_sheet_majority(prim_t, span)
                 && span_packs_against_track_spans(prim_t, span, &p.spans)
-        })
+        }) {
+            AlphaSlabCorroboration::AuxiliaryAfdb
+        } else {
+            AlphaSlabCorroboration::None
+        }
     }
 
     /// Returns `true` iff `span` collides with a confirmed 3D `BetaOmp` β-barrel (either
@@ -478,7 +520,9 @@ fn refute_uncorroborated_1d_tm_spans(
             continue;
         }
         if tm.peak_score < 0.0 {
-            let corroborated = slabs.span_corroborated_by_alpha_slab(tm.span, primary);
+            let corroborated = slabs
+                .span_corroborated_by_alpha_slab(tm.span, primary)
+                .is_corroborated();
             let modeled_authoritative = primary
                 .is_some_and(|t| track_models_span_70pct_ungapped(t, tm.span))
                 || afdb.is_some_and(|t| track_models_span_70pct_ungapped(t, tm.span));

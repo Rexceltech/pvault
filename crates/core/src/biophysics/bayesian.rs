@@ -118,6 +118,9 @@ pub enum EvidenceTermKind {
     ApoDonorShell3dGeometry = 21,
     PdbHoloHomologEvidence = 22,
     ExperimentalApoNegativeEvidence = 23,
+    /// Auxiliary AFDB 3D membrane-bundle slab / lipid-belt corroboration outside the primary
+    /// experimental template (`A9 #1`, e.g., `CYP3A4 P08684` `1TQN_A` unmodeled `1..27`).
+    AfdbMembrane3dSlab = 24,
 }
 
 const _: () = assert!(core::mem::size_of::<EvidenceTermKind>() == 1);
@@ -293,6 +296,22 @@ pub enum Tm3dSlabEvidence {
     Unmodeled = 1,
     CorroboratedByBundleSlab = 2,
     DisprovedSolubleNonSlab = 3,
+    /// Corroborated exclusively by an auxiliary AFDB 3D membrane-bundle slab outside the primary
+    /// experimental template (`A9 #1`, emits `"afdb_3d_lipid_belt"` with identical `+2.80` LLR).
+    CorroboratedByAfdbBundleSlab = 4,
+}
+
+impl Tm3dSlabEvidence {
+    /// Returns `true` iff this helix is corroborated by either a primary or auxiliary AFDB 3D
+    /// membrane-bundle slab.
+    #[inline]
+    #[must_use]
+    pub const fn is_corroborated(self) -> bool {
+        matches!(
+            self,
+            Self::CorroboratedByBundleSlab | Self::CorroboratedByAfdbBundleSlab
+        )
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<Tm3dSlabEvidence>() == 1);
@@ -654,13 +673,22 @@ fn eval_single_tm_helix_f64(
         log_odds += llr_domain;
     }
 
-    let llr_slab = match helix.slab_3d {
-        Tm3dSlabEvidence::Unmodeled => 0.0,
-        Tm3dSlabEvidence::CorroboratedByBundleSlab => TM_3D_SLAB_CORROBORATED_LLR,
-        Tm3dSlabEvidence::DisprovedSolubleNonSlab => TM_3D_SLAB_DISPROVED_LLR,
+    let (slab_kind, llr_slab) = match helix.slab_3d {
+        Tm3dSlabEvidence::Unmodeled => (EvidenceTermKind::Membrane3dSlab, 0.0),
+        Tm3dSlabEvidence::CorroboratedByBundleSlab => (
+            EvidenceTermKind::Membrane3dSlab,
+            TM_3D_SLAB_CORROBORATED_LLR,
+        ),
+        Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab => (
+            EvidenceTermKind::AfdbMembrane3dSlab,
+            TM_3D_SLAB_CORROBORATED_LLR,
+        ),
+        Tm3dSlabEvidence::DisprovedSolubleNonSlab => {
+            (EvidenceTermKind::Membrane3dSlab, TM_3D_SLAB_DISPROVED_LLR)
+        }
     };
     if llr_slab != 0.0 {
-        trail.push(EvidenceTermKind::Membrane3dSlab, llr_slab);
+        trail.push(slab_kind, llr_slab);
         log_odds += llr_slab;
     }
 
@@ -1342,6 +1370,10 @@ const fn evidence_kind_wire_source_and_detail(
         EvidenceTermKind::Membrane3dSlab => {
             ("3d_lipid_belt", "3D membrane-bundle slab / lipid-belt")
         }
+        EvidenceTermKind::AfdbMembrane3dSlab => (
+            "afdb_3d_lipid_belt",
+            "Auxiliary AFDB 3D membrane-bundle slab / lipid-belt",
+        ),
         EvidenceTermKind::MultiPassCooperative => (
             "multipass_coop",
             "Multi-pass cooperative insertion stabilization",
@@ -1459,7 +1491,9 @@ pub fn project_tm_helix_diagnostic_evidence(
     let has_uncalibrated_3d_or_domain = slice.iter().any(|t| {
         matches!(
             t.kind,
-            EvidenceTermKind::Membrane3dSlab | EvidenceTermKind::GlobularDomainPrior
+            EvidenceTermKind::Membrane3dSlab
+                | EvidenceTermKind::AfdbMembrane3dSlab
+                | EvidenceTermKind::GlobularDomainPrior
         )
     });
     let raw_terms: Vec<(&'static str, f64, String)> = slice

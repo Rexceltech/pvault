@@ -1167,6 +1167,61 @@ fn wave1b_polymer_terminal_caps_and_pfam_family_helpers() {
     assert!(!is_pfam_physiological_ni_family("PF01402"));
 }
 
+#[test]
+fn wave9b_a3_is_pfam_redox_cxxc_fold_families() {
+    // Wave 9b A3: 19 verified Pfam-A redox-fold allowlist vs non-redox exclusions.
+    for acc in [
+        "CL0172",
+        "PF00085",
+        "PF00085.24",
+        "PF00085 (Thioredoxin)",
+        "Thioredoxin",
+        "PF00462",
+        "PF01323",
+        "PF00578",
+        "PF10417",
+        "PF08534",
+        "PF02600",
+        "PF04777",
+        "PF00070",
+        "PF07992",
+        "PF02852",
+        "PF05768",
+        "PF13098",
+        "PF13192",
+        "PF13462",
+        "PF13848",
+        "PF13899",
+        "PF13905",
+        "PF14595",
+    ] {
+        assert!(
+            is_pfam_redox_cxxc_fold(acc),
+            "{acc} must match is_pfam_redox_cxxc_fold"
+        );
+    }
+    for non_redox in [
+        "PF18811",
+        "PF00930",
+        "PF00326",
+        "PF02056",
+        "PF03598",
+        "PF01269",
+        "PF01505",
+        "PF02622",
+        "PF04099",
+        "PF14591",
+        "PF00069",
+        "PF18811 (DPP_IV_N)",
+        "",
+    ] {
+        assert!(
+            !is_pfam_redox_cxxc_fold(non_redox),
+            "{non_redox} must NOT match is_pfam_redox_cxxc_fold"
+        );
+    }
+}
+
 #[repr(C, align(64))]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Aligned64Block([u8; 64]);

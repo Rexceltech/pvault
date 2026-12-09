@@ -485,6 +485,38 @@ fn compute_composite_high_id_exp_pdb_coverage(
     (count, cov_pct)
 }
 
+fn resolve_severed_pfam_domain_label(parts: &ChainViabilityBuildParts<'_>) -> Option<String> {
+    parts
+        .stage3
+        .final_pdom
+        .truncated_domain
+        .as_ref()
+        .and_then(|tr| {
+            let denom = tr.family_p50_aa.max(tr.canon_len_aa);
+            (denom > 0 && usize::from(tr.mapped_aa).saturating_mul(2) < usize::from(denom)).then(
+                || {
+                    tr.family_label
+                        .clone()
+                        .unwrap_or_else(|| "Pfam domain".to_owned())
+                },
+            )
+        })
+}
+
+fn collect_chain_template_caveats(
+    domains: &[crate::structural_model::ProjectedDomain3d],
+    partner_present: bool,
+) -> Vec<crate::audit_ledger::TemplateCaveatKind> {
+    let mut caveats = Vec::new();
+    for dom in domains {
+        dom.modality
+            .push_template_caveats(partner_present, &mut caveats);
+    }
+    caveats.sort_unstable();
+    caveats.dedup();
+    caveats
+}
+
 fn build_chain_evaluated_summary(
     parts: &ChainViabilityBuildParts<'_>,
     mature_residues: Option<&[Residue]>,
@@ -501,21 +533,7 @@ fn build_chain_evaluated_summary(
         .or(parts.cleavage_profile.mature_span);
     let (composite_pdb_domain_count, composite_pdb_coverage_pct) =
         compute_composite_high_id_exp_pdb_coverage(surf, seq_len, cargo_span_opt);
-    let severed_pfam_domain_label =
-        parts
-            .stage3
-            .final_pdom
-            .truncated_domain
-            .as_ref()
-            .and_then(|tr| {
-                let denom = tr.family_p50_aa.max(tr.canon_len_aa);
-                (denom > 0 && usize::from(tr.mapped_aa).saturating_mul(2) < usize::from(denom))
-                    .then(|| {
-                        tr.family_label
-                            .clone()
-                            .unwrap_or_else(|| "Pfam domain".to_owned())
-                    })
-            });
+    let severed_pfam_domain_label = resolve_severed_pfam_domain_label(parts);
     let covalent_charge_input = mature_residues.and_then(|res| {
         pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues_and_masked_cys(
             res,
@@ -536,14 +554,10 @@ fn build_chain_evaluated_summary(
     );
     let interchain_disulfide_cys_count =
         surf.map_or(0u16, |s| s.interchain_disulfide_cysteines_count);
-    let partner_present = parts.input.spine.has_shared_3d_co_complex;
-    let mut template_caveats = Vec::new();
-    for dom in &parts.stage3.structural_model.domains {
-        dom.modality
-            .push_template_caveats(partner_present, &mut template_caveats);
-    }
-    template_caveats.sort_unstable();
-    template_caveats.dedup();
+    let template_caveats = collect_chain_template_caveats(
+        &parts.stage3.structural_model.domains,
+        parts.input.spine.has_shared_3d_co_complex,
+    );
     let has_cofactor_authority = parts
         .stage3
         .structural_model
@@ -555,6 +569,16 @@ fn build_chain_evaluated_summary(
             .structural_model
             .verified_3d_cofactors
             .is_empty();
+    let has_excised_active_sites = !parts
+        .stage3
+        .structural_model
+        .excised_active_sites
+        .is_empty();
+    let cofactor_diag_ctx =
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::from_chain_flags(
+            has_cofactor_authority,
+            has_excised_active_sites,
+        );
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
@@ -582,7 +606,7 @@ fn build_chain_evaluated_summary(
         interchain_disulfide_cys_count,
         pending_unmodeled_odd_cys_secreted: None,
         template_caveats,
-        has_cofactor_authority,
+        cofactor_diag_ctx,
     }
 }
 
@@ -1063,8 +1087,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
         parts.disulfide_state,
         &SurfaceCysEvalContext {
             intent: parts.input.query.intent,
-            cofactors: &dto.cofactors,
             interchain_disulfide_coverage: parts.interchain_disulfide_coverage,
+            #[cfg(test)]
             expressed_residues: expressed_poly.residues(),
             unmodeled_secreted_cys_guard,
             sidechain_guard: parts.stage3.structural_model.evidence.sidechain_guard,
@@ -1072,6 +1096,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             total_mature_cys_count: raw_post_sp_cys_count,
             lipobox_cys_status,
             active_site_free_cys_labels: &active_site_free_cys_labels,
+            redox_policy: parts.redox_policy,
         },
     );
     let raw_sec = collect_special_residue_positions(expressed_poly.residues(), Residue::U, 0);
@@ -1143,7 +1168,6 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     ResolvedDisulfideState,
 ) {
     let expressed_residues = construct_slice.residues();
-    let masked_cys = structural_model.raw_non_titratable_cys_masked;
     let Some(mut bounds) =
         resolve_cleavage_bounds_with_options(construct_slice, intent, cleavage_opts)
     else {
@@ -1154,6 +1178,7 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
             expressed_cys_count,
             expressed_cys_count,
         );
+        let masked_cys = disulfide_state.disulfide_cys_masked_count();
         let cp = CleavageMatureProfileDto {
             neo_n_terminus: '-',
             ..CleavageMatureProfileDto::default()
@@ -1177,9 +1202,9 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
         let range = sp.to_span0().clamp_to_len(expressed_residues.len());
         count_cysteines_u16(&expressed_residues[range])
     });
-    // Single-authority disulfide redox resolution (`INV-W1-REDOX-SSOT-1`): computed ONCE from
+    // Single-authority disulfide redox resolution (`INV-W1-REDOX-SSOT-1`, `A5`): computed ONCE from
     // finalized mature bounds and shared identically across `cleavage_profile`, `exact_mass`,
-    // `ChainEvaluatedSummary`, and `SurfaceCysEval`.
+    // `ChainEvaluatedSummary`, `SurfaceCysEval`, and disulfide-only `non_titratable_cys_masked`.
     let disulfide_state = ResolvedDisulfideState::from_surface_and_span(
         intent,
         structural_model.surface_audit.as_ref(),
@@ -1187,6 +1212,7 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
         expressed_cys_count,
         active_cys_count,
     );
+    let masked_cys = disulfide_state.disulfide_cys_masked_count();
     let cleavage_profile = materialize_cleavage_profile_from_bounds(
         construct_slice,
         intent,

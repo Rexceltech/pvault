@@ -7,9 +7,8 @@ use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ide
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{
-    CleavageEvalOptions, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    SignalPeptideOverride, TopologySpanKind, compute_soluble_core_crop,
-    evaluate_cleavage_and_mature_profile_with_options,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, SignalPeptideOverride,
+    TopologySpanKind, compute_soluble_core_crop,
 };
 use pvault_core::epistasis::BatchRankingMode;
 use pvault_core::prosite::{MotifCatalogSource, MotifCategory};
@@ -2044,11 +2043,6 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
     let audit = crate::AuditSvc(&h.service);
     let poly = PolypeptideSlice::full_length(&seq);
     let crop = compute_soluble_core_crop(poly);
-    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
-        poly,
-        ConstructCompartmentIntent::Cytosolic,
-        CleavageEvalOptions::default(),
-    );
     let zn = CofactorCode::from_ascii_const(b"ZN");
     let mut spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
     (
@@ -2083,13 +2077,11 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
         },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
-            intent: ConstructCompartmentIntent::Cytosolic,
             spine: &spine,
-            cargo_cleavage_profile: &cleavage,
             topology_spans: &crop.topology_spans,
             signal_peptide_cleavage_pos: crop.signal_peptide_cleavage_pos,
             has_signal_peptide: false,
-            is_parent_anchored: false,
+            explicit_parent_residues: None,
             labeled_domains: &[],
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: FrameMask::falses(seq.len()),
@@ -2122,11 +2114,6 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
     let audit = crate::AuditSvc(&h.service);
     let poly = PolypeptideSlice::full_length(&seq);
     let crop = compute_soluble_core_crop(poly);
-    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
-        poly,
-        ConstructCompartmentIntent::Cytosolic,
-        CleavageEvalOptions::default(),
-    );
     let p3d_full = build_synthetic_p3d(&seq, vec![92u8; 60], StructureSource::WwPdb, "2FUL_A");
     let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     let out_full = audit.evaluate_chain_domains_surface_and_rescue(
@@ -2147,13 +2134,11 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
         },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
-            intent: ConstructCompartmentIntent::Cytosolic,
             spine: &PrecomputedChainSpine::empty_short_circuit(seq.len()),
-            cargo_cleavage_profile: &cleavage,
             topology_spans: &crop.topology_spans,
             signal_peptide_cleavage_pos: crop.signal_peptide_cleavage_pos,
             has_signal_peptide: false,
-            is_parent_anchored: false,
+            explicit_parent_residues: None,
             labeled_domains: &[],
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: FrameMask::from_vec(vec![true; seq.len()]),
@@ -3189,11 +3174,6 @@ fn eval_composite_with_poisoned_spine(
 
     let poly = PolypeptideSlice::full_length(seq);
     let crop = compute_soluble_core_crop(poly);
-    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
-        poly,
-        ConstructCompartmentIntent::Cytosolic,
-        CleavageEvalOptions::default(),
-    );
     let topos = compute_domain_cover_topologies(cover, seq.len());
     let segments: Vec<_> = cover
         .iter()
@@ -3231,13 +3211,11 @@ fn eval_composite_with_poisoned_spine(
         },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
-            intent: ConstructCompartmentIntent::Cytosolic,
             spine: &spine,
-            cargo_cleavage_profile: &cleavage,
             topology_spans: &crop.topology_spans,
             signal_peptide_cleavage_pos: crop.signal_peptide_cleavage_pos,
             has_signal_peptide: false,
-            is_parent_anchored: false,
+            explicit_parent_residues: None,
             labeled_domains: &[],
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask,
@@ -6420,11 +6398,6 @@ fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_
     let seq = parse_res(&seq_str);
     let poly = PolypeptideSlice::full_length(&seq);
     let base_crop = compute_soluble_core_crop(poly);
-    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
-        poly,
-        ConstructCompartmentIntent::Cytosolic,
-        CleavageEvalOptions::default(),
-    );
 
     // 20-aa annotated predicted template fails Stage-3.1 surface coverage (`surface_eligible: false`).
     let p3d_short = build_synthetic_p3d(
@@ -6469,13 +6442,11 @@ fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_
         },
         &UnifiedDomain3dEvalInput {
             construct_slice: poly,
-            intent: ConstructCompartmentIntent::Cytosolic,
             spine: &spine,
-            cargo_cleavage_profile: &cleavage,
             topology_spans: &base_crop.topology_spans,
             signal_peptide_cleavage_pos: base_crop.signal_peptide_cleavage_pos,
             has_signal_peptide: false,
-            is_parent_anchored: false,
+            explicit_parent_residues: None,
             labeled_domains: &[],
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: FrameMask::falses(seq.len()),

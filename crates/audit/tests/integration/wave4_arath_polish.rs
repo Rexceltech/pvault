@@ -326,7 +326,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
     let flz1_surf = flz1.surface_audit.as_ref().expect("FLZ1 3D surface audit");
     assert_eq!(flz1_surf.metal_coordinated_cysteines_count, 4);
     assert!(flz1_surf.exposed_free_cysteines.is_empty());
-    assert_eq!(flz1_buf.non_titratable_cys_masked, 4);
+    assert_eq!(flz1_buf.non_titratable_cys_masked, 0);
     assert_eq!(flz1_cp.mature_pi.to_bits(), flz1_buf.active_pi.to_bits());
     assert_eq!(
         flz1_cp.mature_charge_ph74.to_bits(),

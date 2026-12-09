@@ -30,7 +30,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
     assert_eq!(core::mem::size_of::<Option<Structure3dCoverageTier>>(), 1);
 
     assert_eq!(AuditConflictCode::ALL.len(), 26);
-    assert_eq!(AuditObservationCode::ALL.len(), 39);
+    assert_eq!(AuditObservationCode::ALL.len(), 40);
     assert_eq!(AuditSkippedCode::ALL.len(), 18);
 
     let mut seen = BTreeSet::new();
@@ -55,7 +55,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
             code.as_str()
         );
     }
-    assert_eq!(seen.len(), 83);
+    assert_eq!(seen.len(), 84);
 }
 
 #[test]

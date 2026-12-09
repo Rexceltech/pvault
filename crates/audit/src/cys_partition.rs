@@ -16,9 +16,152 @@
 //!    `+ buried_free_cysteines_count + abstained_free_cysteines_count`
 //!    `+ unmodeled_mature_cys_count == mature_cys_count`.
 
-use crate::dto::ChainSurfaceAuditDto;
+use crate::dto::{
+    ChainSurfaceAuditDto, CofactorAnnotationDto, ConstructDomainSource, ConstructDomainSpanDto,
+};
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
+
+/// Closed 1-byte redox-fold policy gating catalytic `C-x-x-C` and Class I flavoprotein
+/// `C-x(4)-C` disulfide exemptions (`A3`, `INV-W9B-2`, `INV-W9B-5`).
+///
+/// Prevents non-redox structural `C-x-x-C` disulfides (e.g., secreted serine protease `DPP4`
+/// `CLSC` Cys444–Cys447) from being exempted as cytosolic catalytic thioredoxin active sites.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum RedoxCxxcPolicy {
+    /// Non-redox fold: neither vicinal `C-x-x-C` nor `C-x(4)-C` pairs classify as catalytic.
+    #[default]
+    NonRedoxFold = 1,
+    /// Verified thioredoxin / glutaredoxin / PDI / `DsbA` / `DsbB` / Erv1 redox fold: vicinal
+    /// `C-x-x-C` (`|i - j| == 3`) pairs classify as catalytic redox dithiols.
+    RedoxFoldAnnotated = 2,
+    /// Verified flavoprotein / pyridine nucleotide-disulfide oxidoreductase fold (`PF00070` /
+    /// `PF07992` / `PF02852` or flavin/NAD Class-I oxidoreductase context): both vicinal
+    /// `C-x-x-C` (`|i - j| == 3`) and Class-I `C-x(4)-C` (`|i - j| == 5`) pairs classify as
+    /// catalytic.
+    FlavoproteinRedoxFold = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<RedoxCxxcPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<RedoxCxxcPolicy>>() == 1);
+
+impl RedoxCxxcPolicy {
+    /// Resolves the single chain-level redox-fold policy once from `.pdom` Pfam annotations,
+    /// flavin/NAD cofactor context, and canonical `PS00194`/`PS00195` fallback when `.pdom` is
+    /// absent (`A3`, `INV-W9B-5`).
+    #[must_use]
+    pub(crate) fn resolve(
+        domains: &[ConstructDomainSpanDto],
+        cofactors: &[CofactorAnnotationDto],
+        matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+        expressed_residues: &[Residue],
+    ) -> Self {
+        let mut has_redox_pdom = false;
+        let mut has_flavoprotein_pdom = false;
+        let mut has_any_pdom = false;
+        for dom in domains {
+            if dom.source == ConstructDomainSource::PfamPdom {
+                has_any_pdom = true;
+            }
+            if pvault_core::types::is_pfam_redox_cxxc_fold(&dom.label) {
+                has_redox_pdom = true;
+                if is_pfam_flavoprotein_disulfide_reductase(&dom.label) {
+                    has_flavoprotein_pdom = true;
+                }
+            }
+        }
+        let has_flavin =
+            crate::chain_eval::holo_propagate::has_flavin_prosthetic_cofactor(cofactors);
+        let has_nad = crate::chain_eval::holo_propagate::has_nad_cofactor(cofactors);
+        if has_flavoprotein_pdom
+            || has_flavin
+            || (has_nad && has_class1_oxidoreductase_cxxxxc_in_sequence(expressed_residues))
+        {
+            return Self::FlavoproteinRedoxFold;
+        }
+        if has_redox_pdom {
+            return Self::RedoxFoldAnnotated;
+        }
+        if !has_any_pdom
+            && (has_prosite_trx_or_grx_motif(matched_motifs)
+                || has_canonical_trx_or_grx_active_site_sequence(expressed_residues))
+        {
+            return Self::RedoxFoldAnnotated;
+        }
+        Self::NonRedoxFold
+    }
+
+    /// Returns `true` iff `(res_i_1based, res_j_1based)` is a catalytic redox dithiol under this
+    /// policy (`|i - j| == 3` for redox folds; `|i - j| == 3` or `5` for flavoprotein redox folds).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_catalytic_pair(
+        self,
+        res_i_1based: ConstructPos1,
+        res_j_1based: ConstructPos1,
+    ) -> bool {
+        let sep = res_i_1based.get().abs_diff(res_j_1based.get());
+        match self {
+            Self::NonRedoxFold => false,
+            Self::RedoxFoldAnnotated => sep == 3,
+            Self::FlavoproteinRedoxFold => sep == 3 || sep == 5,
+        }
+    }
+}
+
+fn is_pfam_flavoprotein_disulfide_reductase(label: &str) -> bool {
+    label
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .any(|tok| {
+            let base = tok.split('.').next().unwrap_or(tok);
+            base.eq_ignore_ascii_case("PF00070")
+                || base.eq_ignore_ascii_case("PF07992")
+                || base.eq_ignore_ascii_case("PF02852")
+        })
+}
+
+fn has_class1_oxidoreductase_cxxxxc_in_sequence(residues: &[Residue]) -> bool {
+    (1..=residues.len().saturating_sub(5)).any(|i1| {
+        u16::try_from(i1).is_ok_and(|pos1| {
+            crate::chain_eval::motifs::matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+                residues,
+                pos1,
+                pos1.saturating_add(5),
+            )
+        })
+    })
+}
+
+fn has_prosite_trx_or_grx_motif(
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+) -> bool {
+    matched_motifs.iter().any(|m| {
+        m.id.eq_ignore_ascii_case("PS00194")
+            || m.id.eq_ignore_ascii_case("PS00195")
+            || m.secondary_id.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("PS00194") || s.eq_ignore_ascii_case("PS00195")
+            })
+    })
+}
+
+fn has_canonical_trx_or_grx_active_site_sequence(residues: &[Residue]) -> bool {
+    // Canonical Trx (`W-C-G-[PH]-C`) or Grx (`C-P-[YF]-C`) active-site fallback strictly when
+    // `.pdom` is absent (minimal synthetic unit vaults).
+    residues.windows(5).any(|w| {
+        w[0] == Residue::W
+            && w[1] == Residue::C
+            && w[2] == Residue::G
+            && matches!(w[3], Residue::P | Residue::H)
+            && w[4] == Residue::C
+    }) || residues.windows(4).any(|w| {
+        w[0] == Residue::C
+            && w[1] == Residue::P
+            && matches!(w[2], Residue::Y | Residue::F)
+            && w[3] == Residue::C
+    })
+}
 
 /// Closed 1-byte mutually exclusive 3D cysteine accounting role (`INV-W9-CYS-DISJOINT-5`).
 #[repr(u8)]
@@ -53,6 +196,7 @@ pub(crate) struct Cysteine3dPartitionInput<'a> {
     pub(crate) interchain_disulfide_mask: &'a [bool],
     pub(crate) raw_disulfide_pairs: &'a [DisulfideCysPairDto],
     pub(crate) raw_exposed_free_cys: &'a [ExposedFreeCysDto],
+    pub(crate) redox_policy: RedoxCxxcPolicy,
 }
 
 /// Complete disjoint cysteine partition projected onto [`ChainSurfaceAuditDto`].
@@ -77,10 +221,7 @@ impl Cysteine3dPartition {
     /// Partitions every mature `Residue::C` inside `inp.mature_span` into strictly one
     /// [`Cysteine3dRole`] in a single linear pass with greedy non-overlapping disulfide pairing.
     #[must_use]
-    pub(crate) fn partition<F>(inp: &Cysteine3dPartitionInput<'_>, is_catalytic_pair: F) -> Self
-    where
-        F: Fn(ConstructPos1, ConstructPos1) -> bool,
-    {
+    pub(crate) fn partition(inp: &Cysteine3dPartitionInput<'_>) -> Self {
         let seq_len = inp.expressed_residues.len();
         if seq_len == 0 {
             return Self::default();
@@ -101,7 +242,7 @@ impl Cysteine3dPartition {
 
         // Pass 3: IntrachainDisulfide (non-overlapping greedy pairing).
         let (mut disulfide_pairs, mut disulfide_bonded_cys_1based, catalytic_cxxc_pairs_count) =
-            assign_intrachain_disulfides(inp, mat_s0, mat_e0, &mut role_by_idx, is_catalytic_pair);
+            assign_intrachain_disulfides(inp, mat_s0, mat_e0, &mut role_by_idx);
         let disulfide_pairs_total_count = u16::try_from(disulfide_pairs.len()).unwrap_or(u16::MAX);
 
         // Pass 4: InterchainDisulfide.
@@ -157,6 +298,25 @@ impl Cysteine3dPartition {
         surf.abstained_free_cysteines_count = self.abstained_free_cysteines_count;
         surf.unmodeled_mature_cys_count = self.unmodeled_mature_cys_count;
         surf.mature_cys_count = self.mature_cys_count;
+    }
+
+    /// Single-authority disulfide-only non-titratable cysteine count for Bjellqvist `pI` / buffer
+    /// evaluation (`A5`, `INV-W9B-5`): masks strictly oxidized covalent disulfide cysteines
+    /// (`2 * intrachain + interchain`) under `Secreted | Membrane` intent and `0` under reducing
+    /// `Cytosolic` intent. Metal-coordinated thiolates are strictly excluded.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn disulfide_cys_masked_count(
+        &self,
+        intent: ConstructCompartmentIntent,
+    ) -> u16 {
+        match intent {
+            ConstructCompartmentIntent::Cytosolic => 0,
+            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => self
+                .disulfide_pairs_total_count
+                .saturating_mul(2)
+                .saturating_add(self.interchain_disulfide_cysteines_count),
+        }
     }
 }
 
@@ -214,16 +374,12 @@ fn assign_metal_coordinated_cysteines(
     )
 }
 
-fn assign_intrachain_disulfides<F>(
+fn assign_intrachain_disulfides(
     inp: &Cysteine3dPartitionInput<'_>,
     mat_s0: usize,
     mat_e0: usize,
     role_by_idx: &mut [Option<Cysteine3dRole>],
-    is_catalytic_pair: F,
-) -> (Vec<DisulfideCysPairDto>, Vec<ConstructPos1>, u16)
-where
-    F: Fn(ConstructPos1, ConstructPos1) -> bool,
-{
+) -> (Vec<DisulfideCysPairDto>, Vec<ConstructPos1>, u16) {
     let mut sorted_pairs: Vec<DisulfideCysPairDto> = inp
         .raw_disulfide_pairs
         .iter()
@@ -264,7 +420,10 @@ where
         disulfide_pairs.push(pair);
         disulfide_bonded_cys_1based.push(pair.res_i_1based);
         disulfide_bonded_cys_1based.push(pair.res_j_1based);
-        if is_catalytic_pair(pair.res_i_1based, pair.res_j_1based) {
+        if inp
+            .redox_policy
+            .is_catalytic_pair(pair.res_i_1based, pair.res_j_1based)
+        {
             catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
         }
     }
@@ -372,44 +531,42 @@ mod tests {
         interchain[15] = true; // pos 16 interchain
 
         let pos = |p: u16| ConstructPos1::new(p).expect("pos1");
-        let part = Cysteine3dPartition::partition(
-            &Cysteine3dPartitionInput {
-                expressed_residues: &seq,
-                mature_span: ConstructSpan1::from_raw_1based(5, 30).expect("span"),
-                modeled_mask: &modeled,
-                abstained_low_res_mask: &abstained,
-                metal_coordinated_positions: &[pos(8), pos(10)],
-                interchain_disulfide_mask: &interchain,
-                raw_disulfide_pairs: &[
-                    DisulfideCysPairDto {
-                        res_i_1based: pos(8),
-                        res_j_1based: pos(10),
-                        ca_distance_a: 5.8,
-                        cb_distance_a: 4.7,
-                    },
-                    DisulfideCysPairDto {
-                        res_i_1based: pos(12),
-                        res_j_1based: pos(14),
-                        ca_distance_a: 5.1,
-                        cb_distance_a: 3.7,
-                    },
-                ],
-                raw_exposed_free_cys: &[
-                    // Bogus exposed entry on unmodeled pos 6 (CD4 bug) must be dropped!
-                    ExposedFreeCysDto {
-                        residue_1based: pos(6),
-                        hse_up: 1,
-                        coord_8a: 4,
-                    },
-                    ExposedFreeCysDto {
-                        residue_1based: pos(20),
-                        hse_up: 4,
-                        coord_8a: 8,
-                    },
-                ],
-            },
-            |_, _| false,
-        );
+        let part = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+            expressed_residues: &seq,
+            mature_span: ConstructSpan1::from_raw_1based(5, 30).expect("span"),
+            modeled_mask: &modeled,
+            abstained_low_res_mask: &abstained,
+            metal_coordinated_positions: &[pos(8), pos(10)],
+            interchain_disulfide_mask: &interchain,
+            raw_disulfide_pairs: &[
+                DisulfideCysPairDto {
+                    res_i_1based: pos(8),
+                    res_j_1based: pos(10),
+                    ca_distance_a: 5.8,
+                    cb_distance_a: 4.7,
+                },
+                DisulfideCysPairDto {
+                    res_i_1based: pos(12),
+                    res_j_1based: pos(14),
+                    ca_distance_a: 5.1,
+                    cb_distance_a: 3.7,
+                },
+            ],
+            raw_exposed_free_cys: &[
+                // Bogus exposed entry on unmodeled pos 6 (CD4 bug) must be dropped!
+                ExposedFreeCysDto {
+                    residue_1based: pos(6),
+                    hse_up: 1,
+                    coord_8a: 4,
+                },
+                ExposedFreeCysDto {
+                    residue_1based: pos(20),
+                    hse_up: 4,
+                    coord_8a: 8,
+                },
+            ],
+            redox_policy: RedoxCxxcPolicy::NonRedoxFold,
+        });
 
         assert_eq!(part.mature_cys_count, 9);
         assert_eq!(part.unmodeled_mature_cys_count, 1);

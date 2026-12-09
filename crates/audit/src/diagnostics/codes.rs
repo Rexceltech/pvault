@@ -253,6 +253,7 @@ define_closed_code_enum! {
             ParalogousSubunitCompetition => ("PARALOGOUS_SUBUNIT_COMPETITION", StructuralNovelty),
             ParentDomainSliceOffset => ("PARENT_DOMAIN_SLICE_OFFSET", InputValidation),
             ParentHomologyMismatch => ("PARENT_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
+            PartialDnaOrfCoverage => ("PARTIAL_DNA_ORF_COVERAGE", InputValidation),
             PdbAlreadySolved => ("PDB_ALREADY_SOLVED", StructuralNovelty),
             PdbHomologTemplateAvailable => ("PDB_HOMOLOG_TEMPLATE_AVAILABLE", StructuralNovelty),
             ReverseStrandOrfSelected => ("REVERSE_STRAND_ORF_SELECTED", InputValidation),
@@ -302,7 +303,7 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 26);
-        assert_eq!(AuditObservationCode::ALL.len(), 39);
+        assert_eq!(AuditObservationCode::ALL.len(), 40);
         assert_eq!(AuditSkippedCode::ALL.len(), 18);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -359,6 +360,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 83);
+        assert_eq!(seen.len(), 84);
     }
 }

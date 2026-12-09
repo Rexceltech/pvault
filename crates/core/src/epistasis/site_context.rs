@@ -916,6 +916,70 @@ pub(super) fn count_distinct_broken_intrachain_disulfides_aligned(
     u16::try_from(broken_bonds.len()).unwrap_or(u16::MAX)
 }
 
+impl PerResidue3dSiteTrack {
+    /// Evaluates structural effect-class guards (`DISULFIDE`, `METAL_LIGAND`,
+    /// `COVALENT_PTM_CHROMOPHORE`) for `events` strictly in the coordinate frame of `self`
+    /// (`A6`, shared single source of truth between batch `mutations` and single-construct
+    /// `parent + sequence` evaluation). Fails closed (`EMPTY`) on frame length mismatch.
+    #[must_use]
+    pub fn extract_structural_guards_for_events(
+        &self,
+        events: &[ConstructMutationEvent],
+        raw_len: usize,
+        cargo_offset0: usize,
+        cargo_len: usize,
+    ) -> super::types::EffectClassStructuralGuards {
+        let mut guards = super::types::EffectClassStructuralGuards::EMPTY;
+        if events.is_empty() || self.entries.is_empty() {
+            return guards;
+        }
+        let Some(off) = site_track_offset0_aligned(self, raw_len, cargo_offset0, cargo_len) else {
+            return guards;
+        };
+        if events
+            .iter()
+            .any(|&ev| event_hits_site_flag_with_offset(self, ev, off, Site1dFlags::DISULFIDE))
+        {
+            guards = guards.with_disulfide_break();
+        }
+        if events
+            .iter()
+            .any(|&ev| event_hits_site_flag_with_offset(self, ev, off, Site1dFlags::METAL_LIGAND))
+        {
+            guards = guards.with_metal_ligand();
+        }
+        if events.iter().any(|&ev| {
+            event_hits_site_flag_with_offset(self, ev, off, Site1dFlags::COVALENT_PTM_CHROMOPHORE)
+        }) {
+            guards = guards.with_covalent_ptm_gap();
+        }
+        guards
+    }
+
+    /// Returns `true` iff `events` is non-empty AND **every** event hits `flag` in `self`'s
+    /// coordinate frame (`A6`, used to clear unmodeled `mpnn_3d_delta_e` strictly when every
+    /// aligned-core mutated site resides inside a covalent PTM chromophore backbone gap).
+    #[must_use]
+    pub fn all_events_hit_site_flag_aligned(
+        &self,
+        events: &[ConstructMutationEvent],
+        raw_len: usize,
+        cargo_offset0: usize,
+        cargo_len: usize,
+        flag: Site1dFlags,
+    ) -> bool {
+        if events.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        let Some(off) = site_track_offset0_aligned(self, raw_len, cargo_offset0, cargo_len) else {
+            return false;
+        };
+        events
+            .iter()
+            .all(|&ev| event_hits_site_flag_with_offset(self, ev, off, flag))
+    }
+}
+
 /// Returns `true` iff any substitution or deletion in `events` mutates away or deletes a verified
 /// 3D disulfide-bonded cysteine (`Site1dFlags::DISULFIDE`) in `track`
 /// (`INV-TRUST-DISULFIDE-LOCK-1`). Insertions adjacent to a disulfide cysteine do not break it.

@@ -358,7 +358,7 @@ fn gap_2_2_gfp_experimental_chromophore_ptm_gap_and_multidomain_discordant_ssot(
     // (1) Experimental PDB + PF01353 + exact 3-aa interior `SYG` gap -> MUST set flag on 15..18.
     let exp_dom = make_synthetic_domain_for_ptm(&gfp_seq, StructureSource::WwPdb, 15);
     let mut exp_track = PerResidue3dSiteTrack::empty(gfp_seq.len());
-    apply_covalent_ptm_chromophore_gap_flags(&exp_dom, &gfp_seq, &gfp_label, &mut exp_track);
+    apply_covalent_ptm_chromophore_gap_flags(&exp_dom, &gfp_seq, None, &gfp_label, &mut exp_track);
     for (offset, entry) in exp_track.entries[15..18].iter().enumerate() {
         let pos = 15 + offset;
         assert!(
@@ -379,7 +379,13 @@ fn gap_2_2_gfp_experimental_chromophore_ptm_gap_and_multidomain_discordant_ssot(
     // (2) Predicted AlphaFold template with same gap -> MUST NOT set flag.
     let afdb_dom = make_synthetic_domain_for_ptm(&gfp_seq, StructureSource::AlphaFold3, 15);
     let mut afdb_track = PerResidue3dSiteTrack::empty(gfp_seq.len());
-    apply_covalent_ptm_chromophore_gap_flags(&afdb_dom, &gfp_seq, &gfp_label, &mut afdb_track);
+    apply_covalent_ptm_chromophore_gap_flags(
+        &afdb_dom,
+        &gfp_seq,
+        None,
+        &gfp_label,
+        &mut afdb_track,
+    );
     assert!(
         afdb_track
             .entries
@@ -390,7 +396,13 @@ fn gap_2_2_gfp_experimental_chromophore_ptm_gap_and_multidomain_discordant_ssot(
 
     // (3) Non-GFP family + non-beta-barrel short template or non-[STG]YG triad -> MUST NOT set flag.
     let mut non_fam_track = PerResidue3dSiteTrack::empty(gfp_seq.len());
-    apply_covalent_ptm_chromophore_gap_flags(&exp_dom, &gfp_seq, &other_label, &mut non_fam_track);
+    apply_covalent_ptm_chromophore_gap_flags(
+        &exp_dom,
+        &gfp_seq,
+        None,
+        &other_label,
+        &mut non_fam_track,
+    );
     assert!(
         non_fam_track
             .entries
@@ -402,6 +414,7 @@ fn gap_2_2_gfp_experimental_chromophore_ptm_gap_and_multidomain_discordant_ssot(
     apply_covalent_ptm_chromophore_gap_flags(
         &exp_dom,
         &non_gfp_seq,
+        None,
         &gfp_label,
         &mut non_motif_track,
     );
@@ -412,7 +425,10 @@ fn gap_2_2_gfp_experimental_chromophore_ptm_gap_and_multidomain_discordant_ssot(
             .all(|e| !e.flags.contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)),
         "non-[STG]YG 3-aa gap must not trigger chromophore PTM gap flag"
     );
+}
 
+#[test]
+fn gap_2_2_multidomain_fitness_accumulator_preserves_discordant_msa_3d() {
     // (4) MultiDomainFitnessAccumulator::push_with_msa must preserve DiscordantMsa3d (N239Y-like).
     let mut acc = MultiDomainFitnessAccumulator::default();
     let n239y_win = ConstructFitnessSummary {

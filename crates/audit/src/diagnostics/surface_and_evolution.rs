@@ -1265,6 +1265,17 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                     .is_some_and(pvault_core::epistasis::MutationalEffectClass::is_deleterious)
             {
                 append_destabilizing_fitness_obs(chain, summary, reference, out);
+            } else if summary.effect_class
+                == Some(pvault_core::epistasis::MutationalEffectClass::CovalentPtmGap)
+            {
+                let ref_label = reference.format_score_reference_label();
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::EpistasisFitnessSkipped,
+                    format!(
+                        "3D ProteinMPNN structural fitness abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
+                    ),
+                );
             }
         }
         FitnessEvalOutcome::ExplicitParentMismatch(kind) => {

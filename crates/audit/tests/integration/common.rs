@@ -66,12 +66,51 @@ pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<Stri
             rep.not_evaluated_checks, exp_not_eval
         ));
     }
+    if rep.chains.len() == 1
+        && rep
+            .skipped
+            .iter()
+            .any(|s| s.code == pvault_audit::AuditSkippedCode::MultimerPairingSkipped)
+    {
+        errs.push("single-chain monomer emitted MULTIMER_PAIRING_SKIPPED".to_owned());
+    }
+    for conflict in rep
+        .conflicts
+        .iter()
+        .filter(|c| c.code == pvault_audit::AuditConflictCode::ExcisedMetalOrCatalyticSite)
+    {
+        if rep.skipped.iter().any(|s| {
+            s.code == pvault_audit::AuditSkippedCode::CofactorCheckSkipped
+                && (s.chain_id.is_none() || s.chain_id == conflict.chain_id)
+        }) {
+            errs.push(format!(
+                "EXCISED_METAL_OR_CATALYTIC_SITE (chain {:?}) contradicts COFACTOR_CHECK_SKIPPED",
+                conflict.chain_id
+            ));
+        }
+    }
+    if rep.evidence_coverage.structure_3d == pvault_audit::Structure3dCoverageTier::Partial
+        && !matches!(
+            rep.audit_checks.disulfides_and_surface_3d,
+            pvault_audit::AuditCheckStatus::Partial | pvault_audit::AuditCheckStatus::Conflict
+        )
+    {
+        errs.push(format!(
+            "structure_3d == Partial requires disulfides_and_surface_3d in {{Partial, Conflict}}, got {:?}",
+            rep.audit_checks.disulfides_and_surface_3d
+        ));
+    }
     if rep.cofactors.iter().any(|c| {
         c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
     }) {
         errs.push("SmallMoleculeLigandOrInhibitor leaked into report.cofactors".to_owned());
     }
     check_chain_cys_and_cofactor_invariants(rep, &mut errs);
+    check_finding_span_invariants(rep, &mut errs);
+    errs
+}
+
+fn check_finding_span_invariants(rep: &ConstructAuditReportDto, errs: &mut Vec<String>) {
     let mut check_spans =
         |cid: Option<u32>, spans: &[pvault_core::types::ConstructSpan1], code: &str| {
             if spans.len() > MAX_FINDING_SPANS {
@@ -107,7 +146,6 @@ pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<Stri
     for o in &rep.observations {
         check_spans(o.chain_id, &o.spans, o.code.as_str());
     }
-    errs
 }
 
 pub(crate) fn assert_coherent(label: &str, rep: &ConstructAuditReportDto) {

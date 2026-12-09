@@ -1094,20 +1094,69 @@ fn seed_empty_chains_from_parent(
     Ok(false)
 }
 
+/// Resolves the mature post-signal-peptide query span (`sp_end+1..=len`) when `residues` carries
+/// a cleaved N-terminal signal peptide or canonical recombinant leader with at least
+/// `MIN_MATURE_CORE_LEN` downstream residues (`A9 #2`).
+#[must_use]
+fn resolve_fragment_guard_mature_span(residues: &[Residue]) -> Option<ConstructSpan1> {
+    let seq_len = residues.len();
+    let seq_len_u16 = u16::try_from(seq_len).ok()?;
+    let sp_end1 = pvault_core::biophysics::detect_canonical_expression_leader_with_core(residues)
+        .map(|h| h.cleavage_end)
+        .or_else(|| {
+            pvault_core::biophysics::compute_soluble_core_crop(
+                pvault_core::types::PolypeptideSlice::full_length(residues),
+            )
+            .signal_peptide_cleavage_pos
+            .map(pvault_core::types::ConstructPos1::get)
+        })?;
+    let mature_start1 = sp_end1.checked_add(1)?;
+    let mature_len = seq_len.saturating_sub(usize::from(sp_end1));
+    if mature_start1 > seq_len_u16 || mature_len < pvault_core::biophysics::MIN_MATURE_CORE_LEN {
+        return None;
+    }
+    ConstructSpan1::from_raw_1based(mature_start1, seq_len_u16)
+}
+
+#[inline]
+#[must_use]
+fn effective_fragment_guard_cov_pct(
+    hit: &pvault_query::reader::TransitiveClusterHit,
+    mature_span: Option<ConstructSpan1>,
+) -> u8 {
+    let Some(ms) = mature_span else {
+        return hit.cov_query;
+    };
+    let mature_len = usize::from(ms.len_u16()).max(1);
+    let overlap_len = hit
+        .query_span
+        .intersect(ms)
+        .map_or(0usize, |ov| usize::from(ov.len_u16()));
+    let mature_cov = overlap_len
+        .saturating_mul(100)
+        .saturating_add(mature_len / 2)
+        / mature_len;
+    let mature_cov_u8 = u8::try_from(mature_cov.min(100)).unwrap_or(100);
+    hit.cov_query.max(mature_cov_u8)
+}
+
 /// Returns `true` iff `exact_hit`'s cluster centroid is strictly fragmented relative to
-/// `syncmer_top` (`INV-SEAM-STAGE1C-BRIDGE-4`, `INV-W9-EXACT-VAULT-PARITY-9`).
+/// `syncmer_top` (`INV-SEAM-STAGE1C-BRIDGE-4`, `INV-W9-EXACT-VAULT-PARITY-9`, `A9 #2`).
 ///
 /// Restricted strictly to coverage/fragment degradation so an intact full-length exact-member
-/// cluster (e.g. `P00918` cluster `8005399` or `P07203` cluster `6142567`) is never displaced by
-/// a sister cluster solely because an arbitrary `UniRef30` centroid has higher 1D identity.
-/// Harmonizes with `RW-14` (`INV-PR4-TIEBAND-STAB-2`): never blocks promoting a deep evolutionary
-/// exact-member cluster (`member_count >= 16` and `>= 4x` leader depth) over a shallow
-/// (`member_count < 16`) Syncmer leader so WT and 1-aa mutants converge onto the same deep cluster.
+/// cluster (e.g. `P00918` cluster `8005399`, `P07203` cluster `6142567`, or SP-bearing `P61823`
+/// cluster `13414295` whose centroid covers 100% of mature `RNase` A) is never displaced by a sister
+/// cluster solely because an arbitrary `UniRef30` centroid has higher 1D identity or matches a
+/// cleaved N-terminal signal peptide. Harmonizes with `RW-14` (`INV-PR4-TIEBAND-STAB-2`): never
+/// blocks promoting a deep evolutionary exact-member cluster (`member_count >= 16` and `>= 4x`
+/// leader depth) over a shallow (`member_count < 16`) Syncmer leader so WT and 1-aa mutants
+/// converge onto the same deep cluster.
 #[inline]
 #[must_use]
 fn is_fragment_or_degraded_centroid_relative_to(
     exact_hit: &pvault_query::reader::TransitiveClusterHit,
     syncmer_top: &pvault_query::reader::TransitiveClusterHit,
+    mature_span: Option<ConstructSpan1>,
 ) -> bool {
     const SHALLOW_LEADER_MAX_MEMBERS: u32 = 16;
     if syncmer_top.member_count < SHALLOW_LEADER_MAX_MEMBERS
@@ -1116,12 +1165,11 @@ fn is_fragment_or_degraded_centroid_relative_to(
     {
         return false;
     }
-    exact_hit
-        .cov_query
-        .saturating_add(FRAGMENT_GUARD_COV_LOSS_PP)
-        < syncmer_top.cov_query
-        || (exact_hit.cov_query < FRAGMENT_GUARD_EXACT_MIN_COV
-            && syncmer_top.cov_query >= FRAGMENT_GUARD_SYNCMER_INTACT_COV)
+    let exact_cov = effective_fragment_guard_cov_pct(exact_hit, mature_span);
+    let top_cov = effective_fragment_guard_cov_pct(syncmer_top, mature_span);
+    exact_cov.saturating_add(FRAGMENT_GUARD_COV_LOSS_PP) < top_cov
+        || (exact_cov < FRAGMENT_GUARD_EXACT_MIN_COV
+            && top_cov >= FRAGMENT_GUARD_SYNCMER_INTACT_COV)
 }
 
 /// Shifts every `cargo_chain`-frame [`pvault_query::reader::TransitiveClusterHit`]'s `query_span`
@@ -1157,6 +1205,16 @@ fn rebase_cargo_hits_to_eval_frame(
         }
     }
     out
+}
+
+#[derive(Copy, Clone)]
+struct NearExactMemberSpec<'a> {
+    target_suffix: &'a [Residue],
+    max_n_prefix_aa: usize,
+    max_mismatches: usize,
+    candidate_seqs: Option<&'a RoaringBitmap>,
+    predecode_cap: usize,
+    decode_cap: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -1583,6 +1641,20 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     ExactMemberMatchFrame::NTermCassetteShifted,
                     post_leader,
                 );
+                // Also probe bounded N-terminal cloning scars (e.g. `GS`, `AS`, `M`) and the
+                // conserved pSecTag2 mouse IgK V-III `+1 Asp` P1' residue (`METDTLLLWVLLLWVPGSTGD`)
+                // strictly AFTER verbatim & raw post-leader probing (`A9 #3`).
+                if leader_hit.kind == pvault_core::biophysics::ExpressionLeaderKind::IgK
+                    && post_leader.len() > MIN_MATURE_CORE_LEN
+                    && post_leader[0] == Residue::D
+                {
+                    push_unique_exact_probe_with_ux(
+                        &mut variants,
+                        ExactMemberMatchFrame::NTermCassetteShifted,
+                        &post_leader[1..],
+                    );
+                }
+                push_n_term_cloning_scar_probes(&mut variants, post_leader);
             }
         }
         variants
@@ -1597,6 +1669,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         variants: &[(ExactMemberMatchFrame, Vec<Residue>)],
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> Option<(ClusterId, ExactMemberAnchor)> {
+        const MAX_MATURE_NATIVE_SP_PREFIX_AA: usize = 50;
+
         let (Some(p3d), Some(join_idx)) = (self.structure_vault(), self.p3d_join_bitmaps()) else {
             return None;
         };
@@ -1606,7 +1680,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let universe = self.universe_mask();
         let mut scratch: Vec<Residue> = Vec::new();
         let mut cluster_cache = None;
-        let mut cands: Vec<(ReferenceAccessionTier, SeqId, ClusterId)> =
+        let mut cands: Vec<(bool, ReferenceAccessionTier, SeqId, ClusterId)> =
             Vec::with_capacity(MAX_STAGE1C_UNIQUE_SIDS);
 
         for (frame, seq) in variants {
@@ -1614,6 +1688,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 continue;
             }
             cands.clear();
+            let allow_native_sp_prefix = *frame == ExactMemberMatchFrame::NTermCassetteShifted;
+            let max_member_len = if allow_native_sp_prefix {
+                seq.len().saturating_add(MAX_MATURE_NATIVE_SP_PREFIX_AA)
+            } else {
+                seq.len()
+            };
             let seq_hash = SeqHash64::compute(seq);
             for p3d_cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash)) {
                 let Some(sid) = join_idx.chain_to_seq_id.seq_id_for_chain(p3d_cid) else {
@@ -1625,13 +1705,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 {
                     continue;
                 }
-                if view
-                    .seq_entry(sid)
-                    .is_none_or(|e| usize::from(e.seq_len) != seq.len())
-                {
+                let Some(entry) = view.seq_entry(sid) else {
+                    continue;
+                };
+                let mlen = usize::from(entry.seq_len);
+                if mlen < seq.len() || mlen > max_member_len {
                     continue;
                 }
-                if cands.iter().any(|&(_, prev_sid, _)| prev_sid == sid) {
+                if cands.iter().any(|&(_, _, prev_sid, _)| prev_sid == sid) {
                     continue;
                 }
                 let Some(cid) = view.cluster_id_for_seq(sid) else {
@@ -1639,7 +1720,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 };
                 let tier =
                     ReferenceAccessionTier::classify(meta.get_accession(sid).ok().as_deref());
-                cands.push((tier, sid, cid));
+                cands.push((mlen > seq.len(), tier, sid, cid));
                 if cands.len() >= MAX_STAGE1C_UNIQUE_SIDS {
                     break;
                 }
@@ -1648,13 +1729,21 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 continue;
             }
             cands.sort_unstable();
-            for &(_, sid, cid) in &cands {
+            for &(is_prefixed, _, sid, cid) in &cands {
                 if reader
                     .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
                     .is_ok()
-                    && scratch.as_slice() == seq.as_slice()
                 {
-                    return Some((cid, ExactMemberAnchor::in_primary(sid, *frame)));
+                    let matches = if is_prefixed {
+                        scratch.len() >= seq.len()
+                            && scratch.len() <= max_member_len
+                            && scratch.ends_with(seq.as_slice())
+                    } else {
+                        scratch.as_slice() == seq.as_slice()
+                    };
+                    if matches {
+                        return Some((cid, ExactMemberAnchor::in_primary(sid, *frame)));
+                    }
                 }
             }
         }
@@ -1731,7 +1820,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             return false;
         }
         if let Some(pos) = matched.iter().position(|h| h.cluster_id == exact_cid) {
-            if !is_fragment_or_degraded_centroid_relative_to(&matched[pos], &matched[0]) {
+            let mature_span = resolve_fragment_guard_mature_span(residues);
+            if !is_fragment_or_degraded_centroid_relative_to(
+                &matched[pos],
+                &matched[0],
+                mature_span,
+            ) {
                 let exact_hit = matched.remove(pos);
                 matched.insert(0, exact_hit);
             }
@@ -1745,9 +1839,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         else {
             return false;
         };
-        let guarded = matched
-            .first()
-            .is_some_and(|top| is_fragment_or_degraded_centroid_relative_to(&exact_hit, top));
+        let guarded = matched.first().is_some_and(|top| {
+            let mature_span = resolve_fragment_guard_mature_span(residues);
+            is_fragment_or_degraded_centroid_relative_to(&exact_hit, top, mature_span)
+        });
         if !guarded {
             matched.insert(0, exact_hit);
             return true;
@@ -1933,11 +2028,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     }
 
     /// Bounded, tenant-isolated shallow-cluster near-exact member stabilization
-    /// (`INV-PR4-TIEBAND-STAB-2`, `INV-PSSM-TENANT-FILTER-ISOLATION-6`, `RW-14`):
+    /// (`INV-PR4-TIEBAND-STAB-2`, `INV-PSSM-TENANT-FILTER-ISOLATION-6`, `RW-14`, `A9 #3`):
     /// when `exact_anchor` is absent and `matched[0]` is a shallow cluster (`member_count < 16`),
     /// checks up to `24` overlapping deeper clusters (`member_count >= 16` and `>= 4x` leader depth)
     /// for a qualifying exact-length near-exact member (`mismatches <= (L / 50).max(1)` for `L >= 25`)
     /// honoring `candidate_seqs` on every candidate including `first_seq_id`.
+    ///
+    /// When the exact-length pass does not promote a deeper cluster and `residues` carries a
+    /// canonical recombinant expression leader (`pelB`, `IgK`, `OmpA`, `gp67`, melittin, yeast
+    /// `MFα`), runs a second bounded C-terminal mature-cargo suffix pass (`member_len` in
+    /// `post_leader.len()..=post_leader.len() + 50`) under the identical `24` / `256` / `32` caps
+    /// so chimeric leader swaps (e.g. `pelB-TEM1` / `IgK-TEM1`) promote the full-length canonical
+    /// family cluster over shallow truncated fragment clusters.
     fn stabilize_shallow_cluster_with_near_exact_member(
         self,
         residues: &[Residue],
@@ -1945,37 +2047,64 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         matched: &mut [pvault_query::reader::TransitiveClusterHit],
     ) {
         const MIN_NEAR_EXACT_QUERY_LEN: usize = 25;
+        const MAX_LEADER_SWAP_NATIVE_PREFIX_AA: usize = 50;
+
+        if self.run_shallow_cluster_near_exact_pass(residues, 0, candidate_seqs, matched) {
+            return;
+        }
+        if let Some(leader_hit) =
+            pvault_core::biophysics::detect_canonical_expression_leader_with_core(residues)
+        {
+            let post_start0 = usize::from(leader_hit.cleavage_end).min(residues.len());
+            let post_leader = &residues[post_start0..];
+            if post_leader.len() >= MIN_NEAR_EXACT_QUERY_LEN {
+                let _ = self.run_shallow_cluster_near_exact_pass(
+                    post_leader,
+                    MAX_LEADER_SWAP_NATIVE_PREFIX_AA,
+                    candidate_seqs,
+                    matched,
+                );
+            }
+        }
+    }
+
+    fn run_shallow_cluster_near_exact_pass(
+        self,
+        target_suffix: &[Residue],
+        max_n_prefix_aa: usize,
+        candidate_seqs: Option<&RoaringBitmap>,
+        matched: &mut [pvault_query::reader::TransitiveClusterHit],
+    ) -> bool {
+        const MIN_NEAR_EXACT_QUERY_LEN: usize = 25;
         const SHALLOW_LEADER_MAX_MEMBERS: u32 = 16;
         const MAX_DEEPER_CLUSTERS_SCANNED: usize = 24;
         const MAX_NEAR_EXACT_PREDECODE_CANDIDATES: usize = 256;
         const MAX_NEAR_EXACT_DECODE_CAP: usize = 32;
 
-        let q_len = residues.len();
+        let q_len = target_suffix.len();
         if q_len < MIN_NEAR_EXACT_QUERY_LEN
             || matched.len() < 2
             || matched[0].member_count >= SHALLOW_LEADER_MAX_MEMBERS
             || candidate_seqs.is_some_and(RoaringBitmap::is_empty)
         {
-            return;
+            return false;
         }
         let max_mismatches = (q_len / 50).max(1);
         let top_span = matched[0].query_span;
         let min_deeper_members =
             SHALLOW_LEADER_MAX_MEMBERS.max(matched[0].member_count.saturating_mul(4));
-        let mut scratch: Vec<Residue> = Vec::with_capacity(q_len);
-        let caps = (
-            MAX_NEAR_EXACT_PREDECODE_CANDIDATES,
-            MAX_NEAR_EXACT_DECODE_CAP,
-        );
-
-        let base_best = self.best_near_exact_member_in_cluster(
-            matched[0].cluster_id,
-            residues,
+        let mut scratch: Vec<Residue> = Vec::with_capacity(q_len.saturating_add(max_n_prefix_aa));
+        let spec = NearExactMemberSpec {
+            target_suffix,
+            max_n_prefix_aa,
             max_mismatches,
             candidate_seqs,
-            caps,
-            &mut scratch,
-        );
+            predecode_cap: MAX_NEAR_EXACT_PREDECODE_CANDIDATES,
+            decode_cap: MAX_NEAR_EXACT_DECODE_CAP,
+        };
+
+        let base_best =
+            self.best_near_exact_member_in_cluster(matched[0].cluster_id, &spec, &mut scratch);
         let mut qualifying: Vec<DeeperNearExactCandidate> = Vec::new();
         for (idx, hit) in matched
             .iter()
@@ -1988,14 +2117,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             {
                 continue;
             }
-            let Some((exact_matches, best_tier)) = self.best_near_exact_member_in_cluster(
-                hit.cluster_id,
-                residues,
-                max_mismatches,
-                candidate_seqs,
-                caps,
-                &mut scratch,
-            ) else {
+            let Some((exact_matches, best_tier)) =
+                self.best_near_exact_member_in_cluster(hit.cluster_id, &spec, &mut scratch)
+            else {
                 continue;
             };
             let beats_base = match base_best {
@@ -2021,24 +2145,31 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             && winner_idx > 0
         {
             matched[0..=winner_idx].rotate_right(1);
+            return true;
         }
+        false
     }
 
     fn best_near_exact_member_in_cluster(
         self,
         cid: ClusterId,
-        residues: &[Residue],
-        max_mismatches: usize,
-        candidate_seqs: Option<&RoaringBitmap>,
-        caps: (usize, usize),
+        spec: &NearExactMemberSpec<'_>,
         scratch: &mut Vec<Residue>,
     ) -> Option<(usize, ReferenceAccessionTier)> {
-        let (predecode_cap, decode_cap) = caps;
+        let NearExactMemberSpec {
+            target_suffix,
+            max_n_prefix_aa,
+            max_mismatches,
+            candidate_seqs,
+            predecode_cap,
+            decode_cap,
+        } = *spec;
         let reader = self.reader();
         let view = reader.index_view();
         let meta = view.cluster_meta(cid)?;
         let meta_arena = reader.metadata();
-        let q_len = residues.len();
+        let q_len = target_suffix.len();
+        let max_member_len = q_len.saturating_add(max_n_prefix_aa);
         let min_exact = q_len.saturating_sub(max_mismatches);
 
         let mut candidates: Vec<(ReferenceAccessionTier, SeqId)> =
@@ -2053,10 +2184,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             let Some(sid) = SeqId::new(raw_id) else {
                 continue;
             };
-            if view
-                .seq_entry(sid)
-                .is_none_or(|e| usize::from(e.seq_len) != q_len)
-            {
+            if view.seq_entry(sid).is_none_or(|e| {
+                let mlen = usize::from(e.seq_len);
+                mlen < q_len || mlen > max_member_len
+            }) {
                 continue;
             }
             let tier =
@@ -2077,12 +2208,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             if reader
                 .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, scratch)
                 .is_err()
-                || scratch.len() != q_len
+                || scratch.len() < q_len
+                || scratch.len() > max_member_len
             {
                 continue;
             }
+            let cmp_slice = &scratch[scratch.len() - q_len..];
             let mut mismatches = 0usize;
-            for (&a, &b) in residues.iter().zip(scratch.iter()) {
+            for (&a, &b) in target_suffix.iter().zip(cmp_slice.iter()) {
                 if a != b {
                     mismatches += 1;
                     if mismatches > max_mismatches {

@@ -28,9 +28,10 @@ pub use optimizer::{
     evaluate_dna_qc, optimize_coding_dna, resolve_avoid_enzymes,
 };
 pub use orf::{
-    CleanedNucleotideInput, DnaBpSpan1, DnaReadingFrame, DnaTranslationMetadataDto,
-    ForwardMissingAtgEvidence, PrematureStopTruncation, ReverseStrandOrfNote, TranslatedDnaOrf,
-    clean_nucleotide_bases, reverse_complement_bytes, translate_frame1, translate_longest_orf,
+    CleanedNucleotideInput, DnaBpSpan1, DnaOrfCoverageSummary, DnaReadingFrame,
+    DnaTranslationMetadataDto, ForwardMissingAtgEvidence, PrematureStopTruncation,
+    ReverseStrandOrfNote, TranslatedDnaOrf, clean_nucleotide_bases, reverse_complement_bytes,
+    translate_frame1, translate_longest_orf,
 };
 pub use primers::{
     CloningPrimerDto, DEFAULT_NA_MOLAR, DEFAULT_PCR_MG_MOLAR, DEFAULT_PRIMER_CONC_MOLAR,

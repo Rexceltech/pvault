@@ -633,6 +633,7 @@ fn rm144_fe_s_cofactor_host_remediation_hygiene() {
     let mut out = DiagnosticSink::new();
     crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
         std::slice::from_ref(&fe_s_ann),
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
         &mut out,
     );
     let diags = flatten_check_emissions(&out.into_emissions(), &[]);

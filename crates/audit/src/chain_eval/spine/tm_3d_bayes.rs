@@ -708,13 +708,13 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
     if env_i.blocks_bundle_corroboration() {
         return Tm3dSlabEvidence::Unmodeled;
     }
-    if rescued_spans.iter().any(|&r| span_i.span.overlaps(r)) {
-        return Tm3dSlabEvidence::CorroboratedByBundleSlab;
-    }
-    if cache
+    let slab_corr = cache
         .membrane_slabs
-        .span_corroborated_by_alpha_slab(span_i.span, cache.primary_track)
-    {
+        .span_corroborated_by_alpha_slab(span_i.span, cache.primary_track);
+    if slab_corr.is_corroborated() {
+        return slab_corr.to_tm_3d_slab_evidence();
+    }
+    if rescued_spans.iter().any(|&r| span_i.span.overlaps(r)) {
         return Tm3dSlabEvidence::CorroboratedByBundleSlab;
     }
     Tm3dSlabEvidence::Unmodeled
@@ -767,9 +767,9 @@ fn classify_tm_helix_domain_context(
     spine: &PrecomputedChainSpine,
     cache: &Tm3dChainEvalCache<'_>,
 ) -> pvault_core::biophysics::TmHelixDomainContext {
-    use pvault_core::biophysics::{Tm3dSlabEvidence, TmHelixDomainContext};
+    use pvault_core::biophysics::TmHelixDomainContext;
 
-    if slab_3d == Tm3dSlabEvidence::CorroboratedByBundleSlab
+    if slab_3d.is_corroborated()
         || pre_domak_pdom
             .family_summary
             .has_outer_membrane_beta_barrel()
@@ -863,7 +863,7 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
         .iter()
         .enumerate()
         .filter(|&(i, s)| {
-            slabs[i] == Tm3dSlabEvidence::CorroboratedByBundleSlab
+            slabs[i].is_corroborated()
                 || (domains[i] == TmHelixDomainContext::None && -s.peak_score <= -0.5)
         })
         .count();
@@ -876,7 +876,7 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
     for (i, &span) in span_slice.iter().enumerate() {
         let has_negative_disproof = domains[i] != TmHelixDomainContext::None
             || slabs[i] == Tm3dSlabEvidence::DisprovedSolubleNonSlab;
-        if has_negative_disproof && slabs[i] != Tm3dSlabEvidence::CorroboratedByBundleSlab {
+        if has_negative_disproof && !slabs[i].is_corroborated() {
             let post = fuse_single_tm_helix_posterior(
                 TmHelixEvidenceInput {
                     hessa_dg_kcal: -span.peak_score,
@@ -1052,15 +1052,14 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors<'s>(
                 // (`-2.20` nats) to neutral `Unmodeled` here after per-helix pruning has completed.
                 let slab_3d =
                     match classify_tm_helix_3d_slab_evidence(i, input.rescued_tm_spans, cache) {
-                        Tm3dSlabEvidence::CorroboratedByBundleSlab => {
-                            Tm3dSlabEvidence::CorroboratedByBundleSlab
-                        }
+                        ev @ (Tm3dSlabEvidence::CorroboratedByBundleSlab
+                        | Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab) => ev,
                         Tm3dSlabEvidence::Unmodeled | Tm3dSlabEvidence::DisprovedSolubleNonSlab => {
                             Tm3dSlabEvidence::Unmodeled
                         }
                     };
                 let raw_dg = -span.peak_score;
-                let eff_dg = if slab_3d == Tm3dSlabEvidence::CorroboratedByBundleSlab {
+                let eff_dg = if slab_3d.is_corroborated() {
                     raw_dg.min(0.0)
                 } else if insertion_context == TmInsertionContext::MultiPassCooperative {
                     raw_dg.min(0.98)

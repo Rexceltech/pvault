@@ -2000,7 +2000,14 @@ fn pr3_holo_pdb100_propagation_vs_pseudoenzyme_abstention_and_apo_skip() {
     let rep_p = audit_fasta(&svc, &format!(">PSEUDO\n{pseudo_str}"));
     assert!(rep_p.cofactors.is_empty());
     let pd = rep_p.all_diagnostics();
-    assert_has_code(&pd, AuditSkippedCode::CofactorCheckSkipped, "pseudo");
+    // A1 (`INV-W9B-1`): mutated catalytic metal site fires EXCISED_METAL_OR_CATALYTIC_SITE and
+    // suppresses contradictory COFACTOR_CHECK_SKIPPED.
+    assert_has_code(
+        &pd,
+        AuditConflictCode::ExcisedMetalOrCatalyticSite,
+        "pseudo",
+    );
+    assert_no_code(&pd, AuditSkippedCode::CofactorCheckSkipped, "pseudo");
     assert_no_code_str(&pd, "APO_NO_COFACTOR_PASS", "pseudo");
 }
 
@@ -2039,7 +2046,11 @@ fn pr3_singleton_neff_skips_and_fes_substrate_diags() {
     let cofs = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
         summary_from_test_chain(&fes_chain),
     ]);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cofs, &mut out_diags);
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &cofs,
+        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &mut out_diags,
+    );
     let flat_out = flatten_check_emissions(
         &out_diags.into_emissions(),
         std::slice::from_ref(&fes_chain),
@@ -2300,7 +2311,11 @@ fn req3_small_molecule_ligand_routing_motif1d_provenance_and_pocket_mask() {
         let mut diags = DiagnosticSink::new();
         let cofs =
             crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&summaries);
-        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cofs, &mut diags);
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+            &cofs,
+            crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+            &mut diags,
+        );
         (cofs, flatten_check_emissions(&diags.into_emissions(), &[]))
     };
 
@@ -2990,7 +3005,6 @@ fn eval_cytosolic_surface_cys_diags(
         Some(surf),
         &SurfaceCysEvalContext {
             intent: Intent::Cytosolic,
-            cofactors: cofs,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
             expressed_residues: seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
@@ -3000,6 +3014,7 @@ fn eval_cytosolic_surface_cys_diags(
                 .unwrap_or(u16::MAX),
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &[],
+            redox_policy: crate::cys_partition::RedoxCxxcPolicy::resolve(&[], cofs, &[], seq),
         },
     );
     run_surface_diag_fixture(&ch, Intent::Cytosolic, ChainBiologyClass::default(), &sc)
@@ -4513,7 +4528,7 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
             cb_distance_a: 3.7,
         })
         .collect();
-    let seq_res: Vec<Residue> = (0..120)
+    let _seq_res: Vec<Residue> = (0..120)
         .map(|i| if i % 3 == 0 { Residue::C } else { Residue::A })
         .collect();
     let surf = ChainSurfaceAuditDto {
@@ -4541,7 +4556,8 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
         ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(Some(&surf)),
         Some(20)
     );
-    let (sec_struct_cnt, _) = sec_state.classify_structural_pairs(&surf, &[], &seq_res);
+    let (sec_struct_cnt, _) = sec_state
+        .classify_structural_pairs(&surf, crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold);
     assert_eq!(sec_struct_cnt, 18);
 
     // Cytosolic: active redox bonds = 0 (strictly reduced mass/A280), while structural/oxidizing
@@ -4557,7 +4573,8 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
     assert_eq!(cyt_state.active_interchain_disulfide_cys_count, 0);
     assert_eq!(cyt_state.raw_interchain_disulfide_cys_count, 2);
     assert_eq!(cyt_state.oxidizing_3d_disulfides, Some(20));
-    let (cyt_struct_cnt, _) = cyt_state.classify_structural_pairs(&surf, &[], &seq_res);
+    let (cyt_struct_cnt, _) = cyt_state
+        .classify_structural_pairs(&surf, crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold);
     assert_eq!(cyt_struct_cnt, 18);
 
     // SURFACE_3D_SKIPPED under Secreted: strictly 0 active disulfides (zero DefaultByIntent).

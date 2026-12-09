@@ -8,11 +8,13 @@
 
 use crate::common::assert_coherent;
 use pvault_audit::{
-    AuditCheckStatus, AuditConflictCode, AuditScope, AuditSkippedCode, CofactorClass,
-    ConstructAuditQuery, ConstructNoveltyStatus, DnaEmitMode, Structure3dCoverageTier,
-    VaultAuditExt,
+    AuditCheckStatus, AuditConflictCode, AuditObservationCode, AuditScope, AuditSkippedCode,
+    CofactorClass, ConstructAuditQuery, ConstructNoveltyStatus, DnaEmitMode,
+    Structure3dCoverageTier, VaultAuditExt,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
+use pvault_core::dna::DnaInputMode;
+use pvault_core::epistasis::MutationalEffectClass;
 use pvault_query::reader::{LookupQuery, VaultReader};
 use pvault_query::service::{LookupEnrichment, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
@@ -364,4 +366,332 @@ fn wave9_real_corpus_15_case_regressions() {
     check_cases_4_to_7_composite_and_multimer(&corpus.svc);
     check_cases_8_to_11_edge_and_parity(&corpus, &data_dir);
     check_cases_12_to_15_metallothionein_and_dna(&corpus.svc);
+}
+
+fn backtranslate_simple_cds(seq: &str) -> String {
+    let mut out = String::with_capacity(seq.len() * 3 + 3);
+    for b in seq.bytes() {
+        let codon = match b {
+            b'C' => "TGC",
+            b'D' => "GAT",
+            b'E' => "GAA",
+            b'F' => "TTC",
+            b'G' => "GGT",
+            b'H' => "CAT",
+            b'I' => "ATC",
+            b'K' => "AAA",
+            b'L' => "CTG",
+            b'M' => "ATG",
+            b'N' => "AAC",
+            b'P' => "CCG",
+            b'Q' => "CAG",
+            b'R' => "CGT",
+            b'S' => "TCT",
+            b'T' => "ACC",
+            b'V' => "GTT",
+            b'W' => "TGG",
+            b'Y' => "TAC",
+            _ => "GCT",
+        };
+        out.push_str(codon);
+    }
+    out.push_str("TAA");
+    out
+}
+
+fn check_wave9b_a1_a2_b2_a3_a4(svc: &VaultService<LocalMmapStorage>) {
+    // 1. A1: CA2 1..100 & H94A/H96A/H119A fire EXCISED_METAL_OR_CATALYTIC_SITE and suppress COFACTOR_CHECK_SKIPPED.
+    let ca2 = fetch_seq(svc, "P00918");
+    let rep_ca2_100 = svc
+        .audit_construct(&ConstructAuditQuery::new(&ca2[..100]))
+        .expect("CA2 1..100");
+    assert_coherent("w9b_ca2_1_100", &rep_ca2_100);
+    assert!(rep_ca2_100.has_conflict_code(AuditConflictCode::ExcisedMetalOrCatalyticSite));
+    assert!(!rep_ca2_100.has_skipped_code(AuditSkippedCode::CofactorCheckSkipped));
+
+    let mut ca2_mut = ca2.as_bytes().to_vec();
+    for pos1 in [94usize, 96, 119] {
+        // CA2 UniProt P00918 starts with Met1, so His94/96/119 in mature numbering are index 94/96/119 (1-based 95/97/120).
+        if let Some(slot) = ca2_mut.get_mut(pos1)
+            && *slot == b'H'
+        {
+            *slot = b'A';
+        } else if let Some(slot) = ca2_mut.get_mut(pos1 - 1)
+            && *slot == b'H'
+        {
+            *slot = b'A';
+        }
+    }
+    let ca2_mut_str = String::from_utf8(ca2_mut).expect("utf8");
+    let rep_ca2_mut = svc
+        .audit_construct(&ConstructAuditQuery::new(&ca2_mut_str))
+        .expect("CA2 H94A/H96A/H119A");
+    assert_coherent("w9b_ca2_zn_mut", &rep_ca2_mut);
+    assert!(rep_ca2_mut.has_conflict_code(AuditConflictCode::ExcisedMetalOrCatalyticSite));
+    assert!(!rep_ca2_mut.has_skipped_code(AuditSkippedCode::CofactorCheckSkipped));
+
+    // 2. A2 + B2: SRC (P12931) emits ATP; PKA (P17612) & PKM (P14618) recover physiological cofactors
+    //    despite inhibitor-occupied experimental crystals.
+    let src_seq = fetch_seq(svc, "P12931");
+    let rep_src = svc
+        .audit_construct(&ConstructAuditQuery::new(&src_seq))
+        .expect("SRC P12931");
+    assert_coherent("w9b_src_p12931", &rep_src);
+    assert!(
+        rep_src
+            .cofactors
+            .iter()
+            .any(|c| matches!(c.label.as_str(), "ATP" | "ANP" | "ADP")),
+        "W9b A2: SRC P12931 must surface ATP/ANP/ADP cofactor: {:?}",
+        rep_src.cofactors
+    );
+
+    let pka_seq = fetch_seq(svc, "P17612");
+    let rep_pka = svc
+        .audit_construct(&ConstructAuditQuery::new(&pka_seq))
+        .expect("PKA P17612");
+    assert_coherent("w9b_pka_p17612", &rep_pka);
+    assert!(
+        rep_pka
+            .cofactors
+            .iter()
+            .any(|c| matches!(c.label.as_str(), "ATP" | "ANP" | "ADP" | "MG" | "MN")),
+        "W9b B2: PKA P17612 must recover physiological ATP/MG cofactor across inhibitor-occupied crystals: {:?}",
+        rep_pka.cofactors
+    );
+
+    let pkm_seq = fetch_seq(svc, "P14618");
+    let rep_pkm = svc
+        .audit_construct(&ConstructAuditQuery::new(&pkm_seq))
+        .expect("PKM P14618");
+    assert_coherent("w9b_pkm_p14618", &rep_pkm);
+    assert!(
+        rep_pkm.cofactors.iter().any(|c| {
+            matches!(
+                c.label.as_str(),
+                "ATP" | "ADP" | "Mg2+" | "Mn2+" | "MG" | "MN" | "K+" | "K" | "FBP"
+            )
+        }),
+        "W9b B2: PKM P14618 must recover physiological cofactors: {:?}",
+        rep_pkm.cofactors
+    );
+}
+
+fn check_wave9b_a3_a4(svc: &VaultService<LocalMmapStorage>) {
+    let ca2 = fetch_seq(svc, "P00918");
+    // 3. A3: DPP4 ectodomain (`P27487` Cys444-Cys447 `CLSC`) sets `catalytic_cxxc_pairs_count = 0`
+    //    and emits `DISULFIDE_IN_CYTOSOLIC` under Cytosolic intent, while Trx1 (`P0AA25`) stays exempted.
+    let dpp4 = fetch_seq(svc, "P27487");
+    let dpp4_ecto = format!("M{}", &dpp4[38..]);
+    let mut q_dpp4 = ConstructAuditQuery::new(&dpp4_ecto);
+    q_dpp4.intent = ConstructCompartmentIntent::Cytosolic;
+    let rep_dpp4 = svc.audit_construct(&q_dpp4).expect("DPP4 ecto");
+    assert_coherent("w9b_dpp4_ecto", &rep_dpp4);
+    assert_eq!(
+        rep_dpp4.chains[0]
+            .surface_audit
+            .as_ref()
+            .map(|s| s.catalytic_cxxc_pairs_count),
+        Some(0),
+        "W9b A3: DPP4 ectodomain must not exempt non-redox CLSC as catalytic CxxC"
+    );
+    assert!(rep_dpp4.has_conflict_code(AuditConflictCode::DisulfideInCytosolic));
+
+    let trx1 = fetch_seq(svc, "P0AA25");
+    let rep_trx1 = svc
+        .audit_construct(&ConstructAuditQuery::new(&trx1))
+        .expect("Trx1 P0AA25");
+    assert_coherent("w9b_trx1", &rep_trx1);
+    assert!(!rep_trx1.has_conflict_code(AuditConflictCode::DisulfideInCytosolic));
+
+    // 4. A4: Frameshift indels on Top7 (1-bp del) & CA2 (2-bp ins) emit PARTIAL_DNA_ORF_COVERAGE;
+    //    full-length CDS does not.
+    let ca2_cds = backtranslate_simple_cds(&ca2);
+    let mut ca2_fs = String::with_capacity(ca2_cds.len() + 5);
+    ca2_fs.push_str(&ca2_cds[..310]);
+    ca2_fs.push_str("GT"); // 2-bp insertion at bp 310 -> premature shifted stop
+    ca2_fs.push_str("TAG");
+    ca2_fs.push_str(&ca2_cds[310..]);
+    let mut q_ca2_fs = ConstructAuditQuery::new(&ca2_fs);
+    q_ca2_fs.dna_input_mode = DnaInputMode::LongestOrf;
+    let rep_ca2_fs = svc.audit_construct(&q_ca2_fs).expect("CA2 frameshift DNA");
+    assert_coherent("w9b_ca2_frameshift_dna", &rep_ca2_fs);
+    assert!(
+        rep_ca2_fs.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage),
+        "W9b A4: CA2 2-bp frameshift must emit PARTIAL_DNA_ORF_COVERAGE: {:?}",
+        rep_ca2_fs.observations
+    );
+
+    let mut q_ca2_full = ConstructAuditQuery::new(&ca2_cds);
+    q_ca2_full.dna_input_mode = DnaInputMode::LongestOrf;
+    let rep_ca2_full = svc.audit_construct(&q_ca2_full).expect("CA2 full DNA");
+    assert_coherent("w9b_ca2_full_dna", &rep_ca2_full);
+    assert!(!rep_ca2_full.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+}
+
+fn check_wave9b_a5_a6_a8_a9(corpus: &ProdCorpusHandle) {
+    let svc = &corpus.svc;
+
+    // 5. A5: ADH1B (P00325, 6 Zn-Cys, 0 disulfides) -> `non_titratable_cys_masked == 0`.
+    let adh1b = fetch_seq(svc, "P00325");
+    let rep_adh = svc
+        .audit_construct(&ConstructAuditQuery::new(&adh1b))
+        .expect("ADH1B P00325");
+    assert_coherent("w9b_adh1b", &rep_adh);
+    assert_eq!(
+        rep_adh.chains[0]
+            .buffer_audit
+            .as_ref()
+            .map(|b| b.non_titratable_cys_masked),
+        Some(0),
+        "W9b A5: ADH1B 6 Zn-Cys must NOT be masked as non-titratable disulfides"
+    );
+
+    // 6. A6: Single-construct GFP Y66A (`parent = "P42212"`) -> `effect_class == CovalentPtmGap`.
+    let gfp = fetch_seq(svc, "P42212");
+    let mut gfp_y66a = gfp.as_bytes().to_vec();
+    assert_eq!(gfp_y66a[65], b'Y', "P42212 pos 66 must be Tyr");
+    gfp_y66a[65] = b'A';
+    let gfp_y66a_str = String::from_utf8(gfp_y66a).expect("utf8");
+    let mut q_gfp = ConstructAuditQuery::new(&gfp_y66a_str);
+    q_gfp.parent = Some("P42212");
+    q_gfp.include_epistasis = true;
+    let rep_gfp = svc.audit_construct(&q_gfp).expect("GFP Y66A");
+    assert_coherent("w9b_gfp_y66a", &rep_gfp);
+    assert_eq!(
+        rep_gfp.chains[0]
+            .construct_fitness
+            .as_ref()
+            .and_then(|f| f.effect_class),
+        Some(MutationalEffectClass::CovalentPtmGap),
+        "W9b A6: single-construct GFP Y66A must classify as CovalentPtmGap: {:?}",
+        rep_gfp.chains[0].construct_fitness
+    );
+
+    // 7. A8 #3: Human EPO (`P01588`) with explicit `host = EColi` -> `leader_and_host == Partial`
+    //    and `HOST_COMPATIBILITY_SKIPPED`.
+    let epo = fetch_seq(svc, "P01588");
+    let mut q_epo = ConstructAuditQuery::new(&epo);
+    q_epo.intent = ConstructCompartmentIntent::Secreted;
+    q_epo.host = Some(ExpressionHost::EColi);
+    let rep_epo = svc.audit_construct(&q_epo).expect("EPO P01588 EColi");
+    assert_coherent("w9b_epo_ecoli", &rep_epo);
+    assert_eq!(
+        rep_epo.audit_checks.leader_and_host,
+        AuditCheckStatus::Partial
+    );
+    assert!(rep_epo.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped));
+
+    // 8. A8 #4: p53 (`P04637`, Partial 3D coverage) -> `disulfides_and_surface_3d == Partial` +
+    //    `TemplateCaveatSkipped`, preserving `EXPOSED_FREE_CYSTEINE_3D`.
+    let p53 = fetch_seq(svc, "P04637");
+    let rep_p53 = svc
+        .audit_construct(&ConstructAuditQuery::new(&p53))
+        .expect("p53 P04637");
+    assert_coherent("w9b_p53_partial_3d", &rep_p53);
+    assert_eq!(
+        rep_p53.chains[0].evidence_coverage.structure_3d,
+        Structure3dCoverageTier::Partial
+    );
+    assert_eq!(
+        rep_p53.audit_checks.disulfides_and_surface_3d,
+        AuditCheckStatus::Partial
+    );
+    assert!(rep_p53.has_skipped_code(AuditSkippedCode::TemplateCaveatSkipped));
+
+    // 9. A9 #1: CYP3A4 (`P08684`, primary `1TQN_A` unmodeled at 1..27) uses `afdb_3d_lipid_belt`
+    //    (not `3d_lipid_belt`) for its N-terminal AFDB-only membrane slab.
+    let cyp = fetch_seq(svc, "P08684");
+    let mut q_cyp = ConstructAuditQuery::new(&cyp);
+    q_cyp.intent = ConstructCompartmentIntent::Cytosolic;
+    let rep_cyp = svc.audit_construct(&q_cyp).expect("CYP3A4 P08684");
+    assert_coherent("w9b_cyp3a4", &rep_cyp);
+    if let Some(tm_conf) = rep_cyp
+        .conflicts
+        .iter()
+        .find(|c| c.code == AuditConflictCode::TmInCytosolic)
+    {
+        assert!(
+            !tm_conf
+                .evidence_terms
+                .iter()
+                .any(|t| t.source == "3d_lipid_belt"),
+            "W9b A9 #1: CYP3A4 unmodeled N-term slab must NOT cite primary 3d_lipid_belt: {:?}",
+            tm_conf.evidence_terms
+        );
+    }
+}
+
+fn check_wave9b_a9_uniref30(corpus: &ProdCorpusHandle, data_dir: &Path) {
+    let svc = &corpus.svc;
+    // 10 & 11. A9 #2 (`P61823` lookup vs evaluate cluster_id) & A9 #3 (`pelB-TEM1` / `IgK-TEM1`)
+    //          on `uniref30_2601.pvault` when present.
+    if data_dir.join("uniref30_2601.pvault").is_file() {
+        let ur30 = Arc::new(
+            VaultReader::open(
+                LocalMmapStorage::open(&data_dir.join("uniref30_2601.pvault"))
+                    .expect("mmap uniref30"),
+            )
+            .expect("open uniref30"),
+        );
+        let mut ur_svc = VaultService::new(ur30)
+            .with_vault_name("uniref30_2601")
+            .with_structure_vault(Arc::clone(&corpus.p3d));
+        if let Some(ref pf) = corpus.pfam {
+            ur_svc = ur_svc.with_domain_vault(Arc::clone(pf));
+        }
+
+        // A9 #2: P61823 lookup vs evaluate cluster_id parity.
+        let p61823_rows = ur_svc
+            .lookup(
+                LookupQuery::ExactAccession("P61823"),
+                LookupEnrichment::ExactBiophysics,
+            )
+            .expect("uniref30 lookup P61823");
+        if let Some(row) = p61823_rows.first() {
+            let rep_p61823 = ur_svc
+                .audit_construct(&ConstructAuditQuery::new(&row.sequence))
+                .expect("uniref30 eval P61823");
+            assert_coherent("w9b_p61823_ur30", &rep_p61823);
+            assert_eq!(
+                rep_p61823.chains[0].cluster_id,
+                Some(row.cluster_id),
+                "W9b A9 #2: P61823 evaluate cluster_id must match lookup cluster_id"
+            );
+        }
+
+        // A9 #3: pelB-TEM1 and IgK-TEM1 preserve full-length PF13354 domain (~250+ aa, not truncated to 27..235).
+        let tem1 = fetch_seq(svc, "P62593");
+        let mature_tem1 = &tem1[23..];
+        let pelb_tem1 = format!("MKYLLPTAAAGLLLLAAQPAMA{mature_tem1}");
+        let igk_tem1 = format!("METDTLLLWVLLLWVPGSTGD{mature_tem1}");
+        for (label, construct) in [("pelB-TEM1", pelb_tem1), ("IgK-TEM1", igk_tem1)] {
+            let mut q = ConstructAuditQuery::new(&construct);
+            q.intent = ConstructCompartmentIntent::Secreted;
+            let rep = ur_svc.audit_construct(&q).expect(label);
+            assert_coherent(&format!("w9b_{label}"), &rep);
+            let beta_lac = rep.chains[0]
+                .domains
+                .iter()
+                .find(|d| d.label.contains("PF13354"));
+            assert!(
+                beta_lac.is_some_and(|d| d.span.len() >= 240),
+                "W9b A9 #3: {label} must map full-length PF13354 (>=240 aa), got cluster={:?} domains={:?}",
+                rep.chains[0].cluster_id,
+                rep.chains[0].domains
+            );
+        }
+    }
+}
+
+#[test]
+fn wave9b_real_corpus_12_case_regressions() {
+    let Some(data_dir) = resolve_data_dir() else {
+        return;
+    };
+    let corpus = open_prod_service(&data_dir);
+    check_wave9b_a1_a2_b2_a3_a4(&corpus.svc);
+    check_wave9b_a3_a4(&corpus.svc);
+    check_wave9b_a5_a6_a8_a9(&corpus);
+    check_wave9b_a9_uniref30(&corpus, &data_dir);
 }

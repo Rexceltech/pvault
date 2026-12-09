@@ -202,11 +202,39 @@ pub struct PrematureStopTruncation {
     pub shifted_to_downstream_orf: bool,
 }
 
+/// Exact integer summary of how much cleaned input DNA was retained by the winning translated ORF
+/// (`A4`, non-wire `Copy` helper on [`TranslatedDnaOrf`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DnaOrfCoverageSummary {
+    /// Total cleaned nucleotide base-pairs submitted for this record.
+    pub input_dna_bp: u32,
+    /// Coding-sequence span length (`end_bp1 - start_bp1 + 1`, or `0` if empty).
+    pub cds_bp_len: u32,
+    /// Floor-rounded percentage (`0..=100`) of `input_dna_bp` retained in the translated ORF.
+    pub retained_pct: u8,
+    /// Exact complement `100 - retained_pct` (`0..=100`).
+    pub discarded_pct: u8,
+}
+
+impl DnaOrfCoverageSummary {
+    /// Returns `true` iff `input_dna_bp >= 150` and the translated ORF discards `>= 35%` of the
+    /// cleaned input DNA (`cds_bp_len * 100 <= input_dna_bp * 65`, exact integer arithmetic).
+    #[inline]
+    #[must_use]
+    pub const fn is_partial_frameshift_or_flank_risk(self) -> bool {
+        self.input_dna_bp >= 150
+            && (self.cds_bp_len as u64).saturating_mul(100)
+                <= (self.input_dna_bp as u64).saturating_mul(65)
+    }
+}
+
 /// Translated polypeptide alongside its [`DnaTranslationMetadataDto`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslatedDnaOrf {
     pub residues: Vec<Residue>,
     pub metadata: DnaTranslationMetadataDto,
+    /// Cleaned input DNA base-pair length submitted to the translator (non-wire).
+    pub input_dna_bp: u32,
     /// 1-based residue positions immediately following stripped internal stop codons (for `Frame1`
     /// `INTERNAL_STOP_CODON` reporting).
     pub internal_stop_positions1: Vec<u16>,
@@ -216,6 +244,52 @@ pub struct TranslatedDnaOrf {
     /// Present when `translate_longest_orf` selected a reverse-complement frame (`-1..-3`),
     /// distinguishing clean reverse-strand plasmid inserts from forward CDSs lacking `ATG` (`P0-2`).
     pub reverse_strand_note: Option<ReverseStrandOrfNote>,
+}
+
+impl TranslatedDnaOrf {
+    /// Returns the exact integer [`DnaOrfCoverageSummary`] comparing translated CDS length against
+    /// [`Self::input_dna_bp`]. Degenerate `input_dna_bp == 0` returns `retained_pct = 100`.
+    #[inline]
+    #[must_use]
+    pub const fn orf_coverage(&self) -> DnaOrfCoverageSummary {
+        let cds_bp_len = if self.residues.is_empty()
+            || self.metadata.cds_bp_span.end_bp1 < self.metadata.cds_bp_span.start_bp1
+        {
+            0
+        } else {
+            self.metadata
+                .cds_bp_span
+                .end_bp1
+                .saturating_sub(self.metadata.cds_bp_span.start_bp1)
+                .saturating_add(1)
+        };
+        if self.input_dna_bp == 0 {
+            return DnaOrfCoverageSummary {
+                input_dna_bp: 0,
+                cds_bp_len,
+                retained_pct: 100,
+                discarded_pct: 0,
+            };
+        }
+        let raw_pct = (cds_bp_len as u64)
+            .saturating_mul(100)
+            .checked_div(self.input_dna_bp as u64);
+        let pct_clamped = match raw_pct {
+            Some(v) if v <= 100 => v,
+            _ => 100,
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "pct_clamped is proven in 0..=100, fitting losslessly in u8"
+        )]
+        let retained_pct = pct_clamped as u8;
+        DnaOrfCoverageSummary {
+            input_dna_bp: self.input_dna_bp,
+            cds_bp_len,
+            retained_pct,
+            discarded_pct: 100u8.saturating_sub(retained_pct),
+        }
+    }
 }
 
 use crate::wire::serde_skip::{is_false, is_zero_u8, is_zero_u16};
@@ -845,6 +919,7 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
         )
     };
     let original_cds_dna = normalize_cds_slice_to_string(cds_slice);
+    let input_dna_bp = u32::try_from(dna.len()).unwrap_or(u32::MAX);
 
     Some(TranslatedDnaOrf {
         residues,
@@ -857,6 +932,7 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
             internal_stop_count: premature_stop_truncation.map_or(0, |t| t.stop_count),
             trailing_partial_bases: 0,
         },
+        input_dna_bp,
         internal_stop_positions1: Vec::new(),
         premature_stop_truncation,
         reverse_strand_note,
@@ -990,6 +1066,7 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
 
     let end_bp1 = u32::try_from(effective_codons * 3).unwrap_or(u32::MAX);
     let original_cds_dna = normalize_cds_slice_to_string(&cds_bytes);
+    let input_dna_bp = u32::try_from(dna.len()).unwrap_or(u32::MAX);
 
     Some(TranslatedDnaOrf {
         residues,
@@ -1005,6 +1082,7 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
             internal_stop_count,
             trailing_partial_bases,
         },
+        input_dna_bp,
         internal_stop_positions1,
         premature_stop_truncation: None,
         reverse_strand_note: None,

@@ -4283,9 +4283,11 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
             .emit()
     };
 
+    // Redox-fold catalytic CxxC (`catalytic_cxxc_pairs_count: 1`) is exempted in Cytosolic intent.
     let surf_cxxc = ChainSurfaceAuditDto {
         disulfide_pairs: vec![cxxc],
         disulfide_pairs_total_count: 1,
+        catalytic_cxxc_pairs_count: 1,
         ..default_surface_audit()
     };
     let eval_cxxc = SurfaceCysEval::from_surface_audit(
@@ -4306,10 +4308,51 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
     ch_trx.surface_audit = Some(surf_cxxc);
     let diags_trx = emit_cys_diags(&ch_trx, &eval_cxxc);
     assert_no_code(&diags_trx, AuditConflictCode::DisulfideInCytosolic, "cxxc");
+    assert_non_redox_cxxc_and_mixed_disulfide_cases(&seq, cxxc, structural);
+}
+
+fn assert_non_redox_cxxc_and_mixed_disulfide_cases(
+    seq: &[Residue],
+    cxxc: pvault_3d::DisulfideCysPairDto,
+    structural: pvault_3d::DisulfideCysPairDto,
+) {
+    let emit_cys_diags = |ch: &ChainViabilityDto, eval: &SurfaceCysEval| {
+        TestDiagFixtureSpec::new(ch)
+            .vault_name(Some("sprot2503"))
+            .biology(ChainBiologyClass::default())
+            .clade(CladeEvalOutcome::NoCluster)
+            .fitness(FitnessEvalOutcome::NotApplicable)
+            .surface_cys(eval.clone())
+            .emit()
+    };
+
+    // Non-redox-fold structural CxxC (`catalytic_cxxc_pairs_count: 0`, e.g. DPP4 CLSC) fires
+    // DISULFIDE_IN_CYTOSOLIC (`A3`).
+    let surf_non_redox_cxxc = ChainSurfaceAuditDto {
+        disulfide_pairs: vec![cxxc],
+        disulfide_pairs_total_count: 1,
+        catalytic_cxxc_pairs_count: 0,
+        ..default_surface_audit()
+    };
+    let eval_non_redox_cxxc = SurfaceCysEval::from_surface_audit(
+        Some(&surf_non_redox_cxxc),
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    assert!(matches!(
+        eval_non_redox_cxxc,
+        SurfaceCysEval::Audited {
+            disulfide_pairs_total_count: 1,
+            structural_disulfide_pairs_count: 1,
+            disulfide_in_cytosolic_actionable: true,
+            ..
+        }
+    ));
 
     let surf_mixed = ChainSurfaceAuditDto {
         disulfide_pairs: vec![cxxc, structural],
         disulfide_pairs_total_count: 2,
+        catalytic_cxxc_pairs_count: 1,
         ..default_surface_audit()
     };
     let eval_mixed = SurfaceCysEval::from_surface_audit(
@@ -4317,7 +4360,7 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
-    let mut ch_mixed = make_minimal_chain_dto(&seq);
+    let mut ch_mixed = make_minimal_chain_dto(seq);
     ch_mixed.surface_audit = Some(surf_mixed);
     let diags_mixed = emit_cys_diags(&ch_mixed, &eval_mixed);
     let warn_diag = find_code(&diags_mixed, AuditConflictCode::DisulfideInCytosolic).expect("warn");
@@ -4331,6 +4374,7 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
     let surf_ov = ChainSurfaceAuditDto {
         disulfide_pairs: vec![cxxc; 16],
         disulfide_pairs_total_count: 18,
+        catalytic_cxxc_pairs_count: 16,
         ..default_surface_audit()
     };
     assert!(matches!(

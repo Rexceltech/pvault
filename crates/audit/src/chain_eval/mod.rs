@@ -9,7 +9,7 @@ pub(crate) mod frames;
 pub(crate) mod holo_propagate;
 #[cfg(test)]
 pub(crate) use self::motifs::ExpPdbCoverageAuthority;
-mod motifs;
+pub(crate) mod motifs;
 pub(crate) mod mpnn;
 pub(crate) mod outcomes;
 pub(crate) mod spine;
@@ -336,6 +336,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) biology: ChainBiologyClass,
     pub(super) bayesian_evidence: ChainBayesianEvidence,
     pub(super) interchain_disulfide_coverage: InterchainDisulfideCoverage,
+    pub(super) redox_policy: crate::cys_partition::RedoxCxxcPolicy,
 }
 
 pub(super) type HoistedEpistasisTuple = (
@@ -2191,9 +2192,161 @@ fn collect_chain_metal_coordinated_positions(
     positions
 }
 
+/// Emits expressed-construct-frame [`pvault_core::epistasis::ConstructMutationEvent`]s strictly
+/// over the aligned parent core (aligned substitutions plus strictly internal indels between the
+/// first and last aligned positions), excluding unaligned N/C-terminal tag/leader overhangs so
+/// tagged constructs (`His6-TEV-GFP_Y66A`) match untagged constructs (`A6`, `INV-W9B-2`).
+fn emit_expressed_aligned_core_mutation_events(
+    expressed: &[Residue],
+    parent: &[Residue],
+) -> Vec<pvault_core::epistasis::ConstructMutationEvent> {
+    use pvault_core::epistasis::ConstructMutationEvent;
+    use pvault_core::types::{Construct, FrameProjection, Pos0};
+
+    if expressed.is_empty() || parent.is_empty() {
+        return Vec::new();
+    }
+    let proj = FrameProjection::<Construct, Construct>::build(expressed, parent);
+    let mut first_q0: Option<usize> = None;
+    let mut last_q0: usize = 0;
+    for q0 in 0..expressed.len() {
+        if proj.project_raw_0based(q0).is_some() {
+            if first_q0.is_none() {
+                first_q0 = Some(q0);
+            }
+            last_q0 = q0;
+        }
+    }
+    let Some(start_q0) = first_q0 else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    let mut prev_aligned: Option<(usize, usize)> = None;
+    let mut pending_ins_len = 0usize;
+    for (q0, &expr_res) in expressed
+        .iter()
+        .enumerate()
+        .take(last_q0 + 1)
+        .skip(start_q0)
+    {
+        let Some(p0) = proj.project_raw_0based(q0).map(Pos0::as_usize) else {
+            pending_ins_len = pending_ins_len.saturating_add(1);
+            continue;
+        };
+        if pending_ins_len > 0 {
+            if let Some((prev_q0, _)) = prev_aligned
+                && let (Ok(after_pos1), Ok(inserted_len)) = (
+                    u16::try_from(prev_q0.saturating_add(1)),
+                    u16::try_from(pending_ins_len),
+                )
+            {
+                events.push(ConstructMutationEvent::InsJunction {
+                    after_pos1,
+                    inserted_len,
+                });
+            }
+            pending_ins_len = 0;
+        }
+        if let Some((prev_q0, prev_p0)) = prev_aligned
+            && p0 > prev_p0.saturating_add(1)
+            && let (Ok(s1), Ok(e1)) = (
+                u16::try_from(prev_q0.saturating_add(1)),
+                u16::try_from(q0.saturating_add(1)),
+            )
+        {
+            events.push(ConstructMutationEvent::DelSpan {
+                start1: s1,
+                end1: e1,
+            });
+        }
+        if let Some(&parent_res) = parent.get(p0)
+            && expr_res != parent_res
+            && let Some(pos1) = ConstructPos1::try_from_usize(q0.saturating_add(1))
+        {
+            events.push(ConstructMutationEvent::Sub { pos1 });
+        }
+        prev_aligned = Some((q0, p0));
+    }
+    events
+}
+
+/// Reconciles single-construct (`parent + sequence`) `CovalentPtmGap` classification against the
+/// expressed-construct-frame [`pvault_core::epistasis::PerResidue3dSiteTrack`] using the exact
+/// shared `extract_structural_guards_for_events` helper and refreshing [`outcomes::FitnessVerdict`]
+/// in lockstep (`A6`, `INV-W4A-3`).
+fn reconcile_single_construct_covalent_ptm_gap(
+    input: &SingleChainAuditInput<'_>,
+    site_track: &pvault_core::epistasis::PerResidue3dSiteTrack,
+    fitness_outcome: &mut FitnessEvalOutcome,
+) {
+    use pvault_core::epistasis::{
+        FitnessSource, MutationalEffectClass, MutationalEffectClassInput, Site1dFlags,
+    };
+
+    let Some(explicit_parent) = input.explicit_parent else {
+        return;
+    };
+    if site_track.is_empty() {
+        return;
+    }
+    let FitnessEvalOutcome::Scored {
+        summary, verdict, ..
+    } = fitness_outcome
+    else {
+        return;
+    };
+    if summary.mutated_positions == 0 {
+        return;
+    }
+    let expressed = &input.expressed_chain.residues;
+    let events = emit_expressed_aligned_core_mutation_events(expressed, &explicit_parent.residues);
+    if events.is_empty() {
+        return;
+    }
+    let guards = site_track.extract_structural_guards_for_events(
+        &events,
+        expressed.len(),
+        0,
+        expressed.len(),
+    );
+    if !guards.hits_covalent_ptm_gap() {
+        return;
+    }
+    if site_track.all_events_hit_site_flag_aligned(
+        &events,
+        expressed.len(),
+        0,
+        expressed.len(),
+        Site1dFlags::COVALENT_PTM_CHROMOPHORE,
+    ) {
+        summary.mpnn_3d_delta_e = None;
+    }
+    let fitness_source = summary.fitness_source.unwrap_or(FitnessSource::MsaOnly);
+    let msa_total_delta_e = (fitness_source != FitnessSource::Mpnn3dOnly
+        && summary.delta_e_indep.is_finite())
+    .then(|| {
+        let epi = if summary.delta_e_epistatic.is_finite() {
+            summary.delta_e_epistatic
+        } else {
+            0.0
+        };
+        summary.delta_e_indep + epi
+    });
+    summary.effect_class = Some(MutationalEffectClass::classify(
+        MutationalEffectClassInput {
+            composite_score: summary.delta_e_total,
+            msa_total_delta_e,
+            mpnn_3d_delta_e: summary.mpnn_3d_delta_e,
+            fitness_source,
+            guards,
+        },
+    ));
+    *verdict = outcomes::FitnessVerdict::from_evaluated_summary(summary);
+}
+
 /// Runs the single-authority disjoint 7-role [`crate::cys_partition::Cysteine3dPartition`] over
 /// finalized `mature_span` and refreshes `cleavage_profile`/`buffer_audit`/`disulfide_state` if
-/// disulfide or metal-masked cysteine counts changed (`INV-W9-CYS-DISJOINT-5`).
+/// disulfide or catalytic `CxxC` counts changed (`INV-W9-CYS-DISJOINT-5`, `A3`, `A5`).
 fn reconcile_chain_cys_partition_and_buffer(
     input: &SingleChainAuditInput<'_>,
     stage1: &ChainBiologyStage1<'_>,
@@ -2201,21 +2354,27 @@ fn reconcile_chain_cys_partition_and_buffer(
     domains: &[ConstructDomainSpanDto],
     cofactors: &[CofactorAnnotationDto],
     buf_state: &mut ChainNeffAndBufferState,
-) {
+) -> crate::cys_partition::RedoxCxxcPolicy {
     let expressed_residues = &input.expressed_chain.residues;
+    let redox_policy = crate::cys_partition::RedoxCxxcPolicy::resolve(
+        domains,
+        cofactors,
+        &input.spine.matched_motifs,
+        expressed_residues,
+    );
     let seq_len = expressed_residues.len();
     if seq_len == 0 {
-        return;
+        return redox_policy;
     }
     let Some(surf_ref) = stage3.structural_model.surface_audit.as_ref() else {
-        return;
+        return redox_policy;
     };
     let mature_span = buf_state
         .cleavage_profile
         .mature_span
         .or_else(|| ConstructSpan1::from_raw_1based(1, u16::try_from(seq_len).unwrap_or(u16::MAX)));
     let Some(mature_span) = mature_span else {
-        return;
+        return redox_policy;
     };
     let (modeled_mask, abstained_low_res_mask) =
         ChainStructuralModel::compute_modeled_and_abstained_masks(
@@ -2233,7 +2392,7 @@ fn reconcile_chain_cys_partition_and_buffer(
         surf_ref,
     );
     let Some(ref mut surf) = stage3.structural_model.surface_audit else {
-        return;
+        return redox_policy;
     };
     let raw_inter = input.spine.interchain_disulfide_mask.as_bool_slice();
     let mut inter_mask = vec![false; seq_len];
@@ -2243,11 +2402,10 @@ fn reconcile_chain_cys_partition_and_buffer(
             inter_mask[dst] = true;
         }
     }
-    let has_flavin = holo_propagate::has_flavin_prosthetic_cofactor(cofactors);
-    let has_nad = holo_propagate::has_nad_cofactor(cofactors);
     let prev_ss = surf.disulfide_pairs_total_count;
     let prev_inter = surf.interchain_disulfide_cysteines_count;
-    let prev_masked = stage3.structural_model.raw_non_titratable_cys_masked;
+    let prev_catalytic_cxxc = surf.catalytic_cxxc_pairs_count;
+    let prev_masked = buf_state.buffer_audit.non_titratable_cys_masked;
 
     let partition = crate::cys_partition::Cysteine3dPartition::partition(
         &crate::cys_partition::Cysteine3dPartitionInput {
@@ -2259,41 +2417,26 @@ fn reconcile_chain_cys_partition_and_buffer(
             interchain_disulfide_mask: &inter_mask,
             raw_disulfide_pairs: &surf.disulfide_pairs,
             raw_exposed_free_cys: &surf.exposed_free_cysteines,
-        },
-        |ri, rj| {
-            let redox_ctx = outcomes::resolve_pair_disulfide_redox_context(
-                has_flavin,
-                has_nad,
-                expressed_residues,
-                ri.get(),
-                rj.get(),
-            );
-            matches!(
-                outcomes::classify_disulfide_pair_with_context(ri.get(), rj.get(), redox_ctx),
-                outcomes::DisulfideClass::CatalyticVicinalCxxC
-                    | outcomes::DisulfideClass::CatalyticFlavoproteinCxxxxC
-            )
+            redox_policy,
         },
     );
     partition.apply_to_surface_audit(surf);
-    let new_masked = if input.query.intent == ConstructCompartmentIntent::Cytosolic {
-        partition.metal_coordinated_cysteines_count
-    } else {
-        partition
-            .disulfide_pairs_total_count
-            .saturating_mul(2)
-            .saturating_add(partition.interchain_disulfide_cysteines_count)
-            .saturating_add(partition.metal_coordinated_cysteines_count)
-    };
-    let changed = surf.disulfide_pairs_total_count != prev_ss
+    let new_masked = partition.disulfide_cys_masked_count(input.query.intent);
+    let buffer_changed = surf.disulfide_pairs_total_count != prev_ss
         || surf.interchain_disulfide_cysteines_count != prev_inter
         || new_masked != prev_masked;
+    let catalytic_changed = surf.catalytic_cxxc_pairs_count != prev_catalytic_cxxc;
     stage3.structural_model.disulfide_bonded_cys_1based = partition.disulfide_bonded_cys_1based;
-    stage3.structural_model.raw_non_titratable_cys_masked = new_masked;
 
-    if changed {
+    if buffer_changed {
         refresh_reconciled_chain_buffer_state(input, stage1, stage3, buf_state);
+    } else if catalytic_changed {
+        buf_state.disulfide_state.oxidizing_3d_disulfides =
+            outcomes::ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(
+                stage3.structural_model.surface_audit.as_ref(),
+            );
     }
+    redox_policy
 }
 
 fn refresh_reconciled_chain_buffer_state(
@@ -2332,6 +2475,11 @@ fn assemble_stage4_chain_output(
     mut bundle: Stage4ResolvedBundle,
 ) -> SingleChainAuditOutput {
     finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
+    reconcile_single_construct_covalent_ptm_gap(
+        input,
+        &stage3.structural_model.site_track,
+        &mut stage2.fitness_outcome,
+    );
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
         (
             &input.chain.residues,
@@ -2349,7 +2497,7 @@ fn assemble_stage4_chain_output(
         ),
     );
     let domains = bundle.domains_and_linkers.domains;
-    reconcile_chain_cys_partition_and_buffer(
+    let redox_policy = reconcile_chain_cys_partition_and_buffer(
         input,
         stage1,
         &mut stage3,
@@ -2397,6 +2545,7 @@ fn assemble_stage4_chain_output(
             biology,
             bayesian_evidence: bundle.bayesian_evidence,
             interchain_disulfide_coverage,
+            redox_policy,
         },
         bundle.motifs.nglyc_sequon_spans,
         bundle.raw_membrane_n_term_topology,
@@ -2805,11 +2954,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             annotation_cues: &ig_cues,
         });
         let mut pdom_znf_spans = Vec::new();
+        let mut has_kinase_domain_pdom = false;
         for d in &domains_and_linkers.domains {
-            if d.source == crate::dto::ConstructDomainSource::PfamPdom
-                && is_znf_pfam_domain_label(&d.label)
-            {
-                pdom_znf_spans.push(d.span);
+            if d.source == crate::dto::ConstructDomainSource::PfamPdom {
+                if is_znf_pfam_domain_label(&d.label) {
+                    pdom_znf_spans.push(d.span);
+                }
+                if motifs::is_kinase_pfam_domain_label(&d.label) {
+                    has_kinase_domain_pdom = true;
+                }
             }
         }
         let motifs = partition_and_merge_chain_motifs(
@@ -2824,6 +2977,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pdom_znf_spans: &pdom_znf_spans,
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
                 has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
+                has_kinase_domain_pdom,
                 ig_class,
             },
         );
@@ -2975,9 +3129,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             admitted,
             &super::surface_and_rescue::UnifiedDomain3dEvalInput {
                 construct_slice: chain_slice,
-                intent: query.intent,
                 spine,
-                cargo_cleavage_profile: &stage1.cargo_cleavage_profile,
                 topology_spans: &topology_spans,
                 signal_peptide_cleavage_pos,
                 has_signal_peptide: stage1.resolved_sp.is_active(),
@@ -2989,7 +3141,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ),
                 },
                 resolved_3d_mask,
-                is_parent_anchored: input.explicit_parent.is_some(),
+                explicit_parent_residues: input.explicit_parent.map(|p| p.residues.as_slice()),
                 #[cfg(test)]
                 single_track_fold_authority: None,
                 suite: AuditSuiteRequest::from_flags(

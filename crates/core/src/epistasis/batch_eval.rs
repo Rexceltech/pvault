@@ -25,8 +25,7 @@ use super::potts::{MAX_POTTS_ACTIVE_COLS, PottsDirectCouplingModel};
 use super::site_context::{
     BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
     BatchOutlierKind, BatchVariantStatus, PerResidue3dSiteTrack, Site1dFlags,
-    events_break_3d_disulfide_aligned, events_hit_site_flag_aligned,
-    format_bounded_site_context_aligned,
+    events_break_3d_disulfide_aligned, format_bounded_site_context_aligned,
 };
 use super::types::DisulfideRedoxState;
 use super::types::{
@@ -2586,36 +2585,12 @@ pub(super) fn resolve_batch_site_annotation(
         span.cargo_offset0,
         span.cargo_len,
     );
-    let mut guards = EffectClassStructuralGuards::EMPTY;
-    if events_break_3d_disulfide_aligned(
-        track,
+    let guards = track.extract_structural_guards_for_events(
         events,
         span.raw_parent_len,
         span.cargo_offset0,
         span.cargo_len,
-    ) {
-        guards = guards.with_disulfide_break();
-    }
-    if events_hit_site_flag_aligned(
-        track,
-        events,
-        span.raw_parent_len,
-        span.cargo_offset0,
-        span.cargo_len,
-        Site1dFlags::METAL_LIGAND,
-    ) {
-        guards = guards.with_metal_ligand();
-    }
-    if events_hit_site_flag_aligned(
-        track,
-        events,
-        span.raw_parent_len,
-        span.cargo_offset0,
-        span.cargo_len,
-        Site1dFlags::COVALENT_PTM_CHROMOPHORE,
-    ) {
-        guards = guards.with_covalent_ptm_gap();
-    }
+    );
     BatchSiteAnnotation { site, guards }
 }
 
