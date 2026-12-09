@@ -180,54 +180,67 @@ PVVEP02_DEFAULT_GEMME_SKIP_HIDDEN: int = 16
 PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE: float = 3.0
 
 # ---------------------------------------------------------------------------
-# Stage 4 PVVEP04 Clean-Break EvoTowerV4 + Frozen Struct3dTowerV2 Constants
+# Stage 5 PVVEP05 Clean-Break Struct3dTowerV3 (80D) + EvoTowerV4 (238D) Constants
 # ---------------------------------------------------------------------------
 
-PVVEP04_MAGIC: bytes = b"PVVEP04\x00"
-PVVEP04_VERSION: int = 4
-PVVEP04_ALIGN: int = 64
-PVVEP04_HEADER_BYTES: int = 512
-PVVEP04_MAX_MEMBERS: int = 5
-PVVEP04_HEADER_RESERVED_BYTES: int = 180
-PVVEP04_MAX_FILE_BYTES: int = 16 * 1024 * 1024  # 16.0 MiB strict L3 footprint ceiling
+PVVEP05_MAGIC: bytes = b"PVVEP05\x00"
+PVVEP05_VERSION: int = 5
+PVVEP05_ALIGN: int = 64
+PVVEP05_HEADER_BYTES: int = 512
+PVVEP05_MAX_MEMBERS: int = 5
+PVVEP05_HEADER_RESERVED_BYTES: int = 152
+PVVEP05_MAX_FILE_BYTES: int = 16 * 1024 * 1024  # 16.0 MiB strict L3 footprint ceiling
 
-PVVEP04_FLAG_HAS_STRUCT3D: int = 1 << 0
-PVVEP04_FLAG_HAS_EVO: int = 1 << 1
-PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP: int = 1 << 2
-PVVEP04_KNOWN_FLAGS_MASK: int = (
-    PVVEP04_FLAG_HAS_STRUCT3D
-    | PVVEP04_FLAG_HAS_EVO
-    | PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP
+PVVEP05_FLAG_HAS_STRUCT3D: int = 1 << 0
+PVVEP05_FLAG_HAS_EVO: int = 1 << 1
+PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP: int = 1 << 2
+PVVEP05_KNOWN_FLAGS_MASK: int = (
+    PVVEP05_FLAG_HAS_STRUCT3D
+    | PVVEP05_FLAG_HAS_EVO
+    | PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP
 )
 
-PVVEP04_ENSEMBLE_MEAN_POTTS: int = 0
-PVVEP04_WEIGHT_DTYPE_FP32_BLIS: int = 0
+PVVEP05_ENSEMBLE_MEAN_POTTS: int = 0
+PVVEP05_WEIGHT_DTYPE_FP32_BLIS: int = 0
+PVVEP05_INDEL_MODE_PURE_POTTS: int = 0
+PVVEP05_INDEL_MODE_HYBRID_S2: int = 1
 
-PVVEP04_EVO_NODE_IN_DIM: int = 238
-PVVEP04_EVO_EDGE_SCALAR_DIM: int = 6
-PVVEP04_EVO_SKIP_GATE_IN_DIM: int = 10
-PVVEP04_EVO_CTMC_NUM_GAMMA_RATES: int = 4
-PVVEP04_DEFAULT_J_LOW_RANK: int = 8
-PVVEP04_DEFAULT_HOPFIELD_RANK: int = 8
-PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN: int = 16
-PVVEP04_DEFAULT_PSSM_SKIP_EPS: float = 1.0e-3
-PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE: float = 2.0
-PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN: int = 16
-PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE: float = 2.0
-PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN: int = 16
-PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE: float = 3.0
-PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN: int = 16
-PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE: float = 1.0
-PVVEP04_DEFAULT_CTMC_K: float = 16.0
-PVVEP04_DEFAULT_JS_SHRINK_K: float = 64.0
-PVVEP04_DEFAULT_FUSION_WEIGHT: float = 2.0
-PVVEP04_DEFAULT_NEFF_RAMP_K: float = 8.0
-PVVEP04_DEFAULT_RMS_EPS: float = 1.0e-6
-PVVEP04_DEFAULT_RMS_MIN_SCALE: float = 1.0e-3
-PVVEP04_DEFAULT_FUSION_CONS_LAMBDA: float = 0.5
-PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0: float = 0.0
-PVVEP04_DEFAULT_INDEL_REG_BETA: float = 0.5
-PVVEP04_DEFAULT_INDEL_REG_HALF_WIN: int = 3
+PVVEP05_STRUCT3D_GNM_DIM: int = 4
+PVVEP05_STRUCT3D_BASE_NODE_DIM: int = 71  # 67D Struct3dTowerV2 base + 4D sequence-free GNM [67..71)
+PVVEP05_STRUCT3D_NODE_IN_DIM: int = 80  # 71D base + 9D on-device backbone torsions [71..80)
+PVVEP05_EVO_NODE_IN_DIM: int = 238
+PVVEP05_EVO_EDGE_SCALAR_DIM: int = 6
+PVVEP05_EVO_SKIP_GATE_IN_DIM: int = 10
+PVVEP05_EVO_CTMC_NUM_GAMMA_RATES: int = 4
+PVVEP05_DEFAULT_J_LOW_RANK: int = 8
+PVVEP05_DEFAULT_HOPFIELD_RANK: int = 8
+PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN: int = 16
+PVVEP05_DEFAULT_PSSM_SKIP_EPS: float = 1.0e-3
+PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE: float = 2.0
+PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN: int = 16
+PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE: float = 2.0
+PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN: int = 16
+PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE: float = 3.0
+PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN: int = 16
+PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE: float = 1.0
+PVVEP05_DEFAULT_CTMC_K: float = 16.0
+PVVEP05_DEFAULT_JS_SHRINK_K: float = 64.0
+PVVEP05_DEFAULT_FUSION_WEIGHT: float = 2.0
+PVVEP05_DEFAULT_NEFF_RAMP_K: float = 8.0
+PVVEP05_DEFAULT_RMS_EPS: float = 1.0e-6
+PVVEP05_DEFAULT_RMS_MIN_SCALE: float = 1.0e-3
+PVVEP05_DEFAULT_FUSION_CONS_LAMBDA: float = 0.5
+PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0: float = 0.0
+PVVEP05_DEFAULT_INDEL_REG_BETA: float = 0.5
+PVVEP05_DEFAULT_INDEL_REG_HALF_WIN: int = 3
+# PVVEP05 Hierarchical 3-Pillar Fusion & Gating header defaults [332..360)
+PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX: float = 0.0
+PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID: float = 16.0
+PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER: float = 0.0
+PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA: float = 0.0
+PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR: float = 1.0
+PVVEP05_DEFAULT_FUSION_AFDB_PACK_K: float = 0.0
+PVVEP05_DEFAULT_INDEL_MODE: int = PVVEP05_INDEL_MODE_HYBRID_S2
 
 VEP_DEFAULT_K_NEIGHBORS: int = 32
 VEP_DUAL_3D_NEIGHBORS: int = 24
@@ -300,11 +313,61 @@ def compute_pvvep02_evo_edge_in_dim(
     return (2 * int(max_rel_pos) + 1) + PVVEP02_EVO_EDGE_SCALAR_DIM
 
 
-def compute_pvvep04_evo_edge_in_dim(
+def compute_pvvep05_struct3d_edge_in_dim(
+    num_rbf: int = VEP_DEFAULT_NUM_RBF,
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> int:
+    """Computes exact `Struct3dTowerV3` edge feature width (`483` at `num_rbf=16, max_rel_pos=32`)."""
+    return compute_pvvep02_struct3d_edge_in_dim(num_rbf=num_rbf, max_rel_pos=max_rel_pos)
+
+
+def compute_pvvep05_evo_edge_in_dim(
     max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
 ) -> int:
     """Computes exact `EvoTowerV4` edge feature width (`71` at `max_rel_pos=32`)."""
-    return (2 * int(max_rel_pos) + 1) + PVVEP04_EVO_EDGE_SCALAR_DIM
+    return (2 * int(max_rel_pos) + 1) + PVVEP05_EVO_EDGE_SCALAR_DIM
+
+
+def encode_struct3d_v3_gnm_block_numpy(
+    gnm_dynamics: np.ndarray | None,  # [L_q, 3] float16/float32 or None
+    coord_mask: np.ndarray,  # [L_q] bool
+    *,
+    has_gnm_flag: bool = True,
+) -> np.ndarray:
+    """Exact pinned `[67..71)` sequence-free GNM 4D feature block (`INV-V50-FORMAT-1`).
+
+    Per-residue validity:
+        `site_has_gnm[i] = has_gnm_flag & coord_mask[i] & all_finite(gnm[i, 0..3]) & (gnm[i, 1] > 0.0)`
+    If `site_has_gnm[i]`:
+        `[clip(gnm[i, 0], 0, 10), clip(log1p(max(gnm[i, 1], 0)), 0, 10), clip(gnm[i, 2], 0, 10), 1.0]`
+    Else:
+        `[0.0, 0.0, 0.0, 0.0]`.
+    """
+    cm = np.asarray(coord_mask, dtype=np.bool_)
+    seq_len = int(cm.shape[0])
+    out = np.zeros((seq_len, PVVEP05_STRUCT3D_GNM_DIM), dtype=np.float32)
+    if (not has_gnm_flag) or gnm_dynamics is None or seq_len == 0 or (not np.any(cm)):
+        return out
+    g = np.asarray(gnm_dynamics, dtype=np.float32)
+    if g.shape != (seq_len, NUM_GNM_DYNAMICS_CHANNELS):
+        raise ValueError(
+            f"gnm_dynamics shape mismatch: expected ({seq_len}, {NUM_GNM_DYNAMICS_CHANNELS}), got {g.shape}"
+        )
+    site_has_gnm = cm & np.all(np.isfinite(g), axis=-1) & (g[:, 1] > np.float32(0.0))
+    if not np.any(site_has_gnm):
+        return out
+    g_safe = np.where(site_has_gnm[:, None], g, np.float32(0.0))
+    zero_f32 = np.float32(0.0)
+    ten_f32 = np.float32(10.0)
+    out[:, 0] = np.where(site_has_gnm, np.clip(g_safe[:, 0], zero_f32, ten_f32), zero_f32)
+    out[:, 1] = np.where(
+        site_has_gnm,
+        np.clip(np.log1p(np.maximum(g_safe[:, 1], zero_f32)), zero_f32, ten_f32),
+        zero_f32,
+    )
+    out[:, 2] = np.where(site_has_gnm, np.clip(g_safe[:, 2], zero_f32, ten_f32), zero_f32)
+    out[:, 3] = site_has_gnm.astype(np.float32)
+    return out
 
 HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIIIQQQQ32s28sI")
 SECTION_DESC_STRUCT = struct.Struct("<QQII")

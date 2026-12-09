@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Comprehensive unit & parity tests for PVVSHD04, EvoTowerV4, WA-1/2/4/5a Muon+WSD, PVVEP04, and S2 indels."""
+"""Comprehensive unit & parity tests for PVVSHD04, EvoTowerV4, Struct3dTowerV3 (80D), WA-1/2/4/5a Muon+WSD, PVVEP05, 3-Pillar Fusion, and S2 indels."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import Any
+import unittest
 
 import numpy as np
-import pytest
 import torch
 
 from vep_train.constants import (
@@ -33,8 +34,14 @@ from vep_train.constants import (
     NUM_INDEL_HMM_CHANNELS,
     NUM_PHYLO_SHELLS_V4,
     NUM_TKF91_INDEL_CHANNELS,
-    PVVEP04_HEADER_BYTES,
-    PVVEP04_MAGIC,
+    PVVEP05_HEADER_BYTES,
+    PVVEP05_INDEL_MODE_HYBRID_S2,
+    PVVEP05_INDEL_MODE_PURE_POTTS,
+    PVVEP05_MAGIC,
+    PVVEP05_MAX_FILE_BYTES,
+    PVVEP05_STRUCT3D_BASE_NODE_DIM,
+    PVVEP05_STRUCT3D_NODE_IN_DIM,
+    PVVEP05_VERSION,
     PVVSHD_SECTION_ALIGN,
     PVVSHD_V4_HEADER_BYTES,
     PVVSHD_V4_MAGIC,
@@ -50,19 +57,27 @@ from vep_train.constants import (
     apply_boltz_wt_gamma0_numpy,
     compute_yang_gamma4_rates_numpy,
     crc32c,
+    encode_struct3d_v3_gnm_block_numpy,
 )
 from vep_train.dataset import PvvshdCorpus, PvvshdShard
 from vep_train.eval_disjoint_dev import evaluate_disjoint_dev
 from vep_train.export_pvvep import (
-    MmapPvvep04Model,
-    PVVEP04_MAX_FILE_BYTES,
-    Pvvep04Header,
-    export_pvvep04_binary,
-    numpy_infer_pvvep04_evo,
-    numpy_pvvep04_multi_mutant_delta_e,
-    numpy_pvvep04_single_mutant_delta_e,
-    numpy_pvvep04_tower_rms_scale,
-    score_pvvep04_indel_edit_numpy,
+    MmapPvvep05Model,
+    Pvvep05Header,
+    compute_pvvep05_afdb_packing_c3d_numpy,
+    compute_pvvep05_fusion_weights_numpy,
+    export_pvvep05_binary,
+    numpy_fuse_pvvep05_multi_mutant,
+    numpy_infer_pvvep05_evo,
+    numpy_infer_pvvep05_struct3d,
+    numpy_pvvep05_fuse_3d_pillar,
+    numpy_pvvep05_fuse_msa_pillar,
+    numpy_pvvep05_fuse_towers,
+    numpy_pvvep05_multi_mutant_delta_e,
+    numpy_pvvep05_row_centered_rms,
+    numpy_pvvep05_single_mutant_delta_e,
+    numpy_pvvep05_tower_rms_scale,
+    score_pvvep05_indel_edit_numpy,
 )
 from vep_train.features import ModalityDropoutConfig, TokenBatchConfig
 from vep_train.model_v2 import (
@@ -73,8 +88,13 @@ from vep_train.model_v2 import (
     EvoTowerV4,
     EvoTowerV4Config,
     IndependentTowerKind,
+    STRUCT3D_V3_BASE_NODE_DIM,
+    STRUCT3D_V3_MODEL_ARCH,
+    STRUCT3D_V3_NODE_IN_DIM,
     Struct3dTowerV2,
     Struct3dTowerV2Config,
+    Struct3dTowerV3,
+    Struct3dTowerV3Config,
     V2LossWeights,
     _SymExpmGamma4MatvecFn,
     _YangGamma4RatesFn,
@@ -82,17 +102,22 @@ from vep_train.model_v2 import (
     _build_ctmc_offdiag_buffers,
     _build_ctmc_pi_and_m,
     build_evo_v4_sample_numpy,
+    build_struct3d_v2_sample_numpy,
     collate_evo_v4_batch,
     collate_evo_v4_packed,
+    collate_struct3d_v2_batch,
     compute_evo_v4_losses,
+    compute_v2_tower_losses,
     count_v2_parameters,
 )
 from vep_train.train_v2 import (
     MuonWithAdamW,
     V2TokenBudgetBatchSampler,
     V2TrainConfig,
+    _effective_dropout_cfg_for_model,
     build_wsd_scheduler,
     partition_params_for_muon,
+    run_v2_smoke_step,
     train_v2_model,
 )
 from vep_train.verify_shards import verify_pvvshd_corpus
@@ -448,861 +473,1786 @@ def _write_synthetic_pvvshd04_corpus(
     return out_dir
 
 
-def test_pvvshd04_roundtrip_zero_copy_and_verifier(tmp_path: Path) -> None:
-    shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "pvvshd04")
-    summary = verify_pvvshd_corpus(shard_dir)
-    assert summary.format_version == PVVSHD_V4_VERSION
-    assert summary.total_records == 4
-    assert summary.zero_copy_owndata_false is True
+class TestV40AndV50Pvvep05(unittest.TestCase):
+    def test_pvvshd04_roundtrip_zero_copy_and_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "pvvshd04")
+            summary = verify_pvvshd_corpus(shard_dir)
+            assert summary.format_version == PVVSHD_V4_VERSION
+            assert summary.total_records == 4
+            assert summary.zero_copy_owndata_false is True
 
-    with PvvshdCorpus(shard_dir, verify_checksums=True) as corpus:
-        assert corpus.format_version == PVVSHD_V4_VERSION
-        s0 = corpus[0]
-        assert s0.num_phylo_shells == NUM_PHYLO_SHELLS_V4
-        assert s0.boltz_loo_b4_f16(MsaDepthTier.FULL) is not None
-        assert not s0.boltz_loo_b4_f16(MsaDepthTier.FULL).flags.owndata
-        assert s0.tkf91_indel_f16(MsaDepthTier.FULL) is not None
-        assert s0.gauss_dca_csr(MsaDepthTier.FULL) is not None
-        assert s0.gauss_dca_j_pairs is not None and len(s0.gauss_dca_j_pairs) > 0
-        assert s0.gnm_dynamics_f16 is not None and s0.gnm_dynamics_f16.shape == (22, 3)
-        assert s0.phys_ddg_f16 is not None and s0.phys_ddg_f16.shape == (22, 20)
+            with PvvshdCorpus(shard_dir, verify_checksums=True) as corpus:
+                assert corpus.format_version == PVVSHD_V4_VERSION
+                s0 = corpus[0]
+                assert s0.num_phylo_shells == NUM_PHYLO_SHELLS_V4
+                assert s0.boltz_loo_b4_f16(MsaDepthTier.FULL) is not None
+                assert not s0.boltz_loo_b4_f16(MsaDepthTier.FULL).flags.owndata
+                assert s0.tkf91_indel_f16(MsaDepthTier.FULL) is not None
+                assert s0.gauss_dca_csr(MsaDepthTier.FULL) is not None
+                assert s0.gauss_dca_j_pairs is not None and len(s0.gauss_dca_j_pairs) > 0
+                assert s0.gnm_dynamics_f16 is not None and s0.gnm_dynamics_f16.shape == (22, 3)
+                assert s0.phys_ddg_f16 is not None and s0.phys_ddg_f16.shape == (22, 20)
 
-        cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=2, use_gauss_dca_skip=True)
-        rng = np.random.Generator(np.random.PCG64(7))
-        rec = build_evo_v4_sample_numpy(
-            s0,
-            is_training=True,
-            model_cfg=cfg,
-            dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.25),
-            rng=rng,
-            homolog_k_sub=8,
-            decoupled_masking=False,
-        )
-        assert rec.node_feat.shape == (22, EVO_V4_NODE_IN_DIM)
-        assert rec.homolog_aa_u8.shape == (8, 22)
-        assert rec.gdca_j.shape[0] > 0
-        # Verify atomic [0..232) masking & preserved [232..238) positional channels
-        assert bool(rec.msa_col_masked.any())
-        assert np.all(rec.node_feat[rec.msa_col_masked, :EVO_V4_MSA_ALL_DIM] == 0.0)
-        assert np.any(rec.node_feat[rec.msa_col_masked, EVO_V4_MSA_ALL_DIM:] != 0.0)
-
-
-@pytest.mark.parametrize("use_gauss_dca_skip", [False, True])
-def test_evo_v4_packed_vs_padded_forward_and_grad_parity(tmp_path: Path, use_gauss_dca_skip: bool) -> None:
-    shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / f"shd_gdca_{int(use_gauss_dca_skip)}")
-    cfg = EvoTowerV4Config.for_hidden_dim(
-        32,
-        num_layers=2,
-        dropout=0.0,
-        j_low_rank=8,
-        hopfield_rank=8,
-        use_gauss_dca_skip=use_gauss_dca_skip,
-        use_priv3d_aux=True,
-    )
-    items = []
-    with PvvshdCorpus(shard_dir) as corpus:
-        for i in range(3):
-            rng = np.random.Generator(np.random.PCG64(100 + i))
-            items.append(
-                build_evo_v4_sample_numpy(
-                    corpus[i],
+                cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=2, use_gauss_dca_skip=True)
+                rng = np.random.Generator(np.random.PCG64(7))
+                rec = build_evo_v4_sample_numpy(
+                    s0,
                     is_training=True,
                     model_cfg=cfg,
-                    dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.15),
+                    dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.25),
                     rng=rng,
+                    homolog_k_sub=8,
+                    decoupled_masking=False,
+                )
+                assert rec.node_feat.shape == (22, EVO_V4_NODE_IN_DIM)
+                assert rec.homolog_aa_u8.shape == (8, 22)
+                assert rec.gdca_j.shape[0] > 0
+                # Verify atomic [0..232) masking & preserved [232..238) positional channels
+                assert bool(rec.msa_col_masked.any())
+                assert np.all(rec.node_feat[rec.msa_col_masked, :EVO_V4_MSA_ALL_DIM] == 0.0)
+                assert np.any(rec.node_feat[rec.msa_col_masked, EVO_V4_MSA_ALL_DIM:] != 0.0)
+
+    def test_evo_v4_packed_vs_padded_forward_and_grad_parity(self) -> None:
+        for use_gauss_dca_skip in (False, True):
+            with self.subTest(use_gauss_dca_skip=use_gauss_dca_skip), tempfile.TemporaryDirectory() as td:
+                tmp_path = Path(td)
+                shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / f"shd_gdca_{int(use_gauss_dca_skip)}")
+                cfg = EvoTowerV4Config.for_hidden_dim(
+                    32,
+                    num_layers=2,
+                    dropout=0.0,
+                    j_low_rank=8,
+                    hopfield_rank=8,
+                    use_gauss_dca_skip=use_gauss_dca_skip,
+                    use_priv3d_aux=True,
+                )
+                items = []
+                with PvvshdCorpus(shard_dir) as corpus:
+                    for i in range(3):
+                        rng = np.random.Generator(np.random.PCG64(100 + i))
+                        items.append(
+                            build_evo_v4_sample_numpy(
+                                corpus[i],
+                                is_training=True,
+                                model_cfg=cfg,
+                                dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.15),
+                                rng=rng,
+                                homolog_k_sub=4,
+                                decoupled_masking=False,
+                            )
+                        )
+
+                b_pad = collate_evo_v4_batch(items)
+                b_pck = collate_evo_v4_packed(items, pad_multiple=256)
+                assert b_pck["node_feat"].shape[0] % 256 == 0
+                assert int(b_pck["res_mask"].sum().item()) == sum(it.seq_len for it in items)
+
+                torch.manual_seed(1234)
+                m_pad = EvoTowerV4(cfg)
+                m_pck = EvoTowerV4(cfg)
+                m_pck.load_state_dict(m_pad.state_dict())
+                m_pad.train()
+                m_pck.train()
+
+                out_pad = m_pad(b_pad, return_aux=True, materialize_dense_j=True)
+                out_pck = m_pck(b_pck, return_aux=True, materialize_dense_j=True)
+
+                cur = 0
+                for b_idx, it in enumerate(items):
+                    lq = it.seq_len
+                    assert torch.max(torch.abs(out_pad.h_i[b_idx, :lq] - out_pck.h_i[cur : cur + lq])).item() < 1.0e-5
+                    assert torch.max(torch.abs(out_pad.J_ij[b_idx, :lq] - out_pck.J_ij[cur : cur + lq])).item() < 1.0e-5
+                    assert torch.max(torch.abs(out_pad.hopfield_w[b_idx, :lq] - out_pck.hopfield_w[cur : cur + lq])).item() < 1.0e-5
+                    assert torch.max(torch.abs(out_pad.hopfield_gamma_eff[b_idx] - out_pck.hopfield_gamma_eff[b_idx])).item() < 1.0e-6
+                    assert torch.max(torch.abs(out_pad.indel_hmm_logits[b_idx, :lq] - out_pck.indel_hmm_logits[cur : cur + lq])).item() < 1.0e-5
+                    assert torch.max(torch.abs(out_pad.ins_aa_logits[b_idx, :lq] - out_pck.ins_aa_logits[cur : cur + lq])).item() < 1.0e-5
+                    for ak in out_pad.aux:
+                        assert torch.max(torch.abs(out_pad.aux[ak][b_idx, :lq] - out_pck.aux[ak][cur : cur + lq])).item() < 1.0e-5
+                    cur += lq
+
+                lw = V2LossWeights(
+                    w_potts_wt=0.0,
+                    wt_label_smoothing=0.0,
+                    w_homolog_nll=1.0,
+                    w_deep_msa_kl=0.5,
+                    w_indel_hmm=0.25,
+                    w_ins_aa=0.15,
+                    w_gauge_l2=1.0e-3,
+                    w_h_gnn_l2=1.0e-3,
+                    msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
+                    w_aux_interface=0.10,
+                    w_aux_func_sites=0.15,
+                    w_aux_dynamics=0.10,
+                    w_aux_pvtopo=0.1,
+                    w_aux_phylo_rate=0.05,
+                    w_aux_burial_hse=0.2,
+                    w_aux_dssp_ss=0.1,
+                    w_aux_gnm_dynamics=0.1,
+                    w_aux_phys_ddg=0.1,
+                )
+                bd_pad = compute_evo_v4_losses(out_pad, b_pad, lw, decoupled_masking=False)
+                bd_pck = compute_evo_v4_losses(out_pck, b_pck, lw, decoupled_masking=False)
+                assert abs(float(bd_pad.total.item()) - float(bd_pck.total.item())) < 1.0e-5
+
+                bd_pad.total.backward()
+                bd_pck.total.backward()
+                for (n1, p1), (n2, p2) in zip(m_pad.named_parameters(), m_pck.named_parameters()):
+                    assert n1 == n2
+                    if p1.grad is None and p2.grad is None:
+                        continue
+                    assert p1.grad is not None and p2.grad is not None, f"Grad None mismatch on {n1}"
+                    diff = float(torch.max(torch.abs(p1.grad - p2.grad)).item())
+                    assert diff < 1.0e-5, f"Packed vs padded grad drift on {n1}: {diff}"
+
+                # Verify WA-2 dead-WT skip: mutating aa_u8 changes EvoTowerV4 loss by EXACT 0.0!
+                b_pck_wt_mut = dict(b_pck)
+                b_pck_wt_mut["aa_u8"] = (b_pck["aa_u8"] + 7) % 20
+                m_pck.zero_grad(set_to_none=True)
+                out_mut = m_pck(b_pck_wt_mut, return_aux=True, materialize_dense_j=False)
+                bd_mut = compute_evo_v4_losses(out_mut, b_pck_wt_mut, lw, decoupled_masking=False)
+                self.assertAlmostEqual(float(bd_mut.total.item()), float(bd_pck.total.item()), delta=1.0e-7)
+
+    def test_evo_v4_packed_torch_compile_zero_recompile_on_varying_num_proteins(self) -> None:
+        """INV-V40-PACKED-PARITY-8: varying num_proteins under torch.compile(dynamic=True) must not thrash."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            specs = [(f"P0000{i}", 20 + 2 * i, 0, 256.0) for i in range(1, 7)]
+            shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "shd_compile", specs=specs)
+            cfg = EvoTowerV4Config.for_hidden_dim(
+                32,
+                num_layers=2,
+                dropout=0.0,
+                j_low_rank=8,
+                hopfield_rank=8,
+                use_gauss_dca_skip=True,
+                use_priv3d_aux=True,
+            )
+            items = []
+            with PvvshdCorpus(shard_dir) as corpus:
+                for i in range(len(specs)):
+                    rng = np.random.Generator(np.random.PCG64(700 + i))
+                    items.append(
+                        build_evo_v4_sample_numpy(
+                            corpus[i],
+                            is_training=True,
+                            model_cfg=cfg,
+                            dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.15),
+                            rng=rng,
+                            homolog_k_sub=4,
+                            decoupled_masking=False,
+                        )
+                    )
+
+            torch._dynamo.reset()
+            torch._dynamo.utils.counters.clear()
+            model = EvoTowerV4(cfg)
+            model.train()
+            compiled = torch.compile(model, backend="eager", dynamic=True)
+
+            frame_counts: list[int] = []
+            for n_b in (2, 3, 4, 5, 6):
+                b_pck = collate_evo_v4_packed(items[:n_b], pad_multiple=256)
+                out = compiled(b_pck, return_aux=True, materialize_dense_j=False)
+                assert torch.all(torch.isfinite(out.h_i))
+                assert torch.all(torch.isfinite(out.hopfield_w))
+                frame_counts.append(int(torch._dynamo.utils.counters["stats"]["unique_graphs"]))
+            assert frame_counts[1] == frame_counts[0], f"Dynamo recompiled on B=3: {frame_counts}"
+            assert frame_counts[2] == frame_counts[0], f"Dynamo recompiled on B=4: {frame_counts}"
+            assert frame_counts[3] == frame_counts[0], f"Dynamo recompiled on B=5: {frame_counts}"
+            assert frame_counts[4] == frame_counts[0], f"Dynamo recompiled on B=6: {frame_counts}"
+
+    def test_evo_v4_gnm_log1p_stiffness_fragment_mask_and_val_probe_full_tier(self) -> None:
+        """R2 regression: GNM fast_stiffness >10 must not saturate, zero fragments must have 0 grad, and val probe stays FULL."""
+        from vep_train.model_v2 import TowerV2Outputs
+        from vep_train.train_v2 import EpochSampleIndex, V2TowerShardDataset, scan_v2_corpus_metadata
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "shd_r2")
+            cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=2, dropout=0.0, use_priv3d_aux=True)
+            with PvvshdCorpus(shard_dir) as corpus:
+                item = build_evo_v4_sample_numpy(
+                    corpus[0],
+                    is_training=True,
+                    model_cfg=cfg,
+                    dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.0),
+                    rng=np.random.Generator(np.random.PCG64(42)),
                     homolog_k_sub=4,
                     decoupled_masking=False,
                 )
+            item.gnm_dynamics_target[:, 0] = 0.8
+            item.gnm_dynamics_target[:, 1] = 12.0
+            item.gnm_dynamics_target[:, 2] = 0.4
+            item.gnm_dynamics_target[-1] = 0.0
+            item.coord_mask_3d[:] = True
+
+            b_lo = collate_evo_v4_batch([item])
+            b_hi = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b_lo.items()}
+            b_hi["gnm_dynamics_target"][0, :-1, 1] = 24.0
+
+            n_pairs = int(b_lo["pair_mask"].shape[0])
+            gnm_pred = torch.zeros((1, item.seq_len, 3), dtype=torch.float32, requires_grad=True)
+            out = TowerV2Outputs(
+                h_i=torch.zeros((1, item.seq_len, 20)),
+                J_ij=None,
+                indel_hmm_logits=torch.zeros((1, item.seq_len, 4)),
+                ins_aa_logits=torch.zeros((1, item.seq_len, 20)),
+                aux={"gnm_dynamics_pred": gnm_pred},
+                h_gnn=torch.zeros((1, item.seq_len, 20)),
+                h_skip=torch.zeros((1, item.seq_len, 20)),
+                j_u_dc=torch.zeros((20, 8)),
+                j_c_p=torch.zeros((n_pairs, 8, 8)),
+                j_c_p_unshrunk=torch.zeros((n_pairs, 8, 8)),
+                hopfield_w=torch.zeros((1, item.seq_len, 20, 8)),
+                hopfield_gamma_eff=torch.zeros((1, 8)),
+                is_packed=False,
             )
-
-    b_pad = collate_evo_v4_batch(items)
-    b_pck = collate_evo_v4_packed(items, pad_multiple=256)
-    assert b_pck["node_feat"].shape[0] % 256 == 0
-    assert int(b_pck["res_mask"].sum().item()) == sum(it.seq_len for it in items)
-
-    torch.manual_seed(1234)
-    m_pad = EvoTowerV4(cfg)
-    m_pck = EvoTowerV4(cfg)
-    m_pck.load_state_dict(m_pad.state_dict())
-    m_pad.train()
-    m_pck.train()
-
-    out_pad = m_pad(b_pad, return_aux=True, materialize_dense_j=True)
-    out_pck = m_pck(b_pck, return_aux=True, materialize_dense_j=True)
-
-    # Check exact forward parity on every protein slice
-    cur = 0
-    for b_idx, it in enumerate(items):
-        lq = it.seq_len
-        assert torch.max(torch.abs(out_pad.h_i[b_idx, :lq] - out_pck.h_i[cur : cur + lq])).item() < 1.0e-5
-        assert torch.max(torch.abs(out_pad.J_ij[b_idx, :lq] - out_pck.J_ij[cur : cur + lq])).item() < 1.0e-5
-        assert torch.max(torch.abs(out_pad.hopfield_w[b_idx, :lq] - out_pck.hopfield_w[cur : cur + lq])).item() < 1.0e-5
-        assert torch.max(torch.abs(out_pad.hopfield_gamma_eff[b_idx] - out_pck.hopfield_gamma_eff[b_idx])).item() < 1.0e-6
-        assert torch.max(torch.abs(out_pad.indel_hmm_logits[b_idx, :lq] - out_pck.indel_hmm_logits[cur : cur + lq])).item() < 1.0e-5
-        assert torch.max(torch.abs(out_pad.ins_aa_logits[b_idx, :lq] - out_pck.ins_aa_logits[cur : cur + lq])).item() < 1.0e-5
-        for ak in out_pad.aux:
-            assert torch.max(torch.abs(out_pad.aux[ak][b_idx, :lq] - out_pck.aux[ak][cur : cur + lq])).item() < 1.0e-5
-        cur += lq
-
-    # Check exact loss & backward gradient parity across ALL parameters!
-    lw = V2LossWeights(
-        w_potts_wt=0.0,
-        wt_label_smoothing=0.0,
-        w_homolog_nll=1.0,
-        w_deep_msa_kl=0.5,
-        w_indel_hmm=0.25,
-        w_ins_aa=0.15,
-        w_gauge_l2=1.0e-3,
-        w_h_gnn_l2=1.0e-3,
-        msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
-        w_aux_interface=0.10,
-        w_aux_func_sites=0.15,
-        w_aux_dynamics=0.10,
-        w_aux_pvtopo=0.1,
-        w_aux_phylo_rate=0.05,
-        w_aux_burial_hse=0.2,
-        w_aux_dssp_ss=0.1,
-        w_aux_gnm_dynamics=0.1,
-        w_aux_phys_ddg=0.1,
-    )
-    bd_pad = compute_evo_v4_losses(out_pad, b_pad, lw, decoupled_masking=False)
-    bd_pck = compute_evo_v4_losses(out_pck, b_pck, lw, decoupled_masking=False)
-    assert abs(float(bd_pad.total.item()) - float(bd_pck.total.item())) < 1.0e-5
-
-    bd_pad.total.backward()
-    bd_pck.total.backward()
-    for (n1, p1), (n2, p2) in zip(m_pad.named_parameters(), m_pck.named_parameters()):
-        assert n1 == n2
-        if p1.grad is None and p2.grad is None:
-            continue
-        assert p1.grad is not None and p2.grad is not None, f"Grad None mismatch on {n1}"
-        diff = float(torch.max(torch.abs(p1.grad - p2.grad)).item())
-        assert diff < 1.0e-5, f"Packed vs padded grad drift on {n1}: {diff}"
-
-    # Verify WA-2 dead-WT skip: mutating aa_u8 changes EvoTowerV4 loss by EXACT 0.0!
-    b_pck_wt_mut = dict(b_pck)
-    b_pck_wt_mut["aa_u8"] = (b_pck["aa_u8"] + 7) % 20
-    m_pck.zero_grad(set_to_none=True)
-    out_mut = m_pck(b_pck_wt_mut, return_aux=True, materialize_dense_j=False)
-    bd_mut = compute_evo_v4_losses(out_mut, b_pck_wt_mut, lw, decoupled_masking=False)
-    assert float(bd_mut.total.item()) == pytest.approx(float(bd_pck.total.item()), abs=1.0e-7)
-
-
-def test_evo_v4_packed_torch_compile_zero_recompile_on_varying_num_proteins(tmp_path: Path) -> None:
-    """INV-V40-PACKED-PARITY-8: varying num_proteins under torch.compile(dynamic=True) must not thrash."""
-    specs = [(f"P0000{i}", 20 + 2 * i, 0, 256.0) for i in range(1, 7)]
-    shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "shd_compile", specs=specs)
-    cfg = EvoTowerV4Config.for_hidden_dim(
-        32,
-        num_layers=2,
-        dropout=0.0,
-        j_low_rank=8,
-        hopfield_rank=8,
-        use_gauss_dca_skip=True,
-        use_priv3d_aux=True,
-    )
-    items = []
-    with PvvshdCorpus(shard_dir) as corpus:
-        for i in range(len(specs)):
-            rng = np.random.Generator(np.random.PCG64(700 + i))
-            items.append(
-                build_evo_v4_sample_numpy(
-                    corpus[i],
-                    is_training=True,
-                    model_cfg=cfg,
-                    dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.15),
-                    rng=rng,
-                    homolog_k_sub=4,
-                    decoupled_masking=False,
-                )
+            lw = V2LossWeights(
+                w_potts_wt=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=0.0,
+                w_indel_hmm=0.0,
+                w_ins_aa=0.0,
+                w_gauge_l2=0.0,
+                w_h_gnn_l2=0.0,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+                w_aux_burial_hse=0.0,
+                w_aux_dssp_ss=0.0,
+                w_aux_gnm_dynamics=1.0,
+                w_aux_phys_ddg=0.0,
             )
+            bd_lo = compute_evo_v4_losses(out, b_lo, lw, decoupled_masking=False)
+            bd_lo.total.backward()
+            assert gnm_pred.grad is not None
+            assert float(torch.max(torch.abs(gnm_pred.grad[0, -1])).item()) == 0.0
+            assert float(torch.max(torch.abs(gnm_pred.grad[0, 0])).item()) > 0.0
 
-    torch._dynamo.reset()
-    torch._dynamo.utils.counters.clear()
-    model = EvoTowerV4(cfg)
-    model.train()
-    compiled = torch.compile(model, backend="eager", dynamic=True)
+            bd_hi = compute_evo_v4_losses(out, b_hi, lw, decoupled_masking=False)
+            assert float(bd_hi.aux_gnm_dynamics.item()) > float(bd_lo.aux_gnm_dynamics.item()) + 0.05
 
-    # Run 5 distinct num_proteins counts (B=2,3,4,5,6); after initial dynamic trace, B=3..6 must add 0 graphs.
-    frame_counts: list[int] = []
-    for n_b in (2, 3, 4, 5, 6):
-        b_pck = collate_evo_v4_packed(items[:n_b], pad_multiple=256)
-        out = compiled(b_pck, return_aux=True, materialize_dense_j=False)
-        assert torch.all(torch.isfinite(out.h_i))
-        assert torch.all(torch.isfinite(out.hopfield_w))
-        frame_counts.append(int(torch._dynamo.utils.counters["stats"]["unique_graphs"]))
-    assert frame_counts[1] == frame_counts[0], f"Dynamo recompiled on B=3: {frame_counts}"
-    assert frame_counts[2] == frame_counts[0], f"Dynamo recompiled on B=4: {frame_counts}"
-    assert frame_counts[3] == frame_counts[0], f"Dynamo recompiled on B=5: {frame_counts}"
-    assert frame_counts[4] == frame_counts[0], f"Dynamo recompiled on B=6: {frame_counts}"
+            shard_files, metas = scan_v2_corpus_metadata(
+                shard_dir,
+                tower_kind=IndependentTowerKind.EVO_V4,
+                folds={0, 1, 2},
+            )
+            ds = V2TowerShardDataset(
+                shard_dir=shard_dir,
+                shard_files=shard_files,
+                metas=metas,
+                tower_kind=IndependentTowerKind.EVO_V4,
+                model_cfg=cfg,
+                dropout_cfg=ModalityDropoutConfig(),
+                is_training=False,
+                eval_msa_col_mask_prob=0.25,
+                base_seed=1234,
+            )
+            try:
+                any_masked = False
+                for idx in range(len(ds)):
+                    rec = ds[EpochSampleIndex(idx, 0)]
+                    assert rec.is_superres_tier is False, "Validation probe downgraded to thinned tier!"
+                    if bool(rec.msa_col_masked.any()):
+                        any_masked = True
+                assert any_masked, "Validation probe failed to mask any columns"
+            finally:
+                ds.close()
 
+    def test_discrete_gamma4_ctmc_conservation_and_gradcheck(self) -> None:
+        for alpha in (0.15, 0.5, 1.0, 2.5, 40.0):
+            rates = compute_yang_gamma4_rates_numpy(alpha)
+            assert rates.shape == (4,)
+            assert np.all(rates > 0.0)
+            assert np.all(np.diff(rates) > 0.0)
+            assert abs(float(rates.mean()) - 1.0) < 1.0e-12
 
-def test_evo_v4_gnm_log1p_stiffness_fragment_mask_and_val_probe_full_tier(tmp_path: Path) -> None:
-    """R2 regression: GNM fast_stiffness >10 must not saturate, zero fragments must have 0 grad, and val probe stays FULL."""
-    from vep_train.model_v2 import TowerV2Outputs
-    from vep_train.train_v2 import EpochSampleIndex, IndependentTowerKind, V2TowerShardDataset
+        r_exp = compute_yang_gamma4_rates_numpy(1.0)
+        b_exact = [0.0, -math.log(0.75), -math.log(0.50), -math.log(0.25)]
+        c_exact = [0.0] + [1.0 - (1.0 + x) * math.exp(-x) for x in b_exact[1:]] + [1.0]
+        expected_exp = np.array([4.0 * (c_exact[q + 1] - c_exact[q]) for q in range(4)], dtype=np.float64)
+        assert float(np.max(np.abs(r_exp - expected_exp))) < 1.0e-12
 
-    shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "shd_r2")
-    cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=2, dropout=0.0, use_priv3d_aux=True)
-    with PvvshdCorpus(shard_dir) as corpus:
-        item = build_evo_v4_sample_numpy(
-            corpus[0],
-            is_training=True,
-            model_cfg=cfg,
-            dropout_cfg=ModalityDropoutConfig(msa_col_mask_prob=0.0),
-            rng=np.random.Generator(np.random.PCG64(42)),
-            homolog_k_sub=4,
-            decoupled_masking=False,
+        pi_init, s_init = _build_blosum62_ctmc_init()
+        off_idx, off_mask = _build_ctmc_offdiag_buffers()
+        pi, m_mat = _build_ctmc_pi_and_m(pi_init, s_init, off_idx, off_mask)
+        rng = np.random.Generator(np.random.PCG64(99))
+        p_in = torch.tensor(rng.dirichlet(np.ones(20), size=5), dtype=torch.float64)
+        t_in = torch.tensor([0.01, 0.2, 0.8, 1.5, 4.0], dtype=torch.float64, requires_grad=True)
+        alpha_t = torch.tensor(0.85, dtype=torch.float64, requires_grad=True)
+
+        rates_t = _YangGamma4RatesFn.apply(alpha_t)
+        pi64 = pi.to(torch.float64)
+        x_in = (p_in * torch.rsqrt(pi64)).requires_grad_(True)
+        m64 = m_mat.to(torch.float64).detach().requires_grad_(True)
+        y = _SymExpmGamma4MatvecFn.apply(x_in, m64, t_in, rates_t)
+        p_out = y * torch.sqrt(pi64)
+        assert float(torch.min(p_out).item()) >= -1.0e-7
+        assert float(torch.max(torch.abs(p_out.sum(dim=-1) - 1.0)).item()) < 1.0e-6
+
+        assert torch.autograd.gradcheck(
+            lambda a: _YangGamma4RatesFn.apply(a),
+            (torch.tensor(0.9, dtype=torch.float64, requires_grad=True),),
+            eps=1.0e-5,
+            atol=1.0e-5,
         )
-    # Set realistic Kirchhoff degrees (> 10.0) on residues 0..20 and a disconnected [0,0,0] fragment at residue -1.
-    item.gnm_dynamics_target[:, 0] = 0.8
-    item.gnm_dynamics_target[:, 1] = 12.0
-    item.gnm_dynamics_target[:, 2] = 0.4
-    item.gnm_dynamics_target[-1] = 0.0
-    item.coord_mask_3d[:] = True
+        m64_neg = (m64 - 0.1 * torch.eye(NUM_AA_CHANNELS, dtype=torch.float64)).detach().requires_grad_(True)
+        assert torch.autograd.gradcheck(
+            lambda x_, m_, t_, r_: _SymExpmGamma4MatvecFn.apply(x_, m_, t_, r_),
+            (
+                x_in[:2].detach().requires_grad_(True),
+                m64_neg,
+                t_in[:2].detach().requires_grad_(True),
+                rates_t.detach().requires_grad_(True),
+            ),
+            eps=1.0e-6,
+            atol=1.0e-5,
+        )
+        q_orth, _ = torch.linalg.qr(torch.tensor(rng.normal(size=(20, 20)), dtype=torch.float64))
+        deg_eigs = torch.tensor(
+            [-0.2, -0.2, -0.5, -0.5, -0.8, -1.0, -1.0, -1.3, -1.5, -1.8, -2.0, -2.0, -2.4, -2.7, -3.0, -3.3, -3.6, -4.0, -4.5, -5.0],
+            dtype=torch.float64,
+        )
+        m64_deg = (q_orth @ torch.diag(deg_eigs) @ q_orth.T).detach().requires_grad_(True)
+        assert torch.autograd.gradcheck(
+            lambda x_, m_, t_, r_: _SymExpmGamma4MatvecFn.apply(x_, m_, t_, r_),
+            (
+                x_in[:2].detach().requires_grad_(True),
+                m64_deg,
+                t_in[:2].detach().requires_grad_(True),
+                rates_t.detach().requires_grad_(True),
+            ),
+            eps=1.0e-6,
+            atol=1.0e-5,
+        )
 
-    b_lo = collate_evo_v4_batch([item])
-    b_hi = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b_lo.items()}
-    b_hi["gnm_dynamics_target"][0, :-1, 1] = 24.0
+    def test_pvvep05_export_size_zero_aux_offsets_parity_and_corruption(self) -> None:
+        for use_gauss_dca_skip in (False, True):
+            with self.subTest(use_gauss_dca_skip=use_gauss_dca_skip), tempfile.TemporaryDirectory() as td:
+                tmp_path = Path(td)
+                torch.manual_seed(5050 + int(use_gauss_dca_skip))
+                s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(128, num_layers=4, dropout=0.0)
+                assert s3d_cfg.node_in_dim == PVVEP05_STRUCT3D_NODE_IN_DIM == 80
+                assert s3d_cfg.base_node_dim == PVVEP05_STRUCT3D_BASE_NODE_DIM == 71
+                assert s3d_cfg.model_arch == STRUCT3D_V3_MODEL_ARCH
+                evo_cfg = EvoTowerV4Config.for_hidden_dim(
+                    128,
+                    num_layers=3,
+                    dropout=0.0,
+                    j_low_rank=8,
+                    hopfield_rank=8,
+                    use_gauss_dca_skip=use_gauss_dca_skip,
+                    use_priv3d_aux=True,
+                )
+                s3d_m = Struct3dTowerV3(s3d_cfg)
+                evo_m = EvoTowerV4(evo_cfg)
 
-    n_pairs = int(b_lo["pair_mask"].shape[0])
-    gnm_pred = torch.zeros((1, item.seq_len, 3), dtype=torch.float32, requires_grad=True)
-    out = TowerV2Outputs(
-        h_i=torch.zeros((1, item.seq_len, 20)),
-        J_ij=None,
-        indel_hmm_logits=torch.zeros((1, item.seq_len, 4)),
-        ins_aa_logits=torch.zeros((1, item.seq_len, 20)),
-        aux={"gnm_dynamics_pred": gnm_pred},
-        h_gnn=torch.zeros((1, item.seq_len, 20)),
-        h_skip=torch.zeros((1, item.seq_len, 20)),
-        j_u_dc=torch.zeros((20, 8)),
-        j_c_p=torch.zeros((n_pairs, 8, 8)),
-        j_c_p_unshrunk=torch.zeros((n_pairs, 8, 8)),
-        hopfield_w=torch.zeros((1, item.seq_len, 20, 8)),
-        hopfield_gamma_eff=torch.zeros((1, 8)),
-        is_packed=False,
-    )
-    lw = V2LossWeights(
-        w_potts_wt=0.0,
-        w_homolog_nll=0.0,
-        w_deep_msa_kl=0.0,
-        w_indel_hmm=0.0,
-        w_ins_aa=0.0,
-        w_gauge_l2=0.0,
-        w_h_gnn_l2=0.0,
-        w_aux_interface=0.0,
-        w_aux_func_sites=0.0,
-        w_aux_dynamics=0.0,
-        w_aux_pvtopo=0.0,
-        w_aux_phylo_rate=0.0,
-        w_aux_burial_hse=0.0,
-        w_aux_dssp_ss=0.0,
-        w_aux_gnm_dynamics=1.0,
-        w_aux_phys_ddg=0.0,
-    )
-    bd_lo = compute_evo_v4_losses(out, b_lo, lw, decoupled_masking=False)
-    bd_lo.total.backward()
-    assert gnm_pred.grad is not None
-    # Disconnected fragment residue (-1) must have exact 0 gradient, active residues non-zero.
-    assert float(torch.max(torch.abs(gnm_pred.grad[0, -1])).item()) == 0.0
-    assert float(torch.max(torch.abs(gnm_pred.grad[0, 0])).item()) > 0.0
+                # Confirm inference param counts exclude ALL aux heads (incl. head_aux_phys_ddg!)
+                s3d_counts = count_v2_parameters(s3d_m)
+                evo_counts = count_v2_parameters(evo_m)
+                assert s3d_counts["aux_params"] > 0
+                assert s3d_counts["inference_params"] == 2_225_660 + 4 * 128  # +2,048 B over V2
+                assert evo_counts["aux_params"] > 0
 
-    bd_hi = compute_evo_v4_losses(out, b_hi, lw, decoupled_masking=False)
-    # fast_stiffness=24 vs 12 must NOT saturate flat at 10.0!
-    assert float(bd_hi.aux_gnm_dynamics.item()) > float(bd_lo.aux_gnm_dynamics.item()) + 0.05
+                s3d_ckpt = tmp_path / "s3d_v3.pt"
+                evo_ckpt = tmp_path / f"evo_v4_gdca_{int(use_gauss_dca_skip)}.pt"
+                torch.save(
+                    {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": s3d_m.state_dict()},
+                    s3d_ckpt,
+                )
+                torch.save(
+                    {"model_arch": "pvvep04_evo", "model_config": evo_cfg.to_dict(), "model_state_dict": evo_m.state_dict()},
+                    evo_ckpt,
+                )
 
-    # Val masked-MSA probe must stay deterministically on MsaDepthTier.FULL even with default tier_probs.
-    from vep_train.train_v2 import scan_v2_corpus_metadata
+                out_bin = tmp_path / f"pvvep05_arm_{'B' if use_gauss_dca_skip else 'A'}.pvvep"
+                meta = export_pvvep05_binary(
+                    struct3d_checkpoints=[s3d_ckpt],
+                    evo_checkpoints=[evo_ckpt],
+                    out_path=out_bin,
+                    fusion_gemme_alpha_max=0.35,
+                    fusion_gemme_neff_mid=24.0,
+                    fusion_gemme_gap_power=1.5,
+                    fusion_phys_ddg_alpha=0.20,
+                    fusion_msa_ic_floor=0.25,
+                    fusion_afdb_pack_k=4.0,
+                    default_indel_mode="hybrid",
+                    parity_tol=5.0e-5,
+                    auto_synthetic_verify=True,
+                )
+                assert meta["format"] == "PVVEP05"
+                assert meta["version"] == PVVEP05_VERSION
+                assert meta["s3d_node_in_dim"] == 80
+                assert meta["file_bytes"] <= PVVEP05_MAX_FILE_BYTES  # <= 16.0 MiB budget!
+                assert meta["s3d_aux_exported"] == 0
+                assert meta["evo_aux_exported"] == 0
+                assert meta["evo_use_gauss_dca_skip"] is use_gauss_dca_skip
+                assert meta["parity"]["evo_v4"]["max_abs_delta_e_diff"] < 5.0e-5
+                assert meta["parity"]["struct3d"]["max_abs_h_diff"] < 5.0e-5
+                assert meta["parity"]["struct3d"]["max_abs_j_diff"] < 5.0e-5
 
-    shard_files, metas = scan_v2_corpus_metadata(
-        shard_dir,
-        tower_kind=IndependentTowerKind.EVO_V4,
-        folds={0, 1, 2},
-    )
-    ds = V2TowerShardDataset(
-        shard_dir=shard_dir,
-        shard_files=shard_files,
-        metas=metas,
-        tower_kind=IndependentTowerKind.EVO_V4,
-        model_cfg=cfg,
-        dropout_cfg=ModalityDropoutConfig(),  # default tier_probs=(0.25, 0.35, 0.40)
-        is_training=False,
-        eval_msa_col_mask_prob=0.25,
-        base_seed=1234,
-    )
-    try:
-        any_masked = False
-        for idx in range(len(ds)):
-            rec = ds[EpochSampleIndex(idx, 0)]
-            assert rec.is_superres_tier is False, "Validation probe downgraded to thinned tier!"
-            if bool(rec.msa_col_masked.any()):
-                any_masked = True
-        assert any_masked, "Validation probe failed to mask any columns"
-    finally:
-        ds.close()
+                # Exact byte-offset audit of [332..360) and [360..512) matching Rust RawPvvep05Header
+                raw = bytearray(out_bin.read_bytes())
+                assert len(raw[:PVVEP05_HEADER_BYTES]) == 512
+                assert raw[0:8] == PVVEP05_MAGIC
+                assert struct.unpack_from("<I", raw, 8)[0] == 5
+                f_gemme, f_nmid, f_gpow, f_pddg, f_ic, f_pack, d_indel = struct.unpack_from("<6fI", raw, 332)
+                self.assertAlmostEqual(f_gemme, 0.35, places=6)
+                self.assertAlmostEqual(f_nmid, 24.0, places=6)
+                self.assertAlmostEqual(f_gpow, 1.5, places=6)
+                self.assertAlmostEqual(f_pddg, 0.20, places=6)
+                self.assertAlmostEqual(f_ic, 0.25, places=6)
+                self.assertAlmostEqual(f_pack, 4.0, places=6)
+                self.assertEqual(d_indel, PVVEP05_INDEL_MODE_HYBRID_S2)
+                assert all(b == 0 for b in raw[360:512])
 
+                with MmapPvvep05Model(out_bin, verify_checksums=True) as mm:
+                    assert mm.header.has_struct3d and mm.header.has_evo
+                    assert mm.header.s3d_node_in_dim == 80
+                    for k in mm.evo_members[0].tensors:
+                        assert (not k.startswith("aux_")) and (not k.startswith("head_aux_"))
+                    for k in mm.s3d_members[0].tensors:
+                        assert (not k.startswith("aux_")) and (not k.startswith("head_aux_"))
 
-def test_discrete_gamma4_ctmc_conservation_and_gradcheck() -> None:
-    # 1. Exact Yang (1994) unit-mean rates & analytical alpha=1.0 check
-    for alpha in (0.15, 0.5, 1.0, 2.5, 40.0):
-        rates = compute_yang_gamma4_rates_numpy(alpha)
-        assert rates.shape == (4,)
-        assert np.all(rates > 0.0)
-        assert np.all(np.diff(rates) > 0.0)
-        assert abs(float(rates.mean()) - 1.0) < 1.0e-12
+                # Fail-closed header corruption tests
+                # 1. Non-zero byte in [360..512)
+                raw_bad_res = bytearray(raw)
+                raw_bad_res[PVVEP05_HEADER_BYTES - 1] ^= 0x01
+                with self.assertRaises(ValueError):
+                    Pvvep05Header.unpack_and_validate(raw_bad_res)
 
-    # At alpha=1.0 (Exponential(1)), exact quartile means are 4*(P(2, b_{q+1}) - P(2, b_q))
-    # with b_k = -ln(1 - k/4) and P(2, x) = 1 - (1+x)*exp(-x)
-    r_exp = compute_yang_gamma4_rates_numpy(1.0)
-    b_exact = [0.0, -math.log(0.75), -math.log(0.50), -math.log(0.25)]
-    c_exact = [0.0] + [1.0 - (1.0 + x) * math.exp(-x) for x in b_exact[1:]] + [1.0]
-    expected_exp = np.array([4.0 * (c_exact[q + 1] - c_exact[q]) for q in range(4)], dtype=np.float64)
-    assert float(np.max(np.abs(r_exp - expected_exp))) < 1.0e-12
+                # 2. default_indel_mode >= 2 (with recomputed header CRC so the mode guard itself triggers!)
+                raw_bad_mode = bytearray(raw[:PVVEP05_HEADER_BYTES])
+                struct.pack_into("<I", raw_bad_mode, 356, 2)
+                hc = crc32c(bytes(raw_bad_mode[:68]) + bytes(raw_bad_mode[72:]))
+                struct.pack_into("<I", raw_bad_mode, 68, hc)
+                with self.assertRaisesRegex(ValueError, "default_indel_mode"):
+                    Pvvep05Header.unpack_and_validate(raw_bad_mode)
 
-    # 2. Probability conservation + autograd gradcheck on _SymExpmGamma4MatvecFn & _YangGamma4RatesFn
-    pi_init, s_init = _build_blosum62_ctmc_init()
-    off_idx, off_mask = _build_ctmc_offdiag_buffers()
-    pi, m_mat = _build_ctmc_pi_and_m(pi_init, s_init, off_idx, off_mask)
-    rng = np.random.Generator(np.random.PCG64(99))
-    p_in = torch.tensor(rng.dirichlet(np.ones(20), size=5), dtype=torch.float64)
-    t_in = torch.tensor([0.01, 0.2, 0.8, 1.5, 4.0], dtype=torch.float64, requires_grad=True)
-    alpha_t = torch.tensor(0.85, dtype=torch.float64, requires_grad=True)
+                # 3. Invalid fusion_gemme_neff_mid <= 0
+                raw_bad_nmid = bytearray(raw[:PVVEP05_HEADER_BYTES])
+                struct.pack_into("<f", raw_bad_nmid, 336, 0.0)
+                hc2 = crc32c(bytes(raw_bad_nmid[:68]) + bytes(raw_bad_nmid[72:]))
+                struct.pack_into("<I", raw_bad_nmid, 68, hc2)
+                with self.assertRaisesRegex(ValueError, "fusion_gemme_neff_mid"):
+                    Pvvep05Header.unpack_and_validate(raw_bad_nmid)
 
-    rates_t = _YangGamma4RatesFn.apply(alpha_t)
-    pi64 = pi.to(torch.float64)
-    x_in = (p_in * torch.rsqrt(pi64)).requires_grad_(True)
-    m64 = m_mat.to(torch.float64).detach().requires_grad_(True)
-    y = _SymExpmGamma4MatvecFn.apply(x_in, m64, t_in, rates_t)
-    p_out = y * torch.sqrt(pi64)
-    assert float(torch.min(p_out).item()) >= -1.0e-7
-    assert float(torch.max(torch.abs(p_out.sum(dim=-1) - 1.0)).item()) < 1.0e-6
+                # 4. Payload CRC-32C / SHA-256 corruption
+                bad_payload_p = tmp_path / "corrupt.pvvep"
+                raw_bad_p = bytearray(raw)
+                raw_bad_p[PVVEP05_HEADER_BYTES + 16] ^= 0xFF
+                bad_payload_p.write_bytes(raw_bad_p)
+                with self.assertRaisesRegex(ValueError, "CRC-32C"):
+                    MmapPvvep05Model(bad_payload_p, verify_checksums=True)
 
-    assert torch.autograd.gradcheck(
-        lambda a: _YangGamma4RatesFn.apply(a),
-        (torch.tensor(0.9, dtype=torch.float64, requires_grad=True),),
-        eps=1.0e-5,
-        atol=1.0e-5,
-    )
-    # Shift M strictly inside the negative-definite interior (all eigenvalues < 0) so
-    # finite-difference perturbations do not cross the clamp_max(0.0) kink at lam_0 = 0.
-    m64_neg = (m64 - 0.1 * torch.eye(NUM_AA_CHANNELS, dtype=torch.float64)).detach().requires_grad_(True)
-    assert torch.autograd.gradcheck(
-        lambda x_, m_, t_, r_: _SymExpmGamma4MatvecFn.apply(x_, m_, t_, r_),
-        (
-            x_in[:2].detach().requires_grad_(True),
-            m64_neg,
-            t_in[:2].detach().requires_grad_(True),
-            rates_t.detach().requires_grad_(True),
-        ),
-        eps=1.0e-6,
-        atol=1.0e-5,
-    )
-    # Also verify Fréchet backward stability under exact repeated negative eigenvalues
-    q_orth, _ = torch.linalg.qr(torch.tensor(rng.normal(size=(20, 20)), dtype=torch.float64))
-    deg_eigs = torch.tensor(
-        [-0.2, -0.2, -0.5, -0.5, -0.8, -1.0, -1.0, -1.3, -1.5, -1.8, -2.0, -2.0, -2.4, -2.7, -3.0, -3.3, -3.6, -4.0, -4.5, -5.0],
-        dtype=torch.float64,
-    )
-    m64_deg = (q_orth @ torch.diag(deg_eigs) @ q_orth.T).detach().requires_grad_(True)
-    assert torch.autograd.gradcheck(
-        lambda x_, m_, t_, r_: _SymExpmGamma4MatvecFn.apply(x_, m_, t_, r_),
-        (
-            x_in[:2].detach().requires_grad_(True),
-            m64_deg,
-            t_in[:2].detach().requires_grad_(True),
-            rates_t.detach().requires_grad_(True),
-        ),
-        eps=1.0e-6,
-        atol=1.0e-5,
-    )
+    def test_struct3d_v3_80d_wt_invariance_gnm_parity_and_phys_ddg_aux(self) -> None:
+        """INV-V50-FORMAT-1 & INV-V50-WTFREE-2: exact 80D GNM parity, WT-invariance, and SmoothL1 phys_ddg aux."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shard_dir = _write_synthetic_pvvshd04_corpus(tmp_path / "shd_s3d_v3")
+            cfg = Struct3dTowerV3Config.for_hidden_dim(32, num_layers=2, dropout=0.0)
+            assert cfg.node_in_dim == 80 and cfg.base_node_dim == 71
 
+            # 1. Exact pinned [67..71) GNM transform checks (finite, clamping, log1p, fragment/NaN/unmodeled/flag=False)
+            raw_gnm = np.array(
+                [
+                    [1.5, 15.0, 0.8],  # normal valid site (stiffness > 10 must log1p, not clamp raw!)
+                    [25.0, 1.0e6, -2.0],  # upper/lower clamp bounds [0, 10]
+                    [0.5, 0.0, 0.3],  # stiffness <= 0 -> abstaining fragment -> [0,0,0,0]
+                    [float("nan"), 4.0, 0.5],  # NaN -> [0,0,0,0]
+                    [0.7, 5.0, 0.4],  # unmodeled coord_mask=False -> [0,0,0,0]
+                ],
+                dtype=np.float32,
+            )
+            cm = np.array([True, True, True, True, False], dtype=np.bool_)
+            blk = encode_struct3d_v3_gnm_block_numpy(raw_gnm, cm, has_gnm_flag=True)
+            assert blk.shape == (5, 4) and blk.dtype == np.float32
+            self.assertAlmostEqual(float(blk[0, 0]), 1.5, places=6)
+            self.assertAlmostEqual(float(blk[0, 1]), math.log1p(15.0), places=5)
+            self.assertAlmostEqual(float(blk[0, 2]), 0.8, places=6)
+            self.assertEqual(float(blk[0, 3]), 1.0)
+            self.assertEqual(float(blk[1, 0]), 10.0)
+            self.assertEqual(float(blk[1, 1]), 10.0)
+            self.assertEqual(float(blk[1, 2]), 0.0)
+            self.assertEqual(float(blk[1, 3]), 1.0)
+            assert np.all(blk[2] == 0.0)
+            assert np.all(blk[3] == 0.0)
+            assert np.all(blk[4] == 0.0)
+            # Flag disabled -> all zero
+            blk_off = encode_struct3d_v3_gnm_block_numpy(raw_gnm, cm, has_gnm_flag=False)
+            assert np.all(blk_off == 0.0)
 
-@pytest.mark.parametrize("use_gauss_dca_skip", [False, True])
-def test_pvvep04_export_size_zero_aux_parity_and_corruption(tmp_path: Path, use_gauss_dca_skip: bool) -> None:
-    torch.manual_seed(4040 + int(use_gauss_dca_skip))
-    s3d_cfg = Struct3dTowerV2Config.for_hidden_dim(128, num_layers=4, dropout=0.0)
-    evo_cfg = EvoTowerV4Config.for_hidden_dim(
-        128,
-        num_layers=3,
-        dropout=0.0,
-        j_low_rank=8,
-        hopfield_rank=8,
-        use_gauss_dca_skip=use_gauss_dca_skip,
-        use_priv3d_aux=True,
-    )
-    s3d_m = Struct3dTowerV2(s3d_cfg)
-    evo_m = EvoTowerV4(evo_cfg)
+            # 2. PyTorch <-> NumPy raw-input GNM parity + WT-invariance (`INV-V50-WTFREE-2`)
+            with PvvshdCorpus(shard_dir) as corpus:
+                s0 = corpus[0]
+                rec = build_struct3d_v2_sample_numpy(
+                    s0,
+                    is_training=False,
+                    model_cfg=cfg,
+                    dropout_cfg=ModalityDropoutConfig(),
+                    partner_dropout_prob=0.0,
+                    pocket_dropout_prob=0.0,
+                )
+                raw_gnm_s0 = np.array(s0.gnm_dynamics_f16, dtype=np.float32, copy=True)
 
-    # Confirm inference param counts exclude all 9 aux heads
-    evo_counts = count_v2_parameters(evo_m)
-    assert evo_counts["aux_params"] > 0
+            assert rec.base_node_feat.shape == (rec.query_len + rec.partner_len, 71)
+            assert rec.phys_ddg_target is not None and rec.phys_ddg_target.shape == (rec.query_len, 20)
 
-    s3d_ckpt = tmp_path / "s3d.pt"
-    evo_ckpt = tmp_path / f"evo_v4_gdca_{int(use_gauss_dca_skip)}.pt"
-    torch.save({"model_arch": "pvvep02_struct3d", "model_config": s3d_cfg.to_dict(), "model_state_dict": s3d_m.state_dict()}, s3d_ckpt)
-    torch.save({"model_arch": "pvvep04_evo", "model_config": evo_cfg.to_dict(), "model_state_dict": evo_m.state_dict()}, evo_ckpt)
+            torch.manual_seed(101)
+            m = Struct3dTowerV3(cfg)
+            m.eval()
+            batch = collate_struct3d_v2_batch([rec])
+            batch_wt_mut = dict(batch)
+            batch_wt_mut["aa_u8"] = (batch["aa_u8"] + 11) % 20
+            batch_wt_mut["phys_ddg_target"] = batch["phys_ddg_target"] * -3.5 + 7.0
+            with torch.no_grad():
+                out_a = m(batch, return_aux=False)
+                out_b = m(batch_wt_mut, return_aux=False)
+            # Mutating wt_aa AND phys_ddg_target MUST change inference outputs by EXACT 0.0!
+            assert float(torch.max(torch.abs(out_a.h_i - out_b.h_i)).item()) == 0.0
+            assert float(torch.max(torch.abs(out_a.J_ij - out_b.J_ij)).item()) == 0.0
+            assert float(torch.max(torch.abs(out_a.indel_hmm_logits - out_b.indel_hmm_logits)).item()) == 0.0
+            assert float(torch.max(torch.abs(out_a.ins_aa_logits - out_b.ins_aa_logits)).item()) == 0.0
 
-    out_bin = tmp_path / f"pvvep04_arm_{'B' if use_gauss_dca_skip else 'A'}.pvvep"
-    meta = export_pvvep04_binary(
-        struct3d_checkpoints=[s3d_ckpt],
-        evo_checkpoints=[evo_ckpt],
-        out_path=out_bin,
-        parity_tol=5.0e-5,
-        auto_synthetic_verify=True,
-    )
-    assert meta["format"] == "PVVEP04"
-    assert meta["file_bytes"] <= PVVEP04_MAX_FILE_BYTES  # <= 16.0 MiB budget!
-    assert meta["s3d_aux_exported"] == 0
-    assert meta["evo_aux_exported"] == 0
-    assert meta["evo_use_gauss_dca_skip"] is use_gauss_dca_skip
-    assert meta["parity"]["evo_v4"]["max_abs_delta_e_diff"] < 5.0e-5
-    assert meta["parity"]["struct3d"]["max_abs_h_diff"] < 5.0e-5
+            # Export to PVVEP05 and verify raw-input GNM (67D base + raw_gnm_dynamics) matches PyTorch < 5e-5!
+            ckpt_p = tmp_path / "s3d_v3_only.pt"
+            torch.save(
+                {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": cfg.to_dict(), "model_state_dict": m.state_dict()},
+                ckpt_p,
+            )
+            bin_p = tmp_path / "s3d_v3_only.pvvep"
+            export_pvvep05_binary(struct3d_checkpoints=[ckpt_p], out_path=bin_p, parity_tol=5.0e-5)
+            with MmapPvvep05Model(bin_p, verify_checksums=True) as mm:
+                h_np, j_np, hmm_np, ins_np = numpy_infer_pvvep05_struct3d(
+                    mm,
+                    base_node_feat=rec.base_node_feat[:, :67],
+                    coord_n_ca_c_o=rec.coord_n_ca_c_o,
+                    coord_mask=rec.coord_mask,
+                    torsion_pair_contig=rec.torsion_pair_contig,
+                    query_len=rec.query_len,
+                    nbr_idx=rec.nbr_idx,
+                    edge_mask=rec.edge_mask,
+                    has_3d_edge=rec.has_3d_edge,
+                    rev_edge_slot=rec.rev_edge_slot,
+                    same_chain=rec.same_chain,
+                    raw_gnm_dynamics=raw_gnm_s0,
+                    has_gnm_flag=True,
+                )
+            assert float(np.max(np.abs(out_a.h_i[0, : rec.query_len].numpy() - h_np))) < 5.0e-5
+            assert float(np.max(np.abs(out_a.J_ij[0, : rec.query_len].numpy() - j_np))) < 5.0e-5
+            assert float(np.max(np.abs(out_a.indel_hmm_logits[0, : rec.query_len].numpy() - hmm_np))) < 5.0e-5
+            assert float(np.max(np.abs(out_a.ins_aa_logits[0, : rec.query_len].numpy() - ins_np))) < 5.0e-5
 
-    with MmapPvvep04Model(out_bin, verify_checksums=True) as mm:
-        assert mm.header.has_struct3d and mm.header.has_evo
-        for k in mm.evo_members[0].tensors:
-            assert not k.startswith("aux_")
-        for k in mm.s3d_members[0].tensors:
-            assert not k.startswith("aux_")
+            # 3. head_aux_phys_ddg SmoothL1 supervision & HAS_PHYS_DDG masking
+            m.train()
+            m.zero_grad(set_to_none=True)
+            out_tr = m(batch, return_aux=True)
+            assert "phys_ddg_pred" in out_tr.aux
+            lw_phys = V2LossWeights(
+                w_potts_wt=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=0.0,
+                w_indel_hmm=0.0,
+                w_ins_aa=0.0,
+                w_gauge_l2=0.0,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+                w_aux_phys_ddg=0.5,
+            )
+            bd = compute_v2_tower_losses(out_tr, batch, lw_phys, tower_kind=IndependentTowerKind.STRUCT_3D)
+            assert bd.aux_phys_ddg is not None and float(bd.aux_phys_ddg.item()) > 0.0
+            bd.total.backward()
+            assert m.head_aux_phys_ddg.weight.grad is not None
+            assert float(torch.max(torch.abs(m.head_aux_phys_ddg.weight.grad)).item()) > 0.0
 
-    # Fail-closed header corruption test (flip reserved byte & payload byte)
-    raw = bytearray(out_bin.read_bytes())
-    raw_bad_res = bytearray(raw)
-    raw_bad_res[PVVEP04_HEADER_BYTES - 1] ^= 0x01
-    with pytest.raises(ValueError):
-        Pvvep04Header.unpack_and_validate(raw_bad_res)
+            # When HAS_PHYS_DDG flag is cleared, loss and grad on head_aux_phys_ddg are exact 0.0
+            m.zero_grad(set_to_none=True)
+            batch_no_phys = dict(batch)
+            batch_no_phys["aux_flags"] = batch["aux_flags"] & (~int(AuxPresenceFlags.HAS_PHYS_DDG))
+            out_tr2 = m(batch_no_phys, return_aux=True)
+            bd_off = compute_v2_tower_losses(out_tr2, batch_no_phys, lw_phys, tower_kind=IndependentTowerKind.STRUCT_3D)
+            assert bd_off.aux_phys_ddg is not None and float(bd_off.aux_phys_ddg.item()) == 0.0
 
-    bad_payload_p = tmp_path / "corrupt.pvvep"
-    raw_bad_p = bytearray(raw)
-    raw_bad_p[PVVEP04_HEADER_BYTES + 16] ^= 0xFF
-    bad_payload_p.write_bytes(raw_bad_p)
-    with pytest.raises(ValueError, match="CRC-32C"):
-        MmapPvvep04Model(bad_payload_p, verify_checksums=True)
+    def test_struct3d_v3_gpu_coord_jitter_and_smoke_step_muon_wsd(self) -> None:
+        """INV-V50-TRAIN-4: GPU coordinate jitter train-only, unmodeled zeroing, CPU noise disable, Muon+WSD smoke-step."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shard_dir = _write_synthetic_pvvshd04_corpus(
+                tmp_path / "shd_jitter",
+                specs=[
+                    ("P00001", 32, 0, 256.0),
+                    ("P00002", 28, 0, 128.0),
+                    ("P00003", 24, 1, 512.0),
+                ],
+            )
+            cfg = Struct3dTowerV3Config.for_hidden_dim(
+                32,
+                num_layers=2,
+                dropout=0.0,
+                gpu_coord_noise_min=0.05,
+                gpu_coord_noise_max=0.35,
+            )
+            with PvvshdCorpus(shard_dir) as corpus:
+                rec = build_struct3d_v2_sample_numpy(
+                    corpus[0],
+                    is_training=False,
+                    model_cfg=cfg,
+                    dropout_cfg=ModalityDropoutConfig(),
+                    partner_dropout_prob=0.0,
+                    pocket_dropout_prob=0.0,
+                )
+            batch = collate_struct3d_v2_batch([rec])
+            # Mark last 2 residues unmodeled to verify unmodeled coordinates stay exact 0.0 under GPU jitter
+            batch["coord_mask"][0, -2:] = False
+            batch["coord_n_ca_c_o"][0, -2:] = 0.0
 
+            torch.manual_seed(77)
+            m = Struct3dTowerV3(cfg)
 
-def test_hopfield_multi_mutant_and_s2_indel_thermodynamics() -> None:
-    rng = np.random.Generator(np.random.PCG64(777))
-    seq_len, k, r_phy = 16, 4, 8
-    h_i = rng.normal(0.0, 0.5, size=(seq_len, 20)).astype(np.float32)
-    h_i -= h_i.mean(axis=-1, keepdims=True)
-    nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
-    edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
-    j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
-    for i in range(seq_len):
-        s = 0
-        for d_off in (-2, -1, 1, 2):
-            j = i + d_off
-            if 0 <= j < seq_len:
-                nbr_idx[i, s] = j
-                edge_mask[i, s] = True
-                s += 1
-    # Symmetrize random couplings
-    for i in range(seq_len):
-        for ks in range(k):
-            if edge_mask[i, ks]:
-                j = int(nbr_idx[i, ks])
-                if i < j:
-                    mat = rng.normal(0.0, 0.2, size=(20, 20)).astype(np.float32)
-                    mat -= mat.mean(axis=-1, keepdims=True)
-                    mat -= mat.mean(axis=-2, keepdims=True)
-                    j_ij[i, ks] = mat
-                    rev = int(np.where(edge_mask[j] & (nbr_idx[j] == i))[0][0])
-                    j_ij[j, rev] = mat.T
+            # 1. eval() mode -> exact 0.0 diff across repeated calls despite gpu_coord_noise_max=0.35!
+            m.eval()
+            with torch.no_grad():
+                o1 = m(batch, return_aux=False)
+                o2 = m(batch, return_aux=False)
+            assert float(torch.max(torch.abs(o1.h_i - o2.h_i)).item()) == 0.0
+            assert float(torch.max(torch.abs(o1.J_ij - o2.J_ij)).item()) == 0.0
 
-    hop_w = rng.normal(0.0, 0.3, size=(seq_len, 20, r_phy)).astype(np.float32)
-    hop_w -= hop_w.mean(axis=-2, keepdims=True)
-    hop_g = np.linspace(0.05, 0.25, r_phy, dtype=np.float32)
-    wt = rng.integers(0, 20, size=seq_len, dtype=np.int64)
+            # 2. train() mode -> non-zero jitter on modeled residues, while all-unmodeled stays exact 0.0!
+            m.train()
+            with torch.no_grad():
+                t1 = m(batch, return_aux=False)
+                t2 = m(batch, return_aux=False)
+            assert float(torch.max(torch.abs(t1.h_i - t2.h_i)).item()) > 1.0e-4
+            # If coord_mask is completely False, jittered coords are all zeros -> deterministic identical outputs
+            batch_unmod = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+            batch_unmod["coord_mask"][:] = False
+            batch_unmod["coord_n_ca_c_o"][:] = 0.0
+            with torch.no_grad():
+                u1 = m(batch_unmod, return_aux=False)
+                u2 = m(batch_unmod, return_aux=False)
+            assert float(torch.max(torch.abs(u1.h_i - u2.h_i)).item()) == 0.0
 
-    def _brute_energy(seq: np.ndarray) -> float:
-        e = float(sum(h_i[i, seq[i]] for i in range(seq_len)))
+            # 3. CPU coord noise automatically forced to 0.0 when GPU jitter is active (zero double-noise)
+            cpu_drop = ModalityDropoutConfig(coord_noise_min_angstrom=0.05, coord_noise_max_angstrom=0.20)
+            eff_drop = _effective_dropout_cfg_for_model(cfg, cpu_drop)
+            assert eff_drop.coord_noise_max_angstrom == 0.0
+            assert eff_drop.coord_noise_min_angstrom == 0.0
+
+            # 4. STRUCT_3D smoke-step + 1-epoch train with Muon + WSD + w_aux_phys_ddg + pack_tokens=False
+            lw = V2LossWeights.for_tower(IndependentTowerKind.STRUCT_3D)
+            lw = V2LossWeights(**{**{k: v for k, v in lw.__dict__.items()}, "w_aux_phys_ddg": 0.25})
+            tcfg = V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=1,
+                epochs=1,
+                lr=1.0e-3,
+                lr_min=2.0e-5,
+                eval_every=1,
+                dev_eval_epochs=(),
+                amp="none",
+                num_workers=0,
+                seed=42,
+                batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
+                dropout_cfg=cpu_drop,
+                loss_weights=lw,
+                optimizer_kind="muon",
+                scheduler_kind="wsd",
+                pack_tokens=False,
+            )
+            smoke = run_v2_smoke_step(
+                shards_dir=shard_dir,
+                model_cfg=cfg,
+                train_cfg=tcfg,
+                device=torch.device("cpu"),
+            )
+            assert smoke["smoke_step"] is True
+            assert smoke["step_finite"] is True
+            assert smoke["model_arch"] == STRUCT3D_V3_MODEL_ARCH
+            assert smoke["cpu_coord_noise_max_angstrom"] == 0.0
+            assert smoke["gpu_coord_noise_max_angstrom"] == 0.35
+            assert smoke["loss_terms"]["aux_phys_ddg"] > 0.0
+
+            out_dir = tmp_path / "run_s3d_v3"
+            res = train_v2_model(
+                shards_dir=shard_dir,
+                out_dir=out_dir,
+                model_cfg=cfg,
+                train_cfg=tcfg,
+                device=torch.device("cpu"),
+            )
+            assert res["model_arch"] == STRUCT3D_V3_MODEL_ARCH
+            assert res["epochs_completed"] == 1
+            saved_ckpt = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+            assert saved_ckpt["model_arch"] == STRUCT3D_V3_MODEL_ARCH
+            assert saved_ckpt["model_config"]["use_gnm_dynamics"] is True
+
+    def test_pvvep05_hierarchical_3pillar_fusion_and_gating_edge_cases(self) -> None:
+        """INV-V50-FUSION-3: continuity as alpha->0+, packing gate, abstention, MSA IC gate, IDR dual-zero, un-diluted multi-mutants."""
+        rng = np.random.Generator(np.random.PCG64(20260505))
+        seq_len = 24
+        de_3d = rng.normal(0.0, 1.8, size=(seq_len, 20)).astype(np.float32)
+        de_evo = rng.normal(0.0, 2.2, size=(seq_len, 20)).astype(np.float32)
+        phys_ddg = rng.normal(0.0, 3.0, size=(seq_len, 20)).astype(np.float32)
+        prod_gemme = rng.normal(0.0, 2.5, size=(seq_len, 20)).astype(np.float32)
+        wt = rng.integers(0, 20, size=seq_len, dtype=np.int64)
+        for i in range(seq_len):
+            de_3d[i, wt[i]] = 0.0
+            de_evo[i, wt[i]] = 0.0
+            phys_ddg[i, wt[i]] = 0.0
+            prod_gemme[i, wt[i]] = 0.0
+        cm = np.ones(seq_len, dtype=np.bool_)
+        c_3d = np.full(seq_len, 0.85, dtype=np.float32)
+        hmc = np.ones(seq_len, dtype=np.bool_)
+
+        # 1. Exact alpha -> 0+ continuity for BOTH 3D Pillar & MSA Pillar (row-centered RMS!)
+        s3d_0, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+            de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=phys_ddg, fusion_phys_ddg_alpha=0.0
+        )
+        s3d_eps, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+            de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=phys_ddg, fusion_phys_ddg_alpha=1.0e-6
+        )
+        assert float(np.max(np.abs(s3d_0 - s3d_eps))) < 2.0e-5
+
+        smsa_0, _, _, _ = numpy_pvvep05_fuse_msa_pillar(
+            de_evo, has_msa_col=hmc, neff=128.0, prod_gemme_delta_e=prod_gemme, fusion_gemme_alpha_max=0.0
+        )
+        smsa_eps, _, _, _ = numpy_pvvep05_fuse_msa_pillar(
+            de_evo, has_msa_col=hmc, neff=128.0, prod_gemme_delta_e=prod_gemme, fusion_gemme_alpha_max=1.0e-6
+        )
+        assert float(np.max(np.abs(smsa_0 - smsa_eps))) < 2.0e-5
+
+        # 2. Targeted Fix A: AF2 non-local packing gate (k_pack=0 -> no NaN, n_nl=0 isolated helix -> c_3d=0)
+        # Straight isolated helix: consecutive Cα separated by 3.8 Å along z -> |i-j|>=6 means dz >= 22.8 Å > 10 Å => n_nl == 0!
+        t = np.arange(seq_len, dtype=np.float32)
+        ca_helix = np.stack([2.3 * np.cos(t * 1.7), 2.3 * np.sin(t * 1.7), 3.8 * t], axis=-1)
+        plddt_hi = np.full(seq_len, 90.0, dtype=np.float32)
+        c3d_k0 = compute_pvvep05_afdb_packing_c3d_numpy(
+            ca_helix, cm, modality=int(StructureModality.ALPHAFOLD), plddt=plddt_hi, fusion_afdb_pack_k=0.0
+        )
+        assert np.all(np.isfinite(c3d_k0))
+        assert float(np.max(np.abs(c3d_k0 - 0.90))) < 1.0e-6
+
+        c3d_iso = compute_pvvep05_afdb_packing_c3d_numpy(
+            ca_helix, cm, modality=int(StructureModality.ALPHAFOLD), plddt=plddt_hi, fusion_afdb_pack_k=4.0
+        )
+        assert np.all(np.isfinite(c3d_iso))
+        assert np.all(c3d_iso == 0.0), "Isolated AF2 helix with n_nl=0 must have c_3d == 0.0"
+
+        # Compact globular fold (radius 4.0 Å): every residue has |i-j|>=6 neighbors within 10 Å => 0 < c_3d < 0.90
+        phi = np.linspace(0.0, 4.0 * np.pi, seq_len, dtype=np.float32)
+        z_glob = np.linspace(-3.0, 3.0, seq_len, dtype=np.float32)
+        ca_glob = np.stack([3.5 * np.cos(phi), 3.5 * np.sin(phi), z_glob], axis=-1)
+        c3d_glob = compute_pvvep05_afdb_packing_c3d_numpy(
+            ca_glob, cm, modality=int(StructureModality.ALPHAFOLD), plddt=plddt_hi, fusion_afdb_pack_k=4.0
+        )
+        assert np.all(np.isfinite(c3d_glob))
+        assert np.all(c3d_glob > 0.0) and np.all(c3d_glob < 0.90)
+
+        # Experimental structure ignores packing gate -> exact 1.0
+        c3d_exp = compute_pvvep05_afdb_packing_c3d_numpy(
+            ca_helix, cm, modality=int(StructureModality.EXPERIMENTAL), plddt=plddt_hi, fusion_afdb_pack_k=4.0
+        )
+        assert np.all(c3d_exp == 1.0)
+
+        # 3. Per-site abstention guards: abstaining phys_ddg / prod_gemme must NOT attenuate neural sites!
+        phys_abst = phys_ddg.copy()
+        phys_abst[0] = 0.0  # all-zero abstaining site
+        phys_abst[1, :] = float("nan")  # all-NaN abstaining site
+        s3d_abst, _, _, sig_u3d = numpy_pvvep05_fuse_3d_pillar(
+            de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=phys_abst, fusion_phys_ddg_alpha=0.50
+        )
+        # On abstaining sites 0 & 1, u_3d == 1.0 * s_3d_nn (NO (1 - 0.5) attenuation!)
+        assert np.allclose(s3d_abst[0] * sig_u3d, s3d_0[0], atol=1.0e-5)
+        assert np.allclose(s3d_abst[1] * sig_u3d, s3d_0[1], atol=1.0e-5)
+        # All-zero phys_ddg globally -> exact fallback to s_3d_nn
+        s3d_all0, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+            de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=np.zeros_like(phys_ddg), fusion_phys_ddg_alpha=0.50
+        )
+        assert np.allclose(s3d_all0, s3d_0, atol=1.0e-6)
+
+        gemme_abst = prod_gemme.copy()
+        gemme_abst[2] = 0.0
+        gemme_abst[3, :] = float("nan")
+        smsa_abst, _, _, sig_umsa = numpy_pvvep05_fuse_msa_pillar(
+            de_evo, has_msa_col=hmc, neff=128.0, prod_gemme_delta_e=gemme_abst, fusion_gemme_alpha_max=0.60
+        )
+        assert np.allclose(smsa_abst[2] * sig_umsa, smsa_0[2], atol=1.0e-5)
+        assert np.allclose(smsa_abst[3] * sig_umsa, smsa_0[3], atol=1.0e-5)
+
+        # 4. Targeted Fix B: MSA IC gate (`mean_shell_cons = 0`, empty `has_msa_col`, `w_eff <= 0`, IDR dual-zero guard!)
+        a_empty, b_empty = compute_pvvep05_fusion_weights_numpy(
+            c_3d=c_3d,
+            shell_cons=np.zeros(seq_len, dtype=np.float32),
+            has_msa_col=np.zeros(seq_len, dtype=np.bool_),
+            has_msa=True,
+            neff=64.0,
+            fusion_msa_ic_floor=0.0,
+        )
+        assert np.all(np.isfinite(a_empty)) and np.all(np.isfinite(b_empty))
+        assert np.all(b_empty == 0.0)
+
+        # IDR dual-zero guard: c_3d == 0.0 everywhere, shell_cons == 0.0, lambda == 1.0, has_msa == True -> beta_evo > 0!
+        a_idr, b_idr = compute_pvvep05_fusion_weights_numpy(
+            c_3d=np.zeros(seq_len, dtype=np.float32),
+            shell_cons=np.zeros(seq_len, dtype=np.float32),
+            has_msa_col=hmc,
+            has_msa=True,
+            neff=64.0,
+            fusion_cons_lambda=1.0,
+            fusion_msa_ic_floor=0.2,
+        )
+        assert np.all(a_idr == 0.0)
+        assert np.all(b_idr > 0.0), "IDR dual-zero guard failed: AF2 IDR with MSA got beta_evo == 0!"
+
+        # 5. Un-diluted multi-mutant cross-terms: changing analytical alphas must NOT dilute Potts J_ij epistasis!
+        k = 2
+        nbr = np.zeros((seq_len, k), dtype=np.int64)
+        em = np.zeros((seq_len, k), dtype=np.bool_)
+        j_3d = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+        j_ev = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+        nbr[2, 0] = 5
+        em[2, 0] = True
+        nbr[5, 0] = 2
+        em[5, 0] = True
+        m3 = rng.normal(0.0, 0.4, size=(20, 20)).astype(np.float32)
+        me = rng.normal(0.0, 0.4, size=(20, 20)).astype(np.float32)
+        j_3d[2, 0] = m3
+        j_3d[5, 0] = m3.T
+        j_ev[2, 0] = me
+        j_ev[5, 0] = me.T
+
+        fus_no_ana = numpy_pvvep05_fuse_towers(
+            de_3d=de_3d,
+            de_evo=de_evo,
+            c_3d=c_3d,
+            coord_mask=cm,
+            shell_cons=np.full(seq_len, 0.6, dtype=np.float32),
+            has_msa_col=hmc,
+            neff=128.0,
+            fusion_phys_ddg_alpha=0.0,
+            fusion_gemme_alpha_max=0.0,
+        )
+        fus_with_ana = numpy_pvvep05_fuse_towers(
+            de_3d=de_3d,
+            de_evo=de_evo,
+            c_3d=c_3d,
+            coord_mask=cm,
+            phys_ddg=phys_ddg,
+            shell_cons=np.full(seq_len, 0.6, dtype=np.float32),
+            has_msa_col=hmc,
+            prod_gemme_delta_e=prod_gemme,
+            neff=128.0,
+            fusion_phys_ddg_alpha=0.40,
+            fusion_gemme_alpha_max=0.50,
+        )
+        muts = [(2, (int(wt[2]) + 1) % 20), (5, (int(wt[5]) + 2) % 20)]
+        mm_no_ana = numpy_fuse_pvvep05_multi_mutant(
+            fused_single_de=fus_no_ana["fused_single_de"],
+            wt_aa=wt,
+            mutations=muts,
+            alpha_3d=fus_no_ana["alpha_3d"],
+            beta_evo=fus_no_ana["beta_evo"],
+            s3d_potts=(j_3d, nbr, em, fus_no_ana["sigma_3d"]),
+            evo_potts=(j_ev, nbr, em, fus_no_ana["sigma_evo"], None, None),
+        )
+        mm_with_ana = numpy_fuse_pvvep05_multi_mutant(
+            fused_single_de=fus_with_ana["fused_single_de"],
+            wt_aa=wt,
+            mutations=muts,
+            alpha_3d=fus_with_ana["alpha_3d"],
+            beta_evo=fus_with_ana["beta_evo"],
+            s3d_potts=(j_3d, nbr, em, fus_with_ana["sigma_3d"]),
+            evo_potts=(j_ev, nbr, em, fus_with_ana["sigma_evo"], None, None),
+        )
+        epi_no_ana = mm_no_ana - sum(float(fus_no_ana["fused_single_de"][p, a]) for p, a in muts)
+        epi_with_ana = mm_with_ana - sum(float(fus_with_ana["fused_single_de"][p, a]) for p, a in muts)
+        assert abs(epi_no_ana) > 1.0e-5
+        self.assertAlmostEqual(epi_no_ana, epi_with_ana, delta=1.0e-6)
+
+    def test_hopfield_multi_mutant_and_s2_indel_thermodynamics(self) -> None:
+        rng = np.random.Generator(np.random.PCG64(777))
+        seq_len, k, r_phy = 16, 4, 8
+        h_i = rng.normal(0.0, 0.5, size=(seq_len, 20)).astype(np.float32)
+        h_i -= h_i.mean(axis=-1, keepdims=True)
+        nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
+        edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+        j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+        for i in range(seq_len):
+            s = 0
+            for d_off in (-2, -1, 1, 2):
+                j = i + d_off
+                if 0 <= j < seq_len:
+                    nbr_idx[i, s] = j
+                    edge_mask[i, s] = True
+                    s += 1
         for i in range(seq_len):
             for ks in range(k):
-                if edge_mask[i, ks] and i < int(nbr_idx[i, ks]):
+                if edge_mask[i, ks]:
                     j = int(nbr_idx[i, ks])
-                    e += float(j_ij[i, ks, seq[i], seq[j]])
+                    if i < j:
+                        mat = rng.normal(0.0, 0.2, size=(20, 20)).astype(np.float32)
+                        mat -= mat.mean(axis=-1, keepdims=True)
+                        mat -= mat.mean(axis=-2, keepdims=True)
+                        j_ij[i, ks] = mat
+                        rev = int(np.where(edge_mask[j] & (nbr_idx[j] == i))[0][0])
+                        j_ij[j, rev] = mat.T
+
+        hop_w = rng.normal(0.0, 0.3, size=(seq_len, 20, r_phy)).astype(np.float32)
+        hop_w -= hop_w.mean(axis=-2, keepdims=True)
+        hop_g = np.linspace(0.05, 0.25, r_phy, dtype=np.float32)
+        wt = rng.integers(0, 20, size=seq_len, dtype=np.int64)
+
+        def _brute_energy(seq: np.ndarray) -> float:
+            e = float(sum(h_i[i, seq[i]] for i in range(seq_len)))
+            for i in range(seq_len):
+                for ks in range(k):
+                    if edge_mask[i, ks] and i < int(nbr_idx[i, ks]):
+                        j = int(nbr_idx[i, ks])
+                        e += float(j_ij[i, ks, seq[i], seq[j]])
+            for i in range(seq_len):
+                for j in range(i + 1, seq_len):
+                    e += float(np.sum(hop_g * hop_w[i, seq[i]] * hop_w[j, seq[j]]))
+            return e
+
+        muts = [(2, (int(wt[2]) + 3) % 20), (3, (int(wt[3]) + 5) % 20), (11, (int(wt[11]) + 1) % 20)]
+        mut_seq = wt.copy()
+        for p, a in muts:
+            mut_seq[p] = a
+        de_fast = numpy_pvvep05_multi_mutant_delta_e(
+            h_i, j_ij, nbr_idx, edge_mask, wt, muts, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
+        )
+        de_brute = _brute_energy(mut_seq) - _brute_energy(wt)
+        assert abs(de_fast - de_brute) < 1.0e-5
+
+        hmm_logits = rng.normal(-2.0, 0.5, size=(seq_len, 4)).astype(np.float32)
+        ins_logits = rng.normal(0.0, 0.5, size=(seq_len, 20)).astype(np.float32)
+        cond, _ = numpy_pvvep05_single_mutant_delta_e(
+            h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
+        )
+        sigma = numpy_pvvep05_tower_rms_scale(cond)
+
+        assert (
+            score_pvvep05_indel_edit_numpy(
+                wt_aa=wt,
+                del_start=4,
+                del_end=7,
+                ins_aa=wt[4:7],
+                h_i=h_i,
+                j_ij=j_ij,
+                nbr_idx=nbr_idx,
+                edge_mask=edge_mask,
+                indel_hmm_logits=hmm_logits,
+                ins_aa_logits=ins_logits,
+                sigma=sigma,
+                hopfield_w=hop_w,
+                hopfield_gamma_eff=hop_g,
+            )
+            == 0.0
+        )
+
+        sub_ins = np.array([(int(wt[5]) + 1) % 20, (int(wt[6]) + 2) % 20], dtype=np.int64)
+        sc_eq = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt,
+            del_start=5,
+            del_end=7,
+            ins_aa=sub_ins,
+            h_i=h_i,
+            j_ij=j_ij,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            indel_hmm_logits=hmm_logits,
+            ins_aa_logits=ins_logits,
+            sigma=sigma,
+            hopfield_w=hop_w,
+            hopfield_gamma_eff=hop_g,
+        )
+        expected_eq = (
+            numpy_pvvep05_multi_mutant_delta_e(
+                h_i,
+                j_ij,
+                nbr_idx,
+                edge_mask,
+                wt,
+                [(5, int(sub_ins[0])), (6, int(sub_ins[1]))],
+                hopfield_w=hop_w,
+                hopfield_gamma_eff=hop_g,
+            )
+            / sigma
+        )
+        assert abs(sc_eq - expected_eq) < 1.0e-5
+
+        zero_hmm = np.zeros_like(hmm_logits)
+        sc_del_with_hop = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt,
+            del_start=5,
+            del_end=8,
+            ins_aa=np.array([], dtype=np.int64),
+            h_i=h_i,
+            j_ij=j_ij,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            indel_hmm_logits=zero_hmm,
+            ins_aa_logits=ins_logits,
+            sigma=1.0,
+            hopfield_w=hop_w,
+            hopfield_gamma_eff=hop_g,
+            indel_reg_half_win=0,
+        )
+        sc_del_no_hop = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt,
+            del_start=5,
+            del_end=8,
+            ins_aa=np.array([], dtype=np.int64),
+            h_i=h_i,
+            j_ij=j_ij,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            indel_hmm_logits=zero_hmm,
+            ins_aa_logits=ins_logits,
+            sigma=1.0,
+            hopfield_w=None,
+            hopfield_gamma_eff=None,
+            indel_reg_half_win=0,
+        )
+        brute_hop_rem = 0.0
         for i in range(seq_len):
             for j in range(i + 1, seq_len):
-                e += float(np.sum(hop_g * hop_w[i, seq[i]] * hop_w[j, seq[j]]))
-        return e
+                if (5 <= i < 8) or (5 <= j < 8):
+                    brute_hop_rem += float(np.sum(hop_g * hop_w[i, wt[i]] * hop_w[j, wt[j]]))
+        assert abs((sc_del_no_hop - sc_del_with_hop) - brute_hop_rem) < 1.0e-5
 
-    # 1. Exact multi-mutant Potts + Hopfield parity vs O(L^2) brute force
-    muts = [(2, (int(wt[2]) + 3) % 20), (3, (int(wt[3]) + 5) % 20), (11, (int(wt[11]) + 1) % 20)]
-    mut_seq = wt.copy()
-    for p, a in muts:
-        mut_seq[p] = a
-    de_fast = numpy_pvvep04_multi_mutant_delta_e(
-        h_i, j_ij, nbr_idx, edge_mask, wt, muts, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
-    )
-    de_brute = _brute_energy(mut_seq) - _brute_energy(wt)
-    assert abs(de_fast - de_brute) < 1.0e-5
+        s_reg = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt,
+            del_start=6,
+            del_end=8,
+            ins_aa=np.array([], dtype=np.int64),
+            h_i=h_i,
+            j_ij=j_ij,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            indel_hmm_logits=hmm_logits,
+            ins_aa_logits=ins_logits,
+            sigma=sigma,
+            hopfield_w=hop_w,
+            hopfield_gamma_eff=hop_g,
+            indel_reg_beta=0.5,
+            indel_reg_half_win=3,
+        )
+        s_ins = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt,
+            del_start=7,
+            del_end=7,
+            ins_aa=np.array([0, 4], dtype=np.int64),
+            h_i=h_i,
+            j_ij=j_ij,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            indel_hmm_logits=hmm_logits,
+            ins_aa_logits=ins_logits,
+            sigma=sigma,
+            hopfield_w=hop_w,
+            hopfield_gamma_eff=hop_g,
+            indel_reg_beta=0.5,
+            indel_reg_half_win=3,
+        )
+        assert math.isfinite(s_reg) and math.isfinite(s_ins)
 
-    # 2. S2 Indel properties: exact 0.0 WT, equal-len == multi-mutant, bounded register LME
-    hmm_logits = rng.normal(-2.0, 0.5, size=(seq_len, 4)).astype(np.float32)
-    ins_logits = rng.normal(0.0, 0.5, size=(seq_len, 20)).astype(np.float32)
-    cond, _ = numpy_pvvep04_single_mutant_delta_e(
-        h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
-    )
-    sigma = numpy_pvvep04_tower_rms_scale(cond)
+    def test_muon_wsd_progressive_crop_train_and_resume(self) -> None:
+        from vep_train.train_v2 import scan_v2_corpus_metadata
 
-    # Exact 0.0 WT no-op
-    assert (
-        score_pvvep04_indel_edit_numpy(
-            wt_aa=wt, del_start=4, del_end=7, ins_aa=wt[4:7],
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shard_dir = _write_synthetic_pvvshd04_corpus(
+                tmp_path / "pvvshd04",
+                specs=[
+                    ("P00001", 40, 0, 256.0),
+                    ("P00002", 36, 0, 128.0),
+                    ("P00003", 28, 1, 512.0),
+                    ("P00004", 34, 2, 16.0),
+                ],
+            )
+            cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=2, dropout=0.0, use_priv3d_aux=True)
+
+            m = EvoTowerV4(cfg)
+            muon_p, ad_dec, ad_nodec = partition_params_for_muon(m)
+            assert len(muon_p) > 0 and len(ad_dec) > 0 and len(ad_nodec) > 0
+            assert all(p.ndim == 2 for p in muon_p)
+            opt = MuonWithAdamW(m, muon_lr=0.02, adamw_lr=1.0e-3)
+            sched = build_wsd_scheduler(
+                opt, total_steps=100, warmup_frac=0.02, decay_frac=0.20, lr_min_ratio=0.02, decay_type="cosine"
+            )
+            lrs = []
+            for _ in range(100):
+                lrs.append(opt.param_groups[0]["lr"])
+                opt.step()
+                sched.step()
+            assert lrs[0] < lrs[1]
+            assert abs(lrs[10] - 0.02) < 1.0e-7
+            assert abs(lrs[70] - 0.02) < 1.0e-7
+            assert lrs[-1] < 0.002
+
+            _, metas = scan_v2_corpus_metadata(shard_dir, tower_kind=IndependentTowerKind.EVO_V4, folds={0, 2})
+            sampler = V2TokenBudgetBatchSampler(
+                metas,
+                tower_kind=IndependentTowerKind.EVO_V4,
+                max_tokens=1000,
+                max_batch_size=1,
+                shuffle=False,
+                pack_mode=True,
+            )
+            batches = sampler.build_batches()
+            assert len(batches) == 1 and len(batches[0]) == 3
+
+            lw = V2LossWeights(
+                w_potts_wt=0.0,
+                wt_label_smoothing=0.0,
+                w_homolog_nll=1.0,
+                w_deep_msa_kl=0.5,
+                w_indel_hmm=0.25,
+                w_ins_aa=0.15,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.1,
+                w_aux_phylo_rate=0.05,
+                w_aux_burial_hse=0.1,
+                w_aux_dssp_ss=0.1,
+                w_aux_gnm_dynamics=0.1,
+                w_aux_phys_ddg=0.1,
+                msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
+            )
+            tcfg_1 = V2TrainConfig(
+                tower_kind=IndependentTowerKind.EVO_V4,
+                val_fold=1,
+                epochs=1,
+                lr=1.0e-3,
+                lr_min=2.0e-5,
+                eval_every=1,
+                dev_eval_epochs=(),
+                amp="none",
+                num_workers=0,
+                seed=42,
+                batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
+                dropout_cfg=ModalityDropoutConfig(max_train_crop_len=48, msa_col_mask_prob=0.15),
+                loss_weights=lw,
+                optimizer_kind="muon",
+                scheduler_kind="wsd",
+                pack_tokens=True,
+                pack_pad_multiple=64,
+                decoupled_masking=True,
+                homolog_k_sub=4,
+                progressive_crop_len=32,
+                progressive_crop_until_epoch=1,
+            )
+            out_dir = tmp_path / "run_muon"
+            res1 = train_v2_model(
+                shards_dir=shard_dir,
+                out_dir=out_dir,
+                model_cfg=cfg,
+                train_cfg=tcfg_1,
+                device=torch.device("cpu"),
+            )
+            assert res1["epochs_completed"] == 1
+            assert (out_dir / "last.pt").is_file()
+
+            tcfg_2 = V2TrainConfig(
+                tower_kind=IndependentTowerKind.EVO_V4,
+                val_fold=1,
+                epochs=2,
+                lr=1.0e-3,
+                lr_min=2.0e-5,
+                eval_every=1,
+                dev_eval_epochs=(),
+                amp="none",
+                num_workers=0,
+                seed=42,
+                batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
+                dropout_cfg=ModalityDropoutConfig(max_train_crop_len=48, msa_col_mask_prob=0.15),
+                loss_weights=lw,
+                optimizer_kind="muon",
+                scheduler_kind="wsd",
+                pack_tokens=True,
+                pack_pad_multiple=64,
+                decoupled_masking=True,
+                homolog_k_sub=4,
+                progressive_crop_len=32,
+                progressive_crop_until_epoch=1,
+            )
+            res2 = train_v2_model(
+                shards_dir=shard_dir,
+                out_dir=out_dir,
+                model_cfg=cfg,
+                train_cfg=tcfg_2,
+                device=torch.device("cpu"),
+                resume_path=out_dir / "last.pt",
+            )
+            assert res2["epochs_completed"] == 2
+            assert res2["global_step"] > res1["global_step"]
+
+    def test_boltz_wt_gamma0_and_eval_disjoint_dev_pvvshd04_pvvep05(self) -> None:
+        phi0 = np.array([[-2.0, -1.0, 0.5] + [-0.5] * 17], dtype=np.float32)
+        wt = np.array([0], dtype=np.uint8)
+        t_jet = np.array([0.8], dtype=np.float32)
+        p0 = apply_boltz_wt_gamma0_numpy(phi0, wt, t_jet, beta=4.0, gamma0=0.0)
+        assert np.array_equal(p0, phi0)
+        p1 = apply_boltz_wt_gamma0_numpy(phi0, wt, t_jet, beta=4.0, gamma0=0.5)
+        p2 = apply_boltz_wt_gamma0_numpy(phi0, wt, t_jet, beta=4.0, gamma0=2.0)
+        assert p2[0, 0] > p1[0, 0] > p0[0, 0]
+        assert np.array_equal(p1[0, 1:], phi0[0, 1:])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            dev_dir = tmp_path / "dev_v5"
+            _write_synthetic_pvvshd04_corpus(
+                dev_dir / "pvvshd04",
+                specs=[("DEV_S1", 20, 1, 256.0), ("DEV_C1", 22, 1, 300.0)],
+                seed=555,
+            )
+            with PvvshdCorpus(dev_dir / "pvvshd04") as corpus:
+                from vep_train.constants import AA_ALPHABET
+
+                seq_s1 = "".join(AA_ALPHABET[int(a)] for a in corpus[0].aa_u8)
+                seq_c1 = "".join(AA_ALPHABET[int(a)] for a in corpus[1].aa_u8)
+
+            (dev_dir / "manifest.json").write_text(
+                json.dumps({"pvvshd01_shards_dir": "pvvshd04", "max_id_to_proteingym_overall": 0.1}),
+                encoding="utf-8",
+            )
+            with (dev_dir / "dev_proteins.csv").open("w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["accession", "axis", "gene_or_protein", "uniprot_ac", "seq_len", "has_3d", "has_msa", "pvvshd01_fold", "is_fold_held_out", "max_id_to_train_folds", "is_unseen_strict", "max_id_to_proteingym"])
+                w.writerow(["DEV_S1", "s669", "S1", "P1", 20, 1, 1, "fold_1_val", 1, 0.1, 1, 0.1])
+                w.writerow(["DEV_C1", "clinvar", "C1", "P2", 22, 1, 1, "fold_1_val", 1, 0.1, 1, 0.1])
+            with (dev_dir / "s669_disjoint.csv").open("w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["accession", "wt_aa", "pos_1based", "mut_aa", "ddg_exp"])
+                for pos in (2, 5, 9):
+                    wt_c = seq_s1[pos - 1]
+                    mut_c = "A" if wt_c != "A" else "G"
+                    w.writerow(["DEV_S1", wt_c, pos, mut_c, -1.0 * pos])
+            with (dev_dir / "clinvar_disjoint_50.csv").open("w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["accession", "gene", "wt_aa", "pos_1based", "mut_aa", "label", "star_tier"])
+                for pos, lbl in [(3, 1), (6, 0), (10, 1), (14, 0)]:
+                    wt_c = seq_c1[pos - 1]
+                    mut_c = "A" if wt_c != "A" else "G"
+                    w.writerow(["DEV_C1", "C1", wt_c, pos, mut_c, lbl, 2])
+
+            torch.manual_seed(99)
+            s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(32, num_layers=1, dropout=0.0)
+            evo_cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=1, dropout=0.0, use_priv3d_aux=False)
+            s3d_ckpt = tmp_path / "s3d_v3_dev.pt"
+            evo_ckpt = tmp_path / "evo_v4_dev.pt"
+            torch.save(
+                {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": Struct3dTowerV3(s3d_cfg).state_dict()},
+                s3d_ckpt,
+            )
+            torch.save(
+                {"model_arch": "pvvep04_evo", "model_config": evo_cfg.to_dict(), "model_state_dict": EvoTowerV4(evo_cfg).state_dict()},
+                evo_ckpt,
+            )
+
+            rep_pt = evaluate_disjoint_dev(
+                dev_dir=dev_dir,
+                checkpoint_path=s3d_ckpt,
+                evo_checkpoint_path=evo_ckpt,
+                pvvshd_subdir="auto",
+                fusion_weight=2.0,
+                fusion_mode="c3d_gated_additive_cons",
+                boltz_wt_gamma0=0.5,
+                device="cpu",
+            )
+            assert rep_pt["pvvshd_subdir"] == "pvvshd04"
+            assert rep_pt["model"]["boltz_wt_gamma0"] == 0.5
+            assert "3d_plus_msa" in rep_pt["regimes"]
+
+            out_bin = tmp_path / "dev_model_v5.pvvep"
+            export_pvvep05_binary(
+                struct3d_checkpoints=[s3d_ckpt],
+                evo_checkpoints=[evo_ckpt],
+                out_path=out_bin,
+                boltz_wt_gamma0=0.5,
+                parity_tol=5.0e-5,
+            )
+            rep_bin = evaluate_disjoint_dev(
+                dev_dir=dev_dir,
+                pvvep_path=out_bin,
+                pvvshd_subdir="auto",
+            )
+            assert rep_bin["model"]["backend"] == "pvvep05_numpy_mmap"
+            assert rep_bin["model"]["fusion_weight"] == 2.0
+            assert rep_bin["model"]["fusion_mode"] == "c3d_gated_additive_cons"
+            assert abs(
+                rep_bin["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
+                - rep_pt["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
+            ) < 1.0e-5
+
+            # Verify drop_hopfield=True matches PyTorch <-> PVVEP05 binary
+            rep_pt_dh0 = evaluate_disjoint_dev(
+                dev_dir=dev_dir,
+                checkpoint_path=s3d_ckpt,
+                evo_checkpoint_path=evo_ckpt,
+                pvvshd_subdir="auto",
+                fusion_weight=2.0,
+                fusion_mode="c3d_gated_additive_cons",
+                boltz_wt_gamma0=0.5,
+                drop_hopfield=True,
+                device="cpu",
+            )
+            out_bin_dh0 = tmp_path / "dev_model_v5_dh0.pvvep"
+            meta_dh0 = export_pvvep05_binary(
+                struct3d_checkpoints=[s3d_ckpt],
+                evo_checkpoints=[evo_ckpt],
+                out_path=out_bin_dh0,
+                boltz_wt_gamma0=0.5,
+                drop_hopfield=True,
+                parity_tol=5.0e-5,
+            )
+            assert meta_dh0["evo_drop_hopfield"] is True
+            with MmapPvvep05Model(out_bin_dh0, verify_checksums=True) as m_dh0:
+                assert np.all(m_dh0.evo_members[0].tensors["hopfield_gamma"] == 0.0)
+            rep_bin_dh0 = evaluate_disjoint_dev(
+                dev_dir=dev_dir,
+                pvvep_path=out_bin_dh0,
+                pvvshd_subdir="auto",
+                fusion_mode="c3d_gated_additive_cons",
+            )
+            assert abs(
+                rep_bin_dh0["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
+                - rep_pt_dh0["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
+            ) < 1.0e-5
+            assert abs(
+                rep_bin_dh0["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"]
+                - rep_pt_dh0["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"]
+            ) < 1.0e-5
+
+    def test_eval_disjoint_dev_pvvep05_3pillar_header_fusion_parity(self) -> None:
+        """eval_disjoint_dev on PVVEP05 binary honors all header 3-pillar & gating knobs to < 1e-5."""
+        import csv
+
+        from vep_train.constants import (
+            AA_ALPHABET,
+            AuxPresenceFlags,
+            MsaDepthTier,
+            compute_evo_v4_shell_conservation_from_node_feat_numpy,
+        )
+        from vep_train.dataset import PvvshdCorpus
+        from vep_train.eval_disjoint_dev import AA_TO_IDX, evaluate_disjoint_dev
+        from vep_train.export_pvvep import (
+            MmapPvvep05Model,
+            compute_pvvep05_afdb_packing_c3d_numpy,
+            export_pvvep05_binary,
+            numpy_infer_pvvep05_evo,
+            numpy_infer_pvvep05_struct3d,
+            numpy_pvvep05_fuse_3d_pillar,
+            numpy_pvvep05_fuse_msa_pillar,
+            numpy_pvvep05_fuse_towers,
+            numpy_pvvep05_single_mutant_delta_e,
+            numpy_pvvep05_tower_rms_scale,
+            quarantine_struct3d_query_edges_numpy,
+        )
+        from vep_train.features import ModalityDropoutConfig
+        from vep_train.model_v2 import (
+            EVO_V4_MODEL_ARCH,
+            STRUCT3D_V3_MODEL_ARCH,
+            EvoTowerV4,
+            EvoTowerV4Config,
+            Struct3dTowerV3,
+            Struct3dTowerV3Config,
+            build_evo_v4_sample_numpy,
+            build_struct3d_v2_sample_numpy,
+        )
+
+        torch.manual_seed(5511)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dev_dir = tmp_path / "dev_v3_synth"
+            shd_dir = dev_dir / "pvvshd04"
+            _write_synthetic_pvvshd04_corpus(
+                shd_dir,
+                specs=[
+                    ("V5DEV0", 28, 1, 128.0),
+                    ("V5DEV1", 28, 1, 64.0),
+                    ("V5DEV2", 28, 1, 96.0),
+                    ("V5DEV3", 28, 1, 48.0),
+                ],
+                seed=119,
+            )
+            (dev_dir / "manifest.json").write_text(
+                json.dumps({"pvvshd01_shards_dir": "pvvshd04", "max_id_to_proteingym_overall": 0.1}),
+                encoding="utf-8",
+            )
+
+            rng = np.random.Generator(np.random.PCG64(7711))
+            prod_gemme_map: dict[str, np.ndarray] = {}
+            with PvvshdCorpus(shd_dir) as corpus:
+                prots: list[list[Any]] = []
+                s669_rows: list[list[Any]] = []
+                clin_rows: list[list[Any]] = []
+                for idx in range(len(corpus)):
+                    v = corpus[idx]
+                    acc = v.accession
+                    seq = "".join(AA_ALPHABET[int(a)] for a in v.aa_u8)
+                    axis = "s669" if idx < 2 else "clinvar"
+                    prots.append([acc, axis, f"G{idx}", f"U{idx}", len(seq), 1, 1, "fold_1_val", 1, 0.1, 1, 0.1])
+                    g_mat = rng.normal(0.0, 1.5, size=(len(seq), 20)).astype(np.float32)
+                    g_mat[np.arange(len(seq)), v.aa_u8] = 0.0
+                    prod_gemme_map[acc] = g_mat
+                    for pos in (2, 8, 15, 22):
+                        wt_c = seq[pos]
+                        mut_c = AA_ALPHABET[(int(v.aa_u8[pos]) + 3) % 20]
+                        if axis == "s669":
+                            s669_rows.append([acc, wt_c, pos + 1, mut_c, round(-1.2 + 0.4 * pos, 2)])
+                        else:
+                            lbl = 1 if (pos % 2 == 0) else 0
+                            clin_rows.append([acc, f"GENE{idx}", wt_c, pos + 1, mut_c, lbl, 2])
+            with (dev_dir / "dev_proteins.csv").open("w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["accession", "axis", "gene_or_protein", "uniprot_ac", "seq_len", "has_3d", "has_msa", "pvvshd01_fold", "is_fold_held_out", "max_id_to_train_folds", "is_unseen_strict", "max_id_to_proteingym"])
+                w.writerows(prots)
+            with (dev_dir / "s669_disjoint.csv").open("w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["accession", "wt_aa", "pos_1based", "mut_aa", "ddg_exp"])
+                w.writerows(s669_rows)
+            with (dev_dir / "clinvar_disjoint_50.csv").open("w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["accession", "gene", "wt_aa", "pos_1based", "mut_aa", "label", "star_tier"])
+                w.writerows(clin_rows)
+            gemme_npz = tmp_path / "prod_gemme.npz"
+            np.savez(gemme_npz, **prod_gemme_map)
+
+            s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(32, num_layers=1, dropout=0.0)
+            evo_cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=1, dropout=0.0, use_priv3d_aux=False)
+            s3d_ckpt = tmp_path / "s3d_v3.pt"
+            evo_ckpt = tmp_path / "evo_v4.pt"
+            torch.save(
+                {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": Struct3dTowerV3(s3d_cfg).state_dict()},
+                s3d_ckpt,
+            )
+            torch.save(
+                {"model_arch": EVO_V4_MODEL_ARCH, "model_config": evo_cfg.to_dict(), "model_state_dict": EvoTowerV4(evo_cfg).state_dict()},
+                evo_ckpt,
+            )
+
+            out_bin = tmp_path / "v5_3pillar.pvvep"
+            export_pvvep05_binary(
+                struct3d_checkpoints=[s3d_ckpt],
+                evo_checkpoints=[evo_ckpt],
+                out_path=out_bin,
+                fusion_weight=1.75,
+                fusion_cons_lambda=0.40,
+                fusion_phys_ddg_alpha=0.25,
+                fusion_gemme_alpha_max=0.35,
+                fusion_gemme_neff_mid=12.0,
+                fusion_gemme_gap_power=0.5,
+                fusion_msa_ic_floor=0.20,
+                fusion_afdb_pack_k=4.0,
+                parity_tol=5.0e-5,
+            )
+
+            preds_csv = tmp_path / "preds.csv"
+            rep = evaluate_disjoint_dev(
+                dev_dir=dev_dir,
+                pvvep_path=out_bin,
+                prod_gemme_npz=gemme_npz,
+                out_preds_csv=preds_csv,
+            )
+            m_meta = rep["model"]
+            assert abs(m_meta["fusion_weight"] - 1.75) < 1e-6
+            assert abs(m_meta["fusion_cons_lambda"] - 0.40) < 1e-6
+            assert abs(m_meta["fusion_phys_ddg_alpha"] - 0.25) < 1e-6
+            assert abs(m_meta["fusion_gemme_alpha_max"] - 0.35) < 1e-6
+            assert abs(m_meta["fusion_gemme_neff_mid"] - 12.0) < 1e-6
+            assert abs(m_meta["fusion_gemme_gap_power"] - 0.5) < 1e-6
+            assert abs(m_meta["fusion_msa_ic_floor"] - 0.20) < 1e-6
+            assert abs(m_meta["fusion_afdb_pack_k"] - 4.0) < 1e-6
+
+            # Compute independent direct reference predictions via numpy_pvvep05_fuse_towers
+            ref_by_regime: dict[str, dict[str, np.ndarray]] = {"3d_only": {}, "msa_only": {}, "3d_plus_msa": {}}
+            with MmapPvvep05Model(out_bin, verify_checksums=True) as mm, PvvshdCorpus(shd_dir) as corpus:
+                h5 = mm.header
+                drop = ModalityDropoutConfig()
+                for idx in range(len(corpus)):
+                    v = corpus[idx]
+                    acc = v.accession
+                    cm_bool = np.asarray(v.coord_mask_u8, dtype=np.uint8) > 0
+                    coords = np.asarray(v.coord_n_ca_c_o_f32, dtype=np.float32).reshape(len(cm_bool), 4, 3)
+                    valid_12 = cm_bool & np.all(np.isfinite(coords.reshape(len(cm_bool), 12)), axis=-1)
+                    q_arr = (
+                        np.nan_to_num(np.asarray(v.coord_qual_f16, dtype=np.float32), nan=0.0, posinf=100.0, neginf=0.0)
+                        if v.coord_qual_f16 is not None
+                        else None
+                    )
+                    c3d = compute_pvvep05_afdb_packing_c3d_numpy(
+                        coords[:, 1, :],
+                        valid_12,
+                        modality=int(v.record["modality"]),
+                        plddt=q_arr,
+                        fusion_afdb_pack_k=h5.fusion_afdb_pack_k,
+                    )
+                    s3d = build_struct3d_v2_sample_numpy(
+                        v, is_training=False, model_cfg=s3d_cfg, dropout_cfg=drop, partner_dropout_prob=0.0, pocket_dropout_prob=0.0
+                    )
+                    sevo = build_evo_v4_sample_numpy(v, is_training=False, model_cfg=evo_cfg, dropout_cfg=drop)
+                    h3, j3, _, _ = numpy_infer_pvvep05_struct3d(
+                        mm,
+                        base_node_feat=s3d.base_node_feat,
+                        coord_n_ca_c_o=s3d.coord_n_ca_c_o,
+                        coord_mask=s3d.coord_mask,
+                        torsion_pair_contig=s3d.torsion_pair_contig,
+                        query_len=s3d.query_len,
+                        nbr_idx=s3d.nbr_idx,
+                        edge_mask=s3d.edge_mask,
+                        has_3d_edge=s3d.has_3d_edge,
+                        rev_edge_slot=s3d.rev_edge_slot,
+                        same_chain=s3d.same_chain,
+                    )
+                    nq, eq, _ = quarantine_struct3d_query_edges_numpy(
+                        s3d.nbr_idx, s3d.edge_mask, s3d.rev_edge_slot, s3d.same_chain, s3d.query_len, h5.s3d_k_neighbors
+                    )
+                    c3, de3 = numpy_pvvep05_single_mutant_delta_e(h3, j3, nq, eq, s3d.aa_u8)
+                    sig3 = numpy_pvvep05_tower_rms_scale(c3, site_weights=c3d, eps=h5.rms_eps, min_scale=h5.rms_min_scale)
+
+                    he, je, hw, hg, _, _ = numpy_infer_pvvep05_evo(
+                        mm,
+                        node_feat=sevo.node_feat,
+                        nbr_idx=sevo.nbr_idx,
+                        edge_mask=sevo.edge_mask,
+                        rev_edge_slot=sevo.rev_edge_slot,
+                        apc_mi_val=sevo.apc_mi_val,
+                        gauss_dca_frob=sevo.gauss_dca_frob,
+                        is_local_seq=sevo.is_local_seq,
+                        gdca_u=sevo.gdca_u,
+                        gdca_v=sevo.gdca_v,
+                        gdca_k_fwd=sevo.gdca_k_fwd,
+                        gdca_k_rev=sevo.gdca_k_rev,
+                        gdca_j=sevo.gdca_j,
+                    )
+                    ce, dee = numpy_pvvep05_single_mutant_delta_e(
+                        he, je, sevo.nbr_idx, sevo.edge_mask, sevo.aa_u8, hopfield_w=hw, hopfield_gamma_eff=hg
+                    )
+                    hmc = sevo.node_feat[:, 115] > 0.5
+                    sige = numpy_pvvep05_tower_rms_scale(ce, site_weights=hmc.astype(np.float32), eps=h5.rms_eps, min_scale=h5.rms_min_scale)
+                    phys = (
+                        np.asarray(v.phys_ddg_f16, dtype=np.float32)
+                        if ((int(v.record["aux_flags"]) & int(AuxPresenceFlags.HAS_PHYS_DDG)) != 0 and v.phys_ddg_f16 is not None)
+                        else None
+                    )
+                    sc_full = v.tier_scalars_f16(MsaDepthTier.FULL)
+                    gf = np.asarray(sc_full[:, 2], dtype=np.float32) if sc_full is not None else None
+                    sh_cons = compute_evo_v4_shell_conservation_from_node_feat_numpy(sevo.node_feat)
+                    neff = float(v.record["n_eff_tier_f16"][int(MsaDepthTier.FULL)])
+
+                    s3_ref, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+                        de3, c_3d=c3d, coord_mask=valid_12, phys_ddg=phys, fusion_phys_ddg_alpha=h5.fusion_phys_ddg_alpha,
+                        rms_eps=h5.rms_eps, rms_min_scale=h5.rms_min_scale, sigma_3d=sig3,
+                    )
+                    sm_ref, _, _, _ = numpy_pvvep05_fuse_msa_pillar(
+                        dee, has_msa_col=hmc, neff=neff, gap_frac=gf, prod_gemme_delta_e=prod_gemme_map[acc],
+                        fusion_gemme_alpha_max=h5.fusion_gemme_alpha_max, fusion_gemme_neff_mid=h5.fusion_gemme_neff_mid,
+                        fusion_gemme_gap_power=h5.fusion_gemme_gap_power, rms_eps=h5.rms_eps, rms_min_scale=h5.rms_min_scale,
+                        sigma_evo=sige,
+                    )
+                    fus_ref = numpy_pvvep05_fuse_towers(
+                        de_3d=de3, de_evo=dee, c_3d=c3d, coord_mask=valid_12, phys_ddg=phys, shell_cons=sh_cons,
+                        has_msa_col=hmc, gap_frac=gf, prod_gemme_delta_e=prod_gemme_map[acc], neff=neff,
+                        fusion_weight=h5.fusion_weight, neff_ramp_k=h5.neff_ramp_k, rms_eps=h5.rms_eps,
+                        rms_min_scale=h5.rms_min_scale, fusion_cons_lambda=h5.fusion_cons_lambda,
+                        fusion_gemme_alpha_max=h5.fusion_gemme_alpha_max, fusion_gemme_neff_mid=h5.fusion_gemme_neff_mid,
+                        fusion_gemme_gap_power=h5.fusion_gemme_gap_power, fusion_phys_ddg_alpha=h5.fusion_phys_ddg_alpha,
+                        fusion_msa_ic_floor=h5.fusion_msa_ic_floor, sigma_3d=sig3, sigma_evo=sige,
+                    )
+                    ref_by_regime["3d_only"][acc] = s3_ref
+                    ref_by_regime["msa_only"][acc] = sm_ref
+                    ref_by_regime["3d_plus_msa"][acc] = fus_ref["fused_single_de"]
+
+            checked = 0
+            with preds_csv.open("r", encoding="utf-8", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    acc = row["accession"]
+                    mut_str = row["mutation"]
+                    pos0 = int(mut_str[1:-1]) - 1
+                    mut_idx = AA_TO_IDX[mut_str[-1]]
+                    for reg in ("3d_only", "msa_only", "3d_plus_msa"):
+                        pred_v = float(row[f"delta_e_{reg}"])
+                        ref_v = float(ref_by_regime[reg][acc][pos0, mut_idx])
+                        assert abs(pred_v - ref_v) < 1.0e-5, f"{reg} {acc} pos={pos0}: {pred_v} vs {ref_v}"
+                        checked += 1
+            assert checked == 48
+
+    def test_s2_equal_length_indel_nonuniform_weights_and_rms_min_scale_parity(self) -> None:
+        """Equal-length S2 indels with non-uniform site_weights & rms_min_scale match Rust multi-mutant bit-for-bit."""
+        from vep_train.export_pvvep import (
+            numpy_fuse_pvvep05_multi_mutant,
+            numpy_pvvep05_single_mutant_delta_e,
+            score_pvvep05_indel_edit_numpy,
+        )
+
+        rng = np.random.Generator(np.random.PCG64(9091))
+        seq_len, k, rank = 10, 4, 4
+        h_i = rng.normal(0.0, 0.8, size=(seq_len, 20)).astype(np.float32)
+        h_i -= h_i.mean(axis=-1, keepdims=True)
+        j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+        nbr_idx = np.zeros((seq_len, k), dtype=np.int32)
+        edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+        for i in range(seq_len):
+            nbrs = [j for j in (i - 2, i - 1, i + 1, i + 2) if 0 <= j < seq_len]
+            for s_idx, j in enumerate(nbrs):
+                nbr_idx[i, s_idx] = j
+                edge_mask[i, s_idx] = True
+                if i < j:
+                    blk = rng.normal(0.0, 0.25, size=(20, 20)).astype(np.float32)
+                    blk -= blk.mean(axis=-1, keepdims=True)
+                    blk -= blk.mean(axis=-2, keepdims=True)
+                    j_ij[i, s_idx] = blk
+        for i in range(seq_len):
+            for s_idx in range(k):
+                if edge_mask[i, s_idx]:
+                    j = int(nbr_idx[i, s_idx])
+                    if j < i:
+                        rev = int(np.where(edge_mask[j] & (nbr_idx[j] == i))[0][0])
+                        j_ij[i, s_idx] = j_ij[j, rev].T
+
+        hop_w = rng.normal(0.0, 0.3, size=(seq_len, 20, rank)).astype(np.float32)
+        hop_w -= hop_w.mean(axis=1, keepdims=True)
+        hop_g = np.array([0.2, 0.35, 0.15, 0.25], dtype=np.float32)
+        hmm_l = rng.normal(-2.0, 0.5, size=(seq_len, 4)).astype(np.float32)
+        ins_l = rng.normal(0.0, 0.5, size=(seq_len, 20)).astype(np.float32)
+        wt = np.arange(seq_len, dtype=np.int64) % 20
+        sw = np.linspace(0.15, 0.95, seq_len, dtype=np.float32)
+
+        # Sigma intentionally smaller than non-default rms_min_scale=0.5 to prove rms_min_scale is honored!
+        sigma_small = 0.10
+        rms_floor = 0.50
+        p0, p1 = 3, 4
+        a0, a1 = (int(wt[p0]) + 5) % 20, (int(wt[p1]) + 7) % 20
+        ins_eq = np.array([a0, a1], dtype=np.int64)
+
+        # (a) Default register_sub_de=None: must match per-site weighted single ΔE / rms_floor + midpoint Potts/Hopfield
+        _, de_mat = numpy_pvvep05_single_mutant_delta_e(
+            h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
+        )
+        single_weighted = sw.astype(np.float64)[:, None] * de_mat.astype(np.float64) / rms_floor
+        ref_eq = numpy_fuse_pvvep05_multi_mutant(
+            fused_single_de=single_weighted,
+            wt_aa=wt,
+            mutations=[(p0, a0), (p1, a1)],
+            alpha_3d=np.zeros(seq_len, dtype=np.float32),
+            beta_evo=sw,
+            evo_potts=(j_ij, nbr_idx, edge_mask, sigma_small, hop_w, hop_g),
+            rms_min_scale=rms_floor,
+        )
+        got_eq = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt,
+            del_start=p0,
+            del_end=p1 + 1,
+            ins_aa=ins_eq,
+            h_i=h_i,
+            j_ij=j_ij,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            indel_hmm_logits=hmm_l,
+            ins_aa_logits=ins_l,
+            sigma=sigma_small,
+            site_weights=sw,
+            hopfield_w=hop_w,
+            hopfield_gamma_eff=hop_g,
+            rms_min_scale=rms_floor,
+        )
+        assert abs(got_eq - ref_eq) < 1.0e-12, f"Equal-length S2 mismatch: {got_eq} vs {ref_eq}"
+
+        # (b) Custom 3-pillar register_sub_de: must use per-site register_sub_de + exact midpoint Potts/Hopfield cross-terms
+        custom_fused = rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
+        custom_fused[np.arange(seq_len), wt] = 0.0
+        ref_custom = numpy_fuse_pvvep05_multi_mutant(
+            fused_single_de=custom_fused,
+            wt_aa=wt,
+            mutations=[(p0, a0), (p1, a1)],
+            alpha_3d=np.zeros(seq_len, dtype=np.float32),
+            beta_evo=sw,
+            evo_potts=(j_ij, nbr_idx, edge_mask, sigma_small, hop_w, hop_g),
+            rms_min_scale=rms_floor,
+        )
+        got_custom = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt,
+            del_start=p0,
+            del_end=p1 + 1,
+            ins_aa=ins_eq,
+            h_i=h_i,
+            j_ij=j_ij,
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            indel_hmm_logits=hmm_l,
+            ins_aa_logits=ins_l,
+            sigma=sigma_small,
+            site_weights=sw,
+            hopfield_w=hop_w,
+            hopfield_gamma_eff=hop_g,
+            register_sub_de=custom_fused,
+            rms_min_scale=rms_floor,
+        )
+        assert abs(got_custom - ref_custom) < 1.0e-12, f"Custom register_sub_de S2 mismatch: {got_custom} vs {ref_custom}"
+
+        # (c) Pure deletion & insertion spans also honor non-default rms_min_scale
+        del_floor_hi = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt, del_start=4, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
-            indel_hmm_logits=hmm_logits, ins_aa_logits=ins_logits, sigma=sigma,
-            hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+            indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
+            hopfield_w=hop_w, hopfield_gamma_eff=hop_g, rms_min_scale=rms_floor,
         )
-        == 0.0
-    )
-
-    # Equal-length substitution == multi-mutant ΔE / sigma
-    sub_ins = np.array([(int(wt[5]) + 1) % 20, (int(wt[6]) + 2) % 20], dtype=np.int64)
-    sc_eq = score_pvvep04_indel_edit_numpy(
-        wt_aa=wt, del_start=5, del_end=7, ins_aa=sub_ins,
-        h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
-        indel_hmm_logits=hmm_logits, ins_aa_logits=ins_logits, sigma=sigma,
-        hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
-    )
-    expected_eq = (
-        numpy_pvvep04_multi_mutant_delta_e(
-            h_i, j_ij, nbr_idx, edge_mask, wt, [(5, int(sub_ins[0])), (6, int(sub_ins[1]))],
-            hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+        del_floor_lo = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt, del_start=4, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
+            h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+            indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
+            hopfield_w=hop_w, hopfield_gamma_eff=hop_g, rms_min_scale=1.0e-3,
         )
-        / sigma
-    )
-    assert abs(sc_eq - expected_eq) < 1.0e-5
+        assert abs(del_floor_hi - del_floor_lo) > 1.0e-3
 
-    # Exact Hopfield span removal vs brute-force O(L^2) deletion energy (with zero HMM logits)
-    zero_hmm = np.zeros_like(hmm_logits)
-    # Remove HMM contribution: compare difference between hopfield on vs off against exact O(L^2) Hopfield removed energy
-    sc_del_with_hop = score_pvvep04_indel_edit_numpy(
-        wt_aa=wt, del_start=5, del_end=8, ins_aa=np.array([], dtype=np.int64),
-        h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
-        indel_hmm_logits=zero_hmm, ins_aa_logits=ins_logits, sigma=1.0,
-        hopfield_w=hop_w, hopfield_gamma_eff=hop_g, indel_reg_half_win=0,
-    )
-    sc_del_no_hop = score_pvvep04_indel_edit_numpy(
-        wt_aa=wt, del_start=5, del_end=8, ins_aa=np.array([], dtype=np.int64),
-        h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
-        indel_hmm_logits=zero_hmm, ins_aa_logits=ins_logits, sigma=1.0,
-        hopfield_w=None, hopfield_gamma_eff=None, indel_reg_half_win=0,
-    )
-    # Exact Hopfield energy removed when deleting span D = {5, 6, 7}
-    brute_hop_rem = 0.0
-    for i in range(seq_len):
-        for j in range(i + 1, seq_len):
-            if (5 <= i < 8) or (5 <= j < 8):
-                brute_hop_rem += float(np.sum(hop_g * hop_w[i, wt[i]] * hop_w[j, wt[j]]))
-    assert abs((sc_del_no_hop - sc_del_with_hop) - brute_hop_rem) < 1.0e-5
+        ins_floor_hi = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt, del_start=4, del_end=4, ins_aa=np.array([2], dtype=np.int64),
+            h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+            indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
+            rms_min_scale=rms_floor,
+        )
+        ins_floor_lo = score_pvvep05_indel_edit_numpy(
+            wt_aa=wt, del_start=4, del_end=4, ins_aa=np.array([2], dtype=np.int64),
+            h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+            indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
+            rms_min_scale=1.0e-3,
+        )
+        assert abs(ins_floor_hi - ins_floor_lo) > 1.0e-3
 
-    # Bounded Boltzmann register marginalization: min S(δ) <= S_S2 <= max S(δ)
-    s_reg = score_pvvep04_indel_edit_numpy(
-        wt_aa=wt, del_start=6, del_end=8, ins_aa=np.array([], dtype=np.int64),
-        h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
-        indel_hmm_logits=hmm_logits, ins_aa_logits=ins_logits, sigma=sigma,
-        hopfield_w=hop_w, hopfield_gamma_eff=hop_g, indel_reg_beta=0.5, indel_reg_half_win=3,
-    )
-    s_ins = score_pvvep04_indel_edit_numpy(
-        wt_aa=wt, del_start=7, del_end=7, ins_aa=np.array([0, 4], dtype=np.int64),
-        h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
-        indel_hmm_logits=hmm_logits, ins_aa_logits=ins_logits, sigma=sigma,
-        hopfield_w=hop_w, hopfield_gamma_eff=hop_g, indel_reg_beta=0.5, indel_reg_half_win=3,
-    )
-    assert math.isfinite(s_reg) and math.isfinite(s_ins)
-    # Also verify exact bounds against single-delta calls for pure deletion
-    s_nom = score_pvvep04_indel_edit_numpy(
-        wt_aa=wt, del_start=6, del_end=8, ins_aa=np.array([], dtype=np.int64),
-        h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
-        indel_hmm_logits=hmm_logits, ins_aa_logits=ins_logits, sigma=sigma,
-        hopfield_w=hop_w, hopfield_gamma_eff=hop_g, indel_reg_beta=0.5, indel_reg_half_win=0,
-    )
-    assert math.isfinite(s_nom)
+    def test_ast_py310_compatibility_and_zero_top_level_torch(self) -> None:
+        pkg_root = Path(__file__).resolve().parents[1]
+        py_files = sorted(pkg_root.rglob("*.py"))
+        assert len(py_files) >= 8
+        for pf in py_files:
+            src = pf.read_text(encoding="utf-8")
+            ast.parse(src, filename=str(pf), feature_version=(3, 10))
+
+        code = (
+            "import sys; "
+            "import vep_train, vep_train.constants, vep_train.dataset, "
+            "vep_train.verify_shards, vep_train.export_pvvep, vep_train.eval_disjoint_dev; "
+            "assert 'torch' not in sys.modules, 'torch leaked at top-level import!'"
+        )
+        env_py = str(pkg_root.parent)
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env={"PYTHONPATH": env_py, "PATH": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Zero-torch check failed: {proc.stderr}"
 
 
-def test_muon_wsd_progressive_crop_train_and_resume(tmp_path: Path) -> None:
-    shard_dir = _write_synthetic_pvvshd04_corpus(
-        tmp_path / "pvvshd04",
-        specs=[
-            ("P00001", 40, 0, 256.0),
-            ("P00002", 36, 0, 128.0),
-            ("P00003", 28, 1, 512.0),
-            ("P00004", 34, 2, 16.0),
-        ],
-    )
-    cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=2, dropout=0.0, use_priv3d_aux=True)
-
-    # 1. Verify Muon parameter partitioning & WSD curve shape
-    m = EvoTowerV4(cfg)
-    muon_p, ad_dec, ad_nodec = partition_params_for_muon(m)
-    assert len(muon_p) > 0 and len(ad_dec) > 0 and len(ad_nodec) > 0
-    assert all(p.ndim == 2 for p in muon_p)
-    opt = MuonWithAdamW(m, muon_lr=0.02, adamw_lr=1.0e-3)
-    sched = build_wsd_scheduler(opt, total_steps=100, warmup_frac=0.02, decay_frac=0.20, lr_min_ratio=0.02, decay_type="cosine")
-    lrs = []
-    for _ in range(100):
-        lrs.append(opt.param_groups[0]["lr"])
-        opt.step()
-        sched.step()
-    assert lrs[0] < lrs[1]
-    assert abs(lrs[10] - 0.02) < 1.0e-7  # Stable plateau
-    assert abs(lrs[70] - 0.02) < 1.0e-7  # Stable plateau
-    assert lrs[-1] < 0.002  # Decayed tail
-
-    # 2. Verify uncapped WA-1 packing exceeds max_batch_size=2 when sum(L) <= max_tokens
-    from vep_train.train_v2 import scan_v2_corpus_metadata
-
-    _, metas = scan_v2_corpus_metadata(shard_dir, tower_kind=IndependentTowerKind.EVO_V4, folds={0, 2})
-    sampler = V2TokenBudgetBatchSampler(
-        metas,
-        tower_kind=IndependentTowerKind.EVO_V4,
-        max_tokens=1000,
-        max_batch_size=1,
-        shuffle=False,
-        pack_mode=True,
-    )
-    batches = sampler.build_batches()
-    assert len(batches) == 1 and len(batches[0]) == 3
-
-    # 3. End-to-end 2-epoch train with Muon+WSD + WA-1 packed + WA-5a progressive crop (32 -> 48) + resume parity!
-    lw = V2LossWeights(
-        w_potts_wt=0.0,
-        wt_label_smoothing=0.0,
-        w_homolog_nll=1.0,
-        w_deep_msa_kl=0.5,
-        w_indel_hmm=0.25,
-        w_ins_aa=0.15,
-        w_aux_interface=0.0,
-        w_aux_func_sites=0.0,
-        w_aux_dynamics=0.0,
-        w_aux_pvtopo=0.1,
-        w_aux_phylo_rate=0.05,
-        w_aux_burial_hse=0.1,
-        w_aux_dssp_ss=0.1,
-        w_aux_gnm_dynamics=0.1,
-        w_aux_phys_ddg=0.1,
-        msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
-    )
-    tcfg_1 = V2TrainConfig(
-        tower_kind=IndependentTowerKind.EVO_V4,
-        val_fold=1,
-        epochs=1,
-        lr=1.0e-3,
-        lr_min=2.0e-5,
-        eval_every=1,
-        dev_eval_epochs=(),
-        amp="none",
-        num_workers=0,
-        seed=42,
-        batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
-        dropout_cfg=ModalityDropoutConfig(max_train_crop_len=48, msa_col_mask_prob=0.15),
-        loss_weights=lw,
-        optimizer_kind="muon",
-        scheduler_kind="wsd",
-        pack_tokens=True,
-        pack_pad_multiple=64,
-        decoupled_masking=True,
-        homolog_k_sub=4,
-        progressive_crop_len=32,
-        progressive_crop_until_epoch=1,
-    )
-    out_dir = tmp_path / "run_muon"
-    res1 = train_v2_model(
-        shards_dir=shard_dir,
-        out_dir=out_dir,
-        model_cfg=cfg,
-        train_cfg=tcfg_1,
-        device=torch.device("cpu"),
-    )
-    assert res1["epochs_completed"] == 1
-    assert (out_dir / "last.pt").is_file()
-
-    # Resume to epoch 2 (switches crop 32 -> 48 cleanly!)
-    tcfg_2 = V2TrainConfig(
-        tower_kind=IndependentTowerKind.EVO_V4,
-        val_fold=1,
-        epochs=2,
-        lr=1.0e-3,
-        lr_min=2.0e-5,
-        eval_every=1,
-        dev_eval_epochs=(),
-        amp="none",
-        num_workers=0,
-        seed=42,
-        batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
-        dropout_cfg=ModalityDropoutConfig(max_train_crop_len=48, msa_col_mask_prob=0.15),
-        loss_weights=lw,
-        optimizer_kind="muon",
-        scheduler_kind="wsd",
-        pack_tokens=True,
-        pack_pad_multiple=64,
-        decoupled_masking=True,
-        homolog_k_sub=4,
-        progressive_crop_len=32,
-        progressive_crop_until_epoch=1,
-    )
-    res2 = train_v2_model(
-        shards_dir=shard_dir,
-        out_dir=out_dir,
-        model_cfg=cfg,
-        train_cfg=tcfg_2,
-        device=torch.device("cpu"),
-        resume_path=out_dir / "last.pt",
-    )
-    assert res2["epochs_completed"] == 2
-    assert res2["global_step"] > res1["global_step"]
-
-
-def test_boltz_wt_gamma0_and_eval_disjoint_dev_pvvshd04(tmp_path: Path) -> None:
-    # 1. apply_boltz_wt_gamma0_numpy exact no-op at 0.0 and monotonic boost at > 0.0
-    phi0 = np.array([[-2.0, -1.0, 0.5] + [-0.5] * 17], dtype=np.float32)
-    wt = np.array([0], dtype=np.uint8)
-    t_jet = np.array([0.8], dtype=np.float32)
-    p0 = apply_boltz_wt_gamma0_numpy(phi0, wt, t_jet, beta=4.0, gamma0=0.0)
-    assert np.array_equal(p0, phi0)
-    p1 = apply_boltz_wt_gamma0_numpy(phi0, wt, t_jet, beta=4.0, gamma0=0.5)
-    p2 = apply_boltz_wt_gamma0_numpy(phi0, wt, t_jet, beta=4.0, gamma0=2.0)
-    assert p2[0, 0] > p1[0, 0] > p0[0, 0]
-    assert np.array_equal(p1[0, 1:], phi0[0, 1:])
-
-    # 2. Build tiny synthetic disjoint dev panel with pvvshd04 & evaluate both .pt and PVVEP04 binary
-    dev_dir = tmp_path / "dev_v4"
-    _write_synthetic_pvvshd04_corpus(
-        dev_dir / "pvvshd04",
-        specs=[("DEV_S1", 20, 1, 256.0), ("DEV_C1", 22, 1, 300.0)],
-        seed=555,
-    )
-    with PvvshdCorpus(dev_dir / "pvvshd04") as corpus:
-        from vep_train.constants import AA_ALPHABET
-
-        seq_s1 = "".join(AA_ALPHABET[int(a)] for a in corpus[0].aa_u8)
-        seq_c1 = "".join(AA_ALPHABET[int(a)] for a in corpus[1].aa_u8)
-
-    (dev_dir / "manifest.json").write_text(
-        json.dumps({"pvvshd01_shards_dir": "pvvshd04", "max_id_to_proteingym_overall": 0.1}),
-        encoding="utf-8",
-    )
-    with (dev_dir / "dev_proteins.csv").open("w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(["accession", "axis", "gene_or_protein", "uniprot_ac", "seq_len", "has_3d", "has_msa", "pvvshd01_fold", "is_fold_held_out", "max_id_to_train_folds", "is_unseen_strict", "max_id_to_proteingym"])
-        w.writerow(["DEV_S1", "s669", "S1", "P1", 20, 1, 1, "fold_1_val", 1, 0.1, 1, 0.1])
-        w.writerow(["DEV_C1", "clinvar", "C1", "P2", 22, 1, 1, "fold_1_val", 1, 0.1, 1, 0.1])
-    with (dev_dir / "s669_disjoint.csv").open("w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(["accession", "wt_aa", "pos_1based", "mut_aa", "ddg_exp"])
-        for pos in (2, 5, 9):
-            wt_c = seq_s1[pos - 1]
-            mut_c = "A" if wt_c != "A" else "G"
-            w.writerow(["DEV_S1", wt_c, pos, mut_c, -1.0 * pos])
-    with (dev_dir / "clinvar_disjoint_50.csv").open("w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(["accession", "gene", "wt_aa", "pos_1based", "mut_aa", "label", "star_tier"])
-        for idx_m, (pos, lbl) in enumerate([(3, 1), (6, 0), (10, 1), (14, 0)]):
-            wt_c = seq_c1[pos - 1]
-            mut_c = "A" if wt_c != "A" else "G"
-            w.writerow(["DEV_C1", "C1", wt_c, pos, mut_c, lbl, 2])
-
-    torch.manual_seed(99)
-    s3d_cfg = Struct3dTowerV2Config.for_hidden_dim(32, num_layers=1, dropout=0.0)
-    evo_cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=1, dropout=0.0, use_priv3d_aux=False)
-    s3d_ckpt = tmp_path / "s3d_dev.pt"
-    evo_ckpt = tmp_path / "evo_v4_dev.pt"
-    torch.save({"model_arch": "pvvep02_struct3d", "model_config": s3d_cfg.to_dict(), "model_state_dict": Struct3dTowerV2(s3d_cfg).state_dict()}, s3d_ckpt)
-    torch.save({"model_arch": "pvvep04_evo", "model_config": evo_cfg.to_dict(), "model_state_dict": EvoTowerV4(evo_cfg).state_dict()}, evo_ckpt)
-
-    rep_pt = evaluate_disjoint_dev(
-        dev_dir=dev_dir,
-        checkpoint_path=s3d_ckpt,
-        evo_checkpoint_path=evo_ckpt,
-        pvvshd_subdir="auto",
-        fusion_mode="c3d_gated_additive_cons",
-        boltz_wt_gamma0=0.5,
-        device="cpu",
-    )
-    assert rep_pt["pvvshd_subdir"] == "pvvshd04"
-    assert rep_pt["model"]["boltz_wt_gamma0"] == 0.5
-    assert "3d_plus_msa" in rep_pt["regimes"]
-
-    out_bin = tmp_path / "dev_model.pvvep"
-    export_pvvep04_binary(
-        struct3d_checkpoints=[s3d_ckpt],
-        evo_checkpoints=[evo_ckpt],
-        out_path=out_bin,
-        boltz_wt_gamma0=0.5,
-        parity_tol=5.0e-5,
-    )
-    rep_bin = evaluate_disjoint_dev(
-        dev_dir=dev_dir,
-        pvvep_path=out_bin,
-        pvvshd_subdir="auto",
-        fusion_mode="c3d_gated_additive_cons",
-    )
-    assert rep_bin["model"]["backend"] == "pvvep04_numpy_mmap"
-    assert abs(
-        rep_bin["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
-        - rep_pt["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
-    ) < 1.0e-5
-
-    # Verify drop_hopfield=True (training-only clade de-confounder) matches PyTorch <-> PVVEP04 binary
-    rep_pt_dh0 = evaluate_disjoint_dev(
-        dev_dir=dev_dir,
-        checkpoint_path=s3d_ckpt,
-        evo_checkpoint_path=evo_ckpt,
-        pvvshd_subdir="auto",
-        fusion_mode="c3d_gated_additive_cons",
-        boltz_wt_gamma0=0.5,
-        drop_hopfield=True,
-        device="cpu",
-    )
-    out_bin_dh0 = tmp_path / "dev_model_dh0.pvvep"
-    meta_dh0 = export_pvvep04_binary(
-        struct3d_checkpoints=[s3d_ckpt],
-        evo_checkpoints=[evo_ckpt],
-        out_path=out_bin_dh0,
-        boltz_wt_gamma0=0.5,
-        drop_hopfield=True,
-        parity_tol=5.0e-5,
-    )
-    assert meta_dh0["evo_drop_hopfield"] is True
-    with MmapPvvep04Model(out_bin_dh0, verify_checksums=True) as m_dh0:
-        assert np.all(m_dh0.evo_members[0].tensors["hopfield_gamma"] == 0.0)
-    rep_bin_dh0 = evaluate_disjoint_dev(
-        dev_dir=dev_dir,
-        pvvep_path=out_bin_dh0,
-        pvvshd_subdir="auto",
-        fusion_mode="c3d_gated_additive_cons",
-    )
-    assert abs(
-        rep_bin_dh0["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
-        - rep_pt_dh0["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
-    ) < 1.0e-5
-    assert abs(
-        rep_bin_dh0["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"]
-        - rep_pt_dh0["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"]
-    ) < 1.0e-5
-
-
-def test_ast_py310_compatibility_and_zero_top_level_torch() -> None:
-    pkg_root = Path(__file__).resolve().parents[1]
-    py_files = sorted(pkg_root.rglob("*.py"))
-    assert len(py_files) >= 8
-    for pf in py_files:
-        src = pf.read_text(encoding="utf-8")
-        ast.parse(src, filename=str(pf), feature_version=(3, 10))
-
-    # Zero top-level torch import in pure-NumPy modules
-    code = (
-        "import sys; "
-        "import vep_train, vep_train.constants, vep_train.dataset, "
-        "vep_train.verify_shards, vep_train.export_pvvep, vep_train.eval_disjoint_dev; "
-        "assert 'torch' not in sys.modules, 'torch leaked at top-level import!'"
-    )
-    env_py = str(pkg_root.parent)
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        env={"PYTHONPATH": env_py, "PATH": ""},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Zero-torch check failed: {proc.stderr}"
+if __name__ == "__main__":
+    unittest.main()

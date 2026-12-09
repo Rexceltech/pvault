@@ -1289,23 +1289,45 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
         .expect("explicit pure-potts on PVVEP01 succeeds");
     assert_eq!(pre_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
 
-    // 3. Under `PVVEP04`, omitting `--vep-indel-mode` defaults to `PurePotts` (`S2` indels),
-    //    and explicit `--vep-indel-mode hybrid` overrides cleanly to `Hybrid`.
-    let v4_path = f.tmp.path().join("synthetic_indel_mode_v4.pvvep");
-    write_synthetic_v4_model(&v4_path, 1, 1, 0xC0DE_4001);
-    legacy.vep_model = Some(v4_path);
+    // 3. Under `PVVEP05`, omitting `--vep-indel-mode` delegates to the header's
+    //    `default_indel_mode` (default `HybridS2` -> `Hybrid`), while explicit override and
+    //    `PurePotts` header default both resolve cleanly.
+    let v5_path = f.tmp.path().join("synthetic_indel_mode_v5.pvvep");
+    write_synthetic_v5_model(
+        &v5_path,
+        1,
+        1,
+        0xC0DE_5001,
+        pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode::HybridS2,
+    );
+    legacy.vep_model = Some(v5_path);
     legacy.vep_indel_mode = None;
-    let pre_v4_default = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-        .expect("default --vep-indel-mode on PVVEP04 succeeds");
+    let pre_v5_default = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
+        .expect("default --vep-indel-mode on PVVEP05 succeeds");
+    assert_eq!(pre_v5_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
+
+    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
+    let pre_v5_pure = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
+        .expect("explicit pure-potts on PVVEP05 succeeds");
+    assert_eq!(pre_v5_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
+
+    let v5_pure_hdr_path = f.tmp.path().join("synthetic_indel_mode_v5_pure_hdr.pvvep");
+    write_synthetic_v5_model(
+        &v5_pure_hdr_path,
+        1,
+        1,
+        0xC0DE_5002,
+        pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode::PurePotts,
+    );
+    legacy.vep_model = Some(v5_pure_hdr_path);
+    legacy.vep_indel_mode = None;
+    let pre_v5_hdr_pure =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
+            .expect("PVVEP05 PurePotts header default succeeds");
     assert_eq!(
-        pre_v4_default.vep_indel_mode,
+        pre_v5_hdr_pure.vep_indel_mode,
         VepIndelScoringMode::PurePotts
     );
-
-    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
-    let pre_v4_hyb = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-        .expect("explicit hybrid on PVVEP04 succeeds");
-    assert_eq!(pre_v4_hyb.vep_indel_mode, VepIndelScoringMode::Hybrid);
 }
 
 #[test]
@@ -1407,9 +1429,15 @@ fn score_dms_vep_model_end_to_end_tracks() {
     }
 }
 
-fn write_synthetic_v4_model(path: &std::path::Path, num_3d: usize, num_evo: usize, seed: u64) {
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep04Spec, build_synthetic_pvvep04_buf};
-    let buf = build_synthetic_pvvep04_buf(SyntheticPvvep04Spec {
+fn write_synthetic_v5_model(
+    path: &std::path::Path,
+    num_3d: usize,
+    num_evo: usize,
+    seed: u64,
+    default_indel_mode: pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode,
+) {
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
         num_members_3d: num_3d,
         num_members_evo: num_evo,
         hidden_dim: 32,
@@ -1418,10 +1446,11 @@ fn write_synthetic_v4_model(path: &std::path::Path, num_3d: usize, num_evo: usiz
         k_neighbors: 16,
         partner_k_neighbors: 4,
         evo_use_gauss_dca_skip: false,
+        default_indel_mode,
         seed,
-        ..SyntheticPvvep04Spec::default()
+        ..SyntheticPvvep05Spec::default()
     });
-    std::fs::write(path, buf.as_bytes()).expect("write synthetic pvvep04");
+    std::fs::write(path, buf.as_bytes()).expect("write synthetic pvvep05");
 }
 
 fn parse_two_col_scores_csv(csv_path: &std::path::Path) -> Vec<f64> {
@@ -1439,13 +1468,14 @@ fn parse_two_col_scores_csv(csv_path: &std::path::Path) -> Vec<f64> {
 }
 
 #[test]
-fn score_dms_vep_v4_3d_only_flag_preflight() {
+fn score_dms_vep_v5_3d_only_flag_preflight() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
+    use pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode;
     use pvault_query::dms_scoring::VepModalityPolicy;
 
     let f = setup_score_dms_test_fixture();
-    let dual_path = f.tmp.path().join("v4_dual.pvvep");
-    write_synthetic_v4_model(&dual_path, 1, 1, 42);
+    let dual_path = f.tmp.path().join("v5_dual.pvvep");
+    write_synthetic_v5_model(&dual_path, 1, 1, 42, Pvvep05DefaultIndelMode::HybridS2);
 
     // 1. `--3d-only` without `--vep-model` fails closed.
     let mut legacy_3d = default_score_dms_args(
@@ -1519,27 +1549,28 @@ fn score_dms_vep_v4_3d_only_flag_preflight() {
             .contains("--p3d-vault")
     );
 
-    // 4. Dual-tower PVVEP04 with `--3d-only` clears `effective_msa_dir` and exposes V4 capabilities.
+    // 4. Dual-tower PVVEP05 with `--3d-only` clears `effective_msa_dir` and exposes V5 capabilities.
     sa_3d.pdb_dir = Some(f.pdb_dir);
     let pre_3d = resolve_score_dms_full_preflight_with_env(&sa_3d, None, None, None, None)
         .expect("standalone --3d-only with --pdb-dir succeeds");
     assert_eq!(pre_3d.vep_modality, VepModalityPolicy::Force3dOnly);
     assert!(pre_3d.effective_msa_dir.is_none());
-    let model = pre_3d.vep_model.expect("v4 model");
-    assert!(model.is_v4() && model.has_struct3d() && model.has_evo());
+    let model = pre_3d.vep_model.expect("v5 model");
+    assert!(model.is_v5() && model.has_struct3d() && model.has_evo());
 }
 
 #[test]
-fn score_dms_vep_v4_single_tower_preflight() {
+fn score_dms_vep_v5_single_tower_preflight() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
+    use pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
-    let s3d_only_path = f.tmp.path().join("v4_s3d_only.pvvep");
-    write_synthetic_v4_model(&s3d_only_path, 1, 0, 101);
-    let evo_only_path = f.tmp.path().join("v4_evo_only.pvvep");
-    write_synthetic_v4_model(&evo_only_path, 0, 1, 202);
+    let s3d_only_path = f.tmp.path().join("v5_s3d_only.pvvep");
+    write_synthetic_v5_model(&s3d_only_path, 1, 0, 101, Pvvep05DefaultIndelMode::HybridS2);
+    let evo_only_path = f.tmp.path().join("v5_evo_only.pvvep");
+    write_synthetic_v5_model(&evo_only_path, 0, 1, 202, Pvvep05DefaultIndelMode::HybridS2);
 
-    // Struct3d-only PVVEP04 rejects `--msa-only` and accepts `--3d-only`.
+    // Struct3d-only PVVEP05 rejects `--msa-only` and accepts `--3d-only`.
     let mut s3d_args = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::DmsSubs,
@@ -1554,18 +1585,18 @@ fn score_dms_vep_v4_single_tower_preflight() {
     assert!(
         resolve_score_dms_full_preflight_with_env(&s3d_args, None, None, None, None)
             .err()
-            .expect("--msa-only with Struct3d-only PVVEP04 must fail closed")
+            .expect("--msa-only with Struct3d-only PVVEP05 must fail closed")
             .to_string()
             .contains("EvoTower")
     );
     s3d_args.msa_only = false;
     s3d_args.struct_3d_only = true;
     let pre_s3d = resolve_score_dms_full_preflight_with_env(&s3d_args, None, None, None, None)
-        .expect("--3d-only with Struct3d-only PVVEP04 succeeds");
+        .expect("--3d-only with Struct3d-only PVVEP05 succeeds");
     let m_s3d = pre_s3d.vep_model.expect("s3d model");
-    assert!(m_s3d.is_v4() && m_s3d.has_struct3d() && !m_s3d.has_evo());
+    assert!(m_s3d.is_v5() && m_s3d.has_struct3d() && !m_s3d.has_evo());
 
-    // Evo-only PVVEP04 rejects `--3d-only` and accepts `--msa-only`.
+    // Evo-only PVVEP05 rejects `--3d-only` and accepts `--msa-only`.
     let mut evo_args = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::DmsSubs,
@@ -1580,21 +1611,22 @@ fn score_dms_vep_v4_single_tower_preflight() {
     assert!(
         resolve_score_dms_full_preflight_with_env(&evo_args, None, None, None, None)
             .err()
-            .expect("--3d-only with Evo-only PVVEP04 must fail closed")
+            .expect("--3d-only with Evo-only PVVEP05 must fail closed")
             .to_string()
             .contains("Struct3dTower")
     );
     evo_args.struct_3d_only = false;
     evo_args.msa_only = true;
     let pre_evo = resolve_score_dms_full_preflight_with_env(&evo_args, None, None, None, None)
-        .expect("--msa-only with Evo-only PVVEP04 succeeds");
+        .expect("--msa-only with Evo-only PVVEP05 succeeds");
     let m_evo = pre_evo.vep_model.expect("evo model");
-    assert!(m_evo.is_v4() && !m_evo.has_struct3d() && m_evo.has_evo());
+    assert!(m_evo.is_v5() && !m_evo.has_struct3d() && m_evo.has_evo());
 }
 
 #[test]
-fn score_dms_vep_v4_end_to_end_subs() {
+fn score_dms_vep_v5_end_to_end_subs() {
     use super::score_dms::cmd_score_dms;
+    use pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
     std::fs::write(
@@ -1603,8 +1635,14 @@ fn score_dms_vep_v4_end_to_end_subs() {
     )
     .expect("write sub assay with multi-mutant");
 
-    let v4_path = f.tmp.path().join("synthetic_v4_dual_subs.pvvep");
-    write_synthetic_v4_model(&v4_path, 1, 1, 0xC0DE_2026);
+    let v5_path = f.tmp.path().join("synthetic_v5_dual_subs.pvvep");
+    write_synthetic_v5_model(
+        &v5_path,
+        1,
+        1,
+        0xC0DE_2026,
+        Pvvep05DefaultIndelMode::HybridS2,
+    );
 
     // 1. Dual-tower Auto (`vault` + `.p3d`).
     let mut v_auto = default_score_dms_args(
@@ -1612,12 +1650,12 @@ fn score_dms_vep_v4_end_to_end_subs() {
         crate::CliDmsTrack::DmsSubs,
         f.ref_csv.clone(),
         f.assays_dir.clone(),
-        f.tmp.path().join("out_v4_auto_subs"),
+        f.tmp.path().join("out_v5_auto_subs"),
     );
     v_auto.vault = Some(f.vault_path.clone());
     v_auto.p3d_override = Some(f.p3d_path.clone());
-    v_auto.vep_model = Some(v4_path.clone());
-    cmd_score_dms(&v_auto, None, None).expect("v4 vault auto subs succeeds");
+    v_auto.vep_model = Some(v5_path.clone());
+    cmd_score_dms(&v_auto, None, None).expect("v5 vault auto subs succeeds");
     let scores_auto = parse_two_col_scores_csv(&v_auto.out_dir.join("CLI_SUB.csv"));
     assert_eq!(scores_auto.len(), 3);
 
@@ -1627,13 +1665,13 @@ fn score_dms_vep_v4_end_to_end_subs() {
         crate::CliDmsTrack::DmsSubs,
         f.ref_csv.clone(),
         f.assays_dir.clone(),
-        f.tmp.path().join("out_v4_msa_subs"),
+        f.tmp.path().join("out_v5_msa_subs"),
     );
     v_msa.vault = Some(f.vault_path);
-    v_msa.p3d_override = Some(f.tmp.path().join("must_not_open_v4.p3d"));
-    v_msa.vep_model = Some(v4_path.clone());
+    v_msa.p3d_override = Some(f.tmp.path().join("must_not_open_v5.p3d"));
+    v_msa.vep_model = Some(v5_path.clone());
     v_msa.msa_only = true;
-    cmd_score_dms(&v_msa, None, None).expect("v4 vault --msa-only subs succeeds");
+    cmd_score_dms(&v_msa, None, None).expect("v5 vault --msa-only subs succeeds");
     let scores_msa = parse_two_col_scores_csv(&v_msa.out_dir.join("CLI_SUB.csv"));
     assert_eq!(scores_msa.len(), 3);
 
@@ -1643,13 +1681,13 @@ fn score_dms_vep_v4_end_to_end_subs() {
         crate::CliDmsTrack::DmsSubs,
         f.ref_csv,
         f.assays_dir,
-        f.tmp.path().join("out_v4_3d_subs"),
+        f.tmp.path().join("out_v5_3d_subs"),
     );
-    v_3d.vault = Some(f.tmp.path().join("must_not_open_v4.pvault"));
+    v_3d.vault = Some(f.tmp.path().join("must_not_open_v5.pvault"));
     v_3d.p3d_override = Some(f.p3d_path);
-    v_3d.vep_model = Some(v4_path);
+    v_3d.vep_model = Some(v5_path);
     v_3d.struct_3d_only = true;
-    cmd_score_dms(&v_3d, None, None).expect("v4 vault --3d-only subs succeeds");
+    cmd_score_dms(&v_3d, None, None).expect("v5 vault --3d-only subs succeeds");
     let scores_3d = parse_two_col_scores_csv(&v_3d.out_dir.join("CLI_SUB.csv"));
     assert_eq!(scores_3d.len(), 3);
 
@@ -1658,15 +1696,22 @@ fn score_dms_vep_v4_end_to_end_subs() {
 }
 
 #[test]
-fn score_dms_vep_v4_end_to_end_indels() {
+fn score_dms_vep_v5_end_to_end_indels() {
     use super::score_dms::cmd_score_dms;
+    use pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
     let wt = "MKVLWALLVTFLAGACDEFGHIKL";
-    let v4_path = f.tmp.path().join("synthetic_v4_dual_indels.pvvep");
-    write_synthetic_v4_model(&v4_path, 1, 1, 0xC0DE_2027);
+    let v5_path = f.tmp.path().join("synthetic_v5_dual_indels.pvvep");
+    write_synthetic_v5_model(
+        &v5_path,
+        1,
+        1,
+        0xC0DE_2027,
+        Pvvep05DefaultIndelMode::HybridS2,
+    );
 
-    let indel_ref = f.tmp.path().join("v4_indel_ref.csv");
+    let indel_ref = f.tmp.path().join("v5_indel_ref.csv");
     std::fs::write(
         &indel_ref,
         format!(
@@ -1675,57 +1720,57 @@ fn score_dms_vep_v4_end_to_end_indels() {
             wt.len()
         ),
     )
-    .expect("write v4 indel ref");
+    .expect("write v5 indel ref");
     std::fs::write(
         f.assays_dir.join("CLI_IND.csv"),
         "mutated_sequence,label\nMKVLWALLVTLAGACDEFGHIKL,1\nMKVLWALLVTFLAGAAACDEFGHIKL,0\nAKVLWALLVTFLAGACDEFGHIKL,1\n",
     )
-    .expect("write v4 indel assay");
+    .expect("write v5 indel assay");
 
-    // Default (`vep_indel_mode = None`) on PVVEP04 selects S2 `PurePotts`.
+    // Default (`vep_indel_mode = None`) on PVVEP05 with HybridS2 header selects `Hybrid`.
     let mut ind_default = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::ClinicalIndels,
         indel_ref.clone(),
         f.assays_dir.clone(),
-        f.tmp.path().join("out_v4_ind_default"),
+        f.tmp.path().join("out_v5_ind_default"),
     );
     ind_default.vault = Some(f.vault_path.clone());
     ind_default.p3d_override = Some(f.p3d_path.clone());
-    ind_default.vep_model = Some(v4_path.clone());
-    cmd_score_dms(&ind_default, None, None).expect("v4 indels default S2 succeeds");
+    ind_default.vep_model = Some(v5_path.clone());
+    cmd_score_dms(&ind_default, None, None).expect("v5 indels default HybridS2 succeeds");
     let scores_ind_default = parse_two_col_scores_csv(&ind_default.out_dir.join("CLI_IND.csv"));
     assert_eq!(scores_ind_default.len(), 3);
-
-    let mut ind_pure = default_score_dms_args(
-        crate::CliDmsMode::Vault,
-        crate::CliDmsTrack::ClinicalIndels,
-        indel_ref.clone(),
-        f.assays_dir.clone(),
-        f.tmp.path().join("out_v4_ind_pure"),
-    );
-    ind_pure.vault = Some(f.vault_path.clone());
-    ind_pure.p3d_override = Some(f.p3d_path.clone());
-    ind_pure.vep_model = Some(v4_path.clone());
-    ind_pure.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    cmd_score_dms(&ind_pure, None, None).expect("v4 indels pure-potts succeeds");
-    let scores_ind_pure = parse_two_col_scores_csv(&ind_pure.out_dir.join("CLI_IND.csv"));
-    assert_eq!(scores_ind_default, scores_ind_pure);
 
     let mut ind_hyb = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::ClinicalIndels,
         indel_ref.clone(),
         f.assays_dir.clone(),
-        f.tmp.path().join("out_v4_ind_hyb"),
+        f.tmp.path().join("out_v5_ind_hyb"),
     );
-    ind_hyb.vault = Some(f.vault_path);
+    ind_hyb.vault = Some(f.vault_path.clone());
     ind_hyb.p3d_override = Some(f.p3d_path.clone());
-    ind_hyb.vep_model = Some(v4_path.clone());
+    ind_hyb.vep_model = Some(v5_path.clone());
     ind_hyb.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
-    cmd_score_dms(&ind_hyb, None, None).expect("v4 indels hybrid succeeds");
+    cmd_score_dms(&ind_hyb, None, None).expect("v5 indels explicit hybrid succeeds");
     let scores_ind_hyb = parse_two_col_scores_csv(&ind_hyb.out_dir.join("CLI_IND.csv"));
-    assert_eq!(scores_ind_hyb.len(), 3);
+    assert_eq!(scores_ind_default, scores_ind_hyb);
+
+    let mut ind_pure = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::ClinicalIndels,
+        indel_ref.clone(),
+        f.assays_dir.clone(),
+        f.tmp.path().join("out_v5_ind_pure"),
+    );
+    ind_pure.vault = Some(f.vault_path);
+    ind_pure.p3d_override = Some(f.p3d_path.clone());
+    ind_pure.vep_model = Some(v5_path.clone());
+    ind_pure.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
+    cmd_score_dms(&ind_pure, None, None).expect("v5 indels pure-potts succeeds");
+    let scores_ind_pure = parse_two_col_scores_csv(&ind_pure.out_dir.join("CLI_IND.csv"));
+    assert_eq!(scores_ind_pure.len(), 3);
 
     // Equal-length substitution (row 2) bypasses analytical penalty bit-identically;
     // true deletion (row 0) receives the Hybrid analytical adjustment.
@@ -1738,13 +1783,13 @@ fn score_dms_vep_v4_end_to_end_indels() {
         crate::CliDmsTrack::ClinicalIndels,
         indel_ref,
         f.assays_dir,
-        f.tmp.path().join("out_v4_ind_3d"),
+        f.tmp.path().join("out_v5_ind_3d"),
     );
     ind_3d.vault = Some(f.tmp.path().join("never_open_ind.pvault"));
     ind_3d.p3d_override = Some(f.p3d_path);
-    ind_3d.vep_model = Some(v4_path);
+    ind_3d.vep_model = Some(v5_path);
     ind_3d.struct_3d_only = true;
-    cmd_score_dms(&ind_3d, None, None).expect("v4 indels --3d-only succeeds");
+    cmd_score_dms(&ind_3d, None, None).expect("v5 indels --3d-only succeeds");
     assert_eq!(
         parse_two_col_scores_csv(&ind_3d.out_dir.join("CLI_IND.csv")).len(),
         3

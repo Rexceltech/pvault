@@ -151,17 +151,17 @@ impl VepIndelScoringMode {
         }
     }
 
-    /// Resolves an optional explicit `--vep-indel-mode` override against the wire format version:
-    /// - `Some(mode)` respects the explicit caller override on both `PVVEP01` and `PVVEP04`.
-    /// - `None` defaults to `Hybrid` on `PVVEP01` (`INV-VEP-INDEL-HYBRID-1`) and `PurePotts`
-    ///   (`S2` Thermodynamic Indels, `INV-V40-INDEL-S2-6`) on `PVVEP04`.
+    /// Resolves an optional explicit `--vep-indel-mode` override against the model's wire-configured
+    /// default (`MappedPvvepModel::default_indel_mode`):
+    /// - `Some(mode)` respects the explicit caller override on both `PVVEP01` and `PVVEP05`.
+    /// - `None` delegates to `model_default` (`Hybrid` on `PVVEP01`, or the `PVVEP05` header's
+    ///   `default_indel_mode`, which defaults to `Hybrid` / `HybridS2`).
     #[inline]
     #[must_use]
-    pub const fn resolve_for_model(explicit: Option<Self>, is_v4: bool) -> Self {
+    pub const fn resolve_for_model(explicit: Option<Self>, model_default: Self) -> Self {
         match explicit {
             Some(mode) => mode,
-            None if is_v4 => Self::PurePotts,
-            None => Self::Hybrid,
+            None => model_default,
         }
     }
 }
@@ -174,9 +174,9 @@ pub enum VepModalityPolicy {
     /// Automatic modality routing based on available 3D/MSA inputs and model towers.
     #[default]
     Auto = 1,
-    /// Force `MSA_ONLY` regime (`EvoTowerV4` only on `PVVEP04`); skips all 3D structure sources.
+    /// Force `MSA_ONLY` regime (`EvoTowerV4` only on `PVVEP05`); skips all 3D structure sources.
     ForceMsaOnly = 2,
-    /// Force `STRUCT_3D_ONLY` regime (`Struct3dTowerV2` only on `PVVEP04`); skips all MSA sources.
+    /// Force `STRUCT_3D_ONLY` regime (`Struct3dTowerV3` only on `PVVEP05`); skips all MSA sources.
     Force3dOnly = 3,
 }
 
@@ -205,12 +205,12 @@ pub enum DmsScoringBackend {
     /// Legacy GEMME + 4× `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` pipeline (default).
     #[default]
     LegacyGemmeMpnn,
-    /// Pure-Rust zero-copy `PVVEP01` / `PVVEP04` multimodal neural Potts + native indel engine.
+    /// Pure-Rust zero-copy `PVVEP01` / `PVVEP05` multimodal neural Potts + native indel engine.
     NeuralPvvep {
         model: Arc<MappedPvvepModel>,
         /// Modality policy (`Auto`, `ForceMsaOnly`, or `Force3dOnly`).
         modality: VepModalityPolicy,
-        /// Optional indel scoring mode override (`None` -> `Hybrid` on `PVVEP01`, `PurePotts` `S2` on `PVVEP04`).
+        /// Optional indel scoring mode override (`None` delegates to `model.default_indel_mode()`).
         indel_mode: Option<VepIndelScoringMode>,
     },
 }
@@ -1364,7 +1364,7 @@ fn dispatch_assay_scoring(
             };
             if cfg.track.is_indel() {
                 let resolved_indel_mode =
-                    VepIndelScoringMode::resolve_for_model(*indel_mode, model.is_v4());
+                    VepIndelScoringMode::resolve_for_model(*indel_mode, model.default_indel_mode());
                 vep::score_indel_assay_vep(dispatch, resolved_indel_mode)
             } else {
                 vep::score_substitution_assay_vep(dispatch)

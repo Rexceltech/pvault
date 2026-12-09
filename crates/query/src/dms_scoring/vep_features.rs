@@ -44,13 +44,14 @@ use pvault_codec::delta_codec::{
     drive_rans_delta_visitor,
 };
 use pvault_core::biophysics::pvvep::{
-    CofactorPocketBits, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS,
-    NUM_TIER_SCALAR_CHANNELS, PVVEP04_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
-    PVVEP04_MAX_PARTNER_RESIDUES, PVVEP04_NUM_CLOSURE_3D_CHANNELS,
-    PVVEP04_NUM_COFACTOR_GEOM_CHANNELS, Pvvep04EvoMsaInput, Pvvep04GaussDcaCsr,
-    Pvvep04PartnerInput, Pvvep04Struct3dExtra, PvvepApcMiCsr, PvvepPhyloMsaInput,
-    PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE, f16_bits_to_f32,
-    f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
+    CofactorPocketBits, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_GNM_DYNAMICS_CHANNELS,
+    NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, PVVEP05_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+    PVVEP05_MAX_PARTNER_RESIDUES, PVVEP05_NUM_CLOSURE_3D_CHANNELS,
+    PVVEP05_NUM_COFACTOR_GEOM_CHANNELS, Pvvep05EvoMsaInput, Pvvep05GaussDcaCsr,
+    Pvvep05PartnerInput, Pvvep05Struct3dExtra, PvvepApcMiCsr, PvvepPhyloMsaInput,
+    PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE,
+    compute_bounded_gnm_dynamics, compute_pure_physics_ddg_f16, f16_bits_to_f32, f32_to_f16_bits,
+    pack_dssp_3di_u8, quantize_simplex_20_u8,
 };
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::epistasis::{
@@ -80,7 +81,7 @@ use std::path::Path;
 /// (Row 0 = anchor + up to 511 homologs; matches `PVVSHD01` `MAX_POOL_ROWS`).
 pub const MAX_VEP_POOL_ROWS: usize = 512;
 
-/// Maximum raw aligned rows materialized for `PVVEP04` / `PVVSHD04` `EvoTowerV4` pooling
+/// Maximum raw aligned rows materialized for `PVVEP05` / `PVVSHD04` `EvoTowerV4` pooling
 /// before `HHfilter -diff` compression down to `512` (`INV-V40-POOLING-ORDER-3`).
 pub const MAX_VEP_V4_POOL_ROWS: usize = 2_048;
 
@@ -144,9 +145,9 @@ impl PartnerBackboneCrop {
             return Self::default();
         }
         let mut entries: Vec<(u16, u16, usize)> =
-            Vec::with_capacity(n.min(PVVEP04_MAX_PARTNER_RESIDUES));
+            Vec::with_capacity(n.min(PVVEP05_MAX_PARTNER_RESIDUES));
         for idx in 0..n {
-            if entries.len() >= PVVEP04_MAX_PARTNER_RESIDUES {
+            if entries.len() >= PVVEP05_MAX_PARTNER_RESIDUES {
                 break;
             }
             let chain_id = partner.chain_ids[idx];
@@ -289,7 +290,7 @@ impl CofactorPocketTrack {
     pub fn zeros(l: usize) -> Self {
         Self {
             class_mask_u16: vec![0u16; l],
-            geom_f16: vec![0u16; l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS],
+            geom_f16: vec![0u16; l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS],
             has_any_cofactor: false,
         }
     }
@@ -409,8 +410,9 @@ impl OwnedPvvepPhyloMsa {
     }
 }
 
-/// Owned 3D backbone + canonical `DSSP`/`State3Di-v2`/`HSE_up,down` + `PVVEP04` closure/cofactor/
-/// partner feature payload ready to borrow into [`PvvepStruct3dInput`] and [`Pvvep04Struct3dExtra`].
+/// Owned 3D backbone + canonical `DSSP`/`State3Di-v2`/`HSE_up,down` + `PVVEP05` closure/cofactor/
+/// partner/GNM/Phys-ΔΔG feature payload ready to borrow into [`PvvepStruct3dInput`] and
+/// [`Pvvep05Struct3dExtra`].
 #[derive(Clone, Debug)]
 pub struct OwnedPvvepStruct3d {
     pub modality: PvvepStructureModality,
@@ -420,20 +422,25 @@ pub struct OwnedPvvepStruct3d {
     pub dssp_3di_u8: Vec<u8>,
     pub hse_up_down: Vec<f32>,
     pub plddt: Option<Vec<f32>>,
-    /// Sequence-free `[L * 5]` `f16` 3D closure & H-bond tracks (`PVVEP04`).
+    /// Sequence-free `[L * 5]` `f16` 3D closure & H-bond tracks (`PVVEP05`).
     pub closure_3d_f16: Vec<u16>,
-    /// Sequence-free `[L]` `u8` break-aware `IndelSsClass` | `ca_bridge_valid` (`PVVEP04`).
+    /// Sequence-free `[L]` `u8` break-aware `IndelSsClass` | `ca_bridge_valid` (`PVVEP05`).
     pub indel_ss_class_u8: Vec<u8>,
-    /// Optional AA-agnostic `[L]` `u16` `PV3DCOF2` pocket bitmask (`PVVEP04`).
+    /// Optional AA-agnostic `[L]` `u16` `PV3DCOF2` pocket bitmask (`PVVEP05`).
     pub cofactor_class_mask_u16: Option<Vec<u16>>,
-    /// Optional AA-agnostic `[L * 2]` `f16` `PV3DCOF2` pocket geometry (`PVVEP04`).
+    /// Optional AA-agnostic `[L * 2]` `f16` `PV3DCOF2` pocket geometry (`PVVEP05`).
     pub cofactor_geom_f16: Option<Vec<u16>>,
-    /// Optional `[P * 12]` `f32` `BioAssembly` 1 partner backbone coordinates (`PVVEP04`).
+    /// Optional `[P * 12]` `f32` `BioAssembly` 1 partner backbone coordinates (`PVVEP05`).
     pub partner_coords_n_ca_c_o_f32: Vec<f32>,
     /// Per-partner-residue validity mask `[P]` (`1u8` for finite partner backbones).
     pub partner_coord_mask_u8: Vec<u8>,
     /// Packed `[P]` partner chain/residue metadata `(chain_id | (orig_res_idx << 16))`.
     pub partner_meta_u32: Vec<u32>,
+    /// Optional bounded pure-Rust GNM spectral dynamics `[L * 3]` `f16` bits (`PVVEP05`).
+    pub gnm_dynamics_f16: Option<Vec<u16>>,
+    /// Optional pure-physics side-chain `ΔΔG` `[L * 20]` `f16` bits (post-neural 3D pillar fusion only;
+    /// NEVER fed to neural `Struct3dTowerV3`, `INV-V50-WTFREE-2`).
+    pub phys_ddg_f16: Option<Vec<u16>>,
 }
 
 impl OwnedPvvepStruct3d {
@@ -451,22 +458,22 @@ impl OwnedPvvepStruct3d {
         }
     }
 
-    /// Borrows the `PVVEP04` frozen `Struct3dTowerV2` auxiliary 3D geometric tracks (cofactor
-    /// pocket, sequence-free 3D closure/H-bonds, break-aware `IndelSsClass`, and `BioAssembly` 1
-    /// partner backbones) as [`Pvvep04Struct3dExtra`].
+    /// Borrows the `PVVEP05` `Struct3dTowerV3` auxiliary 3D geometric tracks (cofactor pocket,
+    /// sequence-free 3D closure/H-bonds, break-aware `IndelSsClass`, `BioAssembly` 1 partner
+    /// backbones, bounded GNM dynamics, and post-neural `Phys-ΔΔG`) as [`Pvvep05Struct3dExtra`].
     #[must_use]
-    pub fn as_v4_extra(&self) -> Pvvep04Struct3dExtra<'_> {
+    pub fn as_v5_extra(&self) -> Pvvep05Struct3dExtra<'_> {
         let l = self.coord_mask.len();
         let partners = (!self.partner_meta_u32.is_empty()
             && self.partner_coord_mask_u8.len() == self.partner_meta_u32.len()
             && self.partner_coords_n_ca_c_o_f32.len()
                 == self.partner_meta_u32.len() * BACKBONE_COORD_FLOATS)
-            .then_some(Pvvep04PartnerInput {
+            .then_some(Pvvep05PartnerInput {
                 coords_n_ca_c_o_f32: &self.partner_coords_n_ca_c_o_f32,
                 coord_mask_u8: &self.partner_coord_mask_u8,
                 partner_meta_u32: &self.partner_meta_u32,
             });
-        Pvvep04Struct3dExtra {
+        Pvvep05Struct3dExtra {
             cofactor_class_mask_u16: self
                 .cofactor_class_mask_u16
                 .as_deref()
@@ -474,12 +481,20 @@ impl OwnedPvvepStruct3d {
             cofactor_geom_f16: self
                 .cofactor_geom_f16
                 .as_deref()
-                .filter(|s| s.len() == l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS),
-            closure_3d_f16: (self.closure_3d_f16.len() == l * PVVEP04_NUM_CLOSURE_3D_CHANNELS)
+                .filter(|s| s.len() == l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS),
+            closure_3d_f16: (self.closure_3d_f16.len() == l * PVVEP05_NUM_CLOSURE_3D_CHANNELS)
                 .then_some(self.closure_3d_f16.as_slice()),
             indel_ss_class_u8: (self.indel_ss_class_u8.len() == l)
                 .then_some(self.indel_ss_class_u8.as_slice()),
             partners,
+            gnm_dynamics_f16: self
+                .gnm_dynamics_f16
+                .as_deref()
+                .filter(|s| s.len() == l * NUM_GNM_DYNAMICS_CHANNELS),
+            phys_ddg_f16: self
+                .phys_ddg_f16
+                .as_deref()
+                .filter(|s| s.len() == l * NUM_AA_CHANNELS),
         }
     }
 }
@@ -1089,7 +1104,7 @@ pub fn compute_sequence_free_closure_and_indel_geom(
     map: &[Option<usize>],
     coord_mask_u8: &[u8],
 ) -> ClosureAndIndelGeomTrack {
-    let mut closure_3d_f16 = vec![0u16; l * PVVEP04_NUM_CLOSURE_3D_CHANNELS];
+    let mut closure_3d_f16 = vec![0u16; l * PVVEP05_NUM_CLOSURE_3D_CHANNELS];
     let mut indel_ss_class_u8 = vec![0u8; l];
     if l == 0 || atoms.is_empty() {
         return ClosureAndIndelGeomTrack {
@@ -1147,7 +1162,7 @@ pub fn compute_sequence_free_closure_and_indel_geom(
         let hb_don = (f32::from(hb.donor) / 2.0).clamp(0.0, 1.0);
         let hb_acc = (f32::from(hb.acceptor) / 2.0).clamp(0.0, 1.0);
 
-        let base = q_idx * PVVEP04_NUM_CLOSURE_3D_CHANNELS;
+        let base = q_idx * PVVEP05_NUM_CLOSURE_3D_CHANNELS;
         closure_3d_f16[base] = f32_to_f16_bits(dist_norm);
         closure_3d_f16[base + 1] = f32_to_f16_bits(excess_norm);
         closure_3d_f16[base + 2] = f32_to_f16_bits(cv_i);
@@ -1209,14 +1224,14 @@ where
         }
     }
 
-    let mut geom_f16 = vec![0u16; l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut geom_f16 = vec![0u16; l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS];
     let mut has_any_cofactor = false;
     for i in 0..l {
         if class_mask_u16[i] != 0 {
             has_any_cofactor = true;
             let min_dist_norm = best_min_dist[i].unwrap_or(COFACTOR_UNKNOWN_DIST_FALLBACK_NORM);
-            geom_f16[i * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS] = f32_to_f16_bits(min_dist_norm);
-            geom_f16[i * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS + 1] =
+            geom_f16[i * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS] = f32_to_f16_bits(min_dist_norm);
+            geom_f16[i * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS + 1] =
                 f32_to_f16_bits(best_donor_density[i]);
         }
     }
@@ -1238,12 +1253,12 @@ fn project_cofactor_pocket_onto_anchor(
     };
     if !src.has_any_cofactor
         || src.class_mask_u16.len() < map.len()
-        || src.geom_f16.len() < map.len() * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS
+        || src.geom_f16.len() < map.len() * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS
     {
         return (None, None);
     }
     let mut class_mask = vec![0u16; l];
-    let mut geom_f16 = vec![0u16; l * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut geom_f16 = vec![0u16; l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS];
     let mut any = false;
     for (c_idx, &q_opt) in map.iter().enumerate() {
         let Some(q_idx) = q_opt else {
@@ -1256,8 +1271,8 @@ fn project_cofactor_pocket_onto_anchor(
         if bits == 0 {
             continue;
         }
-        let src_g = c_idx * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
-        let dst_g = q_idx * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
+        let src_g = c_idx * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
+        let dst_g = q_idx * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
         if class_mask[q_idx] == 0 {
             class_mask[q_idx] = bits;
             geom_f16[dst_g] = src.geom_f16[src_g];
@@ -1329,28 +1344,42 @@ fn build_indel_3d_sites_for_backbone(
     })
 }
 
-fn build_vep_struct_3d_inner(
+fn compute_v5_gnm_and_phys_ddg_f16(
     anchor: &[Residue],
-    resolved: &ResolvedVepBackbone,
-    build_indel_3d: bool,
-) -> Option<(OwnedPvvepStruct3d, Option<OwnedAnalyticalIndel3d>)> {
-    let bb = &resolved.backbone;
-    let l = anchor.len();
-    if l == 0 || bb.atoms0.is_empty() || bb.atoms0.len() != bb.residues.len() {
-        return None;
-    }
+    coord_n_ca_c_o: &[f32],
+    coord_mask_u8: &[u8],
+    hse_f16: &[u16],
+    dssp_3di_u8: &[u8],
+) -> (Option<Vec<u16>>, Option<Vec<u16>>) {
+    let gnm_summary = compute_bounded_gnm_dynamics(coord_n_ca_c_o, coord_mask_u8);
+    let gnm_dynamics_f16 = gnm_summary
+        .has_gnm_dynamics
+        .then_some(gnm_summary.gnm_dynamics_f16);
+    let (phys_f16, has_phys) =
+        compute_pure_physics_ddg_f16(anchor, coord_n_ca_c_o, coord_mask_u8, hse_f16, dssp_3di_u8);
+    let phys_ddg_f16 = has_phys.then_some(phys_f16);
+    (gnm_dynamics_f16, phys_ddg_f16)
+}
 
-    let map = project_chain_to_anchor(anchor, &bb.residues);
+struct ProjectedBackboneCoords {
+    coord_n_ca_c_o: Vec<f32>,
+    coord_mask: Vec<bool>,
+    coord_mask_u8: Vec<u8>,
+    plddt: Option<Vec<f32>>,
+    wt_to_atom: Option<Vec<Option<usize>>>,
+}
+
+fn project_backbone_coords_onto_anchor(
+    l: usize,
+    bb: &ResolvedBackbone,
+    map: &[Option<usize>],
+    modality: PvvepStructureModality,
+    build_indel_3d: bool,
+) -> Option<ProjectedBackboneCoords> {
     let mut coord_n_ca_c_o = vec![0.0_f32; l * 12];
     let mut coord_mask = vec![false; l];
     let mut coord_mask_u8 = vec![0u8; l];
     let mut wt_to_atom = build_indel_3d.then(|| vec![None; l]);
-
-    let modality = if bb.is_experimental {
-        PvvepStructureModality::Experimental
-    } else {
-        PvvepStructureModality::AlphaFold
-    };
     let quality = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
     let mut plddt = (modality == PvvepStructureModality::AlphaFold).then(|| vec![0.0_f32; l]);
 
@@ -1372,18 +1401,45 @@ fn build_vep_struct_3d_inner(
         {
             w2a[q_idx] = Some(c_idx);
         }
-
         if let (Some(p_vec), PerResidue3dQuality::PredictedPlddt(qs)) = (plddt.as_mut(), quality)
             && let Some(&q_byte) = qs.get(c_idx)
         {
-            // Round-trip through f16 bits to match PVVSHD01 storage bit-for-bit.
             p_vec[q_idx] = f16_bits_to_f32(f32_to_f16_bits(f32::from(q_byte)));
         }
     }
+    (modeled_cnt > 0).then_some(ProjectedBackboneCoords {
+        coord_n_ca_c_o,
+        coord_mask,
+        coord_mask_u8,
+        plddt,
+        wt_to_atom,
+    })
+}
 
-    if modeled_cnt == 0 {
+fn build_vep_struct_3d_inner(
+    anchor: &[Residue],
+    resolved: &ResolvedVepBackbone,
+    build_indel_3d: bool,
+) -> Option<(OwnedPvvepStruct3d, Option<OwnedAnalyticalIndel3d>)> {
+    let bb = &resolved.backbone;
+    let l = anchor.len();
+    if l == 0 || bb.atoms0.is_empty() || bb.atoms0.len() != bb.residues.len() {
         return None;
     }
+
+    let map = project_chain_to_anchor(anchor, &bb.residues);
+    let modality = if bb.is_experimental {
+        PvvepStructureModality::Experimental
+    } else {
+        PvvepStructureModality::AlphaFold
+    };
+    let ProjectedBackboneCoords {
+        coord_n_ca_c_o,
+        coord_mask,
+        coord_mask_u8,
+        plddt,
+        wt_to_atom,
+    } = project_backbone_coords_onto_anchor(l, bb, &map, modality, build_indel_3d)?;
 
     let (dssp_3di_u8, hse_f16) = compute_canonical_dssp_3di_hse_f16(
         l,
@@ -1393,6 +1449,13 @@ fn build_vep_struct_3d_inner(
         resolved.states_3di.as_deref(),
         &map,
         &coord_mask_u8,
+    );
+    let (gnm_dynamics_f16, phys_ddg_f16) = compute_v5_gnm_and_phys_ddg_f16(
+        anchor,
+        &coord_n_ca_c_o,
+        &coord_mask_u8,
+        &hse_f16,
+        &dssp_3di_u8,
     );
     let hse_up_down: Vec<f32> = hse_f16.into_iter().map(f16_bits_to_f32).collect();
     let closure_geom = compute_sequence_free_closure_and_indel_geom(
@@ -1435,6 +1498,8 @@ fn build_vep_struct_3d_inner(
             partner_coords_n_ca_c_o_f32: partner_crop.coord_n_ca_c_o_f32,
             partner_coord_mask_u8,
             partner_meta_u32: partner_crop.meta_u32,
+            gnm_dynamics_f16,
+            phys_ddg_f16,
         },
         analytical_3d,
     ))
@@ -1484,7 +1549,7 @@ fn resolved_vep_backbone_from_p3d_chain(
     let is_experimental = chain.source.is_experimental();
 
     let (oligomer_interface_mask, oligomer_partner_context, cofactor_pocket) = if is_experimental {
-        let max_total_residues = n_res.saturating_add(PVVEP04_MAX_PARTNER_RESIDUES);
+        let max_total_residues = n_res.saturating_add(PVVEP05_MAX_PARTNER_RESIDUES);
         let (iface, partner) =
             match resolve_pv3dasm2_oligomer_context(p3d, cid, &atoms0, max_total_residues) {
                 Some(ctx) => (ctx.interface_mask, ctx.partner_context),
@@ -2072,7 +2137,7 @@ pub fn build_resolved_vep_fragment_with_indel_3d(
         .filter(|p| {
             p.has_any_cofactor
                 && p.class_mask_u16.len() == n_frag
-                && p.geom_f16.len() == n_frag * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS
+                && p.geom_f16.len() == n_frag * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS
         })
         .cloned();
     let partner_crop = bb
@@ -2135,7 +2200,7 @@ fn project_fragment_cofactor_window(
     }
     let win_len = win_map.len();
     let mut dst_mask = vec![0u16; win_len];
-    let mut dst_geom = vec![0u16; win_len * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut dst_geom = vec![0u16; win_len * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS];
     let mut any = false;
     for (local_i, &mapped_opt) in win_map.iter().enumerate() {
         let Some(frag_idx_u32) = mapped_opt else {
@@ -2148,8 +2213,8 @@ fn project_fragment_cofactor_window(
         let bits = src.class_mask_u16.get(frag_idx).copied().unwrap_or(0);
         if bits != 0 {
             dst_mask[local_i] = bits;
-            let sg = frag_idx * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
-            let dg = local_i * PVVEP04_NUM_COFACTOR_GEOM_CHANNELS;
+            let sg = frag_idx * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
+            let dg = local_i * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
             dst_geom[dg] = src.geom_f16[sg];
             dst_geom[dg + 1] = src.geom_f16[sg + 1];
             any = true;
@@ -2198,9 +2263,10 @@ impl ResolvedGiantVep3d {
         &self,
         ws: usize,
         we: usize,
+        win_wt: &[Residue],
     ) -> Option<ProjectedGiantWindow3d<'_>> {
         let win_len = we.checked_sub(ws)?;
-        if win_len == 0 || win_len > MAX_VEP_SEQ_LEN {
+        if win_len == 0 || win_len > MAX_VEP_SEQ_LEN || win_wt.len() != win_len {
             return None;
         }
         let (best_idx, _) = self.select_best_fragment_index(ws, we)?;
@@ -2212,7 +2278,7 @@ impl ResolvedGiantVep3d {
         let mut hse_up_down = vec![0.0_f32; win_len * 2];
         let mut plddt =
             (frag.modality == PvvepStructureModality::AlphaFold).then(|| vec![0.0_f32; win_len]);
-        let mut closure_3d_f16 = vec![0u16; win_len * PVVEP04_NUM_CLOSURE_3D_CHANNELS];
+        let mut closure_3d_f16 = vec![0u16; win_len * PVVEP05_NUM_CLOSURE_3D_CHANNELS];
         let mut indel_ss_class_u8 = vec![0u8; win_len];
         let mut win_wt_to_atom = frag.indel_3d_sites.is_some().then(|| vec![None; win_len]);
 
@@ -2235,11 +2301,11 @@ impl ResolvedGiantVep3d {
             if let (Some(dst_p), Some(src_p)) = (plddt.as_mut(), frag.plddt.as_deref()) {
                 dst_p[local_i] = src_p[frag_idx];
             }
-            let src_cl = frag_idx * PVVEP04_NUM_CLOSURE_3D_CHANNELS;
-            let dst_cl = local_i * PVVEP04_NUM_CLOSURE_3D_CHANNELS;
-            if src_cl + PVVEP04_NUM_CLOSURE_3D_CHANNELS <= frag.closure_3d_f16.len() {
-                closure_3d_f16[dst_cl..dst_cl + PVVEP04_NUM_CLOSURE_3D_CHANNELS].copy_from_slice(
-                    &frag.closure_3d_f16[src_cl..src_cl + PVVEP04_NUM_CLOSURE_3D_CHANNELS],
+            let src_cl = frag_idx * PVVEP05_NUM_CLOSURE_3D_CHANNELS;
+            let dst_cl = local_i * PVVEP05_NUM_CLOSURE_3D_CHANNELS;
+            if src_cl + PVVEP05_NUM_CLOSURE_3D_CHANNELS <= frag.closure_3d_f16.len() {
+                closure_3d_f16[dst_cl..dst_cl + PVVEP05_NUM_CLOSURE_3D_CHANNELS].copy_from_slice(
+                    &frag.closure_3d_f16[src_cl..src_cl + PVVEP05_NUM_CLOSURE_3D_CHANNELS],
                 );
             }
             if let Some(&ss) = frag.indel_ss_class_u8.get(frag_idx) {
@@ -2261,10 +2327,19 @@ impl ResolvedGiantVep3d {
             frag.partner_crop.filter_within_ca_cutoff(
                 &coord_n_ca_c_o,
                 &coord_mask,
-                PVVEP04_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+                PVVEP05_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
             )
         };
         let partner_coord_mask_u8 = vec![1u8; win_partners.len()];
+        let coord_mask_u8: Vec<u8> = coord_mask.iter().map(|&v| u8::from(v)).collect();
+        let hse_f16: Vec<u16> = hse_up_down.iter().map(|&v| f32_to_f16_bits(v)).collect();
+        let (gnm_dynamics_f16, phys_ddg_f16) = compute_v5_gnm_and_phys_ddg_f16(
+            win_wt,
+            &coord_n_ca_c_o,
+            &coord_mask_u8,
+            &hse_f16,
+            &dssp_3di_u8,
+        );
 
         let indel_3d = frag.indel_3d_sites.as_deref().zip(win_wt_to_atom);
 
@@ -2284,6 +2359,8 @@ impl ResolvedGiantVep3d {
                 partner_coords_n_ca_c_o_f32: win_partners.coord_n_ca_c_o_f32,
                 partner_coord_mask_u8,
                 partner_meta_u32: win_partners.meta_u32,
+                gnm_dynamics_f16,
+                phys_ddg_f16,
             },
             p3d_chain_id: frag.p3d_chain_id,
             indel_3d,
@@ -2299,8 +2376,9 @@ impl ResolvedGiantVep3d {
         &self,
         ws: usize,
         we: usize,
+        win_wt: &[Residue],
     ) -> Option<(OwnedPvvepStruct3d, Option<P3dChainId>)> {
-        let proj = self.project_window_struct_3d_and_indel(ws, we)?;
+        let proj = self.project_window_struct_3d_and_indel(ws, we, win_wt)?;
         Some((proj.struct_3d, proj.p3d_chain_id))
     }
 }
@@ -3650,7 +3728,7 @@ pub fn extract_vault_phylo_msa_for_vep(
 }
 
 // ---------------------------------------------------------------------------
-// PVVEP04 / PVVSHD04 Shared Canonical EvoV4 Feature Extraction (`INV-V40-POOLING-ORDER-3`,
+// PVVEP05 / PVVSHD04 Shared Canonical EvoV4 Feature Extraction (`INV-V40-POOLING-ORDER-3`,
 // `INV-V40-LIVE-TRAIN-PARITY-9`) — Strictly Partitioned From Untouched PVVEP01!
 // ---------------------------------------------------------------------------
 
@@ -3716,7 +3794,7 @@ impl EvoV4TrackPresence {
 
 /// Canonical single-tier `EvoTowerV4` feature summary produced by
 /// [`summarize_evo_v4_tier_from_raw_pool`] and reused verbatim by `PVVSHD04` extraction and live
-/// [`EvoV4FeatureBundle`] inference.
+/// [`EvoV5FeatureBundle`] inference.
 #[derive(Clone, Debug)]
 pub struct EvoV4TierSummary {
     pub seq_len: usize,
@@ -3763,10 +3841,11 @@ pub struct EvoV4TierSummary {
     pub presence: EvoV4TrackPresence,
 }
 
-/// Owned Full-tier `PVVEP04` `EvoTowerV4` feature bundle for live standalone and vault inference
-/// (`INV-V40-LIVE-TRAIN-PARITY-9`, strictly separate from untouched `PVVEP01` [`OwnedPvvepPhyloMsa`]).
+/// Owned Full-tier `PVVEP05` `EvoTowerV4` feature bundle for live standalone and vault inference
+/// (`INV-V40-LIVE-TRAIN-PARITY-9`, `INV-V50-FUSION-3`, strictly separate from untouched `PVVEP01`
+/// [`OwnedPvvepPhyloMsa`]).
 #[derive(Clone, Debug)]
-pub struct EvoV4FeatureBundle {
+pub struct EvoV5FeatureBundle {
     pub seq_len: usize,
     pub n_eff_full: f32,
     pub msa_depth_raw: u32,
@@ -3791,13 +3870,17 @@ pub struct EvoV4FeatureBundle {
     pub gauss_dca_edge_frob_f16: Vec<u16>,
     pub gauss_dca_j_pairs: Vec<GaussDcaPairRecord>,
     pub has_gauss_dca: bool,
+    /// Optional production GEMME combined `ΔE` (`[L][20]`, higher = fitter, WT = 0.0) hoisted
+    /// in the same single pass over the fetched `<= 2,048`-row pool for post-neural MSA pillar
+    /// fusion (`INV-V50-FUSION-3`). NEVER fed to neural `EvoTowerV4`.
+    pub prod_gemme_delta_e: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
 }
 
-impl EvoV4FeatureBundle {
-    /// Borrows this owned `EvoTowerV4` feature bundle as a zero-copy [`Pvvep04EvoMsaInput`]
-    /// (`INV-V40-LIVE-TRAIN-PARITY-9`).
+impl EvoV5FeatureBundle {
+    /// Borrows this owned `EvoTowerV4` feature bundle as a zero-copy [`Pvvep05EvoMsaInput`]
+    /// (`INV-V40-LIVE-TRAIN-PARITY-9`, `INV-V50-FUSION-3`).
     #[must_use]
-    pub fn as_v4_input(&self) -> Pvvep04EvoMsaInput<'_> {
+    pub fn as_v5_input(&self) -> Pvvep05EvoMsaInput<'_> {
         let expected_aa = self.seq_len * NUM_AA_CHANNELS;
         let apc_mi = (self.apc_row_offsets.len() == self.seq_len + 1
             && self.apc_edge_dst.len() == self.apc_edge_val.len()
@@ -3813,7 +3896,7 @@ impl EvoV4FeatureBundle {
             && self.gauss_dca_row_offsets.len() == self.seq_len + 1
             && self.gauss_dca_edge_dst.len() == self.gauss_dca_edge_frob_f16.len()
             && !self.gauss_dca_edge_dst.is_empty())
-        .then_some(Pvvep04GaussDcaCsr {
+        .then_some(Pvvep05GaussDcaCsr {
             row_offsets: &self.gauss_dca_row_offsets,
             base_offset: 0,
             edge_dst: &self.gauss_dca_edge_dst,
@@ -3822,7 +3905,7 @@ impl EvoV4FeatureBundle {
         });
         let gauss_dca_j_pairs = (self.has_gauss_dca && !self.gauss_dca_j_pairs.is_empty())
             .then_some(self.gauss_dca_j_pairs.as_slice());
-        Pvvep04EvoMsaInput {
+        Pvvep05EvoMsaInput {
             shell_profiles_u8: [
                 self.shell_profiles_u8[0].as_deref(),
                 self.shell_profiles_u8[1].as_deref(),
@@ -3854,11 +3937,15 @@ impl EvoV4FeatureBundle {
             gauss_dca,
             gauss_dca_j_pairs,
             has_gauss_dca: self.has_gauss_dca,
+            prod_gemme_delta_e: self
+                .prod_gemme_delta_e
+                .as_deref()
+                .filter(|s| s.len() == self.seq_len),
         }
     }
 }
 
-impl From<EvoV4TierSummary> for EvoV4FeatureBundle {
+impl From<EvoV4TierSummary> for EvoV5FeatureBundle {
     fn from(s: EvoV4TierSummary) -> Self {
         let mut shell_log1p_neff = [0.0f32; NUM_PHYLO_SHELLS_V4];
         for (dst, &bits) in shell_log1p_neff
@@ -3902,6 +3989,7 @@ impl From<EvoV4TierSummary> for EvoV4FeatureBundle {
             gauss_dca_edge_frob_f16: s.gauss_dca_edge_frob_f16,
             gauss_dca_j_pairs: s.gauss_dca_j_pairs,
             has_gauss_dca: s.presence.has_gauss_dca(),
+            prod_gemme_delta_e: None,
         }
     }
 }
@@ -4437,7 +4525,7 @@ fn compute_v4_boltz_apc_and_gauss_dca(
 
 /// Canonical single-tier `EvoTowerV4` feature summarizer implementing `INV-V40-POOLING-ORDER-3`
 /// and `INV-V40-SHARD-V4-2`, called identically by `PVVSHD04` training extraction (`phylo_msa.rs`)
-/// and live `PVVEP04` inference (`vep_features.rs`).
+/// and live `PVVEP05` inference (`vep_features.rs`).
 #[must_use]
 pub fn summarize_evo_v4_tier_from_raw_pool(
     input: &EvoV4RawPoolInput<'_>,
@@ -4556,16 +4644,22 @@ pub fn summarize_evo_v4_tier_from_raw_pool(
 }
 
 /// Summarizes a raw aligned homolog pool (`n_rows × anchor.len()`, Row 0 = anchor) directly into
-/// a Full-tier [`EvoV4FeatureBundle`] (`INV-V40-POOLING-ORDER-3`, `INV-V40-LIVE-TRAIN-PARITY-9`).
+/// a Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`] Durbin
+/// indel profiles (`INV-V40-POOLING-ORDER-3`, `INV-V40-LIVE-TRAIN-PARITY-9`, `INV-V50-FUSION-3`).
+///
+/// Computes production GEMME combined `ΔE` (`prod_gemme_delta_e`) in the same pass over the
+/// fetched `<= 2,048`-row pool (strictly live-inference only; `pvault-vep-train` calls
+/// [`summarize_evo_v4_tier_from_raw_pool`] directly and never runs `prod_gemme`).
 #[must_use]
-pub fn summarize_evo_v4_from_raw_pool(
+pub fn summarize_evo_v5_from_raw_pool(
     anchor: &[Residue],
     raw_msa: &[u8],
     raw_ins: &[u8],
     n_raw_rows: usize,
     boltz_wt_gamma0: f32,
+    analytical_ins: Option<FlatMsaInsertionInput<'_>>,
     mi_scratch: &mut BitmaskMiScratch,
-) -> Option<EvoV4FeatureBundle> {
+) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
     let l_cols = anchor.len();
     let take_rows = n_raw_rows.min(MAX_VEP_V4_POOL_ROWS);
     if l_cols == 0
@@ -4575,16 +4669,17 @@ pub fn summarize_evo_v4_from_raw_pool(
     {
         return None;
     }
+    let msa_slice = &raw_msa[..take_rows * l_cols];
     let mut raw_identities = Vec::with_capacity(take_rows);
     raw_identities.push(1.0f32);
     for r in 1..take_rows {
-        let row = &raw_msa[r * l_cols..(r + 1) * l_cols];
-        raw_identities.push(compute_row_identity_to_anchor(&raw_msa[..l_cols], row));
+        let row = &msa_slice[r * l_cols..(r + 1) * l_cols];
+        raw_identities.push(compute_row_identity_to_anchor(&msa_slice[..l_cols], row));
     }
     let summary = summarize_evo_v4_tier_from_raw_pool(
         &EvoV4RawPoolInput {
             anchor,
-            raw_msa: &raw_msa[..take_rows * l_cols],
+            raw_msa: msa_slice,
             raw_ins: &raw_ins[..take_rows * l_cols],
             raw_identities: &raw_identities,
             n_raw_rows: take_rows,
@@ -4593,7 +4688,48 @@ pub fn summarize_evo_v4_from_raw_pool(
         },
         mi_scratch,
     )?;
-    Some(EvoV4FeatureBundle::from(summary))
+    let pool_neff = summary.n_eff;
+    let prod_gemme_delta_e = if take_rows >= MIN_GEMME_SAMPLED_ROWS {
+        compute_gemme_epistasis_from_flat_msa(anchor, msa_slice, take_rows, pool_neff).and_then(
+            |mut g| {
+                if g.dms_delta_e_combined.len() != l_cols {
+                    return None;
+                }
+                let mut any_nz = false;
+                for row in &mut g.dms_delta_e_combined {
+                    for v in row.iter_mut() {
+                        if v.is_finite() {
+                            if *v != 0.0_f32 {
+                                any_nz = true;
+                            }
+                        } else {
+                            *v = 0.0_f32;
+                        }
+                    }
+                }
+                any_nz.then_some(g.dms_delta_e_combined)
+            },
+        )
+    } else {
+        None
+    };
+
+    let analytical = analytical_ins.map(|ins_input| {
+        let profiles = hoist_column_indel_profiles_from_flat_msa(
+            anchor, msa_slice, take_rows, ins_input, pool_neff,
+        );
+        let r_msa = f64::from(MsaFusionContext::new_sanitized(pool_neff, 1.0).reliability());
+        OwnedVepAnalyticalMsa {
+            profiles,
+            cov_start: 0,
+            cov_end: l_cols,
+            r_msa,
+        }
+    });
+
+    let mut bundle = EvoV5FeatureBundle::from(summary);
+    bundle.prod_gemme_delta_e = prod_gemme_delta_e;
+    Some((bundle, analytical))
 }
 
 fn rebase_csr_for_partial_span<T: Copy>(
@@ -4631,11 +4767,32 @@ fn rebase_csr_for_partial_span<T: Copy>(
     (out_rows, out_dst, out_val)
 }
 
-fn embed_partial_span_evo_v4_bundle(
-    sub: EvoV4FeatureBundle,
+fn rebase_gauss_dca_j_pairs(
+    pairs: Vec<GaussDcaPairRecord>,
     span_start: usize,
     full_len: usize,
-) -> EvoV4FeatureBundle {
+) -> Vec<GaussDcaPairRecord> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for mut rec in pairs {
+        let s = usize::from(rec.src) + span_start;
+        let d = usize::from(rec.dst) + span_start;
+        if let (Ok(su), Ok(du)) = (u16::try_from(s), u16::try_from(d))
+            && s < full_len
+            && d < full_len
+        {
+            rec.src = su;
+            rec.dst = du;
+            out.push(rec);
+        }
+    }
+    out
+}
+
+fn embed_partial_span_evo_v5_bundle(
+    sub: EvoV5FeatureBundle,
+    span_start: usize,
+    full_len: usize,
+) -> EvoV5FeatureBundle {
     let sub_len = sub.seq_len;
     if span_start == 0 && sub_len == full_len {
         return sub;
@@ -4675,6 +4832,14 @@ fn embed_partial_span_evo_v4_bundle(
     let mut has_msa_col = vec![false; full_len];
     has_msa_col[span_start..span_end].copy_from_slice(&sub.has_msa_col[..copy_len]);
 
+    let prod_gemme_delta_e = sub.prod_gemme_delta_e.and_then(|src| {
+        (src.len() >= copy_len).then(|| {
+            let mut dst = vec![[0.0_f32; NUM_AA_CHANNELS]; full_len];
+            dst[span_start..span_end].copy_from_slice(&src[..copy_len]);
+            dst
+        })
+    });
+
     let (apc_row_offsets, apc_edge_dst, apc_edge_val) = rebase_csr_for_partial_span(
         &sub.apc_row_offsets,
         &sub.apc_edge_dst,
@@ -4695,21 +4860,9 @@ fn embed_partial_span_evo_v4_bundle(
             full_len,
         );
 
-    let mut gauss_dca_j_pairs = Vec::with_capacity(sub.gauss_dca_j_pairs.len());
-    for mut rec in sub.gauss_dca_j_pairs {
-        let s = usize::from(rec.src) + span_start;
-        let d = usize::from(rec.dst) + span_start;
-        if let (Ok(su), Ok(du)) = (u16::try_from(s), u16::try_from(d))
-            && s < full_len
-            && d < full_len
-        {
-            rec.src = su;
-            rec.dst = du;
-            gauss_dca_j_pairs.push(rec);
-        }
-    }
+    let gauss_dca_j_pairs = rebase_gauss_dca_j_pairs(sub.gauss_dca_j_pairs, span_start, full_len);
 
-    EvoV4FeatureBundle {
+    EvoV5FeatureBundle {
         seq_len: full_len,
         n_eff_full: sub.n_eff_full,
         msa_depth_raw: sub.msa_depth_raw,
@@ -4734,28 +4887,32 @@ fn embed_partial_span_evo_v4_bundle(
         gauss_dca_edge_frob_f16,
         gauss_dca_j_pairs,
         has_gauss_dca: sub.has_gauss_dca,
+        prod_gemme_delta_e,
     }
 }
 
-/// Standalone `.a2m`/`.a3m` MSA file coordinates for [`extract_standalone_evo_v4_features`].
+/// Standalone `.a2m`/`.a3m` MSA file coordinates for [`extract_standalone_evo_v5_features`].
 #[derive(Copy, Clone, Debug)]
-pub struct StandaloneEvoV4MsaSpec<'a> {
+pub struct StandaloneEvoV5MsaSpec<'a> {
     pub msa_dir: &'a Path,
     pub msa_filename: &'a str,
     pub msa_start_1based: Option<usize>,
     pub msa_end_1based: Option<usize>,
 }
 
-/// Extracts a Full-tier [`EvoV4FeatureBundle`] from a standalone `.a2m`/`.a3m` file (pulling up
-/// to `MAX_VEP_V4_POOL_ROWS = 2,048` raw rows and applying `INV-V40-POOLING-ORDER-3`).
+/// Extracts a Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`]
+/// from a standalone `.a2m`/`.a3m` file (pulling up to `MAX_VEP_V4_POOL_ROWS = 2,048` raw rows,
+/// applying `INV-V40-POOLING-ORDER-3`, and hoisting `FlatMsaInsertionInput::RowCsr` Durbin indel
+/// profiles with rebased `cov_start`/`cov_end` in one disk read).
 #[must_use]
-pub fn extract_standalone_evo_v4_features(
-    spec: StandaloneEvoV4MsaSpec<'_>,
+pub fn extract_standalone_evo_v5_features(
+    spec: StandaloneEvoV5MsaSpec<'_>,
     wt: &[Residue],
     window_override: Option<(usize, usize)>,
     boltz_wt_gamma0: f32,
+    hoist_analytical: bool,
     mi_scratch: &mut BitmaskMiScratch,
-) -> Option<EvoV4FeatureBundle> {
+) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
     let msa_path = resolve_existing_file(spec.msa_dir, spec.msa_filename)?;
     let raw_start0 = spec
         .msa_start_1based
@@ -4807,26 +4964,52 @@ pub fn extract_standalone_evo_v4_features(
         }
     }
 
-    let sub = summarize_evo_v4_from_raw_pool(
+    let analytical_ins = (hoist_analytical && mat.row_ins_offsets.len() > take_rows).then_some(
+        FlatMsaInsertionInput::RowCsr {
+            row_ins_offsets: &mat.row_ins_offsets[..=take_rows],
+            row_ins_events: &mat.row_ins_events,
+        },
+    );
+    let (sub, mut analytical) = summarize_evo_v5_from_raw_pool(
         anchor_slice,
         &mat.flat_msa[..take_rows * span_len],
         &flat_ins,
         take_rows,
         boltz_wt_gamma0,
+        analytical_ins,
         mi_scratch,
     )?;
     let embed_start = overlap_s - target_start0;
-    Some(embed_partial_span_evo_v4_bundle(
-        sub,
-        embed_start,
-        target_len,
+    if let Some(ref mut a) = analytical {
+        a.cov_start = embed_start;
+        a.cov_end = (embed_start + span_len).min(target_len);
+    }
+    Some((
+        embed_partial_span_evo_v5_bundle(sub, embed_start, target_len),
+        analytical,
     ))
+}
+
+struct SampledRowInsCsr {
+    offsets: Vec<u32>,
+    events: Vec<(u16, u32)>,
+}
+
+struct CopiedVaultMsaPool {
+    flat_msa: Vec<u8>,
+    flat_ins: Vec<u8>,
+    take_rows: usize,
+    /// Strided `RowCsr` alignment built ONLY when `hoist_row_csr && total_rows > take_rows`.
+    /// When `total_rows <= take_rows`, callers borrow `&view.row_ins_offsets[..=take_rows]`
+    /// and `view.row_ins_events` zero-copy.
+    sampled_row_csr: Option<SampledRowInsCsr>,
 }
 
 fn copy_staged_msa_view_up_to_cap(
     view: &StagedSequenceMsaView<'_>,
     max_rows: usize,
-) -> Option<(Vec<u8>, Vec<u8>, usize)> {
+    hoist_row_csr: bool,
+) -> Option<CopiedVaultMsaPool> {
     let l_cols = view.seq_len;
     let total_rows = view.n_rows;
     let expected_cells = total_rows.checked_mul(l_cols)?;
@@ -4842,6 +5025,15 @@ fn copy_staged_msa_view_up_to_cap(
     let out_cells = take_rows * l_cols;
     let mut flat_msa = Vec::with_capacity(out_cells);
     let mut flat_ins = vec![0u8; out_cells];
+    let need_strided_csr = hoist_row_csr && total_rows > take_rows;
+    let mut sampled_offsets = if need_strided_csr {
+        let mut v = Vec::with_capacity(take_rows + 1);
+        v.push(0u32);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut sampled_events = Vec::new();
     let avail_homologs = total_rows - 1;
     let take_homologs = take_rows - 1;
     for out_r in 0..take_rows {
@@ -4862,30 +5054,35 @@ fn copy_staged_msa_view_up_to_cap(
                 let col = usize::from(col_u16);
                 if ins_len > 0 && col < l_cols {
                     flat_ins[dst_base + col] = 1;
+                    if need_strided_csr {
+                        sampled_events.push((col_u16, ins_len));
+                    }
                 }
             }
         }
+        if need_strided_csr {
+            sampled_offsets.push(u32::try_from(sampled_events.len()).unwrap_or(u32::MAX));
+        }
     }
-    Some((flat_msa, flat_ins, take_rows))
+    Some(CopiedVaultMsaPool {
+        flat_msa,
+        flat_ins,
+        take_rows,
+        sampled_row_csr: need_strided_csr.then_some(SampledRowInsCsr {
+            offsets: sampled_offsets,
+            events: sampled_events,
+        }),
+    })
 }
 
-/// Extracts a Full-tier [`EvoV4FeatureBundle`] live from attached `.pvault`s (pulling up to
-/// `MAX_VEP_V4_POOL_ROWS = 2,048` raw aligned rows and applying `INV-V40-POOLING-ORDER-3`,
-/// `INV-V40-LIVE-TRAIN-PARITY-9`).
-#[must_use]
-pub fn extract_vault_evo_v4_features(
+fn with_best_vault_sequence_pool<R>(
     anchor: &[Residue],
     vaults: &DmsVaultBundle,
-    boltz_wt_gamma0: f32,
-    mi_scratch: &mut BitmaskMiScratch,
-) -> Option<EvoV4FeatureBundle> {
-    let l_cols = anchor.len();
-    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
-        return None;
-    }
-
+    max_pfam_seqs: usize,
+    on_pool: impl FnOnce(&StagedSequencePool<'_>) -> Option<R>,
+) -> Option<R> {
     let sources = VaultEpistasisSources::from_bundle(vaults);
-    let is_excised_query = excised_domain_host_bounds(l_cols).is_some();
+    let is_excised_query = excised_domain_host_bounds(anchor.len()).is_some();
     let selected = select_primary_vault_cluster(sources, anchor);
     let env_arr: [&VaultReader<LocalMmapStorage>; 1];
     let env_slice: &[&VaultReader<LocalMmapStorage>] = match sources.env {
@@ -4941,7 +5138,7 @@ pub fn extract_vault_evo_v4_features(
     let pfam_params = PooledEpistasisParams {
         primary_cluster_id: pfam_cid,
         max_clusters: 1,
-        max_seqs_per_cluster: MAX_VEP_V4_POOL_ROWS - 1,
+        max_seqs_per_cluster: max_pfam_seqs,
         potts_policy: PottsSolvePolicy::Skip,
         pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
         ..PooledEpistasisParams::default()
@@ -4966,18 +5163,49 @@ pub fn extract_vault_evo_v4_features(
         staged = Some(staged_exp);
     }
 
-    let pool = staged?;
-    let msa_view = pool.msa_view();
-    let (flat_msa, flat_ins, take_rows) =
-        copy_staged_msa_view_up_to_cap(&msa_view, MAX_VEP_V4_POOL_ROWS)?;
-    summarize_evo_v4_from_raw_pool(
-        anchor,
-        &flat_msa,
-        &flat_ins,
-        take_rows,
-        boltz_wt_gamma0,
-        mi_scratch,
-    )
+    staged.as_ref().and_then(on_pool)
+}
+
+/// Extracts a Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`]
+/// live from attached `.pvault`s (pulling up to `MAX_VEP_V4_POOL_ROWS = 2,048` raw aligned rows,
+/// applying `INV-V40-POOLING-ORDER-3` + `INV-V40-LIVE-TRAIN-PARITY-9`, and hoisting row-aligned
+/// `FlatMsaInsertionInput::RowCsr` Durbin indel profiles with zero second vault query).
+#[must_use]
+pub fn extract_vault_evo_v5_features(
+    anchor: &[Residue],
+    vaults: &DmsVaultBundle,
+    boltz_wt_gamma0: f32,
+    hoist_analytical: bool,
+    mi_scratch: &mut BitmaskMiScratch,
+) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
+    let l_cols = anchor.len();
+    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
+        return None;
+    }
+    with_best_vault_sequence_pool(anchor, vaults, MAX_VEP_V4_POOL_ROWS - 1, |pool| {
+        let msa_view = pool.msa_view();
+        let copied =
+            copy_staged_msa_view_up_to_cap(&msa_view, MAX_VEP_V4_POOL_ROWS, hoist_analytical)?;
+        let analytical_ins = hoist_analytical.then(|| match &copied.sampled_row_csr {
+            Some(csr) => FlatMsaInsertionInput::RowCsr {
+                row_ins_offsets: &csr.offsets,
+                row_ins_events: &csr.events,
+            },
+            None => FlatMsaInsertionInput::RowCsr {
+                row_ins_offsets: &msa_view.row_ins_offsets[..=copied.take_rows],
+                row_ins_events: msa_view.row_ins_events,
+            },
+        });
+        summarize_evo_v5_from_raw_pool(
+            anchor,
+            &copied.flat_msa,
+            &copied.flat_ins,
+            copied.take_rows,
+            boltz_wt_gamma0,
+            analytical_ins,
+            mi_scratch,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -5559,7 +5787,7 @@ mod tests {
 
         // Window 0: [0..2048) covers D1 (700) + D2 (800) + D3 prefix (168) = 1668 modeled residues.
         let (win0, cid0) = giant
-            .project_window_struct_3d(0, MAX_VEP_SEQ_LEN)
+            .project_window_struct_3d(0, MAX_VEP_SEQ_LEN, &wt[0..MAX_VEP_SEQ_LEN])
             .expect("window 0 projection");
         assert!(cid0.is_none());
         assert_eq!(win0.modality, PvvepStructureModality::AlphaFold);
@@ -5570,10 +5798,16 @@ mod tests {
         );
         assert!(!win0.coord_mask[10] && win0.coord_mask[40]);
         assert!(!win0.coord_mask[800] && win0.coord_mask[1_900]);
+        assert!(
+            win0.phys_ddg_f16
+                .as_deref()
+                .is_some_and(|p| p.len() == MAX_VEP_SEQ_LEN * NUM_AA_CHANNELS),
+            "giant window projection must populate Phys-ddG track"
+        );
 
         // Window 1: [1370..3418) covers D2 tail (310) + D3 (700) + D4 (632) = 1642 modeled residues.
         let (win1, _) = giant
-            .project_window_struct_3d(1_370, wt_len)
+            .project_window_struct_3d(1_370, wt_len, &wt[1_370..wt_len])
             .expect("window 1 projection");
         assert_eq!(
             win1.coord_mask.iter().filter(|&&m| m).count(),
@@ -5636,7 +5870,7 @@ mod tests {
         // and leave [1400..1800) unmasked (never merging frag1's disconnected coordinate frame).
         assert_eq!(giant.select_best_fragment_index(0, 1_800), Some((0, 1_400)));
         let (w0, _) = giant
-            .project_window_struct_3d(0, 1_800)
+            .project_window_struct_3d(0, 1_800, &wt[0..1_800])
             .expect("window 0 projection");
         assert_eq!(w0.coord_mask.iter().filter(|&&m| m).count(), 1_400);
         assert!(w0.coord_mask[0..1_400].iter().all(|&m| m));
@@ -5651,7 +5885,7 @@ mod tests {
             Some((1, 1_600))
         );
         let (w1, _) = giant
-            .project_window_struct_3d(900, 2_500)
+            .project_window_struct_3d(900, 2_500, &wt[900..2_500])
             .expect("window 1 projection");
         assert!(w1.coord_mask.iter().all(|&m| m));
         let p1 = w1.plddt.as_deref().expect("AlphaFold pLDDT");
@@ -5664,7 +5898,7 @@ mod tests {
             Some((2, wt_len - 2_100))
         );
         let (w2, _) = giant
-            .project_window_struct_3d(1_800, wt_len)
+            .project_window_struct_3d(1_800, wt_len, &wt[1_800..wt_len])
             .expect("window 2 projection");
         let p2 = w2.plddt.as_deref().expect("AlphaFold pLDDT");
         assert!((p2[2_200 - 1_800] - 73.0).abs() < 0.5);
@@ -5751,7 +5985,7 @@ mod tests {
             .expect("Vault .p3d giant partial-length chain MUST resolve without Gotoh DP");
         assert_eq!(giant.fragments.len(), 1);
         let (win, cid_opt) = giant
-            .project_window_struct_3d(200, 2_248)
+            .project_window_struct_3d(200, 2_248, &wt[200..2_248])
             .expect("window [200..2248) projection");
         assert!(cid_opt.is_some());
         assert_eq!(win.modality, PvvepStructureModality::Experimental);
@@ -5771,6 +6005,34 @@ mod tests {
         let decoded_3di_d2 = (win.dssp_3di_u8[1_620 - 200] >> 2) & 0x1F;
         assert_eq!(decoded_3di_d1, native_3di[0] as u8);
         assert_eq!(decoded_3di_d2, native_3di[1_200] as u8);
+    }
+
+    fn make_nan_resolved_backbone(residues: Vec<Residue>) -> ResolvedVepBackbone {
+        let len = residues.len();
+        ResolvedVepBackbone {
+            backbone: ResolvedBackbone {
+                residues,
+                atoms0: vec![
+                    BackboneResidueAtoms {
+                        n: [f32::NAN; 3],
+                        ca: [f32::NAN; 3],
+                        c: [f32::NAN; 3],
+                        o: [f32::NAN; 3],
+                        cb: [f32::NAN; 3],
+                    };
+                    len
+                ],
+                gap_runs: Vec::new(),
+                is_experimental: false,
+                quality_q: vec![90; len],
+                oligomer_interface_mask: None,
+                oligomer_partner_context: None,
+            },
+            p3d_chain_id: None,
+            states_3di: None,
+            resolution_hundredths: 0,
+            cofactor_pocket: None,
+        }
     }
 
     #[test]
@@ -5794,30 +6056,7 @@ mod tests {
         assert!(align_fragment_to_wt_collinear(&wt, &low_id).is_none());
 
         // 4. All-NaN coordinates fail fragment construction.
-        let nan_bb = ResolvedVepBackbone {
-            backbone: ResolvedBackbone {
-                residues: wt[100..200].to_vec(),
-                atoms0: vec![
-                    BackboneResidueAtoms {
-                        n: [f32::NAN; 3],
-                        ca: [f32::NAN; 3],
-                        c: [f32::NAN; 3],
-                        o: [f32::NAN; 3],
-                        cb: [f32::NAN; 3],
-                    };
-                    100
-                ],
-                gap_runs: Vec::new(),
-                is_experimental: false,
-                quality_q: vec![90; 100],
-                oligomer_interface_mask: None,
-                oligomer_partner_context: None,
-            },
-            p3d_chain_id: None,
-            states_3di: None,
-            resolution_hundredths: 0,
-            cofactor_pocket: None,
-        };
+        let nan_bb = make_nan_resolved_backbone(wt[100..200].to_vec());
         assert!(build_resolved_vep_fragment(&wt, &nan_bb).is_none());
 
         // 5. Standalone manifest with missing + corrupt + unrelated PDB degrades cleanly to None.
@@ -5880,10 +6119,14 @@ mod tests {
             false,
         )
         .expect("valid sibling fragment survives corrupt/unrelated siblings");
-        assert!(partial_giant.project_window_struct_3d(0, 1_000).is_some());
         assert!(
             partial_giant
-                .project_window_struct_3d(1_000, 2_600)
+                .project_window_struct_3d(0, 1_000, &wt[0..1_000])
+                .is_some()
+        );
+        assert!(
+            partial_giant
+                .project_window_struct_3d(1_000, 2_600, &wt[1_000..2_600])
                 .is_none(),
             "uncovered giant window must return None cleanly for fallback"
         );
@@ -5931,7 +6174,7 @@ mod tests {
             fragments: vec![frag],
         };
         let (proj_win, _) = giant
-            .project_window_struct_3d(0, MAX_VEP_SEQ_LEN)
+            .project_window_struct_3d(0, MAX_VEP_SEQ_LEN, &wt[0..MAX_VEP_SEQ_LEN])
             .expect("projected giant window");
 
         // Bit-for-bit equality against full-chain DSSP/3Di and HSE across ALL 2,048 positions,
@@ -6205,5 +6448,138 @@ mod tests {
             base.evo_gemme_ind_f16[s0..s1],
             mutated.evo_gemme_ind_f16[s0..s1]
         );
+    }
+
+    #[test]
+    fn evo_v5_single_pass_hoists_prod_gemme_and_row_csr_analytical_indels_over_1024_rows() {
+        let l = 32usize;
+        let n_rows = 1_200usize; // > MAX_EPISTASIS_SAMPLED_ROWS (1024)
+        let (anchor, raw_msa, raw_ins, _) = build_synthetic_evo_v4_pool(n_rows, l);
+
+        let mut row_ins_offsets = Vec::with_capacity(n_rows + 1);
+        let mut row_ins_events: Vec<(u16, u32)> = Vec::new();
+        row_ins_offsets.push(0u32);
+        row_ins_offsets.push(0u32); // anchor row 0 has no insertions
+        for r in 1..n_rows {
+            if r % 2 == 0 {
+                row_ins_events.push((20u16, 2u32));
+            }
+            row_ins_offsets.push(u32::try_from(row_ins_events.len()).expect("u32"));
+        }
+
+        let mut mi = BitmaskMiScratch::default();
+        let (bundle, analytical_opt) = summarize_evo_v5_from_raw_pool(
+            &anchor,
+            &raw_msa,
+            &raw_ins,
+            n_rows,
+            0.0,
+            Some(FlatMsaInsertionInput::RowCsr {
+                row_ins_offsets: &row_ins_offsets,
+                row_ins_events: &row_ins_events,
+            }),
+            &mut mi,
+        )
+        .expect("EvoV5 summary with RowCsr analytical indels");
+
+        let prod_gemme = bundle
+            .prod_gemme_delta_e
+            .as_deref()
+            .expect("prod_gemme_delta_e must be hoisted in single pass");
+        assert_eq!(prod_gemme.len(), l);
+        assert!(
+            prod_gemme
+                .iter()
+                .flatten()
+                .any(|&v| v.is_finite() && v != 0.0_f32),
+            "prod_gemme_delta_e must carry non-zero finite values"
+        );
+        for (c, res) in anchor.iter().enumerate() {
+            assert_eq!(prod_gemme[c][usize::from(res.as_u8())].to_bits(), 0);
+        }
+
+        let analytical = analytical_opt.expect("OwnedVepAnalyticalMsa must be hoisted");
+        assert_eq!(analytical.cov_start, 0);
+        assert_eq!(analytical.cov_end, l);
+        assert_eq!(analytical.profiles.len(), l);
+        assert!(analytical.r_msa.is_finite() && analytical.r_msa > 0.0);
+        // Column 20 has 50% homolog insertions -> insertion open log-odds strictly less negative than col 5.
+        assert!(
+            analytical.profiles[20].ins_open_bits > analytical.profiles[5].ins_open_bits,
+            "RowCsr ins_open_bits at col 20 ({}) must exceed col 5 ({})",
+            analytical.profiles[20].ins_open_bits,
+            analytical.profiles[5].ins_open_bits
+        );
+
+        // Partial-span embedding must zero-fill prod_gemme_delta_e strictly outside [span_start..span_end).
+        let full_len = 48usize;
+        let span_start = 6usize;
+        let ref_gemme = prod_gemme.to_vec();
+        let embedded = embed_partial_span_evo_v5_bundle(bundle, span_start, full_len);
+        let emb_gemme = embedded
+            .prod_gemme_delta_e
+            .as_deref()
+            .expect("embedded prod_gemme_delta_e");
+        assert_eq!(emb_gemme.len(), full_len);
+        assert_eq!(&emb_gemme[span_start..span_start + l], ref_gemme.as_slice());
+        assert!(
+            emb_gemme[..span_start]
+                .iter()
+                .flatten()
+                .all(|&v| v.to_bits() == 0)
+        );
+        assert!(
+            emb_gemme[span_start + l..]
+                .iter()
+                .flatten()
+                .all(|&v| v.to_bits() == 0)
+        );
+    }
+
+    #[test]
+    fn copy_staged_msa_view_up_to_cap_builds_strided_row_csr_over_cap() {
+        let l = 16usize;
+        let total_rows = 2_400usize; // > MAX_VEP_V4_POOL_ROWS (2048)
+        let mut flat_msa = vec![0u8; total_rows * l];
+        let mut row_ins_offsets = Vec::with_capacity(total_rows + 1);
+        let mut row_ins_events: Vec<(u16, u32)> = Vec::new();
+        row_ins_offsets.push(0);
+        for (c, slot) in flat_msa.iter_mut().enumerate().take(l) {
+            *slot = u8::try_from(c % 20).expect("aa");
+        }
+        row_ins_offsets.push(0);
+        for r in 1..total_rows {
+            for c in 0..l {
+                flat_msa[r * l + c] = u8::try_from((c + r) % 20).expect("aa");
+            }
+            if r % 3 == 0 {
+                row_ins_events.push((4u16, 2u32));
+            }
+            row_ins_offsets.push(u32::try_from(row_ins_events.len()).expect("u32"));
+        }
+        let view = StagedSequenceMsaView {
+            flat_msa: &flat_msa,
+            n_rows: total_rows,
+            seq_len: l,
+            row_ins_offsets: &row_ins_offsets,
+            row_ins_events: &row_ins_events,
+        };
+        let copied = copy_staged_msa_view_up_to_cap(&view, MAX_VEP_V4_POOL_ROWS, true)
+            .expect("strided copy");
+        assert_eq!(copied.take_rows, MAX_VEP_V4_POOL_ROWS);
+        let csr = copied
+            .sampled_row_csr
+            .as_ref()
+            .expect("strided copy over cap must emit sampled_row_csr");
+        assert_eq!(csr.offsets.len(), copied.take_rows + 1);
+        // Every sampled row's RowCsr events must align 1-to-1 with flat_ins[out_r * l + 4].
+        for out_r in 0..copied.take_rows {
+            let s0 = csr.offsets[out_r] as usize;
+            let s1 = csr.offsets[out_r + 1] as usize;
+            let has_col4 = csr.events[s0..s1]
+                .iter()
+                .any(|&(col, len)| col == 4 && len == 2);
+            assert_eq!(has_col4, copied.flat_ins[out_r * l + 4] == 1);
+        }
     }
 }

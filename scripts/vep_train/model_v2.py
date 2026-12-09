@@ -65,22 +65,25 @@ from .constants import (
     PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVEP02_EVO_GEMME_WTFREE_DIM,
     PVVEP02_EVO_NODE_IN_DIM_V3,
-    PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_CTMC_K,
-    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_HOPFIELD_RANK,
-    PVVEP04_DEFAULT_J_LOW_RANK,
-    PVVEP04_DEFAULT_JS_SHRINK_K,
-    PVVEP04_DEFAULT_PSSM_SKIP_EPS,
-    PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE,
-    PVVEP04_EVO_EDGE_SCALAR_DIM,
-    PVVEP04_EVO_NODE_IN_DIM,
-    PVVEP04_EVO_SKIP_GATE_IN_DIM,
+    PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_CTMC_K,
+    PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_HOPFIELD_RANK,
+    PVVEP05_DEFAULT_J_LOW_RANK,
+    PVVEP05_DEFAULT_JS_SHRINK_K,
+    PVVEP05_DEFAULT_PSSM_SKIP_EPS,
+    PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE,
+    PVVEP05_EVO_EDGE_SCALAR_DIM,
+    PVVEP05_EVO_NODE_IN_DIM,
+    PVVEP05_EVO_SKIP_GATE_IN_DIM,
+    PVVEP05_STRUCT3D_BASE_NODE_DIM,
+    PVVEP05_STRUCT3D_GNM_DIM,
+    PVVEP05_STRUCT3D_NODE_IN_DIM,
     PVVEP_DEFAULT_LN_EPS,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
@@ -99,9 +102,10 @@ from .constants import (
     apply_boltz_wt_gamma0_numpy,
     compute_evo_v4_cross_shell_jsd_dh_numpy,
     compute_evo_v4_shell_conservation_from_node_feat_numpy,
-    compute_pvvep04_evo_edge_in_dim,
+    compute_pvvep05_evo_edge_in_dim,
     compute_yang_gamma4_rates_numpy,
     dequantize_gauss_dca_j_pair,
+    encode_struct3d_v3_gnm_block_numpy,
 )
 from .dataset import ApcMiCsrView, PvvshdSampleView
 from .features import (
@@ -133,12 +137,18 @@ from .model import (
 # ---------------------------------------------------------------------------
 
 STRUCT3D_V2_MODEL_ARCH: str = "pvvep02_struct3d"
+STRUCT3D_V3_MODEL_ARCH: str = "pvvep05_struct3d"
 EVO_V2_MODEL_ARCH: str = "pvvep02_evo"
 EVO_V4_MODEL_ARCH: str = "pvvep04_evo"
-V2_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V2_MODEL_ARCH, EVO_V2_MODEL_ARCH, EVO_V4_MODEL_ARCH)
-V4_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V2_MODEL_ARCH, EVO_V4_MODEL_ARCH)
+V2_MODEL_ARCHES: tuple[str, ...] = (
+    STRUCT3D_V2_MODEL_ARCH,
+    STRUCT3D_V3_MODEL_ARCH,
+    EVO_V2_MODEL_ARCH,
+    EVO_V4_MODEL_ARCH,
+)
+V5_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V3_MODEL_ARCH, EVO_V4_MODEL_ARCH)
 
-# Struct3dTowerV2 exact channel layout (zero MSA inputs!)
+# Struct3dTowerV2 (76D) & Struct3dTowerV3 (80D = 76D + 4D sequence-free GNM [67..71)) exact channel layout (zero MSA inputs!)
 STRUCT3D_V2_GEOM_DIM: int = 35
 STRUCT3D_V2_POS_DIM: int = 6
 STRUCT3D_V2_COFACTOR_BITS_DIM: int = 10
@@ -156,16 +166,23 @@ STRUCT3D_V2_BASE_NODE_DIM: int = (
     + STRUCT3D_V2_PARTNER_FLAG_DIM
 )  # 67
 STRUCT3D_V2_NODE_IN_DIM: int = STRUCT3D_V2_BASE_NODE_DIM + VEP_TORSION_DIM  # 76
+STRUCT3D_V3_GNM_DIM: int = PVVEP05_STRUCT3D_GNM_DIM  # 4
+STRUCT3D_V3_BASE_NODE_DIM: int = STRUCT3D_V2_BASE_NODE_DIM + STRUCT3D_V3_GNM_DIM  # 71
+STRUCT3D_V3_NODE_IN_DIM: int = STRUCT3D_V3_BASE_NODE_DIM + VEP_TORSION_DIM  # 80
+assert STRUCT3D_V3_BASE_NODE_DIM == PVVEP05_STRUCT3D_BASE_NODE_DIM
+assert STRUCT3D_V3_NODE_IN_DIM == PVVEP05_STRUCT3D_NODE_IN_DIM
 STRUCT3D_V2_EDGE_SCALAR_DIM: int = 3  # [has_3d_edge, is_reciprocal, same_chain]
 
-# Exact channel offsets inside `Struct3dTowerV2` 67-dim base node features:
+# Exact channel offsets inside `Struct3dTowerV2` (67D) / `Struct3dTowerV3` (71D) base node features:
 _S3D_OFF_GEOM: int = 0
 _S3D_OFF_COORD_MASK: int = 34
 _S3D_OFF_POS: int = 35
 _S3D_OFF_COFACTOR: int = 41
 _S3D_OFF_CLOSURE_SS: int = 53
 _S3D_OFF_IS_PARTNER: int = 66
+_S3D_OFF_GNM: int = 67  # [67..71) sequence-free GNM [msf, log1p(fast_stiff), mean_reff, site_has_gnm]
 assert _S3D_OFF_IS_PARTNER + 1 == STRUCT3D_V2_BASE_NODE_DIM
+assert _S3D_OFF_GNM + STRUCT3D_V3_GNM_DIM == STRUCT3D_V3_BASE_NODE_DIM
 
 # EvoTowerV2 exact channel layout (zero 3D inputs!)
 EVO_V2_MSA_SHELL_DIM: int = 73  # 60 shells + 3 present + 3 shell_neff + 1 tier_neff + 4 scalars + 1 has_col + 1 has_prot
@@ -181,11 +198,11 @@ EVO_V3_NODE_IN_DIM: int = PVVEP02_EVO_NODE_IN_DIM_V3  # 159
 EVO_V3_GEMME_CLAMP_ABS: float = 20.0
 EVO_V2_EDGE_SCALAR_DIM: int = 4  # [apc_mi_val, has_apc_mi, is_local_seq, is_reciprocal]
 
-# EvoTowerV4 (`PVVEP04`) exact channel layout (`238` node / `71` edge / `10` skip-gate)
-EVO_V4_NODE_IN_DIM: int = PVVEP04_EVO_NODE_IN_DIM  # 238
-EVO_V4_EDGE_SCALAR_DIM: int = PVVEP04_EVO_EDGE_SCALAR_DIM  # 6
-EVO_V4_EDGE_IN_DIM: int = compute_pvvep04_evo_edge_in_dim(VEP_DEFAULT_MAX_REL_POS)  # 71
-EVO_V4_SKIP_GATE_IN_DIM: int = PVVEP04_EVO_SKIP_GATE_IN_DIM  # 10
+# EvoTowerV4 (`PVVEP05`) exact channel layout (`238` node / `71` edge / `10` skip-gate)
+EVO_V4_NODE_IN_DIM: int = PVVEP05_EVO_NODE_IN_DIM  # 238
+EVO_V4_EDGE_SCALAR_DIM: int = PVVEP05_EVO_EDGE_SCALAR_DIM  # 6
+EVO_V4_EDGE_IN_DIM: int = compute_pvvep05_evo_edge_in_dim(VEP_DEFAULT_MAX_REL_POS)  # 71
+EVO_V4_SKIP_GATE_IN_DIM: int = PVVEP05_EVO_SKIP_GATE_IN_DIM  # 10
 EVO_V4_MSA_ALL_DIM: int = 232  # [0..232) atomically zeroed on msa_col_masked; [232..238) 6 pos channels
 EVO_V4_OFF_SHELLS: int = 0  # [0..100) Hellinger 5-shell sqrt(p)
 EVO_V4_OFF_SHELL_PRESENT: int = 100  # [100..105)
@@ -326,7 +343,7 @@ def _validate_blis_dims(
 
 @dataclass(frozen=True)
 class Struct3dTowerV2Config:
-    """Typed BLIS-aligned configuration for `Struct3dTowerV2` (`d=128, 4L` = `8.490 MiB` fp32)."""
+    """Typed BLIS-aligned configuration for `Struct3dTowerV2` (`76D`) & `Struct3dTowerV3` (`80D`, `+4D GNM`)."""
 
     hidden_dim: int = 128
     msg_dim: int = 256
@@ -342,6 +359,9 @@ class Struct3dTowerV2Config:
     max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS
     dropout: float = 0.1
     ln_eps: float = PVVEP_DEFAULT_LN_EPS
+    use_gnm_dynamics: bool = False
+    gpu_coord_noise_min: float = 0.0
+    gpu_coord_noise_max: float = 0.0
 
     def __post_init__(self) -> None:
         _validate_blis_dims(
@@ -369,6 +389,14 @@ class Struct3dTowerV2Config:
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
         if not math.isfinite(self.ln_eps) or self.ln_eps <= 0.0:
             raise ValueError(f"ln_eps must be finite > 0, got {self.ln_eps}")
+        if (not math.isfinite(self.gpu_coord_noise_min)) or self.gpu_coord_noise_min < 0.0:
+            raise ValueError(f"gpu_coord_noise_min must be finite >= 0, got {self.gpu_coord_noise_min}")
+        if (not math.isfinite(self.gpu_coord_noise_max)) or self.gpu_coord_noise_max < 0.0:
+            raise ValueError(f"gpu_coord_noise_max must be finite >= 0, got {self.gpu_coord_noise_max}")
+        if self.gpu_coord_noise_max > 0.0 and self.gpu_coord_noise_min > self.gpu_coord_noise_max:
+            raise ValueError(
+                f"gpu_coord_noise_min ({self.gpu_coord_noise_min}) must be <= gpu_coord_noise_max ({self.gpu_coord_noise_max})"
+            )
 
     @classmethod
     def for_hidden_dim(
@@ -383,6 +411,9 @@ class Struct3dTowerV2Config:
         num_rbf: int = VEP_DEFAULT_NUM_RBF,
         max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
         dropout: float = 0.1,
+        use_gnm_dynamics: bool = False,
+        gpu_coord_noise_min: float = 0.0,
+        gpu_coord_noise_max: float = 0.0,
     ) -> Struct3dTowerV2Config:
         return cls(
             hidden_dim=hidden_dim,
@@ -398,11 +429,22 @@ class Struct3dTowerV2Config:
             num_rbf=num_rbf,
             max_rel_pos=max_rel_pos,
             dropout=dropout,
+            use_gnm_dynamics=use_gnm_dynamics,
+            gpu_coord_noise_min=gpu_coord_noise_min,
+            gpu_coord_noise_max=gpu_coord_noise_max,
         )
 
     @property
+    def base_node_dim(self) -> int:
+        return STRUCT3D_V3_BASE_NODE_DIM if self.use_gnm_dynamics else STRUCT3D_V2_BASE_NODE_DIM
+
+    @property
     def node_in_dim(self) -> int:
-        return STRUCT3D_V2_NODE_IN_DIM
+        return STRUCT3D_V3_NODE_IN_DIM if self.use_gnm_dynamics else STRUCT3D_V2_NODE_IN_DIM
+
+    @property
+    def model_arch(self) -> str:
+        return STRUCT3D_V3_MODEL_ARCH if self.use_gnm_dynamics else STRUCT3D_V2_MODEL_ARCH
 
     @property
     def edge_in_dim(self) -> int:
@@ -434,7 +476,7 @@ class Struct3dTowerV2Config:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "model_arch": STRUCT3D_V2_MODEL_ARCH,
+            "model_arch": self.model_arch,
             "tower_kind": IndependentTowerKind.STRUCT_3D.value,
             "hidden_dim": self.hidden_dim,
             "msg_dim": self.msg_dim,
@@ -450,10 +492,14 @@ class Struct3dTowerV2Config:
             "max_rel_pos": self.max_rel_pos,
             "dropout": self.dropout,
             "ln_eps": self.ln_eps,
+            "use_gnm_dynamics": self.use_gnm_dynamics,
+            "gpu_coord_noise_min": self.gpu_coord_noise_min,
+            "gpu_coord_noise_max": self.gpu_coord_noise_max,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Struct3dTowerV2Config:
+        use_gnm = bool(data.get("use_gnm_dynamics", data.get("model_arch") == STRUCT3D_V3_MODEL_ARCH))
         return cls(
             hidden_dim=int(data["hidden_dim"]),
             msg_dim=int(data["msg_dim"]),
@@ -469,6 +515,52 @@ class Struct3dTowerV2Config:
             max_rel_pos=int(data["max_rel_pos"]),
             dropout=float(data.get("dropout", 0.1)),
             ln_eps=float(data.get("ln_eps", PVVEP_DEFAULT_LN_EPS)),
+            use_gnm_dynamics=use_gnm,
+            gpu_coord_noise_min=float(data.get("gpu_coord_noise_min", 0.0)),
+            gpu_coord_noise_max=float(data.get("gpu_coord_noise_max", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class Struct3dTowerV3Config(Struct3dTowerV2Config):
+    """Typed `PVVEP05` `Struct3dTowerV3` (`80D` node = `71D` base with `+4D` GNM + `9D` torsions, `483D` edge)."""
+
+    use_gnm_dynamics: bool = True
+
+    @classmethod
+    def for_hidden_dim(
+        cls,
+        hidden_dim: int = 128,
+        *,
+        num_layers: int = 4,
+        k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS,
+        partner_k_neighbors: int = V2_DEFAULT_PARTNER_K_NEIGHBORS,
+        max_partner_nodes: int = MAX_PARTNER_RESIDUES,
+        partner_cutoff_angstrom: float = V2_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+        num_rbf: int = VEP_DEFAULT_NUM_RBF,
+        max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+        dropout: float = 0.1,
+        use_gnm_dynamics: bool = True,
+        gpu_coord_noise_min: float = 0.0,
+        gpu_coord_noise_max: float = 0.0,
+    ) -> Struct3dTowerV3Config:
+        return cls(
+            hidden_dim=hidden_dim,
+            msg_dim=hidden_dim * 2,
+            ffn_dim=hidden_dim * 4,
+            j_head_hidden=hidden_dim * 2,
+            global_ctx_bottleneck=16,
+            num_layers=num_layers,
+            k_neighbors=k_neighbors,
+            partner_k_neighbors=partner_k_neighbors,
+            max_partner_nodes=max_partner_nodes,
+            partner_cutoff_angstrom=partner_cutoff_angstrom,
+            num_rbf=num_rbf,
+            max_rel_pos=max_rel_pos,
+            dropout=dropout,
+            use_gnm_dynamics=use_gnm_dynamics,
+            gpu_coord_noise_min=gpu_coord_noise_min,
+            gpu_coord_noise_max=gpu_coord_noise_max,
         )
 
 
@@ -1022,16 +1114,17 @@ class Struct3dTowerV2(nn.Module):
             persistent=False,
         )
 
-        # 5 training-only privileged auxiliary heads (0 inference bytes / FLOPs)
+        # 6 training-only privileged auxiliary heads (0 inference bytes / FLOPs; NEVER exported!)
         self.aux_interface = nn.Linear(d, 1)
         self.aux_func_sites = nn.Linear(d, VEP_NUM_FUNC_SITE_CHANNELS)
         self.aux_dynamics = nn.Linear(d, 2)
         self.aux_pvtopo = nn.Linear(d, NUM_PVTOPO_STATES)
         self.aux_phylo_rate = nn.Linear(d, NUM_KINGDOM_RATE_CHANNELS)
+        self.head_aux_phys_ddg = nn.Linear(d, NUM_AA_CHANNELS)
 
     def encode_backbone(
         self,
-        base_node_feat: Tensor,  # [B, N_max, 67]
+        base_node_feat: Tensor,  # [B, N_max, 67 or 71]
         coord_n_ca_c_o: Tensor,  # [B, N_max, 4, 3]
         coord_mask: Tensor,  # [B, N_max] bool
         torsion_pair_contig: Tensor,  # [B, N_max - 1] bool
@@ -1042,8 +1135,11 @@ class Struct3dTowerV2(nn.Module):
         has_3d_edge: Tensor,  # [B, L_q_max, K_tot] bool
         rev_edge_slot: Tensor,  # [B, L_q_max, K_tot] long
         same_chain: Tensor,  # [B, L_q_max, K_tot] float32
+        *,
+        coord_noise_min: float | None = None,
+        coord_noise_max: float | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Runs on-device fp32 seam-free geometry + dual-mask 4-layer MPNN.
+        """Runs optional GPU per-protein backbone jitter + fp32 seam-free geometry + dual-mask 4-layer MPNN.
 
         Returns `(h_out_query [B, L_q_max, D], e_out_all [B, L_q_max, K_tot, D], h_final_all [B, N_max, D])`.
         """
@@ -1051,8 +1147,28 @@ class Struct3dTowerV2(nn.Module):
         n_max = base_node_feat.shape[1]
         active_node_mask = query_mask.to(torch.bool) | partner_mask.to(torch.bool)
 
+        noise_max = float(self.cfg.gpu_coord_noise_max if coord_noise_max is None else coord_noise_max)
+        noise_min = float(self.cfg.gpu_coord_noise_min if coord_noise_min is None else coord_noise_min)
+        coords_in = coord_n_ca_c_o
+        if self.training and noise_max > 0.0:
+            lo = max(noise_min, 1.0e-6)
+            hi = max(noise_max, lo)
+            log_lo = math.log(lo)
+            log_hi = math.log(hi)
+            coords_f32 = coord_n_ca_c_o.to(torch.float32)
+            # Sample ONE per-protein sigma[b] ~ LogUniform[lo, hi] on device in fp32 (SymInt-safe)
+            u = torch.rand(
+                (coords_f32.shape[0], 1, 1, 1),
+                device=coords_f32.device,
+                dtype=torch.float32,
+            )
+            sigma = torch.exp(log_lo + (log_hi - log_lo) * u)
+            cm_bool = coord_mask.to(device=coords_f32.device, dtype=torch.bool).unsqueeze(-1).unsqueeze(-1)
+            jitter = torch.randn_like(coords_f32) * sigma
+            coords_in = torch.where(cm_bool, coords_f32 + jitter, torch.zeros_like(coords_f32))
+
         torsions, edge_in = compute_struct3d_v2_geom_torch(
-            coord_n_ca_c_o=coord_n_ca_c_o,
+            coord_n_ca_c_o=coords_in,
             coord_mask=coord_mask,
             torsion_pair_contig=torsion_pair_contig,
             nbr_idx=nbr_idx,
@@ -1166,6 +1282,7 @@ class Struct3dTowerV2(nn.Module):
                     "dynamics_pred": self.aux_dynamics(h32) * q_f,
                     "pvtopo_logits": self.aux_pvtopo(h32) * q_f,
                     "phylo_rate_pred": self.aux_phylo_rate(h32) * q_f,
+                    "phys_ddg_pred": self.head_aux_phys_ddg(h32) * q_f,
                 }
 
         return TowerV2Outputs(
@@ -1175,6 +1292,16 @@ class Struct3dTowerV2(nn.Module):
             ins_aa_logits=ins_aa_logits,
             aux=aux_dict,
         )
+
+
+class Struct3dTowerV3(Struct3dTowerV2):
+    """Pure-3D `PVVEP05` Potts GNN (`pvvep05_struct3d`, `80D` node with `+4D` GNM, `483D` edge, `0` exported aux)."""
+
+    def __init__(self, cfg: Struct3dTowerV2Config | None = None) -> None:
+        cfg_eff = Struct3dTowerV3Config() if cfg is None else cfg
+        if not cfg_eff.use_gnm_dynamics:
+            raise ValueError("Struct3dTowerV3 requires use_gnm_dynamics=True (80D node_in_dim)")
+        super().__init__(cfg_eff)
 
 
 def compute_evo_v2_edge_features_torch(
@@ -2259,6 +2386,15 @@ class EvoTowerV2(nn.Module):
         )
 
 
+def _is_v2_aux_param_name(name: str) -> bool:
+    return (
+        name.startswith("aux_")
+        or ".aux_" in name
+        or name.startswith("head_aux_")
+        or ".head_aux_" in name
+    )
+
+
 def count_v2_parameters(model: nn.Module) -> dict[str, Any]:
     """Counts total, inference-only, training-only aux parameters, and fp32 MiB footprint."""
     unwrapped = getattr(model, "_orig_mod", model)
@@ -2267,7 +2403,7 @@ def count_v2_parameters(model: nn.Module) -> dict[str, Any]:
     for name, p in unwrapped.named_parameters():
         n = int(p.numel())
         total += n
-        if name.startswith("aux_") or ".aux_" in name:
+        if _is_v2_aux_param_name(name):
             aux += n
     inf = total - aux
     return {
@@ -2294,7 +2430,7 @@ class Struct3dV2SampleRecord:
     n_eff_full: float
     query_len: int
     partner_len: int
-    base_node_feat: np.ndarray  # [L_q + P, 67] float32 (ZERO MSA / WT / PVTOPO / BFactor!)
+    base_node_feat: np.ndarray  # [L_q + P, 67 or 71] float32 (ZERO MSA / WT / PVTOPO / BFactor / PhysDDG!)
     coord_n_ca_c_o: np.ndarray  # [L_q + P, 4, 3] float32
     coord_mask: np.ndarray  # [L_q + P] bool
     torsion_pair_contig: np.ndarray  # [max(L_q + P - 1, 0)] bool
@@ -2317,6 +2453,7 @@ class Struct3dV2SampleRecord:
     aux_cont: np.ndarray  # [L_q, 4] float32
     pvtopo_target: np.ndarray  # [L_q, 13] float32
     phylo_kingdom_rate: np.ndarray  # [L_q, 2] float32
+    phys_ddg_target: np.ndarray | None = None  # [L_q, 20] float32 (training-only aux target, NEVER encoder input!)
 
 
 @dataclass(frozen=True)
@@ -2598,7 +2735,7 @@ def build_struct3d_v2_sample_numpy(
         p_cmask = np.zeros((0,), dtype=np.bool_)
 
     total_nodes = crop_len + p_len
-    base_node = np.zeros((total_nodes, STRUCT3D_V2_BASE_NODE_DIM), dtype=np.float32)
+    base_node = np.zeros((total_nodes, model_cfg.base_node_dim), dtype=np.float32)
 
     # ---- Query Base Node Features [0..L_q, 67] ----
     q_cm_f = q_cmask.astype(np.float32)
@@ -2706,6 +2843,17 @@ def build_struct3d_v2_sample_numpy(
         base_node[crop_len:, _S3D_OFF_COORD_MASK] = p_cm_f
         base_node[crop_len:, _S3D_OFF_IS_PARTNER] = p_cm_f
 
+    # Block 6 (`Struct3dTowerV3` 80D only): pinned `[67..71)` sequence-free GNM dynamics (`INV-V50-FORMAT-1`).
+    # Strictly zero on partner nodes `[crop_len:]`, unmodeled sites, <16 fragments, or !HAS_GNM_DYNAMICS.
+    if model_cfg.use_gnm_dynamics:
+        has_gnm_flag = (aux_flags & int(AuxPresenceFlags.HAS_GNM_DYNAMICS)) != 0
+        raw_gnm = sample.gnm_dynamics_f16[sl] if (sample.gnm_dynamics_f16 is not None and has_gnm_flag) else None
+        base_node[:crop_len, _S3D_OFF_GNM : _S3D_OFF_GNM + STRUCT3D_V3_GNM_DIM] = encode_struct3d_v3_gnm_block_numpy(
+            raw_gnm,
+            q_cmask,
+            has_gnm_flag=has_gnm_flag,
+        )
+
     # ---- Concatenate Coordinates & Build Cross-Chain Seam-Free Torsion Contiguity Mask ----
     all_coords = np.concatenate([q_coords, p_coords], axis=0) if p_len > 0 else q_coords
     all_cmask = np.concatenate([q_cmask, p_cmask], axis=0) if p_len > 0 else q_cmask
@@ -2772,6 +2920,12 @@ def build_struct3d_v2_sample_numpy(
         # rev_edge_slot[:, k_q:] remains -1; same_chain[:, k_q:] remains 0.0
 
     tgt = _extract_v2_targets(sample, sl, crop_len, aux_flags)
+    # Training-only physics ΔΔG target (NEVER enters base_node_feat or encoder, `INV-V50-WTFREE-2`)
+    has_phys_ddg = (sample.phys_ddg_f16 is not None) and ((aux_flags & int(AuxPresenceFlags.HAS_PHYS_DDG)) != 0)
+    if has_phys_ddg and sample.phys_ddg_f16 is not None:
+        phys_ddg_target = sample.phys_ddg_f16[sl].astype(np.float32)
+    else:
+        phys_ddg_target = np.zeros((crop_len, NUM_AA_CHANNELS), dtype=np.float32)
     return Struct3dV2SampleRecord(
         accession=sample.accession,
         stratum=stratum,
@@ -2802,6 +2956,7 @@ def build_struct3d_v2_sample_numpy(
         aux_cont=tgt["aux_cont"],
         pvtopo_target=tgt["pvtopo_target"],
         phylo_kingdom_rate=tgt["phylo_kingdom_rate"],
+        phys_ddg_target=phys_ddg_target,
     )
 
 
@@ -3099,8 +3254,9 @@ def collate_struct3d_v2_batch(items: list[Struct3dV2SampleRecord]) -> dict[str, 
     l_q_max = max(it.query_len for it in items)
     n_max = max(it.query_len + it.partner_len for it in items)
     k_tot = int(items[0].nbr_idx.shape[1])
+    base_dim = int(items[0].base_node_feat.shape[1])
 
-    base_node = np.zeros((bsz, n_max, STRUCT3D_V2_BASE_NODE_DIM), dtype=np.float32)
+    base_node = np.zeros((bsz, n_max, base_dim), dtype=np.float32)
     coords = np.zeros((bsz, n_max, 4, 3), dtype=np.float32)
     coord_mask = np.zeros((bsz, n_max), dtype=np.bool_)
     torsion_pair_contig = np.zeros((bsz, max(n_max - 1, 0)), dtype=np.bool_)
@@ -3126,6 +3282,7 @@ def collate_struct3d_v2_batch(items: list[Struct3dV2SampleRecord]) -> dict[str, 
     aux_cont = np.zeros((bsz, l_q_max, NUM_AUX_CONT_CHANNELS), dtype=np.float32)
     pvtopo_target = np.zeros((bsz, l_q_max, NUM_PVTOPO_STATES), dtype=np.float32)
     phylo_krate = np.zeros((bsz, l_q_max, NUM_KINGDOM_RATE_CHANNELS), dtype=np.float32)
+    phys_ddg_target = np.zeros((bsz, l_q_max, NUM_AA_CHANNELS), dtype=np.float32)
 
     query_lengths = np.zeros(bsz, dtype=np.int64)
     partner_lengths = np.zeros(bsz, dtype=np.int64)
@@ -3167,6 +3324,8 @@ def collate_struct3d_v2_batch(items: list[Struct3dV2SampleRecord]) -> dict[str, 
         aux_cont[b, :lq] = it.aux_cont
         pvtopo_target[b, :lq] = it.pvtopo_target
         phylo_krate[b, :lq] = it.phylo_kingdom_rate
+        if it.phys_ddg_target is not None:
+            phys_ddg_target[b, :lq] = it.phys_ddg_target
 
         query_lengths[b] = lq
         partner_lengths[b] = lp
@@ -3210,6 +3369,7 @@ def collate_struct3d_v2_batch(items: list[Struct3dV2SampleRecord]) -> dict[str, 
         "aux_cont": torch.from_numpy(aux_cont),
         "pvtopo_target": torch.from_numpy(pvtopo_target),
         "phylo_kingdom_rate": torch.from_numpy(phylo_krate),
+        "phys_ddg_target": torch.from_numpy(phys_ddg_target),
     }
 
 
@@ -3819,6 +3979,7 @@ def compute_v2_tower_losses(
         aux_phylo_rate = _zero_grad_scalar(h_i)
         aux_burial_hse = _zero_grad_scalar(h_i)
         aux_dssp_ss = _zero_grad_scalar(h_i)
+        aux_phys_ddg = _zero_grad_scalar(h_i)
 
         if outputs.aux:
             aux = outputs.aux
@@ -3940,6 +4101,28 @@ def compute_v2_tower_losses(
                 mf = m_ss.to(torch.float32)
                 aux_dssp_ss = (ss_ce * mf).sum() / mf.sum().clamp_min(1.0)
 
+            if weights.w_aux_phys_ddg > 0.0 and "phys_ddg_pred" in aux and "phys_ddg_target" in batch:
+                phys_raw = batch["phys_ddg_target"].to(device=device, dtype=torch.float32)
+                if "coord_mask" in batch:
+                    cm_q = batch["coord_mask"][:, : res_mask.shape[1]].to(device=device, dtype=torch.bool)
+                elif "coord_mask_3d" in batch:
+                    cm_q = batch["coord_mask_3d"].to(device=device, dtype=torch.bool)
+                else:
+                    cm_q = res_mask
+                m_ddg = (
+                    res_mask
+                    & cm_q
+                    & ((aux_flags & int(AuxPresenceFlags.HAS_PHYS_DDG)) != 0).unsqueeze(1)
+                    & torch.all(torch.isfinite(phys_raw), dim=-1)
+                )
+                ddgm = m_ddg.unsqueeze(-1)
+                safe_ddg = torch.where(ddgm, phys_raw, torch.zeros_like(phys_raw)).clamp(-20.0, 20.0)
+                lmap = F.smooth_l1_loss(
+                    aux["phys_ddg_pred"].to(torch.float32), safe_ddg, beta=0.5, reduction="none"
+                )
+                mf = ddgm.to(torch.float32)
+                aux_phys_ddg = (lmap * mf).sum() / (mf.sum() * float(NUM_AA_CHANNELS)).clamp_min(1.0)
+
         total = (
             weighted_wt
             + weights.w_homolog_nll * potts_homolog_nll
@@ -3956,6 +4139,7 @@ def compute_v2_tower_losses(
             + weights.w_aux_phylo_rate * aux_phylo_rate
             + weights.w_aux_burial_hse * aux_burial_hse
             + weights.w_aux_dssp_ss * aux_dssp_ss
+            + weights.w_aux_phys_ddg * aux_phys_ddg
         )
         return V2LossBreakdown(
             total=total,
@@ -3974,6 +4158,7 @@ def compute_v2_tower_losses(
             aux_phylo_rate=aux_phylo_rate,
             aux_burial_hse=aux_burial_hse,
             aux_dssp_ss=aux_dssp_ss,
+            aux_phys_ddg=aux_phys_ddg,
         )
 
 
@@ -4420,9 +4605,11 @@ def load_v2_tower_checkpoint_for_eval(
         device = torch.device(device_str)
 
     raw_cfg = payload["model_config"]
-    if arch == STRUCT3D_V2_MODEL_ARCH:
+    if arch in (STRUCT3D_V2_MODEL_ARCH, STRUCT3D_V3_MODEL_ARCH):
         cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config = Struct3dTowerV2Config.from_dict(raw_cfg)
-        model: Struct3dTowerV2 | EvoTowerV2 | EvoTowerV4 = Struct3dTowerV2(cfg)
+        model: Struct3dTowerV2 | EvoTowerV2 | EvoTowerV4 = (
+            Struct3dTowerV3(cfg) if cfg.use_gnm_dynamics else Struct3dTowerV2(cfg)
+        )
         tower_kind = IndependentTowerKind.STRUCT_3D
     elif arch == EVO_V4_MODEL_ARCH:
         cfg = EvoTowerV4Config.from_dict(raw_cfg)
@@ -4442,7 +4629,7 @@ def load_v2_tower_checkpoint_for_eval(
 
     sd = clean_v2_state_dict(raw_sd)
     missing, unexpected = model.load_state_dict(sd, strict=False)
-    non_aux_missing = [k for k in missing if not k.startswith("aux_") and ".aux_" not in k]
+    non_aux_missing = [k for k in missing if not _is_v2_aux_param_name(k)]
     if non_aux_missing or unexpected:
         raise ValueError(
             f"V2 tower checkpoint mismatch ({arch}): missing={non_aux_missing}, unexpected={unexpected}"
@@ -4628,20 +4815,20 @@ class EvoTowerV4Config:
     max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS
     dropout: float = 0.1
     ln_eps: float = PVVEP_DEFAULT_LN_EPS
-    j_low_rank: int = PVVEP04_DEFAULT_J_LOW_RANK  # 8
-    hopfield_rank: int = PVVEP04_DEFAULT_HOPFIELD_RANK  # 8
-    pssm_skip_eps: float = PVVEP04_DEFAULT_PSSM_SKIP_EPS  # 1e-3
-    pssm_skip_max_scale: float = PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE  # 2.0
-    pssm_skip_hidden: int = PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN  # 16
-    clade_skip_max_scale: float = PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE  # 2.0
-    clade_skip_hidden: int = PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN  # 16
-    boltz_skip_max_scale: float = PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE  # 3.0
-    boltz_skip_hidden: int = PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN  # 16
+    j_low_rank: int = PVVEP05_DEFAULT_J_LOW_RANK  # 8
+    hopfield_rank: int = PVVEP05_DEFAULT_HOPFIELD_RANK  # 8
+    pssm_skip_eps: float = PVVEP05_DEFAULT_PSSM_SKIP_EPS  # 1e-3
+    pssm_skip_max_scale: float = PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE  # 2.0
+    pssm_skip_hidden: int = PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN  # 16
+    clade_skip_max_scale: float = PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE  # 2.0
+    clade_skip_hidden: int = PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN  # 16
+    boltz_skip_max_scale: float = PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE  # 3.0
+    boltz_skip_hidden: int = PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN  # 16
     use_gauss_dca_skip: bool = False  # False = Arm A, True = Arm B
-    gauss_dca_skip_hidden: int = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN  # 16
-    gauss_dca_skip_max_scale: float = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE  # 1.0
-    ctmc_k: float = PVVEP04_DEFAULT_CTMC_K  # 16.0
-    js_shrink_k: float = PVVEP04_DEFAULT_JS_SHRINK_K  # 64.0
+    gauss_dca_skip_hidden: int = PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN  # 16
+    gauss_dca_skip_max_scale: float = PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE  # 1.0
+    ctmc_k: float = PVVEP05_DEFAULT_CTMC_K  # 16.0
+    js_shrink_k: float = PVVEP05_DEFAULT_JS_SHRINK_K  # 64.0
     use_priv3d_aux: bool = True
 
     def __post_init__(self) -> None:
@@ -4691,12 +4878,12 @@ class EvoTowerV4Config:
         k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS,
         max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
         dropout: float = 0.1,
-        j_low_rank: int = PVVEP04_DEFAULT_J_LOW_RANK,
-        hopfield_rank: int = PVVEP04_DEFAULT_HOPFIELD_RANK,
+        j_low_rank: int = PVVEP05_DEFAULT_J_LOW_RANK,
+        hopfield_rank: int = PVVEP05_DEFAULT_HOPFIELD_RANK,
         use_gauss_dca_skip: bool = False,
         use_priv3d_aux: bool = True,
-        ctmc_k: float = PVVEP04_DEFAULT_CTMC_K,
-        js_shrink_k: float = PVVEP04_DEFAULT_JS_SHRINK_K,
+        ctmc_k: float = PVVEP05_DEFAULT_CTMC_K,
+        js_shrink_k: float = PVVEP05_DEFAULT_JS_SHRINK_K,
     ) -> EvoTowerV4Config:
         return cls(
             hidden_dim=hidden_dim,
@@ -4722,7 +4909,7 @@ class EvoTowerV4Config:
 
     @property
     def edge_in_dim(self) -> int:
-        return compute_pvvep04_evo_edge_in_dim(self.max_rel_pos)
+        return compute_pvvep05_evo_edge_in_dim(self.max_rel_pos)
 
     def as_mpnn_cfg(self) -> VepModelConfig:
         return VepModelConfig(
@@ -4783,22 +4970,22 @@ class EvoTowerV4Config:
             max_rel_pos=int(data["max_rel_pos"]),
             dropout=float(data.get("dropout", 0.1)),
             ln_eps=float(data.get("ln_eps", PVVEP_DEFAULT_LN_EPS)),
-            j_low_rank=int(data.get("j_low_rank", PVVEP04_DEFAULT_J_LOW_RANK)),
-            hopfield_rank=int(data.get("hopfield_rank", PVVEP04_DEFAULT_HOPFIELD_RANK)),
-            pssm_skip_eps=float(data.get("pssm_skip_eps", PVVEP04_DEFAULT_PSSM_SKIP_EPS)),
-            pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE)),
-            pssm_skip_hidden=int(data.get("pssm_skip_hidden", PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN)),
-            clade_skip_max_scale=float(data.get("clade_skip_max_scale", PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE)),
-            clade_skip_hidden=int(data.get("clade_skip_hidden", PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN)),
-            boltz_skip_max_scale=float(data.get("boltz_skip_max_scale", PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE)),
-            boltz_skip_hidden=int(data.get("boltz_skip_hidden", PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN)),
+            j_low_rank=int(data.get("j_low_rank", PVVEP05_DEFAULT_J_LOW_RANK)),
+            hopfield_rank=int(data.get("hopfield_rank", PVVEP05_DEFAULT_HOPFIELD_RANK)),
+            pssm_skip_eps=float(data.get("pssm_skip_eps", PVVEP05_DEFAULT_PSSM_SKIP_EPS)),
+            pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE)),
+            pssm_skip_hidden=int(data.get("pssm_skip_hidden", PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN)),
+            clade_skip_max_scale=float(data.get("clade_skip_max_scale", PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE)),
+            clade_skip_hidden=int(data.get("clade_skip_hidden", PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN)),
+            boltz_skip_max_scale=float(data.get("boltz_skip_max_scale", PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE)),
+            boltz_skip_hidden=int(data.get("boltz_skip_hidden", PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN)),
             use_gauss_dca_skip=bool(data.get("use_gauss_dca_skip", False)),
-            gauss_dca_skip_hidden=int(data.get("gauss_dca_skip_hidden", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
+            gauss_dca_skip_hidden=int(data.get("gauss_dca_skip_hidden", PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
             gauss_dca_skip_max_scale=float(
-                data.get("gauss_dca_skip_max_scale", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE)
+                data.get("gauss_dca_skip_max_scale", PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE)
             ),
-            ctmc_k=float(data.get("ctmc_k", PVVEP04_DEFAULT_CTMC_K)),
-            js_shrink_k=float(data.get("js_shrink_k", PVVEP04_DEFAULT_JS_SHRINK_K)),
+            ctmc_k=float(data.get("ctmc_k", PVVEP05_DEFAULT_CTMC_K)),
+            js_shrink_k=float(data.get("js_shrink_k", PVVEP05_DEFAULT_JS_SHRINK_K)),
             use_priv3d_aux=bool(data.get("use_priv3d_aux", True)),
         )
 

@@ -34,21 +34,26 @@ from .constants import (
     ModalityRegime,
     MsaDepthTier,
     NUM_AA_CHANNELS,
-    PVVEP04_MAGIC,
+    PVVEP05_MAGIC,
+    PVVEP05_STRUCT3D_NODE_IN_DIM,
     StructureModality,
     compute_evo_v4_shell_conservation_from_node_feat_numpy,
 )
 from .dataset import PvvshdCorpus
 from .export_pvvep import (
-    MmapPvvep04Model,
+    MmapPvvep05Model,
     MmapPvvepModel,
+    compute_pvvep05_afdb_packing_c3d_numpy,
     load_checkpoint_weights_for_export,
     numpy_blend_evo_with_prod_gemme,
     numpy_infer_pvvep,
-    numpy_infer_pvvep04_evo,
-    numpy_infer_pvvep04_struct3d,
-    numpy_pvvep04_single_mutant_delta_e,
-    numpy_pvvep04_tower_rms_scale,
+    numpy_infer_pvvep05_evo,
+    numpy_infer_pvvep05_struct3d,
+    numpy_pvvep05_fuse_3d_pillar,
+    numpy_pvvep05_fuse_msa_pillar,
+    numpy_pvvep05_fuse_towers,
+    numpy_pvvep05_single_mutant_delta_e,
+    numpy_pvvep05_tower_rms_scale,
     numpy_single_mutant_delta_e,
     quarantine_struct3d_query_edges_numpy,
 )
@@ -497,7 +502,7 @@ def _load_pytorch_checkpoint_model(
             device_str=device_str,
             amp_mode=amp_mode,
         )
-    if model_arch in ("pvvep02_struct3d", "pvvep02_evo", "pvvep04_evo"):
+    if model_arch in ("pvvep02_struct3d", "pvvep05_struct3d", "pvvep02_evo", "pvvep04_evo"):
         from .model_v2 import load_v2_tower_checkpoint_for_eval
 
         return load_v2_tower_checkpoint_for_eval(
@@ -1560,10 +1565,10 @@ def evaluate_disjoint_dev(
     checkpoint_path: str | Path | None = None,
     evo_checkpoint_path: str | Path | None = None,
     pvvshd_subdir: str = "auto",
-    fusion_weight: float = 0.75,
-    fusion_mode: str = "global",
-    fusion_cons_lambda: float = 0.5,
-    fusion_gemme_alpha: float = 0.0,
+    fusion_weight: float | None = None,
+    fusion_mode: str | None = None,
+    fusion_cons_lambda: float | None = None,
+    fusion_gemme_alpha: float | None = None,
     boltz_wt_gamma0: float | None = None,
     drop_hopfield: bool = False,
     prod_gemme_npz: str | Path | None = None,
@@ -1579,9 +1584,9 @@ def evaluate_disjoint_dev(
     """Runs disjoint-dev evaluation across v1 (S669 + Disjoint ClinVar 50) and optional v2
     (`clinvar_v2_idr` + `mavedb_dms_v2` + mechanistic `PM-07/08` diagnostics) on the bimodal cohort.
 
-    Supports `.pvvep` binaries (`PVVEP01` & `PVVEP04`), `v1` / `dual_tower_v2` `.pt` checkpoints,
-    single-tower `pvvep02_struct3d` / `pvvep02_evo` / `pvvep04_evo` checkpoints, and paired
-    `pvvep02_struct3d` + `--evo-checkpoint pvvep02_evo|pvvep04_evo` WT-free RMS late fusion.
+    Supports `.pvvep` binaries (`PVVEP01` & `PVVEP05`), `v1` / `dual_tower_v2` `.pt` checkpoints,
+    single-tower `pvvep02_struct3d` / `pvvep05_struct3d` / `pvvep02_evo` / `pvvep04_evo` checkpoints, and paired
+    `pvvep02_struct3d|pvvep05_struct3d` + `--evo-checkpoint pvvep02_evo|pvvep04_evo` WT-free RMS late fusion.
     """
     if (pvvep_path is None) == (checkpoint_path is None):
         raise ValueError("Provide exactly one of `pvvep_path` or `checkpoint_path`")
@@ -1591,13 +1596,21 @@ def evaluate_disjoint_dev(
         )
     if boltz_wt_gamma0 is not None and ((not math.isfinite(float(boltz_wt_gamma0))) or float(boltz_wt_gamma0) < 0.0):
         raise ValueError(f"boltz_wt_gamma0 must be finite >= 0.0, got {boltz_wt_gamma0!r}")
-    if not math.isfinite(fusion_weight) or fusion_weight < 0.0:
+    if fusion_weight is not None and ((not math.isfinite(float(fusion_weight))) or float(fusion_weight) < 0.0):
         raise ValueError(f"fusion_weight must be finite >= 0.0, got {fusion_weight!r}")
-    if fusion_mode not in VALID_FUSION_MODES:
+    if fusion_mode is not None and fusion_mode not in VALID_FUSION_MODES:
         raise ValueError(f"fusion_mode must be one of {VALID_FUSION_MODES}, got {fusion_mode!r}")
-    if not math.isfinite(fusion_cons_lambda) or fusion_cons_lambda < 0.0 or fusion_cons_lambda > 1.0:
+    if fusion_cons_lambda is not None and (
+        (not math.isfinite(float(fusion_cons_lambda)))
+        or float(fusion_cons_lambda) < 0.0
+        or float(fusion_cons_lambda) > 1.0
+    ):
         raise ValueError(f"fusion_cons_lambda must be finite in [0.0, 1.0], got {fusion_cons_lambda!r}")
-    if not math.isfinite(fusion_gemme_alpha) or fusion_gemme_alpha < 0.0 or fusion_gemme_alpha > 1.0:
+    if fusion_gemme_alpha is not None and (
+        (not math.isfinite(float(fusion_gemme_alpha)))
+        or float(fusion_gemme_alpha) < 0.0
+        or float(fusion_gemme_alpha) > 1.0
+    ):
         raise ValueError(f"fusion_gemme_alpha must be finite in [0.0, 1.0], got {fusion_gemme_alpha!r}")
     if evo_checkpoint_path is not None and pvvep_path is not None:
         raise ValueError("--evo-checkpoint cannot be combined with --pvvep")
@@ -1616,32 +1629,70 @@ def evaluate_disjoint_dev(
     evo_model: Any = None
     torch_device: Any = None
     mmap_model: MmapPvvepModel | None = None
-    mmap_v4_model: MmapPvvep04Model | None = None
+    mmap_v5_model: MmapPvvep05Model | None = None
     graph_cfg: DualGraphConfig | None = None
     eff_boltz_gamma0: float = 0.0 if boltz_wt_gamma0 is None else float(boltz_wt_gamma0)
+    eff_fusion_weight: float = 0.75 if fusion_weight is None else float(fusion_weight)
+    eff_fusion_mode: str = "global" if fusion_mode is None else str(fusion_mode)
+    eff_fusion_cons_lambda: float = 0.5 if fusion_cons_lambda is None else float(fusion_cons_lambda)
+    eff_fusion_gemme_alpha: float = 0.0 if fusion_gemme_alpha is None else float(fusion_gemme_alpha)
+    eff_neff_ramp_k: float = 16.0
+    eff_rms_eps: float = 1.0e-6
+    eff_rms_min_scale: float = 1.0e-3
+    eff_fusion_gemme_neff_mid: float = 16.0
+    eff_fusion_gemme_gap_power: float = 0.0
+    eff_fusion_phys_ddg_alpha: float = 0.0
+    eff_fusion_msa_ic_floor: float = 1.0
+    eff_fusion_afdb_pack_k: float = 0.0
 
     dev_root_path = Path(dev_dir)
     if pvvep_path is not None:
         with Path(pvvep_path).open("rb") as _magic_fh:
             _magic8 = _magic_fh.read(8)
-        if _magic8 == PVVEP04_MAGIC:
-            mmap_v4_model = MmapPvvep04Model(pvvep_path)
-            hdr4 = mmap_v4_model.header
-            eff_boltz_gamma0 = float(hdr4.boltz_wt_gamma0) if boltz_wt_gamma0 is None else float(boltz_wt_gamma0)
+        if _magic8 == PVVEP05_MAGIC:
+            mmap_v5_model = MmapPvvep05Model(pvvep_path)
+            hdr5 = mmap_v5_model.header
+            eff_boltz_gamma0 = float(hdr5.boltz_wt_gamma0) if boltz_wt_gamma0 is None else float(boltz_wt_gamma0)
+            eff_fusion_weight = float(hdr5.fusion_weight) if fusion_weight is None else float(fusion_weight)
+            eff_fusion_mode = "c3d_gated_additive_cons" if fusion_mode is None else str(fusion_mode)
+            eff_fusion_cons_lambda = (
+                float(hdr5.fusion_cons_lambda) if fusion_cons_lambda is None else float(fusion_cons_lambda)
+            )
+            eff_fusion_gemme_alpha = (
+                float(hdr5.fusion_gemme_alpha_max) if fusion_gemme_alpha is None else float(fusion_gemme_alpha)
+            )
+            eff_neff_ramp_k = float(hdr5.neff_ramp_k)
+            eff_rms_eps = float(hdr5.rms_eps)
+            eff_rms_min_scale = float(hdr5.rms_min_scale)
+            eff_fusion_gemme_neff_mid = float(hdr5.fusion_gemme_neff_mid)
+            eff_fusion_gemme_gap_power = float(hdr5.fusion_gemme_gap_power)
+            eff_fusion_phys_ddg_alpha = float(hdr5.fusion_phys_ddg_alpha)
+            eff_fusion_msa_ic_floor = float(hdr5.fusion_msa_ic_floor)
+            eff_fusion_afdb_pack_k = float(hdr5.fusion_afdb_pack_k)
             model_meta = {
-                "backend": "pvvep04_numpy_mmap",
-                "model_arch": "pvvep04_binary",
+                "backend": "pvvep05_numpy_mmap",
+                "model_arch": "pvvep05_binary",
                 "path": str(Path(pvvep_path)),
-                "has_struct3d": hdr4.has_struct3d,
-                "has_evo": hdr4.has_evo,
-                "evo_use_gauss_dca_skip": hdr4.evo_use_gauss_dca_skip,
-                "num_members_3d": hdr4.num_members_3d,
-                "num_members_evo": hdr4.num_members_evo,
-                "fusion_weight": float(fusion_weight),
-                "fusion_mode": str(fusion_mode),
-                "fusion_cons_lambda": float(fusion_cons_lambda),
+                "has_struct3d": hdr5.has_struct3d,
+                "has_evo": hdr5.has_evo,
+                "evo_use_gauss_dca_skip": hdr5.evo_use_gauss_dca_skip,
+                "num_members_3d": hdr5.num_members_3d,
+                "num_members_evo": hdr5.num_members_evo,
+                "fusion_weight": eff_fusion_weight,
+                "fusion_mode": eff_fusion_mode,
+                "fusion_cons_lambda": eff_fusion_cons_lambda,
+                "neff_ramp_k": eff_neff_ramp_k,
+                "rms_eps": eff_rms_eps,
+                "rms_min_scale": eff_rms_min_scale,
                 "boltz_wt_gamma0": eff_boltz_gamma0,
-                "payload_sha256_hex": hdr4.payload_sha256.hex(),
+                "fusion_gemme_alpha_max": eff_fusion_gemme_alpha,
+                "fusion_gemme_neff_mid": eff_fusion_gemme_neff_mid,
+                "fusion_gemme_gap_power": eff_fusion_gemme_gap_power,
+                "fusion_phys_ddg_alpha": eff_fusion_phys_ddg_alpha,
+                "fusion_msa_ic_floor": eff_fusion_msa_ic_floor,
+                "fusion_afdb_pack_k": eff_fusion_afdb_pack_k,
+                "default_indel_mode": int(hdr5.default_indel_mode),
+                "payload_sha256_hex": hdr5.payload_sha256.hex(),
             }
             if pvvshd_subdir == "auto":
                 if (dev_root_path / "pvvshd04" / "manifest.json").is_file():
@@ -1687,9 +1738,9 @@ def evaluate_disjoint_dev(
         )
         arch = model_meta.get("model_arch")
         if evo_checkpoint_path is not None:
-            if arch != "pvvep02_struct3d":
+            if arch not in ("pvvep02_struct3d", "pvvep05_struct3d"):
                 raise ValueError(
-                    f"--evo-checkpoint requires --checkpoint with model_arch='pvvep02_struct3d', got {arch!r}"
+                    f"--evo-checkpoint requires --checkpoint with model_arch in ('pvvep02_struct3d', 'pvvep05_struct3d'), got {arch!r}"
                 )
             evo_model, _, evo_meta = _load_pytorch_checkpoint_model(
                 Path(evo_checkpoint_path),
@@ -1703,16 +1754,16 @@ def evaluate_disjoint_dev(
                 )
             model_meta = dict(model_meta)
             model_meta["backend"] = (
-                "pytorch_pvvep04_paired_late_fusion"
-                if evo_meta.get("model_arch") == "pvvep04_evo"
+                "pytorch_pvvep05_paired_late_fusion"
+                if (arch == "pvvep05_struct3d" or evo_meta.get("model_arch") == "pvvep04_evo")
                 else "pytorch_pvvep02_paired_late_fusion"
             )
-            model_meta["fusion_weight"] = float(fusion_weight)
-            model_meta["fusion_mode"] = str(fusion_mode)
-            if fusion_mode == "c3d_gated_additive_cons":
-                model_meta["fusion_cons_lambda"] = float(fusion_cons_lambda)
-            if fusion_gemme_alpha > 0.0:
-                model_meta["fusion_gemme_alpha"] = float(fusion_gemme_alpha)
+            model_meta["fusion_weight"] = eff_fusion_weight
+            model_meta["fusion_mode"] = eff_fusion_mode
+            if eff_fusion_mode == "c3d_gated_additive_cons":
+                model_meta["fusion_cons_lambda"] = eff_fusion_cons_lambda
+            if eff_fusion_gemme_alpha > 0.0:
+                model_meta["fusion_gemme_alpha"] = eff_fusion_gemme_alpha
             if evo_meta.get("model_arch") == "pvvep04_evo":
                 model_meta["boltz_wt_gamma0"] = eff_boltz_gamma0
             model_meta["evo_model"] = evo_meta
@@ -1726,7 +1777,7 @@ def evaluate_disjoint_dev(
                 if evo_model is not None
                 else arch
             )
-            if evo_arch_eff == "pvvep04_evo":
+            if evo_arch_eff == "pvvep04_evo" or arch == "pvvep05_struct3d":
                 if (dev_root_path / "pvvshd04" / "manifest.json").is_file():
                     resolved_subdir = "pvvshd04"
                 elif (dev_root_path / "pvvshd03" / "manifest.json").is_file():
@@ -1761,7 +1812,7 @@ def evaluate_disjoint_dev(
         else:
             resolved_subdir = pvvshd_subdir
 
-        if arch not in ("pvvep02_struct3d", "pvvep02_evo", "pvvep04_evo"):
+        if arch not in ("pvvep02_struct3d", "pvvep05_struct3d", "pvvep02_evo", "pvvep04_evo"):
             ref_cfg = model_meta["model_config"]
             graph_cfg = DualGraphConfig.for_k(
                 k_neighbors=int(ref_cfg["k_neighbors"]),
@@ -1774,30 +1825,30 @@ def evaluate_disjoint_dev(
     except Exception:
         if mmap_model is not None:
             mmap_model.close()
-        if mmap_v4_model is not None:
-            mmap_v4_model.close()
+        if mmap_v5_model is not None:
+            mmap_v5_model.close()
         raise
 
     arch = model_meta.get("model_arch")
-    is_pvvep04_bin = mmap_v4_model is not None
-    is_v2_paired = (arch == "pvvep02_struct3d") and (evo_model is not None)
-    is_v2_single_3d = (arch == "pvvep02_struct3d") and (evo_model is None)
+    is_pvvep05_bin = mmap_v5_model is not None
+    is_v2_paired = (arch in ("pvvep02_struct3d", "pvvep05_struct3d")) and (evo_model is not None)
+    is_v2_single_3d = (arch in ("pvvep02_struct3d", "pvvep05_struct3d")) and (evo_model is None)
     is_v2_single_evo = arch in ("pvvep02_evo", "pvvep04_evo")
     is_evo_v4_active = (
-        is_pvvep04_bin
+        is_pvvep05_bin
         or arch == "pvvep04_evo"
         or (evo_model is not None and (model_meta.get("evo_model") or {}).get("model_arch") == "pvvep04_evo")
     )
-    is_v2 = is_v2_paired or is_v2_single_3d or is_v2_single_evo or is_pvvep04_bin
+    is_v2 = is_v2_paired or is_v2_single_3d or is_v2_single_evo or is_pvvep05_bin
     is_dual_tower = arch == "dual_tower_v2"
 
-    if is_pvvep04_bin:
-        assert mmap_v4_model is not None
-        h4 = mmap_v4_model.header
-        if h4.has_struct3d and h4.has_evo:
+    if is_pvvep05_bin:
+        assert mmap_v5_model is not None
+        h5 = mmap_v5_model.header
+        if h5.has_struct3d and h5.has_evo:
             evaluated_regimes: tuple[str, ...] = ("3d_plus_msa", "3d_only", "msa_only")
             single_tower_mode = False
-        elif h4.has_struct3d:
+        elif h5.has_struct3d:
             evaluated_regimes = ("3d_only",)
             single_tower_mode = True
         else:
@@ -1830,7 +1881,7 @@ def evaluate_disjoint_dev(
     v2_c3d_additive_weights_fn: Any = None
     v2_c3d_additive_cons_weights_fn: Any = None
     v2_shell_cons_fn: Any = None
-    s3d_v4_cfg_obj: Any = None
+    s3d_v5_cfg_obj: Any = None
     evo_v4_cfg_obj: Any = None
     if is_v2:
         from .model_v2 import (
@@ -1846,40 +1897,41 @@ def evaluate_disjoint_dev(
             score_independent_v2_late_fusion as v2_fuse_fn,
             score_struct3d_v2_samples_with_rms as v2_score_3d,
         )
-        if is_pvvep04_bin:
-            assert mmap_v4_model is not None
-            h4 = mmap_v4_model.header
-            if h4.has_struct3d:
-                s3d_v4_cfg_obj = Struct3dTowerV2Config(
-                    hidden_dim=h4.s3d_hidden_dim,
-                    msg_dim=h4.s3d_msg_dim,
-                    ffn_dim=h4.s3d_ffn_dim,
-                    j_head_hidden=h4.s3d_j_head_hidden,
-                    global_ctx_bottleneck=h4.s3d_global_ctx_bottleneck,
-                    num_layers=h4.s3d_num_layers,
-                    k_neighbors=h4.s3d_k_neighbors,
-                    partner_k_neighbors=h4.s3d_partner_k_neighbors,
-                    max_partner_nodes=h4.s3d_max_partner_nodes,
-                    num_rbf=h4.s3d_num_rbf,
-                    max_rel_pos=h4.s3d_max_rel_pos,
-                    ln_eps=h4.s3d_ln_eps,
+        if is_pvvep05_bin:
+            assert mmap_v5_model is not None
+            h5 = mmap_v5_model.header
+            if h5.has_struct3d:
+                s3d_v5_cfg_obj = Struct3dTowerV2Config(
+                    hidden_dim=h5.s3d_hidden_dim,
+                    msg_dim=h5.s3d_msg_dim,
+                    ffn_dim=h5.s3d_ffn_dim,
+                    j_head_hidden=h5.s3d_j_head_hidden,
+                    global_ctx_bottleneck=h5.s3d_global_ctx_bottleneck,
+                    num_layers=h5.s3d_num_layers,
+                    k_neighbors=h5.s3d_k_neighbors,
+                    partner_k_neighbors=h5.s3d_partner_k_neighbors,
+                    max_partner_nodes=h5.s3d_max_partner_nodes,
+                    num_rbf=h5.s3d_num_rbf,
+                    max_rel_pos=h5.s3d_max_rel_pos,
+                    ln_eps=h5.s3d_ln_eps,
+                    use_gnm_dynamics=(h5.s3d_node_in_dim == PVVEP05_STRUCT3D_NODE_IN_DIM),
                 )
-            if h4.has_evo:
+            if h5.has_evo:
                 evo_v4_cfg_obj = EvoTowerV4Config(
-                    hidden_dim=h4.evo_hidden_dim,
-                    msg_dim=h4.evo_msg_dim,
-                    ffn_dim=h4.evo_ffn_dim,
-                    j_head_hidden=h4.evo_j_head_hidden,
-                    global_ctx_bottleneck=h4.evo_global_ctx_bottleneck,
-                    num_layers=h4.evo_num_layers,
-                    k_neighbors=h4.evo_k_neighbors,
-                    max_rel_pos=h4.evo_max_rel_pos,
-                    ln_eps=h4.evo_ln_eps,
-                    j_low_rank=h4.evo_j_low_rank,
-                    hopfield_rank=h4.evo_hopfield_rank,
-                    use_gauss_dca_skip=h4.evo_use_gauss_dca_skip,
-                    ctmc_k=h4.evo_ctmc_k,
-                    js_shrink_k=h4.evo_js_shrink_k,
+                    hidden_dim=h5.evo_hidden_dim,
+                    msg_dim=h5.evo_msg_dim,
+                    ffn_dim=h5.evo_ffn_dim,
+                    j_head_hidden=h5.evo_j_head_hidden,
+                    global_ctx_bottleneck=h5.evo_global_ctx_bottleneck,
+                    num_layers=h5.evo_num_layers,
+                    k_neighbors=h5.evo_k_neighbors,
+                    max_rel_pos=h5.evo_max_rel_pos,
+                    ln_eps=h5.evo_ln_eps,
+                    j_low_rank=h5.evo_j_low_rank,
+                    hopfield_rank=h5.evo_hopfield_rank,
+                    use_gauss_dca_skip=h5.evo_use_gauss_dca_skip,
+                    ctmc_k=h5.evo_ctmc_k,
+                    js_shrink_k=h5.evo_js_shrink_k,
                     use_priv3d_aux=False,
                 )
 
@@ -1887,6 +1939,11 @@ def evaluate_disjoint_dev(
     high_neff_accs: set[str] = set()
     neff_by_acc: dict[str, float] = {}
     c3d_by_acc: dict[str, np.ndarray] = {}
+    coord_mask_by_acc: dict[str, np.ndarray] = {}
+    phys_ddg_by_acc: dict[str, np.ndarray] = {}
+    gap_frac_by_acc: dict[str, np.ndarray] = {}
+    shell_cons_by_acc: dict[str, np.ndarray] = {}
+    has_msa_col_by_acc: dict[str, np.ndarray] = {}
     idr_accs: set[str] = set()
     local_fusion_weights_by_acc: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     samples_by_regime: dict[str, list[Any]] = {r: [] for r in evaluated_regimes}
@@ -1918,17 +1975,18 @@ def evaluate_disjoint_dev(
                         high_neff_accs.add(acc)
 
                     # Extract per-residue c_3d & AFDB multi-domain IDR status for PM-08 diagnostics
-                    cm = (np.asarray(view.coord_mask_u8, dtype=np.float32) > 0.5).astype(np.float32)
+                    cm_bool = np.asarray(view.coord_mask_u8, dtype=np.uint8) > 0
+                    cm = cm_bool.astype(np.float32)
                     modality = int(view.record["modality"])
+                    q_raw_arr: np.ndarray | None = None
                     if modality == int(StructureModality.ALPHAFOLD) and view.coord_qual_f16 is not None:
-                        q_raw = np.nan_to_num(
+                        q_raw_arr = np.nan_to_num(
                             np.asarray(view.coord_qual_f16, dtype=np.float32),
                             nan=0.0,
                             posinf=100.0,
                             neginf=0.0,
                         )
-                        c3d = cm * np.clip(q_raw / 100.0, 0.0, 1.0)
-                        valid_q = q_raw[cm > 0.5]
+                        valid_q = q_raw_arr[cm_bool]
                         if valid_q.size > 0:
                             q_clip = np.clip(valid_q, 0.0, 100.0)
                             q_std = float(q_clip.std())
@@ -1936,6 +1994,30 @@ def evaluate_disjoint_dev(
                             frac_hi = float((q_clip >= 70.0).mean())
                             if q_std >= 15.0 or (frac_lo >= 0.15 and frac_hi >= 0.15):
                                 idr_accs.add(acc)
+                    if is_pvvep05_bin:
+                        coords_raw = view.coord_n_ca_c_o_f32
+                        if coords_raw is not None:
+                            coords_f32 = np.asarray(coords_raw, dtype=np.float32).reshape(len(cm_bool), 4, 3)
+                            valid_12 = cm_bool & np.all(np.isfinite(coords_f32.reshape(len(cm_bool), 12)), axis=-1)
+                            ca_xyz = coords_f32[:, 1, :]
+                        else:
+                            valid_12 = cm_bool.copy()
+                            ca_xyz = None
+                        coord_mask_by_acc[acc] = valid_12
+                        c3d = compute_pvvep05_afdb_packing_c3d_numpy(
+                            ca_xyz,
+                            valid_12,
+                            modality=modality,
+                            plddt=q_raw_arr,
+                            fusion_afdb_pack_k=eff_fusion_afdb_pack_k,
+                        )
+                        if (flags & int(AuxPresenceFlags.HAS_PHYS_DDG)) != 0 and view.phys_ddg_f16 is not None:
+                            phys_ddg_by_acc[acc] = np.asarray(view.phys_ddg_f16, dtype=np.float32)
+                        sc_full_v5 = view.tier_scalars_f16(MsaDepthTier.FULL)
+                        if sc_full_v5 is not None:
+                            gap_frac_by_acc[acc] = np.asarray(sc_full_v5[:, 2], dtype=np.float32)
+                    elif q_raw_arr is not None:
+                        c3d = cm * np.clip(q_raw_arr / 100.0, 0.0, 1.0)
                     else:
                         c3d = cm
                     c3d_by_acc[acc] = c3d
@@ -1944,20 +2026,20 @@ def evaluate_disjoint_dev(
                         need_3d_sample = (
                             is_v2_paired
                             or is_v2_single_3d
-                            or (is_pvvep04_bin and s3d_v4_cfg_obj is not None)
+                            or (is_pvvep05_bin and s3d_v5_cfg_obj is not None)
                         )
                         need_evo_sample = (
                             is_v2_paired
                             or is_v2_single_evo
-                            or (is_pvvep04_bin and evo_v4_cfg_obj is not None)
+                            or (is_pvvep05_bin and evo_v4_cfg_obj is not None)
                         )
                         need_paired_fusion = (
                             is_v2_paired
-                            or (is_pvvep04_bin and s3d_v4_cfg_obj is not None and evo_v4_cfg_obj is not None)
+                            or (is_pvvep05_bin and s3d_v5_cfg_obj is not None and evo_v4_cfg_obj is not None)
                         )
                         built_evo_rec: Any = None
                         if need_3d_sample:
-                            s3d_cfg_use = s3d_v4_cfg_obj if is_pvvep04_bin else torch_model.cfg
+                            s3d_cfg_use = s3d_v5_cfg_obj if is_pvvep05_bin else torch_model.cfg
                             v2_samples_3d.append(
                                 v2_build_3d(
                                     view,
@@ -1972,7 +2054,7 @@ def evaluate_disjoint_dev(
                             if is_evo_v4_active:
                                 evo_cfg_use = (
                                     evo_v4_cfg_obj
-                                    if is_pvvep04_bin
+                                    if is_pvvep05_bin
                                     else (evo_model.cfg if is_v2_paired else torch_model.cfg)
                                 )
                                 built_evo_rec = v4_build_evo(
@@ -1991,8 +2073,13 @@ def evaluate_disjoint_dev(
                                     dropout_cfg=drop_cfg,
                                 )
                             v2_samples_evo.append(built_evo_rec)
+                            if is_pvvep05_bin and built_evo_rec is not None:
+                                shell_cons_by_acc[acc] = compute_evo_v4_shell_conservation_from_node_feat_numpy(
+                                    built_evo_rec.node_feat
+                                )
+                                has_msa_col_by_acc[acc] = np.asarray(built_evo_rec.node_feat[:, 115] > 0.5, dtype=np.bool_)
 
-                        if need_paired_fusion and fusion_mode == "per_residue_convex":
+                        if need_paired_fusion and not is_pvvep05_bin and eff_fusion_mode == "per_residue_convex":
                             sc_full = view.tier_scalars_f16(MsaDepthTier.FULL)
                             gap_f = sc_full[:, 2] if sc_full is not None else None
                             local_fusion_weights_by_acc[acc] = v2_local_weights_fn(
@@ -2002,18 +2089,18 @@ def evaluate_disjoint_dev(
                                 gap_frac=gap_f,
                                 n_eff_full=neff_by_acc[acc],
                                 has_msa=True,
-                                fusion_weight=fusion_weight,
+                                fusion_weight=eff_fusion_weight,
                             )
-                        elif need_paired_fusion and fusion_mode == "c3d_gated_additive":
+                        elif need_paired_fusion and not is_pvvep05_bin and eff_fusion_mode == "c3d_gated_additive":
                             local_fusion_weights_by_acc[acc] = v2_c3d_additive_weights_fn(
                                 coord_mask=view.coord_mask_u8,
                                 coord_qual_f16=view.coord_qual_f16,
                                 modality=modality,
                                 n_eff_full=neff_by_acc[acc],
                                 has_msa=True,
-                                fusion_weight=fusion_weight,
+                                fusion_weight=eff_fusion_weight,
                             )
-                        elif need_paired_fusion and fusion_mode == "c3d_gated_additive_cons":
+                        elif need_paired_fusion and not is_pvvep05_bin and eff_fusion_mode == "c3d_gated_additive_cons":
                             shell_cons = (
                                 compute_evo_v4_shell_conservation_from_node_feat_numpy(built_evo_rec.node_feat)
                                 if (is_evo_v4_active and built_evo_rec is not None)
@@ -2026,8 +2113,8 @@ def evaluate_disjoint_dev(
                                 shell_cons=shell_cons,
                                 n_eff_full=neff_by_acc[acc],
                                 has_msa=True,
-                                fusion_weight=fusion_weight,
-                                fusion_cons_lambda=fusion_cons_lambda,
+                                fusion_weight=eff_fusion_weight,
+                                fusion_cons_lambda=eff_fusion_cons_lambda,
                             )
                     else:
                         assert graph_cfg is not None
@@ -2179,16 +2266,18 @@ def evaluate_disjoint_dev(
             sigma_3d_map: dict[str, float] = {}
             smap_evo: dict[str, tuple[np.ndarray, np.ndarray]] = {}
             sigma_evo_map: dict[str, float] = {}
-            use_conf_rms = fusion_mode in ("c3d_gated_additive", "c3d_gated_additive_cons")
+            use_conf_rms = eff_fusion_mode in ("c3d_gated_additive", "c3d_gated_additive_cons")
 
-            if is_pvvep04_bin:
-                assert mmap_v4_model is not None
-                h4 = mmap_v4_model.header
-                if h4.has_struct3d:
+            if is_pvvep05_bin:
+                assert mmap_v5_model is not None
+                h5 = mmap_v5_model.header
+                raw_de_3d: dict[str, np.ndarray] = {}
+                raw_de_evo: dict[str, np.ndarray] = {}
+                if h5.has_struct3d:
                     t_3d = time.perf_counter()
                     for s in v2_samples_3d:
-                        h_np, j_np, _, _ = numpy_infer_pvvep04_struct3d(
-                            mmap_v4_model,
+                        h_np, j_np, _, _ = numpy_infer_pvvep05_struct3d(
+                            mmap_v5_model,
                             base_node_feat=s.base_node_feat,
                             coord_n_ca_c_o=s.coord_n_ca_c_o,
                             coord_mask=s.coord_mask,
@@ -2206,24 +2295,36 @@ def evaluate_disjoint_dev(
                             rev_edge_slot=s.rev_edge_slot,
                             same_chain=s.same_chain,
                             query_len=s.query_len,
-                            k_query=h4.s3d_k_neighbors,
+                            k_query=h5.s3d_k_neighbors,
                         )
-                        cond_3d, de_3d = numpy_pvvep04_single_mutant_delta_e(h_np, j_np, nbr_q, em_q, s.aa_u8)
-                        sw_3d = c3d_by_acc.get(s.accession) if use_conf_rms else None
-                        sig_3d = numpy_pvvep04_tower_rms_scale(
-                            cond_3d, site_weights=sw_3d, eps=h4.rms_eps, min_scale=h4.rms_min_scale
+                        cond_3d, de_3d = numpy_pvvep05_single_mutant_delta_e(h_np, j_np, nbr_q, em_q, s.aa_u8)
+                        c3d_acc = c3d_by_acc[s.accession]
+                        sw_3d = c3d_acc if use_conf_rms else None
+                        sig_3d = numpy_pvvep05_tower_rms_scale(
+                            cond_3d, site_weights=sw_3d, eps=eff_rms_eps, min_scale=eff_rms_min_scale
                         )
-                        smap_3d[s.accession] = (de_3d, s.aa_u8.copy())
+                        s_3d_pillar, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+                            de_3d,
+                            c_3d=c3d_acc,
+                            coord_mask=coord_mask_by_acc[s.accession],
+                            phys_ddg=phys_ddg_by_acc.get(s.accession),
+                            fusion_phys_ddg_alpha=eff_fusion_phys_ddg_alpha,
+                            rms_eps=eff_rms_eps,
+                            rms_min_scale=eff_rms_min_scale,
+                            sigma_3d=sig_3d,
+                        )
+                        raw_de_3d[s.accession] = de_3d
+                        smap_3d[s.accession] = (s_3d_pillar, s.aa_u8.copy())
                         sigma_3d_map[s.accession] = sig_3d
                     dt_3d = time.perf_counter() - t_3d
                     regime_score_maps["3d_only"] = smap_3d
                     regime_results["3d_only"] = _pack_regime_result(smap_3d, dt_3d)
 
-                if h4.has_evo:
+                if h5.has_evo:
                     t_evo = time.perf_counter()
                     for s in v2_samples_evo:
-                        h_np, j_np, hop_w, hop_g, _, _ = numpy_infer_pvvep04_evo(
-                            mmap_v4_model,
+                        h_np, j_np, hop_w, hop_g, _, _ = numpy_infer_pvvep05_evo(
+                            mmap_v5_model,
                             node_feat=s.node_feat,
                             nbr_idx=s.nbr_idx,
                             edge_mask=s.edge_mask,
@@ -2237,7 +2338,7 @@ def evaluate_disjoint_dev(
                             gdca_k_rev=s.gdca_k_rev,
                             gdca_j=s.gdca_j,
                         )
-                        cond_e, de_e = numpy_pvvep04_single_mutant_delta_e(
+                        cond_e, de_e = numpy_pvvep05_single_mutant_delta_e(
                             h_np,
                             j_np,
                             s.nbr_idx,
@@ -2246,36 +2347,61 @@ def evaluate_disjoint_dev(
                             hopfield_w=None if drop_hopfield else hop_w,
                             hopfield_gamma_eff=None if drop_hopfield else hop_g,
                         )
-                        sw_e = (s.node_feat[:, 115] > 0.5).astype(np.float32) if use_conf_rms else None
-                        sig_e = numpy_pvvep04_tower_rms_scale(
-                            cond_e, site_weights=sw_e, eps=h4.rms_eps, min_scale=h4.rms_min_scale
+                        hmc_acc = has_msa_col_by_acc.get(s.accession, s.node_feat[:, 115] > 0.5)
+                        sw_e = hmc_acc.astype(np.float32) if use_conf_rms else None
+                        sig_e = numpy_pvvep05_tower_rms_scale(
+                            cond_e, site_weights=sw_e, eps=eff_rms_eps, min_scale=eff_rms_min_scale
                         )
-                        smap_evo[s.accession] = (de_e, s.aa_u8.copy())
+                        s_msa_pillar, _, _, _ = numpy_pvvep05_fuse_msa_pillar(
+                            de_e,
+                            has_msa_col=hmc_acc,
+                            neff=neff_by_acc.get(s.accession, 0.0),
+                            gap_frac=gap_frac_by_acc.get(s.accession),
+                            prod_gemme_delta_e=prod_gemme_by_acc.get(s.accession),
+                            fusion_gemme_alpha_max=eff_fusion_gemme_alpha,
+                            fusion_gemme_neff_mid=eff_fusion_gemme_neff_mid,
+                            fusion_gemme_gap_power=eff_fusion_gemme_gap_power,
+                            rms_eps=eff_rms_eps,
+                            rms_min_scale=eff_rms_min_scale,
+                            sigma_evo=sig_e,
+                        )
+                        raw_de_evo[s.accession] = de_e
+                        smap_evo[s.accession] = (s_msa_pillar, s.aa_u8.copy())
                         sigma_evo_map[s.accession] = sig_e
                     dt_evo = time.perf_counter() - t_evo
                     regime_score_maps["msa_only"] = smap_evo
                     regime_results["msa_only"] = _pack_regime_result(smap_evo, dt_evo)
 
-                if h4.has_struct3d and h4.has_evo:
+                if h5.has_struct3d and h5.has_evo:
                     t_fus = time.perf_counter()
                     smap_dual: dict[str, tuple[np.ndarray, np.ndarray]] = {}
                     for acc in sorted(bimodal_accs):
-                        de_3d, aa_u8 = smap_3d[acc]
-                        de_evo, _ = smap_evo[acc]
-                        alpha_3d, beta_evo = local_fusion_weights_by_acc.get(acc, (None, None))
-                        de_dual = v2_fuse_fn(
-                            de_3d,
-                            sigma_3d_map[acc],
-                            de_evo,
-                            sigma_evo_map[acc],
-                            neff_by_acc.get(acc, 0.0),
-                            True,
-                            fusion_weight=fusion_weight,
-                            fusion_mode=fusion_mode,
-                            alpha_3d=alpha_3d,
-                            beta_evo=beta_evo,
+                        _, aa_u8 = smap_3d[acc]
+                        fused_v5 = numpy_pvvep05_fuse_towers(
+                            de_3d=raw_de_3d[acc],
+                            de_evo=raw_de_evo[acc],
+                            c_3d=c3d_by_acc[acc],
+                            coord_mask=coord_mask_by_acc[acc],
+                            phys_ddg=phys_ddg_by_acc.get(acc),
+                            shell_cons=shell_cons_by_acc.get(acc),
+                            has_msa_col=has_msa_col_by_acc.get(acc),
+                            gap_frac=gap_frac_by_acc.get(acc),
+                            prod_gemme_delta_e=prod_gemme_by_acc.get(acc),
+                            neff=neff_by_acc.get(acc, 0.0),
+                            fusion_weight=eff_fusion_weight,
+                            neff_ramp_k=eff_neff_ramp_k,
+                            rms_eps=eff_rms_eps,
+                            rms_min_scale=eff_rms_min_scale,
+                            fusion_cons_lambda=eff_fusion_cons_lambda,
+                            fusion_gemme_alpha_max=eff_fusion_gemme_alpha,
+                            fusion_gemme_neff_mid=eff_fusion_gemme_neff_mid,
+                            fusion_gemme_gap_power=eff_fusion_gemme_gap_power,
+                            fusion_phys_ddg_alpha=eff_fusion_phys_ddg_alpha,
+                            fusion_msa_ic_floor=eff_fusion_msa_ic_floor,
+                            sigma_3d=sigma_3d_map[acc],
+                            sigma_evo=sigma_evo_map[acc],
                         )
-                        smap_dual[acc] = (np.asarray(de_dual, dtype=np.float32), aa_u8)
+                        smap_dual[acc] = (np.asarray(fused_v5["fused_single_de"], dtype=np.float32), aa_u8)
                     dt_fus = time.perf_counter() - t_fus
                     regime_score_maps["3d_plus_msa"] = smap_dual
                     regime_results["3d_plus_msa"] = _pack_regime_result(smap_dual, dt_fus)
@@ -2288,7 +2414,7 @@ def evaluate_disjoint_dev(
                         v2_samples_3d,
                         amp_mode=amp,
                         max_tokens=max_tokens,
-                        fusion_mode=fusion_mode,
+                        fusion_mode=eff_fusion_mode,
                     )
                     dt_3d = time.perf_counter() - t_3d
                     regime_score_maps["3d_only"] = smap_3d
@@ -2309,14 +2435,14 @@ def evaluate_disjoint_dev(
                         v2_samples_evo,
                         amp_mode=amp,
                         max_tokens=max_tokens,
-                        fusion_mode=fusion_mode,
+                        fusion_mode=eff_fusion_mode,
                         drop_hopfield=drop_hopfield,
                     )
                     pm07_diagnostics = compute_pm07_diagnostics(
                         ds, bimodal_accs, de_h_gnn_map, de_h_skip_map, site_pm07
                     )
                     smap_msa_eval = smap_evo
-                    if fusion_gemme_alpha > 0.0 and prod_gemme_by_acc:
+                    if eff_fusion_gemme_alpha > 0.0 and prod_gemme_by_acc:
                         col_idx_e = 115 if is_evo_v4_active else 71
                         smap_msa_eval = {}
                         for s in v2_samples_evo:
@@ -2333,7 +2459,7 @@ def evaluate_disjoint_dev(
                                 sig_e,
                                 prod_gemme_by_acc.get(acc),
                                 aa_u8,
-                                fusion_gemme_alpha=fusion_gemme_alpha,
+                                fusion_gemme_alpha=eff_fusion_gemme_alpha,
                                 site_weights=evo_sw,
                             )
                             smap_evo[acc] = (de_eff, aa_u8)
@@ -2358,8 +2484,8 @@ def evaluate_disjoint_dev(
                             sigma_evo_map[acc],
                             neff_by_acc.get(acc, 0.0),
                             True,
-                            fusion_weight=fusion_weight,
-                            fusion_mode=fusion_mode,
+                            fusion_weight=eff_fusion_weight,
+                            fusion_mode=eff_fusion_mode,
                             alpha_3d=alpha_3d,
                             beta_evo=beta_evo,
                         )
@@ -2394,8 +2520,8 @@ def evaluate_disjoint_dev(
     finally:
         if mmap_model is not None:
             mmap_model.close()
-        if mmap_v4_model is not None:
-            mmap_v4_model.close()
+        if mmap_v5_model is not None:
+            mmap_v5_model.close()
 
     if out_preds_csv is not None:
         _write_predictions_csv(Path(out_preds_csv), ds, bimodal_accs, regime_score_maps)
@@ -2675,26 +2801,26 @@ def _cli() -> None:
     parser.add_argument(
         "--fusion-weight",
         type=float,
-        default=0.75,
-        help="Late-fusion weight w for paired PVVEP02 Struct3dTowerV2 + EvoTowerV2 scoring (default: 0.75)",
+        default=None,
+        help="Late-fusion weight w (default: PVVEP05 binary header, or 0.75 for paired .pt checkpoints)",
     )
     parser.add_argument(
         "--fusion-mode",
         choices=VALID_FUSION_MODES,
-        default="global",
-        help="Zero-parameter fusion mode for paired PVVEP02 scoring: global | per_residue_convex | c3d_gated_additive | c3d_gated_additive_cons (default: global)",
+        default=None,
+        help="Zero-parameter fusion mode: global | per_residue_convex | c3d_gated_additive | c3d_gated_additive_cons (default: c3d_gated_additive_cons for PVVEP05, global for .pt)",
     )
     parser.add_argument(
         "--fusion-cons-lambda",
         type=float,
-        default=0.5,
-        help="Conservation-gating lambda in [0.0, 1.0] for fusion_mode=c3d_gated_additive_cons (default: 0.5)",
+        default=None,
+        help="Conservation-gating lambda in [0.0, 1.0] (default: PVVEP05 binary header, or 0.5 for .pt)",
     )
     parser.add_argument(
         "--fusion-gemme-alpha",
         type=float,
-        default=0.0,
-        help="v3.1 hybrid Prod Rust GEMME + EvoTower blend weight alpha in [0.0, 1.0] (default: 0.0)",
+        default=None,
+        help="Hybrid Prod Rust GEMME + EvoTower blend weight alpha in [0.0, 1.0] (default: PVVEP05 binary header, or 0.0 for .pt)",
     )
     parser.add_argument(
         "--boltz-wt-gamma0",

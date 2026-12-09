@@ -1,22 +1,23 @@
-//! Zero-Copy `Arc<Mmap>` `PVVEP01` / `PVVEP04` Multimodal Variant-Effect Predictor Weight Handle
-//! (`pvault_query::service::pvvep`, `INV-VEP-RUST-WIRE-1`, `INV-V40-WIRE-CLEANBREAK-1`).
+//! Zero-Copy `Arc<Mmap>` `PVVEP01` / `PVVEP05` Multimodal Variant-Effect Predictor Weight Handle
+//! (`pvault_query::service::pvvep`, `INV-VEP-RUST-WIRE-1`, `INV-V50-WIRE-CLEANBREAK-1`).
 //!
 //! Maps an immutable `.pvvep` binary weight snapshot read-only via `memmap2::Mmap`, runs
 //! fail-closed Castagnoli CRC-32C + SHA-256 + `aux_heads_exported == 0` + tensor finiteness
 //! validation once at startup via [`pvault_core::biophysics::pvvep::validate_pvvep_any_bytes`],
-//! seamlessly opening both `PVVEP01` and `PVVEP04` dual-tower snapshots and handing out `< 1 µs`
+//! seamlessly opening both `PVVEP01` and `PVVEP05` dual-tower snapshots and handing out `< 1 µs`
 //! zero-copy [`PvvepAnyWeightsView`] borrows across Rayon worker threads.
 
+use crate::dms_scoring::VepIndelScoringMode;
 use memmap2::Mmap;
 use pvault_core::biophysics::pvvep::{
-    PVVEP_HEADER_BYTES, PvvepAnyWeightsProof, PvvepAnyWeightsView, PvvepError, PvvepWeightsView,
-    validate_pvvep_any_bytes,
+    PVVEP_HEADER_BYTES, Pvvep05DefaultIndelMode, PvvepAnyWeightsProof, PvvepAnyWeightsView,
+    PvvepError, PvvepWeightsView, validate_pvvep_any_bytes,
 };
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Zero-copy read-only `Arc<Mmap>` handle to a validated `PVVEP01` or `PVVEP04` neural VEP model file.
+/// Zero-copy read-only `Arc<Mmap>` handle to a validated `PVVEP01` or `PVVEP05` neural VEP model file.
 #[derive(Clone, Debug)]
 pub struct MappedPvvepModel {
     mmap: Arc<Mmap>,
@@ -24,7 +25,7 @@ pub struct MappedPvvepModel {
 }
 
 impl MappedPvvepModel {
-    /// Maps an immutable `.pvvep` file read-only and performs full fail-closed `PVVEP01` / `PVVEP04`
+    /// Maps an immutable `.pvvep` file read-only and performs full fail-closed `PVVEP01` / `PVVEP05`
     /// validation once upfront (`INV-VEP-RUST-WIRE-1`).
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let file = File::open(path).map_err(|err| {
@@ -69,32 +70,47 @@ impl MappedPvvepModel {
         PvvepAnyWeightsView::from_validated_bytes(&self.mmap, self.proof)
     }
 
-    /// Returns `true` iff the mapped snapshot uses the `PVVEP04` independent dual-tower wire format.
+    /// Returns `true` iff the mapped snapshot uses the `PVVEP05` independent dual-tower wire format.
     #[inline]
     #[must_use]
-    pub const fn is_v4(&self) -> bool {
-        matches!(self.proof, PvvepAnyWeightsProof::V4(_))
+    pub const fn is_v5(&self) -> bool {
+        matches!(self.proof, PvvepAnyWeightsProof::V5(_))
+    }
+
+    /// Returns the model's wire-configured default indel scoring mode:
+    /// - `PVVEP01` defaults to [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
+    /// - `PVVEP05` maps its validated header `default_indel_mode` field (`PurePotts` vs `HybridS2`).
+    #[inline]
+    #[must_use]
+    pub const fn default_indel_mode(&self) -> VepIndelScoringMode {
+        match self.proof {
+            PvvepAnyWeightsProof::V1(_) => VepIndelScoringMode::Hybrid,
+            PvvepAnyWeightsProof::V5(p) => match p.config().fusion.default_indel_mode {
+                Pvvep05DefaultIndelMode::PurePotts => VepIndelScoringMode::PurePotts,
+                Pvvep05DefaultIndelMode::HybridS2 => VepIndelScoringMode::Hybrid,
+            },
+        }
     }
 
     /// Returns `true` iff this model supports 3D structure scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP04`).
+    /// tower-specific for `PVVEP05`).
     #[inline]
     #[must_use]
     pub const fn has_struct3d(&self) -> bool {
         match self.proof {
             PvvepAnyWeightsProof::V1(_) => true,
-            PvvepAnyWeightsProof::V4(p) => p.config().has_struct3d(),
+            PvvepAnyWeightsProof::V5(p) => p.config().has_struct3d(),
         }
     }
 
     /// Returns `true` iff this model supports evolutionary MSA scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP04`).
+    /// tower-specific for `PVVEP05`).
     #[inline]
     #[must_use]
     pub const fn has_evo(&self) -> bool {
         match self.proof {
             PvvepAnyWeightsProof::V1(_) => true,
-            PvvepAnyWeightsProof::V4(p) => p.config().has_evo(),
+            PvvepAnyWeightsProof::V5(p) => p.config().has_evo(),
         }
     }
 
@@ -105,13 +121,13 @@ impl MappedPvvepModel {
         self.proof
     }
 
-    /// Legacy `PVVEP01`-only view accessor; returns `Err(UnsupportedVersion)` on `PVVEP04` files.
+    /// Legacy `PVVEP01`-only view accessor; returns `Err(UnsupportedVersion)` on `PVVEP05` files.
     #[inline]
     pub fn as_view(&self) -> Result<PvvepWeightsView<'_>, PvvepError> {
         match self.proof {
             PvvepAnyWeightsProof::V1(p) => PvvepWeightsView::from_validated_bytes(&self.mmap, p),
-            PvvepAnyWeightsProof::V4(_) => Err(PvvepError::UnsupportedVersion {
-                found: 4,
+            PvvepAnyWeightsProof::V5(_) => Err(PvvepError::UnsupportedVersion {
+                found: 5,
                 expected: 1,
             }),
         }

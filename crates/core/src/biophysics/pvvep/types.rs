@@ -70,50 +70,50 @@ pub const fn compute_vep_edge_in_dim(num_rbf: usize, max_rel_pos: usize) -> usiz
 }
 
 // ---------------------------------------------------------------------------
-// Stage 4 `PVVEP04` Clean-Break Dual-Tower Wire & Architecture Constants
+// Stage 5 `PVVEP05` Clean-Break Dual-Tower Wire & Architecture Constants
 // ---------------------------------------------------------------------------
 
-/// Number of phylogenetic sequence-identity shells in `PVVEP04` / `EvoTowerV4`:
+/// Number of phylogenetic sequence-identity shells in `PVVEP05` / `EvoTowerV4`:
 /// `0 (>90%)`, `1 (70-90%)`, `2 (50-70%)`, `3 (30-50%)`, `4 (<30%)`.
 pub const NUM_PHYLO_SHELLS_V4: usize = 5;
 /// Number of per-residue TKF91 phylogenetic indel persistence channels (`PVVSHD04` section `#37`).
 pub const NUM_TKF91_INDEL_CHANNELS: usize = 4;
 
-/// 8-byte `PVVEP04` magic header (`b"PVVEP04\x00"`).
-pub const PVVEP04_MAGIC: [u8; 8] = *b"PVVEP04\0";
-/// Supported `PVVEP04` wire format version (`4`).
-pub const PVVEP04_VERSION: u32 = 4;
-/// Mandatory cache-line alignment in bytes for `PVVEP04` header, members, and tensor slabs (`64 B`).
-pub const PVVEP04_ALIGN: usize = 64;
-/// Exact fixed `PVVEP04` wire header size in bytes (`512 B`).
-pub const PVVEP04_HEADER_BYTES: usize = 512;
-/// Exact reserved tail bytes at `[332..512)` in `RawPvvep04Header` (`180 B`).
-pub const PVVEP04_HEADER_RESERVED_BYTES: usize = 180;
-/// Maximum supported ensemble members per tower in `PVVEP04` (`5` folds).
-pub const PVVEP04_MAX_MEMBERS: usize = 5;
-/// Strict `16.0 MiB` L3-cache file footprint budget (`INV-V40-WIRE-CLEANBREAK-1`).
-pub const PVVEP04_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// 8-byte `PVVEP05` magic header (`b"PVVEP05\x00"`).
+pub const PVVEP05_MAGIC: [u8; 8] = *b"PVVEP05\0";
+/// Supported `PVVEP05` wire format version (`5`).
+pub const PVVEP05_VERSION: u32 = 5;
+/// Mandatory cache-line alignment in bytes for `PVVEP05` header, members, and tensor slabs (`64 B`).
+pub const PVVEP05_ALIGN: usize = 64;
+/// Exact fixed `PVVEP05` wire header size in bytes (`512 B`).
+pub const PVVEP05_HEADER_BYTES: usize = 512;
+/// Exact reserved tail bytes at `[360..512)` in `RawPvvep05Header` (`152 B`).
+pub const PVVEP05_HEADER_RESERVED_BYTES: usize = 152;
+/// Maximum supported ensemble members per tower in `PVVEP05` (`5` folds).
+pub const PVVEP05_MAX_MEMBERS: usize = 5;
+/// Strict `16.0 MiB` L3-cache file footprint budget (`INV-V50-FORMAT-1`).
+pub const PVVEP05_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
-/// `PVVEP04` header flag bit 0: file contains frozen `Struct3dTowerV2` members (`num_members_3d > 0`).
-pub const PVVEP04_FLAG_HAS_STRUCT3D: u32 = 1 << 0;
-/// `PVVEP04` header flag bit 1: file contains `EvoTowerV4` members (`num_members_evo > 0`).
-pub const PVVEP04_FLAG_HAS_EVO: u32 = 1 << 1;
-/// `PVVEP04` header flag bit 2: `EvoTowerV4` includes Arm B gated `GaussDCA` pairwise skip.
-pub const PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP: u32 = 1 << 2;
-/// Bitmask of all 3 known `PVVEP04` header flags (`bits 0..=2`, `0x07`; bits `3..=31` must be 0).
-pub const PVVEP04_KNOWN_FLAGS_MASK: u32 =
-    PVVEP04_FLAG_HAS_STRUCT3D | PVVEP04_FLAG_HAS_EVO | PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP;
+/// `PVVEP05` header flag bit 0: file contains `Struct3dTowerV3` members (`num_members_3d > 0`).
+pub const PVVEP05_FLAG_HAS_STRUCT3D: u32 = 1 << 0;
+/// `PVVEP05` header flag bit 1: file contains `EvoTowerV4` members (`num_members_evo > 0`).
+pub const PVVEP05_FLAG_HAS_EVO: u32 = 1 << 1;
+/// `PVVEP05` header flag bit 2: `EvoTowerV4` includes Arm B gated `GaussDCA` pairwise skip.
+pub const PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP: u32 = 1 << 2;
+/// Bitmask of all 3 known `PVVEP05` header flags (`bits 0..=2`, `0x07`; bits `3..=31` must be 0).
+pub const PVVEP05_KNOWN_FLAGS_MASK: u32 =
+    PVVEP05_FLAG_HAS_STRUCT3D | PVVEP05_FLAG_HAS_EVO | PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP;
 
-/// Typed 3-bit `PVVEP04` header feature flags (`INV-V40-WIRE-CLEANBREAK-1`).
+/// Typed 3-bit `PVVEP05` header feature flags (`INV-V50-FORMAT-1`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Pvvep04HeaderFlags(u32);
+pub struct Pvvep05HeaderFlags(u32);
 
-impl Pvvep04HeaderFlags {
-    /// Validates raw `u32` header flags fail-closed against `PVVEP04_KNOWN_FLAGS_MASK`.
+impl Pvvep05HeaderFlags {
+    /// Validates raw `u32` header flags fail-closed against `PVVEP05_KNOWN_FLAGS_MASK`.
     #[inline]
     pub const fn from_raw_checked(raw: u32) -> Result<Self, PvvepError> {
-        if (raw & !PVVEP04_KNOWN_FLAGS_MASK) != 0 {
+        if (raw & !PVVEP05_KNOWN_FLAGS_MASK) != 0 {
             Err(PvvepError::UnsupportedFlags(raw))
         } else {
             Ok(Self(raw))
@@ -129,94 +129,144 @@ impl Pvvep04HeaderFlags {
     #[inline]
     #[must_use]
     pub const fn has_struct3d(self) -> bool {
-        (self.0 & PVVEP04_FLAG_HAS_STRUCT3D) != 0
+        (self.0 & PVVEP05_FLAG_HAS_STRUCT3D) != 0
     }
 
     #[inline]
     #[must_use]
     pub const fn has_evo(self) -> bool {
-        (self.0 & PVVEP04_FLAG_HAS_EVO) != 0
+        (self.0 & PVVEP05_FLAG_HAS_EVO) != 0
     }
 
     #[inline]
     #[must_use]
     pub const fn evo_use_gauss_dca_skip(self) -> bool {
-        (self.0 & PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP) != 0
+        (self.0 & PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP) != 0
     }
 }
 
-/// Canonical `PVVEP04` ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
-pub const PVVEP04_ENSEMBLE_MEAN_POTTS: u32 = 0;
-/// Canonical `PVVEP04` weight dtype tag (`0` = `FP32_BLIS`).
-pub const PVVEP04_WEIGHT_DTYPE_FP32_BLIS: u32 = 0;
+/// Canonical `PVVEP05` ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
+pub const PVVEP05_ENSEMBLE_MEAN_POTTS: u32 = 0;
+/// Canonical `PVVEP05` weight dtype tag (`0` = `FP32_BLIS`).
+pub const PVVEP05_WEIGHT_DTYPE_FP32_BLIS: u32 = 0;
 
-/// Default `PVVEP04` late-fusion & `S2` thermodynamic indel hyperparameters matching `constants.py`.
-pub const PVVEP04_DEFAULT_FUSION_WEIGHT: f32 = 2.0;
-pub const PVVEP04_DEFAULT_NEFF_RAMP_K: f32 = 8.0;
-pub const PVVEP04_DEFAULT_RMS_EPS: f32 = 1.0e-6;
-pub const PVVEP04_DEFAULT_RMS_MIN_SCALE: f32 = 1.0e-3;
-pub const PVVEP04_DEFAULT_FUSION_CONS_LAMBDA: f32 = 0.5;
-pub const PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0: f32 = 0.0;
-pub const PVVEP04_DEFAULT_INDEL_REG_BETA: f32 = 0.5;
-pub const PVVEP04_DEFAULT_INDEL_REG_HALF_WIN: u8 = 3;
+/// Wire tag for `default_indel_mode` (`[356..360)`): pure `S2` thermodynamic indels.
+pub const PVVEP05_DEFAULT_INDEL_MODE_PURE_POTTS: u32 = 0;
+/// Wire tag for `default_indel_mode` (`[356..360)`): `HybridS2` (`S2` + analytical Durbin/3D bits).
+pub const PVVEP05_DEFAULT_INDEL_MODE_HYBRID_S2: u32 = 1;
+
+/// Closed 2-variant default indel scoring mode encoded in `PVVEP05` header `[356..360)` (`INV-V50-FORMAT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pvvep05DefaultIndelMode {
+    /// Pure `S2` thermodynamic Potts/Hopfield/HMM indels (zero analytical indel terms).
+    PurePotts = 0,
+    /// `HybridS2` (`S2` thermodynamic indels + full analytical Durbin/3D indel physics bits).
+    #[default]
+    HybridS2 = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Pvvep05DefaultIndelMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Pvvep05DefaultIndelMode>>() == 1);
+
+impl Pvvep05DefaultIndelMode {
+    #[inline]
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            PVVEP05_DEFAULT_INDEL_MODE_PURE_POTTS => Some(Self::PurePotts),
+            PVVEP05_DEFAULT_INDEL_MODE_HYBRID_S2 => Some(Self::HybridS2),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::PurePotts => PVVEP05_DEFAULT_INDEL_MODE_PURE_POTTS,
+            Self::HybridS2 => PVVEP05_DEFAULT_INDEL_MODE_HYBRID_S2,
+        }
+    }
+}
+
+/// Default `PVVEP05` hierarchical 3-pillar fusion, targeted gating, & `S2` indel hyperparameters.
+pub const PVVEP05_DEFAULT_FUSION_WEIGHT: f32 = 2.0;
+pub const PVVEP05_DEFAULT_NEFF_RAMP_K: f32 = 8.0;
+pub const PVVEP05_DEFAULT_RMS_EPS: f32 = 1.0e-6;
+pub const PVVEP05_DEFAULT_RMS_MIN_SCALE: f32 = 1.0e-3;
+pub const PVVEP05_DEFAULT_FUSION_CONS_LAMBDA: f32 = 0.5;
+pub const PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0: f32 = 0.0;
+pub const PVVEP05_DEFAULT_INDEL_REG_BETA: f32 = 0.5;
+pub const PVVEP05_DEFAULT_INDEL_REG_HALF_WIN: u8 = 3;
 /// Maximum allowed `S2` register shift half-window (`<= 16`).
-pub const PVVEP04_MAX_INDEL_REG_HALF_WIN: usize = 16;
+pub const PVVEP05_MAX_INDEL_REG_HALF_WIN: usize = 16;
 
-/// Frozen `Struct3dTowerV2` exact node & edge channel widths (`67` base + `9` torsions = `76`).
-pub const PVVEP04_STRUCT3D_BASE_NODE_DIM: usize = 67;
-pub const PVVEP04_STRUCT3D_NODE_IN_DIM: usize = PVVEP04_STRUCT3D_BASE_NODE_DIM + VEP_TORSION_DIM;
-pub const PVVEP04_STRUCT3D_EDGE_SCALAR_DIM: usize = 3;
+/// Default `PVVEP05` `[332..360)` 3-pillar fusion & targeted gating hyperparameters.
+pub const PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX: f32 = 0.0;
+pub const PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID: f32 = 16.0;
+pub const PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER: f32 = 0.0;
+pub const PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA: f32 = 0.0;
+pub const PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR: f32 = 1.0;
+pub const PVVEP05_DEFAULT_FUSION_AFDB_PACK_K: f32 = 0.0;
+
+/// `Struct3dTowerV3` exact node & edge channel widths (`67` base + `4` GNM at `[67..71)` + `9` torsions = `80`).
+pub const PVVEP05_STRUCT3D_GNM_DIM: usize = 4;
+pub const PVVEP05_STRUCT3D_BASE_NODE_DIM: usize = 71;
+pub const PVVEP05_STRUCT3D_NODE_IN_DIM: usize = PVVEP05_STRUCT3D_BASE_NODE_DIM + VEP_TORSION_DIM;
+pub const PVVEP05_STRUCT3D_EDGE_SCALAR_DIM: usize = 3;
 
 /// `EvoTowerV4` exact node & edge channel widths (`238` node / `71` edge / `10` skip-gate).
-pub const PVVEP04_EVO_NODE_IN_DIM: usize = 238;
-pub const PVVEP04_EVO_EDGE_SCALAR_DIM: usize = 6;
-pub const PVVEP04_EVO_SKIP_GATE_IN_DIM: usize = 10;
-pub const PVVEP04_EVO_CTMC_NUM_GAMMA_RATES: usize = 4;
-pub const PVVEP04_EVO_BOLTZ_CLAMP_ABS: f32 = 20.0;
-pub const PVVEP04_EVO_TKF91_CLAMP_ABS: f32 = 10.0;
+pub const PVVEP05_EVO_NODE_IN_DIM: usize = 238;
+pub const PVVEP05_EVO_EDGE_SCALAR_DIM: usize = 6;
+pub const PVVEP05_EVO_SKIP_GATE_IN_DIM: usize = 10;
+pub const PVVEP05_EVO_CTMC_NUM_GAMMA_RATES: usize = 4;
+pub const PVVEP05_EVO_BOLTZ_CLAMP_ABS: f32 = 20.0;
+pub const PVVEP05_EVO_TKF91_CLAMP_ABS: f32 = 10.0;
 
-/// `PVVEP04` affine Durbin Profile-HMM, pocket, closure, skip-gate, rank, and partner limits.
-pub const PVVEP04_NUM_INDEL_HMM_CHANNELS: usize = 4;
-pub const PVVEP04_NUM_COFACTOR_GEOM_CHANNELS: usize = 2;
-pub const PVVEP04_NUM_CLOSURE_3D_CHANNELS: usize = 5;
-pub const PVVEP04_INDEL_SS_CLASS_MAX: u8 = 6;
-pub const PVVEP04_INDEL_SS_CA_BRIDGE_VALID_BIT: u8 = 0x80;
-pub const PVVEP04_MAX_PARTNER_RESIDUES: usize = 256;
-pub const PVVEP04_DEFAULT_PARTNER_K_NEIGHBORS: usize = 8;
-pub const PVVEP04_DEFAULT_PARTNER_CUTOFF_ANGSTROM: f32 = 22.0;
-pub const PVVEP04_MAX_PARTNER_K_NEIGHBORS: usize = 64;
-pub const PVVEP04_MAX_SKIP_HIDDEN: usize = 256;
-pub const PVVEP04_DEFAULT_J_LOW_RANK: usize = 8;
-pub const PVVEP04_DEFAULT_HOPFIELD_RANK: usize = 8;
-pub const PVVEP04_MAX_HOPFIELD_RANK: usize = 64;
-pub const PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN: usize = 16;
-pub const PVVEP04_DEFAULT_PSSM_SKIP_EPS: f32 = 1.0e-3;
-pub const PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE: f32 = 2.0;
-pub const PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN: usize = 16;
-pub const PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE: f32 = 2.0;
-pub const PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN: usize = 16;
-pub const PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE: f32 = 3.0;
-pub const PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN: usize = 16;
-pub const PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE: f32 = 1.0;
-pub const PVVEP04_DEFAULT_CTMC_K: f32 = 16.0;
-pub const PVVEP04_DEFAULT_JS_SHRINK_K: f32 = 64.0;
+/// `PVVEP05` affine Durbin Profile-HMM, pocket, closure, skip-gate, rank, and partner limits.
+pub const PVVEP05_NUM_INDEL_HMM_CHANNELS: usize = 4;
+pub const PVVEP05_NUM_COFACTOR_GEOM_CHANNELS: usize = 2;
+pub const PVVEP05_NUM_CLOSURE_3D_CHANNELS: usize = 5;
+pub const PVVEP05_INDEL_SS_CLASS_MAX: u8 = 6;
+pub const PVVEP05_INDEL_SS_CA_BRIDGE_VALID_BIT: u8 = 0x80;
+pub const PVVEP05_MAX_PARTNER_RESIDUES: usize = 256;
+pub const PVVEP05_DEFAULT_PARTNER_K_NEIGHBORS: usize = 8;
+pub const PVVEP05_DEFAULT_PARTNER_CUTOFF_ANGSTROM: f32 = 22.0;
+pub const PVVEP05_MAX_PARTNER_K_NEIGHBORS: usize = 64;
+pub const PVVEP05_MAX_SKIP_HIDDEN: usize = 256;
+pub const PVVEP05_DEFAULT_J_LOW_RANK: usize = 8;
+pub const PVVEP05_DEFAULT_HOPFIELD_RANK: usize = 8;
+pub const PVVEP05_MAX_HOPFIELD_RANK: usize = 64;
+pub const PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN: usize = 16;
+pub const PVVEP05_DEFAULT_PSSM_SKIP_EPS: f32 = 1.0e-3;
+pub const PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE: f32 = 2.0;
+pub const PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN: usize = 16;
+pub const PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE: f32 = 2.0;
+pub const PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN: usize = 16;
+pub const PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE: f32 = 3.0;
+pub const PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN: usize = 16;
+pub const PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE: f32 = 1.0;
+pub const PVVEP05_DEFAULT_CTMC_K: f32 = 16.0;
+pub const PVVEP05_DEFAULT_JS_SHRINK_K: f32 = 64.0;
 
-/// Computes exact frozen `Struct3dTowerV2` edge input width (`483` at `num_rbf=16, max_rel_pos=32`).
+/// Computes exact `Struct3dTowerV3` edge input width (`483` at `num_rbf=16, max_rel_pos=32`).
 #[inline]
 #[must_use]
-pub const fn compute_pvvep04_struct3d_edge_in_dim(num_rbf: usize, max_rel_pos: usize) -> usize {
+pub const fn compute_pvvep05_struct3d_edge_in_dim(num_rbf: usize, max_rel_pos: usize) -> usize {
     VEP_NUM_PAIR_ATOMS * num_rbf
         + VEP_SE3_EDGE_DIM
         + (2 * max_rel_pos + 1)
-        + PVVEP04_STRUCT3D_EDGE_SCALAR_DIM
+        + PVVEP05_STRUCT3D_EDGE_SCALAR_DIM
 }
 
 /// Computes exact `EvoTowerV4` edge input width (`71` at `max_rel_pos=32`),
-/// matching `constants.py::compute_pvvep04_evo_edge_in_dim`.
+/// matching `constants.py::compute_pvvep05_evo_edge_in_dim`.
 #[inline]
 #[must_use]
-pub const fn compute_pvvep04_evo_edge_in_dim(max_rel_pos: usize) -> usize {
-    (2 * max_rel_pos + 1) + PVVEP04_EVO_EDGE_SCALAR_DIM
+pub const fn compute_pvvep05_evo_edge_in_dim(max_rel_pos: usize) -> usize {
+    (2 * max_rel_pos + 1) + PVVEP05_EVO_EDGE_SCALAR_DIM
 }
 
 /// Typed 10-bit AA-agnostic `PV3DCOF2` pocket bitmask packed into `cofactor_class_mask_u16`
@@ -322,8 +372,8 @@ pub enum IndelRegisterPolicy {
 impl Default for IndelRegisterPolicy {
     fn default() -> Self {
         Self::BoltzmannMarginalized {
-            half_window: PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
-            beta: f64::from(PVVEP04_DEFAULT_INDEL_REG_BETA),
+            half_window: PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+            beta: f64::from(PVVEP05_DEFAULT_INDEL_REG_BETA),
         }
     }
 }
@@ -518,9 +568,9 @@ pub struct PvvepProteinInput<'a> {
     pub regime_override: Option<PvvepModalityRegime>,
 }
 
-/// Borrowed `BioAssembly` 1 static partner-chain backbone residues for `PVVEP04` frozen `Struct3dTowerV2`.
+/// Borrowed `BioAssembly` 1 static partner-chain backbone residues for `PVVEP05` `Struct3dTowerV3`.
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04PartnerInput<'a> {
+pub struct Pvvep05PartnerInput<'a> {
     /// Flat `[P * 12]` `f32` backbone coordinates (`N, CA, C, O × 3`).
     pub coords_n_ca_c_o_f32: &'a [f32],
     /// Per-partner-residue validity mask (`len == P`; `!= 0` means valid).
@@ -530,10 +580,15 @@ pub struct Pvvep04PartnerInput<'a> {
     pub partner_meta_u32: &'a [u32],
 }
 
-/// Optional `PVVEP04` frozen `Struct3dTowerV2` auxiliary 3D geometric inputs (cofactor pocket, 3D closure,
-/// secondary-structure indel class, and static partner chains). All fields are strictly AA-free.
+/// Optional `PVVEP05` `Struct3dTowerV3` auxiliary 3D geometric inputs (cofactor pocket, 3D closure,
+/// secondary-structure indel class, sequence-free GNM spectral dynamics, static partner chains)
+/// plus the fusion-only analytical `phys_ddg_f16` track (`INV-V50-WTFREE-2`).
+///
+/// `gnm_dynamics_f16` is 100% sequence-free and enters `Struct3dTowerV3` at node indices `[67..71)`.
+/// `phys_ddg_f16` is strictly FORBIDDEN from entering the neural encoder and is used exclusively
+/// in hierarchical 3-pillar fusion (`fuse_pvvep05_towers`).
 #[derive(Copy, Clone, Debug, Default)]
-pub struct Pvvep04Struct3dExtra<'a> {
+pub struct Pvvep05Struct3dExtra<'a> {
     /// Per-residue 10-bit `PV3DCOF2` pocket bitmask (`len == L`; see [`CofactorPocketBits`]).
     pub cofactor_class_mask_u16: Option<&'a [u16]>,
     /// Flat `[L * 2]` IEEE-754 binary16 bits for pocket geometry (`[min_dist_norm, donor_density_norm]`).
@@ -542,13 +597,19 @@ pub struct Pvvep04Struct3dExtra<'a> {
     pub closure_3d_f16: Option<&'a [u16]>,
     /// Per-residue packed secondary-structure indel class (`bits 0..=6`, `0..=6`) | `ca_bridge_valid` (`0x80`).
     pub indel_ss_class_u8: Option<&'a [u8]>,
+    /// Flat `[L * 3]` IEEE-754 binary16 bits for sequence-free bounded GNM spectral dynamics
+    /// (`[gnm_msf, gnm_fast_stiffness, gnm_mean_reff]`).
+    pub gnm_dynamics_f16: Option<&'a [u16]>,
+    /// Flat `[L * 20]` IEEE-754 binary16 bits for pure-physics side-chain `ΔΔG` (`WT -> 0.0`),
+    /// used strictly in 3-pillar late fusion (never in neural `Struct3dTowerV3`).
+    pub phys_ddg_f16: Option<&'a [u16]>,
     /// Optional `BioAssembly` 1 static partner-chain residues.
-    pub partners: Option<Pvvep04PartnerInput<'a>>,
+    pub partners: Option<Pvvep05PartnerInput<'a>>,
 }
 
 /// Borrowed CSR view over homolog-only `GaussDCA(λ=0.8)` direct-contact edges (`row_offsets.len() == L + 1`).
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04GaussDcaCsr<'a> {
+pub struct Pvvep05GaussDcaCsr<'a> {
     /// CSR row offsets (relative to `base_offset`).
     pub row_offsets: &'a [u32],
     /// Base offset subtracted from `row_offsets` entries (`0` for standalone local CSR).
@@ -561,10 +622,10 @@ pub struct Pvvep04GaussDcaCsr<'a> {
     pub is_window_local: bool,
 }
 
-/// Borrowed `PVVEP04` `EvoTowerV4` Full-tier phylogenetic MSA, `Boltzmann-LOO`, `TKF91`, and
-/// `GaussDCA(λ=0.8)` feature bundle aligned to `[0..seq_len)`.
+/// Borrowed `PVVEP05` `EvoTowerV4` Full-tier phylogenetic MSA, `Boltzmann-LOO`, `TKF91`,
+/// `GaussDCA(λ=0.8)`, and fusion-only analytical `prod_gemme_delta_e` bundle aligned to `[0..seq_len)`.
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04EvoMsaInput<'a> {
+pub struct Pvvep05EvoMsaInput<'a> {
     /// Per-shell `[L * 20]` quantized simplex (`0..=255`) profiles for 5 shells:
     /// `0 (>90%)`, `1 (70-90%)`, `2 (50-70%)`, `3 (30-50%)`, `4 (<30%)`.
     pub shell_profiles_u8: [Option<&'a [u8]>; NUM_PHYLO_SHELLS_V4],
@@ -591,16 +652,19 @@ pub struct Pvvep04EvoMsaInput<'a> {
     /// Optional bounded APC-MI coevolution CSR graph (fallback for `G_evo_msa`).
     pub apc_mi: Option<PvvepApcMiCsr<'a>>,
     /// Optional bounded homolog-only `GaussDCA(λ=0.8)` direct-contact CSR graph (`N_eff >= 64`).
-    pub gauss_dca: Option<Pvvep04GaussDcaCsr<'a>>,
+    pub gauss_dca: Option<Pvvep05GaussDcaCsr<'a>>,
     /// Optional canonical undirected (`src < dst`) top-8 reciprocal quantized `J_Gauss` blocks (Arm B).
     pub gauss_dca_j_pairs: Option<&'a [GaussDcaPairRecord]>,
     /// Whether `GaussDCA` direct-contact graph & Arm B blocks are active for this protein.
     pub has_gauss_dca: bool,
+    /// Optional analytical `prod_gemme` combined `ΔE` (`[L, 20]`, `WT -> 0.0`, higher = fitter),
+    /// used strictly in hierarchical 3-pillar late fusion (never in neural `EvoTowerV4`).
+    pub prod_gemme_delta_e: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
 }
 
-/// Complete single-protein input to [`crate::biophysics::pvvep::infer_pvvep04`].
+/// Complete single-protein input to [`crate::biophysics::pvvep::infer_pvvep05`].
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04ProteinInput<'a> {
+pub struct Pvvep05ProteinInput<'a> {
     /// Active sequence window length (`1 <= seq_len <= MAX_VEP_SEQ_LEN`).
     pub seq_len: usize,
     /// Starting 0-based offset within full-length sequence (`0` for uncropped proteins).
@@ -609,10 +673,10 @@ pub struct Pvvep04ProteinInput<'a> {
     pub orig_len: usize,
     /// Optional 3D backbone coordinates and canonical local-geometry tracks.
     pub struct_3d: Option<PvvepStruct3dInput<'a>>,
-    /// Optional `Struct3dTowerV2` auxiliary 3D geometric tracks (cofactor, closure, partners).
-    pub struct_3d_extra: Option<Pvvep04Struct3dExtra<'a>>,
-    /// Optional `EvoTowerV4` Full-tier phylogenetic MSA + `Boltzmann-LOO` + `TKF91` + `GaussDCA` bundle.
-    pub evo_msa: Option<Pvvep04EvoMsaInput<'a>>,
+    /// Optional `Struct3dTowerV3` auxiliary 3D geometric tracks (cofactor, closure, GNM, partners) & fusion-only `phys_ddg_f16`.
+    pub struct_3d_extra: Option<Pvvep05Struct3dExtra<'a>>,
+    /// Optional `EvoTowerV4` Full-tier phylogenetic MSA + `Boltzmann-LOO` + `TKF91` + `GaussDCA` + fusion-only `prod_gemme` bundle.
+    pub evo_msa: Option<Pvvep05EvoMsaInput<'a>>,
     /// Optional explicit regime override (`MsaOnly` / `Struct3dOnly` / `Dual3dMsa`).
     pub regime_override: Option<PvvepModalityRegime>,
 }
@@ -715,10 +779,10 @@ impl fmt::Display for PvvepError {
                 write!(f, "PVVEP unsupported ensemble_combine_mode {m}")
             }
             Self::UnsupportedWeightDtype(d) => {
-                write!(f, "PVVEP04 unsupported weight_dtype {d}")
+                write!(f, "PVVEP05 unsupported weight_dtype {d}")
             }
             Self::TowerNotPresent(tower) => {
-                write!(f, "PVVEP04 model does not contain {tower} tower members")
+                write!(f, "PVVEP05 model does not contain {tower} tower members")
             }
             Self::HeaderCrcMismatch { stored, actual } => write!(
                 f,

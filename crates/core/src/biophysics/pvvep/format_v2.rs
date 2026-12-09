@@ -1,5 +1,5 @@
-//! Zero-Copy 64-Byte-Aligned `PVVEP04` Clean-Break Dual-Tower Binary Format (`Struct3dTowerV2` +
-//! `EvoTowerV4`), Two-Stage Proof-Token Validator, and Unified `PVVEP01`/`PVVEP04` Dispatch
+//! Zero-Copy 64-Byte-Aligned `PVVEP05` Clean-Break Dual-Tower Binary Format (`Struct3dTowerV3` +
+//! `EvoTowerV4`), Two-Stage Proof-Token Validator, and Unified `PVVEP01`/`PVVEP05` Dispatch
 //! (`pvault_core::biophysics::pvvep::format_v2`, `INV-V40-WIRE-CLEANBREAK-1`).
 
 use super::format::{
@@ -10,34 +10,37 @@ use super::format::{
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, PVVEP_DEFAULT_LN_EPS,
     PVVEP_HEADER_BYTES, PVVEP_MAGIC, PVVEP_MAX_K_NEIGHBORS, PVVEP_MAX_LAYERS,
-    PVVEP_MAX_MAX_REL_POS, PVVEP_MAX_NUM_RBF, PVVEP04_ALIGN, PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE, PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
-    PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN, PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_CTMC_K, PVVEP04_DEFAULT_FUSION_CONS_LAMBDA, PVVEP04_DEFAULT_FUSION_WEIGHT,
-    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN, PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_HOPFIELD_RANK, PVVEP04_DEFAULT_INDEL_REG_BETA,
-    PVVEP04_DEFAULT_INDEL_REG_HALF_WIN, PVVEP04_DEFAULT_J_LOW_RANK, PVVEP04_DEFAULT_JS_SHRINK_K,
-    PVVEP04_DEFAULT_NEFF_RAMP_K, PVVEP04_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
-    PVVEP04_DEFAULT_PSSM_SKIP_EPS, PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP04_DEFAULT_RMS_EPS, PVVEP04_DEFAULT_RMS_MIN_SCALE,
-    PVVEP04_ENSEMBLE_MEAN_POTTS, PVVEP04_EVO_CTMC_NUM_GAMMA_RATES, PVVEP04_EVO_NODE_IN_DIM,
-    PVVEP04_EVO_SKIP_GATE_IN_DIM, PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP, PVVEP04_FLAG_HAS_EVO,
-    PVVEP04_FLAG_HAS_STRUCT3D, PVVEP04_HEADER_BYTES, PVVEP04_HEADER_RESERVED_BYTES, PVVEP04_MAGIC,
-    PVVEP04_MAX_FILE_BYTES, PVVEP04_MAX_HOPFIELD_RANK, PVVEP04_MAX_INDEL_REG_HALF_WIN,
-    PVVEP04_MAX_MEMBERS, PVVEP04_MAX_PARTNER_K_NEIGHBORS, PVVEP04_MAX_PARTNER_RESIDUES,
-    PVVEP04_MAX_SKIP_HIDDEN, PVVEP04_NUM_INDEL_HMM_CHANNELS, PVVEP04_STRUCT3D_NODE_IN_DIM,
-    PVVEP04_VERSION, PVVEP04_WEIGHT_DTYPE_FP32_BLIS, Pvvep04HeaderFlags, PvvepEnsembleMode,
-    PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
-    compute_pvvep04_evo_edge_in_dim, compute_pvvep04_struct3d_edge_in_dim,
+    PVVEP_MAX_MAX_REL_POS, PVVEP_MAX_NUM_RBF, PVVEP05_ALIGN, PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE, PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0,
+    PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN, PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_CTMC_K, PVVEP05_DEFAULT_FUSION_AFDB_PACK_K, PVVEP05_DEFAULT_FUSION_CONS_LAMBDA,
+    PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX, PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+    PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID, PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+    PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA, PVVEP05_DEFAULT_FUSION_WEIGHT,
+    PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN, PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_HOPFIELD_RANK, PVVEP05_DEFAULT_INDEL_REG_BETA,
+    PVVEP05_DEFAULT_INDEL_REG_HALF_WIN, PVVEP05_DEFAULT_J_LOW_RANK, PVVEP05_DEFAULT_JS_SHRINK_K,
+    PVVEP05_DEFAULT_NEFF_RAMP_K, PVVEP05_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+    PVVEP05_DEFAULT_PSSM_SKIP_EPS, PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP05_DEFAULT_RMS_EPS, PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    PVVEP05_ENSEMBLE_MEAN_POTTS, PVVEP05_EVO_CTMC_NUM_GAMMA_RATES, PVVEP05_EVO_NODE_IN_DIM,
+    PVVEP05_EVO_SKIP_GATE_IN_DIM, PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP, PVVEP05_FLAG_HAS_EVO,
+    PVVEP05_FLAG_HAS_STRUCT3D, PVVEP05_HEADER_BYTES, PVVEP05_HEADER_RESERVED_BYTES, PVVEP05_MAGIC,
+    PVVEP05_MAX_FILE_BYTES, PVVEP05_MAX_HOPFIELD_RANK, PVVEP05_MAX_INDEL_REG_HALF_WIN,
+    PVVEP05_MAX_MEMBERS, PVVEP05_MAX_PARTNER_K_NEIGHBORS, PVVEP05_MAX_PARTNER_RESIDUES,
+    PVVEP05_MAX_SKIP_HIDDEN, PVVEP05_NUM_INDEL_HMM_CHANNELS, PVVEP05_STRUCT3D_NODE_IN_DIM,
+    PVVEP05_VERSION, PVVEP05_WEIGHT_DTYPE_FP32_BLIS, Pvvep05DefaultIndelMode, Pvvep05HeaderFlags,
+    PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX,
+    VEP_RBF_D_MIN, compute_pvvep05_evo_edge_in_dim, compute_pvvep05_struct3d_edge_in_dim,
 };
 use crate::sha256::Sha256Hasher;
 use core::num::NonZeroU8;
 
 /// Exact 512-byte naturally aligned `#[repr(C, align(64))]` wire header matching
-/// `pvault/scripts/vep_train/export_pvvep.py` (`_PVVEP04_HEADER_STRUCT`) byte-for-byte.
+/// `pvault/scripts/vep_train/export_pvvep.py` (`_PVVEP05_HEADER_STRUCT`) byte-for-byte.
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct RawPvvep04Header {
+pub struct RawPvvep05Header {
     // Prefix & payload layout [0..104)
     pub magic: [u8; 8],
     pub version: u32,
@@ -51,7 +54,7 @@ pub struct RawPvvep04Header {
     pub payload_crc32c: u32,
     pub header_crc32c: u32,
     pub payload_sha256: [u8; 32],
-    // Struct3dTowerV2 block [104..184) (16*u32 + 4*f32 = 80 B)
+    // Struct3dTowerV3 block [104..184) (16*u32 + 4*f32 = 80 B)
     pub num_members_3d: u32,
     pub s3d_hidden_dim: u32,
     pub s3d_msg_dim: u32,
@@ -111,50 +114,65 @@ pub struct RawPvvep04Header {
     pub fusion_cons_lambda: f32,
     pub boltz_wt_gamma0: f32,
     pub indel_reg_beta: f32,
-    // Zero reserved tail [332..512)
-    pub reserved: [u8; PVVEP04_HEADER_RESERVED_BYTES],
+    // PVVEP05 Hierarchical 3-Pillar Fusion & Targeted Gating block [332..360) (6*f32 + 1*u32 = 28 B)
+    pub fusion_gemme_alpha_max: f32,
+    pub fusion_gemme_neff_mid: f32,
+    pub fusion_gemme_gap_power: f32,
+    pub fusion_phys_ddg_alpha: f32,
+    pub fusion_msa_ic_floor: f32,
+    pub fusion_afdb_pack_k: f32,
+    pub default_indel_mode: u32,
+    // Zero reserved tail [360..512) (152 B)
+    pub reserved: [u8; PVVEP05_HEADER_RESERVED_BYTES],
 }
 
-const _: () = assert!(core::mem::size_of::<RawPvvep04Header>() == PVVEP04_HEADER_BYTES);
-const _: () = assert!(core::mem::align_of::<RawPvvep04Header>() == PVVEP04_ALIGN);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, version) == 8);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, flags) == 12);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, payload_offset) == 16);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, payload_bytes) == 24);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, s3d_payload_offset) == 32);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, s3d_member_stride_bytes) == 40);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, evo_payload_offset) == 48);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, evo_member_stride_bytes) == 56);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, payload_crc32c) == 64);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, header_crc32c) == 68);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, payload_sha256) == 72);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, num_members_3d) == 104);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, s3d_num_rbf) == 144);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, s3d_rbf_d_min) == 168);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, s3d_ln_eps) == 180);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, num_members_evo) == 184);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, evo_j_low_rank) == 228);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, evo_aux_exported) == 252);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, evo_ln_eps) == 256);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, evo_reserved_f32) == 288);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, ensemble_combine_mode) == 292);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, fusion_weight) == 304);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, boltz_wt_gamma0) == 324);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, indel_reg_beta) == 328);
-const _: () = assert!(core::mem::offset_of!(RawPvvep04Header, reserved) == 332);
+const _: () = assert!(core::mem::size_of::<RawPvvep05Header>() == PVVEP05_HEADER_BYTES);
+const _: () = assert!(core::mem::align_of::<RawPvvep05Header>() == PVVEP05_ALIGN);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, version) == 8);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, flags) == 12);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, payload_offset) == 16);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, payload_bytes) == 24);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, s3d_payload_offset) == 32);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, s3d_member_stride_bytes) == 40);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, evo_payload_offset) == 48);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, evo_member_stride_bytes) == 56);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, payload_crc32c) == 64);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, header_crc32c) == 68);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, payload_sha256) == 72);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, num_members_3d) == 104);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, s3d_num_rbf) == 144);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, s3d_rbf_d_min) == 168);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, s3d_ln_eps) == 180);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, num_members_evo) == 184);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, evo_j_low_rank) == 228);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, evo_aux_exported) == 252);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, evo_ln_eps) == 256);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, evo_reserved_f32) == 288);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, ensemble_combine_mode) == 292);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, fusion_weight) == 304);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, boltz_wt_gamma0) == 324);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, indel_reg_beta) == 328);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, fusion_gemme_alpha_max) == 332);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, fusion_gemme_neff_mid) == 336);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, fusion_gemme_gap_power) == 340);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, fusion_phys_ddg_alpha) == 344);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, fusion_msa_ic_floor) == 348);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, fusion_afdb_pack_k) == 352);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, default_indel_mode) == 356);
+const _: () = assert!(core::mem::offset_of!(RawPvvep05Header, reserved) == 360);
 
 /// Computes exact 508-byte `header_crc32c` over `header[0..68] || header[72..512]` matching
-/// `export_pvvep.py::Pvvep04Header.pack`.
+/// `export_pvvep.py::Pvvep05Header.pack`.
 #[inline]
 #[must_use]
-pub fn compute_pvvep04_header_crc32c(header_bytes: &[u8]) -> u32 {
+pub fn compute_pvvep05_header_crc32c(header_bytes: &[u8]) -> u32 {
     let prefix = crc32c::crc32c(&header_bytes[0..68]);
-    crc32c::crc32c_append(prefix, &header_bytes[72..PVVEP04_HEADER_BYTES])
+    crc32c::crc32c_append(prefix, &header_bytes[72..PVVEP05_HEADER_BYTES])
 }
 
-/// Validated frozen `Struct3dTowerV2` hyperparameters extracted from [`RawPvvep04Header`].
+/// Validated frozen `Struct3dTowerV3` hyperparameters extracted from [`RawPvvep05Header`].
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Pvvep04Struct3dConfig {
+pub struct Pvvep05Struct3dConfig {
     pub num_members: usize,
     pub hidden_dim: usize,
     pub msg_dim: usize,
@@ -177,7 +195,7 @@ pub struct Pvvep04Struct3dConfig {
     pub member_stride_bytes: usize,
 }
 
-impl Pvvep04Struct3dConfig {
+impl Pvvep05Struct3dConfig {
     /// Total per-query edge slots (`k_neighbors + partner_k_neighbors`).
     #[inline]
     #[must_use]
@@ -186,9 +204,9 @@ impl Pvvep04Struct3dConfig {
     }
 }
 
-/// Validated `EvoTowerV4` architectural hyperparameters extracted from [`RawPvvep04Header`].
+/// Validated `EvoTowerV4` architectural hyperparameters extracted from [`RawPvvep05Header`].
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Pvvep04EvoConfig {
+pub struct Pvvep05EvoConfig {
     pub num_members: usize,
     pub hidden_dim: usize,
     pub msg_dim: usize,
@@ -209,8 +227,8 @@ pub struct Pvvep04EvoConfig {
     pub clade_skip_max_scale: f32,
     pub boltz_skip_hidden: usize,
     pub boltz_skip_max_scale: f32,
-    /// Present (`Some`) iff `PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP` is set (Arm B).
-    pub gauss_dca_skip: Option<Pvvep04GaussDcaSkipConfig>,
+    /// Present (`Some`) iff `PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP` is set (Arm B).
+    pub gauss_dca_skip: Option<Pvvep05GaussDcaSkipConfig>,
     pub ctmc_k: f32,
     pub js_shrink_k: f32,
     pub ln_eps: f32,
@@ -220,15 +238,15 @@ pub struct Pvvep04EvoConfig {
 
 /// Validated Arm B `GaussDCA` pairwise skip hyperparameters.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Pvvep04GaussDcaSkipConfig {
+pub struct Pvvep05GaussDcaSkipConfig {
     pub hidden: usize,
     pub max_scale: f32,
 }
 
-/// Validated `PVVEP04` 5-shell `C3dGatedAdditiveCons` late-fusion, `boltz_wt_gamma0`, and `S2`
-/// thermodynamic indel register parameters.
+/// Validated `PVVEP05` hierarchical 3-pillar fusion, targeted AF2/MSA gating, `boltz_wt_gamma0`,
+/// and `S2` / `HybridS2` thermodynamic indel parameters (`INV-V50-FORMAT-1`, `INV-V50-FUSION-3`).
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Pvvep04FusionConfig {
+pub struct Pvvep05FusionConfig {
     pub ensemble_mode: PvvepEnsembleMode,
     pub fusion_weight: f32,
     pub neff_ramp_k: f32,
@@ -239,33 +257,54 @@ pub struct Pvvep04FusionConfig {
     pub boltz_wt_gamma0: f32,
     /// `S2` thermodynamic indel Boltzmann register-shift marginalization policy.
     pub indel_reg_policy: IndelRegisterPolicy,
+    /// Max blend weight (`in [0, 1]`) for analytical `prod_gemme` inside the unified MSA pillar.
+    pub fusion_gemme_alpha_max: f32,
+    /// Depth midpoint `N_eff_mid > 0` for `prod_gemme` gating (`neff / (neff + neff_mid)`).
+    pub fusion_gemme_neff_mid: f32,
+    /// Gap attenuation exponent `>= 0` (`(1 - gap_frac)^p`; `0.0` disables gap attenuation).
+    pub fusion_gemme_gap_power: f32,
+    /// Blend weight (`in [0, 1]`) for analytical `Phys ΔΔG` inside the unified 3D pillar.
+    pub fusion_phys_ddg_alpha: f32,
+    /// MSA information-content gate floor (`in [0, 1]`; `1.0` = neutral/disabled).
+    pub fusion_msa_ic_floor: f32,
+    /// AF2 non-local packing contact gate scale (`>= 0`; `0.0` = disabled).
+    pub fusion_afdb_pack_k: f32,
+    /// Default indel scoring mode (`PurePotts` vs `HybridS2`) encoded in header `[356..360)`.
+    pub default_indel_mode: Pvvep05DefaultIndelMode,
 }
 
-impl Default for Pvvep04FusionConfig {
+impl Default for Pvvep05FusionConfig {
     fn default() -> Self {
         Self {
             ensemble_mode: PvvepEnsembleMode::MeanPottsParameters,
-            fusion_weight: PVVEP04_DEFAULT_FUSION_WEIGHT,
-            neff_ramp_k: PVVEP04_DEFAULT_NEFF_RAMP_K,
-            rms_eps: PVVEP04_DEFAULT_RMS_EPS,
-            rms_min_scale: PVVEP04_DEFAULT_RMS_MIN_SCALE,
-            fusion_cons_lambda: PVVEP04_DEFAULT_FUSION_CONS_LAMBDA,
-            boltz_wt_gamma0: PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
+            fusion_weight: PVVEP05_DEFAULT_FUSION_WEIGHT,
+            neff_ramp_k: PVVEP05_DEFAULT_NEFF_RAMP_K,
+            rms_eps: PVVEP05_DEFAULT_RMS_EPS,
+            rms_min_scale: PVVEP05_DEFAULT_RMS_MIN_SCALE,
+            fusion_cons_lambda: PVVEP05_DEFAULT_FUSION_CONS_LAMBDA,
+            boltz_wt_gamma0: PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0,
             indel_reg_policy: IndelRegisterPolicy::default(),
+            fusion_gemme_alpha_max: PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+            fusion_gemme_neff_mid: PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+            fusion_gemme_gap_power: PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+            fusion_phys_ddg_alpha: PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+            fusion_msa_ic_floor: PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+            fusion_afdb_pack_k: PVVEP05_DEFAULT_FUSION_AFDB_PACK_K,
+            default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
         }
     }
 }
 
-/// Validated full `PVVEP04` dual-tower model configuration.
+/// Validated full `PVVEP05` dual-tower model configuration.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Pvvep04Config {
-    pub flags: Pvvep04HeaderFlags,
-    pub struct3d: Option<Pvvep04Struct3dConfig>,
-    pub evo: Option<Pvvep04EvoConfig>,
-    pub fusion: Pvvep04FusionConfig,
+pub struct Pvvep05Config {
+    pub flags: Pvvep05HeaderFlags,
+    pub struct3d: Option<Pvvep05Struct3dConfig>,
+    pub evo: Option<Pvvep05EvoConfig>,
+    pub fusion: Pvvep05FusionConfig,
 }
 
-impl Pvvep04Config {
+impl Pvvep05Config {
     #[inline]
     #[must_use]
     pub const fn has_struct3d(&self) -> bool {
@@ -303,22 +342,22 @@ impl Pvvep04Config {
     }
 }
 
-/// Unforgeable proof token certifying that a `PVVEP04` byte image passed full fail-closed
+/// Unforgeable proof token certifying that a `PVVEP05` byte image passed full fail-closed
 /// validation (header CRC-32C, payload CRC-32C, payload SHA-256, 64B tensor offsets, zero tail
 /// padding, zero aux heads, and finite `f32` weights).
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Pvvep04WeightsProof {
-    config: Pvvep04Config,
+pub struct Pvvep05WeightsProof {
+    config: Pvvep05Config,
     expected_len: usize,
     header_crc32c: u32,
     payload_crc32c: u32,
     payload_sha256: [u8; 32],
 }
 
-impl Pvvep04WeightsProof {
+impl Pvvep05WeightsProof {
     #[inline]
     #[must_use]
-    pub const fn config(&self) -> Pvvep04Config {
+    pub const fn config(&self) -> Pvvep05Config {
         self.config
     }
 
@@ -335,15 +374,15 @@ impl Pvvep04WeightsProof {
     }
 }
 
-/// Unified proof token for opening either `PVVEP01` or clean-break `PVVEP04` weight images.
+/// Unified proof token for opening either `PVVEP01` or clean-break `PVVEP05` weight images.
 #[expect(
     clippy::large_enum_variant,
-    reason = "Copy proof token created once at model open; boxing V4 would break Copy"
+    reason = "Copy proof token created once at model open; boxing V5 would break Copy"
 )]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum PvvepAnyWeightsProof {
     V1(PvvepWeightsProof),
-    V4(Pvvep04WeightsProof),
+    V5(Pvvep05WeightsProof),
 }
 
 impl PvvepAnyWeightsProof {
@@ -352,7 +391,7 @@ impl PvvepAnyWeightsProof {
     pub const fn payload_sha256(&self) -> [u8; 32] {
         match self {
             Self::V1(p) => p.payload_sha256(),
-            Self::V4(p) => p.payload_sha256(),
+            Self::V5(p) => p.payload_sha256(),
         }
     }
 
@@ -361,14 +400,14 @@ impl PvvepAnyWeightsProof {
     pub const fn expected_len(&self) -> usize {
         match self {
             Self::V1(p) => p.expected_len(),
-            Self::V4(p) => p.expected_len(),
+            Self::V5(p) => p.expected_len(),
         }
     }
 }
 
-/// Zero-copy read-only view of one frozen `Struct3dTowerV2` ensemble member inside `PVVEP04`.
+/// Zero-copy read-only view of one frozen `Struct3dTowerV3` ensemble member inside `PVVEP05`.
 #[derive(Clone, Debug)]
-pub struct Pvvep04Struct3dMemberView<'a> {
+pub struct Pvvep05Struct3dMemberView<'a> {
     pub node_proj: PvvepLinearView<'a>,
     pub node_ln: PvvepLayerNormView<'a>,
     pub edge_proj: PvvepLinearView<'a>,
@@ -385,7 +424,7 @@ pub struct Pvvep04Struct3dMemberView<'a> {
 
 /// Zero-copy view of `EvoTowerV4` low-rank reciprocal bilinear local Potts coupling head (`r = 8`).
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04LowRankCouplingView<'a> {
+pub struct Pvvep05LowRankCouplingView<'a> {
     pub rank: NonZeroU8,
     /// Double-centered AA factor matrix `[20, r]` (`20 * r` `f32`).
     pub u_dc: &'a [f32],
@@ -397,7 +436,7 @@ pub struct Pvvep04LowRankCouplingView<'a> {
 
 /// Zero-copy view of `EvoTowerV4` Global Rank-`r_phy` Hopfield/RBM Potts mode (`INV-V40-HOPFIELD-GAUGE-5`).
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04HopfieldHeadView<'a> {
+pub struct Pvvep05HopfieldHeadView<'a> {
     pub rank: NonZeroU8,
     /// `[20 * r_phy, hidden_dim]` per-site Hopfield factor projection (with bias).
     pub head_hopfield: PvvepLinearView<'a>,
@@ -407,7 +446,7 @@ pub struct Pvvep04HopfieldHeadView<'a> {
 
 /// Zero-copy view of `EvoTowerV4` Discrete-$\Gamma_4$ Heterotachy Reversible CTMC skip (`INV-V40-HETERO-CTMC-4`).
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04HeteroCtmcSkipView<'a> {
+pub struct Pvvep05HeteroCtmcSkipView<'a> {
     /// Raw `[5]` softmax logits over the 5 phylogenetic identity shells.
     pub pssm_shell_logits: &'a [f32],
     /// `[pssm_skip_hidden, 10]` gate MLP input layer.
@@ -428,7 +467,7 @@ pub struct Pvvep04HeteroCtmcSkipView<'a> {
 
 /// Zero-copy view of `EvoTowerV4` signed 10-dim gated clade-jump/depth skip.
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04CladeSkipView<'a> {
+pub struct Pvvep05CladeSkipView<'a> {
     /// `[clade_skip_hidden, 10]` gate MLP input layer.
     pub gate_fc1: PvvepLinearView<'a>,
     /// `[2, clade_skip_hidden]` gate MLP output layer (`[g_jump, g_depth]`).
@@ -437,7 +476,7 @@ pub struct Pvvep04CladeSkipView<'a> {
 
 /// Zero-copy view of `EvoTowerV4` non-negative 10-dim gated `Boltzmann-LOO (β=4,16) + E_ind` skip.
 #[derive(Copy, Clone, Debug)]
-pub struct Pvvep04BoltzSkipView<'a> {
+pub struct Pvvep05BoltzSkipView<'a> {
     /// `[boltz_skip_hidden, 10]` gate MLP input layer.
     pub gate_fc1: PvvepLinearView<'a>,
     /// `[3, boltz_skip_hidden]` gate MLP output layer (`[g_b4, g_b16, g_eind]`).
@@ -446,7 +485,7 @@ pub struct Pvvep04BoltzSkipView<'a> {
 
 /// Closed ADT for optional Arm B gated `GaussDCA` pairwise skip (`INV-V40-WIRE-CLEANBREAK-1`).
 #[derive(Copy, Clone, Debug)]
-pub enum Pvvep04GaussDcaSkipView<'a> {
+pub enum Pvvep05GaussDcaSkipView<'a> {
     /// Arm A: no `GaussDCA` pairwise residual skip weights stored.
     Absent,
     /// Arm B: 10-dim site-gated James–Stein shrunk analytical `J_Gauss` residual skip.
@@ -458,9 +497,9 @@ pub enum Pvvep04GaussDcaSkipView<'a> {
     },
 }
 
-/// Zero-copy read-only view of one `PVVEP04` `EvoTowerV4` ensemble member.
+/// Zero-copy read-only view of one `PVVEP05` `EvoTowerV4` ensemble member.
 #[derive(Clone, Debug)]
-pub struct Pvvep04EvoMemberView<'a> {
+pub struct Pvvep05EvoMemberView<'a> {
     pub node_proj: PvvepLinearView<'a>,
     pub node_ln: PvvepLayerNormView<'a>,
     pub edge_proj: PvvepLinearView<'a>,
@@ -470,56 +509,56 @@ pub struct Pvvep04EvoMemberView<'a> {
     pub out_edge_ln: PvvepLayerNormView<'a>,
     pub head_h: PvvepLinearView<'a>,
     pub head_j1: PvvepLinearView<'a>,
-    pub coupling_head: Pvvep04LowRankCouplingView<'a>,
-    pub hopfield_head: Pvvep04HopfieldHeadView<'a>,
+    pub coupling_head: Pvvep05LowRankCouplingView<'a>,
+    pub hopfield_head: Pvvep05HopfieldHeadView<'a>,
     pub head_indel_hmm: PvvepLinearView<'a>,
     pub head_ins_aa: PvvepLinearView<'a>,
-    pub hetero_ctmc_skip: Pvvep04HeteroCtmcSkipView<'a>,
-    pub clade_skip: Pvvep04CladeSkipView<'a>,
-    pub boltz_skip: Pvvep04BoltzSkipView<'a>,
-    pub gauss_dca_skip: Pvvep04GaussDcaSkipView<'a>,
+    pub hetero_ctmc_skip: Pvvep05HeteroCtmcSkipView<'a>,
+    pub clade_skip: Pvvep05CladeSkipView<'a>,
+    pub boltz_skip: Pvvep05BoltzSkipView<'a>,
+    pub gauss_dca_skip: Pvvep05GaussDcaSkipView<'a>,
 }
 
-/// Zero-copy view over a validated 64-byte-aligned `PVVEP04` dual-tower weight image.
+/// Zero-copy view over a validated 64-byte-aligned `PVVEP05` dual-tower weight image.
 #[derive(Clone, Debug)]
-pub struct Pvvep04WeightsView<'a> {
-    config: Pvvep04Config,
-    struct3d_members: [Option<Pvvep04Struct3dMemberView<'a>>; PVVEP04_MAX_MEMBERS],
-    evo_members: [Option<Pvvep04EvoMemberView<'a>>; PVVEP04_MAX_MEMBERS],
+pub struct Pvvep05WeightsView<'a> {
+    config: Pvvep05Config,
+    struct3d_members: [Option<Pvvep05Struct3dMemberView<'a>>; PVVEP05_MAX_MEMBERS],
+    evo_members: [Option<Pvvep05EvoMemberView<'a>>; PVVEP05_MAX_MEMBERS],
 }
 
-impl<'a> Pvvep04WeightsView<'a> {
-    /// Runs full fail-closed validation and borrows a zero-copy `PVVEP04` view.
+impl<'a> Pvvep05WeightsView<'a> {
+    /// Runs full fail-closed validation and borrows a zero-copy `PVVEP05` view.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, PvvepError> {
-        let proof = validate_pvvep04_bytes(bytes)?;
+        let proof = validate_pvvep05_bytes(bytes)?;
         Self::from_validated_bytes(bytes, proof)
     }
 
     /// Strict `< 1 µs` zero-copy view constructor using a previously validated
-    /// [`Pvvep04WeightsProof`] without re-hashing the multi-megabyte payload.
+    /// [`Pvvep05WeightsProof`] without re-hashing the multi-megabyte payload.
     pub fn from_validated_bytes(
         bytes: &'a [u8],
-        proof: Pvvep04WeightsProof,
+        proof: Pvvep05WeightsProof,
     ) -> Result<Self, PvvepError> {
         check_64b_ptr_alignment(bytes)?;
-        if bytes.len() != proof.expected_len || bytes.len() < PVVEP04_HEADER_BYTES {
+        if bytes.len() != proof.expected_len || bytes.len() < PVVEP05_HEADER_BYTES {
             return Err(PvvepError::ProofMismatch(
-                "PVVEP04 buffer length differs from proof",
+                "PVVEP05 buffer length differs from proof",
             ));
         }
-        let raw_hdr = cast_v4_header_ref(bytes)?;
-        if raw_hdr.magic != PVVEP04_MAGIC
+        let raw_hdr = cast_v5_header_ref(bytes)?;
+        if raw_hdr.magic != PVVEP05_MAGIC
             || raw_hdr.header_crc32c != proof.header_crc32c
             || raw_hdr.payload_crc32c != proof.payload_crc32c
             || raw_hdr.payload_sha256 != proof.payload_sha256
         {
             return Err(PvvepError::ProofMismatch(
-                "PVVEP04 header magic/checksums differ from validated proof",
+                "PVVEP05 header magic/checksums differ from validated proof",
             ));
         }
 
         let cfg = proof.config;
-        let mut struct3d_members: [Option<Pvvep04Struct3dMemberView<'a>>; PVVEP04_MAX_MEMBERS] =
+        let mut struct3d_members: [Option<Pvvep05Struct3dMemberView<'a>>; PVVEP05_MAX_MEMBERS] =
             core::array::from_fn(|_| None);
         if let Some(s3d_cfg) = cfg.struct3d {
             for (m_idx, slot) in struct3d_members
@@ -540,7 +579,7 @@ impl<'a> Pvvep04WeightsView<'a> {
             }
         }
 
-        let mut evo_members: [Option<Pvvep04EvoMemberView<'a>>; PVVEP04_MAX_MEMBERS] =
+        let mut evo_members: [Option<Pvvep05EvoMemberView<'a>>; PVVEP05_MAX_MEMBERS] =
             core::array::from_fn(|_| None);
         if let Some(evo_cfg) = cfg.evo {
             for (m_idx, slot) in evo_members.iter_mut().enumerate().take(evo_cfg.num_members) {
@@ -566,7 +605,7 @@ impl<'a> Pvvep04WeightsView<'a> {
 
     #[inline]
     #[must_use]
-    pub const fn config(&self) -> Pvvep04Config {
+    pub const fn config(&self) -> Pvvep05Config {
         self.config
     }
 
@@ -584,7 +623,7 @@ impl<'a> Pvvep04WeightsView<'a> {
 
     #[inline]
     #[must_use]
-    pub fn struct3d_member(&self, idx: usize) -> Option<&Pvvep04Struct3dMemberView<'a>> {
+    pub fn struct3d_member(&self, idx: usize) -> Option<&Pvvep05Struct3dMemberView<'a>> {
         if idx < self.num_members_3d() {
             self.struct3d_members[idx].as_ref()
         } else {
@@ -594,7 +633,7 @@ impl<'a> Pvvep04WeightsView<'a> {
 
     #[inline]
     #[must_use]
-    pub fn evo_member(&self, idx: usize) -> Option<&Pvvep04EvoMemberView<'a>> {
+    pub fn evo_member(&self, idx: usize) -> Option<&Pvvep05EvoMemberView<'a>> {
         if idx < self.num_members_evo() {
             self.evo_members[idx].as_ref()
         } else {
@@ -603,11 +642,11 @@ impl<'a> Pvvep04WeightsView<'a> {
     }
 }
 
-/// Unified zero-copy weight view over either a `PVVEP01` or `PVVEP04` image.
+/// Unified zero-copy weight view over either a `PVVEP01` or `PVVEP05` image.
 #[derive(Clone, Debug)]
 pub enum PvvepAnyWeightsView<'a> {
     V1(Box<PvvepWeightsView<'a>>),
-    V4(Box<Pvvep04WeightsView<'a>>),
+    V5(Box<Pvvep05WeightsView<'a>>),
 }
 
 impl<'a> PvvepAnyWeightsView<'a> {
@@ -624,19 +663,19 @@ impl<'a> PvvepAnyWeightsView<'a> {
             PvvepAnyWeightsProof::V1(p) => {
                 PvvepWeightsView::from_validated_bytes(bytes, p).map(|v| Self::V1(Box::new(v)))
             }
-            PvvepAnyWeightsProof::V4(p) => {
-                Pvvep04WeightsView::from_validated_bytes(bytes, p).map(|v| Self::V4(Box::new(v)))
+            PvvepAnyWeightsProof::V5(p) => {
+                Pvvep05WeightsView::from_validated_bytes(bytes, p).map(|v| Self::V5(Box::new(v)))
             }
         }
     }
 }
 
 #[inline]
-fn cast_v4_header_ref(bytes: &[u8]) -> Result<&RawPvvep04Header, PvvepError> {
-    bytemuck::try_from_bytes::<RawPvvep04Header>(&bytes[..PVVEP04_HEADER_BYTES]).map_err(|_| {
+fn cast_v5_header_ref(bytes: &[u8]) -> Result<&RawPvvep05Header, PvvepError> {
+    bytemuck::try_from_bytes::<RawPvvep05Header>(&bytes[..PVVEP05_HEADER_BYTES]).map_err(|_| {
         PvvepError::UnalignedBuffer {
             addr: bytes.as_ptr() as usize,
-            required_align: PVVEP04_ALIGN,
+            required_align: PVVEP05_ALIGN,
         }
     })
 }
@@ -719,9 +758,9 @@ fn compute_mpnn_backbone_bytes_u64(dims: BackboneDimsU64) -> Result<u64, PvvepEr
     Ok(total)
 }
 
-/// Computes exact 64B-aligned byte stride for one frozen `Struct3dTowerV2` member inside `PVVEP04`.
-pub fn compute_pvvep04_struct3d_member_stride_u64(
-    hdr: &RawPvvep04Header,
+/// Computes exact 64B-aligned byte stride for one frozen `Struct3dTowerV3` member inside `PVVEP05`.
+pub fn compute_pvvep05_struct3d_member_stride_u64(
+    hdr: &RawPvvep05Header,
 ) -> Result<u64, PvvepError> {
     let dims = BackboneDimsU64 {
         d: u64::from(hdr.s3d_hidden_dim),
@@ -734,7 +773,7 @@ pub fn compute_pvvep04_struct3d_member_stride_u64(
         edge_in: u64::from(hdr.s3d_edge_in_dim),
     };
     let aa = NUM_AA_CHANNELS as u64;
-    let ind_hmm = PVVEP04_NUM_INDEL_HMM_CHANNELS as u64;
+    let ind_hmm = PVVEP05_NUM_INDEL_HMM_CHANNELS as u64;
     let mut total = compute_mpnn_backbone_bytes_u64(dims)?;
     total = add_linear_bytes(total, aa * aa, dims.jh, true)?;
     total = add_linear_bytes(total, ind_hmm, dims.d, true)?;
@@ -742,10 +781,10 @@ pub fn compute_pvvep04_struct3d_member_stride_u64(
     Ok(total)
 }
 
-/// Computes exact 64B-aligned byte stride for one `EvoTowerV4` member inside `PVVEP04`
-/// (matches `export_pvvep.py::_tensor_specs_for_pvvep04_evo` byte-for-byte).
-pub fn compute_pvvep04_evo_member_stride_u64(
-    hdr: &RawPvvep04Header,
+/// Computes exact 64B-aligned byte stride for one `EvoTowerV4` member inside `PVVEP05`
+/// (matches `export_pvvep.py::_tensor_specs_for_pvvep05_evo` byte-for-byte).
+pub fn compute_pvvep05_evo_member_stride_u64(
+    hdr: &RawPvvep05Header,
     use_gauss_dca_skip: bool,
 ) -> Result<u64, PvvepError> {
     let dims = BackboneDimsU64 {
@@ -759,8 +798,8 @@ pub fn compute_pvvep04_evo_member_stride_u64(
         edge_in: u64::from(hdr.evo_edge_in_dim),
     };
     let aa = NUM_AA_CHANNELS as u64;
-    let ind_hmm = PVVEP04_NUM_INDEL_HMM_CHANNELS as u64;
-    let gate_in = PVVEP04_EVO_SKIP_GATE_IN_DIM as u64;
+    let ind_hmm = PVVEP05_NUM_INDEL_HMM_CHANNELS as u64;
+    let gate_in = PVVEP05_EVO_SKIP_GATE_IN_DIM as u64;
 
     let r = u64::from(hdr.evo_j_low_rank);
     let r_phy = u64::from(hdr.evo_hopfield_rank);
@@ -792,7 +831,7 @@ pub fn compute_pvvep04_evo_member_stride_u64(
     total = add_tensor_bytes(total, aa * aa)?; // ctmc_v
     total = add_tensor_bytes(total, aa)?; // ctmc_lambda
     total = add_tensor_bytes(total, aa)?; // ctmc_pi
-    total = add_tensor_bytes(total, PVVEP04_EVO_CTMC_NUM_GAMMA_RATES as u64)?; // ctmc_gamma_rates
+    total = add_tensor_bytes(total, PVVEP05_EVO_CTMC_NUM_GAMMA_RATES as u64)?; // ctmc_gamma_rates
     total = add_tensor_bytes(total, 3)?; // ctmc_tau
 
     // 2. Clade skip
@@ -841,7 +880,7 @@ fn check_blis_5(
     ))
 }
 
-fn validate_s3d_floats_and_stride(hdr: &RawPvvep04Header) -> Result<(usize, usize), PvvepError> {
+fn validate_s3d_floats_and_stride(hdr: &RawPvvep05Header) -> Result<(usize, usize), PvvepError> {
     if !(hdr.s3d_ln_eps.is_finite()
         && hdr.s3d_ln_eps > 0.0
         && hdr.s3d_rbf_d_min.is_finite()
@@ -854,12 +893,12 @@ fn validate_s3d_floats_and_stride(hdr: &RawPvvep04Header) -> Result<(usize, usiz
             "invalid s3d float hyperparameters",
         ));
     }
-    let expected_stride = compute_pvvep04_struct3d_member_stride_u64(hdr)?;
+    let expected_stride = compute_pvvep05_struct3d_member_stride_u64(hdr)?;
     if hdr.s3d_member_stride_bytes != expected_stride
         || !hdr
             .s3d_member_stride_bytes
-            .is_multiple_of(PVVEP04_ALIGN as u64)
-        || hdr.s3d_payload_offset != PVVEP04_HEADER_BYTES as u64
+            .is_multiple_of(PVVEP05_ALIGN as u64)
+        || hdr.s3d_payload_offset != PVVEP05_HEADER_BYTES as u64
     {
         return Err(PvvepError::InvalidDimensions(
             "s3d_payload_offset or s3d_member_stride_bytes mismatch",
@@ -872,9 +911,9 @@ fn validate_s3d_floats_and_stride(hdr: &RawPvvep04Header) -> Result<(usize, usiz
     Ok((payload_offset, member_stride_bytes))
 }
 
-fn validate_s3d_header_block(hdr: &RawPvvep04Header) -> Result<Pvvep04Struct3dConfig, PvvepError> {
+fn validate_s3d_header_block(hdr: &RawPvvep05Header) -> Result<Pvvep05Struct3dConfig, PvvepError> {
     let num_members =
-        check_u32_range(hdr.num_members_3d, 1, PVVEP04_MAX_MEMBERS, "num_members_3d")?;
+        check_u32_range(hdr.num_members_3d, 1, PVVEP05_MAX_MEMBERS, "num_members_3d")?;
     let (hidden_dim, msg_dim, ffn_dim, j_head_hidden, global_ctx_bottleneck) = check_blis_5(
         [
             hdr.s3d_hidden_dim,
@@ -895,13 +934,13 @@ fn validate_s3d_header_block(hdr: &RawPvvep04Header) -> Result<Pvvep04Struct3dCo
     let partner_k_neighbors = check_u32_range(
         hdr.s3d_partner_k_neighbors,
         0,
-        PVVEP04_MAX_PARTNER_K_NEIGHBORS,
+        PVVEP05_MAX_PARTNER_K_NEIGHBORS,
         "s3d_partner_k_neighbors",
     )?;
     let max_partner_nodes = check_u32_range(
         hdr.s3d_max_partner_nodes,
         0,
-        PVVEP04_MAX_PARTNER_RESIDUES,
+        PVVEP05_MAX_PARTNER_RESIDUES,
         "s3d_max_partner_nodes",
     )?;
     let num_rbf = check_u32_range(hdr.s3d_num_rbf, 4, PVVEP_MAX_NUM_RBF, "s3d_num_rbf")?;
@@ -913,11 +952,11 @@ fn validate_s3d_header_block(hdr: &RawPvvep04Header) -> Result<Pvvep04Struct3dCo
     )?;
     let node_in_dim = check_u32_range(
         hdr.s3d_node_in_dim,
-        PVVEP04_STRUCT3D_NODE_IN_DIM,
-        PVVEP04_STRUCT3D_NODE_IN_DIM,
-        "s3d_node_in_dim != 76",
+        PVVEP05_STRUCT3D_NODE_IN_DIM,
+        PVVEP05_STRUCT3D_NODE_IN_DIM,
+        "s3d_node_in_dim != 80",
     )?;
-    let exp_edge = compute_pvvep04_struct3d_edge_in_dim(num_rbf, max_rel_pos);
+    let exp_edge = compute_pvvep05_struct3d_edge_in_dim(num_rbf, max_rel_pos);
     let edge_in_dim = check_u32_range(
         hdr.s3d_edge_in_dim,
         exp_edge,
@@ -926,13 +965,13 @@ fn validate_s3d_header_block(hdr: &RawPvvep04Header) -> Result<Pvvep04Struct3dCo
     )?;
     let _ = check_u32_range(
         hdr.s3d_num_indel_hmm_channels,
-        PVVEP04_NUM_INDEL_HMM_CHANNELS,
-        PVVEP04_NUM_INDEL_HMM_CHANNELS,
+        PVVEP05_NUM_INDEL_HMM_CHANNELS,
+        PVVEP05_NUM_INDEL_HMM_CHANNELS,
         "s3d_num_indel_hmm_channels != 4",
     )?;
     let (payload_offset, member_stride_bytes) = validate_s3d_floats_and_stride(hdr)?;
 
-    Ok(Pvvep04Struct3dConfig {
+    Ok(Pvvep05Struct3dConfig {
         num_members,
         hidden_dim,
         msg_dim,
@@ -957,25 +996,25 @@ fn validate_s3d_header_block(hdr: &RawPvvep04Header) -> Result<Pvvep04Struct3dCo
 }
 
 fn validate_evo_v4_skips_and_floats(
-    hdr: &RawPvvep04Header,
+    hdr: &RawPvvep05Header,
     use_gauss_dca_skip: bool,
-) -> Result<(usize, usize, usize, Option<Pvvep04GaussDcaSkipConfig>), PvvepError> {
+) -> Result<(usize, usize, usize, Option<Pvvep05GaussDcaSkipConfig>), PvvepError> {
     let pssm_skip_hidden = check_u32_range(
         hdr.evo_pssm_skip_hidden,
         1,
-        PVVEP04_MAX_SKIP_HIDDEN,
+        PVVEP05_MAX_SKIP_HIDDEN,
         "evo_pssm_skip_hidden",
     )?;
     let clade_skip_hidden = check_u32_range(
         hdr.evo_clade_skip_hidden,
         1,
-        PVVEP04_MAX_SKIP_HIDDEN,
+        PVVEP05_MAX_SKIP_HIDDEN,
         "evo_clade_skip_hidden",
     )?;
     let boltz_skip_hidden = check_u32_range(
         hdr.evo_boltz_skip_hidden,
         1,
-        PVVEP04_MAX_SKIP_HIDDEN,
+        PVVEP05_MAX_SKIP_HIDDEN,
         "evo_boltz_skip_hidden",
     )?;
 
@@ -1003,7 +1042,7 @@ fn validate_evo_v4_skips_and_floats(
         let hidden = check_u32_range(
             hdr.evo_gauss_dca_skip_hidden,
             1,
-            PVVEP04_MAX_SKIP_HIDDEN,
+            PVVEP05_MAX_SKIP_HIDDEN,
             "evo_gauss_dca_skip_hidden",
         )?;
         if !hdr.evo_gauss_dca_skip_max_scale.is_finite() || hdr.evo_gauss_dca_skip_max_scale <= 0.0
@@ -1012,7 +1051,7 @@ fn validate_evo_v4_skips_and_floats(
                 "evo_gauss_dca_skip_max_scale must be finite > 0 when EVO_USE_GAUSS_DCA_SKIP is set",
             ));
         }
-        Some(Pvvep04GaussDcaSkipConfig {
+        Some(Pvvep05GaussDcaSkipConfig {
             hidden,
             max_scale: hdr.evo_gauss_dca_skip_max_scale,
         })
@@ -1035,7 +1074,7 @@ fn validate_evo_v4_skips_and_floats(
 }
 
 fn validate_evo_v4_ranks_and_stride(
-    hdr: &RawPvvep04Header,
+    hdr: &RawPvvep05Header,
     expected_evo_offset_u64: u64,
     use_gauss_dca_skip: bool,
 ) -> Result<(NonZeroU8, NonZeroU8, usize, usize), PvvepError> {
@@ -1043,7 +1082,7 @@ fn validate_evo_v4_ranks_and_stride(
     let hop_r = check_u32_range(
         hdr.evo_hopfield_rank,
         1,
-        PVVEP04_MAX_HOPFIELD_RANK,
+        PVVEP05_MAX_HOPFIELD_RANK,
         "evo_hopfield_rank",
     )?;
     #[expect(
@@ -1059,13 +1098,13 @@ fn validate_evo_v4_ranks_and_stride(
     let hopfield_rank = NonZeroU8::new(hop_r as u8)
         .ok_or(PvvepError::InvalidDimensions("evo_hopfield_rank == 0"))?;
 
-    let expected_stride = compute_pvvep04_evo_member_stride_u64(hdr, use_gauss_dca_skip)?;
+    let expected_stride = compute_pvvep05_evo_member_stride_u64(hdr, use_gauss_dca_skip)?;
     if hdr.evo_member_stride_bytes != expected_stride
         || !hdr
             .evo_member_stride_bytes
-            .is_multiple_of(PVVEP04_ALIGN as u64)
+            .is_multiple_of(PVVEP05_ALIGN as u64)
         || hdr.evo_payload_offset != expected_evo_offset_u64
-        || !hdr.evo_payload_offset.is_multiple_of(PVVEP04_ALIGN as u64)
+        || !hdr.evo_payload_offset.is_multiple_of(PVVEP05_ALIGN as u64)
     {
         return Err(PvvepError::InvalidDimensions(
             "evo_payload_offset or evo_member_stride_bytes mismatch",
@@ -1084,14 +1123,14 @@ fn validate_evo_v4_ranks_and_stride(
 }
 
 fn validate_evo_v4_header_block(
-    hdr: &RawPvvep04Header,
+    hdr: &RawPvvep05Header,
     expected_evo_offset_u64: u64,
     use_gauss_dca_skip: bool,
-) -> Result<Pvvep04EvoConfig, PvvepError> {
+) -> Result<Pvvep05EvoConfig, PvvepError> {
     let num_members = check_u32_range(
         hdr.num_members_evo,
         1,
-        PVVEP04_MAX_MEMBERS,
+        PVVEP05_MAX_MEMBERS,
         "num_members_evo",
     )?;
     let (hidden_dim, msg_dim, ffn_dim, j_head_hidden, global_ctx_bottleneck) = check_blis_5(
@@ -1119,11 +1158,11 @@ fn validate_evo_v4_header_block(
     )?;
     let node_in_dim = check_u32_range(
         hdr.evo_node_in_dim,
-        PVVEP04_EVO_NODE_IN_DIM,
-        PVVEP04_EVO_NODE_IN_DIM,
+        PVVEP05_EVO_NODE_IN_DIM,
+        PVVEP05_EVO_NODE_IN_DIM,
         "evo_node_in_dim != 238",
     )?;
-    let exp_edge = compute_pvvep04_evo_edge_in_dim(max_rel_pos);
+    let exp_edge = compute_pvvep05_evo_edge_in_dim(max_rel_pos);
     let edge_in_dim = check_u32_range(
         hdr.evo_edge_in_dim,
         exp_edge,
@@ -1135,7 +1174,7 @@ fn validate_evo_v4_header_block(
     let (pssm_skip_hidden, clade_skip_hidden, boltz_skip_hidden, gauss_dca_skip) =
         validate_evo_v4_skips_and_floats(hdr, use_gauss_dca_skip)?;
 
-    Ok(Pvvep04EvoConfig {
+    Ok(Pvvep05EvoConfig {
         num_members,
         hidden_dim,
         msg_dim,
@@ -1165,19 +1204,19 @@ fn validate_evo_v4_header_block(
     })
 }
 
-fn validate_v4_header_meta(
-    hdr: &RawPvvep04Header,
-) -> Result<(Pvvep04HeaderFlags, Pvvep04FusionConfig), PvvepError> {
-    if hdr.magic != PVVEP04_MAGIC {
+fn validate_v5_header_meta(
+    hdr: &RawPvvep05Header,
+) -> Result<(Pvvep05HeaderFlags, Pvvep05FusionConfig), PvvepError> {
+    if hdr.magic != PVVEP05_MAGIC {
         return Err(PvvepError::InvalidMagic(hdr.magic));
     }
-    if hdr.version != PVVEP04_VERSION {
+    if hdr.version != PVVEP05_VERSION {
         return Err(PvvepError::UnsupportedVersion {
             found: hdr.version,
-            expected: PVVEP04_VERSION,
+            expected: PVVEP05_VERSION,
         });
     }
-    let flags = Pvvep04HeaderFlags::from_raw_checked(hdr.flags)?;
+    let flags = Pvvep05HeaderFlags::from_raw_checked(hdr.flags)?;
     if hdr.reserved.iter().any(|&b| b != 0) || hdr.evo_reserved_f32.to_bits() != 0u32 {
         return Err(PvvepError::NonZeroReservedBytes);
     }
@@ -1190,13 +1229,13 @@ fn validate_v4_header_meta(
     let ensemble_mode = PvvepEnsembleMode::from_u32(hdr.ensemble_combine_mode).ok_or(
         PvvepError::UnsupportedEnsembleMode(hdr.ensemble_combine_mode),
     )?;
-    if hdr.weight_dtype != PVVEP04_WEIGHT_DTYPE_FP32_BLIS {
+    if hdr.weight_dtype != PVVEP05_WEIGHT_DTYPE_FP32_BLIS {
         return Err(PvvepError::UnsupportedWeightDtype(hdr.weight_dtype));
     }
     let half_win = check_u32_range(
         hdr.indel_reg_half_win,
         0,
-        PVVEP04_MAX_INDEL_REG_HALF_WIN,
+        PVVEP05_MAX_INDEL_REG_HALF_WIN,
         "indel_reg_half_win",
     )?;
     if !(hdr.fusion_weight.is_finite()
@@ -1212,13 +1251,28 @@ fn validate_v4_header_meta(
         && hdr.boltz_wt_gamma0.is_finite()
         && hdr.boltz_wt_gamma0 >= 0.0
         && hdr.indel_reg_beta.is_finite()
-        && hdr.indel_reg_beta > 0.0)
+        && hdr.indel_reg_beta > 0.0
+        && hdr.fusion_gemme_alpha_max.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_gemme_alpha_max)
+        && hdr.fusion_gemme_neff_mid.is_finite()
+        && hdr.fusion_gemme_neff_mid > 0.0
+        && hdr.fusion_gemme_gap_power.is_finite()
+        && hdr.fusion_gemme_gap_power >= 0.0
+        && hdr.fusion_phys_ddg_alpha.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_phys_ddg_alpha)
+        && hdr.fusion_msa_ic_floor.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_msa_ic_floor)
+        && hdr.fusion_afdb_pack_k.is_finite()
+        && hdr.fusion_afdb_pack_k >= 0.0)
     {
         return Err(PvvepError::InvalidDimensions(
-            "invalid PVVEP04 fusion/indel float hyperparameters",
+            "invalid PVVEP05 fusion/gating/indel float hyperparameters",
         ));
     }
-    if hdr.payload_offset != PVVEP04_HEADER_BYTES as u64 {
+    let default_indel_mode = Pvvep05DefaultIndelMode::from_u32(hdr.default_indel_mode).ok_or(
+        PvvepError::InvalidDimensions("default_indel_mode must be 0 (PurePotts) or 1 (HybridS2)"),
+    )?;
+    if hdr.payload_offset != PVVEP05_HEADER_BYTES as u64 {
         return Err(PvvepError::InvalidDimensions("payload_offset != 512"));
     }
     #[expect(
@@ -1231,7 +1285,7 @@ fn validate_v4_header_meta(
     };
     Ok((
         flags,
-        Pvvep04FusionConfig {
+        Pvvep05FusionConfig {
             ensemble_mode,
             fusion_weight: hdr.fusion_weight,
             neff_ramp_k: hdr.neff_ramp_k,
@@ -1240,23 +1294,30 @@ fn validate_v4_header_meta(
             fusion_cons_lambda: hdr.fusion_cons_lambda,
             boltz_wt_gamma0: hdr.boltz_wt_gamma0,
             indel_reg_policy,
+            fusion_gemme_alpha_max: hdr.fusion_gemme_alpha_max,
+            fusion_gemme_neff_mid: hdr.fusion_gemme_neff_mid,
+            fusion_gemme_gap_power: hdr.fusion_gemme_gap_power,
+            fusion_phys_ddg_alpha: hdr.fusion_phys_ddg_alpha,
+            fusion_msa_ic_floor: hdr.fusion_msa_ic_floor,
+            fusion_afdb_pack_k: hdr.fusion_afdb_pack_k,
+            default_indel_mode,
         },
     ))
 }
 
-fn validate_v4_header_fields(hdr: &RawPvvep04Header) -> Result<Pvvep04Config, PvvepError> {
-    let (flags, fusion) = validate_v4_header_meta(hdr)?;
+fn validate_v5_header_fields(hdr: &RawPvvep05Header) -> Result<Pvvep05Config, PvvepError> {
+    let (flags, fusion) = validate_v5_header_meta(hdr)?;
 
-    let n_3d = check_u32_range(hdr.num_members_3d, 0, PVVEP04_MAX_MEMBERS, "num_members_3d")?;
+    let n_3d = check_u32_range(hdr.num_members_3d, 0, PVVEP05_MAX_MEMBERS, "num_members_3d")?;
     let n_evo = check_u32_range(
         hdr.num_members_evo,
         0,
-        PVVEP04_MAX_MEMBERS,
+        PVVEP05_MAX_MEMBERS,
         "num_members_evo",
     )?;
     if n_3d == 0 && n_evo == 0 {
         return Err(PvvepError::InvalidDimensions(
-            "PVVEP04 requires at least one Struct3d or Evo member",
+            "PVVEP05 requires at least one Struct3d or Evo member",
         ));
     }
     if flags.has_struct3d() != (n_3d > 0)
@@ -1285,7 +1346,7 @@ fn validate_v4_header_fields(hdr: &RawPvvep04Header) -> Result<Pvvep04Config, Pv
             .checked_add(s3d_total_bytes_u64)
             .ok_or(PvvepError::InvalidDimensions("evo_payload_offset overflow"))?
     } else {
-        PVVEP04_HEADER_BYTES as u64
+        PVVEP05_HEADER_BYTES as u64
     };
 
     let evo_cfg = if n_evo > 0 {
@@ -1310,12 +1371,12 @@ fn validate_v4_header_fields(hdr: &RawPvvep04Header) -> Result<Pvvep04Config, Pv
         .checked_add(evo_total_bytes_u64)
         .ok_or(PvvepError::InvalidDimensions("payload_bytes overflow"))?;
     if hdr.payload_bytes != expected_payload_u64
-        || !hdr.payload_bytes.is_multiple_of(PVVEP04_ALIGN as u64)
+        || !hdr.payload_bytes.is_multiple_of(PVVEP05_ALIGN as u64)
     {
         return Err(PvvepError::InvalidDimensions("payload_bytes mismatch"));
     }
 
-    Ok(Pvvep04Config {
+    Ok(Pvvep05Config {
         flags,
         struct3d: s3d_cfg,
         evo: evo_cfg,
@@ -1327,8 +1388,8 @@ fn parse_s3d_member(
     bytes: &[u8],
     member_idx: usize,
     verify: bool,
-    cfg: Pvvep04Struct3dConfig,
-) -> Result<Pvvep04Struct3dMemberView<'_>, PvvepError> {
+    cfg: Pvvep05Struct3dConfig,
+) -> Result<Pvvep05Struct3dMemberView<'_>, PvvepError> {
     let mut cur = MemberTensorCursor::new(bytes, member_idx, verify);
     let d = cfg.hidden_dim;
     let m = cfg.msg_dim;
@@ -1351,14 +1412,14 @@ fn parse_s3d_member(
     let head_h = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
     let head_j1 = cur.next_linear(jh, d, true)?;
     let head_j2 = cur.next_linear(NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, true)?;
-    let head_indel_hmm = cur.next_linear(PVVEP04_NUM_INDEL_HMM_CHANNELS, d, true)?;
+    let head_indel_hmm = cur.next_linear(PVVEP05_NUM_INDEL_HMM_CHANNELS, d, true)?;
     let head_ins_aa = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
 
     if cur.cursor() != cur.bytes_len() {
         return Err(PvvepError::InvalidDimensions("s3d member cursor != stride"));
     }
 
-    Ok(Pvvep04Struct3dMemberView {
+    Ok(Pvvep05Struct3dMemberView {
         node_proj,
         node_ln,
         edge_proj,
@@ -1375,24 +1436,24 @@ fn parse_s3d_member(
 }
 
 struct ParsedEvoV4Skips<'a> {
-    hetero_ctmc: Pvvep04HeteroCtmcSkipView<'a>,
-    clade: Pvvep04CladeSkipView<'a>,
-    boltz: Pvvep04BoltzSkipView<'a>,
-    gauss_dca: Pvvep04GaussDcaSkipView<'a>,
+    hetero_ctmc: Pvvep05HeteroCtmcSkipView<'a>,
+    clade: Pvvep05CladeSkipView<'a>,
+    boltz: Pvvep05BoltzSkipView<'a>,
+    gauss_dca: Pvvep05GaussDcaSkipView<'a>,
 }
 
 fn parse_evo_v4_skip_heads<'a>(
     cur: &mut MemberTensorCursor<'a>,
-    cfg: Pvvep04EvoConfig,
+    cfg: Pvvep05EvoConfig,
     verify: bool,
 ) -> Result<ParsedEvoV4Skips<'a>, PvvepError> {
     let pssm_shell_logits = cur.next_f32(NUM_PHYLO_SHELLS_V4)?;
-    let pssm_fc1 = cur.next_linear(cfg.pssm_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM, true)?;
+    let pssm_fc1 = cur.next_linear(cfg.pssm_skip_hidden, PVVEP05_EVO_SKIP_GATE_IN_DIM, true)?;
     let pssm_fc2 = cur.next_linear(1, cfg.pssm_skip_hidden, true)?;
     let ctmc_v = cur.next_f32(NUM_AA_CHANNELS * NUM_AA_CHANNELS)?;
     let ctmc_lambda = cur.next_f32(NUM_AA_CHANNELS)?;
     let ctmc_pi = cur.next_f32(NUM_AA_CHANNELS)?;
-    let ctmc_gamma_rates = cur.next_f32(PVVEP04_EVO_CTMC_NUM_GAMMA_RATES)?;
+    let ctmc_gamma_rates = cur.next_f32(PVVEP05_EVO_CTMC_NUM_GAMMA_RATES)?;
     let ctmc_tau = cur.next_f32(3)?;
     if verify {
         if ctmc_pi.iter().any(|&v| v <= 0.0) {
@@ -1411,7 +1472,7 @@ fn parse_evo_v4_skip_heads<'a>(
             ));
         }
     }
-    let hetero_ctmc = Pvvep04HeteroCtmcSkipView {
+    let hetero_ctmc = Pvvep05HeteroCtmcSkipView {
         pssm_shell_logits,
         gate_fc1: pssm_fc1,
         gate_fc2: pssm_fc2,
@@ -1422,20 +1483,20 @@ fn parse_evo_v4_skip_heads<'a>(
         ctmc_tau,
     };
 
-    let clade = Pvvep04CladeSkipView {
-        gate_fc1: cur.next_linear(cfg.clade_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM, true)?,
+    let clade = Pvvep05CladeSkipView {
+        gate_fc1: cur.next_linear(cfg.clade_skip_hidden, PVVEP05_EVO_SKIP_GATE_IN_DIM, true)?,
         gate_fc2: cur.next_linear(2, cfg.clade_skip_hidden, true)?,
     };
-    let boltz = Pvvep04BoltzSkipView {
-        gate_fc1: cur.next_linear(cfg.boltz_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM, true)?,
+    let boltz = Pvvep05BoltzSkipView {
+        gate_fc1: cur.next_linear(cfg.boltz_skip_hidden, PVVEP05_EVO_SKIP_GATE_IN_DIM, true)?,
         gate_fc2: cur.next_linear(3, cfg.boltz_skip_hidden, true)?,
     };
     let gauss_dca = if let Some(gdca_cfg) = cfg.gauss_dca_skip {
-        let gate_fc1 = cur.next_linear(gdca_cfg.hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM, true)?;
+        let gate_fc1 = cur.next_linear(gdca_cfg.hidden, PVVEP05_EVO_SKIP_GATE_IN_DIM, true)?;
         let gate_fc2 = cur.next_linear(1, gdca_cfg.hidden, true)?;
-        Pvvep04GaussDcaSkipView::Enabled { gate_fc1, gate_fc2 }
+        Pvvep05GaussDcaSkipView::Enabled { gate_fc1, gate_fc2 }
     } else {
-        Pvvep04GaussDcaSkipView::Absent
+        Pvvep05GaussDcaSkipView::Absent
     };
     Ok(ParsedEvoV4Skips {
         hetero_ctmc,
@@ -1449,8 +1510,8 @@ fn parse_evo_v4_member(
     bytes: &[u8],
     member_idx: usize,
     verify: bool,
-    cfg: Pvvep04EvoConfig,
-) -> Result<Pvvep04EvoMemberView<'_>, PvvepError> {
+    cfg: Pvvep05EvoConfig,
+) -> Result<Pvvep05EvoMemberView<'_>, PvvepError> {
     let mut cur = MemberTensorCursor::new(bytes, member_idx, verify);
     let d = cfg.hidden_dim;
     let m = cfg.msg_dim;
@@ -1483,7 +1544,7 @@ fn parse_evo_v4_member(
     } else {
         None
     };
-    let coupling_head = Pvvep04LowRankCouplingView {
+    let coupling_head = Pvvep05LowRankCouplingView {
         rank: cfg.j_low_rank,
         u_dc,
         head_c_sym,
@@ -1498,13 +1559,13 @@ fn parse_evo_v4_member(
             "hopfield_gamma scales must be non-negative",
         ));
     }
-    let hopfield_head = Pvvep04HopfieldHeadView {
+    let hopfield_head = Pvvep05HopfieldHeadView {
         rank: cfg.hopfield_rank,
         head_hopfield,
         hopfield_gamma,
     };
 
-    let head_indel_hmm = cur.next_linear(PVVEP04_NUM_INDEL_HMM_CHANNELS, d, true)?;
+    let head_indel_hmm = cur.next_linear(PVVEP05_NUM_INDEL_HMM_CHANNELS, d, true)?;
     let head_ins_aa = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
     let skips = parse_evo_v4_skip_heads(&mut cur, cfg, verify)?;
 
@@ -1512,7 +1573,7 @@ fn parse_evo_v4_member(
         return Err(PvvepError::InvalidDimensions("evo member cursor != stride"));
     }
 
-    Ok(Pvvep04EvoMemberView {
+    Ok(Pvvep05EvoMemberView {
         node_proj,
         node_ln,
         edge_proj,
@@ -1533,37 +1594,37 @@ fn parse_evo_v4_member(
     })
 }
 
-/// Performs one-time fail-closed validation of a 64-byte-aligned `PVVEP04` byte slice and
-/// returns a reusable [`Pvvep04WeightsProof`] for `< 1 µs` [`Pvvep04WeightsView::from_validated_bytes`].
-pub fn validate_pvvep04_bytes(bytes: &[u8]) -> Result<Pvvep04WeightsProof, PvvepError> {
-    if bytes.len() < PVVEP04_HEADER_BYTES {
+/// Performs one-time fail-closed validation of a 64-byte-aligned `PVVEP05` byte slice and
+/// returns a reusable [`Pvvep05WeightsProof`] for `< 1 µs` [`Pvvep05WeightsView::from_validated_bytes`].
+pub fn validate_pvvep05_bytes(bytes: &[u8]) -> Result<Pvvep05WeightsProof, PvvepError> {
+    if bytes.len() < PVVEP05_HEADER_BYTES {
         return Err(PvvepError::BufferTooShort {
             actual: bytes.len(),
-            min_required: PVVEP04_HEADER_BYTES,
+            min_required: PVVEP05_HEADER_BYTES,
         });
     }
     check_64b_ptr_alignment(bytes)?;
-    let hdr = cast_v4_header_ref(bytes)?;
-    if hdr.magic != PVVEP04_MAGIC {
+    let hdr = cast_v5_header_ref(bytes)?;
+    if hdr.magic != PVVEP05_MAGIC {
         return Err(PvvepError::InvalidMagic(hdr.magic));
     }
-    let actual_hdr_crc = compute_pvvep04_header_crc32c(&bytes[..PVVEP04_HEADER_BYTES]);
+    let actual_hdr_crc = compute_pvvep05_header_crc32c(&bytes[..PVVEP05_HEADER_BYTES]);
     if actual_hdr_crc != hdr.header_crc32c {
         return Err(PvvepError::HeaderCrcMismatch {
             stored: hdr.header_crc32c,
             actual: actual_hdr_crc,
         });
     }
-    let config = validate_v4_header_fields(hdr)?;
+    let config = validate_v5_header_fields(hdr)?;
     let expected_total_u64 = hdr
         .payload_offset
         .checked_add(hdr.payload_bytes)
         .ok_or(PvvepError::InvalidDimensions("total file size overflow"))?;
     let expected_len = usize::try_from(expected_total_u64)
         .map_err(|_| PvvepError::InvalidDimensions("total size exceeds platform usize"))?;
-    if expected_len > PVVEP04_MAX_FILE_BYTES || bytes.len() > PVVEP04_MAX_FILE_BYTES {
+    if expected_len > PVVEP05_MAX_FILE_BYTES || bytes.len() > PVVEP05_MAX_FILE_BYTES {
         return Err(PvvepError::InvalidDimensions(
-            "PVVEP04 binary exceeds 16 MiB L3 file budget",
+            "PVVEP05 binary exceeds 16 MiB L3 file budget",
         ));
     }
     if bytes.len() != expected_len {
@@ -1573,7 +1634,7 @@ pub fn validate_pvvep04_bytes(bytes: &[u8]) -> Result<Pvvep04WeightsProof, Pvvep
         });
     }
 
-    let payload = &bytes[PVVEP04_HEADER_BYTES..expected_len];
+    let payload = &bytes[PVVEP05_HEADER_BYTES..expected_len];
     let actual_payload_crc = crc32c::crc32c(payload);
     if actual_payload_crc != hdr.payload_crc32c {
         return Err(PvvepError::PayloadCrcMismatch {
@@ -1602,7 +1663,7 @@ pub fn validate_pvvep04_bytes(bytes: &[u8]) -> Result<Pvvep04WeightsProof, Pvvep
         }
     }
 
-    Ok(Pvvep04WeightsProof {
+    Ok(Pvvep05WeightsProof {
         config,
         expected_len,
         header_crc32c: hdr.header_crc32c,
@@ -1611,8 +1672,8 @@ pub fn validate_pvvep04_bytes(bytes: &[u8]) -> Result<Pvvep04WeightsProof, Pvvep
     })
 }
 
-/// Unified fail-closed validator accepting either `PVVEP01` or clean-break `PVVEP04` images
-/// (rejecting retired `PVVEP02` binaries fail-closed with [`PvvepError::InvalidMagic`]).
+/// Unified fail-closed validator accepting either `PVVEP01` or clean-break `PVVEP05` images
+/// (rejecting retired `PVVEP02` and `PVVEP04` binaries fail-closed with [`PvvepError::InvalidMagic`]).
 pub fn validate_pvvep_any_bytes(bytes: &[u8]) -> Result<PvvepAnyWeightsProof, PvvepError> {
     if bytes.len() < 8 {
         return Err(PvvepError::BufferTooShort {
@@ -1624,16 +1685,16 @@ pub fn validate_pvvep_any_bytes(bytes: &[u8]) -> Result<PvvepAnyWeightsProof, Pv
     magic.copy_from_slice(&bytes[..8]);
     if magic == PVVEP_MAGIC {
         validate_pvvep_bytes(bytes).map(PvvepAnyWeightsProof::V1)
-    } else if magic == PVVEP04_MAGIC {
-        validate_pvvep04_bytes(bytes).map(PvvepAnyWeightsProof::V4)
+    } else if magic == PVVEP05_MAGIC {
+        validate_pvvep05_bytes(bytes).map(PvvepAnyWeightsProof::V5)
     } else {
         Err(PvvepError::InvalidMagic(magic))
     }
 }
 
-/// Configuration for deterministic synthetic `PVVEP04` buffer construction in unit tests.
+/// Configuration for deterministic synthetic `PVVEP05` buffer construction in unit tests.
 #[derive(Copy, Clone, Debug)]
-pub struct SyntheticPvvep04Spec {
+pub struct SyntheticPvvep05Spec {
     pub num_members_3d: usize,
     pub num_members_evo: usize,
     pub hidden_dim: usize,
@@ -1650,10 +1711,17 @@ pub struct SyntheticPvvep04Spec {
     pub boltz_wt_gamma0: f32,
     pub indel_reg_half_win: u8,
     pub indel_reg_beta: f32,
+    pub fusion_gemme_alpha_max: f32,
+    pub fusion_gemme_neff_mid: f32,
+    pub fusion_gemme_gap_power: f32,
+    pub fusion_phys_ddg_alpha: f32,
+    pub fusion_msa_ic_floor: f32,
+    pub fusion_afdb_pack_k: f32,
+    pub default_indel_mode: Pvvep05DefaultIndelMode,
     pub seed: u64,
 }
 
-impl Default for SyntheticPvvep04Spec {
+impl Default for SyntheticPvvep05Spec {
     fn default() -> Self {
         Self {
             num_members_3d: 1,
@@ -1663,15 +1731,22 @@ impl Default for SyntheticPvvep04Spec {
             evo_num_layers: 2,
             k_neighbors: 16,
             partner_k_neighbors: 4,
-            evo_j_low_rank: u32::try_from(PVVEP04_DEFAULT_J_LOW_RANK).unwrap_or(8),
-            evo_hopfield_rank: u32::try_from(PVVEP04_DEFAULT_HOPFIELD_RANK).unwrap_or(8),
+            evo_j_low_rank: u32::try_from(PVVEP05_DEFAULT_J_LOW_RANK).unwrap_or(8),
+            evo_hopfield_rank: u32::try_from(PVVEP05_DEFAULT_HOPFIELD_RANK).unwrap_or(8),
             evo_use_gauss_dca_skip: false,
-            fusion_weight: PVVEP04_DEFAULT_FUSION_WEIGHT,
-            neff_ramp_k: PVVEP04_DEFAULT_NEFF_RAMP_K,
-            fusion_cons_lambda: PVVEP04_DEFAULT_FUSION_CONS_LAMBDA,
-            boltz_wt_gamma0: PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
-            indel_reg_half_win: PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
-            indel_reg_beta: PVVEP04_DEFAULT_INDEL_REG_BETA,
+            fusion_weight: PVVEP05_DEFAULT_FUSION_WEIGHT,
+            neff_ramp_k: PVVEP05_DEFAULT_NEFF_RAMP_K,
+            fusion_cons_lambda: PVVEP05_DEFAULT_FUSION_CONS_LAMBDA,
+            boltz_wt_gamma0: PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0,
+            indel_reg_half_win: PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+            indel_reg_beta: PVVEP05_DEFAULT_INDEL_REG_BETA,
+            fusion_gemme_alpha_max: PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+            fusion_gemme_neff_mid: PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+            fusion_gemme_gap_power: PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+            fusion_phys_ddg_alpha: PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+            fusion_msa_ic_floor: PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+            fusion_afdb_pack_k: PVVEP05_DEFAULT_FUSION_AFDB_PACK_K,
+            default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
             seed: 42,
         }
     }
@@ -1709,11 +1784,11 @@ fn push_synthetic_hetero_ctmc(rng: &mut SyntheticRng, payload: &mut Vec<u8>) {
     SyntheticRng::push_f32_slab(payload, &logits);
     rng.push_lin(
         payload,
-        PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
-        PVVEP04_EVO_SKIP_GATE_IN_DIM,
+        PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN,
+        PVVEP05_EVO_SKIP_GATE_IN_DIM,
         true,
     );
-    rng.push_lin(payload, 1, PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN, true);
+    rng.push_lin(payload, 1, PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN, true);
 
     // Exact reversible orthogonal Householder basis H mapping e_19 -> [1/sqrt(20); 20]
     let inv_sqrt_20 = (NUM_AA_CHANNELS as f64).sqrt().recip();
@@ -1748,7 +1823,7 @@ fn push_synthetic_hetero_ctmc(rng: &mut SyntheticRng, payload: &mut Vec<u8>) {
 }
 
 fn push_synthetic_evo_v4_member(
-    spec: SyntheticPvvep04Spec,
+    spec: SyntheticPvvep05Spec,
     evo_edge_in: usize,
     rng: &mut SyntheticRng,
     payload: &mut Vec<u8>,
@@ -1760,7 +1835,7 @@ fn push_synthetic_evo_v4_member(
         payload,
         d,
         spec.evo_num_layers,
-        PVVEP04_EVO_NODE_IN_DIM,
+        PVVEP05_EVO_NODE_IN_DIM,
         evo_edge_in,
     );
 
@@ -1796,40 +1871,40 @@ fn push_synthetic_evo_v4_member(
         .collect();
     SyntheticRng::push_f32_slab(payload, &hop_gamma);
 
-    rng.push_lin(payload, PVVEP04_NUM_INDEL_HMM_CHANNELS, d, true);
+    rng.push_lin(payload, PVVEP05_NUM_INDEL_HMM_CHANNELS, d, true);
     rng.push_lin(payload, NUM_AA_CHANNELS, d, true);
 
     push_synthetic_hetero_ctmc(rng, payload);
 
     rng.push_lin(
         payload,
-        PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN,
-        PVVEP04_EVO_SKIP_GATE_IN_DIM,
+        PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN,
+        PVVEP05_EVO_SKIP_GATE_IN_DIM,
         true,
     );
-    rng.push_lin(payload, 2, PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN, true);
+    rng.push_lin(payload, 2, PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN, true);
 
     rng.push_lin(
         payload,
-        PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
-        PVVEP04_EVO_SKIP_GATE_IN_DIM,
+        PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN,
+        PVVEP05_EVO_SKIP_GATE_IN_DIM,
         true,
     );
-    rng.push_lin(payload, 3, PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN, true);
+    rng.push_lin(payload, 3, PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN, true);
 
     if spec.evo_use_gauss_dca_skip {
         rng.push_lin(
             payload,
-            PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
-            PVVEP04_EVO_SKIP_GATE_IN_DIM,
+            PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+            PVVEP05_EVO_SKIP_GATE_IN_DIM,
             true,
         );
-        rng.push_lin(payload, 1, PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN, true);
+        rng.push_lin(payload, 1, PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN, true);
     }
 }
 
 #[derive(Copy, Clone)]
-struct SyntheticV4Layout {
+struct SyntheticV5Layout {
     s3d_off: usize,
     s3d_stride: usize,
     evo_off: usize,
@@ -1843,9 +1918,9 @@ struct SyntheticV4Layout {
     reason = "Synthetic test builder dimensions are small (< 4096)"
 )]
 fn fill_synthetic_s3d_header(
-    hdr: &mut RawPvvep04Header,
-    spec: SyntheticPvvep04Spec,
-    lay: SyntheticV4Layout,
+    hdr: &mut RawPvvep05Header,
+    spec: SyntheticPvvep05Spec,
+    lay: SyntheticV5Layout,
 ) {
     if spec.num_members_3d == 0 {
         return;
@@ -1860,15 +1935,15 @@ fn fill_synthetic_s3d_header(
     hdr.s3d_num_layers = spec.s3d_num_layers as u32;
     hdr.s3d_k_neighbors = spec.k_neighbors as u32;
     hdr.s3d_partner_k_neighbors = spec.partner_k_neighbors as u32;
-    hdr.s3d_max_partner_nodes = PVVEP04_MAX_PARTNER_RESIDUES as u32;
+    hdr.s3d_max_partner_nodes = PVVEP05_MAX_PARTNER_RESIDUES as u32;
     hdr.s3d_num_rbf = VEP_DEFAULT_NUM_RBF as u32;
     hdr.s3d_max_rel_pos = VEP_DEFAULT_MAX_REL_POS as u32;
-    hdr.s3d_node_in_dim = PVVEP04_STRUCT3D_NODE_IN_DIM as u32;
+    hdr.s3d_node_in_dim = PVVEP05_STRUCT3D_NODE_IN_DIM as u32;
     hdr.s3d_edge_in_dim = lay.s3d_edge_in as u32;
-    hdr.s3d_num_indel_hmm_channels = PVVEP04_NUM_INDEL_HMM_CHANNELS as u32;
+    hdr.s3d_num_indel_hmm_channels = PVVEP05_NUM_INDEL_HMM_CHANNELS as u32;
     hdr.s3d_rbf_d_min = VEP_RBF_D_MIN;
     hdr.s3d_rbf_d_max = VEP_RBF_D_MAX;
-    hdr.s3d_partner_cutoff_angstrom = PVVEP04_DEFAULT_PARTNER_CUTOFF_ANGSTROM;
+    hdr.s3d_partner_cutoff_angstrom = PVVEP05_DEFAULT_PARTNER_CUTOFF_ANGSTROM;
     hdr.s3d_ln_eps = PVVEP_DEFAULT_LN_EPS;
 }
 
@@ -1877,9 +1952,9 @@ fn fill_synthetic_s3d_header(
     reason = "Synthetic test builder dimensions are small (< 4096)"
 )]
 fn fill_synthetic_evo_header(
-    hdr: &mut RawPvvep04Header,
-    spec: SyntheticPvvep04Spec,
-    lay: SyntheticV4Layout,
+    hdr: &mut RawPvvep05Header,
+    spec: SyntheticPvvep05Spec,
+    lay: SyntheticV5Layout,
 ) {
     if spec.num_members_evo == 0 {
         return;
@@ -1893,43 +1968,43 @@ fn fill_synthetic_evo_header(
     hdr.evo_global_ctx_bottleneck = 16;
     hdr.evo_num_layers = spec.evo_num_layers as u32;
     hdr.evo_k_neighbors = spec.k_neighbors as u32;
-    hdr.evo_node_in_dim = PVVEP04_EVO_NODE_IN_DIM as u32;
+    hdr.evo_node_in_dim = PVVEP05_EVO_NODE_IN_DIM as u32;
     hdr.evo_edge_in_dim = lay.evo_edge_in as u32;
     hdr.evo_max_rel_pos = VEP_DEFAULT_MAX_REL_POS as u32;
     hdr.evo_j_low_rank = spec.evo_j_low_rank;
     hdr.evo_hopfield_rank = spec.evo_hopfield_rank;
-    hdr.evo_pssm_skip_hidden = PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN as u32;
-    hdr.evo_clade_skip_hidden = PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN as u32;
-    hdr.evo_boltz_skip_hidden = PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN as u32;
+    hdr.evo_pssm_skip_hidden = PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN as u32;
+    hdr.evo_clade_skip_hidden = PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN as u32;
+    hdr.evo_boltz_skip_hidden = PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN as u32;
     hdr.evo_ln_eps = PVVEP_DEFAULT_LN_EPS;
-    hdr.evo_pssm_skip_eps = PVVEP04_DEFAULT_PSSM_SKIP_EPS;
-    hdr.evo_pssm_skip_max_scale = PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE;
-    hdr.evo_clade_skip_max_scale = PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE;
-    hdr.evo_boltz_skip_max_scale = PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE;
-    hdr.evo_ctmc_k = PVVEP04_DEFAULT_CTMC_K;
-    hdr.evo_js_shrink_k = PVVEP04_DEFAULT_JS_SHRINK_K;
+    hdr.evo_pssm_skip_eps = PVVEP05_DEFAULT_PSSM_SKIP_EPS;
+    hdr.evo_pssm_skip_max_scale = PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE;
+    hdr.evo_clade_skip_max_scale = PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE;
+    hdr.evo_boltz_skip_max_scale = PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE;
+    hdr.evo_ctmc_k = PVVEP05_DEFAULT_CTMC_K;
+    hdr.evo_js_shrink_k = PVVEP05_DEFAULT_JS_SHRINK_K;
     if spec.evo_use_gauss_dca_skip {
-        hdr.evo_gauss_dca_skip_hidden = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN as u32;
-        hdr.evo_gauss_dca_skip_max_scale = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE;
+        hdr.evo_gauss_dca_skip_hidden = PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN as u32;
+        hdr.evo_gauss_dca_skip_max_scale = PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE;
     }
 }
 
-fn build_synthetic_pvvep04_header(
-    spec: SyntheticPvvep04Spec,
+fn build_synthetic_pvvep05_header(
+    spec: SyntheticPvvep05Spec,
     payload: &[u8],
-    lay: SyntheticV4Layout,
-) -> RawPvvep04Header {
+    lay: SyntheticV5Layout,
+) -> RawPvvep05Header {
     let has_3d = spec.num_members_3d > 0;
     let has_evo = spec.num_members_evo > 0;
     let mut flags = 0u32;
     if has_3d {
-        flags |= PVVEP04_FLAG_HAS_STRUCT3D;
+        flags |= PVVEP05_FLAG_HAS_STRUCT3D;
     }
     if has_evo {
-        flags |= PVVEP04_FLAG_HAS_EVO;
+        flags |= PVVEP05_FLAG_HAS_EVO;
     }
     if has_evo && spec.evo_use_gauss_dca_skip {
-        flags |= PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP;
+        flags |= PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP;
     }
 
     let payload_crc = crc32c::crc32c(payload);
@@ -1937,11 +2012,11 @@ fn build_synthetic_pvvep04_header(
     sha.update(payload);
     let payload_sha256 = sha.finalize_raw();
 
-    let mut hdr: RawPvvep04Header = bytemuck::Zeroable::zeroed();
-    hdr.magic = PVVEP04_MAGIC;
-    hdr.version = PVVEP04_VERSION;
+    let mut hdr: RawPvvep05Header = bytemuck::Zeroable::zeroed();
+    hdr.magic = PVVEP05_MAGIC;
+    hdr.version = PVVEP05_VERSION;
     hdr.flags = flags;
-    hdr.payload_offset = PVVEP04_HEADER_BYTES as u64;
+    hdr.payload_offset = PVVEP05_HEADER_BYTES as u64;
     hdr.payload_bytes = payload.len() as u64;
     hdr.s3d_payload_offset = lay.s3d_off as u64;
     hdr.s3d_member_stride_bytes = lay.s3d_stride as u64;
@@ -1951,36 +2026,43 @@ fn build_synthetic_pvvep04_header(
     hdr.payload_sha256 = payload_sha256;
     fill_synthetic_s3d_header(&mut hdr, spec, lay);
     fill_synthetic_evo_header(&mut hdr, spec, lay);
-    hdr.ensemble_combine_mode = PVVEP04_ENSEMBLE_MEAN_POTTS;
-    hdr.weight_dtype = PVVEP04_WEIGHT_DTYPE_FP32_BLIS;
+    hdr.ensemble_combine_mode = PVVEP05_ENSEMBLE_MEAN_POTTS;
+    hdr.weight_dtype = PVVEP05_WEIGHT_DTYPE_FP32_BLIS;
     hdr.indel_reg_half_win = u32::from(spec.indel_reg_half_win);
     hdr.fusion_weight = spec.fusion_weight;
     hdr.neff_ramp_k = spec.neff_ramp_k;
-    hdr.rms_eps = PVVEP04_DEFAULT_RMS_EPS;
-    hdr.rms_min_scale = PVVEP04_DEFAULT_RMS_MIN_SCALE;
+    hdr.rms_eps = PVVEP05_DEFAULT_RMS_EPS;
+    hdr.rms_min_scale = PVVEP05_DEFAULT_RMS_MIN_SCALE;
     hdr.fusion_cons_lambda = spec.fusion_cons_lambda;
     hdr.boltz_wt_gamma0 = spec.boltz_wt_gamma0;
     hdr.indel_reg_beta = spec.indel_reg_beta;
-    hdr.header_crc32c = compute_pvvep04_header_crc32c(bytemuck::bytes_of(&hdr));
+    hdr.fusion_gemme_alpha_max = spec.fusion_gemme_alpha_max;
+    hdr.fusion_gemme_neff_mid = spec.fusion_gemme_neff_mid;
+    hdr.fusion_gemme_gap_power = spec.fusion_gemme_gap_power;
+    hdr.fusion_phys_ddg_alpha = spec.fusion_phys_ddg_alpha;
+    hdr.fusion_msa_ic_floor = spec.fusion_msa_ic_floor;
+    hdr.fusion_afdb_pack_k = spec.fusion_afdb_pack_k;
+    hdr.default_indel_mode = spec.default_indel_mode.as_u32();
+    hdr.header_crc32c = compute_pvvep05_header_crc32c(bytemuck::bytes_of(&hdr));
     hdr
 }
 
-/// Builds a deterministic, valid 64B-aligned `PVVEP04` synthetic buffer for unit tests covering
+/// Builds a deterministic, valid 64B-aligned `PVVEP05` synthetic buffer for unit tests covering
 /// Struct3d-only, Evo-only, dual-tower ensembles, Arm A & Arm B `GaussDCA` skip, and fail-closed
 /// header corruption.
 #[must_use]
-pub fn build_synthetic_pvvep04_buf(spec: SyntheticPvvep04Spec) -> AlignedPvvepBuf {
+pub fn build_synthetic_pvvep05_buf(spec: SyntheticPvvep05Spec) -> AlignedPvvepBuf {
     let d = spec.hidden_dim;
     let jh = d * 2;
     let s3d_edge_in =
-        compute_pvvep04_struct3d_edge_in_dim(VEP_DEFAULT_NUM_RBF, VEP_DEFAULT_MAX_REL_POS);
-    let evo_edge_in = compute_pvvep04_evo_edge_in_dim(VEP_DEFAULT_MAX_REL_POS);
+        compute_pvvep05_struct3d_edge_in_dim(VEP_DEFAULT_NUM_RBF, VEP_DEFAULT_MAX_REL_POS);
+    let evo_edge_in = compute_pvvep05_evo_edge_in_dim(VEP_DEFAULT_MAX_REL_POS);
 
     let mut rng = SyntheticRng(spec.seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut payload: Vec<u8> = Vec::new();
 
     let s3d_off = if spec.num_members_3d > 0 {
-        PVVEP04_HEADER_BYTES
+        PVVEP05_HEADER_BYTES
     } else {
         0
     };
@@ -1992,11 +2074,11 @@ pub fn build_synthetic_pvvep04_buf(spec: SyntheticPvvep04Spec) -> AlignedPvvepBu
             &mut payload,
             d,
             spec.s3d_num_layers,
-            PVVEP04_STRUCT3D_NODE_IN_DIM,
+            PVVEP05_STRUCT3D_NODE_IN_DIM,
             s3d_edge_in,
         );
         rng.push_lin(&mut payload, NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, true);
-        rng.push_lin(&mut payload, PVVEP04_NUM_INDEL_HMM_CHANNELS, d, true);
+        rng.push_lin(&mut payload, PVVEP05_NUM_INDEL_HMM_CHANNELS, d, true);
         rng.push_lin(&mut payload, NUM_AA_CHANNELS, d, true);
         if idx == 0 {
             s3d_stride = payload.len() - start;
@@ -2004,7 +2086,7 @@ pub fn build_synthetic_pvvep04_buf(spec: SyntheticPvvep04Spec) -> AlignedPvvepBu
     }
 
     let evo_off = if spec.num_members_evo > 0 {
-        PVVEP04_HEADER_BYTES + payload.len()
+        PVVEP05_HEADER_BYTES + payload.len()
     } else {
         0
     };
@@ -2017,10 +2099,10 @@ pub fn build_synthetic_pvvep04_buf(spec: SyntheticPvvep04Spec) -> AlignedPvvepBu
         }
     }
 
-    let hdr = build_synthetic_pvvep04_header(
+    let hdr = build_synthetic_pvvep05_header(
         spec,
         &payload,
-        SyntheticV4Layout {
+        SyntheticV5Layout {
             s3d_off,
             s3d_stride,
             evo_off,
@@ -2029,7 +2111,7 @@ pub fn build_synthetic_pvvep04_buf(spec: SyntheticPvvep04Spec) -> AlignedPvvepBu
             evo_edge_in,
         },
     );
-    let mut full = Vec::with_capacity(PVVEP04_HEADER_BYTES + payload.len());
+    let mut full = Vec::with_capacity(PVVEP05_HEADER_BYTES + payload.len());
     full.extend_from_slice(bytemuck::bytes_of(&hdr));
     full.extend_from_slice(&payload);
     AlignedPvvepBuf::from_slice(&full)

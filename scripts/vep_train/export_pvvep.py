@@ -73,41 +73,54 @@ from .constants import (
     PVVEP02_STRUCT3D_NODE_IN_DIM,
     PVVEP02_VERSION,
     PVVEP02_WEIGHT_DTYPE_FP32_BLIS,
-    PVVEP04_ALIGN,
-    PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
-    PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_CTMC_K,
-    PVVEP04_DEFAULT_FUSION_CONS_LAMBDA,
-    PVVEP04_DEFAULT_FUSION_WEIGHT,
-    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_HOPFIELD_RANK,
-    PVVEP04_DEFAULT_INDEL_REG_BETA,
-    PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
-    PVVEP04_DEFAULT_J_LOW_RANK,
-    PVVEP04_DEFAULT_JS_SHRINK_K,
-    PVVEP04_DEFAULT_NEFF_RAMP_K,
-    PVVEP04_DEFAULT_PSSM_SKIP_EPS,
-    PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
-    PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE,
-    PVVEP04_DEFAULT_RMS_EPS,
-    PVVEP04_DEFAULT_RMS_MIN_SCALE,
-    PVVEP04_ENSEMBLE_MEAN_POTTS,
-    PVVEP04_EVO_NODE_IN_DIM,
-    PVVEP04_EVO_SKIP_GATE_IN_DIM,
-    PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP,
-    PVVEP04_FLAG_HAS_EVO,
-    PVVEP04_FLAG_HAS_STRUCT3D,
-    PVVEP04_HEADER_BYTES,
-    PVVEP04_HEADER_RESERVED_BYTES,
-    PVVEP04_KNOWN_FLAGS_MASK,
-    PVVEP04_MAGIC,
-    PVVEP04_MAX_MEMBERS,
-    PVVEP04_VERSION,
-    PVVEP04_WEIGHT_DTYPE_FP32_BLIS,
+    PVVEP05_ALIGN,
+    PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0,
+    PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_CTMC_K,
+    PVVEP05_DEFAULT_FUSION_AFDB_PACK_K,
+    PVVEP05_DEFAULT_FUSION_CONS_LAMBDA,
+    PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+    PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+    PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+    PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+    PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+    PVVEP05_DEFAULT_FUSION_WEIGHT,
+    PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_HOPFIELD_RANK,
+    PVVEP05_DEFAULT_INDEL_MODE,
+    PVVEP05_DEFAULT_INDEL_REG_BETA,
+    PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+    PVVEP05_DEFAULT_J_LOW_RANK,
+    PVVEP05_DEFAULT_JS_SHRINK_K,
+    PVVEP05_DEFAULT_NEFF_RAMP_K,
+    PVVEP05_DEFAULT_PSSM_SKIP_EPS,
+    PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_RMS_EPS,
+    PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    PVVEP05_ENSEMBLE_MEAN_POTTS,
+    PVVEP05_EVO_NODE_IN_DIM,
+    PVVEP05_EVO_SKIP_GATE_IN_DIM,
+    PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP,
+    PVVEP05_FLAG_HAS_EVO,
+    PVVEP05_FLAG_HAS_STRUCT3D,
+    PVVEP05_HEADER_BYTES,
+    PVVEP05_HEADER_RESERVED_BYTES,
+    PVVEP05_INDEL_MODE_HYBRID_S2,
+    PVVEP05_INDEL_MODE_PURE_POTTS,
+    PVVEP05_KNOWN_FLAGS_MASK,
+    PVVEP05_MAGIC,
+    PVVEP05_MAX_FILE_BYTES,
+    PVVEP05_MAX_MEMBERS,
+    PVVEP05_STRUCT3D_BASE_NODE_DIM,
+    PVVEP05_STRUCT3D_GNM_DIM,
+    PVVEP05_STRUCT3D_NODE_IN_DIM,
+    PVVEP05_VERSION,
+    PVVEP05_WEIGHT_DTYPE_FP32_BLIS,
     PVVEP_ALIGN,
     PVVEP_DEFAULT_LN_EPS,
     PVVEP_ENSEMBLE_MEAN_POTTS,
@@ -115,6 +128,7 @@ from .constants import (
     PVVEP_MAGIC,
     PVVEP_MAX_MEMBERS,
     PVVEP_VERSION,
+    StructureModality,
     VEP_NODE_IN_DIM,
     VEP_NUM_INDEL_CHANNELS,
     VEP_NUM_PAIR_ATOMS,
@@ -122,10 +136,12 @@ from .constants import (
     VEP_RBF_D_MIN,
     compute_pvvep02_evo_edge_in_dim,
     compute_pvvep02_struct3d_edge_in_dim,
-    compute_pvvep04_evo_edge_in_dim,
+    compute_pvvep05_evo_edge_in_dim,
+    compute_pvvep05_struct3d_edge_in_dim,
     compute_vep_edge_in_dim,
     compute_yang_gamma4_rates_numpy,
     crc32c,
+    encode_struct3d_v3_gnm_block_numpy,
 )
 from .features import (
     CompactSampleRecord,
@@ -2989,7 +3005,12 @@ def _unwrap_state_dict(sd: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_aux_key(key: str) -> bool:
-    return key.startswith("aux_") or ".aux_" in key
+    return (
+        key.startswith("aux_")
+        or ".aux_" in key
+        or key.startswith("head_aux_")
+        or ".head_aux_" in key
+    )
 
 
 def load_checkpoint_weights_for_export(
@@ -3579,7 +3600,7 @@ def _build_synthetic_pvvep02_struct3d_sample(ref_cfg: dict[str, Any]) -> Any:
         all_cmask = q_cmask
 
     rng = np.random.default_rng(777)
-    base_node = np.zeros((n_tot, STRUCT3D_V2_BASE_NODE_DIM), dtype=np.float32)
+    base_node = np.zeros((n_tot, cfg.base_node_dim), dtype=np.float32)
     # Populated query features: DSSP/3Di, HSE, modality, coord_mask, positional, cofactors, closure/SS
     rows = np.arange(l_q)
     base_node[rows, rng.integers(0, 4, size=l_q)] = 1.0
@@ -3608,6 +3629,13 @@ def _build_synthetic_pvvep02_struct3d_sample(ref_cfg: dict[str, Any]) -> Any:
     if p_len > 0:
         base_node[l_q:, 34] = 1.0
         base_node[l_q:, 66] = 1.0
+    if cfg.use_gnm_dynamics:
+        raw_gnm = np.empty((l_q, 3), dtype=np.float32)
+        raw_gnm[:, 0] = rng.uniform(0.1, 4.0, size=l_q).astype(np.float32)
+        raw_gnm[:, 1] = rng.uniform(2.0, 20.0, size=l_q).astype(np.float32)
+        raw_gnm[:, 2] = rng.uniform(0.2, 3.0, size=l_q).astype(np.float32)
+        raw_gnm[-1, :] = 0.0  # exercise per-site GNM abstention (`gnm[1] <= 0.0`)
+        base_node[:l_q, 67:71] = encode_struct3d_v3_gnm_block_numpy(raw_gnm, q_cmask, has_gnm_flag=True)
 
     torsion_pair_contig = np.zeros(max(n_tot - 1, 0), dtype=np.bool_)
     torsion_pair_contig[: l_q - 1] = True
@@ -3805,7 +3833,6 @@ def _verify_pvvep02_pytorch_vs_numpy_parity(
     evo_state_dicts: list[dict[str, np.ndarray]],
     evo_samples: list[Any],
     parity_tol: float,
-    drop_hopfield: bool = False,
 ) -> dict[str, Any]:
     import torch
 
@@ -4466,7 +4493,6 @@ def export_pvvep02_binary(
                     evo_state_dicts=evo_sds,
                     evo_samples=evo_verify,
                     parity_tol=parity_tol,
-                    drop_hopfield=drop_hopfield,
                 )
         os.replace(tmp_p, out_p)
         _fsync_parent_dir(out_p)
@@ -4483,7 +4509,6 @@ def export_pvvep02_binary(
     meta["weights_source"] = "raw" if use_raw_weights else "ema_if_present"
     meta["struct3d_checkpoints"] = [str(p) for p in s3d_paths]
     meta["evo_checkpoints"] = [str(p) for p in evo_paths]
-    meta["evo_drop_hopfield"] = bool(drop_hopfield)
     meta["model_license"] = model_license
     meta["license_document"] = "LICENSE-MODEL.md"
     meta["commercial_license_contact"] = "support@rexceltech.com"
@@ -4496,12 +4521,12 @@ def export_pvvep02_binary(
 
 
 # ===========================================================================
-# Clean-Break PVVEP04 (`v4`) Binary Format, Pure-NumPy Reference & S2 Indels
+# Clean-Break PVVEP05 (`v5`) Binary Format, Pure-NumPy Reference, 3-Pillar Fusion & S2 Indels
 # ===========================================================================
 
-# Exact 512-byte #[repr(C, align(64))] naturally aligned PVVEP04 header (0 implicit padding):
-#   [0..8)     magic: [u8; 8] = b"PVVEP04\x00"
-#   [8..12)    version: u32 = 4
+# Exact 512-byte #[repr(C, align(64))] naturally aligned PVVEP05 header (0 implicit padding):
+#   [0..8)     magic: [u8; 8] = b"PVVEP05\x00"
+#   [8..12)    version: u32 = 5
 #   [12..16)   flags: u32 (bit0=HAS_STRUCT3D, bit1=HAS_EVO, bit2=EVO_USE_GAUSS_DCA_SKIP)
 #   [16..24)   payload_offset: u64 = 512
 #   [24..32)   payload_bytes: u64
@@ -4512,8 +4537,8 @@ def export_pvvep02_binary(
 #   [64..68)   payload_crc32c: u32 (CRC-32C over [512..512+payload_bytes))
 #   [68..72)   header_crc32c: u32 (CRC-32C over [0..68) || [72..512))
 #   [72..104)  payload_sha256: [u8; 32]
-#   [104..168) 16*u32 Struct3dTowerV2 dims (identical to PVVEP02)
-#   [168..184) 4*f32 Struct3dTowerV2 floats (rbf_d_min, rbf_d_max, partner_cutoff, ln_eps)
+#   [104..168) 16*u32 Struct3dTowerV3 dims (s3d_node_in_dim=80, s3d_edge_in_dim=483, s3d_aux_exported=0)
+#   [168..184) 4*f32 Struct3dTowerV3 floats (rbf_d_min, rbf_d_max, partner_cutoff, ln_eps)
 #   [184..256) 18*u32 EvoTowerV4 dims (num_members_evo, hidden, msg, ffn, jh, gb, layers, k,
 #              node_in=238, edge_in=71, max_rel=32, j_low_rank=8, hopfield_rank=8,
 #              pssm_h=16, clade_h=16, boltz_h=16, gdca_h, evo_aux_exported=0)
@@ -4522,11 +4547,33 @@ def export_pvvep02_binary(
 #   [292..304) 3*u32 Fusion/Indel ints (ensemble_combine_mode=0, weight_dtype=0, indel_reg_half_win=3)
 #   [304..332) 7*f32 Fusion/Indel floats (fusion_weight, neff_ramp_k, rms_eps, rms_min_scale,
 #              fusion_cons_lambda, boltz_wt_gamma0, indel_reg_beta)
-#   [332..512) reserved: [u8; 180] (all zeros, fail-closed)
-_PVVEP04_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f18I9f3I7f180s")
-assert _PVVEP04_HEADER_STRUCT.size == PVVEP04_HEADER_BYTES
-_ZERO_RESERVED_180 = b"\x00" * PVVEP04_HEADER_RESERVED_BYTES
-PVVEP04_MAX_FILE_BYTES: int = 16 * 1024 * 1024  # 16.0 MiB budget
+#   [332..360) 6*f32 + 1*u32 Hierarchical 3-Pillar Fusion & Gating block (28 B):
+#              [332..336) fusion_gemme_alpha_max: f32 (in [0, 1])
+#              [336..340) fusion_gemme_neff_mid: f32 (> 0, default 16.0)
+#              [340..344) fusion_gemme_gap_power: f32 (>= 0, default 0.0)
+#              [344..348) fusion_phys_ddg_alpha: f32 (in [0, 1], default 0.0)
+#              [348..352) fusion_msa_ic_floor: f32 (in [0, 1], default 1.0)
+#              [352..356) fusion_afdb_pack_k: f32 (>= 0, default 0.0)
+#              [356..360) default_indel_mode: u32 (0=PurePotts, 1=HybridS2, >=2 fail-closed)
+#   [360..512) reserved: [u8; 152] (all zeros, fail-closed)
+_PVVEP05_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f18I9f3I7f6fI152s")
+assert _PVVEP05_HEADER_STRUCT.size == PVVEP05_HEADER_BYTES
+_ZERO_RESERVED_152 = b"\x00" * PVVEP05_HEADER_RESERVED_BYTES
+
+
+def _parse_pvvep05_indel_mode(mode: int | str) -> int:
+    if isinstance(mode, bool):
+        raise ValueError(f"default_indel_mode must be int or str, got bool {mode!r}")
+    if isinstance(mode, int):
+        if mode in (PVVEP05_INDEL_MODE_PURE_POTTS, PVVEP05_INDEL_MODE_HYBRID_S2):
+            return int(mode)
+        raise ValueError(f"Unsupported PVVEP05 default_indel_mode={mode} (expected 0 or 1)")
+    norm = str(mode).strip().lower().replace("_", "-")
+    if norm in ("pure-potts", "purepotts", "s2", "0"):
+        return PVVEP05_INDEL_MODE_PURE_POTTS
+    if norm in ("hybrid", "hybrid-s2", "hybrids2", "1"):
+        return PVVEP05_INDEL_MODE_HYBRID_S2
+    raise ValueError(f"Unsupported PVVEP05 default_indel_mode={mode!r} (expected 'pure-potts' or 'hybrid')")
 
 
 def compute_member_layout(specs: tuple[TensorSpec, ...]) -> tuple[list[int], int]:
@@ -4539,7 +4586,7 @@ def compute_member_layout(specs: tuple[TensorSpec, ...]) -> tuple[list[int], int
     return offsets, cur
 
 
-def _tensor_specs_for_pvvep04_evo(
+def _tensor_specs_for_pvvep05_evo(
     *,
     hidden_dim: int,
     msg_dim: int,
@@ -4547,17 +4594,17 @@ def _tensor_specs_for_pvvep04_evo(
     j_head_hidden: int,
     global_ctx_bottleneck: int,
     num_layers: int,
-    node_in_dim: int = PVVEP04_EVO_NODE_IN_DIM,
-    edge_in_dim: int = compute_pvvep04_evo_edge_in_dim(),
-    j_low_rank: int = PVVEP04_DEFAULT_J_LOW_RANK,
-    hopfield_rank: int = PVVEP04_DEFAULT_HOPFIELD_RANK,
-    pssm_skip_hidden: int = PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN,
-    clade_skip_hidden: int = PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN,
-    boltz_skip_hidden: int = PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    node_in_dim: int = PVVEP05_EVO_NODE_IN_DIM,
+    edge_in_dim: int = compute_pvvep05_evo_edge_in_dim(),
+    j_low_rank: int = PVVEP05_DEFAULT_J_LOW_RANK,
+    hopfield_rank: int = PVVEP05_DEFAULT_HOPFIELD_RANK,
+    pssm_skip_hidden: int = PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN,
+    clade_skip_hidden: int = PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN,
+    boltz_skip_hidden: int = PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN,
     use_gauss_dca_skip: bool = False,
-    gauss_dca_skip_hidden: int = PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+    gauss_dca_skip_hidden: int = PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
 ) -> tuple[TensorSpec, ...]:
-    """Canonical ordered tensor specs for one inference-only `EvoTowerV4` member (strictly 0 aux heads)."""
+    """Canonical ordered tensor specs for one inference-only `EvoTowerV4` member inside `PVVEP05` (0 aux heads)."""
     d = int(hidden_dim)
     m = int(msg_dim)
     ffn = int(ffn_dim)
@@ -4598,7 +4645,7 @@ def _tensor_specs_for_pvvep04_evo(
 
     # 1. Discrete-Gamma4 Heterotachy Reversible CTMC skip
     specs.append(TensorSpec("pssm_shell_logits", NUM_PHYLO_SHELLS_V4, raw_shape=(NUM_PHYLO_SHELLS_V4,)))
-    specs.extend(_lin_specs("pssm_gate_fc1", int(pssm_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+    specs.extend(_lin_specs("pssm_gate_fc1", int(pssm_skip_hidden), PVVEP05_EVO_SKIP_GATE_IN_DIM, True))
     specs.extend(_lin_specs("pssm_gate_fc2", 1, int(pssm_skip_hidden), True))
     specs.append(TensorSpec("ctmc_v", NUM_AA_CHANNELS * NUM_AA_CHANNELS, raw_shape=(NUM_AA_CHANNELS, NUM_AA_CHANNELS)))
     specs.append(TensorSpec("ctmc_lambda", NUM_AA_CHANNELS, raw_shape=(NUM_AA_CHANNELS,)))
@@ -4607,16 +4654,16 @@ def _tensor_specs_for_pvvep04_evo(
     specs.append(TensorSpec("ctmc_tau", 3, raw_shape=(3,)))
 
     # 2. Clade skip
-    specs.extend(_lin_specs("clade_gate_fc1", int(clade_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+    specs.extend(_lin_specs("clade_gate_fc1", int(clade_skip_hidden), PVVEP05_EVO_SKIP_GATE_IN_DIM, True))
     specs.extend(_lin_specs("clade_gate_fc2", 2, int(clade_skip_hidden), True))
 
     # 3. Boltzmann-LOO + E_ind skip
-    specs.extend(_lin_specs("boltz_gate_fc1", int(boltz_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+    specs.extend(_lin_specs("boltz_gate_fc1", int(boltz_skip_hidden), PVVEP05_EVO_SKIP_GATE_IN_DIM, True))
     specs.extend(_lin_specs("boltz_gate_fc2", 3, int(boltz_skip_hidden), True))
 
     # 4. Optional Arm B GaussDCA pairwise skip
     if use_gauss_dca_skip:
-        specs.extend(_lin_specs("gauss_dca_gate_fc1", int(gauss_dca_skip_hidden), PVVEP04_EVO_SKIP_GATE_IN_DIM, True))
+        specs.extend(_lin_specs("gauss_dca_gate_fc1", int(gauss_dca_skip_hidden), PVVEP05_EVO_SKIP_GATE_IN_DIM, True))
         specs.extend(_lin_specs("gauss_dca_gate_fc2", 1, int(gauss_dca_skip_hidden), True))
 
     return tuple(specs)
@@ -4693,8 +4740,8 @@ def _prepare_evo_v4_export_state_dict(
 
 
 @dataclass(frozen=True)
-class Pvvep04Header:
-    """Clean-break 512-byte 64B-aligned `PVVEP04` header (`Struct3dTowerV2` + `EvoTowerV4`)."""
+class Pvvep05Header:
+    """Clean-break 512-byte 64B-aligned `PVVEP05` header (`Struct3dTowerV3` 80D + `EvoTowerV4` 238D)."""
 
     flags: int
     payload_offset: int
@@ -4706,7 +4753,7 @@ class Pvvep04Header:
     payload_crc32c: int
     header_crc32c: int
     payload_sha256: bytes
-    # Struct3dTowerV2 block [104..184)
+    # Struct3dTowerV3 block [104..184)
     num_members_3d: int
     s3d_hidden_dim: int
     s3d_msg_dim: int
@@ -4766,23 +4813,31 @@ class Pvvep04Header:
     fusion_cons_lambda: float
     boltz_wt_gamma0: float
     indel_reg_beta: float
+    # PVVEP05 Hierarchical 3-Pillar Fusion & Gating block [332..360)
+    fusion_gemme_alpha_max: float = PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX
+    fusion_gemme_neff_mid: float = PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID
+    fusion_gemme_gap_power: float = PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER
+    fusion_phys_ddg_alpha: float = PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA
+    fusion_msa_ic_floor: float = PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR
+    fusion_afdb_pack_k: float = PVVEP05_DEFAULT_FUSION_AFDB_PACK_K
+    default_indel_mode: int = PVVEP05_DEFAULT_INDEL_MODE
 
     @property
     def has_struct3d(self) -> bool:
-        return (self.flags & PVVEP04_FLAG_HAS_STRUCT3D) != 0
+        return (self.flags & PVVEP05_FLAG_HAS_STRUCT3D) != 0
 
     @property
     def has_evo(self) -> bool:
-        return (self.flags & PVVEP04_FLAG_HAS_EVO) != 0
+        return (self.flags & PVVEP05_FLAG_HAS_EVO) != 0
 
     @property
     def evo_use_gauss_dca_skip(self) -> bool:
-        return (self.flags & PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP) != 0
+        return (self.flags & PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP) != 0
 
     def pack(self) -> bytes:
-        raw_zero_crc = _PVVEP04_HEADER_STRUCT.pack(
-            PVVEP04_MAGIC,
-            PVVEP04_VERSION,
+        raw_zero_crc = _PVVEP05_HEADER_STRUCT.pack(
+            PVVEP05_MAGIC,
+            PVVEP05_VERSION,
             self.flags,
             self.payload_offset,
             self.payload_bytes,
@@ -4850,31 +4905,38 @@ class Pvvep04Header:
             self.fusion_cons_lambda,
             self.boltz_wt_gamma0,
             self.indel_reg_beta,
-            _ZERO_RESERVED_180,
+            self.fusion_gemme_alpha_max,
+            self.fusion_gemme_neff_mid,
+            self.fusion_gemme_gap_power,
+            self.fusion_phys_ddg_alpha,
+            self.fusion_msa_ic_floor,
+            self.fusion_afdb_pack_k,
+            self.default_indel_mode,
+            _ZERO_RESERVED_152,
         )
         h_crc = crc32c(raw_zero_crc[:68] + raw_zero_crc[72:])
         return raw_zero_crc[:68] + struct.pack("<I", h_crc) + raw_zero_crc[72:]
 
     @classmethod
-    def unpack_and_validate(cls, data: bytes | memoryview) -> Pvvep04Header:
-        if len(data) < PVVEP04_HEADER_BYTES:
-            raise ValueError(f"PVVEP04 header truncated: {len(data)} < {PVVEP04_HEADER_BYTES}")
-        raw = bytes(data[:PVVEP04_HEADER_BYTES])
-        vals = _PVVEP04_HEADER_STRUCT.unpack(raw)
+    def unpack_and_validate(cls, data: bytes | memoryview) -> Pvvep05Header:
+        if len(data) < PVVEP05_HEADER_BYTES:
+            raise ValueError(f"PVVEP05 header truncated: {len(data)} < {PVVEP05_HEADER_BYTES}")
+        raw = bytes(data[:PVVEP05_HEADER_BYTES])
+        vals = _PVVEP05_HEADER_STRUCT.unpack(raw)
         magic, ver, flags = vals[0], vals[1], vals[2]
-        if magic != PVVEP04_MAGIC:
-            raise ValueError(f"Invalid PVVEP04 magic: {magic!r}")
-        if ver != PVVEP04_VERSION:
-            raise ValueError(f"Unsupported PVVEP04 version: {ver} (expected {PVVEP04_VERSION})")
-        if (flags & ~PVVEP04_KNOWN_FLAGS_MASK) != 0:
-            raise ValueError(f"Unknown PVVEP04 flags bits: {flags:#x} (known={PVVEP04_KNOWN_FLAGS_MASK:#x})")
+        if magic != PVVEP05_MAGIC:
+            raise ValueError(f"Invalid PVVEP05 magic: {magic!r}")
+        if ver != PVVEP05_VERSION:
+            raise ValueError(f"Unsupported PVVEP05 version: {ver} (expected {PVVEP05_VERSION})")
+        if (flags & ~PVVEP05_KNOWN_FLAGS_MASK) != 0:
+            raise ValueError(f"Unknown PVVEP05 flags bits: {flags:#x} (known={PVVEP05_KNOWN_FLAGS_MASK:#x})")
         reserved = vals[-1]
         if any(b != 0 for b in reserved):
-            raise ValueError("PVVEP04 header reserved tail [332..512) contains non-zero bytes")
+            raise ValueError("PVVEP05 header reserved tail [360..512) contains non-zero bytes")
         h_crc_stored = int(vals[10])
         h_crc_calc = crc32c(raw[:68] + raw[72:])
         if h_crc_stored != h_crc_calc:
-            raise ValueError(f"PVVEP04 header CRC-32C mismatch: stored={h_crc_stored:#x}, calc={h_crc_calc:#x}")
+            raise ValueError(f"PVVEP05 header CRC-32C mismatch: stored={h_crc_stored:#x}, calc={h_crc_calc:#x}")
 
         hdr = cls(
             flags=int(flags),
@@ -4944,52 +5006,83 @@ class Pvvep04Header:
             fusion_cons_lambda=float(vals[66]),
             boltz_wt_gamma0=float(vals[67]),
             indel_reg_beta=float(vals[68]),
+            fusion_gemme_alpha_max=float(vals[69]),
+            fusion_gemme_neff_mid=float(vals[70]),
+            fusion_gemme_gap_power=float(vals[71]),
+            fusion_phys_ddg_alpha=float(vals[72]),
+            fusion_msa_ic_floor=float(vals[73]),
+            fusion_afdb_pack_k=float(vals[74]),
+            default_indel_mode=int(vals[75]),
         )
-        if hdr.payload_offset != PVVEP04_HEADER_BYTES:
-            raise ValueError(f"PVVEP04 payload_offset must be {PVVEP04_HEADER_BYTES}, got {hdr.payload_offset}")
-        if (hdr.payload_bytes % PVVEP04_ALIGN) != 0:
-            raise ValueError(f"PVVEP04 payload_bytes {hdr.payload_bytes} not 64B-aligned")
+        if hdr.payload_offset != PVVEP05_HEADER_BYTES:
+            raise ValueError(f"PVVEP05 payload_offset must be {PVVEP05_HEADER_BYTES}, got {hdr.payload_offset}")
+        if (hdr.payload_bytes % PVVEP05_ALIGN) != 0:
+            raise ValueError(f"PVVEP05 payload_bytes {hdr.payload_bytes} not 64B-aligned")
+        if hdr.payload_offset + hdr.payload_bytes > PVVEP05_MAX_FILE_BYTES:
+            raise ValueError(
+                f"PVVEP05 total file size {hdr.payload_offset + hdr.payload_bytes} B exceeds 16 MiB ceiling ({PVVEP05_MAX_FILE_BYTES} B)"
+            )
         if hdr.s3d_aux_exported != 0 or hdr.evo_aux_exported != 0:
-            raise ValueError(f"PVVEP04 forbids exported aux heads (s3d={hdr.s3d_aux_exported}, evo={hdr.evo_aux_exported})")
+            raise ValueError(f"PVVEP05 forbids exported aux heads (s3d={hdr.s3d_aux_exported}, evo={hdr.evo_aux_exported})")
         if hdr.evo_reserved_f32 != 0.0:
-            raise ValueError(f"PVVEP04 evo_reserved_f32 must be 0.0, got {hdr.evo_reserved_f32}")
-        if hdr.ensemble_combine_mode != PVVEP04_ENSEMBLE_MEAN_POTTS:
-            raise ValueError(f"Unsupported PVVEP04 ensemble_combine_mode={hdr.ensemble_combine_mode}")
-        if hdr.weight_dtype != PVVEP04_WEIGHT_DTYPE_FP32_BLIS:
-            raise ValueError(f"Unsupported PVVEP04 weight_dtype={hdr.weight_dtype}")
+            raise ValueError(f"PVVEP05 evo_reserved_f32 must be 0.0, got {hdr.evo_reserved_f32}")
+        if hdr.ensemble_combine_mode != PVVEP05_ENSEMBLE_MEAN_POTTS:
+            raise ValueError(f"Unsupported PVVEP05 ensemble_combine_mode={hdr.ensemble_combine_mode}")
+        if hdr.weight_dtype != PVVEP05_WEIGHT_DTYPE_FP32_BLIS:
+            raise ValueError(f"Unsupported PVVEP05 weight_dtype={hdr.weight_dtype}")
         if not (hdr.has_struct3d or hdr.has_evo):
-            raise ValueError("PVVEP04 must contain at least one tower (HAS_STRUCT3D or HAS_EVO)")
+            raise ValueError("PVVEP05 must contain at least one tower (HAS_STRUCT3D or HAS_EVO)")
         if hdr.has_struct3d:
-            if not (1 <= hdr.num_members_3d <= PVVEP04_MAX_MEMBERS):
+            if not (1 <= hdr.num_members_3d <= PVVEP05_MAX_MEMBERS):
                 raise ValueError(f"Invalid num_members_3d={hdr.num_members_3d}")
-            if hdr.s3d_node_in_dim != PVVEP02_STRUCT3D_NODE_IN_DIM:
-                raise ValueError(f"Invalid s3d_node_in_dim={hdr.s3d_node_in_dim}")
+            if hdr.s3d_node_in_dim != PVVEP05_STRUCT3D_NODE_IN_DIM:
+                raise ValueError(
+                    f"Invalid PVVEP05 s3d_node_in_dim={hdr.s3d_node_in_dim} (expected {PVVEP05_STRUCT3D_NODE_IN_DIM})"
+                )
+            exp_s3d_edge = compute_pvvep05_struct3d_edge_in_dim(hdr.s3d_num_rbf, hdr.s3d_max_rel_pos)
+            if hdr.s3d_edge_in_dim != exp_s3d_edge:
+                raise ValueError(f"Invalid s3d_edge_in_dim={hdr.s3d_edge_in_dim} (expected {exp_s3d_edge})")
         elif hdr.num_members_3d != 0 or hdr.s3d_payload_offset != 0 or hdr.s3d_member_stride_bytes != 0:
-            raise ValueError("PVVEP04 HAS_STRUCT3D=0 requires zero s3d counts/offsets")
+            raise ValueError("PVVEP05 HAS_STRUCT3D=0 requires zero s3d counts/offsets")
         if hdr.has_evo:
-            if not (1 <= hdr.num_members_evo <= PVVEP04_MAX_MEMBERS):
+            if not (1 <= hdr.num_members_evo <= PVVEP05_MAX_MEMBERS):
                 raise ValueError(f"Invalid num_members_evo={hdr.num_members_evo}")
-            if hdr.evo_node_in_dim != PVVEP04_EVO_NODE_IN_DIM:
+            if hdr.evo_node_in_dim != PVVEP05_EVO_NODE_IN_DIM:
                 raise ValueError(f"Invalid evo_node_in_dim={hdr.evo_node_in_dim}")
-            exp_edge = compute_pvvep04_evo_edge_in_dim(hdr.evo_max_rel_pos)
+            exp_edge = compute_pvvep05_evo_edge_in_dim(hdr.evo_max_rel_pos)
             if hdr.evo_edge_in_dim != exp_edge:
                 raise ValueError(f"Invalid evo_edge_in_dim={hdr.evo_edge_in_dim} (expected {exp_edge})")
             if hdr.evo_j_low_rank < 1 or hdr.evo_hopfield_rank < 1:
                 raise ValueError(f"Invalid evo ranks j={hdr.evo_j_low_rank}, hop={hdr.evo_hopfield_rank}")
         elif hdr.num_members_evo != 0 or hdr.evo_payload_offset != 0 or hdr.evo_member_stride_bytes != 0 or hdr.evo_use_gauss_dca_skip:
-            raise ValueError("PVVEP04 HAS_EVO=0 requires zero evo counts/offsets/flags")
-        if not (0.0 <= hdr.fusion_cons_lambda <= 1.0):
+            raise ValueError("PVVEP05 HAS_EVO=0 requires zero evo counts/offsets/flags")
+        if (not math.isfinite(hdr.fusion_cons_lambda)) or not (0.0 <= hdr.fusion_cons_lambda <= 1.0):
             raise ValueError(f"fusion_cons_lambda out of [0, 1]: {hdr.fusion_cons_lambda}")
         if (not math.isfinite(hdr.boltz_wt_gamma0)) or hdr.boltz_wt_gamma0 < 0.0:
             raise ValueError(f"boltz_wt_gamma0 must be finite >= 0: {hdr.boltz_wt_gamma0}")
         if (not math.isfinite(hdr.indel_reg_beta)) or hdr.indel_reg_beta <= 0.0:
             raise ValueError(f"indel_reg_beta must be finite > 0: {hdr.indel_reg_beta}")
+        # Validate [332..360) PVVEP05 Hierarchical 3-Pillar Fusion & Gating block
+        if (not math.isfinite(hdr.fusion_gemme_alpha_max)) or not (0.0 <= hdr.fusion_gemme_alpha_max <= 1.0):
+            raise ValueError(f"fusion_gemme_alpha_max must be finite in [0, 1]: {hdr.fusion_gemme_alpha_max}")
+        if (not math.isfinite(hdr.fusion_gemme_neff_mid)) or hdr.fusion_gemme_neff_mid <= 0.0:
+            raise ValueError(f"fusion_gemme_neff_mid must be finite > 0: {hdr.fusion_gemme_neff_mid}")
+        if (not math.isfinite(hdr.fusion_gemme_gap_power)) or hdr.fusion_gemme_gap_power < 0.0:
+            raise ValueError(f"fusion_gemme_gap_power must be finite >= 0: {hdr.fusion_gemme_gap_power}")
+        if (not math.isfinite(hdr.fusion_phys_ddg_alpha)) or not (0.0 <= hdr.fusion_phys_ddg_alpha <= 1.0):
+            raise ValueError(f"fusion_phys_ddg_alpha must be finite in [0, 1]: {hdr.fusion_phys_ddg_alpha}")
+        if (not math.isfinite(hdr.fusion_msa_ic_floor)) or not (0.0 <= hdr.fusion_msa_ic_floor <= 1.0):
+            raise ValueError(f"fusion_msa_ic_floor must be finite in [0, 1]: {hdr.fusion_msa_ic_floor}")
+        if (not math.isfinite(hdr.fusion_afdb_pack_k)) or hdr.fusion_afdb_pack_k < 0.0:
+            raise ValueError(f"fusion_afdb_pack_k must be finite >= 0: {hdr.fusion_afdb_pack_k}")
+        if hdr.default_indel_mode not in (PVVEP05_INDEL_MODE_PURE_POTTS, PVVEP05_INDEL_MODE_HYBRID_S2):
+            raise ValueError(f"Invalid PVVEP05 default_indel_mode={hdr.default_indel_mode} (expected 0 or 1)")
         return hdr
 
     def to_metadata_dict(self) -> dict[str, Any]:
         return {
-            "format": "PVVEP04",
-            "version": PVVEP04_VERSION,
+            "format": "PVVEP05",
+            "version": PVVEP05_VERSION,
             "flags": self.flags,
             "has_struct3d": self.has_struct3d,
             "has_evo": self.has_evo,
@@ -5004,6 +5097,10 @@ class Pvvep04Header:
             "header_crc32c": self.header_crc32c,
             "payload_sha256_hex": self.payload_sha256.hex(),
             "num_members_3d": self.num_members_3d,
+            "s3d_hidden_dim": self.s3d_hidden_dim,
+            "s3d_num_layers": self.s3d_num_layers,
+            "s3d_node_in_dim": self.s3d_node_in_dim,
+            "s3d_edge_in_dim": self.s3d_edge_in_dim,
             "num_members_evo": self.num_members_evo,
             "evo_hidden_dim": self.evo_hidden_dim,
             "evo_num_layers": self.evo_num_layers,
@@ -5021,13 +5118,20 @@ class Pvvep04Header:
             "boltz_wt_gamma0": self.boltz_wt_gamma0,
             "indel_reg_beta": self.indel_reg_beta,
             "indel_reg_half_win": self.indel_reg_half_win,
+            "fusion_gemme_alpha_max": self.fusion_gemme_alpha_max,
+            "fusion_gemme_neff_mid": self.fusion_gemme_neff_mid,
+            "fusion_gemme_gap_power": self.fusion_gemme_gap_power,
+            "fusion_phys_ddg_alpha": self.fusion_phys_ddg_alpha,
+            "fusion_msa_ic_floor": self.fusion_msa_ic_floor,
+            "fusion_afdb_pack_k": self.fusion_afdb_pack_k,
+            "default_indel_mode": self.default_indel_mode,
             "s3d_aux_exported": self.s3d_aux_exported,
             "evo_aux_exported": self.evo_aux_exported,
         }
 
 
-class MmapPvvep04Model:
-    """Zero-copy mmap reader & verifier for clean-break `PVVEP04` dual-tower binaries (zero PyTorch dep)."""
+class MmapPvvep05Model:
+    """Zero-copy mmap reader & verifier for clean-break `PVVEP05` dual-tower binaries (zero PyTorch dep)."""
 
     def __init__(self, path: str | Path, *, verify_checksums: bool = True) -> None:
         self.path = Path(path)
@@ -5038,13 +5142,13 @@ class MmapPvvep04Model:
         self.evo_members: tuple[PvvepMemberView, ...] = ()
         try:
             file_size = os.fstat(self._fh.fileno()).st_size
-            if file_size < PVVEP04_HEADER_BYTES:
-                raise ValueError(f"{self.path}: file too short ({file_size} B < {PVVEP04_HEADER_BYTES} B)")
+            if file_size < PVVEP05_HEADER_BYTES:
+                raise ValueError(f"{self.path}: file too short ({file_size} B < {PVVEP05_HEADER_BYTES} B)")
             mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
             self._mm = mm
             view = memoryview(mm)
             try:
-                self.header = Pvvep04Header.unpack_and_validate(view)
+                self.header = Pvvep05Header.unpack_and_validate(view)
                 expected_size = self.header.payload_offset + self.header.payload_bytes
                 if file_size != expected_size:
                     raise ValueError(f"{self.path}: file length {file_size} != expected {expected_size}")
@@ -5092,7 +5196,7 @@ class MmapPvvep04Model:
                     self.s3d_members = tuple(s3d_list)
 
                 if self.header.has_evo:
-                    evo_specs = _tensor_specs_for_pvvep04_evo(
+                    evo_specs = _tensor_specs_for_pvvep05_evo(
                         hidden_dim=self.header.evo_hidden_dim,
                         msg_dim=self.header.evo_msg_dim,
                         ffn_dim=self.header.evo_ffn_dim,
@@ -5149,7 +5253,7 @@ class MmapPvvep04Model:
                     pass
             self._mm = None
 
-    def __enter__(self) -> MmapPvvep04Model:
+    def __enter__(self) -> MmapPvvep05Model:
         return self
 
     def __exit__(self, *_exc: Any) -> None:
@@ -5202,9 +5306,9 @@ def _compute_active_tier_neff_v4_numpy(node_feat: np.ndarray) -> tuple[np.ndarra
     return neff_col, neff_prot
 
 
-def _infer_single_pvvep04_evo_member_numpy(
+def _infer_single_pvvep05_evo_member_numpy(
     member: PvvepMemberView,
-    hdr: Pvvep04Header,
+    hdr: Pvvep05Header,
     node_feat: np.ndarray,  # [L, 238]
     nbr_idx: np.ndarray,  # [L, K]
     edge_mask: np.ndarray,  # [L, K] bool
@@ -5354,7 +5458,7 @@ def _infer_single_pvvep04_evo_member_numpy(
     log_p = np.log(p_smooth + np.float32(hdr.evo_pssm_skip_eps))
     log_p_c = log_p - log_p.mean(axis=-1, keepdims=True)
     pg1 = _gelu_exact_numpy(
-        blis_linear_numpy(gate_in, t["pssm_gate_fc1.weight"], t["pssm_gate_fc1.bias"], hdr.evo_pssm_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM)
+        blis_linear_numpy(gate_in, t["pssm_gate_fc1.weight"], t["pssm_gate_fc1.bias"], hdr.evo_pssm_skip_hidden, PVVEP05_EVO_SKIP_GATE_IN_DIM)
     )
     g_pssm = np.float32(hdr.evo_pssm_skip_max_scale) * _sigmoid_numpy(
         blis_linear_numpy(pg1, t["pssm_gate_fc2.weight"], t["pssm_gate_fc2.bias"], 1, hdr.evo_pssm_skip_hidden)
@@ -5367,7 +5471,7 @@ def _infer_single_pvvep04_evo_member_numpy(
     act_j = (has_col & (np.abs(c_jump).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     act_d = (has_col & (np.abs(c_depth).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     cg1 = _gelu_exact_numpy(
-        blis_linear_numpy(gate_in, t["clade_gate_fc1.weight"], t["clade_gate_fc1.bias"], hdr.evo_clade_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM)
+        blis_linear_numpy(gate_in, t["clade_gate_fc1.weight"], t["clade_gate_fc1.bias"], hdr.evo_clade_skip_hidden, PVVEP05_EVO_SKIP_GATE_IN_DIM)
     )
     g_clade = np.float32(hdr.evo_clade_skip_max_scale) * np.tanh(
         blis_linear_numpy(cg1, t["clade_gate_fc2.weight"], t["clade_gate_fc2.bias"], 2, hdr.evo_clade_skip_hidden)
@@ -5385,7 +5489,7 @@ def _infer_single_pvvep04_evo_member_numpy(
     act_b16 = (has_col & (np.abs(b16).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     act_ind = (has_col & (np.abs(e_ind).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     bg1 = _gelu_exact_numpy(
-        blis_linear_numpy(gate_in, t["boltz_gate_fc1.weight"], t["boltz_gate_fc1.bias"], hdr.evo_boltz_skip_hidden, PVVEP04_EVO_SKIP_GATE_IN_DIM)
+        blis_linear_numpy(gate_in, t["boltz_gate_fc1.weight"], t["boltz_gate_fc1.bias"], hdr.evo_boltz_skip_hidden, PVVEP05_EVO_SKIP_GATE_IN_DIM)
     )
     g_boltz = np.float32(hdr.evo_boltz_skip_max_scale) * _sigmoid_numpy(
         blis_linear_numpy(bg1, t["boltz_gate_fc2.weight"], t["boltz_gate_fc2.bias"], 3, hdr.evo_boltz_skip_hidden)
@@ -5451,7 +5555,7 @@ def _infer_single_pvvep04_evo_member_numpy(
                 t["gauss_dca_gate_fc1.weight"],
                 t["gauss_dca_gate_fc1.bias"],
                 hdr.evo_gauss_dca_skip_hidden,
-                PVVEP04_EVO_SKIP_GATE_IN_DIM,
+                PVVEP05_EVO_SKIP_GATE_IN_DIM,
             )
         )
         g_site = (
@@ -5488,8 +5592,8 @@ def _infer_single_pvvep04_evo_member_numpy(
     return h_i, j_ij, hop_w, gamma_eff, indel_hmm, ins_aa
 
 
-def numpy_infer_pvvep04_struct3d(
-    model: MmapPvvep04Model,
+def numpy_infer_pvvep05_struct3d(
+    model: MmapPvvep05Model,
     *,
     base_node_feat: np.ndarray,
     coord_n_ca_c_o: np.ndarray,
@@ -5501,11 +5605,32 @@ def numpy_infer_pvvep04_struct3d(
     has_3d_edge: np.ndarray,
     rev_edge_slot: np.ndarray,
     same_chain: np.ndarray,
+    raw_gnm_dynamics: np.ndarray | None = None,
+    has_gnm_flag: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pure-NumPy zero-PyTorch `PVVEP04` `Struct3dTowerV2` inference (ensemble average)."""
+    """Pure-NumPy zero-PyTorch `PVVEP05` `Struct3dTowerV3` (`80D`) inference (ensemble average).
+
+    Accepts either pre-assembled 71D `base_node_feat` (with `[67..71)` GNM block) OR 67D
+    `base_node_feat` + optional `raw_gnm_dynamics` (`[L_q, 3]`) which is appended via the
+    exact pinned `encode_struct3d_v3_gnm_block_numpy` contract (`INV-V50-FORMAT-1`).
+    """
     hdr = model.header
     if not hdr.has_struct3d:
-        raise ValueError("PVVEP04 binary does not contain a Struct3dTowerV2 tower")
+        raise ValueError("PVVEP05 binary does not contain a Struct3dTowerV3 tower")
+    bnf = np.asarray(base_node_feat, dtype=np.float32)
+    if bnf.shape[-1] == 67:
+        n_tot = int(bnf.shape[0])
+        bnf_71 = np.zeros((n_tot, PVVEP05_STRUCT3D_BASE_NODE_DIM), dtype=np.float32)
+        bnf_71[:, :67] = bnf
+        q_cm = np.asarray(coord_mask[:query_len], dtype=np.bool_)
+        bnf_71[:query_len, 67:71] = encode_struct3d_v3_gnm_block_numpy(
+            raw_gnm_dynamics, q_cm, has_gnm_flag=has_gnm_flag
+        )
+        bnf = bnf_71
+    elif bnf.shape[-1] != PVVEP05_STRUCT3D_BASE_NODE_DIM:
+        raise ValueError(
+            f"PVVEP05 Struct3dTowerV3 expects 67D or 71D base_node_feat, got shape {bnf.shape}"
+        )
     torsions, edge_in = compute_struct3d_v2_geom_numpy(
         coord_n_ca_c_o=coord_n_ca_c_o,
         coord_mask=coord_mask,
@@ -5520,7 +5645,7 @@ def numpy_infer_pvvep04_struct3d(
         rbf_d_min=hdr.s3d_rbf_d_min,
         rbf_d_max=hdr.s3d_rbf_d_max,
     )
-    node_in = np.concatenate([np.asarray(base_node_feat, dtype=np.float32), torsions], axis=-1).astype(np.float32)
+    node_in = np.concatenate([bnf, torsions], axis=-1).astype(np.float32)
 
     h_acc = None
     j_acc = None
@@ -5558,8 +5683,8 @@ def numpy_infer_pvvep04_struct3d(
     )
 
 
-def numpy_infer_pvvep04_evo(
-    model: MmapPvvep04Model,
+def numpy_infer_pvvep05_evo(
+    model: MmapPvvep05Model,
     *,
     node_feat: np.ndarray,
     nbr_idx: np.ndarray,
@@ -5574,13 +5699,13 @@ def numpy_infer_pvvep04_evo(
     gdca_k_rev: np.ndarray | None = None,
     gdca_j: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pure-NumPy zero-PyTorch `PVVEP04` `EvoTowerV4` inference -> `(h_i, J_ij, hop_w, hop_gamma_eff, indel_hmm, ins_aa)`."""
+    """Pure-NumPy zero-PyTorch `PVVEP05` `EvoTowerV4` inference -> `(h_i, J_ij, hop_w, hop_gamma_eff, indel_hmm, ins_aa)`."""
     hdr = model.header
     if not hdr.has_evo:
-        raise ValueError("PVVEP04 binary does not contain an EvoTowerV4 tower")
+        raise ValueError("PVVEP05 binary does not contain an EvoTowerV4 tower")
     n_m = len(model.evo_members)
     if n_m == 1:
-        return _infer_single_pvvep04_evo_member_numpy(
+        return _infer_single_pvvep05_evo_member_numpy(
             model.evo_members[0],
             hdr,
             node_feat=node_feat,
@@ -5604,7 +5729,7 @@ def numpy_infer_pvvep04_evo(
     hop_g_list: list[np.ndarray] = []
     inv_m = 1.0 / float(n_m)
     for member in model.evo_members:
-        hm, jm, hw, hg, hmmm, insm = _infer_single_pvvep04_evo_member_numpy(
+        hm, jm, hw, hg, hmmm, insm = _infer_single_pvvep05_evo_member_numpy(
             member,
             hdr,
             node_feat=node_feat,
@@ -5643,7 +5768,7 @@ def numpy_infer_pvvep04_evo(
     )
 
 
-def numpy_pvvep04_conditional_logits(
+def numpy_pvvep05_conditional_logits(
     h_i: np.ndarray,  # [L, 20]
     j_ij: np.ndarray,  # [L, K, 20, 20]
     nbr_idx: np.ndarray,  # [L, K]
@@ -5680,7 +5805,7 @@ def numpy_pvvep04_conditional_logits(
     return cond
 
 
-def numpy_pvvep04_single_mutant_delta_e(
+def numpy_pvvep05_single_mutant_delta_e(
     h_i: np.ndarray,
     j_ij: np.ndarray,
     nbr_idx: np.ndarray,
@@ -5691,7 +5816,7 @@ def numpy_pvvep04_single_mutant_delta_e(
     hopfield_gamma_eff: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Returns `(cond_logits [L, 20], delta_e [L, 20])` in fp32 with exact `delta_e[i, wt_i] == 0.0`."""
-    cond = numpy_pvvep04_conditional_logits(
+    cond = numpy_pvvep05_conditional_logits(
         h_i, j_ij, nbr_idx, edge_mask, wt_aa, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
     )
     seq_len = int(h_i.shape[0])
@@ -5703,7 +5828,7 @@ def numpy_pvvep04_single_mutant_delta_e(
     return cond, delta_e
 
 
-def numpy_pvvep04_multi_mutant_delta_e(
+def numpy_pvvep05_multi_mutant_delta_e(
     h_i: np.ndarray,
     j_ij: np.ndarray,
     nbr_idx: np.ndarray,
@@ -5715,7 +5840,7 @@ def numpy_pvvep04_multi_mutant_delta_e(
     hopfield_gamma_eff: np.ndarray | None = None,
     cond_logits: np.ndarray | None = None,
 ) -> float:
-    """Exact multi-mutant Potts + Global Hopfield ΔE in fp64 (`INV-V40-HOPFIELD-GAUGE-5`)."""
+    """Exact single-tower multi-mutant Potts + Global Hopfield ΔE in fp64 (`INV-V40-HOPFIELD-GAUGE-5`)."""
     wt = np.asarray(wt_aa, dtype=np.int64)
     seq_len = int(h_i.shape[0])
     dedup: dict[int, int] = {}
@@ -5727,7 +5852,7 @@ def numpy_pvvep04_multi_mutant_delta_e(
     if not dedup:
         return 0.0
     if cond_logits is None:
-        cond_logits = numpy_pvvep04_conditional_logits(
+        cond_logits = numpy_pvvep05_conditional_logits(
             h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
         )
     # Sum of single-mutant conditional changes
@@ -5739,7 +5864,7 @@ def numpy_pvvep04_multi_mutant_delta_e(
     mut_positions = sorted(dedup.keys())
     em = np.asarray(edge_mask, dtype=np.bool_)
     nbr = np.asarray(nbr_idx, dtype=np.int64)
-    for idx_u, u in enumerate(mut_positions):
+    for u in mut_positions:
         wu = int(wt[u])
         au = dedup[u]
         for k_s in range(nbr.shape[1]):
@@ -5772,26 +5897,478 @@ def numpy_pvvep04_multi_mutant_delta_e(
     return float(de)
 
 
-def numpy_pvvep04_tower_rms_scale(
+def numpy_pvvep05_row_centered_rms(
+    mat: np.ndarray,  # [L, 20]
+    *,
+    site_weights: np.ndarray | None = None,
+    eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> tuple[float, bool]:
+    """Canonical row-centered weighted RMS (`INV-V50-FUSION-3`).
+
+    Returns `(sigma, has_nonzero_var)` where `z_c(i, a) = x(i, a) - mean_b x(i, b)` and
+    `sigma = max(sqrt(weighted_mean(z_c^2) + eps), min_scale)`.
+    """
+    c64 = np.asarray(mat, dtype=np.float64)
+    if c64.shape[0] == 0:
+        return float(min_scale), False
+    row_fin = np.all(np.isfinite(c64), axis=-1)
+    if not np.any(row_fin):
+        return float(min_scale), False
+    safe_c = np.where(row_fin[:, None], c64, 0.0)
+    z_c = safe_c - safe_c.mean(axis=-1, keepdims=True)
+    sq_site = np.where(row_fin, (z_c * z_c).mean(axis=-1), 0.0)
+    if site_weights is not None:
+        raw_sw = np.asarray(site_weights, dtype=np.float64)
+        sw = np.where(row_fin & np.isfinite(raw_sw), np.maximum(raw_sw, 0.0), 0.0)
+        sw_sum = float(sw.sum())
+        if sw_sum > 0.0:
+            mean_sq = float((sq_site * sw).sum() / sw_sum)
+        else:
+            mean_sq = float(sq_site[row_fin].mean())
+    else:
+        mean_sq = float(sq_site[row_fin].mean())
+    sigma = max(math.sqrt(mean_sq + float(eps)), float(min_scale))
+    has_var = (mean_sq > 0.0) and (sigma > float(min_scale))
+    return float(sigma), bool(has_var)
+
+
+def numpy_pvvep05_tower_rms_scale(
     cond_logits: np.ndarray,  # [L, 20]
     *,
     site_weights: np.ndarray | None = None,
-    eps: float = PVVEP04_DEFAULT_RMS_EPS,
-    min_scale: float = PVVEP04_DEFAULT_RMS_MIN_SCALE,
+    eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
-    """Computes WT-free centered conditional-logit RMS scale `sigma` strictly in fp32/fp64."""
-    c64 = np.asarray(cond_logits, dtype=np.float64)
-    if c64.shape[0] == 0:
-        return float(min_scale)
-    z_c = c64 - c64.mean(axis=-1, keepdims=True)
-    sq_site = (z_c * z_c).mean(axis=-1)
-    if site_weights is not None:
-        sw = np.maximum(np.where(np.isfinite(site_weights), site_weights, 0.0), 0.0)
-        sw_sum = float(sw.sum())
-        mean_sq = float((sq_site * sw).sum() / sw_sum) if sw_sum > 0.0 else float(sq_site.mean())
+    """Computes canonical WT-free row-centered weighted RMS scale `sigma` (`INV-V50-FUSION-3`)."""
+    sigma, _ = numpy_pvvep05_row_centered_rms(
+        cond_logits, site_weights=site_weights, eps=eps, min_scale=min_scale
+    )
+    return sigma
+
+
+def compute_pvvep05_afdb_packing_c3d_numpy(
+    ca_coords: np.ndarray | None,  # [L, 3] float32 or None
+    coord_mask: np.ndarray,  # [L] bool
+    *,
+    modality: int,
+    plddt: np.ndarray | None = None,  # [L] float32 in [0, 100]
+    fusion_afdb_pack_k: float = PVVEP05_DEFAULT_FUSION_AFDB_PACK_K,
+) -> np.ndarray:
+    """Computes `PVVEP05` per-residue `c_3d` with Targeted Fix A AF2 non-local Cα packing gate (`INV-V50-FUSION-3`).
+
+    - Experimental: `c_3d[i] = 1.0` when `coord_mask[i]` and finite `Cα[i]`, else `0.0`.
+    - AlphaFold: `c_3d[i] = clamp(plddt[i]/100, 0, 1) * pack_factor(i)` where
+      `pack_factor(i) = 1.0` if `k_pack <= 0.0`, else `n_nl(i) / (n_nl(i) + k_pack)` with
+      `n_nl(i) = |{j : |i-j| >= 6, valid[j], ||Cα[i] - Cα[j]||_2 <= 10.0 Å}|` (zero `0/0` NaN!).
+    """
+    cm = np.asarray(coord_mask, dtype=np.bool_)
+    seq_len = int(cm.shape[0])
+    if seq_len == 0:
+        return np.zeros((0,), dtype=np.float32)
+    if ca_coords is not None:
+        ca = np.asarray(ca_coords, dtype=np.float64)
+        valid = cm & np.all(np.isfinite(ca), axis=-1)
     else:
-        mean_sq = float(sq_site.mean())
-    return max(math.sqrt(mean_sq + float(eps)), float(min_scale))
+        ca = None
+        valid = cm.copy()
+    if int(modality) == int(StructureModality.EXPERIMENTAL):
+        return valid.astype(np.float32)
+    if int(modality) != int(StructureModality.ALPHAFOLD):
+        return np.zeros((seq_len,), dtype=np.float32)
+
+    if plddt is None:
+        base_c = valid.astype(np.float64)
+    else:
+        p = np.asarray(plddt, dtype=np.float64)
+        p_clean = np.where(np.isfinite(p), np.clip(p / 100.0, 0.0, 1.0), 0.0)
+        base_c = np.where(valid, p_clean, 0.0)
+
+    k_pack = float(fusion_afdb_pack_k)
+    if (not math.isfinite(k_pack)) or k_pack <= 0.0 or ca is None:
+        return np.where(valid, base_c, 0.0).astype(np.float32)
+
+    idx = np.arange(seq_len, dtype=np.int64)
+    non_local = np.abs(idx[:, None] - idx[None, :]) >= 6
+    ca_safe = np.where(valid[:, None], ca, 0.0)
+    diff = ca_safe[:, None, :] - ca_safe[None, :, :]
+    d2 = np.sum(diff * diff, axis=-1)
+    pair_ok = valid[:, None] & valid[None, :] & non_local & (d2 <= 100.0)
+    n_nl = pair_ok.sum(axis=-1).astype(np.float64)
+    pack_factor = n_nl / (n_nl + k_pack)
+    return np.where(valid, base_c * pack_factor, 0.0).astype(np.float32)
+
+
+def numpy_pvvep05_fuse_3d_pillar(
+    de_3d: np.ndarray,  # [L, 20] neural 3D ΔE
+    *,
+    c_3d: np.ndarray,  # [L] float32
+    coord_mask: np.ndarray,  # [L] bool
+    phys_ddg: np.ndarray | None = None,  # [L, 20] float32/float16 analytical Phys ΔΔG
+    fusion_phys_ddg_alpha: float = PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+    rms_eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    sigma_3d: float | None = None,
+) -> tuple[np.ndarray, float, float, float]:
+    """Unified 3D Pillar (`s_3d`) with per-site abstention guards (`INV-V50-FUSION-3`).
+
+    Returns `(s_3d [L, 20] fp32, sigma_3d, sigma_phys, sigma_u3d)`.
+    Guarantees continuous `alpha -> 0+` limit and zero neural attenuation on abstaining sites.
+    """
+    de32 = np.asarray(de_3d, dtype=np.float64)
+    seq_len = int(de32.shape[0])
+    c32 = np.asarray(c_3d, dtype=np.float64)
+    cm = np.asarray(coord_mask, dtype=np.bool_)
+
+    if sigma_3d is None:
+        sig3d, _ = numpy_pvvep05_row_centered_rms(de32, site_weights=c32, eps=rms_eps, min_scale=rms_min_scale)
+    else:
+        sig3d = max(float(sigma_3d), float(rms_min_scale))
+    s_3d_nn = de32 / sig3d
+
+    alpha = float(fusion_phys_ddg_alpha)
+    if (not math.isfinite(alpha)) or alpha <= 0.0 or phys_ddg is None or seq_len == 0:
+        return s_3d_nn.astype(np.float32), sig3d, 0.0, 1.0
+
+    p64_raw = np.asarray(phys_ddg, dtype=np.float64)
+    p64 = np.where(np.isfinite(p64_raw), p64_raw, 0.0)
+    site_ok = cm & np.any(p64 != 0.0, axis=-1)
+    if not np.any(site_ok):
+        return s_3d_nn.astype(np.float32), sig3d, 0.0, 1.0
+
+    w_phys = c32 * site_ok.astype(np.float64)
+    if float(w_phys.sum()) <= 0.0:
+        w_phys = site_ok.astype(np.float64)
+    sig_phys, has_phys_var = numpy_pvvep05_row_centered_rms(
+        p64, site_weights=w_phys, eps=rms_eps, min_scale=rms_min_scale
+    )
+    if not has_phys_var:
+        return s_3d_nn.astype(np.float32), sig3d, sig_phys, 1.0
+
+    a_site = np.where(site_ok, alpha, 0.0)[:, None]
+    p_safe = np.where(site_ok[:, None], p64 / sig_phys, 0.0)
+    u_3d = (1.0 - a_site) * s_3d_nn + a_site * p_safe
+    sig_u3d, has_u3d_var = numpy_pvvep05_row_centered_rms(
+        u_3d, site_weights=c32, eps=rms_eps, min_scale=rms_min_scale
+    )
+    if not has_u3d_var:
+        return s_3d_nn.astype(np.float32), sig3d, sig_phys, sig_u3d
+    return (u_3d / sig_u3d).astype(np.float32), sig3d, sig_phys, sig_u3d
+
+
+def numpy_pvvep05_fuse_msa_pillar(
+    de_evo: np.ndarray,  # [L, 20] neural Evo ΔE
+    *,
+    has_msa_col: np.ndarray,  # [L] bool
+    neff: float,
+    gap_frac: np.ndarray | None = None,  # [L] float32 in [0, 1]
+    prod_gemme_delta_e: np.ndarray | None = None,  # [L, 20] analytical GEMME ΔE
+    fusion_gemme_alpha_max: float = PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+    fusion_gemme_neff_mid: float = PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+    fusion_gemme_gap_power: float = PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+    rms_eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    sigma_evo: float | None = None,
+) -> tuple[np.ndarray, float, float, float]:
+    """Unified MSA Pillar (`s_msa`) with per-site abstention & depth/gap gating (`INV-V50-FUSION-3`).
+
+    Returns `(s_msa [L, 20] fp32, sigma_evo, sigma_gemme, sigma_umsa)`.
+    """
+    de64 = np.asarray(de_evo, dtype=np.float64)
+    seq_len = int(de64.shape[0])
+    hmc = np.asarray(has_msa_col, dtype=np.bool_)
+    w_msa = hmc.astype(np.float64)
+
+    if sigma_evo is None:
+        sig_evo, _ = numpy_pvvep05_row_centered_rms(de64, site_weights=w_msa, eps=rms_eps, min_scale=rms_min_scale)
+    else:
+        sig_evo = max(float(sigma_evo), float(rms_min_scale))
+    s_evo = de64 / sig_evo
+
+    alpha_max = float(fusion_gemme_alpha_max)
+    neff_val = float(neff) if (math.isfinite(float(neff)) and float(neff) > 0.0) else 0.0
+    if (
+        (not math.isfinite(alpha_max))
+        or alpha_max <= 0.0
+        or prod_gemme_delta_e is None
+        or seq_len == 0
+        or neff_val <= 0.0
+    ):
+        return s_evo.astype(np.float32), sig_evo, 0.0, 1.0
+
+    g64_raw = np.asarray(prod_gemme_delta_e, dtype=np.float64)
+    g64 = np.where(np.isfinite(g64_raw), g64_raw, 0.0)
+    site_ok = hmc & np.any(g64 != 0.0, axis=-1)
+    if not np.any(site_ok):
+        return s_evo.astype(np.float32), sig_evo, 0.0, 1.0
+
+    sig_gemme, has_gemme_var = numpy_pvvep05_row_centered_rms(
+        g64, site_weights=site_ok.astype(np.float64), eps=rms_eps, min_scale=rms_min_scale
+    )
+    if not has_gemme_var:
+        return s_evo.astype(np.float32), sig_evo, sig_gemme, 1.0
+
+    neff_mid = max(float(fusion_gemme_neff_mid), 1.0e-12)
+    neff_gate = neff_val / (neff_val + neff_mid)
+    p_gap = float(fusion_gemme_gap_power)
+    if gap_frac is None or (not math.isfinite(p_gap)) or p_gap <= 0.0:
+        gap_factor = np.ones((seq_len,), dtype=np.float64)
+    else:
+        gf = np.asarray(gap_frac, dtype=np.float64)
+        g_clamped = np.where(np.isfinite(gf), np.clip(gf, 0.0, 1.0), 0.0)
+        gap_factor = np.power(1.0 - g_clamped, p_gap)
+
+    a_site = np.where(site_ok, alpha_max * neff_gate * gap_factor, 0.0)[:, None]
+    g_safe = np.where(site_ok[:, None], g64 / sig_gemme, 0.0)
+    u_msa = (1.0 - a_site) * s_evo + a_site * g_safe
+    sig_umsa, has_umsa_var = numpy_pvvep05_row_centered_rms(
+        u_msa, site_weights=w_msa, eps=rms_eps, min_scale=rms_min_scale
+    )
+    if not has_umsa_var:
+        return s_evo.astype(np.float32), sig_evo, sig_gemme, sig_umsa
+    return (u_msa / sig_umsa).astype(np.float32), sig_evo, sig_gemme, sig_umsa
+
+
+def compute_pvvep05_fusion_weights_numpy(
+    *,
+    c_3d: np.ndarray,  # [L] float32
+    shell_cons: np.ndarray,  # [L] float32 in [0, 1]
+    has_msa_col: np.ndarray,  # [L] bool
+    has_msa: bool,
+    neff: float,
+    fusion_weight: float = PVVEP05_DEFAULT_FUSION_WEIGHT,
+    neff_ramp_k: float = PVVEP05_DEFAULT_NEFF_RAMP_K,
+    fusion_cons_lambda: float = PVVEP05_DEFAULT_FUSION_CONS_LAMBDA,
+    fusion_msa_ic_floor: float = PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes `PVVEP05` orthogonal 3D vs. MSA weights `(alpha_3d, beta_evo)` with Targeted Fix B & IDR dual-zero guard (`INV-V50-FUSION-3`)."""
+    c = np.clip(np.nan_to_num(np.asarray(c_3d, dtype=np.float64), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    seq_len = int(c.shape[0])
+    if seq_len == 0:
+        return np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+
+    hmc = np.asarray(has_msa_col, dtype=np.bool_)
+    sc = np.clip(np.nan_to_num(np.asarray(shell_cons, dtype=np.float64), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    valid_cnt = int(np.sum(hmc))
+    mean_shell_cons = float(sc[hmc].mean()) if (has_msa and valid_cnt > 0) else 0.0
+    ic_floor = min(max(float(fusion_msa_ic_floor), 0.0), 1.0)
+    ic_factor = min(max(max(mean_shell_cons, ic_floor), 0.0), 1.0)
+
+    neff_val = float(neff) if (math.isfinite(float(neff)) and float(neff) > 0.0) else 0.0
+    g_p = (neff_val / (neff_val + max(float(neff_ramp_k), 1.0e-12))) if (has_msa and neff_val > 0.0) else 0.0
+    fw = float(fusion_weight) if (math.isfinite(float(fusion_weight)) and float(fusion_weight) > 0.0) else 0.0
+    w_eff = fw * g_p * ic_factor
+
+    if w_eff <= 0.0:
+        c_out = c if float(c.sum()) > 0.0 else np.ones((seq_len,), dtype=np.float64)
+        return c_out.astype(np.float32), np.zeros((seq_len,), dtype=np.float32)
+
+    denom = 1.0 + w_eff
+    alpha_3d = c / denom
+    lam = min(max(float(fusion_cons_lambda), 0.0), 1.0)
+    beta_base = w_eff / denom
+    b_arr = beta_base * (lam * sc + (1.0 - lam))
+    # Dual-zero guard: on an AF2 IDR (`c_3d[i] == 0.0`) with an MSA column, guarantee `beta_evo[i] > 0.0`!
+    dual_zero = bool(has_msa) & (c == 0.0) & hmc & (b_arr <= 0.0)
+    beta_evo = np.where(dual_zero, beta_base * 1.0e-3, b_arr)
+    return alpha_3d.astype(np.float32), beta_evo.astype(np.float32)
+
+
+def numpy_pvvep05_fuse_towers(
+    *,
+    de_3d: np.ndarray | None,
+    de_evo: np.ndarray | None,
+    c_3d: np.ndarray | None = None,
+    coord_mask: np.ndarray | None = None,
+    phys_ddg: np.ndarray | None = None,
+    shell_cons: np.ndarray | None = None,
+    has_msa_col: np.ndarray | None = None,
+    gap_frac: np.ndarray | None = None,
+    prod_gemme_delta_e: np.ndarray | None = None,
+    neff: float = 0.0,
+    fusion_weight: float = PVVEP05_DEFAULT_FUSION_WEIGHT,
+    neff_ramp_k: float = PVVEP05_DEFAULT_NEFF_RAMP_K,
+    rms_eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    fusion_cons_lambda: float = PVVEP05_DEFAULT_FUSION_CONS_LAMBDA,
+    fusion_gemme_alpha_max: float = PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+    fusion_gemme_neff_mid: float = PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+    fusion_gemme_gap_power: float = PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+    fusion_phys_ddg_alpha: float = PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+    fusion_msa_ic_floor: float = PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+    sigma_3d: float | None = None,
+    sigma_evo: float | None = None,
+) -> dict[str, Any]:
+    """Complete Pure-NumPy reference mirror of `PVVEP05` Hierarchical 3-Pillar Fusion (`INV-V50-FUSION-3`)."""
+    if de_3d is None and de_evo is None:
+        raise ValueError("numpy_pvvep05_fuse_towers requires at least one of de_3d or de_evo")
+    seq_len = int(de_3d.shape[0]) if de_3d is not None else int(de_evo.shape[0])  # type: ignore[union-attr]
+
+    c3d_arr = np.ones((seq_len,), dtype=np.float32) if c_3d is None else np.asarray(c_3d, dtype=np.float32)
+    cm_arr = np.ones((seq_len,), dtype=np.bool_) if coord_mask is None else np.asarray(coord_mask, dtype=np.bool_)
+    hmc_arr = (
+        np.ones((seq_len,), dtype=np.bool_) if has_msa_col is None else np.asarray(has_msa_col, dtype=np.bool_)
+    )
+    sc_arr = (
+        np.zeros((seq_len,), dtype=np.float32) if shell_cons is None else np.asarray(shell_cons, dtype=np.float32)
+    )
+
+    s_3d: np.ndarray | None = None
+    sig3d_out: float | None = None
+    sig_phys_out = 0.0
+    sig_u3d_out = 1.0
+    if de_3d is not None:
+        s_3d, sig3d_out, sig_phys_out, sig_u3d_out = numpy_pvvep05_fuse_3d_pillar(
+            de_3d,
+            c_3d=c3d_arr,
+            coord_mask=cm_arr,
+            phys_ddg=phys_ddg,
+            fusion_phys_ddg_alpha=fusion_phys_ddg_alpha,
+            rms_eps=rms_eps,
+            rms_min_scale=rms_min_scale,
+            sigma_3d=sigma_3d,
+        )
+
+    s_msa: np.ndarray | None = None
+    sigevo_out: float | None = None
+    sig_gemme_out = 0.0
+    sig_umsa_out = 1.0
+    if de_evo is not None:
+        s_msa, sigevo_out, sig_gemme_out, sig_umsa_out = numpy_pvvep05_fuse_msa_pillar(
+            de_evo,
+            has_msa_col=hmc_arr,
+            neff=neff,
+            gap_frac=gap_frac,
+            prod_gemme_delta_e=prod_gemme_delta_e,
+            fusion_gemme_alpha_max=fusion_gemme_alpha_max,
+            fusion_gemme_neff_mid=fusion_gemme_neff_mid,
+            fusion_gemme_gap_power=fusion_gemme_gap_power,
+            rms_eps=rms_eps,
+            rms_min_scale=rms_min_scale,
+            sigma_evo=sigma_evo,
+        )
+
+    if s_3d is not None and s_msa is None:
+        alpha_3d = np.ones((seq_len,), dtype=np.float32)
+        beta_evo = np.zeros((seq_len,), dtype=np.float32)
+        fused_single_de = s_3d.copy()
+    elif s_3d is None and s_msa is not None:
+        alpha_3d = np.zeros((seq_len,), dtype=np.float32)
+        beta_evo = np.ones((seq_len,), dtype=np.float32)
+        fused_single_de = s_msa.copy()
+    else:
+        assert s_3d is not None and s_msa is not None
+        alpha_3d, beta_evo = compute_pvvep05_fusion_weights_numpy(
+            c_3d=c3d_arr,
+            shell_cons=sc_arr,
+            has_msa_col=hmc_arr,
+            has_msa=(neff > 0.0 and bool(np.any(hmc_arr))),
+            neff=neff,
+            fusion_weight=fusion_weight,
+            neff_ramp_k=neff_ramp_k,
+            fusion_cons_lambda=fusion_cons_lambda,
+            fusion_msa_ic_floor=fusion_msa_ic_floor,
+        )
+        fused_single_de = (alpha_3d[:, None] * s_3d + beta_evo[:, None] * s_msa).astype(np.float32)
+
+    return {
+        "fused_single_de": fused_single_de,
+        "alpha_3d": alpha_3d,
+        "beta_evo": beta_evo,
+        "s_3d": s_3d,
+        "s_msa": s_msa,
+        "sigma_3d": sig3d_out,
+        "sigma_evo": sigevo_out,
+        "sigma_phys": sig_phys_out,
+        "sigma_u3d": sig_u3d_out,
+        "sigma_gemme": sig_gemme_out,
+        "sigma_umsa": sig_umsa_out,
+    }
+
+
+def _numpy_pvvep05_tower_multi_epistasis(
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    sigma: float,
+    rms_min_scale: float,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    dedup: list[tuple[int, int]],
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> float:
+    """Exact un-diluted multi-mutant local Potts `J_ij` + `O(|M|*R)` Hopfield epistasis matching Rust `tower_multi_mutant_epistasis_f64`."""
+    total = _numpy_tower_multi_epistasis(
+        j_ij, nbr_idx, edge_mask, sigma, rms_min_scale, site_weights, wt_aa, dedup
+    )
+    if hopfield_w is not None and hopfield_gamma_eff is not None and len(dedup) >= 2:
+        inv_sig = 1.0 / float(max(float(sigma), float(rms_min_scale)))
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        dw_sum = np.zeros_like(g64)
+        w_dw_sum = np.zeros_like(g64)
+        w_dw_sq_sum = np.zeros_like(g64)
+        for pos, alt in dedup:
+            wt_u = int(wt_aa[pos])
+            if 0 <= wt_u < NUM_AA_CHANNELS and 0 <= alt < NUM_AA_CHANNELS:
+                w_p = float(site_weights[pos])
+                dw = w64[pos, alt, :] - w64[pos, wt_u, :]
+                dw_sum += dw
+                w_dw_sum += w_p * dw
+                w_dw_sq_sum += w_p * dw * dw
+        total += 0.5 * float(np.sum(g64 * (w_dw_sum * dw_sum - w_dw_sq_sum))) * inv_sig
+    return float(total)
+
+
+def numpy_fuse_pvvep05_multi_mutant(
+    *,
+    fused_single_de: np.ndarray,  # [L, 20]
+    wt_aa: np.ndarray,  # [L] int
+    mutations: list[tuple[int, int]],
+    alpha_3d: np.ndarray,  # [L]
+    beta_evo: np.ndarray,  # [L]
+    s3d_potts: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None,  # (J_ij, nbr_idx, edge_mask, sigma_3d)
+    evo_potts: tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray | None, np.ndarray | None] | None = None,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> float:
+    """Exact `PVVEP05` fused multi-mutant scorer (`fused_single_de` + un-diluted Potts `J_ij` & Hopfield cross-terms, `INV-V50-FUSION-3`)."""
+    if not mutations:
+        return 0.0
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    seq_len = int(len(wt))
+    dedup_map: dict[int, int] = {}
+    for pos, alt in mutations:
+        p, a = int(pos), int(alt)
+        if 0 <= p < seq_len and 0 <= a < NUM_AA_CHANNELS and 0 <= int(wt[p]) < NUM_AA_CHANNELS and a != int(wt[p]):
+            dedup_map[p] = a
+    dedup = list(dedup_map.items())
+    if not dedup:
+        return 0.0
+    total = sum(float(fused_single_de[p, a]) for p, a in dedup)
+    if len(dedup) == 1:
+        return float(total)
+    if s3d_potts is not None:
+        j3, nbr3, em3, sig3 = s3d_potts
+        total += _numpy_pvvep05_tower_multi_epistasis(
+            j3, nbr3, em3, sig3, rms_min_scale, alpha_3d, wt, dedup
+        )
+    if evo_potts is not None:
+        je, nbre, eme, sige, hop_w, hop_g = evo_potts
+        total += _numpy_pvvep05_tower_multi_epistasis(
+            je,
+            nbre,
+            eme,
+            sige,
+            rms_min_scale,
+            beta_evo,
+            wt,
+            dedup,
+            hopfield_w=hop_w,
+            hopfield_gamma_eff=hop_g,
+        )
+    return float(total)
 
 
 def _log_sigmoid_f64(x: float) -> float:
@@ -5822,10 +6399,11 @@ def _score_pvvep04_tower_deletion_span(
     *,
     hopfield_w: np.ndarray | None = None,
     hopfield_gamma_eff: np.ndarray | None = None,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """S2 exact weighted deletion span score with D->M close & exact O(|D|*R) Hopfield span removal."""
     seq_len = int(h_i.shape[0])
-    inv_sigma = 1.0 / max(float(sigma), 1.0e-3)
+    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
     del_hmm_ll = 0.0
     potts_e_sum = 0.0
     internal_j_sum = 0.0
@@ -5893,6 +6471,8 @@ def _score_pvvep04_tower_insertion_span(
     sigma: float,
     prefix: int,
     ins_aa: np.ndarray,
+    *,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """S2 insertion span score with exact zero-sum centered insertion log-odds & junction WT energy."""
     seq_len = int(cond_logits.shape[0])
@@ -5927,12 +6507,12 @@ def _score_pvvep04_tower_insertion_span(
         if right == left
         else (float(cond_logits[right, int(wt[right])]) if 0 <= int(wt[right]) < NUM_AA_CHANNELS else 0.0)
     )
-    inv_sigma = 1.0 / max(float(sigma), 1.0e-3)
+    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
     e_junc_norm = 0.5 * (e_left + e_right) * inv_sigma
     return float(w_junc * (trans_ll + emit_ll - e_junc_norm))
 
 
-def score_pvvep04_indel_edit_numpy(
+def score_pvvep05_indel_edit_numpy(
     *,
     wt_aa: np.ndarray,  # [L] int
     del_start: int,
@@ -5948,16 +6528,19 @@ def score_pvvep04_indel_edit_numpy(
     site_weights: np.ndarray | None = None,
     hopfield_w: np.ndarray | None = None,
     hopfield_gamma_eff: np.ndarray | None = None,
-    indel_reg_beta: float = PVVEP04_DEFAULT_INDEL_REG_BETA,
-    indel_reg_half_win: int = PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
+    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+    register_sub_de: np.ndarray | None = None,  # optional pre-weighted fused_single_de [L, 20]
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
-    """S2 exact thermodynamic single-tower indel scorer (`INV-V40-INDEL-S2-6`).
+    """S2 exact thermodynamic single-tower indel scorer (`INV-V40-INDEL-S2-6` / `INV-V50-FUSION-3`).
 
     Guarantees:
     - Exact `0.0` for WT no-op edits.
-    - Equal-length edits reduce to exact multi-mutant Potts + Hopfield ΔE / sigma (weighted by site_weights).
+    - Equal-length edits sum exact per-site `_reg_sub_cost` + midpoint-weighted Potts/Hopfield epistasis matching Rust `score_pvvep05_multi_mutant`.
     - Bounded 7-pt Boltzmann register log-mean-exp (`min S(δ) <= S_S2 <= max S(δ)`) for pure deletions & insertions.
     - Includes `D->M` close, zero-sum centered insertion log-odds, and exact weighted Hopfield span removal.
+    - When `register_sub_de` is supplied (e.g. `fused_single_de`), equal-length and register-shift substitution costs use it directly.
     """
     wt = np.asarray(wt_aa, dtype=np.int64)
     ins = np.asarray(ins_aa, dtype=np.int64)
@@ -5971,31 +6554,41 @@ def score_pvvep04_indel_edit_numpy(
         return 0.0
 
     sw = np.ones(seq_len, dtype=np.float64) if site_weights is None else np.asarray(site_weights, dtype=np.float64)
-    cond, de_mat = numpy_pvvep04_single_mutant_delta_e(
+    cond, de_mat = numpy_pvvep05_single_mutant_delta_e(
         h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
     )
-    inv_sigma = 1.0 / max(float(sigma), 1.0e-3)
+    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
+
+    def _reg_sub_cost(pos: int, alt_aa: int) -> float:
+        if register_sub_de is not None:
+            return float(register_sub_de[pos, alt_aa])
+        return float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
 
     if del_len == ins_len:
-        muts = [(ds0 + t, int(ins[t])) for t in range(del_len) if int(ins[t]) != int(wt[ds0 + t])]
+        muts = [
+            (ds0 + t, int(ins[t]))
+            for t in range(del_len)
+            if 0 <= int(ins[t]) < NUM_AA_CHANNELS
+            and 0 <= int(wt[ds0 + t]) < NUM_AA_CHANNELS
+            and int(ins[t]) != int(wt[ds0 + t])
+        ]
         if not muts:
             return 0.0
-        w_eff = float(np.mean([sw[p] for p, _ in muts]))
-        return float(
-            w_eff
-            * numpy_pvvep04_multi_mutant_delta_e(
-                h_i,
+        total = sum(_reg_sub_cost(p, alt) for p, alt in muts)
+        if len(muts) >= 2:
+            total += _numpy_pvvep05_tower_multi_epistasis(
                 j_ij,
                 nbr_idx,
                 edge_mask,
+                sigma,
+                rms_min_scale,
+                sw,
                 wt,
                 muts,
                 hopfield_w=hopfield_w,
                 hopfield_gamma_eff=hopfield_gamma_eff,
-                cond_logits=cond,
             )
-            * inv_sigma
-        )
+        return float(total)
 
     def _eval_del(ds: int, de: int) -> float:
         return _score_pvvep04_tower_deletion_span(
@@ -6011,11 +6604,20 @@ def score_pvvep04_indel_edit_numpy(
             de,
             hopfield_w=hopfield_w,
             hopfield_gamma_eff=hopfield_gamma_eff,
+            rms_min_scale=rms_min_scale,
         )
 
     def _eval_ins(pref: int, ins_slice: np.ndarray) -> float:
         return _score_pvvep04_tower_insertion_span(
-            cond, indel_hmm_logits, ins_aa_logits, sw, wt, sigma, pref, ins_slice
+            cond,
+            indel_hmm_logits,
+            ins_aa_logits,
+            sw,
+            wt,
+            sigma,
+            pref,
+            ins_slice,
+            rms_min_scale=rms_min_scale,
         )
 
     radius = max(int(indel_reg_half_win), 0)
@@ -6041,14 +6643,14 @@ def score_pvvep04_indel_edit_numpy(
                     pos = ds0 + t
                     alt_aa = int(wt[de0 + t])
                     if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+                        sub_cost += _reg_sub_cost(pos, alt_aa)
             elif delta < 0:
                 k_sh = -delta
                 for t in range(k_sh):
                     pos = de0 - k_sh + t
                     alt_aa = int(wt[ds0 - k_sh + t])
                     if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+                        sub_cost += _reg_sub_cost(pos, alt_aa)
             cand_scores.append(_eval_del(ds, de) + sub_cost)
     elif ins_len > 0 and del_len == 0:
         mut_seq = np.concatenate([wt[:ds0], ins, wt[de0:]], axis=0)
@@ -6062,14 +6664,14 @@ def score_pvvep04_indel_edit_numpy(
                     pos = ds0 + t
                     alt_aa = int(mut_seq[ds0 + t])
                     if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+                        sub_cost += _reg_sub_cost(pos, alt_aa)
             elif delta < 0:
                 k_sh = -delta
                 for t in range(k_sh):
                     pos = ds0 - k_sh + t
                     alt_aa = int(mut_seq[ds0 - k_sh + ins_len + t])
                     if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+                        sub_cost += _reg_sub_cost(pos, alt_aa)
             ins_slice = mut_seq[p : p + ins_len]
             cand_scores.append(_eval_ins(p, ins_slice) + sub_cost)
 
@@ -6082,14 +6684,14 @@ def score_pvvep04_indel_edit_numpy(
     return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / beta)
 
 
-def _build_synthetic_pvvep04_evo_sample(evo_cfg_dict: dict[str, Any]) -> Any:
+def _build_synthetic_pvvep05_evo_sample(evo_cfg_dict: dict[str, Any]) -> Any:
     """Deterministic small synthetic `EvoV4SampleRecord` for fail-closed PyTorch<->NumPy parity."""
     from .model_v2 import EvoV4SampleRecord
 
     rng = np.random.Generator(np.random.PCG64(20260404))
     seq_len = 24
     k = int(evo_cfg_dict["k_neighbors"])
-    nf = np.zeros((seq_len, PVVEP04_EVO_NODE_IN_DIM), dtype=np.float32)
+    nf = np.zeros((seq_len, PVVEP05_EVO_NODE_IN_DIM), dtype=np.float32)
     # 5-shell Hellinger sqrt(p)
     probs = rng.dirichlet(np.ones(NUM_AA_CHANNELS), size=(seq_len, NUM_PHYLO_SHELLS_V4)).astype(np.float32)
     nf[:, :100] = np.sqrt(probs).reshape(seq_len, 100)
@@ -6216,9 +6818,9 @@ def _build_synthetic_pvvep04_evo_sample(evo_cfg_dict: dict[str, Any]) -> Any:
     )
 
 
-def _verify_pvvep04_pytorch_vs_numpy_parity(
+def _verify_pvvep05_pytorch_vs_numpy_parity(
     *,
-    mmap_model: MmapPvvep04Model,
+    mmap_model: MmapPvvep05Model,
     s3d_ref_cfg: dict[str, Any] | None,
     s3d_state_dicts: list[dict[str, np.ndarray]],
     s3d_samples: list[Any],
@@ -6244,7 +6846,14 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
         models_s: list[Struct3dTowerV2] = []
         for sd in s3d_state_dicts:
             m = Struct3dTowerV2(cfg_s)
-            m.load_state_dict({k: torch.from_numpy(v.copy()) for k, v in sd.items()}, strict=False)
+            missing, unexpected = m.load_state_dict(
+                {k: torch.from_numpy(v.copy()) for k, v in sd.items()}, strict=False
+            )
+            non_aux_missing = [k for k in missing if not _is_aux_key(k)]
+            if non_aux_missing or unexpected:
+                raise ValueError(
+                    f"PVVEP05 Struct3d parity state_dict mismatch: missing={non_aux_missing}, unexpected={unexpected}"
+                )
             m.eval()
             models_s.append(m)
         max_h, max_j, max_hmm, max_ins = 0.0, 0.0, 0.0, 0.0
@@ -6256,7 +6865,7 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
             j_pt = np.mean([o.J_ij[0, : s.query_len].numpy() for o in outs], axis=0)
             hmm_pt = np.mean([o.indel_hmm_logits[0, : s.query_len].numpy() for o in outs], axis=0)
             ins_pt = np.mean([o.ins_aa_logits[0, : s.query_len].numpy() for o in outs], axis=0)
-            h_np, j_np, hmm_np, ins_np = numpy_infer_pvvep04_struct3d(
+            h_np, j_np, hmm_np, ins_np = numpy_infer_pvvep05_struct3d(
                 mmap_model,
                 base_node_feat=s.base_node_feat,
                 coord_n_ca_c_o=s.coord_n_ca_c_o,
@@ -6280,7 +6889,7 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
             "max_abs_ins_aa_diff": max_ins,
         }
         if max(max_h, max_j, max_hmm, max_ins) > parity_tol:
-            raise AssertionError(f"PVVEP04 Struct3D parity exceeded {parity_tol}: {report['struct3d']}")
+            raise AssertionError(f"PVVEP05 Struct3D parity exceeded {parity_tol}: {report['struct3d']}")
 
     if evo_ref_cfg is not None and evo_samples:
         cfg_e = EvoTowerV4Config.from_dict(evo_ref_cfg)
@@ -6307,7 +6916,7 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
             ]
             de_pt = np.mean(de_pt_list, axis=0)
 
-            h_np, j_np, hop_w_np, hop_g_np, hmm_np, ins_np = numpy_infer_pvvep04_evo(
+            h_np, j_np, hop_w_np, hop_g_np, hmm_np, ins_np = numpy_infer_pvvep05_evo(
                 mmap_model,
                 node_feat=s.node_feat,
                 nbr_idx=s.nbr_idx,
@@ -6322,7 +6931,7 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
                 gdca_k_rev=s.gdca_k_rev,
                 gdca_j=s.gdca_j,
             )
-            _, de_np = numpy_pvvep04_single_mutant_delta_e(
+            _, de_np = numpy_pvvep05_single_mutant_delta_e(
                 h_np,
                 j_np,
                 s.nbr_idx,
@@ -6348,23 +6957,30 @@ def _verify_pvvep04_pytorch_vs_numpy_parity(
             "max_abs_ins_aa_diff": max_ins,
         }
         if max(max_h, max_j, max_hop, max_de, max_hmm, max_ins) > parity_tol:
-            raise AssertionError(f"PVVEP04 EvoTowerV4 parity exceeded {parity_tol}: {report['evo_v4']}")
+            raise AssertionError(f"PVVEP05 EvoTowerV4 parity exceeded {parity_tol}: {report['evo_v4']}")
     return report
 
 
-def export_pvvep04_binary(
+def export_pvvep05_binary(
     *,
     struct3d_checkpoints: list[str | Path] | None = None,
     evo_checkpoints: list[str | Path] | None = None,
     out_path: str | Path,
-    fusion_weight: float = PVVEP04_DEFAULT_FUSION_WEIGHT,
-    neff_ramp_k: float = PVVEP04_DEFAULT_NEFF_RAMP_K,
-    rms_eps: float = PVVEP04_DEFAULT_RMS_EPS,
-    rms_min_scale: float = PVVEP04_DEFAULT_RMS_MIN_SCALE,
-    fusion_cons_lambda: float = PVVEP04_DEFAULT_FUSION_CONS_LAMBDA,
-    boltz_wt_gamma0: float = PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
-    indel_reg_beta: float = PVVEP04_DEFAULT_INDEL_REG_BETA,
-    indel_reg_half_win: int = PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
+    fusion_weight: float = PVVEP05_DEFAULT_FUSION_WEIGHT,
+    neff_ramp_k: float = PVVEP05_DEFAULT_NEFF_RAMP_K,
+    rms_eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    fusion_cons_lambda: float = PVVEP05_DEFAULT_FUSION_CONS_LAMBDA,
+    boltz_wt_gamma0: float = PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0,
+    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+    fusion_gemme_alpha_max: float = PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+    fusion_gemme_neff_mid: float = PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+    fusion_gemme_gap_power: float = PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+    fusion_phys_ddg_alpha: float = PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+    fusion_msa_ic_floor: float = PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+    fusion_afdb_pack_k: float = PVVEP05_DEFAULT_FUSION_AFDB_PACK_K,
+    default_indel_mode: int | str = PVVEP05_DEFAULT_INDEL_MODE,
     drop_hopfield: bool = False,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
@@ -6372,17 +6988,18 @@ def export_pvvep04_binary(
     auto_synthetic_verify: bool = True,
     out_meta_json: str | Path | None = None,
     parity_tol: float = 5.0e-5,
-    max_file_bytes: int = PVVEP04_MAX_FILE_BYTES,
+    max_file_bytes: int = PVVEP05_MAX_FILE_BYTES,
     model_license: str = "CC-BY-NC-4.0",
 ) -> dict[str, Any]:
-    """Exports clean-break 64B-aligned `PVVEP04` (`Struct3dTowerV2` + `EvoTowerV4`, 0 aux heads, <= 16 MiB)."""
+    """Exports clean-break 64B-aligned `PVVEP05` (`Struct3dTowerV3` 80D + `EvoTowerV4` 238D, 0 aux heads, <= 16 MiB)."""
     s3d_paths = [Path(p) for p in (struct3d_checkpoints or ())]
     evo_paths = [Path(p) for p in (evo_checkpoints or ())]
     if not s3d_paths and not evo_paths:
-        raise ValueError("export_pvvep04_binary requires at least one struct3d or evo checkpoint")
-    if len(s3d_paths) > PVVEP04_MAX_MEMBERS or len(evo_paths) > PVVEP04_MAX_MEMBERS:
-        raise ValueError(f"PVVEP04 supports at most {PVVEP04_MAX_MEMBERS} members per tower")
+        raise ValueError("export_pvvep05_binary requires at least one struct3d or evo checkpoint")
+    if len(s3d_paths) > PVVEP05_MAX_MEMBERS or len(evo_paths) > PVVEP05_MAX_MEMBERS:
+        raise ValueError(f"PVVEP05 supports at most {PVVEP05_MAX_MEMBERS} members per tower")
 
+    indel_mode_u32 = _parse_pvvep05_indel_mode(default_indel_mode)
     flags = 0
     payload = bytearray()
 
@@ -6391,20 +7008,34 @@ def export_pvvep04_binary(
     s3d_payload_offset = 0
     s3d_stride = 0
     if s3d_paths:
-        flags |= PVVEP04_FLAG_HAS_STRUCT3D
+        flags |= PVVEP05_FLAG_HAS_STRUCT3D
         for idx, p in enumerate(s3d_paths):
             cfg, sd = load_checkpoint_weights_for_export(
-                p, use_raw_weights=use_raw_weights, expected_arch="pvvep02_struct3d"
+                p, use_raw_weights=use_raw_weights, expected_arch="pvvep05_struct3d"
             )
+            if not bool(cfg.get("use_gnm_dynamics", cfg.get("model_arch") == "pvvep05_struct3d")):
+                raise ValueError(f"PVVEP05 Struct3d checkpoint {p.name} must have use_gnm_dynamics=True (80D)")
             if s3d_ref_cfg is None:
                 s3d_ref_cfg = cfg
             else:
-                for k in ("hidden_dim", "msg_dim", "ffn_dim", "j_head_hidden", "global_ctx_bottleneck", "num_layers", "k_neighbors", "partner_k_neighbors", "max_partner_nodes", "num_rbf", "max_rel_pos"):
+                for k in (
+                    "hidden_dim",
+                    "msg_dim",
+                    "ffn_dim",
+                    "j_head_hidden",
+                    "global_ctx_bottleneck",
+                    "num_layers",
+                    "k_neighbors",
+                    "partner_k_neighbors",
+                    "max_partner_nodes",
+                    "num_rbf",
+                    "max_rel_pos",
+                ):
                     if int(cfg[k]) != int(s3d_ref_cfg[k]):
                         raise ValueError(f"Struct3d member {idx} mismatch on {k}")
             s3d_raw_sds.append(sd)
         assert s3d_ref_cfg is not None
-        s3d_edge_in = compute_pvvep02_struct3d_edge_in_dim(int(s3d_ref_cfg["num_rbf"]), int(s3d_ref_cfg["max_rel_pos"]))
+        s3d_edge_in = compute_pvvep05_struct3d_edge_in_dim(int(s3d_ref_cfg["num_rbf"]), int(s3d_ref_cfg["max_rel_pos"]))
         s3d_specs = _tensor_specs_for_pvvep02_struct3d(
             hidden_dim=int(s3d_ref_cfg["hidden_dim"]),
             msg_dim=int(s3d_ref_cfg["msg_dim"]),
@@ -6412,13 +7043,13 @@ def export_pvvep04_binary(
             j_head_hidden=int(s3d_ref_cfg["j_head_hidden"]),
             global_ctx_bottleneck=int(s3d_ref_cfg["global_ctx_bottleneck"]),
             num_layers=int(s3d_ref_cfg["num_layers"]),
-            node_in_dim=PVVEP02_STRUCT3D_NODE_IN_DIM,
+            node_in_dim=PVVEP05_STRUCT3D_NODE_IN_DIM,
             edge_in_dim=s3d_edge_in,
         )
         _, s3d_stride = compute_member_layout(s3d_specs)
-        s3d_payload_offset = PVVEP04_HEADER_BYTES + len(payload)
+        s3d_payload_offset = PVVEP05_HEADER_BYTES + len(payload)
         for idx, sd in enumerate(s3d_raw_sds):
-            _pack_member_into_payload(payload, sd, s3d_specs, s3d_stride, f"s3d[{idx}]")
+            _pack_member_into_payload(payload, sd, s3d_specs, s3d_stride, f"s3d_v3[{idx}]")
 
     evo_ref_cfg: dict[str, Any] | None = None
     evo_raw_sds: list[dict[str, np.ndarray]] = []
@@ -6426,7 +7057,7 @@ def export_pvvep04_binary(
     evo_stride = 0
     use_gdca_skip = False
     if evo_paths:
-        flags |= PVVEP04_FLAG_HAS_EVO
+        flags |= PVVEP05_FLAG_HAS_EVO
         for idx, p in enumerate(evo_paths):
             cfg, sd = load_checkpoint_weights_for_export(
                 p, use_raw_weights=use_raw_weights, expected_arch="pvvep04_evo"
@@ -6434,7 +7065,18 @@ def export_pvvep04_binary(
             if evo_ref_cfg is None:
                 evo_ref_cfg = cfg
             else:
-                for k in ("hidden_dim", "msg_dim", "ffn_dim", "j_head_hidden", "global_ctx_bottleneck", "num_layers", "k_neighbors", "max_rel_pos", "j_low_rank", "hopfield_rank"):
+                for k in (
+                    "hidden_dim",
+                    "msg_dim",
+                    "ffn_dim",
+                    "j_head_hidden",
+                    "global_ctx_bottleneck",
+                    "num_layers",
+                    "k_neighbors",
+                    "max_rel_pos",
+                    "j_low_rank",
+                    "hopfield_rank",
+                ):
                     if int(cfg[k]) != int(evo_ref_cfg[k]):
                         raise ValueError(f"EvoV4 member {idx} mismatch on {k}")
                 if bool(cfg.get("use_gauss_dca_skip", False)) != bool(evo_ref_cfg.get("use_gauss_dca_skip", False)):
@@ -6443,27 +7085,27 @@ def export_pvvep04_binary(
         assert evo_ref_cfg is not None
         use_gdca_skip = bool(evo_ref_cfg.get("use_gauss_dca_skip", False))
         if use_gdca_skip:
-            flags |= PVVEP04_FLAG_EVO_USE_GAUSS_DCA_SKIP
-        evo_edge_in = compute_pvvep04_evo_edge_in_dim(int(evo_ref_cfg["max_rel_pos"]))
-        evo_specs = _tensor_specs_for_pvvep04_evo(
+            flags |= PVVEP05_FLAG_EVO_USE_GAUSS_DCA_SKIP
+        evo_edge_in = compute_pvvep05_evo_edge_in_dim(int(evo_ref_cfg["max_rel_pos"]))
+        evo_specs = _tensor_specs_for_pvvep05_evo(
             hidden_dim=int(evo_ref_cfg["hidden_dim"]),
             msg_dim=int(evo_ref_cfg["msg_dim"]),
             ffn_dim=int(evo_ref_cfg["ffn_dim"]),
             j_head_hidden=int(evo_ref_cfg["j_head_hidden"]),
             global_ctx_bottleneck=int(evo_ref_cfg["global_ctx_bottleneck"]),
             num_layers=int(evo_ref_cfg["num_layers"]),
-            node_in_dim=PVVEP04_EVO_NODE_IN_DIM,
+            node_in_dim=PVVEP05_EVO_NODE_IN_DIM,
             edge_in_dim=evo_edge_in,
-            j_low_rank=int(evo_ref_cfg.get("j_low_rank", PVVEP04_DEFAULT_J_LOW_RANK)),
-            hopfield_rank=int(evo_ref_cfg.get("hopfield_rank", PVVEP04_DEFAULT_HOPFIELD_RANK)),
-            pssm_skip_hidden=int(evo_ref_cfg.get("pssm_skip_hidden", PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN)),
-            clade_skip_hidden=int(evo_ref_cfg.get("clade_skip_hidden", PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN)),
-            boltz_skip_hidden=int(evo_ref_cfg.get("boltz_skip_hidden", PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN)),
+            j_low_rank=int(evo_ref_cfg.get("j_low_rank", PVVEP05_DEFAULT_J_LOW_RANK)),
+            hopfield_rank=int(evo_ref_cfg.get("hopfield_rank", PVVEP05_DEFAULT_HOPFIELD_RANK)),
+            pssm_skip_hidden=int(evo_ref_cfg.get("pssm_skip_hidden", PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN)),
+            clade_skip_hidden=int(evo_ref_cfg.get("clade_skip_hidden", PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN)),
+            boltz_skip_hidden=int(evo_ref_cfg.get("boltz_skip_hidden", PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN)),
             use_gauss_dca_skip=use_gdca_skip,
-            gauss_dca_skip_hidden=int(evo_ref_cfg.get("gauss_dca_skip_hidden", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
+            gauss_dca_skip_hidden=int(evo_ref_cfg.get("gauss_dca_skip_hidden", PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
         )
         _, evo_stride = compute_member_layout(evo_specs)
-        evo_payload_offset = PVVEP04_HEADER_BYTES + len(payload)
+        evo_payload_offset = PVVEP05_HEADER_BYTES + len(payload)
         for idx, sd in enumerate(evo_raw_sds):
             export_sd = _prepare_evo_v4_export_state_dict(
                 sd, use_gauss_dca_skip=use_gdca_skip, drop_hopfield=drop_hopfield
@@ -6471,16 +7113,16 @@ def export_pvvep04_binary(
             _pack_member_into_payload(payload, export_sd, evo_specs, evo_stride, f"evo_v4[{idx}]")
 
     payload_bytes = bytes(payload)
-    total_file_bytes = PVVEP04_HEADER_BYTES + len(payload_bytes)
+    total_file_bytes = PVVEP05_HEADER_BYTES + len(payload_bytes)
     if max_file_bytes > 0 and total_file_bytes > max_file_bytes:
         raise ValueError(
-            f"PVVEP04 binary size {total_file_bytes} B ({total_file_bytes / (1024**2):.2f} MiB) "
+            f"PVVEP05 binary size {total_file_bytes} B ({total_file_bytes / (1024**2):.2f} MiB) "
             f"exceeds budget {max_file_bytes} B ({max_file_bytes / (1024**2):.2f} MiB)"
         )
 
-    header = Pvvep04Header(
+    header = Pvvep05Header(
         flags=flags,
-        payload_offset=PVVEP04_HEADER_BYTES,
+        payload_offset=PVVEP05_HEADER_BYTES,
         payload_bytes=len(payload_bytes),
         s3d_payload_offset=s3d_payload_offset,
         s3d_member_stride_bytes=s3d_stride,
@@ -6501,9 +7143,9 @@ def export_pvvep04_binary(
         s3d_max_partner_nodes=int(s3d_ref_cfg["max_partner_nodes"]) if s3d_ref_cfg else 0,
         s3d_num_rbf=int(s3d_ref_cfg["num_rbf"]) if s3d_ref_cfg else 0,
         s3d_max_rel_pos=int(s3d_ref_cfg["max_rel_pos"]) if s3d_ref_cfg else 0,
-        s3d_node_in_dim=PVVEP02_STRUCT3D_NODE_IN_DIM if s3d_ref_cfg else 0,
+        s3d_node_in_dim=PVVEP05_STRUCT3D_NODE_IN_DIM if s3d_ref_cfg else 0,
         s3d_edge_in_dim=(
-            compute_pvvep02_struct3d_edge_in_dim(int(s3d_ref_cfg["num_rbf"]), int(s3d_ref_cfg["max_rel_pos"]))
+            compute_pvvep05_struct3d_edge_in_dim(int(s3d_ref_cfg["num_rbf"]), int(s3d_ref_cfg["max_rel_pos"]))
             if s3d_ref_cfg
             else 0
         ),
@@ -6525,51 +7167,51 @@ def export_pvvep04_binary(
         evo_global_ctx_bottleneck=int(evo_ref_cfg["global_ctx_bottleneck"]) if evo_ref_cfg else 0,
         evo_num_layers=int(evo_ref_cfg["num_layers"]) if evo_ref_cfg else 0,
         evo_k_neighbors=int(evo_ref_cfg["k_neighbors"]) if evo_ref_cfg else 0,
-        evo_node_in_dim=PVVEP04_EVO_NODE_IN_DIM if evo_ref_cfg else 0,
+        evo_node_in_dim=PVVEP05_EVO_NODE_IN_DIM if evo_ref_cfg else 0,
         evo_edge_in_dim=(
-            compute_pvvep04_evo_edge_in_dim(int(evo_ref_cfg["max_rel_pos"])) if evo_ref_cfg else 0
+            compute_pvvep05_evo_edge_in_dim(int(evo_ref_cfg["max_rel_pos"])) if evo_ref_cfg else 0
         ),
         evo_max_rel_pos=int(evo_ref_cfg["max_rel_pos"]) if evo_ref_cfg else 0,
-        evo_j_low_rank=int(evo_ref_cfg.get("j_low_rank", PVVEP04_DEFAULT_J_LOW_RANK)) if evo_ref_cfg else 0,
-        evo_hopfield_rank=int(evo_ref_cfg.get("hopfield_rank", PVVEP04_DEFAULT_HOPFIELD_RANK)) if evo_ref_cfg else 0,
+        evo_j_low_rank=int(evo_ref_cfg.get("j_low_rank", PVVEP05_DEFAULT_J_LOW_RANK)) if evo_ref_cfg else 0,
+        evo_hopfield_rank=int(evo_ref_cfg.get("hopfield_rank", PVVEP05_DEFAULT_HOPFIELD_RANK)) if evo_ref_cfg else 0,
         evo_pssm_skip_hidden=(
-            int(evo_ref_cfg.get("pssm_skip_hidden", PVVEP04_DEFAULT_PSSM_SKIP_HIDDEN)) if evo_ref_cfg else 0
+            int(evo_ref_cfg.get("pssm_skip_hidden", PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN)) if evo_ref_cfg else 0
         ),
         evo_clade_skip_hidden=(
-            int(evo_ref_cfg.get("clade_skip_hidden", PVVEP04_DEFAULT_CLADE_SKIP_HIDDEN)) if evo_ref_cfg else 0
+            int(evo_ref_cfg.get("clade_skip_hidden", PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN)) if evo_ref_cfg else 0
         ),
         evo_boltz_skip_hidden=(
-            int(evo_ref_cfg.get("boltz_skip_hidden", PVVEP04_DEFAULT_BOLTZ_SKIP_HIDDEN)) if evo_ref_cfg else 0
+            int(evo_ref_cfg.get("boltz_skip_hidden", PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN)) if evo_ref_cfg else 0
         ),
         evo_gauss_dca_skip_hidden=(
-            int(evo_ref_cfg.get("gauss_dca_skip_hidden", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_HIDDEN))
+            int(evo_ref_cfg.get("gauss_dca_skip_hidden", PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN))
             if (evo_ref_cfg and use_gdca_skip)
             else 0
         ),
         evo_aux_exported=0,
         evo_ln_eps=float(evo_ref_cfg.get("ln_eps", PVVEP_DEFAULT_LN_EPS)) if evo_ref_cfg else 0.0,
         evo_pssm_skip_eps=(
-            float(evo_ref_cfg.get("pssm_skip_eps", PVVEP04_DEFAULT_PSSM_SKIP_EPS)) if evo_ref_cfg else 0.0
+            float(evo_ref_cfg.get("pssm_skip_eps", PVVEP05_DEFAULT_PSSM_SKIP_EPS)) if evo_ref_cfg else 0.0
         ),
         evo_pssm_skip_max_scale=(
-            float(evo_ref_cfg.get("pssm_skip_max_scale", PVVEP04_DEFAULT_PSSM_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
+            float(evo_ref_cfg.get("pssm_skip_max_scale", PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
         ),
         evo_clade_skip_max_scale=(
-            float(evo_ref_cfg.get("clade_skip_max_scale", PVVEP04_DEFAULT_CLADE_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
+            float(evo_ref_cfg.get("clade_skip_max_scale", PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
         ),
         evo_boltz_skip_max_scale=(
-            float(evo_ref_cfg.get("boltz_skip_max_scale", PVVEP04_DEFAULT_BOLTZ_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
+            float(evo_ref_cfg.get("boltz_skip_max_scale", PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE)) if evo_ref_cfg else 0.0
         ),
         evo_gauss_dca_skip_max_scale=(
-            float(evo_ref_cfg.get("gauss_dca_skip_max_scale", PVVEP04_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE))
+            float(evo_ref_cfg.get("gauss_dca_skip_max_scale", PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE))
             if (evo_ref_cfg and use_gdca_skip)
             else 0.0
         ),
-        evo_ctmc_k=float(evo_ref_cfg.get("ctmc_k", PVVEP04_DEFAULT_CTMC_K)) if evo_ref_cfg else 0.0,
-        evo_js_shrink_k=float(evo_ref_cfg.get("js_shrink_k", PVVEP04_DEFAULT_JS_SHRINK_K)) if evo_ref_cfg else 0.0,
+        evo_ctmc_k=float(evo_ref_cfg.get("ctmc_k", PVVEP05_DEFAULT_CTMC_K)) if evo_ref_cfg else 0.0,
+        evo_js_shrink_k=float(evo_ref_cfg.get("js_shrink_k", PVVEP05_DEFAULT_JS_SHRINK_K)) if evo_ref_cfg else 0.0,
         evo_reserved_f32=0.0,
-        ensemble_combine_mode=PVVEP04_ENSEMBLE_MEAN_POTTS,
-        weight_dtype=PVVEP04_WEIGHT_DTYPE_FP32_BLIS,
+        ensemble_combine_mode=PVVEP05_ENSEMBLE_MEAN_POTTS,
+        weight_dtype=PVVEP05_WEIGHT_DTYPE_FP32_BLIS,
         indel_reg_half_win=int(indel_reg_half_win),
         fusion_weight=float(fusion_weight),
         neff_ramp_k=float(neff_ramp_k),
@@ -6578,8 +7220,17 @@ def export_pvvep04_binary(
         fusion_cons_lambda=float(fusion_cons_lambda),
         boltz_wt_gamma0=float(boltz_wt_gamma0),
         indel_reg_beta=float(indel_reg_beta),
+        fusion_gemme_alpha_max=float(fusion_gemme_alpha_max),
+        fusion_gemme_neff_mid=float(fusion_gemme_neff_mid),
+        fusion_gemme_gap_power=float(fusion_gemme_gap_power),
+        fusion_phys_ddg_alpha=float(fusion_phys_ddg_alpha),
+        fusion_msa_ic_floor=float(fusion_msa_ic_floor),
+        fusion_afdb_pack_k=float(fusion_afdb_pack_k),
+        default_indel_mode=indel_mode_u32,
     )
     packed_hdr = header.pack()
+    # Fail-closed validation of all header invariants before touching disk
+    Pvvep05Header.unpack_and_validate(packed_hdr)
 
     s3d_verify = list(verify_struct3d_samples) if verify_struct3d_samples else []
     evo_verify = list(verify_evo_samples) if verify_evo_samples else []
@@ -6587,7 +7238,7 @@ def export_pvvep04_binary(
         if s3d_ref_cfg is not None and not s3d_verify:
             s3d_verify = [_build_synthetic_pvvep02_struct3d_sample(s3d_ref_cfg)]
         if evo_ref_cfg is not None and not evo_verify:
-            evo_verify = [_build_synthetic_pvvep04_evo_sample(evo_ref_cfg)]
+            evo_verify = [_build_synthetic_pvvep05_evo_sample(evo_ref_cfg)]
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -6599,9 +7250,9 @@ def export_pvvep04_binary(
             fh.write(payload_bytes)
             fh.flush()
             os.fsync(fh.fileno())
-        with MmapPvvep04Model(tmp_p, verify_checksums=True) as mmap_model:
+        with MmapPvvep05Model(tmp_p, verify_checksums=True) as mmap_model:
             if s3d_verify or evo_verify:
-                parity_report = _verify_pvvep04_pytorch_vs_numpy_parity(
+                parity_report = _verify_pvvep05_pytorch_vs_numpy_parity(
                     mmap_model=mmap_model,
                     s3d_ref_cfg=s3d_ref_cfg,
                     s3d_state_dicts=s3d_raw_sds,
@@ -6620,7 +7271,7 @@ def export_pvvep04_binary(
         raise
 
     full_sha256 = _sha256_file_stream(out_p)
-    with MmapPvvep04Model(out_p, verify_checksums=True) as final_m:
+    with MmapPvvep05Model(out_p, verify_checksums=True) as final_m:
         meta = final_m.header.to_metadata_dict()
     meta["file_bytes"] = out_p.stat().st_size
     meta["file_sha256_hex"] = full_sha256
@@ -6714,32 +7365,74 @@ def _cli() -> None:
     )
     parser.add_argument(
         "--format",
-        choices=("auto", "pvvep02", "pvvep04"),
+        choices=("auto", "pvvep02", "pvvep05"),
         default="auto",
-        help="Output dual-tower binary format (default: auto-detect pvvep04 when evo_checkpoints has pvvep04_evo)",
+        help="Output dual-tower binary format (default: auto-detect pvvep05 when struct3d is pvvep05_struct3d or evo is pvvep04_evo)",
     )
     parser.add_argument(
         "--boltz-wt-gamma0",
         type=float,
-        default=PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0,
-        help=f"PVVEP04 Bayesian WT prior gamma0 (default: {PVVEP04_DEFAULT_BOLTZ_WT_GAMMA0})",
+        default=PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0,
+        help=f"PVVEP05 Bayesian WT prior gamma0 (default: {PVVEP05_DEFAULT_BOLTZ_WT_GAMMA0})",
     )
     parser.add_argument(
         "--indel-reg-beta",
         type=float,
-        default=PVVEP04_DEFAULT_INDEL_REG_BETA,
-        help=f"PVVEP04 S2 indel Boltzmann register inverse temperature beta (default: {PVVEP04_DEFAULT_INDEL_REG_BETA})",
+        default=PVVEP05_DEFAULT_INDEL_REG_BETA,
+        help=f"PVVEP05 S2 indel Boltzmann register inverse temperature beta (default: {PVVEP05_DEFAULT_INDEL_REG_BETA})",
     )
     parser.add_argument(
         "--indel-reg-half-win",
         type=int,
-        default=PVVEP04_DEFAULT_INDEL_REG_HALF_WIN,
-        help=f"PVVEP04 S2 indel register shift half-window R (default: {PVVEP04_DEFAULT_INDEL_REG_HALF_WIN})",
+        default=PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+        help=f"PVVEP05 S2 indel register shift half-window R (default: {PVVEP05_DEFAULT_INDEL_REG_HALF_WIN})",
+    )
+    parser.add_argument(
+        "--fusion-gemme-alpha-max",
+        type=float,
+        default=PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+        help=f"PVVEP05 analytical GEMME max blend weight in [0, 1] (default: {PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX})",
+    )
+    parser.add_argument(
+        "--fusion-gemme-neff-mid",
+        type=float,
+        default=PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+        help=f"PVVEP05 analytical GEMME N_eff midpoint > 0 (default: {PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID})",
+    )
+    parser.add_argument(
+        "--fusion-gemme-gap-power",
+        type=float,
+        default=PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+        help=f"PVVEP05 analytical GEMME gap attenuation exponent >= 0 (default: {PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER})",
+    )
+    parser.add_argument(
+        "--fusion-phys-ddg-alpha",
+        type=float,
+        default=PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+        help=f"PVVEP05 analytical Phys-ddG blend weight in [0, 1] (default: {PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA})",
+    )
+    parser.add_argument(
+        "--fusion-msa-ic-floor",
+        type=float,
+        default=PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
+        help=f"PVVEP05 MSA information-content gate floor in [0, 1] (default: {PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR})",
+    )
+    parser.add_argument(
+        "--fusion-afdb-pack-k",
+        type=float,
+        default=PVVEP05_DEFAULT_FUSION_AFDB_PACK_K,
+        help=f"PVVEP05 AF2 non-local C-alpha packing gate k >= 0 (default: {PVVEP05_DEFAULT_FUSION_AFDB_PACK_K})",
+    )
+    parser.add_argument(
+        "--default-indel-mode",
+        choices=("pure-potts", "hybrid"),
+        default="hybrid",
+        help="PVVEP05 default indel scoring mode stamped in header [356..360) (default: hybrid)",
     )
     parser.add_argument(
         "--drop-hopfield",
         action="store_true",
-        help="PVVEP04: export exact hopfield_gamma=0.0 when Hopfield acts as a training-only clade de-confounder",
+        help="PVVEP05: export exact hopfield_gamma=0.0 when Hopfield acts as a training-only clade de-confounder",
     )
     args = parser.parse_args()
 
@@ -6747,22 +7440,29 @@ def _cli() -> None:
     is_v2 = bool(args.struct3d_checkpoints or args.evo_checkpoints)
     if is_v1 == is_v2:
         parser.error(
-            "Specify either --checkpoints (for PVVEP01) OR --struct3d-checkpoints / --evo-checkpoints (for PVVEP02/04), not both or neither."
+            "Specify either --checkpoints (for PVVEP01) OR --struct3d-checkpoints / --evo-checkpoints (for PVVEP02/05), not both or neither."
         )
 
     if is_v2:
-        # Auto-detect PVVEP04 when --format pvvep04 or when evo checkpoint has model_arch == pvvep04_evo
-        use_v4 = args.format == "pvvep04"
-        if args.format == "auto" and args.evo_checkpoints:
-            first_evo_cfg, _ = load_checkpoint_weights_for_export(
-                args.evo_checkpoints[0], use_raw_weights=args.use_raw_weights
-            )
-            if first_evo_cfg.get("model_arch") == "pvvep04_evo":
-                use_v4 = True
+        # Auto-detect PVVEP05 when --format pvvep05, struct3d is pvvep05_struct3d, or evo is pvvep04_evo
+        use_v5 = args.format == "pvvep05"
+        if args.format == "auto":
+            if args.struct3d_checkpoints:
+                first_s3d_cfg, _ = load_checkpoint_weights_for_export(
+                    args.struct3d_checkpoints[0], use_raw_weights=args.use_raw_weights
+                )
+                if first_s3d_cfg.get("model_arch") == "pvvep05_struct3d":
+                    use_v5 = True
+            if (not use_v5) and args.evo_checkpoints:
+                first_evo_cfg, _ = load_checkpoint_weights_for_export(
+                    args.evo_checkpoints[0], use_raw_weights=args.use_raw_weights
+                )
+                if first_evo_cfg.get("model_arch") == "pvvep04_evo":
+                    use_v5 = True
 
-        if use_v4:
-            s3d_samples_v4: list[Any] = []
-            evo_samples_v4: list[Any] = []
+        if use_v5:
+            s3d_samples_v5: list[Any] = []
+            evo_samples_v5: list[Any] = []
             if args.shards_dir is not None:
                 from .constants import AuxPresenceFlags
                 from .dataset import PvvshdCorpus
@@ -6774,18 +7474,18 @@ def _cli() -> None:
                     build_struct3d_v2_sample_numpy,
                 )
 
-                s3d_cfg_v4 = (
+                s3d_cfg_v5 = (
                     Struct3dTowerV2Config.from_dict(
                         load_checkpoint_weights_for_export(
                             args.struct3d_checkpoints[0],
                             use_raw_weights=args.use_raw_weights,
-                            expected_arch="pvvep02_struct3d",
+                            expected_arch="pvvep05_struct3d",
                         )[0]
                     )
                     if args.struct3d_checkpoints
                     else None
                 )
-                evo_cfg_v4 = (
+                evo_cfg_v5 = (
                     EvoTowerV4Config.from_dict(
                         load_checkpoint_weights_for_export(
                             args.evo_checkpoints[0],
@@ -6808,31 +7508,31 @@ def _cli() -> None:
                         has_3d = (flags_r & int(AuxPresenceFlags.HAS_3D_COORDS)) != 0
                         has_msa = (flags_r & int(AuxPresenceFlags.HAS_MSA)) != 0
                         seq_len = int(rec["seq_len"])
-                        if s3d_cfg_v4 is not None and has_3d and seq_len <= 256 and chosen_s3d is None:
+                        if s3d_cfg_v5 is not None and has_3d and seq_len <= 256 and chosen_s3d is None:
                             chosen_s3d = s
-                        if evo_cfg_v4 is not None and has_msa and seq_len <= 256 and chosen_evo is None:
+                        if evo_cfg_v5 is not None and has_msa and seq_len <= 256 and chosen_evo is None:
                             chosen_evo = s
-                        if (s3d_cfg_v4 is None or chosen_s3d is not None) and (
-                            evo_cfg_v4 is None or chosen_evo is not None
+                        if (s3d_cfg_v5 is None or chosen_s3d is not None) and (
+                            evo_cfg_v5 is None or chosen_evo is not None
                         ):
                             break
-                    if s3d_cfg_v4 is not None and chosen_s3d is not None:
-                        s3d_samples_v4.append(
+                    if s3d_cfg_v5 is not None and chosen_s3d is not None:
+                        s3d_samples_v5.append(
                             build_struct3d_v2_sample_numpy(
                                 chosen_s3d,
                                 is_training=False,
-                                model_cfg=s3d_cfg_v4,
+                                model_cfg=s3d_cfg_v5,
                                 dropout_cfg=drop_cfg,
                                 partner_dropout_prob=0.0,
                                 pocket_dropout_prob=0.0,
                             )
                         )
-                    if evo_cfg_v4 is not None and chosen_evo is not None:
-                        evo_samples_v4.append(
+                    if evo_cfg_v5 is not None and chosen_evo is not None:
+                        evo_samples_v5.append(
                             build_evo_v4_sample_numpy(
                                 chosen_evo,
                                 is_training=False,
-                                model_cfg=evo_cfg_v4,
+                                model_cfg=evo_cfg_v5,
                                 dropout_cfg=drop_cfg,
                                 boltz_wt_gamma0=args.boltz_wt_gamma0,
                             )
@@ -6840,11 +7540,11 @@ def _cli() -> None:
                     del chosen_s3d, chosen_evo
 
             cons_lam = (
-                PVVEP04_DEFAULT_FUSION_CONS_LAMBDA
+                PVVEP05_DEFAULT_FUSION_CONS_LAMBDA
                 if args.fusion_cons_lambda is None
                 else float(args.fusion_cons_lambda)
             )
-            meta_v4 = export_pvvep04_binary(
+            meta_v5 = export_pvvep05_binary(
                 struct3d_checkpoints=args.struct3d_checkpoints,
                 evo_checkpoints=args.evo_checkpoints,
                 out_path=args.out,
@@ -6856,15 +7556,22 @@ def _cli() -> None:
                 boltz_wt_gamma0=args.boltz_wt_gamma0,
                 indel_reg_beta=args.indel_reg_beta,
                 indel_reg_half_win=args.indel_reg_half_win,
+                fusion_gemme_alpha_max=args.fusion_gemme_alpha_max,
+                fusion_gemme_neff_mid=args.fusion_gemme_neff_mid,
+                fusion_gemme_gap_power=args.fusion_gemme_gap_power,
+                fusion_phys_ddg_alpha=args.fusion_phys_ddg_alpha,
+                fusion_msa_ic_floor=args.fusion_msa_ic_floor,
+                fusion_afdb_pack_k=args.fusion_afdb_pack_k,
+                default_indel_mode=args.default_indel_mode,
                 drop_hopfield=args.drop_hopfield,
                 use_raw_weights=args.use_raw_weights,
-                verify_struct3d_samples=s3d_samples_v4 or None,
-                verify_evo_samples=evo_samples_v4 or None,
+                verify_struct3d_samples=s3d_samples_v5 or None,
+                verify_evo_samples=evo_samples_v5 or None,
                 out_meta_json=args.out_meta_json,
                 parity_tol=args.parity_tol,
                 model_license=args.model_license,
             )
-            print(json.dumps(meta_v4, indent=2))
+            print(json.dumps(meta_v5, indent=2))
             return
 
         s3d_samples: list[Any] = []

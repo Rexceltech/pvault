@@ -180,20 +180,20 @@ fn resolve_vep_model_preflight(
     let vep_model = Arc::new(MappedPvvepModel::open(vep_model_path)?);
     if vep_modality.is_force_msa_only() && !vep_model.has_evo() {
         anyhow::bail!(
-            "--msa-only cannot be used with PVVEP04 model '{}' because it contains no EvoTower weights",
+            "--msa-only cannot be used with PVVEP05 model '{}' because it contains no EvoTower weights",
             vep_model_path.display()
         );
     }
     if vep_modality.is_force_3d_only() && !vep_model.has_struct3d() {
         anyhow::bail!(
-            "--3d-only cannot be used with PVVEP04 model '{}' because it contains no Struct3dTower weights",
+            "--3d-only cannot be used with PVVEP05 model '{}' because it contains no Struct3dTower weights",
             vep_model_path.display()
         );
     }
 
     let vep_indel_mode = VepIndelScoringMode::resolve_for_model(
         args.vep_indel_mode.map(Into::into),
-        vep_model.is_v4(),
+        vep_model.default_indel_mode(),
     );
     Ok(ScoreDmsPreflight {
         mode,

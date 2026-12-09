@@ -106,8 +106,11 @@ from .model_v2 import (
     EvoV4SampleRecord,
     IndependentTowerKind,
     STRUCT3D_V2_MODEL_ARCH,
+    STRUCT3D_V3_MODEL_ARCH,
     Struct3dTowerV2,
     Struct3dTowerV2Config,
+    Struct3dTowerV3,
+    Struct3dTowerV3Config,
     Struct3dV2SampleRecord,
     TOWER_KIND_CHOICES,
     V2_LOSS_TERM_KEYS,
@@ -531,7 +534,11 @@ def preload_v2_dev_panel(
 ) -> PreloadedV2DevPanel:
     """Loads `pvvshd04`/`pvvshd03`/`pvvshd02` disjoint dev records once at startup (fail-fast before Epoch 1)."""
     dev_root = Path(dev_dir)
-    prefer_v4 = tower_kind is IndependentTowerKind.EVO_V4 or isinstance(model_cfg, EvoTowerV4Config)
+    prefer_v4 = (
+        tower_kind is IndependentTowerKind.EVO_V4
+        or isinstance(model_cfg, EvoTowerV4Config)
+        or (isinstance(model_cfg, Struct3dTowerV2Config) and model_cfg.use_gnm_dynamics)
+    )
     prefer_v3 = isinstance(model_cfg, EvoTowerV2Config) and model_cfg.use_gemme_wtfree
     if prefer_v4 and (dev_root / "pvvshd04" / "manifest.json").is_file():
         chosen_subdir = "pvvshd04"
@@ -1501,6 +1508,30 @@ class V2TrainConfig:
         }
 
 
+def _model_arch_for_cfg(
+    tower_kind: IndependentTowerKind,
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config,
+) -> str:
+    if isinstance(model_cfg, Struct3dTowerV2Config):
+        return model_cfg.model_arch
+    return tower_kind.model_arch
+
+
+def _effective_dropout_cfg_for_model(
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config,
+    dropout_cfg: ModalityDropoutConfig,
+) -> ModalityDropoutConfig:
+    """Forces CPU `coord_noise_* = 0.0` whenever GPU-side coordinate jitter is active (zero double-noise)."""
+    if isinstance(model_cfg, Struct3dTowerV2Config) and model_cfg.gpu_coord_noise_max > 0.0:
+        if dropout_cfg.coord_noise_max_angstrom != 0.0 or dropout_cfg.coord_noise_min_angstrom != 0.0:
+            return replace(
+                dropout_cfg,
+                coord_noise_min_angstrom=0.0,
+                coord_noise_max_angstrom=0.0,
+            )
+    return dropout_cfg
+
+
 def _build_v2_model(
     tower_kind: IndependentTowerKind,
     model_cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config,
@@ -1508,7 +1539,7 @@ def _build_v2_model(
     if tower_kind is IndependentTowerKind.STRUCT_3D:
         if not isinstance(model_cfg, Struct3dTowerV2Config):
             raise TypeError(f"Expected Struct3dTowerV2Config, got {type(model_cfg).__name__}")
-        return Struct3dTowerV2(model_cfg)
+        return Struct3dTowerV3(model_cfg) if model_cfg.use_gnm_dynamics else Struct3dTowerV2(model_cfg)
     if tower_kind is IndependentTowerKind.EVO_V4:
         if not isinstance(model_cfg, EvoTowerV4Config):
             raise TypeError(f"Expected EvoTowerV4Config, got {type(model_cfg).__name__}")
@@ -1583,7 +1614,7 @@ def validate_v2_resume_compat(
     train_cfg: V2TrainConfig,
 ) -> None:
     """Fail-closed `--resume` compatibility check over `(model_arch, tower_kind, model_config, val_fold, select_metric_name)`."""
-    expected_arch = train_cfg.tower_kind.model_arch
+    expected_arch = _model_arch_for_cfg(train_cfg.tower_kind, model_cfg)
     saved_arch = ckpt.get("model_arch") or (ckpt.get("model_config") or {}).get("model_arch")
     if saved_arch != expected_arch:
         raise ValueError(
@@ -1615,6 +1646,12 @@ def validate_v2_resume_compat(
         if int(saved_m.get(key, -1)) != int(cur_m[key]):
             raise ValueError(
                 f"--resume model_config mismatch on {key}: checkpoint has {saved_m.get(key)}, current has {cur_m[key]}"
+            )
+    if train_cfg.tower_kind is IndependentTowerKind.STRUCT_3D:
+        if bool(saved_m.get("use_gnm_dynamics", False)) != bool(cur_m.get("use_gnm_dynamics", False)):
+            raise ValueError(
+                f"--resume model_config mismatch on use_gnm_dynamics: "
+                f"checkpoint has {saved_m.get('use_gnm_dynamics', False)}, current has {cur_m.get('use_gnm_dynamics', False)}"
             )
     if train_cfg.tower_kind is IndependentTowerKind.EVO_V4:
         if bool(saved_m.get("use_gauss_dca_skip", False)) != bool(cur_m.get("use_gauss_dca_skip", False)):
@@ -1712,10 +1749,11 @@ def finalize_v2_eval_best_json(
     eval_best_path = out_dir / "eval_best.json"
     if not best_ckpt_path.is_file():
         return None
+    expected_arch = _model_arch_for_cfg(tower_kind, model_cfg)
     if is_authoritative_v2_eval_best(
         eval_best_path,
         best_ckpt_path,
-        expected_arch=tower_kind.model_arch,
+        expected_arch=expected_arch,
         expected_select_metric=train_cfg.resolved_select_metric.value,
     ):
         return json.loads(eval_best_path.read_text(encoding="utf-8"))
@@ -1756,10 +1794,10 @@ def finalize_v2_eval_best_json(
 
     final_report: dict[str, Any] = {
         "schema_version": "PVVEP02_EVAL_BEST_V1",
-        "model_arch": tower_kind.model_arch,
+        "model_arch": expected_arch,
         "tower_kind": tower_kind.value,
         "checkpoint_meta": {
-            "model_arch": tower_kind.model_arch,
+            "model_arch": expected_arch,
             "tower_kind": tower_kind.value,
             "best_epoch": best_ckpt.get("best_epoch", best_ckpt.get("epoch")),
             "best_step": best_ckpt.get("best_step", best_ckpt.get("global_step")),
@@ -1794,6 +1832,8 @@ def run_v2_smoke_step(
         torch.backends.cudnn.allow_tf32 = True
 
     tower_kind = train_cfg.tower_kind
+    model_arch = _model_arch_for_cfg(tower_kind, model_cfg)
+    eff_dropout_cfg = _effective_dropout_cfg_for_model(model_cfg, train_cfg.dropout_cfg)
     use_pack = (tower_kind is IndependentTowerKind.EVO_V4) and bool(train_cfg.pack_tokens)
     max_p = model_cfg.max_partner_nodes if isinstance(model_cfg, Struct3dTowerV2Config) else 0
     train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
@@ -1814,7 +1854,7 @@ def run_v2_smoke_step(
         tower_kind=tower_kind,
         model_cfg=model_cfg,
         is_training=True,
-        dropout_cfg=train_cfg.dropout_cfg,
+        dropout_cfg=eff_dropout_cfg,
         partner_dropout_prob=train_cfg.partner_dropout_prob,
         pocket_dropout_prob=train_cfg.pocket_dropout_prob,
         base_seed=train_cfg.seed,
@@ -1913,8 +1953,12 @@ def run_v2_smoke_step(
         padded_tokens = bsz_s * nmax_s
     summary = {
         "smoke_step": True,
-        "model_arch": tower_kind.model_arch,
+        "model_arch": model_arch,
         "tower_kind": tower_kind.value,
+        "cpu_coord_noise_max_angstrom": float(eff_dropout_cfg.coord_noise_max_angstrom),
+        "gpu_coord_noise_max_angstrom": (
+            float(model_cfg.gpu_coord_noise_max) if isinstance(model_cfg, Struct3dTowerV2Config) else 0.0
+        ),
         "param_counts": count_v2_parameters(model),
         "batch_size": bsz_s,
         "padded_node_len_max": nmax_s,
@@ -1956,6 +2000,8 @@ def train_v2_model(
     sweep_orphan_temps(out_p)
 
     tower_kind = train_cfg.tower_kind
+    model_arch = _model_arch_for_cfg(tower_kind, model_cfg)
+    eff_dropout_cfg = _effective_dropout_cfg_for_model(model_cfg, train_cfg.dropout_cfg)
     use_pack = (tower_kind is IndependentTowerKind.EVO_V4) and bool(train_cfg.pack_tokens)
     select_metric = train_cfg.resolved_select_metric
     lw = train_cfg.resolved_loss_weights
@@ -1999,7 +2045,7 @@ def train_v2_model(
         tower_kind=tower_kind,
         model_cfg=model_cfg,
         is_training=True,
-        dropout_cfg=train_cfg.dropout_cfg,
+        dropout_cfg=eff_dropout_cfg,
         partner_dropout_prob=train_cfg.partner_dropout_prob,
         pocket_dropout_prob=train_cfg.pocket_dropout_prob,
         base_seed=train_cfg.seed,
@@ -2233,7 +2279,7 @@ def train_v2_model(
             weights_source = "ema" if ema is not None else "raw"
 
             last_payload: dict[str, Any] = {
-                "model_arch": tower_kind.model_arch,
+                "model_arch": model_arch,
                 "tower_kind": tower_kind.value,
                 "epoch": epoch,
                 "global_step": global_step,
@@ -2256,7 +2302,7 @@ def train_v2_model(
 
             if is_best:
                 best_payload: dict[str, Any] = {
-                    "model_arch": tower_kind.model_arch,
+                    "model_arch": model_arch,
                     "tower_kind": tower_kind.value,
                     "epoch": epoch,
                     "global_step": global_step,
@@ -2278,7 +2324,7 @@ def train_v2_model(
             if epoch in snapshot_epoch_set:
                 snapshot_fname = f"epoch_{epoch:03d}.pt"
                 snap_payload: dict[str, Any] = {
-                    "model_arch": tower_kind.model_arch,
+                    "model_arch": model_arch,
                     "tower_kind": tower_kind.value,
                     "epoch": epoch,
                     "global_step": global_step,
@@ -2323,7 +2369,7 @@ def train_v2_model(
             row: dict[str, Any] = {
                 "epoch": epoch,
                 "global_step": global_step,
-                "model_arch": tower_kind.model_arch,
+                "model_arch": model_arch,
                 "tower_kind": tower_kind.value,
                 "lr": float(optimizer.param_groups[0]["lr"]),
                 "train_steps": ep_steps,
@@ -2421,7 +2467,7 @@ def train_v2_model(
 
     return {
         "out_dir": str(out_p),
-        "model_arch": tower_kind.model_arch,
+        "model_arch": model_arch,
         "tower_kind": tower_kind.value,
         "param_counts": param_counts,
         "epochs_completed": len(metrics_rows),
@@ -2577,19 +2623,52 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--muon-lr", type=float, default=0.02, help="Muon LR for 2D hidden layers (default: 0.02)")
     parser.add_argument("--muon-momentum", type=float, default=0.95)
     parser.add_argument("--muon-ns-steps", type=int, default=5)
-    parser.add_argument("--scheduler", default="cosine", choices=("cosine", "wsd"), help="LR schedule (cosine | wsd)")
+    parser.add_argument(
+        "--scheduler",
+        "--lr-schedule",
+        dest="scheduler",
+        default="cosine",
+        choices=("cosine", "wsd"),
+        help="LR schedule (cosine | wsd)",
+    )
     parser.add_argument("--wsd-warmup-frac", type=float, default=0.02)
     parser.add_argument("--wsd-decay-frac", type=float, default=0.20)
     parser.add_argument("--wsd-decay-type", default="cosine", choices=("cosine", "1-sqrt"))
     parser.add_argument("--pack-tokens", action="store_true", help="Enable WA-1 uncapped block-diagonal token packing (evo_v4)")
     parser.add_argument("--pack-pad-multiple", type=int, default=256)
-    parser.add_argument("--no-decoupled-masking", action="store_true", help="Disable WA-2 0%/15% protein-level decoupled masking")
+    parser.add_argument("--no-decoupled-masking", action="store_true", help="Disable WA-2 0%%/15%% protein-level decoupled masking")
     parser.add_argument("--masked-view-prob", type=float, default=0.50)
     parser.add_argument("--homolog-k-sub", type=int, default=8)
     parser.add_argument("--progressive-crop-len", type=int, default=None, help="WA-5a initial crop length (e.g. 256)")
     parser.add_argument("--progressive-crop-until-epoch", type=int, default=0, help="WA-5a switch epoch (e.g. 15)")
     parser.add_argument("--w-aux-gnm-dynamics", type=float, default=None)
-    parser.add_argument("--w-aux-phys-ddg", type=float, default=None)
+    parser.add_argument(
+        "--w-aux-phys-ddg",
+        "--w-phys-ddg-aux",
+        dest="w_aux_phys_ddg",
+        type=float,
+        default=None,
+        help="Training-only SmoothL1 weight for head_aux_phys_ddg (0 B exported; Struct3dTowerV3 & EvoTowerV4)",
+    )
+    # Struct3dTowerV3 (`PVVEP05`, 80D + GPU-side backbone coordinate jitter)
+    parser.add_argument(
+        "--struct3d-version",
+        default="auto",
+        choices=("auto", "v2", "v3"),
+        help="Struct3d node layout: auto (v3 80D on PVVSHD04, v2 76D on PVVSHD02/03), v2 (76D), or v3 (80D +4D GNM)",
+    )
+    parser.add_argument(
+        "--s3d-gpu-coord-noise-min",
+        type=float,
+        default=0.0,
+        help="GPU-side per-protein log-uniform backbone jitter sigma_min in Angstroms (default: 0.0)",
+    )
+    parser.add_argument(
+        "--s3d-gpu-coord-noise-max",
+        type=float,
+        default=0.0,
+        help="GPU-side per-protein log-uniform backbone jitter sigma_max in Angstroms (forces CPU noise=0 when >0)",
+    )
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--lr-min", type=float, default=2.0e-5)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -2648,13 +2727,30 @@ def _cli() -> None:
 
     if tower_kind is IndependentTowerKind.STRUCT_3D:
         num_layers = 4 if args.num_layers is None else int(args.num_layers)
-        model_cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config = Struct3dTowerV2Config.for_hidden_dim(
+        if args.struct3d_version == "v3":
+            use_gnm = True
+        elif args.struct3d_version == "v2":
+            use_gnm = False
+        else:
+            manifest_p = Path(args.shards_dir) / "manifest.json"
+            shard_fmt_ver = 2
+            if manifest_p.is_file():
+                try:
+                    shard_fmt_ver = int(json.loads(manifest_p.read_text(encoding="utf-8")).get("format_version", 2))
+                except Exception:
+                    shard_fmt_ver = 2
+            use_gnm = shard_fmt_ver >= PVVSHD_V4_VERSION
+        s3d_cls = Struct3dTowerV3Config if use_gnm else Struct3dTowerV2Config
+        model_cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config = s3d_cls.for_hidden_dim(
             hidden_dim=args.hidden_dim,
             num_layers=num_layers,
             k_neighbors=args.k_neighbors,
             partner_k_neighbors=args.partner_k_neighbors,
             max_partner_nodes=args.max_partner_nodes,
             dropout=args.dropout,
+            use_gnm_dynamics=use_gnm,
+            gpu_coord_noise_min=float(args.s3d_gpu_coord_noise_min),
+            gpu_coord_noise_max=float(args.s3d_gpu_coord_noise_max),
         )
     elif tower_kind is IndependentTowerKind.EVO_V4:
         num_layers = 3 if args.num_layers is None else int(args.num_layers)
@@ -2773,13 +2869,16 @@ def _cli() -> None:
             max_batch_size=args.max_batch_size,
             eval_max_tokens=args.eval_max_tokens,
         ),
-        dropout_cfg=ModalityDropoutConfig(
-            msa_col_mask_prob=args.msa_col_mask_prob,
-            msa_span_mask_frac=args.msa_span_mask_frac,
-            shallow_shell_drop_prob=args.shallow_shell_drop_prob,
-            edge_3d_drop_prob=args.edge_3d_drop_prob,
-            token_3di_drop_prob=args.token_3di_drop_prob,
-            msa_depth_thin_prob=args.msa_depth_thin_prob,
+        dropout_cfg=_effective_dropout_cfg_for_model(
+            model_cfg,
+            ModalityDropoutConfig(
+                msa_col_mask_prob=args.msa_col_mask_prob,
+                msa_span_mask_frac=args.msa_span_mask_frac,
+                shallow_shell_drop_prob=args.shallow_shell_drop_prob,
+                edge_3d_drop_prob=args.edge_3d_drop_prob,
+                token_3di_drop_prob=args.token_3di_drop_prob,
+                msa_depth_thin_prob=args.msa_depth_thin_prob,
+            ),
         ),
         loss_weights=lw,
         optimizer_kind=args.optimizer,
@@ -2790,7 +2889,7 @@ def _cli() -> None:
         wsd_warmup_frac=args.wsd_warmup_frac,
         wsd_decay_frac=args.wsd_decay_frac,
         wsd_decay_type=args.wsd_decay_type,
-        pack_tokens=bool(args.pack_tokens),
+        pack_tokens=(bool(args.pack_tokens) if tower_kind is IndependentTowerKind.EVO_V4 else False),
         pack_pad_multiple=int(args.pack_pad_multiple),
         decoupled_masking=(not bool(args.no_decoupled_masking)),
         masked_view_prob=float(args.masked_view_prob),

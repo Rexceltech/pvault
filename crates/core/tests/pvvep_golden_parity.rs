@@ -1,13 +1,13 @@
 //! Env-gated golden numerical parity (`max |Δ| < 1e-4` for `PVVEP01`; `max |Δ| < 5e-5` for
-//! `PVVEP04` Arm A & Arm B across `Struct3dTowerV2`, `EvoTowerV4` + Global Rank-8 Hopfield,
-//! 5-shell `C3dGatedAdditiveCons` dual-tower late fusion, multi-mutant epistasis, and `S2`
-//! thermodynamic indels) plus `L = 256` pure-Rust CPU latency benchmarks.
+//! `PVVEP05` Arm A & Arm B across `Struct3dTowerV3`, `EvoTowerV4` + Global Rank-8 Hopfield,
+//! hierarchical 3-pillar late fusion, multi-mutant epistasis, and `S2` thermodynamic indels) plus
+//! `L = 256` pure-Rust CPU latency benchmarks.
 //!
 //! Run `PVVEP01` parity in release mode with:
 //! `PVAULT_PVVEP_MODEL=/path/to/model.pvvep PVAULT_PVVEP_PARITY_DIR=/path/to/ref cargo test --release -p pvault-core --test pvvep_golden_parity pvvep01 -- --ignored --nocapture`
 //!
-//! Run `PVVEP04` parity (Arm A or Arm B) in release mode with:
-//! `PVAULT_PVVEP04_MODEL=/path/to/model_v4.pvvep PVAULT_PVVEP04_PARITY_DIR=/path/to/ref_v4 cargo test --release -p pvault-core --test pvvep_golden_parity pvvep04 -- --ignored --nocapture`
+//! Run `PVVEP05` parity (Arm A or Arm B) in release mode with:
+//! `PVAULT_PVVEP05_MODEL=/path/to/model_v5.pvvep PVAULT_PVVEP05_PARITY_DIR=/path/to/ref_v5 cargo test --release -p pvault-core --test pvvep_golden_parity pvvep05 -- --ignored --nocapture`
 
 #![allow(
     clippy::allow_attributes,
@@ -20,15 +20,15 @@
 )]
 
 use pvault_core::biophysics::pvvep::{
-    AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, Pvvep04EvoMsaInput, Pvvep04GaussDcaCsr,
-    Pvvep04PartnerInput, Pvvep04ProteinInput, Pvvep04Scratch, Pvvep04Struct3dExtra,
-    Pvvep04TowerOutput, Pvvep04WeightsView, PvvepAnyWeightsProof, PvvepApcMiCsr,
+    AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, Pvvep05EvoMsaInput, Pvvep05GaussDcaCsr,
+    Pvvep05PartnerInput, Pvvep05ProteinInput, Pvvep05Scratch, Pvvep05Struct3dExtra,
+    Pvvep05TowerOutput, Pvvep05WeightsView, PvvepAnyWeightsProof, PvvepApcMiCsr,
     PvvepModalityRegime, PvvepPhyloMsaInput, PvvepProteinInput, PvvepScratch, PvvepStruct3dInput,
-    PvvepStructureModality, PvvepWeightsView, compute_pvvep04_tower_rms_scale, fuse_pvvep04_towers,
-    infer_pvvep, run_pvvep04_evo_forward, run_pvvep04_struct3d_forward, score_multi_mutant_delta_e,
-    score_pvvep04_indel_edit, score_pvvep04_multi_mutant, score_pvvep04_single_mutant,
-    score_pvvep04_tower_single_delta_e, score_single_mutant_delta_e, validate_pvvep_any_bytes,
-    validate_pvvep_bytes, validate_pvvep04_bytes,
+    PvvepStructureModality, PvvepWeightsView, compute_pvvep05_tower_rms_scale, fuse_pvvep05_towers,
+    infer_pvvep, run_pvvep05_evo_forward, run_pvvep05_struct3d_forward, score_multi_mutant_delta_e,
+    score_pvvep05_indel_edit, score_pvvep05_multi_mutant, score_pvvep05_single_mutant,
+    score_pvvep05_tower_single_delta_e, score_single_mutant_delta_e, validate_pvvep_any_bytes,
+    validate_pvvep_bytes, validate_pvvep05_bytes,
 };
 use pvault_core::epistasis::GaussDcaPairRecord;
 use std::path::Path;
@@ -429,9 +429,9 @@ fn pvvep01_real_model_three_regime_golden_parity_and_l256_bench() {
     run_l256_latency_bench(&view);
 }
 
-fn compare_v4_tower_graph_and_j(
+fn compare_v5_tower_graph_and_j(
     label: &str,
-    out: &Pvvep04TowerOutput,
+    out: &Pvvep05TowerOutput,
     ref_nbr: &[i32],
     ref_mask: &[u8],
     ref_j: &[f32],
@@ -479,7 +479,7 @@ fn compare_v4_tower_graph_and_j(
     (swaps, dj)
 }
 
-fn run_pvvep04_l256_latency_bench(view: &Pvvep04WeightsView<'_>) {
+fn run_pvvep05_l256_latency_bench(view: &Pvvep05WeightsView<'_>) {
     let l = 256usize;
     let mut coords = vec![0.0_f32; l * 12];
     for i in 0..l {
@@ -510,7 +510,7 @@ fn run_pvvep04_l256_latency_bench(view: &Pvvep04WeightsView<'_>) {
     let has_msa_col = vec![true; l];
     let wt_aa: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).unwrap_or(0)).collect();
 
-    let input = Pvvep04ProteinInput {
+    let input = Pvvep05ProteinInput {
         seq_len: l,
         crop_start: 0,
         orig_len: l,
@@ -524,7 +524,7 @@ fn run_pvvep04_l256_latency_bench(view: &Pvvep04WeightsView<'_>) {
             resolution_hundredths: 0,
         }),
         struct_3d_extra: None,
-        evo_msa: Some(Pvvep04EvoMsaInput {
+        evo_msa: Some(Pvvep05EvoMsaInput {
             shell_profiles_u8: [Some(&shell0), None, Some(&shell0), None, None],
             shell_log1p_neff: [4.2, 0.0, 3.5, 0.0, 0.0],
             tier_neff: 96.0,
@@ -540,21 +540,22 @@ fn run_pvvep04_l256_latency_bench(view: &Pvvep04WeightsView<'_>) {
             gauss_dca: None,
             gauss_dca_j_pairs: None,
             has_gauss_dca: false,
+            prod_gemme_delta_e: None,
         }),
         regime_override: None,
     };
 
-    let mut scratch = Pvvep04Scratch::new();
+    let mut scratch = Pvvep05Scratch::new();
     for _ in 0..2 {
         let s3 = view
             .config()
             .has_struct3d()
-            .then(|| run_pvvep04_struct3d_forward(view, &input, &mut scratch).expect("s3d warmup"));
+            .then(|| run_pvvep05_struct3d_forward(view, &input, &mut scratch).expect("s3d warmup"));
         let ev = view.config().has_evo().then(|| {
-            run_pvvep04_evo_forward(view, &input, Some(&wt_aa), &mut scratch).expect("evo warmup")
+            run_pvvep05_evo_forward(view, &input, Some(&wt_aa), &mut scratch).expect("evo warmup")
         });
-        let f = fuse_pvvep04_towers(s3, ev, &wt_aa, &input, view.config().fusion).expect("fuse");
-        let _ = score_pvvep04_single_mutant(&f, &wt_aa);
+        let f = fuse_pvvep05_towers(s3, ev, &wt_aa, &input, view.config().fusion).expect("fuse");
+        let _ = score_pvvep05_single_mutant(&f);
     }
     let mut times_ms = Vec::with_capacity(9);
     for _ in 0..9 {
@@ -562,17 +563,17 @@ fn run_pvvep04_l256_latency_bench(view: &Pvvep04WeightsView<'_>) {
         let s3 = view
             .config()
             .has_struct3d()
-            .then(|| run_pvvep04_struct3d_forward(view, &input, &mut scratch).expect("s3d bench"));
+            .then(|| run_pvvep05_struct3d_forward(view, &input, &mut scratch).expect("s3d bench"));
         let ev = view.config().has_evo().then(|| {
-            run_pvvep04_evo_forward(view, &input, Some(&wt_aa), &mut scratch).expect("evo bench")
+            run_pvvep05_evo_forward(view, &input, Some(&wt_aa), &mut scratch).expect("evo bench")
         });
-        let f = fuse_pvvep04_towers(s3, ev, &wt_aa, &input, view.config().fusion).expect("fuse");
-        let _ = score_pvvep04_single_mutant(&f, &wt_aa);
+        let f = fuse_pvvep05_towers(s3, ev, &wt_aa, &input, view.config().fusion).expect("fuse");
+        let _ = score_pvvep05_single_mutant(&f);
         times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     times_ms.sort_by(f64::total_cmp);
     println!(
-        "BENCH PVVEP04 L=256 (arm_b={}): median={:.2} ms, min={:.2} ms, p95={:.2} ms",
+        "BENCH PVVEP05 L=256 (arm_b={}): median={:.2} ms, min={:.2} ms, p95={:.2} ms",
         view.config().flags.evo_use_gauss_dca_skip(),
         times_ms[4],
         times_ms[0],
@@ -581,26 +582,26 @@ fn run_pvvep04_l256_latency_bench(view: &Pvvep04WeightsView<'_>) {
 }
 
 #[test]
-#[ignore = "Requires PVAULT_PVVEP04_MODEL and PVAULT_PVVEP04_PARITY_DIR environment variables"]
-fn pvvep04_real_model_golden_parity_and_l256_bench() {
-    let model_path = std::env::var("PVAULT_PVVEP04_MODEL")
-        .expect("set PVAULT_PVVEP04_MODEL to exported PVVEP04 .pvvep path");
-    let ref_dir_str = std::env::var("PVAULT_PVVEP04_PARITY_DIR")
-        .expect("set PVAULT_PVVEP04_PARITY_DIR to PVVEP04 parity reference dir");
+#[ignore = "Requires PVAULT_PVVEP05_MODEL and PVAULT_PVVEP05_PARITY_DIR environment variables"]
+fn pvvep05_real_model_golden_parity_and_l256_bench() {
+    let model_path = std::env::var("PVAULT_PVVEP05_MODEL")
+        .expect("set PVAULT_PVVEP05_MODEL to exported PVVEP05 .pvvep path");
+    let ref_dir_str = std::env::var("PVAULT_PVVEP05_PARITY_DIR")
+        .expect("set PVAULT_PVVEP05_PARITY_DIR to PVVEP05 parity reference dir");
     let ref_dir = Path::new(&ref_dir_str);
 
-    let raw_model = std::fs::read(&model_path).expect("read PVVEP04 .pvvep");
+    let raw_model = std::fs::read(&model_path).expect("read PVVEP05 .pvvep");
     let aligned = AlignedPvvepBuf::from_slice(&raw_model);
-    let proof = validate_pvvep04_bytes(aligned.as_bytes()).expect("validate PVVEP04");
+    let proof = validate_pvvep05_bytes(aligned.as_bytes()).expect("validate PVVEP05");
     assert!(matches!(
-        validate_pvvep_any_bytes(aligned.as_bytes()).expect("unified V4"),
-        PvvepAnyWeightsProof::V4(_)
+        validate_pvvep_any_bytes(aligned.as_bytes()).expect("unified V5"),
+        PvvepAnyWeightsProof::V5(_)
     ));
-    let view = Pvvep04WeightsView::from_validated_bytes(aligned.as_bytes(), proof)
-        .expect("zero-copy PVVEP04 view");
+    let view = Pvvep05WeightsView::from_validated_bytes(aligned.as_bytes(), proof)
+        .expect("zero-copy PVVEP05 view");
     let cfg = view.config();
     println!(
-        "Validated real PVVEP04: s3d_members={} evo_members={} arm_b={} hopfield_rank={} gamma0={}",
+        "Validated real PVVEP05: s3d_members={} evo_members={} arm_b={} hopfield_rank={} gamma0={}",
         view.num_members_3d(),
         view.num_members_evo(),
         cfg.flags.evo_use_gauss_dca_skip(),
@@ -614,7 +615,7 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
     let meta: serde_json::Value = serde_json::from_str(&meta_str).expect("parse meta.json");
     let cases = meta["cases"].as_array().expect("meta.cases array");
     let tol = 5.0e-5_f32;
-    let mut scratch = Pvvep04Scratch::new();
+    let mut scratch = Pvvep05Scratch::new();
 
     for case in cases {
         let case_name = case["name"].as_str().expect("case.name");
@@ -652,6 +653,14 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
         let cofactor_geom = read_bin_u16(&cdir.join("cofactor_geom_f16.bin"));
         let closure_3d = read_bin_u16(&cdir.join("closure_3d_f16.bin"));
         let indel_ss = std::fs::read(cdir.join("indel_ss_class_u8.bin")).expect("indel_ss");
+        let gnm_dynamics_f16 = cdir
+            .join("gnm_dynamics_f16.bin")
+            .exists()
+            .then(|| read_bin_u16(&cdir.join("gnm_dynamics_f16.bin")));
+        let phys_ddg_f16 = cdir
+            .join("phys_ddg_f16.bin")
+            .exists()
+            .then(|| read_bin_u16(&cdir.join("phys_ddg_f16.bin")));
         let partner_coords = read_bin_f32(&cdir.join("partner_coords.bin"));
         let partner_cmask = std::fs::read(cdir.join("partner_cmask.bin")).expect("partner_cmask");
         let partner_meta = read_bin_u32(&cdir.join("partner_meta.bin"));
@@ -684,6 +693,12 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
             .join("e_ind_wtfree_f16.bin")
             .exists()
             .then(|| read_bin_u16(&cdir.join("e_ind_wtfree_f16.bin")));
+        let prod_gemme_delta_e: Option<Vec<[f32; 20]>> =
+            cdir.join("prod_gemme_delta_e.bin").exists().then(|| {
+                let flat = read_bin_f32(&cdir.join("prod_gemme_delta_e.bin"));
+                assert_eq!(flat.len(), l * 20);
+                flat.as_chunks::<20>().0.to_vec()
+            });
         let apc_row_offsets = read_bin_u32(&cdir.join("apc_row_offsets_u32.bin"));
         let apc_edge_dst = read_bin_u16(&cdir.join("apc_edge_dst_u16.bin"));
         let apc_edge_val = read_bin_f32(&cdir.join("apc_edge_val_f32.bin"));
@@ -701,7 +716,7 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
             .then(|| read_bin_u16(&cdir.join("gauss_dca_edge_frob_f16.bin")));
         let dca_j_pairs = read_bin_gauss_dca_pairs(&cdir.join("gauss_dca_j_pairs.bin"));
 
-        let input = Pvvep04ProteinInput {
+        let input = Pvvep05ProteinInput {
             seq_len: l,
             crop_start: 0,
             orig_len: l,
@@ -715,18 +730,20 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
                 modality,
                 resolution_hundredths,
             }),
-            struct_3d_extra: Some(Pvvep04Struct3dExtra {
+            struct_3d_extra: Some(Pvvep05Struct3dExtra {
                 cofactor_class_mask_u16: Some(&cofactor_mask),
                 cofactor_geom_f16: Some(&cofactor_geom),
                 closure_3d_f16: Some(&closure_3d),
                 indel_ss_class_u8: Some(&indel_ss),
-                partners: (!partner_meta.is_empty()).then_some(Pvvep04PartnerInput {
+                partners: (!partner_meta.is_empty()).then_some(Pvvep05PartnerInput {
                     coords_n_ca_c_o_f32: &partner_coords,
                     coord_mask_u8: &partner_cmask,
                     partner_meta_u32: &partner_meta,
                 }),
+                gnm_dynamics_f16: gnm_dynamics_f16.as_deref(),
+                phys_ddg_f16: phys_ddg_f16.as_deref(),
             }),
-            evo_msa: Some(Pvvep04EvoMsaInput {
+            evo_msa: Some(Pvvep05EvoMsaInput {
                 shell_profiles_u8: [
                     shells[0].as_deref(),
                     shells[1].as_deref(),
@@ -758,7 +775,7 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
                     dca_edge_frob.as_deref(),
                 ) {
                     (true, Some(ro), Some(dst), Some(fr)) if !ro.is_empty() => {
-                        Some(Pvvep04GaussDcaCsr {
+                        Some(Pvvep05GaussDcaCsr {
                             row_offsets: ro,
                             base_offset: 0,
                             edge_dst: dst,
@@ -770,21 +787,22 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
                 },
                 gauss_dca_j_pairs: (!dca_j_pairs.is_empty()).then_some(dca_j_pairs.as_slice()),
                 has_gauss_dca,
+                prod_gemme_delta_e: prod_gemme_delta_e.as_deref(),
             }),
             regime_override: None,
         };
 
-        // 1. Struct3dTowerV2 parity
-        let s3d_out = run_pvvep04_struct3d_forward(&view, &input, &mut scratch).expect("s3d");
-        let s3d_sde = score_pvvep04_tower_single_delta_e(&s3d_out, &aa_u8);
-        let sigma_3d = compute_pvvep04_tower_rms_scale(
+        // 1. Struct3dTowerV3 parity
+        let s3d_out = run_pvvep05_struct3d_forward(&view, &input, &mut scratch).expect("s3d");
+        let s3d_sde = score_pvvep05_tower_single_delta_e(&s3d_out, &aa_u8);
+        let sigma_3d = compute_pvvep05_tower_rms_scale(
             &s3d_out,
             &aa_u8,
             cfg.fusion.rms_eps,
             cfg.fusion.rms_min_scale,
             None,
         );
-        let (swaps3, dj3) = compare_v4_tower_graph_and_j(
+        let (swaps3, dj3) = compare_v5_tower_graph_and_j(
             &format!("{case_name}/s3d"),
             &s3d_out,
             &read_bin_i32(&cdir.join("s3d_nbr_idx.bin")),
@@ -827,16 +845,16 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
 
         // 2. EvoTowerV4 parity (including Hopfield W & gamma_eff)
         let evo_out =
-            run_pvvep04_evo_forward(&view, &input, Some(&aa_u8), &mut scratch).expect("evo");
-        let evo_sde = score_pvvep04_tower_single_delta_e(&evo_out, &aa_u8);
-        let sigma_evo = compute_pvvep04_tower_rms_scale(
+            run_pvvep05_evo_forward(&view, &input, Some(&aa_u8), &mut scratch).expect("evo");
+        let evo_sde = score_pvvep05_tower_single_delta_e(&evo_out, &aa_u8);
+        let sigma_evo = compute_pvvep05_tower_rms_scale(
             &evo_out,
             &aa_u8,
             cfg.fusion.rms_eps,
             cfg.fusion.rms_min_scale,
             None,
         );
-        let (swapse, dje) = compare_v4_tower_graph_and_j(
+        let (swapse, dje) = compare_v5_tower_graph_and_j(
             &format!("{case_name}/evo"),
             &evo_out,
             &read_bin_i32(&cdir.join("evo_nbr_idx.bin")),
@@ -883,10 +901,10 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
         let dsige =
             (f64::from(sigma_evo) - case["evo_sigma"].as_f64().expect("evo_sigma")).abs() as f32;
 
-        // 3. Dual-tower C3dGatedAdditiveCons late fusion (single + multi-mutant + S2 indels)
-        let fused = fuse_pvvep04_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, cfg.fusion)
+        // 3. Hierarchical 3-pillar late fusion (single + multi-mutant + S2 indels)
+        let fused = fuse_pvvep05_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, cfg.fusion)
             .expect("fuse");
-        let fused_sde = score_pvvep04_single_mutant(&fused, &aa_u8);
+        let fused_sde = score_pvvep05_single_mutant(&fused);
         let dfuse_sde = max_abs_diff_f32(
             &fused_sde
                 .iter()
@@ -909,7 +927,7 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
                 )
             })
             .collect();
-        let rust_mde = score_pvvep04_multi_mutant(&fused, &aa_u8, &fused_sde, &muts);
+        let rust_mde = score_pvvep05_multi_mutant(&fused, &aa_u8, &muts);
         let ref_mde = case["fused_multi_de"].as_f64().expect("fused_multi_de");
         let dmde = (rust_mde - ref_mde).abs();
 
@@ -933,7 +951,7 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
             let mut_seq = ic["mut_seq"].as_str().expect("mut_seq");
             let ref_score = ic["score"].as_f64().expect("indel score");
             let rust_score =
-                score_pvvep04_indel_edit(&fused, &aa_u8, &fused_sde, &wt_ascii, mut_seq.as_bytes());
+                score_pvvep05_indel_edit(&fused, &aa_u8, &wt_ascii, mut_seq.as_bytes());
             let err = (rust_score - ref_score).abs();
             max_indel_err = max_indel_err.max(err);
             assert!(
@@ -943,7 +961,7 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
         }
 
         println!(
-            "PARITY PVVEP04 {case_name}: S3D(sw={swaps3} Δh={dh3:.2e} ΔJ={dj3:.2e} Δhmm={dhmm3:.2e} Δins={dins3:.2e} ΔdE1={dde3:.2e} Δσ={dsig3:.2e}) | EVO(sw={swapse} Δh={dhe:.2e} ΔJ={dje:.2e} ΔW={dhop_w:.2e} Δγ={dhop_g:.2e} Δhmm={dhmme:.2e} Δins={dinse:.2e} ΔdE1={ddee:.2e} Δσ={dsige:.2e}) | FUSE(Δw3={dw3:.2e} Δwe={dwe:.2e} ΔdE1={dfuse_sde:.2e} Δpt={dpt_sde:.2e} ΔdEM={dmde:.2e} ΔS2={max_indel_err:.2e})"
+            "PARITY PVVEP05 {case_name}: S3D(sw={swaps3} Δh={dh3:.2e} ΔJ={dj3:.2e} Δhmm={dhmm3:.2e} Δins={dins3:.2e} ΔdE1={dde3:.2e} Δσ={dsig3:.2e}) | EVO(sw={swapse} Δh={dhe:.2e} ΔJ={dje:.2e} ΔW={dhop_w:.2e} Δγ={dhop_g:.2e} Δhmm={dhmme:.2e} Δins={dinse:.2e} ΔdE1={ddee:.2e} Δσ={dsige:.2e}) | FUSE(Δw3={dw3:.2e} Δwe={dwe:.2e} ΔdE1={dfuse_sde:.2e} Δpt={dpt_sde:.2e} ΔdEM={dmde:.2e} ΔS2={max_indel_err:.2e})"
         );
 
         assert!(dh3 < tol, "{case_name}: s3d h_i {dh3}");
@@ -967,5 +985,5 @@ fn pvvep04_real_model_golden_parity_and_l256_bench() {
         assert!(dmde < f64::from(tol), "{case_name}: fused multi_de {dmde}");
     }
 
-    run_pvvep04_l256_latency_bench(&view);
+    run_pvvep05_l256_latency_bench(&view);
 }
