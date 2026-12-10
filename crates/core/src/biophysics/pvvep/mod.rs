@@ -60,7 +60,7 @@ pub use kernel_v2::{
     compute_v5_shell_conservation, dequantize_gauss_dca_j_pair_double_centered,
     fuse_pvvep05_towers, infer_pvvep05, run_pvvep05_evo_forward, run_pvvep05_evo_from_precomputed,
     run_pvvep05_struct3d_forward, run_pvvep05_struct3d_from_precomputed, score_pvvep05_indel_edit,
-    score_pvvep05_multi_mutant, score_pvvep05_single_mutant,
+    score_pvvep05_indel_edit_span, score_pvvep05_multi_mutant, score_pvvep05_single_mutant,
     score_pvvep05_tower_multi_mutant_unscaled, score_pvvep05_tower_single_delta_e,
 };
 pub use optimize::{

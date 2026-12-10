@@ -292,18 +292,100 @@ impl Pvvep05FusedOutput {
         wt_aa_u8: &[u8],
         mutations: &[(usize, u8)],
     ) -> Pvvep05DecomposedVariantScore {
-        self.score_substitutions_decomposed_with_masks(wt_aa_u8, mutations, None)
+        self.score_substitutions_decomposed_with_masks(wt_aa_u8, mutations, None, None)
+    }
+
+    fn site_masked_indep_rms(
+        &self,
+        pos: usize,
+        aa: usize,
+        s3d_active: bool,
+        evo_active: bool,
+    ) -> f64 {
+        let a = self.alpha_3d.get(pos).copied().unwrap_or(0.0);
+        let b = self.beta_evo.get(pos).copied().unwrap_or(0.0);
+        let s3d_masked_out = self.s_3d_tilde.is_some() && a > 0.0 && !s3d_active;
+        let evo_masked_out = self.s_msa_tilde.is_some() && b > 0.0 && !evo_active;
+        if !s3d_masked_out && !evo_masked_out {
+            return f64::from(self.fused_single_de[pos][aa]);
+        }
+        let mut v = 0.0_f64;
+        if s3d_active && let Some(s3) = self.s_3d_tilde.as_deref() {
+            v += f64::from(a) * f64::from(s3[pos][aa]);
+        }
+        if evo_active && let Some(se) = self.s_msa_tilde.as_deref() {
+            v += f64::from(b) * f64::from(se[pos][aa]);
+        }
+        v
+    }
+
+    fn masked_fused_epi_rms(
+        &self,
+        wt_aa_u8: &[u8],
+        dedup: &[(usize, u8)],
+        struct3d_active_mask: Option<&[bool]>,
+        msa_active_mask: Option<&[bool]>,
+    ) -> f64 {
+        let mut epi_rms = 0.0_f64;
+        if dedup.len() < 2 {
+            return epi_rms;
+        }
+        if let (Some(s3d), Some(sig)) = (&self.struct3d, self.sigma_3d) {
+            let active_3d: Vec<(usize, u8)> = dedup
+                .iter()
+                .copied()
+                .filter(|&(p, _)| {
+                    self.s_3d_tilde.is_some()
+                        && self.alpha_3d.get(p).copied().unwrap_or(0.0) > 0.0
+                        && struct3d_active_mask.is_none_or(|m| m.get(p).copied().unwrap_or(false))
+                })
+                .collect();
+            if active_3d.len() >= 2 {
+                epi_rms += tower_multi_mutant_epistasis_f64(
+                    s3d,
+                    sig,
+                    self.rms_min_scale,
+                    Some(&self.alpha_3d),
+                    wt_aa_u8,
+                    &active_3d,
+                );
+            }
+        }
+        if let (Some(evo), Some(sig)) = (&self.evo, self.sigma_evo) {
+            let active_evo: Vec<(usize, u8)> = dedup
+                .iter()
+                .copied()
+                .filter(|&(p, _)| {
+                    self.s_msa_tilde.is_some()
+                        && self.beta_evo.get(p).copied().unwrap_or(0.0) > 0.0
+                        && msa_active_mask.is_none_or(|m| m.get(p).copied().unwrap_or(false))
+                })
+                .collect();
+            if active_evo.len() >= 2 {
+                epi_rms += tower_multi_mutant_epistasis_f64(
+                    evo,
+                    sig,
+                    self.rms_min_scale,
+                    Some(&self.beta_evo),
+                    wt_aa_u8,
+                    &active_evo,
+                );
+            }
+        }
+        epi_rms
     }
 
     /// Evaluates single- or uncapped multi-mutant substitutions with per-tower active-site masking
-    /// (`alpha_3d > 0.0` for `Struct3dTowerV3`, `beta_evo > 0.0` + optional `msa_active_mask` for
-    /// `EvoTowerV4`) so unmodeled 3D gaps and MSA-uncovered overhangs never leak fabricated tower
-    /// scores (`INV-VEP-CALIBRATION-UNITS-1`, `INV-SCI-EXTERNAL-ORACLE-1`).
+    /// (`alpha_3d > 0.0` with optional `struct3d_active_mask` for `Struct3dTowerV3`, and
+    /// `beta_evo > 0.0` with optional `msa_active_mask` for `EvoTowerV4`) so unmodeled 3D gaps
+    /// and MSA-uncovered overhangs never leak fabricated tower or fused logits
+    /// (`INV-VEP-CALIBRATION-UNITS-1`, `INV-SCI-EXTERNAL-ORACLE-1`).
     #[must_use]
     pub fn score_substitutions_decomposed_with_masks(
         &self,
         wt_aa_u8: &[u8],
         mutations: &[(usize, u8)],
+        struct3d_active_mask: Option<&[bool]>,
         msa_active_mask: Option<&[bool]>,
     ) -> Pvvep05DecomposedVariantScore {
         let dedup = self.dedup_valid_substitutions(wt_aa_u8, mutations);
@@ -315,34 +397,30 @@ impl Pvvep05FusedOutput {
                 ..Pvvep05DecomposedVariantScore::default()
             };
         }
+        let is_3d_active = |pos: usize| -> bool {
+            self.s_3d_tilde.is_some()
+                && self.alpha_3d.get(pos).copied().unwrap_or(0.0) > 0.0
+                && struct3d_active_mask.is_none_or(|m| m.get(pos).copied().unwrap_or(false))
+        };
+        let is_evo_active = |pos: usize| -> bool {
+            self.s_msa_tilde.is_some()
+                && self.beta_evo.get(pos).copied().unwrap_or(0.0) > 0.0
+                && msa_active_mask.is_none_or(|m| m.get(pos).copied().unwrap_or(false))
+        };
         let scale_bits = self.scale_bits();
         let indep_rms: f64 = dedup
             .iter()
-            .map(|&(pos, aa)| f64::from(self.fused_single_de[pos][usize::from(aa)]))
+            .map(|&(pos, aa)| {
+                self.site_masked_indep_rms(
+                    pos,
+                    usize::from(aa),
+                    is_3d_active(pos),
+                    is_evo_active(pos),
+                )
+            })
             .sum();
-        let mut epi_rms = 0.0_f64;
-        if dedup.len() >= 2 {
-            if let (Some(s3d), Some(sig)) = (&self.struct3d, self.sigma_3d) {
-                epi_rms += tower_multi_mutant_epistasis_f64(
-                    s3d,
-                    sig,
-                    self.rms_min_scale,
-                    Some(&self.alpha_3d),
-                    wt_aa_u8,
-                    &dedup,
-                );
-            }
-            if let (Some(evo), Some(sig)) = (&self.evo, self.sigma_evo) {
-                epi_rms += tower_multi_mutant_epistasis_f64(
-                    evo,
-                    sig,
-                    self.rms_min_scale,
-                    Some(&self.beta_evo),
-                    wt_aa_u8,
-                    &dedup,
-                );
-            }
-        }
+        let epi_rms =
+            self.masked_fused_epi_rms(wt_aa_u8, &dedup, struct3d_active_mask, msa_active_mask);
         let delta_e_indep_bits = indep_rms * scale_bits;
         let delta_e_epistatic_bits = epi_rms * scale_bits;
         let (evo_indep_bits, evo_total_bits) = self
@@ -370,7 +448,7 @@ impl Pvvep05FusedOutput {
                     tower: self.struct3d.as_ref(),
                     sigma: self.sigma_3d,
                     site_weights: &self.alpha_3d,
-                    active_mask: None,
+                    active_mask: struct3d_active_mask,
                 },
                 wt_aa_u8,
                 &dedup,
@@ -392,11 +470,23 @@ impl Pvvep05FusedOutput {
     /// (`INV-VEP-CALIBRATION-UNITS-1`), zeroing unmodeled/IDR-gated (`alpha_3d[i] <= 0.0`) rows.
     #[must_use]
     pub fn struct3d_single_de_nats(&self) -> Option<Vec<[f32; NUM_AA_CHANNELS]>> {
+        self.struct3d_single_de_nats_with_mask(None)
+    }
+
+    /// Mask-aware variant of [`Self::struct3d_single_de_nats`] that additionally zeroes rows where
+    /// `struct3d_active_mask[i] == false` (covering single-tower `Pvvep3dOnly` unmodeled 3D gaps).
+    #[must_use]
+    pub fn struct3d_single_de_nats_with_mask(
+        &self,
+        struct3d_active_mask: Option<&[bool]>,
+    ) -> Option<Vec<[f32; NUM_AA_CHANNELS]>> {
         let s3 = self.s_3d_tilde.as_ref()?;
         let sig = self.sigma_3d?.max(self.rms_min_scale);
         let mut out = vec![[0.0_f32; NUM_AA_CHANNELS]; self.seq_len];
         for (i, (dst, src)) in out.iter_mut().zip(s3.iter()).enumerate() {
-            if self.alpha_3d.get(i).copied().unwrap_or(0.0) <= 0.0 {
+            if self.alpha_3d.get(i).copied().unwrap_or(0.0) <= 0.0
+                || struct3d_active_mask.is_some_and(|m| !m.get(i).copied().unwrap_or(false))
+            {
                 continue;
             }
             for a in 0..NUM_AA_CHANNELS {
@@ -5700,18 +5790,36 @@ pub fn score_pvvep05_indel_edit(
 
     let ds0 = prefix.min(l);
     let de0 = wt_ascii.len().saturating_sub(suffix).max(ds0).min(l);
-    let del_len = de0 - ds0;
     let ins_end = mut_ascii.len().saturating_sub(suffix).max(prefix);
-    let ins_len = ins_end - prefix;
+    score_pvvep05_indel_edit_span(fused, wt_aa_u8, (ds0, de0), &mut_ascii[prefix..ins_end])
+}
 
+/// Evaluates a fused `PVVEP05` indel edit at an explicit 0-based `[ds0..de0)` WT deletion span
+/// with replacement ASCII residues `ins_ascii`, bypassing prefix/suffix byte re-alignment on
+/// flank-homologous deletions (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
+#[must_use]
+pub fn score_pvvep05_indel_edit_span(
+    fused: &Pvvep05FusedOutput,
+    wt_aa_u8: &[u8],
+    del_span: (usize, usize),
+    ins_ascii: &[u8],
+) -> f64 {
+    let l = fused.seq_len;
+    if l == 0 || wt_aa_u8.len() != l {
+        return 0.0;
+    }
+    let ds0 = del_span.0.min(l);
+    let de0 = del_span.1.max(ds0).min(l);
+    let del_len = de0 - ds0;
+    let ins_len = ins_ascii.len();
     if del_len == 0 && ins_len == 0 {
         return 0.0;
     }
     if del_len == ins_len {
         let mut muts: Vec<(usize, u8)> = Vec::with_capacity(del_len);
-        for offset in 0..del_len {
+        for (offset, &ch) in ins_ascii.iter().enumerate().take(del_len) {
             let pos = ds0 + offset;
-            let aa = ascii_to_aa_u8(mut_ascii[prefix + offset]);
+            let aa = ascii_to_aa_u8(ch);
             if usize::from(aa) < NUM_AA_CHANNELS && wt_aa_u8[pos] != aa {
                 muts.push((pos, aa));
             }
@@ -5720,10 +5828,7 @@ pub fn score_pvvep05_indel_edit(
     }
 
     let single_delta_e = &fused.fused_single_de;
-    let ins_aa: Vec<u8> = mut_ascii[prefix..ins_end]
-        .iter()
-        .map(|&ch| ascii_to_aa_u8(ch))
-        .collect();
+    let ins_aa: Vec<u8> = ins_ascii.iter().map(|&ch| ascii_to_aa_u8(ch)).collect();
     let caches = S2FusedIndelCaches::build(fused, wt_aa_u8, ins_len > 0);
     let IndelRegisterPolicy::BoltzmannMarginalized { half_window, beta } = fused.indel_reg_policy;
 

@@ -3589,6 +3589,7 @@ fn evaluate_pvvep_or_fallback_batch<S: VaultStorage>(
                 expressed_parent_residues: residues.expressed_batch_ref,
                 site_track: residues.site_track,
                 invalid_entry_indices: residues.invalid_entry_indices,
+                explicit_edits: residues.explicit_edits,
                 is_explicit_parent_anchor,
                 hoisted_for_ultraconserved: hoisted,
             })?

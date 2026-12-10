@@ -103,6 +103,7 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
         struct3d_single_de_nats,
         ref_to_atom: (0..l).map(Some).collect(),
+        struct3d_col_covered: vec![with_3d; l],
         msa_col_covered: vec![with_evo; l],
         analytical_msa: None,
         analytical_3d: None,
@@ -314,6 +315,7 @@ fn batch_leaderboard_normalizes_tagged_parent_preserves_disulfide_locks_and_dedu
         expressed_parent_residues: Some(&expressed_res),
         site_track: Some(&track),
         invalid_entry_indices: &[],
+        explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
     })
@@ -400,6 +402,7 @@ fn batch_leaderboard_classifies_empty_nucleotide_and_unaligned_outliers() {
         expressed_parent_residues: None,
         site_track: None,
         invalid_entry_indices: &[],
+        explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
     })
@@ -592,6 +595,7 @@ fn mixed_unmodeled_3d_and_msa_overhang_masks_prevent_score_leakage() {
     // Pos 2: 3D-covered, MSA-uncovered overhang (`msa_col_covered[2] = false`, `alpha_3d[2] > 0`,
     //        `beta_evo[2] > 0`, fabricated non-zero `s_msa_tilde[2]`).
     land.ref_to_atom[1] = None;
+    land.struct3d_col_covered[1] = false;
     land.msa_col_covered[2] = false;
     if let LandscapeNeuralOutput::V5(ref mut fused) = land.neural {
         fused.alpha_3d[1] = 0.0;
@@ -664,5 +668,156 @@ fn mixed_unmodeled_3d_and_msa_overhang_masks_prevent_score_leakage() {
         overhang_blind.struct3d_delta_e.is_some_and(|v| v <= 0.0),
         "cofactor-blind 3D overhang must clamp struct3d_delta_e <= 0.0, got {:?}",
         overhang_blind.struct3d_delta_e
+    );
+}
+
+#[test]
+fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_positions() {
+    // 1. Single-tower `Pvvep3dOnly` (`alpha_3d = [1.0; L]`): unmodeled pos 1 MUST NOT leak into
+    //    `delta_e_total`, `delta_e_epistatic`, `struct3d_delta_e`, or `struct3d_single_de_nats`.
+    let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
+    land_3d.ref_to_atom[1] = None;
+    land_3d.struct3d_col_covered[1] = false;
+    if let LandscapeNeuralOutput::V5(ref mut fused) = land_3d.neural {
+        assert_eq!(fused.alpha_3d[1], 1.0);
+        if let Some(ref mut s3d) = fused.s_3d_tilde {
+            s3d[1][0] = -7.5;
+        }
+        fused.fused_single_de[1][0] = -7.5;
+        let l = fused.seq_len;
+        let mut s3d_tower = empty_tower_output(l);
+        s3d_tower.k_neighbors = 1;
+        s3d_tower.graph.k_neighbors = 1;
+        s3d_tower.graph.nbr_idx = vec![0u32; l];
+        s3d_tower.graph.edge_mask = vec![false; l];
+        s3d_tower.graph.has_3d_edge = vec![false; l];
+        s3d_tower.graph.rev_edge_slot = vec![-1i16; l];
+        s3d_tower.graph.apc_mi_val = vec![0.0_f32; l];
+        s3d_tower.j_ij = vec![0.0_f32; l * 400];
+        s3d_tower.graph.nbr_idx[0] = 1;
+        s3d_tower.graph.edge_mask[0] = true;
+        s3d_tower.graph.nbr_idx[1] = 0;
+        s3d_tower.graph.edge_mask[1] = true;
+        s3d_tower.j_ij[0..800].fill(-6.0);
+        fused.struct3d = Some(s3d_tower);
+        let masked_ddg = fused
+            .struct3d_single_de_nats_with_mask(Some(&land_3d.struct3d_col_covered))
+            .expect("ddg");
+        assert!(masked_ddg[1].iter().all(|&v| v == 0.0));
+    }
+    let s0 = land_3d.score_substitutions(&[(0, 0)]).expect("modeled 0");
+    let s01 = land_3d
+        .score_substitutions(&[(0, 0), (1, 0)])
+        .expect("mixed 0+1");
+    assert_eq!(s01.delta_e_total.to_bits(), s0.delta_e_total.to_bits());
+    assert_eq!(s01.delta_e_epistatic, 0.0);
+    assert_eq!(
+        s01.struct3d_delta_e.map(f32::to_bits),
+        s0.struct3d_delta_e.map(f32::to_bits)
+    );
+
+    // 2. Single-tower `PvvepEvoOnly` (`beta_evo = [1.0; L]`): MSA-uncovered pos 1 MUST NOT leak
+    //    into `delta_e_total` and batch entry MUST report `unscored_positions = [2]`, `scored_edit_count = 1`.
+    let mut land_evo = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, false);
+    land_evo.msa_col_covered[1] = false;
+    if let LandscapeNeuralOutput::V5(ref mut fused) = land_evo.neural {
+        assert_eq!(fused.beta_evo[1], 1.0);
+        if let Some(ref mut smsa) = fused.s_msa_tilde {
+            smsa[1][0] = -8.0;
+        }
+        fused.fused_single_de[1][0] = -8.0;
+    }
+    let e0 = land_evo.score_substitutions(&[(0, 0)]).expect("covered 0");
+    let e01 = land_evo
+        .score_substitutions(&[(0, 0), (1, 0)])
+        .expect("mixed 0+1");
+    assert_eq!(e01.delta_e_total.to_bits(), e0.delta_e_total.to_bits());
+    assert_eq!(
+        e01.evo_total_bits.map(f32::to_bits),
+        e0.evo_total_bits.map(f32::to_bits)
+    );
+
+    let seqs = vec!["double:AAEFGHIKLMNPQRSTVWYD".to_owned()];
+    let query = ConstructAuditQuery::new("MDEFGHIKLMNPQRSTVWYD");
+    let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land_evo,
+        query: &query,
+        seqs: &seqs,
+        expressed_parent_residues: None,
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: None,
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch")
+    .expect("ParentAnchored");
+    assert_eq!(entries[0].mutated_sites, 2);
+    assert_eq!(
+        entries[0].unscored_positions,
+        vec![ConstructPos1::new(2).expect("pos2")]
+    );
+    assert!(
+        entries[0]
+            .primary_edit
+            .as_deref()
+            .is_some_and(|p| p.contains("M1A"))
+    );
+}
+
+#[test]
+fn batch_leaderboard_honors_explicit_edits_for_cassette_only_and_flank_homologous_deletions() {
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let tag = "MGSSHHHHHHSSGENLYFQG"; // 20-aa His6-TEV (Q19 at expressed pos 19)
+    // Cargo (30 aa) with identical flanking `AAAA` repeat spanning expressed 25..=38 so Gotoh DP
+    // / prefix-suffix matching would shift `del25-34` without `explicit_edits`.
+    let cargo = "MDEFAAAAAAAAAAAAAAGHIKLMNPQRST";
+    let expressed = format!("{tag}{cargo}");
+    let expressed_res = residues_from_ascii(&expressed);
+    let land = synthetic_v5_landscape(cargo, true, true);
+
+    let specs = vec!["CASS_Q19A=Q19A".to_owned(), "FLANK_DEL=del25-34".to_owned()];
+    let materialized =
+        materialize_mutation_specs_with_edits(&specs, &expressed_res).expect("materialize specs");
+    let query = ConstructAuditQuery::new(&expressed);
+    let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &materialized.records,
+        expressed_parent_residues: Some(&expressed_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&materialized.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch eval")
+    .expect("ParentAnchored");
+
+    let cass = entries
+        .iter()
+        .find(|e| e.construct_label == "CASS_Q19A")
+        .expect("CASS_Q19A");
+    assert_eq!(cass.status, BatchVariantStatus::UnscoredOutsideCoverage);
+    assert_eq!(cass.mutated_sites, 1);
+    assert_eq!(
+        cass.unscored_positions,
+        vec![ConstructPos1::new(19).expect("pos19")]
+    );
+    assert_eq!(cass.composite_score, None);
+
+    let del = entries
+        .iter()
+        .find(|e| e.construct_label == "FLANK_DEL")
+        .expect("FLANK_DEL");
+    assert_eq!(del.status, BatchVariantStatus::Scored);
+    assert_eq!(del.mutated_sites, 10);
+    assert!(
+        del.primary_edit
+            .as_deref()
+            .is_some_and(|p| p.contains("del25-34")),
+        "expected exact flank-homologous del25-34 without shift, got {:?}",
+        del.primary_edit
     );
 }
