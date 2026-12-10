@@ -849,26 +849,26 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         CladeEvalOutcome::UnalignedMismatch | CladeEvalOutcome::ShallowClade { .. } => {}
     }
     append_chain_fitness_track(slice, out);
-    match slice.mpnn_3d_skip {
-        super::Mpnn3dAuditSkipState::DisabledByFlagOn3dEval => {
+    match slice.vep_skip {
+        super::VepAuditSkipState::DisabledByFlag => {
             out.emit_skipped_chain(
                 chain.chain_id,
-                AuditSkippedCode::Mpnn3dDisabledByFlagSkipped,
-                "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) was intentionally disabled via --allow-no-mpnn (PVAULT_ALLOW_NO_MPNN); 3D fitness and DMS evaluation fell back to 1D/MSA-only scoring.",
+                AuditSkippedCode::VepDisabledByFlagSkipped,
+                "Neural variant effect prediction (PVVEP05) was intentionally disabled via --allow-no-vep (PVAULT_ALLOW_NO_VEP); mutational fitness, batch ranking, and DMS fell back to analytical MSA scoring (3D-only scoring skipped).",
             );
         }
-        super::Mpnn3dAuditSkipState::ExceedsResidueLimit => {
+        super::VepAuditSkipState::ExceedsResidueLimit => {
             out.emit_skipped_chain(
                 chain.chain_id,
-                AuditSkippedCode::Mpnn3dLengthLimitSkipped,
+                AuditSkippedCode::VepLengthLimitSkipped,
                 format!(
-                    "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) skipped because the construct/template length ({} residues) exceeds the {}-residue ProteinMPNN ceiling (MAX_MPNN_RESIDUES); fitness and DMS evaluation fell back to 1D/MSA-only scoring.",
-                    slice.primary_3d_atom_len,
-                    pvault_3d::mpnn::MAX_MPNN_RESIDUES,
+                    "Neural variant effect prediction (PVVEP05) skipped because the construct/template length ({} residues) exceeds the {}-residue PVVEP ceiling (MAX_VEP_SEQ_LEN); fitness and DMS fell back to analytical MSA scoring.",
+                    slice.effective_vep_len,
+                    pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN,
                 ),
             );
         }
-        super::Mpnn3dAuditSkipState::ActiveOrNotApplicable => {}
+        super::VepAuditSkipState::ActiveOrNotApplicable => {}
     }
 }
 
@@ -891,6 +891,12 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink
             );
             return;
         }
+        // Plan Section 4: NEVER suppress `EpistasisFitnessSkipped` on 1D/MSA-only orphans,
+        // `UnalignedMismatch`, `UnrelatedExplicitPin`, or `EmptyWhereFilter` chains
+        // (`!has_resolved_3d_template`); suppress ONLY when `has_resolved_3d_template == true` and
+        // `vep_skip != ActiveOrNotApplicable`.
+        let suppress_for_3d_vep_skip = slice.has_resolved_3d_template
+            && slice.vep_skip != super::VepAuditSkipState::ActiveOrNotApplicable;
         if slice.chain_kind == EvaluatedChainKind::FullProtein
             && matches!(
                 slice.clade_outcome,
@@ -899,7 +905,7 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink
                     | CladeEvalOutcome::UnrelatedExplicitPin(_)
                     | CladeEvalOutcome::EmptyWhereFilter
             )
-            && slice.mpnn_3d_skip == super::Mpnn3dAuditSkipState::ActiveOrNotApplicable
+            && !suppress_for_3d_vep_skip
         {
             let reason = match slice.clade_outcome {
                 CladeEvalOutcome::NoCluster => {
@@ -942,10 +948,10 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink
     );
 }
 
-/// Emits `STABILITY_FUNCTION_TRADEOFF` observation whenever apo-backbone `ProteinMPNN` strongly
-/// favors a substitution (`> +0.5`) while Stage 2 internal evolutionary conservation guardrails
-/// simultaneously detect an escalated catalytic/ultraconserved defect (`INV-A3-TRADEOFF-DIAG-2`,
-/// `INV-DIAG-OFFENDING-SPAN-1`).
+/// Emits `STABILITY_FUNCTION_TRADEOFF` observation whenever apo-backbone 3D structural scoring
+/// (`PVVEP05 Struct3dTowerV3`) strongly favors a substitution (`> +0.5`) while Stage 2 internal
+/// evolutionary conservation guardrails simultaneously detect an escalated catalytic/ultraconserved
+/// defect (`INV-A3-TRADEOFF-DIAG-2`, `INV-DIAG-OFFENDING-SPAN-1`).
 pub(crate) fn append_stability_function_tradeoff_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
@@ -970,7 +976,7 @@ pub(crate) fn append_stability_function_tradeoff_diagnostic(
         top_span,
         AuditObservationCode::StabilityFunctionTradeoff,
         format!(
-            "3D apo-backbone stability (ProteinMPNN ΔΔG = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
+            "3D apo-backbone stability (PVVEP05 3D ΔΔG = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
             signal.format_ddg()
         ),
     ));
@@ -991,7 +997,7 @@ fn append_shallow_clade_fitness_skipped(
             "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {CLADE_MIN_NEFF:.1})."
         ),
         ShallowCladeReason::SyntheticOrEngineeredCluster => {
-            "Mutational ΔE evolutionary MSA scoring abstained: matched cluster consists predominantly of synthetic/engineered constructs lacking natural evolutionary clade diversity; routing to 3D ProteinMPNN scoring where available.".to_owned()
+            "Mutational ΔE evolutionary MSA scoring abstained: matched cluster consists predominantly of synthetic/engineered constructs lacking natural evolutionary clade diversity; routing to 3D PVVEP05 scoring where available.".to_owned()
         }
     };
     out.emit_skipped_chain(
@@ -1038,34 +1044,30 @@ fn append_destabilizing_fitness_obs(
 ) {
     use crate::chain_eval::outcomes::AnchorAuthority;
     let ref_label = reference.format_score_reference_label();
-    let is_mpnn_3d_only = summary.fitness_source
-        == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+    let is_3d_only = summary.fitness_source
+        == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly)
         || reference.is_structure_template();
-    let (anchor_prefix, method_label, citation) = if is_mpnn_3d_only {
+    let (anchor_prefix, method_label, citation) = if is_3d_only {
         let prefix = match reference.authority() {
             AnchorAuthority::ExplicitParent => "Parent-anchored",
             AnchorAuthority::ExplicitCluster | AnchorAuthority::Unanchored => "Template-referenced",
         };
-        (
-            prefix,
-            "3D structural fitness",
-            "Dauparas et al., 2022; ProteinMPNN",
-        )
+        (prefix, "3D structural fitness", "PVVEP05 3D")
     } else {
         let prefix = match reference.authority() {
             AnchorAuthority::ExplicitParent | AnchorAuthority::ExplicitCluster => "Parent-anchored",
             AnchorAuthority::Unanchored => "Clade-referenced",
         };
-        (prefix, "evolutionary fitness", "Hopf et al., 2017")
+        (prefix, "evolutionary fitness", "Hopf et al., 2017; PVVEP05")
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
         format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
-    } else if let Some(mpnn_ddg) = summary
-        .mpnn_3d_delta_e
+    } else if let Some(struct3d_ddg) = summary
+        .struct3d_delta_e
         .filter(|m| m.is_finite() && *m < -1.0)
     {
         format!(
-            "ΔE = {:+.2}, 3D MPNN ΔΔG = {mpnn_ddg:+.2} < -1.00",
+            "ΔE = {:+.2}, 3D ΔΔG = {struct3d_ddg:+.2} < -1.00",
             summary.delta_e_total
         )
     } else {
@@ -1109,7 +1111,7 @@ fn append_parent_mutations_outside_domain_diagnostic(
         format!("aa {preview}")
     };
     let scoring_subject = if reference.is_structure_template() {
-        "3D structural ΔE fitness scoring (Dauparas et al., 2022; ProteinMPNN)"
+        "3D structural ΔE fitness scoring (PVVEP05 3D)"
     } else {
         "Mutational ΔE fitness scoring"
     };
@@ -1167,7 +1169,7 @@ fn append_unanchored_ortholog_fitness_skipped(
     };
     let msg = if reference.is_structure_template() {
         format!(
-            "3D structural ΔE fitness scoring (Dauparas et al., 2022; ProteinMPNN) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
+            "3D structural ΔE fitness scoring (PVVEP05 3D) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
         )
     } else if hints.has_confirmed_active_site_defect {
         format!(
@@ -1273,7 +1275,7 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                     chain.chain_id,
                     AuditSkippedCode::EpistasisFitnessSkipped,
                     format!(
-                        "3D ProteinMPNN structural fitness abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
+                        "3D structural fitness (PVVEP05) abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
                     ),
                 );
             }

@@ -1,0 +1,888 @@
+//! Single-Pass `PVTOPO01 v2` Spine Topology Cache, `eval_chain` Frame Rebasing, and
+//! Interval-Scoped `PVTOPO01 v2 + RM-177` 3D Slab Hybrid (`pvault_audit::chain_eval::pvtopo`,
+//! `INV-TOPO-SINGLE-PASS-SPINE-1`, `INV-TOPO-MSA-PARITY-1`, `INV-TOPO-NO-NTERM-3D-SHORTCUT-1`,
+//! `INV-W3-CLEAVAGE-CROP-SSOT-6`, `INV-SEAM-4`).
+
+use super::PrecomputedChainSpine;
+use super::spine::{Tm3dChainEvalCache, Tm3dTemplateTrack, TmSpan3dEnvironment};
+use core::num::NonZeroU16;
+use pvault_3d::MembraneSlabClass;
+use pvault_core::biophysics::pvtopo::{
+    CrfState, ModalityRegime, PVTOPO_NUM_CRF_STATES, PvTopo3dInput, PvTopoInput, PvTopoMsaInput,
+    PvTopoPrediction, PvTopoScratch, PvTopoSortingSignal, PvTopoSpan, TopoProteinClass,
+    TopoSortingKind, infer_pvtopo,
+};
+use pvault_core::biophysics::{
+    BayesianDecisionTier, BiophysicsSummaryDto, CHOW_CONFIDENT_NEGATIVE_MAX,
+    CHOW_HIGH_FP_POSITIVE_MIN, EvidenceTrail, MembraneNTermTopology, NTermSpVsTm1Posterior,
+    SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+    best_hessa_window_dg_kcal_overlapping,
+};
+use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqHash64, SeqId, TaxId};
+use pvault_query::reader::search::TransitiveClusterHit;
+use pvault_query::service::colabfold::template_resolver::{
+    P1dFallbackSpec, for_each_p1d_hit_with_seq_hash_siblings, search_p1d_homolog_cids,
+};
+use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_query::service::{
+    MappedPvTopoModel, PvTopoAfdb3dFeatures, extract_pvtopo_afdb_3d_features,
+    extract_pvtopo_afdb_3d_features_from_chain, extract_pvtopo_msa_features,
+    is_pvtopo_eligible_afdb_source, resolve_pvtopo_coarse_taxonomy,
+};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+use pvault_storage::p3d::reader::StructureVaultReader;
+use pvault_storage::reader::VaultReader;
+use pvault_storage::taxonomy::TaxPvtaxView;
+
+/// Minimum chain length (`19 aa`) required to execute `PVTOPO01 v2` safely without short-peptide artifacts.
+pub(crate) const MIN_PVTOPO_SEQ_LEN: usize = 19;
+
+/// Maximum prefix length (`70 aa`) stored for exact CRF per-position Sec/SPI cleavage marginals.
+const MAX_PVTOPO_SP_MARGINAL_PREFIX: usize = 70;
+
+/// Minimum fraction (`70%`) of a `PVTOPO01 v2` TM/OMP span that MUST be modeled in a `Soluble`
+/// `RM-177` 3D template before `RM-177` may refute that span (protecting unmodeled C-terminal TM
+/// anchors on partial ectodomain crystal structures).
+const RM177_SOLUBLE_REFUTATION_MIN_MODELED_PCT: usize = 70;
+
+/// Minimum overlap (`5 aa`) for an `RM-177` `AlphaTm` slab span to govern a `PVTOPO01 v2` span.
+const RM177_SPAN_OVERLAP_MIN_AA: u16 = 5;
+
+/// Lightweight 1D `PVTOPO01 v2` leader summary evaluated on `expressed_chain` whenever
+/// `expressed_chain.residues != eval_chain.residues` (e.g., N-terminal built-in fusions such as
+/// `MBP-TEV-SP-Cargo`, `MalE-MBP-TEV-GPX4`, `IgK-Fc-Cargo`; `INV-SEAM-4`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExpressedLeaderPvTopoSummary {
+    pub(crate) sorting_signal: Option<PvTopoSortingSignal>,
+    pub(crate) cleavage_end0: Option<u16>,
+    pub(crate) p_sec_spi: f32,
+    pub(crate) p_tm1: f32,
+    pub(crate) sec_spi_marginals: Vec<f32>,
+}
+
+impl ExpressedLeaderPvTopoSummary {
+    fn from_prediction(pred: &PvTopoPrediction) -> Self {
+        let sec_spi_cleavage = pred
+            .sorting_signal
+            .filter(|s| s.kind == TopoSortingKind::SecSpi)
+            .map(|s| s.cleavage_end0);
+        let (p_sec_spi, p_tm1, sec_spi_marginals) =
+            extract_nterm_posteriors(&pred.state_posteriors);
+        Self {
+            sorting_signal: pred.sorting_signal,
+            cleavage_end0: sec_spi_cleavage,
+            p_sec_spi,
+            p_tm1,
+            sec_spi_marginals,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn sp_override(&self) -> SignalPeptideOverride {
+        SignalPeptideOverride::NeuralPredicted {
+            cleavage_end: self.cleavage_end0.and_then(NonZeroU16::new),
+        }
+    }
+}
+
+/// Single-pass `eval_chain`-aligned `PVTOPO01 v2` topology & sorting-signal cache stored on
+/// [`PrecomputedChainSpine`] (`INV-TOPO-SINGLE-PASS-SPINE-1`).
+///
+/// Computed at most once per unique full-length chain inside `build_fresh_chain_spine`, rebased
+/// deterministically from `cargo_chain` into `eval_chain` coordinates (`+cargo_offset_in_eval`),
+/// and shared across Stage 1–4 consumers and homomer clones.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PvTopoSpineCache {
+    pub(crate) eval_len: usize,
+    pub(crate) regime: ModalityRegime,
+    pub(crate) primary_class: TopoProteinClass,
+    pub(crate) sorting_signal: Option<PvTopoSortingSignal>,
+    /// `Some(end)` strictly when `sorting_signal.kind == TopoSortingKind::SecSpi`, in `eval_chain` coords.
+    pub(crate) cleavage_end0: Option<u16>,
+    pub(crate) alpha_tm_spans: Vec<ConstructSpan1>,
+    pub(crate) beta_omp_spans: Vec<ConstructSpan1>,
+    pub(crate) state_path: Vec<CrfState>,
+    pub(crate) p_sec_spi: f32,
+    pub(crate) p_tm1: f32,
+    pub(crate) sec_spi_marginals: Vec<f32>,
+    pub(crate) expressed_leader_pred: Option<ExpressedLeaderPvTopoSummary>,
+}
+
+impl PvTopoSpineCache {
+    /// Rebases a raw `cargo_chain` [`PvTopoPrediction`] into `eval_chain` coordinates
+    /// (`0..eval_len`, shifted by `+cargo_offset_in_eval`).
+    #[must_use]
+    pub(crate) fn from_cargo_prediction(
+        pred: &PvTopoPrediction,
+        cargo_offset_in_eval: u16,
+        eval_len: usize,
+        expressed_leader_pred: Option<ExpressedLeaderPvTopoSummary>,
+    ) -> Self {
+        let offset = usize::from(cargo_offset_in_eval);
+        let eval_len_u16 = u16::try_from(eval_len).unwrap_or(u16::MAX);
+
+        let sorting_signal = pred.sorting_signal.and_then(|sig| {
+            let shifted_end = sig
+                .cleavage_end0
+                .saturating_add(cargo_offset_in_eval)
+                .min(eval_len_u16);
+            (shifted_end > cargo_offset_in_eval).then_some(PvTopoSortingSignal {
+                kind: sig.kind,
+                cleavage_end0: shifted_end,
+            })
+        });
+        let cleavage_end0 = sorting_signal
+            .filter(|s| s.kind == TopoSortingKind::SecSpi)
+            .map(|s| s.cleavage_end0);
+
+        let alpha_tm_spans =
+            rebase_pvtopo_spans(&pred.alpha_tm_spans, cargo_offset_in_eval, eval_len_u16);
+        let beta_omp_spans =
+            rebase_pvtopo_spans(&pred.beta_omp_spans, cargo_offset_in_eval, eval_len_u16);
+
+        let prefix_bg = pred
+            .state_path
+            .first()
+            .copied()
+            .map_or(CrfState::Inside, |s| {
+                if matches!(s, CrfState::Outside | CrfState::OmpOutside) {
+                    CrfState::Outside
+                } else {
+                    CrfState::Inside
+                }
+            });
+        let suffix_bg = pred
+            .state_path
+            .last()
+            .copied()
+            .map_or(CrfState::Inside, |s| {
+                if matches!(s, CrfState::Outside | CrfState::OmpOutside) {
+                    CrfState::Outside
+                } else {
+                    CrfState::Inside
+                }
+            });
+        let mut state_path = vec![suffix_bg; eval_len];
+        for slot in state_path.iter_mut().take(offset.min(eval_len)) {
+            *slot = prefix_bg;
+        }
+        let copy_len = pred.state_path.len().min(eval_len.saturating_sub(offset));
+        state_path[offset..offset + copy_len].copy_from_slice(&pred.state_path[..copy_len]);
+
+        let (p_sec_spi, p_tm1, cargo_marginals) = extract_nterm_posteriors(&pred.state_posteriors);
+        let marginal_len = eval_len.min(MAX_PVTOPO_SP_MARGINAL_PREFIX);
+        let mut sec_spi_marginals = vec![0.0f32; marginal_len];
+        if offset < marginal_len {
+            let m_copy = cargo_marginals.len().min(marginal_len - offset);
+            sec_spi_marginals[offset..offset + m_copy].copy_from_slice(&cargo_marginals[..m_copy]);
+            // Preserve cleavage probability across stripped short N-tags preceding a cargo SP.
+            if offset > 0 && m_copy > 0 && cleavage_end0.is_some() {
+                let lead_p = cargo_marginals[0];
+                for slot in &mut sec_spi_marginals[..offset] {
+                    *slot = lead_p;
+                }
+            }
+        }
+
+        Self {
+            eval_len,
+            regime: pred.regime,
+            primary_class: pred.primary_class,
+            sorting_signal,
+            cleavage_end0,
+            alpha_tm_spans,
+            beta_omp_spans,
+            state_path,
+            p_sec_spi,
+            p_tm1,
+            sec_spi_marginals,
+            expressed_leader_pred,
+        }
+    }
+
+    /// Returns the authoritative [`SignalPeptideOverride::NeuralPredicted`] in `eval_chain` coordinates.
+    #[inline]
+    #[must_use]
+    pub(crate) fn sp_override(&self) -> SignalPeptideOverride {
+        SignalPeptideOverride::NeuralPredicted {
+            cleavage_end: self.cleavage_end0.and_then(NonZeroU16::new),
+        }
+    }
+
+    /// Returns the authoritative [`SignalPeptideOverride::NeuralPredicted`] in `expressed_chain` coordinates.
+    #[inline]
+    #[must_use]
+    pub(crate) fn expressed_sp_override(&self) -> SignalPeptideOverride {
+        self.expressed_leader_pred.as_ref().map_or_else(
+            || self.sp_override(),
+            ExpressedLeaderPvTopoSummary::sp_override,
+        )
+    }
+
+    /// Returns `true` iff `PVTOPO01 v2` predicted a `Sec/SPI` signal peptide on `eval_chain`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_sec_spi(&self) -> bool {
+        self.cleavage_end0.is_some()
+    }
+
+    /// Returns `true` iff `PVTOPO01 v2` predicted a prokaryotic `Sec/SPII` lipoprotein leader on
+    /// either `expressed_chain` or `eval_chain`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_sec_spii(&self) -> bool {
+        self.sorting_signal
+            .is_some_and(|s| s.kind == TopoSortingKind::SecSpii)
+            || self.expressed_leader_pred.as_ref().is_some_and(|e| {
+                e.sorting_signal
+                    .is_some_and(|s| s.kind == TopoSortingKind::SecSpii)
+            })
+    }
+
+    /// Returns the 1-based presequence span when `PVTOPO01 v2` predicts an organelle transit peptide
+    /// (`mTP` or `cTP`) on `eval_chain`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn organelle_transit_span(&self) -> Option<ConstructSpan1> {
+        let sig = self.sorting_signal?;
+        if !matches!(sig.kind, TopoSortingKind::Mtp | TopoSortingKind::Ctp) {
+            return None;
+        }
+        ConstructSpan1::from_raw_1based(1, sig.cleavage_end0.max(1))
+    }
+
+    /// Returns `true` iff `PVTOPO01 v2` predicted an outer-membrane β-barrel (`BetaOmp`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_beta_omp(&self) -> bool {
+        self.primary_class == TopoProteinClass::BetaOmp || !self.beta_omp_spans.is_empty()
+    }
+
+    /// Derives [`MembraneNTermTopology`] directly from `PVTOPO01 v2`'s CRF `Inside`/`Outside`
+    /// state path on the N-terminal flanking region preceding the first TM helix (or active Sec/SPI).
+    #[must_use]
+    pub(crate) fn n_term_membrane_topology(
+        &self,
+        tm_spans: &[ConstructSpan1],
+        has_active_sp: bool,
+    ) -> MembraneNTermTopology {
+        if has_active_sp {
+            return MembraneNTermTopology::LumenalOrPeriplasmicOutside;
+        }
+        let Some(first_tm) = tm_spans.first() else {
+            return MembraneNTermTopology::Indeterminate;
+        };
+        let s0 = usize::from(first_tm.start_1based().saturating_sub(1)).min(self.state_path.len());
+        let e0 = usize::from(first_tm.end_1based()).min(self.state_path.len());
+        // First inspect the directed CRF crossing orientation inside TM1 itself.
+        let mut in_to_out = 0usize;
+        let mut out_to_in = 0usize;
+        for &st in &self.state_path[s0..e0] {
+            match st {
+                CrfState::AlphaTmInToOut | CrfState::BetaOmpInToOut => in_to_out += 1,
+                CrfState::AlphaTmOutToIn | CrfState::BetaOmpOutToIn => out_to_in += 1,
+                _ => {}
+            }
+        }
+        if in_to_out > out_to_in {
+            return MembraneNTermTopology::CytosolicInside;
+        }
+        if out_to_in > in_to_out {
+            return MembraneNTermTopology::LumenalOrPeriplasmicOutside;
+        }
+        // Fallback: vote over CRF loop states preceding TM1 (`0..s0`).
+        let mut inside = 0usize;
+        let mut outside = 0usize;
+        for &st in &self.state_path[..s0] {
+            match st {
+                CrfState::Inside | CrfState::OmpPeriplasm => inside += 1,
+                CrfState::Outside | CrfState::OmpOutside | CrfState::SecSpi => outside += 1,
+                _ => {}
+            }
+        }
+        match inside.cmp(&outside) {
+            std::cmp::Ordering::Greater => MembraneNTermTopology::CytosolicInside,
+            std::cmp::Ordering::Less => MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            std::cmp::Ordering::Equal => MembraneNTermTopology::Indeterminate,
+        }
+    }
+
+    /// Converts temperature-calibrated `PVTOPO01 v2` CRF marginals into an [`NTermSpVsTm1Posterior`]
+    /// for Stage-4 Bayesian evidence reporting (`INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+    #[must_use]
+    pub(crate) fn sp_vs_tm1_posterior(&self, use_expressed: bool) -> NTermSpVsTm1Posterior {
+        let (p_sp_raw, p_tm1_raw, map_pos) =
+            if use_expressed && let Some(ref exp) = self.expressed_leader_pred {
+                (exp.p_sec_spi, exp.p_tm1, exp.cleavage_end0)
+            } else {
+                (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
+            };
+        let p_sp = p_sp_raw.clamp(0.0, 1.0);
+        let p_tm1 = p_tm1_raw.clamp(0.0, (1.0 - p_sp).max(0.0));
+        let p_cyto = (1.0 - p_sp - p_tm1).clamp(1e-6, 1.0);
+        let sp_bg_log_odds = ((p_sp.max(1e-6)) / p_cyto).ln();
+        let tm1_bg_log_odds = ((p_tm1.max(1e-6)) / p_cyto).ln();
+        let tier_for = |p: f32| {
+            if !p.is_finite() {
+                BayesianDecisionTier::AmbiguousAbstain
+            } else if p >= CHOW_HIGH_FP_POSITIVE_MIN {
+                BayesianDecisionTier::ConfidentPositive
+            } else if p <= CHOW_CONFIDENT_NEGATIVE_MAX {
+                BayesianDecisionTier::ConfidentNegative
+            } else {
+                BayesianDecisionTier::AmbiguousAbstain
+            }
+        };
+        NTermSpVsTm1Posterior {
+            p_sp,
+            p_tm1_anchor: p_tm1,
+            p_cytosolic: (1.0 - p_sp - p_tm1).clamp(0.0, 1.0),
+            sp_bg_log_odds,
+            tm1_bg_log_odds,
+            sp_tier: tier_for(p_sp),
+            tm1_tier: tier_for(p_tm1),
+            map_cleavage_pos: map_pos,
+            sp_evidence_terms: EvidenceTrail::new(),
+            tm1_evidence_terms: EvidenceTrail::new(),
+        }
+    }
+
+    /// Exact calibrated CRF posterior probability $P(C \ge \text{pos}_1 \mid X)$ that 1-based
+    /// residue `pos1` lies inside a cleaved `Sec/SPI` signal peptide (`marginal[pos1-1][SecSpi]`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn p_cleaved_before(&self, pos1: u16, use_expressed: bool) -> f32 {
+        let idx = usize::from(pos1.saturating_sub(1));
+        let marginals = if use_expressed && let Some(ref exp) = self.expressed_leader_pred {
+            exp.sec_spi_marginals.as_slice()
+        } else {
+            self.sec_spi_marginals.as_slice()
+        };
+        marginals
+            .get(idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+    }
+}
+
+fn rebase_pvtopo_spans(
+    spans: &[PvTopoSpan],
+    cargo_offset_in_eval: u16,
+    eval_len_u16: u16,
+) -> Vec<ConstructSpan1> {
+    let mut out = Vec::with_capacity(spans.len());
+    for sp in spans {
+        let s1 = sp.start_1based.saturating_add(cargo_offset_in_eval);
+        let e1 = sp
+            .end_1based
+            .saturating_add(cargo_offset_in_eval)
+            .min(eval_len_u16);
+        if s1 <= e1
+            && let Some(cspan) = ConstructSpan1::from_raw_1based(s1, e1)
+        {
+            out.push(cspan);
+        }
+    }
+    out.sort_by_key(|s| (s.start_1based(), s.end_1based()));
+    out
+}
+
+/// Extracts `(p_sec_spi, p_tm1_nterm, per_pos_sec_spi_marginals[..min(L, 70)])` from CRF
+/// forward-backward `state_posteriors`.
+fn extract_nterm_posteriors(
+    state_posteriors: &[[f32; PVTOPO_NUM_CRF_STATES]],
+) -> (f32, f32, Vec<f32>) {
+    if state_posteriors.is_empty() {
+        return (0.0, 0.0, Vec::new());
+    }
+    let prefix_len = state_posteriors.len().min(MAX_PVTOPO_SP_MARGINAL_PREFIX);
+    let sp_idx = CrfState::SecSpi.index();
+    let tm_in_idx = CrfState::AlphaTmInToOut.index();
+    let tm_out_idx = CrfState::AlphaTmOutToIn.index();
+
+    let p_sec_spi = state_posteriors[0][sp_idx].clamp(0.0, 1.0);
+    let mut p_tm1 = 0.0f32;
+    let mut marginals = Vec::with_capacity(prefix_len);
+    for row in &state_posteriors[..prefix_len] {
+        marginals.push(row[sp_idx].clamp(0.0, 1.0));
+        let p_tm_pos = (row[tm_in_idx] + row[tm_out_idx]).clamp(0.0, 1.0);
+        p_tm1 = p_tm1.max(p_tm_pos);
+    }
+    (p_sec_spi, p_tm1, marginals)
+}
+
+#[inline]
+fn has_any_canonical_aa(residues: &[Residue]) -> bool {
+    residues.iter().any(|r| r.as_usize() < 20)
+}
+
+/// Cohesive inputs for running `PVTOPO01 v2` once per unique chain inside `build_fresh_chain_spine`.
+pub(crate) struct SpinePvTopoBuildSpec<'a, S: VaultStorage> {
+    pub(crate) topo_model: &'a MappedPvTopoModel,
+    pub(crate) reader: &'a VaultReader<S>,
+    pub(crate) structure_vault: Option<&'a StructureVaultReader<LocalP3dMmapStorage>>,
+    pub(crate) tax_view: Option<&'a TaxPvtaxView>,
+    pub(crate) expressed_residues: &'a [Residue],
+    pub(crate) eval_residues: &'a [Residue],
+    pub(crate) cargo_residues: &'a [Residue],
+    pub(crate) cargo_offset_in_eval: u16,
+    pub(crate) primary_cluster_id: Option<ClusterId>,
+    pub(crate) exact_seq_id: Option<SeqId>,
+    pub(crate) precomputed_hits: Option<&'a [TransitiveClusterHit]>,
+    pub(crate) primary_3d: Option<&'a PrecomputedCluster3d>,
+    pub(crate) afdb_disorder_3d: Option<&'a PrecomputedCluster3d>,
+}
+
+/// Runs `PVTOPO01 v2` **once** on `cargo_residues` (feeding 22-ch Ekeberg MSA + strict full-length
+/// AFDB 6-ch 3D + coarse taxonomy when available) plus an optional 1D pass on `expressed_residues`
+/// whenever `expressed_residues != eval_residues` (`INV-TOPO-SINGLE-PASS-SPINE-1`, `INV-SEAM-4`).
+#[must_use]
+pub(crate) fn build_spine_pvtopo_cache<S: VaultStorage>(
+    spec: &SpinePvTopoBuildSpec<'_, S>,
+) -> Option<PvTopoSpineCache> {
+    let cargo = spec.cargo_residues;
+    if cargo.len() < MIN_PVTOPO_SEQ_LEN
+        || cargo.len() > usize::from(u16::MAX)
+        || !has_any_canonical_aa(cargo)
+    {
+        return None;
+    }
+    let view = spec.topo_model.view().ok()?;
+
+    // 1. Coarse superkingdom taxonomy from exact match or primary cluster centroid.
+    let tax_id = resolve_chain_tax_id(spec.reader, spec.primary_cluster_id, spec.exact_seq_id);
+    let coarse_tax = resolve_pvtopo_coarse_taxonomy(spec.tax_view, tax_id);
+
+    // 2. 22-channel Ekeberg MSA profile (reusing Stage-0 primary hits — zero duplicate search).
+    let msa_feats = extract_pvtopo_msa_features(
+        spec.reader,
+        cargo,
+        spec.primary_cluster_id,
+        spec.exact_seq_id,
+        spec.precomputed_hits,
+    );
+    let use_msa = msa_feats.has_any_msa_col();
+
+    // 3. Strictly full-length commercial AFDB 6-ch 3D features (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
+    let afdb_feats = resolve_spine_afdb_3d_features(
+        spec.structure_vault,
+        spec.primary_3d,
+        spec.afdb_disorder_3d,
+        spec.reader,
+        spec.primary_cluster_id,
+        spec.exact_seq_id,
+        cargo,
+    );
+
+    let mut inp = PvTopoInput::from_residues(cargo).with_coarse_tax(coarse_tax);
+    if use_msa {
+        inp = inp.with_msa(PvTopoMsaInput {
+            profile_f32: &msa_feats.profile_f32,
+            has_msa_col: &msa_feats.has_msa_col,
+        });
+    }
+    if let Some(ref s3d) = afdb_feats {
+        inp = inp.with_struct_3d(PvTopo3dInput {
+            features_f32: &s3d.features_f32,
+            has_3d_col: &s3d.has_3d_col,
+        });
+    }
+
+    let mut scratch = PvTopoScratch::new();
+    let cargo_pred = infer_pvtopo(&view, &inp, &mut scratch).ok()?;
+
+    let expressed_leader_pred = if spec.expressed_residues != spec.eval_residues
+        && spec.expressed_residues.len() >= MIN_PVTOPO_SEQ_LEN
+        && u16::try_from(spec.expressed_residues.len()).is_ok()
+        && has_any_canonical_aa(spec.expressed_residues)
+    {
+        let exp_inp =
+            PvTopoInput::from_residues(spec.expressed_residues).with_coarse_tax(coarse_tax);
+        infer_pvtopo(&view, &exp_inp, &mut scratch)
+            .ok()
+            .map(|p| ExpressedLeaderPvTopoSummary::from_prediction(&p))
+    } else {
+        None
+    };
+
+    Some(PvTopoSpineCache::from_cargo_prediction(
+        &cargo_pred,
+        spec.cargo_offset_in_eval,
+        spec.eval_residues.len(),
+        expressed_leader_pred,
+    ))
+}
+
+fn resolve_chain_tax_id<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    primary_cluster_id: Option<ClusterId>,
+    exact_seq_id: Option<SeqId>,
+) -> Option<TaxId> {
+    let meta = reader.metadata();
+    if let Some(sid) = exact_seq_id
+        && let Some(tid) = meta
+            .species_tax_id_for_seq(sid)
+            .or_else(|| meta.seq_tax_id(sid))
+    {
+        return Some(tid);
+    }
+    let cid = primary_cluster_id?;
+    let cmeta = reader.cluster_meta(cid)?;
+    let centroid_sid = SeqId::new(cmeta.first_seq_id)?;
+    meta.species_tax_id_for_seq(centroid_sid)
+        .or_else(|| meta.seq_tax_id(centroid_sid))
+}
+
+fn resolve_spine_afdb_3d_features<S: VaultStorage>(
+    p3d_reader: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    primary_3d: Option<&PrecomputedCluster3d>,
+    afdb_disorder_3d: Option<&PrecomputedCluster3d>,
+    reader: &VaultReader<S>,
+    primary_cluster_id: Option<ClusterId>,
+    exact_seq_id: Option<SeqId>,
+    cargo: &[Residue],
+) -> Option<PvTopoAfdb3dFeatures> {
+    let p3d = p3d_reader?;
+    // Prefer already-resolved AFDB chain handles (`afdb_disorder_3d` or `primary_3d`) before querying `.p3d`.
+    for candidate in [afdb_disorder_3d, primary_3d].into_iter().flatten() {
+        let is_afdb = candidate
+            .resolved_3d
+            .structure_source
+            .is_some_and(is_pvtopo_eligible_afdb_source);
+        if is_afdb
+            && candidate.atoms0.len() == cargo.len()
+            && let Ok(chain) = p3d.load_chain(candidate.chain_id())
+            && let Some(feats) =
+                extract_pvtopo_afdb_3d_features_from_chain(&chain, &candidate.atoms0, cargo)
+        {
+            return Some(feats);
+        }
+    }
+    let seq_hash = SeqHash64::compute(cargo);
+    let mut candidate_accs: Vec<String> = Vec::new();
+    let mut push_acc = |acc: &str| {
+        let trimmed = acc.trim();
+        if !trimmed.is_empty() && !candidate_accs.iter().any(|a| a == trimmed) {
+            candidate_accs.push(trimmed.to_owned());
+        }
+    };
+    let meta = reader.metadata();
+    if let Some(sid) = exact_seq_id
+        && let Ok(acc) = meta.get_accession(sid)
+    {
+        push_acc(&acc);
+    }
+    // Bridge experimental PDB templates (`WwPdb`) to their full-length `AFDB` precursor via
+    // `PV3DREF1` `chain_ref_segments` (`O(1)` slice lookup) so exact WT and 1-point mutants
+    // resolve identical `>= 99%`-ID AFDB 3D features even when `exact_seq_id` is absent or
+    // non-centroid in a 50%-ID cluster (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
+    if let Some(p3d_hit) = primary_3d {
+        let view = p3d.index_view();
+        if view.has_ref_seq_sub_arena() {
+            for seg in view.chain_ref_segments(p3d_hit.chain_id()) {
+                push_acc(seg.ref_accession_str());
+            }
+        }
+    }
+    if let Some(cid) = primary_cluster_id
+        && let Some(cmeta) = reader.cluster_meta(cid)
+        && let Some(centroid_sid) = SeqId::new(cmeta.first_seq_id)
+        && let Ok(acc) = meta.get_accession(centroid_sid)
+    {
+        push_acc(&acc);
+    }
+    if candidate_accs.is_empty() {
+        return extract_pvtopo_afdb_3d_features(p3d, None, cargo, seq_hash);
+    }
+    for acc in &candidate_accs {
+        if let Some(feats) = extract_pvtopo_afdb_3d_features(p3d, Some(acc), cargo, seq_hash) {
+            return Some(feats);
+        }
+    }
+    // High-identity (`>= 98%` ID, `>= 99%` cov) `.p3d.p1d` fallback for 1-point mutants whose
+    // `SeqHash64` missed exact AFDB join and whose cluster centroid is a non-human ortholog
+    // (or whose primary 3D template is an experimental PDB chain). Strict `>= 99%` full-length
+    // AFDB validation still runs inside `extract_pvtopo_afdb_3d_features_from_chain`
+    // (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
+    let cargo_len_u16 = u16::try_from(cargo.len()).ok()?;
+    let view = p3d.index_view();
+    let soa = view.soa_3d();
+    let p1d_hits = search_p1d_homolog_cids(
+        p3d,
+        cargo,
+        P1dFallbackSpec {
+            min_pct_id: 98,
+            min_cov_query: 99,
+        },
+    );
+    let mut probed = 0usize;
+    for hit_cid in p1d_hits.into_iter().take(8) {
+        let mut found: Option<PvTopoAfdb3dFeatures> = None;
+        for_each_p1d_hit_with_seq_hash_siblings(p3d, hit_cid, |cid| {
+            if found.is_some() || probed >= 4 {
+                return;
+            }
+            let c_idx = cid.get() as usize;
+            let Some(entry) = view.chain_entry(cid) else {
+                return;
+            };
+            let src = soa
+                .source(c_idx)
+                .unwrap_or(pvault_core::types::StructureSource::AfdbSwissProt);
+            if !is_pvtopo_eligible_afdb_source(src) || entry.span_len != cargo_len_u16 {
+                return;
+            }
+            probed += 1;
+            if let Ok(chain) = p3d.load_chain(cid)
+                && chain.span.start().as_usize() == 0
+                && let Ok(atoms) = chain.ensemble.state0.reconstruct_full(&chain.residues)
+                && let Some(feats) =
+                    extract_pvtopo_afdb_3d_features_from_chain(&chain, &atoms, cargo)
+            {
+                found = Some(feats);
+            }
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Queries `PVTOPO01 v2` (1D) on `wt_residues` for `try_detect_wt_spase_i_block_on_ref` (`INV-W7-8`),
+/// falling back to `None` if `wt_residues` is outside `[19..=u16::MAX]` or no `Sec/SPI` is predicted.
+#[must_use]
+pub(crate) fn detect_wt_sp_end_with_pvtopo(
+    topo_model: &MappedPvTopoModel,
+    wt_residues: &[Residue],
+) -> Option<u16> {
+    if wt_residues.len() < MIN_PVTOPO_SEQ_LEN
+        || wt_residues.len() > usize::from(u16::MAX)
+        || !has_any_canonical_aa(wt_residues)
+    {
+        return None;
+    }
+    let view = topo_model.view().ok()?;
+    let inp = PvTopoInput::from_residues(wt_residues);
+    let mut scratch = PvTopoScratch::new();
+    let pred = infer_pvtopo(&view, &inp, &mut scratch).ok()?;
+    pred.sorting_signal
+        .filter(|s| s.kind == TopoSortingKind::SecSpi)
+        .map(|s| s.cleavage_end0)
+}
+
+/// Output of the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid.
+#[derive(Clone, Debug)]
+pub(crate) struct PvTopoHybridOutcome {
+    pub(crate) alpha_tm_spans: Vec<TopologySpanDto>,
+    pub(crate) rescued_3d_tm_spans: Vec<ConstructSpan1>,
+    pub(crate) has_omp_beta_barrel: bool,
+}
+
+#[inline]
+fn spans_overlap_min(a: ConstructSpan1, b: ConstructSpan1, min_aa: u16) -> bool {
+    let ov_s = a.start_1based().max(b.start_1based());
+    let ov_e = a.end_1based().min(b.end_1based());
+    ov_e >= ov_s && (ov_e - ov_s + 1) >= min_aa
+}
+
+#[inline]
+fn span_modeled_fraction_pct(span: ConstructSpan1, modeled_mask: &[bool]) -> usize {
+    let s0 = usize::from(span.start_1based().saturating_sub(1)).min(modeled_mask.len());
+    let e0 = usize::from(span.end_1based()).min(modeled_mask.len());
+    let len = e0.saturating_sub(s0);
+    if len == 0 {
+        return 0;
+    }
+    let modeled = modeled_mask[s0..e0].iter().filter(|&&m| m).count();
+    modeled.saturating_mul(100) / len
+}
+
+fn build_track_modeled_3d_mask(track: Option<Tm3dTemplateTrack<'_>>, seq_len: usize) -> Vec<bool> {
+    let mut mask = vec![false; seq_len];
+    let Some(t) = track else {
+        return mask;
+    };
+    for (q0, slot) in mask.iter_mut().enumerate() {
+        if let Some(a_idx) = t.proj.construct_to_atom_usize(q0)
+            && let Some(atom) = t.p3d_ctx.atoms0.get(a_idx)
+            && pvault_3d::math::is_finite_xyz(atom.ca)
+        {
+            *slot = true;
+        }
+    }
+    mask
+}
+
+/// Returns `true` iff per-span 3D physical geometry (`NonSpanningLoop` hairpin `< 16 Å` or
+/// `BuriedInHydrophilicGlobularShell` inside a soluble globular/solenoid fold) or an `RM-177`
+/// β-barrel slab contradicts a neural `PVTOPO01 v2` α-TM span prediction.
+///
+/// Crucially, global `MembraneSlabClass::Soluble` on a large receptor with small TM fraction
+/// (e.g. full-length 1-TM `EGFR` `P00533`, 1210 aa) does NOT veto an exposed 1-TM helix whose
+/// per-span 3D environment is `ExposedLipidBeltOrTmBundle` or `Unmodeled`.
+#[inline]
+pub(crate) const fn is_pvtopo_alpha_span_refuted_by_3d_env(
+    env: TmSpan3dEnvironment,
+    contradicted_by_beta_barrel: bool,
+) -> bool {
+    contradicted_by_beta_barrel
+        || matches!(
+            env,
+            TmSpan3dEnvironment::NonSpanningLoop
+                | TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell
+        )
+}
+
+/// Evaluates the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid (`INV-TOPO-SINGLE-PASS-SPINE-1`):
+/// - Inside modeled 3D regions, `RM-177` `AlphaTm` spans govern and replace overlapping `PVTOPO01 v2` spans.
+/// - Non-overlapping `PVTOPO01 v2` α-TM spans (including exposed 1-TM receptors such as `EGFR` and
+///   unmodeled C-terminal TM anchors on partial crystals) are retained unless physically refuted
+///   per-span by `TmSpan3dEnvironment::{NonSpanningLoop, BuriedInHydrophilicGlobularShell}` or an
+///   overlapping `RM-177` β-barrel slab.
+/// - β-barrel OMP detection takes the high-specificity union of `RM-177` `BetaOmp` and `PVTOPO01 v2`
+///   `BetaOmp` (absent `RM-177` `AlphaTm` evidence), rescuing OMPs missed by global 3D slab detection.
+#[must_use]
+pub(crate) fn evaluate_pvtopo_rm177_hybrid(
+    residues: &[Residue],
+    pvtopo: &PvTopoSpineCache,
+    spine: &PrecomputedChainSpine,
+) -> PvTopoHybridOutcome {
+    let seq_len = residues.len();
+    let slabs = &spine.core.membrane_slabs_3d;
+    let (primary_track, _afdb_track) = spine.tm_3d_tracks();
+    let primary_modeled = build_track_modeled_3d_mask(primary_track, seq_len);
+
+    // 1. Collect active RM-177 AlphaTm slab spans (prefer primary, add non-overlapping AFDB spans
+    //    outside primary's modeled 3D region).
+    let mut rm177_alpha_spans: Vec<ConstructSpan1> = Vec::new();
+    if let Some(ref p) = slabs.primary
+        && p.class == MembraneSlabClass::AlphaTm
+    {
+        for sp in &p.spans {
+            rm177_alpha_spans.push(sp.span);
+        }
+    }
+    if let Some(ref a) = slabs.afdb
+        && a.class == MembraneSlabClass::AlphaTm
+    {
+        for sp in &a.spans {
+            let covered_by_primary = rm177_alpha_spans
+                .iter()
+                .any(|&ps| spans_overlap_min(ps, sp.span, RM177_SPAN_OVERLAP_MIN_AA))
+                || (slabs
+                    .primary
+                    .as_ref()
+                    .is_some_and(|p| p.class == MembraneSlabClass::Soluble)
+                    && span_modeled_fraction_pct(sp.span, &primary_modeled)
+                        >= RM177_SOLUBLE_REFUTATION_MIN_MODELED_PCT);
+            if !covered_by_primary {
+                rm177_alpha_spans.push(sp.span);
+            }
+        }
+    }
+
+    // 2. Retain PVTOPO01 v2 AlphaTm spans that are neither superseded by RM-177 AlphaTm nor
+    //    physically refuted per-span by 3D lipid-belt burial / non-spanning hairpin geometry /
+    //    β-barrel contradiction.
+    let mut candidate_spans: Vec<ConstructSpan1> = rm177_alpha_spans.clone();
+    let mut pvtopo_extra_indices: Vec<usize> = Vec::new();
+    for &p_span in &pvtopo.alpha_tm_spans {
+        if rm177_alpha_spans
+            .iter()
+            .any(|&rs| spans_overlap_min(rs, p_span, RM177_SPAN_OVERLAP_MIN_AA))
+        {
+            continue;
+        }
+        if slabs.span_contradicted_by_beta_barrel(p_span) {
+            continue;
+        }
+        pvtopo_extra_indices.push(candidate_spans.len());
+        candidate_spans.push(p_span);
+    }
+
+    let mut merged_spans: Vec<ConstructSpan1> = if pvtopo_extra_indices.is_empty() {
+        candidate_spans
+    } else {
+        let candidate_dtos: Vec<TopologySpanDto> = candidate_spans
+            .iter()
+            .map(|&span| TopologySpanDto {
+                kind: TopologySpanKind::TransmembraneHelix,
+                span,
+                peak_score: 0.0,
+                provenance: None,
+                oligomer_state: None,
+                heptad_stutters: None,
+            })
+            .collect();
+        let tm_cache = Tm3dChainEvalCache::build_owned(residues, candidate_dtos, spine);
+        let mut kept = rm177_alpha_spans.clone();
+        for idx in pvtopo_extra_indices {
+            let p_span = candidate_spans[idx];
+            let env = tm_cache.resolved_env(idx);
+            if !is_pvtopo_alpha_span_refuted_by_3d_env(env, false) {
+                kept.push(p_span);
+            }
+        }
+        kept
+    };
+    merged_spans.sort_by_key(|s| (s.start_1based(), s.end_1based()));
+
+    let chain_bounds =
+        ConstructSpan1::from_raw_1based(1, u16::try_from(seq_len).unwrap_or(u16::MAX));
+    let alpha_tm_spans: Vec<TopologySpanDto> = merged_spans
+        .iter()
+        .map(|&span| {
+            let best_dg = chain_bounds
+                .and_then(|bounds| best_hessa_window_dg_kcal_overlapping(residues, span, bounds, 1))
+                .map_or(0.0, |(_, dg)| dg);
+            TopologySpanDto {
+                kind: TopologySpanKind::TransmembraneHelix,
+                span,
+                peak_score: ((-best_dg) * 100.0).round() / 100.0,
+                provenance: None,
+                oligomer_state: None,
+                heptad_stutters: None,
+            }
+        })
+        .collect();
+
+    // 3. High-specificity hybrid β-barrel OMP authority (`PVTOPO01 v2` β-OMP FPR = 0.01% across
+    //    15,926 non-OMP proteins): true if RM-177 3D detected BetaOmp OR PVTOPO01 v2 detected
+    //    BetaOmp without contradictory RM-177 AlphaTm helices.
+    let has_omp_beta_barrel =
+        slabs.has_omp_beta_barrel_3d || (pvtopo.has_beta_omp() && rm177_alpha_spans.is_empty());
+
+    PvTopoHybridOutcome {
+        alpha_tm_spans,
+        rescued_3d_tm_spans: rm177_alpha_spans,
+        has_omp_beta_barrel,
+    }
+}
+
+/// Applies [`PvTopoHybridOutcome`] onto Stage-1 `topology` and `bio.tm_helices`, replacing 1D
+/// Hessa `TransmembraneHelix` spans while preserving `SignalPeptide` and `CoiledCoil` spans.
+pub(crate) fn apply_pvtopo_hybrid_to_topology(
+    hybrid: &PvTopoHybridOutcome,
+    topology: &mut SolubleCoreCropDto,
+    bio: &mut BiophysicsSummaryDto,
+) {
+    topology
+        .topology_spans
+        .retain(|ts| ts.kind != TopologySpanKind::TransmembraneHelix);
+    topology
+        .topology_spans
+        .extend(hybrid.alpha_tm_spans.iter().copied());
+    topology
+        .topology_spans
+        .sort_by_key(|ts| (ts.span.start_1based(), ts.span.end_1based(), ts.kind as u8));
+    bio.tm_helices = u8::try_from(hybrid.alpha_tm_spans.len()).unwrap_or(u8::MAX);
+}
+
+#[cfg(test)]
+#[path = "pvtopo_tests.rs"]
+mod tests;

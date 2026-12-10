@@ -1,8 +1,7 @@
-//! Construct-frame parent-anchored variant diffing, 3D-only overhang calibration, and bounded
-//! `RM-171` `site` / `primary_edit` synthesis (`INV-AUDIT-STAGE-SSOT-3`, `INV-BATCH-3AXIS-SITE-CTX-1`).
+//! Construct-frame parent-anchored variant diffing and bounded `RM-171` `site` / `primary_edit`
+//! synthesis (`INV-AUDIT-STAGE-SSOT-3`, `INV-BATCH-3AXIS-SITE-CTX-1`).
 
 use super::evaluator::HoistedClusterEpistasisTable;
-use super::mpnn_ensemble::{BatchMpnnContext, MpnnRelativeDdg, mpnn_relative_ddg};
 use super::mutation_spec::ExplicitParentEditAlignment;
 use super::parsers::{
     DisulfideBreakSite, PrimaryEditCandidate, PrimaryEditIndelKind, PrimaryEditSubStyle,
@@ -15,15 +14,15 @@ use super::site_context::{
 use super::types::{TerminalCassetteStripResult, span0_from_inclusive};
 use crate::types::{Construct, ConstructPos1, ConstructSpan1, FrameProjection, Residue, Span0};
 
-/// Parent construct reference frame used for `ParentAnchored` batch diffing and 3D-only overhang
-/// scoring (`INV-AUDIT-STAGE-SSOT-3`).
+/// Parent construct reference frame used for `ParentAnchored` batch diffing
+/// (`INV-AUDIT-STAGE-SSOT-3`).
 pub(super) struct ParentConstructFrame<'a> {
     pub(super) raw: &'a [Residue],
     pub(super) stripped: &'a [Residue],
     pub(super) strip_offset0: usize,
     /// Offset of `parent_raw_residues` inside `raw` when `raw` was promoted to
-    /// `expressed_parent_residues` (`0` otherwise). Guards `ref_to_mpnn_atom` & `site_track`
-    /// lookups against cross-frame shifts (`INV-AUDIT-ADT-TRUST-5`).
+    /// `expressed_parent_residues` (`0` otherwise). Guards `site_track` lookups against
+    /// cross-frame shifts (`INV-AUDIT-ADT-TRUST-5`).
     pub(super) parent_raw_offset0: usize,
     pub(super) stripped_n: bool,
     pub(super) stripped_c: bool,
@@ -77,21 +76,6 @@ impl<'a> ParentConstructFrame<'a> {
         self.parent_raw_offset0 = offset0;
         self
     }
-
-    /// Maps a 0-based `raw` position to its MPNN 3D atom index, accounting for `parent_raw_offset0`
-    /// when `ref_to_mpnn_atom` was built in the cargo frame rather than the expressed frame.
-    #[inline]
-    #[must_use]
-    fn mpnn_atom_for_raw_pos(&self, map: &[Option<usize>], r_idx: usize) -> Option<usize> {
-        if map.len() == self.raw.len() {
-            map.get(r_idx).copied().flatten()
-        } else if self.parent_raw_offset0 > 0 {
-            let cargo_idx = r_idx.checked_sub(self.parent_raw_offset0)?;
-            map.get(cargo_idx).copied().flatten()
-        } else {
-            map.get(r_idx).copied().flatten()
-        }
-    }
 }
 
 /// Candidate slices preserved for `ParentAnchored` construct-frame diffing.
@@ -113,13 +97,7 @@ pub(super) struct ConstructDiffOutcome {
     pub(super) mutated_sites: u16,
     pub(super) scored_edit_count: u16,
     pub(super) s_msa_count: u16,
-    pub(super) s_3d_count: u16,
-    pub(super) overhang_composite_bits: f32,
-    pub(super) overhang_mpnn_nats: f32,
-    pub(super) mpnn_overhang_poisoned: bool,
     pub(super) unscored_positions: Vec<ConstructPos1>,
-    pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
-    pub(super) has_template_mismatch_abstained: bool,
     pub(super) events: Vec<ConstructMutationEvent>,
     pub(super) primary_edit: Option<PrimaryEditCandidate>,
     pub(super) disulfide_break_site: Option<DisulfideBreakSite>,
@@ -161,13 +139,7 @@ struct DiffAccumulator<'a> {
     mutated_sites: u16,
     scored_edit_count: u16,
     s_msa_count: u16,
-    s_3d_count: u16,
-    overhang_composite_bits: f32,
-    overhang_mpnn_nats: f32,
-    mpnn_overhang_poisoned: bool,
     unscored_positions: Vec<ConstructPos1>,
-    unmodeled_3d_sites: Vec<ConstructPos1>,
-    has_template_mismatch_abstained: bool,
     events: Vec<ConstructMutationEvent>,
     primary_edit_tracker: PrimaryEditTracker,
     disulfide_ctx: DisulfideTrackCtx<'a>,
@@ -200,7 +172,6 @@ impl DiffAccumulator<'_> {
         table: &HoistedClusterEpistasisTable,
         frame: &ParentConstructFrame<'_>,
         site: SubDiffSite,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
     ) {
         let SubDiffSite {
             r_idx,
@@ -236,112 +207,21 @@ impl DiffAccumulator<'_> {
         if let Some(col_idx) = col_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(1);
             self.scored_edit_count = self.scored_edit_count.saturating_add(1);
-            if let Some(mpnn) = mpnn_context {
-                match mpnn
-                    .col_to_mpnn_atom
-                    .get(col_idx)
-                    .copied()
-                    .flatten()
-                    .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len())
-                {
-                    None => {
-                        if let Some(pos1) = pos1_opt {
-                            self.unmodeled_3d_sites.push(pos1);
-                        }
-                    }
-                    Some(atom_idx) if mpnn.is_template_mismatched_atom(atom_idx) => {
-                        self.has_template_mismatch_abstained = true;
-                    }
-                    Some(_) => {}
-                }
-            }
-            let fused =
-                table.fused_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa, mpnn_context);
+            let delta_bits = table.msa_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa);
             if let Some(pos) = disp_pos {
                 self.observe_edit(PrimaryEditCandidate::Substitution {
                     ref_aa,
                     pos,
                     cand_aa,
-                    score_bits: fused.delta_bits,
-                    display_score: fused.delta_bits,
+                    score_bits: delta_bits,
+                    display_score: delta_bits,
                     style: PrimaryEditSubStyle::Bits,
                 });
-            }
-            if fused.has_3d_site {
-                self.s_3d_count = self.s_3d_count.saturating_add(1);
             }
             return;
         }
 
-        // Outside MSA envelope: attempt single-SSOT 3D-only overhang calibration.
-        self.record_overhang_substitution(frame, site, disp_pos, pos1_opt, mpnn_context);
-    }
-
-    fn record_overhang_substitution(
-        &mut self,
-        frame: &ParentConstructFrame<'_>,
-        site: SubDiffSite,
-        disp_pos: Option<ConstructPos1>,
-        pos1_opt: Option<ConstructPos1>,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
-    ) {
-        let mut scored_3d = false;
-        if let Some(mpnn) = mpnn_context {
-            let overhang_atom = mpnn
-                .ref_to_mpnn_atom
-                .and_then(|map| frame.mpnn_atom_for_raw_pos(map, site.r_idx))
-                .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len());
-            if overhang_atom.is_none()
-                && mpnn.ref_to_mpnn_atom.is_some()
-                && let Some(pos1) = pos1_opt
-            {
-                self.unmodeled_3d_sites.push(pos1);
-            }
-            if let Some(atom_idx) = overhang_atom
-                && mpnn.is_template_mismatched_atom(atom_idx)
-            {
-                self.has_template_mismatch_abstained = true;
-            } else if let Some(atom_idx) = overhang_atom
-                && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
-            {
-                match mpnn_relative_ddg(row, site.ref_aa, site.cand_aa) {
-                    MpnnRelativeDdg::NonCanonicalResidue => {}
-                    MpnnRelativeDdg::NonFiniteTensor => {
-                        self.mpnn_overhang_poisoned = true;
-                    }
-                    MpnnRelativeDdg::Finite(ddg) => {
-                        let site_rel = mpnn
-                            .atom_reliability
-                            .and_then(|rel| rel.get(atom_idx).copied());
-                        let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
-                        if let Some(overhang_bits) =
-                            mpnn.scale.combine_3d_only_overhang_site_with_safety(
-                                ddg,
-                                site_rel,
-                                cofactor_blind,
-                            )
-                        {
-                            scored_3d = true;
-                            self.s_3d_count = self.s_3d_count.saturating_add(1);
-                            self.scored_edit_count = self.scored_edit_count.saturating_add(1);
-                            self.overhang_composite_bits += overhang_bits;
-                            self.overhang_mpnn_nats += ddg;
-                            if let Some(pos) = disp_pos {
-                                self.observe_edit(PrimaryEditCandidate::Substitution {
-                                    ref_aa: site.ref_aa,
-                                    pos,
-                                    cand_aa: site.cand_aa,
-                                    score_bits: overhang_bits,
-                                    display_score: ddg,
-                                    style: PrimaryEditSubStyle::Overhang3dNats,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !scored_3d && let Some(pos1) = pos1_opt {
+        if let Some(pos1) = pos1_opt {
             self.unscored_positions.push(pos1);
         }
     }
@@ -351,7 +231,6 @@ impl DiffAccumulator<'_> {
         frame: &ParentConstructFrame<'_>,
         r_span: core::ops::Range<usize>,
         penalty_hint: Option<f32>,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
     ) {
         let (start_r, end_r_exclusive) = (r_span.start, r_span.end);
         if end_r_exclusive <= start_r {
@@ -369,30 +248,6 @@ impl DiffAccumulator<'_> {
             && let Some(span) = del_span_opt
         {
             self.disulfide_break_site = Some(DisulfideBreakSite::DelSpan { span });
-        }
-
-        if let Some(mpnn) = mpnn_context {
-            for r in start_r..end_r_exclusive {
-                let is_unmodeled = if let Some(col_idx) = frame.pos_to_col.get(r).copied().flatten()
-                {
-                    mpnn.col_to_mpnn_atom
-                        .get(col_idx)
-                        .copied()
-                        .flatten()
-                        .is_none_or(|atom_idx| atom_idx >= mpnn.ddg_log_odds.len())
-                } else if let Some(map) = mpnn.ref_to_mpnn_atom {
-                    frame
-                        .mpnn_atom_for_raw_pos(map, r)
-                        .is_none_or(|atom_idx| atom_idx >= mpnn.ddg_log_odds.len())
-                } else {
-                    false
-                };
-                if is_unmodeled
-                    && let Some(pos1) = u16::try_from(r + 1).ok().and_then(ConstructPos1::new)
-                {
-                    self.unmodeled_3d_sites.push(pos1);
-                }
-            }
         }
 
         let any_msa = (start_r..end_r_exclusive)
@@ -482,8 +337,6 @@ impl DiffAccumulator<'_> {
     fn into_outcome(mut self) -> ConstructDiffOutcome {
         self.unscored_positions.sort_unstable();
         self.unscored_positions.dedup();
-        self.unmodeled_3d_sites.sort_unstable();
-        self.unmodeled_3d_sites.dedup();
         let primary_edit = (self.mutated_sites > 0)
             .then(|| self.primary_edit_tracker.resolve())
             .flatten();
@@ -491,13 +344,7 @@ impl DiffAccumulator<'_> {
             mutated_sites: self.mutated_sites,
             scored_edit_count: self.scored_edit_count,
             s_msa_count: self.s_msa_count,
-            s_3d_count: self.s_3d_count,
-            overhang_composite_bits: self.overhang_composite_bits,
-            overhang_mpnn_nats: self.overhang_mpnn_nats,
-            mpnn_overhang_poisoned: self.mpnn_overhang_poisoned,
             unscored_positions: self.unscored_positions,
-            unmodeled_3d_sites: self.unmodeled_3d_sites,
-            has_template_mismatch_abstained: self.has_template_mismatch_abstained,
             events: self.events,
             primary_edit,
             disulfide_break_site: self.disulfide_break_site,
@@ -635,7 +482,6 @@ fn record_projected_interior_diffs(
     table: &HoistedClusterEpistasisTable,
     frame: &ParentConstructFrame<'_>,
     slices: DiffSlicePair<'_>,
-    mpnn_context: Option<BatchMpnnContext<'_>>,
     rel_indel_hint: Option<f32>,
 ) -> AlignedExtrema {
     let proj =
@@ -667,7 +513,6 @@ fn record_projected_interior_diffs(
                     frame,
                     (slices.r_offset + prev_r + 1)..(slices.r_offset + local_r),
                     rel_indel_hint,
-                    mpnn_context,
                 );
             }
             if q_idx > prev_q + 1 {
@@ -695,7 +540,6 @@ fn record_projected_interior_diffs(
                     ref_aa,
                     cand_aa,
                 },
-                mpnn_context,
             );
         }
     }
@@ -709,7 +553,6 @@ fn record_terminal_indel_diffs(
     slices: DiffSlicePair<'_>,
     extrema: AlignedExtrema,
     rel_indel_hint: Option<f32>,
-    mpnn_context: Option<BatchMpnnContext<'_>>,
 ) {
     if let Some(f_r) = extrema.first_r
         && f_r > 0
@@ -729,7 +572,6 @@ fn record_terminal_indel_diffs(
                 frame,
                 slices.r_offset..(slices.r_offset + f_r),
                 rel_indel_hint,
-                mpnn_context,
             );
         }
     }
@@ -740,7 +582,6 @@ fn record_terminal_indel_diffs(
             frame,
             (slices.r_offset + l_r + 1)..(slices.r_offset + slices.parent_slice.len()),
             rel_indel_hint,
-            mpnn_context,
         );
     }
     if let Some(f_q) = extrema.first_q
@@ -774,32 +615,31 @@ fn record_terminal_indel_diffs(
 }
 
 /// Parent cassette boundaries used for unified parent-anchored cassette + cargo diffing across
-/// both MSA/Hybrid (`batch_frame.rs`) and orphan 3D (`mpnn_ensemble.rs`) batch ranking
-/// (`INV-AUDIT-ADT-TRUST-5`).
+/// analytical MSA (`batch_frame.rs`) and neural `PVVEP05` batch ranking (`INV-AUDIT-ADT-TRUST-5`).
 #[derive(Copy, Clone)]
-pub(super) struct ParentCassetteSpec<'a> {
-    pub(super) raw: &'a [Residue],
-    pub(super) cargo: &'a [Residue],
-    pub(super) cargo_offset0: usize,
-    pub(super) stripped_n: bool,
-    pub(super) stripped_c: bool,
+pub struct ParentCassetteSpec<'a> {
+    pub raw: &'a [Residue],
+    pub cargo: &'a [Residue],
+    pub cargo_offset0: usize,
+    pub stripped_n: bool,
+    pub stripped_c: bool,
 }
 
 /// Unscored edits detected in a retained homologous parent terminal cassette.
 #[derive(Clone, Debug, Default)]
-pub(super) struct CassetteDiffSummary {
-    pub(super) mutated_sites: u16,
-    pub(super) unscored_positions: Vec<ConstructPos1>,
-    pub(super) events: Vec<ConstructMutationEvent>,
+pub struct CassetteDiffSummary {
+    pub mutated_sites: u16,
+    pub unscored_positions: Vec<ConstructPos1>,
+    pub events: Vec<ConstructMutationEvent>,
 }
 
 /// Partitioned candidate cargo slice and any in-place edits inside retained parent cassettes.
-pub(super) struct PartitionedCandCassette<'a> {
-    pub(super) cargo: &'a [Residue],
-    pub(super) cargo_offset0: usize,
-    pub(super) stripped_n: bool,
-    pub(super) stripped_c: bool,
-    pub(super) cassette_diff: CassetteDiffSummary,
+pub struct PartitionedCandCassette<'a> {
+    pub cargo: &'a [Residue],
+    pub cargo_offset0: usize,
+    pub stripped_n: bool,
+    pub stripped_c: bool,
+    pub cassette_diff: CassetteDiffSummary,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1155,7 +995,8 @@ fn partition_c_term_cassette(
 ///    like `Q19A` in `ENLYFAG` where automated tag stripping partially peeled or missed the tag)
 ///    -> accumulates 1-based parent-frame edited positions in `cassette_diff` and anchors the
 ///    candidate's mature cargo slice at the true cargo boundary.
-pub(super) fn partition_cand_relative_to_parent_cassettes<'a>(
+#[must_use]
+pub fn partition_cand_relative_to_parent_cassettes<'a>(
     cand_raw: &'a [Residue],
     cand_stripped: &'a [Residue],
     cand_stripped_offset0: usize,
@@ -1259,7 +1100,6 @@ fn analyze_explicit_parent_edit_diff(
     cand: CandFrameSlices<'_>,
     frame: &ParentConstructFrame<'_>,
     edit_align: &ExplicitParentEditAlignment,
-    mpnn_context: Option<BatchMpnnContext<'_>>,
     disulfide_ctx: DisulfideTrackCtx<'_>,
 ) -> ConstructDiffOutcome {
     let rel_indel_hint = cand
@@ -1291,7 +1131,7 @@ fn analyze_explicit_parent_edit_diff(
 
         if let Some((prev_q, prev_r)) = prev {
             if r_idx > prev_r + 1 {
-                acc.record_deletion_span(frame, (prev_r + 1)..r_idx, rel_indel_hint, mpnn_context);
+                acc.record_deletion_span(frame, (prev_r + 1)..r_idx, rel_indel_hint);
             }
             if q_idx > prev_q + 1 {
                 let q_after1 = u16::try_from(prev_q + 1).unwrap_or(u16::MAX);
@@ -1318,7 +1158,6 @@ fn analyze_explicit_parent_edit_diff(
                     ref_aa,
                     cand_aa,
                 },
-                mpnn_context,
             );
         }
     }
@@ -1326,17 +1165,12 @@ fn analyze_explicit_parent_edit_diff(
     if let Some(f_r) = extrema.first_r
         && f_r > 0
     {
-        acc.record_deletion_span(frame, 0..f_r, rel_indel_hint, mpnn_context);
+        acc.record_deletion_span(frame, 0..f_r, rel_indel_hint);
     }
     if let Some(l_r) = extrema.last_r
         && l_r + 1 < frame.raw.len()
     {
-        acc.record_deletion_span(
-            frame,
-            (l_r + 1)..frame.raw.len(),
-            rel_indel_hint,
-            mpnn_context,
-        );
+        acc.record_deletion_span(frame, (l_r + 1)..frame.raw.len(), rel_indel_hint);
     }
     if let Some(f_q) = extrema.first_q
         && f_q > 0
@@ -1373,7 +1207,6 @@ fn record_close_match_substitutions(
     table: &HoistedClusterEpistasisTable,
     frame: &ParentConstructFrame<'_>,
     slices: DiffSlicePair<'_>,
-    mpnn_context: Option<BatchMpnnContext<'_>>,
 ) {
     for (i, (&ref_aa, &cand_aa)) in slices
         .parent_slice
@@ -1391,20 +1224,18 @@ fn record_close_match_substitutions(
                     ref_aa,
                     cand_aa,
                 },
-                mpnn_context,
             );
         }
     }
 }
 
-/// Computes exact construct-frame differences, 3D-only overhang contributions, unscored position
-/// accounting, and construct-frame `primary_edit` / `events` between a candidate and its
-/// `ParentAnchored` parent (`INV-AUDIT-STAGE-SSOT-3`, `INV-AUDIT-ADT-TRUST-5`, `Bug 1.6`).
+/// Computes exact construct-frame differences, unscored position accounting, and construct-frame
+/// `primary_edit` / `events` between a candidate and its `ParentAnchored` parent
+/// (`INV-AUDIT-STAGE-SSOT-3`, `INV-AUDIT-ADT-TRUST-5`, `Bug 1.6`).
 pub(super) fn analyze_parent_anchored_construct_diff(
     table: &HoistedClusterEpistasisTable,
     cand: CandFrameSlices<'_>,
     frame: &ParentConstructFrame<'_>,
-    mpnn_context: Option<BatchMpnnContext<'_>>,
     site_track: Option<&PerResidue3dSiteTrack>,
 ) -> ConstructDiffOutcome {
     if cand.raw == frame.raw {
@@ -1414,14 +1245,7 @@ pub(super) fn analyze_parent_anchored_construct_diff(
     if let Some(edit_align) = cand.explicit_alignment
         && edit_align.matches_lengths(frame.raw.len(), cand.raw.len())
     {
-        return analyze_explicit_parent_edit_diff(
-            table,
-            cand,
-            frame,
-            edit_align,
-            mpnn_context,
-            disulfide_ctx,
-        );
+        return analyze_explicit_parent_edit_diff(table, cand, frame, edit_align, disulfide_ctx);
     }
 
     let partitioned = partition_cand_relative_to_parent_cassettes(
@@ -1464,27 +1288,12 @@ pub(super) fn analyze_parent_anchored_construct_diff(
         ..DiffAccumulator::default()
     };
     if slices_match_closely(slices.cand_slice, slices.parent_slice) {
-        record_close_match_substitutions(&mut acc, table, frame, slices, mpnn_context);
+        record_close_match_substitutions(&mut acc, table, frame, slices);
         return acc.into_outcome();
     }
 
-    let extrema = record_projected_interior_diffs(
-        &mut acc,
-        table,
-        frame,
-        slices,
-        mpnn_context,
-        rel_indel_hint,
-    );
-    record_terminal_indel_diffs(
-        &mut acc,
-        table,
-        frame,
-        slices,
-        extrema,
-        rel_indel_hint,
-        mpnn_context,
-    );
+    let extrema = record_projected_interior_diffs(&mut acc, table, frame, slices, rel_indel_hint);
+    record_terminal_indel_diffs(&mut acc, table, frame, slices, extrema, rel_indel_hint);
     acc.into_outcome()
 }
 

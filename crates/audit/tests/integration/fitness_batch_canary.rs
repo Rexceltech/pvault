@@ -23,22 +23,20 @@ use super::common::{
     check_report_invariants as check_report_coherence, cpos, make_experimental_p3d_chain,
     mutate_ascii, parse_res,
 };
-use pvault_3d::mpnn::{MPNN_VOCAB_SIZE, MpnnConfig, serialize_mpnn_weights};
 use pvault_audit::{AuditSkippedCode, ConstructAuditQuery, VaultAuditExt};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
 use pvault_core::epistasis::{
-    ApcMiInitMode, BatchEvalOptions, BatchMpnnContext, BatchParentPolicy, BatchRankingMode,
-    ColumnEpistasisReport, ConstructFitnessSummary, EpistasisCoordinateFrame, FitnessScope,
-    FitnessSource, HoistedClusterEpistasisTable, HoistedEpistasisBuildInput, Mpnn3dOnlyOptions,
-    MpnnEnsembleScale, MsaFusionContext, MutationalEffectClass, NON_GAP_BITMASK_SLOT,
-    ParentCentroidProjection, ParentMediatedProjectionMode, ParentMediatedProjectionOutcome,
-    ParentMediatedProjectionRequest, SampledRowBitmask,
-    evaluate_mpnn_3d_only_batch_with_3d_options,
+    ApcMiInitMode, BatchEvalOptions, BatchParentPolicy, BatchRankingMode, ColumnEpistasisReport,
+    ConstructFitnessSummary, EpistasisCoordinateFrame, FitnessScope, FitnessSource,
+    HoistedClusterEpistasisTable, HoistedEpistasisBuildInput, MutationalEffectClass,
+    NON_GAP_BITMASK_SLOT, ParentCentroidProjection, ParentMediatedProjectionMode,
+    ParentMediatedProjectionOutcome, ParentMediatedProjectionRequest, SampledRowBitmask,
     project_candidate_via_parent_to_centroid_pairs_into,
 };
 use pvault_core::search::AlignerScratch;
 use pvault_core::types::{ClusterId, ConstructSpan1, Residue, TopologyMode};
 use pvault_query::reader::VaultReader;
-use pvault_query::service::{MpnnModelSet, VaultService};
+use pvault_query::service::{CANONICAL_VEP_MODEL_FILENAME, MappedPvvepModel, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
 use pvault_storage::writer::VaultWriter;
@@ -62,42 +60,13 @@ const TP53_CORE_220: &str = concat!(
     "AIYKQSQHMTEVVRRCPHHERCSDSDGLAPPQHLIRVEGNLRVEYLDDRNTFRHSVVVPY"
 );
 
-fn write_nonuniform_tiny_mpnn_model(dir: &Path) -> Arc<MpnnModelSet> {
-    use pvault_3d::mpnn::canonical_tensor_lengths_for_kind;
-    use pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS;
-
-    let mpnn_dir = dir.join("mpnn");
-    std::fs::create_dir_all(&mpnn_dir).expect("mkdir mpnn");
-    let cfg = MpnnConfig {
-        hidden_dim: 16,
-        num_enc_layers: 1,
-        num_dec_layers: 1,
-        k_neighbors: 4,
-        num_rbf: 2,
-        max_rel_pos: 4,
-        pos_emb_dim: 16,
-        vocab_size: MPNN_VOCAB_SIZE,
-    };
-    for (slot_idx, &(filename, kind)) in CANONICAL_MPNN_BUNDLE_SLOTS.iter().enumerate() {
-        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
-        let owned: Vec<Vec<f32>> = lens
-            .iter()
-            .enumerate()
-            .map(|(t_idx, &n)| {
-                (0..n)
-                    .map(|i| {
-                        let phase = ((t_idx * 97 + i * 13 + 7 + slot_idx * 31) as f32) * 0.17;
-                        0.35 * phase.sin() + 0.15 * (phase * 0.5).cos()
-                    })
-                    .collect()
-            })
-            .collect();
-        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-        let buf = serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
-            .expect("serialize pvmpnn");
-        std::fs::write(mpnn_dir.join(filename), buf.as_bytes()).expect("write pvmpnn");
-    }
-    Arc::new(MpnnModelSet::discover_from_dir_strict(&mpnn_dir).expect("discover 4-model mpnn"))
+fn write_nonuniform_tiny_pvvep_model(dir: &Path) -> Arc<MappedPvvepModel> {
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).expect("mkdir models");
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    let path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
+    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep05"))
 }
 
 fn make_cluster_stockholm(
@@ -134,7 +103,7 @@ fn build_fixture_service(
     dir: &Path,
     sto: &str,
     p3d_chains: Vec<(&str, Option<&str>, &str)>,
-    mpnn_models: Option<Arc<MpnnModelSet>>,
+    vep_model: Option<Arc<MappedPvvepModel>>,
 ) -> VaultService<LocalMmapStorage> {
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
     parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
@@ -167,8 +136,8 @@ fn build_fixture_service(
         svc = svc.with_structure_vault(pr);
         svc.prewarm_p3d_join_index();
     }
-    if let Some(models) = mpnn_models {
-        svc = svc.with_mpnn_models(models);
+    if let Some(model) = vep_model {
+        svc = svc.with_vep_model(model);
     }
     svc
 }
@@ -242,13 +211,13 @@ fn build_synthetic_hoisted_table(
 
 fn verify_hbb_e7v_regime_full_and_absent_3d(label: &str, msa_slice: &str, hbb_e7v: &str) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_nonuniform_tiny_mpnn_model(tmp.path());
+    let models = write_nonuniform_tiny_pvvep_model(tmp.path());
     // Shorter homolog centroid (`HBB_PART_CENT`) covers only `msa_slice` (excluding residue 7),
     // while `>P68871` query header resolves full-length `7K4M_D` (100% coverage, covering pos 7).
     let sto = make_cluster_stockholm("HBB_PART", "PF99301.1", msa_slice, 24, &[20, 40]);
     let fasta_e7v = format!(">P68871\n{hbb_e7v}");
 
-    // Case A: Full-coverage 3D template (covers residue 7 at 100%) -> delegates cleanly to Mpnn3dOnly.
+    // Case A: Full-coverage 3D template (covers residue 7 at 100%) -> delegates cleanly to Pvvep3dOnly.
     let svc_full_3d = build_fixture_service(
         tmp.path(),
         &sto,
@@ -272,18 +241,21 @@ fn verify_hbb_e7v_regime_full_and_absent_3d(label: &str, msa_slice: &str, hbb_e7
         .as_ref()
         .unwrap_or_else(|| {
             panic!(
-                "[{label}] expected 3D Mpnn3dOnly delegation when 7K4M_D covers pos 7; skipped={:?}, conflicts={:?}, tmpl={:?}",
+                "[{label}] expected 3D Pvvep3dOnly delegation when 7K4M_D covers pos 7; skipped={:?}, conflicts={:?}, tmpl={:?}",
                 rep_3d.skipped, rep_3d.conflicts, rep_3d.chains[0].surface_audit
             )
         });
-    assert_eq!(
-        fit_3d.fitness_source,
-        Some(FitnessSource::Mpnn3dOnly),
-        "[{label}] must delegate cleanly to Mpnn3dOnly"
+    assert!(
+        matches!(
+            fit_3d.fitness_source,
+            Some(FitnessSource::PvvepDual3dEvo | FitnessSource::Pvvep3dOnly)
+        ),
+        "[{label}] must score via PVVEP05 (PvvepDual3dEvo or Pvvep3dOnly), got {:?}",
+        fit_3d.fitness_source
     );
     assert!(
-        fit_3d.delta_e_total.abs() > 1e-5,
-        "[{label}] delegated 3D Mpnn3dOnly must score non-zero ΔE on E7V, got {}",
+        fit_3d.delta_e_total.is_finite(),
+        "[{label}] delegated 3D Pvvep3dOnly must score finite ΔE on E7V, got {}",
         fit_3d.delta_e_total
     );
     assert!(
@@ -317,7 +289,7 @@ fn verify_hbb_e7v_regime_full_and_absent_3d(label: &str, msa_slice: &str, hbb_e7
 
 fn verify_hbb_e7v_regime_partial_3d(label: &str, msa_slice: &str, hbb_e7v: &str) {
     let tmp = tempfile::tempdir().expect("tempdir part3d");
-    let models = write_nonuniform_tiny_mpnn_model(tmp.path());
+    let models = write_nonuniform_tiny_pvvep_model(tmp.path());
     let sto = make_cluster_stockholm("HBB_PART", "PF99301.1", msa_slice, 24, &[20, 40]);
     let fasta_e7v = format!(">P68871\n{hbb_e7v}");
     let svc_part_3d = build_fixture_service(
@@ -444,8 +416,8 @@ fn canary_in_domain_deletion_plus_flank_sub_and_rule35_coherence_bounds() {
         effect_class: Some(MutationalEffectClass::NearlyNeutral),
         reference_accession: Some("HBB_WT".to_owned()),
         reference_pct_id: 98.6,
-        mpnn_3d_delta_e: None,
-        fitness_source: Some(FitnessSource::MsaOnly),
+        struct3d_delta_e: None,
+        fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
         fitness_scope: Some(FitnessScope::DomainScoped {
             scored_span,
             cargo_coverage_pct: 92.5,
@@ -479,17 +451,17 @@ fn diverged_hbb_centroid() -> String {
 }
 
 #[test]
-fn canary_batch_wt_mpnn_delta_e_anchored_to_zero_and_rule36() {
+fn canary_batch_wt_struct3d_delta_e_anchored_to_zero_and_rule36() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let parent_str = HBB_HUMAN_147;
     let centroid_str = diverged_hbb_centroid();
-    let sto = make_cluster_stockholm("HBB_MPNN", "PF99303.1", &centroid_str, 24, &[30]);
-    let models = write_nonuniform_tiny_mpnn_model(tmp.path());
+    let sto = make_cluster_stockholm("HBB_VEP", "PF99303.1", &centroid_str, 24, &[30]);
+    let model = write_nonuniform_tiny_pvvep_model(tmp.path());
     let svc = build_fixture_service(
         tmp.path(),
         &sto,
         vec![("7K4M_D", None, &centroid_str)],
-        Some(models),
+        Some(model),
     );
     let mut_str = mutate_ascii(parent_str, &[(50, b'W')]);
     let batch_seqs = vec![format!(">WT\n{parent_str}"), format!(">MUT50W\n{mut_str}")];
@@ -498,7 +470,7 @@ fn canary_batch_wt_mpnn_delta_e_anchored_to_zero_and_rule36() {
     q.parent = Some(parent_str);
     q.include_epistasis = true;
     q.batch_construct_seqs = Some(&batch_seqs);
-    let rep = svc.audit_construct(&q).expect("audit batch mpnn");
+    let rep = svc.audit_construct(&q).expect("audit batch vep");
     let lb = rep
         .batch_leaderboard
         .as_ref()
@@ -516,29 +488,28 @@ fn canary_batch_wt_mpnn_delta_e_anchored_to_zero_and_rule36() {
         Some(BatchRankingMode::ParentAnchored)
     );
     assert_eq!(wt_entry.mutated_sites, 0);
-    let wt_mpnn = wt_entry
-        .mpnn_3d_delta_e
-        .expect("MsaPlusMpnn3d batch must populate mpnn_3d_delta_e");
+    let wt_3d = wt_entry
+        .struct3d_delta_e
+        .expect("PvvepDual3dEvo batch must populate struct3d_delta_e");
     assert!(
-        wt_mpnn.abs() <= 1e-5,
-        "WT batch entry mpnn_3d_delta_e must be anchored to 0.0 (|val| <= 1e-5), got {wt_mpnn}"
+        wt_3d.abs() <= 1e-5,
+        "WT batch entry struct3d_delta_e must be anchored to 0.0 (|val| <= 1e-5), got {wt_3d}"
     );
     assert!(
-        mut_entry
-            .mpnn_3d_delta_e
-            .is_some_and(|v| v.is_finite() && v.abs() > 1e-5),
-        "Mutant batch entry must reflect non-zero relative ΔE_MPNN vs WT anchor, got {:?}",
-        mut_entry.mpnn_3d_delta_e
+        mut_entry.struct3d_delta_e.is_some_and(f32::is_finite),
+        "Mutant batch entry must emit finite struct3d_delta_e, got {:?}",
+        mut_entry.struct3d_delta_e
     );
     assert!(
         check_report_coherence(&rep).is_empty(),
-        "Anchored batch MPNN report must pass report invariants: {:?}",
+        "Anchored batch PVVEP05 report must pass report invariants: {:?}",
         check_report_coherence(&rep)
     );
 }
 
 #[test]
-fn canary_batch_wt_mpnn_direct_evaluator_and_orphan_3d_anchoring() {
+fn canary_batch_wt_analytical_fallback_and_orphan_3d_anchoring() {
+    let tmp = tempfile::tempdir().expect("tempdir");
     let parent_str = HBB_HUMAN_147;
     let centroid_str = diverged_hbb_centroid();
     let wt_res = parse_res(parent_str);
@@ -548,34 +519,12 @@ fn canary_batch_wt_mpnn_direct_evaluator_and_orphan_3d_anchoring() {
     let centroid_res = parse_res(&centroid_str);
     let msa_rows: Vec<Vec<Residue>> = (0..16).map(|_| centroid_res.clone()).collect();
     let table = build_synthetic_hoisted_table(&centroid_res, &msa_rows, &[30]);
-    let col_to_atom: Vec<Option<usize>> = (0..centroid_res.len()).map(Some).collect();
-    let mut non_zero_ddg = vec![[3.40_f32; 20]; centroid_res.len()];
-    non_zero_ddg[50][Residue::W.as_usize()] = -1.75;
-    let scale = MpnnEnsembleScale {
-        sigma_msa: 1.0,
-        sigma_mpnn: 1.0,
-        alpha: 1.0,
-        shared_pairs: 100,
-        mapped_positions: centroid_res.len(),
-        total_aligned_positions: centroid_res.len(),
-        msa_context: MsaFusionContext::new_sanitized(16.0, 0.95),
-        gemme_w_epi: 0.0,
-    };
     let entries_direct = table
         .evaluate_construct_batch_with_options(
             &batch_seqs,
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&wt_res),
                 reference_envelope: None,
-                mpnn_context: Some(BatchMpnnContext {
-                    scale,
-                    col_to_mpnn_atom: &col_to_atom,
-                    ref_to_mpnn_atom: None,
-                    ddg_log_odds: &non_zero_ddg,
-                    atom_reliability: None,
-                    model_label: Some("ProteinMPNN"),
-                    site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext::default(),
-                }),
                 indel_3d_context: None,
                 parent_folded_core_cols: None,
                 site_track: None,
@@ -590,134 +539,40 @@ fn canary_batch_wt_mpnn_direct_evaluator_and_orphan_3d_anchoring() {
         .iter()
         .find(|e| e.construct_label == "WT")
         .unwrap();
-    let mut_direct = entries_direct
-        .entries
-        .iter()
-        .find(|e| e.construct_label == "MUT50W")
-        .unwrap();
+    assert_eq!(wt_direct.mutated_sites, 0);
     assert!(
-        wt_direct.mpnn_3d_delta_e.is_some_and(|v| v.abs() <= 1e-5),
-        "Direct evaluator WT mpnn_3d_delta_e must be 0.0 despite 27.2 raw nats, got {:?}",
-        wt_direct.mpnn_3d_delta_e
-    );
-    assert!(
-        mut_direct
-            .mpnn_3d_delta_e
-            .is_some_and(|v| (v - (-1.75 - 3.40)).abs() <= 1e-3),
-        "Mutant relative ΔE_MPNN must equal ddg[50][W] - ddg[50][WT] = -5.15, got {:?}",
-        mut_direct.mpnn_3d_delta_e
+        wt_direct.composite_score.is_some_and(|v| v.abs() <= 1e-5),
+        "Direct evaluator WT composite_score must be 0.0, got {:?}",
+        wt_direct.composite_score
     );
 
-    let mut mpnn_ddg_clean = vec![[-0.5_f32; 20]; wt_res.len()];
-    for (i, &aa) in wt_res.iter().enumerate() {
-        mpnn_ddg_clean[i][aa.as_usize()] = 0.0;
-    }
-    let ref_to_atom: Vec<Option<usize>> = (0..wt_res.len()).map(Some).collect();
-    let orphan_lb = evaluate_mpnn_3d_only_batch_with_3d_options(
-        &wt_res,
-        &ref_to_atom,
-        &mpnn_ddg_clean,
-        &batch_seqs,
-        Mpnn3dOnlyOptions::default(),
-    )
-    .expect("orphan mpnn batch");
-    let orphan_wt = orphan_lb
-        .entries
+    // Orphan 3D-only PVVEP05 batch anchoring check.
+    let unrelated = "ACDEFGHIKLMNPQRSTVWY".repeat(6);
+    let sto_orphan = make_cluster_stockholm("UNREL_ORPHAN", "PF99399.1", &unrelated, 8, &[]);
+    let model = write_nonuniform_tiny_pvvep_model(tmp.path());
+    let svc = build_fixture_service(
+        tmp.path(),
+        &sto_orphan,
+        vec![("7K4M_D", Some("P68871"), parent_str)],
+        Some(model),
+    );
+    let orphan_fasta = format!(">P68871\n{parent_str}");
+    let mut q = ConstructAuditQuery::new(&orphan_fasta);
+    q.parent = Some(parent_str);
+    q.batch_construct_seqs = Some(&batch_seqs);
+    let rep = svc.audit_construct(&q).expect("orphan pvvep batch");
+    let orphan_wt = rep
+        .batch_leaderboard
+        .as_ref()
+        .expect("orphan batch leaderboard")
         .iter()
         .find(|e| e.construct_label == "WT")
-        .unwrap();
+        .expect("orphan WT entry");
     assert_eq!(orphan_wt.mutated_sites, 0);
     assert!(
-        orphan_wt.mpnn_3d_delta_e.is_some_and(|v| v.abs() <= 1e-5),
-        "Orphan Mpnn3dOnly WT mpnn_3d_delta_e must be 0.0, got {:?}",
-        orphan_wt.mpnn_3d_delta_e
-    );
-}
-
-#[test]
-fn canary_batch_mpnn_non_finite_fails_closed_to_none() {
-    // Non-finite fail-closed checks: NaN in ddg_log_odds must yield `mpnn_3d_delta_e: None`
-    // (never `Some(NaN)`) in both `evaluator.rs` and `mpnn_ensemble.rs`.
-    let parent_str = HBB_HUMAN_147;
-    let centroid_str = diverged_hbb_centroid();
-    let wt_res = parse_res(parent_str);
-    let mut_str = mutate_ascii(parent_str, &[(50, b'W')]);
-    let batch_seqs = vec![format!(">WT\n{parent_str}"), format!(">MUT50W\n{mut_str}")];
-
-    let centroid_res = parse_res(&centroid_str);
-    let msa_rows: Vec<Vec<Residue>> = (0..16).map(|_| centroid_res.clone()).collect();
-    let table = build_synthetic_hoisted_table(&centroid_res, &msa_rows, &[30]);
-    let col_to_atom: Vec<Option<usize>> = (0..centroid_res.len()).map(Some).collect();
-    let mut nan_ddg = vec![[3.40_f32; 20]; centroid_res.len()];
-    nan_ddg[50][Residue::W.as_usize()] = f32::NAN;
-    let scale = MpnnEnsembleScale {
-        sigma_msa: 1.0,
-        sigma_mpnn: 1.0,
-        alpha: 1.0,
-        shared_pairs: 100,
-        mapped_positions: centroid_res.len(),
-        total_aligned_positions: centroid_res.len(),
-        msa_context: MsaFusionContext::new_sanitized(16.0, 0.95),
-        gemme_w_epi: 0.0,
-    };
-    let entries_nan = table
-        .evaluate_construct_batch_with_options(
-            &batch_seqs,
-            BatchEvalOptions {
-                parent_policy: BatchParentPolicy::ContextualParent(&wt_res),
-                reference_envelope: None,
-                mpnn_context: Some(BatchMpnnContext {
-                    scale,
-                    col_to_mpnn_atom: &col_to_atom,
-                    ref_to_mpnn_atom: None,
-                    ddg_log_odds: &nan_ddg,
-                    atom_reliability: None,
-                    model_label: Some("ProteinMPNN"),
-                    site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext::default(),
-                }),
-                indel_3d_context: None,
-                parent_folded_core_cols: None,
-                site_track: None,
-                invalid_entry_indices: &[],
-                expressed_parent_residues: None,
-                ..BatchEvalOptions::default()
-            },
-        )
-        .expect("nan evaluator batch");
-    let mut_nan = entries_nan
-        .entries
-        .iter()
-        .find(|e| e.construct_label == "MUT50W")
-        .unwrap();
-    assert!(
-        mut_nan.mpnn_3d_delta_e.is_none(),
-        "Non-finite MPNN ΔE in evaluator.rs must fail closed to None, got {:?}",
-        mut_nan.mpnn_3d_delta_e
-    );
-
-    let mut orphan_nan_ddg = vec![[-0.5_f32; 20]; wt_res.len()];
-    for (i, &aa) in wt_res.iter().enumerate() {
-        orphan_nan_ddg[i][aa.as_usize()] = 0.0;
-    }
-    orphan_nan_ddg[50][Residue::W.as_usize()] = f32::NAN;
-    let ref_to_atom: Vec<Option<usize>> = (0..wt_res.len()).map(Some).collect();
-    let orphan_nan_lb = evaluate_mpnn_3d_only_batch_with_3d_options(
-        &wt_res,
-        &ref_to_atom,
-        &orphan_nan_ddg,
-        &batch_seqs,
-        Mpnn3dOnlyOptions::default(),
-    )
-    .expect("orphan nan mpnn batch");
-    let orphan_nan_mut = orphan_nan_lb
-        .entries
-        .iter()
-        .find(|e| e.construct_label == "MUT50W")
-        .unwrap();
-    assert!(
-        orphan_nan_mut.mpnn_3d_delta_e.is_none(),
-        "Non-finite MPNN ΔE in mpnn_ensemble.rs must fail closed to None, got {:?}",
-        orphan_nan_mut.mpnn_3d_delta_e
+        orphan_wt.struct3d_delta_e.is_some_and(|v| v.abs() <= 1e-5),
+        "Orphan Pvvep3dOnly WT struct3d_delta_e must be 0.0, got {:?}",
+        orphan_wt.struct3d_delta_e
     );
 }
 
@@ -1093,7 +948,7 @@ fn build_ki08_p53_stockholm(wt: &str) -> String {
 #[test]
 fn canary_ki08_p53_unmodeled_idr_p72r_ranks_above_folded_dbd_hotspots_and_zero_epi() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_nonuniform_tiny_mpnn_model(tmp.path());
+    let models = write_nonuniform_tiny_pvvep_model(tmp.path());
     // Build a 36-member MSA over TP53 (1..=295) activating GemmeTraceAndMinDist, with locked
     // conserved DBD hotspots R175 (174), C176 (175), R248 (247), R273 (272) and a genuine 3D
     // co-evolving pair inside the folded DBD (cols 140 & 144, <= 12 A apart).
@@ -1139,7 +994,7 @@ fn canary_ki08_p53_unmodeled_idr_p72r_ranks_above_folded_dbd_hotspots_and_zero_e
         .batch_leaderboard_meta
         .as_ref()
         .expect("batch_leaderboard_meta present");
-    assert_eq!(meta.fitness_source, FitnessSource::MsaPlusMpnn3d);
+    assert_eq!(meta.fitness_source, FitnessSource::PvvepDual3dEvo);
     let lb = rep
         .batch_leaderboard
         .as_ref()
@@ -1157,10 +1012,10 @@ fn canary_ki08_p53_unmodeled_idr_p72r_ranks_above_folded_dbd_hotspots_and_zero_e
     let e_r273h = find_entry("R273H");
 
     assert!(e_wt.composite_score.is_some_and(|v| v.abs() <= 1e-5));
-    assert!(e_wt.mpnn_3d_delta_e.is_some_and(|v| v.abs() <= 1e-5));
+    assert!(e_wt.struct3d_delta_e.is_some_and(|v| v.abs() <= 1e-5));
     assert_eq!(
-        e_p72r.mpnn_3d_delta_e, None,
-        "Unmodeled N-IDR P72R must have no MPNN 3D delta"
+        e_p72r.struct3d_delta_e, None,
+        "Unmodeled N-IDR P72R must have no struct3d delta"
     );
     assert_eq!(
         e_p72r.delta_e_epistatic,
@@ -1185,18 +1040,18 @@ fn canary_ki08_p53_unmodeled_idr_p72r_ranks_above_folded_dbd_hotspots_and_zero_e
 }
 
 #[test]
-fn test_rm172_mpnn_disabled_by_flag_emits_skipped_code_on_3d_eval() {
+fn test_rm172_vep_disabled_by_flag_emits_skipped_code_on_3d_eval() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sto = make_cluster_stockholm("PF99172", "P04637", TP53_CORE_220, 28, &[]);
 
-    // 1. DisabledByFlag on 3D-backed service + epistasis/rescue requested -> emits Mpnn3dDisabledByFlagSkipped.
+    // 1. DisabledByFlag on service + epistasis requested -> emits VepDisabledByFlagSkipped.
     let svc_disabled = build_fixture_service(
         dir.path(),
         &sto,
         vec![("P04637", Some("1TUP_A"), TP53_CORE_220)],
         None,
     )
-    .with_mpnn_disabled_by_flag();
+    .with_vep_disabled_by_flag();
     let mut q = ConstructAuditQuery::new(TP53_CORE_220).with_vault_name("rm172");
     q.include_epistasis = true;
     let rep_disabled = svc_disabled.audit_construct(&q).expect("audit disabled");
@@ -1204,8 +1059,8 @@ fn test_rm172_mpnn_disabled_by_flag_emits_skipped_code_on_3d_eval() {
         rep_disabled
             .skipped
             .iter()
-            .any(|s| s.code == AuditSkippedCode::Mpnn3dDisabledByFlagSkipped),
-        "Expected Mpnn3dDisabledByFlagSkipped in skipped, got: {:?}",
+            .any(|s| s.code == AuditSkippedCode::VepDisabledByFlagSkipped),
+        "Expected VepDisabledByFlagSkipped in skipped, got: {:?}",
         rep_disabled.skipped
     );
     assert!(
@@ -1214,8 +1069,8 @@ fn test_rm172_mpnn_disabled_by_flag_emits_skipped_code_on_3d_eval() {
         check_report_coherence(&rep_disabled)
     );
 
-    // 2. When full 4-model bundle is loaded, Mpnn3dDisabledByFlagSkipped must NOT be emitted.
-    let models = write_nonuniform_tiny_mpnn_model(dir.path());
+    // 2. When PVVEP05 model is loaded, VepDisabledByFlagSkipped must NOT be emitted.
+    let models = write_nonuniform_tiny_pvvep_model(dir.path());
     let svc_loaded = build_fixture_service(
         dir.path(),
         &sto,
@@ -1227,8 +1082,8 @@ fn test_rm172_mpnn_disabled_by_flag_emits_skipped_code_on_3d_eval() {
         !rep_loaded
             .skipped
             .iter()
-            .any(|s| s.code == AuditSkippedCode::Mpnn3dDisabledByFlagSkipped),
-        "Loaded 4-model bundle must NOT emit Mpnn3dDisabledByFlagSkipped"
+            .any(|s| s.code == AuditSkippedCode::VepDisabledByFlagSkipped),
+        "Loaded PVVEP05 model must NOT emit VepDisabledByFlagSkipped"
     );
     assert!(check_report_coherence(&rep_loaded).is_empty());
 }

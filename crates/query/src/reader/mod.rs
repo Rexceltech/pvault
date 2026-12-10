@@ -58,8 +58,8 @@ pub use p3d_backbone::{
     resolve_p3d_backbone_with_policy, slice_quality_and_gap_runs,
 };
 pub use pvault_core::epistasis::{
-    BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
-    BatchOutlierKind, BatchVariantStatus, PerResidue3dSiteTrack, Residue3dSiteEntry,
+    BatchEvalResult, BatchLeaderboardMeta, BatchMultiMutantMode, BatchOutlierKind,
+    BatchStruct3dStatus, BatchVariantStatus, PerResidue3dSiteTrack, Residue3dSiteEntry,
     ResidueBurialClass, ResidueDsspClass, Site1dFlags, SmallAsciiTag,
 };
 pub use pvault_storage::reader::{

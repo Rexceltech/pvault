@@ -5,17 +5,12 @@ use super::batch_frame::{
     CandFrameSlices, ParentConstructFrame, analyze_parent_anchored_construct_diff,
     strip_non_homologous_terminal_cassette_detailed,
 };
-use super::dms_scan::DmsSiteFusion;
 use super::evaluator::{
     HoistedClusterEpistasisTable, InitiatorMetNormalization, ScoredIndelEvent,
     ScratchMutationScanParams, retained_parent_indel_baseline_for_cand,
-    scale_pairwise_delta_j_for_composite,
 };
 use super::indel_3d::Indel3dContext;
 use super::indel_hmm::IndelRunSpan;
-use super::mpnn_ensemble::{
-    BatchMpnnContext, MpnnRelativeDdg, SiteFusionBaseline, mpnn_relative_ddg,
-};
 use super::mutation_spec::ExplicitParentEditAlignment;
 use super::parent_projection::{ParentCentroidProjection, ParentMediatedProjectionMode};
 use super::parsers::{
@@ -23,8 +18,8 @@ use super::parsers::{
 };
 use super::potts::{MAX_POTTS_ACTIVE_COLS, PottsDirectCouplingModel};
 use super::site_context::{
-    BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
-    BatchOutlierKind, BatchVariantStatus, PerResidue3dSiteTrack, Site1dFlags,
+    BatchEvalResult, BatchLeaderboardMeta, BatchMultiMutantMode, BatchOutlierKind,
+    BatchStruct3dStatus, BatchVariantStatus, PerResidue3dSiteTrack, Site1dFlags,
     events_break_3d_disulfide_aligned, format_bounded_site_context_aligned,
 };
 use super::types::DisulfideRedoxState;
@@ -44,107 +39,7 @@ use crate::types::{CentroidCol, ConstructPos1, Residue, Span0};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
-#[derive(Copy, Clone)]
-struct BatchMpnnAdjustInput<'a> {
-    at_col: &'a [Option<Residue>],
-    parent_at_col: Option<&'a [Option<Residue>]>,
-    raw_indep: f32,
-    raw_epistatic: f32,
-    mpnn: BatchMpnnContext<'a>,
-    hoisted_coeffs: Option<&'a [SiteFusionBaseline]>,
-}
-
-/// Closed 1-byte classifier recording whether every parent-relative column difference of a batch
-/// candidate lies strictly on zero-epistasis-gated (`msa_eff_epi == 0.0`) substitution sites
-/// (`INV-BATCH-DISPLAY-COHERENCE-1`), eliminating `f32` `2^-16` cancellation artifacts when
-/// subtracting large parent-vs-centroid epistatic totals (`cand.effective_msa_epi - anc_epi`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum BatchParentEpiGating {
-    #[default]
-    ActiveOrUnanchored = 0,
-    AllParentDiffsZeroGated = 1,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct BatchMpnnAdjustOutcome {
-    adj_indep: f32,
-    adj_epi: f32,
-    effective_msa_epi: f32,
-    parent_epi_gating: BatchParentEpiGating,
-    mpnn_raw_nats: f32,
-}
-
-#[derive(Default)]
-struct BatchMpnnAdjustAccum {
-    indep_adjust: f32,
-    epi_site_adjust: f32,
-    sum_all_site_epi: f32,
-    zero_gated_site_epi: f32,
-    mpnn_raw_nats: f32,
-    mpnn_poisoned: bool,
-    parent_diff_has_active_epi: bool,
-    total_sub_sites: usize,
-    mapped_sub_sites: usize,
-    active_epi_sub_sites: usize,
-    sum_mapped_w_base: f32,
-    sum_mapped_w_rebal: f32,
-}
-
-impl BatchMpnnAdjustAccum {
-    #[inline]
-    fn record_active_epi(&mut self, is_canonical_sub: bool, parent_differs: bool) {
-        if is_canonical_sub {
-            self.active_epi_sub_sites += 1;
-        }
-        if parent_differs {
-            self.parent_diff_has_active_epi = true;
-        }
-    }
-
-    fn finalize(
-        self,
-        raw_indep: f32,
-        raw_epistatic: f32,
-        has_parent_at_col: bool,
-    ) -> BatchMpnnAdjustOutcome {
-        let pairwise_residual = raw_epistatic - self.sum_all_site_epi;
-        let sum_mapped_w = if pairwise_residual < 0.0 {
-            self.sum_mapped_w_rebal
-        } else {
-            self.sum_mapped_w_base
-        };
-        let pairwise_adjust = super::mpnn_ensemble::compute_pairwise_residual_adjust(
-            pairwise_residual,
-            self.total_sub_sites,
-            self.mapped_sub_sites,
-            sum_mapped_w,
-        );
-        let effective_msa_epi = if self.active_epi_sub_sites == 0 {
-            0.0
-        } else {
-            raw_epistatic - self.zero_gated_site_epi
-        };
-        let parent_epi_gating = if has_parent_at_col && !self.parent_diff_has_active_epi {
-            BatchParentEpiGating::AllParentDiffsZeroGated
-        } else {
-            BatchParentEpiGating::ActiveOrUnanchored
-        };
-        BatchMpnnAdjustOutcome {
-            adj_indep: raw_indep + self.indep_adjust,
-            adj_epi: raw_epistatic + self.epi_site_adjust + pairwise_adjust,
-            effective_msa_epi,
-            parent_epi_gating,
-            mpnn_raw_nats: if self.mpnn_poisoned {
-                f32::NAN
-            } else {
-                self.mpnn_raw_nats
-            },
-        }
-    }
-}
-
-/// Per-column parent anchor baseline contribution (`16 B`, `INV-2`, `Bug 1.7`) hoisted once so
+/// Per-column parent anchor baseline contribution (`12 B`, `INV-2`, `Bug 1.7`) hoisted once so
 /// candidates deleting parent columns subtract only the kept-column parent baseline over
 /// $C_{\text{kept}}$ rather than receiving phantom credit for deleted non-centroid parent sites.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -152,17 +47,15 @@ struct ParentColBaseline {
     pure_indep: f32,
     eff_epi: f32,
     fused: f32,
-    mpnn_raw_nats: f32,
 }
 
-const _: () = assert!(core::mem::size_of::<ParentColBaseline>() == 16);
+const _: () = assert!(core::mem::size_of::<ParentColBaseline>() == 12);
 
 /// Unified post-anchor Potts pairwise contribution for a `ParentAnchored` multi-mutant candidate
-/// (`12 B`, `INV-3`, `Gap 2.1`).
+/// (`8 B`, `INV-3`, `Gap 2.1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 struct CandidatePottsContribution {
     delta_j_bits: f32,
-    composite_delta_bits: f32,
     evaluated_multi_sub: bool,
 }
 
@@ -171,17 +64,9 @@ struct EvaluatedBatchParent {
     pure_msa_indep: f32,
     effective_msa_epi: f32,
     fused_total: f32,
-    mpnn_raw_nats: Option<f32>,
     indel_indep_bits: f32,
     indel_events: Vec<ScoredIndelEvent>,
     col_baselines: Vec<ParentColBaseline>,
-}
-
-/// Fused single-site defect delta paired with whether 3D MPNN scored the column (`Copy`).
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(super) struct FusedSingleSiteDefect {
-    pub(super) delta_bits: f32,
-    pub(super) has_3d_site: bool,
 }
 
 /// Resolved candidate cargo slice paired with whether explicit parent edit pairs were rebased.
@@ -189,13 +74,6 @@ pub(super) struct FusedSingleSiteDefect {
 struct ResolvedCandidateCargo<'r> {
     stripped: TerminalCassetteStripResult<'r>,
     has_explicit_pairs: bool,
-}
-
-/// Resolved ranking MPNN and 3D site track context for leaderboard assembly.
-#[derive(Copy, Clone)]
-struct ResolvedRankContext<'a> {
-    mpnn_context: Option<BatchMpnnContext<'a>>,
-    site_track: Option<&'a PerResidue3dSiteTrack>,
 }
 
 /// Single `ParentAnchored` entry assembly outcome paired with whether Potts evaluated `>= 2` subs.
@@ -208,15 +86,6 @@ struct BuiltParentAnchoredEntry {
 struct RankedBatchEntries {
     entries: Vec<ConstructBatchRankEntry>,
     any_potts_multi_sub: bool,
-}
-
-/// Test-only named readout for `adjust_batch_scores_with_mpnn`.
-#[cfg(test)]
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(super) struct TestMpnnAdjustedScores {
-    pub(super) adj_indep: f32,
-    pub(super) adj_epi: f32,
-    pub(super) mpnn_raw_nats: f32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -299,9 +168,9 @@ impl BatchEvalScratch {
 /// Immutable, `Send + Sync` hoisted batch construct evaluator prepared once for a fixed
 /// [`HoistedClusterEpistasisTable`] + [`BatchEvalOptions`] (`INV-BATCH-EVAL-FASTPATH-1..3`).
 ///
-/// Amortizes parent cassette stripping, parent alignment/scoring, MPNN column fusion coefficients,
-/// and bounded (`<= 8.5 MiB`) [`ParentGotohCheckpointCache`] construction across all candidates
-/// and streaming chunks while guaranteeing bit-identical scores to full-length Gotoh DP.
+/// Amortizes parent cassette stripping, parent alignment/scoring, and bounded (`<= 8.5 MiB`)
+/// [`ParentGotohCheckpointCache`] construction across all candidates and streaming chunks while
+/// guaranteeing bit-identical scores to full-length Gotoh DP.
 pub struct PreparedBatchEvaluator<'a> {
     table: &'a HoistedClusterEpistasisTable,
     effective_policy: BatchParentPolicy<'a>,
@@ -314,9 +183,7 @@ pub struct PreparedBatchEvaluator<'a> {
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     parent_expressed_frame: ResolvedExpressedCargoFrame,
     parent_gotoh_cache: Option<ParentGotohCheckpointCache>,
-    mpnn_context: Option<BatchMpnnContext<'a>>,
     indel_3d_context: Option<Indel3dContext<'a>>,
-    hoisted_mpnn_coeffs: Option<Vec<SiteFusionBaseline>>,
     site_track: Option<&'a PerResidue3dSiteTrack>,
     expressed_parent_residues: Option<&'a [Residue]>,
     invalid_entry_indices: &'a [usize],
@@ -369,9 +236,7 @@ impl PreparedBatchEvaluator<'_> {
             parent_stripped: self.parent_stripped,
             parent_expressed_frame: self.parent_expressed_frame,
             parent_gotoh_cache: self.parent_gotoh_cache.as_ref().or(batch_parent_cache),
-            mpnn_context: self.mpnn_context,
             indel_3d_context: self.indel_3d_context,
-            hoisted_mpnn_coeffs: self.hoisted_mpnn_coeffs.as_deref(),
             invalid_entry_indices: self.invalid_entry_indices,
             explicit_edits: allow_explicit_edits
                 .then_some(self.explicit_edits)
@@ -395,12 +260,7 @@ impl PreparedBatchEvaluator<'_> {
             c.outlier_kind.is_none() && has_deleted_parent_col(&c.at_col, &anchor_cand.at_col)
         });
         let col_baselines = if any_deletes_anchor {
-            self.table.compute_anchor_col_baselines(
-                &anchor_cand.at_col,
-                false,
-                self.mpnn_context,
-                self.hoisted_mpnn_coeffs.as_deref(),
-            )
+            self.table.compute_anchor_col_baselines(&anchor_cand.at_col)
         } else {
             Vec::new()
         };
@@ -468,11 +328,7 @@ impl PreparedBatchEvaluator<'_> {
             anchor,
             auto_anchor_cand_idx,
         } = resolve_batch_mode_and_anchor(&raw_candidates, self.effective_policy, parent_ref);
-        let batch_fitness_source = if self.mpnn_context.is_some() {
-            FitnessSource::MsaPlusMpnn3d
-        } else {
-            FitnessSource::MsaOnly
-        };
+        let batch_fitness_source = FitnessSource::AnalyticalMsaFallback;
 
         let auto_anchor_raw_owned = (ranking_mode == BatchRankingMode::ParentAnchored
             && self.parent_raw_residues.is_none())
@@ -495,7 +351,10 @@ impl PreparedBatchEvaluator<'_> {
             auto_anchor_raw_owned.as_deref(),
             auto_parent_projection.as_ref(),
         );
-        let rank_surfaces = self.resolve_rank_mpnn_and_site_track(auto_anchor_raw_owned.is_some());
+        let rank_site_track = auto_anchor_raw_owned
+            .is_none()
+            .then_some(self.site_track)
+            .flatten();
         let expressed_parent_mono_da =
             self.resolve_expressed_parent_mono_da(ranking_mode, auto_anchor_raw_owned.as_deref());
         let rank_ctx = BatchRankBuildCtx {
@@ -503,9 +362,7 @@ impl PreparedBatchEvaluator<'_> {
             anchor,
             auto_anchor_cand_idx,
             parent_frame: parent_frame.as_ref(),
-            mpnn_context: rank_surfaces.mpnn_context,
-            hoisted_mpnn_coeffs: self.hoisted_mpnn_coeffs.as_deref(),
-            site_track: rank_surfaces.site_track,
+            site_track: rank_site_track,
             expressed_parent_mono_da,
             disulfide_redox: self.disulfide_redox,
             anchor_mask: anchor_mask_ctx,
@@ -527,30 +384,6 @@ impl PreparedBatchEvaluator<'_> {
             ),
             entries,
         })
-    }
-
-    fn resolve_rank_mpnn_and_site_track(
-        &self,
-        auto_built_from_first: bool,
-    ) -> ResolvedRankContext<'_> {
-        // When `parent_frame` was auto-built from `construct_seqs[0]` (`parent_raw_residues` was
-        // absent), `ref_to_mpnn_atom` and `site_track` were built against a different reference
-        // frame (centroid or rejected contextual parent), so drop them to prevent cross-frame
-        // indexing on overhang sites.
-        if auto_built_from_first {
-            ResolvedRankContext {
-                mpnn_context: self.mpnn_context.map(|mut m| {
-                    m.ref_to_mpnn_atom = None;
-                    m
-                }),
-                site_track: None,
-            }
-        } else {
-            ResolvedRankContext {
-                mpnn_context: self.mpnn_context,
-                site_track: self.site_track,
-            }
-        }
     }
 
     fn resolve_expressed_parent_mono_da(
@@ -581,10 +414,7 @@ impl PreparedBatchEvaluator<'_> {
                 .effective_neff
                 .is_finite()
                 .then_some(self.table.effective_neff),
-            mpnn_model: self
-                .mpnn_context
-                .and_then(|m| m.model_label)
-                .map(str::to_owned),
+            vep_model: None,
             multi_mutant_mode,
         }
     }
@@ -683,7 +513,6 @@ impl PreparedBatchEvaluator<'_> {
             pure_msa_indep: parent.pure_msa_indep,
             effective_msa_epi: parent.effective_msa_epi,
             fused_total: parent.fused_total,
-            mpnn_raw_nats: parent.mpnn_raw_nats,
         };
         let allow_explicit_edits = self
             .explicit_edits
@@ -795,10 +624,8 @@ impl PreparedBatchEvaluator<'_> {
                             potts,
                             &scratch.at_col_buf,
                             &stream.parent.at_col,
-                            self.mpnn_context,
-                            self.hoisted_mpnn_coeffs.as_deref(),
                         )
-                        .composite_delta_bits
+                        .delta_j_bits
                 });
                 let mut raw_score = clean_zero_f32(
                     (outcome.fused_total - masked.anchor.fused_total) + potts_comp_delta,
@@ -830,7 +657,6 @@ impl PreparedBatchEvaluator<'_> {
                             explicit_alignment,
                         },
                         frame,
-                        self.mpnn_context,
                         Some(track),
                     );
                     if diff.mutated_sites > 0
@@ -929,9 +755,7 @@ struct CandidateCoreOutcome {
     mutated_sites: u16,
     pure_msa_indep: f32,
     effective_msa_epi: f32,
-    parent_epi_gating: BatchParentEpiGating,
     fused_total: f32,
-    mpnn_raw_nats: Option<f32>,
     indel_indep_bits: f32,
     indel_events: Vec<ScoredIndelEvent>,
     ultraconserved_violations: u16,
@@ -955,9 +779,7 @@ struct BatchCandidateEvalCtx<'a> {
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     parent_expressed_frame: ResolvedExpressedCargoFrame,
     parent_gotoh_cache: Option<&'a ParentGotohCheckpointCache>,
-    mpnn_context: Option<BatchMpnnContext<'a>>,
     indel_3d_context: Option<Indel3dContext<'a>>,
-    hoisted_mpnn_coeffs: Option<&'a [SiteFusionBaseline]>,
     invalid_entry_indices: &'a [usize],
     explicit_edits: Option<&'a [ExplicitParentEditAlignment]>,
     initiator_col: usize,
@@ -976,9 +798,7 @@ struct EvaluatedBatchCandidate {
     mutated_sites: u16,
     pure_msa_indep: f32,
     effective_msa_epi: f32,
-    parent_epi_gating: BatchParentEpiGating,
     fused_total: f32,
-    mpnn_raw_nats: Option<f32>,
     indel_indep_bits: f32,
     indel_events: Vec<ScoredIndelEvent>,
     ultraconserved_violations: u16,
@@ -1015,9 +835,9 @@ impl HoistedClusterEpistasisTable {
         )
     }
 
-    /// Prepares a reusable, `Send + Sync` [`PreparedBatchEvaluator`] hoisting parent alignment,
-    /// MPNN fusion coefficients, and bounded (`<= 8.5 MiB`) [`ParentGotohCheckpointCache`]
-    /// checkpoints once across all candidates or streaming chunks (`INV-BATCH-EVAL-FASTPATH-1..3`).
+    /// Prepares a reusable, `Send + Sync` [`PreparedBatchEvaluator`] hoisting parent alignment and
+    /// bounded (`<= 8.5 MiB`) [`ParentGotohCheckpointCache`] checkpoints once across all
+    /// candidates or streaming chunks (`INV-BATCH-EVAL-FASTPATH-1..3`).
     #[must_use]
     pub fn prepare_batch_evaluator<'a>(
         &'a self,
@@ -1025,9 +845,6 @@ impl HoistedClusterEpistasisTable {
     ) -> PreparedBatchEvaluator<'a> {
         let c_len = self.centroid_residues.len();
         let min_aligned_cols_global = min_batch_aligned_cols(c_len);
-        let hoisted_mpnn_coeffs = opts
-            .mpnn_context
-            .map(|mpnn| self.hoist_batch_mpnn_col_coeffs(mpnn));
         let ResolvedBatchParent {
             validated_parent,
             parent_projection,
@@ -1035,11 +852,7 @@ impl HoistedClusterEpistasisTable {
             parent_stripped,
             effective_policy,
             effective_env,
-        } = self.resolve_batch_parent_and_envelope(
-            &opts,
-            min_aligned_cols_global,
-            hoisted_mpnn_coeffs.as_deref(),
-        );
+        } = self.resolve_batch_parent_and_envelope(&opts, min_aligned_cols_global);
 
         let (scope, ref_span_len) = match effective_env {
             Some(env) if env.len() >= usize::from(GLOCAL_MIN_DOMAIN_LEN) => (
@@ -1087,9 +900,7 @@ impl HoistedClusterEpistasisTable {
             parent_stripped,
             parent_expressed_frame,
             parent_gotoh_cache,
-            mpnn_context: opts.mpnn_context,
             indel_3d_context: opts.indel_3d_context,
-            hoisted_mpnn_coeffs,
             site_track: opts.site_track,
             expressed_parent_residues: opts.expressed_parent_residues,
             invalid_entry_indices: opts.invalid_entry_indices,
@@ -1109,33 +920,6 @@ impl HoistedClusterEpistasisTable {
     ) -> anyhow::Result<BatchEvalResult> {
         self.prepare_batch_evaluator(opts)
             .evaluate_batch(construct_seqs)
-    }
-
-    fn hoist_batch_mpnn_col_coeffs(&self, mpnn: BatchMpnnContext<'_>) -> Vec<SiteFusionBaseline> {
-        let len = self.centroid_residues.len();
-        let mut out = Vec::with_capacity(len);
-        for col_idx in 0..len {
-            let col_cons = self.column_conservation(col_idx);
-            let baseline = match mpnn
-                .col_to_mpnn_atom
-                .get(col_idx)
-                .copied()
-                .flatten()
-                .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len())
-            {
-                Some(atom_idx) => {
-                    let site_rel = mpnn
-                        .atom_reliability
-                        .and_then(|rel| rel.get(atom_idx).copied());
-                    let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
-                    mpnn.scale
-                        .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
-                }
-                None => mpnn.scale.unmodeled_site_fusion_baseline(col_cons),
-            };
-            out.push(baseline);
-        }
-        out
     }
 
     /// Selects the canonical `BatchParentPolicy::Auto` anchor matching
@@ -1215,7 +999,6 @@ impl HoistedClusterEpistasisTable {
         &self,
         opts: &BatchEvalOptions<'a>,
         min_aligned_cols_global: u16,
-        hoisted_mpnn_coeffs: Option<&[SiteFusionBaseline]>,
     ) -> ResolvedBatchParent<'a> {
         let parent_residues = match opts.parent_policy {
             BatchParentPolicy::Auto => return Self::resolved_auto_parent(opts.reference_envelope),
@@ -1274,27 +1057,13 @@ impl HoistedClusterEpistasisTable {
             self.centroid_residues.len(),
             &scratch.pairs_buf,
         );
-        let totals = self.evaluate_batch_mpnn_or_msa_totals(
-            &at_col,
-            Some(&at_col),
-            scan.delta_e_indep,
-            scan.delta_e_epistatic,
-            opts.mpnn_context,
-            hoisted_mpnn_coeffs,
-        );
-        let col_baselines = self.compute_anchor_col_baselines(
-            &at_col,
-            true,
-            opts.mpnn_context,
-            hoisted_mpnn_coeffs,
-        );
+        let col_baselines = self.compute_anchor_col_baselines(&at_col);
         ResolvedBatchParent {
             validated_parent: Some(EvaluatedBatchParent {
                 at_col,
                 pure_msa_indep: scan.delta_e_indep,
-                effective_msa_epi: totals.effective_msa_epi,
-                fused_total: totals.fused_total,
-                mpnn_raw_nats: totals.mpnn_raw_nats,
+                effective_msa_epi: scan.delta_e_epistatic,
+                fused_total: scan.delta_e_indep + scan.delta_e_epistatic,
                 indel_indep_bits: scan.indel_delta_e,
                 indel_events: scan.indel_events,
                 col_baselines,
@@ -1310,21 +1079,10 @@ impl HoistedClusterEpistasisTable {
     fn compute_anchor_col_baselines(
         &self,
         anchor_at_col: &[Option<Residue>],
-        use_self_as_parent_ref: bool,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
-        hoisted_coeffs: Option<&[SiteFusionBaseline]>,
     ) -> Vec<ParentColBaseline> {
         let len = self.centroid_residues.len().min(anchor_at_col.len());
         let mut out = vec![ParentColBaseline::default(); len];
         let mut any_nonzero = false;
-        let mpnn_inp = mpnn_context.map(|mpnn| BatchMpnnAdjustInput {
-            at_col: anchor_at_col,
-            parent_at_col: use_self_as_parent_ref.then_some(anchor_at_col),
-            raw_indep: 0.0,
-            raw_epistatic: 0.0,
-            mpnn,
-            hoisted_coeffs,
-        });
         for (col_idx, slot) in out.iter_mut().enumerate() {
             let Some(aa) = anchor_at_col[col_idx] else {
                 continue;
@@ -1339,35 +1097,12 @@ impl HoistedClusterEpistasisTable {
                     if pe.is_finite() { pe } else { 0.0 },
                 )
             };
-            if let Some(ref inp) = mpnn_inp {
-                let mut col_acc = BatchMpnnAdjustAccum::default();
-                self.accumulate_batch_mpnn_column(inp, col_idx, aa, &mut col_acc);
-                let eff_epi = de - col_acc.zero_gated_site_epi;
-                let fused = (di + col_acc.indep_adjust) + (de + col_acc.epi_site_adjust);
-                let mpnn_raw_nats = if col_acc.mpnn_poisoned || !col_acc.mpnn_raw_nats.is_finite() {
-                    0.0
-                } else {
-                    col_acc.mpnn_raw_nats
-                };
-                *slot = ParentColBaseline {
-                    pure_indep: di,
-                    eff_epi: if eff_epi.is_finite() { eff_epi } else { 0.0 },
-                    fused: if fused.is_finite() { fused } else { 0.0 },
-                    mpnn_raw_nats,
-                };
-            } else {
-                *slot = ParentColBaseline {
-                    pure_indep: di,
-                    eff_epi: de,
-                    fused: di + de,
-                    mpnn_raw_nats: 0.0,
-                };
-            }
-            if slot.pure_indep != 0.0
-                || slot.eff_epi != 0.0
-                || slot.fused != 0.0
-                || slot.mpnn_raw_nats != 0.0
-            {
+            *slot = ParentColBaseline {
+                pure_indep: di,
+                eff_epi: de,
+                fused: di + de,
+            };
+            if slot.pure_indep != 0.0 || slot.eff_epi != 0.0 || slot.fused != 0.0 {
                 any_nonzero = true;
             }
         }
@@ -1379,8 +1114,6 @@ impl HoistedClusterEpistasisTable {
         potts: &PottsDirectCouplingModel,
         cand_at_col: &[Option<Residue>],
         anchor_at_col: &[Option<Residue>],
-        mpnn_context: Option<BatchMpnnContext<'_>>,
-        hoisted_coeffs: Option<&[SiteFusionBaseline]>,
     ) -> CandidatePottsContribution {
         let len = self
             .centroid_residues
@@ -1391,9 +1124,6 @@ impl HoistedClusterEpistasisTable {
             [(0, Residue::A, Residue::A); MAX_POTTS_ACTIVE_COLS];
         let mut n_active_subs = 0usize;
         let mut total_ref_subs = 0usize;
-        let mut mapped_ref_subs = 0usize;
-        let mut sum_mapped_w_base = 0.0_f32;
-        let mut sum_mapped_w_rebal = 0.0_f32;
 
         for col_idx in 0..len {
             let (Some(cand_aa), Some(anchor_aa)) = (cand_at_col[col_idx], anchor_at_col[col_idx])
@@ -1411,33 +1141,6 @@ impl HoistedClusterEpistasisTable {
                 active_subs[n_active_subs] = (col_idx, anchor_aa, cand_aa);
                 n_active_subs += 1;
             }
-            if let Some(mpnn) = mpnn_context
-                && let Some(atom_idx) = mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
-                && !mpnn.is_template_mismatched_atom(atom_idx)
-                && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
-                && let MpnnRelativeDdg::Finite(ddg) = mpnn_relative_ddg(row, anchor_aa, cand_aa)
-            {
-                let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
-                let (pi, pe) = self.site_delta_e_parts(col_idx, anchor_aa);
-                let base = hoisted_coeffs
-                    .and_then(|s| s.get(col_idx).copied())
-                    .unwrap_or_else(|| {
-                        let site_rel = mpnn.atom_reliability.and_then(|r| r.get(atom_idx).copied());
-                        let col_cons = self.column_conservation(col_idx);
-                        let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
-                        mpnn.scale.site_fusion_baseline_with_safety(
-                            site_rel,
-                            col_cons,
-                            cofactor_blind,
-                        )
-                    });
-                let terms = mpnn
-                    .scale
-                    .asymmetric_terms_from_baseline(base, ci - pi, ce - pe, ddg);
-                mapped_ref_subs += 1;
-                sum_mapped_w_base += 1.0 - base.msa_eff;
-                sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
-            }
         }
         if total_ref_subs < 2 {
             return CandidatePottsContribution::default();
@@ -1452,310 +1155,23 @@ impl HoistedClusterEpistasisTable {
         } else {
             0.0
         };
-        let composite_delta_bits = if delta_j_bits == 0.0 || mpnn_context.is_none() {
-            delta_j_bits
-        } else {
-            scale_pairwise_delta_j_for_composite(
-                delta_j_bits,
-                total_ref_subs,
-                mapped_ref_subs,
-                sum_mapped_w_base,
-                sum_mapped_w_rebal,
-            )
-        };
         CandidatePottsContribution {
             delta_j_bits,
-            composite_delta_bits,
             evaluated_multi_sub: true,
         }
     }
 
-    fn evaluate_batch_mpnn_or_msa_totals(
-        &self,
-        at_col: &[Option<Residue>],
-        parent_at_col: Option<&[Option<Residue>]>,
-        raw_indep: f32,
-        raw_epistatic: f32,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
-        hoisted_coeffs: Option<&[SiteFusionBaseline]>,
-    ) -> BatchMpnnOrMsaTotals {
-        match mpnn_context {
-            Some(mpnn) => {
-                let adj = self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
-                    at_col,
-                    parent_at_col,
-                    raw_indep,
-                    raw_epistatic,
-                    mpnn,
-                    hoisted_coeffs,
-                });
-                BatchMpnnOrMsaTotals {
-                    fused_total: adj.adj_indep + adj.adj_epi,
-                    effective_msa_epi: adj.effective_msa_epi,
-                    parent_epi_gating: adj.parent_epi_gating,
-                    mpnn_raw_nats: adj.mpnn_raw_nats.is_finite().then_some(adj.mpnn_raw_nats),
-                }
-            }
-            None => BatchMpnnOrMsaTotals {
-                fused_total: raw_indep + raw_epistatic,
-                effective_msa_epi: raw_epistatic,
-                parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
-                mpnn_raw_nats: None,
-            },
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn adjust_batch_scores_with_mpnn(
-        &self,
-        at_col: &[Option<Residue>],
-        raw_indep: f32,
-        raw_epistatic: f32,
-        mpnn: BatchMpnnContext<'_>,
-    ) -> TestMpnnAdjustedScores {
-        let out = self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
-            at_col,
-            parent_at_col: None,
-            raw_indep,
-            raw_epistatic,
-            mpnn,
-            hoisted_coeffs: None,
-        });
-        TestMpnnAdjustedScores {
-            adj_indep: out.adj_indep,
-            adj_epi: out.adj_epi,
-            mpnn_raw_nats: out.mpnn_raw_nats,
-        }
-    }
-
-    /// Evaluates the fused single-site contribution to `composite_score` for an MSA-covered
-    /// substitution (`INV-BATCH-DISPLAY-COHERENCE-1`), matching `combine_single_site`,
-    /// `adjust_batch_scores_with_mpnn_hoisted`, and `scan_windowed_dms_with_options` bit-for-bit.
-    pub(super) fn fused_single_site_delta_e_for_defect(
+    /// Evaluates the pure analytical MSA single-site contribution to `composite_score` for an
+    /// MSA-covered substitution (`INV-BATCH-DISPLAY-COHERENCE-1`).
+    pub(super) fn msa_single_site_delta_e_for_defect(
         &self,
         col_idx: usize,
         ref_aa: Residue,
         cand_aa: Residue,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
-    ) -> FusedSingleSiteDefect {
+    ) -> f32 {
         let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
         let (pi, pe) = self.site_delta_e_parts(col_idx, ref_aa);
-        let rel_indep = ci - pi;
-        let rel_epi = ce - pe;
-        let Some(mpnn) = mpnn_context else {
-            return FusedSingleSiteDefect {
-                delta_bits: rel_indep + rel_epi,
-                has_3d_site: false,
-            };
-        };
-        match self.resolve_dms_site_fusion(Some(mpnn), col_idx) {
-            DmsSiteFusion::MsaOnly => FusedSingleSiteDefect {
-                delta_bits: rel_indep + rel_epi,
-                has_3d_site: false,
-            },
-            DmsSiteFusion::UnmodeledIdrIn3d(base) => FusedSingleSiteDefect {
-                delta_bits: base.msa_eff * rel_indep + base.msa_eff_epi() * rel_epi,
-                has_3d_site: false,
-            },
-            DmsSiteFusion::Mapped3d(col) => {
-                match mpnn_relative_ddg(col.row, ref_aa, cand_aa).into_finite() {
-                    Some(ddg) => {
-                        let terms = col.scale.asymmetric_terms_from_baseline(
-                            col.baseline,
-                            rel_indep,
-                            rel_epi,
-                            ddg,
-                        );
-                        let fused = (terms.msa_eff_indep * rel_indep
-                            + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
-                            + terms.msa_eff_epi * rel_epi;
-                        FusedSingleSiteDefect {
-                            delta_bits: fused,
-                            has_3d_site: true,
-                        }
-                    }
-                    None => FusedSingleSiteDefect {
-                        delta_bits: rel_indep + rel_epi,
-                        has_3d_site: false,
-                    },
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn resolve_batch_site_fusion_baseline(
-        &self,
-        inp: &BatchMpnnAdjustInput<'_>,
-        col_idx: usize,
-        atom_idx: usize,
-    ) -> SiteFusionBaseline {
-        if let Some(b) = inp
-            .hoisted_coeffs
-            .and_then(|slice| slice.get(col_idx).copied())
-        {
-            return b;
-        }
-        let site_rel = inp
-            .mpnn
-            .atom_reliability
-            .and_then(|rel| rel.get(atom_idx).copied());
-        let col_cons = self.column_conservation(col_idx);
-        let cofactor_blind = inp.mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
-        inp.mpnn
-            .scale
-            .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
-    }
-
-    #[inline]
-    fn resolve_batch_unmodeled_baseline(
-        &self,
-        inp: &BatchMpnnAdjustInput<'_>,
-        col_idx: usize,
-    ) -> SiteFusionBaseline {
-        if let Some(b) = inp
-            .hoisted_coeffs
-            .and_then(|slice| slice.get(col_idx).copied())
-        {
-            return b;
-        }
-        inp.mpnn
-            .scale
-            .unmodeled_site_fusion_baseline(self.column_conservation(col_idx))
-    }
-
-    fn adjust_batch_scores_with_mpnn_hoisted(
-        &self,
-        inp: BatchMpnnAdjustInput<'_>,
-    ) -> BatchMpnnAdjustOutcome {
-        let len = self.centroid_residues.len().min(inp.at_col.len());
-        let mut acc = BatchMpnnAdjustAccum::default();
-        for (col_idx, &opt_aa) in inp.at_col.iter().enumerate().take(len) {
-            let Some(cand_aa) = opt_aa else {
-                if inp
-                    .parent_at_col
-                    .and_then(|p| p.get(col_idx).copied())
-                    .flatten()
-                    .is_some()
-                {
-                    acc.parent_diff_has_active_epi = true;
-                }
-                continue;
-            };
-            self.accumulate_batch_mpnn_column(&inp, col_idx, cand_aa, &mut acc);
-        }
-        acc.finalize(
-            inp.raw_indep,
-            inp.raw_epistatic,
-            inp.parent_at_col.is_some(),
-        )
-    }
-
-    fn accumulate_batch_mpnn_column(
-        &self,
-        inp: &BatchMpnnAdjustInput<'_>,
-        col_idx: usize,
-        cand_aa: Residue,
-        acc: &mut BatchMpnnAdjustAccum,
-    ) {
-        let cent_aa = self.centroid_residues[col_idx];
-        let parent_opt = inp
-            .parent_at_col
-            .and_then(|p| p.get(col_idx).copied())
-            .flatten();
-        if inp.parent_at_col.is_some() && parent_opt.is_none() {
-            acc.parent_diff_has_active_epi = true;
-        }
-        let ref_aa = parent_opt.unwrap_or(cent_aa);
-        let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
-        let (ri, re) = self.site_delta_e_parts(col_idx, cent_aa);
-        let (pi, pe) = if ref_aa == cent_aa {
-            (ri, re)
-        } else {
-            self.site_delta_e_parts(col_idx, ref_aa)
-        };
-        let (base_indep, base_epi) = (pi - ri, pe - re);
-        let (rel_indep, rel_epi) = (ci - pi, ce - pe);
-        acc.sum_all_site_epi += ce - re;
-
-        let is_canonical_sub = cand_aa != cent_aa && canonical_aa_index(cand_aa).is_some();
-        let is_ref_sub = cand_aa != ref_aa && canonical_aa_index(cand_aa).is_some();
-        let parent_differs = parent_opt.is_some_and(|p_aa| cand_aa != p_aa);
-        if is_canonical_sub {
-            acc.total_sub_sites += 1;
-        }
-        if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
-            && inp.mpnn.is_template_mismatched_atom(atom_idx)
-        {
-            // Modeled template atom carries a mutant crystal residue (`template_aa != wt_parent_aa`):
-            // abstain cleanly from MPNN scoring while keeping pure unattenuated MSA scoring intact
-            // (`msa_eff = 1.0`, `epi_fold_conf = 1.0`, `0.0` MPNN adjustment).
-            if is_canonical_sub || is_ref_sub || parent_differs {
-                acc.record_active_epi(is_canonical_sub, parent_differs);
-            }
-            return;
-        }
-        if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
-            && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
-        {
-            let ddg = match mpnn_relative_ddg(row, ref_aa, cand_aa) {
-                MpnnRelativeDdg::NonCanonicalResidue => {
-                    if parent_differs {
-                        acc.parent_diff_has_active_epi = true;
-                    }
-                    return;
-                }
-                MpnnRelativeDdg::NonFiniteTensor => {
-                    acc.mpnn_poisoned = true;
-                    if parent_differs {
-                        acc.parent_diff_has_active_epi = true;
-                    }
-                    return;
-                }
-                MpnnRelativeDdg::Finite(d) => d,
-            };
-            if !is_canonical_sub && !is_ref_sub && ddg == 0.0 {
-                return;
-            }
-            let base = self.resolve_batch_site_fusion_baseline(inp, col_idx, atom_idx);
-            let terms = inp
-                .mpnn
-                .scale
-                .asymmetric_terms_from_baseline(base, rel_indep, rel_epi, ddg);
-            if is_canonical_sub {
-                acc.mapped_sub_sites += 1;
-                acc.sum_mapped_w_base += 1.0 - base.msa_eff;
-                acc.sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
-            }
-            acc.mpnn_raw_nats += ddg;
-            acc.indep_adjust += (base.msa_eff - 1.0) * base_indep
-                + (terms.msa_eff_indep - 1.0) * rel_indep
-                + terms.w_eff * (inp.mpnn.scale.alpha * terms.ddg_eff);
-            acc.epi_site_adjust +=
-                (base.msa_eff_epi() - 1.0) * base_epi + (terms.msa_eff_epi - 1.0) * rel_epi;
-            if base.msa_eff_epi() == 0.0 {
-                acc.zero_gated_site_epi += base_epi;
-            }
-            if terms.msa_eff_epi == 0.0 {
-                acc.zero_gated_site_epi += rel_epi;
-            } else {
-                acc.record_active_epi(is_canonical_sub, parent_differs);
-            }
-        } else if is_canonical_sub || is_ref_sub {
-            // Genuinely unmodeled IDR column inside active MsaPlusMpnn3d
-            // (`INV-KI08-IDR-FUSION-SCALE-1`, `INV-KI08-5WAY-SSOT-PARITY-3`,
-            // `INV-BATCH-DISPLAY-COHERENCE-1`).
-            let base = self.resolve_batch_unmodeled_baseline(inp, col_idx);
-            acc.indep_adjust += (base.msa_eff - 1.0) * (base_indep + rel_indep);
-            acc.epi_site_adjust += (base.msa_eff_epi() - 1.0) * (base_epi + rel_epi);
-            if base.msa_eff_epi() == 0.0 {
-                acc.zero_gated_site_epi += base_epi + rel_epi;
-            } else {
-                acc.record_active_epi(is_canonical_sub, parent_differs);
-            }
-        } else if parent_differs {
-            acc.parent_diff_has_active_epi = true;
-        }
+        (ci - pi) + (ce - pe)
     }
 
     fn outlier_core_outcome(
@@ -1767,9 +1183,7 @@ impl HoistedClusterEpistasisTable {
             mutated_sites: 0,
             pure_msa_indep: 0.0,
             effective_msa_epi: 0.0,
-            parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
             fused_total: 0.0,
-            mpnn_raw_nats: None,
             indel_indep_bits: 0.0,
             indel_events: Vec::new(),
             ultraconserved_violations: 0,
@@ -1916,20 +1330,11 @@ impl HoistedClusterEpistasisTable {
                 )
             })
             .flatten();
-        let totals = self.resolve_batch_candidate_totals(
-            is_unaligned_outlier,
-            &scratch.at_col_buf,
-            scan.delta_e_indep,
-            scan.delta_e_epistatic,
-            ctx,
-        );
         CandidateCoreOutcome {
             mutated_sites: scan.total_mutated_positions,
             pure_msa_indep: scan.delta_e_indep,
-            effective_msa_epi: totals.effective_msa_epi,
-            parent_epi_gating: totals.parent_epi_gating,
-            fused_total: totals.fused_total,
-            mpnn_raw_nats: totals.mpnn_raw_nats,
+            effective_msa_epi: scan.delta_e_epistatic,
+            fused_total: scan.delta_e_indep + scan.delta_e_epistatic,
             indel_indep_bits: scan.indel_delta_e,
             indel_events: scan.indel_events,
             ultraconserved_violations: scan.ultraconserved_violations,
@@ -1940,32 +1345,6 @@ impl HoistedClusterEpistasisTable {
             stripped_c_cassette: stripped.stripped_c_cassette,
             primary_edit,
         }
-    }
-
-    fn resolve_batch_candidate_totals(
-        &self,
-        is_unaligned_outlier: bool,
-        at_col: &[Option<Residue>],
-        delta_e_indep: f32,
-        delta_e_epistatic: f32,
-        ctx: &BatchCandidateEvalCtx<'_>,
-    ) -> BatchMpnnOrMsaTotals {
-        if is_unaligned_outlier {
-            return BatchMpnnOrMsaTotals {
-                fused_total: delta_e_indep + delta_e_epistatic,
-                effective_msa_epi: delta_e_epistatic,
-                parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
-                mpnn_raw_nats: None,
-            };
-        }
-        self.evaluate_batch_mpnn_or_msa_totals(
-            at_col,
-            ctx.validated_parent.map(|p| p.at_col.as_slice()),
-            delta_e_indep,
-            delta_e_epistatic,
-            ctx.mpnn_context,
-            ctx.hoisted_mpnn_coeffs,
-        )
     }
 
     fn evaluate_batch_candidate_with_scratch(
@@ -2000,9 +1379,7 @@ impl HoistedClusterEpistasisTable {
             mutated_sites: core.mutated_sites,
             pure_msa_indep: core.pure_msa_indep,
             effective_msa_epi: core.effective_msa_epi,
-            parent_epi_gating: core.parent_epi_gating,
             fused_total: core.fused_total,
-            mpnn_raw_nats: core.mpnn_raw_nats,
             indel_indep_bits: core.indel_indep_bits,
             indel_events: core.indel_events,
             ultraconserved_violations: core.ultraconserved_violations,
@@ -2094,7 +1471,6 @@ struct BatchScoreAnchor {
     pure_msa_indep: f32,
     effective_msa_epi: f32,
     fused_total: f32,
-    mpnn_raw_nats: Option<f32>,
 }
 
 pub(super) fn median_f32_slice(mut vals: Vec<f32>) -> Option<f32> {
@@ -2137,17 +1513,10 @@ fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<Batch
             .collect(),
     )
     .unwrap_or(0.0);
-    let mpnn_raw_nats = candidates
-        .iter()
-        .filter(|c| c.outlier_kind.is_none())
-        .map(|c| c.mpnn_raw_nats.filter(|v| v.is_finite()))
-        .collect::<Option<Vec<f32>>>()
-        .and_then(median_f32_slice);
     Some(BatchScoreAnchor {
         pure_msa_indep,
         effective_msa_epi,
         fused_total,
-        mpnn_raw_nats,
     })
 }
 
@@ -2162,7 +1531,6 @@ fn anchor_from_parent(parent: &EvaluatedBatchParent) -> BatchScoreAnchor {
         pure_msa_indep: parent.pure_msa_indep,
         effective_msa_epi: parent.effective_msa_epi,
         fused_total: parent.fused_total,
-        mpnn_raw_nats: parent.mpnn_raw_nats,
     }
 }
 
@@ -2240,7 +1608,6 @@ fn resolve_batch_mode_and_anchor(
                             pure_msa_indep: first.pure_msa_indep,
                             effective_msa_epi: first.effective_msa_epi,
                             fused_total: first.fused_total,
-                            mpnn_raw_nats: first.mpnn_raw_nats,
                         }),
                         auto_anchor_cand_idx: Some(first_idx),
                     };
@@ -2359,7 +1726,7 @@ fn masked_anchor_for_cand(
     let any_deleted_nonzero = (0..len).any(|col_idx| {
         if anchor_at_col[col_idx].is_some() && cand_at_col[col_idx].is_none() {
             let b = mask.col_baselines[col_idx];
-            b.pure_indep != 0.0 || b.eff_epi != 0.0 || b.fused != 0.0 || b.mpnn_raw_nats != 0.0
+            b.pure_indep != 0.0 || b.eff_epi != 0.0 || b.fused != 0.0
         } else {
             false
         }
@@ -2377,7 +1744,6 @@ fn masked_anchor_for_cand(
                 pure_msa_indep: full_anchor.pure_msa_indep + indel_delta,
                 effective_msa_epi: full_anchor.effective_msa_epi,
                 fused_total: full_anchor.fused_total + indel_delta,
-                mpnn_raw_nats: full_anchor.mpnn_raw_nats,
             },
             retained_indel_bits: masked_indel.retained_indel_bits,
         };
@@ -2385,14 +1751,12 @@ fn masked_anchor_for_cand(
     let mut pure_indep = 0.0_f32;
     let mut eff_epi = 0.0_f32;
     let mut fused = 0.0_f32;
-    let mut mpnn_nats = 0.0_f32;
     for col_idx in 0..len {
         if anchor_at_col[col_idx].is_some() && cand_at_col[col_idx].is_some() {
             let b = mask.col_baselines[col_idx];
             pure_indep += b.pure_indep;
             eff_epi += b.eff_epi;
             fused += b.fused;
-            mpnn_nats += b.mpnn_raw_nats;
         }
     }
     MaskedBatchScoreAnchor {
@@ -2400,36 +1764,25 @@ fn masked_anchor_for_cand(
             pure_msa_indep: pure_indep + masked_indel.retained_indel_bits,
             effective_msa_epi: eff_epi,
             fused_total: fused + masked_indel.retained_indel_bits,
-            mpnn_raw_nats: full_anchor.mpnn_raw_nats.map(|_| mpnn_nats),
         },
         retained_indel_bits: masked_indel.retained_indel_bits,
     }
 }
 
-/// Named 4-axis return ADT for [`compute_parent_anchored_axis_scores`], eliminating positional
-/// tuple transposition risk across MSA independent, MSA epistatic, MPNN 3D, and composite axes.
+/// Named 4-axis return ADT for [`compute_parent_anchored_axis_scores`] and `PVVEP05` batch
+/// leaderboard assembly, eliminating positional tuple transposition risk across MSA independent,
+/// MSA epistatic, 3D structural, and composite axes.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub(super) struct ParentAnchoredAxisScores {
-    pub(super) msa_delta_e: Option<f32>,
-    pub(super) delta_e_epistatic: Option<f32>,
-    pub(super) mpnn_3d_delta_e: Option<f32>,
-    pub(super) composite_score: Option<f32>,
-}
-
-/// Named return ADT for [`HoistedClusterEpistasisTable::evaluate_batch_mpnn_or_msa_totals`],
-/// pairing fused composite total, effective MSA epistasis, parent gating classifier, and raw
-/// finite MPNN nats without positional tuple ambiguity.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(super) struct BatchMpnnOrMsaTotals {
-    pub(super) fused_total: f32,
-    pub(super) effective_msa_epi: f32,
-    pub(super) parent_epi_gating: BatchParentEpiGating,
-    pub(super) mpnn_raw_nats: Option<f32>,
+pub struct ParentAnchoredAxisScores {
+    pub msa_delta_e: Option<f32>,
+    pub delta_e_epistatic: Option<f32>,
+    pub struct3d_delta_e: Option<f32>,
+    pub composite_score: Option<f32>,
 }
 
 /// Validates batch candidate slice bounds (`1..=MAX_CONSTRUCT_BATCH_SIZE`) identically across
-/// MSA/MSA+MPNN and orphan `Mpnn3dOnly` batch evaluators.
-pub(super) fn validate_batch_construct_seqs(construct_seqs: &[String]) -> anyhow::Result<()> {
+/// analytical MSA and neural `PVVEP05` batch evaluators.
+pub fn validate_batch_construct_seqs(construct_seqs: &[String]) -> anyhow::Result<()> {
     if construct_seqs.is_empty() {
         anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
     }
@@ -2443,14 +1796,14 @@ pub(super) fn validate_batch_construct_seqs(construct_seqs: &[String]) -> anyhow
 }
 
 /// Detects whether any `Scored` batch entry mutates `>= 2` sites, returning
-/// [`BatchMultiMutantMode::PairwiseCoupled`] when Potts pairwise couplings were evaluated on at
-/// least one `ParentAnchored` multi-mutant (`INV-3`) and [`BatchMultiMutantMode::AdditiveSingleSite`]
-/// otherwise.
+/// [`BatchMultiMutantMode::PairwiseCoupled`] when pairwise couplings (`PVVEP05` `J_ij` or Potts)
+/// were evaluated on at least one `ParentAnchored` multi-mutant (`INV-3`) and
+/// [`BatchMultiMutantMode::AdditiveSingleSite`] otherwise.
 #[inline]
 #[must_use]
-pub(super) fn detect_batch_multi_mutant_mode(
+pub fn detect_batch_multi_mutant_mode(
     entries: &[ConstructBatchRankEntry],
-    potts_coupled_active: bool,
+    pairwise_coupled_active: bool,
 ) -> Option<BatchMultiMutantMode> {
     let has_multi = entries
         .iter()
@@ -2458,7 +1811,7 @@ pub(super) fn detect_batch_multi_mutant_mode(
     if !has_multi {
         return None;
     }
-    Some(if potts_coupled_active {
+    Some(if pairwise_coupled_active {
         BatchMultiMutantMode::PairwiseCoupled
     } else {
         BatchMultiMutantMode::AdditiveSingleSite
@@ -2466,19 +1819,9 @@ pub(super) fn detect_batch_multi_mutant_mode(
 }
 
 #[inline]
-pub(super) fn clean_zero_f32(v: f32) -> f32 {
+#[must_use]
+pub fn clean_zero_f32(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
-}
-
-#[inline]
-pub(super) fn subtract_finite_mpnn_nats(
-    cand_nats: Option<f32>,
-    anchor_nats: Option<f32>,
-) -> Option<f32> {
-    let raw = cand_nats.filter(|v| v.is_finite())?;
-    let anc = anchor_nats.filter(|v| v.is_finite())?;
-    let diff = raw - anc;
-    diff.is_finite().then(|| clean_zero_f32(diff))
 }
 
 #[derive(Copy, Clone)]
@@ -2487,8 +1830,6 @@ struct BatchRankBuildCtx<'a> {
     anchor: Option<BatchScoreAnchor>,
     auto_anchor_cand_idx: Option<usize>,
     parent_frame: Option<&'a ParentConstructFrame<'a>>,
-    mpnn_context: Option<BatchMpnnContext<'a>>,
-    hoisted_mpnn_coeffs: Option<&'a [SiteFusionBaseline]>,
     site_track: Option<&'a PerResidue3dSiteTrack>,
     expressed_parent_mono_da: Option<f64>,
     disulfide_redox: DisulfideRedoxState,
@@ -2499,14 +1840,14 @@ struct BatchRankBuildCtx<'a> {
 
 #[inline]
 #[must_use]
-pub(super) fn monoisotopic_mass_da_for_residues(residues: &[Residue]) -> Option<f64> {
+pub fn monoisotopic_mass_da_for_residues(residues: &[Residue]) -> Option<f64> {
     crate::biophysics::ElementalFormula::from_residues(residues)
         .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da)
 }
 
 #[inline]
 #[must_use]
-pub(super) fn compute_delta_mass_da_from_mono_with_redox(
+pub fn compute_delta_mass_da_from_mono_with_redox(
     cand_mono_da: Option<f64>,
     expressed_parent_mono_da: Option<f64>,
     broken_intrachain_disulfides: u16,
@@ -2524,7 +1865,7 @@ pub(super) fn compute_delta_mass_da_from_mono_with_redox(
 
 #[inline]
 #[must_use]
-pub(super) fn compute_cand_delta_mass_da_with_redox(
+pub fn compute_cand_delta_mass_da_with_redox(
     cand_raw: &[Residue],
     expressed_parent_mono_da: Option<f64>,
     broken_intrachain_disulfides: u16,
@@ -2540,7 +1881,7 @@ pub(super) fn compute_cand_delta_mass_da_with_redox(
 
 #[inline]
 #[must_use]
-pub(super) fn compute_cand_delta_mass_da(
+pub fn compute_cand_delta_mass_da(
     cand_raw: &[Residue],
     expressed_parent_mono_da: Option<f64>,
 ) -> Option<f64> {
@@ -2555,21 +1896,22 @@ pub(super) fn compute_cand_delta_mass_da(
 /// Parent raw/cargo coordinate frame bounds for bounded `RM-171` site-context formatting and
 /// 3D structural-guard detection.
 #[derive(Copy, Clone, Debug)]
-pub(super) struct SiteTrackFrameSpan {
-    pub(super) raw_parent_len: usize,
-    pub(super) cargo_offset0: usize,
-    pub(super) cargo_len: usize,
+pub struct SiteTrackFrameSpan {
+    pub raw_parent_len: usize,
+    pub cargo_offset0: usize,
+    pub cargo_len: usize,
 }
 
 /// Unified bounded `RM-171` site-context string and 1-byte [`EffectClassStructuralGuards`] flags
 /// for a `ParentAnchored` batch entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct BatchSiteAnnotation {
-    pub(super) site: Option<String>,
-    pub(super) guards: EffectClassStructuralGuards,
+pub struct BatchSiteAnnotation {
+    pub site: Option<String>,
+    pub guards: EffectClassStructuralGuards,
 }
 
-pub(super) fn resolve_batch_site_annotation(
+#[must_use]
+pub fn resolve_batch_site_annotation(
     site_track: Option<&PerResidue3dSiteTrack>,
     events: &[super::site_context::ConstructMutationEvent],
     mutated_sites: u16,
@@ -2597,7 +1939,7 @@ pub(super) fn resolve_batch_site_annotation(
 /// Canonical fail-closed status when a mutated/non-finite candidate has no finite composite score.
 #[inline]
 #[must_use]
-pub(super) const fn fallback_unscored_batch_status(
+pub const fn fallback_unscored_batch_status(
     unscored_positions: &[ConstructPos1],
 ) -> BatchVariantStatus {
     if unscored_positions.is_empty() {
@@ -2607,34 +1949,35 @@ pub(super) const fn fallback_unscored_batch_status(
     }
 }
 
-pub(super) struct UnscoredBatchEntrySpec {
-    pub(super) construct_idx: u16,
-    pub(super) construct_label: String,
-    pub(super) status: BatchVariantStatus,
-    pub(super) mutated_sites: u16,
-    pub(super) ultraconserved_violations: u16,
-    pub(super) unscored_positions: Vec<ConstructPos1>,
-    pub(super) delta_mass_da: Option<f64>,
-    pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
-    pub(super) has_template_mismatch_abstained: bool,
-    pub(super) site_annotation: BatchSiteAnnotation,
+pub struct UnscoredBatchEntrySpec {
+    pub construct_idx: u16,
+    pub construct_label: String,
+    pub status: BatchVariantStatus,
+    pub mutated_sites: u16,
+    pub ultraconserved_violations: u16,
+    pub unscored_positions: Vec<ConstructPos1>,
+    pub delta_mass_da: Option<f64>,
+    pub unmodeled_3d_sites: Vec<ConstructPos1>,
+    pub has_template_mismatch_abstained: bool,
+    pub site_annotation: BatchSiteAnnotation,
 }
 
-pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> ConstructBatchRankEntry {
-    let mpnn_3d_status = if spec.status.is_outlier() {
+#[must_use]
+pub fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> ConstructBatchRankEntry {
+    let struct3d_status = if spec.status.is_outlier() {
         None
     } else if spec.site_annotation.guards.hits_covalent_ptm_gap() {
-        Some(BatchMpnn3dStatus::CovalentPtmGap)
+        Some(BatchStruct3dStatus::CovalentPtmGap)
     } else if !spec.unmodeled_3d_sites.is_empty() {
-        Some(BatchMpnn3dStatus::UnmodeledBackboneGap)
+        Some(BatchStruct3dStatus::UnmodeledBackboneGap)
     } else if spec.has_template_mismatch_abstained {
-        Some(BatchMpnn3dStatus::TemplateMismatchAbstained)
+        Some(BatchStruct3dStatus::TemplateMismatchAbstained)
     } else {
         None
     };
     let unmodeled_3d_sites = if matches!(
-        mpnn_3d_status,
-        Some(BatchMpnn3dStatus::CovalentPtmGap | BatchMpnn3dStatus::UnmodeledBackboneGap)
+        struct3d_status,
+        Some(BatchStruct3dStatus::CovalentPtmGap | BatchStruct3dStatus::UnmodeledBackboneGap)
     ) {
         spec.unmodeled_3d_sites
     } else {
@@ -2652,7 +1995,7 @@ pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> Constru
         composite_score: None,
         msa_delta_e: None,
         delta_e_epistatic: None,
-        mpnn_3d_delta_e: None,
+        struct3d_delta_e: None,
         ultraconserved_violations: spec.ultraconserved_violations,
         effect_class: None,
         unscored_positions: spec.unscored_positions,
@@ -2660,7 +2003,7 @@ pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> Constru
         site,
         delta_mass_da: spec.delta_mass_da,
         breaks_3d_disulfide: false,
-        mpnn_3d_status,
+        struct3d_status,
         unmodeled_3d_sites,
     }
 }
@@ -2678,32 +2021,33 @@ pub(super) struct VariantVerdict {
 }
 
 /// Cohesive specification for assembling a `Scored` [`ConstructBatchRankEntry`] shared across
-/// MSA/MSA+MPNN (`batch_eval.rs`) and orphan 3D-only MPNN (`mpnn_ensemble.rs`).
-pub(super) struct ScoredBatchEntrySpec {
-    pub(super) construct_idx: u16,
-    pub(super) construct_label: String,
-    pub(super) ranking_mode: BatchRankingMode,
-    pub(super) mutated_sites: u16,
-    pub(super) scored_edit_count: u16,
-    pub(super) scores: ParentAnchoredAxisScores,
-    pub(super) ultraconserved_violations: u16,
-    pub(super) effect_class: Option<MutationalEffectClass>,
-    pub(super) unscored_positions: Vec<ConstructPos1>,
-    pub(super) primary_edit: Option<PrimaryEditCandidate>,
-    pub(super) disulfide_break_site: Option<DisulfideBreakSite>,
-    pub(super) site_annotation: BatchSiteAnnotation,
-    pub(super) delta_mass_da: Option<f64>,
-    pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
-    pub(super) has_template_mismatch_abstained: bool,
+/// analytical MSA (`batch_eval.rs`) and neural `PVVEP05` batch evaluation.
+pub struct ScoredBatchEntrySpec {
+    pub construct_idx: u16,
+    pub construct_label: String,
+    pub ranking_mode: BatchRankingMode,
+    pub mutated_sites: u16,
+    pub scored_edit_count: u16,
+    pub scores: ParentAnchoredAxisScores,
+    pub ultraconserved_violations: u16,
+    pub effect_class: Option<MutationalEffectClass>,
+    pub unscored_positions: Vec<ConstructPos1>,
+    pub primary_edit: Option<PrimaryEditCandidate>,
+    pub disulfide_break_site: Option<DisulfideBreakSite>,
+    pub site_annotation: BatchSiteAnnotation,
+    pub delta_mass_da: Option<f64>,
+    pub unmodeled_3d_sites: Vec<ConstructPos1>,
+    pub has_template_mismatch_abstained: bool,
 }
 
-pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRankEntry {
-    let mpnn_3d_status = if spec.site_annotation.guards.hits_covalent_ptm_gap() {
-        Some(BatchMpnn3dStatus::CovalentPtmGap)
+#[must_use]
+pub fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRankEntry {
+    let struct3d_status = if spec.site_annotation.guards.hits_covalent_ptm_gap() {
+        Some(BatchStruct3dStatus::CovalentPtmGap)
     } else if !spec.unmodeled_3d_sites.is_empty() {
-        Some(BatchMpnn3dStatus::UnmodeledBackboneGap)
+        Some(BatchStruct3dStatus::UnmodeledBackboneGap)
     } else if spec.has_template_mismatch_abstained {
-        Some(BatchMpnn3dStatus::TemplateMismatchAbstained)
+        Some(BatchStruct3dStatus::TemplateMismatchAbstained)
     } else {
         None
     };
@@ -2731,7 +2075,7 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
         && spec.scored_edit_count == 1
         && let (Some(pe), Some(comp)) = (spec.primary_edit, composite_score)
     {
-        Some(pe.with_resolved_verdict_score(comp, spec.scores.mpnn_3d_delta_e))
+        Some(pe.with_resolved_verdict_score(comp, spec.scores.struct3d_delta_e))
     } else {
         spec.primary_edit
     };
@@ -2750,7 +2094,7 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
         composite_score: verdict.composite_score,
         msa_delta_e: spec.scores.msa_delta_e,
         delta_e_epistatic: spec.scores.delta_e_epistatic,
-        mpnn_3d_delta_e: spec.scores.mpnn_3d_delta_e,
+        struct3d_delta_e: spec.scores.struct3d_delta_e,
         ultraconserved_violations: spec.ultraconserved_violations,
         effect_class: verdict.effect_class,
         unscored_positions: spec.unscored_positions,
@@ -2758,7 +2102,7 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
         site: spec.site_annotation.site,
         delta_mass_da: spec.delta_mass_da,
         breaks_3d_disulfide: verdict.breaks_3d_disulfide,
-        mpnn_3d_status,
+        struct3d_status,
         unmodeled_3d_sites: spec.unmodeled_3d_sites,
     }
 }
@@ -2768,61 +2112,28 @@ fn compute_parent_anchored_axis_scores(
     diff: &super::batch_frame::ConstructDiffOutcome,
     eff_anchor: Option<BatchScoreAnchor>,
     potts: CandidatePottsContribution,
-    has_mpnn_context: bool,
 ) -> ParentAnchoredAxisScores {
     if diff.mutated_sites == 0 {
         return ParentAnchoredAxisScores {
             msa_delta_e: Some(0.0),
             delta_e_epistatic: Some(0.0),
-            mpnn_3d_delta_e: has_mpnn_context.then_some(0.0),
+            struct3d_delta_e: None,
             composite_score: Some(0.0),
         };
     }
-    let (anc_indep, anc_epi, anc_fused, anc_mpnn) = eff_anchor.map_or((0.0, 0.0, 0.0, None), |a| {
-        (
-            a.pure_msa_indep,
-            a.effective_msa_epi,
-            a.fused_total,
-            a.mpnn_raw_nats,
-        )
+    let (anc_indep, anc_epi, anc_fused) = eff_anchor.map_or((0.0, 0.0, 0.0), |a| {
+        (a.pure_msa_indep, a.effective_msa_epi, a.fused_total)
     });
     let msa_delta_e =
         (diff.s_msa_count > 0).then(|| clean_zero_f32(cand.pure_msa_indep - anc_indep));
-    let delta_e_epistatic = (diff.s_msa_count > 0).then(|| {
-        let site_epi_delta = if matches!(
-            cand.parent_epi_gating,
-            BatchParentEpiGating::AllParentDiffsZeroGated
-        ) && diff
-            .events
-            .iter()
-            .all(|e| matches!(e, super::site_context::ConstructMutationEvent::Sub { .. }))
-        {
-            0.0
-        } else {
-            clean_zero_f32(cand.effective_msa_epi - anc_epi)
-        };
-        clean_zero_f32(site_epi_delta + potts.delta_j_bits)
-    });
-    let mpnn_3d_delta_e =
-        if !has_mpnn_context || diff.s_3d_count == 0 || diff.mpnn_overhang_poisoned {
-            None
-        } else if diff.s_msa_count == 0 {
-            diff.overhang_mpnn_nats
-                .is_finite()
-                .then(|| clean_zero_f32(diff.overhang_mpnn_nats))
-        } else {
-            subtract_finite_mpnn_nats(
-                cand.mpnn_raw_nats.map(|v| v + diff.overhang_mpnn_nats),
-                anc_mpnn,
-            )
-        };
-    let raw_comp =
-        (cand.fused_total - anc_fused) + potts.composite_delta_bits + diff.overhang_composite_bits;
+    let delta_e_epistatic = (diff.s_msa_count > 0)
+        .then(|| clean_zero_f32((cand.effective_msa_epi - anc_epi) + potts.delta_j_bits));
+    let raw_comp = (cand.fused_total - anc_fused) + potts.delta_j_bits;
     let composite_score = raw_comp.is_finite().then(|| clean_zero_f32(raw_comp));
     ParentAnchoredAxisScores {
         msa_delta_e,
         delta_e_epistatic,
-        mpnn_3d_delta_e,
+        struct3d_delta_e: None,
         composite_score,
     }
 }
@@ -2831,32 +2142,19 @@ fn compute_parent_anchored_axis_scores(
 fn classify_parent_anchored_entry_effect(
     composite_score: f32,
     scores: ParentAnchoredAxisScores,
-    diff: &super::batch_frame::ConstructDiffOutcome,
     site_guards: EffectClassStructuralGuards,
-    has_mpnn_context: bool,
 ) -> MutationalEffectClass {
-    let fitness_source = if diff.s_msa_count == 0 && diff.s_3d_count > 0 {
-        FitnessSource::Mpnn3dOnly
-    } else if has_mpnn_context {
-        FitnessSource::MsaPlusMpnn3d
-    } else {
-        FitnessSource::MsaOnly
-    };
     let msa_total_delta_e = match (scores.msa_delta_e, scores.delta_e_epistatic) {
         (Some(indep), Some(epi)) => Some(indep + epi),
         (Some(indep), None) => Some(indep),
         _ => None,
     };
-    let mut guards = site_guards;
-    if has_mpnn_context && !diff.unmodeled_3d_sites.is_empty() {
-        guards = guards.with_unmodeled_3d_gap();
-    }
     MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score,
         msa_total_delta_e,
-        mpnn_3d_delta_e: scores.mpnn_3d_delta_e,
-        fitness_source,
-        guards,
+        struct3d_delta_e: scores.struct3d_delta_e,
+        fitness_source: FitnessSource::AnalyticalMsaFallback,
+        guards: site_guards,
     })
 }
 
@@ -2877,8 +2175,8 @@ fn unscored_parent_anchored_entry(
             ultraconserved_violations,
             unscored_positions: diff.unscored_positions,
             delta_mass_da: (!status.is_outlier()).then_some(delta_mass_da).flatten(),
-            unmodeled_3d_sites: diff.unmodeled_3d_sites,
-            has_template_mismatch_abstained: diff.has_template_mismatch_abstained,
+            unmodeled_3d_sites: Vec::new(),
+            has_template_mismatch_abstained: false,
             site_annotation,
         }),
         evaluated_potts_multi_sub: false,
@@ -2916,7 +2214,6 @@ fn diff_parent_anchored_cand(
             explicit_alignment,
         },
         frame,
-        ctx.mpnn_context,
         ctx.site_track,
     )
 }
@@ -2959,7 +2256,7 @@ fn build_parent_anchored_entry(
         broken_intrachain_ss,
         ctx.disulfide_redox,
     );
-    if diff.mutated_sites > 0 && diff.s_msa_count == 0 && diff.s_3d_count == 0 {
+    if diff.mutated_sites > 0 && diff.s_msa_count == 0 {
         return unscored_parent_anchored_entry(
             cand,
             diff,
@@ -2971,23 +2268,12 @@ fn build_parent_anchored_entry(
     }
 
     let potts = match (ctx.potts_model, ctx.anchor_mask.anchor_at_col) {
-        (Some(model), Some(anchor_at_col)) if diff.s_msa_count > 0 => table
-            .evaluate_batch_candidate_potts(
-                model,
-                &cand.at_col,
-                anchor_at_col,
-                ctx.mpnn_context,
-                ctx.hoisted_mpnn_coeffs,
-            ),
+        (Some(model), Some(anchor_at_col)) if diff.s_msa_count > 0 => {
+            table.evaluate_batch_candidate_potts(model, &cand.at_col, anchor_at_col)
+        }
         _ => CandidatePottsContribution::default(),
     };
-    let scores = compute_parent_anchored_axis_scores(
-        &cand,
-        &diff,
-        eff_anchor,
-        potts,
-        ctx.mpnn_context.is_some(),
-    );
+    let scores = compute_parent_anchored_axis_scores(&cand, &diff, eff_anchor, potts);
     let Some(composite_score) = scores.composite_score else {
         let status = fallback_unscored_batch_status(&diff.unscored_positions);
         let uc = cand.ultraconserved_violations;
@@ -3003,9 +2289,7 @@ fn build_parent_anchored_entry(
     let effect_class = Some(classify_parent_anchored_entry_effect(
         composite_score,
         scores,
-        &diff,
         site_annotation.guards,
-        ctx.mpnn_context.is_some(),
     ));
     BuiltParentAnchoredEntry {
         entry: scored_batch_rank_entry(ScoredBatchEntrySpec {
@@ -3022,8 +2306,8 @@ fn build_parent_anchored_entry(
             disulfide_break_site: diff.disulfide_break_site,
             site_annotation,
             delta_mass_da,
-            unmodeled_3d_sites: diff.unmodeled_3d_sites,
-            has_template_mismatch_abstained: diff.has_template_mismatch_abstained,
+            unmodeled_3d_sites: Vec::new(),
+            has_template_mismatch_abstained: false,
         }),
         evaluated_potts_multi_sub: potts.evaluated_multi_sub,
     }
@@ -3033,13 +2317,8 @@ fn build_unanchored_or_divergent_entry(
     cand: EvaluatedBatchCandidate,
     ctx: &BatchRankBuildCtx<'_>,
 ) -> ConstructBatchRankEntry {
-    let (anc_indep, anc_epi, anc_fused, anc_mpnn) = ctx.anchor.map_or((0.0, 0.0, 0.0, None), |a| {
-        (
-            a.pure_msa_indep,
-            a.effective_msa_epi,
-            a.fused_total,
-            a.mpnn_raw_nats,
-        )
+    let (anc_indep, anc_epi, anc_fused) = ctx.anchor.map_or((0.0, 0.0, 0.0), |a| {
+        (a.pure_msa_indep, a.effective_msa_epi, a.fused_total)
     });
     let msa_i = clean_zero_f32(cand.pure_msa_indep - anc_indep);
     let msa_e = clean_zero_f32(cand.effective_msa_epi - anc_epi);
@@ -3058,17 +2337,12 @@ fn build_unanchored_or_divergent_entry(
             site_annotation: BatchSiteAnnotation::default(),
         });
     }
-    let mpnn_3d_delta_e = subtract_finite_mpnn_nats(cand.mpnn_raw_nats, anc_mpnn);
     let effect_class = (ctx.ranking_mode == BatchRankingMode::ParentAnchored).then(|| {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: comp,
             msa_total_delta_e: (msa_i.is_finite() && msa_e.is_finite()).then_some(msa_i + msa_e),
-            mpnn_3d_delta_e,
-            fitness_source: if ctx.mpnn_context.is_some() {
-                FitnessSource::MsaPlusMpnn3d
-            } else {
-                FitnessSource::MsaOnly
-            },
+            struct3d_delta_e: None,
+            fitness_source: FitnessSource::AnalyticalMsaFallback,
             guards: EffectClassStructuralGuards::EMPTY,
         })
     });
@@ -3093,7 +2367,7 @@ fn build_unanchored_or_divergent_entry(
         scores: ParentAnchoredAxisScores {
             msa_delta_e: msa_i.is_finite().then_some(msa_i),
             delta_e_epistatic: msa_e.is_finite().then_some(msa_e),
-            mpnn_3d_delta_e,
+            struct3d_delta_e: None,
             composite_score: Some(comp),
         },
         ultraconserved_violations: cand.ultraconserved_violations,
@@ -3152,7 +2426,7 @@ fn build_ranked_batch_entries(
 /// `composite_score DESC` with deterministic tie-breaking, and assigns sequential `Some(1..=K)`
 /// ranks strictly to `BatchVariantStatus::Scored` rows (`None` for `UnscoredOutsideCoverage` /
 /// `Outlier`).
-pub(super) fn sort_and_rank_batch_entries(entries: &mut [ConstructBatchRankEntry]) {
+pub fn sort_and_rank_batch_entries(entries: &mut [ConstructBatchRankEntry]) {
     entries.sort_by(|a, b| {
         a.status
             .sort_rank()
@@ -3198,9 +2472,7 @@ mod batch_eval_tests {
             mutated_sites: 1,
             pure_msa_indep: -3.25,
             effective_msa_epi: -1.75,
-            parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
-            fused_total: -4.5,
-            mpnn_raw_nats: Some(-2.25),
+            fused_total: -5.0,
             indel_indep_bits: 0.0,
             indel_events: Vec::new(),
             ultraconserved_violations: 0,
@@ -3218,8 +2490,7 @@ mod batch_eval_tests {
         let anchor = BatchScoreAnchor {
             pure_msa_indep: -1.0,
             effective_msa_epi: -0.5,
-            fused_total: -1.25,
-            mpnn_raw_nats: Some(-0.25),
+            fused_total: -1.5,
         };
         let no_potts = CandidatePottsContribution::default();
 
@@ -3228,85 +2499,35 @@ mod batch_eval_tests {
             &ConstructDiffOutcome::default(),
             Some(anchor),
             no_potts,
-            true,
         );
         assert_eq!(wt_scores.msa_delta_e, Some(0.0));
         assert_eq!(wt_scores.delta_e_epistatic, Some(0.0));
-        assert_eq!(wt_scores.mpnn_3d_delta_e, Some(0.0));
+        assert_eq!(wt_scores.struct3d_delta_e, None);
         assert_eq!(wt_scores.composite_score, Some(0.0));
 
         let sub_diff = ConstructDiffOutcome {
             mutated_sites: 1,
             s_msa_count: 1,
-            s_3d_count: 1,
-            overhang_composite_bits: -0.5,
-            overhang_mpnn_nats: -0.5,
             events: vec![ConstructMutationEvent::Sub {
                 pos1: ConstructPos1::new(2).expect("pos"),
             }],
             ..ConstructDiffOutcome::default()
         };
-        let scores = compute_parent_anchored_axis_scores(
-            &base_cand,
-            &sub_diff,
-            Some(anchor),
-            no_potts,
-            true,
-        );
+        let scores =
+            compute_parent_anchored_axis_scores(&base_cand, &sub_diff, Some(anchor), no_potts);
         assert_eq!(scores.msa_delta_e, Some(-2.25));
         assert_eq!(scores.delta_e_epistatic, Some(-1.25));
-        assert_eq!(scores.mpnn_3d_delta_e, Some(-2.5));
-        assert_eq!(scores.composite_score, Some(-3.75));
+        assert_eq!(scores.struct3d_delta_e, None);
+        assert_eq!(scores.composite_score, Some(-3.5));
 
-        let zero_gated_cand = EvaluatedBatchCandidate {
-            parent_epi_gating: BatchParentEpiGating::AllParentDiffsZeroGated,
-            ..base_cand
-        };
-        let zero_gated_scores = compute_parent_anchored_axis_scores(
-            &zero_gated_cand,
-            &sub_diff,
-            Some(anchor),
-            no_potts,
-            true,
-        );
-        assert_eq!(zero_gated_scores.delta_e_epistatic, Some(0.0));
-        assert_eq!(zero_gated_scores.msa_delta_e, Some(-2.25));
-
-        // Potts pairwise delta_j_bits must survive AllParentDiffsZeroGated (`INV-3`).
         let potts_contrib = CandidatePottsContribution {
             delta_j_bits: -1.5,
-            composite_delta_bits: -0.75,
             evaluated_multi_sub: true,
         };
-        let zero_gated_potts = compute_parent_anchored_axis_scores(
-            &zero_gated_cand,
-            &sub_diff,
-            Some(anchor),
-            potts_contrib,
-            true,
-        );
-        assert_eq!(zero_gated_potts.delta_e_epistatic, Some(-1.5));
-        assert_eq!(zero_gated_potts.composite_score, Some(-4.5));
-
-        let overhang_diff = ConstructDiffOutcome {
-            mutated_sites: 1,
-            s_msa_count: 0,
-            s_3d_count: 1,
-            overhang_composite_bits: -1.5,
-            overhang_mpnn_nats: -1.125,
-            ..ConstructDiffOutcome::default()
-        };
-        let overhang_scores = compute_parent_anchored_axis_scores(
-            &zero_gated_cand,
-            &overhang_diff,
-            Some(anchor),
-            no_potts,
-            true,
-        );
-        assert_eq!(overhang_scores.msa_delta_e, None);
-        assert_eq!(overhang_scores.delta_e_epistatic, None);
-        assert_eq!(overhang_scores.mpnn_3d_delta_e, Some(-1.125));
-        assert_eq!(overhang_scores.composite_score, Some(-4.75));
+        let potts_scores =
+            compute_parent_anchored_axis_scores(&base_cand, &sub_diff, Some(anchor), potts_contrib);
+        assert_eq!(potts_scores.delta_e_epistatic, Some(-2.75));
+        assert_eq!(potts_scores.composite_score, Some(-5.0));
     }
 
     #[test]
@@ -3380,7 +2601,7 @@ mod batch_eval_tests {
             has_template_mismatch_abstained: false,
             site_annotation: BatchSiteAnnotation::default(),
         });
-        assert_eq!(outlier_entry.mpnn_3d_status, None);
+        assert_eq!(outlier_entry.struct3d_status, None);
         assert!(outlier_entry.unmodeled_3d_sites.is_empty());
     }
 
@@ -3389,21 +2610,21 @@ mod batch_eval_tests {
         label: &str,
         comp: f32,
         msa: Option<f32>,
-        mpnn: Option<f32>,
+        struct3d: Option<f32>,
         guards: EffectClassStructuralGuards,
-        is_mpnn_only: bool,
+        is_3d_only: bool,
     ) -> ConstructBatchRankEntry {
-        let fitness_source = if is_mpnn_only {
-            FitnessSource::Mpnn3dOnly
-        } else if mpnn.is_some() {
-            FitnessSource::MsaPlusMpnn3d
+        let fitness_source = if is_3d_only {
+            FitnessSource::Pvvep3dOnly
+        } else if struct3d.is_some() {
+            FitnessSource::PvvepDual3dEvo
         } else {
-            FitnessSource::MsaOnly
+            FitnessSource::AnalyticalMsaFallback
         };
         let ec = MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: comp,
             msa_total_delta_e: msa,
-            mpnn_3d_delta_e: mpnn,
+            struct3d_delta_e: struct3d,
             fitness_source,
             guards,
         });
@@ -3415,8 +2636,8 @@ mod batch_eval_tests {
             scored_edit_count: u16::from(label != "WT"),
             scores: ParentAnchoredAxisScores {
                 msa_delta_e: msa,
-                delta_e_epistatic: (!is_mpnn_only).then_some(0.0),
-                mpnn_3d_delta_e: mpnn,
+                delta_e_epistatic: (!is_3d_only).then_some(0.0),
+                struct3d_delta_e: struct3d,
                 composite_score: Some(comp),
             },
             ultraconserved_violations: 0,
@@ -3586,7 +2807,7 @@ mod batch_eval_tests {
                 composite_score: None,
                 msa_delta_e: None,
                 delta_e_epistatic: None,
-                mpnn_3d_delta_e: None,
+                struct3d_delta_e: None,
                 ultraconserved_violations: 0,
                 effect_class: None,
                 unscored_positions: vec![ConstructPos1::new(47).expect("pos")],
@@ -3594,7 +2815,7 @@ mod batch_eval_tests {
                 site: None,
                 delta_mass_da: None,
                 breaks_3d_disulfide: false,
-                mpnn_3d_status: None,
+                struct3d_status: None,
                 unmodeled_3d_sites: Vec::new(),
             },
             ConstructBatchRankEntry {
@@ -3606,7 +2827,7 @@ mod batch_eval_tests {
                 composite_score: Some(-9.5),
                 msa_delta_e: Some(-9.5),
                 delta_e_epistatic: None,
-                mpnn_3d_delta_e: None,
+                struct3d_delta_e: None,
                 ultraconserved_violations: 1,
                 effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
                 unscored_positions: Vec::new(),
@@ -3614,7 +2835,7 @@ mod batch_eval_tests {
                 site: None,
                 delta_mass_da: None,
                 breaks_3d_disulfide: false,
-                mpnn_3d_status: None,
+                struct3d_status: None,
                 unmodeled_3d_sites: Vec::new(),
             },
             ConstructBatchRankEntry {
@@ -3626,7 +2847,7 @@ mod batch_eval_tests {
                 composite_score: Some(0.0),
                 msa_delta_e: Some(0.0),
                 delta_e_epistatic: None,
-                mpnn_3d_delta_e: None,
+                struct3d_delta_e: None,
                 ultraconserved_violations: 0,
                 effect_class: Some(MutationalEffectClass::NearlyNeutral),
                 unscored_positions: Vec::new(),
@@ -3634,7 +2855,7 @@ mod batch_eval_tests {
                 site: None,
                 delta_mass_da: Some(0.0),
                 breaks_3d_disulfide: false,
-                mpnn_3d_status: None,
+                struct3d_status: None,
                 unmodeled_3d_sites: Vec::new(),
             },
             ConstructBatchRankEntry {
@@ -3646,7 +2867,7 @@ mod batch_eval_tests {
                 composite_score: None,
                 msa_delta_e: None,
                 delta_e_epistatic: None,
-                mpnn_3d_delta_e: None,
+                struct3d_delta_e: None,
                 ultraconserved_violations: 0,
                 effect_class: None,
                 unscored_positions: Vec::new(),
@@ -3654,7 +2875,7 @@ mod batch_eval_tests {
                 site: None,
                 delta_mass_da: None,
                 breaks_3d_disulfide: false,
-                mpnn_3d_status: None,
+                struct3d_status: None,
                 unmodeled_3d_sites: Vec::new(),
             },
         ];

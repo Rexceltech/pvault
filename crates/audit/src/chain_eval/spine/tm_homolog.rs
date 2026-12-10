@@ -60,10 +60,13 @@ pub(in crate::chain_eval) struct InitialTopologyTmSpec<'a, 's> {
 }
 
 pub(in crate::chain_eval) struct InitialTopologyTmResolution<'s> {
-    /// Internal read-only 1D/3D-corroborated topology carrier (never serialized on wire).
+    /// Internal read-only 1D/3D-corroborated or `PVTOPO01 v2 + RM-177` hybrid topology carrier.
     pub(in crate::chain_eval) topology: SolubleCoreCropDto,
     pub(in crate::chain_eval) rescued_tm_spans: Vec<pvault_core::types::ConstructSpan1>,
     pub(in crate::chain_eval) tm_3d_cache: Option<Tm3dChainEvalCache<'s>>,
+    /// Hybrid β-barrel OMP authority (`true` whenever `RM-177` 3D slab OR unrefuted `PVTOPO01 v2`
+    /// `BetaOmp` detects an outer-membrane β-barrel, including 0-3D proteins).
+    pub(in crate::chain_eval) has_omp_beta_barrel: bool,
 }
 
 struct HomologTmRefuteSpec<'a, 's> {
@@ -94,6 +97,34 @@ fn tm_span_covered_by_hit(
     overlap.saturating_mul(10) >= span_len.saturating_mul(7)
 }
 
+fn resolve_pvtopo_initial_topology<'s>(
+    spec: &InitialTopologyTmSpec<'_, 's>,
+    pvtopo: &crate::chain_eval::pvtopo::PvTopoSpineCache,
+    bio: &mut BiophysicsSummaryDto,
+) -> InitialTopologyTmResolution<'s> {
+    let mut topology = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(spec.construct_slice)
+            .with_anchors(&spec.spine.core.anchors)
+            .with_sp_override(spec.effective_sp_override)
+            .with_intent(spec.intent),
+    );
+    if topology.signal_peptide_cleavage_pos.is_some() {
+        bio.has_signal_peptide = true;
+    }
+    let hybrid = crate::chain_eval::pvtopo::evaluate_pvtopo_rm177_hybrid(
+        spec.construct_slice.residues(),
+        pvtopo,
+        spec.spine,
+    );
+    crate::chain_eval::pvtopo::apply_pvtopo_hybrid_to_topology(&hybrid, &mut topology, bio);
+    InitialTopologyTmResolution {
+        topology,
+        rescued_tm_spans: hybrid.rescued_3d_tm_spans,
+        tm_3d_cache: None,
+        has_omp_beta_barrel: hybrid.has_omp_beta_barrel,
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(in crate::chain_eval) fn resolve_initial_topology_and_tm_refutation<'s>(
         self,
@@ -104,6 +135,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let intent = spec.intent;
         let effective_sp_override = spec.effective_sp_override;
         let spine = spec.spine;
+
+        // INV-TOPO-SINGLE-PASS-SPINE-1: Whenever `PVTOPO01 v2` ran on the spine, bypass the legacy
+        // 1D `Tm3dRefutationOutcome::All` short-circuit and govern TM/OMP spans directly via the
+        // interval-scoped `PVTOPO01 v2 + RM-177` 3D slab hybrid (including 0-3D β-barrel OMPs).
+        if let Some(pvtopo) = spine.pvtopo.as_ref() {
+            return resolve_pvtopo_initial_topology(spec, pvtopo, bio);
+        }
+
+        let has_omp_beta_barrel = spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d;
         if intent == ConstructCompartmentIntent::Membrane {
             let mut topology = compute_soluble_core_crop_with_request(
                 &SolubleCoreCropRequest::new(construct_slice)
@@ -127,6 +167,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 topology,
                 rescued_tm_spans,
                 tm_3d_cache,
+                has_omp_beta_barrel,
             };
         }
         let (mut topology, base_tm_refutation) = if effective_sp_override == spine.core.sp_override
@@ -148,6 +189,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     topology,
                     rescued_tm_spans: Vec::new(),
                     tm_3d_cache: None,
+                    has_omp_beta_barrel,
                 };
             }
             Tm3dRefutationOutcome::Partial => {
@@ -180,12 +222,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 topology,
                 rescued_tm_spans: Vec::new(),
                 tm_3d_cache: None,
+                has_omp_beta_barrel,
             };
         }
         InitialTopologyTmResolution {
             topology,
             rescued_tm_spans,
             tm_3d_cache,
+            has_omp_beta_barrel,
         }
     }
 

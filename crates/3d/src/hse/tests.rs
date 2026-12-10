@@ -235,7 +235,7 @@ fn test_e16_pross_surface_rescue_guards() {
         assert!(m.predicted_delta_sap_8a <= -0.15);
         assert!(m.pssm_log2_odds.is_some_and(|v| v >= 0.0));
         assert!(m.homolog_freq_pct.is_some_and(|v| v >= 5));
-        assert!(m.mpnn_ddg_log_odds.is_none());
+        assert!(m.vep_ddg_log_odds.is_none());
     }
 }
 
@@ -1684,7 +1684,7 @@ fn hse_ref_segment_rebased_excludes_foreign_fusion_atoms_and_guards_empty_target
     assert!(empty_sum.exposed_free_cysteines.is_empty());
 }
 
-fn make_mpnn_test_spot(idx: u16, hse_up: u8, sap_8a: f32) -> ResidueSpatialHotspot {
+fn make_vep_test_spot(idx: u16, hse_up: u8, sap_8a: f32) -> ResidueSpatialHotspot {
     ResidueSpatialHotspot {
         residue_idx: idx,
         hse_up,
@@ -1700,8 +1700,8 @@ fn make_mpnn_test_spot(idx: u16, hse_up: u8, sap_8a: f32) -> ResidueSpatialHotsp
 }
 
 #[test]
-fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
-    let spots = vec![make_mpnn_test_spot(0, 4, 1.10)];
+fn test_pross_dual_mode_vep_mode_a_clash_veto() {
+    let spots = vec![make_vep_test_spot(0, 4, 1.10)];
     let mut p0 = ResidueEvolutionaryPrior {
         construct_pos: pvault_core::types::ConstructPos1::try_from_usize(10),
         wt_residue: Residue::L,
@@ -1728,7 +1728,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
         ProssRescueOptions {
             backbone_filter: ProssBackboneFilter::Unconstrained,
             quality_track: PerResidue3dQuality::Unannotated,
-            mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
+            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
             colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     );
@@ -1738,16 +1738,16 @@ fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
     assert_eq!(mode_a[0].target_aa, 'K');
     assert_eq!(mode_a[0].pssm_log2_odds, Some(1.0));
     assert_eq!(mode_a[0].homolog_freq_pct, Some(20));
-    assert_eq!(mode_a[0].mpnn_ddg_log_odds, Some(0.9));
+    assert_eq!(mode_a[0].vep_ddg_log_odds, Some(0.9));
 }
 
 #[test]
-fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
+fn test_pross_dual_mode_vep_mode_b_guards() {
     let spots = vec![
-        make_mpnn_test_spot(0, 4, 1.10),  // Mode B eligible
-        make_mpnn_test_spot(1, 4, 1.10),  // Mode B low pLDDT -> vetoed
-        make_mpnn_test_spot(2, 4, 1.10),  // Mode B partial-MSA ultraconserved -> vetoed
-        make_mpnn_test_spot(3, 14, 1.10), // Buried HSE > 12 -> vetoed
+        make_vep_test_spot(0, 4, 1.10),  // Mode B eligible
+        make_vep_test_spot(1, 4, 1.10),  // Mode B low pLDDT -> vetoed
+        make_vep_test_spot(2, 4, 1.10),  // Mode B partial-MSA ultraconserved -> vetoed
+        make_vep_test_spot(3, 14, 1.10), // Buried HSE > 12 -> vetoed
     ];
     let orphan_priors = vec![
         ResidueEvolutionaryPrior {
@@ -1790,7 +1790,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
         ProssRescueOptions {
             backbone_filter: ProssBackboneFilter::Unconstrained,
             quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
-            mpnn_guidance: Some(ProssMpnnGuidance::Mpnn3dOnly {
+            vep_guidance: Some(ProssVepGuidance::Vep3dOnly {
                 ddg_log_odds: &ddg,
                 clade_neff: 12.0,
             }),
@@ -1799,7 +1799,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
     );
     assert_eq!(mode_b_out.gate_rejections.buried_hse, 1);
     assert_eq!(mode_b_out.gate_rejections.sap_qualifying_sites, 3);
-    assert_eq!(mode_b_out.gate_rejections.mpnn_vetoed, 1);
+    assert_eq!(mode_b_out.gate_rejections.vep_vetoed, 1);
     assert_eq!(mode_b_out.gate_rejections.msa_conserved_or_low_occ, 1);
     let mode_b = mode_b_out.proposals;
     assert_eq!(mode_b.len(), 1);
@@ -1808,7 +1808,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
     assert!(mode_b[0].pssm_log2_odds.is_none());
     assert!(mode_b[0].homolog_freq_pct.is_none());
     assert!(mode_b[0].shannon_entropy_bits.is_none());
-    assert_eq!(mode_b[0].mpnn_ddg_log_odds, Some(1.2));
+    assert_eq!(mode_b[0].vep_ddg_log_odds, Some(1.2));
 }
 
 #[test]
@@ -2176,8 +2176,8 @@ fn test_pross_structural_proline_exclusion_and_mode_b_shallow_veto() {
 
     // 1. Structural Proline exclusion: exposed WT Proline at SAP >= 1.25 is excluded.
     let pro_spots = vec![
-        make_mpnn_test_spot(0, 3, 1.45),
-        make_mpnn_test_spot(1, 3, 1.45),
+        make_vep_test_spot(0, 3, 1.45),
+        make_vep_test_spot(1, 3, 1.45),
     ];
     let pro_p0 = ResidueEvolutionaryPrior {
         construct_pos: pvault_core::types::ConstructPos1::try_from_usize(1),
@@ -2202,9 +2202,9 @@ fn test_pross_structural_proline_exclusion_and_mode_b_shallow_veto() {
     //    - idx 1: t_jet = 0.85 (>= 0.80 JET top-20%) -> vetoed
     //    - idx 2: pure orphan (has_msa_coverage = false) -> admitted
     let mode_b_spots = vec![
-        make_mpnn_test_spot(0, 4, 1.15),
-        make_mpnn_test_spot(1, 4, 1.15),
-        make_mpnn_test_spot(2, 4, 1.15),
+        make_vep_test_spot(0, 4, 1.15),
+        make_vep_test_spot(1, 4, 1.15),
+        make_vep_test_spot(2, 4, 1.15),
     ];
     let mode_b_priors_shallow = vec![
         ResidueEvolutionaryPrior {
@@ -2242,7 +2242,7 @@ fn test_pross_structural_proline_exclusion_and_mode_b_shallow_veto() {
         ProssRescueOptions {
             backbone_filter: ProssBackboneFilter::Unconstrained,
             quality_track: PerResidue3dQuality::PredictedPlddt(&plddt3),
-            mpnn_guidance: Some(ProssMpnnGuidance::Mpnn3dOnly {
+            vep_guidance: Some(ProssVepGuidance::Vep3dOnly {
                 ddg_log_odds: &ddg_shallow,
                 clade_neff: 3.0,
             }),
@@ -2261,8 +2261,8 @@ fn test_pross_mode_b_moderate_conservation_compat() {
     // - production projection.rs sentinel aa_log2_odds == f32::NEG_INFINITY:
     //   Glu (aa_freq_pct = 2 < 5) vetoed, Gln (aa_freq_pct = 12 >= 5) admitted
     let mod_spots = vec![
-        make_mpnn_test_spot(0, 4, 1.15),
-        make_mpnn_test_spot(1, 4, 1.15),
+        make_vep_test_spot(0, 4, 1.15),
+        make_vep_test_spot(1, 4, 1.15),
     ];
     let mut mod_p0 = ResidueEvolutionaryPrior {
         construct_pos: pvault_core::types::ConstructPos1::try_from_usize(20),
@@ -2300,7 +2300,7 @@ fn test_pross_mode_b_moderate_conservation_compat() {
         ProssRescueOptions {
             backbone_filter: ProssBackboneFilter::Unconstrained,
             quality_track: PerResidue3dQuality::PredictedPlddt(&plddt2),
-            mpnn_guidance: Some(ProssMpnnGuidance::Mpnn3dOnly {
+            vep_guidance: Some(ProssVepGuidance::Vep3dOnly {
                 ddg_log_odds: &ddg_mod,
                 clade_neff: 10.0,
             }),
@@ -2326,11 +2326,11 @@ fn test_pross_multi_site_same_sign_electrostatic_clash() {
         mk_test_ca_atom([12.0, 0.0, 0.0]),
     ];
     let clash_spots = vec![
-        make_mpnn_test_spot(0, 2, 1.50),
-        make_mpnn_test_spot(1, 3, 1.40),
-        make_mpnn_test_spot(2, 4, 1.35),
-        make_mpnn_test_spot(3, 5, 1.30),
-        make_mpnn_test_spot(4, 6, 1.25),
+        make_vep_test_spot(0, 2, 1.50),
+        make_vep_test_spot(1, 3, 1.40),
+        make_vep_test_spot(2, 4, 1.35),
+        make_vep_test_spot(3, 5, 1.30),
+        make_vep_test_spot(4, 6, 1.25),
     ];
     let mk_target_prior = |pos1: usize, target: Residue| {
         let mut p = ResidueEvolutionaryPrior {
@@ -2429,11 +2429,11 @@ fn test_mark_interchain_interface_contacts_dual_aabb_cb_and_overlay() {
 fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
     // Site 0: both E (+2.0) and N (+1.2) pass evo + MPNN + delta_sap -> ExcludeAcidic falls back to N.
     // Site 1: ONLY E (+2.0) passes evo + MPNN + delta_sap -> ExcludeAcidic increments colloidal_charge_blocked.
-    // Site 2: evo passes for E (+2.0) but MPNN vetoes all targets (-1.0) -> mpnn_vetoed (NOT colloidal_charge_blocked).
+    // Site 2: evo passes for E (+2.0) but MPNN vetoes all targets (-1.0) -> vep_vetoed (NOT colloidal_charge_blocked).
     let spots = vec![
-        make_mpnn_test_spot(0, 4, 1.20),
-        make_mpnn_test_spot(1, 4, 1.20),
-        make_mpnn_test_spot(2, 4, 1.20),
+        make_vep_test_spot(0, 4, 1.20),
+        make_vep_test_spot(1, 4, 1.20),
+        make_vep_test_spot(2, 4, 1.20),
     ];
     let mk_prior = |pos: usize, targets: &[(Residue, f32, u8)]| {
         let mut p = ResidueEvolutionaryPrior {
@@ -2469,14 +2469,14 @@ fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
         ProssRescueOptions {
             backbone_filter: ProssBackboneFilter::Unconstrained,
             quality_track: PerResidue3dQuality::Unannotated,
-            mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
+            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
             colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     );
     assert_eq!(allow_all.proposals.len(), 2);
     assert!(allow_all.proposals.iter().all(|m| m.target_aa == 'E'));
     assert_eq!(allow_all.gate_rejections.colloidal_charge_blocked, 0);
-    assert_eq!(allow_all.gate_rejections.mpnn_vetoed, 1);
+    assert_eq!(allow_all.gate_rejections.vep_vetoed, 1);
 
     let excl_acidic = propose_pross_surface_rescue_ranked_with_options(
         &spots,
@@ -2484,7 +2484,7 @@ fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
         ProssRescueOptions {
             backbone_filter: ProssBackboneFilter::Unconstrained,
             quality_track: PerResidue3dQuality::Unannotated,
-            mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
+            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
             colloidal_charge_policy: ProssColloidalChargeSignPolicy::ExcludeAcidic,
         },
     );
@@ -2492,7 +2492,7 @@ fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
     assert_eq!(excl_acidic.proposals[0].position_1based.get(), 10);
     assert_eq!(excl_acidic.proposals[0].target_aa, 'N');
     assert_eq!(excl_acidic.gate_rejections.colloidal_charge_blocked, 1);
-    assert_eq!(excl_acidic.gate_rejections.mpnn_vetoed, 1);
+    assert_eq!(excl_acidic.gate_rejections.vep_vetoed, 1);
     assert!(
         excl_acidic
             .gate_rejections

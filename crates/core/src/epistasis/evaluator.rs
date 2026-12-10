@@ -335,15 +335,6 @@ pub(super) struct PairwiseEpistasisSite {
     pub(super) mut_aa: Residue,
 }
 
-/// Per-site MPNN 3D scaling weights for pairwise residual adjustment (`Copy`, stack-only, `INV-1`).
-#[cfg(test)]
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(super) struct PairwiseMpnnSiteWeights {
-    pub(super) mapped_3d: bool,
-    pub(super) w_base: f32,
-    pub(super) w_rebal: f32,
-}
-
 /// Stack-only return ADT from [`HoistedClusterEpistasisTable::score_pairwise_epistasis_delta_bits`]
 /// (`INV-1`).
 #[cfg(test)]
@@ -352,36 +343,6 @@ pub(super) struct PairwiseEpistasisScore {
     pub(super) raw_delta_j_bits: f32,
     pub(super) composite_delta_bits: f32,
     pub(super) used_potts: bool,
-}
-
-/// Canonical shared composite scaling for Potts pairwise coupling `delta_j_bits` (`INV-1`),
-/// delegating to [`super::mpnn_ensemble::compute_pairwise_residual_adjust`] so `dms_scan.rs`
-/// and `batch_eval.rs` match identically across `MsaOnly` and `MsaPlusMpnn3d`.
-#[inline]
-#[must_use]
-pub(super) fn scale_pairwise_delta_j_for_composite(
-    delta_j_bits: f32,
-    total_ref_subs: usize,
-    mapped_ref_subs: usize,
-    sum_mapped_w_base: f32,
-    sum_mapped_w_rebal: f32,
-) -> f32 {
-    if !delta_j_bits.is_finite() || delta_j_bits == 0.0 {
-        return 0.0;
-    }
-    let sum_mapped_w = if delta_j_bits < 0.0 {
-        sum_mapped_w_rebal
-    } else {
-        sum_mapped_w_base
-    };
-    let adj = super::mpnn_ensemble::compute_pairwise_residual_adjust(
-        delta_j_bits,
-        total_ref_subs,
-        mapped_ref_subs,
-        sum_mapped_w,
-    );
-    let out = delta_j_bits + adj;
-    if out == 0.0 { 0.0 } else { out }
 }
 
 #[derive(Clone, Debug)]
@@ -967,7 +928,7 @@ impl HoistedClusterEpistasisTable {
 
     /// Normalized Shannon evolutionary conservation `C(c) = 1 - H(c) / log2(20)` in `[0.0, 1.0]`
     /// computed directly from hoisted `col_residue_masks` (`Shannon 1948`; `ESCOTT`, Tekpinar et al.
-    /// 2024; `HotspotQuadrant` parity, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+    /// 2024; `HotspotQuadrant` parity, `INV-VEP-CALIBRATION-UNITS-1`).
     ///
     /// Fails closed to `0.0` when fewer than `5` canonical amino-acid observations exist in `col_idx`.
     #[must_use]
@@ -1545,12 +1506,13 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep,
             delta_e_epistatic,
             delta_e_total,
-            effect_class: (pair_id.alignment_denominator() > 0)
-                .then(|| MutationalEffectClass::from_delta_e_and_mpnn(delta_e_total, None, false)),
+            effect_class: (pair_id.alignment_denominator() > 0).then(|| {
+                MutationalEffectClass::from_delta_e_and_struct3d(delta_e_total, None, false)
+            }),
             reference_accession: None,
             reference_pct_id,
-            mpnn_3d_delta_e: None,
-            fitness_source: Some(FitnessSource::MsaOnly),
+            struct3d_delta_e: None,
+            fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
         }
@@ -1566,8 +1528,8 @@ impl HoistedClusterEpistasisTable {
             effect_class: Some(MutationalEffectClass::NearlyNeutral),
             reference_accession: None,
             reference_pct_id,
-            mpnn_3d_delta_e: None,
-            fitness_source: Some(FitnessSource::MsaOnly),
+            struct3d_delta_e: None,
+            fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
         }
@@ -1634,7 +1596,8 @@ impl HoistedClusterEpistasisTable {
                 effect_class: (scan.aligned_positions > 0)
                     .then_some(MutationalEffectClass::NearlyNeutral),
                 reference_pct_id,
-                fitness_source: (scan.aligned_positions > 0).then_some(FitnessSource::MsaOnly),
+                fitness_source: (scan.aligned_positions > 0)
+                    .then_some(FitnessSource::AnalyticalMsaFallback),
                 ..ConstructFitnessSummary::default()
             };
         }
@@ -1644,15 +1607,15 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep: scan.delta_e_indep,
             delta_e_epistatic: scan.delta_e_epistatic,
             delta_e_total,
-            effect_class: Some(MutationalEffectClass::from_delta_e_and_mpnn(
+            effect_class: Some(MutationalEffectClass::from_delta_e_and_struct3d(
                 delta_e_total,
                 None,
                 false,
             )),
             reference_accession: None,
             reference_pct_id,
-            mpnn_3d_delta_e: None,
-            fitness_source: Some(FitnessSource::MsaOnly),
+            struct3d_delta_e: None,
+            fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
         }
@@ -2447,8 +2410,6 @@ impl HoistedClusterEpistasisTable {
         &self,
         site_a: PairwiseEpistasisSite,
         site_b: PairwiseEpistasisSite,
-        mpnn_a: PairwiseMpnnSiteWeights,
-        mpnn_b: PairwiseMpnnSiteWeights,
     ) -> Option<PairwiseEpistasisScore> {
         let (raw_delta_j, used_potts) = if let Some(potts) = self.potts_model() {
             let delta = potts.shrunk_multi_mutant_delta_j_bits(&[
@@ -2480,17 +2441,9 @@ impl HoistedClusterEpistasisTable {
         } else {
             0.0
         };
-        let mapped_ref_subs = usize::from(mpnn_a.mapped_3d) + usize::from(mpnn_b.mapped_3d);
-        let composite_delta_bits = scale_pairwise_delta_j_for_composite(
-            raw_delta_j_bits,
-            2,
-            mapped_ref_subs,
-            mpnn_a.w_base + mpnn_b.w_base,
-            mpnn_a.w_rebal + mpnn_b.w_rebal,
-        );
         Some(PairwiseEpistasisScore {
             raw_delta_j_bits,
-            composite_delta_bits,
+            composite_delta_bits: raw_delta_j_bits,
             used_potts,
         })
     }
@@ -3257,70 +3210,5 @@ mod wave_d2_glocal_tests {
             )
             .expect("single-only batch");
         assert_eq!(single_only.meta.multi_mutant_mode, None);
-    }
-
-    #[test]
-    fn chainsaw_tier3_unmodeled_3d_backbone_gap_metadata() {
-        use crate::epistasis::mpnn_ensemble::{
-            BatchMpnnContext, EpistasisSiteSafetyContext, MpnnEnsembleScale, MsaFusionContext,
-        };
-        use crate::epistasis::site_context::BatchMpnn3dStatus;
-        let (cys_parent, table, site_track, batch) = build_chainsaw_tier3_test_fixture();
-        let mut ref_to_atom: Vec<Option<usize>> = (0..cys_parent.len()).map(Some).collect();
-        ref_to_atom[4] = None;
-        let col_to_atom = ref_to_atom.clone();
-        let ddg = vec![[0.0f32; 20]; cys_parent.len()];
-        let mpnn_ctx = BatchMpnnContext {
-            scale: MpnnEnsembleScale {
-                sigma_msa: 1.0,
-                sigma_mpnn: 1.0,
-                alpha: 1.0,
-                shared_pairs: 100,
-                mapped_positions: cys_parent.len() - 1,
-                total_aligned_positions: cys_parent.len(),
-                msa_context: MsaFusionContext::new_sanitized(120.0, 1.0),
-                gemme_w_epi: 0.0,
-            },
-            col_to_mpnn_atom: &col_to_atom,
-            ref_to_mpnn_atom: Some(&ref_to_atom),
-            ddg_log_odds: &ddg,
-            atom_reliability: None,
-            model_label: Some("proteinmpnn_v48_020"),
-            site_safety: EpistasisSiteSafetyContext::default(),
-        };
-        let gap_res = table
-            .evaluate_construct_batch_with_options(
-                &batch,
-                BatchEvalOptions {
-                    parent_policy: BatchParentPolicy::ForcedVariantParent(&cys_parent),
-                    mpnn_context: Some(mpnn_ctx),
-                    site_track: Some(&site_track),
-                    ..BatchEvalOptions::default()
-                },
-            )
-            .expect("gap batch");
-        let y5a = gap_res
-            .entries
-            .iter()
-            .find(|e| e.construct_label == "Y5A")
-            .expect("Y5A");
-        assert_eq!(
-            y5a.mpnn_3d_status,
-            Some(BatchMpnn3dStatus::UnmodeledBackboneGap)
-        );
-        assert_eq!(
-            y5a.unmodeled_3d_sites
-                .iter()
-                .map(|p| p.get())
-                .collect::<Vec<_>>(),
-            vec![5]
-        );
-        let c10a = gap_res
-            .entries
-            .iter()
-            .find(|e| e.construct_label == "C10A")
-            .expect("C10A");
-        assert_eq!(c10a.mpnn_3d_status, None);
-        assert!(c10a.unmodeled_3d_sites.is_empty());
     }
 }

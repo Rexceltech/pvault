@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 /// before truncating with `;+<rem>` (`INV-AUDIT-STAGE-SSOT-3`).
 pub const MAX_SITE_CTX_SITES: usize = 4;
 
-/// Closed 4-variant outlier taxonomy shared across MSA-backed (`evaluator.rs`) and orphan 3D
-/// (`mpnn_ensemble.rs`) batch evaluators (`1 byte`, non-zero niche).
+/// Closed 4-variant outlier taxonomy shared across analytical MSA and `PVVEP05` batch evaluators
+/// (`1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -68,7 +68,7 @@ pub enum BatchVariantStatus {
     #[default]
     Scored,
     /// Variant is homologous to the parent (`M > 0`), but every mutated position lies outside both
-    /// MSA alignment coverage and reliable 3D MPNN coverage (`|U| == M`); `composite_score` is `None`.
+    /// MSA alignment coverage and reliable 3D coverage (`|U| == M`); `composite_score` is `None`.
     UnscoredOutsideCoverage,
     /// Variant failed sequence/homology validation; `composite_score` is `None`.
     Outlier(BatchOutlierKind),
@@ -220,32 +220,32 @@ impl BatchMultiMutantMode {
     }
 }
 
-/// 3D `ProteinMPNN` backbone coverage status on an individual batch leaderboard entry
+/// 3D `Struct3dTowerV3` backbone coverage status on an individual batch leaderboard entry
 /// (`INV-TRUST-BATCH-UNMODELED-3D-1`, `Gap 2.2`, `1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum BatchMpnn3dStatus {
+pub enum BatchStruct3dStatus {
     /// At least one mutated site lies on a general unmodeled 3D backbone gap (e.g., missing
-    /// crystal loop or unmodeled terminal tail), so 3D `ProteinMPNN` abstained at the positions
+    /// crystal loop or unmodeled terminal tail), so 3D scoring abstained at the positions
     /// listed in `unmodeled_3d_sites`.
     UnmodeledBackboneGap = 1,
     /// At least one mutated site hits a covalent post-translational modification / chromophore
-    /// backbone gap (e.g., GFP-family `[STG]YG` triad cyclized into `HETATM CRO`), where rigid
-    /// canonical-residue 3D scoring cannot model covalent chemistry.
+    /// backbone gap (e.g., GFP-family `[STG]YG` triad cyclized into `HETATM CRO`), where canonical-
+    /// residue 3D scoring cannot model covalent chemistry.
     CovalentPtmGap = 2,
     /// At least one mutated site maps onto a modeled 3D template atom whose native crystal/PDB
     /// residue differs from the wild-type parent residue (`template_aa != wt_parent_aa`, e.g.,
-    /// engineered `4KAG_A` `F64L` or `2KQP_A` `H34D/P52K/K53P`), so 3D `ProteinMPNN` abstained
-    /// cleanly at that site while keeping evolutionary MSA scoring intact.
+    /// engineered `4KAG_A` `F64L` or `2KQP_A` `H34D/P52K/K53P`), so 3D scoring abstained cleanly
+    /// at that site while keeping evolutionary MSA scoring intact.
     TemplateMismatchAbstained = 3,
 }
 
-const _: () = assert!(core::mem::size_of::<BatchMpnn3dStatus>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<BatchMpnn3dStatus>>() == 1);
+const _: () = assert!(core::mem::size_of::<BatchStruct3dStatus>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchStruct3dStatus>>() == 1);
 
-impl BatchMpnn3dStatus {
+impl BatchStruct3dStatus {
     /// Canonical lowercase `snake_case` wire token.
     #[inline]
     #[must_use]
@@ -265,12 +265,12 @@ impl BatchMpnn3dStatus {
 pub struct BatchLeaderboardMeta {
     pub ranking_mode: BatchRankingMode,
     pub fitness_source: FitnessSource,
-    /// Effective MSA depth ($N_{\text{eff}}$) backing MSA scoring (`None` under `Mpnn3dOnly`).
+    /// Effective MSA depth ($N_{\text{eff}}$) backing MSA scoring (`None` under `Pvvep3dOnly`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neff: Option<f32>,
-    /// Active 3D inverse-folding weight identifier when MPNN is active (e.g. `"proteinmpnn_v48_020"`).
+    /// Active VEP neural model identifier when `PVVEP05` / `PVVEP01` is active (e.g. `"pvvep05_v50_fold1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpnn_model: Option<String>,
+    pub vep_model: Option<String>,
     /// Multi-mutant coupling regime (`"additive_single_site"` vs `"pairwise_coupled"`); emitted
     /// when at least one `Scored` leaderboard entry has `mutated_sites >= 2`
     /// (`INV-TRUST-BATCH-MULTIMUT-1`).
@@ -957,7 +957,7 @@ impl PerResidue3dSiteTrack {
     }
 
     /// Returns `true` iff `events` is non-empty AND **every** event hits `flag` in `self`'s
-    /// coordinate frame (`A6`, used to clear unmodeled `mpnn_3d_delta_e` strictly when every
+    /// coordinate frame (`A6`, used to clear unmodeled `struct3d_delta_e` strictly when every
     /// aligned-core mutated site resides inside a covalent PTM chromophore backbone gap).
     #[must_use]
     pub fn all_events_hit_site_flag_aligned(

@@ -78,7 +78,7 @@ fn build_synthetic_hoisted_and_indel_3d(
             chain_seg_id: 0,
             reliability: SiteFusionReliability::NEUTRAL,
             ss_class: IndelSsClass::HelixInterior,
-            mpnn_info_unit: OptionalUnitQ8::NONE,
+            struct3d_info_unit: OptionalUnitQ8::NONE,
         })
         .collect();
     let col_to_atom: Vec<Option<usize>> = (0..len).map(Some).collect();

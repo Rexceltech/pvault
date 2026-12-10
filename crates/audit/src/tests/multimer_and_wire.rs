@@ -684,7 +684,7 @@ fn evaluate_homomer_with_synthetic_mask(
     let mut chains = Vec::new();
     let mut raw_sink = DiagnosticSink::new();
     let mut hoisted = None;
-    let mut mpnn_ho = None;
+    let mut vep_ho = None;
     let mut summaries = Vec::new();
     let core_in = crate::AuditCoreRequest {
         prepared: &prepared,
@@ -724,7 +724,7 @@ fn evaluate_homomer_with_synthetic_mask(
             chain_summaries: &mut summaries,
             raw_sink: &mut raw_sink,
             primary_hoisted: &mut hoisted,
-            primary_mpnn_handoff: &mut mpnn_ho,
+            primary_vep_handoff: &mut vep_ho,
         },
     );
     for c in input_conflicts {
@@ -2239,33 +2239,36 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
     (sh_ch.cluster_id, sh_ch.homolog_count, sh_ch.neff) = (Some(42), 1, Some(1.0));
     let mut q_dms = ConstructAuditQuery::new(seq_str);
     (q_dms.vault_name, q_dms.dms_span) = (Some("sprot2503"), Some(cspan(1, 5)));
-    let out = AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
-        crate::chain_eval::BatchDmsResidues {
-            batch_ref: Some(&seq),
-            expressed_batch_ref: Some(&seq),
-            batch_ref_cal_span0: None,
-            dms_frame: Some(crate::chain_eval::DmsConstructFrame {
-                expressed_len: seq.len(),
-                cargo_residues: &seq,
-                cargo_span_expressed: ConstructSpan1::from_raw_1based(
-                    1,
-                    u16::try_from(seq.len()).expect("len"),
-                ),
-            }),
-            parent_folded_core_cargo_span: None,
-            invalid_entry_indices: &[],
-            site_track: None,
-            explicit_pin_mismatch: None,
-            explicit_edits: None,
-        },
-        Some(&sh_hoist),
-        Some(&sh_ch),
-        &q_dms,
-        VaultDepthClass::CuratedReference,
-        None,
-        None,
-    )
-    .expect("singleton DMS");
+    let out = AuditSvc(&svc_fx)
+        .evaluate_optional_batch_and_dms(
+            crate::chain_eval::BatchDmsResidues {
+                batch_ref: Some(&seq),
+                expressed_batch_ref: Some(&seq),
+                dms_frame: Some(crate::chain_eval::DmsConstructFrame {
+                    expressed_len: seq.len(),
+                    cargo_residues: &seq,
+                    cargo_span_expressed: ConstructSpan1::from_raw_1based(
+                        1,
+                        u16::try_from(seq.len()).expect("len"),
+                    ),
+                }),
+                parent_folded_core_cargo_span: None,
+                invalid_entry_indices: &[],
+                site_track: None,
+                explicit_pin_mismatch: None,
+                explicit_edits: None,
+            },
+            Some(&sh_hoist),
+            Some(&sh_ch),
+            &q_dms,
+            VaultDepthClass::CuratedReference,
+            crate::chain_eval::BatchDmsVepInput {
+                model: None,
+                handoff: None,
+                cargo_cofactor_pocket_mask: None,
+            },
+        )
+        .expect("singleton DMS");
     assert!(out.dms_window.is_none());
     let mut skip_sink = DiagnosticSink::new();
     crate::diagnostics::input_and_suite::emit_batch_dms_diag_outcomes(
@@ -2285,27 +2288,30 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
     let oob_s = u16::try_from(sh_hoist.centroid_residues.len() + 1).expect("u16");
     let mut q_oob = ConstructAuditQuery::new("");
     (q_oob.vault_name, q_oob.dms_span) = (Some("sprot2503"), Some(cspan(oob_s, oob_s + 5)));
-    let err = AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
-        crate::chain_eval::BatchDmsResidues {
-            batch_ref: None,
-            expressed_batch_ref: None,
-            batch_ref_cal_span0: None,
-            dms_frame: None,
-            parent_folded_core_cargo_span: None,
-            invalid_entry_indices: &[],
-            site_track: None,
-            explicit_pin_mismatch: None,
-            explicit_edits: None,
-        },
-        Some(&sh_hoist),
-        Some(&sh_ch),
-        &q_oob,
-        VaultDepthClass::CuratedReference,
-        None,
-        None,
-    )
-    .expect_err("oob")
-    .to_string();
+    let err = AuditSvc(&svc_fx)
+        .evaluate_optional_batch_and_dms(
+            crate::chain_eval::BatchDmsResidues {
+                batch_ref: None,
+                expressed_batch_ref: None,
+                dms_frame: None,
+                parent_folded_core_cargo_span: None,
+                invalid_entry_indices: &[],
+                site_track: None,
+                explicit_pin_mismatch: None,
+                explicit_edits: None,
+            },
+            Some(&sh_hoist),
+            Some(&sh_ch),
+            &q_oob,
+            VaultDepthClass::CuratedReference,
+            crate::chain_eval::BatchDmsVepInput {
+                model: None,
+                handoff: None,
+                cargo_cofactor_pocket_mask: None,
+            },
+        )
+        .expect_err("oob")
+        .to_string();
     assert!(err.contains("Invalid scan_mutagenesis_span"));
 }
 
@@ -2712,7 +2718,7 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
     assert_eq!(
         FitnessVerdict::from_evaluated_summary(&ConstructFitnessSummary {
             delta_e_total: -3.5,
-            mpnn_3d_delta_e: Some(-2.5),
+            struct3d_delta_e: Some(-2.5),
             effect_class: Some(MutationalEffectClass::Destabilizing3d),
             ..ConstructFitnessSummary::default()
         }),

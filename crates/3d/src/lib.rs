@@ -12,7 +12,6 @@ pub mod math;
 pub mod membrane_slab;
 pub mod metrics;
 pub mod morph;
-pub mod mpnn;
 pub mod nerf;
 pub mod pdb_ingest;
 pub mod pdb_residues;
@@ -57,8 +56,8 @@ pub use crate::hse::{
     MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES, MIN_FOLDED_CORE_AA, MetalClass,
     MetalCoordinationVerdict, MetalLigandClass, MetalShellGeometrySummary, PerResidue3dQuality,
     ProssBackboneFilter, ProssColloidalChargeSignPolicy, ProssGateRejectionCounts,
-    ProssMpnnGuidance, ProssRescueMutationDto, ProssRescueOptions, ProssRescueOutcome,
-    ProssRescueSource, ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
+    ProssRescueMutationDto, ProssRescueOptions, ProssRescueOutcome, ProssRescueSource,
+    ProssVepGuidance, ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
     SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SapGlobularStatus,
     SerpPatchDto, SiteFusionTrackInput, SpatialConservationSummaryDto, SpatialConservationTier,
     SurfacePatchScore, SurfaceSapProfile, WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput,
@@ -95,11 +94,12 @@ pub use crate::hse::{
 };
 pub use crate::indel_3d::{
     BaseIndel3dAtomGeom, Indel3dProfileInput, build_base_indel_3d_geom, build_indel_3d_atom_sites,
-    compute_mpnn_site_info_unit, finalize_indel_3d_atom_sites,
+    compute_struct3d_site_info_unit, finalize_indel_3d_atom_sites,
 };
 pub use crate::membrane_slab::{
-    MEMBRANE_SLAB_INTERFACE_PAD_A, MembraneSlabClass, MembraneSlabInput, MembraneSlabResult,
-    MembraneSlabSpan, detect_membrane_slab,
+    MEMBRANE_INTERFACE_FLANK_RESIDUES, MEMBRANE_SLAB_INTERFACE_PAD_A, MembraneResidueLabel,
+    MembraneSlabClass, MembraneSlabInput, MembraneSlabResult, MembraneSlabSpan,
+    build_atom_membrane_labels, build_atom_membrane_labels_from_slab, detect_membrane_slab,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,
@@ -107,24 +107,8 @@ pub use crate::metrics::{
 };
 pub use crate::morph::MorphSeamPolicy;
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
-pub use crate::mpnn::{
-    AlignedWeightsBuf, MAX_MPNN_RESIDUES, MEMBRANE_INTERFACE_FLANK_RESIDUES, MEMBRANE_NUM_CLASSES,
-    MPNN_ALPHABET, MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE, MembraneNodeWeights,
-    MembraneResidueLabel, MpnnBackboneInput, MpnnCausalOutput, MpnnConfig, MpnnDtype,
-    MpnnEncodedBackbone, MpnnFormatError, MpnnInputError, MpnnModelKind, MpnnScratch,
-    MpnnSequenceInput, MpnnTiedDdgOutput, MpnnToken, MpnnUnconditionalOutput,
-    MpnnWeightedCheckpoint, MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES,
-    PVMPNN_MAGIC, PVMPNN_VERSION, PreparedBackboneFeatures, RawMpnnHeader,
-    build_atom_membrane_labels, build_atom_membrane_labels_from_slab, combine_tied_ddg_outputs,
-    encode_backbone, encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
-    forward_causal_from_encoded, prepare_backbone_features, score_sequence_causal_multi_order,
-    score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
-    score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_from_encoded,
-    score_single_mutants_tied_ddg_from_prepared, score_single_mutants_tied_ddg_weighted_ensemble,
-    unconditional_probs, unconditional_probs_from_encoded, validate_mpnn_bytes,
-};
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
-pub use crate::nerf::{ChiModelState, PolymerGapRun};
+pub use crate::nerf::{ChiModelState, PartnerBackboneContext, PolymerGapRun, dauparas_virtual_cb};
 pub use crate::pdb_ingest::assembly::{
     ParsedChainAssembly1Info, Se3Transform, compute_ca_bounding_sphere, fit_rigid_se3_kabsch,
 };

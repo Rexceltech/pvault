@@ -3,8 +3,8 @@
 //!
 //! Verifies:
 //! 1. `indel_3d` under physically valid extended monotonic `ca_xyz` (`ca[i] = [3.8 * i, 0, 0]`):
-//!    - Deletion-length monotonicity on `score_mpnn_3d_deletion_run`.
-//!    - Insertion-length monotonicity on `score_mpnn_3d_insertion_run`.
+//!    - Deletion-length monotonicity on `score_struct3d_deletion_run`.
+//!    - Insertion-length monotonicity on `score_struct3d_insertion_run`.
 //!    - N/C mirror symmetry (`<= 1e-5`) on both deletion and insertion runs.
 //!    - $C^0$ continuity as `c_3d -> 0+` toward a mapped `c_3d == 0.0` site.
 //!    - Exact `(0.0, 0)` on zero mapped atoms.
@@ -14,10 +14,10 @@
 //!    - Panic-free fail-closed decoding on arbitrary bytes, truncated prefixes, and bit flips.
 
 use super::indel_3d::{
-    Indel3dAtomSite, IndelSsClass, Mpnn3dDeletionRequest, Mpnn3dDeletionScore,
-    score_mpnn_3d_deletion_run, score_mpnn_3d_insertion_run,
+    Indel3dAtomSite, IndelSsClass, Struct3dDeletionRequest, Struct3dDeletionScore,
+    score_struct3d_deletion_run, score_struct3d_insertion_run,
 };
-use super::mpnn_ensemble::{
+use super::site_reliability::{
     OptionalUnitQ8, SiteFusionReliability, SiteMembraneContext, SiteStructuralConfidence,
 };
 use super::types::span0_from_inclusive;
@@ -46,13 +46,13 @@ fn make_extended_sites(
     ss_codes: &[u8],
     hse_vals: &[u8],
     plddt_vals: &[u8],
-    mpnn_q8: &[u8],
+    struct3d_q8: &[u8],
 ) -> Vec<Indel3dAtomSite> {
     (0..len)
         .map(|i| {
             let plddt = plddt_vals[i % plddt_vals.len()] % 101;
             let hse = hse_vals[i % hse_vals.len()] % 30;
-            let info_raw = mpnn_q8[i % mpnn_q8.len()];
+            let info_raw = struct3d_q8[i % struct3d_q8.len()];
             Indel3dAtomSite {
                 ca_xyz: [(i as f32) * 3.8, 0.0, 0.0],
                 chain_seg_id: 0,
@@ -64,7 +64,7 @@ fn make_extended_sites(
                     patch_conservation: OptionalUnitQ8::NONE,
                 },
                 ss_class: ss_from_u8(ss_codes[i % ss_codes.len()]),
-                mpnn_info_unit: OptionalUnitQ8::from_unit_f32(f32::from(info_raw) / 255.0),
+                struct3d_info_unit: OptionalUnitQ8::from_unit_f32(f32::from(info_raw) / 255.0),
             }
         })
         .collect()
@@ -94,7 +94,7 @@ proptest! {
         ss_codes in prop::collection::vec(any::<u8>(), 16..=32),
         hse_vals in prop::collection::vec(any::<u8>(), 16..=32),
         plddt_vals in prop::collection::vec(any::<u8>(), 16..=32),
-        mpnn_q8 in prop::collection::vec(any::<u8>(), 16..=32),
+        struct3d_q8 in prop::collection::vec(any::<u8>(), 16..=32),
         del_start_raw in 1usize..=20,
         ins_raw in prop::collection::vec(0usize..20, 2..=6),
     ) {
@@ -106,21 +106,21 @@ proptest! {
             })
             .collect();
         let ref_to_atom: Vec<Option<usize>> = (0..len).map(Some).collect();
-        let sites = make_extended_sites(len, &ss_codes, &hse_vals, &plddt_vals, &mpnn_q8);
+        let sites = make_extended_sites(len, &ss_codes, &hse_vals, &plddt_vals, &struct3d_q8);
         let env_bounds = span0_from_inclusive(0, len - 1).expect("valid env span");
 
         // 1. Deletion-length monotonicity on extended monotonic ca_xyz geometry with uniform
         //    bridge confidence (isolating length monotonicity from disordered-flank bridge relief)
         let uniform_plddt = [plddt_vals[0] % 101];
-        let uniform_sites = make_extended_sites(len, &ss_codes, &hse_vals, &uniform_plddt, &mpnn_q8);
+        let uniform_sites = make_extended_sites(len, &ss_codes, &hse_vals, &uniform_plddt, &struct3d_q8);
         let d_start = 1 + (del_start_raw % (len - 5));
         let mut prev_del = 0.0_f32;
         for d_len in 1..=4usize {
             let d_end = d_start + d_len;
-            let Mpnn3dDeletionScore {
+            let Struct3dDeletionScore {
                 penalty_bits: score,
                 ..
-            } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+            } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
                 ref_residues: &ref_res,
                 ref_to_atom: &ref_to_atom,
                 sites: &uniform_sites,
@@ -144,7 +144,7 @@ proptest! {
         let ins_res: Vec<Residue> = ins_raw.iter().map(|&idx| Residue::ALL[idx]).collect();
         let mut prev_ins = 0.0_f32;
         for k in 1..=ins_res.len() {
-            let score = score_mpnn_3d_insertion_run(
+            let score = score_struct3d_insertion_run(
                 d_start,
                 d_start + 1,
                 &ins_res[..k],
@@ -165,10 +165,10 @@ proptest! {
         let rev_res: Vec<Residue> = ref_res.iter().copied().rev().collect();
         let rev_sites = mirror_sites(&sites);
         let d_end = d_start + 3;
-        let Mpnn3dDeletionScore {
+        let Struct3dDeletionScore {
             penalty_bits: fwd_del,
             ..
-        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &ref_to_atom,
             sites: &sites,
@@ -180,10 +180,10 @@ proptest! {
         });
         let mir_start = len - d_end;
         let mir_end = len - d_start;
-        let Mpnn3dDeletionScore {
+        let Struct3dDeletionScore {
             penalty_bits: rev_del,
             ..
-        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &rev_res,
             ref_to_atom: &ref_to_atom,
             sites: &rev_sites,
@@ -199,7 +199,7 @@ proptest! {
         );
 
         let rev_ins_seq: Vec<Residue> = ins_res.iter().copied().rev().collect();
-        let fwd_ins = score_mpnn_3d_insertion_run(
+        let fwd_ins = score_struct3d_insertion_run(
             d_start,
             d_start + 1,
             &ins_res,
@@ -207,7 +207,7 @@ proptest! {
             &sites,
         );
         let mir_left = len - 1 - (d_start + 1);
-        let rev_ins = score_mpnn_3d_insertion_run(
+        let rev_ins = score_struct3d_insertion_run(
             mir_left,
             mir_left + 1,
             &rev_ins_seq,
@@ -230,10 +230,10 @@ proptest! {
         for t in &mut tiny_sites {
             t.reliability.confidence = SiteStructuralConfidence::PredictedPlddt(0);
         }
-        let Mpnn3dDeletionScore {
+        let Struct3dDeletionScore {
             penalty_bits: s_zero,
             ..
-        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &ref_to_atom,
             sites: &zero_sites,
@@ -243,10 +243,10 @@ proptest! {
             env_bounds,
             parent_folded_core_span: None,
         });
-        let Mpnn3dDeletionScore {
+        let Struct3dDeletionScore {
             penalty_bits: s_tiny,
             ..
-        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &ref_to_atom,
             sites: &tiny_sites,
@@ -263,10 +263,10 @@ proptest! {
 
         // 5. Zero mapped atoms returns exact (0.0, 0)
         let unmapped = vec![None; len];
-        let Mpnn3dDeletionScore {
+        let Struct3dDeletionScore {
             penalty_bits: s_unmap,
             core_deleted: core_unmap,
-        } = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &ref_res,
             ref_to_atom: &unmapped,
             sites: &zero_sites,

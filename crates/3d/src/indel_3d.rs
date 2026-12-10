@@ -4,10 +4,10 @@
 //! Splits template-invariant 3D geometry ([`BaseIndel3dAtomGeom`]: $C_\alpha$ coordinates,
 //! `u32` unbroken polymer `chain_seg_id`, and break-aware Kabsch–Sander DSSP interior/cap/turn/loop
 //! [`IndelSsClass`]) from reference- and conditioning-sequence-dependent overlays
-//! ([`SiteFusionReliability`] membrane/patch metadata and optional `ProteinMPNN` Shannon
-//! structural constraint `I_MPNN(a) = log2(20) - H_2(p_MPNN,a)`),
-//! preventing cross-reference cache poisoning between single-construct (`P_overlaid`) and batch
-//! (`Q_overlaid`) scoring while reusing precomputed `HSE-up`/`CV_i` without extra `CaBlockAabb` passes.
+//! ([`SiteFusionReliability`] membrane/patch metadata and optional `PVVEP05` `Struct3d` Shannon
+//! structural constraint `I_3D(a) = log2(20) - H_2(p_3D,a)`),
+//! preventing cross-reference cache poisoning between single-construct and batch
+//! scoring while reusing precomputed `HSE-up`/`CV_i` without extra `CaBlockAabb` passes.
 
 use crate::dssp::{DsspHBondCounts, compute_dssp_with_hbonds_and_gaps};
 use crate::math::dist_sq;
@@ -22,7 +22,7 @@ use pvault_core::types::{
 /// Template-invariant per-atom 3D indel geometry (`20 B`, `Copy`, `INV-INDEL-3D-PHYSICS-1`).
 ///
 /// Safe to cache strictly by `PrecomputedCluster3d` pointer across single-construct and batch
-/// evaluations because it contains zero reference-sequence or MPNN-conditioning state.
+/// evaluations because it contains zero reference-sequence or neural conditioning state.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BaseIndel3dAtomGeom {
     /// Template $C_\alpha$ coordinates in Ångströms (`[f32::NAN; 3]` when non-finite).
@@ -40,15 +40,15 @@ const _: () = assert!(core::mem::size_of::<BaseIndel3dAtomGeom>() == 20);
 pub struct Indel3dProfileInput<'a> {
     /// Template backbone coordinates (`len == n_atoms`).
     pub atoms: &'a [BackboneResidueAtoms],
-    /// **Native 3D template sequence** (never query-overlaid MPNN conditioning residues) for exact
-    /// physical Kabsch–Sander DSSP Proline amide-H exclusion (`INV-3D-ESCOTT-PATCH-CV-1`).
+    /// **Native 3D template sequence** for exact physical Kabsch–Sander DSSP Proline amide-H
+    /// exclusion (`INV-3D-ESCOTT-PATCH-CV-1`).
     pub native_residues: Option<&'a [Residue]>,
     /// Canonical or raw polymer gap runs splitting backbone segments and DSSP cap boundaries.
     pub gap_runs: &'a [PolymerGapRun],
     /// Precomputed per-atom [`SiteFusionReliability`] (`len == atoms.len()`), reusing `HSE-up`/`CV_i`.
     pub reliability: &'a [SiteFusionReliability],
-    /// Optional Dutton (2024) `ProteinMPNN` tied-ddG tensor `[n_atoms][20]` in nats.
-    pub mpnn_ddg_nats: Option<&'a [[f32; 20]]>,
+    /// Optional `PVVEP05` `Struct3dTowerV3` single-mutant ΔΔG tensor `[n_atoms][20]` in nats.
+    pub struct3d_ddg_nats: Option<&'a [[f32; 20]]>,
 }
 
 use crate::math::is_finite_xyz;
@@ -153,8 +153,8 @@ fn classify_dssp_indel_ss_classes(
     out
 }
 
-/// Computes normalized uniform-reference `ProteinMPNN` Shannon information content
-/// `u_MPNN = (log2(20) - H_2(p)) / log2(20) in [0.0, 1.0]` from a single-mutant `ddg_log_odds`
+/// Computes normalized uniform-reference 3D structural Shannon information content
+/// `u_3D = (log2(20) - H_2(p)) / log2(20) in [0.0, 1.0]` from a single-mutant `ddg_log_odds`
 /// row in nats (`OptionalUnitQ8::NONE` if any entry is non-finite).
 #[inline]
 #[must_use]
@@ -162,7 +162,7 @@ fn classify_dssp_indel_ss_classes(
     clippy::cast_possible_truncation,
     reason = "Normalized Shannon information ratio in [0.0, 1.0] fits cleanly in f32"
 )]
-pub fn compute_mpnn_site_info_unit(row: &[f32; 20]) -> OptionalUnitQ8 {
+pub fn compute_struct3d_site_info_unit(row: &[f32; 20]) -> OptionalUnitQ8 {
     let mut max_g = f64::NEG_INFINITY;
     for &g in row {
         if !g.is_finite() {
@@ -242,13 +242,13 @@ pub fn build_base_indel_3d_geom(
     build_base_indel_3d_geom_with_hbonds(atoms, native_residues, gap_runs).0
 }
 
-/// Overlays per-reference [`SiteFusionReliability`] and optional `ProteinMPNN` `ddg_log_odds`
+/// Overlays per-reference [`SiteFusionReliability`] and optional `PVVEP05` `Struct3d` `ddg_nats`
 /// onto cached template-invariant [`BaseIndel3dAtomGeom`] in a single $O(L)$ pass (`~1–5 µs`).
 #[must_use]
 pub fn finalize_indel_3d_atom_sites(
     base_geom: &[BaseIndel3dAtomGeom],
     reliability: &[SiteFusionReliability],
-    mpnn_ddg_nats: Option<&[[f32; 20]]>,
+    struct3d_ddg_nats: Option<&[[f32; 20]]>,
 ) -> Vec<Indel3dAtomSite> {
     let n = base_geom.len();
     let mut out = Vec::with_capacity(n);
@@ -257,15 +257,15 @@ pub fn finalize_indel_3d_atom_sites(
             .get(idx)
             .copied()
             .unwrap_or(SiteFusionReliability::NEUTRAL);
-        let mpnn_info_unit = mpnn_ddg_nats
+        let struct3d_info_unit = struct3d_ddg_nats
             .and_then(|rows| rows.get(idx))
-            .map_or(OptionalUnitQ8::NONE, compute_mpnn_site_info_unit);
+            .map_or(OptionalUnitQ8::NONE, compute_struct3d_site_info_unit);
         out.push(Indel3dAtomSite {
             ca_xyz: geom.ca_xyz,
             chain_seg_id: geom.chain_seg_id,
             reliability: rel,
             ss_class: geom.ss_class,
-            mpnn_info_unit,
+            struct3d_info_unit,
         });
     }
     out
@@ -276,7 +276,7 @@ pub fn finalize_indel_3d_atom_sites(
 #[must_use]
 pub fn build_indel_3d_atom_sites(inp: &Indel3dProfileInput<'_>) -> Vec<Indel3dAtomSite> {
     let base = build_base_indel_3d_geom(inp.atoms, inp.native_residues, inp.gap_runs);
-    finalize_indel_3d_atom_sites(&base, inp.reliability, inp.mpnn_ddg_nats)
+    finalize_indel_3d_atom_sites(&base, inp.reliability, inp.struct3d_ddg_nats)
 }
 
 #[cfg(test)]
@@ -340,7 +340,7 @@ mod tests {
             native_residues: Some(&seq),
             gap_runs: &[],
             reliability: &rel,
-            mpnn_ddg_nats: None,
+            struct3d_ddg_nats: None,
         });
         assert_eq!(sites.len(), 16);
         assert!(sites.iter().all(|s| s.chain_seg_id == 0));
@@ -363,13 +363,13 @@ mod tests {
             native_residues: Some(&seq),
             gap_runs: &[],
             reliability: &rel_rot,
-            mpnn_ddg_nats: None,
+            struct3d_ddg_nats: None,
         });
         for i in 0..16 {
             assert_eq!(sites[i].chain_seg_id, sites_rot[i].chain_seg_id);
             assert_eq!(sites[i].ss_class, sites_rot[i].ss_class);
             assert_eq!(sites[i].reliability, sites_rot[i].reliability);
-            assert_eq!(sites[i].mpnn_info_unit, sites_rot[i].mpnn_info_unit);
+            assert_eq!(sites[i].struct3d_info_unit, sites_rot[i].struct3d_info_unit);
         }
         let d_orig = dist_sq(sites[5].ca_xyz, sites[7].ca_xyz).sqrt();
         let d_rot = dist_sq(sites_rot[5].ca_xyz, sites_rot[7].ca_xyz).sqrt();
@@ -398,22 +398,22 @@ mod tests {
     }
 
     #[test]
-    fn mpnn_shannon_info_is_unsaturated_for_locked_trp_and_zero_for_uniform() {
+    fn struct3d_shannon_info_is_unsaturated_for_locked_trp_and_zero_for_uniform() {
         let uniform = [0.0_f32; 20];
-        let u_unit = compute_mpnn_site_info_unit(&uniform);
+        let u_unit = compute_struct3d_site_info_unit(&uniform);
         assert!(u_unit.get().expect("finite uniform") < 1e-3);
 
-        // 100%-locked Trp (idx 18 = 0.0, all others -30.0 nats): uniform-reference Shannon I_MPNN = log2(20).
+        // 100%-locked Trp (idx 18 = 0.0, all others -30.0 nats): uniform-reference Shannon I_3D = log2(20).
         let mut locked_trp = [-30.0_f32; 20];
         locked_trp[18] = 0.0;
-        let t_unit = compute_mpnn_site_info_unit(&locked_trp);
+        let t_unit = compute_struct3d_site_info_unit(&locked_trp);
         let bits = t_unit.get().expect("finite locked trp") * LOG2_20_BITS;
         assert!((bits - LOG2_20_BITS).abs() < 0.02);
 
         // Non-finite logit fails closed to NONE.
         let mut nan_row = [0.0_f32; 20];
         nan_row[3] = f32::NAN;
-        assert!(compute_mpnn_site_info_unit(&nan_row).is_none());
+        assert!(compute_struct3d_site_info_unit(&nan_row).is_none());
     }
 
     #[test]

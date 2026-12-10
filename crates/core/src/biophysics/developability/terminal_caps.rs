@@ -645,7 +645,24 @@ fn rebase_sp_override_and_clamp_for_core(
                 super::super::SignalPeptideOverride::Predicted
             }
         }
-        other => other,
+        super::super::SignalPeptideOverride::NeuralPredicted {
+            cleavage_end: Some(pos),
+        } => {
+            let shifted = pos.get().saturating_sub(core_s0 as u16);
+            if shifted > 0 {
+                super::super::SignalPeptideOverride::neural_predicted(Some(shifted))
+            } else {
+                super::super::SignalPeptideOverride::neural_predicted(None)
+            }
+        }
+        super::super::SignalPeptideOverride::NeuralPredicted { cleavage_end: None } => {
+            super::super::SignalPeptideOverride::neural_predicted(None)
+        }
+        super::super::SignalPeptideOverride::Curated {
+            has_signal_peptide: false,
+            ..
+        }
+        | super::super::SignalPeptideOverride::Predicted => sp_override,
     };
     (rebased_override, rebased_clamp)
 }

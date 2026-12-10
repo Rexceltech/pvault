@@ -1755,7 +1755,7 @@ fn read_workflows_guide() -> Value {
                 "steps": [
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
                     "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
-                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via MSA+MPNN ΔE (drill down >8KiB via drill_down['leaderboard']).",
+                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via PVVEP05 dual-tower ΔE (drill down >8KiB via drill_down['leaderboard']).",
                     "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}) -> audit ΔE fitness penalties and rank stabilizing single mutants (use Step 3 batch mutations for multi-mutants; drill down >8KiB via drill_down['dms'])."
                 ]
             },
@@ -1791,7 +1791,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "cofactors_3d_vs_apo": "3D BioLiP2 holo: 90.9% prec, 93.8% rec, F1=0.923 (drugs dropped). Apo Pfam-EB+PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR (absence never rules out binding).",
             "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a mAb viscosity classifier.",
             "domak_3d": "Contiguous single-cut domains (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
-            "evolution_and_indels": "GEMME + Durbin HMM + ProteinMPNN tied_ddg (<=2,048 aa) + mfDCA; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
+            "evolution_and_indels": "PVVEP05 dual-tower neural VEP (EvoTowerV4 + Struct3dTowerV3 + HybridS2 indels + pairwise J_ij couplings) with PVTOPO01 v2 + RM-177 topology; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
         },
@@ -2343,7 +2343,7 @@ mod tests {
                 "composite_score": 2.5 - (idx as f64) * 0.01,
                 "msa_delta_e": 1.2,
                 "delta_e_epistatic": 0.3,
-                "mpnn_3d_delta_e": 1.0,
+                "struct3d_delta_e": 1.0,
                 "ultraconserved": false
             }));
         }
@@ -2357,7 +2357,7 @@ mod tests {
                 "mutable_columns_count": 60,
                 "locked_columns_count": 0,
                 "top_single_mutants": singles,
-                "fitness_source": "msa_plus_mpnn_3d"
+                "fitness_source": "pvvep_dual_3d_evo"
             }
         });
         let mut store = AuditReportStore::new();

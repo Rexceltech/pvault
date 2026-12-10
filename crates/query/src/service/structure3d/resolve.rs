@@ -309,7 +309,7 @@ impl BioHoloPriority {
 }
 
 /// Explicit policy governing which `PV3DASM2` Biological Assembly 1 partner chains are admitted
-/// into oligomer interface contact flagging and multichain `ProteinMPNN` backbone conditioning
+/// into oligomer interface contact flagging and multichain `PVVEP05` backbone conditioning
 /// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -321,7 +321,7 @@ pub enum AssemblyPartnerFilter {
     /// On single-chain monomer audits, keep homomeric symmetry mates (`partner_cid == self_cid`)
     /// and same-species native partners, while excluding heterologous cross-species partner chains
     /// (different canonical species `TaxId`, e.g., exogenous inhibitor BLIP, camelid nanobody,
-    /// murine Fab) from `ProteinMPNN` conditioning and `iface:` contact flags.
+    /// murine Fab) from `PVVEP05` partner conditioning and `iface:` contact flags.
     ExcludeCrossSpeciesPartners = 1,
 }
 
@@ -2438,7 +2438,7 @@ fn compute_atoms_bounding_sphere(
         let cb = if is_finite_xyz3(atom.cb) {
             atom.cb
         } else {
-            pvault_3d::mpnn::dauparas_virtual_cb(atom)
+            pvault_3d::dauparas_virtual_cb(atom)
         };
         if is_finite_xyz3(cb) {
             sx += f64::from(cb[0]);
@@ -2468,7 +2468,7 @@ fn compute_atoms_bounding_sphere(
         let cb = if is_finite_xyz3(atom.cb) {
             atom.cb
         } else {
-            pvault_3d::mpnn::dauparas_virtual_cb(atom)
+            pvault_3d::dauparas_virtual_cb(atom)
         };
         if is_finite_xyz3(cb) {
             max_r2 = max_r2.max(dist_sq(center, cb));
@@ -2571,7 +2571,7 @@ fn should_skip_assembly_partner_chain(
 }
 
 /// Computes the per-atom `PV3DASM2` Biological Assembly 1 oligomeric inter-chain interface contact
-/// mask (`<= 8.0 Å` $C_\alpha$/$C_\beta$) for `chain_id` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+/// mask (`<= 8.0 Å` $C_\alpha$/$C_\beta$) for `chain_id`.
 ///
 /// Admits all Biological Assembly 1 partner chains (`AssemblyPartnerFilter::IncludeAllAssembly1Partners`).
 /// For single-chain monomer audits that exclude cross-species exogenous partners, use
@@ -2595,7 +2595,7 @@ pub fn compute_pv3dasm2_oligomer_interface_mask(
 }
 
 /// Filter-aware oligomer interface mask (`<= 8.0 Å` $C_\alpha$/$C_\beta$) supporting single-chain
-/// monomer exogenous-partner exclusion (`INV-MPNN-SITE-GATE-MULTINOISE-1`,
+/// monomer exogenous-partner exclusion (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
 /// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 #[must_use]
 pub fn compute_pv3dasm2_oligomer_interface_mask_with_filter(
@@ -2711,11 +2711,10 @@ pub fn compute_pv3dasm2_oligomer_interface_mask_with_filter(
 }
 
 /// Default $C_\alpha$ interface crop cutoff (`15.0 Å`) for `PV3DASM2` Biological Assembly 1
-/// multi-chain `ProteinMPNN` partner backbone assembly (`INV-MPNN-MULTICHAIN-ASM-1`).
-pub const MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A: f32 = 15.0;
+/// multi-chain partner backbone assembly (`INV-PVVEP-MULTICHAIN-ASM-1`).
+pub const PARTNER_INTERFACE_CROP_CUTOFF_A: f32 = 15.0;
 
-/// Combined result of a single fused `PV3DASM2` Biological Assembly 1 partner scan
-/// (`INV-MPNN-MULTICHAIN-ASM-1`).
+/// Combined result of a single fused `PV3DASM2` Biological Assembly 1 partner scan.
 #[derive(Clone, Debug)]
 pub struct Pv3dAsm2OligomerContext {
     /// Per-target-atom `<= 8.0 Å` dual $C_\alpha$/$C_\beta$ inter-chain interface contact mask.
@@ -2725,7 +2724,7 @@ pub struct Pv3dAsm2OligomerContext {
     pub interface_contacts: Option<Vec<Option<(pvault_core::epistasis::SmallAsciiTag, u16)>>>,
     /// Interface-cropped (`<= 15.0 Å` $C_\alpha$) multi-chain partner backbones in the target
     /// chain's coordinate frame (`target_len + partner_len <= max_total_residues`).
-    pub partner_context: Option<pvault_3d::mpnn::MpnnPartnerContext>,
+    pub partner_context: Option<pvault_3d::PartnerBackboneContext>,
     /// Number of valid Biological Assembly 1 partner instances evaluated for this chain
     /// (preserves confirmed-negative multi-chain evaluation status even when `interface_mask`
     /// and `partner_context` are both `None`).
@@ -2735,7 +2734,7 @@ pub struct Pv3dAsm2OligomerContext {
 /// Computes exact proper-$SE(3)$ relative transform (`T_rel = T_self^{-1} o T_partner`,
 /// `R_rel = R_s^T * R_p`, `t_rel = R_s^T * (t_p - t_s)`),
 /// placing partner atoms directly into the target chain's local coordinate frame without altering
-/// target coordinates or virtual-$C_\beta$ chirality (`INV-MPNN-MULTICHAIN-ASM-1`).
+/// target coordinates or virtual-$C_\beta$ chirality (`INV-PVVEP-MULTICHAIN-ASM-1`).
 #[inline]
 fn compose_relative_se3_op(
     self_op: &pvault_core::types::RawAssemblyOp,
@@ -2795,7 +2794,7 @@ fn build_canonical_poly_indices(
 
 fn build_partner_chain_membrane_labels(
     residues: &[Residue],
-) -> Option<Vec<pvault_3d::mpnn::MembraneResidueLabel>> {
+) -> Option<Vec<pvault_3d::MembraneResidueLabel>> {
     if residues.is_empty()
         || pvault_core::biophysics::count_tm_helices_19(
             pvault_core::types::PolypeptideSlice::full_length(residues),
@@ -2804,14 +2803,14 @@ fn build_partner_chain_membrane_labels(
         return None;
     }
     let identity_map: Vec<Option<usize>> = (0..residues.len()).map(Some).collect();
-    pvault_3d::mpnn::build_atom_membrane_labels(residues, &identity_map, residues.len())
+    pvault_3d::build_atom_membrane_labels(residues, &identity_map, residues.len())
 }
 
 struct CachedPartnerComplexChain {
     atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
     residues: Vec<Residue>,
     orig_poly_idx: Vec<i64>,
-    membrane_labels: Option<Vec<pvault_3d::mpnn::MembraneResidueLabel>>,
+    membrane_labels: Option<Vec<pvault_3d::MembraneResidueLabel>>,
     auth_chain_tag: Option<pvault_core::epistasis::SmallAsciiTag>,
     center: [f32; 3],
     radius: f32,
@@ -2924,7 +2923,7 @@ fn finalize_partner_crop_context(
     partner_cache: &std::collections::HashMap<P3dChainId, Option<CachedPartnerComplexChain>>,
     mut candidates: Vec<PartnerCropCandidate>,
     budget: usize,
-) -> Option<pvault_3d::mpnn::MpnnPartnerContext> {
+) -> Option<pvault_3d::PartnerBackboneContext> {
     if candidates.is_empty() || budget == 0 {
         return None;
     }
@@ -3000,12 +2999,12 @@ fn finalize_partner_crop_context(
                 .membrane_labels
                 .as_deref()
                 .and_then(|ls| ls.get(cand.orig_idx).copied())
-                .unwrap_or(pvault_3d::mpnn::MembraneResidueLabel::Soluble);
+                .unwrap_or(pvault_3d::MembraneResidueLabel::Soluble);
             mem_out.push(lbl);
         }
     }
 
-    (!atoms.is_empty()).then_some(pvault_3d::mpnn::MpnnPartnerContext {
+    (!atoms.is_empty()).then_some(pvault_3d::PartnerBackboneContext {
         atoms,
         residues,
         chain_ids,
@@ -3063,9 +3062,9 @@ fn prepare_assembly1_self_frame(
 }
 
 /// Resolves both the `<= 8.0 Å` $C_\alpha$/$C_\beta$ `PV3DASM2` Biological Assembly 1 oligomeric
-/// interface contact mask AND the `<= 15.0 Å` $C_\alpha$ multi-chain `ProteinMPNN` partner
+/// interface contact mask AND the `<= 15.0 Å` $C_\alpha$ multi-chain `PVVEP05` partner
 /// backbone context in a **single fused pass** over Biological Assembly 1 partner ops
-/// (`INV-MPNN-MULTICHAIN-ASM-1`).
+/// (`INV-PVVEP-MULTICHAIN-ASM-1`).
 ///
 /// Guarantees:
 /// - $O(1)$ zero-allocation fast-exit (`None`) for monomers (`assembly1_total_chains <= 1`) or
@@ -3188,7 +3187,7 @@ impl OligomerInterfaceAccum {
     }
 }
 
-/// Resolves `PV3DASM2` Biological Assembly 1 oligomer interface contacts and `ProteinMPNN`
+/// Resolves `PV3DASM2` Biological Assembly 1 oligomer interface contacts and `PVVEP05`
 /// multichain backbone partner context for `chain_id`, admitting all Assembly 1 partners.
 ///
 /// For single-chain monomer audits that exclude cross-species exogenous partners, use
@@ -3274,7 +3273,7 @@ pub fn resolve_pv3dasm2_oligomer_context_with_filter(
 ) -> Option<Pv3dAsm2OligomerContext> {
     let frame = prepare_assembly1_self_frame(p3d_reader, chain_id, self_atoms)?;
     let iface_cutoff = pvault_3d::hse::OLIGOMER_INTERFACE_CONTACT_CUTOFF_A;
-    let crop_cutoff = MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A;
+    let crop_cutoff = PARTNER_INTERFACE_CROP_CUTOFF_A;
     let partner_budget = max_total_residues.saturating_sub(self_atoms.len());
     let self_ca_blocks = (partner_budget > 0
         && self_atoms.len() >= pvault_3d::state3di::CA_BLOCK_MIN_CHAIN_LEN)

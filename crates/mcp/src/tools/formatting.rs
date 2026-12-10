@@ -440,7 +440,8 @@ pub(super) fn compact_vault_overview_for_mcp(
             "total_bytes": dto.total_bytes,
             "bits_per_residue": dto.bits_per_residue,
             "has_3d_structures": dto.total_conformations > 0,
-            "mpnn": dto.mpnn,
+            "vep": dto.vep,
+            "topo": dto.topo,
         }));
     }
 

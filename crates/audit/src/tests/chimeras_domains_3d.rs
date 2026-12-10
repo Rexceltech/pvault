@@ -2058,7 +2058,7 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
     let p3d_part =
         build_synthetic_p3d(&seq[..20], vec![90u8; 20], StructureSource::WwPdb, "1TIN_A");
     let proj_part = AtomConstructProjection::build(&p3d_part, &seq);
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
     let out_part = audit.evaluate_chain_domains_surface_and_rescue(
         crate::structural_model::AdmittedChainDomains {
             cover_kind: crate::structural_model::TemplateCoverKind::SingleSpine,
@@ -2088,7 +2088,7 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
             single_track_fold_authority: None,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     );
     assert!(
         out_part.structural_model.surface_audit.is_none()
@@ -2115,7 +2115,7 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
     let poly = PolypeptideSlice::full_length(&seq);
     let crop = compute_soluble_core_crop(poly);
     let p3d_full = build_synthetic_p3d(&seq, vec![92u8; 60], StructureSource::WwPdb, "2FUL_A");
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
     let out_full = audit.evaluate_chain_domains_surface_and_rescue(
         crate::structural_model::AdmittedChainDomains {
             cover_kind: crate::structural_model::TemplateCoverKind::SingleSpine,
@@ -2145,7 +2145,7 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
             single_track_fold_authority: None,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     );
     let surf = out_full.structural_model.surface_audit.expect("N=1 surf");
     assert!(surf.projected_domains.is_empty());
@@ -3203,7 +3203,7 @@ fn eval_composite_with_poisoned_spine(
         )
         .expect("admitted");
     let resolved_3d_mask = ChainStructuralModel::compute_resolved_3d_mask(&admitted, seq.len());
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
     audit.evaluate_chain_domains_surface_and_rescue(
         crate::structural_model::AdmittedChainDomains {
             cover_kind: crate::structural_model::TemplateCoverKind::CompositeMultiCluster,
@@ -3222,7 +3222,7 @@ fn eval_composite_with_poisoned_spine(
             single_track_fold_authority: None,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     )
 }
 
@@ -6434,7 +6434,7 @@ fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_
         seq_str.len()
     ));
     let audit = AuditSvc(&h.service);
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
     let unified = audit.evaluate_chain_domains_surface_and_rescue(
         crate::structural_model::AdmittedChainDomains {
             cover_kind: crate::structural_model::TemplateCoverKind::SingleSpine,
@@ -6453,7 +6453,7 @@ fn issue_1_8a_unadmitted_p3d_surface_ineligible_abstains_no_linked_3d_not_lacks_
             single_track_fold_authority: None,
             suite: crate::chain_eval::AuditSuiteRequest::StandardOnly,
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     );
     assert!(unified.structural_model.surface_audit.is_none());
     assert!(unified.structural_model.domains.is_empty());

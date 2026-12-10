@@ -140,7 +140,7 @@ pub(crate) struct CompactBatchRankRowDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) delta_e_epistatic: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) mpnn_3d_delta_e: Option<f32>,
+    pub(crate) struct3d_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) effect_class: Option<MutationalEffectClass>,
     #[serde(skip_serializing_if = "is_zero_u16")]
@@ -154,7 +154,7 @@ pub(crate) struct CompactBatchRankRowDto {
     #[serde(skip_serializing_if = "is_false")]
     pub(crate) breaks_3d_disulfide: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) mpnn_3d_status: Option<pvault_core::epistasis::BatchMpnn3dStatus>,
+    pub(crate) struct3d_status: Option<pvault_core::epistasis::BatchStruct3dStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) unmodeled_3d_sites: Vec<ConstructPos1>,
 }
@@ -482,14 +482,14 @@ fn build_compact_leaderboard_rows(
             composite_score: entry.composite_score,
             msa_delta_e: entry.msa_delta_e,
             delta_e_epistatic: entry.delta_e_epistatic,
-            mpnn_3d_delta_e: entry.mpnn_3d_delta_e,
+            struct3d_delta_e: entry.struct3d_delta_e,
             effect_class: entry.effect_class,
             ultraconserved_violations: entry.ultraconserved_violations,
             unscored_positions: entry.unscored_positions.clone(),
             primary_edit: entry.primary_edit.clone(),
             site: entry.site.clone(),
             breaks_3d_disulfide: entry.breaks_3d_disulfide,
-            mpnn_3d_status: entry.mpnn_3d_status,
+            struct3d_status: entry.struct3d_status,
             unmodeled_3d_sites: entry.unmodeled_3d_sites.clone(),
         })
         .collect();
@@ -1375,9 +1375,9 @@ mod tests {
         let mut rep = make_synthetic_report(1, 0);
         rep.batch_leaderboard_meta = Some(BatchLeaderboardMeta {
             ranking_mode: BatchRankingMode::ParentAnchored,
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             neff: Some(42.0),
-            mpnn_model: Some("ProteinMPNN".to_owned()),
+            vep_model: Some("PVVEP05".to_owned()),
             multi_mutant_mode: None,
         });
         rep.batch_leaderboard = Some(
@@ -1391,7 +1391,7 @@ mod tests {
                     composite_score: Some(1.25 - (idx as f32) * 0.05),
                     msa_delta_e: Some(0.8),
                     delta_e_epistatic: Some(-0.1),
-                    mpnn_3d_delta_e: Some(0.55),
+                    struct3d_delta_e: Some(0.55),
                     ultraconserved_violations: 1,
                     effect_class: Some(MutationalEffectClass::Beneficial),
                     unscored_positions: Vec::new(),
@@ -1399,7 +1399,7 @@ mod tests {
                     site: Some("100:buried".to_owned()),
                     delta_mass_da: Some(69.0691),
                     breaks_3d_disulfide: false,
-                    mpnn_3d_status: None,
+                    struct3d_status: None,
                     unmodeled_3d_sites: Vec::new(),
                 })
                 .collect(),
@@ -1505,7 +1505,7 @@ mod tests {
                     composite_score: 2.0 - (i as f32) * 0.02,
                     msa_delta_e: Some(1.1),
                     delta_e_epistatic: Some(0.2),
-                    mpnn_3d_delta_e: Some(0.7),
+                    struct3d_delta_e: Some(0.7),
                     ultraconserved: false,
                     redox_cys_warning: false,
                 }
@@ -1523,7 +1523,7 @@ mod tests {
             locked_positions: Vec::new(),
             unaligned_positions: Vec::new(),
             top_single_mutants: singles,
-            fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+            fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             oxidizing_redox_cys_note: None,
         });
         rep

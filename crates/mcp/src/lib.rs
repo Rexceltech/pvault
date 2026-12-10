@@ -79,8 +79,10 @@ pub struct McpServer<S: VaultStorage> {
     pub reader: Arc<VaultReader<S>>,
     pub(crate) p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     pub(crate) p3d_join_cache: Arc<std::sync::OnceLock<pvault_query::service::P3dJoinIndex>>,
-    pub(crate) mpnn_models: Option<Arc<pvault_query::service::MpnnModelSet>>,
-    pub(crate) mpnn_status: pvault_query::service::MpnnRuntimeStatus,
+    pub(crate) vep_model: Option<Arc<pvault_query::service::MappedPvvepModel>>,
+    pub(crate) vep_status: pvault_query::service::VepRuntimeStatus,
+    pub(crate) topo_model: Option<Arc<pvault_query::service::MappedPvTopoModel>>,
+    pub(crate) topo_status: pvault_query::service::TopoRuntimeStatus,
     pub(crate) domain_vaults: Vec<Arc<VaultReader<S>>>,
     pub(crate) catalog: pvault_query::service::VaultCatalog<S>,
     pub(crate) artifact_transport: ArtifactTransport,
@@ -116,8 +118,10 @@ impl<S: VaultStorage> McpServer<S> {
             reader,
             p3d_reader: None,
             p3d_join_cache,
-            mpnn_models: None,
-            mpnn_status: pvault_query::service::MpnnRuntimeStatus::NotRequiredNo3d,
+            vep_model: None,
+            vep_status: pvault_query::service::VepRuntimeStatus::default(),
+            topo_model: None,
+            topo_status: pvault_query::service::TopoRuntimeStatus::default(),
             domain_vaults,
             catalog,
             artifact_transport: ArtifactTransport::LocalFilesystem,
@@ -156,38 +160,62 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
-    /// Attaches zero-copy `mmap`'d `.pvmpnn` weights (`ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN`)
-    /// to both the default service and every vault registered in the internal [`VaultCatalog`]
-    /// (`INV-MPNN-WAVE2-MMAP-1`).
+    /// Attaches a zero-copy `mmap`'d `.pvvep` (`PVVEP05` / `PVVEP01`) neural VEP model to both the
+    /// default service and every vault registered in the internal [`VaultCatalog`].
     #[must_use]
-    pub fn with_mpnn_models(
+    pub fn with_vep_model(
         mut self,
-        mpnn_models: Arc<pvault_query::service::MpnnModelSet>,
+        vep_model: Arc<pvault_query::service::MappedPvvepModel>,
     ) -> Self {
-        if let Some(inv) = mpnn_models.bundle_inventory() {
-            self.mpnn_status = pvault_query::service::MpnnRuntimeStatus::LoadedFullBundle(inv);
-        }
-        self.mpnn_models = Some(Arc::clone(&mpnn_models));
-        self.catalog.register_mpnn_models(mpnn_models);
+        let bundle = pvault_query::service::ResolvedVepBundle::loaded(vep_model);
+        self = self.with_vep_bundle(bundle);
         self
     }
 
-    /// Attaches a complete fail-closed [`pvault_query::service::ResolvedMpnnBundle`] (including
-    /// `DisabledByFlag`) across the default service and internal [`VaultCatalog`]
-    /// (`INV-MPNN-FAIL-CLOSED-1`).
+    /// Attaches a complete fail-closed [`pvault_query::service::ResolvedVepBundle`] across the
+    /// default service and internal [`VaultCatalog`] (`INV-VEP-TOPO-FAIL-CLOSED-1`).
     #[must_use]
-    pub fn with_mpnn_bundle(mut self, bundle: pvault_query::service::ResolvedMpnnBundle) -> Self {
-        self.mpnn_models = bundle.models.clone().filter(|m| !m.is_empty());
-        self.mpnn_status = bundle.status.clone();
-        self.catalog.register_mpnn_bundle(bundle);
+    pub fn with_vep_bundle(mut self, bundle: pvault_query::service::ResolvedVepBundle) -> Self {
+        self.vep_model.clone_from(&bundle.model);
+        self.vep_status.clone_from(&bundle.status);
+        self.catalog.register_vep_bundle(bundle);
         self
     }
 
-    /// Returns the closed [`pvault_query::service::MpnnRuntimeStatus`] configured on this MCP server.
+    /// Returns the closed [`pvault_query::service::VepRuntimeStatus`] configured on this MCP server.
     #[inline]
     #[must_use]
-    pub const fn mpnn_status(&self) -> &pvault_query::service::MpnnRuntimeStatus {
-        &self.mpnn_status
+    pub const fn vep_status(&self) -> &pvault_query::service::VepRuntimeStatus {
+        &self.vep_status
+    }
+
+    /// Attaches a zero-copy `mmap`'d `.pvtopo` (`PVTOPO01 v2`) neural topology model to both the
+    /// default service and every vault registered in the internal [`VaultCatalog`].
+    #[must_use]
+    pub fn with_topo_model(
+        mut self,
+        topo_model: Arc<pvault_query::service::MappedPvTopoModel>,
+    ) -> Self {
+        let bundle = pvault_query::service::ResolvedTopoBundle::loaded(topo_model);
+        self = self.with_topo_bundle(bundle);
+        self
+    }
+
+    /// Attaches a complete fail-closed [`pvault_query::service::ResolvedTopoBundle`] across the
+    /// default service and internal [`VaultCatalog`] (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    #[must_use]
+    pub fn with_topo_bundle(mut self, bundle: pvault_query::service::ResolvedTopoBundle) -> Self {
+        self.topo_model.clone_from(&bundle.model);
+        self.topo_status.clone_from(&bundle.status);
+        self.catalog.register_topo_bundle(bundle);
+        self
+    }
+
+    /// Returns the closed [`pvault_query::service::TopoRuntimeStatus`] configured on this MCP server.
+    #[inline]
+    #[must_use]
+    pub const fn topo_status(&self) -> &pvault_query::service::TopoRuntimeStatus {
+        &self.topo_status
     }
 
     /// Registers a `.pdom`-equipped companion domain vault for cross-vault linker auditing without
@@ -407,10 +435,15 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(ref p3d) = self.p3d_reader {
             svc = svc.with_structure_vault(Arc::clone(p3d));
         }
-        svc = svc.with_mpnn_bundle(pvault_query::service::ResolvedMpnnBundle {
-            models: self.mpnn_models.clone(),
-            status: self.mpnn_status.clone(),
-        });
+        svc = svc
+            .with_vep_bundle(pvault_query::service::ResolvedVepBundle {
+                model: self.vep_model.clone(),
+                status: self.vep_status.clone(),
+            })
+            .with_topo_bundle(pvault_query::service::ResolvedTopoBundle {
+                model: self.topo_model.clone(),
+                status: self.topo_status.clone(),
+            });
         svc
     }
 

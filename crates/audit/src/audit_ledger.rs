@@ -129,7 +129,7 @@ pub enum AuditCheckStatus {
     /// Modality detected one or more deterministic construct conflicts (never masked by skips/caveats).
     Conflict = 3,
     /// Modality ran partially (construct-specific template caveat, mixed-multimer partial skip,
-    /// MPNN length limit with MSA scored, or DNA optimization skipped after sequence validation).
+    /// PVVEP05 length limit or bypass with analytical MSA scored, or DNA optimization skipped after sequence validation).
     Partial = 4,
     /// Modality was not evaluated (omitted `host`, missing 3D template, apo cofactor skip, orphan,
     /// or Stage-0 early-exit abort).
@@ -385,16 +385,18 @@ pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditChec
         S::DnaOptimizationSkipped => M::InputAndTranslation,
         S::HostCompatibilitySkipped | S::NonSecSpiLeaderSkipped => M::LeaderAndHost,
         S::CleavageCheckSkipped => M::CleavageAndProteases,
-        S::TopologyCheckSkipped | S::PdbNoveltySkipped => M::TopologyAndFold,
+        S::TopologyCheckSkipped | S::TopoDisabledByFlagSkipped | S::PdbNoveltySkipped => {
+            M::TopologyAndFold
+        }
         S::Surface3dSkipped | S::TemplateCaveatSkipped => M::DisulfidesAndSurface3d,
         S::CofactorCheckSkipped => M::CofactorsAndMetals,
         S::BatchRankingSkipped
         | S::DmsSkipped
         | S::EpistasisFitnessSkipped
-        | S::Mpnn3dDisabledByFlagSkipped
-        | S::Mpnn3dLengthLimitSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
-        | S::ShortPeptideHomologySkipped => M::VariantBiophysics,
+        | S::ShortPeptideHomologySkipped
+        | S::VepDisabledByFlagSkipped
+        | S::VepLengthLimitSkipped => M::VariantBiophysics,
         S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped => M::QuaternaryAndAssembly,
     }
 }
@@ -529,7 +531,7 @@ fn resolve_variant_biophysics_skipped_status(report: &ConstructAuditReportDto) -
         .filter(|s| skipped_ledger_modality(s.code) == M::VariantBiophysics)
         .any(|s| match s.code {
             S::ParentMutationsOutsideScoredDomainSkipped => true,
-            S::Mpnn3dLengthLimitSkipped | S::Mpnn3dDisabledByFlagSkipped => {
+            S::VepLengthLimitSkipped | S::VepDisabledByFlagSkipped => {
                 any_chain_has_fitness || has_batch || has_dms
             }
             S::EpistasisFitnessSkipped => {

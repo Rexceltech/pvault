@@ -154,36 +154,38 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
     }
 }
 
-fn sample_loaded_mpnn_status() -> pvault_query::service::MpnnRuntimeStatus {
-    use pvault_3d::mpnn::MpnnModelKind;
+fn sample_loaded_vep_status() -> pvault_query::service::VepRuntimeStatus {
     use pvault_query::service::{
-        MEMBRANE_MPNN_WEIGHTS_FILENAME, MpnnBundleInventory, MpnnModelDescriptor,
-        MpnnRuntimeStatus, PROTEIN_MPNN_002_WEIGHTS_FILENAME, PROTEIN_MPNN_WEIGHTS_FILENAME,
-        SOLUBLE_MPNN_WEIGHTS_FILENAME,
+        CANONICAL_VEP_MODEL_FILENAME, VepModelDescriptor, VepRuntimeStatus,
     };
-    MpnnRuntimeStatus::LoadedFullBundle(MpnnBundleInventory {
-        models: [
-            MpnnModelDescriptor {
-                filename: PROTEIN_MPNN_WEIGHTS_FILENAME.to_owned(),
-                kind: MpnnModelKind::ProteinMpnn,
-                byte_len: 6_789_012,
-            },
-            MpnnModelDescriptor {
-                filename: PROTEIN_MPNN_002_WEIGHTS_FILENAME.to_owned(),
-                kind: MpnnModelKind::ProteinMpnn,
-                byte_len: 6_789_012,
-            },
-            MpnnModelDescriptor {
-                filename: SOLUBLE_MPNN_WEIGHTS_FILENAME.to_owned(),
-                kind: MpnnModelKind::SolubleMpnn,
-                byte_len: 6_789_012,
-            },
-            MpnnModelDescriptor {
-                filename: MEMBRANE_MPNN_WEIGHTS_FILENAME.to_owned(),
-                kind: MpnnModelKind::MembraneMpnn,
-                byte_len: 6_794_240,
-            },
-        ],
+    VepRuntimeStatus::Loaded(VepModelDescriptor {
+        filename: CANONICAL_VEP_MODEL_FILENAME.to_owned(),
+        file_bytes: 15_412_160,
+        format: "PVVEP05".to_owned(),
+        version: 5,
+        num_members_3d: 1,
+        num_members_evo: 1,
+        has_struct3d: true,
+        has_evo: true,
+        default_indel_mode: "hybrid_s2".to_owned(),
+        flags: 0x7,
+    })
+}
+
+fn sample_loaded_topo_status() -> pvault_query::service::TopoRuntimeStatus {
+    use pvault_query::service::{
+        CANONICAL_TOPO_MODEL_FILENAME, TopoModelDescriptor, TopoRuntimeStatus,
+    };
+    TopoRuntimeStatus::Loaded(TopoModelDescriptor {
+        filename: CANONICAL_TOPO_MODEL_FILENAME.to_owned(),
+        file_bytes: 8_870_016,
+        format: "PVTOPO01".to_owned(),
+        version: 1,
+        arch: "A1".to_owned(),
+        input_dim: 59,
+        channels: 128,
+        num_members: 5,
+        num_states: 13,
     })
 }
 
@@ -248,7 +250,8 @@ fn sample_vault_overview_dto() -> pvault_query::service::VaultOverviewDto {
         )),
         structure_sources,
         column_distributions,
-        mpnn: sample_loaded_mpnn_status(),
+        vep: Some(sample_loaded_vep_status()),
+        topo: Some(sample_loaded_topo_status()),
     }
 }
 
@@ -263,14 +266,10 @@ fn test_compact_vault_overview_with_all_structure_sources_respects_inv_5_1() {
     )
     .expect("default compact overview");
     assert_eq!(default_compact["entity_kind"], "full_length_protein");
-    assert_eq!(default_compact["mpnn"]["status"], "loaded");
-    assert_eq!(
-        default_compact["mpnn"]["models"]
-            .as_array()
-            .expect("4 models")
-            .len(),
-        4
-    );
+    assert_eq!(default_compact["vep"]["status"], "loaded");
+    assert_eq!(default_compact["vep"]["format"], "PVVEP05");
+    assert_eq!(default_compact["topo"]["status"], "loaded");
+    assert_eq!(default_compact["topo"]["format"], "PVTOPO01");
     let mask = OverviewProjectionMask::from_slice(&[
         OverviewIncludeField::Sections,
         OverviewIncludeField::Provenance,

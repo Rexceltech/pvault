@@ -1294,7 +1294,7 @@ pub struct ConstructAuditReportDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedCheckDto>,
     pub chains: Vec<ChainViabilityDto>,
-    /// Hoisted batch leaderboard metadata (`ranking_mode`, `fitness_source`, `neff`, `mpnn_model`)
+    /// Hoisted batch leaderboard metadata (`ranking_mode`, `fitness_source`, `neff`, `vep_model`)
     /// emitted strictly alongside [`Self::batch_leaderboard`] (`RM-171`, `INV-BATCH-3AXIS-SITE-CTX-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_leaderboard_meta: Option<BatchLeaderboardMeta>,
@@ -1523,7 +1523,7 @@ pub(crate) struct ResolvedParentChain {
 }
 
 /// Closed 1-byte classifier of the primary audit target supplied at Stage 0 ingress
-/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`).
+/// (`INV-PR2-DEFAULTS-SSOT-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AuditTargetKind {
@@ -1566,7 +1566,7 @@ impl AuditTargetKind {
 }
 
 /// Cohesive stack-only `Copy` input descriptor for [`ConstructAuditDefaults::resolve_include_epistasis`]
-/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`, `INV-CORE-UNIFIED-PIPELINE-7`).
+/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-CORE-UNIFIED-PIPELINE-7`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EpistasisResolutionInput {
     pub explicit_include_epistasis: Option<bool>,
@@ -1616,7 +1616,7 @@ impl ConstructAuditDefaults {
     ///   `target == AuditTargetKind::ClusterOrWhereOnly`. Both `sequence=` and `parent=` classify
     ///   as `AuditTargetKind::Sequence` and default `include_epistasis == false` (reserving
     ///   `include_epistasis` strictly for Potts DCA `top_couplings`, while `FullAdaptive` +
-    ///   `ProteinMPNN` 3D run unconditionally on both `sequence=` and `parent=`;
+    ///   `PVVEP05` runs unconditionally on both `sequence=` and `parent=`;
     ///   `INV-CORE-UNIFIED-PIPELINE-7`).
     #[inline]
     #[must_use]

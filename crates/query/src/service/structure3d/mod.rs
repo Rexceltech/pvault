@@ -16,7 +16,7 @@ pub(crate) use resolve::filter_biological_cofactors;
 pub use resolve::{
     AfdbDisorderRankKey, AssemblyPartnerFilter, AssemblyPartnerSpeciesClass,
     BidirectionalCompleteTier, BioHoloPriority, ExactWtTier, FoldedCoreCompleteTier,
-    MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A, MonomerAssemblyPreference, MonomerAuthorityTier,
+    MonomerAssemblyPreference, MonomerAuthorityTier, PARTNER_INTERFACE_CROP_CUTOFF_A,
     PreSpeciesAuthorityTier, Pv3dAsm2OligomerContext, StructuralAccuracyTier,
     TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier, TemplatePostIdentityTieKey,
     TemplateRankKey, TemplateRankingPolicy, are_same_species_tax_ids,

@@ -556,7 +556,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         oligomer_state: None,
         heptad_stutters: None,
     }];
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
 
     // 1. No-3D fallback retains 1D IDR flag everywhere.
     let track_no3d = build_per_residue_3d_site_track::<LocalP3dMmapStorage>(
@@ -573,7 +573,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             metal_coordinated_residues_1based: &[],
             mode: SiteTrackBuildMode::FullBatch,
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     );
     assert!(track_no3d.entries[5].flags.contains(Site1dFlags::IDR));
 
@@ -599,7 +599,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             metal_coordinated_residues_1based: &[],
             mode: SiteTrackBuildMode::FullBatch,
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     );
     assert!(
         !track_exp.entries[5].flags.contains(Site1dFlags::IDR),
@@ -632,7 +632,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
             metal_coordinated_residues_1based: &[],
             mode: SiteTrackBuildMode::FullBatch,
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     );
     assert!(
         !track_af.entries[4].flags.contains(Site1dFlags::IDR),

@@ -12,7 +12,7 @@ use super::outcomes::{
 };
 use crate::ChainEvaluatedSummary;
 use crate::diagnostics::{
-    AuditedSlice, DiagnosticSink, Mpnn3dAuditSkipState, emit_slice_diagnostics,
+    AuditedSlice, DiagnosticSink, TopoAuditSkipState, VepAuditSkipState, emit_slice_diagnostics,
 };
 use crate::dto::{ChainViabilityDto, EvidenceCoverageDto};
 use crate::structural_model::ChainStructuralModel;
@@ -545,12 +545,19 @@ fn build_chain_evaluated_summary(
             || !s.disulfide_pairs.is_empty()
             || s.interchain_disulfide_cysteines_count > 0
     });
+    let pvtopo_sec_spii = parts
+        .input
+        .spine
+        .pvtopo
+        .as_ref()
+        .is_some_and(super::pvtopo::PvTopoSpineCache::has_sec_spii);
     let membrane_zero_tm_policy = MembraneZeroTmPolicy::classify(
         parts.biology.taxonomic_kingdom,
         &parts.input.expressed_chain.residues,
         parts.biology.signal_peptide.is_active(),
         has_verified_3d_disulfides,
         parts.biology.compartment_flags,
+        pvtopo_sec_spii,
     );
     let interchain_disulfide_cys_count =
         surf.map_or(0u16, |s| s.interchain_disulfide_cysteines_count);
@@ -731,6 +738,36 @@ fn update_best_sp_cys_candidate(slot: &mut Option<(u16, f32)>, pos1: u16, p_clea
     }
 }
 
+fn compute_sp_cys_cleavage_prob_at(
+    pos1: u16,
+    signal_peptide: super::biology::ResolvedSignalPeptide,
+    pvtopo_opt: Option<&super::pvtopo::PvTopoSpineCache>,
+    pvtopo_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    use_expressed_pvtopo: bool,
+    sp_bundle: Option<&pvault_core::biophysics::SignalPeptidePosteriorBundle>,
+) -> f32 {
+    if let (Some(pvtopo), Some(post)) = (pvtopo_opt, pvtopo_posterior) {
+        let sp_retracted_or_blocked = !signal_peptide.is_active()
+            && (pvtopo.has_sec_spi()
+                || post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
+        if sp_retracted_or_blocked {
+            0.0_f32
+        } else {
+            pvtopo.p_cleaved_before(pos1, use_expressed_pvtopo)
+        }
+    } else if let Some(bundle) = sp_bundle {
+        super::fused_sp_cys_cleavage_posterior(
+            pos1,
+            signal_peptide,
+            bundle.resolved,
+            &bundle.hmm,
+            &bundle.posterior,
+        )
+    } else {
+        0.0_f32
+    }
+}
+
 fn compute_sp_cleaved_cys_adjustment(
     parts: &ChainViabilityBuildParts<'_>,
     dto: &ChainViabilityDto,
@@ -771,10 +808,15 @@ fn compute_sp_cleaved_cys_adjustment(
     if eff_start1 > eff_end1 {
         return SpCleavedCysAdjustment::None;
     }
-    let sp_bundle = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-        expressed_poly.as_slice(),
-        pvault_core::biophysics::SignalPeptideOverride::Predicted,
-    );
+    let pvtopo_opt = parts.input.spine.pvtopo.as_ref();
+    let use_expressed_pvtopo = parts.input.expressed_chain.residues != parts.input.chain.residues;
+    let pvtopo_posterior = pvtopo_opt.map(|p| p.sp_vs_tm1_posterior(use_expressed_pvtopo));
+    let sp_bundle = pvtopo_opt.is_none().then(|| {
+        pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+            expressed_poly.as_slice(),
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+        )
+    });
     let tm_spans = super::motifs::sorted_tm_spans_from_topology(&parts.topology_spans);
     let resolved_3d_mask = parts
         .stage3
@@ -787,24 +829,25 @@ fn compute_sp_cleaved_cys_adjustment(
     let mut best_low_pos: Option<(u16, f32)> = None;
     for pos1 in eff_start1..=eff_end1 {
         let idx0 = usize::from(pos1 - 1);
-        if residues.get(idx0).copied() != Some(Residue::C) {
-            continue;
-        }
-        if !tm_spans.is_empty()
-            && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
-            && !is_position_lumenal_extracellular(pos1, &tm_spans, raw_membrane_n_term_topology)
+        if residues.get(idx0).copied() != Some(Residue::C)
+            || resolved_3d_mask.get(idx0).copied().unwrap_or(false)
+            || (!tm_spans.is_empty()
+                && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
+                && !is_position_lumenal_extracellular(
+                    pos1,
+                    &tm_spans,
+                    raw_membrane_n_term_topology,
+                ))
         {
             continue;
         }
-        if resolved_3d_mask.get(idx0).copied().unwrap_or(false) {
-            continue;
-        }
-        let p_cleaved = super::fused_sp_cys_cleavage_posterior(
+        let p_cleaved = compute_sp_cys_cleavage_prob_at(
             pos1,
             parts.biology.signal_peptide,
-            sp_bundle.resolved,
-            &sp_bundle.hmm,
-            &sp_bundle.posterior,
+            pvtopo_opt,
+            pvtopo_posterior.as_ref(),
+            use_expressed_pvtopo,
+            sp_bundle.as_ref(),
         );
         if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
             high_sp_cys += 1;
@@ -817,25 +860,40 @@ fn compute_sp_cleaved_cys_adjustment(
             update_best_sp_cys_candidate(&mut best_low_pos, pos1, p_cleaved);
         }
     }
+    let active_sp_posterior = pvtopo_posterior
+        .as_ref()
+        .or_else(|| sp_bundle.as_ref().map(|b| &b.posterior));
+    finalize_sp_cleaved_cys_adjustment(
+        high_sp_cys,
+        ambig_sp_cys,
+        best_ambig,
+        best_low_pos,
+        active_sp_posterior,
+    )
+}
+
+fn finalize_sp_cleaved_cys_adjustment(
+    high_sp_cys: u16,
+    ambig_sp_cys: u16,
+    best_ambig: Option<(u16, f32)>,
+    best_low_pos: Option<(u16, f32)>,
+    active_sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+) -> SpCleavedCysAdjustment {
     if high_sp_cys % 2 == 1 {
         return SpCleavedCysAdjustment::ExcludeOddSpCleaved;
     }
     if high_sp_cys == 0 && ambig_sp_cys % 2 == 1 {
-        let evidence = best_ambig.map(|(pos1, p)| {
-            pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
-                &sp_bundle.posterior,
-                p,
-                pos1,
-            )
-        });
+        let evidence = best_ambig
+            .zip(active_sp_posterior)
+            .map(|((pos1, p), post)| {
+                pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(post, p, pos1)
+            });
         return SpCleavedCysAdjustment::SoftenedAmbiguousSpBand { evidence };
     }
-    if let Some((pos1, p_cleaved)) = best_ambig.or(best_low_pos) {
+    if let Some(((pos1, p_cleaved), post)) = best_ambig.or(best_low_pos).zip(active_sp_posterior) {
         return SpCleavedCysAdjustment::AttachEvidence(
             pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
-                &sp_bundle.posterior,
-                p_cleaved,
-                pos1,
+                post, p_cleaved, pos1,
             ),
         );
     }
@@ -1339,21 +1397,28 @@ fn emit_slice_for_parts(
         .structural_model
         .primary_template()
         .map_or(0usize, |p3d| p3d.atoms0.len());
-    let effective_mpnn_len_usize = primary_3d_atom_len_usize.max(spec.chain.seq_len);
-    let primary_3d_atom_len = u16::try_from(effective_mpnn_len_usize).unwrap_or(u16::MAX);
-    // Single-chain construct audits now run `FullAdaptive` + ProteinMPNN 3D unconditionally
-    // whenever a 3D template is resolved (`INV-CORE-UNIFIED-PIPELINE-7`).
-    let requests_mpnn_eval = true;
-    let mpnn_3d_skip = if !has_resolved_3d_template || !requests_mpnn_eval {
-        Mpnn3dAuditSkipState::ActiveOrNotApplicable
-    } else if parts.input.mpnn_status.is_disabled_by_flag() {
-        Mpnn3dAuditSkipState::DisabledByFlagOn3dEval
-    } else if primary_3d_atom_len_usize > pvault_3d::mpnn::MAX_MPNN_RESIDUES
-        || spec.chain.seq_len > pvault_3d::mpnn::MAX_MPNN_RESIDUES
+    let effective_vep_len_usize = primary_3d_atom_len_usize.max(spec.chain.seq_len);
+    let effective_vep_len = u16::try_from(effective_vep_len_usize).unwrap_or(u16::MAX);
+    // Plan Section 4: 3D-independent `AuditSkippedCode` gating on every `FullProtein` chain
+    // (including 1D/MSA-only vaults and exact-WT constructs).
+    let is_full_protein = parts.input.chain_kind == super::EvaluatedChainKind::FullProtein;
+    let vep_skip = if !is_full_protein {
+        VepAuditSkipState::ActiveOrNotApplicable
+    } else if parts.input.vep_status.is_disabled_by_flag() {
+        VepAuditSkipState::DisabledByFlag
+    } else if parts.input.vep_status.is_loaded()
+        && (spec.chain.seq_len > pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN
+            || (has_resolved_3d_template
+                && primary_3d_atom_len_usize > pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN))
     {
-        Mpnn3dAuditSkipState::ExceedsResidueLimit
+        VepAuditSkipState::ExceedsResidueLimit
     } else {
-        Mpnn3dAuditSkipState::ActiveOrNotApplicable
+        VepAuditSkipState::ActiveOrNotApplicable
+    };
+    let topo_skip = if is_full_protein && parts.input.topo_status.is_disabled_by_flag() {
+        TopoAuditSkipState::DisabledByFlag
+    } else {
+        TopoAuditSkipState::ActiveOrNotApplicable
     };
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
@@ -1387,7 +1452,9 @@ fn emit_slice_for_parts(
         domain_completeness: parts.stage3.structural_model.domain_completeness,
         severed_pfam_domain_label: spec.severed_pfam_domain_label,
         membrane_zero_tm_policy: spec.membrane_zero_tm_policy,
-        mpnn_3d_skip,
-        primary_3d_atom_len,
+        has_resolved_3d_template,
+        vep_skip,
+        topo_skip,
+        effective_vep_len,
     })
 }

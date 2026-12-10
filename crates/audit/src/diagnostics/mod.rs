@@ -126,19 +126,32 @@ fn format_capped_preview<T>(
     format_capped_preview_with_policy(items, max_shown, PreviewOverflow::FromSliceLen, write_item)
 }
 
-/// Closed 1-byte indicator governing whether `MPNN_3D_DISABLED_BY_FLAG_SKIPPED` or
-/// `MPNN_3D_LENGTH_LIMIT_SKIPPED` should be emitted on a chain (`INV-MPNN-FAIL-CLOSED-1`).
+/// Closed 1-byte indicator governing whether `VEP_DISABLED_BY_FLAG_SKIPPED` or
+/// `VEP_LENGTH_LIMIT_SKIPPED` should be emitted on a chain (`INV-VEP-FAIL-CLOSED-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Mpnn3dAuditSkipState {
+pub(crate) enum VepAuditSkipState {
     #[default]
     ActiveOrNotApplicable = 1,
-    DisabledByFlagOn3dEval = 2,
+    DisabledByFlag = 2,
     ExceedsResidueLimit = 3,
 }
 
-const _: () = assert!(core::mem::size_of::<Mpnn3dAuditSkipState>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<Mpnn3dAuditSkipState>>() == 1);
+const _: () = assert!(core::mem::size_of::<VepAuditSkipState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<VepAuditSkipState>>() == 1);
+
+/// Closed 1-byte indicator governing whether `TOPO_DISABLED_BY_FLAG_SKIPPED` should be emitted on
+/// a chain (`INV-TOPO-FAIL-CLOSED-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TopoAuditSkipState {
+    #[default]
+    ActiveOrNotApplicable = 1,
+    DisabledByFlag = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoAuditSkipState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoAuditSkipState>>() == 1);
 
 /// Single cohesive read-only consumer view borrowing chain metrics and frozen Stage 1/2/3
 /// outcomes directly for [`emit_slice_diagnostics`] (`INV-W4-1`, `INV-AUDIT-STAGE-SSOT-4`).
@@ -169,8 +182,10 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) domain_completeness: DomainCompleteness,
     pub(crate) severed_pfam_domain_label: Option<&'a str>,
     pub(crate) membrane_zero_tm_policy: MembraneZeroTmPolicy,
-    pub(crate) mpnn_3d_skip: Mpnn3dAuditSkipState,
-    pub(crate) primary_3d_atom_len: u16,
+    pub(crate) has_resolved_3d_template: bool,
+    pub(crate) vep_skip: VepAuditSkipState,
+    pub(crate) topo_skip: TopoAuditSkipState,
+    pub(crate) effective_vep_len: u16,
 }
 
 /// Single pure write-only diagnostic emitter consuming an [`AuditedSlice`]
@@ -204,6 +219,13 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
     );
     append_chain_nterm_diagnostics(slice, &term_arch, &mut sink);
     append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut sink);
+    if slice.topo_skip == TopoAuditSkipState::DisabledByFlag {
+        sink.emit_skipped_chain(
+            slice.chain.chain_id,
+            AuditSkippedCode::TopoDisabledByFlagSkipped,
+            "Neural topology & signal-peptide prediction (PVTOPO01 v2) was intentionally disabled via --allow-no-topo (PVAULT_ALLOW_NO_TOPO); topology, sorting signals, and TM spans fell back to 1D SignalP-HMM + Hessa TM + RM-177 3D corroboration.",
+        );
+    }
     if !slice.stoichiometry.is_multimer() {
         append_chain_isoelectric_crash_diagnostic(slice.chain, &mut sink);
     }

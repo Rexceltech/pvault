@@ -985,9 +985,9 @@ pub(crate) enum DmsWindowUnalignedOrigin {
     /// cluster nor an admitted `.p3d` structural template in the active vault.
     OrphanNoHomologOrTemplate { reason: String },
     /// Construct is an MSA orphan that resolved an admitted `.p3d` structural template
-    /// (`surface_audit.is_some()`), yet standalone `ProteinMPNN` 3D DMS scoring was unavailable
-    /// (missing `.pvmpnn` weights, template `> 2,048 aa`, or backbone overlay abstention).
-    OrphanMpnn3dUnavailable { reason: String },
+    /// (`surface_audit.is_some()`), yet standalone `PVVEP05` 3D DMS scoring was unavailable
+    /// (missing `.pvvep` weights, template `> 2,048 aa`, or backbone overlay abstention).
+    OrphanVep3dUnavailable { reason: String },
 }
 
 /// Closed Stage-3/4 batch & windowed DMS suite diagnostic outcome (`INV-AUDIT-WRITEONLY-SINK-1`).
@@ -1059,8 +1059,8 @@ fn emit_dms_window_unaligned_obs(
             span.start_1based(),
             span.end_1based()
         ),
-        DmsWindowUnalignedOrigin::OrphanMpnn3dUnavailable { reason } => format!(
-            "Windowed in-silico DMS ({}..={}) could not score any column because {reason} and ProteinMPNN 3D scoring was unavailable for the admitted 3D template (missing .pvmpnn weights, template > 2,048 aa, or backbone alignment abstention); 0 single mutants evaluated.",
+        DmsWindowUnalignedOrigin::OrphanVep3dUnavailable { reason } => format!(
+            "Windowed in-silico DMS ({}..={}) could not score any column because {reason} and PVVEP05 3D scoring was unavailable for the admitted 3D template (missing .pvvep weights, template > 2,048 aa, or backbone alignment abstention); 0 single mutants evaluated.",
             span.start_1based(),
             span.end_1based()
         ),

@@ -52,16 +52,16 @@ pub use kernel::{
 };
 pub use kernel_v2::{
     HopfieldGlobalMode, MatchedGaussDcaPair, PrecomputedEvoV4Input, PrecomputedStruct3dInput,
-    Pvvep05FusedOutput, Pvvep05Scratch, Pvvep05TowerOutput, apply_boltz_wt_gamma0_site,
-    compute_evo_v4_cross_shell_jsd_dh_site, compute_pvvep05_tower_cond_logits,
-    compute_pvvep05_tower_rms_scale, compute_row_centered_weighted_rms_scale,
-    compute_row_centered_weighted_rms_scale_with_var, compute_v5_c3d_gated_additive_cons_weights,
-    compute_v5_neff_gate, compute_v5_shell_conservation,
-    dequantize_gauss_dca_j_pair_double_centered, fuse_pvvep05_towers, infer_pvvep05,
-    run_pvvep05_evo_forward, run_pvvep05_evo_from_precomputed, run_pvvep05_struct3d_forward,
-    run_pvvep05_struct3d_from_precomputed, score_pvvep05_indel_edit, score_pvvep05_multi_mutant,
-    score_pvvep05_single_mutant, score_pvvep05_tower_multi_mutant_unscaled,
-    score_pvvep05_tower_single_delta_e,
+    Pvvep05DecomposedVariantScore, Pvvep05FusedOutput, Pvvep05Scratch, Pvvep05TowerOutput,
+    apply_boltz_wt_gamma0_site, compute_evo_v4_cross_shell_jsd_dh_site,
+    compute_pvvep05_tower_cond_logits, compute_pvvep05_tower_rms_scale,
+    compute_row_centered_weighted_rms_scale, compute_row_centered_weighted_rms_scale_with_var,
+    compute_v5_c3d_gated_additive_cons_weights, compute_v5_neff_gate,
+    compute_v5_shell_conservation, dequantize_gauss_dca_j_pair_double_centered,
+    fuse_pvvep05_towers, infer_pvvep05, run_pvvep05_evo_forward, run_pvvep05_evo_from_precomputed,
+    run_pvvep05_struct3d_forward, run_pvvep05_struct3d_from_precomputed, score_pvvep05_indel_edit,
+    score_pvvep05_multi_mutant, score_pvvep05_single_mutant,
+    score_pvvep05_tower_multi_mutant_unscaled, score_pvvep05_tower_single_delta_e,
 };
 pub use optimize::{
     CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,

@@ -1,6 +1,7 @@
 //! Search, 3D Geometry, `ColabFold`, and MCP Server Subcommand Handlers (`crates/cli/src/commands_search.rs`).
 
-use crate::commands::{open_vault_group, open_vault_service, open_vault_service_with_mpnn};
+use crate::CliModelOverrides;
+use crate::commands::{open_vault_group, open_vault_service, open_vault_service_with_models};
 use crate::{
     CliColabFoldMode, CliOutputFormat, CliSearchMode, ColabfoldArgs, Measure3dArgs, SearchArgs,
     ServeMcpArgs,
@@ -509,8 +510,7 @@ pub(crate) fn cmd_colabfold(
 
 pub(crate) fn cmd_serve_mcp(
     args: &ServeMcpArgs,
-    explicit_p3d: Option<&std::path::Path>,
-    explicit_mpnn_dir: Option<&std::path::Path>,
+    overrides: CliModelOverrides<'_>,
 ) -> anyhow::Result<()> {
     let default_vault_alias = (!args.vault.exists())
         .then(|| args.vault.file_name().and_then(|s| s.to_str()))
@@ -523,9 +523,9 @@ pub(crate) fn cmd_serve_mcp(
             pvault_audit::VaultLabel::from_path(&args.vault)
                 .map(pvault_audit::VaultLabel::into_string)
         });
-    let mpnn_policy = pvault_query::service::MpnnLoadPolicy::from_cli_and_env(args.allow_no_mpnn);
-    let service =
-        open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir, mpnn_policy)?;
+    let vep_policy = pvault_query::service::VepLoadPolicy::from_cli_and_env(args.allow_no_vep);
+    let topo_policy = pvault_query::service::TopoLoadPolicy::from_cli_and_env(args.allow_no_topo);
+    let service = open_vault_service_with_models(&args.vault, overrides, vep_policy, topo_policy)?;
     let mut server = McpServer::with_shared(Arc::clone(service.reader()))
         .with_domain_vaults(service.domain_vaults().iter().cloned());
     if let Some(ref_vault) = service.reviewed_reference_vault() {
@@ -537,7 +537,9 @@ pub(crate) fn cmd_serve_mcp(
     if let Some(p3d) = service.structure_vault() {
         server = server.with_structure_vault(Arc::clone(p3d));
     }
-    server = server.with_mpnn_bundle(service.mpnn_bundle());
+    server = server
+        .with_vep_bundle(service.vep_bundle())
+        .with_topo_bundle(service.topo_bundle());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     server.serve_stdio(stdin.lock(), stdout.lock())

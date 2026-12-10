@@ -107,7 +107,8 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         avoid_enzymes: None,
         emit_dna_gb: None,
         emit_dna_csv: None,
-        allow_no_mpnn: false,
+        allow_no_vep: true,
+        allow_no_topo: true,
         output_opts: crate::AuditOutputArgs {
             output: None,
             json: true,
@@ -124,7 +125,8 @@ fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
     let mut homolog_args = default_audit_args(vault_path.clone());
     homolog_args.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
     let (cid, _rep, val) =
-        build_cli_audit_report_and_json(&homolog_args, None, None).expect("homolog audit");
+        build_cli_audit_report_and_json(&homolog_args, crate::CliModelOverrides::default())
+            .expect("homolog audit");
     assert_eq!(cid, Some(0));
     assert_eq!(val["cluster_id"].as_u64(), Some(0));
     assert!(
@@ -144,7 +146,8 @@ fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
     let mut denovo_args = default_audit_args(vault_path.clone());
     denovo_args.construct_seq = Some("WWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
     let (denovo_cid, _denovo_rep, denovo_val) =
-        build_cli_audit_report_and_json(&denovo_args, None, None).expect("de novo audit");
+        build_cli_audit_report_and_json(&denovo_args, crate::CliModelOverrides::default())
+            .expect("de novo audit");
     assert_eq!(denovo_cid, None);
     assert!(denovo_val.get("cluster_id").is_none());
     assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
@@ -154,7 +157,8 @@ fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
     multi_args.fasta =
         Some(">subA\nMKVLWALLVTFLAGACDEFGHIKL\n>subB\nWWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
     let (multi_cid, _multi_rep, multi_val) =
-        build_cli_audit_report_and_json(&multi_args, None, None).expect("multimer audit");
+        build_cli_audit_report_and_json(&multi_args, crate::CliModelOverrides::default())
+            .expect("multimer audit");
     assert_eq!(multi_cid, None);
     assert_eq!(multi_val["chains"].as_array().map(Vec::len), Some(2));
     assert_eq!(multi_val["chains"][0]["chain_id"].as_u64(), Some(1));
@@ -170,7 +174,8 @@ fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
     args.cluster_id = Some(0);
     args.max_active_cols = Some(3);
     let (_cid, _rep, val) =
-        build_cli_audit_report_and_json(&args, None, None).expect("cluster audit");
+        build_cli_audit_report_and_json(&args, crate::CliModelOverrides::default())
+            .expect("cluster audit");
     assert!(
         val.get("epistasis").is_none(),
         "root epistasis must be removed in favor of chains[i].epistasis"
@@ -184,7 +189,7 @@ fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
     );
 
     args.max_active_cols = Some(1);
-    let err = build_cli_audit_report_and_json(&args, None, None)
+    let err = build_cli_audit_report_and_json(&args, crate::CliModelOverrides::default())
         .expect_err("max_active_cols=1 must fail");
     assert!(err.to_string().contains("--max-active-cols"));
 }
@@ -199,7 +204,8 @@ fn cmd_audit_formats_observations_multimer_chain_attribution_and_clean_fitness()
             .to_owned(),
     );
     let (multi_cid, multi_rep, multi_val) =
-        build_cli_audit_report_and_json(&multi_args, None, None).expect("multimer audit");
+        build_cli_audit_report_and_json(&multi_args, crate::CliModelOverrides::default())
+            .expect("multimer audit");
     assert!(multi_val["observation_count"].as_u64().unwrap_or(0) >= 1);
     let rendered = format_audit_construct_text(&multi_args, multi_cid, &multi_rep);
     assert!(
@@ -359,7 +365,8 @@ fn cmd_inspect_surfaces_section6_biophys_algo_fingerprint() {
             dms_window: None,
             json,
         };
-        super::cmd_inspect(&args, None, None).expect("cmd_inspect succeeds");
+        super::cmd_inspect(&args, crate::CliModelOverrides::default())
+            .expect("cmd_inspect succeeds");
     }
 }
 
@@ -374,7 +381,8 @@ fn cmd_audit_host_flag_sets_dto_host_and_formats_non_default_header() {
     args.intent = crate::CliCompartmentIntent::Secreted;
     args.host = Some(crate::CliExpressionHost::EColi);
     let (_cid, report, val) =
-        build_cli_audit_report_and_json(&args, None, None).expect("ecoli secreted audit");
+        build_cli_audit_report_and_json(&args, crate::CliModelOverrides::default())
+            .expect("ecoli secreted audit");
     assert_eq!(val["host"].as_str(), Some("e_coli"));
     assert_eq!(
         report.host,
@@ -390,7 +398,8 @@ fn cmd_audit_host_flag_sets_dto_host_and_formats_non_default_header() {
     let mut omitted_args = default_audit_args(vault_path);
     omitted_args.construct_seq = Some(seq);
     let (_cid2, omitted_rep, omitted_val) =
-        build_cli_audit_report_and_json(&omitted_args, None, None).expect("omitted host audit");
+        build_cli_audit_report_and_json(&omitted_args, crate::CliModelOverrides::default())
+            .expect("omitted host audit");
     assert!(omitted_val.get("host").is_none());
     assert_eq!(omitted_rep.host, None);
     let omitted_rendered = format_audit_construct_text(&omitted_args, None, &omitted_rep);
@@ -410,7 +419,8 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
         let mut args = default_audit_args(vault_path.clone());
         args.construct_seq = Some(empty_input.to_owned());
         let (_cid, rep, val) =
-            build_cli_audit_report_and_json(&args, None, None).expect("SYN-5 structured report");
+            build_cli_audit_report_and_json(&args, crate::CliModelOverrides::default())
+                .expect("SYN-5 structured report");
         assert_eq!(rep.detected_conflicts, 1);
         assert!(val.get("status").is_none());
         assert_eq!(val["conflicts"][0]["code"].as_str(), Some("EMPTY_SEQUENCE"));
@@ -423,14 +433,16 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
     let mut seq_default = default_audit_args(vault_path.clone());
     seq_default.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
     let (_, rep_no_epi, _) =
-        build_cli_audit_report_and_json(&seq_default, None, None).expect("seq default");
+        build_cli_audit_report_and_json(&seq_default, crate::CliModelOverrides::default())
+            .expect("seq default");
     assert!(
         rep_no_epi.chains[0].epistasis.is_none(),
         "CLI sequence audit must default include_epistasis=false"
     );
     seq_default.include_epistasis = Some(true);
     let (_, rep_with_epi, _) =
-        build_cli_audit_report_and_json(&seq_default, None, None).expect("seq opt-in epistasis");
+        build_cli_audit_report_and_json(&seq_default, crate::CliModelOverrides::default())
+            .expect("seq opt-in epistasis");
     assert!(
         rep_with_epi.chains[0].epistasis.is_some(),
         "CLI --include-epistasis must populate chains[0].epistasis"
@@ -440,7 +452,8 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
     cluster_off.cluster_id = Some(0);
     cluster_off.include_epistasis = Some(false);
     let (_, rep_c_off, _) =
-        build_cli_audit_report_and_json(&cluster_off, None, None).expect("cluster opt-out");
+        build_cli_audit_report_and_json(&cluster_off, crate::CliModelOverrides::default())
+            .expect("cluster opt-out");
     assert!(
         rep_c_off.chains[0].epistasis.is_none(),
         "CLI --include-epistasis=false must override cluster-only default"
@@ -450,7 +463,8 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
     let mut std_args = default_audit_args(vault_path.clone());
     std_args.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
     let (_, rep_std, _) =
-        build_cli_audit_report_and_json(&std_args, None, None).expect("std curves");
+        build_cli_audit_report_and_json(&std_args, crate::CliModelOverrides::default())
+            .expect("std curves");
     assert!(
         rep_std.chains[0]
             .buffer_audit
@@ -459,7 +473,8 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
     );
     std_args.detail = crate::CliAuditDetail::Full;
     let (_, rep_full, _) =
-        build_cli_audit_report_and_json(&std_args, None, None).expect("full curves");
+        build_cli_audit_report_and_json(&std_args, crate::CliModelOverrides::default())
+            .expect("full curves");
     assert!(
         rep_full.chains[0]
             .buffer_audit
@@ -468,7 +483,8 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
     );
     std_args.include_curves = Some(false);
     let (_, rep_full_off, _) =
-        build_cli_audit_report_and_json(&std_args, None, None).expect("full curves off");
+        build_cli_audit_report_and_json(&std_args, crate::CliModelOverrides::default())
+            .expect("full curves off");
     assert!(
         rep_full_off.chains[0]
             .buffer_audit
@@ -507,7 +523,8 @@ fn pr3_cli_parent_flag_forwards_auto_enables_epistasis_and_rejects_unknown() {
     with_parent.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKW".to_owned());
     with_parent.parent = Some("seq1/1-24".to_owned());
     let (_, rep_default, _) =
-        build_cli_audit_report_and_json(&with_parent, None, None).expect("cli --parent");
+        build_cli_audit_report_and_json(&with_parent, crate::CliModelOverrides::default())
+            .expect("cli --parent");
     assert!(
         rep_default.chains[0].epistasis.is_none(),
         "CLI --parent must keep Potts DCA include_epistasis off by default"
@@ -515,7 +532,8 @@ fn pr3_cli_parent_flag_forwards_auto_enables_epistasis_and_rejects_unknown() {
 
     with_parent.include_epistasis = Some(true);
     let (_, rep_opt_in, _) =
-        build_cli_audit_report_and_json(&with_parent, None, None).expect("cli --parent opt-in");
+        build_cli_audit_report_and_json(&with_parent, crate::CliModelOverrides::default())
+            .expect("cli --parent opt-in");
     assert!(
         rep_opt_in.chains[0].epistasis.is_some(),
         "CLI --include-epistasis=true must enable Potts DCA on --parent"
@@ -525,7 +543,7 @@ fn pr3_cli_parent_flag_forwards_auto_enables_epistasis_and_rejects_unknown() {
     let mut bad_parent = default_audit_args(vault_path);
     bad_parent.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKW".to_owned());
     bad_parent.parent = Some("UNKNOWN_PARENT_999".to_owned());
-    let err = build_cli_audit_report_and_json(&bad_parent, None, None)
+    let err = build_cli_audit_report_and_json(&bad_parent, crate::CliModelOverrides::default())
         .expect_err("unknown --parent must fail closed");
     assert!(
         err.to_string().contains("UNKNOWN_PARENT_999"),
@@ -575,6 +593,8 @@ fn wave2_pr6_cli_dna_input_emit_and_atomic_gb_csv_exports() {
         gb_path.to_str().expect("utf8"),
         "--emit-dna-csv",
         csv_path.to_str().expect("utf8"),
+        "--allow-no-vep",
+        "--allow-no-topo",
     ])
     .expect("clap must parse RM-143 DNA flags");
     let crate::Commands::Audit(cli_args) = parsed.command else {
@@ -588,7 +608,8 @@ fn wave2_pr6_cli_dna_input_emit_and_atomic_gb_csv_exports() {
     );
 
     let (cid, report, json_val) =
-        build_cli_audit_report_and_json(&cli_args, None, None).expect("cli DNA audit");
+        build_cli_audit_report_and_json(&cli_args, crate::CliModelOverrides::default())
+            .expect("cli DNA audit");
     assert_eq!(report.chains.len(), 1);
     assert_eq!(report.chains[0].seq_len, protein.len());
     let dna_rep = report.dna.as_ref().expect("dna report present");
@@ -605,7 +626,8 @@ fn wave2_pr6_cli_dna_input_emit_and_atomic_gb_csv_exports() {
     assert!(text.contains("CAI="), "CLI text must show CAI: {text}");
 
     // Exercise atomic export writers through cmd_audit
-    crate::commands::audit::cmd_audit(&cli_args, None, None).expect("cmd_audit writes .gb & .csv");
+    crate::commands::audit::cmd_audit(&cli_args, crate::CliModelOverrides::default())
+        .expect("cmd_audit writes .gb & .csv");
     let gb_text = std::fs::read_to_string(&gb_path).expect("read .gb");
     let csv_text = std::fs::read_to_string(&csv_path).expect("read .csv");
     assert!(gb_text.contains("LOCUS") && gb_text.contains("ORIGIN") && gb_text.contains("//"));
@@ -622,7 +644,8 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
     args.parent = Some(wt.to_owned());
     args.mutations = Some(vec!["V01=K2R".to_owned(), "V02=K2R:W5I".to_owned()]);
     let (_cid, report, _json_val) =
-        build_cli_audit_report_and_json(&args, None, None).expect("cli inline mutations");
+        build_cli_audit_report_and_json(&args, crate::CliModelOverrides::default())
+            .expect("cli inline mutations");
     let lb = report.batch_leaderboard.as_ref().expect("leaderboard");
     assert_eq!(lb.len(), 2);
 
@@ -633,46 +656,26 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
     file_args.parent = Some(wt.to_owned());
     file_args.mutations_file = Some(mut_file);
     let (_cid2, report2, _) =
-        build_cli_audit_report_and_json(&file_args, None, None).expect("cli mutations-file");
+        build_cli_audit_report_and_json(&file_args, crate::CliModelOverrides::default())
+            .expect("cli mutations-file");
     assert_eq!(report2.batch_leaderboard.as_ref().map(Vec::len), Some(2));
 }
 
-fn write_test_cli_synthetic_mpnn_bundle(dir: &std::path::Path) {
-    use pvault_3d::mpnn::{
-        MPNN_VOCAB_SIZE, MpnnConfig, canonical_tensor_lengths_for_kind, serialize_mpnn_weights,
-    };
-    use pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS;
+fn write_test_cli_synthetic_models(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    use pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf;
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+    use pvault_query::service::{CANONICAL_TOPO_MODEL_FILENAME, CANONICAL_VEP_MODEL_FILENAME};
 
-    std::fs::create_dir_all(dir).expect("mkdir mpnn");
-    let cfg = MpnnConfig {
-        hidden_dim: 16,
-        num_enc_layers: 1,
-        num_dec_layers: 1,
-        k_neighbors: 4,
-        num_rbf: 2,
-        max_rel_pos: 4,
-        pos_emb_dim: 16,
-        vocab_size: MPNN_VOCAB_SIZE,
-    };
-    for (slot_idx, &(filename, kind)) in CANONICAL_MPNN_BUNDLE_SLOTS.iter().enumerate() {
-        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
-        let owned: Vec<Vec<f32>> = lens
-            .iter()
-            .enumerate()
-            .map(|(t_idx, &n)| {
-                (0..n)
-                    .map(|i| {
-                        let phase = ((t_idx * 97 + i * 13 + 7 + slot_idx * 31) as f32) * 0.17;
-                        0.35 * phase.sin() + 0.15 * (phase * 0.5).cos()
-                    })
-                    .collect()
-            })
-            .collect();
-        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-        let buf = serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
-            .expect("serialize .pvmpnn");
-        std::fs::write(dir.join(filename), buf.as_bytes()).expect("write .pvmpnn");
-    }
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).expect("mkdir models");
+    let vep_path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
+    let vep_buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep05");
+    let topo_path = models_dir.join(CANONICAL_TOPO_MODEL_FILENAME);
+    let topo_buf =
+        build_synthetic_a1_pvtopo_buf(1, 16, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo01");
+    std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write synthetic pvtopo01");
+    (vep_path, topo_path)
 }
 
 fn write_test_cli_companion_p3d(dir: &std::path::Path, seq_ascii: &str) -> PathBuf {
@@ -712,48 +715,59 @@ fn write_test_cli_companion_p3d(dir: &std::path::Path, seq_ascii: &str) -> PathB
 }
 
 #[test]
-fn rm172_cli_audit_fail_closed_allow_no_mpnn_and_inspect_diagnostic() {
+fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
     use super::inspect::cmd_inspect;
-    use super::open_vault_service_with_mpnn;
+    use super::open_vault_service_with_models;
+    use crate::CliModelOverrides;
     use pvault_query::service::{
-        Mpnn3dSourcePresence, MpnnInspectStatus, MpnnLoadPolicy, MpnnRuntimeStatus,
+        TopoInspectStatus, TopoLoadPolicy, VepInspectStatus, VepLoadPolicy,
     };
 
     let (tmp, vault_path) = write_test_cli_vault();
     let wt = "MKVLWALLVTFLAGACDEFGHIKL";
     let _p3d_path = write_test_cli_companion_p3d(tmp.path(), wt);
 
-    // 1. Companion `.p3d` with missing MPNN weights MUST fail closed on `pvault audit`.
+    // 1. Missing PVVEP05 fails closed unless `--allow-no-vep`; then missing PVTOPO01 fails closed.
     let mut args = default_audit_args(vault_path.clone());
-    args.construct_seq = Some(wt.to_owned());
-    let err = build_cli_audit_report_and_json(&args, None, None)
-        .expect_err("3D-backed audit without MPNN weights must fail closed")
+    (args.allow_no_vep, args.allow_no_topo, args.construct_seq) =
+        (false, false, Some(wt.to_owned()));
+    let err_vep = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
+        .expect_err("audit without PVVEP05 must fail closed")
+        .to_string();
+    assert!(err_vep.contains("pvvep05_v50_fold1.pvvep") && err_vep.contains("--allow-no-vep"));
+
+    args.allow_no_vep = true;
+    let err_topo = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
+        .expect_err("audit without PVTOPO01 must fail closed")
         .to_string();
     assert!(
-        err.contains("proteinmpnn_v48_020.pvmpnn") && err.contains("--allow-no-mpnn"),
-        "expected fail-closed error mentioning missing model and --allow-no-mpnn, got: {err}"
+        err_topo.contains("pvtopo01_v2_a1_5fold.pvtopo") && err_topo.contains("--allow-no-topo")
     );
 
-    // 2. Contradictory explicit `--mpnn-dir` + `--allow-no-mpnn` MUST fail closed.
-    let explicit_dir = tmp.path().join("explicit_mpnn");
-    std::fs::create_dir_all(&explicit_dir).expect("mkdir explicit");
-    let err_conflict = match open_vault_service_with_mpnn(
+    // 3. Contradictory explicit `--vep-model` + `--allow-no-vep` fails closed.
+    let explicit_vep = tmp.path().join("explicit.pvvep");
+    let err_conflict = open_vault_service_with_models(
         &vault_path,
-        None,
-        Some(&explicit_dir),
-        MpnnLoadPolicy::DisabledByFlag,
-    ) {
-        Ok(_) => panic!("explicit --mpnn-dir + --allow-no-mpnn must fail closed"),
-        Err(err) => err.to_string(),
-    };
+        CliModelOverrides {
+            vep_model: Some(&explicit_vep),
+            ..CliModelOverrides::default()
+        },
+        VepLoadPolicy::AllowMissingByFlag,
+        TopoLoadPolicy::AllowMissingByFlag,
+    )
+    .err()
+    .expect("explicit --vep-model + --allow-no-vep must fail closed")
+    .to_string();
     assert!(
-        err_conflict.contains("Contradictory") || err_conflict.contains("--allow-no-mpnn"),
-        "expected contradiction error, got: {err_conflict}"
+        err_conflict.contains("explicit.pvvep")
+            || err_conflict.contains("Contradictory")
+            || err_conflict.contains("--allow-no-vep"),
+        "unexpected explicit+allow_no_vep error: {err_conflict}"
     );
 
-    // 3. `pvault inspect` is a non-failing read-only diagnostic (no `--allow-no-mpnn` needed).
+    // 4. `pvault inspect` is a non-failing read-only diagnostic reporting both `vep` and `topo`.
     let inspect_args = crate::InspectArgs {
-        vault: vault_path.clone(),
+        vault: vault_path,
         cluster_id: None,
         family: None,
         epistasis: false,
@@ -762,97 +776,72 @@ fn rm172_cli_audit_fail_closed_allow_no_mpnn_and_inspect_diagnostic() {
         dms_window: None,
         json: true,
     };
-    cmd_inspect(&inspect_args, None, None).expect("inspect must succeed on missing MPNN");
-    let probed_missing = pvault_query::service::probe_mpnn_inspect_status_with_env(
-        tmp.path(),
-        None,
-        None,
-        Mpnn3dSourcePresence::Present,
-    );
-    assert!(matches!(probed_missing, MpnnInspectStatus::NotFound { .. }));
-
-    // 4. `--allow-no-mpnn` explicitly opts out -> audit succeeds with `DisabledByFlag`.
-    args.allow_no_mpnn = true;
-    let (_cid, _rep, _json) =
-        build_cli_audit_report_and_json(&args, None, None).expect("audit with --allow-no-mpnn");
-    let svc_disabled =
-        open_vault_service_with_mpnn(&vault_path, None, None, MpnnLoadPolicy::DisabledByFlag)
-            .expect("open disabled");
+    cmd_inspect(&inspect_args, CliModelOverrides::default())
+        .expect("inspect must succeed on missing models");
     assert!(matches!(
-        svc_disabled.mpnn_status(),
-        MpnnRuntimeStatus::DisabledByFlag
+        pvault_query::service::probe_vep_inspect_status_with_env(tmp.path(), None, None),
+        VepInspectStatus::NotFound { .. }
+    ));
+    assert!(matches!(
+        pvault_query::service::probe_topo_inspect_status_with_env(tmp.path(), None, None),
+        TopoInspectStatus::NotFound { .. }
     ));
 }
 
 #[test]
-fn rm172_cli_partial_vs_full_4_model_bundle_and_inspect_diagnostic() {
-    use super::inspect::cmd_inspect;
-    use super::open_vault_service_with_mpnn;
+fn rm176_cli_audit_disabled_flag_and_canonical_dual_models_load() {
+    use super::open_vault_service_with_models;
+    use crate::CliModelOverrides;
     use pvault_query::service::{
-        Mpnn3dSourcePresence, MpnnInspectStatus, MpnnLoadPolicy, MpnnRuntimeStatus,
+        TopoLoadPolicy, TopoRuntimeStatus, VepLoadPolicy, VepRuntimeStatus,
     };
 
     let (tmp, vault_path) = write_test_cli_vault();
     let wt = "MKVLWALLVTFLAGACDEFGHIKL";
     let _p3d_path = write_test_cli_companion_p3d(tmp.path(), wt);
+
+    // 1. Explicit `--allow-no-vep --allow-no-topo` succeeds with `DisabledByFlag`.
     let mut args = default_audit_args(vault_path.clone());
-    args.construct_seq = Some(wt.to_owned());
-    let inspect_args = crate::InspectArgs {
-        vault: vault_path.clone(),
-        cluster_id: None,
-        family: None,
-        epistasis: false,
-        construct_seq: None,
-        batch_fasta: None,
-        dms_window: None,
-        json: true,
-    };
-
-    // 1. Partial 2/4 bundle in `<dir>/mpnn/` -> audit fails closed, `inspect` reports IncompleteOrInvalid.
-    let mpnn_dir = tmp.path().join("mpnn");
-    write_test_cli_synthetic_mpnn_bundle(&mpnn_dir);
-    std::fs::remove_file(mpnn_dir.join("solublempnn_v48_020.pvmpnn")).expect("rm soluble");
-    std::fs::remove_file(mpnn_dir.join("membrane_mpnn_v48_020.pvmpnn")).expect("rm membrane");
-
-    let err_partial = build_cli_audit_report_and_json(&args, None, None)
-        .expect_err("partial 2/4 MPNN bundle must fail closed")
-        .to_string();
-    assert!(
-        err_partial.contains("solublempnn_v48_020.pvmpnn")
-            && err_partial.contains("membrane_mpnn_v48_020.pvmpnn"),
-        "expected missing filenames in partial error, got: {err_partial}"
-    );
-    cmd_inspect(&inspect_args, None, None).expect("inspect must succeed on partial 2/4 bundle");
-    let probed_partial = pvault_query::service::probe_mpnn_inspect_status_with_env(
-        tmp.path(),
-        None,
-        None,
-        Mpnn3dSourcePresence::Present,
-    );
-    assert!(matches!(
-        probed_partial,
-        MpnnInspectStatus::IncompleteOrInvalid { ref missing, .. } if missing.len() == 2
-    ));
-
-    // 2. Full 4/4 bundle in `<dir>/mpnn/` -> audit succeeds with `LoadedFullBundle`.
-    write_test_cli_synthetic_mpnn_bundle(&mpnn_dir);
-    let (_cid_ok, _rep_ok, _json_ok) =
-        build_cli_audit_report_and_json(&args, None, None).expect("audit with full 4/4 bundle");
-    let svc_loaded = open_vault_service_with_mpnn(
+    (args.allow_no_vep, args.allow_no_topo, args.construct_seq) = (true, true, Some(wt.to_owned()));
+    build_cli_audit_report_and_json(&args, CliModelOverrides::default())
+        .expect("audit with --allow-no-vep --allow-no-topo");
+    let svc_disabled = open_vault_service_with_models(
         &vault_path,
-        None,
-        None,
-        MpnnLoadPolicy::RequireIf3dOrExplicit,
+        CliModelOverrides::default(),
+        VepLoadPolicy::AllowMissingByFlag,
+        TopoLoadPolicy::AllowMissingByFlag,
+    )
+    .expect("open disabled");
+    assert!(
+        svc_disabled.vep_status().is_disabled_by_flag()
+            && svc_disabled.topo_status().is_disabled_by_flag()
+    );
+
+    // 2. Canonical `<dir>/models/{pvvep05_v50_fold1.pvvep,pvtopo01_v2_a1_5fold.pvtopo}` loads fail-closed.
+    write_test_cli_synthetic_models(tmp.path());
+    (args.allow_no_vep, args.allow_no_topo) = (false, false);
+    build_cli_audit_report_and_json(&args, CliModelOverrides::default())
+        .expect("audit with canonical PVVEP05 + PVTOPO01 models");
+    let svc_loaded = open_vault_service_with_models(
+        &vault_path,
+        CliModelOverrides::default(),
+        VepLoadPolicy::FailClosed,
+        TopoLoadPolicy::FailClosed,
     )
     .expect("open loaded");
     assert!(matches!(
-        svc_loaded.mpnn_status(),
-        MpnnRuntimeStatus::LoadedFullBundle(inv) if inv.models.len() == 4
+        svc_loaded.vep_status(),
+        VepRuntimeStatus::Loaded(d) if d.format == "PVVEP05"
     ));
     assert!(matches!(
-        svc_loaded.vault_overview().mpnn,
-        MpnnRuntimeStatus::LoadedFullBundle(_)
+        svc_loaded.topo_status(),
+        TopoRuntimeStatus::Loaded(d) if d.format == "PVTOPO01"
     ));
+    let ov = svc_loaded.vault_overview();
+    assert!(
+        ov.vep.as_ref().is_some_and(VepRuntimeStatus::is_loaded)
+            && ov.topo.as_ref().is_some_and(TopoRuntimeStatus::is_loaded)
+    );
 }
 
 fn default_score_dms_args(
@@ -876,9 +865,7 @@ fn default_score_dms_args(
         pfam_vault: None,
         env_vault: None,
         p3d_override: None,
-        mpnn_weights: None,
-        allow_no_mpnn: false,
-        vep_model: None,
+        allow_no_vep: false,
         msa_only: false,
         struct_3d_only: false,
         vep_indel_mode: None,
@@ -946,10 +933,10 @@ fn setup_score_dms_test_fixture() -> ScoreDmsTestFixture {
 }
 
 #[test]
-fn score_dms_cli_enforces_symmetric_mode_isolation_and_pure_msa_env_immunity() {
-    use super::score_dms::resolve_score_dms_preflight_with_env;
-    use pvault_query::service::MpnnRuntimeStatus;
-    use std::ffi::OsStr;
+fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery() {
+    use super::score_dms::{cmd_score_dms, resolve_score_dms_full_preflight_with_env};
+    use crate::CliModelOverrides;
+    use pvault_query::service::VepRuntimeStatus;
 
     let f = setup_score_dms_test_fixture();
 
@@ -963,14 +950,16 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_pure_msa_env_immunity() {
     );
     sa.msa_dir = Some(f.msa_dir.clone());
     sa.p3d_override = Some(f.p3d_path.clone());
-    let err_sa_p3d = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
-        .expect_err("standalone + --p3d-vault must fail closed")
+    let err_sa_p3d = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
+        .err()
+        .expect("standalone + --p3d-vault must fail closed")
         .to_string();
     assert!(err_sa_p3d.contains("--p3d-vault") && err_sa_p3d.contains("standalone"));
     sa.p3d_override = None;
     let err_sa_global =
-        resolve_score_dms_preflight_with_env(&sa, Some(&f.p3d_path), None, None, None)
-            .expect_err("standalone + global --p3d must fail closed")
+        resolve_score_dms_full_preflight_with_env(&sa, Some(&f.p3d_path), None, None, None)
+            .err()
+            .expect("standalone + global --p3d must fail closed")
             .to_string();
     assert!(err_sa_global.contains("standalone"));
 
@@ -984,114 +973,47 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_pure_msa_env_immunity() {
     );
     v.vault = Some(f.vault_path.clone());
     v.pdb_dir = Some(f.pdb_dir.clone());
-    let err_v_pdb = resolve_score_dms_preflight_with_env(&v, None, None, None, None)
-        .expect_err("vault + --pdb-dir must fail closed")
+    let err_v_pdb = resolve_score_dms_full_preflight_with_env(&v, None, None, None, None)
+        .err()
+        .expect("vault + --pdb-dir must fail closed")
         .to_string();
     assert!(err_v_pdb.contains("--pdb-dir") && err_v_pdb.contains("vault"));
 
-    // 3. Pure-MSA `score-dms` (standalone & vault) ignores ambient `PVAULT_MPNN_DIR` (even broken!)
-    //    and reports `MpnnRuntimeStatus::NotRequiredNo3d` with `0 B` mapped.
-    let broken_env_mpnn = f.tmp.path().join("nonexistent_ambient_mpnn");
-    let (_, sa_eff_p3d, sa_bundle) = resolve_score_dms_preflight_with_env(
-        &sa,
-        None,
-        None,
-        Some(&broken_env_mpnn),
-        Some(OsStr::new("1")),
-    )
-    .expect("pure-MSA standalone must ignore ambient PVAULT_MPNN_DIR");
-    assert!(sa_eff_p3d.is_none());
-    assert!(sa_bundle.models.is_none());
-    assert_eq!(sa_bundle.status, MpnnRuntimeStatus::NotRequiredNo3d);
-
+    // 3. Missing PVVEP05 fails closed unless `--allow-no-vep` is set.
     v.pdb_dir = None;
-    let (_, v_eff_p3d, v_bundle) = resolve_score_dms_preflight_with_env(
-        &v,
-        None,
-        None,
-        Some(&broken_env_mpnn),
-        Some(OsStr::new("1")),
+    let err_missing = resolve_score_dms_full_preflight_with_env(&v, None, None, None, None)
+        .err()
+        .expect("score-dms without PVVEP05 must fail closed")
+        .to_string();
+    assert!(err_missing.contains("--allow-no-vep"));
+
+    // 4. `--allow-no-vep` resolves `DisabledByFlag` at preflight, while staging canonical
+    //    `models/pvvep05_v50_fold1.pvvep` auto-discovers PVVEP05 and emits 2-col CSV + `vep_status`.
+    sa.allow_no_vep = true;
+    let pre_disabled = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
+        .expect("standalone --allow-no-vep preflight succeeds");
+    assert!(pre_disabled.vep_bundle.model.is_none());
+    assert!(pre_disabled.vep_bundle.status.is_disabled_by_flag());
+
+    let (vep_path, _topo_path) = write_test_cli_synthetic_models(f.tmp.path());
+    sa.allow_no_vep = false;
+    cmd_score_dms(
+        &sa,
+        CliModelOverrides {
+            vep_model: Some(&vep_path),
+            ..CliModelOverrides::default()
+        },
     )
-    .expect("pure-MSA vault must ignore ambient PVAULT_MPNN_DIR");
-    assert!(v_eff_p3d.is_none());
-    assert!(v_bundle.models.is_none());
-    assert_eq!(v_bundle.status, MpnnRuntimeStatus::NotRequiredNo3d);
-}
-
-#[test]
-fn score_dms_cli_enforces_mpnn_precedence_and_emits_two_column_csv_with_summary_json() {
-    use super::score_dms::{cmd_score_dms, resolve_score_dms_preflight_with_env};
-    use pvault_query::service::MpnnRuntimeStatus;
-
-    let f = setup_score_dms_test_fixture();
-    let mpnn_dir = f.tmp.path().join("valid_mpnn");
-    write_test_cli_synthetic_mpnn_bundle(&mpnn_dir);
-
-    // 1. Explicit `--mpnn-weights` on pure-MSA `score-dms` MUST fail closed.
-    let mut sa = default_score_dms_args(
-        crate::CliDmsMode::Standalone,
-        crate::CliDmsTrack::DmsSubs,
-        f.ref_csv.clone(),
-        f.assays_dir.clone(),
-        f.out_dir.clone(),
-    );
-    sa.msa_dir = Some(f.msa_dir.clone());
-    sa.mpnn_weights = Some(mpnn_dir.clone());
-    let err_no_3d = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
-        .expect_err("explicit --mpnn-weights on pure-MSA standalone must fail closed")
-        .to_string();
-    assert!(err_no_3d.contains("--pdb-dir"));
-
-    // 2. Explicit `--mpnn-weights` + `--allow-no-mpnn` on 3D run MUST fail closed.
-    sa.pdb_dir = Some(f.pdb_dir.clone());
-    sa.allow_no_mpnn = true;
-    let err_conflict = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
-        .expect_err("explicit --mpnn-weights + --allow-no-mpnn must fail closed")
-        .to_string();
-    assert!(err_conflict.contains("Contradictory"));
-
-    // 3. Standalone `--pdb-dir <P>` without `<P>/mpnn` fails closed with actionable hint;
-    //    populating `<P>/mpnn` with 4-model bundle succeeds with `LoadedFullBundle`.
-    sa.mpnn_weights = None;
-    sa.allow_no_mpnn = false;
-    let err_missing = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
-        .expect_err("standalone --pdb-dir without MPNN must fail closed")
-        .to_string();
-    assert!(err_missing.contains("--mpnn-weights") && err_missing.contains("PVAULT_MPNN_DIR"));
-    write_test_cli_synthetic_mpnn_bundle(&f.pdb_dir.join("mpnn"));
-    let (_, _, sa_loaded) = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
-        .expect("standalone --pdb-dir with <P>/mpnn 4-model bundle must succeed");
-    assert!(matches!(
-        sa_loaded.status,
-        MpnnRuntimeStatus::LoadedFullBundle(ref inv) if inv.models.len() == 4
-    ));
-
-    // 4. Vault `--p3d-vault` + `--allow-no-mpnn` succeeds with `DisabledByFlag`.
-    let mut v = default_score_dms_args(
-        crate::CliDmsMode::Vault,
-        crate::CliDmsTrack::DmsSubs,
-        f.ref_csv.clone(),
-        f.assays_dir.clone(),
-        f.out_dir.clone(),
-    );
-    v.vault = Some(f.vault_path.clone());
-    v.p3d_override = Some(f.p3d_path.clone());
-    v.allow_no_mpnn = true;
-    let (_, _, v_disabled) = resolve_score_dms_preflight_with_env(&v, None, None, None, None)
-        .expect("vault + --p3d-vault + --allow-no-mpnn must succeed");
-    assert!(v_disabled.models.is_none());
-    assert_eq!(v_disabled.status, MpnnRuntimeStatus::DisabledByFlag);
-
-    // 5. End-to-end `cmd_score_dms` emits strict 2-column CSV and JSON includes `mpnn_status`.
-    sa.pdb_dir = None;
-    cmd_score_dms(&sa, None, None).expect("cmd_score_dms pure-MSA run succeeds");
+    .expect("cmd_score_dms with PVVEP05 succeeds");
     let csv_text = std::fs::read_to_string(f.out_dir.join("CLI_SUB.csv")).expect("read out csv");
     let lines: Vec<&str> = csv_text.lines().collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0], "mutant,pvault_score");
-    assert_eq!(lines[1].split(',').count(), 2);
-    assert_eq!(lines[2].split(',').count(), 2);
 
+    let vep_model = std::sync::Arc::new(
+        pvault_query::service::MappedPvvepModel::open(&vep_path).expect("open synthetic pvvep05"),
+    );
+    let vep_status = VepRuntimeStatus::Loaded(vep_model.descriptor());
     let summary_out = pvault_query::dms_scoring::run_dms_scoring_benchmark(
         &pvault_query::dms_scoring::DmsScoreConfig {
             mode: pvault_query::dms_scoring::DmsScoringMode::Standalone,
@@ -1107,15 +1029,20 @@ fn score_dms_cli_enforces_mpnn_precedence_and_emits_two_column_csv_with_summary_
             dms_id_filter: None,
         },
         &pvault_query::dms_scoring::DmsVaultBundle {
-            mpnn_status: MpnnRuntimeStatus::DisabledByFlag,
+            vep_status,
+            backend: Some(pvault_query::dms_scoring::DmsScoringBackend::NeuralPvvep {
+                model: vep_model,
+                modality: pvault_query::dms_scoring::VepModalityPolicy::ForceMsaOnly,
+                indel_mode: None,
+            }),
             ..pvault_query::dms_scoring::DmsVaultBundle::default()
         },
     )
     .expect("run_dms_scoring_benchmark succeeds");
     let summary_json = serde_json::to_value(&summary_out).expect("serialize DmsScoringSummary");
     assert_eq!(
-        summary_json["mpnn_status"]["status"].as_str(),
-        Some("disabled_by_flag")
+        summary_json["vep_status"]["status"].as_str(),
+        Some("loaded")
     );
 }
 
@@ -1160,31 +1087,13 @@ fn inspect_p3d_release_date_summary_formats_text_and_json() {
 fn score_dms_vep_model_preflight_invariants() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
     use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
-    use std::path::Path;
 
     let f = setup_score_dms_test_fixture();
     let vep_path = f.tmp.path().join("synthetic_d32.pvvep");
     let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1780);
     std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
 
-    // 1. `--msa-only` without `--vep-model` fails closed.
-    let mut legacy_msa_only = default_score_dms_args(
-        crate::CliDmsMode::Standalone,
-        crate::CliDmsTrack::DmsSubs,
-        f.ref_csv.clone(),
-        f.assays_dir.clone(),
-        f.out_dir.clone(),
-    );
-    legacy_msa_only.msa_dir = Some(f.msa_dir.clone());
-    legacy_msa_only.msa_only = true;
-    let err = resolve_score_dms_full_preflight_with_env(&legacy_msa_only, None, None, None, None)
-        .err()
-        .expect("--msa-only without --vep-model must fail closed")
-        .to_string();
-    assert!(err.contains("--vep-model"), "unexpected err: {err}");
-
-    // 2. `--vep-model` + explicit `--mpnn-weights` or global `--mpnn-dir` fails closed, while
-    //    ambient `PVAULT_MPNN_DIR` is silently ignored (`0 B` MPNN mapped).
+    // 1. `--vep-model` + `--allow-no-vep` fails closed.
     let mut sa = default_score_dms_args(
         crate::CliDmsMode::Standalone,
         crate::CliDmsTrack::DmsSubs,
@@ -1193,38 +1102,20 @@ fn score_dms_vep_model_preflight_invariants() {
         f.tmp.path().join("out_vep_sa"),
     );
     sa.msa_dir = Some(f.msa_dir.clone());
-    sa.vep_model = Some(vep_path.clone());
-    sa.mpnn_weights = Some(f.tmp.path().join("mpnn_dummy"));
-    let err_mpnn = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
+    sa.allow_no_vep = true;
+    sa.struct_3d_only = true;
+    let err_3d_disabled = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
         .err()
-        .expect("--vep-model + --mpnn-weights must fail closed")
+        .expect("--3d-only with --allow-no-vep must fail closed")
         .to_string();
-    assert!(
-        err_mpnn.contains("cannot be combined"),
-        "unexpected: {err_mpnn}"
-    );
+    assert!(err_3d_disabled.contains("--allow-no-vep"));
 
-    sa.mpnn_weights = None;
-    let err_global_mpnn =
-        resolve_score_dms_full_preflight_with_env(&sa, None, Some(f.tmp.path()), None, None)
-            .err()
-            .expect("--vep-model + global --mpnn-dir must fail closed")
-            .to_string();
-    assert!(
-        err_global_mpnn.contains("cannot be combined"),
-        "unexpected: {err_global_mpnn}"
-    );
-
-    let pre_ok = resolve_score_dms_full_preflight_with_env(
-        &sa,
-        None,
-        None,
-        Some(Path::new("/nonexistent/ambient/mpnn")),
-        None,
-    )
-    .expect("ambient PVAULT_MPNN_DIR must be ignored under --vep-model");
-    assert!(pre_ok.mpnn_bundle.models.is_none());
-    assert!(pre_ok.vep_model.is_some());
+    // 2. Explicit `--vep-model` resolves cleanly.
+    sa.allow_no_vep = false;
+    sa.struct_3d_only = false;
+    let pre_ok = resolve_score_dms_full_preflight_with_env(&sa, None, Some(&vep_path), None, None)
+        .expect("explicit --vep-model succeeds");
+    assert!(pre_ok.vep_bundle.model.is_some());
 
     // 3. Corrupted `.pvvep` file fails closed upfront at preflight.
     let bad_path = f.tmp.path().join("corrupt.pvvep");
@@ -1239,9 +1130,9 @@ fn score_dms_vep_model_preflight_invariants() {
         f.tmp.path().join("out_bad"),
     );
     sa_bad.msa_dir = Some(f.msa_dir.clone());
-    sa_bad.vep_model = Some(bad_path);
     assert!(
-        resolve_score_dms_full_preflight_with_env(&sa_bad, None, None, None, None).is_err(),
+        resolve_score_dms_full_preflight_with_env(&sa_bad, None, Some(&bad_path), None, None)
+            .is_err(),
         "corrupted .pvvep must fail closed"
     );
 }
@@ -1257,7 +1148,7 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
     let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1781);
     std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
 
-    // 1. `--vep-indel-mode` without `--vep-model` fails closed at preflight.
+    // 1. `--vep-indel-mode` with `--allow-no-vep` fails closed at preflight.
     let mut legacy = default_score_dms_args(
         crate::CliDmsMode::Standalone,
         crate::CliDmsTrack::ClinicalIndels,
@@ -1266,27 +1157,30 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
         f.out_dir.clone(),
     );
     legacy.msa_dir = Some(f.msa_dir.clone());
+    legacy.allow_no_vep = true;
     legacy.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
     let err = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
         .err()
-        .expect("--vep-indel-mode without --vep-model must fail closed")
+        .expect("--vep-indel-mode with --allow-no-vep must fail closed")
         .to_string();
     assert!(
-        err.contains("--vep-model") && err.contains("--vep-indel-mode"),
+        err.contains("--allow-no-vep") && err.contains("--vep-indel-mode"),
         "unexpected err: {err}"
     );
 
     // 2. Under `PVVEP01`, omitting `--vep-indel-mode` uses locked `Hybrid` default,
     //    and explicit `--vep-indel-mode pure-potts` selects `PurePotts`.
-    legacy.vep_model = Some(vep_path);
+    legacy.allow_no_vep = false;
     legacy.vep_indel_mode = None;
-    let pre_default = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-        .expect("default --vep-indel-mode on PVVEP01 succeeds");
+    let pre_default =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None, None)
+            .expect("default --vep-indel-mode on PVVEP01 succeeds");
     assert_eq!(pre_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
 
     legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    let pre_pure = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-        .expect("explicit pure-potts on PVVEP01 succeeds");
+    let pre_pure =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None, None)
+            .expect("explicit pure-potts on PVVEP01 succeeds");
     assert_eq!(pre_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
 
     // 3. Under `PVVEP05`, omitting `--vep-indel-mode` delegates to the header's
@@ -1300,15 +1194,16 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
         0xC0DE_5001,
         pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode::HybridS2,
     );
-    legacy.vep_model = Some(v5_path);
     legacy.vep_indel_mode = None;
-    let pre_v5_default = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-        .expect("default --vep-indel-mode on PVVEP05 succeeds");
+    let pre_v5_default =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None, None)
+            .expect("default --vep-indel-mode on PVVEP05 succeeds");
     assert_eq!(pre_v5_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
 
     legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    let pre_v5_pure = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-        .expect("explicit pure-potts on PVVEP05 succeeds");
+    let pre_v5_pure =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None, None)
+            .expect("explicit pure-potts on PVVEP05 succeeds");
     assert_eq!(pre_v5_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
 
     let v5_pure_hdr_path = f.tmp.path().join("synthetic_indel_mode_v5_pure_hdr.pvvep");
@@ -1319,11 +1214,15 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
         0xC0DE_5002,
         pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode::PurePotts,
     );
-    legacy.vep_model = Some(v5_pure_hdr_path);
     legacy.vep_indel_mode = None;
-    let pre_v5_hdr_pure =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-            .expect("PVVEP05 PurePotts header default succeeds");
+    let pre_v5_hdr_pure = resolve_score_dms_full_preflight_with_env(
+        &legacy,
+        None,
+        Some(&v5_pure_hdr_path),
+        None,
+        None,
+    )
+    .expect("PVVEP05 PurePotts header default succeeds");
     assert_eq!(
         pre_v5_hdr_pure.vep_indel_mode,
         VepIndelScoringMode::PurePotts
@@ -1333,12 +1232,17 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
 #[test]
 fn score_dms_vep_model_end_to_end_tracks() {
     use super::score_dms::{cmd_score_dms, resolve_score_dms_full_preflight_with_env};
+    use crate::CliModelOverrides;
     use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
 
     let f = setup_score_dms_test_fixture();
     let vep_path = f.tmp.path().join("synthetic_d32.pvvep");
     let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1780);
     std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
+    let vep_ov = CliModelOverrides {
+        vep_model: Some(&vep_path),
+        ..CliModelOverrides::default()
+    };
 
     // 1. `--msa-only` suppresses 3D file opening (even if `--p3d-vault` points to missing path).
     let mut v_msa_only = default_score_dms_args(
@@ -1350,17 +1254,16 @@ fn score_dms_vep_model_end_to_end_tracks() {
     );
     v_msa_only.vault = Some(f.vault_path.clone());
     v_msa_only.p3d_override = Some(f.tmp.path().join("must_never_be_opened.p3d"));
-    v_msa_only.vep_model = Some(vep_path.clone());
     v_msa_only.msa_only = true;
     let pre_msa_only =
-        resolve_score_dms_full_preflight_with_env(&v_msa_only, None, None, None, None)
+        resolve_score_dms_full_preflight_with_env(&v_msa_only, None, Some(&vep_path), None, None)
             .expect("vault --msa-only succeeds without touching nonexistent .p3d");
     assert!(pre_msa_only.effective_p3d.is_none());
     assert_eq!(
         pre_msa_only.vep_modality,
         pvault_query::dms_scoring::VepModalityPolicy::ForceMsaOnly
     );
-    cmd_score_dms(&v_msa_only, None, None).expect("vault --msa-only cmd_score_dms succeeds");
+    cmd_score_dms(&v_msa_only, vep_ov).expect("vault --msa-only cmd_score_dms succeeds");
 
     // 2. Orphan 3D-only (`--p3d-vault` with no `.pvault`) works cleanly in vault mode under `--vep-model`.
     let mut v_3d_only = default_score_dms_args(
@@ -1371,8 +1274,7 @@ fn score_dms_vep_model_end_to_end_tracks() {
         f.tmp.path().join("out_vep_3d_only"),
     );
     v_3d_only.p3d_override = Some(f.p3d_path.clone());
-    v_3d_only.vep_model = Some(vep_path.clone());
-    cmd_score_dms(&v_3d_only, None, None).expect("orphan 3D-only vault cmd_score_dms succeeds");
+    cmd_score_dms(&v_3d_only, vep_ov).expect("orphan 3D-only vault cmd_score_dms succeeds");
     let out_3d = std::fs::read_to_string(v_3d_only.out_dir.join("CLI_SUB.csv")).expect("read csv");
     assert_eq!(out_3d.lines().count(), 3);
 
@@ -1385,8 +1287,7 @@ fn score_dms_vep_model_end_to_end_tracks() {
         f.tmp.path().join("out_vep_sa"),
     );
     sa.msa_dir = Some(f.msa_dir.clone());
-    sa.vep_model = Some(vep_path.clone());
-    cmd_score_dms(&sa, None, None).expect("standalone dms-subs --vep-model succeeds");
+    cmd_score_dms(&sa, vep_ov).expect("standalone dms-subs --vep-model succeeds");
     let out_sa = std::fs::read_to_string(sa.out_dir.join("CLI_SUB.csv")).expect("read sa csv");
     assert_eq!(out_sa.lines().count(), 3);
 
@@ -1414,8 +1315,7 @@ fn score_dms_vep_model_end_to_end_tracks() {
         f.tmp.path().join("out_vep_indels"),
     );
     sa_ind.msa_dir = Some(f.msa_dir.clone());
-    sa_ind.vep_model = Some(vep_path);
-    cmd_score_dms(&sa_ind, None, None).expect("standalone clinical-indels --vep-model succeeds");
+    cmd_score_dms(&sa_ind, vep_ov).expect("standalone clinical-indels --vep-model succeeds");
     let out_ind =
         std::fs::read_to_string(sa_ind.out_dir.join("CLI_IND.csv")).expect("read indel csv");
     let ind_lines: Vec<&str> = out_ind.lines().collect();
@@ -1477,7 +1377,7 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
     let dual_path = f.tmp.path().join("v5_dual.pvvep");
     write_synthetic_v5_model(&dual_path, 1, 1, 42, Pvvep05DefaultIndelMode::HybridS2);
 
-    // 1. `--3d-only` without `--vep-model` fails closed.
+    // 1. `--3d-only` with `--allow-no-vep` fails closed.
     let mut legacy_3d = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::DmsSubs,
@@ -1486,12 +1386,13 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
         f.out_dir.clone(),
     );
     legacy_3d.p3d_override = Some(f.p3d_path.clone());
+    legacy_3d.allow_no_vep = true;
     legacy_3d.struct_3d_only = true;
     let err = resolve_score_dms_full_preflight_with_env(&legacy_3d, None, None, None, None)
         .err()
-        .expect("--3d-only without --vep-model must fail closed")
+        .expect("--3d-only with --allow-no-vep must fail closed")
         .to_string();
-    assert!(err.contains("--3d-only") && err.contains("--vep-model"));
+    assert!(err.contains("--3d-only") && err.contains("--allow-no-vep"));
 
     // 2. `--msa-only` + `--3d-only` mutually exclusive.
     let mut both = default_score_dms_args(
@@ -1503,13 +1404,13 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
     );
     both.vault = Some(f.vault_path.clone());
     both.p3d_override = Some(f.p3d_path.clone());
-    both.vep_model = Some(dual_path.clone());
     both.msa_only = true;
     both.struct_3d_only = true;
-    let err_both = resolve_score_dms_full_preflight_with_env(&both, None, None, None, None)
-        .err()
-        .expect("--msa-only + --3d-only must fail closed")
-        .to_string();
+    let err_both =
+        resolve_score_dms_full_preflight_with_env(&both, None, Some(&dual_path), None, None)
+            .err()
+            .expect("--msa-only + --3d-only must fail closed")
+            .to_string();
     assert!(err_both.contains("mutually exclusive"));
 
     // 3. `--3d-only` requires 3D source (`--pdb-dir` in Standalone, `--p3d-vault` in Vault).
@@ -1521,10 +1422,9 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
         f.out_dir.clone(),
     );
     sa_3d.msa_dir = Some(f.msa_dir.clone());
-    sa_3d.vep_model = Some(dual_path.clone());
     sa_3d.struct_3d_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(&sa_3d, None, None, None, None)
+        resolve_score_dms_full_preflight_with_env(&sa_3d, None, Some(&dual_path), None, None)
             .err()
             .expect("standalone --3d-only without --pdb-dir must fail closed")
             .to_string()
@@ -1539,10 +1439,9 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
         f.out_dir.clone(),
     );
     v_no_p3d.vault = Some(f.vault_path.clone());
-    v_no_p3d.vep_model = Some(dual_path);
     v_no_p3d.struct_3d_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(&v_no_p3d, None, None, None, None)
+        resolve_score_dms_full_preflight_with_env(&v_no_p3d, None, Some(&dual_path), None, None)
             .err()
             .expect("vault --3d-only without --p3d-vault must fail closed")
             .to_string()
@@ -1551,11 +1450,12 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
 
     // 4. Dual-tower PVVEP05 with `--3d-only` clears `effective_msa_dir` and exposes V5 capabilities.
     sa_3d.pdb_dir = Some(f.pdb_dir);
-    let pre_3d = resolve_score_dms_full_preflight_with_env(&sa_3d, None, None, None, None)
-        .expect("standalone --3d-only with --pdb-dir succeeds");
+    let pre_3d =
+        resolve_score_dms_full_preflight_with_env(&sa_3d, None, Some(&dual_path), None, None)
+            .expect("standalone --3d-only with --pdb-dir succeeds");
     assert_eq!(pre_3d.vep_modality, VepModalityPolicy::Force3dOnly);
     assert!(pre_3d.effective_msa_dir.is_none());
-    let model = pre_3d.vep_model.expect("v5 model");
+    let model = pre_3d.vep_bundle.model.expect("v5 model");
     assert!(model.is_v5() && model.has_struct3d() && model.has_evo());
 }
 
@@ -1580,20 +1480,31 @@ fn score_dms_vep_v5_single_tower_preflight() {
     );
     s3d_args.vault = Some(f.vault_path.clone());
     s3d_args.p3d_override = Some(f.p3d_path.clone());
-    s3d_args.vep_model = Some(s3d_only_path);
     s3d_args.msa_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(&s3d_args, None, None, None, None)
-            .err()
-            .expect("--msa-only with Struct3d-only PVVEP05 must fail closed")
-            .to_string()
-            .contains("EvoTower")
+        resolve_score_dms_full_preflight_with_env(
+            &s3d_args,
+            None,
+            Some(&s3d_only_path),
+            None,
+            None
+        )
+        .err()
+        .expect("--msa-only with Struct3d-only PVVEP05 must fail closed")
+        .to_string()
+        .contains("EvoTower")
     );
     s3d_args.msa_only = false;
     s3d_args.struct_3d_only = true;
-    let pre_s3d = resolve_score_dms_full_preflight_with_env(&s3d_args, None, None, None, None)
-        .expect("--3d-only with Struct3d-only PVVEP05 succeeds");
-    let m_s3d = pre_s3d.vep_model.expect("s3d model");
+    let pre_s3d = resolve_score_dms_full_preflight_with_env(
+        &s3d_args,
+        None,
+        Some(&s3d_only_path),
+        None,
+        None,
+    )
+    .expect("--3d-only with Struct3d-only PVVEP05 succeeds");
+    let m_s3d = pre_s3d.vep_bundle.model.expect("s3d model");
     assert!(m_s3d.is_v5() && m_s3d.has_struct3d() && !m_s3d.has_evo());
 
     // Evo-only PVVEP05 rejects `--3d-only` and accepts `--msa-only`.
@@ -1606,26 +1517,38 @@ fn score_dms_vep_v5_single_tower_preflight() {
     );
     evo_args.vault = Some(f.vault_path);
     evo_args.p3d_override = Some(f.p3d_path);
-    evo_args.vep_model = Some(evo_only_path);
     evo_args.struct_3d_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(&evo_args, None, None, None, None)
-            .err()
-            .expect("--3d-only with Evo-only PVVEP05 must fail closed")
-            .to_string()
-            .contains("Struct3dTower")
+        resolve_score_dms_full_preflight_with_env(
+            &evo_args,
+            None,
+            Some(&evo_only_path),
+            None,
+            None
+        )
+        .err()
+        .expect("--3d-only with Evo-only PVVEP05 must fail closed")
+        .to_string()
+        .contains("Struct3dTower")
     );
     evo_args.struct_3d_only = false;
     evo_args.msa_only = true;
-    let pre_evo = resolve_score_dms_full_preflight_with_env(&evo_args, None, None, None, None)
-        .expect("--msa-only with Evo-only PVVEP05 succeeds");
-    let m_evo = pre_evo.vep_model.expect("evo model");
+    let pre_evo = resolve_score_dms_full_preflight_with_env(
+        &evo_args,
+        None,
+        Some(&evo_only_path),
+        None,
+        None,
+    )
+    .expect("--msa-only with Evo-only PVVEP05 succeeds");
+    let m_evo = pre_evo.vep_bundle.model.expect("evo model");
     assert!(m_evo.is_v5() && !m_evo.has_struct3d() && m_evo.has_evo());
 }
 
 #[test]
 fn score_dms_vep_v5_end_to_end_subs() {
     use super::score_dms::cmd_score_dms;
+    use crate::CliModelOverrides;
     use pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
@@ -1643,6 +1566,10 @@ fn score_dms_vep_v5_end_to_end_subs() {
         0xC0DE_2026,
         Pvvep05DefaultIndelMode::HybridS2,
     );
+    let v5_ov = CliModelOverrides {
+        vep_model: Some(&v5_path),
+        ..CliModelOverrides::default()
+    };
 
     // 1. Dual-tower Auto (`vault` + `.p3d`).
     let mut v_auto = default_score_dms_args(
@@ -1654,8 +1581,7 @@ fn score_dms_vep_v5_end_to_end_subs() {
     );
     v_auto.vault = Some(f.vault_path.clone());
     v_auto.p3d_override = Some(f.p3d_path.clone());
-    v_auto.vep_model = Some(v5_path.clone());
-    cmd_score_dms(&v_auto, None, None).expect("v5 vault auto subs succeeds");
+    cmd_score_dms(&v_auto, v5_ov).expect("v5 vault auto subs succeeds");
     let scores_auto = parse_two_col_scores_csv(&v_auto.out_dir.join("CLI_SUB.csv"));
     assert_eq!(scores_auto.len(), 3);
 
@@ -1669,9 +1595,8 @@ fn score_dms_vep_v5_end_to_end_subs() {
     );
     v_msa.vault = Some(f.vault_path);
     v_msa.p3d_override = Some(f.tmp.path().join("must_not_open_v5.p3d"));
-    v_msa.vep_model = Some(v5_path.clone());
     v_msa.msa_only = true;
-    cmd_score_dms(&v_msa, None, None).expect("v5 vault --msa-only subs succeeds");
+    cmd_score_dms(&v_msa, v5_ov).expect("v5 vault --msa-only subs succeeds");
     let scores_msa = parse_two_col_scores_csv(&v_msa.out_dir.join("CLI_SUB.csv"));
     assert_eq!(scores_msa.len(), 3);
 
@@ -1685,9 +1610,8 @@ fn score_dms_vep_v5_end_to_end_subs() {
     );
     v_3d.vault = Some(f.tmp.path().join("must_not_open_v5.pvault"));
     v_3d.p3d_override = Some(f.p3d_path);
-    v_3d.vep_model = Some(v5_path);
     v_3d.struct_3d_only = true;
-    cmd_score_dms(&v_3d, None, None).expect("v5 vault --3d-only subs succeeds");
+    cmd_score_dms(&v_3d, v5_ov).expect("v5 vault --3d-only subs succeeds");
     let scores_3d = parse_two_col_scores_csv(&v_3d.out_dir.join("CLI_SUB.csv"));
     assert_eq!(scores_3d.len(), 3);
 
@@ -1698,6 +1622,7 @@ fn score_dms_vep_v5_end_to_end_subs() {
 #[test]
 fn score_dms_vep_v5_end_to_end_indels() {
     use super::score_dms::cmd_score_dms;
+    use crate::CliModelOverrides;
     use pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
@@ -1710,6 +1635,10 @@ fn score_dms_vep_v5_end_to_end_indels() {
         0xC0DE_2027,
         Pvvep05DefaultIndelMode::HybridS2,
     );
+    let v5_ov = CliModelOverrides {
+        vep_model: Some(&v5_path),
+        ..CliModelOverrides::default()
+    };
 
     let indel_ref = f.tmp.path().join("v5_indel_ref.csv");
     std::fs::write(
@@ -1737,8 +1666,7 @@ fn score_dms_vep_v5_end_to_end_indels() {
     );
     ind_default.vault = Some(f.vault_path.clone());
     ind_default.p3d_override = Some(f.p3d_path.clone());
-    ind_default.vep_model = Some(v5_path.clone());
-    cmd_score_dms(&ind_default, None, None).expect("v5 indels default HybridS2 succeeds");
+    cmd_score_dms(&ind_default, v5_ov).expect("v5 indels default HybridS2 succeeds");
     let scores_ind_default = parse_two_col_scores_csv(&ind_default.out_dir.join("CLI_IND.csv"));
     assert_eq!(scores_ind_default.len(), 3);
 
@@ -1751,9 +1679,8 @@ fn score_dms_vep_v5_end_to_end_indels() {
     );
     ind_hyb.vault = Some(f.vault_path.clone());
     ind_hyb.p3d_override = Some(f.p3d_path.clone());
-    ind_hyb.vep_model = Some(v5_path.clone());
     ind_hyb.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
-    cmd_score_dms(&ind_hyb, None, None).expect("v5 indels explicit hybrid succeeds");
+    cmd_score_dms(&ind_hyb, v5_ov).expect("v5 indels explicit hybrid succeeds");
     let scores_ind_hyb = parse_two_col_scores_csv(&ind_hyb.out_dir.join("CLI_IND.csv"));
     assert_eq!(scores_ind_default, scores_ind_hyb);
 
@@ -1766,9 +1693,8 @@ fn score_dms_vep_v5_end_to_end_indels() {
     );
     ind_pure.vault = Some(f.vault_path);
     ind_pure.p3d_override = Some(f.p3d_path.clone());
-    ind_pure.vep_model = Some(v5_path.clone());
     ind_pure.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    cmd_score_dms(&ind_pure, None, None).expect("v5 indels pure-potts succeeds");
+    cmd_score_dms(&ind_pure, v5_ov).expect("v5 indels pure-potts succeeds");
     let scores_ind_pure = parse_two_col_scores_csv(&ind_pure.out_dir.join("CLI_IND.csv"));
     assert_eq!(scores_ind_pure.len(), 3);
 
@@ -1787,9 +1713,8 @@ fn score_dms_vep_v5_end_to_end_indels() {
     );
     ind_3d.vault = Some(f.tmp.path().join("never_open_ind.pvault"));
     ind_3d.p3d_override = Some(f.p3d_path);
-    ind_3d.vep_model = Some(v5_path);
     ind_3d.struct_3d_only = true;
-    cmd_score_dms(&ind_3d, None, None).expect("v5 indels --3d-only succeeds");
+    cmd_score_dms(&ind_3d, v5_ov).expect("v5 indels --3d-only succeeds");
     assert_eq!(
         parse_two_col_scores_csv(&ind_3d.out_dir.join("CLI_IND.csv")).len(),
         3

@@ -8,12 +8,12 @@ pub mod colabfold;
 pub mod discovery;
 pub mod dto;
 pub mod filter;
-pub mod mpnn;
 pub mod overview;
 pub mod p3d_chain_filter;
 pub mod p3d_join_builder;
 mod p3d_join_v10;
 pub mod projection;
+pub mod pvtopo;
 pub mod pvvep;
 pub mod structure3d;
 
@@ -75,16 +75,6 @@ pub use filter::{
     execute_vault_group_query_statement, materialize_structure_chain_dto_with_hydration,
     select_sorted_p3d_chain_ids,
 };
-pub use mpnn::{
-    CANONICAL_MPNN_BUNDLE_SLOTS, FitnessMpnnRoutingWeights, FitnessMpnnTargetInput,
-    MEMBRANE_MPNN_WEIGHTS_FILENAME, MappedMpnnWeights, Mpnn3dSourcePresence, MpnnBundleInventory,
-    MpnnInspectStatus, MpnnLoadPolicy, MpnnModelDescriptor, MpnnModelSet, MpnnRuntimeStatus,
-    PROTEIN_MPNN_002_WEIGHTS_FILENAME, PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_ALLOW_NO_MPNN_ENV,
-    PVAULT_MPNN_DIR_ENV, ResolvedMpnnBundle, SOLUBLE_MPNN_WEIGHTS_FILENAME,
-    probe_mpnn_inspect_status, probe_mpnn_inspect_status_with_env,
-    resolve_mpnn_bundle_for_base_dir, resolve_mpnn_bundle_for_vault_path,
-    resolve_mpnn_bundle_with_env_and_probe_dirs, score_fitness_tied_ddg_with_membrane_routing,
-};
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_with_input,
@@ -114,7 +104,24 @@ pub use projection::{
     format_projected_vault_tsv_cell, parse_select_columns, project_cluster_records,
     project_structure_chains, project_vault_records,
 };
-pub use pvvep::MappedPvvepModel;
+pub use pvtopo::{
+    CANONICAL_TOPO_MODEL_FILENAME, MappedPvTopoModel, PVAULT_ALLOW_NO_TOPO_ENV,
+    PVAULT_TOPO_MODEL_ENV, PvTopoAfdb3dFeatures, PvTopoMsaFeatures, ResolvedTopoBundle,
+    TopoInspectStatus, TopoLoadPolicy, TopoModelDescriptor, TopoRuntimeStatus,
+    canonical_topo_probe_paths, extract_pvtopo_afdb_3d_features,
+    extract_pvtopo_afdb_3d_features_from_chain, extract_pvtopo_msa_features,
+    is_pvtopo_eligible_afdb_source, probe_topo_inspect_status, probe_topo_inspect_status_with_env,
+    resolve_pvtopo_coarse_taxonomy, resolve_topo_bundle_for_base_dir,
+    resolve_topo_bundle_for_base_dirs, resolve_topo_bundle_for_vault_path,
+    resolve_topo_bundle_with_env_and_probe_paths, summarize_pvtopo_flat_msa,
+};
+pub use pvvep::{
+    CANONICAL_VEP_MODEL_FILENAME, MappedPvvepModel, PVAULT_ALLOW_NO_VEP_ENV, PVAULT_VEP_MODEL_ENV,
+    ResolvedVepBundle, VepInspectStatus, VepLoadPolicy, VepModelDescriptor, VepRuntimeStatus,
+    canonical_vep_probe_paths, probe_vep_inspect_status, probe_vep_inspect_status_with_env,
+    resolve_vep_bundle_for_base_dir, resolve_vep_bundle_for_base_dirs,
+    resolve_vep_bundle_for_vault_path, resolve_vep_bundle_with_env_and_probe_paths,
+};
 pub use structure3d::{
     Structural3DiQueryServices, execute_3di_search_with_services, order_service_refs_for_accession,
     order_services_for_accession,
@@ -156,10 +163,14 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) vault_name: Option<Arc<str>>,
     /// Controls whether `.p3djoin` misses build in-memory (`AllowBuildAndSave`) or require a prebuilt sidecar (`PrebuiltSidecarOnly`).
     pub(crate) p3d_join_policy: P3dJoinLoadPolicy,
-    /// Optional zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` weight sidecars (`None` when absent -> `0 B`).
-    pub(crate) mpnn_models: Option<Arc<MpnnModelSet>>,
-    /// Closed runtime MPNN availability & 4-model inventory state (`INV-MPNN-FAIL-CLOSED-1`).
-    pub(crate) mpnn_status: MpnnRuntimeStatus,
+    /// Optional zero-copy `Arc<Mmap>` `PVVEP05` / `PVVEP01` neural VEP weights (`None` when disabled -> `0 B`).
+    pub(crate) vep_model: Option<Arc<MappedPvvepModel>>,
+    /// Closed runtime `PVVEP` availability & descriptor state (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    pub(crate) vep_status: VepRuntimeStatus,
+    /// Optional zero-copy `Arc<Mmap>` `PVTOPO01` neural topology & sorting-signal ensemble (`None` when disabled -> `0 B`).
+    pub(crate) topo_model: Option<Arc<MappedPvTopoModel>>,
+    /// Closed runtime `PVTOPO01` availability & descriptor state (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    pub(crate) topo_status: TopoRuntimeStatus,
 }
 
 impl<S: VaultStorage> Clone for VaultService<S> {
@@ -177,8 +188,10 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             universe_mask_len: self.universe_mask_len,
             vault_name: self.vault_name.as_ref().map(Arc::clone),
             p3d_join_policy: self.p3d_join_policy,
-            mpnn_models: self.mpnn_models.as_ref().map(Arc::clone),
-            mpnn_status: self.mpnn_status.clone(),
+            vep_model: self.vep_model.as_ref().map(Arc::clone),
+            vep_status: self.vep_status.clone(),
+            topo_model: self.topo_model.as_ref().map(Arc::clone),
+            topo_status: self.topo_status.clone(),
         }
     }
 }
@@ -200,8 +213,10 @@ impl<S: VaultStorage> VaultService<S> {
             universe_mask_len: None,
             vault_name: None,
             p3d_join_policy: P3dJoinLoadPolicy::AllowBuildAndSave,
-            mpnn_models: None,
-            mpnn_status: MpnnRuntimeStatus::NotRequiredNo3d,
+            vep_model: None,
+            vep_status: VepRuntimeStatus::default(),
+            topo_model: None,
+            topo_status: TopoRuntimeStatus::default(),
         }
     }
 
@@ -405,62 +420,113 @@ impl<S: VaultStorage> VaultService<S> {
         self.p3d_join_policy
     }
 
-    /// Attaches zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` weight sidecars
-    /// (`INV-MPNN-WAVE2-MMAP-1`, `INV-MPNN-FAIL-CLOSED-1`). Passing an empty set leaves `mpnn_models = None`.
+    /// Attaches a validated zero-copy `Arc<Mmap>` `PVVEP05` / `PVVEP01` model (`INV-VEP-TOPO-FAIL-CLOSED-1`).
     #[must_use]
-    pub fn with_mpnn_models(mut self, models: Arc<MpnnModelSet>) -> Self {
-        if let Some(inv) = models.bundle_inventory() {
-            self.mpnn_status = MpnnRuntimeStatus::LoadedFullBundle(inv);
+    pub fn with_vep_model(mut self, model: Arc<MappedPvvepModel>) -> Self {
+        self.vep_status = VepRuntimeStatus::Loaded(model.descriptor());
+        self.vep_model = Some(model);
+        self
+    }
+
+    /// Attaches a complete fail-closed [`ResolvedVepBundle`] atomically.
+    #[must_use]
+    pub fn with_vep_bundle(mut self, bundle: ResolvedVepBundle) -> Self {
+        self.vep_model = bundle.model;
+        self.vep_status = bundle.status;
+        self
+    }
+
+    /// Marks `PVVEP` neural variant-effect scoring as intentionally disabled via `--allow-no-vep`.
+    #[must_use]
+    pub fn with_vep_disabled_by_flag(mut self) -> Self {
+        self.vep_model = None;
+        self.vep_status = ResolvedVepBundle::disabled_by_flag().status;
+        self
+    }
+
+    /// Returns the closed [`VepRuntimeStatus`] for this service.
+    #[inline]
+    #[must_use]
+    pub const fn vep_status(&self) -> &VepRuntimeStatus {
+        &self.vep_status
+    }
+
+    /// Returns a borrowed reference to the attached [`MappedPvvepModel`], if any.
+    #[inline]
+    #[must_use]
+    pub fn vep_model(&self) -> Option<&MappedPvvepModel> {
+        self.vep_model.as_deref()
+    }
+
+    /// Returns a cloned `Arc<MappedPvvepModel>` handle, if any.
+    #[inline]
+    #[must_use]
+    pub fn vep_model_arc(&self) -> Option<Arc<MappedPvvepModel>> {
+        self.vep_model.as_ref().map(Arc::clone)
+    }
+
+    /// Returns a cloned [`ResolvedVepBundle`] combining mapped weights and runtime status.
+    #[inline]
+    #[must_use]
+    pub fn vep_bundle(&self) -> ResolvedVepBundle {
+        ResolvedVepBundle {
+            model: self.vep_model.as_ref().map(Arc::clone),
+            status: self.vep_status.clone(),
         }
-        self.mpnn_models = (!models.is_empty()).then_some(models);
+    }
+
+    /// Attaches a validated zero-copy `Arc<Mmap>` `PVTOPO01` topology model (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    #[must_use]
+    pub fn with_topo_model(mut self, model: Arc<MappedPvTopoModel>) -> Self {
+        self.topo_status = TopoRuntimeStatus::Loaded(model.descriptor());
+        self.topo_model = Some(model);
         self
     }
 
-    /// Attaches a complete fail-closed [`ResolvedMpnnBundle`] (updating both mapped weights and
-    /// [`MpnnRuntimeStatus`] atomically, `INV-MPNN-FAIL-CLOSED-1`).
+    /// Attaches a complete fail-closed [`ResolvedTopoBundle`] atomically.
     #[must_use]
-    pub fn with_mpnn_bundle(mut self, bundle: ResolvedMpnnBundle) -> Self {
-        self.mpnn_models = bundle.models.filter(|m| !m.is_empty());
-        self.mpnn_status = bundle.status;
+    pub fn with_topo_bundle(mut self, bundle: ResolvedTopoBundle) -> Self {
+        self.topo_model = bundle.model;
+        self.topo_status = bundle.status;
         self
     }
 
-    /// Marks 3D MPNN inverse-folding as intentionally disabled via `--allow-no-mpnn` (`0 B` mapped).
+    /// Marks `PVTOPO01` neural topology prediction as intentionally disabled via `--allow-no-topo`.
     #[must_use]
-    pub fn with_mpnn_disabled_by_flag(mut self) -> Self {
-        self.mpnn_models = None;
-        self.mpnn_status = MpnnRuntimeStatus::DisabledByFlag;
+    pub fn with_topo_disabled_by_flag(mut self) -> Self {
+        self.topo_model = None;
+        self.topo_status = ResolvedTopoBundle::disabled_by_flag().status;
         self
     }
 
-    /// Returns the closed [`MpnnRuntimeStatus`] for this service (`INV-MPNN-FAIL-CLOSED-1`).
+    /// Returns the closed [`TopoRuntimeStatus`] for this service.
     #[inline]
     #[must_use]
-    pub const fn mpnn_status(&self) -> &MpnnRuntimeStatus {
-        &self.mpnn_status
+    pub const fn topo_status(&self) -> &TopoRuntimeStatus {
+        &self.topo_status
     }
 
-    /// Returns a borrowed reference to the attached [`MpnnModelSet`], if any.
+    /// Returns a borrowed reference to the attached [`MappedPvTopoModel`], if any.
     #[inline]
     #[must_use]
-    pub fn mpnn_models(&self) -> Option<&MpnnModelSet> {
-        self.mpnn_models.as_deref()
+    pub fn topo_model(&self) -> Option<&MappedPvTopoModel> {
+        self.topo_model.as_deref()
     }
 
-    /// Returns a cloned `Arc<MpnnModelSet>` handle, if any.
+    /// Returns a cloned `Arc<MappedPvTopoModel>` handle, if any.
     #[inline]
     #[must_use]
-    pub fn mpnn_models_arc(&self) -> Option<Arc<MpnnModelSet>> {
-        self.mpnn_models.as_ref().map(Arc::clone)
+    pub fn topo_model_arc(&self) -> Option<Arc<MappedPvTopoModel>> {
+        self.topo_model.as_ref().map(Arc::clone)
     }
 
-    /// Returns a cloned [`ResolvedMpnnBundle`] combining mapped weights and runtime status.
+    /// Returns a cloned [`ResolvedTopoBundle`] combining mapped weights and runtime status.
     #[inline]
     #[must_use]
-    pub fn mpnn_bundle(&self) -> ResolvedMpnnBundle {
-        ResolvedMpnnBundle {
-            models: self.mpnn_models.as_ref().map(Arc::clone),
-            status: self.mpnn_status.clone(),
+    pub fn topo_bundle(&self) -> ResolvedTopoBundle {
+        ResolvedTopoBundle {
+            model: self.topo_model.as_ref().map(Arc::clone),
+            status: self.topo_status.clone(),
         }
     }
 

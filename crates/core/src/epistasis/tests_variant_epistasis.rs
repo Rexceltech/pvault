@@ -1,8 +1,8 @@
 //! Targeted unit tests for Phase 3 (`audit-variant-epistasis`):
 //! - `Bug 1.6` (`INV-1`): Explicit `mutations` edit preservation without Gotoh re-alignment
-//!   (flank-homologous deletions + tagged expressed parent rebasing across MSA & orphan MPNN).
-//! - `Bug 1.7` (`INV-2`): Deletion-masked kept-column parent anchor baseline across `MsaOnly`,
-//!   `MsaPlusMpnn3d`, `evaluate_forced_parent_scores_into`, `Auto`, and `SelfGlocal`.
+//!   (flank-homologous deletions + tagged expressed parent rebasing).
+//! - `Bug 1.7` (`INV-2`): Deletion-masked kept-column parent anchor baseline across
+//!   `AnalyticalMsaFallback`, `evaluate_forced_parent_scores_into`, `Auto`, and `SelfGlocal`.
 //! - `Gap 2.1` (`INV-3`): Potts pairwise couplings in `batch_leaderboard` + `0.0 ULP` streaming parity.
 //! - `Gap 2.2` (`INV-5`, `INV-6`): 7-state `MutationalEffectClass`, `CovalentPtmGap`,
 //!   `Unmodeled3d`, and bounded monotonic `DiscordantMsa3d`.
@@ -54,19 +54,6 @@ fn build_uniform_test_table(
     });
     table.dms_delta_e_epistatic = dms_epi;
     table
-}
-
-fn build_synthetic_mpnn_ddg(len: usize, seed_shift: f32) -> Vec<[f32; 20]> {
-    (0..len)
-        .map(|i| {
-            let mut row = [0.0f32; 20];
-            for (a, slot) in row.iter_mut().enumerate() {
-                let raw = ((i * 7 + a * 13) % 19) as f32 - 9.0;
-                *slot = (raw * 0.25) + seed_shift;
-            }
-            row
-        })
-        .collect()
 }
 
 fn build_coupled_potts_table(
@@ -184,32 +171,6 @@ fn bug_1_6_explicit_deletion_preserves_exact_span_without_gotoh_shift() {
     assert!(
         !top.contains("27^28") && !top.contains("H25D"),
         "Gotoh fabricated shift/substitution leaked into primary_edit: {top:?}"
-    );
-
-    // 2. Orphan Mpnn3dOnly batch with explicit_edits preserves exact del(25..=34), mutated_sites == 10.
-    let ref_to_atom: Vec<Option<usize>> = (0..wt.len()).map(Some).collect();
-    let ddg = build_synthetic_mpnn_ddg(wt.len(), 0.0);
-    let mpnn_res = evaluate_mpnn_3d_only_batch_with_3d_options(
-        &wt,
-        &ref_to_atom,
-        &ddg,
-        &mat.records,
-        Mpnn3dOnlyOptions {
-            explicit_edits: Some(&mat.alignments),
-            ..Mpnn3dOnlyOptions::default()
-        },
-    )
-    .expect("orphan mpnn batch");
-    let mpnn_del = mpnn_res
-        .entries
-        .iter()
-        .find(|e| e.construct_label == "DEL25_34")
-        .expect("DEL25_34");
-    assert_eq!(mpnn_del.mutated_sites, 10);
-    let mpnn_top = mpnn_del.primary_edit.as_deref().unwrap_or("");
-    assert!(
-        mpnn_top.starts_with("del25-34 ("),
-        "Orphan MPNN batch must preserve exact HGVS del25-34, got {mpnn_top:?}"
     );
 }
 
@@ -331,30 +292,9 @@ fn bug_1_7_deletion_anchor_msa_and_streaming_parity() {
 }
 
 #[test]
-fn bug_1_7_deletion_anchor_mpnn_auto_and_self_glocal() {
+fn bug_1_7_deletion_anchor_auto_and_self_glocal() {
     let (parent, table, mat) = build_diverged_parent_fixture();
 
-    let col_map: Vec<Option<usize>> = (0..100).map(Some).collect();
-    let ddg = build_synthetic_mpnn_ddg(100, -0.5);
-    let scale = MpnnEnsembleScale {
-        sigma_msa: 2.0,
-        sigma_mpnn: 1.0,
-        alpha: 2.0,
-        shared_pairs: 1000,
-        mapped_positions: 100,
-        total_aligned_positions: 100,
-        msa_context: MsaFusionContext::new_sanitized(120.0, 0.75),
-        gemme_w_epi: 0.4,
-    };
-    let mpnn_ctx = BatchMpnnContext {
-        scale,
-        col_to_mpnn_atom: &col_map,
-        ref_to_mpnn_atom: Some(&col_map),
-        ddg_log_odds: &ddg,
-        atom_reliability: None,
-        model_label: Some("ProteinMPNN"),
-        site_safety: EpistasisSiteSafetyContext::default(),
-    };
     for policy in [
         BatchParentPolicy::ForcedVariantParent(&parent),
         BatchParentPolicy::Auto,
@@ -364,12 +304,11 @@ fn bug_1_7_deletion_anchor_mpnn_auto_and_self_glocal() {
                 &mat.records,
                 BatchEvalOptions {
                     parent_policy: policy,
-                    mpnn_context: Some(mpnn_ctx),
                     explicit_edits: Some(&mat.alignments),
                     ..BatchEvalOptions::default()
                 },
             )
-            .expect("mpnn batch");
+            .expect("msa batch");
         let del = res
             .entries
             .iter()
@@ -378,11 +317,6 @@ fn bug_1_7_deletion_anchor_mpnn_auto_and_self_glocal() {
         assert_eq!(del.delta_e_epistatic, Some(0.0));
         assert!(del.msa_delta_e.expect("msa") <= 0.0);
         assert!(del.composite_score.expect("comp") <= 0.0);
-        assert!(
-            del.mpnn_3d_delta_e.unwrap_or(0.0).abs() <= 1e-5,
-            "Pure deletion must have 0.0 mpnn_3d_delta_e drift under {policy:?}, got {:?}",
-            del.mpnn_3d_delta_e
-        );
     }
 
     let truncated: Vec<Residue> = parent[..49].to_vec();
@@ -525,8 +459,8 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.4,
             msa_total_delta_e: Some(0.2),
-            mpnn_3d_delta_e: Some(-1.4),
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            struct3d_delta_e: Some(-1.4),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty,
         }),
         MutationalEffectClass::DiscordantMsa3d
@@ -536,19 +470,19 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -2.5,
             msa_total_delta_e: Some(0.2),
-            mpnn_3d_delta_e: Some(-4.0),
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            struct3d_delta_e: Some(-4.0),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty,
         }),
         MutationalEffectClass::Destabilizing3d
     );
-    // Direction B: strong evolutionary intolerance masked by favorable apo MPNN without metal lock.
+    // Direction B: strong evolutionary intolerance masked by favorable apo 3D without metal lock.
     assert_eq!(
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.3,
             msa_total_delta_e: Some(-2.5),
-            mpnn_3d_delta_e: Some(1.2),
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            struct3d_delta_e: Some(1.2),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty,
         }),
         MutationalEffectClass::DiscordantMsa3d
@@ -558,8 +492,8 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.3,
             msa_total_delta_e: Some(-2.5),
-            mpnn_3d_delta_e: Some(1.2),
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            struct3d_delta_e: Some(1.2),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty.with_metal_ligand(),
         }),
         MutationalEffectClass::EvolutionarilyIntolerant
@@ -569,8 +503,8 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -7.0,
             msa_total_delta_e: Some(-2.0),
-            mpnn_3d_delta_e: Some(-5.0),
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            struct3d_delta_e: Some(-5.0),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty.with_covalent_ptm_gap(),
         }),
         MutationalEffectClass::Destabilizing3d
@@ -580,8 +514,8 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.2,
             msa_total_delta_e: Some(-0.2),
-            mpnn_3d_delta_e: None,
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            struct3d_delta_e: None,
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty.with_unmodeled_3d_gap(),
         }),
         MutationalEffectClass::Unmodeled3d
@@ -590,8 +524,8 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -2.0,
             msa_total_delta_e: Some(-2.0),
-            mpnn_3d_delta_e: None,
-            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            struct3d_delta_e: None,
+            fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty.with_unmodeled_3d_gap(),
         }),
         MutationalEffectClass::EvolutionarilyIntolerant
@@ -670,50 +604,6 @@ fn bug_1_6_explicit_edits_preserve_cargo_met1_del_and_precleaved_cargo_parity() 
 }
 
 #[test]
-fn bug_1_6_untagged_orphan_mpnn_preserves_terminal_insertions() {
-    let wt = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEHSSQWEKLMNDSSVWYACDEFGHIKLMNPQRSTVWY");
-    let ref_to_atom: Vec<Option<usize>> = (0..wt.len()).map(Some).collect();
-    let ddg = build_synthetic_mpnn_ddg(wt.len(), 0.0);
-    let specs = vec![
-        "N_EXT=ins0GGG".to_owned(),
-        format!("C_EXT=ins{}GGG", wt.len()),
-    ];
-    let mat = materialize_mutation_specs_with_edits(&specs, &wt).expect("mat");
-    let res = evaluate_mpnn_3d_only_batch_with_3d_options(
-        &wt,
-        &ref_to_atom,
-        &ddg,
-        &mat.records,
-        Mpnn3dOnlyOptions {
-            explicit_edits: Some(&mat.alignments),
-            ..Mpnn3dOnlyOptions::default()
-        },
-    )
-    .expect("mpnn batch");
-    for lbl in ["N_EXT", "C_EXT"] {
-        let entry = res
-            .entries
-            .iter()
-            .find(|e| e.construct_label == lbl)
-            .expect(lbl);
-        assert_eq!(
-            entry.status,
-            BatchVariantStatus::UnscoredOutsideCoverage,
-            "{lbl} pure terminal insertion must report UnscoredOutsideCoverage"
-        );
-        assert_eq!(
-            entry.mutated_sites, 3,
-            "{lbl} must preserve all 3 inserted residues"
-        );
-        assert_eq!(
-            entry.primary_edit.as_deref(),
-            None,
-            "{lbl} must never be misreported as WT or scored edit"
-        );
-    }
-}
-
-#[test]
 fn wave2_req1_dms_window_batch_and_suite_potts_double_mutant_msa_parity() {
     let table = build_coupled_potts_table(20, 4, 8);
     assert!(table.potts_model().is_some(), "Potts model must be solved");
@@ -776,76 +666,8 @@ fn wave2_req1_dms_window_batch_and_suite_potts_double_mutant_msa_parity() {
 }
 
 #[test]
-fn wave2_req1_batch_potts_double_mutant_mpnn3d_and_pmi_fallback() {
+fn wave2_req1_batch_potts_pmi_fallback() {
     let mut table = build_coupled_potts_table(20, 4, 8);
-    let mut parent = table.centroid_residues.clone();
-    parent[12] = if parent[12] == Residue::G {
-        Residue::S
-    } else {
-        Residue::G
-    };
-    let mut dbl = parent.clone();
-    dbl[4] = Residue::V;
-    dbl[8] = Residue::E;
-    let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
-    let batch = vec![
-        format!("WT:{}", to_s(&parent)),
-        format!("DBL:{}", to_s(&dbl)),
-    ];
-
-    let ddg = build_synthetic_mpnn_ddg(parent.len(), -0.1);
-    let mapping: Vec<Option<usize>> = (0..parent.len()).map(Some).collect();
-    let rel = vec![
-        SiteFusionReliability {
-            hse_up: 14,
-            confidence: SiteStructuralConfidence::ExperimentalOrdered,
-            membrane: SiteMembraneContext::SOLUBLE,
-            circular_variance: OptionalUnitQ8::NONE,
-            patch_conservation: OptionalUnitQ8::NONE,
-        };
-        parent.len()
-    ];
-    let mpnn_ctx = BatchMpnnContext {
-        scale: MpnnEnsembleScale {
-            sigma_msa: 1.4,
-            sigma_mpnn: 1.0,
-            alpha: 1.2,
-            shared_pairs: parent.len() * 19,
-            mapped_positions: parent.len(),
-            total_aligned_positions: parent.len(),
-            msa_context: MsaFusionContext::new_sanitized(128.0, 1.0),
-            gemme_w_epi: 0.0,
-        },
-        col_to_mpnn_atom: &mapping,
-        ref_to_mpnn_atom: Some(&mapping),
-        ddg_log_odds: &ddg,
-        atom_reliability: Some(&rel),
-        model_label: Some("ProteinMPNN"),
-        site_safety: EpistasisSiteSafetyContext::default(),
-    };
-    let batch_3d = table
-        .evaluate_construct_batch_with_options(
-            &batch,
-            BatchEvalOptions {
-                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
-                mpnn_context: Some(mpnn_ctx),
-                pairwise_epistasis: BatchPairwiseEpistasisMode::PottsPairwise,
-                ..BatchEvalOptions::default()
-            },
-        )
-        .expect("MsaPlusMpnn3d batch");
-    let b_dbl_3d = batch_3d
-        .entries
-        .iter()
-        .find(|e| e.construct_label == "DBL")
-        .expect("DBL 3D");
-    assert!(
-        b_dbl_3d.composite_score.is_some_and(f32::is_finite)
-            && b_dbl_3d.mpnn_3d_delta_e.is_some_and(f32::is_finite)
-            && b_dbl_3d.delta_e_epistatic.is_some_and(f32::is_finite),
-        "MsaPlusMpnn3d batch double mutant must emit finite composite + MPNN 3D + Potts ΔJ: {b_dbl_3d:?}"
-    );
-
     table.potts_state = super::evaluator::PottsTableState::Abstained(
         super::potts::PottsSolverRegime::AbstainedLowNeff,
     );
@@ -861,8 +683,6 @@ fn wave2_req1_batch_potts_double_mutant_mpnn3d_and_pmi_fallback() {
                 ref_aa: Residue::K,
                 mut_aa: Residue::E,
             },
-            super::evaluator::PairwiseMpnnSiteWeights::default(),
-            super::evaluator::PairwiseMpnnSiteWeights::default(),
         )
         .expect("fallback PMI score");
     assert!(
@@ -874,7 +694,7 @@ fn wave2_req1_batch_potts_double_mutant_mpnn3d_and_pmi_fallback() {
 }
 
 #[test]
-fn wave2_req2_disulfide_penalty_monotonicity_orphan_mpnn_and_streaming_parity() {
+fn wave2_req2_disulfide_penalty_monotonicity_and_streaming_parity() {
     let centroid = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMN");
     let mut parent = centroid.clone();
     parent[6] = Residue::C;
@@ -927,36 +747,6 @@ fn wave2_req2_disulfide_penalty_monotonicity_orphan_mpnn_and_streaming_parity() 
         .evaluate_forced_parent_scores_into(&batch, &mut stream_scores)
         .expect("streaming");
     assert_eq!(stream_scores[1].to_bits(), f64::from(c7_score).to_bits());
-
-    let ref_to_atom: Vec<Option<usize>> = (0..parent.len()).map(Some).collect();
-    let mut ddg = vec![[0.0f32; 20]; parent.len()];
-    ddg[6][centroid[6].as_usize()] = 1.8;
-    let mpnn_res = evaluate_mpnn_3d_only_batch_with_3d_options(
-        &parent,
-        &ref_to_atom,
-        &ddg,
-        &batch,
-        Mpnn3dOnlyOptions {
-            site_track: Some(&track),
-            ..Mpnn3dOnlyOptions::default()
-        },
-    )
-    .expect("orphan mpnn batch");
-    let mc7 = mpnn_res
-        .entries
-        .iter()
-        .find(|e| e.construct_label == "C7_SUB")
-        .expect("mpnn C7_SUB");
-    assert!(mc7.breaks_3d_disulfide);
-    assert!(mc7.composite_score.expect("mpnn score") <= types::DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
-    assert!(
-        mc7.primary_edit
-            .as_deref()
-            .is_some_and(|t| t.contains("SS-break"))
-    );
-    for w in mpnn_res.entries.windows(2) {
-        assert!(w[0].composite_score.expect("hi") >= w[1].composite_score.expect("lo"));
-    }
 }
 
 #[test]

@@ -130,8 +130,229 @@ pub struct Pvvep05FusedOutput {
     pub sigma_evo: Option<f32>,
     pub alpha_3d: Vec<f32>,
     pub beta_evo: Vec<f32>,
+    /// Precomputed unit-RMS-normalized unified 3D pillar `[L, 20]` (`Struct3dTowerV3 + Phys-ΔΔG`),
+    /// retained with zero extra FLOPs for exact nat-scale `struct3d_delta_e` decomposition and
+    /// `ProssVepGuidance` (`INV-VEP-CALIBRATION-UNITS-1`).
+    pub s_3d_tilde: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
+    /// Precomputed unit-RMS-normalized unified evolutionary pillar `[L, 20]` (`EvoTowerV4 + prod_gemme`),
+    /// retained with zero extra FLOPs for exact bit-scale `msa_delta_e` / `evo_total_delta_e`
+    /// decomposition (`INV-VEP-CALIBRATION-UNITS-1`).
+    pub s_msa_tilde: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
     /// Precomputed hierarchical 3-pillar fused single-mutant `ΔE` matrix `[L, 20]` (`WT -> 0.0`).
     pub fused_single_de: Vec<[f32; NUM_AA_CHANNELS]>,
+}
+
+/// Decomposed unit-homogeneous `PVVEP05` variant score bundle (`INV-VEP-CALIBRATION-UNITS-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Pvvep05DecomposedVariantScore {
+    /// Independent additive fused `ΔE` in wire bit units (`sum(fused_single_de) * scale_bits`).
+    pub delta_e_indep_bits: f64,
+    /// Epistatic pairwise `J_ij` + Hopfield cross-term `ΔE` in wire bit units.
+    pub delta_e_epistatic_bits: f64,
+    /// Total fused `ΔE` in wire bit units (`delta_e_indep_bits + delta_e_epistatic_bits`).
+    pub delta_e_total_bits: f64,
+    /// Independent evolutionary pillar `ΔE` in wire bit units (`None` when `EvoTowerV4` absent).
+    pub evo_indep_bits: Option<f64>,
+    /// Total evolutionary pillar `ΔE` (indep + evo epistatic) in wire bit units.
+    pub evo_total_bits: Option<f64>,
+    /// Total 3D structural pillar `ΔE` in raw `Struct3dTowerV3` nat units (`None` when 3D absent).
+    pub struct3d_total_nats: Option<f64>,
+}
+
+impl Pvvep05FusedOutput {
+    /// Computes the strictly positive per-protein reference scale `sigma_ref_nats` converting
+    /// unit-RMS fused scores back to natural log-odds units (`INV-VEP-CALIBRATION-UNITS-1`).
+    #[must_use]
+    pub fn sigma_ref_nats(&self) -> f64 {
+        let floor = f64::from(self.rms_min_scale).max(1.0e-3);
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        for i in 0..self.seq_len {
+            let a = f64::from(self.alpha_3d.get(i).copied().unwrap_or(0.0).max(0.0));
+            let b = f64::from(self.beta_evo.get(i).copied().unwrap_or(0.0).max(0.0));
+            if let Some(s3) = self.sigma_3d
+                && s3.is_finite()
+                && a > 0.0
+            {
+                num += a * f64::from(s3.max(self.rms_min_scale));
+                den += a;
+            }
+            if let Some(se) = self.sigma_evo
+                && se.is_finite()
+                && b > 0.0
+            {
+                num += b * f64::from(se.max(self.rms_min_scale));
+                den += b;
+            }
+        }
+        if den > 0.0 {
+            (num / den).max(floor)
+        } else if let Some(se) = self.sigma_evo
+            && se.is_finite()
+        {
+            f64::from(se).max(floor)
+        } else if let Some(s3) = self.sigma_3d
+            && s3.is_finite()
+        {
+            f64::from(s3).max(floor)
+        } else {
+            1.0
+        }
+    }
+
+    /// Strictly positive per-protein scalar converting unit-RMS fused scores into wire bit units
+    /// (`sigma_ref_nats * LOG2_E`, preserving 100% rank order across all variants of a protein).
+    #[inline]
+    #[must_use]
+    pub fn scale_bits(&self) -> f64 {
+        self.sigma_ref_nats() * core::f64::consts::LOG2_E
+    }
+
+    fn dedup_valid_substitutions(
+        &self,
+        wt_aa_u8: &[u8],
+        mutations: &[(usize, u8)],
+    ) -> Vec<(usize, u8)> {
+        let mut dedup: Vec<(usize, u8)> = Vec::with_capacity(mutations.len());
+        for &(pos, aa) in mutations {
+            if pos >= self.seq_len
+                || usize::from(aa) >= NUM_AA_CHANNELS
+                || usize::from(wt_aa_u8.get(pos).copied().unwrap_or(20)) >= NUM_AA_CHANNELS
+                || wt_aa_u8[pos] == aa
+            {
+                continue;
+            }
+            if let Some(existing) = dedup.iter_mut().find(|(p, _)| *p == pos) {
+                existing.1 = aa;
+            } else {
+                dedup.push((pos, aa));
+            }
+        }
+        dedup
+    }
+
+    fn tower_unscaled_nats_decomp(
+        &self,
+        tilde: Option<&[[f32; NUM_AA_CHANNELS]]>,
+        tower: Option<&Pvvep05TowerOutput>,
+        sigma: Option<f32>,
+        wt_aa_u8: &[u8],
+        dedup: &[(usize, u8)],
+    ) -> Option<(f64, f64)> {
+        let (s_tilde, sig) = (tilde?, sigma?);
+        let sig_eff = f64::from(sig.max(self.rms_min_scale));
+        let indep_nats: f64 = dedup
+            .iter()
+            .map(|&(pos, aa)| f64::from(s_tilde[pos][usize::from(aa)]) * sig_eff)
+            .sum();
+        let epi_nats = if dedup.len() >= 2
+            && let Some(t) = tower
+        {
+            let ones = vec![1.0_f32; self.seq_len];
+            tower_multi_mutant_epistasis_f64(t, 1.0, 1.0, &ones, wt_aa_u8, dedup)
+        } else {
+            0.0
+        };
+        Some((indep_nats, indep_nats + epi_nats))
+    }
+
+    /// Evaluates single- or uncapped multi-mutant substitutions with full wire-unit decomposition
+    /// (`delta_e_indep_bits`, `delta_e_epistatic_bits`, `delta_e_total_bits`, `evo_indep_bits`,
+    /// `evo_total_bits`, and `struct3d_total_nats`; `INV-VEP-CALIBRATION-UNITS-1`).
+    #[must_use]
+    pub fn score_substitutions_decomposed(
+        &self,
+        wt_aa_u8: &[u8],
+        mutations: &[(usize, u8)],
+    ) -> Pvvep05DecomposedVariantScore {
+        let dedup = self.dedup_valid_substitutions(wt_aa_u8, mutations);
+        if dedup.is_empty() {
+            return Pvvep05DecomposedVariantScore {
+                evo_indep_bits: self.s_msa_tilde.as_ref().map(|_| 0.0),
+                evo_total_bits: self.s_msa_tilde.as_ref().map(|_| 0.0),
+                struct3d_total_nats: self.s_3d_tilde.as_ref().map(|_| 0.0),
+                ..Pvvep05DecomposedVariantScore::default()
+            };
+        }
+        let scale_bits = self.scale_bits();
+        let indep_rms: f64 = dedup
+            .iter()
+            .map(|&(pos, aa)| f64::from(self.fused_single_de[pos][usize::from(aa)]))
+            .sum();
+        let mut epi_rms = 0.0_f64;
+        if dedup.len() >= 2 {
+            if let (Some(s3d), Some(sig)) = (&self.struct3d, self.sigma_3d) {
+                epi_rms += tower_multi_mutant_epistasis_f64(
+                    s3d,
+                    sig,
+                    self.rms_min_scale,
+                    &self.alpha_3d,
+                    wt_aa_u8,
+                    &dedup,
+                );
+            }
+            if let (Some(evo), Some(sig)) = (&self.evo, self.sigma_evo) {
+                epi_rms += tower_multi_mutant_epistasis_f64(
+                    evo,
+                    sig,
+                    self.rms_min_scale,
+                    &self.beta_evo,
+                    wt_aa_u8,
+                    &dedup,
+                );
+            }
+        }
+        let delta_e_indep_bits = indep_rms * scale_bits;
+        let delta_e_epistatic_bits = epi_rms * scale_bits;
+        let (evo_indep_bits, evo_total_bits) = self
+            .tower_unscaled_nats_decomp(
+                self.s_msa_tilde.as_deref(),
+                self.evo.as_ref(),
+                self.sigma_evo,
+                wt_aa_u8,
+                &dedup,
+            )
+            .map_or((None, None), |(indep, tot)| {
+                (
+                    Some(indep * core::f64::consts::LOG2_E),
+                    Some(tot * core::f64::consts::LOG2_E),
+                )
+            });
+        let struct3d_total_nats = self
+            .tower_unscaled_nats_decomp(
+                self.s_3d_tilde.as_deref(),
+                self.struct3d.as_ref(),
+                self.sigma_3d,
+                wt_aa_u8,
+                &dedup,
+            )
+            .map(|(_, tot)| tot);
+
+        Pvvep05DecomposedVariantScore {
+            delta_e_indep_bits,
+            delta_e_epistatic_bits,
+            delta_e_total_bits: delta_e_indep_bits + delta_e_epistatic_bits,
+            evo_indep_bits,
+            evo_total_bits,
+            struct3d_total_nats,
+        }
+    }
+
+    /// Materializes per-residue raw nat-scale `Struct3dTowerV3` `[L, 20]` ΔΔG matrix
+    /// (`s_3d_tilde[i][a] * sigma_3d`, exact nats) for `ProssVepGuidance` and 3D indel info
+    /// (`INV-VEP-CALIBRATION-UNITS-1`).
+    #[must_use]
+    pub fn struct3d_single_de_nats(&self) -> Option<Vec<[f32; NUM_AA_CHANNELS]>> {
+        let s3 = self.s_3d_tilde.as_ref()?;
+        let sig = self.sigma_3d?.max(self.rms_min_scale);
+        let mut out = vec![[0.0_f32; NUM_AA_CHANNELS]; self.seq_len];
+        for (dst, src) in out.iter_mut().zip(s3.iter()) {
+            for a in 0..NUM_AA_CHANNELS {
+                dst[a] = src[a] * sig;
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Precomputed tensor input bundle for exact `Struct3dTowerV3` golden parity verification.
@@ -4691,6 +4912,8 @@ pub fn fuse_pvvep05_towers(
         sigma_evo,
         alpha_3d,
         beta_evo,
+        s_3d_tilde,
+        s_msa_tilde,
         fused_single_de,
     })
 }

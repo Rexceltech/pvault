@@ -229,13 +229,13 @@ fn check_cases_8_to_11_edge_and_parity(corpus: &ProdCorpusHandle, data_dir: &Pat
             .any(|c| c.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor)
     );
 
-    // Case 10: BRCA2 P51587 (3,418 aa, include_epistasis: true) — MPNN_3D_LENGTH_LIMIT_SKIPPED.
+    // Case 10: BRCA2 P51587 (3,418 aa, include_epistasis: true) — VEP_LENGTH_LIMIT_SKIPPED.
     let brca2 = fetch_seq(svc, "P51587");
     let mut q10 = ConstructAuditQuery::new(&brca2);
     q10.include_epistasis = true;
     let rep10 = svc.audit_construct(&q10).expect("BRCA2");
     assert_coherent("case10_brca2", &rep10);
-    assert!(rep10.has_skipped_code(AuditSkippedCode::Mpnn3dLengthLimitSkipped));
+    assert!(rep10.has_skipped_code(AuditSkippedCode::VepLengthLimitSkipped));
     assert!(matches!(
         rep10.audit_checks.variant_biophysics,
         AuditCheckStatus::Partial | AuditCheckStatus::NotEvaluated

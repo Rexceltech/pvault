@@ -313,15 +313,15 @@ fn gap_2_5_synthetic_cluster_provenance_and_stage2_short_circuit() {
     assert!(
         ch.construct_fitness
             .as_ref()
-            .is_none_or(|f| f.fitness_source == Some(FitnessSource::Mpnn3dOnly)),
+            .is_none_or(|f| f.fitness_source == Some(FitnessSource::Pvvep3dOnly)),
         "synthetic cluster must abstain from evolutionary MSA scoring (got {:?})",
         ch.construct_fitness
     );
     if let Some(ref meta) = report.batch_leaderboard_meta {
         assert_eq!(
             meta.fitness_source,
-            FitnessSource::Mpnn3dOnly,
-            "synthetic cluster batch_leaderboard_meta must route cleanly to Mpnn3dOnly"
+            FitnessSource::Pvvep3dOnly,
+            "synthetic cluster batch_leaderboard_meta must route cleanly to Pvvep3dOnly"
         );
     }
 
@@ -437,8 +437,8 @@ fn gap_2_2_multidomain_fitness_accumulator_preserves_discordant_msa_3d() {
         delta_e_epistatic: 0.0,
         delta_e_total: -2.0,
         effect_class: Some(MutationalEffectClass::DiscordantMsa3d),
-        mpnn_3d_delta_e: Some(-5.5),
-        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        struct3d_delta_e: Some(-5.5),
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
         ..ConstructFitnessSummary::default()
     };
     let wt_win = ConstructFitnessSummary {
@@ -447,8 +447,8 @@ fn gap_2_2_multidomain_fitness_accumulator_preserves_discordant_msa_3d() {
         delta_e_epistatic: 0.0,
         delta_e_total: 0.0,
         effect_class: Some(MutationalEffectClass::NearlyNeutral),
-        mpnn_3d_delta_e: Some(0.0),
-        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        struct3d_delta_e: Some(0.0),
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
         ..ConstructFitnessSummary::default()
     };
     acc.push_with_msa(&n239y_win, Some(0.0));

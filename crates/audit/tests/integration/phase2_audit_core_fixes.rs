@@ -15,21 +15,15 @@ use crate::common::{
     build_sto_p3d_service, build_sto_vault_service, make_experimental_chain_from_atoms,
     make_experimental_p3d_chain, mutate_ascii, parse_res, place_atom_with_cb,
 };
-use pvault_3d::mpnn::{
-    MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind, canonical_tensor_lengths_for_kind,
-    serialize_mpnn_weights,
-};
 use pvault_audit::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
 use pvault_core::biophysics::{AaComposition, ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::dna::{
     DnaCodonHost, DnaInputMode, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
 };
 use pvault_core::epistasis::FitnessSource;
 use pvault_core::types::{ClusterId, CofactorCode, Residue};
-use pvault_query::service::{
-    MEMBRANE_MPNN_WEIGHTS_FILENAME, MpnnModelSet, PROTEIN_MPNN_002_WEIGHTS_FILENAME,
-    PROTEIN_MPNN_WEIGHTS_FILENAME, SOLUBLE_MPNN_WEIGHTS_FILENAME,
-};
+use pvault_query::service::{CANONICAL_VEP_MODEL_FILENAME, MappedPvvepModel};
 use pvault_storage::reader::ClusterSelector;
 use std::sync::Arc;
 
@@ -57,56 +51,13 @@ const P53_DISTINCT_100: &str = concat!(
     "DEAPRMPEAAPPVAPAPAAPTPAAPAPAPSWPLSSSVPSQ"
 );
 
-fn write_tiny_mpnn_bundle(dir: &std::path::Path) {
-    let cfg = MpnnConfig {
-        hidden_dim: 16,
-        num_enc_layers: 1,
-        num_dec_layers: 2,
-        k_neighbors: 4,
-        num_rbf: 2,
-        max_rel_pos: 4,
-        pos_emb_dim: 16,
-        vocab_size: MPNN_VOCAB_SIZE,
-    };
-    for (fname, kind, seed) in [
-        (
-            PROTEIN_MPNN_WEIGHTS_FILENAME,
-            MpnnModelKind::ProteinMpnn,
-            11u64,
-        ),
-        (
-            PROTEIN_MPNN_002_WEIGHTS_FILENAME,
-            MpnnModelKind::ProteinMpnn,
-            73,
-        ),
-        (
-            SOLUBLE_MPNN_WEIGHTS_FILENAME,
-            MpnnModelKind::SolubleMpnn,
-            29,
-        ),
-        (
-            MEMBRANE_MPNN_WEIGHTS_FILENAME,
-            MpnnModelKind::MembraneMpnn,
-            91,
-        ),
-    ] {
-        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
-        let mut st = seed ^ 0x9e37_79b9_7f4a_7c15;
-        let owned: Vec<Vec<f32>> = lens
-            .iter()
-            .map(|&n| {
-                (0..n)
-                    .map(|_| {
-                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                        (((st >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.2
-                    })
-                    .collect()
-            })
-            .collect();
-        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-        let buf = serialize_mpnn_weights(cfg, kind, &refs, "MIT (test)").expect("serialize mpnn");
-        std::fs::write(dir.join(fname), buf.as_bytes()).expect("write pvmpnn");
-    }
+fn write_tiny_pvvep05_model(dir: &std::path::Path) -> Arc<MappedPvvepModel> {
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).expect("mkdir models");
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    let path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
+    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep05"))
 }
 
 #[test]
@@ -364,13 +315,11 @@ fn bug1_5_sequence_and_parent_unified_pipeline_and_gap2_9b_tev_p1_prime_invarian
         CAH2_WT_120,
         1.50,
     )];
-    write_tiny_mpnn_bundle(tmp.path());
-    let mpnn =
-        Arc::new(MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("discover tiny mpnn"));
-    let svc = build_sto_p3d_service(tmp.path(), &sto, p3d).with_mpnn_models(mpnn);
+    let vep = write_tiny_pvvep05_model(tmp.path());
+    let svc = build_sto_p3d_service(tmp.path(), &sto, p3d).with_vep_model(vep);
 
     // 1. Bug 1.5: bare `sequence=` vs `parent="P42212"` must produce identical cluster, homologs,
-    //    Neff, primary_template, fitness_source (`MsaPlusMpnn3d`), and `epistasis == None`.
+    //    Neff, primary_template, fitness_source (`PvvepDual3dEvo`), and `epistasis == None`.
     let rep_seq = svc
         .audit_construct(&ConstructAuditQuery::new(&format!(">WT\n{CAH2_WT_120}\n")))
         .expect("sequence audit");
@@ -398,14 +347,14 @@ fn bug1_5_sequence_and_parent_unified_pipeline_and_gap2_9b_tev_p1_prime_invarian
             .construct_fitness
             .as_ref()
             .and_then(|f| f.fitness_source),
-        Some(FitnessSource::MsaPlusMpnn3d)
+        Some(FitnessSource::PvvepDual3dEvo)
     );
     assert_eq!(
         c_par
             .construct_fitness
             .as_ref()
             .and_then(|f| f.fitness_source),
-        Some(FitnessSource::MsaPlusMpnn3d)
+        Some(FitnessSource::PvvepDual3dEvo)
     );
     assert!(c_seq.epistasis.is_none() && c_par.epistasis.is_none());
 

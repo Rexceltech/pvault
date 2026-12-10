@@ -284,13 +284,13 @@ pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<crate::types::Constru
 
 /// Formatting style for a single-site substitution in [`PrimaryEditCandidate`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum PrimaryEditSubStyle {
+pub enum PrimaryEditSubStyle {
     /// Standard composite / MSA bits readout: `"{ref}{pos}{cand} ({score:+.2})"`.
     Bits,
     /// 3D-only overhang under dual MSA+3D scoring: `"{ref}{pos}{cand} (3D:{ddg:+.2} nats)"`.
     Overhang3dNats,
-    /// Orphan `Mpnn3dOnly` scoring: `"{ref}{pos}{cand} (MPNN={ddg:+.2} nats)"`.
-    MpnnOnlyNats,
+    /// Orphan `Pvvep3dOnly` scoring: `"{ref}{pos}{cand} (3D={ddg:+.2} nats)"`.
+    Struct3dOnlyNats,
 }
 
 /// Closed indel descriptor for [`PrimaryEditCandidate::Indel`], unifying all deletion rendering
@@ -298,13 +298,13 @@ pub(super) enum PrimaryEditSubStyle {
 /// [`ConstructSpan1`] / [`ConstructPos1`] coordinates and zero formatting booleans
 /// (`INV-W4C-PRIMARY-EDIT-4`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum PrimaryEditIndelKind {
+pub enum PrimaryEditIndelKind {
     /// Parent-frame deletion span (`del{start1}-{end1} (-{len}aa, {score:+.2})` or
     /// `del{pos1} (-1aa, {score:+.2})`).
     Del { span: ConstructSpan1 },
-    /// MPNN-only 3D buried-core deletion span (`del{start1}-{end1} (core, {score:+.2})` or
+    /// 3D buried-core deletion span (`del{start1}-{end1} (core, {score:+.2})` or
     /// `del{pos1} (core, {score:+.2})`).
-    MpnnCoreDel { span: ConstructSpan1 },
+    Struct3dCoreDel { span: ConstructSpan1 },
     /// Insertion after 1-based position (`INS {after}+{inserted_len} ({score:+.2})`).
     Ins {
         after: ConstructPos1,
@@ -314,7 +314,7 @@ pub(super) enum PrimaryEditIndelKind {
 
 /// Primary disulfide-breaking edit descriptor for [`PrimaryEditCandidate::DisulfideBreak`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum DisulfideBreakSite {
+pub enum DisulfideBreakSite {
     Sub {
         ref_aa: Residue,
         pos: ConstructPos1,
@@ -332,7 +332,7 @@ pub(super) enum DisulfideBreakSite {
 /// Wild-type rows (`mutated_sites == 0` in `ParentAnchored` mode) are represented strictly as
 /// `Option::None` so literal `"WT"` emission on the wire is unrepresentable by construction.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub(super) enum PrimaryEditCandidate {
+pub enum PrimaryEditCandidate {
     DivergentAnchor,
     Substitution {
         ref_aa: Residue,
@@ -360,14 +360,14 @@ pub(super) enum PrimaryEditCandidate {
 ///   edit (maximum `score_bits`).
 /// - If no finite scored edit was observed (WT or all-unscored), resolves to `None`.
 #[derive(Copy, Clone, Debug, Default)]
-pub(super) struct PrimaryEditTracker {
+pub struct PrimaryEditTracker {
     worst_deleterious: Option<PrimaryEditCandidate>,
     best_non_negative: Option<PrimaryEditCandidate>,
 }
 
 impl PrimaryEditTracker {
     #[inline]
-    pub(super) fn observe(&mut self, cand: PrimaryEditCandidate) {
+    pub fn observe(&mut self, cand: PrimaryEditCandidate) {
         let score = cand.score_bits();
         if !score.is_finite() {
             return;
@@ -388,7 +388,7 @@ impl PrimaryEditTracker {
     }
 
     #[inline]
-    pub(super) fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) {
         if let Some(c) = other.worst_deleterious {
             self.observe(c);
         }
@@ -399,7 +399,7 @@ impl PrimaryEditTracker {
 
     #[inline]
     #[must_use]
-    pub(super) const fn resolve(self) -> Option<PrimaryEditCandidate> {
+    pub const fn resolve(self) -> Option<PrimaryEditCandidate> {
         if self.worst_deleterious.is_some() {
             self.worst_deleterious
         } else {
@@ -412,7 +412,7 @@ impl PrimaryEditCandidate {
     /// Comparable severity/benefit score in bits (negative is deleterious, non-negative is beneficial/neutral).
     #[inline]
     #[must_use]
-    pub(super) const fn score_bits(self) -> f32 {
+    pub const fn score_bits(self) -> f32 {
         match self {
             Self::DivergentAnchor => 0.0,
             Self::Substitution { score_bits, .. } | Self::Indel { score_bits, .. } => score_bits,
@@ -427,10 +427,10 @@ impl PrimaryEditCandidate {
     /// variants (`INV-4`).
     #[inline]
     #[must_use]
-    pub(super) fn with_resolved_verdict_score(
+    pub fn with_resolved_verdict_score(
         self,
         composite_score: f32,
-        mpnn_3d_delta_e: Option<f32>,
+        struct3d_delta_e: Option<f32>,
     ) -> Self {
         match self {
             Self::Substitution {
@@ -453,14 +453,15 @@ impl PrimaryEditCandidate {
                 cand_aa,
                 display_score,
                 style:
-                    style @ (PrimaryEditSubStyle::Overhang3dNats | PrimaryEditSubStyle::MpnnOnlyNats),
+                    style
+                    @ (PrimaryEditSubStyle::Overhang3dNats | PrimaryEditSubStyle::Struct3dOnlyNats),
                 ..
             } => Self::Substitution {
                 ref_aa,
                 pos,
                 cand_aa,
                 score_bits: composite_score,
-                display_score: mpnn_3d_delta_e
+                display_score: struct3d_delta_e
                     .filter(|m| m.is_finite())
                     .unwrap_or(display_score),
                 style,
@@ -550,7 +551,7 @@ impl PrimaryEditCandidate {
 
     /// Single-point canonical wire renderer invoked strictly after final verdict assembly.
     #[must_use]
-    pub(super) fn render(self) -> String {
+    pub fn render(self) -> String {
         match self {
             Self::DivergentAnchor => "ANCHOR".to_owned(),
             Self::Substitution {
@@ -571,8 +572,8 @@ impl PrimaryEditCandidate {
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),
-                PrimaryEditSubStyle::MpnnOnlyNats => format!(
-                    "{}{pos}{} (MPNN={display_score:+.2} nats)",
+                PrimaryEditSubStyle::Struct3dOnlyNats => format!(
+                    "{}{pos}{} (3D={display_score:+.2} nats)",
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),
@@ -618,7 +619,7 @@ fn render_indel_edit(kind: PrimaryEditIndelKind, score_bits: f32) -> String {
                 format!("del{s1}-{e1} (-{del_len}aa, {score_bits:+.2})")
             }
         }
-        PrimaryEditIndelKind::MpnnCoreDel { span } => {
+        PrimaryEditIndelKind::Struct3dCoreDel { span } => {
             let s1 = span.start_1based();
             let e1 = span.end_1based();
             if s1 == e1 {

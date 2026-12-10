@@ -252,8 +252,10 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             severed_pfam_domain_label: None,
             membrane_zero_tm_policy:
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
-            mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
-            primary_3d_atom_len: 0,
+            vep_skip: crate::diagnostics::VepAuditSkipState::ActiveOrNotApplicable,
+            topo_skip: crate::diagnostics::TopoAuditSkipState::ActiveOrNotApplicable,
+            has_resolved_3d_template: false,
+            effective_vep_len: 0,
             excised_active_sites: &[],
         })
         .into_emissions(),
@@ -631,35 +633,30 @@ pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAu
     }
 }
 
-pub(super) fn write_tiny_mpnn_model(
+pub(super) fn write_tiny_pvvep05_model(
     dir: &std::path::Path,
-) -> Arc<pvault_query::service::MpnnModelSet> {
-    use pvault_3d::mpnn::{
-        MPNN_VOCAB_SIZE, MpnnConfig, canonical_tensor_lengths_for_kind, serialize_mpnn_weights,
-    };
-    let mpnn_dir = dir.join("mpnn");
-    std::fs::create_dir_all(&mpnn_dir).expect("mkdir mpnn");
-    let cfg = MpnnConfig {
-        hidden_dim: 16,
-        num_enc_layers: 1,
-        num_dec_layers: 1,
-        k_neighbors: 4,
-        num_rbf: 2,
-        max_rel_pos: 4,
-        pos_emb_dim: 16,
-        vocab_size: MPNN_VOCAB_SIZE,
-    };
-    for &(filename, kind) in &pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS {
-        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
-        let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
-        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-        let buf = serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
-            .expect("serialize pvmpnn");
-        std::fs::write(mpnn_dir.join(filename), buf.as_bytes()).expect("write pvmpnn");
-    }
+) -> Arc<pvault_query::service::MappedPvvepModel> {
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).expect("mkdir models");
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    let path = models_dir.join(pvault_query::service::CANONICAL_VEP_MODEL_FILENAME);
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
+    Arc::new(pvault_query::service::MappedPvvepModel::open(&path).expect("open synthetic pvvep05"))
+}
+
+pub(super) fn write_tiny_pvtopo01_model(
+    dir: &std::path::Path,
+) -> Arc<pvault_query::service::MappedPvTopoModel> {
+    use pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf;
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).expect("mkdir models");
+    let buf =
+        build_synthetic_a1_pvtopo_buf(1, 16, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo01");
+    let path = models_dir.join(pvault_query::service::CANONICAL_TOPO_MODEL_FILENAME);
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvtopo01");
     Arc::new(
-        pvault_query::service::MpnnModelSet::discover_from_dir_strict(&mpnn_dir)
-            .expect("discover mpnn"),
+        pvault_query::service::MappedPvTopoModel::open(&path).expect("open synthetic pvtopo01"),
     )
 }
 
@@ -1484,8 +1481,10 @@ impl<'a> TestDiagFixtureSpec<'a> {
             severed_pfam_domain_label: None,
             membrane_zero_tm_policy:
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
-            mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
-            primary_3d_atom_len: 0,
+            vep_skip: crate::diagnostics::VepAuditSkipState::ActiveOrNotApplicable,
+            topo_skip: crate::diagnostics::TopoAuditSkipState::ActiveOrNotApplicable,
+            has_resolved_3d_template: false,
+            effective_vep_len: 0,
             excised_active_sites: &[],
         })
         .into_emissions()
@@ -1799,7 +1798,7 @@ impl crate::chain_eval::FitnessEvalOutcome {
         summary: pvault_core::epistasis::ConstructFitnessSummary,
     ) -> Self {
         let reference =
-            if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly) {
+            if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly) {
                 crate::chain_eval::ReferenceAnchor::StructureTemplate {
                     template_acc: summary.reference_accession.clone(),
                 }
@@ -1998,25 +1997,21 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     pub(crate) fn evaluate_optional_batch_and_dms(
+        self,
         residues: crate::chain_eval::BatchDmsResidues<'_>,
         hoisted: Option<&pvault_core::epistasis::HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
         vault_depth: VaultDepthClass,
-        mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-        mpnn_handoff: Option<&mut crate::chain_eval::mpnn::PrimaryChainMpnnHandoff>,
+        vep: crate::chain_eval::BatchDmsVepInput<'_>,
     ) -> anyhow::Result<crate::chain_eval::BatchAndDmsEvalOutcome> {
-        Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
+        self.evaluate_optional_batch_and_dms_with_cofactor_locks(
             residues,
-            None,
             hoisted,
             primary_chain,
             query,
             vault_depth,
-            crate::chain_eval::BatchDmsMpnnInput {
-                models: mpnn_models,
-                handoff: mpnn_handoff,
-            },
+            vep,
         )
     }
 }

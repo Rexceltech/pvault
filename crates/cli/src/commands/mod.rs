@@ -128,24 +128,28 @@ pub(crate) fn open_vault_service(
     Ok(service)
 }
 
-/// Opens a [`VaultService`] and resolves the canonical 4-model `.pvmpnn` bundle via the fail-closed
-/// Total Resolution Precedence Table (`INV-MPNN-FAIL-CLOSED-1`).
-pub(crate) fn open_vault_service_with_mpnn(
+/// Opens a [`VaultService`] and resolves both canonical `PVVEP05` and `PVTOPO01` neural models via
+/// fail-closed auto-discovery (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+pub(crate) fn open_vault_service_with_models(
     vault_path: &std::path::Path,
-    explicit_p3d: Option<&std::path::Path>,
-    explicit_mpnn_dir: Option<&std::path::Path>,
-    mpnn_policy: pvault_query::service::MpnnLoadPolicy,
+    overrides: crate::CliModelOverrides<'_>,
+    vep_policy: pvault_query::service::VepLoadPolicy,
+    topo_policy: pvault_query::service::TopoLoadPolicy,
 ) -> anyhow::Result<VaultService<LocalMmapStorage>> {
-    let mut service = open_vault_service(vault_path, explicit_p3d)?;
-    let source_3d =
-        pvault_query::service::Mpnn3dSourcePresence::from_bool(service.structure_vault().is_some());
-    let resolved = pvault_query::service::resolve_mpnn_bundle_for_vault_path(
+    let mut service = open_vault_service(vault_path, overrides.p3d)?;
+    let vep_bundle = pvault_query::service::resolve_vep_bundle_for_vault_path(
         vault_path,
-        explicit_mpnn_dir,
-        mpnn_policy,
-        source_3d,
+        overrides.vep_model,
+        vep_policy,
     )?;
-    service = service.with_mpnn_bundle(resolved);
+    let topo_bundle = pvault_query::service::resolve_topo_bundle_for_vault_path(
+        vault_path,
+        overrides.topo_model,
+        topo_policy,
+    )?;
+    service = service
+        .with_vep_bundle(vep_bundle)
+        .with_topo_bundle(topo_bundle);
     Ok(service)
 }
 

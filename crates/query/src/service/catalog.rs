@@ -8,15 +8,15 @@
 use super::{
     ColabFoldArchiveBundle, ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest,
     FederatedDedupMode, FilterPageRequest, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    HomologSearchDto, LookupEnrichment, MetadataFilterSpec, MetadataFilterSummaryDto, MpnnModelSet,
-    MpnnRuntimeStatus, P3dStructuralSearchHitDto, PrositeScanMode, PrositeSearchDto,
-    ResolvedMpnnBundle, SequenceLookupRecordDto, VaultService,
-    federated_explain_filter_metadata_with_mode, federated_export_filtered_fasta,
-    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
-    federated_lookup, federated_materialize_filtered_cluster_page,
-    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
-    federated_search_3di_with_resolution_siblings, federated_search_homologs,
-    federated_search_prosite,
+    HomologSearchDto, LookupEnrichment, MappedPvTopoModel, MappedPvvepModel, MetadataFilterSpec,
+    MetadataFilterSummaryDto, P3dStructuralSearchHitDto, PrositeScanMode, PrositeSearchDto,
+    ResolvedTopoBundle, ResolvedVepBundle, SequenceLookupRecordDto, TopoRuntimeStatus,
+    VaultService, VepRuntimeStatus, federated_explain_filter_metadata_with_mode,
+    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
+    federated_resolve_domain_architecture, federated_search_3di_with_resolution_siblings,
+    federated_search_homologs, federated_search_prosite,
 };
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -930,8 +930,10 @@ pub struct VaultCatalog<S: VaultStorage> {
     named_vaults: HashMap<VaultIdentifier, VaultService<S>>,
     vault_groups: HashMap<VaultGroupName, Vec<VaultIdentifier>>,
     domain_vaults: Vec<Arc<VaultReader<S>>>,
-    mpnn_models: Option<Arc<MpnnModelSet>>,
-    mpnn_status: MpnnRuntimeStatus,
+    vep_model: Option<Arc<MappedPvvepModel>>,
+    vep_status: VepRuntimeStatus,
+    topo_model: Option<Arc<MappedPvTopoModel>>,
+    topo_status: TopoRuntimeStatus,
     explicit_reviewed_reference_vault: Option<(Option<String>, Arc<VaultReader<S>>)>,
     reviewed_reference_vault: Option<Arc<VaultReader<S>>>,
 }
@@ -1122,8 +1124,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
             .map(|r| (None, Arc::clone(r)));
         let raw_default = default_vault_name.into();
         let canonical_default = Self::canonical_vault_stem(&raw_default).to_owned();
-        let mpnn_models = default_service.mpnn_models_arc();
-        let mpnn_status = default_service.mpnn_status().clone();
+        let vep_model = default_service.vep_model_arc();
+        let vep_status = default_service.vep_status().clone();
+        let topo_model = default_service.topo_model_arc();
+        let topo_status = default_service.topo_status().clone();
         let default_service = default_service.with_vault_name(&canonical_default);
         let mut catalog = Self {
             default_vault_name: canonical_default,
@@ -1131,8 +1135,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
             named_vaults: HashMap::new(),
             vault_groups: HashMap::new(),
             domain_vaults,
-            mpnn_models,
-            mpnn_status,
+            vep_model,
+            vep_status,
+            topo_model,
+            topo_status,
             explicit_reviewed_reference_vault,
             reviewed_reference_vault: None,
         };
@@ -1140,51 +1146,69 @@ impl<S: VaultStorage> VaultCatalog<S> {
         catalog
     }
 
-    /// Propagates zero-copy `Arc<MpnnModelSet>` weights across `default_service` and every
-    /// registered named `VaultService` order-independently (`INV-MPNN-WAVE2-MMAP-1`).
-    pub fn register_mpnn_models(&mut self, models: Arc<MpnnModelSet>) {
-        if models.is_empty() {
-            return;
+    /// Propagates a validated zero-copy `Arc<MappedPvvepModel>` across `default_service` and every
+    /// registered named `VaultService` order-independently.
+    pub fn register_vep_model(&mut self, model: Arc<MappedPvvepModel>) {
+        self.register_vep_bundle(ResolvedVepBundle::loaded(model));
+    }
+
+    /// Propagates a complete fail-closed [`ResolvedVepBundle`] across `default_service` and every
+    /// registered named `VaultService` (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    pub fn register_vep_bundle(&mut self, bundle: ResolvedVepBundle) {
+        self.default_service = self.default_service.clone().with_vep_bundle(bundle.clone());
+        for svc in self.named_vaults.values_mut() {
+            *svc = svc.clone().with_vep_bundle(bundle.clone());
         }
-        if let Some(inv) = models.bundle_inventory() {
-            self.mpnn_status = MpnnRuntimeStatus::LoadedFullBundle(inv);
-        }
+        self.vep_model = bundle.model;
+        self.vep_status = bundle.status;
+    }
+
+    /// Returns the zero-copy [`MappedPvvepModel`] registered on this catalog, if any.
+    #[inline]
+    #[must_use]
+    pub fn vep_model(&self) -> Option<&Arc<MappedPvvepModel>> {
+        self.vep_model.as_ref()
+    }
+
+    /// Returns the closed [`VepRuntimeStatus`] registered on this catalog.
+    #[inline]
+    #[must_use]
+    pub const fn vep_status(&self) -> &VepRuntimeStatus {
+        &self.vep_status
+    }
+
+    /// Propagates a validated zero-copy `Arc<MappedPvTopoModel>` across `default_service` and every
+    /// registered named `VaultService` order-independently.
+    pub fn register_topo_model(&mut self, model: Arc<MappedPvTopoModel>) {
+        self.register_topo_bundle(ResolvedTopoBundle::loaded(model));
+    }
+
+    /// Propagates a complete fail-closed [`ResolvedTopoBundle`] across `default_service` and every
+    /// registered named `VaultService` (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    pub fn register_topo_bundle(&mut self, bundle: ResolvedTopoBundle) {
         self.default_service = self
             .default_service
             .clone()
-            .with_mpnn_models(Arc::clone(&models));
+            .with_topo_bundle(bundle.clone());
         for svc in self.named_vaults.values_mut() {
-            *svc = svc.clone().with_mpnn_models(Arc::clone(&models));
+            *svc = svc.clone().with_topo_bundle(bundle.clone());
         }
-        self.mpnn_models = Some(models);
+        self.topo_model = bundle.model;
+        self.topo_status = bundle.status;
     }
 
-    /// Propagates a complete fail-closed [`ResolvedMpnnBundle`] (including `DisabledByFlag`)
-    /// across `default_service` and every registered named `VaultService` (`INV-MPNN-FAIL-CLOSED-1`).
-    pub fn register_mpnn_bundle(&mut self, bundle: ResolvedMpnnBundle) {
-        self.default_service = self
-            .default_service
-            .clone()
-            .with_mpnn_bundle(bundle.clone());
-        for svc in self.named_vaults.values_mut() {
-            *svc = svc.clone().with_mpnn_bundle(bundle.clone());
-        }
-        self.mpnn_models = bundle.models.filter(|m| !m.is_empty());
-        self.mpnn_status = bundle.status;
-    }
-
-    /// Returns the zero-copy [`MpnnModelSet`] registered on this catalog, if any.
+    /// Returns the zero-copy [`MappedPvTopoModel`] registered on this catalog, if any.
     #[inline]
     #[must_use]
-    pub fn mpnn_models(&self) -> Option<&Arc<MpnnModelSet>> {
-        self.mpnn_models.as_ref()
+    pub fn topo_model(&self) -> Option<&Arc<MappedPvTopoModel>> {
+        self.topo_model.as_ref()
     }
 
-    /// Returns the closed [`MpnnRuntimeStatus`] registered on this catalog.
+    /// Returns the closed [`TopoRuntimeStatus`] registered on this catalog.
     #[inline]
     #[must_use]
-    pub const fn mpnn_status(&self) -> &MpnnRuntimeStatus {
-        &self.mpnn_status
+    pub const fn topo_status(&self) -> &TopoRuntimeStatus {
+        &self.topo_status
     }
 
     /// Registers a `.pdom`-equipped companion `VaultReader` across `default_service` and all
@@ -1244,21 +1268,28 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
-        if let Some(mpnn) = service.mpnn_models_arc() {
-            self.register_mpnn_models(mpnn);
-        } else if service.mpnn_status().is_disabled_by_flag()
-            && matches!(self.mpnn_status, MpnnRuntimeStatus::NotRequiredNo3d)
-        {
-            self.register_mpnn_bundle(ResolvedMpnnBundle::disabled_by_flag());
+        if let Some(vep) = service.vep_model_arc() {
+            self.register_vep_model(vep);
+        } else if service.vep_status().is_disabled_by_flag() && !self.vep_status.is_loaded() {
+            self.register_vep_bundle(ResolvedVepBundle::disabled_by_flag());
+        }
+        if let Some(topo) = service.topo_model_arc() {
+            self.register_topo_model(topo);
+        } else if service.topo_status().is_disabled_by_flag() && !self.topo_status.is_loaded() {
+            self.register_topo_bundle(ResolvedTopoBundle::disabled_by_flag());
         }
         if let Some(pre_ref) = service.reviewed_reference_vault() {
             self.record_explicit_reviewed_candidate(None, Arc::clone(pre_ref));
         }
         self.default_service = service
             .with_domain_vaults(self.domain_vaults.clone())
-            .with_mpnn_bundle(ResolvedMpnnBundle {
-                models: self.mpnn_models.clone(),
-                status: self.mpnn_status.clone(),
+            .with_vep_bundle(ResolvedVepBundle {
+                model: self.vep_model.clone(),
+                status: self.vep_status.clone(),
+            })
+            .with_topo_bundle(ResolvedTopoBundle {
+                model: self.topo_model.clone(),
+                status: self.topo_status.clone(),
             })
             .with_vault_name(&self.default_vault_name);
         self.reconcile_reviewed_reference_vault();
@@ -1270,7 +1301,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
     /// (`INV-AUDIT-CROSS-VAULT-PDOM-6`, `INV-MCP-CATALOG-CANONICAL-STEM-1`).
     ///
     /// Validates [`VaultIdentifier`] strictly before mutating any catalog state so rejected stems
-    /// never leak companion vaults, MPNN handles, or reviewed-reference attachments.
+    /// never leak companion vaults, model handles, or reviewed-reference attachments.
     pub fn insert_named_vault(&mut self, name: impl Into<String>, service: VaultService<S>) {
         let raw = name.into();
         let canonical_str = Self::canonical_vault_stem(&raw);
@@ -1283,23 +1314,32 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
-        if let Some(mpnn) = service.mpnn_models_arc()
-            && self.mpnn_models.is_none()
+        if let Some(vep) = service.vep_model_arc()
+            && self.vep_model.is_none()
         {
-            self.register_mpnn_models(mpnn);
-        } else if service.mpnn_status().is_disabled_by_flag()
-            && matches!(self.mpnn_status, MpnnRuntimeStatus::NotRequiredNo3d)
+            self.register_vep_model(vep);
+        } else if service.vep_status().is_disabled_by_flag() && !self.vep_status.is_loaded() {
+            self.register_vep_bundle(ResolvedVepBundle::disabled_by_flag());
+        }
+        if let Some(topo) = service.topo_model_arc()
+            && self.topo_model.is_none()
         {
-            self.register_mpnn_bundle(ResolvedMpnnBundle::disabled_by_flag());
+            self.register_topo_model(topo);
+        } else if service.topo_status().is_disabled_by_flag() && !self.topo_status.is_loaded() {
+            self.register_topo_bundle(ResolvedTopoBundle::disabled_by_flag());
         }
         if let Some(pre_ref) = service.reviewed_reference_vault() {
             self.record_explicit_reviewed_candidate(None, Arc::clone(pre_ref));
         }
         let enriched = service
             .with_domain_vaults(self.domain_vaults.clone())
-            .with_mpnn_bundle(ResolvedMpnnBundle {
-                models: self.mpnn_models.clone(),
-                status: self.mpnn_status.clone(),
+            .with_vep_bundle(ResolvedVepBundle {
+                model: self.vep_model.clone(),
+                status: self.vep_status.clone(),
+            })
+            .with_topo_bundle(ResolvedTopoBundle {
+                model: self.topo_model.clone(),
+                status: self.topo_status.clone(),
             })
             .with_vault_name(canonical_id.as_str());
         self.named_vaults.insert(canonical_id, enriched);

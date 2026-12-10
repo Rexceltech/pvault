@@ -112,6 +112,12 @@ pub enum SignalPeptideOverride {
     /// Evaluate intact-N-terminus von Heijne (1986) `[-13..+2]` PSSM + tripartite D-score.
     #[default]
     Predicted,
+    /// Authoritative neural `PVTOPO01 v2` Sec/SPI prediction (`RM-176`):
+    /// preserves canonical recombinant expression leaders (`pelB`/`OmpA`/`IgK`/`gp67`/`melittin`/
+    /// `MFα`), post-tag misordered SP localization (`INV-SEAM-4`), and `.pdom`/disulfide clamping
+    /// (`PredictedSpClampPolicy`), while substituting the neural Sec/SPI decision for legacy 1D
+    /// `SignalP-HMM` whenever no canonical recombinant leader matches.
+    NeuralPredicted { cleavage_end: Option<NonZeroU16> },
     /// Authoritative curated `UniProt` Swiss-Prot `FT SIGNAL` status.
     ///
     /// When `has_signal_peptide == true` and `cleavage_end == None` (e.g., `FT SIGNAL 1..?` or
@@ -129,9 +135,21 @@ impl SignalPeptideOverride {
     #[must_use]
     pub const fn provenance(self) -> SignalPeptideProvenance {
         match self {
-            Self::Predicted => SignalPeptideProvenance::Predicted,
+            Self::Predicted | Self::NeuralPredicted { .. } => SignalPeptideProvenance::Predicted,
             Self::Curated { .. } => SignalPeptideProvenance::Curated,
         }
+    }
+
+    /// Constructs a neural `PVTOPO01 v2` prediction override (`None` = absent, `Some(end)` = active
+    /// Sec/SPI cleavage end in 1-based coordinates).
+    #[inline]
+    #[must_use]
+    pub const fn neural_predicted(cleavage_end: Option<u16>) -> Self {
+        let nz = match cleavage_end {
+            Some(v) => NonZeroU16::new(v),
+            None => None,
+        };
+        Self::NeuralPredicted { cleavage_end: nz }
     }
 
     #[inline]
@@ -1058,6 +1076,22 @@ fn resolve_sp_decision_from_posteriors(
                 provenance,
             }
         }
+        SignalPeptideOverride::NeuralPredicted { cleavage_end } => match cleavage_end {
+            Some(pos) => {
+                let max_u16 = u16::try_from(full_seq_len).unwrap_or(u16::MAX);
+                let ce = pos.get().min(max_u16);
+                ResolvedSignalPeptide {
+                    has_signal_peptide: ce > 0,
+                    cleavage_end: ce,
+                    provenance,
+                }
+            }
+            None => ResolvedSignalPeptide {
+                has_signal_peptide: false,
+                cleavage_end: 0,
+                provenance,
+            },
+        },
         SignalPeptideOverride::Curated {
             has_signal_peptide: false,
             ..
@@ -1219,6 +1253,23 @@ pub fn resolve_signal_peptide_residues(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
 ) -> ResolvedSignalPeptide {
+    if let SignalPeptideOverride::NeuralPredicted { cleavage_end } = sp_override {
+        let len = slice.residues().len();
+        if !slice.termini().has_intact_n_term() || len == 0 {
+            return ResolvedSignalPeptide {
+                has_signal_peptide: false,
+                cleavage_end: 0,
+                provenance: SignalPeptideProvenance::Predicted,
+            };
+        }
+        let max_u16 = u16::try_from(len).unwrap_or(u16::MAX);
+        let ce = cleavage_end.map_or(0, |p| p.get().min(max_u16));
+        return ResolvedSignalPeptide {
+            has_signal_peptide: ce > 0,
+            cleavage_end: ce,
+            provenance: SignalPeptideProvenance::Predicted,
+        };
+    }
     resolve_signal_peptide_posterior_residues(slice, sp_override).resolved
 }
 

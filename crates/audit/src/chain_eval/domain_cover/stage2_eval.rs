@@ -360,7 +360,7 @@ impl MultiDomainFitnessAccumulator {
     #[cfg(test)]
     pub(crate) fn push(&mut self, win_fit: &ConstructFitnessSummary) {
         let unblended_msa = (win_fit.fitness_source
-            != Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly))
+            != Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly))
         .then_some(win_fit.delta_e_total);
         self.push_with_msa(win_fit, unblended_msa);
     }
@@ -380,9 +380,9 @@ impl MultiDomainFitnessAccumulator {
         if let Some(msa_val) = unblended_msa_total.filter(|v| v.is_finite()) {
             self.msa_total_acc = Some(self.msa_total_acc.unwrap_or(0.0) + msa_val);
         }
-        if let Some(mpnn_val) = win_fit.mpnn_3d_delta_e {
-            self.summary.mpnn_3d_delta_e =
-                Some(self.summary.mpnn_3d_delta_e.unwrap_or(0.0) + mpnn_val);
+        if let Some(s3d_val) = win_fit.struct3d_delta_e {
+            self.summary.struct3d_delta_e =
+                Some(self.summary.struct3d_delta_e.unwrap_or(0.0) + s3d_val);
         }
         self.summary.fitness_source = pvault_core::epistasis::FitnessSource::join_domain_sources(
             self.summary.fitness_source,
@@ -399,15 +399,15 @@ impl MultiDomainFitnessAccumulator {
         let fitness_source = self
             .summary
             .fitness_source
-            .unwrap_or(pvault_core::epistasis::FitnessSource::MsaOnly);
+            .unwrap_or(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback);
         let global_tier =
             MutationalEffectClass::classify(pvault_core::epistasis::MutationalEffectClassInput {
                 composite_score: self.summary.delta_e_total,
                 msa_total_delta_e: (fitness_source
-                    != pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+                    != pvault_core::epistasis::FitnessSource::Pvvep3dOnly)
                     .then_some(self.msa_total_acc)
                     .flatten(),
-                mpnn_3d_delta_e: self.summary.mpnn_3d_delta_e,
+                struct3d_delta_e: self.summary.struct3d_delta_e,
                 fitness_source,
                 guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
             });
@@ -772,10 +772,11 @@ pub(in crate::chain_eval) struct MultidomainWindowEvalInput<'a> {
         crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContacts<'a>,
     pub(in crate::chain_eval) has_explicit_reference_parent: bool,
     pub(in crate::chain_eval) explicit_parent: Option<&'a ResolvedParentChain>,
-    pub(in crate::chain_eval) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+    pub(in crate::chain_eval) vep_model: Option<&'a pvault_query::service::MappedPvvepModel>,
+    pub(in crate::chain_eval) preserve_exact_wt_zero_nn: bool,
 }
 
-struct SingleChainFitnessInput<'a> {
+struct SingleChainFitnessInput<'a, S: VaultStorage> {
     chain_residues: &'a [Residue],
     mature_view: Option<TargetCoreView<'a>>,
     mature_aligned_cols: usize,
@@ -791,7 +792,9 @@ struct SingleChainFitnessInput<'a> {
     centroid_acc: Option<String>,
     defects: &'a [InternalConservationDefect],
     unanchored_guard: FitnessUnanchoredGuard,
-    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+    vep_model: Option<&'a pvault_query::service::MappedPvvepModel>,
+    vep_msa_ctx: crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S>,
+    preserve_exact_wt_zero_nn: bool,
 }
 
 fn apply_fitness_effect_class_lockstep(
@@ -812,10 +815,9 @@ fn apply_fitness_effect_class_lockstep(
             .then_some(MutationalEffectClass::NearlyNeutral);
         return;
     }
-    let is_mpnn_only =
-        fit.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
+    let is_3d_only = fit.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
     let deleterious =
-        MutationalEffectClass::deleterious_for_mpnn(fit.mpnn_3d_delta_e, is_mpnn_only);
+        MutationalEffectClass::deleterious_for_struct3d(fit.struct3d_delta_e, is_3d_only);
     if guard.violation_cap == FitnessViolationSeverityCap::UltraconservedError
         || guard.has_unanchored_ultraconserved_deletion
         || guard.has_unanchored_impossible_site
@@ -831,7 +833,7 @@ fn apply_fitness_effect_class_lockstep(
         && fit.effect_class == Some(MutationalEffectClass::Beneficial)
     {
         // Never label a construct carrying an active CONSERVED_COLUMN_VIOLATION Warning (e.g.
-        // catalytic Cys->Ala where ProteinMPNN favors hydrophobic packing) as `Beneficial`.
+        // catalytic Cys->Ala where 3D favors hydrophobic packing) as `Beneficial`.
         fit.effect_class = Some(MutationalEffectClass::NearlyNeutral);
     }
 }
@@ -892,7 +894,7 @@ fn resolve_non_exact_parent_fitness_ref<'a>(
     }
 }
 
-impl SingleChainFitnessInput<'_> {
+impl<S: VaultStorage> SingleChainFitnessInput<'_, S> {
     #[inline]
     fn scope_candidate(&self, aligned_cov_pct: f32) -> FitnessScopeCandidate<'_> {
         FitnessScopeCandidate {
@@ -907,68 +909,60 @@ impl SingleChainFitnessInput<'_> {
     }
 }
 
-/// Closed reference mode for unified MSA + 3D-indel + MPNN single-window evaluation.
+/// Closed reference mode for unified `PVVEP05` + analytical MSA fallback single-window evaluation.
 #[derive(Copy, Clone)]
 enum WindowFitnessRefMode<'a> {
     Centroid,
     Parent(&'a [Residue]),
 }
 
-/// Cohesive parameter specification for [`evaluate_window_msa_and_mpnn_fitness`].
-struct WindowMsaMpnnEvalSpec<'a> {
+/// Cohesive parameter specification for [`evaluate_window_msa_and_vep_fitness`].
+struct WindowMsaVepEvalSpec<'a, S: VaultStorage> {
     hoisted: &'a HoistedClusterEpistasisTable,
     query_residues: &'a [Residue],
-    /// Exact uncropped Phase-A `query -> centroid` column projection for `query_residues`
-    /// (`extract_exact_phase_a_aligned_cols`), or `None` when Phase B evaluates a cropped/divergent
-    /// subslice so [`needs_3d_indel_context`] falls back conservatively to `FrameProjection::build`.
     construct_aligned_cols: Option<&'a [Option<CentroidCol0>]>,
     ref_mode: WindowFitnessRefMode<'a>,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
-    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+    vep_model: Option<&'a pvault_query::service::MappedPvvepModel>,
+    vep_msa_ctx: &'a crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S>,
+    preserve_exact_wt_zero_nn: bool,
 }
 
-struct MsaPlusMpnnAttempt<'a> {
-    table: &'a HoistedClusterEpistasisTable,
-    msa_summary: &'a ConstructFitnessSummary,
-    query_residues: &'a [Residue],
-    ref_residues: &'a [Residue],
-    p3d_opt: Option<&'a PrecomputedCluster3d>,
-    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-}
-
-fn maybe_apply_msa_plus_mpnn(
-    attempt: &MsaPlusMpnnAttempt<'_>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> Option<ConstructFitnessSummary> {
-    let (Some(p3d), Some(models)) = (attempt.p3d_opt, attempt.mpnn_models) else {
-        return None;
-    };
-    crate::chain_eval::mpnn::try_apply_msa_plus_mpnn_single_fitness(
-        &crate::chain_eval::mpnn::MsaPlusMpnnSingleInput {
-            table: attempt.table,
-            msa_summary: attempt.msa_summary,
-            query_residues: attempt.query_residues,
-            ref_residues: attempt.ref_residues,
-            p3d,
-            mpnn_models: models,
-        },
-        mpnn_cache,
-    )
-}
-
-struct WindowMsaMpnnEvalOutcome {
+struct WindowMsaVepEvalOutcome {
     summary: ConstructFitnessSummary,
     unblended_msa_total: Option<f32>,
 }
 
-fn evaluate_window_msa_and_mpnn_fitness(
-    spec: &WindowMsaMpnnEvalSpec<'_>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> WindowMsaMpnnEvalOutcome {
+fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
+    spec: &WindowMsaVepEvalSpec<'_, S>,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
+) -> WindowMsaVepEvalOutcome {
     let (parent_opt, ref_residues) = match spec.ref_mode {
         WindowFitnessRefMode::Centroid => (None, spec.hoisted.centroid_residues.as_slice()),
         WindowFitnessRefMode::Parent(parent) => (Some(parent), parent),
     };
+    if let Some(model) = spec.vep_model
+        && let Some(scored) = crate::chain_eval::pvvep::try_evaluate_pvvep_single_fitness(
+            &crate::chain_eval::pvvep::PvvepSingleConstructInput {
+                model,
+                query_residues: spec.query_residues,
+                ref_residues,
+                reference_accession: None,
+                p3d_opt: spec.p3d_opt,
+                msa_ctx: spec.vep_msa_ctx,
+                preserve_exact_wt_zero_nn: spec.preserve_exact_wt_zero_nn,
+            },
+            vep_cache,
+        )
+    {
+        return WindowMsaVepEvalOutcome {
+            summary: scored.summary,
+            unblended_msa_total: scored.evo_total_bits,
+        };
+    }
+
+    // Explicit `--allow-no-vep` or `> MAX_VEP_SEQ_LEN` analytical MSA fallback (`prod_gemme` + 3D
+    // indel geometry).
     let indel_3d_bundle = (spec.query_residues != ref_residues)
         .then_some(spec.p3d_opt)
         .flatten()
@@ -980,21 +974,19 @@ fn evaluate_window_msa_and_mpnn_fitness(
                 &spec.hoisted.centroid_residues,
             )
             .then(|| {
-                crate::chain_eval::mpnn::prepare_indel_3d_bundle(
+                crate::chain_eval::pvvep::prepare_indel_3d_bundle(
                     spec.hoisted,
                     ref_residues,
                     p3d,
-                    spec.mpnn_models,
-                    true,
-                    mpnn_cache,
+                    vep_cache,
                 )
             })
             .flatten()
         });
     let indel_3d_ctx = indel_3d_bundle
         .as_ref()
-        .map(crate::chain_eval::mpnn::PreparedIndel3dBundle::as_context);
-    let mut fit = match spec.ref_mode {
+        .map(crate::chain_eval::pvvep::PreparedIndel3dBundle::as_context);
+    let fit = match spec.ref_mode {
         WindowFitnessRefMode::Parent(parent) => spec
             .hoisted
             .evaluate_construct_relative_to_parent_glocal_with_3d(
@@ -1011,36 +1003,20 @@ fn evaluate_window_msa_and_mpnn_fitness(
         }
     };
     let raw_msa_total = fit.delta_e_indep + fit.delta_e_epistatic;
-    if let Some(ens) = maybe_apply_msa_plus_mpnn(
-        &MsaPlusMpnnAttempt {
-            table: spec.hoisted,
-            msa_summary: &fit,
-            query_residues: spec.query_residues,
-            ref_residues,
-            p3d_opt: spec.p3d_opt,
-            mpnn_models: spec.mpnn_models,
-        },
-        mpnn_cache,
-    ) {
-        fit = ens;
-    }
-    let unblended_msa_total = (fit.fitness_source
-        != Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
-        && raw_msa_total.is_finite())
-    .then_some(raw_msa_total);
-    WindowMsaMpnnEvalOutcome {
+    let unblended_msa_total = raw_msa_total.is_finite().then_some(raw_msa_total);
+    WindowMsaVepEvalOutcome {
         summary: fit,
         unblended_msa_total,
     }
 }
 
-fn resolve_exact_member_fitness_outcome(
-    inp: &SingleChainFitnessInput<'_>,
+fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
+    inp: &SingleChainFitnessInput<'_, S>,
     accession: Option<&str>,
     mature: TargetCoreView<'_>,
     aligned_cov_pct: f32,
     explicit_cluster: bool,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> FitnessEvalOutcome {
     let anchor = ReferenceAnchor::ExactVaultMember {
         accession: accession.map(str::to_owned),
@@ -1055,36 +1031,40 @@ fn resolve_exact_member_fitness_outcome(
             Ok(scope) => scope,
             Err(abstained) => return abstained,
         };
-    let mut summary = ConstructFitnessSummary {
-        mutated_positions: 0,
-        delta_e_indep: 0.0,
-        delta_e_epistatic: 0.0,
-        delta_e_total: 0.0,
-        effect_class: Some(MutationalEffectClass::NearlyNeutral),
-        reference_accession: accession
-            .map(str::to_owned)
-            .or_else(|| inp.centroid_acc.clone()),
-        reference_pct_id: 100.0,
-        mpnn_3d_delta_e: None,
-        fitness_source: Some(pvault_core::epistasis::FitnessSource::MsaOnly),
-        fitness_scope: Some(fitness_scope),
-        unscored_out_of_domain_positions: Vec::new(),
+    let ref_acc = accession
+        .map(str::to_owned)
+        .or_else(|| inp.centroid_acc.clone());
+    let mut summary = if let Some(model) = inp.vep_model
+        && let Some(scored) = crate::chain_eval::pvvep::try_evaluate_pvvep_single_fitness(
+            &crate::chain_eval::pvvep::PvvepSingleConstructInput {
+                model,
+                query_residues: mature.residues(),
+                ref_residues: mature.residues(),
+                reference_accession: ref_acc.clone(),
+                p3d_opt: inp.p3d_opt,
+                msa_ctx: &inp.vep_msa_ctx,
+                preserve_exact_wt_zero_nn: inp.preserve_exact_wt_zero_nn,
+            },
+            vep_cache,
+        ) {
+        scored.summary
+    } else {
+        ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession: ref_acc,
+            reference_pct_id: 100.0,
+            struct3d_delta_e: None,
+            fitness_source: Some(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback),
+            fitness_scope: Some(fitness_scope),
+            unscored_out_of_domain_positions: Vec::new(),
+        }
     };
-    if let Some(ens) = maybe_apply_msa_plus_mpnn(
-        &MsaPlusMpnnAttempt {
-            table: inp.hoisted,
-            msa_summary: &summary,
-            query_residues: mature.residues(),
-            ref_residues: mature.residues(),
-            p3d_opt: inp.p3d_opt,
-            mpnn_models: inp.mpnn_models,
-        },
-        mpnn_cache,
-    ) {
-        summary = ens;
-        summary.fitness_scope = Some(fitness_scope);
-        summary.unscored_out_of_domain_positions.clear();
-    }
+    summary.fitness_scope = Some(fitness_scope);
+    summary.unscored_out_of_domain_positions.clear();
     let aligned_u16 = u16::try_from(inp.mature_aligned_cols).unwrap_or(u16::MAX);
     FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
 }
@@ -1172,12 +1152,12 @@ fn needs_3d_indel_context(
     })
 }
 
-fn evaluate_and_finalize_non_exact_single_fitness(
-    inp: &SingleChainFitnessInput<'_>,
+fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
+    inp: &SingleChainFitnessInput<'_, S>,
     mature: TargetCoreView<'_>,
     pref: ResolvedParentFitnessRef<'_>,
     fitness_scope: FitnessScope,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> FitnessEvalOutcome {
     let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
     let m1_exempt = detect_synthetic_initiator_m1_vs_ref(
@@ -1225,16 +1205,18 @@ fn evaluate_and_finalize_non_exact_single_fitness(
         mature.len(),
         m1_exempt.is_exempt(),
     );
-    let mut fit = evaluate_window_msa_and_mpnn_fitness(
-        &WindowMsaMpnnEvalSpec {
+    let mut fit = evaluate_window_msa_and_vep_fitness(
+        &WindowMsaVepEvalSpec {
             hoisted: inp.hoisted,
             query_residues: eval_mature,
             construct_aligned_cols,
             ref_mode,
             p3d_opt: inp.p3d_opt,
-            mpnn_models: inp.mpnn_models,
+            vep_model: inp.vep_model,
+            vep_msa_ctx: &inp.vep_msa_ctx,
+            preserve_exact_wt_zero_nn: inp.preserve_exact_wt_zero_nn,
         },
-        mpnn_cache,
+        vep_cache,
     )
     .summary;
     fit.reference_accession = pref.ref_acc;
@@ -1268,11 +1250,11 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     )
 }
 
-fn resolve_explicit_parent_single_chain_fitness_outcome(
-    inp: &SingleChainFitnessInput<'_>,
+fn resolve_explicit_parent_single_chain_fitness_outcome<S: VaultStorage>(
+    inp: &SingleChainFitnessInput<'_, S>,
     mature: TargetCoreView<'_>,
     parent: &ResolvedParentChain,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> FitnessEvalOutcome {
     let anchor = ReferenceAnchor::ExplicitParent {
         label: parent.label.clone(),
@@ -1327,16 +1309,18 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
         aln.q_hi.saturating_add(1),
         aln.initiator_m1_exemption.is_exempt(),
     );
-    let mut fit = evaluate_window_msa_and_mpnn_fitness(
-        &WindowMsaMpnnEvalSpec {
+    let mut fit = evaluate_window_msa_and_vep_fitness(
+        &WindowMsaVepEvalSpec {
             hoisted: inp.hoisted,
             query_residues: mature_sub,
             construct_aligned_cols,
             ref_mode: WindowFitnessRefMode::Parent(parent_sub),
             p3d_opt: inp.p3d_opt,
-            mpnn_models: inp.mpnn_models,
+            vep_model: inp.vep_model,
+            vep_msa_ctx: &inp.vep_msa_ctx,
+            preserve_exact_wt_zero_nn: inp.preserve_exact_wt_zero_nn,
         },
-        mpnn_cache,
+        vep_cache,
     )
     .summary;
     fit.reference_accession = Some(parent.label.clone());
@@ -1389,16 +1373,16 @@ fn build_scoped_explicit_parent_guard(
     }
 }
 
-fn resolve_single_chain_fitness_outcome(
-    inp: &SingleChainFitnessInput<'_>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+fn resolve_single_chain_fitness_outcome<S: VaultStorage>(
+    inp: &SingleChainFitnessInput<'_, S>,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> FitnessEvalOutcome {
     let Some(mature) = inp.mature_view else {
         return FitnessEvalOutcome::NotApplicable;
     };
     if let Some(parent) = inp.explicit_parent {
         return resolve_explicit_parent_single_chain_fitness_outcome(
-            inp, mature, parent, mpnn_cache,
+            inp, mature, parent, vep_cache,
         );
     }
     let clade_neff = inp.clade_profile.neff;
@@ -1413,7 +1397,7 @@ fn resolve_single_chain_fitness_outcome(
             mature,
             aligned_cov_pct,
             explicit_cluster,
-            mpnn_cache,
+            vep_cache,
         );
     }
 
@@ -1434,7 +1418,7 @@ fn resolve_single_chain_fitness_outcome(
             Ok(scope) => scope,
             Err(abstained) => return abstained,
         };
-    evaluate_and_finalize_non_exact_single_fitness(inp, mature, pref, fitness_scope, mpnn_cache)
+    evaluate_and_finalize_non_exact_single_fitness(inp, mature, pref, fitness_scope, vep_cache)
 }
 
 fn build_multidomain_clade_outcome(
@@ -1467,14 +1451,17 @@ fn build_multidomain_clade_outcome(
     clade_outcome
 }
 
-fn accumulate_window_explicit_parent_fitness(
+fn accumulate_window_explicit_parent_fitness<S: VaultStorage>(
     state: &mut MultiDomainEvalState,
     args: &MultidomainWindowEvalInput<'_>,
     parent: &ResolvedParentChain,
-    mature_dom_map: &DomainResidueMap,
-    mature_win: &[Residue],
-    win_cols_opt: Option<&[Option<CentroidCol0>]>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    (mature_dom_map, mature_win, win_cols_opt): (
+        &DomainResidueMap,
+        &[Residue],
+        Option<&[Option<CentroidCol0>]>,
+    ),
+    vep_msa_ctx: &crate::chain_eval::pvvep::PvvepMsaStageCtx<'_, S>,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) {
     let starts_at_expressed_pos0 = mature_dom_map.local_to_construct0(0) == Some(0);
     let Some(aln) = align_query_slice_to_explicit_parent(
@@ -1498,16 +1485,18 @@ fn accumulate_window_explicit_parent_fitness(
         aln.q_hi.saturating_add(1),
         aln.initiator_m1_exemption.is_exempt(),
     );
-    let win_eval = evaluate_window_msa_and_mpnn_fitness(
-        &WindowMsaMpnnEvalSpec {
+    let win_eval = evaluate_window_msa_and_vep_fitness(
+        &WindowMsaVepEvalSpec {
             hoisted: args.hoisted,
             query_residues: mature_win_sub,
             construct_aligned_cols,
             ref_mode: WindowFitnessRefMode::Parent(parent_mature_win),
             p3d_opt: args.p3d_opt,
-            mpnn_models: args.mpnn_models,
+            vep_model: args.vep_model,
+            vep_msa_ctx,
+            preserve_exact_wt_zero_nn: args.preserve_exact_wt_zero_nn,
         },
-        mpnn_cache,
+        vep_cache,
     );
     state
         .acc_fitness
@@ -1540,20 +1529,19 @@ fn accumulate_window_explicit_parent_fitness(
     }
 }
 
-enum MatureWindowEvalMode<'a> {
+enum MatureWindowEvalMode<'a, S: VaultStorage> {
     CoverageOnly,
-    AccumulateFitness(&'a mut crate::chain_eval::mpnn::ChainMpnnCache),
+    AccumulateFitness {
+        vep_msa_ctx: &'a crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S>,
+        vep_cache: &'a mut crate::chain_eval::pvvep::ChainVepCache,
+    },
 }
 
-/// Intersects a `neff > 1.5` multi-domain [`DomainResidueMap`] with `MatureCargoView` bounds,
-/// optionally runs MSA (or MSA+MPNN) fitness accumulation, and records aligned column count and
-/// `DomainScoped` invariants (`INV-PLMDCA-LAZY-GATE-1`, `INV-W1C-1`, `INV-W1C-2`,
-/// `INV-PR4-FITNESS-SCOPE-1`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
-fn process_window_mature_fitness_or_coverage(
+fn process_window_mature_fitness_or_coverage<S: VaultStorage>(
     state: &mut MultiDomainEvalState,
     args: &MultidomainWindowEvalInput<'_>,
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
-    mode: MatureWindowEvalMode<'_>,
+    mode: MatureWindowEvalMode<'_, S>,
 ) {
     let Some((mat_s0, mat_e0)) = args.mature_bounds else {
         return;
@@ -1571,17 +1559,20 @@ fn process_window_mature_fitness_or_coverage(
     if mat_ov_len == 0 {
         return;
     }
-    if let MatureWindowEvalMode::AccumulateFitness(mpnn_cache) = mode {
+    if let MatureWindowEvalMode::AccumulateFitness {
+        vep_msa_ctx,
+        vep_cache,
+    } = mode
+    {
         let mature_win = mature_dom_map.extract_residues(&args.chain.residues);
         if let Some(parent) = args.explicit_parent {
             accumulate_window_explicit_parent_fitness(
                 state,
                 args,
                 parent,
-                &mature_dom_map,
-                &mature_win,
-                win_cols_opt,
-                mpnn_cache,
+                (&mature_dom_map, &mature_win, win_cols_opt),
+                vep_msa_ctx,
+                vep_cache,
             );
             return;
         }
@@ -1609,16 +1600,18 @@ fn process_window_mature_fitness_or_coverage(
         } else {
             None
         };
-        let win_eval = evaluate_window_msa_and_mpnn_fitness(
-            &WindowMsaMpnnEvalSpec {
+        let win_eval = evaluate_window_msa_and_vep_fitness(
+            &WindowMsaVepEvalSpec {
                 hoisted: args.hoisted,
                 query_residues: eval_win,
                 construct_aligned_cols,
                 ref_mode: WindowFitnessRefMode::Centroid,
                 p3d_opt: args.p3d_opt,
-                mpnn_models: args.mpnn_models,
+                vep_model: args.vep_model,
+                vep_msa_ctx,
+                preserve_exact_wt_zero_nn: args.preserve_exact_wt_zero_nn,
             },
-            mpnn_cache,
+            vep_cache,
         );
         state
             .acc_fitness
@@ -1670,12 +1663,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         table_cache: &[CachedDomainTableEntry],
         pending_windows: Vec<PendingMultidomainWindow>,
         state: &mut MultiDomainEvalState,
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+        vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) {
         let input = ctx.input;
         let chain = input.chain;
         let query = input.query;
-        let mpnn_models = self.mpnn_models();
+        let vep_model = self.vep_model();
+        let preserve_exact_wt_zero_nn =
+            query.batch_construct_seqs.is_none() && query.dms_span.is_none();
         let segments = ctx.stage1.domain_arch.segments();
         let anchoring = FitnessAnchoringMode::from_explicit(ctx.has_explicit_reference_parent);
         let will_score_fitness = input.explicit_parent.is_some()
@@ -1684,6 +1679,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             || FitnessViolationSeverityCap::from_defects(&state.merged_defects)
                 == FitnessViolationSeverityCap::UltraconservedError
             || has_high_confidence_core_deletion(&state.merged_defects, anchoring);
+        let precomputed_primary_hits = self.build_precomputed_primary_hits(input);
 
         for pending in pending_windows {
             let seg = &segments[pending.seg_idx];
@@ -1712,10 +1708,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .as_ref(),
                 has_explicit_reference_parent: ctx.has_explicit_reference_parent,
                 explicit_parent: input.explicit_parent,
-                mpnn_models,
+                vep_model,
+                preserve_exact_wt_zero_nn,
+            };
+            let vep_msa_ctx = crate::chain_eval::pvvep::PvvepMsaStageCtx {
+                reader: self.reader(),
+                env_vaults: &[],
+                primary_cluster_id: Some(seg.hit.cluster_id),
+                filtered_seqs: query.candidate_seqs,
+                pinned_seq_id: entry.pinned_seq_id,
+                pass2_policy: entry.pass2_policy,
+                precomputed_primary_hits: seg
+                    .is_primary
+                    .then_some(precomputed_primary_hits)
+                    .flatten(),
             };
             let mode = if will_score_fitness {
-                MatureWindowEvalMode::AccumulateFitness(mpnn_cache)
+                MatureWindowEvalMode::AccumulateFitness {
+                    vep_msa_ctx: &vep_msa_ctx,
+                    vep_cache,
+                }
             } else {
                 MatureWindowEvalMode::CoverageOnly
             };
@@ -1857,7 +1869,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         mut stage1_meta: Stage1ClusterMetadata,
         mature_len: usize,
         mut state: MultiDomainEvalState,
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+        vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> ChainHomologyStage2 {
         let (input, arch, target_core, mature_bounds) = (
             ctx.input,
@@ -1927,17 +1939,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             unaudited_val,
         );
         let msa_fitness = clade_outcome.reconcile_msa_fitness(raw_fitness_outcome);
-        let fitness_outcome = apply_mpnn_3d_fallback(
+        let preserve_exact_wt_zero_nn =
+            query.batch_construct_seqs.is_none() && query.dms_span.is_none();
+        let fitness_outcome = apply_vep_3d_fallback::<S>(
             msa_fitness,
             is_empty_where,
             true,
-            &Mpnn3dFallbackArgs {
+            &Vep3dFallbackArgs {
                 target_core,
                 p3d_opt: input.spine.pre_resolved_3d.as_deref(),
-                mpnn_models: self.mpnn_models(),
+                vep_model: self.vep_model(),
                 explicit_parent: input.explicit_parent,
+                preserve_exact_wt_zero_nn,
             },
-            mpnn_cache,
+            vep_cache,
         );
         self.maybe_backfill_multidomain_primary_annotations(
             &state,
@@ -2019,7 +2034,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let input = ctx.input;
         let (chain, query) = (input.chain, input.query);
         let pre_resolved_3d = input.spine.pre_resolved_3d.as_deref();
-        let mpnn_models = self.mpnn_models();
+        let vep_model = self.vep_model();
+        let preserve_exact_wt_zero_nn =
+            query.batch_construct_seqs.is_none() && query.dms_span.is_none();
         let segments = ctx.stage1.domain_arch.segments();
         let mut pending_windows: Vec<PendingMultidomainWindow> = Vec::with_capacity(segments.len());
         let precomputed_primary_hits = self.build_precomputed_primary_hits(input);
@@ -2088,7 +2105,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             .as_ref(),
                         has_explicit_reference_parent: ctx.has_explicit_reference_parent,
                         explicit_parent: input.explicit_parent,
-                        mpnn_models,
+                        vep_model,
+                        preserve_exact_wt_zero_nn,
                     },
                 )
             });
@@ -2115,7 +2133,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         input: &SingleChainAuditInput<'_>,
         stage1: &ChainBiologyStage1<'_>,
         stage1_meta: Stage1ClusterMetadata,
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+        vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> ChainHomologyStage2 {
         if let Some(mismatch) = input.explicit_pin_mismatch {
             return ChainHomologyStage2 {
@@ -2160,16 +2178,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     &ctx,
                     stage1_meta,
                     primary_cid,
-                    self.mpnn_models(),
-                    mpnn_cache,
+                    self.vep_model(),
+                    vep_cache,
                 );
             }
             let mature_len = target_core.map_or(0, TargetCoreView::len);
-            // `INV-W3B-SINGLE-CLUSTER-MULTIDOMAIN-3`: natural multi-domain proteins whose full
-            // sequence matches an in-cluster parent inside a `>= 75%`-covering centroid cluster
-            // (e.g., `TPS11_ARATH` inside UniRef30 cluster `8,369,538`) route to single-cluster
-            // parent-anchored evaluation while cross-cluster chimeras & tandem repeats remain on
-            // multi-domain cover.
             if let Some(primary_cid) = stage1.domain_arch.primary_cluster_id()
                 && let Some((parent_match, centroid_len)) =
                     self.resolve_primary_cluster_parent_match(&ctx, &stage1_meta, primary_cid)
@@ -2179,7 +2192,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     &ctx,
                     stage1_meta,
                     Some(parent_match),
-                    mpnn_cache,
+                    vep_cache,
                 );
             }
             let mut table_cache: Vec<CachedDomainTableEntry> =
@@ -2192,17 +2205,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &table_cache,
                 pending_windows,
                 &mut state,
-                mpnn_cache,
+                vep_cache,
             );
             return self.finalize_multidomain_state_outcome(
                 &ctx,
                 stage1_meta,
                 mature_len,
                 state,
-                mpnn_cache,
+                vep_cache,
             );
         }
-        self.evaluate_single_or_orphan_homology_stage2(&ctx, stage1_meta, None, mpnn_cache)
+        self.evaluate_single_or_orphan_homology_stage2(&ctx, stage1_meta, None, vep_cache)
     }
 
     pub(crate) fn ensure_domain_table_cached(
@@ -2275,41 +2288,42 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-struct Mpnn3dFallbackArgs<'a> {
+struct Vep3dFallbackArgs<'a> {
     target_core: Option<TargetCoreView<'a>>,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
-    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+    vep_model: Option<&'a pvault_query::service::MappedPvvepModel>,
     explicit_parent: Option<&'a ResolvedParentChain>,
+    preserve_exact_wt_zero_nn: bool,
 }
 
-fn maybe_eval_mpnn_3d_only(
-    args: &Mpnn3dFallbackArgs<'_>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+fn maybe_eval_vep_3d_only<S: VaultStorage>(
+    args: &Vep3dFallbackArgs<'_>,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> Option<FitnessEvalOutcome> {
-    let (Some(mature), Some(p3d), Some(models)) =
-        (args.target_core, args.p3d_opt, args.mpnn_models)
+    let (Some(mature), Some(p3d), Some(model)) = (args.target_core, args.p3d_opt, args.vep_model)
     else {
         return None;
     };
     let mature_start_offset0 = mature.bounds_0based().0;
-    crate::chain_eval::mpnn::try_evaluate_mpnn_3d_only_fitness_outcome(
-        &crate::chain_eval::mpnn::Mpnn3dOnlyEvalInput {
+    crate::chain_eval::pvvep::try_evaluate_pvvep_3d_only_fitness_outcome::<S>(
+        &crate::chain_eval::pvvep::Pvvep3dOnlyEvalInput {
             mature_residues: mature.residues(),
             mature_start_offset0,
             p3d,
-            mpnn_models: models,
+            vep_model: model,
             explicit_parent: args.explicit_parent,
+            preserve_exact_wt_zero_nn: args.preserve_exact_wt_zero_nn,
         },
-        mpnn_cache,
+        vep_cache,
     )
 }
 
-fn apply_mpnn_3d_fallback(
+fn apply_vep_3d_fallback<S: VaultStorage>(
     msa_fitness: FitnessEvalOutcome,
     is_empty_where: bool,
     outside_domain_only: bool,
-    fallback: &Mpnn3dFallbackArgs<'_>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    fallback: &Vep3dFallbackArgs<'_>,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> FitnessEvalOutcome {
     if is_empty_where {
         return msa_fitness;
@@ -2333,20 +2347,17 @@ fn apply_mpnn_3d_fallback(
     if !eligible {
         return msa_fitness;
     }
-    let mpnn_candidate = maybe_eval_mpnn_3d_only(fallback, mpnn_cache);
+    let vep_candidate = maybe_eval_vep_3d_only::<S>(fallback, vep_cache);
     if is_parent_outside {
-        // Mode-scoped acceptance: accept 3D fallback over `AbstainedParentMutationsOutsideDomain`
-        // strictly when 3D actually scored; otherwise retain the specific outside-domain abstention.
-        mpnn_candidate
+        vep_candidate
             .filter(|out| out.scored().is_some())
             .unwrap_or(msa_fitness)
     } else {
-        // Preserve existing propagation of non-Scored 3D abstentions (`INV-PR3-WT-MPNN-ZERO-FPR-2`).
-        mpnn_candidate.unwrap_or(msa_fitness)
+        vep_candidate.unwrap_or(msa_fitness)
     }
 }
 
-struct SingleChainCladeResolved<'a> {
+struct SingleChainCladeResolved<'a, S: VaultStorage> {
     clade_profile: &'a CladeConservationProfile,
     hoisted: &'a HoistedClusterEpistasisTable,
     parent_match: &'a ClusterParentMatch,
@@ -2354,14 +2365,16 @@ struct SingleChainCladeResolved<'a> {
     centroid_acc: Option<String>,
     unanchored_guard: FitnessUnanchoredGuard,
     is_empty_where: bool,
-    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+    vep_model: Option<&'a pvault_query::service::MappedPvvepModel>,
+    vep_msa_ctx: crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S>,
+    preserve_exact_wt_zero_nn: bool,
 }
 
-fn build_single_chain_clade_outcome(
+fn build_single_chain_clade_outcome<S: VaultStorage>(
     ctx: &Stage2WindowCtx<'_>,
-    resolved: &SingleChainCladeResolved<'_>,
+    resolved: SingleChainCladeResolved<'_, S>,
     defects: &[InternalConservationDefect],
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> (CladeEvalOutcome, FitnessEvalOutcome) {
     if resolved.is_empty_where {
         return (
@@ -2428,9 +2441,11 @@ fn build_single_chain_clade_outcome(
             centroid_acc: resolved.centroid_acc.clone(),
             defects,
             unanchored_guard: resolved.unanchored_guard,
-            mpnn_models: resolved.mpnn_models,
+            vep_model: resolved.vep_model,
+            vep_msa_ctx: resolved.vep_msa_ctx,
+            preserve_exact_wt_zero_nn: resolved.preserve_exact_wt_zero_nn,
         },
-        mpnn_cache,
+        vep_cache,
     );
     let mut outcome = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
@@ -2446,17 +2461,18 @@ fn build_single_chain_clade_outcome(
     );
     attach_clade_span_metadata(&mut outcome, aligned_span_val, unaudited_val);
     let msa_fitness = outcome.reconcile_msa_fitness(raw_fitness_outcome);
-    let mut final_fitness = apply_mpnn_3d_fallback(
+    let mut final_fitness = apply_vep_3d_fallback::<S>(
         msa_fitness,
         matches!(outcome, CladeEvalOutcome::EmptyWhereFilter),
         false,
-        &Mpnn3dFallbackArgs {
+        &Vep3dFallbackArgs {
             target_core: ctx.target_core,
             p3d_opt,
-            mpnn_models: resolved.mpnn_models,
+            vep_model: resolved.vep_model,
             explicit_parent: input.explicit_parent,
+            preserve_exact_wt_zero_nn: resolved.preserve_exact_wt_zero_nn,
         },
-        mpnn_cache,
+        vep_cache,
     );
     apply_clade_violation_cap_to_fitness_outcome(&mut final_fitness, defects);
     (outcome, final_fitness)
@@ -2578,21 +2594,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ctx: &Stage2WindowCtx<'_>,
         stage1_meta: Stage1ClusterMetadata,
         is_empty_where: bool,
-        mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+        vep_model: Option<&pvault_query::service::MappedPvvepModel>,
+        vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
+        let preserve_exact_wt_zero_nn =
+            input.query.batch_construct_seqs.is_none() && input.query.dms_span.is_none();
         let fitness_outcome = if is_empty_where {
             FitnessEvalOutcome::NotApplicable
         } else {
-            maybe_eval_mpnn_3d_only(
-                &Mpnn3dFallbackArgs {
+            maybe_eval_vep_3d_only::<S>(
+                &Vep3dFallbackArgs {
                     target_core: ctx.target_core,
                     p3d_opt: input.spine.pre_resolved_3d.as_deref(),
-                    mpnn_models,
+                    vep_model,
                     explicit_parent: input.explicit_parent,
+                    preserve_exact_wt_zero_nn,
                 },
-                mpnn_cache,
+                vep_cache,
             )
             .unwrap_or(FitnessEvalOutcome::NotApplicable)
         };
@@ -2645,10 +2664,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ctx: &Stage2WindowCtx<'_>,
         stage1_meta: Stage1ClusterMetadata,
         primary_cid: ClusterId,
-        mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+        vep_model: Option<&pvault_query::service::MappedPvvepModel>,
+        vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
+        let preserve_exact_wt_zero_nn =
+            input.query.batch_construct_seqs.is_none() && input.query.dms_span.is_none();
         let cluster_homologs = self
             .reader()
             .index_view()
@@ -2670,17 +2691,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             aligned_pct_id,
             reason: ShallowCladeReason::SyntheticOrEngineeredCluster,
         };
-        let fitness_outcome = apply_mpnn_3d_fallback(
+        let fitness_outcome = apply_vep_3d_fallback::<S>(
             raw_fitness,
             false,
             false,
-            &Mpnn3dFallbackArgs {
+            &Vep3dFallbackArgs {
                 target_core: ctx.target_core,
                 p3d_opt: input.spine.pre_resolved_3d.as_deref(),
-                mpnn_models,
+                vep_model,
                 explicit_parent: input.explicit_parent,
+                preserve_exact_wt_zero_nn,
             },
-            mpnn_cache,
+            vep_cache,
         );
         ChainHomologyStage2 {
             anchor: ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
@@ -2762,10 +2784,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ctx: &Stage2WindowCtx<'_>,
         stage1_meta: Stage1ClusterMetadata,
         pre_resolved_parent: Option<ClusterParentMatch>,
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+        vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
-        let mpnn_models = self.mpnn_models();
+        let vep_model = self.vep_model();
+        let preserve_exact_wt_zero_nn =
+            input.query.batch_construct_seqs.is_none() && input.query.dms_span.is_none();
         let is_empty_where = input
             .query
             .candidate_seqs
@@ -2776,8 +2800,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ctx,
                 stage1_meta,
                 primary_cid,
-                mpnn_models,
-                mpnn_cache,
+                vep_model,
+                vep_cache,
             );
         }
         let Some((cid, clade_profile, hoisted, parent_opt)) =
@@ -2787,8 +2811,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ctx,
                 stage1_meta,
                 is_empty_where,
-                mpnn_models,
-                mpnn_cache,
+                vep_model,
+                vep_cache,
             );
         };
         let parent_match = parent_opt.unwrap_or(ClusterParentMatch::CentroidOnly { pct_id: 0.0 });
@@ -2805,9 +2829,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             has_unanchored_impossible_site,
             &defects,
         );
+        let pinned_seq_id = self.resolve_single_cluster_pinned_seq_id(
+            input,
+            &stage1_meta,
+            cid,
+            Some(&parent_match),
+        );
+        let vep_msa_ctx = crate::chain_eval::pvvep::PvvepMsaStageCtx {
+            reader: self.reader(),
+            env_vaults: &[],
+            primary_cluster_id: Some(cid),
+            filtered_seqs: input.query.candidate_seqs,
+            pinned_seq_id,
+            pass2_policy: initial_primary_pool_pass2_policy(input.query, input.explicit_parent),
+            precomputed_primary_hits: self.build_precomputed_primary_hits(input),
+        };
         let (clade_outcome, fitness_outcome) = build_single_chain_clade_outcome(
             ctx,
-            &SingleChainCladeResolved {
+            SingleChainCladeResolved {
                 clade_profile: &clade_profile,
                 hoisted: &hoisted,
                 parent_match: &parent_match,
@@ -2816,10 +2855,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .lookup_allowed_cluster_centroid_accession(cid, input.query.candidate_seqs),
                 unanchored_guard,
                 is_empty_where,
-                mpnn_models,
+                vep_model,
+                vep_msa_ctx,
+                preserve_exact_wt_zero_nn,
             },
             &defects,
-            mpnn_cache,
+            vep_cache,
         );
         let gating = hoisted.gating_mode;
         let ep_rep = finalize_chain_epistasis_report(

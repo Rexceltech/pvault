@@ -2,7 +2,7 @@
 //! (`pvault_core::simd::blis_gemm`).
 //!
 //! Shared single source of truth for both `pvault_core::biophysics::pvtopo` (`PVTOPO01` v1) and
-//! `pvault_3d::mpnn` (`PVMPNN01` v2): zero `unsafe`, zero runtime weight repacking, L1D-resident
+//! `pvault-core` neural inference kernels (`PVVEP05` / `PVTOPO01`): zero `unsafe`, zero runtime weight repacking, L1D-resident
 //! `NC=2 x KC=128 x NR=16` panel blocking (`16 KiB W + 3 KiB x6 < 32 KiB L1D`), and branchless
 //! 8-lane auto-vectorized activations for `x86-64-v3` (`AVX2+FMA`), `aarch64` (`NEON`), and
 //! `wasm32` (`simd128`).
@@ -696,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn matmul_nt_packed_matches_naive_across_pvtopo_and_mpnn_shapes() {
+    fn matmul_nt_packed_matches_naive_across_pvtopo_and_vep_shapes() {
         for (rows, out_dim, in_dim) in [
             (1, 16, 59),
             (7, 128, 59),

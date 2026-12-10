@@ -386,12 +386,23 @@ struct Cli {
     /// Optional companion `.p3d` 3D Structure & Conformation Vault path (auto-discovered at `<stem>.p3d` when omitted)
     #[arg(long, global = true)]
     p3d: Option<PathBuf>,
-    /// Optional directory containing `.pvmpnn` 3D inverse-folding weights (`proteinmpnn_v48_020.pvmpnn`, `solublempnn_v48_020.pvmpnn`; auto-discovered under `<vault_dir>/mpnn` or `PVAULT_MPNN_DIR` when omitted)
-    #[arg(long, global = true)]
-    mpnn_dir: Option<PathBuf>,
+    /// Optional `PVVEP05` / `PVVEP01` neural multimodal VEP model file (`.pvvep`; auto-discovered via `PVAULT_VEP_MODEL` or `<vault_dir>/models/pvvep05_v50_fold1.pvvep` when omitted)
+    #[arg(long = "vep-model", global = true)]
+    vep_model: Option<PathBuf>,
+    /// Optional `PVTOPO01` neural topology & signal-peptide model file (`.pvtopo`; auto-discovered via `PVAULT_TOPO_MODEL` or `<vault_dir>/models/pvtopo01_v2_a1_5fold.pvtopo` when omitted)
+    #[arg(long = "topo-model", global = true)]
+    topo_model: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Global companion vault and neural model path overrides forwarded to CLI subcommands.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct CliModelOverrides<'a> {
+    pub(crate) p3d: Option<&'a std::path::Path>,
+    pub(crate) vep_model: Option<&'a std::path::Path>,
+    pub(crate) topo_model: Option<&'a std::path::Path>,
 }
 
 /// Reusable CLI provenance options shared between `ingest` and `stamp-provenance`.
@@ -721,9 +732,12 @@ pub(crate) struct AuditArgs {
     /// Optional output path to write a gene-synthesis order-ready `.csv` file atomically (implies `--emit-dna`)
     #[arg(long)]
     pub(crate) emit_dna_csv: Option<PathBuf>,
-    /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when `.p3d` structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
+    /// Explicitly disable fail-closed `PVVEP05` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
-    pub(crate) allow_no_mpnn: bool,
+    pub(crate) allow_no_vep: bool,
+    /// Explicitly disable fail-closed `PVTOPO01` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
+    #[arg(long)]
+    pub(crate) allow_no_topo: bool,
     #[command(flatten)]
     pub(crate) output_opts: AuditOutputArgs,
 }
@@ -972,9 +986,12 @@ pub(crate) struct ServeMcpArgs {
     /// Path to the `.pvault` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
-    /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when `.p3d` structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
+    /// Explicitly disable fail-closed `PVVEP05` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
-    pub(crate) allow_no_mpnn: bool,
+    pub(crate) allow_no_vep: bool,
+    /// Explicitly disable fail-closed `PVTOPO01` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
+    #[arg(long)]
+    pub(crate) allow_no_topo: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1147,7 +1164,7 @@ impl From<CliVepIndelMode> for pvault_query::dms_scoring::VepIndelScoringMode {
 #[derive(Args, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "Independent clap CLI boolean flags (--allow-no-mpnn, --msa-only, --3d-only, --json)"
+    reason = "Independent clap CLI boolean flags (--allow-no-vep, --msa-only, --3d-only, --json)"
 )]
 pub(crate) struct ScoreDmsArgs {
     /// Evaluation mode (`standalone` = external `.a2m` + `.pdb`, `vault` = live `.pvault` + `.p3d`)
@@ -1189,22 +1206,16 @@ pub(crate) struct ScoreDmsArgs {
     /// Optional `.p3d` structure vault override (for `--mode vault` only; forbidden in `--mode standalone`)
     #[arg(long = "p3d-vault")]
     pub(crate) p3d_override: Option<PathBuf>,
-    /// Optional `.pvmpnn` weights directory override
-    #[arg(long = "mpnn-weights")]
-    pub(crate) mpnn_weights: Option<PathBuf>,
-    /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when 3D structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
+    /// Explicitly disable fail-closed `PVVEP05` neural VEP model loading and fall back to analytical MSA scoring (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
-    pub(crate) allow_no_mpnn: bool,
-    /// Optional `PVVEP01` / `PVVEP05` neural multimodal VEP model file (`.pvvep`); opts into the pure-Rust neural VEP engine while leaving legacy GEMME + 4x MPNN default untouched when omitted
-    #[arg(long = "vep-model")]
-    pub(crate) vep_model: Option<PathBuf>,
-    /// Force `MSA_ONLY` regime when `--vep-model` is active (opens zero 3D structure files)
+    pub(crate) allow_no_vep: bool,
+    /// Force `MSA_ONLY` regime when `PVVEP05` / `PVVEP01` is active (opens zero 3D structure files)
     #[arg(long = "msa-only")]
     pub(crate) msa_only: bool,
-    /// Force `STRUCT_3D_ONLY` regime when `--vep-model` is active (opens zero MSA vaults or `.a2m` files)
+    /// Force `STRUCT_3D_ONLY` regime when `PVVEP05` / `PVVEP01` is active (opens zero MSA vaults or `.a2m` files)
     #[arg(long = "3d-only", default_value_t = false)]
     pub(crate) struct_3d_only: bool,
-    /// Indel scoring mode when `--vep-model` is active (`pure-potts` or `hybrid`; defaults to `hybrid` on `PVVEP01` and the wire header's `default_indel_mode` — default `hybrid` `HybridS2` — on `PVVEP05`; rejected without `--vep-model`)
+    /// Indel scoring mode when `PVVEP05` / `PVVEP01` is active (`pure-potts` or `hybrid`; defaults to `hybrid` on `PVVEP01` and the wire header's `default_indel_mode` — default `hybrid` `HybridS2` — on `PVVEP05`)
     #[arg(long = "vep-indel-mode", value_enum)]
     pub(crate) vep_indel_mode: Option<CliVepIndelMode>,
     /// Output column name for the model score
@@ -1544,7 +1555,11 @@ fn main() -> anyhow::Result<()> {
     let resource_cfg = PvaultResourceConfig::init_global(&overrides)?;
     let compute_threads = init_rayon_pool(Some(resource_cfg.ingest.compute_threads.get().get()));
     let explicit_p3d = cli.p3d.as_deref();
-    let explicit_mpnn_dir = cli.mpnn_dir.as_deref();
+    let model_overrides = CliModelOverrides {
+        p3d: explicit_p3d,
+        vep_model: cli.vep_model.as_deref(),
+        topo_model: cli.topo_model.as_deref(),
+    };
 
     match cli.command {
         Commands::Ingest(ref args) => cmd_ingest(args, explicit_p3d, compute_threads),
@@ -1553,8 +1568,8 @@ fn main() -> anyhow::Result<()> {
         Commands::Ingest3d(ref args) => cmd_ingest_3d(args, compute_threads),
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),
-        Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d, explicit_mpnn_dir),
-        Commands::Audit(ref args) => cmd_audit(args, explicit_p3d, explicit_mpnn_dir),
+        Commands::Inspect(ref args) => cmd_inspect(args, model_overrides),
+        Commands::Audit(ref args) => cmd_audit(args, model_overrides),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Query(ref args) => cmd_query(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
@@ -1562,12 +1577,12 @@ fn main() -> anyhow::Result<()> {
         Commands::Search(ref args) => cmd_search(args, explicit_p3d),
         Commands::Measure3d(ref args) => cmd_measure_3d(args, explicit_p3d),
         Commands::Colabfold(ref args) => cmd_colabfold(args, explicit_p3d),
-        Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d, explicit_mpnn_dir),
+        Commands::ServeMcp(ref args) => cmd_serve_mcp(args, model_overrides),
         Commands::Train3di(ref args) => cmd_train_3di(args),
         Commands::ExtractTopoTrain(ref args) => cmd_extract_topo_train(args),
         Commands::ExtractVepTrain(ref args) => cmd_extract_vep_train(args),
         Commands::ExtractVepTargets(ref args) => cmd_extract_vep_targets(args),
-        Commands::ScoreDms(ref args) => cmd_score_dms(args, explicit_p3d, explicit_mpnn_dir),
+        Commands::ScoreDms(ref args) => cmd_score_dms(args, model_overrides),
     }
 }
 

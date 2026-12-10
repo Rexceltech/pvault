@@ -30,15 +30,14 @@ pub(crate) use self::interfaces::order_shared_assemblies_for_interface_projectio
 pub(crate) use self::templates::{
     AuxiliaryAfdbCacheHint, AuxiliaryAfdbReconcileSpec, HeaderTemplatePin,
 };
-pub(crate) use self::tm_3d_bayes::Tm3dChainEvalCache;
 pub(super) use self::tm_3d_bayes::{
     ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,
     evaluate_strongest_retained_tm_helix_posterior,
 };
+pub(crate) use self::tm_3d_bayes::{Tm3dChainEvalCache, TmSpan3dEnvironment};
 #[cfg(test)]
 pub(crate) use self::tm_3d_bayes::{
-    TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
-    classify_tm_helix_3d_slab_evidence,
+    apply_3d_tm_corroboration_and_globular_filter, classify_tm_helix_3d_slab_evidence,
 };
 pub(super) use self::tm_homolog::InitialTopologyTmSpec;
 pub(crate) use self::tm_slab::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};
@@ -71,6 +70,7 @@ use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::collections::BTreeMap;
 
 struct FreshChainSpineBuildSpec<'a> {
+    expressed_chain: &'a ParsedFastaChain,
     eval_chain: &'a ParsedFastaChain,
     cargo_chain: &'a ParsedFastaChain,
     leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe,
@@ -80,6 +80,7 @@ struct FreshChainSpineBuildSpec<'a> {
     cluster_pin: crate::ClusterPin,
     target_cid: Option<ClusterId>,
     exact_member_anchor: Option<ExactMemberAnchor>,
+    cluster_hits: &'a [pvault_query::reader::search::TransitiveClusterHit],
     structural_hits: &'a [P3dStructuralSearchHitDto],
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
     solved_targets: &'a [SolvedTemplatePromotionTarget],
@@ -158,23 +159,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
+        pvtopo: Option<&super::pvtopo::PvTopoSpineCache>,
     ) -> ValidatedHoloCofactorResult {
         let eval_len = spec.eval_chain.residues.len();
         if !spec.chain_kind.is_full_protein() {
             return ValidatedHoloCofactorResult::empty(eval_len);
         }
         let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
-        // INV-CMM-3 + INV-W4C-CARGO-NORM-1 + INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2: derive Stage-1
-        // secretory redox context strictly via de novo 1D SignalP-HMM + canonical recombinant
-        // leaders (`SignalPeptideOverride::Predicted`).
-        let cargo_has_sp = has_construct_signal_peptide(
-            spec.cargo_chain.as_polypeptide_slice(),
+        let eval_sp_override = pvtopo.map_or(
             SignalPeptideOverride::Predicted,
-        ) || (cargo_offset0 > 0
-            && has_construct_signal_peptide(
-                spec.eval_chain.as_polypeptide_slice(),
-                SignalPeptideOverride::Predicted,
-            ));
+            super::pvtopo::PvTopoSpineCache::sp_override,
+        );
+        let expressed_sp_override = pvtopo.map_or(
+            SignalPeptideOverride::Predicted,
+            super::pvtopo::PvTopoSpineCache::expressed_sp_override,
+        );
+        let cargo_has_sp =
+            has_construct_signal_peptide(spec.eval_chain.as_polypeptide_slice(), eval_sp_override)
+                || (spec.expressed_chain.residues != spec.eval_chain.residues
+                    && has_construct_signal_peptide(
+                        spec.expressed_chain.as_polypeptide_slice(),
+                        expressed_sp_override,
+                    ));
         let redox_ctx =
             super::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(cargo_has_sp);
         let holo = self.resolve_validated_chain_holo_cofactors(
@@ -203,18 +209,46 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             track
         });
-        let holo = self.resolve_spine_holo_in_eval_frame(spec, resolved.primary_3d.as_deref());
+        let pvtopo = if spec.chain_kind.is_full_protein()
+            && let Some(topo_model) = self.topo_model()
+        {
+            super::pvtopo::build_spine_pvtopo_cache(&super::pvtopo::SpinePvTopoBuildSpec {
+                topo_model,
+                reader: self.reader(),
+                structure_vault: self.structure_vault().map(std::sync::Arc::as_ref),
+                tax_view: self.active_taxonomy_view(),
+                expressed_residues: &spec.expressed_chain.residues,
+                eval_residues: &spec.eval_chain.residues,
+                cargo_residues: &spec.cargo_chain.residues,
+                cargo_offset_in_eval: spec.cargo_offset_in_eval,
+                primary_cluster_id: spec.target_cid,
+                exact_seq_id: spec.exact_member_anchor.map(|a| a.seq_id),
+                precomputed_hits: (!spec.cluster_hits.is_empty()).then_some(spec.cluster_hits),
+                primary_3d: resolved.primary_3d.as_deref(),
+                afdb_disorder_3d: afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
+            })
+        } else {
+            None
+        };
+        let holo = self.resolve_spine_holo_in_eval_frame(
+            spec,
+            resolved.primary_3d.as_deref(),
+            pvtopo.as_ref(),
+        );
 
         let chain_slice = chain.as_polypeptide_slice();
-        // INV-D2-DISULFIDE-METAL-PRECEDENCE-1 + INV-COF-SSOT-1: pass validated direct-template
-        // Fe-S metal-Cys indices and metal-only vetted contacts/codes into
-        // `PrecomputedChainSpineCore::build_with_spec` BEFORE Step 2 `sg_disulfide_cys_mask`,
-        // `anchors`, and `soluble_core_crop` execute.
+        let sp_override = pvtopo.as_ref().map_or(
+            SignalPeptideOverride::Predicted,
+            super::pvtopo::PvTopoSpineCache::sp_override,
+        );
+        // INV-D2-DISULFIDE-METAL-PRECEDENCE-1 + INV-COF-SSOT-1 + INV-TOPO-SINGLE-PASS-SPINE-1:
+        // pass validated direct-template Fe-S metal-Cys indices, metal-only vetted contacts, and
+        // single-authority `PVTOPO01 v2` `NeuralPredicted` SP override BEFORE Step 2 executes.
         let core = PrecomputedChainSpineCore::build_with_spec(SpineCoreBuildSpec {
             construct_slice: chain_slice,
             pre_resolved_3d: resolved.primary_3d.as_deref(),
             afdb_disorder_track,
-            sp_override: SignalPeptideOverride::Predicted,
+            sp_override,
             direct_fes_cys_construct_indices: &holo.direct_fes_cys_construct_indices,
             vetted_primary_metal_atom_contacts: holo.vetted_primary_metal_atom_contacts.as_ref(),
             direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
@@ -228,6 +262,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             matched_motifs,
             pre_resolved_3d: resolved.primary_3d,
             core,
+            pvtopo,
             quaternary_interface_mask: FrameMask::falses(eval_len),
             interchain_3d_mask: FrameMask::falses(0),
             interchain_disulfide_mask: FrameMask::falses(eval_len),
@@ -336,6 +371,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     k == key
                         && asm_input.prepared[donor_idx].eval_chain().residues
                             == valid.eval_chain.residues
+                        && asm_input.prepared[donor_idx].expressed_chain().residues
+                            == valid.expressed_chain.residues
                 }) && let Some(donor) = spine_slots[donor_idx].as_ref()
                 {
                     spine_slots[idx] = Some(Self::clone_reusable_chain_spine(donor, eval_len));
@@ -353,6 +390,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 let chain_monomer_pref = monomer_pref_for_chain_post_stage5(asm_input, idx);
                 let spine = self.build_fresh_chain_spine(
                     &FreshChainSpineBuildSpec {
+                        expressed_chain: &valid.expressed_chain,
                         eval_chain: &valid.eval_chain,
                         cargo_chain: &valid.cargo_chain,
                         leading_trim,
@@ -362,6 +400,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         cluster_pin: chain_pin,
                         target_cid,
                         exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),
+                        cluster_hits: primary_clusters.hits_for_chain(idx),
                         structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
                         catalog_entry,
                         solved_targets: &class_solved_targets,

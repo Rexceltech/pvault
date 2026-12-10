@@ -26,6 +26,7 @@ use crate::reader::export::{
 };
 use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use core::ops::ControlFlow;
+use pvault_3d::PartnerBackboneContext;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{
     PerResidue3dQuality, SiteFusionTrackInput, build_site_fusion_reliability_track,
@@ -36,7 +37,6 @@ use pvault_3d::indel_3d::{
     Indel3dProfileInput, build_base_indel_3d_geom_with_hbonds, build_indel_3d_atom_sites,
 };
 use pvault_3d::math::{dist, is_finite_xyz};
-use pvault_3d::mpnn::MpnnPartnerContext;
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_codec::delta_codec::{
@@ -136,10 +136,10 @@ impl PartnerBackboneCrop {
         self.meta_u32.is_empty()
     }
 
-    /// Converts a validated [`MpnnPartnerContext`] into a strictly finite, `<= 256`-capped
+    /// Converts a validated [`PartnerBackboneContext`] into a strictly finite, `<= 256`-capped
     /// [`PartnerBackboneCrop`] ordered deterministically by `(chain_id, orig_res_idx)`.
     #[must_use]
-    pub fn from_mpnn_partner_context(partner: &MpnnPartnerContext) -> Self {
+    pub fn from_partner_context(partner: &PartnerBackboneContext) -> Self {
         let n = partner.atoms.len();
         if n == 0 || partner.chain_ids.len() != n || partner.partner_orig_res_idx.len() != n {
             return Self::default();
@@ -1340,7 +1340,7 @@ fn build_indel_3d_sites_for_backbone(
         native_residues: Some(&bb.residues),
         gap_runs: &bb.gap_runs,
         reliability: &atom_reliability,
-        mpnn_ddg_nats: None,
+        struct3d_ddg_nats: None,
     })
 }
 
@@ -1470,7 +1470,7 @@ fn build_vep_struct_3d_inner(
     let partner_crop = bb
         .oligomer_partner_context
         .as_ref()
-        .map_or_default(PartnerBackboneCrop::from_mpnn_partner_context);
+        .map_or_default(PartnerBackboneCrop::from_partner_context);
     let partner_coord_mask_u8 = vec![1u8; partner_crop.len()];
     let resolution_hundredths = if modality == PvvepStructureModality::Experimental {
         resolved.resolution_hundredths
@@ -1503,6 +1503,50 @@ fn build_vep_struct_3d_inner(
         },
         analytical_3d,
     ))
+}
+
+/// Generic precomputed 3D backbone input for [`build_vep_struct_3d_from_precomputed_cluster_3d`],
+/// allowing `AuditSvc<S: VaultStorage>` to construct `OwnedPvvepStruct3d` + `OwnedAnalyticalIndel3d`
+/// directly from its already-resolved 3D template with zero `LocalMmapStorage` coupling
+/// (`INV-VEP-NO-DUP-SEARCH-1`).
+#[derive(Clone, Debug)]
+pub struct PrecomputedVepBackboneInput<'a> {
+    pub residues: &'a [Residue],
+    pub atoms0: &'a [BackboneResidueAtoms],
+    pub gap_runs: &'a [PolymerGapRun],
+    pub is_experimental: bool,
+    pub quality_q: &'a [u8],
+    pub states_3di: Option<&'a [State3Di]>,
+    pub resolution_hundredths: u16,
+    pub oligomer_interface_mask: Option<&'a [bool]>,
+    pub oligomer_partner_context: Option<&'a PartnerBackboneContext>,
+    pub cofactor_pocket: Option<&'a CofactorPocketTrack>,
+}
+
+/// Builds [`OwnedPvvepStruct3d`] and optional [`OwnedAnalyticalIndel3d`] directly from an
+/// already-resolved 3D backbone without re-opening or re-searching `.p3d` (`INV-VEP-NO-DUP-SEARCH-1`).
+#[must_use]
+pub fn build_vep_struct_3d_from_precomputed_cluster_3d(
+    anchor: &[Residue],
+    input: &PrecomputedVepBackboneInput<'_>,
+    build_indel_3d: bool,
+) -> Option<(OwnedPvvepStruct3d, Option<OwnedAnalyticalIndel3d>)> {
+    let resolved = ResolvedVepBackbone {
+        backbone: ResolvedBackbone {
+            residues: input.residues.to_vec(),
+            atoms0: input.atoms0.to_vec(),
+            gap_runs: input.gap_runs.to_vec(),
+            is_experimental: input.is_experimental,
+            quality_q: input.quality_q.to_vec(),
+            oligomer_interface_mask: input.oligomer_interface_mask.map(<[bool]>::to_vec),
+            oligomer_partner_context: input.oligomer_partner_context.cloned(),
+        },
+        p3d_chain_id: None,
+        states_3di: input.states_3di.map(<[State3Di]>::to_vec),
+        resolution_hundredths: input.resolution_hundredths,
+        cofactor_pocket: input.cofactor_pocket.cloned(),
+    };
+    build_vep_struct_3d_inner(anchor, &resolved, build_indel_3d)
 }
 
 /// Builds an [`OwnedPvvepStruct3d`] projected onto `anchor` from a [`ResolvedVepBackbone`],
@@ -2143,7 +2187,7 @@ pub fn build_resolved_vep_fragment_with_indel_3d(
     let partner_crop = bb
         .oligomer_partner_context
         .as_ref()
-        .map_or_default(PartnerBackboneCrop::from_mpnn_partner_context);
+        .map_or_default(PartnerBackboneCrop::from_partner_context);
 
     let indel_3d_sites = build_indel_3d.then(|| {
         let wt_to_atom_full: Vec<Option<usize>> = wt_to_frag_res
@@ -5166,6 +5210,88 @@ fn with_best_vault_sequence_pool<R>(
     staged.as_ref().and_then(on_pool)
 }
 
+/// Summarizes a pre-staged [`StagedSequencePool`] (generic over any `VaultStorage` backend) into a
+/// Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`]
+/// (`INV-VEP-NO-DUP-SEARCH-1`, `INV-V40-POOLING-ORDER-3`).
+#[must_use]
+pub fn summarize_evo_v5_from_staged_pool(
+    anchor: &[Residue],
+    pool: &StagedSequencePool<'_>,
+    boltz_wt_gamma0: f32,
+    hoist_analytical: bool,
+    mi_scratch: &mut BitmaskMiScratch,
+) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
+    let msa_view = pool.msa_view();
+    let copied = copy_staged_msa_view_up_to_cap(&msa_view, MAX_VEP_V4_POOL_ROWS, hoist_analytical)?;
+    let analytical_ins = hoist_analytical.then(|| match &copied.sampled_row_csr {
+        Some(csr) => FlatMsaInsertionInput::RowCsr {
+            row_ins_offsets: &csr.offsets,
+            row_ins_events: &csr.events,
+        },
+        None => FlatMsaInsertionInput::RowCsr {
+            row_ins_offsets: &msa_view.row_ins_offsets[..=copied.take_rows],
+            row_ins_events: msa_view.row_ins_events,
+        },
+    });
+    summarize_evo_v5_from_raw_pool(
+        anchor,
+        &copied.flat_msa,
+        &copied.flat_ins,
+        copied.take_rows,
+        boltz_wt_gamma0,
+        analytical_ins,
+        mi_scratch,
+    )
+}
+
+/// Summarizes a pre-staged [`StagedSequencePool`] into a legacy `PVVEP01` [`OwnedPvvepPhyloMsa`]
+/// plus optional single-pass [`OwnedVepAnalyticalMsa`].
+#[must_use]
+pub fn summarize_v1_phylo_msa_from_staged_pool(
+    anchor: &[Residue],
+    pool: &StagedSequencePool<'_>,
+    hoist_analytical: bool,
+    scratch: &mut VepPhyloMsaScratch,
+) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
+    let msa_view = pool.msa_view();
+    let take_rows = copy_staged_msa_view_into_scratch_inner(&msa_view, hoist_analytical, scratch);
+    if take_rows <= 1 {
+        return None;
+    }
+    let l_cols = anchor.len();
+    let seq_hash = SeqHash64::compute(anchor).get();
+    let msa_slice = &scratch.flat_msa[..take_rows * l_cols];
+    let ins_slice = &scratch.flat_ins[..take_rows * l_cols];
+    let analytical = hoist_analytical.then(|| {
+        let profiles = hoist_column_indel_profiles_from_flat_msa(
+            anchor,
+            msa_slice,
+            take_rows,
+            FlatMsaInsertionInput::ColumnCounts(&scratch.col_ins_counts),
+            pool.seq_neff(),
+        );
+        let r_msa = f64::from(MsaFusionContext::new_sanitized(pool.seq_neff(), 1.0).reliability());
+        OwnedVepAnalyticalMsa {
+            profiles,
+            cov_start: 0,
+            cov_end: l_cols,
+            r_msa,
+        }
+    });
+    let flat_msa_owned = msa_slice.to_vec();
+    let flat_ins_owned = ins_slice.to_vec();
+    let phylo = summarize_full_tier_phylo_msa(
+        anchor,
+        &flat_msa_owned,
+        &flat_ins_owned,
+        take_rows,
+        seq_hash,
+        Shell0AnchorPolicy::ExcludeAnchor,
+        scratch,
+    )?;
+    Some((phylo, analytical))
+}
+
 /// Extracts a Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`]
 /// live from attached `.pvault`s (pulling up to `MAX_VEP_V4_POOL_ROWS = 2,048` raw aligned rows,
 /// applying `INV-V40-POOLING-ORDER-3` + `INV-V40-LIVE-TRAIN-PARITY-9`, and hoisting row-aligned
@@ -5183,26 +5309,11 @@ pub fn extract_vault_evo_v5_features(
         return None;
     }
     with_best_vault_sequence_pool(anchor, vaults, MAX_VEP_V4_POOL_ROWS - 1, |pool| {
-        let msa_view = pool.msa_view();
-        let copied =
-            copy_staged_msa_view_up_to_cap(&msa_view, MAX_VEP_V4_POOL_ROWS, hoist_analytical)?;
-        let analytical_ins = hoist_analytical.then(|| match &copied.sampled_row_csr {
-            Some(csr) => FlatMsaInsertionInput::RowCsr {
-                row_ins_offsets: &csr.offsets,
-                row_ins_events: &csr.events,
-            },
-            None => FlatMsaInsertionInput::RowCsr {
-                row_ins_offsets: &msa_view.row_ins_offsets[..=copied.take_rows],
-                row_ins_events: msa_view.row_ins_events,
-            },
-        });
-        summarize_evo_v5_from_raw_pool(
+        summarize_evo_v5_from_staged_pool(
             anchor,
-            &copied.flat_msa,
-            &copied.flat_ins,
-            copied.take_rows,
+            pool,
             boltz_wt_gamma0,
-            analytical_ins,
+            hoist_analytical,
             mi_scratch,
         )
     })

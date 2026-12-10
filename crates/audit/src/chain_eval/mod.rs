@@ -10,8 +10,9 @@ pub(crate) mod holo_propagate;
 #[cfg(test)]
 pub(crate) use self::motifs::ExpPdbCoverageAuthority;
 pub(crate) mod motifs;
-pub(crate) mod mpnn;
 pub(crate) mod outcomes;
+pub(crate) mod pvtopo;
+pub(crate) mod pvvep;
 pub(crate) mod spine;
 #[cfg(test)]
 pub(crate) use self::spine::{
@@ -109,7 +110,7 @@ use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
     ConstructCompartmentIntent, ExtremeCTagPolicy, IsoelectricBufferAuditDto,
     MembraneNTermTopology, PredictedSpClampPolicy, SignalPeptideOverride, TopologySpanDto,
-    TopologySpanKind, compute_soluble_core_crop,
+    TopologySpanKind,
 };
 use pvault_core::epistasis::{
     BatchEvalOptions, BatchEvalResult, BatchLeaderboardMeta, BatchParentPolicy,
@@ -152,6 +153,7 @@ pub(crate) struct ChainBiologyStage1<'a> {
     pub(crate) signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub(crate) rescued_tm_spans: Vec<ConstructSpan1>,
     pub(crate) tm_3d_cache: Option<spine::Tm3dChainEvalCache<'a>>,
+    pub(crate) has_omp_beta_barrel: bool,
 }
 
 /// **Stage 2** read-only producer output: unified `0..=N` homology, clade conservation, and
@@ -187,6 +189,7 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
     pub(super) pre_resolved_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
     pub(super) core: PrecomputedChainSpineCore,
+    pub(super) pvtopo: Option<pvtopo::PvTopoSpineCache>,
     pub(super) quaternary_interface_mask: FrameMask<Construct>,
     pub(super) interchain_3d_mask: FrameMask<Construct>,
     pub(super) interchain_disulfide_mask: FrameMask<Construct>,
@@ -207,6 +210,7 @@ impl PrecomputedChainSpine {
             matched_motifs: Vec::new(),
             pre_resolved_3d: None,
             core: PrecomputedChainSpineCore::empty_short_circuit(),
+            pvtopo: None,
             quaternary_interface_mask: FrameMask::falses(seq_len),
             interchain_3d_mask: FrameMask::falses(0),
             interchain_disulfide_mask: FrameMask::falses(seq_len),
@@ -295,7 +299,8 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) seeded_unique_member_sid: Option<SeqId>,
     pub(super) spine: &'a PrecomputedChainSpine,
     pub(super) is_multi_copy_expressed_class: bool,
-    pub(super) mpnn_status: &'a pvault_query::service::MpnnRuntimeStatus,
+    pub(super) vep_status: &'a pvault_query::service::VepRuntimeStatus,
+    pub(super) topo_status: &'a pvault_query::service::TopoRuntimeStatus,
 }
 
 /// Builds a consistent short-circuit [`ChainViabilityDto`] for a `TOO_SHORT_PEPTIDE`,
@@ -346,7 +351,7 @@ pub(super) type HoistedEpistasisTuple = (
 );
 
 /// Cohesive return bundle from single-chain audit evaluation (`INV-DMS-COFACTOR-LOCK-1`,
-/// `INV-MPNN-WAVE2-BOUNDED-MEM-3`, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
+/// `INV-VEP-LANDSCAPE-REUSE-1`, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
 pub(crate) struct SingleChainAuditOutput {
     pub(crate) dto: ChainViabilityDto,
     pub(crate) summary: crate::ChainEvaluatedSummary,
@@ -355,18 +360,20 @@ pub(crate) struct SingleChainAuditOutput {
     /// Expressed-frame verified 3D cofactor-pocket mask (`len == expressed_len`, `Some` iff at
     /// least one verified 3D cofactor-coordinating/pocket residue is marked `true`).
     pub(crate) expressed_cofactor_pocket_mask: Option<Vec<bool>>,
-    pub(crate) mpnn_cache: mpnn::ChainMpnnCache,
+    pub(crate) vep_cache: pvvep::ChainVepCache,
     /// Authoritative primary 3D template handed off from `ChainStructuralModel` to downstream
-    /// `PrimaryChainMpnnHandoff` (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
+    /// `PrimaryChainVepHandoff` (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
     pub(crate) primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
+    pub(crate) primary_cluster_id: Option<ClusterId>,
     /// Flat per-residue 3D/1D site track rebased to expressed coordinates (`RM-171`).
     pub(crate) site_track: PerResidue3dSiteTrack,
 }
 
-/// Optional MPNN weights and per-chain cache handoff for primary-chain batch & DMS evaluation.
-pub(crate) struct BatchDmsMpnnInput<'a> {
-    pub(crate) models: Option<&'a pvault_query::service::MpnnModelSet>,
-    pub(crate) handoff: Option<&'a mut mpnn::PrimaryChainMpnnHandoff>,
+/// Optional `PVVEP05` model and per-chain cache handoff for primary-chain batch & DMS evaluation.
+pub(crate) struct BatchDmsVepInput<'a> {
+    pub(crate) model: Option<&'a pvault_query::service::MappedPvvepModel>,
+    pub(crate) handoff: Option<&'a mut pvvep::PrimaryChainVepHandoff>,
+    pub(crate) cargo_cofactor_pocket_mask: Option<&'a [bool]>,
 }
 
 /// Exact interval-union summary of a domainless periodic synthetic tandem repeat (`INV-4`, `P2-1`).
@@ -472,12 +479,24 @@ fn extract_expressed_sp_context(
     expressed_slice: PolypeptideSlice<'_>,
     cargo_residues: &[Residue],
     frame: CargoToExpressedFrame,
+    pvtopo: Option<&pvtopo::PvTopoSpineCache>,
 ) -> ExpressedSpContext {
+    let expressed_sp_override = pvtopo.map_or(
+        SignalPeptideOverride::Predicted,
+        pvtopo::PvTopoSpineCache::expressed_sp_override,
+    );
+    let cargo_sp_override = pvtopo.map_or(
+        SignalPeptideOverride::Predicted,
+        pvtopo::PvTopoSpineCache::sp_override,
+    );
     let expressed_bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
         expressed_slice,
-        SignalPeptideOverride::Predicted,
+        expressed_sp_override,
     );
-    let expressed_crop = compute_soluble_core_crop(expressed_slice);
+    let expressed_crop = pvault_core::biophysics::compute_soluble_core_crop_with_request(
+        &pvault_core::biophysics::SolubleCoreCropRequest::new(expressed_slice)
+            .with_sp_override(expressed_sp_override),
+    );
     let mut cleavage_pos = expressed_crop.signal_peptide_cleavage_pos;
     let mut topology_span = expressed_crop
         .topology_spans
@@ -490,7 +509,10 @@ fn extract_expressed_sp_context(
     // leader directly on the cargo N-terminus and project it into expressed coordinates.
     if !has_signal_peptide && frame.is_shifted() && !cargo_residues.is_empty() {
         let cargo_full = PolypeptideSlice::full_length(cargo_residues);
-        let cargo_crop = compute_soluble_core_crop(cargo_full);
+        let cargo_crop = pvault_core::biophysics::compute_soluble_core_crop_with_request(
+            &pvault_core::biophysics::SolubleCoreCropRequest::new(cargo_full)
+                .with_sp_override(cargo_sp_override),
+        );
         if let Some(cargo_sp_end) = cargo_crop.signal_peptide_cleavage_pos {
             has_signal_peptide = true;
             cleavage_pos = Some(frame.shift_pos(cargo_sp_end));
@@ -558,7 +580,6 @@ impl BatchParentAnchorOrigin {
 pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) batch_ref: Option<&'a [Residue]>,
     pub(crate) expressed_batch_ref: Option<&'a [Residue]>,
-    pub(crate) batch_ref_cal_span0: Option<pvault_core::types::Span0<Construct>>,
     pub(crate) dms_frame: Option<DmsConstructFrame<'a>>,
     pub(crate) parent_folded_core_cargo_span: Option<pvault_core::types::Span0<Construct>>,
     pub(crate) site_track: Option<&'a PerResidue3dSiteTrack>,
@@ -611,10 +632,18 @@ fn build_cargo_and_expressed_cleavage_options(
     } else {
         ExtremeCTagPolicy::Detect
     };
+    let cargo_sp_override = input.spine.pvtopo.as_ref().map_or(
+        SignalPeptideOverride::Predicted,
+        pvtopo::PvTopoSpineCache::sp_override,
+    );
+    let expressed_sp_override = input.spine.pvtopo.as_ref().map_or(
+        SignalPeptideOverride::Predicted,
+        pvtopo::PvTopoSpineCache::expressed_sp_override,
+    );
     let raw_large_n_fusion_tag = resolve_large_n_fusion_tag(
         input.builtin_fusion,
         expressed_slice,
-        SignalPeptideOverride::Predicted,
+        expressed_sp_override,
         &domain_arch.pre_domak_pdom().spans,
         domain_arch.domain_cover(),
     );
@@ -626,7 +655,7 @@ fn build_cargo_and_expressed_cleavage_options(
         }
     });
     let cargo_cleavage_opts = CleavageEvalOptions {
-        sp_override: SignalPeptideOverride::Predicted,
+        sp_override: cargo_sp_override,
         predicted_sp_clamp,
         non_titratable_cys_masked: 0,
         proven_mature_disulfide_bonds: 0,
@@ -638,7 +667,7 @@ fn build_cargo_and_expressed_cleavage_options(
         },
     };
     let expressed_cleavage_opts = CleavageEvalOptions {
-        sp_override: SignalPeptideOverride::Predicted,
+        sp_override: expressed_sp_override,
         predicted_sp_clamp,
         non_titratable_cys_masked: 0,
         proven_mature_disulfide_bonds: 0,
@@ -728,6 +757,7 @@ struct ClampedSpTopology<'a> {
     expressed_cleavage_opts: CleavageEvalOptions,
     rescued_tm_spans: Vec<ConstructSpan1>,
     tm_3d_cache: Option<spine::Tm3dChainEvalCache<'a>>,
+    has_omp_beta_barrel: bool,
 }
 
 #[inline]
@@ -915,6 +945,17 @@ fn evaluate_loop_sidedness_for_chain<'a>(
     Vec<pvault_core::biophysics::LoopSidednessPosterior>,
     MembraneNTermTopology,
 ) {
+    if let Some(pvtopo) = input.spine.pvtopo.as_ref() {
+        let tm_spans: Vec<ConstructSpan1> = topology_spans
+            .iter()
+            .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
+            .map(|ts| ts.span)
+            .collect();
+        return (
+            Vec::new(),
+            pvtopo.n_term_membrane_topology(&tm_spans, resolved_sp.is_active()),
+        );
+    }
     let cargo_sp_end0 = compute_cargo_local_sp_end0(frame, resolved_sp, input.chain.residues.len());
     let (base_loops, base_n_term_topo) = spine::evaluate_chain_tm_loop_sidedness_posteriors(
         &spine::ChainLoopSidednessInput {
@@ -1003,6 +1044,23 @@ fn detect_organelle_transit_conflict_span(
             &guard.input.expressed_chain.residues,
         )
         .is_some();
+    if !has_canonical_leader
+        && let Some(pvtopo) = guard.input.spine.pvtopo.as_ref()
+        && let Some(raw_mt_span) = pvtopo.organelle_transit_span()
+    {
+        if guard.frame.is_shifted() {
+            let offset0 = guard.frame.cargo_offset0();
+            let has_partner_sp = guard
+                .expressed_sp_ctx
+                .and_then(|ctx| ctx.topology_span.as_ref())
+                .is_some_and(|ts| usize::from(ts.span.start_1based()) <= offset0);
+            if !has_partner_sp {
+                return Some(guard.frame.shift_span(raw_mt_span));
+            }
+        } else {
+            return Some(raw_mt_span);
+        }
+    }
     let has_homologous_provenance = guard.input.exact_member_anchor.is_some()
         || guard.annotations.matched_seq_id.is_some()
         || guard
@@ -1108,14 +1166,19 @@ fn apply_organelle_transit_guard(
 }
 
 fn try_detect_wt_spase_i_block_on_ref(
+    topo_model: Option<&pvault_query::service::MappedPvTopoModel>,
     wt_residues: &[Residue],
     construct_residues: &[Residue],
 ) -> Option<ResolvedSignalPeptide> {
-    let wt_sp_end = pvault_core::biophysics::compute_soluble_core_crop(
-        PolypeptideSlice::full_length(wt_residues),
-    )
-    .signal_peptide_cleavage_pos?
-    .get();
+    let wt_sp_end = if let Some(model) = topo_model {
+        pvtopo::detect_wt_sp_end_with_pvtopo(model, wt_residues)?
+    } else {
+        pvault_core::biophysics::compute_soluble_core_crop(PolypeptideSlice::full_length(
+            wt_residues,
+        ))
+        .signal_peptide_cleavage_pos?
+        .get()
+    };
     let (blocked_pos, blocked_residue, cleavage_slot) =
         biology::detect_wt_anchored_spase_i_cleavage_block(
             wt_residues,
@@ -1183,7 +1246,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) {
             SignalPeptideOverride::curated_flag(false)
         } else {
-            SignalPeptideOverride::Predicted
+            spine.pvtopo.as_ref().map_or(
+                SignalPeptideOverride::Predicted,
+                pvtopo::PvTopoSpineCache::sp_override,
+            )
         };
         (clamp_outcome, clamp_policy, initial_sp_override)
     }
@@ -1277,6 +1343,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cargo_cleavage_opts,
             expressed_cleavage_opts,
             rescued_tm_spans: init_res.rescued_tm_spans,
+            has_omp_beta_barrel: init_res.has_omp_beta_barrel,
             tm_3d_cache: init_res.tm_3d_cache,
         }
     }
@@ -1309,8 +1376,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             return;
         }
+        let topo_model = self.topo_model();
         let blocked = if let Some(parent) = input.explicit_parent {
-            try_detect_wt_spase_i_block_on_ref(&parent.residues, expressed)
+            try_detect_wt_spase_i_block_on_ref(topo_model, &parent.residues, expressed)
         } else if input
             .cluster_hits
             .first()
@@ -1329,7 +1397,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 });
             wt_opt
                 .as_deref()
-                .and_then(|wt| try_detect_wt_spase_i_block_on_ref(wt, expressed))
+                .and_then(|wt| try_detect_wt_spase_i_block_on_ref(topo_model, wt, expressed))
         } else {
             None
         }
@@ -1451,9 +1519,7 @@ fn reconcile_clamped_sp_outcome(
         }
         PredictedSpClampOutcome::Unchanged => {
             if !frame.is_shifted() {
-                if signal_peptide_cleavage_pos.is_some() {
-                    bio.has_signal_peptide = true;
-                }
+                bio.has_signal_peptide = signal_peptide_cleavage_pos.is_some();
                 *resolved_sp =
                     ResolvedSignalPeptide::from_cleavage_pos(signal_peptide_cleavage_pos);
             }
@@ -1513,7 +1579,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let expressed_poly = ExpressedPolypeptide::from_parsed_chain(input.expressed_chain);
         let frame = CargoToExpressedFrame::from_fusion(input.builtin_fusion, expressed_poly.len());
         let mut expressed_sp_ctx = frame.is_shifted().then(|| {
-            extract_expressed_sp_context(expressed_poly.as_slice(), &input.chain.residues, frame)
+            extract_expressed_sp_context(
+                expressed_poly.as_slice(),
+                &input.chain.residues,
+                frame,
+                input.spine.pvtopo.as_ref(),
+            )
         });
         let (domain_arch, annotations, raw_cofactor_hints, mut resolved_sp, mut bio) =
             self.resolve_chain_stage2_architecture_and_sp(input, expressed_sp_ctx.as_ref());
@@ -1525,6 +1596,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cargo_cleavage_opts,
             expressed_cleavage_opts,
             rescued_tm_spans,
+            has_omp_beta_barrel,
             tm_3d_cache,
         } = self.resolve_clamped_sp_cleavage_and_topology(
             input,
@@ -1558,6 +1630,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 signal_peptide_cleavage_pos,
                 rescued_tm_spans,
                 tm_3d_cache,
+                has_omp_beta_barrel,
             },
             Stage1ClusterMetadata {
                 annotations,
@@ -1576,47 +1649,48 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // cluster-derived annotations/cofactor hints off into Stage 2 (`INV-P0-3-STAGE2-ANCHOR-SSOT-1`).
         let (stage1, stage1_meta) = self.evaluate_chain_biology_stage1(input);
 
-        // Shared per-chain MPNN cache initialized once with `.p3d` BioAssembly 1 reader and
-        // monomer exogenous-partner filter (`RM-162`/`RM-164`/`RM-165`,
+        // Shared per-chain `PVVEP05` landscape & `.p3d` BioAssembly 1 cache initialized once with
+        // monomer exogenous-partner filter (`INV-VEP-LANDSCAPE-REUSE-1`,
         // `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
         let partner_filter = if input.stoichiometry.is_multimer() {
             pvault_query::service::structure3d::AssemblyPartnerFilter::IncludeAllAssembly1Partners
         } else {
             pvault_query::service::structure3d::AssemblyPartnerFilter::ExcludeCrossSpeciesPartners
         };
-        let mut mpnn_cache = mpnn::ChainMpnnCache::with_p3d_and_policy(
+        let mut vep_cache = pvvep::ChainVepCache::with_p3d_and_policy(
             self.0.structure_vault().cloned(),
             self.active_taxonomy_arc(),
             partner_filter,
         );
 
         // Stage 2: unified `0..=N` homology, `ResolvedClusterAnchor` SSOT, clade conservation
-        // (`RW-12` `neff` SSOT), & fitness.
+        // (`RW-12` `neff` SSOT), & `PVVEP05` fitness.
         let stage2 =
-            self.evaluate_chain_homology_stage2(input, &stage1, stage1_meta, &mut mpnn_cache);
+            self.evaluate_chain_homology_stage2(input, &stage1, stage1_meta, &mut vep_cache);
 
         // Stage 3: reordered 3.1 Admission + Holo + `.pdom` Backfill + `resolved_3d_mask` ->
         // 3.2 4-Layer 3D Cropping -> 3.3 Unified `0..=N` Surface, Cys & PROSS/SERp Rescue (`RW-6`).
-        let stage3 = self.evaluate_chain_structure_stage3(input, &stage1, &stage2, &mut mpnn_cache);
+        let stage3 = self.evaluate_chain_structure_stage3(input, &stage1, &stage2, &mut vep_cache);
 
         // Stage 4: frame rebasing, expressed buffers, motifs, orthologs, & diagnostics adapter.
-        self.finalize_single_chain_stage4(input, stage1, stage2, stage3, mpnn_cache)
+        self.finalize_single_chain_stage4(input, stage1, stage2, stage3, vep_cache)
     }
 }
 
-/// Resolves de novo 1D upstream signal-peptide state and summary biophysics strictly from
-/// sequence physics (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`: no silent Swiss-Prot curated SP or
-/// cytoplasmic N-terminal suppression overrides).
+/// Resolves de novo upstream signal-peptide state and summary biophysics (`PVTOPO01 v2` primary
+/// when attached, 1D HMM fallback strictly under `--allow-no-topo`;
+/// `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 fn resolve_upstream_signal_peptide_and_bio(
     input: &SingleChainAuditInput<'_>,
     expressed_sp_ctx: Option<&ExpressedSpContext>,
 ) -> (ResolvedSignalPeptide, BiophysicsSummaryDto) {
     let cargo_slice = input.chain.as_polypeptide_slice();
     let spine = input.spine;
-    let raw_bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
-        cargo_slice,
+    let sp_override = spine.pvtopo.as_ref().map_or(
         SignalPeptideOverride::Predicted,
+        pvtopo::PvTopoSpineCache::sp_override,
     );
+    let raw_bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(cargo_slice, sp_override);
     if let Some(sp_ctx) = expressed_sp_ctx {
         return (
             ResolvedSignalPeptide::from_cleavage_pos(sp_ctx.cleavage_pos),
@@ -1793,7 +1867,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         mut stage1: ChainBiologyStage1<'a>,
         mut stage2: ChainHomologyStage2,
         mut stage3: ChainStructureStage3,
-        mpnn_cache: mpnn::ChainMpnnCache,
+        vep_cache: pvvep::ChainVepCache,
     ) -> SingleChainAuditOutput {
         let target_cid = input.cluster_pin.cluster_id().or_else(|| {
             stage2
@@ -1856,7 +1930,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 buf_state,
                 bayesian_evidence,
                 raw_membrane_n_term_topology,
-                mpnn_cache,
+                vep_cache,
                 hoisted,
                 domains_and_linkers,
                 motifs,
@@ -1958,7 +2032,7 @@ struct Stage4ResolvedBundle {
     buf_state: ChainNeffAndBufferState,
     bayesian_evidence: ChainBayesianEvidence,
     raw_membrane_n_term_topology: MembraneNTermTopology,
-    mpnn_cache: mpnn::ChainMpnnCache,
+    vep_cache: pvvep::ChainVepCache,
     hoisted: Option<HoistedEpistasisTuple>,
     domains_and_linkers: super::linkers_orthologs::ChainDomainsAndLinkers,
     motifs: motifs::PartitionedChainMotifs,
@@ -2281,7 +2355,7 @@ pub(crate) fn emit_expressed_aligned_core_mutation_events(
 
 /// Pure reconciliation kernel shared by [`reconcile_single_construct_covalent_ptm_gap`] and unit
 /// tests: updates `summary` and `verdict` in lockstep when aligned substitutions hit
-/// `COVALENT_PTM_CHROMOPHORE` without erasing finite `mpnn_3d_delta_e` across internal deletions
+/// `COVALENT_PTM_CHROMOPHORE` without erasing finite `struct3d_delta_e` across internal deletions
 /// or mixed non-chromophore edits (`A6`, `INV-W4A-3`).
 pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
     expressed: &[Residue],
@@ -2319,10 +2393,12 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
             Site1dFlags::COVALENT_PTM_CHROMOPHORE,
         )
     {
-        summary.mpnn_3d_delta_e = None;
+        summary.struct3d_delta_e = None;
     }
-    let fitness_source = summary.fitness_source.unwrap_or(FitnessSource::MsaOnly);
-    let msa_total_delta_e = (fitness_source != FitnessSource::Mpnn3dOnly
+    let fitness_source = summary
+        .fitness_source
+        .unwrap_or(FitnessSource::AnalyticalMsaFallback);
+    let msa_total_delta_e = (fitness_source != FitnessSource::Pvvep3dOnly
         && summary.delta_e_indep.is_finite())
     .then(|| {
         let epi = if summary.delta_e_epistatic.is_finite() {
@@ -2336,7 +2412,7 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
         MutationalEffectClassInput {
             composite_score: summary.delta_e_total,
             msa_total_delta_e,
-            mpnn_3d_delta_e: summary.mpnn_3d_delta_e,
+            struct3d_delta_e: summary.struct3d_delta_e,
             fitness_source,
             guards,
         },
@@ -2508,10 +2584,7 @@ fn assemble_stage4_chain_output(
         &mut stage2.fitness_outcome,
     );
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
-        (
-            &input.chain.residues,
-            input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
-        ),
+        (&input.chain.residues, stage1.has_omp_beta_barrel),
         (&stage1.bio, stage1.resolved_sp),
         &mut stage2,
         &mut stage3,
@@ -2551,6 +2624,10 @@ fn assemble_stage4_chain_output(
         input.spine.has_shared_3d_co_complex,
     );
     let annotations = stage2.anchor.take_annotations();
+    let primary_cluster_id = input
+        .cluster_pin
+        .cluster_id()
+        .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
     let (dto, summary, diagnostics, site_track) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
@@ -2583,8 +2660,9 @@ fn assemble_stage4_chain_output(
         diagnostics,
         hoisted: bundle.hoisted,
         expressed_cofactor_pocket_mask,
-        mpnn_cache: bundle.mpnn_cache,
+        vep_cache: bundle.vep_cache,
         primary_3d,
+        primary_cluster_id,
         site_track,
     }
 }
@@ -2821,6 +2899,22 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
         .is_some()
     {
         return None;
+    }
+    if let Some(pvtopo) = input.spine.pvtopo.as_ref() {
+        let use_expressed = input.expressed_chain.residues != input.chain.residues;
+        let sp_post = pvtopo.sp_vs_tm1_posterior(use_expressed);
+        let raw_has_sp = if use_expressed {
+            pvtopo
+                .expressed_leader_pred
+                .as_ref()
+                .map_or_else(|| pvtopo.has_sec_spi(), |e| e.cleavage_end0.is_some())
+        } else {
+            pvtopo.has_sec_spi()
+        };
+        let sp_retracted_or_blocked = !resolved_sp.is_active()
+            && (raw_has_sp
+                || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
+        return (!sp_retracted_or_blocked).then_some(sp_post);
     }
     let sp_bundle = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
         input.expressed_chain.as_polypeptide_slice(),
@@ -3101,7 +3195,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             coiled_coils: stage1.bio.coiled_coils,
             residues: chain_slice.residues(),
             has_omp_beta_barrel_pdom: final_pdom.family_summary.has_outer_membrane_beta_barrel(),
-            has_omp_beta_barrel_3d: input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+            has_omp_beta_barrel_3d: stage1.has_omp_beta_barrel,
             compartment_flags,
         });
         let ig_cues = [
@@ -3132,7 +3226,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         input: &SingleChainAuditInput<'_>,
         stage1: &ChainBiologyStage1<'_>,
         stage2: &ChainHomologyStage2,
-        mpnn_cache: &mut mpnn::ChainMpnnCache,
+        vep_cache: &mut pvvep::ChainVepCache,
     ) -> ChainStructureStage3 {
         let chain_slice = input.chain.as_polypeptide_slice();
         let query = input.query;
@@ -3176,7 +3270,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     query.dms_span.is_some(),
                 ),
             },
-            mpnn_cache,
+            vep_cache,
         );
 
         ChainStructureStage3 {
@@ -3296,10 +3390,10 @@ fn build_batch_dms_skipped_outcomes(
         if primary_chain.and_then(|c| c.cluster_id).is_none() && !is_empty_where {
             // INV-P2-2-ORPHAN-DMS-NO-SILENT-PASS-1: an explicit `scan_mutagenesis_span` request
             // on an orphan or Stage-2 demoted unaligned construct that cannot be scored by either
-            // MSA or ProteinMPNN 3D must escalate to `Warning: DMS_WINDOW_UNALIGNED` rather than
-            // returning a silent `PASS`, distinguishing missing 3D templates from unavailable MPNN.
+            // MSA or `PVVEP05` 3D must escalate to `Warning: DMS_WINDOW_UNALIGNED` rather than
+            // returning a silent `PASS`, distinguishing missing 3D templates from unavailable VEP.
             let origin = if primary_chain.is_some_and(|c| c.surface_audit.is_some()) {
-                DmsWindowUnalignedOrigin::OrphanMpnn3dUnavailable { reason }
+                DmsWindowUnalignedOrigin::OrphanVep3dUnavailable { reason }
             } else {
                 DmsWindowUnalignedOrigin::OrphanNoHomologOrTemplate { reason }
             };
@@ -3326,7 +3420,6 @@ fn evaluate_optional_hoisted_batch(
     h_table: &HoistedClusterEpistasisTable,
     residues: BatchDmsResidues<'_>,
     query: &ConstructAuditQuery<'_>,
-    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'_>>,
     indel_3d_ctx: Option<pvault_core::epistasis::Indel3dContext<'_>>,
 ) -> anyhow::Result<(
     Option<BatchLeaderboardMeta>,
@@ -3335,34 +3428,168 @@ fn evaluate_optional_hoisted_batch(
     let Some(seqs) = query.batch_construct_seqs.filter(|s| !s.is_empty()) else {
         return Ok((None, None));
     };
-    let batch_opts = build_batch_eval_options(h_table, residues, query, mpnn_ctx, indel_3d_ctx);
+    let batch_opts = build_batch_eval_options(h_table, residues, query, indel_3d_ctx);
     let BatchEvalResult { meta, entries } =
         h_table.evaluate_construct_batch_with_options(seqs, batch_opts)?;
     Ok((Some(meta), Some(entries)))
 }
 
-fn batch_should_route_to_mpnn_3d_only(
+fn has_usable_msa_for_batch_dms(
     hoisted: Option<&HoistedClusterEpistasisTable>,
     primary_chain: Option<&ChainViabilityDto>,
 ) -> bool {
-    let msa_unavailable = hoisted.is_none_or(|h| h.sampled_rows < 2);
-    let primary_routed_mpnn_only = primary_chain
+    let msa_available = hoisted.is_some_and(|h| h.sampled_rows >= 2);
+    let primary_routed_3d_only = primary_chain
         .and_then(|c| c.construct_fitness.as_ref())
         .and_then(|f| f.fitness_source)
-        == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
-    msa_unavailable || primary_routed_mpnn_only
+        == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
+    msa_available && !primary_routed_3d_only
+}
+
+fn resolve_batch_ref_residues<'a>(
+    residues: BatchDmsResidues<'a>,
+    handoff: Option<&'a pvvep::PrimaryChainVepHandoff>,
+    hoisted: Option<&'a HoistedClusterEpistasisTable>,
+) -> Option<&'a [Residue]> {
+    residues
+        .batch_ref
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            handoff
+                .and_then(|h| (!h.cargo_residues.is_empty()).then_some(h.cargo_residues.as_slice()))
+        })
+        .or_else(|| hoisted.map(|h| h.centroid_residues.as_slice()))
+        .or_else(|| {
+            handoff
+                .and_then(|h| h.primary_3d.as_deref())
+                .map(PrecomputedCluster3d::active_3d_residues)
+        })
+        .filter(|r| !r.is_empty())
+}
+
+struct PvvepStage4LandscapeCtx<'a, S: VaultStorage> {
+    model: &'a pvault_query::service::MappedPvvepModel,
+    handoff: &'a mut pvvep::PrimaryChainVepHandoff,
+    msa_ctx: Option<pvvep::PvvepMsaStageCtx<'a, S>>,
+    cargo_cofactor_pocket_mask: Option<&'a [bool]>,
+    allow_msa: bool,
+    allow_3d: bool,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    pub(super) fn evaluate_optional_batch_and_dms_with_cofactor_locks(
+    fn try_evaluate_pvvep_batch_and_dms(
         residues: BatchDmsResidues<'_>,
-        cargo_cofactor_pocket_mask: Option<&[bool]>,
+        hoisted: Option<&HoistedClusterEpistasisTable>,
+        primary_chain: Option<&ChainViabilityDto>,
+        query: &ConstructAuditQuery<'_>,
+        dms_top_k: usize,
+        vep_ctx: &mut PvvepStage4LandscapeCtx<'_, S>,
+    ) -> anyhow::Result<Option<BatchAndDmsEvalOutcome>> {
+        let Some(ref_residues) =
+            resolve_batch_ref_residues(residues, Some(vep_ctx.handoff), hoisted)
+                .map(<[Residue]>::to_vec)
+        else {
+            return Ok(None);
+        };
+        let p3d_arc = vep_ctx.handoff.primary_3d.clone();
+        let p3d_opt = p3d_arc.as_deref();
+        let Some(landscape) =
+            vep_ctx
+                .handoff
+                .vep_cache
+                .get_or_build_landscape(&pvvep::PvvepLandscapeRequest {
+                    model: vep_ctx.model,
+                    ref_residues: &ref_residues,
+                    p3d: p3d_opt,
+                    msa_ctx: vep_ctx.msa_ctx.as_ref(),
+                    allow_msa: vep_ctx.allow_msa,
+                    allow_3d: vep_ctx.allow_3d && p3d_opt.is_some(),
+                })
+        else {
+            return Ok(None);
+        };
+
+        let is_explicit_parent_anchor =
+            BatchParentAnchorOrigin::from_query(query) == BatchParentAnchorOrigin::ExplicitParent;
+        let (batch_leaderboard_meta, batch_leaderboard) =
+            if let Some(seqs) = query.batch_construct_seqs.filter(|s| !s.is_empty()) {
+                match pvvep::evaluate_pvvep_batch_leaderboard(&pvvep::PvvepBatchEvalInput {
+                    landscape: &landscape,
+                    query,
+                    seqs,
+                    expressed_parent_residues: residues.expressed_batch_ref,
+                    site_track: residues.site_track,
+                    invalid_entry_indices: residues.invalid_entry_indices,
+                    is_explicit_parent_anchor,
+                    hoisted_for_ultraconserved: hoisted,
+                })? {
+                    Some((meta, entries)) => (Some(meta), Some(entries)),
+                    None => {
+                        // DivergentOrtholog clade batch: fall back to analytical MSA clade table
+                        // when usable MSA exists.
+                        if vep_ctx.allow_msa
+                            && let Some(h_table) = hoisted
+                        {
+                            let indel_3d_bundle = p3d_opt.and_then(|p3d| {
+                                pvvep::prepare_indel_3d_bundle(
+                                    h_table,
+                                    &ref_residues,
+                                    p3d,
+                                    &mut vep_ctx.handoff.vep_cache,
+                                )
+                            });
+                            evaluate_optional_hoisted_batch(
+                                h_table,
+                                residues,
+                                query,
+                                indel_3d_bundle
+                                    .as_ref()
+                                    .map(pvvep::PreparedIndel3dBundle::as_context),
+                            )?
+                        } else {
+                            (None, None)
+                        }
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+        let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
+        let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
+            query.dms_span,
+            primary_chain.map(|c| c.chain_id),
+            |span| {
+                scan_pvvep_windowed_dms_in_frame(
+                    &landscape,
+                    residues.dms_frame,
+                    span,
+                    dms_top_k,
+                    vep_ctx.cargo_cofactor_pocket_mask,
+                    redox_regime,
+                    vep_ctx,
+                )
+            },
+        )?;
+
+        Ok(Some(BatchAndDmsEvalOutcome {
+            batch_leaderboard_meta,
+            batch_leaderboard,
+            dms_window,
+            diag_outcomes,
+        }))
+    }
+
+    pub(super) fn evaluate_optional_batch_and_dms_with_cofactor_locks(
+        self,
+        residues: BatchDmsResidues<'_>,
         hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
         vault_depth: VaultDepthClass,
-        mut mpnn: BatchDmsMpnnInput<'_>,
+        mut vep: BatchDmsVepInput<'_>,
     ) -> anyhow::Result<BatchAndDmsEvalOutcome> {
+        let cargo_cofactor_pocket_mask = vep.cargo_cofactor_pocket_mask;
         if query.batch_construct_seqs.is_none() && query.dms_span.is_none() {
             return Ok(BatchAndDmsEvalOutcome::default());
         }
@@ -3379,24 +3606,54 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .dms_top_k
             .unwrap_or(query.top_k)
             .clamp(1, usize::from(MAX_DMS_WINDOW_COLS) * 19);
-
         let sampled_rows = hoisted.map_or(0, |h| h.sampled_rows);
-        let Some(h_table) =
-            hoisted.filter(|_| !batch_should_route_to_mpnn_3d_only(hoisted, primary_chain))
-        else {
-            // Mode 2 (`Mpnn3dOnly`): score orphan / shallow-clade batch & DMS via ProteinMPNN
-            // whenever a `.p3d` template (`<= 2_048 aa`) and `ProteinMPNN` weights are available.
-            if let Some(outcome) = try_evaluate_orphan_mpnn_3d_batch_and_dms(
-                residues,
+        let usable_msa = has_usable_msa_for_batch_dms(hoisted, primary_chain);
+
+        // Single-authority Stage 3 -> Stage 4 3D admission (`INV-COH-41-ORPHAN-CLUSTER-DMS-EXCLUSIVITY-1`):
+        // if an evaluated orphan chain rejected its candidate partial `.p3d` fragment under Stage 3
+        // (`surface_audit.is_none()`), or WHERE matched 0 sequences, abstain from orphan 3D scoring.
+        let blocked_orphan_3d = query
+            .candidate_seqs
+            .is_some_and(roaring::RoaringBitmap::is_empty)
+            || (!usable_msa
+                && primary_chain
+                    .is_some_and(|ch| ch.cluster_id.is_none() && ch.surface_audit.is_none()));
+
+        if !blocked_orphan_3d
+            && let (Some(model), Some(handoff)) = (vep.model, vep.handoff.as_deref_mut())
+        {
+            let msa_ctx = usable_msa.then(|| pvvep::PvvepMsaStageCtx {
+                reader: self.reader(),
+                env_vaults: &[],
+                primary_cluster_id: handoff.primary_cluster_id,
+                filtered_seqs: query.candidate_seqs,
+                pinned_seq_id: None,
+                pass2_policy: pvault_query::service::EpistasisPoolPass2Policy::default(),
+                precomputed_primary_hits: None,
+            });
+            let mut vep_ctx = PvvepStage4LandscapeCtx {
+                model,
+                handoff,
+                msa_ctx,
                 cargo_cofactor_pocket_mask,
+                allow_msa: usable_msa,
+                allow_3d: true,
+            };
+            if let Some(outcome) = Self::try_evaluate_pvvep_batch_and_dms(
+                residues,
+                hoisted,
                 primary_chain,
                 query,
                 dms_top_k,
-                mpnn.models,
-                mpnn.handoff.as_deref_mut(),
+                &mut vep_ctx,
             )? {
                 return Ok(outcome);
             }
+        }
+
+        // Analytical MSA fallback strictly when `--allow-no-vep` is set or `PVVEP05` abstained
+        // (`> MAX_VEP_SEQ_LEN`), provided a usable cluster MSA exists.
+        let Some(h_table) = hoisted.filter(|_| usable_msa) else {
             return Ok(BatchAndDmsEvalOutcome {
                 batch_leaderboard_meta: None,
                 batch_leaderboard: None,
@@ -3410,35 +3667,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
         };
 
-        let (mpnn_bundle, geom_only_indel_3d) = prepare_batch_mpnn_and_indel_3d_bundles(
-            h_table,
-            residues.batch_ref,
-            residues.batch_ref_cal_span0,
-            &mut mpnn,
-        );
-        let mpnn_ctx = mpnn_bundle
+        let geom_only_indel_3d =
+            prepare_analytical_indel_3d_bundle(h_table, residues.batch_ref, &mut vep);
+        let indel_3d_ctx = geom_only_indel_3d
             .as_ref()
-            .map(mpnn::PreparedBatchMpnnBundle::as_batch_context);
-        let indel_3d_ctx = mpnn_bundle
-            .as_ref()
-            .map(mpnn::PreparedBatchMpnnBundle::as_indel_3d_context)
-            .or_else(|| {
-                geom_only_indel_3d
-                    .as_ref()
-                    .map(mpnn::PreparedIndel3dBundle::as_context)
-            });
+            .map(pvvep::PreparedIndel3dBundle::as_context);
 
         let (batch_leaderboard_meta, batch_leaderboard) =
-            evaluate_optional_hoisted_batch(h_table, residues, query, mpnn_ctx, indel_3d_ctx)?;
-        // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `run_windowed_dms_in_frame` aligns strictly
-        // the tag-masked mature cargo slice against the centroid while accepting and reporting
-        // coordinates in the submitted expressed-construct frame (`1..=L_exp`), recording
-        // `BatchDmsDiagOutcome::DmsWindowUnaligned` when the requested span lies inside a tag.
+            evaluate_optional_hoisted_batch(h_table, residues, query, indel_3d_ctx)?;
         let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
-        let primary_3d = mpnn
-            .handoff
-            .as_deref()
-            .and_then(|h| h.primary_3d.as_deref());
         let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
             query.dms_span,
             primary_chain.map(|c| c.chain_id),
@@ -3449,8 +3686,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     span,
                     dms_top_k,
                     cargo_cofactor_pocket_mask,
-                    mpnn_ctx,
-                    (primary_3d, redox_regime),
+                    redox_regime,
                 )
             },
         )?;
@@ -3463,40 +3699,64 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+fn scan_pvvep_windowed_dms_in_frame<S: VaultStorage>(
+    base_landscape: &std::sync::Arc<pvvep::PvvepProteinLandscape>,
+    dms_frame: Option<DmsConstructFrame<'_>>,
+    span: ConstructSpan1,
+    dms_top_k: usize,
+    cargo_cofactor_pocket_mask: Option<&[bool]>,
+    redox_regime: pvault_core::epistasis::CompartmentRedoxRegime,
+    vep_ctx: &mut PvvepStage4LandscapeCtx<'_, S>,
+) -> anyhow::Result<WindowedDmsReport> {
+    let empty_source = Some(base_landscape.fitness_source);
+    run_windowed_dms_in_frame(
+        dms_frame,
+        span,
+        empty_source,
+        |cargo_slice, local_start, local_end| {
+            let active_landscape = match cargo_slice {
+                Some(cargo) if cargo != base_landscape.ref_residues.as_slice() => {
+                    let p3d_opt = vep_ctx.handoff.primary_3d.as_deref();
+                    vep_ctx
+                        .handoff
+                        .vep_cache
+                        .get_or_build_landscape(&pvvep::PvvepLandscapeRequest {
+                            model: vep_ctx.model,
+                            ref_residues: cargo,
+                            p3d: p3d_opt,
+                            msa_ctx: vep_ctx.msa_ctx.as_ref(),
+                            allow_msa: vep_ctx.allow_msa,
+                            allow_3d: vep_ctx.allow_3d && p3d_opt.is_some(),
+                        })
+                        .unwrap_or_else(|| std::sync::Arc::clone(base_landscape))
+                }
+                _ => std::sync::Arc::clone(base_landscape),
+            };
+            pvvep::scan_pvvep_windowed_dms(
+                &active_landscape,
+                local_start,
+                local_end,
+                dms_top_k,
+                cargo_slice.and(cargo_cofactor_pocket_mask),
+                redox_regime,
+            )
+        },
+    )
+}
+
 fn scan_hoisted_windowed_dms_in_frame(
     h_table: &HoistedClusterEpistasisTable,
     residues: BatchDmsResidues<'_>,
     span: ConstructSpan1,
     dms_top_k: usize,
     cargo_cofactor_pocket_mask: Option<&[bool]>,
-    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'_>>,
-    (primary_3d, redox_regime): (
-        Option<&PrecomputedCluster3d>,
-        pvault_core::epistasis::CompartmentRedoxRegime,
-    ),
+    redox_regime: pvault_core::epistasis::CompartmentRedoxRegime,
 ) -> anyhow::Result<WindowedDmsReport> {
     run_windowed_dms_in_frame(
         residues.dms_frame,
         span,
         None,
         |cargo_slice, local_start, local_end| {
-            let needs_reproj = cargo_slice.is_some_and(|c| residues.batch_ref != Some(c));
-            let owned_cargo_to_atom = if needs_reproj {
-                cargo_slice
-                    .zip(mpnn_ctx)
-                    .zip(primary_3d)
-                    .map(|((cargo, ctx), p3d)| {
-                        project_cargo_to_p3d_atoms(cargo, p3d, ctx.ddg_log_odds.len())
-                    })
-            } else {
-                None
-            };
-            let aligned_mpnn_ctx = mpnn_ctx.map(|mut ctx| {
-                if needs_reproj {
-                    ctx.ref_to_mpnn_atom = owned_cargo_to_atom.as_deref();
-                }
-                ctx
-            });
             h_table.scan_windowed_dms_with_safety(
                 cargo_slice,
                 local_start,
@@ -3504,7 +3764,6 @@ fn scan_hoisted_windowed_dms_in_frame(
                 dms_top_k,
                 pvault_core::epistasis::WindowedDmsScanOptions {
                     extra_locked_construct_mask: cargo_slice.and(cargo_cofactor_pocket_mask),
-                    mpnn_context: aligned_mpnn_ctx,
                     redox_regime,
                 },
             )
@@ -3567,59 +3826,23 @@ fn build_explicit_pin_mismatch_batch_dms_outcome(
     }
 }
 
-fn prepare_batch_mpnn_and_indel_3d_bundles(
+fn prepare_analytical_indel_3d_bundle(
     h_table: &HoistedClusterEpistasisTable,
     batch_ref: Option<&[Residue]>,
-    batch_ref_cal_span0: Option<pvault_core::types::Span0<Construct>>,
-    mpnn: &mut BatchDmsMpnnInput<'_>,
-) -> (
-    Option<mpnn::PreparedBatchMpnnBundle>,
-    Option<mpnn::PreparedIndel3dBundle>,
-) {
-    // Mode 1 (`MsaPlusMpnn3d`): condition ProteinMPNN once on `Q_overlaid` (falling back to
-    // centroid when no explicit primary sequence was supplied) and share across batch + DMS.
-    let has_explicit_batch_ref = batch_ref.is_some_and(|r| !r.is_empty());
+    vep: &mut BatchDmsVepInput<'_>,
+) -> Option<pvvep::PreparedIndel3dBundle> {
     let batch_ref_seq = batch_ref
         .filter(|r| !r.is_empty())
         .unwrap_or(&h_table.centroid_residues);
-    let cal_span0 = has_explicit_batch_ref
-        .then_some(batch_ref_cal_span0)
-        .flatten();
-    let mpnn_bundle = mpnn.models.and_then(|models| {
-        let handoff = mpnn.handoff.as_mut()?;
-        let p3d = handoff.primary_3d.as_deref()?;
-        mpnn::prepare_batch_mpnn_bundle(
-            h_table,
-            batch_ref_seq,
-            cal_span0,
-            p3d,
-            models,
-            &mut handoff.mpnn_cache,
-        )
-    });
-    let geom_only_indel_3d = if mpnn_bundle.is_none() {
-        mpnn.handoff.as_mut().and_then(|handoff| {
-            let p3d = handoff.primary_3d.as_deref()?;
-            mpnn::prepare_indel_3d_bundle(
-                h_table,
-                batch_ref_seq,
-                p3d,
-                None,
-                false,
-                &mut handoff.mpnn_cache,
-            )
-        })
-    } else {
-        None
-    };
-    (mpnn_bundle, geom_only_indel_3d)
+    let handoff = vep.handoff.as_mut()?;
+    let p3d = handoff.primary_3d.as_deref()?;
+    pvvep::prepare_indel_3d_bundle(h_table, batch_ref_seq, p3d, &mut handoff.vep_cache)
 }
 
 fn build_batch_eval_options<'a>(
     h_table: &HoistedClusterEpistasisTable,
     residues: BatchDmsResidues<'a>,
     query: &ConstructAuditQuery<'_>,
-    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
     indel_3d_ctx: Option<pvault_core::epistasis::Indel3dContext<'a>>,
 ) -> BatchEvalOptions<'a> {
     let anchor_origin = BatchParentAnchorOrigin::from_query(query);
@@ -3644,7 +3867,6 @@ fn build_batch_eval_options<'a>(
             BatchEvalOptions {
                 parent_policy,
                 reference_envelope: h_table.aligned_centroid_envelope(parent),
-                mpnn_context: mpnn_ctx,
                 indel_3d_context: indel_3d_ctx,
                 parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(|span| {
                     project_cargo_span_to_centroid_cols(parent, &h_table.centroid_residues, span)
@@ -3658,7 +3880,6 @@ fn build_batch_eval_options<'a>(
             }
         }
         None => BatchEvalOptions {
-            mpnn_context: mpnn_ctx,
             indel_3d_context: indel_3d_ctx,
             site_track: residues.site_track,
             expressed_parent_residues: residues.expressed_batch_ref,
@@ -3669,207 +3890,6 @@ fn build_batch_eval_options<'a>(
             ..BatchEvalOptions::default()
         },
     }
-}
-
-#[derive(Copy, Clone)]
-struct OrphanMpnnBatchInputs<'a> {
-    buried_mask: &'a [bool],
-    indel_3d_sites: &'a [pvault_core::epistasis::Indel3dAtomSite],
-    atom_reliability: &'a [pvault_core::epistasis::SiteFusionReliability],
-    cofactor_blind_mask: &'a [bool],
-    template_mismatch_mask: &'a [bool],
-    mpnn_model: &'static str,
-}
-
-fn eval_orphan_mpnn_batch_leaderboard(
-    query: &ConstructAuditQuery<'_>,
-    residues: BatchDmsResidues<'_>,
-    ref_residues: &[Residue],
-    ref_to_atom: &[Option<usize>],
-    ddg_log_odds: &[[f32; 20]],
-    inputs: OrphanMpnnBatchInputs<'_>,
-) -> anyhow::Result<(
-    Option<BatchLeaderboardMeta>,
-    Option<Vec<ConstructBatchRankEntry>>,
-)> {
-    let Some(seqs) = query.batch_construct_seqs.filter(|s| !s.is_empty()) else {
-        return Ok((None, None));
-    };
-    let mpnn_core_span = residues
-        .batch_ref
-        .is_some_and(|r| r == ref_residues)
-        .then_some(residues.parent_folded_core_cargo_span)
-        .flatten();
-    let mut res = pvault_core::epistasis::evaluate_mpnn_3d_only_batch_with_3d_options(
-        ref_residues,
-        ref_to_atom,
-        ddg_log_odds,
-        seqs,
-        pvault_core::epistasis::Mpnn3dOnlyOptions {
-            buried_core_atom_mask: (!inputs.buried_mask.is_empty()).then_some(inputs.buried_mask),
-            parent_folded_core_span: mpnn_core_span,
-            indel_3d_sites: Some(inputs.indel_3d_sites),
-            atom_reliability: Some(inputs.atom_reliability),
-            model_label: Some(inputs.mpnn_model),
-            site_track: residues.site_track,
-            expressed_parent_residues: residues.expressed_batch_ref,
-            invalid_entry_indices: residues.invalid_entry_indices,
-            site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext {
-                cofactor_blind_mpnn_atom_mask: (!inputs.cofactor_blind_mask.is_empty())
-                    .then_some(inputs.cofactor_blind_mask),
-                template_mismatch_mpnn_atom_mask: (!inputs.template_mismatch_mask.is_empty())
-                    .then_some(inputs.template_mismatch_mask),
-                redox_regime: pvault_core::epistasis::CompartmentRedoxRegime::ReducingCytosol,
-            },
-            explicit_edits: residues.explicit_edits,
-            disulfide_redox: pvault_core::epistasis::DisulfideRedoxState::from_oxidizing(
-                query.intent != ConstructCompartmentIntent::Cytosolic,
-            ),
-        },
-    )?;
-    res.meta.mpnn_model = Some(inputs.mpnn_model.to_owned());
-    Ok((Some(res.meta), Some(res.entries)))
-}
-
-fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
-    residues: BatchDmsResidues<'_>,
-    cargo_cofactor_pocket_mask: Option<&[bool]>,
-    primary_chain: Option<&ChainViabilityDto>,
-    query: &ConstructAuditQuery<'_>,
-    dms_top_k: usize,
-    mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-    mpnn_handoff: Option<&mut mpnn::PrimaryChainMpnnHandoff>,
-) -> anyhow::Result<Option<BatchAndDmsEvalOutcome>> {
-    // Single-authority Stage 3 -> Stage 4 3D admission (`INV-COH-41-ORPHAN-CLUSTER-DMS-EXCLUSIVITY-1`):
-    // if an evaluated orphan chain rejected its candidate partial `.p3d` fragment under Stage 3
-    // `has_sufficient_surface_3d_coverage` (`surface_audit.is_none()`, emitting `Surface3dSkipped`
-    // and `OrphanUnverifiedNovelFold`), abstain from orphan `Mpnn3dOnly` scoring against that
-    // rejected fragment so `dms_window`, `OrphanUnverifiedNovelFold`, and `DMS_WINDOW_UNALIGNED`
-    // stay 100% mutually consistent.
-    if query
-        .candidate_seqs
-        .is_some_and(roaring::RoaringBitmap::is_empty)
-        || primary_chain.is_some_and(|ch| ch.cluster_id.is_none() && ch.surface_audit.is_none())
-    {
-        return Ok(None);
-    }
-    let (Some(models), Some(handoff)) = (mpnn_models, mpnn_handoff) else {
-        return Ok(None);
-    };
-    let Some(p3d) = handoff.primary_3d.as_deref() else {
-        return Ok(None);
-    };
-    if p3d.atoms0.is_empty() || p3d.atoms0.len() > pvault_3d::mpnn::MAX_MPNN_RESIDUES {
-        return Ok(None);
-    }
-    let ref_residues = residues
-        .batch_ref
-        .filter(|r| !r.is_empty())
-        .or_else(|| {
-            (!handoff.cargo_residues.is_empty()).then_some(handoff.cargo_residues.as_slice())
-        })
-        .unwrap_or_else(|| p3d.active_3d_residues());
-    let Some(ctx) = mpnn::prepare_conditioned_ref_context(
-        p3d,
-        ref_residues,
-        None,
-        Some(models),
-        mpnn::ConditionedMpnnMode::Required,
-        &mut handoff.mpnn_cache,
-    ) else {
-        return Ok(None);
-    };
-    let Some(ddg_out) = ctx.ddg_out else {
-        return Ok(None);
-    };
-    let ref_to_atom = ctx.ref_to_atom;
-    let atom_reliability = ctx.atom_reliability;
-    let mpnn_model = ctx.mpnn_model;
-    let indel_3d_sites = handoff.mpnn_cache.finalize_indel_3d_sites(
-        p3d,
-        &atom_reliability,
-        Some(&ddg_out.ddg_log_odds),
-    );
-    let buried_mask = handoff.mpnn_cache.buried_core_atom_mask(p3d);
-    let cofactor_blind_mask = handoff.mpnn_cache.cofactor_blind_atom_mask(p3d);
-    let template_mismatch_mask = ctx.mutant_backbone_atom_mask;
-    let (batch_leaderboard_meta, batch_leaderboard) = eval_orphan_mpnn_batch_leaderboard(
-        query,
-        residues,
-        ref_residues,
-        &ref_to_atom,
-        &ddg_out.ddg_log_odds,
-        OrphanMpnnBatchInputs {
-            buried_mask: &buried_mask,
-            indel_3d_sites: &indel_3d_sites,
-            atom_reliability: &atom_reliability,
-            cofactor_blind_mask: &cofactor_blind_mask,
-            template_mismatch_mask: &template_mismatch_mask,
-            mpnn_model,
-        },
-    )?;
-    let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
-    let site_safety = pvault_core::epistasis::EpistasisSiteSafetyContext {
-        cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
-            .then_some(&cofactor_blind_mask),
-        template_mismatch_mpnn_atom_mask: (!template_mismatch_mask.is_empty())
-            .then_some(&template_mismatch_mask),
-        redox_regime,
-    };
-    let (dms_window, diag_outcomes) =
-        evaluate_optional_dms_window(query.dms_span, primary_chain.map(|c| c.chain_id), |span| {
-            scan_orphan_mpnn_windowed_dms_in_frame(
-                residues.dms_frame,
-                span,
-                (p3d, ref_residues),
-                (&ref_to_atom, &ddg_out.ddg_log_odds),
-                dms_top_k,
-                cargo_cofactor_pocket_mask,
-                site_safety,
-            )
-        })?;
-
-    Ok(Some(BatchAndDmsEvalOutcome {
-        batch_leaderboard_meta,
-        batch_leaderboard,
-        dms_window,
-        diag_outcomes,
-    }))
-}
-
-fn scan_orphan_mpnn_windowed_dms_in_frame(
-    dms_frame: Option<DmsConstructFrame<'_>>,
-    span: ConstructSpan1,
-    (p3d, ref_residues): (&PrecomputedCluster3d, &[Residue]),
-    (ref_to_atom, ddg_log_odds): (&[Option<usize>], &[[f32; 20]]),
-    dms_top_k: usize,
-    cargo_cofactor_pocket_mask: Option<&[bool]>,
-    site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext<'_>,
-) -> anyhow::Result<WindowedDmsReport> {
-    run_windowed_dms_in_frame(
-        dms_frame,
-        span,
-        Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly),
-        |cargo_slice, local_start, local_end| {
-            let (active_res, owned_to_atom) = match cargo_slice {
-                Some(cargo) if cargo != ref_residues => (
-                    cargo,
-                    Some(project_cargo_to_p3d_atoms(cargo, p3d, ddg_log_odds.len())),
-                ),
-                Some(cargo) => (cargo, None),
-                None => (ref_residues, None),
-            };
-            let active_to_atom = owned_to_atom.as_deref().unwrap_or(ref_to_atom);
-            pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_safety(
-                active_res,
-                active_to_atom,
-                ddg_log_odds,
-                (local_start, local_end, dms_top_k),
-                cargo_cofactor_pocket_mask,
-                site_safety,
-            )
-        },
-    )
 }
 
 #[inline]
@@ -3889,27 +3909,8 @@ fn resolve_dms_redox_regime(
     }
 }
 
-fn project_cargo_to_p3d_atoms(
-    cargo_residues: &[Residue],
-    p3d: &PrecomputedCluster3d,
-    ddg_len: usize,
-) -> Vec<Option<usize>> {
-    let active_3d = p3d.active_3d_residues();
-    let proj = pvault_core::types::FrameProjection::<
-        pvault_core::types::Construct,
-        pvault_core::types::ModelAtom,
-    >::build(cargo_residues, active_3d);
-    (0..cargo_residues.len())
-        .map(|q| {
-            proj.project_raw_0based(q)
-                .map(pvault_core::types::Pos0::as_usize)
-                .filter(|&a| a < ddg_len)
-        })
-        .collect()
-}
-
 /// Shared expressed-to-cargo frame translation + post-scan expressed-frame coordinate rebasing for
-/// both MSA-hoisted and 3D-only MPNN windowed DMS (`INV-DMS-FRAME-PARITY-1`, `INV-W1C-6`).
+/// both `PVVEP05` and analytical-MSA windowed DMS (`INV-DMS-FRAME-PARITY-1`, `INV-W1C-6`).
 fn run_windowed_dms_in_frame<'a>(
     dms_frame: Option<DmsConstructFrame<'a>>,
     requested_span: ConstructSpan1,

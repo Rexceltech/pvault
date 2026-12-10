@@ -1,6 +1,6 @@
-//! 3D Surface Solubilization Rescue (`INV-CONSTRUCT-RESCUE-3D-1`, `INV-MPNN-WAVE2-PROSS-DUAL-5`):
-//! `E16` `PROSS` Evolutionarily Tolerated & `SolubleMPNN`-Guided Surface-Solubilizing Mutations
-//! (Goldenzweig et al., 2016; Goverde et al., 2024).
+//! 3D Surface Solubilization Rescue (`INV-CONSTRUCT-RESCUE-3D-1`, `INV-VEP-PROSS-DUAL-5`):
+//! `E16` `PROSS` Evolutionarily Tolerated & `PVVEP05`-Guided Surface-Solubilizing Mutations
+//! (Goldenzweig et al., 2016).
 
 use super::dto::{
     CysRedoxState, HOTSPOT_ENTROPY_THRESHOLD_BITS, MAX_REPORTED_PROSS_MUTATIONS,
@@ -17,26 +17,26 @@ use pvault_core::types::{
 use serde::{Deserialize, Serialize};
 
 /// Closed 4-variant provenance ADT identifying the scoring source backing a `PROSS` surface
-/// solubilization rescue proposal (`1 byte`, non-zero niche, `INV-MPNN-WAVE2-PROSS-DUAL-5`).
+/// solubilization rescue proposal (`1 byte`, non-zero niche, `INV-VEP-PROSS-DUAL-5`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProssRescueSource {
-    /// MSA PSSM log-odds + homolog frequency only (`SolubleMPNN`/`ProteinMPNN` weights absent or skipped).
+    /// MSA PSSM log-odds + homolog frequency only (`PVVEP05` weights absent or skipped).
     #[serde(rename = "msa_only")]
     MsaOnly = 1,
-    /// Deep MSA (`Neff >= 20`) combined with `SolubleMPNN` / `ProteinMPNN` 3D structural clash veto (`ddg >= 0.0` nats).
-    #[serde(rename = "msa_plus_soluble_mpnn")]
-    MsaPlusSolubleMpnn = 2,
-    /// Shallow MSA (`Neff < 20`) or orphan construct rescued via pure 3D `SolubleMPNN` / `ProteinMPNN` (`ddg >= +1.00` nats)
+    /// Deep MSA (`Neff >= 20`) combined with `PVVEP05` 3D structural clash veto (`ddg >= 0.0` nats).
+    #[serde(rename = "msa_plus_vep")]
+    MsaPlusVep = 2,
+    /// Shallow MSA (`Neff < 20`) or orphan construct rescued via pure 3D `PVVEP05` (`ddg >= +1.00` nats)
     /// under strict folded-globular (`pLDDT >= 70`), `HSE <= 12`, `SAP-8Å`, protection, and Bjellqvist colloidal guards.
-    #[serde(rename = "soluble_mpnn_3d_only")]
-    SolubleMpnn3dOnly = 3,
-    /// Composite multi-domain construct combining Mode A (`MsaPlusSolubleMpnn` or `MsaOnly`) and
-    /// Mode B (`SolubleMpnn3dOnly`) surviving proposals across distinct domains.
-    #[serde(rename = "mixed_msa_and_soluble_mpnn_3d")]
-    MixedMsaAndSolubleMpnn3d = 4,
+    #[serde(rename = "vep_3d_only")]
+    Vep3dOnly = 3,
+    /// Composite multi-domain construct combining Mode A (`MsaPlusVep` or `MsaOnly`) and
+    /// Mode B (`Vep3dOnly`) surviving proposals across distinct domains.
+    #[serde(rename = "mixed_msa_and_vep_3d")]
+    MixedMsaAndVep3d = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<ProssRescueSource>() == 1);
@@ -49,9 +49,9 @@ impl ProssRescueSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MsaOnly => "msa_only",
-            Self::MsaPlusSolubleMpnn => "msa_plus_soluble_mpnn",
-            Self::SolubleMpnn3dOnly => "soluble_mpnn_3d_only",
-            Self::MixedMsaAndSolubleMpnn3d => "mixed_msa_and_soluble_mpnn_3d",
+            Self::MsaPlusVep => "msa_plus_vep",
+            Self::Vep3dOnly => "vep_3d_only",
+            Self::MixedMsaAndVep3d => "mixed_msa_and_vep_3d",
         }
     }
 }
@@ -143,33 +143,32 @@ const fn is_surface_hydrophobic_wt(res: Residue) -> bool {
     )
 }
 
-/// Minimum Dutton (2024) `SolubleMPNN` / `ProteinMPNN` log-odds (nats) required to clear the
-/// 3D steric/electrostatic clash veto in Mode A (`MsaPlusSolubleMpnn`, `INV-MPNN-WAVE2-PROSS-DUAL-5`).
-pub const PROSS_MPNN_MODE_A_MIN_DDG_NATS: f32 = 0.0;
+/// Minimum `PVVEP05` `Struct3dTowerV3` ΔΔG (nats) required to clear the 3D steric/electrostatic
+/// clash veto in Mode A (`MsaPlusVep`, `INV-VEP-PROSS-DUAL-5`).
+pub const PROSS_VEP_MODE_A_MIN_DDG_NATS: f32 = 0.0;
 
-/// Minimum Dutton (2024) `SolubleMPNN` / `ProteinMPNN` log-odds margin (`1.00 nat`, i.e.,
-/// $P(\text{alt})/P(\text{WT}) \ge e \approx 2.72\times$) required for pure 3D-only Mode B
-/// rescue (`SolubleMpnn3dOnly`) on shallow-MSA / orphan globular constructs
-/// (`Goverde et al., 2024`; `INV-MPNN-WAVE2-PROSS-DUAL-5`).
-pub const PROSS_MPNN_MODE_B_MIN_DDG_NATS: f32 = 1.00;
+/// Minimum `PVVEP05` `Struct3dTowerV3` ΔΔG margin (`1.00 nat`, i.e., $P(\text{alt})/P(\text{WT})
+/// \ge e \approx 2.72\times$) required for pure 3D-only Mode B rescue (`Vep3dOnly`) on
+/// shallow-MSA / orphan globular constructs (`INV-VEP-PROSS-DUAL-5`).
+pub const PROSS_VEP_MODE_B_MIN_DDG_NATS: f32 = 1.00;
 
 /// Minimum partial-MSA effective depth (`Neff >= 2.0`) activating the ultraconserved / JET
 /// site-level conservation veto in Mode B 3D-only rescue (while retaining pure 3D rescue on true
 /// singletons `Neff = 1.0` / `has_msa_coverage == false`).
-pub const PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF: f32 = 2.0;
+pub const PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_NEFF: f32 = 2.0;
 
 /// Minimum partial-MSA effective depth (`Neff >= 5.0`) activating target-level evolutionary
 /// compatibility checks on moderately conserved Mode B columns (`0.50 < H <= 1.20` bits).
-const PROSS_MPNN_MODE_B_CONDITIONAL_TARGET_MIN_NEFF: f32 = 5.0;
+const PROSS_VEP_MODE_B_CONDITIONAL_TARGET_MIN_NEFF: f32 = 5.0;
 
 /// Minimum partial-MSA column occupancy (`>= 0.50`) for Mode B conservation vetoes.
-pub const PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC: f32 = 0.50;
+pub const PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_OCC: f32 = 0.50;
 
 /// Maximum Shannon entropy (`<= 0.50` bits) defining an ultraconserved column vetoed in Mode B.
-pub const PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS: f32 = 0.50;
+pub const PROSS_VEP_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS: f32 = 0.50;
 
 /// Top-20% JET evolutionary trace conservation threshold (`t_jet >= 0.80`) vetoed in Mode B.
-const PROSS_MPNN_MODE_B_MAX_T_JET: f32 = 0.80;
+const PROSS_VEP_MODE_B_MAX_T_JET: f32 = 0.80;
 
 /// Minimum spatial separation (`4.0 Å`) between co-proposed same-sign charged PROSS substitutions
 /// (`D/E`–`D/E` or `K/R`–`K/R`) measured across both `C_beta` and `State3Di-v2` virtual centers.
@@ -202,7 +201,7 @@ impl ProssFormalChargeSign {
 /// Optional Bjellqvist pH 7.40 colloidal charge-sign exclusion applied during per-site `PROSS`
 /// target selection (`INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`, `1 byte`, niche-optimized).
 ///
-/// Evaluated strictly after `evo -> mpnn -> delta_sap <= -0.15` so qualifying hydrophobic sites
+/// Evaluated strictly after `evo -> vep -> delta_sap <= -0.15` so qualifying hydrophobic sites
 /// fall back to their highest-scoring colloidally-safe target (`N/Q/S/T` or stabilizing opposite
 /// charge `K/R` / `D/E`) while preserving `INV-T1-2` mutually-exclusive per-gate accounting and
 /// cumulative post-hoc colloidal safety.
@@ -239,29 +238,29 @@ impl ProssColloidalChargeSignPolicy {
     }
 }
 
-/// Dual-mode `SolubleMPNN` / `ProteinMPNN` 3D structural guidance attached to
-/// [`ProssRescueOptions`] (`INV-MPNN-WAVE2-PROSS-DUAL-5`).
+/// Dual-mode `PVVEP05` `Struct3dTowerV3` 3D structural guidance attached to
+/// [`ProssRescueOptions`] (`INV-VEP-PROSS-DUAL-5`).
 #[derive(Copy, Clone, Debug)]
-pub enum ProssMpnnGuidance<'a> {
-    /// Mode A (`Neff >= 20`): MSA PSSM + 3D structural clash veto (`mpnn_ddg >= 0.0` nats),
-    /// selecting per-position targets by bit-homogeneous `pssm_log2_odds + mpnn_ddg / LN_2`.
-    MsaPlusMpnn { ddg_log_odds: &'a [[f32; 20]] },
-    /// Mode B (`Neff < 20` or orphan): pure 3D `SolubleMPNN` rescue (`mpnn_ddg >= +1.00` nats)
+pub enum ProssVepGuidance<'a> {
+    /// Mode A (`Neff >= 20`): MSA PSSM + 3D structural clash veto (`vep_ddg >= 0.0` nats),
+    /// selecting per-position targets by bit-homogeneous `pssm_log2_odds + vep_ddg / LN_2`.
+    MsaPlusVep { ddg_log_odds: &'a [[f32; 20]] },
+    /// Mode B (`Neff < 20` or orphan): pure 3D `PVVEP05` rescue (`vep_ddg >= +1.00` nats)
     /// under strict folded-globular quality (`pLDDT >= 70` / non-mobile B-factor), `HSE <= 12`,
     /// `SAP-8Å`, protection, and partial-MSA ultraconserved guards.
-    Mpnn3dOnly {
+    Vep3dOnly {
         ddg_log_odds: &'a [[f32; 20]],
         clade_neff: f32,
     },
 }
 
 /// Cohesive domain options for [`propose_pross_surface_rescue_ranked_with_options`]
-/// (`INV-LANE1-PROSS-SAP-4`, `INV-MPNN-WAVE2-PROSS-DUAL-5`, `INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`).
+/// (`INV-LANE1-PROSS-SAP-4`, `INV-VEP-PROSS-DUAL-5`, `INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ProssRescueOptions<'a> {
     pub backbone_filter: ProssBackboneFilter<'a>,
     pub quality_track: PerResidue3dQuality<'a>,
-    pub mpnn_guidance: Option<ProssMpnnGuidance<'a>>,
+    pub vep_guidance: Option<ProssVepGuidance<'a>>,
     pub colloidal_charge_policy: ProssColloidalChargeSignPolicy,
 }
 
@@ -285,8 +284,8 @@ pub struct ProssGateRejectionCounts {
     pub cys_redox_locked: u16,
     /// `SAP`-qualifying sites rejected by MSA coverage, occupancy, conservation, or PSSM compatibility.
     pub msa_conserved_or_low_occ: u16,
-    /// `SAP`-qualifying sites rejected by `SolubleMPNN`/`ProteinMPNN` clash veto or globular quality gate.
-    pub mpnn_vetoed: u16,
+    /// `SAP`-qualifying sites rejected by `PVVEP05` 3D clash veto or globular quality gate.
+    pub vep_vetoed: u16,
     /// `SAP`-qualifying sites where no solubilizing target cleared `delta_sap <= -0.15` (or non-canonical WT).
     pub insufficient_delta_sap: u16,
     /// `SAP`-qualifying sites where every passing biophysical target was excluded by Bjellqvist
@@ -314,7 +313,7 @@ impl ProssGateRejectionCounts {
         self.msa_conserved_or_low_occ = self
             .msa_conserved_or_low_occ
             .saturating_add(other.msa_conserved_or_low_occ);
-        self.mpnn_vetoed = self.mpnn_vetoed.saturating_add(other.mpnn_vetoed);
+        self.vep_vetoed = self.vep_vetoed.saturating_add(other.vep_vetoed);
         self.insufficient_delta_sap = self
             .insufficient_delta_sap
             .saturating_add(other.insufficient_delta_sap);
@@ -333,7 +332,7 @@ impl ProssGateRejectionCounts {
         for (label, count) in [
             ("protected_site", self.protected_site),
             ("msa_conserved_or_low_occ", self.msa_conserved_or_low_occ),
-            ("mpnn_vetoed", self.mpnn_vetoed),
+            ("vep_vetoed", self.vep_vetoed),
             (
                 "backbone_pro_or_pos_phi_gly",
                 self.backbone_pro_or_pos_phi_gly,
@@ -362,7 +361,7 @@ pub struct ProssRescueOutcome {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ProssSiteGateReject {
     MsaConservedOrLowOcc,
-    MpnnVetoed,
+    VepVetoed,
     InsufficientDeltaSap,
     ColloidalChargeBlocked,
 }
@@ -373,7 +372,7 @@ struct ProssCandidateScore {
     combined_bits: f32,
     pssm_log2_odds: Option<f32>,
     homolog_freq_pct: Option<u8>,
-    mpnn_ddg_nats: Option<f32>,
+    vep_ddg_nats: Option<f32>,
     delta_sap: f32,
 }
 
@@ -400,12 +399,12 @@ fn select_pross_mode_a_target(
     prior: &ResidueEvolutionaryPrior,
     bm_wt: f32,
     exposure: f32,
-    mpnn_row: Option<&[f32; 20]>,
+    vep_row: Option<&[f32; 20]>,
     colloidal_policy: ProssColloidalChargeSignPolicy,
 ) -> Result<ProssCandidateScore, ProssSiteGateReject> {
     let mut best: Option<ProssCandidateScore> = None;
     let mut any_evo_passed = false;
-    let mut any_mpnn_passed = false;
+    let mut any_vep_passed = false;
     let mut any_delta_sap_passed = false;
     for &target_res in &PROSS_SOLUBILIZING_TARGETS {
         if target_res == prior.wt_residue {
@@ -418,17 +417,17 @@ fn select_pross_mode_a_target(
             continue;
         }
         any_evo_passed = true;
-        let mpnn_ddg_nats = match mpnn_row {
+        let vep_ddg_nats = match vep_row {
             Some(row) => {
                 let ddg = row[t_idx];
-                if !ddg.is_finite() || ddg < PROSS_MPNN_MODE_A_MIN_DDG_NATS {
+                if !ddg.is_finite() || ddg < PROSS_VEP_MODE_A_MIN_DDG_NATS {
                     continue;
                 }
                 Some(ddg)
             }
             None => None,
         };
-        any_mpnn_passed = true;
+        any_vep_passed = true;
         let bm_target = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[t_idx];
         let delta_sap = ((exposure * (bm_target - bm_wt)) * 1000.0).round() / 1000.0;
         if delta_sap > -0.15 {
@@ -438,13 +437,13 @@ fn select_pross_mode_a_target(
         if !colloidal_policy.allows_target(target_res) {
             continue;
         }
-        let combined_bits = log2_odds + mpnn_ddg_nats.unwrap_or(0.0) / core::f32::consts::LN_2;
+        let combined_bits = log2_odds + vep_ddg_nats.unwrap_or(0.0) / core::f32::consts::LN_2;
         let cand = ProssCandidateScore {
             target_res,
             combined_bits,
             pssm_log2_odds: Some(log2_odds),
             homolog_freq_pct: Some(freq_pct),
-            mpnn_ddg_nats,
+            vep_ddg_nats,
             delta_sap,
         };
         if best.is_none_or(|b| is_better_pross_candidate(cand, b)) {
@@ -453,8 +452,8 @@ fn select_pross_mode_a_target(
     }
     best.ok_or(if !any_evo_passed {
         ProssSiteGateReject::MsaConservedOrLowOcc
-    } else if !any_mpnn_passed {
-        ProssSiteGateReject::MpnnVetoed
+    } else if !any_vep_passed {
+        ProssSiteGateReject::VepVetoed
     } else if !any_delta_sap_passed {
         ProssSiteGateReject::InsufficientDeltaSap
     } else {
@@ -466,13 +465,13 @@ fn select_pross_mode_b_target(
     prior: &ResidueEvolutionaryPrior,
     bm_wt: f32,
     exposure: f32,
-    mpnn_row: &[f32; 20],
+    vep_row: &[f32; 20],
     require_moderate_conservation_compat: bool,
     colloidal_policy: ProssColloidalChargeSignPolicy,
 ) -> Result<ProssCandidateScore, ProssSiteGateReject> {
     let mut best: Option<ProssCandidateScore> = None;
     let mut any_evo_passed = false;
-    let mut any_mpnn_passed = false;
+    let mut any_vep_passed = false;
     let mut any_delta_sap_passed = false;
     for &target_res in &PROSS_SOLUBILIZING_TARGETS {
         if target_res == prior.wt_residue {
@@ -495,11 +494,11 @@ fn select_pross_mode_b_target(
             }
         }
         any_evo_passed = true;
-        let ddg = mpnn_row[t_idx];
-        if !ddg.is_finite() || ddg < PROSS_MPNN_MODE_B_MIN_DDG_NATS {
+        let ddg = vep_row[t_idx];
+        if !ddg.is_finite() || ddg < PROSS_VEP_MODE_B_MIN_DDG_NATS {
             continue;
         }
-        any_mpnn_passed = true;
+        any_vep_passed = true;
         let bm_target = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[t_idx];
         let delta_sap = ((exposure * (bm_target - bm_wt)) * 1000.0).round() / 1000.0;
         if delta_sap > -0.15 {
@@ -518,7 +517,7 @@ fn select_pross_mode_b_target(
                 .then_some(prior.aa_log2_odds[t_idx])
                 .filter(|v| v.is_finite()),
             homolog_freq_pct: prior.has_msa_coverage.then_some(prior.aa_freq_pct[t_idx]),
-            mpnn_ddg_nats: Some(ddg),
+            vep_ddg_nats: Some(ddg),
             delta_sap,
         };
         if best.is_none_or(|b| is_better_pross_candidate(cand, b)) {
@@ -527,8 +526,8 @@ fn select_pross_mode_b_target(
     }
     best.ok_or(if !any_evo_passed {
         ProssSiteGateReject::MsaConservedOrLowOcc
-    } else if !any_mpnn_passed {
-        ProssSiteGateReject::MpnnVetoed
+    } else if !any_vep_passed {
+        ProssSiteGateReject::VepVetoed
     } else if !any_delta_sap_passed {
         ProssSiteGateReject::InsufficientDeltaSap
     } else {
@@ -545,14 +544,14 @@ fn select_pross_site_target(
     exp_z_scores: Option<&[f32]>,
 ) -> Result<ProssCandidateScore, ProssSiteGateReject> {
     let colloidal_policy = options.colloidal_charge_policy;
-    match options.mpnn_guidance {
+    match options.vep_guidance {
         None => {
             if !prior.has_msa_coverage || !prior.occupancy.is_finite() || prior.occupancy < 0.75 {
                 return Err(ProssSiteGateReject::MsaConservedOrLowOcc);
             }
             select_pross_mode_a_target(prior, bm_wt, exposure, None, colloidal_policy)
         }
-        Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds }) => {
+        Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds }) => {
             if !prior.has_msa_coverage || !prior.occupancy.is_finite() || prior.occupancy < 0.75 {
                 return Err(ProssSiteGateReject::MsaConservedOrLowOcc);
             }
@@ -564,7 +563,7 @@ fn select_pross_site_target(
                 colloidal_policy,
             )
         }
-        Some(ProssMpnnGuidance::Mpnn3dOnly {
+        Some(ProssVepGuidance::Vep3dOnly {
             ddg_log_odds,
             clade_neff,
         }) => {
@@ -573,39 +572,39 @@ fn select_pross_site_target(
                     .quality_track
                     .is_globular_structured_at(exp_z_scores, atom_idx)
             {
-                return Err(ProssSiteGateReject::MpnnVetoed);
+                return Err(ProssSiteGateReject::VepVetoed);
             }
             let mut require_moderate_conservation_compat = false;
             if prior.has_msa_coverage {
                 if !prior.occupancy.is_finite() {
                     return Err(ProssSiteGateReject::MsaConservedOrLowOcc);
                 }
-                if prior.occupancy >= PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC
-                    && clade_neff >= PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF
+                if prior.occupancy >= PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_OCC
+                    && clade_neff >= PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_NEFF
                 {
                     let site_conserved_veto = !prior.shannon_entropy_bits.is_finite()
                         || prior.shannon_entropy_bits
-                            <= PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS
+                            <= PROSS_VEP_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS
                         || prior
                             .t_jet
                             .get()
-                            .is_some_and(|t| t >= PROSS_MPNN_MODE_B_MAX_T_JET);
+                            .is_some_and(|t| t >= PROSS_VEP_MODE_B_MAX_T_JET);
                     if site_conserved_veto {
                         return Err(ProssSiteGateReject::MsaConservedOrLowOcc);
                     }
                     require_moderate_conservation_compat = clade_neff
-                        >= PROSS_MPNN_MODE_B_CONDITIONAL_TARGET_MIN_NEFF
+                        >= PROSS_VEP_MODE_B_CONDITIONAL_TARGET_MIN_NEFF
                         && prior.shannon_entropy_bits <= HOTSPOT_ENTROPY_THRESHOLD_BITS;
                 }
             }
-            let Some(mpnn_row) = ddg_log_odds.get(atom_idx) else {
-                return Err(ProssSiteGateReject::MpnnVetoed);
+            let Some(vep_row) = ddg_log_odds.get(atom_idx) else {
+                return Err(ProssSiteGateReject::VepVetoed);
             };
             select_pross_mode_b_target(
                 prior,
                 bm_wt,
                 exposure,
-                mpnn_row,
+                vep_row,
                 require_moderate_conservation_compat,
                 colloidal_policy,
             )
@@ -719,7 +718,7 @@ fn evaluate_pross_site_with_gates(
                     .then_some(prior.shannon_entropy_bits)
                     .filter(|v| v.is_finite())
                     .map(round_2dp),
-                mpnn_ddg_log_odds: chosen.mpnn_ddg_nats.map(round_2dp),
+                vep_ddg_log_odds: chosen.vep_ddg_nats.map(round_2dp),
             },
             atom_idx,
             charge_sign: ProssFormalChargeSign::from_residue(chosen.target_res),
@@ -728,8 +727,8 @@ fn evaluate_pross_site_with_gates(
             rejects.msa_conserved_or_low_occ = rejects.msa_conserved_or_low_occ.saturating_add(1);
             None
         }
-        Err(ProssSiteGateReject::MpnnVetoed) => {
-            rejects.mpnn_vetoed = rejects.mpnn_vetoed.saturating_add(1);
+        Err(ProssSiteGateReject::VepVetoed) => {
+            rejects.vep_vetoed = rejects.vep_vetoed.saturating_add(1);
             None
         }
         Err(ProssSiteGateReject::InsufficientDeltaSap) => {
@@ -744,10 +743,10 @@ fn evaluate_pross_site_with_gates(
 }
 
 /// Proposes all ranked evolutionarily and/or structurally tolerated surface-solubilizing point
-/// mutations (`E16`, Goldenzweig et al. 2016 PROSS + Goverde et al. 2024 `SolubleMPNN`) without
+/// mutations (`E16`, Goldenzweig et al. 2016 PROSS + `PVVEP05` 3D guidance) without
 /// applying [`MAX_REPORTED_PROSS_MUTATIONS`], returning a typed [`ProssRescueOutcome`] with
 /// mutually-exclusive per-gate site accounting (`INV-LANE1-PROSS-SAP-4`,
-/// `INV-MPNN-WAVE2-PROSS-DUAL-5`, `INV-T1-2`).
+/// `INV-VEP-PROSS-DUAL-5`, `INV-T1-2`).
 #[must_use]
 pub fn propose_pross_surface_rescue_ranked_with_options(
     hotspots: &[ResidueSpatialHotspot],
@@ -761,9 +760,9 @@ pub fn propose_pross_surface_rescue_ranked_with_options(
             Some(canonicalize_polymer_gap_runs(gap_runs, atoms.len()))
         }
     };
-    let exp_z_scores = match (options.mpnn_guidance, options.quality_track) {
+    let exp_z_scores = match (options.vep_guidance, options.quality_track) {
         (
-            Some(ProssMpnnGuidance::Mpnn3dOnly { .. }),
+            Some(ProssVepGuidance::Vep3dOnly { .. }),
             PerResidue3dQuality::ExperimentalHalfBFactor(qs),
         ) => Some(compute_experimental_bfactor_z_scores(qs, qs.len().max(n))),
         _ => None,
@@ -822,7 +821,7 @@ pub fn propose_pross_surface_rescue_ranked_with_filter(
         ProssRescueOptions {
             backbone_filter,
             quality_track: PerResidue3dQuality::Unannotated,
-            mpnn_guidance: None,
+            vep_guidance: None,
             colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     )

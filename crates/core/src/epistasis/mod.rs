@@ -30,9 +30,9 @@ pub const PVEP_FLAG_HAS_POTTS_ACTIVE_COLS: u8 = 0x02;
 /// (`0..20` = canonical `Residue`, `20` = gap or normalized non-canonical residue).
 pub const FLAT_MSA_GAP_BYTE: u8 = 20;
 
-/// Closed 3-variant provenance ADT identifying the scoring modality backing a construct fitness,
+/// Closed 4-variant provenance ADT identifying the scoring modality backing a construct fitness,
 /// batch leaderboard, or windowed DMS evaluation (`1 byte`, non-zero niche,
-/// `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+/// `INV-VEP-CALIBRATION-UNITS-1`).
 #[repr(u8)]
 #[derive(
     Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -40,15 +40,20 @@ pub const FLAT_MSA_GAP_BYTE: u8 = 20;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FitnessSource {
-    /// Evolutionary MSA log-odds / GEMME / Potts only (3D template or `.pvmpnn` weights absent or skipped).
-    #[serde(rename = "msa_only")]
-    MsaOnly = 1,
-    /// Pure 3D `ProteinMPNN` Dutton (2024) single-mutant log-odds (shallow/orphan construct where MSA abstained).
-    #[serde(rename = "mpnn_3d_only")]
-    Mpnn3dOnly = 2,
-    /// Scale-equalized MSA + 3D `ProteinMPNN` ensemble (Notin et al. 2023 equal-weight z-score equivalent).
-    #[serde(rename = "msa_plus_mpnn_3d")]
-    MsaPlusMpnn3d = 3,
+    /// `PVVEP05` evolutionary tower (`EvoTowerV4 + prod_gemme`) only (no 3D structure available).
+    #[serde(rename = "pvvep_evo_only")]
+    PvvepEvoOnly = 1,
+    /// `PVVEP05` 3D structural tower (`Struct3dTowerV3 + Phys-ΔΔG`) only (orphan/de novo construct).
+    #[serde(rename = "pvvep_3d_only")]
+    Pvvep3dOnly = 2,
+    /// `PVVEP05` independent dual-tower fusion (`Struct3dTowerV3 + EvoTowerV4`).
+    #[serde(rename = "pvvep_dual_3d_evo")]
+    PvvepDual3dEvo = 3,
+    /// Analytical MSA (`prod_gemme` / `HoistedClusterEpistasisTable`) fallback when `--allow-no-vep`
+    /// is active, construct length exceeds `MAX_VEP_SEQ_LEN`, or clade-level `DivergentOrtholog`
+    /// batch ranking runs without a single parent anchor.
+    #[serde(rename = "analytical_msa_fallback")]
+    AnalyticalMsaFallback = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<FitnessSource>() == 1);
@@ -60,24 +65,48 @@ impl FitnessSource {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::MsaOnly => "msa_only",
-            Self::Mpnn3dOnly => "mpnn_3d_only",
-            Self::MsaPlusMpnn3d => "msa_plus_mpnn_3d",
+            Self::PvvepEvoOnly => "pvvep_evo_only",
+            Self::Pvvep3dOnly => "pvvep_3d_only",
+            Self::PvvepDual3dEvo => "pvvep_dual_3d_evo",
+            Self::AnalyticalMsaFallback => "analytical_msa_fallback",
         }
     }
 
-    /// Closed lattice join for multi-domain construct aggregation (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`):
-    /// - `all MsaOnly -> MsaOnly`
-    /// - `all Mpnn3dOnly -> Mpnn3dOnly`
-    /// - any `MsaPlusMpnn3d` or mixed `{MsaOnly, Mpnn3dOnly}` -> `MsaPlusMpnn3d`.
+    /// Returns `true` iff this modality incorporates a 3D structural pillar.
+    #[inline]
+    #[must_use]
+    pub const fn has_3d(self) -> bool {
+        matches!(self, Self::Pvvep3dOnly | Self::PvvepDual3dEvo)
+    }
+
+    /// Returns `true` iff this modality incorporates an evolutionary MSA pillar.
+    #[inline]
+    #[must_use]
+    pub const fn has_evo(self) -> bool {
+        matches!(
+            self,
+            Self::PvvepEvoOnly | Self::PvvepDual3dEvo | Self::AnalyticalMsaFallback
+        )
+    }
+
+    /// Closed lattice join for multi-domain construct aggregation (`INV-VEP-CALIBRATION-UNITS-1`):
+    /// - identical sources preserve themselves;
+    /// - `PvvepEvoOnly` + `AnalyticalMsaFallback` -> `PvvepEvoOnly`;
+    /// - any `PvvepDual3dEvo` or mixed 3D + Evo/MSA -> `PvvepDual3dEvo`.
     #[inline]
     #[must_use]
     pub const fn join_domain_sources(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         match (a, b) {
             (None, x) | (x, None) => x,
-            (Some(Self::MsaOnly), Some(Self::MsaOnly)) => Some(Self::MsaOnly),
-            (Some(Self::Mpnn3dOnly), Some(Self::Mpnn3dOnly)) => Some(Self::Mpnn3dOnly),
-            (Some(_), Some(_)) => Some(Self::MsaPlusMpnn3d),
+            (Some(Self::AnalyticalMsaFallback), Some(Self::AnalyticalMsaFallback)) => {
+                Some(Self::AnalyticalMsaFallback)
+            }
+            (Some(Self::PvvepEvoOnly | Self::AnalyticalMsaFallback), Some(Self::PvvepEvoOnly))
+            | (Some(Self::PvvepEvoOnly), Some(Self::AnalyticalMsaFallback)) => {
+                Some(Self::PvvepEvoOnly)
+            }
+            (Some(Self::Pvvep3dOnly), Some(Self::Pvvep3dOnly)) => Some(Self::Pvvep3dOnly),
+            (Some(_), Some(_)) => Some(Self::PvvepDual3dEvo),
         }
     }
 }
@@ -222,7 +251,6 @@ mod evaluator;
 mod gemme;
 pub mod indel_3d;
 mod indel_hmm;
-pub mod mpnn_ensemble;
 mod msa_mi;
 pub mod mutation_spec;
 mod parent_projection;
@@ -230,17 +258,24 @@ mod parsers;
 mod potts;
 mod pvep_wire;
 pub mod site_context;
+pub mod site_reliability;
 mod types;
 
 pub use self::batch_eval::*;
 pub use self::batch_frame::{
-    strip_non_homologous_terminal_cassette, strip_non_homologous_terminal_cassette_detailed,
+    CassetteDiffSummary, ParentCassetteSpec, PartitionedCandCassette,
+    partition_cand_relative_to_parent_cassettes, strip_non_homologous_terminal_cassette,
+    strip_non_homologous_terminal_cassette_detailed,
 };
 pub use self::contacts_csr::*;
+pub use self::dms_scan::{
+    MAX_DMS_SINGLES_PER_SITE, effective_dms_top_k, finalize_dms_redox_cys_note,
+    sort_truncate_and_rank_dms_singles, validate_dms_window_span,
+};
 pub use self::evaluator::*;
 pub use self::gemme::*;
 pub use self::indel_3d::{
-    INDEL_3D_CLOSURE_BITS_PER_A, INDEL_3D_DEL_CAVITY_BITS, INDEL_3D_DEL_MPNN_INFO_WEIGHT,
+    INDEL_3D_CLOSURE_BITS_PER_A, INDEL_3D_DEL_CAVITY_BITS, INDEL_3D_DEL_STRUCT3D_INFO_WEIGHT,
     INDEL_3D_INS_CHARGE_BURIAL_BITS, INDEL_3D_INS_HELIX_BREAKER_BITS_PER_KCAL,
     INDEL_3D_INS_SHEET_PRO_BITS, INDEL_3D_INS_STERIC_BITS, INDEL_3D_SS_DEL_EXTEND_FACTOR,
     INDEL_3D_SS_INS_EXTEND_FACTOR, INDEL_BOLTZMANN_BETA_BITS, Indel3dAtomSite, Indel3dBundle,
@@ -254,25 +289,6 @@ pub use self::indel_hmm::{
     HMM_PRIOR_MI, HMM_PRIOR_MM, HMM_TRANS_DIRICHLET_BETA,
     hoist_column_indel_profiles_from_flat_msa,
 };
-pub use self::mpnn_ensemble::{
-    ADAPTIVE_FUSION_LONG_COIL_MIN_LEN, ADAPTIVE_FUSION_NEFF_HALF_SAT,
-    ADAPTIVE_FUSION_ROST_TWILIGHT_ID, AsymmetricFusionTerms, BatchMpnnContext,
-    CompartmentRedoxRegime, EpistasisSiteSafetyContext, MIN_MPNN_3D_COVERAGE_FRAC,
-    MIN_MPNN_ENSEMBLE_SHARED_PAIRS, MIN_MPNN_ENSEMBLE_STD, MIN_MPNN_ENSEMBLE_WEIGHT_SUM,
-    MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_CORE_DEL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS,
-    MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dOnlyOptions, Mpnn3dSingleConstructResult,
-    MpnnComplexConditioningMode, MpnnConditioningProvenance, MpnnEnsembleScale,
-    MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput,
-    OXIDIZING_DMS_REDOX_CYS_NOTE, OptionalUnitQ8, SiteFusionBaseline, SiteFusionReliability,
-    SiteMembraneContext, SiteStructuralConfidence, WtDeltaMpnnAblationScores, WtDeltaMpnnInput,
-    adaptive_mpnn_weight, adaptive_mpnn_weight_with_conservation,
-    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask, estimate_table_gemme_w_epi,
-    evaluate_mpnn_3d_only_batch, evaluate_mpnn_3d_only_batch_with_3d_options,
-    evaluate_mpnn_3d_only_batch_with_options, evaluate_mpnn_3d_only_construct,
-    evaluate_mpnn_3d_only_construct_with_options, mpnn_nats_to_bits, project_seq_mask_to_atoms,
-    project_table_patch_conservation_to_atoms, scan_windowed_dms_mpnn_3d_only,
-    scan_windowed_dms_mpnn_3d_only_with_extra_locks, scan_windowed_dms_mpnn_3d_only_with_safety,
-};
 pub use self::msa_mi::*;
 pub use self::mutation_spec::{
     ExplicitParentEditAlignment, MAX_MUTATION_LABEL_BYTES, MaterializedMutationBatch,
@@ -285,10 +301,17 @@ pub use self::parsers::*;
 pub use self::potts::*;
 pub use self::pvep_wire::*;
 pub use self::site_context::{
-    BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
-    BatchOutlierKind, BatchVariantStatus, ConstructMutationEvent, MAX_SITE_CTX_SITES,
+    BatchEvalResult, BatchLeaderboardMeta, BatchMultiMutantMode, BatchOutlierKind,
+    BatchStruct3dStatus, BatchVariantStatus, ConstructMutationEvent, MAX_SITE_CTX_SITES,
     PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass, ResidueDsspClass, Site1dFlags,
     SiteLigandPrefix, SmallAsciiTag, format_bounded_site_context,
+};
+pub use self::site_reliability::{
+    ADAPTIVE_FUSION_LONG_COIL_MIN_LEN, ADAPTIVE_FUSION_NEFF_HALF_SAT,
+    ADAPTIVE_FUSION_ROST_TWILIGHT_ID, CompartmentRedoxRegime, EpistasisSiteSafetyContext,
+    MsaFusionContext, OXIDIZING_DMS_REDOX_CYS_NOTE, OptionalUnitQ8, SiteFusionReliability,
+    SiteMembraneContext, SiteStructuralConfidence, build_tm_helix_mask, project_seq_mask_to_atoms,
+    project_table_patch_conservation_to_atoms,
 };
 pub use self::types::*;
 

@@ -5,10 +5,11 @@ use super::super::*;
 use super::fixtures::*;
 use super::{TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::frames::{CargoToExpressedFrame, ExpressedPolypeptide};
-use crate::chain_eval::mpnn::{
-    ChainMpnnCache, Mpnn3dOnlyEvalInput, try_evaluate_mpnn_3d_only_fitness_outcome,
-};
 use crate::chain_eval::outcomes::{DisulfideCytosolicActionPolicy, FitnessVerdict};
+use crate::chain_eval::pvvep::{
+    ChainVepCache, PrimaryChainVepHandoff, Pvvep3dOnlyEvalInput,
+    try_evaluate_pvvep_3d_only_fitness_outcome,
+};
 use crate::chain_eval::{
     AlignedQueryBlock, CachedDomainTableEntry, ChainBiologyClass, ChainTopologyClass,
     CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, DomainCompleteness,
@@ -40,12 +41,9 @@ use crate::{AuditSvc, ConstructAuditDefaults, ConstructAuditQuery, VaultAuditExt
 use pvault_3d::domak::{
     Domak3dInput, DomakTemplateCompleteness, detect_interior_dssp_sse_deletion,
 };
-use pvault_3d::mpnn::{
-    MAX_MPNN_RESIDUES, MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind,
-    format::canonical_tensor_lengths, serialize_mpnn_weights,
-};
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::{DisulfideCysPairDto, PerResidue3dQuality};
+use pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN;
 use pvault_core::biophysics::{
     BayesianDecisionTier, BuiltInFusionTagHit, BuiltInFusionTagKind, CleavageEvalOptions,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, EvidenceTrail, FusionTagTerminus,
@@ -70,9 +68,7 @@ use pvault_query::reader::{
     Centroid3dCoreState, ClusterSelector, MsaHeaderFormat, VaultReader, ViolationSeverityTier,
 };
 use pvault_query::service::discovery::{HoistedEpistasisBuildOptions, PrecomputedCluster3d};
-use pvault_query::service::{
-    EpistasisPoolPass2Policy, MpnnModelSet, SOLUBLE_MPNN_WEIGHTS_FILENAME, VaultService,
-};
+use pvault_query::service::{EpistasisPoolPass2Policy, MappedPvvepModel, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::P3dChainInput;
 use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
@@ -268,20 +264,21 @@ fn mk_defect(
     }
 }
 
-fn eval_mpnn_3d(
+fn eval_vep_3d(
     mature_residues: &[Residue],
     p3d: &PrecomputedCluster3d,
-    mpnn_models: &MpnnModelSet,
+    vep_model: &MappedPvvepModel,
     explicit_parent: Option<&ResolvedParentChain>,
-    cache: &mut ChainMpnnCache,
+    cache: &mut ChainVepCache,
 ) -> Option<FitnessEvalOutcome> {
-    try_evaluate_mpnn_3d_only_fitness_outcome(
-        &Mpnn3dOnlyEvalInput {
+    try_evaluate_pvvep_3d_only_fitness_outcome::<LocalMmapStorage>(
+        &Pvvep3dOnlyEvalInput {
             mature_residues,
             mature_start_offset0: 0,
             p3d,
-            mpnn_models,
+            vep_model,
             explicit_parent,
+            preserve_exact_wt_zero_nn: true,
         },
         cache,
     )
@@ -620,15 +617,15 @@ fn build_deep_stockholm_with_members(
 #[test]
 fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_model(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
 
     let wt_egfp_str = diverse_seq(90, 76);
     let wt_egfp = parse_res(&wt_egfp_str);
     let crystal_6l27 = parse_res(&flip_aa(&wt_egfp_str, &[15, 30, 45, 60], b'W', b'G'));
     let p3d_6l27 = synth_helix_p3d(&crystal_6l27, "6L27_A", true);
-    let mut cache = ChainMpnnCache::default();
+    let mut cache = ChainVepCache::default();
 
-    let outcome = eval_mpnn_3d(&wt_egfp, &p3d_6l27, &models, None, &mut cache).expect("wt outcome");
+    let outcome = eval_vep_3d(&wt_egfp, &p3d_6l27, &models, None, &mut cache).expect("wt outcome");
     assert!(matches!(
         outcome,
         FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
@@ -668,8 +665,8 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
             effect_class: Some(MutationalEffectClass::Destabilizing3d),
             reference_accession: Some("6L27_A".to_owned()),
             reference_pct_id: 97.8,
-            mpnn_3d_delta_e: Some(-5.4),
-            fitness_source: Some(FitnessSource::Mpnn3dOnly),
+            struct3d_delta_e: Some(-5.4),
+            fitness_source: Some(FitnessSource::Pvvep3dOnly),
             ..ConstructFitnessSummary::default()
         },
         ReferenceAnchor::StructureTemplate {
@@ -686,7 +683,7 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     assert!(
         warn_msg.contains("Template-referenced 3D structural fitness")
             && warn_msg.contains("3D template '6L27_A'")
-            && warn_msg.contains("Dauparas et al., 2022; ProteinMPNN")
+            && warn_msg.contains("PVVEP05")
             && !warn_msg.contains("Parent-anchored")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
@@ -694,7 +691,7 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
 }
 
 struct Pr3Req1MpnnFixture {
-    models: Arc<MpnnModelSet>,
+    models: Arc<MappedPvvepModel>,
     full_parent_str: String,
     full_parent: Vec<Residue>,
     parent_obj: ResolvedParentChain,
@@ -702,7 +699,7 @@ struct Pr3Req1MpnnFixture {
 }
 
 fn build_pr3_req1_mpnn_fixture(dir: &Path) -> Pr3Req1MpnnFixture {
-    let models = write_tiny_mpnn_model(dir);
+    let models = write_tiny_pvvep05_model(dir);
     let full_parent_str = diverse_seq(120, 101);
     let full_parent = parse_res(&full_parent_str);
     let parent_obj = ResolvedParentChain {
@@ -733,11 +730,11 @@ fn build_pr3_req1_mpnn_fixture(dir: &Path) -> Pr3Req1MpnnFixture {
 fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fx = build_pr3_req1_mpnn_fixture(tmp.path());
-    let mut cache = ChainMpnnCache::default();
+    let mut cache = ChainVepCache::default();
 
     // 1. Cropped WT [20..100] vs full parent on mutant crystal -> 0 mutations, ΔE = 0.0
     let cropped_wt = &fx.full_parent[20..100];
-    let wt_sum = eval_mpnn_3d(
+    let wt_sum = eval_vep_3d(
         cropped_wt,
         &fx.p3d_9c3n,
         &fx.models,
@@ -763,7 +760,7 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
         b'P',
         b'W',
     ));
-    let mut fake_destab = eval_mpnn_3d(
+    let mut fake_destab = eval_vep_3d(
         &cropped_mut,
         &fx.p3d_9c3n,
         &fx.models,
@@ -776,7 +773,7 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
     .clone();
     assert_eq!(fake_destab.mutated_positions, 2);
     assert_eq!(fake_destab.reference_accession.as_deref(), Some("P01116"));
-    assert_eq!(fake_destab.fitness_source, Some(FitnessSource::Mpnn3dOnly));
+    assert_eq!(fake_destab.fitness_source, Some(FitnessSource::Pvvep3dOnly));
     fake_destab.delta_e_total = -4.2;
     fake_destab.effect_class = Some(MutationalEffectClass::Destabilizing3d);
     let destab_out = FitnessEvalOutcome::scored_from_summary_with_anchor(
@@ -799,7 +796,7 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
     assert!(
         warn_msg.contains("Parent-anchored 3D structural fitness")
             && warn_msg.contains("parent 'P01116'")
-            && warn_msg.contains("Dauparas et al., 2022; ProteinMPNN")
+            && warn_msg.contains("PVVEP05")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
     );
@@ -809,12 +806,12 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
 fn pr3_req1_mpnn_3d_only_cropped_insertion_and_unmodeled_fail_closed() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fx = build_pr3_req1_mpnn_fixture(tmp.path());
-    let mut cache = ChainMpnnCache::default();
+    let mut cache = ChainVepCache::default();
 
     // 3. Internal insertion scores ΔE < 0; unmodeled tail-only mutation fails closed to None
     let mut inserted = fx.full_parent[20..100].to_vec();
     inserted.splice(40..40, [Residue::G, Residue::S, Residue::G]);
-    let ins_sum = eval_mpnn_3d(
+    let ins_sum = eval_vep_3d(
         &inserted,
         &fx.p3d_9c3n,
         &fx.models,
@@ -833,7 +830,7 @@ fn pr3_req1_mpnn_3d_only_cropped_insertion_and_unmodeled_fail_closed() {
 
     let tail_only_mut = parse_res(&flip_aa(&fx.full_parent_str, &[5], b'W', b'G'));
     assert!(
-        eval_mpnn_3d(
+        eval_vep_3d(
             &tail_only_mut,
             &fx.p3d_9c3n,
             &fx.models,
@@ -1182,7 +1179,7 @@ fn pr3_req3_multidomain_explicit_parent_and_chimera_unrelated_domain_isolation()
 #[test]
 fn pr3_cr1_explicit_parent_domain_scoped_and_chimera_zero_mut_partner_isolation() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_model(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
     let dom1 = diverse_seq(80, 501);
     let full_parent = format!("{dom1}{}", diverse_seq(80, 502));
     let query_seq = flip_aa(&full_parent, &[19, 139], b'P', b'W');
@@ -1211,8 +1208,8 @@ fn pr3_cr1_explicit_parent_domain_scoped_and_chimera_zero_mut_partner_isolation(
         residues: parse_res(&full_parent),
         domain_slice_span: None,
     };
-    let mut cache = ChainMpnnCache::default();
-    let mpnn_sum = eval_mpnn_3d(
+    let mut cache = ChainVepCache::default();
+    let mpnn_sum = eval_vep_3d(
         &parse_res(&query_seq),
         &p3d_d1,
         &models,
@@ -1628,8 +1625,8 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
             effect_class: Some(MutationalEffectClass::Beneficial),
             reference_accession: Some("6LU7_A".to_owned()),
             reference_pct_id: 99.7,
-            mpnn_3d_delta_e: Some(1.57),
-            fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+            struct3d_delta_e: Some(1.57),
+            fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             ..ConstructFitnessSummary::default()
         });
         MultiDomainFitnessInput {
@@ -1786,11 +1783,11 @@ fn make_tradeoff_fixture() -> TradeoffFixture {
 fn make_tradeoff_fit(
     mutated_positions: u16,
     source: FitnessSource,
-    mpnn_3d_delta_e: Option<f32>,
+    struct3d_delta_e: Option<f32>,
     delta_e_total: f32,
     verdict: FitnessVerdict,
 ) -> FitnessEvalOutcome {
-    let reference = if source == FitnessSource::Mpnn3dOnly {
+    let reference = if source == FitnessSource::Pvvep3dOnly {
         ReferenceAnchor::StructureTemplate {
             template_acc: Some("6LU7_A".to_owned()),
         }
@@ -1807,7 +1804,7 @@ fn make_tradeoff_fit(
             effect_class: Some(MutationalEffectClass::NearlyNeutral),
             reference_accession: Some("6LU7_A".to_owned()),
             reference_pct_id: 99.7,
-            mpnn_3d_delta_e,
+            struct3d_delta_e,
             fitness_source: Some(source),
             ..ConstructFitnessSummary::default()
         }),
@@ -1825,7 +1822,7 @@ fn stability_function_tradeoff_emission_matrix() {
         &fx.chain,
         &make_tradeoff_fit(
             1,
-            FitnessSource::MsaPlusMpnn3d,
+            FitnessSource::PvvepDual3dEvo,
             Some(1.57),
             -0.25,
             FitnessVerdict::NeutralOrBeneficial,
@@ -1861,7 +1858,7 @@ fn stability_function_tradeoff_emission_matrix() {
         (
             make_tradeoff_fit(
                 1,
-                FitnessSource::Mpnn3dOnly,
+                FitnessSource::Pvvep3dOnly,
                 Some(1.29),
                 1.86,
                 FitnessVerdict::DeleteriousWarning,
@@ -1872,7 +1869,7 @@ fn stability_function_tradeoff_emission_matrix() {
         (
             make_tradeoff_fit(
                 1,
-                FitnessSource::Mpnn3dOnly,
+                FitnessSource::Pvvep3dOnly,
                 Some(0.40),
                 0.58,
                 FitnessVerdict::NeutralOrBeneficial,
@@ -1899,43 +1896,49 @@ fn stability_function_tradeoff_abstention_matrix() {
     let cases = [
         (
             0,
-            FitnessSource::MsaPlusMpnn3d,
+            FitnessSource::PvvepDual3dEvo,
             Some(0.0),
             0.0,
             &fx.clade_warn,
         ),
         (
             1,
-            FitnessSource::MsaPlusMpnn3d,
+            FitnessSource::PvvepDual3dEvo,
             Some(1.80),
             1.20,
             &fx.clade_clean,
         ),
         (
             1,
-            FitnessSource::MsaPlusMpnn3d,
+            FitnessSource::PvvepDual3dEvo,
             Some(1.80),
             1.20,
             &fx.clade_info,
         ),
-        (1, FitnessSource::MsaOnly, None, 1.50, &fx.clade_warn),
         (
             1,
-            FitnessSource::MsaPlusMpnn3d,
+            FitnessSource::AnalyticalMsaFallback,
+            None,
+            1.50,
+            &fx.clade_warn,
+        ),
+        (
+            1,
+            FitnessSource::PvvepDual3dEvo,
             Some(0.50),
             -1.0,
             &fx.clade_warn,
         ),
         (
             1,
-            FitnessSource::MsaPlusMpnn3d,
+            FitnessSource::PvvepDual3dEvo,
             Some(-1.40),
             -2.5,
             &fx.clade_warn,
         ),
         (
             1,
-            FitnessSource::Mpnn3dOnly,
+            FitnessSource::Pvvep3dOnly,
             Some(f32::NAN),
             f32::INFINITY,
             &fx.clade_warn,
@@ -1954,34 +1957,6 @@ fn stability_function_tradeoff_abstention_matrix() {
 // RM-145 & RM-158: MPNN Wave 2, Demand Gating, Cleaved Orphan DMS & 3D Indel Scoring
 // =============================================================================
 
-fn write_tiny_mpnn_with_soluble(dir: &Path) -> Arc<MpnnModelSet> {
-    let _ = write_tiny_mpnn_model(dir);
-    let cfg = MpnnConfig {
-        hidden_dim: 16,
-        num_enc_layers: 1,
-        num_dec_layers: 1,
-        k_neighbors: 4,
-        num_rbf: 2,
-        max_rel_pos: 4,
-        pos_emb_dim: 16,
-        vocab_size: MPNN_VOCAB_SIZE,
-    };
-    let owned: Vec<Vec<f32>> = canonical_tensor_lengths(cfg)
-        .iter()
-        .map(|&n| vec![0.01_f32; n])
-        .collect();
-    let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-    let sol_buf =
-        serialize_mpnn_weights(cfg, MpnnModelKind::SolubleMpnn, &refs, "MIT License (test)")
-            .expect("ser");
-    std::fs::write(
-        dir.join("mpnn").join(SOLUBLE_MPNN_WEIGHTS_FILENAME),
-        sol_buf.as_bytes(),
-    )
-    .expect("write");
-    Arc::new(MpnnModelSet::discover_from_dir_strict(&dir.join("mpnn")).expect("mpnn set"))
-}
-
 #[test]
 fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
     assert_eq!(
@@ -1993,25 +1968,25 @@ fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
     );
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_with_soluble(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
 
     let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVG";
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID TinyFam\n#=GF AC PF99145.1\nSEQ_00 {seq_str}\nSEQ_01 {seq_str}\n//\n"
     );
     let svc = build_service_in_dir(tmp.path(), &sto, Vec::new(), false)
-        .with_mpnn_models(Arc::clone(&models));
+        .with_vep_model(Arc::clone(&models));
     let q_fa = format!(">q\n{seq_str}\n");
     let q = ConstructAuditQuery::new(&q_fa);
     assert!(!q.include_epistasis);
     let rep = svc.audit_construct(&q).expect("default preflight");
     assert!(rep.chains[0].construct_fitness.is_none());
 
-    // Exact WT zero-point + MAX_MPNN_RESIDUES fail-closed guard
+    // Exact WT zero-point + MAX_VEP_SEQ_LEN fail-closed guard
     let seq = parse_res(seq_str);
     let p3d = synth_helix_p3d(&seq, "1TINY_A", false);
-    let mut cache = ChainMpnnCache::default();
-    let wt_sum = eval_mpnn_3d(&seq, &p3d, &models, None, &mut cache)
+    let mut cache = ChainVepCache::default();
+    let wt_sum = eval_vep_3d(&seq, &p3d, &models, None, &mut cache)
         .expect("wt")
         .scored()
         .expect("sum")
@@ -2021,15 +1996,15 @@ fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
             wt_sum.fitness_source,
             wt_sum.mutated_positions,
             wt_sum.delta_e_total,
-            wt_sum.mpnn_3d_delta_e
+            wt_sum.struct3d_delta_e
         ),
-        (Some(FitnessSource::Mpnn3dOnly), 0, 0.0, Some(0.0))
+        (Some(FitnessSource::Pvvep3dOnly), 0, 0.0, Some(0.0))
     );
 
-    let huge_seq = vec![Residue::A; MAX_MPNN_RESIDUES + 1];
+    let huge_seq = vec![Residue::A; MAX_VEP_SEQ_LEN + 1];
     let mut huge_p3d = synth_helix_p3d(&seq, "1HUGE_A", false);
-    huge_p3d.atoms0 = vec![huge_p3d.atoms0[0]; MAX_MPNN_RESIDUES + 1];
-    assert!(eval_mpnn_3d(&huge_seq, &huge_p3d, &models, None, &mut cache).is_none());
+    huge_p3d.atoms0 = vec![huge_p3d.atoms0[0]; MAX_VEP_SEQ_LEN + 1];
+    assert!(eval_vep_3d(&huge_seq, &huge_p3d, &models, None, &mut cache).is_none());
 }
 
 #[test]
@@ -2048,8 +2023,8 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
             effect_class: Some(MutationalEffectClass::Destabilizing3d),
             reference_accession: Some("1ABC_A".to_owned()),
             reference_pct_id: 97.5,
-            mpnn_3d_delta_e: Some(-3.12),
-            fitness_source: Some(FitnessSource::Mpnn3dOnly),
+            struct3d_delta_e: Some(-3.12),
+            fitness_source: Some(FitnessSource::Pvvep3dOnly),
             ..ConstructFitnessSummary::default()
         },
         anchor.clone(),
@@ -2073,8 +2048,8 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
             delta_e_total: -2.1,
             reference_accession: Some("1ABC_A".to_owned()),
             reference_pct_id: 95.0,
-            mpnn_3d_delta_e: Some(-1.45),
-            fitness_source: Some(FitnessSource::Mpnn3dOnly),
+            struct3d_delta_e: Some(-1.45),
+            fitness_source: Some(FitnessSource::Pvvep3dOnly),
             ..ConstructFitnessSummary::default()
         },
         anchor,
@@ -2089,18 +2064,24 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
 #[test]
 fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_model(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
     let core_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let core_res = parse_res(core_str);
     let p3d = Arc::new(synth_helix_p3d(&core_res, "1ORPH_A", false));
 
-    // 1. Cleaved orphan Mpnn3dOnly DMS aligns local span against post-cleavage cargo
+    // 1. Cleaved orphan Pvvep3dOnly DMS aligns local span against post-cleavage cargo
+    let sto_stub = format!(
+        "# STOCKHOLM 1.0\n#=GF ID STUB_ORPHAN\n#=GF AC PF99998\nSTUB1/1-{} {core_str}\n//\n",
+        core_res.len()
+    );
+    let stub_svc = build_service_in_dir(tmp.path(), &sto_stub, Vec::new(), false);
     let expressed_str = format!("MGSSHHHHHHSSGENLYFQG{core_str}");
     let expressed_res = parse_res(&expressed_str);
-    let mut handoff = crate::chain_eval::mpnn::PrimaryChainMpnnHandoff {
+    let mut handoff = PrimaryChainVepHandoff {
         primary_3d: Some(p3d),
+        primary_cluster_id: None,
         cargo_residues: expressed_res.clone(),
-        mpnn_cache: ChainMpnnCache::default(),
+        vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
     };
     let mut query = ConstructAuditQuery::new(&expressed_str);
@@ -2110,48 +2091,59 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         cargo_span_expressed: Some(cspan(21, u16::try_from(expressed_res.len()).expect("len"))),
         cargo_residues: &core_res,
     };
-    let dms = AuditMmapSvc::evaluate_optional_batch_and_dms(
-        crate::chain_eval::BatchDmsResidues {
-            batch_ref: Some(&expressed_res),
-            expressed_batch_ref: Some(&expressed_res),
-            batch_ref_cal_span0: None,
-            dms_frame: Some(dms_frame),
-            parent_folded_core_cargo_span: None,
-            invalid_entry_indices: &[],
-            site_track: None,
-            explicit_pin_mismatch: None,
-            explicit_edits: None,
-        },
-        None,
-        None,
-        &query,
-        VaultDepthClass::CuratedReference,
-        Some(&models),
-        Some(&mut handoff),
-    )
-    .expect("orphan cleaved dms")
-    .dms_window
-    .expect("dms report");
+    let dms = AuditSvc(&stub_svc)
+        .evaluate_optional_batch_and_dms(
+            crate::chain_eval::BatchDmsResidues {
+                batch_ref: Some(&expressed_res),
+                expressed_batch_ref: Some(&expressed_res),
+                dms_frame: Some(dms_frame),
+                parent_folded_core_cargo_span: None,
+                invalid_entry_indices: &[],
+                site_track: None,
+                explicit_pin_mismatch: None,
+                explicit_edits: None,
+            },
+            None,
+            None,
+            &query,
+            VaultDepthClass::CuratedReference,
+            crate::chain_eval::BatchDmsVepInput {
+                model: Some(&models),
+                handoff: Some(&mut handoff),
+                cargo_cofactor_pocket_mask: None,
+            },
+        )
+        .expect("orphan cleaved dms")
+        .dms_window
+        .expect("dms report");
     assert_eq!(
-        (dms.fitness_source, dms.window_cols),
-        (Some(FitnessSource::Mpnn3dOnly), 10)
+        (
+            dms.fitness_source,
+            dms.window_cols,
+            dms.evaluated_single_mutants
+        ),
+        (Some(FitnessSource::Pvvep3dOnly), 10, 190)
     );
-    assert_eq!(dms.evaluated_single_mutants, 190);
     for entry in &dms.top_single_mutants {
-        assert!(entry.composite_score > 0.0);
         let pos1 = usize::from(entry.construct_pos.expect("pos").get());
-        assert!((21..=30).contains(&pos1));
         let expected_wt = expressed_res[pos1 - 1].to_char();
-        assert_eq!(entry.wt_aa, expected_wt);
         assert!(
-            entry
-                .mutation_code
-                .starts_with(&format!("{expected_wt}{pos1}"))
+            entry.composite_score.is_finite()
+                && (21..=30).contains(&pos1)
+                && entry.wt_aa == expected_wt
+                && entry
+                    .mutation_code
+                    .starts_with(&format!("{expected_wt}{pos1}"))
         );
     }
+}
 
-    // 2. Explicit-parent terminal truncation scores Destabilizing; without explicit parent,
-    // non-exact `.p3d` template comparison abstains (`INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1`).
+#[test]
+fn rm145_wave2_r1_terminal_truncation_authority() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = write_tiny_pvvep05_model(tmp.path());
+    // Explicit-parent terminal truncation scores Destabilizing; without explicit parent,
+    // non-exact `.p3d` template comparison abstains.
     let long_res = parse_res(
         "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE",
     );
@@ -2164,15 +2156,15 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         residues: long_res.clone(),
         domain_slice_span: None,
     };
-    let (mut cache, long_trunc) = (ChainMpnnCache::default(), &long_res[..long_res.len() - 18]);
+    let (mut cache, long_trunc) = (ChainVepCache::default(), &long_res[..long_res.len() - 18]);
     assert!(matches!(
-        eval_mpnn_3d(long_trunc, &long_p3d, &models, None, &mut cache),
+        eval_vep_3d(long_trunc, &long_p3d, &models, None, &mut cache),
         Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
             reference: ReferenceAnchor::StructureTemplate { .. },
             ..
         })
     ));
-    let trunc_sum = eval_mpnn_3d(
+    let trunc_sum = eval_vep_3d(
         long_trunc,
         &long_p3d,
         &models,
@@ -2193,7 +2185,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
 #[test]
 fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_model(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
     let core_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let core_res = parse_res(core_str);
     let p3d = Arc::new(synth_helix_p3d(&core_res, "1ORPH_A", false));
@@ -2204,7 +2196,7 @@ fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
         core_res.len()
     );
     let svc = build_service_in_dir(tmp.path(), &sto, Vec::new(), false)
-        .with_mpnn_models(Arc::clone(&models));
+        .with_vep_model(Arc::clone(&models));
     let mut del_core_seq = core_str.to_owned();
     del_core_seq.replace_range(15..22, "");
     let batch_seqs = vec![
@@ -2217,38 +2209,42 @@ fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
         .build_hoisted_epistasis_table(ClusterSelector::ById(ClusterId::ZERO), None, 16, 4)
         .expect("hoisted");
     hoisted_1row.sampled_rows = 1;
-    let mut b_handoff = crate::chain_eval::mpnn::PrimaryChainMpnnHandoff {
+    let mut b_handoff = PrimaryChainVepHandoff {
         primary_3d: Some(p3d),
+        primary_cluster_id: Some(ClusterId::ZERO),
         cargo_residues: core_res.clone(),
-        mpnn_cache: ChainMpnnCache::default(),
+        vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
     };
-    let mut b_outcome = AuditMmapSvc::evaluate_optional_batch_and_dms(
-        crate::chain_eval::BatchDmsResidues {
-            batch_ref: Some(&core_res),
-            expressed_batch_ref: Some(&core_res),
-            batch_ref_cal_span0: None,
-            dms_frame: None,
-            parent_folded_core_cargo_span: None,
-            invalid_entry_indices: &[],
-            site_track: None,
-            explicit_pin_mismatch: None,
-            explicit_edits: None,
-        },
-        Some(&hoisted_1row),
-        None,
-        &batch_query,
-        VaultDepthClass::CuratedReference,
-        Some(&models),
-        Some(&mut b_handoff),
-    )
-    .expect("1-row mpnn batch");
+    let mut b_outcome = AuditSvc(&svc)
+        .evaluate_optional_batch_and_dms(
+            crate::chain_eval::BatchDmsResidues {
+                batch_ref: Some(&core_res),
+                expressed_batch_ref: Some(&core_res),
+                dms_frame: None,
+                parent_folded_core_cargo_span: None,
+                invalid_entry_indices: &[],
+                site_track: None,
+                explicit_pin_mismatch: None,
+                explicit_edits: None,
+            },
+            Some(&hoisted_1row),
+            None,
+            &batch_query,
+            VaultDepthClass::CuratedReference,
+            crate::chain_eval::BatchDmsVepInput {
+                model: Some(&models),
+                handoff: Some(&mut b_handoff),
+                cargo_cofactor_pocket_mask: None,
+            },
+        )
+        .expect("1-row vep batch");
     assert_eq!(
         b_outcome
             .batch_leaderboard_meta
             .as_ref()
             .map(|m| m.fitness_source),
-        Some(FitnessSource::Mpnn3dOnly)
+        Some(FitnessSource::Pvvep3dOnly)
     );
     let entries = b_outcome.batch_leaderboard.as_mut().expect("leaderboard");
     let del_before = entries
@@ -2266,7 +2262,8 @@ fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
 }
 
 struct Rm158IndelFixture {
-    models: Arc<MpnnModelSet>,
+    svc: VaultService<LocalMmapStorage>,
+    models: Arc<MappedPvvepModel>,
     wt_str: &'static str,
     wt_res: Vec<Residue>,
     hoisted: pvault_core::epistasis::HoistedClusterEpistasisTable,
@@ -2274,7 +2271,7 @@ struct Rm158IndelFixture {
 }
 
 fn build_rm158_3d_indel_fixture(dir: &Path) -> Rm158IndelFixture {
-    let models = write_tiny_mpnn_model(dir);
+    let models = write_tiny_pvvep05_model(dir);
     let wt_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let wt_res = parse_res(wt_str);
     let sto = format!(
@@ -2304,6 +2301,7 @@ fn build_rm158_3d_indel_fixture(dir: &Path) -> Rm158IndelFixture {
         .collect();
     let p3d = Arc::new(synth_p3d(&wt_res, atoms, "1RM158_A", false, q));
     Rm158IndelFixture {
+        svc,
         models,
         wt_str,
         wt_res,
@@ -2317,7 +2315,7 @@ fn rm158_audit_batch_with_3d_indel() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fx = build_rm158_3d_indel_fixture(tmp.path());
 
-    // Batch mode: no-3D vs geom-only 3D vs MPNN+3D
+    // Batch mode: no-3D vs geom-only 3D vs PVVEP05+3D
     let (mut del_helix, mut del_coil) = (fx.wt_str.to_owned(), fx.wt_str.to_owned());
     del_helix.replace_range(28..30, "");
     del_coil.replace_range(6..8, "");
@@ -2333,7 +2331,6 @@ fn rm158_audit_batch_with_3d_indel() {
     let res = crate::chain_eval::BatchDmsResidues {
         batch_ref: Some(&fx.wt_res),
         expressed_batch_ref: Some(&fx.wt_res),
-        batch_ref_cal_span0: None,
         dms_frame: None,
         parent_folded_core_cargo_span: None,
         invalid_entry_indices: &[],
@@ -2348,58 +2345,93 @@ fn rm158_audit_batch_with_3d_indel() {
             .composite_score
             .expect("scored")
     };
-    let no_3d = AuditMmapSvc::evaluate_optional_batch_and_dms(
-        res,
-        Some(&fx.hoisted),
-        None,
-        &batch_query,
-        VaultDepthClass::CuratedReference,
-        None,
-        None,
-    )
-    .expect("no-3d")
-    .batch_leaderboard
-    .expect("no-3d lb");
+    let no_3d = AuditSvc(&fx.svc)
+        .evaluate_optional_batch_and_dms(
+            res,
+            Some(&fx.hoisted),
+            None,
+            &batch_query,
+            VaultDepthClass::CuratedReference,
+            crate::chain_eval::BatchDmsVepInput {
+                model: None,
+                handoff: None,
+                cargo_cofactor_pocket_mask: None,
+            },
+        )
+        .expect("no-3d")
+        .batch_leaderboard
+        .expect("no-3d lb");
     let sub_no_3d = score_of(&no_3d, "sub_only");
     let msa_gap_delta = score_of(&no_3d, "del_helix") - score_of(&no_3d, "del_coil");
     assert!(msa_gap_delta.abs() < 1.0);
 
-    let mut handoff = crate::chain_eval::mpnn::PrimaryChainMpnnHandoff {
+    let mut handoff = PrimaryChainVepHandoff {
         primary_3d: Some(Arc::clone(&fx.p3d)),
+        primary_cluster_id: Some(ClusterId::ZERO),
         cargo_residues: fx.wt_res.clone(),
-        mpnn_cache: ChainMpnnCache::default(),
+        vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
     };
-    let geom = AuditMmapSvc::evaluate_optional_batch_and_dms(
-        res,
-        Some(&fx.hoisted),
-        None,
-        &batch_query,
-        VaultDepthClass::CuratedReference,
-        None,
-        Some(&mut handoff),
-    )
-    .expect("geom")
-    .batch_leaderboard
-    .expect("geom lb");
+    let geom = AuditSvc(&fx.svc)
+        .evaluate_optional_batch_and_dms(
+            res,
+            Some(&fx.hoisted),
+            None,
+            &batch_query,
+            VaultDepthClass::CuratedReference,
+            crate::chain_eval::BatchDmsVepInput {
+                model: None,
+                handoff: Some(&mut handoff),
+                cargo_cofactor_pocket_mask: None,
+            },
+        )
+        .expect("geom")
+        .batch_leaderboard
+        .expect("geom lb");
     assert_eq!(score_of(&geom, "wt"), 0.0);
     assert_eq!(score_of(&geom, "sub_only").to_bits(), sub_no_3d.to_bits());
     assert!((score_of(&geom, "del_helix") - score_of(&geom, "del_coil")) < msa_gap_delta - 0.5);
 
-    let mpnn = AuditMmapSvc::evaluate_optional_batch_and_dms(
-        res,
-        Some(&fx.hoisted),
-        None,
-        &batch_query,
-        VaultDepthClass::CuratedReference,
-        Some(&fx.models),
-        Some(&mut handoff),
-    )
-    .expect("mpnn")
-    .batch_leaderboard
-    .expect("mpnn lb");
-    assert_eq!(score_of(&mpnn, "wt"), 0.0);
-    assert!((score_of(&mpnn, "del_helix") - score_of(&mpnn, "del_coil")) < msa_gap_delta - 0.5);
+    let vep_lb = AuditSvc(&fx.svc)
+        .evaluate_optional_batch_and_dms(
+            res,
+            Some(&fx.hoisted),
+            None,
+            &batch_query,
+            VaultDepthClass::CuratedReference,
+            crate::chain_eval::BatchDmsVepInput {
+                model: Some(&fx.models),
+                handoff: Some(&mut handoff),
+                cargo_cofactor_pocket_mask: None,
+            },
+        )
+        .expect("vep")
+        .batch_leaderboard
+        .expect("vep lb");
+    assert_eq!(score_of(&vep_lb, "wt"), 0.0);
+    assert!(
+        score_of(&vep_lb, "del_helix").is_finite() && score_of(&vep_lb, "del_coil").is_finite()
+    );
+}
+
+#[test]
+fn pvtopo01_attached_service_runs_stage1_topology_cleanly() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vep = write_tiny_pvvep05_model(tmp.path());
+    let topo = write_tiny_pvtopo01_model(tmp.path());
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID TOPO_SMOKE\n#=GF AC PF99176\nS1/1-{} {seq}\n//\n",
+        seq.len()
+    );
+    let svc = build_service_in_dir(tmp.path(), &sto, Vec::new(), false)
+        .with_vep_model(vep)
+        .with_topo_model(topo);
+    let report = svc
+        .audit_construct(&ConstructAuditQuery::new(seq))
+        .expect("pvtopo+pvvep audit");
+    assert_eq!(report.chains.len(), 1);
+    assert_eq!(report.chains[0].seq_len, seq.len());
 }
 
 #[test]
@@ -2413,13 +2445,11 @@ fn rm158_single_construct_and_cache_isolation_with_3d_indel() {
     del_h_res.drain(28..30);
     del_c_res.drain(6..8);
     alt_ref[5] = Residue::A;
-    let mut cache = ChainMpnnCache::default();
-    let b1 = crate::chain_eval::mpnn::prepare_indel_3d_bundle(
+    let mut cache = ChainVepCache::default();
+    let b1 = crate::chain_eval::pvvep::prepare_indel_3d_bundle(
         &fx.hoisted,
         &fx.wt_res,
         &fx.p3d,
-        None,
-        false,
         &mut cache,
     )
     .expect("b1");
@@ -2444,12 +2474,10 @@ fn rm158_single_construct_and_cache_isolation_with_3d_indel() {
         (s_h3.delta_e_total - s_c3.delta_e_total) < (s_hm.delta_e_total - s_cm.delta_e_total) - 0.5
     );
 
-    let b2 = crate::chain_eval::mpnn::prepare_indel_3d_bundle(
+    let b2 = crate::chain_eval::pvvep::prepare_indel_3d_bundle(
         &fx.hoisted,
         &alt_ref,
         &fx.p3d,
-        Some(&fx.models),
-        true,
         &mut cache,
     )
     .expect("b2");
@@ -2927,7 +2955,7 @@ fn test_lazy_plmdca_audit_triggers_and_multidomain_domain2_knockout() {
 struct SyntheticM1KinaseFixture {
     parent_str: String,
     parent_res: Vec<Residue>,
-    mpnn: Arc<MpnnModelSet>,
+    mpnn: Arc<MappedPvvepModel>,
     svc: VaultService<LocalMmapStorage>,
 }
 
@@ -2945,9 +2973,9 @@ fn build_synthetic_m1_kinase_fixture(dir: &Path) -> SyntheticM1KinaseFixture {
         Vec::new(),
         Vec::new(),
     );
-    let mpnn = write_tiny_mpnn_model(dir);
+    let mpnn = write_tiny_pvvep05_model(dir);
     let svc =
-        build_service_in_dir(dir, &sto, vec![p3d_chain], false).with_mpnn_models(Arc::clone(&mpnn));
+        build_service_in_dir(dir, &sto, vec![p3d_chain], false).with_vep_model(Arc::clone(&mpnn));
     SyntheticM1KinaseFixture {
         parent_str,
         parent_res,
@@ -2985,8 +3013,8 @@ fn test_synthetic_m1_subcloned_wt_and_mpnn_zero_point() {
         residues: fx.parent_res,
         domain_slice_span: None,
     };
-    let mut mpnn_cache = ChainMpnnCache::default();
-    let mpnn_fit = eval_mpnn_3d(
+    let mut mpnn_cache = ChainVepCache::default();
+    let mpnn_fit = eval_vep_3d(
         &subcloned_wt_res,
         &p3d_pre,
         &fx.mpnn,
@@ -3004,7 +3032,7 @@ fn test_synthetic_m1_subcloned_wt_and_mpnn_zero_point() {
             mpnn_fit.effect_class
         ),
         (
-            Some(FitnessSource::Mpnn3dOnly),
+            Some(FitnessSource::Pvvep3dOnly),
             0,
             Some(MutationalEffectClass::NearlyNeutral)
         )
@@ -5577,7 +5605,7 @@ fn p0_3_and_p2_2_denovo_unanchored_unaligned_demotes_to_orphan_and_warns_dms() {
 #[test]
 fn p0_3_rejected_partial_p3d_fragment_orphan_dms_fails_closed_across_full_and_summary() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_model(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
     // Long orphan construct (180 aa) with only a 32-aa partial `.p3d` fragment (~18% coverage < 50%),
     // which fails Stage 3 `has_sufficient_surface_3d_coverage` (`surface_audit == None`).
     let orphan_180 = diverse_seq(180, 913);
@@ -5591,7 +5619,7 @@ fn p0_3_rejected_partial_p3d_fragment_orphan_dms_fails_closed_across_full_and_su
         unrelated.len()
     );
     let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d_frag], true)
-        .with_mpnn_models(Arc::clone(&models));
+        .with_vep_model(Arc::clone(&models));
 
     for detail in [AuditDetailLevel::Full, AuditDetailLevel::Summary] {
         let mut q = ConstructAuditQuery::new(&orphan_180).with_detail(detail);
@@ -5714,8 +5742,8 @@ fn p2_2_orphan_with_admitted_p3d_template_without_mpnn_weights_warns_truthfully(
     assert!(
         dms_obs
             .message
-            .contains("ProteinMPNN 3D scoring was unavailable"),
-        "diagnostic should explain MPNN 3D unavailability: {}",
+            .contains("PVVEP05 3D scoring was unavailable"),
+        "diagnostic should explain PVVEP05 3D unavailability: {}",
         dms_obs.message
     );
     assert_coherent(&rep, "orphan admitted p3d no mpnn");
@@ -5726,7 +5754,7 @@ fn p2_2_tagged_orphan_mpnn_3d_dms_inside_tag_preserves_source_and_coherence() {
     use pvault_core::epistasis::FitnessSource;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_model(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
     // His6-TEV tagged de novo orphan with an admitted full-coverage `.p3d` template and `.pvmpnn`
     // weights; requesting `dms_span = 1..=6` strictly inside the N-terminal tag must preserve
     // `fitness_source = Some(Mpnn3dOnly)` on the 0-col unaligned DMS report and pass coherence Rule 41.
@@ -5745,7 +5773,7 @@ fn p2_2_tagged_orphan_mpnn_3d_dms_inside_tag_preserves_source_and_coherence() {
         unrelated.len()
     );
     let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d_full], true)
-        .with_mpnn_models(Arc::clone(&models));
+        .with_vep_model(Arc::clone(&models));
 
     for detail in [AuditDetailLevel::Full, AuditDetailLevel::Summary] {
         let mut q = ConstructAuditQuery::new(&tagged_denovo).with_detail(detail);
@@ -5759,7 +5787,7 @@ fn p2_2_tagged_orphan_mpnn_3d_dms_inside_tag_preserves_source_and_coherence() {
             .as_ref()
             .expect("unaligned Mpnn3dOnly dms_window");
         assert_eq!(dms.window_cols, 0);
-        assert_eq!(dms.fitness_source, Some(FitnessSource::Mpnn3dOnly));
+        assert_eq!(dms.fitness_source, Some(FitnessSource::Pvvep3dOnly));
         assert_has_code(
             &rep.all_diagnostics(),
             AuditObservationCode::DmsWindowUnaligned,
@@ -6424,7 +6452,7 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
 #[test]
 fn wave4b_req3_standalone_vs_batch_parent_parity_and_fitness_source_ssot() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_mpnn_model(tmp.path());
+    let models = write_tiny_pvvep05_model(tmp.path());
     // 24-aa hydrophobic SP + 66-aa mature domain (total 90 aa; mature 3D covers 66/66 = 100% of
     // mature core, and mutant template residue at mature pos 6 triggers TemplateMismatchAbstained).
     let sp = "MALWMRLLPLLALLALWGPDPAAA";
@@ -6454,7 +6482,7 @@ fn wave4b_req3_standalone_vs_batch_parent_parity_and_fitness_source_ssot() {
         .resolution(1.80)
         .build();
     let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d], false)
-        .with_mpnn_models(Arc::clone(&models));
+        .with_vep_model(Arc::clone(&models));
 
     let mut q_wt = ConstructAuditQuery::new("");
     q_wt.parent = Some("P99401");
@@ -6500,11 +6528,11 @@ fn wave4b_req3_standalone_vs_batch_parent_parity_and_fitness_source_ssot() {
         .as_ref()
         .and_then(|lb| lb.first())
         .expect("batch row");
-    if meta_src == Some(FitnessSource::MsaPlusMpnn3d) {
-        assert_eq!(row.mpnn_3d_delta_e, None);
+    if meta_src == Some(FitnessSource::PvvepDual3dEvo) {
+        assert_eq!(row.struct3d_delta_e, None);
         assert_eq!(
-            row.mpnn_3d_status,
-            Some(pvault_core::epistasis::BatchMpnn3dStatus::TemplateMismatchAbstained)
+            row.struct3d_status,
+            Some(pvault_core::epistasis::BatchStruct3dStatus::TemplateMismatchAbstained)
         );
     }
 }

@@ -1872,7 +1872,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         primary_hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_cofactor_pocket_mask: Option<&[bool]>,
         primary_chain: Option<&ChainViabilityDto>,
-        primary_mpnn_handoff: Option<&mut chain_eval::mpnn::PrimaryChainMpnnHandoff>,
+        primary_vep_handoff: Option<&mut chain_eval::pvvep::PrimaryChainVepHandoff>,
     ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
         let has_explicit_primary = !trim_bom_and_whitespace(input.query.fasta_or_seq).is_empty()
             || input.seeded_unique_member_sid.is_some()
@@ -1913,7 +1913,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
             None => (None, None),
         };
-        let batch_site_track = primary_mpnn_handoff.as_deref().and_then(|handoff| {
+        let batch_site_track = primary_vep_handoff.as_deref().and_then(|handoff| {
             let track = &handoff.site_track;
             if track.entries.is_empty() {
                 return None;
@@ -1937,13 +1937,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
             None
         });
-        let batch_ref_cal_span0 =
-            compute_batch_ref_cal_span0(explicit_primary_cargo, primary_prepared, primary_chain);
-        Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
+        self.evaluate_optional_batch_and_dms_with_cofactor_locks(
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
                 expressed_batch_ref: expressed_primary_ref,
-                batch_ref_cal_span0,
                 dms_frame,
                 parent_folded_core_cargo_span,
                 site_track: batch_site_track.as_ref(),
@@ -1951,14 +1948,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 explicit_pin_mismatch: input.explicit_pin_mismatch,
                 explicit_edits: input.explicit_batch_edits,
             },
-            cargo_cofactor_pocket_mask,
             primary_hoisted,
             primary_chain,
             input.query,
             vault_depth,
-            chain_eval::BatchDmsMpnnInput {
-                models: self.mpnn_models(),
-                handoff: primary_mpnn_handoff,
+            chain_eval::BatchDmsVepInput {
+                model: self.vep_model(),
+                handoff: primary_vep_handoff,
+                cargo_cofactor_pocket_mask,
             },
         )
     }
@@ -2050,7 +2047,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut chains = Vec::with_capacity(input.prepared.len());
         let mut chain_summaries = Vec::with_capacity(input.prepared.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
-        let mut primary_mpnn_handoff: Option<chain_eval::mpnn::PrimaryChainMpnnHandoff> = None;
+        let mut primary_vep_handoff: Option<chain_eval::pvvep::PrimaryChainVepHandoff> = None;
 
         let vault_depth = self.classify_vault_depth(input.query.vault_name);
         let owned_partitions = input
@@ -2091,7 +2088,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 chain_summaries: &mut chain_summaries,
                 raw_sink: &mut raw_sink,
                 primary_hoisted: &mut primary_hoisted,
-                primary_mpnn_handoff: &mut primary_mpnn_handoff,
+                primary_vep_handoff: &mut primary_vep_handoff,
             },
         );
 
@@ -2128,7 +2125,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             primary_hoisted.as_ref(),
             primary_cofactor_pocket_mask.as_deref(),
             chains.first(),
-            primary_mpnn_handoff.as_mut(),
+            primary_vep_handoff.as_mut(),
         )?;
         let (template_caveats, any_experimental_cofactor_authority) =
             collect_report_template_caveats_and_cofactor_authority(&chain_summaries);
@@ -2190,7 +2187,7 @@ pub(crate) struct AuditChainsEvalOutputs<'a> {
     pub(crate) chain_summaries: &'a mut Vec<ChainEvaluatedSummary>,
     pub(crate) raw_sink: &'a mut DiagnosticSink,
     pub(crate) primary_hoisted: &'a mut Option<HoistedClusterEpistasisTable>,
-    pub(crate) primary_mpnn_handoff: &'a mut Option<chain_eval::mpnn::PrimaryChainMpnnHandoff>,
+    pub(crate) primary_vep_handoff: &'a mut Option<chain_eval::pvvep::PrimaryChainVepHandoff>,
 }
 
 fn drain_evaluated_chain_slots(
@@ -2220,7 +2217,8 @@ fn drain_evaluated_chain_slots(
 
 impl<S: VaultStorage> AuditSvc<'_, S> {
     fn build_single_chain_audit_input<'b>(
-        mpnn_status: &'b pvault_query::service::MpnnRuntimeStatus,
+        vep_status: &'b pvault_query::service::VepRuntimeStatus,
+        topo_status: &'b pvault_query::service::TopoRuntimeStatus,
         input: &'b AuditCoreRequest<'b>,
         eval_ctx: &'b AuditChainsEvalContext<'b>,
         class: &SubunitEquivalenceClass,
@@ -2267,7 +2265,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     .cargo_partition
                     .class_for_chain(rep_idx)
                     .is_some_and(SubunitEquivalenceClass::is_multi_copy),
-            mpnn_status,
+            vep_status,
+            topo_status,
         }
     }
 
@@ -2289,7 +2288,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         };
 
         let single_input = Self::build_single_chain_audit_input(
-            self.mpnn_status(),
+            self.vep_status(),
+            self.topo_status(),
             input,
             eval_ctx,
             class,
@@ -2302,16 +2302,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             diagnostics: rep_diags,
             hoisted: hoisted_opt,
             expressed_cofactor_pocket_mask,
-            mpnn_cache,
+            vep_cache,
             primary_3d,
+            primary_cluster_id,
             site_track,
         } = self.evaluate_single_chain_audit(&single_input);
         let primary_carry = if rep_idx == 0 {
             Some(Box::new(PrimaryChainEvalCarry {
                 hoisted: hoisted_opt.map(|(_, _, h)| h),
-                mpnn_handoff: chain_eval::mpnn::PrimaryChainMpnnHandoff {
-                    mpnn_cache,
+                vep_handoff: chain_eval::pvvep::PrimaryChainVepHandoff {
+                    vep_cache,
                     primary_3d,
+                    primary_cluster_id,
                     cargo_residues: rep_valid.cargo_chain.residues.clone(),
                     site_track,
                 },
@@ -2319,10 +2321,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }))
         } else {
             // INV-6: Drop non-primary heavy buffers inside the Rayon worker closure before
-            // returning so collected multi-chain heap stays bounded at O(1 MPNN cache + K DTOs).
+            // returning so collected multi-chain heap stays bounded at O(1 VEP cache + K DTOs).
             drop((
                 hoisted_opt,
-                mpnn_cache,
+                vep_cache,
                 primary_3d,
                 site_track,
                 expressed_cofactor_pocket_mask,
@@ -2398,7 +2400,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                         if let Some(h_table) = carry.hoisted {
                             *out.primary_hoisted = Some(h_table);
                         }
-                        *out.primary_mpnn_handoff = Some(carry.mpnn_handoff);
+                        *out.primary_vep_handoff = Some(carry.vep_handoff);
                         primary_cofactor_pocket_mask = carry.expressed_cofactor_pocket_mask;
                     }
                     out.raw_sink.extend_from_sink(rep_diags);
@@ -2429,7 +2431,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
 struct PrimaryChainEvalCarry {
     hoisted: Option<HoistedClusterEpistasisTable>,
-    mpnn_handoff: chain_eval::mpnn::PrimaryChainMpnnHandoff,
+    vep_handoff: chain_eval::pvvep::PrimaryChainVepHandoff,
     expressed_cofactor_pocket_mask: Option<Vec<bool>>,
 }
 
@@ -2691,41 +2693,6 @@ fn rebase_csr_hits_cov_query_for_core_spans<'a>(
         rebuilt.push_chain_hits(hits);
     }
     std::borrow::Cow::Owned(rebuilt)
-}
-
-/// Rebases `primary_chain.cleavage_profile.target_core_span.or(mature_span)` into `batch_ref`'s
-/// 0-based typed [`pvault_core::types::Span0`] coordinate frame so Stage 4 `MpnnEnsembleScale`
-/// calibration evaluates both the mutant-backbone guard and the `>= 50%` 3D coverage denominator
-/// strictly over the same post-cleavage target core as Stage 2 (`INV-7`).
-fn compute_batch_ref_cal_span0(
-    explicit_primary_cargo: Option<&[Residue]>,
-    primary_prepared: Option<&ValidPreparedChain>,
-    primary_chain: Option<&ChainViabilityDto>,
-) -> Option<pvault_core::types::Span0<pvault_core::types::Construct>> {
-    let batch_ref = explicit_primary_cargo?;
-    let p = primary_prepared?;
-    let core_span = primary_chain
-        .and_then(|c| c.cleavage_profile.as_ref())
-        .and_then(|cp| cp.target_core_span.or(cp.mature_span))?;
-    let ref_offset_in_exp = if batch_ref == p.expressed_chain.residues.as_slice() {
-        0usize
-    } else if batch_ref == p.cargo_chain.residues.as_slice() {
-        p.cargo_offset_in_expressed()
-    } else {
-        return None;
-    };
-    let core_s0 = usize::from(core_span.start_1based().saturating_sub(1));
-    let core_e0 = usize::from(core_span.end_1based());
-    let s = core_s0
-        .saturating_sub(ref_offset_in_exp)
-        .min(batch_ref.len());
-    let e = core_e0
-        .saturating_sub(ref_offset_in_exp)
-        .min(batch_ref.len());
-    if e <= s {
-        return None;
-    }
-    pvault_core::epistasis::span0_from_inclusive(s, e - 1)
 }
 
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by

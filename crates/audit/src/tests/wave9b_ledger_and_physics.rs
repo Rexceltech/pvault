@@ -687,8 +687,8 @@ fn wave9b_a6_flanking_deletions_do_not_corrupt_chromophore_or_mpnn_delta_e() {
         mutated_positions: 1,
         delta_e_indep: -1.5,
         delta_e_total: -2.2,
-        mpnn_3d_delta_e: Some(-2.4),
-        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        struct3d_delta_e: Some(-2.4),
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
         effect_class: Some(MutationalEffectClass::Destabilizing3d),
         ..ConstructFitnessSummary::default()
     };
@@ -700,7 +700,7 @@ fn wave9b_a6_flanking_deletions_do_not_corrupt_chromophore_or_mpnn_delta_e() {
         &mut sum_del,
         &mut verdict_del,
     );
-    assert_eq!(sum_del.mpnn_3d_delta_e, Some(-2.4));
+    assert_eq!(sum_del.struct3d_delta_e, Some(-2.4));
     assert_eq!(
         sum_del.effect_class,
         Some(MutationalEffectClass::Destabilizing3d)
@@ -714,8 +714,8 @@ fn wave9b_a6_flanking_deletions_do_not_corrupt_chromophore_or_mpnn_delta_e() {
         mutated_positions: 2,
         delta_e_indep: -1.5,
         delta_e_total: -2.2,
-        mpnn_3d_delta_e: Some(-2.4),
-        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        struct3d_delta_e: Some(-2.4),
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
         effect_class: Some(MutationalEffectClass::Destabilizing3d),
         ..ConstructFitnessSummary::default()
     };
@@ -728,9 +728,9 @@ fn wave9b_a6_flanking_deletions_do_not_corrupt_chromophore_or_mpnn_delta_e() {
         &mut verdict_mixed,
     );
     assert_eq!(
-        sum_mixed.mpnn_3d_delta_e,
+        sum_mixed.struct3d_delta_e,
         Some(-2.4),
-        "Y66A + flanking deletion must NOT erase finite mpnn_3d_delta_e"
+        "Y66A + flanking deletion must NOT erase finite struct3d_delta_e"
     );
     assert_eq!(
         sum_mixed.effect_class,
@@ -785,8 +785,8 @@ fn wave9b_a6_disulfide_flanking_deletion_and_pure_chromophore_sub() {
         mutated_positions: 1,
         delta_e_indep: -0.2,
         delta_e_total: -0.2,
-        mpnn_3d_delta_e: Some(-0.1),
-        fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+        struct3d_delta_e: Some(-0.1),
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
         effect_class: Some(MutationalEffectClass::NearlyNeutral),
         ..ConstructFitnessSummary::default()
     };
@@ -798,7 +798,7 @@ fn wave9b_a6_disulfide_flanking_deletion_and_pure_chromophore_sub() {
         &mut sum_pure,
         &mut verdict_pure,
     );
-    assert_eq!(sum_pure.mpnn_3d_delta_e, None);
+    assert_eq!(sum_pure.struct3d_delta_e, None);
     assert_eq!(
         sum_pure.effect_class,
         Some(MutationalEffectClass::CovalentPtmGap)

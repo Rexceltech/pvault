@@ -123,8 +123,8 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         S::BatchRankingSkipped
         | S::DmsSkipped
         | S::EpistasisFitnessSkipped
-        | S::Mpnn3dDisabledByFlagSkipped
-        | S::Mpnn3dLengthLimitSkipped
+        | S::VepDisabledByFlagSkipped
+        | S::VepLengthLimitSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ShortPeptideHomologySkipped => ConstructDiagnosticCategory::EvolutionaryEpistasis,
         S::CofactorCheckSkipped => ConstructDiagnosticCategory::ChemicalLiability,
@@ -134,6 +134,7 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         S::NonSecSpiLeaderSkipped
         | S::HostCompatibilitySkipped
         | S::CleavageCheckSkipped
+        | S::TopoDisabledByFlagSkipped
         | S::TopologyCheckSkipped => ConstructDiagnosticCategory::TopologyAndIntent,
         S::DnaOptimizationSkipped => ConstructDiagnosticCategory::InputValidation,
         S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped | S::PdbNoveltySkipped => {

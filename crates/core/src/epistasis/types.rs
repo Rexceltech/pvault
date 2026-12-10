@@ -4,12 +4,12 @@ use super::FitnessSource;
 use super::contacts_csr::HoistedColumn3dContacts;
 use super::indel_3d::Indel3dContext;
 use super::indel_hmm::{ColumnIndelProfile, construct_pos1_from_offset, score_deletion_run};
-use super::mpnn_ensemble::{BatchMpnnContext, CompartmentRedoxRegime};
 use super::msa_mi::SampledRowBitmask;
 use super::mutation_spec::ExplicitParentEditAlignment;
 use super::site_context::{
-    BatchLeaderboardMeta, BatchMpnn3dStatus, BatchVariantStatus, PerResidue3dSiteTrack,
+    BatchLeaderboardMeta, BatchStruct3dStatus, BatchVariantStatus, PerResidue3dSiteTrack,
 };
+use super::site_reliability::CompartmentRedoxRegime;
 use crate::types::{
     CentroidCol, CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
     ConstructSpan1, FrameProjection, Residue, Span0,
@@ -69,7 +69,7 @@ impl EffectClassStructuralGuards {
     pub const METAL_LIGAND: Self = Self(1 << 1);
     /// Variant hits a detected covalent PTM / chromophore 3D backbone gap (e.g., GFP `[STG]YG`).
     pub const COVALENT_PTM_GAP: Self = Self(1 << 2);
-    /// Active 3D `ProteinMPNN` encountered a general unmodeled 3D backbone gap on a mutated site.
+    /// Active 3D scoring encountered a general unmodeled 3D backbone gap on a mutated site.
     pub const UNMODELED_3D_GAP: Self = Self(1 << 3);
 
     #[inline]
@@ -145,12 +145,12 @@ impl EffectClassStructuralGuards {
 pub struct MutationalEffectClassInput {
     /// Authoritative composite $\Delta E$ in bits (`composite_score` / `delta_e_total`).
     pub composite_score: f32,
-    /// Pure unblended evolutionary MSA $\Delta E$ in bits (`msa_delta_e + delta_e_epistatic`),
-    /// `None` under `Mpnn3dOnly` or when no MSA-covered sites mutated.
+    /// Pure unblended evolutionary MSA $\Delta E$ in bits (`evo_total_delta_e` or `msa_delta_e + delta_e_epistatic`),
+    /// `None` under `Pvvep3dOnly` or when no MSA-covered sites mutated.
     pub msa_total_delta_e: Option<f32>,
-    /// Raw Dutton (2024) `ProteinMPNN` 3D $\Delta\Delta G$ in nats (`None` when 3D did not score).
-    pub mpnn_3d_delta_e: Option<f32>,
-    /// Active scoring modality provenance (`MsaOnly` | `Mpnn3dOnly` | `MsaPlusMpnn3d`).
+    /// Raw `Struct3dTowerV3` 3D $\Delta\Delta G$ in nats (`None` when 3D did not score).
+    pub struct3d_delta_e: Option<f32>,
+    /// Active scoring modality provenance (`PvvepEvoOnly` | `Pvvep3dOnly` | `PvvepDual3dEvo` | `AnalyticalMsaFallback`).
     pub fitness_source: FitnessSource,
     /// Hard structural locks and 3D gap coverage flags.
     pub guards: EffectClassStructuralGuards,
@@ -167,22 +167,22 @@ pub struct MutationalEffectClassInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MutationalEffectClass {
-    /// Confirmed 3D thermodynamic fold destabilization (non-discordant `mpnn_3d_delta_e < -1.0`,
-    /// pure `Mpnn3dOnly` $\Delta E < -1.0$, or verified 3D disulfide disruption).
+    /// Confirmed 3D thermodynamic fold destabilization (non-discordant `struct3d_delta_e < -1.0`,
+    /// pure `Pvvep3dOnly` $\Delta E < -1.0$, or verified 3D disulfide disruption).
     #[serde(rename = "destabilizing_3d")]
     Destabilizing3d = 1,
     /// $\Delta E < -1.0$ driven by evolutionary conservation / MSA constraint without confirmed 3D
-    /// fold unfolding (`MsaOnly`, or `mpnn_3d_delta_e >= -1.0` / `None`, e.g., catalytic/DNA-contact
-    /// or metal-binding residues).
+    /// fold unfolding (`PvvepEvoOnly`, `AnalyticalMsaFallback`, or `struct3d_delta_e >= -1.0` /
+    /// `None`, e.g., catalytic/DNA-contact or metal-binding residues).
     EvolutionarilyIntolerant = 2,
     /// Mutation hits a covalent post-translational modification / chromophore backbone gap
     /// (e.g., GFP-family `[STG]YG` triad cyclized into `HETATM CRO`) without confirmed 3D
     /// unfolding at a modeled co-mutated site.
     CovalentPtmGap = 3,
-    /// Evolutionary MSA and rigid-backbone `ProteinMPNN` disagree sharply in direction:
-    /// either MSA is neutral/stabilizing (`>= -0.5`) while fixed-backbone MPNN imposes a bounded
+    /// Evolutionary MSA and 3D structure scoring disagree sharply in direction:
+    /// either MSA is neutral/stabilizing (`>= -0.5`) while fixed-backbone 3D imposes a bounded
     /// steric clash (`< -1.0`, `composite_score >= -2.0`), or MSA is strongly intolerant (`< -1.0`)
-    /// while ligand-blind apo MPNN is favorable (`> 0.5`, pulling `composite_score >= -1.0`)
+    /// while ligand-blind apo 3D is favorable (`> 0.5`, pulling `composite_score >= -1.0`)
     /// without a hard disulfide/metal structural lock.
     #[serde(rename = "discordant_msa_3d")]
     DiscordantMsa3d = 4,
@@ -201,22 +201,22 @@ const _: () = assert!(core::mem::size_of::<Option<MutationalEffectClass>>() == 1
 
 impl MutationalEffectClass {
     /// Minimum evolutionary MSA $\Delta E$ (`-0.5` bits) for rigid-backbone steric-clash
-    /// discordance (`Direction A`: evolution tolerates/favors the variant while rigid MPNN clashes).
+    /// discordance (`Direction A`: evolution tolerates/favors the variant while rigid 3D clashes).
     pub const DISCORDANT_DIR_A_MIN_MSA_BITS: f32 = -0.5;
-    /// Catastrophic composite severity floor (`-2.0` bits) below which `mpnn < -1.0` transitions
+    /// Catastrophic composite severity floor (`-2.0` bits) below which `struct3d < -1.0` transitions
     /// monotonically from `DiscordantMsa3d` into `Destabilizing3d`.
     pub const DISCORDANT_DIR_A_MIN_COMPOSITE_BITS: f32 = -2.0;
-    /// Minimum favorable apo-MPNN $\Delta\Delta G$ (`+0.5` nats) for ligand/catalytic-site
-    /// discordance (`Direction B`: strong MSA intolerance `< -1.0` overwhelmed by favorable MPNN).
-    pub const DISCORDANT_DIR_B_MIN_MPNN_NATS: f32 = 0.5;
+    /// Minimum favorable apo-3D $\Delta\Delta G$ (`+0.5` nats) for ligand/catalytic-site
+    /// discordance (`Direction B`: strong MSA intolerance `< -1.0` overwhelmed by favorable 3D).
+    pub const DISCORDANT_DIR_B_MIN_STRUCT3D_NATS: f32 = 0.5;
 
-    /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D `ProteinMPNN`
-    /// confirms thermodynamic fold destabilization (finite `mpnn_3d_delta_e < -1.0` or pure
-    /// `Mpnn3dOnly`), otherwise [`Self::EvolutionarilyIntolerant`] (`INV-KI14-4STATE-EFFECT-CLASS-2`).
+    /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D scoring confirms
+    /// thermodynamic fold destabilization (finite `struct3d_delta_e < -1.0` or pure `Pvvep3dOnly`),
+    /// otherwise [`Self::EvolutionarilyIntolerant`] (`INV-KI14-4STATE-EFFECT-CLASS-2`).
     #[inline]
     #[must_use]
-    pub fn deleterious_for_mpnn(mpnn_3d_delta_e: Option<f32>, is_mpnn_3d_only: bool) -> Self {
-        if is_mpnn_3d_only || mpnn_3d_delta_e.is_some_and(|m| m.is_finite() && m < -1.0) {
+    pub fn deleterious_for_struct3d(struct3d_delta_e: Option<f32>, is_3d_only: bool) -> Self {
+        if is_3d_only || struct3d_delta_e.is_some_and(|m| m.is_finite() && m < -1.0) {
             Self::Destabilizing3d
         } else {
             Self::EvolutionarilyIntolerant
@@ -225,7 +225,7 @@ impl MutationalEffectClass {
 
     /// Canonical single-source-of-truth 7-state classifier incorporating dual-modality
     /// discordance, covalent PTM gaps, unmodeled 3D gaps, and hard disulfide/metal structural
-    /// locks (`Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`).
+    /// locks (`Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`, `INV-VEP-CALIBRATION-UNITS-1`).
     #[inline]
     #[must_use]
     pub fn classify(inp: MutationalEffectClassInput) -> Self {
@@ -235,19 +235,16 @@ impl MutationalEffectClass {
         if !inp.composite_score.is_finite() {
             return Self::NearlyNeutral;
         }
-        let finite_mpnn = inp.mpnn_3d_delta_e.filter(|m| m.is_finite());
+        let finite_3d = inp.struct3d_delta_e.filter(|m| m.is_finite());
         let finite_msa = inp.msa_total_delta_e.filter(|m| m.is_finite());
-        let is_dual = inp.fitness_source == FitnessSource::MsaPlusMpnn3d;
+        let is_dual = inp.fitness_source == FitnessSource::PvvepDual3dEvo;
 
         let direction_a_discordant = is_dual
             && finite_msa.is_some_and(|m| m >= Self::DISCORDANT_DIR_A_MIN_MSA_BITS)
-            && finite_mpnn.is_some_and(|d| d < -1.0)
+            && finite_3d.is_some_and(|d| d < -1.0)
             && inp.composite_score >= Self::DISCORDANT_DIR_A_MIN_COMPOSITE_BITS;
 
-        // Confirmed non-discordant 3D unfolding takes precedence over `CovalentPtmGap` so
-        // multi-mutants combining a chromophore edit with catastrophic 3D unfolding transition
-        // monotonically into `Destabilizing3d` as `mpnn` / `composite_score` -> -infinity.
-        if finite_mpnn.is_some_and(|d| d < -1.0) && !direction_a_discordant {
+        if finite_3d.is_some_and(|d| d < -1.0) && !direction_a_discordant {
             return Self::Destabilizing3d;
         }
         if inp.guards.hits_covalent_ptm_gap() {
@@ -257,19 +254,19 @@ impl MutationalEffectClass {
             return Self::DiscordantMsa3d;
         }
         if is_dual
-            && let (Some(msa_total), Some(mpnn)) = (finite_msa, finite_mpnn)
+            && let (Some(msa_total), Some(s3d)) = (finite_msa, finite_3d)
             && msa_total < -1.0
             && inp.composite_score >= -1.0
         {
             if inp.guards.hits_metal_ligand() {
                 return Self::EvolutionarilyIntolerant;
             }
-            if mpnn > Self::DISCORDANT_DIR_B_MIN_MPNN_NATS {
+            if s3d > Self::DISCORDANT_DIR_B_MIN_STRUCT3D_NATS {
                 return Self::DiscordantMsa3d;
             }
         }
         if inp.composite_score < -1.0 {
-            if inp.fitness_source == FitnessSource::Mpnn3dOnly {
+            if inp.fitness_source == FitnessSource::Pvvep3dOnly {
                 Self::Destabilizing3d
             } else {
                 Self::EvolutionarilyIntolerant
@@ -283,26 +280,26 @@ impl MutationalEffectClass {
         }
     }
 
-    /// Single-modality convenience delegator over [`Self::classify`] for `MsaOnly` / `Mpnn3dOnly`
-    /// callers without dual-modality MSA-vs-3D discordance or PTM gap context.
+    /// Single-modality convenience delegator over [`Self::classify`] for `PvvepEvoOnly` /
+    /// `Pvvep3dOnly` / `AnalyticalMsaFallback` callers without dual-modality discordance context.
     #[inline]
     #[must_use]
-    pub fn from_delta_e_and_mpnn(
+    pub fn from_delta_e_and_struct3d(
         delta_e: f32,
-        mpnn_3d_delta_e: Option<f32>,
-        is_mpnn_3d_only: bool,
+        struct3d_delta_e: Option<f32>,
+        is_3d_only: bool,
     ) -> Self {
-        let fitness_source = if is_mpnn_3d_only {
-            FitnessSource::Mpnn3dOnly
-        } else if mpnn_3d_delta_e.is_some() {
-            FitnessSource::MsaPlusMpnn3d
+        let fitness_source = if is_3d_only {
+            FitnessSource::Pvvep3dOnly
+        } else if struct3d_delta_e.is_some() {
+            FitnessSource::PvvepDual3dEvo
         } else {
-            FitnessSource::MsaOnly
+            FitnessSource::PvvepEvoOnly
         };
         Self::classify(MutationalEffectClassInput {
             composite_score: delta_e,
             msa_total_delta_e: None,
-            mpnn_3d_delta_e,
+            struct3d_delta_e,
             fitness_source,
             guards: EffectClassStructuralGuards::EMPTY,
         })
@@ -383,10 +380,10 @@ pub struct ConstructFitnessSummary {
     pub reference_accession: Option<String>,
     #[serde(default)]
     pub reference_pct_id: f32,
-    /// Raw additive Dutton (2024) `ProteinMPNN` 3D single-mutant log-odds in nats; `None` when MPNN did not run.
+    /// Raw `Struct3dTowerV3` 3D structural $\Delta\Delta G$ in nats; `None` when 3D scoring did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpnn_3d_delta_e: Option<f32>,
-    /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
+    pub struct3d_delta_e: Option<f32>,
+    /// Scoring modality provenance (`pvvep_evo_only` | `pvvep_3d_only` | `pvvep_dual_3d_evo` | `analytical_msa_fallback`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
     /// Coverage scope provenance (`whole_cargo` vs. `domain_scoped`, `INV-PR4-FITNESS-SCOPE-1`).
@@ -409,7 +406,7 @@ impl Default for ConstructFitnessSummary {
             effect_class: None,
             reference_accession: None,
             reference_pct_id: 0.0,
-            mpnn_3d_delta_e: None,
+            struct3d_delta_e: None,
             fitness_source: None,
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
@@ -658,13 +655,11 @@ impl DisulfideRedoxState {
 }
 
 /// Cohesive domain options for [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`]
-/// (`INV-W3A-3`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-INDEL-3D-PHYSICS-1`, `RW-3`, `RM-171`,
-/// `Bug 1.6`, `Gap 2.1`, `INV-W8-3`).
+/// (`INV-W3A-3`, `INV-INDEL-3D-PHYSICS-1`, `RW-3`, `RM-171`, `Bug 1.6`, `Gap 2.1`, `INV-W8-3`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct BatchEvalOptions<'a> {
     pub parent_policy: BatchParentPolicy<'a>,
     pub reference_envelope: Option<Span0<CentroidCol>>,
-    pub mpnn_context: Option<BatchMpnnContext<'a>>,
     pub indel_3d_context: Option<Indel3dContext<'a>>,
     pub parent_folded_core_cols: Option<Span0<CentroidCol>>,
     pub site_track: Option<&'a PerResidue3dSiteTrack>,
@@ -699,18 +694,17 @@ pub struct ConstructBatchRankEntry {
     /// Authoritative scalar score used for ranking and `effect_class` (`None` iff `status != Scored`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composite_score: Option<f32>,
-    /// Pure unblended independent MSA $\Delta E$ in bits (`None` under `Mpnn3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
+    /// Pure unblended independent evolutionary $\Delta E$ in bits (`None` under `Pvvep3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_delta_e: Option<f32>,
-    /// Pure unblended epistatic MSA $\Delta E$ in bits (`+` = beneficial, `-` = deleterious):
-    /// sum of per-site GEMME global-epistasis terms plus shrunk Potts pairwise coupling $\Delta J$
-    /// when `batch_leaderboard_meta.multi_mutant_mode == "pairwise_coupled"` (`None` under
-    /// `Mpnn3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
+    /// Epistatic $\Delta E$ in bits (`+` = beneficial, `-` = deleterious):
+    /// pairwise `J_ij` + Hopfield cross-terms under `PVVEP05`, or analytical GEMME/Potts terms
+    /// under `AnalyticalMsaFallback` (`None` when non-`Scored` or unmapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_e_epistatic: Option<f32>,
-    /// Pure unblended additive Dutton (2024) `ProteinMPNN` 3D $\Delta\Delta G$ in nats (`None` under `MsaOnly`, non-`Scored`, non-finite MPNN, or `M > 0 && S_3D == ∅`).
+    /// Raw `Struct3dTowerV3` 3D $\Delta\Delta G$ in nats (`None` under `PvvepEvoOnly`/`AnalyticalMsaFallback`, non-`Scored`, non-finite, or unmodeled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpnn_3d_delta_e: Option<f32>,
+    pub struct3d_delta_e: Option<f32>,
     pub ultraconserved_violations: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_class: Option<MutationalEffectClass>,
@@ -732,13 +726,12 @@ pub struct ConstructBatchRankEntry {
     /// or deletes at least one verified 3D disulfide-bonded cysteine (`INV-TRUST-DISULFIDE-LOCK-1`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub breaks_3d_disulfide: bool,
-    /// Non-scoring 3D `ProteinMPNN` coverage flag when active 3D scoring encountered an unmodeled
-    /// backbone gap (e.g., `HETATM` chromophore or missing loop) on any mutated site
-    /// (`INV-TRUST-BATCH-UNMODELED-3D-1`).
+    /// Non-scoring 3D coverage flag when active 3D scoring encountered an unmodeled backbone gap
+    /// (e.g., `HETATM` chromophore or missing loop) on any mutated site (`INV-TRUST-BATCH-UNMODELED-3D-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpnn_3d_status: Option<BatchMpnn3dStatus>,
+    pub struct3d_status: Option<BatchStruct3dStatus>,
     /// Sorted `1-based` construct positions of mutated sites lacking a modeled 3D atom when
-    /// `ProteinMPNN` 3D scoring is active (`omitted` when empty, `INV-TRUST-BATCH-UNMODELED-3D-1`).
+    /// 3D scoring is active (`omitted` when empty, `INV-TRUST-BATCH-UNMODELED-3D-1`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmodeled_3d_sites: Vec<ConstructPos1>,
 }
@@ -813,7 +806,7 @@ impl DmsWindowTarget {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DmsSingleMutantEntry {
     pub rank: u16,
-    /// `1-based` cluster centroid column (`1..=M`); `None` in orphan `Mpnn3dOnly` or 3D-only overhang sites.
+    /// `1-based` cluster centroid column (`1..=M`); `None` in orphan `Pvvep3dOnly` or 3D-only overhang sites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centroid_col: Option<CentroidCol1>,
     /// `1-based` construct residue position (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
@@ -823,15 +816,15 @@ pub struct DmsSingleMutantEntry {
     pub mut_aa: char,
     pub mutation_code: String,
     pub composite_score: f32,
-    /// Pure unblended independent MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Mpnn3dOnly`).
+    /// Pure unblended independent MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Pvvep3dOnly`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_delta_e: Option<f32>,
-    /// Pure unblended epistatic MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Mpnn3dOnly`).
+    /// Pure unblended epistatic MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Pvvep3dOnly`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_e_epistatic: Option<f32>,
-    /// Pure unblended raw `ProteinMPNN` $\Delta\Delta G$ in nats when 3D is active and modeled at this site.
+    /// Pure unblended raw `Struct3dTowerV3` $\Delta\Delta G$ in nats when 3D is active and modeled at this site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpnn_3d_delta_e: Option<f32>,
+    pub struct3d_delta_e: Option<f32>,
     pub ultraconserved: bool,
     /// `true` iff this substitution introduces an unpaired `Cys` (`wt_aa != 'C' && mut_aa == 'C'`)
     /// inside an oxidizing / disulfide-bonded compartment (`INV-T1-8`).
@@ -863,10 +856,7 @@ pub struct WindowedDmsReport {
     /// Stabilizing single-point substitutions (`composite_score > 0.0`, capped at `<= 3` per site,
     /// sorted descending by `composite_score`; empty when no substitution in the window is stabilizing).
     pub top_single_mutants: Vec<DmsSingleMutantEntry>,
-    /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
-    /// `msa_plus_mpnn_3d` is stamped strictly when at least one evaluated mutable column in the
-    /// scanned window received finite `ProteinMPNN` 3D scoring alongside MSA scoring; unmodeled
-    /// IDR windows under an active 3D model report `msa_only`.
+    /// Scoring modality provenance (`pvvep_evo_only` | `pvvep_3d_only` | `pvvep_dual_3d_evo` | `analytical_msa_fallback`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
     /// Concise redox advisory emitted strictly when at least one reported DMS single mutant
@@ -1345,7 +1335,6 @@ pub fn compute_pairwise_indel_consistent_identity(
 #[derive(Copy, Clone, Debug, Default)]
 pub struct WindowedDmsScanOptions<'a> {
     pub extra_locked_construct_mask: Option<&'a [bool]>,
-    pub mpnn_context: Option<BatchMpnnContext<'a>>,
     pub redox_regime: CompartmentRedoxRegime,
 }
 

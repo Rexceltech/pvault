@@ -2,24 +2,20 @@
 //! Orchestration (`pvault_core::epistasis::dms_scan`).
 
 use super::evaluator::HoistedClusterEpistasisTable;
-use super::mpnn_ensemble::{
-    BatchMpnnContext, CompartmentRedoxRegime, MpnnEnsembleScale, MsaFusionContext,
-    OXIDIZING_DMS_REDOX_CYS_NOTE, SiteFusionBaseline, SiteFusionReliability, adaptive_mpnn_weight,
-    mpnn_relative_ddg_from_baseline, mpnn_row_ref_baseline,
-};
+use super::site_reliability::{CompartmentRedoxRegime, OXIDIZING_DMS_REDOX_CYS_NOTE};
 use super::types::{
     BatchEvalOptions, BatchPairwiseEpistasisMode, BatchParentPolicy, DmsSingleMutantEntry,
     DmsWindowTarget, HoistedConstructSuiteReport, HoistedConstructSuiteRequest, WindowedDmsReport,
     WindowedDmsScanOptions,
 };
-use super::{DEFAULT_DMS_TOP_K, FitnessSource, MAX_DMS_WINDOW_COLS, canonical_aa_index};
+use super::{DEFAULT_DMS_TOP_K, FitnessSource, MAX_DMS_WINDOW_COLS};
 use crate::types::{
     CentroidCol, CentroidCol1, CentroidColSpan1, Construct, ConstructPos1, ConstructSpan1,
     FrameProjection, Residue,
 };
 
 /// Maximum stabilizing single mutants retained per distinct window site in `top_single_mutants`.
-pub(super) const MAX_DMS_SINGLES_PER_SITE: usize = 3;
+pub const MAX_DMS_SINGLES_PER_SITE: usize = 3;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DmsSiteKey {
@@ -40,24 +36,6 @@ impl DmsSiteKey {
 struct DmsSingleSweepOutcome {
     singles: Vec<DmsSingleMutantEntry>,
     evaluated: u32,
-    any_msa_scored: bool,
-    any_mpnn_3d_scored: bool,
-}
-
-#[derive(Copy, Clone)]
-pub(super) struct DmsMpnnColumn<'a> {
-    pub(super) scale: MpnnEnsembleScale,
-    pub(super) row: &'a [f32; 20],
-    pub(super) baseline: SiteFusionBaseline,
-}
-
-/// Closed 3-variant per-column DMS fusion mode (`INV-KI08-5WAY-SSOT-PARITY-3`), cleanly separating
-/// pure 1D `MsaOnly` from genuinely unmodeled IDR columns inside an active `MsaPlusMpnn3d` model.
-#[derive(Copy, Clone)]
-pub(super) enum DmsSiteFusion<'a> {
-    MsaOnly,
-    Mapped3d(DmsMpnnColumn<'a>),
-    UnmodeledIdrIn3d(SiteFusionBaseline),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -65,7 +43,6 @@ struct DmsWindowTargetSite {
     pub(super) col_idx: Option<usize>,
     col_1based: Option<CentroidCol1>,
     construct_pos: Option<ConstructPos1>,
-    mpnn_atom_override: Option<usize>,
     ref_aa: Residue,
 }
 
@@ -93,40 +70,19 @@ impl HoistedClusterEpistasisTable {
         span_end_1idx: u16,
         top_k: usize,
     ) -> anyhow::Result<WindowedDmsReport> {
-        self.scan_windowed_dms_with_options(
+        self.scan_windowed_dms_with_safety(
             base_residues,
             span_start_1idx,
             span_end_1idx,
             top_k,
-            None,
-            None,
-        )
-    }
-
-    /// Performs a windowed in-silico saturation mutagenesis (DMS) scan with optional scale-equalized
-    /// `ProteinMPNN` 3D ensembling (`INV-DMS-FRAME-PARITY-1`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
-    pub fn scan_windowed_dms_with_mpnn(
-        &self,
-        base_residues: Option<&[Residue]>,
-        span_start_1idx: u16,
-        span_end_1idx: u16,
-        top_k: usize,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
-    ) -> anyhow::Result<WindowedDmsReport> {
-        self.scan_windowed_dms_with_options(
-            base_residues,
-            span_start_1idx,
-            span_end_1idx,
-            top_k,
-            None,
-            mpnn_context,
+            WindowedDmsScanOptions::default(),
         )
     }
 
     /// Performs a windowed in-silico DMS scan identical to [`Self::scan_windowed_dms`], OR-ing
     /// an optional construct-frame boolean lock mask (`extra_locked_construct_mask`, aligned 1:1
     /// with `base_residues`, e.g., verified 3D cofactor-coordinating / catalytic pocket positions)
-    /// into both `locked_columns_hex`/`locked_columns_count` and `DmsSingleMutantEntry.ultraconserved`
+    /// into both `locked_positions`/`locked_columns_count` and `DmsSingleMutantEntry.ultraconserved`
     /// with zero table cloning or extra DP passes (`INV-DMS-COFACTOR-LOCK-1`).
     pub fn scan_windowed_dms_with_extra_locks(
         &self,
@@ -136,31 +92,6 @@ impl HoistedClusterEpistasisTable {
         top_k: usize,
         extra_locked_construct_mask: Option<&[bool]>,
     ) -> anyhow::Result<WindowedDmsReport> {
-        self.scan_windowed_dms_with_options(
-            base_residues,
-            span_start_1idx,
-            span_end_1idx,
-            top_k,
-            extra_locked_construct_mask,
-            None,
-        )
-    }
-
-    /// Performs a windowed in-silico DMS scan combining optional construct-frame cofactor/pocket
-    /// locks (`INV-DMS-COFACTOR-LOCK-1`) and optional scale-equalized `ProteinMPNN` 3D ensembling
-    /// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-AUDIT-STAGE-SSOT-5`).
-    pub fn scan_windowed_dms_with_options(
-        &self,
-        base_residues: Option<&[Residue]>,
-        span_start_1idx: u16,
-        span_end_1idx: u16,
-        top_k: usize,
-        extra_locked_construct_mask: Option<&[bool]>,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
-    ) -> anyhow::Result<WindowedDmsReport> {
-        let redox_regime = mpnn_context.map_or(CompartmentRedoxRegime::ReducingCytosol, |m| {
-            m.site_safety.redox_regime
-        });
         self.scan_windowed_dms_with_safety(
             base_residues,
             span_start_1idx,
@@ -168,14 +99,13 @@ impl HoistedClusterEpistasisTable {
             top_k,
             WindowedDmsScanOptions {
                 extra_locked_construct_mask,
-                mpnn_context,
-                redox_regime,
+                redox_regime: CompartmentRedoxRegime::ReducingCytosol,
             },
         )
     }
 
-    /// Performs a windowed in-silico DMS scan with explicit [`WindowedDmsScanOptions`] (including
-    /// [`CompartmentRedoxRegime`] across both `MsaOnly` and `MsaPlusMpnn3d` modalities, `INV-T1-8`).
+    /// Performs a windowed in-silico analytical MSA DMS scan with explicit [`WindowedDmsScanOptions`]
+    /// (`INV-T1-8`).
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Evaluated window column count <= 64 and top_k <= 1216 fit in u16"
@@ -189,14 +119,8 @@ impl HoistedClusterEpistasisTable {
         opts: WindowedDmsScanOptions<'_>,
     ) -> anyhow::Result<WindowedDmsReport> {
         let extra_locked_construct_mask = opts.extra_locked_construct_mask;
-        let mpnn_context = opts.mpnn_context;
         let redox_regime = opts.redox_regime;
-        let ctx = self.prepare_dms_window_context(
-            base_residues,
-            span_start_1idx,
-            span_end_1idx,
-            mpnn_context,
-        )?;
+        let ctx = self.prepare_dms_window_context(base_residues, span_start_1idx, span_end_1idx)?;
         let effective_k = effective_dms_top_k(top_k);
 
         let window_cols = ctx.targets.len() as u16;
@@ -208,11 +132,6 @@ impl HoistedClusterEpistasisTable {
         let single_sweep = self.sweep_window_single_mutants(&ctx, opts);
         let mut single_mutants = single_sweep.singles;
         let evaluated_single_mutants = single_sweep.evaluated;
-        let fitness_source = match (single_sweep.any_msa_scored, single_sweep.any_mpnn_3d_scored) {
-            (true, true) => FitnessSource::MsaPlusMpnn3d,
-            (false, true) => FitnessSource::Mpnn3dOnly,
-            (_, false) => FitnessSource::MsaOnly,
-        };
         sort_truncate_and_rank_dms_singles(&mut single_mutants, effective_k);
 
         let oxidizing_redox_cys_note = finalize_dms_redox_cys_note(redox_regime, &single_mutants);
@@ -227,7 +146,7 @@ impl HoistedClusterEpistasisTable {
             locked_positions,
             unaligned_positions: ctx.unaligned_positions,
             top_single_mutants: single_mutants,
-            fitness_source: Some(fitness_source),
+            fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             oxidizing_redox_cys_note,
         })
     }
@@ -291,7 +210,6 @@ impl HoistedClusterEpistasisTable {
         base_residues: Option<&[Residue]>,
         span_start_1idx: u16,
         span_end_1idx: u16,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
     ) -> anyhow::Result<PreparedDmsWindowContext> {
         let c_len = self.centroid_residues.len();
         if c_len == 0 {
@@ -319,7 +237,6 @@ impl HoistedClusterEpistasisTable {
             construct_residues,
             &proj,
             span_start_1idx..=span_end_1idx,
-            mpnn_context,
         );
 
         let centroid_span = if let (Some(min_c), Some(max_c)) = (
@@ -358,7 +275,6 @@ impl HoistedClusterEpistasisTable {
                 col_idx: Some(col_idx),
                 col_1based: Some(col_pos1),
                 construct_pos: None,
-                mpnn_atom_override: None,
                 ref_aa: self.centroid_residues[col_idx],
             });
         }
@@ -428,60 +344,30 @@ impl HoistedClusterEpistasisTable {
             return DmsSingleSweepOutcome {
                 singles: Vec::new(),
                 evaluated: 0,
-                any_msa_scored: false,
-                any_mpnn_3d_scored: false,
             };
         }
         let extra_locked_construct_mask = opts.extra_locked_construct_mask;
-        let mpnn_context = opts.mpnn_context;
         let redox_regime = opts.redox_regime;
 
         let mut singles = Vec::with_capacity(ctx.targets.len() * 19);
-        let mut any_msa_scored = false;
-        let mut any_mpnn_3d_scored = false;
         for target in &ctx.targets {
             if self.is_dms_target_locked(target, extra_locked_construct_mask) {
                 continue;
             }
-            let ref_aa = target.ref_aa;
-
             if let Some(col_idx) = target.col_idx
                 && let Some(col_1idx) = target.col_1based
             {
-                any_msa_scored = true;
-                any_mpnn_3d_scored |= self.sweep_dms_aligned_column_singles(
+                self.sweep_dms_aligned_column_singles(
                     *target,
                     col_idx,
                     col_1idx,
-                    mpnn_context,
                     redox_regime,
                     &mut singles,
                 );
-            } else if let Some(atom_idx) = target.mpnn_atom_override
-                && let Some(mpnn) = mpnn_context
-                && let Some(pos1) = target.construct_pos
-            {
-                let before_len = singles.len();
-                Self::sweep_dms_overhang_target_singles(
-                    ref_aa,
-                    pos1,
-                    atom_idx,
-                    mpnn,
-                    redox_regime,
-                    &mut singles,
-                );
-                if singles.len() > before_len {
-                    any_mpnn_3d_scored = true;
-                }
             }
         }
         let evaluated = singles.len() as u32;
-        DmsSingleSweepOutcome {
-            singles,
-            evaluated,
-            any_msa_scored,
-            any_mpnn_3d_scored,
-        }
+        DmsSingleSweepOutcome { singles, evaluated }
     }
 
     /// Test-only helper exposing the pre-filter single-mutant sweep for white-box cross-surface
@@ -494,12 +380,7 @@ impl HoistedClusterEpistasisTable {
         span_end_1idx: u16,
         opts: WindowedDmsScanOptions<'_>,
     ) -> anyhow::Result<Vec<DmsSingleMutantEntry>> {
-        let ctx = self.prepare_dms_window_context(
-            base_residues,
-            span_start_1idx,
-            span_end_1idx,
-            opts.mpnn_context,
-        )?;
+        let ctx = self.prepare_dms_window_context(base_residues, span_start_1idx, span_end_1idx)?;
         Ok(self.sweep_window_single_mutants(&ctx, opts).singles)
     }
 
@@ -508,22 +389,15 @@ impl HoistedClusterEpistasisTable {
         target: DmsWindowTargetSite,
         col_idx: usize,
         col_1idx: CentroidCol1,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
         redox_regime: CompartmentRedoxRegime,
         singles: &mut Vec<DmsSingleMutantEntry>,
-    ) -> bool {
+    ) {
         let ref_aa = target.ref_aa;
         let ref_char = ref_aa.to_char();
         let (ref_indep, ref_epi) = self.site_delta_e_parts(col_idx, ref_aa);
         let display_pos = target
             .construct_pos
             .map_or(col_1idx.get(), ConstructPos1::get);
-        let site_fusion = self.resolve_dms_site_fusion(mpnn_context, col_idx);
-        let mapped_ref_ddg = match site_fusion {
-            DmsSiteFusion::Mapped3d(col) => mpnn_row_ref_baseline(col.row, ref_aa).into_finite(),
-            DmsSiteFusion::MsaOnly | DmsSiteFusion::UnmodeledIdrIn3d(_) => None,
-        };
-        let mut any_mpnn_3d_scored = false;
 
         for &cand_aa in &Residue::ALL[..20] {
             if cand_aa == ref_aa {
@@ -532,41 +406,7 @@ impl HoistedClusterEpistasisTable {
             let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
             let raw_indep = cand_indep - ref_indep;
             let raw_epi = cand_epi - ref_epi;
-            let (composite_score, mpnn_3d_delta_e, reported_epi) = match site_fusion {
-                DmsSiteFusion::MsaOnly => (raw_indep + raw_epi, None, raw_epi),
-                DmsSiteFusion::UnmodeledIdrIn3d(base) => {
-                    let epi_w = base.msa_eff_epi();
-                    (
-                        base.msa_eff * raw_indep + epi_w * raw_epi,
-                        None,
-                        if epi_w == 0.0 { 0.0 } else { raw_epi },
-                    )
-                }
-                DmsSiteFusion::Mapped3d(col) => match mapped_ref_ddg.and_then(|ref_ddg| {
-                    mpnn_relative_ddg_from_baseline(col.row, ref_ddg, cand_aa.as_usize())
-                        .into_finite()
-                }) {
-                    Some(ddg) => {
-                        any_mpnn_3d_scored = true;
-                        let terms = col.scale.asymmetric_terms_from_baseline(
-                            col.baseline,
-                            raw_indep,
-                            raw_epi,
-                            ddg,
-                        );
-                        let fused = (terms.msa_eff_indep * raw_indep
-                            + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
-                            + terms.msa_eff_epi * raw_epi;
-                        let eff_epi = if terms.msa_eff_epi == 0.0 {
-                            0.0
-                        } else {
-                            raw_epi
-                        };
-                        (fused, Some(ddg), eff_epi)
-                    }
-                    None => (raw_indep + raw_epi, None, raw_epi),
-                },
-            };
+            let composite_score = raw_indep + raw_epi;
             let mut_char = cand_aa.to_char();
             singles.push(DmsSingleMutantEntry {
                 rank: 0,
@@ -577,116 +417,24 @@ impl HoistedClusterEpistasisTable {
                 mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
                 composite_score,
                 msa_delta_e: Some(raw_indep),
-                delta_e_epistatic: Some(reported_epi),
-                mpnn_3d_delta_e,
+                delta_e_epistatic: Some(raw_epi),
+                struct3d_delta_e: None,
                 ultraconserved: false,
                 redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
             });
         }
-        any_mpnn_3d_scored
-    }
-
-    fn sweep_dms_overhang_target_singles(
-        ref_aa: Residue,
-        pos1: ConstructPos1,
-        atom_idx: usize,
-        mpnn: BatchMpnnContext<'_>,
-        redox_regime: CompartmentRedoxRegime,
-        singles: &mut Vec<DmsSingleMutantEntry>,
-    ) {
-        if mpnn.is_template_mismatched_atom(atom_idx) {
-            return;
-        }
-        let Some(row) = mpnn.ddg_log_odds.get(atom_idx) else {
-            return;
-        };
-        let Some(ref_ddg) = mpnn_row_ref_baseline(row, ref_aa).into_finite() else {
-            return;
-        };
-        let site_rel = mpnn
-            .atom_reliability
-            .and_then(|rel| rel.get(atom_idx).copied());
-        let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
-        let ref_char = ref_aa.to_char();
-        let display_pos = pos1.get();
-        for &cand_aa in &Residue::ALL[..20] {
-            if cand_aa == ref_aa {
-                continue;
-            }
-            let Some(ddg) =
-                mpnn_relative_ddg_from_baseline(row, ref_ddg, cand_aa.as_usize()).into_finite()
-            else {
-                continue;
-            };
-            let Some(composite_score) =
-                mpnn.scale
-                    .combine_3d_only_overhang_site_with_safety(ddg, site_rel, cofactor_blind)
-            else {
-                continue;
-            };
-            let mut_char = cand_aa.to_char();
-            singles.push(DmsSingleMutantEntry {
-                rank: 0,
-                centroid_col: None,
-                construct_pos: Some(pos1),
-                wt_aa: ref_char,
-                mut_aa: mut_char,
-                mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
-                composite_score,
-                msa_delta_e: None,
-                delta_e_epistatic: None,
-                mpnn_3d_delta_e: Some(ddg),
-                ultraconserved: false,
-                redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
-            });
-        }
-    }
-
-    #[inline]
-    pub(super) fn resolve_dms_site_fusion<'a>(
-        &self,
-        mpnn_context: Option<BatchMpnnContext<'a>>,
-        col_idx: usize,
-    ) -> DmsSiteFusion<'a> {
-        let Some(m) = mpnn_context else {
-            return DmsSiteFusion::MsaOnly;
-        };
-        let col_cons = self.column_conservation(col_idx);
-        let Some(atom) = m.col_to_mpnn_atom.get(col_idx).copied().flatten() else {
-            return DmsSiteFusion::UnmodeledIdrIn3d(
-                m.scale.unmodeled_site_fusion_baseline(col_cons),
-            );
-        };
-        if m.is_template_mismatched_atom(atom) {
-            return DmsSiteFusion::MsaOnly;
-        }
-        let Some(row) = m.ddg_log_odds.get(atom) else {
-            return DmsSiteFusion::UnmodeledIdrIn3d(
-                m.scale.unmodeled_site_fusion_baseline(col_cons),
-            );
-        };
-        let site_rel = m.atom_reliability.and_then(|rel| rel.get(atom).copied());
-        let cofactor_blind = m.site_safety.is_cofactor_blind_atom(atom);
-        let baseline = m
-            .scale
-            .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind);
-        DmsSiteFusion::Mapped3d(DmsMpnnColumn {
-            scale: m.scale,
-            row,
-            baseline,
-        })
     }
 }
 
 /// Validated `1-based` inclusive DMS scan span (`1 <= start <= end <= frame_len`, `width <= MAX_DMS_WINDOW_COLS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) struct ValidatedDmsSpan {
-    pub(super) start_1idx: u16,
-    pub(super) end_1idx: u16,
-    pub(super) width: u16,
+pub struct ValidatedDmsSpan {
+    pub start_1idx: u16,
+    pub end_1idx: u16,
+    pub width: u16,
 }
 
-pub(super) fn validate_dms_window_span(
+pub fn validate_dms_window_span(
     frame_len: usize,
     span_start_1idx: u16,
     span_end_1idx: u16,
@@ -713,11 +461,11 @@ pub(super) fn validate_dms_window_span(
     })
 }
 
-/// Canonical `top_k` cap shared across MSA/MSA+MPNN and orphan 3D-only MPNN windowed DMS scans
+/// Canonical `top_k` cap shared across analytical MSA and `PVVEP05` windowed DMS scans
 /// (`0 -> DEFAULT_DMS_TOP_K`, otherwise clamped to `MAX_DMS_WINDOW_COLS * 19 = 1216`).
 #[inline]
 #[must_use]
-pub(super) const fn effective_dms_top_k(top_k: usize) -> usize {
+pub const fn effective_dms_top_k(top_k: usize) -> usize {
     let max_cap = (MAX_DMS_WINDOW_COLS as usize) * 19;
     if top_k == 0 {
         DEFAULT_DMS_TOP_K
@@ -732,7 +480,7 @@ pub(super) const fn effective_dms_top_k(top_k: usize) -> usize {
     clippy::cast_possible_truncation,
     reason = "effective_k <= MAX_DMS_WINDOW_COLS * 19 (1216) fits in u16; per-site cap <= 3 fits in u8"
 )]
-pub(super) fn sort_truncate_and_rank_dms_singles(
+pub fn sort_truncate_and_rank_dms_singles(
     singles: &mut Vec<DmsSingleMutantEntry>,
     effective_k: usize,
 ) {
@@ -772,7 +520,7 @@ pub(super) fn sort_truncate_and_rank_dms_singles(
 
 #[inline]
 #[must_use]
-pub(super) fn finalize_dms_redox_cys_note(
+pub fn finalize_dms_redox_cys_note(
     redox_regime: CompartmentRedoxRegime,
     singles: &[DmsSingleMutantEntry],
 ) -> Option<String> {
@@ -785,7 +533,6 @@ fn collect_construct_dms_window_targets(
     construct_residues: &[Residue],
     proj: &FrameProjection<Construct, CentroidCol>,
     span_1based: core::ops::RangeInclusive<u16>,
-    mpnn_context: Option<BatchMpnnContext<'_>>,
 ) -> (Vec<DmsWindowTargetSite>, Vec<u16>) {
     let mut targets = Vec::with_capacity(usize::from(
         span_1based
@@ -808,28 +555,6 @@ fn collect_construct_dms_window_targets(
                 col_idx: Some(cent_col0.as_usize()),
                 col_1based: Some(cent_col0.to_1based()),
                 construct_pos: Some(pos1),
-                mpnn_atom_override: None,
-                ref_aa,
-            });
-        } else if canonical_aa_index(ref_aa).is_some()
-            && let Some(mpnn) = mpnn_context
-            && let Some(atom_idx) = mpnn
-                .ref_to_mpnn_atom
-                .and_then(|map| map.get(pos0.as_usize()).copied().flatten())
-            && atom_idx < mpnn.ddg_log_odds.len()
-            && !mpnn.is_template_mismatched_atom(atom_idx)
-            && adaptive_mpnn_weight(
-                MsaFusionContext::ZERO,
-                mpnn.atom_reliability
-                    .and_then(|rel| rel.get(atom_idx).copied())
-                    .unwrap_or(SiteFusionReliability::NEUTRAL),
-            ) > 0.0
-        {
-            targets.push(DmsWindowTargetSite {
-                col_idx: None,
-                col_1based: None,
-                construct_pos: Some(pos1),
-                mpnn_atom_override: Some(atom_idx),
                 ref_aa,
             });
         } else {
@@ -871,7 +596,7 @@ mod dms_scan_tests {
                 composite_score: 0.5,
                 msa_delta_e: None,
                 delta_e_epistatic: None,
-                mpnn_3d_delta_e: Some(0.5),
+                struct3d_delta_e: Some(0.5),
                 ultraconserved: false,
                 redox_cys_warning: true,
             },
@@ -885,7 +610,7 @@ mod dms_scan_tests {
                 composite_score: 0.5,
                 msa_delta_e: None,
                 delta_e_epistatic: None,
-                mpnn_3d_delta_e: Some(0.5),
+                struct3d_delta_e: Some(0.5),
                 ultraconserved: false,
                 redox_cys_warning: false,
             },
@@ -919,7 +644,7 @@ mod dms_scan_tests {
             composite_score: score,
             msa_delta_e: None,
             delta_e_epistatic: None,
-            mpnn_3d_delta_e: Some(score),
+            struct3d_delta_e: Some(score),
             ultraconserved: false,
             redox_cys_warning: false,
         };

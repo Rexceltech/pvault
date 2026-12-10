@@ -2581,13 +2581,25 @@ fn resolve_post_tag_sp_cleavage_end(
         }
         CanonicalLeaderCoreMatch::MatchedBareWithoutCore => PostTagSpResolution::default(),
         CanonicalLeaderCoreMatch::NotMatched => {
-            let cleavage_end = signal_peptide_cleavage_pos_raw(suffix).and_then(|rel| {
-                let full_end =
-                    u16::try_from(n_tag_core_s0.saturating_add(usize::from(rel))).ok()?;
-                sp_clamp
-                    .apply_to_cleavage_end(sp_override, full_end)
-                    .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
-            });
+            let cleavage_end = match sp_override {
+                SignalPeptideOverride::NeuralPredicted { cleavage_end } => cleavage_end
+                    .map(core::num::NonZeroU16::get)
+                    .filter(|&ce| usize::from(ce) > n_tag_core_s0)
+                    .and_then(|ce| {
+                        sp_clamp
+                            .apply_to_cleavage_end(sp_override, ce)
+                            .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
+                    }),
+                SignalPeptideOverride::Predicted | SignalPeptideOverride::Curated { .. } => {
+                    signal_peptide_cleavage_pos_raw(suffix).and_then(|rel| {
+                        let full_end =
+                            u16::try_from(n_tag_core_s0.saturating_add(usize::from(rel))).ok()?;
+                        sp_clamp
+                            .apply_to_cleavage_end(sp_override, full_end)
+                            .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
+                    })
+                }
+            };
             PostTagSpResolution {
                 cleavage_end,
                 canonical_leader: None,

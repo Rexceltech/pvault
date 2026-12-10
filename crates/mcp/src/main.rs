@@ -12,12 +12,22 @@ use std::sync::Arc;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-fn main() -> anyhow::Result<()> {
-    verify_host_cpu_features("pvault-mcp");
+struct McpCliArgs {
+    vault_path: PathBuf,
+    p3d_path: Option<PathBuf>,
+    vep_model: Option<PathBuf>,
+    topo_model: Option<PathBuf>,
+    allow_no_vep: bool,
+    allow_no_topo: bool,
+}
+
+fn parse_mcp_cli_args() -> anyhow::Result<Option<McpCliArgs>> {
     let mut vault_path: Option<PathBuf> = None;
     let mut p3d_path: Option<PathBuf> = None;
-    let mut mpnn_dir: Option<PathBuf> = None;
-    let mut allow_no_mpnn = false;
+    let mut vep_model: Option<PathBuf> = None;
+    let mut topo_model: Option<PathBuf> = None;
+    let mut allow_no_vep = false;
+    let mut allow_no_topo = false;
 
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -34,24 +44,29 @@ fn main() -> anyhow::Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("Missing value for --p3d"))?,
                 ));
             }
-            Some("--mpnn-dir") => {
-                mpnn_dir =
+            Some("--vep-model") => {
+                vep_model =
                     Some(PathBuf::from(args.next().ok_or_else(|| {
-                        anyhow::anyhow!("Missing value for --mpnn-dir")
+                        anyhow::anyhow!("Missing value for --vep-model")
                     })?));
             }
-            Some("--allow-no-mpnn") => {
-                allow_no_mpnn = true;
+            Some("--topo-model") => {
+                topo_model =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        anyhow::anyhow!("Missing value for --topo-model")
+                    })?));
             }
+            Some("--allow-no-vep") => allow_no_vep = true,
+            Some("--allow-no-topo") => allow_no_topo = true,
             Some("-h" | "--help") => {
                 println!(
-                    "Usage: pvault-mcp --vault <PATH> [--p3d <PATH>] [--mpnn-dir <DIR>] [--allow-no-mpnn]"
+                    "Usage: pvault-mcp --vault <PATH> [--p3d <PATH>] [--vep-model <PATH>] [--topo-model <PATH>] [--allow-no-vep] [--allow-no-topo]"
                 );
-                return Ok(());
+                return Ok(None);
             }
             Some("-V" | "--version") => {
                 println!("pvault-mcp {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
+                return Ok(None);
             }
             _ => {
                 if vault_path.is_none() {
@@ -63,8 +78,29 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut vault = vault_path
+    let vault_path = vault_path
         .ok_or_else(|| anyhow::anyhow!("Usage: pvault-mcp --vault <PATH> [--p3d <PATH>]"))?;
+    Ok(Some(McpCliArgs {
+        vault_path,
+        p3d_path,
+        vep_model,
+        topo_model,
+        allow_no_vep,
+        allow_no_topo,
+    }))
+}
+
+fn main() -> anyhow::Result<()> {
+    verify_host_cpu_features("pvault-mcp");
+    let Some(cli) = parse_mcp_cli_args()? else {
+        return Ok(());
+    };
+    let mut vault = cli.vault_path;
+    let p3d_path = cli.p3d_path;
+    let vep_model = cli.vep_model;
+    let topo_model = cli.topo_model;
+    let allow_no_vep = cli.allow_no_vep;
+    let allow_no_topo = cli.allow_no_topo;
     let mut default_vault_alias: Option<String> = None;
     if !vault.exists()
         && let Some(file_name) = vault.file_name().and_then(|s| s.to_str())
@@ -91,20 +127,26 @@ fn main() -> anyhow::Result<()> {
 
     let resolved_p3d =
         p3d_path.or_else(|| pvault_storage::p3d::resolve_companion_p3d_path(&vault, None));
-    let has_3d = resolved_p3d.is_some();
     if let Some(p3d) = resolved_p3d {
         let p3d_storage = LocalP3dMmapStorage::open(&p3d)?;
         let p3d_reader = Arc::new(StructureVaultReader::open(p3d_storage)?);
         server = server.with_structure_vault(p3d_reader);
     }
-    let mpnn_policy = pvault_query::service::MpnnLoadPolicy::from_cli_and_env(allow_no_mpnn);
-    let mpnn_bundle = pvault_query::service::resolve_mpnn_bundle_for_vault_path(
+    let vep_policy = pvault_query::service::VepLoadPolicy::from_cli_and_env(allow_no_vep);
+    let vep_bundle = pvault_query::service::resolve_vep_bundle_for_vault_path(
         &vault,
-        mpnn_dir.as_deref(),
-        mpnn_policy,
-        pvault_query::service::Mpnn3dSourcePresence::from_bool(has_3d),
+        vep_model.as_deref(),
+        vep_policy,
     )?;
-    server = server.with_mpnn_bundle(mpnn_bundle);
+    let topo_policy = pvault_query::service::TopoLoadPolicy::from_cli_and_env(allow_no_topo);
+    let topo_bundle = pvault_query::service::resolve_topo_bundle_for_vault_path(
+        &vault,
+        topo_model.as_deref(),
+        topo_policy,
+    )?;
+    server = server
+        .with_vep_bundle(vep_bundle)
+        .with_topo_bundle(topo_bundle);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

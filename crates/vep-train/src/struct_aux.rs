@@ -602,7 +602,7 @@ fn extract_bioassembly_interfaces_and_partners(
     if format.has_v2_tracks()
         && let Some(partner) = ctx.partner_context.as_ref()
     {
-        let crop = PartnerBackboneCrop::from_mpnn_partner_context(partner);
+        let crop = PartnerBackboneCrop::from_partner_context(partner);
         if !crop.is_empty() {
             out.aux_flags.insert(AuxPresenceFlags::HAS_PARTNER_3D);
             out.partner_crop = crop;
@@ -964,7 +964,7 @@ mod tests {
         CofactorPocketBits, NUM_AA_CHANNELS, NUM_GNM_DYNAMICS_CHANNELS, STATE3DI_UNMODELED_CODE,
         f16_bits_to_f32, pack_dssp_3di_u8,
     };
-    use pvault_3d::mpnn::MpnnPartnerContext;
+    use pvault_3d::PartnerBackboneContext;
     use pvault_core::types::{LIGAND_MIN_DIST_UNKNOWN, LigandContactEntry, PolymerGapRun};
 
     #[test]
@@ -1306,7 +1306,7 @@ mod tests {
             chain_ids.push(if i % 2 == 0 { 2u16 } else { 1u16 });
             orig_idx.push(u16::try_from(n - i).unwrap_or(0));
         }
-        let ctx = MpnnPartnerContext {
+        let ctx = PartnerBackboneContext {
             atoms,
             residues,
             chain_ids,
@@ -1314,7 +1314,7 @@ mod tests {
             partner_gap_runs: Vec::new(),
             membrane_labels: None,
         };
-        let crop = PartnerBackboneCrop::from_mpnn_partner_context(&ctx);
+        let crop = PartnerBackboneCrop::from_partner_context(&ctx);
         assert_eq!(crop.len(), MAX_PARTNER_RESIDUES);
         assert_eq!(crop.coord_n_ca_c_o_f32.len(), MAX_PARTNER_RESIDUES * 12);
         for w in crop.meta_u32.windows(2) {

@@ -73,10 +73,14 @@ pub struct VaultOverviewDto {
     /// (`INV-HIST-SPARKLINE-MCP-BOUND-5`); always stripped from MCP responses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub column_distributions: Vec<pvault_core::column_stats::ColumnDistributionSummaryDto>,
-    /// Closed runtime availability & 4-model inventory for zero-copy `PVMPNN01` inverse-folding
-    /// weights (`INV-MPNN-FAIL-CLOSED-1`).
-    #[serde(default)]
-    pub mpnn: super::mpnn::MpnnRuntimeStatus,
+    /// Closed runtime availability & descriptor for zero-copy `PVVEP05` / `PVVEP01` variant-effect
+    /// weights (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vep: Option<super::pvvep::VepRuntimeStatus>,
+    /// Closed runtime availability & descriptor for zero-copy `PVTOPO01` neural topology weights
+    /// (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topo: Option<super::pvtopo::TopoRuntimeStatus>,
 }
 
 /// Per-column conservation and Shannon entropy summary computed without materializing `.a3m` strings.

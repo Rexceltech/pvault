@@ -801,31 +801,14 @@ fn write_dirty_crystal_p3d(
     )
 }
 
-fn load_tiny_test_mpnn_models(dir: &std::path::Path) -> Arc<pvault_query::service::MpnnModelSet> {
-    let mpnn_dir = dir.join("mpnn");
-    std::fs::create_dir_all(&mpnn_dir).expect("mkdir mpnn");
-    let cfg = pvault_3d::mpnn::MpnnConfig {
-        hidden_dim: 16,
-        num_enc_layers: 1,
-        num_dec_layers: 1,
-        k_neighbors: 4,
-        num_rbf: 2,
-        max_rel_pos: 4,
-        pos_emb_dim: 16,
-        vocab_size: pvault_3d::mpnn::MPNN_VOCAB_SIZE,
-    };
-    for &(filename, kind) in &pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS {
-        let lens = pvault_3d::mpnn::canonical_tensor_lengths_for_kind(cfg, kind);
-        let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
-        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-        let buf = pvault_3d::mpnn::serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
-            .expect("serialize pvmpnn");
-        std::fs::write(mpnn_dir.join(filename), buf.as_bytes()).expect("write mpnn weights");
-    }
-    Arc::new(
-        pvault_query::service::MpnnModelSet::discover_from_dir_strict(&mpnn_dir)
-            .expect("load mpnn"),
-    )
+fn load_tiny_test_vep_model(dir: &std::path::Path) -> Arc<pvault_query::service::MappedPvvepModel> {
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).expect("mkdir models");
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    let path = models_dir.join(pvault_query::service::CANONICAL_VEP_MODEL_FILENAME);
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
+    Arc::new(pvault_query::service::MappedPvvepModel::open(&path).expect("load pvvep05"))
 }
 
 fn build_dirty_crystal_fixture(
@@ -868,10 +851,10 @@ fn build_dirty_crystal_fixture(
     );
 
     let p3d = write_dirty_crystal_p3d(tmp.path(), wt_bytes, n_crystal_muts, seed);
-    let models = load_tiny_test_mpnn_models(tmp.path());
+    let vep_model = load_tiny_test_vep_model(tmp.path());
     let svc = VaultService::new(reader)
         .with_structure_vault(p3d)
-        .with_mpnn_models(models);
+        .with_vep_model(vep_model);
     svc.prewarm_p3d_join_index();
     (tmp, svc, WT_CORE_SEQ.to_owned())
 }

@@ -1,8 +1,8 @@
 //! Dual-mode `ProteinGym`-compatible zero-shot DMS & Clinical variant scoring engine
 //! (`pvault_query::dms_scoring`).
 //!
-//! Supports two complementary evaluation modes sharing the exact same internal epistasis,
-//! `ProteinMPNN` 3D inverse-folding, and `Indel3dContext` physics kernels:
+//! Powered exclusively by pure-Rust zero-copy `PVVEP05` / `PVVEP01` neural models (`Struct3dTowerV3`
+//! + `EvoTowerV4` + `HybridS2` indels):
 //! - **Standalone (`--mode standalone`)**: consumes pre-built `.a2m`/`.a3m` alignments and
 //!   optional standalone `.pdb`/`.cif` structures for apples-to-apples benchmark parity (strictly
 //!   forbids `.p3d` vaults and `State3Di` structural MSA augmentation).
@@ -15,54 +15,49 @@ pub mod scorers;
 pub mod vep;
 pub mod vep_features;
 
-use a2m::{A2mColumnWindow, parse_a2m_file_with_summary, stream_a2m_file_into_gemme_stats};
 #[cfg(test)]
-use a2m::{parse_a2m_reader, parse_a2m_reader_with_summary, stream_a2m_reader_into_gemme_stats};
+use a2m::{
+    A2mColumnWindow, parse_a2m_reader, parse_a2m_reader_with_summary,
+    stream_a2m_reader_into_gemme_stats,
+};
+use backbone::resolved_backbone_with_oligomer_context;
 pub use backbone::{
     IndelBackboneCoveragePolicy, PdbSourcePolicy, ResolvedBackbone, ResolvedIndel3dBundle,
-    WtMpnnDdgContext, build_indel_3d_bundle_from_backbone, compute_wt_mpnn_context_from_backbone,
-};
-use backbone::{
-    build_3d_contacts_from_backbone, load_standalone_pdb_backbone,
-    resolved_backbone_with_oligomer_context,
+    build_3d_contacts_from_backbone, build_indel_3d_bundle_from_backbone,
+    load_standalone_pdb_backbone,
 };
 pub use scorers::{
     INDEL_STREAM_WINDOW_SIZE, MutantSpecError, MutantSpecWtPolicy, build_giant_indel_windows,
     parse_csv_line, parse_mutant_spec, parse_mutant_spec_with_policy, seq_str_to_residues,
-    sum_mpnn_ddg_bits_slices,
 };
-use scorers::{
-    SubstitutionEngine, SubstitutionVariantScore, score_indel_sequences, slice_variant_to_window,
-    write_score_csv_row,
-};
+#[cfg(test)]
+use scorers::{SubstitutionEngine, slice_variant_to_window};
 
 use crate::p3d_join::P3dJoinIndex;
 use crate::reader::epistasis_pool::{
     ExcisedHostSearchPolicy, POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID,
     POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR, POOLED_EPISTASIS_MAX_QUERY_LEN,
     POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, StagedSequencePool,
-    admits_domain_fallback_hit, build_epistasis_table_from_external_flat_msa_with_gemme_stream,
+    admits_domain_fallback_hit, build_subfamily_weighted_cluster_epistasis_table,
+    excised_domain_host_bounds, stage_pooled_sequence_msa_with_env_vaults,
+};
+#[cfg(test)]
+use crate::reader::epistasis_pool::{
+    build_epistasis_table_from_external_flat_msa_with_gemme_stream,
     build_epistasis_table_from_external_flat_msa_with_scope,
-    build_subfamily_weighted_cluster_epistasis_table, excised_domain_host_bounds,
-    stage_pooled_sequence_msa_with_env_vaults,
 };
 use crate::reader::p3d_backbone::{BackboneResolvePolicy, resolve_p3d_backbone_with_policy};
-use crate::reader::structural_msa_aug::{
-    Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig, StructuralMsaAugInput,
-};
+use crate::reader::structural_msa_aug::StructuralMsaAugInput;
 use crate::reader::{
     CladeConservationProfile, HoistedTableBuildSpec, HomologSearchParams, PooledEpistasisResult,
     VaultConservationExt, VaultEpistasisExt, VaultSearchExt,
 };
-use crate::service::{
-    FitnessMpnnRoutingWeights, MappedPvvepModel, MpnnModelSet, MpnnRuntimeStatus,
-};
-use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
+use crate::service::{MappedPvvepModel, VepRuntimeStatus};
 use pvault_core::epistasis::{
-    ApcMiInitMode, GemmeDistanceScope, HoistedClusterEpistasisTable, MAX_CONSTRUCT_SEQ_LEN,
-    MAX_GEMME_STREAMING_ROWS, MpnnEnsembleScale, MpnnScaleInput, PottsColumnScope,
-    PottsSolvePolicy,
+    ApcMiInitMode, HoistedClusterEpistasisTable, PottsColumnScope, PottsSolvePolicy,
 };
+#[cfg(test)]
+use pvault_core::epistasis::{GemmeDistanceScope, MAX_GEMME_STREAMING_ROWS};
 use pvault_core::types::{ClusterId, Residue};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
@@ -70,9 +65,8 @@ use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -122,9 +116,6 @@ impl DmsTrackKind {
 
 /// Closed 2-variant indel scoring mode for [`DmsScoringBackend::NeuralPvvep`]
 /// (`INV-VEP-INDEL-HYBRID-1`).
-///
-/// Placed exclusively inside [`DmsScoringBackend::NeuralPvvep`] so `LegacyGemmeMpnn + Hybrid` is
-/// unrepresentable at compile time.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VepIndelScoringMode {
@@ -196,16 +187,10 @@ impl VepModalityPolicy {
     }
 }
 
-/// Closed 2-variant DMS/Clinical scoring backend selector (`INV-VEP-RUST-MODALITY-1`).
-///
-/// Defaults to [`Self::LegacyGemmeMpnn`] so all callers omitting `--vep-model` execute the
-/// untouched legacy GEMME + 4× MPNN pipeline.
-#[derive(Clone, Debug, Default)]
+/// DMS/Clinical neural VEP scoring backend (`PVVEP05` / `PVVEP01`, `INV-VEP-RUST-MODALITY-1`).
+#[derive(Clone, Debug)]
 pub enum DmsScoringBackend {
-    /// Legacy GEMME + 4× `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` pipeline (default).
-    #[default]
-    LegacyGemmeMpnn,
-    /// Pure-Rust zero-copy `PVVEP01` / `PVVEP05` multimodal neural Potts + native indel engine.
+    /// Pure-Rust zero-copy `PVVEP05` / `PVVEP01` multimodal neural Potts + native indel engine.
     NeuralPvvep {
         model: Arc<MappedPvvepModel>,
         /// Modality policy (`Auto`, `ForceMsaOnly`, or `Force3dOnly`).
@@ -226,9 +211,8 @@ pub struct DmsVaultBundle {
     pub fallback_p3d_join: Option<Arc<P3dJoinIndex>>,
     pub pfam_p3d_join: Option<Arc<P3dJoinIndex>>,
     pub p3d: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
-    pub mpnn_models: Option<Arc<MpnnModelSet>>,
-    pub mpnn_status: MpnnRuntimeStatus,
-    pub backend: DmsScoringBackend,
+    pub vep_status: VepRuntimeStatus,
+    pub backend: Option<DmsScoringBackend>,
 }
 
 /// Configuration for [`run_dms_scoring_benchmark`].
@@ -254,7 +238,7 @@ pub struct AssayScoringDiag {
     pub variants_written: usize,
     pub used_msa: bool,
     pub used_3d_contacts: bool,
-    pub used_mpnn_or_indel_3d: bool,
+    pub used_3d_vep_or_indel: bool,
     pub fallback_variants: usize,
     pub effective_neff: f32,
 }
@@ -264,7 +248,7 @@ pub struct AssayScoringDiag {
 pub struct DmsScoringSummary {
     pub mode: String,
     pub track: String,
-    pub mpnn_status: MpnnRuntimeStatus,
+    pub vep_status: VepRuntimeStatus,
     pub assays_total: usize,
     pub assays_scored: usize,
     pub assays_missing_csv: usize,
@@ -538,24 +522,6 @@ pub fn build_unpooled_skip_potts_table(
         .ok()
 }
 
-fn build_structural_aug_input<'a>(
-    p3d: &'a StructureVaultReader<LocalP3dMmapStorage>,
-    bb: &'a ResolvedBackbone,
-) -> StructuralMsaAugInput<'a, LocalP3dMmapStorage> {
-    StructuralMsaAugInput {
-        p3d,
-        query_3d: Query3dEvidenceSource::Precomputed(Query3dStructureEvidence {
-            residues: Cow::Borrowed(&bb.residues),
-            atoms0: Cow::Borrowed(&bb.atoms0),
-            gap_runs: Cow::Borrowed(&bb.gap_runs),
-            quality_q: Cow::Borrowed(&bb.quality_q),
-            is_experimental: bb.is_experimental,
-            precomputed_3di: None,
-        }),
-        config: StructuralMsaAugConfig::default(),
-    }
-}
-
 fn pooled_to_resolved_epistasis(
     vault_name: &'static str,
     primary_neff: f32,
@@ -801,110 +767,6 @@ pub fn resolve_vault_epistasis(
     resolve_vault_epistasis_waterfall(sources, wt, None, policy)
 }
 
-fn resolve_vault_epistasis_table(
-    vaults: &DmsVaultBundle,
-    wt: &[Residue],
-    struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
-) -> Option<HoistedClusterEpistasisTable> {
-    resolve_vault_epistasis(
-        VaultEpistasisSources::from_bundle(vaults),
-        wt,
-        VaultEpistasisResolvePolicy {
-            allow_pfam_fallback: true,
-            struct_aug,
-        },
-    )
-    .map(|r| r.table)
-}
-
-fn resolve_standalone_msa_table(
-    msa_dir: &Path,
-    entry: &ManifestEntry,
-    wt: &[Residue],
-    window_override: Option<(usize, usize)>,
-) -> Option<HoistedClusterEpistasisTable> {
-    let msa_name = entry.msa_filename.as_deref()?;
-    let msa_path = resolve_existing_file(msa_dir, msa_name)?;
-    let raw_start0 = entry
-        .msa_start_1based
-        .unwrap_or(1)
-        .saturating_sub(1)
-        .min(wt.len());
-    let raw_end0 = entry
-        .msa_end_1based
-        .unwrap_or(wt.len())
-        .min(wt.len())
-        .max(raw_start0);
-    let msa_span_len = raw_end0.saturating_sub(raw_start0);
-    if msa_span_len == 0 {
-        return None;
-    }
-
-    let (anchor_start0, anchor_end0, col_win) = if let Some((ws, we)) = window_override {
-        let clamped_s = ws.max(raw_start0).min(raw_end0);
-        let clamped_e = we.min(raw_end0).max(clamped_s);
-        let rel_s = clamped_s - raw_start0;
-        let rel_e = clamped_e - raw_start0;
-        if rel_e == rel_s || rel_e - rel_s > POOLED_EPISTASIS_MAX_QUERY_LEN {
-            return None;
-        }
-        (
-            clamped_s,
-            clamped_e,
-            A2mColumnWindow {
-                start_col: rel_s,
-                end_col: rel_e,
-            },
-        )
-    } else {
-        if msa_span_len > POOLED_EPISTASIS_MAX_QUERY_LEN {
-            return None;
-        }
-        (
-            raw_start0,
-            raw_end0,
-            A2mColumnWindow {
-                start_col: 0,
-                end_col: msa_span_len,
-            },
-        )
-    };
-
-    let anchor_slice = &wt[anchor_start0..anchor_end0];
-    let summary = parse_a2m_file_with_summary(&msa_path, anchor_slice, col_win).ok()?;
-    if summary.matrix.n_rows < 2 {
-        return None;
-    }
-    let skip_potts_params = PooledEpistasisParams {
-        potts_policy: PottsSolvePolicy::Skip,
-        ..PooledEpistasisParams::default()
-    };
-    let retained_homologs = summary.matrix.n_rows.saturating_sub(1);
-    let res = if summary.total_passing_homologs <= retained_homologs {
-        build_epistasis_table_from_external_flat_msa_with_scope(
-            summary.matrix,
-            &skip_potts_params,
-            GemmeDistanceScope::FullQuery,
-        )?
-    } else {
-        build_epistasis_table_from_external_flat_msa_with_gemme_stream(
-            summary.matrix,
-            &skip_potts_params,
-            GemmeDistanceScope::FullQuery,
-            |stats| {
-                let _ = stream_a2m_file_into_gemme_stats(
-                    &msa_path,
-                    col_win,
-                    summary.total_passing_homologs,
-                    MAX_GEMME_STREAMING_ROWS,
-                    stats,
-                );
-            },
-        )?
-    };
-    (res.pooled_raw_seqs >= 2).then_some(res.hoisted)
-}
-
 /// Resolves the best `.p3d` backbone chain (`<= max_residues`) for `wt`, falling back on short
 /// excised domains (`wt.len() <= POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN`) to multi-domain host
 /// containment search (`cov_query >= 75%`, `pct_id_aligned >= 50%`) and exact sub-domain span
@@ -955,203 +817,6 @@ fn load_manifest_standalone_pdb_backbone(
     None
 }
 
-fn resolve_assay_backbone(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    entry: &ManifestEntry,
-    wt: &[Residue],
-    max_residues: usize,
-) -> Option<(ResolvedBackbone, bool)> {
-    match cfg.mode {
-        DmsScoringMode::Standalone => {
-            load_manifest_standalone_pdb_backbone(cfg, entry, max_residues).map(|bb| (bb, true))
-        }
-        DmsScoringMode::Vault => {
-            let p3d = vaults.p3d.as_deref()?;
-            resolve_p3d_backbone_with_excised_slicing(p3d, wt, max_residues).map(|bb| (bb, false))
-        }
-    }
-}
-
-fn stream_substitution_csv(
-    cfg: &DmsScoreConfig,
-    wt: &[Residue],
-    engine: &SubstitutionEngine<'_>,
-    in_csv: &Path,
-    out_csv: &Path,
-) -> anyhow::Result<(usize, usize)> {
-    let file = File::open(in_csv)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut line = String::new();
-    anyhow::ensure!(
-        reader.read_line(&mut line)? > 0,
-        "Empty assay CSV '{}'",
-        in_csv.display()
-    );
-    let header = parse_csv_line(&line);
-    let i_mut = header
-        .iter()
-        .position(|c| c.trim() == "mutant")
-        .ok_or_else(|| anyhow::anyhow!("Missing 'mutant' column in '{}'", in_csv.display()))?;
-
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
-    writeln!(out, "mutant,{}", cfg.score_column)?;
-
-    let mut variants_written = 0usize;
-    let mut fallback_variants = 0usize;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let fields = parse_csv_line(&line);
-        let Some(raw_mut) = fields.get(i_mut).map(|s| s.trim()) else {
-            continue;
-        };
-        if raw_mut.is_empty() {
-            continue;
-        }
-        let scored = if let Some((muts, blosum_delta)) = parse_mutant_spec(raw_mut, wt) {
-            engine.score_variant(wt, &muts, blosum_delta)
-        } else {
-            SubstitutionVariantScore {
-                score: 0.0,
-                used_fallback: true,
-            }
-        };
-        if scored.used_fallback {
-            fallback_variants += 1;
-        }
-        write_score_csv_row(&mut out, raw_mut, scored.score)?;
-        variants_written += 1;
-    }
-    out.flush()?;
-    Ok((variants_written, fallback_variants))
-}
-
-fn resolve_substitution_or_indel_table(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    entry: &ManifestEntry,
-    wt: &[Residue],
-    backbone_opt: Option<&(ResolvedBackbone, bool)>,
-) -> Option<HoistedClusterEpistasisTable> {
-    match cfg.mode {
-        DmsScoringMode::Standalone => cfg
-            .msa_dir
-            .as_deref()
-            .and_then(|d| resolve_standalone_msa_table(d, entry, wt, None)),
-        DmsScoringMode::Vault => {
-            let struct_aug = vaults
-                .p3d
-                .as_deref()
-                .zip(backbone_opt.map(|(bb, _)| bb))
-                .map(|(p3d, bb)| build_structural_aug_input(p3d, bb));
-            resolve_vault_epistasis_table(vaults, wt, struct_aug.as_ref())
-        }
-    }
-}
-
-fn score_substitution_assay(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    entry: &ManifestEntry,
-    in_csv: &Path,
-    out_csv: &Path,
-) -> anyhow::Result<AssayScoringDiag> {
-    let wt = seq_str_to_residues(&entry.target_seq);
-    let backbone_opt = resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
-    let mut table_opt =
-        resolve_substitution_or_indel_table(cfg, vaults, entry, &wt, backbone_opt.as_ref());
-
-    let mut used_3d_contacts = false;
-    if let Some((bb, _)) = backbone_opt.as_ref()
-        && let Some(table) = table_opt.take()
-    {
-        if let Some(contacts) = build_3d_contacts_from_backbone(bb, &table.centroid_residues) {
-            table_opt = Some(table.with_contacts_3d(Some(contacts)));
-            used_3d_contacts = true;
-        } else {
-            table_opt = Some(table);
-        }
-    }
-
-    let wt_ctx_opt = table_opt
-        .as_ref()
-        .map(|t| t.prepare_wt_epistasis_context(&wt));
-    let wt_to_col_opt: Option<Vec<Option<usize>>> = wt_ctx_opt
-        .as_ref()
-        .map(|ctx| (0..wt.len()).map(|p| ctx.construct_pos_to_col(p)).collect());
-
-    let mpnn_routing = vaults
-        .mpnn_models
-        .as_deref()
-        .map(FitnessMpnnRoutingWeights::from_model_set);
-    let mpnn_ctx_opt = backbone_opt.as_ref().and_then(|(bb, is_standalone_pdb)| {
-        let routing = mpnn_routing?;
-        if bb.residues.len() > MAX_MPNN_RESIDUES {
-            return None;
-        }
-        let msa_patch = table_opt.as_ref().zip(wt_to_col_opt.as_deref());
-        compute_wt_mpnn_context_from_backbone(bb, routing, &wt, msa_patch, *is_standalone_pdb)
-    });
-
-    let mpnn_scale_opt = match (
-        table_opt.as_ref(),
-        wt_to_col_opt.as_deref(),
-        mpnn_ctx_opt.as_ref(),
-    ) {
-        (Some(table), Some(wt_to_col), Some(mpnn)) => {
-            MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
-                table,
-                ref_residues: &wt,
-                ref_to_col: wt_to_col,
-                ref_to_mpnn_atom: &mpnn.wt_to_atom,
-                mpnn_ddg_nats: &mpnn.ddg_log_odds,
-                atom_reliability: Some(&mpnn.atom_reliability),
-            })
-        }
-        _ => None,
-    };
-
-    let engine = match (
-        table_opt.as_ref(),
-        wt_ctx_opt.as_ref(),
-        mpnn_ctx_opt.as_ref(),
-        mpnn_scale_opt,
-    ) {
-        (Some(table), Some(wt_ctx), Some(mpnn), Some(scale)) => SubstitutionEngine::MsaPlusMpnn3d {
-            table,
-            wt_ctx,
-            mpnn,
-            scale,
-        },
-        (Some(table), Some(wt_ctx), _, _) => SubstitutionEngine::MsaOnly { table, wt_ctx },
-        (None, _, Some(mpnn), _) => SubstitutionEngine::Mpnn3dOnly { mpnn },
-        _ => SubstitutionEngine::BlosumFallback,
-    };
-
-    let used_mpnn = matches!(
-        engine,
-        SubstitutionEngine::MsaPlusMpnn3d { .. } | SubstitutionEngine::Mpnn3dOnly { .. }
-    );
-    let (variants_written, fallback_variants) =
-        stream_substitution_csv(cfg, &wt, &engine, in_csv, out_csv)?;
-
-    Ok(AssayScoringDiag {
-        dms_id: entry.dms_id.clone(),
-        variants_written,
-        used_msa: table_opt.is_some(),
-        used_3d_contacts,
-        used_mpnn_or_indel_3d: used_mpnn,
-        fallback_variants,
-        effective_neff: table_opt.as_ref().map_or(0.0, |t| t.effective_neff),
-    })
-}
-
 fn read_indel_variant_sequences(
     in_csv: &Path,
     col_override: Option<&str>,
@@ -1195,144 +860,6 @@ fn read_indel_variant_sequences(
     Ok(seqs)
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
-)]
-fn score_giant_indel_assay(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    entry: &ManifestEntry,
-    wt: &[Residue],
-    mut_seqs: &[String],
-) -> (Vec<f64>, bool, f32, usize) {
-    let mut scores_all = vec![f64::NAN; mut_seqs.len()];
-    let mut any_msa = false;
-    let mut max_neff = 0.0f32;
-
-    let windows =
-        build_giant_indel_windows(&entry.target_seq, mut_seqs, POOLED_EPISTASIS_MAX_QUERY_LEN);
-    for ((ws, we), member_indices) in windows {
-        let win_wt = &wt[ws..we];
-        let table_opt = match cfg.mode {
-            DmsScoringMode::Standalone => cfg
-                .msa_dir
-                .as_deref()
-                .and_then(|d| resolve_standalone_msa_table(d, entry, wt, Some((ws, we)))),
-            DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, win_wt, None),
-        };
-        let Some(table) = table_opt else {
-            continue;
-        };
-        any_msa = true;
-        max_neff = max_neff.max(table.effective_neff);
-        let mut sliced_seqs = Vec::with_capacity(member_indices.len());
-        let mut sliced_orig = Vec::with_capacity(member_indices.len());
-        for &orig_i in &member_indices {
-            if let Some(sub) = slice_variant_to_window(&entry.target_seq, &mut_seqs[orig_i], ws, we)
-            {
-                sliced_seqs.push(sub.to_owned());
-                sliced_orig.push(orig_i);
-            }
-        }
-        if sliced_seqs.is_empty() {
-            continue;
-        }
-        let win_scores = score_indel_sequences(&table, win_wt, None, &sliced_seqs);
-        for (&orig_i, &sv) in sliced_orig.iter().zip(win_scores.iter()) {
-            scores_all[orig_i] = sv;
-        }
-    }
-
-    let mut fallbacks = 0usize;
-    for i in 0..mut_seqs.len() {
-        if !scores_all[i].is_finite() {
-            scores_all[i] = -(mut_seqs[i].len().abs_diff(wt.len()) as f64);
-            fallbacks += 1;
-        }
-    }
-    (scores_all, any_msa, max_neff, fallbacks)
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
-)]
-fn score_indel_assay(
-    cfg: &DmsScoreConfig,
-    vaults: &DmsVaultBundle,
-    entry: &ManifestEntry,
-    in_csv: &Path,
-    out_csv: &Path,
-) -> anyhow::Result<AssayScoringDiag> {
-    let wt = seq_str_to_residues(&entry.target_seq);
-    let mut_seqs = read_indel_variant_sequences(in_csv, entry.mutated_seq_col_override.as_deref())?;
-
-    let (scores, used_msa, used_3d_contacts, used_indel_3d, neff, fallbacks) = if wt.len()
-        > POOLED_EPISTASIS_MAX_QUERY_LEN
-    {
-        let (s, any_msa, max_neff, fb) =
-            score_giant_indel_assay(cfg, vaults, entry, &wt, &mut_seqs);
-        (s, any_msa, false, false, max_neff, fb)
-    } else {
-        let backbone_opt = resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
-        let mut table_opt =
-            resolve_substitution_or_indel_table(cfg, vaults, entry, &wt, backbone_opt.as_ref());
-        let mut used_contacts = false;
-        if let Some((bb, _)) = backbone_opt.as_ref()
-            && let Some(table) = table_opt.take()
-        {
-            if let Some(contacts) = build_3d_contacts_from_backbone(bb, &table.centroid_residues) {
-                table_opt = Some(table.with_contacts_3d(Some(contacts)));
-                used_contacts = true;
-            } else {
-                table_opt = Some(table);
-            }
-        }
-        if let Some(table) = table_opt.as_ref() {
-            let mpnn_routing = vaults
-                .mpnn_models
-                .as_deref()
-                .map(FitnessMpnnRoutingWeights::from_model_set);
-            let indel_3d = backbone_opt.as_ref().and_then(|(bb, is_standalone)| {
-                let policy = if *is_standalone {
-                    IndelBackboneCoveragePolicy::DomainSubstructureMin10
-                } else {
-                    IndelBackboneCoveragePolicy::FullLengthMin10
-                };
-                build_indel_3d_bundle_from_backbone(bb, table, &wt, mpnn_routing, policy)
-            });
-            let used_3d = indel_3d.is_some();
-            let s = score_indel_sequences(table, &wt, indel_3d.as_ref(), &mut_seqs);
-            (s, true, used_contacts, used_3d, table.effective_neff, 0)
-        } else {
-            let fb: Vec<f64> = mut_seqs
-                .iter()
-                .map(|s| -(s.len().abs_diff(wt.len()) as f64))
-                .collect();
-            let n_fb = fb.len();
-            (fb, false, false, false, 0.0, n_fb)
-        }
-    };
-
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
-    writeln!(out, "mutated_sequence,{}", cfg.score_column)?;
-    for (seq, &sv) in mut_seqs.iter().zip(scores.iter()) {
-        write_score_csv_row(&mut out, seq, sv)?;
-    }
-    out.flush()?;
-
-    Ok(AssayScoringDiag {
-        dms_id: entry.dms_id.clone(),
-        variants_written: mut_seqs.len(),
-        used_msa,
-        used_3d_contacts,
-        used_mpnn_or_indel_3d: used_indel_3d,
-        fallback_variants: fallbacks,
-        effective_neff: neff,
-    })
-}
-
 fn dispatch_assay_scoring(
     cfg: &DmsScoreConfig,
     vaults: &DmsVaultBundle,
@@ -1340,36 +867,31 @@ fn dispatch_assay_scoring(
     in_csv: &Path,
     out_csv: &Path,
 ) -> anyhow::Result<AssayScoringDiag> {
-    match &vaults.backend {
-        DmsScoringBackend::LegacyGemmeMpnn => {
-            if cfg.track.is_indel() {
-                score_indel_assay(cfg, vaults, entry, in_csv, out_csv)
-            } else {
-                score_substitution_assay(cfg, vaults, entry, in_csv, out_csv)
-            }
-        }
-        DmsScoringBackend::NeuralPvvep {
-            model,
-            modality,
-            indel_mode,
-        } => {
-            let dispatch = vep::VepAssayDispatch {
-                cfg,
-                vaults,
-                model,
-                modality: *modality,
-                entry,
-                in_csv,
-                out_csv,
-            };
-            if cfg.track.is_indel() {
-                let resolved_indel_mode =
-                    VepIndelScoringMode::resolve_for_model(*indel_mode, model.default_indel_mode());
-                vep::score_indel_assay_vep(dispatch, resolved_indel_mode)
-            } else {
-                vep::score_substitution_assay_vep(dispatch)
-            }
-        }
+    let Some(DmsScoringBackend::NeuralPvvep {
+        model,
+        modality,
+        indel_mode,
+    }) = vaults.backend.as_ref()
+    else {
+        anyhow::bail!(
+            "score-dms requires a validated PVVEP05 / PVVEP01 model (--vep-model or PVAULT_VEP_MODEL)"
+        );
+    };
+    let dispatch = vep::VepAssayDispatch {
+        cfg,
+        vaults,
+        model,
+        modality: *modality,
+        entry,
+        in_csv,
+        out_csv,
+    };
+    if cfg.track.is_indel() {
+        let resolved_indel_mode =
+            VepIndelScoringMode::resolve_for_model(*indel_mode, model.default_indel_mode());
+        vep::score_indel_assay_vep(dispatch, resolved_indel_mode)
+    } else {
+        vep::score_substitution_assay_vep(dispatch)
     }
 }
 
@@ -1395,38 +917,38 @@ fn validate_dms_scoring_isolation_and_backend(
         }
     }
 
-    if let DmsScoringBackend::NeuralPvvep {
+    let Some(DmsScoringBackend::NeuralPvvep {
         model, modality, ..
-    } = &vaults.backend
-    {
-        anyhow::ensure!(
-            vaults.mpnn_models.is_none(),
-            "DmsScoringBackend::NeuralPvvep forbids attaching legacy 4x MPNN models (mutual exclusion: INV-VEP-RUST-MODALITY-1)"
+    }) = vaults.backend.as_ref()
+    else {
+        anyhow::bail!(
+            "DmsScoringBackend::NeuralPvvep is required for score-dms (fail-closed PVVEP05 cutover: INV-VEP-TOPO-FAIL-CLOSED-1)"
         );
-        if modality.is_force_msa_only() {
-            anyhow::ensure!(
-                model.has_evo(),
-                "DmsScoringBackend::NeuralPvvep with ForceMsaOnly requires a model containing EvoTower weights"
-            );
-            anyhow::ensure!(
-                vaults.p3d.is_none() && cfg.pdb_dir.is_none(),
-                "DmsScoringBackend::NeuralPvvep with ForceMsaOnly forbids attaching any 3D structure source (.p3d or --pdb-dir)"
-            );
-        }
-        if modality.is_force_3d_only() {
-            anyhow::ensure!(
-                model.has_struct3d(),
-                "DmsScoringBackend::NeuralPvvep with Force3dOnly requires a model containing Struct3dTower weights"
-            );
-            anyhow::ensure!(
-                cfg.msa_dir.is_none()
-                    && vaults.primary_vault.is_none()
-                    && vaults.fallback_vault.is_none()
-                    && vaults.pfam_vault.is_none()
-                    && vaults.env_vault.is_none(),
-                "DmsScoringBackend::NeuralPvvep with Force3dOnly forbids attaching any MSA source (--msa-dir or .pvault)"
-            );
-        }
+    };
+
+    if modality.is_force_msa_only() {
+        anyhow::ensure!(
+            model.has_evo(),
+            "DmsScoringBackend::NeuralPvvep with ForceMsaOnly requires a model containing EvoTower weights"
+        );
+        anyhow::ensure!(
+            vaults.p3d.is_none() && cfg.pdb_dir.is_none(),
+            "DmsScoringBackend::NeuralPvvep with ForceMsaOnly forbids attaching any 3D structure source (.p3d or --pdb-dir)"
+        );
+    }
+    if modality.is_force_3d_only() {
+        anyhow::ensure!(
+            model.has_struct3d(),
+            "DmsScoringBackend::NeuralPvvep with Force3dOnly requires a model containing Struct3dTower weights"
+        );
+        anyhow::ensure!(
+            cfg.msa_dir.is_none()
+                && vaults.primary_vault.is_none()
+                && vaults.fallback_vault.is_none()
+                && vaults.pfam_vault.is_none()
+                && vaults.env_vault.is_none(),
+            "DmsScoringBackend::NeuralPvvep with Force3dOnly forbids attaching any MSA source (--msa-dir or .pvault)"
+        );
     }
     Ok(())
 }
@@ -1439,11 +961,10 @@ pub fn run_dms_scoring_benchmark(
 ) -> anyhow::Result<DmsScoringSummary> {
     validate_dms_scoring_isolation_and_backend(cfg, vaults)?;
 
-    let mpnn_status = match (&vaults.mpnn_status, vaults.mpnn_models.as_deref()) {
-        (MpnnRuntimeStatus::NotRequiredNo3d, Some(models)) => models.bundle_inventory().map_or(
-            MpnnRuntimeStatus::NotRequiredNo3d,
-            MpnnRuntimeStatus::LoadedFullBundle,
-        ),
+    let vep_status = match (&vaults.vep_status, vaults.backend.as_ref()) {
+        (VepRuntimeStatus::Missing { .. }, Some(DmsScoringBackend::NeuralPvvep { model, .. })) => {
+            VepRuntimeStatus::Loaded(model.descriptor())
+        }
         (status, _) => status.clone(),
     };
 
@@ -1485,7 +1006,7 @@ pub fn run_dms_scoring_benchmark(
                 if d.used_msa {
                     assays_with_msa += 1;
                 }
-                if d.used_3d_contacts || d.used_mpnn_or_indel_3d {
+                if d.used_3d_contacts || d.used_3d_vep_or_indel {
                     assays_with_3d += 1;
                 }
                 total_variants_written += d.variants_written;
@@ -1503,7 +1024,7 @@ pub fn run_dms_scoring_benchmark(
             DmsScoringMode::Vault => "vault".to_owned(),
         },
         track: cfg.track.as_str().to_owned(),
-        mpnn_status,
+        vep_status,
         assays_total,
         assays_scored,
         assays_missing_csv,
@@ -1795,6 +1316,29 @@ ACDEFGHIKLMNPQRSTVWF
         }
     }
 
+    fn make_synthetic_vep_bundle(dir: &Path) -> DmsVaultBundle {
+        let model_path = dir.join("synthetic.pvvep");
+        let buf = pvault_core::biophysics::pvvep::build_synthetic_pvvep05_buf(
+            pvault_core::biophysics::pvvep::SyntheticPvvep05Spec {
+                num_members_3d: 1,
+                num_members_evo: 1,
+                evo_use_gauss_dca_skip: false,
+                ..pvault_core::biophysics::pvvep::SyntheticPvvep05Spec::default()
+            },
+        );
+        fs::write(&model_path, buf.as_bytes()).expect("write synthetic pvvep");
+        let model = Arc::new(MappedPvvepModel::open(&model_path).expect("open synthetic pvvep"));
+        DmsVaultBundle {
+            vep_status: VepRuntimeStatus::Loaded(model.descriptor()),
+            backend: Some(DmsScoringBackend::NeuralPvvep {
+                model,
+                modality: VepModalityPolicy::ForceMsaOnly,
+                indel_mode: None,
+            }),
+            ..DmsVaultBundle::default()
+        }
+    }
+
     #[test]
     fn dms_scoring_emits_strict_two_column_csvs_for_subs_and_indels() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1816,6 +1360,8 @@ ACDEFGHIKLMNPQRSTVWF
         )
         .expect("write sub assay");
 
+        let vep_bundle = make_synthetic_vep_bundle(tmp.path());
+
         let out_subs = tmp.path().join("out_subs");
         let sub_summary = run_dms_scoring_benchmark(
             &DmsScoreConfig {
@@ -1831,13 +1377,13 @@ ACDEFGHIKLMNPQRSTVWF
                 limit: None,
                 dms_id_filter: None,
             },
-            &DmsVaultBundle::default(),
+            &vep_bundle,
         )
-        .expect("standalone pure-MSA subs scoring succeeds");
+        .expect("standalone pure-MSA PVVEP05 subs scoring succeeds");
         assert_eq!(sub_summary.assays_scored, 1);
         assert_eq!(sub_summary.assays_with_msa, 1);
         assert_eq!(sub_summary.assays_with_3d, 0);
-        assert_eq!(sub_summary.mpnn_status, MpnnRuntimeStatus::NotRequiredNo3d);
+        assert!(sub_summary.vep_status.is_loaded());
         assert_strict_two_column_csv(&out_subs.join("TEST_SUB.csv"), "mutant,pvault_score", 2);
 
         let indel_ref = tmp.path().join("indels_ref.csv");
@@ -1871,16 +1417,13 @@ ACDEFGHIKLMNPQRSTVWF
                 limit: None,
                 dms_id_filter: None,
             },
-            &DmsVaultBundle::default(),
+            &vep_bundle,
         )
-        .expect("standalone pure-MSA indels scoring succeeds");
+        .expect("standalone pure-MSA PVVEP05 indels scoring succeeds");
         assert_eq!(indel_summary.assays_scored, 1);
         assert_eq!(indel_summary.assays_with_msa, 1);
         assert_eq!(indel_summary.assays_with_3d, 0);
-        assert_eq!(
-            indel_summary.mpnn_status,
-            MpnnRuntimeStatus::NotRequiredNo3d
-        );
+        assert!(indel_summary.vep_status.is_loaded());
         assert_strict_two_column_csv(
             &out_indels.join("TEST_INDEL.csv"),
             "mutated_sequence,pvault_score",

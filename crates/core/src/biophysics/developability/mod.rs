@@ -708,7 +708,11 @@ impl PredictedSpClampPolicy {
         if raw_cleavage_end == 0 {
             return None;
         }
-        if !matches!(sp_override, super::SignalPeptideOverride::Predicted) {
+        if !matches!(
+            sp_override,
+            super::SignalPeptideOverride::Predicted
+                | super::SignalPeptideOverride::NeuralPredicted { .. }
+        ) {
             return Some(raw_cleavage_end);
         }
         match self {

@@ -1,6 +1,7 @@
 //! Pre-Flight Construct Viability, Hoisted Batch Leaderboard, and In-Silico DMS CLI Handlers.
 
-use super::open_vault_service_with_mpnn;
+use super::open_vault_service_with_models;
+use crate::CliModelOverrides;
 use pvault_audit::{
     ChainViabilityDto, ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt,
 };
@@ -10,11 +11,9 @@ use pvault_query::service::VaultService;
 
 pub(crate) fn cmd_audit(
     args: &crate::AuditArgs,
-    explicit_p3d: Option<&std::path::Path>,
-    explicit_mpnn_dir: Option<&std::path::Path>,
+    overrides: CliModelOverrides<'_>,
 ) -> anyhow::Result<()> {
-    let (resolved_cid, report, val) =
-        build_cli_audit_report_and_json(args, explicit_p3d, explicit_mpnn_dir)?;
+    let (resolved_cid, report, val) = build_cli_audit_report_and_json(args, overrides)?;
     if args.output_opts.json {
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
@@ -106,8 +105,7 @@ fn validate_cli_audit_bounds(args: &crate::AuditArgs) -> anyhow::Result<usize> {
 
 pub(super) fn build_cli_audit_report_and_json(
     args: &crate::AuditArgs,
-    explicit_p3d: Option<&std::path::Path>,
-    explicit_mpnn_dir: Option<&std::path::Path>,
+    overrides: CliModelOverrides<'_>,
 ) -> anyhow::Result<(Option<u32>, ConstructAuditReportDto, serde_json::Value)> {
     use pvault_query::reader::{
         MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
@@ -115,9 +113,9 @@ pub(super) fn build_cli_audit_report_and_json(
 
     let max_active_cols = validate_cli_audit_bounds(args)?;
 
-    let mpnn_policy = pvault_query::service::MpnnLoadPolicy::from_cli_and_env(args.allow_no_mpnn);
-    let service =
-        open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir, mpnn_policy)?;
+    let vep_policy = pvault_query::service::VepLoadPolicy::from_cli_and_env(args.allow_no_vep);
+    let topo_policy = pvault_query::service::TopoLoadPolicy::from_cli_and_env(args.allow_no_topo);
+    let service = open_vault_service_with_models(&args.vault, overrides, vep_policy, topo_policy)?;
     let sanitized_vault = pvault_audit::VaultLabel::from_path(&args.vault);
     let raw_fasta_or_seq = resolve_cli_audit_fasta_or_seq(args)?;
     let batch_seqs = match args.batch_fasta.as_deref() {
@@ -972,10 +970,10 @@ fn append_batch_and_dms_audit_text(
             };
             let fmt_opt =
                 |v: Option<f32>| v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:+.3}"));
-            let mpnn_clause = match (row.mpnn_3d_delta_e, row.mpnn_3d_status) {
-                (Some(v), Some(st)) => format!(", mpnn_3d={v:+.3} ({})", st.as_str()),
-                (Some(v), None) => format!(", mpnn_3d={v:+.3}"),
-                (None, Some(st)) => format!(", mpnn_3d=n/a ({})", st.as_str()),
+            let struct3d_clause = match (row.struct3d_delta_e, row.struct3d_status) {
+                (Some(v), Some(st)) => format!(", struct3d={v:+.3} ({})", st.as_str()),
+                (Some(v), None) => format!(", struct3d={v:+.3}"),
+                (None, Some(st)) => format!(", struct3d=n/a ({})", st.as_str()),
                 (None, None) => String::new(),
             };
             let mass_clause = row
@@ -997,7 +995,7 @@ fn append_batch_and_dms_audit_text(
             let rank_disp = row.rank.map_or_else(|| "-".to_owned(), |r| format!("#{r}"));
             let _ = writeln!(
                 out,
-                "    {rank_disp:<4} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
+                "    {rank_disp:<4} {:<24} score={}{class_clause} (msa={}, epistatic={}{struct3d_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
                 row.construct_label,
                 fmt_opt(row.composite_score),
                 fmt_opt(row.msa_delta_e),
@@ -1083,9 +1081,9 @@ fn append_chain_fitness_and_epistasis_text(out: &mut String, ch: &ChainViability
             || format!(", ref_id={:.1}%", fit.reference_pct_id),
             |acc| format!(", ref={acc} ({:.1}% id)", fit.reference_pct_id),
         );
-        let mpnn_clause = fit
-            .mpnn_3d_delta_e
-            .map_or_else(String::new, |v| format!(", ΔE_mpnn_3d = {v:+.2}"));
+        let struct3d_clause = fit
+            .struct3d_delta_e
+            .map_or_else(String::new, |v| format!(", ΔE_3d = {v:+.2}"));
         let src_clause = fit
             .fitness_source
             .map_or_else(String::new, |s| format!(", source = {}", s.as_str()));
@@ -1112,7 +1110,7 @@ fn append_chain_fitness_and_epistasis_text(out: &mut String, ch: &ChainViability
         };
         let _ = writeln!(
             out,
-            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}{mpnn_clause}, muts = {}, effect = {effect}{src_clause}{scope_clause}{ref_clause})",
+            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}{struct3d_clause}, muts = {}, effect = {effect}{src_clause}{scope_clause}{ref_clause})",
             fit.delta_e_total, fit.delta_e_indep, fit.delta_e_epistatic, fit.mutated_positions,
         );
     }
@@ -1381,12 +1379,12 @@ fn append_dms_window_text(
             dms.top_single_mutants.len()
         );
         for m in dms.top_single_mutants.iter().take(top_k) {
-            let mpnn_clause = m
-                .mpnn_3d_delta_e
-                .map_or_else(String::new, |v| format!(", mpnn_3d={v:+.3}"));
+            let struct3d_clause = m
+                .struct3d_delta_e
+                .map_or_else(String::new, |v| format!(", struct3d={v:+.3}"));
             let _ = writeln!(
                 out,
-                "      #{:<2} {:<8} score={:+.3} (msa={}, epistatic={}{mpnn_clause}, locked={})",
+                "      #{:<2} {:<8} score={:+.3} (msa={}, epistatic={}{struct3d_clause}, locked={})",
                 m.rank,
                 m.mutation_code,
                 m.composite_score,
@@ -1432,7 +1430,8 @@ mod tests {
             avoid_enzymes: None,
             emit_dna_gb: None,
             emit_dna_csv: None,
-            allow_no_mpnn: false,
+            allow_no_vep: true,
+            allow_no_topo: true,
             output_opts: crate::AuditOutputArgs {
                 output: None,
                 json: false,
@@ -1679,7 +1678,7 @@ mod tests {
         args_conflict.vault = vault_path;
         args_conflict.cluster_id = Some(0);
         args_conflict.family = Some("PF00001.1".to_owned());
-        let err = build_cli_audit_report_and_json(&args_conflict, None, None)
+        let err = build_cli_audit_report_and_json(&args_conflict, CliModelOverrides::default())
             .expect_err("CLI audit must reject conflicting --cluster-id and --family");
         assert_eq!(
             err.to_string(),
@@ -1689,8 +1688,9 @@ mod tests {
         for bad_top_k in [0usize, 65usize] {
             let mut args_bad_topk = make_minimal_audit_args();
             args_bad_topk.top_k = bad_top_k;
-            let err_topk = build_cli_audit_report_and_json(&args_bad_topk, None, None)
-                .expect_err("out-of-range --top-k must fail closed");
+            let err_topk =
+                build_cli_audit_report_and_json(&args_bad_topk, CliModelOverrides::default())
+                    .expect_err("out-of-range --top-k must fail closed");
             assert!(
                 err_topk.to_string().contains("--top-k must be in 1..=64"),
                 "unexpected --top-k error: {err_topk}"
@@ -1726,7 +1726,7 @@ mod tests {
         args.emit_dna_gb = Some(gb_path.clone());
         args.emit_dna_csv = Some(csv_path.clone());
 
-        let (_, report, val) = build_cli_audit_report_and_json(&args, None, None)
+        let (_, report, val) = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
             .expect("summary + --emit-dna-gb + --emit-dna-csv must succeed");
         let gb_text = std::fs::read_to_string(&gb_path).expect("read gb");
         let csv_text = std::fs::read_to_string(&csv_path).expect("read csv");
@@ -1768,7 +1768,7 @@ mod tests {
             composite_score: score,
             msa_delta_e: score,
             delta_e_epistatic: None,
-            mpnn_3d_delta_e: None,
+            struct3d_delta_e: None,
             ultraconserved_violations: 0,
             effect_class: score
                 .map(|_| pvault_core::epistasis::MutationalEffectClass::NearlyNeutral),
@@ -1777,7 +1777,7 @@ mod tests {
             site: None,
             delta_mass_da: None,
             breaks_3d_disulfide: false,
-            mpnn_3d_status: None,
+            struct3d_status: None,
             unmodeled_3d_sites: Vec::new(),
         }
     }

@@ -941,7 +941,7 @@ pub(super) fn score_substitution_assay_vep(
         variants_written: rows.len(),
         used_msa,
         used_3d_contacts: used_3d,
-        used_mpnn_or_indel_3d: used_3d,
+        used_3d_vep_or_indel: used_3d,
         fallback_variants,
         effective_neff: max_neff,
     })
@@ -1190,7 +1190,7 @@ pub(super) fn score_indel_assay_vep(
         variants_written: mut_seqs.len(),
         used_msa,
         used_3d_contacts: used_3d,
-        used_mpnn_or_indel_3d: used_3d,
+        used_3d_vep_or_indel: used_3d,
         fallback_variants: fallbacks,
         effective_neff: max_neff,
     })
@@ -1341,7 +1341,7 @@ mod tests {
                     patch_conservation: OptionalUnitQ8::NONE,
                 },
                 ss_class: IndelSsClass::HelixInterior,
-                mpnn_info_unit: OptionalUnitQ8::NONE,
+                struct3d_info_unit: OptionalUnitQ8::NONE,
             })
             .collect();
         let wt_to_atom: Vec<Option<usize>> = (0..seq_len).map(Some).collect();

@@ -2920,7 +2920,7 @@ pub(crate) fn apply_covalent_ptm_chromophore_gap_flags(
 fn build_per_residue_3d_site_track<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     inp: &SiteTrackInputs<'_>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> pvault_core::epistasis::PerResidue3dSiteTrack {
     use pvault_core::epistasis::{
         PerResidue3dSiteTrack, ResidueBurialClass, ResidueDsspClass, SmallAsciiTag,
@@ -2964,7 +2964,7 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
         let dssp = dom.template.dssp();
         let quality = dom.template.quality_track();
         let exp_z = quality.exp_bfactor_z_scores(dom.template.atoms0.len());
-        let oligomer_ctx = mpnn_cache.resolve_or_cache_oligomer_context(dom.template.as_ref());
+        let oligomer_ctx = vep_cache.resolve_or_cache_oligomer_context(dom.template.as_ref());
         let iface_contacts = oligomer_ctx
             .as_deref()
             .and_then(|c| c.interface_contacts.as_deref());
@@ -3200,7 +3200,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
     domains: Vec<ProjectedDomain3d>,
     single_meta: Option<(&PrecomputedCluster3d, Option<u8>)>,
     mut acc: Domain3dEvalAccumulators,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+    vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> ChainStructuralModel {
     let site_track_mode = SiteTrackBuildMode::resolve(
         inp.suite.has_batch(),
@@ -3267,7 +3267,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
             metal_coordinated_residues_1based: &surface_audit.metal_coordinated_residues,
             mode: site_track_mode,
         },
-        mpnn_cache,
+        vep_cache,
     );
     ChainStructuralModel {
         primary_template,
@@ -3321,7 +3321,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         admitted_chain: crate::structural_model::AdmittedChainDomains<'_>,
         inp: &UnifiedDomain3dEvalInput<'_>,
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+        vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> UnifiedDomain3dOutcome {
         let p3d_reader = self.structure_vault().map(Arc::as_ref);
         let crate::structural_model::AdmittedChainDomains {
@@ -3373,7 +3373,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             domains,
             single_meta.as_ref().map(|(arc, cov)| (arc.as_ref(), *cov)),
             acc,
-            mpnn_cache,
+            vep_cache,
         );
         UnifiedDomain3dOutcome { structural_model }
     }

@@ -30,16 +30,60 @@ use crate::hse::{
     compute_outward_sidechain_unit_vector,
 };
 use crate::math::dist_sq;
-use crate::mpnn::MembraneResidueLabel;
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
+use pvault_core::biophysics::{
+    TopologySpanKind, compute_soluble_core_crop_with_anchors, count_tm_helices_19,
+};
 use pvault_core::types::{
-    PolymerGapRun, Residue, SecondaryStructure, canonicalize_polymer_gap_runs, has_gap_run_at_slice,
+    PolymerGapRun, PolypeptideSlice, Residue, SecondaryStructure, canonicalize_polymer_gap_runs,
+    has_gap_run_at_slice,
 };
 use std::borrow::Cow;
 
+/// Number of juxtamembrane residues flanking each TM helix cap labeled as
+/// [`MembraneResidueLabel::Interface`] (`4 aa` ≈ `5.5–6.0 Å` phospholipid headgroup interface zone;
+/// White & Wimley 1999; Lomize et al. 2012).
+pub const MEMBRANE_INTERFACE_FLANK_RESIDUES: usize = 4;
+
+/// Closed 3-variant per-residue transmembrane environment label (`0 = Soluble`, `1 = Interface`,
+/// `2 = Buried`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MembraneResidueLabel {
+    /// Aqueous / soluble / non-membrane residue (class index `0`).
+    #[default]
+    Soluble = 0,
+    /// Membrane-water phospholipid headgroup interface residue (class index `1`).
+    Interface = 1,
+    /// Hydrophobic lipid-bilayer transmembrane core residue (class index `2`).
+    Buried = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<MembraneResidueLabel>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MembraneResidueLabel>>() == 1);
+
+impl MembraneResidueLabel {
+    /// Returns the canonical one-hot class index in `0..3`.
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    /// Idempotent precedence join (`Buried > Interface > Soluble`).
+    #[inline]
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
 /// Phospholipid headgroup interface zone padding (`4.0 Å`) outside the hydrophobic core
-/// `[z_center - half_thickness, z_center + half_thickness]` for Dauparas et al. (2025)
-/// `MembraneMPNN` (`RM-165` / `INV-MPNN-MEMBRANE-1`).
+/// `[z_center - half_thickness, z_center + half_thickness]` (`INV-3D-MEMBRANE-SLAB-1`).
 pub const MEMBRANE_SLAB_INTERFACE_PAD_A: f64 = 4.0;
 
 /// Closed 1-byte niche-optimized classification of a 3D protein chain's membrane bilayer topology
@@ -164,11 +208,11 @@ impl MembraneSlabResult {
         }
     }
 
-    /// Projects this 3D lipid-bilayer slab onto per-atom Dauparas et al. (2025) `MembraneMPNN`
-    /// environment labels (`Buried` for `|z - z_center| <= half_thickness`, `Interface` for
+    /// Projects this 3D lipid-bilayer slab onto per-atom membrane environment labels
+    /// (`Buried` for `|z - z_center| <= half_thickness`, `Interface` for
     /// `half_thickness < |z - z_center| <= half_thickness + 4.0 Å`, `Soluble` outside), returning
     /// `None` when `self.class == Soluble` or zero modeled atoms fall in the hydrophobic core
-    /// (`RM-165` / `INV-3D-MEMBRANE-SLAB-1`).
+    /// (`RM-177` / `INV-3D-MEMBRANE-SLAB-1`).
     #[must_use]
     pub fn to_atom_membrane_labels(
         &self,
@@ -209,6 +253,87 @@ impl MembraneSlabResult {
         }
         any_buried.then_some(labels)
     }
+}
+
+/// Canonical Single Source of Truth constructing per-atom 3-class [`MembraneResidueLabel`]s
+/// (`0 = Soluble`, `1 = Interface`, `2 = Buried`) from 1D Hessa TM helix spans projected onto
+/// modeled 3D atoms (`Buried > Interface > Soluble`).
+#[must_use]
+pub fn build_atom_membrane_labels(
+    ref_residues: &[Residue],
+    ref_to_atom: &[Option<usize>],
+    n_atoms: usize,
+) -> Option<Vec<MembraneResidueLabel>> {
+    if ref_residues.is_empty() || n_atoms == 0 {
+        return None;
+    }
+    let slice = PolypeptideSlice::full_length(ref_residues);
+    if count_tm_helices_19(slice) == 0 {
+        return None;
+    }
+    let crop = compute_soluble_core_crop_with_anchors(slice, &[]);
+    let seq_len = ref_residues.len();
+    let mut seq_labels = vec![MembraneResidueLabel::Soluble; seq_len];
+    let mut any_seq_tm = false;
+
+    for ts in &crop.topology_spans {
+        if ts.kind != TopologySpanKind::TransmembraneHelix {
+            continue;
+        }
+        let s0 = usize::from(ts.span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(ts.span.end_1based()).min(seq_len);
+        if e0 <= s0 {
+            continue;
+        }
+        any_seq_tm = true;
+        let n_flank_start = s0.saturating_sub(MEMBRANE_INTERFACE_FLANK_RESIDUES);
+        seq_labels[n_flank_start..s0].fill(MembraneResidueLabel::Interface);
+        let c_flank_end = e0
+            .saturating_add(MEMBRANE_INTERFACE_FLANK_RESIDUES)
+            .min(seq_len);
+        seq_labels[e0..c_flank_end].fill(MembraneResidueLabel::Interface);
+    }
+    if !any_seq_tm {
+        return None;
+    }
+
+    for ts in &crop.topology_spans {
+        if ts.kind != TopologySpanKind::TransmembraneHelix {
+            continue;
+        }
+        let s0 = usize::from(ts.span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(ts.span.end_1based()).min(seq_len);
+        if e0 > s0 {
+            seq_labels[s0..e0].fill(MembraneResidueLabel::Buried);
+        }
+    }
+
+    let mut atom_labels = vec![MembraneResidueLabel::Soluble; n_atoms];
+    let mut any_buried_atom = false;
+    for (r_idx, &label) in seq_labels.iter().enumerate() {
+        if label == MembraneResidueLabel::Soluble {
+            continue;
+        }
+        if let Some(atom_idx) = ref_to_atom.get(r_idx).copied().flatten()
+            && atom_idx < n_atoms
+        {
+            atom_labels[atom_idx] = atom_labels[atom_idx].join(label);
+            if label == MembraneResidueLabel::Buried {
+                any_buried_atom = true;
+            }
+        }
+    }
+    any_buried_atom.then_some(atom_labels)
+}
+
+/// Constructs per-atom 3-class [`MembraneResidueLabel`]s (`0 = Soluble`, `1 = Interface`,
+/// `2 = Buried`) directly from a 3D [`MembraneSlabResult`] (`RM-177` / `INV-3D-MEMBRANE-SLAB-1`).
+#[must_use]
+pub fn build_atom_membrane_labels_from_slab(
+    atoms: &[BackboneResidueAtoms],
+    slab: &MembraneSlabResult,
+) -> Option<Vec<MembraneResidueLabel>> {
+    slab.to_atom_membrane_labels(atoms)
 }
 
 #[derive(Copy, Clone, Debug)]

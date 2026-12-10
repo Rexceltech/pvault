@@ -276,7 +276,6 @@ proptest! {
             },
             &frame,
             None,
-            None,
         );
         prop_assert!(
             outcome.mutated_sites > 0,

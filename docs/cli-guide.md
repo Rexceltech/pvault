@@ -43,7 +43,7 @@ pvault audit \
   --json
 ```
 
-`pvault audit` supports both cluster-pinned and *de novo* / multi-chain FASTA constructs (`--fasta` or `--construct-seq`, up to `16` chains / `16,384 aa`, with `--parent <ACCESSION_OR_SEQ>` polymorphic wild-type anchoring, optional `--host e_coli|mammalian|insect|yeast`, `--detail summary|standard|full`, and optional coding-DNA I/O via `--dna-input-mode`, `--emit-dna`, `--emit-dna-gb <path>`, and `--emit-dna-csv <path>`). Stage-0 ingress automatically strips leading UTF-8 BOMs (`\u{feff}`) across FASTA, raw sequence, `--parent`, and `--batch-fasta` inputs and fails closed on 3-letter IUPAC amino-acid notation (`Met-Ala-Gly...`) without false positives on gapped 1-letter sequences. Under `--detail summary`, inline `dna` payloads compact heavy base sequences and edit arrays (`dna_spilled: true`) while preserving synthesis QC & hazard spans, and `--emit-dna-gb` / `--emit-dna-csv` still write full lossless GenBank/CSV files atomically. `--json` flattens directly onto the canonical 4-surface fact-normalized `ConstructAuditReportDto` (`audit_scope`, `audit_checks` ledger [7 core keys + optional `quaternary_and_assembly` on multimers], `template_caveats[]`, bidirectional `evidence_coverage: { homology: "none" | "shallow" | "deep", domains: "none" | "mapped", structure_3d: "none" | "partial" | "full" }`, `detected_conflicts`, `partial_checks`, `not_evaluated_checks`, `observation_count`, `skipped_count`, `conflicts[]` [deterministic incompatibilities], `observations[]` [factual non-prescriptive notes, including `ORPHAN_UNVERIFIED_NOVEL_FOLD` and `PARALOGOUS_SUBUNIT_COMPETITION`], `skipped[]` [absent or inapplicable modalities with exact bijection to `partial`/`not_evaluated` ledger entries], multi-site `spans[]`, 1-based per-chain `chains` with `evidence_coverage`, `buffer_audit`, `cleavage_profile` [nullable `expressed_mw_da`/`mature_mw_da` on ambiguous `B`/`Z`/`J`/`X`], factual `unmodeled_3d_spans`, factual `nglyc_sequon_spans`, 3D `surface_audit` template provenance (`template_accession`, `template_source`, `template_coverage_pct`, `template_target_coverage_pct`, disulfides, exposed/buried free cysteines, metal-coordinated residues, `max_sap_8a`), opt-in `--include-epistasis` per-chain `epistasis`, `shared_pdb_assemblies` (`subunit_mappings`), optional hoisted `batch_leaderboard_meta` + 3-axis `batch_leaderboard` (`rank` on `scored` rows only, `status`, `msa_delta_e`, `delta_e_epistatic`, `mpnn_3d_delta_e`, `composite_score`, `unscored_positions`, compact 3D `site`) and `dms_window` (`locked_positions`, `unaligned_positions`), `vault`, and optional `cluster_id` / `exported_path` / `exported_bytes` when `--output` is supplied) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`).
+`pvault audit` supports both cluster-pinned and *de novo* / multi-chain FASTA constructs (`--fasta` or `--construct-seq`, up to `16` chains / `16,384 aa`, with `--parent <ACCESSION_OR_SEQ>` polymorphic wild-type anchoring, optional `--host e_coli|mammalian|insect|yeast`, `--detail summary|standard|full`, and optional coding-DNA I/O via `--dna-input-mode`, `--emit-dna`, `--emit-dna-gb <path>`, and `--emit-dna-csv <path>`). Stage-0 ingress automatically strips leading UTF-8 BOMs (`\u{feff}`) across FASTA, raw sequence, `--parent`, and `--batch-fasta` inputs and fails closed on 3-letter IUPAC amino-acid notation (`Met-Ala-Gly...`) without false positives on gapped 1-letter sequences. Under `--detail summary`, inline `dna` payloads compact heavy base sequences and edit arrays (`dna_spilled: true`) while preserving synthesis QC & hazard spans, and `--emit-dna-gb` / `--emit-dna-csv` still write full lossless GenBank/CSV files atomically. `--json` flattens directly onto the canonical 4-surface fact-normalized `ConstructAuditReportDto` (`audit_scope`, `audit_checks` ledger [7 core keys + optional `quaternary_and_assembly` on multimers], `template_caveats[]`, bidirectional `evidence_coverage: { homology: "none" | "shallow" | "deep", domains: "none" | "mapped", structure_3d: "none" | "partial" | "full" }`, `detected_conflicts`, `partial_checks`, `not_evaluated_checks`, `observation_count`, `skipped_count`, `conflicts[]` [deterministic incompatibilities], `observations[]` [factual non-prescriptive notes, including `ORPHAN_UNVERIFIED_NOVEL_FOLD` and `PARALOGOUS_SUBUNIT_COMPETITION`], `skipped[]` [absent or inapplicable modalities with exact bijection to `partial`/`not_evaluated` ledger entries], multi-site `spans[]`, 1-based per-chain `chains` with `evidence_coverage`, `buffer_audit`, `cleavage_profile` [nullable `expressed_mw_da`/`mature_mw_da` on ambiguous `B`/`Z`/`J`/`X`], factual `unmodeled_3d_spans`, factual `nglyc_sequon_spans`, 3D `surface_audit` template provenance (`template_accession`, `template_source`, `template_coverage_pct`, `template_target_coverage_pct`, disulfides, exposed/buried free cysteines, metal-coordinated residues, `max_sap_8a`), opt-in `--include-epistasis` per-chain `epistasis`, `shared_pdb_assemblies` (`subunit_mappings`), optional hoisted `batch_leaderboard_meta` + 3-axis `batch_leaderboard` (`rank` on `scored` rows only, `status`, `msa_delta_e`, `delta_e_epistatic`, `struct3d_delta_e`, `composite_score`, `unscored_positions`, compact 3D `site`) and `dms_window` (`locked_positions`, `unaligned_positions`), `vault`, and optional `cluster_id` / `exported_path` / `exported_bytes` when `--output` is supplied) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`).
 
 > **Scientific Scope & Exactness Note**: Primary sequence physics (`mw` incl. `U = 150.04 Da`, `a280_01pct`, `gravy`, Cys-masked 1D Bjellqvist `pI`/charge curves), `.p3d` Kabsch–Sander H-bond DSSP, and BioLiP2 `PV3DCOF2` heavy-atom donor-chemistry holo-ligand filtering are deterministic arithmetic/backbone geometry. 3D disulfide, metal-Cys/His (including 3-Cys `[4Fe-4S]` recovery and `>= 10%` cross-PDB metal consensus), unmodeled 3D coordinate / AFDB `pLDDT < 50` span inventories, `SAP-8Å` patch, and active-site constellation checks are evaluated on the matched wild-type `.p3d` template without mutant sidechain repacking or refolding. Sequence/MSA predictors (Sec/SPI signal peptide, Hessa $\alpha$-TM helices excluding outer-membrane $\beta$-barrels, `MARCOIL-64` MRF-HMM coiled-coils, evolutionary $\Delta E$ / Durbin profile-HMM indels, and `State3Di-v2` structural search) are fast zero-GPU CPU pre-screens; whenever an authoritative modality is absent or inapplicable, `pvault audit` emits an explicit `skipped` diagnostic rather than guessing.
 
@@ -220,16 +220,14 @@ pvault serve-mcp \
 
 Evaluate ProteinGym-compatible deep mutational scanning (DMS) or clinical substitution/indel manifests in either **standalone** (`.a2m`/`.a3m` + optional `.pdb`/`.cif`) or **vault** (live `.pvault` + optional `.p3d`) mode.
 
-Each invocation writes strict 2-column CSVs (`mutant,<score_column>` for substitutions; `mutated_sequence,<score_column>` for indels, defaulting to `pvault_score`) and reports the resolved 4-model MPNN runtime status (`loaded`, `disabled_by_flag`, or `not_required_no_3d`). Modes are strictly isolated:
+Each invocation writes strict 2-column CSVs (`mutant,<score_column>` for substitutions; `mutated_sequence,<score_column>` for indels, defaulting to `pvault_score`) and reports the resolved `PVVEP05` runtime status (`loaded` or `disabled_by_flag`). Modes are strictly isolated:
 
 - `--mode standalone` accepts `--msa-dir` and optional `--pdb-dir` (forbids `--p3d-vault` / `--p3d` and never invokes `State3Di` structural MSA augmentation).
 - `--mode vault` accepts `--vault`/`--sprot-vault`/`--pfam-vault`/`--env-vault` and optional `--p3d-vault` (forbids `--pdb-dir`).
-- Pure-MSA evaluation omits `--pdb-dir` / `--p3d-vault` in a separate invocation, guaranteeing zero 3D files or MPNN weights are opened (ignoring ambient `PVAULT_MPNN_DIR`).
-- Whenever a 3D source is attached, `score-dms` fails closed unless a complete 4-model `.pvmpnn` bundle is validated (via `--mpnn-weights`, `PVAULT_MPNN_DIR`, or implicit discovery) or `--allow-no-mpnn` (`PVAULT_ALLOW_NO_MPNN=1`) is explicitly passed.
-- Pass `--vep-model <model.pvvep>` to opt into the pure-Rust zero-copy `PVVEP01` multimodal neural Potts + native indel engine (supports dual 3D+MSA, orphan 3D-only, and `--msa-only` forcing zero 3D file opens; mutually exclusive with explicit `--mpnn-weights` / `--mpnn-dir`). Omitting `--vep-model` leaves the legacy GEMME + 4-model MPNN default unchanged.
+- `score-dms` uses the pure-Rust zero-copy `PVVEP05` / `PVVEP01` dual-tower neural engine (`Struct3dTowerV3` + `EvoTowerV4` + `HybridS2` indels), resolving weights fail-closed via `--vep-model`, `PVAULT_VEP_MODEL`, or `<vault_dir>/models/pvvep05_v50_fold1.pvvep`. Pass `--msa-only` to force zero 3D file opens (ignoring `.p3d` / `--pdb-dir`).
 
 ```bash
-# Mode A (Structure & MSA): Standalone .a2m/.a3m MSAs + AF2/PDB structures + 4-model MPNN
+# Mode A (Structure & MSA): Standalone .a2m/.a3m MSAs + AF2/PDB structures + PVVEP05
 pvault score-dms \
   --mode standalone \
   --track dms-subs \
@@ -238,19 +236,21 @@ pvault score-dms \
   --msa-dir DMS_msa_files/ \
   --pdb-dir structures/ \
   --pdb-source predicted \
-  --mpnn-weights mpnn/ \
+  --vep-model models/pvvep05_v50_fold1.pvvep \
   --out-dir scores_standalone/
 
-# Mode A (Pure MSA): Separate run with zero 3D structures or MPNN weights
+# Mode A (Pure MSA): Separate run forcing zero 3D file opens
 pvault score-dms \
   --mode standalone \
   --track dms-subs \
   --reference DMS_substitutions.csv \
   --assays-dir assays/ \
   --msa-dir DMS_msa_files/ \
+  --msa-only \
+  --vep-model models/pvvep05_v50_fold1.pvvep \
   --out-dir scores_standalone_msa_only/
 
-# Mode B (Structure & MSA): Live vault retrieval + structures.p3d + 4-model MPNN
+# Mode B (Structure & MSA): Live vault retrieval + structures.p3d + PVVEP05
 pvault score-dms \
   --mode vault \
   --track dms-subs \
@@ -260,10 +260,10 @@ pvault score-dms \
   --sprot-vault sprot.pvault \
   --pfam-vault pfam_a.pvault \
   --p3d-vault structures.p3d \
-  --mpnn-weights mpnn/ \
+  --vep-model models/pvvep05_v50_fold1.pvvep \
   --out-dir scores_vault/
 
-# Mode B (Pure MSA): Live sequence vaults only (zero .p3d, zero State3Di, zero MPNN)
+# Mode B (Pure MSA): Live sequence vaults only (zero .p3d, zero State3Di)
 pvault score-dms \
   --mode vault \
   --track dms-subs \
@@ -272,18 +272,9 @@ pvault score-dms \
   --vault uniref30.pvault \
   --sprot-vault sprot.pvault \
   --pfam-vault pfam_a.pvault \
+  --msa-only \
+  --vep-model models/pvvep05_v50_fold1.pvvep \
   --out-dir scores_vault_msa_only/
-
-# Explicit 3D contacts without MPNN weights (opt-out)
-pvault score-dms \
-  --mode standalone \
-  --track dms-subs \
-  --reference DMS_substitutions.csv \
-  --assays-dir assays/ \
-  --msa-dir DMS_msa_files/ \
-  --pdb-dir structures/ \
-  --allow-no-mpnn \
-  --out-dir scores_standalone_no_mpnn/
 ```
 
 For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, and `extract-vep-targets`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

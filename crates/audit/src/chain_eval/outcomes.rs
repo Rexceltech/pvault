@@ -298,7 +298,7 @@ impl DeepCladeEvidence {
     }
 }
 
-/// Closed 1-byte authority level of a [`ReferenceAnchor`] (`INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1`).
+/// Closed 1-byte authority level of a [`ReferenceAnchor`] (`INV-P0-1-VEP-TEMPLATE-AUTHORITY-1`).
 ///
 /// Strictly separates user-supplied explicit wild-type `parent` anchors from explicit cluster pins
 /// and unanchored clade/template references so a `.p3d` [`ReferenceAnchor::StructureTemplate`]
@@ -323,7 +323,7 @@ const _: () = assert!(core::mem::size_of::<Option<AnchorAuthority>>() == 1);
 /// `INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1`).
 ///
 /// Strictly separates user-supplied explicit WT parents, exact vault members, cluster centroids,
-/// matched cluster members, and `.p3d` structural templates so `Mpnn3dOnly` can never print
+/// matched cluster members, and `.p3d` structural templates so `Pvvep3dOnly` can never print
 /// `"cluster centroid"`, cite `"Hopf et al., 2017"`, or format a `.p3d` template as
 /// `"Parent-anchored"` at compile time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,7 +346,7 @@ pub(crate) enum ReferenceAnchor {
         centroid_acc: Option<String>,
         explicit_cluster: bool,
     },
-    /// `.p3d` 3D structural template backing `Mpnn3dOnly` when no explicit `parent` was supplied.
+    /// `.p3d` 3D structural template backing `Pvvep3dOnly` when no explicit `parent` was supplied.
     StructureTemplate { template_acc: Option<String> },
 }
 
@@ -1952,8 +1952,8 @@ const STABILITY_FUNCTION_TRADEOFF_MIN_DDG: f32 = 0.5;
 /// Closed unit-safe apo-backbone stabilization signal triggering `STABILITY_FUNCTION_TRADEOFF`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum TradeoffStabilitySignal {
-    MpnnNats(f32),
-    Mpnn3dOnlyBits(f32),
+    Struct3dNats(f32),
+    Vep3dOnlyBits(f32),
 }
 
 impl TradeoffStabilitySignal {
@@ -1963,21 +1963,27 @@ impl TradeoffStabilitySignal {
         summary: &pvault_core::epistasis::ConstructFitnessSummary,
     ) -> Option<Self> {
         if summary.mutated_positions == 0
-            || summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::MsaOnly)
+            || matches!(
+                summary.fitness_source,
+                Some(
+                    pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback
+                        | pvault_core::epistasis::FitnessSource::PvvepEvoOnly
+                )
+            )
         {
             return None;
         }
         if let Some(ddg) = summary
-            .mpnn_3d_delta_e
+            .struct3d_delta_e
             .filter(|v| v.is_finite() && *v > STABILITY_FUNCTION_TRADEOFF_MIN_DDG)
         {
-            return Some(Self::MpnnNats(ddg));
+            return Some(Self::Struct3dNats(ddg));
         }
-        if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+        if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly)
             && summary.delta_e_total.is_finite()
             && summary.delta_e_total > STABILITY_FUNCTION_TRADEOFF_MIN_DDG
         {
-            return Some(Self::Mpnn3dOnlyBits(summary.delta_e_total));
+            return Some(Self::Vep3dOnlyBits(summary.delta_e_total));
         }
         None
     }
@@ -1985,8 +1991,8 @@ impl TradeoffStabilitySignal {
     #[must_use]
     pub(crate) fn format_ddg(self) -> String {
         match self {
-            Self::MpnnNats(v) => format!("{v:+.2} nats"),
-            Self::Mpnn3dOnlyBits(v) => format!("{v:+.2} bits"),
+            Self::Struct3dNats(v) => format!("{v:+.2} nats"),
+            Self::Vep3dOnlyBits(v) => format!("{v:+.2} bits"),
         }
     }
 }
@@ -2014,7 +2020,8 @@ const _: () = assert!(core::mem::size_of::<Option<MembraneZeroTmPolicy>>() == 1)
 
 impl MembraneZeroTmPolicy {
     /// Classifies a zero-TM, non-OMP chain deterministically from taxonomic kingdom, expressed
-    /// sequence, active Sec/SPI signal peptide, verified 3D disulfide pairs, and compartment hints.
+    /// sequence, active Sec/SPI signal peptide, verified 3D disulfide pairs, compartment hints,
+    /// and optional `PVTOPO01 v2` `Sec/SPII` lipoprotein prediction.
     #[inline]
     #[must_use]
     pub(crate) fn classify(
@@ -2023,12 +2030,20 @@ impl MembraneZeroTmPolicy {
         has_signal_peptide: bool,
         has_verified_3d_disulfides: bool,
         compartment_flags: super::biology::CompartmentHintFlags,
+        pvtopo_sec_spii: bool,
     ) -> Self {
-        if !kingdom.is_eukaryotic()
-            && pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(
+        let has_canonical_leader =
+            pvault_core::biophysics::detect_canonical_expression_leader_with_core(
                 expressed_residues,
             )
-            .is_some()
+            .is_some();
+        if !kingdom.is_eukaryotic()
+            && !has_canonical_leader
+            && (pvtopo_sec_spii
+                || pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(
+                    expressed_residues,
+                )
+                .is_some())
         {
             return Self::AbstainProkaryoticLipobox;
         }

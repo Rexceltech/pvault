@@ -1,11 +1,10 @@
 //! Zero-shot substitution and indel scoring engines with 100% mutant row coverage guarantees.
 
-use crate::dms_scoring::backbone::{ResolvedIndel3dBundle, WtMpnnDdgContext};
+use crate::dms_scoring::backbone::ResolvedIndel3dBundle;
 use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::epistasis::{
     BatchEvalOptions, BatchParentPolicy, HoistedClusterEpistasisTable, HoistedWtEpistasisContext,
-    MAX_CONSTRUCT_BATCH_SIZE, MpnnEnsembleScale, PreparedBatchEvaluator, WtDeltaMpnnInput,
-    canonical_aa_index, mpnn_nats_to_bits,
+    MAX_CONSTRUCT_BATCH_SIZE, PreparedBatchEvaluator,
 };
 use pvault_core::types::Residue;
 use std::io::Write;
@@ -136,56 +135,11 @@ pub fn parse_mutant_spec(spec: &str, wt: &[Residue]) -> Option<(Vec<(usize, Resi
     parse_mutant_spec_with_policy(spec, wt, MutantSpecWtPolicy::SoftTolerate).ok()
 }
 
-/// Sums finite `ProteinMPNN` single-mutant log-odds from raw `(wt_to_atom, ddg_log_odds)` slices
-/// converted to base-2 bits via [`mpnn_nats_to_bits`], returning `None` if zero mutated sites
-/// mapped onto a finite 3D residue.
-#[must_use]
-pub fn sum_mpnn_ddg_bits_slices(
-    wt_to_atom: &[Option<usize>],
-    ddg_log_odds: &[[f32; 20]],
-    muts: &[(usize, Residue)],
-) -> Option<f64> {
-    let mut sum_bits = 0.0f64;
-    let mut mapped = 0usize;
-    for &(pos0, alt_aa) in muts {
-        let Some(atom_idx) = wt_to_atom.get(pos0).copied().flatten() else {
-            continue;
-        };
-        let Some(aa_idx) = canonical_aa_index(alt_aa) else {
-            continue;
-        };
-        if let Some(row) = ddg_log_odds.get(atom_idx) {
-            let nats = row[aa_idx];
-            if nats.is_finite() {
-                sum_bits += f64::from(mpnn_nats_to_bits(nats));
-                mapped += 1;
-            }
-        }
-    }
-    (mapped > 0).then_some(sum_bits)
-}
-
-/// Sums finite `ProteinMPNN` single-mutant log-odds converted to base-2 bits via
-/// [`mpnn_nats_to_bits`], returning `None` if zero mutated sites mapped onto a finite 3D residue.
-#[must_use]
-pub fn sum_mpnn_ddg_bits(mpnn: &WtMpnnDdgContext, muts: &[(usize, Residue)]) -> Option<f64> {
-    sum_mpnn_ddg_bits_slices(&mpnn.wt_to_atom, &mpnn.ddg_log_odds, muts)
-}
-
-/// Active per-assay substitution scoring engine.
+/// Active analytical substitution scoring engine (used for pure-MSA fallback & unit tests).
 pub enum SubstitutionEngine<'a> {
-    MsaPlusMpnn3d {
-        table: &'a HoistedClusterEpistasisTable,
-        wt_ctx: &'a HoistedWtEpistasisContext,
-        mpnn: &'a WtMpnnDdgContext,
-        scale: MpnnEnsembleScale,
-    },
     MsaOnly {
         table: &'a HoistedClusterEpistasisTable,
         wt_ctx: &'a HoistedWtEpistasisContext,
-    },
-    Mpnn3dOnly {
-        mpnn: &'a WtMpnnDdgContext,
     },
     BlosumFallback,
 }
@@ -203,7 +157,7 @@ impl SubstitutionEngine<'_> {
     #[must_use]
     pub fn score_variant(
         &self,
-        wt: &[Residue],
+        _wt: &[Residue],
         muts: &[(usize, Residue)],
         blosum_delta: f64,
     ) -> SubstitutionVariantScore {
@@ -213,64 +167,11 @@ impl SubstitutionEngine<'_> {
             0.0
         };
         match self {
-            Self::MsaPlusMpnn3d {
-                table,
-                wt_ctx,
-                mpnn,
-                scale,
-            } => {
-                let fit = wt_ctx.evaluate_wt_delta_construct_mutations(table, muts);
-                let msa_opt = (fit.mapped_mutations > 0)
-                    .then(|| f64::from(fit.delta_e_total))
-                    .filter(|v| v.is_finite());
-                let mpnn_opt = sum_mpnn_ddg_bits(mpnn, muts).filter(|v| v.is_finite());
-                if msa_opt.is_some() || mpnn_opt.is_some() {
-                    let (di, de, _) = scale.combine_wt_delta_mutations(
-                        &WtDeltaMpnnInput {
-                            table,
-                            wt_ctx,
-                            wt_residues: wt,
-                            ref_to_mpnn_atom: &mpnn.wt_to_atom,
-                            mpnn_ddg_nats: &mpnn.ddg_log_odds,
-                            atom_reliability: Some(&mpnn.atom_reliability),
-                        },
-                        muts,
-                    );
-                    let joint_raw = f64::from(di + de);
-                    let score = if joint_raw.is_finite() {
-                        joint_raw
-                    } else {
-                        msa_opt.or(mpnn_opt).unwrap_or(safe_blosum)
-                    };
-                    SubstitutionVariantScore {
-                        score,
-                        used_fallback: false,
-                    }
-                } else {
-                    SubstitutionVariantScore {
-                        score: safe_blosum,
-                        used_fallback: true,
-                    }
-                }
-            }
             Self::MsaOnly { table, wt_ctx } => {
                 let fit = wt_ctx.evaluate_wt_delta_construct_mutations(table, muts);
                 if fit.mapped_mutations > 0 && fit.delta_e_total.is_finite() {
                     SubstitutionVariantScore {
                         score: f64::from(fit.delta_e_total),
-                        used_fallback: false,
-                    }
-                } else {
-                    SubstitutionVariantScore {
-                        score: safe_blosum,
-                        used_fallback: true,
-                    }
-                }
-            }
-            Self::Mpnn3dOnly { mpnn } => {
-                if let Some(score) = sum_mpnn_ddg_bits(mpnn, muts).filter(|v| v.is_finite()) {
-                    SubstitutionVariantScore {
-                        score,
                         used_fallback: false,
                     }
                 } else {
@@ -363,8 +264,8 @@ pub fn score_indel_sequences_with_evaluator(
     scores
 }
 
-/// Scores a slice of indel variant sequences in a single pass with the configured
-/// (`MSA + 3D/MPNN` or pure `MSA-only`) engine (`INV-SCORE-DMS-MODALITY-ISOLATION-1`).
+/// Scores a slice of indel variant sequences in a single pass with analytical MSA + optional 3D
+/// geometry (`INV-SCORE-DMS-MODALITY-ISOLATION-1`).
 #[must_use]
 pub fn score_indel_sequences(
     table: &HoistedClusterEpistasisTable,
@@ -375,7 +276,6 @@ pub fn score_indel_sequences(
     let eval = table.prepare_batch_evaluator(BatchEvalOptions {
         parent_policy: BatchParentPolicy::ForcedVariantParent(wt),
         reference_envelope: None,
-        mpnn_context: indel_3d.and_then(ResolvedIndel3dBundle::as_mpnn_context),
         indel_3d_context: indel_3d.map(ResolvedIndel3dBundle::as_indel_3d_context),
         parent_folded_core_cols: None,
         site_track: None,

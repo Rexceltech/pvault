@@ -86,6 +86,70 @@ pub fn has_backbone_peptide_continuity(
     has_peptide_bond_continuity(&atoms[right_idx - 1], &atoms[right_idx])
 }
 
+/// Exact Dauparas et al. (2022) virtual $C_\beta$ coordinate from heavy backbone `(N, Cα, C)`.
+#[inline]
+#[must_use]
+pub fn dauparas_virtual_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
+    let b = sub(atom.ca, atom.n);
+    let c = sub(atom.c, atom.ca);
+    let a = cross(b, c);
+    [
+        (-0.582_734_3_f32).mul_add(
+            a[0],
+            0.568_028_3_f32.mul_add(b[0], (-0.540_674_7_f32).mul_add(c[0], atom.ca[0])),
+        ),
+        (-0.582_734_3_f32).mul_add(
+            a[1],
+            0.568_028_3_f32.mul_add(b[1], (-0.540_674_7_f32).mul_add(c[1], atom.ca[1])),
+        ),
+        (-0.582_734_3_f32).mul_add(
+            a[2],
+            0.568_028_3_f32.mul_add(b[2], (-0.540_674_7_f32).mul_add(c[2], atom.ca[2])),
+        ),
+    ]
+}
+
+/// Interface-cropped (`<= 15.0 Å` $C_\alpha$) partner backbone context for multi-chain complex
+/// structural conditioning (`PVVEP05` partner backbone crop & interface auditing).
+///
+/// All coordinates live in the target chain's coordinate frame (`self_atoms` unchanged), each
+/// partner symmetry copy/chain carries a distinct contiguous `chain_id >= 1`, and non-contiguous
+/// cropped partner segments carry explicit `partner_gap_runs`.
+#[derive(Clone, Debug)]
+pub struct PartnerBackboneContext {
+    /// Cropped partner heavy backbone atoms (`len == partner_len >= 1`).
+    pub atoms: Vec<BackboneResidueAtoms>,
+    /// Wild-type partner residue identities (`len == partner_len`).
+    pub residues: Vec<Residue>,
+    /// Contiguous per-partner-atom chain IDs (`>= 1`, distinct per Biological Assembly 1 partner op).
+    pub chain_ids: Vec<u16>,
+    /// Original polymer residue index (`0..=u16::MAX`, clamped from canonical polymer coordinates),
+    /// co-indexed with `atoms` and `chain_ids`.
+    pub partner_orig_res_idx: Vec<u16>,
+    /// Partner-local missing-density and interface-crop gap runs (`1 <= atom_idx < partner_len`,
+    /// strictly interior to a partner chain so `chain_ids[atom_idx] == chain_ids[atom_idx - 1]`).
+    pub partner_gap_runs: Vec<PolymerGapRun>,
+    /// Optional per-partner-atom transmembrane environment labels
+    /// (`len == partner_len` when present; `None` when zero partner chains carry TM helices).
+    pub membrane_labels: Option<Vec<crate::membrane_slab::MembraneResidueLabel>>,
+}
+
+impl PartnerBackboneContext {
+    /// Number of partner context residues.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.atoms.len()
+    }
+
+    /// Returns `true` iff this context carries zero partner residues.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.atoms.is_empty()
+    }
+}
+
 /// Serialized v3 `AnchoredTorsionFrame` 16-byte header size (`num_res: u32, num_anchors: u16, num_gap_runs: u16, num_chis: u32, flags: u16, reserved: u16`).
 pub const TORSION_FRAME_V3_HEADER_BYTES: usize = 16;
 /// v3 `flags` bit 0: explicit 3-byte [`QuantizedBondAngleResiduals`] array is present.

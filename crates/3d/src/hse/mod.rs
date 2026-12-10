@@ -113,10 +113,10 @@ pub use self::quality::{
     smooth_predicted_plddt_modeled_mask,
 };
 pub use self::rescue::{
-    PROSS_MPNN_MODE_A_MIN_DDG_NATS, PROSS_MPNN_MODE_B_MIN_DDG_NATS,
-    PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF,
-    PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssColloidalChargeSignPolicy,
-    ProssGateRejectionCounts, ProssMpnnGuidance, ProssRescueOptions, ProssRescueOutcome,
+    PROSS_VEP_MODE_A_MIN_DDG_NATS, PROSS_VEP_MODE_B_MIN_DDG_NATS,
+    PROSS_VEP_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_NEFF,
+    PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssColloidalChargeSignPolicy,
+    ProssGateRejectionCounts, ProssRescueOptions, ProssRescueOutcome, ProssVepGuidance,
     is_positive_phi_glycine, propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
     propose_pross_surface_rescue_ranked_with_filter,
     propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,

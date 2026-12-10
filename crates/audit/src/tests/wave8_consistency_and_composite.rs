@@ -38,7 +38,7 @@ use crate::diagnostics::multimer::{
 };
 use crate::diagnostics::{
     AuditConflictCode, AuditObservationCode, AuditSkippedCode, AuditedSlice, DiagnosticSink,
-    Mpnn3dAuditSkipState, emit_host_compatibility_skipped, emit_slice_diagnostics,
+    TopoAuditSkipState, VepAuditSkipState, emit_host_compatibility_skipped, emit_slice_diagnostics,
 };
 use crate::dto::{
     AuditDetailLevel, AuditObservationDto, AuditPolicyContext, ChainSurfaceAuditDto,
@@ -140,8 +140,10 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
         },
         severed_pfam_domain_label: Some("PF01353 (GFP)"),
         membrane_zero_tm_policy: MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
-        mpnn_3d_skip: Mpnn3dAuditSkipState::ActiveOrNotApplicable,
-        primary_3d_atom_len: 129,
+        vep_skip: VepAuditSkipState::ActiveOrNotApplicable,
+        topo_skip: TopoAuditSkipState::ActiveOrNotApplicable,
+        has_resolved_3d_template: true,
+        effective_vep_len: 129,
         excised_active_sites: &[],
     })
     .into_emissions();
@@ -380,6 +382,7 @@ fn wave8_b1_unified_monomer_and_multimer_membrane_zero_tm_policy() {
             false,
             false,
             CompartmentHintFlags::NONE,
+            false,
         ),
         MembraneZeroTmPolicy::AbstainProkaryoticLipobox
     );
@@ -392,6 +395,7 @@ fn wave8_b1_unified_monomer_and_multimer_membrane_zero_tm_policy() {
             false,
             false,
             CompartmentHintFlags::NONE,
+            false,
         ),
         MembraneZeroTmPolicy::ConflictSwitchToCytosolic
     );
@@ -409,6 +413,7 @@ fn wave8_b1_unified_monomer_and_multimer_membrane_zero_tm_policy() {
             true,
             true,
             cd59_hints,
+            false,
         ),
         MembraneZeroTmPolicy::ConflictSwitchToSecreted
     );

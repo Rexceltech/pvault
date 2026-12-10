@@ -281,8 +281,6 @@ define_closed_code_enum! {
             EpistasisFitnessSkipped => "EPISTASIS_FITNESS_SKIPPED",
             HomomerCoevolutionSkipped => "HOMOMER_COEVOLUTION_SKIPPED",
             HostCompatibilitySkipped => "HOST_COMPATIBILITY_SKIPPED",
-            Mpnn3dDisabledByFlagSkipped => "MPNN_3D_DISABLED_BY_FLAG_SKIPPED",
-            Mpnn3dLengthLimitSkipped => "MPNN_3D_LENGTH_LIMIT_SKIPPED",
             MultimerPairingSkipped => "MULTIMER_PAIRING_SKIPPED",
             NonSecSpiLeaderSkipped => "NON_SEC_SPI_LEADER_SKIPPED",
             ParentMutationsOutsideScoredDomainSkipped => "PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN_SKIPPED",
@@ -291,6 +289,9 @@ define_closed_code_enum! {
             Surface3dSkipped => "SURFACE_3D_SKIPPED",
             TemplateCaveatSkipped => "TEMPLATE_CAVEAT_SKIPPED",
             TopologyCheckSkipped => "TOPOLOGY_CHECK_SKIPPED",
+            TopoDisabledByFlagSkipped => "TOPO_DISABLED_BY_FLAG_SKIPPED",
+            VepDisabledByFlagSkipped => "VEP_DISABLED_BY_FLAG_SKIPPED",
+            VepLengthLimitSkipped => "VEP_LENGTH_LIMIT_SKIPPED",
         ]
     }
 }
@@ -304,7 +305,7 @@ mod tests {
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 26);
         assert_eq!(AuditObservationCode::ALL.len(), 40);
-        assert_eq!(AuditSkippedCode::ALL.len(), 18);
+        assert_eq!(AuditSkippedCode::ALL.len(), 19);
         assert!(
             AuditConflictCode::WIRE_NAMES
                 .windows(2)
@@ -360,6 +361,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 84);
+        assert_eq!(seen.len(), 85);
     }
 }

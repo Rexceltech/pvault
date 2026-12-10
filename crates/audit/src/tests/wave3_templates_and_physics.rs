@@ -804,7 +804,7 @@ fn run_apo_znf_eval_fixture(
     );
     let h = super::fixtures::open_sto_vault(&sto);
     let audit = crate::AuditSvc(&h.service);
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
     let dom = AdmittedDomainTemplate {
         topology: DomainTopologySpan::Contiguous(
             ConstructSpan1::from_raw_1based(1, u16::try_from(residues.len()).expect("u16"))
@@ -843,7 +843,7 @@ fn run_apo_znf_eval_fixture(
             explicit_parent_residues: None,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     )
 }
 
@@ -1095,7 +1095,7 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
     );
     let poly = PolypeptideSlice::full_length(&full_res);
     let crop = compute_soluble_core_crop(poly);
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
     let unified = audit.evaluate_chain_domains_surface_and_rescue(
         crate::structural_model::AdmittedChainDomains {
             cover_kind: TemplateCoverKind::CompositePdomGapFill,
@@ -1114,7 +1114,7 @@ fn wave3b_req4_pdom_gap_fill_recovers_uncovered_folded_domain() {
             explicit_parent_residues: None,
             suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
-        &mut mpnn_cache,
+        &mut vep_cache,
     );
     let unmodeled = unified
         .structural_model

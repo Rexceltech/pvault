@@ -474,7 +474,8 @@ impl<S: VaultStorage> VaultService<S> {
             companion_taxonomy_provenance,
             structure_sources,
             column_distributions: self.reader.column_stats().to_distribution_summaries(),
-            mpnn: self.mpnn_status.clone(),
+            vep: Some(self.vep_status.clone()),
+            topo: Some(self.topo_status.clone()),
         }
     }
 

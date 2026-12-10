@@ -602,7 +602,7 @@ fn resolve_interface_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
     if is_finite_xyz(atom.cb) {
         atom.cb
     } else {
-        crate::mpnn::dauparas_virtual_cb(atom)
+        crate::nerf::dauparas_virtual_cb(atom)
     }
 }
 

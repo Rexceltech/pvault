@@ -486,11 +486,11 @@ pub(crate) fn apply_clade_violation_cap_to_fitness_outcome(
     }
     match FitnessViolationSeverityCap::from_defects(defects) {
         FitnessViolationSeverityCap::UltraconservedError => {
-            let is_mpnn_only =
-                summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
-            summary.effect_class = Some(MutationalEffectClass::deleterious_for_mpnn(
-                summary.mpnn_3d_delta_e,
-                is_mpnn_only,
+            let is_3d_only =
+                summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
+            summary.effect_class = Some(MutationalEffectClass::deleterious_for_struct3d(
+                summary.struct3d_delta_e,
+                is_3d_only,
             ));
             *verdict = crate::chain_eval::FitnessVerdict::DeleteriousWarning;
         }

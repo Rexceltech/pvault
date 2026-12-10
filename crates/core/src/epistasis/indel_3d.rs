@@ -8,7 +8,7 @@
 //!   break-aware Kabsch–Sander DSSP secondary-structure interior vs. cap vs. turn/loop log-odds.
 //! - **Term C** (*Eriksson et al. 1992*; *Zamyatnin 1972* / *Richards 1974*; *Pace & Scholtz 1998*;
 //!   *Hamelryck 2005*; *Mezei 2003*; *Dutton et al. 2024*): burial-weighted cavity volume and
-//!   optional `ProteinMPNN` Shannon structural constraint `I_MPNN(a)` in `[0, log2(20)]`
+//!   optional `PVVEP05` `Struct3d` Shannon structural constraint `I_3D(a)` in `[0, log2(20)]`
 //!   for deletions; steric buried volume, buried charge desolvation, and Pace–Scholtz helix/sheet
 //!   breaker disruption over the actual inserted residue slice for insertions.
 //! - **Term D** (*Hopf et al. 2017*; *Rost 1999*; *Jumper et al. 2021*): single-count per-site
@@ -21,9 +21,8 @@ use super::evaluator::{BatchDeletionPolicy, attenuate_terminal_idr_deletion};
 use super::indel_hmm::{
     ColumnIndelProfile, IndelRunSpan, score_deletion_run, score_internal_insertion,
 };
-use super::mpnn_ensemble::{
-    ADAPTIVE_FUSION_NEFF_HALF_SAT, MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS,
-    MsaFusionContext, OptionalUnitQ8, SiteFusionReliability,
+use super::site_reliability::{
+    ADAPTIVE_FUSION_NEFF_HALF_SAT, MsaFusionContext, OptionalUnitQ8, SiteFusionReliability,
 };
 use super::types::{DeletionRunScore, score_batch_deletion_run_with_policy_detail};
 use crate::types::{CentroidCol, Construct, Residue, Span0};
@@ -47,9 +46,21 @@ pub const INDEL_3D_SS_INS_EXTEND_FACTOR: f32 = 0.35;
 /// Trp volume $v_{\text{norm}} = 1$, *Eriksson et al. 1992*; *Zamyatnin 1972* / *Richards 1974*).
 pub const INDEL_3D_DEL_CAVITY_BITS: f32 = 2.50;
 
-/// Weight on `ProteinMPNN` structural sequence-constraint information content $I_{\text{MPNN}}(a)$
-/// (bits) when scoring deletions at mapped 3D sites (*Dutton et al. 2024*).
-pub const INDEL_3D_DEL_MPNN_INFO_WEIGHT: f32 = 0.60;
+/// Weight on 3D structural sequence-constraint information content $I_{\text{3D}}(a)$
+/// (bits) when scoring deletions at mapped 3D sites.
+pub const INDEL_3D_DEL_STRUCT3D_INFO_WEIGHT: f32 = 0.60;
+
+/// Strictly monotonic structural gap-open penalty (bits) for 3D-only analytical indels.
+const INDEL_3D_GAP_OPEN_BITS: f32 = -1.0;
+
+/// Structural gap-extension penalty (bits/residue) for coil/exposed 3D-only analytical indels.
+const INDEL_3D_COIL_EXTEND_BITS: f32 = -0.5;
+
+/// Transmembrane attenuation factor for single-chain 3D structural constraint information.
+const INDEL_3D_TM_ATTENUATION: f32 = 0.55;
+
+/// Exposed oligomeric-interface attenuation floor for 3D structural constraint information.
+const INDEL_3D_OLIGOMER_IFACE_ATTENUATION: f32 = 0.35;
 
 /// Buried steric insertion clash scale (bits at $\beta_{\text{junc}} = 1, v_{\text{norm}} = 1$).
 pub const INDEL_3D_INS_STERIC_BITS: f32 = 2.20;
@@ -62,9 +73,6 @@ pub const INDEL_3D_INS_HELIX_BREAKER_BITS_PER_KCAL: f32 = 0.70;
 
 /// Proline amide-H donor disruption penalty (bits) for insertions strictly inside `SheetInterior`.
 pub const INDEL_3D_INS_SHEET_PRO_BITS: f32 = 2.20;
-
-/// Transmembrane single-chain `ProteinMPNN` attenuation factor matching `RM-153`.
-const INDEL_3D_TM_MPNN_ATTENUATION: f32 = 0.55;
 
 /// Neutral normalized volume fallback for non-canonical / ambiguous residue codes (`B, Z, J, U, O, X`).
 const NEUTRAL_RESIDUE_VOLUME_NORM: f32 = 0.60;
@@ -204,20 +212,20 @@ pub struct Indel3dAtomSite {
     pub reliability: SiteFusionReliability,
     /// Break-aware Kabsch–Sander DSSP interior/cap/turn/loop class.
     pub ss_class: IndelSsClass,
-    /// Normalized `[0.0, 1.0]` uniform-reference `ProteinMPNN` Shannon information content
-    /// `u_MPNN = (log2(20) - H_2(p_MPNN)) / log2(20)` (`OptionalUnitQ8::NONE` when absent).
-    pub mpnn_info_unit: OptionalUnitQ8,
+    /// Normalized `[0.0, 1.0]` uniform-reference 3D structural Shannon information content
+    /// `u_3D = (log2(20) - H_2(p_3D)) / log2(20)` (`OptionalUnitQ8::NONE` when absent).
+    pub struct3d_info_unit: OptionalUnitQ8,
 }
 
 const _: () = assert!(core::mem::size_of::<Indel3dAtomSite>() == 24);
 
 impl Indel3dAtomSite {
-    /// Decodes the stored normalized `ProteinMPNN` structural sequence-constraint information
+    /// Decodes the stored normalized 3D structural sequence-constraint information
     /// content into base-2 bits (`[0.0, log2(20)]`), returning `None` when absent.
     #[inline]
     #[must_use]
-    pub fn mpnn_info_bits(self) -> Option<f32> {
-        self.mpnn_info_unit.get().map(|u| u * LOG2_20_BITS)
+    pub fn struct3d_info_bits(self) -> Option<f32> {
+        self.struct3d_info_unit.get().map(|u| u * LOG2_20_BITS)
     }
 
     #[inline]
@@ -423,11 +431,26 @@ impl InsertionJunction3d {
     };
 }
 
-/// Scored orphan `Mpnn3dOnly` deletion run result (`Copy`, stack-only).
+/// Scored 3D-only analytical deletion run result (`Copy`, stack-only).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(super) struct Mpnn3dDeletionScore {
+pub(super) struct Struct3dDeletionScore {
     pub(super) penalty_bits: f32,
     pub(super) core_deleted: usize,
+}
+
+#[inline]
+fn site_3d_info_attenuation(site: Indel3dAtomSite, msa: MsaFusionContext, beta: f32) -> f32 {
+    let m_tm = if site.reliability.membrane.is_transmembrane() {
+        INDEL_3D_TM_ATTENUATION
+    } else {
+        1.0
+    };
+    let m_iface = if site.reliability.membrane.is_oligomer_interface() {
+        1.0 - (1.0 - INDEL_3D_OLIGOMER_IFACE_ATTENUATION) * msa.reliability() * (1.0 - beta)
+    } else {
+        1.0
+    };
+    m_tm * m_iface
 }
 
 /// Zero-allocation read-only view over projected per-column construct residues.
@@ -712,17 +735,11 @@ impl DeletionScoreRequest<'_> {
                     }
                     let beta = site.reliability.burial_fraction();
                     let vol = normalized_residue_volume(self.ref_res_at(col));
-                    let m_tm = site
-                        .reliability
-                        .membrane
-                        .tm_mpnn_attenuation_factor(INDEL_3D_TM_MPNN_ATTENUATION);
-                    let m_iface = site
-                        .reliability
-                        .oligomer_interface_mpnn_scale(ctx.msa_context);
-                    let mpnn_bits = site.mpnn_info_bits().unwrap_or(0.0);
-                    let e_cav_mpnn = -(INDEL_3D_DEL_CAVITY_BITS * (beta * beta) * vol
-                        + INDEL_3D_DEL_MPNN_INFO_WEIGHT * m_tm * m_iface * mpnn_bits);
-                    col_body_sum += w_3d * e_cav_mpnn;
+                    let info_scale = site_3d_info_attenuation(site, ctx.msa_context, beta);
+                    let s3d_bits = site.struct3d_info_bits().unwrap_or(0.0);
+                    let e_cav_s3d = -(INDEL_3D_DEL_CAVITY_BITS * (beta * beta) * vol
+                        + INDEL_3D_DEL_STRUCT3D_INFO_WEIGHT * info_scale * s3d_bits);
+                    col_body_sum += w_3d * e_cav_s3d;
                 }
             }
         }
@@ -1130,9 +1147,9 @@ pub(super) fn score_insertion_run_boltzmann_with_3d(req: &InsertionScoreRequest<
     req.score_boltzmann_with_view(ConstructColView::Projected(req.construct_at_col))
 }
 
-/// Cohesive parameter bundle for orphan `Mpnn3dOnly` 3D deletion scoring (`INV-INDEL-7`).
+/// Cohesive parameter bundle for 3D-only analytical deletion scoring (`INV-INDEL-7`).
 #[derive(Copy, Clone)]
-pub(super) struct Mpnn3dDeletionRequest<'a> {
+pub(super) struct Struct3dDeletionRequest<'a> {
     pub(super) ref_residues: &'a [Residue],
     pub(super) ref_to_atom: &'a [Option<usize>],
     pub(super) sites: &'a [Indel3dAtomSite],
@@ -1143,19 +1160,17 @@ pub(super) struct Mpnn3dDeletionRequest<'a> {
     pub(super) parent_folded_core_span: Option<Span0<Construct>>,
 }
 
-/// Scores a single deletion run `[start_r..end_r_exclusive)` in orphan `Mpnn3dOnly` mode (`r_MSA = 0`),
-/// applying `w_3D = c_3D` physical 3D terms alongside a decoupled monotonic structural fallback
-/// (`INDEL_MSA_WEIGHT_FLOOR = 0.10` on modeled sites vs. `1.0` on unmapped sites for
-/// `MPNN_3D_COIL_EXTEND_BITS` and run-level `w_fallback_max * MPNN_3D_GAP_OPEN_BITS`),
-/// preserving left/right monotonicity, N/C symmetry, continuity at `c_3D -> 0+`, and `RW-3` attenuation.
+/// Scores a single deletion run `[start_r..end_r_exclusive)` in 3D-only mode (`r_MSA = 0`).
 #[must_use]
-pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> Mpnn3dDeletionScore {
+pub(super) fn score_struct3d_deletion_run(
+    req: &Struct3dDeletionRequest<'_>,
+) -> Struct3dDeletionScore {
     if req.start_r >= req.end_r_exclusive
         || req.end_r_exclusive > req.ref_residues.len()
         || !(req.start_r..req.end_r_exclusive)
             .any(|r| req.ref_to_atom.get(r).copied().flatten().is_some())
     {
-        return Mpnn3dDeletionScore::default();
+        return Struct3dDeletionScore::default();
     }
     let ctx = Indel3dContext {
         sites: req.sites,
@@ -1187,7 +1202,7 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> Mpn
             1.0
         };
         w_fallback_max = w_fallback_max.max(w_fb);
-        body_sum += w_fb * MPNN_3D_COIL_EXTEND_BITS;
+        body_sum += w_fb * INDEL_3D_COIL_EXTEND_BITS;
 
         if let Some(site) = site_opt {
             let c_3d = site.reliability.confidence.confidence_factor();
@@ -1200,23 +1215,17 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> Mpn
                 }
                 let beta = site.reliability.burial_fraction();
                 let vol = normalized_residue_volume(req.ref_residues[r]);
-                let m_tm = site
-                    .reliability
-                    .membrane
-                    .tm_mpnn_attenuation_factor(INDEL_3D_TM_MPNN_ATTENUATION);
-                let m_iface = site
-                    .reliability
-                    .oligomer_interface_mpnn_scale(MsaFusionContext::ZERO);
-                let mpnn_bits = site.mpnn_info_bits().unwrap_or(0.0);
-                let e_cav_mpnn = -(INDEL_3D_DEL_CAVITY_BITS * (beta * beta) * vol
-                    + INDEL_3D_DEL_MPNN_INFO_WEIGHT * m_tm * m_iface * mpnn_bits);
-                body_sum += w_3d * e_cav_mpnn;
+                let info_scale = site_3d_info_attenuation(site, MsaFusionContext::ZERO, beta);
+                let s3d_bits = site.struct3d_info_bits().unwrap_or(0.0);
+                let e_cav_s3d = -(INDEL_3D_DEL_CAVITY_BITS * (beta * beta) * vol
+                    + INDEL_3D_DEL_STRUCT3D_INFO_WEIGHT * info_scale * s3d_bits);
+                body_sum += w_3d * e_cav_s3d;
             }
         }
     }
 
     let ss_del = p_ss_min + INDEL_3D_SS_DEL_EXTEND_FACTOR * (p_ss_sum - p_ss_min);
-    let fb_open = w_fallback_max * MPNN_3D_GAP_OPEN_BITS;
+    let fb_open = w_fallback_max * INDEL_3D_GAP_OPEN_BITS;
     let bridge = compute_deletion_bridge_3d(r_start, r_end, req.env_bounds, ctx);
     let w_3d_bridge = indel_3d_fusion_weight(bridge.confidence, 0.0);
     let raw = (ss_del + fb_open + body_sum + w_3d_bridge * bridge.closure_bits).min(0.0);
@@ -1233,17 +1242,15 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> Mpn
     } else {
         raw
     };
-    Mpnn3dDeletionScore {
+    Struct3dDeletionScore {
         penalty_bits,
         core_deleted,
     }
 }
 
-/// Scores a single internal insertion in orphan `Mpnn3dOnly` mode (`r_MSA = 0`), applying
-/// `w_3D = c_junc` physical 3D insertion chemistry with `INDEL_MSA_WEIGHT_FLOOR` (`0.10`) on
-/// mapped unbroken junctions and full `1.0` monotonic fallback on unmapped/chain-broken junctions.
+/// Scores a single internal insertion in 3D-only mode (`r_MSA = 0`).
 #[must_use]
-pub(super) fn score_mpnn_3d_insertion_run(
+pub(super) fn score_struct3d_insertion_run(
     left_r: usize,
     right_r: usize,
     ins_slice: &[Residue],
@@ -1258,7 +1265,7 @@ pub(super) fn score_mpnn_3d_insertion_run(
         col_to_atom: ref_to_atom,
         msa_context: MsaFusionContext::ZERO,
     };
-    let fb = MPNN_3D_GAP_OPEN_BITS + MPNN_3D_COIL_EXTEND_BITS * (ins_slice.len() as f32);
+    let fb = INDEL_3D_GAP_OPEN_BITS + INDEL_3D_COIL_EXTEND_BITS * (ins_slice.len() as f32);
     let junc = score_un_damped_insertion_3d(left_r, right_r, ins_slice, ins_slice.len(), 0, ctx);
     if !junc.mapped {
         return fb;
@@ -1392,7 +1399,7 @@ fn score_analytical_indel_3d_only(
         let Some(env_bounds) = Span0::<Construct>::from_half_open_usize(0, l) else {
             return 0.0;
         };
-        let del_score = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let del_score = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: wt_residues,
             ref_to_atom: bundle.wt_to_atom,
             sites: bundle.sites,
@@ -1405,7 +1412,7 @@ fn score_analytical_indel_3d_only(
         total_bits += f64::from(del_score.penalty_bits);
     }
     if ins_len > 0 && del_start > 0 && del_end < l {
-        let ins_bits = score_mpnn_3d_insertion_run(
+        let ins_bits = score_struct3d_insertion_run(
             del_start - 1,
             del_end,
             inserted_residues,
@@ -1434,7 +1441,7 @@ fn score_analytical_indel_3d_only(
 ///   chemistry, and Boltzmann repeat-register marginalization identically to `Prod`).
 /// - **3D-only / Uncovered-MSA-flank fallback** (`msa_profiles = None` OR edit falls outside
 ///   `[cov_start..cov_end)`, with `indel_3d = Some(bundle)`): delegates directly to canonical
-///   [`score_mpnn_3d_deletion_run`] and/or [`score_mpnn_3d_insertion_run`] without fabricating
+///   [`score_struct3d_deletion_run`] and/or [`score_struct3d_insertion_run`] without fabricating
 ///   Dirichlet-prior MSA penalties on unaligned flanks.
 /// - **Zero analytical modality**: returns `0.0`.
 #[must_use]
@@ -1486,7 +1493,7 @@ pub fn score_analytical_indel_edit_bits(
         }
     }
 
-    // 3D-only or uncovered-MSA-flank fallback: delegate directly to canonical `score_mpnn_3d_*`
+    // 3D-only or uncovered-MSA-flank fallback: delegate directly to canonical `score_struct3d_*`
     // without fabricating Dirichlet-prior MSA penalties on unaligned flanks.
     valid_3d.map_or(0.0, |bundle| {
         score_analytical_indel_3d_only(wt_residues, del_span, inserted_residues, bundle)
@@ -1499,10 +1506,7 @@ mod tests {
     use crate::epistasis::evaluator::{
         AlignmentFrameMode, BatchEvalOptions, BatchParentPolicy, HoistedClusterEpistasisTable,
     };
-    use crate::epistasis::mpnn_ensemble::{
-        Mpnn3dOnlyOptions, SiteMembraneContext, SiteStructuralConfidence,
-        evaluate_mpnn_3d_only_construct_with_options,
-    };
+    use crate::epistasis::site_reliability::{SiteMembraneContext, SiteStructuralConfidence};
 
     use super::super::types::span0_from_inclusive;
     use crate::test_helpers::parse_seq;
@@ -1540,7 +1544,7 @@ mod tests {
         ss: IndelSsClass,
         hse_up: u8,
         conf: SiteStructuralConfidence,
-        mpnn_info: OptionalUnitQ8,
+        struct3d_info: OptionalUnitQ8,
     ) -> Indel3dAtomSite {
         Indel3dAtomSite {
             ca_xyz: [x, 0.0, 0.0],
@@ -1553,7 +1557,7 @@ mod tests {
                 patch_conservation: OptionalUnitQ8::NONE,
             },
             ss_class: ss,
-            mpnn_info_unit: mpnn_info,
+            struct3d_info_unit: struct3d_info,
         }
     }
 
@@ -2437,10 +2441,9 @@ mod tests {
     }
 
     #[test]
-    fn mpnn_3d_only_indel_continuity_and_monotonicity() {
+    fn struct3d_only_indel_continuity_and_monotonicity() {
         let ref_seq = parse_seq("ACDEFGHIKL");
         let ref_to_atom: Vec<Option<usize>> = (0..10).map(Some).collect();
-        let ddg = vec![[0.0_f32; 20]; 10];
         let sites: Vec<Indel3dAtomSite> = (0..10)
             .map(|i| {
                 let conf = if i == 4 {
@@ -2458,7 +2461,7 @@ mod tests {
                 )
             })
             .collect();
-        let p4 = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let p4 = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &ref_seq,
             ref_to_atom: &ref_to_atom,
             sites: &sites,
@@ -2469,7 +2472,7 @@ mod tests {
             parent_folded_core_span: None,
         })
         .penalty_bits;
-        let p34 = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let p34 = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &ref_seq,
             ref_to_atom: &ref_to_atom,
             sites: &sites,
@@ -2490,19 +2493,6 @@ mod tests {
         );
 
         let query_del = parse_seq("ACDEGHIKL");
-        let res_3d = evaluate_mpnn_3d_only_construct_with_options(
-            &query_del,
-            &ref_seq,
-            &ref_to_atom,
-            &ddg,
-            Mpnn3dOnlyOptions {
-                indel_3d_sites: Some(&sites),
-                ..Mpnn3dOnlyOptions::default()
-            },
-            None,
-        );
-        assert!(res_3d.summary.delta_e_total < 0.0);
-
         // Smoke-check single-construct evaluate_construct_residues_with_mode_and_3d API.
         let table = make_synthetic_table("ACDEFGHIKL", 20.0);
         let fit = table.evaluate_construct_residues_with_mode_and_3d(
@@ -2766,7 +2756,7 @@ mod tests {
         let s_3d = score_analytical_indel_edit_bits(&wt, (5, 6), &[], None, 0.0, Some(&bundle));
         assert!(s_msa < 0.0 && s_dual < 0.0 && s_3d < 0.0);
 
-        let expected_3d = score_mpnn_3d_deletion_run(&Mpnn3dDeletionRequest {
+        let expected_3d = score_struct3d_deletion_run(&Struct3dDeletionRequest {
             ref_residues: &wt,
             ref_to_atom: &wt_to_atom,
             sites: &sites,
@@ -2781,7 +2771,8 @@ mod tests {
 
         let ins_3d =
             score_analytical_indel_edit_bits(&wt, (5, 5), &[Residue::P], None, 0.0, Some(&bundle));
-        let expected_ins_3d = score_mpnn_3d_insertion_run(4, 5, &[Residue::P], &wt_to_atom, &sites);
+        let expected_ins_3d =
+            score_struct3d_insertion_run(4, 5, &[Residue::P], &wt_to_atom, &sites);
         assert!((ins_3d - f64::from(expected_ins_3d)).abs() < 1e-6);
 
         let delins_dual = score_analytical_indel_edit_bits(

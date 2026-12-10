@@ -2,7 +2,7 @@
 
 use super::audit::attach_cli_hoisted_suite;
 use super::open_vault_service;
-use crate::{InspectArgs, InspectScope};
+use crate::{CliModelOverrides, InspectArgs, InspectScope};
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
     CURRENT_BIOPHYS_ALGO_FINGERPRINT, ClusterId, DatasetProvenance, P3dSectionKind,
@@ -10,7 +10,8 @@ use pvault_core::types::{
 };
 use pvault_query::reader::ClusterSelector;
 use pvault_query::service::{
-    Mpnn3dSourcePresence, MpnnInspectStatus, VaultService, probe_mpnn_inspect_status,
+    TopoInspectStatus, VaultService, VepInspectStatus, probe_topo_inspect_status,
+    probe_vep_inspect_status,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{P3D_FLAG_HAS_PACKED_RESIDUES, StructureVaultReader};
@@ -133,60 +134,57 @@ pub(super) fn format_p3d_constituent_sources_text(
     out
 }
 
-fn format_mpnn_inspect_status_text(status: &MpnnInspectStatus) -> String {
+fn format_vep_inspect_status_text(status: &VepInspectStatus) -> String {
     use core::fmt::Write as _;
     let mut out = String::new();
     match status {
-        MpnnInspectStatus::LoadedFullBundle(inv) => {
-            let total_mib = (inv.total_bytes() as f64) / (1024.0 * 1024.0);
+        VepInspectStatus::Loaded(d) => {
+            let mib = (d.file_bytes as f64) / (1024.0 * 1024.0);
             let _ = writeln!(
                 out,
-                "  3D Inverse-Folding Weights (MPNN): loaded (4/4 models, {total_mib:.2} MiB)"
-            );
-            for m in &inv.models {
-                let mib = (m.byte_len as f64) / (1024.0 * 1024.0);
-                let _ = writeln!(
-                    out,
-                    "    - {:<30} [{:<13}] {:>8} bytes ({:.2} MiB)",
-                    m.filename,
-                    m.kind.as_str(),
-                    m.byte_len,
-                    mib
-                );
-            }
-        }
-        MpnnInspectStatus::IncompleteOrInvalid {
-            dir,
-            missing,
-            invalid,
-        } => {
-            let _ = writeln!(
-                out,
-                "  3D Inverse-Folding Weights (MPNN): INCOMPLETE OR INVALID in {dir}"
-            );
-            if !missing.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "    Missing ({}/4): {}",
-                    missing.len(),
-                    missing.join(", ")
-                );
-            }
-            for detail in invalid {
-                let _ = writeln!(out, "    Invalid ({}): {}", detail.filename, detail.error);
-            }
-        }
-        MpnnInspectStatus::NotFound { probed_dirs } => {
-            let _ = writeln!(
-                out,
-                "  3D Inverse-Folding Weights (MPNN): NOT FOUND (probed: {})",
-                probed_dirs.join(", ")
+                "  Neural VEP Model ({}): loaded ({} v{}, {mib:.2} MiB, 3d={}, evo={}, indel={})",
+                d.filename,
+                d.format,
+                d.version,
+                d.num_members_3d,
+                d.num_members_evo,
+                d.default_indel_mode,
             );
         }
-        MpnnInspectStatus::NotApplicableNo3d => {
+        VepInspectStatus::Invalid { path, error } => {
+            let _ = writeln!(out, "  Neural VEP Model: INVALID ({path}): {error}");
+        }
+        VepInspectStatus::NotFound { probed_paths } => {
             let _ = writeln!(
                 out,
-                "  3D Inverse-Folding Weights (MPNN): not_applicable_no_3d"
+                "  Neural VEP Model: NOT FOUND (probed: {})",
+                probed_paths.join(", ")
+            );
+        }
+    }
+    out
+}
+
+fn format_topo_inspect_status_text(status: &TopoInspectStatus) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    match status {
+        TopoInspectStatus::Loaded(d) => {
+            let mib = (d.file_bytes as f64) / (1024.0 * 1024.0);
+            let _ = writeln!(
+                out,
+                "  Neural Topology Model ({}): loaded ({} v{} {}, {mib:.2} MiB, {} folds, {}ch)",
+                d.filename, d.format, d.version, d.arch, d.num_members, d.channels,
+            );
+        }
+        TopoInspectStatus::Invalid { path, error } => {
+            let _ = writeln!(out, "  Neural Topology Model: INVALID ({path}): {error}");
+        }
+        TopoInspectStatus::NotFound { probed_paths } => {
+            let _ = writeln!(
+                out,
+                "  Neural Topology Model: NOT FOUND (probed: {})",
+                probed_paths.join(", ")
             );
         }
     }
@@ -246,7 +244,7 @@ pub(super) fn p3d_release_dates_json(
 
 fn inspect_standalone_p3d(
     args: &InspectArgs,
-    explicit_mpnn_dir: Option<&std::path::Path>,
+    overrides: CliModelOverrides<'_>,
 ) -> anyhow::Result<()> {
     let p3d = StructureVaultReader::open_path(&args.vault)?;
     let view = p3d.index_view();
@@ -266,8 +264,8 @@ fn inspect_standalone_p3d(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let mpnn_inspect =
-        probe_mpnn_inspect_status(base_dir, explicit_mpnn_dir, Mpnn3dSourcePresence::Present);
+    let vep_inspect = probe_vep_inspect_status(base_dir, overrides.vep_model);
+    let topo_inspect = probe_topo_inspect_status(base_dir, overrides.topo_model);
 
     if args.json {
         let val = serde_json::json!({
@@ -286,7 +284,8 @@ fn inspect_standalone_p3d(
             "structure_sources": p3d.source_breakdown(),
             "sections": sections_json,
             "provenance": prov,
-            "mpnn": mpnn_inspect,
+            "vep": vep_inspect,
+            "topo": topo_inspect,
         });
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
@@ -342,7 +341,8 @@ fn inspect_standalone_p3d(
             p3d.source_breakdown()
         )
     );
-    print!("{}", format_mpnn_inspect_status_text(&mpnn_inspect));
+    print!("{}", format_vep_inspect_status_text(&vep_inspect));
+    print!("{}", format_topo_inspect_status_text(&topo_inspect));
     Ok(())
 }
 
@@ -382,7 +382,7 @@ fn inspect_standalone_pvtax(args: &InspectArgs) -> anyhow::Result<()> {
 fn inspect_vault_overview(
     args: &InspectArgs,
     service: &VaultService<LocalMmapStorage>,
-    explicit_mpnn_dir: Option<&std::path::Path>,
+    overrides: CliModelOverrides<'_>,
 ) -> anyhow::Result<()> {
     let overview = service.vault_overview();
     let res_cfg = pvault_storage::config::PvaultResourceConfig::global();
@@ -398,11 +398,8 @@ fn inspect_vault_overview(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let mpnn_inspect = probe_mpnn_inspect_status(
-        base_dir,
-        explicit_mpnn_dir,
-        Mpnn3dSourcePresence::from_bool(service.structure_vault().is_some()),
-    );
+    let vep_inspect = probe_vep_inspect_status(base_dir, overrides.vep_model);
+    let topo_inspect = probe_topo_inspect_status(base_dir, overrides.topo_model);
     if args.json {
         let mut val = serde_json::to_value(&overview)?;
         val["biophys_algo_fingerprint"] = serde_json::to_value(&biophys_fp_hex)?;
@@ -412,7 +409,8 @@ fn inspect_vault_overview(
             "superblock_count": sb_count,
             "bucket_count": bucket_count,
         });
-        val["mpnn"] = serde_json::to_value(&mpnn_inspect)?;
+        val["vep"] = serde_json::to_value(&vep_inspect)?;
+        val["topo"] = serde_json::to_value(&topo_inspect)?;
         if let Some(dom) = dom_opt {
             val["dom_sidecar"] = serde_json::json!({
                 "format": "PVDOM23",
@@ -478,14 +476,14 @@ fn inspect_vault_overview(
             &overview.structure_sources
         )
     );
-    print!("{}", format_mpnn_inspect_status_text(&mpnn_inspect));
+    print!("{}", format_vep_inspect_status_text(&vep_inspect));
+    print!("{}", format_topo_inspect_status_text(&topo_inspect));
     Ok(())
 }
 
 pub(crate) fn cmd_inspect(
     args: &InspectArgs,
-    explicit_p3d: Option<&std::path::Path>,
-    explicit_mpnn_dir: Option<&std::path::Path>,
+    overrides: CliModelOverrides<'_>,
 ) -> anyhow::Result<()> {
     if args
         .vault
@@ -493,7 +491,7 @@ pub(crate) fn cmd_inspect(
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
     {
-        return inspect_standalone_p3d(args, explicit_mpnn_dir);
+        return inspect_standalone_p3d(args, overrides);
     }
     if args
         .vault
@@ -503,7 +501,7 @@ pub(crate) fn cmd_inspect(
     {
         return inspect_standalone_pvtax(args);
     }
-    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let service = open_vault_service(&args.vault, overrides.p3d)?;
 
     match args.resolve_scope()? {
         InspectScope::SingleCluster(sel) => {
@@ -543,7 +541,7 @@ pub(crate) fn cmd_inspect(
             }
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
-        InspectScope::VaultOverview => inspect_vault_overview(args, &service, explicit_mpnn_dir)?,
+        InspectScope::VaultOverview => inspect_vault_overview(args, &service, overrides)?,
     }
     Ok(())
 }

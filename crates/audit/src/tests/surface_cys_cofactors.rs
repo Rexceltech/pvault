@@ -4602,7 +4602,8 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
 fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_skip_emits() {
     use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment};
     use crate::diagnostics::{
-        AuditSkippedCode, AuditedSlice, Mpnn3dAuditSkipState, emit_slice_diagnostics,
+        AuditSkippedCode, AuditedSlice, TopoAuditSkipState, VepAuditSkipState,
+        emit_slice_diagnostics,
     };
     use crate::fasta_input::RawToExpressedCoordMap;
     use crate::tests::fixtures::derive_test_biology_class;
@@ -4670,16 +4671,18 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         severed_pfam_domain_label: None,
         membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
-        mpnn_3d_skip: Mpnn3dAuditSkipState::ExceedsResidueLimit,
-        primary_3d_atom_len: 2527,
+        vep_skip: VepAuditSkipState::ExceedsResidueLimit,
+        topo_skip: TopoAuditSkipState::ActiveOrNotApplicable,
+        has_resolved_3d_template: true,
+        effective_vep_len: 2527,
         excised_active_sites: &[],
     })
     .into_emissions();
     let flat = flatten_check_emissions(&emissions, std::slice::from_ref(&chain));
     let skip = flat
         .iter()
-        .find(|d| d.code == TestDiagCode::Skipped(AuditSkippedCode::Mpnn3dLengthLimitSkipped))
-        .expect("MPNN_3D_LENGTH_LIMIT_SKIPPED must be emitted");
+        .find(|d| d.code == TestDiagCode::Skipped(AuditSkippedCode::VepLengthLimitSkipped))
+        .expect("VEP_LENGTH_LIMIT_SKIPPED must be emitted");
     assert!(
         skip.message.contains("2527") && skip.message.contains("2048"),
         "MPNN length skip reason should cite actual template length and 2048 cap: {}",
@@ -4690,7 +4693,9 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
 #[test]
 fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
     use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment};
-    use crate::diagnostics::{AuditedSlice, Mpnn3dAuditSkipState, emit_slice_diagnostics};
+    use crate::diagnostics::{
+        AuditedSlice, TopoAuditSkipState, VepAuditSkipState, emit_slice_diagnostics,
+    };
     use crate::fasta_input::RawToExpressedCoordMap;
     use crate::structural_model::{ChainStructuralModel, ExcisedDisulfidePartnerEntry};
     use crate::tests::fixtures::derive_test_biology_class;
@@ -4759,8 +4764,10 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             severed_pfam_domain_label: None,
             membrane_zero_tm_policy:
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
-            mpnn_3d_skip: Mpnn3dAuditSkipState::ActiveOrNotApplicable,
-            primary_3d_atom_len: 82,
+            vep_skip: VepAuditSkipState::ActiveOrNotApplicable,
+            topo_skip: TopoAuditSkipState::ActiveOrNotApplicable,
+            has_resolved_3d_template: true,
+            effective_vep_len: 82,
             excised_active_sites: &[],
         })
         .into_emissions();

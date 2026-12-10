@@ -119,7 +119,7 @@ impl<S> JsonSchema for ProssRescueMutationDto<S> {
                 "pssm_log2_odds": { "type": ["number", "null"] },
                 "homolog_freq_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
                 "shannon_entropy_bits": { "type": ["number", "null"] },
-                "mpnn_ddg_log_odds": { "type": ["number", "null"] }
+                "vep_ddg_log_odds": { "type": ["number", "null"] }
             }
         })
     }
