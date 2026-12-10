@@ -31,6 +31,7 @@ pub(crate) struct AssemblyInterfaceMaskInput<'a> {
     pub(crate) partition: &'a SequenceEquivalencePartition,
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
     pub(crate) template_catalog: Option<&'a ResolvedTemplateCatalog>,
+    pub(crate) pass1_reuse_provenance: &'a [crate::search_seed::Stage1Pass1ReuseProvenance],
 }
 
 /// Borrowed coordinates, construct projection, and mutable interface + inter-chain disulfide masks

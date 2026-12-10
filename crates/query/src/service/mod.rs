@@ -106,8 +106,8 @@ pub use projection::{
 };
 pub use pvtopo::{
     CANONICAL_TOPO_MODEL_FILENAME, MappedPvTopoModel, PVAULT_ALLOW_NO_TOPO_ENV,
-    PVAULT_TOPO_MODEL_ENV, PvTopoAfdb3dFeatures, PvTopoMsaFeatures, ResolvedTopoBundle,
-    TopoInspectStatus, TopoLoadPolicy, TopoModelDescriptor, TopoRuntimeStatus,
+    PVAULT_TOPO_MODEL_ENV, PvTopoAfdb3dFeatures, PvTopoMsaFeatures, PvTopoPrecomputedHits,
+    ResolvedTopoBundle, TopoInspectStatus, TopoLoadPolicy, TopoModelDescriptor, TopoRuntimeStatus,
     canonical_topo_probe_paths, extract_pvtopo_afdb_3d_features,
     extract_pvtopo_afdb_3d_features_from_chain, extract_pvtopo_msa_features,
     is_pvtopo_eligible_afdb_source, probe_topo_inspect_status, probe_topo_inspect_status_with_env,

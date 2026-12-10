@@ -593,6 +593,7 @@ fn eval_test_spines(
                 partition: &partition,
                 per_chain_hits: &empty_hits,
                 template_catalog: None,
+                pass1_reuse_provenance: &clusters.pass1_reuse_provenance,
             },
             &clusters.clusters,
             &clusters.exact_member_anchors,
@@ -672,6 +673,7 @@ fn evaluate_homomer_with_synthetic_mask(
                 partition: &partition,
                 per_chain_hits: &empty_hits,
                 template_catalog: None,
+                pass1_reuse_provenance: &clusters.pass1_reuse_provenance,
             },
             &clusters.clusters,
             &clusters.exact_member_anchors,
@@ -4502,6 +4504,7 @@ fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies
         partition: &partition,
         per_chain_hits: &empty_hits,
         template_catalog: None,
+        pass1_reuse_provenance: &[],
     };
     let mut covalent_edges = Vec::new();
     let attempts = crate::AuditSvc(&h.service).mark_solved_assembly_interchain_3d_interfaces(

@@ -19,15 +19,14 @@ use pvault_core::biophysics::{
     best_hessa_window_dg_kcal_overlapping,
 };
 use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqHash64, SeqId, TaxId};
-use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::colabfold::template_resolver::{
     P1dFallbackSpec, for_each_p1d_hit_with_seq_hash_siblings, search_p1d_homolog_cids,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::{
-    MappedPvTopoModel, PvTopoAfdb3dFeatures, extract_pvtopo_afdb_3d_features,
-    extract_pvtopo_afdb_3d_features_from_chain, extract_pvtopo_msa_features,
-    is_pvtopo_eligible_afdb_source, resolve_pvtopo_coarse_taxonomy,
+    MappedPvTopoModel, PvTopoAfdb3dFeatures, PvTopoPrecomputedHits,
+    extract_pvtopo_afdb_3d_features, extract_pvtopo_afdb_3d_features_from_chain,
+    extract_pvtopo_msa_features, is_pvtopo_eligible_afdb_source, resolve_pvtopo_coarse_taxonomy,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
@@ -432,7 +431,7 @@ pub(crate) struct SpinePvTopoBuildSpec<'a, S: VaultStorage> {
     pub(crate) cargo_offset_in_eval: u16,
     pub(crate) primary_cluster_id: Option<ClusterId>,
     pub(crate) exact_seq_id: Option<SeqId>,
-    pub(crate) precomputed_hits: Option<&'a [TransitiveClusterHit]>,
+    pub(crate) precomputed_hits: PvTopoPrecomputedHits<'a>,
     pub(crate) primary_3d: Option<&'a PrecomputedCluster3d>,
     pub(crate) afdb_disorder_3d: Option<&'a PrecomputedCluster3d>,
 }

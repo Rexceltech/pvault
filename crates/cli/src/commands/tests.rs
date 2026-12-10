@@ -1047,6 +1047,49 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
 }
 
 #[test]
+fn score_dms_env_vep_model_fails_closed_even_with_allow_no_vep() {
+    use super::score_dms::resolve_score_dms_full_preflight_with_env;
+
+    let f = setup_score_dms_test_fixture();
+    let mut sa = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    sa.msa_dir = Some(f.msa_dir.clone());
+    sa.allow_no_vep = true;
+
+    let missing_env = f.tmp.path().join("missing_env.pvvep");
+    let err_flag =
+        resolve_score_dms_full_preflight_with_env(&sa, None, None, Some(&missing_env), None)
+            .err()
+            .expect("missing PVAULT_VEP_MODEL + --allow-no-vep must fail closed")
+            .to_string();
+    assert!(
+        err_flag.contains("PVAULT_VEP_MODEL") && err_flag.contains("missing_env.pvvep"),
+        "unexpected error: {err_flag}"
+    );
+
+    sa.allow_no_vep = false;
+    let err_env = resolve_score_dms_full_preflight_with_env(
+        &sa,
+        None,
+        None,
+        Some(&missing_env),
+        Some(std::ffi::OsStr::new("1")),
+    )
+    .err()
+    .expect("missing PVAULT_VEP_MODEL + PVAULT_ALLOW_NO_VEP=1 must fail closed")
+    .to_string();
+    assert!(
+        err_env.contains("PVAULT_VEP_MODEL") && err_env.contains("missing_env.pvvep"),
+        "unexpected error: {err_env}"
+    );
+}
+
+#[test]
 fn inspect_p3d_release_date_summary_formats_text_and_json() {
     use super::inspect::{format_p3d_release_dates_text, p3d_release_dates_json};
     use pvault_core::types::{ReleaseDateSummary, StructureReleaseDate};

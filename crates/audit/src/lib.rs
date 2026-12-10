@@ -2031,6 +2031,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 partition: cargo_partition,
                 per_chain_hits: effective_hits.as_ref(),
                 template_catalog: Some(&template_catalog),
+                pass1_reuse_provenance: input.pass1_reuse_provenance,
             },
             input.primary_clusters,
             input.exact_member_anchors,

@@ -1713,9 +1713,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
             let vep_msa_ctx = crate::chain_eval::pvvep::PvvepMsaStageCtx {
                 reader: self.reader(),
-                env_vaults: &[],
+                env_vaults: self.env_vaults(),
                 primary_cluster_id: Some(seg.hit.cluster_id),
-                filtered_seqs: query.candidate_seqs,
+                filtered_seqs:
+                    crate::chain_eval::pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
+                        query.candidate_seqs,
+                        self.universe_mask(),
+                    ),
                 pinned_seq_id: entry.pinned_seq_id,
                 pass2_policy: entry.pass2_policy,
                 precomputed_primary_hits: seg
@@ -2837,9 +2841,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let vep_msa_ctx = crate::chain_eval::pvvep::PvvepMsaStageCtx {
             reader: self.reader(),
-            env_vaults: &[],
+            env_vaults: self.env_vaults(),
             primary_cluster_id: Some(cid),
-            filtered_seqs: input.query.candidate_seqs,
+            filtered_seqs: crate::chain_eval::pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
+                input.query.candidate_seqs,
+                self.universe_mask(),
+            ),
             pinned_seq_id,
             pass2_policy: initial_primary_pool_pass2_policy(input.query, input.explicit_parent),
             precomputed_primary_hits: self.build_precomputed_primary_hits(input),

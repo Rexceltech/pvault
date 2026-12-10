@@ -186,6 +186,12 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
                 p.display()
             );
         }
+        if let Some(p) = env_vep_model.filter(|p| !p.as_os_str().is_empty()) {
+            anyhow::bail!(
+                "Contradictory VEP model configuration: explicit PVAULT_VEP_MODEL='{}' cannot be combined with --allow-no-vep / PVAULT_ALLOW_NO_VEP",
+                p.display()
+            );
+        }
         anyhow::ensure!(
             !args.struct_3d_only,
             "--3d-only requires a PVVEP05/PVVEP01 model and cannot be combined with --allow-no-vep"

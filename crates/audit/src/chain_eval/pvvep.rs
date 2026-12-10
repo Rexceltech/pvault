@@ -28,16 +28,16 @@ use pvault_core::epistasis::{
     DmsWindowTarget, EffectClassStructuralGuards, FitnessScope, FitnessSource,
     HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, MsaFusionContext,
     MutationalEffectClass, MutationalEffectClassInput, ParentAnchoredAxisScores, PottsSolvePolicy,
-    PrimaryEditCandidate, PrimaryEditIndelKind, PrimaryEditSubStyle, ScoredBatchEntrySpec,
-    Site1dFlags, SiteFusionReliability, SiteTrackFrameSpan, UnscoredBatchEntrySpec,
-    WindowedDmsReport, build_tm_helix_mask, clean_zero_f32, compute_cand_delta_mass_da_with_redox,
-    compute_pairwise_indel_consistent_identity, detect_batch_multi_mutant_mode,
-    effective_dms_top_k, finalize_dms_redox_cys_note, monoisotopic_mass_da_for_residues,
-    parse_labeled_construct_sequence_tolerant, project_seq_mask_to_atoms,
-    project_table_patch_conservation_to_atoms, resolve_batch_site_annotation,
-    score_analytical_indel_edit_bits, scored_batch_rank_entry, sort_and_rank_batch_entries,
-    sort_truncate_and_rank_dms_singles, unscored_batch_rank_entry, validate_batch_construct_seqs,
-    validate_dms_window_span,
+    PrimaryEditCandidate, PrimaryEditIndelKind, PrimaryEditSubStyle, PrimaryEditTracker,
+    ScoredBatchEntrySpec, Site1dFlags, SiteFusionReliability, SiteTrackFrameSpan,
+    UnscoredBatchEntrySpec, WindowedDmsReport, build_tm_helix_mask, clean_zero_f32,
+    compute_cand_delta_mass_da_with_redox, compute_pairwise_indel_consistent_identity,
+    detect_batch_multi_mutant_mode, effective_dms_top_k, finalize_dms_redox_cys_note,
+    monoisotopic_mass_da_for_residues, parse_labeled_construct_sequence_tolerant,
+    project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
+    resolve_batch_site_annotation, score_analytical_indel_edit_bits, scored_batch_rank_entry,
+    sort_and_rank_batch_entries, sort_truncate_and_rank_dms_singles, unscored_batch_rank_entry,
+    validate_batch_construct_seqs, validate_dms_window_span,
 };
 use pvault_core::types::{
     ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameProjection, ModelAtom, PolymerGapRun,
@@ -466,6 +466,21 @@ impl PvvepProteinLandscape {
         }
     }
 
+    /// Returns `true` iff single-site substitution scoring at `pos0` has at least one unmasked
+    /// authoritative modality (`MSA` or unmismatched `3D`), staying in `1:1` lockstep with
+    /// [`Self::score_substitutions`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn can_score_site(&self, pos0: usize) -> bool {
+        if self.is_site_template_mismatch(pos0) {
+            self.has_evo()
+                && self.is_site_covered_by_msa(pos0)
+                && !matches!(self.neural, LandscapeNeuralOutput::V1 { has_3d: true, .. })
+        } else {
+            self.is_site_covered_by_msa(pos0) || self.is_site_covered_by_3d(pos0)
+        }
+    }
+
     /// Evaluates single- or uncapped multi-mutant substitutions with exact wire-unit calibration
     /// and cofactor-blind / template-mismatch safety masks (`INV-VEP-CALIBRATION-UNITS-1`).
     #[must_use]
@@ -518,23 +533,24 @@ impl PvvepProteinLandscape {
         }
 
         if any_template_mismatch {
-            if !self.has_evo() {
+            if !self.has_evo() || covered_msa_count == 0 {
                 return None;
             }
-            if let (Some(evo_indep), Some(evo_tot)) = (raw.evo_indep_bits, raw.evo_total_bits)
-                && evo_indep.is_finite()
-                && evo_tot.is_finite()
-            {
-                return Some(LandscapeSubScore {
-                    delta_e_indep: Self::f64_to_clean_f32(evo_indep),
-                    delta_e_epistatic: Self::f64_to_clean_f32(evo_tot - evo_indep),
-                    delta_e_total: Self::f64_to_clean_f32(evo_tot),
-                    evo_indep_bits: Some(Self::f64_to_clean_f32(evo_indep)),
-                    evo_total_bits: Some(Self::f64_to_clean_f32(evo_tot)),
-                    struct3d_delta_e: None,
-                    has_template_mismatch_abstained: true,
-                });
+            let (Some(evo_indep), Some(evo_tot)) = (raw.evo_indep_bits, raw.evo_total_bits) else {
+                return None;
+            };
+            if !evo_indep.is_finite() || !evo_tot.is_finite() {
+                return None;
             }
+            return Some(LandscapeSubScore {
+                delta_e_indep: Self::f64_to_clean_f32(evo_indep),
+                delta_e_epistatic: Self::f64_to_clean_f32(evo_tot - evo_indep),
+                delta_e_total: Self::f64_to_clean_f32(evo_tot),
+                evo_indep_bits: Some(Self::f64_to_clean_f32(evo_indep)),
+                evo_total_bits: Some(Self::f64_to_clean_f32(evo_tot)),
+                struct3d_delta_e: None,
+                has_template_mismatch_abstained: true,
+            });
         }
 
         let all_sites_unmodeled_3d = self.has_3d() && unmodeled_3d_count == mutations.len();
@@ -694,12 +710,30 @@ impl PvvepProteinLandscape {
 /// (`INV-VEP-NO-DUP-SEARCH-1`).
 pub(crate) struct PvvepMsaStageCtx<'a, S: VaultStorage> {
     pub(crate) reader: &'a VaultReader<S>,
-    pub(crate) env_vaults: &'a [&'a VaultReader<S>],
+    pub(crate) env_vaults: &'a [Arc<VaultReader<S>>],
     pub(crate) primary_cluster_id: Option<ClusterId>,
-    pub(crate) filtered_seqs: Option<&'a roaring::RoaringBitmap>,
+    pub(crate) filtered_seqs: Option<std::borrow::Cow<'a, roaring::RoaringBitmap>>,
     pub(crate) pinned_seq_id: Option<SeqId>,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
     pub(crate) precomputed_primary_hits: Option<PrecomputedPrimarySearchHits<'a>>,
+}
+
+impl<'a, S: VaultStorage> PvvepMsaStageCtx<'a, S> {
+    /// Intersects optional user `WHERE` `candidate_seqs` with the service's tenant/tier
+    /// `universe_mask()` with zero cloning in the common single-mask or unmasked cases.
+    #[inline]
+    #[must_use]
+    pub(crate) fn intersect_filtered_seqs(
+        candidate_seqs: Option<&'a roaring::RoaringBitmap>,
+        universe_mask: Option<&'a roaring::RoaringBitmap>,
+    ) -> Option<std::borrow::Cow<'a, roaring::RoaringBitmap>> {
+        match (candidate_seqs, universe_mask) {
+            (Some(f), Some(u)) => Some(std::borrow::Cow::Owned(f & u)),
+            (Some(f), None) => Some(std::borrow::Cow::Borrowed(f)),
+            (None, Some(u)) => Some(std::borrow::Cow::Borrowed(u)),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Request specification for [`ChainVepCache::get_or_build_landscape`].
@@ -1006,7 +1040,7 @@ impl ChainVepCache {
                     msa_ctx,
                     PooledEpistasisParams {
                         primary_cluster_id: msa_ctx.primary_cluster_id,
-                        filtered_seqs: msa_ctx.filtered_seqs,
+                        filtered_seqs: msa_ctx.filtered_seqs.as_deref(),
                         pinned_seq_id: msa_ctx.pinned_seq_id,
                         max_seqs_per_cluster: MAX_VEP_V4_POOL_ROWS - 1,
                         potts_policy: PottsSolvePolicy::Skip,
@@ -1018,9 +1052,11 @@ impl ChainVepCache {
                 )
             });
         let staged_pool = params_opt.as_ref().and_then(|(msa_ctx, params)| {
+            let env_refs: Vec<&VaultReader<S>> =
+                msa_ctx.env_vaults.iter().map(Arc::as_ref).collect();
             stage_pooled_sequence_msa_with_env_vaults(
                 msa_ctx.reader,
-                msa_ctx.env_vaults,
+                &env_refs,
                 ref_residues,
                 params,
             )
@@ -2668,24 +2704,13 @@ fn score_batch_substitution_entry(
         fitness_source: landscape.fitness_source,
         guards: site_annotation.guards,
     });
-    let primary_edit = muts.first().and_then(|&(pos, alt_u8)| {
-        let pos1 = ConstructPos1::try_from_usize(ctx.track_span.cargo_offset0 + pos + 1)?;
-        let wt = ref_res[pos];
-        let alt = Residue::from_u8(alt_u8)?;
-        let style = if landscape.fitness_source == FitnessSource::Pvvep3dOnly {
-            PrimaryEditSubStyle::Struct3dOnlyNats
-        } else {
-            PrimaryEditSubStyle::Bits
-        };
-        Some(PrimaryEditCandidate::Substitution {
-            ref_aa: wt,
-            pos: pos1,
-            cand_aa: alt,
-            score_bits: scored.delta_e_total,
-            display_score: scored.delta_e_total,
-            style,
-        })
-    });
+    let primary_edit = select_batch_substitution_primary_edit(
+        landscape,
+        ref_res,
+        ctx.track_span.cargo_offset0,
+        muts,
+        &scored,
+    );
     scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: cand.construct_idx,
         construct_label: cand.construct_label,
@@ -2708,6 +2733,68 @@ fn score_batch_substitution_entry(
         unmodeled_3d_sites,
         has_template_mismatch_abstained: scored.has_template_mismatch_abstained,
     })
+}
+
+/// Selects the canonical `primary_edit` for single- and multi-mutant `ParentAnchored` batch
+/// substitutions (`INV-W4C-PRIMARY-EDIT-4`, `INV-VEP-CALIBRATION-UNITS-1`):
+/// - Single substitution: uses the variant's exact unit-homogeneous display score (`struct3d_delta_e`
+///   in nats under `Pvvep3dOnly`, `delta_e_total` in bits otherwise).
+/// - Multi-mutant (`>= 2` edits): evaluates each individual substitution through
+///   [`PrimaryEditTracker`] so the worst deleterious (or strongest beneficial) individual site is
+///   attributed with exact unit-matched `display_score`.
+fn select_batch_substitution_primary_edit(
+    landscape: &PvvepProteinLandscape,
+    ref_res: &[Residue],
+    cargo_offset0: usize,
+    muts: &[(usize, u8)],
+    combined: &LandscapeSubScore,
+) -> Option<PrimaryEditCandidate> {
+    let style = if landscape.fitness_source == FitnessSource::Pvvep3dOnly {
+        PrimaryEditSubStyle::Struct3dOnlyNats
+    } else {
+        PrimaryEditSubStyle::Bits
+    };
+    let display_for = |score: &LandscapeSubScore| -> f32 {
+        if style == PrimaryEditSubStyle::Struct3dOnlyNats {
+            score.struct3d_delta_e.unwrap_or(score.delta_e_total)
+        } else {
+            score.delta_e_total
+        }
+    };
+    if let &[first] = muts {
+        let (pos, alt_u8) = first;
+        let pos1 = ConstructPos1::try_from_usize(cargo_offset0 + pos + 1)?;
+        let alt = Residue::from_u8(alt_u8)?;
+        return Some(PrimaryEditCandidate::Substitution {
+            ref_aa: ref_res[pos],
+            pos: pos1,
+            cand_aa: alt,
+            score_bits: combined.delta_e_total,
+            display_score: display_for(combined),
+            style,
+        });
+    }
+    let mut tracker = PrimaryEditTracker::default();
+    for &(pos, alt_u8) in muts {
+        let Some(pos1) = ConstructPos1::try_from_usize(cargo_offset0 + pos + 1) else {
+            continue;
+        };
+        let Some(alt) = Residue::from_u8(alt_u8) else {
+            continue;
+        };
+        let Some(site) = landscape.score_substitutions(&[(pos, alt_u8)]) else {
+            continue;
+        };
+        tracker.observe(PrimaryEditCandidate::Substitution {
+            ref_aa: ref_res[pos],
+            pos: pos1,
+            cand_aa: alt,
+            score_bits: site.delta_e_total,
+            display_score: display_for(&site),
+            style,
+        });
+    }
+    tracker.resolve()
 }
 
 fn score_batch_indel_entry(
@@ -2837,9 +2924,7 @@ pub(crate) fn scan_pvvep_windowed_dms(
             locked_positions.push(pos1_raw);
             continue;
         }
-        if !landscape.has_evo()
-            && (landscape.is_site_unmodeled_3d(pos0) || landscape.is_site_template_mismatch(pos0))
-        {
+        if !landscape.can_score_site(pos0) {
             unaligned_positions.push(pos1_raw);
             continue;
         }

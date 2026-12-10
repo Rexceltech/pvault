@@ -184,3 +184,88 @@ fn landscape_indel_and_windowed_dms_respect_locks_and_redox_note() {
     );
     assert!(land.pross_vep_guidance().is_some());
 }
+
+#[test]
+fn template_mismatch_fail_closed_and_dms_unaligned_accounting() {
+    // 1. Dual-tower site with template mismatch AND uncovered MSA column must abstain (`None`).
+    let mut land = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, true);
+    land.template_mismatch_atom_mask[1] = true;
+    land.msa_col_covered[1] = false;
+    assert!(
+        land.score_substitutions(&[(1, 0)]).is_none(),
+        "template mismatch on MSA-uncovered column must abstain cleanly"
+    );
+    assert!(!land.can_score_site(1));
+
+    // 2. Site uncovered by both MSA and 3D (unmodeled) must be classified into `unaligned_positions`
+    //    and excluded from `mutable_columns_count` in windowed DMS even when `has_evo() == true`.
+    land.msa_col_covered[3] = false;
+    land.ref_to_atom[3] = None;
+    assert!(!land.can_score_site(3));
+
+    let dms = scan_pvvep_windowed_dms(
+        &land,
+        1,
+        5,
+        10,
+        None,
+        CompartmentRedoxRegime::ReducingCytosol,
+    )
+    .expect("dms report");
+    assert_eq!(dms.unaligned_positions, vec![2, 4]);
+    assert_eq!(dms.mutable_columns_count, 3);
+    assert_eq!(dms.evaluated_single_mutants, 3 * 19);
+}
+
+#[test]
+fn multi_mutant_primary_edit_selects_worst_site_and_uses_nats_for_3d_only() {
+    let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
+    // Construct a benign first mutation (pos 0 -> A = +0.5 nats) and a catastrophic second
+    // mutation (pos 1 -> A = -4.0 nats) under `Pvvep3dOnly`.
+    if let LandscapeNeuralOutput::V5(ref mut fused) = land_3d.neural {
+        fused.sigma_3d = Some(1.0);
+        fused.alpha_3d.fill(1.0);
+        fused.beta_evo.fill(0.0);
+        fused.fused_single_de[0][0] = 0.5;
+        fused.fused_single_de[1][0] = -4.0;
+        if let Some(ref mut s3d) = fused.s_3d_tilde {
+            s3d[0][0] = 0.5;
+            s3d[1][0] = -4.0;
+        }
+    }
+    let ref_res = land_3d.ref_residues.clone();
+    let muts = [(0usize, 0u8), (1usize, 0u8)];
+    let combined = land_3d
+        .score_substitutions(&muts)
+        .expect("3d-only double mutant");
+    let primary = select_batch_substitution_primary_edit(&land_3d, &ref_res, 0, &muts, &combined)
+        .expect("primary edit");
+    let rendered = primary.render();
+    // Must blame catastrophic site 2 (D2A) rather than benign first mutation M1A, and display
+    // exact nat units (-4.00 nats), NOT bit-scaled (-5.77 nats).
+    assert!(
+        rendered.contains("D2A") && rendered.contains("-4.00 nats"),
+        "expected D2A (-4.00 nats), got: {rendered}"
+    );
+}
+
+#[test]
+fn pvvep_msa_stage_ctx_intersects_candidate_and_universe_masks() {
+    use pvault_storage::backend::LocalMmapStorage;
+
+    let mut cand = roaring::RoaringBitmap::new();
+    cand.extend([1u32, 2, 3, 4]);
+    let mut univ = roaring::RoaringBitmap::new();
+    univ.extend([3u32, 4, 5, 6]);
+
+    let both =
+        PvvepMsaStageCtx::<LocalMmapStorage>::intersect_filtered_seqs(Some(&cand), Some(&univ))
+            .expect("intersection");
+    assert_eq!(both.iter().collect::<Vec<_>>(), vec![3, 4]);
+
+    let univ_only =
+        PvvepMsaStageCtx::<LocalMmapStorage>::intersect_filtered_seqs(None, Some(&univ))
+            .expect("universe only");
+    assert_eq!(univ_only.iter().collect::<Vec<_>>(), vec![3, 4, 5, 6]);
+    assert!(PvvepMsaStageCtx::<LocalMmapStorage>::intersect_filtered_seqs(None, None).is_none());
+}

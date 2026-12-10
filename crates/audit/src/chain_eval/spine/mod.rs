@@ -81,6 +81,7 @@ struct FreshChainSpineBuildSpec<'a> {
     target_cid: Option<ClusterId>,
     exact_member_anchor: Option<ExactMemberAnchor>,
     cluster_hits: &'a [pvault_query::reader::search::TransitiveClusterHit],
+    pass1_reuse_provenance: crate::search_seed::Stage1Pass1ReuseProvenance,
     structural_hits: &'a [P3dStructuralSearchHitDto],
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
     solved_targets: &'a [SolvedTemplatePromotionTarget],
@@ -91,6 +92,37 @@ struct FreshChainSpineBuildSpec<'a> {
 /// `Neutral` strictly when a chain in a `>= 2`-valid-chain multimer participates in a co-resolved
 /// `>= 2`-chain `SharedAssembly`; `PreferSameSpeciesOrMonomer` otherwise (preserving exact
 /// standalone monomer template invariance for unrelated chains in `NovelComplex` multimers).
+#[inline]
+fn find_reusable_spine_donor(
+    class_built: &[(SpineClassKey, usize)],
+    prepared: &[crate::PreparedChainState],
+    key: SpineClassKey,
+    valid: &crate::chain_eval::frames::ValidPreparedChain,
+) -> Option<usize> {
+    class_built
+        .iter()
+        .find(|&&(k, donor_idx)| {
+            k == key
+                && prepared[donor_idx].eval_chain().residues == valid.eval_chain.residues
+                && prepared[donor_idx].expressed_chain().residues == valid.expressed_chain.residues
+        })
+        .map(|&(_, donor_idx)| donor_idx)
+}
+
+#[inline]
+fn classify_pvtopo_precomputed_hits(
+    provenance: crate::search_seed::Stage1Pass1ReuseProvenance,
+    hits: &[pvault_query::reader::search::TransitiveClusterHit],
+) -> pvault_query::service::PvTopoPrecomputedHits<'_> {
+    if provenance == crate::search_seed::Stage1Pass1ReuseProvenance::PureFullQueryPass1 {
+        pvault_query::service::PvTopoPrecomputedHits::AuthoritativeFullSearch(hits)
+    } else if hits.is_empty() {
+        pvault_query::service::PvTopoPrecomputedHits::Unsearched
+    } else {
+        pvault_query::service::PvTopoPrecomputedHits::ExactMemberSeedOnly(hits)
+    }
+}
+
 #[inline]
 fn monomer_pref_for_chain_post_stage5(
     asm_input: &AssemblyInterfaceMaskInput<'_>,
@@ -223,7 +255,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 cargo_offset_in_eval: spec.cargo_offset_in_eval,
                 primary_cluster_id: spec.target_cid,
                 exact_seq_id: spec.exact_member_anchor.map(|a| a.seq_id),
-                precomputed_hits: (!spec.cluster_hits.is_empty()).then_some(spec.cluster_hits),
+                precomputed_hits: classify_pvtopo_precomputed_hits(
+                    spec.pass1_reuse_provenance,
+                    spec.cluster_hits,
+                ),
                 primary_3d: resolved.primary_3d.as_deref(),
                 afdb_disorder_3d: afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
             })
@@ -367,13 +402,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     cargo_offset_in_eval: valid.cargo_offset_in_eval,
                     target_cid,
                 };
-                if let Some(&(_, donor_idx)) = class_built.iter().find(|&&(k, donor_idx)| {
-                    k == key
-                        && asm_input.prepared[donor_idx].eval_chain().residues
-                            == valid.eval_chain.residues
-                        && asm_input.prepared[donor_idx].expressed_chain().residues
-                            == valid.expressed_chain.residues
-                }) && let Some(donor) = spine_slots[donor_idx].as_ref()
+                if let Some(donor_idx) =
+                    find_reusable_spine_donor(&class_built, asm_input.prepared, key, valid)
+                    && let Some(donor) = spine_slots[donor_idx].as_ref()
                 {
                     spine_slots[idx] = Some(Self::clone_reusable_chain_spine(donor, eval_len));
                     continue;
@@ -387,7 +418,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 } else {
                     pvault_query::service::colabfold::NeoNTermTrimProbe::None
                 };
-                let chain_monomer_pref = monomer_pref_for_chain_post_stage5(asm_input, idx);
+                let pass1_prov = asm_input
+                    .pass1_reuse_provenance
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(crate::search_seed::Stage1Pass1ReuseProvenance::Ineligible);
                 let spine = self.build_fresh_chain_spine(
                     &FreshChainSpineBuildSpec {
                         expressed_chain: &valid.expressed_chain,
@@ -401,10 +436,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         target_cid,
                         exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),
                         cluster_hits: primary_clusters.hits_for_chain(idx),
+                        pass1_reuse_provenance: pass1_prov,
                         structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
                         catalog_entry,
                         solved_targets: &class_solved_targets,
-                        monomer_pref: chain_monomer_pref,
+                        monomer_pref: monomer_pref_for_chain_post_stage5(asm_input, idx),
                     },
                     &mut p3d_cache,
                 );

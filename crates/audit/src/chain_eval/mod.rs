@@ -3624,9 +3624,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             let msa_ctx = usable_msa.then(|| pvvep::PvvepMsaStageCtx {
                 reader: self.reader(),
-                env_vaults: &[],
+                env_vaults: self.env_vaults(),
                 primary_cluster_id: handoff.primary_cluster_id,
-                filtered_seqs: query.candidate_seqs,
+                filtered_seqs: pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
+                    query.candidate_seqs,
+                    self.universe_mask(),
+                ),
                 pinned_seq_id: None,
                 pass2_policy: pvault_query::service::EpistasisPoolPass2Policy::default(),
                 precomputed_primary_hits: None,

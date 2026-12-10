@@ -691,6 +691,23 @@ impl FlatMsaBuilder {
     }
 }
 
+/// Provenance of precomputed homolog cluster hits passed into [`extract_pvtopo_msa_features`],
+/// preventing duplicate full-vault homolog searches on orphan or singleton-cluster queries while
+/// still running secondary homolog expansion when Stage 0 used an `O(1)` exact-member seed
+/// (`INV-TOPO-MSA-PARITY-1`, `INV-VEP-NO-DUP-SEARCH-1`).
+#[derive(Copy, Clone, Debug)]
+pub enum PvTopoPrecomputedHits<'a> {
+    /// No full-vault homolog search has been executed yet; secondary expansion may search.
+    Unsearched,
+    /// Stage 0 resolved an `O(1)` exact-member cluster seed without running a full-vault homolog
+    /// search; secondary homolog expansion runs if the slice contains no secondary clusters.
+    ExactMemberSeedOnly(&'a [TransitiveClusterHit]),
+    /// Stage 0 already completed an authoritative full-vault Pass-1 homolog search
+    /// (`PureFullQueryPass1`); reuse the slice directly (even if empty or 1-element) with zero
+    /// duplicate homolog search.
+    AuthoritativeFullSearch(&'a [TransitiveClusterHit]),
+}
+
 /// Extracts the 22-channel Ekeberg MSA profile for `anchor` from any generic `VaultReader<S>`,
 /// reusing `precomputed_hits` when available to avoid duplicate homolog searches
 /// (`INV-TOPO-MSA-PARITY-1`).
@@ -700,7 +717,7 @@ pub fn extract_pvtopo_msa_features<S: VaultStorage>(
     anchor: &[Residue],
     primary_cluster_id: Option<ClusterId>,
     primary_seq_id: Option<SeqId>,
-    precomputed_hits: Option<&[TransitiveClusterHit]>,
+    precomputed_hits: PvTopoPrecomputedHits<'_>,
 ) -> PvTopoMsaFeatures {
     if anchor.is_empty() || !anchor.iter().any(|r| r.as_usize() < 20) {
         return PvTopoMsaFeatures {
@@ -753,22 +770,23 @@ fn append_secondary_clusters<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor: &[Residue],
     primary_cluster_id: Option<ClusterId>,
-    precomputed_hits: Option<&[TransitiveClusterHit]>,
+    precomputed_hits: PvTopoPrecomputedHits<'_>,
     builder: &mut FlatMsaBuilder,
 ) {
     let owned_hits;
-    // Only reuse `precomputed_hits` when it already includes at least one secondary cluster
-    // distinct from `primary_cluster_id`; an exact-member O(1) lookup produces a 1-element slice
-    // `[primary_cluster_id]` without running homolog search, which would otherwise starve shallow
-    // clusters of secondary homologs compared to a 1-point mutant (`INV-TOPO-MSA-PARITY-1`).
-    let has_secondary_precomputed = precomputed_hits.is_some_and(|h| {
-        h.iter()
-            .any(|hit| Some(hit.cluster_id) != primary_cluster_id)
-    });
-    let hits: &[TransitiveClusterHit] =
-        if has_secondary_precomputed && let Some(h) = precomputed_hits {
+    // Reuse authoritative full-vault Pass-1 hits directly (even when empty on orphans or 1-element
+    // on shallow singletons — zero duplicate full-vault homolog search). Only run secondary search
+    // when Stage 0 did not run a full search (`Unsearched`, or `ExactMemberSeedOnly` carrying only
+    // `[primary_cluster_id]` without secondary clusters, `INV-TOPO-MSA-PARITY-1`).
+    let hits: &[TransitiveClusterHit] = match precomputed_hits {
+        PvTopoPrecomputedHits::AuthoritativeFullSearch(h) => h,
+        PvTopoPrecomputedHits::ExactMemberSeedOnly(h)
+            if h.iter()
+                .any(|hit| Some(hit.cluster_id) != primary_cluster_id) =>
+        {
             h
-        } else {
+        }
+        PvTopoPrecomputedHits::Unsearched | PvTopoPrecomputedHits::ExactMemberSeedOnly(_) => {
             let params = HomologSearchParams {
                 min_pct_id: 25,
                 min_cov: 50,
@@ -779,7 +797,8 @@ fn append_secondary_clusters<S: VaultStorage>(
             };
             owned_hits = reader.search_homologous_clusters_with_params(anchor, &params);
             &owned_hits
-        };
+        }
+    };
     for hit in hits.iter().take(MAX_PVTOPO_SECONDARY_CLUSTERS) {
         if builder.n_rows >= builder.max_rows {
             break;
@@ -1409,5 +1428,55 @@ mod tests {
             assert!((feats_ok.profile_f32[c * PVTOPO_MSA_CHANNELS + c] - 1.0).abs() < 1e-6);
             assert!(feats_ok.profile_f32[c * PVTOPO_MSA_CHANNELS + 20].abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn authoritative_full_search_empty_skips_duplicate_secondary_vault_search() {
+        use pvault_core::types::TopologyMode;
+        use pvault_ingest::stockholm::parse_stockholm_stream;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID FAM1\n#=GF AC PF90001\n\
+             S1/1-60 {seq}\n\
+             S2/1-60 MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGAGTAANLSGAEKAVQVKVI\n//\n"
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse");
+        let vault_path = dir.path().join("mini.pvault");
+        writer.finish(&vault_path).expect("write vault");
+        let reader =
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open")).expect("reader");
+        let anchor: Vec<Residue> = seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("res"))
+            .collect();
+
+        // With `AuthoritativeFullSearch(&[])`, zero duplicate search runs -> stays single-row (no MSA).
+        let auth_empty = extract_pvtopo_msa_features(
+            &reader,
+            &anchor,
+            None,
+            None,
+            PvTopoPrecomputedHits::AuthoritativeFullSearch(&[]),
+        );
+        assert_eq!(auth_empty.msa_depth, 1);
+        assert!(!auth_empty.has_any_msa_col());
+
+        // With `Unsearched`, secondary homolog search runs and recruits the homologous cluster.
+        let unsearched = extract_pvtopo_msa_features(
+            &reader,
+            &anchor,
+            None,
+            None,
+            PvTopoPrecomputedHits::Unsearched,
+        );
+        assert!(unsearched.msa_depth > 1);
+        assert!(unsearched.has_any_msa_col());
     }
 }
