@@ -782,6 +782,12 @@ struct PreparedLandscapeInputs {
 }
 
 impl ChainVepCache {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cached_landscape_count(&self) -> usize {
+        self.landscapes.len()
+    }
+
     #[must_use]
     pub(crate) fn with_p3d_and_policy(
         p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,

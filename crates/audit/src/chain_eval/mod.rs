@@ -3389,12 +3389,24 @@ fn validate_optional_batch_and_dms_inputs(
     Ok(())
 }
 
-fn build_batch_dms_skipped_outcomes(
-    primary_chain: Option<&ChainViabilityDto>,
-    query: &ConstructAuditQuery<'_>,
+struct BatchDmsSkippedSpec<'a> {
+    primary_chain: Option<&'a ChainViabilityDto>,
+    query: &'a ConstructAuditQuery<'a>,
     sampled_rows: u16,
     vault_depth: VaultDepthClass,
-) -> Vec<BatchDmsDiagOutcome> {
+    skipped_batch: bool,
+    skipped_dms_span: Option<ConstructSpan1>,
+}
+
+fn build_batch_dms_skipped_outcomes(spec: &BatchDmsSkippedSpec<'_>) -> Vec<BatchDmsDiagOutcome> {
+    let BatchDmsSkippedSpec {
+        primary_chain,
+        query,
+        sampled_rows,
+        vault_depth,
+        skipped_batch,
+        skipped_dms_span,
+    } = *spec;
     let vault = query
         .vault_name
         .map(str::trim)
@@ -3419,7 +3431,7 @@ fn build_batch_dms_skipped_outcomes(
     let remediation = vault_depth.format_deeper_vault_retry_hint(query.vault_name);
     let chain_id = primary_chain.map(|ch| ch.chain_id);
     let mut outcomes = Vec::new();
-    if query.batch_construct_seqs.is_some_and(|s| !s.is_empty()) {
+    if skipped_batch {
         outcomes.push(BatchDmsDiagOutcome::BatchRankingSkipped {
             chain_id,
             reason: format!(
@@ -3427,7 +3439,7 @@ fn build_batch_dms_skipped_outcomes(
             ),
         });
     }
-    if let Some(span) = query.dms_span {
+    if let Some(span) = skipped_dms_span {
         if primary_chain.and_then(|c| c.cluster_id).is_none() && !is_empty_where {
             // INV-P2-2-ORPHAN-DMS-NO-SILENT-PASS-1: an explicit `scan_mutagenesis_span` request
             // on an orphan or Stage-2 demoted unaligned construct that cannot be scored by either
@@ -3515,110 +3527,285 @@ struct PvvepStage4LandscapeCtx<'a, S: VaultStorage> {
     cargo_cofactor_pocket_mask: Option<&'a [bool]>,
     allow_msa: bool,
     allow_3d: bool,
+    sampled_rows: u16,
+    vault_depth: VaultDepthClass,
+}
+
+impl<S: VaultStorage> PvvepStage4LandscapeCtx<'_, S> {
+    fn get_or_build_landscape(
+        &mut self,
+        ref_residues: &[Residue],
+    ) -> Option<std::sync::Arc<pvvep::PvvepProteinLandscape>> {
+        let p3d_arc = self.handoff.primary_3d.clone();
+        let p3d_opt = p3d_arc.as_deref();
+        self.handoff
+            .vep_cache
+            .get_or_build_landscape(&pvvep::PvvepLandscapeRequest {
+                model: self.model,
+                ref_residues,
+                p3d: p3d_opt,
+                msa_ctx: self.msa_ctx.as_ref(),
+                allow_msa: self.allow_msa,
+                allow_3d: self.allow_3d && p3d_opt.is_some(),
+            })
+    }
+}
+
+struct PvvepBatchStageResult {
+    meta: Option<BatchLeaderboardMeta>,
+    entries: Option<Vec<ConstructBatchRankEntry>>,
+    landscape: Option<std::sync::Arc<pvvep::PvvepProteinLandscape>>,
+    diag_outcomes: Vec<BatchDmsDiagOutcome>,
+}
+
+fn evaluate_pvvep_or_fallback_batch<S: VaultStorage>(
+    residues: BatchDmsResidues<'_>,
+    hoisted: Option<&HoistedClusterEpistasisTable>,
+    primary_chain: Option<&ChainViabilityDto>,
+    query: &ConstructAuditQuery<'_>,
+    vep_ctx: &mut PvvepStage4LandscapeCtx<'_, S>,
+) -> anyhow::Result<PvvepBatchStageResult> {
+    let Some(seqs) = query.batch_construct_seqs.filter(|s| !s.is_empty()) else {
+        return Ok(PvvepBatchStageResult {
+            meta: None,
+            entries: None,
+            landscape: None,
+            diag_outcomes: Vec::new(),
+        });
+    };
+    let ref_residues = resolve_batch_ref_residues(residues, Some(vep_ctx.handoff), hoisted)
+        .map(<[Residue]>::to_vec);
+    let batch_landscape = ref_residues
+        .as_deref()
+        .and_then(|r| vep_ctx.get_or_build_landscape(r));
+    let is_explicit_parent_anchor =
+        BatchParentAnchorOrigin::from_query(query) == BatchParentAnchorOrigin::ExplicitParent;
+    if let Some(landscape) = batch_landscape.as_ref()
+        && let Some((meta, entries)) =
+            pvvep::evaluate_pvvep_batch_leaderboard(&pvvep::PvvepBatchEvalInput {
+                landscape,
+                query,
+                seqs,
+                expressed_parent_residues: residues.expressed_batch_ref,
+                site_track: residues.site_track,
+                invalid_entry_indices: residues.invalid_entry_indices,
+                is_explicit_parent_anchor,
+                hoisted_for_ultraconserved: hoisted,
+            })?
+    {
+        return Ok(PvvepBatchStageResult {
+            meta: Some(meta),
+            entries: Some(entries),
+            landscape: batch_landscape,
+            diag_outcomes: Vec::new(),
+        });
+    }
+
+    // Fallback strictly to analytical hoisted MSA when PVVEP05 abstained (`> MAX_VEP_SEQ_LEN`)
+    // or routed an unanchored `DivergentOrtholog` clade batch, else emit canonical skip diagnostic.
+    if vep_ctx.allow_msa
+        && let Some(h_table) = hoisted
+    {
+        let p3d_arc = vep_ctx.handoff.primary_3d.clone();
+        let ref_for_indel = ref_residues
+            .as_deref()
+            .unwrap_or(&h_table.centroid_residues);
+        let indel_3d_bundle = p3d_arc.as_deref().and_then(|p3d| {
+            pvvep::prepare_indel_3d_bundle(
+                h_table,
+                ref_for_indel,
+                p3d,
+                &mut vep_ctx.handoff.vep_cache,
+            )
+        });
+        let (meta, entries) = evaluate_optional_hoisted_batch(
+            h_table,
+            residues,
+            query,
+            indel_3d_bundle
+                .as_ref()
+                .map(pvvep::PreparedIndel3dBundle::as_context),
+        )?;
+        return Ok(PvvepBatchStageResult {
+            meta,
+            entries,
+            landscape: batch_landscape,
+            diag_outcomes: Vec::new(),
+        });
+    }
+    Ok(PvvepBatchStageResult {
+        meta: None,
+        entries: None,
+        landscape: batch_landscape,
+        diag_outcomes: build_batch_dms_skipped_outcomes(&BatchDmsSkippedSpec {
+            primary_chain,
+            query,
+            sampled_rows: vep_ctx.sampled_rows,
+            vault_depth: vep_ctx.vault_depth,
+            skipped_batch: true,
+            skipped_dms_span: None,
+        }),
+    })
+}
+
+fn resolve_or_reuse_dms_landscape<S: VaultStorage>(
+    dms_target: &[Residue],
+    batch_landscape: Option<&std::sync::Arc<pvvep::PvvepProteinLandscape>>,
+    vep_ctx: &mut PvvepStage4LandscapeCtx<'_, S>,
+) -> Option<std::sync::Arc<pvvep::PvvepProteinLandscape>> {
+    if let Some(land) = batch_landscape
+        && land.ref_residues.as_slice() == dms_target
+    {
+        return Some(std::sync::Arc::clone(land));
+    }
+    vep_ctx.get_or_build_landscape(dms_target)
+}
+
+fn inferred_pvvep_fitness_source<S: VaultStorage>(
+    vep_ctx: &PvvepStage4LandscapeCtx<'_, S>,
+    batch_landscape: Option<&std::sync::Arc<pvvep::PvvepProteinLandscape>>,
+) -> Option<pvault_core::epistasis::FitnessSource> {
+    if let Some(land) = batch_landscape {
+        return Some(land.fitness_source);
+    }
+    let has_3d = vep_ctx.allow_3d
+        && vep_ctx.model.has_struct3d()
+        && vep_ctx.handoff.primary_3d.as_deref().is_some_and(|p| {
+            !p.atoms0.is_empty()
+                && p.atoms0.len() <= pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN
+        });
+    let has_evo = vep_ctx.allow_msa && vep_ctx.model.has_evo() && vep_ctx.msa_ctx.is_some();
+    match (has_3d, has_evo) {
+        (true, true) => Some(pvault_core::epistasis::FitnessSource::PvvepDual3dEvo),
+        (false, true) => Some(pvault_core::epistasis::FitnessSource::PvvepEvoOnly),
+        (true, false) => Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly),
+        (false, false) => None,
+    }
+}
+
+fn evaluate_pvvep_or_fallback_dms<S: VaultStorage>(
+    residues: BatchDmsResidues<'_>,
+    hoisted: Option<&HoistedClusterEpistasisTable>,
+    primary_chain: Option<&ChainViabilityDto>,
+    query: &ConstructAuditQuery<'_>,
+    dms_top_k: usize,
+    batch_landscape: Option<&std::sync::Arc<pvvep::PvvepProteinLandscape>>,
+    vep_ctx: &mut PvvepStage4LandscapeCtx<'_, S>,
+) -> anyhow::Result<(Option<WindowedDmsReport>, Vec<BatchDmsDiagOutcome>)> {
+    let Some(span) = query.dms_span else {
+        return Ok((None, Vec::new()));
+    };
+    let primary_chain_id = primary_chain.map(|c| c.chain_id);
+    let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
+    let non_empty_frame = residues.dms_frame.filter(|f| f.expressed_len > 0);
+    if let Some(frame) = non_empty_frame {
+        // Short-circuit tag-only / non-intersecting spans without building any neural landscape
+        // while preserving exact `FitnessSource` coherence (`INV-VEP-LANDSCAPE-REUSE-1`).
+        let intersects_cargo = !frame.cargo_residues.is_empty()
+            && frame
+                .cargo_span_expressed
+                .is_some_and(|cs| span.intersect(cs).is_some());
+        if !intersects_cargo {
+            if let Some(empty_source) = inferred_pvvep_fitness_source(vep_ctx, batch_landscape) {
+                let dms = empty_unaligned_dms_report(span, Some(empty_source));
+                let diags = BatchDmsDiagOutcome::from_dms_report(primary_chain_id, span, &dms)
+                    .into_iter()
+                    .collect();
+                return Ok((Some(dms), diags));
+            }
+        } else if let Some(dms_land) =
+            resolve_or_reuse_dms_landscape(frame.cargo_residues, batch_landscape, vep_ctx)
+        {
+            return evaluate_optional_dms_window(Some(span), primary_chain_id, |s| {
+                scan_pvvep_windowed_dms_in_frame(
+                    &dms_land,
+                    Some(frame),
+                    s,
+                    dms_top_k,
+                    vep_ctx.cargo_cofactor_pocket_mask,
+                    redox_regime,
+                )
+            });
+        }
+    } else {
+        let centroid_or_ref = hoisted
+            .map(|h| h.centroid_residues.as_slice())
+            .or_else(|| resolve_batch_ref_residues(residues, Some(vep_ctx.handoff), hoisted))
+            .map(<[Residue]>::to_vec);
+        if let Some(target) = centroid_or_ref.as_deref()
+            && usize::from(span.end_1based()) <= target.len()
+            && let Some(dms_land) = resolve_or_reuse_dms_landscape(target, batch_landscape, vep_ctx)
+        {
+            return evaluate_optional_dms_window(Some(span), primary_chain_id, |s| {
+                scan_pvvep_windowed_dms_in_frame(
+                    &dms_land,
+                    None,
+                    s,
+                    dms_top_k,
+                    vep_ctx.cargo_cofactor_pocket_mask,
+                    redox_regime,
+                )
+            });
+        }
+    }
+
+    // Never fall back to a mismatched-sequence `batch_landscape`: fall back cleanly to hoisted
+    // analytical MSA if available, or emit the canonical skipped/unaligned diagnostic outcome.
+    if vep_ctx.allow_msa
+        && let Some(h_table) = hoisted
+    {
+        return evaluate_optional_dms_window(Some(span), primary_chain_id, |s| {
+            scan_hoisted_windowed_dms_in_frame(
+                h_table,
+                residues,
+                s,
+                dms_top_k,
+                vep_ctx.cargo_cofactor_pocket_mask,
+                redox_regime,
+            )
+        });
+    }
+    Ok((
+        None,
+        build_batch_dms_skipped_outcomes(&BatchDmsSkippedSpec {
+            primary_chain,
+            query,
+            sampled_rows: vep_ctx.sampled_rows,
+            vault_depth: vep_ctx.vault_depth,
+            skipped_batch: false,
+            skipped_dms_span: Some(span),
+        }),
+    ))
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn try_evaluate_pvvep_batch_and_dms(
+    fn evaluate_pvvep_batch_and_dms(
         residues: BatchDmsResidues<'_>,
         hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
         dms_top_k: usize,
         vep_ctx: &mut PvvepStage4LandscapeCtx<'_, S>,
-    ) -> anyhow::Result<Option<BatchAndDmsEvalOutcome>> {
-        let Some(ref_residues) =
-            resolve_batch_ref_residues(residues, Some(vep_ctx.handoff), hoisted)
-                .map(<[Residue]>::to_vec)
-        else {
-            return Ok(None);
-        };
-        let p3d_arc = vep_ctx.handoff.primary_3d.clone();
-        let p3d_opt = p3d_arc.as_deref();
-        let Some(landscape) =
-            vep_ctx
-                .handoff
-                .vep_cache
-                .get_or_build_landscape(&pvvep::PvvepLandscapeRequest {
-                    model: vep_ctx.model,
-                    ref_residues: &ref_residues,
-                    p3d: p3d_opt,
-                    msa_ctx: vep_ctx.msa_ctx.as_ref(),
-                    allow_msa: vep_ctx.allow_msa,
-                    allow_3d: vep_ctx.allow_3d && p3d_opt.is_some(),
-                })
-        else {
-            return Ok(None);
-        };
-
-        let is_explicit_parent_anchor =
-            BatchParentAnchorOrigin::from_query(query) == BatchParentAnchorOrigin::ExplicitParent;
-        let (batch_leaderboard_meta, batch_leaderboard) =
-            if let Some(seqs) = query.batch_construct_seqs.filter(|s| !s.is_empty()) {
-                match pvvep::evaluate_pvvep_batch_leaderboard(&pvvep::PvvepBatchEvalInput {
-                    landscape: &landscape,
-                    query,
-                    seqs,
-                    expressed_parent_residues: residues.expressed_batch_ref,
-                    site_track: residues.site_track,
-                    invalid_entry_indices: residues.invalid_entry_indices,
-                    is_explicit_parent_anchor,
-                    hoisted_for_ultraconserved: hoisted,
-                })? {
-                    Some((meta, entries)) => (Some(meta), Some(entries)),
-                    None => {
-                        // DivergentOrtholog clade batch: fall back to analytical MSA clade table
-                        // when usable MSA exists.
-                        if vep_ctx.allow_msa
-                            && let Some(h_table) = hoisted
-                        {
-                            let indel_3d_bundle = p3d_opt.and_then(|p3d| {
-                                pvvep::prepare_indel_3d_bundle(
-                                    h_table,
-                                    &ref_residues,
-                                    p3d,
-                                    &mut vep_ctx.handoff.vep_cache,
-                                )
-                            });
-                            evaluate_optional_hoisted_batch(
-                                h_table,
-                                residues,
-                                query,
-                                indel_3d_bundle
-                                    .as_ref()
-                                    .map(pvvep::PreparedIndel3dBundle::as_context),
-                            )?
-                        } else {
-                            (None, None)
-                        }
-                    }
-                }
-            } else {
-                (None, None)
-            };
-
-        let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
-        let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
-            query.dms_span,
-            primary_chain.map(|c| c.chain_id),
-            |span| {
-                scan_pvvep_windowed_dms_in_frame(
-                    &landscape,
-                    residues.dms_frame,
-                    span,
-                    dms_top_k,
-                    vep_ctx.cargo_cofactor_pocket_mask,
-                    redox_regime,
-                    vep_ctx,
-                )
-            },
+    ) -> anyhow::Result<BatchAndDmsEvalOutcome> {
+        let batch =
+            evaluate_pvvep_or_fallback_batch(residues, hoisted, primary_chain, query, vep_ctx)?;
+        let (dms_window, mut dms_diags) = evaluate_pvvep_or_fallback_dms(
+            residues,
+            hoisted,
+            primary_chain,
+            query,
+            dms_top_k,
+            batch.landscape.as_ref(),
+            vep_ctx,
         )?;
-
-        Ok(Some(BatchAndDmsEvalOutcome {
-            batch_leaderboard_meta,
-            batch_leaderboard,
+        let mut diag_outcomes = batch.diag_outcomes;
+        diag_outcomes.append(&mut dms_diags);
+        Ok(BatchAndDmsEvalOutcome {
+            batch_leaderboard_meta: batch.meta,
+            batch_leaderboard: batch.entries,
             dms_window,
             diag_outcomes,
-        }))
+        })
     }
 
     pub(super) fn evaluate_optional_batch_and_dms_with_cofactor_locks(
@@ -3682,102 +3869,96 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 cargo_cofactor_pocket_mask,
                 allow_msa: usable_msa,
                 allow_3d: true,
+                sampled_rows,
+                vault_depth,
             };
-            if let Some(outcome) = Self::try_evaluate_pvvep_batch_and_dms(
+            return Self::evaluate_pvvep_batch_and_dms(
                 residues,
                 hoisted,
                 primary_chain,
                 query,
                 dms_top_k,
                 &mut vep_ctx,
-            )? {
-                return Ok(outcome);
-            }
+            );
         }
 
-        // Analytical MSA fallback strictly when `--allow-no-vep` is set or `PVVEP05` abstained
-        // (`> MAX_VEP_SEQ_LEN`), provided a usable cluster MSA exists.
+        // Analytical MSA fallback strictly when `--allow-no-vep` is set or orphan 3D admission is
+        // blocked, provided a usable cluster MSA exists.
         let Some(h_table) = hoisted.filter(|_| usable_msa) else {
             return Ok(BatchAndDmsEvalOutcome {
-                batch_leaderboard_meta: None,
-                batch_leaderboard: None,
-                dms_window: None,
-                diag_outcomes: build_batch_dms_skipped_outcomes(
+                diag_outcomes: build_batch_dms_skipped_outcomes(&BatchDmsSkippedSpec {
                     primary_chain,
                     query,
                     sampled_rows,
                     vault_depth,
-                ),
+                    skipped_batch: query.batch_construct_seqs.is_some_and(|s| !s.is_empty()),
+                    skipped_dms_span: query.dms_span,
+                }),
+                ..BatchAndDmsEvalOutcome::default()
             });
         };
-
-        let geom_only_indel_3d =
-            prepare_analytical_indel_3d_bundle(h_table, residues.batch_ref, &mut vep);
-        let indel_3d_ctx = geom_only_indel_3d
-            .as_ref()
-            .map(pvvep::PreparedIndel3dBundle::as_context);
-
-        let (batch_leaderboard_meta, batch_leaderboard) =
-            evaluate_optional_hoisted_batch(h_table, residues, query, indel_3d_ctx)?;
-        let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
-        let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
-            query.dms_span,
-            primary_chain.map(|c| c.chain_id),
-            |span| {
-                scan_hoisted_windowed_dms_in_frame(
-                    h_table,
-                    residues,
-                    span,
-                    dms_top_k,
-                    cargo_cofactor_pocket_mask,
-                    redox_regime,
-                )
-            },
-        )?;
-        Ok(BatchAndDmsEvalOutcome {
-            batch_leaderboard_meta,
-            batch_leaderboard,
-            dms_window,
-            diag_outcomes,
-        })
+        evaluate_hoisted_batch_and_dms_fallback(
+            h_table,
+            residues,
+            primary_chain,
+            query,
+            dms_top_k,
+            &mut vep,
+        )
     }
 }
 
-fn scan_pvvep_windowed_dms_in_frame<S: VaultStorage>(
-    base_landscape: &std::sync::Arc<pvvep::PvvepProteinLandscape>,
+fn evaluate_hoisted_batch_and_dms_fallback(
+    h_table: &HoistedClusterEpistasisTable,
+    residues: BatchDmsResidues<'_>,
+    primary_chain: Option<&ChainViabilityDto>,
+    query: &ConstructAuditQuery<'_>,
+    dms_top_k: usize,
+    vep: &mut BatchDmsVepInput<'_>,
+) -> anyhow::Result<BatchAndDmsEvalOutcome> {
+    let cargo_cofactor_pocket_mask = vep.cargo_cofactor_pocket_mask;
+    let geom_only_indel_3d = prepare_analytical_indel_3d_bundle(h_table, residues.batch_ref, vep);
+    let indel_3d_ctx = geom_only_indel_3d
+        .as_ref()
+        .map(pvvep::PreparedIndel3dBundle::as_context);
+    let (batch_leaderboard_meta, batch_leaderboard) =
+        evaluate_optional_hoisted_batch(h_table, residues, query, indel_3d_ctx)?;
+    let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
+    let (dms_window, diag_outcomes) =
+        evaluate_optional_dms_window(query.dms_span, primary_chain.map(|c| c.chain_id), |span| {
+            scan_hoisted_windowed_dms_in_frame(
+                h_table,
+                residues,
+                span,
+                dms_top_k,
+                cargo_cofactor_pocket_mask,
+                redox_regime,
+            )
+        })?;
+    Ok(BatchAndDmsEvalOutcome {
+        batch_leaderboard_meta,
+        batch_leaderboard,
+        dms_window,
+        diag_outcomes,
+    })
+}
+
+fn scan_pvvep_windowed_dms_in_frame(
+    dms_landscape: &pvvep::PvvepProteinLandscape,
     dms_frame: Option<DmsConstructFrame<'_>>,
     span: ConstructSpan1,
     dms_top_k: usize,
     cargo_cofactor_pocket_mask: Option<&[bool]>,
     redox_regime: pvault_core::epistasis::CompartmentRedoxRegime,
-    vep_ctx: &mut PvvepStage4LandscapeCtx<'_, S>,
 ) -> anyhow::Result<WindowedDmsReport> {
-    let empty_source = Some(base_landscape.fitness_source);
+    let empty_source = Some(dms_landscape.fitness_source);
     run_windowed_dms_in_frame(
         dms_frame,
         span,
         empty_source,
         |cargo_slice, local_start, local_end| {
-            let active_landscape = match cargo_slice {
-                Some(cargo) if cargo != base_landscape.ref_residues.as_slice() => {
-                    let p3d_opt = vep_ctx.handoff.primary_3d.as_deref();
-                    vep_ctx
-                        .handoff
-                        .vep_cache
-                        .get_or_build_landscape(&pvvep::PvvepLandscapeRequest {
-                            model: vep_ctx.model,
-                            ref_residues: cargo,
-                            p3d: p3d_opt,
-                            msa_ctx: vep_ctx.msa_ctx.as_ref(),
-                            allow_msa: vep_ctx.allow_msa,
-                            allow_3d: vep_ctx.allow_3d && p3d_opt.is_some(),
-                        })
-                        .unwrap_or_else(|| std::sync::Arc::clone(base_landscape))
-                }
-                _ => std::sync::Arc::clone(base_landscape),
-            };
             pvvep::scan_pvvep_windowed_dms(
-                &active_landscape,
+                dms_landscape,
                 local_start,
                 local_end,
                 dms_top_k,
@@ -4369,5 +4550,241 @@ mod wave2_periodic_and_topology_tests {
         // 3. True SPase-I cleavage-block mutant G18R (-1 Arg) passes prefilter.
         let g18r = to_res("MRSLLILVLCFLPLAALRKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAA");
         assert!(has_possible_wt_spase_i_cleavage_block_site(&wt, &g18r));
+    }
+
+    fn build_stage4_dms_decoupling_fixture(
+        wt: &str,
+    ) -> (
+        tempfile::TempDir,
+        pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
+        pvault_query::service::MappedPvvepModel,
+    ) {
+        use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID S4_DECOUPLE\nWT {wt}\n\
+             H1 MDEFGHIKLMNPQRSTVWYA\nH2 MDEFGHIKLMNPQRSTAWYK\n\
+             H3 MDEFGHIKLMAPQRSTVWYK\nH4 MDEFGHIKAMNPQRSTVWYK\n//\n"
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse sto");
+        let vault_path = tmp.path().join("s4.pvault");
+        writer.finish(&vault_path).expect("finish vault");
+        let reader = pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&vault_path).expect("m"),
+        )
+        .expect("open");
+
+        let model_path = tmp.path().join("v5_evo.pvvep");
+        let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+            num_members_3d: 0,
+            num_members_evo: 1,
+            hidden_dim: 16,
+            s3d_num_layers: 0,
+            evo_num_layers: 1,
+            k_neighbors: 4,
+            partner_k_neighbors: 2,
+            evo_use_gauss_dca_skip: false,
+            seed: 0x5404_5404,
+            ..SyntheticPvvep05Spec::default()
+        });
+        std::fs::write(&model_path, buf.as_bytes()).expect("write model");
+        let model = pvault_query::service::MappedPvvepModel::open(&model_path).expect("open model");
+        (tmp, reader, model)
+    }
+
+    fn make_stage4_test_ctx<'a>(
+        model: &'a pvault_query::service::MappedPvvepModel,
+        handoff: &'a mut pvvep::PrimaryChainVepHandoff,
+        reader: &'a pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
+    ) -> PvvepStage4LandscapeCtx<'a, pvault_storage::backend::LocalMmapStorage> {
+        PvvepStage4LandscapeCtx {
+            model,
+            handoff,
+            msa_ctx: Some(pvvep::PvvepMsaStageCtx {
+                reader,
+                env_vaults: &[],
+                primary_cluster_id: pvault_core::types::ClusterId::new(0),
+                filtered_seqs: None,
+                pinned_seq_id: None,
+                pass2_policy: pvault_query::service::EpistasisPoolPass2Policy::Pass1Only,
+                precomputed_primary_hits: None,
+            }),
+            cargo_cofactor_pocket_mask: None,
+            allow_msa: true,
+            allow_3d: false,
+            sampled_rows: 5,
+            vault_depth: VaultDepthClass::DeepHomologOrMetagenomic,
+        }
+    }
+
+    #[test]
+    fn stage4_dms_never_falls_back_to_mismatched_batch_landscape_when_cargo_exceeds_max_vep_len() {
+        let parent_str = "MDEFGHIKLMNPQRSTVWYK";
+        let (_tmp, reader, model) = build_stage4_dms_decoupling_fixture(parent_str);
+        let parent_res: Vec<Residue> = parent_str
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        // Cargo exceeds `MAX_VEP_SEQ_LEN` (2,048) while `parent` is 20 aa.
+        let giant_cargo = vec![Residue::A; pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN + 12];
+        let giant_len_u16 = u16::try_from(giant_cargo.len()).expect("len u16");
+        let dms_frame = DmsConstructFrame {
+            cargo_residues: &giant_cargo,
+            cargo_span_expressed: ConstructSpan1::from_raw_1based(1, giant_len_u16),
+            expressed_len: giant_cargo.len(),
+        };
+        let batch_seqs = vec![
+            format!("wt:{parent_str}"),
+            "m1a:ADEFGHIKLMNPQRSTVWYK".to_owned(),
+        ];
+
+        // Check both an in-range span (1..=5 <= parent.len()) and an out-of-parent span
+        // (2050..=2055 > parent.len()): neither may error or silently scan `parent_res`.
+        for (s1, e1) in [(1u16, 5u16), (2050u16, 2055u16)] {
+            let mut handoff = pvvep::PrimaryChainVepHandoff {
+                vep_cache: pvvep::ChainVepCache::default(),
+                primary_3d: None,
+                primary_cluster_id: pvault_core::types::ClusterId::new(0),
+                cargo_residues: giant_cargo.clone(),
+                site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
+            };
+            let mut vep_ctx = make_stage4_test_ctx(&model, &mut handoff, &reader);
+            let query = ConstructAuditQuery {
+                batch_construct_seqs: Some(&batch_seqs),
+                dms_span: ConstructSpan1::from_raw_1based(s1, e1),
+                ..ConstructAuditQuery::new(parent_str)
+            };
+            let residues = BatchDmsResidues {
+                batch_ref: Some(&parent_res),
+                expressed_batch_ref: Some(&parent_res),
+                dms_frame: Some(dms_frame),
+                parent_folded_core_cargo_span: None,
+                site_track: None,
+                invalid_entry_indices: &[],
+                explicit_pin_mismatch: None,
+                explicit_edits: None,
+            };
+            let outcome = crate::AuditSvc::evaluate_pvvep_batch_and_dms(
+                residues,
+                None,
+                None,
+                &query,
+                10,
+                &mut vep_ctx,
+            )
+            .expect("must not return Err on giant cargo DMS");
+            assert!(
+                outcome.batch_leaderboard.is_some(),
+                "batch leaderboard on parent <= 2048 must still be scored"
+            );
+            assert!(
+                outcome.dms_window.is_none(),
+                "DMS on giant cargo with no hoisted fallback must abstain, never scan parent"
+            );
+            assert!(
+                !outcome.diag_outcomes.is_empty(),
+                "abstained DMS must emit explicit diagnostic outcome"
+            );
+        }
+    }
+
+    #[test]
+    fn stage4_dms_only_scores_cropped_cargo_without_wasting_parent_forward_pass() {
+        let cargo_str = "MDEFGHIKLMNPQRSTVWYK";
+        let (_tmp, reader, model) = build_stage4_dms_decoupling_fixture(cargo_str);
+        let cargo_res: Vec<Residue> = cargo_str
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let dms_frame = DmsConstructFrame {
+            cargo_residues: &cargo_res,
+            cargo_span_expressed: ConstructSpan1::from_raw_1based(1, 20),
+            expressed_len: cargo_res.len(),
+        };
+
+        // 1. Giant parent (> 2,048 aa) + cropped cargo (20 aa) on DMS-only request:
+        //    must score cargo via PVVEP05 rather than abstaining on parent's length.
+        let giant_parent = vec![Residue::L; pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN + 32];
+        let mut handoff_giant = pvvep::PrimaryChainVepHandoff {
+            vep_cache: pvvep::ChainVepCache::default(),
+            primary_3d: None,
+            primary_cluster_id: pvault_core::types::ClusterId::new(0),
+            cargo_residues: cargo_res.clone(),
+            site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
+        };
+        let mut ctx_giant = make_stage4_test_ctx(&model, &mut handoff_giant, &reader);
+        let query = ConstructAuditQuery {
+            dms_span: ConstructSpan1::from_raw_1based(1, 5),
+            ..ConstructAuditQuery::new(cargo_str)
+        };
+        let out_giant = crate::AuditSvc::evaluate_pvvep_batch_and_dms(
+            BatchDmsResidues {
+                batch_ref: Some(&giant_parent),
+                expressed_batch_ref: Some(&giant_parent),
+                dms_frame: Some(dms_frame),
+                parent_folded_core_cargo_span: None,
+                site_track: None,
+                invalid_entry_indices: &[],
+                explicit_pin_mismatch: None,
+                explicit_edits: None,
+            },
+            None,
+            None,
+            &query,
+            10,
+            &mut ctx_giant,
+        )
+        .expect("giant-parent DMS-only must succeed on cropped cargo");
+        let dms = out_giant.dms_window.expect("cropped cargo DMS report");
+        assert_eq!(
+            dms.fitness_source,
+            Some(pvault_core::epistasis::FitnessSource::PvvepEvoOnly)
+        );
+        assert_eq!(handoff_giant.vep_cache.cached_landscape_count(), 1);
+
+        // 2. Non-giant parent (24 aa != cargo) + cropped cargo (20 aa) on DMS-only request:
+        //    must cache ONLY 1 landscape (cargo), proving zero wasted parent forward pass.
+        let mut diff_parent = cargo_res.clone();
+        diff_parent.extend([Residue::G, Residue::S, Residue::G, Residue::S]);
+        let mut handoff_diff = pvvep::PrimaryChainVepHandoff {
+            vep_cache: pvvep::ChainVepCache::default(),
+            primary_3d: None,
+            primary_cluster_id: pvault_core::types::ClusterId::new(0),
+            cargo_residues: cargo_res.clone(),
+            site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
+        };
+        let mut ctx_diff = make_stage4_test_ctx(&model, &mut handoff_diff, &reader);
+        let out_diff = crate::AuditSvc::evaluate_pvvep_batch_and_dms(
+            BatchDmsResidues {
+                batch_ref: Some(&diff_parent),
+                expressed_batch_ref: Some(&diff_parent),
+                dms_frame: Some(dms_frame),
+                parent_folded_core_cargo_span: None,
+                site_track: None,
+                invalid_entry_indices: &[],
+                explicit_pin_mismatch: None,
+                explicit_edits: None,
+            },
+            None,
+            None,
+            &query,
+            10,
+            &mut ctx_diff,
+        )
+        .expect("different-parent DMS-only must succeed");
+        assert!(out_diff.dms_window.is_some());
+        assert_eq!(
+            handoff_diff.vep_cache.cached_landscape_count(),
+            1,
+            "DMS-only request must never waste a neural forward pass on parent != cargo"
+        );
     }
 }
