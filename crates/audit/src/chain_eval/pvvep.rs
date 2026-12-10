@@ -1162,10 +1162,13 @@ impl ChainVepCache {
         let v5_cfg = v5_view.config();
         let (evo_bundle_opt, analytical_msa) = staged_pool
             .and_then(|pool| {
+                // Pass `0.0_f32` so `run_pvvep05_evo_forward` applies `v5_cfg.fusion.boltz_wt_gamma0`
+                // exactly once post-hoc on the f16-rounded tracks (`kernel_v2.rs`), maintaining
+                // bit-for-bit parity with `dms_scoring::vep` and `sci-oracles::fitness_shared`.
                 summarize_evo_v5_from_staged_pool(
                     ref_residues,
                     pool,
-                    v5_cfg.fusion.boltz_wt_gamma0,
+                    0.0_f32,
                     true,
                     self.msa_scratch.mi_scratch_mut(),
                 )

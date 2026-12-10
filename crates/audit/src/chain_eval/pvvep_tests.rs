@@ -437,3 +437,148 @@ fn batch_leaderboard_classifies_empty_nucleotide_and_unaligned_outliers() {
     );
     assert_eq!(unrel.rank, None);
 }
+
+fn eval_v5_evo_m1a_bits(
+    v5_view: &pvault_core::biophysics::pvvep::Pvvep05WeightsView<'_>,
+    wt_aa: &[u8],
+    bundle: &pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle,
+) -> f64 {
+    let inp = Pvvep05ProteinInput {
+        seq_len: wt_aa.len(),
+        crop_start: 0,
+        orig_len: wt_aa.len(),
+        struct_3d: None,
+        struct_3d_extra: None,
+        evo_msa: Some(bundle.as_v5_input()),
+        regime_override: None,
+    };
+    let mut v5_scratch = Pvvep05Scratch::new();
+    let evo =
+        run_pvvep05_evo_forward(v5_view, &inp, Some(wt_aa), &mut v5_scratch).expect("evo forward");
+    let fused =
+        fuse_pvvep05_towers(None, Some(evo), wt_aa, &inp, v5_view.config().fusion).expect("fuse");
+    fused
+        .score_substitutions_decomposed(wt_aa, &[(0, 0)])
+        .delta_e_total_bits
+}
+
+fn build_gamma_test_vault_and_model(
+    wt: &str,
+    boltz_wt_gamma0: f32,
+) -> (
+    tempfile::TempDir,
+    VaultReader<pvault_storage::backend::LocalMmapStorage>,
+    MappedPvvepModel,
+) {
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID GAMMA_TEST\nWT {wt}\n\
+         H1 MDEFGHIKLMNPQRSTVWYA\nH2 MDEFGHIKLMNPQRSTAWYK\n\
+         H3 MDEFGHIKLMAPQRSTVWYK\nH4 MDEFGHIKAMNPQRSTVWYK\n//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse sto");
+    let vault_path = tmp.path().join("gamma.pvault");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader =
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open vault");
+
+    let model_path = tmp.path().join("v5_gamma025.pvvep");
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 0,
+        num_members_evo: 1,
+        hidden_dim: 16,
+        s3d_num_layers: 0,
+        evo_num_layers: 1,
+        k_neighbors: 4,
+        partner_k_neighbors: 2,
+        evo_use_gauss_dca_skip: false,
+        boltz_wt_gamma0,
+        seed: 0x6A44_A025,
+        ..SyntheticPvvep05Spec::default()
+    });
+    std::fs::write(&model_path, buf.as_bytes()).expect("write model");
+    let model = MappedPvvepModel::open(&model_path).expect("open model");
+    (tmp, reader, model)
+}
+
+#[test]
+fn build_v5_landscape_applies_boltz_wt_gamma0_once_matching_vep_parity() {
+    let wt = "MDEFGHIKLMNPQRSTVWYK";
+    let (_tmp, reader, model) = build_gamma_test_vault_and_model(wt, 0.25);
+
+    let ref_res = residues_from_ascii(wt);
+    let msa_ctx = PvvepMsaStageCtx {
+        reader: &reader,
+        env_vaults: &[],
+        primary_cluster_id: ClusterId::new(0),
+        filtered_seqs: None,
+        pinned_seq_id: None,
+        pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+        precomputed_primary_hits: None,
+    };
+    let mut cache = ChainVepCache::default();
+    let land = cache
+        .get_or_build_landscape(&PvvepLandscapeRequest {
+            model: &model,
+            ref_residues: &ref_res,
+            p3d: None,
+            msa_ctx: Some(&msa_ctx),
+            allow_msa: true,
+            allow_3d: false,
+        })
+        .expect("landscape builds");
+    let audit_m1a = land.score_substitutions(&[(0, 0)]).expect("audit M1A");
+
+    let pool_params = PooledEpistasisParams {
+        primary_cluster_id: ClusterId::new(0),
+        max_seqs_per_cluster: MAX_VEP_V4_POOL_ROWS - 1,
+        potts_policy: PottsSolvePolicy::Skip,
+        pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+        excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
+        ..PooledEpistasisParams::default()
+    };
+    let pool = stage_pooled_sequence_msa_with_env_vaults(&reader, &[], &ref_res, &pool_params)
+        .expect("staged pool");
+    let mut ref_msa_scratch = VepPhyloMsaScratch::new();
+    let (single_bundle, _) = summarize_evo_v5_from_staged_pool(
+        &ref_res,
+        &pool,
+        0.0_f32,
+        false,
+        ref_msa_scratch.mi_scratch_mut(),
+    )
+    .expect("single bundle");
+    let (double_bundle, _) = summarize_evo_v5_from_staged_pool(
+        &ref_res,
+        &pool,
+        0.25_f32,
+        false,
+        ref_msa_scratch.mi_scratch_mut(),
+    )
+    .expect("double bundle");
+    let PvvepAnyWeightsView::V5(v5_view) = model.view().expect("v5 view") else {
+        panic!("expected v5");
+    };
+    let wt_aa = residues_to_aa_u8(&ref_res);
+    let single_bits = eval_v5_evo_m1a_bits(&v5_view, &wt_aa, &single_bundle);
+    let double_bits = eval_v5_evo_m1a_bits(&v5_view, &wt_aa, &double_bundle);
+    assert_eq!(
+        audit_m1a.delta_e_total.to_bits(),
+        PvvepProteinLandscape::f64_to_clean_f32(single_bits).to_bits(),
+        "audit landscape must match single-applied boltz_wt_gamma0 bit-for-bit"
+    );
+    assert_ne!(
+        single_bits.to_bits(),
+        double_bits.to_bits(),
+        "sanity check: double-applied boltz_wt_gamma0=0.25 must be measurably distinct"
+    );
+}

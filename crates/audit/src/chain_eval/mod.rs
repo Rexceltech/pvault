@@ -1165,11 +1165,52 @@ fn apply_organelle_transit_guard(
     );
 }
 
+/// Fast $O(L)$ zero-allocation necessary condition for
+/// [`biology::detect_wt_anchored_spase_i_cleavage_block`]: returns `true` iff there exists at
+/// least one candidate SPase-I cleavage position `end` in `15..=min_len` where a substitution at
+/// `(-1)` or `(-3)` flips `detect_spase_i_cleavage_block_at` from `None` (on `wt_residues`) to
+/// `Some` (on `construct_residues`). Eliminates redundant second `PVTOPO01 v2` neural passes on
+/// exact-WT and non-SPase-I-blocking constructs (`INV-TOPO-SINGLE-PASS-SPINE-1`).
+fn has_possible_wt_spase_i_cleavage_block_site(
+    wt_residues: &[Residue],
+    construct_residues: &[Residue],
+) -> bool {
+    let min_len = wt_residues
+        .len()
+        .min(construct_residues.len())
+        .min(usize::from(u16::MAX));
+    if min_len < 15 || wt_residues[..min_len] == construct_residues[..min_len] {
+        return false;
+    }
+    for end in 15..=min_len {
+        if wt_residues[end - 1] == construct_residues[end - 1]
+            && wt_residues[end - 3] == construct_residues[end - 3]
+        {
+            continue;
+        }
+        if let Ok(end_u16) = u16::try_from(end)
+            && pvault_core::biophysics::detect_spase_i_cleavage_block_at(wt_residues, end_u16)
+                .is_none()
+            && pvault_core::biophysics::detect_spase_i_cleavage_block_at(
+                construct_residues,
+                end_u16,
+            )
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn try_detect_wt_spase_i_block_on_ref(
     topo_model: Option<&pvault_query::service::MappedPvTopoModel>,
     wt_residues: &[Residue],
     construct_residues: &[Residue],
 ) -> Option<ResolvedSignalPeptide> {
+    if !has_possible_wt_spase_i_cleavage_block_site(wt_residues, construct_residues) {
+        return None;
+    }
     let wt_sp_end = if let Some(model) = topo_model {
         pvtopo::detect_wt_sp_end_with_pvtopo(model, wt_residues)?
     } else {
@@ -4309,5 +4350,24 @@ mod wave2_periodic_and_topology_tests {
             eval(&bio, &mut stage2, &mut stage3, &mut motifs),
             ChainTopologyClass::OuterMembraneBetaBarrel
         );
+    }
+
+    #[test]
+    fn spase_i_block_prefilter_short_circuits_wt_and_benign_muts_but_keeps_g18r() {
+        let to_res = |s: &str| -> Vec<Residue> {
+            s.bytes()
+                .map(|b| Residue::from_ascii(b).expect("aa"))
+                .collect()
+        };
+        // P00698 hen egg-white lysozyme N-terminus (SP = 1..18 `MRSLLILVLCFLPLAALG`, cleavage after G18).
+        let wt = to_res("MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAA");
+        // 1. Exact WT short-circuits cleanly (skips second PVTOPO01 v2 forward pass).
+        assert!(!has_possible_wt_spase_i_cleavage_block_site(&wt, &wt));
+        // 2. Neutral Ala->Gly substitution at pos 16 (not forbidden at -1/-3) short-circuits.
+        let benign = to_res("MRSLLILVLCFLPLAGLGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAA");
+        assert!(!has_possible_wt_spase_i_cleavage_block_site(&wt, &benign));
+        // 3. True SPase-I cleavage-block mutant G18R (-1 Arg) passes prefilter.
+        let g18r = to_res("MRSLLILVLCFLPLAALRKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAA");
+        assert!(has_possible_wt_spase_i_cleavage_block_site(&wt, &g18r));
     }
 }
