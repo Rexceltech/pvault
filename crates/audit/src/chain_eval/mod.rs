@@ -3720,6 +3720,7 @@ fn evaluate_pvvep_or_fallback_dms<S: VaultStorage>(
             return evaluate_optional_dms_window(Some(span), primary_chain_id, |s| {
                 scan_pvvep_windowed_dms_in_frame(
                     &dms_land,
+                    hoisted,
                     Some(frame),
                     s,
                     dms_top_k,
@@ -3740,6 +3741,7 @@ fn evaluate_pvvep_or_fallback_dms<S: VaultStorage>(
             return evaluate_optional_dms_window(Some(span), primary_chain_id, |s| {
                 scan_pvvep_windowed_dms_in_frame(
                     &dms_land,
+                    hoisted,
                     None,
                     s,
                     dms_top_k,
@@ -3946,6 +3948,7 @@ fn evaluate_hoisted_batch_and_dms_fallback(
 
 fn scan_pvvep_windowed_dms_in_frame(
     dms_landscape: &pvvep::PvvepProteinLandscape,
+    hoisted: Option<&HoistedClusterEpistasisTable>,
     dms_frame: Option<DmsConstructFrame<'_>>,
     span: ConstructSpan1,
     dms_top_k: usize,
@@ -3958,14 +3961,21 @@ fn scan_pvvep_windowed_dms_in_frame(
         span,
         empty_source,
         |cargo_slice, local_start, local_end| {
-            pvvep::scan_pvvep_windowed_dms(
-                dms_landscape,
-                local_start,
-                local_end,
-                dms_top_k,
-                cargo_slice.and(cargo_cofactor_pocket_mask),
+            let target_frame = if cargo_slice.is_some() {
+                pvvep::PvvepDmsTargetFrame::Construct
+            } else {
+                pvvep::PvvepDmsTargetFrame::Centroid
+            };
+            pvvep::scan_pvvep_windowed_dms(&pvvep::PvvepWindowedDmsRequest {
+                landscape: dms_landscape,
+                target_frame,
+                span_start_1idx: local_start,
+                span_end_1idx: local_end,
+                top_k: dms_top_k,
+                hoisted,
+                extra_locked_construct_mask: cargo_slice.and(cargo_cofactor_pocket_mask),
                 redox_regime,
-            )
+            })
         },
     )
 }

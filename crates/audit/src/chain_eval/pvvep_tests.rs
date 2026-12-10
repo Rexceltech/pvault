@@ -164,14 +164,16 @@ fn landscape_indel_and_windowed_dms_respect_locks_and_redox_note() {
 
     let mut locked = vec![false; 20];
     locked[2] = true; // Lock position 3 (1-based)
-    let report = scan_pvvep_windowed_dms(
-        &land,
-        1,
-        5,
-        10,
-        Some(&locked),
-        CompartmentRedoxRegime::OxidizingDisulfide,
-    )
+    let report = scan_pvvep_windowed_dms(&PvvepWindowedDmsRequest {
+        landscape: &land,
+        target_frame: PvvepDmsTargetFrame::Construct,
+        span_start_1idx: 1,
+        span_end_1idx: 5,
+        top_k: 10,
+        hoisted: None,
+        extra_locked_construct_mask: Some(&locked),
+        redox_regime: CompartmentRedoxRegime::OxidizingDisulfide,
+    })
     .expect("dms report");
     assert_eq!(report.fitness_source, Some(FitnessSource::PvvepDual3dEvo));
     assert_eq!(report.locked_positions, vec![3]);
@@ -204,17 +206,25 @@ fn template_mismatch_fail_closed_and_dms_unaligned_accounting() {
     land.ref_to_atom[3] = None;
     assert!(!land.can_score_site(3));
 
-    let dms = scan_pvvep_windowed_dms(
-        &land,
-        1,
-        5,
-        10,
-        None,
-        CompartmentRedoxRegime::ReducingCytosol,
-    )
+    let dms = scan_pvvep_windowed_dms(&PvvepWindowedDmsRequest {
+        landscape: &land,
+        target_frame: PvvepDmsTargetFrame::Construct,
+        span_start_1idx: 1,
+        span_end_1idx: 5,
+        top_k: 10,
+        hoisted: None,
+        extra_locked_construct_mask: None,
+        redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+    })
     .expect("dms report");
     assert_eq!(dms.unaligned_positions, vec![2, 4]);
+    assert_eq!(dms.window_cols, 3);
     assert_eq!(dms.mutable_columns_count, 3);
+    assert_eq!(dms.locked_columns_count, 0);
+    assert_eq!(
+        usize::from(dms.window_cols) + dms.unaligned_positions.len(),
+        5
+    );
     assert_eq!(dms.evaluated_single_mutants, 3 * 19);
 }
 
@@ -820,4 +830,143 @@ fn batch_leaderboard_honors_explicit_edits_for_cassette_only_and_flank_homologou
         "expected exact flank-homologous del25-34 without shift, got {:?}",
         del.primary_edit
     );
+}
+
+fn make_test_hoisted_table(
+    centroid: &[Residue],
+    locked_col0: usize,
+) -> HoistedClusterEpistasisTable {
+    use pvault_core::epistasis::{
+        ApcMiInitMode, ColumnEpistasisReport, EpistasisCoordinateFrame, HoistedEpistasisBuildInput,
+        SampledRowBitmask,
+    };
+
+    let len = centroid.len();
+    let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; len];
+    for (col_idx, &res) in centroid.iter().enumerate() {
+        let aa_idx = res.as_usize().min(20);
+        for row in 0..8 {
+            col_residue_masks[col_idx][aa_idx].set(row);
+        }
+    }
+    let mut ultraconserved_flags = vec![false; len];
+    ultraconserved_flags[locked_col0] = true;
+    HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.to_vec(),
+        sampled_rows: 8,
+        effective_neff: 8.0,
+        col_residue_masks,
+        dms_delta_e: vec![[-1.0; 20]; len],
+        ultraconserved_flags,
+        dominant_residues: centroid.to_vec(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: ClusterId::ZERO,
+            evaluated_seqs: 8,
+            active_columns: 0,
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
+}
+
+#[test]
+fn pvvep_windowed_dms_enforces_column_accounting_centroid_contract_and_ultraconserved_locks() {
+    use crate::diagnostics::input_and_suite::BatchDmsDiagOutcome;
+
+    let seq = "MDEFGHIKLMNPQRSTVWYD";
+    // 1. All-unscoreable DMS window yields `window_cols == 0` -> `DmsWindowUnaligned`.
+    let mut all_unaligned = synthetic_v5_landscape(seq, false, true);
+    for i in 0..4 {
+        all_unaligned.ref_to_atom[i] = None;
+        all_unaligned.struct3d_col_covered[i] = false;
+    }
+    let empty_dms = scan_pvvep_windowed_dms(&PvvepWindowedDmsRequest {
+        landscape: &all_unaligned,
+        target_frame: PvvepDmsTargetFrame::Construct,
+        span_start_1idx: 1,
+        span_end_1idx: 4,
+        top_k: 10,
+        hoisted: None,
+        extra_locked_construct_mask: None,
+        redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+    })
+    .expect("empty dms report");
+    assert_eq!(
+        (
+            empty_dms.window_cols,
+            empty_dms.mutable_columns_count,
+            empty_dms.locked_columns_count
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(empty_dms.unaligned_positions, vec![1, 2, 3, 4]);
+    let diag = BatchDmsDiagOutcome::from_dms_report(
+        None,
+        ConstructSpan1::from_raw_1based(1, 4).expect("span"),
+        &empty_dms,
+    );
+    assert!(matches!(
+        diag,
+        Some(BatchDmsDiagOutcome::DmsWindowUnaligned { .. })
+    ));
+
+    // 2. Cluster-centroid & clustered-construct DMS with ultraconserved col 3 locked.
+    let cent_res = residues_from_ascii(seq);
+    let hoisted = make_test_hoisted_table(&cent_res, 2); // 1-based col 3
+    let land = synthetic_v5_landscape(seq, true, true);
+    let expected_cspan = CentroidColSpan1::from_raw_1based(1, 5).expect("cspan");
+
+    let cent_dms = scan_pvvep_windowed_dms(&PvvepWindowedDmsRequest {
+        landscape: &land,
+        target_frame: PvvepDmsTargetFrame::Centroid,
+        span_start_1idx: 1,
+        span_end_1idx: 5,
+        top_k: 20,
+        hoisted: Some(&hoisted),
+        extra_locked_construct_mask: None,
+        redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+    })
+    .expect("centroid dms");
+    assert_eq!(
+        cent_dms.target,
+        DmsWindowTarget::Centroid {
+            span: expected_cspan
+        }
+    );
+    assert_eq!(cent_dms.centroid_span, Some(expected_cspan));
+    assert_eq!(
+        (
+            cent_dms.window_cols,
+            cent_dms.locked_columns_count,
+            cent_dms.mutable_columns_count
+        ),
+        (5, 1, 4)
+    );
+    assert_eq!(cent_dms.locked_positions, vec![3]);
+    assert!(cent_dms.top_single_mutants.iter().all(|m| {
+        m.construct_pos.is_none()
+            && m.centroid_col.is_some()
+            && m.centroid_col.map(CentroidCol1::get) != Some(3)
+    }));
+
+    let con_dms = scan_pvvep_windowed_dms(&PvvepWindowedDmsRequest {
+        landscape: &land,
+        target_frame: PvvepDmsTargetFrame::Construct,
+        span_start_1idx: 1,
+        span_end_1idx: 5,
+        top_k: 20,
+        hoisted: Some(&hoisted),
+        extra_locked_construct_mask: None,
+        redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+    })
+    .expect("construct dms");
+    assert_eq!(con_dms.centroid_span, Some(expected_cspan));
+    assert_eq!(con_dms.locked_positions, vec![3]);
+    assert_eq!(con_dms.window_cols, 5);
+    assert!(con_dms.top_single_mutants.iter().all(|m| {
+        m.construct_pos.is_some()
+            && m.centroid_col.is_some()
+            && m.construct_pos.map(ConstructPos1::get) != Some(3)
+    }));
 }

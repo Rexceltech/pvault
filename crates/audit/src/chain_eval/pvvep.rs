@@ -44,8 +44,8 @@ use pvault_core::epistasis::{
     validate_batch_construct_seqs, validate_dms_window_span,
 };
 use pvault_core::types::{
-    ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameProjection, ModelAtom, PolymerGapRun,
-    Residue, SeqId, canonicalize_polymer_gap_runs,
+    CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1, ConstructSpan1,
+    FrameProjection, ModelAtom, PolymerGapRun, Residue, SeqId, canonicalize_polymer_gap_runs,
 };
 use pvault_query::dms_scoring::vep::VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT;
 use pvault_query::dms_scoring::vep_features::{
@@ -3412,27 +3412,125 @@ fn score_batch_indel_entry(
     })
 }
 
+/// Coordinate frame for [`scan_pvvep_windowed_dms`] (`INV-DMS-FRAME-PARITY-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PvvepDmsTargetFrame {
+    /// Construct-anchored scan (`DmsWindowTarget::Construct`, `construct_pos = Some`, plus
+    /// projected `centroid_col` / `centroid_span` when `hoisted` is present).
+    Construct,
+    /// Cluster-centroid scan (`DmsWindowTarget::Centroid`, `centroid_span = Some`,
+    /// `centroid_col = Some`, `construct_pos = None`).
+    Centroid,
+}
+
+/// Cohesive inputs for [`scan_pvvep_windowed_dms`].
+pub(crate) struct PvvepWindowedDmsRequest<'a> {
+    pub(crate) landscape: &'a PvvepProteinLandscape,
+    pub(crate) target_frame: PvvepDmsTargetFrame,
+    pub(crate) span_start_1idx: u16,
+    pub(crate) span_end_1idx: u16,
+    pub(crate) top_k: usize,
+    pub(crate) hoisted: Option<&'a HoistedClusterEpistasisTable>,
+    pub(crate) extra_locked_construct_mask: Option<&'a [bool]>,
+    pub(crate) redox_regime: CompartmentRedoxRegime,
+}
+
+fn push_pvvep_dms_site_singles(
+    req: &PvvepWindowedDmsRequest<'_>,
+    pos0: usize,
+    pos1_raw: u16,
+    wt_res: Residue,
+    centroid_col: Option<CentroidCol1>,
+    singles: &mut Vec<DmsSingleMutantEntry>,
+) -> usize {
+    let wt_idx = wt_res.as_usize();
+    let construct_pos = match req.target_frame {
+        PvvepDmsTargetFrame::Construct => ConstructPos1::new(pos1_raw),
+        PvvepDmsTargetFrame::Centroid => None,
+    };
+    let mut evaluated = 0usize;
+    for (alt_idx, &alt_res) in Residue::ALL[..20].iter().enumerate() {
+        if alt_idx == wt_idx {
+            continue;
+        }
+        let alt_u8 = u8::try_from(alt_idx).unwrap_or(20);
+        let Some(scored) = req.landscape.score_substitutions(&[(pos0, alt_u8)]) else {
+            continue;
+        };
+        evaluated += 1;
+        let redox_cys_warning =
+            req.redox_regime == CompartmentRedoxRegime::OxidizingDisulfide && alt_res == Residue::C;
+        singles.push(DmsSingleMutantEntry {
+            rank: 0,
+            construct_pos,
+            centroid_col,
+            wt_aa: wt_res.to_char(),
+            mut_aa: alt_res.to_char(),
+            mutation_code: format!("{}{pos1_raw}{}", wt_res.to_char(), alt_res.to_char()),
+            composite_score: scored.delta_e_total,
+            msa_delta_e: scored.evo_indep_bits,
+            delta_e_epistatic: Some(scored.delta_e_epistatic),
+            struct3d_delta_e: scored.struct3d_delta_e,
+            ultraconserved: false,
+            redox_cys_warning,
+        });
+    }
+    evaluated
+}
+
+fn resolve_pvvep_dms_target_and_centroid_span(
+    target_frame: PvvepDmsTargetFrame,
+    start_1idx: u16,
+    end_1idx: u16,
+    min_centroid_col: Option<u16>,
+    max_centroid_col: Option<u16>,
+) -> anyhow::Result<(DmsWindowTarget, Option<CentroidColSpan1>)> {
+    match target_frame {
+        PvvepDmsTargetFrame::Construct => {
+            let span = ConstructSpan1::from_raw_1based(start_1idx, end_1idx)
+                .ok_or_else(|| anyhow::anyhow!("Invalid DMS span"))?;
+            let c_span = min_centroid_col
+                .zip(max_centroid_col)
+                .and_then(|(lo, hi)| CentroidColSpan1::from_raw_1based(lo, hi));
+            Ok((DmsWindowTarget::Construct { span }, c_span))
+        }
+        PvvepDmsTargetFrame::Centroid => {
+            let span = CentroidColSpan1::from_raw_1based(start_1idx, end_1idx)
+                .ok_or_else(|| anyhow::anyhow!("Invalid centroid DMS span"))?;
+            Ok((DmsWindowTarget::Centroid { span }, Some(span)))
+        }
+    }
+}
+
 /// Evaluates windowed single-mutant saturation mutagenesis (`<= 50 × 19` variants) in $O(1)$ per
-/// mutant directly from a cached [`PvvepProteinLandscape`] (`INV-VEP-LANDSCAPE-REUSE-1`).
+/// mutant directly from a cached [`PvvepProteinLandscape`] (`INV-VEP-LANDSCAPE-REUSE-1`,
+/// `INV-DMS-FRAME-PARITY-1`).
 pub(crate) fn scan_pvvep_windowed_dms(
-    landscape: &PvvepProteinLandscape,
-    span_start_1idx: u16,
-    span_end_1idx: u16,
-    top_k: usize,
-    extra_locked_construct_mask: Option<&[bool]>,
-    redox_regime: CompartmentRedoxRegime,
+    req: &PvvepWindowedDmsRequest<'_>,
 ) -> anyhow::Result<WindowedDmsReport> {
-    let seq_len = landscape.seq_len();
-    let validated = validate_dms_window_span(seq_len, span_start_1idx, span_end_1idx, "construct")?;
-    let effective_k = effective_dms_top_k(top_k);
-    let target_span = ConstructSpan1::from_raw_1based(validated.start_1idx, validated.end_1idx)
-        .ok_or_else(|| anyhow::anyhow!("Invalid DMS span"))?;
+    let landscape = req.landscape;
+    let frame_label = match req.target_frame {
+        PvvepDmsTargetFrame::Construct => "construct",
+        PvvepDmsTargetFrame::Centroid => "centroid",
+    };
+    let validated = validate_dms_window_span(
+        landscape.seq_len(),
+        req.span_start_1idx,
+        req.span_end_1idx,
+        frame_label,
+    )?;
+    let effective_k = effective_dms_top_k(req.top_k);
+    let ref_to_col = req.hoisted.map_or_default(|h| {
+        project_ref_to_centroid_cols(&landscape.ref_residues, &h.centroid_residues)
+    });
 
     let mut locked_positions = Vec::new();
     let mut unaligned_positions = Vec::new();
     let mut singles = Vec::with_capacity(usize::from(validated.width) * 19);
     let mut evaluated_single_mutants = 0usize;
     let mut mutable_columns_count = 0usize;
+    let mut min_centroid_col: Option<u16> = None;
+    let mut max_centroid_col: Option<u16> = None;
 
     for pos1_raw in validated.start_1idx..=validated.end_1idx {
         let pos0 = usize::from(pos1_raw - 1);
@@ -3440,17 +3538,33 @@ pub(crate) fn scan_pvvep_windowed_dms(
             unaligned_positions.push(pos1_raw);
             continue;
         };
-        let wt_idx = wt_res.as_usize();
-        if wt_idx >= 20 {
+        if wt_res.as_usize() >= 20 {
             unaligned_positions.push(pos1_raw);
             continue;
         }
-        let is_locked = extra_locked_construct_mask
-            .and_then(|m| m.get(pos0).copied())
-            .unwrap_or(false)
+        let mapped_col0 = match req.target_frame {
+            PvvepDmsTargetFrame::Centroid => Some(pos0),
+            PvvepDmsTargetFrame::Construct => ref_to_col.get(pos0).copied().flatten(),
+        };
+        let centroid_col = mapped_col0
+            .and_then(|c| u16::try_from(c + 1).ok())
+            .and_then(CentroidCol1::new);
+        let is_ultraconserved = mapped_col0.is_some_and(|col| {
+            req.hoisted
+                .is_some_and(|h| h.ultraconserved_flags.get(col).copied().unwrap_or(false))
+        });
+        let is_locked = is_ultraconserved
+            || req
+                .extra_locked_construct_mask
+                .and_then(|m| m.get(pos0).copied())
+                .unwrap_or(false)
             || landscape.is_site_cofactor_blind(pos0);
         if is_locked {
             locked_positions.push(pos1_raw);
+            if let Some(c1) = centroid_col.map(CentroidCol1::get) {
+                min_centroid_col = Some(min_centroid_col.map_or(c1, |m| m.min(c1)));
+                max_centroid_col = Some(max_centroid_col.map_or(c1, |m| m.max(c1)));
+            }
             continue;
         }
         if !landscape.can_score_site(pos0) {
@@ -3458,44 +3572,32 @@ pub(crate) fn scan_pvvep_windowed_dms(
             continue;
         }
         mutable_columns_count += 1;
-        let pos1 = ConstructPos1::new(pos1_raw);
-        for (alt_idx, &alt_res) in Residue::ALL[..20].iter().enumerate() {
-            if alt_idx == wt_idx {
-                continue;
-            }
-            let alt_u8 = u8::try_from(alt_idx).unwrap_or(20);
-            let Some(scored) = landscape.score_substitutions(&[(pos0, alt_u8)]) else {
-                continue;
-            };
-            evaluated_single_mutants += 1;
-            let redox_cys_warning =
-                redox_regime == CompartmentRedoxRegime::OxidizingDisulfide && alt_res == Residue::C;
-            singles.push(DmsSingleMutantEntry {
-                rank: 0,
-                construct_pos: pos1,
-                centroid_col: None,
-                wt_aa: wt_res.to_char(),
-                mut_aa: alt_res.to_char(),
-                mutation_code: format!("{}{pos1_raw}{}", wt_res.to_char(), alt_res.to_char()),
-                composite_score: scored.delta_e_total,
-                msa_delta_e: scored.evo_indep_bits,
-                delta_e_epistatic: Some(scored.delta_e_epistatic),
-                struct3d_delta_e: scored.struct3d_delta_e,
-                ultraconserved: false,
-                redox_cys_warning,
-            });
+        if let Some(c1) = centroid_col.map(CentroidCol1::get) {
+            min_centroid_col = Some(min_centroid_col.map_or(c1, |m| m.min(c1)));
+            max_centroid_col = Some(max_centroid_col.map_or(c1, |m| m.max(c1)));
         }
+        evaluated_single_mutants +=
+            push_pvvep_dms_site_singles(req, pos0, pos1_raw, wt_res, centroid_col, &mut singles);
     }
 
     sort_truncate_and_rank_dms_singles(&mut singles, effective_k);
-    let oxidizing_redox_cys_note = finalize_dms_redox_cys_note(redox_regime, &singles);
+    let oxidizing_redox_cys_note = finalize_dms_redox_cys_note(req.redox_regime, &singles);
+    let mutable_u16 = u16::try_from(mutable_columns_count).unwrap_or(u16::MAX);
+    let locked_u16 = u16::try_from(locked_positions.len()).unwrap_or(u16::MAX);
+    let (target, centroid_span) = resolve_pvvep_dms_target_and_centroid_span(
+        req.target_frame,
+        validated.start_1idx,
+        validated.end_1idx,
+        min_centroid_col,
+        max_centroid_col,
+    )?;
     Ok(WindowedDmsReport {
-        target: DmsWindowTarget::Construct { span: target_span },
-        centroid_span: None,
-        window_cols: validated.width,
+        target,
+        centroid_span,
+        window_cols: mutable_u16.saturating_add(locked_u16),
         evaluated_single_mutants: u32::try_from(evaluated_single_mutants).unwrap_or(u32::MAX),
-        mutable_columns_count: u16::try_from(mutable_columns_count).unwrap_or(u16::MAX),
-        locked_columns_count: u16::try_from(locked_positions.len()).unwrap_or(u16::MAX),
+        mutable_columns_count: mutable_u16,
+        locked_columns_count: locked_u16,
         locked_positions,
         unaligned_positions,
         fitness_source: Some(landscape.fitness_source),
