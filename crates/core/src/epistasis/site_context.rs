@@ -793,7 +793,7 @@ pub fn format_bounded_site_context(
 /// `track`, failing closed (`None`) on any frame length mismatch (`INV-AUDIT-ADT-TRUST-5`).
 #[inline]
 #[must_use]
-pub(super) fn site_track_offset0_aligned(
+pub fn site_track_offset0_aligned(
     track: &PerResidue3dSiteTrack,
     parent_raw_len: usize,
     cargo_offset0: usize,
@@ -873,7 +873,7 @@ pub(super) fn event_hits_site_flag_with_offset(
 /// `INV-W8-3`). Inter-chain disulfide cysteines and cross-boundary sliced cysteines carry
 /// `disulfide_partner_pos1 == None` and contribute `0`.
 #[must_use]
-pub(super) fn count_distinct_broken_intrachain_disulfides_aligned(
+pub fn count_distinct_broken_intrachain_disulfides_aligned(
     track: &PerResidue3dSiteTrack,
     events: &[ConstructMutationEvent],
     parent_raw_len: usize,

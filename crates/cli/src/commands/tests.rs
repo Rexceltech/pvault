@@ -865,7 +865,6 @@ fn default_score_dms_args(
         pfam_vault: None,
         env_vault: None,
         p3d_override: None,
-        allow_no_vep: false,
         msa_only: false,
         struct_3d_only: false,
         vep_indel_mode: None,
@@ -936,7 +935,6 @@ fn setup_score_dms_test_fixture() -> ScoreDmsTestFixture {
 fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery() {
     use super::score_dms::{cmd_score_dms, resolve_score_dms_full_preflight_with_env};
     use crate::CliModelOverrides;
-    use pvault_query::service::VepRuntimeStatus;
 
     let f = setup_score_dms_test_fixture();
 
@@ -950,14 +948,14 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
     );
     sa.msa_dir = Some(f.msa_dir.clone());
     sa.p3d_override = Some(f.p3d_path.clone());
-    let err_sa_p3d = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
+    let err_sa_p3d = resolve_score_dms_full_preflight_with_env(&sa, None, None, None)
         .err()
         .expect("standalone + --p3d-vault must fail closed")
         .to_string();
     assert!(err_sa_p3d.contains("--p3d-vault") && err_sa_p3d.contains("standalone"));
     sa.p3d_override = None;
     let err_sa_global =
-        resolve_score_dms_full_preflight_with_env(&sa, Some(&f.p3d_path), None, None, None)
+        resolve_score_dms_full_preflight_with_env(&sa, Some(&f.p3d_path), None, None)
             .err()
             .expect("standalone + global --p3d must fail closed")
             .to_string();
@@ -973,30 +971,23 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
     );
     v.vault = Some(f.vault_path.clone());
     v.pdb_dir = Some(f.pdb_dir.clone());
-    let err_v_pdb = resolve_score_dms_full_preflight_with_env(&v, None, None, None, None)
+    let err_v_pdb = resolve_score_dms_full_preflight_with_env(&v, None, None, None)
         .err()
         .expect("vault + --pdb-dir must fail closed")
         .to_string();
     assert!(err_v_pdb.contains("--pdb-dir") && err_v_pdb.contains("vault"));
 
-    // 3. Missing PVVEP05 fails closed unless `--allow-no-vep` is set.
+    // 3. Missing PVVEP05 always fails closed (score-dms is strictly VEP-mandatory).
     v.pdb_dir = None;
-    let err_missing = resolve_score_dms_full_preflight_with_env(&v, None, None, None, None)
+    let err_missing = resolve_score_dms_full_preflight_with_env(&v, None, None, None)
         .err()
         .expect("score-dms without PVVEP05 must fail closed")
         .to_string();
-    assert!(err_missing.contains("--allow-no-vep"));
+    assert!(err_missing.contains("PVVEP05") || err_missing.contains("pvvep05"));
 
-    // 4. `--allow-no-vep` resolves `DisabledByFlag` at preflight, while staging canonical
-    //    `models/pvvep05_v50_fold1.pvvep` auto-discovers PVVEP05 and emits 2-col CSV + `vep_status`.
-    sa.allow_no_vep = true;
-    let pre_disabled = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
-        .expect("standalone --allow-no-vep preflight succeeds");
-    assert!(pre_disabled.vep_bundle.model.is_none());
-    assert!(pre_disabled.vep_bundle.status.is_disabled_by_flag());
-
+    // 4. Staging canonical `models/pvvep05_v50_fold1.pvvep` auto-discovers PVVEP05 and emits
+    //    2-col CSV + `vep_status: "loaded"`.
     let (vep_path, _topo_path) = write_test_cli_synthetic_models(f.tmp.path());
-    sa.allow_no_vep = false;
     cmd_score_dms(
         &sa,
         CliModelOverrides {
@@ -1013,7 +1004,6 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
     let vep_model = std::sync::Arc::new(
         pvault_query::service::MappedPvvepModel::open(&vep_path).expect("open synthetic pvvep05"),
     );
-    let vep_status = VepRuntimeStatus::Loaded(vep_model.descriptor());
     let summary_out = pvault_query::dms_scoring::run_dms_scoring_benchmark(
         &pvault_query::dms_scoring::DmsScoreConfig {
             mode: pvault_query::dms_scoring::DmsScoringMode::Standalone,
@@ -1028,15 +1018,13 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
             limit: None,
             dms_id_filter: None,
         },
-        &pvault_query::dms_scoring::DmsVaultBundle {
-            vep_status,
-            backend: Some(pvault_query::dms_scoring::DmsScoringBackend::NeuralPvvep {
+        &pvault_query::dms_scoring::DmsVaultBundle::new(
+            pvault_query::dms_scoring::DmsScoringBackend::NeuralPvvep {
                 model: vep_model,
                 modality: pvault_query::dms_scoring::VepModalityPolicy::ForceMsaOnly,
                 indel_mode: None,
-            }),
-            ..pvault_query::dms_scoring::DmsVaultBundle::default()
-        },
+            },
+        ),
     )
     .expect("run_dms_scoring_benchmark succeeds");
     let summary_json = serde_json::to_value(&summary_out).expect("serialize DmsScoringSummary");
@@ -1047,7 +1035,7 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
 }
 
 #[test]
-fn score_dms_env_vep_model_fails_closed_even_with_allow_no_vep() {
+fn score_dms_env_vep_model_fails_closed_before_vault_open() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
 
     let f = setup_score_dms_test_fixture();
@@ -1059,30 +1047,12 @@ fn score_dms_env_vep_model_fails_closed_even_with_allow_no_vep() {
         f.out_dir.clone(),
     );
     sa.msa_dir = Some(f.msa_dir.clone());
-    sa.allow_no_vep = true;
 
     let missing_env = f.tmp.path().join("missing_env.pvvep");
-    let err_flag =
-        resolve_score_dms_full_preflight_with_env(&sa, None, None, Some(&missing_env), None)
-            .err()
-            .expect("missing PVAULT_VEP_MODEL + --allow-no-vep must fail closed")
-            .to_string();
-    assert!(
-        err_flag.contains("PVAULT_VEP_MODEL") && err_flag.contains("missing_env.pvvep"),
-        "unexpected error: {err_flag}"
-    );
-
-    sa.allow_no_vep = false;
-    let err_env = resolve_score_dms_full_preflight_with_env(
-        &sa,
-        None,
-        None,
-        Some(&missing_env),
-        Some(std::ffi::OsStr::new("1")),
-    )
-    .err()
-    .expect("missing PVAULT_VEP_MODEL + PVAULT_ALLOW_NO_VEP=1 must fail closed")
-    .to_string();
+    let err_env = resolve_score_dms_full_preflight_with_env(&sa, None, None, Some(&missing_env))
+        .err()
+        .expect("missing PVAULT_VEP_MODEL must fail closed")
+        .to_string();
     assert!(
         err_env.contains("PVAULT_VEP_MODEL") && err_env.contains("missing_env.pvvep"),
         "unexpected error: {err_env}"
@@ -1136,7 +1106,7 @@ fn score_dms_vep_model_preflight_invariants() {
     let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1780);
     std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
 
-    // 1. `--vep-model` + `--allow-no-vep` fails closed.
+    // 1. Missing model fails closed upfront at preflight.
     let mut sa = default_score_dms_args(
         crate::CliDmsMode::Standalone,
         crate::CliDmsTrack::DmsSubs,
@@ -1145,18 +1115,13 @@ fn score_dms_vep_model_preflight_invariants() {
         f.tmp.path().join("out_vep_sa"),
     );
     sa.msa_dir = Some(f.msa_dir.clone());
-    sa.allow_no_vep = true;
-    sa.struct_3d_only = true;
-    let err_3d_disabled = resolve_score_dms_full_preflight_with_env(&sa, None, None, None, None)
-        .err()
-        .expect("--3d-only with --allow-no-vep must fail closed")
-        .to_string();
-    assert!(err_3d_disabled.contains("--allow-no-vep"));
+    assert!(
+        resolve_score_dms_full_preflight_with_env(&sa, None, None, None).is_err(),
+        "missing VEP model must fail closed"
+    );
 
     // 2. Explicit `--vep-model` resolves cleanly.
-    sa.allow_no_vep = false;
-    sa.struct_3d_only = false;
-    let pre_ok = resolve_score_dms_full_preflight_with_env(&sa, None, Some(&vep_path), None, None)
+    let pre_ok = resolve_score_dms_full_preflight_with_env(&sa, None, Some(&vep_path), None)
         .expect("explicit --vep-model succeeds");
     assert!(pre_ok.vep_bundle.model.is_some());
 
@@ -1174,8 +1139,7 @@ fn score_dms_vep_model_preflight_invariants() {
     );
     sa_bad.msa_dir = Some(f.msa_dir.clone());
     assert!(
-        resolve_score_dms_full_preflight_with_env(&sa_bad, None, Some(&bad_path), None, None)
-            .is_err(),
+        resolve_score_dms_full_preflight_with_env(&sa_bad, None, Some(&bad_path), None).is_err(),
         "corrupted .pvvep must fail closed"
     );
 }
@@ -1191,7 +1155,8 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
     let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1781);
     std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
 
-    // 1. `--vep-indel-mode` with `--allow-no-vep` fails closed at preflight.
+    // 1. Under `PVVEP01`, omitting `--vep-indel-mode` uses locked `Hybrid` default,
+    //    and explicit `--vep-indel-mode pure-potts` selects `PurePotts`.
     let mut legacy = default_score_dms_args(
         crate::CliDmsMode::Standalone,
         crate::CliDmsTrack::ClinicalIndels,
@@ -1200,33 +1165,18 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
         f.out_dir.clone(),
     );
     legacy.msa_dir = Some(f.msa_dir.clone());
-    legacy.allow_no_vep = true;
-    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
-    let err = resolve_score_dms_full_preflight_with_env(&legacy, None, None, None, None)
-        .err()
-        .expect("--vep-indel-mode with --allow-no-vep must fail closed")
-        .to_string();
-    assert!(
-        err.contains("--allow-no-vep") && err.contains("--vep-indel-mode"),
-        "unexpected err: {err}"
-    );
-
-    // 2. Under `PVVEP01`, omitting `--vep-indel-mode` uses locked `Hybrid` default,
-    //    and explicit `--vep-indel-mode pure-potts` selects `PurePotts`.
-    legacy.allow_no_vep = false;
     legacy.vep_indel_mode = None;
     let pre_default =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None, None)
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None)
             .expect("default --vep-indel-mode on PVVEP01 succeeds");
     assert_eq!(pre_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
 
     legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    let pre_pure =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None, None)
-            .expect("explicit pure-potts on PVVEP01 succeeds");
+    let pre_pure = resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None)
+        .expect("explicit pure-potts on PVVEP01 succeeds");
     assert_eq!(pre_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
 
-    // 3. Under `PVVEP05`, omitting `--vep-indel-mode` delegates to the header's
+    // 2. Under `PVVEP05`, omitting `--vep-indel-mode` delegates to the header's
     //    `default_indel_mode` (default `HybridS2` -> `Hybrid`), while explicit override and
     //    `PurePotts` header default both resolve cleanly.
     let v5_path = f.tmp.path().join("synthetic_indel_mode_v5.pvvep");
@@ -1239,13 +1189,13 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
     );
     legacy.vep_indel_mode = None;
     let pre_v5_default =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None, None)
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None)
             .expect("default --vep-indel-mode on PVVEP05 succeeds");
     assert_eq!(pre_v5_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
 
     legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
     let pre_v5_pure =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None, None)
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None)
             .expect("explicit pure-potts on PVVEP05 succeeds");
     assert_eq!(pre_v5_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
 
@@ -1258,14 +1208,9 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
         pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode::PurePotts,
     );
     legacy.vep_indel_mode = None;
-    let pre_v5_hdr_pure = resolve_score_dms_full_preflight_with_env(
-        &legacy,
-        None,
-        Some(&v5_pure_hdr_path),
-        None,
-        None,
-    )
-    .expect("PVVEP05 PurePotts header default succeeds");
+    let pre_v5_hdr_pure =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_pure_hdr_path), None)
+            .expect("PVVEP05 PurePotts header default succeeds");
     assert_eq!(
         pre_v5_hdr_pure.vep_indel_mode,
         VepIndelScoringMode::PurePotts
@@ -1299,7 +1244,7 @@ fn score_dms_vep_model_end_to_end_tracks() {
     v_msa_only.p3d_override = Some(f.tmp.path().join("must_never_be_opened.p3d"));
     v_msa_only.msa_only = true;
     let pre_msa_only =
-        resolve_score_dms_full_preflight_with_env(&v_msa_only, None, Some(&vep_path), None, None)
+        resolve_score_dms_full_preflight_with_env(&v_msa_only, None, Some(&vep_path), None)
             .expect("vault --msa-only succeeds without touching nonexistent .p3d");
     assert!(pre_msa_only.effective_p3d.is_none());
     assert_eq!(
@@ -1420,24 +1365,7 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
     let dual_path = f.tmp.path().join("v5_dual.pvvep");
     write_synthetic_v5_model(&dual_path, 1, 1, 42, Pvvep05DefaultIndelMode::HybridS2);
 
-    // 1. `--3d-only` with `--allow-no-vep` fails closed.
-    let mut legacy_3d = default_score_dms_args(
-        crate::CliDmsMode::Vault,
-        crate::CliDmsTrack::DmsSubs,
-        f.ref_csv.clone(),
-        f.assays_dir.clone(),
-        f.out_dir.clone(),
-    );
-    legacy_3d.p3d_override = Some(f.p3d_path.clone());
-    legacy_3d.allow_no_vep = true;
-    legacy_3d.struct_3d_only = true;
-    let err = resolve_score_dms_full_preflight_with_env(&legacy_3d, None, None, None, None)
-        .err()
-        .expect("--3d-only with --allow-no-vep must fail closed")
-        .to_string();
-    assert!(err.contains("--3d-only") && err.contains("--allow-no-vep"));
-
-    // 2. `--msa-only` + `--3d-only` mutually exclusive.
+    // 1. `--msa-only` + `--3d-only` mutually exclusive.
     let mut both = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::DmsSubs,
@@ -1449,14 +1377,13 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
     both.p3d_override = Some(f.p3d_path.clone());
     both.msa_only = true;
     both.struct_3d_only = true;
-    let err_both =
-        resolve_score_dms_full_preflight_with_env(&both, None, Some(&dual_path), None, None)
-            .err()
-            .expect("--msa-only + --3d-only must fail closed")
-            .to_string();
+    let err_both = resolve_score_dms_full_preflight_with_env(&both, None, Some(&dual_path), None)
+        .err()
+        .expect("--msa-only + --3d-only must fail closed")
+        .to_string();
     assert!(err_both.contains("mutually exclusive"));
 
-    // 3. `--3d-only` requires 3D source (`--pdb-dir` in Standalone, `--p3d-vault` in Vault).
+    // 2. `--3d-only` requires 3D source (`--pdb-dir` in Standalone, `--p3d-vault` in Vault).
     let mut sa_3d = default_score_dms_args(
         crate::CliDmsMode::Standalone,
         crate::CliDmsTrack::DmsSubs,
@@ -1467,7 +1394,7 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
     sa_3d.msa_dir = Some(f.msa_dir.clone());
     sa_3d.struct_3d_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(&sa_3d, None, Some(&dual_path), None, None)
+        resolve_score_dms_full_preflight_with_env(&sa_3d, None, Some(&dual_path), None)
             .err()
             .expect("standalone --3d-only without --pdb-dir must fail closed")
             .to_string()
@@ -1484,18 +1411,17 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
     v_no_p3d.vault = Some(f.vault_path.clone());
     v_no_p3d.struct_3d_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(&v_no_p3d, None, Some(&dual_path), None, None)
+        resolve_score_dms_full_preflight_with_env(&v_no_p3d, None, Some(&dual_path), None)
             .err()
             .expect("vault --3d-only without --p3d-vault must fail closed")
             .to_string()
             .contains("--p3d-vault")
     );
 
-    // 4. Dual-tower PVVEP05 with `--3d-only` clears `effective_msa_dir` and exposes V5 capabilities.
+    // 3. Dual-tower PVVEP05 with `--3d-only` clears `effective_msa_dir` and exposes V5 capabilities.
     sa_3d.pdb_dir = Some(f.pdb_dir);
-    let pre_3d =
-        resolve_score_dms_full_preflight_with_env(&sa_3d, None, Some(&dual_path), None, None)
-            .expect("standalone --3d-only with --pdb-dir succeeds");
+    let pre_3d = resolve_score_dms_full_preflight_with_env(&sa_3d, None, Some(&dual_path), None)
+        .expect("standalone --3d-only with --pdb-dir succeeds");
     assert_eq!(pre_3d.vep_modality, VepModalityPolicy::Force3dOnly);
     assert!(pre_3d.effective_msa_dir.is_none());
     let model = pre_3d.vep_bundle.model.expect("v5 model");
@@ -1525,28 +1451,17 @@ fn score_dms_vep_v5_single_tower_preflight() {
     s3d_args.p3d_override = Some(f.p3d_path.clone());
     s3d_args.msa_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(
-            &s3d_args,
-            None,
-            Some(&s3d_only_path),
-            None,
-            None
-        )
-        .err()
-        .expect("--msa-only with Struct3d-only PVVEP05 must fail closed")
-        .to_string()
-        .contains("EvoTower")
+        resolve_score_dms_full_preflight_with_env(&s3d_args, None, Some(&s3d_only_path), None)
+            .err()
+            .expect("--msa-only with Struct3d-only PVVEP05 must fail closed")
+            .to_string()
+            .contains("EvoTower")
     );
     s3d_args.msa_only = false;
     s3d_args.struct_3d_only = true;
-    let pre_s3d = resolve_score_dms_full_preflight_with_env(
-        &s3d_args,
-        None,
-        Some(&s3d_only_path),
-        None,
-        None,
-    )
-    .expect("--3d-only with Struct3d-only PVVEP05 succeeds");
+    let pre_s3d =
+        resolve_score_dms_full_preflight_with_env(&s3d_args, None, Some(&s3d_only_path), None)
+            .expect("--3d-only with Struct3d-only PVVEP05 succeeds");
     let m_s3d = pre_s3d.vep_bundle.model.expect("s3d model");
     assert!(m_s3d.is_v5() && m_s3d.has_struct3d() && !m_s3d.has_evo());
 
@@ -1562,28 +1477,17 @@ fn score_dms_vep_v5_single_tower_preflight() {
     evo_args.p3d_override = Some(f.p3d_path);
     evo_args.struct_3d_only = true;
     assert!(
-        resolve_score_dms_full_preflight_with_env(
-            &evo_args,
-            None,
-            Some(&evo_only_path),
-            None,
-            None
-        )
-        .err()
-        .expect("--3d-only with Evo-only PVVEP05 must fail closed")
-        .to_string()
-        .contains("Struct3dTower")
+        resolve_score_dms_full_preflight_with_env(&evo_args, None, Some(&evo_only_path), None)
+            .err()
+            .expect("--3d-only with Evo-only PVVEP05 must fail closed")
+            .to_string()
+            .contains("Struct3dTower")
     );
     evo_args.struct_3d_only = false;
     evo_args.msa_only = true;
-    let pre_evo = resolve_score_dms_full_preflight_with_env(
-        &evo_args,
-        None,
-        Some(&evo_only_path),
-        None,
-        None,
-    )
-    .expect("--msa-only with Evo-only PVVEP05 succeeds");
+    let pre_evo =
+        resolve_score_dms_full_preflight_with_env(&evo_args, None, Some(&evo_only_path), None)
+            .expect("--msa-only with Evo-only PVVEP05 succeeds");
     let m_evo = pre_evo.vep_bundle.model.expect("evo model");
     assert!(m_evo.is_v5() && !m_evo.has_struct3d() && m_evo.has_evo());
 }

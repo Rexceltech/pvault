@@ -11,13 +11,12 @@ use pvault_query::p3d_join::{
     P3dJoinIndex, P3dJoinParentStamp, p3djoin_companion_path, try_load_p3djoin_sidecar,
 };
 use pvault_query::service::{
-    PVAULT_ALLOW_NO_VEP_ENV, PVAULT_VEP_MODEL_ENV, ResolvedVepBundle, VepLoadPolicy,
-    canonical_vep_probe_paths, resolve_vep_bundle_with_env_and_probe_paths,
+    PVAULT_VEP_MODEL_ENV, ResolvedVepBundle, VepLoadPolicy, canonical_vep_probe_paths,
+    resolve_vep_bundle_with_env_and_probe_paths,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::reader::VaultReader;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -156,12 +155,14 @@ fn validate_vep_mode_sources(
 
 /// Validates full `score-dms` preflight purely against caller-provided environment values
 /// (enabling deterministic zero-env-mutation tests).
+///
+/// `score-dms` executes exclusively via `MappedPvvepModel` (`VEP mandatory`, fail-closed preflight
+/// before opening any `.pvault` / `.p3d` files; ambient `PVAULT_ALLOW_NO_VEP` is ignored).
 pub(crate) fn resolve_score_dms_full_preflight_with_env(
     args: &ScoreDmsArgs,
     explicit_p3d: Option<&Path>,
     explicit_vep_model: Option<&Path>,
     env_vep_model: Option<&Path>,
-    env_allow_no_vep: Option<&OsStr>,
 ) -> anyhow::Result<ScoreDmsPreflight> {
     let mode: DmsScoringMode = args.mode.into();
     let raw_p3d = args.p3d_override.as_deref().or(explicit_p3d);
@@ -170,7 +171,6 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
         "--msa-only and --3d-only are mutually exclusive"
     );
 
-    let vep_policy = VepLoadPolicy::from_cli_and_env_val(args.allow_no_vep, env_allow_no_vep);
     let vep_modality = if args.msa_only {
         VepModalityPolicy::ForceMsaOnly
     } else if args.struct_3d_only {
@@ -179,45 +179,12 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
         VepModalityPolicy::Auto
     };
 
-    if matches!(vep_policy, VepLoadPolicy::AllowMissingByFlag) {
-        if let Some(p) = explicit_vep_model {
-            anyhow::bail!(
-                "Contradictory VEP model flags: explicit --vep-model '{}' cannot be combined with --allow-no-vep / PVAULT_ALLOW_NO_VEP",
-                p.display()
-            );
-        }
-        if let Some(p) = env_vep_model.filter(|p| !p.as_os_str().is_empty()) {
-            anyhow::bail!(
-                "Contradictory VEP model configuration: explicit PVAULT_VEP_MODEL='{}' cannot be combined with --allow-no-vep / PVAULT_ALLOW_NO_VEP",
-                p.display()
-            );
-        }
-        anyhow::ensure!(
-            !args.struct_3d_only,
-            "--3d-only requires a PVVEP05/PVVEP01 model and cannot be combined with --allow-no-vep"
-        );
-        anyhow::ensure!(
-            args.vep_indel_mode.is_none(),
-            "--vep-indel-mode requires a PVVEP05/PVVEP01 model and cannot be combined with --allow-no-vep"
-        );
-        validate_vep_mode_sources(mode, VepModalityPolicy::ForceMsaOnly, args, raw_p3d)?;
-        return Ok(ScoreDmsPreflight {
-            mode,
-            effective_msa_dir: args.msa_dir.clone(),
-            effective_p3d: raw_p3d.map(Path::to_path_buf),
-            effective_pdb_dir: args.pdb_dir.clone(),
-            vep_bundle: ResolvedVepBundle::disabled_by_flag(),
-            vep_modality: VepModalityPolicy::ForceMsaOnly,
-            vep_indel_mode: VepIndelScoringMode::default(),
-        });
-    }
-
     validate_vep_mode_sources(mode, vep_modality, args, raw_p3d)?;
     let probe_paths = score_dms_implicit_vep_probe_paths(mode, args, raw_p3d);
     let vep_bundle = resolve_vep_bundle_with_env_and_probe_paths(
         explicit_vep_model,
         env_vep_model,
-        vep_policy,
+        VepLoadPolicy::FailClosed,
         &probe_paths,
     )?;
     let vep_model = vep_bundle
@@ -282,36 +249,32 @@ fn open_dms_vault_bundle(
         None => None,
     };
 
-    let (primary_p3d_join, fallback_p3d_join, pfam_p3d_join) = if pre.vep_bundle.model.is_some() {
-        (
-            load_optional_p3djoin(
-                args.vault.as_deref(),
-                primary_vault.as_deref(),
-                p3d.as_deref(),
-            ),
-            load_optional_p3djoin(
-                args.sprot_vault.as_deref(),
-                fallback_vault.as_deref(),
-                p3d.as_deref(),
-            ),
-            load_optional_p3djoin(
-                args.pfam_vault.as_deref(),
-                pfam_vault.as_deref(),
-                p3d.as_deref(),
-            ),
-        )
-    } else {
-        (None, None, None)
-    };
+    let (primary_p3d_join, fallback_p3d_join, pfam_p3d_join) = (
+        load_optional_p3djoin(
+            args.vault.as_deref(),
+            primary_vault.as_deref(),
+            p3d.as_deref(),
+        ),
+        load_optional_p3djoin(
+            args.sprot_vault.as_deref(),
+            fallback_vault.as_deref(),
+            p3d.as_deref(),
+        ),
+        load_optional_p3djoin(
+            args.pfam_vault.as_deref(),
+            pfam_vault.as_deref(),
+            p3d.as_deref(),
+        ),
+    );
 
-    let backend = pre
-        .vep_bundle
-        .model
-        .map(|model| DmsScoringBackend::NeuralPvvep {
-            model,
-            modality: pre.vep_modality,
-            indel_mode: Some(pre.vep_indel_mode),
-        });
+    let model = pre.vep_bundle.model.ok_or_else(|| {
+        anyhow::anyhow!("score-dms requires a validated PVVEP05 / PVVEP01 model (fail-closed)")
+    })?;
+    let backend = DmsScoringBackend::NeuralPvvep {
+        model,
+        modality: pre.vep_modality,
+        indel_mode: Some(pre.vep_indel_mode),
+    };
 
     let vaults = DmsVaultBundle {
         primary_vault,
@@ -348,13 +311,11 @@ pub(crate) fn cmd_score_dms(
     let env_vep_model = std::env::var_os(PVAULT_VEP_MODEL_ENV)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let env_allow_no_vep = std::env::var_os(PVAULT_ALLOW_NO_VEP_ENV);
     let pre = resolve_score_dms_full_preflight_with_env(
         args,
         overrides.p3d,
         overrides.vep_model,
         env_vep_model.as_deref(),
-        env_allow_no_vep.as_deref(),
     )?;
 
     let (vaults, cfg) = open_dms_vault_bundle(args, pre)?;

@@ -26,17 +26,20 @@ use pvault_core::epistasis::{
     CompartmentRedoxRegime, ConstructBatchRankEntry, ConstructFitnessSummary,
     ConstructMutationEvent, DisulfideBreakSite, DisulfideRedoxState, DmsSingleMutantEntry,
     DmsWindowTarget, EffectClassStructuralGuards, FitnessScope, FitnessSource,
-    HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, MsaFusionContext,
-    MutationalEffectClass, MutationalEffectClassInput, ParentAnchoredAxisScores, PottsSolvePolicy,
-    PrimaryEditCandidate, PrimaryEditIndelKind, PrimaryEditSubStyle, PrimaryEditTracker,
-    ScoredBatchEntrySpec, Site1dFlags, SiteFusionReliability, SiteTrackFrameSpan,
-    UnscoredBatchEntrySpec, WindowedDmsReport, build_tm_helix_mask, clean_zero_f32,
-    compute_cand_delta_mass_da_with_redox, compute_pairwise_indel_consistent_identity,
-    detect_batch_multi_mutant_mode, effective_dms_top_k, finalize_dms_redox_cys_note,
+    HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, MIN_BATCH_CLADE_HOMOLOGY_PCT,
+    MsaFusionContext, MutationalEffectClass, MutationalEffectClassInput, ParentAnchoredAxisScores,
+    PottsSolvePolicy, PrimaryEditCandidate, PrimaryEditIndelKind, PrimaryEditSubStyle,
+    PrimaryEditTracker, Residue3dSiteEntry, ScoredBatchEntrySpec, Site1dFlags,
+    SiteFusionReliability, SiteTrackFrameSpan, UnscoredBatchEntrySpec, WindowedDmsReport,
+    build_tm_helix_mask, clean_zero_f32, compute_cand_delta_mass_da_with_redox,
+    compute_pairwise_indel_consistent_identity,
+    count_distinct_broken_intrachain_disulfides_aligned, detect_batch_multi_mutant_mode,
+    effective_dms_top_k, finalize_dms_redox_cys_note, min_batch_aligned_cols,
     monoisotopic_mass_da_for_residues, parse_labeled_construct_sequence_tolerant,
     project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
     resolve_batch_site_annotation, score_analytical_indel_edit_bits, scored_batch_rank_entry,
-    sort_and_rank_batch_entries, sort_truncate_and_rank_dms_singles, unscored_batch_rank_entry,
+    site_track_offset0_aligned, sort_and_rank_batch_entries, sort_truncate_and_rank_dms_singles,
+    strip_non_homologous_terminal_cassette_detailed, unscored_batch_rank_entry,
     validate_batch_construct_seqs, validate_dms_window_span,
 };
 use pvault_core::types::{
@@ -2300,71 +2303,132 @@ fn find_cargo_offset_in_expressed(expressed_opt: Option<&[Residue]>, cargo: &[Re
         .unwrap_or(0)
 }
 
-#[derive(Default)]
-struct DisulfideBreakAcc {
-    site: Option<DisulfideBreakSite>,
-    broken_count: u16,
+/// Normalizes a raw batch candidate into the cargo frame of `ref_res` by stripping matching
+/// expressed-parent N/C wrappers first and then any non-homologous terminal engineering cassette
+/// (`INV-BATCH-TAG-FRAME-1`).
+fn normalize_batch_cand_to_cargo_frame<'a>(
+    expressed_opt: Option<&[Residue]>,
+    cargo_offset0: usize,
+    ref_res: &[Residue],
+    cand_res: &'a [Residue],
+) -> &'a [Residue] {
+    if let Some(exp) = expressed_opt
+        && exp.len() > ref_res.len()
+        && exp.get(cargo_offset0..cargo_offset0 + ref_res.len()) == Some(ref_res)
+    {
+        let n_prefix = &exp[..cargo_offset0];
+        let c_suffix = &exp[cargo_offset0 + ref_res.len()..];
+        let mut s = cand_res;
+        if !n_prefix.is_empty() && s.len() > n_prefix.len() && s.starts_with(n_prefix) {
+            s = &s[n_prefix.len()..];
+        }
+        if !c_suffix.is_empty() && s.len() > c_suffix.len() && s.ends_with(c_suffix) {
+            s = &s[..s.len() - c_suffix.len()];
+        }
+        if s.len() != cand_res.len() {
+            return strip_non_homologous_terminal_cassette_detailed(s, ref_res).slice;
+        }
+    }
+    strip_non_homologous_terminal_cassette_detailed(cand_res, ref_res).slice
 }
 
-fn record_sub_disulfide_break(
-    acc: &mut DisulfideBreakAcc,
+fn lookup_aligned_site_entry(
     site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
-    cargo_offset0: usize,
-    ref_idx0: usize,
+    span: SiteTrackFrameSpan,
+    exp_pos1: ConstructPos1,
+) -> Option<Residue3dSiteEntry> {
+    let track = site_track?;
+    let off = u16::try_from(site_track_offset0_aligned(
+        track,
+        span.raw_parent_len,
+        span.cargo_offset0,
+        span.cargo_len,
+    )?)
+    .ok()?;
+    let local1 = exp_pos1
+        .get()
+        .checked_sub(off)
+        .and_then(ConstructPos1::new)?;
+    track.get_1based(local1).copied()
+}
+
+fn record_sub_disulfide_site(
+    disulfide_site: &mut Option<DisulfideBreakSite>,
+    site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
+    span: SiteTrackFrameSpan,
+    exp_pos1: ConstructPos1,
     wt: Residue,
     alt: Residue,
 ) {
-    if let Some(track) = site_track
-        && let Some(entry) = track.entries.get(cargo_offset0.saturating_add(ref_idx0))
-        && entry.flags.contains(Site1dFlags::DISULFIDE)
+    if disulfide_site.is_none()
+        && lookup_aligned_site_entry(site_track, span, exp_pos1)
+            .is_some_and(|e| e.flags.contains(Site1dFlags::DISULFIDE))
     {
-        acc.broken_count = acc.broken_count.saturating_add(1);
-        if acc.site.is_none()
-            && let Some(exp_pos) = ConstructPos1::try_from_usize(
-                cargo_offset0.saturating_add(ref_idx0).saturating_add(1),
-            )
-            .or_else(|| ConstructPos1::try_from_usize(ref_idx0.saturating_add(1)))
-        {
-            acc.site = Some(DisulfideBreakSite::Sub {
-                ref_aa: wt,
-                pos: exp_pos,
-                cand_aa: alt,
-            });
-        }
+        *disulfide_site = Some(DisulfideBreakSite::Sub {
+            ref_aa: wt,
+            pos: exp_pos1,
+            cand_aa: alt,
+        });
     }
 }
 
+/// Emits mutation events in **expressed-parent 1-based coordinates** (`1..=span.raw_parent_len`),
+/// resolves the first broken 3D disulfide site using frame-checked track alignment, and counts
+/// distinct broken intra-chain disulfides via canonical
+/// [`count_distinct_broken_intrachain_disulfides_aligned`] (`INV-TRUST-DISULFIDE-LOCK-1`,
+/// `INV-W8-3`).
 fn collect_mutation_events_and_disulfide_site(
     ref_residues: &[Residue],
-    cand_residues: &[Residue],
+    cand_cargo: &[Residue],
     site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
     span: SiteTrackFrameSpan,
 ) -> (Vec<ConstructMutationEvent>, Option<DisulfideBreakSite>, u16) {
     let mut events = Vec::new();
-    let mut disulf = DisulfideBreakAcc::default();
-    if ref_residues.len() == cand_residues.len() {
-        for (idx, (&wt, &alt)) in ref_residues.iter().zip(cand_residues).enumerate() {
+    let mut disulfide_site: Option<DisulfideBreakSite> = None;
+    if ref_residues.len() == cand_cargo.len() {
+        for (idx, (&wt, &alt)) in ref_residues.iter().zip(cand_cargo).enumerate() {
             if wt != alt
-                && let Some(pos1) = ConstructPos1::try_from_usize(idx + 1)
+                && let Some(exp_pos1) =
+                    ConstructPos1::try_from_usize(span.cargo_offset0.saturating_add(idx + 1))
             {
-                events.push(ConstructMutationEvent::Sub { pos1 });
-                record_sub_disulfide_break(
-                    &mut disulf,
-                    site_track,
-                    span.cargo_offset0,
-                    idx,
-                    wt,
-                    alt,
-                );
+                events.push(ConstructMutationEvent::Sub { pos1: exp_pos1 });
+                record_sub_disulfide_site(&mut disulfide_site, site_track, span, exp_pos1, wt, alt);
             }
         }
-        return (events, disulf.site, disulf.broken_count);
+    } else {
+        collect_indel_mutation_events_and_disulfide_site(
+            ref_residues,
+            cand_cargo,
+            site_track,
+            span,
+            &mut events,
+            &mut disulfide_site,
+        );
     }
+    let broken_disulfides = site_track.map_or(0, |track| {
+        count_distinct_broken_intrachain_disulfides_aligned(
+            track,
+            &events,
+            span.raw_parent_len,
+            span.cargo_offset0,
+            span.cargo_len,
+        )
+    });
+    (events, disulfide_site, broken_disulfides)
+}
 
-    let proj = FrameProjection::<Construct, Construct>::build(cand_residues, ref_residues);
+fn collect_indel_mutation_events_and_disulfide_site(
+    ref_residues: &[Residue],
+    cand_cargo: &[Residue],
+    site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
+    span: SiteTrackFrameSpan,
+    events: &mut Vec<ConstructMutationEvent>,
+    disulfide_site: &mut Option<DisulfideBreakSite>,
+) {
+    let proj = FrameProjection::<Construct, Construct>::build(cand_cargo, ref_residues);
     let mut ref_mapped = vec![false; ref_residues.len()];
     let mut prev_q: Option<usize> = None;
-    for (qi, &q_aa) in cand_residues.iter().enumerate() {
+    for (qi, &q_aa) in cand_cargo.iter().enumerate() {
         let Some(p0) = proj.project_raw_0based(qi) else {
             continue;
         };
@@ -2375,7 +2439,7 @@ fn collect_mutation_events_and_disulfide_site(
         ref_mapped[pi] = true;
         if let Some(pq) = prev_q
             && qi > pq + 1
-            && let Ok(after_pos1) = u16::try_from(pi)
+            && let Ok(after_pos1) = u16::try_from(span.cargo_offset0.saturating_add(pi))
         {
             events.push(ConstructMutationEvent::InsJunction {
                 after_pos1,
@@ -2383,14 +2447,15 @@ fn collect_mutation_events_and_disulfide_site(
             });
         }
         if q_aa != ref_residues[pi]
-            && let Some(pos1) = ConstructPos1::try_from_usize(pi + 1)
+            && let Some(exp_pos1) =
+                ConstructPos1::try_from_usize(span.cargo_offset0.saturating_add(pi + 1))
         {
-            events.push(ConstructMutationEvent::Sub { pos1 });
-            record_sub_disulfide_break(
-                &mut disulf,
+            events.push(ConstructMutationEvent::Sub { pos1: exp_pos1 });
+            record_sub_disulfide_site(
+                disulfide_site,
                 site_track,
-                span.cargo_offset0,
-                pi,
+                span,
+                exp_pos1,
                 ref_residues[pi],
                 q_aa,
             );
@@ -2407,33 +2472,24 @@ fn collect_mutation_events_and_disulfide_site(
         while i < ref_mapped.len() && !ref_mapped[i] {
             i += 1;
         }
-        if let Ok(start1) = u16::try_from(start + 1)
-            && let Ok(end1) = u16::try_from(i)
+        if let Ok(start1) = u16::try_from(span.cargo_offset0.saturating_add(start + 1))
+            && let Ok(end1) = u16::try_from(span.cargo_offset0.saturating_add(i))
             && start1 <= end1
         {
             events.push(ConstructMutationEvent::DelSpan { start1, end1 });
-            if let Some(track) = site_track {
-                let mut del_hits_ss = false;
-                for pos0 in start..i {
-                    if track
-                        .entries
-                        .get(span.cargo_offset0.saturating_add(pos0))
-                        .is_some_and(|e| e.flags.contains(Site1dFlags::DISULFIDE))
-                    {
-                        disulf.broken_count = disulf.broken_count.saturating_add(1);
-                        del_hits_ss = true;
-                    }
-                }
-                if del_hits_ss
-                    && disulf.site.is_none()
-                    && let Some(del_span) = ConstructSpan1::from_raw_1based(start1, end1)
-                {
-                    disulf.site = Some(DisulfideBreakSite::DelSpan { span: del_span });
-                }
+            if disulfide_site.is_none()
+                && (start1..=end1).any(|p| {
+                    ConstructPos1::new(p).is_some_and(|exp_pos1| {
+                        lookup_aligned_site_entry(site_track, span, exp_pos1)
+                            .is_some_and(|e| e.flags.contains(Site1dFlags::DISULFIDE))
+                    })
+                })
+                && let Some(del_span) = ConstructSpan1::from_raw_1based(start1, end1)
+            {
+                *disulfide_site = Some(DisulfideBreakSite::DelSpan { span: del_span });
             }
         }
     }
-    (events, disulf.site, disulf.broken_count)
 }
 
 fn count_ultraconserved_sub_violations(
@@ -2467,6 +2523,7 @@ fn count_ultraconserved_sub_violations(
 
 fn should_route_batch_to_divergent_ortholog(
     inp: &PvvepBatchEvalInput<'_>,
+    cargo_offset0: usize,
     parsed_seqs: &[Option<(String, Vec<Residue>)>],
 ) -> bool {
     if inp.is_explicit_parent_anchor
@@ -2480,8 +2537,19 @@ fn should_route_batch_to_divergent_ortholog(
     let mut valid_count = 0usize;
     let mut divergent_count = 0usize;
     for item in parsed_seqs.iter().flatten() {
+        if item.1.is_empty()
+            || pvault_core::biophysics::evaluate_nucleotide_like_sequence(&item.1).is_some()
+        {
+            continue;
+        }
         valid_count += 1;
-        let pair_id = compute_pairwise_indel_consistent_identity(&item.1, ref_res);
+        let cand_cargo = normalize_batch_cand_to_cargo_frame(
+            inp.expressed_parent_residues,
+            cargo_offset0,
+            ref_res,
+            &item.1,
+        );
+        let pair_id = compute_pairwise_indel_consistent_identity(cand_cargo, ref_res);
         if pair_id.aligned_positions == 0
             || pair_id.pct_id_rounded_1dp() < MIN_CONTEXTUAL_BATCH_PARENT_ID_PCT
         {
@@ -2489,6 +2557,49 @@ fn should_route_batch_to_divergent_ortholog(
         }
     }
     valid_count > 0 && divergent_count.saturating_mul(2) >= valid_count
+}
+
+fn outlier_batch_entry(
+    construct_idx: u16,
+    construct_label: String,
+    kind: BatchOutlierKind,
+) -> ConstructBatchRankEntry {
+    unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+        construct_idx,
+        construct_label,
+        status: BatchVariantStatus::Outlier(kind),
+        mutated_sites: 0,
+        ultraconserved_violations: 0,
+        unscored_positions: Vec::new(),
+        delta_mass_da: None,
+        unmodeled_3d_sites: Vec::new(),
+        has_template_mismatch_abstained: false,
+        site_annotation: pvault_core::epistasis::BatchSiteAnnotation::default(),
+    })
+}
+
+fn classify_batch_candidate_outlier(
+    raw_cand: &[Residue],
+    cand_cargo: &[Residue],
+    ref_res: &[Residue],
+    min_aligned_cols: usize,
+) -> Option<BatchOutlierKind> {
+    if raw_cand.is_empty() {
+        return Some(BatchOutlierKind::EmptySequence);
+    }
+    if pvault_core::biophysics::evaluate_nucleotide_like_sequence(raw_cand).is_some() {
+        return Some(BatchOutlierKind::NucleotideLike);
+    }
+    if cand_cargo.is_empty() {
+        return Some(BatchOutlierKind::UnalignedOutlier);
+    }
+    let pair_id = compute_pairwise_indel_consistent_identity(cand_cargo, ref_res);
+    if usize::from(pair_id.aligned_positions) < min_aligned_cols
+        || pair_id.pct_id_rounded_1dp() < MIN_BATCH_CLADE_HOMOLOGY_PCT
+    {
+        return Some(BatchOutlierKind::UnalignedOutlier);
+    }
+    None
 }
 
 /// Evaluates a `ParentAnchored` batch construct leaderboard (`<= 256` variants) against a single
@@ -2510,16 +2621,16 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
         }
     }
 
-    if should_route_batch_to_divergent_ortholog(inp, &parsed_entries) {
+    let landscape = inp.landscape;
+    let ref_res = &landscape.ref_residues;
+    let cargo_offset0 = find_cargo_offset_in_expressed(inp.expressed_parent_residues, ref_res);
+    if should_route_batch_to_divergent_ortholog(inp, cargo_offset0, &parsed_entries) {
         return Ok(None);
     }
 
-    let landscape = inp.landscape;
-    let ref_res = &landscape.ref_residues;
     let raw_parent_len = inp
         .expressed_parent_residues
         .map_or(ref_res.len(), <[Residue]>::len);
-    let cargo_offset0 = find_cargo_offset_in_expressed(inp.expressed_parent_residues, ref_res);
     let track_span = SiteTrackFrameSpan {
         raw_parent_len,
         cargo_offset0,
@@ -2531,36 +2642,43 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
     let ref_to_col = inp
         .hoisted_for_ultraconserved
         .map_or_default(|h| project_ref_to_centroid_cols(ref_res, &h.centroid_residues));
-
     let entry_ctx = BatchEntrySharedCtx {
         inp,
         track_span,
         ref_to_col: &ref_to_col,
     };
-    let parent_mono_da = monoisotopic_mass_da_for_residues(ref_res);
+    let parent_mono_da =
+        monoisotopic_mass_da_for_residues(inp.expressed_parent_residues.unwrap_or(ref_res));
+    let min_aligned_cols = usize::from(min_batch_aligned_cols(ref_res.len()));
     let mut entries = Vec::with_capacity(inp.seqs.len());
     for (idx, parsed_opt) in parsed_entries.into_iter().enumerate() {
         let construct_idx = u16::try_from(idx).unwrap_or(u16::MAX);
         let Some((label, cand_res)) = parsed_opt else {
-            entries.push(unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+            entries.push(outlier_batch_entry(
                 construct_idx,
-                construct_label: format!("variant_{}", idx + 1),
-                status: BatchVariantStatus::Outlier(BatchOutlierKind::InvalidSequenceInput),
-                mutated_sites: 0,
-                ultraconserved_violations: 0,
-                unscored_positions: Vec::new(),
-                delta_mass_da: None,
-                unmodeled_3d_sites: Vec::new(),
-                has_template_mismatch_abstained: false,
-                site_annotation: pvault_core::epistasis::BatchSiteAnnotation::default(),
-            }));
+                format!("variant_{}", idx + 1),
+                BatchOutlierKind::InvalidSequenceInput,
+            ));
             continue;
         };
+
+        let cand_cargo = normalize_batch_cand_to_cargo_frame(
+            inp.expressed_parent_residues,
+            cargo_offset0,
+            ref_res,
+            &cand_res,
+        );
+        if let Some(outlier_kind) =
+            classify_batch_candidate_outlier(&cand_res, cand_cargo, ref_res, min_aligned_cols)
+        {
+            entries.push(outlier_batch_entry(construct_idx, label, outlier_kind));
+            continue;
+        }
 
         let (events, disulfide_break_site, broken_disulfides) =
             collect_mutation_events_and_disulfide_site(
                 ref_res,
-                &cand_res,
+                cand_cargo,
                 inp.site_track,
                 track_span,
             );
@@ -2575,7 +2693,7 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
             BatchCandidateView {
                 construct_idx,
                 construct_label: label,
-                cand_res: &cand_res,
+                cand_res: cand_cargo,
                 events: &events,
                 disulfide_break_site,
                 delta_mass_da,

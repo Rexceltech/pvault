@@ -432,6 +432,7 @@ pub(crate) struct SpinePvTopoBuildSpec<'a, S: VaultStorage> {
     pub(crate) primary_cluster_id: Option<ClusterId>,
     pub(crate) exact_seq_id: Option<SeqId>,
     pub(crate) precomputed_hits: PvTopoPrecomputedHits<'a>,
+    pub(crate) universe_mask: Option<&'a roaring::RoaringBitmap>,
     pub(crate) primary_3d: Option<&'a PrecomputedCluster3d>,
     pub(crate) afdb_disorder_3d: Option<&'a PrecomputedCluster3d>,
 }
@@ -463,6 +464,7 @@ pub(crate) fn build_spine_pvtopo_cache<S: VaultStorage>(
         spec.primary_cluster_id,
         spec.exact_seq_id,
         spec.precomputed_hits,
+        spec.universe_mask,
     );
     let use_msa = msa_feats.has_any_msa_col();
 

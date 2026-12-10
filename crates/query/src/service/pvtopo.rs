@@ -709,7 +709,8 @@ pub enum PvTopoPrecomputedHits<'a> {
 }
 
 /// Extracts the 22-channel Ekeberg MSA profile for `anchor` from any generic `VaultReader<S>`,
-/// reusing `precomputed_hits` when available to avoid duplicate homolog searches
+/// reusing `precomputed_hits` when available to avoid duplicate homolog searches and enforcing
+/// `universe_mask` tenant/view isolation across both cluster member sampling and secondary search
 /// (`INV-TOPO-MSA-PARITY-1`).
 #[must_use]
 pub fn extract_pvtopo_msa_features<S: VaultStorage>(
@@ -718,6 +719,7 @@ pub fn extract_pvtopo_msa_features<S: VaultStorage>(
     primary_cluster_id: Option<ClusterId>,
     primary_seq_id: Option<SeqId>,
     precomputed_hits: PvTopoPrecomputedHits<'_>,
+    universe_mask: Option<&roaring::RoaringBitmap>,
 ) -> PvTopoMsaFeatures {
     if anchor.is_empty() || !anchor.iter().any(|r| r.as_usize() < 20) {
         return PvTopoMsaFeatures {
@@ -736,6 +738,7 @@ pub fn extract_pvtopo_msa_features<S: VaultStorage>(
             anchor,
             cid,
             primary_seq_id,
+            universe_mask,
             MAX_PVTOPO_MSA_SAMPLED_ROWS.saturating_sub(1),
             &mut builder,
         );
@@ -753,6 +756,7 @@ pub fn extract_pvtopo_msa_features<S: VaultStorage>(
                 anchor,
                 primary_cluster_id,
                 precomputed_hits,
+                universe_mask,
                 &mut builder,
             );
         }
@@ -771,6 +775,7 @@ fn append_secondary_clusters<S: VaultStorage>(
     anchor: &[Residue],
     primary_cluster_id: Option<ClusterId>,
     precomputed_hits: PvTopoPrecomputedHits<'_>,
+    universe_mask: Option<&roaring::RoaringBitmap>,
     builder: &mut FlatMsaBuilder,
 ) {
     let owned_hits;
@@ -793,6 +798,7 @@ fn append_secondary_clusters<S: VaultStorage>(
                 max_e_value: EValueThreshold::new(1e-3),
                 pass_mode: HomologSearchPassMode::SinglePassFast,
                 centroid_len_policy: CentroidLengthPolicy::StrictNativeBounds,
+                candidate_seqs: universe_mask,
                 ..HomologSearchParams::default()
             };
             owned_hits = reader.search_homologous_clusters_with_params(anchor, &params);
@@ -807,7 +813,15 @@ fn append_secondary_clusters<S: VaultStorage>(
             continue;
         }
         let quota = MAX_PVTOPO_ROWS_PER_SECONDARY_CLUSTER.min(builder.max_rows - builder.n_rows);
-        append_cluster_members_into(reader, anchor, hit.cluster_id, None, quota, builder);
+        append_cluster_members_into(
+            reader,
+            anchor,
+            hit.cluster_id,
+            None,
+            universe_mask,
+            quota,
+            builder,
+        );
     }
 }
 
@@ -816,6 +830,7 @@ fn append_cluster_members_into<S: VaultStorage>(
     anchor: &[Residue],
     cluster_id: ClusterId,
     skip_seq_id: Option<SeqId>,
+    universe_mask: Option<&roaring::RoaringBitmap>,
     quota: usize,
     builder: &mut FlatMsaBuilder,
 ) {
@@ -836,7 +851,8 @@ fn append_cluster_members_into<S: VaultStorage>(
 
     let c_to_q = build_centroid_to_anchor_map(anchor, &profile.residues);
     let soa = view.soa_biophys();
-    let sampled = select_intact_prioritized_members(&meta, skip_seq_id, soa.as_ref(), quota);
+    let sampled =
+        select_intact_prioritized_members(&meta, skip_seq_id, universe_mask, soa.as_ref(), quota);
     if sampled.is_empty() {
         return;
     }
@@ -941,6 +957,7 @@ fn build_centroid_to_anchor_map(anchor: &[Residue], centroid: &[Residue]) -> Vec
 fn select_intact_prioritized_members(
     meta: &RawClusterMeta,
     skip_seq_id: Option<SeqId>,
+    universe_mask: Option<&roaring::RoaringBitmap>,
     soa: Option<&pvault_core::biophysics::SoaBiophysView<'_>>,
     quota: usize,
 ) -> Vec<(u32, bool)> {
@@ -964,7 +981,7 @@ fn select_intact_prioritized_members(
             continue;
         };
         let raw_id = start_id.saturating_add(rel_u32);
-        if Some(raw_id) == skip_raw {
+        if Some(raw_id) == skip_raw || universe_mask.is_some_and(|u| !u.contains(raw_id)) {
             continue;
         }
         let is_intact = soa.is_none_or(|s| s.has_intact_n_term(raw_id as usize));
@@ -1464,6 +1481,7 @@ mod tests {
             None,
             None,
             PvTopoPrecomputedHits::AuthoritativeFullSearch(&[]),
+            None,
         );
         assert_eq!(auth_empty.msa_depth, 1);
         assert!(!auth_empty.has_any_msa_col());
@@ -1475,8 +1493,34 @@ mod tests {
             None,
             None,
             PvTopoPrecomputedHits::Unsearched,
+            None,
         );
         assert!(unsearched.msa_depth > 1);
         assert!(unsearched.has_any_msa_col());
+
+        // With an empty `universe_mask`, both primary-cluster member sampling and secondary search
+        // MUST exclude all out-of-universe sequences (strict tenant/view isolation).
+        let empty_mask = roaring::RoaringBitmap::new();
+        let masked_unsearched = extract_pvtopo_msa_features(
+            &reader,
+            &anchor,
+            None,
+            None,
+            PvTopoPrecomputedHits::Unsearched,
+            Some(&empty_mask),
+        );
+        assert_eq!(masked_unsearched.msa_depth, 1);
+        assert!(!masked_unsearched.has_any_msa_col());
+
+        let masked_primary = extract_pvtopo_msa_features(
+            &reader,
+            &anchor,
+            ClusterId::new(0),
+            None,
+            PvTopoPrecomputedHits::AuthoritativeFullSearch(&[]),
+            Some(&empty_mask),
+        );
+        assert_eq!(masked_primary.msa_depth, 1);
+        assert!(!masked_primary.has_any_msa_col());
     }
 }

@@ -201,7 +201,9 @@ pub enum DmsScoringBackend {
 }
 
 /// Vault and model weight handles shared read-only across Rayon worker threads.
-#[derive(Default)]
+///
+/// `backend` is unconditionally mandatory (`DmsScoringBackend::NeuralPvvep`) so an unexecutable
+/// backend-less bundle is unrepresentable at compile time (`INV-VEP-TOPO-FAIL-CLOSED-1`).
 pub struct DmsVaultBundle {
     pub primary_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
     pub fallback_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
@@ -212,7 +214,32 @@ pub struct DmsVaultBundle {
     pub pfam_p3d_join: Option<Arc<P3dJoinIndex>>,
     pub p3d: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     pub vep_status: VepRuntimeStatus,
-    pub backend: Option<DmsScoringBackend>,
+    pub backend: DmsScoringBackend,
+}
+
+impl DmsVaultBundle {
+    /// Constructs a [`DmsVaultBundle`] with a validated [`DmsScoringBackend`] and matching
+    /// [`VepRuntimeStatus::Loaded`] descriptor.
+    #[must_use]
+    pub fn new(backend: DmsScoringBackend) -> Self {
+        let vep_status = match &backend {
+            DmsScoringBackend::NeuralPvvep { model, .. } => {
+                VepRuntimeStatus::Loaded(model.descriptor())
+            }
+        };
+        Self {
+            primary_vault: None,
+            fallback_vault: None,
+            pfam_vault: None,
+            env_vault: None,
+            primary_p3d_join: None,
+            fallback_p3d_join: None,
+            pfam_p3d_join: None,
+            p3d: None,
+            vep_status,
+            backend,
+        }
+    }
 }
 
 /// Configuration for [`run_dms_scoring_benchmark`].
@@ -867,16 +894,11 @@ fn dispatch_assay_scoring(
     in_csv: &Path,
     out_csv: &Path,
 ) -> anyhow::Result<AssayScoringDiag> {
-    let Some(DmsScoringBackend::NeuralPvvep {
+    let DmsScoringBackend::NeuralPvvep {
         model,
         modality,
         indel_mode,
-    }) = vaults.backend.as_ref()
-    else {
-        anyhow::bail!(
-            "score-dms requires a validated PVVEP05 / PVVEP01 model (--vep-model or PVAULT_VEP_MODEL)"
-        );
-    };
+    } = &vaults.backend;
     let dispatch = vep::VepAssayDispatch {
         cfg,
         vaults,
@@ -917,14 +939,9 @@ fn validate_dms_scoring_isolation_and_backend(
         }
     }
 
-    let Some(DmsScoringBackend::NeuralPvvep {
+    let DmsScoringBackend::NeuralPvvep {
         model, modality, ..
-    }) = vaults.backend.as_ref()
-    else {
-        anyhow::bail!(
-            "DmsScoringBackend::NeuralPvvep is required for score-dms (fail-closed PVVEP05 cutover: INV-VEP-TOPO-FAIL-CLOSED-1)"
-        );
-    };
+    } = &vaults.backend;
 
     if modality.is_force_msa_only() {
         anyhow::ensure!(
@@ -961,8 +978,8 @@ pub fn run_dms_scoring_benchmark(
 ) -> anyhow::Result<DmsScoringSummary> {
     validate_dms_scoring_isolation_and_backend(cfg, vaults)?;
 
-    let vep_status = match (&vaults.vep_status, vaults.backend.as_ref()) {
-        (VepRuntimeStatus::Missing { .. }, Some(DmsScoringBackend::NeuralPvvep { model, .. })) => {
+    let vep_status = match (&vaults.vep_status, &vaults.backend) {
+        (VepRuntimeStatus::Missing { .. }, DmsScoringBackend::NeuralPvvep { model, .. }) => {
             VepRuntimeStatus::Loaded(model.descriptor())
         }
         (status, _) => status.clone(),
@@ -1328,15 +1345,11 @@ ACDEFGHIKLMNPQRSTVWF
         );
         fs::write(&model_path, buf.as_bytes()).expect("write synthetic pvvep");
         let model = Arc::new(MappedPvvepModel::open(&model_path).expect("open synthetic pvvep"));
-        DmsVaultBundle {
-            vep_status: VepRuntimeStatus::Loaded(model.descriptor()),
-            backend: Some(DmsScoringBackend::NeuralPvvep {
-                model,
-                modality: VepModalityPolicy::ForceMsaOnly,
-                indel_mode: None,
-            }),
-            ..DmsVaultBundle::default()
-        }
+        DmsVaultBundle::new(DmsScoringBackend::NeuralPvvep {
+            model,
+            modality: VepModalityPolicy::ForceMsaOnly,
+            indel_mode: None,
+        })
     }
 
     #[test]
@@ -1490,15 +1503,11 @@ ACDEFGHIKLMNPQRSTVWF
             limit: None,
             dms_id_filter: None,
         };
-        let standalone_err = run_dms_scoring_benchmark(
-            &standalone_cfg,
-            &DmsVaultBundle {
-                p3d: Some(Arc::clone(&p3d)),
-                ..DmsVaultBundle::default()
-            },
-        )
-        .expect_err("Standalone mode with .p3d MUST fail closed")
-        .to_string();
+        let mut standalone_bundle = make_synthetic_vep_bundle(tmp.path());
+        standalone_bundle.p3d = Some(Arc::clone(&p3d));
+        let standalone_err = run_dms_scoring_benchmark(&standalone_cfg, &standalone_bundle)
+            .expect_err("Standalone mode with .p3d MUST fail closed")
+            .to_string();
         assert!(
             standalone_err.contains("Standalone") && standalone_err.contains(".p3d"),
             "unexpected standalone error: {standalone_err}"
@@ -1518,7 +1527,8 @@ ACDEFGHIKLMNPQRSTVWF
             limit: None,
             dms_id_filter: None,
         };
-        let vault_err = run_dms_scoring_benchmark(&vault_cfg, &DmsVaultBundle::default())
+        let vault_bundle = make_synthetic_vep_bundle(tmp.path());
+        let vault_err = run_dms_scoring_benchmark(&vault_cfg, &vault_bundle)
             .expect_err("Vault mode with --pdb-dir MUST fail closed")
             .to_string();
         assert!(

@@ -269,3 +269,171 @@ fn pvvep_msa_stage_ctx_intersects_candidate_and_universe_masks() {
     assert_eq!(univ_only.iter().collect::<Vec<_>>(), vec![3, 4, 5, 6]);
     assert!(PvvepMsaStageCtx::<LocalMmapStorage>::intersect_filtered_seqs(None, None).is_none());
 }
+
+fn build_tagged_disulfide_test_track(len: usize) -> pvault_core::epistasis::PerResidue3dSiteTrack {
+    use pvault_core::epistasis::{PerResidue3dSiteTrack, Residue3dSiteEntry};
+
+    let mut track = PerResidue3dSiteTrack {
+        entries: vec![Residue3dSiteEntry::default(); len],
+    };
+    track.entries[24].flags = Site1dFlags::DISULFIDE;
+    track.entries[24].disulfide_partner_pos1 = ConstructPos1::new(34);
+    track.entries[33].flags = Site1dFlags::DISULFIDE;
+    track.entries[33].disulfide_partner_pos1 = ConstructPos1::new(25);
+    track.entries[21].flags = Site1dFlags::DISULFIDE; // inter-chain half-cystine (partner = None)
+    track
+}
+
+#[test]
+fn batch_leaderboard_normalizes_tagged_parent_preserves_disulfide_locks_and_dedups_redox() {
+    use pvault_core::biophysics::{ConstructCompartmentIntent, DISULFIDE_BOND_H2_MONO_DA};
+    use pvault_core::epistasis::DISULFIDE_BREAK_MAX_COMPOSITE_BITS;
+
+    let tag = "MGSSHHHHHHSSGENLYFQG"; // 20-aa N-terminal His6-TEV cassette
+    let cargo = "MDEFCGHIKLMNPCRSTVWY"; // 20-aa cargo: Cys at cargo 5 & 14 (expressed 25 & 34)
+    let expressed = format!("{tag}{cargo}");
+    let expressed_res = residues_from_ascii(&expressed);
+    let land = synthetic_v5_landscape(cargo, true, true);
+    let track = build_tagged_disulfide_test_track(expressed_res.len());
+
+    let seqs = vec![
+        format!("wt_tagged:{expressed}"),
+        format!("c25a:{tag}MDEFAGHIKLMNPCRSTVWY"),
+        format!("c25a_c34a:{tag}MDEFAGHIKLMNPARSTVWY"),
+        format!("interchain_d22a:{tag}MAEFCGHIKLMNPCRSTVWY"),
+        format!("del_c25:{tag}MDEFGHIKLMNPCRSTVWY"),
+    ];
+    let query = ConstructAuditQuery {
+        intent: ConstructCompartmentIntent::Secreted,
+        ..ConstructAuditQuery::new(&expressed)
+    };
+    let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &seqs,
+        expressed_parent_residues: Some(&expressed_res),
+        site_track: Some(&track),
+        invalid_entry_indices: &[],
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch eval succeeds")
+    .expect("stays in ParentAnchored");
+    let by_label = |lbl: &str| {
+        entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .unwrap_or_else(|| panic!("missing entry {lbl}"))
+    };
+
+    // 1. Exact tagged WT scores 0.0 bits, 0.0 Da, 0 mutations.
+    let wt = by_label("wt_tagged");
+    assert_eq!(wt.status, BatchVariantStatus::Scored);
+    assert_eq!(
+        (wt.mutated_sites, wt.composite_score, wt.delta_mass_da),
+        (0, Some(0.0), Some(0.0))
+    );
+
+    // 2. Single disulfide break C25A receives expressed-frame penalty & Destabilizing3d + 1 H2 Da.
+    let c25a = by_label("c25a");
+    assert!(
+        c25a.composite_score
+            .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+    );
+    assert_eq!(
+        c25a.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+    assert!(
+        c25a.primary_edit
+            .as_deref()
+            .is_some_and(|p| p.contains("C25A"))
+    );
+    let expected_c_to_a = monoisotopic_mass_da_for_residues(&[Residue::A]).unwrap_or(0.0)
+        - monoisotopic_mass_da_for_residues(&[Residue::C]).unwrap_or(0.0);
+    assert!(
+        (c25a.delta_mass_da.expect("c25a dm") - (expected_c_to_a + DISULFIDE_BOND_H2_MONO_DA))
+            .abs()
+            < 1e-2
+    );
+
+    // 3. Double-partner disulfide break (C25A + C34A) deduplicates to 1 broken bond (+2.01565 Da).
+    let both = by_label("c25a_c34a");
+    let expected_both_dm = 2.0 * expected_c_to_a + DISULFIDE_BOND_H2_MONO_DA;
+    assert!((both.delta_mass_da.expect("double dm") - expected_both_dm).abs() < 1e-2);
+
+    // 4. Inter-chain disulfide flag (partner = None) contributes 0 intra-chain H2 redox delta.
+    let ic = by_label("interchain_d22a");
+    let expected_d_to_a = monoisotopic_mass_da_for_residues(&[Residue::A]).unwrap_or(0.0)
+        - monoisotopic_mass_da_for_residues(&[Residue::D]).unwrap_or(0.0);
+    assert!((ic.delta_mass_da.expect("interchain dm") - expected_d_to_a).abs() < 1e-2);
+
+    // 5. Deletion hitting C25 emits expressed-frame `del25` and applies disulfide penalty.
+    let del = by_label("del_c25");
+    assert_eq!(del.status, BatchVariantStatus::Scored);
+    assert!(
+        del.composite_score
+            .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+    );
+    assert!(
+        del.primary_edit
+            .as_deref()
+            .is_some_and(|p| p.contains("25"))
+    );
+}
+
+#[test]
+fn batch_leaderboard_classifies_empty_nucleotide_and_unaligned_outliers() {
+    let cargo = "MDEFGHIKLMNPQRSTVWYD";
+    let land = synthetic_v5_landscape(cargo, true, true);
+    let seqs = vec![
+        format!("wt:{cargo}"),
+        "empty:".to_owned(),
+        "dna_input:ATGCGTACGTAGCTAGCTAGCGATCGAT".to_owned(),
+        "unrelated:WWWWWWWWWWWWWWWWWWWW".to_owned(),
+    ];
+    let query = ConstructAuditQuery::new(cargo);
+    let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &seqs,
+        expressed_parent_residues: None,
+        site_track: None,
+        invalid_entry_indices: &[],
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch eval succeeds")
+    .expect("stays in ParentAnchored");
+
+    let by_label = |lbl: &str| {
+        entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .unwrap_or_else(|| panic!("missing entry {lbl}"))
+    };
+    assert_eq!(by_label("wt").status, BatchVariantStatus::Scored);
+    assert_eq!(by_label("wt").rank, Some(1));
+
+    let empty = by_label("empty");
+    assert_eq!(
+        empty.status,
+        BatchVariantStatus::Outlier(BatchOutlierKind::EmptySequence)
+    );
+    assert_eq!(empty.rank, None);
+    assert_eq!(empty.delta_mass_da, None);
+
+    let dna = by_label("dna_input");
+    assert_eq!(
+        dna.status,
+        BatchVariantStatus::Outlier(BatchOutlierKind::NucleotideLike)
+    );
+    assert_eq!(dna.rank, None);
+
+    let unrel = by_label("unrelated");
+    assert_eq!(
+        unrel.status,
+        BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
+    );
+    assert_eq!(unrel.rank, None);
+}

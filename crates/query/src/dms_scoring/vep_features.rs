@@ -5335,6 +5335,38 @@ mod tests {
             .collect()
     }
 
+    fn empty_test_dms_vault_bundle() -> DmsVaultBundle {
+        use crate::dms_scoring::{DmsScoringBackend, VepModalityPolicy};
+        use crate::service::MappedPvvepModel;
+        use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+        use std::sync::OnceLock;
+
+        static TEST_MODEL: OnceLock<Arc<MappedPvvepModel>> = OnceLock::new();
+        let model = Arc::clone(TEST_MODEL.get_or_init(|| {
+            let tmp = tempfile::tempdir().expect("tempdir for synthetic pvvep05");
+            let path = tmp.path().join("test_stub.pvvep");
+            let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+                num_members_3d: 1,
+                num_members_evo: 1,
+                hidden_dim: 16,
+                s3d_num_layers: 1,
+                evo_num_layers: 1,
+                k_neighbors: 4,
+                partner_k_neighbors: 2,
+                evo_use_gauss_dca_skip: false,
+                seed: 0x5EED_0505,
+                ..SyntheticPvvep05Spec::default()
+            });
+            std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
+            Arc::new(MappedPvvepModel::open(&path).expect("mmap synthetic pvvep05"))
+        }));
+        DmsVaultBundle::new(DmsScoringBackend::NeuralPvvep {
+            model,
+            modality: VepModalityPolicy::Auto,
+            indel_mode: None,
+        })
+    }
+
     #[test]
     fn shell0_anchor_policy_excludes_anchor_row0_at_inference() {
         let l = 20usize;
@@ -5700,7 +5732,7 @@ mod tests {
                 &anchor,
                 None,
                 None,
-                &DmsVaultBundle::default(),
+                &empty_test_dms_vault_bundle(),
                 &mut scratch
             )
             .is_none()
@@ -5710,7 +5742,7 @@ mod tests {
         // and preserves real CSR insertions into `ins_rate` (channel 3).
         let bundle = DmsVaultBundle {
             primary_vault: Some(reader),
-            ..DmsVaultBundle::default()
+            ..empty_test_dms_vault_bundle()
         };
         let phylo = extract_vault_phylo_msa_for_vep(&anchor, None, None, &bundle, &mut scratch)
             .expect("Mode B multi-cluster VEP MSA extraction succeeds");
@@ -5872,7 +5904,7 @@ mod tests {
             &wt,
         );
         let giant =
-            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &entry, &wt, false)
+            resolve_giant_vep_assay_3d(&cfg, &empty_test_dms_vault_bundle(), &entry, &wt, false)
                 .expect("giant partial-length multi-domain PDB MUST resolve cleanly");
         assert_eq!(giant.fragments.len(), 1);
         let frag = &giant.fragments[0];
@@ -5959,7 +5991,7 @@ mod tests {
             &wt,
         );
         let giant =
-            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &entry, &wt, false)
+            resolve_giant_vep_assay_3d(&cfg, &empty_test_dms_vault_bundle(), &entry, &wt, false)
                 .expect("pipe-delimited multi-PDB giant resolution succeeds");
         assert_eq!(giant.fragments.len(), 3);
 
@@ -6088,7 +6120,7 @@ mod tests {
         };
         let bundle = DmsVaultBundle {
             p3d: Some(p3d),
-            ..DmsVaultBundle::default()
+            ..empty_test_dms_vault_bundle()
         };
         let entry = test_manifest_entry("BRCA2_HUMAN_Erwood_2022", Some("P51587"), None, &wt);
 
@@ -6192,8 +6224,14 @@ mod tests {
             &wt,
         );
         assert!(
-            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &bad_entry, &wt, false)
-                .is_none()
+            resolve_giant_vep_assay_3d(
+                &cfg,
+                &empty_test_dms_vault_bundle(),
+                &bad_entry,
+                &wt,
+                false
+            )
+            .is_none()
         );
 
         // 6. Valid PDB covering only [0..400) degrades cleanly to None on uncovered window [1000..2600),
@@ -6218,13 +6256,19 @@ mod tests {
             &wt,
         );
         assert!(
-            resolve_giant_vep_assay_3d(&cfg, &DmsVaultBundle::default(), &partial_entry, &wt, true)
-                .is_none(),
+            resolve_giant_vep_assay_3d(
+                &cfg,
+                &empty_test_dms_vault_bundle(),
+                &partial_entry,
+                &wt,
+                true
+            )
+            .is_none(),
             "force_msa_only MUST strictly return None"
         );
         let partial_giant = resolve_giant_vep_assay_3d(
             &cfg,
-            &DmsVaultBundle::default(),
+            &empty_test_dms_vault_bundle(),
             &partial_entry,
             &wt,
             false,

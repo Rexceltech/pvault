@@ -259,6 +259,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     spec.pass1_reuse_provenance,
                     spec.cluster_hits,
                 ),
+                universe_mask: self.universe_mask(),
                 primary_3d: resolved.primary_3d.as_deref(),
                 afdb_disorder_3d: afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
             })

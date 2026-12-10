@@ -1401,7 +1401,7 @@ pub(super) fn pct_id_from_counts(exact: usize, total: usize) -> f32 {
 
 #[inline]
 #[must_use]
-fn min_batch_aligned_cols(ref_span_len: usize) -> u16 {
+pub fn min_batch_aligned_cols(ref_span_len: usize) -> u16 {
     u16::try_from((ref_span_len / 4).clamp(1, 20)).unwrap_or(20)
 }
 

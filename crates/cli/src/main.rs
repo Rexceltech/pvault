@@ -1162,10 +1162,6 @@ impl From<CliVepIndelMode> for pvault_query::dms_scoring::VepIndelScoringMode {
 }
 
 #[derive(Args, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Independent clap CLI boolean flags (--allow-no-vep, --msa-only, --3d-only, --json)"
-)]
 pub(crate) struct ScoreDmsArgs {
     /// Evaluation mode (`standalone` = external `.a2m` + `.pdb`, `vault` = live `.pvault` + `.p3d`)
     #[arg(long, value_enum)]
@@ -1206,9 +1202,6 @@ pub(crate) struct ScoreDmsArgs {
     /// Optional `.p3d` structure vault override (for `--mode vault` only; forbidden in `--mode standalone`)
     #[arg(long = "p3d-vault")]
     pub(crate) p3d_override: Option<PathBuf>,
-    /// Explicitly disable fail-closed `PVVEP05` neural VEP model loading and fall back to analytical MSA scoring (env: `PVAULT_ALLOW_NO_VEP=1`)
-    #[arg(long)]
-    pub(crate) allow_no_vep: bool,
     /// Force `MSA_ONLY` regime when `PVVEP05` / `PVVEP01` is active (opens zero 3D structure files)
     #[arg(long = "msa-only")]
     pub(crate) msa_only: bool,
