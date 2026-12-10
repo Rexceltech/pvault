@@ -582,3 +582,87 @@ fn build_v5_landscape_applies_boltz_wt_gamma0_once_matching_vep_parity() {
         "sanity check: double-applied boltz_wt_gamma0=0.25 must be measurably distinct"
     );
 }
+
+#[test]
+fn mixed_unmodeled_3d_and_msa_overhang_masks_prevent_score_leakage() {
+    let mut land = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, true);
+    // Pos 0: modeled 3D + MSA covered.
+    // Pos 1: unmodeled 3D gap (`alpha_3d[1] = 0.0`, `ref_to_atom[1] = None`), but carries
+    //        fabricated non-zero `s_3d_tilde[1]` and a non-zero `j_ij` coupling to pos 0!
+    // Pos 2: 3D-covered, MSA-uncovered overhang (`msa_col_covered[2] = false`, `alpha_3d[2] > 0`,
+    //        `beta_evo[2] > 0`, fabricated non-zero `s_msa_tilde[2]`).
+    land.ref_to_atom[1] = None;
+    land.msa_col_covered[2] = false;
+    if let LandscapeNeuralOutput::V5(ref mut fused) = land.neural {
+        fused.alpha_3d[1] = 0.0;
+        fused.beta_evo[1] = 1.0;
+        fused.alpha_3d[2] = 1.0;
+        fused.beta_evo[2] = 0.5;
+        if let Some(ref mut s3d) = fused.s_3d_tilde {
+            s3d[1][0] = -5.0; // fabricated unmodeled 3D score that MUST NOT leak
+        }
+        if let Some(ref mut smsa) = fused.s_msa_tilde {
+            smsa[2][0] = 3.5; // fabricated empty-MSA score that MUST NOT leak
+        }
+        fused.fused_single_de[2][0] = 1.2;
+        // Inject a strong synthetic 3D pairwise edge (0 <-> 1) to verify epistasis filtering.
+        let l = fused.seq_len;
+        let mut s3d_tower = empty_tower_output(l);
+        s3d_tower.k_neighbors = 1;
+        s3d_tower.graph.k_neighbors = 1;
+        s3d_tower.graph.nbr_idx = vec![0u32; l];
+        s3d_tower.graph.edge_mask = vec![false; l];
+        s3d_tower.graph.has_3d_edge = vec![false; l];
+        s3d_tower.graph.rev_edge_slot = vec![-1i16; l];
+        s3d_tower.graph.apc_mi_val = vec![0.0_f32; l];
+        s3d_tower.j_ij = vec![0.0_f32; l * 400];
+        s3d_tower.graph.nbr_idx[0] = 1;
+        s3d_tower.graph.edge_mask[0] = true;
+        s3d_tower.graph.nbr_idx[1] = 0;
+        s3d_tower.graph.edge_mask[1] = true;
+        s3d_tower.j_ij[0..400].fill(-9.0);
+        s3d_tower.j_ij[400..800].fill(-9.0);
+        fused.struct3d = Some(s3d_tower);
+
+        // 1. `struct3d_single_de_nats` must zero out the unmodeled (`alpha_3d[1] == 0.0`) row.
+        let ddg = fused.struct3d_single_de_nats().expect("ddg matrix");
+        assert!(ddg[1].iter().all(|&v| v == 0.0));
+        assert!(ddg[0][0] != 0.0);
+    }
+
+    // 2. Mixed `[modeled=0, unmodeled=1]` double mutant MUST match `[modeled=0]` `struct3d_delta_e`
+    //    bit-for-bit (zero single-site or pairwise epistasis leakage from unmodeled site 1).
+    let single_0 = land.score_substitutions(&[(0, 0)]).expect("single pos 0");
+    let mixed_01 = land
+        .score_substitutions(&[(0, 0), (1, 0)])
+        .expect("mixed pos 0+1");
+    assert_eq!(
+        mixed_01.struct3d_delta_e.map(f32::to_bits),
+        single_0.struct3d_delta_e.map(f32::to_bits),
+        "unmodeled 3D site must never leak into struct3d_delta_e"
+    );
+
+    // 3. 3D-covered, MSA-uncovered overhang at pos 2 MUST suppress `evo_indep_bits`/`evo_total_bits`
+    //    and clamp to `<= 0.0` (not fabricated empty-MSA `evo_tot = +3.5`) when cofactor-blind.
+    let overhang = land.score_substitutions(&[(2, 0)]).expect("overhang pos 2");
+    assert_eq!(overhang.evo_indep_bits, None);
+    assert_eq!(overhang.evo_total_bits, None);
+    assert!(overhang.struct3d_delta_e.is_some());
+
+    land.cofactor_blind_atom_mask[2] = true;
+    let overhang_blind = land
+        .score_substitutions(&[(2, 0)])
+        .expect("cofactor-blind overhang pos 2");
+    assert_eq!(overhang_blind.evo_indep_bits, None);
+    assert_eq!(overhang_blind.evo_total_bits, None);
+    assert!(
+        overhang_blind.delta_e_total <= 0.0,
+        "cofactor-blind 3D overhang must clamp delta_e_total <= 0.0, got {}",
+        overhang_blind.delta_e_total
+    );
+    assert!(
+        overhang_blind.struct3d_delta_e.is_some_and(|v| v <= 0.0),
+        "cofactor-blind 3D overhang must clamp struct3d_delta_e <= 0.0, got {:?}",
+        overhang_blind.struct3d_delta_e
+    );
+}

@@ -159,6 +159,15 @@ pub struct Pvvep05DecomposedVariantScore {
     pub struct3d_total_nats: Option<f64>,
 }
 
+#[derive(Copy, Clone)]
+struct TowerDecompView<'a> {
+    tilde: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
+    tower: Option<&'a Pvvep05TowerOutput>,
+    sigma: Option<f32>,
+    site_weights: &'a [f32],
+    active_mask: Option<&'a [bool]>,
+}
+
 impl Pvvep05FusedOutput {
     /// Computes the strictly positive per-protein reference scale `sigma_ref_nats` converting
     /// unit-RMS fused scores back to natural log-odds units (`INV-VEP-CALIBRATION-UNITS-1`).
@@ -233,23 +242,41 @@ impl Pvvep05FusedOutput {
 
     fn tower_unscaled_nats_decomp(
         &self,
-        tilde: Option<&[[f32; NUM_AA_CHANNELS]]>,
-        tower: Option<&Pvvep05TowerOutput>,
-        sigma: Option<f32>,
+        view: TowerDecompView<'_>,
         wt_aa_u8: &[u8],
         dedup: &[(usize, u8)],
     ) -> Option<(f64, f64)> {
-        let (s_tilde, sig) = (tilde?, sigma?);
+        let (s_tilde, sig) = (view.tilde?, view.sigma?);
         let sig_eff = f64::from(sig.max(self.rms_min_scale));
-        let indep_nats: f64 = dedup
+        let is_active = |pos: usize| -> bool {
+            view.site_weights.get(pos).copied().unwrap_or(0.0) > 0.0
+                && view
+                    .active_mask
+                    .is_none_or(|m| m.get(pos).copied().unwrap_or(false))
+        };
+        if let &[(pos, aa)] = dedup {
+            if !is_active(pos) {
+                return None;
+            }
+            let v = f64::from(s_tilde[pos][usize::from(aa)]) * sig_eff;
+            return Some((v, v));
+        }
+        let active: Vec<(usize, u8)> = dedup
+            .iter()
+            .copied()
+            .filter(|&(pos, _)| is_active(pos))
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let indep_nats: f64 = active
             .iter()
             .map(|&(pos, aa)| f64::from(s_tilde[pos][usize::from(aa)]) * sig_eff)
             .sum();
-        let epi_nats = if dedup.len() >= 2
-            && let Some(t) = tower
+        let epi_nats = if active.len() >= 2
+            && let Some(t) = view.tower
         {
-            let ones = vec![1.0_f32; self.seq_len];
-            tower_multi_mutant_epistasis_f64(t, 1.0, 1.0, &ones, wt_aa_u8, dedup)
+            tower_multi_mutant_epistasis_f64(t, 1.0, 1.0, None, wt_aa_u8, &active)
         } else {
             0.0
         };
@@ -264,6 +291,20 @@ impl Pvvep05FusedOutput {
         &self,
         wt_aa_u8: &[u8],
         mutations: &[(usize, u8)],
+    ) -> Pvvep05DecomposedVariantScore {
+        self.score_substitutions_decomposed_with_masks(wt_aa_u8, mutations, None)
+    }
+
+    /// Evaluates single- or uncapped multi-mutant substitutions with per-tower active-site masking
+    /// (`alpha_3d > 0.0` for `Struct3dTowerV3`, `beta_evo > 0.0` + optional `msa_active_mask` for
+    /// `EvoTowerV4`) so unmodeled 3D gaps and MSA-uncovered overhangs never leak fabricated tower
+    /// scores (`INV-VEP-CALIBRATION-UNITS-1`, `INV-SCI-EXTERNAL-ORACLE-1`).
+    #[must_use]
+    pub fn score_substitutions_decomposed_with_masks(
+        &self,
+        wt_aa_u8: &[u8],
+        mutations: &[(usize, u8)],
+        msa_active_mask: Option<&[bool]>,
     ) -> Pvvep05DecomposedVariantScore {
         let dedup = self.dedup_valid_substitutions(wt_aa_u8, mutations);
         if dedup.is_empty() {
@@ -286,7 +327,7 @@ impl Pvvep05FusedOutput {
                     s3d,
                     sig,
                     self.rms_min_scale,
-                    &self.alpha_3d,
+                    Some(&self.alpha_3d),
                     wt_aa_u8,
                     &dedup,
                 );
@@ -296,7 +337,7 @@ impl Pvvep05FusedOutput {
                     evo,
                     sig,
                     self.rms_min_scale,
-                    &self.beta_evo,
+                    Some(&self.beta_evo),
                     wt_aa_u8,
                     &dedup,
                 );
@@ -306,9 +347,13 @@ impl Pvvep05FusedOutput {
         let delta_e_epistatic_bits = epi_rms * scale_bits;
         let (evo_indep_bits, evo_total_bits) = self
             .tower_unscaled_nats_decomp(
-                self.s_msa_tilde.as_deref(),
-                self.evo.as_ref(),
-                self.sigma_evo,
+                TowerDecompView {
+                    tilde: self.s_msa_tilde.as_deref(),
+                    tower: self.evo.as_ref(),
+                    sigma: self.sigma_evo,
+                    site_weights: &self.beta_evo,
+                    active_mask: msa_active_mask,
+                },
                 wt_aa_u8,
                 &dedup,
             )
@@ -320,9 +365,13 @@ impl Pvvep05FusedOutput {
             });
         let struct3d_total_nats = self
             .tower_unscaled_nats_decomp(
-                self.s_3d_tilde.as_deref(),
-                self.struct3d.as_ref(),
-                self.sigma_3d,
+                TowerDecompView {
+                    tilde: self.s_3d_tilde.as_deref(),
+                    tower: self.struct3d.as_ref(),
+                    sigma: self.sigma_3d,
+                    site_weights: &self.alpha_3d,
+                    active_mask: None,
+                },
                 wt_aa_u8,
                 &dedup,
             )
@@ -340,13 +389,16 @@ impl Pvvep05FusedOutput {
 
     /// Materializes per-residue raw nat-scale `Struct3dTowerV3` `[L, 20]` ΔΔG matrix
     /// (`s_3d_tilde[i][a] * sigma_3d`, exact nats) for `ProssVepGuidance` and 3D indel info
-    /// (`INV-VEP-CALIBRATION-UNITS-1`).
+    /// (`INV-VEP-CALIBRATION-UNITS-1`), zeroing unmodeled/IDR-gated (`alpha_3d[i] <= 0.0`) rows.
     #[must_use]
     pub fn struct3d_single_de_nats(&self) -> Option<Vec<[f32; NUM_AA_CHANNELS]>> {
         let s3 = self.s_3d_tilde.as_ref()?;
         let sig = self.sigma_3d?.max(self.rms_min_scale);
         let mut out = vec![[0.0_f32; NUM_AA_CHANNELS]; self.seq_len];
-        for (dst, src) in out.iter_mut().zip(s3.iter()) {
+        for (i, (dst, src)) in out.iter_mut().zip(s3.iter()).enumerate() {
+            if self.alpha_3d.get(i).copied().unwrap_or(0.0) <= 0.0 {
+                continue;
+            }
             for a in 0..NUM_AA_CHANNELS {
                 dst[a] = src[a] * sig;
             }
@@ -5002,12 +5054,13 @@ fn tower_multi_mutant_epistasis_f64(
     tower: &Pvvep05TowerOutput,
     sigma: f32,
     rms_min_scale: f32,
-    site_weights: &[f32],
+    site_weights: Option<&[f32]>,
     wt_aa_u8: &[u8],
     dedup: &[(usize, u8)],
 ) -> f64 {
     let k = tower.k_neighbors;
     let inv_sigma = 1.0_f64 / f64::from(sigma.max(rms_min_scale));
+    let weight_at = |pos: usize| site_weights.map_or(1.0_f64, |w| f64::from(w[pos]));
     let mut epistasis = 0.0_f64;
 
     // Local Potts pairwise epistasis (symmetric midpoint weight w_ij = 0.5*(w_i + w_j))
@@ -5018,7 +5071,7 @@ fn tower_multi_mutant_epistasis_f64(
         }
         let w_i = usize::from(w_i_u8);
         let m_i = usize::from(m_i_u8);
-        let alpha_i = f64::from(site_weights[pos_i]);
+        let alpha_i = weight_at(pos_i);
         let row_e = pos_i * k;
         for s in 0..k {
             if !tower.graph.edge_mask[row_e + s] {
@@ -5034,7 +5087,7 @@ fn tower_multi_mutant_epistasis_f64(
             }
             let w_j = usize::from(w_j_u8);
             let m_j = usize::from(m_j_u8);
-            let w_ij = f64::midpoint(alpha_i, f64::from(site_weights[pos_j]));
+            let w_ij = f64::midpoint(alpha_i, weight_at(pos_j));
             if w_ij == 0.0_f64 {
                 continue;
             }
@@ -5065,7 +5118,7 @@ fn tower_multi_mutant_epistasis_f64(
                 if usize::from(wt_u8) >= NUM_AA_CHANNELS || usize::from(alt_u8) >= NUM_AA_CHANNELS {
                     continue;
                 }
-                let w_p = f64::from(site_weights[pos]);
+                let w_p = weight_at(pos);
                 let dw = f64::from(hop.w[(pos * NUM_AA_CHANNELS + usize::from(alt_u8)) * r + m])
                     - f64::from(hop.w[(pos * NUM_AA_CHANNELS + usize::from(wt_u8)) * r + m]);
                 dw_sum += dw;
@@ -5118,8 +5171,7 @@ pub fn score_pvvep05_tower_multi_mutant_unscaled(
     if dedup.len() == 1 {
         return total;
     }
-    let ones = vec![1.0_f32; tower.seq_len];
-    total + tower_multi_mutant_epistasis_f64(tower, 1.0_f32, 1.0_f32, &ones, wt_aa_u8, &dedup)
+    total + tower_multi_mutant_epistasis_f64(tower, 1.0_f32, 1.0_f32, None, wt_aa_u8, &dedup)
 }
 
 /// Exact fused multi-mutant Potts + Global Hopfield scorer for arbitrary `D1, D2, D3, D4, D5+`
@@ -5167,7 +5219,7 @@ pub fn score_pvvep05_multi_mutant(
             s3d,
             sig,
             fused.rms_min_scale,
-            &fused.alpha_3d,
+            Some(&fused.alpha_3d),
             wt_aa_u8,
             &dedup,
         );
@@ -5177,7 +5229,7 @@ pub fn score_pvvep05_multi_mutant(
             evo,
             sig,
             fused.rms_min_scale,
-            &fused.beta_evo,
+            Some(&fused.beta_evo),
             wt_aa_u8,
             &dedup,
         );

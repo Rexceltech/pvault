@@ -434,11 +434,15 @@ impl PvvepProteinLandscape {
     fn eval_raw_substitution_score(
         &self,
         mutations: &[(usize, u8)],
+        covered_msa_count: usize,
+        covered_3d_count: usize,
     ) -> Pvvep05DecomposedVariantScore {
         match &self.neural {
-            LandscapeNeuralOutput::V5(fused) => {
-                fused.score_substitutions_decomposed(&self.wt_aa, mutations)
-            }
+            LandscapeNeuralOutput::V5(fused) => fused.score_substitutions_decomposed_with_masks(
+                &self.wt_aa,
+                mutations,
+                self.has_evo().then_some(self.msa_col_covered.as_slice()),
+            ),
             LandscapeNeuralOutput::V1 {
                 potts,
                 single_de,
@@ -457,13 +461,14 @@ impl PvvepProteinLandscape {
                 let epi_nats = total_nats - indep_nats;
                 let indep_bits = indep_nats * core::f64::consts::LOG2_E;
                 let epi_bits = epi_nats * core::f64::consts::LOG2_E;
+                let emit_evo = *has_evo && !*has_3d && covered_msa_count > 0;
                 Pvvep05DecomposedVariantScore {
                     delta_e_indep_bits: indep_bits,
                     delta_e_epistatic_bits: epi_bits,
                     delta_e_total_bits: indep_bits + epi_bits,
-                    evo_indep_bits: (*has_evo && !*has_3d).then_some(indep_bits),
-                    evo_total_bits: (*has_evo && !*has_3d).then_some(indep_bits + epi_bits),
-                    struct3d_total_nats: (*has_3d).then_some(total_nats),
+                    evo_indep_bits: emit_evo.then_some(indep_bits),
+                    evo_total_bits: emit_evo.then_some(indep_bits + epi_bits),
+                    struct3d_total_nats: (*has_3d && covered_3d_count > 0).then_some(total_nats),
                 }
             }
         }
@@ -530,7 +535,7 @@ impl PvvepProteinLandscape {
             return None;
         }
 
-        let raw = self.eval_raw_substitution_score(mutations);
+        let raw = self.eval_raw_substitution_score(mutations, covered_msa_count, covered_3d_count);
         if !raw.delta_e_total_bits.is_finite() {
             return None;
         }
@@ -567,9 +572,11 @@ impl PvvepProteinLandscape {
         let mut delta_e_indep = Self::f64_to_clean_f32(raw.delta_e_indep_bits);
         let mut delta_e_epistatic = Self::f64_to_clean_f32(raw.delta_e_epistatic_bits);
         let mut delta_e_total = Self::f64_to_clean_f32(raw.delta_e_total_bits);
+        let has_active_evo =
+            self.has_evo() && covered_msa_count > 0 && raw.evo_total_bits.is_some();
         if any_cofactor_blind {
             Self::clamp_cofactor_blind_scores(
-                self.has_evo(),
+                has_active_evo,
                 &raw,
                 &mut struct3d_nats,
                 &mut delta_e_indep,
