@@ -405,6 +405,33 @@ struct JointAlignSummaryInputs<'a> {
     w_3di: i32,
 }
 
+/// Canonical gapped alignment percent identity (`floor(exact_matches * 100 / gapped_aln_cols)`),
+/// strictly `< 100` whenever `gapped_aln_cols > exact_matches` (any internal insertion, deletion,
+/// or mismatch; `INV-W10-4`).
+#[inline]
+#[must_use]
+pub const fn gapped_alignment_pct_id(exact_matches: usize, gapped_aln_cols: usize) -> u8 {
+    if gapped_aln_cols == 0 {
+        return 0;
+    }
+    let scaled = exact_matches.saturating_mul(100) / gapped_aln_cols;
+    if scaled >= 100 {
+        if exact_matches < gapped_aln_cols {
+            99
+        } else {
+            100
+        }
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "scaled < 100 fits strictly within u8 (0..=99)"
+        )]
+        {
+            scaled as u8
+        }
+    }
+}
+
 fn finalize_joint_alignment(
     score: i32,
     aligned_pairs: Vec<(u16, u16)>,
@@ -436,10 +463,13 @@ fn finalize_joint_alignment(
         }
     }
 
+    let gapped_aln_cols = clipped_cigar.as_ref().map_or(aligned_cols, |c| {
+        usize::try_from(c.aln_len)
+            .unwrap_or(aligned_cols)
+            .max(aligned_cols)
+    });
     let raw_pct_1d = if has_1d_seqs {
-        (matches_1d * 100)
-            .checked_div(aligned_cols)
-            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100))
+        gapped_alignment_pct_id(matches_1d, gapped_aln_cols)
     } else {
         0
     };

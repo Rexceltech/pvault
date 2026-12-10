@@ -1167,9 +1167,9 @@ fn is_fragment_or_degraded_centroid_relative_to(
     }
     let exact_cov = effective_fragment_guard_cov_pct(exact_hit, mature_span);
     let top_cov = effective_fragment_guard_cov_pct(syncmer_top, mature_span);
-    exact_cov.saturating_add(FRAGMENT_GUARD_COV_LOSS_PP) < top_cov
-        || (exact_cov < FRAGMENT_GUARD_EXACT_MIN_COV
-            && top_cov >= FRAGMENT_GUARD_SYNCMER_INTACT_COV)
+    exact_cov < FRAGMENT_GUARD_EXACT_MIN_COV
+        && (exact_cov.saturating_add(FRAGMENT_GUARD_COV_LOSS_PP) < top_cov
+            || top_cov >= FRAGMENT_GUARD_SYNCMER_INTACT_COV)
 }
 
 /// Shifts every `cargo_chain`-frame [`pvault_query::reader::TransitiveClusterHit`]'s `query_span`
@@ -1562,9 +1562,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
         match scar {
             pvault_core::biophysics::NProteaseP1PrimeScar::None => false,
-            pvault_core::biophysics::NProteaseP1PrimeScar::BlockedPro => {
-                slice[0] == Residue::P && slice[1] == Residue::M
-            }
+            pvault_core::biophysics::NProteaseP1PrimeScar::BlockedPro => slice[0] == Residue::P,
             pvault_core::biophysics::NProteaseP1PrimeScar::CleavableNonGs => true,
         }
     }
@@ -1590,6 +1588,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 ExactMemberMatchFrame::NTermCassetteShifted,
                 &residues[1..],
             );
+            push_n_term_cloning_scar_probes(&mut variants, &residues[1..]);
         }
         // P0-3 (`INV-W6-ANCHOR-PREC-2`): When Stage-0 cargo normalization stripped an N-terminal
         // synthetic cassette (e.g., `N-His6-TEV-GS`, `N-His6-TEV-GHM`, or `N-His6-TEV-G` missing
@@ -1616,6 +1615,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     ExactMemberMatchFrame::NTermCassetteShifted,
                     &core_slice[1..],
                 );
+                push_n_term_cloning_scar_probes(&mut variants, &core_slice[1..]);
             }
             if core_s0 > 0 {
                 push_n_term_cloning_scar_probes(&mut variants, core_slice);

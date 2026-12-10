@@ -183,11 +183,42 @@ const COMPOSITE_PDB_NOVELTY_COV_FLOOR_PCT: u8 = 80;
 /// 4. Monomer `HomologTemplateKnown` with verified `>= 80%` composite PDB coverage across `>= 2`
 ///    high-identity experimental domains (`gfp_linker_ubq`): rewrites `novelty_note` to report
 ///    composite multi-domain PDB coverage without contradicting `MULTIDOMAIN_COMPOSITE_3D_PROJECTION`.
+fn try_downgrade_excised_already_solved(
+    stoichiometry: crate::ComplexStoichiometryKind,
+    valid_summaries: &[crate::ChainEvaluatedSummary],
+    novelty_eval: &mut PdbNoveltyEvaluation,
+) -> bool {
+    if novelty_eval.novelty_status != ConstructNoveltyStatus::AlreadySolved
+        || !valid_summaries
+            .iter()
+            .any(|s| s.has_excised_active_site_or_disulfide)
+    {
+        return false;
+    }
+    let tpl_label = novelty_eval.shared_pdb_assemblies.first().map_or_else(
+        || "experimental PDB template".to_owned(),
+        |a| format!("PDB {}", a.pdb_id),
+    );
+    novelty_eval.novelty_status = if stoichiometry.is_multimer() {
+        ConstructNoveltyStatus::HomologComplexKnown
+    } else {
+        ConstructNoveltyStatus::HomologTemplateKnown
+    };
+    novelty_eval.novelty_note = format!(
+        "Construct disrupts a conserved active-site/metal-coordinating residue or disulfide partner present in {tpl_label}; downgraded from AlreadySolved to homologous reference template."
+    );
+    true
+}
+
 pub(crate) fn reconcile_post_stage2_novelty(
     stoichiometry: crate::ComplexStoichiometryKind,
     valid_summaries: &[crate::ChainEvaluatedSummary],
     novelty_eval: &mut PdbNoveltyEvaluation,
 ) {
+    if try_downgrade_excised_already_solved(stoichiometry, valid_summaries, novelty_eval) {
+        return;
+    }
+
     if stoichiometry.is_multimer() {
         if novelty_eval.novelty_status == ConstructNoveltyStatus::HomologComplexKnown
             && let Some(denom_clause) = novelty_eval.homolog_denom_clause.as_deref()
@@ -274,10 +305,9 @@ pub(crate) fn reconcile_post_stage2_novelty(
     }
 }
 
-/// Minimum 1D sequence identity (`80%`) on both subunits required for a shared PDB assembly to
-/// qualify as a verified membrane co-complex bridging a soluble accessory partner to a TM-positive
-/// subunit (`INV-AUDIT-ADT-TRUST-7`).
-const VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID: u8 = 80;
+/// SSOT verified co-complex minimum 1D identity (`80%`, `INV-AUDIT-ADT-TRUST-7`, `INV-W10-8`)
+/// shared across compartment rescue, membrane co-complex bridging, and interface burial.
+use super::VERIFIED_COCOMPLEX_MIN_PCT_ID as VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID;
 
 /// Returns canonical 1-based chain IDs of unique 0-TM soluble chains in a `Membrane`-intent
 /// multimer that are NOT bridged to a TM-positive partner by a verified PDB co-complex

@@ -160,8 +160,8 @@ pub struct MutationalEffectClassInput {
 /// `AUDIT-KI-14`, `Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`).
 ///
 /// Ordered from most severe to most favorable (`Destabilizing3d < EvolutionarilyIntolerant <
-/// CovalentPtmGap < DiscordantMsa3d < Unmodeled3d < NearlyNeutral < Beneficial`) so `.min()`
-/// preserves the worst deleterious/caution classification.
+/// MsaDisfavoredUnmodeled3d < CovalentPtmGap < DiscordantMsa3d < Unmodeled3d < NearlyNeutral <
+/// Beneficial`) so `.min()` preserves the worst deleterious/caution classification.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -172,28 +172,34 @@ pub enum MutationalEffectClass {
     #[serde(rename = "destabilizing_3d")]
     Destabilizing3d = 1,
     /// $\Delta E < -1.0$ driven by evolutionary conservation / MSA constraint without confirmed 3D
-    /// fold unfolding (`PvvepEvoOnly`, `AnalyticalMsaFallback`, or `struct3d_delta_e >= -1.0` /
-    /// `None`, e.g., catalytic/DNA-contact or metal-binding residues).
+    /// fold unfolding (`PvvepEvoOnly`, `AnalyticalMsaFallback`, or modeled `struct3d_delta_e >= -1.0`,
+    /// e.g., catalytic/DNA-contact or metal-binding residues).
     EvolutionarilyIntolerant = 2,
+    /// $\Delta E < -1.0$ in an unmodeled 3D backbone gap / IDR (`struct3d_delta_e == None` under
+    /// active 3D scoring, without a hard disulfide or metal-ligand lock): reflects cross-species
+    /// MSA conservation only (3D structure and human population allele frequency / clinical
+    /// pathogenicity are not evaluated).
+    #[serde(rename = "msa_disfavored_unmodeled_3d")]
+    MsaDisfavoredUnmodeled3d = 3,
     /// Mutation hits a covalent post-translational modification / chromophore backbone gap
     /// (e.g., GFP-family `[STG]YG` triad cyclized into `HETATM CRO`) without confirmed 3D
     /// unfolding at a modeled co-mutated site.
-    CovalentPtmGap = 3,
+    CovalentPtmGap = 4,
     /// Evolutionary MSA and 3D structure scoring disagree sharply in direction:
     /// either MSA is neutral/stabilizing (`>= -0.5`) while fixed-backbone 3D imposes a bounded
     /// steric clash (`< -1.0`, `composite_score >= -2.0`), or MSA is strongly intolerant (`< -1.0`)
     /// while ligand-blind apo 3D is favorable (`> 0.5`, pulling `composite_score >= -1.0`)
     /// without a hard disulfide/metal structural lock.
     #[serde(rename = "discordant_msa_3d")]
-    DiscordantMsa3d = 4,
+    DiscordantMsa3d = 5,
     /// Active 3D scoring encountered a general unmodeled 3D backbone gap on a mutated site while
     /// MSA alone did not establish evolutionary intolerance (`-1.0 <= composite_score <= 0.5`).
     #[serde(rename = "unmodeled_3d")]
-    Unmodeled3d = 5,
+    Unmodeled3d = 6,
     /// $-1.0 \le \Delta E \le +0.5$: tolerated / nearly neutral polymorphism.
-    NearlyNeutral = 6,
+    NearlyNeutral = 7,
     /// $\Delta E > +0.5$: reversion toward clade consensus / predicted beneficial.
-    Beneficial = 7,
+    Beneficial = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<MutationalEffectClass>() == 1);
@@ -268,6 +274,11 @@ impl MutationalEffectClass {
         if inp.composite_score < -1.0 {
             if inp.fitness_source == FitnessSource::Pvvep3dOnly {
                 Self::Destabilizing3d
+            } else if inp.guards.has_unmodeled_3d_gap()
+                && !inp.guards.hits_metal_ligand()
+                && finite_3d.is_none()
+            {
+                Self::MsaDisfavoredUnmodeled3d
             } else {
                 Self::EvolutionarilyIntolerant
             }
@@ -318,8 +329,8 @@ impl MutationalEffectClass {
     }
 
     /// Returns `true` iff this class is confirmed deleterious (`Destabilizing3d` or
-    /// `EvolutionarilyIntolerant`). Honesty/caution classes (`CovalentPtmGap`, `DiscordantMsa3d`,
-    /// `Unmodeled3d`) return `false`.
+    /// `EvolutionarilyIntolerant`). Epistemic caution classes (`MsaDisfavoredUnmodeled3d`,
+    /// `CovalentPtmGap`, `DiscordantMsa3d`, `Unmodeled3d`) return `false`.
     #[inline]
     #[must_use]
     pub const fn is_deleterious(self) -> bool {
@@ -333,6 +344,7 @@ impl MutationalEffectClass {
         match self {
             Self::Destabilizing3d => "destabilizing_3d",
             Self::EvolutionarilyIntolerant => "evolutionarily_intolerant",
+            Self::MsaDisfavoredUnmodeled3d => "msa_disfavored_unmodeled_3d",
             Self::CovalentPtmGap => "covalent_ptm_gap",
             Self::DiscordantMsa3d => "discordant_msa_3d",
             Self::Unmodeled3d => "unmodeled_3d",

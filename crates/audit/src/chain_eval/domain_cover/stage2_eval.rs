@@ -400,6 +400,14 @@ impl MultiDomainFitnessAccumulator {
             .summary
             .fitness_source
             .unwrap_or(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback);
+        let global_guards = if self.worst_mutated_tier
+            == Some(MutationalEffectClass::MsaDisfavoredUnmodeled3d)
+            && self.summary.struct3d_delta_e.is_none()
+        {
+            pvault_core::epistasis::EffectClassStructuralGuards::UNMODELED_3D_GAP
+        } else {
+            pvault_core::epistasis::EffectClassStructuralGuards::EMPTY
+        };
         let global_tier =
             MutationalEffectClass::classify(pvault_core::epistasis::MutationalEffectClassInput {
                 composite_score: self.summary.delta_e_total,
@@ -409,7 +417,7 @@ impl MultiDomainFitnessAccumulator {
                     .flatten(),
                 struct3d_delta_e: self.summary.struct3d_delta_e,
                 fitness_source,
-                guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+                guards: global_guards,
             });
         self.summary.effect_class = Some(
             self.worst_mutated_tier

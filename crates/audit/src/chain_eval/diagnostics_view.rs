@@ -600,6 +600,12 @@ fn build_chain_evaluated_summary(
             .structural_model
             .domain_completeness
             .is_truncated(),
+        has_excised_active_site_or_disulfide: has_excised_active_sites
+            || !parts
+                .stage3
+                .structural_model
+                .excised_disulfide_partners
+                .is_empty(),
         severed_pfam_domain_label,
         composite_pdb_domain_count,
         composite_pdb_coverage_pct,
@@ -1420,6 +1426,15 @@ fn emit_slice_for_parts(
     } else {
         TopoAuditSkipState::ActiveOrNotApplicable
     };
+    let pvtopo_leader_evidence = match parts.input.spine.pvtopo.as_ref() {
+        None => crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
+        Some(pvtopo) => match pvtopo.sorting_signal {
+            Some(sig) if sig.kind != pvault_core::biophysics::pvtopo::TopoSortingKind::SecSpi => {
+                crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(sig)
+            }
+            _ => crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader,
+        },
+    };
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         vault_depth: parts.input.vault_depth,
@@ -1455,6 +1470,7 @@ fn emit_slice_for_parts(
         has_resolved_3d_template,
         vep_skip,
         topo_skip,
+        pvtopo_leader_evidence,
         effective_vep_len,
     })
 }

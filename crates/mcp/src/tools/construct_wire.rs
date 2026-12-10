@@ -1376,9 +1376,10 @@ mod tests {
         rep.batch_leaderboard_meta = Some(BatchLeaderboardMeta {
             ranking_mode: BatchRankingMode::ParentAnchored,
             fitness_source: FitnessSource::PvvepDual3dEvo,
-            neff: Some(42.0),
+            msa_neff: Some(42.0),
             vep_model: Some("PVVEP05".to_owned()),
             multi_mutant_mode: None,
+            epistemic_note: None,
         });
         rep.batch_leaderboard = Some(
             (0..count)

@@ -329,10 +329,36 @@ fn accepts_donor_for_metal(mc: pvault_3d::MetalClass, res: Residue, is_ss: bool)
     }
 }
 
+/// Returns `true` iff `res` is a canonical sidechain metal-coordinating donor (`H`, `C`, `D`, `E`),
+/// excluding backbone-only or weak polar contacts (`G`, `A`, `S`, `T`, `N`, `Q`, etc.) (`INV-W10-7`).
+#[inline]
+const fn is_canonical_sidechain_metal_donor(res: Residue) -> bool {
+    matches!(res, Residue::H | Residue::C | Residue::D | Residue::E)
+}
+
+/// Evaluates whether a `verified_3d` `BioLiP2` holo metal site component suffered active-site loss
+/// (`INV-W10-7`): triggers when full CMM coordination fails (`!qry_verdict.is_accepted()`) OR when
+/// any canonical sidechain metal donor (`{H, C, D, E}`) is lost (excised or mutated to a non-donor)
+/// on a `<= 4`-donor site (e.g., `CA2 H94A` leaving 3/4 donors), while never firing on WT or
+/// conservative donor-to-donor swaps (`H <-> C`, `D <-> E`).
+#[inline]
+pub(crate) const fn is_holo_metal_site_ablated(
+    qry_accepted: bool,
+    total_donors: u16,
+    retained_donors: u16,
+    canonical_sidechain_donor_ablated: bool,
+) -> bool {
+    !qry_accepted
+        || (total_donors <= 4
+            && canonical_sidechain_donor_ablated
+            && retained_donors < total_donors)
+}
+
 struct ComponentCmmStats {
     tpl_ms: pvault_3d::MetalShellGeometrySummary,
     qry_ms: pvault_3d::MetalShellGeometrySummary,
     any_donor_changed: bool,
+    canonical_sidechain_donor_ablated: bool,
     retained_donors: u16,
     total_donors: u16,
     spans: Vec<ConstructSpan1>,
@@ -348,6 +374,7 @@ fn build_cmm_summaries_for_component(
     let mut tpl_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut qry_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut any_donor_changed = false;
+    let mut canonical_sidechain_donor_ablated = false;
     let mut total_donors = 0u16;
     let mut retained_donors = 0u16;
     let mut spans = Vec::new();
@@ -360,6 +387,7 @@ fn build_cmm_summaries_for_component(
         let is_ss =
             t_res == Residue::C && ctx.template_sg_mask.get(a_idx).copied().unwrap_or(false);
         let is_donor = accepts_donor_for_metal(mc, t_res, is_ss);
+        let is_canonical_donor = is_donor && is_canonical_sidechain_metal_donor(t_res);
         tally_template_cmm_donors(&mut tpl_ms, &mut qry_ms, t_res, is_ss, a_idx, &mut tpl_idx);
         if is_donor {
             total_donors = total_donors.saturating_add(1);
@@ -382,11 +410,16 @@ fn build_cmm_summaries_for_component(
                 }
                 if accepts_donor_for_metal(mc, q_res, false) {
                     retained_donors = retained_donors.saturating_add(1);
+                } else if is_canonical_donor {
+                    canonical_sidechain_donor_ablated = true;
                 }
             }
             tally_query_cmm_donors(&mut qry_ms, t_res, q_res, is_ss, a_idx, &mut qry_idx);
         } else if is_donor {
             any_donor_changed = true;
+            if is_canonical_donor {
+                canonical_sidechain_donor_ablated = true;
+            }
         }
     }
 
@@ -409,6 +442,7 @@ fn build_cmm_summaries_for_component(
         tpl_ms,
         qry_ms,
         any_donor_changed,
+        canonical_sidechain_donor_ablated,
         retained_donors,
         total_donors,
         spans,
@@ -590,7 +624,12 @@ fn detect_source_a_excised_metals<S: VaultStorage>(
             }
             let qry_verdict =
                 pvault_3d::evaluate_holo_metal_coordination(mc, &stats.qry_ms, support);
-            if !qry_verdict.is_accepted() {
+            if is_holo_metal_site_ablated(
+                qry_verdict.is_accepted(),
+                stats.total_donors,
+                stats.retained_donors,
+                stats.canonical_sidechain_donor_ablated,
+            ) {
                 out.push(ExcisedActiveSiteEntry {
                     kind: ExcisedActiveSiteKind::HoloMetalSite,
                     template_accession: template_accession.to_owned(),

@@ -243,7 +243,9 @@ const MAX_INTERFACE_APPLIED_PER_SUBSET: usize = 2;
 const MAX_PRIMARY_ATTEMPTS_PER_SUBSET: usize = 4;
 const MAX_DISULFIDE_ONLY_DECODES_PER_SUBSET: usize = 4;
 const MAX_TOTAL_INTERFACE_DECODE_ATTEMPTS: usize = 16;
-const HIGH_ID_INTERFACE_MIN_PCT: u8 = 80;
+/// SSOT verified co-complex minimum 1D identity (`80%`, `INV-W10-8`) shared with
+/// `multimer::pairing_and_cofactors` and `multimer::complex_novelty`.
+use crate::multimer::VERIFIED_COCOMPLEX_MIN_PCT_ID as HIGH_ID_INTERFACE_MIN_PCT;
 
 #[derive(Copy, Clone, Default)]
 struct SubsetInterfaceDecodeCounts {
@@ -368,7 +370,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 break;
             }
             let asm = &asm_input.shared_pdb_assemblies[idx];
-            if !assembly_is_eligible_multichain(asm) {
+            if !assembly_is_eligible_multichain(asm)
+                || assembly_min_pct_id(asm) < HIGH_ID_INTERFACE_MIN_PCT
+            {
                 continue;
             }
             let subset = crate::multimer::assembly_covered_chain_subset(asm);

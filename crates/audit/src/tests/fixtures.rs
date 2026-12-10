@@ -254,6 +254,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             vep_skip: crate::diagnostics::VepAuditSkipState::ActiveOrNotApplicable,
             topo_skip: crate::diagnostics::TopoAuditSkipState::ActiveOrNotApplicable,
+            pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
             has_resolved_3d_template: false,
             effective_vep_len: 0,
             excised_active_sites: &[],
@@ -288,6 +289,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         primary_template_source,
         primary_template_accession,
         has_truncated_globular_domain: false,
+        has_excised_active_site_or_disulfide: false,
         severed_pfam_domain_label: None,
         composite_pdb_domain_count: 0,
         composite_pdb_coverage_pct: 0,
@@ -934,6 +936,13 @@ pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
         rep.not_evaluated_checks, exp_not_eval,
         "{ctx}: not_evaluated_checks mismatch"
     );
+    assert!(
+        rep.skipped_count >= rep.partial_checks.saturating_add(rep.not_evaluated_checks),
+        "{ctx}: skipped_count ({}) must be >= partial_checks ({}) + not_evaluated_checks ({})",
+        rep.skipped_count,
+        rep.partial_checks,
+        rep.not_evaluated_checks
+    );
     assert_coherent_ledger_and_caveats(rep, ctx);
     // A8 #1: single-chain monomers must never emit MULTIMER_PAIRING_SKIPPED.
     if rep.chains.len() == 1 {
@@ -1483,6 +1492,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             vep_skip: crate::diagnostics::VepAuditSkipState::ActiveOrNotApplicable,
             topo_skip: crate::diagnostics::TopoAuditSkipState::ActiveOrNotApplicable,
+            pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
             has_resolved_3d_template: false,
             effective_vep_len: 0,
             excised_active_sites: &[],

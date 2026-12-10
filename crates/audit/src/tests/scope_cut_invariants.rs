@@ -152,6 +152,7 @@ fn make_projected_domain(
             })
             .collect(),
         is_identity: false,
+        template_gap_runs: Vec::new(),
     };
     let modality = crate::structural_model::Domain3dModality::classify_with_fold(
         template.resolved_3d.structure_source,

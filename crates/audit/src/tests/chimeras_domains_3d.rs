@@ -770,6 +770,7 @@ fn make_proj_from_pairs(
         atom_to_construct,
         construct_to_atom,
         is_identity: false,
+        template_gap_runs: Vec::new(),
     }
 }
 
@@ -1128,6 +1129,7 @@ fn make_projected_dom_fixture(
             construct_to_atom: vec![None; e0 - s0],
             atom_to_construct: vec![None; 20],
             is_identity: false,
+            template_gap_runs: Vec::new(),
         },
         vetted_cofactor_contacts: VettedCofactorContactsBuf::default(),
         verified_cofactor_spans: Vec::new(),

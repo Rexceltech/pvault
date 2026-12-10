@@ -5218,6 +5218,7 @@ fn make_req5_summary(
         primary_template_source: None,
         primary_template_accession: None,
         has_truncated_globular_domain: false,
+        has_excised_active_site_or_disulfide: false,
         severed_pfam_domain_label: None,
         composite_pdb_domain_count: 0,
         composite_pdb_coverage_pct: 0,

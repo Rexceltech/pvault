@@ -98,6 +98,12 @@ pub(crate) struct AtomConstructProjection<F = Construct> {
     pub(crate) atom_to_construct: Vec<Option<Pos0<F>>>,
     pub(crate) construct_to_atom: Vec<Option<ModelAtomIdx0>>,
     pub(crate) is_identity: bool,
+    /// Canonicalized crystallographic missing-density `PolymerGapRun`s from the template's
+    /// `state0.gap_runs` (empty on gapless templates; zero extra allocation when empty), used by
+    /// [`Self::projected_identity_and_coverage`] so missing crystal loops never penalize WT
+    /// `pct_id_1d` below `100%` while real construct indels always penalize `pct_id_1d < 100`
+    /// (`INV-W10-4`).
+    pub(crate) template_gap_runs: Vec<PolymerGapRun>,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ConstructPos0>>() == 2);
@@ -109,11 +115,18 @@ impl<F> AtomConstructProjection<F> {
         let active_full = p3d_ctx.active_3d_residues();
         let active_seq = &active_full[..atoms_len.min(active_full.len())];
         let construct_len = construct_residues.len();
+        let template_gap_runs = if p3d_ctx.resolved_3d.ensemble.state0.gap_runs.is_empty() {
+            Vec::new()
+        } else {
+            canonicalize_polymer_gap_runs(&p3d_ctx.resolved_3d.ensemble.state0.gap_runs, atoms_len)
+                .into_owned()
+        };
         if atoms_len == 0 || construct_len == 0 {
             return Self {
                 atom_to_construct: vec![None; atoms_len],
                 construct_to_atom: vec![None; construct_len],
                 is_identity: false,
+                template_gap_runs,
             };
         }
         if active_seq.len() == atoms_len
@@ -128,9 +141,10 @@ impl<F> AtomConstructProjection<F> {
                 {
                     return Self::from_offset(atoms_len, construct_len, 0, s0, atoms_len);
                 }
-            } else if let Some(gapped_proj) =
+            } else if let Some(mut gapped_proj) =
                 Self::try_from_gapped_span(state0, active_seq, construct_residues, s0)
             {
+                gapped_proj.template_gap_runs = template_gap_runs;
                 return gapped_proj;
             }
         }
@@ -154,6 +168,7 @@ impl<F> AtomConstructProjection<F> {
             atom_to_construct,
             construct_to_atom,
             is_identity,
+            template_gap_runs,
         }
     }
 
@@ -184,6 +199,7 @@ impl<F> AtomConstructProjection<F> {
             atom_to_construct,
             construct_to_atom,
             is_identity: false,
+            template_gap_runs: Vec::new(),
         }
     }
 
@@ -215,6 +231,7 @@ impl<F> AtomConstructProjection<F> {
             atom_to_construct,
             construct_to_atom,
             is_identity: false,
+            template_gap_runs: Vec::new(),
         })
     }
 
@@ -333,6 +350,9 @@ impl<F> AtomConstructProjection<F> {
         let mut aligned_pairs = 0usize;
         let mut exact_matches = 0usize;
         let mut mature_aligned = 0usize;
+        let mut internal_gap_cols = 0usize;
+        let mut prev_pair: Option<(usize, usize)> = None;
+        let mut gap_cursor = 0usize;
         for (q_idx, &q_res) in construct_residues.iter().enumerate() {
             let Some(a_idx) = self.construct_to_atom_usize(q_idx) else {
                 continue;
@@ -340,6 +360,31 @@ impl<F> AtomConstructProjection<F> {
             let Some(&a_res) = active_3d_residues.get(a_idx) else {
                 continue;
             };
+            if let Some((q_prev, a_prev)) = prev_pair
+                && q_idx > q_prev
+                && a_idx > a_prev
+            {
+                let dq = q_idx - q_prev - 1;
+                let da = a_idx - a_prev - 1;
+                while gap_cursor < self.template_gap_runs.len()
+                    && usize::from(self.template_gap_runs[gap_cursor].atom_idx) <= a_prev
+                {
+                    gap_cursor += 1;
+                }
+                let mut crystal_missing = 0usize;
+                while gap_cursor < self.template_gap_runs.len()
+                    && usize::from(self.template_gap_runs[gap_cursor].atom_idx) <= a_idx
+                {
+                    crystal_missing = crystal_missing.saturating_add(usize::from(
+                        self.template_gap_runs[gap_cursor].missing_residues,
+                    ));
+                    gap_cursor += 1;
+                }
+                internal_gap_cols = internal_gap_cols
+                    .saturating_add(dq.abs_diff(crystal_missing))
+                    .saturating_add(da);
+            }
+            prev_pair = Some((q_idx, a_idx));
             aligned_pairs += 1;
             if q_idx >= sp_cleavage_pos {
                 mature_aligned += 1;
@@ -348,10 +393,9 @@ impl<F> AtomConstructProjection<F> {
                 exact_matches += 1;
             }
         }
-        let pct_id_1d = exact_matches
-            .saturating_mul(100)
-            .checked_div(aligned_pairs)
-            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+        let gapped_aln_cols = aligned_pairs.saturating_add(internal_gap_cols);
+        let pct_id_1d =
+            pvault_core::search::gapped_alignment_pct_id(exact_matches, gapped_aln_cols);
         let raw_cov_pct =
             u8::try_from(((aligned_pairs.saturating_mul(100)) / construct_len).min(100))
                 .unwrap_or(100);
@@ -459,6 +503,7 @@ impl<F> AtomConstructProjection<F> {
             atom_to_construct,
             construct_to_atom,
             is_identity: false,
+            template_gap_runs: self.template_gap_runs.clone(),
         }
     }
 

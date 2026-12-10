@@ -599,11 +599,74 @@ impl UnscoredNtermLeaderKind {
     }
 }
 
+fn format_pvtopo_non_sec_spi_message(
+    sig: pvault_core::biophysics::pvtopo::PvTopoSortingSignal,
+) -> String {
+    use pvault_core::biophysics::pvtopo::TopoSortingKind;
+    let end1 = sig.cleavage_end0.max(1);
+    match sig.kind {
+        TopoSortingKind::SecSpii => format!(
+            "PVTOPO01 predicted a bacterial Sec/SPII lipoprotein signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+        ),
+        TopoSortingKind::Tat => format!(
+            "PVTOPO01 predicted a bacterial Tat twin-arginine signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+        ),
+        TopoSortingKind::Mtp => format!(
+            "PVTOPO01 predicted a mitochondrial transit peptide (mTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+        ),
+        TopoSortingKind::Ctp => format!(
+            "PVTOPO01 predicted a chloroplast/plastid transit peptide (cTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+        ),
+        TopoSortingKind::SecSpi => String::new(),
+    }
+}
+
+fn emit_non_sec_spi_leader_skipped(
+    chain: &ChainViabilityDto,
+    compartment_flags: CompartmentHintFlags,
+    pvtopo_leader_evidence: super::PvTopoLeaderEvidence,
+    out: &mut DiagnosticSink,
+) {
+    match pvtopo_leader_evidence {
+        super::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(sig) => {
+            out.emit_skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::NonSecSpiLeaderSkipped,
+                format_pvtopo_non_sec_spi_message(sig),
+            );
+        }
+        super::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader => {}
+        super::PvTopoLeaderEvidence::Unavailable => {
+            if let Some(leader_kind) = UnscoredNtermLeaderKind::classify(compartment_flags)
+                && let Some(unmodeled_n_span) =
+                    chain.unmodeled_3d_spans.iter().copied().find(|sp| {
+                        let min_len = if leader_kind
+                            == UnscoredNtermLeaderKind::EukaryoticOrganelleTransit
+                            && compartment_flags.contains(CompartmentHintFlags::CYTOPLASM)
+                        {
+                            15
+                        } else {
+                            10
+                        };
+                        sp.start_1based() == 1 && sp.len_u16() >= min_len
+                    })
+            {
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::NonSecSpiLeaderSkipped,
+                    leader_kind.format_skipped_message(unmodeled_n_span),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn append_signal_peptide_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
     compartment_flags: CompartmentHintFlags,
     sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    pvtopo_leader_evidence: super::PvTopoLeaderEvidence,
     out: &mut DiagnosticSink,
 ) {
     let ctx = PresentSpRenderCtx {
@@ -683,19 +746,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
                     out,
                 );
             }
-            if let Some(leader_kind) = UnscoredNtermLeaderKind::classify(compartment_flags)
-                && let Some(unmodeled_n_span) = chain
-                    .unmodeled_3d_spans
-                    .iter()
-                    .copied()
-                    .find(|sp| sp.start_1based() == 1 && sp.len_u16() >= 10)
-            {
-                out.emit_skipped_chain(
-                    chain.chain_id,
-                    AuditSkippedCode::NonSecSpiLeaderSkipped,
-                    leader_kind.format_skipped_message(unmodeled_n_span),
-                );
-            }
+            emit_non_sec_spi_leader_skipped(chain, compartment_flags, pvtopo_leader_evidence, out);
         }
     }
 }
@@ -747,6 +798,7 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
         term_arch,
         slice.biology.compartment_flags,
         slice.bayesian_evidence.sp_vs_tm1.as_ref(),
+        slice.pvtopo_leader_evidence,
         out,
     );
     append_chain_tm_diagnostics(slice, out);

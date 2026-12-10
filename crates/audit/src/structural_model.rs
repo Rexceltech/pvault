@@ -4303,6 +4303,7 @@ mod gap_fill_disjointness_tests {
             construct_to_atom,
             atom_to_construct: Vec::new(),
             is_identity: false,
+            template_gap_runs: Vec::new(),
         }
     }
 

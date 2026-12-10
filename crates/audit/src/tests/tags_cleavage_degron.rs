@@ -581,13 +581,22 @@ fn rm144_cytosolic_eukaryotic_hosts_forbid_ecoli_remediation() {
 fn rm144_secreted_nglyc_inventory_and_membrane_host_guidance() {
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
 
-    // 1. Secreted factual N-glycosylation sequon inventory is host-agnostic and non-prescriptive
+    // 1. Secreted factual N-glycosylation sequon inventory is emitted for eukaryotic hosts and
+    // suppressed for prokaryotic E. coli (`INV-W10-10`).
     let seq_sec = ">sec_glyc\nMDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA";
-    for host in [
+    let rep_ecoli = audit_with_host(
+        &svc,
+        seq_sec,
+        ConstructCompartmentIntent::Secreted,
         ExpressionHost::EColi,
-        ExpressionHost::Yeast,
-        ExpressionHost::Insect,
-    ] {
+        AuditDetailLevel::Full,
+    );
+    assert!(
+        rep_ecoli.chains[0].nglyc_sequon_spans.is_empty(),
+        "EColi must suppress eukaryotic N-X-S/T nglyc_sequon_spans"
+    );
+    assert_coherent(&rep_ecoli, "sec nglyc ecoli");
+    for host in [ExpressionHost::Yeast, ExpressionHost::Insect] {
         let rep = audit_with_host(
             &svc,
             seq_sec,
@@ -2074,6 +2083,7 @@ fn misordered_sp_clamps_unclamped_tag_span_to_cleavage_pos() {
         &arch,
         crate::chain_eval::biology::CompartmentHintFlags::NONE,
         None,
+        crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         &mut diags,
     );
     let flat_diags = flatten_check_emissions(&diags.into_emissions(), std::slice::from_ref(&chain));

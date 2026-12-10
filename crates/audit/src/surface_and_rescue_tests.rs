@@ -516,6 +516,7 @@ fn make_projected_domain_for_site_track(
         atom_to_construct: a_to_c,
         construct_to_atom: c_to_a_typed,
         is_identity: false,
+        template_gap_runs: Vec::new(),
     };
     let residue_map = crate::structural_model::DomainResidueMap::contiguous(0, res.len());
     let modality = crate::structural_model::Domain3dModality::classify_with_fold(

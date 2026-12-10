@@ -954,6 +954,13 @@ fn append_batch_and_dms_audit_text(
             "  Batch Construct Leaderboard ({} candidates, mode={mode_label}{src_clause}):",
             lb.len()
         );
+        if let Some(note) = report
+            .batch_leaderboard_meta
+            .as_ref()
+            .and_then(|meta| meta.epistemic_note.as_deref())
+        {
+            let _ = writeln!(out, "    Note: {note}");
+        }
         for row in lb.iter().take(top_k) {
             let class_clause = match row.status {
                 pvault_core::epistasis::BatchVariantStatus::Scored => {

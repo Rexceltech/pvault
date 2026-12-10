@@ -376,14 +376,13 @@ impl PreparedBatchEvaluator<'_> {
         sort_and_rank_batch_entries(&mut entries);
         let multi_mutant_mode =
             detect_batch_multi_mutant_mode(&entries, ranked.any_potts_multi_sub);
-        Ok(BatchEvalResult {
-            meta: self.build_batch_leaderboard_meta(
-                ranking_mode,
-                batch_fitness_source,
-                multi_mutant_mode,
-            ),
-            entries,
-        })
+        let meta = self.build_batch_leaderboard_meta(
+            ranking_mode,
+            batch_fitness_source,
+            multi_mutant_mode,
+            &entries,
+        );
+        Ok(BatchEvalResult { meta, entries })
     }
 
     fn resolve_expressed_parent_mono_da(
@@ -405,17 +404,19 @@ impl PreparedBatchEvaluator<'_> {
         ranking_mode: BatchRankingMode,
         fitness_source: FitnessSource,
         multi_mutant_mode: Option<BatchMultiMutantMode>,
+        entries: &[ConstructBatchRankEntry],
     ) -> BatchLeaderboardMeta {
         BatchLeaderboardMeta {
             ranking_mode,
             fitness_source,
-            neff: self
+            msa_neff: self
                 .table
                 .effective_neff
                 .is_finite()
                 .then_some(self.table.effective_neff),
             vep_model: None,
             multi_mutant_mode,
+            epistemic_note: BatchLeaderboardMeta::build_epistemic_note(fitness_source, entries),
         }
     }
 

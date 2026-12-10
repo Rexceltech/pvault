@@ -179,6 +179,40 @@ fn append_disulfide_in_cytosolic_diagnostic(
     } else {
         "reducing cytoplasm"
     };
+    let is_eukaryotic_native_cytosolic = effective_host.is_eukaryotic()
+        && !chain.has_signal_peptide
+        && crate::linkers_orthologs::CompartmentHintClass::from_flags(biology.compartment_flags)
+            == crate::linkers_orthologs::CompartmentHintClass::PureCytoplasmic;
+    if is_eukaryotic_native_cytosolic {
+        let obs_msg = if structural_ss > 0 {
+            let pairs_preview = format_capped_preview_with_policy(
+                structural_pairs,
+                structural_pairs.len(),
+                PreviewOverflow::FromTotal(structural_ss),
+                |buf, p| {
+                    let _ = write!(
+                        buf,
+                        "Cys{}-Cys{} ({:.2} Å)",
+                        p.res_i_1based, p.res_j_1based, p.cb_distance_a
+                    );
+                },
+            );
+            format!(
+                "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_preview}) on a natively cytoplasmic protein under eukaryotic cytosolic expression ({cyto_env}); eukaryotic cytosolic chaperone/maturation pathways (e.g. CCS for SOD1) can support native disulfide formation, though yield may depend on co-factor/chaperone availability."
+            )
+        } else {
+            format!(
+                "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex on a natively cytoplasmic protein under eukaryotic cytosolic expression ({cyto_env}); native eukaryotic cytosolic maturation may support oxidation."
+            )
+        };
+        out.emit_observation(AuditObservationDto::for_chain(
+            chain.chain_id,
+            spans,
+            AuditObservationCode::NativeCytosolicDisulfide,
+            obs_msg,
+        ));
+        return;
+    }
     let message = if structural_ss > 0 {
         let pairs_preview = format_capped_preview_with_policy(
             structural_pairs,
@@ -932,10 +966,20 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink
             return;
         }
     }
+    let has_excised_disulfide_partner = matches!(
+        slice.surface_cys_eval,
+        SurfaceCysEval::Audited {
+            excised_disulfide_partners,
+            ..
+        } if !excised_disulfide_partners.is_empty()
+    );
+    let has_confirmed_active_site_defect = slice.clade_outcome.has_confirmed_active_site_defect()
+        || !slice.excised_active_sites.is_empty()
+        || has_excised_disulfide_partner;
     append_fitness_outcome_diagnostic(
         chain,
         slice.fitness_outcome,
-        slice.clade_outcome.has_confirmed_active_site_defect(),
+        has_confirmed_active_site_defect,
         slice.vault_depth,
         slice.suite,
         out,

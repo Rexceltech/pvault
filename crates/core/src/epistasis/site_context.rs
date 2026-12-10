@@ -265,9 +265,10 @@ impl BatchStruct3dStatus {
 pub struct BatchLeaderboardMeta {
     pub ranking_mode: BatchRankingMode,
     pub fitness_source: FitnessSource,
-    /// Effective MSA depth ($N_{\text{eff}}$) backing MSA scoring (`None` under `Pvvep3dOnly`).
+    /// Live VEP MSA effective depth ($N_{\text{eff}}$) backing MSA scoring (`None` under
+    /// `Pvvep3dOnly`), explicitly distinct from precomputed vault cluster `chains[].neff`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub neff: Option<f32>,
+    pub msa_neff: Option<f32>,
     /// Active VEP neural model identifier when `PVVEP05` / `PVVEP01` is active (e.g. `"pvvep05_v50_fold1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vep_model: Option<String>,
@@ -276,6 +277,41 @@ pub struct BatchLeaderboardMeta {
     /// (`INV-TRUST-BATCH-MULTIMUT-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_mutant_mode: Option<BatchMultiMutantMode>,
+    /// Compact hoisted epistemic scope note emitted when at least one row is
+    /// `msa_disfavored_unmodeled_3d`, `unmodeled_3d`, or scored in an MSA-only regime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistemic_note: Option<String>,
+}
+
+impl BatchLeaderboardMeta {
+    /// Canonical compact epistemic caveat hoisted onto [`BatchLeaderboardMeta::epistemic_note`]
+    /// whenever a batch contains unmodeled-3D/IDR or MSA-only rows (`INV-W10-1`).
+    pub const EPISTEMIC_NOTE_UNMODELED_OR_MSA_ONLY: &'static str = "Unmodeled/IDR and MSA-only scores reflect cross-species MSA conservation only (3D structure and human population allele frequency / clinical pathogenicity are not evaluated); destabilizing_3d reflects 3D structural environment disruption (fold stability or surface packing/solvation).";
+
+    /// Builds `epistemic_note` iff `fitness_source` is MSA-only (`PvvepEvoOnly` /
+    /// `AnalyticalMsaFallback`) or any leaderboard entry carries `MsaDisfavoredUnmodeled3d` /
+    /// `Unmodeled3d`.
+    #[must_use]
+    pub fn build_epistemic_note(
+        fitness_source: FitnessSource,
+        entries: &[super::evaluator::ConstructBatchRankEntry],
+    ) -> Option<String> {
+        let is_msa_only = matches!(
+            fitness_source,
+            FitnessSource::PvvepEvoOnly | FitnessSource::AnalyticalMsaFallback
+        );
+        let has_unmodeled_row = entries.iter().any(|e| {
+            matches!(
+                e.effect_class,
+                Some(
+                    super::types::MutationalEffectClass::MsaDisfavoredUnmodeled3d
+                        | super::types::MutationalEffectClass::Unmodeled3d
+                )
+            )
+        });
+        (is_msa_only || has_unmodeled_row)
+            .then(|| Self::EPISTEMIC_NOTE_UNMODELED_OR_MSA_ONLY.to_owned())
+    }
 }
 
 /// Combined batch leaderboard output pairing hoisted [`BatchLeaderboardMeta`] with ranked entries.

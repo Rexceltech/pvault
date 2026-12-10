@@ -153,6 +153,18 @@ pub(crate) enum TopoAuditSkipState {
 const _: () = assert!(core::mem::size_of::<TopoAuditSkipState>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TopoAuditSkipState>>() == 1);
 
+/// Closed `PVTOPO01` N-terminal non-Sec/SPI sorting-leader evidence passed into
+/// `append_signal_peptide_diagnostics` (`INV-W10-11`): avoids ad-hoc length heuristics when
+/// `PVTOPO01` weights are loaded (e.g., suppressing false mTP skips on `GPX1` aa 1..11) while
+/// preserving legacy compartment-hint fallback when `PVTOPO01` weights are unavailable.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PvTopoLeaderEvidence {
+    #[default]
+    Unavailable,
+    EvaluatedNoNonSecSpiLeader,
+    EvaluatedNonSecSpiLeader(pvault_core::biophysics::pvtopo::PvTopoSortingSignal),
+}
+
 /// Single cohesive read-only consumer view borrowing chain metrics and frozen Stage 1/2/3
 /// outcomes directly for [`emit_slice_diagnostics`] (`INV-W4-1`, `INV-AUDIT-STAGE-SSOT-4`).
 pub(crate) struct AuditedSlice<'a> {
@@ -185,6 +197,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) has_resolved_3d_template: bool,
     pub(crate) vep_skip: VepAuditSkipState,
     pub(crate) topo_skip: TopoAuditSkipState,
+    pub(crate) pvtopo_leader_evidence: PvTopoLeaderEvidence,
     pub(crate) effective_vep_len: u16,
 }
 

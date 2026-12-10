@@ -1872,12 +1872,19 @@ fn score_single_construct_on_landscape(
             }
             let scored = landscape.score_substitutions(&muts)?;
             let mutated_positions = u16::try_from(muts.len()).unwrap_or(u16::MAX);
+            let any_unmodeled_3d = landscape.fitness_source == FitnessSource::PvvepDual3dEvo
+                && muts.iter().any(|&(p, _)| landscape.is_site_unmodeled_3d(p));
+            let guards = if any_unmodeled_3d {
+                EffectClassStructuralGuards::UNMODELED_3D_GAP
+            } else {
+                EffectClassStructuralGuards::EMPTY
+            };
             let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
                 composite_score: scored.delta_e_total,
                 msa_total_delta_e: scored.evo_total_bits,
                 struct3d_delta_e: scored.struct3d_delta_e,
                 fitness_source: landscape.fitness_source,
-                guards: EffectClassStructuralGuards::EMPTY,
+                guards,
             });
             Some(PvvepSingleScoredResult {
                 summary: ConstructFitnessSummary {
@@ -2815,17 +2822,48 @@ fn collect_indel_mutation_events_and_disulfide_site(
     }
 }
 
-fn count_ultraconserved_sub_violations(
-    hoisted: Option<&HoistedClusterEpistasisTable>,
-    ref_residues: &[Residue],
-    ref_to_col: &[Option<usize>],
-    mutations: &[(usize, u8)],
+/// Single-source-of-truth ultraconserved violation counter across both substitution and indel
+/// (`DelSpan { start1, end1 }`) batch VEP scoring paths (`INV-W10-5`).
+pub(crate) fn count_ultraconserved_del_span_violations(
+    events: &[ConstructMutationEvent],
+    cargo_offset0: usize,
+    ref_len: usize,
+    is_ultraconserved_cargo_pos: impl Fn(usize) -> bool,
 ) -> u16 {
-    let Some(table) = hoisted else {
+    let mut count = 0u16;
+    for ev in events {
+        let ConstructMutationEvent::DelSpan { start1, end1 } = *ev else {
+            continue;
+        };
+        if start1 == 0 || end1 < start1 {
+            continue;
+        }
+        let s0 = usize::from(start1).saturating_sub(1);
+        let e0 = usize::from(end1).saturating_sub(1);
+        for exp0 in s0..=e0 {
+            let Some(cargo_pos) = exp0.checked_sub(cargo_offset0) else {
+                continue;
+            };
+            if cargo_pos < ref_len && is_ultraconserved_cargo_pos(cargo_pos) {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn count_ultraconserved_violations(
+    ctx: &BatchEntrySharedCtx<'_>,
+    substitutions: &[(usize, u8)],
+    events: &[ConstructMutationEvent],
+) -> u16 {
+    let Some(table) = ctx.inp.hoisted_for_ultraconserved else {
         return 0;
     };
+    let ref_residues = &ctx.inp.landscape.ref_residues;
+    let ref_to_col = ctx.ref_to_col;
     let mut count = 0u16;
-    for &(pos, alt_u8) in mutations {
+    for &(pos, alt_u8) in substitutions {
         let Some(col) = ref_to_col.get(pos).copied().flatten() else {
             continue;
         };
@@ -2841,7 +2879,21 @@ fn count_ultraconserved_sub_violations(
             count = count.saturating_add(1);
         }
     }
-    count
+    let del_count = count_ultraconserved_del_span_violations(
+        events,
+        ctx.track_span.cargo_offset0,
+        ref_residues.len(),
+        |cargo_pos| {
+            ref_to_col
+                .get(cargo_pos)
+                .copied()
+                .flatten()
+                .is_some_and(|col| {
+                    col < table.dms_delta_e.len() && table.column_conservation(col) >= 0.90
+                })
+        },
+    );
+    count.saturating_add(del_count)
 }
 
 fn should_route_batch_to_divergent_ortholog(
@@ -2986,9 +3038,13 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
     let meta = BatchLeaderboardMeta {
         ranking_mode: BatchRankingMode::ParentAnchored,
         fitness_source: landscape.fitness_source,
-        neff: Some(landscape.neff),
+        msa_neff: Some(landscape.neff),
         vep_model: Some(landscape.vep_model_label.clone()),
         multi_mutant_mode,
+        epistemic_note: BatchLeaderboardMeta::build_epistemic_note(
+            landscape.fitness_source,
+            &entries,
+        ),
     };
     Ok(Some((meta, entries)))
 }
@@ -3184,12 +3240,7 @@ fn score_batch_substitution_entry(
     let has_template_mismatch = muts
         .iter()
         .any(|&(p, _)| landscape.is_site_template_mismatch(p));
-    let ultra_viol = count_ultraconserved_sub_violations(
-        ctx.inp.hoisted_for_ultraconserved,
-        ref_res,
-        ctx.ref_to_col,
-        muts,
-    );
+    let ultra_viol = count_ultraconserved_violations(ctx, muts, &[]);
     let Some(scored) = landscape.score_substitutions(muts) else {
         let mut unscored_positions: Vec<ConstructPos1> = cand.cassette_edit_positions.to_vec();
         unscored_positions.extend(muts.iter().filter_map(|&(p, _)| {
@@ -3222,12 +3273,19 @@ fn score_batch_substitution_entry(
     unscored_positions.dedup();
     let scored_edit_count = total_mutated_sites
         .saturating_sub(u16::try_from(unscored_positions.len()).unwrap_or(u16::MAX));
+    let guards = if landscape.fitness_source == FitnessSource::PvvepDual3dEvo
+        && !unmodeled_3d_sites.is_empty()
+    {
+        site_annotation.guards.with_unmodeled_3d_gap()
+    } else {
+        site_annotation.guards
+    };
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: scored.delta_e_total,
         msa_total_delta_e: scored.evo_total_bits,
         struct3d_delta_e: scored.struct3d_delta_e,
         fitness_source: landscape.fitness_source,
-        guards: site_annotation.guards,
+        guards,
     });
     let primary_edit = select_batch_substitution_primary_edit(
         landscape,
@@ -3322,6 +3380,33 @@ fn select_batch_substitution_primary_edit(
     tracker.resolve()
 }
 
+fn any_indel_event_unmodeled_3d(
+    landscape: &PvvepProteinLandscape,
+    events: &[ConstructMutationEvent],
+    cargo_offset0: usize,
+) -> bool {
+    if landscape.fitness_source != FitnessSource::PvvepDual3dEvo {
+        return false;
+    }
+    events.iter().any(|ev| match *ev {
+        ConstructMutationEvent::DelSpan { start1, end1 } if start1 > 0 && end1 >= start1 => {
+            let s0 = usize::from(start1).saturating_sub(1);
+            let e0 = usize::from(end1).saturating_sub(1);
+            (s0..=e0).any(|exp0| {
+                exp0.checked_sub(cargo_offset0)
+                    .is_some_and(|p| landscape.is_site_unmodeled_3d(p))
+            })
+        }
+        ConstructMutationEvent::InsJunction { after_pos1, .. } if after_pos1 > 0 => {
+            usize::from(after_pos1)
+                .saturating_sub(1)
+                .checked_sub(cargo_offset0)
+                .is_some_and(|p| landscape.is_site_unmodeled_3d(p))
+        }
+        _ => false,
+    })
+}
+
 fn score_batch_indel_entry(
     ctx: &BatchEntrySharedCtx<'_>,
     cand: BatchCandidateView<'_>,
@@ -3336,6 +3421,7 @@ fn score_batch_indel_entry(
         total_mutated_sites,
         ctx.track_span,
     );
+    let ultra_viol = count_ultraconserved_violations(ctx, &[], cand.events);
     let Some(total_bits) =
         landscape.score_indel_bits_with_span(cand.cand_res, cand.explicit_indel_span, false)
     else {
@@ -3344,7 +3430,7 @@ fn score_batch_indel_entry(
             construct_label: cand.construct_label,
             status: BatchVariantStatus::UnscoredOutsideCoverage,
             mutated_sites: total_mutated_sites,
-            ultraconserved_violations: 0,
+            ultraconserved_violations: ultra_viol,
             unscored_positions: cand.cassette_edit_positions.to_vec(),
             delta_mass_da: cand.delta_mass_da,
             unmodeled_3d_sites: Vec::new(),
@@ -3352,12 +3438,18 @@ fn score_batch_indel_entry(
             site_annotation,
         });
     };
+    let guards =
+        if any_indel_event_unmodeled_3d(landscape, cand.events, ctx.track_span.cargo_offset0) {
+            site_annotation.guards.with_unmodeled_3d_gap()
+        } else {
+            site_annotation.guards
+        };
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: total_bits,
         msa_total_delta_e: landscape.has_evo().then_some(total_bits),
         struct3d_delta_e: None,
         fitness_source: landscape.fitness_source,
-        guards: site_annotation.guards,
+        guards,
     });
     let primary_edit = cand.events.iter().find_map(|ev| match *ev {
         ConstructMutationEvent::DelSpan { start1, end1 } => {
@@ -3400,7 +3492,7 @@ fn score_batch_indel_entry(
             struct3d_delta_e: None,
             composite_score: Some(total_bits),
         },
-        ultraconserved_violations: 0,
+        ultraconserved_violations: ultra_viol,
         effect_class: Some(effect_class),
         unscored_positions: cand.cassette_edit_positions.to_vec(),
         primary_edit,

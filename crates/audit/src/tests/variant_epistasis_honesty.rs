@@ -195,6 +195,7 @@ fn make_synthetic_domain_for_ptm(
             construct_to_atom,
             atom_to_construct,
             is_identity: false,
+            template_gap_runs: Vec::new(),
         },
         vetted_cofactor_contacts:
             crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),

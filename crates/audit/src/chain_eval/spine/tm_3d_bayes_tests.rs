@@ -351,6 +351,7 @@ fn pdom_span_is_modeled_globular_3d_rejects_nan_ca_coordinates() {
             .map(|i| Some(ConstructPos0::try_from_usize(i).expect("pos")))
             .collect(),
         is_identity: true,
+        template_gap_runs: Vec::new(),
     };
     let mut spine = PrecomputedChainSpine::empty_short_circuit(len);
     spine.pre_resolved_3d = Some(Arc::new(p3d));

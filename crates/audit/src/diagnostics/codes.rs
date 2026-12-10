@@ -245,6 +245,7 @@ define_closed_code_enum! {
             MultidomainComposite3dProjection => ("MULTIDOMAIN_COMPOSITE_3D_PROJECTION", SurfaceAndDisulfide),
             MultimerZeroPairedSpecies => ("MULTIMER_ZERO_PAIRED_SPECIES", MultimerCoEvolution),
             NativeAutoproteolyticMotif => ("NATIVE_AUTOPROTEOLYTIC_MOTIF", CleavageAndTermini),
+            NativeCytosolicDisulfide => ("NATIVE_CYTOSOLIC_DISULFIDE", SurfaceAndDisulfide),
             NeoNtermPyroglutamate => ("NEO_NTERM_PYROGLUTAMATE", CleavageAndTermini),
             NonIupacCharactersStripped => ("NON_IUPAC_CHARACTERS_STRIPPED", InputValidation),
             OddCysteineCountSecreted => ("ODD_CYSTEINE_COUNT_SECRETED", SurfaceAndDisulfide),
@@ -304,7 +305,7 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 26);
-        assert_eq!(AuditObservationCode::ALL.len(), 40);
+        assert_eq!(AuditObservationCode::ALL.len(), 41);
         assert_eq!(AuditSkippedCode::ALL.len(), 19);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -361,6 +362,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 85);
+        assert_eq!(seen.len(), 86);
     }
 }

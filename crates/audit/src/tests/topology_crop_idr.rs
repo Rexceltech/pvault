@@ -80,6 +80,7 @@ fn identity_proj(len: usize) -> AtomConstructProjection {
             .map(|i| Some(ConstructPos0::try_from_usize(i).expect("construct idx")))
             .collect(),
         is_identity: true,
+        template_gap_runs: Vec::new(),
     }
 }
 
@@ -1233,6 +1234,7 @@ fn wave2_pr5_non_spanning_15aa_hairpin_and_multitrack_partial_pdb_vs_afdb_preced
         construct_to_atom: c2a,
         atom_to_construct: a2c,
         is_identity: false,
+        template_gap_runs: Vec::new(),
     };
     let spine_fall = spine_with_primary_and_afdb(
         sol_seq.len(),
@@ -2785,6 +2787,7 @@ fn rm177_novel_3d_beta_omp_topology_parity_and_dual_track_loop_gap_tolerance() {
             })
             .collect(),
         is_identity: false,
+        template_gap_runs: Vec::new(),
     };
     let soluble_atoms = make_extended_strand(len, [0.0, 0.0, 0.0]);
     let exp_partial = build_synthetic_precomputed_3d(&seq, soluble_atoms.clone(), None);

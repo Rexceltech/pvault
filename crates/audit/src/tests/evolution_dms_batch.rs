@@ -6109,7 +6109,14 @@ fn run_issue_2_2_cytosolic_sp_and_policy_case(
     };
     let comp_flags = CompartmentHintFlags::from_hint_strings(&chain.compartment_hints);
     let mut sink = crate::diagnostics::DiagnosticSink::default();
-    append_signal_peptide_diagnostics(&chain, &term_arch, comp_flags, None, &mut sink);
+    append_signal_peptide_diagnostics(
+        &chain,
+        &term_arch,
+        comp_flags,
+        None,
+        crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
+        &mut sink,
+    );
     let flat = flatten_check_emissions(&sink.into_emissions(), std::slice::from_ref(&chain));
     let conflict = find_code(&flat, AuditConflictCode::SignalPeptideInCytosolic)
         .expect("1D SignalP conflict must still emit under INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2");

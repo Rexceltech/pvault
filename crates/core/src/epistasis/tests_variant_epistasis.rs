@@ -434,6 +434,10 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
             MutationalEffectClass::EvolutionarilyIntolerant,
             "evolutionarily_intolerant",
         ),
+        (
+            MutationalEffectClass::MsaDisfavoredUnmodeled3d,
+            "msa_disfavored_unmodeled_3d",
+        ),
         (MutationalEffectClass::CovalentPtmGap, "covalent_ptm_gap"),
         (MutationalEffectClass::DiscordantMsa3d, "discordant_msa_3d"),
         (MutationalEffectClass::Unmodeled3d, "unmodeled_3d"),
@@ -509,7 +513,8 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         }),
         MutationalEffectClass::Destabilizing3d
     );
-    // General unmodeled 3D gap prevents false NearlyNeutral certification, but yields to strong MSA intolerance.
+    // General unmodeled 3D gap prevents false NearlyNeutral certification, and strong MSA
+    // disfavoring in an unmodeled 3D/IDR region emits MsaDisfavoredUnmodeled3d (`INV-W10-1`).
     assert_eq!(
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.2,
@@ -520,6 +525,11 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         }),
         MutationalEffectClass::Unmodeled3d
     );
+}
+
+#[test]
+fn wave10_unmodeled_3d_gap_separates_msa_disfavored_from_modeled_evolutionarily_intolerant() {
+    let empty = EffectClassStructuralGuards::EMPTY;
     assert_eq!(
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -2.0,
@@ -528,8 +538,87 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
             fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty.with_unmodeled_3d_gap(),
         }),
+        MutationalEffectClass::MsaDisfavoredUnmodeled3d
+    );
+    assert_eq!(
+        MutationalEffectClass::classify(MutationalEffectClassInput {
+            composite_score: -2.0,
+            msa_total_delta_e: Some(-2.0),
+            struct3d_delta_e: Some(-0.2),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
+            guards: empty,
+        }),
         MutationalEffectClass::EvolutionarilyIntolerant
     );
+}
+
+proptest::proptest! {
+    /// Property Test #1 (`INV-W10-1`): Epistemic separation of `MutationalEffectClass::classify`.
+    #[test]
+    fn prop_effect_class_epistemic_separation(
+        comp_tenths in -80i16..=40i16,
+        msa_tenths in proptest::option::of(-80i16..=40i16),
+        s3d_tenths in proptest::option::of(-80i16..=40i16),
+        src_idx in 0u8..4u8,
+        guard_bits in 0u8..16u8,
+    ) {
+        let composite_score = f32::from(comp_tenths) * 0.1;
+        let msa_total_delta_e = msa_tenths.map(|v| f32::from(v) * 0.1);
+        let struct3d_delta_e = s3d_tenths.map(|v| f32::from(v) * 0.1);
+        let fitness_source = match src_idx {
+            0 => FitnessSource::PvvepDual3dEvo,
+            1 => FitnessSource::PvvepEvoOnly,
+            2 => FitnessSource::Pvvep3dOnly,
+            _ => FitnessSource::AnalyticalMsaFallback,
+        };
+        let mut guards = EffectClassStructuralGuards::EMPTY;
+        if (guard_bits & 1) != 0 {
+            guards = guards.with_disulfide_break();
+        }
+        if (guard_bits & 2) != 0 {
+            guards = guards.with_metal_ligand();
+        }
+        if (guard_bits & 4) != 0 {
+            guards = guards.with_covalent_ptm_gap();
+        }
+        if (guard_bits & 8) != 0 {
+            guards = guards.with_unmodeled_3d_gap();
+        }
+
+        let cls = MutationalEffectClass::classify(MutationalEffectClassInput {
+            composite_score,
+            msa_total_delta_e,
+            struct3d_delta_e,
+            fitness_source,
+            guards,
+        });
+
+        // 1. Unmodeled 3D gap + composite < -1.0 + no 3D score + no hard lock/PTM gap + non-3D-only
+        //    must classify as MsaDisfavoredUnmodeled3d (never EvolutionarilyIntolerant / Destabilizing3d).
+        if composite_score < -1.0
+            && struct3d_delta_e.is_none()
+            && fitness_source != FitnessSource::Pvvep3dOnly
+            && guards.has_unmodeled_3d_gap()
+            && !guards.breaks_3d_disulfide()
+            && !guards.hits_metal_ligand()
+            && !guards.hits_covalent_ptm_gap()
+        {
+            proptest::prop_assert_eq!(cls, MutationalEffectClass::MsaDisfavoredUnmodeled3d);
+            proptest::prop_assert!(!cls.is_deleterious());
+        }
+
+        // 2. Modeled 3D (>= -1.0) + composite < -1.0 + no disulfide/PTM lock + non-3D-only
+        //    must classify as EvolutionarilyIntolerant.
+        if composite_score < -1.0
+            && struct3d_delta_e.is_some_and(|d| d >= -1.0)
+            && fitness_source != FitnessSource::Pvvep3dOnly
+            && !guards.breaks_3d_disulfide()
+            && !guards.hits_covalent_ptm_gap()
+        {
+            proptest::prop_assert_eq!(cls, MutationalEffectClass::EvolutionarilyIntolerant);
+            proptest::prop_assert!(cls.is_deleterious());
+        }
+    }
 }
 
 #[test]

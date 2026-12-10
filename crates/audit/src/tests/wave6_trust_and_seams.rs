@@ -433,6 +433,7 @@ fn wave6_b2_b3_b4_and_p2_9_host_skip_organelle_leader_wording_and_post_cleavage_
         &arch,
         mito_flags,
         None,
+        crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         &mut sink_sod2,
     );
     let (_, _, sod2_skipped) =
@@ -456,6 +457,7 @@ fn wave6_b2_b3_b4_and_p2_9_host_skip_organelle_leader_wording_and_post_cleavage_
         &arch,
         p53_flags,
         None,
+        crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         &mut sink_p53,
     );
     let (_, _, p53_skipped) =

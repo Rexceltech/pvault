@@ -351,6 +351,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
 
         O::ExposedFreeCysteine3d
         | O::MultidomainComposite3dProjection
+        | O::NativeCytosolicDisulfide
         | O::OddCysteineCountSecreted => M::DisulfidesAndSurface3d,
 
         O::CofactorBufferStabilityHint
@@ -640,7 +641,13 @@ fn reduce_modality_status(
 /// Finalizes `audit_scope`, `template_caveats`, `skipped[]` witnesses, the `audit_checks`
 /// ledger (7 core keys + optional `quaternary_and_assembly` on multimers), and all paired summary
 /// counters in a single post-assembly reducer pass (`INV-W9-LEDGER-DERIVED-1`,
-/// `INV-W9-SKIPPED-BIJECTION-2`, `INV-W9C-MULTIMER-LEDGER-2`, `INV-W9C-TEMPLATE-CAVEATS-SSOT-3`).
+/// `INV-W9-SKIPPED-BIJECTION-2`, `INV-W9C-MULTIMER-LEDGER-2`, `INV-W9C-TEMPLATE-CAVEATS-SSOT-3`,
+/// `INV-W10-2`).
+///
+/// Precedence in `reduce_modality_status` is strictly `Conflict > Skipped (Partial/NotEvaluated) >
+/// Observation > NoModeledFlags`: every `Partial` or `NotEvaluated` modality has `>= 1` matching
+/// `skipped[]` witness, while a `Conflict` modality may additionally carry `skipped[]` caveats
+/// (`skipped_count >= partial_checks + not_evaluated_checks`).
 pub(crate) fn finalize_epistemic_ledger(
     report: &mut ConstructAuditReportDto,
     mut template_caveats: Vec<TemplateCaveatKind>,
