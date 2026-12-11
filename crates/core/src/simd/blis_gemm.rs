@@ -391,7 +391,10 @@ fn sigmoid_16_in_place(row: &mut [f32; 16]) {
     const EXP_BIAS_BASE: u32 = 0x4B40_007F;
     for v in row.iter_mut() {
         let x = *v;
-        let ax = x.abs().min(60.0_f32);
+        // NaN-preserving upper clamp: compiles to a single branchless `vminps` (60.0 first operand)
+        // on AVX2 / `f32x4.pmin` on WASM `simd128` while propagating `NaN` identically to `sigmoid_f32`.
+        let abs_x = x.abs();
+        let ax = if abs_x > 60.0_f32 { 60.0_f32 } else { abs_x };
         let t = ax.mul_add(LOG2_E, MAGIC_ROUND);
         let kf = t - MAGIC_ROUND;
         let r = kf.mul_add(LN2_LO, kf.mul_add(LN2_HI, -ax));
@@ -1374,6 +1377,66 @@ mod tests {
             }
             for &tail_v in &dst[eff_d..] {
                 assert_eq!(tail_v.to_bits(), sentinel.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn sigmoid_epilogue_preserves_nan_and_matches_sigmoid_f32_on_nonfinite_across_all_paths() {
+        // Covers fixed 6x16 (`K = 128`, `K = 256`), generic 6x16 (`K = 17`), `1x16` tail row
+        // (`rows = 7` => 6 + 1), row-major tail (`out_dim = 21` => 16 panel + 5 tail), and `K = 0`.
+        let out_dim = 21usize;
+        let rows = 7usize;
+        let probes = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            100.0_f32,
+            -100.0_f32,
+            0.0_f32,
+            1.25_f32,
+        ];
+        for in_dim in [0usize, 17, 128, 256] {
+            let x = vec![0.0_f32; rows * in_dim];
+            let w_rm = vec![0.0_f32; out_dim * in_dim];
+            let (panels, tail) = pack_row_major(&w_rm, out_dim, in_dim);
+            let w = PackedWeights {
+                panels: &panels,
+                tail: &tail,
+                out_dim,
+                in_dim,
+                full_in_dim: in_dim,
+                col_offset: 0,
+            };
+            for &probe in &probes {
+                let bias = vec![probe; out_dim];
+                let mut out = vec![0.0_f32; rows * out_dim];
+                matmul_nt_packed_fused(
+                    &x,
+                    w,
+                    Some(&bias),
+                    &mut out,
+                    rows,
+                    GemmOutputMode::Overwrite,
+                    GemmEpilogue::Sigmoid,
+                );
+                let expected = sigmoid_f32(probe);
+                for m in 0..rows {
+                    for n in 0..out_dim {
+                        let got = out[m * out_dim + n];
+                        if probe.is_nan() {
+                            assert!(
+                                got.is_nan(),
+                                "K={in_dim} ({m},{n}) must propagate NaN across panel & tail paths, got {got}"
+                            );
+                        } else {
+                            assert!(
+                                (got - expected).abs() <= 1e-6,
+                                "K={in_dim} probe={probe} ({m},{n}): got {got}, expected {expected}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
