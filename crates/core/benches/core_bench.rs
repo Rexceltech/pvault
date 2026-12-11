@@ -1481,6 +1481,80 @@ fn bench_pvs1_wire(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_pvvep05_forward(c: &mut Criterion) {
+    use pvault_core::biophysics::pvvep::{
+        Pvvep05ProteinInput, Pvvep05Scratch, Pvvep05WeightsView, PvvepStruct3dInput,
+        PvvepStructureModality, SyntheticPvvep05Spec, build_synthetic_pvvep05_buf,
+        run_pvvep05_struct3d_forward,
+    };
+
+    let seq_len = 192usize;
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        hidden_dim: 128,
+        s3d_num_layers: 3,
+        evo_num_layers: 3,
+        k_neighbors: 32,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("view PVVEP05");
+    let mut coords = vec![0.0_f32; seq_len * 12];
+    for idx in 0..seq_len {
+        let pos = idx as f32;
+        let cx = 3.8 * (pos * 0.4).cos() + 0.3 * pos;
+        let cy = 3.8 * (pos * 0.4).sin();
+        let cz = 1.5 * pos;
+        coords[idx * 12..idx * 12 + 12].copy_from_slice(&[
+            cx - 0.5,
+            cy,
+            cz,
+            cx,
+            cy,
+            cz,
+            cx + 0.5,
+            cy + 0.2,
+            cz,
+            cx + 0.7,
+            cy - 0.4,
+            cz + 0.2,
+        ]);
+    }
+    let coord_mask = vec![true; seq_len];
+    let s3d_in = PvvepStruct3dInput {
+        coord_n_ca_c_o: &coords,
+        coord_mask: &coord_mask,
+        dssp_3di_u8: None,
+        hse_up_down: None,
+        plddt: None,
+        modality: PvvepStructureModality::AlphaFold,
+        resolution_hundredths: 0,
+    };
+    let input = Pvvep05ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: Some(s3d_in),
+        struct_3d_extra: None,
+        evo_msa: None,
+        regime_override: None,
+    };
+
+    let mut group = c.benchmark_group("pvvep05_forward");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(seq_len as u64));
+    group.bench_function("pvvep05_s3d_192aa_d128_3l_1m", |b| {
+        let mut scratch = Pvvep05Scratch::new();
+        b.iter(|| {
+            let out =
+                run_pvvep05_struct3d_forward(black_box(&view), black_box(&input), &mut scratch)
+                    .expect("pvvep05 s3d forward");
+            black_box(out.h_i[0][0])
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
@@ -1490,6 +1564,7 @@ criterion_group!(
     bench_epistasis_batch,
     bench_pv3dcof2,
     bench_pvtopo_a1,
+    bench_pvvep05_forward,
     bench_pvs1_wire
 );
 criterion_main!(benches);

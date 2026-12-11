@@ -17,7 +17,7 @@ use super::format_v2::{
 };
 use super::kernel::{
     EDGE_TILE_RESIDUES, OVERSIZED_SCRATCH_SEQ_LEN, RECIP_PAIR_BATCH, add_row_in_place_8,
-    add_two_rows_in_place_8, collect_canonical_reciprocal_pairs, fma_gate_val_accum_8,
+    add_two_rows_and_gelu_in_place_8, collect_canonical_reciprocal_pairs, fma_gate_val_accum_8,
     log_sigmoid_f64, symmetrize_and_double_center_20x20,
 };
 use super::struct_physics::NUM_GNM_DYNAMICS_CHANNELS;
@@ -36,7 +36,8 @@ use super::types::{
 };
 use crate::epistasis::{GaussDcaPairRecord, MIN_POTTS_EFFECTIVE_NEFF, POTTS_BLOCK_LEN};
 use crate::simd::blis_gemm::{
-    gelu_in_place, layer_norm_in_place_eps, matmul_nt_packed, sigmoid_f32, sigmoid_in_place,
+    GemmEpilogue, GemmOutputMode, gelu_in_place, layer_norm_in_place_eps, layer_norm_into_eps,
+    matmul_nt_packed_fused, sigmoid_f32,
 };
 use std::collections::{BinaryHeap, HashMap};
 
@@ -953,10 +954,11 @@ fn run_mpnn_node_message_tile(
     let max_node = g.n_tot.saturating_sub(1);
     let tile_edges = (q1 - q0) * k_tot;
 
+    let e_src = &scratch.e[q0 * k_tot * d..q1 * k_tot * d];
     let e_n_buf = &mut scratch.e_n_tile[..tile_edges * d];
-    e_n_buf.copy_from_slice(&scratch.e[q0 * k_tot * d..q1 * k_tot * d]);
     for local_e in 0..tile_edges {
-        layer_norm_in_place_eps(
+        layer_norm_into_eps(
+            &e_src[local_e * d..(local_e + 1) * d],
             &mut e_n_buf[local_e * d..(local_e + 1) * d],
             layer.norm_edge.weight,
             layer.norm_edge.bias,
@@ -965,13 +967,14 @@ fn run_mpnn_node_message_tile(
     }
 
     let m_buf = &mut scratch.m_tile[..tile_edges * m];
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         e_n_buf,
         layer.w1_edge.as_packed(),
         None,
         m_buf,
         tile_edges,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     for q in q0..q1 {
         let ms = &scratch.m_self[q * m..(q + 1) * m];
@@ -984,41 +987,41 @@ fn run_mpnn_node_message_tile(
                 0
             };
             let mn = &scratch.m_nbr[safe_j * m..(safe_j + 1) * m];
-            add_two_rows_in_place_8(&mut m_buf[local_e * m..(local_e + 1) * m], ms, mn);
+            add_two_rows_and_gelu_in_place_8(&mut m_buf[local_e * m..(local_e + 1) * m], ms, mn);
         }
     }
-    gelu_in_place(m_buf);
 
     let mid_buf = &mut scratch.m_mid_tile[..tile_edges * m];
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         m_buf,
         layer.w2.as_packed(),
         layer.w2.bias,
         mid_buf,
         tile_edges,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::GeluExact,
     );
-    gelu_in_place(mid_buf);
 
     let val_buf = &mut scratch.m_val_tile[..tile_edges * d];
     let gate_buf = &mut scratch.m_gate_tile[..tile_edges * d];
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         mid_buf,
         layer.w3.as_packed(),
         layer.w3.bias,
         val_buf,
         tile_edges,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         mid_buf,
         layer.w_gate.as_packed(),
         layer.w_gate.bias,
         gate_buf,
         tile_edges,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::Sigmoid,
     );
-    sigmoid_in_place(gate_buf);
 
     for q in q0..q1 {
         let dh_q = &mut scratch.dh[..d];
@@ -1055,10 +1058,10 @@ fn run_mpnn_node_message(
     let m = dims.msg_dim;
     let eps = dims.ln_eps;
 
-    scratch.h_n.clear();
-    scratch.h_n.extend_from_slice(&scratch.h[..g.n_tot * d]);
+    scratch.h_n.resize(g.n_tot * d, 0.0_f32);
     for node in 0..g.n_tot {
-        layer_norm_in_place_eps(
+        layer_norm_into_eps(
+            &scratch.h[node * d..(node + 1) * d],
             &mut scratch.h_n[node * d..(node + 1) * d],
             layer.norm_node.weight,
             layer.norm_node.bias,
@@ -1068,21 +1071,23 @@ fn run_mpnn_node_message(
 
     scratch.m_self.resize(g.l_q * m, 0.0_f32);
     scratch.m_nbr.resize(g.n_tot * m, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h_n[..g.l_q * d],
         layer.w1_self.as_packed(),
         layer.w1_self.bias,
         &mut scratch.m_self[..g.l_q * m],
         g.l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h_n[..g.n_tot * d],
         layer.w1_nbr.as_packed(),
         None,
         &mut scratch.m_nbr[..g.n_tot * m],
         g.n_tot,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
 
     let max_tile_edges = EDGE_TILE_RESIDUES.min(g.l_q) * g.k_tot;
@@ -1134,13 +1139,14 @@ fn run_mpnn_global_ctx_and_ffn(
     }
     scratch.gc1_buf.resize(gb, 0.0_f32);
     scratch.gc2_buf.resize(d * 2, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.ctx_buf[..d * 2],
         layer.global_ctx_fc1.as_packed(),
         layer.global_ctx_fc1.bias,
         &mut scratch.gc1_buf[..gb],
         1,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     layer_norm_in_place_eps(
         &mut scratch.gc1_buf[..gb],
@@ -1149,13 +1155,14 @@ fn run_mpnn_global_ctx_and_ffn(
         eps,
     );
     gelu_in_place(&mut scratch.gc1_buf[..gb]);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.gc1_buf[..gb],
         layer.global_ctx_fc2.as_packed(),
         layer.global_ctx_fc2.bias,
         &mut scratch.gc2_buf[..d * 2],
         1,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     for v in scratch.gc2_buf.iter_mut().take(d) {
         *v = 2.0_f32 * sigmoid_f32(*v);
@@ -1168,10 +1175,10 @@ fn run_mpnn_global_ctx_and_ffn(
         }
     }
 
-    scratch.h_n.clear();
-    scratch.h_n.extend_from_slice(&scratch.h[..l_q * d]);
+    scratch.h_n.resize(l_q * d, 0.0_f32);
     for q in 0..l_q {
-        layer_norm_in_place_eps(
+        layer_norm_into_eps(
+            &scratch.h[q * d..(q + 1) * d],
             &mut scratch.h_n[q * d..(q + 1) * d],
             layer.norm_ffn.weight,
             layer.norm_ffn.bias,
@@ -1179,25 +1186,24 @@ fn run_mpnn_global_ctx_and_ffn(
         );
     }
     scratch.ffn_hidden.resize(l_q * ffn, 0.0_f32);
-    scratch.dh.resize(l_q * d, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h_n[..l_q * d],
         layer.ffn1.as_packed(),
         layer.ffn1.bias,
         &mut scratch.ffn_hidden[..l_q * ffn],
         l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::GeluExact,
     );
-    gelu_in_place(&mut scratch.ffn_hidden[..l_q * ffn]);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.ffn_hidden[..l_q * ffn],
         layer.ffn2.as_packed(),
         layer.ffn2.bias,
-        &mut scratch.dh[..l_q * d],
+        &mut scratch.h[..l_q * d],
         l_q,
-        false,
+        GemmOutputMode::AccumulateWithBias,
+        GemmEpilogue::None,
     );
-    add_row_in_place_8(&mut scratch.h[..l_q * d], &scratch.dh[..l_q * d]);
 
     // Explicitly restore static partner embeddings [l_q..n_tot) BEFORE edge update
     if n_tot > l_q {
@@ -1217,41 +1223,44 @@ fn run_mpnn_edge_update(
     let k_tot = g.k_tot;
     let max_node = g.n_tot.saturating_sub(1);
 
-    scratch.h_n.clear();
-    scratch.h_n.extend_from_slice(&scratch.h[..g.n_tot * d]);
+    scratch.h_n.resize(g.n_tot * d, 0.0_f32);
     for node in 0..g.n_tot {
-        layer_norm_in_place_eps(
+        layer_norm_into_eps(
+            &scratch.h[node * d..(node + 1) * d],
             &mut scratch.h_n[node * d..(node + 1) * d],
             layer.norm_edge_node.weight,
             layer.norm_edge_node.bias,
             eps,
         );
     }
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h_n[..g.l_q * d],
         layer.e1_self.as_packed(),
         layer.e1_self.bias,
         &mut scratch.m_self[..g.l_q * m],
         g.l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h_n[..g.n_tot * d],
         layer.e1_nbr.as_packed(),
         None,
         &mut scratch.m_nbr[..g.n_tot * m],
         g.n_tot,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
 
     let mut q0 = 0usize;
     while q0 < g.l_q {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(g.l_q);
         let tile_edges = (q1 - q0) * k_tot;
+        let e_src = &scratch.e[q0 * k_tot * d..q1 * k_tot * d];
         let e_n_buf = &mut scratch.e_n_tile[..tile_edges * d];
-        e_n_buf.copy_from_slice(&scratch.e[q0 * k_tot * d..q1 * k_tot * d]);
         for local_e in 0..tile_edges {
-            layer_norm_in_place_eps(
+            layer_norm_into_eps(
+                &e_src[local_e * d..(local_e + 1) * d],
                 &mut e_n_buf[local_e * d..(local_e + 1) * d],
                 layer.norm_edge.weight,
                 layer.norm_edge.bias,
@@ -1260,13 +1269,14 @@ fn run_mpnn_edge_update(
         }
 
         let m_buf = &mut scratch.m_tile[..tile_edges * m];
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             e_n_buf,
             layer.e1_edge.as_packed(),
             None,
             m_buf,
             tile_edges,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::None,
         );
         for q in q0..q1 {
             let es = &scratch.m_self[q * m..(q + 1) * m];
@@ -1279,31 +1289,29 @@ fn run_mpnn_edge_update(
                     0
                 };
                 let en = &scratch.m_nbr[safe_j * m..(safe_j + 1) * m];
-                add_two_rows_in_place_8(&mut m_buf[local_e * m..(local_e + 1) * m], es, en);
+                add_two_rows_and_gelu_in_place_8(
+                    &mut m_buf[local_e * m..(local_e + 1) * m],
+                    es,
+                    en,
+                );
             }
         }
-        gelu_in_place(m_buf);
 
-        let de_buf = &mut scratch.m_val_tile[..tile_edges * d];
-        matmul_nt_packed(
+        let e_tile = &mut scratch.e[q0 * k_tot * d..q1 * k_tot * d];
+        matmul_nt_packed_fused(
             m_buf,
             layer.e2.as_packed(),
             layer.e2.bias,
-            de_buf,
+            e_tile,
             tile_edges,
-            false,
+            GemmOutputMode::AccumulateWithBias,
+            GemmEpilogue::None,
         );
 
-        for q in q0..q1 {
-            for s in 0..k_tot {
-                let global_e = q * k_tot + s;
-                let local_e = (q - q0) * k_tot + s;
-                let dst = &mut scratch.e[global_e * d..(global_e + 1) * d];
-                if g.edge_mask[global_e] {
-                    add_row_in_place_8(dst, &de_buf[local_e * d..(local_e + 1) * d]);
-                } else {
-                    dst.fill(0.0_f32);
-                }
+        for local_e in 0..tile_edges {
+            let global_e = q0 * k_tot + local_e;
+            if !g.edge_mask[global_e] {
+                e_tile[local_e * d..(local_e + 1) * d].fill(0.0_f32);
             }
         }
         q0 = q1;
@@ -1317,10 +1325,10 @@ fn project_recip_edge_nodes(
     scratch: &mut Pvvep05Scratch,
 ) {
     let (d, m, eps) = (dims.hidden_dim, dims.msg_dim, dims.ln_eps);
-    scratch.h_n.clear();
-    scratch.h_n.extend_from_slice(&scratch.h[..l_q * d]);
+    scratch.h_n.resize(l_q * d, 0.0_f32);
     for node in 0..l_q {
-        layer_norm_in_place_eps(
+        layer_norm_into_eps(
+            &scratch.h[node * d..(node + 1) * d],
             &mut scratch.h_n[node * d..(node + 1) * d],
             layer.norm_edge_node.weight,
             layer.norm_edge_node.bias,
@@ -1329,21 +1337,23 @@ fn project_recip_edge_nodes(
     }
     scratch.m_self.resize(l_q * m, 0.0_f32);
     scratch.m_nbr.resize(l_q * m, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h_n[..l_q * d],
         layer.e1_self.as_packed(),
         layer.e1_self.bias,
         &mut scratch.m_self[..l_q * m],
         l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h_n[..l_q * d],
         layer.e1_nbr.as_packed(),
         None,
         &mut scratch.m_nbr[..l_q * m],
         l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
 }
 
@@ -1382,40 +1392,56 @@ fn run_mpnn_edge_update_recip_only(
             let (i_u32, s_u16, j_u32, t_u16) = scratch.recip_pairs[p0 + idx];
             let e_fwd = (i_u32 as usize) * active_k + usize::from(s_u16);
             let e_rev = (j_u32 as usize) * active_k + usize::from(t_u16);
-            let dst_fwd = &mut e_n_buf[(2 * idx) * d..(2 * idx + 1) * d];
-            dst_fwd.copy_from_slice(&scratch.e[e_fwd * d..(e_fwd + 1) * d]);
-            layer_norm_in_place_eps(dst_fwd, layer.norm_edge.weight, layer.norm_edge.bias, eps);
-            let dst_rev = &mut e_n_buf[(2 * idx + 1) * d..(2 * idx + 2) * d];
-            dst_rev.copy_from_slice(&scratch.e[e_rev * d..(e_rev + 1) * d]);
-            layer_norm_in_place_eps(dst_rev, layer.norm_edge.weight, layer.norm_edge.bias, eps);
+            layer_norm_into_eps(
+                &scratch.e[e_fwd * d..(e_fwd + 1) * d],
+                &mut e_n_buf[(2 * idx) * d..(2 * idx + 1) * d],
+                layer.norm_edge.weight,
+                layer.norm_edge.bias,
+                eps,
+            );
+            layer_norm_into_eps(
+                &scratch.e[e_rev * d..(e_rev + 1) * d],
+                &mut e_n_buf[(2 * idx + 1) * d..(2 * idx + 2) * d],
+                layer.norm_edge.weight,
+                layer.norm_edge.bias,
+                eps,
+            );
         }
 
         let m_buf = &mut scratch.m_tile[..rows * m];
-        matmul_nt_packed(e_n_buf, layer.e1_edge.as_packed(), None, m_buf, rows, false);
+        matmul_nt_packed_fused(
+            e_n_buf,
+            layer.e1_edge.as_packed(),
+            None,
+            m_buf,
+            rows,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::None,
+        );
         for idx in 0..bp {
             let (i_u32, _, j_u32, _) = scratch.recip_pairs[p0 + idx];
             let (i, j) = (i_u32 as usize, j_u32 as usize);
-            add_two_rows_in_place_8(
+            add_two_rows_and_gelu_in_place_8(
                 &mut m_buf[(2 * idx) * m..(2 * idx + 1) * m],
                 &scratch.m_self[i * m..(i + 1) * m],
                 &scratch.m_nbr[j * m..(j + 1) * m],
             );
-            add_two_rows_in_place_8(
+            add_two_rows_and_gelu_in_place_8(
                 &mut m_buf[(2 * idx + 1) * m..(2 * idx + 2) * m],
                 &scratch.m_self[j * m..(j + 1) * m],
                 &scratch.m_nbr[i * m..(i + 1) * m],
             );
         }
-        gelu_in_place(m_buf);
 
         let de_buf = &mut scratch.m_val_tile[..rows * d];
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             m_buf,
             layer.e2.as_packed(),
             layer.e2.bias,
             de_buf,
             rows,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::None,
         );
         for idx in 0..bp {
             let (i_u32, s_u16, j_u32, t_u16) = scratch.recip_pairs[p0 + idx];
@@ -2137,41 +2163,39 @@ fn eval_s3d_dense_reciprocal_j_head(
             let e_fwd = (i_u32 as usize) * e_row_stride_k + usize::from(s_u16);
             let e_rev = (j_u32 as usize) * e_row_stride_k + usize::from(t_u16);
 
-            let dst_fwd = &mut scratch.j_e_batch[(2 * idx) * d..(2 * idx + 1) * d];
-            dst_fwd.copy_from_slice(&scratch.e[e_fwd * d..(e_fwd + 1) * d]);
-            layer_norm_in_place_eps(
-                dst_fwd,
+            layer_norm_into_eps(
+                &scratch.e[e_fwd * d..(e_fwd + 1) * d],
+                &mut scratch.j_e_batch[(2 * idx) * d..(2 * idx + 1) * d],
                 member.out_edge_ln.weight,
                 member.out_edge_ln.bias,
                 eps,
             );
-
-            let dst_rev = &mut scratch.j_e_batch[(2 * idx + 1) * d..(2 * idx + 2) * d];
-            dst_rev.copy_from_slice(&scratch.e[e_rev * d..(e_rev + 1) * d]);
-            layer_norm_in_place_eps(
-                dst_rev,
+            layer_norm_into_eps(
+                &scratch.e[e_rev * d..(e_rev + 1) * d],
+                &mut scratch.j_e_batch[(2 * idx + 1) * d..(2 * idx + 2) * d],
                 member.out_edge_ln.weight,
                 member.out_edge_ln.bias,
                 eps,
             );
         }
 
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             &scratch.j_e_batch[..rows * d],
             member.head_j1.as_packed(),
             member.head_j1.bias,
             &mut scratch.j_mid_batch[..rows * jh],
             rows,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::GeluExact,
         );
-        gelu_in_place(&mut scratch.j_mid_batch[..rows * jh]);
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             &scratch.j_mid_batch[..rows * jh],
             member.head_j2.as_packed(),
             member.head_j2.bias,
             &mut scratch.j_raw_batch[..rows * 400],
             rows,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::None,
         );
 
         for idx in 0..bp {
@@ -2216,13 +2240,14 @@ fn eval_indel_heads(
     scratch
         .indel_hmm_buf
         .resize(l_q * PVVEP05_NUM_INDEL_HMM_CHANNELS, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h[..l_q * d],
         head_indel_hmm.as_packed(),
         head_indel_hmm.bias,
         &mut scratch.indel_hmm_buf[..l_q * PVVEP05_NUM_INDEL_HMM_CHANNELS],
         l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     for (q, dst_row) in out.indel_hmm_logits.iter_mut().enumerate().take(l_q) {
         let base = q * PVVEP05_NUM_INDEL_HMM_CHANNELS;
@@ -2240,13 +2265,14 @@ fn eval_indel_heads(
     }
 
     scratch.ins_aa_buf.resize(l_q * NUM_AA_CHANNELS, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h[..l_q * d],
         head_ins_aa.as_packed(),
         head_ins_aa.bias,
         &mut scratch.ins_aa_buf[..l_q * NUM_AA_CHANNELS],
         l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     for (q, dst_row) in out.ins_aa_logits.iter_mut().enumerate().take(l_q) {
         let base = q * NUM_AA_CHANNELS;
@@ -2279,13 +2305,14 @@ fn embed_s3d_member_nodes_and_edges(
     let tail_dim = cfg.edge_in_dim - geom_dim;
 
     scratch.h.resize(total_nodes * d, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.node_in[..total_nodes * PVVEP05_STRUCT3D_NODE_IN_DIM],
         member.node_proj.as_packed(),
         member.node_proj.bias,
         &mut scratch.h[..total_nodes * d],
         total_nodes,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     for node in 0..total_nodes {
         layer_norm_in_place_eps(
@@ -2314,13 +2341,14 @@ fn embed_s3d_member_nodes_and_edges(
             member.edge_proj.as_packed_col_block(geom_dim, tail_dim)
         };
         let e_dst = &mut scratch.e[q0 * active_k * d..q1 * active_k * d];
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             &scratch.edge_tile[..tile_edges * stride],
             packed_w,
             member.edge_proj.bias,
             e_dst,
             tile_edges,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::None,
         );
         for local_e in 0..tile_edges {
             let global_e = q0 * active_k + local_e;
@@ -2412,13 +2440,14 @@ fn eval_s3d_site_fields(
         );
     }
     scratch.h_raw_buf.resize(l_q * NUM_AA_CHANNELS, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h[..l_q * d],
         member.head_h.as_packed(),
         member.head_h.bias,
         &mut scratch.h_raw_buf[..l_q * NUM_AA_CHANNELS],
         l_q,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     for (q, dst_row) in h_i.iter_mut().enumerate().take(l_q) {
         let src = &scratch.h_raw_buf[q * NUM_AA_CHANNELS..(q + 1) * NUM_AA_CHANNELS];
@@ -3292,22 +3321,23 @@ fn eval_v4_skip_gate_mlp(
 ) {
     scratch.skip_gate_mid.resize(seq_len * hidden, 0.0_f32);
     scratch.skip_gate_out.resize(seq_len * out_dim, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.skip_gate_in[..seq_len * PVVEP05_EVO_SKIP_GATE_IN_DIM],
         fc1.as_packed(),
         fc1.bias,
         &mut scratch.skip_gate_mid[..seq_len * hidden],
         seq_len,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::GeluExact,
     );
-    gelu_in_place(&mut scratch.skip_gate_mid[..seq_len * hidden]);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.skip_gate_mid[..seq_len * hidden],
         fc2.as_packed(),
         fc2.bias,
         &mut scratch.skip_gate_out[..seq_len * out_dim],
         seq_len,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
 }
 
@@ -3663,12 +3693,20 @@ fn gather_and_norm_recip_edge_batch(
     for (idx, &(i_u32, s_u16, j_u32, t_u16)) in pairs.iter().enumerate() {
         let e_fwd = (i_u32 as usize) * k + usize::from(s_u16);
         let e_rev = (j_u32 as usize) * k + usize::from(t_u16);
-        let dst_fwd = &mut dst_batch[(2 * idx) * d..(2 * idx + 1) * d];
-        dst_fwd.copy_from_slice(&e_all[e_fwd * d..(e_fwd + 1) * d]);
-        layer_norm_in_place_eps(dst_fwd, ln.weight, ln.bias, eps);
-        let dst_rev = &mut dst_batch[(2 * idx + 1) * d..(2 * idx + 2) * d];
-        dst_rev.copy_from_slice(&e_all[e_rev * d..(e_rev + 1) * d]);
-        layer_norm_in_place_eps(dst_rev, ln.weight, ln.bias, eps);
+        layer_norm_into_eps(
+            &e_all[e_fwd * d..(e_fwd + 1) * d],
+            &mut dst_batch[(2 * idx) * d..(2 * idx + 1) * d],
+            ln.weight,
+            ln.bias,
+            eps,
+        );
+        layer_norm_into_eps(
+            &e_all[e_rev * d..(e_rev + 1) * d],
+            &mut dst_batch[(2 * idx + 1) * d..(2 * idx + 2) * d],
+            ln.weight,
+            ln.bias,
+            eps,
+        );
     }
 }
 
@@ -3713,15 +3751,15 @@ fn eval_evo_v4_low_rank_j_head(
             &mut scratch.j_e_batch[..rows * d],
         );
 
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             &scratch.j_e_batch[..rows * d],
             member.head_j1.as_packed(),
             member.head_j1.bias,
             &mut scratch.j_mid_batch[..rows * jh],
             rows,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::GeluExact,
         );
-        gelu_in_place(&mut scratch.j_mid_batch[..rows * jh]);
 
         for idx in 0..bp {
             let u_fwd = &scratch.j_mid_batch[(2 * idx) * jh..(2 * idx + 1) * jh];
@@ -3738,25 +3776,27 @@ fn eval_evo_v4_low_rank_j_head(
             }
         }
 
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             &scratch.j_pair_plus[..bp * jh],
             coupling.head_c_sym.as_packed(),
             coupling.head_c_sym.bias,
             &mut scratch.j_c_sym_batch[..bp * sym_dim],
             bp,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::None,
         );
         let has_anti = coupling.head_c_anti.is_some() && anti_dim > 0;
         if let Some(c_anti_lin) = coupling.head_c_anti
             && anti_dim > 0
         {
-            matmul_nt_packed(
+            matmul_nt_packed_fused(
                 &scratch.j_pair_minus[..bp * jh],
                 c_anti_lin.as_packed(),
                 None,
                 &mut scratch.j_c_anti_batch[..bp * anti_dim],
                 bp,
-                false,
+                GemmOutputMode::Overwrite,
+                GemmEpilogue::None,
             );
         }
 
@@ -3851,13 +3891,14 @@ fn eval_evo_v4_hopfield_head(
     let r_phy = usize::from(member.hopfield_head.rank.get());
     let out_dim = NUM_AA_CHANNELS * r_phy;
     scratch.hop_raw_buf.resize(ctx.seq_len * out_dim, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h[..ctx.seq_len * d],
         member.hopfield_head.head_hopfield.as_packed(),
         member.hopfield_head.head_hopfield.bias,
         &mut scratch.hop_raw_buf[..ctx.seq_len * out_dim],
         ctx.seq_len,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
 
     let inv_20 = 1.0_f32 / (NUM_AA_CHANNELS as f32);
@@ -3912,13 +3953,14 @@ fn embed_evo_v4_member_nodes_and_edges(
     let eps = cfg.ln_eps;
 
     scratch.h.resize(l * d, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.node_in[..l * PVVEP05_EVO_NODE_IN_DIM],
         member.node_proj.as_packed(),
         member.node_proj.bias,
         &mut scratch.h[..l * d],
         l,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     for q in 0..l {
         layer_norm_in_place_eps(
@@ -3936,13 +3978,14 @@ fn embed_evo_v4_member_nodes_and_edges(
         let tile_edges = (q1 - q0) * k;
         let stride = compute_evo_v4_edge_tile(q0..q1, graph, cfg.max_rel_pos, scratch);
         let e_dst = &mut scratch.e[q0 * k * d..q1 * k * d];
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             &scratch.edge_tile[..tile_edges * stride],
             member.edge_proj.as_packed(),
             member.edge_proj.bias,
             e_dst,
             tile_edges,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::None,
         );
         for local_e in 0..tile_edges {
             let global_e = q0 * k + local_e;
@@ -3976,13 +4019,14 @@ fn eval_evo_v4_site_fields_and_skips(
         );
     }
     scratch.h_raw_buf.resize(l * NUM_AA_CHANNELS, 0.0_f32);
-    matmul_nt_packed(
+    matmul_nt_packed_fused(
         &scratch.h[..l * d],
         member.head_h.as_packed(),
         member.head_h.bias,
         &mut scratch.h_raw_buf[..l * NUM_AA_CHANNELS],
         l,
-        false,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
     );
     scratch.h_skip_buf.clear();
     scratch.h_skip_buf.resize(l * NUM_AA_CHANNELS, 0.0_f32);

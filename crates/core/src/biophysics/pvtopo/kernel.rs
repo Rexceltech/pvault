@@ -12,7 +12,7 @@ use super::types::{
 };
 use crate::simd::blis_gemm::{
     GemmEpilogue, GemmOutputMode, PackedWeights, gelu_in_place, horizontal_sum_8,
-    layer_norm_in_place_eps, matmul_nt_packed, matmul_nt_packed_fused,
+    layer_norm_in_place_eps, matmul_nt_packed_fused,
 };
 
 const S: usize = PVTOPO_NUM_CRF_STATES;
@@ -334,13 +334,14 @@ fn run_stem_conv_ln_gelu(
             if let Some(n_valid) = seq_len.checked_sub(shift)
                 && n_valid > 0
             {
-                matmul_nt_packed(
+                matmul_nt_packed_fused(
                     &scratch.features[shift * in_d..(shift + n_valid) * in_d],
                     w,
                     None,
                     &mut scratch.x[..n_valid * c],
                     n_valid,
-                    true,
+                    GemmOutputMode::Accumulate,
+                    GemmEpilogue::None,
                 );
             }
         } else {
@@ -348,13 +349,14 @@ fn run_stem_conv_ln_gelu(
             if let Some(n_valid) = seq_len.checked_sub(offset)
                 && n_valid > 0
             {
-                matmul_nt_packed(
+                matmul_nt_packed_fused(
                     &scratch.features[..n_valid * in_d],
                     w,
                     None,
                     &mut scratch.x[offset * c..(offset + n_valid) * c],
                     n_valid,
-                    true,
+                    GemmOutputMode::Accumulate,
+                    GemmEpilogue::None,
                 );
             }
         }

@@ -705,3 +705,33 @@ fn window_local_apcmi_csr_preserves_edges_and_global_pos_encoding_on_giant_crop(
         "global 1D positional encoding must distinguish crop_start=1500/4000 from 0/40 (diff={max_h_diff})"
     );
 }
+
+#[test]
+fn add_two_rows_and_gelu_in_place_8_matches_unfused_bit_exact() {
+    use super::kernel::add_two_rows_and_gelu_in_place_8;
+    use crate::simd::blis_gemm::gelu_exact;
+
+    for len in [0usize, 1, 7, 8, 13, 128, 256, 261] {
+        let mut dst: Vec<f32> = (0..len).map(|i| (i as f32) * 0.09 - 1.7).collect();
+        let a: Vec<f32> = (0..len)
+            .map(|i| ((i * 3) % 17) as f32 * 0.11 - 0.8)
+            .collect();
+        let b: Vec<f32> = (0..len)
+            .map(|i| ((i * 5) % 13) as f32 * 0.13 - 0.6)
+            .collect();
+        let expected: Vec<f32> = dst
+            .iter()
+            .zip(&a)
+            .zip(&b)
+            .map(|((&d, &av), &bv)| gelu_exact(d + (av + bv)))
+            .collect();
+        add_two_rows_and_gelu_in_place_8(&mut dst, &a, &b);
+        for i in 0..len {
+            assert_eq!(
+                dst[i].to_bits(),
+                expected[i].to_bits(),
+                "0 ULP mismatch at len={len}, i={i}"
+            );
+        }
+    }
+}
