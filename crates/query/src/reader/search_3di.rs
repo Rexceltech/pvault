@@ -1143,6 +1143,27 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 let Some(entry) = chains.get(c_idx) else {
                     continue;
                 };
+                // Pre-check monotonic protein+modality dedup BEFORE 5-bit unpack and 2D DP
+                // traceback (`seen_stage2_modality` only grows on cutoff-passing hits, so any
+                // already-seen `(pkey, is_exp)` would unconditionally be discarded after DP).
+                let dedup_key = if ctx.params.dedup_by_protein {
+                    let pkey = self.resolve_chain_protein_key(
+                        ctx.view,
+                        c_idx,
+                        ctx.filter_ctx.p3djoin_stem_resolver,
+                        uniprot_ref.as_deref(),
+                    );
+                    let is_exp = soa
+                        .source(c_idx)
+                        .is_some_and(StructureSource::is_experimental);
+                    let key = (pkey, is_exp);
+                    if seen_stage2_modality.contains(&key) {
+                        continue;
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
                 if unpack_candidate_into_scratch(
                     ctx.view,
                     ctx.p1d_view,
@@ -1171,19 +1192,8 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 ) {
                     continue;
                 }
-                if ctx.params.dedup_by_protein {
-                    let pkey = self.resolve_chain_protein_key(
-                        ctx.view,
-                        c_idx,
-                        ctx.filter_ctx.p3djoin_stem_resolver,
-                        uniprot_ref.as_deref(),
-                    );
-                    let is_exp = soa
-                        .source(c_idx)
-                        .is_some_and(StructureSource::is_experimental);
-                    if !seen_stage2_modality.insert((pkey, is_exp)) {
-                        continue;
-                    }
+                if let Some(key) = dedup_key {
+                    seen_stage2_modality.insert(key);
                 }
                 stage2_hits.push((c_idx, aln));
             }
@@ -2606,5 +2616,111 @@ mod tests {
             fnv1a_direct_candidate_key(&aa, &s3di, DirectDedupMode::SequenceOnly1D),
             manual(DirectDedupMode::SequenceOnly1D)
         );
+    }
+
+    #[test]
+    fn stage2_dedup_precheck_admits_fallback_chain_when_first_fails_cutoff_and_skips_after_pass()
+    -> anyhow::Result<()> {
+        let query_seq: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let n = query_seq.len();
+        let helix_angles = vec![
+            (
+                -57.0_f32.to_radians(),
+                -47.0_f32.to_radians(),
+                std::f32::consts::PI
+            );
+            n
+        ];
+        let helix_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&query_seq, &helix_angles);
+        let helix_frame =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&query_seq, &helix_atoms, None)?;
+        let helix_3di = pvault_3d::state3di::extract_3di_sequence(&helix_atoms);
+
+        // Short fragment (16 aa < 50% query coverage of 50 aa) of the SAME protein `P04637`,
+        // followed by two full-length 50-aa chains of `P04637`.
+        let short_seq = query_seq[..16].to_vec();
+        let short_atoms =
+            pvault_3d::nerf::synthesize_ideal_backbone(&short_seq, &helix_angles[..16]);
+        let short_frame =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&short_seq, &short_atoms, None)?;
+        let short_3di = pvault_3d::state3di::extract_3di_sequence(&short_atoms);
+
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("stage2_dedup_precheck.p3d");
+        let mut writer = StructureVaultWriter::new();
+        writer.add_chain(make_stage3_test_chain(
+            "1AAA_A",
+            "P04637",
+            short_seq,
+            short_3di,
+            short_frame,
+        )?)?;
+        writer.add_chain(make_stage3_test_chain(
+            "1BBB_A",
+            "P04637",
+            query_seq.clone(),
+            helix_3di.clone(),
+            helix_frame.clone(),
+        )?)?;
+        writer.add_chain(make_stage3_test_chain(
+            "1CCC_A",
+            "P04637",
+            query_seq.clone(),
+            helix_3di.clone(),
+            helix_frame,
+        )?)?;
+        writer.finish(&p3d_path)?;
+
+        let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        let view = p3d.index_view();
+        let p1d_view = p3d.companion_p1d().index_view();
+        let prep = PreparedStructuralQuery {
+            query_aa: Cow::Borrowed(&query_seq),
+            query_3di: Cow::Borrowed(&helix_3di),
+            query_frame: None,
+            use_1d: true,
+            has_real_query_3di: true,
+            w_1d: 1,
+            w_3di: 2,
+        };
+        let params = Structural3DiSearchParams {
+            min_pct_id: 0,
+            min_pct_id_3di: 0,
+            min_cov: 80,
+            max_e_value: None,
+            dedup_by_protein: true,
+            limit: NonZeroU32::new(10).expect("non-zero"),
+        };
+        let trace_ctx = Stage2TraceCtx {
+            view: &view,
+            p1d_view: &p1d_view,
+            prep: &prep,
+            params: &params,
+            filter_ctx: P3dSearchFilterCtx::default(),
+            ka_ctx: Stage2KaCtx {
+                query_len: u16::try_from(n)?,
+                db_num_seqs: 3,
+                params: KarlinAltschulParams::for_joint_weights(1, 2),
+            },
+            cap: 10,
+            has_positive_cutoff: true,
+        };
+        // Feed chain 0 (short, fails 80% cov cutoff) BEFORE chain 1 (passes) and chain 2 (duplicate).
+        let scored = vec![
+            (0usize, JointDpScore(100), 50.0, 1e-6),
+            (1usize, JointDpScore(90), 45.0, 1e-5),
+            (2usize, JointDpScore(80), 40.0, 1e-4),
+        ];
+        let traced = p3d.trace_stage2_ranked_candidates(&trace_ctx, scored);
+        let traced_ids: Vec<usize> = traced.iter().map(|(idx, _)| *idx).collect();
+        assert_eq!(
+            traced_ids,
+            vec![1],
+            "chain 0 failure must not poison dedup for chain 1, and chain 2 must be skipped"
+        );
+        Ok(())
     }
 }

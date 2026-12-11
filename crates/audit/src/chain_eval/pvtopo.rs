@@ -5,6 +5,7 @@
 
 use super::PrecomputedChainSpine;
 use super::spine::{Tm3dChainEvalCache, Tm3dTemplateTrack, TmSpan3dEnvironment};
+use core::cell::RefCell;
 use core::num::NonZeroU16;
 use pvault_3d::MembraneSlabClass;
 use pvault_core::biophysics::pvtopo::{
@@ -414,6 +415,29 @@ fn extract_nterm_posteriors(
     (p_sec_spi, p_tm1, marginals)
 }
 
+/// Maximum residue capacity retained in the thread-local [`PvTopoScratch`] pool (`1,024 aa`,
+/// `<= ~2.5 MiB` per worker thread) so outlier ultra-long chains do not pin RAM permanently.
+const PVTOPO_TLS_SCRATCH_MAX_RETAINED_LEN: usize = 1_024;
+
+thread_local! {
+    static TLS_PVTOPO_SCRATCH: RefCell<PvTopoScratch> = RefCell::new(PvTopoScratch::new());
+}
+
+/// Runs `f` with a reusable bounded thread-local [`PvTopoScratch`], falling back cleanly to a
+/// stack-owned scratch if re-entrantly borrowed on the same thread.
+pub(crate) fn with_tls_pvtopo_scratch<R>(f: impl FnOnce(&mut PvTopoScratch) -> R) -> R {
+    TLS_PVTOPO_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let out = f(&mut guard);
+            guard.shrink_if_oversized(PVTOPO_TLS_SCRATCH_MAX_RETAINED_LEN);
+            out
+        } else {
+            let mut local = PvTopoScratch::new();
+            f(&mut local)
+        }
+    })
+}
+
 #[inline]
 fn has_any_canonical_aa(residues: &[Residue]) -> bool {
     residues.iter().any(|r| r.as_usize() < 20)
@@ -493,22 +517,24 @@ pub(crate) fn build_spine_pvtopo_cache<S: VaultStorage>(
         });
     }
 
-    let mut scratch = PvTopoScratch::new();
-    let cargo_pred = infer_pvtopo(&view, &inp, &mut scratch).ok()?;
-
-    let expressed_leader_pred = if spec.expressed_residues != spec.eval_residues
-        && spec.expressed_residues.len() >= MIN_PVTOPO_SEQ_LEN
-        && u16::try_from(spec.expressed_residues.len()).is_ok()
-        && has_any_canonical_aa(spec.expressed_residues)
-    {
-        let exp_inp =
-            PvTopoInput::from_residues(spec.expressed_residues).with_coarse_tax(coarse_tax);
-        infer_pvtopo(&view, &exp_inp, &mut scratch)
-            .ok()
-            .map(|p| ExpressedLeaderPvTopoSummary::from_prediction(&p))
-    } else {
-        None
-    };
+    let (cargo_pred, expressed_leader_pred) = with_tls_pvtopo_scratch(|scratch| {
+        let cargo_pred = infer_pvtopo(&view, &inp, scratch).ok()?;
+        let expressed_leader_pred = if spec.expressed_residues != spec.eval_residues
+            && spec.expressed_residues != spec.cargo_residues
+            && spec.expressed_residues.len() >= MIN_PVTOPO_SEQ_LEN
+            && u16::try_from(spec.expressed_residues.len()).is_ok()
+            && has_any_canonical_aa(spec.expressed_residues)
+        {
+            let exp_inp =
+                PvTopoInput::from_residues(spec.expressed_residues).with_coarse_tax(coarse_tax);
+            infer_pvtopo(&view, &exp_inp, scratch)
+                .ok()
+                .map(|p| ExpressedLeaderPvTopoSummary::from_prediction(&p))
+        } else {
+            None
+        };
+        Some((cargo_pred, expressed_leader_pred))
+    })?;
 
     Some(PvTopoSpineCache::from_cargo_prediction(
         &cargo_pred,
@@ -669,8 +695,7 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo(
     }
     let view = topo_model.view().ok()?;
     let inp = PvTopoInput::from_residues(wt_residues);
-    let mut scratch = PvTopoScratch::new();
-    let pred = infer_pvtopo(&view, &inp, &mut scratch).ok()?;
+    let pred = with_tls_pvtopo_scratch(|scratch| infer_pvtopo(&view, &inp, scratch).ok())?;
     pred.sorting_signal
         .filter(|s| s.kind == TopoSortingKind::SecSpi)
         .map(|s| s.cleavage_end0)

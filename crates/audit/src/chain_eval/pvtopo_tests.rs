@@ -159,3 +159,30 @@ fn pvtopo_3d_refutation_preserves_exposed_1tm_and_refutes_buried_globular_or_bet
         true
     ));
 }
+
+#[test]
+fn pvtopo_tls_scratch_is_deterministic_and_reentrant_safe() {
+    use pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf;
+
+    let dilations = [1u16, 2, 4, 8, 16, 32];
+    let temps = [1.0_f32; 4];
+    let buf = build_synthetic_a1_pvtopo_buf(1, 32, 2, &dilations, temps).expect("synthetic pvtopo");
+    let view = buf.as_view().expect("view");
+    let seq: Vec<Residue> = (0u32..48)
+        .map(|i| Residue::from_u8((i % 20) as u8).unwrap_or(Residue::A))
+        .collect();
+    let inp = PvTopoInput::from_residues(&seq);
+
+    let pred_a = with_tls_pvtopo_scratch(|sc| {
+        // Re-entrant nested call on same thread must cleanly use fallback local scratch without panicking.
+        let nested =
+            with_tls_pvtopo_scratch(|inner| infer_pvtopo(&view, &inp, inner).expect("nested"));
+        let outer = infer_pvtopo(&view, &inp, sc).expect("outer");
+        assert_eq!(nested.state_path, outer.state_path);
+        assert_eq!(nested.state_posteriors, outer.state_posteriors);
+        outer
+    });
+    let pred_b = with_tls_pvtopo_scratch(|sc| infer_pvtopo(&view, &inp, sc).expect("second"));
+    assert_eq!(pred_a.state_path, pred_b.state_path);
+    assert_eq!(pred_a.state_posteriors, pred_b.state_posteriors);
+}

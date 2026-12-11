@@ -540,3 +540,32 @@ fn pytorch_golden_parity_fold0_and_5fold_when_artifacts_present() {
         &c.ensemble_5fold_ref
     });
 }
+
+#[test]
+fn pvtopo_scratch_shrink_if_oversized_preserves_determinism() {
+    let dilations = [1u16, 2, 4, 8, 16, 32];
+    let temps = [1.0_f32; 4];
+    let buf = build_synthetic_a1_pvtopo_buf(1, 32, 2, &dilations, temps).expect("synthetic");
+    let view = buf.as_view().expect("view");
+
+    let long_seq: Vec<Residue> = (0u32..1_200)
+        .map(|i| Residue::from_u8((i % 20) as u8).unwrap_or(Residue::A))
+        .collect();
+    let short_seq: Vec<Residue> = (0u32..64)
+        .map(|i| Residue::from_u8((i % 20) as u8).unwrap_or(Residue::A))
+        .collect();
+
+    let mut scratch = PvTopoScratch::new();
+    let _long_pred =
+        infer_pvtopo(&view, &PvTopoInput::from_residues(&long_seq), &mut scratch).expect("long");
+    scratch.shrink_if_oversized(256);
+
+    let after_shrink =
+        infer_pvtopo(&view, &PvTopoInput::from_residues(&short_seq), &mut scratch).expect("after");
+    let mut fresh = PvTopoScratch::new();
+    let from_fresh =
+        infer_pvtopo(&view, &PvTopoInput::from_residues(&short_seq), &mut fresh).expect("fresh");
+    assert_eq!(after_shrink.state_path, from_fresh.state_path);
+    assert_eq!(after_shrink.emissions, from_fresh.emissions);
+    assert_eq!(after_shrink.state_posteriors, from_fresh.state_posteriors);
+}

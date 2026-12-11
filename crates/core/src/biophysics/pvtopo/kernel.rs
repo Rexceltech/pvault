@@ -11,12 +11,14 @@ use super::types::{
     PvTopoSequence,
 };
 use crate::simd::blis_gemm::{
-    PackedWeights, gelu_in_place, horizontal_sum_8, layer_norm_in_place_eps, matmul_nt_packed,
+    GemmEpilogue, GemmOutputMode, PackedWeights, gelu_in_place, horizontal_sum_8,
+    layer_norm_in_place_eps, matmul_nt_packed, matmul_nt_packed_fused,
 };
 
 const S: usize = PVTOPO_NUM_CRF_STATES;
 /// L2-cache-resident row tile for pointwise FFN (`144 = 24 * 6` exact `6x16` microkernel rows;
-/// `144 * 256 * 4 B = 147 KiB` `pw1_hidden` + `74 KiB` `pw2_out` << `1 MiB` L2 even at `L=4,000`).
+/// `144 * 256 * 4 B = 144 KiB` `pw1_hidden` << `1 MiB` L2 while `pw2` accumulates in-place into
+/// `scratch.x` and `n_blk0`-outer `NC=2` keeps `out_sub` = `144 * 32 * 4 B = 18 KiB < 32 KiB` L1D).
 const FFN_TILE_ROWS: usize = 144;
 
 const SLICE_MSA_START: usize = 21;
@@ -34,7 +36,6 @@ pub struct PvTopoScratch {
     x: Vec<f32>,
     h: Vec<f32>,
     pw1_hidden: Vec<f32>,
-    pw2_out: Vec<f32>,
     emissions_sum: Vec<[f32; S]>,
     crf: CrfScratch,
 }
@@ -45,6 +46,53 @@ impl PvTopoScratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Releases excess capacity from any internal scratch arena grown beyond `max_retained_len`
+    /// residues (used by thread-local scratch pools to prevent outlier long chains from pinning
+    /// multi-megabyte buffers permanently).
+    pub fn shrink_if_oversized(&mut self, max_retained_len: usize) {
+        const NOMINAL_CHANNELS: usize = 128;
+        const NOMINAL_EXP_CHANNELS: usize = 256;
+
+        let cap_features = max_retained_len.saturating_mul(PVTOPO_FEATURE_DIM);
+        if self.features.capacity() > cap_features {
+            self.features.clear();
+            self.features.shrink_to_fit();
+        }
+        let cap_hidden = max_retained_len.saturating_mul(NOMINAL_CHANNELS);
+        if self.x.capacity() > cap_hidden {
+            self.x.clear();
+            self.x.shrink_to_fit();
+        }
+        if self.h.capacity() > cap_hidden {
+            self.h.clear();
+            self.h.shrink_to_fit();
+        }
+        let cap_pw1 = FFN_TILE_ROWS
+            .min(max_retained_len.max(1))
+            .saturating_mul(NOMINAL_EXP_CHANNELS);
+        if self.pw1_hidden.capacity() > cap_pw1 {
+            self.pw1_hidden.clear();
+            self.pw1_hidden.shrink_to_fit();
+        }
+        if self.emissions_sum.capacity() > max_retained_len {
+            self.emissions_sum.clear();
+            self.emissions_sum.shrink_to_fit();
+        }
+        let cap_bp = max_retained_len.saturating_mul(S);
+        if self.crf.backpointers.capacity() > cap_bp {
+            self.crf.backpointers.clear();
+            self.crf.backpointers.shrink_to_fit();
+        }
+        if self.crf.alpha.capacity() > max_retained_len {
+            self.crf.alpha.clear();
+            self.crf.alpha.shrink_to_fit();
+        }
+        if self.crf.alpha_valid.capacity() > max_retained_len {
+            self.crf.alpha_valid.clear();
+            self.crf.alpha_valid.shrink_to_fit();
+        }
     }
 }
 
@@ -229,21 +277,6 @@ fn fma_row_8(dst: &mut [f32], src: &[f32], weight: &[f32]) {
 }
 
 #[inline]
-fn accum_residual_8(dst: &mut [f32], src: &[f32]) {
-    let (dc, dr) = dst.as_chunks_mut::<8>();
-    let (sc, sr) = src.as_chunks::<8>();
-    let n8 = dc.len().min(sc.len());
-    for (dv, sv) in dc[..n8].iter_mut().zip(&sc[..n8]) {
-        for i in 0..8 {
-            dv[i] += sv[i];
-        }
-    }
-    for (dv, &sv) in dr.iter_mut().zip(sr) {
-        *dv += sv;
-    }
-}
-
-#[inline]
 fn dot_row_8(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0_f32; 8];
     let (ac, ar) = a.as_chunks::<8>();
@@ -274,15 +307,29 @@ fn run_stem_conv_ln_gelu(
     let tap_panel_stride = (c / 16) * in_d;
 
     scratch.x.resize(seq_len * c, 0.0_f32);
-    for t in 0..seq_len {
-        scratch.x[t * c..(t + 1) * c].copy_from_slice(member.stem_conv_bias);
-    }
+
+    // Center tap (`tap == stem_pad`, `shift == 0`, covers all `0..seq_len` rows) runs first with
+    // `Overwrite` + `stem_conv_bias`, eliminating the separate bias-fill sweep and first-tap `load_out`.
+    let center_panels =
+        &member.stem_conv_panels[stem_pad * tap_panel_stride..(stem_pad + 1) * tap_panel_stride];
+    matmul_nt_packed_fused(
+        &scratch.features[..seq_len * in_d],
+        PackedWeights::from_panels(center_panels, c, in_d),
+        Some(member.stem_conv_bias),
+        &mut scratch.x[..seq_len * c],
+        seq_len,
+        GemmOutputMode::Overwrite,
+        GemmEpilogue::None,
+    );
 
     for tap in 0..stem_k {
+        if tap == stem_pad {
+            continue;
+        }
         let tap_panels =
             &member.stem_conv_panels[tap * tap_panel_stride..(tap + 1) * tap_panel_stride];
         let w = PackedWeights::from_panels(tap_panels, c, in_d);
-        if tap >= stem_pad {
+        if tap > stem_pad {
             let shift = tap - stem_pad;
             if let Some(n_valid) = seq_len.checked_sub(shift)
                 && n_valid > 0
@@ -358,10 +405,9 @@ fn run_dilated_residual_block(
         layer_norm_in_place_eps(h_row, block.ln_weight, block.ln_bias, cfg.layer_norm_eps);
     }
 
-    // 2. L2-resident row-tiled pointwise FFN: pw1 -> exact erf-GELU -> pw2 -> x += dh.
+    // 2. L2-resident row-tiled pointwise FFN: fused pw1+GELU -> in-place pw2+bias+residual into x.
     let tile_max = FFN_TILE_ROWS.min(seq_len);
     scratch.pw1_hidden.resize(tile_max * exp_c, 0.0_f32);
-    scratch.pw2_out.resize(tile_max * c, 0.0_f32);
     let pw1_w = PackedWeights::from_panels(block.pw1_panels, exp_c, c);
     let pw2_w = PackedWeights::from_panels(block.pw2_panels, c, exp_c);
 
@@ -371,26 +417,25 @@ fn run_dilated_residual_block(
         let chunk = r1 - r0;
         let h_chunk = &scratch.h[r0 * c..r1 * c];
         let hidden_chunk = &mut scratch.pw1_hidden[..chunk * exp_c];
-        let out_chunk = &mut scratch.pw2_out[..chunk * c];
 
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             h_chunk,
             pw1_w,
             Some(block.pw1_bias),
             hidden_chunk,
             chunk,
-            false,
+            GemmOutputMode::Overwrite,
+            GemmEpilogue::GeluExact,
         );
-        gelu_in_place(hidden_chunk);
-        matmul_nt_packed(
+        matmul_nt_packed_fused(
             hidden_chunk,
             pw2_w,
             Some(block.pw2_bias),
-            out_chunk,
+            &mut scratch.x[r0 * c..r1 * c],
             chunk,
-            false,
+            GemmOutputMode::AccumulateWithBias,
+            GemmEpilogue::None,
         );
-        accum_residual_8(&mut scratch.x[r0 * c..r1 * c], out_chunk);
         r0 = r1;
     }
 }

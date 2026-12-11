@@ -373,50 +373,159 @@ pub fn resolve_p3d_query_3d_evidence<S: VaultStorage>(
     })
 }
 
+struct PreFilteredStructuralCandidate {
+    c_idx: usize,
+    chain_id: u32,
+    cid: P3dChainId,
+    aln: Joint3DiAlignment,
+    t_res: Vec<Residue>,
+    projected_aa: Vec<u8>,
+}
+
 struct VerifiedStructuralCandidate {
     chain_id: u32,
     tm_score: f32,
     lddt: f32,
     dp_score: i32,
     projected_aa: Vec<u8>,
-    canonical_count: usize,
+}
+
+/// Phase 3a zero-3D pre-filter: checks canonical AA coverage, Wootton–Federhen Shannon entropy
+/// (`>= 0.50 bits`, `INV-W4C-POLYALA-ENTROPY-4`), modeled-pair upper bound, and Szymkiewicz–Simpson
+/// `< 80%` containment redundancy against `anchor_residues` and `existing_flat_msa` BEFORE paying
+/// Section-5 conformation prefetch, `NeRF` backbone reconstruction, Kabsch TM-score, or $C_\alpha$ lDDT.
+fn prefilter_stage3_candidates_by_sequence_and_redundancy<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    anchor_residues: &[Residue],
+    existing_flat_msa: &[u8],
+    existing_n_rows: usize,
+    stage2_hits: Vec<(usize, Joint3DiAlignment)>,
+    proj: &ProjectedQuery3d,
+    min_query_cov_pct: u8,
+) -> Vec<PreFilteredStructuralCandidate> {
+    let l_cols = anchor_residues.len();
+    let anchor_row: Vec<u8> = anchor_residues
+        .iter()
+        .map(|r| {
+            let b = r.as_u8();
+            if b < FLAT_MSA_GAP_BYTE {
+                b
+            } else {
+                FLAT_MSA_GAP_BYTE
+            }
+        })
+        .collect();
+    let u_anchor = anchor_row
+        .iter()
+        .filter(|&&b| b < FLAT_MSA_GAP_BYTE)
+        .count();
+
+    let safe_existing_rows = existing_n_rows.min(existing_flat_msa.len() / l_cols);
+    let mut existing_u_counts = Vec::with_capacity(safe_existing_rows);
+    for r in 0..safe_existing_rows {
+        let row = &existing_flat_msa[r * l_cols..(r + 1) * l_cols];
+        existing_u_counts.push(row.iter().filter(|&&b| b < FLAT_MSA_GAP_BYTE).count());
+    }
+
+    let min_abs_pairs = 25usize.min(proj.projected_modeled_count);
+    let cov_num = usize::from(min_query_cov_pct);
+    let mut survivors = Vec::new();
+
+    for (c_idx, aln) in stage2_hits {
+        let Ok(chain_ord) = u32::try_from(c_idx) else {
+            continue;
+        };
+        let Some(cid) = P3dChainId::new(chain_ord) else {
+            continue;
+        };
+        let Ok(t_res) = p3d.unpack_chain_residues(cid) else {
+            continue;
+        };
+
+        let mut projected_aa = vec![FLAT_MSA_GAP_BYTE; l_cols];
+        let mut modeled_aligned_upper = 0usize;
+        for &(qp, tp) in &aln.aligned_pairs {
+            let q_idx = usize::from(qp);
+            let t_idx = usize::from(tp);
+            if q_idx >= l_cols || t_idx >= t_res.len() {
+                continue;
+            }
+            let res_byte = t_res[t_idx].as_u8();
+            if res_byte < FLAT_MSA_GAP_BYTE {
+                projected_aa[q_idx] = res_byte;
+            }
+            if proj.anchor_to_dense[q_idx].is_some() {
+                modeled_aligned_upper += 1;
+            }
+        }
+
+        // Sound upper bound: finite-Ca filtering in Phase 3b can only keep <= modeled_aligned_upper.
+        if modeled_aligned_upper < min_abs_pairs
+            || modeled_aligned_upper.saturating_mul(100)
+                < proj.projected_modeled_count.saturating_mul(cov_num)
+        {
+            continue;
+        }
+
+        // Canonical AA coverage & Wootton–Federhen Shannon entropy gate (`INV-W4C-POLYALA-ENTROPY-4`).
+        let (u_cand, entropy_bits) = canonical_aa_count_and_shannon_entropy(&projected_aa);
+        if u_cand < min_abs_pairs
+            || u_cand.saturating_mul(100) < proj.projected_modeled_count.saturating_mul(cov_num)
+            || !entropy_bits.is_finite()
+            || entropy_bits < STRUCTURAL_ROW_MIN_SHANNON_ENTROPY_BITS
+        {
+            continue;
+        }
+
+        if row_fails_containment_redundancy_gate(&projected_aa, u_cand, &anchor_row, u_anchor) {
+            continue;
+        }
+        let redundant_with_seq = (0..safe_existing_rows).any(|r| {
+            let row = &existing_flat_msa[r * l_cols..(r + 1) * l_cols];
+            row_fails_containment_redundancy_gate(&projected_aa, u_cand, row, existing_u_counts[r])
+        });
+        if redundant_with_seq {
+            continue;
+        }
+
+        survivors.push(PreFilteredStructuralCandidate {
+            c_idx,
+            chain_id: chain_ord,
+            cid,
+            aln,
+            t_res,
+            projected_aa,
+        });
+    }
+    survivors
 }
 
 fn evaluate_stage3_candidate<S: VaultStorage>(
     p3d: &StructureVaultReader<S>,
-    c_idx: usize,
-    aln: &Joint3DiAlignment,
+    cand: PreFilteredStructuralCandidate,
     proj: &ProjectedQuery3d,
     min_query_cov_pct: u8,
     config: &StructuralMsaAugConfig,
 ) -> Option<VerifiedStructuralCandidate> {
-    let chain_ord = u32::try_from(c_idx).ok()?;
-    let cid = P3dChainId::new(chain_ord)?;
-    let (t_frame, _, _) = p3d.load_state0_frame(cid).ok()?;
-    let t_res = p3d.unpack_chain_residues(cid).ok()?;
-    if t_res.len() != t_frame.len() {
+    let (t_frame, _, _) = p3d.load_state0_frame(cand.cid).ok()?;
+    if cand.t_res.len() != t_frame.len() {
         return None;
     }
-    let t_atoms = t_frame.reconstruct_full(&t_res).ok()?;
-    if t_atoms.len() != t_res.len() {
+    let t_atoms = t_frame.reconstruct_full(&cand.t_res).ok()?;
+    if t_atoms.len() != cand.t_res.len() {
         return None;
     }
 
     let anchor_len = proj.anchor_to_dense.len();
-    let mut paired_q = Vec::with_capacity(aln.aligned_pairs.len());
-    let mut paired_t = Vec::with_capacity(aln.aligned_pairs.len());
-    let mut dense_pairs = Vec::with_capacity(aln.aligned_pairs.len());
-    let mut projected_aa = vec![FLAT_MSA_GAP_BYTE; anchor_len];
+    let mut paired_q = Vec::with_capacity(cand.aln.aligned_pairs.len());
+    let mut paired_t = Vec::with_capacity(cand.aln.aligned_pairs.len());
+    let mut dense_pairs = Vec::with_capacity(cand.aln.aligned_pairs.len());
 
-    for &(qp, tp) in &aln.aligned_pairs {
+    for &(qp, tp) in &cand.aln.aligned_pairs {
         let q_idx = usize::from(qp);
         let t_idx = usize::from(tp);
-        if q_idx >= anchor_len || t_idx >= t_res.len() {
+        if q_idx >= anchor_len || t_idx >= cand.t_res.len() {
             continue;
-        }
-        let res_byte = t_res[t_idx].as_u8();
-        if res_byte < FLAT_MSA_GAP_BYTE {
-            projected_aa[q_idx] = res_byte;
         }
         if let Some(dense_qp) = proj.anchor_to_dense[q_idx]
             && let Some(&ta) = t_atoms.get(t_idx)
@@ -451,83 +560,21 @@ fn evaluate_stage3_candidate<S: VaultStorage>(
         return None;
     }
 
-    // Canonical AA coverage & Wootton–Federhen Shannon entropy gate (`INV-W4C-POLYALA-ENTROPY-4`):
-    // rejects poly-`UNK` / poly-`ALA` cryo-EM backbone traces prior to redundancy filtering.
-    let (u_cand, entropy_bits) = canonical_aa_count_and_shannon_entropy(&projected_aa);
-    if u_cand < min_abs_pairs
-        || u_cand.saturating_mul(100) < proj.projected_modeled_count.saturating_mul(cov_num)
-        || !entropy_bits.is_finite()
-        || entropy_bits < STRUCTURAL_ROW_MIN_SHANNON_ENTROPY_BITS
-    {
-        return None;
-    }
-
     Some(VerifiedStructuralCandidate {
-        chain_id: chain_ord,
+        chain_id: cand.chain_id,
         tm_score: tm_res.tm_score,
         lddt: lddt_res.global_lddt,
-        dp_score: aln.score,
-        projected_aa,
-        canonical_count: u_cand,
+        dp_score: cand.aln.score,
+        projected_aa: cand.projected_aa,
     })
 }
 
-fn filter_non_redundant_structural_rows(
-    anchor_residues: &[Residue],
-    existing_flat_msa: &[u8],
-    existing_n_rows: usize,
+fn collect_verified_structural_rows(
     verified: Vec<VerifiedStructuralCandidate>,
     max_rows: usize,
 ) -> AugmentedStructuralRows {
-    let l_cols = anchor_residues.len();
-    let anchor_row: Vec<u8> = anchor_residues
-        .iter()
-        .map(|r| {
-            let b = r.as_u8();
-            if b < FLAT_MSA_GAP_BYTE {
-                b
-            } else {
-                FLAT_MSA_GAP_BYTE
-            }
-        })
-        .collect();
-    let u_anchor = anchor_row
-        .iter()
-        .filter(|&&b| b < FLAT_MSA_GAP_BYTE)
-        .count();
-
-    let safe_existing_rows = existing_n_rows.min(existing_flat_msa.len() / l_cols);
-    let mut existing_u_counts = Vec::with_capacity(safe_existing_rows);
-    for r in 0..safe_existing_rows {
-        let row = &existing_flat_msa[r * l_cols..(r + 1) * l_cols];
-        existing_u_counts.push(row.iter().filter(|&&b| b < FLAT_MSA_GAP_BYTE).count());
-    }
-
     let mut out = AugmentedStructuralRows::default();
-    for cand in verified {
-        if out.n_rows >= max_rows {
-            break;
-        }
-        if row_fails_containment_redundancy_gate(
-            &cand.projected_aa,
-            cand.canonical_count,
-            &anchor_row,
-            u_anchor,
-        ) {
-            continue;
-        }
-        let redundant_with_seq = (0..safe_existing_rows).any(|r| {
-            let row = &existing_flat_msa[r * l_cols..(r + 1) * l_cols];
-            row_fails_containment_redundancy_gate(
-                &cand.projected_aa,
-                cand.canonical_count,
-                row,
-                existing_u_counts[r],
-            )
-        });
-        if redundant_with_seq {
-            continue;
-        }
+    for cand in verified.into_iter().take(max_rows) {
         out.flat_aa.extend_from_slice(&cand.projected_aa);
         out.weight_multipliers
             .push(structural_row_weight_multiplier(cand.tm_score));
@@ -540,31 +587,32 @@ fn filter_non_redundant_structural_rows(
 
 fn prefetch_and_verify_stage3_candidates<S: VaultStorage>(
     p3d: &StructureVaultReader<S>,
-    stage2_hits: Vec<(usize, Joint3DiAlignment)>,
+    survivors: Vec<PreFilteredStructuralCandidate>,
     proj: &ProjectedQuery3d,
     min_query_cov_pct: u8,
     config: &StructuralMsaAugConfig,
 ) -> Vec<VerifiedStructuralCandidate> {
-    // Offset-sorted batched Section 5 prefetch before parallel Stage-3 NeRF/Kabsch/lDDT verification.
+    if survivors.is_empty() {
+        return Vec::new();
+    }
+    // Offset-sorted batched Section 5 prefetch strictly for Phase 3a non-redundant survivors.
     let view = p3d.index_view();
     let chains = view.chains();
     let confs = view.confs();
-    let mut prefetch_extents: Vec<ByteExtent> = stage2_hits
+    let mut prefetch_extents: Vec<ByteExtent> = survivors
         .iter()
-        .filter_map(|&(c_idx, _)| {
+        .filter_map(|cand| {
             confs
-                .get(chains.get(c_idx)?.first_conf_id as usize)
+                .get(chains.get(cand.c_idx)?.first_conf_id as usize)
                 .and_then(RawConformationEntry::frame_extent)
         })
         .collect();
     prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
     let _ = p3d.storage().fetch_extents(&prefetch_extents);
 
-    let mut verified: Vec<VerifiedStructuralCandidate> = stage2_hits
+    let mut verified: Vec<VerifiedStructuralCandidate> = survivors
         .into_par_iter()
-        .filter_map(|(c_idx, aln)| {
-            evaluate_stage3_candidate(p3d, c_idx, &aln, proj, min_query_cov_pct, config)
-        })
+        .filter_map(|cand| evaluate_stage3_candidate(p3d, cand, proj, min_query_cov_pct, config))
         .collect();
 
     // Strict deterministic total ordering before capping (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
@@ -654,20 +702,31 @@ pub fn retrieve_structural_msa_homologs<S: VaultStorage>(
         };
     }
 
+    let survivors = prefilter_stage3_candidates_by_sequence_and_redundancy(
+        input.p3d,
+        anchor_residues,
+        existing_flat_msa,
+        existing_n_rows,
+        stage2_hits,
+        &proj,
+        min_query_cov_pct,
+    );
+    if survivors.is_empty() {
+        return StructuralMsaRetrievalResult {
+            rows: AugmentedStructuralRows::default(),
+            outcome: StructuralAugmentationOutcome::NoFoldPureHomologsFound,
+            resolved_3d_ca_coords: Some(proj.resolved_ca_coords),
+        };
+    }
+
     let verified = prefetch_and_verify_stage3_candidates(
         input.p3d,
-        stage2_hits,
+        survivors,
         &proj,
         min_query_cov_pct,
         config,
     );
-    let rows = filter_non_redundant_structural_rows(
-        anchor_residues,
-        existing_flat_msa,
-        existing_n_rows,
-        verified,
-        config.max_augmented_rows,
-    );
+    let rows = collect_verified_structural_rows(verified, config.max_augmented_rows);
     let outcome = if rows.n_rows == 0 {
         StructuralAugmentationOutcome::NoFoldPureHomologsFound
     } else {
@@ -954,6 +1013,22 @@ mod tests {
             "multiplier out of [0.20, 0.50]: {}",
             shallow.rows.weight_multipliers[0]
         );
+        assert!(shallow.resolved_3d_ca_coords.is_some());
+
+        // 4. When REMOTE_FOLD is already present in `existing_flat_msa`, Phase 3a pre-filters all
+        //    candidates out with zero Stage-3 work while still returning `resolved_3d_ca_coords`.
+        let remote_bytes: Vec<u8> = residues_from_str(remote_seq)
+            .iter()
+            .map(|r| r.as_u8())
+            .collect();
+        let all_redundant =
+            retrieve_structural_msa_homologs(&anchor, &remote_bytes, 1, 2.0, false, &input);
+        assert_eq!(all_redundant.rows.n_rows, 0);
+        assert_eq!(
+            all_redundant.outcome,
+            StructuralAugmentationOutcome::NoFoldPureHomologsFound
+        );
+        assert!(all_redundant.resolved_3d_ca_coords.is_some());
         Ok(())
     }
 }
