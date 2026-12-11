@@ -19,5 +19,7 @@ Welcome to the `pvault` user and developer documentation. This directory provide
    - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 16,384 B` bounded response guarantee across all 8 consolidated MCP tools.
 4. [**Container Architecture & Binary Formats (`architecture.md`)**](architecture.md)
    - Overview of the `.pvault` (`PVAULT31`) and `.p3d` (v6 `PVAULT32`) zero-copy `mmap` section layouts, companion cold packs (`.pvpack` `PVPACK11` / `.p3d.pack`), and sidecars (`.p3d.p1d`, `dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`).
-5. [**`PVVEP01` Model Card & Release History (`pvvep01-model-card.md`)**](pvvep01-model-card.md)
-   - Architecture, zero-leakage feature contract, zero-shot methodology, licensing (`CC-BY-NC-4.0`), and transparent release/ablation history for `pvault`'s pure-CPU multimodal Potts VEP engine.
+5. [**`PVVEP05` Model Card & Release History (`pvvep05-model-card.md`)**](pvvep05-model-card.md)
+   - Dual-tower architecture (`Struct3dTowerV3` + `EvoTowerV4`), `HybridS2` indels, blind 4-track ProteinGym v1.3 results, `SHA-256` checksums, licensing (`CC-BY-NC-4.0`), and `v1.0 → v5.0` release/ablation history.
+6. [**`PVTOPO01` v2 Model Card (`pvtopo01-model-card.md`)**](pvtopo01-model-card.md)
+   - 5-fold tri-modal dilated ConvNeXt + 13-state linear-chain CRF topology & signal peptide predictor, blind `uniprot_signal_peptide` & `DeepTMHMM` benchmarks, `SHA-256` checksums, and usage.

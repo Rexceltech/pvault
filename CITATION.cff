@@ -15,6 +15,7 @@ repository-code: "https://github.com/Rexceltech/pvault"
 url: "https://github.com/Rexceltech/pvault"
 license: AGPL-3.0-or-later
 version: "0.1.0"
+date-released: "2026-12-11"
 keywords:
   - bioinformatics
   - proteomics

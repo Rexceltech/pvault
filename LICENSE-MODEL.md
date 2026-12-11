@@ -4,7 +4,7 @@ Copyright (C) 2026 Graham Heffern / RexCelTech (`<support@rexceltech.com>`).
 
 ## Scope
 
-This license governs **official pre-trained model weight files** (`*.pvvep`, `*.pvtopo`, `*.pt`, and companion exported weight binaries) published and distributed by **RexCelTech** for `pvault` (including `PVVEP01` variant effect models and `PVTOPO01` topology models).
+This license governs **official pre-trained model weight files** (`*.pvvep`, `*.pvtopo`, `*.pt`, and companion exported weight binaries) published and distributed by **RexCelTech** for `pvault` (including `PVVEP05` / `PVVEP*` variant effect models and `PVTOPO01` topology models).
 
 - **Source Code**: Source code in this repository is licensed separately under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE).
 - **Third-Party Trained Weights**: If you train your own weights from scratch using the open-source training scripts in this repository on your own data, those weights are owned and controlled by you and are **not** subject to this Model Weights License.
@@ -31,7 +31,7 @@ Full legal code: <https://creativecommons.org/licenses/by-nc/4.0/legalcode>
 
 All biological sequence and structural corpora used by RexCelTech to train official `pvault` models are strictly commercial-permissive (`CC0-1.0`, `CC-BY-4.0`, `BSD-2-Clause`, `MIT`, `Apache-2.0`; see [`NOTICE.md`](NOTICE.md)).
 
-Organizations wishing to use official `PVVEP01`, `PVTOPO01`, or future RexCelTech pre-trained model weights in commercial products, proprietary software, closed-source SaaS services, or commercial biotechnology/pharmaceutical R&D may obtain a **Commercial License** directly from RexCelTech:
+Organizations wishing to use official `PVVEP05` / `PVVEP*`, `PVTOPO01`, or future RexCelTech pre-trained model weights in commercial products, proprietary software, closed-source SaaS services, or commercial biotechnology/pharmaceutical R&D may obtain a **Commercial License** directly from RexCelTech:
 
 - **Contact**: [support@rexceltech.com](mailto:support@rexceltech.com)
 - **Hosted Service**: [pvault.rexceltech.com](https://pvault.rexceltech.com)
