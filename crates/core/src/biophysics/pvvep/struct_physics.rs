@@ -1,18 +1,109 @@
 //! Pure-Rust Bounded Gaussian Network Model (GNM) Spectral Mechanics (`INV-V40-GNM-BOUNDED`) and
-//! Pure-Physics Side-Chain `ΔΔG` Proxy (`MJ + Wimley-White Solvation + Steric + Backbone Strain`)
-//! (`pvault_core::biophysics::pvvep::struct_physics`, `INV-V50-WTFREE-2`).
+//! Pure-Physics Side-Chain `ΔΔG` Proxy (`MJ + Rose Globular Transfer + Steric + Backbone Strain`)
+//! (`pvault_core::biophysics::pvvep::struct_physics`, `INV-V50-WTFREE-2`, `INV-W1-PHYS-UNITS-1`).
 //!
 //! Single source of truth hoisted from `pvault-vep-train::struct_aux` and shared identically
 //! across `PVVSHD04` training shard generation and live `PVVEP05` (`Struct3dTowerV3`) inference
-//! with `#![forbid(unsafe_code)]` and zero extra crate dependencies.
+//! with `#![forbid(unsafe_code)]`, zero extra crate dependencies, and compile-time typed physical
+//! energy units (`RtUnits` vs. `KcalPerMol`).
 
 use super::types::{NUM_AA_CHANNELS, f16_bits_to_f32, f32_to_f16_bits};
 use crate::types::Residue;
+use core::ops::{Add, Neg, Sub};
 
 /// Number of backbone coordinate floats per residue (`N, CA, C, O × 3`).
 const BACKBONE_COORD_FLOATS: usize = 12;
 /// Number of normalized HSE channels per residue (`[hse_up, hse_down]`).
 const NUM_HSE_CHANNELS: usize = 2;
+
+/// Thermal energy conversion constant $RT$ at $T = 300\,\text{K}$ in $\text{kcal/mol}$
+/// ($R = 1.9872042586 \times 10^{-3}\,\text{kcal}\cdot\text{mol}^{-1}\cdot\text{K}^{-1} \times 300\,\text{K} \approx 0.59616\,\text{kcal/mol}$;
+/// `INV-W1-PHYS-UNITS-1`).
+pub const RT_300K_KCAL_PER_MOL: f64 = 0.596_16;
+
+/// Zero-cost domain unit newtype for dimensionless thermal energy units ($RT$), preventing raw
+/// mixing with [`KcalPerMol`] (`INV-W1-PHYS-UNITS-1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, PartialOrd)]
+pub struct RtUnits(pub f64);
+
+impl RtUnits {
+    /// Converts thermal energy units ($RT$) to $\text{kcal/mol}$ at $T = 300\,\text{K}$.
+    #[inline]
+    #[must_use]
+    pub const fn to_kcal_per_mol(self) -> KcalPerMol {
+        KcalPerMol(self.0 * RT_300K_KCAL_PER_MOL)
+    }
+}
+
+impl Add for RtUnits {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+
+impl Sub for RtUnits {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+
+impl Neg for RtUnits {
+    type Output = Self;
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self(-self.0)
+    }
+}
+
+/// Zero-cost domain unit newtype for thermodynamic free energies in $\text{kcal/mol}$, preventing
+/// raw mixing with [`RtUnits`] (`INV-W1-PHYS-UNITS-1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, PartialOrd)]
+pub struct KcalPerMol(pub f64);
+
+impl KcalPerMol {
+    /// Scales a free energy in $\text{kcal/mol}$ by a dimensionless factor.
+    #[inline]
+    #[must_use]
+    pub const fn scale(self, factor: f64) -> Self {
+        Self(self.0 * factor)
+    }
+}
+
+impl Add for KcalPerMol {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+
+impl Sub for KcalPerMol {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+
+impl Neg for KcalPerMol {
+    type Output = Self;
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self(-self.0)
+    }
+}
 
 /// Number of bounded GNM spectral dynamics channels per residue (`[gnm_msf, gnm_fast_stiffness, gnm_mean_reff]`).
 pub const NUM_GNM_DYNAMICS_CHANNELS: usize = 3;
@@ -22,10 +113,123 @@ pub const GNM_MIN_COMPONENT_SIZE: usize = 16;
 /// Maximum connected-component size solved in bounded pure-Rust GNM (`n_c > 384` abstains cleanly).
 pub const GNM_MAX_COMPONENT_SIZE: usize = 384;
 const GNM_CONTACT_CUTOFF_A: f64 = 12.0;
+const GNM_CONTACT_CUTOFF_SQ: f64 = GNM_CONTACT_CUTOFF_A * GNM_CONTACT_CUTOFF_A;
+/// Maximum squared `Cα–Cα` distance (`4.5 Å^2 = 20.25 Å^2`) for a valid sequential `(i, i + 1)`
+/// peptide-bond spring in both GNM BFS and Kirchhoff Laplacian assembly (`INV-W1-PHYS-UNITS-1`).
+const GNM_SEQ_PEPTIDE_MAX_CA_DIST_SQ: f64 = 20.25;
+const GNM_MIN_DIST_SQ: f64 = 1e-12;
 const GNM_SIGMA_SQ: f64 = 49.0;
 const GNM_SEQ_BOND_WEIGHT: f64 = 4.0;
 const GNM_ZERO_EIG_TOL: f64 = 1e-6;
 const GNM_MAX_QL_ITERS: usize = 40;
+
+/// Canonical GNM edge classification shared identically by BFS connected-component discovery and
+/// [`build_gnm_laplacian`] (`INV-W1-PHYS-UNITS-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct GnmPairEdge {
+    within_contact_cutoff: bool,
+    has_seq_bond: bool,
+    weight: f64,
+}
+
+impl GnmPairEdge {
+    #[inline]
+    fn is_connected(self) -> bool {
+        self.weight > 0.0
+    }
+}
+
+/// Canonical GNM adjacency & spring-weight predicate gating sequential `(i, i + 1)` peptide springs
+/// on `coord_mask[i] != 0 && coord_mask[j] != 0`, finite coordinates, and `dist_sq <= 20.25`
+/// (`<= 4.5 Å`; `INV-W1-PHYS-UNITS-1`).
+#[inline]
+fn gnm_pair_edge(
+    orig_a: usize,
+    orig_b: usize,
+    ca_coords: &[[f64; 3]],
+    coord_mask_u8: &[u8],
+) -> GnmPairEdge {
+    if orig_a == orig_b
+        || coord_mask_u8.get(orig_a).copied().unwrap_or(0) == 0
+        || coord_mask_u8.get(orig_b).copied().unwrap_or(0) == 0
+    {
+        return GnmPairEdge::default();
+    }
+    let pa = ca_coords[orig_a];
+    let pb = ca_coords[orig_b];
+    if !pa.iter().all(|v| v.is_finite()) || !pb.iter().all(|v| v.is_finite()) {
+        return GnmPairEdge::default();
+    }
+    let dx = pa[0] - pb[0];
+    let dy = pa[1] - pb[1];
+    let dz = pa[2] - pb[2];
+    let d2 = dx * dx + dy * dy + dz * dz;
+    if !d2.is_finite() {
+        return GnmPairEdge::default();
+    }
+    let within_contact_cutoff = d2 <= GNM_CONTACT_CUTOFF_SQ && d2 > GNM_MIN_DIST_SQ;
+    let has_seq_bond = orig_a.abs_diff(orig_b) == 1 && d2 <= GNM_SEQ_PEPTIDE_MAX_CA_DIST_SQ;
+    let mut weight = 0.0f64;
+    if within_contact_cutoff {
+        weight += (-d2 / GNM_SIGMA_SQ).exp();
+    }
+    if has_seq_bond {
+        weight += GNM_SEQ_BOND_WEIGHT;
+    }
+    GnmPairEdge {
+        within_contact_cutoff,
+        has_seq_bond,
+        weight,
+    }
+}
+
+/// Assembled Kirchhoff Laplacian and `<= 12 Å` contact CSR for one GNM connected component.
+struct GnmLaplacian {
+    gamma: Vec<f64>,
+    deg: Vec<f64>,
+    nbr12_offsets: Vec<usize>,
+    nbr12_dst: Vec<usize>,
+}
+
+/// Builds the symmetric Kirchhoff Laplacian `Gamma` over `comp_orig_indices` using the single
+/// canonical [`gnm_pair_edge`] adjacency predicate (`INV-W1-PHYS-UNITS-1`).
+fn build_gnm_laplacian(
+    comp_orig_indices: &[usize],
+    ca_coords: &[[f64; 3]],
+    coord_mask_u8: &[u8],
+) -> GnmLaplacian {
+    let n = comp_orig_indices.len();
+    let mut gamma = vec![0.0f64; n * n];
+    let mut deg = vec![0.0f64; n];
+    let mut nbr12_offsets = Vec::with_capacity(n + 1);
+    let mut nbr12_dst: Vec<usize> = Vec::with_capacity(n * 24);
+
+    for (a, &orig_a) in comp_orig_indices.iter().enumerate() {
+        nbr12_offsets.push(nbr12_dst.len());
+        for (b, &orig_b) in comp_orig_indices.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            let edge = gnm_pair_edge(orig_a, orig_b, ca_coords, coord_mask_u8);
+            if edge.within_contact_cutoff {
+                nbr12_dst.push(b);
+            }
+            if edge.is_connected() {
+                gamma[a * n + b] = -edge.weight;
+                deg[a] += edge.weight;
+            }
+        }
+        gamma[a * n + a] = deg[a];
+    }
+    nbr12_offsets.push(nbr12_dst.len());
+
+    GnmLaplacian {
+        gamma,
+        deg,
+        nbr12_offsets,
+        nbr12_dst,
+    }
+}
 
 /// Cohesive output summary of bounded pure-Rust GNM spectral mechanics (`INV-V40-GNM-BOUNDED`).
 #[derive(Clone, Debug, Default)]
@@ -216,45 +420,16 @@ fn implicit_ql_tridiagonal(
 fn solve_gnm_single_component(
     comp_orig_indices: &[usize],
     ca_coords: &[[f64; 3]],
+    coord_mask_u8: &[u8],
     gnm_out: &mut [u16],
 ) -> bool {
     let n = comp_orig_indices.len();
-    let cutoff_sq = GNM_CONTACT_CUTOFF_A * GNM_CONTACT_CUTOFF_A;
-    let mut gamma = vec![0.0f64; n * n];
-    let mut deg = vec![0.0f64; n];
-    let mut nbr12_offsets = Vec::with_capacity(n + 1);
-    let mut nbr12_dst: Vec<usize> = Vec::with_capacity(n * 24);
-
-    for a in 0..n {
-        nbr12_offsets.push(nbr12_dst.len());
-        let orig_a = comp_orig_indices[a];
-        let pa = ca_coords[orig_a];
-        for b in 0..n {
-            if a == b {
-                continue;
-            }
-            let orig_b = comp_orig_indices[b];
-            let pb = ca_coords[orig_b];
-            let dx = pa[0] - pb[0];
-            let dy = pa[1] - pb[1];
-            let dz = pa[2] - pb[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            let mut w = 0.0f64;
-            if d2 <= cutoff_sq && d2 > 1e-12 {
-                w += (-d2 / GNM_SIGMA_SQ).exp();
-                nbr12_dst.push(b);
-            }
-            if orig_a.abs_diff(orig_b) == 1 {
-                w += GNM_SEQ_BOND_WEIGHT;
-            }
-            if w > 0.0 {
-                gamma[a * n + b] = -w;
-                deg[a] += w;
-            }
-        }
-        gamma[a * n + a] = deg[a];
-    }
-    nbr12_offsets.push(nbr12_dst.len());
+    let GnmLaplacian {
+        mut gamma,
+        deg,
+        nbr12_offsets,
+        nbr12_dst,
+    } = build_gnm_laplacian(comp_orig_indices, ca_coords, coord_mask_u8);
 
     let (mut evals, mut subdiag) = householder_tridiagonalize(&mut gamma, n);
     // Transpose orthogonal Q in-place to column-major so `implicit_ql_tridiagonal` rotates contiguous slices.
@@ -370,8 +545,8 @@ pub fn compute_bounded_gnm_dynamics(
         return summary;
     }
 
-    // BFS connected-component decomposition on Cα <= 12 A + valid sequential |i - j| == 1 edges.
-    let cutoff_sq = GNM_CONTACT_CUTOFF_A * GNM_CONTACT_CUTOFF_A;
+    // BFS connected-component decomposition using the exact same `gnm_pair_edge` predicate as
+    // `build_gnm_laplacian` (Cα <= 12 Å contacts + sequential peptide springs gated on <= 4.5 Å).
     let mut visited = vec![false; n_valid];
     let mut queue = std::collections::VecDeque::new();
     let mut components: Vec<Vec<usize>> = Vec::new();
@@ -387,23 +562,12 @@ pub fn compute_bounded_gnm_dynamics(
         while let Some(u) = queue.pop_front() {
             let orig_u = valid_nodes[u];
             comp.push(orig_u);
-            let pu = ca_coords[orig_u];
             for v in 0..n_valid {
                 if visited[v] {
                     continue;
                 }
                 let orig_v = valid_nodes[v];
-                let connected = if orig_u.abs_diff(orig_v) == 1 {
-                    true
-                } else {
-                    let pv = ca_coords[orig_v];
-                    let dx = pu[0] - pv[0];
-                    let dy = pu[1] - pv[1];
-                    let dz = pu[2] - pv[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    d2 <= cutoff_sq && d2 > 1e-12
-                };
-                if connected {
+                if gnm_pair_edge(orig_u, orig_v, &ca_coords, coord_mask_u8).is_connected() {
                     visited[v] = true;
                     queue.push_back(v);
                 }
@@ -427,7 +591,12 @@ pub fn compute_bounded_gnm_dynamics(
     }
 
     for comp in &components {
-        if !solve_gnm_single_component(comp, &ca_coords, &mut summary.gnm_dynamics_f16) {
+        if !solve_gnm_single_component(
+            comp,
+            &ca_coords,
+            coord_mask_u8,
+            &mut summary.gnm_dynamics_f16,
+        ) {
             summary.gnm_dynamics_f16.fill(0);
             summary.has_gnm_dynamics = false;
             summary.valid_components = 0;
@@ -439,10 +608,34 @@ pub fn compute_bounded_gnm_dynamics(
     summary
 }
 
-// Wimley-White whole-residue octanol-water hydrophobicity (`-DeltaG_woct`, kcal/mol, A..Y order).
-const WW_HYDRO: [f64; NUM_AA_CHANNELS] = [
-    -0.50, 0.02, -3.64, -3.63, 1.71, -1.15, -2.33, 1.12, -2.80, 1.25, 0.67, -0.85, -0.14, -0.77,
-    -1.81, -0.46, -0.25, 0.46, 2.09, 0.71,
+/// Experimentally grounded globular water-to-core transfer free energy in `kcal/mol` at `300 K`
+/// (`A..Y` canonical order; higher = more favorable in buried globular core; `INV-W1-PHYS-UNITS-1`).
+///
+/// Derived directly from Rose, Geselowitz, Lesser, Lee, & Zehfus (1985), *Science* 229(4716):834–838,
+/// Table 2 mean fractional area burial `f_buried` across soluble globular proteins via exact
+/// Boltzmann transfer free energy `RT_300K * ln(f / (1 - f))`
+/// (`f = [0.74, 0.91, 0.62, 0.62, 0.88, 0.72, 0.78, 0.88, 0.52, 0.85, 0.85, 0.63, 0.64, 0.62, 0.64, 0.66, 0.70, 0.86, 0.85, 0.76]`).
+const GLOBULAR_TRANSFER_DG: [KcalPerMol; NUM_AA_CHANNELS] = [
+    KcalPerMol(0.623_565), // A (f=0.74)
+    KcalPerMol(1.379_297), // C (f=0.91)
+    KcalPerMol(0.291_849), // D (f=0.62)
+    KcalPerMol(0.291_849), // E (f=0.62)
+    KcalPerMol(1.187_807), // F (f=0.88)
+    KcalPerMol(0.563_050), // G (f=0.72)
+    KcalPerMol(0.754_540), // H (f=0.78)
+    KcalPerMol(1.187_807), // I (f=0.88)
+    KcalPerMol(0.047_718), // K (f=0.52)
+    KcalPerMol(1.034_100), // L (f=0.85)
+    KcalPerMol(1.034_100), // M (f=0.85)
+    KcalPerMol(0.317_286), // N (f=0.63)
+    KcalPerMol(0.343_009), // P (f=0.64)
+    KcalPerMol(0.291_849), // Q (f=0.62)
+    KcalPerMol(0.343_009), // R (f=0.64)
+    KcalPerMol(0.395_429), // S (f=0.66)
+    KcalPerMol(0.505_125), // T (f=0.70)
+    KcalPerMol(1.082_203), // V (f=0.86)
+    KcalPerMol(1.034_100), // W (f=0.85)
+    KcalPerMol(0.687_181), // Y (f=0.76)
 ];
 
 // Zamyatnin (1972) amino acid residue volumes (A^3, A..Y order).
@@ -452,22 +645,58 @@ const VOL_AA: [f64; NUM_AA_CHANNELS] = [
 ];
 
 // Pace & Scholtz (1998) alpha-helix propensity penalty (kcal/mol, A..Y order).
-const HELIX_PENALTY: [f64; NUM_AA_CHANNELS] = [
-    0.00, 0.68, 0.69, 0.40, 0.54, 1.00, 0.61, 0.41, 0.26, 0.21, 0.24, 0.65, 3.16, 0.39, 0.21, 0.50,
-    0.66, 0.61, 0.49, 0.53,
+const HELIX_PENALTY: [KcalPerMol; NUM_AA_CHANNELS] = [
+    KcalPerMol(0.00),
+    KcalPerMol(0.68),
+    KcalPerMol(0.69),
+    KcalPerMol(0.40),
+    KcalPerMol(0.54),
+    KcalPerMol(1.00),
+    KcalPerMol(0.61),
+    KcalPerMol(0.41),
+    KcalPerMol(0.26),
+    KcalPerMol(0.21),
+    KcalPerMol(0.24),
+    KcalPerMol(0.65),
+    KcalPerMol(3.16),
+    KcalPerMol(0.39),
+    KcalPerMol(0.21),
+    KcalPerMol(0.50),
+    KcalPerMol(0.66),
+    KcalPerMol(0.61),
+    KcalPerMol(0.49),
+    KcalPerMol(0.53),
 ];
 
-// Kim & Berg (1993) / Minor & Kim beta-sheet propensity penalty (kcal/mol, A..Y order).
-const SHEET_PENALTY: [f64; NUM_AA_CHANNELS] = [
-    0.80, 0.48, 1.38, 0.99, 0.14, 1.80, 0.82, 0.00, 0.73, 0.49, 0.28, 0.92, 3.00, 0.77, 0.55, 0.30,
-    0.17, 0.18, 0.46, 0.04,
+// Kim & Berg (1993) / Minor & Kim (1994) beta-sheet propensity penalty (kcal/mol, A..Y order).
+const SHEET_PENALTY: [KcalPerMol; NUM_AA_CHANNELS] = [
+    KcalPerMol(0.80),
+    KcalPerMol(0.48),
+    KcalPerMol(1.38),
+    KcalPerMol(0.99),
+    KcalPerMol(0.14),
+    KcalPerMol(1.80),
+    KcalPerMol(0.82),
+    KcalPerMol(0.00),
+    KcalPerMol(0.73),
+    KcalPerMol(0.49),
+    KcalPerMol(0.28),
+    KcalPerMol(0.92),
+    KcalPerMol(3.00),
+    KcalPerMol(0.77),
+    KcalPerMol(0.55),
+    KcalPerMol(0.30),
+    KcalPerMol(0.17),
+    KcalPerMol(0.18),
+    KcalPerMol(0.46),
+    KcalPerMol(0.04),
 ];
 
 /// Miyazawa & Jernigan (1996, *J. Mol. Biol.* 256:623–644, Table 3) symmetric `20×20` contact
-/// energy matrix in canonical `ACDEFGHIKLMNPQRSTVWY` (`0..20`) order (`RT` units).
-const MJ_MAT: [[f64; NUM_AA_CHANNELS]; NUM_AA_CHANNELS] = build_mj_matrix_canonical();
+/// energy matrix in canonical `ACDEFGHIKLMNPQRSTVWY` (`0..20`) order, typed in [`RtUnits`].
+const MJ_MAT: [[RtUnits; NUM_AA_CHANNELS]; NUM_AA_CHANNELS] = build_mj_matrix_canonical();
 
-const fn build_mj_matrix_canonical() -> [[f64; NUM_AA_CHANNELS]; NUM_AA_CHANNELS] {
+const fn build_mj_matrix_canonical() -> [[RtUnits; NUM_AA_CHANNELS]; NUM_AA_CHANNELS] {
     // Original Table 3 order `CMFILVWYAGTSNQDEHRKP` mapped to alphabetical `ACDEFGHIKLMNPQRSTVWY`.
     const ORDER: [usize; 20] = [
         1, 10, 4, 7, 9, 17, 18, 19, 0, 5, 16, 15, 11, 13, 2, 3, 6, 14, 8, 12,
@@ -526,7 +755,7 @@ const fn build_mj_matrix_canonical() -> [[f64; NUM_AA_CHANNELS]; NUM_AA_CHANNELS
         &[-0.12, -0.97],
         &[-1.75],
     ];
-    let mut mat = [[0.0f64; 20]; 20];
+    let mut mat = [[RtUnits(0.0); 20]; 20];
     let mut i = 0usize;
     while i < 20 {
         let ai = ORDER[i];
@@ -534,7 +763,7 @@ const fn build_mj_matrix_canonical() -> [[f64; NUM_AA_CHANNELS]; NUM_AA_CHANNELS
         let mut off = 0usize;
         while off < row.len() {
             let aj = ORDER[i + off];
-            let v = row[off];
+            let v = RtUnits(row[off]);
             mat[ai][aj] = v;
             mat[aj][ai] = v;
             off += 1;
@@ -733,13 +962,13 @@ fn build_phys_ddg_neighborhood(
     }
 }
 
-/// Computes pure-physics side-chain `ΔΔG` (`[L * 20]` `f16` bits; `0` ML weights):
-/// `0.6 * MJ(<8A Cβ) + Wimley-White solvation + steric clash/cavity + 0.7 * DSSP/Gly backbone strain`
-/// (`INV-V40-SHARD-V4-2`). Higher = fitter / more stabilizing; exact `0.0` at WT and unmodeled sites.
+/// Computes pure-physics side-chain `ΔΔG` (`[L * 20]` `f16` bits in `kcal/mol`; `0` ML weights):
+/// `RT * MJ(<8A Cβ) + Rose globular water-to-core transfer + steric clash/cavity + 0.7 * DSSP/Gly backbone strain`
+/// (`INV-V40-SHARD-V4-2`, `INV-W1-PHYS-UNITS-1`). Higher = fitter / more stabilizing; exact `0.0` at WT and unmodeled sites.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Composite physical ddG is clamped to [-50.0, 50.0] before casting to f32/f16"
+    reason = "Composite physical ddG in kcal/mol is clamped to [-50.0, 50.0] before casting to f32/f16"
 )]
 pub fn compute_pure_physics_ddg_f16(
     anchor_seq: &[Residue],
@@ -778,15 +1007,15 @@ pub fn compute_pure_physics_ddg_f16(
             && backbone_phi_deg(coord_n_ca_c_o_f32, coord_mask_u8, i)
                 .is_some_and(|phi| phi > 15.0 && phi < 165.0);
 
-        let mut e_mj = [0.0f64; NUM_AA_CHANNELS];
+        let mut e_mj = [RtUnits(0.0); NUM_AA_CHANNELS];
         for (a, slot) in e_mj.iter_mut().enumerate() {
             let mut acc = 0.0f64;
             for (b, &cnt) in nb.nbr_aa_counts[i].iter().enumerate() {
                 if cnt > 0 {
-                    acc += f64::from(cnt) * MJ_MAT[a][b];
+                    acc += f64::from(cnt) * MJ_MAT[a][b].0;
                 }
             }
-            *slot = acc;
+            *slot = RtUnits(acc);
         }
         let e_mj_wt = e_mj[wt];
 
@@ -796,27 +1025,139 @@ pub fn compute_pure_physics_ddg_f16(
                 out[base + a] = 0;
                 continue;
             }
-            let ddg_solv = b_centered * (WW_HYDRO[a] - WW_HYDRO[wt]);
+            let ddg_mj: KcalPerMol = (-(e_mj[a] - e_mj_wt)).to_kcal_per_mol();
+            let ddg_solv: KcalPerMol =
+                (GLOBULAR_TRANSFER_DG[a] - GLOBULAR_TRANSFER_DG[wt]).scale(b_centered);
             let dvol = (VOL_AA[a] - VOL_AA[wt]) / 100.0;
-            let ddg_steric = if dvol > 0.0 {
+            let ddg_steric = KcalPerMol(if dvol > 0.0 {
                 -2.5 * b2 * dvol
             } else {
                 -1.2 * b2 * (-dvol)
-            };
+            });
             let mut ddg_bb = match dssp_2bit {
                 1 => -(HELIX_PENALTY[a] - HELIX_PENALTY[wt]),
                 2 => -(SHEET_PENALTY[a] - SHEET_PENALTY[wt]),
-                _ => 0.0,
+                _ => KcalPerMol(0.0),
             };
             if pos_phi_gly {
-                ddg_bb -= 2.5;
+                ddg_bb = ddg_bb - KcalPerMol(2.5);
             }
-            let ddg_mj = -(e_mj[a] - e_mj_wt);
-            let comp =
-                (0.6 * ddg_mj + ddg_solv + ddg_steric + 0.7 * ddg_bb).clamp(-50.0, 50.0) as f32;
+            let total_kcal: KcalPerMol = ddg_mj + ddg_solv + ddg_steric + ddg_bb.scale(0.7);
+            let comp = total_kcal.0.clamp(-50.0, 50.0) as f32;
             out[base + a] = f32_to_f16_bits(comp);
         }
     }
 
     (out, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_helical_coords(l: usize, shift_after: Option<(usize, f32)>) -> Vec<f32> {
+        let mut coords = vec![0.0f32; l * BACKBONE_COORD_FLOATS];
+        for i in 0..l {
+            let t = i as f32;
+            let b = i * BACKBONE_COORD_FLOATS;
+            let x_shift = shift_after.map_or(0.0, |(cut, dx)| if i >= cut { dx } else { 0.0 });
+            coords[b + 3] = 2.3 * (t * 1.745).cos() + x_shift;
+            coords[b + 4] = 2.3 * (t * 1.745).sin();
+            coords[b + 5] = 1.5 * t;
+        }
+        coords
+    }
+
+    #[test]
+    fn gnm_chain_break_over_12a_splits_bfs_and_zeroes_laplacian_spring() {
+        // Two 20-residue continuous helices placed > 25 A apart with all coord_mask == 1
+        // (no unmodeled gap residue between index 19 and 20, purely a spatial chain break).
+        let l = 40usize;
+        let coords = build_helical_coords(l, Some((20, 40.0)));
+        let mask = vec![1u8; l];
+
+        // 1. BFS must split into 2 independent 20-residue components (max_component_size == 20).
+        let gnm = compute_bounded_gnm_dynamics(&coords, &mask);
+        assert!(gnm.has_gnm_dynamics);
+        assert_eq!(
+            gnm.valid_components, 2,
+            "chain break > 12 A must split BFS into 2 components"
+        );
+        assert_eq!(gnm.max_component_size, 20);
+
+        // 2. Direct Laplacian assembly across all 40 indices must have exact 0.0 spring across (19, 20)
+        // while preserving full sequential peptide springs on continuous bonds (18, 19) and (20, 21).
+        let ca: Vec<[f64; 3]> = (0..l)
+            .map(|i| {
+                let b = i * BACKBONE_COORD_FLOATS;
+                [
+                    f64::from(coords[b + 3]),
+                    f64::from(coords[b + 4]),
+                    f64::from(coords[b + 5]),
+                ]
+            })
+            .collect();
+        let all_idx: Vec<usize> = (0..l).collect();
+        let lap = build_gnm_laplacian(&all_idx, &ca, &mask);
+        assert_eq!(
+            lap.gamma[19 * l + 20],
+            0.0,
+            "Laplacian must have exact zero spring across > 12 A chain break"
+        );
+        assert_eq!(lap.gamma[20 * l + 19], 0.0);
+        assert!(
+            lap.gamma[18 * l + 19] <= -GNM_SEQ_BOND_WEIGHT,
+            "continuous bond (18, 19) must retain sequential spring"
+        );
+        assert!(
+            lap.gamma[20 * l + 21] <= -GNM_SEQ_BOND_WEIGHT,
+            "continuous bond (20, 21) must retain sequential spring"
+        );
+
+        // 3. Continuous 20-residue fragment solved alone must be bit-identical to the first
+        // 20-residue fragment of the split 40-residue chain.
+        let coords_frag0 = coords[..20 * BACKBONE_COORD_FLOATS].to_vec();
+        let gnm_frag0 = compute_bounded_gnm_dynamics(&coords_frag0, &[1u8; 20]);
+        assert!(gnm_frag0.has_gnm_dynamics);
+        assert_eq!(gnm_frag0.valid_components, 1);
+        assert_eq!(
+            &gnm.gnm_dynamics_f16[..20 * NUM_GNM_DYNAMICS_CHANNELS],
+            &gnm_frag0.gnm_dynamics_f16[..],
+            "split component dynamics must be bit-identical to isolated fragment"
+        );
+    }
+
+    #[test]
+    fn typed_energy_units_and_rose_globular_transfer_scale_consistency() {
+        // Verify zero-cost layout & exact RT -> kcal/mol conversion.
+        assert_eq!(core::mem::size_of::<RtUnits>(), core::mem::size_of::<f64>());
+        assert_eq!(
+            core::mem::size_of::<KcalPerMol>(),
+            core::mem::size_of::<f64>()
+        );
+        let one_rt = RtUnits(1.0).to_kcal_per_mol();
+        assert!((one_rt.0 - RT_300K_KCAL_PER_MOL).abs() < 1e-12);
+
+        // Verify Rose et al. (1985) globular transfer free energies match RT * ln(f / (1 - f))
+        // and place hydrophobic core residues (I, F, V, L) strictly above charged polar (K, D, E, R).
+        let rose_f: [f64; NUM_AA_CHANNELS] = [
+            0.74, 0.91, 0.62, 0.62, 0.88, 0.72, 0.78, 0.88, 0.52, 0.85, 0.85, 0.63, 0.64, 0.62,
+            0.64, 0.66, 0.70, 0.86, 0.85, 0.76,
+        ];
+        for (a, &f) in rose_f.iter().enumerate() {
+            let expected = RtUnits((f / (1.0 - f)).ln()).to_kcal_per_mol();
+            assert!(
+                (GLOBULAR_TRANSFER_DG[a].0 - expected.0).abs() < 1e-5,
+                "Rose transfer dG mismatch at aa={a}: {} vs {}",
+                GLOBULAR_TRANSFER_DG[a].0,
+                expected.0
+            );
+        }
+        // Core hydrophobic (I=7, L=9, V=17, F=4) > charged polar (D=2, E=3, K=8, R=14)
+        for &hydro in &[4usize, 7, 9, 17] {
+            for &polar in &[2usize, 3, 8, 14] {
+                assert!(GLOBULAR_TRANSFER_DG[hydro] > GLOBULAR_TRANSFER_DG[polar]);
+            }
+        }
+    }
 }
