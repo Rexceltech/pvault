@@ -1714,6 +1714,8 @@ def _score_pvvep05_regime_edit_span(
             beta_evo=beta_evo,
             s3d_tower=s3d_tower,
             evo_tower=evo_tower,
+            indel_reg_beta=indel_reg_beta,
+            indel_reg_half_win=indel_reg_half_win,
             rms_min_scale=rms_min_scale,
         )
     return score_pvvep05_fused_indel_edit_s2_numpy(

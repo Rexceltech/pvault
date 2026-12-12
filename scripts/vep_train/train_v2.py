@@ -70,6 +70,8 @@ from .constants import (
     PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVEP05_DEFAULT_RMS_MIN_SCALE,
     PVVEP05_UNIFIED_MDI_PROB_EPS,
+    PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
+    PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
     PVVSHD_V2_VERSION,
     PVVSHD_V3_VERSION,
     PVVSHD_V4_VERSION,
@@ -1079,16 +1081,17 @@ def evaluate_v2_tower_validation(
                 & fin_mi_v
                 & fin_ii_v
             )
-            inv_sig_v = (1.0 / sigmas.clamp_min(PVVEP05_DEFAULT_RMS_MIN_SCALE))[:, None, None]
-            ell_norm_v = F.log_softmax(wt_cond * inv_sig_v, dim=-1)
-            ell_wt_v = torch.gather(ell_norm_v, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
-            c_site_pred_v = ell_wt_v - _LOG_UNIF_20_F32
-            p_deep_wt_v = torch.where(
-                wt_valid & deep_v,
-                torch.gather(deep_aa, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1),
-                torch.full_like(ell_wt_v, 1.0 / float(NUM_AA_CHANNELS)),
-            ).clamp(PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0)
-            c_site_tgt_v = torch.log(p_deep_wt_v) - _LOG_UNIF_20_F32
+            inv_sig_v = (1.0 / sigmas.clamp_min(PVVEP05_DEFAULT_RMS_MIN_SCALE))[:, None]
+            wt_cond_wt_v = torch.gather(wt_cond, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+            c_site_pred_v = (wt_cond_wt_v - wt_cond.mean(dim=-1)) * inv_sig_v
+            deep_aa_safe_v = torch.where(
+                (wt_valid & deep_v).unsqueeze(-1),
+                deep_aa,
+                torch.full_like(deep_aa, 1.0 / float(NUM_AA_CHANNELS)),
+            ).clamp(PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS, 1.0)
+            log_deep_all_v = torch.log(deep_aa_safe_v)
+            log_deep_wt_v = torch.gather(log_deep_all_v, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+            c_site_tgt_v = log_deep_wt_v - log_deep_all_v.mean(dim=-1)
 
             p_md_pred_v = torch.sigmoid(outputs.indel_hmm_logits[..., 0]).clamp(
                 PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
@@ -1096,7 +1099,7 @@ def evaluate_v2_tower_validation(
             half_v = torch.full_like(p_md_pred_v, 0.5)
             pred_del_lo_v = (torch.log(p_md_pred_v) - torch.log(1.0 - p_md_pred_v)) - c_site_pred_v
             p_md_tgt_v = torch.where(uni_del_v, hmm_raw[..., 0], half_v).clamp(
-                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
             )
             tgt_del_lo_v = (torch.log(p_md_tgt_v) - torch.log(1.0 - p_md_tgt_v)) - c_site_tgt_v
             u_del_lmap_v = F.smooth_l1_loss(pred_del_lo_v, tgt_del_lo_v, beta=1.0, reduction="none")
@@ -1114,13 +1117,13 @@ def evaluate_v2_tower_validation(
                 torch.log(p_mi_pred_v) + torch.log(1.0 - p_ii_pred_v) - torch.log(1.0 - p_md_pred_v) - c_junc_pred_v
             )
             p_md_ins_t = torch.where(uni_ins_v, hmm_raw[..., 0], half_v).clamp(
-                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
             )
             p_mi_ins_t = torch.where(uni_ins_v, hmm_raw[..., 2], half_v).clamp(
-                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
             )
             p_ii_ins_t = torch.where(uni_ins_v, hmm_raw[..., 3], half_v).clamp(
-                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
             )
             tgt_ins_lo_v = (
                 torch.log(p_mi_ins_t) + torch.log(1.0 - p_ii_ins_t) - torch.log(1.0 - p_md_ins_t) - c_junc_tgt_v

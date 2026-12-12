@@ -1289,6 +1289,196 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         )
         self.assertAlmostEqual(got_ins, ref_ins, places=12)
 
+    def test_unified_mdi_unsaturated_margin_shift_invariance_and_register_lme_parity(self) -> None:
+        import math
+        from vep_train.export_pvvep import (
+            _score_pvvep05_tower_deletion_span_unified_mdi,
+            _score_pvvep05_tower_insertion_span_unified_mdi,
+            numpy_pvvep05_single_mutant_delta_e,
+            score_pvvep05_fused_indel_edit_unified_mdi_numpy,
+            score_pvvep05_indel_edit_unified_mdi_numpy,
+        )
+        from vep_train.model_v2 import (
+            score_unified_mdi_deletion,
+            score_unified_mdi_edit_span,
+            score_unified_mdi_insertion,
+        )
+
+        rng = np.random.Generator(np.random.PCG64(20260609))
+        seq_len, k, rank = 16, 6, 4
+        wt = rng.integers(0, 20, size=seq_len, dtype=np.int64)
+        nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
+        edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+        slot_of: list[dict[int, int]] = [{} for _ in range(seq_len)]
+        for i in range(seq_len):
+            nbrs = [j for j in range(max(0, i - 3), min(seq_len, i + 4)) if j != i][:k]
+            for s, j in enumerate(nbrs):
+                nbr_idx[i, s] = j
+                edge_mask[i, s] = True
+                slot_of[i][j] = s
+
+        # 1. Unsaturated margin (> ln(20) = 2.996) + constant-shift invariance + flat site == 0 margin
+        cond = np.zeros((seq_len, 20), dtype=np.float32)
+        j_zero = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+        hmm_zero = np.zeros((seq_len, 4), dtype=np.float32)  # p=0.5 -> log(p/(1-p)) == 0
+        ins_zero = np.zeros((seq_len, 20), dtype=np.float32)
+        sw_ones = np.ones(seq_len, dtype=np.float64)
+        # Put a strong buried core WT signal m_i = 8.0 >> ln(20) at site 5
+        cond[5, :] = -8.0 / 19.0
+        cond[5, wt[5]] = 8.0 * (19.0 / 20.0) - (8.0 / 19.0) * (1.0 - 19.0 / 20.0)
+        # Exact margin at site 5 with sigma=1.0
+        exact_m5 = float(cond[5, wt[5]] - np.mean(cond[5]))
+        self.assertGreater(exact_m5, 7.0)  # strictly exceeds ln(20) ~= 2.996!
+
+        del_s5 = _score_pvvep05_tower_deletion_span_unified_mdi(
+            cond, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 5, 6
+        )
+        # With hmm_zero -> p_MD=p_MM=p_DM=0.5 -> delta_trans == 0 -> score == -m_5!
+        self.assertAlmostEqual(del_s5, -exact_m5, places=6)
+
+        # Constant shift invariance (+12.5 to all 20 entries)
+        cond_shifted = cond + np.float32(12.5)
+        del_s5_shift = _score_pvvep05_tower_deletion_span_unified_mdi(
+            cond_shifted, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 5, 6
+        )
+        self.assertAlmostEqual(del_s5, del_s5_shift, places=5)
+        ins_s5 = _score_pvvep05_tower_insertion_span_unified_mdi(
+            cond, hmm_zero, ins_zero, sw_ones, wt, 1.0, 6, np.array([0], dtype=np.int64)
+        )
+        ins_s5_shift = _score_pvvep05_tower_insertion_span_unified_mdi(
+            cond_shifted, hmm_zero, ins_zero, sw_ones, wt, 1.0, 6, np.array([0], dtype=np.int64)
+        )
+        self.assertAlmostEqual(ins_s5, ins_s5_shift, places=5)
+
+        # Flat site (site 3 is all-zero) -> margin == 0.0 -> del_s3 == 0.0 (since hmm_zero)
+        del_s3 = _score_pvvep05_tower_deletion_span_unified_mdi(
+            cond, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 3, 4
+        )
+        self.assertAlmostEqual(del_s3, 0.0, places=12)
+
+        # 2. Register-shift Boltzmann LME parity: PyTorch vs NumPy (single tower) + Fused dual-tower manual LME
+        def _make_tower(seed_off: int, with_hop: bool) -> dict[str, object]:
+            rl = np.random.Generator(np.random.PCG64(20260630 + seed_off))
+            h_i = rl.normal(0.0, 1.3, size=(seq_len, 20)).astype(np.float32)
+            h_i -= h_i.mean(axis=-1, keepdims=True)
+            j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+            for i in range(seq_len):
+                for s in range(k):
+                    if edge_mask[i, s]:
+                        j = int(nbr_idx[i, s])
+                        if j > i and i in slot_of[j]:
+                            m = rl.normal(0.0, 0.25, size=(20, 20)).astype(np.float32)
+                            m -= m.mean(axis=-1, keepdims=True)
+                            m -= m.mean(axis=-2, keepdims=True)
+                            j_ij[i, s] = m
+                            j_ij[j, slot_of[j][i]] = m.T
+            hw = rl.normal(0.0, 0.3, size=(seq_len, 20, rank)).astype(np.float32) if with_hop else None
+            if hw is not None:
+                hw -= hw.mean(axis=1, keepdims=True)
+            hg = rl.uniform(0.05, 0.35, size=(rank,)).astype(np.float32) if with_hop else None
+            c_l, de_l = numpy_pvvep05_single_mutant_delta_e(
+                h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hw, hopfield_gamma_eff=hg
+            )
+            return {
+                "h_i": h_i,
+                "j_ij": j_ij,
+                "nbr_idx": nbr_idx,
+                "edge_mask": edge_mask,
+                "indel_hmm_logits": rl.normal(0.0, 1.8, size=(seq_len, 4)).astype(np.float32),
+                "ins_aa_logits": rl.normal(0.0, 1.4, size=(seq_len, 20)).astype(np.float32),
+                "cond_logits": c_l,
+                "de": de_l,
+                "sigma": 1.6 + 0.4 * seed_off,
+                "hopfield_w": hw,
+                "hopfield_gamma_eff": hg,
+            }
+
+        t3d = _make_tower(0, with_hop=False)
+        tevo = _make_tower(1, with_hop=True)
+        alpha_3d = rng.uniform(0.2, 0.8, size=seq_len).astype(np.float32)
+        beta_evo = (1.0 - alpha_3d).astype(np.float32)
+        fused_de = (
+            alpha_3d[:, None] * (t3d["de"] / float(t3d["sigma"]))  # type: ignore[operator]
+            + beta_evo[:, None] * (tevo["de"] / float(tevo["sigma"]))  # type: ignore[operator]
+        ).astype(np.float32)
+
+        # Single-tower PyTorch vs NumPy with indel_reg_half_win=3
+        for ds0, de0, ins_a in (
+            (5, 7, np.zeros(0, dtype=np.int64)),
+            (6, 6, np.array([2, 14], dtype=np.int64)),
+            (5, 8, np.array([4], dtype=np.int64)),  # mixed delins stays unshifted
+        ):
+            v_np = score_pvvep05_indel_edit_unified_mdi_numpy(
+                wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=ins_a,
+                h_i=tevo["h_i"], j_ij=tevo["j_ij"], nbr_idx=nbr_idx, edge_mask=edge_mask,  # type: ignore[arg-type]
+                indel_hmm_logits=tevo["indel_hmm_logits"], ins_aa_logits=tevo["ins_aa_logits"],  # type: ignore[arg-type]
+                sigma=float(tevo["sigma"]), site_weights=beta_evo,  # type: ignore[arg-type]
+                hopfield_w=tevo["hopfield_w"], hopfield_gamma_eff=tevo["hopfield_gamma_eff"],  # type: ignore[arg-type]
+                register_sub_de=fused_de, indel_reg_beta=0.5, indel_reg_half_win=3,
+            )
+            v_pt = float(
+                score_unified_mdi_edit_span(
+                    wt_aa=torch.from_numpy(wt), del_start=ds0, del_end=de0, ins_aa=ins_a,
+                    h_i=torch.from_numpy(tevo["h_i"]), j_ij=torch.from_numpy(tevo["j_ij"]),  # type: ignore[arg-type]
+                    nbr_idx=torch.from_numpy(nbr_idx), edge_mask=torch.from_numpy(edge_mask),
+                    indel_hmm_logits=torch.from_numpy(tevo["indel_hmm_logits"]),  # type: ignore[arg-type]
+                    ins_aa_logits=torch.from_numpy(tevo["ins_aa_logits"]),  # type: ignore[arg-type]
+                    sigma=float(tevo["sigma"]), site_weights=torch.from_numpy(beta_evo),  # type: ignore[arg-type]
+                    hopfield_w=torch.from_numpy(tevo["hopfield_w"]),  # type: ignore[arg-type]
+                    hopfield_gamma_eff=torch.from_numpy(tevo["hopfield_gamma_eff"]),  # type: ignore[arg-type]
+                    register_sub_de=torch.from_numpy(fused_de), indel_reg_beta=0.5, indel_reg_half_win=3,
+                ).item()
+            )
+            self.assertLessEqual(abs(v_np - v_pt), 5.0e-5)
+
+        # Dual-tower fused UnifiedMdi pure deletion with half_win=2 vs explicit single-LME formula
+        beta, radius = 0.5, 2
+        ds0, de0 = 5, 7
+        cands = []
+        for delta in range(-radius, radius + 1):
+            ds, de = ds0 + delta, de0 + delta
+            if ds < 0 or de > seq_len:
+                continue
+            sub_c = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos, alt = ds0 + t, int(wt[de0 + t])
+                    if int(wt[pos]) != alt:
+                        sub_c += float(fused_de[pos, alt])
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos, alt = de0 - k_sh + t, int(wt[ds0 - k_sh + t])
+                    if int(wt[pos]) != alt:
+                        sub_c += float(fused_de[pos, alt])
+            sc3 = _score_pvvep05_tower_deletion_span_unified_mdi(
+                t3d["cond_logits"], t3d["j_ij"], nbr_idx, edge_mask, t3d["indel_hmm_logits"],  # type: ignore[arg-type]
+                alpha_3d, wt, float(t3d["sigma"]), ds, de,  # type: ignore[arg-type]
+            )
+            sce = _score_pvvep05_tower_deletion_span_unified_mdi(
+                tevo["cond_logits"], tevo["j_ij"], nbr_idx, edge_mask, tevo["indel_hmm_logits"],  # type: ignore[arg-type]
+                beta_evo, wt, float(tevo["sigma"]), ds, de,  # type: ignore[arg-type]
+                hopfield_w=tevo["hopfield_w"], hopfield_gamma_eff=tevo["hopfield_gamma_eff"],  # type: ignore[arg-type]
+            )
+            cands.append(sc3 + sce + sub_c)
+        arr = np.asarray(cands, dtype=np.float64)
+        mx = float(np.max(beta * arr))
+        ref_fused_del = (mx + math.log(float(np.mean(np.exp(beta * arr - mx))))) / beta
+        got_fused_del = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=np.zeros(0, dtype=np.int64),
+            fused_single_de=fused_de, alpha_3d=alpha_3d, beta_evo=beta_evo,
+            s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=beta, indel_reg_half_win=radius,
+        )
+        self.assertAlmostEqual(got_fused_del, ref_fused_del, places=12)
+
+        # half_win == 0 matches exact unshifted sum of both towers
+        got_unshifted = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=np.zeros(0, dtype=np.int64),
+            fused_single_de=fused_de, alpha_3d=alpha_3d, beta_evo=beta_evo,
+            s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=beta, indel_reg_half_win=0,
+        )
+        self.assertAlmostEqual(got_unshifted, cands[radius], places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

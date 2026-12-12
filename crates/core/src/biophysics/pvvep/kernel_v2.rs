@@ -27,11 +27,11 @@ use super::types::{
     PVVEP05_EVO_CTMC_NUM_GAMMA_RATES, PVVEP05_EVO_EDGE_SCALAR_DIM, PVVEP05_EVO_NODE_IN_DIM,
     PVVEP05_EVO_SKIP_GATE_IN_DIM, PVVEP05_EVO_TKF91_CLAMP_ABS,
     PVVEP05_INDEL_SS_CA_BRIDGE_VALID_BIT, PVVEP05_INDEL_SS_CLASS_MAX,
-    PVVEP05_NUM_CLOSURE_3D_CHANNELS, PVVEP05_NUM_COFACTOR_GEOM_CHANNELS,
-    PVVEP05_NUM_INDEL_HMM_CHANNELS, PVVEP05_STRUCT3D_BASE_NODE_DIM,
-    PVVEP05_STRUCT3D_EDGE_SCALAR_DIM, PVVEP05_STRUCT3D_NODE_IN_DIM, Pvvep05DefaultIndelMode,
-    Pvvep05EvoMsaInput, Pvvep05GaussDcaCsr, Pvvep05ProteinInput, Pvvep05Struct3dExtra,
-    PvvepApcMiCsr, PvvepError, PvvepModalityRegime, PvvepStructureModality,
+    PVVEP05_MAX_INDEL_REG_HALF_WIN, PVVEP05_NUM_CLOSURE_3D_CHANNELS,
+    PVVEP05_NUM_COFACTOR_GEOM_CHANNELS, PVVEP05_NUM_INDEL_HMM_CHANNELS,
+    PVVEP05_STRUCT3D_BASE_NODE_DIM, PVVEP05_STRUCT3D_EDGE_SCALAR_DIM, PVVEP05_STRUCT3D_NODE_IN_DIM,
+    Pvvep05DefaultIndelMode, Pvvep05EvoMsaInput, Pvvep05GaussDcaCsr, Pvvep05ProteinInput,
+    Pvvep05Struct3dExtra, PvvepApcMiCsr, PvvepError, PvvepModalityRegime, PvvepStructureModality,
     STATE3DI_UNMODELED_CODE, VEP_MSA_LOCAL_NEIGHBORS, VEP_NUM_PAIR_ATOMS, VEP_SE3_EDGE_DIM,
     f16_bits_to_f32, unpack_dssp_3di_u8,
 };
@@ -5847,25 +5847,13 @@ fn clamped_sigmoid_f64(x: f64) -> f64 {
 }
 
 #[inline]
-fn log_softmax_20_scaled_at_f64(logits: &[f32; NUM_AA_CHANNELS], sigma_t: f64, aa: usize) -> f64 {
-    let mut scaled = [0.0_f64; NUM_AA_CHANNELS];
-    let mut max_v = f64::NEG_INFINITY;
-    for a in 0..NUM_AA_CHANNELS {
-        let v = f64::from(logits[a]) / sigma_t;
-        scaled[a] = v;
-        if v > max_v {
-            max_v = v;
-        }
+fn zero_sum_wt_margin_scaled_f64(logits: &[f32; NUM_AA_CHANNELS], sigma_t: f64, aa: usize) -> f64 {
+    let mut sum = 0.0_f64;
+    for &x in logits {
+        sum += f64::from(x);
     }
-    if !max_v.is_finite() {
-        return -(NUM_AA_CHANNELS as f64).ln();
-    }
-    let mut sum_exp = 0.0_f64;
-    for &v in &scaled {
-        sum_exp += (v - max_v).exp();
-    }
-    let lse = max_v + sum_exp.ln();
-    scaled[aa] - lse
+    let mean = sum * (1.0_f64 / (NUM_AA_CHANNELS as f64));
+    (f64::from(logits[aa]) - mean) / sigma_t
 }
 
 /// `PVVEP06` `UnifiedMdi` exact single-tower deletion span log-odds (`INV-V60-UNIFIED-SCALE-1`).
@@ -5883,7 +5871,6 @@ fn score_tower_deletion_span_unified_mdi_f64(
     let del_e = del_e.min(seq_len);
     let k = tower.k_neighbors;
     let sigma_t = f64::from(ctx.sigma.max(ctx.rms_min_scale));
-    let log_unif = (1.0_f64 / (NUM_AA_CHANNELS as f64)).ln();
 
     // 1. Site-weighted HMM transition log-odds vs. WT Match path
     let mut delta_trans = 0.0_f64;
@@ -5912,7 +5899,7 @@ fn score_tower_deletion_span_unified_mdi_f64(
         }
     }
 
-    // 2. Normalized Potts WT-Match removal + internal-pair double-counting correction
+    // 2. Unsaturated zero-sum Potts WT-margin removal + internal-pair double-counting correction
     let mut emit_wt_sum = 0.0_f64;
     let mut internal_j_sum = 0.0_f64;
     for i in del_s..del_e {
@@ -5923,8 +5910,7 @@ fn score_tower_deletion_span_unified_mdi_f64(
         let wi = usize::from(wt_i);
         let w_i = f64::from(ctx.site_weights[i]);
         if w_i != 0.0_f64 {
-            let ell_i = log_softmax_20_scaled_at_f64(&cond_logits[i], sigma_t, wi);
-            emit_wt_sum += w_i * (ell_i - log_unif);
+            emit_wt_sum += w_i * zero_sum_wt_margin_scaled_f64(&cond_logits[i], sigma_t, wi);
         }
         let row_e = i * k;
         for s in 0..k {
@@ -5980,11 +5966,11 @@ fn score_tower_insertion_span_unified_mdi_f64(
     ctx: S2TowerSpanCtx<'_>,
     cond_logits: &[[f32; NUM_AA_CHANNELS]],
     prefix: usize,
-    ins_ascii: &[u8],
+    ins_len: usize,
+    ins_aa_iter: impl Iterator<Item = u8>,
 ) -> f64 {
     let tower = ctx.tower;
     let l = tower.seq_len;
-    let ins_len = ins_ascii.len();
     if l == 0 || ins_len == 0 {
         return 0.0;
     }
@@ -6009,18 +5995,17 @@ fn score_tower_insertion_span_unified_mdi_f64(
     let log_probs = log_softmax_20_f64(&tower.ins_aa_logits[left]);
     let mean_lp: f64 = log_probs.iter().sum::<f64>() * (1.0_f64 / 20.0_f64);
     let mut emit_ll = 0.0_f64;
-    for &ch in ins_ascii {
-        let a = usize::from(ascii_to_aa_u8(ch));
+    for a_u8 in ins_aa_iter {
+        let a = usize::from(a_u8);
         if a < NUM_AA_CHANNELS {
             emit_ll += log_probs[a] - mean_lp;
         }
     }
 
     let sigma_t = f64::from(ctx.sigma.max(ctx.rms_min_scale));
-    let log_unif = (1.0_f64 / (NUM_AA_CHANNELS as f64)).ln();
     let wt_left = usize::from(ctx.wt_aa_u8.get(left).copied().unwrap_or(20));
     let c_left = if wt_left < NUM_AA_CHANNELS {
-        log_softmax_20_scaled_at_f64(&cond_logits[left], sigma_t, wt_left) - log_unif
+        zero_sum_wt_margin_scaled_f64(&cond_logits[left], sigma_t, wt_left)
     } else {
         0.0_f64
     };
@@ -6029,7 +6014,7 @@ fn score_tower_insertion_span_unified_mdi_f64(
     } else {
         let wt_right = usize::from(ctx.wt_aa_u8.get(right).copied().unwrap_or(20));
         if wt_right < NUM_AA_CHANNELS {
-            log_softmax_20_scaled_at_f64(&cond_logits[right], sigma_t, wt_right) - log_unif
+            zero_sum_wt_margin_scaled_f64(&cond_logits[right], sigma_t, wt_right)
         } else {
             0.0_f64
         }
@@ -6054,15 +6039,219 @@ fn borrow_or_compute_tower_cond_logits<'a>(
     Cow::Owned(compute_pvvep05_tower_cond_logits(tower, wt_aa_u8))
 }
 
+struct UnifiedMdiTowerViews<'a> {
+    s3d: Option<(S2TowerSpanCtx<'a>, Cow<'a, [[f32; NUM_AA_CHANNELS]]>)>,
+    evo: Option<(S2TowerSpanCtx<'a>, Cow<'a, [[f32; NUM_AA_CHANNELS]]>)>,
+}
+
+impl<'a> UnifiedMdiTowerViews<'a> {
+    fn build(fused: &'a Pvvep05FusedOutput, wt_aa_u8: &'a [u8]) -> Self {
+        let s3d = match (&fused.struct3d, fused.sigma_3d) {
+            (Some(tower), Some(sigma)) => {
+                let cond = borrow_or_compute_tower_cond_logits(
+                    &fused.cached_wt_aa,
+                    fused.struct3d_cond_logits.as_deref(),
+                    tower,
+                    wt_aa_u8,
+                );
+                let ctx = S2TowerSpanCtx {
+                    tower,
+                    sigma,
+                    rms_min_scale: fused.rms_min_scale,
+                    site_weights: &fused.alpha_3d,
+                    wt_aa_u8,
+                };
+                Some((ctx, cond))
+            }
+            _ => None,
+        };
+        let evo = match (&fused.evo, fused.sigma_evo) {
+            (Some(tower), Some(sigma)) => {
+                let cond = borrow_or_compute_tower_cond_logits(
+                    &fused.cached_wt_aa,
+                    fused.evo_cond_logits.as_deref(),
+                    tower,
+                    wt_aa_u8,
+                );
+                let ctx = S2TowerSpanCtx {
+                    tower,
+                    sigma,
+                    rms_min_scale: fused.rms_min_scale,
+                    site_weights: &fused.beta_evo,
+                    wt_aa_u8,
+                };
+                Some((ctx, cond))
+            }
+            _ => None,
+        };
+        Self { s3d, evo }
+    }
+
+    fn eval_del(&self, ds: usize, de: usize) -> f64 {
+        let mut sc = 0.0_f64;
+        if let Some((ctx, cond)) = &self.s3d {
+            sc += score_tower_deletion_span_unified_mdi_f64(*ctx, cond, ds, de);
+        }
+        if let Some((ctx, cond)) = &self.evo {
+            sc += score_tower_deletion_span_unified_mdi_f64(*ctx, cond, ds, de);
+        }
+        sc
+    }
+
+    fn eval_ins<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: F) -> f64
+    where
+        F: Fn(usize) -> u8,
+    {
+        let mut sc = 0.0_f64;
+        if let Some((ctx, cond)) = &self.s3d {
+            sc += score_tower_insertion_span_unified_mdi_f64(
+                *ctx,
+                cond,
+                prefix,
+                ins_len,
+                (0..ins_len).map(&ins_aa_at),
+            );
+        }
+        if let Some((ctx, cond)) = &self.evo {
+            sc += score_tower_insertion_span_unified_mdi_f64(
+                *ctx,
+                cond,
+                prefix,
+                ins_len,
+                (0..ins_len).map(&ins_aa_at),
+            );
+        }
+        sc
+    }
+}
+
+fn score_unified_mdi_deletion_marginalized(
+    views: &UnifiedMdiTowerViews<'_>,
+    wt_aa_u8: &[u8],
+    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
+    span: (usize, usize),
+    reg: (u8, f64),
+) -> f64 {
+    let (ds0, de0) = span;
+    let (half_window, beta) = reg;
+    let l = wt_aa_u8.len();
+    let clamped_hw = usize::from(half_window).min(PVVEP05_MAX_INDEL_REG_HALF_WIN);
+    let radius = isize::try_from(clamped_hw).unwrap_or(0);
+    let mut cand_scores = [0.0_f64; PVVEP05_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut n_cands = 0usize;
+    for delta in -radius..=radius {
+        let (Some(ds), Some(de)) = (ds0.checked_add_signed(delta), de0.checked_add_signed(delta))
+        else {
+            continue;
+        };
+        if de > l {
+            continue;
+        }
+        let mut sub_cost = 0.0_f64;
+        if delta > 0 {
+            #[expect(clippy::cast_sign_loss, reason = "delta > 0 checked immediately above")]
+            let shift = delta as usize;
+            for t in 0..shift {
+                let pos = ds0 + t;
+                let alt_aa = usize::from(wt_aa_u8[de0 + t]);
+                if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
+                    sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                }
+            }
+        } else if delta < 0 {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "-delta > 0 checked immediately above"
+            )]
+            let k_sh = (-delta) as usize;
+            for t in 0..k_sh {
+                let pos = de0 - k_sh + t;
+                let alt_aa = usize::from(wt_aa_u8[ds0 - k_sh + t]);
+                if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
+                    sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                }
+            }
+        }
+        cand_scores[n_cands] = views.eval_del(ds, de) + sub_cost;
+        n_cands += 1;
+    }
+    boltzmann_log_mean_exp_f64(&cand_scores[..n_cands], beta)
+}
+
+fn score_unified_mdi_insertion_marginalized(
+    views: &UnifiedMdiTowerViews<'_>,
+    wt_aa_u8: &[u8],
+    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
+    ds0: usize,
+    ins_ascii: &[u8],
+    reg: (u8, f64),
+) -> f64 {
+    let (half_window, beta) = reg;
+    let l = wt_aa_u8.len();
+    let ins_len = ins_ascii.len();
+    let clamped_hw = usize::from(half_window).min(PVVEP05_MAX_INDEL_REG_HALF_WIN);
+    let radius = isize::try_from(clamped_hw).unwrap_or(0);
+    let mut_aa_at = |idx: usize| -> u8 {
+        if idx < ds0 {
+            wt_aa_u8[idx]
+        } else if idx < ds0 + ins_len {
+            ascii_to_aa_u8(ins_ascii[idx - ds0])
+        } else {
+            wt_aa_u8[idx - ins_len]
+        }
+    };
+    let mut cand_scores = [0.0_f64; PVVEP05_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut n_cands = 0usize;
+    for delta in -radius..=radius {
+        let Some(p) = ds0.checked_add_signed(delta) else {
+            continue;
+        };
+        if p > l {
+            continue;
+        }
+        let mut sub_cost = 0.0_f64;
+        if delta > 0 {
+            #[expect(clippy::cast_sign_loss, reason = "delta > 0 checked immediately above")]
+            let shift = delta as usize;
+            for t in 0..shift {
+                let pos = ds0 + t;
+                let alt_aa = usize::from(mut_aa_at(ds0 + t));
+                if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
+                    sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                }
+            }
+        } else if delta < 0 {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "-delta > 0 checked immediately above"
+            )]
+            let k_sh = (-delta) as usize;
+            for t in 0..k_sh {
+                let pos = ds0 - k_sh + t;
+                let alt_aa = usize::from(mut_aa_at(ds0 - k_sh + ins_len + t));
+                if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
+                    sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                }
+            }
+        }
+        cand_scores[n_cands] =
+            views.eval_ins(p, ins_len, |offset| mut_aa_at(p + offset)) + sub_cost;
+        n_cands += 1;
+    }
+    boltzmann_log_mean_exp_f64(&cand_scores[..n_cands], beta)
+}
+
 /// Evaluates a fused `PVVEP06` indel edit at an explicit 0-based `[ds0..de0)` WT deletion span
 /// with replacement ASCII residues `ins_ascii` under `INV-V60-UNIFIED-SCALE-1` (`UnifiedMdi`).
 ///
 /// - Exact `0.0` on WT identity (`del_len == 0 && ins_len == 0`).
 /// - Equal-length replacements (`del_len == ins_len > 0`) dispatch directly to
 ///   [`score_pvvep05_multi_mutant`].
-/// - Deletions, insertions, and mixed `delins` (`del_len != ins_len`) evaluate the exact
-///   single-scale `M/D/I` + normalized Potts generative log-odds in `nats` (`0` bolt-on
-///   analytical bits) with zero per-variant full-sequence scans or heap allocations.
+/// - Pure deletions and pure insertions marginalize over `(2*R + 1)`-point Boltzmann register
+///   shifts (`fused.indel_reg_policy`) with unsaturated zero-sum Potts WT margins, exact
+///   internal-span `J_ij` / Hopfield double-counting correction, and zero per-variant heap
+///   allocations or full-sequence scans (`0` bolt-on analytical bits).
+/// - Mixed `delins` (`del_len != ins_len`, both `> 0`) sums unshifted deletion + insertion.
 #[must_use]
 pub fn score_pvvep05_indel_edit_span_unified_mdi(
     fused: &Pvvep05FusedOutput,
@@ -6093,52 +6282,38 @@ pub fn score_pvvep05_indel_edit_span_unified_mdi(
         return score_pvvep05_multi_mutant(fused, wt_aa_u8, &muts);
     }
 
-    let mut total = 0.0_f64;
+    let views = UnifiedMdiTowerViews::build(fused, wt_aa_u8);
+    let IndelRegisterPolicy::BoltzmannMarginalized { half_window, beta } = fused.indel_reg_policy;
 
-    if let (Some(tower), Some(sigma)) = (&fused.struct3d, fused.sigma_3d) {
-        let cond = borrow_or_compute_tower_cond_logits(
-            &fused.cached_wt_aa,
-            fused.struct3d_cond_logits.as_deref(),
-            tower,
-            wt_aa_u8,
-        );
-        let ctx = S2TowerSpanCtx {
-            tower,
-            sigma,
-            rms_min_scale: fused.rms_min_scale,
-            site_weights: &fused.alpha_3d,
-            wt_aa_u8,
-        };
+    if half_window == 0 || (del_len > 0 && ins_len > 0) {
+        let mut total = 0.0_f64;
         if del_len > 0 {
-            total += score_tower_deletion_span_unified_mdi_f64(ctx, &cond, ds0, de0);
+            total += views.eval_del(ds0, de0);
         }
         if ins_len > 0 {
-            total += score_tower_insertion_span_unified_mdi_f64(ctx, &cond, ds0, ins_ascii);
+            total += views.eval_ins(ds0, ins_len, |offset| ascii_to_aa_u8(ins_ascii[offset]));
         }
-    }
-    if let (Some(tower), Some(sigma)) = (&fused.evo, fused.sigma_evo) {
-        let cond = borrow_or_compute_tower_cond_logits(
-            &fused.cached_wt_aa,
-            fused.evo_cond_logits.as_deref(),
-            tower,
-            wt_aa_u8,
-        );
-        let ctx = S2TowerSpanCtx {
-            tower,
-            sigma,
-            rms_min_scale: fused.rms_min_scale,
-            site_weights: &fused.beta_evo,
-            wt_aa_u8,
-        };
-        if del_len > 0 {
-            total += score_tower_deletion_span_unified_mdi_f64(ctx, &cond, ds0, de0);
-        }
-        if ins_len > 0 {
-            total += score_tower_insertion_span_unified_mdi_f64(ctx, &cond, ds0, ins_ascii);
-        }
+        return total;
     }
 
-    total
+    if del_len > 0 {
+        score_unified_mdi_deletion_marginalized(
+            &views,
+            wt_aa_u8,
+            &fused.fused_single_de,
+            (ds0, de0),
+            (half_window, beta),
+        )
+    } else {
+        score_unified_mdi_insertion_marginalized(
+            &views,
+            wt_aa_u8,
+            &fused.fused_single_de,
+            ds0,
+            ins_ascii,
+            (half_window, beta),
+        )
+    }
 }
 
 /// Full `S2` / `UnifiedMdi` Thermodynamic Indel Scorer (`INV-V40-INDEL-S2-6`,

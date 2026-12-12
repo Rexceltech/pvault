@@ -6715,6 +6715,95 @@ def _clamped_sigmoid_f64(logit: float, eps: float = PVVEP05_UNIFIED_MDI_PROB_EPS
     return min(max(p, float(eps)), 1.0 - float(eps))
 
 
+def _potts_wt_margin_f64(cond_row: np.ndarray, wt_i: int, inv_sigma: float) -> float:
+    """Unsaturated zero-sum Potts WT margin `(cond[wt_i] - mean_20(cond)) / sigma_T` in fp64 `nats`."""
+    if wt_i < 0 or wt_i >= NUM_AA_CHANNELS:
+        return 0.0
+    row = np.asarray(cond_row, dtype=np.float64)
+    if not np.all(np.isfinite(row)):
+        return 0.0
+    return float((float(row[wt_i]) - float(np.mean(row))) * inv_sigma)
+
+
+def _eval_boltzmann_register_shift_lme_f64(
+    *,
+    wt: np.ndarray,
+    ds0: int,
+    de0: int,
+    ins: np.ndarray,
+    eval_del: Any,
+    eval_ins: Any,
+    sub_cost_fn: Any,
+    indel_reg_beta: float,
+    indel_reg_half_win: int,
+) -> float:
+    """Exact Boltzmann register-shift log-mean-exp marginalization for pure deletions & pure insertions."""
+    seq_len = int(len(wt))
+    del_len = de0 - ds0
+    ins_len = int(len(ins))
+    radius = max(int(indel_reg_half_win), 0)
+    beta = float(indel_reg_beta)
+    if radius <= 0 or (del_len > 0 and ins_len > 0):
+        sc = 0.0
+        if del_len > 0:
+            sc += float(eval_del(ds0, de0))
+        if ins_len > 0:
+            sc += float(eval_ins(ds0, ins))
+        return float(sc)
+
+    cand_scores: list[float] = []
+    if del_len > 0 and ins_len == 0:
+        for delta in range(-radius, radius + 1):
+            ds = ds0 + delta
+            de = de0 + delta
+            if ds < 0 or de > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(wt[de0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_cost_fn(pos, alt_aa))
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = de0 - k_sh + t
+                    alt_aa = int(wt[ds0 - k_sh + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_cost_fn(pos, alt_aa))
+            cand_scores.append(float(eval_del(ds, de)) + sub_cost)
+    elif ins_len > 0 and del_len == 0:
+        mut_seq = np.concatenate([wt[:ds0], ins, wt[de0:]], axis=0)
+        for delta in range(-radius, radius + 1):
+            p = ds0 + delta
+            if p < 0 or p > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(mut_seq[ds0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_cost_fn(pos, alt_aa))
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = ds0 - k_sh + t
+                    alt_aa = int(mut_seq[ds0 - k_sh + ins_len + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_cost_fn(pos, alt_aa))
+            ins_slice = mut_seq[p : p + ins_len]
+            cand_scores.append(float(eval_ins(p, ins_slice)) + sub_cost)
+
+    if not cand_scores:
+        return 0.0
+    arr = np.asarray(cand_scores, dtype=np.float64)
+    scaled = beta * arr
+    m_max = float(np.max(scaled))
+    return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / beta)
+
+
 def _score_pvvep05_tower_deletion_span_unified_mdi(
     cond_logits: np.ndarray,
     j_ij: np.ndarray,
@@ -6763,8 +6852,7 @@ def _score_pvvep05_tower_deletion_span_unified_mdi(
         if wi < 0 or wi >= NUM_AA_CHANNELS:
             continue
         if w_i != 0.0:
-            ell_i = _log_softmax_20_f64(np.asarray(cond_logits[i], dtype=np.float64) * inv_sigma)
-            delta_emit -= w_i * (float(ell_i[wi]) - _LOG_UNIF_20_F64)
+            delta_emit -= w_i * _potts_wt_margin_f64(cond_logits[i], wi, inv_sigma)
         for s in range(nbr.shape[1]):
             if not em[i, s]:
                 continue
@@ -6851,21 +6939,8 @@ def _score_pvvep05_tower_insertion_span_unified_mdi(
 
     wt = np.asarray(wt_aa, dtype=np.int64)
     inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
-    wl = int(wt[left])
-    if 0 <= wl < NUM_AA_CHANNELS:
-        ell_l = _log_softmax_20_f64(np.asarray(cond_logits[left], dtype=np.float64) * inv_sigma)
-        c_left = float(ell_l[wl]) - _LOG_UNIF_20_F64
-    else:
-        c_left = 0.0
-    if right == left:
-        c_right = c_left
-    else:
-        wr = int(wt[right])
-        if 0 <= wr < NUM_AA_CHANNELS:
-            ell_r = _log_softmax_20_f64(np.asarray(cond_logits[right], dtype=np.float64) * inv_sigma)
-            c_right = float(ell_r[wr]) - _LOG_UNIF_20_F64
-        else:
-            c_right = 0.0
+    c_left = _potts_wt_margin_f64(cond_logits[left], int(wt[left]), inv_sigma)
+    c_right = c_left if right == left else _potts_wt_margin_f64(cond_logits[right], int(wt[right]), inv_sigma)
     c_junc = 0.5 * (c_left + c_right)
     return float(w_junc * (trans_ll + emit_ll - c_junc))
 
@@ -6888,6 +6963,8 @@ def score_pvvep05_indel_edit_unified_mdi_numpy(
     hopfield_gamma_eff: np.ndarray | None = None,
     register_sub_de: np.ndarray | None = None,  # optional pre-weighted fused_single_de [L, 20]
     cond_logits: np.ndarray | None = None,  # optional precomputed cond_logits [L, 20]
+    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = 0,
     rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """Exact single-tower `UnifiedMdi` edit scorer in fp64 (`INV-V60-UNIFIED-SCALE-1`).
@@ -6953,9 +7030,13 @@ def score_pvvep05_indel_edit_unified_mdi_numpy(
             )
         return float(total)
 
-    total = 0.0
-    if del_len > 0:
-        total += _score_pvvep05_tower_deletion_span_unified_mdi(
+    def _sub_cost(pos: int, alt_aa: int) -> float:
+        if register_sub_de is not None:
+            return float(register_sub_de[pos, alt_aa])
+        return float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
+
+    def _eval_del(ds: int, de: int) -> float:
+        return _score_pvvep05_tower_deletion_span_unified_mdi(
             cond,
             j_ij,
             nbr_idx,
@@ -6964,25 +7045,37 @@ def score_pvvep05_indel_edit_unified_mdi_numpy(
             sw,
             wt,
             sigma,
-            ds0,
-            de0,
+            ds,
+            de,
             hopfield_w=hopfield_w,
             hopfield_gamma_eff=hopfield_gamma_eff,
             rms_min_scale=rms_min_scale,
         )
-    if ins_len > 0:
-        total += _score_pvvep05_tower_insertion_span_unified_mdi(
+
+    def _eval_ins(pref: int, ins_slice: np.ndarray) -> float:
+        return _score_pvvep05_tower_insertion_span_unified_mdi(
             cond,
             indel_hmm_logits,
             ins_aa_logits,
             sw,
             wt,
             sigma,
-            ds0,
-            ins,
+            pref,
+            ins_slice,
             rms_min_scale=rms_min_scale,
         )
-    return float(total)
+
+    return _eval_boltzmann_register_shift_lme_f64(
+        wt=wt,
+        ds0=ds0,
+        de0=de0,
+        ins=ins,
+        eval_del=_eval_del,
+        eval_ins=_eval_ins,
+        sub_cost_fn=_sub_cost,
+        indel_reg_beta=indel_reg_beta,
+        indel_reg_half_win=indel_reg_half_win,
+    )
 
 
 def score_pvvep05_fused_indel_edit_unified_mdi_numpy(
@@ -6996,13 +7089,14 @@ def score_pvvep05_fused_indel_edit_unified_mdi_numpy(
     beta_evo: np.ndarray,  # [L]
     s3d_tower: dict[str, Any] | None = None,
     evo_tower: dict[str, Any] | None = None,
+    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
     rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """Exact fused multi-tower (`3D+MSA`, `3D-only`, `MSA-only`) `UnifiedMdi` scorer in fp64 (`INV-V60-UNIFIED-SCALE-1`).
 
-    `s3d_tower` / `evo_tower` dicts carry:
-      `cond_logits`, `j_ij`, `nbr_idx`, `edge_mask`, `indel_hmm_logits`, `ins_aa_logits`, `sigma`,
-      and optionally `hopfield_w`, `hopfield_gamma_eff`.
+    Applies Boltzmann register-shift marginalization (`delta in [-half_win..+half_win]` with `fused_single_de`
+    shift cost) for pure deletions & pure insertions when `indel_reg_half_win > 0`; mixed `delins` stays unshifted.
     """
     wt = np.asarray(wt_aa, dtype=np.int64)
     ins = np.asarray(ins_aa, dtype=np.int64)
@@ -7053,12 +7147,18 @@ def score_pvvep05_fused_indel_edit_unified_mdi_numpy(
             rms_min_scale=rms_min_scale,
         )
 
-    total = 0.0
-    for tower, sw in ((s3d_tower, alpha_3d), (evo_tower, beta_evo)):
-        if tower is None:
-            continue
-        if del_len > 0:
-            total += _score_pvvep05_tower_deletion_span_unified_mdi(
+    active_towers: list[tuple[dict[str, Any], np.ndarray]] = []
+    if s3d_tower is not None:
+        active_towers.append((s3d_tower, np.asarray(alpha_3d, dtype=np.float64)))
+    if evo_tower is not None:
+        active_towers.append((evo_tower, np.asarray(beta_evo, dtype=np.float64)))
+    if not active_towers:
+        return 0.0
+
+    def _eval_del(ds: int, de: int) -> float:
+        sc = 0.0
+        for tower, sw in active_towers:
+            sc += _score_pvvep05_tower_deletion_span_unified_mdi(
                 tower["cond_logits"],
                 tower["j_ij"],
                 tower["nbr_idx"],
@@ -7067,25 +7167,41 @@ def score_pvvep05_fused_indel_edit_unified_mdi_numpy(
                 sw,
                 wt,
                 float(tower["sigma"]),
-                ds0,
-                de0,
+                ds,
+                de,
                 hopfield_w=tower.get("hopfield_w"),
                 hopfield_gamma_eff=tower.get("hopfield_gamma_eff"),
                 rms_min_scale=rms_min_scale,
             )
-        if ins_len > 0:
-            total += _score_pvvep05_tower_insertion_span_unified_mdi(
+        return float(sc)
+
+    def _eval_ins(pref: int, ins_slice: np.ndarray) -> float:
+        sc = 0.0
+        for tower, sw in active_towers:
+            sc += _score_pvvep05_tower_insertion_span_unified_mdi(
                 tower["cond_logits"],
                 tower["indel_hmm_logits"],
                 tower["ins_aa_logits"],
                 sw,
                 wt,
                 float(tower["sigma"]),
-                ds0,
-                ins,
+                pref,
+                ins_slice,
                 rms_min_scale=rms_min_scale,
             )
-    return float(total)
+        return float(sc)
+
+    return _eval_boltzmann_register_shift_lme_f64(
+        wt=wt,
+        ds0=ds0,
+        de0=de0,
+        ins=ins,
+        eval_del=_eval_del,
+        eval_ins=_eval_ins,
+        sub_cost_fn=lambda pos, alt_aa: float(fused_single_de[pos, alt_aa]),
+        indel_reg_beta=indel_reg_beta,
+        indel_reg_half_win=indel_reg_half_win,
+    )
 
 
 def score_pvvep05_fused_indel_edit_s2_numpy(

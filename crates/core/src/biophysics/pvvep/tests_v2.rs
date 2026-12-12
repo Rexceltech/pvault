@@ -1619,9 +1619,8 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
     assert_eq!(de, Pvvep05DefaultIndelMode::UnifiedMdi);
 
     let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
-        num_members_3d: 1,
-        num_members_evo: 1,
         evo_use_gauss_dca_skip: true,
+        indel_reg_half_win: 0,
         default_indel_mode: Pvvep05DefaultIndelMode::UnifiedMdi,
         seed: 6006,
         ..SyntheticPvvep05Spec::default()
@@ -1718,11 +1717,9 @@ fn ref_unified_mdi_tower_del(
     let sig = f64::from(sigma.max(rms_min));
     let clamp_sig = |x: f32| (1.0_f64 / (1.0_f64 + (-f64::from(x)).exp())).clamp(1e-6, 1.0 - 1e-6);
     let cond = compute_pvvep05_tower_cond_logits(tower, wt);
-    let lse_at = |row: &[f32; 20], aa: usize| -> f64 {
-        let scaled: Vec<f64> = row.iter().map(|&v| f64::from(v) / sig).collect();
-        let mx = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let lse = mx + scaled.iter().map(|&v| (v - mx).exp()).sum::<f64>().ln();
-        scaled[aa] - lse
+    let margin_at = |row: &[f32; 20], aa: usize| -> f64 {
+        let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / 20.0;
+        (f64::from(row[aa]) - mean) / sig
     };
     let mut trans = 0.0_f64;
     for i in s..e {
@@ -1747,7 +1744,6 @@ fn ref_unified_mdi_tower_del(
             trans += we * (p_dm.ln() - p_mm.ln());
         }
     }
-    let log_unif = (1.0_f64 / 20.0_f64).ln();
     let mut emit = 0.0_f64;
     let mut int_j = 0.0_f64;
     for i in s..e {
@@ -1757,7 +1753,7 @@ fn ref_unified_mdi_tower_del(
         }
         let wi = f64::from(weights[i]);
         if wi != 0.0 {
-            emit -= wi * (lse_at(&cond[i], wti) - log_unif);
+            emit -= wi * margin_at(&cond[i], wti);
         }
         for slot in 0..tower.k_neighbors {
             let ge = i * tower.k_neighbors + slot;
@@ -1812,6 +1808,7 @@ fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
         num_members_3d: 1,
         num_members_evo: 1,
         evo_use_gauss_dca_skip: true,
+        indel_reg_half_win: 0,
         default_indel_mode: Pvvep05DefaultIndelMode::UnifiedMdi,
         seed: 6007,
         ..SyntheticPvvep05Spec::default()
@@ -1882,6 +1879,115 @@ fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
     }
 }
 
+fn boltzmann_lme_ref(cands: &[f64], beta: f64) -> f64 {
+    let mx = cands
+        .iter()
+        .map(|&s| beta * s)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mean_exp = cands.iter().map(|&s| (beta * s - mx).exp()).sum::<f64>() / (cands.len() as f64);
+    (mx + mean_exp.ln()) / beta
+}
+
+#[test]
+fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
+    use super::kernel_v2::{
+        score_pvvep05_indel_edit_span_unified_mdi, score_pvvep05_single_mutant,
+    };
+    use super::types::{IndelRegisterPolicy, Pvvep05DefaultIndelMode};
+
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        evo_use_gauss_dca_skip: true,
+        indel_reg_half_win: 2,
+        indel_reg_beta: 0.5,
+        default_indel_mode: Pvvep05DefaultIndelMode::UnifiedMdi,
+        seed: 6009,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("valid UnifiedMdi v5 buf");
+    let fix = SyntheticV5Fixture::new(28, 4);
+    let mut scratch = Pvvep05Scratch::new();
+    let inp = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let fused_reg = infer_pvvep05(&view, &inp, &fix.wt_aa, &mut scratch).expect("reg");
+    let mut fused_hw0 = fused_reg.clone();
+    fused_hw0.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+    let sde = score_pvvep05_single_mutant(&fused_reg);
+    let beta = 0.5_f64;
+
+    // 1. Deletion marginalization (`delta in -2..=2`).
+    let (ds0, de0) = (8usize, 11usize);
+    let got_del =
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_reg, &fix.wt_aa, (ds0, de0), b"");
+    let del_cands: Vec<f64> = (-2isize..=2)
+        .map(|delta| {
+            let (ds, de) = (
+                ds0.checked_add_signed(delta).expect("ds"),
+                de0.checked_add_signed(delta).expect("de"),
+            );
+            let sub: f64 = if delta > 0 {
+                (0..usize::try_from(delta).unwrap_or(0))
+                    .map(|t| f64::from(sde[ds0 + t][usize::from(fix.wt_aa[de0 + t])]))
+                    .sum()
+            } else {
+                let k = usize::try_from(-delta).unwrap_or(0);
+                (0..k)
+                    .map(|t| f64::from(sde[de0 - k + t][usize::from(fix.wt_aa[ds0 - k + t])]))
+                    .sum()
+            };
+            score_pvvep05_indel_edit_span_unified_mdi(&fused_hw0, &fix.wt_aa, (ds, de), b"") + sub
+        })
+        .collect();
+    let exp_del = boltzmann_lme_ref(&del_cands, beta);
+    assert!(
+        (got_del - exp_del).abs() < 1e-11,
+        "del: got={got_del} exp={exp_del}"
+    );
+    let d_min = del_cands.iter().copied().fold(f64::INFINITY, f64::min);
+    let d_max = del_cands.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(got_del >= d_min - 1e-12 && got_del <= d_max + 1e-12);
+
+    // 2. Insertion marginalization (`delta in -2..=2`).
+    let ins_ascii = b"GW";
+    let got_ins =
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_reg, &fix.wt_aa, (10, 10), ins_ascii);
+    let mut mut_ascii = Vec::with_capacity(fix.seq_len + 2);
+    mut_ascii.extend_from_slice(&fix.wt_ascii[..10]);
+    mut_ascii.extend_from_slice(ins_ascii);
+    mut_ascii.extend_from_slice(&fix.wt_ascii[10..]);
+    let mut_aa: Vec<u8> = mut_ascii
+        .iter()
+        .map(|&ch| crate::types::Residue::from_ascii(ch).expect("aa").as_u8())
+        .collect();
+    let ins_cands: Vec<f64> = (-2isize..=2)
+        .map(|delta| {
+            let p = 10usize.checked_add_signed(delta).expect("p");
+            let sub: f64 = if delta > 0 {
+                (0..usize::try_from(delta).unwrap_or(0))
+                    .map(|t| f64::from(sde[10 + t][usize::from(mut_aa[10 + t])]))
+                    .sum()
+            } else {
+                let k = usize::try_from(-delta).unwrap_or(0);
+                (0..k)
+                    .map(|t| f64::from(sde[10 - k + t][usize::from(mut_aa[10 - k + 2 + t])]))
+                    .sum()
+            };
+            score_pvvep05_indel_edit_span_unified_mdi(
+                &fused_hw0,
+                &fix.wt_aa,
+                (p, p),
+                &mut_ascii[p..p + 2],
+            ) + sub
+        })
+        .collect();
+    let exp_ins = boltzmann_lme_ref(&ins_cands, beta);
+    assert!(
+        (got_ins - exp_ins).abs() < 1e-11,
+        "ins: got={got_ins} exp={exp_ins}"
+    );
+}
+
 #[test]
 fn pvvep06_unified_mdi_extreme_logits_zero_weights_and_noncanonical_guards() {
     use super::kernel_v2::score_pvvep05_indel_edit_span_unified_mdi;
@@ -1928,6 +2034,7 @@ fn pvvep06_unified_mdi_extreme_logits_zero_weights_and_noncanonical_guards() {
     let mut zero_w = fused_dual.clone();
     zero_w.alpha_3d.fill(0.0);
     zero_w.beta_evo.fill(0.0);
+    zero_w.fused_single_de.fill([0.0; 20]);
     assert_eq!(
         score_pvvep05_indel_edit_span_unified_mdi(&zero_w, &fix.wt_aa, (4, 8), b"").to_bits(),
         0.0_f64.to_bits()

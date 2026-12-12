@@ -2945,6 +2945,47 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert float(g_w[2].abs().sum().item()) > 0.0
             assert float(g_w[3].abs().sum().item()) > 0.0
 
+        # 3. Verify Bayesian Laplace target floors (1e-3 HMM, 5e-3 deep AA) & unsaturated target margin m_i_msa
+        from vep_train.constants import (
+            PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
+            PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
+        )
+
+        # Single valid site with raw p_MD_msa == 0.0, one-hot P_deep(wt)=1.0 (others 0.0), and only bit-0 valid (del only)
+        one_hmm_logits = torch.zeros((1, 4), dtype=torch.float32)  # p_MD_pred = 0.5 -> log(p/(1-p)) == 0
+        one_wt_cond = torch.zeros((1, 20), dtype=torch.float32)  # m_i_pred == 0
+        one_sigma = torch.ones((1,), dtype=torch.float32)
+        one_wt = torch.tensor([0], dtype=torch.long)
+        one_hmm_raw = torch.zeros((1, 4), dtype=torch.float32)  # raw p_MD_msa == 0.0 -> clamped to 1e-3
+        one_hmm_valid = torch.tensor([1], dtype=torch.long)  # bit 0 only -> pure deletion check
+        one_deep = torch.zeros((1, 20), dtype=torch.float32)
+        one_deep[0, 0] = 1.0  # one-hot at WT -> others clamped to 5e-3
+        one_mask = torch.tensor([True], dtype=torch.bool)
+        one_right = torch.tensor([0], dtype=torch.long)
+
+        loss_lap = _compute_unified_mdi_1site_indel_loss(
+            indel_hmm_logits=one_hmm_logits,
+            wt_cond=one_wt_cond,
+            sigma_t=one_sigma,
+            wt_aa=one_wt,
+            indel_hmm_raw=one_hmm_raw,
+            indel_hmm_valid=one_hmm_valid,
+            deep_aa_raw=one_deep,
+            indel_base_ok=one_mask,
+            deep_v=one_mask,
+            right_idx=one_right,
+        )
+        # Expected target: log(1e-3 / (1 - 1e-3)) - (log(1.0) - (19/20)*log(5e-3))
+        t_hmm = PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
+        t_deep = PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS
+        expected_m_msa = math.log(1.0) - (19.0 / 20.0) * math.log(t_deep)
+        expected_tgt = math.log(t_hmm / (1.0 - t_hmm)) - expected_m_msa
+        expected_smooth_l1 = abs(0.0 - expected_tgt) - 0.5  # |diff| > beta=1.0
+        self.assertAlmostEqual(float(loss_lap.item()), expected_smooth_l1, places=4)
+        # Verify m_i_msa exceeds ln(20) ~= 2.996 (unsaturated ~5.033) and target is NOT spiked to -13.82!
+        assert expected_m_msa > 5.0
+        assert expected_tgt > -12.5
+
 
 if __name__ == "__main__":
     unittest.main()
