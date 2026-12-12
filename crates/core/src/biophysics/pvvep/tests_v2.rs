@@ -1367,6 +1367,10 @@ fn assert_single_tower_abstention_preserves_direction(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end 3-pillar abstention and attenuated multi-mutant verification"
+)]
 fn pvvep05_hierarchical_3pillar_abstention_and_undiluted_multimutant() {
     let mut fix = SyntheticV5Fixture::new(24, 4);
     let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
@@ -1448,23 +1452,40 @@ fn pvvep05_hierarchical_3pillar_abstention_and_undiluted_multimutant() {
     );
     assert_single_tower_abstention_preserves_direction(&view, &fix, 5, &mut scratch);
 
-    // 3. Un-diluted multi-mutant check: multi_mutant == sum(fused_single_de) + un-diluted pairwise terms.
+    // 3. Attenuated multi-mutant consistency (`INV-W1-POTTS-STATE-1`):
+    //    `score_substitutions_decomposed.delta_e_total_bits == score_pvvep05_multi_mutant * scale_bits()`
+    //    and pairwise cross-terms are consistently scaled by `pillar_{3d,evo}_nn_scale`.
     let muts = vec![(2usize, 11u8), (9usize, 3u8), (19usize, 16u8)];
     let multi = score_pvvep05_multi_mutant(&fused_active, &fix.wt_aa, &muts);
-    let sum_single_active: f64 = muts
-        .iter()
-        .map(|&(p, a)| f64::from(fused_active.fused_single_de[p][usize::from(a)]))
-        .sum();
-    let sum_single_none: f64 = muts
-        .iter()
-        .map(|&(p, a)| f64::from(fused_none.fused_single_de[p][usize::from(a)]))
-        .sum();
-    let multi_none = score_pvvep05_multi_mutant(&fused_none, &fix.wt_aa, &muts);
-    let cross_active = multi - sum_single_active;
-    let cross_none = multi_none - sum_single_none;
+    let decomp = fused_active.score_substitutions_decomposed(&fix.wt_aa, &muts);
+    let expected_bits = multi * fused_active.scale_bits();
     assert!(
-        (cross_active - cross_none).abs() < 1e-5,
-        "pairwise Potts+Hopfield cross-terms must remain un-diluted by Phys-ddG/GEMME: active={cross_active} none={cross_none}"
+        (decomp.delta_e_total_bits - expected_bits).abs() <= 1e-5,
+        "decomposed total bits ({}) must match multi_mutant * scale_bits ({expected_bits})",
+        decomp.delta_e_total_bits
+    );
+    assert!(
+        fused_none
+            .pillar_3d_nn_scale
+            .iter()
+            .all(|&s| (s - 1.0).abs() < 1e-6)
+            && fused_none
+                .pillar_evo_nn_scale
+                .iter()
+                .all(|&s| (s - 1.0).abs() < 1e-6),
+        "disabled analytical blending must leave pillar_*_nn_scale == 1.0"
+    );
+    assert!(
+        fused_active.pillar_3d_nn_scale[2] > 0.0
+            && (fused_active.pillar_3d_nn_scale[2] - 1.0).abs() > 1e-3,
+        "active Phys-ddG blend must populate attenuated pillar_3d_nn_scale, got {}",
+        fused_active.pillar_3d_nn_scale[2]
+    );
+    assert!(
+        fused_active.pillar_evo_nn_scale[2] > 0.0
+            && (fused_active.pillar_evo_nn_scale[2] - 1.0).abs() > 1e-3,
+        "active prod_gemme blend must populate attenuated pillar_evo_nn_scale, got {}",
+        fused_active.pillar_evo_nn_scale[2]
     );
 }
 
@@ -2051,4 +2072,196 @@ fn pvvep06_unified_mdi_extreme_logits_zero_weights_and_noncanonical_guards() {
     let s_nc_ins =
         score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &noncanon_wt, (5, 5), b"A");
     assert!(s_nc_del.is_finite() && s_nc_ins.is_finite());
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Builds exact compensatory 2-tower Potts fixture and verifies fused + per-pillar parity"
+)]
+fn inv_w1_potts_state_1_decomposed_parity_and_compensatory_double_mutant() {
+    let seq_len = 16usize;
+    let k = 2usize;
+    let wt: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("aa"))
+        .collect();
+    let m2 = (wt[2] + 1) % 20;
+    let m3 = (wt[3] + 2) % 20;
+    let w2 = usize::from(wt[2]);
+    let w3 = usize::from(wt[3]);
+    let a2 = usize::from(m2);
+    let a3 = usize::from(m3);
+
+    // Build a symmetric reciprocal edge (2 <-> 3) with exact compensatory Potts ΔE == 0.0:
+    // ΔE_2(m2) = -2.0, ΔE_3(m3) = -2.0, ΔJ_{2,3}(m2, m3) = +4.0 => total Potts ΔE = 0.0.
+    let mut nbr_idx = vec![0u32; seq_len * k];
+    let mut edge_mask = vec![false; seq_len * k];
+    let mut has_3d_edge = vec![false; seq_len * k];
+    let mut rev_edge_slot = vec![-1i16; seq_len * k];
+    nbr_idx[2 * k] = 3;
+    edge_mask[2 * k] = true;
+    has_3d_edge[2 * k] = true;
+    rev_edge_slot[2 * k] = 0;
+    nbr_idx[3 * k] = 2;
+    edge_mask[3 * k] = true;
+    has_3d_edge[3 * k] = true;
+    rev_edge_slot[3 * k] = 0;
+
+    let make_compensatory_tower = |scale: f32| -> Pvvep05TowerOutput {
+        let mut h_i = vec![[0.0_f32; 20]; seq_len];
+        for (i, row) in h_i.iter_mut().enumerate() {
+            for (a, slot) in row.iter_mut().enumerate() {
+                *slot = if a == usize::from(wt[i]) {
+                    0.5 * scale
+                } else {
+                    -0.3 * scale * (((i + a) % 5) as f32 + 1.0)
+                };
+            }
+        }
+        // Reset sites 2 and 3 to exact controlled ΔE_single = -2.0 * scale at m2/m3.
+        h_i[2][w2] = 0.0;
+        h_i[2][a2] = -2.0 * scale;
+        h_i[3][w3] = 0.0;
+        h_i[3][a3] = -2.0 * scale;
+
+        let mut j_ij = vec![0.0_f32; seq_len * k * 400];
+        // Set J_{2->3}[a2, a3] = +4.0 * scale and J_{3->2}[a3, a2] = +4.0 * scale (other WT-touching entries 0)
+        // so single-mutant cond_logits at WT are unaffected and ΔJ(2,3) == +4.0 * scale identically!
+        j_ij[(2 * k) * 400 + a2 * 20 + a3] = 4.0 * scale;
+        j_ij[(3 * k) * 400 + a3 * 20 + a2] = 4.0 * scale;
+
+        Pvvep05TowerOutput {
+            seq_len,
+            k_neighbors: k,
+            h_i,
+            j_ij,
+            indel_hmm_logits: vec![[0.0_f32; 4]; seq_len],
+            ins_aa_logits: vec![[0.0_f32; 20]; seq_len],
+            graph: DualGraphTensors {
+                seq_len,
+                k_neighbors: k,
+                nbr_idx: nbr_idx.clone(),
+                edge_mask: edge_mask.clone(),
+                has_3d_edge: has_3d_edge.clone(),
+                rev_edge_slot: rev_edge_slot.clone(),
+                apc_mi_val: vec![0.0_f32; seq_len * k],
+            },
+            hopfield: None,
+        }
+    };
+
+    let mut fix = SyntheticV5Fixture::new(seq_len, 0);
+    fix.wt_aa = wt.clone();
+    // Keep non-zero Phys-ddG and prod_gemme on sites 2 and 3 for OTHER amino acids so both sites
+    // actively blend with `alpha_phys = 0.25` and `alpha_gemme = 0.55`, while setting exact 0.0
+    // analytical delta at `(2, m2)` and `(3, m3)` so true Potts state-function ΔE == 0.0 is isolated!
+    for i in 0..seq_len {
+        for a in 0..20 {
+            let v_phys = if a == usize::from(wt[i]) || (i == 2 && a == a2) || (i == 3 && a == a3) {
+                0.0_f32
+            } else {
+                -0.4 * (((i * 3 + a) % 7) as f32 + 1.0)
+            };
+            fix.phys_ddg_f16[i * 20 + a] = f32_to_f16_bits(v_phys);
+            fix.prod_gemme_delta_e[i][a] =
+                if a == usize::from(wt[i]) || (i == 2 && a == a2) || (i == 3 && a == a3) {
+                    0.0_f32
+                } else {
+                    -0.6 * (((i * 5 + a) % 9) as f32 + 1.0)
+                };
+        }
+    }
+    // Equal conservation at sites 2 and 3 so alpha_3d[2] == alpha_3d[3] and beta_evo[2] == beta_evo[3].
+    for sh_vec in &mut fix.shells {
+        let row2 = sh_vec[2 * 20..3 * 20].to_vec();
+        sh_vec[3 * 20..4 * 20].copy_from_slice(&row2);
+    }
+
+    let fusion_cfg = Pvvep05FusionConfig {
+        fusion_phys_ddg_alpha: 0.25,
+        fusion_gemme_alpha_max: 0.55,
+        fusion_gemme_neff_mid: 16.0,
+        fusion_gemme_gap_power: 0.0,
+        ..Pvvep05FusionConfig::default()
+    };
+    let inp = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let fused = fuse_pvvep05_towers(
+        Some(make_compensatory_tower(1.0)),
+        Some(make_compensatory_tower(1.5)),
+        &wt,
+        &inp,
+        fusion_cfg,
+    )
+    .expect("fused");
+
+    assert!((fused.pillar_3d_nn_scale[2] - fused.pillar_3d_nn_scale[3]).abs() < 1e-6);
+    assert!((fused.pillar_evo_nn_scale[2] - fused.pillar_evo_nn_scale[3]).abs() < 1e-6);
+    assert!(fused.pillar_3d_nn_scale[2] < 0.95 && fused.pillar_evo_nn_scale[2] < 0.95);
+
+    let comp_muts = [(2usize, m2), (3usize, m3)];
+    let fused_mm = score_pvvep05_multi_mutant(&fused, &wt, &comp_muts);
+    let decomp = fused.score_substitutions_decomposed(&wt, &comp_muts);
+
+    assert!(
+        fused_mm.abs() <= 1e-5,
+        "compensatory double mutant (true Potts ΔE=0) must evaluate to 0.0 fused, got {fused_mm}"
+    );
+    assert!(
+        decomp.delta_e_total_bits.abs() <= 1e-5,
+        "compensatory double mutant must evaluate to 0.0 bits decomposed, got {}",
+        decomp.delta_e_total_bits
+    );
+    assert!(
+        decomp.evo_total_bits.expect("evo").abs() <= 1e-5,
+        "compensatory double mutant must evaluate to 0.0 evo_total_bits, got {:?}",
+        decomp.evo_total_bits
+    );
+    assert!(
+        decomp.struct3d_total_nats.expect("s3d").abs() <= 1e-5,
+        "compensatory double mutant must evaluate to 0.0 struct3d_total_nats, got {:?}",
+        decomp.struct3d_total_nats
+    );
+
+    // Non-compensatory 3-mutant parity: decomposed.delta_e_total_bits == multi_mutant * scale_bits() <= 1e-5.
+    let m6 = (wt[6] + 4) % 20;
+    let triple = [(2usize, m2), (3usize, m3), (6usize, m6)];
+    let mm_triple = score_pvvep05_multi_mutant(&fused, &wt, &triple);
+    let decomp_triple = fused.score_substitutions_decomposed(&wt, &triple);
+    assert!(
+        (decomp_triple.delta_e_total_bits - mm_triple * fused.scale_bits()).abs() <= 1e-5,
+        "triple mutant decomposed ({}) != multi_mutant * scale_bits ({})",
+        decomp_triple.delta_e_total_bits,
+        mm_triple * fused.scale_bits()
+    );
+}
+
+#[test]
+fn inv_w1_header_reserved_1_fail_closed_all_152_tail_bytes() {
+    let base = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    assert!(
+        validate_pvvep05_bytes(base.as_bytes()).is_ok(),
+        "all-zero reserved header tail [360..512) must pass"
+    );
+
+    // Every single reserved byte offset in [360..512) must fail closed even with a valid recomputed header CRC.
+    for off in 360..PVVEP05_HEADER_BYTES {
+        let mut raw = base.as_bytes().to_vec();
+        raw[off] = 0x01;
+        let hcrc = compute_pvvep05_header_crc32c(&raw[..PVVEP05_HEADER_BYTES]);
+        raw[68..72].copy_from_slice(&hcrc.to_le_bytes());
+        let aligned = AlignedPvvepBuf::from_slice(&raw);
+        assert!(
+            matches!(
+                validate_pvvep05_bytes(aligned.as_bytes()),
+                Err(PvvepError::NonZeroReservedBytes)
+            ),
+            "reserved header byte at offset {off} must fail closed with NonZeroReservedBytes"
+        );
+    }
+
+    // Also verify evo_reserved_f32 [288..292) fails closed when non-zero (including -0.0f32!).
+    assert!(matches!(
+        validate_pvvep05_bytes(patch_v5_header_u32(&base, 288, (-0.0_f32).to_bits()).as_bytes()),
+        Err(PvvepError::NonZeroReservedBytes)
+    ));
 }

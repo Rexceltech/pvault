@@ -89,6 +89,8 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         sigma_evo: with_evo.then_some(2.0_f32),
         alpha_3d,
         beta_evo,
+        pillar_3d_nn_scale: vec![if with_3d { 1.0_f32 } else { 0.0_f32 }; l],
+        pillar_evo_nn_scale: vec![if with_evo { 1.0_f32 } else { 0.0_f32 }; l],
         s_3d_tilde: s3d_tilde,
         s_msa_tilde,
         fused_single_de,

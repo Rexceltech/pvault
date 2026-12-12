@@ -14,6 +14,7 @@
 pub mod features;
 pub mod format;
 pub mod format_v2;
+pub mod fusion;
 pub mod kernel;
 pub mod kernel_v2;
 pub mod optimize;
@@ -45,6 +46,14 @@ pub use format_v2::{
     compute_pvvep05_header_crc32c, compute_pvvep05_struct3d_member_stride_u64,
     validate_pvvep_any_bytes, validate_pvvep05_bytes,
 };
+pub use fusion::{
+    Pvvep05DecomposedVariantScore, Pvvep05FusedOutput, compute_pvvep05_tower_rms_scale,
+    compute_row_centered_weighted_rms_scale, compute_row_centered_weighted_rms_scale_with_var,
+    compute_v5_c3d_gated_additive_cons_weights, compute_v5_neff_gate,
+    compute_v5_shell_conservation, fuse_pvvep05_towers, score_pvvep05_multi_mutant,
+    score_pvvep05_single_mutant, score_pvvep05_tower_multi_mutant_unscaled,
+    score_pvvep05_tower_single_delta_e,
+};
 pub use kernel::{
     PvvepPottsOutput, PvvepScratch, infer_pvvep, infer_pvvep_from_precomputed_graph,
     log_sigmoid_f64, resolve_pvvep_regime, score_indel_edit, score_multi_mutant_delta_e,
@@ -52,26 +61,22 @@ pub use kernel::{
 };
 pub use kernel_v2::{
     HopfieldGlobalMode, MatchedGaussDcaPair, PrecomputedEvoV4Input, PrecomputedStruct3dInput,
-    Pvvep05DecomposedVariantScore, Pvvep05FusedOutput, Pvvep05Scratch, Pvvep05TowerOutput,
-    apply_boltz_wt_gamma0_site, compute_evo_v4_cross_shell_jsd_dh_site,
-    compute_pvvep05_tower_cond_logits, compute_pvvep05_tower_rms_scale,
-    compute_row_centered_weighted_rms_scale, compute_row_centered_weighted_rms_scale_with_var,
-    compute_v5_c3d_gated_additive_cons_weights, compute_v5_neff_gate,
-    compute_v5_shell_conservation, dequantize_gauss_dca_j_pair_double_centered,
-    fuse_pvvep05_towers, infer_pvvep05, run_pvvep05_evo_forward, run_pvvep05_evo_from_precomputed,
-    run_pvvep05_struct3d_forward, run_pvvep05_struct3d_from_precomputed, score_pvvep05_indel_edit,
-    score_pvvep05_indel_edit_span, score_pvvep05_indel_edit_span_unified_mdi,
-    score_pvvep05_indel_edit_span_with_mode, score_pvvep05_indel_edit_with_mode,
-    score_pvvep05_multi_mutant, score_pvvep05_single_mutant,
-    score_pvvep05_tower_multi_mutant_unscaled, score_pvvep05_tower_single_delta_e,
+    Pvvep05Scratch, Pvvep05TowerOutput, apply_boltz_wt_gamma0_site,
+    compute_evo_v4_cross_shell_jsd_dh_site, compute_pvvep05_tower_cond_logits,
+    dequantize_gauss_dca_j_pair_double_centered, infer_pvvep05, run_pvvep05_evo_forward,
+    run_pvvep05_evo_from_precomputed, run_pvvep05_struct3d_forward,
+    run_pvvep05_struct3d_from_precomputed, score_pvvep05_indel_edit, score_pvvep05_indel_edit_span,
+    score_pvvep05_indel_edit_span_unified_mdi, score_pvvep05_indel_edit_span_with_mode,
+    score_pvvep05_indel_edit_with_mode,
 };
 pub use optimize::{
     CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,
     PvvepOptimizeError, SiteConstraint, SiteMutation, optimize_constructs, pairwise_hamming,
 };
 pub use struct_physics::{
-    GNM_MAX_COMPONENT_SIZE, GNM_MIN_COMPONENT_SIZE, GnmSpectrumSummary, NUM_GNM_DYNAMICS_CHANNELS,
-    compute_bounded_gnm_dynamics, compute_pure_physics_ddg_f16,
+    GNM_MAX_COMPONENT_SIZE, GNM_MIN_COMPONENT_SIZE, GnmSpectrumSummary, KcalPerMol,
+    NUM_GNM_DYNAMICS_CHANNELS, RT_300K_KCAL_PER_MOL, RtUnits, compute_bounded_gnm_dynamics,
+    compute_pure_physics_ddg_f16,
 };
 pub use types::{
     CofactorPocketBits, IndelRegisterPolicy, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS,

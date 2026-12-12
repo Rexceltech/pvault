@@ -1679,21 +1679,88 @@ impl McmcWorkspace {
         self.best_delta_e = total;
         self.best_mutations = sorted;
     }
+}
 
-    /// Move 1: Exact Gibbs AA re-sampling at a currently mutated site (and optional revert to WT
-    /// when non-forced and `hamming > min_mut`).
+/// Exact move-selection counts `(c_single, c_add)` out of `128` at Hamming distance `h`
+/// (`INV-W1-MCMC-DB-1`). Shared by `McmcWorkspace::mcmc_step` and the variable-Hamming
+/// Metropolis–Hastings Hastings-ratio guards in `step_single_site` / `step_add_site`.
+#[inline]
+fn single_and_add_move_counts(prob: &OptimizeProblem<'_>, h: usize) -> (usize, usize) {
+    let n_forced = prob.forced_sites.len();
+    let k = h.saturating_sub(n_forced);
+    let m = prob.optional_sites.len().saturating_sub(k);
+    let can_swap = k > 0 && m > 0;
+    let can_add = h < prob.max_mut && m > 0;
+    if can_add {
+        let c_single = 42;
+        let c_add = if can_swap { 38 } else { 76 };
+        (c_single, c_add)
+    } else {
+        let c_single = if can_swap { 60 } else { 118 };
+        (c_single, 0)
+    }
+}
+
+impl McmcWorkspace {
+    /// Executes one detailed-balance-preserving MCMC transition step at constant `inv_temp`
+    /// (`INV-W1-MCMC-DB-1`).
+    fn mcmc_step(
+        &mut self,
+        prob: &OptimizeProblem<'_>,
+        inv_temp: f64,
+        rng: &mut Xoshiro256StarStar,
+    ) {
+        let h = self.mut_sites.len();
+        let can_swap = !self.non_forced_mut.is_empty() && !self.opt_wt_sites.is_empty();
+        let can_add = h < prob.max_mut && !self.opt_wt_sites.is_empty();
+        let r = rng.next_u64() & 127;
+
+        if r < 2 {
+            if self.non_forced_mut.len() >= 2
+                && self.opt_wt_sites.len() >= 2
+                && !prob.opt_edges.is_empty()
+            {
+                self.step_coupled_pair_swap(prob, inv_temp, rng);
+            }
+        } else if r < 10 {
+            if h >= 2 {
+                let _ = self.step_adjacent_block_gibbs(prob, inv_temp, rng);
+            }
+        } else if can_add {
+            if r < 52 {
+                self.step_single_site(prob, inv_temp, rng);
+            } else if r < 90 {
+                self.step_add_site(prob, inv_temp, rng);
+            } else if can_swap {
+                self.step_support_swap(prob, inv_temp, rng);
+            } else {
+                self.step_add_site(prob, inv_temp, rng);
+            }
+        } else if can_swap && r < 68 {
+            self.step_support_swap(prob, inv_temp, rng);
+        } else {
+            self.step_single_site(prob, inv_temp, rng);
+        }
+    }
+}
+
+impl McmcWorkspace {
+    /// Move 1: Exact Gibbs AA re-sampling at a currently mutated site, with exact
+    /// Metropolis–Hastings proposal-ratio acceptance on variable-Hamming revert moves
+    /// (`h -> h - 1`, `INV-W1-MCMC-DB-1`).
     fn step_single_site(
         &mut self,
         prob: &OptimizeProblem<'_>,
         inv_temp: f64,
         rng: &mut Xoshiro256StarStar,
     ) {
-        let pick = rng.gen_range_usize(self.mut_sites.len());
+        let cur_h = self.mut_sites.len();
+        let pick = rng.gen_range_usize(cur_h);
         let site_u16 = self.mut_sites[pick];
         let site = usize::from(site_u16);
         let old_aa = self.seq[site];
         let wt_aa = prob.wt_aa[site];
-        let can_revert = !prob.is_forced[site] && self.mut_sites.len() > prob.min_mut;
+        let can_revert = !prob.is_forced[site] && cur_h > prob.min_mut;
         let mask = if can_revert {
             prob.allowed_mask[site]
         } else {
@@ -1711,30 +1778,45 @@ impl McmcWorkspace {
         if new_aa == old_aa {
             return;
         }
-        let new_delta = if new_aa == wt_aa {
-            0.0
-        } else {
-            self.deltas_a[usize::from(new_aa)]
-        };
-        self.current_delta_e += new_delta - old_delta;
         if new_aa == wt_aa {
+            // Exact MH Hastings ratio for variable-Hamming revert (cur_h -> cur_h - 1):
+            // Boltzmann weights and Z_full cancel identically between add and revert, leaving
+            // (p_add(cur_h - 1) * cur_h) / (p_single(cur_h) * m(cur_h - 1)).
+            let next_h = cur_h - 1;
+            let (c_single_cur, _) = single_and_add_move_counts(prob, cur_h);
+            let (_, c_add_next) = single_and_add_move_counts(prob, next_h);
+            let m_next = self.opt_wt_sites.len() + 1;
+            let denom = (c_single_cur.saturating_mul(m_next)) as f64;
+            if denom <= 0.0 || c_add_next == 0 {
+                return;
+            }
+            let acc_rev = ((c_add_next.saturating_mul(cur_h)) as f64) / denom;
+            if acc_rev < 1.0 && rng.next_f64_unit() >= acc_rev {
+                return;
+            }
+            self.current_delta_e -= old_delta;
             self.revert_optional_site(site_u16, wt_aa);
         } else {
+            let new_delta = self.deltas_a[usize::from(new_aa)];
+            self.current_delta_e += new_delta - old_delta;
             self.seq[site] = new_aa;
         }
     }
 
-    /// Move 2: Exact Gibbs proposal to add a mutation at a mutable WT site (`hamming < max_mut`).
+    /// Move 2: Exact Metropolis–Hastings Gibbs proposal to add a mutation at a mutable WT site
+    /// (`h -> h + 1`, `INV-W1-MCMC-DB-1`).
     fn step_add_site(
         &mut self,
         prob: &OptimizeProblem<'_>,
         inv_temp: f64,
         rng: &mut Xoshiro256StarStar,
     ) {
-        if self.opt_wt_sites.is_empty() || self.mut_sites.len() >= prob.max_mut {
+        let cur_h = self.mut_sites.len();
+        let m_cur = self.opt_wt_sites.len();
+        if m_cur == 0 || cur_h >= prob.max_mut {
             return;
         }
-        let pick = rng.gen_range_usize(self.opt_wt_sites.len());
+        let pick = rng.gen_range_usize(m_cur);
         let site_u16 = self.opt_wt_sites[pick];
         let site = usize::from(site_u16);
         let wt_aa = prob.wt_aa[site];
@@ -1745,6 +1827,20 @@ impl McmcWorkspace {
             boltzmann_log_z_and_weights(&self.deltas_a, mask, inv_temp, &mut self.weights_a);
         let new_aa = sample_from_weights(&self.weights_a, mask, sum_w, rng);
         if new_aa == wt_aa {
+            return;
+        }
+        // Exact MH Hastings ratio for variable-Hamming add (cur_h -> cur_h + 1):
+        // Boltzmann weights and Z_full cancel identically between add and revert, leaving
+        // (p_single(cur_h + 1) * m(cur_h)) / (p_add(cur_h) * (cur_h + 1)).
+        let next_h = cur_h + 1;
+        let (_, c_add_cur) = single_and_add_move_counts(prob, cur_h);
+        let (c_single_next, _) = single_and_add_move_counts(prob, next_h);
+        let denom = (c_add_cur.saturating_mul(next_h)) as f64;
+        if denom <= 0.0 || c_single_next == 0 {
+            return;
+        }
+        let acc_add = ((c_single_next.saturating_mul(m_cur)) as f64) / denom;
+        if acc_add < 1.0 && rng.next_f64_unit() >= acc_add {
             return;
         }
         self.current_delta_e += self.deltas_a[usize::from(new_aa)];
@@ -2161,34 +2257,7 @@ fn run_mcmc(
         let mut temp = t_start;
         for _step in 0..params.steps_per_chain {
             let inv_temp = temp.max(f64::MIN_POSITIVE).recip();
-            let h = ws.mut_sites.len();
-            let can_swap = !ws.non_forced_mut.is_empty() && !ws.opt_wt_sites.is_empty();
-            let can_add = h < prob.max_mut && !ws.opt_wt_sites.is_empty();
-            let r = rng.next_u64() & 127;
-
-            if r < 2
-                && ws.non_forced_mut.len() >= 2
-                && ws.opt_wt_sites.len() >= 2
-                && !prob.opt_edges.is_empty()
-            {
-                ws.step_coupled_pair_swap(prob, inv_temp, &mut rng);
-            } else if r < 10 && h >= 2 && ws.step_adjacent_block_gibbs(prob, inv_temp, &mut rng) {
-                // Joint [20 x 20] block Gibbs on adjacent mutated CSR pair completed.
-            } else if can_add {
-                if r < 52 {
-                    ws.step_single_site(prob, inv_temp, &mut rng);
-                } else if r < 90 {
-                    ws.step_add_site(prob, inv_temp, &mut rng);
-                } else if can_swap {
-                    ws.step_support_swap(prob, inv_temp, &mut rng);
-                } else {
-                    ws.step_add_site(prob, inv_temp, &mut rng);
-                }
-            } else if can_swap && r < 68 {
-                ws.step_support_swap(prob, inv_temp, &mut rng);
-            } else {
-                ws.step_single_site(prob, inv_temp, &mut rng);
-            }
+            ws.mcmc_step(prob, inv_temp, &mut rng);
 
             if ws.current_delta_e > ws.best_delta_e {
                 ws.best_delta_e = ws.current_delta_e;
@@ -3373,5 +3442,129 @@ mod tests {
         assert_eq!(res.len(), 1, "must return a valid 3-mutant construct");
         assert_eq!(res[0].mutations.len(), 3);
         assert_construct_matches_kernel(&out, &wt_aa, &single_de, &res[0]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end exact 64-state Boltzmann enumeration and MCMC stationary distribution check"
+    )]
+    fn variable_hamming_constant_temp_mcmc_matches_exact_boltzmann_stationary_distribution() {
+        // Exact stationary-distribution / detailed-balance verification (`INV-W1-MCMC-DB-1`):
+        // L = 4 coupled Potts sites, 2 allowed alt AAs per site (3 states/site incl. WT),
+        // variable Hamming budget min_mut = 1 .. max_mut = 3 -> 64 feasible states total.
+        // Without the exact variable-Hamming Hastings factor, Hamming shell weights drift by > 0.15;
+        // with exact MH Hastings ratios, empirical constant-T sampling matches exact Boltzmann pi(x).
+        let (out, wt_aa) = make_clean_potts_output(4, 3, 0xD815_5A77);
+        let mut site_constraints = Vec::with_capacity(4);
+        let mut allowed_aas: Vec<[u8; 3]> = Vec::with_capacity(4);
+        for &w in &wt_aa {
+            let a1 = (w + 1) % 20;
+            let a2 = (w + 2) % 20;
+            allowed_aas.push([w, a1, a2]);
+            site_constraints.push(SiteConstraint::from_aas(&[w, a1, a2]).expect("3 AAs"));
+        }
+        let cfg = OptimizeConfig {
+            site_constraints,
+            budget: MutationBudget::new(nz_u16(1), nz_u16(3)).expect("1..=3"),
+            top_k: nz_usize(4),
+            min_pairwise_hamming: 0,
+            strategy: OptimizeStrategy::GibbsMcmc {
+                num_chains: nz_usize(1),
+                steps_per_chain: nz_usize(100),
+                temp_start: 1.5,
+                temp_end: 1.5,
+                seed: 2026,
+            },
+        };
+        let prob = validate_and_prepare_problem(&out, &wt_aa, &cfg).expect("valid problem");
+
+        let inv_temp = 1.0_f64 / 1.5_f64;
+        // Enumerate all 3^4 = 81 assignments and retain the 64 feasible states (1 <= h <= 3).
+        let mut exact_w = [0.0_f64; 81];
+        let mut feasible = [false; 81];
+        let mut z_tot = 0.0_f64;
+        let mut muts_buf = Vec::with_capacity(4);
+        for code in 0..81usize {
+            let d0 = code % 3;
+            let d1 = (code / 3) % 3;
+            let d2 = (code / 9) % 3;
+            let d3 = (code / 27) % 3;
+            let digits = [d0, d1, d2, d3];
+            muts_buf.clear();
+            for (site, &d) in digits.iter().enumerate() {
+                if d != 0 {
+                    muts_buf.push((u16::try_from(site).unwrap(), allowed_aas[site][d]));
+                }
+            }
+            if (1..=3).contains(&muts_buf.len()) {
+                let (_, _, de) = prob.csr.score_construct_exact(prob.wt_aa, &muts_buf);
+                let w = (de * inv_temp).exp();
+                exact_w[code] = w;
+                feasible[code] = true;
+                z_tot += w;
+            }
+        }
+        let mut exact_p = [0.0_f64; 81];
+        let mut exact_shell = [0.0_f64; 4];
+        for code in 0..81usize {
+            if feasible[code] {
+                let p = exact_w[code] / z_tot;
+                exact_p[code] = p;
+                let h = [code % 3, (code / 3) % 3, (code / 9) % 3, (code / 27) % 3]
+                    .iter()
+                    .filter(|&&d| d != 0)
+                    .count();
+                exact_shell[h] += p;
+            }
+        }
+
+        let mut ws = McmcWorkspace::new(&prob);
+        let mut rng = Xoshiro256StarStar::from_seed(0xA11C_E001);
+        ws.init_chain(&prob, 0, None, &mut rng);
+
+        let burn_in = 10_000usize;
+        let n_samples = 300_000usize;
+        for _ in 0..burn_in {
+            ws.mcmc_step(&prob, inv_temp, &mut rng);
+        }
+        let mut counts = [0u64; 81];
+        let mut shell_counts = [0u64; 4];
+        for _ in 0..n_samples {
+            ws.mcmc_step(&prob, inv_temp, &mut rng);
+            let mut code = 0usize;
+            let mut mul = 1usize;
+            for site in 0..4 {
+                let aa = ws.seq[site];
+                let d = allowed_aas[site]
+                    .iter()
+                    .position(|&x| x == aa)
+                    .expect("allowed aa");
+                code += d * mul;
+                mul *= 3;
+            }
+            assert!(feasible[code], "MCMC left feasible Hamming shell");
+            counts[code] += 1;
+            shell_counts[ws.mut_sites.len()] += 1;
+        }
+
+        let n_f = n_samples as f64;
+        for h in 1..=3 {
+            let emp = (shell_counts[h] as f64) / n_f;
+            let err = (emp - exact_shell[h]).abs();
+            assert!(
+                err < 0.015,
+                "Hamming shell h={h} stationary drift too large: emp={emp:.5} vs exact={:.5} (err={err:.5})",
+                exact_shell[h]
+            );
+        }
+        let tvd: f64 = 0.5
+            * (0..81)
+                .map(|c| ((counts[c] as f64) / n_f - exact_p[c]).abs())
+                .sum::<f64>();
+        assert!(
+            tvd < 0.03,
+            "variable-Hamming constant-T MCMC TVD vs exact Boltzmann too large: tvd={tvd:.5}"
+        );
     }
 }

@@ -1479,6 +1479,147 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         )
         self.assertAlmostEqual(got_unshifted, cands[radius], places=12)
 
+    def test_inv_w1_potts_state_1_pillar_nn_scale_multi_mutant_and_equal_len_indel_parity(self) -> None:
+        from vep_train.export_pvvep import (
+            numpy_fuse_pvvep05_multi_mutant,
+            numpy_pvvep05_fuse_towers,
+            numpy_pvvep05_single_mutant_delta_e,
+            score_pvvep05_fused_indel_edit_s2_numpy,
+            score_pvvep05_fused_indel_edit_unified_mdi_numpy,
+        )
+
+        seq_len, k = 16, 2
+        wt = np.arange(seq_len, dtype=np.int64) % 20
+        m2 = (int(wt[2]) + 1) % 20
+        m3 = (int(wt[3]) + 2) % 20
+        w2, w3 = int(wt[2]), int(wt[3])
+
+        nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
+        edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+        nbr_idx[2, 0] = 3
+        edge_mask[2, 0] = True
+        nbr_idx[3, 0] = 2
+        edge_mask[3, 0] = True
+
+        def _make_comp_tower(scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            h_i = np.zeros((seq_len, 20), dtype=np.float32)
+            for i in range(seq_len):
+                for a in range(20):
+                    h_i[i, a] = 0.5 * scale if a == int(wt[i]) else -0.3 * scale * (((i + a) % 5) + 1)
+            h_i[2, w2] = 0.0
+            h_i[2, m2] = -2.0 * scale
+            h_i[3, w3] = 0.0
+            h_i[3, m3] = -2.0 * scale
+            j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+            j_ij[2, 0, m2, m3] = 4.0 * scale
+            j_ij[3, 0, m3, m2] = 4.0 * scale
+            cond, de = numpy_pvvep05_single_mutant_delta_e(h_i, j_ij, nbr_idx, edge_mask, wt)
+            return h_i, j_ij, cond, de
+
+        h3, j3, c3, de3 = _make_comp_tower(1.0)
+        he, je, ce, dee = _make_comp_tower(1.5)
+
+        phys_ddg = np.zeros((seq_len, 20), dtype=np.float32)
+        prod_gemme = np.zeros((seq_len, 20), dtype=np.float32)
+        for i in range(seq_len):
+            for a in range(20):
+                if a == int(wt[i]) or (i == 2 and a == m2) or (i == 3 and a == m3):
+                    continue
+                phys_ddg[i, a] = -0.4 * (((i * 3 + a) % 7) + 1)
+                prod_gemme[i, a] = -0.6 * (((i * 5 + a) % 9) + 1)
+
+        c_3d = np.ones((seq_len,), dtype=np.float32)
+        cm = np.ones((seq_len,), dtype=np.bool_)
+        hmc = np.ones((seq_len,), dtype=np.bool_)
+        shell_cons = np.full((seq_len,), 0.65, dtype=np.float32)
+
+        fus = numpy_pvvep05_fuse_towers(
+            de_3d=de3,
+            de_evo=dee,
+            c_3d=c_3d,
+            coord_mask=cm,
+            phys_ddg=phys_ddg,
+            shell_cons=shell_cons,
+            has_msa_col=hmc,
+            prod_gemme_delta_e=prod_gemme,
+            neff=128.0,
+            fusion_phys_ddg_alpha=0.25,
+            fusion_gemme_alpha_max=0.55,
+            fusion_gemme_neff_mid=16.0,
+            fusion_gemme_gap_power=0.0,
+        )
+        p3_scale = fus["pillar_3d_nn_scale"]
+        pe_scale = fus["pillar_evo_nn_scale"]
+        self.assertEqual(p3_scale.shape, (seq_len,))
+        self.assertEqual(pe_scale.shape, (seq_len,))
+        self.assertLess(float(p3_scale[2]), 0.95)
+        self.assertLess(float(pe_scale[2]), 0.95)
+
+        # Compensatory double mutant (true Potts ΔE = 0) MUST evaluate to 0.0 (<= 1e-5)
+        # in direct multi-mutant scoring AND both equal-length indel edit scorers!
+        mm_val = numpy_fuse_pvvep05_multi_mutant(
+            fused_single_de=fus["fused_single_de"],
+            wt_aa=wt,
+            mutations=[(2, m2), (3, m3)],
+            alpha_3d=fus["alpha_3d"],
+            beta_evo=fus["beta_evo"],
+            s3d_potts=(j3, nbr_idx, edge_mask, float(fus["sigma_3d"])),
+            evo_potts=(je, nbr_idx, edge_mask, float(fus["sigma_evo"]), None, None),
+            pillar_3d_nn_scale=p3_scale,
+            pillar_evo_nn_scale=pe_scale,
+        )
+        self.assertLessEqual(abs(mm_val), 1.0e-5)
+
+        t3d = {
+            "h_i": h3,
+            "j_ij": j3,
+            "nbr_idx": nbr_idx,
+            "edge_mask": edge_mask,
+            "indel_hmm_logits": np.zeros((seq_len, 4), dtype=np.float32),
+            "ins_aa_logits": np.zeros((seq_len, 20), dtype=np.float32),
+            "cond_logits": c3,
+            "sigma": float(fus["sigma_3d"]),
+            "pillar_nn_scale": p3_scale,
+        }
+        tevo = {
+            "h_i": he,
+            "j_ij": je,
+            "nbr_idx": nbr_idx,
+            "edge_mask": edge_mask,
+            "indel_hmm_logits": np.zeros((seq_len, 4), dtype=np.float32),
+            "ins_aa_logits": np.zeros((seq_len, 20), dtype=np.float32),
+            "cond_logits": ce,
+            "sigma": float(fus["sigma_evo"]),
+            "pillar_nn_scale": pe_scale,
+        }
+        eq_ins = np.array([m2, m3], dtype=np.int64)
+        mdi_eq = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt,
+            del_start=2,
+            del_end=4,
+            ins_aa=eq_ins,
+            fused_single_de=fus["fused_single_de"],
+            alpha_3d=fus["alpha_3d"],
+            beta_evo=fus["beta_evo"],
+            s3d_tower=t3d,
+            evo_tower=tevo,
+        )
+        s2_eq = score_pvvep05_fused_indel_edit_s2_numpy(
+            wt_aa=wt,
+            del_start=2,
+            del_end=4,
+            ins_aa=eq_ins,
+            fused_single_de=fus["fused_single_de"],
+            alpha_3d=fus["alpha_3d"],
+            beta_evo=fus["beta_evo"],
+            s3d_tower=t3d,
+            evo_tower=tevo,
+        )
+        self.assertLessEqual(abs(mdi_eq), 1.0e-5)
+        self.assertLessEqual(abs(s2_eq), 1.0e-5)
+        self.assertAlmostEqual(mdi_eq, mm_val, places=10)
+        self.assertAlmostEqual(s2_eq, mm_val, places=10)
+
 
 if __name__ == "__main__":
     unittest.main()

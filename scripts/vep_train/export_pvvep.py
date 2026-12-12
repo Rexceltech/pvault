@@ -6015,6 +6015,67 @@ def compute_pvvep05_afdb_packing_c3d_numpy(
     return np.where(valid, base_c * pack_factor, 0.0).astype(np.float32)
 
 
+def _numpy_pvvep05_fuse_3d_pillar_with_scale(
+    de_3d: np.ndarray,  # [L, 20] neural 3D ΔE
+    *,
+    c_3d: np.ndarray,  # [L] float32
+    coord_mask: np.ndarray,  # [L] bool
+    phys_ddg: np.ndarray | None = None,  # [L, 20] float32/float16 analytical Phys ΔΔG
+    fusion_phys_ddg_alpha: float = PVVEP05_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+    rms_eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    sigma_3d: float | None = None,
+) -> tuple[np.ndarray, float, float, float, np.ndarray]:
+    """Unified 3D Pillar (`s_3d`) + canonical per-site neural attenuation slab (`INV-W1-POTTS-STATE-1`).
+
+    Returns `(s_3d [L, 20] fp32, sigma_3d, sigma_phys, sigma_u3d, pillar_3d_nn_scale [L] fp32)`.
+    """
+    de32 = np.asarray(de_3d, dtype=np.float64)
+    seq_len = int(de32.shape[0])
+    c32 = np.asarray(c_3d, dtype=np.float64)
+    cm = np.asarray(coord_mask, dtype=np.bool_)
+    unit_scale = np.ones((seq_len,), dtype=np.float32)
+
+    if sigma_3d is None:
+        sig3d, _ = numpy_pvvep05_row_centered_rms(de32, site_weights=c32, eps=rms_eps, min_scale=rms_min_scale)
+    else:
+        sig3d = max(float(sigma_3d), float(rms_min_scale))
+    s_3d_nn = de32 / sig3d
+
+    alpha = float(fusion_phys_ddg_alpha)
+    if (not math.isfinite(alpha)) or alpha <= 0.0 or phys_ddg is None or seq_len == 0:
+        return s_3d_nn.astype(np.float32), sig3d, 0.0, 1.0, unit_scale
+    alpha = min(max(alpha, 0.0), 1.0)
+
+    p64_raw = np.asarray(phys_ddg, dtype=np.float64)
+    p64 = np.where(np.isfinite(p64_raw), p64_raw, 0.0)
+    site_ok = cm & np.any(p64 != 0.0, axis=-1)
+    if not np.any(site_ok):
+        return s_3d_nn.astype(np.float32), sig3d, 0.0, 1.0, unit_scale
+
+    w_phys = c32 * site_ok.astype(np.float64)
+    if float(w_phys.sum()) <= 0.0:
+        w_phys = site_ok.astype(np.float64)
+    sig_phys, has_phys_var = numpy_pvvep05_row_centered_rms(
+        p64, site_weights=w_phys, eps=rms_eps, min_scale=rms_min_scale
+    )
+    if not has_phys_var:
+        return s_3d_nn.astype(np.float32), sig3d, sig_phys, 1.0, unit_scale
+
+    a_site = np.where(site_ok, alpha, 0.0)[:, None]
+    p_safe = np.where(site_ok[:, None], p64 / sig_phys, 0.0)
+    u_3d = (1.0 - a_site) * s_3d_nn + a_site * p_safe
+    sig_u3d, has_u3d_var = numpy_pvvep05_row_centered_rms(
+        u_3d, site_weights=c32, eps=rms_eps, min_scale=rms_min_scale
+    )
+    if not has_u3d_var:
+        return s_3d_nn.astype(np.float32), sig3d, sig_phys, sig_u3d, unit_scale
+    inv_u3d = 1.0 / max(float(sig_u3d), float(rms_min_scale))
+    nn_scale = (1.0 - a_site[:, 0]) * inv_u3d
+    nn_scale_f32 = np.where(np.isfinite(nn_scale) & (nn_scale > 0.0), nn_scale, 0.0).astype(np.float32)
+    return (u_3d * inv_u3d).astype(np.float32), sig3d, sig_phys, sig_u3d, nn_scale_f32
+
+
 def numpy_pvvep05_fuse_3d_pillar(
     de_3d: np.ndarray,  # [L, 20] neural 3D ΔE
     *,
@@ -6031,45 +6092,95 @@ def numpy_pvvep05_fuse_3d_pillar(
     Returns `(s_3d [L, 20] fp32, sigma_3d, sigma_phys, sigma_u3d)`.
     Guarantees continuous `alpha -> 0+` limit and zero neural attenuation on abstaining sites.
     """
-    de32 = np.asarray(de_3d, dtype=np.float64)
-    seq_len = int(de32.shape[0])
-    c32 = np.asarray(c_3d, dtype=np.float64)
-    cm = np.asarray(coord_mask, dtype=np.bool_)
+    s_3d, sig3d, sig_phys, sig_u3d, _ = _numpy_pvvep05_fuse_3d_pillar_with_scale(
+        de_3d,
+        c_3d=c_3d,
+        coord_mask=coord_mask,
+        phys_ddg=phys_ddg,
+        fusion_phys_ddg_alpha=fusion_phys_ddg_alpha,
+        rms_eps=rms_eps,
+        rms_min_scale=rms_min_scale,
+        sigma_3d=sigma_3d,
+    )
+    return s_3d, sig3d, sig_phys, sig_u3d
 
-    if sigma_3d is None:
-        sig3d, _ = numpy_pvvep05_row_centered_rms(de32, site_weights=c32, eps=rms_eps, min_scale=rms_min_scale)
+
+def _numpy_pvvep05_fuse_msa_pillar_with_scale(
+    de_evo: np.ndarray,  # [L, 20] neural Evo ΔE
+    *,
+    has_msa_col: np.ndarray,  # [L] bool
+    neff: float,
+    gap_frac: np.ndarray | None = None,  # [L] float32 in [0, 1]
+    prod_gemme_delta_e: np.ndarray | None = None,  # [L, 20] analytical GEMME ΔE
+    fusion_gemme_alpha_max: float = PVVEP05_DEFAULT_FUSION_GEMME_ALPHA_MAX,
+    fusion_gemme_neff_mid: float = PVVEP05_DEFAULT_FUSION_GEMME_NEFF_MID,
+    fusion_gemme_gap_power: float = PVVEP05_DEFAULT_FUSION_GEMME_GAP_POWER,
+    rms_eps: float = PVVEP05_DEFAULT_RMS_EPS,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    sigma_evo: float | None = None,
+) -> tuple[np.ndarray, float, float, float, np.ndarray]:
+    """Unified MSA Pillar (`s_msa`) + canonical per-site neural attenuation slab (`INV-W1-POTTS-STATE-1`).
+
+    Returns `(s_msa [L, 20] fp32, sigma_evo, sigma_gemme, sigma_umsa, pillar_evo_nn_scale [L] fp32)`.
+    """
+    de64 = np.asarray(de_evo, dtype=np.float64)
+    seq_len = int(de64.shape[0])
+    hmc = np.asarray(has_msa_col, dtype=np.bool_)
+    w_msa = hmc.astype(np.float64)
+    unit_scale = np.ones((seq_len,), dtype=np.float32)
+
+    if sigma_evo is None:
+        sig_evo, _ = numpy_pvvep05_row_centered_rms(de64, site_weights=w_msa, eps=rms_eps, min_scale=rms_min_scale)
     else:
-        sig3d = max(float(sigma_3d), float(rms_min_scale))
-    s_3d_nn = de32 / sig3d
+        sig_evo = max(float(sigma_evo), float(rms_min_scale))
+    s_evo = de64 / sig_evo
 
-    alpha = float(fusion_phys_ddg_alpha)
-    if (not math.isfinite(alpha)) or alpha <= 0.0 or phys_ddg is None or seq_len == 0:
-        return s_3d_nn.astype(np.float32), sig3d, 0.0, 1.0
+    alpha_max = float(fusion_gemme_alpha_max)
+    neff_val = float(neff) if (math.isfinite(float(neff)) and float(neff) > 0.0) else 0.0
+    if (
+        (not math.isfinite(alpha_max))
+        or alpha_max <= 0.0
+        or prod_gemme_delta_e is None
+        or seq_len == 0
+        or neff_val <= 0.0
+    ):
+        return s_evo.astype(np.float32), sig_evo, 0.0, 1.0, unit_scale
+    alpha_max = min(max(alpha_max, 0.0), 1.0)
 
-    p64_raw = np.asarray(phys_ddg, dtype=np.float64)
-    p64 = np.where(np.isfinite(p64_raw), p64_raw, 0.0)
-    site_ok = cm & np.any(p64 != 0.0, axis=-1)
+    g64_raw = np.asarray(prod_gemme_delta_e, dtype=np.float64)
+    g64 = np.where(np.isfinite(g64_raw), g64_raw, 0.0)
+    site_ok = hmc & np.any(g64 != 0.0, axis=-1)
     if not np.any(site_ok):
-        return s_3d_nn.astype(np.float32), sig3d, 0.0, 1.0
+        return s_evo.astype(np.float32), sig_evo, 0.0, 1.0, unit_scale
 
-    w_phys = c32 * site_ok.astype(np.float64)
-    if float(w_phys.sum()) <= 0.0:
-        w_phys = site_ok.astype(np.float64)
-    sig_phys, has_phys_var = numpy_pvvep05_row_centered_rms(
-        p64, site_weights=w_phys, eps=rms_eps, min_scale=rms_min_scale
+    sig_gemme, has_gemme_var = numpy_pvvep05_row_centered_rms(
+        g64, site_weights=site_ok.astype(np.float64), eps=rms_eps, min_scale=rms_min_scale
     )
-    if not has_phys_var:
-        return s_3d_nn.astype(np.float32), sig3d, sig_phys, 1.0
+    if not has_gemme_var:
+        return s_evo.astype(np.float32), sig_evo, sig_gemme, 1.0, unit_scale
 
-    a_site = np.where(site_ok, alpha, 0.0)[:, None]
-    p_safe = np.where(site_ok[:, None], p64 / sig_phys, 0.0)
-    u_3d = (1.0 - a_site) * s_3d_nn + a_site * p_safe
-    sig_u3d, has_u3d_var = numpy_pvvep05_row_centered_rms(
-        u_3d, site_weights=c32, eps=rms_eps, min_scale=rms_min_scale
+    neff_mid = max(float(fusion_gemme_neff_mid), 1.0e-12)
+    neff_gate = neff_val / (neff_val + neff_mid)
+    p_gap = float(fusion_gemme_gap_power)
+    if gap_frac is None or (not math.isfinite(p_gap)) or p_gap <= 0.0:
+        gap_factor = np.ones((seq_len,), dtype=np.float64)
+    else:
+        gf = np.asarray(gap_frac, dtype=np.float64)
+        g_clamped = np.where(np.isfinite(gf), np.clip(gf, 0.0, 1.0), 0.0)
+        gap_factor = np.power(1.0 - g_clamped, p_gap)
+
+    a_site = np.where(site_ok, np.clip(alpha_max * neff_gate * gap_factor, 0.0, 1.0), 0.0)[:, None]
+    g_safe = np.where(site_ok[:, None], g64 / sig_gemme, 0.0)
+    u_msa = (1.0 - a_site) * s_evo + a_site * g_safe
+    sig_umsa, has_umsa_var = numpy_pvvep05_row_centered_rms(
+        u_msa, site_weights=w_msa, eps=rms_eps, min_scale=rms_min_scale
     )
-    if not has_u3d_var:
-        return s_3d_nn.astype(np.float32), sig3d, sig_phys, sig_u3d
-    return (u_3d / sig_u3d).astype(np.float32), sig3d, sig_phys, sig_u3d
+    if not has_umsa_var:
+        return s_evo.astype(np.float32), sig_evo, sig_gemme, sig_umsa, unit_scale
+    inv_umsa = 1.0 / max(float(sig_umsa), float(rms_min_scale))
+    nn_scale = (1.0 - a_site[:, 0]) * inv_umsa
+    nn_scale_f32 = np.where(np.isfinite(nn_scale) & (nn_scale > 0.0), nn_scale, 0.0).astype(np.float32)
+    return (u_msa * inv_umsa).astype(np.float32), sig_evo, sig_gemme, sig_umsa, nn_scale_f32
 
 
 def numpy_pvvep05_fuse_msa_pillar(
@@ -6090,59 +6201,20 @@ def numpy_pvvep05_fuse_msa_pillar(
 
     Returns `(s_msa [L, 20] fp32, sigma_evo, sigma_gemme, sigma_umsa)`.
     """
-    de64 = np.asarray(de_evo, dtype=np.float64)
-    seq_len = int(de64.shape[0])
-    hmc = np.asarray(has_msa_col, dtype=np.bool_)
-    w_msa = hmc.astype(np.float64)
-
-    if sigma_evo is None:
-        sig_evo, _ = numpy_pvvep05_row_centered_rms(de64, site_weights=w_msa, eps=rms_eps, min_scale=rms_min_scale)
-    else:
-        sig_evo = max(float(sigma_evo), float(rms_min_scale))
-    s_evo = de64 / sig_evo
-
-    alpha_max = float(fusion_gemme_alpha_max)
-    neff_val = float(neff) if (math.isfinite(float(neff)) and float(neff) > 0.0) else 0.0
-    if (
-        (not math.isfinite(alpha_max))
-        or alpha_max <= 0.0
-        or prod_gemme_delta_e is None
-        or seq_len == 0
-        or neff_val <= 0.0
-    ):
-        return s_evo.astype(np.float32), sig_evo, 0.0, 1.0
-
-    g64_raw = np.asarray(prod_gemme_delta_e, dtype=np.float64)
-    g64 = np.where(np.isfinite(g64_raw), g64_raw, 0.0)
-    site_ok = hmc & np.any(g64 != 0.0, axis=-1)
-    if not np.any(site_ok):
-        return s_evo.astype(np.float32), sig_evo, 0.0, 1.0
-
-    sig_gemme, has_gemme_var = numpy_pvvep05_row_centered_rms(
-        g64, site_weights=site_ok.astype(np.float64), eps=rms_eps, min_scale=rms_min_scale
+    s_msa, sig_evo, sig_gemme, sig_umsa, _ = _numpy_pvvep05_fuse_msa_pillar_with_scale(
+        de_evo,
+        has_msa_col=has_msa_col,
+        neff=neff,
+        gap_frac=gap_frac,
+        prod_gemme_delta_e=prod_gemme_delta_e,
+        fusion_gemme_alpha_max=fusion_gemme_alpha_max,
+        fusion_gemme_neff_mid=fusion_gemme_neff_mid,
+        fusion_gemme_gap_power=fusion_gemme_gap_power,
+        rms_eps=rms_eps,
+        rms_min_scale=rms_min_scale,
+        sigma_evo=sigma_evo,
     )
-    if not has_gemme_var:
-        return s_evo.astype(np.float32), sig_evo, sig_gemme, 1.0
-
-    neff_mid = max(float(fusion_gemme_neff_mid), 1.0e-12)
-    neff_gate = neff_val / (neff_val + neff_mid)
-    p_gap = float(fusion_gemme_gap_power)
-    if gap_frac is None or (not math.isfinite(p_gap)) or p_gap <= 0.0:
-        gap_factor = np.ones((seq_len,), dtype=np.float64)
-    else:
-        gf = np.asarray(gap_frac, dtype=np.float64)
-        g_clamped = np.where(np.isfinite(gf), np.clip(gf, 0.0, 1.0), 0.0)
-        gap_factor = np.power(1.0 - g_clamped, p_gap)
-
-    a_site = np.where(site_ok, alpha_max * neff_gate * gap_factor, 0.0)[:, None]
-    g_safe = np.where(site_ok[:, None], g64 / sig_gemme, 0.0)
-    u_msa = (1.0 - a_site) * s_evo + a_site * g_safe
-    sig_umsa, has_umsa_var = numpy_pvvep05_row_centered_rms(
-        u_msa, site_weights=w_msa, eps=rms_eps, min_scale=rms_min_scale
-    )
-    if not has_umsa_var:
-        return s_evo.astype(np.float32), sig_evo, sig_gemme, sig_umsa
-    return (u_msa / sig_umsa).astype(np.float32), sig_evo, sig_gemme, sig_umsa
+    return s_msa, sig_evo, sig_gemme, sig_umsa
 
 
 def compute_pvvep05_fusion_weights_numpy(
@@ -6233,8 +6305,9 @@ def numpy_pvvep05_fuse_towers(
     sig3d_out: float | None = None
     sig_phys_out = 0.0
     sig_u3d_out = 1.0
+    pillar_3d_nn_scale = np.zeros((seq_len,), dtype=np.float32)
     if de_3d is not None:
-        s_3d, sig3d_out, sig_phys_out, sig_u3d_out = numpy_pvvep05_fuse_3d_pillar(
+        s_3d, sig3d_out, sig_phys_out, sig_u3d_out, pillar_3d_nn_scale = _numpy_pvvep05_fuse_3d_pillar_with_scale(
             de_3d,
             c_3d=c3d_arr,
             coord_mask=cm_arr,
@@ -6249,8 +6322,9 @@ def numpy_pvvep05_fuse_towers(
     sigevo_out: float | None = None
     sig_gemme_out = 0.0
     sig_umsa_out = 1.0
+    pillar_evo_nn_scale = np.zeros((seq_len,), dtype=np.float32)
     if de_evo is not None:
-        s_msa, sigevo_out, sig_gemme_out, sig_umsa_out = numpy_pvvep05_fuse_msa_pillar(
+        s_msa, sigevo_out, sig_gemme_out, sig_umsa_out, pillar_evo_nn_scale = _numpy_pvvep05_fuse_msa_pillar_with_scale(
             de_evo,
             has_msa_col=hmc_arr,
             neff=neff,
@@ -6291,6 +6365,8 @@ def numpy_pvvep05_fuse_towers(
         "fused_single_de": fused_single_de,
         "alpha_3d": alpha_3d,
         "beta_evo": beta_evo,
+        "pillar_3d_nn_scale": pillar_3d_nn_scale,
+        "pillar_evo_nn_scale": pillar_evo_nn_scale,
         "s_3d": s_3d,
         "s_msa": s_msa,
         "sigma_3d": sig3d_out,
@@ -6347,9 +6423,11 @@ def numpy_fuse_pvvep05_multi_mutant(
     beta_evo: np.ndarray,  # [L]
     s3d_potts: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None,  # (J_ij, nbr_idx, edge_mask, sigma_3d)
     evo_potts: tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray | None, np.ndarray | None] | None = None,
+    pillar_3d_nn_scale: np.ndarray | None = None,
+    pillar_evo_nn_scale: np.ndarray | None = None,
     rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
-    """Exact `PVVEP05` fused multi-mutant scorer (`fused_single_de` + un-diluted Potts `J_ij` & Hopfield cross-terms, `INV-V50-FUSION-3`)."""
+    """Exact `PVVEP05` fused multi-mutant scorer (`fused_single_de` + consistently attenuated Potts `J_ij` & Hopfield cross-terms, `INV-V50-FUSION-3`, `INV-W1-POTTS-STATE-1`)."""
     if not mutations:
         return 0.0
     wt = np.asarray(wt_aa, dtype=np.int64)
@@ -6367,23 +6445,41 @@ def numpy_fuse_pvvep05_multi_mutant(
         return float(total)
     if s3d_potts is not None:
         j3, nbr3, em3, sig3 = s3d_potts
-        total += _numpy_pvvep05_tower_multi_epistasis(
-            j3, nbr3, em3, sig3, rms_min_scale, alpha_3d, wt, dedup
-        )
+        a3_arr = np.asarray(alpha_3d, dtype=np.float64)
+        active_3d = [(p, a) for p, a in dedup if float(a3_arr[p]) > 0.0]
+        if len(active_3d) >= 2:
+            if pillar_3d_nn_scale is not None:
+                p3 = np.asarray(pillar_3d_nn_scale, dtype=np.float64)
+                p3_clean = np.where(np.isfinite(p3) & (p3 > 0.0), p3, 0.0)
+            else:
+                p3_clean = np.ones((seq_len,), dtype=np.float64)
+            eff_3d = np.where(np.isfinite(a3_arr) & (a3_arr > 0.0), a3_arr, 0.0) * p3_clean
+            total += _numpy_pvvep05_tower_multi_epistasis(
+                j3, nbr3, em3, sig3, rms_min_scale, eff_3d, wt, active_3d
+            )
     if evo_potts is not None:
         je, nbre, eme, sige, hop_w, hop_g = evo_potts
-        total += _numpy_pvvep05_tower_multi_epistasis(
-            je,
-            nbre,
-            eme,
-            sige,
-            rms_min_scale,
-            beta_evo,
-            wt,
-            dedup,
-            hopfield_w=hop_w,
-            hopfield_gamma_eff=hop_g,
-        )
+        be_arr = np.asarray(beta_evo, dtype=np.float64)
+        active_evo = [(p, a) for p, a in dedup if float(be_arr[p]) > 0.0]
+        if len(active_evo) >= 2:
+            if pillar_evo_nn_scale is not None:
+                pe = np.asarray(pillar_evo_nn_scale, dtype=np.float64)
+                pe_clean = np.where(np.isfinite(pe) & (pe > 0.0), pe, 0.0)
+            else:
+                pe_clean = np.ones((seq_len,), dtype=np.float64)
+            eff_evo = np.where(np.isfinite(be_arr) & (be_arr > 0.0), be_arr, 0.0) * pe_clean
+            total += _numpy_pvvep05_tower_multi_epistasis(
+                je,
+                nbre,
+                eme,
+                sige,
+                rms_min_scale,
+                eff_evo,
+                wt,
+                active_evo,
+                hopfield_w=hop_w,
+                hopfield_gamma_eff=hop_g,
+            )
     return float(total)
 
 
@@ -7089,6 +7185,8 @@ def score_pvvep05_fused_indel_edit_unified_mdi_numpy(
     beta_evo: np.ndarray,  # [L]
     s3d_tower: dict[str, Any] | None = None,
     evo_tower: dict[str, Any] | None = None,
+    pillar_3d_nn_scale: np.ndarray | None = None,
+    pillar_evo_nn_scale: np.ndarray | None = None,
     indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
     indel_reg_half_win: int = PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
     rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
@@ -7136,6 +7234,16 @@ def score_pvvep05_fused_indel_edit_unified_mdi_numpy(
             if evo_tower is not None
             else None
         )
+        p3d_scale = (
+            pillar_3d_nn_scale
+            if pillar_3d_nn_scale is not None
+            else (s3d_tower.get("pillar_nn_scale") if s3d_tower is not None else None)
+        )
+        pevo_scale = (
+            pillar_evo_nn_scale
+            if pillar_evo_nn_scale is not None
+            else (evo_tower.get("pillar_nn_scale") if evo_tower is not None else None)
+        )
         return numpy_fuse_pvvep05_multi_mutant(
             fused_single_de=fused_single_de,
             wt_aa=wt,
@@ -7144,6 +7252,8 @@ def score_pvvep05_fused_indel_edit_unified_mdi_numpy(
             beta_evo=beta_evo,
             s3d_potts=s3d_potts,
             evo_potts=evo_potts,
+            pillar_3d_nn_scale=p3d_scale,
+            pillar_evo_nn_scale=pevo_scale,
             rms_min_scale=rms_min_scale,
         )
 
@@ -7215,6 +7325,8 @@ def score_pvvep05_fused_indel_edit_s2_numpy(
     beta_evo: np.ndarray,  # [L]
     s3d_tower: dict[str, Any] | None = None,
     evo_tower: dict[str, Any] | None = None,
+    pillar_3d_nn_scale: np.ndarray | None = None,
+    pillar_evo_nn_scale: np.ndarray | None = None,
     indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
     indel_reg_half_win: int = PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
     rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
@@ -7262,6 +7374,16 @@ def score_pvvep05_fused_indel_edit_s2_numpy(
             if evo_tower is not None
             else None
         )
+        p3d_scale = (
+            pillar_3d_nn_scale
+            if pillar_3d_nn_scale is not None
+            else (s3d_tower.get("pillar_nn_scale") if s3d_tower is not None else None)
+        )
+        pevo_scale = (
+            pillar_evo_nn_scale
+            if pillar_evo_nn_scale is not None
+            else (evo_tower.get("pillar_nn_scale") if evo_tower is not None else None)
+        )
         return numpy_fuse_pvvep05_multi_mutant(
             fused_single_de=fused_single_de,
             wt_aa=wt,
@@ -7270,6 +7392,8 @@ def score_pvvep05_fused_indel_edit_s2_numpy(
             beta_evo=beta_evo,
             s3d_potts=s3d_potts,
             evo_potts=evo_potts,
+            pillar_3d_nn_scale=p3d_scale,
+            pillar_evo_nn_scale=pevo_scale,
             rms_min_scale=rms_min_scale,
         )
 
