@@ -20,15 +20,16 @@
 )]
 
 use pvault_core::biophysics::pvvep::{
-    AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr,
-    Pvvep07PartnerInput, Pvvep07ProteinInput, Pvvep07Scratch, Pvvep07Struct3dExtra,
-    Pvvep07TowerOutput, Pvvep07WeightsView, PvvepAnyWeightsProof, PvvepApcMiCsr,
-    PvvepModalityRegime, PvvepPhyloMsaInput, PvvepProteinInput, PvvepScratch, PvvepStruct3dInput,
-    PvvepStructureModality, PvvepWeightsView, compute_pvvep07_tower_rms_scale, fuse_pvvep07_towers,
+    AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, PVVEP07_HEADER_BYTES, Pvvep07DefaultIndelMode,
+    Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr, Pvvep07PartnerInput, Pvvep07ProteinInput,
+    Pvvep07Scratch, Pvvep07Struct3dExtra, Pvvep07TowerOutput, Pvvep07WeightsView,
+    PvvepAnyWeightsProof, PvvepApcMiCsr, PvvepError, PvvepModalityRegime, PvvepPhyloMsaInput,
+    PvvepProteinInput, PvvepScratch, PvvepStruct3dInput, PvvepStructureModality, PvvepWeightsView,
+    compute_pvvep07_header_crc32c, compute_pvvep07_tower_rms_scale, fuse_pvvep07_towers,
     infer_pvvep, run_pvvep07_evo_forward, run_pvvep07_struct3d_forward, score_multi_mutant_delta_e,
-    score_pvvep07_indel_edit, score_pvvep07_multi_mutant, score_pvvep07_single_mutant,
-    score_pvvep07_tower_single_delta_e, score_single_mutant_delta_e, validate_pvvep_any_bytes,
-    validate_pvvep_bytes, validate_pvvep07_bytes,
+    score_pvvep07_indel_edit, score_pvvep07_indel_edit_with_mode, score_pvvep07_multi_mutant,
+    score_pvvep07_single_mutant, score_pvvep07_tower_single_delta_e, score_single_mutant_delta_e,
+    validate_pvvep_any_bytes, validate_pvvep_bytes, validate_pvvep07_bytes,
 };
 use pvault_core::epistasis::GaussDcaPairRecord;
 use std::path::Path;
@@ -581,6 +582,37 @@ fn run_pvvep07_l256_latency_bench(view: &Pvvep07WeightsView<'_>) {
     );
 }
 
+fn assert_pvvep07_reserved_bytes_fail_closed(raw_model: &[u8]) {
+    // 1. Every reserved tail byte in [360..512) must fail closed even with recomputed header CRC.
+    for byte_off in [360usize, 400, 464, PVVEP07_HEADER_BYTES - 1] {
+        let mut patched = raw_model.to_vec();
+        patched[byte_off] ^= 0x01;
+        let hc = compute_pvvep07_header_crc32c(&patched[..PVVEP07_HEADER_BYTES]);
+        patched[68..72].copy_from_slice(&hc.to_le_bytes());
+        let buf = AlignedPvvepBuf::from_slice(&patched);
+        assert!(
+            matches!(
+                validate_pvvep07_bytes(buf.as_bytes()),
+                Err(PvvepError::NonZeroReservedBytes)
+            ),
+            "expected NonZeroReservedBytes for reserved offset {byte_off}"
+        );
+    }
+    // 2. Non-zero evo_reserved_f32 [288..292) must also fail closed with recomputed header CRC.
+    let mut patched_f32 = raw_model.to_vec();
+    patched_f32[288..292].copy_from_slice(&1.0_f32.to_le_bytes());
+    let hc = compute_pvvep07_header_crc32c(&patched_f32[..PVVEP07_HEADER_BYTES]);
+    patched_f32[68..72].copy_from_slice(&hc.to_le_bytes());
+    let buf_f32 = AlignedPvvepBuf::from_slice(&patched_f32);
+    assert!(
+        matches!(
+            validate_pvvep07_bytes(buf_f32.as_bytes()),
+            Err(PvvepError::NonZeroReservedBytes)
+        ),
+        "expected NonZeroReservedBytes for non-zero evo_reserved_f32 [288..292)"
+    );
+}
+
 #[test]
 #[ignore = "Requires PVAULT_PVVEP07_MODEL and PVAULT_PVVEP07_PARITY_DIR environment variables"]
 fn pvvep07_real_model_golden_parity_and_l256_bench() {
@@ -591,19 +623,25 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
     let ref_dir = Path::new(&ref_dir_str);
 
     let raw_model = std::fs::read(&model_path).expect("read PVVEP07 .pvvep");
+    assert_pvvep07_reserved_bytes_fail_closed(&raw_model);
     let aligned = AlignedPvvepBuf::from_slice(&raw_model);
     let proof = validate_pvvep07_bytes(aligned.as_bytes()).expect("validate PVVEP07");
     assert!(matches!(
-        validate_pvvep_any_bytes(aligned.as_bytes()).expect("unified V5"),
+        validate_pvvep_any_bytes(aligned.as_bytes()).expect("unified V7"),
         PvvepAnyWeightsProof::V7(_)
     ));
     let view = Pvvep07WeightsView::from_validated_bytes(aligned.as_bytes(), proof)
         .expect("zero-copy PVVEP07 view");
     let cfg = view.config();
     println!(
-        "Validated real PVVEP07: s3d_members={} evo_members={} arm_b={} hopfield_rank={} gamma0={}",
+        "Validated real PVVEP07: bytes={} s3d_members={} evo_members={} evo_edge_in={} evo_r={} arm_b={} hopfield_rank={} gamma0={}",
+        raw_model.len(),
         view.num_members_3d(),
         view.num_members_evo(),
+        cfg.evo.as_ref().map_or(0, |e| e.edge_in_dim),
+        cfg.evo
+            .as_ref()
+            .map_or(0, |e| usize::from(e.j_low_rank.get())),
         cfg.flags.evo_use_gauss_dca_skip(),
         cfg.evo
             .as_ref()
@@ -614,7 +652,7 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
     let meta_str = std::fs::read_to_string(ref_dir.join("meta.json")).expect("read meta.json");
     let meta: serde_json::Value = serde_json::from_str(&meta_str).expect("parse meta.json");
     let cases = meta["cases"].as_array().expect("meta.cases array");
-    let tol = 5.0e-5_f32;
+    let tol = 1.0e-5_f32;
     let mut scratch = Pvvep07Scratch::new();
 
     for case in cases {
@@ -901,7 +939,13 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
         let dsige =
             (f64::from(sigma_evo) - case["evo_sigma"].as_f64().expect("evo_sigma")).abs() as f32;
 
-        // 3. Hierarchical 3-pillar late fusion (single + multi-mutant + S2 indels)
+        // 3. Hierarchical 3-pillar late fusion (Vault Dual + Standalone 3D-only / MSA-only)
+        let fused_3d_only =
+            fuse_pvvep07_towers(Some(s3d_out.clone()), None, &aa_u8, &input, cfg.fusion)
+                .expect("fuse 3d_only");
+        let fused_msa_only =
+            fuse_pvvep07_towers(None, Some(evo_out.clone()), &aa_u8, &input, cfg.fusion)
+                .expect("fuse msa_only");
         let fused = fuse_pvvep07_towers(Some(s3d_out), Some(evo_out), &aa_u8, &input, cfg.fusion)
             .expect("fuse");
         let fused_sde = score_pvvep07_single_mutant(&fused);
@@ -944,6 +988,27 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
             0.0_f32
         };
 
+        // Assert tower & fusion tensor parity BEFORE indel/multi assertions so any tower mismatch
+        // surfaces immediately with exact diagnostics.
+        assert!(dh3 < tol, "{case_name}: s3d h_i {dh3} (sw={swaps3})");
+        assert!(dj3 < tol, "{case_name}: s3d J_ij {dj3}");
+        assert!(dhmm3 < tol, "{case_name}: s3d indel_hmm {dhmm3}");
+        assert!(dins3 < tol, "{case_name}: s3d ins_aa {dins3}");
+        assert!(dde3 < tol, "{case_name}: s3d single_de {dde3}");
+        assert!(dsig3 < tol, "{case_name}: s3d sigma {dsig3}");
+        assert!(dhe < tol, "{case_name}: evo h_i {dhe} (sw={swapse})");
+        assert!(dje < tol, "{case_name}: evo J_ij {dje}");
+        assert!(dhop_w < tol, "{case_name}: evo hopfield_w {dhop_w}");
+        assert!(dhop_g < tol, "{case_name}: evo hopfield_gamma {dhop_g}");
+        assert!(dhmme < tol, "{case_name}: evo indel_hmm {dhmme}");
+        assert!(dinse < tol, "{case_name}: evo ins_aa {dinse}");
+        assert!(ddee < tol, "{case_name}: evo single_de {ddee}");
+        assert!(dsige < tol, "{case_name}: evo sigma {dsige}");
+        assert!(dw3 < tol, "{case_name}: fused w_3d {dw3}");
+        assert!(dwe < tol, "{case_name}: fused w_evo {dwe}");
+        assert!(dfuse_sde < tol, "{case_name}: fused single_de {dfuse_sde}");
+        assert!(dpt_sde < tol, "{case_name}: pt fused single_de {dpt_sde}");
+
         // 4. S2 / UnifiedMdi Thermodynamic Indels parity across all edit classes
         let mut max_indel_err = 0.0_f64;
         for ic in case["indel_cases"].as_array().expect("indel_cases") {
@@ -959,6 +1024,7 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
                 "{case_name} indel '{iname}': rust={rust_score:.6} ref={ref_score:.6} |Δ|={err:.3e} >= {tol}"
             );
         }
+        let mut max_umdi_err = 0.0_f64;
         if let Some(umdi_cases) = case
             .get("unified_mdi_indel_cases")
             .and_then(|v| v.as_array())
@@ -967,14 +1033,15 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
                 let iname = ic["name"].as_str().expect("iname");
                 let mut_seq = ic["mut_seq"].as_str().expect("mut_seq");
                 let ref_score = ic["score"].as_f64().expect("unified_mdi score");
-                let rust_score = pvault_core::biophysics::pvvep::score_pvvep07_indel_edit_with_mode(
+                let rust_score = score_pvvep07_indel_edit_with_mode(
                     &fused,
                     &aa_u8,
                     &wt_ascii,
                     mut_seq.as_bytes(),
-                    pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode::UnifiedMdi,
+                    Pvvep07DefaultIndelMode::UnifiedMdi,
                 );
                 let err = (rust_score - ref_score).abs();
+                max_umdi_err = max_umdi_err.max(err);
                 assert!(
                     err < f64::from(tol),
                     "{case_name} UnifiedMdi indel '{iname}': rust={rust_score:.6} ref={ref_score:.6} |Δ|={err:.3e} >= {tol}"
@@ -982,30 +1049,78 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
             }
         }
 
+        // Optional D2..D5+ multi-mutant suite (with Wave 1 pillar_{3d,evo}_nn_scale)
+        let mut max_multi_suite_err = dmde;
+        if let Some(mcases) = case.get("multi_mutant_cases").and_then(|v| v.as_array()) {
+            for mc in mcases {
+                let mname = mc["name"].as_str().expect("mname");
+                let regime = mc["regime"].as_str().unwrap_or("dual");
+                let m_list: Vec<(usize, u8)> = mc["mutations"]
+                    .as_array()
+                    .expect("mutations")
+                    .iter()
+                    .map(|pair| {
+                        (
+                            pair[0].as_u64().expect("p") as usize,
+                            pair[1].as_u64().expect("a") as u8,
+                        )
+                    })
+                    .collect();
+                let ref_val = mc["score"].as_f64().expect("multi score");
+                let target_fused = match regime {
+                    "3d_only" => &fused_3d_only,
+                    "msa_only" => &fused_msa_only,
+                    _ => &fused,
+                };
+                let rust_val = score_pvvep07_multi_mutant(target_fused, &aa_u8, &m_list);
+                let err = (rust_val - ref_val).abs();
+                max_multi_suite_err = max_multi_suite_err.max(err);
+                assert!(
+                    err < f64::from(tol),
+                    "{case_name} multi '{mname}' ({regime}): rust={rust_val:.6} ref={ref_val:.6} |Δ|={err:.3e} >= {tol}"
+                );
+            }
+        }
+
+        // Optional Standalone 3D-only / MSA-only UnifiedMdi indel cases
+        let mut max_standalone_indel_err = 0.0_f64;
+        for (key, target_fused) in [
+            ("standalone_3d_unified_mdi_cases", &fused_3d_only),
+            ("standalone_msa_unified_mdi_cases", &fused_msa_only),
+        ] {
+            if let Some(scases) = case.get(key).and_then(|v| v.as_array()) {
+                for ic in scases {
+                    let iname = ic["name"].as_str().expect("iname");
+                    let mut_seq = ic["mut_seq"].as_str().expect("mut_seq");
+                    let ref_score = ic["score"].as_f64().expect("standalone score");
+                    let rust_score = score_pvvep07_indel_edit_with_mode(
+                        target_fused,
+                        &aa_u8,
+                        &wt_ascii,
+                        mut_seq.as_bytes(),
+                        Pvvep07DefaultIndelMode::UnifiedMdi,
+                    );
+                    let err = (rust_score - ref_score).abs();
+                    max_standalone_indel_err = max_standalone_indel_err.max(err);
+                    assert!(
+                        err < f64::from(tol),
+                        "{case_name} {key} '{iname}': rust={rust_score:.6} ref={ref_score:.6} |Δ|={err:.3e} >= {tol}"
+                    );
+                }
+            }
+        }
+
         println!(
-            "PARITY PVVEP07 {case_name}: S3D(sw={swaps3} Δh={dh3:.2e} ΔJ={dj3:.2e} Δhmm={dhmm3:.2e} Δins={dins3:.2e} ΔdE1={dde3:.2e} Δσ={dsig3:.2e}) | EVO(sw={swapse} Δh={dhe:.2e} ΔJ={dje:.2e} ΔW={dhop_w:.2e} Δγ={dhop_g:.2e} Δhmm={dhmme:.2e} Δins={dinse:.2e} ΔdE1={ddee:.2e} Δσ={dsige:.2e}) | FUSE(Δw3={dw3:.2e} Δwe={dwe:.2e} ΔdE1={dfuse_sde:.2e} Δpt={dpt_sde:.2e} ΔdEM={dmde:.2e} ΔS2={max_indel_err:.2e})"
+            "PARITY PVVEP07 {case_name}: S3D(sw={swaps3} Δh={dh3:.2e} ΔJ={dj3:.2e} Δhmm={dhmm3:.2e} Δins={dins3:.2e} ΔdE1={dde3:.2e} Δσ={dsig3:.2e}) | EVO(sw={swapse} Δh={dhe:.2e} ΔJ={dje:.2e} ΔW={dhop_w:.2e} Δγ={dhop_g:.2e} Δhmm={dhmme:.2e} Δins={dinse:.2e} ΔdE1={ddee:.2e} Δσ={dsige:.2e}) | FUSE(Δw3={dw3:.2e} Δwe={dwe:.2e} ΔdE1={dfuse_sde:.2e} Δpt={dpt_sde:.2e} ΔdEM={max_multi_suite_err:.2e} ΔS2={max_indel_err:.2e} ΔUMDI={max_umdi_err:.2e} ΔStandaloneIndel={max_standalone_indel_err:.2e})"
         );
 
-        assert!(dh3 < tol, "{case_name}: s3d h_i {dh3}");
-        assert!(dj3 < tol, "{case_name}: s3d J_ij {dj3}");
-        assert!(dhmm3 < tol, "{case_name}: s3d indel_hmm {dhmm3}");
-        assert!(dins3 < tol, "{case_name}: s3d ins_aa {dins3}");
-        assert!(dde3 < tol, "{case_name}: s3d single_de {dde3}");
-        assert!(dsig3 < tol, "{case_name}: s3d sigma {dsig3}");
-        assert!(dhe < tol, "{case_name}: evo h_i {dhe}");
-        assert!(dje < tol, "{case_name}: evo J_ij {dje}");
-        assert!(dhop_w < tol, "{case_name}: evo hopfield_w {dhop_w}");
-        assert!(dhop_g < tol, "{case_name}: evo hopfield_gamma {dhop_g}");
-        assert!(dhmme < tol, "{case_name}: evo indel_hmm {dhmme}");
-        assert!(dinse < tol, "{case_name}: evo ins_aa {dinse}");
-        assert!(ddee < tol, "{case_name}: evo single_de {ddee}");
-        assert!(dsige < tol, "{case_name}: evo sigma {dsige}");
-        assert!(dw3 < tol, "{case_name}: fused w_3d {dw3}");
-        assert!(dwe < tol, "{case_name}: fused w_evo {dwe}");
-        assert!(dfuse_sde < tol, "{case_name}: fused single_de {dfuse_sde}");
-        assert!(dpt_sde < tol, "{case_name}: pt fused single_de {dpt_sde}");
-        assert!(dmde < f64::from(tol), "{case_name}: fused multi_de {dmde}");
+        assert!(
+            max_multi_suite_err < f64::from(tol),
+            "{case_name}: fused multi_de {max_multi_suite_err}"
+        );
     }
 
-    run_pvvep07_l256_latency_bench(&view);
+    if std::env::var("PVAULT_PVVEP07_SKIP_BENCH").is_err() {
+        run_pvvep07_l256_latency_bench(&view);
+    }
 }
