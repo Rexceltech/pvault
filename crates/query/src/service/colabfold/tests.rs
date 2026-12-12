@@ -206,6 +206,29 @@ fn template_hit_composite_score_rewards_modality_specific_quality() {
     let mut pred_low = pred_high.clone();
     pred_low.mean_plddt = Some(55);
     assert!(template_hit_composite_score(&pred_high) > template_hit_composite_score(&pred_low));
+
+    // Non-finite tm_score / lddt must fail closed to the same baseline floor as None.
+    let mut none_3d = base_exp.clone();
+    none_3d.tm_score = None;
+    none_3d.lddt = None;
+    let baseline_none = template_hit_composite_score(&none_3d);
+
+    let mut inf_tm = none_3d.clone();
+    inf_tm.tm_score = Some(f32::INFINITY);
+    let mut nan_tm = none_3d.clone();
+    nan_tm.tm_score = Some(f32::NAN);
+    let mut inf_lddt = none_3d.clone();
+    inf_lddt.lddt = Some(f32::INFINITY);
+
+    for corrupt in [&inf_tm, &nan_tm, &inf_lddt] {
+        let score = template_hit_composite_score(corrupt);
+        assert!(score.is_finite());
+        assert!(
+            (score - baseline_none).abs() < 1e-6,
+            "non-finite 3D metric must fail closed to None baseline ({baseline_none}), got {score}"
+        );
+        assert!(template_hit_composite_score(&base_exp) > score);
+    }
 }
 
 #[test]

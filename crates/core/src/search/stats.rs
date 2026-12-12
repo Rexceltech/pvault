@@ -778,8 +778,9 @@ impl Structural3DiRankKey {
 
     /// Builds a [`Structural3DiRankKey`] from optional 3D superposition metrics (`tm_score`, `lddt`).
     ///
-    /// Enters [`Self::Verified3D`] strictly when both `tm_score` and `lddt` are `Some`, and
-    /// routes unsuperposed (`None`) hits to [`Self::UnverifiedFallback`] with `tm_score = 0.0`.
+    /// Enters [`Self::Verified3D`] strictly when both `tm_score` and `lddt` are finite `Some`
+    /// values, and routes unsuperposed (`None`) or non-finite (`NaN`/`Inf`) hits fail-closed to
+    /// [`Self::UnverifiedFallback`] with `tm_score = 0.0`.
     #[inline]
     #[must_use]
     pub fn from_optional_metrics(
@@ -791,7 +792,7 @@ impl Structural3DiRankKey {
         chain_id: u32,
     ) -> Self {
         match (tm_score, lddt) {
-            (Some(tm), Some(l)) => {
+            (Some(tm), Some(l)) if tm.is_finite() && l.is_finite() => {
                 Self::from_metrics(bit_score, e_value, tm, Some(l), alignment_score, chain_id)
             }
             _ => Self::from_metrics(bit_score, e_value, 0.0, None, alignment_score, chain_id),
@@ -2011,6 +2012,72 @@ mod tests {
                 assert!((scaled.k - base.k).abs() < 1e-12);
                 assert!((scaled.h - base.h).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn test_structural_3di_rank_key_routes_non_finite_metrics_fail_closed() {
+        use super::Structural3DiRankKey;
+
+        let verified = Structural3DiRankKey::from_optional_metrics(
+            120.0,
+            1e-10,
+            Some(0.65),
+            Some(0.70),
+            200,
+            1,
+        );
+        let none_key =
+            Structural3DiRankKey::from_optional_metrics(120.0, 1e-10, None, Some(0.90), 200, 1);
+        let nan_tm = Structural3DiRankKey::from_optional_metrics(
+            120.0,
+            1e-10,
+            Some(f32::NAN),
+            Some(0.90),
+            200,
+            1,
+        );
+        let inf_tm = Structural3DiRankKey::from_optional_metrics(
+            120.0,
+            1e-10,
+            Some(f32::INFINITY),
+            Some(0.90),
+            200,
+            1,
+        );
+        let nan_lddt = Structural3DiRankKey::from_optional_metrics(
+            120.0,
+            1e-10,
+            Some(0.95),
+            Some(f32::NAN),
+            200,
+            1,
+        );
+        let inf_lddt = Structural3DiRankKey::from_optional_metrics(
+            120.0,
+            1e-10,
+            Some(0.95),
+            Some(f32::INFINITY),
+            200,
+            1,
+        );
+
+        assert!(matches!(verified, Structural3DiRankKey::Verified3D { .. }));
+        for corrupt in [nan_tm, inf_tm, nan_lddt, inf_lddt] {
+            assert!(
+                matches!(corrupt, Structural3DiRankKey::UnverifiedFallback { .. }),
+                "non-finite 3D metric must route fail-closed to UnverifiedFallback"
+            );
+            assert_eq!(
+                corrupt.cmp_best_first(none_key),
+                core::cmp::Ordering::Equal,
+                "non-finite 3D metric must tie identically with None fallback"
+            );
+            assert_eq!(
+                verified.cmp_best_first(corrupt),
+                core::cmp::Ordering::Less,
+                "finite Verified3D hit must strictly outrank non-finite fallback"
+            );
         }
     }
 }

@@ -2148,11 +2148,9 @@ pub(super) fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32
     };
     let bit_term = (h.bit_score.max(0.0) / 300.0).min(1.0);
     let seq_id_term = (f32::from(h.pct_id_1d) / 100.0) * 1.5;
-    let fold_quality = h
-        .tm_score
-        .unwrap_or(0.0)
-        .max(h.lddt.unwrap_or(0.0))
-        .max(0.05);
+    let tm = h.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let lddt = h.lddt.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let fold_quality = tm.max(lddt).max(0.05);
     (fold_quality * 1.5 + bit_term + seq_id_term) * cov_factor * quality_bonus
 }
 
