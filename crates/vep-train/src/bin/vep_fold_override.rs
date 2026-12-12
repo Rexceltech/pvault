@@ -192,11 +192,19 @@ fn read_shard_base_records(path: &Path) -> Result<(Vec<RawVepRecord>, String)> {
     Ok((records, seq_hash64_sha256))
 }
 
+struct ShardSliceMeta {
+    shard_index: u32,
+    filename: String,
+    start_record: usize,
+    num_records: usize,
+    seq_hash64_sha256: String,
+}
+
 struct LoadedCorpus {
     source_manifest_sha256: String,
     all_records: Vec<RawVepRecord>,
     candidates: Vec<FoldCandidateKey>,
-    shard_slices: Vec<(u32, String, usize, usize, String)>,
+    shard_slices: Vec<ShardSliceMeta>,
 }
 
 fn load_corpus_records(shards_dir: &Path) -> Result<LoadedCorpus> {
@@ -213,8 +221,7 @@ fn load_corpus_records(shards_dir: &Path) -> Result<LoadedCorpus> {
 
     let mut all_records: Vec<RawVepRecord> = Vec::new();
     let mut candidates: Vec<FoldCandidateKey> = Vec::new();
-    let mut shard_slices: Vec<(u32, String, usize, usize, String)> =
-        Vec::with_capacity(manifest.shards.len());
+    let mut shard_slices: Vec<ShardSliceMeta> = Vec::with_capacity(manifest.shards.len());
 
     for (expected_idx, entry) in manifest.shards.iter().enumerate() {
         let shard_path = shards_dir.join(&entry.filename);
@@ -251,13 +258,13 @@ fn load_corpus_records(shards_dir: &Path) -> Result<LoadedCorpus> {
         }
         all_records.extend(recs);
         let idx_u32 = u32::try_from(expected_idx).unwrap_or(entry.shard_index);
-        shard_slices.push((
-            idx_u32,
-            entry.filename.clone(),
-            start,
-            expected_n,
-            seq_hash_sha,
-        ));
+        shard_slices.push(ShardSliceMeta {
+            shard_index: idx_u32,
+            filename: entry.filename.clone(),
+            start_record: start,
+            num_records: expected_n,
+            seq_hash64_sha256: seq_hash_sha,
+        });
     }
 
     ensure!(!candidates.is_empty(), "Corpus has 0 records");
@@ -316,10 +323,9 @@ fn verify_and_summarize_folds(
         "Cross-fold leakage verification FAILED: {leakage:?}"
     );
     ensure!(
-        outcome.hub_cap.oversized_tier1_components == 0
+        outcome.hub_cap.oversized_tier1_components > 0
             || outcome.hub_cap.max_component_size <= outcome.hub_cap.hub_cluster_threshold,
-        "Oversized Tier-1 sequence component detected: count={}, max_component_size={}, cap={}",
-        outcome.hub_cap.oversized_tier1_components,
+        "Tier-2/3 component cap violated: max_component_size={} > cap={} with oversized_tier1_components=0",
         outcome.hub_cap.max_component_size,
         outcome.hub_cap.hub_cluster_threshold
     );
@@ -434,13 +440,14 @@ fn main() -> Result<()> {
     let verified = verify_and_summarize_folds(&corpus, &outcome, policy, balance_tol_pct)?;
 
     let mut shard_entries = Vec::with_capacity(corpus.shard_slices.len());
-    for (shard_index, filename, start, len, seq_hash64_sha256) in corpus.shard_slices {
+    for slice in corpus.shard_slices {
+        let end = slice.start_record + slice.num_records;
         shard_entries.push(ShardFoldOverrideEntry {
-            shard_index,
-            filename,
-            num_records: len,
-            seq_hash64_sha256,
-            fold_ids: outcome.fold_ids[start..start + len].to_vec(),
+            shard_index: slice.shard_index,
+            filename: slice.filename,
+            num_records: slice.num_records,
+            seq_hash64_sha256: slice.seq_hash64_sha256,
+            fold_ids: outcome.fold_ids[slice.start_record..end].to_vec(),
         });
     }
 

@@ -2320,30 +2320,32 @@ def evaluate_disjoint_dev(
 
     try:
         if active_fold_override is not None:
-            ckpt_fo_sha = model_meta.get("fold_override_sha256")
-            if ckpt_fo_sha is not None:
+            if checkpoint_path is not None:
                 validate_fold_override_sha256_match(
-                    ckpt_fo_sha,
+                    model_meta.get("fold_override_sha256"),
                     active_fold_override.sha256_hex,
                     context="--fold-override vs checkpoint",
                 )
-            evo_meta_dict = model_meta.get("evo_model")
-            if isinstance(evo_meta_dict, dict) and evo_meta_dict.get("fold_override_sha256") is not None:
+            if evo_checkpoint_path is not None:
+                evo_meta_dict = model_meta.get("evo_model")
+                evo_fo_sha = (
+                    evo_meta_dict.get("fold_override_sha256")
+                    if isinstance(evo_meta_dict, dict)
+                    else None
+                )
                 validate_fold_override_sha256_match(
-                    evo_meta_dict.get("fold_override_sha256"),
+                    evo_fo_sha,
                     active_fold_override.sha256_hex,
                     context="--fold-override vs evo_checkpoint",
                 )
 
         ds = load_disjoint_dev_dataset(dev_dir, pvvshd_subdir=resolved_subdir)
         if active_fold_override is not None:
-            dev_fo_sha = ds.manifest.get("fold_override_sha256")
-            if dev_fo_sha is not None:
-                validate_fold_override_sha256_match(
-                    dev_fo_sha,
-                    active_fold_override.sha256_hex,
-                    context="--fold-override vs dev manifest",
-                )
+            validate_fold_override_sha256_match(
+                ds.manifest.get("fold_override_sha256"),
+                active_fold_override.sha256_hex,
+                context="--fold-override vs dev manifest",
+            )
     except Exception:
         if mmap_model is not None:
             mmap_model.close()

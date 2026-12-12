@@ -222,14 +222,30 @@ class TestTrainV2FoldOverrideIntegration(unittest.TestCase):
 
     def test_resume_compatibility_enforces_fold_override_sha256(self) -> None:
         from vep_train.model_v2 import IndependentTowerKind, Struct3dTowerV2Config
-        from vep_train.train_v2 import V2TrainConfig, validate_v2_resume_compat
+        from vep_train.train_v2 import (
+            V2TrainConfig,
+            is_authoritative_v2_eval_best,
+            validate_v2_resume_compat,
+        )
+        import torch
 
         model_cfg = Struct3dTowerV2Config.for_hidden_dim(hidden_dim=32, num_layers=1)
         sha_a = "1" * 64
         sha_b = "2" * 64
+
+        # Stamping fold_override_sha256 without fold_override path MUST fail closed.
+        with self.assertRaisesRegex(ValueError, "fold_override_sha256 cannot be set"):
+            V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=1,
+                fold_override=None,
+                fold_override_sha256=sha_a,
+            )
+
         train_cfg = V2TrainConfig(
             tower_kind=IndependentTowerKind.STRUCT_3D,
             val_fold=1,
+            fold_override="/dummy/fold_override.json",
             fold_override_sha256=sha_a,
         )
         ckpt = {
@@ -239,6 +255,8 @@ class TestTrainV2FoldOverrideIntegration(unittest.TestCase):
             "fold_override_sha256": sha_a,
             "model_config": model_cfg.to_dict(),
             "train_config": train_cfg.to_dict(),
+            "best_epoch": 1,
+            "best_step": 10,
         }
 
         # Exact match passes.
@@ -252,10 +270,46 @@ class TestTrainV2FoldOverrideIntegration(unittest.TestCase):
         train_cfg_no_ov = V2TrainConfig(
             tower_kind=IndependentTowerKind.STRUCT_3D,
             val_fold=1,
+            fold_override=None,
             fold_override_sha256=None,
         )
         with self.assertRaisesRegex(ValueError, "fold_override_sha256 mismatch"):
             validate_v2_resume_compat(ckpt, model_cfg, train_cfg_no_ov, current_fold_override_sha256=None)
+
+        # is_authoritative_v2_eval_best must also verify fold_override_sha256 match.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            best_pt = root / "best.pt"
+            eval_json = root / "eval_best.json"
+            torch.save(ckpt, best_pt)
+            eval_payload = {
+                "checkpoint_meta": {
+                    "model_arch": model_cfg.model_arch,
+                    "select_metric_name": train_cfg.resolved_select_metric.value,
+                    "best_epoch": 1,
+                    "best_step": 10,
+                    "fold_override_sha256": sha_a,
+                }
+            }
+            eval_json.write_text(json.dumps(eval_payload), encoding="utf-8")
+            self.assertTrue(
+                is_authoritative_v2_eval_best(
+                    eval_json,
+                    best_pt,
+                    expected_arch=model_cfg.model_arch,
+                    expected_select_metric=train_cfg.resolved_select_metric.value,
+                )
+            )
+            eval_payload["checkpoint_meta"]["fold_override_sha256"] = sha_b
+            eval_json.write_text(json.dumps(eval_payload), encoding="utf-8")
+            self.assertFalse(
+                is_authoritative_v2_eval_best(
+                    eval_json,
+                    best_pt,
+                    expected_arch=model_cfg.model_arch,
+                    expected_select_metric=train_cfg.resolved_select_metric.value,
+                )
+            )
 
 
 class TestEvalDisjointDevFoldOverrideGuard(unittest.TestCase):
@@ -281,6 +335,71 @@ class TestEvalDisjointDevFoldOverrideGuard(unittest.TestCase):
                     pvvep_path=root / "nonexistent.pvvep",
                     fold_override=bad_ov,
                 )
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch required for checkpoint provenance tests")
+    def test_eval_disjoint_dev_rejects_none_fold_override_sha256_on_ckpt_and_manifest(self) -> None:
+        from unittest import mock
+
+        from vep_train.eval_disjoint_dev import DisjointDevDataset, evaluate_disjoint_dev
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_dir = root / "shards"
+            shard_dir.mkdir()
+            _write_v2_corpus(shard_dir, fold_ids=[0, 1, 2])
+            ov_path = _build_override_json(shard_dir, [[1, 2, 3]], out_path=root / "ov.json")
+            ov = load_fold_override(ov_path)
+
+            # 1. PyTorch checkpoint with fold_override_sha256=None MUST fail closed.
+            fake_meta_none = {
+                "model_arch": "pvvep02_struct3d",
+                "model_config": {"max_partner_nodes": 256},
+                "fold_override_sha256": None,
+            }
+            with mock.patch(
+                "vep_train.eval_disjoint_dev._load_pytorch_checkpoint_model",
+                return_value=(object(), object(), fake_meta_none),
+            ):
+                with self.assertRaisesRegex(ValueError, "--fold-override vs checkpoint"):
+                    evaluate_disjoint_dev(
+                        dev_dir=root / "dev",
+                        checkpoint_path=root / "legacy.pt",
+                        pvvshd_subdir="pvvshd02",
+                        fold_override=ov_path,
+                    )
+
+            # 2. PyTorch checkpoint with matching sha256, but dev manifest with fold_override_sha256=None MUST fail closed.
+            fake_meta_match = {
+                "model_arch": "pvvep02_struct3d",
+                "model_config": {"max_partner_nodes": 256},
+                "fold_override_sha256": ov.sha256_hex,
+            }
+            fake_ds = DisjointDevDataset(
+                dev_dir=root / "dev",
+                manifest={"schema_version": "LEGACY_NO_FO_SHA"},
+                pvvshd01_dir=root / "dev" / "pvvshd02",
+                proteins={},
+                s669_mutations=(),
+                clinvar_mutations=(),
+                pvvshd_dir=root / "dev" / "pvvshd02",
+            )
+            with (
+                mock.patch(
+                    "vep_train.eval_disjoint_dev._load_pytorch_checkpoint_model",
+                    return_value=(object(), object(), fake_meta_match),
+                ),
+                mock.patch(
+                    "vep_train.eval_disjoint_dev.load_disjoint_dev_dataset",
+                    return_value=fake_ds,
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "--fold-override vs dev manifest"):
+                    evaluate_disjoint_dev(
+                        dev_dir=root / "dev",
+                        checkpoint_path=root / "v2.pt",
+                        pvvshd_subdir="pvvshd02",
+                        fold_override=ov_path,
+                    )
 
 
 if __name__ == "__main__":

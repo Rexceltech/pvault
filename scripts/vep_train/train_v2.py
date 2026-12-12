@@ -1628,6 +1628,11 @@ class V2TrainConfig:
             raise ValueError(f"homolog_k_sub must be >= 1, got {self.homolog_k_sub}")
         if self.head_warmup_epochs < 0:
             raise ValueError(f"head_warmup_epochs must be >= 0, got {self.head_warmup_epochs}")
+        if self.fold_override is None and self.fold_override_sha256 is not None:
+            raise ValueError(
+                "fold_override_sha256 cannot be set when fold_override is None "
+                "(refusing to stamp fold_override_sha256 while reading embedded shard fold_ids)"
+            )
 
         metric = (
             default_select_metric_for_tower(self.tower_kind)
@@ -2146,11 +2151,15 @@ def is_authoritative_v2_eval_best(
     meta = data.get("checkpoint_meta")
     if not isinstance(meta, dict):
         return False
+    ckpt_fo_sha = best_ckpt.get("fold_override_sha256") or (best_ckpt.get("train_config") or {}).get(
+        "fold_override_sha256"
+    )
     return (
         meta.get("model_arch") == expected_arch
         and meta.get("select_metric_name") == expected_select_metric
         and meta.get("best_epoch") == best_ckpt.get("best_epoch", best_ckpt.get("epoch"))
         and meta.get("best_step") == best_ckpt.get("best_step", best_ckpt.get("global_step"))
+        and meta.get("fold_override_sha256") == ckpt_fo_sha
     )
 
 
@@ -2472,6 +2481,10 @@ def train_v2_model(
         torch.backends.cudnn.allow_tf32 = True
 
     train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
+    if train_cfg.fold_override is None and train_cfg.fold_override_sha256 is not None:
+        raise ValueError(
+            "train_v2_model: fold_override_sha256 cannot be set when fold_override is None"
+        )
     active_fold_override: FoldOverrideMap | None = (
         load_fold_override(train_cfg.fold_override, expected_num_folds=NUM_CV_FOLDS)
         if train_cfg.fold_override is not None
@@ -2484,9 +2497,7 @@ def train_v2_model(
             context="--fold-override",
         )
     active_fo_sha: str | None = (
-        active_fold_override.sha256_hex
-        if active_fold_override is not None
-        else train_cfg.fold_override_sha256
+        active_fold_override.sha256_hex if active_fold_override is not None else None
     )
     shard_files, train_metas = scan_v2_corpus_metadata(
         shards_dir,
