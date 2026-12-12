@@ -298,9 +298,9 @@ pub(crate) const fn conflict_ledger_modality(code: AuditConflictCode) -> AuditCh
         | C::SignalPeptideCleavageBlocked
         | C::SignalPeptideInCytosolic => M::LeaderAndHost,
 
-        C::BlockedProteaseCleavageSite | C::EndogenousProteaseCleavageSite => {
-            M::CleavageAndProteases
-        }
+        C::BlockedProteaseCleavageSite
+        | C::EndogenousProteaseCleavageSite
+        | C::InternalTagProteaseCollision => M::CleavageAndProteases,
 
         C::NoTmInMembraneIntent
         | C::OmpBetaBarrelInCytosolic
@@ -402,6 +402,55 @@ pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditChec
     }
 }
 
+/// Fail-closed 1-byte per-chain cofactor verification authority for chains carrying
+/// [`TemplateCaveatKind::ApoPredictedTemplate`] (`INV-W11-APO-PDB-COFACTOR-6`,
+/// `INV-W9C-MULTIMER-LEDGER-2`).
+///
+/// Defaults fail-closed to [`Self::UnverifiedApoTemplate`] (retaining `COFACTOR_CHECK_SKIPPED`).
+/// [`Self::AllApoChainsVerifiedPdbHolo`] is constructed strictly when at least one evaluated chain
+/// carries `ApoPredictedTemplate` AND every such chain has a non-empty `cofactors` list where all
+/// entries satisfy `c.verified_3d && c.provenance == CofactorProvenance::PdbHolo`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ApoPredictedCofactorAuthority {
+    #[default]
+    UnverifiedApoTemplate = 1,
+    AllApoChainsVerifiedPdbHolo = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ApoPredictedCofactorAuthority>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ApoPredictedCofactorAuthority>>() == 1);
+
+impl ApoPredictedCofactorAuthority {
+    /// Derives universal per-chain verification authority from evaluated chain summaries
+    /// (`INV-W11-APO-PDB-COFACTOR-6`).
+    #[must_use]
+    pub(crate) fn from_chain_summaries(summaries: &[crate::ChainEvaluatedSummary]) -> Self {
+        let mut saw_apo_chain = false;
+        for summary in summaries {
+            if !summary
+                .template_caveats
+                .contains(&TemplateCaveatKind::ApoPredictedTemplate)
+            {
+                continue;
+            }
+            saw_apo_chain = true;
+            let all_verified_pdb_holo = !summary.cofactors.is_empty()
+                && summary.cofactors.iter().all(|c| {
+                    c.verified_3d && c.provenance == crate::dto::CofactorProvenance::PdbHolo
+                });
+            if !all_verified_pdb_holo {
+                return Self::UnverifiedApoTemplate;
+            }
+        }
+        if saw_apo_chain {
+            Self::AllApoChainsVerifiedPdbHolo
+        } else {
+            Self::UnverifiedApoTemplate
+        }
+    }
+}
+
 /// Cohesive execution context fed into [`finalize_epistemic_ledger`] at the end of report assembly.
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct EpistemicLedgerContext {
@@ -410,6 +459,9 @@ pub(crate) struct EpistemicLedgerContext {
     pub(crate) valid_1d_chain_count: usize,
     /// `true` iff at least one chain/domain holds experimental holo or apo-negative cofactor authority.
     pub(crate) any_experimental_cofactor_authority: bool,
+    /// Fail-closed per-chain verification authority for `ApoPredictedTemplate` chains
+    /// (`INV-W11-APO-PDB-COFACTOR-6`).
+    pub(crate) apo_predicted_cofactor_authority: ApoPredictedCofactorAuthority,
 }
 
 fn ensure_skipped_present(
@@ -459,6 +511,7 @@ fn ensure_template_caveat_skips(
     caveats: &[TemplateCaveatKind],
     has_cofactors: bool,
     has_excised_metal_or_catalytic_conflict: bool,
+    apo_cofactor_authority: ApoPredictedCofactorAuthority,
     skipped: &mut Vec<SkippedCheckDto>,
 ) {
     let mut has_surface_skip = skipped
@@ -468,6 +521,8 @@ fn ensure_template_caveat_skips(
         match c {
             TemplateCaveatKind::ApoPredictedTemplate => {
                 if !has_excised_metal_or_catalytic_conflict
+                    && apo_cofactor_authority
+                        != ApoPredictedCofactorAuthority::AllApoChainsVerifiedPdbHolo
                     && !skipped
                         .iter()
                         .any(|s| s.code == AuditSkippedCode::CofactorCheckSkipped)
@@ -696,6 +751,7 @@ pub(crate) fn finalize_epistemic_ledger(
         &report.template_caveats,
         !report.cofactors.is_empty(),
         has_excised_metal_or_catalytic_conflict,
+        ctx.apo_predicted_cofactor_authority,
         &mut report.skipped,
     );
 

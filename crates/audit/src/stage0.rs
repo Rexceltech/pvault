@@ -318,6 +318,11 @@ pub fn validate_audit_request_stage0(query: &ConstructAuditQuery<'_>) -> anyhow:
         .is_some_and(|s| !s.is_empty());
     let has_mutations = query.mutations.is_some();
     let has_batch = query.batch_construct_seqs.is_some();
+    if query.emit_dna.is_enabled() && (has_mutations || has_batch) {
+        anyhow::bail!(
+            "Invalid audit request (INV-W11-EMIT-DNA-FAILCLOSED-1): emit_dna=true synthesizes DNA for a single construct sequence and cannot be combined with batch 'mutations' or 'construct_seqs'; pass the mutated sequence via 'sequence' to synthesize mutant DNA, or omit emit_dna for batch scoring"
+        );
+    }
     if has_mutations && has_batch {
         anyhow::bail!("Specify either mutations or construct_seqs, not both");
     }

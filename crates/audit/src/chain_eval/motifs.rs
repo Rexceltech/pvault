@@ -34,19 +34,25 @@ pub(crate) enum ProteaseLiabilityKind {
     /// Secretory synthetic/chimeric inter-domain linker Furin/PCSK cleavage site
     /// (`R-x-[RK]-R-{P}`; Duckert et al., 2004; `INV-7`).
     SecretedSyntheticLinkerFurin = 6,
+    /// Engineered Factor Xa protease site (`@factor_xa_site`).
+    TagProteaseFactorXa = 7,
+    /// Engineered Enterokinase protease site (`@enterokinase_site`).
+    TagProteaseEnterokinase = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<ProteaseLiabilityKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ProteaseLiabilityKind>>() == 1);
 
 /// Closed 1-byte classifier of engineered tag-cleavage proteases audited for internal cargo
-/// collisions (`INV-L1B-1`, aligned bit-for-bit with `coherence.rs` Rule 4).
+/// collisions (`INV-L1B-1`, `INV-W11-TAG-PROTEASE-CODE-5`, aligned with `coherence.rs` Rule 4).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum ActiveTagProtease {
     Tev = 1,
     Hrv3c = 2,
     Thrombin = 3,
+    FactorXa = 4,
+    Enterokinase = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<ActiveTagProtease>() == 1);
@@ -59,6 +65,8 @@ impl ActiveTagProtease {
             Self::Tev => "TEV",
             Self::Hrv3c => "HRV-3C",
             Self::Thrombin => "Thrombin",
+            Self::FactorXa => "Factor Xa",
+            Self::Enterokinase => "Enterokinase",
         }
     }
 
@@ -71,6 +79,11 @@ impl ActiveTagProtease {
                     || contains_ascii_word_ci(active_site, "prescission")
             }
             Self::Thrombin => contains_ascii_word_ci(active_site, "thrombin"),
+            Self::FactorXa => {
+                contains_ascii_ci(active_site, "factor xa")
+                    || contains_ascii_word_ci(active_site, "factorxa")
+            }
+            Self::Enterokinase => contains_ascii_word_ci(active_site, "enterokinase"),
         }
     }
 }
@@ -90,6 +103,14 @@ impl ProteaseLiabilityKind {
             || handle_tag.eq_ignore_ascii_case("thrombin")
         {
             Self::TagProteaseThrombin
+        } else if handle_tag.eq_ignore_ascii_case("factor_xa_site")
+            || handle_tag.eq_ignore_ascii_case("factor_xa")
+        {
+            Self::TagProteaseFactorXa
+        } else if handle_tag.eq_ignore_ascii_case("enterokinase_site")
+            || handle_tag.eq_ignore_ascii_case("enterokinase")
+        {
+            Self::TagProteaseEnterokinase
         } else {
             Self::None
         }
@@ -101,6 +122,8 @@ impl ProteaseLiabilityKind {
             Self::TagProteaseTev => Some(ActiveTagProtease::Tev),
             Self::TagProteaseHrv3c => Some(ActiveTagProtease::Hrv3c),
             Self::TagProteaseThrombin => Some(ActiveTagProtease::Thrombin),
+            Self::TagProteaseFactorXa => Some(ActiveTagProtease::FactorXa),
+            Self::TagProteaseEnterokinase => Some(ActiveTagProtease::Enterokinase),
             Self::None | Self::EndogenousSea | Self::SecretedSyntheticLinkerFurin => None,
         }
     }
@@ -197,21 +220,34 @@ impl StructuredLiabilityMotif {
         )
     }
 
-    /// Returns the colliding active tag protease label (`"TEV"`, `"HRV-3C"`, or `"Thrombin"`)
-    /// iff this motif matches either `n_protease_site` or `c_protease_site` and lies inside
-    /// `mature_span` (failing closed when `self.span` or `mature_span` is `None`, matching
-    /// `filter_liability_motifs_to_bounds`, Coherence Rule 4, and `INV-AUDIT-PROTEASE-TERM-SPLIT-3`).
+    /// Returns the colliding active tag protease label (`"TEV"`, `"HRV-3C"`, `"Thrombin"`,
+    /// `"Factor Xa"`, or `"Enterokinase"`) iff this motif matches either `n_protease_site` or
+    /// `c_protease_site`, lies inside `mature_span`, and (for Enterokinase `DDDDK`) does not
+    /// overlap a detected terminal `FLAG` tag (`DYKDDDDK`; `INV-W11-TAG-PROTEASE-CODE-5`).
     #[must_use]
     pub(crate) fn colliding_active_tag_protease(
         &self,
         n_protease_site: Option<&str>,
         c_protease_site: Option<&str>,
         mature_span: Option<ConstructSpan1>,
+        detected_tags: &[pvault_core::biophysics::DetectedTerminalTagDto],
     ) -> Option<&'static str> {
         let protease = self.protease_kind.active_tag_protease()?;
         let matches_n = n_protease_site.is_some_and(|s| protease.matches_active_site_label(s));
         let matches_c = c_protease_site.is_some_and(|s| protease.matches_active_site_label(s));
         if !matches_n && !matches_c {
+            return None;
+        }
+        if protease == ActiveTagProtease::Enterokinase
+            && let Some(sp) = self.span
+            && detected_tags.iter().any(|t| {
+                matches!(
+                    t.kind,
+                    pvault_core::biophysics::TerminalTagKind::Flag
+                        | pvault_core::biophysics::TerminalTagKind::ThreeXFlag
+                ) && t.span.overlaps(sp)
+            })
+        {
             return None;
         }
         let within_mature = self.span.is_none_or(|sp| {
@@ -1028,7 +1064,25 @@ pub(crate) fn partition_chain_motifs(
         if ctx.intent == ConstructCompartmentIntent::Cytosolic || ctx.effective_host.is_ecoli() {
             Vec::new()
         } else {
-            scan_mature_nglyc_sequon_spans(residues, ctx.sp_cleavage_pos, ctx.mature_span)
+            let mut spans =
+                scan_mature_nglyc_sequon_spans(residues, ctx.sp_cleavage_pos, ctx.mature_span);
+            if !sorted_tm_spans.is_empty()
+                && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
+            {
+                // INV-W11-TM-NGLYC-TOPOLOGY-7: restrict N-glycosylation sequons on TM proteins with
+                // known orientation strictly to extracellular/lumenal (`Outside`) segments,
+                // excluding cytosolic loops/tails and TM-embedded sequons (`P02786`, `P07550`).
+                spans.retain(|sp| {
+                    let overlaps_tm = sorted_tm_spans.iter().any(|tm| tm.overlaps(*sp));
+                    !overlaps_tm
+                        && is_position_lumenal_extracellular(
+                            sp.start_1based(),
+                            &sorted_tm_spans,
+                            ctx.raw_membrane_n_term_topology,
+                        )
+                });
+            }
+            spans
         };
     let mut ploop_spans: Vec<ConstructSpan1> = Vec::new();
 

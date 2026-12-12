@@ -329,6 +329,7 @@ fn append_internal_tag_protease_collision_diagnostics(
             cp.n_protease_site.as_deref(),
             cp.c_protease_site.as_deref(),
             cp.mature_span,
+            &cp.detected_tags,
         ) {
             colliding_hits.push((motif, protease_label));
             if !colliding_proteases.contains(&protease_label) {
@@ -349,7 +350,7 @@ fn append_internal_tag_protease_collision_diagnostics(
     out.emit_conflict(AuditConflictDto::for_chain(
         chain.chain_id,
         spans,
-        AuditConflictCode::EndogenousProteaseCleavageSite,
+        AuditConflictCode::InternalTagProteaseCollision,
         format!(
             "Internal cargo protease motif {summary} collides with engineered {protease_names} tag cleavage ({active_protease_site}); enzymatic tag removal will cleave inside the mature polypeptide."
         ),
@@ -395,6 +396,19 @@ fn emit_cytosolic_sp_conflict(
     message: String,
     out: &mut DiagnosticSink,
 ) {
+    let calibrated_evidence = ctx
+        .sp_posterior
+        .map(|p| pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false));
+    // INV-W11-SP-POSTERIOR-SSOT-2: defense-in-depth invariant — never emit a hard
+    // `SIGNAL_PEPTIDE_IN_CYTOSOLIC` conflict when calibrated `posterior_probability < 0.50`
+    // (or non-finite). Canonical recombinant leaders carry `sp_posterior == None` and always emit.
+    if let Some(ref ev) = calibrated_evidence
+        && ev
+            .posterior_probability
+            .is_some_and(|p| !p.is_finite() || p < 0.50)
+    {
+        return;
+    }
     let next_start = sp_span.end_1based().saturating_add(1);
     let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
     out.emit_conflict(
@@ -407,10 +421,7 @@ fn emit_cytosolic_sp_conflict(
         .with_opt_typed_action(
             ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
         )
-        .with_opt_calibrated_evidence(
-            ctx.sp_posterior
-                .map(|p| pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)),
-        ),
+        .with_opt_calibrated_evidence(calibrated_evidence),
     );
 }
 
@@ -581,16 +592,16 @@ impl UnscoredNtermLeaderKind {
         }
     }
 
-    fn format_skipped_message(self, span: ConstructSpan1) -> String {
+    pub(crate) fn format_skipped_message(self, span: ConstructSpan1) -> String {
         match self {
             Self::BacterialNonSecSpi => format!(
-                "Unmodeled N-terminal segment ({}..={}, {} aa) in a bacterial periplasmic/outer-membrane protein was not scored as a signal peptide; the 1D signal-peptide HMM covers Sec/SPI leaders only and does not model Sec/SPII lipoprotein or Tat twin-arginine leaders.",
+                "Unmodeled N-terminal segment ({}..={}, {} aa) in a bacterial periplasmic/outer-membrane protein was not scored as a signal peptide; the 1D signal-peptide HMM covers Sec/SPI leaders only and does not model Sec/SPII lipoprotein or Tat twin-arginine leaders. Reported mature_mw_da and mature_len therefore reflect the uncleaved precursor.",
                 span.start_1based(),
                 span.end_1based(),
                 span.len_u16(),
             ),
             Self::EukaryoticOrganelleTransit => format!(
-                "Unmodeled N-terminal segment ({}..={}, {} aa) in a eukaryotic mitochondrial/plastid protein was not scored as a transit peptide; the 1D signal-peptide HMM covers Sec/SPI secretory leaders only and does not model mitochondrial (mTP) or chloroplast (cTP) transit peptides.",
+                "Unmodeled N-terminal segment ({}..={}, {} aa) in a eukaryotic mitochondrial/plastid protein was not scored as a transit peptide; the 1D signal-peptide HMM covers Sec/SPI secretory leaders only and does not model mitochondrial (mTP) or chloroplast (cTP) transit peptides. Reported mature_mw_da and mature_len therefore reflect the uncleaved precursor.",
                 span.start_1based(),
                 span.end_1based(),
                 span.len_u16(),
@@ -599,23 +610,23 @@ impl UnscoredNtermLeaderKind {
     }
 }
 
-fn format_pvtopo_non_sec_spi_message(
+pub(crate) fn format_pvtopo_non_sec_spi_message(
     sig: pvault_core::biophysics::pvtopo::PvTopoSortingSignal,
 ) -> String {
     use pvault_core::biophysics::pvtopo::TopoSortingKind;
     let end1 = sig.cleavage_end0.max(1);
     match sig.kind {
         TopoSortingKind::SecSpii => format!(
-            "PVTOPO01 predicted a bacterial Sec/SPII lipoprotein signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+            "PVTOPO01 predicted a bacterial Sec/SPII lipoprotein signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Tat => format!(
-            "PVTOPO01 predicted a bacterial Tat twin-arginine signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+            "PVTOPO01 predicted a bacterial Tat twin-arginine signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Mtp => format!(
-            "PVTOPO01 predicted a mitochondrial transit peptide (mTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+            "PVTOPO01 predicted a mitochondrial transit peptide (mTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Ctp => format!(
-            "PVTOPO01 predicted a chloroplast/plastid transit peptide (cTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied."
+            "PVTOPO01 predicted a chloroplast/plastid transit peptide (cTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::SecSpi => String::new(),
     }

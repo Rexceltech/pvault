@@ -1085,33 +1085,46 @@ pub(crate) enum PredictedSpClampOutcome {
     },
 }
 
-/// Computes the domain- and 3D-disulfide-safe clamp outcome for a predicted N-terminal SP
-/// cleavage position (`INV-W1B-SP-CLAMP-1`).
+/// Computes the domain- and 3D-disulfide-safe clamp outcome for a predicted signal-peptide
+/// cleavage position starting at 1-based `sp_start1` (`1` for native leading SPs, `tag_end + 1`
+/// for `MisorderedBehindTag` SPs; `INV-W1B-SP-CLAMP-1`, `INV-W11-SP-POSTERIOR-SSOT-2`).
+///
+/// Upstream `.pdom` spans (`dom.span.end_1based() < sp_start1`) and upstream 3D disulfide anchors
+/// (`anchor.core_start_pos() < sp_start1`) are ignored so an upstream N-terminal fusion domain
+/// never collapses a downstream `MisorderedBehindTag` SP. Both clamped and raw post-tag spans
+/// shorter than `MIN_CLAMPED_PREDICTED_SP_LEN` (`15 aa`) are unconditionally retracted.
 #[must_use]
 pub(crate) fn evaluate_predicted_sp_clamp(
+    sp_start1: u16,
     raw_cleavage_pos: ConstructPos1,
     seq_len: u16,
     pdom_spans: &[LabeledDomainSpan],
     anchors: &[ProtectedCoreAnchor],
 ) -> PredictedSpClampOutcome {
+    let sp_start = sp_start1.max(1);
     let raw_end = raw_cleavage_pos.get();
     let mut max_sp_end = u16::MAX;
     for dom in pdom_spans {
-        if dom.span.start_1based() == 1 && dom.span.end_1based() >= seq_len {
+        if dom.span.end_1based() < sp_start {
+            continue;
+        }
+        if dom.span.start_1based() <= sp_start && dom.span.end_1based() >= seq_len {
             continue;
         }
         max_sp_end = max_sp_end.min(dom.span.start_1based().saturating_sub(1));
     }
     for anchor in anchors {
-        if anchor.kind == CoreAnchorKind::DisulfideBridge {
+        if anchor.kind == CoreAnchorKind::DisulfideBridge && anchor.core_start_pos() >= sp_start {
             max_sp_end = max_sp_end.min(anchor.core_start_pos().saturating_sub(3));
         }
     }
+    let effective_end = raw_end.min(max_sp_end);
+    let effective_len = effective_end.saturating_sub(sp_start.saturating_sub(1));
+    if effective_len < MIN_CLAMPED_PREDICTED_SP_LEN {
+        return PredictedSpClampOutcome::RetractedBelowMinLength { raw_cleavage_pos };
+    }
     if raw_end <= max_sp_end {
         return PredictedSpClampOutcome::Unchanged;
-    }
-    if max_sp_end < MIN_CLAMPED_PREDICTED_SP_LEN {
-        return PredictedSpClampOutcome::RetractedBelowMinLength { raw_cleavage_pos };
     }
     match ConstructPos1::new(max_sp_end) {
         Some(new_cleavage_pos) => PredictedSpClampOutcome::Clamped {
@@ -1122,8 +1135,8 @@ pub(crate) fn evaluate_predicted_sp_clamp(
     }
 }
 
-/// Reconciles internal read-only `topology` in-place after clamping a predicted N-terminal SP
-/// (`INV-W1B-SP-CLAMP-1`).
+/// Reconciles internal read-only `topology` in-place after clamping a predicted N-terminal or
+/// `MisorderedBehindTag` SP (`INV-W1B-SP-CLAMP-1`, `INV-W11-SP-POSTERIOR-SSOT-2`).
 pub(crate) fn apply_predicted_sp_clamp_to_topology(
     topology: &mut SolubleCoreCropDto,
     clamp: PredictedSpClampOutcome,
@@ -1140,15 +1153,20 @@ pub(crate) fn apply_predicted_sp_clamp_to_topology(
         } => {
             let new_end = new_cleavage_pos.get();
             topology.signal_peptide_cleavage_pos = Some(new_cleavage_pos);
-            for sp in &mut topology.topology_spans {
-                if sp.kind == TopologySpanKind::SignalPeptide
-                    && sp.span.start_1based() == 1
-                    && let Some(clamped_sp) = ConstructSpan1::from_raw_1based(1, new_end)
-                {
-                    sp.span = clamped_sp;
-                    sp.peak_score = f32::from(new_end);
+            topology.topology_spans.retain_mut(|sp| {
+                if sp.kind != TopologySpanKind::SignalPeptide {
+                    return true;
                 }
-            }
+                let start = sp.span.start_1based();
+                if start > new_end {
+                    return false;
+                }
+                if let Some(clamped_sp) = ConstructSpan1::from_raw_1based(start, new_end) {
+                    sp.span = clamped_sp;
+                    sp.peak_score = f32::from(u16::try_from(clamped_sp.len()).unwrap_or(u16::MAX));
+                }
+                true
+            });
         }
         PredictedSpClampOutcome::RetractedBelowMinLength { .. } => {
             topology.signal_peptide_cleavage_pos = None;

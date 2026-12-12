@@ -965,6 +965,7 @@ struct TranslatedDnaAnomalyMeta {
     internal_stop_positions1: Vec<u16>,
     premature_stop_truncation: Option<pvault_core::dna::PrematureStopTruncation>,
     reverse_strand_note: Option<pvault_core::dna::ReverseStrandOrfNote>,
+    skipped_prokaryotic_alt_start: Option<pvault_core::dna::SkippedProkaryoticAltStart>,
     alt_start_codon: Option<[u8; 3]>,
     cds_start_bp1: u32,
     cds_end_bp1: u32,
@@ -1005,6 +1006,7 @@ fn decompose_translated_dna_orf(
         internal_stop_positions1: tr.internal_stop_positions1,
         premature_stop_truncation: tr.premature_stop_truncation,
         reverse_strand_note: tr.reverse_strand_note,
+        skipped_prokaryotic_alt_start: tr.skipped_prokaryotic_alt_start,
         alt_start_codon,
         cds_start_bp1: tr.metadata.cds_bp_span.start_bp1,
         cds_end_bp1: tr.metadata.cds_bp_span.end_bp1,
@@ -1341,9 +1343,9 @@ fn append_translated_dna_anomaly_findings(
     } else if meta.dna_mode == pvault_core::dna::DnaInputMode::LongestOrf
         && meta.orf_coverage.is_partial_frameshift_or_flank_risk()
     {
-        // A4: longest_orf discarded >= 35% of cleaned input DNA (>= 150 bp) without an already
-        // reported single-stop `INTERNAL_STOP_CODON` truncation — flag potential frameshift indel
-        // or unannotated flanking sequence.
+        // A4 / INV-W11-DNA-5P-TRUNC-3: longest_orf discarded significant 5'-upstream sequence
+        // (>= 30 bp and >= 10% for input >= 90 bp) or >= 25% of cleaned input DNA (>= 150 bp)
+        // without an already reported single-stop `INTERNAL_STOP_CODON` truncation.
         findings.push(InputValidationFinding::DnaPartialOrfCoverage {
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
@@ -1352,6 +1354,7 @@ fn append_translated_dna_anomaly_findings(
             cds_start_bp1: meta.cds_start_bp1,
             cds_end_bp1: meta.cds_end_bp1,
             frame: meta.frame,
+            skipped_prokaryotic_alt_start: meta.skipped_prokaryotic_alt_start,
         });
     }
     append_translated_dna_start_and_strand_findings(
@@ -2150,6 +2153,8 @@ pub(super) fn finalize_empty_audit_report(
             scope: crate::audit_ledger::AuditScope::AbortedAmbiguousInput,
             valid_1d_chain_count: 0,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     recompute_normalized_report_counts_and_sort(&mut rep);

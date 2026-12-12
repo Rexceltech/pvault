@@ -568,37 +568,38 @@ fn w1b_req1_predicted_sp_clamp_respects_pdom_and_disulfide_and_retracts_below_15
     let disulf_cys24 = [ProtectedCoreAnchor::disulfide_bridge(24, 100, 147)];
 
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(22), 147, &domain_pf00062, &disulf_cys24),
+        evaluate_predicted_sp_clamp(1, cpos(22), 147, &domain_pf00062, &disulf_cys24),
         PredictedSpClampOutcome::Clamped {
             raw_cleavage_pos: cpos(22),
             new_cleavage_pos: cpos(18)
         }
     );
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(23), 147, &[], &disulf_cys24),
+        evaluate_predicted_sp_clamp(1, cpos(23), 147, &[], &disulf_cys24),
         PredictedSpClampOutcome::Clamped {
             raw_cleavage_pos: cpos(23),
             new_cleavage_pos: cpos(21)
         }
     );
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(20), 147, &dom(10, 120, "PF_EARLY"), &[]),
+        evaluate_predicted_sp_clamp(1, cpos(20), 147, &dom(10, 120, "PF_EARLY"), &[]),
         PredictedSpClampOutcome::RetractedBelowMinLength {
             raw_cleavage_pos: cpos(20)
         }
     );
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(20), 147, &dom(1, 120, "PF_NTERM"), &[]),
+        evaluate_predicted_sp_clamp(1, cpos(20), 147, &dom(1, 120, "PF_NTERM"), &[]),
         PredictedSpClampOutcome::RetractedBelowMinLength {
             raw_cleavage_pos: cpos(20)
         }
     );
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(20), 147, &dom(1, 147, "PF_FULL"), &[]),
+        evaluate_predicted_sp_clamp(1, cpos(20), 147, &dom(1, 147, "PF_FULL"), &[]),
         PredictedSpClampOutcome::Unchanged
     );
     assert_eq!(
         evaluate_predicted_sp_clamp(
+            1,
             cpos(20),
             147,
             &[],
@@ -2143,11 +2144,13 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         ..default_motif_ctx(poly, ConstructCompartmentIntent::Secreted)
     };
     let part = partition_chain_motifs(&matched, &ctx);
-    assert_eq!(part.nglyc_sequon_spans.len(), 3);
+    // INV-W11-TM-NGLYC-TOPOLOGY-7: only the 1 ectodomain sequon (residues 25..90) is on the
+    // LumenalOrPeriplasmicOutside side; the 2 cytoplasmic tail sequons after TM1 (91..=112) are excluded.
+    assert_eq!(part.nglyc_sequon_spans.len(), 1);
     assert!(
         part.nglyc_sequon_spans
             .iter()
-            .all(|s| s.start_1based() > 24)
+            .all(|s| s.start_1based() > 24 && s.end_1based() < 91)
     );
 
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
@@ -2410,7 +2413,9 @@ fn d2_8_membrane_nglyc_lumenal_side_and_nilsson_12aa_clearance() {
         )
     };
     let spans = partition_chain_motifs(&[], &ctx).nglyc_sequon_spans;
-    assert_eq!(spans, vec![cspan(40, 42), cspan(92, 94), cspan(160, 162)]);
+    // INV-W11-TM-NGLYC-TOPOLOGY-7: N-term is Outside and TM1 is 100..=120, so sequons 40..42 and
+    // 92..94 are extracellular/lumenal while cytoplasmic 160..162 is excluded.
+    assert_eq!(spans, vec![cspan(40, 42), cspan(92, 94)]);
 }
 
 #[test]

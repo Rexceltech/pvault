@@ -212,6 +212,8 @@ proptest::proptest! {
                 scope,
                 valid_1d_chain_count: chain_count,
                 any_experimental_cofactor_authority: false,
+                apo_predicted_cofactor_authority:
+                    crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
             },
         );
 

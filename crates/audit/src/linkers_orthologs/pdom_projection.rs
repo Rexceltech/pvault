@@ -878,6 +878,7 @@ struct PdomTruncationSample<'a> {
     conserved: usize,
     canonical_len_bounds: Option<(u16, u16)>,
     family_name: Option<&'a str>,
+    donor_tier: pvault_core::types::ReferenceAccessionTier,
     truncation_policy: TruncationEvalPolicy,
 }
 
@@ -934,9 +935,22 @@ fn evaluate_pdom_record_truncation(
     ) {
         return (false, None);
     }
-    let missing = sample.canon_len.saturating_sub(sample.mapped);
+    let missing_vs_canon = sample.canon_len.saturating_sub(sample.mapped);
     let near_exact = sample.exact.saturating_mul(100)
         >= sample.mapped.saturating_mul(PDOM_TRUNC_NEAR_EXACT_ID_PCT);
+    // INV-W11-CLEAVED-PDB-GUARD-4: unreviewed fragment donors (e.g. UniParc/TrEMBL partial ORFs
+    // with `canon_len < p50`, such as `UniRef100_UPI0000D5BE55` 172 aa vs `PF01353` `p50 = 211`)
+    // cannot mask a severe globular truncation on a near-exact construct; reviewed Swiss-Prot
+    // isoforms (e.g. `KINB3_ARATH` 106 aa, `missing_vs_canon == 0`) remain untouched.
+    let missing = if sample.donor_tier
+        != pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt
+        && sample.canon_len < usize::from(p50)
+        && near_exact
+    {
+        missing_vs_canon.max(usize::from(p50).saturating_sub(sample.mapped))
+    } else {
+        missing_vs_canon
+    };
     let floor_aa = if near_exact {
         usize::from(p50)
     } else {
@@ -1012,6 +1026,7 @@ fn project_member_domain_onto_construct_tail(
     offset_0based: usize,
     canonical_len_bounds: Option<(u16, u16)>,
     family_name: Option<&str>,
+    donor_tier: pvault_core::types::ReferenceAccessionTier,
     truncation_policy: TruncationEvalPolicy,
 ) -> MemberTailProjection {
     if member_seq.is_empty() || rem_construct.is_empty() {
@@ -1051,6 +1066,7 @@ fn project_member_domain_onto_construct_tail(
             conserved: stats.conserved,
             canonical_len_bounds,
             family_name,
+            donor_tier,
             truncation_policy,
         });
     if stats.mapped * 10 < member_seq.len() * 7 || stats.conserved * 2 < stats.mapped {
@@ -1143,6 +1159,7 @@ fn project_canonical_domains_with_parent(
     parent_seq: &[Residue],
     construct_residues: &[Residue],
     records: &[ResolvedDomainRecord],
+    donor_tier: pvault_core::types::ReferenceAccessionTier,
     truncation_policy: TruncationEvalPolicy,
 ) -> PdomProjectionResult {
     let proj = FrameProjection::<Canonical, Construct>::build(parent_seq, construct_residues);
@@ -1205,6 +1222,7 @@ fn project_canonical_domains_with_parent(
             conserved,
             canonical_len_bounds: rec.canonical_len_bounds,
             family_name: rec.family_name.as_deref(),
+            donor_tier,
             truncation_policy,
         });
         has_canonical_bounds |= ov_bounds;
@@ -3088,6 +3106,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             is_multi
         };
 
+        let donor_tier = spec.active_stem.map_or(
+            pvault_core::types::ReferenceAccessionTier::UniParcUpi,
+            pvault_core::types::ReferenceAccessionTier::classify_uniprot_stem,
+        );
         // Tier 1: exact chain header / seeded unique member ahead of cluster centroid matched_seq_id
         for cand_sid in spec.primary_anchors.iter_unique() {
             if let Some(parent_seq) =
@@ -3097,6 +3119,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     &parent_seq,
                     spec.construct_residues,
                     ordered,
+                    donor_tier,
                     spec.truncation_policy,
                 ))
             {
@@ -3114,6 +3137,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &parent_seq,
             spec.construct_residues,
             ordered,
+            donor_tier,
             spec.truncation_policy,
         )) {
             return ranker.finish();
@@ -3127,6 +3151,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 p3d.active_3d_residues(),
                 spec.construct_residues,
                 ordered,
+                donor_tier,
                 spec.truncation_policy,
             ))
         {
@@ -3146,6 +3171,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         &stitched,
                         spec.construct_residues,
                         ordered,
+                        donor_tier,
                         spec.truncation_policy,
                     ))
                 {
@@ -3181,12 +3207,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Ok(member_seq) = target_reader.decode_sequence(sid) else {
                 continue;
             };
+            let donor_acc = target_reader.metadata().get_accession(sid).ok();
+            let donor_tier =
+                pvault_core::types::ReferenceAccessionTier::classify(donor_acc.as_deref());
             let proj = project_member_domain_onto_construct_tail(
                 &member_seq,
                 &construct_residues[search_offset..],
                 search_offset,
                 rec.canonical_len_bounds,
                 rec.family_name.as_deref(),
+                donor_tier,
                 truncation_policy,
             );
             has_canonical_bounds |= proj.has_canonical_bounds;

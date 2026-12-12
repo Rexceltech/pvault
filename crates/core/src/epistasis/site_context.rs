@@ -989,6 +989,12 @@ impl PerResidue3dSiteTrack {
         }) {
             guards = guards.with_covalent_ptm_gap();
         }
+        if events
+            .iter()
+            .any(|&ev| event_hits_site_flag_with_offset(self, ev, off, Site1dFlags::ACTIVE_SITE))
+        {
+            guards = guards.with_active_site();
+        }
         guards
     }
 

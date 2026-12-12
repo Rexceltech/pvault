@@ -1108,6 +1108,9 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) template: Arc<PrecomputedCluster3d>,
     pub(crate) projection: AtomConstructProjection,
     pub(crate) vetted_cofactor_contacts: VettedCofactorContactsBuf,
+    /// Strictly coordinating metal/heme/Fe-S template atom indices (`is_coordinating_metal_or_cluster()`,
+    /// isolated from organic inhibitors/substrates per `INV-CORE-METAL-INHIBITOR-ISO-4`).
+    pub(crate) vetted_metal_atom_contacts: VettedPrimaryMetalAtomContactsBuf,
     pub(crate) verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
     pub(crate) direct_fes_cys_construct_indices: Vec<usize>,
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,

@@ -12,6 +12,7 @@ fn inv2_pdom_truncation_monotonic_and_construct_overlap_precondition() {
         conserved: 0,
         canonical_len_bounds: bounds,
         family_name: Some("PF00959"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::FullConstruct,
     });
     assert!(!has_b0 && tr0.is_none());
@@ -24,6 +25,7 @@ fn inv2_pdom_truncation_monotonic_and_construct_overlap_precondition() {
         conserved: 140,
         canonical_len_bounds: bounds,
         family_name: Some("PF00959"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::FullConstruct,
     });
     assert!(has_b_wt && tr_wt.is_none());
@@ -37,6 +39,7 @@ fn inv2_pdom_truncation_monotonic_and_construct_overlap_precondition() {
         conserved: 115,
         canonical_len_bounds: bounds,
         family_name: Some("PF00959"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::FullConstruct,
     });
     assert!(has_b_chop);
@@ -54,6 +57,7 @@ fn inv2_pdom_truncation_monotonic_and_construct_overlap_precondition() {
         conserved: 80,
         canonical_len_bounds: bounds,
         family_name: Some("PF00959"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::FullConstruct,
     });
     let tr_deep = tr_deep.expect("deep truncated");
@@ -68,6 +72,7 @@ fn inv2_pdom_truncation_monotonic_and_construct_overlap_precondition() {
         conserved: 80,
         canonical_len_bounds: bounds,
         family_name: Some("PF00959"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::WindowedSubSliceVeto,
     });
     assert!(!has_b_win && tr_win.is_none());
@@ -86,6 +91,7 @@ fn inv2_pdom_truncation_deflated_p10_and_viral_fusion_guard() {
         conserved: 120,
         canonical_len_bounds: cah2_bounds,
         family_name: Some("PF00194"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::FullConstruct,
     });
     assert!(has_cah2_half && tr_cah2_half.is_some());
@@ -97,6 +103,7 @@ fn inv2_pdom_truncation_deflated_p10_and_viral_fusion_guard() {
         conserved: 209,
         canonical_len_bounds: cah2_bounds,
         family_name: Some("PF00194"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::FullConstruct,
     });
     assert!(tr_cah2_chop50.is_some());
@@ -108,6 +115,7 @@ fn inv2_pdom_truncation_deflated_p10_and_viral_fusion_guard() {
         conserved: 20,
         canonical_len_bounds: Some((132u16, 354u16)),
         family_name: Some("PF00022"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         truncation_policy: TruncationEvalPolicy::FullConstruct,
     });
     assert!(!has_twilight && tr_twilight.is_none());
@@ -123,9 +131,42 @@ fn inv2_pdom_truncation_deflated_p10_and_viral_fusion_guard() {
             conserved: 25,
             canonical_len_bounds: Some((132u16, 354u16)),
             family_name: Some("PF00022"),
+            donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
             truncation_policy: TruncationEvalPolicy::FullConstruct,
         });
     assert!(!has_fusion_tail && tr_fusion_tail.is_none());
+
+    // 8. INV-W11-CLEAVED-PDB-GUARD-4: unreviewed fragment donor (e.g., UniParc UPI 167-aa GFP
+    //    fragment vs PF01353 p50 = 211 aa) MUST detect truncation on a 158-aa near-exact construct,
+    //    whereas a reviewed Swiss-Prot naturally short isoform (106/106) remains untouched.
+    let (has_unrev, tr_unrev) = evaluate_pdom_record_truncation(&PdomTruncationSample {
+        mapped: 158,
+        canon_len: 167,
+        exact: 158,
+        conserved: 158,
+        canonical_len_bounds: Some((78u16, 211u16)),
+        family_name: Some("PF01353"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::UniParcUpi,
+        truncation_policy: TruncationEvalPolicy::FullConstruct,
+    });
+    assert!(
+        has_unrev && tr_unrev.is_some(),
+        "unreviewed fragment donor (167 < p50=211) must not mask severe GFP truncation"
+    );
+    let (has_rev_short, tr_rev_short) = evaluate_pdom_record_truncation(&PdomTruncationSample {
+        mapped: 106,
+        canon_len: 106,
+        exact: 106,
+        conserved: 106,
+        canonical_len_bounds: Some((78u16, 211u16)),
+        family_name: Some("PF01353"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
+        truncation_policy: TruncationEvalPolicy::FullConstruct,
+    });
+    assert!(
+        has_rev_short && tr_rev_short.is_none(),
+        "reviewed naturally short Swiss-Prot isoform (missing_vs_canon == 0) must remain exempt"
+    );
 }
 
 fn mk_span(s: u16, e: u16, fam: &str, bounds: Option<(u16, u16)>) -> LabeledDomainSpan {

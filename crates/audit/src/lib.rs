@@ -1648,6 +1648,41 @@ impl ValidProteinSubsetSummary {
     }
 }
 
+/// Closed 1-byte single-authority summary of severe globular domain truncation and primary
+/// template length provenance on [`ChainEvaluatedSummary`] (`INV-W11-CLEAVED-PDB-GUARD-4`).
+///
+/// Driven strictly by [`chain_eval::DomainCompleteness::is_severe_globular_truncation`] so
+/// `TRUNCATED_GLOBULAR_DOMAIN`, `evidence_coverage.structure_3d: Partial`, and
+/// `reconcile_post_stage2_novelty` share one SSOT predicate, and makes
+/// `InteriorSseDeletion + CleavedOrSplitFragment` unrepresentable at compile time.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SevereGlobularTruncationSummary {
+    /// No severe globular domain truncation (`!domain_completeness.is_severe_globular_truncation()`).
+    #[default]
+    None = 1,
+    /// Internal SSE deletion on an otherwise full-length fold; high `cov_target >= 85%` on an
+    /// intact crystal NEVER implies a cleaved/split PDB template.
+    InteriorSseDeletion = 2,
+    /// Severe length-shortening truncation (`TruncatedPdom` or `TruncatedTemplateFallback`) whose
+    /// Stage-3 primary template is a full-length reference.
+    LengthShortenedFullLengthTemplate = 3,
+    /// Severe length-shortening truncation (`TruncatedPdom`) whose Stage-3 primary template is
+    /// itself a cleaved/split fragment (`cov_target >= 85%` or `polymer_len < family_p50_aa`).
+    LengthShortenedCleavedTemplate = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<SevereGlobularTruncationSummary>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SevereGlobularTruncationSummary>>() == 1);
+
+impl SevereGlobularTruncationSummary {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_severe(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Typed Stage 3→4 per-chain evaluation summary constructed directly from frozen Stage 1/2/3
 /// producer state so [`AuditSvc::finalize_complex_level_evaluation`] never reads fields back off
 /// serialized wire `&[ChainViabilityDto]` (`RW-9`, `INV-W0-2`, `INV-W4-3`,
@@ -1662,7 +1697,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) cleavage_mechanism: pvault_core::biophysics::CleavageMechanism,
     pub(crate) primary_template_source: Option<pvault_core::types::StructureSource>,
     pub(crate) primary_template_accession: Option<String>,
-    pub(crate) has_truncated_globular_domain: bool,
+    pub(crate) severe_globular_truncation: SevereGlobularTruncationSummary,
     pub(crate) has_excised_active_site_or_disulfide: bool,
     pub(crate) severed_pfam_domain_label: Option<String>,
     pub(crate) composite_pdb_domain_count: u8,
@@ -1711,7 +1746,7 @@ impl ChainEvaluatedSummary {
             cleavage_mechanism: self.cleavage_mechanism,
             primary_template_source: self.primary_template_source,
             primary_template_accession: self.primary_template_accession.clone(),
-            has_truncated_globular_domain: self.has_truncated_globular_domain,
+            severe_globular_truncation: self.severe_globular_truncation,
             has_excised_active_site_or_disulfide: self.has_excised_active_site_or_disulfide,
             severed_pfam_domain_label: self.severed_pfam_domain_label.clone(),
             composite_pdb_domain_count: self.composite_pdb_domain_count,
@@ -1740,7 +1775,7 @@ impl ChainEvaluatedSummary {
             cleavage_mechanism: pvault_core::biophysics::CleavageMechanism::None,
             primary_template_source: None,
             primary_template_accession: None,
-            has_truncated_globular_domain: false,
+            severe_globular_truncation: SevereGlobularTruncationSummary::None,
             has_excised_active_site_or_disulfide: false,
             severed_pfam_domain_label: None,
             composite_pdb_domain_count: 0,
@@ -2131,8 +2166,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chains.first(),
             primary_vep_handoff.as_mut(),
         )?;
-        let (template_caveats, any_experimental_cofactor_authority) =
-            collect_report_template_caveats_and_cofactor_authority(&chain_summaries);
+        let (
+            template_caveats,
+            any_experimental_cofactor_authority,
+            apo_predicted_cofactor_authority,
+        ) = collect_report_template_caveats_and_cofactor_authority(&chain_summaries);
         Ok(finalize_diagnostics_and_assemble_report(
             input,
             batch_dms,
@@ -2146,6 +2184,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 raw_sink,
                 template_caveats,
                 any_experimental_cofactor_authority,
+                apo_predicted_cofactor_authority,
             },
         ))
     }
@@ -2768,6 +2807,7 @@ struct NormalizedReportAssembly {
     raw_sink: DiagnosticSink,
     template_caveats: Vec<audit_ledger::TemplateCaveatKind>,
     any_experimental_cofactor_authority: bool,
+    apo_predicted_cofactor_authority: audit_ledger::ApoPredictedCofactorAuthority,
 }
 
 fn ensure_single_chain_for_batch_or_dms(
@@ -2818,7 +2858,11 @@ fn populate_evaluated_class_slots(
 
 fn collect_report_template_caveats_and_cofactor_authority(
     chain_summaries: &[ChainEvaluatedSummary],
-) -> (Vec<audit_ledger::TemplateCaveatKind>, bool) {
+) -> (
+    Vec<audit_ledger::TemplateCaveatKind>,
+    bool,
+    audit_ledger::ApoPredictedCofactorAuthority,
+) {
     let mut caveats: Vec<audit_ledger::TemplateCaveatKind> = chain_summaries
         .iter()
         .flat_map(|s| s.template_caveats.iter().copied())
@@ -2828,7 +2872,13 @@ fn collect_report_template_caveats_and_cofactor_authority(
     let any_experimental_cofactor_authority = chain_summaries
         .iter()
         .any(|s| s.cofactor_diag_ctx.has_experimental_apo_authority());
-    (caveats, any_experimental_cofactor_authority)
+    let apo_predicted_cofactor_authority =
+        audit_ledger::ApoPredictedCofactorAuthority::from_chain_summaries(chain_summaries);
+    (
+        caveats,
+        any_experimental_cofactor_authority,
+        apo_predicted_cofactor_authority,
+    )
 }
 
 fn finalize_diagnostics_and_assemble_report(
@@ -2974,6 +3024,7 @@ fn assemble_and_finalize_audit_report(
             scope,
             valid_1d_chain_count,
             any_experimental_cofactor_authority: parts.any_experimental_cofactor_authority,
+            apo_predicted_cofactor_authority: parts.apo_predicted_cofactor_authority,
         },
     );
     finalize_normalized_report(&mut report, query.detail, query.include_curves);

@@ -2268,9 +2268,16 @@ proptest::proptest! {
                 "emit_dna": emit_dna,
             })
         };
-        let resp = mcp
-            .call_tool("pvault_evaluate_construct", &args)
-            .expect("pvault_evaluate_construct succeeds");
+        let call_res = mcp.call_tool("pvault_evaluate_construct", &args);
+        if mode_batch && emit_dna {
+            let err = call_res.expect_err("INV-W11-EMIT-DNA-FAILCLOSED-1: emit_dna + batch must fail closed");
+            proptest::prop_assert!(
+                err.to_string().contains("emit_dna"),
+                "expected emit_dna validation error, got: {err}"
+            );
+            return Ok(());
+        }
+        let resp = call_res.expect("pvault_evaluate_construct succeeds");
         if let Err(msg) = verify_mcp_audit_response_and_drilldowns(&mut mcp, &resp, mode_batch) {
             proptest::prop_assert!(false, "{msg}");
         }

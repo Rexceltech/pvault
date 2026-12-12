@@ -913,13 +913,49 @@ impl<'a> TargetCoreView<'a> {
     }
 }
 
+/// Closed 1-byte origin classification of an expressed-frame signal peptide on an N-terminally
+/// shifted built-in fusion construct (`cargo_offset0 > 0`; `INV-W11-SP-POSTERIOR-SSOT-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ExpressedSpOrigin {
+    /// No signal peptide detected on either `expressed_chain` or shifted `cargo_chain`.
+    #[default]
+    None = 1,
+    /// Signal peptide originates at residue 1 of `expressed_chain` (e.g., `MalE-MBP-TEV-Cargo`,
+    /// `IgK-Fc-Cargo`).
+    ExpressedNterm = 2,
+    /// Signal peptide originates on `cargo_chain` behind an N-terminal built-in fusion partner
+    /// (e.g., `MBP-TEV-NativeSP-Cargo`, `start > 1`).
+    ShiftedFromCargo = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ExpressedSpOrigin>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExpressedSpOrigin>>() == 1);
+
+impl ExpressedSpOrigin {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Unconditionally extracted expressed-frame signal peptide bounds for an N-terminally shifted
-/// fusion construct (`cargo_offset0 > 0`), preserving cassette-masked leaders (`sp_start > 1`).
+/// fusion construct (`cargo_offset0 > 0`), preserving cassette-masked leaders (`sp_start > 1`)
+/// and exact origin (`ExpressedNterm` vs `ShiftedFromCargo`; `INV-W11-SP-POSTERIOR-SSOT-2`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExpressedSpContext {
-    pub(super) has_signal_peptide: bool,
+    pub(super) origin: ExpressedSpOrigin,
     pub(super) cleavage_pos: Option<ConstructPos1>,
     pub(super) topology_span: Option<TopologySpanDto>,
+}
+
+impl ExpressedSpContext {
+    #[inline]
+    #[must_use]
+    pub(super) const fn has_signal_peptide(&self) -> bool {
+        self.origin.is_active()
+    }
 }
 
 /// Total cargo-to-expressed 1-based coordinate-frame translator and per-residue mask expander
@@ -1039,7 +1075,7 @@ impl CargoToExpressedFrame {
             ts.span = self.shift_span(ts.span);
         }
         if let Some(sp_ctx) = expressed_sp
-            && sp_ctx.has_signal_peptide
+            && sp_ctx.has_signal_peptide()
         {
             topology_spans.retain(|ts| {
                 if ts.kind == TopologySpanKind::SignalPeptide {

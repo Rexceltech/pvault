@@ -199,6 +199,8 @@ fn make_synthetic_domain_for_ptm(
         },
         vetted_cofactor_contacts:
             crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
+        vetted_metal_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::empty(),
         verified_cofactor_spans: Vec::new(),
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
@@ -452,8 +454,16 @@ fn gap_2_2_multidomain_fitness_accumulator_preserves_discordant_msa_3d() {
         fitness_source: Some(FitnessSource::PvvepDual3dEvo),
         ..ConstructFitnessSummary::default()
     };
-    acc.push_with_msa(&n239y_win, Some(0.0));
-    acc.push_with_msa(&wt_win, Some(0.0));
+    acc.push_with_msa(
+        &n239y_win,
+        Some(0.0),
+        pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+    );
+    acc.push_with_msa(
+        &wt_win,
+        Some(0.0),
+        pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+    );
     assert_eq!(
         acc.summary.effect_class,
         Some(MutationalEffectClass::DiscordantMsa3d),

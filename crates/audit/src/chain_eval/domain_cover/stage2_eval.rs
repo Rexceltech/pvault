@@ -354,6 +354,7 @@ pub(crate) struct MultiDomainFitnessAccumulator {
     pub(crate) summary: ConstructFitnessSummary,
     worst_mutated_tier: Option<MutationalEffectClass>,
     msa_total_acc: Option<f32>,
+    stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
 }
 
 impl MultiDomainFitnessAccumulator {
@@ -362,13 +363,18 @@ impl MultiDomainFitnessAccumulator {
         let unblended_msa = (win_fit.fitness_source
             != Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly))
         .then_some(win_fit.delta_e_total);
-        self.push_with_msa(win_fit, unblended_msa);
+        self.push_with_msa(
+            win_fit,
+            unblended_msa,
+            pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+        );
     }
 
     pub(crate) fn push_with_msa(
         &mut self,
         win_fit: &ConstructFitnessSummary,
         unblended_msa_total: Option<f32>,
+        win_guards: pvault_core::epistasis::EffectClassStructuralGuards,
     ) {
         self.summary.mutated_positions = self
             .summary
@@ -377,6 +383,7 @@ impl MultiDomainFitnessAccumulator {
         self.summary.delta_e_indep += win_fit.delta_e_indep;
         self.summary.delta_e_epistatic += win_fit.delta_e_epistatic;
         self.summary.delta_e_total += win_fit.delta_e_total;
+        self.stage2_guards = self.stage2_guards.union(win_guards);
         if let Some(msa_val) = unblended_msa_total.filter(|v| v.is_finite()) {
             self.msa_total_acc = Some(self.msa_total_acc.unwrap_or(0.0) + msa_val);
         }
@@ -404,9 +411,10 @@ impl MultiDomainFitnessAccumulator {
             == Some(MutationalEffectClass::MsaDisfavoredUnmodeled3d)
             && self.summary.struct3d_delta_e.is_none()
         {
-            pvault_core::epistasis::EffectClassStructuralGuards::UNMODELED_3D_GAP
+            self.stage2_guards
+                .union(pvault_core::epistasis::EffectClassStructuralGuards::UNMODELED_3D_GAP)
         } else {
-            pvault_core::epistasis::EffectClassStructuralGuards::EMPTY
+            self.stage2_guards
         };
         let global_tier =
             MutationalEffectClass::classify(pvault_core::epistasis::MutationalEffectClassInput {
@@ -554,7 +562,13 @@ fn build_multidomain_explicit_parent_fitness_outcome(
     }
     apply_explicit_parent_fitness_lockstep(&mut summary, inp.unanchored_guard);
     let aligned_u16 = u16::try_from(inp.parent_scored_cols).unwrap_or(u16::MAX);
-    FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
+    FitnessEvalOutcome::scored_with_stage2_provenance(
+        summary,
+        anchor,
+        aligned_u16,
+        inp.acc_fitness.msa_total_acc,
+        inp.acc_fitness.stage2_guards,
+    )
 }
 
 impl MultiDomainFitnessInput<'_> {
@@ -578,6 +592,10 @@ fn finalize_scored_or_unanchored_fitness_outcome(
     aligned_pct_id: f32,
     anchor: ReferenceAnchor,
     aligned_cols: usize,
+    stage2_provenance: (
+        Option<f32>,
+        pvault_core::epistasis::EffectClassStructuralGuards,
+    ),
 ) -> FitnessEvalOutcome {
     if !explicit_cluster
         && !summary
@@ -590,7 +608,13 @@ fn finalize_scored_or_unanchored_fitness_outcome(
         }
     } else {
         let aligned_u16 = u16::try_from(aligned_cols).unwrap_or(u16::MAX);
-        FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
+        FitnessEvalOutcome::scored_with_stage2_provenance(
+            summary,
+            anchor,
+            aligned_u16,
+            stage2_provenance.0,
+            stage2_provenance.1,
+        )
     }
 }
 
@@ -640,6 +664,8 @@ pub(crate) fn build_multidomain_fitness_outcome(
             Ok(scope) => scope,
             Err(abstained) => return abstained,
         };
+    let msa_total_acc = inp.acc_fitness.msa_total_acc;
+    let stage2_guards = inp.acc_fitness.stage2_guards;
     let mut summary = inp.acc_fitness.summary;
     summary.reference_accession = inp.primary_centroid_acc;
     summary.reference_pct_id = round_pct_1dp(inp.aligned_pct_id);
@@ -652,6 +678,7 @@ pub(crate) fn build_multidomain_fitness_outcome(
         inp.aligned_pct_id,
         anchor,
         inp.mature_fitness_aligned_cols,
+        (msa_total_acc, stage2_guards),
     )
 }
 
@@ -939,6 +966,7 @@ struct WindowMsaVepEvalSpec<'a, S: VaultStorage> {
 struct WindowMsaVepEvalOutcome {
     summary: ConstructFitnessSummary,
     unblended_msa_total: Option<f32>,
+    stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
 }
 
 fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
@@ -966,6 +994,7 @@ fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
         return WindowMsaVepEvalOutcome {
             summary: scored.summary,
             unblended_msa_total: scored.evo_total_bits,
+            stage2_guards: scored.stage2_guards,
         };
     }
 
@@ -1015,6 +1044,7 @@ fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
     WindowMsaVepEvalOutcome {
         summary: fit,
         unblended_msa_total,
+        stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     }
 }
 
@@ -1042,7 +1072,7 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
     let ref_acc = accession
         .map(str::to_owned)
         .or_else(|| inp.centroid_acc.clone());
-    let mut summary = if let Some(model) = inp.vep_model
+    let (mut summary, unblended_msa_total, stage2_guards) = if let Some(model) = inp.vep_model
         && let Some(scored) = crate::chain_eval::pvvep::try_evaluate_pvvep_single_fitness(
             &crate::chain_eval::pvvep::PvvepSingleConstructInput {
                 model,
@@ -1055,26 +1085,36 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
             },
             vep_cache,
         ) {
-        scored.summary
+        (scored.summary, scored.evo_total_bits, scored.stage2_guards)
     } else {
-        ConstructFitnessSummary {
-            mutated_positions: 0,
-            delta_e_indep: 0.0,
-            delta_e_epistatic: 0.0,
-            delta_e_total: 0.0,
-            effect_class: Some(MutationalEffectClass::NearlyNeutral),
-            reference_accession: ref_acc,
-            reference_pct_id: 100.0,
-            struct3d_delta_e: None,
-            fitness_source: Some(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback),
-            fitness_scope: Some(fitness_scope),
-            unscored_out_of_domain_positions: Vec::new(),
-        }
+        (
+            ConstructFitnessSummary {
+                mutated_positions: 0,
+                delta_e_indep: 0.0,
+                delta_e_epistatic: 0.0,
+                delta_e_total: 0.0,
+                effect_class: Some(MutationalEffectClass::NearlyNeutral),
+                reference_accession: ref_acc,
+                reference_pct_id: 100.0,
+                struct3d_delta_e: None,
+                fitness_source: Some(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback),
+                fitness_scope: Some(fitness_scope),
+                unscored_out_of_domain_positions: Vec::new(),
+            },
+            Some(0.0),
+            pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+        )
     };
     summary.fitness_scope = Some(fitness_scope);
     summary.unscored_out_of_domain_positions.clear();
     let aligned_u16 = u16::try_from(inp.mature_aligned_cols).unwrap_or(u16::MAX);
-    FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
+    FitnessEvalOutcome::scored_with_stage2_provenance(
+        summary,
+        anchor,
+        aligned_u16,
+        unblended_msa_total,
+        stage2_guards,
+    )
 }
 
 /// Extracts the exact uncropped Phase-A `query_to_centroid_col` slice for `window_res[eval_lo..eval_hi]`
@@ -1213,7 +1253,7 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
         mature.len(),
         m1_exempt.is_exempt(),
     );
-    let mut fit = evaluate_window_msa_and_vep_fitness(
+    let win_eval = evaluate_window_msa_and_vep_fitness(
         &WindowMsaVepEvalSpec {
             hoisted: inp.hoisted,
             query_residues: eval_mature,
@@ -1225,8 +1265,8 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
             preserve_exact_wt_zero_nn: inp.preserve_exact_wt_zero_nn,
         },
         vep_cache,
-    )
-    .summary;
+    );
+    let mut fit = win_eval.summary;
     fit.reference_accession = pref.ref_acc;
     let scope_inp = ParentDomainScopeInput {
         mature_residues: mature.residues(),
@@ -1255,6 +1295,7 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
         pref.effective_pct_id,
         pref.anchor,
         inp.mature_aligned_cols,
+        (win_eval.unblended_msa_total, win_eval.stage2_guards),
     )
 }
 
@@ -1317,7 +1358,7 @@ fn resolve_explicit_parent_single_chain_fitness_outcome<S: VaultStorage>(
         aln.q_hi.saturating_add(1),
         aln.initiator_m1_exemption.is_exempt(),
     );
-    let mut fit = evaluate_window_msa_and_vep_fitness(
+    let win_eval = evaluate_window_msa_and_vep_fitness(
         &WindowMsaVepEvalSpec {
             hoisted: inp.hoisted,
             query_residues: mature_sub,
@@ -1329,8 +1370,8 @@ fn resolve_explicit_parent_single_chain_fitness_outcome<S: VaultStorage>(
             preserve_exact_wt_zero_nn: inp.preserve_exact_wt_zero_nn,
         },
         vep_cache,
-    )
-    .summary;
+    );
+    let mut fit = win_eval.summary;
     fit.reference_accession = Some(parent.label.clone());
     let scope_inp = ParentDomainScopeInput {
         mature_residues: mature.residues(),
@@ -1351,7 +1392,13 @@ fn resolve_explicit_parent_single_chain_fitness_outcome<S: VaultStorage>(
     let scoped_guard = build_scoped_explicit_parent_guard(inp.defects, effective_scope);
     apply_explicit_parent_fitness_lockstep(&mut fit, scoped_guard);
     let aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
-    FitnessEvalOutcome::scored_with_aligned_cols(fit, anchor, aligned_u16)
+    FitnessEvalOutcome::scored_with_stage2_provenance(
+        fit,
+        anchor,
+        aligned_u16,
+        win_eval.unblended_msa_total,
+        win_eval.stage2_guards,
+    )
 }
 
 fn build_scoped_explicit_parent_guard(
@@ -1506,9 +1553,11 @@ fn accumulate_window_explicit_parent_fitness<S: VaultStorage>(
         },
         vep_cache,
     );
-    state
-        .acc_fitness
-        .push_with_msa(&win_eval.summary, win_eval.unblended_msa_total);
+    state.acc_fitness.push_with_msa(
+        &win_eval.summary,
+        win_eval.unblended_msa_total,
+        win_eval.stage2_guards,
+    );
     let pair_id = compute_pairwise_indel_consistent_identity(mature_win_sub, parent_mature_win);
     state.parent_exact = state
         .parent_exact
@@ -1621,9 +1670,11 @@ fn process_window_mature_fitness_or_coverage<S: VaultStorage>(
             },
             vep_cache,
         );
-        state
-            .acc_fitness
-            .push_with_msa(&win_eval.summary, win_eval.unblended_msa_total);
+        state.acc_fitness.push_with_msa(
+            &win_eval.summary,
+            win_eval.unblended_msa_total,
+            win_eval.stage2_guards,
+        );
     }
     let (win_mat_cols, win_mat_span) = resolve_mature_scored_span_and_count_with_centroid(
         win_cols_opt,

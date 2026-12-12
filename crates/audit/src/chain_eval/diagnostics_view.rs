@@ -517,6 +517,41 @@ fn collect_chain_template_caveats(
     caveats
 }
 
+fn classify_severe_globular_truncation(
+    parts: &ChainViabilityBuildParts<'_>,
+    surf: Option<&crate::dto::ChainSurfaceAuditDto>,
+) -> crate::SevereGlobularTruncationSummary {
+    match parts.stage3.structural_model.domain_completeness {
+        super::outcomes::DomainCompleteness::InteriorSseDeletion { .. } => {
+            crate::SevereGlobularTruncationSummary::InteriorSseDeletion
+        }
+        super::outcomes::DomainCompleteness::TruncatedTemplateFallback { .. } => {
+            crate::SevereGlobularTruncationSummary::LengthShortenedFullLengthTemplate
+        }
+        dc @ super::outcomes::DomainCompleteness::TruncatedPdom { family_p50_aa, .. }
+            if dc.is_severe_globular_truncation() =>
+        {
+            let high_target_cov = surf
+                .and_then(|s| s.template_target_coverage_pct)
+                .is_some_and(|cov| cov >= 85);
+            let short_primary_polymer = parts
+                .stage3
+                .structural_model
+                .primary_template()
+                .is_some_and(|p3d| {
+                    let len = crate::surface_and_rescue::experimental_pdb_polymer_len(p3d.as_ref());
+                    len > 0 && len < usize::from(family_p50_aa)
+                });
+            if high_target_cov || short_primary_polymer {
+                crate::SevereGlobularTruncationSummary::LengthShortenedCleavedTemplate
+            } else {
+                crate::SevereGlobularTruncationSummary::LengthShortenedFullLengthTemplate
+            }
+        }
+        _ => crate::SevereGlobularTruncationSummary::None,
+    }
+}
+
 fn build_chain_evaluated_summary(
     parts: &ChainViabilityBuildParts<'_>,
     mature_residues: Option<&[Residue]>,
@@ -586,6 +621,7 @@ fn build_chain_evaluated_summary(
             has_cofactor_authority,
             has_excised_active_sites,
         );
+    let severe_globular_truncation = classify_severe_globular_truncation(parts, surf);
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
@@ -595,11 +631,7 @@ fn build_chain_evaluated_summary(
         cleavage_mechanism: parts.cleavage_profile.n_cleavage_mechanism,
         primary_template_source,
         primary_template_accession,
-        has_truncated_globular_domain: parts
-            .stage3
-            .structural_model
-            .domain_completeness
-            .is_truncated(),
+        severe_globular_truncation,
         has_excised_active_site_or_disulfide: has_excised_active_sites
             || !parts
                 .stage3
@@ -906,7 +938,8 @@ fn finalize_sp_cleaved_cys_adjustment(
     SpCleavedCysAdjustment::None
 }
 
-fn is_catalytic_or_prosite_active_site_motif(
+#[inline]
+pub(super) fn is_catalytic_or_prosite_active_site_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
 ) -> bool {
     match m.category {
@@ -916,6 +949,56 @@ fn is_catalytic_or_prosite_active_site_motif(
         }
         _ => false,
     }
+}
+
+/// Stamps `Site1dFlags::ACTIVE_SITE` onto `site_track` for all catalytic / PROSITE active-site
+/// motif spans in `matched_motifs` (shifted by `shift_u16` into expressed coordinates), while
+/// excluding long-range structural disulfides swept up by wide consensus patterns (e.g. TEM-1
+/// `PS00146` `C75-C121`, where `disulfide_partner_pos1` lies outside `exp_sp`;
+/// `INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9`). Preserves free catalytic Cys (Caspase `C34`),
+/// catalytic Ser/Lys/Glu (TEM-1 `S68`/`K71`/`E164`), and intra-motif redox `CXXC` catalytic
+/// disulfides (Thioredoxin `C32-C35`).
+pub(crate) fn stamp_active_site_flags_on_site_track(
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    shift_u16: u16,
+    site_track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
+) -> Vec<(ConstructSpan1, String)> {
+    let mut active_spans: Vec<(ConstructSpan1, String)> = Vec::new();
+    for m in matched_motifs {
+        if !is_catalytic_or_prosite_active_site_motif(m) {
+            continue;
+        }
+        let label = if let Some(sec) = m.secondary_id.as_deref() {
+            format!("{} {}", m.id, sec)
+        } else {
+            m.id.clone()
+        };
+        for &sp in &m.spans {
+            let Some(exp_sp) = sp.checked_shift(shift_u16) else {
+                continue;
+            };
+            let s0 = usize::from(exp_sp.start_1based().saturating_sub(1));
+            let e0 = usize::from(exp_sp.end_1based()).min(site_track.entries.len());
+            if let Some(entries) = site_track.entries.get_mut(s0..e0) {
+                for entry in entries {
+                    let is_structural_disulfide_outside_motif = entry
+                        .flags
+                        .contains(pvault_core::epistasis::Site1dFlags::DISULFIDE)
+                        && entry.disulfide_partner_pos1.is_some_and(|partner| {
+                            partner.get() < exp_sp.start_1based()
+                                || partner.get() > exp_sp.end_1based()
+                        });
+                    if !is_structural_disulfide_outside_motif {
+                        entry.flags = entry
+                            .flags
+                            .union(pvault_core::epistasis::Site1dFlags::ACTIVE_SITE);
+                    }
+                }
+            }
+            active_spans.push((exp_sp, label.clone()));
+        }
+    }
+    active_spans
 }
 
 fn tag_active_sites_and_collect_free_cys_labels(
@@ -932,39 +1015,11 @@ fn tag_active_sites_and_collect_free_cys_labels(
         0
     };
     let shift_u16 = u16::try_from(shift0).unwrap_or(0);
-    let mut active_spans: Vec<(ConstructSpan1, String)> = Vec::new();
-    for m in &parts.input.spine.matched_motifs {
-        if !is_catalytic_or_prosite_active_site_motif(m) {
-            continue;
-        }
-        let label = if let Some(sec) = m.secondary_id.as_deref() {
-            format!("{} {}", m.id, sec)
-        } else {
-            m.id.clone()
-        };
-        for &sp in &m.spans {
-            let Some(exp_sp) = sp.checked_shift(shift_u16) else {
-                continue;
-            };
-            let s0 = usize::from(exp_sp.start_1based().saturating_sub(1));
-            let e0 = usize::from(exp_sp.end_1based())
-                .min(parts.stage3.structural_model.site_track.entries.len());
-            if let Some(entries) = parts
-                .stage3
-                .structural_model
-                .site_track
-                .entries
-                .get_mut(s0..e0)
-            {
-                for entry in entries {
-                    entry.flags = entry
-                        .flags
-                        .union(pvault_core::epistasis::Site1dFlags::ACTIVE_SITE);
-                }
-            }
-            active_spans.push((exp_sp, label.clone()));
-        }
-    }
+    let active_spans = stamp_active_site_flags_on_site_track(
+        &parts.input.spine.matched_motifs,
+        shift_u16,
+        &mut parts.stage3.structural_model.site_track,
+    );
     let Some(s) = surf else {
         return Vec::new();
     };

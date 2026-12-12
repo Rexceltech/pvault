@@ -1063,6 +1063,8 @@ fn resolve_sp_decision_from_posteriors(
             // confidently exclude cytosolic background (`p_cytosolic <= 0.20`) AND verify Bayes-
             // optimal SP dominance over TM1 (`p_sp >= 0.50`, `LowCostInfoHint`).
             let cleavage_end = if posterior.sp_tier == BayesianDecisionTier::ConfidentPositive
+                && posterior.p_sp.is_finite()
+                && posterior.p_sp >= 0.50
                 && posterior.p_cytosolic <= CHOW_CONFIDENT_NEGATIVE_MAX
                 && valid_mass >= 0.50
             {

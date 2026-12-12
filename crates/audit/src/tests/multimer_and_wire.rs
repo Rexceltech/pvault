@@ -3053,6 +3053,8 @@ fn wrap_report(
             scope,
             valid_1d_chain_count,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     sync_counts(&mut report);
@@ -3126,21 +3128,32 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
     let coll = d_int
         .iter()
         .find(|d| {
-            d.code == AuditConflictCode::EndogenousProteaseCleavageSite
+            d.code == AuditConflictCode::InternalTagProteaseCollision
                 && d.kind == super::TestFindingKind::Conflict
                 && d.message.contains("@tev_protease")
                 && d.message.contains("TEV")
         })
         .expect("tev collision");
     assert!(!coll.message.is_empty());
+    assert_no_code(
+        &d_int,
+        AuditConflictCode::EndogenousProteaseCleavageSite,
+        "req2 exogenous tag protease must not emit ENDOGENOUS_PROTEASE_CLEAVAGE_SITE",
+    );
     assert_coherent(&r_int, "req2 rule4");
 
     for neg_fasta in [
         ">his6_tev_clean\nMGSSHHHHHHSSGENLYFQSSDKIIHLTDDSFDTDVLKADGAILVDFWAEWCGPCKMIAPILDEIADEYQGKLTVAKLNIDQNPGTAPKYGIRGIPTLLLFKNGEVAATKVGALSKGQLKEFLDANLA",
         ">his6_tev_with_thrombin\nMGSSHHHHHHSSGENLYFQSSDKIIHLTDDSFDTDVLKADGAILVDFWAEWCGPCKMIAPILDEIADEYQGKLTVAKLNIDQNPGTAPKYLVPRGSIGIPTL",
     ] {
+        let neg_diags = audit_fasta(&svc, neg_fasta).all_diagnostics();
         assert_no_code(
-            &audit_fasta(&svc, neg_fasta).all_diagnostics(),
+            &neg_diags,
+            AuditConflictCode::InternalTagProteaseCollision,
+            "req2 neg",
+        );
+        assert_no_code(
+            &neg_diags,
             AuditConflictCode::EndogenousProteaseCleavageSite,
             "req2 neg",
         );
@@ -3151,6 +3164,13 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
         (false, "HRV-3C (LEVLFQ↓GP)", "hrv3c_prescission", "HRV-3C"),
         (false, "PreScission (LEVLFQ↓GP)", "hrv3c_protease", "HRV-3C"),
         (false, "Thrombin (LVPR↓GS)", "thrombin_site", "Thrombin"),
+        (false, "Factor Xa (I[DE]GR↓)", "factor_xa_site", "Factor Xa"),
+        (
+            false,
+            "Enterokinase (DDDDK↓)",
+            "enterokinase_site",
+            "Enterokinase",
+        ),
         (true, "TEV (ENLYFQ↓X)", "tev_protease", "TEV"),
     ] {
         let mut c = make_minimal_chain_dto(&a80);
@@ -3168,7 +3188,7 @@ fn lane1b_req2_internal_protease_collisions_and_fail_closed() {
             &[motif],
         );
         assert!(d.iter().any(
-            |x| x.code == AuditConflictCode::EndogenousProteaseCleavageSite
+            |x| x.code == AuditConflictCode::InternalTagProteaseCollision
                 && x.kind == super::TestFindingKind::Conflict
                 && x.message.contains(exp_tag)
         ));
@@ -4036,6 +4056,8 @@ fn p2_3b_multimer_compartment_conflict_preserves_chain_coverage() {
             scope: crate::audit_ledger::AuditScope::MultimerConstructFull,
             valid_1d_chain_count: 16,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     sync_counts(&mut rep);
@@ -4827,6 +4849,8 @@ fn audit_ki13_mixed_multimer_coverage_rollup_and_empty_rollup() {
             scope: crate::audit_ledger::AuditScope::AbortedAmbiguousInput,
             valid_1d_chain_count: 0,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     recompute_normalized_report_counts_and_sort(&mut rep_empty);
@@ -5217,7 +5241,7 @@ fn make_req5_summary(
         cleavage_mechanism: CleavageMechanism::None,
         primary_template_source: None,
         primary_template_accession: None,
-        has_truncated_globular_domain: false,
+        severe_globular_truncation: crate::SevereGlobularTruncationSummary::None,
         has_excised_active_site_or_disulfide: false,
         severed_pfam_domain_label: None,
         composite_pdb_domain_count: 0,

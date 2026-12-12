@@ -1786,6 +1786,7 @@ pub(super) struct PvvepSingleConstructInput<'a, S: VaultStorage> {
 pub(super) struct PvvepSingleScoredResult {
     pub(crate) summary: ConstructFitnessSummary,
     pub(crate) evo_total_bits: Option<f32>,
+    pub(crate) stage2_guards: EffectClassStructuralGuards,
 }
 
 /// Evaluates single-construct mutational fitness using `PVVEP05` (`PvvepDual3dEvo` /
@@ -1832,6 +1833,7 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
                 unscored_out_of_domain_positions: Vec::new(),
             },
             evo_total_bits: has_evo.then_some(0.0),
+            stage2_guards: EffectClassStructuralGuards::EMPTY,
         });
     }
 
@@ -1874,6 +1876,7 @@ fn score_single_construct_on_landscape(
                 unscored_out_of_domain_positions: Vec::new(),
             },
             evo_total_bits: landscape.has_evo().then_some(0.0),
+            stage2_guards: EffectClassStructuralGuards::EMPTY,
         }),
         PairwiseEditClassification::PureSubstitutions(muts) => {
             if landscape.has_evo()
@@ -1918,6 +1921,7 @@ fn score_single_construct_on_landscape(
                     unscored_out_of_domain_positions: Vec::new(),
                 },
                 evo_total_bits: scored.evo_total_bits,
+                stage2_guards: guards,
             })
         }
         PairwiseEditClassification::IndelOrMixed { mutated_positions } => {
@@ -1944,6 +1948,7 @@ fn score_single_construct_on_landscape(
                     unscored_out_of_domain_positions: Vec::new(),
                 },
                 evo_total_bits: landscape.has_evo().then_some(total_bits),
+                stage2_guards: EffectClassStructuralGuards::EMPTY,
             })
         }
     }

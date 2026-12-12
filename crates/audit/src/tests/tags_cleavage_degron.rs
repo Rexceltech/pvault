@@ -673,8 +673,13 @@ fn rw6_his6_tev_gfp_internal_enlyfqs_emits_endogenous_protease_site_not_cterm_te
     assert_eq!(cp.n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_has_code(
         &report.all_diagnostics(),
-        AuditConflictCode::EndogenousProteaseCleavageSite,
+        AuditConflictCode::InternalTagProteaseCollision,
         "rw6",
+    );
+    assert_no_code(
+        &report.all_diagnostics(),
+        AuditConflictCode::EndogenousProteaseCleavageSite,
+        "rw6 exogenous tag protease must not emit ENDOGENOUS_PROTEASE_CLEAVAGE_SITE",
     );
 }
 

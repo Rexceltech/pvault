@@ -534,6 +534,8 @@ fn make_projected_domain_for_site_track(
         projection,
         vetted_cofactor_contacts:
             crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
+        vetted_metal_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::empty(),
         verified_cofactor_spans: Vec::new(),
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),

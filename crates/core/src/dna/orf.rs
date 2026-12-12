@@ -202,14 +202,54 @@ pub struct PrematureStopTruncation {
     pub shifted_to_downstream_orf: bool,
 }
 
+/// Closed 1-byte prokaryotic alternative initiation codon skipped under `DnaTranslTable::Standard1`
+/// (`INV-W11-DNA-5P-TRUNC-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProkaryoticAltStartCodon {
+    Gtg = 1,
+    Ttg = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ProkaryoticAltStartCodon>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ProkaryoticAltStartCodon>>() == 1);
+
+impl ProkaryoticAltStartCodon {
+    /// Canonical uppercase 3-base DNA triplet string (`"GTG"` or `"TTG"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gtg => "GTG",
+            Self::Ttg => "TTG",
+        }
+    }
+}
+
+/// Non-wire `Copy` summary of an uninterrupted in-frame prokaryotic alternative start codon
+/// (`GTG`/`TTG` at 1-based bp `1..=9`) skipped upstream of a downstream canonical `ATG` under
+/// `DnaTranslTable::Standard1` (`INV-W11-DNA-5P-TRUNC-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SkippedProkaryoticAltStart {
+    /// 1-based nucleotide start position (`1..=9`) of the skipped `GTG`/`TTG` codon.
+    pub bp1: u8,
+    /// Skipped prokaryotic alternative start triplet (`GTG` or `TTG`).
+    pub codon: ProkaryoticAltStartCodon,
+}
+
+const _: () = assert!(core::mem::size_of::<SkippedProkaryoticAltStart>() <= 2);
+
 /// Exact integer summary of how much cleaned input DNA was retained by the winning translated ORF
-/// (`A4`, non-wire `Copy` helper on [`TranslatedDnaOrf`]).
+/// (`A4`, `INV-W11-DNA-5P-TRUNC-3`, non-wire `Copy` helper on [`TranslatedDnaOrf`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DnaOrfCoverageSummary {
     /// Total cleaned nucleotide base-pairs submitted for this record.
     pub input_dna_bp: u32,
     /// Coding-sequence span length (`end_bp1 - start_bp1 + 1`, or `0` if empty).
     pub cds_bp_len: u32,
+    /// Cleaned 5'-upstream base-pairs discarded prior to the winning start codon (`start_bp1 - 1`
+    /// on forward frames; `input_dna_bp - end_bp1` on reverse-complement frames).
+    pub upstream_5p_bp: u32,
     /// Floor-rounded percentage (`0..=100`) of `input_dna_bp` retained in the translated ORF.
     pub retained_pct: u8,
     /// Exact complement `100 - retained_pct` (`0..=100`).
@@ -217,14 +257,32 @@ pub struct DnaOrfCoverageSummary {
 }
 
 impl DnaOrfCoverageSummary {
-    /// Returns `true` iff `input_dna_bp >= 150` and the translated ORF discards `>= 35%` of the
-    /// cleaned input DNA (`cds_bp_len * 100 <= input_dna_bp * 65`, exact integer arithmetic).
+    /// Returns `true` iff significant 5'-upstream DNA was discarded before the chosen start codon
+    /// (`input_dna_bp >= 90 && upstream_5p_bp >= 30 && upstream_5p_bp >= 10% * input_dna_bp`), OR
+    /// overall `input_dna_bp >= 150` and the translated ORF discards `>= 25%` of cleaned input DNA
+    /// (`cds_bp_len * 100 <= input_dna_bp * 75`, exact overflow-safe integer arithmetic,
+    /// `INV-W11-DNA-5P-TRUNC-3`).
     #[inline]
     #[must_use]
     pub const fn is_partial_frameshift_or_flank_risk(self) -> bool {
-        self.input_dna_bp >= 150
+        let upstream_5p_truncated = self.input_dna_bp >= 90
+            && self.upstream_5p_bp >= 30
+            && (self.upstream_5p_bp as u64).saturating_mul(100)
+                >= (self.input_dna_bp as u64).saturating_mul(10);
+        let overall_discarded_high = self.input_dna_bp >= 150
             && (self.cds_bp_len as u64).saturating_mul(100)
-                <= (self.input_dna_bp as u64).saturating_mul(65)
+                <= (self.input_dna_bp as u64).saturating_mul(75);
+        upstream_5p_truncated || overall_discarded_high
+    }
+
+    /// Returns `true` iff the 5'-upstream truncation trigger specifically fired.
+    #[inline]
+    #[must_use]
+    pub const fn has_significant_5p_truncation(self) -> bool {
+        self.input_dna_bp >= 90
+            && self.upstream_5p_bp >= 30
+            && (self.upstream_5p_bp as u64).saturating_mul(100)
+                >= (self.input_dna_bp as u64).saturating_mul(10)
     }
 }
 
@@ -244,6 +302,10 @@ pub struct TranslatedDnaOrf {
     /// Present when `translate_longest_orf` selected a reverse-complement frame (`-1..-3`),
     /// distinguishing clean reverse-strand plasmid inserts from forward CDSs lacking `ATG` (`P0-2`).
     pub reverse_strand_note: Option<ReverseStrandOrfNote>,
+    /// Present when `translate_longest_orf` under `Standard1` selected a forward downstream `ATG`
+    /// (`>= 30 bp` upstream discarded) while skipping an uninterrupted in-frame prokaryotic
+    /// `GTG`/`TTG` start codon at bp `1..=9` (`INV-W11-DNA-5P-TRUNC-3`).
+    pub skipped_prokaryotic_alt_start: Option<SkippedProkaryoticAltStart>,
 }
 
 impl TranslatedDnaOrf {
@@ -263,10 +325,19 @@ impl TranslatedDnaOrf {
                 .saturating_sub(self.metadata.cds_bp_span.start_bp1)
                 .saturating_add(1)
         };
+        let upstream_5p_bp = if cds_bp_len == 0 {
+            0
+        } else if self.metadata.frame.is_reverse() {
+            self.input_dna_bp
+                .saturating_sub(self.metadata.cds_bp_span.end_bp1)
+        } else {
+            self.metadata.cds_bp_span.start_bp1.saturating_sub(1)
+        };
         if self.input_dna_bp == 0 {
             return DnaOrfCoverageSummary {
                 input_dna_bp: 0,
                 cds_bp_len,
+                upstream_5p_bp: 0,
                 retained_pct: 100,
                 discarded_pct: 0,
             };
@@ -286,6 +357,7 @@ impl TranslatedDnaOrf {
         DnaOrfCoverageSummary {
             input_dna_bp: self.input_dna_bp,
             cds_bp_len,
+            upstream_5p_bp,
             retained_pct,
             discarded_pct: 100u8.saturating_sub(retained_pct),
         }
@@ -904,6 +976,8 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
     let reverse_strand_note = frame
         .is_reverse()
         .then(|| detect_reverse_strand_orf_note(dna, table, frame, winner.aa_len));
+    let skipped_prokaryotic_alt_start =
+        detect_skipped_prokaryotic_alt_start(dna, table, is_rev, winner.start_offset0);
     let n = dna.len();
     let (start_bp1, end_bp1) = if is_rev {
         let fwd_end0 = n.saturating_sub(winner.start_offset0);
@@ -936,7 +1010,63 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
         internal_stop_positions1: Vec::new(),
         premature_stop_truncation,
         reverse_strand_note,
+        skipped_prokaryotic_alt_start,
     })
+}
+
+/// Detects an uninterrupted in-frame prokaryotic alternative start codon (`GTG`/`TTG`) at 1-based
+/// bp `1..=9` (`offset0 in 0..=8`) upstream of a forward winning `ATG` when translating under
+/// `DnaTranslTable::Standard1` (`INV-W11-DNA-5P-TRUNC-3`).
+fn detect_skipped_prokaryotic_alt_start(
+    dna: &[u8],
+    table: DnaTranslTable,
+    is_rev: bool,
+    winner_start_offset0: usize,
+) -> Option<SkippedProkaryoticAltStart> {
+    if table != DnaTranslTable::Standard1 || is_rev || winner_start_offset0 < 30 {
+        return None;
+    }
+    let frame_offset = winner_start_offset0 % 3;
+    let mut offset0 = frame_offset;
+    while offset0 <= 8 && offset0 + 3 <= winner_start_offset0 && offset0 + 3 <= dna.len() {
+        let norm = |b: u8| match b.to_ascii_uppercase() {
+            b'U' => b'T',
+            u => u,
+        };
+        let triplet = [
+            norm(dna[offset0]),
+            norm(dna[offset0 + 1]),
+            norm(dna[offset0 + 2]),
+        ];
+        let codon_opt = match &triplet {
+            b"GTG" => Some(ProkaryoticAltStartCodon::Gtg),
+            b"TTG" => Some(ProkaryoticAltStartCodon::Ttg),
+            _ => None,
+        };
+        if let Some(codon) = codon_opt {
+            let mut pos = offset0 + 3;
+            let mut interrupted = false;
+            while pos + 3 <= winner_start_offset0 {
+                if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
+                    && is_stop_codon(c)
+                {
+                    interrupted = true;
+                    break;
+                }
+                pos += 3;
+            }
+            if !interrupted {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "offset0 <= 8 so offset0 + 1 is in 1..=9, fitting losslessly in u8"
+                )]
+                let bp1 = (offset0 + 1) as u8;
+                return Some(SkippedProkaryoticAltStart { bp1, codon });
+            }
+        }
+        offset0 += 3;
+    }
+    None
 }
 
 /// Minimum uninterrupted forward reading frame length (`aa`) required to flag a missing forward
@@ -1086,6 +1216,7 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
         internal_stop_positions1,
         premature_stop_truncation: None,
         reverse_strand_note: None,
+        skipped_prokaryotic_alt_start: None,
     })
 }
 

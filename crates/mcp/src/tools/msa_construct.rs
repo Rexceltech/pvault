@@ -528,6 +528,7 @@ impl<S: VaultStorage> McpServer<S> {
             parent_opt,
             validated_mutations,
             validated_batch_seqs,
+            params.emit_dna,
         )?;
         let (fasta_or_seq, parsed_chains_opt) =
             params.resolve_sequence_with_dna(dna_input_mode, transl_table)?;
@@ -1230,11 +1231,13 @@ fn validate_mcp_stage0_request(
     parent_opt: Option<&str>,
     validated_mutations: Option<&[String]>,
     validated_batch_seqs: Option<&[String]>,
+    emit_dna: bool,
 ) -> anyhow::Result<()> {
     let mut stage0_probe = ConstructAuditQuery::new(raw_seq_preview);
     stage0_probe.parent = parent_opt;
     stage0_probe.mutations = validated_mutations;
     stage0_probe.batch_construct_seqs = validated_batch_seqs;
+    stage0_probe.emit_dna = pvault_audit::DnaEmitMode::from_bool(emit_dna);
     pvault_audit::validate_audit_request_stage0(&stage0_probe)
 }
 

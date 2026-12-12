@@ -122,6 +122,7 @@ pub(crate) enum InputValidationFinding {
         cds_start_bp1: u32,
         cds_end_bp1: u32,
         frame: DnaReadingFrame,
+        skipped_prokaryotic_alt_start: Option<pvault_core::dna::SkippedProkaryoticAltStart>,
     },
     InternalStopCodons {
         origin: SequenceOrigin,
@@ -781,19 +782,37 @@ fn format_dna_input_observation(finding: &InputValidationFinding) -> Option<Audi
             cds_start_bp1,
             cds_end_bp1,
             frame,
-        } => Some(AuditObservationDto::for_chain(
-            *chain_id,
-            Vec::new(),
-            AuditObservationCode::PartialDnaOrfCoverage,
-            format!(
-                "Translated longest ORF for DNA chain '{header}' ({residues_len} aa, frame {:+}, bp {cds_start_bp1}..={cds_end_bp1}) retained only {}/{} bp ({}% coverage; {}% discarded); verify for a frameshift insertion/deletion or unannotated flanking plasmid/UTR sequence.",
-                frame.as_i8(),
-                coverage.cds_bp_len,
-                coverage.input_dna_bp,
-                coverage.retained_pct,
-                coverage.discarded_pct,
-            ),
-        )),
+            skipped_prokaryotic_alt_start,
+        } => {
+            let upstream_clause = if coverage.has_significant_5p_truncation() {
+                format!(
+                    " ({} bp discarded 5'-upstream before the selected start codon)",
+                    coverage.upstream_5p_bp,
+                )
+            } else {
+                String::new()
+            };
+            let alt_start_clause = skipped_prokaryotic_alt_start.map_or_else(String::new, |alt| {
+                format!(
+                    " An in-frame prokaryotic alternative start codon ({} at bp {}) was skipped upstream under translation table 1 (standard1); pass host=\"e_coli\" (table 11) if this is a prokaryotic coding sequence.",
+                    alt.codon.as_str(),
+                    alt.bp1,
+                )
+            });
+            Some(AuditObservationDto::for_chain(
+                *chain_id,
+                Vec::new(),
+                AuditObservationCode::PartialDnaOrfCoverage,
+                format!(
+                    "Translated longest ORF for DNA chain '{header}' ({residues_len} aa, frame {:+}, bp {cds_start_bp1}..={cds_end_bp1}) retained only {}/{} bp ({}% coverage; {}% discarded){upstream_clause}; verify for a frameshift insertion/deletion, skipped upstream start codon, or unannotated flanking plasmid/UTR sequence.{alt_start_clause}",
+                    frame.as_i8(),
+                    coverage.cds_bp_len,
+                    coverage.input_dna_bp,
+                    coverage.retained_pct,
+                    coverage.discarded_pct,
+                ),
+            ))
+        }
         _ => None,
     }
 }

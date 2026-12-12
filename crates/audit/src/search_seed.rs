@@ -124,6 +124,20 @@ pub(crate) enum ClusterResolutionAnchor {
 }
 
 impl ClusterResolutionAnchor {
+    /// Returns the soft-promotion [`SeqId`] when this anchor came from an exact-member parent lookup.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn promote_primary_seq_id(self) -> Option<SeqId> {
+        match self {
+            Self::ExplicitParentMember { seq_id, .. } => seq_id,
+            Self::UserExplicitPin(_)
+            | Self::SuiteAutoSeed(_)
+            | Self::UniqueWhereSeed(_)
+            | Self::HomologousHeaderSeed(_)
+            | Self::Unanchored => None,
+        }
+    }
+
     /// Returns the hard search-forcing [`ClusterId`] (suppresses Pass-2 uncovered-flank search).
     #[inline]
     #[must_use]
@@ -1802,15 +1816,62 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         None
     }
 
+    /// Returns `true` iff `exact_sid` is a full-coverage (`>= 90%` aligned span) member of a
+    /// non-fragment cluster (`centroid_len >= 80%` of `effective_query_len`), exempting canonical
+    /// exact-member anchors (e.g., `P68871` in `cluster_id = 2210412`, `centroid_len = 132`,
+    /// `aligned_span = 1..=147`) from local-SW-trimming fragment rejection
+    /// (`INV-W11-EXACT-MEMBER-CLUSTER-PARITY-10`).
+    fn is_exact_member_canonical_cluster_exempt(
+        self,
+        exact_cid: ClusterId,
+        exact_sid: Option<SeqId>,
+        residues: &[Residue],
+        mature_span: Option<ConstructSpan1>,
+    ) -> bool {
+        let Some(sid) = exact_sid else {
+            return false;
+        };
+        let reader = self.reader();
+        let view = reader.index_view();
+        if view.cluster_id_for_seq(sid) != Some(exact_cid) {
+            return false;
+        }
+        let Some(cmeta) = view.cluster_meta(exact_cid) else {
+            return false;
+        };
+        let effective_query_len = mature_span
+            .as_ref()
+            .map_or(residues.len(), ConstructSpan1::len);
+        if effective_query_len == 0
+            || usize::from(cmeta.centroid_len).saturating_mul(100)
+                < effective_query_len.saturating_mul(80)
+        {
+            return false;
+        }
+        let Ok((member_seq, aligned_span)) = reader.decode_sequence_and_aligned_span(sid) else {
+            return false;
+        };
+        if member_seq.is_empty()
+            || aligned_span.start_1based == 0
+            || aligned_span.end_1based < aligned_span.start_1based
+        {
+            return false;
+        }
+        let aligned_len =
+            usize::from(aligned_span.end_1based - aligned_span.start_1based).saturating_add(1);
+        aligned_len.saturating_mul(100) >= member_seq.len().saturating_mul(90)
+    }
+
     /// Promotes an unguarded exact-member or explicit-parent cluster `exact_cid` to `matched[0]`
     /// unless the Fragment-Centroid Guard rejects promotion (either `exact_hit` failed alignment
     /// gating or its centroid is strictly fragmented/degraded relative to `matched[0]`,
-    /// `INV-SEAM-STAGE1C-BRIDGE-4`).
+    /// `INV-SEAM-STAGE1C-BRIDGE-4`, `INV-W11-EXACT-MEMBER-CLUSTER-PARITY-10`).
     ///
     /// Returns `true` iff a fresh `Some(exact_cid)` fallback hit was inserted into `matched`.
     fn maybe_promote_exact_cluster_with_fragment_guard(
         self,
         exact_cid: ClusterId,
+        exact_sid: Option<SeqId>,
         residues: &[Residue],
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
@@ -1821,11 +1882,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
         if let Some(pos) = matched.iter().position(|h| h.cluster_id == exact_cid) {
             let mature_span = resolve_fragment_guard_mature_span(residues);
-            if !is_fragment_or_degraded_centroid_relative_to(
+            let guarded = is_fragment_or_degraded_centroid_relative_to(
                 &matched[pos],
                 &matched[0],
                 mature_span,
-            ) {
+            ) && !self.is_exact_member_canonical_cluster_exempt(
+                exact_cid,
+                exact_sid,
+                residues,
+                mature_span,
+            );
+            if !guarded {
                 let exact_hit = matched.remove(pos);
                 matched.insert(0, exact_hit);
             }
@@ -1842,6 +1909,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let guarded = matched.first().is_some_and(|top| {
             let mature_span = resolve_fragment_guard_mature_span(residues);
             is_fragment_or_degraded_centroid_relative_to(&exact_hit, top, mature_span)
+                && !self.is_exact_member_canonical_cluster_exempt(
+                    exact_cid,
+                    exact_sid,
+                    residues,
+                    mature_span,
+                )
         });
         if !guarded {
             matched.insert(0, exact_hit);
@@ -1956,8 +2029,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         if search_forced_cid.is_none() {
             let mut promoted_primary = false;
             if let Some(p_cid) = promote_primary_cid {
+                let promote_sid = anchor.promote_primary_seq_id().or_else(|| {
+                    exact_found
+                        .filter(|(c, _)| *c == p_cid)
+                        .map(|(_, a)| a.seq_id)
+                });
                 if self.maybe_promote_exact_cluster_with_fragment_guard(
                     p_cid,
+                    promote_sid,
                     residues,
                     pass_mode,
                     candidate_seqs,
@@ -1968,10 +2047,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 promoted_primary = matched.first().is_some_and(|h| h.cluster_id == p_cid);
             }
             if !promoted_primary {
-                if let Some((exact_cid, _)) = exact_found {
+                if let Some((exact_cid, exact_anchor)) = exact_found {
                     if promote_primary_cid != Some(exact_cid)
                         && self.maybe_promote_exact_cluster_with_fragment_guard(
                             exact_cid,
+                            Some(exact_anchor.seq_id),
                             residues,
                             pass_mode,
                             candidate_seqs,

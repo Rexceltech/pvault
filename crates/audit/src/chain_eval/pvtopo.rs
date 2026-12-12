@@ -46,6 +46,31 @@ const MAX_PVTOPO_SP_MARGINAL_PREFIX: usize = 70;
 /// anchors on partial ectodomain crystal structures).
 const RM177_SOLUBLE_REFUTATION_MIN_MODELED_PCT: usize = 70;
 
+/// Minimum calibrated N-terminal `Sec/SPI` posterior probability (`0.50`) required to activate
+/// a predicted `Sec/SPI` signal peptide or hard `SIGNAL_PEPTIDE_IN_CYTOSOLIC` conflict
+/// (`INV-W11-SP-POSTERIOR-SSOT-2`).
+pub(crate) const SP_HARD_CONFLICT_MIN_POSTERIOR: f32 = 0.50;
+
+/// Single-authority Stage-1 gate for `PVTOPO01 v2` `Sec/SPI` predictions: accepts
+/// `TopoSortingKind::SecSpi` strictly when the calibrated N-terminal marginal posterior
+/// `p_sec_spi` is finite and `>= SP_HARD_CONFLICT_MIN_POSTERIOR` (`0.50`), preventing
+/// low-confidence Viterbi `SecSpi` artifacts (`p < 0.50`, e.g., tandem GFP) from leaking into
+/// `has_signal_peptide`, `detected_tags`, or `SIGNAL_PEPTIDE_IN_CYTOSOLIC`
+/// (`INV-W11-SP-POSTERIOR-SSOT-2`).
+#[inline]
+#[must_use]
+pub(crate) fn validated_sec_spi_cleavage_end(pred: &PvTopoPrediction) -> Option<u16> {
+    let sig = pred
+        .sorting_signal
+        .filter(|s| s.kind == TopoSortingKind::SecSpi)?;
+    let p_sec_spi = pred
+        .state_posteriors
+        .first()
+        .map_or(0.0, |row| row[CrfState::SecSpi.index()]);
+    (p_sec_spi.is_finite() && p_sec_spi >= SP_HARD_CONFLICT_MIN_POSTERIOR)
+        .then_some(sig.cleavage_end0)
+}
+
 /// Minimum overlap (`5 aa`) for an `RM-177` `AlphaTm` slab span to govern a `PVTOPO01 v2` span.
 const RM177_SPAN_OVERLAP_MIN_AA: u16 = 5;
 
@@ -63,14 +88,14 @@ pub(crate) struct ExpressedLeaderPvTopoSummary {
 
 impl ExpressedLeaderPvTopoSummary {
     fn from_prediction(pred: &PvTopoPrediction) -> Self {
-        let sec_spi_cleavage = pred
+        let sec_spi_cleavage = validated_sec_spi_cleavage_end(pred);
+        let sorting_signal = pred
             .sorting_signal
-            .filter(|s| s.kind == TopoSortingKind::SecSpi)
-            .map(|s| s.cleavage_end0);
+            .filter(|s| s.kind != TopoSortingKind::SecSpi || sec_spi_cleavage.is_some());
         let (p_sec_spi, p_tm1, sec_spi_marginals) =
             extract_nterm_posteriors(&pred.state_posteriors);
         Self {
-            sorting_signal: pred.sorting_signal,
+            sorting_signal,
             cleavage_end0: sec_spi_cleavage,
             p_sec_spi,
             p_tm1,
@@ -123,16 +148,20 @@ impl PvTopoSpineCache {
         let offset = usize::from(cargo_offset_in_eval);
         let eval_len_u16 = u16::try_from(eval_len).unwrap_or(u16::MAX);
 
-        let sorting_signal = pred.sorting_signal.and_then(|sig| {
-            let shifted_end = sig
-                .cleavage_end0
-                .saturating_add(cargo_offset_in_eval)
-                .min(eval_len_u16);
-            (shifted_end > cargo_offset_in_eval).then_some(PvTopoSortingSignal {
-                kind: sig.kind,
-                cleavage_end0: shifted_end,
-            })
-        });
+        let gated_sec_spi = validated_sec_spi_cleavage_end(pred);
+        let sorting_signal = pred
+            .sorting_signal
+            .filter(|s| s.kind != TopoSortingKind::SecSpi || gated_sec_spi.is_some())
+            .and_then(|sig| {
+                let shifted_end = sig
+                    .cleavage_end0
+                    .saturating_add(cargo_offset_in_eval)
+                    .min(eval_len_u16);
+                (shifted_end > cargo_offset_in_eval).then_some(PvTopoSortingSignal {
+                    kind: sig.kind,
+                    cleavage_end0: shifted_end,
+                })
+            });
         let cleavage_end0 = sorting_signal
             .filter(|s| s.kind == TopoSortingKind::SecSpi)
             .map(|s| s.cleavage_end0);
@@ -696,9 +725,7 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo(
     let view = topo_model.view().ok()?;
     let inp = PvTopoInput::from_residues(wt_residues);
     let pred = with_tls_pvtopo_scratch(|scratch| infer_pvtopo(&view, &inp, scratch).ok())?;
-    pred.sorting_signal
-        .filter(|s| s.kind == TopoSortingKind::SecSpi)
-        .map(|s| s.cleavage_end0)
+    validated_sec_spi_cleavage_end(&pred)
 }
 
 /// Output of the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid.

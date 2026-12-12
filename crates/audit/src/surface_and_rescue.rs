@@ -2302,7 +2302,7 @@ fn is_unsliced_experimental_p3d_chain<S: VaultStorage>(
         .is_none_or(|sp| usize::from(sp.len_u16()) == atoms_len)
 }
 
-fn experimental_pdb_polymer_len(p3d: &PrecomputedCluster3d) -> usize {
+pub(crate) fn experimental_pdb_polymer_len(p3d: &PrecomputedCluster3d) -> usize {
     let internal_gaps: usize = pvault_core::types::canonicalize_polymer_gap_runs(
         &p3d.resolved_3d.ensemble.state0.gap_runs,
         p3d.atoms0.len(),
@@ -2339,6 +2339,16 @@ fn evaluate_mature_experimental_pdb_pdom_exemption<S: VaultStorage>(
     }
     let pdb_polymer_len = experimental_pdb_polymer_len(p3d);
     if pdb_polymer_len == 0 || pdb_polymer_len >= usize::from(family_p50_aa) {
+        return MaturePdbExemptionVerdict::NotEligible;
+    }
+    // INV-W11-CLEAVED-PDB-GUARD-4: Reject cleaved/split globular PDB chains (e.g., split GFP
+    // `2G2S_B` 172 aa vs `PF01353` `p50 = 211 aa` in a heteromeric complex) using an $O(1)$
+    // zero-copy predicate while preserving short mature proteolytically processed peptides
+    // (`< 60 aa`, e.g., Insulin `1BEN_A` 21 aa / `1BEN_B` 30 aa vs `PF00049` `p50 = 63 aa`).
+    if pdb_polymer_len >= 60
+        && (is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d)
+            || usize::from(family_p50_aa) >= 100)
+    {
         return MaturePdbExemptionVerdict::NotEligible;
     }
     let active_res = p3d.active_3d_residues();
@@ -2546,26 +2556,33 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     acc.surf_acc
         .push_window_surface(win_surf, &dom.residue_map, &dom.provenance_segments);
 
-    let (vetted_cofactor_contacts, verified_cofactor_spans, direct_fes_cys_construct_indices) =
-        if let Some(holo) = win_holo {
-            (
-                holo.construct_vetted_contacts,
-                holo.construct_verified_cofactor_spans,
-                holo.construct_direct_fes_cys,
-            )
-        } else {
-            (
-                shared.spine.vetted_cofactor_contacts.clone(),
-                shared.spine.verified_3d_cofactor_spans.clone(),
-                shared.spine.direct_fes_cys_construct_indices.clone(),
-            )
-        };
+    let (
+        vetted_cofactor_contacts,
+        vetted_metal_atom_contacts,
+        verified_cofactor_spans,
+        direct_fes_cys_construct_indices,
+    ) = if let Some(holo) = win_holo {
+        (
+            holo.construct_vetted_contacts,
+            holo.vetted_primary_metal_atom_contacts,
+            holo.construct_verified_cofactor_spans,
+            holo.construct_direct_fes_cys,
+        )
+    } else {
+        (
+            shared.spine.vetted_cofactor_contacts.clone(),
+            shared.spine.vetted_primary_metal_atom_contacts.clone(),
+            shared.spine.verified_3d_cofactor_spans.clone(),
+            shared.spine.direct_fes_cys_construct_indices.clone(),
+        )
+    };
     let projected = ProjectedDomain3d {
         topology: dom.topology,
         residue_map: dom.residue_map,
         template: dom.p3d,
         projection: dom.proj,
         vetted_cofactor_contacts,
+        vetted_metal_atom_contacts,
         verified_cofactor_spans,
         direct_fes_cys_construct_indices,
         provenance_segments: dom.provenance_segments,

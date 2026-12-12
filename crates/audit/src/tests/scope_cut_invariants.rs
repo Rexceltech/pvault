@@ -167,6 +167,8 @@ fn make_projected_domain(
         projection,
         vetted_cofactor_contacts:
             crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
+        vetted_metal_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::empty(),
         verified_cofactor_spans: Vec::new(),
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
@@ -510,6 +512,8 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
             label: "6LU7_A".to_owned(),
         },
         aligned_cols_in_mature: 300,
+        unblended_msa_total: Some(0.4),
+        stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     };
     apply_clade_violation_cap_to_fitness_outcome(&mut fitness, &[defect]);
     if let FitnessEvalOutcome::Scored {

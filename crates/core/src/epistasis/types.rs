@@ -71,6 +71,10 @@ impl EffectClassStructuralGuards {
     pub const COVALENT_PTM_GAP: Self = Self(1 << 2);
     /// Active 3D scoring encountered a general unmodeled 3D backbone gap on a mutated site.
     pub const UNMODELED_3D_GAP: Self = Self(1 << 3);
+    /// Variant hits a catalytic / active-site residue (`Site1dFlags::ACTIVE_SITE`,
+    /// `INV-W11-DISCORDANT-3D-STABILIZING-8`), protecting catalytic stability-function knockouts
+    /// from downgrading out of `EvolutionarilyIntolerant` into `DiscordantMsa3d`.
+    pub const ACTIVE_SITE: Self = Self(1 << 4);
 
     #[inline]
     #[must_use]
@@ -116,6 +120,12 @@ impl EffectClassStructuralGuards {
 
     #[inline]
     #[must_use]
+    pub const fn with_active_site(self) -> Self {
+        self.union(Self::ACTIVE_SITE)
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn breaks_3d_disulfide(self) -> bool {
         self.contains(Self::DISULFIDE_BREAK)
     }
@@ -136,6 +146,12 @@ impl EffectClassStructuralGuards {
     #[must_use]
     pub const fn has_unmodeled_3d_gap(self) -> bool {
         self.contains(Self::UNMODELED_3D_GAP)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn hits_active_site(self) -> bool {
+        self.contains(Self::ACTIVE_SITE)
     }
 }
 
@@ -212,9 +228,13 @@ impl MutationalEffectClass {
     /// Catastrophic composite severity floor (`-2.0` bits) below which `struct3d < -1.0` transitions
     /// monotonically from `DiscordantMsa3d` into `Destabilizing3d`.
     pub const DISCORDANT_DIR_A_MIN_COMPOSITE_BITS: f32 = -2.0;
-    /// Minimum favorable apo-3D $\Delta\Delta G$ (`+0.5` nats) for ligand/catalytic-site
-    /// discordance (`Direction B`: strong MSA intolerance `< -1.0` overwhelmed by favorable 3D).
+    /// Minimum favorable apo-3D $\Delta\Delta G$ (`+0.5` nats) for Direction-B discordance when
+    /// `composite_score >= -1.0` (`msa_total < -1.0` offset by favorable 3D without locks).
     pub const DISCORDANT_DIR_B_MIN_STRUCT3D_NATS: f32 = 0.5;
+    /// Strong stabilizing 3D $\Delta\Delta G$ (`+1.0` nats) for Direction-B discordance even when
+    /// `composite_score < -1.0` (e.g., non-catalytic stabilizing suppressor `p53 N239Y`:
+    /// `struct3d_delta_e = +1.33`, `msa_delta_e = -10.79`, `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+    pub const DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS: f32 = 1.0;
 
     /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D scoring confirms
     /// thermodynamic fold destabilization (finite `struct3d_delta_e < -1.0` or pure `Pvvep3dOnly`),
@@ -262,12 +282,14 @@ impl MutationalEffectClass {
         if is_dual
             && let (Some(msa_total), Some(s3d)) = (finite_msa, finite_3d)
             && msa_total < -1.0
-            && inp.composite_score >= -1.0
         {
-            if inp.guards.hits_metal_ligand() {
+            if inp.guards.hits_metal_ligand() || inp.guards.hits_active_site() {
                 return Self::EvolutionarilyIntolerant;
             }
-            if s3d > Self::DISCORDANT_DIR_B_MIN_STRUCT3D_NATS {
+            let discordant_dir_b = (inp.composite_score >= -1.0
+                && s3d > Self::DISCORDANT_DIR_B_MIN_STRUCT3D_NATS)
+                || s3d >= Self::DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS;
+            if discordant_dir_b {
                 return Self::DiscordantMsa3d;
             }
         }
@@ -276,6 +298,7 @@ impl MutationalEffectClass {
                 Self::Destabilizing3d
             } else if inp.guards.has_unmodeled_3d_gap()
                 && !inp.guards.hits_metal_ligand()
+                && !inp.guards.hits_active_site()
                 && finite_3d.is_none()
             {
                 Self::MsaDisfavoredUnmodeled3d

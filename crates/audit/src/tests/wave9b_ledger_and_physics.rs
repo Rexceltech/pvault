@@ -184,6 +184,8 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
             scope: AuditScope::SingleConstructFull,
             valid_1d_chain_count: 1,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     assert_eq!(
@@ -821,6 +823,8 @@ fn wave9c_multimer_ledger_bijection() {
             scope: AuditScope::SingleConstructFull,
             valid_1d_chain_count: 1,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     assert_coherent(&monomer_rep, "wave9c_monomer_ledger");
@@ -848,6 +852,8 @@ fn wave9c_multimer_ledger_bijection() {
             scope: AuditScope::MultimerConstructFull,
             valid_1d_chain_count: 2,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     assert_coherent(&multimer_rep, "wave9c_multimer_buffer_mismatch");
@@ -885,6 +891,8 @@ fn wave9c_multimer_ledger_bijection() {
             scope: AuditScope::MultimerConstructFull,
             valid_1d_chain_count: 2,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     assert_coherent(&homomer_rep, "wave9c_homomer_partial_quaternary");
@@ -924,6 +932,8 @@ fn wave9c_template_caveats_ssot_parity() {
             scope: AuditScope::SingleConstructFull,
             valid_1d_chain_count: 1,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     assert_coherent(&partial_rep, "wave9c_partial_caveats_ssot");
@@ -962,6 +972,8 @@ fn wave9c_template_caveats_ssot_parity() {
             scope: AuditScope::SingleConstructFull,
             valid_1d_chain_count: 1,
             any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority:
+                crate::audit_ledger::ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
         },
     );
     assert_coherent(&lowres_rep, "wave9c_lowres_supersedes_template_caveat_skip");

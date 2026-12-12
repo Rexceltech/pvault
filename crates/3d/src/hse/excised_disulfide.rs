@@ -127,6 +127,53 @@ fn classify_broken_partner_atom(
     Some((BrokenDisulfideCause::MutatedToNonCys, Some(mutant)))
 }
 
+/// Solves canonical 1-to-1 intramolecular disulfide pairs `(atom_i, atom_j)` (`atom_i < atom_j`)
+/// across an intact native template using Petersen et al. (1999) geometry
+/// ([`evaluate_disulfide_pair_candidate`]) and optimal bipartite matching
+/// ([`solve_optimal_disulfide_matching`]).
+#[must_use]
+pub fn solve_native_template_disulfide_pairs(
+    atoms: &[BackboneResidueAtoms],
+    native_residues: &[Residue],
+    gap_runs: &[PolymerGapRun],
+    chi_frame: Option<&AnchoredTorsionFrame>,
+) -> Vec<(usize, usize)> {
+    let n = atoms.len();
+    if n < 2 || native_residues.len() < n {
+        return Vec::new();
+    }
+    let valid_chi = chi_frame.filter(|f| frame_has_authentic_sidechain_chis(f, n));
+    let mut cys_entries = Vec::new();
+    for idx in 0..n {
+        if native_residues[idx] == Residue::C && is_finite_xyz(atoms[idx].ca) {
+            let sg =
+                valid_chi.and_then(|f| try_reconstruct_cys_sg_from_frame(&atoms[idx], f, n, idx));
+            cys_entries.push(IndexedCys { atom_idx: idx, sg });
+        }
+    }
+    if cys_entries.len() < 2 {
+        return Vec::new();
+    }
+    let mut paired: Vec<Option<usize>> = vec![None; n];
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for sg_only in [true, false] {
+        if sg_only && valid_chi.is_none() {
+            continue;
+        }
+        let candidates =
+            collect_native_disulfide_candidates(atoms, gap_runs, &cys_entries, &paired, sg_only);
+        for edge in solve_optimal_disulfide_matching(&candidates) {
+            if paired[edge.atom_i].is_none() && paired[edge.atom_j].is_none() {
+                paired[edge.atom_i] = Some(edge.atom_j);
+                paired[edge.atom_j] = Some(edge.atom_i);
+                pairs.push((edge.atom_i, edge.atom_j));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
 /// Identifies modeled unpaired construct cysteines whose covalent native 3D disulfide partner in
 /// the intact template was either excised (`unmapped_atom_mask[partner] == true`) or substituted
 /// to a non-cysteine residue (`construct_residue_at_atom[partner] == Some(r != C)`).
@@ -158,39 +205,19 @@ pub fn find_excised_native_disulfide_partners(
     if !has_broken_native_cys {
         return Vec::new();
     }
-    let valid_chi = input
-        .chi_frame
-        .filter(|f| frame_has_authentic_sidechain_chis(f, n));
-    let mut cys_entries = Vec::new();
-    for idx in 0..n {
-        if input.native_residues[idx] == Residue::C && is_finite_xyz(input.atoms[idx].ca) {
-            let sg = valid_chi
-                .and_then(|f| try_reconstruct_cys_sg_from_frame(&input.atoms[idx], f, n, idx));
-            cys_entries.push(IndexedCys { atom_idx: idx, sg });
-        }
-    }
-    if cys_entries.len() < 2 {
+    let pairs = solve_native_template_disulfide_pairs(
+        input.atoms,
+        input.native_residues,
+        input.gap_runs,
+        input.chi_frame,
+    );
+    if pairs.is_empty() {
         return Vec::new();
     }
-
     let mut paired: Vec<Option<usize>> = vec![None; n];
-    for sg_only in [true, false] {
-        if sg_only && valid_chi.is_none() {
-            continue;
-        }
-        let candidates = collect_native_disulfide_candidates(
-            input.atoms,
-            input.gap_runs,
-            &cys_entries,
-            &paired,
-            sg_only,
-        );
-        for edge in solve_optimal_disulfide_matching(&candidates) {
-            if paired[edge.atom_i].is_none() && paired[edge.atom_j].is_none() {
-                paired[edge.atom_i] = Some(edge.atom_j);
-                paired[edge.atom_j] = Some(edge.atom_i);
-            }
-        }
+    for (i, j) in pairs {
+        paired[i] = Some(j);
+        paired[j] = Some(i);
     }
 
     let mut out = Vec::new();

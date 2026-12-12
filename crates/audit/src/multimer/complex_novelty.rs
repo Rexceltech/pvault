@@ -210,6 +210,90 @@ fn try_downgrade_excised_already_solved(
     true
 }
 
+fn reconcile_truncated_monomer_novelty(
+    trunc_summary: &crate::ChainEvaluatedSummary,
+    valid_summaries: &[crate::ChainEvaluatedSummary],
+    novelty_eval: &mut PdbNoveltyEvaluation,
+) {
+    let has_exp_pdb = !novelty_eval.shared_pdb_assemblies.is_empty()
+        || valid_summaries.first().is_some_and(|s| {
+            s.primary_template_source
+                .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        });
+    let top_asm = novelty_eval.shared_pdb_assemblies.first();
+    let tpl_label = top_asm
+        .map(|a| format!("PDB {}", a.pdb_id))
+        .or_else(|| {
+            valid_summaries.first().and_then(|s| {
+                let acc = s.primary_template_accession.as_deref()?;
+                let src_tag = s
+                    .primary_template_source
+                    .map_or("template", pvault_core::types::StructureSource::as_str);
+                Some(format!("{src_tag} {acc}"))
+            })
+        })
+        .unwrap_or_else(|| "experimental PDB template".to_owned());
+    // INV-W11-CLEAVED-PDB-GUARD-4: bind cleaved/split-PDB prose strictly to length-shortened
+    // truncations and the exact template named by `tpl_label`, never mislabeling intact
+    // crystals on `InteriorSseDeletion` constructs.
+    let named_tpl_is_cleaved = match trunc_summary.severe_globular_truncation {
+        crate::SevereGlobularTruncationSummary::None
+        | crate::SevereGlobularTruncationSummary::InteriorSseDeletion => false,
+        crate::SevereGlobularTruncationSummary::LengthShortenedFullLengthTemplate => top_asm
+            .is_some_and(|top| {
+                top.subunit_mappings
+                    .first()
+                    .is_some_and(|m| m.cov_target >= 85)
+            }),
+        crate::SevereGlobularTruncationSummary::LengthShortenedCleavedTemplate => {
+            if let Some(top) = top_asm {
+                let top_high_cov = top
+                    .subunit_mappings
+                    .first()
+                    .is_some_and(|m| m.cov_target >= 85);
+                let primary_matches_top = trunc_summary
+                    .primary_template_accession
+                    .as_deref()
+                    .is_some_and(|acc| {
+                        top.subunit_mappings
+                            .iter()
+                            .any(|m| m.template_accession.eq_ignore_ascii_case(acc))
+                            || acc
+                                .get(..4)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(&top.pdb_id))
+                    });
+                top_high_cov || primary_matches_top
+            } else {
+                true
+            }
+        }
+    };
+    novelty_eval.monomer_assembly_outcome = MonomerAssemblyOutcome::None;
+    if has_exp_pdb {
+        novelty_eval.novelty_status = ConstructNoveltyStatus::HomologTemplateKnown;
+        novelty_eval.novelty_note = if named_tpl_is_cleaved {
+            format!(
+                "Truncated globular construct aligns to cleaved/split fragment {tpl_label}, which does not represent the intact full-length reference fold."
+            )
+        } else {
+            format!(
+                "Truncated globular construct aligns to full-length {tpl_label}, which covers the intact reference fold rather than this severed fragment."
+            )
+        };
+    } else {
+        novelty_eval.novelty_status = ConstructNoveltyStatus::None;
+        novelty_eval.novelty_note = if named_tpl_is_cleaved {
+            format!(
+                "Truncated globular construct aligns to cleaved/split fragment {tpl_label}; severed fragment is not classified as a novel monomer."
+            )
+        } else {
+            format!(
+                "Truncated globular construct aligns to full-length {tpl_label}; severed fragment is not classified as a novel monomer."
+            )
+        };
+    }
+}
+
 pub(crate) fn reconcile_post_stage2_novelty(
     stoichiometry: crate::ComplexStoichiometryKind,
     valid_summaries: &[crate::ChainEvaluatedSummary],
@@ -233,45 +317,15 @@ pub(crate) fn reconcile_post_stage2_novelty(
         return;
     }
 
-    if valid_summaries
+    if let Some(trunc_summary) = valid_summaries
         .iter()
-        .any(|s| s.has_truncated_globular_domain)
+        .find(|s| s.severe_globular_truncation.is_severe())
         && matches!(
             novelty_eval.novelty_status,
             ConstructNoveltyStatus::AlreadySolved | ConstructNoveltyStatus::NovelMonomer
         )
     {
-        let has_exp_pdb = !novelty_eval.shared_pdb_assemblies.is_empty()
-            || valid_summaries.first().is_some_and(|s| {
-                s.primary_template_source
-                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
-            });
-        let tpl_label = novelty_eval
-            .shared_pdb_assemblies
-            .first()
-            .map(|a| format!("PDB {}", a.pdb_id))
-            .or_else(|| {
-                valid_summaries.first().and_then(|s| {
-                    let acc = s.primary_template_accession.as_deref()?;
-                    let src_tag = s
-                        .primary_template_source
-                        .map_or("template", pvault_core::types::StructureSource::as_str);
-                    Some(format!("{src_tag} {acc}"))
-                })
-            })
-            .unwrap_or_else(|| "experimental PDB template".to_owned());
-        novelty_eval.monomer_assembly_outcome = MonomerAssemblyOutcome::None;
-        if has_exp_pdb {
-            novelty_eval.novelty_status = ConstructNoveltyStatus::HomologTemplateKnown;
-            novelty_eval.novelty_note = format!(
-                "Truncated globular construct aligns to full-length {tpl_label}, which covers the intact reference fold rather than this severed fragment."
-            );
-        } else {
-            novelty_eval.novelty_status = ConstructNoveltyStatus::None;
-            novelty_eval.novelty_note = format!(
-                "Truncated globular construct aligns to full-length {tpl_label}; severed fragment is not classified as a novel monomer."
-            );
-        }
+        reconcile_truncated_monomer_novelty(trunc_summary, valid_summaries, novelty_eval);
         return;
     }
 

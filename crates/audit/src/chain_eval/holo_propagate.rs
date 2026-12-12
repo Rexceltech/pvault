@@ -21,8 +21,9 @@ use pvault_3d::math::dist_sq;
 use pvault_core::biophysics::{ApoDonorShellGeometryGrade, CofactorBayesianPosterior};
 pub(crate) use pvault_core::types::CanonicalCofactorGroup;
 use pvault_core::types::{
-    CofactorClass, CofactorCode, Construct, ConstructSpan1, FrameMask, LIGAND_MIN_DIST_UNKNOWN,
-    LigandContactEntry, P3dChainId, RawLigandChemistryDesc, RawRefSeqSegment, Residue,
+    CofactorClass, CofactorCode, Construct, ConstructSpan1, FrameMask, FrameProjection,
+    LIGAND_MIN_DIST_UNKNOWN, LigandContactEntry, ModelAtom, P3dChainId, Pos0,
+    RawLigandChemistryDesc, RawRefSeqSegment, Residue,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
@@ -348,7 +349,7 @@ impl<Space> SortedU16ContactsBuf<Space> {
         Self(Vec::new(), PhantomData)
     }
 
-    fn from_unsorted(mut raw: Vec<u16>) -> Self {
+    pub(crate) fn from_unsorted(mut raw: Vec<u16>) -> Self {
         raw.sort_unstable();
         raw.dedup();
         Self(raw, PhantomData)
@@ -2759,11 +2760,13 @@ fn merge_verified_sibling_cofactor_into_primary(
     cand: &SiblingConsensusCandidate,
     rep_p3d: &PrecomputedCluster3d,
     rep_holo: &ValidatedHoloCofactorResult,
-    construct_residues: &[Residue],
-    primary_proj: &AtomConstructProjection,
+    spec: &SiblingProstheticAugmentSpec<'_>,
     metal_occupancy: &mut OccupiedMetalConstructState,
     out: &mut ValidatedHoloCofactorResult,
 ) {
+    let construct_residues = spec.construct_residues;
+    let primary_proj = spec.primary_proj;
+    let primary_3d = spec.primary_3d;
     let Some(&rep_span_entry) = rep_holo
         .verified_cofactor_spans
         .iter()
@@ -2830,14 +2833,38 @@ fn merge_verified_sibling_cofactor_into_primary(
             out.direct_primary_verified_cofactors.push(cand.code);
         }
         metal_occupancy.mark_admitted(&cand_metal_construct_positions);
-        // Reproject sibling metal donor contacts strictly through construct space into
-        // `primary_3d.atoms0`, eliminating sibling-to-primary atom index aliasing (`INV-3`).
+        // Reproject sibling metal donor contacts into `primary_3d.atoms0`:
+        // 1. Construct-mapped donors via `primary_proj` (exact construct alignment).
+        // 2. Direct template-to-template `FrameProjection(rep_p3d -> primary_3d)` so even a
+        //    deleted metal-coordinating donor on an AFDB + holo-propagated template (e.g.,
+        //    `P18146 ΔC350`) is preserved in primary template coordinates for Stage-4
+        //    parent-frame `METAL_LIGAND` lock reconciliation (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
         let mut reprojected_primary_atoms: Vec<u16> = Vec::new();
         for &q_idx in &cand_metal_construct_positions {
             if let Some(prim_a) = primary_proj.construct_to_atom_usize(q_idx)
                 && let Ok(prim_u16) = u16::try_from(prim_a)
             {
                 reprojected_primary_atoms.push(prim_u16);
+            }
+        }
+        let rep_atoms_slice = rep_holo
+            .vetted_primary_metal_atom_contacts
+            .as_ref()
+            .as_slice();
+        let rep_res = rep_p3d.active_3d_residues();
+        let prim_res = primary_3d.active_3d_residues();
+        if !rep_atoms_slice.is_empty() && !rep_res.is_empty() && !prim_res.is_empty() {
+            let tpl_proj = FrameProjection::<ModelAtom, ModelAtom>::build(rep_res, prim_res);
+            for &rep_atom_u16 in rep_atoms_slice {
+                let rep_idx = usize::from(rep_atom_u16);
+                if let Some(rep_p0) = Pos0::<ModelAtom>::try_from_usize(rep_idx)
+                    && let Some(prim_p0) = tpl_proj.project_0based(rep_p0)
+                    && prim_p0.as_usize() < primary_3d.atoms0.len()
+                    && rep_res.get(rep_idx) == prim_res.get(prim_p0.as_usize())
+                    && let Ok(prim_u16) = u16::try_from(prim_p0.as_usize())
+                {
+                    reprojected_primary_atoms.push(prim_u16);
+                }
             }
         }
         if !reprojected_primary_atoms.is_empty() {
@@ -2850,6 +2877,7 @@ fn merge_verified_sibling_cofactor_into_primary(
 
 struct SiblingProstheticAugmentSpec<'a> {
     p3d_reader: &'a StructureVaultReader<LocalP3dMmapStorage>,
+    primary_3d: &'a PrecomputedCluster3d,
     primary_proj: &'a AtomConstructProjection,
     census: &'a SameAccessionCofactorCensus,
     policy: SiblingConsensusPolicy,
@@ -2896,8 +2924,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &cand,
                 &rep_p3d,
                 &rep_holo,
-                spec.construct_residues,
-                spec.primary_proj,
+                spec,
                 &mut metal_occupancy,
                 out,
             );
@@ -2966,6 +2993,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.augment_with_same_accession_sibling_prosthetic_cofactors(
                 &SiblingProstheticAugmentSpec {
                     p3d_reader,
+                    primary_3d,
                     primary_proj,
                     census: &census,
                     policy,
@@ -3042,6 +3070,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.augment_with_same_accession_sibling_prosthetic_cofactors(
                 &SiblingProstheticAugmentSpec {
                     p3d_reader,
+                    primary_3d: p3d_ctx,
                     primary_proj: &primary_proj,
                     census: c,
                     policy,

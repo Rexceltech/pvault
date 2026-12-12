@@ -82,7 +82,7 @@ pub use self::dto::{
 };
 pub use self::excised_disulfide::{
     BrokenDisulfideCause, BrokenNativeDisulfidePartner, ExcisedDisulfidePartnerInput,
-    find_excised_native_disulfide_partners,
+    find_excised_native_disulfide_partners, solve_native_template_disulfide_pairs,
 };
 pub use self::exposure::{
     DsspResidueContext, compute_outward_sidechain_unit_vector,

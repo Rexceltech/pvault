@@ -288,7 +288,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         cleavage_mechanism,
         primary_template_source,
         primary_template_accession,
-        has_truncated_globular_domain: false,
+        severe_globular_truncation: crate::SevereGlobularTruncationSummary::None,
         has_excised_active_site_or_disulfide: false,
         severed_pfam_domain_label: None,
         composite_pdb_domain_count: 0,

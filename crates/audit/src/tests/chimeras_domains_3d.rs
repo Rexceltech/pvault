@@ -1132,6 +1132,8 @@ fn make_projected_dom_fixture(
             template_gap_runs: Vec::new(),
         },
         vetted_cofactor_contacts: VettedCofactorContactsBuf::default(),
+        vetted_metal_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::empty(),
         verified_cofactor_spans: Vec::new(),
         direct_fes_cys_construct_indices: vec![s0 + 2],
         provenance_segments: vec![ProjectedDomainTemplateDto {

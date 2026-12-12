@@ -510,6 +510,15 @@ pub(crate) enum FitnessEvalOutcome {
         /// used by [`Self::for_cropped_span`] for non-inflating post-crop coverage projection
         /// (`INV-PR4-FITNESS-SCOPE-1`).
         aligned_cols_in_mature: u16,
+        /// Exact unblended MSA `ΔE` (bits/nats) preserved across the Stage-2 -> Stage-4 seam so
+        /// Stage-4 structural-guard reconciliation passes raw evolutionary intolerance under
+        /// `PvvepDual3dEvo` rather than blended `delta_e_indep + delta_e_epistatic` (internal;
+        /// 0 wire bytes; `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+        unblended_msa_total: Option<f32>,
+        /// Stage-2 structural guard flags (e.g., `UNMODELED_3D_GAP`) preserved across the
+        /// Stage-2 -> Stage-4 seam so Stage-4 reclassification never drops unmodeled-3D gaps
+        /// (internal; 0 wire bytes; `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+        stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
     },
     /// Explicit user-supplied `parent` failed the `>= 90.0%` identity or `>= 50%` overlap homology
     /// contract (`SYN-6`, `INV-W1B-5`, `INV-AUDIT-WRITEONLY-SINK-1`).
@@ -557,12 +566,45 @@ impl FitnessEvalOutcome {
         reference: ReferenceAnchor,
         aligned_cols_in_mature: u16,
     ) -> Self {
+        let is_3d_only =
+            summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
+        let unblended_msa_total = (!is_3d_only && summary.delta_e_indep.is_finite()).then(|| {
+            let epi = if summary.delta_e_epistatic.is_finite() {
+                summary.delta_e_epistatic
+            } else {
+                0.0
+            };
+            summary.delta_e_indep + epi
+        });
+        Self::scored_with_stage2_provenance(
+            summary,
+            reference,
+            aligned_cols_in_mature,
+            unblended_msa_total,
+            pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+        )
+    }
+
+    /// Constructs a [`Self::Scored`] outcome preserving Stage-2's unblended MSA `ΔE` and
+    /// `EffectClassStructuralGuards` across the Stage-2 -> Stage-4 seam
+    /// (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn scored_with_stage2_provenance(
+        summary: ConstructFitnessSummary,
+        reference: ReferenceAnchor,
+        aligned_cols_in_mature: u16,
+        unblended_msa_total: Option<f32>,
+        stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
+    ) -> Self {
         let verdict = FitnessVerdict::from_evaluated_summary(&summary);
         Self::Scored {
             summary: Box::new(summary),
             verdict,
             reference,
             aligned_cols_in_mature,
+            unblended_msa_total,
+            stage2_guards,
         }
     }
 

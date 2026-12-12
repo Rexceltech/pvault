@@ -27,7 +27,10 @@ pub(crate) use self::biology::{
     PredictedSpClampOutcome, ResolvedSignalPeptide, SequenceComplexityClass,
 };
 #[cfg(test)]
-pub(crate) use self::diagnostics_view::count_post_sp_mature_cysteines;
+pub(crate) use self::diagnostics_view::{
+    count_post_sp_mature_cysteines,
+    stamp_active_site_flags_on_site_track as stamp_active_site_flags_on_site_track_for_test,
+};
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
 #[cfg(test)]
@@ -92,7 +95,7 @@ use self::diagnostics_view::{
 use self::domain_cover::ChainDomainArchitecture;
 #[cfg(not(test))]
 use self::domain_cover::select_non_overlapping_domain_cover;
-use self::frames::{CargoToExpressedFrame, ExpressedSpContext};
+use self::frames::{CargoToExpressedFrame, ExpressedSpContext, ExpressedSpOrigin};
 use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
 use super::diagnostics::DiagnosticSink;
 use super::diagnostics::input_and_suite::{BatchDmsDiagOutcome, DmsWindowUnalignedOrigin};
@@ -502,19 +505,24 @@ fn extract_expressed_sp_context(
         .topology_spans
         .into_iter()
         .find(|s| s.kind == TopologySpanKind::SignalPeptide);
-    let mut has_signal_peptide = expressed_bio.has_signal_peptide || cleavage_pos.is_some();
+    let mut origin = if expressed_bio.has_signal_peptide || cleavage_pos.is_some() {
+        ExpressedSpOrigin::ExpressedNterm
+    } else {
+        ExpressedSpOrigin::None
+    };
 
-    // P0-5 / INV-SEAM-4: When an N-terminal built-in fusion (e.g., MBP-TEV-SP-Cargo) precedes a
-    // cargo-leading secretory signal peptide, `eval_chain` lacked `N_INTACT` so detect the buried
-    // leader directly on the cargo N-terminus and project it into expressed coordinates.
-    if !has_signal_peptide && frame.is_shifted() && !cargo_residues.is_empty() {
+    // P0-5 / INV-SEAM-4 / INV-W11-SP-POSTERIOR-SSOT-2: When an N-terminal built-in fusion
+    // (e.g., MBP-TEV-SP-Cargo) precedes a cargo-leading secretory signal peptide, `eval_chain`
+    // lacked `N_INTACT` so detect the buried leader directly on the cargo N-terminus and project
+    // it into expressed coordinates with `ExpressedSpOrigin::ShiftedFromCargo`.
+    if !origin.is_active() && frame.is_shifted() && !cargo_residues.is_empty() {
         let cargo_full = PolypeptideSlice::full_length(cargo_residues);
         let cargo_crop = pvault_core::biophysics::compute_soluble_core_crop_with_request(
             &pvault_core::biophysics::SolubleCoreCropRequest::new(cargo_full)
                 .with_sp_override(cargo_sp_override),
         );
         if let Some(cargo_sp_end) = cargo_crop.signal_peptide_cleavage_pos {
-            has_signal_peptide = true;
+            origin = ExpressedSpOrigin::ShiftedFromCargo;
             cleavage_pos = Some(frame.shift_pos(cargo_sp_end));
             topology_span = cargo_crop
                 .topology_spans
@@ -527,7 +535,7 @@ fn extract_expressed_sp_context(
         }
     }
     ExpressedSpContext {
-        has_signal_peptide,
+        origin,
         cleavage_pos,
         topology_span,
     }
@@ -1004,7 +1012,7 @@ fn evaluate_stage4_tm_loop_and_posterior<'a>(
         || stage1
             .expressed_sp_ctx
             .as_ref()
-            .is_some_and(|c| c.has_signal_peptide);
+            .is_some_and(ExpressedSpContext::has_signal_peptide);
     let pre_rebase_tm_posterior = may_report_tm_posterior
         .then(|| {
             spine::evaluate_strongest_retained_tm_helix_posterior(
@@ -1121,7 +1129,7 @@ fn clear_active_sp_cleavage_state(
     *signal_peptide_cleavage_pos = None;
     *clamp_policy = PredictedSpClampPolicy::Retracted;
     if let Some(ctx) = sp_state.expressed_sp_ctx.as_mut() {
-        ctx.has_signal_peptide = false;
+        ctx.origin = ExpressedSpOrigin::None;
         ctx.cleavage_pos = None;
         ctx.topology_span = None;
     }
@@ -1254,9 +1262,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         PredictedSpClampPolicy,
         SignalPeptideOverride,
     ) {
+        let sp_start1 = spine
+            .core
+            .soluble_core_crop
+            .topology_spans
+            .iter()
+            .find(|ts| ts.kind == TopologySpanKind::SignalPeptide)
+            .map_or(1u16, |ts| ts.span.start_1based());
+        let sp_start0 = usize::from(sp_start1.saturating_sub(1)).min(cargo_slice.len());
         let clamp_outcome =
             if pvault_core::biophysics::detect_canonical_expression_leader_with_core(
-                cargo_slice.residues(),
+                &cargo_slice.residues()[sp_start0..],
             )
             .is_some()
             {
@@ -1265,6 +1281,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 evaluate_chain_predicted_sp_clamp(
                     frame,
                     *resolved_sp,
+                    sp_start1,
                     cargo_slice.len(),
                     pre_domak_pdom,
                     spine,
@@ -1509,6 +1526,7 @@ fn experimental_3d_starts_after_sp(
 fn evaluate_chain_predicted_sp_clamp(
     frame: CargoToExpressedFrame,
     resolved_sp: ResolvedSignalPeptide,
+    sp_start1: u16,
     cargo_len: usize,
     pre_domak_pdom: &PreDomakPdomResult,
     spine: &PrecomputedChainSpine,
@@ -1528,13 +1546,26 @@ fn evaluate_chain_predicted_sp_clamp(
         let filtered: Vec<LabeledDomainSpan> = pdom_spans
             .iter()
             .filter(|dom| {
-                !(dom.span.start_1based() <= 15 && dom.span.start_1based() < cleavage_pos.get())
+                !(dom.span.start_1based() <= sp_start1.saturating_add(14)
+                    && dom.span.start_1based() < cleavage_pos.get())
             })
             .cloned()
             .collect();
-        biology::evaluate_predicted_sp_clamp(cleavage_pos, len_u16, &filtered, &spine.core.anchors)
+        biology::evaluate_predicted_sp_clamp(
+            sp_start1,
+            cleavage_pos,
+            len_u16,
+            &filtered,
+            &spine.core.anchors,
+        )
     } else {
-        biology::evaluate_predicted_sp_clamp(cleavage_pos, len_u16, pdom_spans, &spine.core.anchors)
+        biology::evaluate_predicted_sp_clamp(
+            sp_start1,
+            cleavage_pos,
+            len_u16,
+            pdom_spans,
+            &spine.core.anchors,
+        )
     }
 }
 
@@ -1934,14 +1965,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &mut stage1.bio,
             &mut stage1.resolved_sp,
         );
-        let sp_vs_tm1_posterior =
-            resolve_probabilistic_sp_vs_tm1_evidence(input, stage1.resolved_sp);
-        let bayesian_evidence = ChainBayesianEvidence {
-            sp_vs_tm1: sp_vs_tm1_posterior,
-            strongest_tm_helix: (stage1.bio.tm_helices > 0)
-                .then_some(pre_rebase_tm_posterior)
-                .flatten(),
-        };
         let mut buf_state =
             self.evaluate_chain_neff_and_buffer_state(input, target_cid, &stage1, &stage2, &stage3);
         sync_rebased_sp_tag_into_cleavage(
@@ -1949,6 +1972,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &stage3.topology_spans,
             &mut buf_state.cleavage_profile,
         );
+        let sp_vs_tm1_posterior = resolve_probabilistic_sp_vs_tm1_evidence(
+            input,
+            stage1.resolved_sp,
+            stage1.expressed_sp_ctx.as_ref(),
+            &stage3.topology_spans,
+            &buf_state.cleavage_profile,
+        );
+        let bayesian_evidence = ChainBayesianEvidence {
+            sp_vs_tm1: sp_vs_tm1_posterior,
+            strongest_tm_helix: (stage1.bio.tm_helices > 0)
+                .then_some(pre_rebase_tm_posterior)
+                .flatten(),
+        };
         let hoisted = stage2.anchor.take_hoisted_tuple();
         let (domains_and_linkers, motifs, ig_class) = Self::resolve_domains_and_motifs_phase_c(
             domains_state,
@@ -2323,15 +2359,31 @@ pub(crate) struct AlignedCoreMutationEvents {
     pub(crate) has_internal_deletion: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn emit_expressed_aligned_core_mutation_events(
     expressed: &[Residue],
     parent: &[Residue],
 ) -> AlignedCoreMutationEvents {
+    extract_aligned_core_and_parent_edits(expressed, parent).0
+}
+
+/// Maximum short terminal deletion length (`15 aa`) included in parent-frame structural-guard
+/// reconciliation so terminal catalytic/metal/disulfide deletions are protected without treating
+/// cleaved signal peptides (`>= 16 aa`) or whole-domain crops as point knockouts.
+const MAX_SHORT_TERMINAL_GUARD_DEL_AA: usize = 15;
+
+/// Extracts both construct-frame mutation events (for `site_track`) and parent-frame 0-based
+/// substituted/deleted positions (`parent_mut_or_del_pos0`) from a single bidirectional
+/// `FrameProjection(expressed <-> parent)` (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
+fn extract_aligned_core_and_parent_edits(
+    expressed: &[Residue],
+    parent: &[Residue],
+) -> (AlignedCoreMutationEvents, Vec<usize>) {
     use pvault_core::epistasis::ConstructMutationEvent;
-    use pvault_core::types::{Construct, FrameProjection, Pos0};
+    use pvault_core::types::{FrameProjection, Pos0};
 
     if expressed.is_empty() || parent.is_empty() {
-        return AlignedCoreMutationEvents::default();
+        return (AlignedCoreMutationEvents::default(), Vec::new());
     }
     let proj = FrameProjection::<Construct, Construct>::build(expressed, parent);
     let mut first_q0: Option<usize> = None;
@@ -2345,11 +2397,14 @@ pub(crate) fn emit_expressed_aligned_core_mutation_events(
         }
     }
     let Some(start_q0) = first_q0 else {
-        return AlignedCoreMutationEvents::default();
+        return (AlignedCoreMutationEvents::default(), Vec::new());
     };
     let mut events = Vec::new();
+    let mut parent_mut_or_del_pos0 = Vec::new();
     let mut has_internal_deletion = false;
     let mut prev_aligned: Option<(usize, usize)> = None;
+    let mut first_p0: Option<usize> = None;
+    let mut last_p0: usize = 0;
     let mut pending_ins_len = 0usize;
     for (q0, &expr_res) in expressed
         .iter()
@@ -2361,6 +2416,10 @@ pub(crate) fn emit_expressed_aligned_core_mutation_events(
             pending_ins_len = pending_ins_len.saturating_add(1);
             continue;
         };
+        if first_p0.is_none() {
+            first_p0 = Some(p0);
+        }
+        last_p0 = p0;
         if pending_ins_len > 0 {
             if let Some((prev_q0, _)) = prev_aligned
                 && let (Ok(after_pos1), Ok(inserted_len)) = (
@@ -2379,25 +2438,232 @@ pub(crate) fn emit_expressed_aligned_core_mutation_events(
             && p0 > prev_p0.saturating_add(1)
         {
             has_internal_deletion = true;
+            parent_mut_or_del_pos0.extend((prev_p0 + 1)..p0);
         }
         if let Some(&parent_res) = parent.get(p0)
             && expr_res != parent_res
             && let Some(pos1) = ConstructPos1::try_from_usize(q0.saturating_add(1))
         {
             events.push(ConstructMutationEvent::Sub { pos1 });
+            parent_mut_or_del_pos0.push(p0);
         }
         prev_aligned = Some((q0, p0));
     }
-    AlignedCoreMutationEvents {
-        events,
-        has_internal_deletion,
+    if let Some(fp0) = first_p0 {
+        if fp0 > 0 && fp0 <= MAX_SHORT_TERMINAL_GUARD_DEL_AA {
+            parent_mut_or_del_pos0.extend(0..fp0);
+        }
+        let tail_del = parent.len().saturating_sub(last_p0.saturating_add(1));
+        if tail_del > 0 && tail_del <= MAX_SHORT_TERMINAL_GUARD_DEL_AA {
+            parent_mut_or_del_pos0.extend((last_p0 + 1)..parent.len());
+        }
     }
+    parent_mut_or_del_pos0.sort_unstable();
+    parent_mut_or_del_pos0.dedup();
+    (
+        AlignedCoreMutationEvents {
+            events,
+            has_internal_deletion,
+        },
+        parent_mut_or_del_pos0,
+    )
 }
 
-/// Pure reconciliation kernel shared by [`reconcile_single_construct_covalent_ptm_gap`] and unit
-/// tests: updates `summary` and `verdict` in lockstep when aligned substitutions hit
-/// `COVALENT_PTM_CHROMOPHORE` without erasing finite `struct3d_delta_e` across internal deletions
-/// or mixed non-chromophore edits (`A6`, `INV-W4A-3`).
+/// Projects substituted and deleted `explicit_parent` positions directly onto Stage-3 admitted
+/// template intramolecular disulfides, coordinating metal/heme/Fe-S template contacts (strictly
+/// excluding organic inhibitors/substrates per `INV-CORE-METAL-INHIBITOR-ISO-4`), and parent-frame
+/// catalytic/PROSITE active-site spans (applying `INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9`'s
+/// structural-disulfide partner guard) (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
+pub(crate) fn collect_parent_frame_template_structural_guards(
+    parent: &[Residue],
+    parent_mut_or_del_pos0: &[usize],
+    domains: &[crate::structural_model::ProjectedDomain3d],
+) -> pvault_core::epistasis::EffectClassStructuralGuards {
+    use pvault_core::epistasis::EffectClassStructuralGuards;
+    use pvault_core::types::{FrameProjection, ModelAtom};
+
+    if parent.is_empty() || parent_mut_or_del_pos0.is_empty() {
+        return EffectClassStructuralGuards::EMPTY;
+    }
+    let mut guards = EffectClassStructuralGuards::EMPTY;
+    let mut parent_disulfide_partner: Vec<Option<usize>> = vec![None; parent.len()];
+
+    for dom in domains {
+        let tpl_res = dom.template.active_3d_residues();
+        if tpl_res.is_empty() || dom.template.atoms0.is_empty() {
+            continue;
+        }
+        let p2t = FrameProjection::<Construct, ModelAtom>::build(parent, tpl_res);
+
+        // 1. Admitted template intramolecular disulfide bonds (catches single-Cys, double-Cys,
+        //    and Cys-deletion knockouts identically to batch mode).
+        let ss_pairs = pvault_3d::hse::solve_native_template_disulfide_pairs(
+            &dom.template.atoms0,
+            tpl_res,
+            &dom.projection.template_gap_runs,
+            Some(&dom.template.resolved_3d.ensemble.state0),
+        );
+        for (atom_i, atom_j) in ss_pairs {
+            let pi_opt = p2t
+                .project_back_raw_0based(atom_i)
+                .map(pvault_core::types::Pos0::as_usize);
+            let pj_opt = p2t
+                .project_back_raw_0based(atom_j)
+                .map(pvault_core::types::Pos0::as_usize);
+            if let (Some(pi), Some(pj)) = (pi_opt, pj_opt)
+                && parent.get(pi) == Some(&Residue::C)
+                && parent.get(pj) == Some(&Residue::C)
+            {
+                parent_disulfide_partner[pi] = Some(pj);
+                parent_disulfide_partner[pj] = Some(pi);
+            }
+            for p_opt in [pi_opt, pj_opt] {
+                if let Some(p0) = p_opt
+                    && parent.get(p0) == Some(&Residue::C)
+                    && parent_mut_or_del_pos0.binary_search(&p0).is_ok()
+                {
+                    guards = guards.with_disulfide_break();
+                }
+            }
+        }
+
+        // 2. Coordinating metal/heme/Fe-S template contacts ONLY (strictly forbidding
+        //    `vetted_cofactor_contacts` per `INV-CORE-METAL-INHIBITOR-ISO-4`).
+        for &atom_u16 in dom.vetted_metal_atom_contacts.as_ref().as_slice() {
+            if let Some(p0) = p2t
+                .project_back_raw_0based(usize::from(atom_u16))
+                .map(pvault_core::types::Pos0::as_usize)
+                && parent_mut_or_del_pos0.binary_search(&p0).is_ok()
+            {
+                guards = guards.with_metal_ligand();
+                break;
+            }
+        }
+    }
+
+    // 3. Parent-frame catalytic / PROSITE active-site spans (applying the exact
+    //    `INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9` structural-disulfide exclusion).
+    let parent_motifs = pvault_query::prosite::scan_sequence_motifs(
+        PolypeptideSlice::full_length(parent),
+        None,
+        false,
+    );
+    for m in &parent_motifs {
+        if !diagnostics_view::is_catalytic_or_prosite_active_site_motif(m) {
+            continue;
+        }
+        for &sp in &m.spans {
+            let s0 = usize::from(sp.start_1based().saturating_sub(1));
+            let e0 = usize::from(sp.end_1based()).min(parent.len());
+            for &p0 in parent_mut_or_del_pos0 {
+                if p0 >= s0 && p0 < e0 {
+                    let is_structural_disulfide_outside_motif = parent_disulfide_partner[p0]
+                        .is_some_and(|partner0| partner0 < s0 || partner0 >= e0);
+                    if !is_structural_disulfide_outside_motif {
+                        guards = guards.with_active_site();
+                        break;
+                    }
+                }
+            }
+            if guards.hits_active_site() {
+                break;
+            }
+        }
+        if guards.hits_active_site() {
+            break;
+        }
+    }
+    guards
+}
+
+/// Cohesive immutable input bundle for [`reconcile_single_construct_structural_guards_core`].
+pub(crate) struct SingleConstructGuardReconcileInput<'a> {
+    pub(crate) expressed: &'a [Residue],
+    pub(crate) parent: &'a [Residue],
+    pub(crate) site_track: &'a pvault_core::epistasis::PerResidue3dSiteTrack,
+    pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
+    pub(crate) unblended_msa_total: Option<f32>,
+    pub(crate) stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
+}
+
+/// Pure reconciliation kernel shared by [`reconcile_single_construct_covalent_ptm_gap_core`] and
+/// Stage-4 [`reconcile_single_construct_structural_guards`] (`A6`, `INV-W4A-3`,
+/// `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+pub(crate) fn reconcile_single_construct_structural_guards_core(
+    inp: &SingleConstructGuardReconcileInput<'_>,
+    summary: &mut pvault_core::epistasis::ConstructFitnessSummary,
+    verdict: &mut outcomes::FitnessVerdict,
+) {
+    use pvault_core::epistasis::{
+        EffectClassStructuralGuards, FitnessSource, MutationalEffectClass,
+        MutationalEffectClassInput, Site1dFlags, apply_3d_disulfide_break_penalty,
+    };
+
+    if summary.mutated_positions == 0 {
+        return;
+    }
+    let (core_muts, parent_mut_or_del_pos0) =
+        extract_aligned_core_and_parent_edits(inp.expressed, inp.parent);
+    let site_track_guards = if !inp.site_track.is_empty() && !core_muts.events.is_empty() {
+        inp.site_track.extract_structural_guards_for_events(
+            &core_muts.events,
+            inp.expressed.len(),
+            0,
+            inp.expressed.len(),
+        )
+    } else {
+        EffectClassStructuralGuards::EMPTY
+    };
+    let parent_template_guards = collect_parent_frame_template_structural_guards(
+        inp.parent,
+        &parent_mut_or_del_pos0,
+        inp.domains,
+    );
+    let guards = inp
+        .stage2_guards
+        .union(site_track_guards)
+        .union(parent_template_guards);
+    if !guards.breaks_3d_disulfide()
+        && !guards.hits_covalent_ptm_gap()
+        && !guards.hits_metal_ligand()
+        && !guards.hits_active_site()
+    {
+        return;
+    }
+    if guards.hits_covalent_ptm_gap()
+        && !core_muts.has_internal_deletion
+        && !inp.site_track.is_empty()
+        && !core_muts.events.is_empty()
+        && inp.site_track.all_events_hit_site_flag_aligned(
+            &core_muts.events,
+            inp.expressed.len(),
+            0,
+            inp.expressed.len(),
+            Site1dFlags::COVALENT_PTM_CHROMOPHORE,
+        )
+    {
+        summary.struct3d_delta_e = None;
+    }
+    if guards.breaks_3d_disulfide() {
+        summary.delta_e_total = apply_3d_disulfide_break_penalty(summary.delta_e_total);
+    }
+    let fitness_source = summary
+        .fitness_source
+        .unwrap_or(FitnessSource::AnalyticalMsaFallback);
+    summary.effect_class = Some(MutationalEffectClass::classify(
+        MutationalEffectClassInput {
+            composite_score: summary.delta_e_total,
+            msa_total_delta_e: inp.unblended_msa_total,
+            struct3d_delta_e: summary.struct3d_delta_e,
+            fitness_source,
+            guards,
+        },
+    ));
+    *verdict = outcomes::FitnessVerdict::from_evaluated_summary(summary);
+}
+
+/// Pure reconciliation kernel retained for existing `CovalentPtmGap` unit tests (`A6`, `INV-W4A-3`).
+#[cfg(test)]
 pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
     expressed: &[Residue],
     parent: &[Residue],
@@ -2405,41 +2671,10 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
     summary: &mut pvault_core::epistasis::ConstructFitnessSummary,
     verdict: &mut outcomes::FitnessVerdict,
 ) {
-    use pvault_core::epistasis::{
-        FitnessSource, MutationalEffectClass, MutationalEffectClassInput, Site1dFlags,
-    };
-
-    if site_track.is_empty() || summary.mutated_positions == 0 {
-        return;
-    }
-    let core_muts = emit_expressed_aligned_core_mutation_events(expressed, parent);
-    if core_muts.events.is_empty() {
-        return;
-    }
-    let guards = site_track.extract_structural_guards_for_events(
-        &core_muts.events,
-        expressed.len(),
-        0,
-        expressed.len(),
-    );
-    if !guards.hits_covalent_ptm_gap() {
-        return;
-    }
-    if !core_muts.has_internal_deletion
-        && site_track.all_events_hit_site_flag_aligned(
-            &core_muts.events,
-            expressed.len(),
-            0,
-            expressed.len(),
-            Site1dFlags::COVALENT_PTM_CHROMOPHORE,
-        )
-    {
-        summary.struct3d_delta_e = None;
-    }
     let fitness_source = summary
         .fitness_source
-        .unwrap_or(FitnessSource::AnalyticalMsaFallback);
-    let msa_total_delta_e = (fitness_source != FitnessSource::Pvvep3dOnly
+        .unwrap_or(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback);
+    let msa_total = (fitness_source != pvault_core::epistasis::FitnessSource::Pvvep3dOnly
         && summary.delta_e_indep.is_finite())
     .then(|| {
         let epi = if summary.delta_e_epistatic.is_finite() {
@@ -2449,40 +2684,52 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
         };
         summary.delta_e_indep + epi
     });
-    summary.effect_class = Some(MutationalEffectClass::classify(
-        MutationalEffectClassInput {
-            composite_score: summary.delta_e_total,
-            msa_total_delta_e,
-            struct3d_delta_e: summary.struct3d_delta_e,
-            fitness_source,
-            guards,
+    reconcile_single_construct_structural_guards_core(
+        &SingleConstructGuardReconcileInput {
+            expressed,
+            parent,
+            site_track,
+            domains: &[],
+            unblended_msa_total: msa_total,
+            stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
         },
-    ));
-    *verdict = outcomes::FitnessVerdict::from_evaluated_summary(summary);
+        summary,
+        verdict,
+    );
 }
 
-/// Reconciles single-construct (`parent + sequence`) `CovalentPtmGap` classification against the
-/// expressed-construct-frame [`pvault_core::epistasis::PerResidue3dSiteTrack`] using the exact
-/// shared `extract_structural_guards_for_events` helper and refreshing [`outcomes::FitnessVerdict`]
-/// in lockstep (`A6`, `INV-W4A-3`).
-fn reconcile_single_construct_covalent_ptm_gap(
+/// Reconciles single-construct (`parent + sequence`) structural guards (`ACTIVE_SITE`,
+/// `DISULFIDE_BREAK`, `METAL_LIGAND`, `COVALENT_PTM_GAP`, preserved `UNMODELED_3D_GAP`) against
+/// both the expressed-frame `site_track` and parent-frame template/motif facts, refreshing
+/// [`outcomes::FitnessVerdict`] in lockstep (`A6`, `INV-W4A-3`,
+/// `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+fn reconcile_single_construct_structural_guards(
     input: &SingleChainAuditInput<'_>,
-    site_track: &pvault_core::epistasis::PerResidue3dSiteTrack,
+    structural_model: &ChainStructuralModel,
     fitness_outcome: &mut FitnessEvalOutcome,
 ) {
     let Some(explicit_parent) = input.explicit_parent else {
         return;
     };
     let FitnessEvalOutcome::Scored {
-        summary, verdict, ..
+        summary,
+        verdict,
+        unblended_msa_total,
+        stage2_guards,
+        ..
     } = fitness_outcome
     else {
         return;
     };
-    reconcile_single_construct_covalent_ptm_gap_core(
-        &input.expressed_chain.residues,
-        &explicit_parent.residues,
-        site_track,
+    reconcile_single_construct_structural_guards_core(
+        &SingleConstructGuardReconcileInput {
+            expressed: &input.expressed_chain.residues,
+            parent: &explicit_parent.residues,
+            site_track: &structural_model.site_track,
+            domains: &structural_model.domains,
+            unblended_msa_total: *unblended_msa_total,
+            stage2_guards: *stage2_guards,
+        },
         summary,
         verdict,
     );
@@ -2619,9 +2866,23 @@ fn assemble_stage4_chain_output(
     mut bundle: Stage4ResolvedBundle,
 ) -> SingleChainAuditOutput {
     finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
-    reconcile_single_construct_covalent_ptm_gap(
+    // INV-W11-DISCORDANT-3D-STABILIZING-8 + INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9:
+    // Stamp `Site1dFlags::ACTIVE_SITE` (excluding long-range structural disulfides) strictly
+    // BEFORE Stage-4 single-construct structural-guard reconciliation executes.
+    let active_site_shift_u16 = if input.chain.residues.len() < input.expressed_chain.residues.len()
+    {
+        u16::try_from(stage1.frame.cargo_offset0()).unwrap_or(0)
+    } else {
+        0
+    };
+    let _ = diagnostics_view::stamp_active_site_flags_on_site_track(
+        &input.spine.matched_motifs,
+        active_site_shift_u16,
+        &mut stage3.structural_model.site_track,
+    );
+    reconcile_single_construct_structural_guards(
         input,
-        &stage3.structural_model.site_track,
+        &stage3.structural_model,
         &mut stage2.fitness_outcome,
     );
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
@@ -2927,13 +3188,19 @@ pub(crate) fn fused_sp_cys_cleavage_posterior(
     (hmm.p_cleaved_before(pos1) * scale).clamp(0.0, 1.0)
 }
 
-/// Resolves the probabilistic `SP-vs-TM1` posterior strictly for non-retracted signal-peptide
-/// evaluations (`INV-AUDIT-BAYESIAN-CALIBRATION-1`, `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+/// Resolves the probabilistic `SP-vs-TM1` posterior strictly for non-retracted, non-canonical
+/// signal-peptide evaluations in the exact coordinate frame where the active SP originated
+/// (`INV-AUDIT-BAYESIAN-CALIBRATION-1`, `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`,
+/// `INV-W11-SP-POSTERIOR-SSOT-2`).
 fn resolve_probabilistic_sp_vs_tm1_evidence(
     input: &SingleChainAuditInput<'_>,
     resolved_sp: ResolvedSignalPeptide,
+    expressed_sp_ctx: Option<&ExpressedSpContext>,
+    topology_spans: &[TopologySpanDto],
+    cleavage_profile: &CleavageMatureProfileDto,
 ) -> Option<pvault_core::biophysics::NTermSpVsTm1Posterior> {
     if input.chain_kind != EvaluatedChainKind::FullProtein
+        || cleavage_profile.canonical_leader.is_some()
         || pvault_core::biophysics::detect_canonical_expression_leader_with_core(
             &input.expressed_chain.residues,
         )
@@ -2942,7 +3209,8 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
         return None;
     }
     if let Some(pvtopo) = input.spine.pvtopo.as_ref() {
-        let use_expressed = input.expressed_chain.residues != input.chain.residues;
+        let use_expressed =
+            expressed_sp_ctx.is_some_and(|ctx| ctx.origin == ExpressedSpOrigin::ExpressedNterm);
         let sp_post = pvtopo.sp_vs_tm1_posterior(use_expressed);
         let raw_has_sp = if use_expressed {
             pvtopo
@@ -2957,8 +3225,20 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
                 || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
         return (!sp_retracted_or_blocked).then_some(sp_post);
     }
+    let sp_start0 = if resolved_sp.is_active() {
+        topology_spans
+            .iter()
+            .find(|ts| ts.kind == TopologySpanKind::SignalPeptide)
+            .map_or(0usize, |ts| {
+                usize::from(ts.span.start_1based().saturating_sub(1))
+            })
+            .min(input.expressed_chain.residues.len())
+    } else {
+        0usize
+    };
+    let sp_slice = PolypeptideSlice::full_length(&input.expressed_chain.residues[sp_start0..]);
     let sp_bundle = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-        input.expressed_chain.as_polypeptide_slice(),
+        sp_slice,
         SignalPeptideOverride::Predicted,
     );
     let hmm_resolved = sp_bundle.resolved;
@@ -2983,7 +3263,7 @@ fn reconcile_rebased_expressed_sp(
     let Some(sp_ctx) = expressed_sp_ctx else {
         return;
     };
-    if sp_ctx.has_signal_peptide {
+    if sp_ctx.has_signal_peptide() {
         bio.has_signal_peptide = true;
         let rebased_tm = topology_spans
             .iter()
@@ -3005,16 +3285,14 @@ fn sync_rebased_sp_tag_into_cleavage(
     topology_spans: &[TopologySpanDto],
     cleavage_profile: &mut CleavageMatureProfileDto,
 ) {
-    if resolved_sp.is_active()
-        && let Some(sp_span) = topology_spans
+    cleavage_profile
+        .detected_tags
+        .retain(|t| t.kind != pvault_core::biophysics::TerminalTagKind::SignalPeptide);
+    if let ResolvedSignalPeptide::Active { cleavage_pos } = resolved_sp {
+        let sp_span = topology_spans
             .iter()
             .find(|ts| ts.kind == TopologySpanKind::SignalPeptide)
-            .map(|ts| ts.span)
-        && !cleavage_profile
-            .detected_tags
-            .iter()
-            .any(|t| t.kind == pvault_core::biophysics::TerminalTagKind::SignalPeptide)
-    {
+            .map_or_else(|| ConstructSpan1::prefix_to(cleavage_pos), |ts| ts.span);
         cleavage_profile
             .detected_tags
             .push(pvault_core::biophysics::DetectedTerminalTagDto {

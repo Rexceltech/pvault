@@ -192,6 +192,7 @@ define_closed_code_enum! {
             ExcisedMetalOrCatalyticSite => ("EXCISED_METAL_OR_CATALYTIC_SITE", ChemicalLiability),
             HostExpressionIncompatibility => ("HOST_EXPRESSION_INCOMPATIBILITY", TopologyAndIntent),
             InternalStopCodon => ("INTERNAL_STOP_CODON", InputValidation),
+            InternalTagProteaseCollision => ("INTERNAL_TAG_PROTEASE_COLLISION", CleavageAndTermini),
             InvalidSequenceInput => ("INVALID_SEQUENCE_INPUT", InputValidation),
             MisorderedTagBeforeSignalPeptide => ("MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE", TopologyAndIntent),
             MultimerCompartmentConflict => ("MULTIMER_COMPARTMENT_CONFLICT", MultimerCoEvolution),
@@ -304,7 +305,7 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditConflictCode::ALL.len(), 26);
+        assert_eq!(AuditConflictCode::ALL.len(), 27);
         assert_eq!(AuditObservationCode::ALL.len(), 41);
         assert_eq!(AuditSkippedCode::ALL.len(), 19);
         assert!(
@@ -362,6 +363,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 86);
+        assert_eq!(seen.len(), 87);
     }
 }

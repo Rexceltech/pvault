@@ -1811,6 +1811,8 @@ fn make_tradeoff_fit(
         verdict,
         reference,
         aligned_cols_in_mature: 306,
+        unblended_msa_total: None,
+        stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     }
 }
 
@@ -6380,6 +6382,8 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
         verdict: FitnessVerdict::NeutralOrBeneficial,
         reference: ref_anchor,
         aligned_cols_in_mature: 86,
+        unblended_msa_total: Some(0.0),
+        stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     };
     let has_destab_obs = |outcome: &FitnessEvalOutcome| {
         let mut sink = DiagnosticSink::default();
@@ -6452,6 +6456,8 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
             label: "P01308".to_owned(),
         },
         aligned_cols_in_mature: 86,
+        unblended_msa_total: Some(0.0),
+        stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     };
     assert!(!has_destab_obs(&desync));
 }
