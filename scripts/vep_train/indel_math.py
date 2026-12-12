@@ -197,11 +197,6 @@ def compute_indel_hmm_simplex_loss_torch(
     ok_dd = base_ok & bit_dd & fin_dd
     ok_ii = base_ok & bit_ii & fin_ii
 
-    any_valid = bool((ok_both_m | ok_only_md | ok_only_mi | ok_dd | ok_ii).any())
-    if not any_valid:
-        z = _zero_grad_scalar(logits32)
-        return z, z, torch.zeros((), device=logits32.device, dtype=torch.float32)
-
     sx = indel_transition_simplex_torch(logits32)
     z_zero = torch.zeros_like(sx["z_md"])
 
@@ -287,13 +282,6 @@ def compute_unified_mdi_1site_indel_loss_torch(
     del_mask = both_m_obs & deep_ok & wt_valid
     ins_mask = both_m_obs & bit_ii & fin_ii
 
-    has_del = bool(del_mask.any())
-    has_ins = bool(ins_mask.any())
-    zero_f = torch.zeros((), device=logits32.device, dtype=torch.float32)
-    if (not has_del) and (not has_ins):
-        zg = _zero_grad_scalar(logits32) + _zero_grad_scalar(cond32)
-        return zg, zg, zero_f, zg, zero_f
-
     sx = indel_transition_simplex_torch(logits32)
     t_eps = float(target_hmm_eps)
     q_mm_tgt, q_md_tgt, q_mi_tgt = project_m_simplex_targets_torch(
@@ -303,52 +291,42 @@ def compute_unified_mdi_1site_indel_loss_torch(
         open_floor=t_eps,
     )
 
-    del_loss: Tensor | None = None
-    del_loss_sum = zero_f
-    del_cnt = zero_f
-    if has_del:
-        safe_wt = torch.where(wt_valid, wt_aa, torch.zeros_like(wt_aa))
-        wt_cond_wt = torch.gather(cond32, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
-        c_site_pred_nats = wt_cond_wt - cond32.mean(dim=-1)
+    # Branchless deletion 1-site SmoothL1 (zero host-GPU sync / zero torch.compile graph breaks)
+    safe_wt = torch.where(wt_valid, wt_aa, torch.zeros_like(wt_aa))
+    wt_cond_wt = torch.gather(cond32, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+    c_site_pred_nats = wt_cond_wt - cond32.mean(dim=-1)
 
-        deep_aa_safe = torch.where(
-            (wt_valid & deep_ok).unsqueeze(-1),
-            deep_aa_raw.to(torch.float32),
-            torch.full_like(deep_aa_raw, 1.0 / float(NUM_AA_CHANNELS), dtype=torch.float32),
-        ).clamp(float(target_deep_eps), 1.0)
-        log_deep_all = torch.log(deep_aa_safe)
-        log_deep_wt = torch.gather(log_deep_all, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
-        c_site_tgt_nats = log_deep_wt - log_deep_all.mean(dim=-1)
+    deep_aa_safe = torch.where(
+        (wt_valid & deep_ok).unsqueeze(-1),
+        deep_aa_raw.to(torch.float32),
+        torch.full_like(deep_aa_raw, 1.0 / float(NUM_AA_CHANNELS), dtype=torch.float32),
+    ).clamp(float(target_deep_eps), 1.0)
+    log_deep_all = torch.log(deep_aa_safe)
+    log_deep_wt = torch.gather(log_deep_all, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+    c_site_tgt_nats = log_deep_wt - log_deep_all.mean(dim=-1)
 
-        pred_del_lo = (sx["log_p_md"] - sx["log_p_mm"]) - c_site_pred_nats
-        tgt_del_lo = (torch.log(q_md_tgt) - torch.log(q_mm_tgt)) - c_site_tgt_nats
-        del_lmap = F.smooth_l1_loss(pred_del_lo, tgt_del_lo.detach(), beta=1.0, reduction="none")
-        df = del_mask.to(torch.float32)
-        del_loss_sum = (del_lmap * df).sum()
-        del_cnt = df.sum()
-        del_loss = del_loss_sum / del_cnt.clamp_min(1.0)
+    pred_del_lo = (sx["log_p_md"] - sx["log_p_mm"]) - c_site_pred_nats
+    tgt_del_lo = (torch.log(q_md_tgt) - torch.log(q_mm_tgt)) - c_site_tgt_nats
+    del_lmap = F.smooth_l1_loss(pred_del_lo, tgt_del_lo.detach(), beta=1.0, reduction="none")
+    df = del_mask.to(torch.float32)
+    del_loss_sum = (del_lmap * df).sum()
+    del_cnt = df.sum()
+    del_loss = del_loss_sum / del_cnt.clamp_min(1.0)
 
-    ins_loss: Tensor | None = None
-    ins_loss_sum = zero_f
-    ins_cnt = zero_f
-    if has_ins:
-        pred_ins_lo = sx["log_p_mi"] + sx["log_p_im"] - sx["log_p_mm"]
-        half = torch.full_like(raw32[..., 3], 0.5)
-        p_ii_tgt = torch.where(ins_mask, raw32[..., 3], half).clamp(t_eps, 1.0 - t_eps)
-        tgt_ins_lo = torch.log(q_mi_tgt) + torch.log(1.0 - p_ii_tgt) - torch.log(q_mm_tgt)
-        ins_lmap = F.smooth_l1_loss(pred_ins_lo, tgt_ins_lo.detach(), beta=1.0, reduction="none")
-        inf = ins_mask.to(torch.float32)
-        ins_loss_sum = (ins_lmap * inf).sum()
-        ins_cnt = inf.sum()
-        ins_loss = ins_loss_sum / ins_cnt.clamp_min(1.0)
+    # Branchless insertion 1-site SmoothL1 (zero `- c_junc`, zero host-GPU sync)
+    pred_ins_lo = sx["log_p_mi"] + sx["log_p_im"] - sx["log_p_mm"]
+    half = torch.full_like(raw32[..., 3], 0.5)
+    p_ii_tgt = torch.where(ins_mask, raw32[..., 3], half).clamp(t_eps, 1.0 - t_eps)
+    tgt_ins_lo = torch.log(q_mi_tgt) + torch.log(1.0 - p_ii_tgt) - torch.log(q_mm_tgt)
+    ins_lmap = F.smooth_l1_loss(pred_ins_lo, tgt_ins_lo.detach(), beta=1.0, reduction="none")
+    inf = ins_mask.to(torch.float32)
+    ins_loss_sum = (ins_lmap * inf).sum()
+    ins_cnt = inf.sum()
+    ins_loss = ins_loss_sum / ins_cnt.clamp_min(1.0)
 
-    if del_loss is not None and ins_loss is not None:
-        combined = 0.5 * (del_loss + ins_loss)
-    elif del_loss is not None:
-        combined = del_loss
-    else:
-        assert ins_loss is not None
-        combined = ins_loss
+    has_del_f = (del_cnt > 0.0).to(torch.float32)
+    has_ins_f = (ins_cnt > 0.0).to(torch.float32)
+    combined = (del_loss * has_del_f + ins_loss * has_ins_f) / (has_del_f + has_ins_f).clamp_min(1.0)
     return combined, del_loss_sum, del_cnt, ins_loss_sum, ins_cnt
 
 
