@@ -369,18 +369,10 @@ impl CompartmentHintClass {
         if !flags.is_non_empty() {
             return Self::Empty;
         }
-        let has_extra = flags.contains(F::SECRETED | F::PERIPLASM);
-        let has_mem = flags.contains(
-            F::PLASMA_MEMBRANE
-                | F::OTHER_MEMBRANE
-                | F::OUTER_MEMBRANE
-                | F::ER_GOLGI
-                | F::LYSOSOME
-                | F::SECRETORY_VESICLE_LUMEN,
-        );
-        let has_cyto = flags.contains(F::CYTOPLASM | F::INTRACELLULAR_EXPLICIT);
-        let has_organelle =
-            flags.contains(F::NUCLEUS | F::MITOCHONDRIA | F::CHLOROPLAST | F::PEROXISOME);
+        let has_extra = flags.contains(F::EXTRACELLULAR_MASK);
+        let has_mem = flags.contains(F::MEMBRANE_OR_SECRETORY_ORGANELLE_MASK);
+        let has_cyto = flags.contains(F::CYTOPLASMIC_MASK);
+        let has_organelle = flags.contains(F::INTRACELLULAR_ORGANELLE_MASK);
         if has_mem && !has_extra && !has_cyto && !has_organelle {
             Self::MembraneOrSecretoryOrganelle
         } else if has_extra && !has_mem && !has_cyto && !has_organelle {

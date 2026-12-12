@@ -22,8 +22,9 @@ use super::bayesian_luts::{
     CALIB_SECRETED_NGLYC_OOF_ECE, CALIB_SECRETED_NGLYC_TEMP, CALIB_SP_CYS_OOF_BRIER,
     CALIB_SP_CYS_OOF_ECE, CALIB_SP_CYS_TEMP, CALIB_SP_VS_TM1_OOF_BRIER, CALIB_SP_VS_TM1_OOF_ECE,
     CALIB_SP_VS_TM1_TEMP, CALIB_TM_HELIX_1D_OOF_BRIER, CALIB_TM_HELIX_1D_OOF_ECE,
-    CALIB_TM_HELIX_1D_TEMP, COFACTOR_APO_MIN_LLR, COFACTOR_APO_SCALE, COFACTOR_BASE_PRIOR_PROB,
-    COFACTOR_DONOR_SHELL_CANONICAL_LLR, COFACTOR_DONOR_SHELL_PARTIAL_LLR,
+    CALIB_TM_HELIX_1D_TEMP, CHOW_CONFIDENT_NEGATIVE_MAX_F64, CHOW_HIGH_FP_POSITIVE_MIN_F64,
+    CHOW_LOW_COST_INFO_POSITIVE_MIN_F64, COFACTOR_APO_MIN_LLR, COFACTOR_APO_SCALE,
+    COFACTOR_BASE_PRIOR_PROB, COFACTOR_DONOR_SHELL_CANONICAL_LLR, COFACTOR_DONOR_SHELL_PARTIAL_LLR,
     COFACTOR_DONOR_SHELL_REJECTED_LLR, COFACTOR_HOLO_MAX_LLR, COFACTOR_HOLO_SCALE,
     HESSA_TM1_DAMPING_LAMBDA, HESSA_TM1_LLR_CLAMP, LOOP0_SP_ESCAPE_EPS, NGLYC_3D_COIL_LLR,
     NGLYC_3D_CORE_LLR, NGLYC_3D_SS_FLANK_LLR, NGLYC_3D_SS_WITHIN_LLR, NGLYC_HSE_UP_LLR_32,
@@ -121,6 +122,8 @@ pub enum EvidenceTermKind {
     /// Auxiliary AFDB 3D membrane-bundle slab / lipid-belt corroboration outside the primary
     /// experimental template (`A9 #1`, e.g., `CYP3A4 P08684` `1TQN_A` unmodeled `1..27`).
     AfdbMembrane3dSlab = 24,
+    /// Pre-calibrated `PVTOPO01 v2` neural CRF marginal log-odds (`INV-PVTOPO-NTERM-SSOT`).
+    Pvtopo01V2Crf = 25,
 }
 
 const _: () = assert!(core::mem::size_of::<EvidenceTermKind>() == 1);
@@ -247,6 +250,240 @@ impl EvidenceTrail {
     }
 }
 
+/// Uncalibrated additive log-odds in natural log units (nats), eliminating raw-`f64` probability
+/// primitive obsession across Bayesian fusion and calibration entry points
+/// (`INV-BAYES-CALIB-SSOT-FAILCLOSED`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct RawLogOdds(f64);
+
+impl RawLogOdds {
+    /// Wraps a raw log-odds value in natural log units (nats).
+    #[inline]
+    #[must_use]
+    pub const fn new(nats: f64) -> Self {
+        Self(nats)
+    }
+
+    /// Underlying raw log-odds in nats.
+    #[inline]
+    #[must_use]
+    pub const fn nats(self) -> f64 {
+        self.0
+    }
+
+    /// Returns `true` iff the underlying log-odds is finite (`!NaN && !Inf`).
+    #[inline]
+    #[must_use]
+    pub const fn is_finite(self) -> bool {
+        self.0.is_finite()
+    }
+
+    /// Uncalibrated logistic transform $\sigma(\ell)$ (for raw telemetry/display only; NEVER feed
+    /// directly into Chow decision tiers).
+    #[inline]
+    #[must_use]
+    pub fn uncalibrated_probability(self) -> f64 {
+        sigma_f64(self.0)
+    }
+
+    /// Temperature-scaled log-odds $\ell / T$.
+    #[inline]
+    #[must_use]
+    pub const fn scale_by_temperature(self, temperature: f64) -> f64 {
+        self.0 / temperature
+    }
+}
+
+/// Closed stack-`Copy` calibrated posterior probability ADT making it structurally unrepresentable
+/// to pass an uncalibrated (`OOF_ECE > 0.08` or `CalibrationExposure::Abstained`), non-finite, or
+/// force-abstained probability into Chow (1970) decision-tier classification
+/// (`INV-BAYES-CALIB-SSOT-FAILCLOSED`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CalibratedPosterior {
+    /// Empirically calibrated probability in `[0.0, 1.0]` with its governing temperature `T > 0`.
+    Calibrated { prob: f64, temperature: f64 },
+    /// Fail-closed abstention (uncalibrated family with `OOF_ECE > 0.08`, non-finite input, or
+    /// explicit `force_abstain`).
+    Abstained,
+}
+
+impl CalibratedPosterior {
+    /// Constructs a calibrated posterior from a pre-calibrated (`T = 1.0`) log-odds value outside
+    /// the 5-family LUT table (specifically 2-state tree-BP loop sidedness fed by calibrated helix
+    /// flip probabilities), failing closed on non-finite input or `force_abstain`.
+    #[inline]
+    #[must_use]
+    pub fn from_precalibrated_log_odds(raw: RawLogOdds, force_abstain: bool) -> Self {
+        if force_abstain || !raw.is_finite() {
+            Self::Abstained
+        } else {
+            Self::Calibrated {
+                prob: sigma_f64(raw.nats()).clamp(0.0, 1.0),
+                temperature: 1.0,
+            }
+        }
+    }
+
+    /// Constructs a calibrated posterior from a pre-calibrated (`T = 1.0`) probability outside the
+    /// 5-family LUT table (specifically temperature-calibrated `PVTOPO01 v2` CRF marginals),
+    /// failing closed on non-finite input or `force_abstain`.
+    #[inline]
+    #[must_use]
+    pub fn from_precalibrated_prob(prob: f64, force_abstain: bool) -> Self {
+        if force_abstain || !prob.is_finite() {
+            Self::Abstained
+        } else {
+            Self::Calibrated {
+                prob: prob.clamp(0.0, 1.0),
+                temperature: 1.0,
+            }
+        }
+    }
+
+    /// Returns `Some(prob)` in `[0.0, 1.0]` when calibrated, or `None` when abstained.
+    #[inline]
+    #[must_use]
+    pub const fn probability(self) -> Option<f64> {
+        match self {
+            Self::Calibrated { prob, .. } => Some(prob),
+            Self::Abstained => None,
+        }
+    }
+
+    /// Returns the governing temperature `T > 0` when calibrated, or `None` when abstained.
+    #[inline]
+    #[must_use]
+    pub const fn temperature(self) -> Option<f64> {
+        match self {
+            Self::Calibrated { temperature, .. } => Some(temperature),
+            Self::Abstained => None,
+        }
+    }
+
+    /// Classifies this calibrated posterior into a Chow (1970) [`BayesianDecisionTier`],
+    /// unconditionally returning [`BayesianDecisionTier::AmbiguousAbstain`] for [`Self::Abstained`].
+    #[inline]
+    #[must_use]
+    pub fn classify_tier(self, profile: DecisionCostProfile) -> BayesianDecisionTier {
+        let Self::Calibrated { prob, .. } = self else {
+            return BayesianDecisionTier::AmbiguousAbstain;
+        };
+        if !prob.is_finite() {
+            return BayesianDecisionTier::AmbiguousAbstain;
+        }
+        let pos_min = match profile {
+            DecisionCostProfile::HighFpCostWarningOrCrop => CHOW_HIGH_FP_POSITIVE_MIN_F64,
+            DecisionCostProfile::LowCostInfoHint => CHOW_LOW_COST_INFO_POSITIVE_MIN_F64,
+        };
+        if prob >= pos_min {
+            BayesianDecisionTier::ConfidentPositive
+        } else if prob <= CHOW_CONFIDENT_NEGATIVE_MAX_F64 {
+            BayesianDecisionTier::ConfidentNegative
+        } else {
+            BayesianDecisionTier::AmbiguousAbstain
+        }
+    }
+}
+
+/// Closed 1-byte N-terminal topology & signal-peptide predictor provenance (`size_of == 1`,
+/// `Option<Self> == 1`, `INV-PVTOPO-NTERM-SSOT`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NtermEvidenceSource {
+    /// Classical 1D `SignalP-HMM` + damped Hessa `TM1` 3-class softmax model (`T = 1.098213`).
+    #[default]
+    SignalpHmm = 1,
+    /// Temperature-calibrated `PVTOPO01 v2` neural CRF (`T = 1.0`, independent marginals).
+    Pvtopo01V2 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<NtermEvidenceSource>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<NtermEvidenceSource>>() == 1);
+
+/// Cohesive stack-`Copy` N-terminal SP & TM1 topology evidence carrier preserving explicit
+/// predictor provenance and independent non-disjoint `(p_sp, p_tm1)` marginals
+/// (`INV-PVTOPO-NTERM-SSOT`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NtermTopologyEvidence {
+    pub source: NtermEvidenceSource,
+    /// Calibrated marginal posterior for Sec/SPI (`Abstained` on non-finite input).
+    pub sp_posterior: CalibratedPosterior,
+    /// Calibrated marginal posterior for TM1 (`Abstained` on non-finite input).
+    pub tm1_posterior: CalibratedPosterior,
+    /// Independent calibrated marginal probability $P(\text{Sec/SPI}) \in [0, 1]$.
+    pub p_sp: f32,
+    /// Independent calibrated marginal probability $P(\text{TM1}) \in [0, 1]$ (never clamped by
+    /// `1.0 - p_sp` for `PVTOPO01 v2`).
+    pub p_tm1: f32,
+    pub sp_tier: BayesianDecisionTier,
+    pub tm1_tier: BayesianDecisionTier,
+    pub map_cleavage_pos: Option<u16>,
+    /// Underlying 3-class `SignalP-HMM` posterior (populated strictly for [`NtermEvidenceSource::SignalpHmm`]).
+    pub signalp_posterior: Option<NTermSpVsTm1Posterior>,
+}
+
+impl NtermTopologyEvidence {
+    /// Wraps a calibrated 3-class `SignalP-HMM` [`NTermSpVsTm1Posterior`].
+    #[inline]
+    #[must_use]
+    pub fn from_signalp_hmm(post: NTermSpVsTm1Posterior) -> Self {
+        let sp_posterior = if post.sp_bg_log_odds.is_finite() && post.p_sp.is_finite() {
+            CalibratedPosterior::Calibrated {
+                prob: f64::from(post.p_sp).clamp(0.0, 1.0),
+                temperature: CALIB_SP_VS_TM1_TEMP,
+            }
+        } else {
+            CalibratedPosterior::Abstained
+        };
+        let tm1_posterior = if post.tm1_bg_log_odds.is_finite() && post.p_tm1_anchor.is_finite() {
+            CalibratedPosterior::Calibrated {
+                prob: f64::from(post.p_tm1_anchor).clamp(0.0, 1.0),
+                temperature: CALIB_SP_VS_TM1_TEMP,
+            }
+        } else {
+            CalibratedPosterior::Abstained
+        };
+        Self {
+            source: NtermEvidenceSource::SignalpHmm,
+            sp_posterior,
+            tm1_posterior,
+            p_sp: post.p_sp,
+            p_tm1: post.p_tm1_anchor,
+            sp_tier: post.sp_tier,
+            tm1_tier: post.tm1_tier,
+            map_cleavage_pos: post.map_cleavage_pos,
+            signalp_posterior: Some(post),
+        }
+    }
+
+    /// Constructs independent, already temperature-calibrated (`T = 1.0`) `PVTOPO01 v2` CRF
+    /// N-terminal evidence without collapsing `(p_sp, p_tm1)` into a 3-class simplex.
+    #[must_use]
+    pub fn from_pvtopo01_v2(
+        p_sp_raw: f32,
+        p_tm1_raw: f32,
+        map_cleavage_pos: Option<u16>,
+        cost_profile: DecisionCostProfile,
+    ) -> Self {
+        let cal_sp = CalibratedPosterior::from_precalibrated_prob(f64::from(p_sp_raw), false);
+        let cal_tm1 = CalibratedPosterior::from_precalibrated_prob(f64::from(p_tm1_raw), false);
+        Self {
+            source: NtermEvidenceSource::Pvtopo01V2,
+            sp_posterior: cal_sp,
+            tm1_posterior: cal_tm1,
+            p_sp: cal_sp.probability().map_or(0.0, cast_f64_to_f32_prob),
+            p_tm1: cal_tm1.probability().map_or(0.0, cast_f64_to_f32_prob),
+            sp_tier: classify_decision_tier(cal_sp, cost_profile),
+            tm1_tier: classify_decision_tier(cal_tm1, cost_profile),
+            map_cleavage_pos,
+            signalp_posterior: None,
+        }
+    }
+}
+
 /// Cohesive input struct for [`fuse_n_term_sp_vs_tm1`] (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct NTermSpVsTm1Input {
@@ -272,6 +509,69 @@ pub struct NTermSpVsTm1Posterior {
     pub sp_evidence_terms: EvidenceTrail,
     /// Additive log-odds trail summing verbatim to `tm1_bg_log_odds`.
     pub tm1_evidence_terms: EvidenceTrail,
+}
+
+impl NTermSpVsTm1Posterior {
+    /// Returns `true` iff this posterior carries pre-calibrated `PVTOPO01 v2` CRF independent
+    /// Bernoulli marginals rather than 3-class `SignalP-HMM` BG-referenced log-odds
+    /// (`INV-PVTOPO-NTERM-SSOT`).
+    #[inline]
+    #[must_use]
+    pub fn is_pvtopo01_v2(&self) -> bool {
+        self.sp_evidence_terms
+            .as_slice()
+            .iter()
+            .any(|t| t.kind == EvidenceTermKind::Pvtopo01V2Crf)
+    }
+
+    /// Constructs a `PVTOPO01 v2`-tagged [`NTermSpVsTm1Posterior`] storing independent Bernoulli
+    /// marginal logits (`logit(p_sp)` and `logit(p_tm1)`) without `1.0 - p_sp` simplex collapse
+    /// (`INV-PVTOPO-NTERM-SSOT`).
+    #[must_use]
+    pub fn from_pvtopo01_v2(
+        p_sp_raw: f32,
+        p_tm1_raw: f32,
+        map_cleavage_pos: Option<u16>,
+        cost_profile: DecisionCostProfile,
+    ) -> Self {
+        let cal_sp = CalibratedPosterior::from_precalibrated_prob(f64::from(p_sp_raw), false);
+        let cal_tm1 = CalibratedPosterior::from_precalibrated_prob(f64::from(p_tm1_raw), false);
+        let p_sp_f64 = cal_sp.probability();
+        let p_tm1_f64 = cal_tm1.probability();
+        let p_sp = p_sp_f64.map_or(0.0, cast_f64_to_f32_prob);
+        let p_tm1 = p_tm1_f64.map_or(0.0, cast_f64_to_f32_prob);
+        let p_cyto = cast_f64_to_f32_prob((1.0 - f64::from(p_sp)) * (1.0 - f64::from(p_tm1)));
+        let mut sp_trail = EvidenceTrail::new();
+        let mut tm1_trail = EvidenceTrail::new();
+        let sp_bg_log_odds = if let Some(ps) = p_sp_f64 {
+            let l = logit_bernoulli_f64(ps);
+            sp_trail.push(EvidenceTermKind::Pvtopo01V2Crf, l);
+            cast_f64_to_f32_llr(l)
+        } else {
+            sp_trail.push(EvidenceTermKind::Pvtopo01V2Crf, 0.0);
+            f32::NAN
+        };
+        let tm1_bg_log_odds = if let Some(pt) = p_tm1_f64 {
+            let l = logit_bernoulli_f64(pt);
+            tm1_trail.push(EvidenceTermKind::Pvtopo01V2Crf, l);
+            cast_f64_to_f32_llr(l)
+        } else {
+            tm1_trail.push(EvidenceTermKind::Pvtopo01V2Crf, 0.0);
+            f32::NAN
+        };
+        Self {
+            p_sp,
+            p_tm1_anchor: p_tm1,
+            p_cytosolic: p_cyto,
+            sp_bg_log_odds,
+            tm1_bg_log_odds,
+            sp_tier: classify_decision_tier(cal_sp, cost_profile),
+            tm1_tier: classify_decision_tier(cal_tm1, cost_profile),
+            map_cleavage_pos,
+            sp_evidence_terms: sp_trail,
+            tm1_evidence_terms: tm1_trail,
+        }
+    }
 }
 
 /// Closed 1-byte globular-domain context for a candidate TM helix (`Option<Self>` is 1 byte).
@@ -482,31 +782,19 @@ pub struct CofactorBayesianPosterior {
 // Exact f64 Log-Odds & Chow (1970) Decision Helpers
 // ---------------------------------------------------------------------------
 
-/// Classifies a posterior probability into a Chow (1970) [`BayesianDecisionTier`].
+/// Classifies a [`CalibratedPosterior`] into a Chow (1970) [`BayesianDecisionTier`].
 ///
-/// Non-finite probabilities or `force_abstain == true` unconditionally return
-/// [`BayesianDecisionTier::AmbiguousAbstain`] under both cost profiles.
+/// Uncalibrated (`held_out_ece > 0.08` or `CalibrationExposure::Abstained`), non-finite, or
+/// force-abstained posteriors (`CalibratedPosterior::Abstained`) unconditionally return
+/// [`BayesianDecisionTier::AmbiguousAbstain`] under both cost profiles
+/// (`INV-BAYES-CALIB-SSOT-FAILCLOSED`).
 #[inline]
 #[must_use]
 pub fn classify_decision_tier(
-    prob: f32,
+    calibrated: CalibratedPosterior,
     profile: DecisionCostProfile,
-    force_abstain: bool,
 ) -> BayesianDecisionTier {
-    if force_abstain || !prob.is_finite() {
-        return BayesianDecisionTier::AmbiguousAbstain;
-    }
-    let pos_min = match profile {
-        DecisionCostProfile::HighFpCostWarningOrCrop => CHOW_HIGH_FP_POSITIVE_MIN,
-        DecisionCostProfile::LowCostInfoHint => CHOW_LOW_COST_INFO_POSITIVE_MIN,
-    };
-    if prob >= pos_min {
-        BayesianDecisionTier::ConfidentPositive
-    } else if prob <= CHOW_CONFIDENT_NEGATIVE_MAX {
-        BayesianDecisionTier::ConfidentNegative
-    } else {
-        BayesianDecisionTier::AmbiguousAbstain
-    }
+    calibrated.classify_tier(profile)
 }
 
 #[inline]
@@ -620,14 +908,34 @@ pub fn fuse_n_term_sp_vs_tm1(input: NTermSpVsTm1Input) -> NTermSpVsTm1Posterior 
         eta_tm1 += llr_tm1;
     }
 
-    // Overflow-proof 3-class softmax over (eta_sp, eta_tm1, 0.0)
-    let log_z = logaddexp_f64(0.0, logaddexp_f64(eta_sp, eta_tm1));
-    let p_sp = cast_f64_to_f32_prob((eta_sp - log_z).exp());
-    let p_tm1 = cast_f64_to_f32_prob((eta_tm1 - log_z).exp());
+    // Overflow-proof Guo et al. (2017) 3-class multiclass temperature-scaled softmax over
+    // (eta_sp / T, eta_tm1 / T, 0.0) using the single MODEL_CALIBRATION_POLICIES[SpVsTm1] SSOT
+    // (`INV-BAYES-CALIB-SSOT-FAILCLOSED`).
+    let policy = model_calibration_policy(BayesianModelFamily::SpVsTm1);
+    let inv_t = if policy.is_calibratable() {
+        1.0 / policy.temperature
+    } else {
+        1.0
+    };
+    let eta_sp_scaled = eta_sp * inv_t;
+    let eta_tm1_scaled = eta_tm1 * inv_t;
+    let log_z = logaddexp_f64(0.0, logaddexp_f64(eta_sp_scaled, eta_tm1_scaled));
+    let p_sp = cast_f64_to_f32_prob((eta_sp_scaled - log_z).exp());
+    let p_tm1 = cast_f64_to_f32_prob((eta_tm1_scaled - log_z).exp());
     let p_bg = cast_f64_to_f32_prob((-log_z).exp());
 
-    let sp_tier = classify_decision_tier(p_sp, input.cost_profile, hmm_non_finite);
-    let tm1_tier = classify_decision_tier(p_tm1, input.cost_profile, hmm_non_finite);
+    let cal_sp = policy.calibrate_multiclass_binary_margin(
+        RawLogOdds::new(eta_sp),
+        RawLogOdds::new(eta_tm1),
+        hmm_non_finite,
+    );
+    let cal_tm1 = policy.calibrate_multiclass_binary_margin(
+        RawLogOdds::new(eta_tm1),
+        RawLogOdds::new(eta_sp),
+        hmm_non_finite,
+    );
+    let sp_tier = classify_decision_tier(cal_sp, input.cost_profile);
+    let tm1_tier = classify_decision_tier(cal_tm1, input.cost_profile);
 
     NTermSpVsTm1Posterior {
         p_sp,
@@ -700,8 +1008,19 @@ fn eval_single_tm_helix_f64(
         log_odds += TM_MULTIPASS_COOP_LLR;
     }
 
-    let p_tm = cast_f64_to_f32_prob(sigma_f64(log_odds));
-    let tier = classify_decision_tier(p_tm, cost_profile, hessa_non_finite);
+    let raw_llr = RawLogOdds::new(log_odds);
+    let calibrated = calibrate_log_odds(BayesianModelFamily::TmHelix, raw_llr, hessa_non_finite);
+    let (p_tm, bp_helix_llr) = match calibrated {
+        CalibratedPosterior::Calibrated { prob, temperature } => (
+            cast_f64_to_f32_prob(prob),
+            raw_llr.scale_by_temperature(temperature),
+        ),
+        CalibratedPosterior::Abstained => (
+            cast_f64_to_f32_prob(raw_llr.uncalibrated_probability()),
+            log_odds,
+        ),
+    };
+    let tier = classify_decision_tier(calibrated, cost_profile);
     (
         TmHelixPosterior {
             p_tm,
@@ -709,7 +1028,7 @@ fn eval_single_tm_helix_f64(
             tier,
             evidence_terms: trail,
         },
-        log_odds,
+        bp_helix_llr,
         hessa_non_finite,
     )
 }
@@ -785,6 +1104,10 @@ fn write_loop_posteriors(
     };
     let loop0_sp_llr = compute_loop0_sp_anchor_llr(sp_clean, helix_llrs);
     let is_type4 = m == 1 && input.tail_anchored_prior == TailAnchoredPrior::TypeIvTailAnchor;
+    // INV-BAYES-TYPE4-SINGLE-PRIOR: split the single Kutay (1993) Type-IV orientation prior
+    // symmetrically across the two ends (±0.5 * TYPE_IV_TAIL_ANCHOR_LLR) so tree BP yields exact
+    // single-counted orientation log-odds (2.50 nats as q -> 1) and exact 0.0 same-side bias as q -> 0.
+    let half_type4_llr = 0.5 * TYPE_IV_TAIL_ANCHOR_LLR;
 
     for (k, slot) in local_llrs[..num_loops].iter_mut().enumerate() {
         let mut loc = 0.0_f64;
@@ -793,9 +1116,9 @@ fn write_loop_posteriors(
         }
         if is_type4 {
             loc += if k == 0 {
-                -TYPE_IV_TAIL_ANCHOR_LLR
+                -half_type4_llr
             } else {
-                TYPE_IV_TAIL_ANCHOR_LLR
+                half_type4_llr
             };
         }
         if m >= 1 {
@@ -817,9 +1140,9 @@ fn write_loop_posteriors(
         }
         if is_type4 {
             let ta_llr = if k == 0 {
-                -TYPE_IV_TAIL_ANCHOR_LLR
+                -half_type4_llr
             } else {
-                TYPE_IV_TAIL_ANCHOR_LLR
+                half_type4_llr
             };
             trail.push(EvidenceTermKind::TailAnchoredPrior, ta_llr);
         }
@@ -836,7 +1159,11 @@ fn write_loop_posteriors(
 
         let total_llr = msg_fwd[k] + local_llrs[k] + msg_bwd[k];
         let p_lum = cast_f64_to_f32_prob(sigma_f64(total_llr));
-        let tier = classify_decision_tier(p_lum, input.cost_profile, force_abstain_all_loops);
+        let calibrated = CalibratedPosterior::from_precalibrated_log_odds(
+            RawLogOdds::new(total_llr),
+            force_abstain_all_loops,
+        );
+        let tier = classify_decision_tier(calibrated, input.cost_profile);
         out_loops[k] = LoopSidednessPosterior {
             p_lumenal: p_lum,
             log_odds: cast_f64_to_f32_llr(total_llr),
@@ -1029,7 +1356,12 @@ pub fn fuse_nglyc_site_occupancy(input: NglycBayesianInput) -> NglycBayesianPost
     let p_ost_f64 = sigma_f64(ost_llr);
     let p_glyc_f64 = p_ost_f64 * p_lum_f64;
     let p_glycosylated = cast_f64_to_f32_prob(p_glyc_f64);
-    let tier = classify_decision_tier(p_glycosylated, input.cost_profile, lum_non_finite);
+    let calibrated = calibrate_log_odds(
+        BayesianModelFamily::SecretedNglyc,
+        RawLogOdds::new(logit_bernoulli_f64(p_glyc_f64)),
+        lum_non_finite,
+    );
+    let tier = classify_decision_tier(calibrated, input.cost_profile);
 
     NglycBayesianPosterior {
         p_glycosylated,
@@ -1105,8 +1437,10 @@ pub fn fuse_cofactor_posterior(input: CofactorBayesianInput) -> CofactorBayesian
         }
     }
 
-    let p_cofactor = cast_f64_to_f32_prob(sigma_f64(log_odds));
-    let tier = classify_decision_tier(p_cofactor, input.cost_profile, false);
+    let raw_llr = RawLogOdds::new(log_odds);
+    let p_cofactor = cast_f64_to_f32_prob(raw_llr.uncalibrated_probability());
+    let calibrated = calibrate_log_odds(BayesianModelFamily::CofactorFusion, raw_llr, false);
+    let tier = classify_decision_tier(calibrated, input.cost_profile);
 
     CofactorBayesianPosterior {
         p_cofactor,
@@ -1221,6 +1555,65 @@ const _: () = {
     }
 };
 
+impl ModelCalibrationPolicy {
+    /// Returns `true` iff this policy satisfies the strict Option 1 calibration gate
+    /// (`CalibrationExposure::Exposed`, `held_out_ece <= CALIBRATION_ECE_EXPOSURE_CEILING`,
+    /// and finite `temperature > 0.0`; `INV-BAYES-CALIB-SSOT-FAILCLOSED`).
+    #[inline]
+    #[must_use]
+    pub const fn is_calibratable(self) -> bool {
+        matches!(self.exposure, CalibrationExposure::Exposed)
+            && self.held_out_ece.is_finite()
+            && self.held_out_ece <= CALIBRATION_ECE_EXPOSURE_CEILING
+            && self.temperature.is_finite()
+            && self.temperature > 0.0
+    }
+
+    /// Calibrates a binary [`RawLogOdds`] via scalar temperature scaling (`Guo et al., 2017`),
+    /// failing closed to [`CalibratedPosterior::Abstained`] when `!self.is_calibratable()`,
+    /// `force_abstain == true`, or `!raw.is_finite()`.
+    #[inline]
+    #[must_use]
+    pub fn calibrate(self, raw: RawLogOdds, force_abstain: bool) -> CalibratedPosterior {
+        if force_abstain || !raw.is_finite() || !self.is_calibratable() {
+            return CalibratedPosterior::Abstained;
+        }
+        let prob = sigma_f64(raw.scale_by_temperature(self.temperature)).clamp(0.0, 1.0);
+        CalibratedPosterior::Calibrated {
+            prob,
+            temperature: self.temperature,
+        }
+    }
+
+    /// Calibrates one non-background class margin of a 3-class BG-referenced softmax model
+    /// (`SpVsTm1`, `Guo et al., 2017`) at `self.temperature`:
+    /// $\tilde{\eta} = \frac{\eta_{\text{target}}}{T} - \operatorname{logaddexp}\!\left(\frac{\eta_{\text{competitor}}}{T}, 0\right)$,
+    /// failing closed to [`CalibratedPosterior::Abstained`] when `!self.is_calibratable()`,
+    /// `force_abstain == true`, or either logit is non-finite.
+    #[inline]
+    #[must_use]
+    pub fn calibrate_multiclass_binary_margin(
+        self,
+        target_bg: RawLogOdds,
+        competitor_bg: RawLogOdds,
+        force_abstain: bool,
+    ) -> CalibratedPosterior {
+        if force_abstain
+            || !target_bg.is_finite()
+            || !competitor_bg.is_finite()
+            || !self.is_calibratable()
+        {
+            return CalibratedPosterior::Abstained;
+        }
+        let inv_t = 1.0 / self.temperature;
+        let margin = target_bg.nats() * inv_t - logaddexp_f64(competitor_bg.nats() * inv_t, 0.0);
+        CalibratedPosterior::Calibrated {
+            prob: sigma_f64(margin).clamp(0.0, 1.0),
+            temperature: self.temperature,
+        }
+    }
+}
+
 /// Returns the frozen [`ModelCalibrationPolicy`] for `family`.
 #[inline]
 #[must_use]
@@ -1232,6 +1625,20 @@ pub const fn model_calibration_policy(family: BayesianModelFamily) -> ModelCalib
         BayesianModelFamily::CofactorFusion => MODEL_CALIBRATION_POLICIES[3],
         BayesianModelFamily::PosteriorGatedSpCys => MODEL_CALIBRATION_POLICIES[4],
     }
+}
+
+/// Calibrates `raw` log-odds through the single frozen [`MODEL_CALIBRATION_POLICIES`] SSOT for
+/// `family`, failing closed to [`CalibratedPosterior::Abstained`] on uncalibrated families
+/// (`held_out_ece > 0.08` or `CalibrationExposure::Abstained`), non-finite inputs, or
+/// `force_abstain` (`INV-BAYES-CALIB-SSOT-FAILCLOSED`).
+#[inline]
+#[must_use]
+pub fn calibrate_log_odds(
+    family: BayesianModelFamily,
+    raw: RawLogOdds,
+    force_abstain: bool,
+) -> CalibratedPosterior {
+    model_calibration_policy(family).calibrate(raw, force_abstain)
 }
 
 /// Compact wire-serialized additive log-odds evidence term explaining a probabilistic diagnostic
@@ -1276,41 +1683,11 @@ fn truncate_detail_chars(raw: &str) -> String {
     }
 }
 
-/// Applies the exact 4-step `f64` temperature-calibration and `1..=4` sum-preserving folding
-/// pipeline (`INV-AUDIT-BAYESIAN-CALIBRATION-1`, `Guo et al., 2017`):
-/// 1. Validates finite raw `f64` log-odds contributions summing to `raw_logit`.
-/// 2. Divides every term and `raw_logit` by `policy.temperature` in `f64` iff
-///    `!force_abstain && policy.exposure == CalibrationExposure::Exposed` (else raw nats & `None`).
-/// 3. Folds `> 4` non-zero terms in `f64` (retaining top-3 by `|delta|` + exact `f64` remainder in
-///    `"other_evidence"`).
-/// 4. Rounds retained `1..=4` terms to 3dp and calibrated probability to 4dp (canonicalizing `-0.0`).
-#[must_use]
-pub fn build_calibrated_diagnostic_evidence(
-    family: BayesianModelFamily,
+fn fold_scaled_diagnostic_terms(
     raw_terms: &[(&'static str, f64, String)],
-    force_abstain: bool,
+    scale: f64,
+    posterior_probability: Option<f32>,
 ) -> CalibratedDiagnosticEvidence {
-    if raw_terms.is_empty() || raw_terms.iter().any(|(_, d, _)| !d.is_finite()) {
-        return CalibratedDiagnosticEvidence::default();
-    }
-    let raw_logit: f64 = raw_terms.iter().map(|(_, d, _)| *d).sum();
-    if !raw_logit.is_finite() {
-        return CalibratedDiagnosticEvidence::default();
-    }
-
-    let policy = model_calibration_policy(family);
-    let expose = !force_abstain
-        && policy.exposure == CalibrationExposure::Exposed
-        && policy.temperature.is_finite()
-        && policy.temperature > 0.0;
-    let (scale, posterior_probability) = if expose {
-        let inv_t = 1.0 / policy.temperature;
-        let p_cal = sigma_f64(raw_logit * inv_t).clamp(0.0, 1.0);
-        (inv_t, Some(canonical_round_f32(p_cal, 10_000.0)))
-    } else {
-        (1.0, None)
-    };
-
     let mut scaled: Vec<(&'static str, f64, &str)> = raw_terms
         .iter()
         .map(|(src, d, det)| (*src, *d * scale, det.as_str()))
@@ -1353,6 +1730,55 @@ pub fn build_calibrated_diagnostic_evidence(
         posterior_probability,
         evidence_terms: wire_terms,
     }
+}
+
+fn build_precalibrated_diagnostic_evidence(
+    terms: &[(&'static str, f64, String)],
+) -> CalibratedDiagnosticEvidence {
+    if terms.is_empty() || terms.iter().any(|(_, d, _)| !d.is_finite()) {
+        return CalibratedDiagnosticEvidence::default();
+    }
+    let total_logit: f64 = terms.iter().map(|(_, d, _)| *d).sum();
+    let calibrated =
+        CalibratedPosterior::from_precalibrated_log_odds(RawLogOdds::new(total_logit), false);
+    let Some(p_cal) = calibrated.probability() else {
+        return CalibratedDiagnosticEvidence::default();
+    };
+    fold_scaled_diagnostic_terms(terms, 1.0, Some(canonical_round_f32(p_cal, 10_000.0)))
+}
+
+/// Applies the exact 4-step `f64` temperature-calibration and `1..=4` sum-preserving folding
+/// pipeline (`INV-AUDIT-BAYESIAN-CALIBRATION-1`, `INV-BAYES-CALIB-SSOT-FAILCLOSED`,
+/// `Guo et al., 2017`):
+/// 1. Validates finite raw `f64` log-odds contributions summing to `raw_logit`.
+/// 2. Routes `RawLogOdds` through [`calibrate_log_odds`] against [`MODEL_CALIBRATION_POLICIES`],
+///    dividing every term by `T` iff calibrated (else raw nats & `None`).
+/// 3. Folds `> 4` non-zero terms in `f64` (retaining top-3 by `|delta|` + exact `f64` remainder in
+///    `"other_evidence"`).
+/// 4. Rounds retained `1..=4` terms to 3dp and calibrated probability to 4dp (canonicalizing `-0.0`).
+#[must_use]
+pub fn build_calibrated_diagnostic_evidence(
+    family: BayesianModelFamily,
+    raw_terms: &[(&'static str, f64, String)],
+    force_abstain: bool,
+) -> CalibratedDiagnosticEvidence {
+    if raw_terms.is_empty() || raw_terms.iter().any(|(_, d, _)| !d.is_finite()) {
+        return CalibratedDiagnosticEvidence::default();
+    }
+    let raw_logit = RawLogOdds::new(raw_terms.iter().map(|(_, d, _)| *d).sum());
+    if !raw_logit.is_finite() {
+        return CalibratedDiagnosticEvidence::default();
+    }
+
+    let (scale, posterior_probability) = match calibrate_log_odds(family, raw_logit, force_abstain)
+    {
+        CalibratedPosterior::Calibrated { prob, temperature } => {
+            (1.0 / temperature, Some(canonical_round_f32(prob, 10_000.0)))
+        }
+        CalibratedPosterior::Abstained => (1.0, None),
+    };
+
+    fold_scaled_diagnostic_terms(raw_terms, scale, posterior_probability)
 }
 
 #[inline]
@@ -1427,6 +1853,10 @@ const fn evidence_kind_wire_source_and_detail(
             "exp_apo_negative",
             "Full-coverage experimental apo-PDB negative evidence",
         ),
+        EvidenceTermKind::Pvtopo01V2Crf => (
+            "pvtopo01_v2",
+            "PVTOPO01 v2 calibrated CRF N-terminal marginal",
+        ),
     }
 }
 
@@ -1442,21 +1872,47 @@ fn log_sum_exp2_f64(a: f64, b: f64) -> f64 {
 /// Projects a probabilistic [`NTermSpVsTm1Posterior`] (`Predicted` SP only; callers MUST omit for
 /// `Curated` or deterministically retracted SPs) into calibrated glass-box evidence.
 ///
-/// Exact 3-class binary decomposition:
-/// $\eta_{\text{sp|non-sp}} = \eta_{\text{sp}} - \operatorname{logaddexp}(\eta_{\text{tm1}}, 0)$,
-/// negated when `flag_sp_absent == true` (`MISSING_SIGNAL_PEPTIDE_IN_SECRETED`) so the surfaced
-/// probability always represents the flagged condition.
+/// * For `PVTOPO01 v2` CRF posteriors (`post.is_pvtopo01_v2()`): bypasses `SignalP-HMM`'s
+///   `T = 1.098213` scaling, treats `sp_bg_log_odds` directly as the already-calibrated (`T = 1.0`)
+///   marginal logit without subtracting `logaddexp(tm1_bg_log_odds, 0)`, and emits `"pvtopo01_v2"`
+///   provenance (`INV-PVTOPO-NTERM-SSOT`).
+/// * For 3-class `SignalP-HMM` posteriors: applies exact Guo et al. (2017) 3-class multiclass
+///   temperature scaling $\tilde{\eta}_{\text{sp|non-sp}}(T) = \eta_{\text{sp}} / T -
+///   \operatorname{logaddexp}(\eta_{\text{tm1}} / T, 0)$ matching `fuse_n_term_sp_vs_tm1`
+///   bit-for-bit (`INV-BAYES-CALIB-SSOT-FAILCLOSED`), negated when `flag_sp_absent == true`.
 #[must_use]
 pub fn project_sp_vs_tm1_diagnostic_evidence(
     post: &NTermSpVsTm1Posterior,
     flag_sp_absent: bool,
 ) -> CalibratedDiagnosticEvidence {
+    let sign = if flag_sp_absent { -1.0 } else { 1.0 };
+    if post.is_pvtopo01_v2() {
+        if !post.sp_bg_log_odds.is_finite() {
+            return CalibratedDiagnosticEvidence::default();
+        }
+        let detail = if flag_sp_absent {
+            "PVTOPO01 v2 calibrated CRF absence of Sec/SPI leader"
+        } else {
+            "PVTOPO01 v2 calibrated CRF Sec/SPI marginal"
+        };
+        let terms = [(
+            "pvtopo01_v2",
+            sign * f64::from(post.sp_bg_log_odds),
+            detail.to_owned(),
+        )];
+        return build_precalibrated_diagnostic_evidence(&terms);
+    }
     if !post.sp_bg_log_odds.is_finite() || !post.tm1_bg_log_odds.is_finite() {
         return CalibratedDiagnosticEvidence::default();
     }
-    let sign = if flag_sp_absent { -1.0 } else { 1.0 };
+    let policy = model_calibration_policy(BayesianModelFamily::SpVsTm1);
+    let t = if policy.is_calibratable() {
+        policy.temperature
+    } else {
+        1.0
+    };
     let sp_term = sign * f64::from(post.sp_bg_log_odds);
-    let tm1_comp_term = sign * (-log_sum_exp2_f64(f64::from(post.tm1_bg_log_odds), 0.0));
+    let tm1_comp_term = sign * (-t * log_sum_exp2_f64(f64::from(post.tm1_bg_log_odds) / t, 0.0));
     let sp_detail = if flag_sp_absent {
         "SignalP-HMM absence of N-terminal leader"
     } else {
@@ -1472,6 +1928,40 @@ pub fn project_sp_vs_tm1_diagnostic_evidence(
         ("tm1_competition", tm1_comp_term, tm1_detail.to_owned()),
     ];
     build_calibrated_diagnostic_evidence(BayesianModelFamily::SpVsTm1, &raw_terms, false)
+}
+
+/// Projects an [`NtermTopologyEvidence`] carrier into calibrated wire evidence without
+/// double-tempering `PVTOPO01 v2` or mislabeling its provenance (`INV-PVTOPO-NTERM-SSOT`).
+#[must_use]
+pub fn project_nterm_topology_diagnostic_evidence(
+    ev: &NtermTopologyEvidence,
+    flag_sp_absent: bool,
+) -> CalibratedDiagnosticEvidence {
+    match ev.source {
+        NtermEvidenceSource::SignalpHmm => ev
+            .signalp_posterior
+            .as_ref()
+            .map_or_else(CalibratedDiagnosticEvidence::default, |post| {
+                project_sp_vs_tm1_diagnostic_evidence(post, flag_sp_absent)
+            }),
+        NtermEvidenceSource::Pvtopo01V2 => {
+            let Some(p_sp) = ev.sp_posterior.probability() else {
+                return CalibratedDiagnosticEvidence::default();
+            };
+            let sign = if flag_sp_absent { -1.0 } else { 1.0 };
+            let detail = if flag_sp_absent {
+                "PVTOPO01 v2 calibrated CRF absence of Sec/SPI leader"
+            } else {
+                "PVTOPO01 v2 calibrated CRF Sec/SPI marginal"
+            };
+            let terms = [(
+                "pvtopo01_v2",
+                sign * logit_bernoulli_f64(p_sp),
+                detail.to_owned(),
+            )];
+            build_precalibrated_diagnostic_evidence(&terms)
+        }
+    }
 }
 
 /// Projects a retained [`TmHelixPosterior`] into glass-box diagnostic evidence.
@@ -1569,25 +2059,41 @@ pub fn project_sp_cys_retained_diagnostic_evidence(
     p_cleaved: f32,
     cys_pos1: u16,
 ) -> CalibratedDiagnosticEvidence {
+    let is_pvtopo = sp_post.is_pvtopo01_v2();
     if !p_cleaved.is_finite()
         || p_cleaved <= 0.0
         || p_cleaved >= CHOW_LOW_COST_INFO_POSITIVE_MIN
         || !sp_post.sp_bg_log_odds.is_finite()
-        || !sp_post.tm1_bg_log_odds.is_finite()
+        || (!is_pvtopo && !sp_post.tm1_bg_log_odds.is_finite())
     {
         return CalibratedDiagnosticEvidence::default();
     }
     let total_retained_logit = -logit_bernoulli_f64(f64::from(p_cleaved));
-    let sp_vs_non_sp = f64::from(sp_post.sp_bg_log_odds)
-        - log_sum_exp2_f64(f64::from(sp_post.tm1_bg_log_odds), 0.0);
+    let (leader_source, leader_detail, sp_vs_non_sp) = if is_pvtopo {
+        (
+            "pvtopo01_v2",
+            "Leader non-cleavage odds vs. PVTOPO01 v2 CRF",
+            f64::from(sp_post.sp_bg_log_odds),
+        )
+    } else {
+        let policy = model_calibration_policy(BayesianModelFamily::SpVsTm1);
+        let inv_t = if policy.is_calibratable() {
+            1.0 / policy.temperature
+        } else {
+            1.0
+        };
+        let sp_cal_margin = f64::from(sp_post.sp_bg_log_odds) * inv_t
+            - log_sum_exp2_f64(f64::from(sp_post.tm1_bg_log_odds) * inv_t, 0.0);
+        (
+            "sp_vs_tm1_leader",
+            "Leader non-cleavage odds vs. SignalP-HMM/TM1",
+            sp_cal_margin,
+        )
+    };
     let leader_term = -sp_vs_non_sp;
     let cdf_term = total_retained_logit - leader_term;
     let raw_terms = [
-        (
-            "sp_vs_tm1_leader",
-            leader_term,
-            "Leader non-cleavage odds vs. SignalP-HMM/TM1".to_owned(),
-        ),
+        (leader_source, leader_term, leader_detail.to_owned()),
         (
             "sp_cleavage_cdf",
             cdf_term,
@@ -1616,41 +2122,54 @@ mod tests {
 
     #[test]
     fn chow_decision_tiers_respect_both_cost_profiles_and_fail_safe_non_finite() {
+        let cal = |p: f64, force_abstain: bool| {
+            CalibratedPosterior::from_precalibrated_prob(p, force_abstain)
+        };
         for profile in [
             DecisionCostProfile::HighFpCostWarningOrCrop,
             DecisionCostProfile::LowCostInfoHint,
         ] {
             assert_eq!(
-                classify_decision_tier(0.20, profile, false),
+                classify_decision_tier(cal(0.20, false), profile),
                 BayesianDecisionTier::ConfidentNegative
             );
             assert_eq!(
-                classify_decision_tier(0.21, profile, false),
+                classify_decision_tier(cal(0.21, false), profile),
                 BayesianDecisionTier::AmbiguousAbstain
             );
             assert_eq!(
-                classify_decision_tier(f32::NAN, profile, false),
+                classify_decision_tier(cal(f64::NAN, false), profile),
                 BayesianDecisionTier::AmbiguousAbstain
             );
             assert_eq!(
-                classify_decision_tier(f32::INFINITY, profile, false),
+                classify_decision_tier(cal(f64::INFINITY, false), profile),
                 BayesianDecisionTier::AmbiguousAbstain
             );
             assert_eq!(
-                classify_decision_tier(0.99, profile, true),
+                classify_decision_tier(cal(0.99, true), profile),
+                BayesianDecisionTier::AmbiguousAbstain
+            );
+            assert_eq!(
+                classify_decision_tier(CalibratedPosterior::Abstained, profile),
                 BayesianDecisionTier::AmbiguousAbstain
             );
         }
         assert_eq!(
-            classify_decision_tier(0.50, DecisionCostProfile::HighFpCostWarningOrCrop, false),
+            classify_decision_tier(
+                cal(0.50, false),
+                DecisionCostProfile::HighFpCostWarningOrCrop
+            ),
             BayesianDecisionTier::AmbiguousAbstain
         );
         assert_eq!(
-            classify_decision_tier(0.80, DecisionCostProfile::HighFpCostWarningOrCrop, false),
+            classify_decision_tier(
+                cal(0.80, false),
+                DecisionCostProfile::HighFpCostWarningOrCrop
+            ),
             BayesianDecisionTier::ConfidentPositive
         );
         assert_eq!(
-            classify_decision_tier(0.50, DecisionCostProfile::LowCostInfoHint, false),
+            classify_decision_tier(cal(0.50, false), DecisionCostProfile::LowCostInfoHint),
             BayesianDecisionTier::ConfidentPositive
         );
     }
@@ -1709,7 +2228,36 @@ mod tests {
 
     #[test]
     fn tm_helix_suppresses_cyp3a4_internal_helix_and_preserves_q_to_zero_continuity() {
-        let cyp_internal = fuse_single_tm_helix_posterior(
+        // Under calibrated T = 1.566174:
+        // - Marginal +0.48 kcal/mol CYP3A4 F-G helix inside globular Pfam (raw -3.379 nats,
+        //   cal -2.158 -> p_tm = 0.104 <= 0.20) is ConfidentNegative.
+        // - Weak -0.48 kcal/mol helix with 1D Pfam only (raw -1.821 nats, cal -1.163 -> p_tm = 0.238)
+        //   honestly abstains without 3D burial, while with 3D burial (InsidePfamAnd3dGlobular,
+        //   raw -3.221 nats, cal -2.057 -> p_tm = 0.113) is ConfidentNegative.
+        let cyp_fg_internal = fuse_single_tm_helix_posterior(
+            TmHelixEvidenceInput {
+                hessa_dg_kcal: 0.48,
+                domain_context: TmHelixDomainContext::InsideGlobularPfam,
+                slab_3d: Tm3dSlabEvidence::Unmodeled,
+                insertion_context: TmInsertionContext::Standalone,
+            },
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        assert!(
+            cyp_fg_internal.p_tm <= 0.20,
+            "Marginal +0.48 kcal/mol helix inside globular Pfam must be suppressed: p_tm={}",
+            cyp_fg_internal.p_tm
+        );
+        assert_eq!(
+            cyp_fg_internal.tier,
+            BayesianDecisionTier::ConfidentNegative
+        );
+        assert!(
+            (cyp_fg_internal.evidence_terms.sum_log_odds() - cyp_fg_internal.log_odds).abs()
+                <= 1e-5
+        );
+
+        let cyp_weak_pfam_only = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
                 hessa_dg_kcal: -0.48,
                 domain_context: TmHelixDomainContext::InsideGlobularPfam,
@@ -1718,13 +2266,24 @@ mod tests {
             },
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
-        assert!(
-            cyp_internal.p_tm <= 0.20,
-            "Weak internal -0.48 kcal/mol helix inside globular Pfam must be suppressed: p_tm={}",
-            cyp_internal.p_tm
+        assert_eq!(
+            cyp_weak_pfam_only.tier,
+            BayesianDecisionTier::AmbiguousAbstain
         );
-        assert_eq!(cyp_internal.tier, BayesianDecisionTier::ConfidentNegative);
-        assert!((cyp_internal.evidence_terms.sum_log_odds() - cyp_internal.log_odds).abs() <= 1e-5);
+        let cyp_weak_3d_buried = fuse_single_tm_helix_posterior(
+            TmHelixEvidenceInput {
+                hessa_dg_kcal: -0.48,
+                domain_context: TmHelixDomainContext::InsidePfamAnd3dGlobular,
+                slab_3d: Tm3dSlabEvidence::Unmodeled,
+                insertion_context: TmInsertionContext::Standalone,
+            },
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        assert!(cyp_weak_3d_buried.p_tm <= 0.20);
+        assert_eq!(
+            cyp_weak_3d_buried.tier,
+            BayesianDecisionTier::ConfidentNegative
+        );
 
         let refuted_topo = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
             helices: &[TmHelixEvidenceInput {
@@ -2008,7 +2567,11 @@ mod tests {
             p_lumenal: 0.98,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
-        assert_eq!(exposed_nxt.tier, BayesianDecisionTier::ConfidentPositive);
+        // INV-BAYES-CALIB-SSOT-FAILCLOSED: SecretedNglyc has OOF_ECE = 0.0883 > 0.08
+        // (CalibrationExposure::Abstained), so Chow tiers MUST fail closed to AmbiguousAbstain
+        // while preserving raw probability monotonicity and additivity.
+        assert_eq!(exposed_nxt.tier, BayesianDecisionTier::AmbiguousAbstain);
+        assert!(exposed_nxt.p_glycosylated > 0.80);
         assert!(
             (exposed_nxt.ost_evidence_terms.sum_log_odds() - exposed_nxt.ost_log_odds).abs()
                 <= 1e-5
@@ -2031,7 +2594,8 @@ mod tests {
             p_lumenal: 0.98,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
-        assert_eq!(buried_nxs.tier, BayesianDecisionTier::ConfidentNegative);
+        assert_eq!(buried_nxs.tier, BayesianDecisionTier::AmbiguousAbstain);
+        assert!(buried_nxs.p_glycosylated < 0.20);
 
         let mut prev_p = 1.0_f32;
         for hse in 0u8..=31 {
@@ -2101,7 +2665,9 @@ mod tests {
 
     #[test]
     fn fuse_cofactor_additivity_monotonicity_apo_suppression_and_nan_fallback() {
-        // 1. High Pfam EB + apo donor-shell geometry + holo PDBs -> ConfidentPositive
+        // 1. CofactorFusion has OOF_ECE = 1.0 > 0.08 (CalibrationExposure::Abstained), so
+        //    classify_decision_tier MUST fail closed to AmbiguousAbstain while raw p_cofactor
+        //    preserves exact log-odds additivity and monotonicity.
         let holo = fuse_cofactor_posterior(CofactorBayesianInput {
             pfam_eb_prior: Some(0.92),
             donor_shell_geometry: ApoDonorShellGeometryGrade::CanonicalVetted,
@@ -2112,7 +2678,8 @@ mod tests {
             experimental_apo: ExperimentalApoEvidence::default(),
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
-        assert_eq!(holo.tier, BayesianDecisionTier::ConfidentPositive);
+        assert_eq!(holo.tier, BayesianDecisionTier::AmbiguousAbstain);
+        assert!(holo.p_cofactor > 0.90);
         assert!((holo.evidence_terms.sum_log_odds() - holo.log_odds).abs() <= 1e-5);
 
         // 2. Monotonicity: increasing apo_hit_count decreases p_cofactor; increasing holo increases it
@@ -2137,7 +2704,8 @@ mod tests {
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         assert!(apo5.p_cofactor < apo0.p_cofactor);
-        assert_eq!(apo5.tier, BayesianDecisionTier::ConfidentNegative);
+        assert!(apo5.p_cofactor <= 0.20);
+        assert_eq!(apo5.tier, BayesianDecisionTier::AmbiguousAbstain);
 
         // 3. pfam_eb_prior = Some(NaN) falls back identically to None (proteome base 0.08, NEVER 0.50!)
         for profile in [
@@ -2171,7 +2739,7 @@ mod tests {
                 cost_profile: profile,
             });
             assert_eq!(base, nan_prior);
-            assert_eq!(nan_prior.tier, BayesianDecisionTier::ConfidentNegative);
+            assert_eq!(nan_prior.tier, BayesianDecisionTier::AmbiguousAbstain);
             assert!(nan_prior.p_cofactor <= 0.10);
         }
     }
@@ -2382,5 +2950,218 @@ mod tests {
                 .posterior_probability
                 .is_none()
         );
+    }
+
+    #[test]
+    fn type4_tail_anchor_prior_is_single_counted_symmetric_and_cancels_when_q_zero() {
+        // 1. Strong TM helix (q -> 1) with neutral flanks: P(N_lum) ≈ sigma(-2.50) = 0.0759,
+        //    NOT sigma(-5.00) = 0.0067 (double-counted bug).
+        let strong_tm = TmHelixEvidenceInput {
+            hessa_dg_kcal: -8.0,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::Standalone,
+        };
+        let neutral = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[strong_tm],
+            loops: &[LoopEvidenceInput::default(), LoopEvidenceInput::default()],
+            sp_posterior: 0.0,
+            tail_anchored_prior: TailAnchoredPrior::TypeIvTailAnchor,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        let expected_p0 = sigma_f64(-TYPE_IV_TAIL_ANCHOR_LLR);
+        assert!(
+            (f64::from(neutral.loops[0].p_lumenal) - expected_p0).abs() <= 0.002,
+            "Expected single-counted P(N_lum) ≈ {expected_p0:.4}, got {}",
+            neutral.loops[0].p_lumenal
+        );
+        assert!(
+            (f64::from(neutral.loops[1].p_lumenal) - (1.0 - expected_p0)).abs() <= 0.002,
+            "Expected symmetric P(C_lum) ≈ {:.4}, got {}",
+            1.0 - expected_p0,
+            neutral.loops[1].p_lumenal
+        );
+        for lp in &neutral.loops {
+            assert!((lp.evidence_terms.sum_log_odds() - lp.log_odds).abs() <= 1e-4);
+        }
+
+        // 2. Conflicting strong von Heijne K+R flanks (N=0/15, C=5/15) must overcome the single
+        //    -2.50 nat Type-IV prior to yield P(N_lum) > 0.70 (previously flipped to 0.2245!).
+        let tm3 = TmHelixEvidenceInput {
+            hessa_dg_kcal: -3.0,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::Standalone,
+        };
+        let conflicting = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[tm3],
+            loops: &[
+                LoopEvidenceInput {
+                    flanking_kr_count: 0,
+                    flanking_window_len: 15,
+                },
+                LoopEvidenceInput {
+                    flanking_kr_count: 5,
+                    flanking_window_len: 15,
+                },
+            ],
+            sp_posterior: 0.0,
+            tail_anchored_prior: TailAnchoredPrior::TypeIvTailAnchor,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert!(
+            conflicting.loops[0].p_lumenal > 0.70,
+            "Conflicting N=0/15, C=5/15 K+R must overcome single Type-IV prior: got P(N_lum)={}",
+            conflicting.loops[0].p_lumenal
+        );
+
+        // 3. Non-TM limit (q -> 0): symmetric +-0.5*TYPE_IV_TAIL_ANCHOR_LLR cancels to exact 0.0
+        //    orientation bias between the two sides when sp_posterior = 0.5 (neutral).
+        let non_tm = TmHelixEvidenceInput {
+            hessa_dg_kcal: 10.0,
+            domain_context: TmHelixDomainContext::InsidePfamAnd3dGlobular,
+            slab_3d: Tm3dSlabEvidence::DisprovedSolubleNonSlab,
+            insertion_context: TmInsertionContext::Standalone,
+        };
+        let same_side = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[non_tm],
+            loops: &[LoopEvidenceInput::default(), LoopEvidenceInput::default()],
+            sp_posterior: 0.5,
+            tail_anchored_prior: TailAnchoredPrior::TypeIvTailAnchor,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert!(
+            same_side.loops[0].log_odds.abs() <= 1e-3 && same_side.loops[1].log_odds.abs() <= 1e-3,
+            "Type-IV orientation prior must cancel when q -> 0, got {:?}",
+            (same_side.loops[0].log_odds, same_side.loops[1].log_odds)
+        );
+    }
+
+    #[test]
+    fn calibrated_decision_tiers_agree_bit_for_bit_with_wire_and_fail_closed_on_high_ece() {
+        // 1. TmHelix (T = 1.566174): ΔG = ±1.0 kcal/mol is AmbiguousAbstain (0.7382 / 0.2618),
+        //    matching project_tm_helix_diagnostic_evidence verbatim.
+        for dg in [-1.0_f32, 1.0_f32] {
+            let post = fuse_single_tm_helix_posterior(
+                TmHelixEvidenceInput {
+                    hessa_dg_kcal: dg,
+                    domain_context: TmHelixDomainContext::None,
+                    slab_3d: Tm3dSlabEvidence::Unmodeled,
+                    insertion_context: TmInsertionContext::Standalone,
+                },
+                DecisionCostProfile::HighFpCostWarningOrCrop,
+            );
+            assert_eq!(post.tier, BayesianDecisionTier::AmbiguousAbstain);
+            let wire = project_tm_helix_diagnostic_evidence(&post);
+            let p_wire = wire.posterior_probability.expect("1D TmHelix exposed");
+            assert!(
+                (post.p_tm - p_wire).abs() <= 1e-3,
+                "Internal p_tm={} vs wire p={p_wire} diverged at dg={dg}",
+                post.p_tm
+            );
+        }
+
+        // 2. SpVsTm1 3-class multiclass temperature scaling (T = 1.098213) matches wire
+        //    project_sp_vs_tm1_diagnostic_evidence bit-for-bit across Chow boundaries.
+        let borderline = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+            hmm: hmm_with(0.50, 0.24, Some(22)),
+            hessa_tm1_dg_kcal: None,
+            cost_profile: DecisionCostProfile::LowCostInfoHint,
+        });
+        let wire_sp = project_sp_vs_tm1_diagnostic_evidence(&borderline, false);
+        let p_wire = wire_sp.posterior_probability.expect("SpVsTm1 exposed");
+        assert!(
+            (borderline.p_sp - p_wire).abs() <= 1e-3,
+            "SpVsTm1 internal p_sp={} vs wire p={p_wire} diverged",
+            borderline.p_sp
+        );
+        let expected_tier = if p_wire >= CHOW_LOW_COST_INFO_POSITIVE_MIN {
+            BayesianDecisionTier::ConfidentPositive
+        } else if p_wire <= CHOW_CONFIDENT_NEGATIVE_MAX {
+            BayesianDecisionTier::ConfidentNegative
+        } else {
+            BayesianDecisionTier::AmbiguousAbstain
+        };
+        assert_eq!(borderline.sp_tier, expected_tier);
+
+        // 3. Uncalibrated models (OOF_ECE > 0.08) fail closed to AmbiguousAbstain.
+        for family in [
+            BayesianModelFamily::SecretedNglyc,
+            BayesianModelFamily::CofactorFusion,
+        ] {
+            let cal = calibrate_log_odds(family, RawLogOdds::new(8.0), false);
+            assert_eq!(cal, CalibratedPosterior::Abstained);
+            assert_eq!(
+                classify_decision_tier(cal, DecisionCostProfile::LowCostInfoHint),
+                BayesianDecisionTier::AmbiguousAbstain
+            );
+        }
+    }
+
+    #[test]
+    fn pvtopo01_v2_nterm_evidence_preserves_type1_marginals_and_bypasses_signalp_temperature() {
+        // 1. Type-I SP + TM1 (p_sp = 0.95, p_tm1 = 0.95): zero 1.0 - p_sp simplex crushing!
+        let ev = NtermTopologyEvidence::from_pvtopo01_v2(
+            0.95,
+            0.95,
+            Some(22),
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        assert_eq!(ev.source, NtermEvidenceSource::Pvtopo01V2);
+        assert!((ev.p_sp - 0.95).abs() <= 1e-6);
+        assert!((ev.p_tm1 - 0.95).abs() <= 1e-6);
+        assert_eq!(ev.sp_tier, BayesianDecisionTier::ConfidentPositive);
+        assert_eq!(ev.tm1_tier, BayesianDecisionTier::ConfidentPositive);
+
+        // 2. Bypass SignalP-HMM T = 1.098213: p_sp = 0.80 stays 0.80 (NOT 0.7794!) and emits "pvtopo01_v2".
+        let ev80 = NtermTopologyEvidence::from_pvtopo01_v2(
+            0.80,
+            0.05,
+            Some(20),
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        let wire80 = project_nterm_topology_diagnostic_evidence(&ev80, false);
+        let p_wire = wire80.posterior_probability.expect("PVTOPO01 v2 exposed");
+        assert!(
+            (p_wire - 0.80).abs() <= 1e-3,
+            "PVTOPO01 v2 must not be double-tempered by SignalP-HMM T=1.0982: got {p_wire}"
+        );
+        assert_eq!(wire80.evidence_terms.len(), 1);
+        assert_eq!(wire80.evidence_terms[0].source, "pvtopo01_v2");
+
+        // 3. Pvtopo01V2Crf-tagged NTermSpVsTm1Posterior preserves exact +2.9444 nats on Type-I
+        //    (0.95, 0.95) across both project_sp_vs_tm1 and project_sp_cys_retained (no 13.76-13.76=0 collapse!).
+        let pv_post = NTermSpVsTm1Posterior::from_pvtopo01_v2(
+            0.95,
+            0.95,
+            Some(22),
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        assert!(pv_post.is_pvtopo01_v2());
+        assert!((pv_post.p_sp - 0.95).abs() <= 1e-6);
+        assert!((pv_post.p_tm1_anchor - 0.95).abs() <= 1e-6);
+        let wire_pv = project_sp_vs_tm1_diagnostic_evidence(&pv_post, false);
+        assert!((wire_pv.posterior_probability.expect("pv") - 0.95).abs() <= 1e-3);
+        assert_eq!(wire_pv.evidence_terms[0].source, "pvtopo01_v2");
+
+        let sp_cys_pv = project_sp_cys_retained_diagnostic_evidence(&pv_post, 0.25, 19);
+        assert_eq!(sp_cys_pv.evidence_terms[0].source, "pvtopo01_v2");
+        let expected_leader = -logit_bernoulli_f64(0.95);
+        assert!(
+            (f64::from(sp_cys_pv.evidence_terms[0].delta_log_odds) - expected_leader).abs() <= 1e-2,
+            "Expected leader_term ≈ {expected_leader:.3}, got {}",
+            sp_cys_pv.evidence_terms[0].delta_log_odds
+        );
+
+        // 4. NaN fail-closed
+        let nan_ev = NtermTopologyEvidence::from_pvtopo01_v2(
+            f32::NAN,
+            0.50,
+            None,
+            DecisionCostProfile::LowCostInfoHint,
+        );
+        assert_eq!(nan_ev.sp_tier, BayesianDecisionTier::AmbiguousAbstain);
+        let nan_wire = project_nterm_topology_diagnostic_evidence(&nan_ev, false);
+        assert!(nan_wire.posterior_probability.is_none() && nan_wire.evidence_terms.is_empty());
     }
 }

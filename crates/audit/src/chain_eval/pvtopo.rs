@@ -14,10 +14,9 @@ use pvault_core::biophysics::pvtopo::{
     TopoSortingKind, infer_pvtopo,
 };
 use pvault_core::biophysics::{
-    BayesianDecisionTier, BiophysicsSummaryDto, CHOW_CONFIDENT_NEGATIVE_MAX,
-    CHOW_HIGH_FP_POSITIVE_MIN, EvidenceTrail, MembraneNTermTopology, NTermSpVsTm1Posterior,
-    SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
-    best_hessa_window_dg_kcal_overlapping,
+    BiophysicsSummaryDto, DecisionCostProfile, MembraneNTermTopology, NTermSpVsTm1Posterior,
+    NtermTopologyEvidence, SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto,
+    TopologySpanKind, best_hessa_window_dg_kcal_overlapping,
 };
 use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqHash64, SeqId, TaxId};
 use pvault_query::service::colabfold::template_resolver::{
@@ -338,8 +337,28 @@ impl PvTopoSpineCache {
         }
     }
 
-    /// Converts temperature-calibrated `PVTOPO01 v2` CRF marginals into an [`NTermSpVsTm1Posterior`]
-    /// for Stage-4 Bayesian evidence reporting (`INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+    /// Extracts independent, already temperature-calibrated (`T = 1.0`) `PVTOPO01 v2` CRF
+    /// `(p_sec_spi, p_tm1)` marginals and cleavage site into [`NtermTopologyEvidence`] without
+    /// collapsing non-disjoint `(SP, TM1)` events into a 3-class simplex (`INV-PVTOPO-NTERM-SSOT`).
+    #[must_use]
+    pub(crate) fn nterm_topology_evidence(&self, use_expressed: bool) -> NtermTopologyEvidence {
+        let (p_sp_raw, p_tm1_raw, map_pos) =
+            if use_expressed && let Some(ref exp) = self.expressed_leader_pred {
+                (exp.p_sec_spi, exp.p_tm1, exp.cleavage_end0)
+            } else {
+                (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
+            };
+        NtermTopologyEvidence::from_pvtopo01_v2(
+            p_sp_raw,
+            p_tm1_raw,
+            map_pos,
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        )
+    }
+
+    /// Converts temperature-calibrated `PVTOPO01 v2` CRF marginals into a `Pvtopo01V2Crf`-tagged
+    /// [`NTermSpVsTm1Posterior`] carrying independent Bernoulli marginal logits without `1.0 - p_sp`
+    /// clamping (`INV-PVTOPO-NTERM-SSOT`, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
     #[must_use]
     pub(crate) fn sp_vs_tm1_posterior(&self, use_expressed: bool) -> NTermSpVsTm1Posterior {
         let (p_sp_raw, p_tm1_raw, map_pos) =
@@ -348,34 +367,12 @@ impl PvTopoSpineCache {
             } else {
                 (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
             };
-        let p_sp = p_sp_raw.clamp(0.0, 1.0);
-        let p_tm1 = p_tm1_raw.clamp(0.0, (1.0 - p_sp).max(0.0));
-        let p_cyto = (1.0 - p_sp - p_tm1).clamp(1e-6, 1.0);
-        let sp_bg_log_odds = ((p_sp.max(1e-6)) / p_cyto).ln();
-        let tm1_bg_log_odds = ((p_tm1.max(1e-6)) / p_cyto).ln();
-        let tier_for = |p: f32| {
-            if !p.is_finite() {
-                BayesianDecisionTier::AmbiguousAbstain
-            } else if p >= CHOW_HIGH_FP_POSITIVE_MIN {
-                BayesianDecisionTier::ConfidentPositive
-            } else if p <= CHOW_CONFIDENT_NEGATIVE_MAX {
-                BayesianDecisionTier::ConfidentNegative
-            } else {
-                BayesianDecisionTier::AmbiguousAbstain
-            }
-        };
-        NTermSpVsTm1Posterior {
-            p_sp,
-            p_tm1_anchor: p_tm1,
-            p_cytosolic: (1.0 - p_sp - p_tm1).clamp(0.0, 1.0),
-            sp_bg_log_odds,
-            tm1_bg_log_odds,
-            sp_tier: tier_for(p_sp),
-            tm1_tier: tier_for(p_tm1),
-            map_cleavage_pos: map_pos,
-            sp_evidence_terms: EvidenceTrail::new(),
-            tm1_evidence_terms: EvidenceTrail::new(),
-        }
+        NTermSpVsTm1Posterior::from_pvtopo01_v2(
+            p_sp_raw,
+            p_tm1_raw,
+            map_pos,
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        )
     }
 
     /// Exact calibrated CRF posterior probability $P(C \ge \text{pos}_1 \mid X)$ that 1-based

@@ -23,11 +23,12 @@ use pvault_core::biophysics::{ConstructCompartmentIntent, EffectiveExpressionHos
 use pvault_core::types::{ConstructPos1, ConstructSpan1, StructureSource};
 use std::fmt::Write as _;
 
-const SP_CYS_UNCERTAINTY_BAND_NOTE: &str = " [Note: unmodeled N-terminal cysteine lies in the SignalP-HMM cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
+const SP_CYS_UNCERTAINTY_BAND_NOTE_SIGNALP: &str = " [Note: unmodeled N-terminal cysteine lies in the SignalP-HMM cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
+const SP_CYS_UNCERTAINTY_BAND_NOTE_PVTOPO: &str = " [Note: unmodeled N-terminal cysteine lies in the PVTOPO01 v2 CRF cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
 
 /// Reconciles an `ODD_CYSTEINE_COUNT_SECRETED` observation with [`SpCleavedCysAdjustment`],
 /// suppressing the observation when the odd Cys lives inside an uncleaved signal peptide that
-/// will be excised upon secretion (`INV-W4B-SP-CYS-ODD-1`).
+/// will be excised upon secretion (`INV-W4B-SP-CYS-ODD-1`, `INV-PVTOPO-NTERM-SSOT`).
 fn apply_sp_cys_adjustment_to_odd_obs(
     mut obs: AuditObservationDto,
     adj: &SpCleavedCysAdjustment,
@@ -36,7 +37,23 @@ fn apply_sp_cys_adjustment_to_odd_obs(
         SpCleavedCysAdjustment::None => Some(obs),
         SpCleavedCysAdjustment::ExcludeOddSpCleaved => None,
         SpCleavedCysAdjustment::SoftenedAmbiguousSpBand { evidence } => {
-            obs.message.push_str(SP_CYS_UNCERTAINTY_BAND_NOTE);
+            let source = if evidence
+                .as_ref()
+                .is_some_and(|ev| ev.evidence_terms.iter().any(|t| t.source == "pvtopo01_v2"))
+            {
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2
+            } else {
+                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
+            };
+            let note = match source {
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => {
+                    SP_CYS_UNCERTAINTY_BAND_NOTE_PVTOPO
+                }
+                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
+                    SP_CYS_UNCERTAINTY_BAND_NOTE_SIGNALP
+                }
+            };
+            obs.message.push_str(note);
             Some(obs.with_opt_calibrated_evidence(evidence.clone()))
         }
         SpCleavedCysAdjustment::AttachEvidence(ev) => {

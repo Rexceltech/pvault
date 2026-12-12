@@ -54,18 +54,12 @@ fn cyp3a4_marginal_internal_helix_inside_pf00067_pruned_while_n_anchor_and_gpcr_
     let cyp_seq = vec![Residue::A; 503];
     let cyp_cache = Tm3dChainEvalCache::build(&cyp_seq, &cyp_tms, &empty_spine);
 
-    let ctx_n_anchor = classify_tm_helix_domain_context(
-        0,
-        Tm3dSlabEvidence::Unmodeled,
-        &pdom_cyp,
-        &empty_spine,
-        &cyp_cache,
-    );
+    let ctx_n_anchor =
+        classify_tm_helix_domain_context(0, Tm3dSlabEvidence::Unmodeled, &pdom_cyp, &cyp_cache);
     let ctx_internal = classify_tm_helix_domain_context(
         1,
         Tm3dSlabEvidence::DisprovedSolubleNonSlab,
         &pdom_cyp,
-        &empty_spine,
         &cyp_cache,
     );
     assert_eq!(ctx_n_anchor, TmHelixDomainContext::None);
@@ -98,13 +92,8 @@ fn cyp3a4_marginal_internal_helix_inside_pf00067_pruned_while_n_anchor_and_gpcr_
         mk_tm(307, 328, -4.01),
     ];
     let gpcr_cache = Tm3dChainEvalCache::build(&cyp_seq, &gpcr_tms, &empty_spine);
-    let ctx_gpcr = classify_tm_helix_domain_context(
-        3,
-        Tm3dSlabEvidence::Unmodeled,
-        &pdom_gpcr,
-        &empty_spine,
-        &gpcr_cache,
-    );
+    let ctx_gpcr =
+        classify_tm_helix_domain_context(3, Tm3dSlabEvidence::Unmodeled, &pdom_gpcr, &gpcr_cache);
     assert_eq!(ctx_gpcr, TmHelixDomainContext::None);
 }
 
@@ -358,11 +347,6 @@ fn pdom_span_is_modeled_globular_3d_rejects_nan_ca_coordinates() {
     spine.core.projection = Some(proj);
 
     let sp_dom = ConstructSpan1::from_raw_1based(10, 210).expect("span");
-    let sp_tm = ConstructSpan1::from_raw_1based(80, 100).expect("span");
-    assert!(
-        !pdom_span_is_modeled_globular_3d(sp_dom, sp_tm, &spine),
-        "NaN Cα template must never count as modeled 3D globular context"
-    );
     let pdom = PreDomakPdomResult {
         spans: vec![LabeledDomainSpan {
             span: sp_dom,
@@ -374,9 +358,86 @@ fn pdom_span_is_modeled_globular_3d_rejects_nan_ca_coordinates() {
     let tm = [mk_tm(80, 100, 1.0)];
     let cache = Tm3dChainEvalCache::build(&seq, &tm, &spine);
     assert_eq!(
-        classify_tm_helix_domain_context(0, Tm3dSlabEvidence::Unmodeled, &pdom, &spine, &cache),
+        classify_tm_helix_domain_context(0, Tm3dSlabEvidence::Unmodeled, &pdom, &cache),
         TmHelixDomainContext::InsideGlobularPfam,
         "NaN Cα template must stay InsideGlobularPfam, never InsidePfamAnd3dGlobular"
+    );
+}
+
+#[test]
+fn exposed_single_pass_tm_inside_modeled_pfam_not_falsely_pruned_and_no_3d_double_count() {
+    let seq = vec![Residue::L; 220];
+    let sp_dom = ConstructSpan1::from_raw_1based(10, 210).expect("span");
+    let pdom = PreDomakPdomResult {
+        spans: vec![LabeledDomainSpan {
+            span: sp_dom,
+            family_name: Some("PF12345".to_owned()),
+            canonical_len_bounds: None,
+        }],
+        ..PreDomakPdomResult::default()
+    };
+    let spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
+
+    // 1. Exposed single-pass TM (`ExposedLipidBeltOrTmBundle`) inside a modeled Pfam domain
+    //    must NOT be escalated to `InsidePfamAnd3dGlobular`, and must be preserved (not pruned)
+    //    across Hessa ΔG in [-1.6, -0.5] kcal/mol under calibrated T = 1.566174.
+    for dg in [-1.6_f32, -1.5, -1.0, -0.5] {
+        let tms = [mk_tm(80, 100, -dg)];
+        let mut cache = Tm3dChainEvalCache::build(&seq, &tms, &spine);
+        cache.resolved_envs[0] = TmSpan3dEnvironment::ExposedLipidBeltOrTmBundle;
+        let slab = classify_tm_helix_3d_slab_evidence(0, &[], &cache);
+        assert_eq!(slab, Tm3dSlabEvidence::Unmodeled);
+        let dom_ctx = classify_tm_helix_domain_context(0, slab, &pdom, &cache);
+        assert_eq!(
+            dom_ctx,
+            TmHelixDomainContext::InsideGlobularPfam,
+            "ExposedLipidBeltOrTmBundle must never escalate to InsidePfamAnd3dGlobular"
+        );
+        let post = fuse_single_tm_helix_posterior(
+            TmHelixEvidenceInput {
+                hessa_dg_kcal: dg,
+                domain_context: dom_ctx,
+                slab_3d: slab,
+                insertion_context: TmInsertionContext::Standalone,
+            },
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        assert_ne!(
+            post.tier,
+            BayesianDecisionTier::ConfidentNegative,
+            "Exposed single-pass TM at ΔG={dg} must not be falsely pruned (p_tm={})",
+            post.p_tm
+        );
+    }
+
+    // 2. Verified 3D burial (`BuriedInHydrophilicGlobularShell`) inside Pfam DOES escalate to
+    //    `InsidePfamAnd3dGlobular` when `slab_3d == Unmodeled`, while `NonSpanningLoop`
+    //    (`DisprovedSolubleNonSlab`) caps domain context to 1D `InsideGlobularPfam` (no 3D double-count).
+    let tms = [mk_tm(80, 100, 0.5)];
+    let mut buried_cache = Tm3dChainEvalCache::build(&seq, &tms, &spine);
+    buried_cache.resolved_envs[0] = TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell;
+    assert_eq!(
+        classify_tm_helix_domain_context(0, Tm3dSlabEvidence::Unmodeled, &pdom, &buried_cache),
+        TmHelixDomainContext::InsidePfamAnd3dGlobular
+    );
+    assert_eq!(
+        classify_tm_helix_domain_context(
+            0,
+            Tm3dSlabEvidence::DisprovedSolubleNonSlab,
+            &pdom,
+            &buried_cache,
+        ),
+        TmHelixDomainContext::InsideGlobularPfam,
+        "DisprovedSolubleNonSlab must prevent 3D double-counting in domain_context"
+    );
+
+    let mut loop_cache = Tm3dChainEvalCache::build(&seq, &tms, &spine);
+    loop_cache.resolved_envs[0] = TmSpan3dEnvironment::NonSpanningLoop;
+    let loop_slab = classify_tm_helix_3d_slab_evidence(0, &[], &loop_cache);
+    assert_eq!(loop_slab, Tm3dSlabEvidence::DisprovedSolubleNonSlab);
+    assert_eq!(
+        classify_tm_helix_domain_context(0, loop_slab, &pdom, &loop_cache),
+        TmHelixDomainContext::InsideGlobularPfam
     );
 }
 

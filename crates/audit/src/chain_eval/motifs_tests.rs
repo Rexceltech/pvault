@@ -803,3 +803,74 @@ fn wave5a_req6_secreted_nterm_sp_linker_furin_positive_and_negative_gates() {
         "Canonical engineered leader + unaligned post-SP RKKR must fire"
     );
 }
+
+#[test]
+fn pdom_cofactor_uses_actual_apo_template_identity_and_fails_closed_on_uncalibrated_ece() {
+    use pvault_core::biophysics::{BayesianDecisionTier, EvidenceTermKind};
+    use pvault_core::types::{StructureSource, lookup_pfam_obligate_cofactor};
+
+    let pf00067 = lookup_pfam_obligate_cofactor("PF00067").expect("PF00067 heme");
+    let seq = vec![Residue::A; 80];
+    let mut dom40 = make_test_projected_domain_3d(0, 80, Some("1ABC_A"));
+    dom40.modality = crate::structural_model::Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(2.0),
+        false,
+        pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    );
+    dom40.provenance_segments = vec![crate::dto::ProjectedDomainTemplateDto {
+        query_span: ConstructSpan1::from_raw_1based(1, 80).expect("span"),
+        template_accession: "1ABC_A".to_owned(),
+        template_source: Some(StructureSource::WwPdb),
+        identity_pct: 40,
+        mapped_residues: 80,
+    }];
+
+    let ctx40 = ContextualMotifContext {
+        construct_slice: PolypeptideSlice::full_length(&seq),
+        intent: ConstructCompartmentIntent::Cytosolic,
+        exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
+        pdom_cofactors: &[pf00067],
+        domains: &[dom40],
+        ..ContextualMotifContext::default()
+    };
+    let out40 = partition_chain_motifs(&[], &ctx40);
+    assert_eq!(out40.cofactors.len(), 1);
+    let post40 = out40.cofactors[0]
+        .bayesian_posterior
+        .expect("bayesian posterior");
+    // Uncalibrated CofactorFusion (ECE=1.0) must fail closed to AmbiguousAbstain.
+    assert_eq!(post40.tier, BayesianDecisionTier::AmbiguousAbstain);
+    // 40%-ID apo template must weight by 0.40^2 = 0.16 (`-1.80 * ln(2) * 0.16 ≈ -0.1996`),
+    // NEVER fabricated 100%-ID (`-1.248`).
+    let apo_term = post40
+        .evidence_terms
+        .as_slice()
+        .iter()
+        .find(|t| t.kind == EvidenceTermKind::ExperimentalApoNegativeEvidence)
+        .expect("apo term present");
+    let expected_apo_llr = -1.80_f64 * 2.0_f64.ln() * 0.16;
+    assert!(
+        (f64::from(apo_term.log_odds_delta) - expected_apo_llr).abs() <= 1e-3,
+        "Expected 40%-ID apo LLR ≈ {expected_apo_llr:.4}, got {}",
+        apo_term.log_odds_delta
+    );
+
+    // Without experimental domain provenance, apo_ev must NOT fabricate 100% identity.
+    let ctx_no_dom = ContextualMotifContext {
+        domains: &[],
+        ..ctx40
+    };
+    let out_no_dom = partition_chain_motifs(&[], &ctx_no_dom);
+    let post_no_dom = out_no_dom.cofactors[0]
+        .bayesian_posterior
+        .expect("bayesian posterior");
+    assert!(
+        !post_no_dom
+            .evidence_terms
+            .as_slice()
+            .iter()
+            .any(|t| t.kind == EvidenceTermKind::ExperimentalApoNegativeEvidence),
+        "Missing domain provenance must not fabricate 100%-ID experimental apo negative evidence"
+    );
+}

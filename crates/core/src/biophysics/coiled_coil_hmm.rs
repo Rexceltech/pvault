@@ -1525,7 +1525,7 @@ mod tests {
             assert_eq!(v.to_bits(), 1.0_f32.to_bits());
         }
         // 3. Padding lane 7 of MARCOIL_PAIR_FACTOR_U8 must always be neutral 64 and all entries positive
-        for dist_tbl in &MARCOIL_PAIR_FACTOR_U8 {
+        for (d_idx, dist_tbl) in MARCOIL_PAIR_FACTOR_U8.iter().enumerate() {
             for pair_row in dist_tbl {
                 assert_eq!(pair_row[7], MARCOIL_PAIR_NEUTRAL_U8);
                 for &code in &pair_row[..7] {
@@ -1534,6 +1534,26 @@ mod tests {
                         "pair factor code {code} outside expected shifted-Q7 range"
                     );
                 }
+            }
+            // INV-MARCOIL-PAIR-BG-NORM: each (d, r) slice must normalize to unit expectation
+            // under the background product distribution BG x BG within shifted-Q7 quantization <= 0.005.
+            let mut pair_exps = [0.0_f64; 7];
+            for (ap, &bg_prev) in MARCOIL_BG_FREQ_20.iter().enumerate() {
+                for (ac, &bg_cur) in MARCOIL_BG_FREQ_20.iter().enumerate() {
+                    let weight = bg_prev * bg_cur;
+                    let row = &dist_tbl[ap * 20 + ac][..7];
+                    for (acc, &code) in pair_exps.iter_mut().zip(row) {
+                        let factor = f64::from(MARCOIL_PAIR_FACTOR_BASE)
+                            + f64::from(code) * f64::from(MARCOIL_PAIR_FACTOR_STEP);
+                        *acc += weight * factor;
+                    }
+                }
+            }
+            for (r, &pair_exp) in pair_exps.iter().enumerate() {
+                assert!(
+                    (pair_exp - 1.0).abs() <= 0.005,
+                    "MARCOIL_PAIR_FACTOR_U8[d={d_idx}][r={r}] BG x BG expectation drifted: {pair_exp}"
+                );
             }
         }
         // 4. IUPAC J-substituted leucine zipper must be detected with hydrophobic core occupancy

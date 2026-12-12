@@ -964,6 +964,17 @@ fn build_buried_solenoid_fixture(
     Vec<BackboneResidueAtoms>,
     Vec<TopologySpanDto>,
 ) {
+    build_buried_solenoid_fixture_with_peak(num_false_tms, 0.75)
+}
+
+fn build_buried_solenoid_fixture_with_peak(
+    num_false_tms: usize,
+    peak_score: f32,
+) -> (
+    Vec<Residue>,
+    Vec<BackboneResidueAtoms>,
+    Vec<TopologySpanDto>,
+) {
     let total_len = 300usize;
     let mut seq: Vec<Residue> = (0..total_len)
         .map(|i| [Residue::E, Residue::K, Residue::D, Residue::Q][i % 4])
@@ -981,7 +992,7 @@ fn build_buried_solenoid_fixture(
         tms.push(mk_tm(
             u16::try_from(s0 + 1).expect("s1"),
             u16::try_from(s0 + 21).expect("e1"),
-            0.75,
+            peak_score,
         ));
     }
 
@@ -1035,8 +1046,11 @@ fn build_buried_solenoid_fixture(
 
 #[test]
 fn wave2_pr5_solenoid_1_2_and_3_span_false_tms_all_classify_buried_and_prune_without_len2_hack() {
+    // Under calibrated TmHelix temperature T = 1.5662, a buried solenoid helix at ΔG = -0.50
+    // kcal/mol (peak_score = 0.50) yields calibrated P(TM) ≈ 0.1787 <= 0.20 (ConfidentNegative ->
+    // pruned across 1-, 2-, and 3-span false TM constellations).
     for num_tms in [1usize, 2, 3] {
-        let (seq, atoms, tms) = build_buried_solenoid_fixture(num_tms);
+        let (seq, atoms, tms) = build_buried_solenoid_fixture_with_peak(num_tms, 0.50);
         let spine = spine_with_primary_and_afdb(
             seq.len(),
             Some((seq.clone(), atoms, identity_proj(seq.len()))),
@@ -1072,6 +1086,35 @@ fn wave2_pr5_solenoid_1_2_and_3_span_false_tms_all_classify_buried_and_prune_wit
         );
         assert_eq!(bio.tm_helices, 0, "num_tms={num_tms}");
     }
+    // At borderline ΔG = -0.75 kcal/mol (peak_score = 0.75), calibrated P(TM) ≈ 0.2200 > 0.20
+    // lies inside the Chow abstain band so the filter honestly retains rather than over-pruning.
+    let (seq, atoms, tms) = build_buried_solenoid_fixture_with_peak(1, 0.75);
+    let spine = spine_with_primary_and_afdb(
+        seq.len(),
+        Some((seq.clone(), atoms, identity_proj(seq.len()))),
+        None,
+    );
+    let mut crop = SolubleCoreCropDto {
+        recommended_span: Some(cspan(1, u16::try_from(seq.len()).expect("len"))),
+        topology_spans: tms,
+        ..compute_soluble_core_crop(PolypeptideSlice::full_length(&[]))
+    };
+    let mut bio = BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(&seq));
+    bio.tm_helices = 1;
+    let empty_pdom = PreDomakPdomResult::default();
+    let _ = apply_3d_tm_corroboration_and_globular_filter(
+        PolypeptideSlice::full_length(&seq),
+        ConstructCompartmentIntent::Cytosolic,
+        SignalPeptideOverride::curated_flag(false),
+        &empty_pdom,
+        &spine,
+        &mut crop,
+        &mut bio,
+    );
+    assert_eq!(
+        bio.tm_helices, 1,
+        "calibrated T=1.5662 abstains at p_tm=0.220"
+    );
 }
 
 fn apply_se3_transform(src: &[BackboneResidueAtoms]) -> Vec<BackboneResidueAtoms> {

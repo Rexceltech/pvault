@@ -22,13 +22,17 @@ use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1};
 use pvault_query::reader::CladeConservationProfile;
 
 /// Stack-`Copy` per-chain Bayesian glass-box posterior evidence carrier threaded from
-/// `chain_eval/` into `diagnostics/` (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+/// `chain_eval/` into `diagnostics/` (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`,
+/// `INV-PVTOPO-NTERM-SSOT`).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct ChainBayesianEvidence {
-    /// Probabilistic `SP-vs-TM1` posterior strictly when evaluated under `Predicted` provenance
-    /// without upstream deterministic `.pdom`/3D-disulfide or cytoplasmic SP retraction (`None` for
-    /// `Curated` or retracted SPs).
-    pub(crate) sp_vs_tm1: Option<pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    /// Probabilistic N-terminal SP/TM1 evidence with explicit predictor provenance strictly when
+    /// evaluated under `Predicted`/`NeuralPredicted` provenance without upstream deterministic
+    /// `.pdom`/3D-disulfide or cytoplasmic SP retraction (`None` for `Curated` or retracted SPs).
+    pub(crate) nterm_topology: Option<pvault_core::biophysics::NtermTopologyEvidence>,
+    /// Governing N-terminal & TM topology predictor provenance (`Pvtopo01V2` whenever the spine
+    /// evaluated `PVTOPO01 v2`, else `SignalpHmm`) driving Stage-4 diagnostic prose.
+    pub(crate) topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource,
     /// Strongest retained transmembrane helix posterior on this chain (incorporating Hessa
     /// `ΔG_app`, multi-pass cooperative stabilization, and any 3D lipid-belt/globular-domain terms).
     pub(crate) strongest_tm_helix: Option<pvault_core::biophysics::TmHelixPosterior>,

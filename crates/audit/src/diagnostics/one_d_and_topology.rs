@@ -397,11 +397,11 @@ fn emit_cytosolic_sp_conflict(
     out: &mut DiagnosticSink,
 ) {
     let calibrated_evidence = ctx
-        .sp_posterior
-        .map(|p| pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false));
+        .nterm_evidence
+        .map(|ev| pvault_core::biophysics::project_nterm_topology_diagnostic_evidence(ev, false));
     // INV-W11-SP-POSTERIOR-SSOT-2: defense-in-depth invariant — never emit a hard
     // `SIGNAL_PEPTIDE_IN_CYTOSOLIC` conflict when calibrated `posterior_probability < 0.50`
-    // (or non-finite). Canonical recombinant leaders carry `sp_posterior == None` and always emit.
+    // (or non-finite). Canonical recombinant leaders carry `nterm_evidence == None` and always emit.
     if let Some(ref ev) = calibrated_evidence
         && ev
             .posterior_probability
@@ -427,7 +427,7 @@ fn emit_cytosolic_sp_conflict(
 
 struct PresentSpRenderCtx<'a> {
     term_arch: &'a TerminalArchitecture<'a>,
-    sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    nterm_evidence: Option<&'a pvault_core::biophysics::NtermTopologyEvidence>,
 }
 
 fn incompatible_canonical_leader(
@@ -514,8 +514,10 @@ fn emit_present_sp_diagnostic(
                         ConstructSpan1::from_raw_1based(next_start, end_pos)
                             .map(DiagnosticAction::StripSignal),
                     )
-                    .with_opt_calibrated_evidence(ctx.sp_posterior.map(|p| {
-                        pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)
+                    .with_opt_calibrated_evidence(ctx.nterm_evidence.map(|ev| {
+                        pvault_core::biophysics::project_nterm_topology_diagnostic_evidence(
+                            ev, false,
+                        )
                     })),
                 );
                 if let Some(leader) = mismatched_leader {
@@ -672,18 +674,103 @@ fn emit_non_sec_spi_leader_skipped(
     }
 }
 
+fn emit_sp_cleavage_blocked_conflict(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    raw_span: ConstructSpan1,
+    blocked_pos: ConstructPos1,
+    blocked_residue: Residue,
+    cleavage_slot: pvault_core::biophysics::SpCleavageBlockSlot,
+    out: &mut DiagnosticSink,
+) {
+    if let Some(leader) = incompatible_canonical_leader(chain, policy) {
+        emit_host_expression_incompatibility_conflict(
+            chain.chain_id,
+            leader,
+            policy,
+            Some(raw_span),
+            out,
+        );
+    }
+    let slot_label = match cleavage_slot {
+        pvault_core::biophysics::SpCleavageBlockSlot::MinusOneP1 => "-1 (P1)",
+        pvault_core::biophysics::SpCleavageBlockSlot::MinusThreeP3 => "-3 (P3)",
+    };
+    out.emit_conflict(AuditConflictDto::for_chain_span(
+        chain.chain_id,
+        Some(raw_span),
+        AuditConflictCode::SignalPeptideCleavageBlocked,
+        format!(
+            "Signal Peptidase I (SPase I) cleavage of Sec/SPI signal peptide ({}..={}) is blocked by '{}' at position {} ({slot_label}, violating the von Heijne 1986 (-3, -1) small-neutral rule); signal peptide cleavage was withheld and the uncleaved preprotein was retained.",
+            raw_span.start_1based(),
+            raw_span.end_1based(),
+            blocked_residue.to_char(),
+            blocked_pos.get(),
+        ),
+    ));
+}
+
+fn emit_sp_organelle_transit_observation(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    raw_span: ConstructSpan1,
+    sp_source: pvault_core::biophysics::NtermEvidenceSource,
+    out: &mut DiagnosticSink,
+) {
+    if let Some(leader) = incompatible_canonical_leader(chain, policy) {
+        emit_host_expression_incompatibility_conflict(
+            chain.chain_id,
+            leader,
+            policy,
+            Some(raw_span),
+            out,
+        );
+    }
+    let predictor_label = match sp_source {
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => {
+            "PVTOPO01 v2 Sec/SPI prediction"
+        }
+        pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
+            "1D Sec/SPI signal-peptide HMM hit"
+        }
+    };
+    out.emit_observation(AuditObservationDto::for_chain_span(
+        chain.chain_id,
+        Some(raw_span),
+        AuditObservationCode::OrganelleTransitPeptideConflict,
+        format!(
+            "{predictor_label} ({}..={}) conflicts with organelle/mitochondrial compartment hints (mitochondrial or chloroplast transit peptide overlap); ER Signal Peptidase I cleavage was not applied and the intact polypeptide was retained.",
+            raw_span.start_1based(),
+            raw_span.end_1based(),
+        ),
+    ));
+}
+
 pub(crate) fn append_signal_peptide_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
     compartment_flags: CompartmentHintFlags,
-    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    nterm_evidence: Option<&pvault_core::biophysics::NtermTopologyEvidence>,
     pvtopo_leader_evidence: super::PvTopoLeaderEvidence,
     out: &mut DiagnosticSink,
 ) {
     let ctx = PresentSpRenderCtx {
         term_arch,
-        sp_posterior,
+        nterm_evidence,
     };
+    let sp_source = nterm_evidence.map_or_else(
+        || {
+            if matches!(
+                pvtopo_leader_evidence,
+                super::PvTopoLeaderEvidence::Unavailable
+            ) {
+                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
+            } else {
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2
+            }
+        },
+        |ev| ev.source,
+    );
     match ctx.term_arch.signal_peptide {
         SignalPeptideOrderStatus::NativeLeading { span } => {
             emit_present_sp_diagnostic(chain, None, span, &ctx, out);
@@ -699,53 +786,23 @@ pub(crate) fn append_signal_peptide_diagnostics(
             blocked_pos,
             blocked_residue,
             cleavage_slot,
-        } => {
-            if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
-                emit_host_expression_incompatibility_conflict(
-                    chain.chain_id,
-                    leader,
-                    term_arch.policy,
-                    Some(raw_span),
-                    out,
-                );
-            }
-            let slot_label = match cleavage_slot {
-                pvault_core::biophysics::SpCleavageBlockSlot::MinusOneP1 => "-1 (P1)",
-                pvault_core::biophysics::SpCleavageBlockSlot::MinusThreeP3 => "-3 (P3)",
-            };
-            out.emit_conflict(AuditConflictDto::for_chain_span(
-                chain.chain_id,
-                Some(raw_span),
-                AuditConflictCode::SignalPeptideCleavageBlocked,
-                format!(
-                    "Signal Peptidase I (SPase I) cleavage of Sec/SPI signal peptide ({}..={}) is blocked by '{}' at position {} ({slot_label}, violating the von Heijne 1986 (-3, -1) small-neutral rule); signal peptide cleavage was withheld and the uncleaved preprotein was retained.",
-                    raw_span.start_1based(),
-                    raw_span.end_1based(),
-                    blocked_residue.to_char(),
-                    blocked_pos.get(),
-                ),
-            ));
-        }
+        } => emit_sp_cleavage_blocked_conflict(
+            chain,
+            term_arch.policy,
+            raw_span,
+            blocked_pos,
+            blocked_residue,
+            cleavage_slot,
+            out,
+        ),
         SignalPeptideOrderStatus::OrganelleTransitConflict { raw_span } => {
-            if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
-                emit_host_expression_incompatibility_conflict(
-                    chain.chain_id,
-                    leader,
-                    term_arch.policy,
-                    Some(raw_span),
-                    out,
-                );
-            }
-            out.emit_observation(AuditObservationDto::for_chain_span(
-                chain.chain_id,
-                Some(raw_span),
-                AuditObservationCode::OrganelleTransitPeptideConflict,
-                format!(
-                    "1D Sec/SPI signal-peptide HMM hit ({}..={}) conflicts with organelle/mitochondrial compartment hints (mitochondrial or chloroplast transit peptide overlap); ER Signal Peptidase I cleavage was not applied and the intact polypeptide was retained.",
-                    raw_span.start_1based(),
-                    raw_span.end_1based(),
-                ),
-            ));
+            emit_sp_organelle_transit_observation(
+                chain,
+                term_arch.policy,
+                raw_span,
+                sp_source,
+                out,
+            );
         }
         SignalPeptideOrderStatus::Absent => {
             if let Some(leader) = incompatible_canonical_leader(chain, term_arch.policy) {
@@ -808,21 +865,22 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
         slice.chain,
         term_arch,
         slice.biology.compartment_flags,
-        slice.bayesian_evidence.sp_vs_tm1.as_ref(),
+        slice.bayesian_evidence.nterm_topology.as_ref(),
         slice.pvtopo_leader_evidence,
         out,
     );
     append_chain_tm_diagnostics(slice, out);
 }
 
-/// Shared single-authority constructor for `NO_TM_IN_MEMBRANE_INTENT` conflict, called inline for
-/// monomers and deferred post-Stage-3 in `diagnostics::multimer` for multimers (`INV-AUDIT-ADT-TRUST-7`,
-/// `INV-W8-10`). Returns `None` strictly for prokaryotic Sec/SPII lipobox lipoproteins.
-#[must_use]
-pub(super) fn build_no_tm_in_membrane_intent_conflict(
+fn build_no_tm_in_membrane_intent_conflict_for_source(
     chain_id: u32,
     zero_tm_policy: MembraneZeroTmPolicy,
+    source: pvault_core::biophysics::NtermEvidenceSource,
 ) -> Option<AuditConflictDto> {
+    let method_tag = match source {
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => "PVTOPO01 v2",
+        pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => "Hessa ΔG_app",
+    };
     match zero_tm_policy {
         MembraneZeroTmPolicy::AbstainProkaryoticLipobox => None,
         MembraneZeroTmPolicy::ConflictSwitchToSecreted => Some(
@@ -830,7 +888,9 @@ pub(super) fn build_no_tm_in_membrane_intent_conflict(
                 chain_id,
                 Vec::new(),
                 AuditConflictCode::NoTmInMembraneIntent,
-                "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; secretory signal peptide, disulfide, or extracellular/GPI-anchor cues indicate an extracellular or lipid-anchored secreted protein rather than an integral transmembrane protein.".to_owned(),
+                format!(
+                    "0 α-helical transmembrane helices ({method_tag}) and no outer-membrane β-barrel signature detected under Membrane intent; secretory signal peptide, disulfide, or extracellular/GPI-anchor cues indicate an extracellular or lipid-anchored secreted protein rather than an integral transmembrane protein."
+                ),
             )
             .with_typed_action(DiagnosticAction::SwitchIntent(
                 ConstructCompartmentIntent::Secreted,
@@ -841,7 +901,9 @@ pub(super) fn build_no_tm_in_membrane_intent_conflict(
                 chain_id,
                 Vec::new(),
                 AuditConflictCode::NoTmInMembraneIntent,
-                "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
+                format!(
+                    "0 α-helical transmembrane helices ({method_tag}) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile."
+                ),
             )
             .with_typed_action(DiagnosticAction::SwitchIntent(
                 ConstructCompartmentIntent::Cytosolic,
@@ -850,9 +912,25 @@ pub(super) fn build_no_tm_in_membrane_intent_conflict(
     }
 }
 
+/// Shared single-authority constructor for `NO_TM_IN_MEMBRANE_INTENT` conflict, called inline for
+/// monomers and deferred post-Stage-3 in `diagnostics::multimer` for multimers (`INV-AUDIT-ADT-TRUST-7`,
+/// `INV-W8-10`). Returns `None` strictly for prokaryotic Sec/SPII lipobox lipoproteins.
+#[must_use]
+pub(super) fn build_no_tm_in_membrane_intent_conflict(
+    chain_id: u32,
+    zero_tm_policy: MembraneZeroTmPolicy,
+) -> Option<AuditConflictDto> {
+    build_no_tm_in_membrane_intent_conflict_for_source(
+        chain_id,
+        zero_tm_policy,
+        pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
+    )
+}
+
 fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
     let chain = slice.chain;
     let intent = slice.policy.intent;
+    let topo_source = slice.bayesian_evidence.topology_predictor_source;
     let tm_evidence = slice
         .bayesian_evidence
         .strongest_tm_helix
@@ -865,16 +943,40 @@ fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSin
             slice.stoichiometry,
             slice.biology,
             slice.membrane_zero_tm_policy,
+            topo_source,
             out,
         ),
         (ConstructCompartmentIntent::Cytosolic, tm) => {
+            let method_clause = match topo_source {
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => "PVTOPO01 v2",
+                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
+                    let has_3d_slab = slice
+                        .bayesian_evidence
+                        .strongest_tm_helix
+                        .as_ref()
+                        .is_some_and(|h| {
+                            h.evidence_terms.as_slice().iter().any(|t| {
+                                matches!(
+                                    t.kind,
+                                    pvault_core::biophysics::EvidenceTermKind::Membrane3dSlab
+                                        | pvault_core::biophysics::EvidenceTermKind::AfdbMembrane3dSlab
+                                )
+                            })
+                        });
+                    if has_3d_slab {
+                        "Hessa ΔG_app + 3D membrane-slab"
+                    } else {
+                        "Hessa ΔG_app <= 0 kcal/mol"
+                    }
+                }
+            };
             out.emit_conflict(
                 AuditConflictDto::for_chain(
                     chain.chain_id,
                     slice.tm_spans.to_vec(),
                     AuditConflictCode::TmInCytosolic,
                     format!(
-                        "{tm} α-helical transmembrane helix/helices detected (Hessa ΔG_app <= 0 kcal/mol) under Cytosolic expression intent."
+                        "{tm} α-helical transmembrane helix/helices detected ({method_clause}) under Cytosolic expression intent."
                     ),
                 )
                 .with_typed_action(DiagnosticAction::SwitchIntent(
@@ -909,6 +1011,7 @@ fn append_zero_tm_intent_diagnostics(
     stoichiometry: ComplexStoichiometryKind,
     biology: ChainBiologyClass,
     zero_tm_policy: MembraneZeroTmPolicy,
+    topo_source: pvault_core::biophysics::NtermEvidenceSource,
     out: &mut DiagnosticSink,
 ) {
     if biology.topology.is_outer_membrane_beta_barrel() {
@@ -941,8 +1044,11 @@ fn append_zero_tm_intent_diagnostics(
     }
     if intent == ConstructCompartmentIntent::Membrane
         && !stoichiometry.is_multimer()
-        && let Some(conflict) =
-            build_no_tm_in_membrane_intent_conflict(chain.chain_id, zero_tm_policy)
+        && let Some(conflict) = build_no_tm_in_membrane_intent_conflict_for_source(
+            chain.chain_id,
+            zero_tm_policy,
+            topo_source,
+        )
     {
         out.emit_conflict(conflict);
     }

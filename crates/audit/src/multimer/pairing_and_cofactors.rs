@@ -386,12 +386,13 @@ const _: () = assert!(core::mem::size_of::<Option<ChainConflictCompartment>>() =
 
 /// Pure $O(1)$ macro-compartment classifier shared by Stage 4 [`crate::ChainEvaluatedSummary`]
 /// evaluation and wire-level `coherence.rs` Rule 2 (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`,
-/// `INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`, `INV-W4-3`).
+/// `INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`, `INV-W4-3`, `INV-MULTIMER-COMPARTMENT-CONSISTENCY`).
 fn classify_conflict_compartment_core(
     flags: crate::chain_eval::biology::CompartmentHintFlags,
     has_tm: bool,
     has_sp: bool,
     oxidizing_3d_disulfides: Option<u16>,
+    interchain_disulfide_cys_count: u16,
 ) -> ChainConflictCompartment {
     if flags.is_non_empty() {
         return match crate::linkers_orthologs::CompartmentHintClass::from_flags(flags) {
@@ -424,22 +425,18 @@ fn classify_conflict_compartment_core(
     if has_tm {
         return ChainConflictCompartment::Abstain;
     }
-    let Some(total_oxidizing_disulfides) = oxidizing_3d_disulfides else {
-        // Without a 3D structure to verify disulfides, 0 observed 3D disulfides is missing data
-        // rather than proof of an intracellular disulfide-free fold (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
-        return if has_sp {
-            ChainConflictCompartment::PureExtracellular
-        } else {
-            ChainConflictCompartment::Abstain
-        };
-    };
-    if has_sp || total_oxidizing_disulfides >= 2 {
-        ChainConflictCompartment::PureExtracellular
-    } else if !has_sp && !has_tm && total_oxidizing_disulfides == 0 {
-        ChainConflictCompartment::PureIntracellular
-    } else {
-        ChainConflictCompartment::Abstain
+    if has_sp
+        || interchain_disulfide_cys_count >= 1
+        || oxidizing_3d_disulfides.is_some_and(|d| d >= 2)
+    {
+        return ChainConflictCompartment::PureExtracellular;
     }
+    // INV-MULTIMER-COMPARTMENT-CONSISTENCY: when `compartment_hints` are empty, absence of a
+    // signal peptide and 0 structural disulfides does NOT prove intracellular localization
+    // (mature SP-stripped secreted proteins, subtilisins, alpha-amylases, and disulfide-free
+    // binders share the identical 1D/3D profile) — abstain cleanly rather than emitting false
+    // `PureIntracellular` conflicts.
+    ChainConflictCompartment::Abstain
 }
 
 /// Classifies a Stage 3 [`crate::ChainEvaluatedSummary`] into a pure conflict macro-compartment
@@ -459,6 +456,7 @@ pub(crate) fn classify_chain_conflict_compartment_from_summary(
         has_tm,
         has_sp,
         summary.oxidizing_3d_disulfides,
+        summary.interchain_disulfide_cys_count,
     )
 }
 
@@ -471,6 +469,10 @@ pub(crate) fn classify_chain_conflict_compartment(
     let flags = crate::chain_eval::biology::CompartmentHintFlags::from_hint_strings(
         &chain.compartment_hints,
     );
+    let interchain_cys = chain
+        .surface_audit
+        .as_ref()
+        .map_or(0u16, |s| s.interchain_disulfide_cysteines_count);
     classify_conflict_compartment_core(
         flags,
         chain.tm_helices > 0,
@@ -478,6 +480,7 @@ pub(crate) fn classify_chain_conflict_compartment(
         crate::chain_eval::outcomes::ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(
             chain.surface_audit.as_ref(),
         ),
+        interchain_cys,
     )
 }
 
