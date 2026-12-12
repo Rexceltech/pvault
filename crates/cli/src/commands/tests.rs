@@ -734,7 +734,7 @@ fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
     let err_vep = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
         .expect_err("audit without PVVEP05 must fail closed")
         .to_string();
-    assert!(err_vep.contains("pvvep05_v50_fold1.pvvep") && err_vep.contains("--allow-no-vep"));
+    assert!(err_vep.contains("pvvep06_v60_fold1.pvvep") && err_vep.contains("--allow-no-vep"));
 
     args.allow_no_vep = true;
     let err_topo = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
@@ -817,7 +817,7 @@ fn rm176_cli_audit_disabled_flag_and_canonical_dual_models_load() {
             && svc_disabled.topo_status().is_disabled_by_flag()
     );
 
-    // 2. Canonical `<dir>/models/{pvvep05_v50_fold1.pvvep,pvtopo01_v2_a1_5fold.pvtopo}` loads fail-closed.
+    // 2. Canonical `<dir>/models/{pvvep06_v60_fold1.pvvep,pvtopo01_v2_a1_5fold.pvtopo}` loads fail-closed.
     write_test_cli_synthetic_models(tmp.path());
     (args.allow_no_vep, args.allow_no_topo) = (false, false);
     build_cli_audit_report_and_json(&args, CliModelOverrides::default())
@@ -983,9 +983,9 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
         .err()
         .expect("score-dms without PVVEP05 must fail closed")
         .to_string();
-    assert!(err_missing.contains("PVVEP05") || err_missing.contains("pvvep05"));
+    assert!(err_missing.contains("PVVEP05") || err_missing.contains("pvvep06"));
 
-    // 4. Staging canonical `models/pvvep05_v50_fold1.pvvep` auto-discovers PVVEP05 and emits
+    // 4. Staging canonical `models/pvvep06_v60_fold1.pvvep` auto-discovers PVVEP06/PVVEP05 and emits
     //    2-col CSV + `vep_status: "loaded"`.
     let (vep_path, _topo_path) = write_test_cli_synthetic_models(f.tmp.path());
     cmd_score_dms(

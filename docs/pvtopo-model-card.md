@@ -1,4 +1,4 @@
-# `PVTOPO01` v2 Model Card & Release History
+# `PVTOPO` Model Card & Release History (`PVTOPO01` v2 Active)
 
 `PVTOPO01` (`v2`, 5-fold `A1`) is a compact (`8.46 MiB`), pure-CPU **Tri-Modal Transmembrane Topology & Signal Peptide Predictor** integrated natively into `pvault` (`pvault audit`).
 
@@ -82,11 +82,11 @@ curl -fL -o models/pvtopo01_v2_a1_5fold.pvtopo \
   https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo01_v2_a1_5fold.pvtopo
 echo "329de161752da7378bb638b36dfb5e0046ea80b3c2e6e2527b3ef2d736393dd8  models/pvtopo01_v2_a1_5fold.pvtopo" | sha256sum -c -
 
-# Run a construct audit using both PVVEP05 and PVTOPO01 v2
+# Run a construct audit using both PVVEP06 and PVTOPO01 v2
 pvault audit \
   --vault sprot2503.pvault \
   --p3d structures.p3d \
-  --vep-model models/pvvep05_v50_fold1.pvvep \
+  --vep-model models/pvvep06_v60_fold1.pvvep \
   --topo-model models/pvtopo01_v2_a1_5fold.pvtopo \
   --parent P04637 \
   --mutations R175H

@@ -386,7 +386,7 @@ struct Cli {
     /// Optional companion `.p3d` 3D Structure & Conformation Vault path (auto-discovered at `<stem>.p3d` when omitted)
     #[arg(long, global = true)]
     p3d: Option<PathBuf>,
-    /// Optional `PVVEP05` / `PVVEP01` neural multimodal VEP model file (`.pvvep`; auto-discovered via `PVAULT_VEP_MODEL` or `<vault_dir>/models/pvvep05_v50_fold1.pvvep` when omitted)
+    /// Optional `PVVEP06` / `PVVEP05` / `PVVEP01` neural multimodal VEP model file (`.pvvep`; auto-discovered via `PVAULT_VEP_MODEL` or `<vault_dir>/models/pvvep06_v60_fold1.pvvep` when omitted)
     #[arg(long = "vep-model", global = true)]
     vep_model: Option<PathBuf>,
     /// Optional `PVTOPO01` neural topology & signal-peptide model file (`.pvtopo`; auto-discovered via `PVAULT_TOPO_MODEL` or `<vault_dir>/models/pvtopo01_v2_a1_5fold.pvtopo` when omitted)
