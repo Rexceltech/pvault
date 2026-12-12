@@ -470,9 +470,9 @@ jobs:
 
           ### Official Pre-Trained Model Weights (`CC-BY-NC-4.0`)
 
-          Official pure-CPU zero-copy `PVVEP05` (`14.70 MiB`) and `PVTOPO01 v2` (`8.46 MiB`) model weights are hosted at [huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models) (licensed under [`LICENSE-MODEL.md`](https://github.com/Rexceltech/pvault/blob/main/LICENSE-MODEL.md)):
+          Official pure-CPU zero-copy `PVVEP06` (`14.70 MiB`, unified `UnifiedMdi` sub+indel scoring) and `PVTOPO01 v2` (`8.46 MiB`) model weights are hosted at [huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models) (licensed under [`LICENSE-MODEL.md`](https://github.com/Rexceltech/pvault/blob/main/LICENSE-MODEL.md)):
 
-          - `pvvep05_v50_fold1.pvvep` (`SHA-256: 024b6fc5fa8b0e238c3d395703270ba77575536f4c20264c368a28ca3da1e0c9`)
+          - `pvvep06_v60_fold1.pvvep` (`SHA-256: ed47b5533c12dae67db2d00a7c73a27032e0ee488a4eb052059c816f7852c79c`)
           - `pvtopo01_v2_a1_5fold.pvtopo` (`SHA-256: 329de161752da7378bb638b36dfb5e0046ea80b3c2e6e2527b3ef2d736393dd8`)
 
           ### Minimum CPU Requirements
