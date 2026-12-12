@@ -1051,12 +1051,14 @@ pub struct P3dStructuralSearchHitDto {
     #[serde(skip)]
     pub gap_opens: u16,
     pub cigar: String,
-    pub tm_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_score: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superposed_rmsd_angstroms: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lddt: Option<f32>,
-    pub fold_similarity_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_similarity_class: Option<FoldSimilarityClass>,
 }
 
 /// Cohesive domain result returned by [`crate::service::VaultService::resolve_sequence_ensemble_3d`]

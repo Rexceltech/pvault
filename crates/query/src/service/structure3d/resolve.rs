@@ -183,11 +183,11 @@ fn quantize_mean_bfactor_half(mean_b_factor: Option<f32>) -> u16 {
     clippy::cast_sign_loss,
     reason = "clamped tm_score * 1000.0 is finite in [0.0, 1000.0] before cast to u16"
 )]
-fn quantize_neg_tm_milli(tm_score: f32) -> u16 {
-    if !tm_score.is_finite() {
+fn quantize_neg_tm_milli(tm_score: Option<f32>) -> u16 {
+    let Some(tm) = tm_score.filter(|v| v.is_finite()) else {
         return u16::MAX;
-    }
-    let tm_milli = (tm_score.clamp(0.0, 1.0) * 1000.0).round() as u16;
+    };
+    let tm_milli = (tm.clamp(0.0, 1.0) * 1000.0).round() as u16;
     1000u16.saturating_sub(tm_milli)
 }
 

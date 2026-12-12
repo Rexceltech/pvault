@@ -658,7 +658,7 @@ fn batch4_multimer_already_solved_requires_all_subunits_and_operon_ignores_raw_s
         cov_target: cov,
         matches_1d: u16::from(pct),
         bit_score: 200.0,
-        tm_score: 0.85,
+        tm_score: Some(0.85),
         superposed_rmsd_angstroms: Some(1.5),
         lddt: Some(0.85),
         ..make_pdb_hit(chain_id, acc, 100)
@@ -1344,7 +1344,7 @@ fn mk_hit(
         cov_query,
         cov_target: cov_query,
         aln_len,
-        tm_score,
+        tm_score: Some(tm_score),
         superposed_rmsd_angstroms: Some(1.0),
         ..make_pdb_hit(chain_id, acc, end1)
     }
@@ -3447,10 +3447,10 @@ fn stage5_hit(
         cov_query: pct_cov.1,
         cov_target: 100,
         query_span: cspan(q_span.0, q_span.1),
-        tm_score: 0.92,
+        tm_score: Some(0.92),
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.9),
-        fold_similarity_class: String::new(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
         ..make_pdb_hit(lookup_p3d_chain_id(svc, acc), acc, span_len)
     }
 }

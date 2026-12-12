@@ -69,11 +69,11 @@ struct MonomerNoveltyRank {
 }
 
 #[inline]
-fn hit_neg_tm_milli(tm_score: f32) -> u16 {
-    if !tm_score.is_finite() {
+fn hit_neg_tm_milli(tm_score: Option<f32>) -> u16 {
+    let Some(tm) = tm_score.filter(|v| v.is_finite()) else {
         return u16::MAX;
-    }
-    let milli = u16::try_from(tm_milli_i32(tm_score).clamp(0, 1000)).unwrap_or(1000);
+    };
+    let milli = u16::try_from(tm_milli_i32(tm).clamp(0, 1000)).unwrap_or(1000);
     1000u16.saturating_sub(milli)
 }
 
@@ -750,6 +750,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .and_then(ExperimentalResolution::from_angstroms)
                 })
                 .map(ExperimentalResolution::angstroms);
+            let hit_tm = hit.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0);
             assemblies.push(SharedPdbAssemblyDto {
                 pdb_id,
                 subunit_mappings: vec![PdbSubunitMappingDto {
@@ -759,11 +760,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     pct_id_1d: hit.pct_id_1d,
                     cov_query: hit.cov_query,
                     cov_target: hit.cov_target,
-                    tm_score: hit.tm_score,
+                    tm_score: hit_tm,
                 }],
                 max_pct_id_1d: hit.pct_id_1d,
                 max_cov_query: hit.cov_query,
-                max_tm_score: hit.tm_score,
+                max_tm_score: hit_tm,
                 resolution_angstroms,
             });
             if assemblies.len() >= 3 {
@@ -1472,7 +1473,7 @@ fn ingest_hits_by_stem(
                 pct_id_1d: hit.pct_id_1d,
                 cov_query: hit.cov_query,
                 cov_target: hit.cov_target,
-                tm_score: hit.tm_score,
+                tm_score: hit.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0),
                 resolution_x100: hit
                     .resolution_angstroms
                     .and_then(ExperimentalResolution::from_angstroms)

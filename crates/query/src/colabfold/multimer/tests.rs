@@ -1929,3 +1929,70 @@ fn test_homomer_aab_and_greedy_partial_coverage_symmetry_with_multi_paralog_scor
     }
     Ok(())
 }
+
+#[test]
+fn inter_chain_pmi_anchor_selection_stratifies_across_full_200aa_sequence() {
+    const CHAIN_LEN: usize = 200;
+    const N_ROWS: u32 = 12;
+
+    let seq_a = vec![Residue::A; CHAIN_LEN];
+    let seq_b = vec![Residue::G; CHAIN_LEN];
+    let chains = make_chain_queries(&[&seq_a, &seq_b]);
+    let mut slab = PairedMsaSlab::with_num_chains(2);
+
+    // Every single column in both 200-aa chains has occ == 1.0 and identical 2-state diversity
+    // (worst-case uniform tie that previously collapsed deterministically onto 0..16), plus a
+    // co-evolving C-terminal interface pair at A[185] <-> B[185].
+    for r in 0..N_ROWS {
+        let mut row_a = vec![b'A'; CHAIN_LEN];
+        let mut row_b = vec![b'G'; CHAIN_LEN];
+        for col in 0..CHAIN_LEN {
+            // 2-state 50/50 split at every column (H = 1.0 bit, occ = 1.0)
+            let state = (usize::try_from(r).expect("row index") + (col % 3)) % 2;
+            row_a[col] = if state == 0 { b'A' } else { b'V' };
+            row_b[col] = if state == 0 { b'G' } else { b'L' };
+        }
+        // Co-evolving C-terminal interface at col 185 (E<->R on even rows, K<->D on odd rows)
+        row_a[185] = if r % 2 == 0 { b'E' } else { b'K' };
+        row_b[185] = if r % 2 == 0 { b'R' } else { b'D' };
+
+        push_test_paired_seed_row(
+            &mut slab,
+            1000 + r,
+            &format!("sp{r}"),
+            &[&row_a, &row_b],
+            0b11,
+            r * 2,
+        );
+    }
+
+    let model = InterChainPmiModel::from_seed_slab(&chains, &slab);
+    let anchor_sets = model.unique_anchor_cols();
+    assert_eq!(anchor_sets.len(), 2);
+
+    let anchors_a = &anchor_sets[0];
+    let anchors_b: Vec<usize> = anchor_sets[1].iter().map(|&c| c - CHAIN_LEN).collect();
+    assert_eq!(anchors_a.len(), 16);
+    assert_eq!(anchors_b.len(), 16);
+
+    // Selected anchors must span N-terminal (< 50), central (50..150), and C-terminal (>= 150),
+    // never collapsing to 0..16.
+    for (label, cols) in [("A", anchors_a.as_slice()), ("B", anchors_b.as_slice())] {
+        assert!(
+            cols.iter().any(|&c| c < 50),
+            "chain {label} anchors missing N-terminal region: {cols:?}"
+        );
+        assert!(
+            cols.iter().any(|&c| (50..150).contains(&c)),
+            "chain {label} anchors missing central region: {cols:?}"
+        );
+        assert!(
+            cols.iter().any(|&c| c >= 150),
+            "chain {label} anchors missing C-terminal region: {cols:?}"
+        );
+        assert!(
+            *cols.last().expect("non-empty") >= 180,
+            "chain {label} anchors failed to reach C-terminus: {cols:?}"
+        );
+    }
+}

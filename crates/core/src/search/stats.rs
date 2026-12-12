@@ -1,7 +1,295 @@
 //! Karlin-Altschul Statistical Significance & Compositional Bias (`pvault_core::search::stats`).
 
-use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1, BLOSUM62_SCORES};
+use crate::blosum::{
+    BLOSUM62_BG_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1, BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES,
+};
 use crate::types::Residue;
+
+const BLOSUM62_HIST_MIN_SCORE: i32 = -4;
+const BLOSUM62_HIST_LEN: usize = 16; // scores in [-4, +11]
+const STATE3DI_HIST_MIN_SCORE: i32 = -14;
+const STATE3DI_HIST_LEN: usize = 25; // scores in [-14, +10]
+
+const fn compute_blosum62_score_weight_hist() -> [f64; BLOSUM62_HIST_LEN] {
+    let mut hist = [0.0f64; BLOSUM62_HIST_LEN];
+    let mut a = 0usize;
+    while a < 20 {
+        let pa = BLOSUM62_BG_PROBS[a] as f64;
+        let mut b = 0usize;
+        while b < 20 {
+            let pb = BLOSUM62_BG_PROBS[b] as f64;
+            let idx = BLOSUM62_SCORES[a][b].wrapping_sub(-4).cast_unsigned() as usize;
+            hist[idx] += pa * pb;
+            b += 1;
+        }
+        a += 1;
+    }
+    hist
+}
+
+const fn compute_state3di_score_weight_hist() -> [f64; STATE3DI_HIST_LEN] {
+    let mut hist = [0.0f64; STATE3DI_HIST_LEN];
+    let inv_400 = 1.0f64 / 400.0f64;
+    let mut a = 0usize;
+    while a < 20 {
+        let mut b = 0usize;
+        while b < 20 {
+            let idx = FOLDSEEK_3DI_SCORES[a][b].wrapping_sub(-14).cast_unsigned() as usize;
+            hist[idx] += inv_400;
+            b += 1;
+        }
+        a += 1;
+    }
+    hist
+}
+
+/// Precomputed Robinson & Robinson (1991) pair-weight histogram over `BLOSUM62_SCORES[0..20][0..20]`
+/// (`128 B` in `.rodata`) for exact zero-allocation factorized 400×400 Karlin-Altschul MGF solves.
+const BLOSUM62_SCORE_WEIGHT_HIST: [f64; BLOSUM62_HIST_LEN] = compute_blosum62_score_weight_hist();
+
+/// Precomputed uniform pair-weight histogram over `FOLDSEEK_3DI_SCORES[0..20][0..20]`
+/// (`200 B` in `.rodata`) for exact zero-allocation factorized 400×400 Karlin-Altschul MGF solves.
+const STATE3DI_SCORE_WEIGHT_HIST: [f64; STATE3DI_HIST_LEN] = compute_state3di_score_weight_hist();
+
+#[inline]
+fn score_hist_mean_and_max(hist: &[f64], min_score: i32) -> (f64, f64) {
+    let mut mean = 0.0f64;
+    let mut max_s = f64::NEG_INFINITY;
+    for (idx, &w) in hist.iter().enumerate() {
+        if w > 0.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                reason = "Score histogram length is <= 256, exact in i32"
+            )]
+            let s = f64::from(min_score + (idx as i32));
+            mean += w * s;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+    }
+    (mean, max_s)
+}
+
+#[inline]
+fn eval_score_hist_mgf(hist: &[f64], min_score: i32, t: f64) -> (f64, f64) {
+    if t == 0.0 {
+        let mut m0 = 0.0f64;
+        let mut m1 = 0.0f64;
+        for (idx, &w) in hist.iter().enumerate() {
+            if w > 0.0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    reason = "Score histogram length is <= 256, exact in i32"
+                )]
+                let s = f64::from(min_score + (idx as i32));
+                m0 += w;
+                m1 += w * s;
+            }
+        }
+        return (m0, m1);
+    }
+    let mut m0 = 0.0f64;
+    let mut m1 = 0.0f64;
+    for (idx, &w) in hist.iter().enumerate() {
+        if w > 0.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                reason = "Score histogram length is <= 256, exact in i32"
+            )]
+            let s = f64::from(min_score + (idx as i32));
+            let e = (t * s).exp();
+            m0 += w * e;
+            m1 += w * s * e;
+        }
+    }
+    (m0, m1)
+}
+
+/// Solves exact ungapped Karlin-Altschul `(lambda_u_norm, H_u)` on the factorized 400x400
+/// log-MGF `ln M_1d(lambda * w_1d_norm) + ln M_3di(lambda * w_3di_norm) = 0`
+/// using safeguarded Newton-Raphson with zero heap allocation.
+///
+/// Returns `None` if the Karlin-Altschul preconditions (`E[S] < 0` and `max S > 0`) fail or
+/// no finite positive root exists.
+fn solve_factorized_log_mgf_norm(
+    w_1d_norm: f64,
+    w_3di_norm: f64,
+    hist_3di: &[f64],
+    min_score_3di: i32,
+) -> Option<(f64, f64)> {
+    let (mean_1d, max_1d) = if w_1d_norm > 0.0 {
+        score_hist_mean_and_max(&BLOSUM62_SCORE_WEIGHT_HIST, BLOSUM62_HIST_MIN_SCORE)
+    } else {
+        (0.0, 0.0)
+    };
+    let (mean_3di, max_3di) = if w_3di_norm > 0.0 {
+        score_hist_mean_and_max(hist_3di, min_score_3di)
+    } else {
+        (0.0, 0.0)
+    };
+    let mean_joint = w_1d_norm * mean_1d + w_3di_norm * mean_3di;
+    let max_joint = w_1d_norm * max_1d + w_3di_norm * max_3di;
+    if !mean_joint.is_finite() || !max_joint.is_finite() || mean_joint >= -1e-9 || max_joint <= 0.0
+    {
+        return None;
+    }
+
+    let mut lo = 1e-9f64;
+    let mut hi = (2.0 / max_joint).clamp(1e-4, 2.0);
+    let mut bracketed = false;
+    for _ in 0..64 {
+        let (a0, _) = eval_score_hist_mgf(
+            &BLOSUM62_SCORE_WEIGHT_HIST,
+            BLOSUM62_HIST_MIN_SCORE,
+            hi * w_1d_norm,
+        );
+        let (b0, _) = eval_score_hist_mgf(hist_3di, min_score_3di, hi * w_3di_norm);
+        if !a0.is_finite() || !b0.is_finite() {
+            return None;
+        }
+        if a0 * b0 > 1.0 {
+            bracketed = true;
+            break;
+        }
+        hi *= 2.0;
+        if !hi.is_finite() {
+            return None;
+        }
+    }
+    if !bracketed {
+        return None;
+    }
+
+    let mut lam = f64::midpoint(lo, hi);
+    for _ in 0..32 {
+        let (a0, a1) = eval_score_hist_mgf(
+            &BLOSUM62_SCORE_WEIGHT_HIST,
+            BLOSUM62_HIST_MIN_SCORE,
+            lam * w_1d_norm,
+        );
+        let (b0, b1) = eval_score_hist_mgf(hist_3di, min_score_3di, lam * w_3di_norm);
+        if !(a0 > 0.0 && b0 > 0.0 && a0.is_finite() && b0.is_finite()) {
+            lam = f64::midpoint(lo, hi);
+            continue;
+        }
+        let f_val = a0.ln() + b0.ln();
+        if f_val > 0.0 {
+            hi = lam;
+        } else {
+            lo = lam;
+        }
+        if f_val.abs() < 1e-13 {
+            break;
+        }
+        let df = w_1d_norm * (a1 / a0) + w_3di_norm * (b1 / b0);
+        let next = if df.is_finite() && df > 1e-15 {
+            lam - f_val / df
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        lam = if next > lo && next < hi {
+            next
+        } else {
+            f64::midpoint(lo, hi)
+        };
+    }
+
+    let (a0, a1) = eval_score_hist_mgf(
+        &BLOSUM62_SCORE_WEIGHT_HIST,
+        BLOSUM62_HIST_MIN_SCORE,
+        lam * w_1d_norm,
+    );
+    let (b0, b1) = eval_score_hist_mgf(hist_3di, min_score_3di, lam * w_3di_norm);
+    if !(a0 > 0.0 && b0 > 0.0 && a0.is_finite() && b0.is_finite()) {
+        return None;
+    }
+    let h_u = lam * (w_1d_norm * (a1 / a0) + w_3di_norm * (b1 / b0));
+    if lam.is_finite() && lam > 0.0 && h_u.is_finite() && h_u > 0.0 {
+        Some((lam, h_u))
+    } else {
+        None
+    }
+}
+
+/// Computes exact ungapped Karlin-Altschul `(lambda_u, H_u)` for any joint `w_1d * BLOSUM62 + w_3di * scores_3di`
+/// scoring system and candidate 3Di marginal probability distribution (`marginal_3di_probs`) using
+/// the factorized 400x400 MGF with zero heap allocation (`< 1 us`).
+///
+/// Returns `None` if `(w_1d, w_3di)` has no positive weight, `marginal_3di_probs` is degenerate,
+/// or the Karlin-Altschul preconditions (`E[S] < 0` and `max S > 0`) are violated.
+#[must_use]
+pub fn solve_joint_1d_3di_ungapped_karlin_params(
+    w_1d: i32,
+    w_3di: i32,
+    scores_3di: &[[i8; 21]; 21],
+    marginal_3di_probs: &[f64; 20],
+) -> Option<(f64, f64)> {
+    if w_1d < 0 || w_3di < 0 || (w_1d == 0 && w_3di == 0) {
+        return None;
+    }
+    let w_1d_f = f64::from(w_1d);
+    let w_3di_f = f64::from(w_3di);
+    let w_sum = w_1d_f + w_3di_f;
+    let w_1d_norm = w_1d_f / w_sum;
+    let w_3di_norm = w_3di_f / w_sum;
+
+    let mut hist_3di = [0.0f64; 256];
+    let mut min_bucket = 255usize;
+    let mut max_bucket = 0usize;
+    if w_3di > 0 {
+        let mut p_sum = 0.0f64;
+        for &p in marginal_3di_probs {
+            if !p.is_finite() || p < 0.0 {
+                return None;
+            }
+            p_sum += p;
+        }
+        if p_sum <= 0.0 || !p_sum.is_finite() {
+            return None;
+        }
+        let inv_sum_sq = 1.0 / (p_sum * p_sum);
+        for (a, &pa) in marginal_3di_probs.iter().enumerate() {
+            if pa == 0.0 {
+                continue;
+            }
+            let row = &scores_3di[a];
+            for (b, &pb) in marginal_3di_probs.iter().enumerate() {
+                if pb == 0.0 {
+                    continue;
+                }
+                let bucket = usize::from(row[b].wrapping_sub(i8::MIN).cast_unsigned());
+                hist_3di[bucket] += pa * pb * inv_sum_sq;
+                min_bucket = min_bucket.min(bucket);
+                max_bucket = max_bucket.max(bucket);
+            }
+        }
+        if min_bucket > max_bucket {
+            return None;
+        }
+    } else {
+        min_bucket = 128;
+        max_bucket = 128;
+        hist_3di[128] = 1.0;
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "min_bucket is in 0..=255, exact in i32"
+    )]
+    let min_score_3di = (min_bucket as i32) - 128;
+    let (lam_norm, h_u) = solve_factorized_log_mgf_norm(
+        w_1d_norm,
+        w_3di_norm,
+        &hist_3di[min_bucket..=max_bucket],
+        min_score_3di,
+    )?;
+    Some((lam_norm / w_sum, h_u))
+}
 
 const fn compute_blosum62_bg_expected_scores() -> [f32; 20] {
     let mut out = [0.0f32; 20];
@@ -251,30 +539,95 @@ impl KarlinAltschulParams {
     /// Altschul-Gish EVD-calibrated gapped local SW parameters for joint `1 * BLOSUM62 + 2 * FOLDSEEK_3DI_SCORES`
     /// with uncoupled Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`),
     /// calibrated via Newton-Raphson Gumbel MLE over random non-homologous alignments of the
-    /// `State3Di-v2` (`18->64->64->4->20`) substitution matrix (`E[S] = -3.3547`).
+    /// `State3Di-v2` (`18->64->64->4->20`) substitution matrix (`E[S] = -3.3547`), with empirical
+    /// gapped relative entropy `H_g = lambda_g * mean(S_ali) / mean(L_ali) = 0.6958` nats
+    /// (Altschul et al. 2001; exact ungapped `H_u = 1.1072` nats).
     pub const JOINT_3DI_1D_GAPPED: Self = Self {
         lambda: 0.1656,
         k: 0.0901,
-        h: 0.140,
+        h: 0.6958,
     };
 
     /// Altschul-Gish EVD-calibrated gapped local SW parameters for pure `2 * FOLDSEEK_3DI_SCORES`
     /// (`w_1d = 0, w_3di = 2`) with Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`),
-    /// calibrated via Newton-Raphson Gumbel MLE over random non-homologous alignments.
+    /// calibrated via Newton-Raphson Gumbel MLE over random non-homologous alignments, with empirical
+    /// gapped relative entropy `H_g = 0.4258` nats (exact ungapped `H_u = 0.8528` nats).
     pub const PURE_3DI_GAPPED: Self = Self {
         lambda: 0.1418,
         k: 0.0621,
-        h: 0.140,
+        h: 0.4258,
     };
 
     /// Selects the Karlin-Altschul parameter set coupled to `(w_1d, w_3di)` and
-    /// `JointGapPenalties::for_weights(w_1d, w_3di)`, preserving exact $\lambda \propto 1/c$
-    /// scale invariance under uniform positive weight scaling `(c * w_1d, c * w_3di)`.
+    /// `JointGapPenalties::for_weights(w_1d, w_3di)`.
+    ///
+    /// - Exact `O(1)` fast paths preserve calibrated anchors at `(w_1d, 0)`, `(0, w_3di)`, and `(c, 2c)`.
+    /// - General positive weight ratios solve the exact factorized 400x400 ungapped MGF
+    ///   `(lambda_u(w_1d, w_3di), H_u(w_1d, w_3di))` in `< 500 ns` with zero heap allocation
+    ///   and apply piecewise-linear gapped-to-ungapped ratios `(r_lambda(theta), r_H(theta), K(theta))`
+    ///   anchored at `theta in {0, 2/3, 1}`, guaranteeing both ratio awareness (`(2, 1) != (1, 2)`)
+    ///   and exact `1/c` scale invariance.
     #[inline]
     #[must_use]
     pub fn for_joint_weights(w_1d: i32, w_3di: i32) -> Self {
+        // Exact ungapped MGF values at anchors (1,0), (1,2), and (0,2) on BLOSUM62 + FOLDSEEK_3DI_SCORES:
+        const LAM_U_10: f64 = 0.320_785_35;
+        const H_U_10: f64 = 0.421_459_27;
+        const LAM_U_12: f64 = 0.169_136_84;
+        const H_U_12: f64 = 1.107_236_63;
+        const LAM_U_02: f64 = 0.153_870_37;
+        const H_U_02: f64 = 0.852_814_97;
+
+        const R_LAM_0: f64 = KarlinAltschulParams::BLOSUM62_GAPPED.lambda / LAM_U_10;
+        const R_H_0: f64 = KarlinAltschulParams::BLOSUM62_GAPPED.h / H_U_10;
+        const R_LAM_23: f64 = KarlinAltschulParams::JOINT_3DI_1D_GAPPED.lambda / LAM_U_12;
+        const R_H_23: f64 = KarlinAltschulParams::JOINT_3DI_1D_GAPPED.h / H_U_12;
+        const R_LAM_1: f64 = KarlinAltschulParams::PURE_3DI_GAPPED.lambda / LAM_U_02;
+        const R_H_1: f64 = KarlinAltschulParams::PURE_3DI_GAPPED.h / H_U_02;
+
         if w_1d > 0 && w_3di > 0 {
-            let scale = f64::from(w_1d.saturating_add(w_3di)) / 3.0;
+            if w_1d.checked_mul(2) == Some(w_3di) {
+                let scale = f64::from(w_1d);
+                return Self {
+                    lambda: Self::JOINT_3DI_1D_GAPPED.lambda / scale,
+                    k: Self::JOINT_3DI_1D_GAPPED.k,
+                    h: Self::JOINT_3DI_1D_GAPPED.h,
+                };
+            }
+            let w1_f = f64::from(w_1d);
+            let w3_f = f64::from(w_3di);
+            let w_sum = w1_f + w3_f;
+            let theta = w3_f / w_sum;
+            let (r_lam, r_h, k) = if theta <= (2.0 / 3.0) {
+                let t = theta * 1.5;
+                (
+                    R_LAM_0 + t * (R_LAM_23 - R_LAM_0),
+                    R_H_0 + t * (R_H_23 - R_H_0),
+                    Self::BLOSUM62_GAPPED.k
+                        + t * (Self::JOINT_3DI_1D_GAPPED.k - Self::BLOSUM62_GAPPED.k),
+                )
+            } else {
+                let t = (theta - (2.0 / 3.0)) * 3.0;
+                (
+                    R_LAM_23 + t * (R_LAM_1 - R_LAM_23),
+                    R_H_23 + t * (R_H_1 - R_H_23),
+                    Self::JOINT_3DI_1D_GAPPED.k
+                        + t * (Self::PURE_3DI_GAPPED.k - Self::JOINT_3DI_1D_GAPPED.k),
+                )
+            };
+            if let Some((lam_u_norm, h_u)) = solve_factorized_log_mgf_norm(
+                1.0 - theta,
+                theta,
+                &STATE3DI_SCORE_WEIGHT_HIST,
+                STATE3DI_HIST_MIN_SCORE,
+            ) {
+                return Self {
+                    lambda: r_lam * (lam_u_norm / w_sum),
+                    k,
+                    h: (r_h * h_u).min(h_u),
+                };
+            }
+            let scale = w_sum / 3.0;
             Self {
                 lambda: Self::JOINT_3DI_1D_GAPPED.lambda / scale,
                 k: Self::JOINT_3DI_1D_GAPPED.k,
@@ -420,6 +773,28 @@ impl Structural3DiRankKey {
                 alignment_score,
                 chain_id,
             }
+        }
+    }
+
+    /// Builds a [`Structural3DiRankKey`] from optional 3D superposition metrics (`tm_score`, `lddt`).
+    ///
+    /// Enters [`Self::Verified3D`] strictly when both `tm_score` and `lddt` are `Some`, and
+    /// routes unsuperposed (`None`) hits to [`Self::UnverifiedFallback`] with `tm_score = 0.0`.
+    #[inline]
+    #[must_use]
+    pub fn from_optional_metrics(
+        bit_score: f32,
+        e_value: f64,
+        tm_score: Option<f32>,
+        lddt: Option<f32>,
+        alignment_score: i32,
+        chain_id: u32,
+    ) -> Self {
+        match (tm_score, lddt) {
+            (Some(tm), Some(l)) => {
+                Self::from_metrics(bit_score, e_value, tm, Some(l), alignment_score, chain_id)
+            }
+            _ => Self::from_metrics(bit_score, e_value, 0.0, None, alignment_score, chain_id),
         }
     }
 
@@ -1002,18 +1377,18 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
 /// without ever inflating negative mismatch penalties (`-12..-2`) up to `scores_q[X]` (`-1..0`).
 pub const TARGET_BIAS_SEG20_MASKED: i8 = i8::MIN;
 
-/// Minimum summed deadzoned target composition-bias penalty (`half-bits`) required on a short
-/// unmasked (`!any_masked`) target to dispatch to target-biased DP rather than
-/// [`TargetMaskAndBiasState::Clean`]. Combined with the scale-invariant `target.len() / 20`
-/// density floor (`>= 0.05` half-bits/residue), this eliminates scalar fallback and random
-/// finite-window score drift on unbiased globular proteins of any length (`60..4,096 aa`) while
-/// retaining full sensitivity on homopolymers (via `SEG-20`), short biased peptides (`>= 5`
-/// half-bits), and coiled-coil / acidic tracts.
-pub const TARGET_BIAS_MIN_TOTAL_PENALTY: i32 = 5;
+/// Fixed local sliding-window width (`residues`, matching `SEG-20` and `2 * RADIUS`) used by
+/// [`prepare_target_seg20_and_comp_bias`] to detect localized compositionally biased domains
+/// strictly independently of global target length.
+pub const TARGET_BIAS_LOCAL_WINDOW: usize = 20;
 
-/// Denominator for the scale-invariant unmasked target composition-bias density floor
-/// (`min_unmasked_penalty = (target.len() / TARGET_BIAS_LENGTH_DENOM).max(TARGET_BIAS_MIN_TOTAL_PENALTY)`).
-const TARGET_BIAS_LENGTH_DENOM: usize = 20;
+/// Minimum contiguous local-window (`TARGET_BIAS_LOCAL_WINDOW = 20` residues, i.e., `>= 0.5`
+/// deadzoned half-bits/residue) unmasked composition-bias penalty required to dispatch an unmasked
+/// target to [`TargetMaskAndBiasState::BiasOnly`].
+///
+/// Strictly invariant to appending unrelated globular domains of arbitrary length while keeping
+/// unbiased globular proteins on the fast `Clean` SIMD path.
+pub const TARGET_BIAS_MIN_LOCAL_WINDOW_PENALTY: i32 = 10;
 
 /// Evaluates canonical Wootton & Federhen (1993) `SEG-20` target low-complexity masking
 /// ($H_{20} \le 2.20\text{ bits}$, `n_canon >= 10`, pure Shannon entropy without IDR hydrophobicity
@@ -1023,6 +1398,8 @@ const TARGET_BIAS_LENGTH_DENOM: usize = 20;
 ///
 /// - Every `SEG-20`-masked position is encoded as [`TARGET_BIAS_SEG20_MASKED`] (`i8::MIN`).
 /// - Every unmasked position holds its deadzoned Hauser (2016) bias in `[-5, 0]`.
+/// - Triggering on unmasked targets is strictly local (maximum contiguous 20-residue window
+///   penalty `>= TARGET_BIAS_MIN_LOCAL_WINDOW_PENALTY`), never gated by global target length.
 #[must_use]
 pub fn prepare_target_seg20_and_comp_bias(
     target: &[Residue],
@@ -1055,20 +1432,33 @@ pub fn prepare_target_seg20_and_comp_bias(
         }
     });
 
-    let total_unmasked_penalty: i32 = out_target_bias.iter().fold(0i32, |acc, &b| {
+    let unmasked_pen = |b: i8| -> i32 {
         if b < 0 && b != TARGET_BIAS_SEG20_MASKED {
-            acc.saturating_add(-i32::from(b))
+            -i32::from(b)
         } else {
-            acc
+            0
         }
-    });
-    let min_unmasked_penalty = i32::try_from(target.len() / TARGET_BIAS_LENGTH_DENOM)
-        .unwrap_or(i32::MAX)
-        .max(TARGET_BIAS_MIN_TOTAL_PENALTY);
+    };
+
+    let mut total_unmasked_penalty = 0i32;
+    let mut win_penalty = 0i32;
+    let mut max_local_window_penalty = 0i32;
+    for (idx, &b) in out_target_bias.iter().enumerate() {
+        let p = unmasked_pen(b);
+        total_unmasked_penalty = total_unmasked_penalty.saturating_add(p);
+        win_penalty = win_penalty.saturating_add(p);
+        if idx >= TARGET_BIAS_LOCAL_WINDOW {
+            win_penalty -= unmasked_pen(out_target_bias[idx - TARGET_BIAS_LOCAL_WINDOW]);
+        }
+        if win_penalty > max_local_window_penalty {
+            max_local_window_penalty = win_penalty;
+        }
+    }
+
     let any_bias = if any_masked {
         total_unmasked_penalty > 0
     } else {
-        total_unmasked_penalty >= min_unmasked_penalty
+        max_local_window_penalty >= TARGET_BIAS_MIN_LOCAL_WINDOW_PENALTY
     };
 
     match (any_masked, any_bias) {
@@ -1462,9 +1852,8 @@ mod tests {
     }
 
     #[test]
-    fn prepare_target_seg20_and_comp_bias_scales_unmasked_noise_floor_with_length() {
-        // Construct a long (~600 aa) diverse globular sequence with a tiny 6-aa acidic bump
-        // (total unmasked deadzoned penalty > 5 but well below len/20 = 30, and 0 SEG-20 windows).
+    fn prepare_target_seg20_and_comp_bias_is_strictly_local_and_length_invariant() {
+        // 1. Long diverse globular protein with tiny localized bump (< TARGET_BIAS_MIN_LOCAL_WINDOW_PENALTY = 10) stays Clean
         let globular_block = b"ACDEFGHIKLMNPQRSTVWYMKVTGWDLCHNPQRSYFEIAVLKRTDGHWPCNYFMQISAE";
         let mut long_globular: Vec<Residue> = globular_block
             .iter()
@@ -1483,16 +1872,50 @@ mod tests {
             "long diverse globular protein with tiny localized noise must stay Clean"
         );
 
-        // Short 18-aa poly-E peptide (< 20 aa so SEG-20 does not fire) must still trigger BiasOnly
+        // 2. Short 18-aa poly-E peptide (< 20 aa so SEG-20 does not fire) triggers BiasOnly
         let short_polye = vec![Residue::E; 18];
         let short_state = super::prepare_target_seg20_and_comp_bias(&short_polye, &mut bias);
         assert_eq!(
             short_state,
             super::TargetMaskAndBiasState::BiasOnly,
-            "short <20 aa poly-E peptide must trigger BiasOnly via TARGET_BIAS_MIN_TOTAL_PENALTY"
+            "short <20 aa poly-E peptide must trigger BiasOnly"
         );
 
-        // Long 600-aa globular protein with a 24-aa poly-E tract MUST still trigger SEG-20 masking
+        // 3. Strict locality invariance: embedding a localized TM domain or alternating K/R domain
+        //    inside arbitrarily long globular hosts (500..4000 aa) must ALWAYS preserve BiasOnly.
+        let tm_domain: Vec<Residue> =
+            b"LLIAVFLVIALVGLLIAVFMLLIAVFLVIALVGLLIAVFMLLIAVFLVIALVGLLIAVFM"
+                .iter()
+                .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+                .collect();
+        assert_eq!(
+            super::prepare_target_seg20_and_comp_bias(&tm_domain, &mut bias),
+            super::TargetMaskAndBiasState::BiasOnly
+        );
+        for flank_len in [250usize, 1_000, 2_000] {
+            let mut host: Vec<Residue> = globular_block
+                .iter()
+                .cycle()
+                .take(flank_len)
+                .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+                .collect();
+            host.extend_from_slice(&tm_domain);
+            host.extend(
+                globular_block
+                    .iter()
+                    .cycle()
+                    .take(flank_len)
+                    .map(|&b| Residue::from_ascii(b).expect("valid aa")),
+            );
+            let host_state = super::prepare_target_seg20_and_comp_bias(&host, &mut bias);
+            assert_eq!(
+                host_state,
+                super::TargetMaskAndBiasState::BiasOnly,
+                "embedded TM domain must stay BiasOnly regardless of globular host flank_len={flank_len}"
+            );
+        }
+
+        // 4. Long 600-aa globular protein with a 24-aa poly-E tract still fires SEG-20 masking
         for slot in &mut long_globular[250..274] {
             *slot = Residue::E;
         }
@@ -1505,5 +1928,89 @@ mod tests {
             ),
             "long globular protein with 24-aa poly-E tract must still fire SEG-20 masking, got {masked_state:?}"
         );
+    }
+
+    #[test]
+    fn joint_karlin_altschul_mgf_is_ratio_aware_scale_invariant_and_has_calibrated_h() {
+        use super::{KarlinAltschulParams, solve_joint_1d_3di_ungapped_karlin_params};
+        use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
+
+        // 1. Calibrated gapped H must reflect true 3Di/joint entropy (well above BLOSUM62 0.140)
+        const {
+            assert!(KarlinAltschulParams::PURE_3DI_GAPPED.h > 0.35);
+            assert!(KarlinAltschulParams::JOINT_3DI_1D_GAPPED.h > 0.55);
+        }
+
+        // 2. Factorized MGF solver matches brute-force 400x400 double-loop MGF to < 1e-10
+        let uniform_3di = [0.05f64; 20];
+        for &(w1, w3) in &[(1, 0), (0, 2), (1, 2), (2, 1), (1, 4), (3, 1)] {
+            let (lam_u, h_u) = solve_joint_1d_3di_ungapped_karlin_params(
+                w1,
+                w3,
+                &FOLDSEEK_3DI_SCORES,
+                &uniform_3di,
+            )
+            .expect("valid ungapped KA root");
+            let mut mgf = 0.0f64;
+            let mut mean_q = 0.0f64;
+            for (a, &pa_f32) in BLOSUM62_BG_PROBS.iter().take(20).enumerate() {
+                let pa = f64::from(pa_f32);
+                for (b, &pb_f32) in BLOSUM62_BG_PROBS.iter().take(20).enumerate() {
+                    let pab = pa * f64::from(pb_f32);
+                    let s1 = f64::from(w1) * f64::from(BLOSUM62_SCORES[a][b]);
+                    for row3 in FOLDSEEK_3DI_SCORES.iter().take(20) {
+                        for &s3_i8 in row3.iter().take(20) {
+                            let s = s1 + f64::from(w3) * f64::from(s3_i8);
+                            let term = pab * (1.0 / 400.0) * (lam_u * s).exp();
+                            mgf += term;
+                            mean_q += term * s;
+                        }
+                    }
+                }
+            }
+            assert!(
+                (mgf - 1.0).abs() < 1e-10,
+                "400x400 MGF parity drift at ({w1},{w3}): mgf={mgf}"
+            );
+            assert!(
+                (lam_u * mean_q - h_u).abs() < 1e-10,
+                "400x400 H_u parity drift at ({w1},{w3}): {} vs {h_u}",
+                lam_u * mean_q
+            );
+
+            // Gapped H must satisfy Gibbs inequality 0 < H_g <= H_u
+            let ka = KarlinAltschulParams::for_joint_weights(w1, w3);
+            assert!(ka.h > 0.0 && ka.h <= h_u + 1e-9);
+        }
+
+        // 3. Ratio awareness: (2, 1) and (1, 2) must yield distinct lambda & H
+        let p_1_2 = KarlinAltschulParams::for_joint_weights(1, 2);
+        let p_2_1 = KarlinAltschulParams::for_joint_weights(2, 1);
+        assert!(
+            (p_2_1.lambda - p_1_2.lambda).abs() > 0.02,
+            "(2,1) lambda ({}) must differ significantly from (1,2) lambda ({})",
+            p_2_1.lambda,
+            p_1_2.lambda
+        );
+        let p_1_4 = KarlinAltschulParams::for_joint_weights(1, 4);
+        assert!(
+            p_1_4.lambda < 0.085,
+            "(1,4) lambda must stay conservative (< 0.085), got {}",
+            p_1_4.lambda
+        );
+
+        // 4. Exact 1/c scale invariance across anchors and arbitrary ratios
+        for &(w1, w3) in &[(1, 0), (0, 1), (1, 2), (2, 1), (1, 4), (3, 5)] {
+            let base = KarlinAltschulParams::for_joint_weights(w1, w3);
+            for c in 2..=5 {
+                let scaled = KarlinAltschulParams::for_joint_weights(w1 * c, w3 * c);
+                assert!(
+                    (scaled.lambda * f64::from(c) - base.lambda).abs() < 1e-11,
+                    "lambda scale invariance broken for ({w1},{w3})*c={c}"
+                );
+                assert!((scaled.k - base.k).abs() < 1e-12);
+                assert!((scaled.h - base.h).abs() < 1e-12);
+            }
+        }
     }
 }

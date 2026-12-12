@@ -232,11 +232,12 @@ fn serialize_ranked_3di_hits(
                 let h = &item.dto;
                 writeln!(
                     buf,
-                    ">{} {} chain_id={} tm_score={:.4} lddt={} bit_score={:.2} e_value={:.3e} pct_id_3di={} pct_id_1d={} cov_query={}",
+                    ">{} {} chain_id={} tm_score={} lddt={} bit_score={:.2} e_value={:.3e} pct_id_3di={} pct_id_1d={} cov_query={}",
                     h.accession,
                     h.description,
                     h.chain_id,
-                    h.tm_score,
+                    h.tm_score
+                        .map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}")),
                     h.lddt
                         .map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}")),
                     h.bit_score,
@@ -270,7 +271,7 @@ fn serialize_ranked_3di_hits(
                 let h = &item.dto;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     h.chain_id,
                     h.accession,
                     h.secondary_accession.as_deref().unwrap_or(""),
@@ -291,7 +292,7 @@ fn serialize_ranked_3di_hits(
                     h.pct_id_3di,
                     h.cov_query,
                     h.cov_target,
-                    h.tm_score,
+                    h.tm_score.map_or_else(String::new, |v| format!("{v:.4}")),
                     h.superposed_rmsd_angstroms
                         .map_or_else(String::new, |v| format!("{v:.4}")),
                     h.lddt.map_or_else(String::new, |v| format!("{v:.4}")),

@@ -1739,10 +1739,10 @@ fn make_test_template_hit(
         matches_1d: 10,
         mismatches_1d: 10,
         cigar: String::new(),
-        tm_score: tm,
+        tm_score: Some(tm),
         superposed_rmsd_angstroms: Some(3.5),
         lddt: Some(0.5),
-        fold_similarity_class: "homologous".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::from_tm_score(tm)),
         ..make_pdb_hit(1, acc, span_len)
     }
 }
