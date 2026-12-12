@@ -874,3 +874,144 @@ fn pdom_cofactor_uses_actual_apo_template_identity_and_fails_closed_on_uncalibra
         "Missing domain provenance must not fabricate 100%-ID experimental apo negative evidence"
     );
 }
+
+#[test]
+fn single_spine_empty_provenance_derives_apo_identity() {
+    use pvault_core::biophysics::EvidenceTermKind;
+    use pvault_core::types::{StructureSource, lookup_pfam_obligate_cofactor};
+
+    let pf00067 = lookup_pfam_obligate_cofactor("PF00067").expect("PF00067 heme");
+    // SingleSpine apo experimental PDB (`provenance_segments = []`) with 50% exact identity
+    // (40 Ala + 40 Val aligned against an all-Ala template): derives 50% (`0.50^2 = 0.25`).
+    let mut seq50 = vec![Residue::A; 40];
+    seq50.extend(std::iter::repeat_n(Residue::V, 40));
+    let mut dom_single_apo = make_test_projected_domain_3d(0, 80, Some("1APO_A"));
+    dom_single_apo.modality = crate::structural_model::Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(1.8),
+        false,
+        pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    );
+    assert!(dom_single_apo.provenance_segments.is_empty());
+
+    let ctx_single_apo = ContextualMotifContext {
+        construct_slice: PolypeptideSlice::full_length(&seq50),
+        intent: ConstructCompartmentIntent::Cytosolic,
+        exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
+        pdom_cofactors: &[pf00067],
+        domains: &[dom_single_apo],
+        ..ContextualMotifContext::default()
+    };
+    let out_apo = partition_chain_motifs(&[], &ctx_single_apo);
+    let post_apo = out_apo.cofactors[0]
+        .bayesian_posterior
+        .expect("bayesian posterior");
+    let apo_term = post_apo
+        .evidence_terms
+        .as_slice()
+        .iter()
+        .find(|t| t.kind == EvidenceTermKind::ExperimentalApoNegativeEvidence)
+        .expect("SingleSpine experimental apo evidence must not be dropped");
+    let expected_apo_50 = -1.80_f64 * 2.0_f64.ln() * 0.25;
+    assert!(
+        (f64::from(apo_term.log_odds_delta) - expected_apo_50).abs() <= 1e-3,
+        "Expected SingleSpine 50%-ID apo LLR ≈ {expected_apo_50:.4}, got {}",
+        apo_term.log_odds_delta
+    );
+}
+
+#[test]
+fn single_spine_empty_provenance_derives_holo_identity_and_gates_afdb() {
+    use pvault_core::biophysics::EvidenceTermKind;
+    use pvault_core::types::{CofactorCode, StructureSource, lookup_pfam_obligate_cofactor};
+
+    let pf00067 = lookup_pfam_obligate_cofactor("PF00067").expect("PF00067 heme");
+    // 1. SingleSpine holo experimental PDB (`provenance_segments = []`) with 80% exact identity
+    //    (64 Ala + 16 Val against all-Ala template): derives 80% (`0.80^2 = 0.64`).
+    let hem = CofactorCode(*b"HEM\0\0\0\0\0");
+    let mut seq80 = vec![Residue::A; 64];
+    seq80.extend(std::iter::repeat_n(Residue::V, 16));
+    let mut dom_single_holo = make_test_projected_domain_3d(0, 80, Some("1HLO_A"));
+    dom_single_holo.modality = crate::structural_model::Domain3dModality::classify_with_fold(
+        Some(StructureSource::WwPdb),
+        Some(1.8),
+        false,
+        pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    );
+    dom_single_holo.verified_cofactor_spans.push(
+        crate::chain_eval::holo_propagate::VerifiedHoloCofactor {
+            code: hem,
+            binding_span: ConstructSpan1::from_raw_1based(10, 40),
+            pdb_holo_occupancy: None,
+        },
+    );
+    assert!(dom_single_holo.provenance_segments.is_empty());
+
+    let ctx_single_holo = ContextualMotifContext {
+        construct_slice: PolypeptideSlice::full_length(&seq80),
+        intent: ConstructCompartmentIntent::Cytosolic,
+        exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
+        verified_3d_cofactors: &[hem],
+        pdom_cofactors: &[pf00067],
+        domains: &[dom_single_holo],
+        ..ContextualMotifContext::default()
+    };
+    let out_holo = partition_chain_motifs(&[], &ctx_single_holo);
+    let post_holo = out_holo.cofactors[0]
+        .bayesian_posterior
+        .expect("bayesian posterior");
+    let holo_term = post_holo
+        .evidence_terms
+        .as_slice()
+        .iter()
+        .find(|t| t.kind == EvidenceTermKind::PdbHoloHomologEvidence)
+        .expect("SingleSpine experimental holo evidence must be populated");
+    let expected_holo_80 = 2.60_f64 * 2.0_f64.ln() * 0.64;
+    assert!(
+        (f64::from(holo_term.log_odds_delta) - expected_holo_80).abs() <= 1e-3,
+        "Expected SingleSpine 80%-ID holo LLR ≈ {expected_holo_80:.4}, got {}",
+        holo_term.log_odds_delta
+    );
+
+    // 3. Non-experimental AlphaFold domain with `template_source: None` must NOT supply holo
+    //    experimental identity (`max_seq_identity_pct` must remain 0.0 -> 0.0 LLR / omitted).
+    let mut dom_afdb = make_test_projected_domain_3d(0, 80, Some("AF-P12345-F1"));
+    dom_afdb.modality = crate::structural_model::Domain3dModality::classify_with_fold(
+        Some(StructureSource::AfdbSwissProt),
+        None,
+        false,
+        pvault_3d::GlobularFoldAuthority::GlobularCompact,
+    );
+    dom_afdb.provenance_segments = vec![crate::dto::ProjectedDomainTemplateDto {
+        query_span: ConstructSpan1::from_raw_1based(1, 80).expect("span"),
+        template_accession: "AF-P12345-F1".to_owned(),
+        template_source: None,
+        identity_pct: 95,
+        mapped_residues: 80,
+    }];
+    dom_afdb.verified_cofactor_spans.push(
+        crate::chain_eval::holo_propagate::VerifiedHoloCofactor {
+            code: hem,
+            binding_span: ConstructSpan1::from_raw_1based(10, 40),
+            pdb_holo_occupancy: None,
+        },
+    );
+    let ctx_afdb = ContextualMotifContext {
+        domains: &[dom_afdb],
+        ..ctx_single_holo
+    };
+    let out_afdb = partition_chain_motifs(&[], &ctx_afdb);
+    let post_afdb = out_afdb.cofactors[0]
+        .bayesian_posterior
+        .expect("bayesian posterior");
+    assert!(
+        !post_afdb
+            .evidence_terms
+            .as_slice()
+            .iter()
+            .any(|t| t.kind == EvidenceTermKind::PdbHoloHomologEvidence
+                && t.log_odds_delta.abs() > 1e-6),
+        "Non-experimental domain with template_source=None must yield 0.0 holo LLR: {:?}",
+        post_afdb.evidence_terms.as_slice()
+    );
+}

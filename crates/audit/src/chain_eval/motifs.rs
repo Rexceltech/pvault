@@ -848,24 +848,77 @@ fn has_matching_verified_3d_cofactor(
     })
 }
 
+/// Extracts the exact experimental template sequence identity (`0..=100`) for `dom`, returning
+/// `None` if `dom` has no experimental template evidence (`INV-COFACTOR-ACTUAL-TEMPLATE-ID`).
+///
+/// Handles both multi-segment projections (`provenance_segments` populated) and `SingleSpine`
+/// projections (`provenance_segments` intentionally empty per `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`,
+/// deriving exact aligned identity directly from `dom.residue_map` + `dom.projection` +
+/// `dom.template.active_3d_residues()` with zero heap allocation).
+fn domain_experimental_identity_pct(
+    dom: &crate::structural_model::ProjectedDomain3d,
+    construct_residues: &[Residue],
+) -> Option<u8> {
+    if !dom.provenance_segments.is_empty() {
+        return dom
+            .provenance_segments
+            .iter()
+            .filter(|seg| {
+                seg.template_source
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                    || (seg.template_source.is_none() && dom.modality.is_experimental())
+            })
+            .map(|seg| seg.identity_pct.min(100))
+            .max();
+    }
+    if !dom.modality.is_experimental() {
+        return None;
+    }
+    let tpl_res = dom.template.active_3d_residues();
+    let mut mapped = 0usize;
+    let mut exact = 0usize;
+    for seg in dom.residue_map.segments() {
+        for rel in 0..seg.len {
+            let local_idx = seg.local_start0 + rel;
+            let construct_idx = seg.construct_start0 + rel;
+            if let Some(atom_idx) = dom.projection.construct_to_atom_usize(local_idx)
+                && let (Some(&q_aa), Some(&t_aa)) =
+                    (construct_residues.get(construct_idx), tpl_res.get(atom_idx))
+            {
+                mapped += 1;
+                if q_aa == t_aa {
+                    exact += 1;
+                }
+            }
+        }
+    }
+    if mapped == 0 {
+        return None;
+    }
+    let pct = (exact.saturating_mul(100) / mapped).min(100);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "pct is clamped to 0..=100 which always fits losslessly in u8"
+    )]
+    {
+        Some(pct as u8)
+    }
+}
+
 /// Extracts the actual maximum experimental apo template sequence identity (`0.0..=100.0`) from
-/// `domains`, returning `None` if no apo-authoritative experimental provenance segment is present
+/// `domains`, returning `None` if no apo-authoritative experimental template is present
 /// (`INV-COFACTOR-ACTUAL-TEMPLATE-ID` — never fabricates `100.0`).
 fn max_experimental_apo_template_identity_pct(
     domains: &[crate::structural_model::ProjectedDomain3d],
+    construct_residues: &[Residue],
 ) -> Option<f32> {
     let mut best: Option<u8> = None;
     for dom in domains {
         if !dom.modality.can_assert_apo_negative_cofactor() {
             continue;
         }
-        for seg in &dom.provenance_segments {
-            if seg
-                .template_source
-                .is_none_or(pvault_core::types::StructureSource::is_experimental)
-            {
-                best = Some(best.map_or(seg.identity_pct, |cur| cur.max(seg.identity_pct)));
-            }
+        if let Some(pct) = domain_experimental_identity_pct(dom, construct_residues) {
+            best = Some(best.map_or(pct, |cur| cur.max(pct)));
         }
     }
     best.map(f32::from)
@@ -877,27 +930,17 @@ fn max_experimental_apo_template_identity_pct(
 /// experimental domain provenance is attached (`INV-COFACTOR-ACTUAL-TEMPLATE-ID`).
 fn max_matching_holo_template_identity_pct(
     domains: &[crate::structural_model::ProjectedDomain3d],
+    construct_residues: &[Residue],
     candidate_label: &str,
     candidate_class: pvault_core::types::CofactorClass,
 ) -> f32 {
     let mut best_matching: Option<u8> = None;
     let mut best_exp: Option<u8> = None;
     for dom in domains {
-        let dom_max_pct = dom
-            .provenance_segments
-            .iter()
-            .filter(|seg| {
-                seg.template_source
-                    .is_none_or(pvault_core::types::StructureSource::is_experimental)
-            })
-            .map(|seg| seg.identity_pct)
-            .max();
-        let Some(pct) = dom_max_pct else {
+        let Some(pct) = domain_experimental_identity_pct(dom, construct_residues) else {
             continue;
         };
-        if dom.modality.is_experimental() {
-            best_exp = Some(best_exp.map_or(pct, |cur| cur.max(pct)));
-        }
+        best_exp = Some(best_exp.map_or(pct, |cur| cur.max(pct)));
         let matches_dom = has_matching_verified_3d_cofactor(
             &dom.template.resolved_3d.bound_cofactors,
             candidate_label,
@@ -924,10 +967,11 @@ fn append_bayesian_pdom_cofactors(
 
     let ctx = env.ctx;
     let mut cached_fe_s_ligation: Option<bool> = None;
+    let construct_residues = ctx.construct_slice.residues();
     let apo_max_seq_id_pct = ctx
         .exp_pdb_authority
         .has_high_res_apo_authority()
-        .then(|| max_experimental_apo_template_identity_pct(ctx.domains))
+        .then(|| max_experimental_apo_template_identity_pct(ctx.domains, construct_residues))
         .flatten();
 
     for pfam_cf in ctx.pdom_cofactors {
@@ -973,6 +1017,7 @@ fn append_bayesian_pdom_cofactors(
         let holo_max_seq_id_pct = if has_matching_holo {
             max_matching_holo_template_identity_pct(
                 ctx.domains,
+                construct_residues,
                 pfam_cf.label,
                 pfam_cf.cofactor_class,
             )
